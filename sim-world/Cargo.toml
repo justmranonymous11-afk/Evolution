@@ -1,0 +1,16 @@
+[package]
+name="sim-world"
+version="0.1.0"
+edition="2021"
+[features]
+heavy=[]
+[dependencies]
+protocol.workspace=true
+sim-life={path="../sim-life"}
+sim-geo={path="../sim-geo"}
+sim-patho={path="../sim-patho"}
+serde.workspace=true
+libm.workspace=true
+bincode.workspace=true
+blake3.workspace=true
+tracing.workspace=true

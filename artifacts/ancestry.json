@@ -1,0 +1,90 @@
+{
+  "ancestry": {
+    "present_pair": [
+      {
+        "first_child_id": 13,
+        "present_id": 780
+      },
+      {
+        "first_child_id": 24,
+        "present_id": 781
+      }
+    ],
+    "present_replay_blake3": "1e36dbb778522ea26a0751894f7cb877f034c353be363d09e6fa6d08f31255dc",
+    "relationship": "pairwise MRCA",
+    "replayed_ticks": 200000
+  },
+  "assay_ticks": 8000,
+  "atomic_drift": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "cohort_deaths": [
+    1,
+    1
+  ],
+  "cohort_order": [
+    "historical",
+    "contemporary"
+  ],
+  "descendant_births": [
+    0,
+    0
+  ],
+  "end_counts": [
+    1,
+    1
+  ],
+  "end_state_blake3": "b86e6c39e0230d31549da879a7bc3b6d7ee2e50664be482d78c7293515e1274d",
+  "fitness_definition": "ln(N_historical_end/N_historical_start) / ln(N_contemporary_end/N_contemporary_start)",
+  "founder_ids": [
+    [
+      822,
+      825
+    ],
+    [
+      823,
+      824
+    ]
+  ],
+  "funding": "Each founder receives 24 organic micromoles. Oxidation of one additional organic micromole pays synthesis and ATP. Detritus and mobilizable living reserves fund both cohorts.",
+  "genome_blake3": [
+    "1e2b3194afd06c6efd9273d0bc08e008fdb12897c1d201cd7bb8a5392c1e662e",
+    "1e2b3194afd06c6efd9273d0bc08e008fdb12897c1d201cd7bb8a5392c1e662e"
+  ],
+  "historical_tick": 0,
+  "initial_counts": [
+    2,
+    2
+  ],
+  "log_population_growth": [
+    -0.6931471805599453,
+    -0.6931471805599453
+  ],
+  "present_tick": 200000,
+  "relative_fitness_w": 1.0,
+  "site_pairing": "Both genotypes start at each of the same two marine sites. Founder insertion order alternates between sites.",
+  "source_organism_ids": [
+    4,
+    780
+  ],
+  "source_world_hashes": [
+    "286ce9de71b7c34a678450ead015276a7d3710d473f21b68d14916c46d53b4e4",
+    "1e36dbb778522ea26a0751894f7cb877f034c353be363d09e6fa6d08f31255dc"
+  ],
+  "surviving_founders": [
+    1,
+    1
+  ],
+  "undefined_ratio_reason": null,
+  "tested": true,
+  "canonical_persisted_hash": "1e36dbb778522ea26a0751894f7cb877f034c353be363d09e6fa6d08f31255dc",
+  "timeline_tick": 198656,
+  "quantized_timeline_verified": true
+}

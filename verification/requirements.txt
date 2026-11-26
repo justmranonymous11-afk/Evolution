@@ -1,0 +1,7 @@
+blake3>=1,<2
+diptest>=0.10,<1
+numpy>=2,<3
+scipy>=1.12,<2
+websockets>=15,<17
+zstandard>=0.22,<1
+matplotlib>=3.7,<4

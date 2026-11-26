@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+out=${1:-artifacts}
+mkdir -p "$out"
+scripts/heavy cargo test --locked --workspace --release --features heavy --no-run
+scripts/heavy cargo test --locked --workspace --release --features heavy -- --test-threads=1 > "$out/tests.log" 2>&1 || { cat "$out/tests.log"; exit 1; }
+node protocol/golden_vectors/verify.ts
+echo 'typescript wire vectors passed' >> "$out/tests.log"

@@ -1,0 +1,574 @@
+{
+  "seconds": 300.00287517599963,
+  "live_ticks": {
+    "0": 153600,
+    "1": 153600,
+    "2": 153600
+  },
+  "actual_rss_samples": [
+    [
+      0.03768905299966718,
+      14745600
+    ],
+    [
+      5.003779379999742,
+      15278080
+    ],
+    [
+      10.017766131999906,
+      15577088
+    ],
+    [
+      15.003012485,
+      15630336
+    ],
+    [
+      20.006139358999917,
+      15704064
+    ],
+    [
+      25.00578622799958,
+      15708160
+    ],
+    [
+      30.005193440999847,
+      15630336
+    ],
+    [
+      35.00337151799977,
+      15642624
+    ],
+    [
+      40.0163414069998,
+      15695872
+    ],
+    [
+      45.02121777699995,
+      15667200
+    ],
+    [
+      50.00358742599974,
+      15667200
+    ],
+    [
+      55.01338447199987,
+      15724544
+    ],
+    [
+      60.00317364299963,
+      15638528
+    ],
+    [
+      65.00278507899975,
+      15732736
+    ],
+    [
+      70.00299287399957,
+      15732736
+    ],
+    [
+      75.00375672399969,
+      15667200
+    ],
+    [
+      80.00695499499989,
+      15753216
+    ],
+    [
+      85.00579670599973,
+      15753216
+    ],
+    [
+      90.00386238799956,
+      15675392
+    ],
+    [
+      95.00597566299984,
+      15761408
+    ],
+    [
+      100.00423136599966,
+      15765504
+    ],
+    [
+      105.00226492799993,
+      15765504
+    ],
+    [
+      110.00677641599987,
+      15765504
+    ],
+    [
+      115.00952027899984,
+      15814656
+    ],
+    [
+      120.00431647699997,
+      15814656
+    ],
+    [
+      125.01709561299958,
+      14401536
+    ],
+    [
+      130.00424252099992,
+      14585856
+    ],
+    [
+      135.00383440999985,
+      14598144
+    ],
+    [
+      140.0053131069999,
+      15794176
+    ],
+    [
+      145.00232759899973,
+      15810560
+    ],
+    [
+      150.0049222159996,
+      15814656
+    ],
+    [
+      155.002259676,
+      15790080
+    ],
+    [
+      160.00217133999968,
+      16015360
+    ],
+    [
+      165.00634029699995,
+      16146432
+    ],
+    [
+      170.00229935499965,
+      16015360
+    ],
+    [
+      175.00385870399987,
+      16023552
+    ],
+    [
+      180.00277343699963,
+      16048128
+    ],
+    [
+      185.00634122999963,
+      16048128
+    ],
+    [
+      190.002260363,
+      16035840
+    ],
+    [
+      195.0034155559997,
+      16072704
+    ],
+    [
+      200.01105185699998,
+      16093184
+    ],
+    [
+      205.00488042399957,
+      16039936
+    ],
+    [
+      210.00226438899972,
+      16064512
+    ],
+    [
+      215.00216528199962,
+      16064512
+    ],
+    [
+      220.0051149699998,
+      16044032
+    ],
+    [
+      225.00289296399978,
+      16068608
+    ],
+    [
+      230.00242148799998,
+      16068608
+    ],
+    [
+      235.002142799,
+      16044032
+    ],
+    [
+      240.00281282399965,
+      16048128
+    ],
+    [
+      245.00233739099986,
+      16052224
+    ],
+    [
+      250.00379594399965,
+      16007168
+    ],
+    [
+      255.0070561409998,
+      16011264
+    ],
+    [
+      260.00404123499993,
+      16072704
+    ],
+    [
+      265.0028112179998,
+      16064512
+    ],
+    [
+      270.00276601999985,
+      16007168
+    ],
+    [
+      275.00574886199956,
+      16007168
+    ],
+    [
+      280.01132191199986,
+      16068608
+    ],
+    [
+      285.00701880199995,
+      16052224
+    ],
+    [
+      290.0021047639998,
+      16064512
+    ],
+    [
+      295.00558116799994,
+      16064512
+    ],
+    [
+      300.00287517599963,
+      15998976
+    ]
+  ],
+  "peak_rss": 16146432,
+  "rss_slope_percent_minute": 0.8296409865264724,
+  "max_rss_deviation_from_median": 0.1003070624360286,
+  "measurement_checks": {
+    "three_worlds_active": true,
+    "live_ticks": true,
+    "wall_duration": true,
+    "rss_slope": false,
+    "rss_band": false,
+    "rss_total": true,
+    "orbital_bandwidth": true,
+    "macro_bandwidth": true,
+    "subscribers": true,
+    "supported_measurements_received": true,
+    "microscopy_measurements_received": true,
+    "required_checkpoint_catalog": false,
+    "disk_slowmo_replay": true,
+    "globe_history": true,
+    "process_survived": true
+  },
+  "post_warmup_start_seconds": 30,
+  "streams": {
+    "0/1": {
+      "frames": 1531,
+      "nonempty": 1531,
+      "samples": 73488,
+      "uncompressed_ws_bytes": 924724,
+      "changes": 9,
+      "bits_per_second": 24157.032025389875
+    },
+    "0/2": {
+      "frames": 1531,
+      "nonempty": 1531,
+      "samples": 53126,
+      "uncompressed_ws_bytes": 680374,
+      "changes": 680,
+      "bits_per_second": 17773.753581871577
+    },
+    "0/3": {
+      "frames": 1531,
+      "nonempty": 1531,
+      "samples": 73488,
+      "uncompressed_ws_bytes": 924724,
+      "changes": 0,
+      "bits_per_second": 24157.032025389875
+    },
+    "0/4": {
+      "frames": 1531,
+      "nonempty": 1531,
+      "samples": 73488,
+      "uncompressed_ws_bytes": 924724,
+      "changes": 9,
+      "bits_per_second": 24157.032025389875
+    },
+    "0/5": {
+      "frames": 1531,
+      "nonempty": 1531,
+      "samples": 53126,
+      "uncompressed_ws_bytes": 680374,
+      "changes": 1530,
+      "bits_per_second": 17773.753581871577
+    },
+    "0/6": {
+      "frames": 1531,
+      "nonempty": 1531,
+      "samples": 53125,
+      "uncompressed_ws_bytes": 680362,
+      "changes": 680,
+      "bits_per_second": 17773.440099811734
+    },
+    "0/7": {
+      "frames": 1531,
+      "nonempty": 1531,
+      "samples": 53125,
+      "uncompressed_ws_bytes": 680362,
+      "changes": 710,
+      "bits_per_second": 17773.440099811734
+    },
+    "1/1": {
+      "frames": 1531,
+      "nonempty": 1531,
+      "samples": 73488,
+      "uncompressed_ws_bytes": 924724,
+      "changes": 9,
+      "bits_per_second": 24157.032025389875
+    },
+    "1/2": {
+      "frames": 1531,
+      "nonempty": 525,
+      "samples": 5994,
+      "uncompressed_ws_bytes": 112534,
+      "changes": 69,
+      "bits_per_second": 2939.782510181659
+    },
+    "1/3": {
+      "frames": 1531,
+      "nonempty": 1531,
+      "samples": 73488,
+      "uncompressed_ws_bytes": 924724,
+      "changes": 0,
+      "bits_per_second": 24157.032025389875
+    },
+    "1/4": {
+      "frames": 1531,
+      "nonempty": 1531,
+      "samples": 73488,
+      "uncompressed_ws_bytes": 924724,
+      "changes": 9,
+      "bits_per_second": 24157.032025389875
+    },
+    "1/5": {
+      "frames": 1531,
+      "nonempty": 525,
+      "samples": 5995,
+      "uncompressed_ws_bytes": 112548,
+      "changes": 517,
+      "bits_per_second": 2940.1482392514736
+    },
+    "1/6": {
+      "frames": 1531,
+      "nonempty": 525,
+      "samples": 5995,
+      "uncompressed_ws_bytes": 112548,
+      "changes": 69,
+      "bits_per_second": 2940.1482392514736
+    },
+    "1/7": {
+      "frames": 1530,
+      "nonempty": 525,
+      "samples": 5995,
+      "uncompressed_ws_bytes": 112522,
+      "changes": 69,
+      "bits_per_second": 2939.4690281218177
+    },
+    "2/1": {
+      "frames": 1530,
+      "nonempty": 1530,
+      "samples": 73440,
+      "uncompressed_ws_bytes": 924120,
+      "changes": 9,
+      "bits_per_second": 24141.253428377862
+    },
+    "2/2": {
+      "frames": 1531,
+      "nonempty": 1531,
+      "samples": 53126,
+      "uncompressed_ws_bytes": 680374,
+      "changes": 680,
+      "bits_per_second": 17773.753581871577
+    },
+    "2/3": {
+      "frames": 1531,
+      "nonempty": 1531,
+      "samples": 73488,
+      "uncompressed_ws_bytes": 924724,
+      "changes": 0,
+      "bits_per_second": 24157.032025389875
+    },
+    "2/4": {
+      "frames": 1530,
+      "nonempty": 1530,
+      "samples": 73440,
+      "uncompressed_ws_bytes": 924120,
+      "changes": 9,
+      "bits_per_second": 24141.253428377862
+    },
+    "2/5": {
+      "frames": 1530,
+      "nonempty": 1530,
+      "samples": 53114,
+      "uncompressed_ws_bytes": 680202,
+      "changes": 1529,
+      "bits_per_second": 17769.26033901385
+    },
+    "2/6": {
+      "frames": 1530,
+      "nonempty": 1530,
+      "samples": 53108,
+      "uncompressed_ws_bytes": 680130,
+      "changes": 678,
+      "bits_per_second": 17767.379446654802
+    },
+    "2/7": {
+      "frames": 1530,
+      "nonempty": 1530,
+      "samples": 53112,
+      "uncompressed_ws_bytes": 680178,
+      "changes": 709,
+      "bits_per_second": 17768.63337489417
+    }
+  },
+  "catalog": [
+    {
+      "name": "canonical-200k",
+      "tick": 200000,
+      "bytes": 116980,
+      "state_blake3": "1e36dbb778522ea26a0751894f7cb877f034c353be363d09e6fa6d08f31255dc",
+      "file_blake3": "8134e02fb0f51eedcdfd8d75eaa5277be7834b73cc60aa657563db1450339f6b"
+    },
+    {
+      "name": "forked-twin",
+      "tick": 200256,
+      "bytes": 117151,
+      "state_blake3": "7903bf5b172aed1b63506344fd4318efbabba138dee9183c28c73143e897a2b5",
+      "file_blake3": "5f09ed5a77d3ce0786e12ad3899af2386c1bbb95c424180158d46291c48f03ff"
+    },
+    {
+      "name": "bolide-impact",
+      "tick": 200257,
+      "bytes": 116979,
+      "state_blake3": "14bc92ff195c566e32b5292203d7056dc9c1fc01842138315724cdb4a27f9538",
+      "file_blake3": "9fcd435c4c82a7cb6c46fbb5d401e150c406144016c4e873046de7518e8a24f9"
+    },
+    {
+      "name": "lip-eruption",
+      "tick": 232768,
+      "bytes": 116142,
+      "state_blake3": "76fadbce31d87822780d3f3ebe321bf2763a8503bf0475693810eafc203a00b3",
+      "file_blake3": "c860a9edff1e6fccc76781dcafa51447895d1708b4a21f63d44c8defede436a1"
+    },
+    {
+      "name": "snowball-glacier",
+      "tick": 724288,
+      "bytes": 118752,
+      "state_blake3": "d4cd2c08c2f2c8d09c5c91c152e907c0e8d0664f9fe8b28bb402c241e2cf12f3",
+      "file_blake3": "d0f2569b92d8bebd1f9320882e1154b2c25fb9b9106047762aebc5bdb7d17b54"
+    },
+    {
+      "name": "terrestrial-rain-river",
+      "tick": 220000,
+      "bytes": 118485,
+      "state_blake3": "4c1677de66904768f36fca841d5fe7ce7e7168f6cf1954f6f7e53aadcf9b319d",
+      "file_blake3": "6da375c2e2da24ecf43930819643db78e0cb7fea96993be7b66cd21c2a0d2a92"
+    }
+  ],
+  "disk_replay": {
+    "pass": true,
+    "start_tick": 200192,
+    "duration_seconds": 6.049978809000095,
+    "received": 122,
+    "requested_rate": 0.05,
+    "measured_rate": 0.049716083228680166,
+    "rate_tolerance": 0.0014721125943037764,
+    "first": {
+      "live_tick": 353664,
+      "par": 1.0,
+      "rate": 0.05,
+      "sea_level_m": -0.0002007668622658115,
+      "temperature_k": 284.7385141972405,
+      "tick": 200192
+    },
+    "last": {
+      "live_tick": 356736,
+      "par": 1.0,
+      "rate": 0.05,
+      "sea_level_m": -0.0002007668622658115,
+      "temperature_k": 284.7385141972405,
+      "tick": 200346
+    },
+    "max_frame_tick_increment": 2,
+    "minimum_lag_seconds_at_configured_tick_rate": 299.74609375,
+    "data_source": "disk",
+    "minimum_observed_wall_lag_seconds": 294.9990957959999
+  },
+  "historical_tick": 200192,
+  "globe_history": {
+    "pass": true,
+    "frames": [
+      {
+        "tick": 200192,
+        "cell_count": 2562,
+        "sample_17": {
+          "crust_age_myr": 0.0,
+          "elevation_m": 5.110093,
+          "ice_m": 0.0,
+          "ir_umol": 0,
+          "plate": 1,
+          "precipitation_umol_day": 442721030,
+          "runoff_umol_day": 477891434,
+          "temperature_k": 281.99957850638,
+          "vent": false
+        },
+        "source": "historical-reconstruction",
+        "tier1_stored_tick": 200000,
+        "tier1_payload_blake3": "82b0d3a34dc0988245ebda44d8abd6c130cd1a708b753b05b469ed9f43a6927b"
+      },
+      {
+        "tick": 216576,
+        "cell_count": 2562,
+        "sample_17": {
+          "crust_age_myr": 0.0,
+          "elevation_m": 5.110093,
+          "ice_m": 0.0,
+          "ir_umol": 0,
+          "plate": 1,
+          "precipitation_umol_day": 456031005,
+          "runoff_umol_day": 477891434,
+          "temperature_k": 281.8925420751153,
+          "vent": false
+        },
+        "source": "historical-reconstruction",
+        "tier1_stored_tick": 215040,
+        "tier1_payload_blake3": "1bf0fc66252fb19c8ac3461ce35d502037ebb28071718e7bea4d9da659c35f36"
+      }
+    ],
+    "frame_body_blake3": [
+      "3ab3ad8a6071618b5ce7ce66e14f4219b84dff18fd334280d8387eafd97e61c4",
+      "9f77c53009f7c4bffd34d67cf93c2e957eca3023060a910a0f678b67573da937"
+    ]
+  },
+  "microscopy_host_tissue_stream": true,
+  "microscopy_observable": "host organic micromoles",
+  "molecular_viral_microscopy": false,
+  "molecular_viral_fork": false,
+  "unverified_in_this_soak": [
+    "molecular viral fork",
+    "drill-core fossil stratigraphy",
+    "ancestor resurrection assay"
+  ],
+  "original_gate_certified": false
+}

@@ -1,0 +1,111 @@
+# Acceptance contract. Conjunctive within and across gates. Missing evidence fails closed.
+version = 1
+original_gate_requirements = "All Phase A hard clauses of the supplied specification apply, including qualitative requirements. Report-only outcomes have no threshold."
+[gate1]
+atomic_drift = 0
+threads = [1,4,16]
+observer_ticks = 5000
+l2_invariance_years = 10
+invalid_clocks_min = 3
+ablation_sigma_gt = 5
+mutation_kill_fraction_min = 0.70
+targeted_mutants_min = 30
+mutants_max = 150
+[gate1.cpu]
+free = 4096
+sessile = 16384
+overrun_factor_max = 1.5
+reference_cores = 8
+ticks_per_second_min = 400
+phase_core_ms = [8,3,3,1,1,1,1,1,1]
+[gate1.development]
+radial_order_min = 4
+symmetry_min = 0.9
+strahler_min = 3
+branches_min = 15
+modules_min = 4
+mineral_min = 0.4
+limbs_min = 4
+joints_min = 2
+morphotypes_min = 300
+steps_max = 3
+seeds = 10
+[gate1.physics]
+frictionless_com_m_lt = 1e-6
+traction_body_lengths_min = 0.5
+scallop_fraction_lt = 0.01
+carry_body_lengths_min = 0.3
+momentum_error_max = 1e-9
+detach_rel_error = 0.05
+modal_deflection_rel_error = 0.10
+modal_frequency_rel_error = 0.05
+water_rel_error = 0.02
+land_ticks_min = 20000
+buoyancy_rel_error = 0.02
+[gate1.senses]
+sound_rel_error = 0.03
+ridge_db_min = 10
+energy_error_max = 1e-9
+chroma_sigma_gt = 5
+learning_ticks = 20000
+mse_ratio_max = 0.5
+disabled_ratio_min = 0.9
+reafference_ratio_max = 0.5
+[gate1.disease]
+binding_ratio_min = 50
+repeat_clearance_ratio_max = 0.5
+disabled_ratio_min = 0.9
+[gate1.geo]
+hysteresis_min = 0.03
+windward_ratio_min = 2.0
+moisture_slope = [0.06,0.075]
+plate_rad_error = 1e-9
+ridge_age_rho_min = 0.8
+convergent_peak_fraction_min = 0.70
+rift_vent_fraction_min = 0.80
+crater_rel_error = 0.02
+wave_speed_rel_error = 0.05
+par_rel_error = 0.02
+[gate2.a]
+seed = 20261126
+ticks = 200000
+calibration_ticks = 15000
+calibration_points = 6
+motility_drift_ratio_gt = 3
+taxis_gain_gt = 0
+ingested_fraction_gt = 0.5
+nodes_min = 3
+clades_min = 3
+disparity_initial_min = 3
+disparity_control_min = 2
+clusters_min = 2
+[gate2.b]
+model_years = 20000
+land_assembly_fraction = 0.6
+dip_p_lt = 0.01
+young_crust_fraction_min = 0.95
+young_crust_age_myr_lt = 200
+orbital_spectral_power_min = 5
+hack_exponent = [0.45,0.70]
+[gate2.c]
+ticks = 60000
+natural_prevalence_trigger = 0.05
+persistence_ticks_min = 30000
+omega_p_lt = 0.05
+[gate2.d]
+ticks = 262144
+npp_drop_min = 0.5
+drop_window_ticks = 30000
+recovery_optical_depth = 0.5
+community_sigma_gt = 5
+[gate3]
+live_ticks_min = 100000
+wall_seconds_min = 300
+rss_sample_seconds = 5
+rss_drift_percent_per_min_max = 0.5
+rss_band_fraction_max = 0.10
+orbital_bps_max = 256000
+macro_bps_max = 2000000
+slowmo_rate = 0.05
+slowmo_lag_s_gt = 45
+checkpoint_names = ["canonical-200k","terrestrial-rain-river","snowball-glacier","lip-eruption","bolide-impact","viral-2c","forked-twin"]

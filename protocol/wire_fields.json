@@ -1,0 +1,38 @@
+{
+  "1": {
+    "units": "K",
+    "sample": "local surface temperature",
+    "id": "mesh cell"
+  },
+  "2": {
+    "units": "nodes",
+    "sample": "developed node count",
+    "id": "organism"
+  },
+  "3": {
+    "units": "m",
+    "sample": "interpolated bed elevation",
+    "id": "mesh cell"
+  },
+  "4": {
+    "units": "micromol per model day",
+    "sample": "precipitation",
+    "id": "mesh cell"
+  },
+  "5": {
+    "units": "micromol",
+    "sample": "organic tissue stock",
+    "id": "organism",
+    "coverage": "host tissue only"
+  },
+  "6": {
+    "units": "Pa",
+    "sample": "RMS of local receptor bands",
+    "id": "organism"
+  },
+  "7": {
+    "units": "normalized sensor amplitude",
+    "sample": "local prediction error",
+    "id": "organism"
+  }
+}

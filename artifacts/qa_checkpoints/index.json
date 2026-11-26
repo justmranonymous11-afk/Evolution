@@ -1,0 +1,62 @@
+[
+  {
+    "name": "canonical-200k",
+    "file": "canonical-200k.gnsz",
+    "tick": 200000,
+    "seed": 20261126,
+    "state_blake3": "1e36dbb778522ea26a0751894f7cb877f034c353be363d09e6fa6d08f31255dc",
+    "file_blake3": "8134e02fb0f51eedcdfd8d75eaa5277be7834b73cc60aa657563db1450339f6b",
+    "provenance": "Full individual-based evolution from the eight paid one-node founders, frozen exactly at tick 200000. Emergence assessed separately.",
+    "certified": false
+  },
+  {
+    "name": "forked-twin",
+    "file": "forked-twin.gnsz",
+    "tick": 200256,
+    "seed": 20261126,
+    "state_blake3": "7903bf5b172aed1b63506344fd4318efbabba138dee9183c28c73143e897a2b5",
+    "file_blake3": "5f09ed5a77d3ce0786e12ad3899af2386c1bbb95c424180158d46291c48f03ff",
+    "provenance": "Unintervened deterministic fork 256 ticks after the 200k checkpoint.",
+    "certified": false
+  },
+  {
+    "name": "bolide-impact",
+    "file": "bolide-impact.gnsz",
+    "tick": 200257,
+    "seed": 20261126,
+    "state_blake3": "14bc92ff195c566e32b5292203d7056dc9c1fc01842138315724cdb4a27f9538",
+    "file_blake3": "9fcd435c4c82a7cb6c46fbb5d401e150c406144016c4e873046de7518e8a24f9",
+    "provenance": "Paired impact twin at end of its finite 256-tick plume injection. Ir, transmitted PAR and dust are simulated.",
+    "certified": false
+  },
+  {
+    "name": "lip-eruption",
+    "file": "lip-eruption.gnsz",
+    "tick": 232768,
+    "seed": 20261126,
+    "state_blake3": "76fadbce31d87822780d3f3ebe321bf2763a8503bf0475693810eafc203a00b3",
+    "file_blake3": "c860a9edff1e6fccc76781dcafa51447895d1708b4a21f63d44c8defede436a1",
+    "provenance": "Paired mantle-plume twin at day two of its six-day progressive release.",
+    "certified": false
+  },
+  {
+    "name": "snowball-glacier",
+    "file": "snowball-glacier.gnsz",
+    "tick": 724288,
+    "seed": 20261126,
+    "state_blake3": "d4cd2c08c2f2c8d09c5c91c152e907c0e8d0664f9fe8b28bb402c241e2cf12f3",
+    "file_blake3": "d0f2569b92d8bebd1f9320882e1154b2c25fb9b9106047762aebc5bdb7d17b54",
+    "provenance": "Labelled reduced-luminosity fork after 32 days. All climate bands below freezing and nonzero ice inventory. Forced cold-state diagnostic.",
+    "certified": false
+  },
+  {
+    "name": "terrestrial-rain-river",
+    "file": "terrestrial-rain-river.gnsz",
+    "tick": 220000,
+    "seed": 20261126,
+    "state_blake3": "4c1677de66904768f36fca841d5fe7ce7e7168f6cf1954f6f7e53aadcf9b319d",
+    "file_blake3": "6da375c2e2da24ecf43930819643db78e0cb7fea96993be7b66cd21c2a0d2a92",
+    "provenance": "Introduced developmental fixture on a real, above-water Priority-Flood catchment. Site had rainfall and runoff at export after 20000 live ticks; organism hydration, air respiration and contact motion persisted.",
+    "certified": false
+  }
+]

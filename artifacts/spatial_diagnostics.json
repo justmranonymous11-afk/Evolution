@@ -1,0 +1,31 @@
+{
+  "age_ridge_spearman": 0.4037580515050774,
+  "age_ridge_threshold_met": false,
+  "age_sample": "submerged cells",
+  "atomic_drift": [
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0"
+  ],
+  "convergent_neighborhood": "point or immediate mesh neighbor",
+  "grid_cells": 2562,
+  "initialization": "planetary mechanism fixture",
+  "model_years": 128,
+  "peak_convergence_fraction": 0.5,
+  "peak_convergence_threshold_met": false,
+  "peak_cut": "ceil(N*0.01) highest cells",
+  "ridge_distance": "shortest path in cell adjacency",
+  "seed": 20261126,
+  "submerged_cells": 1826,
+  "tick": 67108864,
+  "top_cells": 26,
+  "top_cells_near_convergence": 13,
+  "vent_cells": 198,
+  "vent_cells_within_one_edge_of_rift": 198,
+  "vent_note": "vents are assigned by divergent margin state in this model; this diagnostic tests localization only"
+}

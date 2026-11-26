@@ -1,0 +1,74 @@
+{
+  "deep_time": {
+    "years": 20000,
+    "geological_years": 400000000,
+    "orbital_years": 20000000,
+    "assembly_breakup_crossings": 97,
+    "young_oceanic_area_fraction": 1.0,
+    "dip": 0.03427689727319388,
+    "dip_p": 0.0,
+    "hack_h": 0.6865492091805531,
+    "hack_r_squared": 0.8497546517636018,
+    "river_mouths": 150,
+    "ice_spectrum": {
+      "23000": {
+        "power_relative_to_local_median": 12665.036112717955,
+        "period_orbital_years": 22988.505747126437,
+        "interior_peak": true
+      },
+      "41000": {
+        "power_relative_to_local_median": 11028.02431595757,
+        "period_orbital_years": 41025.64102564102,
+        "interior_peak": true
+      }
+    },
+    "post_transient_model_years": 16000,
+    "nonzero_annual_ice_after_transient": 16000,
+    "atomic_drift": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "wall_seconds": 39.838421653
+  },
+  "disparity_vs_initial": 1.322031801973865,
+  "disparity_vs_control": 1.4872857772205992,
+  "cataclysm": {
+    "impact": {
+      "npp_ratio_first_day": -0.06572769953051644,
+      "npp_ratio_last_day": null,
+      "npp_umol_first_day": [
+        -182.0,
+        2769.0
+      ],
+      "npp_umol_last_day": [
+        0.0,
+        0.0
+      ],
+      "dust_tau_last_day_start": 0.018915852708885267,
+      "end_ir_umol": 65219,
+      "cumulative_excess_deaths": -2085,
+      "max_absolute_par_error": 1.1102230246251565e-16
+    },
+    "lip": {
+      "minimum_delta_temperature_k": -6.825732547610869,
+      "final_delta_temperature_k": -3.9450195513918516,
+      "peak_sulfate_tau": 0.666654940677401,
+      "final_delta_air_co2": 1010800000,
+      "final_delta_air_o2": -131072,
+      "final_delta_calcite_saturation": -2.417679857034531e-13,
+      "final_delta_biomass": 0
+    }
+  },
+  "biomass_twin_effect": {
+    "pairs": 12,
+    "mean_difference": -164.0,
+    "sample_sd": 334.1031413963495,
+    "abs_mean_over_sd": 0.4908663813054226
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "name":"Genesis sampled fields","version":1,"endianness":"little",
+  "header":[["magic","ascii[4]","GNS2"],["version","u8",1],["channel","u8"],["reserved","u16",0],["world","u32"],["tick","u64"],["count","u32"]],
+  "sample":[["id","u32"],["value","finite f64"]],
+  "max_samples":4096,"header_bytes":24,"sample_bytes":12,"trailing_bytes":"reject",
+  "channels":{"1":"orbital","2":"macro","3":"geology","4":"weather","5":"microscopy","6":"acoustic","7":"predictive"}
+}

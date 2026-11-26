@@ -1,0 +1,78 @@
+{
+  "cell": 1837,
+  "drift": [
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0"
+  ],
+  "exported": true,
+  "id": 822,
+  "land": {
+    "age_ticks": 20000,
+    "cell": 1837,
+    "cell_area_m2": 35.60993010016574,
+    "contact_steps": 20000,
+    "cuticle": 0.9594844875604662,
+    "displacement_m": -18.606005649999272,
+    "dry_fraction": 0.3659205062383248,
+    "expired_water_umol": 119,
+    "gait": {
+      "center_m": -18.606005649999272,
+      "contact_impulse_ns": -0.00003028685086194824,
+      "foot_positions_m": [
+        -18.64657581449264,
+        -18.59464600394113
+      ],
+      "length_m": 0.05192981055155437,
+      "normal_n": [
+        0.0029362007871,
+        0.010486431382500001
+      ],
+      "phase": 6.2831853071760335,
+      "relative_m": [
+        -0.040570164493367256,
+        0.011359646058142832,
+        0.004868419739204072
+      ],
+      "relative_v": [
+        -0.08492656540259147,
+        0.008176335224639786,
+        0.012791705029658651
+      ],
+      "separation_m": 0.05192981055151009,
+      "speed_ms": -0.008172379946980859
+    },
+    "invagination": 0.9499291529225282,
+    "muscle_cost_uj": 460044,
+    "oxygen_credit": 2.0,
+    "precipitation_umol_day": 626116570,
+    "rain_fraction": 0.9752729447969376,
+    "received_rain_umol": 42,
+    "received_runoff_umol": 49,
+    "relative_humidity": 0.9827765570473973,
+    "respired_umol": 28,
+    "runoff_fraction": 0.8665526548217835,
+    "runoff_umol_day": 1087723047,
+    "surface_area_m2": 0.002432469846547383,
+    "temperature_k": 302.1848983595088,
+    "water_umol": 72000
+  },
+  "start_tick": 200000,
+  "tick": 220000,
+  "weather": {
+    "crust_age_myr": 0.0,
+    "elevation_m": 0.302149,
+    "ice_m": 0.0,
+    "ir_umol": 0,
+    "plate": 5,
+    "precipitation_umol_day": 626116570,
+    "runoff_umol_day": 1087723047,
+    "temperature_k": 302.1848983595088,
+    "vent": false
+  }
+}

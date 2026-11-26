@@ -1,0 +1,41 @@
+[
+  {
+    "implementation": "Original writer",
+    "seconds": 300.00290395800016,
+    "live_ticks": {
+      "0": 153600,
+      "1": 153600,
+      "2": 153600
+    },
+    "post_warmup_seconds": 30,
+    "rss_slope_percent_minute": 0.9028201889470648,
+    "max_relative_rss_deviation": 0.0818608812346231,
+    "peak_rss_bytes": 18382848
+  },
+  {
+    "implementation": "Cache limits and snapshot trimming",
+    "seconds": 300.00287517599963,
+    "live_ticks": {
+      "0": 153600,
+      "1": 153600,
+      "2": 153600
+    },
+    "post_warmup_seconds": 30,
+    "rss_slope_percent_minute": 0.8296409865264724,
+    "max_relative_rss_deviation": 0.1003070624360286,
+    "peak_rss_bytes": 16146432
+  },
+  {
+    "implementation": "Persistent compression buffers and bounded allocator arenas",
+    "seconds": 300.003134307,
+    "live_ticks": {
+      "0": 153600,
+      "1": 153600,
+      "2": 153600
+    },
+    "post_warmup_seconds": 30,
+    "rss_slope_percent_minute": 2.954399618675103,
+    "max_relative_rss_deviation": 0.09653579676674362,
+    "peak_rss_bytes": 17743872
+  }
+]

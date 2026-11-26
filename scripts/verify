@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PYTHONPATH="${PYTHONPATH:-}"
+if [[ -d /tmp/genesis-tools/python ]]; then export PYTHONPATH="/tmp/genesis-tools/python:$PYTHONPATH"; fi
+out=${1:-$(mktemp -d -t genesis-phase-a-XXXXXX)}
+mkdir -p "$out"
+out=$(realpath "$out")
+if [[ -e "$out/canonical.sqlite" ]]; then echo "Use a fresh evidence directory to preserve the existing run." >&2; exit 2; fi
+echo "Evidence directory $out"
+scripts/heavy cargo build --locked --release --workspace
+scripts/unit "$out"
+GENESIS_EVIDENCE_DIR="$out" python scripts/static_audit.py
+GENESIS_EVIDENCE_DIR="$out" scripts/heavy target/release/mutations
+scripts/heavy target/release/verification --out "$out" mechanisms
+scripts/heavy target/release/verification --out "$out" evolution
+scripts/heavy target/release/verification --out "$out" audit
+scripts/heavy target/release/verification --out "$out" deep
+scripts/heavy target/release/verification --out "$out" replicates
+scripts/heavy cargo run --locked --release -p sim-geo --example spatial_diagnostics > "$out/spatial_diagnostics.json"
+scripts/heavy target/release/verification --out "$out" recovery-origin
+scripts/heavy python scripts/server_evidence.py recovery --out "$out"
+scripts/heavy python scripts/server_evidence.py soak --out "$out"
+scripts/heavy python scripts/lab_evidence.py --out "$out"
+scripts/heavy python scripts/benchmark.py --out "$out"
+python scripts/plot_evidence.py --out "$out"
+python scripts/assess.py --out "$out" --report "$out/report"

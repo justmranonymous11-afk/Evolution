@@ -1,0 +1,160 @@
+{
+  "measurement_checks": {
+    "l5_pending_sigkill_replay": true,
+    "quarantine_isolation": true,
+    "historical_http_forks": true,
+    "private_ancestor_competition": true
+  },
+  "ancestor_assay": {
+    "short_undefined_ratio_pass": true,
+    "competition": {
+      "ancestry": {
+        "present_pair": [
+          {
+            "first_child_id": 9,
+            "present_id": 9
+          },
+          {
+            "first_child_id": 14,
+            "present_id": 14
+          }
+        ],
+        "present_replay_blake3": "4ad3faa1d05b322810bb9e6f0e57c7c5b9e48c13a9fa0197a6d9f4f6c6d0825c",
+        "relationship": "pairwise MRCA",
+        "replayed_ticks": 2000
+      },
+      "assay_ticks": 8000,
+      "atomic_drift": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "cohort_deaths": [
+        1,
+        1
+      ],
+      "cohort_order": [
+        "historical",
+        "contemporary"
+      ],
+      "descendant_births": [
+        0,
+        0
+      ],
+      "end_counts": [
+        1,
+        1
+      ],
+      "end_state_blake3": "6754b131942d94ad290d85641c261f137d4aa83f7b09aca83f18687f375e18bc",
+      "fitness_definition": "ln(N_historical_end/N_historical_start) / ln(N_contemporary_end/N_contemporary_start)",
+      "founder_ids": [
+        [
+          16,
+          19
+        ],
+        [
+          17,
+          18
+        ]
+      ],
+      "funding": "Each founder receives 24 organic micromoles. Oxidation of one additional organic micromole pays synthesis and ATP. Detritus and mobilizable living reserves fund both cohorts.",
+      "genome_blake3": [
+        "1e2b3194afd06c6efd9273d0bc08e008fdb12897c1d201cd7bb8a5392c1e662e",
+        "1e2b3194afd06c6efd9273d0bc08e008fdb12897c1d201cd7bb8a5392c1e662e"
+      ],
+      "historical_tick": 0,
+      "initial_counts": [
+        2,
+        2
+      ],
+      "log_population_growth": [
+        -0.6931471805599453,
+        -0.6931471805599453
+      ],
+      "present_tick": 2000,
+      "relative_fitness_w": 1.0,
+      "site_pairing": "Both genotypes start at each of the same two marine sites. Founder insertion order alternates between sites.",
+      "source_organism_ids": [
+        1,
+        9
+      ],
+      "source_world_hashes": [
+        "286ce9de71b7c34a678450ead015276a7d3710d473f21b68d14916c46d53b4e4",
+        "4ad3faa1d05b322810bb9e6f0e57c7c5b9e48c13a9fa0197a6d9f4f6c6d0825c"
+      ],
+      "surviving_founders": [
+        1,
+        1
+      ],
+      "undefined_ratio_reason": null
+    },
+    "pass": true,
+    "pairwise_mrca_verified": true
+  },
+  "historical_forks": {
+    "fork_tick": 200113,
+    "checked_tick": 201313,
+    "fork_ids": [
+      1,
+      2,
+      3
+    ],
+    "origin_hashes": [
+      "82370450674df9a6ac94ce55324a9f1696ff7d13668140cde815c677c18481e8",
+      "82370450674df9a6ac94ce55324a9f1696ff7d13668140cde815c677c18481e8",
+      "82370450674df9a6ac94ce55324a9f1696ff7d13668140cde815c677c18481e8"
+    ],
+    "state_hashes": [
+      "cb590c631e5768b4aacdcf2584d930a49e773a35cd5cd588a4add283be01961b",
+      "cb590c631e5768b4aacdcf2584d930a49e773a35cd5cd588a4add283be01961b",
+      "cb590c631e5768b4aacdcf2584d930a49e773a35cd5cd588a4add283be01961b",
+      "dcc242ad2a1a172fa124f13cdba4e7f451ae7b908e7340222bfbfce8cab8a93b"
+    ],
+    "canonical_no_forks_hash": "cb590c631e5768b4aacdcf2584d930a49e773a35cd5cd588a4add283be01961b",
+    "cap_refusal": "custom world limit reached",
+    "identical_replay_pass": true,
+    "isolated_intervention_pass": true
+  },
+  "kill_signal": 9,
+  "persisted_pending_snapshot": [
+    524288,
+    "0035cd64c36525cab194c201fee1c412e3fbd529d1d6501cedc4cc88e9abb702"
+  ],
+  "pending_jobs": [
+    [
+      524288,
+      526336
+    ],
+    [
+      524288,
+      532480
+    ],
+    [
+      524288,
+      589824
+    ]
+  ],
+  "commit_tick": 589824,
+  "reference": "80c2af89f4cd2a6c24028b32c026b590a80d43540a183f7c284768fd5e9817ef",
+  "recovered": "80c2af89f4cd2a6c24028b32c026b590a80d43540a183f7c284768fd5e9817ef",
+  "quarantine": [
+    [
+      0,
+      "canonical",
+      200832,
+      null
+    ],
+    [
+      1,
+      "impact-custom",
+      200384,
+      "custom tick failure"
+    ]
+  ],
+  "unaffected_canonical": "23c64342d799526d86ded982c4a2f44f04012162c591613111318e0e612604c2"
+}

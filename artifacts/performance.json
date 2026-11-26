@@ -1,0 +1,10 @@
+{
+  "ticks": 100000,
+  "wall_seconds": 1.0186400910001794,
+  "cpu_seconds": 0.522816,
+  "ticks_per_second": 98170.10039513788,
+  "core_ms_per_tick": 0.005228159999999999,
+  "max_rss_bytes": 21045248,
+  "load": "actual evolved world, including persistence and startup",
+  "saturation_fixture": false
+}

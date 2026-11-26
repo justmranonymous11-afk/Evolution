@@ -1,0 +1,138 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.11s
+     Running unittests src/lib.rs (target/release/deps/protocol-1a6842929c5ec528)
+
+running 2 tests
+test tests::clocks ... ok
+test wire::tests::vectors ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/release/deps/sim_geo-5367bbf3d666d4b5)
+
+running 9 tests
+test insolation::tests::poles_equator_and_spherical_energy_integral ... ok
+test tests::baroclinic_forcing ... ok
+test tests::event_duration_mass_and_forcing ... ok
+test tests::frozen_input_replay ... ok
+test tests::geometry_and_rotation ... ok
+test tests::integer_sea_volume_residual ... ok
+test tests::jump_matches_dense ... ok
+test tests::runoff_outlet_closure ... ok
+test tests::ten_year_weather_invariance ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+     Running unittests src/lib.rs (target/release/deps/sim_life-ebf34a391a91afaa)
+
+running 18 tests
+test competition_tests::founders_are_paired_and_paid ... ok
+test development::tests::radial_and_branch_graphs ... ok
+test development::tests::zygotes_and_tissues ... ok
+test hull::tests::radial_and_bilateral_hulls_have_one_closed_surface ... ok
+test land::tests::horizontal_momentum_requires_ground_traction ... ok
+test mechanics::tests::immersion_and_evaporation ... ok
+test mechanics::tests::inertial_com_and_rest ... ok
+test mechanics::tests::sticking_contact_is_momentum_neutral_and_breaks ... ok
+test reactions::tests::reactions_are_atomic ... ok
+test senses::tests::efference_copy_in_unpredictable_replay ... ok
+test senses::tests::periodic_learning_with_ablations ... ok
+test senses::tests::photons_sounds_electric ... ok
+test terrestrial_tests::failed_install_does_not_create_matter ... ok
+test terrestrial_tests::serializable_land_fork_survives_twenty_thousand_ticks ... ok
+test tests::living_subaccounts_and_atp_close ... ok
+test tests::reproduction_control ... ok
+test tests::shadow_reduces_photochemical_input ... ok
+test tests::zero_input_cannot_bootstrap ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+
+     Running unittests src/lib.rs (target/release/deps/sim_patho-02d4f106dd9212e4)
+
+running 1 test
+test tests::pulse_returns_all_atoms ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/release/deps/sim_world-b6c0245fa1249d5a)
+
+running 1 test
+test flux::tests::spherical_pulse ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (target/release/deps/verification-25794ccf4967a555)
+
+running 1 test
+test gates_still_frozen ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/mutations.rs (target/release/deps/mutations-68bb0a964ea718f9)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/release/deps/verification-fcdb3d33ae90fe1a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/release/deps/world_server-3e7c6beffa0d4867)
+
+running 2 tests
+test ancestry::tests::private_assay_counts_descendants_and_undefined_growth ... ok
+test history::tests::two_tier_atomic_history ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running unittests src/main.rs (target/release/deps/world_server-18d67f57c45fee8b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests protocol
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests sim_geo
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests sim_life
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests sim_patho
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests sim_world
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests verification
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests world_server
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+typescript wire vectors passed

@@ -1,0 +1,34 @@
+{
+  "async_plate_commit": [
+    "5f17251abddf0482335579f547cd8c5fefee0efb582f92efbdb211bb86df64e4",
+    "5f17251abddf0482335579f547cd8c5fefee0efb582f92efbdb211bb86df64e4",
+    "5f17251abddf0482335579f547cd8c5fefee0efb582f92efbdb211bb86df64e4"
+  ],
+  "atomic_drift": [
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0"
+  ],
+  "checkpoint_corruption_rejected": true,
+  "coarse_10_years": [
+    "d090d434e338e5a4128894f5bcace795088ab60182798544391cfddc97e1f8fc",
+    "d090d434e338e5a4128894f5bcace795088ab60182798544391cfddc97e1f8fc"
+  ],
+  "observer_5000": "746818c6bf1752d02dfbc2520fe42c0beee8c807dd27b2b2964c9ad52d08297f",
+  "orbital_samples_at_5000": 8,
+  "state_5000": [
+    "746818c6bf1752d02dfbc2520fe42c0beee8c807dd27b2b2964c9ad52d08297f",
+    "746818c6bf1752d02dfbc2520fe42c0beee8c807dd27b2b2964c9ad52d08297f",
+    "746818c6bf1752d02dfbc2520fe42c0beee8c807dd27b2b2964c9ad52d08297f"
+  ],
+  "threads": [
+    1,
+    4,
+    16
+  ]
+}

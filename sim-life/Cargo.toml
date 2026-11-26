@@ -1,0 +1,11 @@
+[package]
+name = "sim-life"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+protocol.workspace = true
+serde.workspace = true
+libm.workspace = true
+tracing.workspace = true
+[features]
+heavy = []

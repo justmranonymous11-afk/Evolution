@@ -1,0 +1,11 @@
+{
+  "superseded_run": {
+    "years": 20000,
+    "years_with_ice": [1,2,3,4,5,6,7,8,9],
+    "assembly_breakup_crossings": 58,
+    "hack_exponent": 0.67723374
+  },
+  "defect": "The initial shortwave approximation never represented polar night and lacked eccentric-distance forcing.",
+  "correction": "Integrate positive cosine of solar zenith between sunrise and sunset using orbital declination and distance. Check that globe-average insolation converges to one quarter of incident irradiance.",
+  "threshold_changes": []
+}

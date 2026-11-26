@@ -1,0 +1,18 @@
+[package]
+name = "sim-geo"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+protocol.workspace = true
+serde = { workspace = true, features = ["rc"] }
+libm.workspace = true
+rayon.workspace = true
+bincode.workspace = true
+
+[dev-dependencies]
+blake3.workspace = true
+serde_json.workspace = true
+
+[features]
+heavy = []

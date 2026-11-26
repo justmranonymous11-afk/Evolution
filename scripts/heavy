@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# Local toolchain fallback for this cloud workspace. Normal installations use PATH.
+if ! command -v cargo >/dev/null && [[ -x /tmp/genesis-tools/cargo/bin/cargo ]]; then
+  export CARGO_HOME=/tmp/genesis-tools/cargo RUSTUP_HOME=/tmp/genesis-tools/rustup
+  export PATH="$CARGO_HOME/bin:$PATH"
+fi
+export CARGO_BUILD_JOBS=4 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+exec flock /tmp/genesis_heavy.lock "$@"
