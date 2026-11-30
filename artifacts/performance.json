@@ -1,10 +1,86 @@
 {
-  "ticks": 100000,
-  "wall_seconds": 1.0186400910001794,
-  "cpu_seconds": 0.522816,
-  "ticks_per_second": 98170.10039513788,
-  "core_ms_per_tick": 0.005228159999999999,
-  "max_rss_bytes": 21045248,
-  "load": "actual evolved world, including persistence and startup",
-  "saturation_fixture": false
+  "free_organisms": 4096,
+  "host_parallel_saturated_tps": 20.8982812731024,
+  "host_rayon_threads": 12,
+  "live_evolved_ticks_per_second": 40.372958689834725,
+  "max_phase_overrun_factor": 4.795505859375,
+  "measured_8thread_saturated_tps": 31.959804154315115,
+  "measured_total_core_ms_per_tick": 49.183271874999996,
+  "overrun_factor_max": 1.5,
+  "passed": false,
+  "phases": [
+    {
+      "budget_core_ms": 8.0,
+      "measured_core_ms_per_tick": 38.364046875,
+      "overrun_factor": 4.795505859375,
+      "passed": false,
+      "phase": "xpbd"
+    },
+    {
+      "budget_core_ms": 3.0,
+      "measured_core_ms_per_tick": 5.29255625,
+      "overrun_factor": 1.7641854166666666,
+      "passed": false,
+      "phase": "brains"
+    },
+    {
+      "budget_core_ms": 3.0,
+      "measured_core_ms_per_tick": 3.53175625,
+      "overrun_factor": 1.1772520833333333,
+      "passed": true,
+      "phase": "vision"
+    },
+    {
+      "budget_core_ms": 1.0,
+      "measured_core_ms_per_tick": 0.000171875,
+      "overrun_factor": 0.000171875,
+      "passed": true,
+      "phase": "acoustics"
+    },
+    {
+      "budget_core_ms": 1.0,
+      "measured_core_ms_per_tick": 0.48454375,
+      "overrun_factor": 0.48454375,
+      "passed": true,
+      "phase": "l1_flux"
+    },
+    {
+      "budget_core_ms": 1.0,
+      "measured_core_ms_per_tick": 0.198465625,
+      "overrun_factor": 0.198465625,
+      "passed": true,
+      "phase": "l2_weather"
+    },
+    {
+      "budget_core_ms": 1.0,
+      "measured_core_ms_per_tick": 0.01841875,
+      "overrun_factor": 0.01841875,
+      "passed": true,
+      "phase": "patho_field"
+    },
+    {
+      "budget_core_ms": 1.0,
+      "measured_core_ms_per_tick": 1.291790625,
+      "overrun_factor": 1.291790625,
+      "passed": true,
+      "phase": "bookkeeping"
+    },
+    {
+      "budget_core_ms": 1.0,
+      "measured_core_ms_per_tick": 0.001521875,
+      "overrun_factor": 0.001521875,
+      "passed": true,
+      "phase": "planet"
+    }
+  ],
+  "reference_cores": 8,
+  "sample_ticks": 32,
+  "saturated_ref_8core_tps": 162.6569297856417,
+  "saturation_fixture": true,
+  "sessile_flora": 16384,
+  "ticks_per_second_min": 400.0,
+  "total_budget_core_ms": 20.0,
+  "wall_seconds_1core": 1.6412133,
+  "wall_seconds_8threads": 1.0012577,
+  "wall_seconds_parallel": 1.5312264
 }

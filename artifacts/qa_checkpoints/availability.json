@@ -11,13 +11,12 @@
   "exported": [
     "canonical-200k",
     "forked-twin",
+    "viral-2c",
     "bolide-impact",
     "lip-eruption",
     "snowball-glacier",
     "terrestrial-rain-river"
   ],
-  "missing": [
-    "viral-2c"
-  ],
+  "missing": [],
   "endpoint_manifest": "index.json"
 }

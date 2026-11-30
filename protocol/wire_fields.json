@@ -1,38 +1,37 @@
 {
   "1": {
-    "units": "K",
-    "sample": "local surface temperature",
-    "id": "mesh cell"
+    "channel": "orbital",
+    "gns2_scalar": "surface temperature (K) by cell",
+    "gns3_structured": "global sea_level_m, t_star_k, luminosity, subsolar[3], tau_dust, tau_so2, ch4_co2_ratio, SimilarityFrame, TimeScales + per-cell temp_ck, elev_mm, ice_mm, biomass_q, albedo_q, cloud_q, precip_q, flow_uv, wind_uv"
   },
   "2": {
-    "units": "nodes",
-    "sample": "developed node count",
-    "id": "organism"
+    "channel": "macro",
+    "gns2_scalar": "developed node count by organism",
+    "gns3_structured": "AOI articulated organisms (3D node pos/radius/parent/v_mem/mineral/8-tissue simplex, webs, pigment_nm, chromo_rgba, biolum_rgb, gut/atp) + modal sessile flora (K=4 modes + flow) + movable PhysicalProps"
   },
   "3": {
-    "units": "m",
-    "sample": "interpolated bed elevation",
-    "id": "mesh cell"
+    "channel": "geology",
+    "gns2_scalar": "interpolated bed elevation (m) by cell",
+    "gns3_structured": "active impact stage/crater/shockwave/tsunami + per-cell elev_mm, plate_id, flags, age_kyr, orogeny_q, river_q, lava_flux, lava_temp_k, ash_q"
   },
   "4": {
-    "units": "micromol per model day",
-    "sample": "precipitation",
-    "id": "mesh cell"
+    "channel": "weather",
+    "gns2_scalar": "precipitation (umol/day) by cell",
+    "gns3_structured": "per-cell precip_mm_h, snow_frac_q, rh_q, wind_uv, cloud_tau, wave_h_m"
   },
   "5": {
-    "units": "micromol",
-    "sample": "organic tissue stock",
-    "id": "organism",
-    "coverage": "host tissue only"
+    "channel": "microscopy",
+    "gns2_scalar": "total host organic + mobile-element load by organism",
+    "gns3_structured": "simulated confocal host_id, probe_a/b u64, self_tag u64, 8-slot memory, per-voxel DAPI tissue, Cy5 immune effectors, and per-strain (id, epitope u64, load)"
   },
   "6": {
-    "units": "Pa",
-    "sample": "RMS of local receptor bands",
-    "id": "organism"
+    "channel": "acoustic",
+    "gns2_scalar": "RMS acoustic pressure (Pa) by organism",
+    "gns3_structured": "8-band L/R binaural spectrum, bearing_rad, ILD, ITD, 3D electro & magnetic vectors, active vocal wavefront emitter rings"
   },
   "7": {
-    "units": "normalized sensor amplitude",
-    "sample": "local prediction error",
-    "id": "organism"
+    "channel": "predictive",
+    "gns2_scalar": "prediction error norm by organism",
+    "gns3_structured": "efference/exafference error, DA/NE modulators, weight delta norm, 16 eye hexels, aligned s_t / s_hat_t / e_t vectors"
   }
 }

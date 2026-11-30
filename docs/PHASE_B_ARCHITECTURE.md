@@ -1,0 +1,63 @@
+# Genesis Engine v2.1 — Phase B Architecture & Gate 4/5 Blueprint
+
+Distilled from the pre-implementation architectural audit (`carbon-arch`, `gemini-4-carbon-high`) and verified against the live Rust wire protocol (`protocol/src/wire.rs`, `sim-life/src/lib.rs`, `world-server/src/main.rs`).
+
+---
+
+## 1. Required `world-server` Readiness Patch (Before `web-client` Dev)
+Keep all existing Gate 3 endpoints 100% compatible and re-verify `server_evidence.py recovery` after patching:
+
+1. **Single-Port Static Asset Hosting (`--static-dir`)**:
+   - Add `--static-dir <path>` CLI flag (optional; serves `web-client/dist` via Axum 0.8 `.fallback(get(serve_static))`).
+   - Canonicalize path (`fs::canonicalize`) with strict prefix check against `static_dir` (prevent path traversal).
+   - SPA fallback to `index.html` ONLY on non-`/api/` and non-`/ws` extensionless paths.
+   - Explicit MIME headers: `.js`/`.mjs` → `text/javascript; charset=utf-8`, `.wasm` → `application/wasm`, `.css` → `text/css; charset=utf-8`.
+2. **Bounded Replaceable QA Checkpoint Slot (`world = 999`)**:
+   - Do **NOT** load Views 7–11 via `/api/forks` (`ids.len() < 4` is Gate-3 tested) or step `bolide-impact.gnsz` at 512 TPS (it would blow past the active crater/plume before capture).
+   - Add `qa_world: RwLock<Option<(String, bool /*paused*/, SharedWorld)>>` activated by `POST /api/qa/activate/{name}` (`{"paused": true}` default, optional `{"step_ticks": k}`), validated via `checkpoints::load(&s.dir, &entry)`.
+   - Route `/ws?world=999`, `/api/globe/999/...`, `/api/site/999/...`, `/api/drill/999/...`, `/api/organism/999/...`, `/api/microscopy/confocal`, `/api/lab/imagination`, `/api/lab/causal` through a shared `get_world_or_qa(world_id)` helper.
+3. **`GET /api/organisms/{world}` Endpoint**:
+   - Returns real live `(id, cell, nodes, viral_load, strain_epitopes)` from `w.life.organisms` + `w.patho.hosts` (needed for View 11 multi-host confocal microscopy Spearman `rho >= 0.9` across 5 real infected hosts when `world = 999` is unpacked from `viral-2c.gnsz`).
+4. **AOI Streaming Parameter on `/ws` (`aoi_cell: Option<u16>`)**:
+   - `macro_packet` slices `organisms.skip(start).take(512)` on `(cell, id)`-sorted organisms. With `~5,000` organisms, `start=0` only covers cells `0..~280`.
+   - Compute `start = w.life.organisms.partition_point(|o| o.cell < aoi).saturating_sub(count / 4)` so zooming into any reef/vent/shore cell `0..2561` streams local organisms in real time.
+
+---
+
+## 2. Live Wire Pitfalls to Guard in `web-client`
+1. **Juvenile `webs` Index Guard**: `OrganismWire.nodes` sends `0..o.nodes` (`n_active`), while `webs` carries adult triangle indices. `sdfWorker.ts` MUST guard `ia < nodes.length && ib < nodes.length && ic < nodes.length` and `parent = n.parent < nodes.length ? n.parent : idx`.
+2. **Terrestrial vs Marine Z-Origin**: On subaerial cells (`elev_m >= sea_level_m`), place `node.pos[2] - min_foot_z` flush **on top of** live terrain `elev_m`; on submerged cells, render true 3D water-column depth (`o.position[2]` inside `[elev_m + r, sea_level_m - r]`, showcasing Slice 3's emergent lipid-floater vs mineral-sinker pelagic stratification!).
+3. **Live Benthic Sway & Abyssal Bioluminescence**:
+   - `MacroPacket.flora` receives live swaying `modal_sway` benthic kelp driven by shallow-water surge (`d(modes[0])/dt != 0` for Gate 4 Assertion #1 `flora sway cos >= 0.7`).
+   - `OrganismWire.biolum_rgb` + `v_mem_q` (wound depolarization glow!) + Forward+ hydrothermal vent blackbody/plume lights (`GeologyCellWire.flags & 8`) illuminate View 5 (zero pitch-black abyssal frames!).
+
+---
+
+## 3. Dual WebGPU (WGSL) + Full-Parity WebGL2 (GLSL ES 3.0) Rendering Stack
+- **Exact GNS3 v2 Binary Decoder**: Must decode all 7 channels byte-for-byte matching `protocol/golden_vectors/gns3_*.bin` (`verify.ts`). Zero mock/placeholder data anywhere.
+- **`RGBA16F` Core-Filterable Targets**: Never rely on `rgba32float` linear filtering (unfilterable in baseline WebGPU / SwiftShader WebGL2). Run 3-cascade `64x64` FFT ocean butterflies via integer `texelFetch`/`textureLoad` and write sampled wave/HDR/bloom/OIT targets in `RGBA16F`.
+- **Single-Blend Additive OIT (WebGPU + WebGL2 Parity)**: Use identical `(ONE, ONE)` additive blending on `RT0 = vec4(C * a * w, a * w)` and `RT1 = vec4(-log(max(1.0 - a, 1e-4)), thickness, 0, 0)`, recovering exact `revealage = exp(-RT1.r)` and translucent mesoglea optical thickness `RT1.g` without requiring `OES_draw_buffers_indexed`.
+- **Floating-Origin `f64` Camera (`80 m` globe to `10^-3 m` organism)**: Subtract camera `f64` position on CPU (`posF64 - camF64`), use `depth32float` / `DEPTH_COMPONENT32F` with adaptive `near = clamp(0.02 * camDist, 0.0002, 2.0), far = 600.0` (preserves hardware Early-Z). Support `?backend=webgpu|webgl2`.
+- **Welded SDF Organism Mesher (Web Worker) + Antipodal DQ Skinning**:
+  - Match `hull.rs`'s **Freudenthal 6-tet Marching Tetrahedra + `4.5*h` margin** (mathematically 0 boundary & 0 non-manifold edges).
+  - Tight AABB `[nx, ny, nz]` so slender 8:1 bodies still exceed `> 500` welded vertices.
+  - Antipodal quaternion sign alignment (`if (dot(dq_k.real, dq_0.real) < 0) dq_k = -dq_k`).
+  - 256 MB LRU GPU buffer cache (call `gl.deleteBuffer` / `gpuBuffer.destroy()` on eviction); pass `gut_fill_q`, `atp_norm_q`, `v_mem_q` as per-instance attributes.
+- **Zero-Taxon Biological Tissue Shading**:
+  - Shade strictly from per-vertex 11-channel tissue weights + Wyman 2013 analytical multi-Gaussian CIE 1931 `xyz` spectral reflectance from `pigment_nm` + subsurface scattering + iridescent cuticle/calcite sheen + `v_mem_q` bioelectric depolarization glow + `biolum_rgb`. NEVER branch shaders on any taxon/morphotype label!
+- **Planetary & Atmospheric Realism**:
+  - 2,562-cell icosphere CDLOD terrain (bathymetry, trenches, mid-ocean ridges, continental shelves, rivers, glaciers, sediment/ash/basalt strata, lava strictly gated on `lava_flux > 0`).
+  - Hillaire 2020 Rayleigh/Mie atmosphere with impact-winter attenuation `exp(-(tau_dust + 0.5*tau_so2)/max(mu_s, 0.25))` and low soot albedo `omega_0 ~ 0.30` (Gate 4 Assertion #6 `<= 0.6x` sky brightness).
+  - ACES Filmic tonemapping + half-res GTAO + bloom + physical DoF + volumetric underwater god-rays/caustics + Cinema Mode / Documentary Director + WebAudio sonification.
+- **Observatory Scientific HUD**:
+  - Scale Banner, Time-Lapse Console, Drill-Core Paleontology viewer, Muller/Clade Tree, Forking & Ancestor Resurrection Lab, Confocal Microscopy viewer (multi-host Spearman `rho >= 0.9`), and Data-True *Umwelt* panels (alpha `1.0`, integer rects, `imageSmoothingEnabled = false`, monotonic Viridis/Inferno LUT, `--force-color-profile=srgb`).
+
+---
+
+## 4. Gate 4 Offline Shader CI (`naga`) & 12-View Visual QA
+- Add `naga` (`wgsl-in` + `glsl-in`) to `verification/Cargo.toml` ONLY AFTER Phase A v2.1 certifies (refresh `Cargo.lock` once).
+- GLSL ES 3.00 rules for both `naga` and browser ANGLE: `#version 300 es` at byte 0, no `layout(binding = N)`, explicit float literals (`1.0`), `textureLod`/`textureSampleLevel` inside branches.
+- Capture all **12 `1600x900` views** sequentially against live `world-server --static-dir web-client/dist`, pass all automated render-truth pixel assertions, AND **visually inspect every single PNG via `read_file`** (iterating shaders/lighting/composition until genuinely AAA photorealistic!).
+
+## 5. Gate 5 Packaging
+- Reproducible `Dockerfile`, `docker-compose.yml`, `scripts/launch.py` (live-tested end-to-end; record `"docker_daemon_available"` honestly if Docker daemon is absent on host), `ARCHITECTURE.md`, `README.md`, and final all-green 5-gate `verification/report/subsystems.json` signed off by **Astra 6.2 + Sol 6.2 + Carbon**.

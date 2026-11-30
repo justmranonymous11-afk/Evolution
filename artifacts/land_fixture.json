@@ -1,5 +1,5 @@
 {
-  "cell": 1837,
+  "cell": 271,
   "drift": [
     "0",
     "0",
@@ -11,68 +11,68 @@
     "0"
   ],
   "exported": true,
-  "id": 822,
+  "id": 1826066,
   "land": {
     "age_ticks": 20000,
-    "cell": 1837,
-    "cell_area_m2": 35.60993010016574,
+    "cell": 271,
+    "cell_area_m2": 32.60110254377747,
     "contact_steps": 20000,
-    "cuticle": 0.9594844875604662,
-    "displacement_m": -18.606005649999272,
-    "dry_fraction": 0.3659205062383248,
-    "expired_water_umol": 119,
+    "cuticle": 0.9458357395146557,
+    "displacement_m": -8.186591388237247,
+    "dry_fraction": 0.4723706020927892,
+    "expired_water_umol": 2398,
     "gait": {
-      "center_m": -18.606005649999272,
-      "contact_impulse_ns": -0.00003028685086194824,
+      "center_m": -8.186591388237247,
+      "contact_impulse_ns": -0.000015168644615508564,
       "foot_positions_m": [
-        -18.64657581449264,
-        -18.59464600394113
+        -8.21840590289632,
+        -8.167633526384162
       ],
-      "length_m": 0.05192981055155437,
+      "length_m": 0.05077237651217802,
       "normal_n": [
-        0.0029362007871,
-        0.010486431382500001
+        0.005011977046492248,
+        0.008410949423107753
       ],
       "phase": 6.2831853071760335,
       "relative_m": [
-        -0.040570164493367256,
-        0.011359646058142832,
-        0.004868419739204072
+        -0.03181451465907309,
+        0.018957861853085442,
+        0.002142775467664608
       ],
       "relative_v": [
-        -0.08492656540259147,
-        0.008176335224639786,
-        0.012791705029658651
+        -0.031217652012077046,
+        0.009760452202283165,
+        0.0035761999682989987
       ],
-      "separation_m": 0.05192981055151009,
-      "speed_ms": -0.008172379946980859
+      "separation_m": 0.05077237651215853,
+      "speed_ms": -0.0097537719540399
     },
-    "invagination": 0.9499291529225282,
-    "muscle_cost_uj": 460044,
+    "invagination": 0.9651385097088323,
+    "muscle_cost_uj": 293112,
     "oxygen_credit": 2.0,
-    "precipitation_umol_day": 626116570,
-    "rain_fraction": 0.9752729447969376,
-    "received_rain_umol": 42,
-    "received_runoff_umol": 49,
-    "relative_humidity": 0.9827765570473973,
-    "respired_umol": 28,
-    "runoff_fraction": 0.8665526548217835,
-    "runoff_umol_day": 1087723047,
-    "surface_area_m2": 0.002432469846547383,
-    "temperature_k": 302.1848983595088,
+    "precipitation_umol_day": 31320258,
+    "rain_fraction": 0.5277551429335329,
+    "received_rain_umol": 126,
+    "received_runoff_umol": 2245,
+    "relative_humidity": 0.7955530524617883,
+    "respired_umol": 27,
+    "runoff_fraction": 0.07802696239875218,
+    "runoff_umol_day": 1507189377,
+    "surface_area_m2": 0.0032847269506435487,
+    "temperature_k": 290.54340032474295,
     "water_umol": 72000
   },
   "start_tick": 200000,
   "tick": 220000,
   "weather": {
-    "crust_age_myr": 0.0,
-    "elevation_m": 0.302149,
+    "crust_age_myr": 1427.243,
+    "elevation_m": 2.220405,
     "ice_m": 0.0,
     "ir_umol": 0,
-    "plate": 5,
-    "precipitation_umol_day": 626116570,
-    "runoff_umol_day": 1087723047,
-    "temperature_k": 302.1848983595088,
+    "plate": 4,
+    "precipitation_umol_day": 31320258,
+    "runoff_umol_day": 1507189377,
+    "temperature_k": 290.54340032474295,
     "vent": false
   }
 }

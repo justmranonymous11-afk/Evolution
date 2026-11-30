@@ -1,84 +1,1745 @@
-//! Passive detrital particles for material-residence assays.
-//! This state has no infectivity, genome, replication or host association.
+//! Abstract 64-bit bitstring digital-replicator, mobile-element, adaptive pattern-memory,
+//! and commensal-microbiome crate (`Pool::Particles` / `Pool::Living` exact `i64` conservation).
+//!
+//! Architectural invariants:
+//! - Deterministic across platforms & thread counts (`libm` only, zero `HashMap`/`HashSet`,
+//!   stateless counter PRNG `protocol::draw`).
+//! - Exact `i64`/`i128` stoichiometric conservation:
+//!   `PathoWorld::particle_total() == ledger.amount(Pool::Particles, Species::Organic)` at every step,
+//!   strictly partitioned from `Pool::Living` host biomass with zero overlap and zero atomic drift.
+//! - Zero particles and zero mobile strains at Tick 0; elements emerge via de novo host excision.
+
+pub mod affinity;
+pub mod field;
+pub mod host;
+pub mod microscopy;
+pub mod strain;
+
+pub use affinity::{
+    best_binding_affinity, binding_affinity, catalytic_efficiency, complement_distance,
+    hamming_distance, host_catalytic_efficiencies, infection_probability, is_self_reactive,
+    memory_affinity, DEFAULT_CATALYTIC_OPTIMA,
+};
+pub use field::{
+    CellParticleEnv, CellParticleSlot, FieldStepStats, ParticleField, DEFAULT_CELLS,
+    MAX_CELL_STRAINS,
+};
+pub use host::{
+    expressed_trait_vector, splice_cargo_into_genome, step_host_state, ActiveInfection,
+    HostContext, HostPathoState, HostStepOutcome, EXCISE_MASS_UMOL, LETHAL_BIOMASS_THRESHOLD,
+    MAX_HOST_INFECTIONS, MEMORY_SLOTS, MICROBIOME_SLOTS, MIN_HOST_BIOMASS, P_SPLICE_CLEAR,
+    P_SPLICE_ENTRY,
+};
+pub use microscopy::{
+    build_microscopy_packet, packet_probe_totals, probe_fluorescence, HostNodeSample,
+};
+pub use strain::{
+    ArchivedStrain, MobileStrain, OmegaSummary, StrainArena, ARCHIVED_RING_CAP,
+    DEFAULT_PACKAGE_PROB,
+};
+
 use protocol::chemistry::{Ledger, Pool, Species};
+use protocol::wire::MicroscopyPacket;
+use protocol::{draw, DeathCause, Genome, STRAIN_CAP};
 use serde::{Deserialize, Serialize};
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
-pub struct ParticleAssay {
-    pub released: i64,
-    pub settled: i64,
+use std::collections::BTreeMap;
+
+/// Authoritative serializable world state for mobile replicators, free particle fields,
+/// per-host adaptive immunity, and commensal microbiomes.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PathoWorld {
+    pub arena: StrainArena,
+    pub field: ParticleField,
+    pub hosts: BTreeMap<u64, HostPathoState>,
+    pub immune_enabled: bool,
+    pub payload_enabled: bool,
+    pub total_excisions: u64,
+    pub total_transductions: u64,
+    pub total_clearances: u64,
+    pub total_bursts: u64,
+    pub total_deaths_lysis: u64,
+    pub total_deaths_autoimmune: u64,
 }
-impl ParticleAssay {
-    pub fn pulse(&mut self, ledger: &mut Ledger, n: i64) -> Result<(), &'static str> {
-        let total = self.released.checked_add(n).ok_or("release overflow")?;
-        ledger.transfer(Pool::Detritus, Pool::Particles, Species::Organic, n)?;
-        self.released = total;
-        Ok(())
-    }
-    pub fn step(&mut self, tick: u64, ledger: &mut Ledger) -> Result<(), &'static str> {
-        if tick % 32 != 0 {
-            return Ok(());
-        }
-        let n = ledger.amount(Pool::Particles, Species::Organic);
-        if n > 0 {
-            let settle = 1 + (n - 1) / 1024;
-            let total = self
-                .settled
-                .checked_add(settle)
-                .ok_or("settling overflow")?;
-            ledger.transfer(Pool::Particles, Pool::Sediment, Species::Organic, settle)?;
-            self.settled = total
-        }
-        Ok(())
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use protocol::chemistry::*;
-    #[test]
-    fn pulse_returns_all_atoms() {
-        let mut s = [[0; SPECIES]; POOLS];
-        s[Pool::Detritus as usize][Species::Organic as usize] = 8000;
-        let mut l = Ledger::from_stock(s).unwrap();
-        let totals = l.totals();
-        let mut a = ParticleAssay::default();
-        assert!(a.pulse(&mut l, 8001).is_err());
-        a.pulse(&mut l, 8000).unwrap();
-        for i in 1..200001 {
-            a.step(i, &mut l).unwrap()
-        }
-        assert_eq!(l.totals(), totals);
-        assert_eq!(a.settled, 8000);
+
+impl Default for PathoWorld {
+    fn default() -> Self {
+        Self::new(DEFAULT_CELLS)
     }
 }
 
-/// Closed, normalized SIRS compartment model under fixed population mixing.
-/// Dimensionless prevalence is a population-level estimate. No individual
-/// organism is assigned an infection from this state.
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
-pub struct Prevalence {
-    pub ill: f64,
-    pub recovered: f64,
-    pub memory: bool,
-}
-impl Prevalence {
-    pub fn pulse(&mut self, fraction: f64) -> Result<(), &'static str> {
-        if !fraction.is_finite() || fraction < 0. || fraction > 1. - self.ill - self.recovered {
-            return Err("invalid initial fraction");
+impl PathoWorld {
+    /// Constructs a Tick-0 world with strictly zero particles and zero strains.
+    pub fn new(num_cells: usize) -> Self {
+        Self {
+            arena: StrainArena::new(),
+            field: ParticleField::new(num_cells),
+            hosts: BTreeMap::new(),
+            immune_enabled: true,
+            payload_enabled: true,
+            total_excisions: 0,
+            total_transductions: 0,
+            total_clearances: 0,
+            total_bursts: 0,
+            total_deaths_lysis: 0,
+            total_deaths_autoimmune: 0,
         }
-        self.ill += fraction;
+    }
+
+    /// Toggles adaptive immunity across the world and all registered hosts (for Gate 1.5 / 2C ablations).
+    pub fn set_immune_enabled(&mut self, enabled: bool) {
+        self.immune_enabled = enabled;
+        for h in self.hosts.values_mut() {
+            h.immune_enabled = enabled;
+        }
+    }
+
+    /// Toggles horizontal gene cargo packaging & splicing across the world and all hosts.
+    pub fn set_payload_enabled(&mut self, enabled: bool) {
+        self.payload_enabled = enabled;
+        for h in self.hosts.values_mut() {
+            h.payload_enabled = enabled;
+        }
+    }
+
+    /// Ensures `host_id` has an initialized `HostPathoState` entry.
+    pub fn ensure_host(&mut self, host_id: u64) -> &mut HostPathoState {
+        let immune_on = self.immune_enabled;
+        let payload_on = self.payload_enabled;
+        self.hosts
+            .entry(host_id)
+            .or_insert_with(|| HostPathoState::new(0.5, immune_on, payload_on))
+    }
+
+    /// Registers a newborn offspring, inheriting heritable `immune_investment` (with small
+    /// deterministic mutation) and optionally receiving vertical commensal microbiome seeding
+    /// (conserving exact `Pool::Particles` mass between parent and child).
+    pub fn register_offspring(
+        &mut self,
+        child_id: u64,
+        parent_id: Option<u64>,
+        seed: u64,
+        tick: u64,
+    ) -> &mut HostPathoState {
+        let mut child_inv = 0.5f32;
+        let mut inherited_microbiome = [(0u16, 0i64); MICROBIOME_SLOTS];
+
+        if let Some(pid) = parent_id {
+            if let Some(parent) = self.hosts.get_mut(&pid) {
+                let jitter =
+                    (strain::draw_f64(seed, tick, child_id, 0xB101) - 0.5) * 0.08;
+                child_inv = (parent.immune_investment + jitter as f32).clamp(0.05, 1.0);
+                // Vertical microbiome seeding: split 25% of slots >= 4 umol from parent -> child.
+                for i in 0..MICROBIOME_SLOTS {
+                    let (gid, mass) = parent.microbiome[i];
+                    if gid != 0 && mass >= 4 {
+                        let share = mass / 4;
+                        parent.microbiome[i].1 -= share;
+                        inherited_microbiome[i] = (gid, share);
+                    }
+                }
+            }
+        }
+
+        let mut state = HostPathoState::new(child_inv, self.immune_enabled, self.payload_enabled);
+        state.microbiome = inherited_microbiome;
+        self.hosts.entry(child_id).or_insert(state)
+    }
+
+    /// Colonizes a host's commensal microbiome with `mass_umol` transferred from `from_pool`
+    /// into `Pool::Particles`.
+    pub fn colonize_microbiome(
+        &mut self,
+        host_id: u64,
+        guild_id: u16,
+        mass_umol: i64,
+        from_pool: Pool,
+        ledger: &mut Ledger,
+    ) -> Result<(), &'static str> {
+        if mass_umol == 0 {
+            return Ok(());
+        }
+        if mass_umol < 0 || guild_id == 0 {
+            return Err("invalid microbiome colonization");
+        }
+        let immune_on = self.immune_enabled;
+        let payload_on = self.payload_enabled;
+        let host = self
+            .hosts
+            .entry(host_id)
+            .or_insert_with(|| HostPathoState::new(0.5, immune_on, payload_on));
+        // Validate slot availability before transferring ledger mass.
+        let can_fit = host
+            .microbiome
+            .iter()
+            .any(|&(g, m)| g == guild_id || g == 0 || m == 0);
+        if !can_fit {
+            return Err("host microbiome slots full");
+        }
+        ledger.transfer(from_pool, Pool::Particles, Species::Organic, mass_umol)?;
+        host.add_microbiome_mass(guild_id, mass_umol)
+    }
+
+    /// Rare stochastic de novo mobile-element excision during host replication.
+    /// With probability `p_escape`, excises a new `MobileStrain` whose key is a noisy complement
+    /// of one of `host_genome.surface_tags`, debiting `EXCISE_MASS_UMOL` from `Living -> Particles`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn excise_from_host(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        host_id: u64,
+        cell: usize,
+        host_genome: &Genome,
+        host_biomass: &mut i64,
+        p_escape: f64,
+        ledger: &mut Ledger,
+    ) -> Result<Option<u32>, &'static str> {
+        if p_escape <= 0.0 || !p_escape.is_finite() {
+            return Ok(None);
+        }
+        let u = strain::draw_f64(seed, tick, host_id, 0xE1C1);
+        if u >= p_escape {
+            return Ok(None);
+        }
+        self.seed_excision_from_host(
+            seed,
+            tick,
+            host_id,
+            cell,
+            host_genome,
+            host_biomass,
+            EXCISE_MASS_UMOL,
+            ledger,
+        )
+    }
+
+    /// Deterministic de novo excision helper (also used by Gate 2C when natural prevalence < 5%).
+    /// Debits exact `release_umol` from `host_biomass` (`Pool::Living -> Pool::Particles`),
+    /// creates a new `MobileStrain` whose key is a noisy complement of one of `host_genome.surface_tags`,
+    /// and deposits the particle packet into `cell`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seed_excision_from_host(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        host_id: u64,
+        cell: usize,
+        host_genome: &Genome,
+        host_biomass: &mut i64,
+        release_umol: i64,
+        ledger: &mut Ledger,
+    ) -> Result<Option<u32>, &'static str> {
+        if cell >= self.field.num_cells() {
+            return Err("excision cell out of range");
+        }
+        let avail = (*host_biomass - MIN_HOST_BIOMASS).max(0);
+        let mass = release_umol.min(avail);
+        if mass <= 0 {
+            return Ok(None);
+        }
+
+        let (key, neutral_seq) = host::excised_key_from_genome(seed, tick, host_id, host_genome);
+        let mut cargo = [None, None];
+        if self.payload_enabled
+            && !host_genome.loci.is_empty()
+            && strain::draw_f64(seed, tick, host_id, 0xE1C6) < DEFAULT_PACKAGE_PROB
+        {
+            let idx = (draw(seed, tick, host_id, 0xE1C7) as usize) % host_genome.loci.len();
+            cargo[0] = Some(host_genome.loci[idx].clone());
+        }
+
+        let Some(strain_id) = self.arena.insert_excised(tick, key, neutral_seq, cargo) else {
+            return Ok(None);
+        };
+
+        ledger.transfer(Pool::Living, Pool::Particles, Species::Organic, mass)?;
+        *host_biomass -= mass;
+        self.field
+            .deposit_particles(cell, strain_id, mass, ledger, Some(&mut self.arena))?;
+        self.total_excisions += 1;
+        Ok(Some(strain_id))
+    }
+
+    /// Directly inoculates a registered host with `load_umol` of an existing `strain_id`,
+    /// transferring exact `Organic` mass from `from_pool -> Pool::Particles`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inoculate_host(
+        &mut self,
+        host_id: u64,
+        strain_id: u32,
+        load_umol: i64,
+        latent: bool,
+        from_pool: Pool,
+        ledger: &mut Ledger,
+    ) -> Result<(), &'static str> {
+        if load_umol <= 0 || self.arena.get(strain_id).is_none() {
+            return Err("invalid inoculation parameters");
+        }
+        let immune_on = self.immune_enabled;
+        let payload_on = self.payload_enabled;
+        let host = self
+            .hosts
+            .entry(host_id)
+            .or_insert_with(|| HostPathoState::new(0.5, immune_on, payload_on));
+        if host.has_strain(strain_id) {
+            return Err("host already infected with strain");
+        }
+        let Some(slot) = host.infections.iter_mut().find(|o| o.is_none()) else {
+            return Err("host infection slots full");
+        };
+        ledger.transfer(from_pool, Pool::Particles, Species::Organic, load_umol)?;
+        *slot = Some(ActiveInfection {
+            strain_id,
+            load_umol,
+            latent,
+            age_ticks: 0,
+        });
+        self.arena.inc_active_hosts(strain_id);
         Ok(())
     }
-    pub fn step(&mut self) {
-        let susceptible = (1. - self.ill - self.recovered).max(0.);
-        let incidence = susceptible * self.ill * 0.021;
-        let clearance = self.ill * 0.008;
-        let waning = self.recovered * 0.001;
-        self.ill += incidence - clearance;
-        self.recovered += if self.memory {
-            clearance - waning
-        } else {
-            -waning
+
+    /// Steps one registered host through exposure, latency, hijacking, adaptive immunity,
+    /// autoimmunity, shedding, lysis, and transduction.
+    pub fn step_host(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        host: &mut HostContext<'_>,
+        ledger: &mut Ledger,
+    ) -> Result<HostStepOutcome, &'static str> {
+        let immune_on = self.immune_enabled;
+        let payload_on = self.payload_enabled;
+        let host_state = self
+            .hosts
+            .entry(host.host_id)
+            .or_insert_with(|| HostPathoState::new(0.5, immune_on, payload_on));
+
+        let outcome = step_host_state(
+            seed,
+            tick,
+            host_state,
+            host,
+            &mut self.arena,
+            &mut self.field,
+            ledger,
+            immune_on,
+            payload_on,
+        )?;
+
+        self.total_transductions += u64::from(outcome.transductions);
+        self.total_clearances += u64::from(outcome.clearances);
+        self.total_bursts += u64::from(outcome.bursts);
+        Ok(outcome)
+    }
+
+    /// Steps an externally owned `&mut HostPathoState` against this world's `arena` and `field`.
+    pub fn step_host_external(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        host_state: &mut HostPathoState,
+        host: &mut HostContext<'_>,
+        ledger: &mut Ledger,
+    ) -> Result<HostStepOutcome, &'static str> {
+        let outcome = step_host_state(
+            seed,
+            tick,
+            host_state,
+            host,
+            &mut self.arena,
+            &mut self.field,
+            ledger,
+            self.immune_enabled,
+            self.payload_enabled,
+        )?;
+        self.total_transductions += u64::from(outcome.transductions);
+        self.total_clearances += u64::from(outcome.clearances);
+        self.total_bursts += u64::from(outcome.bursts);
+        Ok(outcome)
+    }
+
+    /// Cleans up all intracellular infection loads and microbiome mass when a host dies.
+    ///
+    /// - On `DeathCause::ViralLysis`: releases remaining intracellular particle load into `cell`.
+    /// - On other deaths: releases 25% of active non-latent load into `cell` and decays the rest
+    ///   (plus all latent loads and microbiome) cleanly `Pool::Particles -> Pool::Detritus`.
+    /// Returns total micromoles transferred to `Pool::Detritus`.
+    pub fn on_host_death(
+        &mut self,
+        host_id: u64,
+        cell: usize,
+        cause: DeathCause,
+        ledger: &mut Ledger,
+    ) -> Result<i64, &'static str> {
+        if cause == DeathCause::ViralLysis {
+            self.total_deaths_lysis += 1;
+        } else if cause == DeathCause::Autoimmune {
+            self.total_deaths_autoimmune += 1;
+        }
+        let Some(state) = self.hosts.remove(&host_id) else {
+            return Ok(0);
         };
+        let mut to_detritus = 0i64;
+        let cell_valid = cell < self.field.num_cells();
+
+        for inf in state.infections.into_iter().flatten() {
+            self.arena.dec_active_hosts(inf.strain_id);
+            if inf.load_umol <= 0 {
+                continue;
+            }
+            if cell_valid && cause == DeathCause::ViralLysis {
+                to_detritus += self.field.deposit_particles(
+                    cell,
+                    inf.strain_id,
+                    inf.load_umol,
+                    ledger,
+                    Some(&mut self.arena),
+                )?;
+            } else if cell_valid && !inf.latent {
+                let release = inf.load_umol / 4;
+                let decay = inf.load_umol - release;
+                if release > 0 {
+                    to_detritus += self.field.deposit_particles(
+                        cell,
+                        inf.strain_id,
+                        release,
+                        ledger,
+                        Some(&mut self.arena),
+                    )?;
+                }
+                if decay > 0 {
+                    ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, decay)?;
+                    to_detritus += decay;
+                }
+            } else {
+                ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, inf.load_umol)?;
+                to_detritus += inf.load_umol;
+            }
+        }
+
+        let micro_mass = state.microbiome_mass();
+        if micro_mass > 0 {
+            ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, micro_mass)?;
+            to_detritus += micro_mass;
+        }
+
+        Ok(to_detritus)
+    }
+
+    /// Advances the spatial particle field with isotropic antisymmetric neighbor diffusion,
+    /// UV/thermal particle decay, and automatic coalescent pruning near `STRAIN_CAP`.
+    pub fn step_field(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        neighbors: &[Vec<usize>],
+        cell_env: &[CellParticleEnv],
+        diffusivity: f64,
+        ledger: &mut Ledger,
+    ) -> Result<FieldStepStats, &'static str> {
+        self.step_field_advected(seed, tick, neighbors, cell_env, diffusivity, |_, _| 0.0, ledger)
+    }
+
+    /// Advances the spatial particle field with directional antisymmetric advection/diffusion,
+    /// UV/thermal particle decay, and coalescent strain pruning.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_field_advected<F>(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        neighbors: &[Vec<usize>],
+        cell_env: &[CellParticleEnv],
+        diffusivity: f64,
+        advect_bias: F,
+        ledger: &mut Ledger,
+    ) -> Result<FieldStepStats, &'static str>
+    where
+        F: Fn(usize, usize) -> f64,
+    {
+        let _span = tracing::trace_span!("patho_field").entered();
+        let (transported_umol, overflow_to_detritus_umol) = self.field.transport(
+            neighbors,
+            diffusivity,
+            advect_bias,
+            ledger,
+            Some(&mut self.arena),
+        )?;
+        let decayed_to_detritus_umol =
+            self.field
+                .decay(seed, tick, cell_env, ledger, Some(&mut self.arena))?;
+        let pruned_strains = if self.arena.active_count() >= (STRAIN_CAP * 7) / 8 {
+            self.arena.prune_coalescent(tick)
+        } else {
+            0
+        };
+        Ok(FieldStepStats {
+            transported_umol,
+            overflow_to_detritus_umol,
+            decayed_to_detritus_umol,
+            pruned_strains,
+        })
+    }
+
+    /// Explicit coalescent pruning pass archiving extinct leaf strains.
+    pub fn prune_coalescent(&mut self, tick: u64) -> usize {
+        self.arena.prune_coalescent(tick)
+    }
+
+    /// Drains archived extinct strains for SQLite persistence.
+    pub fn drain_archived_strains(&mut self) -> Vec<ArchivedStrain> {
+        self.arena.drain_archived()
+    }
+
+    /// Total intracellular particle mass across all registered hosts.
+    pub fn intracellular_total(&self) -> i64 {
+        self.hosts.values().map(|h| h.intracellular_mass()).sum()
+    }
+
+    /// Total commensal microbiome mass across all registered hosts.
+    pub fn microbiome_total(&self) -> i64 {
+        self.hosts.values().map(|h| h.microbiome_mass()).sum()
+    }
+
+    /// Exact total `Pool::Particles` (`Species::Organic`) mass owned by `PathoWorld`.
+    /// Must equal `ledger.amount(Pool::Particles, Species::Organic)` at every step.
+    pub fn particle_total(&self) -> i64 {
+        self.field.total_mass() + self.intracellular_total() + self.microbiome_total()
+    }
+
+    /// Count of registered hosts currently carrying at least one active or latent infection.
+    pub fn infected_host_count(&self) -> usize {
+        self.hosts.values().filter(|h| h.is_infected()).count()
+    }
+
+    /// Instantaneous host infection prevalence in `[0.0, 1.0]`.
+    pub fn prevalence(&self, total_hosts: usize) -> f64 {
+        if total_hosts == 0 {
+            0.0
+        } else {
+            (self.infected_host_count() as f64 / total_hosts as f64).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Builds a wire-ready confocal `MicroscopyPacket` for `host_id` under user probes `(probe_a, probe_b)`.
+    pub fn build_microscopy_packet(
+        &self,
+        host_id: u64,
+        self_tag: u64,
+        nodes: &[HostNodeSample],
+        probe_a: u64,
+        probe_b: u64,
+    ) -> MicroscopyPacket {
+        let default_state = HostPathoState::new(0.5, self.immune_enabled, self.payload_enabled);
+        let state = self.hosts.get(&host_id).unwrap_or(&default_state);
+        build_microscopy_packet(
+            host_id,
+            self_tag,
+            nodes,
+            state,
+            &self.arena,
+            probe_a,
+            probe_b,
+        )
+    }
+
+    /// Strict conservation and structural integrity audit:
+    /// 1. `self.particle_total() == ledger.amount(Pool::Particles, Species::Organic)`
+    /// 2. `self.arena.active_count() <= STRAIN_CAP`
+    /// 3. Field slot invariants & per-strain `field_mass` + `active_hosts` exact agreement.
+    pub fn audit(&self, ledger: &Ledger) -> Result<(), &'static str> {
+        if self.arena.active_count() > STRAIN_CAP {
+            return Err("strain arena exceeded STRAIN_CAP");
+        }
+        self.field.audit_slots()?;
+
+        let expected_particles = ledger.amount(Pool::Particles, Species::Organic);
+        if self.particle_total() != expected_particles {
+            return Err("patho Pool::Particles partition mismatch");
+        }
+
+        // Cross-check per-strain field_mass and active_hosts counts against live state.
+        let mut field_by_strain: BTreeMap<u32, i64> = BTreeMap::new();
+        for slots in &self.field.cells {
+            for s in slots {
+                if s.strain_id != 0 {
+                    *field_by_strain.entry(s.strain_id).or_insert(0) += s.mass_umol;
+                }
+            }
+        }
+        let mut hosts_by_strain: BTreeMap<u32, u32> = BTreeMap::new();
+        for h in self.hosts.values() {
+            for inf in h.infections.iter().flatten() {
+                if inf.load_umol <= 0 {
+                    return Err("non-positive active infection load");
+                }
+                *hosts_by_strain.entry(inf.strain_id).or_insert(0) += 1;
+            }
+            for &(_, m) in &h.microbiome {
+                if m < 0 {
+                    return Err("negative host microbiome mass");
+                }
+            }
+        }
+
+        for (&sid, strain) in &self.arena.strains {
+            let f_mass = *field_by_strain.get(&sid).unwrap_or(&0);
+            let h_cnt = *hosts_by_strain.get(&sid).unwrap_or(&0);
+            if strain.field_mass != f_mass {
+                return Err("strain field_mass drift");
+            }
+            if strain.active_hosts != h_cnt {
+                return Err("strain active_hosts drift");
+            }
+        }
+        for &sid in field_by_strain.keys() {
+            if !self.arena.strains.contains_key(&sid) {
+                return Err("dangling field strain_id not in arena");
+            }
+        }
+        for &sid in hosts_by_strain.keys() {
+            if !self.arena.strains.contains_key(&sid) {
+                return Err("dangling host strain_id not in arena");
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol::chemistry::{POOLS, SPECIES};
+    use protocol::wire::{Packet, PacketBody};
+    use protocol::{GeneLocus, DEFAULT_SELF_TAG, DEFAULT_SURFACE_TAGS};
+
+    fn make_ledger(living: i64, detritus: i64) -> Ledger {
+        let mut stock = [[0i64; SPECIES]; POOLS];
+        stock[Pool::Living as usize][Species::Organic as usize] = living;
+        stock[Pool::Detritus as usize][Species::Organic as usize] = detritus;
+        Ledger::from_stock(stock).unwrap()
+    }
+
+    fn ring_neighbors(n: usize) -> Vec<Vec<usize>> {
+        (0..n)
+            .map(|i| {
+                let mut v = vec![(i + n - 1) % n, (i + 1) % n];
+                v.sort_unstable();
+                v.dedup();
+                v
+            })
+            .collect()
+    }
+
+    #[test]
+    fn lock_and_key_binding_and_relabel_invariance() {
+        let tag = DEFAULT_SURFACE_TAGS[0];
+        let k_match = !tag; // d_comp = 0
+        let k_mis_12 = !tag ^ 0x0FFF; // d_comp = 12
+        let k_mis_16 = !tag ^ 0xFFFF; // d_comp = 16
+
+        // Analytical binding & infection selectivity ratio >= 50x at d_H = 0 vs d_H >= 12.
+        let k0 = binding_affinity(k_match, tag);
+        let k12 = binding_affinity(k_mis_12, tag);
+        assert!((k0 - 1.0).abs() < 1e-12);
+        assert!(k0 / k12 >= 50.0, "binding ratio {} < 50", k0 / k12);
+
+        let p_match = infection_probability(k_match, tag, 50, 1.0);
+        let p_mis12 = infection_probability(k_mis_12, tag, 50, 1.0);
+        assert!(
+            p_match / p_mis12 >= 50.0,
+            "p_inf(match)/p_inf(mismatch) = {} < 50",
+            p_match / p_mis12
+        );
+
+        // Empirical step_host encounter assay verifying realized infection ratio >= 50x.
+        let run_trials = |key: u64| -> u32 {
+            let mut ledger = make_ledger(10_000, 10_000);
+            let mut world = PathoWorld::new(2);
+            let strain = MobileStrain::new_excised(0, 0, key, 0, [None, None]);
+            let sid = world.arena.insert_custom(strain).unwrap();
+            world
+                .field
+                .deposit_from_pool(Pool::Detritus, 0, sid, 80, &mut ledger, Some(&mut world.arena))
+                .unwrap();
+
+            let mut hits = 0u32;
+            for trial in 0u64..2000 {
+                // Keep cell mass topped up at 80 umol for controlled exposure assay.
+                let cur = world.field.strain_mass_in_cell(0, sid);
+                if cur < 80 {
+                    world
+                        .field
+                        .deposit_from_pool(
+                            Pool::Detritus,
+                            0,
+                            sid,
+                            80 - cur,
+                            &mut ledger,
+                            Some(&mut world.arena),
+                        )
+                        .unwrap();
+                }
+                let mut genome = Genome::default();
+                let mut biomass = 200i64;
+                let mut atp = 100.0;
+                let mut hstate = HostPathoState::default();
+                let mut ctx = HostContext {
+                    host_id: trial + 1,
+                    cell: 0,
+                    genome: &mut genome,
+                    biomass: &mut biomass,
+                    atp: &mut atp,
+                    stress: 0.0,
+                    uv_transmittance: 0.0,
+                };
+                let out = world
+                    .step_host_external(9001, trial + 1, &mut hstate, &mut ctx, &mut ledger)
+                    .unwrap();
+                if out.new_infections > 0 {
+                    hits += 1;
+                    // Return entering particle cleanly so ledger stays balanced.
+                    for inf in hstate.infections.into_iter().flatten() {
+                        world.arena.dec_active_hosts(inf.strain_id);
+                        ledger
+                            .transfer(Pool::Particles, Pool::Detritus, Species::Organic, inf.load_umol)
+                            .unwrap();
+                    }
+                }
+            }
+            hits
+        };
+
+        let hits_match = run_trials(k_match);
+        let hits_mis = run_trials(k_mis_16);
+        assert!(hits_match >= 150, "expected >=150 matched infections, got {hits_match}");
+        let empirical_ratio = (hits_match as f64) / (hits_mis.max(1) as f64);
+        assert!(
+            empirical_ratio >= 50.0,
+            "empirical match/mismatch ratio {empirical_ratio} < 50 ({hits_match} vs {hits_mis})"
+        );
+
+        // Strict relabel invariance under random 64-bit permutations AND global XOR masks.
+        for trial in 0u64..12 {
+            let mut perm: [u8; 64] = std::array::from_fn(|i| i as u8);
+            for i in (1..64).rev() {
+                let j = (draw(0x5A17, trial, i as u64, 1) as usize) % (i + 1);
+                perm.swap(i, j);
+            }
+            let mask = draw(0x5A17, trial, 99, 2);
+            let k_rel = affinity::permute_bits(k_mis_12, &perm) ^ mask;
+            let t_rel = affinity::permute_bits(tag, &perm) ^ mask;
+            assert_eq!(binding_affinity(k_rel, t_rel), binding_affinity(k_mis_12, tag));
+            assert_eq!(
+                infection_probability(k_rel, t_rel, 50, 1.0),
+                infection_probability(k_mis_12, tag, 50, 1.0)
+            );
+            assert_eq!(memory_affinity(k_rel, t_rel), memory_affinity(k_mis_12, tag));
+        }
+    }
+
+    #[test]
+    fn receptor_deletion_collapses_catalysis() {
+        for &opt in &DEFAULT_SURFACE_TAGS {
+            assert!((catalytic_efficiency(opt, opt) - 1.0).abs() < 1e-12);
+            // Deleting/zeroing surface tag collapses catalytic efficiency near 0.
+            let zeroed = catalytic_efficiency(0, opt);
+            assert!(zeroed < 0.03, "zeroed tag efficiency {zeroed} too high");
+            // Corrupting all bits collapses toward 0.
+            let inverted = catalytic_efficiency(!opt, opt);
+            assert!(inverted < 1e-5, "inverted tag efficiency {inverted} too high");
+            // Heavy corruption (32 flipped bits) tanks catalysis.
+            let corrupted = catalytic_efficiency(opt ^ 0x5555_5555_AAAA_AAAA, opt);
+            assert!(corrupted < 0.05, "corrupted tag efficiency {corrupted} too high");
+            // Mild 4-bit drift retains viable catalytic function (Red Queen tradeoff).
+            let mild = catalytic_efficiency(opt ^ 0x000F, opt);
+            assert!(mild > 0.90 && mild < 1.0, "mild drift efficiency {mild}");
+        }
+    }
+
+    #[test]
+    fn hijack_and_burst_exact_i128_conservation() {
+        let n_cells = 16;
+        let neighbors = ring_neighbors(n_cells);
+        let env: Vec<CellParticleEnv> = (0..n_cells)
+            .map(|c| CellParticleEnv {
+                uv_transmittance: 0.08 + 0.04 * ((c % 4) as f64),
+                temperature_k: 288.0 + 3.0 * ((c % 5) as f64),
+                flow_speed_ms: 0.15,
+            })
+            .collect();
+
+        struct MockHost {
+            id: u64,
+            cell: usize,
+            genome: Genome,
+            biomass: i64,
+            atp: f64,
+        }
+
+        let n_hosts = 24usize;
+        let init_bio = 500i64;
+        let mut ledger = make_ledger((n_hosts as i64) * init_bio, 50_000);
+        let initial_atoms = ledger.totals();
+
+        let mut world = PathoWorld::new(n_cells);
+        assert_eq!(world.particle_total(), 0);
+        assert_eq!(world.arena.active_count(), 0);
+        world.audit(&ledger).unwrap();
+
+        let mut hosts: Vec<MockHost> = (0..n_hosts)
+            .map(|i| MockHost {
+                id: (i + 1) as u64,
+                cell: i % n_cells,
+                genome: Genome {
+                    loci: vec![GeneLocus {
+                        innovation: (i as u32) + 1,
+                        weights: [4000, -2000, 1000, 0, 0, 0, 0, 0],
+                    }],
+                    ..Genome::default()
+                },
+                biomass: init_bio,
+                atp: 200.0,
+            })
+            .collect();
+        let mut next_host_id = (n_hosts as u64) + 1;
+
+        // Colonize microbiome on first 4 hosts from Detritus -> Particles.
+        for h in hosts.iter().take(4) {
+            world
+                .colonize_microbiome(h.id, 1, 12, Pool::Detritus, &mut ledger)
+                .unwrap();
+        }
+
+        // De novo excision from host 0 (Living -> Particles) with more virulent strain for bursts.
+        let h0 = &mut hosts[0];
+        let root_sid = world
+            .seed_excision_from_host(
+                42,
+                0,
+                h0.id,
+                h0.cell,
+                &h0.genome,
+                &mut h0.biomass,
+                20,
+                &mut ledger,
+            )
+            .unwrap()
+            .expect("excision should spawn strain");
+        if let Some(s) = world.arena.get_mut(root_sid) {
+            s.hijack_rate = 0.11;
+            s.burst_threshold = 45;
+            s.mut_rate = 0.35;
+        }
+        world.audit(&ledger).unwrap();
+
+        let mut total_hijacked = 0i64;
+        let mut total_shed = 0i64;
+        let mut total_bursts = 0u64;
+
+        for tick in 1u64..=10_000 {
+            for h in &mut hosts {
+                // Replenish ATP metabolically each tick so adaptive immunity stays active.
+                h.atp = (h.atp + 1.5).min(200.0);
+                // Mild biomass growth from Detritus when below 500 umol (closed conservation).
+                if h.biomass < 500 && ledger.amount(Pool::Detritus, Species::Organic) >= 5 {
+                    ledger
+                        .transfer(Pool::Detritus, Pool::Living, Species::Organic, 5)
+                        .unwrap();
+                    h.biomass += 5;
+                }
+
+                let mut ctx = HostContext {
+                    host_id: h.id,
+                    cell: h.cell,
+                    genome: &mut h.genome,
+                    biomass: &mut h.biomass,
+                    atp: &mut h.atp,
+                    stress: 0.15,
+                    uv_transmittance: 0.1,
+                };
+                let out = world.step_host(42, tick, &mut ctx, &mut ledger).unwrap();
+                total_hijacked += out.hijacked_umol;
+                total_shed += out.shed_umol;
+                total_bursts += u64::from(out.bursts);
+
+                if let Some(cause) = out.lethal_cause {
+                    world
+                        .on_host_death(h.id, h.cell, cause, &mut ledger)
+                        .unwrap();
+                    if h.biomass > 0 {
+                        ledger
+                            .transfer(Pool::Living, Pool::Detritus, Species::Organic, h.biomass)
+                            .unwrap();
+                        h.biomass = 0;
+                    }
+                    // Respawn replacement host from Detritus -> Living.
+                    let respawn_bio = 400.min(ledger.amount(Pool::Detritus, Species::Organic));
+                    if respawn_bio > 0 {
+                        ledger
+                            .transfer(Pool::Detritus, Pool::Living, Species::Organic, respawn_bio)
+                            .unwrap();
+                    }
+                    let new_id = next_host_id;
+                    next_host_id += 1;
+                    world.register_offspring(new_id, None, 42, tick);
+                    h.id = new_id;
+                    h.biomass = respawn_bio;
+                    h.atp = 200.0;
+                }
+            }
+
+            if tick % 4 == 0 {
+                world
+                    .step_field(42, tick, &neighbors, &env, 0.06, &mut ledger)
+                    .unwrap();
+            }
+
+            // Re-seed excision if epidemic ever dies out completely during the 10,000 ticks.
+            if tick % 500 == 0 && world.infected_host_count() == 0 && world.field.total_mass() == 0
+            {
+                let h0 = &mut hosts[0];
+                if let Some(sid) = world
+                    .seed_excision_from_host(
+                        42,
+                        tick,
+                        h0.id,
+                        h0.cell,
+                        &h0.genome,
+                        &mut h0.biomass,
+                        16,
+                        &mut ledger,
+                    )
+                    .unwrap()
+                {
+                    if let Some(s) = world.arena.get_mut(sid) {
+                        s.hijack_rate = 0.11;
+                        s.burst_threshold = 45;
+                    }
+                }
+            }
+
+            if tick % 250 == 0 || tick == 10_000 {
+                assert_eq!(ledger.totals(), initial_atoms, "atomic drift at tick {tick}");
+                let living_sum: i64 = hosts.iter().map(|h| h.biomass).sum();
+                assert_eq!(
+                    living_sum,
+                    ledger.amount(Pool::Living, Species::Organic),
+                    "Living partition drift at tick {tick}"
+                );
+                world.audit(&ledger).unwrap();
+            }
+        }
+
+        assert!(total_hijacked > 0, "expected real biomass hijacking");
+        assert!(total_shed > 0, "expected real particle shedding");
+        assert!(total_bursts > 0, "expected real viral lysis bursts");
+        assert!(
+            world.field.total_decayed_detritus > 0,
+            "expected real UV/thermal particle decay"
+        );
+        assert!(
+            world.field.total_transported > 0,
+            "expected real antisymmetric neighbor transport"
+        );
+        assert!(world.arena.total_spawned > 1, "expected daughter strain mutations");
+    }
+
+    #[test]
+    fn burst_boundary_exact_i128_accounting() {
+        for (mut_rate, seed) in [(0.0f32, 101u64), (10.0f32, 202u64)] {
+            let mut ledger = make_ledger(120, 500);
+            let initial_atoms = ledger.totals();
+            let mut world = PathoWorld::new(2);
+
+            let mut genome = Genome::default();
+            let mut biomass = 120i64;
+            let mut atp = 100.0f64;
+            let host_id = 1u64;
+            let key = !genome.surface_tags[0];
+
+            let strain = MobileStrain {
+                id: 0,
+                parent_id: 0,
+                born_tick: 0,
+                key,
+                neutral_seq: 0xCAFE_BABE_1234_5678,
+                mut_rate,
+                hijack_rate: 0.20,
+                burst_threshold: 20,
+                latency_prob: 0.0,
+                stress_excision_threshold: 0.9,
+                cargo: [None, None],
+                active_hosts: 0,
+                field_mass: 0,
+                key_substitutions: 0,
+                neutral_substitutions: 0,
+            };
+            let sid = world.arena.insert_custom(strain).unwrap();
+
+            // Place load right below burst_threshold (19 < 20) from Detritus -> Particles.
+            world
+                .inoculate_host(host_id, sid, 19, false, Pool::Detritus, &mut ledger)
+                .unwrap();
+            assert_eq!(world.hosts[&host_id].intracellular_mass(), 19);
+
+            let mut ctx = HostContext {
+                host_id,
+                cell: 0,
+                genome: &mut genome,
+                biomass: &mut biomass,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = world.step_host(seed, 1, &mut ctx, &mut ledger).unwrap();
+
+            let burst_umol = 19 + out.hijacked_umol;
+            assert!(burst_umol >= 20, "expected boundary crossing >= 20, got {burst_umol}");
+            assert_eq!(out.bursts, 1, "expected exactly 1 burst on threshold crossing");
+            assert_eq!(world.total_bursts, 1);
+            assert_eq!(out.shed_umol, burst_umol);
+            assert_eq!(world.hosts[&host_id].intracellular_mass(), 0);
+            assert_eq!(world.field.total_mass(), burst_umol);
+            assert!(out.lethal_cause.is_none(), "moderate burst should be sub-lethal");
+
+            if mut_rate == 0.0 {
+                assert_eq!(world.arena.total_spawned, 1);
+                assert_eq!(world.field.strain_mass_in_cell(0, sid), burst_umol);
+            } else {
+                assert_eq!(world.arena.total_spawned, 2, "expected mutant daughter on burst");
+                let mut_share = (burst_umol * 3 / 10).max(1);
+                let parent_share = burst_umol - mut_share;
+                assert_eq!(world.field.strain_mass_in_cell(0, sid), parent_share);
+                assert_eq!(world.field.cell_mass(0) - parent_share, mut_share);
+            }
+
+            let expected_rupture = (burst_umol / 4).max(1);
+            assert_eq!(120 - out.hijacked_umol - biomass, expected_rupture);
+            assert_eq!(biomass, ledger.amount(Pool::Living, Species::Organic));
+            assert_eq!(burst_umol, ledger.amount(Pool::Particles, Species::Organic));
+            assert_eq!(
+                500 - 19 + expected_rupture,
+                ledger.amount(Pool::Detritus, Species::Organic)
+            );
+            assert_eq!(ledger.totals(), initial_atoms);
+            world.audit(&ledger).unwrap();
+            assert!(
+                world.hosts[&host_id].best_memory_match(key).is_some(),
+                "surviving host must imprint adaptive immune memory after burst"
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_memory_halves_repeat_clearance_and_autoimmunity_triggers() {
+        let run_cohort = |immune_enabled: bool| -> (f64, f64, f64) {
+            let cohort_n = 64u64;
+            let mut sum_t1 = 0u64;
+            let mut sum_t2 = 0u64;
+            let mut sum_atp2 = 0.0f64;
+
+            for idx in 0..cohort_n {
+                let mut ledger = make_ledger(400, 10_000);
+                let initial_atoms = ledger.totals();
+                let mut world = PathoWorld::new(4);
+                world.set_immune_enabled(immune_enabled);
+
+                let mut genome = Genome::default();
+                let mut biomass = 400i64;
+                let mut atp = 500.0f64;
+                let host_id = idx + 1;
+                world.ensure_host(host_id).immune_investment = 0.7;
+
+                let strain = MobileStrain {
+                    id: 0,
+                    parent_id: 0,
+                    born_tick: 0,
+                    key: !genome.surface_tags[0],
+                    neutral_seq: 0x1234_5678,
+                    mut_rate: 0.0,
+                    hijack_rate: 0.045,
+                    burst_threshold: 200,
+                    latency_prob: 0.0,
+                    stress_excision_threshold: 0.9,
+                    cargo: [None, None],
+                    active_hosts: 0,
+                    field_mass: 0,
+                    key_substitutions: 0,
+                    neutral_substitutions: 0,
+                };
+                let sid = world.arena.insert_custom(strain).unwrap();
+
+                // Exposure 1 in cell 0.
+                world
+                    .inoculate_host(host_id, sid, 16, false, Pool::Detritus, &mut ledger)
+                    .unwrap();
+                let mut t1 = 0u64;
+                for tick in 1u64..=300 {
+                    let mut ctx = HostContext {
+                        host_id,
+                        cell: 0,
+                        genome: &mut genome,
+                        biomass: &mut biomass,
+                        atp: &mut atp,
+                        stress: 0.0,
+                        uv_transmittance: 0.0,
+                    };
+                    world
+                        .step_host(1000 + idx, tick, &mut ctx, &mut ledger)
+                        .unwrap();
+                    t1 = tick;
+                    if !world.hosts[&host_id].is_infected() {
+                        break;
+                    }
+                }
+                assert!(
+                    !world.hosts[&host_id].is_infected(),
+                    "1st exposure failed to clear within 300 ticks"
+                );
+                assert!(t1 >= 15, "1st exposure cleared implausibly fast: {t1}");
+
+                // Conserved physiological recovery to baseline adult mass/ATP before re-challenge.
+                let deficit = (400 - biomass).max(0);
+                if deficit > 0 {
+                    ledger
+                        .transfer(Pool::Detritus, Pool::Living, Species::Organic, deficit)
+                        .unwrap();
+                    biomass += deficit;
+                }
+                atp = 500.0;
+                // Exposure 2 in clean cell 1 with exact same strain & initial dose.
+                let atp_before_2 = atp;
+                world
+                    .inoculate_host(host_id, sid, 16, false, Pool::Detritus, &mut ledger)
+                    .unwrap();
+                let mut t2 = 0u64;
+                for step in 1u64..=300 {
+                    let tick = 500 + step;
+                    let mut ctx = HostContext {
+                        host_id,
+                        cell: 1,
+                        genome: &mut genome,
+                        biomass: &mut biomass,
+                        atp: &mut atp,
+                        stress: 0.0,
+                        uv_transmittance: 0.0,
+                    };
+                    world
+                        .step_host(1000 + idx, tick, &mut ctx, &mut ledger)
+                        .unwrap();
+                    t2 = step;
+                    if !world.hosts[&host_id].is_infected() {
+                        break;
+                    }
+                }
+                assert!(
+                    !world.hosts[&host_id].is_infected(),
+                    "2nd exposure failed to clear within 300 ticks"
+                );
+                if immune_enabled {
+                    assert!(
+                        (t2 as f64) <= 0.5 * (t1 as f64),
+                        "host {idx}: repeat clearance {t2} > 0.5 * {t1}"
+                    );
+                }
+
+                assert_eq!(ledger.totals(), initial_atoms);
+                assert_eq!(biomass, ledger.amount(Pool::Living, Species::Organic));
+                world.audit(&ledger).unwrap();
+
+                sum_t1 += t1;
+                sum_t2 += t2;
+                sum_atp2 += atp_before_2 - atp;
+            }
+            (
+                sum_t1 as f64 / cohort_n as f64,
+                sum_t2 as f64 / cohort_n as f64,
+                sum_atp2 / cohort_n as f64,
+            )
+        };
+
+        let (t1_on, t2_on, atp2_on) = run_cohort(true);
+        let (t1_off, t2_off, _atp2_off) = run_cohort(false);
+
+        let ratio_on = t2_on / t1_on;
+        let ratio_off = t2_off / t1_off;
+        assert!(
+            ratio_on <= 0.5,
+            "immune-on repeat clearance ratio {ratio_on} > 0.5 ({t2_on} / {t1_on})"
+        );
+        assert!(
+            ratio_off >= 0.9,
+            "immune-off repeat clearance ratio {ratio_off} < 0.9 ({t2_off} / {t1_off})"
+        );
+        assert!(atp2_on > 2.0, "expected real ATP debit on memory recall, got {atp2_on}");
+
+        // Molecular mimicry -> self-reactive memory slot -> real Autoimmune damage & DeathCause::Autoimmune.
+        let mut ledger = make_ledger(150, 1_000);
+        let initial_atoms = ledger.totals();
+        let mut world = PathoWorld::new(2);
+        let mut genome = Genome::default();
+        let mut biomass = 150i64;
+        let mut atp = 300.0;
+        let host_id = 77u64;
+        world.ensure_host(host_id).immune_investment = 0.85;
+
+        // Mimicry strain carries key == host.self_tag, so clearing imprints ~!self_tag (self-reactive!).
+        let mimic = MobileStrain {
+            id: 0,
+            parent_id: 0,
+            born_tick: 0,
+            key: genome.self_tag,
+            neutral_seq: 0,
+            mut_rate: 0.0,
+            hijack_rate: 0.03,
+            burst_threshold: 200,
+            latency_prob: 0.0,
+            stress_excision_threshold: 0.9,
+            cargo: [None, None],
+            active_hosts: 0,
+            field_mass: 0,
+            key_substitutions: 0,
+            neutral_substitutions: 0,
+        };
+        let msid = world.arena.insert_custom(mimic).unwrap();
+        world
+            .inoculate_host(host_id, msid, 8, false, Pool::Detritus, &mut ledger)
+            .unwrap();
+
+        let mut total_auto_dmg = 0.0f64;
+        let mut triggered_autoimmune_death = false;
+        for tick in 1u64..=300 {
+            let mut ctx = HostContext {
+                host_id,
+                cell: 0,
+                genome: &mut genome,
+                biomass: &mut biomass,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = world.step_host(777, tick, &mut ctx, &mut ledger).unwrap();
+            total_auto_dmg += out.autoimmune_damage;
+            if out.lethal_cause == Some(DeathCause::Autoimmune) {
+                triggered_autoimmune_death = true;
+                break;
+            }
+        }
+        assert!(
+            world.hosts[&host_id]
+                .memory
+                .iter()
+                .zip(world.hosts[&host_id].memory_strength)
+                .any(|(&slot, s)| s > 0.0 && is_self_reactive(slot, DEFAULT_SELF_TAG)),
+            "clearing self-mimic strain must imprint a self-reactive memory slot"
+        );
+        assert!(total_auto_dmg > 0.5, "expected substantial autoimmune damage");
+        assert!(
+            triggered_autoimmune_death,
+            "unchecked self-reactive slot must trigger DeathCause::Autoimmune"
+        );
+        assert_eq!(ledger.totals(), initial_atoms);
+        assert_eq!(biomass, ledger.amount(Pool::Living, Species::Organic));
+        world.audit(&ledger).unwrap();
+    }
+
+    #[test]
+    fn horizontal_gene_transfer_transduction_and_ablation() {
+        let marked_locus = GeneLocus {
+            innovation: 777,
+            weights: [14_000, -10_000, 8_000, 0, 0, 0, 0, 0],
+        };
+
+        // 1. Enabled path: donor -> packaged mobile packet -> recipient genome & expressed trait change.
+        let mut ledger = make_ledger(500, 10_000);
+        let initial_atoms = ledger.totals();
+        let mut world = PathoWorld::new(2);
+        world.set_payload_enabled(true);
+
+        let donor_genome = Genome {
+            loci: vec![marked_locus.clone()],
+            ..Genome::default()
+        };
+        let mut recipient_genome = Genome {
+            loci: Vec::new(),
+            ..Genome::default()
+        };
+        let trait_before = expressed_trait_vector(&recipient_genome);
+        assert_eq!(trait_before, [0.0; 8]);
+
+        let mut root_strain = MobileStrain::new_excised(
+            0,
+            0,
+            !recipient_genome.surface_tags[0],
+            0xABCD,
+            [None, None],
+        );
+        root_strain.latency_prob = 0.0;
+        let root_id = world.arena.insert_custom(root_strain).unwrap();
+
+        // Donor packaging via real `DEFAULT_PACKAGE_PROB = 0.01` across replication events.
+        let mut packaged_id = None;
+        for step in 1u64..=1000 {
+            let candidate = world.arena.mutate_daughter(
+                31415,
+                step,
+                1,
+                root_id,
+                &donor_genome,
+                true,
+                DEFAULT_PACKAGE_PROB,
+                step * 37,
+            );
+            if candidate != root_id {
+                if let Some(s) = world.arena.get(candidate) {
+                    if s.cargo.iter().any(|c| c.as_ref() == Some(&marked_locus)) {
+                        packaged_id = Some(candidate);
+                        break;
+                    }
+                }
+            }
+        }
+        let pkg_sid = packaged_id.expect("donor should package marked GeneLocus into packet");
+        if let Some(s) = world.arena.get_mut(pkg_sid) {
+            s.latency_prob = 0.0;
+        }
+
+        // Expose recipient in cell 1 to the packaged packet until transduction splices locus 777.
+        world
+            .field
+            .deposit_from_pool(
+                Pool::Detritus,
+                1,
+                pkg_sid,
+                100,
+                &mut ledger,
+                Some(&mut world.arena),
+            )
+            .unwrap();
+        let mut rec_bio = 500i64;
+        let mut rec_atp = 400.0f64;
+        let rec_id = 2u64;
+        for tick in 1u64..=400 {
+            rec_atp = (rec_atp + 2.0).min(400.0);
+            if world.field.strain_mass_in_cell(1, pkg_sid) < 50 {
+                world
+                    .field
+                    .deposit_from_pool(
+                        Pool::Detritus,
+                        1,
+                        pkg_sid,
+                        50,
+                        &mut ledger,
+                        Some(&mut world.arena),
+                    )
+                    .unwrap();
+            }
+            let mut ctx = HostContext {
+                host_id: rec_id,
+                cell: 1,
+                genome: &mut recipient_genome,
+                biomass: &mut rec_bio,
+                atp: &mut rec_atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            world.step_host(31415, tick, &mut ctx, &mut ledger).unwrap();
+            if recipient_genome.loci.iter().any(|l| l.innovation == 777) {
+                break;
+            }
+        }
+
+        assert!(
+            recipient_genome.loci.iter().any(|l| l.innovation == 777),
+            "recipient failed to acquire marked GeneLocus via transduction"
+        );
+        let trait_after = expressed_trait_vector(&recipient_genome);
+        assert_ne!(trait_before, trait_after);
+        assert!(trait_after[0] > 0.5 && trait_after[1] < -0.4);
+        assert!(world.total_transductions >= 1);
+        assert!(world.hosts[&rec_id].total_transductions >= 1);
+        assert_eq!(ledger.totals(), initial_atoms);
+        assert_eq!(rec_bio, ledger.amount(Pool::Living, Species::Organic));
+        world.audit(&ledger).unwrap();
+
+        // 2. Ablation path (`payload_enabled = false`): strictly 0 packaging and 0 splicing.
+        let mut ledger_off = make_ledger(500, 10_000);
+        let mut world_off = PathoWorld::new(2);
+        world_off.set_payload_enabled(false);
+        let r2 = world_off
+            .arena
+            .insert_custom(MobileStrain::new_excised(
+                0,
+                0,
+                !DEFAULT_SURFACE_TAGS[0],
+                0xABCD,
+                [None, None],
+            ))
+            .unwrap();
+        for step in 1u64..=500 {
+            let c = world_off.arena.mutate_daughter(
+                31415,
+                step,
+                1,
+                r2,
+                &donor_genome,
+                false,
+                DEFAULT_PACKAGE_PROB,
+                step * 37,
+            );
+            let s = world_off.arena.get(c).unwrap();
+            assert!(
+                s.cargo[0].is_none() && s.cargo[1].is_none(),
+                "payload_enabled=false must never package cargo"
+            );
+        }
+
+        // Even exposing a recipient to a pre-loaded cargo strain must splice 0 loci when ablated.
+        let preloaded = world_off
+            .arena
+            .insert_custom(MobileStrain::new_excised(
+                0,
+                0,
+                !DEFAULT_SURFACE_TAGS[0],
+                0,
+                [Some(marked_locus.clone()), None],
+            ))
+            .unwrap();
+        world_off
+            .field
+            .deposit_from_pool(
+                Pool::Detritus,
+                1,
+                preloaded,
+                120,
+                &mut ledger_off,
+                Some(&mut world_off.arena),
+            )
+            .unwrap();
+        let mut rec_off_genome = Genome {
+            loci: Vec::new(),
+            ..Genome::default()
+        };
+        let mut rec_off_bio = 500i64;
+        let mut rec_off_atp = 400.0f64;
+        for tick in 1u64..=200 {
+            rec_off_atp = (rec_off_atp + 2.0).min(400.0);
+            let mut ctx = HostContext {
+                host_id: 99,
+                cell: 1,
+                genome: &mut rec_off_genome,
+                biomass: &mut rec_off_bio,
+                atp: &mut rec_off_atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            world_off
+                .step_host(31415, tick, &mut ctx, &mut ledger_off)
+                .unwrap();
+        }
+        assert!(rec_off_genome.loci.is_empty());
+        assert_eq!(expressed_trait_vector(&rec_off_genome), [0.0; 8]);
+        assert_eq!(world_off.total_transductions, 0);
+        assert_eq!(world_off.hosts[&99].total_transductions, 0);
+        world_off.audit(&ledger_off).unwrap();
+    }
+
+    #[test]
+    fn latent_element_silent_until_stress() {
+        let mut ledger = make_ledger(300, 1_000);
+        let initial_atoms = ledger.totals();
+        let mut world = PathoWorld::new(2);
+
+        let mut genome = Genome::default();
+        let mut biomass = 300i64;
+        let mut atp = 200.0;
+        let host_id = 11u64;
+
+        let strain = MobileStrain {
+            id: 0,
+            parent_id: 0,
+            born_tick: 0,
+            key: !genome.surface_tags[0],
+            neutral_seq: 0,
+            mut_rate: 0.0,
+            hijack_rate: 0.14,
+            burst_threshold: 40,
+            latency_prob: 1.0,
+            stress_excision_threshold: 0.65,
+            cargo: [None, None],
+            active_hosts: 0,
+            field_mass: 0,
+            key_substitutions: 0,
+            neutral_substitutions: 0,
+        };
+        let sid = world.arena.insert_custom(strain).unwrap();
+        world
+            .inoculate_host(host_id, sid, 8, true, Pool::Detritus, &mut ledger)
+            .unwrap();
+
+        // Phase 1: 200 low-stress ticks -> strictly 0 particles released, 0 hijacking, stays latent.
+        for tick in 1u64..=200 {
+            let mut ctx = HostContext {
+                host_id,
+                cell: 0,
+                genome: &mut genome,
+                biomass: &mut biomass,
+                atp: &mut atp,
+                stress: 0.20,
+                uv_transmittance: 0.10,
+            };
+            let out = world.step_host(555, tick, &mut ctx, &mut ledger).unwrap();
+            assert_eq!(out.shed_umol, 0, "latent element shed at tick {tick}");
+            assert_eq!(out.hijacked_umol, 0, "latent element hijacked at tick {tick}");
+            assert_eq!(out.bursts, 0, "latent element burst at tick {tick}");
+            assert_eq!(out.latent_excisions, 0);
+            assert_eq!(world.field.total_mass(), 0);
+        }
+        let inf_after_quiet = world.hosts[&host_id].infections[0].unwrap();
+        assert!(inf_after_quiet.latent);
+        assert_eq!(inf_after_quiet.load_umol, 8);
+
+        // Phase 2: Stress crosses threshold -> excises from latency, replicates, and bursts!
+        let mut excised = 0u32;
+        let mut bursts = 0u32;
+        for step in 1u64..=100 {
+            let tick = 200 + step;
+            let mut ctx = HostContext {
+                host_id,
+                cell: 0,
+                genome: &mut genome,
+                biomass: &mut biomass,
+                atp: &mut atp,
+                stress: 0.80,
+                uv_transmittance: 0.20,
+            };
+            let out = world.step_host(555, tick, &mut ctx, &mut ledger).unwrap();
+            excised += out.latent_excisions;
+            bursts += out.bursts;
+            if bursts > 0 {
+                break;
+            }
+        }
+        assert_eq!(excised, 1, "latent element should excise once stress crosses threshold");
+        assert!(bursts >= 1, "excised element should replicate and burst");
+        assert!(world.field.total_mass() > 0, "burst must release free particles");
+        assert_eq!(ledger.totals(), initial_atoms);
+        assert_eq!(biomass, ledger.amount(Pool::Living, Species::Organic));
+        world.audit(&ledger).unwrap();
+    }
+
+    #[test]
+    fn coalescent_pruning_preserves_mrca_and_bounds_arena() {
+        let mut arena = StrainArena::new();
+        let root = arena.insert_excised(0, 0xAAAA, 0, [None, None]).unwrap();
+
+        // Build branching lineage: root -> mrca -> (branch_a, branch_b), plus many extinct leaves.
+        let mrca = arena
+            .insert_custom(MobileStrain {
+                parent_id: root,
+                born_tick: 1,
+                ..MobileStrain::new_excised(0, 1, 0xAAAB, 0, [None, None])
+            })
+            .unwrap();
+        let leaf_a = arena
+            .insert_custom(MobileStrain {
+                parent_id: mrca,
+                born_tick: 2,
+                ..MobileStrain::new_excised(0, 2, 0xAAAC, 0, [None, None])
+            })
+            .unwrap();
+        let leaf_b = arena
+            .insert_custom(MobileStrain {
+                parent_id: mrca,
+                born_tick: 3,
+                ..MobileStrain::new_excised(0, 3, 0xAAAD, 0, [None, None])
+            })
+            .unwrap();
+        arena.inc_active_hosts(leaf_a);
+        arena.add_field_mass(leaf_b, 10);
+
+        // Add > STRAIN_CAP extinct leaf strains to force coalescent pruning.
+        for i in 0..(STRAIN_CAP + 300) {
+            let _ = arena.insert_custom(MobileStrain {
+                parent_id: mrca,
+                born_tick: 10 + i as u64,
+                ..MobileStrain::new_excised(0, 10 + i as u64, i as u64, 0, [None, None])
+            });
+            assert!(arena.active_count() <= STRAIN_CAP);
+        }
+
+        let pruned = arena.prune_coalescent(9999);
+        assert!(pruned > 0 || !arena.archived_strains.is_empty());
+        assert!(arena.active_count() <= STRAIN_CAP);
+        // Extant leaves AND their branching MRCA interior node MUST survive pruning.
+        assert!(arena.get(leaf_a).is_some());
+        assert!(arena.get(leaf_b).is_some());
+        assert!(arena.get(mrca).is_some());
+        let archived = arena.drain_archived();
+        assert!(!archived.is_empty());
+        assert!(arena.archived_strains.is_empty());
+    }
+
+    #[test]
+    fn antisymmetric_field_transport_zero_drift_and_overflow_conservation() {
+        let n = 8;
+        let neighbors = ring_neighbors(n);
+        let mut ledger = make_ledger(0, 100_000);
+        let initial_atoms = ledger.totals();
+        let mut arena = StrainArena::new();
+        let mut field = ParticleField::new(n);
+
+        // Deposit 10 distinct strains into cell 0 (exceeding K_v = 8 -> 2 smallest overflow to Detritus).
+        for k in 1u32..=10 {
+            let sid = arena
+                .insert_excised(0, u64::from(k) * 0x1111_0000, 0, [None, None])
+                .unwrap();
+            let mass = i64::from(k) * 100;
+            field
+                .deposit_from_pool(Pool::Detritus, 0, sid, mass, &mut ledger, Some(&mut arena))
+                .unwrap();
+        }
+        assert!(field.total_overflow_detritus > 0);
+        field.audit_standalone(&ledger).unwrap();
+        assert_eq!(ledger.totals(), initial_atoms);
+
+        // Run 60 steps of directed antisymmetric advection + diffusion around the ring.
+        for _ in 0..60 {
+            field
+                .transport(
+                    &neighbors,
+                    0.08,
+                    |i, j| if (i + 1) % n == j { 0.04 } else { -0.04 },
+                    &mut ledger,
+                    Some(&mut arena),
+                )
+                .unwrap();
+            field.audit_standalone(&ledger).unwrap();
+            assert_eq!(ledger.totals(), initial_atoms);
+        }
+        // Particles should have spread across multiple cells with zero mass drift.
+        let occupied = (0..n).filter(|&c| field.cell_mass(c) > 0).count();
+        assert!(occupied >= 6, "expected particles to spread across ring, got {occupied}");
+    }
+
+    #[test]
+    fn confocal_microscopy_packet_roundtrip_and_probe_selectivity() {
+        let mut ledger = make_ledger(200, 1_000);
+        let mut world = PathoWorld::new(2);
+        let key_a = 0x1111_2222_3333_4444u64;
+        let key_b = 0xFFFF_0000_AAAA_5555u64;
+        let sa = world
+            .arena
+            .insert_custom(MobileStrain::new_excised(0, 0, key_a, 0, [None, None]))
+            .unwrap();
+        let sb = world
+            .arena
+            .insert_custom(MobileStrain::new_excised(0, 0, key_b, 0, [None, None]))
+            .unwrap();
+
+        world
+            .inoculate_host(42, sa, 50, false, Pool::Detritus, &mut ledger)
+            .unwrap();
+        world
+            .inoculate_host(42, sb, 10, false, Pool::Detritus, &mut ledger)
+            .unwrap();
+
+        let nodes = vec![
+            HostNodeSample {
+                pos_local: [0.0, 0.0, 0.0],
+                radius_m: 0.05,
+                tissue_density: 1.0,
+            },
+            HostNodeSample {
+                pos_local: [0.08, 0.0, 0.0],
+                radius_m: 0.04,
+                tissue_density: 0.8,
+            },
+        ];
+
+        // Probe A tuned to strain A (`!key_a`); Probe B tuned to an absent decoy key.
+        let pkt = world.build_microscopy_packet(
+            42,
+            DEFAULT_SELF_TAG,
+            &nodes,
+            !key_a,
+            0x0101_0101_0101_0101,
+        );
+        let (fluo_a, fluo_b) = packet_probe_totals(&pkt);
+        assert!((fluo_a - 50.0).abs() < 1e-2, "matched probe A expected ~50, got {fluo_a}");
+        assert!(fluo_b < 0.1, "mismatched probe B expected ~0, got {fluo_b}");
+
+        // Wire GNS3 round-trip verification.
+        let wire_pkt = Packet {
+            world: 1,
+            tick: 123,
+            body: PacketBody::Microscopy(pkt.clone()),
+        };
+        let bytes = wire_pkt.encode().unwrap();
+        let decoded = Packet::decode(&bytes).unwrap();
+        assert_eq!(decoded, wire_pkt);
+    }
+
+    #[test]
+    fn determinism_replay_microbiome_and_omega_tracking() {
+        let run_once = || -> (PathoWorld, Ledger) {
+            let neighbors = ring_neighbors(4);
+            let env = vec![CellParticleEnv::default(); 4];
+            let mut ledger = make_ledger(600, 5_000);
+            let mut world = PathoWorld::new(4);
+            let mut genome = Genome::default();
+            let mut bio = 600i64;
+            let mut atp = 250.0;
+
+            world
+                .colonize_microbiome(1, 7, 20, Pool::Detritus, &mut ledger)
+                .unwrap();
+            assert!(world.hosts[&1].competitive_shield() < 1.0);
+            assert!(world.hosts[&1].microbiome_digestive_bonus() > 0.0);
+
+            // Vertical inheritance conserves exact Pool::Particles mass.
+            let pre_micro = world.microbiome_total();
+            world.register_offspring(2, Some(1), 77, 1);
+            assert_eq!(world.microbiome_total(), pre_micro);
+            assert!(world.hosts[&2].microbiome_mass() > 0);
+
+            let sid = world
+                .excise_from_host(77, 1, 1, 0, &genome, &mut bio, 1.0, &mut ledger)
+                .unwrap()
+                .expect("p_escape=1.0 should excise strain");
+            if let Some(s) = world.arena.get_mut(sid) {
+                s.hijack_rate = 0.12;
+                s.burst_threshold = 35;
+                s.mut_rate = 0.40;
+            }
+            for tick in 2u64..=300 {
+                atp = (atp + 2.0f64).min(250.0);
+                let mut ctx = HostContext {
+                    host_id: 1,
+                    cell: 0,
+                    genome: &mut genome,
+                    biomass: &mut bio,
+                    atp: &mut atp,
+                    stress: 0.1,
+                    uv_transmittance: 0.1,
+                };
+                world.step_host(77, tick, &mut ctx, &mut ledger).unwrap();
+                if tick % 4 == 0 {
+                    world
+                        .step_field(77, tick, &neighbors, &env, 0.05, &mut ledger)
+                        .unwrap();
+                }
+            }
+            world.audit(&ledger).unwrap();
+            (world, ledger)
+        };
+
+        let (w1, l1) = run_once();
+        let (w2, l2) = run_once();
+        assert_eq!(w1, w2, "identical seed replay must produce bit-exact PathoWorld");
+        assert_eq!(l1, l2, "identical seed replay must produce bit-exact Ledger");
+        let omega = w1.arena.omega_summary();
+        assert!(omega.weighted_omega.is_finite());
     }
 }

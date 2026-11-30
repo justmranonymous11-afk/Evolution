@@ -1,7 +1,13 @@
 [package]
-name="sim-patho"
-version="0.1.0"
-edition="2021"
+name = "sim-patho"
+version = "0.1.0"
+edition = "2021"
+
 [dependencies]
-serde.workspace=true
-protocol.workspace=true
+protocol.workspace = true
+serde.workspace = true
+libm.workspace = true
+tracing.workspace = true
+
+[features]
+heavy = []

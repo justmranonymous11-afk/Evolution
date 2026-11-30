@@ -11,62 +11,47 @@ pub const PLATE_DELAY: u64 = 65536;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Surface {
     pub crust: Crust,
-    pub curve: VolumeCurve,
+    pub curve: Arc<VolumeCurve>,
+    pub bed_um: Arc<Vec<i32>>,
     pub band_area: [i64; BANDS],
-    rain_den: [i64; BANDS],
-    rain_prefix: Vec<i64>,
-    rain_weight: Vec<i64>,
 }
 impl Surface {
     pub fn new(crust: Crust) -> Self {
         let m = mesh();
-        let curve = VolumeCurve::new(&crust.bed_um, &m.weight);
+        let curve = Arc::new(VolumeCurve::new(&crust.bed_um, &m.weight));
+        let bed_um = Arc::new(crust.bed_um.clone());
         let mut band_area = [0; BANDS];
         for i in 0..CELLS {
             band_area[m.band[i]] += m.weight[i]
         }
-        let mut rain_den = [0i64; BANDS];
-        let mut rain_prefix = Vec::with_capacity(CELLS);
-        let mut rain_weight = Vec::with_capacity(CELLS);
-        for i in 0..CELLS {
-            let b = m.band[i];
-            let w = (m.weight[i] as f64 * crust.rain_gain[i]).round().max(1.) as i64;
-            rain_prefix.push(rain_den[b]);
-            rain_den[b] += w;
-            rain_weight.push(w)
-        }
         Self {
             crust,
             curve,
+            bed_um,
             band_area,
-            rain_den,
-            rain_prefix,
-            rain_weight,
         }
-    }
-    pub fn precip(&self, i: usize, rain: &[i64; BANDS]) -> i64 {
-        let b = mesh().band[i];
-        let n = i128::from(rain[b]);
-        let p = i128::from(self.rain_prefix[i]);
-        let d = i128::from(self.rain_den[b]);
-        (n * (p + i128::from(self.rain_weight[i])) / d - n * p / d) as i64
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Input {
     Routing {
-        surface: Arc<Surface>,
+        bed_um: Arc<Vec<i32>>,
         sea_um: i64,
-        rain: [i64; BANDS],
+        cell_rain: Vec<i64>,
     },
     Cryo {
-        surface: Arc<Surface>,
+        curve: Arc<VolumeCurve>,
+        band_area: [i64; BANDS],
         volume: i64,
         ice: [i64; BANDS],
     },
     Plates {
         surface: Arc<Surface>,
         accel: u32,
+        sea_um: i64,
+        ice_m: Vec<f64>,
+        runoff_m_yr: Vec<f64>,
+        root_index: f64,
     },
 }
 #[derive(Clone, Debug)]
@@ -76,33 +61,45 @@ pub enum Output {
     Plates(Arc<Surface>),
 }
 impl Input {
-    fn solve(&self) -> Result<Output, &'static str> {
+    fn solve(&self, parallel: bool) -> Result<Output, &'static str> {
         Ok(match self {
             Self::Routing {
-                surface,
+                bed_um,
                 sea_um,
-                rain,
+                cell_rain,
             } => {
-                let route = Drainage::route(&surface.crust.bed_um, *sea_um);
-                let src = (0..CELLS)
-                    .map(|i| surface.precip(i, rain))
-                    .collect::<Vec<_>>();
-                Output::Routing(route.accumulate(&src)?)
+                let route = Drainage::route(bed_um, *sea_um);
+                Output::Routing(route.accumulate(cell_rain)?)
             }
             Self::Cryo {
-                surface,
+                curve,
+                band_area,
                 volume,
                 ice,
             } => {
-                let level = surface.curve.solve_sea_level(WaterLedger {
+                let level = curve.solve_sea_level(WaterLedger {
                     ocean_umol: *volume,
                 })?;
-                let delta = ice_deformation(*ice, &surface.band_area)?;
+                let delta = ice_deformation(*ice, band_area)?;
                 Output::Cryo(level, delta)
             }
-            Self::Plates { surface, accel } => {
-                Output::Plates(Arc::new(Surface::new(surface.crust.advance(*accel))))
-            }
+            Self::Plates {
+                surface,
+                accel,
+                sea_um,
+                ice_m,
+                runoff_m_yr,
+                root_index,
+            } => Output::Plates(Arc::new(Surface::new(
+                surface.crust.advance_with_forcing_mode(
+                    *accel,
+                    *sea_um,
+                    ice_m,
+                    runoff_m_yr,
+                    *root_index,
+                    parallel,
+                ),
+            ))),
         })
     }
 }
@@ -126,13 +123,13 @@ impl Job {
             let i = job.input.clone();
             let cache = job.cache.clone();
             rayon::spawn(move || {
-                cache.get_or_init(|| i.solve());
+                cache.get_or_init(|| i.solve(true));
             });
         }
         job
     }
     pub fn finish(self) -> Result<Output, &'static str> {
-        let result = self.cache.get_or_init(|| self.input.solve());
+        let result = self.cache.get_or_init(|| self.input.solve(false));
         result.clone()
     }
 }

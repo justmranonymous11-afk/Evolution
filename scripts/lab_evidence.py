@@ -11,7 +11,7 @@ def main():
     out=args.out.absolute()
     with tempfile.TemporaryDirectory(prefix='genesis-lab-') as t:
         folder=Path(t)
-        with sqlite3.connect(f"file:{out/'canonical.sqlite'}?mode=ro",uri=True) as src,sqlite3.connect(folder/'lab.sqlite') as dst:
+        with sqlite3.connect(f"file:{(out/'canonical.sqlite').as_posix()}?mode=ro",uri=True) as src,sqlite3.connect(folder/'lab.sqlite') as dst:
             src.backup(dst)
         with daemon(folder,folder/'lab.sqlite','--ticks-per-second',64,qa_dir=out/'qa_checkpoints') as (proc,origin):
             pre=read(origin+'/api/history/0/200000')['hash']

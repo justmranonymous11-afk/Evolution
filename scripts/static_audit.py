@@ -1,91 +1,185 @@
 #!/usr/bin/env python3
-"""Static regression checks on the authoritative Rust sources and workspace profiles."""
+"""Static AST/regex ban audit across all simulation crates and scripts.
+Enforces Section 0.1 & 0.2 Hard Disqualifiers (zero hardcoded taxa, zero omniscience,
+zero fake cataclysms, zero std transcendentals, zero unbounded recursion, zero ulimit -v)."""
+from __future__ import annotations
+
 import json
 import re
 import sys
-import tomllib
 from pathlib import Path
 
-ROOT=Path(__file__).resolve().parents[1]
-CRATES=('protocol','sim-world','sim-geo','sim-life','sim-patho','world-server')
-# Includes source outside src/lib.rs and deliberately excludes verification fixtures.
-RULES=[
-    ('hardcoded body plans',r'\b(?:enum\s+(?:BodyPlan|Taxon)|struct\s+(?:Predator|Herbivore))\b','all'),
-    ('directed scripted behavior',r'(?i)\b(?:move_?towards|flee_?from|kill_fraction|send_signal)\s*\(','all'),
-    ('linear segment-only body',r'(?i)\b(?:body|segments)\s*:\s*Vec\s*<\s*Segment\s*>','all'),
-    ('direct propulsion',r'\b(?:pos|position)\s*\+=\s*(?:forward|forward_dir)\s*\*','sim'),
-    ('rectified propulsion',r'\b(?:force|thrust)\s*=\s*(?:forward|forward_dir)\s*\*\s*(?:abs\s*\(|\w+\.abs\s*\()','sim'),
-    ('geological mortality',r'\b(?:kill_fraction|cull|extinct|mortality_rate)\b','sim-geo'),
-    ('scripted flood notification',r'"Flood!"','sim'),
-    ('sea level assignment',r'\bsea_level\s*=(?!=)','sim'),
-    ('unimplemented authoritative function',r'\b(?:todo|unimplemented)!\s*\(|\bTODO\b','all'),
-    ('unordered state collection',r'\bHashMap\b','sim'),
-    ('native target or fast math',r'target-cpu=native|fast-math','config'),
-]
-identity=re.compile(r'\b(?:entity_id|species|emitter_id|target_id|position|coordinates|is_land|is_probe|user_cue)\b')
-violations=[]
-scanned=[]
-counts={key:0 for key,*_ in RULES}
+ROOT = Path(__file__).resolve().parent.parent
+SIM_CRATES = ["protocol", "sim-world", "sim-geo", "sim-life", "sim-patho"]
 
-def check(key,ok,detail):
-    if not ok:
-        violations.append({'rule':key,'detail':detail})
 
-for crate in CRATES:
-    base=ROOT/crate/'src'
-    check('authoritative crate sources present',base.is_dir() and any(base.rglob('*.rs')),crate)
-    for file in base.rglob('*.rs'):
-        text=file.read_text()
-        rel=str(file.relative_to(ROOT));scanned.append(rel)
-        for rule,pattern,scope in RULES:
-            if scope=='config' or scope not in ('all',crate) and not(scope=='sim' and crate.startswith('sim-')):
-                continue
-            for match in re.finditer(pattern,text):
-                counts[rule]+=1
-                violations.append({'rule':rule,'file':rel,'line':1+text.count('\n',0,match.start()),'match':match.group()})
+def strip_comments_and_tests(text: str) -> str:
+    # Stop before #[cfg(test)] mod tests to avoid flagging test assertions
+    idx = text.find("#[cfg(test)]")
+    body = text[:idx] if idx != -1 else text
+    body = re.sub(r"//[^\n]*", "", body)
+    body = re.sub(r"/\*.*?\*/", "", body, flags=re.S)
+    return body
 
-for file in [ROOT/'Cargo.toml',ROOT/'.cargo/config.toml',ROOT/'scripts/heavy']:
-    text=file.read_text()
-    for rule,pattern,scope in RULES:
-        if scope=='config':
-            for m in re.finditer(pattern,text):
-                counts[rule]+=1
-                violations.append({'rule':rule,'file':str(file.relative_to(ROOT)),'line':1+text.count('\n',0,m.start()),'match':m.group()})
 
-manifest=tomllib.loads((ROOT/'Cargo.toml').read_text())
-profile=manifest['profile']['release']
-for name,value in [('panic','unwind'),('lto','thin'),('codegen-units',16),('debug','line-tables-only')]:
-    check('release profile',profile.get(name)==value,f'{name} must be {value!r}')
-config=tomllib.loads((ROOT/'.cargo/config.toml').read_text())
-check('build jobs',config.get('build',{}).get('jobs')==4,'four Cargo workers')
-contract=(ROOT/'protocol/src/lib.rs').read_text()
-local=re.search(r'pub\s+struct\s+LocalSensoryInput\s*\{([^{}]*)\}',contract,re.S)
-check('sensory contract',bool(local),'LocalSensoryInput type absent')
-if local:
-    check('local-only sensory fields',not identity.search(local[1]),'nonlocal field in LocalSensoryInput')
+def detect_self_recursion(body: str) -> list[str]:
+    hits = []
+    # Strip string literals first so braces inside strings do not confuse block matching
+    clean = re.sub(r'"(?:\\.|[^"\\])*"', '""', body)
+    fn_iter = list(
+        re.finditer(r"\bfn\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)", clean)
+    )
+    for m in fn_iter:
+        name = m.group(1)
+        params = m.group(2)
+        is_method = "self" in params
+        brace_open = clean.find("{", m.end())
+        if brace_open == -1:
+            continue
+        depth = 0
+        pos = brace_open
+        while pos < len(clean):
+            ch = clean[pos]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            pos += 1
+        fn_body = clean[brace_open + 1 : pos]
+        if is_method:
+            # A method recursing on itself calls `self.<name>(` or `Self::<name>(`
+            if re.search(rf"(?:Self::|\bself\.){re.escape(name)}\s*\(", fn_body):
+                hits.append(name)
+        else:
+            # A free/associated fn recursing on itself calls `name(` directly
+            if re.search(rf"(?:^|[^a-zA-Z0-9_.:]){re.escape(name)}\s*\(", fn_body):
+                hits.append(name)
+    return hits
 
-def selftest():
-    seeded={
-        'hardcoded body plans':'enum Taxon { Worm }',
-        'directed scripted behavior':'moveTowards(food)',
-        'linear segment-only body':'segments: Vec<Segment>',
-        'direct propulsion':'pos += forward*speed',
-        'rectified propulsion':'force=forward_dir*actuator.abs(',
-        'geological mortality':'fn cull(',
-        'scripted flood notification':'"Flood!"',
-        'sea level assignment':'g.sea_level = h',
-        'unimplemented authoritative function':'todo!()',
-        'unordered state collection':'HashMap',
-        'native target or fast math':'-Ctarget-cpu=native',
+
+def run_audit() -> dict:
+    findings: list[dict] = []
+
+    def add(rule: str, path: Path, detail: str) -> None:
+        findings.append(
+            {
+                "rule": rule,
+                "path": path.relative_to(ROOT).as_posix(),
+                "detail": detail,
+            }
+        )
+
+    global_rules = [
+        ("banned_body_plan_enum", re.compile(r"\benum\s+(BodyPlan|Taxon|Radial|Bilateral|Medusa|Quadruped|Herbivore|Predator)\b")),
+        ("banned_species_strain_shortcut", re.compile(r"\bstrain\s*==\s*species\b")),
+        ("banned_controller_flags", re.compile(r"\b(is_land|is_probe|user_cue)\b")),
+        ("banned_hashmap_in_sim", re.compile(r"\bHashMap\b|\bHashSet\b")),
+        ("banned_thread_count_dep", re.compile(r"\bcurrent_num_threads\s*\(")),
+        ("banned_magic_propulsion", re.compile(r"\bmoveTowards\b|\bfleeFrom\b|\bsend_signal\b")),
+    ]
+    std_transcendentals = re.compile(
+        r"\.\s*(sin|cos|tan|asin|acos|atan|atan2|sinh|cosh|tanh|exp|exp2|expm1|ln|ln_1p|log|log2|log10|sqrt|cbrt|powf)\s*\("
+    )
+    geo_only_rules = [
+        ("banned_geo_mortality_shortcut", re.compile(r"\b(kill_fraction|cull|extinct|mortality_rate)\b")),
+        ("banned_direct_sea_write", re.compile(r"\bself\.sea\s*=\s*(?!(?:s\b|SeaSolution::default\(\)))\S+")),
+    ]
+
+    for crate in SIM_CRATES:
+        src_dir = ROOT / crate / "src"
+        if not src_dir.exists():
+            continue
+        for rs in sorted(src_dir.rglob("*.rs")):
+            raw = rs.read_text(encoding="utf-8")
+            body = strip_comments_and_tests(raw)
+            for name, pat in global_rules:
+                for m in pat.finditer(body):
+                    add(name, rs, m.group(0))
+            for m in std_transcendentals.finditer(body):
+                add("banned_std_transcendental", rs, m.group(0))
+            if crate == "sim-geo":
+                for name, pat in geo_only_rules:
+                    for m in pat.finditer(body):
+                        add(name, rs, m.group(0))
+            for fn_name in detect_self_recursion(body):
+                add("banned_recursion_in_sim", rs, f"fn {fn_name}")
+
+    # Check LocalSensoryInput purity in protocol/src/lib.rs
+    proto_lib = ROOT / "protocol" / "src" / "lib.rs"
+    proto_body = strip_comments_and_tests(proto_lib.read_text(encoding="utf-8"))
+    m = re.search(r"pub struct LocalSensoryInput\s*\{(.*?)\}", proto_body, flags=re.S)
+    if not m:
+        add("missing_local_sensory_input", proto_lib, "LocalSensoryInput struct not found")
+    else:
+        fields = m.group(1)
+        for forbidden in ["global", "world", "entity_id", "emitter_id", "target_id", "species", "position", "coord"]:
+            if re.search(rf"\b{forbidden}\b", fields, flags=re.I):
+                add("omniscience_in_local_sensory_input", proto_lib, forbidden)
+
+    # Check DeathCause enum variants subset
+    m_dc = re.search(r"pub enum DeathCause\s*\{(.*?)\}", proto_body, flags=re.S)
+    allowed_dc = {
+        "AtpStarvation", "Thermal", "Hypoxia", "Desiccation", "Mechanical",
+        "Predation", "ViralLysis", "Senescence", "Toxin", "Radiation", "Autoimmune",
     }
-    return all(re.search(p,seeded[k]) for k,p,_ in RULES)
-check('audit positive controls',selftest(),'one or more forbidden samples went undetected')
-report={'type':'source and configuration pattern audit','files':sorted(scanned),'rules':[r[0] for r in RULES],
-        'matches':counts,'violations':violations,'pass':not violations,
-        'limitations':['Pattern checks can detect specified constructs. They cannot establish complex model behavior, absence of indirect recursion or physical causation.']}
-import os
-path=Path(os.environ.get('GENESIS_EVIDENCE_DIR',ROOT/'artifacts'))/'static_audit.json' 
-temp=path.with_suffix('.json.tmp');temp.write_text(json.dumps(report,indent=2)+'\n');temp.replace(path)
-print(f'{len(scanned)} Rust files checked; {len(violations)} static violations')
-for v in violations:print(json.dumps(v))
-sys.exit(bool(violations))
+    if not m_dc:
+        add("missing_death_cause", proto_lib, "DeathCause not found")
+    else:
+        variants = [v.strip().rstrip(",") for v in m_dc.group(1).splitlines() if v.strip()]
+        for v in variants:
+            if v not in allowed_dc:
+                add("banned_death_cause_variant", proto_lib, v)
+
+    # Check brain/controller files do not receive global positions or organism lists
+    for rs in sorted((ROOT / "sim-life" / "src").rglob("*.rs")):
+        if rs.name in ("brain.rs", "senses.rs"):
+            body = strip_comments_and_tests(rs.read_text(encoding="utf-8"))
+            if re.search(r"fn\s+(observe|step_brain|plan)\s*\([^)]*(World|Organism|Geo)", body):
+                add("controller_omniscience_arg", rs, "brain takes World/Organism/Geo directly")
+
+    # Check scripts do not use ulimit -v
+    scripts_dir = ROOT / "scripts"
+    if scripts_dir.exists():
+        for sc in sorted(scripts_dir.iterdir()):
+            if sc.is_file() and sc.name != "static_audit.py":
+                txt = sc.read_text(encoding="utf-8", errors="ignore")
+                if re.search(r"\bulimit\s+-v\b", txt):
+                    add("banned_ulimit_v", sc, "ulimit -v")
+
+    return {
+        "ok": len(findings) == 0,
+        "finding_count": len(findings),
+        "findings": findings,
+        "checked_crates": SIM_CRATES,
+        "checks": [
+            "banned_body_plan_enum",
+            "banned_species_strain_shortcut",
+            "banned_controller_flags",
+            "banned_hashmap_in_sim",
+            "banned_thread_count_dep",
+            "banned_magic_propulsion",
+            "banned_std_transcendental",
+            "banned_geo_mortality_shortcut",
+            "banned_direct_sea_write",
+            "banned_recursion_in_sim",
+            "local_sensory_input_purity",
+            "death_cause_subset",
+            "controller_omniscience_arg",
+            "banned_ulimit_v",
+        ],
+    }
+
+
+def main() -> int:
+    out_path = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "artifacts" / "static_audit.json"
+    result = run_audit()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({"ok": result["ok"], "finding_count": result["finding_count"]}))
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

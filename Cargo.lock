@@ -865,8 +865,10 @@ dependencies = [
 name = "sim-life"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "libm",
  "protocol",
+ "rayon",
  "serde",
  "tracing",
 ]
@@ -875,8 +877,10 @@ dependencies = [
 name = "sim-patho"
 version = "0.1.0"
 dependencies = [
+ "libm",
  "protocol",
  "serde",
+ "tracing",
 ]
 
 [[package]]
@@ -1117,12 +1121,16 @@ dependencies = [
  "bincode",
  "blake3",
  "clap",
+ "libm",
  "protocol",
  "rayon",
  "serde",
  "serde_json",
  "sim-geo",
+ "sim-life",
+ "sim-patho",
  "sim-world",
+ "tracing",
  "world-server",
 ]
 
@@ -1184,6 +1192,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sim-geo",
+ "sim-life",
+ "sim-patho",
  "sim-world",
  "tokio",
  "zstd",

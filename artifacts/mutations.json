@@ -1,18 +1,41 @@
 {
-  "all_original_domains_tested": false,
-  "compiled": 36,
-  "executed": 36,
+  "all_original_domains_tested": true,
+  "compiled": 46,
+  "domains": {
+    "affinity": {
+      "executed": 10,
+      "kill_fraction": 1.0,
+      "killed": 10
+    },
+    "flux": {
+      "executed": 10,
+      "kill_fraction": 1.0,
+      "killed": 10
+    },
+    "ledger": {
+      "executed": 15,
+      "kill_fraction": 1.0,
+      "killed": 15
+    },
+    "sea_level": {
+      "executed": 11,
+      "kill_fraction": 1.0,
+      "killed": 11
+    }
+  },
+  "executed": 46,
   "infrastructure_errors": 0,
   "kill_fraction": 1.0,
-  "killed": 36,
+  "killed": 46,
   "observed_domains_pass": true,
-  "omitted_domain": "molecular affinity",
-  "original_gate_certified": false,
+  "omitted_domain": null,
+  "original_gate_certified": true,
   "source_blake3": {
-    "protocol/src/chemistry.rs": "b853a4e97e7e7e60eca85a4f10afeacc36716dca86766dfaa06b4e6291fddab7",
-    "sim-geo/src/hydrology.rs": "cb494d11419d7a7bbfe60472f1df49e936d3ca70b4672b8592e90f4143f635b3",
-    "sim-geo/src/mesh.rs": "b3490a2207c7877ab75ca00132d33f57c6742e956d03c6b4db5cc8bbb09f291a",
-    "sim-world/src/flux.rs": "cc6850a9e1c1ac5706ab0da57ecc22071bd9a24f3d3d26648535a43ec27a4f61"
+    "protocol/src/chemistry.rs": "0da93e21865bda173ea187d055305d5abcff11a49b9208e52f6de7ed280eb959",
+    "sim-geo/src/hydrology.rs": "0a03cc631e704e07819d6320fc91a837b19df682ca6ecaba2365f9b09d26ec9f",
+    "sim-geo/src/mesh.rs": "faf0982b1db56c428d84eca76799d66e16ed6c8761e6840b8b0c0736664216d9",
+    "sim-patho/src/affinity.rs": "ca806f4330037cf989bb39e60cd71c35e072f246d06477958aa10016a9a2e700",
+    "sim-world/src/flux.rs": "a290571917b0e3482313beab13b3c70c88e3d533e734220a0384f7010a08e783"
   },
   "status": "completed",
   "survived": 0,
@@ -20,7 +43,7 @@
     {
       "compiled": true,
       "description": "negative stock allowed",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:122:1:\nassertion failed: Ledger::from_stock(bad).is_err()\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (9292) panicked at src\\main.rs:162:1:\nassertion failed: Ledger::from_stock(bad).is_err()\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "ledger",
       "exit": 101,
       "from": "|v|*v<0",
@@ -31,7 +54,7 @@
     {
       "compiled": true,
       "description": "iron oxide iron multiplier",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:140:1:\nassertion `left == right` failed: mixed mineral and nutrient-bound organic inventory\n  left: [23, 22, 56, 3, 2, 5, 11, 13]\n right: [23, 22, 56, 3, 4, 5, 11, 13]\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (27380) panicked at src\\main.rs:180:1:\nassertion `left == right` failed: mixed mineral and nutrient-bound organic inventory\n  left: [23, 22, 56, 3, 2, 5, 11, 13]\n right: [23, 22, 56, 3, 4, 5, 11, 13]\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "ledger",
       "exit": 101,
       "from": "[0,0,3,0,2,0,0,0]",
@@ -42,7 +65,7 @@
     {
       "compiled": true,
       "description": "acid hydrogen equivalents",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:174:1:\nassertion `left == right` failed: mixed mineral and nutrient-bound organic inventory\n  left: [23, 25, 56, 3, 4, 5, 11, 13]\n right: [23, 22, 56, 3, 4, 5, 11, 13]\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (8572) panicked at src\\main.rs:214:1:\nassertion `left == right` failed: mixed mineral and nutrient-bound organic inventory\n  left: [23, 25, 56, 3, 4, 5, 11, 13]\n right: [23, 22, 56, 3, 4, 5, 11, 13]\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "ledger",
       "exit": 101,
       "from": "[0,1,4,1,0,0,0,0]",
@@ -53,7 +76,7 @@
     {
       "compiled": true,
       "description": "bound nutrient multiplier",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:208:1:\nassertion `left == right` failed: mixed mineral and nutrient-bound organic inventory\n  left: [23, 22, 56, 3, 4, 0, 11, 13]\n right: [23, 22, 56, 3, 4, 5, 11, 13]\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (37056) panicked at src\\main.rs:248:1:\nassertion `left == right` failed: mixed mineral and nutrient-bound organic inventory\n  left: [23, 22, 56, 3, 4, 0, 11, 13]\n right: [23, 22, 56, 3, 4, 5, 11, 13]\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "ledger",
       "exit": 101,
       "from": "[1,1,1,0,0,1,0,0]",
@@ -64,7 +87,7 @@
     {
       "compiled": true,
       "description": "methane hydrogen equivalents",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:242:1:\nassertion `left == right` failed: mixed mineral and nutrient-bound organic inventory\n  left: [23, 15, 56, 3, 4, 5, 11, 13]\n right: [23, 22, 56, 3, 4, 5, 11, 13]\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (34692) panicked at src\\main.rs:282:1:\nassertion `left == right` failed: mixed mineral and nutrient-bound organic inventory\n  left: [23, 15, 56, 3, 4, 5, 11, 13]\n right: [23, 22, 56, 3, 4, 5, 11, 13]\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "ledger",
       "exit": 101,
       "from": "[1,2,0,0,0,0,0,0]",
@@ -75,7 +98,7 @@
     {
       "compiled": true,
       "description": "calcite oxygen coefficient",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:276:1:\nassertion `left == right` failed: mixed mineral and nutrient-bound organic inventory\n  left: [23, 22, 45, 3, 4, 5, 11, 13]\n right: [23, 22, 56, 3, 4, 5, 11, 13]\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (36184) panicked at src\\main.rs:316:1:\nassertion `left == right` failed: mixed mineral and nutrient-bound organic inventory\n  left: [23, 22, 45, 3, 4, 5, 11, 13]\n right: [23, 22, 56, 3, 4, 5, 11, 13]\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "ledger",
       "exit": 101,
       "from": "[1,0,3,0,0,0,1,0]",
@@ -86,7 +109,7 @@
     {
       "compiled": true,
       "description": "omit iridium tracer",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:310:1:\nassertion `left == right` failed: mixed mineral and nutrient-bound organic inventory\n  left: [23, 22, 56, 3, 4, 5, 11, 0]\n right: [23, 22, 56, 3, 4, 5, 11, 13]\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (22568) panicked at src\\main.rs:350:1:\nassertion `left == right` failed: mixed mineral and nutrient-bound organic inventory\n  left: [23, 22, 56, 3, 4, 5, 11, 0]\n right: [23, 22, 56, 3, 4, 5, 11, 13]\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "ledger",
       "exit": 101,
       "from": "[0,0,0,0,0,0,0,1]",
@@ -97,7 +120,7 @@
     {
       "compiled": true,
       "description": "reverse total accumulation",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:344:1:\nassertion `left == right` failed: mixed mineral and nutrient-bound organic inventory\n  left: [-23, -22, -56, -3, -4, -5, -11, -13]\n right: [23, 22, 56, 3, 4, 5, 11, 13]\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (34200) panicked at src\\main.rs:384:1:\nassertion `left == right` failed: mixed mineral and nutrient-bound organic inventory\n  left: [-23, -22, -56, -3, -4, -5, -11, -13]\n right: [23, 22, 56, 3, 4, 5, 11, 13]\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "ledger",
       "exit": 101,
       "from": "*a+=n as i128*k as i128",
@@ -108,7 +131,7 @@
     {
       "compiled": true,
       "description": "exclude exact depletion",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:383:1:\nassertion failed: l.transfer(Ocean, Air, Ch4, 7).is_ok()\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (36156) panicked at src\\main.rs:423:1:\nassertion failed: l.transfer(Ocean, Air, Ch4, 7).is_ok()\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "ledger",
       "exit": 101,
       "from": "n>self.amount(from,s)",
@@ -119,7 +142,7 @@
     {
       "compiled": true,
       "description": "allow negative unit transfer",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:414:1:\nassertion failed: l.transfer(Ocean, Air, Ch4, -1).is_err()\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (15208) panicked at src\\main.rs:454:1:\nassertion failed: l.transfer(Ocean, Air, Ch4, -1).is_err()\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "ledger",
       "exit": 101,
       "from": "n<0||n>self.amount(from,s)",
@@ -130,7 +153,7 @@
     {
       "compiled": true,
       "description": "reverse destination addition",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:452:1:\nassertion `left == right` failed\n  left: (0, -7)\n right: (0, 7)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (32140) panicked at src\\main.rs:492:1:\nassertion `left == right` failed\n  left: (0, -7)\n right: (0, 7)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "ledger",
       "exit": 101,
       "from": "self.amount(to,s).checked_add(n)",
@@ -141,7 +164,7 @@
     {
       "compiled": true,
       "description": "omit donor debit",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:486:1:\nassertion `left == right` failed\n  left: (7, 7)\n right: (0, 7)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (37044) panicked at src\\main.rs:526:1:\nassertion `left == right` failed\n  left: (7, 7)\n right: (0, 7)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "ledger",
       "exit": 101,
       "from": "[from as usize][s as usize]-=n",
@@ -152,7 +175,7 @@
     {
       "compiled": true,
       "description": "invert reaction balance predicate",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:522:1:\nassertion failed: l.post(&[(Air, Ch4, -7), (Air, Co2, 7)]).is_err()\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (36080) panicked at src\\main.rs:562:1:\nassertion failed: l.post(&[(Air, Ch4, -7), (Air, Co2, 7)]).is_err()\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "ledger",
       "exit": 101,
       "from": "if drift!=[0;8]",
@@ -163,7 +186,7 @@
     {
       "compiled": true,
       "description": "exclude fully reacted stocks",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:560:1:\nassertion failed: l.post(&[(Air, Ch4, -3), (Air, Ch4, -4), (Ice, Ch4, 7)]).is_ok()\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (22868) panicked at src\\main.rs:600:1:\nassertion failed: l.post(&[(Air, Ch4, -3), (Air, Ch4, -4), (Ice, Ch4, 7)]).is_ok()\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "ledger",
       "exit": 101,
       "from": "0..=i64::MAX as i128",
@@ -174,7 +197,7 @@
     {
       "compiled": true,
       "description": "subtract accumulated reaction extent",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:595:1:\nassertion `left == right` failed\n  left: (14, -7)\n right: (0, 7)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (11236) panicked at src\\main.rs:635:1:\nassertion `left == right` failed\n  left: (14, -7)\n right: (0, 7)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "ledger",
       "exit": 101,
       "from": "=(self.amount(p,s) as i128+v) as i64",
@@ -185,7 +208,7 @@
     {
       "compiled": true,
       "description": "reverse eastward advection",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:632:5:\ncell-by-cell dense versus sparse flux mismatch\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (38280) panicked at src\\main.rs:672:5:\ncell-by-cell dense versus sparse flux mismatch\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "flux",
       "exit": 101,
       "from": "east.max(0.)",
@@ -196,7 +219,7 @@
     {
       "compiled": true,
       "description": "diffusivity half strength",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:666:5:\ncell-by-cell dense versus sparse flux mismatch\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (9336) panicked at src\\main.rs:706:5:\ncell-by-cell dense versus sparse flux mismatch\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "flux",
       "exit": 101,
       "from": "0.0025/chord",
@@ -207,7 +230,7 @@
     {
       "compiled": true,
       "description": "reduce downward transport",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:700:5:\ncell-by-cell dense versus sparse flux mismatch\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (22100) panicked at src\\main.rs:740:5:\ncell-by-cell dense versus sparse flux mismatch\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "flux",
       "exit": 101,
       "from": "fraction:SCALE/64",
@@ -218,7 +241,7 @@
     {
       "compiled": true,
       "description": "increase upward transport",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:734:5:\ncell-by-cell dense versus sparse flux mismatch\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (5920) panicked at src\\main.rs:774:5:\ncell-by-cell dense versus sparse flux mismatch\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "flux",
       "exit": 101,
       "from": "fraction:SCALE/128",
@@ -229,7 +252,7 @@
     {
       "compiled": true,
       "description": "suppress one-unit flux",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:768:5:\ncell-by-cell dense versus sparse flux mismatch\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (8616) panicked at src\\main.rs:808:5:\ncell-by-cell dense versus sparse flux mismatch\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "flux",
       "exit": 101,
       "from": "if flux>0",
@@ -240,7 +263,7 @@
     {
       "compiled": true,
       "description": "suppress low-outflow updates",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:802:5:\ncell-by-cell dense versus sparse flux mismatch\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (5812) panicked at src\\main.rs:842:5:\ncell-by-cell dense versus sparse flux mismatch\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "flux",
       "exit": 101,
       "from": "if sent>0",
@@ -251,29 +274,29 @@
     {
       "compiled": true,
       "description": "drop receiver deposit",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:836:5:\ncell-by-cell dense versus sparse flux mismatch\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (16288) panicked at src\\main.rs:876:5:\ncell-by-cell dense versus sparse flux mismatch\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "flux",
       "exit": 101,
-      "from": "changes.push((f.to,flux))",
+      "from": "self.delta_buf[f.to]+=flux",
       "id": "mut_22",
       "outcome": "killed",
-      "to": "changes.push((f.to,0))"
+      "to": "self.delta_buf[f.to]+=0"
     },
     {
       "compiled": true,
       "description": "reverse source balance",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:870:5:\ncell-by-cell dense versus sparse flux mismatch\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (10492) panicked at src\\main.rs:910:5:\ncell-by-cell dense versus sparse flux mismatch\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "flux",
       "exit": 101,
-      "from": "changes.push((i,-sent))",
+      "from": "self.delta_buf[i]-=sent",
       "id": "mut_23",
       "outcome": "killed",
-      "to": "changes.push((i,sent))"
+      "to": "self.delta_buf[i]+=sent"
     },
     {
       "compiled": true,
       "description": "under-count cumulative transport",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:905:48:\nassertion `left == right` failed\n  left: 1688\n right: 3376\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (21644) panicked at src\\main.rs:945:48:\nassertion `left == right` failed\n  left: 1688\n right: 3376\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "flux",
       "exit": 101,
       "from": "self.transported+=sent",
@@ -284,18 +307,18 @@
     {
       "compiled": true,
       "description": "lose new active cells",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:938:5:\ncell-by-cell dense versus sparse flux mismatch\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (9684) panicked at src\\main.rs:978:5:\ncell-by-cell dense versus sparse flux mismatch\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "flux",
       "exit": 101,
-      "from": "revisit.push(f.to)",
+      "from": "self.mark_buf[f.to]=1",
       "id": "mut_25",
       "outcome": "killed",
-      "to": "revisit.push(i)"
+      "to": "self.mark_buf[i]=1"
     },
     {
       "compiled": true,
       "description": "exclude zero volume",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:956:4:\nvalid closed basin rejected\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (36104) panicked at src\\main.rs:995:4:\nvalid closed basin rejected\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "sea_level",
       "exit": 101,
       "from": "if v<0||",
@@ -306,7 +329,7 @@
     {
       "compiled": true,
       "description": "permit zero-area cell",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:985:1:\nassertion failed: solve_sea_level(&WaterLedger { ocean_umol: 0 },\n        &Hypsometry { bed_um: &bed, umol_per_um: &zero_area }).is_err()\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (18736) panicked at src\\main.rs:1023:1:\nassertion failed: solve_sea_level(&WaterLedger { ocean_umol: 0 },\n        &Hypsometry { bed_um: &bed, umol_per_um: &zero_area }).is_err()\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "sea_level",
       "exit": 101,
       "from": "|&a|a<=0",
@@ -317,7 +340,7 @@
     {
       "compiled": true,
       "description": "substitute max for min bed",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:1001:4:\nassertion `left == right` failed\n  left: (7, -97, 15)\n right: (-9, 0, 2)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (34588) panicked at src\\main.rs:1038:4:\nassertion `left == right` failed\n  left: (7, -97, 15)\n right: (-9, 0, 2)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "sea_level",
       "exit": 101,
       "from": "*h.bed_um.iter().min()",
@@ -328,7 +351,7 @@
     {
       "compiled": true,
       "description": "omit upper bound headroom",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:1027:1:\nassertion `left == right` failed\n  left: 7\n right: 8\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (29280) panicked at src\\main.rs:1063:1:\nassertion `left == right` failed\n  left: 7\n right: 8\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "sea_level",
       "exit": 101,
       "from": "i128::from(v)/total+1",
@@ -339,7 +362,7 @@
     {
       "compiled": true,
       "description": "count one unit of negative depth",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:1045:4:\nassertion `left == right` failed\n  left: (-3, 1, 2)\n right: (-9, 0, 2)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (3504) panicked at src\\main.rs:1080:4:\nassertion `left == right` failed\n  left: (-3, 1, 2)\n right: (-9, 0, 2)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "sea_level",
       "exit": 101,
       "from": "i128::from(z)).max(0)",
@@ -350,7 +373,7 @@
     {
       "compiled": true,
       "description": "strict volume boundary",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:1067:4:\nassertion `left == right` failed\n  left: (-9, 2, 2)\n right: (-8, 0, 2)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (34932) panicked at src\\main.rs:1101:4:\nassertion `left == right` failed\n  left: (-9, 2, 2)\n right: (-8, 0, 2)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "sea_level",
       "exit": 101,
       "from": "if volume(m)<=i128::from(v)",
@@ -361,7 +384,7 @@
     {
       "compiled": true,
       "description": "exclude just-wetted area",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:1089:4:\nassertion `left == right` failed\n  left: (-9, 0, 0)\n right: (-9, 0, 2)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (4408) panicked at src\\main.rs:1122:4:\nassertion `left == right` failed\n  left: (-9, 0, 0)\n right: (-9, 0, 2)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "sea_level",
       "exit": 101,
       "from": "i64::from(**z)<=lo",
@@ -372,7 +395,7 @@
     {
       "compiled": true,
       "description": "reverse volume residual",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:1111:4:\nassertion `left == right` failed\n  left: (-9, -1, 2)\n right: (-9, 1, 2)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (35524) panicked at src\\main.rs:1143:4:\nassertion `left == right` failed\n  left: (-9, -1, 2)\n right: (-9, 1, 2)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "sea_level",
       "exit": 101,
       "from": "i128::from(v)-volume(lo)",
@@ -383,7 +406,7 @@
     {
       "compiled": true,
       "description": "negate hypsometric moment",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:1133:4:\nassertion `left == right` failed\n  left: (2, 0, 9)\n right: (-9, 0, 2)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (35396) panicked at src\\main.rs:1164:4:\nassertion `left == right` failed\n  left: (2, 0, 9)\n right: (-9, 0, 2)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "sea_level",
       "exit": 101,
       "from": "moment+=i128::from(h)*i128::from(w)",
@@ -394,7 +417,7 @@
     {
       "compiled": true,
       "description": "truncate signed base height",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:1155:4:\nassertion `left == right` failed\n  left: (-8, 1, 2)\n right: (-9, 1, 2)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (23972) panicked at src\\main.rs:1185:4:\nassertion `left == right` failed\n  left: (-8, 1, 2)\n right: (-9, 1, 2)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "sea_level",
       "exit": 101,
       "from": "q.div_euclid(a)",
@@ -405,14 +428,124 @@
     {
       "compiled": true,
       "description": "signed remainder for negative bed",
-      "diagnostic": "\nthread 'main' panicked at src/main.rs:1177:4:\nassertion `left == right` failed\n  left: (-9, -1, 2)\n right: (-9, 1, 2)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "diagnostic": "\nthread 'main' (20920) panicked at src\\main.rs:1206:4:\nassertion `left == right` failed\n  left: (-9, -1, 2)\n right: (-9, 1, 2)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
       "domain": "sea_level",
       "exit": 101,
       "from": "q.rem_euclid(a)",
       "id": "mut_36",
       "outcome": "killed",
       "to": "(q % a)"
+    },
+    {
+      "compiled": true,
+      "description": "flatten catalytic sigma",
+      "diagnostic": "\nthread 'main' (34104) panicked at src\\main.rs:1227:1:\ndeleted receptor must lose catalysis: 0.8182760289835492\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "domain": "affinity",
+      "exit": 101,
+      "from": "CATALYTIC_SIGMA: f64 = 12.0;",
+      "id": "mut_37",
+      "outcome": "killed",
+      "to": "CATALYTIC_SIGMA: f64 = 60.0;"
+    },
+    {
+      "compiled": true,
+      "description": "break 50x binding selectivity",
+      "diagnostic": "\nthread 'main' (35544) panicked at src\\main.rs:1271:1:\nlock-and-key binding ratio < 50x: 1.6487212707001282\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "domain": "affinity",
+      "exit": 101,
+      "from": "BINDING_SIGMA: f64 = 4.2;",
+      "id": "mut_38",
+      "outcome": "killed",
+      "to": "BINDING_SIGMA: f64 = 12.0;"
+    },
+    {
+      "compiled": true,
+      "description": "flatten memory specificity",
+      "diagnostic": "\nthread 'main' (8388) panicked at src\\main.rs:1315:1:\nmemory affinity too broad at d=6: 0.8824969025845955\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "domain": "affinity",
+      "exit": 101,
+      "from": "MEMORY_SIGMA: f64 = 3.2;",
+      "id": "mut_39",
+      "outcome": "killed",
+      "to": "MEMORY_SIGMA: f64 = 12.0;"
+    },
+    {
+      "compiled": true,
+      "description": "collapse self-reactivity threshold",
+      "diagnostic": "\nthread 'main' (27904) panicked at src\\main.rs:1367:1:\nassertion failed: is_self_reactive(!self_tag ^ 0x000F, self_tag)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "domain": "affinity",
+      "exit": 101,
+      "from": "SELF_REACTIVE_HAMMING_LIMIT: u32 = 14;",
+      "id": "mut_40",
+      "outcome": "killed",
+      "to": "SELF_REACTIVE_HAMMING_LIMIT: u32 = 2;"
+    },
+    {
+      "compiled": true,
+      "description": "inflate exposure hazard 10x",
+      "diagnostic": "\nthread 'main' (28620) panicked at src\\main.rs:1402:1:\nexposure rate miscalibrated: 0.6321205588285577\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "domain": "affinity",
+      "exit": 101,
+      "from": "EXPOSURE_RATE: f64 = 0.002;",
+      "id": "mut_41",
+      "outcome": "killed",
+      "to": "EXPOSURE_RATE: f64 = 0.02;"
+    },
+    {
+      "compiled": true,
+      "description": "replace XOR with AND in hamming_distance",
+      "diagnostic": "\nthread 'main' (36812) panicked at src\\main.rs:1414:1:\nassertion `left == right` failed\n  left: 38\n right: 0\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "domain": "affinity",
+      "exit": 101,
+      "from": "(a ^ b).count_ones()",
+      "id": "mut_42",
+      "outcome": "killed",
+      "to": "(a & b).count_ones()"
+    },
+    {
+      "compiled": true,
+      "description": "drop complement NOT in complement_distance",
+      "diagnostic": "\nthread 'main' (21716) panicked at src\\main.rs:1455:1:\nassertion `left == right` failed\n  left: 64\n right: 0\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "domain": "affinity",
+      "exit": 101,
+      "from": "(a ^ !b).count_ones()",
+      "id": "mut_43",
+      "outcome": "killed",
+      "to": "(a ^ b).count_ones()"
+    },
+    {
+      "compiled": true,
+      "description": "invert best receptor selection",
+      "diagnostic": "\nthread 'main' (35720) panicked at src\\main.rs:1514:1:\nassertion `left == right` failed\n  left: 0\n right: 2\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "domain": "affinity",
+      "exit": 101,
+      "from": "if val > best_val",
+      "id": "mut_44",
+      "outcome": "killed",
+      "to": "if val < best_val"
+    },
+    {
+      "compiled": true,
+      "description": "invert infection probability survival",
+      "diagnostic": "\nthread 'main' (17124) panicked at src\\main.rs:1558:1:\nexposure rate miscalibrated: 0.9048374180359595\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "domain": "affinity",
+      "exit": 101,
+      "from": "(1.0 - libm::exp(-lambda)).clamp(0.0, 1.0)",
+      "id": "mut_45",
+      "outcome": "killed",
+      "to": "libm::exp(-lambda).clamp(0.0, 1.0)"
+    },
+    {
+      "compiled": true,
+      "description": "invert self-reactivity predicate",
+      "diagnostic": "\nthread 'main' (21908) panicked at src\\main.rs:1601:1:\nassertion failed: is_self_reactive(!self_tag ^ 0x000F, self_tag)\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "domain": "affinity",
+      "exit": 101,
+      "from": "complement_distance(memory_slot, self_tag) < SELF_REACTIVE_HAMMING_LIMIT",
+      "id": "mut_46",
+      "outcome": "killed",
+      "to": "complement_distance(memory_slot, self_tag) > SELF_REACTIVE_HAMMING_LIMIT"
     }
   ],
-  "wall_seconds": 8.452462362
+  "wall_seconds": 16.7849817
 }

@@ -6,6 +6,8 @@ edition = "2021"
 protocol.workspace = true
 serde.workspace = true
 libm.workspace = true
+rayon.workspace = true
 tracing.workspace = true
+blake3.workspace = true
 [features]
 heavy = []

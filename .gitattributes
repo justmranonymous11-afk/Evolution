@@ -1,0 +1,9 @@
+* text=auto
+verification/gates.toml text eol=lf
+verification/gates.blake3 text eol=lf
+scripts/heavy text eol=lf
+scripts/unit text eol=lf
+scripts/verify text eol=lf
+*.bin binary
+*.gnsz binary
+*.sqlite binary

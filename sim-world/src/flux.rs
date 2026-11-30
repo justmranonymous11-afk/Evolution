@@ -58,6 +58,10 @@ pub struct Field {
     pub amounts: Vec<i64>,
     active: Vec<usize>,
     pub transported: i64,
+    #[serde(skip)]
+    delta_buf: Vec<i64>,
+    #[serde(skip)]
+    mark_buf: Vec<u8>,
 }
 impl Field {
     pub fn pulse(cell: usize, n: i64) -> Self {
@@ -68,6 +72,8 @@ impl Field {
             amounts,
             active: vec![cell],
             transported: 0,
+            delta_buf: Vec::new(),
+            mark_buf: Vec::new(),
         }
     }
     pub fn mass(&self) -> i128 {
@@ -77,9 +83,14 @@ impl Field {
         if self.active.is_empty() {
             return;
         }
+        let n_tot = self.amounts.len();
+        if self.delta_buf.len() != n_tot {
+            self.delta_buf.resize(n_tot, 0);
+        }
+        if self.mark_buf.len() != n_tot {
+            self.mark_buf.resize(n_tot, 0);
+        }
         let faces = faces();
-        let mut changes = Vec::new();
-        let mut revisit = Vec::new();
         for &i in &self.active {
             let n = self.amounts[i];
             let mut sent = 0;
@@ -87,23 +98,26 @@ impl Field {
                 let flux = ((n as i128 * f.fraction as i128) / SCALE as i128) as i64;
                 if flux > 0 {
                     sent += flux;
-                    changes.push((f.to, flux));
-                    revisit.push(f.to)
+                    self.delta_buf[f.to] += flux;
+                    self.mark_buf[f.to] = 1;
                 }
             }
             if sent > 0 {
-                changes.push((i, -sent));
-                revisit.push(i);
+                self.delta_buf[i] -= sent;
+                self.mark_buf[i] = 1;
                 self.transported += sent
             }
         }
-        for (i, d) in changes {
-            self.amounts[i] += d;
-            debug_assert!(self.amounts[i] >= 0)
+        self.active.clear();
+        for idx in 0..n_tot {
+            if self.mark_buf[idx] != 0 {
+                self.amounts[idx] += self.delta_buf[idx];
+                debug_assert!(self.amounts[idx] >= 0);
+                self.delta_buf[idx] = 0;
+                self.mark_buf[idx] = 0;
+                self.active.push(idx);
+            }
         }
-        revisit.sort_unstable();
-        revisit.dedup();
-        self.active = revisit;
     }
 }
 #[cfg(test)]

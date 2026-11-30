@@ -4,9 +4,9 @@
     "file": "canonical-200k.gnsz",
     "tick": 200000,
     "seed": 20261126,
-    "state_blake3": "1e36dbb778522ea26a0751894f7cb877f034c353be363d09e6fa6d08f31255dc",
-    "file_blake3": "8134e02fb0f51eedcdfd8d75eaa5277be7834b73cc60aa657563db1450339f6b",
-    "provenance": "Full individual-based evolution from the eight paid one-node founders, frozen exactly at tick 200000. Emergence assessed separately.",
+    "state_blake3": "08afdebc2b1a4e5a0d08a95581a658ab79777e182fe8e9856aff166449dc034a",
+    "file_blake3": "0600bd54901ae32cef0bd8be58b65243bfe054cdb4214a5a5392d6333bb927a5",
+    "provenance": "Full individual-based 2,562-cell spherical evolution from 16 paid one-node founders frozen at tick 200,000.",
     "certified": false
   },
   {
@@ -14,9 +14,19 @@
     "file": "forked-twin.gnsz",
     "tick": 200256,
     "seed": 20261126,
-    "state_blake3": "7903bf5b172aed1b63506344fd4318efbabba138dee9183c28c73143e897a2b5",
-    "file_blake3": "5f09ed5a77d3ce0786e12ad3899af2386c1bbb95c424180158d46291c48f03ff",
-    "provenance": "Unintervened deterministic fork 256 ticks after the 200k checkpoint.",
+    "state_blake3": "bb7a9886d9d2a573411b7f40165a378426aa5942b3432d0b09d3142dcf069982",
+    "file_blake3": "c2e3f98d86e15f25a94b557f47d1cc33e28f1766b9857ed5cd1d2d84570ec051",
+    "provenance": "Unintervened deterministic fork 256 ticks after the 200k canonical checkpoint.",
+    "certified": false
+  },
+  {
+    "name": "viral-2c",
+    "file": "viral-2c.gnsz",
+    "tick": 260000,
+    "seed": 20261126,
+    "state_blake3": "21cef60389bd34a7fe3d6f257216f7d1263e3f2738ff68467edc2be40501c2f5",
+    "file_blake3": "e420d1fa474e29f1e7a830ac46ae714825511140ee6f33fe46901536cdc2013e",
+    "provenance": "Gate 2C molecular viral coevolution fork (immune-on) after 60,000 ticks with active 64-bit POPCNT strains, adaptive memory, and HGT.",
     "certified": false
   },
   {
@@ -24,9 +34,9 @@
     "file": "bolide-impact.gnsz",
     "tick": 200257,
     "seed": 20261126,
-    "state_blake3": "14bc92ff195c566e32b5292203d7056dc9c1fc01842138315724cdb4a27f9538",
-    "file_blake3": "9fcd435c4c82a7cb6c46fbb5d401e150c406144016c4e873046de7518e8a24f9",
-    "provenance": "Paired impact twin at end of its finite 256-tick plume injection. Ir, transmitted PAR and dust are simulated.",
+    "state_blake3": "3adfa6bc9cacc618436337a6b01cadfa80823a1ca815edf916864b689d1ae3db",
+    "file_blake3": "d1481d58beee62b0113598afd127a2aef8d5b2cc23d13d673b4d9e38773b2ab0",
+    "provenance": "Paired bolide impact twin at end of its finite 256-tick plume injection with crater, Ir ejecta, tsunami, and PAR extinction.",
     "certified": false
   },
   {
@@ -34,9 +44,9 @@
     "file": "lip-eruption.gnsz",
     "tick": 232768,
     "seed": 20261126,
-    "state_blake3": "76fadbce31d87822780d3f3ebe321bf2763a8503bf0475693810eafc203a00b3",
-    "file_blake3": "c860a9edff1e6fccc76781dcafa51447895d1708b4a21f63d44c8defede436a1",
-    "provenance": "Paired mantle-plume twin at day two of its six-day progressive release.",
+    "state_blake3": "f4151371d5d192f2a4a3daa57c860f7dce3eba24b8272dad6fad85ffc47e1b04",
+    "file_blake3": "3dec8519bd0cb17a08deaba19197b2e7b91b053064f9b0be29554c6721adea20",
+    "provenance": "Paired mantle-plume LIP twin at day two of its progressive SO2/CO2 volcanic release.",
     "certified": false
   },
   {
@@ -44,9 +54,9 @@
     "file": "snowball-glacier.gnsz",
     "tick": 724288,
     "seed": 20261126,
-    "state_blake3": "d4cd2c08c2f2c8d09c5c91c152e907c0e8d0664f9fe8b28bb402c241e2cf12f3",
-    "file_blake3": "d0f2569b92d8bebd1f9320882e1154b2c25fb9b9106047762aebc5bdb7d17b54",
-    "provenance": "Labelled reduced-luminosity fork after 32 days. All climate bands below freezing and nonzero ice inventory. Forced cold-state diagnostic.",
+    "state_blake3": "cab52faf14236b7ce591d6a9ca5a0ef89847e8c3d377b87ef07f78a7491501ef",
+    "file_blake3": "327e9592d5aa93a5ea0e2702b64a94b7877ca4474c9f306ac6606f268ede1b5f",
+    "provenance": "Reduced-luminosity snowball fork after 32 days with all climate bands below freezing and active glacial ice inventory.",
     "certified": false
   },
   {
@@ -54,9 +64,9 @@
     "file": "terrestrial-rain-river.gnsz",
     "tick": 220000,
     "seed": 20261126,
-    "state_blake3": "4c1677de66904768f36fca841d5fe7ce7e7168f6cf1954f6f7e53aadcf9b319d",
-    "file_blake3": "6da375c2e2da24ecf43930819643db78e0cb7fea96993be7b66cd21c2a0d2a92",
-    "provenance": "Introduced developmental fixture on a real, above-water Priority-Flood catchment. Site had rainfall and runoff at export after 20000 live ticks; organism hydration, air respiration and contact motion persisted.",
+    "state_blake3": "dd98bb90812f35e17701f6d59f286e18d81fd2d0d1b7c13c076f3087aa9771e7",
+    "file_blake3": "85fe4eeca58650141daecbff73021d3d2b56c19a5a9abe10b7298074cf7dbaaa",
+    "provenance": "Introduced 6-limb developmental fixture on a real above-water Priority-Flood catchment. Rainfall, runoff, hydration, air respiration and contact traction persisted for 20,000 live ticks.",
     "certified": false
   }
 ]

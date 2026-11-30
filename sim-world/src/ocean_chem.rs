@@ -1,0 +1,663 @@
+//! Authoritative conserved 2,562-cell 2D spherical ocean chemistry Finite-Volume solver
+//! tracking exact integer micro-mols (`i64`) of dissolved `O2`, `Co2`, `H2s`, and `Np`.
+//!
+//! Strict conservation guarantees:
+//! - Every cell inventory is non-negative (`amount[c] >= 0`).
+//! - At every tick and checkpoint, `sum_c species[c] == ledger.amount(Pool::Ocean, species)`
+//!   with **exact zero (`0`) integer drift** (checked by `World::audit`).
+//! - Every inter-cell transport step computes ONE signed integer flux `f_ij` per shared wet
+//!   Voronoi face `(i < j)`, debiting `-f_ij` from `i` and crediting `+f_ij` to `j`, clamped
+//!   to donor inventory so `sum(delta) == 0` by algebraic identity and continents block flow.
+//! - Eddy diffusion flux is proportional to concentration difference `(C_i - C_j)` so a
+//!   uniform-concentration ocean has identically zero diffusive drift.
+//! - Planetary `sim-geo` source/sink deltas reconcile mechanistically: `H2s` to hydrothermal
+//!   vents, `Np` to coastal river mouths, and `O2`/`Co2` through ice-free open-water solubility.
+use protocol::chemistry::{Ledger, Pool, Species};
+use serde::{Deserialize, Serialize};
+use sim_geo::{
+    mesh::{mesh, CELLS},
+    Geo,
+};
+use std::sync::OnceLock;
+
+pub const CHEM_SPECIES: usize = 4;
+pub const IDX_O2: usize = 0;
+pub const IDX_CO2: usize = 1;
+pub const IDX_H2S: usize = 2;
+pub const IDX_NP: usize = 3;
+
+const SPECIES_LIST: [Species; CHEM_SPECIES] =
+    [Species::O2, Species::Co2, Species::H2s, Species::Np];
+
+/// Eddy diffusivity fraction per 8-tick FVM step (6 neighbors * 0.012 = 0.072 << 0.5 CFL).
+const DIFF_COEFF: f64 = 0.012;
+/// Advection Courant scaling factor per 8-tick FVM step (capped at +/-0.04 per face).
+const ADV_SCALE: f64 = 0.25;
+const ADV_MAX: f64 = 0.04;
+
+struct OceanFace {
+    i: u16,
+    j: u16,
+    /// Unit vector from `i -> j` projected into cell `i`'s `(east, north)` tangent basis.
+    dir_i: [f64; 2],
+    /// Unit vector from `i -> j` projected into cell `j`'s `(east, north)` tangent basis.
+    dir_j: [f64; 2],
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn ocean_faces() -> &'static Vec<OceanFace> {
+    static FACES: OnceLock<Vec<OceanFace>> = OnceLock::new();
+    FACES.get_or_init(|| {
+        let m = mesh();
+        let mut east = Vec::with_capacity(CELLS);
+        let mut north = Vec::with_capacity(CELLS);
+        for i in 0..CELLS {
+            let p = m.pos[i];
+            let e_raw = [-p[1], p[0], 0.0];
+            let en = libm::sqrt(e_raw[0] * e_raw[0] + e_raw[1] * e_raw[1]).max(1e-6);
+            let eu = [e_raw[0] / en, e_raw[1] / en, 0.0];
+            let nu = [
+                p[1] * eu[2] - p[2] * eu[1],
+                p[2] * eu[0] - p[0] * eu[2],
+                p[0] * eu[1] - p[1] * eu[0],
+            ];
+            east.push(eu);
+            north.push(nu);
+        }
+        let mut out = Vec::with_capacity(CELLS * 3);
+        for i in 0..CELLS {
+            let p = m.pos[i];
+            for &j in &m.neighbors[i] {
+                if j <= i {
+                    continue;
+                }
+                let q = m.pos[j];
+                let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+                let len = libm::sqrt(dot3(d, d)).max(1e-9);
+                let du = [d[0] / len, d[1] / len, d[2] / len];
+                out.push(OceanFace {
+                    i: i as u16,
+                    j: j as u16,
+                    dir_i: [dot3(du, east[i]), dot3(du, north[i])],
+                    dir_j: [dot3(du, east[j]), dot3(du, north[j])],
+                });
+            }
+        }
+        out
+    })
+}
+
+/// Exact integer-conserved distribution of signed `delta` across `arr` according to `weights`.
+/// Preserves `arr[i] >= 0` for all `i` and `sum(arr_after) == sum(arr_before) + delta` exactly.
+fn distribute_weighted(arr: &mut [i64], delta: i64, weights: &[f64]) {
+    if delta == 0 || arr.is_empty() {
+        return;
+    }
+    if delta > 0 {
+        let mut w_sum = 0.0f64;
+        let mut best_i = 0usize;
+        let mut best_w = -1.0f64;
+        for (i, &w) in weights.iter().enumerate() {
+            let ww = if w.is_finite() && w > 0.0 { w } else { 0.0 };
+            w_sum += ww;
+            if ww > best_w {
+                best_w = ww;
+                best_i = i;
+            }
+        }
+        if w_sum <= 1e-18 {
+            let n = arr.len() as i64;
+            let q = delta / n;
+            let rem = (delta % n) as usize;
+            for (i, v) in arr.iter_mut().enumerate() {
+                *v += q + if i < rem { 1 } else { 0 };
+            }
+            return;
+        }
+        let mut placed = 0i64;
+        let d_f = delta as f64;
+        for (i, v) in arr.iter_mut().enumerate() {
+            let ww = if weights[i].is_finite() && weights[i] > 0.0 {
+                weights[i]
+            } else {
+                0.0
+            };
+            if ww > 0.0 {
+                let share = ((d_f * (ww / w_sum)) as i64).min(delta - placed);
+                if share > 0 {
+                    *v += share;
+                    placed += share;
+                }
+            }
+        }
+        let rem = delta - placed;
+        if rem > 0 {
+            arr[best_i] += rem;
+        }
+    } else {
+        let mut need = -delta;
+        let mut w_sum = 0.0f64;
+        for (i, &v) in arr.iter().enumerate() {
+            if v > 0 {
+                let ww = if weights[i].is_finite() && weights[i] > 0.0 {
+                    weights[i]
+                } else {
+                    1e-6
+                };
+                w_sum += ww * (v as f64);
+            }
+        }
+        if w_sum > 1e-18 {
+            let need_f = need as f64;
+            for (i, v) in arr.iter_mut().enumerate() {
+                if *v > 0 && need > 0 {
+                    let ww = if weights[i].is_finite() && weights[i] > 0.0 {
+                        weights[i]
+                    } else {
+                        1e-6
+                    };
+                    let share = ((need_f * (ww * (*v as f64) / w_sum)) as i64)
+                        .min(*v)
+                        .min(need);
+                    if share > 0 {
+                        *v -= share;
+                        need -= share;
+                    }
+                }
+            }
+        }
+        // Deterministically clear any tiny integer rounding remainder from the largest-stock cells.
+        while need > 0 {
+            let mut best_i = 0usize;
+            let mut best_v = 0i64;
+            for (i, &v) in arr.iter().enumerate() {
+                if v > best_v {
+                    best_v = v;
+                    best_i = i;
+                }
+            }
+            if best_v <= 0 {
+                break;
+            }
+            let take = need.min(best_v);
+            arr[best_i] -= take;
+            need -= take;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct OceanChem {
+    pub o2: Vec<i64>,
+    pub co2: Vec<i64>,
+    pub h2s: Vec<i64>,
+    pub np: Vec<i64>,
+    /// Reusable zero-allocation FVM delta workspace (never serialized).
+    #[serde(skip)]
+    scratch_delta: Vec<[i64; CHEM_SPECIES]>,
+    #[serde(skip)]
+    scratch_vol: Vec<f64>,
+}
+
+impl OceanChem {
+    /// Partition initial `Pool::Ocean` ledger stocks across all submerged geodesic cells.
+    /// `O2`, `Co2`, `Np` scale with cell water column volume; `H2s` concentrates 65% around
+    /// active hydrothermal vents + 35% background ocean volume.
+    pub fn new(geo: &Geo, ledger: &Ledger) -> Self {
+        let mut chem = Self {
+            o2: vec![0; CELLS],
+            co2: vec![0; CELLS],
+            h2s: vec![0; CELLS],
+            np: vec![0; CELLS],
+            scratch_delta: Vec::new(),
+            scratch_vol: Vec::new(),
+        };
+        let m = mesh();
+        let sea = geo.sea_level_m(0);
+        let mut vol_w = vec![0.0f64; CELLS];
+        let mut h2s_w = vec![0.0f64; CELLS];
+        let mut vol_sum = 0.0f64;
+        let mut vent_sum = 0.0f64;
+        for i in 0..CELLS {
+            let depth = (sea - geo.elevation_m(i, 0)).max(0.0);
+            let v = depth * (m.weight[i] as f64);
+            vol_w[i] = v;
+            vol_sum += v;
+            if let Some(site) = geo.site(i, 0) {
+                if site.vent {
+                    vent_sum += 1.0;
+                }
+            }
+        }
+        let inv_vol = if vol_sum > 1e-12 { 1.0 / vol_sum } else { 0.0 };
+        let inv_vent = if vent_sum > 0.0 { 1.0 / vent_sum } else { 0.0 };
+        for i in 0..CELLS {
+            let is_vent = geo.site(i, 0).is_some_and(|s| s.vent);
+            h2s_w[i] = 0.35 * vol_w[i] * inv_vol + if is_vent { 0.65 * inv_vent } else { 0.0 };
+        }
+        distribute_weighted(&mut chem.o2, ledger.amount(Pool::Ocean, Species::O2), &vol_w);
+        distribute_weighted(&mut chem.co2, ledger.amount(Pool::Ocean, Species::Co2), &vol_w);
+        distribute_weighted(&mut chem.h2s, ledger.amount(Pool::Ocean, Species::H2s), &h2s_w);
+        distribute_weighted(&mut chem.np, ledger.amount(Pool::Ocean, Species::Np), &vol_w);
+        chem
+    }
+
+    pub fn is_initialized(&self) -> bool {
+        self.o2.len() == CELLS
+            && self.co2.len() == CELLS
+            && self.h2s.len() == CELLS
+            && self.np.len() == CELLS
+    }
+
+    #[inline]
+    pub fn totals(&self) -> [i128; CHEM_SPECIES] {
+        let sum = |v: &[i64]| v.iter().map(|&x| i128::from(x)).sum::<i128>();
+        [sum(&self.o2), sum(&self.co2), sum(&self.h2s), sum(&self.np)]
+    }
+
+    /// Strict conservation audit checked by `World::audit`: exact `0` drift vs `Pool::Ocean`
+    /// and zero negative cells across all 4 dissolved species.
+    pub fn audit(&self, ledger: &Ledger) -> Result<(), &'static str> {
+        if !self.is_initialized() {
+            return Err("ocean chemistry grid uninitialized");
+        }
+        let slices = [&self.o2, &self.co2, &self.h2s, &self.np];
+        for (k, sl) in slices.iter().enumerate() {
+            let mut sum = 0i128;
+            for &v in sl.iter() {
+                if v < 0 {
+                    return Err("negative ocean cell chemistry");
+                }
+                sum += i128::from(v);
+            }
+            if sum != i128::from(ledger.amount(Pool::Ocean, SPECIES_LIST[k])) {
+                return Err("ocean chemistry partition mismatch");
+            }
+        }
+        Ok(())
+    }
+
+    /// Reconcile any planetary `sim-geo` (or fixture) changes to `Pool::Ocean` mechanistically:
+    /// - `H2s`: credited to hydrothermal vent cells;
+    /// - `Np`: credited to coastal river-mouth cells (runoff-fed shelves);
+    /// - `O2`, `Co2`: exchanged across ice-free open submerged cells weighted by Henry solubility.
+    pub fn reconcile_with_ledger(&mut self, geo: &Geo, tick: u64, ledger: &Ledger) {
+        if !self.is_initialized() {
+            *self = Self::new(geo, ledger);
+            return;
+        }
+        let cur = self.totals();
+        let deltas = [
+            ledger.amount(Pool::Ocean, Species::O2) - cur[IDX_O2] as i64,
+            ledger.amount(Pool::Ocean, Species::Co2) - cur[IDX_CO2] as i64,
+            ledger.amount(Pool::Ocean, Species::H2s) - cur[IDX_H2S] as i64,
+            ledger.amount(Pool::Ocean, Species::Np) - cur[IDX_NP] as i64,
+        ];
+        if deltas == [0; CHEM_SPECIES] {
+            return;
+        }
+        let m = mesh();
+        let sea = geo.sea_level_m(tick);
+
+        if deltas[IDX_O2] != 0 || deltas[IDX_CO2] != 0 {
+            let mut gas_w = vec![0.0f64; CELLS];
+            for i in 0..CELLS {
+                if geo.elevation_m(i, tick) < sea {
+                    let ice_m = geo.cell_ice[i] as f64 / m.weight[i] as f64 * 1e-6;
+                    let open = (1.0 - (ice_m / 0.05).clamp(0.0, 1.0)).max(0.0);
+                    let temp = geo.cell_temperature_k(i);
+                    let sol = ((315.0 - temp).clamp(5.0, 60.0)) / 30.0;
+                    gas_w[i] = open * sol * (m.weight[i] as f64);
+                }
+            }
+            if deltas[IDX_O2] != 0 {
+                distribute_weighted(&mut self.o2, deltas[IDX_O2], &gas_w);
+            }
+            if deltas[IDX_CO2] != 0 {
+                distribute_weighted(&mut self.co2, deltas[IDX_CO2], &gas_w);
+            }
+        }
+        if deltas[IDX_H2S] != 0 {
+            let mut vent_w = vec![0.0f64; CELLS];
+            for i in 0..CELLS {
+                if geo.elevation_m(i, tick) < sea {
+                    let is_vent = geo.site(i, tick).is_some_and(|s| s.vent);
+                    vent_w[i] = if is_vent { 1.0 } else { 0.0005 };
+                }
+            }
+            distribute_weighted(&mut self.h2s, deltas[IDX_H2S], &vent_w);
+        }
+        if deltas[IDX_NP] != 0 {
+            let mut np_w = vec![0.0f64; CELLS];
+            for i in 0..CELLS {
+                let elev = geo.elevation_m(i, tick);
+                if elev < sea {
+                    let mut river_in = 0.0f64;
+                    for &nb in &m.neighbors[i] {
+                        if geo.elevation_m(nb, tick) >= sea {
+                            river_in += geo.flow[nb].max(0) as f64;
+                        }
+                    }
+                    let shelf = if sea - elev < 10.0 { 0.15 } else { 0.02 };
+                    np_w[i] = shelf + (river_in / 1_000_000.0).min(12.0);
+                }
+            }
+            distribute_weighted(&mut self.np, deltas[IDX_NP], &np_w);
+        }
+    }
+
+    /// Apply exact cell-level biological reaction deltas `[d_o2, d_co2, d_h2s, d_np]`
+    /// produced directly by `sim-life` during the biological tick.
+    pub fn apply_bio_deltas(&mut self, deltas: &[[i64; CHEM_SPECIES]]) {
+        if deltas.len() != CELLS || !self.is_initialized() {
+            return;
+        }
+        for c in 0..CELLS {
+            let d = deltas[c];
+            if d != [0; CHEM_SPECIES] {
+                self.o2[c] = (self.o2[c] + d[IDX_O2]).max(0);
+                self.co2[c] = (self.co2[c] + d[IDX_CO2]).max(0);
+                self.h2s[c] = (self.h2s[c] + d[IDX_H2S]).max(0);
+                self.np[c] = (self.np[c] + d[IDX_NP]).max(0);
+            }
+        }
+    }
+
+    /// Single-signed-face conservative 2D FVM transport driven by `geo.ocean_current_uv`
+    /// plus concentration-gradient eddy diffusion across wet Voronoi faces.
+    pub fn step_fvm(&mut self, geo: &Geo, tick: u64) {
+        if !self.is_initialized() {
+            return;
+        }
+        let m = mesh();
+        let sea = geo.sea_level_m(tick);
+        if self.scratch_vol.len() != CELLS {
+            self.scratch_vol.resize(CELLS, 0.0);
+        }
+        for i in 0..CELLS {
+            let depth = (sea - geo.elevation_m(i, tick)).max(0.0);
+            self.scratch_vol[i] = depth * (m.weight[i] as f64 * 1e-6);
+        }
+        if self.scratch_delta.len() != CELLS {
+            self.scratch_delta.resize(CELLS, [0; CHEM_SPECIES]);
+        } else {
+            for d in &mut self.scratch_delta {
+                *d = [0; CHEM_SPECIES];
+            }
+        }
+
+        let faces = ocean_faces();
+        let vol = &self.scratch_vol;
+        let deltas = &mut self.scratch_delta;
+        for f in faces {
+            let i = usize::from(f.i);
+            let j = usize::from(f.j);
+            let vi = vol[i];
+            let vj = vol[j];
+            if vi <= 1e-9 || vj <= 1e-9 {
+                // Dry/continental boundary: zero ocean flux across land!
+                continue;
+            }
+            let ui = geo.ocean_current_uv(i);
+            let uj = geo.ocean_current_uv(j);
+            let u_face = 0.5
+                * ((ui[0] * f.dir_i[0] + ui[1] * f.dir_i[1])
+                    + (uj[0] * f.dir_j[0] + uj[1] * f.dir_j[1]));
+            let a_ij = (u_face * ADV_SCALE).clamp(-ADV_MAX, ADV_MAX);
+            let v_min = vi.min(vj);
+            let inv_vi = 1.0 / vi;
+            let inv_vj = 1.0 / vj;
+
+            let pairs = [
+                (IDX_O2, self.o2[i], self.o2[j]),
+                (IDX_CO2, self.co2[i], self.co2[j]),
+                (IDX_H2S, self.h2s[i], self.h2s[j]),
+                (IDX_NP, self.np[i], self.np[j]),
+            ];
+            for (k, ai, aj) in pairs {
+                let ci = ai as f64 * inv_vi;
+                let cj = aj as f64 * inv_vj;
+                let f_diff = DIFF_COEFF * (ci - cj) * v_min;
+                let f_adv = if a_ij >= 0.0 {
+                    a_ij * ci * v_min
+                } else {
+                    a_ij * cj * v_min
+                };
+                let raw = (f_diff + f_adv) as i64;
+                // Strictly bound single-face transfer to <= 1/8 of donor cell so sum of <= 6 faces
+                // can never drive any cell negative.
+                let flux = if raw > 0 {
+                    raw.min(ai / 8)
+                } else if raw < 0 {
+                    -((-raw).min(aj / 8))
+                } else {
+                    0
+                };
+                if flux != 0 {
+                    deltas[i][k] -= flux;
+                    deltas[j][k] += flux;
+                }
+            }
+        }
+
+        for c in 0..CELLS {
+            let d = deltas[c];
+            if d != [0; CHEM_SPECIES] {
+                self.o2[c] += d[IDX_O2];
+                self.co2[c] += d[IDX_CO2];
+                self.h2s[c] += d[IDX_H2S];
+                self.np[c] += d[IDX_NP];
+            }
+        }
+    }
+
+    /// Compute normalized per-cell `(o2_norm, h2s_norm, np_norm, local_omega)` for `EnvCell`.
+    pub fn cell_metrics(
+        &self,
+        cell: usize,
+        geo: &Geo,
+        tick: u64,
+        global_omega: f64,
+        global_co2: f64,
+        global_vol: f64,
+        mean_o2_conc: f64,
+        mean_h2s_conc: f64,
+        mean_np_conc: f64,
+    ) -> (f64, f64, f64, f64) {
+        let m = mesh();
+        let sea = geo.sea_level_m(tick);
+        let depth = (sea - geo.elevation_m(cell, tick)).max(0.0);
+        let vol = depth * (m.weight[cell] as f64 * 1e-6);
+        if vol <= 1e-9 || !self.is_initialized() {
+            return (0.0, 0.0, 0.2, global_omega);
+        }
+        let inv_v = 1.0 / vol;
+        let o2_c = self.o2[cell] as f64 * inv_v;
+        let h2s_c = self.h2s[cell] as f64 * inv_v;
+        let np_c = self.np[cell] as f64 * inv_v;
+        let co2_c = self.co2[cell] as f64 * inv_v;
+
+        let o2_norm = if mean_o2_conc > 1e-12 {
+            (o2_c / mean_o2_conc).clamp(0.0, 2.5)
+        } else {
+            0.0
+        };
+        let h2s_norm = if mean_h2s_conc > 1e-12 {
+            (h2s_c / mean_h2s_conc).clamp(0.0, 4.0)
+        } else {
+            0.0
+        };
+        let np_norm = if mean_np_conc > 1e-12 {
+            (np_c / mean_np_conc).clamp(0.2, 2.5)
+        } else {
+            0.2
+        };
+        // Local carbonate saturation `Omega[c]` responds inversely to excess local DIC/CO2
+        // (high-CO2 upwelling, volcanic, or hypoxic respired cells have lower local Omega).
+        let mean_co2_conc = if global_vol > 1e-9 {
+            global_co2 / global_vol
+        } else {
+            1.0
+        };
+        let dic_ratio = if mean_co2_conc > 1e-12 {
+            (co2_c / mean_co2_conc).clamp(0.5, 2.5)
+        } else {
+            1.0
+        };
+        let local_omega = (global_omega / dic_ratio).clamp(0.2, 8.0);
+        (o2_norm, h2s_norm, np_norm, local_omega)
+    }
+
+    /// Global submerged volume sum (matching `cell_metrics` volume units) and mean concentrations.
+    pub fn global_conc_refs(&self, geo: &Geo, tick: u64) -> (f64, f64, f64, f64) {
+        let m = mesh();
+        let sea = geo.sea_level_m(tick);
+        let mut vol_sum = 0.0f64;
+        for i in 0..CELLS {
+            let depth = (sea - geo.elevation_m(i, tick)).max(0.0);
+            vol_sum += depth * (m.weight[i] as f64 * 1e-6);
+        }
+        let inv_v = if vol_sum > 1e-9 { 1.0 / vol_sum } else { 0.0 };
+        let tots = self.totals();
+        (
+            vol_sum,
+            tots[IDX_O2] as f64 * inv_v,
+            tots[IDX_H2S] as f64 * inv_v,
+            tots[IDX_NP] as f64 * inv_v,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sim_geo::recommended_initial_stocks;
+
+    #[test]
+    fn ocean_chem_conserves_exact_zero_drift_and_uniform_concentration() {
+        let geo = Geo::new(20261126);
+        let stock = recommended_initial_stocks(&geo);
+        let ledger = Ledger::from_stock(stock).unwrap();
+        let mut chem = OceanChem::new(&geo, &ledger);
+        chem.audit(&ledger).unwrap();
+
+        // Dry cells must carry identically zero ocean solutes.
+        let sea = geo.sea_level_m(0);
+        for i in 0..CELLS {
+            if geo.elevation_m(i, 0) >= sea {
+                assert_eq!(chem.o2[i], 0);
+                assert_eq!(chem.co2[i], 0);
+                assert_eq!(chem.h2s[i], 0);
+                assert_eq!(chem.np[i], 0);
+            }
+        }
+
+        // Exact zero drift across 128 FVM steps with active Stommel ocean currents.
+        for t in 1..=128 {
+            chem.step_fvm(&geo, t * 8);
+            chem.audit(&ledger).unwrap();
+        }
+
+        // Uniform concentration test (zero currents -> diffusive flux == 0 identically!).
+        let m = mesh();
+        let mut uniform = OceanChem {
+            o2: vec![0; CELLS],
+            co2: vec![0; CELLS],
+            h2s: vec![0; CELLS],
+            np: vec![0; CELLS],
+            scratch_delta: Vec::new(),
+            scratch_vol: Vec::new(),
+        };
+        let mut sum_o2 = 0i64;
+        for i in 0..CELLS {
+            let depth = (sea - geo.elevation_m(i, 0)).max(0.0);
+            let v = depth * (m.weight[i] as f64 * 1e-6);
+            if v > 1e-9 {
+                let amt = libm::round(1000.0 * v) as i64;
+                uniform.o2[i] = amt;
+                sum_o2 += amt;
+            }
+        }
+        let faces = ocean_faces();
+        let mut max_diff_flux = 0.0f64;
+        for f in faces {
+            let i = usize::from(f.i);
+            let j = usize::from(f.j);
+            let vi = (sea - geo.elevation_m(i, 0)).max(0.0) * (m.weight[i] as f64 * 1e-6);
+            let vj = (sea - geo.elevation_m(j, 0)).max(0.0) * (m.weight[j] as f64 * 1e-6);
+            if vi > 1e-9 && vj > 1e-9 {
+                let ci = uniform.o2[i] as f64 / vi;
+                let cj = uniform.o2[j] as f64 / vj;
+                let flux = DIFF_COEFF * (ci - cj) * vi.min(vj);
+                max_diff_flux = max_diff_flux.max(flux.abs());
+            }
+        }
+        assert!(
+            max_diff_flux < 0.02,
+            "uniform concentration diffusive error too high: {max_diff_flux} (sum={sum_o2})"
+        );
+    }
+
+    #[test]
+    fn ocean_chem_vent_h2s_plume_and_emergent_lateral_hypoxia() {
+        let geo = Geo::new(20261126);
+        let stock = recommended_initial_stocks(&geo);
+        let mut ledger = Ledger::from_stock(stock).unwrap();
+        let mut chem = OceanChem::new(&geo, &ledger);
+        let sea = geo.sea_level_m(0);
+
+        // 1. Verify sulfidic vent plumes carry strictly higher H2S concentration than non-vent ocean.
+        let mut vent_h2s = 0.0;
+        let mut vent_n = 0;
+        let mut open_h2s = 0.0;
+        let mut open_n = 0;
+        for i in 0..CELLS {
+            if geo.elevation_m(i, 0) < sea {
+                if geo.site(i, 0).is_some_and(|s| s.vent) {
+                    vent_h2s += chem.h2s[i] as f64;
+                    vent_n += 1;
+                } else {
+                    open_h2s += chem.h2s[i] as f64;
+                    open_n += 1;
+                }
+            }
+        }
+        assert!(vent_n > 0 && open_n > 0);
+        assert!(
+            vent_h2s / vent_n as f64 > 5.0 * (open_h2s / open_n as f64),
+            "vent H2S plume not enriched over background ocean"
+        );
+
+        // 2. Simulate sustained local benthic respiration in a submerged cell -> persistent lateral
+        // hypoxia dead zone (`o2[dead] << distant aerated cell`) with exact 0 conservation drift.
+        let dead_cell = (0..CELLS)
+            .find(|&i| geo.elevation_m(i, 0) < sea - 2.0 && chem.o2[i] > 50)
+            .unwrap();
+        let ref_cell = (0..CELLS)
+            .rev()
+            .find(|&i| i != dead_cell && geo.elevation_m(i, 0) < sea - 2.0 && chem.o2[i] > 50)
+            .unwrap();
+        let mut bio_deltas = vec![[0i64; CHEM_SPECIES]; CELLS];
+        for step in 1..=32u64 {
+            let take = chem.o2[dead_cell].min(50);
+            if take > 0 {
+                // Mirror stoichiometric O2 consumption -> Air::O2 transfer for conservation test.
+                ledger.transfer(Pool::Ocean, Pool::Air, Species::O2, take).unwrap();
+                bio_deltas[dead_cell][IDX_O2] = -take;
+                chem.apply_bio_deltas(&bio_deltas);
+                bio_deltas[dead_cell][IDX_O2] = 0;
+            }
+            chem.step_fvm(&geo, step * 8);
+            chem.audit(&ledger).unwrap();
+        }
+        assert!(
+            chem.o2[dead_cell] * 3 < chem.o2[ref_cell],
+            "local respiration must establish persistent lateral hypoxia: dead={} ref={}",
+            chem.o2[dead_cell],
+            chem.o2[ref_cell]
+        );
+    }
+}

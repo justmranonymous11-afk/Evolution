@@ -3,5 +3,5 @@
 mod mutation_harness;
 
 fn main() -> anyhow::Result<()> {
-    mutation_harness::run()
+    mutation_harness::run(None)
 }

@@ -1,10 +1,15 @@
+//! Stoichiometrically exact atomic reactions checked by `protocol::chemistry::Ledger`.
 use protocol::chemistry::{Ledger, Pool, Species};
 use Pool::*;
 use Species::*;
+
 #[derive(Clone, Copy, Debug)]
 pub enum Reaction {
     Photosynthesis,
     Respiration,
+    /// Anaerobic fermentation/methanogenesis from living organic reserve when O2 is depleted:
+    /// `2 Living::Organic -> 1 Ocean::Co2 + 1 Air::Ch4 + 2 Ocean::Np` (exact 0 atomic drift!).
+    Fermentation,
     Chemo,
     Vent,
     Subduction,
@@ -14,6 +19,7 @@ pub enum Reaction {
     Calcification,
     Dissolution,
 }
+
 impl Reaction {
     pub fn terms(self) -> &'static [(Pool, Species, i64)] {
         use Reaction::*;
@@ -31,6 +37,12 @@ impl Reaction {
                 (Ocean, Co2, 1),
                 (Ocean, Water, 1),
                 (Ocean, Np, 1),
+            ],
+            Fermentation => &[
+                (Living, Organic, -2),
+                (Ocean, Co2, 1),
+                (Air, Ch4, 1),
+                (Ocean, Np, 2),
             ],
             Chemo => &[
                 (Ocean, Co2, -2),
@@ -76,6 +88,7 @@ impl Reaction {
             Dissolution => &[(Sediment, Calcite, -1), (Ocean, Cao, 1), (Ocean, Co2, 1)],
         }
     }
+
     pub fn react(self, ledger: &mut Ledger, requested: i64) -> Result<i64, &'static str> {
         if requested < 0 {
             return Err("negative extent");
@@ -100,10 +113,12 @@ impl Reaction {
         Ok(extent)
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use protocol::chemistry::{POOLS, SPECIES};
+
     #[test]
     fn reactions_are_atomic() {
         use Reaction::*;
@@ -112,6 +127,7 @@ mod tests {
         for r in [
             Photosynthesis,
             Respiration,
+            Fermentation,
             Chemo,
             Vent,
             Subduction,
@@ -122,12 +138,12 @@ mod tests {
             Dissolution,
         ] {
             assert_eq!(r.react(&mut l, 7), Ok(7));
-            assert_eq!(a, l.totals())
+            assert_eq!(a, l.totals());
         }
         let old = l.clone();
         assert!(l.post(&[(Air, Co2, -10000), (Ocean, Co2, 10000)]).is_err());
         assert_eq!(l, old);
         assert!(l.post(&[(Ocean, O2, 1)]).is_err());
-        assert_eq!(l, old)
+        assert_eq!(l, old);
     }
 }

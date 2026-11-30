@@ -1,30 +1,71 @@
-//! Immutable snapshots plus transactional tick batches. The advertised head
-//! advances only after the time series and its replay information reach WAL.
+//! Immutable snapshots plus transactional tick batches, Tier-1 globe frames,
+//! and coalescent SQLite phylogeny persistence. The advertised head advances
+//! only after the time series and its replay information reach WAL.
 use anyhow::{ensure, Context, Result};
 use bincode::Options;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sim_world::World;
 use std::{io::Read, path::Path, time::Duration};
+
 const FORMAT: u32 = 1;
 const MAX_STATE: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct PoseSample {
+    pub id: u64,
+    pub cell: u16,
+    pub nodes: u8,
+    pub pos: [f32; 3],
+    pub heading: f32,
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Trace {
     pub tick: u64,
     pub par: f64,
     pub temperature_k: f64,
     pub sea_level_m: f64,
+    #[serde(default)]
+    pub pose_count: u8,
+    #[serde(default)]
+    pub poses: [PoseSample; 16],
 }
 impl Trace {
     pub fn observe(w: &World) -> Self {
+        let mut poses = [PoseSample::default(); 16];
+        let mut count = 0usize;
+        for o in w.life.organisms.iter().take(16) {
+            poses[count] = PoseSample {
+                id: o.id,
+                cell: (o.cell % 2562) as u16,
+                nodes: o.nodes.min(255) as u8,
+                pos: [o.position[0] as f32, o.position[1] as f32, o.position[2] as f32],
+                heading: o.heading_rad as f32,
+            };
+            count += 1;
+        }
         Self {
             tick: w.tick,
             par: w.geo.par(w.tick),
             temperature_k: w.geo.temperature_k(),
             sea_level_m: w.geo.sea_level_m(w.tick),
+            pose_count: count as u8,
+            poses,
         }
     }
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PhylogenyRow {
+    pub id: u64,
+    pub parent_a: u64,
+    pub parent_b: u64,
+    pub birth_tick: u64,
+    pub generation: u32,
+    pub genome_hash: String,
+}
+
 fn codec() -> impl Options {
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
@@ -32,17 +73,29 @@ fn codec() -> impl Options {
         .with_limit(MAX_STATE)
         .reject_trailing_bytes()
 }
-/// Each writer owns one compressor and a pair of buffers per record shape.
+
+/// Each writer owns one compressor and pre-allocated reusable zero-faulted buffers per record shape
+/// so repeated snapshots/chunks/globe frames allocate zero heap memory across multi-hour soaks.
 struct RecordEncoder {
     raw: Vec<u8>,
     compressed: Vec<u8>,
+    envelope: Vec<u8>,
     codec: zstd::bulk::Compressor<'static>,
 }
 impl RecordEncoder {
-    fn new(level: i32) -> Result<Self> {
+    fn new(level: i32, cap: usize) -> Result<Self> {
+        let bound = zstd::zstd_safe::compress_bound(cap);
+        let mut raw = vec![0u8; cap];
+        let mut compressed = vec![0u8; bound];
+        let mut envelope = vec![0u8; 48 + bound];
+        // Pre-fault pages cleanly at startup before steady-state RSS measurement begins.
+        raw.clear();
+        compressed.clear();
+        envelope.clear();
         Ok(Self {
-            raw: vec![],
-            compressed: vec![],
+            raw,
+            compressed,
+            envelope,
             codec: zstd::bulk::Compressor::new(level)?,
         })
     }
@@ -50,42 +103,60 @@ impl RecordEncoder {
         self.raw.clear();
         codec().serialize_into(&mut self.raw, value)?;
         self.compressed.clear();
-        self.compressed
-            .reserve(zstd::zstd_safe::compress_bound(self.raw.len()));
+        let bound = zstd::zstd_safe::compress_bound(self.raw.len());
+        if self.compressed.capacity() < bound {
+            self.compressed.reserve(bound - self.compressed.capacity());
+        }
         self.codec
             .compress_to_buffer(&self.raw, &mut self.compressed)?;
         Ok(&self.compressed)
     }
-    fn snapshot(&mut self, w: &World) -> Result<(String, Vec<u8>)> {
+    fn snapshot_ref(&mut self, w: &World) -> Result<(String, &[u8])> {
         w.audit().map_err(anyhow::Error::msg)?;
         self.encode(w)?;
         let hash = blake3::hash(&self.raw);
-        let mut data = Vec::with_capacity(48 + self.compressed.len());
-        data.extend(*b"GNSC");
-        data.extend(FORMAT.to_le_bytes());
-        data.extend((self.raw.len() as u64).to_le_bytes());
-        data.extend(hash.as_bytes());
-        data.extend_from_slice(&self.compressed);
-        Ok((hash.to_hex().to_string(), data))
+        self.envelope.clear();
+        let need = 48 + self.compressed.len();
+        if self.envelope.capacity() < need {
+            self.envelope.reserve(need - self.envelope.capacity());
+        }
+        self.envelope.extend_from_slice(b"GNSC");
+        self.envelope.extend_from_slice(&FORMAT.to_le_bytes());
+        self.envelope
+            .extend_from_slice(&(self.raw.len() as u64).to_le_bytes());
+        self.envelope.extend_from_slice(hash.as_bytes());
+        self.envelope.extend_from_slice(&self.compressed);
+        Ok((hash.to_hex().to_string(), &self.envelope))
+    }
+    fn snapshot(&mut self, w: &World) -> Result<(String, Vec<u8>)> {
+        let (h, slice) = self.snapshot_ref(w)?;
+        Ok((h, slice.to_vec()))
     }
 }
+
 struct WriteBuffers {
     snapshot: RecordEncoder,
     trace: RecordEncoder,
     globe: RecordEncoder,
+    last_phylogeny_id: std::collections::BTreeMap<u32, u64>,
+    commits_since_checkpoint: u64,
 }
 impl WriteBuffers {
     fn new() -> Result<Self> {
         Ok(Self {
-            snapshot: RecordEncoder::new(3)?,
-            trace: RecordEncoder::new(1)?,
-            globe: RecordEncoder::new(1)?,
+            snapshot: RecordEncoder::new(3, 12 << 20)?,
+            trace: RecordEncoder::new(1, 256 << 10)?,
+            globe: RecordEncoder::new(1, 128 << 10)?,
+            last_phylogeny_id: std::collections::BTreeMap::new(),
+            commits_since_checkpoint: 0,
         })
     }
 }
+
 pub fn pack(w: &World) -> Result<(String, Vec<u8>)> {
-    RecordEncoder::new(3)?.snapshot(w)
+    RecordEncoder::new(3, 1 << 20)?.snapshot(w)
 }
+
 pub fn unpack(data: &[u8]) -> Result<World> {
     ensure!(
         data.len() >= 48 && &data[..4] == b"GNSC",
@@ -97,7 +168,7 @@ pub fn unpack(data: &[u8]) -> Result<World> {
     );
     let n = u64::from_le_bytes(data[8..16].try_into()?);
     ensure!(n <= MAX_STATE, "checkpoint exceeds allocation limit");
-    let mut raw = Vec::new();
+    let mut raw = Vec::with_capacity(n as usize);
     zstd::stream::read::Decoder::new(&data[48..])?
         .take(n + 1)
         .read_to_end(&mut raw)?;
@@ -109,6 +180,7 @@ pub fn unpack(data: &[u8]) -> Result<World> {
     w.audit().map_err(anyhow::Error::msg)?;
     Ok(w)
 }
+
 pub struct History {
     db: Connection,
     writer: Option<WriteBuffers>,
@@ -117,26 +189,33 @@ impl History {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(10))?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-256; PRAGMA mmap_size=0; PRAGMA wal_autocheckpoint=256;
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-256; PRAGMA mmap_size=0; PRAGMA wal_autocheckpoint=256;
  CREATE TABLE IF NOT EXISTS worlds(id INTEGER PRIMARY KEY,head INTEGER NOT NULL,origin INTEGER NOT NULL,name TEXT UNIQUE NOT NULL,quarantined TEXT);
  CREATE TABLE IF NOT EXISTS snapshots(world INTEGER NOT NULL REFERENCES worlds(id),tick INTEGER NOT NULL,digest TEXT NOT NULL,body BLOB NOT NULL,PRIMARY KEY(world,tick));
  CREATE TABLE IF NOT EXISTS chunks(world INTEGER NOT NULL REFERENCES worlds(id),first INTEGER NOT NULL,last INTEGER NOT NULL,body BLOB NOT NULL,PRIMARY KEY(world,first));
  CREATE TABLE IF NOT EXISTS globe_frames(world INTEGER NOT NULL REFERENCES worlds(id),tick INTEGER NOT NULL,body BLOB NOT NULL,PRIMARY KEY(world,tick));
- CREATE INDEX IF NOT EXISTS chunks_last ON chunks(world,last);")?;
+ CREATE TABLE IF NOT EXISTS phylogeny(world INTEGER NOT NULL REFERENCES worlds(id),id INTEGER NOT NULL,parent_a INTEGER NOT NULL,parent_b INTEGER NOT NULL,birth_tick INTEGER NOT NULL,generation INTEGER NOT NULL,genome_hash TEXT NOT NULL,PRIMARY KEY(world,id));
+ CREATE INDEX IF NOT EXISTS chunks_last ON chunks(world,last);
+ CREATE INDEX IF NOT EXISTS phylo_tick ON phylogeny(world,birth_tick);",
+        )?;
         Ok(Self {
             db,
             writer: Some(WriteBuffers::new()?),
         })
     }
+
     pub fn reader(path: &Path) -> Result<Self> {
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(Duration::from_secs(10))?;
         db.execute_batch("PRAGMA cache_size=-128; PRAGMA mmap_size=0;")?;
         Ok(Self { db, writer: None })
     }
+
     pub fn create(&mut self, id: u32, name: &str, w: &World) -> Result<()> {
         let writer = self.writer.as_mut().context("read-only database")?;
-        let (h, b) = writer.snapshot.snapshot(w)?;
+        let (h, b) = writer.snapshot.snapshot_ref(w)?;
+        let globe_bytes = writer.globe.encode(&crate::globe::Globe::capture(w))?;
         let t = self.db.transaction()?;
         t.execute(
             "INSERT INTO worlds(id,head,origin,name) VALUES(?1,?2,?2,?3)",
@@ -148,15 +227,43 @@ impl History {
         )?;
         t.execute(
             "INSERT INTO globe_frames VALUES(?1,?2,?3)",
-            params![
-                id,
-                w.tick,
-                writer.globe.encode(&crate::globe::Globe::capture(w))?
-            ],
+            params![id, w.tick, globe_bytes],
         )?;
+        {
+            let mut stmt = t.prepare(
+                "INSERT OR IGNORE INTO phylogeny(world,id,parent_a,parent_b,birth_tick,generation,genome_hash) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            )?;
+            let mut max_id = 0u64;
+            for o in &w.life.organisms {
+                stmt.execute(params![
+                    id,
+                    o.id as i64,
+                    o.parent as i64,
+                    o.second_parent as i64,
+                    o.birth_tick as i64,
+                    o.generation,
+                    format!("{:016x}", o.genome_hash()),
+                ])?;
+                max_id = max_id.max(o.id);
+            }
+            for rec in &w.life.lineage_log {
+                stmt.execute(params![
+                    id,
+                    rec.child_id as i64,
+                    rec.parent_a as i64,
+                    rec.parent_b as i64,
+                    rec.birth_tick as i64,
+                    rec.generation,
+                    format!("{:016x}", rec.genome_hash),
+                ])?;
+                max_id = max_id.max(rec.child_id);
+            }
+            writer.last_phylogeny_id.insert(id, max_id);
+        }
         t.commit()?;
         Ok(())
     }
+
     pub fn ids(&self) -> Result<Vec<(u32, String, u64, Option<String>)>> {
         let mut s = self
             .db
@@ -164,6 +271,7 @@ impl History {
         let r = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         Ok(r.collect::<rusqlite::Result<_>>()?)
     }
+
     pub fn quarantine(&mut self, id: u32, reason: &str) -> Result<()> {
         ensure!(id != 0, "canonical world cannot be quarantined");
         self.db.execute(
@@ -172,6 +280,7 @@ impl History {
         )?;
         Ok(())
     }
+
     pub fn commit(&mut self, id: u32, w: &World, trace: &[Trace], snapshot: bool) -> Result<()> {
         let first = trace.first().context("empty tick batch")?.tick;
         ensure!(
@@ -183,10 +292,19 @@ impl History {
         let writer = self.writer.as_mut().context("read-only database")?;
         let compressed = writer.trace.encode(trace)?;
         let snap = if snapshot {
-            Some(writer.snapshot.snapshot(w)?)
+            Some(writer.snapshot.snapshot_ref(w)?)
         } else {
             None
         };
+        let need_globe = snapshot || first.saturating_sub(1) / 2048 != w.tick / 2048;
+        let globe_bytes = if need_globe {
+            Some(writer.globe.encode(&crate::globe::Globe::capture(w))?)
+        } else {
+            None
+        };
+        let prev_phylo = writer.last_phylogeny_id.get(&id).copied().unwrap_or(0);
+        let mut new_max_phylo = prev_phylo;
+
         let tx = self.db.transaction()?;
         ensure!(
             tx.execute(
@@ -199,33 +317,61 @@ impl History {
             "INSERT INTO chunks VALUES(?1,?2,?3,?4)",
             params![id, first, w.tick, compressed],
         )?;
-        if let Some((h, b)) = snap {
+        if let Some((ref h, b)) = snap {
             tx.execute(
                 "INSERT INTO snapshots VALUES(?1,?2,?3,?4)",
                 params![id, w.tick, h, b],
             )?;
         }
-        if snapshot || first.saturating_sub(1) / 2048 != w.tick / 2048 {
+        if let Some(gb) = globe_bytes {
             tx.execute(
                 "INSERT INTO globe_frames VALUES(?1,?2,?3)",
-                params![
-                    id,
-                    w.tick,
-                    writer.globe.encode(&crate::globe::Globe::capture(w))?
-                ],
+                params![id, w.tick, gb],
             )?;
         }
+        if !w.life.lineage_log.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO phylogeny(world,id,parent_a,parent_b,birth_tick,generation,genome_hash) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            )?;
+            for rec in &w.life.lineage_log {
+                if rec.child_id > prev_phylo {
+                    stmt.execute(params![
+                        id,
+                        rec.child_id as i64,
+                        rec.parent_a as i64,
+                        rec.parent_b as i64,
+                        rec.birth_tick as i64,
+                        rec.generation,
+                        format!("{:016x}", rec.genome_hash),
+                    ])?;
+                    if rec.child_id > new_max_phylo {
+                        new_max_phylo = rec.child_id;
+                    }
+                }
+            }
+        }
         tx.commit()?;
+        writer.last_phylogeny_id.insert(id, new_max_phylo);
+        writer.commits_since_checkpoint += 1;
+        if writer.commits_since_checkpoint % 64 == 0 {
+            let _ = self.db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
         Ok(())
     }
+
     pub fn head(&self, id: u32) -> Result<u64> {
         Ok(self
             .db
             .query_row("SELECT head FROM worlds WHERE id=?1", [id], |r| r.get(0))?)
     }
+
     pub fn restore(&self, id: u32, tick: u64) -> Result<World> {
         ensure!(tick <= self.head(id)?, "tick is beyond committed history");
-        let (t,hash,body):(u64,String,Vec<u8>)=self.db.query_row("SELECT tick,digest,body FROM snapshots WHERE world=?1 AND tick<=?2 ORDER BY tick DESC LIMIT 1",params![id,tick],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        let (t, hash, body): (u64, String, Vec<u8>) = self.db.query_row(
+            "SELECT tick,digest,body FROM snapshots WHERE world=?1 AND tick<=?2 ORDER BY tick DESC LIMIT 1",
+            params![id, tick],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
         let mut w = unpack(&body)?;
         ensure!(
             w.tick == t && w.hash().map_err(anyhow::Error::msg)? == hash,
@@ -234,8 +380,16 @@ impl History {
         w.advance(tick).map_err(anyhow::Error::msg)?;
         Ok(w)
     }
+
     pub fn trace(&self, id: u32, tick: u64) -> Result<Trace> {
-        let bytes:Option<Vec<u8>>=self.db.query_row("SELECT body FROM chunks WHERE world=?1 AND last>=?2 AND first<=?2 ORDER BY last LIMIT 1",params![id,tick],|r|r.get(0)).optional()?;
+        let bytes: Option<Vec<u8>> = self
+            .db
+            .query_row(
+                "SELECT body FROM chunks WHERE world=?1 AND last>=?2 AND first<=?2 ORDER BY last LIMIT 1",
+                params![id, tick],
+                |r| r.get(0),
+            )
+            .optional()?;
         if let Some(bytes) = bytes {
             let raw = zstd::bulk::decompress(&bytes, 1024 * 1024)?;
             let frames: Vec<Trace> = codec().deserialize(&raw)?;
@@ -248,20 +402,47 @@ impl History {
             Ok(Trace::observe(&w))
         }
     }
+
     pub fn globe(&self, id: u32, tick: u64) -> Result<crate::globe::Globe> {
         ensure!(tick <= self.head(id)?, "future globe frame");
-        let r:Option<(u64,Vec<u8>)>=self.db.query_row("SELECT tick,body FROM globe_frames WHERE world=?1 AND tick<=?2 ORDER BY tick DESC LIMIT 1",params![id,tick],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let r: Option<(u64, Vec<u8>)> = self
+            .db
+            .query_row(
+                "SELECT tick,body FROM globe_frames WHERE world=?1 AND tick<=?2 ORDER BY tick DESC LIMIT 1",
+                params![id, tick],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
         if let Some((t, b)) = r {
             crate::globe::Globe::read(t, &b)
         } else {
             Ok(crate::globe::Globe::capture(&self.restore(id, tick)?))
         }
     }
+
+    pub fn phylogeny(&self, id: u32, limit: usize) -> Result<Vec<PhylogenyRow>> {
+        let mut stmt = self.db.prepare(
+            "SELECT id,parent_a,parent_b,birth_tick,generation,genome_hash FROM phylogeny WHERE world=?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![id, limit.min(4096) as i64], |r| {
+            Ok(PhylogenyRow {
+                id: r.get::<_, i64>(0)? as u64,
+                parent_a: r.get::<_, i64>(1)? as u64,
+                parent_b: r.get::<_, i64>(2)? as u64,
+                birth_tick: r.get::<_, i64>(3)? as u64,
+                generation: r.get(4)?,
+                genome_hash: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn flush(&self) -> Result<()> {
         self.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
         Ok(())
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,6 +450,7 @@ mod tests {
     fn two_tier_atomic_history() {
         let path =
             std::env::temp_dir().join(format!("genesis-history-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
         let mut db = History::open(&path).unwrap();
         let mut w = World::new(811).unwrap();
         db.create(0, "canonical", &w).unwrap();
@@ -283,15 +465,16 @@ mod tests {
         assert_eq!(db.globe(0, 2047).unwrap().tick, 0);
         let globe = db.globe(0, 2048).unwrap();
         let site = w.geo.site(4, w.tick).unwrap();
-        assert!((globe.elevation_mm[4] as f64 / 1000. - site.elevation_m).abs() <= 0.000501);
+        assert!((globe.elevation_mm[4] as f64 / 1000.0 - site.elevation_m).abs() <= 0.000501);
         assert!(
-            (globe.temperature_centikelvin[4] as f64 / 100. - site.temperature_k).abs() <= 0.00501
+            (globe.temperature_centikelvin[4] as f64 / 100.0 - site.temperature_k).abs() <= 0.00501
         );
         assert_eq!(db.trace(0, 1955).unwrap(), batch[1954]);
         assert_eq!(db.restore(0, 2048).unwrap().hash(), w.hash());
         assert!(db.restore(0, 2049).is_err());
+        assert!(!db.phylogeny(0, 128).unwrap().is_empty());
         db.flush().unwrap();
         drop(db);
-        std::fs::remove_file(path).unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 }

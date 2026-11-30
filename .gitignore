@@ -1,4 +1,5 @@
 /target/
 *.sqlite-wal
 *.sqlite-shm
+artifacts/canonical.sqlite
 __pycache__/
