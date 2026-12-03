@@ -349,21 +349,42 @@ impl OceanChem {
         }
     }
 
-    /// Apply exact cell-level biological reaction deltas `[d_o2, d_co2, d_h2s, d_np]`
-    /// produced directly by `sim-life` during the biological tick.
-    pub fn apply_bio_deltas(&mut self, deltas: &[[i64; CHEM_SPECIES]]) {
+    /// Validate and atomically apply exact cell-level biological reaction deltas
+    /// `[d_o2, d_co2, d_h2s, d_np]` produced directly by `sim-life`. Rejects without
+    /// modifying any cell on length/initialization mismatch, negative underflow, or `i64` overflow.
+    pub fn try_apply_bio_deltas(&mut self, deltas: &[[i64; CHEM_SPECIES]]) -> Result<(), &'static str> {
         if deltas.len() != CELLS || !self.is_initialized() {
-            return;
+            return Err("ocean_chem shape or initialization mismatch");
         }
         for c in 0..CELLS {
             let d = deltas[c];
             if d != [0; CHEM_SPECIES] {
-                self.o2[c] = (self.o2[c] + d[IDX_O2]).max(0);
-                self.co2[c] = (self.co2[c] + d[IDX_CO2]).max(0);
-                self.h2s[c] = (self.h2s[c] + d[IDX_H2S]).max(0);
-                self.np[c] = (self.np[c] + d[IDX_NP]).max(0);
+                let o2_ok = self.o2[c].checked_add(d[IDX_O2]).is_some_and(|v| v >= 0);
+                let co2_ok = self.co2[c].checked_add(d[IDX_CO2]).is_some_and(|v| v >= 0);
+                let h2s_ok = self.h2s[c].checked_add(d[IDX_H2S]).is_some_and(|v| v >= 0);
+                let np_ok = self.np[c].checked_add(d[IDX_NP]).is_some_and(|v| v >= 0);
+                if !(o2_ok && co2_ok && h2s_ok && np_ok) {
+                    return Err("ocean_chem bio delta underflow or overflow");
+                }
             }
         }
+        for c in 0..CELLS {
+            let d = deltas[c];
+            if d != [0; CHEM_SPECIES] {
+                self.o2[c] += d[IDX_O2];
+                self.co2[c] += d[IDX_CO2];
+                self.h2s[c] += d[IDX_H2S];
+                self.np[c] += d[IDX_NP];
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply exact cell-level biological reaction deltas `[d_o2, d_co2, d_h2s, d_np]`
+    /// produced directly by `sim-life` during the biological tick.
+    pub fn apply_bio_deltas(&mut self, deltas: &[[i64; CHEM_SPECIES]]) {
+        self.try_apply_bio_deltas(deltas)
+            .expect("ocean_chem bio delta underflow");
     }
 
     /// Single-signed-face conservative 2D FVM transport driven by `geo.ocean_current_uv`
@@ -659,5 +680,31 @@ mod tests {
             chem.o2[dead_cell],
             chem.o2[ref_cell]
         );
+
+        // 3. Checked bio-delta application rejects wrong shape, uninitialized grid, late underflow,
+        // and positive overflow atomically without modifying any cell.
+        let snap_o2 = chem.o2.clone();
+        let snap_co2 = chem.co2.clone();
+        let snap_h2s = chem.h2s.clone();
+        let snap_np = chem.np.clone();
+        assert!(chem.try_apply_bio_deltas(&[[0; CHEM_SPECIES]; 4]).is_err());
+        let mut uninit = OceanChem::default();
+        assert!(uninit.try_apply_bio_deltas(&bio_deltas).is_err());
+
+        bio_deltas[0][IDX_O2] = 5;
+        bio_deltas[dead_cell][IDX_O2] = -(chem.o2[dead_cell] + 1);
+        assert!(chem.try_apply_bio_deltas(&bio_deltas).is_err());
+        assert_eq!(chem.o2, snap_o2);
+        assert_eq!(chem.co2, snap_co2);
+        assert_eq!(chem.h2s, snap_h2s);
+        assert_eq!(chem.np, snap_np);
+
+        bio_deltas[dead_cell][IDX_O2] = 0;
+        if chem.o2[ref_cell] > 0 {
+            bio_deltas[ref_cell][IDX_O2] = i64::MAX;
+            assert!(chem.try_apply_bio_deltas(&bio_deltas).is_err());
+            assert_eq!(chem.o2, snap_o2);
+            assert_eq!(chem.np, snap_np);
+        }
     }
 }

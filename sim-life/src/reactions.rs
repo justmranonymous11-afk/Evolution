@@ -10,6 +10,10 @@ pub enum Reaction {
     /// Anaerobic fermentation/methanogenesis from living organic reserve when O2 is depleted:
     /// `2 Living::Organic -> 1 Ocean::Co2 + 1 Air::Ch4 + 2 Ocean::Np` (exact 0 atomic drift!).
     Fermentation,
+    /// Aerobic benthic microbial remineralization of labile sediment organic matter:
+    /// `1 Detritus::Organic + 1 Ocean::O2 -> 1 Ocean::Co2 + 1 Ocean::Water + 1 Ocean::Np`
+    /// (exact 0 atomic drift; released chemical energy dissipates directly as benthic heat).
+    DetritusRemin,
     Chemo,
     Vent,
     Subduction,
@@ -43,6 +47,13 @@ impl Reaction {
                 (Ocean, Co2, 1),
                 (Air, Ch4, 1),
                 (Ocean, Np, 2),
+            ],
+            DetritusRemin => &[
+                (Detritus, Organic, -1),
+                (Ocean, O2, -1),
+                (Ocean, Co2, 1),
+                (Ocean, Water, 1),
+                (Ocean, Np, 1),
             ],
             Chemo => &[
                 (Ocean, Co2, -2),
@@ -94,10 +105,15 @@ impl Reaction {
             return Err("negative extent");
         }
         let terms = self.terms();
-        let extent = terms
-            .iter()
-            .filter(|(_, _, q)| *q < 0)
-            .fold(requested, |n, &(p, s, q)| n.min(ledger.amount(p, s) / -q));
+        let extent = terms.iter().fold(requested, |n, &(p, s, q)| {
+            if q < 0 {
+                n.min(ledger.amount(p, s) / -q)
+            } else if q > 0 {
+                n.min((i64::MAX - ledger.amount(p, s)).max(0) / q)
+            } else {
+                n
+            }
+        });
         if extent == 0 {
             return Ok(0);
         }
@@ -128,6 +144,7 @@ mod tests {
             Photosynthesis,
             Respiration,
             Fermentation,
+            DetritusRemin,
             Chemo,
             Vent,
             Subduction,

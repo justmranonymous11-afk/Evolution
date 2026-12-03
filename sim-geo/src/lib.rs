@@ -311,19 +311,30 @@ impl Geo {
             * events::attenuation(self.events.dust(tick) + self.events.sulfate(tick), 0.7)
     }
 
+    #[inline]
+    fn scale_stellar_uv(&self, base_uv: f64) -> f64 {
+        if self.t_star_k == 5778.0 && self.radiation_scale == 1.0 {
+            base_uv
+        } else {
+            let t_ratio = (self.t_star_k / 5778.0).clamp(0.4, 2.5);
+            let stellar_uv = t_ratio * t_ratio * t_ratio;
+            (base_uv * stellar_uv * self.radiation_scale.clamp(0.0, 20.0)).clamp(0.0, 20.0)
+        }
+    }
+
     pub fn uv_transmittance(&self, ledger: &Ledger) -> f64 {
         let base = uv_transmittance(ledger)
             * events::attenuation(
                 self.events.dust(self.last_tick) + self.events.sulfate(self.last_tick),
                 0.7,
             );
-        if self.t_star_k == 5778.0 && self.radiation_scale == 1.0 {
-            base
-        } else {
-            let t_ratio = (self.t_star_k / 5778.0).clamp(0.4, 2.5);
-            let stellar_uv = t_ratio * t_ratio * t_ratio;
-            (base * stellar_uv * self.radiation_scale.clamp(0.0, 20.0)).clamp(0.0, 20.0)
-        }
+        self.scale_stellar_uv(base)
+    }
+
+    /// Ozone-only (`O2`-dependent) + stellar spectral UV factor without impact/volcanic dust
+    /// attenuation, so multiplying by surface `par_local` avoids double-counting dust/sulfate.
+    pub fn uv_ozone_stellar_factor(&self, ledger: &Ledger) -> f64 {
+        self.scale_stellar_uv(uv_transmittance(ledger))
     }
 
     pub fn temperature_k(&self) -> f64 {
@@ -426,6 +437,22 @@ impl Geo {
         let prev = self.previous_bed.get(i).map_or(z, |x| f64::from(*x));
         let f = (tick.saturating_sub(self.bed_commit) as f64 / PLATE_DELAY as f64).min(1.0);
         (prev + (z - prev) * f) * 1e-6
+    }
+
+    #[doc(hidden)]
+    pub fn shift_cell_elevation_um_for_test(&mut self, cell: usize, delta_um: i32) {
+        if cell >= CELLS {
+            return;
+        }
+        let surf = Arc::make_mut(&mut self.surface);
+        surf.crust.bed_um[cell] = surf.crust.bed_um[cell].saturating_add(delta_um);
+        let bed_mut = Arc::make_mut(&mut surf.bed_um);
+        if cell < bed_mut.len() {
+            bed_mut[cell] = bed_mut[cell].saturating_add(delta_um);
+        }
+        if cell < self.previous_bed.len() {
+            self.previous_bed[cell] = self.previous_bed[cell].saturating_add(delta_um);
+        }
     }
 
     pub fn site(&self, i: usize, tick: u64) -> Option<Site> {

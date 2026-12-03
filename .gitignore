@@ -3,3 +3,8 @@
 *.sqlite-shm
 artifacts/canonical.sqlite
 __pycache__/
+.venv/
+run/
+web-client/node_modules/
+web-client/dist/
+artifacts/qa_screenshots/

@@ -94,7 +94,7 @@ impl PartialEq for Graph {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Expression {
     pub photo: f64,
     pub chemo: f64,
@@ -207,10 +207,14 @@ pub fn basal(vent: bool) -> Genome {
             GeneLocus {
                 innovation: 0,
                 weights: [photo, chemo, -900, -1200, -1200, 8600, -3200, -4000],
+                neural_cis: [[0; 8]; 2],
+                neural_flip_mask: 0,
             },
             GeneLocus {
                 innovation: 1,
                 weights: [0, 0, 0, -3600, -12000, -3000, -4000, -2000],
+                neural_cis: [[0; 8]; 2],
+                neural_flip_mask: 0,
             },
         ],
         surface_tags: DEFAULT_SURFACE_TAGS,
@@ -232,8 +236,8 @@ fn tf_to_tissue_and_traits(z: &[f64; K_TF], morph: &[f64; 4]) -> ([f64; TISSUE_C
     raw[tissue::HYDRO] = (-0.55 * z[12] + 0.50 * z[10] + 0.45 * z[11] - 0.35).max(0.0);
     // Vascular conductance rises with axial/invagination and structural demand.
     raw[tissue::VASC] = (0.45 * z[15] + 0.25 * z[6] + 0.20 * z[5] - 0.20).max(0.0);
-    // Energy/buoyancy lipid storage.
-    raw[tissue::LIPID] = (0.30 * z[2] + 0.25 * z[0] - 0.35 * z[12] + 0.20 * z[10] - 0.35).max(0.0);
+    // Energy/buoyancy lipid storage (decoupled from both gut and direct photo TF so buoyancy evolves independently).
+    raw[tissue::LIPID] = (-0.65 * z[12] + 0.45 * z[10] - 0.55).max(0.0);
     // Adhesion / holdfast / prehensile / stolon junctions.
     raw[tissue::ADH] = (z[14] - 0.05).max(0.0);
     // Waxy/chitinous cuticle tissue allocation.
@@ -317,8 +321,8 @@ pub fn mutate(g: &mut Genome, seed: u64, tick: u64, child: u64, rate: f64) -> bo
     let r2 = draw(seed, tick, child, 3);
     let kind = (r2 & 0xFF) as u8;
     match kind {
-        0..=149 => {
-            // Point + coupled cis-regulatory shift.
+        0..=104 => {
+            // Somatic point + coupled cis-regulatory shift.
             let lane = ((r >> 24) as usize) % 8;
             let which = (r as usize) % g.loci.len();
             let q = ((r >> 40) as i16 as i32) / 3;
@@ -327,11 +331,42 @@ pub fn mutate(g: &mut Genome, seed: u64, tick: u64, child: u64, rate: f64) -> bo
             let second = (lane + 1 + (((r >> 12) as usize) % 7)) % 8;
             w[second] = w[second].saturating_add((q / 4) as i16);
         }
+        105..=149 => {
+            // Independent neural cis-regulatory shift on duplicated NEAT loci (or somatic fallback
+            // if only basal loci exist): decouples neural policy/reflex signs from DevGRN pleiotropy
+            // with exact 1/8 effective-weight sign-flip involution and 7/8 symmetric 50/50 signed delta.
+            if g.loci.len() > 2 {
+                let which = 2 + (((r & 0xFF) as usize) % (g.loci.len() - 2));
+                let slot = ((r >> 16) as usize) & 1;
+                let lane = ((r >> 24) as usize) % 8;
+                let l = &mut g.loci[which];
+                if ((r >> 8) & 7) == 0 {
+                    l.neural_flip_mask ^= 1u16 << (slot * 8 + lane);
+                    l.neural_cis[slot][lane] =
+                        (-i32::from(l.neural_cis[slot][lane])).clamp(-32_767, 32_767) as i16;
+                } else {
+                    let mag = ((((r >> 40) & 0x3FFF) as i32) + 1) / 2;
+                    let sign = if ((r >> 54) & 1) == 0 { 1 } else { -1 };
+                    l.neural_cis[slot][lane] = (i32::from(l.neural_cis[slot][lane])
+                        + sign * mag)
+                        .clamp(-32_767, 32_767) as i16;
+                }
+            } else {
+                let lane = ((r >> 24) as usize) % 8;
+                let which = (r as usize) % g.loci.len();
+                let q = ((r >> 40) as i16 as i32) / 3;
+                let w = &mut g.loci[which].weights;
+                w[lane] = w[lane].saturating_add(q as i16);
+                let second = (lane + 1 + (((r >> 12) as usize) % 7)) % 8;
+                w[second] = w[second].saturating_add((q / 4) as i16);
+            }
+        }
         150..=184 => {
             // NEAT locus duplication & regulatory divergence with deterministic 30-bit historical
             // innovation IDs (`>= 16`, uniform `inn & 3` so chirality/limb_drop distribution holds).
             if g.loci.len() < 16 {
                 let src = (r as usize) % g.loci.len();
+                let is_basal = g.loci[src].innovation < 2;
                 let mut dup = g.loci[src].clone();
                 let mut next_inn =
                     ((draw(seed, tick, child, 4) as u32) & 0x3FFF_FFFC) | (((r >> 6) as u32) & 3);
@@ -344,10 +379,29 @@ pub fn mutate(g: &mut Genome, seed: u64, tick: u64, child: u64, rate: f64) -> bo
                 dup.innovation = next_inn;
                 let lane1 = ((r >> 16) as usize) % 8;
                 let lane2 = ((r >> 24) as usize) % 8;
-                let q1 = ((r >> 32) as i16 as i32) / 2;
-                let q2 = ((r >> 48) as i16 as i32) / 3;
-                dup.weights[lane1] = dup.weights[lane1].saturating_add(q1 as i16);
-                dup.weights[lane2] = dup.weights[lane2].saturating_add(q2 as i16);
+                if is_basal {
+                    // Never copy basal trophic/structural bias weights into random TF regulatory slots:
+                    // initialize neutral `[0; 8]` with small symmetric somatic & `neural_cis` seeds.
+                    dup.weights = [0; 8];
+                    dup.neural_cis = [[0; 8]; 2];
+                    dup.neural_flip_mask = 0;
+                    let rb = draw(seed, tick, child, 5);
+                    let m1 = (((rb & 0x0FFF) as i16) + 256).clamp(1, 16_383);
+                    let m2 = ((((rb >> 16) & 0x07FF) as i16) + 128).clamp(1, 16_383);
+                    let d1 = if ((rb >> 12) & 1) == 0 { m1 } else { -m1 };
+                    let d2 = if ((rb >> 28) & 1) == 0 { m2 } else { -m2 };
+                    dup.weights[lane1] = dup.weights[lane1].saturating_add(d1);
+                    dup.weights[lane2] = dup.weights[lane2].saturating_add(d2);
+                    let slot = ((rb >> 29) as usize) & 1;
+                    let n_lane = ((rb >> 32) as usize) % 8;
+                    let qn = ((((rb >> 40) & 0x0FFF) as i16) + 256).clamp(1, 16_383);
+                    dup.neural_cis[slot][n_lane] = if ((rb >> 56) & 1) == 0 { qn } else { -qn };
+                } else {
+                    let q1 = ((r >> 32) as i16 as i32) / 2;
+                    let q2 = ((r >> 48) as i16 as i32) / 3;
+                    dup.weights[lane1] = dup.weights[lane1].saturating_add(q1 as i16);
+                    dup.weights[lane2] = dup.weights[lane2].saturating_add(q2 as i16);
+                }
                 g.loci.push(dup);
             } else {
                 let which = (r as usize) % g.loci.len();
@@ -381,8 +435,8 @@ pub fn mutate(g: &mut Genome, seed: u64, tick: u64, child: u64, rate: f64) -> bo
             }
         }
         228..=243 => {
-            // Gaussian pigment absorption peak shift in [380, 950] nm.
-            let delta = ((r2 >> 16) as i32 % 71) - 35;
+            // Centered bounded pigment absorption peak shift in [380, 950] nm (+/- 35 nm).
+            let delta = (((r2 >> 16) as u32) % 71) as i32 - 35;
             g.pigment_nm = (i32::from(g.pigment_nm) + delta).clamp(380, 950) as u16;
         }
         _ => {
@@ -432,7 +486,11 @@ fn normalize3(x: [f64; 3]) -> [f64; 3] {
 }
 
 fn run_grn_diffusion(graph: &mut Graph, p: &GrnParams, steps: usize) {
-    let n = graph.nodes.len();
+    run_grn_diffusion_active(graph, p, steps, graph.nodes.len());
+}
+
+fn run_grn_diffusion_active(graph: &mut Graph, p: &GrnParams, steps: usize, active_nodes: usize) {
+    let n = active_nodes.min(graph.nodes.len());
     if n == 0 {
         return;
     }
@@ -717,7 +775,7 @@ pub fn develop(g: &Genome, light: f64, stress: f64) -> Graph {
     while i < graph.nodes.len() {
         let p = graph.nodes[i];
         let v_depol = ((p.voltage + 0.7) / 1.7).clamp(0.0, 1.0);
-        let depth_decay = 0.28 * (1.0 - 0.55 * libm::tanh(params.bias[9]).max(0.0));
+        let depth_decay = 0.28 * (1.0 - 0.55 * libm::tanh(params.bias[9]).abs());
         let local_drive = expr.developmental_drive
             + 0.25 * p.tf[6]
             + 0.05 * p.light_bar
@@ -839,16 +897,16 @@ pub fn develop(g: &Genome, light: f64, stress: f64) -> Graph {
 impl Graph {
     /// Levin bioelectric wound operator: sever `child_node_idx` and its entire distal subtree
     /// iteratively (zero recursion), depolarizing the parent stump `V_mem -> +1.0`.
-    /// Returns the number of nodes removed.
-    pub fn sever_edge(&mut self, child_node_idx: usize) -> usize {
-        if child_node_idx == 0 || child_node_idx >= self.nodes.len() {
-            return 0;
+    /// Returns `(removed_count, remap)` mapping old node indices onto surviving indices.
+    pub fn sever_edge_with_map(&mut self, child_node_idx: usize) -> (usize, Vec<Option<u8>>) {
+        let n = self.nodes.len();
+        if child_node_idx == 0 || child_node_idx >= n {
+            return (0, (0..n).map(|i| Some(i as u8)).collect());
         }
         let stump_old = match self.nodes[child_node_idx].parent {
             Some(p) => usize::from(p),
-            None => return 0,
+            None => return (0, (0..n).map(|i| Some(i as u8)).collect()),
         };
-        let n = self.nodes.len();
         let mut remove = vec![false; n];
         let mut stack = vec![child_node_idx];
         while let Some(curr) = stack.pop() {
@@ -905,7 +963,12 @@ impl Graph {
         if removed_count > 0 {
             self.revision = self.revision.wrapping_add(1);
         }
-        removed_count
+        (removed_count, remap)
+    }
+
+    /// Levin bioelectric wound operator returning removed node count.
+    pub fn sever_edge(&mut self, child_node_idx: usize) -> usize {
+        self.sever_edge_with_map(child_node_idx).0
     }
 
     /// Bioelectric wound regeneration step: depolarized stumps (`V_mem > -0.2`) reactivate
@@ -923,20 +986,57 @@ impl Graph {
         node_mass: i64,
         atp_cost_per_node: i64,
         ledger: &mut protocol::chemistry::Ledger,
+        local_detritus: &mut i64,
+    ) -> Result<usize, &'static str> {
+        let mut built_nodes = self.nodes.len();
+        self.regenerate_step_active(
+            genome,
+            light,
+            stress,
+            biomass,
+            atp_uj,
+            spent_uj,
+            node_mass,
+            atp_cost_per_node,
+            ledger,
+            local_detritus,
+            &mut built_nodes,
+        )
+    }
+
+    /// Active-node-aware bioelectric wound regeneration step: operates strictly on built stumps
+    /// in `0..*built_nodes`, inserts each funded regrown node at the end of the built prefix (`b`),
+    /// and advances `*built_nodes` solely by nodes whose construction was funded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn regenerate_step_active(
+        &mut self,
+        genome: &Genome,
+        light: f64,
+        stress: f64,
+        biomass: &mut i64,
+        atp_uj: &mut i64,
+        spent_uj: &mut i128,
+        node_mass: i64,
+        atp_cost_per_node: i64,
+        ledger: &mut protocol::chemistry::Ledger,
+        local_detritus: &mut i64,
+        built_nodes: &mut usize,
     ) -> Result<usize, &'static str> {
         let target = develop(genome, light, stress);
         let params = GrnParams::from_genome(genome);
+        let mut b = (*built_nodes).min(self.nodes.len());
+        let initial_b = b;
         let mut regrown = 0usize;
 
-        for stump_idx in 0..self.nodes.len() {
+        for stump_idx in 0..initial_b {
+            if b >= MAX_NODES {
+                break;
+            }
             if !self.nodes[stump_idx].severed_stump && self.nodes[stump_idx].voltage <= -0.2 {
                 continue;
             }
-            if self.nodes.len() >= MAX_NODES || self.edges.len() >= MAX_EDGES {
-                break;
-            }
-            // Count current direct children of stump.
-            let cur_children: Vec<usize> = (0..self.nodes.len())
+            // Count current built direct children of stump.
+            let cur_children: Vec<usize> = (0..b)
                 .filter(|&k| self.nodes[k].parent == Some(stump_idx as u8))
                 .collect();
             // Match stump position to corresponding node in DevGRN target morphology.
@@ -948,7 +1048,7 @@ impl Graph {
             }) else {
                 continue;
             };
-            // Find any target child of `tgt_stump` not yet present in `self`.
+            // Find any target child of `tgt_stump` not yet present in `0..b`.
             let mut missing_target = None;
             for (tc_idx, tc) in target.nodes.iter().enumerate() {
                 if tc.parent != Some(tgt_stump as u8) {
@@ -967,14 +1067,35 @@ impl Graph {
             }
 
             if let Some((tc_idx, mut new_node)) = missing_target {
+                let existing_u = (b..self.nodes.len()).find(|&u| {
+                    if self.nodes[u].parent != Some(stump_idx as u8) {
+                        return false;
+                    }
+                    let d2: f64 = (0..3)
+                        .map(|d| {
+                            (self.nodes[u].rest[d] - new_node.rest[d])
+                                * (self.nodes[u].rest[d] - new_node.rest[d])
+                        })
+                        .sum();
+                    d2 < (0.75 * new_node.radius_m) * (0.75 * new_node.radius_m)
+                });
+                if existing_u.is_none()
+                    && (self.nodes.len() >= MAX_NODES || self.edges.len() >= MAX_EDGES)
+                {
+                    continue;
+                }
                 if *atp_uj < atp_cost_per_node {
                     continue;
                 }
-                // Pay exact organic mass: use surplus living reserve first, or draw from Detritus into Living.
-                let needed_living = (self.nodes.len() as i64 + 1) * node_mass;
+                // Pay exact organic mass strictly per newly built node.
+                let needed_living = (b as i64 + 1) * node_mass;
                 if *biomass < needed_living {
                     let deficit = needed_living - *biomass;
-                    if ledger.amount(protocol::chemistry::Pool::Detritus, protocol::chemistry::Species::Organic) < deficit {
+                    let avail = (*local_detritus).min(ledger.amount(
+                        protocol::chemistry::Pool::Detritus,
+                        protocol::chemistry::Species::Organic,
+                    ));
+                    if avail < deficit {
                         continue;
                     }
                     ledger.transfer(
@@ -983,6 +1104,7 @@ impl Graph {
                         protocol::chemistry::Species::Organic,
                         deficit,
                     )?;
+                    *local_detritus -= deficit;
                     *biomass += deficit;
                 }
                 *atp_uj -= atp_cost_per_node;
@@ -990,12 +1112,74 @@ impl Graph {
 
                 // Does this regrown node itself have distal children in the target morphology?
                 let has_distal = target.nodes.iter().any(|n| n.parent == Some(tc_idx as u8));
-                new_node.parent = Some(stump_idx as u8);
-                new_node.voltage = if has_distal { 0.85 } else { -0.7 };
-                new_node.severed_stump = has_distal;
-                let cid = self.nodes.len() as u8;
-                self.nodes.push(new_node);
-                self.edges.push([stump_idx as u8, cid]);
+                if let Some(u) = existing_u {
+                    let b_u8 = b as u8;
+                    let u_u8 = u as u8;
+                    let remap = |idx: u8| -> u8 {
+                        if idx == u_u8 {
+                            b_u8
+                        } else if idx >= b_u8 && idx < u_u8 {
+                            idx + 1
+                        } else {
+                            idx
+                        }
+                    };
+                    for node in &mut self.nodes {
+                        if let Some(ref mut p) = node.parent {
+                            *p = remap(*p);
+                        }
+                    }
+                    for edge in &mut self.edges {
+                        edge[0] = remap(edge[0]);
+                        edge[1] = remap(edge[1]);
+                    }
+                    for web in &mut self.webs {
+                        for v in web {
+                            *v = remap(*v);
+                        }
+                    }
+                    self.nodes[b..=u].rotate_right(1);
+                    self.nodes[b].voltage = if has_distal { 0.85 } else { -0.7 };
+                    self.nodes[b].severed_stump = has_distal;
+                    let s_u8 = stump_idx as u8;
+                    if self.edges.len() < MAX_EDGES
+                        && !self.edges.iter().any(|&e| {
+                            (e[0] == s_u8 && e[1] == b_u8) || (e[0] == b_u8 && e[1] == s_u8)
+                        })
+                    {
+                        self.edges.push([s_u8, b_u8]);
+                    }
+                } else {
+                    new_node.parent = Some(stump_idx as u8);
+                    new_node.voltage = if has_distal { 0.85 } else { -0.7 };
+                    new_node.severed_stump = has_distal;
+                    // Keep built nodes as contiguous prefix `0..b` by inserting at `b` and shifting `>= b`.
+                    for node in &mut self.nodes {
+                        if let Some(ref mut p) = node.parent {
+                            if usize::from(*p) >= b {
+                                *p += 1;
+                            }
+                        }
+                    }
+                    for edge in &mut self.edges {
+                        if usize::from(edge[0]) >= b {
+                            edge[0] += 1;
+                        }
+                        if usize::from(edge[1]) >= b {
+                            edge[1] += 1;
+                        }
+                    }
+                    for web in &mut self.webs {
+                        for v in web {
+                            if usize::from(*v) >= b {
+                                *v += 1;
+                            }
+                        }
+                    }
+                    self.nodes.insert(b, new_node);
+                    self.edges.push([stump_idx as u8, b as u8]);
+                }
+                b += 1;
                 regrown += 1;
             } else {
                 // Stump restored all local children: repolarize `V_mem -> -0.7`.
@@ -1003,8 +1187,9 @@ impl Graph {
                 self.nodes[stump_idx].severed_stump = false;
             }
         }
+        *built_nodes = b;
         if regrown > 0 {
-            run_grn_diffusion(self, &params, 2);
+            run_grn_diffusion_active(self, &params, 2, b);
             self.revision = self.revision.wrapping_add(1);
         }
         Ok(regrown)
@@ -1013,67 +1198,79 @@ impl Graph {
 
 // ---------- Quantitative Morphological Descriptors (Zero Taxon Labels) ----------
 
-/// Rotational symmetry score in `[0.0, 1.0]` for cyclic order `order >= 2` around z-axis.
-pub fn rotational_symmetry(g: &Graph, order: usize) -> f64 {
-    if g.nodes.len() <= 1 || order < 2 {
+/// Rotational symmetry score in `[0.0, 1.0]` for cyclic order `order >= 2` around z-axis
+/// computed strictly over the built (`active_nodes`) somatic graph.
+pub fn rotational_symmetry_active(g: &Graph, active_nodes: usize, order: usize) -> f64 {
+    let n = active_nodes.min(g.nodes.len());
+    if n <= 1 || order < 2 {
         return 0.0;
     }
-    let root = g.nodes[0].rest;
-    let r_max = g
-        .nodes
+    let slice = &g.nodes[..n];
+    let root = slice[0].rest;
+    let r_max = slice
         .iter()
-        .map(|n| norm3([n.rest[0] - root[0], n.rest[1] - root[1], n.rest[2] - root[2]]))
+        .map(|node| norm3([node.rest[0] - root[0], node.rest[1] - root[1], node.rest[2] - root[2]]))
         .fold(0.0, f64::max)
         .max(1e-9);
     let ang = std::f64::consts::TAU / order as f64;
     let (ca, sa) = (libm::cos(ang), libm::sin(ang));
     let mut sum_err = 0.0;
-    for n in &g.nodes {
-        let dx = n.rest[0] - root[0];
-        let dy = n.rest[1] - root[1];
-        let dz = n.rest[2] - root[2];
+    for node in slice {
+        let dx = node.rest[0] - root[0];
+        let dy = node.rest[1] - root[1];
+        let dz = node.rest[2] - root[2];
         let rot = [root[0] + dx * ca - dy * sa, root[1] + dx * sa + dy * ca, root[2] + dz];
-        let min_d = g
-            .nodes
+        let min_d = slice
             .iter()
             .map(|m| norm3([m.rest[0] - rot[0], m.rest[1] - rot[1], m.rest[2] - rot[2]]))
             .fold(f64::INFINITY, f64::min);
         sum_err += min_d;
     }
-    (1.0 - (sum_err / g.nodes.len() as f64) / r_max).clamp(0.0, 1.0)
+    (1.0 - (sum_err / n as f64) / r_max).clamp(0.0, 1.0)
 }
 
-/// Mirror symmetry score in `[0.0, 1.0]` across the best sagittal plane (`y -> -y` or `x -> -x`).
-pub fn mirror_symmetry(g: &Graph) -> f64 {
-    if g.nodes.len() <= 1 {
+/// Rotational symmetry score in `[0.0, 1.0]` for cyclic order `order >= 2` around z-axis.
+pub fn rotational_symmetry(g: &Graph, order: usize) -> f64 {
+    rotational_symmetry_active(g, g.nodes.len(), order)
+}
+
+/// Mirror symmetry score in `[0.0, 1.0]` across the best sagittal plane (`y -> -y` or `x -> -x`)
+/// computed strictly over the built (`active_nodes`) somatic graph.
+pub fn mirror_symmetry_active(g: &Graph, active_nodes: usize) -> f64 {
+    let n = active_nodes.min(g.nodes.len());
+    if n <= 1 {
         return 0.0;
     }
-    let root = g.nodes[0].rest;
-    let r_max = g
-        .nodes
+    let slice = &g.nodes[..n];
+    let root = slice[0].rest;
+    let r_max = slice
         .iter()
-        .map(|n| norm3([n.rest[0] - root[0], n.rest[1] - root[1], n.rest[2] - root[2]]))
+        .map(|node| norm3([node.rest[0] - root[0], node.rest[1] - root[1], node.rest[2] - root[2]]))
         .fold(0.0, f64::max)
         .max(1e-9);
     let mut best = 0.0f64;
     for axis in [1usize, 0usize] {
         let mut sum_err = 0.0;
-        for n in &g.nodes {
-            let mut refl = n.rest;
-            refl[axis] = 2.0 * root[axis] - n.rest[axis];
-            let min_d = g
-                .nodes
+        for node in slice {
+            let mut refl = node.rest;
+            refl[axis] = 2.0 * root[axis] - node.rest[axis];
+            let min_d = slice
                 .iter()
                 .map(|m| norm3([m.rest[0] - refl[0], m.rest[1] - refl[1], m.rest[2] - refl[2]]))
                 .fold(f64::INFINITY, f64::min);
             sum_err += min_d;
         }
-        let score = (1.0 - (sum_err / g.nodes.len() as f64) / r_max).clamp(0.0, 1.0);
+        let score = (1.0 - (sum_err / n as f64) / r_max).clamp(0.0, 1.0);
         if score > best {
             best = score;
         }
     }
     best
+}
+
+/// Mirror symmetry score in `[0.0, 1.0]` across the best sagittal plane (`y -> -y` or `x -> -x`).
+pub fn mirror_symmetry(g: &Graph) -> f64 {
+    mirror_symmetry_active(g, g.nodes.len())
 }
 
 /// Iterative Horton-Strahler branching order (zero recursion).
@@ -1179,11 +1376,32 @@ pub fn colonial_module_count(g: &Graph) -> usize {
     counts.iter().filter(|&&c| c >= 2).count()
 }
 
-/// Mass-weighted mineral/chitin fraction across the somatic graph.
-pub fn outer_mineral_mass_fraction(g: &Graph) -> f64 {
+/// Volume-weighted fraction of `tissue_idx` across the built (`active_nodes`) somatic graph.
+pub fn built_tissue_volume_fraction(g: &Graph, active_nodes: usize, tissue_idx: usize) -> f64 {
+    if tissue_idx >= TISSUE_COUNT {
+        return 0.0;
+    }
+    let n = active_nodes.min(g.nodes.len());
+    let mut tissue_vol = 0.0;
+    let mut total_vol = 0.0;
+    for node in &g.nodes[..n] {
+        let r = node.radius_m.max(1e-4);
+        let vol = r * r * r;
+        tissue_vol += vol * node.tissue[tissue_idx].clamp(0.0, 1.0);
+        total_vol += vol;
+    }
+    if total_vol > 0.0 {
+        (tissue_vol / total_vol).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Mass-weighted mineral/chitin fraction across the built (`active_nodes`) somatic graph.
+pub fn outer_mineral_mass_fraction_active(g: &Graph, active_nodes: usize) -> f64 {
     let mut mineral_mass = 0.0;
     let mut total_mass = 0.0;
-    for n in &g.nodes {
+    for n in g.nodes.iter().take(active_nodes.min(g.nodes.len())) {
         let vol = (4.0 / 3.0) * std::f64::consts::PI * n.radius_m * n.radius_m * n.radius_m;
         let m_min = vol * 2700.0 * n.mineral;
         let m_soft = vol * 1000.0 * (1.0 - n.mineral);
@@ -1191,6 +1409,11 @@ pub fn outer_mineral_mass_fraction(g: &Graph) -> f64 {
         total_mass += m_min + m_soft;
     }
     if total_mass > 0.0 { mineral_mass / total_mass } else { 0.0 }
+}
+
+/// Mass-weighted mineral/chitin fraction across the somatic graph.
+pub fn outer_mineral_mass_fraction(g: &Graph) -> f64 {
+    outer_mineral_mass_fraction_active(g, g.nodes.len())
 }
 
 /// Returns `(limb_count, min_joints_per_limb, in_static_stance)` for ground-contacting limbs.
@@ -1357,20 +1580,22 @@ fn sym3_eigenvalues(a: [[f64; 3]; 3]) -> [f64; 3] {
 /// - `outer_mineral_fraction` = mass-weighted mineral/chitin fraction.
 ///
 /// One-node zygotes return `[1, 0, 0, 0, 0, mineral]`.
-pub fn graph_geometry_descriptors(graph: &Graph) -> [f64; 6] {
-    let n = graph.nodes.len();
-    let mineral = outer_mineral_mass_fraction(graph);
+/// Pure 3D geometric body descriptors computed strictly over built (`active_nodes`) nodes.
+pub fn graph_geometry_descriptors_active(graph: &Graph, active_nodes: usize) -> [f64; 6] {
+    let n = active_nodes.min(graph.nodes.len());
+    let mineral = outer_mineral_mass_fraction_active(graph, n);
     if n <= 1 {
         return [n as f64, 0.0, 0.0, 0.0, 0.0, mineral];
     }
-    let mirror = mirror_symmetry(graph);
+    let slice = &graph.nodes[..n];
+    let mirror = mirror_symmetry_active(graph, n);
     let mut rot = 0.0f64;
     for order in [3usize, 4, 5, 6, 8] {
-        rot = rot.max(rotational_symmetry(graph, order));
+        rot = rot.max(rotational_symmetry_active(graph, n, order));
     }
 
     let mut children = vec![0usize; n];
-    for node in &graph.nodes {
+    for node in slice {
         if let Some(p) = node.parent {
             let pi = usize::from(p);
             if pi < n {
@@ -1383,7 +1608,7 @@ pub fn graph_geometry_descriptors(graph: &Graph) -> [f64; 6] {
 
     let mut w_sum = 0.0;
     let mut mean = [0.0f64; 3];
-    for node in &graph.nodes {
+    for node in slice {
         let w = (node.radius_m * node.radius_m * node.radius_m).max(1e-18);
         w_sum += w;
         for d in 0..3 {
@@ -1394,7 +1619,7 @@ pub fn graph_geometry_descriptors(graph: &Graph) -> [f64; 6] {
         *m /= w_sum;
     }
     let mut cov = [[0.0f64; 3]; 3];
-    for node in &graph.nodes {
+    for node in slice {
         let w = (node.radius_m * node.radius_m * node.radius_m).max(1e-18) / w_sum;
         let d = [node.rest[0] - mean[0], node.rest[1] - mean[1], node.rest[2] - mean[2]];
         for r in 0..3 {
@@ -1410,6 +1635,11 @@ pub fn graph_geometry_descriptors(graph: &Graph) -> [f64; 6] {
         0.0
     };
     [n as f64, mirror, rot, branch_ratio, aspect_elongation, mineral]
+}
+
+/// Pure 3D geometric body descriptors of a developmental graph for morphospace (HDBSCAN) clustering.
+pub fn graph_geometry_descriptors(graph: &Graph) -> [f64; 6] {
+    graph_geometry_descriptors_active(graph, graph.nodes.len())
 }
 
 /// Eight diagnostic fixture genomes expressed strictly through the universal `develop()` DevGRN.
@@ -1432,8 +1662,11 @@ pub fn eight_form_fixtures() -> [(&'static str, Genome); 8] {
     g_branching.loci[0].weights = [24000, 0, 0, 0, 0, 14000, 22000, -5200];
     g_branching.loci[1].weights = [2000, 10000, 26000, -4000, -8000, 4000, 12000, 24000];
     g_branching.loci.push(GeneLocus {
-        innovation: 2,
+        // Re-encoded from `2`: preserves `inn % 16 == 2`, `inn % 3 == 2`, `leg_p0 = +1`, and `(a0=2, a1=3, +1, +1)`.
+        innovation: 290,
         weights: [0, 0, 18000, 0, 4000, 0, 0, 0],
+        neural_cis: [[0; 8]; 2],
+        neural_flip_mask: 0,
     });
 
     // 4. Colonial (adhesive holdfast stalk whose distal buds re-found >= 4 zooid organizers via the
@@ -1452,8 +1685,11 @@ pub fn eight_form_fixtures() -> [(&'static str, Genome); 8] {
     g_legged.loci[0].weights = [1000, 0, 4000, 20000, 9000, 14000, 16000, -4500];
     g_legged.loci[1].weights = [11500, 0, 3500, -2000, 2000, 28000, 0, 28000];
     g_legged.loci.push(GeneLocus {
-        innovation: 3,
+        // Re-encoded from `3`: preserves `inn % 16 == 3`, `inn % 3 == 0`, `leg_p0 = +1`, and `(a0=3, a1=0, +1, +1)`.
+        innovation: 243,
         weights: [0, 0, 0, 16000, 0, 0, 0, 0],
+        neural_cis: [[0; 8]; 2],
+        neural_flip_mask: 0,
     });
 
     // 7. Hydrostatic (soft constant-volume pressurized body, zero rigid mineralized segments)
@@ -1467,8 +1703,11 @@ pub fn eight_form_fixtures() -> [(&'static str, Genome); 8] {
     g_sessile.loci[0].weights = [18000, 0, 0, 0, 0, 10000, 8000, -5200];
     g_sessile.loci[1].weights = [-2500, 12000, 16000, -4000, -8000, 4000, 26000, 10000];
     g_sessile.loci.push(GeneLocus {
-        innovation: 2,
+        // Re-encoded from `2`: preserves `inn % 16 == 2`, `inn % 3 == 2`, `leg_p0 = +1`, and `(a0=2, a1=3, +1, +1)`.
+        innovation: 290,
         weights: [0, 0, 6100, 0, 0, 0, 0, 0],
+        neural_cis: [[0; 8]; 2],
+        neural_flip_mask: 0,
     });
 
     [
@@ -1491,20 +1730,27 @@ pub fn anguilliform_swimmer_fixture() -> Genome {
     let mut g = basal(false);
     g.loci[0].weights = [0, 0, 2000, 24000, 15000, 8000, 26000, -4500];
     g.loci[1].weights = [28000, -14000, 18000, -4000, -24000, -12000, -12000, -4000];
-    // Regulatory NEAT loci encoding heritable motor drive (`inn = 24 -> act 0, +1`, `inn = 32 -> act 0, +1`)
-    // and positive bilateral phototaxis (`inn = 17 -> act 1, +1`) purely through the universal genome,
-    // without perturbing the midline body plan (`bias[8]` axial elongation / `bias[3]` muscle only).
+    // Regulatory NEAT loci re-encoded under disjoint reflex bit-slicing:
+    // - `8_388_744` (was `24`): `inn % 16 == 8`, `inn % 3 == 0`, `leg_p0 = +1`, `(a0=0, a1=1, +1, -1)`
+    // - `128` (was `32`): `inn % 16 == 0`, `inn % 3 == 2`, `leg_p0 = +1`, `(a0=0, a1=1, +1, +1)`
+    // - `209` (was `17`): `inn % 16 == 1`, `inn % 3 == 2`, `leg_p0 = +1`, `(a0=1, a1=2, +1, +1)`
     g.loci.push(GeneLocus {
-        innovation: 24,
+        innovation: 8_388_744,
         weights: [12000, 0, 0, 0, 0, 0, 0, 0],
+        neural_cis: [[0; 8]; 2],
+        neural_flip_mask: 0,
     });
     g.loci.push(GeneLocus {
-        innovation: 32,
+        innovation: 128,
         weights: [0, 18000, 0, 0, 0, 0, 0, 0],
+        neural_cis: [[0; 8]; 2],
+        neural_flip_mask: 0,
     });
     g.loci.push(GeneLocus {
-        innovation: 17,
+        innovation: 209,
         weights: [0, 0, 24000, 14000, 6000, 0, 0, 0],
+        neural_cis: [[0; 8]; 2],
+        neural_flip_mask: 0,
     });
     g
 }
@@ -1518,6 +1764,8 @@ pub fn ten_seed_genomes() -> Vec<Genome> {
     s9.loci.push(GeneLocus {
         innovation: 4,
         weights: [6000, -4000, 8000, 6000, 4000, -2000, 10000, 6000],
+        neural_cis: [[0; 8]; 2],
+        neural_flip_mask: 0,
     });
     let mut s10 = basal(false);
     s10.loci[0].weights = [8000, 8000, 12000, 12000, 12000, 4000, 15000, 10000];
@@ -1525,6 +1773,8 @@ pub fn ten_seed_genomes() -> Vec<Genome> {
     s10.loci.push(GeneLocus {
         innovation: 5,
         weights: [-8000, 10000, -6000, 12000, -4000, 8000, -12000, 8000],
+        neural_cis: [[0; 8]; 2],
+        neural_flip_mask: 0,
     });
     seeds.push(s9);
     seeds.push(s10);
@@ -1669,6 +1919,8 @@ mod tests {
         let inserted = GeneLocus {
             innovation: 6,
             weights: [4000, 0, 0, 0, 0, 0, 26000, -24000],
+            neural_cis: [[0; 8]; 2],
+            neural_flip_mask: 0,
         };
         let mut a = seeds[0].clone();
         let mut b = seeds[8].clone();
@@ -1729,13 +1981,43 @@ mod tests {
         assert!((graph.nodes[parent_idx].voltage - 1.0).abs() < 1e-12);
         assert!(graph.nodes[parent_idx].severed_stump);
 
+        let mut local_detritus = ledger.amount(Pool::Detritus, Species::Organic);
         let mut total_regrown = 0usize;
         for _ in 0..8 {
             let r = graph
-                .regenerate_step(genome, 0.8, 0.2, &mut biomass, &mut atp, &mut spent, 2, 25_000, &mut ledger)
+                .regenerate_step(
+                    genome,
+                    0.8,
+                    0.2,
+                    &mut biomass,
+                    &mut atp,
+                    &mut spent,
+                    2,
+                    25_000,
+                    &mut ledger,
+                    &mut local_detritus,
+                )
                 .unwrap();
             total_regrown += r;
         }
+        assert_eq!(local_detritus, ledger.amount(Pool::Detritus, Species::Organic));
+        // Empty local cell cannot withdraw distant global Detritus for tissue regrowth.
+        let mut empty_cell_detritus = 0i64;
+        let r_blocked = graph
+            .regenerate_step(
+                genome,
+                0.8,
+                0.2,
+                &mut 0i64,
+                &mut atp,
+                &mut spent,
+                2,
+                25_000,
+                &mut ledger,
+                &mut empty_cell_detritus,
+            )
+            .unwrap();
+        assert_eq!(r_blocked, 0);
         assert_eq!(total_regrown, removed);
         assert_eq!(graph.nodes.len(), orig_nodes);
         assert_eq!(spent, removed as i128 * 25_000);
@@ -1787,5 +2069,298 @@ mod tests {
             dup_count,
             "independent duplications collided on innovation IDs"
         );
+    }
+
+    #[test]
+    fn pigment_mutation_step_is_centered_and_bounded_even_when_bit47_set() {
+        // Search deterministic `(seed, tick, child)` tuples whose mutation kind selects
+        // pigment shift (`228..=243`) and check sign-bit-47 draws, endpoints, and clamps.
+        let mut saw_neg = false;
+        let mut saw_pos = false;
+        let mut saw_bit47 = false;
+        let mut bit47_deltas = Vec::new();
+        for t in 1u64..1500 {
+            let r2 = draw(4242, t, 1, 3);
+            let kind = (r2 & 0xFF) as u8;
+            if (228..=243).contains(&kind) {
+                let hi = (r2 >> 16) as u32;
+                let expected = (hi % 71) as i32 - 35;
+                let mut g = basal(false);
+                g.pigment_nm = 660;
+                assert!(mutate(&mut g, 4242, t, 1, 1.0));
+                let got = i32::from(g.pigment_nm) - 660;
+                assert_eq!(got, expected, "unexpected delta at tick={t} hi={hi:#x}");
+                assert!((-35..=35).contains(&got), "delta out of bounds: {got}");
+                if (hi & 0x8000_0000) != 0 {
+                    saw_bit47 = true;
+                    bit47_deltas.push(got);
+                }
+                if got < 0 {
+                    saw_neg = true;
+                }
+                if got > 0 {
+                    saw_pos = true;
+                }
+                // Check lower & upper clamp boundaries (`380..=950`).
+                if expected < 0 {
+                    let mut g_lo = basal(false);
+                    g_lo.pigment_nm = 382;
+                    assert!(mutate(&mut g_lo, 4242, t, 1, 1.0));
+                    assert!(g_lo.pigment_nm >= 380);
+                } else if expected > 0 {
+                    let mut g_hi = basal(false);
+                    g_hi.pigment_nm = 948;
+                    assert!(mutate(&mut g_hi, 4242, t, 1, 1.0));
+                    assert!(g_hi.pigment_nm <= 950);
+                }
+            }
+        }
+        assert!(saw_neg && saw_pos && saw_bit47 && !bit47_deltas.is_empty());
+        assert!(bit47_deltas.iter().all(|&d| (-35..=35).contains(&d)));
+    }
+
+    #[test]
+    fn neural_cis_sign_flip_is_exact_involution_without_somatic_drift() {
+        // Locate a deterministic `(seed=909, t, child=1)` that enters the 1/8 `neural_cis` sign-flip branch.
+        let mut flip_ticks = Vec::new();
+        for t in 1u64..800 {
+            let rate_ok = (draw(909, t, 1, 1) >> 11) as f64 * (1.0 / 9007199254740992.0) < 1.0;
+            let r = draw(909, t, 1, 2);
+            let r2 = draw(909, t, 1, 3);
+            let kind = (r2 & 0xFF) as u8;
+            if rate_ok && (105..=149).contains(&kind) && ((r >> 8) & 7) == 0 {
+                let slot = ((r >> 16) as usize) & 1;
+                let lane = ((r >> 24) as usize) % 8;
+                flip_ticks.push((t, slot, lane));
+            }
+        }
+        assert!(flip_ticks.len() >= 8);
+        let &(t_flip, slot, lane) = &flip_ticks[0];
+        let som_lane = if slot == 0 { lane } else { (lane + 4) & 7 };
+
+        let mut cis_vals: Vec<i16> = vec![-32_767, -32_000, -21_500, -1, 0, 1, 21_500, 32_000, 32_767];
+        for c in (-32_767i32..=32_767).step_by(997) {
+            cis_vals.push(c as i16);
+        }
+        for som in [i16::MIN, -21_500, -1, 0, 1, 21_500, i16::MAX] {
+            for &cis in &cis_vals {
+                for init_mask in [0u16, 1u16 << (slot * 8 + lane)] {
+                    let mut g = basal(false);
+                    g.loci.push(GeneLocus {
+                        innovation: 294_714_304,
+                        weights: [0; 8],
+                        neural_cis: [[0; 8]; 2],
+                        neural_flip_mask: init_mask,
+                    });
+                    g.loci[2].weights[som_lane] = som;
+                    g.loci[2].neural_cis[slot][lane] = cis;
+                    let w_orig = g.loci[2].effective_neural_weight(slot, lane);
+                    let expr0 = express(&g);
+                    let dev0 = develop(&g, 1.0, 0.0);
+
+                    let mut g1 = g.clone();
+                    assert!(mutate(&mut g1, 909, t_flip, 1, 1.0));
+                    assert_eq!(g1.loci[2].weights, g.loci[2].weights);
+                    assert_eq!(express(&g1), expr0);
+                    assert_eq!(develop(&g1, 1.0, 0.0), dev0);
+                    let w1 = g1.loci[2].effective_neural_weight(slot, lane);
+                    assert_eq!(w1, -w_orig, "F(w) != -w for som={som} cis={cis} mask={init_mask:#x}");
+
+                    let mut g2 = g1.clone();
+                    assert!(mutate(&mut g2, 909, t_flip, 1, 1.0));
+                    assert_eq!(g2.loci[2].weights, g.loci[2].weights);
+                    let w2 = g2.loci[2].effective_neural_weight(slot, lane);
+                    assert_eq!(w2, w_orig, "F(F(w)) != w for som={som} cis={cis} mask={init_mask:#x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn neat_basal_duplication_is_symmetric_and_non_destructive() {
+        let base_photo = express(&basal(false)).photo;
+        let mut dup_count = 0usize;
+        let mut cis_pos = 0usize;
+        let mut cis_neg = 0usize;
+        let mut photo_preserved = 0usize;
+        for t in 1u64..=10_000 {
+            let mut g = basal(false);
+            if mutate(&mut g, 20261126, t, t + 1, 1.0) && g.loci.len() == 3 {
+                dup_count += 1;
+                let dup = &g.loci[2];
+                // Never leaks full basal photo (21500) or chemo (-900/-12000) into regulatory weights.
+                let sum_abs: i32 = dup.weights.iter().map(|&w| i32::from(w).abs()).sum();
+                assert!(sum_abs <= 4351 + 2175 + 10, "excess basal weight leak: {sum_abs}");
+                let expr = express(&g);
+                if (expr.photo - base_photo).abs() < 0.20 {
+                    photo_preserved += 1;
+                }
+                for slot in 0..2 {
+                    for lane in 0..8 {
+                        let cw = dup.effective_neural_weight(slot, lane);
+                        if cw > 0 {
+                            cis_pos += 1;
+                        } else if cw < 0 {
+                            cis_neg += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(dup_count >= 1000, "expected >=1000 basal NEAT duplications, got {dup_count}");
+        assert!(
+            photo_preserved as f64 / dup_count as f64 > 0.90,
+            "basal photo severely disrupted too often: {photo_preserved}/{dup_count}"
+        );
+        let cis_tot = cis_pos + cis_neg;
+        assert!(cis_tot >= 1000);
+        let frac_pos = cis_pos as f64 / cis_tot as f64;
+        assert!(
+            (frac_pos - 0.5).abs() < 0.04,
+            "NEAT duplication neural_cis sign biased: pos={cis_pos} neg={cis_neg} frac={frac_pos}"
+        );
+    }
+
+    #[test]
+    fn wound_regeneration_diffusion_is_bit_invariant_to_unbuilt_neighbors() {
+        let genome = anguilliform_swimmer_fixture();
+        let mut g_base = develop(&genome, 1.0, 0.0);
+        assert!(g_base.nodes.len() >= 5, "need >= 5 planned nodes");
+        // Sever at index 2 so node 1 becomes an active stump, nodes 2.. get removed or remain planned.
+        // Better yet: construct partial build b = 2 (nodes 0, 1 built), stump on node 1 waiting for
+        // planned node 2, while planned node 2 ALSO connects via edge to planned node 3 (>= b_after = 3)
+        // AND add an edge from built node 1 directly to still-unbuilt node 4 so both stump and promoted
+        // child have direct graph edges into unbuilt nodes!
+        g_base.nodes[1].voltage = 0.85;
+        g_base.nodes[1].severed_stump = true;
+        g_base.edges.push([1, 4]);
+        let b_init = 2usize;
+
+        let mut stock = [[0i64; SPECIES]; POOLS];
+        stock[Pool::Living as usize][Species::Organic as usize] = 40;
+        stock[Pool::Detritus as usize][Species::Organic as usize] = 200;
+        let ledger_init = Ledger::from_stock(stock).unwrap();
+
+        let mut g_a = g_base.clone();
+        let mut g_b = g_base.clone();
+        // Wildly perturb every node that will remain unbuilt after promoting planned child 2 (`idx >= 3`).
+        for idx in 3..g_b.nodes.len() {
+            g_b.nodes[idx].tf = [1.0, -1.0, 0.9, -0.8, 0.7, -0.6, 0.5, -0.4, -0.3, 0.25, -0.2, 0.15, 0.85, -0.85, 0.95, -0.95];
+            g_b.nodes[idx].tissue = [0.25; TISSUE_COUNT];
+            g_b.nodes[idx].mineral = 0.99;
+            g_b.nodes[idx].invagination = 0.95;
+            g_b.nodes[idx].voltage = 1.0;
+            g_b.nodes[idx].light_bar = 1.0;
+            g_b.nodes[idx].stress_bar = 1.0;
+        }
+        // Confirm at least one perturbed unbuilt node has an edge into 0..3.
+        assert!(g_b.edges.iter().any(|&[u, v]| {
+            let (ui, vi) = (usize::from(u), usize::from(v));
+            (ui < 3 && vi >= 3) || (vi < 3 && ui >= 3)
+        }));
+
+        let (mut b_a, mut b_b) = (b_init, b_init);
+        let (mut bio_a, mut bio_b) = (40i64, 40i64);
+        let (mut atp_a, mut atp_b) = (200_000i64, 200_000i64);
+        let (mut spent_a, mut spent_b) = (0i128, 0i128);
+        let (mut led_a, mut led_b) = (ledger_init.clone(), ledger_init);
+        let (mut det_a, mut det_b) = (200i64, 200i64);
+
+        let reg_a = g_a
+            .regenerate_step_active(
+                &genome,
+                1.0,
+                0.0,
+                &mut bio_a,
+                &mut atp_a,
+                &mut spent_a,
+                2,
+                25_000,
+                &mut led_a,
+                &mut det_a,
+                &mut b_a,
+            )
+            .unwrap();
+        let reg_b = g_b
+            .regenerate_step_active(
+                &genome,
+                1.0,
+                0.0,
+                &mut bio_b,
+                &mut atp_b,
+                &mut spent_b,
+                2,
+                25_000,
+                &mut led_b,
+                &mut det_b,
+                &mut b_b,
+            )
+            .unwrap();
+
+        assert_eq!(reg_a, 1);
+        assert_eq!(reg_b, 1);
+        assert_eq!(b_a, 3);
+        assert_eq!(b_b, 3);
+        for i in 0..3 {
+            let na = &g_a.nodes[i];
+            let nb = &g_b.nodes[i];
+            for k in 0..K_TF {
+                assert_eq!(na.tf[k].to_bits(), nb.tf[k].to_bits(), "tf mismatch node {i}[{k}]");
+            }
+            for k in 0..TISSUE_COUNT {
+                assert_eq!(na.tissue[k].to_bits(), nb.tissue[k].to_bits(), "tissue mismatch node {i}[{k}]");
+            }
+            assert_eq!(na.mineral.to_bits(), nb.mineral.to_bits());
+            assert_eq!(na.invagination.to_bits(), nb.invagination.to_bits());
+            assert_eq!(na.voltage.to_bits(), nb.voltage.to_bits());
+            assert_eq!(na.radius_m.to_bits(), nb.radius_m.to_bits());
+            for d in 0..3 {
+                assert_eq!(na.rest[d].to_bits(), nb.rest[d].to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn run_grn_diffusion_active_isolates_unbuilt_neighbors_in_both_stack_and_vec_paths() {
+        let genome = anguilliform_swimmer_fixture();
+        let params = GrnParams::from_genome(&genome);
+        let base = develop(&genome, 1.0, 0.0);
+        assert!(base.nodes.len() >= 4);
+
+        let check_isolated = |mut g1: Graph, active: usize| {
+            g1.edges.push([0, 3]);
+            g1.edges.push([1, 3]);
+            g1.edges.push([2, 3]);
+            let mut g2 = g1.clone();
+            for idx in active..g2.nodes.len() {
+                g2.nodes[idx].tf = [1.0, -1.0, 0.85, -0.75, 0.65, -0.55, 0.45, -0.35, 0.3, -0.25, 0.2, -0.15, 0.9, -0.9, 0.8, -0.8];
+                g2.nodes[idx].mineral = 0.99;
+                g2.nodes[idx].light_bar = 1.0;
+                g2.nodes[idx].stress_bar = 1.0;
+                g2.nodes[idx].voltage = 1.0;
+            }
+            run_grn_diffusion_active(&mut g1, &params, 3, active);
+            run_grn_diffusion_active(&mut g2, &params, 3, active);
+            for i in 0..active {
+                for k in 0..K_TF {
+                    assert_eq!(g1.nodes[i].tf[k].to_bits(), g2.nodes[i].tf[k].to_bits());
+                }
+                for k in 0..TISSUE_COUNT {
+                    assert_eq!(g1.nodes[i].tissue[k].to_bits(), g2.nodes[i].tissue[k].to_bits());
+                }
+                assert_eq!(g1.nodes[i].mineral.to_bits(), g2.nodes[i].mineral.to_bits());
+                assert_eq!(g1.nodes[i].invagination.to_bits(), g2.nodes[i].invagination.to_bits());
+            }
+        };
+
+        // 1. Stack path (`active <= MAX_NODES`).
+        check_isolated(base.clone(), 3);
+
+        // 2. Fallback `Vec<Vec<usize>>` path (`overflow == true` via degree >= MAX_NODES on built node 0).
+        let mut g_overflow = base;
+        for _ in 0..(MAX_NODES + 2) {
+            g_overflow.edges.push([0, 1]);
+        }
+        check_isolated(g_overflow, 3);
     }
 }

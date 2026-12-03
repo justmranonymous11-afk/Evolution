@@ -249,6 +249,8 @@ pub fn run_saturation_bench() -> Result<Value> {
 
     // Reference 8-core saturated throughput: `1000 * 8 / sum_core_ms`.
     let saturated_ref_tps = (1000.0 * ref_cores) / sum_core_ms.max(1e-6);
+    let wall_core_ms_per_tick = wall_1core_s * 1000.0 / (sample_ticks.max(1) as f64);
+    let unaccounted_wall_core_ms_per_tick = wall_core_ms_per_tick - sum_core_ms;
     let host_par_tps = sample_ticks as f64 / wall_sat_s.max(1e-6);
     let phase_pass = phases.iter().all(|p| p["passed"].as_bool().unwrap_or(false));
     let total_pass = sum_core_ms <= total_budget_core_ms;
@@ -260,6 +262,8 @@ pub fn run_saturation_bench() -> Result<Value> {
         "sessile_flora": actual_sessile,
         "sample_ticks": sample_ticks,
         "wall_seconds_1core": wall_1core_s,
+        "wall_core_ms_per_tick": wall_core_ms_per_tick,
+        "unaccounted_wall_core_ms_per_tick": unaccounted_wall_core_ms_per_tick,
         "wall_seconds_8threads": wall_8thread_s,
         "measured_8thread_saturated_tps": measured_8thread_tps,
         "wall_seconds_parallel": wall_sat_s,
@@ -271,6 +275,7 @@ pub fn run_saturation_bench() -> Result<Value> {
         "max_phase_overrun_factor": max_overrun,
         "overrun_factor_max": overrun_max,
         "saturated_ref_8core_tps": saturated_ref_tps,
+        "throughput_semantics": "saturated_ref_8core_tps = 8000 / sum_core_ms (projected 8-core bound from 1-thread phase timings); measured_8thread_saturated_tps = actual 8-thread saturation loop",
         "live_evolved_ticks_per_second": live_tps,
         "ticks_per_second_min": tps_min,
         "phases": phases,

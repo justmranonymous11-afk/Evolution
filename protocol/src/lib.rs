@@ -230,7 +230,7 @@ pub struct LocalSensoryInput {
     pub electro: [f64; 3],
     /// Local geomagnetic dipole vector in body coordinates.
     pub magnetic: [f64; 3],
-    /// Local chemical concentrations/gradients: [O2, NP, H2S/vent, detritus/injury].
+    /// Local chemical intensities & lateral gradient: [H2S/NP, NP/detritus, right-minus-left detritus contrast, injury/hypoxia].
     pub chemicals: [f64; 4],
     /// Proprioceptive joint/body strain.
     pub strain: f64,
@@ -248,6 +248,29 @@ pub struct LocalSensoryInput {
 pub struct GeneLocus {
     pub innovation: u32,
     pub weights: [i16; 8],
+    #[serde(default)]
+    pub neural_cis: [[i16; 8]; 2],
+    #[serde(default)]
+    pub neural_flip_mask: u16,
+}
+
+impl GeneLocus {
+    #[inline]
+    pub fn som_for_slot(&self, slot: usize, lane: usize) -> i16 {
+        if slot == 0 {
+            self.weights[lane]
+        } else {
+            self.weights[(lane + 4) & 7]
+        }
+    }
+
+    #[inline]
+    pub fn effective_neural_weight(&self, slot: usize, lane: usize) -> i32 {
+        let som = self.som_for_slot(slot, lane);
+        let flip = ((self.neural_flip_mask >> (slot * 8 + lane)) & 1) != 0;
+        let base = if flip { -i32::from(som) } else { i32::from(som) };
+        base + i32::from(self.neural_cis[slot][lane])
+    }
 }
 
 pub const DEFAULT_SURFACE_TAGS: [u64; 3] = [
@@ -344,7 +367,17 @@ impl Genome {
                         diff += (i32::from(la.weights[d]) - i32::from(lb.weights[d])).abs() as f64
                             / 16384.0;
                     }
-                    weight_sum += diff / 8.0;
+                    let mut cis_diff = 0.0f64;
+                    for slot in 0..2 {
+                        for d in 0..8 {
+                            let ca = la.effective_neural_weight(slot, d)
+                                - i32::from(la.som_for_slot(slot, d));
+                            let cb = lb.effective_neural_weight(slot, d)
+                                - i32::from(lb.som_for_slot(slot, d));
+                            cis_diff += (ca - cb).abs() as f64 / 16384.0;
+                        }
+                    }
+                    weight_sum += diff / 8.0 + 0.5 * cis_diff / 16.0;
                     i += 1;
                     j += 1;
                 } else if la.innovation < lb.innovation {
@@ -372,7 +405,17 @@ impl Genome {
                         .zip(&b[j].weights)
                         .map(|(&x, &y)| (i32::from(x) - i32::from(y)).abs() as f64 / 16384.0)
                         .sum();
-                    weight_sum += diff / 8.0;
+                    let mut cis_diff = 0.0f64;
+                    for slot in 0..2 {
+                        for d in 0..8 {
+                            let ca = a[i].effective_neural_weight(slot, d)
+                                - i32::from(a[i].som_for_slot(slot, d));
+                            let cb = b[j].effective_neural_weight(slot, d)
+                                - i32::from(b[j].som_for_slot(slot, d));
+                            cis_diff += (ca - cb).abs() as f64 / 16384.0;
+                        }
+                    }
+                    weight_sum += diff / 8.0 + 0.5 * cis_diff / 16.0;
                     i += 1;
                     j += 1;
                 } else if a[i].innovation < b[j].innovation {
@@ -652,6 +695,8 @@ mod tests {
             loci: vec![GeneLocus {
                 innovation: 0,
                 weights: [16000, 0, 0, 0, 0, 0, 0, 0],
+                neural_cis: [[0; 8]; 2],
+                neural_flip_mask: 0,
             }],
             ..Genome::default()
         };
@@ -660,6 +705,8 @@ mod tests {
         b.loci.push(GeneLocus {
             innovation: 5,
             weights: [0, 12000, 0, 0, 0, 0, 0, 0],
+            neural_cis: [[0; 8]; 2],
+            neural_flip_mask: 0,
         });
         b.surface_tags[2] ^= 0x00ff_ffff_0000_0000;
         assert!(a.distance(&b) > 0.5);

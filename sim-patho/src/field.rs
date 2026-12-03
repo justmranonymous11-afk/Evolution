@@ -295,7 +295,23 @@ impl ParticleField {
         diffusivity: f64,
         advect_bias: F,
         ledger: &mut Ledger,
+        arena: Option<&mut StrainArena>,
+    ) -> Result<(i64, i64), &'static str>
+    where
+        F: Fn(usize, usize) -> f64,
+    {
+        self.transport_spatial(neighbors, diffusivity, advect_bias, ledger, arena, None)
+    }
+
+    /// Advects and diffuses particles while crediting per-cell slot evictions to `cell_detritus_deltas`.
+    pub fn transport_spatial<F>(
+        &mut self,
+        neighbors: &[Vec<usize>],
+        diffusivity: f64,
+        advect_bias: F,
+        ledger: &mut Ledger,
         mut arena: Option<&mut StrainArena>,
+        mut cell_detritus_deltas: Option<&mut [i64]>,
     ) -> Result<(i64, i64), &'static str>
     where
         F: Fn(usize, usize) -> f64,
@@ -396,7 +412,15 @@ impl ParticleField {
                 sum_mass += inflows[idx].2;
                 idx += 1;
             }
-            overflow += self.deposit_particles(cell, sid, sum_mass, ledger, arena.as_deref_mut())?;
+            let ov = self.deposit_particles(cell, sid, sum_mass, ledger, arena.as_deref_mut())?;
+            if ov > 0 {
+                overflow += ov;
+                if let Some(cd) = cell_detritus_deltas.as_deref_mut() {
+                    if let Some(slot) = cd.get_mut(cell) {
+                        *slot += ov;
+                    }
+                }
+            }
         }
 
         self.total_transported = self.total_transported.saturating_add(transported);
@@ -411,7 +435,20 @@ impl ParticleField {
         tick: u64,
         cell_env: &[CellParticleEnv],
         ledger: &mut Ledger,
+        arena: Option<&mut StrainArena>,
+    ) -> Result<i64, &'static str> {
+        self.decay_spatial(seed, tick, cell_env, ledger, arena, None)
+    }
+
+    /// Applies UV/thermal particle decay and credits each decaying cell's `cell_detritus_deltas`.
+    pub fn decay_spatial(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        cell_env: &[CellParticleEnv],
+        ledger: &mut Ledger,
         mut arena: Option<&mut StrainArena>,
+        mut cell_detritus_deltas: Option<&mut [i64]>,
     ) -> Result<i64, &'static str> {
         if self.total_mass == 0 {
             return Ok(0);
@@ -443,6 +480,7 @@ impl ParticleField {
 
             let slots = &mut self.cells[cell];
             let mut modified = false;
+            let mut cell_decayed = 0i64;
             for slot in slots.iter_mut() {
                 if slot.strain_id == 0 || slot.mass_umol <= 0 {
                     continue;
@@ -470,10 +508,18 @@ impl ParticleField {
                         slot.strain_id = 0;
                     }
                     total_decayed += dec;
+                    cell_decayed += dec;
                     if let Some(a) = arena.as_deref_mut() {
                         a.add_field_mass(sid, -dec);
                     }
                     modified = true;
+                }
+            }
+            if cell_decayed > 0 {
+                if let Some(cd) = cell_detritus_deltas.as_deref_mut() {
+                    if let Some(slot) = cd.get_mut(cell) {
+                        *slot += cell_decayed;
+                    }
                 }
             }
             if modified {

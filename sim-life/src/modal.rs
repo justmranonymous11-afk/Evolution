@@ -2,7 +2,9 @@
 //! deterministic cyclic Jacobi eigensolver and momentum-conserving promotion
 //! to full 3D elastic XPBD upon contact impulse above threshold.
 use crate::development::Graph;
+use crate::simd2::F64x2;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 pub const MODES: usize = 4;
 pub const PROMOTE_TICKS: u16 = 64;
@@ -58,34 +60,58 @@ fn default_exposed_nodes() -> f64 {
     1.0
 }
 
+/// Immutable Structure-of-Arrays (SoA) modal coefficients shared across clones via `Arc`.
+/// Holding all `flow_proj`, `w2`, and `inv_denom` in a single `160 B` shared allocation keeps
+/// 16,384 `fast_clone_at` flora hitting L1D cache instead of repeating coefficients in every struct.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[repr(C)]
+pub struct ModalCoeffs {
+    pub flow_proj_x: [f64; MODES],
+    pub flow_proj_y: [f64; MODES],
+    pub flow_proj_z: [f64; MODES],
+    pub cached_w2: [f64; MODES],
+    pub cached_c: [f64; MODES],
+    pub cached_inv_denom: [f64; MODES],
+    pub cached_dt_bits: u64,
+}
+
+/// Thread-safe shared reference to `ModalCoeffs` serializing transparently as `ModalCoeffs`.
+#[derive(Clone, Debug)]
+pub struct ModalCoeffsRef(pub Arc<ModalCoeffs>);
+
+impl Serialize for ModalCoeffsRef {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_ref().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ModalCoeffsRef {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self(Arc::new(ModalCoeffs::deserialize(deserializer)?)))
+    }
+}
+
 /// Modal-reduced anchored branching flora.
-/// Normal operation integrates ONLY 4 scalar modal coordinates (`q`, `q_dot`),
-/// holding 16,384 sessile organisms well inside the `< 1 ms` CPU budget, while
-/// promoting seamlessly to full 3D elastic XPBD on contact impulses.
+/// Normal operation integrates ONLY 4 scalar modal coordinates (`q`, `q_dot`) via 2-wide SSE2
+/// and a shared `Arc<ModalCoeffs>` (`~184 B` per flora), fitting 16,384 instances cleanly in L3 cache
+/// while promoting seamlessly to full 3D elastic XPBD on contact impulses.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[repr(C)]
 pub struct ModalFlora {
-    // --- Hot O(4) `step()` fields packed first ---
+    // --- Hot O(4) `step()` fields packed first (first 112 B = 2 cache lines) ---
     pub cell: u16,
     pub pigment_nm: u16,
     pub id: u32,
     /// Cold modal eigenvectors, free-node specs & promoted XPBD state (`None` on `fast_clone_at`).
     #[serde(default)]
     pub detail: Option<Box<ModalDetail>>,
+    /// Shared SoA fluid-projection and backward-Euler modal constants.
+    pub coeffs: ModalCoeffsRef,
     /// Current modal amplitudes `q[4]` and velocities `q_dot[4]`.
     pub q: [f64; MODES],
     pub q_dot: [f64; MODES],
     /// Last applied local fluid current (m/s) for wire telemetry.
     pub last_flow: [f64; 3],
-    /// Precomputed backward-Euler `1 / (1 + h*c_m + h^2*w^2)` and `w^2` for `h = DT`.
-    /// Serialized so lightweight `detail: None` clones retain warm constants across checkpoints.
-    #[serde(default)]
-    cached_dt_bits: u64,
-    #[serde(default)]
-    cached_w2: [f64; MODES],
-    #[serde(default)]
-    cached_inv_denom: [f64; MODES],
-    /// Precomputed fluid-forcing projection vector `sum_i drag_i * phi_{m,i}` for O(1) stepping.
-    pub flow_proj: [[f64; 3]; MODES],
     // --- Cold ecology / wire fields ---
     pub anchor_pos: [f64; 3],
     pub biomass: i64,
@@ -293,12 +319,14 @@ impl ModalFlora {
 
         let dt_default = crate::mechanics::DT;
         let mut cached_w2 = [0.0; MODES];
+        let mut cached_c = [0.0; MODES];
         let mut cached_inv_denom = [0.0; MODES];
         for m in 0..MODES {
             let w = omega[m];
             let w2 = w * w;
             let c_m = 2.0 * zeta[m] * w;
             cached_w2[m] = w2;
+            cached_c[m] = c_m;
             cached_inv_denom[m] = 1.0 / (1.0 + dt_default * c_m + dt_default * dt_default * w2);
         }
         let exposed_nodes = 1.0 + 0.5 * nf as f64;
@@ -311,6 +339,30 @@ impl ModalFlora {
             .first()
             .map(|n| n.tissue[crate::development::tissue::PHOTO])
             .unwrap_or(0.5);
+        let coeffs = ModalCoeffsRef(Arc::new(ModalCoeffs {
+            flow_proj_x: [
+                flow_proj[0][0],
+                flow_proj[1][0],
+                flow_proj[2][0],
+                flow_proj[3][0],
+            ],
+            flow_proj_y: [
+                flow_proj[0][1],
+                flow_proj[1][1],
+                flow_proj[2][1],
+                flow_proj[3][1],
+            ],
+            flow_proj_z: [
+                flow_proj[0][2],
+                flow_proj[1][2],
+                flow_proj[2][2],
+                flow_proj[3][2],
+            ],
+            cached_w2,
+            cached_c,
+            cached_inv_denom,
+            cached_dt_bits: dt_default.to_bits(),
+        }));
         Self {
             cell,
             pigment_nm: 660,
@@ -323,13 +375,10 @@ impl ModalFlora {
                 promoted: None,
                 promote_threshold_ns: 1e-6,
             })),
+            coeffs,
             q: [0.0; MODES],
             q_dot: [0.0; MODES],
             last_flow: [0.0; 3],
-            cached_dt_bits: dt_default.to_bits(),
-            cached_w2,
-            cached_inv_denom,
-            flow_proj,
             anchor_pos,
             biomass,
             atp_uj: 0,
@@ -341,20 +390,17 @@ impl ModalFlora {
     }
 
     /// Lightweight benchmark/ecology sessile flora sharing precomputed modal basis (`K = 4`)
-    /// with zero heap allocations (`detail: None`).
+    /// and shared immutable `ModalCoeffsRef` with zero heap allocations (`detail: None`).
     pub fn fast_clone_at(&self, id: u32, cell: u16, anchor_pos: [f64; 3], biomass: i64) -> Self {
         Self {
             cell,
             pigment_nm: self.pigment_nm,
             id,
             detail: None,
+            coeffs: self.coeffs.clone(),
             q: [0.0; MODES],
             q_dot: [0.0; MODES],
             last_flow: [0.0; 3],
-            cached_dt_bits: self.cached_dt_bits,
-            cached_w2: self.cached_w2,
-            cached_inv_denom: self.cached_inv_denom,
-            flow_proj: self.flow_proj,
             anchor_pos,
             biomass,
             atp_uj: 0,
@@ -365,60 +411,107 @@ impl ModalFlora {
         }
     }
 
+    #[inline(always)]
+    fn integrate_modes_x2(
+        q: &mut [f64; MODES],
+        q_dot: &mut [f64; MODES],
+        c: &ModalCoeffs,
+        flow: [f64; 3],
+        h: f64,
+    ) {
+        let fx = F64x2::splat(flow[0]);
+        let fy = F64x2::splat(flow[1]);
+        let fz = F64x2::splat(flow[2]);
+        let hv = F64x2::splat(h);
+
+        let f01 = F64x2::new(c.flow_proj_x[0], c.flow_proj_x[1])
+            .vmul(fx)
+            .vadd(F64x2::new(c.flow_proj_y[0], c.flow_proj_y[1]).vmul(fy))
+            .vadd(F64x2::new(c.flow_proj_z[0], c.flow_proj_z[1]).vmul(fz));
+        let q01 = F64x2::new(q[0], q[1]);
+        let qd01 = F64x2::new(q_dot[0], q_dot[1]);
+        let w2_01 = F64x2::new(c.cached_w2[0], c.cached_w2[1]);
+        let inv01 = F64x2::new(c.cached_inv_denom[0], c.cached_inv_denom[1]);
+        let qd01_new = qd01
+            .vadd(hv.vmul(f01.vsub(w2_01.vmul(q01))))
+            .vmul(inv01);
+        let q01_new = q01.vadd(hv.vmul(qd01_new));
+        q_dot[0] = qd01_new.lo();
+        q_dot[1] = qd01_new.hi();
+        q[0] = q01_new.lo();
+        q[1] = q01_new.hi();
+
+        let f23 = F64x2::new(c.flow_proj_x[2], c.flow_proj_x[3])
+            .vmul(fx)
+            .vadd(F64x2::new(c.flow_proj_y[2], c.flow_proj_y[3]).vmul(fy))
+            .vadd(F64x2::new(c.flow_proj_z[2], c.flow_proj_z[3]).vmul(fz));
+        let q23 = F64x2::new(q[2], q[3]);
+        let qd23 = F64x2::new(q_dot[2], q_dot[3]);
+        let w2_23 = F64x2::new(c.cached_w2[2], c.cached_w2[3]);
+        let inv23 = F64x2::new(c.cached_inv_denom[2], c.cached_inv_denom[3]);
+        let qd23_new = qd23
+            .vadd(hv.vmul(f23.vsub(w2_23.vmul(q23))))
+            .vmul(inv23);
+        let q23_new = q23.vadd(hv.vmul(qd23_new));
+        q_dot[2] = qd23_new.lo();
+        q_dot[3] = qd23_new.hi();
+        q[2] = q23_new.lo();
+        q[3] = q23_new.hi();
+    }
+
+    /// Reconstruct `[flow_proj_x, flow_proj_y, flow_proj_z]` tuples per eigenmode.
+    pub fn flow_proj(&self) -> [[f64; 3]; MODES] {
+        let c = &*self.coeffs.0;
+        std::array::from_fn(|m| [c.flow_proj_x[m], c.flow_proj_y[m], c.flow_proj_z[m]])
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh_denom_for_dt(&mut self, h: f64) {
+        let mut new_inv = [0.0; MODES];
+        {
+            let c = &*self.coeffs.0;
+            for m in 0..MODES {
+                new_inv[m] = 1.0 / (1.0 + h * c.cached_c[m] + h * h * c.cached_w2[m]);
+            }
+        }
+        let coeffs = Arc::make_mut(&mut self.coeffs.0);
+        coeffs.cached_inv_denom = new_inv;
+        coeffs.cached_dt_bits = h.to_bits();
+    }
+
     /// Fast O(4) modal step forced by local fluid current/wind, OR full 3D XPBD step when promoted.
     #[inline]
     pub fn step(&mut self, flow: [f64; 3], dt: f64) {
-        if self.detail.is_none()
-            && flow == [0.0; 3]
-            && self.q == [0.0; MODES]
-            && self.q_dot == [0.0; MODES]
-        {
-            if self.last_flow != flow {
-                self.last_flow = flow;
-            }
-            return;
-        }
         if self.last_flow != flow {
             self.last_flow = flow;
         }
-        if self.detail.as_ref().is_some_and(|d| d.promoted.is_some()) {
-            self.step_promoted_xpbd(flow, dt);
-            let done = self
-                .detail
-                .as_mut()
-                .and_then(|d| d.promoted.as_mut())
-                .map(|p| {
-                    p.remaining_ticks = p.remaining_ticks.saturating_sub(1);
-                    p.remaining_ticks == 0
-                })
-                .unwrap_or(false);
-            if done {
-                self.demote_to_modal();
+        if let Some(d) = self.detail.as_mut() {
+            if d.promoted.is_some() {
+                self.step_promoted_xpbd(flow, dt);
+                let done = self
+                    .detail
+                    .as_mut()
+                    .and_then(|d| d.promoted.as_mut())
+                    .map(|p| {
+                        p.remaining_ticks = p.remaining_ticks.saturating_sub(1);
+                        p.remaining_ticks == 0
+                    })
+                    .unwrap_or(false);
+                if done {
+                    self.demote_to_modal();
+                }
+                return;
             }
+        } else if flow == [0.0; 3] && self.q == [0.0; MODES] && self.q_dot == [0.0; MODES] {
             return;
         }
         // Unconditionally stable backward-Euler modal step (`1 + dt * c_m + dt^2 * w^2`).
         let h = dt;
-        let bits = h.to_bits();
-        if self.cached_dt_bits != bits {
-            if let Some(d) = &self.detail {
-                for m in 0..MODES {
-                    let w = d.omega[m];
-                    let w2 = w * w;
-                    let c_m = 2.0 * d.zeta[m] * w;
-                    self.cached_w2[m] = w2;
-                    self.cached_inv_denom[m] = 1.0 / (1.0 + h * c_m + h * h * w2);
-                }
-                self.cached_dt_bits = bits;
-            }
+        if self.coeffs.0.cached_dt_bits != h.to_bits() {
+            self.refresh_denom_for_dt(h);
         }
-        for m in 0..MODES {
-            let f_m = dot3(self.flow_proj[m], flow);
-            let q_dot_new = (self.q_dot[m] + h * (f_m - self.cached_w2[m] * self.q[m]))
-                * self.cached_inv_denom[m];
-            self.q_dot[m] = q_dot_new;
-            self.q[m] += h * q_dot_new;
-        }
+        Self::integrate_modes_x2(&mut self.q, &mut self.q_dot, &self.coeffs.0, flow, h);
     }
 
     /// Reconstruct current 3D displacement of free node `fi` from modal coordinates (or promoted XPBD).
@@ -741,6 +834,56 @@ mod tests {
         for d in 0..3 {
             assert!((p1[d] - p0[d]).abs() < 1e-12);
             assert!((p2[d] - p0[d]).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn modal_step_f64x2_is_bit_exact_and_compact() {
+        assert!(std::mem::size_of::<ModalFlora>() <= 192);
+        let fixtures = eight_form_fixtures();
+        let g = develop(&fixtures[7].1, 1.0, 0.0);
+        let mut full = ModalFlora::from_graph(10, 3, [0.1, -0.2, -1.5], &g, 5.0e4, 24);
+        let mut clone = full.fast_clone_at(11, 3, [0.1, -0.2, -1.5], 24);
+
+        let fp = full.flow_proj();
+        let mut scalar_q = [0.0; MODES];
+        let mut scalar_qd = [0.0; MODES];
+        let flows = [
+            [0.05, -0.04, 0.0],
+            [-0.08, 0.03, 0.01],
+            [0.0, 0.0, 0.0],
+            [0.11, 0.07, -0.02],
+        ];
+        for step_idx in 0..16 {
+            let flow = flows[step_idx % flows.len()];
+            let dt = DT;
+            let (w2, inv) = (full.coeffs.0.cached_w2, full.coeffs.0.cached_inv_denom);
+            for m in 0..MODES {
+                let f_m = dot3(fp[m], flow);
+                let qd_new = (scalar_qd[m] + dt * (f_m - w2[m] * scalar_q[m])) * inv[m];
+                scalar_qd[m] = qd_new;
+                scalar_q[m] += dt * qd_new;
+            }
+            full.step(flow, dt);
+            clone.step(flow, dt);
+            for m in 0..MODES {
+                assert_eq!(full.q[m].to_bits(), scalar_q[m].to_bits());
+                assert_eq!(full.q_dot[m].to_bits(), scalar_qd[m].to_bits());
+                assert_eq!(clone.q[m].to_bits(), scalar_q[m].to_bits());
+                assert_eq!(clone.q_dot[m].to_bits(), scalar_qd[m].to_bits());
+            }
+        }
+
+        // Also test custom `dt` updating `Arc::make_mut` independently on BOTH `full` and `clone`.
+        let clone_before = clone.coeffs.0.cached_dt_bits;
+        full.step([0.04, -0.02, 0.0], DT * 0.5);
+        assert_ne!(full.coeffs.0.cached_dt_bits, clone_before);
+        assert_eq!(clone.coeffs.0.cached_dt_bits, clone_before);
+        clone.step([0.04, -0.02, 0.0], DT * 0.5);
+        assert_eq!(clone.coeffs.0.cached_dt_bits, full.coeffs.0.cached_dt_bits);
+        for m in 0..MODES {
+            assert_eq!(clone.q[m].to_bits(), full.q[m].to_bits());
+            assert_eq!(clone.q_dot[m].to_bits(), full.q_dot[m].to_bits());
         }
     }
 }

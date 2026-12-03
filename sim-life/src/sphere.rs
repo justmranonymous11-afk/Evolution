@@ -107,6 +107,12 @@ pub struct SphereGrid {
     /// Tangent east and north unit vectors at each cell.
     pub east: Vec<[f64; 3]>,
     pub north: Vec<[f64; 3]>,
+    /// Geographic tangent basis matching `sim-geo::hydrology` (`horiz2 > 1e-12` vs `[1, 0, 0]`).
+    pub geo_east: Vec<[f64; 3]>,
+    pub geo_north: Vec<[f64; 3]>,
+    /// Precomputed Levi-Civita parallel transport 2x2 matrices `[r00, r01, r10, r11]` mapping a
+    /// neighbor `nb`'s geographic `(u_e, u_n)` velocity vector into cell `c`'s geographic basis.
+    pub geo_nbr_pt: Vec<Vec<[f64; 4]>>,
     /// Precomputed 2D least-squares tangent-plane gradient weights `(neighbor, w_east, w_north)`
     /// in units per meter of local cell coordinates (continuous across the `1.5 m` cell boundary).
     pub grad_w: Vec<[(usize, f64, f64); 6]>,
@@ -120,6 +126,20 @@ pub struct SphereGrid {
     pub default_np_norm: Vec<f64>,
     pub default_shelf_cells: Vec<usize>,
     pub default_vent_cells: Vec<usize>,
+}
+
+#[inline]
+fn transport_geo_vec(p_from: [f64; 3], p_to: [f64; 3], v: [f64; 3]) -> [f64; 3] {
+    let denom = 1.0 + dot3(p_from, p_to);
+    if denom <= 1e-12 {
+        return v;
+    }
+    let k = dot3(v, p_to) / denom;
+    [
+        v[0] - k * (p_from[0] + p_to[0]),
+        v[1] - k * (p_from[1] + p_to[1]),
+        v[2] - k * (p_from[2] + p_to[2]),
+    ]
 }
 
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -224,6 +244,8 @@ fn build_sphere() -> SphereGrid {
 
     let mut east = Vec::with_capacity(pos.len());
     let mut north = Vec::with_capacity(pos.len());
+    let mut geo_east = Vec::with_capacity(pos.len());
+    let mut geo_north = Vec::with_capacity(pos.len());
     let mut default_elev_m = Vec::with_capacity(pos.len());
     let mut default_vent = Vec::with_capacity(pos.len());
     let mut default_par_factor = Vec::with_capacity(pos.len());
@@ -243,6 +265,15 @@ fn build_sphere() -> SphereGrid {
         let n = unit3(cross3(p, e));
         east.push(e);
         north.push(n);
+        let horiz2 = p[0] * p[0] + p[1] * p[1];
+        let ge = if horiz2 > 1e-12 {
+            unit3([-p[1], p[0], 0.0])
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let gn = unit3(cross3(p, ge));
+        geo_east.push(ge);
+        geo_north.push(gn);
 
         // Multi-biome topography: sunlit continental shelves (-6..-1 m), emergent islands (+1..+8 m),
         // deep abyssal basins (-16..-10 m), and mid-ocean hydrothermal rift ridges.
@@ -314,11 +345,29 @@ fn build_sphere() -> SphereGrid {
         grad_len[i] = k as u8;
     }
 
+    let mut geo_nbr_pt = Vec::with_capacity(pos.len());
+    for i in 0..pos.len() {
+        let p_c = pos[i];
+        let ec = geo_east[i];
+        let nc = geo_north[i];
+        let mut row = Vec::with_capacity(neighbors[i].len());
+        for &nb in &neighbors[i] {
+            let p_nb = pos[nb];
+            let et = transport_geo_vec(p_nb, p_c, geo_east[nb]);
+            let nt = transport_geo_vec(p_nb, p_c, geo_north[nb]);
+            row.push([dot3(et, ec), dot3(nt, ec), dot3(et, nc), dot3(nt, nc)]);
+        }
+        geo_nbr_pt.push(row);
+    }
+
     SphereGrid {
         pos,
         neighbors,
         east,
         north,
+        geo_east,
+        geo_north,
+        geo_nbr_pt,
         grad_w,
         grad_len,
         default_elev_m,
@@ -405,4 +454,44 @@ pub fn step_to_neighbor(cell: usize, dir_e: f64, dir_n: f64) -> usize {
         }
     }
     best_nb
+}
+
+/// Parallel-transport a 2D velocity vector expressed in `from_cell`'s geographic basis (`sim-geo::hydrology`)
+/// along the geodesic chord into `to_cell`'s geographic basis.
+pub fn parallel_transport_geo_uv(from_cell: usize, to_cell: usize, uv: [f64; 2]) -> [f64; 2] {
+    let g = sphere();
+    let c0 = from_cell % CELLS;
+    let c1 = to_cell % CELLS;
+    let e0 = g.geo_east[c0];
+    let n0 = g.geo_north[c0];
+    let v3 = [
+        uv[0] * e0[0] + uv[1] * n0[0],
+        uv[0] * e0[1] + uv[1] * n0[1],
+        uv[0] * e0[2] + uv[1] * n0[2],
+    ];
+    let vt = transport_geo_vec(g.pos[c0], g.pos[c1], v3);
+    [dot3(vt, g.geo_east[c1]), dot3(vt, g.geo_north[c1])]
+}
+
+/// Parallel-transport a 2D tangent-frame direction across the geodesic chord from `from_cell` to `to_cell`.
+/// Returns `(theta0, theta1, d_angle, cos(d_angle), sin(d_angle))` mapping `(east, north)` of
+/// `from_cell` continuously into `to_cell`.
+pub fn transport_tangent_frame(from_cell: usize, to_cell: usize) -> (f64, f64, f64, f64, f64) {
+    let g = sphere();
+    let c0 = from_cell % CELLS;
+    let c1 = to_cell % CELLS;
+    let p0 = g.pos[c0];
+    let p1 = g.pos[c1];
+    let d = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+    let dn2 = dot3(d, d);
+    if dn2 <= 1e-24 {
+        return (0.0, 0.0, 0.0, 1.0, 0.0);
+    }
+    let inv_dn = 1.0 / libm::sqrt(dn2);
+    let u = [d[0] * inv_dn, d[1] * inv_dn, d[2] * inv_dn];
+    let theta0 = libm::atan2(dot3(u, g.north[c0]), dot3(u, g.east[c0]));
+    let theta1 = libm::atan2(dot3(u, g.north[c1]), dot3(u, g.east[c1]));
+    let d_angle = (theta1 - theta0 + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
+        - std::f64::consts::PI;
+    (theta0, theta1, d_angle, libm::cos(d_angle), libm::sin(d_angle))
 }

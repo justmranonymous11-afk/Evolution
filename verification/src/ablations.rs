@@ -252,6 +252,7 @@ pub fn run_matrix(sigma_min: f64) -> Result<Value> {
                             cell: 0,
                             genome: &mut genome,
                             biomass: &mut biomass,
+                            min_structural_biomass: 2,
                             atp: &mut atp,
                             stress: 0.0,
                             uv_transmittance: 0.0,
@@ -280,6 +281,8 @@ pub fn run_matrix(sigma_min: f64) -> Result<Value> {
                 Some(GeneLocus {
                     innovation: 42 + s as u32,
                     weights: [18_000, -14_000, 12_000, 8_000, -6_000, 10_000, 14_000, -9_000],
+                    neural_cis: [[0; 8]; 2],
+                    neural_flip_mask: 0,
                 }),
                 None,
             ];
@@ -311,6 +314,7 @@ pub fn run_matrix(sigma_min: f64) -> Result<Value> {
                             cell: 0,
                             genome: &mut g,
                             biomass: &mut bio,
+                            min_structural_biomass: 2,
                             atp: &mut atp,
                             stress: 0.0,
                             uv_transmittance: 0.0,

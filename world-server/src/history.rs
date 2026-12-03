@@ -8,8 +8,16 @@ use serde::{Deserialize, Serialize};
 use sim_world::World;
 use std::{io::Read, path::Path, time::Duration};
 
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 4;
+const LEGACY_FORMAT_V3: u32 = 3;
 const MAX_STATE: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone)]
+pub struct UnpackedWorld {
+    pub world: World,
+    pub format_version: u32,
+    pub provenance_notes: Vec<String>,
+}
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct PoseSample {
@@ -157,13 +165,14 @@ pub fn pack(w: &World) -> Result<(String, Vec<u8>)> {
     RecordEncoder::new(3, 1 << 20)?.snapshot(w)
 }
 
-pub fn unpack(data: &[u8]) -> Result<World> {
+pub fn unpack_with_provenance(data: &[u8]) -> Result<UnpackedWorld> {
     ensure!(
         data.len() >= 48 && &data[..4] == b"GNSC",
         "invalid checkpoint"
     );
+    let version = u32::from_le_bytes(data[4..8].try_into()?);
     ensure!(
-        u32::from_le_bytes(data[4..8].try_into()?) == FORMAT,
+        version == FORMAT || version == LEGACY_FORMAT_V3,
         "unsupported checkpoint version"
     );
     let n = u64::from_le_bytes(data[8..16].try_into()?);
@@ -176,9 +185,22 @@ pub fn unpack(data: &[u8]) -> Result<World> {
         raw.len() == n as usize && blake3::hash(&raw).as_bytes() == &data[16..48],
         "checkpoint length or digest mismatch"
     );
-    let w: World = codec().deserialize(&raw)?;
-    w.audit().map_err(anyhow::Error::msg)?;
-    Ok(w)
+    let (world, provenance_notes) = if version == FORMAT {
+        (codec().deserialize::<World>(&raw)?, Vec::new())
+    } else {
+        let legacy: sim_world::legacy_v3::WorldV3 = codec().deserialize(&raw)?;
+        legacy.into_world_with_provenance()
+    };
+    world.audit().map_err(anyhow::Error::msg)?;
+    Ok(UnpackedWorld {
+        world,
+        format_version: version,
+        provenance_notes,
+    })
+}
+
+pub fn unpack(data: &[u8]) -> Result<World> {
+    Ok(unpack_with_provenance(data)?.world)
 }
 
 pub struct History {
@@ -476,5 +498,64 @@ mod tests {
         db.flush().unwrap();
         drop(db);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v1_checkpoint_header_is_rejected_with_unsupported_version() {
+        for bad_ver in [1u32, 2u32, 5u32] {
+            let mut bad = Vec::with_capacity(64);
+            bad.extend_from_slice(b"GNSC");
+            bad.extend_from_slice(&bad_ver.to_le_bytes());
+            bad.extend_from_slice(&0u64.to_le_bytes());
+            bad.extend_from_slice(&[0u8; 32]);
+            let err = match unpack(&bad) {
+                Ok(_) => panic!("expected v{bad_ver} checkpoint rejection"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                err.contains("unsupported checkpoint version"),
+                "unexpected error for v{bad_ver}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn v4_pack_and_unpack_roundtrip_has_empty_provenance() {
+        let mut w = World::new(811).unwrap();
+        w.advance(32).unwrap();
+        let (h, packed) = pack(&w).unwrap();
+        assert_eq!(&packed[0..4], b"GNSC");
+        assert_eq!(u32::from_le_bytes(packed[4..8].try_into().unwrap()), 4);
+        let unpacked = unpack_with_provenance(&packed).unwrap();
+        assert_eq!(unpacked.format_version, 4);
+        assert!(unpacked.provenance_notes.is_empty());
+        assert_eq!(unpacked.world.hash().unwrap(), w.hash().unwrap());
+        assert_eq!(unpacked.world.audit(), Ok(()));
+        assert!(!h.is_empty());
+    }
+
+    #[test]
+    fn v3_legacy_checkpoint_unpacks_with_explicit_provenance_and_audits() {
+        let mut w = World::new(811).unwrap();
+        w.advance(32).unwrap();
+        let w3 = sim_world::legacy_v3::WorldV3::from_world(&w);
+        let raw = codec().serialize(&w3).unwrap();
+        let compressed = zstd::bulk::compress(&raw, 3).unwrap();
+        let hash = blake3::hash(&raw);
+        let mut env = Vec::with_capacity(48 + compressed.len());
+        env.extend_from_slice(b"GNSC");
+        env.extend_from_slice(&3u32.to_le_bytes());
+        env.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+        env.extend_from_slice(hash.as_bytes());
+        env.extend_from_slice(&compressed);
+
+        let unpacked = unpack_with_provenance(&env).unwrap();
+        assert_eq!(unpacked.format_version, 3);
+        assert!(!unpacked.provenance_notes.is_empty());
+        let joined = unpacked.provenance_notes.join("\n");
+        assert!(joined.contains("oxidized"), "{joined}");
+        assert!(joined.contains("pending_deaths"), "{joined}");
+        assert_eq!(unpacked.world.tick, w.tick);
+        assert_eq!(unpacked.world.audit(), Ok(()));
     }
 }

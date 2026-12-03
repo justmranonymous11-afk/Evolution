@@ -252,6 +252,8 @@ pub struct HostContext<'a> {
     pub genome: &'a mut Genome,
     /// Host organic tissue mass in micromols (`Pool::Living`, `Species::Organic`).
     pub biomass: &'a mut i64,
+    /// Structural host organic biomass floor (`NODE_MASS * max(nodes, 1)`).
+    pub min_structural_biomass: i64,
     /// Host ATP energy reserve (debited by viral hijacking, immune expansion, and autoimmunity).
     pub atp: &'a mut f64,
     /// Host physiological stress in `[0.0, 1.0]` (starvation, hypoxia, thermal).
@@ -266,6 +268,10 @@ pub struct HostStepOutcome {
     pub hijacked_umol: i64,
     pub shed_umol: i64,
     pub cleared_umol: i64,
+    pub autoimmune_loss_umol: i64,
+    pub rupture_loss_umol: i64,
+    pub salvaged_umol: i64,
+    pub detritus_delta: i64,
     pub atp_cost: f64,
     pub lysis_damage: f64,
     pub autoimmune_damage: f64,
@@ -277,6 +283,27 @@ pub struct HostStepOutcome {
     pub lethal_cause: Option<DeathCause>,
     pub microbiome_digestive_bonus: f64,
     pub catalytic_efficiencies: [f64; 3],
+}
+
+#[inline]
+fn debit_host_biomass(
+    biomass: &mut i64,
+    autotrophic_stock: &mut Option<&mut f64>,
+    loss: i64,
+) {
+    if loss <= 0 {
+        return;
+    }
+    let old = *biomass;
+    *biomass = old - loss;
+    if let Some(stock) = autotrophic_stock.as_deref_mut() {
+        if old > 0 {
+            let frac = (loss as f64 / old as f64).clamp(0.0, 1.0);
+            *stock = (*stock * (1.0 - frac)).clamp(0.0, (*biomass).max(0) as f64);
+        } else {
+            *stock = 0.0;
+        }
+    }
 }
 
 /// Splices any carried `GeneLocus` cargo from a mobile element into `genome.loci`.
@@ -345,6 +372,36 @@ pub fn step_host_state(
     global_immune_enabled: bool,
     global_payload_enabled: bool,
 ) -> Result<HostStepOutcome, &'static str> {
+    step_host_state_with_source(
+        seed,
+        tick,
+        host_state,
+        host,
+        None,
+        arena,
+        field,
+        ledger,
+        global_immune_enabled,
+        global_payload_enabled,
+    )
+}
+
+/// Source-aware variant of [`step_host_state`] that proportionally scales and bounds
+/// optional `autotrophic_stock` across autoimmune, viral hijack, rupture, and salvage debits,
+/// and enforces strict ATP affordability on viral hijacking.
+#[allow(clippy::too_many_arguments)]
+pub fn step_host_state_with_source(
+    seed: u64,
+    tick: u64,
+    host_state: &mut HostPathoState,
+    host: &mut HostContext<'_>,
+    mut autotrophic_stock: Option<&mut f64>,
+    arena: &mut StrainArena,
+    field: &mut ParticleField,
+    ledger: &mut Ledger,
+    global_immune_enabled: bool,
+    global_payload_enabled: bool,
+) -> Result<HostStepOutcome, &'static str> {
     if host.cell >= field.num_cells() {
         return Err("host cell out of range");
     }
@@ -353,6 +410,9 @@ pub fn step_host_state(
     let payload_on = global_payload_enabled && host_state.payload_enabled;
     let inv = (host_state.immune_investment as f64).clamp(0.0, 1.0);
     let shield = host_state.competitive_shield();
+    let structural_floor = host.min_structural_biomass.max(0);
+    let hijack_floor = structural_floor.saturating_add(2).max(MIN_HOST_BIOMASS);
+    let lethal_floor = structural_floor.max(LETHAL_BIOMASS_THRESHOLD);
 
     let mut outcome = HostStepOutcome {
         microbiome_digestive_bonus: host_state.microbiome_digestive_bonus(),
@@ -387,10 +447,14 @@ pub fn step_host_state(
                     let loss = raw_loss.max(1).min(*host.biomass);
                     if loss > 0 {
                         ledger.transfer(Pool::Living, Pool::Detritus, Species::Organic, loss)?;
-                        *host.biomass -= loss;
+                        debit_host_biomass(host.biomass, &mut autotrophic_stock, loss);
+                        outcome.autoimmune_loss_umol += loss;
+                        outcome.detritus_delta += loss;
                     }
                 }
-                if *host.biomass <= LETHAL_BIOMASS_THRESHOLD || outcome.autoimmune_damage >= 1.0 {
+                if (*host.biomass <= lethal_floor || outcome.autoimmune_damage >= 1.0)
+                    && outcome.lethal_cause.is_none()
+                {
                     outcome.lethal_cause = Some(DeathCause::Autoimmune);
                 }
             }
@@ -496,6 +560,7 @@ pub fn step_host_state(
             // Defensive cleanup if strain was somehow missing.
             if inf.load_umol > 0 {
                 ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, inf.load_umol)?;
+                outcome.detritus_delta += inf.load_umol;
             }
             host_state.infections[slot_idx] = None;
             continue;
@@ -517,7 +582,7 @@ pub fn step_host_state(
         inf.age_ticks = inf.age_ticks.saturating_add(1);
 
         // 3b. Active intracellular hijacking (`Pool::Living` -> `Pool::Particles`).
-        let avail_biomass = (*host.biomass - MIN_HOST_BIOMASS).max(0);
+        let avail_biomass = (*host.biomass - hijack_floor).max(0);
         if avail_biomass > 0 && inf.load_umol > 0 {
             let avail_f = avail_biomass as f64;
             let load_f = inf.load_umol as f64;
@@ -532,10 +597,13 @@ pub fn step_host_state(
                 host.host_id,
                 0x2000u64.wrapping_add((slot_idx as u64) * 17),
             );
-            let hijack = stoch_round(rep_f, u_rep).min(avail_biomass);
+            let atp_affordable = libm::floor(host.atp.max(0.0) / 0.25) as i64;
+            let hijack = stoch_round(rep_f, u_rep)
+                .min(avail_biomass)
+                .min(atp_affordable);
             if hijack > 0 {
                 ledger.transfer(Pool::Living, Pool::Particles, Species::Organic, hijack)?;
-                *host.biomass -= hijack;
+                debit_host_biomass(host.biomass, &mut autotrophic_stock, hijack);
                 inf.load_umol += hijack;
                 outcome.hijacked_umol += hijack;
 
@@ -561,14 +629,14 @@ pub fn step_host_state(
             if daughter_id != inf.strain_id && burst_umol >= 4 {
                 let mut_share = (burst_umol * 3 / 10).max(1);
                 let parent_share = burst_umol - mut_share;
-                field.deposit_particles(
+                outcome.detritus_delta += field.deposit_particles(
                     host.cell,
                     inf.strain_id,
                     parent_share,
                     ledger,
                     Some(arena),
                 )?;
-                field.deposit_particles(
+                outcome.detritus_delta += field.deposit_particles(
                     host.cell,
                     daughter_id,
                     mut_share,
@@ -576,7 +644,7 @@ pub fn step_host_state(
                     Some(arena),
                 )?;
             } else {
-                field.deposit_particles(
+                outcome.detritus_delta += field.deposit_particles(
                     host.cell,
                     inf.strain_id,
                     burst_umol,
@@ -595,11 +663,15 @@ pub fn step_host_state(
             if *host.biomass > 0 {
                 let rupture_loss = (burst_umol / 4).max(1).min(*host.biomass);
                 ledger.transfer(Pool::Living, Pool::Detritus, Species::Organic, rupture_loss)?;
-                *host.biomass -= rupture_loss;
+                debit_host_biomass(host.biomass, &mut autotrophic_stock, rupture_loss);
+                outcome.rupture_loss_umol += rupture_loss;
+                outcome.detritus_delta += rupture_loss;
             }
-            if *host.biomass <= LETHAL_BIOMASS_THRESHOLD || outcome.lysis_damage >= 0.75 {
-                outcome.lethal_cause = Some(DeathCause::ViralLysis);
-            } else if immune_on {
+            if *host.biomass <= lethal_floor || outcome.lysis_damage >= 0.75 {
+                if outcome.lethal_cause.is_none() {
+                    outcome.lethal_cause = Some(DeathCause::ViralLysis);
+                }
+            } else if immune_on && outcome.lethal_cause.is_none() {
                 host_state.imprint_memory(seed, tick, host.host_id, strain.key);
             }
 
@@ -662,9 +734,14 @@ pub fn step_host_state(
             if recycle > 0 {
                 ledger.transfer(Pool::Particles, Pool::Living, Species::Organic, recycle)?;
                 *host.biomass += recycle;
+                outcome.salvaged_umol += recycle;
+                if let Some(stock) = autotrophic_stock.as_deref_mut() {
+                    *stock = stock.clamp(0.0, (*host.biomass).max(0) as f64);
+                }
             }
             if debris > 0 {
                 ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, debris)?;
+                outcome.detritus_delta += debris;
             }
         }
 
@@ -724,7 +801,8 @@ pub fn step_host_state(
                     inf.strain_id
                 };
                 inf.load_umol -= shed;
-                field.deposit_particles(host.cell, out_strain_id, shed, ledger, Some(arena))?;
+                outcome.detritus_delta +=
+                    field.deposit_particles(host.cell, out_strain_id, shed, ledger, Some(arena))?;
                 outcome.shed_umol += shed;
             }
         }
@@ -745,6 +823,7 @@ pub fn step_host_state(
                 );
                 if u < 0.01 * (host.stress as f64) {
                     ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, 1)?;
+                    outcome.detritus_delta += 1;
                     let rem = mass - 1;
                     host_state.microbiome[slot_idx] = if rem == 0 { (0, 0) } else { (gid, rem) };
                 }

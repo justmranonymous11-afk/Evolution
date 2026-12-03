@@ -25,10 +25,10 @@ pub use field::{
     MAX_CELL_STRAINS,
 };
 pub use host::{
-    expressed_trait_vector, splice_cargo_into_genome, step_host_state, ActiveInfection,
-    HostContext, HostPathoState, HostStepOutcome, EXCISE_MASS_UMOL, LETHAL_BIOMASS_THRESHOLD,
-    MAX_HOST_INFECTIONS, MEMORY_SLOTS, MICROBIOME_SLOTS, MIN_HOST_BIOMASS, P_SPLICE_CLEAR,
-    P_SPLICE_ENTRY,
+    expressed_trait_vector, splice_cargo_into_genome, step_host_state,
+    step_host_state_with_source, ActiveInfection, HostContext, HostPathoState, HostStepOutcome,
+    EXCISE_MASS_UMOL, LETHAL_BIOMASS_THRESHOLD, MAX_HOST_INFECTIONS, MEMORY_SLOTS,
+    MICROBIOME_SLOTS, MIN_HOST_BIOMASS, P_SPLICE_CLEAR, P_SPLICE_ENTRY,
 };
 pub use microscopy::{
     build_microscopy_packet, packet_probe_totals, probe_fluorescence, HostNodeSample,
@@ -201,7 +201,98 @@ impl PathoWorld {
         if u >= p_escape {
             return Ok(None);
         }
-        self.seed_excision_from_host(
+        self.excise_from_host_spatial(
+            seed,
+            tick,
+            host_id,
+            cell,
+            host_genome,
+            host_biomass,
+            p_escape,
+            ledger,
+        )
+        .map(|(sid, _)| sid)
+    }
+
+    /// Spatial-detritus variant returning `(Some(strain_id), overflow_to_detritus_umol)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn excise_from_host_spatial(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        host_id: u64,
+        cell: usize,
+        host_genome: &Genome,
+        host_biomass: &mut i64,
+        p_escape: f64,
+        ledger: &mut Ledger,
+    ) -> Result<(Option<u32>, i64), &'static str> {
+        self.excise_from_host_spatial_inner(
+            seed,
+            tick,
+            host_id,
+            cell,
+            host_genome,
+            host_biomass,
+            p_escape,
+            MIN_HOST_BIOMASS,
+            false,
+            ledger,
+        )
+    }
+
+    /// Floor-aware spatial de novo excision preserving at least `max(MIN_HOST_BIOMASS, min_structural_biomass + 2)`
+    /// and checking full `EXCISE_MASS_UMOL` packet affordability.
+    #[allow(clippy::too_many_arguments)]
+    pub fn excise_from_host_spatial_with_floor(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        host_id: u64,
+        cell: usize,
+        host_genome: &Genome,
+        host_biomass: &mut i64,
+        p_escape: f64,
+        min_structural_biomass: i64,
+        ledger: &mut Ledger,
+    ) -> Result<(Option<u32>, i64), &'static str> {
+        let floor = min_structural_biomass.max(0).saturating_add(2).max(MIN_HOST_BIOMASS);
+        self.excise_from_host_spatial_inner(
+            seed,
+            tick,
+            host_id,
+            cell,
+            host_genome,
+            host_biomass,
+            p_escape,
+            floor,
+            true,
+            ledger,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn excise_from_host_spatial_inner(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        host_id: u64,
+        cell: usize,
+        host_genome: &Genome,
+        host_biomass: &mut i64,
+        p_escape: f64,
+        floor: i64,
+        require_full_packet: bool,
+        ledger: &mut Ledger,
+    ) -> Result<(Option<u32>, i64), &'static str> {
+        if p_escape <= 0.0 || !p_escape.is_finite() {
+            return Ok((None, 0));
+        }
+        let u = strain::draw_f64(seed, tick, host_id, 0xE1C1);
+        if u >= p_escape {
+            return Ok((None, 0));
+        }
+        self.seed_excision_from_host_spatial_inner(
             seed,
             tick,
             host_id,
@@ -209,6 +300,8 @@ impl PathoWorld {
             host_genome,
             host_biomass,
             EXCISE_MASS_UMOL,
+            floor,
+            require_full_packet,
             ledger,
         )
     }
@@ -229,13 +322,104 @@ impl PathoWorld {
         release_umol: i64,
         ledger: &mut Ledger,
     ) -> Result<Option<u32>, &'static str> {
+        self.seed_excision_from_host_spatial(
+            seed,
+            tick,
+            host_id,
+            cell,
+            host_genome,
+            host_biomass,
+            release_umol,
+            ledger,
+        )
+        .map(|(sid, _)| sid)
+    }
+
+    /// Spatial-detritus variant returning `(Option<strain_id>, overflow_to_detritus_umol)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seed_excision_from_host_spatial(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        host_id: u64,
+        cell: usize,
+        host_genome: &Genome,
+        host_biomass: &mut i64,
+        release_umol: i64,
+        ledger: &mut Ledger,
+    ) -> Result<(Option<u32>, i64), &'static str> {
+        self.seed_excision_from_host_spatial_inner(
+            seed,
+            tick,
+            host_id,
+            cell,
+            host_genome,
+            host_biomass,
+            release_umol,
+            MIN_HOST_BIOMASS,
+            false,
+            ledger,
+        )
+    }
+
+    /// Floor-aware deterministic spatial excision requiring the full `release_umol` packet to be
+    /// affordable above `max(MIN_HOST_BIOMASS, min_structural_biomass + 2)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seed_excision_from_host_spatial_with_floor(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        host_id: u64,
+        cell: usize,
+        host_genome: &Genome,
+        host_biomass: &mut i64,
+        release_umol: i64,
+        min_structural_biomass: i64,
+        ledger: &mut Ledger,
+    ) -> Result<(Option<u32>, i64), &'static str> {
+        let floor = min_structural_biomass.max(0).saturating_add(2).max(MIN_HOST_BIOMASS);
+        self.seed_excision_from_host_spatial_inner(
+            seed,
+            tick,
+            host_id,
+            cell,
+            host_genome,
+            host_biomass,
+            release_umol,
+            floor,
+            true,
+            ledger,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seed_excision_from_host_spatial_inner(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        host_id: u64,
+        cell: usize,
+        host_genome: &Genome,
+        host_biomass: &mut i64,
+        release_umol: i64,
+        floor: i64,
+        require_full_packet: bool,
+        ledger: &mut Ledger,
+    ) -> Result<(Option<u32>, i64), &'static str> {
         if cell >= self.field.num_cells() {
             return Err("excision cell out of range");
         }
-        let avail = (*host_biomass - MIN_HOST_BIOMASS).max(0);
-        let mass = release_umol.min(avail);
+        let avail = (*host_biomass - floor).max(0);
+        let mass = if require_full_packet {
+            if release_umol <= 0 || avail < release_umol {
+                return Ok((None, 0));
+            }
+            release_umol
+        } else {
+            release_umol.min(avail)
+        };
         if mass <= 0 {
-            return Ok(None);
+            return Ok((None, 0));
         }
 
         let (key, neutral_seq) = host::excised_key_from_genome(seed, tick, host_id, host_genome);
@@ -249,15 +433,16 @@ impl PathoWorld {
         }
 
         let Some(strain_id) = self.arena.insert_excised(tick, key, neutral_seq, cargo) else {
-            return Ok(None);
+            return Ok((None, 0));
         };
 
         ledger.transfer(Pool::Living, Pool::Particles, Species::Organic, mass)?;
         *host_biomass -= mass;
-        self.field
+        let overflow = self
+            .field
             .deposit_particles(cell, strain_id, mass, ledger, Some(&mut self.arena))?;
         self.total_excisions += 1;
-        Ok(Some(strain_id))
+        Ok((Some(strain_id), overflow))
     }
 
     /// Directly inoculates a registered host with `load_umol` of an existing `strain_id`,
@@ -307,6 +492,18 @@ impl PathoWorld {
         host: &mut HostContext<'_>,
         ledger: &mut Ledger,
     ) -> Result<HostStepOutcome, &'static str> {
+        self.step_host_with_source(seed, tick, host, None, ledger)
+    }
+
+    /// Source-aware variant of [`Self::step_host`] tracking optional host `autotrophic_stock`.
+    pub fn step_host_with_source(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        host: &mut HostContext<'_>,
+        autotrophic_stock: Option<&mut f64>,
+        ledger: &mut Ledger,
+    ) -> Result<HostStepOutcome, &'static str> {
         let immune_on = self.immune_enabled;
         let payload_on = self.payload_enabled;
         let host_state = self
@@ -314,11 +511,12 @@ impl PathoWorld {
             .entry(host.host_id)
             .or_insert_with(|| HostPathoState::new(0.5, immune_on, payload_on));
 
-        let outcome = step_host_state(
+        let outcome = step_host_state_with_source(
             seed,
             tick,
             host_state,
             host,
+            autotrophic_stock,
             &mut self.arena,
             &mut self.field,
             ledger,
@@ -456,17 +654,78 @@ impl PathoWorld {
     where
         F: Fn(usize, usize) -> f64,
     {
+        self.step_field_advected_inner(
+            seed,
+            tick,
+            neighbors,
+            cell_env,
+            diffusivity,
+            advect_bias,
+            ledger,
+            None,
+        )
+    }
+
+    /// Spatial-detritus variant routing exact per-cell overflow & UV/thermal decay to `cell_detritus_deltas`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_field_advected_spatial<F>(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        neighbors: &[Vec<usize>],
+        cell_env: &[CellParticleEnv],
+        diffusivity: f64,
+        advect_bias: F,
+        ledger: &mut Ledger,
+        cell_detritus_deltas: &mut [i64],
+    ) -> Result<FieldStepStats, &'static str>
+    where
+        F: Fn(usize, usize) -> f64,
+    {
+        self.step_field_advected_inner(
+            seed,
+            tick,
+            neighbors,
+            cell_env,
+            diffusivity,
+            advect_bias,
+            ledger,
+            Some(cell_detritus_deltas),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_field_advected_inner<F>(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        neighbors: &[Vec<usize>],
+        cell_env: &[CellParticleEnv],
+        diffusivity: f64,
+        advect_bias: F,
+        ledger: &mut Ledger,
+        mut cell_detritus_deltas: Option<&mut [i64]>,
+    ) -> Result<FieldStepStats, &'static str>
+    where
+        F: Fn(usize, usize) -> f64,
+    {
         let _span = tracing::trace_span!("patho_field").entered();
-        let (transported_umol, overflow_to_detritus_umol) = self.field.transport(
+        let (transported_umol, overflow_to_detritus_umol) = self.field.transport_spatial(
             neighbors,
             diffusivity,
             advect_bias,
             ledger,
             Some(&mut self.arena),
+            cell_detritus_deltas.as_deref_mut(),
         )?;
-        let decayed_to_detritus_umol =
-            self.field
-                .decay(seed, tick, cell_env, ledger, Some(&mut self.arena))?;
+        let decayed_to_detritus_umol = self.field.decay_spatial(
+            seed,
+            tick,
+            cell_env,
+            ledger,
+            Some(&mut self.arena),
+            cell_detritus_deltas,
+        )?;
         let pruned_strains = if self.arena.active_count() >= (STRAIN_CAP * 7) / 8 {
             self.arena.prune_coalescent(tick)
         } else {
@@ -689,6 +948,7 @@ mod tests {
                     cell: 0,
                     genome: &mut genome,
                     biomass: &mut biomass,
+                    min_structural_biomass: 2,
                     atp: &mut atp,
                     stress: 0.0,
                     uv_transmittance: 0.0,
@@ -795,6 +1055,8 @@ mod tests {
                     loci: vec![GeneLocus {
                         innovation: (i as u32) + 1,
                         weights: [4000, -2000, 1000, 0, 0, 0, 0, 0],
+                        neural_cis: [[0; 8]; 2],
+                        neural_flip_mask: 0,
                     }],
                     ..Genome::default()
                 },
@@ -854,6 +1116,7 @@ mod tests {
                     cell: h.cell,
                     genome: &mut h.genome,
                     biomass: &mut h.biomass,
+                    min_structural_biomass: 2,
                     atp: &mut h.atp,
                     stress: 0.15,
                     uv_transmittance: 0.1,
@@ -988,6 +1251,7 @@ mod tests {
                 cell: 0,
                 genome: &mut genome,
                 biomass: &mut biomass,
+                min_structural_biomass: 2,
                 atp: &mut atp,
                 stress: 0.0,
                 uv_transmittance: 0.0,
@@ -1081,6 +1345,7 @@ mod tests {
                         cell: 0,
                         genome: &mut genome,
                         biomass: &mut biomass,
+                        min_structural_biomass: 2,
                         atp: &mut atp,
                         stress: 0.0,
                         uv_transmittance: 0.0,
@@ -1121,6 +1386,7 @@ mod tests {
                         cell: 1,
                         genome: &mut genome,
                         biomass: &mut biomass,
+                        min_structural_biomass: 2,
                         atp: &mut atp,
                         stress: 0.0,
                         uv_transmittance: 0.0,
@@ -1215,6 +1481,7 @@ mod tests {
                 cell: 0,
                 genome: &mut genome,
                 biomass: &mut biomass,
+                min_structural_biomass: 2,
                 atp: &mut atp,
                 stress: 0.0,
                 uv_transmittance: 0.0,
@@ -1249,6 +1516,8 @@ mod tests {
         let marked_locus = GeneLocus {
             innovation: 777,
             weights: [14_000, -10_000, 8_000, 0, 0, 0, 0, 0],
+            neural_cis: [[0; 8]; 2],
+            neural_flip_mask: 0,
         };
 
         // 1. Enabled path: donor -> packaged mobile packet -> recipient genome & expressed trait change.
@@ -1340,6 +1609,7 @@ mod tests {
                 cell: 1,
                 genome: &mut recipient_genome,
                 biomass: &mut rec_bio,
+                min_structural_biomass: 2,
                 atp: &mut rec_atp,
                 stress: 0.0,
                 uv_transmittance: 0.0,
@@ -1430,6 +1700,7 @@ mod tests {
                 cell: 1,
                 genome: &mut rec_off_genome,
                 biomass: &mut rec_off_bio,
+                min_structural_biomass: 2,
                 atp: &mut rec_off_atp,
                 stress: 0.0,
                 uv_transmittance: 0.0,
@@ -1485,6 +1756,7 @@ mod tests {
                 cell: 0,
                 genome: &mut genome,
                 biomass: &mut biomass,
+                min_structural_biomass: 2,
                 atp: &mut atp,
                 stress: 0.20,
                 uv_transmittance: 0.10,
@@ -1510,6 +1782,7 @@ mod tests {
                 cell: 0,
                 genome: &mut genome,
                 biomass: &mut biomass,
+                min_structural_biomass: 2,
                 atp: &mut atp,
                 stress: 0.80,
                 uv_transmittance: 0.20,
@@ -1720,6 +1993,7 @@ mod tests {
                     cell: 0,
                     genome: &mut genome,
                     biomass: &mut bio,
+                    min_structural_biomass: 2,
                     atp: &mut atp,
                     stress: 0.1,
                     uv_transmittance: 0.1,
@@ -1741,5 +2015,279 @@ mod tests {
         assert_eq!(l1, l2, "identical seed replay must produce bit-exact Ledger");
         let omega = w1.arena.omega_summary();
         assert!(omega.weighted_omega.is_finite());
+    }
+
+    #[test]
+    fn multicellular_structural_biomass_floor_and_lethal_precedence() {
+        // 1. Hijacking stops cleanly at S + 2 (= 12 for 5-node S = 10) without dropping below floor.
+        {
+            let mut ledger = make_ledger(14, 1_000);
+            let initial_atoms = ledger.totals();
+            let mut world = PathoWorld::new(2);
+            world.set_immune_enabled(false);
+            let mut genome = Genome::default();
+            let mut biomass = 14i64;
+            let mut atp = 100.0;
+            let strain = MobileStrain {
+                id: 0,
+                parent_id: 0,
+                born_tick: 0,
+                key: !genome.surface_tags[0],
+                neutral_seq: 0,
+                mut_rate: 0.0,
+                hijack_rate: 0.25,
+                burst_threshold: 200,
+                latency_prob: 0.0,
+                stress_excision_threshold: 0.9,
+                cargo: [None, None],
+                active_hosts: 0,
+                field_mass: 0,
+                key_substitutions: 0,
+                neutral_substitutions: 0,
+            };
+            let sid = world.arena.insert_custom(strain).unwrap();
+            world
+                .inoculate_host(1, sid, 12, false, Pool::Detritus, &mut ledger)
+                .unwrap();
+            for tick in 1..=25u64 {
+                let mut ctx = HostContext {
+                    host_id: 1,
+                    cell: 0,
+                    genome: &mut genome,
+                    biomass: &mut biomass,
+                    min_structural_biomass: 10,
+                    atp: &mut atp,
+                    stress: 0.0,
+                    uv_transmittance: 0.0,
+                };
+                let out = world.step_host(123, tick, &mut ctx, &mut ledger).unwrap();
+                assert!(out.lethal_cause.is_none());
+                assert!(biomass >= 12, "hijacking breached S+2=12 floor: bio={biomass}");
+            }
+            assert_eq!(biomass, 12, "expected hijacking to saturate exactly at S+2=12");
+            assert_eq!(ledger.totals(), initial_atoms);
+            world.audit(&ledger).unwrap();
+        }
+
+        // 2. Burst rupture lowering biomass from 12 -> 7 (<= S = 10) returns ViralLysis and skips memory.
+        {
+            let mut ledger = make_ledger(12, 1_000);
+            let mut world = PathoWorld::new(2);
+            let mut genome = Genome::default();
+            let mut biomass = 12i64;
+            let mut atp = 100.0;
+            let key = !genome.surface_tags[0];
+            let mut strain = MobileStrain::new_excised(0, 0, key, 0, [None, None]);
+            strain.hijack_rate = 0.20;
+            strain.burst_threshold = 20;
+            strain.latency_prob = 0.0;
+            let sid = world.arena.insert_custom(strain).unwrap();
+            world
+                .inoculate_host(1, sid, 20, false, Pool::Detritus, &mut ledger)
+                .unwrap();
+            let mut ctx = HostContext {
+                host_id: 1,
+                cell: 0,
+                genome: &mut genome,
+                biomass: &mut biomass,
+                min_structural_biomass: 10,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = world.step_host(456, 1, &mut ctx, &mut ledger).unwrap();
+            assert_eq!(biomass, 7);
+            assert_eq!(out.lethal_cause, Some(DeathCause::ViralLysis));
+            assert!(world.hosts[&1].best_memory_match(key).is_none());
+            world.audit(&ledger).unwrap();
+        }
+
+        // 3. Autoimmunity dropping biomass <= S (= 10) sets Autoimmune and preserves first-cause precedence over later burst.
+        {
+            let mut ledger = make_ledger(11, 1_000);
+            let mut world = PathoWorld::new(2);
+            let mut genome = Genome::default();
+            let mut biomass = 11i64;
+            let mut atp = 100.0;
+            let hstate = world.ensure_host(1);
+            hstate.immune_investment = 0.9;
+            hstate.memory[0] = !genome.self_tag;
+            hstate.memory_strength[0] = 1.0;
+
+            let mut strain = MobileStrain::new_excised(0, 0, !genome.surface_tags[0], 0, [None, None]);
+            strain.burst_threshold = 20;
+            strain.latency_prob = 0.0;
+            let sid = world.arena.insert_custom(strain).unwrap();
+            world
+                .inoculate_host(1, sid, 20, false, Pool::Detritus, &mut ledger)
+                .unwrap();
+            let mut ctx = HostContext {
+                host_id: 1,
+                cell: 0,
+                genome: &mut genome,
+                biomass: &mut biomass,
+                min_structural_biomass: 10,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = world.step_host(789, 1, &mut ctx, &mut ledger).unwrap();
+            assert!(out.autoimmune_damage > 0.0);
+            assert_eq!(out.bursts, 1);
+            assert_eq!(out.lethal_cause, Some(DeathCause::Autoimmune));
+            world.audit(&ledger).unwrap();
+        }
+
+        // 4. Floor-aware excision requires full packet affordability above S + 2 (= 12 for S = 10).
+        {
+            let mut ledger = make_ledger(16, 100);
+            let initial_atoms = ledger.totals();
+            let mut world = PathoWorld::new(2);
+            let genome = Genome::default();
+            let mut bio_short = 15i64;
+            let res_short = world
+                .seed_excision_from_host_spatial_with_floor(
+                    99,
+                    1,
+                    1,
+                    0,
+                    &genome,
+                    &mut bio_short,
+                    EXCISE_MASS_UMOL,
+                    10,
+                    &mut ledger,
+                )
+                .unwrap();
+            assert_eq!(res_short, (None, 0));
+            assert_eq!(bio_short, 15);
+            assert_eq!(world.total_excisions, 0);
+
+            let mut bio_ok = 16i64;
+            let res_ok = world
+                .seed_excision_from_host_spatial_with_floor(
+                    99,
+                    1,
+                    2,
+                    0,
+                    &genome,
+                    &mut bio_ok,
+                    EXCISE_MASS_UMOL,
+                    10,
+                    &mut ledger,
+                )
+                .unwrap();
+            assert!(res_ok.0.is_some());
+            assert_eq!(bio_ok, 12);
+            assert_eq!(ledger.totals(), initial_atoms);
+            world.audit(&ledger).unwrap();
+        }
+    }
+
+    #[test]
+    fn viral_hijack_bounded_by_host_atp() {
+        let mut strain = MobileStrain::new_excised(0, 0, 0xAAAA_5555, 0, [None, None]);
+        strain.hijack_rate = 0.45;
+        strain.burst_threshold = 200;
+        strain.latency_prob = 0.0;
+
+        // Zero ATP -> strictly zero hijack transfer.
+        {
+            let mut ledger = make_ledger(100, 100);
+            let mut world = PathoWorld::new(5);
+            let sid = world.arena.insert_custom(strain.clone()).unwrap();
+            world
+                .inoculate_host(1, sid, 20, false, Pool::Detritus, &mut ledger)
+                .unwrap();
+            let mut genome = Genome::default();
+            let mut biomass = 100i64;
+            let mut atp = 0.0f64;
+            let mut ctx = HostContext {
+                host_id: 1,
+                cell: 0,
+                genome: &mut genome,
+                biomass: &mut biomass,
+                min_structural_biomass: 10,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = world.step_host(1, 10, &mut ctx, &mut ledger).unwrap();
+            assert_eq!(out.hijacked_umol, 0, "zero ATP must block viral hijacking");
+            assert_eq!(biomass, 100);
+        }
+
+        // 0.50 mJ (500 uJ) ATP -> at most 2 umol hijack, paying exact 0.25 mJ per umol.
+        {
+            let mut ledger = make_ledger(100, 100);
+            let mut world = PathoWorld::new(5);
+            let sid = world.arena.insert_custom(strain).unwrap();
+            world
+                .inoculate_host(1, sid, 20, false, Pool::Detritus, &mut ledger)
+                .unwrap();
+            let mut genome = Genome::default();
+            let mut biomass = 100i64;
+            let mut atp = 0.50f64;
+            let mut ctx = HostContext {
+                host_id: 1,
+                cell: 0,
+                genome: &mut genome,
+                biomass: &mut biomass,
+                min_structural_biomass: 10,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = world.step_host(1, 10, &mut ctx, &mut ledger).unwrap();
+            assert!(out.hijacked_umol <= 2, "hijacked={}", out.hijacked_umol);
+            assert!(out.atp_cost >= 0.25 * (out.hijacked_umol as f64) - 1e-12);
+        }
+    }
+
+    #[test]
+    fn host_biomass_transactions_preserve_autotrophic_stock_bounds() {
+        let mut ledger = make_ledger(60, 200);
+        let mut world = PathoWorld::new(9);
+        let mut genome = Genome::default();
+        let mut strain = MobileStrain::new_excised(0, 0, !genome.surface_tags[0], 0, [None, None]);
+        strain.hijack_rate = 0.30;
+        strain.burst_threshold = 24;
+        strain.latency_prob = 0.0;
+        let sid = world.arena.insert_custom(strain).unwrap();
+        world
+            .inoculate_host(1, sid, 12, false, Pool::Detritus, &mut ledger)
+            .unwrap();
+        let hs = world.ensure_host(1);
+        hs.immune_enabled = true;
+        hs.immune_investment = 0.9;
+        hs.memory[0] = !genome.self_tag;
+        hs.memory_strength[0] = 0.8;
+
+        let mut biomass = 60i64;
+        let mut autotrophic_stock = 60.0f64;
+        let mut atp = 100.0f64;
+        for t in 1..=25u64 {
+            if biomass <= 0 {
+                break;
+            }
+            let mut ctx = HostContext {
+                host_id: 1,
+                cell: 0,
+                genome: &mut genome,
+                biomass: &mut biomass,
+                min_structural_biomass: 10,
+                atp: &mut atp,
+                stress: 0.2,
+                uv_transmittance: 0.1,
+            };
+            let _ = world
+                .step_host_with_source(9, t, &mut ctx, Some(&mut autotrophic_stock), &mut ledger)
+                .unwrap();
+            assert!(
+                autotrophic_stock.is_finite()
+                    && autotrophic_stock >= 0.0
+                    && autotrophic_stock <= biomass.max(0) as f64 + 1e-12,
+                "tick={t} autotrophic_stock={autotrophic_stock} > biomass={biomass}"
+            );
+        }
     }
 }

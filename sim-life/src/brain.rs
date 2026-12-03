@@ -97,7 +97,14 @@ impl SegmentCpg {
         let drive = if drive.is_finite() { drive } else { 0.0 };
         let d = drive.abs().clamp(0.0, 1.0);
         self.omega = std::f64::consts::TAU * CPG_BASE_HZ * (1.0 + 0.28 * d);
-        self.phase = (self.phase + self.omega * dt).rem_euclid(std::f64::consts::TAU);
+        let p_next = self.phase + self.omega * dt;
+        self.phase = if p_next >= 0.0 && p_next < std::f64::consts::TAU {
+            p_next
+        } else if p_next >= std::f64::consts::TAU && p_next < 2.0 * std::f64::consts::TAU {
+            p_next - std::f64::consts::TAU
+        } else {
+            p_next.rem_euclid(std::f64::consts::TAU)
+        };
         self.amplitude = fast_tanh(2.5 * d);
         self.turn = if turn.is_finite() { turn.clamp(-1.0, 1.0) } else { 0.0 };
         // Exact angle-addition recurrence for `sin(phase - i * phase_lag)`: 1 sin + 1 cos
@@ -133,7 +140,7 @@ pub struct PredictiveForebrain {
     pub predicted: f64,
     pub error: f64,
     pub state: f64,
-    /// Strictly local passive RC temporal trace of retinal bilateral contrast (zero sign bias).
+    /// Strictly local passive RC temporal trace of filtered bilateral retinal contrast (zero sign bias).
     #[serde(default)]
     pub optomotor_int: f64,
     /// Evolvable, 3-factor-plastic local sensorimotor reflex matrix `W_reflex` (`4 x 8`) acting on
@@ -279,38 +286,75 @@ impl PredictiveForebrain {
         if g.loci.is_empty() {
             return brain;
         }
-        let mut sum_w = [0.0f64; 8];
-        let mut dup_count = 0usize;
+        let mut sum_w_act = [[0.0f64; 8]; N_ACT];
+        let mut act_cnt = [0usize; N_ACT];
         for l in &g.loci {
             if l.innovation >= 2 {
-                dup_count += 1;
-                let a0 = (l.innovation as usize) % N_ACT;
-                let a1 = (a0 + 1) % N_ACT;
-                let parity0 = if ((l.innovation >> 2) & 1) == 0 { 1.0 } else { -1.0 };
-                let parity1 = if ((l.innovation >> 3) & 1) == 0 { 1.0 } else { -1.0 };
+                // Keep legacy low-nibble parity `(inn >> 2) & 1` for `w_val`,
+                // while decorrelating direct reflex + routed `w_act` motor channels `(a0, a1)` and signs
+                // across disjoint upper bits (`4..=23`) from DevGRN's low nibble (`inn % 16`).
+                let leg_p0 = if ((l.innovation >> 2) & 1) == 0 { 1.0 } else { -1.0 };
+                let a0 = ((l.innovation >> 4) as usize) % N_ACT;
+                let step = 1 + ((((l.innovation >> 6) & 0xFFFF) * (N_ACT as u32 - 1)) >> 16) as usize;
+                let a1 = (a0 + step) % N_ACT;
+                let parity0 = if ((l.innovation >> 22) & 1) == 0 { 1.0 } else { -1.0 };
+                let parity1 = if ((l.innovation >> 23) & 1) == 0 { 1.0 } else { -1.0 };
+                act_cnt[a0] += 1;
+                act_cnt[a1] += 1;
                 for k in 0..N_AFF {
-                    sum_w[k] += parity0 * (f64::from(l.weights[k]) / 32768.0);
-                    let d0 = parity0 * 0.95 * (f64::from(l.weights[k]) / 16384.0);
+                    let w0 = f64::from(l.effective_neural_weight(0, k));
+                    let w1 = f64::from(l.effective_neural_weight(1, k));
+                    sum_w_act[a0][k] += parity0 * (w0 / 32768.0);
+                    sum_w_act[a1][k] += parity1 * (w1 / 32768.0);
+                    // Keep optical pathways (`lr_light`, `optomotor_int`) polarity-coherent on bit 24
+                    // while preserving independent chemical polarity on bit 26 (exact 50/50 parity).
+                    let ch_sign = match k {
+                        2 | 3 => {
+                            if ((l.innovation >> 24) & 1) == 0 {
+                                1.0
+                            } else {
+                                -1.0
+                            }
+                        }
+                        5 => {
+                            if ((l.innovation >> 26) & 1) == 0 {
+                                1.0
+                            } else {
+                                -1.0
+                            }
+                        }
+                        _ => 1.0,
+                    };
+                    let mut d0 = parity0 * ch_sign * 0.95 * (w0 / 16384.0);
+                    if (k == 0 || k == 1) && a0 == 1 {
+                        // Prevent non-directional scalar inputs (`const`, `1 - reserves`) from locking turn rudder.
+                        d0 *= 0.15;
+                    }
                     brain.w_reflex[a0][k] =
                         (f64::from(brain.w_reflex[a0][k]) + d0).clamp(-2.5, 2.5) as f32;
-                    let d1 = parity1 * 0.65 * (f64::from(l.weights[(k + 4) & 7]) / 16384.0);
+                    let mut d1 = parity1 * ch_sign * 0.65 * (w1 / 16384.0);
+                    if (k == 0 || k == 1) && a1 == 1 {
+                        d1 *= 0.15;
+                    }
                     brain.w_reflex[a1][k] =
                         (f64::from(brain.w_reflex[a1][k]) + d1).clamp(-2.5, 2.5) as f32;
                 }
                 let v_slot = (l.innovation as usize) % 3;
                 brain.w_val[v_slot] = (brain.w_val[v_slot]
-                    + parity0 * 0.35 * (f64::from(l.weights[0]) / 16384.0))
+                    + leg_p0 * 0.35 * (f64::from(l.weights[0]) / 16384.0))
                     .clamp(-0.8, 0.8);
             }
         }
-        if dup_count > 0 {
-            let inv_d = 1.0 / (dup_count as f64);
-            for v in &mut sum_w {
-                *v *= inv_d;
-            }
-            for a in 0..N_ACT {
+        if act_cnt[1] > 1 {
+            let inv1 = 1.0 / (act_cnt[1] as f32);
+            brain.w_reflex[1][0] *= inv1;
+            brain.w_reflex[1][1] *= inv1;
+        }
+        for a in 0..N_ACT {
+            if act_cnt[a] > 0 {
+                let inv_c = 1.0 / (act_cnt[a] as f64);
                 for j in 0..N_LAT {
-                    let g_w = sum_w[(j + a * 2) % 8];
+                    let g_w = sum_w_act[a][(j + a * 2) % 8] * inv_c;
                     brain.w_act[a][j] = (0.30 * g_w).clamp(-0.35, 0.35) as f32;
                 }
             }
@@ -385,6 +429,32 @@ impl PredictiveForebrain {
         plan_horizon: u8,
         dt: f64,
     ) {
+        self.observe_full_split_eta(
+            s_in,
+            previous_action,
+            eta,
+            eta,
+            neuromod_gain,
+            plan_horizon,
+            dt,
+        );
+    }
+
+    /// Diagnostic/ablation variant of [`observe_full`] that separates forward sensory predictor
+    /// plasticity (`pred_eta` on `w_pred`, `b_s`) from 3-factor motor policy/reflex plasticity
+    /// (`policy_eta` on `w_act`, `w_reflex`). When `pred_eta == policy_eta == eta`, matches
+    /// [`observe_full`] bit-for-bit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_full_split_eta(
+        &mut self,
+        s_in: &LocalSensoryInput,
+        previous_action: [f64; N_ACT],
+        pred_eta: f64,
+        policy_eta: f64,
+        neuromod_gain: f64,
+        plan_horizon: u8,
+        dt: f64,
+    ) {
         let s_t = encode_local_sensory(s_in);
 
         // 1. Prior latent prediction & sensory prediction.
@@ -422,12 +492,13 @@ impl PredictiveForebrain {
 
         // 5. Local delta-rule forward model learning + 3-factor policy update.
         let mod_gate = (neuromod_gain.clamp(0.0, 2.0) * (m_ne.abs() + m_da.abs()).min(1.0)).clamp(0.0, 1.0);
-        let eff_eta = eta.clamp(0.0, 0.25) * mod_gate;
+        let eff_pred_eta = pred_eta.clamp(0.0, 0.25) * mod_gate;
+        let eff_pol_gate = policy_eta.clamp(0.0, 0.25) * mod_gate;
         let mut dw_sq = 0.0;
-        if eff_eta > 0.0 {
+        if eff_pred_eta > 0.0 {
             for i in 0..N_SENS {
                 let ei = eps[i];
-                let step_i = eff_eta * ei;
+                let step_i = eff_pred_eta * ei;
                 self.b_s[i] = (self.b_s[i] + 0.35 * step_i).clamp(-2.5, 2.5);
                 let row = &mut self.w_pred[i];
                 for j in 0..N_LAT {
@@ -436,21 +507,27 @@ impl PredictiveForebrain {
                     row[j] = (f64::from(row[j]) + dw).clamp(-3.5, 3.5) as f32;
                 }
             }
+        }
+        if eff_pol_gate > 0.0 {
             // 3-factor eligibility updates for latent motor policy `w_act` and local reflex matrix
             // `w_reflex`, gated strictly by zero-mean interoceptive dopamine `m_da`.
-            let eta_c = eta.clamp(0.0, 0.25);
+            // Homeostatic normalization scales strictly with `|m_policy|` so idle ticks with `m_da == 0`
+            // never erode evolved heritable reflexes.
+            let eta_c = policy_eta.clamp(0.0, 0.25);
             let m_policy = m_da * neuromod_gain.clamp(0.0, 2.0);
+            let decay_act = 1.0 - (0.002 * m_policy.abs() * eta_c).min(0.004);
+            let decay_ref = 1.0 - (0.001 * m_policy.abs() * eta_c).min(0.002);
             for a in 0..N_ACT {
                 for j in 0..N_LAT {
                     let dw = (0.04 * eta_c * m_policy * f64::from(self.elig_act[a][j]))
                         .clamp(-0.02, 0.02);
-                    let w_next = f64::from(self.w_act[a][j]) * 0.999 + dw;
+                    let w_next = f64::from(self.w_act[a][j]) * decay_act + dw;
                     self.w_act[a][j] = w_next.clamp(-2.0, 2.0) as f32;
                 }
                 for k in 0..N_AFF {
                     let dw = (0.10 * eta_c * m_policy * f64::from(self.elig_reflex[a][k]))
                         .clamp(-0.03, 0.03);
-                    let w_next = f64::from(self.w_reflex[a][k]) * 0.9995 + dw;
+                    let w_next = f64::from(self.w_reflex[a][k]) * decay_ref + dw;
                     self.w_reflex[a][k] = w_next.clamp(-2.5, 2.5) as f32;
                 }
             }
@@ -523,6 +600,121 @@ impl PredictiveForebrain {
         self.state = self.z[0];
     }
 
+    #[inline]
+    fn score_candidate_scalar(&self, cand: &[f64; N_ACT], k_steps: usize) -> f64 {
+        let mut z_sim = self.z;
+        let mut val = 0.0;
+        for step in 0..k_steps {
+            let discount = libm::pow(0.9, step as f64);
+            z_sim = self.predict_latent(&z_sim, cand);
+            let s_sim = self.predict_sensory(&z_sim);
+            // Basal internal ATP homeostasis (`s_sim[14]`) plus genome-evolved external cue weights.
+            let v = s_sim[14]
+                + self.w_val[0] * s_sim[0]
+                + self.w_val[1] * s_sim[12]
+                + self.w_val[2] * s_sim[15];
+            val += discount * v;
+        }
+        val
+    }
+
+    #[inline]
+    fn score_candidate_traj(&self, cand: &[f64; N_ACT], k_steps: usize) -> Vec<[f64; N_SENS]> {
+        let mut z_sim = self.z;
+        let mut traj = Vec::with_capacity(k_steps);
+        for _step in 0..k_steps {
+            z_sim = self.predict_latent(&z_sim, cand);
+            let s_sim = self.predict_sensory(&z_sim);
+            traj.push(s_sim);
+        }
+        traj
+    }
+
+    /// Unified candidate selector shared by [`imagine_rollout_scored`] and [`imagine_rollout`]:
+    /// resolves exact ties identically across candidate permutations and mirror reflections, and
+    /// scores any neutral midpoint directly instead of borrowing a turning candidate's score.
+    fn select_rollout_winner(
+        &self,
+        candidates: &[[f64; N_ACT]],
+        vals: &[f64],
+        k_steps: usize,
+    ) -> ([f64; N_ACT], f64, f64) {
+        let val_0 = vals[0];
+        let v_max = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        const TIE_TOL: f64 = 1e-12;
+        let n_c = candidates.len();
+
+        // Check for a symmetric ±turn pair tied at the optimum (`v_max`).
+        let mut sym_mid: Option<[f64; N_ACT]> = None;
+        for i in 0..n_c {
+            if vals[i] < v_max - TIE_TOL {
+                continue;
+            }
+            for j in (i + 1)..n_c {
+                if vals[j] < v_max - TIE_TOL {
+                    continue;
+                }
+                let ci = candidates[i];
+                let cj = candidates[j];
+                if (ci[0] - cj[0]).abs() <= TIE_TOL
+                    && (ci[2] - cj[2]).abs() <= TIE_TOL
+                    && (ci[3] - cj[3]).abs() <= TIE_TOL
+                    && (ci[1] - cj[1]).abs() > TIE_TOL
+                {
+                    let mid = [
+                        0.5 * (ci[0] + cj[0]),
+                        0.5 * (ci[1] + cj[1]),
+                        0.5 * (ci[2] + cj[2]),
+                        0.5 * (ci[3] + cj[3]),
+                    ];
+                    let replace = sym_mid.map_or(true, |cur| mid[1].abs() < cur[1].abs() - TIE_TOL);
+                    if replace {
+                        sym_mid = Some(mid);
+                    }
+                }
+            }
+        }
+        if let Some(neutral) = sym_mid {
+            // Evaluate `neutral` honestly; only prefer a non-paired tied candidate if one exists with
+            // strictly smaller `|turn|` at `v_max` (100% candidate-order permutation invariant!).
+            let val_neutral = self.score_candidate_scalar(&neutral, k_steps);
+            for (idx, cand) in candidates.iter().enumerate() {
+                if vals[idx] >= v_max - TIE_TOL
+                    && cand[1].abs() < neutral[1].abs() - TIE_TOL
+                {
+                    return (*cand, vals[idx], val_0);
+                }
+            }
+            return (neutral, val_neutral, val_0);
+        }
+
+        // Otherwise pick the permutation-invariant best tied candidate (highest score, breaking
+        // remaining exact ties by smallest `|turn|`, then smallest `|turn|`, largest `drive`).
+        let mut best_idx = 0usize;
+        for idx in 1..n_c {
+            let cur = candidates[best_idx];
+            let cand = candidates[idx];
+            let dv = vals[idx] - vals[best_idx];
+            let better = if dv > TIE_TOL {
+                true
+            } else if dv.abs() <= TIE_TOL {
+                if (cand[1].abs() - cur[1].abs()).abs() > TIE_TOL {
+                    cand[1].abs() < cur[1].abs()
+                } else if (cand[0] - cur[0]).abs() > TIE_TOL {
+                    cand[0] > cur[0]
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if better {
+                best_idx = idx;
+            }
+        }
+        (candidates[best_idx], vals[best_idx], val_0)
+    }
+
     /// Zero-allocation internal rollout scorer returning `(best_action, best_val, val_0)` for
     /// confidence-gated planning inside `observe_full`.
     fn imagine_rollout_scored(
@@ -534,31 +726,12 @@ impl PredictiveForebrain {
         if candidates.is_empty() || k_steps == 0 {
             return (self.action_vec, 0.0, 0.0);
         }
-        let mut best_val = f64::NEG_INFINITY;
-        let mut best_act = candidates[0];
-        let mut val_0 = 0.0;
-        for (idx, &cand) in candidates.iter().enumerate() {
-            let mut z_sim = self.z;
-            let mut val = 0.0;
-            for step in 0..k_steps {
-                let discount = libm::pow(0.9, step as f64);
-                z_sim = self.predict_latent(&z_sim, &cand);
-                let s_sim = self.predict_sensory(&z_sim);
-                let v = s_sim[14]
-                    + self.w_val[0] * s_sim[0]
-                    + self.w_val[1] * s_sim[12]
-                    + self.w_val[2] * s_sim[15];
-                val += discount * v;
-            }
-            if idx == 0 {
-                val_0 = val;
-            }
-            if val > best_val {
-                best_val = val;
-                best_act = cand;
-            }
+        let n_c = candidates.len().min(8);
+        let mut vals = [f64::NEG_INFINITY; 8];
+        for (idx, cand) in candidates.iter().take(n_c).enumerate() {
+            vals[idx] = self.score_candidate_scalar(cand, k_steps);
         }
-        (best_act, best_val, val_0)
+        self.select_rollout_winner(&candidates[..n_c], &vals[..n_c], k_steps)
     }
 
     /// Sandboxed open-loop imagination rollout for `horizon in 1..=3` ticks purely inside the
@@ -573,32 +746,12 @@ impl PredictiveForebrain {
         if candidates.is_empty() || k_steps == 0 {
             return (self.action_vec, Vec::new());
         }
-        let mut best_val = f64::NEG_INFINITY;
-        let mut best_act = candidates[0];
-        let mut best_traj = Vec::new();
-
-        for &cand in candidates {
-            let mut z_sim = self.z;
-            let mut val = 0.0;
-            let mut traj = Vec::with_capacity(k_steps);
-            for step in 0..k_steps {
-                let discount = libm::pow(0.9, step as f64);
-                z_sim = self.predict_latent(&z_sim, &cand);
-                let s_sim = self.predict_sensory(&z_sim);
-                // Basal internal ATP homeostasis (`s_sim[14]`) plus genome-evolved external cue weights.
-                let v = s_sim[14]
-                    + self.w_val[0] * s_sim[0]
-                    + self.w_val[1] * s_sim[12]
-                    + self.w_val[2] * s_sim[15];
-                val += discount * v;
-                traj.push(s_sim);
-            }
-            if val > best_val {
-                best_val = val;
-                best_act = cand;
-                best_traj = traj;
-            }
-        }
+        let vals: Vec<f64> = candidates
+            .iter()
+            .map(|c| self.score_candidate_scalar(c, k_steps))
+            .collect();
+        let (best_act, _, _) = self.select_rollout_winner(candidates, &vals, k_steps);
+        let best_traj = self.score_candidate_traj(&best_act, k_steps);
         (best_act, best_traj)
     }
 
@@ -722,5 +875,408 @@ mod tests {
         let (best, traj) = brain.imagine_rollout(&candidates, 3);
         assert_eq!(traj.len(), 3);
         assert!(best[0] > 0.0, "imagined rollout should prefer predicted higher reserves");
+    }
+
+    #[test]
+    fn reflex_routing_bits_are_disjoint_balanced_and_orthogonal_to_devgrn() {
+        // Exhaustively verify over all 2^12 sampled combinations across bits 0..23 (4 signs x
+        // 4 primary channels x step boundaries x all 16 DevGRN nibbles) that:
+        // (1) a0 != a1 always,
+        // (2) all 16 DevGRN nibbles reach all 4 motor channels (drive/turn/bite/signal), and
+        // (3) conditional on every (inn % 16, a0, step) bucket, (parity0, parity1) hits 25/25/25/25%.
+        let mut sign_counts = [[0usize; 4]; 16];
+        let mut pair_counts = [[[0usize; N_ACT]; N_ACT]; 16];
+        for low in 0..16u32 {
+            for a0_bits in 0..4u32 {
+                // Sample across all 3 Lemire multiply-high buckets in bits 6..=21.
+                for step_sample in [0u32, 10_922, 21_845, 21_846, 32_768, 43_690, 43_691, 54_613, 65_535] {
+                    for sign_bits in 0..4u32 {
+                        let inn = 16
+                            + low
+                            + (a0_bits << 4)
+                            + (step_sample << 6)
+                            + (sign_bits << 22);
+                        let mut g = crate::development::basal(false);
+                        g.loci.push(protocol::GeneLocus {
+                            innovation: inn,
+                            weights: [16_384; 8],
+                            neural_cis: [[0; 8]; 2],
+                            neural_flip_mask: 0,
+                        });
+                        let b = PredictiveForebrain::from_genome(&g);
+                        let active_rows: Vec<usize> = (0..N_ACT)
+                            .filter(|&a| b.w_reflex[a][4].abs() > 1e-4)
+                            .collect();
+                        assert_eq!(active_rows.len(), 2, "inn={inn} active={active_rows:?}");
+                        let mut a0_found = None;
+                        let mut a1_found = None;
+                        for &a in &active_rows {
+                            let v = b.w_reflex[a][4];
+                            if (v.abs() - 0.95).abs() < 1e-4 {
+                                a0_found = Some((a, v > 0.0));
+                                if a == 1 {
+                                    assert!((b.w_reflex[1][0].abs() - 0.1425).abs() < 1e-4);
+                                    assert!((b.w_reflex[1][1].abs() - 0.1425).abs() < 1e-4);
+                                }
+                            } else if (v.abs() - 0.65).abs() < 1e-4 {
+                                a1_found = Some((a, v > 0.0));
+                                if a == 1 {
+                                    assert!((b.w_reflex[1][0].abs() - 0.0975).abs() < 1e-4);
+                                    assert!((b.w_reflex[1][1].abs() - 0.0975).abs() < 1e-4);
+                                }
+                            } else {
+                                panic!("unexpected magnitude {v} on inn={inn}");
+                            }
+                        }
+                        let (a0, p0) = a0_found.unwrap();
+                        let (a1, p1) = a1_found.unwrap();
+                        assert_ne!(a0, a1);
+                        pair_counts[low as usize][a0][a1] += 1;
+                        let s_idx = usize::from(!p0) * 2 + usize::from(!p1);
+                        sign_counts[low as usize][s_idx] += 1;
+                    }
+                }
+            }
+            for a0 in 0..N_ACT {
+                for a1 in 0..N_ACT {
+                    if a0 == a1 {
+                        assert_eq!(pair_counts[low as usize][a0][a1], 0);
+                    } else {
+                        assert!(
+                            pair_counts[low as usize][a0][a1] >= 12,
+                            "low={low} pair ({a0},{a1}) starved"
+                        );
+                    }
+                }
+            }
+            assert_eq!(sign_counts[low as usize], [36, 36, 36, 36]);
+        }
+
+        // Exact 4-quadrant independence across directional `(lr_light, chem)` turn signs when
+        // duplicating basal `loci[0]` onto `TURN (a=1)` across bits `24..=26`.
+        let mut quad_lc = [0usize; 4];
+        for b22 in 0..2u32 {
+            for b24 in 0..2u32 {
+                for b25 in 0..2u32 {
+                    for b26 in 0..2u32 {
+                        let inn = (1u32 << 4)
+                            | (b22 << 22)
+                            | (b24 << 24)
+                            | (b25 << 25)
+                            | (b26 << 26);
+                        let mut g = crate::development::basal(false);
+                        let mut dup = g.loci[0].clone();
+                        dup.innovation = inn;
+                        g.loci.push(dup);
+                        let b = PredictiveForebrain::from_genome(&g);
+                        let l_pos = b.w_reflex[1][2] > 0.0;
+                        let c_pos = b.w_reflex[1][5] > 0.0;
+                        let qi = usize::from(!l_pos) * 2 + usize::from(!c_pos);
+                        quad_lc[qi] += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(quad_lc, [4, 4, 4, 4], "(light, chem) quadrants imbalanced: {quad_lc:?}");
+    }
+
+    #[test]
+    fn neural_cis_decouples_chem_turn_from_muscle_on_294714304() {
+        let mut g0 = crate::development::basal(false);
+        g0.loci.push(protocol::GeneLocus {
+            innovation: 294_714_304,
+            weights: [0, 10_000, 0, 0, 0, 0, 0, 0],
+            neural_cis: [[0; 8]; 2],
+            neural_flip_mask: 0,
+        });
+        let b0 = PredictiveForebrain::from_genome(&g0);
+        let expr0 = crate::development::express(&g0);
+        let graph0 = crate::development::develop(&g0, 1.0, 0.0);
+
+        // Innovation 294_714_304 routes `(a0 = 0, a1 = 1)` with negative `parity1`;
+        // flipping `neural_cis[1][5]` flips `w_reflex[1][5]` and `w_act[1]` sign cleanly while
+        // leaving DevGRN morphology and somatic expression (`muscle`) bit-identical!
+        let mut g1 = g0.clone();
+        g1.loci[2].neural_cis[1][5] = -20_000;
+        let b1 = PredictiveForebrain::from_genome(&g1);
+        let expr1 = crate::development::express(&g1);
+        let graph1 = crate::development::develop(&g1, 1.0, 0.0);
+
+        assert_eq!(expr0, expr1, "neural_cis must not perturb DevGRN trait expression");
+        assert_eq!(graph0, graph1, "neural_cis must not perturb developmental body graph");
+        assert!(b0.w_reflex[1][5] < -0.30, "expected negative baseline chem-turn: {}", b0.w_reflex[1][5]);
+        assert!(b1.w_reflex[1][5] > 0.30, "expected positive decoupled chem-turn: {}", b1.w_reflex[1][5]);
+        assert!((b0.w_reflex[1][5] + b1.w_reflex[1][5]).abs() < 1e-6);
+        assert!(b0.w_act[1][3] < 0.0 && b1.w_act[1][3] > 0.0);
+        assert_eq!(b1.w_act[2], [0.0; N_LAT]);
+        assert_eq!(b1.w_act[3], [0.0; N_LAT]);
+    }
+
+    #[test]
+    fn unrouted_motor_row_has_zero_w_act_and_w_reflex() {
+        for a0 in 0..N_ACT {
+            for step in 1..N_ACT {
+                let step_bits = match step {
+                    1 => 0u32,
+                    2 => 30_000u32,
+                    _ => 65_000u32,
+                };
+                let inn = 2 + ((a0 as u32) << 4) + (step_bits << 6);
+                let a1 = (a0 + step) % N_ACT;
+                let mut g = crate::development::basal(false);
+                g.loci.push(protocol::GeneLocus {
+                    innovation: inn,
+                    weights: [12_000; 8],
+                    neural_cis: [[4_000; 8], [-4_000; 8]],
+                    neural_flip_mask: 0,
+                });
+                let b = PredictiveForebrain::from_genome(&g);
+                for row in 0..N_ACT {
+                    if row == a0 || row == a1 {
+                        assert!(b.w_reflex[row].iter().any(|&w| w != 0.0));
+                        assert!(b.w_act[row].iter().any(|&w| w != 0.0));
+                    } else {
+                        assert_eq!(b.w_reflex[row], [0.0; N_AFF], "a0={a0} a1={a1} row={row}");
+                        assert_eq!(b.w_act[row], [0.0; N_LAT], "a0={a0} a1={a1} row={row}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exhaustive_neural_cis_symmetry_and_basal_zero() {
+        for vent in [false, true] {
+            let b_basal = PredictiveForebrain::from_genome(&crate::development::basal(vent));
+            assert_eq!(b_basal.w_reflex, [[0.0; N_AFF]; N_ACT]);
+            assert_eq!(b_basal.w_act, [[0.0; N_LAT]; N_ACT]);
+            assert_eq!(b_basal.w_val, [0.0; 3]);
+        }
+
+        let mut base = crate::development::basal(false);
+        base.loci.push(protocol::GeneLocus {
+            innovation: 294_714_304,
+            weights: [8_000; 8],
+            neural_cis: [[0; 8]; 2],
+            neural_flip_mask: 0,
+        });
+        let base_expr = crate::development::express(&base);
+        let base_graph = crate::development::develop(&base, 1.0, 0.0);
+
+        let mut cis_hits = 0usize;
+        let mut sign_flips = 0usize;
+        let mut pos_deltas = 0usize;
+        let mut neg_deltas = 0usize;
+        let mut slot_mask = 0u8;
+        let mut lane_mask = 0u8;
+        for t in 1..=4000u64 {
+            let r2 = protocol::draw(777, t, 1, 3);
+            if (105..=149).contains(&((r2 & 0xFF) as u8)) {
+                let mut m = base.clone();
+                assert!(crate::development::mutate(&mut m, 777, t, 1, 1.0));
+                assert_eq!(crate::development::express(&m), base_expr);
+                assert_eq!(crate::development::develop(&m, 1.0, 0.0), base_graph);
+                cis_hits += 1;
+                for slot in 0..2 {
+                    for lane in 0..8 {
+                        let c = m.loci[2].neural_cis[slot][lane];
+                        let eff = m.loci[2].effective_neural_weight(slot, lane);
+                        if c != 0 || m.loci[2].neural_flip_mask != 0 && ((m.loci[2].neural_flip_mask >> (slot * 8 + lane)) & 1) != 0 {
+                            slot_mask |= 1 << slot;
+                            lane_mask |= 1 << lane;
+                            if eff == -8_000 {
+                                sign_flips += 1;
+                            } else if c > 0 {
+                                pos_deltas += 1;
+                            } else {
+                                neg_deltas += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(cis_hits >= 500, "cis_hits={cis_hits}");
+        assert_eq!(slot_mask, 0b11);
+        assert_eq!(lane_mask, 0xFF);
+        assert!(sign_flips >= 35, "expected ~1/8 exact flips, got {sign_flips}/{cis_hits}");
+        let total_shifts = pos_deltas + neg_deltas;
+        let frac_pos = pos_deltas as f64 / total_shifts.max(1) as f64;
+        assert!(
+            (0.42..=0.58).contains(&frac_pos),
+            "asymmetric neural_cis delta distribution: +{pos_deltas} -{neg_deltas}"
+        );
+
+        // Parity inversion on any duplicated locus + non-zero `neural_cis` must negate `w_reflex` & `w_act` identically.
+        let mut p_pos = crate::development::basal(false);
+        p_pos.loci.push(protocol::GeneLocus {
+            innovation: 294_714_304,
+            weights: [12_000, -7_000, 9_500, -4_200, 6_300, -11_000, 5_100, -8_400],
+            neural_cis: [
+                [-3_100, 4_200, -1_500, 2_800, 900, -5_000, 1_700, 3_300],
+                [2_200, -6_400, 3_100, -900, 4_500, -2_700, -1_800, 6_100],
+            ],
+            neural_flip_mask: 0,
+        });
+        let mut p_neg = p_pos.clone();
+        p_neg.loci[2].innovation ^= (1 << 22) | (1 << 23);
+        let bp = PredictiveForebrain::from_genome(&p_pos);
+        let bn = PredictiveForebrain::from_genome(&p_neg);
+        for a in 0..N_ACT {
+            for k in 0..N_AFF {
+                assert!((bp.w_reflex[a][k] + bn.w_reflex[a][k]).abs() < 1e-6);
+            }
+            for j in 0..N_LAT {
+                assert!((bp.w_act[a][j] + bn.w_act[a][j]).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn imagine_rollout_exact_tie_preserves_neutral_turn() {
+        // Predictive forebrain whose reward depends strictly on efference-copied thrust (`a[0]`,
+        // mapped into dims 16 & 17) and is completely symmetric with respect to `a[1]` (+/-TURN).
+        let mut brain = PredictiveForebrain::default();
+        brain.w_pred[14][16] = 2.0;
+        brain.w_pred[14][17] = -1.5;
+
+        let base = [0.0f64; N_ACT];
+        let candidates = [
+            base,
+            [base[0].max(0.5), (base[1] + 0.35).clamp(-1.0, 1.0), base[2], base[3]],
+            [base[0].max(0.5), (base[1] - 0.35).clamp(-1.0, 1.0), base[2], base[3]],
+            [-0.5, base[1], base[2], base[3]],
+        ];
+        let (best_act, best_val, val_0) = brain.imagine_rollout_scored(&candidates, 2);
+        assert!(best_val > val_0 + 0.03, "expected forward rollout advantage: best={best_val}, val0={val_0}");
+        assert_eq!(best_act[1], 0.0, "tied +TURN and -TURN must preserve neutral turn");
+        assert_eq!(best_act[0], 0.5);
+
+        // Full `observe_full` loop under symmetric zero input must emit strictly zero `action_vec[1]`.
+        let s_in = LocalSensoryInput::default();
+        brain.observe_full(&s_in, [0.0; N_ACT], 0.0, 0.0, 2, 0.03125);
+        assert!(brain.action_vec[0] > 0.2, "forward rollout should recruit thrust: {}", brain.action_vec[0]);
+        assert_eq!(brain.action_vec[1], 0.0, "exact tie in observe_full leaked spurious turn {}", brain.action_vec[1]);
+    }
+
+    #[test]
+    fn imagine_rollout_scores_neutral_candidate_on_nonlinear_tie_and_matches_public_api() {
+        // Construct a nonlinear symmetric reward landscape using efference-copied `+a[1]` and `-a[1]`
+        // across even/odd step dynamics: turning +/-0.35 activates latent dim 18 positively via
+        // predict_latent(step0 -> w_eff[18][1]=1.15, w_eff[19][1]=-0.85).
+        // Let step 1 compute z_next = tanh(rot * z + W_eff * a). With a 2-step horizon and
+        // b_s[14] = 0, w_pred[14][18] + quadratic asymmetry via `tanh` nonlinearity on `z` with b_z:
+        // set b_z[18] = +1.8, w_eff[18][1] = +1.15, and tune opposing dims 18 & 19 such that
+        // s_hat[14](+0.35) == s_hat[14](-0.35) > s_hat[14](0.0)!
+        // Specifically: tanh(a)^2 approximation: f(x) = tanh(x + c) + tanh(-x + c) has a local MINIMUM
+        // at x = 0 when c < 0! Wait: f'(0) = 0, f''(0) = 2 * sech^2(c) * (-2 tanh(c)) > 0 for c < 0!
+        // Use two symmetric latent pairs (dims 18 and 19) with negative bias `b_z` on symmetric turn:
+        // z_hat_0[18] = tanh(1.15*t - 1.2), z_hat_0[19] = tanh(-0.85*t - 1.2). Actually we also have
+        // w_eff[2][1] = 0.25! Put opposite b_z on dims 18 and 19 by symmetry? Even simpler:
+        // b_s + w_pred directly reads latent state z_sim = predict_latent([0], cand)!
+        // Notice z_sim[18] = fast_tanh(1.15 * t + b_z[18]), z_sim[2] = fast_tanh(0.25 * t + b_z[2]).
+        // Even cleaner: use two opposing rows in `predict_sensory`! `s_hat` computes tanh(w*z + b_s).
+        // Look at `s_sim[0]` and `s_sim[14]` (`v = s_sim[14] + w_val[0]*s_sim[0]`):
+        // With `k_steps = 1`, `s_sim[14] = fast_tanh(w18 * tanh(1.15*t) + w19 * tanh(-0.85*t))`,
+        // AND `w_val[0] = 1.0`, `s_sim[0] = fast_tanh(-w18 * tanh(1.15*t) - w19 * tanh(-0.85*t) - 1.5)` ->
+        // No wait: `(tanh(x - c) + tanh(-x - c))` for `c = 1.5`:
+        // Put `s_sim[14] = tanh(1.15*t - 1.5)` and `s_sim[0] = tanh(-1.15*t - 1.5)`?
+        // WAIT: `predict_latent` has `w_eff[18][1] = 1.15`, `b_z[18]` fixed, `b_z[19]` fixed:
+        // Just compute over `k_steps = 1`:
+        // At `t = +0.35`, `z18 = tanh(b18 + 1.15*0.35)`, `z19 = tanh(b19 - 0.85*0.35)`.
+        // At `t = 0`: `z18 = z19 = tanh(b)`. At `t = ±0.35`: EVEN-function `|t|` gives U-shape!
+        // Because `fast_tanh(a*t + c)` only adds linearly inside ONE `tanh`, wait: across TWO sensory channels
+        // `s_sim[14]` (`w = +w18, b_s = -1.5`) and `s_sim[0]` (`w = -w18, b_s = -1.5`), with `w_val[0] = 1.0`:
+        // `s_sim[14](t) + s_sim[0](t) = fast_tanh(w*t - 1.5) + fast_tanh(-w*t - 1.5)`!
+        // At `t = 0`: `2 * fast_tanh(-1.5) = -1.810`.
+        // At `t = ±0.35` with `w*0.35 = 1.5` (say `z18 = fast_tanh(1.15*t)`, `w_pred[14][18] = +3.5`, `w_pred[0][18] = -3.5`, `b_s[14] = -1.4`, `b_s[0] = -1.4`):
+        // Check: at `t = 0`: `s_sim[14] + s_sim[0] = 2 * tanh(-1.4) = -1.771`.
+        // At `t = +0.35`: `z18 = +0.382`, `3.5*0.382 - 1.4 = -0.063` -> `tanh(-0.063) = -0.063`; `-3.5*0.382 - 1.4 = -2.737` -> `tanh(-2.737) = -0.992` => sum = `-1.055`!
+        // Same at `t = -0.35` (`z18 = -0.382`) => exact symmetric sum = `-1.055` > `-1.771`!!
+        let mut brain = PredictiveForebrain::default();
+        brain.w_eff[18][1] = 1.15;
+        brain.w_eff[19][1] = 0.0;
+        brain.w_eff[2][1] = 0.0;
+        brain.w_pred[14][18] = 3.5;
+        brain.w_pred[0][18] = -3.5;
+        brain.b_s[14] = -1.4;
+        brain.b_s[0] = -1.4;
+        brain.w_val[0] = 1.0;
+
+        let base = [0.5f64, 0.0, 0.0, 0.0];
+        let cand_pos = [0.5, 0.35, 0.0, 0.0];
+        let cand_neg = [0.5, -0.35, 0.0, 0.0];
+        let v_neutral = brain.score_candidate_scalar(&base, 1);
+        let v_pos = brain.score_candidate_scalar(&cand_pos, 1);
+        let v_neg = brain.score_candidate_scalar(&cand_neg, 1);
+        assert!(v_pos > v_neutral + 0.5 && (v_pos - v_neg).abs() < 1e-12, "setup failed: v_n={v_neutral}, v+={v_pos}, v-={v_neg}");
+
+        let candidates = [base, cand_pos, cand_neg, [-0.5, 0.0, 0.0, 0.0]];
+        let (act_s, val_s, val_0) = brain.imagine_rollout_scored(&candidates, 1);
+        assert_eq!(act_s, base);
+        assert!((val_s - v_neutral).abs() < 1e-12, "neutral MUST NOT borrow high ±turn score {v_pos}, got {val_s}");
+        assert!((val_0 - v_neutral).abs() < 1e-12);
+
+        // Public `imagine_rollout` must agree identically and stay invariant across permutations & mirrors.
+        let (act_p, _) = brain.imagine_rollout(&candidates, 1);
+        assert_eq!(act_p, act_s);
+
+        let permuted = [cand_neg, base, [-0.5, 0.0, 0.0, 0.0], cand_pos];
+        let (act_perm, val_perm, _) = brain.imagine_rollout_scored(&permuted, 1);
+        assert_eq!(act_perm, act_s);
+        assert!((val_perm - val_s).abs() < 1e-12);
+        let (act_perm_pub, _) = brain.imagine_rollout(&permuted, 1);
+        assert_eq!(act_perm_pub, act_s);
+
+        let mirrored = [base, cand_neg, cand_pos, [-0.5, 0.0, 0.0, 0.0]];
+        let (act_mir, val_mir, _) = brain.imagine_rollout_scored(&mirrored, 1);
+        assert_eq!(act_mir[1], -act_s[1]);
+        assert!((val_mir - val_s).abs() < 1e-12);
+    }
+
+    #[test]
+    fn brain_coherent_optical_polarity_and_normalized_scalar_turn() {
+        let mut g0 = crate::development::basal(false);
+        g0.loci.push(protocol::GeneLocus {
+            innovation: 16,
+            weights: [24_000, 24_000, 24_000, 24_000, 0, 24_000, 0, 0],
+            neural_cis: [[0; 8]; 2],
+            neural_flip_mask: 0,
+        });
+        let b0 = PredictiveForebrain::from_genome(&g0);
+        assert!(b0.w_reflex[1][2] * b0.w_reflex[1][3] > 0.0);
+
+        let mut g1 = g0.clone();
+        g1.loci[2].innovation |= 1 << 24;
+        let b1 = PredictiveForebrain::from_genome(&g1);
+        assert!(b1.w_reflex[1][2] * b1.w_reflex[1][3] > 0.0);
+        assert!((b0.w_reflex[1][2] + b1.w_reflex[1][2]).abs() < 1e-6);
+        assert!((b0.w_reflex[1][3] + b1.w_reflex[1][3]).abs() < 1e-6);
+
+        let mut g_stack = crate::development::basal(false);
+        for k in 0..10u32 {
+            g_stack.loci.push(protocol::GeneLocus {
+                innovation: 16 | (k << 27),
+                weights: [24_000; 8],
+                neural_cis: [[0; 8]; 2],
+                neural_flip_mask: 0,
+            });
+        }
+        let b_pos = PredictiveForebrain::from_genome(&g_stack);
+        assert!(
+            b_pos.w_reflex[1][0].abs() <= 0.25 && b_pos.w_reflex[1][1].abs() <= 0.25,
+            "stacked scalar turn must stay bounded by normalization: {:?}",
+            b_pos.w_reflex[1]
+        );
+        let mut g_stack_neg = g_stack.clone();
+        for l in g_stack_neg.loci.iter_mut().skip(2) {
+            for w in &mut l.weights {
+                *w = -*w;
+            }
+        }
+        let b_neg = PredictiveForebrain::from_genome(&g_stack_neg);
+        for k in 0..N_AFF {
+            assert!((b_pos.w_reflex[1][k] + b_neg.w_reflex[1][k]).abs() < 1e-6);
+        }
     }
 }
