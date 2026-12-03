@@ -161,6 +161,35 @@ async fn point(State(s): State<Arc<App>>, Path((id, tick)): Path<(u32, u64)>) ->
     Ok(Json(json!({"source":"disk","sample":t})))
 }
 
+fn patho_snapshot_json(w: &World, include_immune: bool, include_counters: bool) -> Value {
+    let prev = w.live_viral_prevalence();
+    let mut map = serde_json::Map::new();
+    map.insert("active_strains".to_string(), json!(w.patho.arena.active_count()));
+    map.insert(
+        "extant_viral_strains".to_string(),
+        json!(w.patho.extant_viral_strain_count()),
+    );
+    map.insert("infected_hosts".to_string(), json!(prev.live_infected));
+    map.insert("live_infected_hosts".to_string(), json!(prev.live_infected));
+    map.insert(
+        "dormant_infected_spores".to_string(),
+        json!(prev.dormant_infected),
+    );
+    map.insert("prevalence".to_string(), json!(prev.live_prevalence));
+    map.insert("viral_mass_umol".to_string(), json!(w.patho.viral_mass_total()));
+    map.insert("particle_umol".to_string(), json!(w.patho.particle_total()));
+    if include_immune {
+        map.insert("immune_enabled".to_string(), json!(w.patho.immune_enabled));
+    }
+    if include_counters {
+        map.insert("excisions".to_string(), json!(w.patho.total_excisions));
+        map.insert("transductions".to_string(), json!(w.patho.total_transductions));
+        map.insert("clearances".to_string(), json!(w.patho.total_clearances));
+    }
+    map.insert("omega_epi".to_string(), json!(w.patho.arena.omega_summary()));
+    Value::Object(map)
+}
+
 async fn inspect(State(s): State<Arc<App>>, Path((id, tick)): Path<(u32, u64)>) -> HttpResult {
     let w = load_at(s, id, tick).await?;
     Ok(Json(json!({
@@ -169,14 +198,7 @@ async fn inspect(State(s): State<Arc<App>>, Path((id, tick)): Path<(u32, u64)>) 
         "frame": w.frame,
         "time_scales": w.clocks,
         "life": w.life.metrics(),
-        "patho": {
-            "active_strains": w.patho.arena.active_count(),
-            "infected_hosts": w.patho.infected_host_count(),
-            "prevalence": w.patho.prevalence(w.life.individual_count()),
-            "particle_umol": w.patho.particle_total(),
-            "immune_enabled": w.patho.immune_enabled,
-            "omega_epi": w.patho.arena.omega_summary()
-        },
+        "patho": patho_snapshot_json(&w, true, false),
         "pending": w.geo.pending_commits(),
         "ledger": w.ledger.totals().map(|i| i.to_string())
     })))
@@ -428,16 +450,7 @@ fn causal_snapshot(wid: u32, w: &World) -> Value {
         "ocean_np": w.ledger.amount(Pool::Ocean, Species::Np),
         "sediment_ir": w.ledger.amount(Pool::Sediment, Species::Ir),
         "life": w.life.metrics(),
-        "patho": {
-            "active_strains": w.patho.arena.active_count(),
-            "infected_hosts": w.patho.infected_host_count(),
-            "prevalence": w.patho.prevalence(w.life.individual_count()),
-            "particle_umol": w.patho.particle_total(),
-            "excisions": w.patho.total_excisions,
-            "transductions": w.patho.total_transductions,
-            "clearances": w.patho.total_clearances,
-            "omega_epi": w.patho.arena.omega_summary()
-        }
+        "patho": patho_snapshot_json(w, false, true),
     })
 }
 
@@ -1242,4 +1255,99 @@ async fn run() -> Result<()> {
         .join()
         .map_err(|_| anyhow!("simulation thread panicked"))??;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn causal_snapshot_reports_live_prevalence_and_dormant_spores_separately() {
+        let mut w = World::new(828).unwrap();
+        w.life.mutations_enabled = false;
+        w.patho.excision_enabled = false;
+        let sid = w
+            .patho
+            .arena
+            .insert_custom(sim_patho::MobileStrain::new_excised(0, 0, 0, 0, [None, None]))
+            .unwrap();
+        let candidates: Vec<u64> = w
+            .life
+            .organisms
+            .iter()
+            .filter(|o| o.land.is_none() && o.biomass >= 10)
+            .take(4)
+            .map(|o| o.id)
+            .collect();
+        assert_eq!(candidates.len(), 4);
+        for &hid in &candidates {
+            let o = w.life.organisms.iter_mut().find(|o| o.id == hid).unwrap();
+            let old = o.biomass;
+            o.biomass -= 1;
+            o.debit_autotrophic_on_external_loss(old, 1);
+            w.patho
+                .inoculate_host(hid, sid, 1, false, Pool::Living, &mut w.ledger)
+                .unwrap();
+        }
+        // Move 3 of the 4 infected hosts into DormantSpore so registered infected IDs (4) differ
+        // from live infected hosts (1).
+        for &hid in &candidates[1..] {
+            let idx = w.life.organisms.iter().position(|o| o.id == hid).unwrap();
+            let mut o = w.life.organisms.remove(idx);
+            if o.body_water_umol > 0 {
+                w.ledger
+                    .transfer(Pool::Living, Pool::Fresh, Species::Water, o.body_water_umol)
+                    .unwrap();
+                o.body_water_umol = 0;
+            }
+            w.life.spent_uj += i128::from(o.atp_uj);
+            o.atp_uj = 0;
+            w.life.spores.push(sim_life::DormantSpore {
+                id: o.id,
+                parent: o.parent,
+                orig_birth_tick: o.birth_tick,
+                generation: o.generation,
+                cell: o.cell,
+                position: o.position,
+                genome: o.genome.clone(),
+                biomass: o.biomass,
+                autotrophic_stock: o.autotrophic_stock().clamp(0.0, o.biomass.max(0) as f64),
+                encyst_tick: w.tick,
+                fixed: o.fixed,
+                ingested: o.ingested,
+                oxidized: o.oxidized,
+                fermented: o.fermented,
+            });
+        }
+        w.last_registered_host_id = w.life.organisms.iter().map(|o| o.id).max().unwrap_or(0);
+        assert_eq!(w.audit(), Ok(()));
+
+        let expected = w.live_viral_prevalence();
+        assert_eq!(expected.live_infected, 1);
+        assert_eq!(expected.dormant_infected, 3);
+        assert_eq!(w.patho.infected_host_count(), 4);
+
+        let snap = causal_snapshot(0, &w);
+        let insp_patho = patho_snapshot_json(&w, true, false);
+        for p in [&snap["patho"], &insp_patho] {
+            assert_eq!(p["infected_hosts"].as_u64(), Some(expected.live_infected as u64));
+            assert_eq!(
+                p["live_infected_hosts"].as_u64(),
+                Some(expected.live_infected as u64)
+            );
+            assert_eq!(
+                p["dormant_infected_spores"].as_u64(),
+                Some(expected.dormant_infected as u64)
+            );
+            assert!(
+                (p["prevalence"].as_f64().unwrap() - expected.live_prevalence).abs() < 1e-12
+            );
+            assert_eq!(
+                p["extant_viral_strains"].as_u64(),
+                Some(w.patho.extant_viral_strain_count() as u64)
+            );
+            assert_eq!(p["viral_mass_umol"].as_i64(), Some(w.patho.viral_mass_total()));
+        }
+        assert_eq!(insp_patho["immune_enabled"].as_bool(), Some(w.patho.immune_enabled));
+    }
 }

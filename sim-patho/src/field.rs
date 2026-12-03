@@ -123,6 +123,15 @@ impl ParticleField {
             .sum()
     }
 
+    /// Zeros all active cell particle slots (`total_mass = 0`) while preserving cumulative
+    /// historical transport/decay/overflow counters.
+    pub fn clear_particles_preserving_counters(&mut self) {
+        for row in &mut self.cells {
+            *row = [CellParticleSlot::default(); MAX_CELL_STRAINS];
+        }
+        self.total_mass = 0;
+    }
+
     /// Canonical descending sort of a cell's 8 slots by `(mass_umol, strain_id)`.
     #[inline]
     fn sort_cell_slots(slots: &mut [CellParticleSlot; MAX_CELL_STRAINS]) {

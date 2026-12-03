@@ -26,9 +26,10 @@ pub use field::{
 };
 pub use host::{
     expressed_trait_vector, splice_cargo_into_genome, step_host_state,
-    step_host_state_with_source, ActiveInfection, HostContext, HostPathoState, HostStepOutcome,
-    EXCISE_MASS_UMOL, LETHAL_BIOMASS_THRESHOLD, MAX_HOST_INFECTIONS, MEMORY_SLOTS,
-    MICROBIOME_SLOTS, MIN_HOST_BIOMASS, P_SPLICE_CLEAR, P_SPLICE_ENTRY,
+    step_host_state_with_source, step_host_state_with_source_mode, ActiveInfection, HostContext,
+    HostPathoState, HostStepOutcome, EXCISE_MASS_UMOL, LETHAL_BIOMASS_THRESHOLD,
+    MAX_HOST_INFECTIONS, MEMORY_SLOTS, MICROBIOME_SLOTS, MIN_HOST_BIOMASS, P_SPLICE_CLEAR,
+    P_SPLICE_ENTRY,
 };
 pub use microscopy::{
     build_microscopy_packet, packet_probe_totals, probe_fluorescence, HostNodeSample,
@@ -44,6 +45,10 @@ use protocol::{draw, DeathCause, Genome, STRAIN_CAP};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+fn default_true() -> bool {
+    true
+}
+
 /// Authoritative serializable world state for mobile replicators, free particle fields,
 /// per-host adaptive immunity, and commensal microbiomes.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -53,12 +58,17 @@ pub struct PathoWorld {
     pub hosts: BTreeMap<u64, HostPathoState>,
     pub immune_enabled: bool,
     pub payload_enabled: bool,
+    #[serde(default = "default_true")]
+    pub excision_enabled: bool,
     pub total_excisions: u64,
     pub total_transductions: u64,
     pub total_clearances: u64,
     pub total_bursts: u64,
     pub total_deaths_lysis: u64,
     pub total_deaths_autoimmune: u64,
+    /// Ablation flag: when `true`, selects pre-D5 truncating `cleared / 2` salvage.
+    #[serde(skip)]
+    pub legacy_truncating_salvage: bool,
 }
 
 impl Default for PathoWorld {
@@ -76,12 +86,14 @@ impl PathoWorld {
             hosts: BTreeMap::new(),
             immune_enabled: true,
             payload_enabled: true,
+            excision_enabled: true,
             total_excisions: 0,
             total_transductions: 0,
             total_clearances: 0,
             total_bursts: 0,
             total_deaths_lysis: 0,
             total_deaths_autoimmune: 0,
+            legacy_truncating_salvage: false,
         }
     }
 
@@ -511,7 +523,7 @@ impl PathoWorld {
             .entry(host.host_id)
             .or_insert_with(|| HostPathoState::new(0.5, immune_on, payload_on));
 
-        let outcome = step_host_state_with_source(
+        let outcome = step_host_state_with_source_mode(
             seed,
             tick,
             host_state,
@@ -522,6 +534,7 @@ impl PathoWorld {
             ledger,
             immune_on,
             payload_on,
+            self.legacy_truncating_salvage,
         )?;
 
         self.total_transductions += u64::from(outcome.transductions);
@@ -539,16 +552,18 @@ impl PathoWorld {
         host: &mut HostContext<'_>,
         ledger: &mut Ledger,
     ) -> Result<HostStepOutcome, &'static str> {
-        let outcome = step_host_state(
+        let outcome = step_host_state_with_source_mode(
             seed,
             tick,
             host_state,
             host,
+            None,
             &mut self.arena,
             &mut self.field,
             ledger,
             self.immune_enabled,
             self.payload_enabled,
+            self.legacy_truncating_salvage,
         )?;
         self.total_transductions += u64::from(outcome.transductions);
         self.total_clearances += u64::from(outcome.clearances);
@@ -759,6 +774,30 @@ impl PathoWorld {
         self.hosts.values().map(|h| h.microbiome_mass()).sum()
     }
 
+    /// Strictly viral extracellular + intracellular mass (excludes commensal microbiomes).
+    pub fn viral_mass_total(&self) -> i64 {
+        self.field.total_mass() + self.intracellular_total()
+    }
+
+    /// True iff any extracellular viral particle or active/latent intracellular infection exists
+    /// (commensal microbiome mass does NOT trigger true).
+    pub fn has_live_virus(&self) -> bool {
+        self.field.total_mass() > 0 || self.hosts.values().any(|h| h.is_infected())
+    }
+
+    /// Count of organism IDs in `ids` currently carrying at least one active or latent viral infection.
+    pub fn count_infected_among(&self, ids: impl IntoIterator<Item = u64>) -> usize {
+        ids.into_iter()
+            .filter(|id| self.hosts.get(id).is_some_and(|h| h.is_infected()))
+            .count()
+    }
+
+    /// Count of currently extant mobile viral strains (`active_hosts > 0 || field_mass > 0`),
+    /// excluding retained coalescent ancestor nodes.
+    pub fn extant_viral_strain_count(&self) -> usize {
+        self.arena.extant_count()
+    }
+
     /// Exact total `Pool::Particles` (`Species::Organic`) mass owned by `PathoWorld`.
     /// Must equal `ledger.amount(Pool::Particles, Species::Organic)` at every step.
     pub fn particle_total(&self) -> i64 {
@@ -827,6 +866,9 @@ impl PathoWorld {
         }
         let mut hosts_by_strain: BTreeMap<u32, u32> = BTreeMap::new();
         for h in self.hosts.values() {
+            if h.clearance_salvage_rem > 1 {
+                return Err("invalid host clearance_salvage_rem");
+            }
             for inf in h.infections.iter().flatten() {
                 if inf.load_umol <= 0 {
                     return Err("non-positive active infection load");
@@ -862,6 +904,137 @@ impl PathoWorld {
         }
 
         Ok(())
+    }
+
+    /// Sequester strictly free extracellular and intracellular viral particles (`Pool::Particles -> Pool::Crust`)
+    /// while preserving registered hosts, adaptive immune memory, commensal microbiomes, and basal immune upkeep,
+    /// and disabling subsequent de novo viral excision (`excision_enabled = false`).
+    pub fn sequester_viruses_only(&mut self, ledger: &mut Ledger) -> Result<i64, &'static str> {
+        let virus_mass = self.viral_mass_total();
+        if virus_mass > 0 {
+            ledger.transfer(Pool::Particles, Pool::Crust, Species::Organic, virus_mass)?;
+        }
+        self.field.clear_particles_preserving_counters();
+        for h in self.hosts.values_mut() {
+            h.infections = [None; MAX_HOST_INFECTIONS];
+        }
+        self.arena.clear_extant();
+        self.excision_enabled = false;
+        self.audit(ledger)?;
+        Ok(virus_mass)
+    }
+}
+
+/// Frozen bincode wire layout for `PathoWorld` / `HostPathoState` across GNSC format v3 and v4
+/// prior to Step 1r-D5 (`HostPathoState.clearance_salvage_rem` and `PathoWorld.excision_enabled`).
+pub mod legacy_v4 {
+    use super::*;
+
+    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+    pub struct HostPathoStateV4 {
+        pub infections: [Option<ActiveInfection>; MAX_HOST_INFECTIONS],
+        pub memory: [u64; MEMORY_SLOTS],
+        pub memory_strength: [f32; MEMORY_SLOTS],
+        pub microbiome: [(u16, i64); MICROBIOME_SLOTS],
+        pub immune_investment: f32,
+        pub immune_enabled: bool,
+        pub payload_enabled: bool,
+        pub total_transductions: u64,
+        pub clearance_events: u64,
+    }
+
+    impl HostPathoStateV4 {
+        pub fn from_host(h: &HostPathoState) -> Self {
+            Self {
+                infections: h.infections,
+                memory: h.memory,
+                memory_strength: h.memory_strength,
+                microbiome: h.microbiome,
+                immune_investment: h.immune_investment,
+                immune_enabled: h.immune_enabled,
+                payload_enabled: h.payload_enabled,
+                total_transductions: h.total_transductions,
+                clearance_events: h.clearance_events,
+            }
+        }
+
+        pub fn into_host(self) -> HostPathoState {
+            HostPathoState {
+                infections: self.infections,
+                memory: self.memory,
+                memory_strength: self.memory_strength,
+                microbiome: self.microbiome,
+                immune_investment: self.immune_investment,
+                immune_enabled: self.immune_enabled,
+                payload_enabled: self.payload_enabled,
+                total_transductions: self.total_transductions,
+                clearance_events: self.clearance_events,
+                clearance_salvage_rem: 0,
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+    pub struct PathoWorldV4 {
+        pub arena: StrainArena,
+        pub field: ParticleField,
+        pub hosts: BTreeMap<u64, HostPathoStateV4>,
+        pub immune_enabled: bool,
+        pub payload_enabled: bool,
+        pub total_excisions: u64,
+        pub total_transductions: u64,
+        pub total_clearances: u64,
+        pub total_bursts: u64,
+        pub total_deaths_lysis: u64,
+        pub total_deaths_autoimmune: u64,
+    }
+
+    impl PathoWorldV4 {
+        pub fn from_patho(p: &PathoWorld) -> Self {
+            Self {
+                arena: p.arena.clone(),
+                field: p.field.clone(),
+                hosts: p
+                    .hosts
+                    .iter()
+                    .map(|(&id, h)| (id, HostPathoStateV4::from_host(h)))
+                    .collect(),
+                immune_enabled: p.immune_enabled,
+                payload_enabled: p.payload_enabled,
+                total_excisions: p.total_excisions,
+                total_transductions: p.total_transductions,
+                total_clearances: p.total_clearances,
+                total_bursts: p.total_bursts,
+                total_deaths_lysis: p.total_deaths_lysis,
+                total_deaths_autoimmune: p.total_deaths_autoimmune,
+            }
+        }
+
+        pub fn into_patho_with_provenance(self) -> (PathoWorld, Vec<String>) {
+            let pw = PathoWorld {
+                arena: self.arena,
+                field: self.field,
+                hosts: self
+                    .hosts
+                    .into_iter()
+                    .map(|(id, h)| (id, h.into_host()))
+                    .collect(),
+                immune_enabled: self.immune_enabled,
+                payload_enabled: self.payload_enabled,
+                excision_enabled: true,
+                total_excisions: self.total_excisions,
+                total_transductions: self.total_transductions,
+                total_clearances: self.total_clearances,
+                total_bursts: self.total_bursts,
+                total_deaths_lysis: self.total_deaths_lysis,
+                total_deaths_autoimmune: self.total_deaths_autoimmune,
+                legacy_truncating_salvage: false,
+            };
+            let notes = vec![
+                "legacy v3/v4 checkpoint: HostPathoState.clearance_salvage_rem initialized to 0 and PathoWorld.excision_enabled initialized to true".to_string(),
+            ];
+            (pw, notes)
+        }
     }
 }
 
@@ -2049,6 +2222,8 @@ mod tests {
             world
                 .inoculate_host(1, sid, 12, false, Pool::Detritus, &mut ledger)
                 .unwrap();
+            let mut min_post_hijack = i64::MAX;
+            let mut total_hijacked = 0i64;
             for tick in 1..=25u64 {
                 let mut ctx = HostContext {
                     host_id: 1,
@@ -2062,9 +2237,19 @@ mod tests {
                 };
                 let out = world.step_host(123, tick, &mut ctx, &mut ledger).unwrap();
                 assert!(out.lethal_cause.is_none());
-                assert!(biomass >= 12, "hijacking breached S+2=12 floor: bio={biomass}");
+                let post_hijack = biomass - out.salvaged_umol;
+                assert!(
+                    post_hijack >= 12,
+                    "hijacking breached S+2=12 floor: post_hijack={post_hijack} bio={biomass}"
+                );
+                min_post_hijack = min_post_hijack.min(post_hijack);
+                total_hijacked += out.hijacked_umol;
             }
-            assert_eq!(biomass, 12, "expected hijacking to saturate exactly at S+2=12");
+            assert!(total_hijacked >= 2);
+            assert_eq!(
+                min_post_hijack, 12,
+                "expected hijacking to saturate exactly at S+2=12"
+            );
             assert_eq!(ledger.totals(), initial_atoms);
             world.audit(&ledger).unwrap();
         }
@@ -2289,5 +2474,186 @@ mod tests {
                 "tick={t} autotrophic_stock={autotrophic_stock} > biomass={biomass}"
             );
         }
+    }
+
+    #[test]
+    fn clearance_salvage_remainder_bit_conservation_and_partition_invariance() {
+        // Partition invariance across total cleared load `total in 1..=11`:
+        // regardless of random packet sequence, cumulative salvaged mass equals `total / 2`
+        // and final remainder equals `total & 1`.
+        for total in 1..=11i64 {
+            let mut ledger = make_ledger(100, 100);
+            let mut w_bulk = PathoWorld::new(4);
+            let mut genome = Genome::default();
+            let mut s = MobileStrain::new_excised(0, 0, !genome.surface_tags[0], 0, [None, None]);
+            s.hijack_rate = 0.0;
+            s.burst_threshold = 1000;
+            s.latency_prob = 0.0;
+            let sid = w_bulk.arena.insert_custom(s).unwrap();
+            let mut cleared_tot = 0i64;
+            let mut shed_tot = 0i64;
+            let mut salvaged_tot = 0i64;
+            let mut debris_tot = 0i64;
+            let mut b = 100i64;
+            w_bulk.inoculate_host(1, sid, total, false, Pool::Detritus, &mut ledger).unwrap();
+            {
+                let hs = w_bulk.hosts.get_mut(&1).unwrap();
+                hs.immune_enabled = true;
+                hs.immune_investment = 1.0;
+                hs.memory[0] = !genome.surface_tags[0];
+                hs.memory_strength[0] = 1.0;
+                hs.infections[0].as_mut().unwrap().age_ticks = 200;
+            }
+            for step in 1..=60u64 {
+                let mut atp = 100.0;
+                let mut ctx = HostContext {
+                    host_id: 1,
+                    cell: 0,
+                    genome: &mut genome,
+                    biomass: &mut b,
+                    min_structural_biomass: 2,
+                    atp: &mut atp,
+                    stress: 0.0,
+                    uv_transmittance: 0.0,
+                };
+                let out = w_bulk.step_host(77, step, &mut ctx, &mut ledger).unwrap();
+                let net_cleared_debris = out.cleared_umol - out.salvaged_umol;
+                cleared_tot += out.cleared_umol;
+                shed_tot += out.shed_umol;
+                salvaged_tot += out.salvaged_umol;
+                debris_tot += net_cleared_debris;
+                assert!(
+                    (out.immune_atp_cost + out.replication_atp_cost - out.atp_cost).abs() <= 1e-12
+                );
+                if !w_bulk.hosts.get(&1).unwrap().is_infected() {
+                    break;
+                }
+            }
+            assert_eq!(cleared_tot + shed_tot, total);
+            assert_eq!(salvaged_tot + debris_tot, cleared_tot);
+            assert_eq!(salvaged_tot, cleared_tot / 2, "total={total} cleared={cleared_tot} salvaged={salvaged_tot}");
+            assert_eq!(
+                w_bulk.hosts.get(&1).unwrap().clearance_salvage_rem as i64,
+                cleared_tot & 1
+            );
+            w_bulk.audit(&ledger).unwrap();
+        }
+
+        // Verify consecutive 1-umol clearances explicitly yield (0, 1, rem=1) then (1, 0, rem=0).
+        {
+            let mut ledger = make_ledger(100, 100);
+            let mut w1 = PathoWorld::new(4);
+            let mut genome = Genome::default();
+            let mut s = MobileStrain::new_excised(0, 0, !genome.surface_tags[0], 0, [None, None]);
+            s.hijack_rate = 0.0;
+            s.burst_threshold = 1000;
+            s.latency_prob = 0.0;
+            let sid = w1.arena.insert_custom(s).unwrap();
+            let mut b = 100i64;
+            let mut seq = Vec::new();
+            for step in 1..=20u64 {
+                if !w1.hosts.get(&1).is_some_and(|h| h.is_infected()) {
+                    w1.inoculate_host(1, sid, 1, false, Pool::Detritus, &mut ledger).unwrap();
+                    let hs = w1.hosts.get_mut(&1).unwrap();
+                    hs.immune_enabled = true;
+                    hs.immune_investment = 1.0;
+                    hs.memory[0] = !genome.surface_tags[0];
+                    hs.memory_strength[0] = 1.0;
+                    hs.infections[0].as_mut().unwrap().age_ticks = 200;
+                }
+                let mut atp = 100.0;
+                let mut ctx = HostContext {
+                    host_id: 1,
+                    cell: 0,
+                    genome: &mut genome,
+                    biomass: &mut b,
+                    min_structural_biomass: 2,
+                    atp: &mut atp,
+                    stress: 0.0,
+                    uv_transmittance: 0.0,
+                };
+                let out = w1.step_host(13, step, &mut ctx, &mut ledger).unwrap();
+                if out.cleared_umol == 1 {
+                    let rem = w1.hosts.get(&1).unwrap().clearance_salvage_rem;
+                    seq.push((out.salvaged_umol, out.cleared_umol - out.salvaged_umol, rem));
+                    if seq.len() == 2 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(seq, vec![(0, 1, 1), (1, 0, 0)]);
+
+            // Audit rejects invalid remainder > 1.
+            w1.hosts.get_mut(&1).unwrap().clearance_salvage_rem = 2;
+            assert_eq!(w1.audit(&ledger), Err("invalid host clearance_salvage_rem"));
+        }
+    }
+
+    #[test]
+    fn sequester_viruses_only_preserves_commensals_memory_and_audits() {
+        let mut ledger = make_ledger(400, 400);
+        let mut w = PathoWorld::new(8);
+        let g = Genome::default();
+        let mut s = MobileStrain::new_excised(0, 0, !g.surface_tags[0], 0, [None, None]);
+        s.burst_threshold = 500;
+        let sid = w.arena.insert_custom(s).unwrap();
+        // Deposit 200 extracellular viral particles + 6 intracellular + 9 commensal microbiome.
+        ledger.transfer(Pool::Detritus, Pool::Particles, Species::Organic, 200).unwrap();
+        let ov = w.field.deposit_particles(0, sid, 200, &mut ledger, Some(&mut w.arena)).unwrap();
+        assert_eq!(ov, 0);
+        w.inoculate_host(1, sid, 6, false, Pool::Detritus, &mut ledger).unwrap();
+        ledger.transfer(Pool::Detritus, Pool::Particles, Species::Organic, 9).unwrap();
+        w.hosts.get_mut(&1).unwrap().add_microbiome_mass(1, 9).unwrap();
+        let mem_key = !g.surface_tags[0];
+        w.hosts.get_mut(&1).unwrap().memory[0] = mem_key;
+        w.hosts.get_mut(&1).unwrap().memory_strength[0] = 0.75;
+
+        // Exercise transport & UV/thermal decay before sequestration so cumulative field counters are nonzero.
+        let mut neighbors = vec![Vec::new(); 8];
+        for i in 0..8usize {
+            neighbors[i].push((i + 1) % 8);
+            neighbors[(i + 1) % 8].push(i);
+        }
+        let cell_env = vec![
+            CellParticleEnv {
+                uv_transmittance: 1.0,
+                temperature_k: 340.0,
+                flow_speed_ms: 0.25,
+            };
+            8
+        ];
+        for step in 1..=20u64 {
+            let mut det = vec![0i64; 8];
+            w.step_field_advected_spatial(7, step, &neighbors, &cell_env, 0.15, |_, _| 0.0, &mut ledger, &mut det)
+                .unwrap();
+        }
+        w.field.total_overflow_detritus += 3;
+        let t_before = w.field.total_transported;
+        let d_before = w.field.total_decayed_detritus;
+        let o_before = w.field.total_overflow_detritus;
+        assert!(t_before > 0 && d_before > 0 && o_before > 0);
+        let exp_removed = w.viral_mass_total();
+        assert!(exp_removed > 0);
+        assert_eq!(w.extant_viral_strain_count(), 1);
+        w.audit(&ledger).unwrap();
+
+        let crust_before = ledger.amount(Pool::Crust, Species::Organic);
+        let removed = w.sequester_viruses_only(&mut ledger).unwrap();
+        assert_eq!(removed, exp_removed);
+        assert_eq!(ledger.amount(Pool::Crust, Species::Organic), crust_before + exp_removed);
+        assert_eq!(w.microbiome_total(), 9);
+        assert_eq!(w.viral_mass_total(), 0);
+        assert_eq!(w.extant_viral_strain_count(), 0);
+        assert_eq!(w.particle_total(), 9);
+        assert_eq!(ledger.amount(Pool::Particles, Species::Organic), 9);
+        assert_eq!(w.intracellular_total(), 0);
+        assert_eq!(w.field.total_mass(), 0);
+        assert_eq!(w.field.total_transported, t_before);
+        assert_eq!(w.field.total_decayed_detritus, d_before);
+        assert_eq!(w.field.total_overflow_detritus, o_before);
+        assert_eq!(w.arena.active_count(), 0);
+        assert!(!w.excision_enabled);
+        assert_eq!(w.hosts.get(&1).unwrap().memory[0], mem_key);
+        w.audit(&ledger).unwrap();
     }
 }

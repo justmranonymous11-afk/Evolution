@@ -221,6 +221,12 @@ impl StrainArena {
         }
     }
 
+    /// Removes all active/extinct strains from the live arena map (used by virus-free controls).
+    pub fn clear_extant(&mut self) {
+        self.strains.clear();
+        self.has_unpruned_extinct = Some(true);
+    }
+
     /// Total number of nodes currently stored in the arena (extant + coalescent MRCAs).
     #[inline]
     pub fn active_count(&self) -> usize {

@@ -2,7 +2,7 @@
    Compiling sim-world v0.1.0 (C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\sim-world)
    Compiling world-server v0.1.0 (C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\world-server)
    Compiling verification v0.1.0 (C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\verification)
-    Finished `release` profile [optimized + debuginfo] target(s) in 2m 26s
+    Finished `release` profile [optimized + debuginfo] target(s) in 2m 58s
      Running unittests src\lib.rs (target\release\build\protocol/18fcbe773fd9cdc3\out\protocol-18fcbe773fd9cdc3.exe)
 
 running 4 tests
@@ -34,11 +34,11 @@ test tests::ten_year_weather_invariance ... ok
 test tests::thread_determinism_1_4_16 ... ok
 test tests::tsunami_wave_speed_matches_shallow_water ... ok
 
-test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.36s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.29s
 
      Running unittests src\lib.rs (target\release\build\sim-life/01f77e6bf2060904\out\sim_life-01f77e6bf2060904.exe)
 
-running 147 tests
+running 148 tests
 test brain::tests::brain_coherent_optical_polarity_and_normalized_scalar_turn ... ok
 test brain::tests::efference_copy_in_unpredictable_replay ... ok
 test brain::tests::exhaustive_neural_cis_symmetry_and_basal_zero ... ok
@@ -65,6 +65,7 @@ test competition_tests::depth_resolved_wet_optics_do_not_invert_surface_oases_or
 test competition_tests::detritus_availability_is_matched_monotone_and_saturates_above_80 ... ok
 test competition_tests::detritus_remin_product_headroom_failure_preserves_local_stocks ... ok
 test competition_tests::dry_cell_litter_and_vent_chemotrophy_unaffected_by_wet_detritus_stratification ... ok
+test competition_tests::ecology_ledger_closes_nonlethal_bite_amputation_and_mixed_parent_birth_to_zero ... ok
 test competition_tests::finite_layer_optics_eliminate_submm_priority_and_match_eye_sampler ... ok
 test competition_tests::five_node_heterotroph_shelf_chemotaxis_steers_cleanly_on_bed ... ok
 test competition_tests::founders_are_paired_and_paid ... ok
@@ -187,14 +188,15 @@ test tests::taxis_assay_and_clade_isolation_helpers ... ok
 test tests::thread_count_determinism_and_saturated_fixture ... ok
 test tests::zero_input_cannot_bootstrap ... ok
 
-test result: ok. 147 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 226.89s
+test result: ok. 148 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 227.55s
 
      Running unittests src\lib.rs (target\release\build\sim-patho/a31785fa73fc570d\out\sim_patho-a31785fa73fc570d.exe)
 
-running 14 tests
+running 16 tests
 test tests::adaptive_memory_halves_repeat_clearance_and_autoimmunity_triggers ... ok
 test tests::antisymmetric_field_transport_zero_drift_and_overflow_conservation ... ok
 test tests::burst_boundary_exact_i128_accounting ... ok
+test tests::clearance_salvage_remainder_bit_conservation_and_partition_invariance ... ok
 test tests::coalescent_pruning_preserves_mrca_and_bounds_arena ... ok
 test tests::confocal_microscopy_packet_roundtrip_and_probe_selectivity ... ok
 test tests::determinism_replay_microbiome_and_omega_tracking ... ok
@@ -205,13 +207,14 @@ test tests::latent_element_silent_until_stress ... ok
 test tests::lock_and_key_binding_and_relabel_invariance ... ok
 test tests::multicellular_structural_biomass_floor_and_lethal_precedence ... ok
 test tests::receptor_deletion_collapses_catalysis ... ok
+test tests::sequester_viruses_only_preserves_commensals_memory_and_audits ... ok
 test tests::viral_hijack_bounded_by_host_atp ... ok
 
-test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
 
      Running unittests src\lib.rs (target\release\build\sim-world/79dc4680d82a2ff4\out\sim_world-79dc4680d82a2ff4.exe)
 
-running 18 tests
+running 23 tests
 test flux::tests::spherical_pulse ... ok
 test ocean_chem::tests::ocean_chem_conserves_exact_zero_drift_and_uniform_concentration ... ok
 test ocean_chem::tests::ocean_chem_vent_h2s_plume_and_emergent_lateral_hypoxia ... ok
@@ -223,15 +226,20 @@ test tests::checkpoint_save_restore_resume_is_bit_exact ... ok
 test tests::gns3_all_seven_channels_roundtrip ... ok
 test tests::host_excision_hijack_burst_salvage_preserves_autotrophic_stock_bounds_and_audit ... ok
 test tests::host_uv_excision_attenuates_by_depth_darkness_and_built_nodes_only ... ok
+test tests::live_viral_prevalence_excludes_dormant_infected_spores_from_live_trigger ... ok
+test tests::matched_virus_free_control_stays_virus_free_and_keeps_immune_upkeep ... ok
 test tests::modal_flora_bincode_roundtrip_is_bit_exact ... ok
 test tests::multicellular_5node_host_respects_structural_biomass_floor_under_viral_load ... ok
 test tests::particle_uv_reflects_unsampled_interior_cell_elevation_shift_and_checkpoint_roundtrip ... ok
+test tests::patho_atp_split_closes_exactly_to_integer_uj ... ok
 test tests::physical_probe_conserves_atoms_and_custom_laws_validate ... ok
 test tests::simultaneous_513_infected_deaths_deliver_losslessly_with_bounded_display_ring ... ok
 test tests::spatial_detritus_partition_matches_global_ledger_under_patho_and_regrowth ... ok
+test tests::stroke_and_ecology_telemetry_on_off_bit_exact_across_1_4_16_threads ... ok
+test tests::virus_empty_worlds_match_immune_upkeep_and_memory_decay_regardless_of_excision_flag ... ok
 test tests::world_conservation_and_patho_integration ... ok
 
-test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.96s
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.63s
 
      Running unittests src\lib.rs (target\release\build\verification/1d4e48427846a7b2\out\verification-1d4e48427846a7b2.exe)
 
@@ -248,26 +256,34 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
      Running unittests src\main.rs (target\release\build\verification/de76de2df9af9311\out\verification-de76de2df9af9311.exe)
 
-running 0 tests
+running 4 tests
+test tests::d5b_funnel_event_time_eligibility_same_tick_death_and_reproduction ... ok
+test tests::dissect_validator_rejects_zero_founder_treatment_and_skipped_probe ... ok
+test tests::empty_tissue_stratum_emits_null_and_zero_contributing_seeds ... ok
+test tests::gate2c_viral_persistence_rejects_commensal_only_and_detects_extinction_gaps ... ok
 
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
 
      Running unittests src\lib.rs (target\release\build\world-server/106895ec7d4b7407\out\world_server-106895ec7d4b7407.exe)
 
-running 5 tests
+running 8 tests
 test ancestry::tests::private_assay_counts_descendants_and_undefined_growth ... ok
+test history::tests::indexed_history_and_manifest_restore_populated_v4_and_v3_and_reject_bad_digest ... ok
+test history::tests::pack_rejects_diagnostic_legacy_truncating_salvage_mode ... ok
 test history::tests::two_tier_atomic_history ... ok
 test history::tests::v1_checkpoint_header_is_rejected_with_unsupported_version ... ok
-test history::tests::v3_legacy_checkpoint_unpacks_with_explicit_provenance_and_audits ... ok
-test history::tests::v4_pack_and_unpack_roundtrip_has_empty_provenance ... ok
+test history::tests::v4_and_v3_legacy_checkpoints_with_populated_infected_hosts_unpack_and_audit ... ok
+test history::tests::v5_pack_and_unpack_roundtrip_has_empty_provenance ... ok
+test history::tests::v5_resume_preserves_clearance_salvage_remainder_bit_identically_and_rejects_invalid_rem ... ok
 
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.54s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.72s
 
      Running unittests src\main.rs (target\release\build\world-server/ce0c43f81272cfff\out\world_server-ce0c43f81272cfff.exe)
 
-running 0 tests
+running 1 test
+test tests::causal_snapshot_reports_live_prevalence_and_dormant_spores_separately ... ok
 
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 
    Doc-tests protocol
 

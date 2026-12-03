@@ -75,6 +75,10 @@ pub struct HostPathoState {
     pub payload_enabled: bool,
     pub total_transductions: u64,
     pub clearance_events: u64,
+    /// Exact 1-bit remainder (`0` or `1`) carried across clearances so 50% host salvage
+    /// (`cleared / 2`) does not systematically round down chronic 1-umol clearances to 0%.
+    #[serde(default)]
+    pub clearance_salvage_rem: u8,
 }
 
 impl Default for HostPathoState {
@@ -89,6 +93,7 @@ impl Default for HostPathoState {
             payload_enabled: true,
             total_transductions: 0,
             clearance_events: 0,
+            clearance_salvage_rem: 0,
         }
     }
 }
@@ -273,6 +278,8 @@ pub struct HostStepOutcome {
     pub salvaged_umol: i64,
     pub detritus_delta: i64,
     pub atp_cost: f64,
+    pub replication_atp_cost: f64,
+    pub immune_atp_cost: f64,
     pub lysis_damage: f64,
     pub autoimmune_damage: f64,
     pub new_infections: u32,
@@ -395,12 +402,44 @@ pub fn step_host_state_with_source(
     tick: u64,
     host_state: &mut HostPathoState,
     host: &mut HostContext<'_>,
+    autotrophic_stock: Option<&mut f64>,
+    arena: &mut StrainArena,
+    field: &mut ParticleField,
+    ledger: &mut Ledger,
+    global_immune_enabled: bool,
+    global_payload_enabled: bool,
+) -> Result<HostStepOutcome, &'static str> {
+    step_host_state_with_source_mode(
+        seed,
+        tick,
+        host_state,
+        host,
+        autotrophic_stock,
+        arena,
+        field,
+        ledger,
+        global_immune_enabled,
+        global_payload_enabled,
+        false,
+    )
+}
+
+/// Paired-ablation variant of [`step_host_state_with_source`] allowing selection between
+/// exact 1-bit remainder salvage (`legacy_truncating_salvage = false`, default) and
+/// pre-D5 integer truncating salvage (`cleared / 2`).
+#[allow(clippy::too_many_arguments)]
+pub fn step_host_state_with_source_mode(
+    seed: u64,
+    tick: u64,
+    host_state: &mut HostPathoState,
+    host: &mut HostContext<'_>,
     mut autotrophic_stock: Option<&mut f64>,
     arena: &mut StrainArena,
     field: &mut ParticleField,
     ledger: &mut Ledger,
     global_immune_enabled: bool,
     global_payload_enabled: bool,
+    legacy_truncating_salvage: bool,
 ) -> Result<HostStepOutcome, &'static str> {
     if host.cell >= field.num_cells() {
         return Err("host cell out of range");
@@ -429,6 +468,7 @@ pub fn step_host_state_with_source(
         let spent = base_atp.min(host.atp.max(0.0));
         *host.atp = (*host.atp - spent).max(0.0);
         outcome.atp_cost += spent;
+        outcome.immune_atp_cost += spent;
 
         for s in 0..MEMORY_SLOTS {
             let strength = host_state.memory_strength[s];
@@ -441,6 +481,7 @@ pub fn step_host_state_with_source(
                 let auto_atp = (4.0 * dmg).min(host.atp.max(0.0));
                 *host.atp = (*host.atp - auto_atp).max(0.0);
                 outcome.atp_cost += auto_atp;
+                outcome.immune_atp_cost += auto_atp;
 
                 if *host.biomass > 0 {
                     let raw_loss = libm::ceil((*host.biomass as f64) * dmg * 0.25) as i64;
@@ -610,6 +651,7 @@ pub fn step_host_state_with_source(
                 let rep_atp = (0.25 * (hijack as f64)).min(host.atp.max(0.0));
                 *host.atp = (*host.atp - rep_atp).max(0.0);
                 outcome.atp_cost += rep_atp;
+                outcome.replication_atp_cost += rep_atp;
             }
         }
 
@@ -702,6 +744,7 @@ pub fn step_host_state_with_source(
                         .min(host.atp.max(0.0));
                 *host.atp = (*host.atp - clonal_atp).max(0.0);
                 outcome.atp_cost += clonal_atp;
+                outcome.immune_atp_cost += clonal_atp;
             } else {
                 // Slow naive primary adaptive induction.
                 let primary_ramp = ((inf.age_ticks as f64) / 30.0).min(1.0);
@@ -712,6 +755,7 @@ pub fn step_host_state_with_source(
                     .min(host.atp.max(0.0));
                 *host.atp = (*host.atp - prim_atp).max(0.0);
                 outcome.atp_cost += prim_atp;
+                outcome.immune_atp_cost += prim_atp;
             }
         }
 
@@ -728,9 +772,17 @@ pub fn step_host_state_with_source(
         if cleared > 0 {
             inf.load_umol -= cleared;
             outcome.cleared_umol += cleared;
-            // Salvage 50% back into host biomass (`Living`), release 50% debris to `Detritus`.
-            let recycle = cleared / 2;
-            let debris = cleared - recycle;
+            // Salvage 50% back into host biomass (`Living`), release 50% debris to `Detritus`,
+            // carrying one parity remainder bit per host so repeated 1-umol clearances yield exact 50%.
+            let (recycle, debris) = if legacy_truncating_salvage {
+                let r = cleared / 2;
+                (r, cleared - r)
+            } else {
+                let sum = cleared + i64::from(host_state.clearance_salvage_rem & 1);
+                let r = sum / 2;
+                host_state.clearance_salvage_rem = (sum & 1) as u8;
+                (r, cleared - r)
+            };
             if recycle > 0 {
                 ledger.transfer(Pool::Particles, Pool::Living, Species::Organic, recycle)?;
                 *host.biomass += recycle;

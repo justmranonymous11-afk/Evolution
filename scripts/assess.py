@@ -134,13 +134,389 @@ def cluster_traits_hdbscan(traits_list):
     }
 
 
-def viral_bootstrap_omega(viral):
-    on = viral["immune_on"]
-    off = viral["immune_off"]
-    on_subs = np.array(on["lineage_substitutions"], dtype=float)
-    off_subs = np.array(off["lineage_substitutions"], dtype=float)
-    w_on = float(on["omega_summary"]["weighted_omega"])
-    w_off = float(off["omega_summary"]["weighted_omega"])
+def _is_nonneg_int(v):
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def _is_finite_nonneg_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) and float(v) >= 0.0
+
+
+def _parse_int_list_8(vals):
+    if not isinstance(vals, list) or len(vals) != 8:
+        return None
+    out = []
+    for x in vals:
+        if isinstance(x, bool):
+            return None
+        if isinstance(x, int):
+            out.append(x)
+        elif isinstance(x, str):
+            try:
+                out.append(int(x))
+            except ValueError:
+                return None
+        else:
+            return None
+    return out
+
+
+def _validate_viral_fork(label, fork, ticks, expected_immune_enabled, errors, initial_active=None):
+    if not isinstance(fork, dict):
+        errors.append(f"{label}: fork missing or not dict")
+        return
+    if fork.get("immune_enabled") is not expected_immune_enabled:
+        errors.append(
+            f"{label}: immune_enabled={fork.get('immune_enabled')!r} != {expected_immune_enabled!r}"
+        )
+    st = fork.get("start_tick")
+    et = fork.get("end_tick")
+    if not (_is_nonneg_int(st) and _is_nonneg_int(et)):
+        errors.append(f"{label}: invalid start_tick={st!r} or end_tick={et!r}")
+    elif _is_nonneg_int(ticks) and ticks > 0 and (et < st or (et - st) != ticks):
+        errors.append(f"{label}: interval end_tick-start_tick={et - st} != ticks={ticks}")
+
+    for k in (
+        "extinction_transitions",
+        "reappearances",
+        "final_population",
+        "final_infected_hosts",
+        "final_live_infected_hosts",
+        "final_dormant_infected_spores",
+        "final_viral_mass_umol",
+        "final_extant_viral_strains",
+    ):
+        if not _is_nonneg_int(fork.get(k)):
+            errors.append(f"{label}: missing or invalid {k}={fork.get(k)!r}")
+
+    f_pop = fork.get("final_population")
+    f_inf = fork.get("final_infected_hosts")
+    f_live = fork.get("final_live_infected_hosts")
+    f_dorm = fork.get("final_dormant_infected_spores")
+    f_vmass = fork.get("final_viral_mass_umol")
+    f_strains = fork.get("final_extant_viral_strains")
+    if _is_nonneg_int(f_pop) and _is_nonneg_int(f_inf) and _is_nonneg_int(f_live):
+        if f_inf != f_live or f_inf > f_pop:
+            errors.append(
+                f"{label}: invalid final host counts infected={f_inf} live_infected={f_live} pop={f_pop}"
+            )
+    if _is_nonneg_int(f_live) and _is_nonneg_int(f_dorm) and _is_nonneg_int(f_vmass) and _is_nonneg_int(f_strains):
+        if (f_live > 0 or f_dorm > 0 or f_strains > 0) and f_vmass == 0:
+            errors.append(f"{label}: nonzero terminal viral hosts/strains with final_viral_mass_umol=0")
+
+    lin_subs = fork.get("lineage_substitutions")
+    lin_subs_ok = isinstance(lin_subs, list) and all(
+        isinstance(row, (list, tuple))
+        and len(row) == 2
+        and all(_is_nonneg_int(x) for x in row)
+        and (row[0] + row[1] > 0)
+        for row in lin_subs
+    )
+    if not lin_subs_ok:
+        errors.append(f"{label}: invalid lineage_substitutions")
+
+    omega_sum = fork.get("omega_summary")
+    if not isinstance(omega_sum, dict) or not _is_finite_nonneg_num(omega_sum.get("weighted_omega")):
+        errors.append(f"{label}: missing or invalid omega_summary.weighted_omega={omega_sum!r}")
+    else:
+        for ok_k in ("extant_count", "total_key_subs", "total_neutral_subs"):
+            if not _is_nonneg_int(omega_sum.get(ok_k)):
+                errors.append(f"{label}: missing or invalid omega_summary.{ok_k}={omega_sum.get(ok_k)!r}")
+        if (
+            lin_subs_ok
+            and _is_nonneg_int(omega_sum.get("extant_count"))
+            and _is_nonneg_int(omega_sum.get("total_key_subs"))
+            and _is_nonneg_int(omega_sum.get("total_neutral_subs"))
+        ):
+            ext_cnt = omega_sum["extant_count"]
+            sum_k = sum(r[0] for r in lin_subs)
+            sum_n = sum(r[1] for r in lin_subs)
+            t_k = omega_sum["total_key_subs"]
+            t_n = omega_sum["total_neutral_subs"]
+            w_om = float(omega_sum["weighted_omega"])
+            if sum_k != t_k or sum_n != t_n:
+                errors.append(
+                    f"{label}: omega_summary totals ({t_k},{t_n}) != lineage_substitutions sum ({sum_k},{sum_n})"
+                )
+            if ext_cnt < len(lin_subs):
+                errors.append(f"{label}: omega_summary.extant_count={ext_cnt} < len(lineage_substitutions)={len(lin_subs)}")
+            if _is_nonneg_int(f_strains) and ext_cnt != f_strains:
+                errors.append(f"{label}: omega_summary.extant_count={ext_cnt} != final_extant_viral_strains={f_strains}")
+            if t_k == 0:
+                if w_om != 0.0:
+                    errors.append(f"{label}: total_key_subs=0 requires exact weighted_omega=0.0, got {w_om}")
+            elif t_n == 0:
+                if w_om < float(t_k) - 1e-9:
+                    errors.append(f"{label}: total_neutral_subs=0 requires weighted_omega>={t_k}, got {w_om}")
+            else:
+                ratios = [r[0] / r[1] for r in lin_subs if r[1] > 0]
+                has_pure_key = any(r[0] > 0 and r[1] == 0 for r in lin_subs)
+                if w_om <= 0.0:
+                    errors.append(f"{label}: positive total_key_subs requires weighted_omega > 0, got {w_om}")
+                if ratios and w_om < min(ratios) - 1e-9:
+                    errors.append(f"{label}: weighted_omega={w_om} < min(k/n)={min(ratios)}")
+                if ratios and not has_pure_key and w_om > max(ratios) + 1e-9:
+                    errors.append(f"{label}: weighted_omega={w_om} > max(k/n)={max(ratios)}")
+
+    if _parse_int_list_8(fork.get("atomic_drift")) is None:
+        errors.append(f"{label}: invalid atomic_drift={fork.get('atomic_drift')!r}")
+
+    eps = fork.get("viral_persistence_episodes")
+    pticks = fork.get("persistence_ticks")
+    if not _is_nonneg_int(pticks):
+        errors.append(f"{label}: invalid persistence_ticks={pticks!r}")
+    valid_eps = None
+    if not isinstance(eps, list):
+        errors.append(f"{label}: missing or non-list viral_persistence_episodes")
+    else:
+        prev_end = None
+        ep_lens = []
+        parsed_eps = []
+        ep_bad = False
+        for idx, ep in enumerate(eps):
+            if (
+                not isinstance(ep, (list, tuple))
+                or len(ep) != 3
+                or not all(_is_nonneg_int(x) for x in ep)
+            ):
+                errors.append(f"{label}: invalid episode[{idx}]={ep!r}")
+                ep_bad = True
+                continue
+            start, end, length = ep
+            if start < 1 or start > end or (_is_nonneg_int(ticks) and ticks > 0 and end > ticks):
+                errors.append(f"{label}: episode[{idx}] out of bounds {ep!r} ticks={ticks!r}")
+                ep_bad = True
+            if length != end - start + 1:
+                errors.append(f"{label}: episode[{idx}] length mismatch {ep!r}")
+                ep_bad = True
+            if prev_end is not None and not (prev_end + 1 < start):
+                errors.append(f"{label}: episode[{idx}] overlaps/touches prev_end={prev_end} ep={ep!r}")
+                ep_bad = True
+            prev_end = end
+            ep_lens.append(length)
+            parsed_eps.append((start, end))
+        if not ep_bad:
+            valid_eps = parsed_eps
+        if _is_nonneg_int(pticks):
+            max_len = max(ep_lens) if ep_lens else 0
+            if max_len != pticks:
+                errors.append(f"{label}: episode max {max_len} != persistence_ticks {pticks}")
+
+    if valid_eps is not None and _is_nonneg_int(ticks):
+        ext = fork.get("extinction_transitions")
+        reapp = fork.get("reappearances")
+        if _is_nonneg_int(ext) and _is_nonneg_int(reapp):
+            m = len(valid_eps)
+            if m == 0:
+                if reapp != 0:
+                    errors.append(f"{label}: 0 episodes requires reappearances=0, got {reapp}")
+                allowed_ext = (1,) if initial_active is True else (0, 1)
+                if ext not in allowed_ext:
+                    errors.append(
+                        f"{label}: 0 episodes requires extinction_transitions in {allowed_ext}, got {ext}"
+                    )
+            else:
+                starts_at_1 = valid_eps[0][0] == 1
+                ends_at_T = valid_eps[-1][1] == ticks
+                base_ext = (m - 1) if ends_at_T else m
+                base_reapp = m - 1
+                if starts_at_1:
+                    if ext != base_ext:
+                        errors.append(
+                            f"{label}: episode topology starting at step 1 requires extinction_transitions={base_ext}, got {ext}"
+                        )
+                    if reapp != base_reapp:
+                        errors.append(
+                            f"{label}: episode topology starting at step 1 requires reappearances={base_reapp}, got {reapp}"
+                        )
+                else:
+                    t0_ext = ext - base_ext
+                    t0_reapp = reapp - base_reapp
+                    allowed_b0 = (1,) if initial_active is True else (0, 1)
+                    if t0_ext != t0_reapp or t0_ext not in allowed_b0:
+                        errors.append(
+                            f"{label}: delayed episode topology requires (ext-{base_ext}, reapp-{base_reapp}) equal and in {allowed_b0}, got ({t0_ext},{t0_reapp})"
+                        )
+        if _is_nonneg_int(f_live) and _is_nonneg_int(f_dorm) and _is_nonneg_int(f_vmass):
+            term_in_ep = any(a <= ticks <= b for a, b in valid_eps)
+            term_has_virus = (f_live > 0) or (f_dorm > 0) or (f_vmass > 0)
+            if term_in_ep != term_has_virus:
+                errors.append(
+                    f"{label}: terminal step={ticks} episode_active={term_in_ep} contradicts terminal virus state (live={f_live}, dorm={f_dorm}, mass={f_vmass})"
+                )
+
+    series = fork.get("series")
+    if not isinstance(series, list) or len(series) == 0:
+        errors.append(f"{label}: missing or empty series")
+    else:
+        prev_step = 0
+        last_pt = None
+        for idx, pt in enumerate(series):
+            if not isinstance(pt, dict):
+                errors.append(f"{label}: series[{idx}] not dict")
+                continue
+            last_pt = pt
+            p_step = pt.get("step")
+            p_tick = pt.get("tick")
+            if not (_is_nonneg_int(p_step) and p_step > 0) or p_step <= prev_step or (
+                _is_nonneg_int(ticks) and ticks > 0 and p_step > ticks
+            ):
+                errors.append(f"{label}: series[{idx}] invalid or non-increasing step={p_step!r}")
+            else:
+                prev_step = p_step
+                if not _is_nonneg_int(p_tick) or (_is_nonneg_int(st) and p_tick != st + p_step):
+                    errors.append(f"{label}: series[{idx}] tick={p_tick!r} != start_tick+step={st!r}+{p_step!r}")
+            p_pop = pt.get("population")
+            p_inf = pt.get("infected_hosts")
+            p_dorm = pt.get("dormant_infected_spores")
+            p_vmass = pt.get("viral_mass_umol")
+            p_str = pt.get("extant_viral_strains")
+            if not (
+                _is_nonneg_int(p_pop)
+                and _is_nonneg_int(p_inf)
+                and _is_nonneg_int(p_dorm)
+                and _is_nonneg_int(p_vmass)
+                and _is_nonneg_int(p_str)
+            ):
+                errors.append(
+                    f"{label}: series[{idx}] invalid population={p_pop!r} infected={p_inf!r} dormant={p_dorm!r} mass={p_vmass!r} strains={p_str!r}"
+                )
+            else:
+                if p_inf > p_pop:
+                    errors.append(f"{label}: series[{idx}] infected_hosts={p_inf} > population={p_pop}")
+                if (p_inf > 0 or p_dorm > 0 or p_str > 0) and p_vmass == 0:
+                    errors.append(f"{label}: series[{idx}] nonzero viral state with viral_mass_umol=0")
+                if valid_eps is not None and _is_nonneg_int(p_step):
+                    in_ep = any(a <= p_step <= b for a, b in valid_eps)
+                    if in_ep != (p_vmass > 0):
+                        errors.append(
+                            f"{label}: series[{idx}] step={p_step} episode_active={in_ep} contradicts viral_mass_umol={p_vmass}"
+                        )
+        if _is_nonneg_int(ticks) and ticks > 0 and isinstance(last_pt, dict):
+            if last_pt.get("step") != ticks:
+                errors.append(f"{label}: series final step={last_pt.get('step')!r} != ticks={ticks}")
+            if _is_nonneg_int(et) and last_pt.get("tick") != et:
+                errors.append(f"{label}: series final tick={last_pt.get('tick')!r} != end_tick={et}")
+            for s_k, f_k in (
+                ("population", "final_population"),
+                ("infected_hosts", "final_live_infected_hosts"),
+                ("dormant_infected_spores", "final_dormant_infected_spores"),
+                ("viral_mass_umol", "final_viral_mass_umol"),
+                ("extant_viral_strains", "final_extant_viral_strains"),
+            ):
+                if _is_nonneg_int(last_pt.get(s_k)) and _is_nonneg_int(fork.get(f_k)) and last_pt[s_k] != fork[f_k]:
+                    errors.append(f"{label}: final sample {s_k}={last_pt[s_k]} != {f_k}={fork[f_k]}")
+
+
+def viral_bootstrap_omega(viral, gate2c_cfg=None, expected_start_tick=None):
+    schema_errors = []
+    if not isinstance(viral, dict):
+        schema_errors.append("viral report is not dict")
+        viral = {}
+    required_ticks = int(gate2c_cfg["ticks"]) if gate2c_cfg and "ticks" in gate2c_cfg else 60000
+    trigger_prev = (
+        float(gate2c_cfg["natural_prevalence_trigger"])
+        if gate2c_cfg and "natural_prevalence_trigger" in gate2c_cfg
+        else 0.05
+    )
+
+    ticks = viral.get("ticks")
+    if not (_is_nonneg_int(ticks) and ticks >= required_ticks):
+        schema_errors.append(f"invalid or undersized ticks={ticks!r} (min={required_ticks})")
+    i_pop = viral.get("initial_live_population")
+    i_inf = viral.get("initial_live_infected_hosts")
+    i_dorm = viral.get("initial_dormant_infected_spores")
+    for k, v in (
+        ("initial_live_population", i_pop),
+        ("initial_live_infected_hosts", i_inf),
+        ("initial_dormant_infected_spores", i_dorm),
+    ):
+        if not _is_nonneg_int(v):
+            schema_errors.append(f"missing or invalid {k}={v!r}")
+    if _is_nonneg_int(i_pop) and _is_nonneg_int(i_inf):
+        if i_inf > i_pop:
+            schema_errors.append(
+                f"initial_live_infected_hosts={i_inf} > initial_live_population={i_pop}"
+            )
+        expected_prev = (i_inf / i_pop) if i_pop > 0 else 0.0
+    else:
+        expected_prev = None
+
+    nat_prev = viral.get("natural_prevalence_at_200k")
+    if not _is_finite_nonneg_num(nat_prev):
+        schema_errors.append(f"missing or invalid natural_prevalence_at_200k={nat_prev!r}")
+    elif expected_prev is not None and abs(float(nat_prev) - expected_prev) > 1e-9:
+        schema_errors.append(
+            f"natural_prevalence_at_200k={nat_prev!r} != initial_live ratio {expected_prev:.12g}"
+        )
+
+    seeded_flag = viral.get("seeded_by_de_novo_excision")
+    if not isinstance(seeded_flag, bool):
+        schema_errors.append(f"missing or invalid seeded_by_de_novo_excision={seeded_flag!r}")
+    elif expected_prev is not None:
+        expected_seeded = expected_prev < trigger_prev
+        if seeded_flag is not expected_seeded:
+            schema_errors.append(
+                f"seeded_by_de_novo_excision={seeded_flag} contradicts live prev={expected_prev:.6g} vs trigger={trigger_prev}"
+            )
+
+    seeded_ids = viral.get("seeded_strain_ids")
+    if not isinstance(seeded_ids, list) or any(not (_is_nonneg_int(s) and s > 0) for s in seeded_ids):
+        schema_errors.append(f"missing or invalid seeded_strain_ids={seeded_ids!r}")
+    elif isinstance(seeded_flag, bool):
+        if seeded_flag and not (1 <= len(seeded_ids) <= 3):
+            schema_errors.append(f"seeded_by_de_novo_excision=True requires 1..=3 strains, got {seeded_ids!r}")
+        if not seeded_flag and len(seeded_ids) != 0:
+            schema_errors.append(f"seeded_by_de_novo_excision=False requires [], got {seeded_ids!r}")
+
+    if not (_is_nonneg_int(expected_start_tick) and expected_start_tick >= 200000):
+        schema_errors.append(
+            f"missing or invalid canonical checkpoint tick expected_start_tick={expected_start_tick!r}"
+        )
+
+    initial_active = (
+        True
+        if (isinstance(seeded_flag, bool) and seeded_flag)
+        or (_is_nonneg_int(i_inf) and i_inf > 0)
+        or (_is_nonneg_int(i_dorm) and i_dorm > 0)
+        else None
+    )
+    _validate_viral_fork("immune_on", viral.get("immune_on"), ticks, True, schema_errors, initial_active)
+    _validate_viral_fork("immune_off", viral.get("immune_off"), ticks, False, schema_errors, initial_active)
+
+    on = viral.get("immune_on") if isinstance(viral.get("immune_on"), dict) else {}
+    off = viral.get("immune_off") if isinstance(viral.get("immune_off"), dict) else {}
+    on_st = on.get("start_tick")
+    off_st = off.get("start_tick")
+    if _is_nonneg_int(on_st) and _is_nonneg_int(off_st):
+        if on_st != off_st:
+            schema_errors.append(f"fork origin mismatch immune_on.start_tick={on_st} != immune_off.start_tick={off_st}")
+        if on_st < 200000 or off_st < 200000:
+            schema_errors.append(f"fork start_tick below canonical Gate 2A horizon 200000: on={on_st} off={off_st}")
+        if _is_nonneg_int(expected_start_tick) and (on_st != expected_start_tick or off_st != expected_start_tick):
+            schema_errors.append(
+                f"fork start_tick ({on_st},{off_st}) != canonical checkpoint tick {expected_start_tick}"
+            )
+    on_subs_raw = on.get("lineage_substitutions")
+    off_subs_raw = off.get("lineage_substitutions")
+    valid_subs = lambda rows: isinstance(rows, list) and all(
+        isinstance(r, (list, tuple)) and len(r) == 2 and all(_is_nonneg_int(x) for x in r)
+        for r in rows
+    )
+    on_subs = (
+        np.array(on_subs_raw, dtype=float)
+        if valid_subs(on_subs_raw) and len(on_subs_raw)
+        else np.empty((0, 2), dtype=float)
+    )
+    off_subs = (
+        np.array(off_subs_raw, dtype=float)
+        if valid_subs(off_subs_raw) and len(off_subs_raw)
+        else np.empty((0, 2), dtype=float)
+    )
+    on_om = on.get("omega_summary") if isinstance(on.get("omega_summary"), dict) else {}
+    off_om = off.get("omega_summary") if isinstance(off.get("omega_summary"), dict) else {}
+    w_on = float(on_om["weighted_omega"]) if _is_finite_nonneg_num(on_om.get("weighted_omega")) else 0.0
+    w_off = float(off_om["weighted_omega"]) if _is_finite_nonneg_num(off_om.get("weighted_omega")) else 0.0
 
     def boot_omega(arr, rng, reps=4000):
         n = len(arr)
@@ -158,35 +534,446 @@ def viral_bootstrap_omega(viral):
         # One-sided bootstrap p-value for H0: omega_epi(on) <= omega_epi(off)
         p_val = float(np.mean(b_on <= b_off))
 
+    pt_on = int(on["persistence_ticks"]) if _is_nonneg_int(on.get("persistence_ticks")) else 0
+    pt_off = int(off["persistence_ticks"]) if _is_nonneg_int(off.get("persistence_ticks")) else 0
+    on_drift = _parse_int_list_8(on.get("atomic_drift"))
+    off_drift = _parse_int_list_8(off.get("atomic_drift"))
     return {
-        "natural_prevalence_at_200k": viral["natural_prevalence_at_200k"],
-        "seeded_by_de_novo_excision": viral["seeded_by_de_novo_excision"],
-        "persistence_ticks_on": int(on["persistence_ticks"]),
-        "persistence_ticks_off": int(off["persistence_ticks"]),
+        "schema_valid": len(schema_errors) == 0,
+        "schema_errors": schema_errors,
+        "natural_prevalence_at_200k": nat_prev,
+        "seeded_by_de_novo_excision": seeded_flag,
+        "persistence_ticks_on": pt_on,
+        "persistence_ticks_off": pt_off,
         "omega_epi_on": w_on,
         "omega_epi_off": w_off,
         "omega_ratio_on_over_off": ratio(w_on, w_off),
         "lineages_on": int(len(on_subs)),
         "lineages_off": int(len(off_subs)),
         "bootstrap_p_value": p_val,
-        "total_transductions_on": int(on["total_transductions"]),
-        "total_clearances_on": int(on["total_clearances"]),
-        "atomic_drift_zero": all(
-            int(x) == 0 for x in (on["atomic_drift"] + off["atomic_drift"])
-        ),
+        "total_transductions_on": int(on.get("total_transductions", 0))
+        if _is_nonneg_int(on.get("total_transductions"))
+        else 0,
+        "total_clearances_on": int(on.get("total_clearances", 0))
+        if _is_nonneg_int(on.get("total_clearances"))
+        else 0,
+        "atomic_drift_zero": on_drift is not None
+        and off_drift is not None
+        and all(x == 0 for x in (on_drift + off_drift)),
     }
 
 
-def main():
+def evaluate_gate2c(viral_stats, gate2c_cfg):
+    if not viral_stats["schema_valid"]:
+        return None
+    return (
+        bool(viral_stats["atomic_drift_zero"])
+        and viral_stats["persistence_ticks_on"] >= gate2c_cfg["persistence_ticks_min"]
+        and viral_stats["omega_epi_on"] > viral_stats["omega_epi_off"]
+        and viral_stats["bootstrap_p_value"] is not None
+        and viral_stats["bootstrap_p_value"] < gate2c_cfg["omega_p_lt"]
+    )
+
+
+def run_gate2c_self_tests(gate2c_cfg, expected_start_tick=200000):
+    import copy
+
+    def make_valid_fork(immune_enabled, weighted_omega, subs):
+        return {
+            "immune_enabled": immune_enabled,
+            "start_tick": 200000,
+            "end_tick": 260000,
+            "persistence_ticks": 60000,
+            "extinction_transitions": 0,
+            "reappearances": 0,
+            "viral_persistence_episodes": [[1, 60000, 60000]],
+            "final_population": 100,
+            "final_infected_hosts": 10,
+            "final_live_infected_hosts": 10,
+            "final_dormant_infected_spores": 2,
+            "final_viral_mass_umol": 25,
+            "final_extant_viral_strains": 6,
+            "lineage_substitutions": subs,
+            "omega_summary": {
+                "extant_count": 6,
+                "total_key_subs": sum(r[0] for r in subs),
+                "total_neutral_subs": sum(r[1] for r in subs),
+                "weighted_omega": weighted_omega,
+            },
+            "total_transductions": 3,
+            "total_clearances": 4,
+            "atomic_drift": ["0"] * 8,
+            "series": [
+                {
+                    "step": 2000,
+                    "tick": 202000,
+                    "population": 100,
+                    "infected_hosts": 10,
+                    "dormant_infected_spores": 2,
+                    "viral_mass_umol": 25,
+                    "extant_viral_strains": 6,
+                },
+                {
+                    "step": 60000,
+                    "tick": 260000,
+                    "population": 100,
+                    "infected_hosts": 10,
+                    "dormant_infected_spores": 2,
+                    "viral_mass_umol": 25,
+                    "extant_viral_strains": 6,
+                },
+            ],
+        }
+
+    valid = {
+        "ticks": 60000,
+        "natural_prevalence_at_200k": 0.04,
+        "initial_live_population": 100,
+        "initial_live_infected_hosts": 4,
+        "initial_dormant_infected_spores": 1,
+        "seeded_by_de_novo_excision": True,
+        "seeded_strain_ids": [1, 2, 3],
+        "immune_on": make_valid_fork(True, 5.0, [[5, 1]] * 6),
+        "immune_off": make_valid_fork(False, 0.2, [[1, 5]] * 6),
+    }
+    st_ok = viral_bootstrap_omega(valid, gate2c_cfg, expected_start_tick)
+    assert st_ok["schema_valid"] is True, st_ok
+    assert evaluate_gate2c(st_ok, gate2c_cfg) is True
+
+    # Historical checked-in report must return unverified (`None`).
+    hist_path = ROOT / "artifacts/viral_2c.json"
+    if hist_path.exists():
+        hist_st = viral_bootstrap_omega(read(hist_path), gate2c_cfg, expected_start_tick)
+        assert hist_st["schema_valid"] is False, hist_st
+        assert evaluate_gate2c(hist_st, gate2c_cfg) is None
+
+    # Regression 1: 30,000-tick pair & mismatched fork interval (`end_tick - start_tick != ticks`).
+    short_pair = copy.deepcopy(valid)
+    short_pair["ticks"] = 30000
+    for fk in ("immune_on", "immune_off"):
+        short_pair[fk]["end_tick"] = 230000
+        short_pair[fk]["persistence_ticks"] = 30000
+        short_pair[fk]["viral_persistence_episodes"] = [[1, 30000, 30000]]
+        short_pair[fk]["series"] = [
+            {
+                "step": 30000,
+                "tick": 230000,
+                "population": 100,
+                "infected_hosts": 10,
+                "dormant_infected_spores": 2,
+                "viral_mass_umol": 25,
+                "extant_viral_strains": 6,
+            }
+        ]
+    st_short = viral_bootstrap_omega(short_pair, gate2c_cfg, expected_start_tick)
+    assert st_short["schema_valid"] is False and evaluate_gate2c(st_short, gate2c_cfg) is None
+
+    bad_span = copy.deepcopy(valid)
+    bad_span["immune_on"]["end_tick"] = 230000
+    st_span = viral_bootstrap_omega(bad_span, gate2c_cfg, expected_start_tick)
+    assert st_span["schema_valid"] is False and evaluate_gate2c(st_span, gate2c_cfg) is None
+
+    # Regression 2: fork origin mismatches (`immune_on` 200k..260k vs `immune_off` 140k..200k, and both 140k..200k).
+    bad_split_orig = copy.deepcopy(valid)
+    bad_split_orig["immune_off"]["start_tick"] = 140000
+    bad_split_orig["immune_off"]["end_tick"] = 200000
+    bad_split_orig["immune_off"]["series"][0]["tick"] = 142000
+    bad_split_orig["immune_off"]["series"][1]["tick"] = 200000
+    st_so = viral_bootstrap_omega(bad_split_orig, gate2c_cfg, expected_start_tick)
+    assert st_so["schema_valid"] is False and evaluate_gate2c(st_so, gate2c_cfg) is None
+
+    bad_early_orig = copy.deepcopy(bad_split_orig)
+    bad_early_orig["immune_on"]["start_tick"] = 140000
+    bad_early_orig["immune_on"]["end_tick"] = 200000
+    bad_early_orig["immune_on"]["series"][0]["tick"] = 142000
+    bad_early_orig["immune_on"]["series"][1]["tick"] = 200000
+    st_eo = viral_bootstrap_omega(bad_early_orig, gate2c_cfg, expected_start_tick)
+    assert st_eo["schema_valid"] is False and evaluate_gate2c(st_eo, gate2c_cfg) is None
+
+    # Regression 3: episode/terminal/series persistence contradictions:
+    # (a) episode ends at 30,000 while terminal step 60,000 claims infected_hosts=10.
+    bad_ep_term = copy.deepcopy(valid)
+    bad_ep_term["immune_on"]["persistence_ticks"] = 30000
+    bad_ep_term["immune_on"]["extinction_transitions"] = 1
+    bad_ep_term["immune_on"]["viral_persistence_episodes"] = [[1, 30000, 30000]]
+    st_et = viral_bootstrap_omega(bad_ep_term, gate2c_cfg, expected_start_tick)
+    assert st_et["schema_valid"] is False and evaluate_gate2c(st_et, gate2c_cfg) is None
+
+    # (b) terminal sample reports population=0 while final_population=100.
+    bad_term_pop = copy.deepcopy(valid)
+    bad_term_pop["immune_on"]["series"][1]["population"] = 0
+    bad_term_pop["immune_on"]["series"][1]["infected_hosts"] = 0
+    st_tp = viral_bootstrap_omega(bad_term_pop, gate2c_cfg, expected_start_tick)
+    assert st_tp["schema_valid"] is False and evaluate_gate2c(st_tp, gate2c_cfg) is None
+
+    # Regression 4: missing `omega_summary`/`weighted_omega`, AND zero epitope substitutions claiming nonzero `weighted_omega`.
+    for key_del in ("omega_summary", "weighted_omega"):
+        bad_omega = copy.deepcopy(valid)
+        if key_del == "omega_summary":
+            bad_omega["immune_off"].pop("omega_summary")
+        else:
+            bad_omega["immune_off"]["omega_summary"].pop("weighted_omega")
+        st_om = viral_bootstrap_omega(bad_omega, gate2c_cfg, expected_start_tick)
+        assert st_om["schema_valid"] is False and evaluate_gate2c(st_om, gate2c_cfg) is None
+
+    bad_zero_k = copy.deepcopy(valid)
+    for fk, w_val in (("immune_on", 0.01), ("immune_off", 0.0)):
+        bad_zero_k[fk]["lineage_substitutions"] = [[0, 5]] * 6
+        bad_zero_k[fk]["omega_summary"]["total_key_subs"] = 0
+        bad_zero_k[fk]["omega_summary"]["total_neutral_subs"] = 30
+        bad_zero_k[fk]["omega_summary"]["weighted_omega"] = w_val
+    st_zk = viral_bootstrap_omega(bad_zero_k, gate2c_cfg, expected_start_tick)
+    assert st_zk["schema_valid"] is False and evaluate_gate2c(st_zk, gate2c_cfg) is None
+
+    bad_om_range = copy.deepcopy(valid)
+    bad_om_range["immune_on"]["omega_summary"]["weighted_omega"] = 99.0
+    st_or = viral_bootstrap_omega(bad_om_range, gate2c_cfg, expected_start_tick)
+    assert st_or["schema_valid"] is False and evaluate_gate2c(st_or, gate2c_cfg) is None
+
+    # Regression 5: initial live counts contradict `natural_prevalence_at_200k` or seeding branch.
+    bad_init_ratio = copy.deepcopy(valid)
+    bad_init_ratio["initial_live_infected_hosts"] = 0
+    bad_init_ratio["natural_prevalence_at_200k"] = 0.10
+    bad_init_ratio["seeded_by_de_novo_excision"] = False
+    bad_init_ratio["seeded_strain_ids"] = []
+    st_ir = viral_bootstrap_omega(bad_init_ratio, gate2c_cfg, expected_start_tick)
+    assert st_ir["schema_valid"] is False and evaluate_gate2c(st_ir, gate2c_cfg) is None
+
+    bad_skip_seed = copy.deepcopy(valid)
+    bad_skip_seed["seeded_by_de_novo_excision"] = False
+    bad_skip_seed["seeded_strain_ids"] = []
+    assert viral_bootstrap_omega(bad_skip_seed, gate2c_cfg, expected_start_tick)["schema_valid"] is False
+
+    bad_empty_seeds = copy.deepcopy(valid)
+    bad_empty_seeds["seeded_strain_ids"] = []
+    assert viral_bootstrap_omega(bad_empty_seeds, gate2c_cfg, expected_start_tick)["schema_valid"] is False
+
+    bad_extra_seeds = copy.deepcopy(valid)
+    bad_extra_seeds["initial_live_infected_hosts"] = 10
+    bad_extra_seeds["natural_prevalence_at_200k"] = 0.10
+    bad_extra_seeds["seeded_by_de_novo_excision"] = False
+    assert viral_bootstrap_omega(bad_extra_seeds, gate2c_cfg, expected_start_tick)["schema_valid"] is False
+
+    # Regression 6: tampered episodes, series end step, swapped immune flags, and nonzero drift.
+    for mut in [
+        lambda d: d["immune_on"].__setitem__("persistence_ticks", 59999),
+        lambda d: d["immune_on"].__setitem__("immune_enabled", False),
+        lambda d: d["immune_on"]["series"].__setitem__(1, {"step": 58000, "tick": 258000, "population": 100, "infected_hosts": 10, "dormant_infected_spores": 2, "viral_mass_umol": 25, "extant_viral_strains": 6}),
+        lambda d: d["immune_off"].__setitem__("final_infected_hosts", 9),
+    ]:
+        bad = copy.deepcopy(valid)
+        mut(bad)
+        assert viral_bootstrap_omega(bad, gate2c_cfg, expected_start_tick)["schema_valid"] is False
+
+    bad_drift = copy.deepcopy(valid)
+    bad_drift["immune_on"]["atomic_drift"][0] = "1"
+    st_dr = viral_bootstrap_omega(bad_drift, gate2c_cfg, expected_start_tick)
+    assert st_dr["schema_valid"] is True and evaluate_gate2c(st_dr, gate2c_cfg) is False
+
+    # Regression 7: invalid/float/None expected_start_tick must yield unverified, never skip origin binding.
+    for bad_tick in (210000.0, None, True, 199999):
+        st_bt = viral_bootstrap_omega(valid, gate2c_cfg, bad_tick)
+        assert st_bt["schema_valid"] is False and evaluate_gate2c(st_bt, gate2c_cfg) is None
+
+    # Regression 8: exact two-sided persistence counter reconciliation (upper & delayed tick-0 bounds).
+    for ext_val, reapp_val in ((1, 0), (0, 1), (1, 1)):
+        bad_cnt = copy.deepcopy(valid)
+        bad_cnt["immune_on"]["extinction_transitions"] = ext_val
+        bad_cnt["immune_on"]["reappearances"] = reapp_val
+        st_cnt = viral_bootstrap_omega(bad_cnt, gate2c_cfg, expected_start_tick)
+        assert st_cnt["schema_valid"] is False and evaluate_gate2c(st_cnt, gate2c_cfg) is None
+
+    delayed_valid = copy.deepcopy(valid)
+    delayed_valid["immune_on"]["viral_persistence_episodes"] = [[2, 60000, 59999]]
+    delayed_valid["immune_on"]["persistence_ticks"] = 59999
+    delayed_valid["immune_on"]["extinction_transitions"] = 1
+    delayed_valid["immune_on"]["reappearances"] = 1
+    st_dv = viral_bootstrap_omega(delayed_valid, gate2c_cfg, expected_start_tick)
+    assert st_dv["schema_valid"] is True and evaluate_gate2c(st_dv, gate2c_cfg) is True
+
+    delayed_bad = copy.deepcopy(delayed_valid)
+    delayed_bad["immune_on"]["extinction_transitions"] = 0
+    delayed_bad["immune_on"]["reappearances"] = 0
+    st_db = viral_bootstrap_omega(delayed_bad, gate2c_cfg, expected_start_tick)
+    assert st_db["schema_valid"] is False and evaluate_gate2c(st_db, gate2c_cfg) is None
+
+    # Regression 9: sub-tolerance nonzero weighted_omega (5e-13) with zero key substitutions must be rejected.
+    bad_tiny_om = copy.deepcopy(valid)
+    bad_tiny_om["immune_on"]["lineage_substitutions"] = [[0, 1]] * 6
+    bad_tiny_om["immune_on"]["omega_summary"]["total_key_subs"] = 0
+    bad_tiny_om["immune_on"]["omega_summary"]["total_neutral_subs"] = 6
+    bad_tiny_om["immune_on"]["omega_summary"]["weighted_omega"] = 5e-13
+    bad_tiny_om["immune_off"]["lineage_substitutions"] = [[0, 5]] * 6
+    bad_tiny_om["immune_off"]["omega_summary"]["total_key_subs"] = 0
+    bad_tiny_om["immune_off"]["omega_summary"]["total_neutral_subs"] = 30
+    bad_tiny_om["immune_off"]["omega_summary"]["weighted_omega"] = 0.0
+    st_to = viral_bootstrap_omega(bad_tiny_om, gate2c_cfg, expected_start_tick)
+    assert st_to["schema_valid"] is False and evaluate_gate2c(st_to, gate2c_cfg) is None
+
+    # Regression 10: end-to-end `main()` handling of `evolution_proof.json["ticks"]`
+    # across int, float, JSON null, missing key, and bool without crashing on Gate 2A or 2C.
+    import contextlib
+    import io
+    import tempfile
+
+    viral_210k = copy.deepcopy(valid)
+    for fk in ("immune_on", "immune_off"):
+        viral_210k[fk]["start_tick"] = 210000
+        viral_210k[fk]["end_tick"] = 270000
+        viral_210k[fk]["series"][0]["tick"] = 212000
+        viral_210k[fk]["series"][1]["tick"] = 270000
+
+    base_evo = {
+        "ticks": 210000,
+        "atomic_drift": ["0"] * 8,
+        "control_atomic_drift": ["0"] * 8,
+        "canonical": {
+            "disparity": 3.0,
+            "max_nodes": 3,
+            "neural_variance": 0.1,
+            "autotroph_count": 5,
+            "heterotroph_count": 5,
+            "isolated_clades": 3,
+        },
+        "control": {"disparity": 1.0, "mutations": 0},
+        "initial": {"disparity": 1.0, "max_nodes": 1},
+        "traits": [[0.0, 0.0]],
+        "initial_planet": {"o2_ocean": 1, "methane_air": 1, "co2_ocean": 1, "np_ocean": 1},
+        "final_planet": {"o2_ocean": 2, "methane_air": 2, "co2_ocean": 2, "np_ocean": 2},
+        "motility_drift_ratio": 4.0,
+        "taxis_gain_vs_shuffled": 0.1,
+        "cataclysm": {
+            arm: {
+                "series": [
+                    {
+                        "tick": j * 2048,
+                        "gross_fixed": j * 10,
+                        "autotrophic_respired": j * 2,
+                        "temperature_k": 288.0 + (0.1 if arm == "lip" and j == 9 else 0.0),
+                        "dust_tau": 0.0,
+                        "par": 1.0,
+                        "ir_sediment": 1,
+                        "deaths": 0,
+                        "sulfate_tau": 0.0,
+                        "co2_air": 1,
+                        "o2_air": 1,
+                        "omega_proxy": 1.0,
+                        "biomass": 10,
+                    }
+                    for j in range(10)
+                ]
+            }
+            for arm in ("control", "impact", "lip")
+        },
+    }
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp_root = Path(td)
+        out_dir = tmp_root / "out"
+        rep_dir = tmp_root / "report"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "tests.log").write_text("", encoding="utf-8")
+        save(
+            out_dir / "mechanisms.json",
+            {
+                "atomic_drift": ["0"] * 8,
+                "threads": [1, 4, 16],
+                "state_5000": ["a"] * 3,
+                "async_plate_commit": ["b"] * 3,
+                "coarse_10_years": ["c"] * 2,
+                "observer_5000": "a",
+            },
+        )
+        save(
+            out_dir / "mutations.json",
+            {"executed": 0, "kill_fraction": 0.0, "infrastructure_errors": 0, "domains": {}},
+        )
+        save(
+            out_dir / "deep_time.json",
+            {
+                "model_years": 20000,
+                "geologic_years": 1000,
+                "orbital_years": 50000,
+                "crossing_pairs": [],
+                "young_oceanic_area_fraction": 0.99,
+                "atomic_drift": ["0"] * 8,
+                "wall_seconds": 1.0,
+                "samples": [
+                    {
+                        "orbital_year": i * 500,
+                        "ice_umol": 100.0 + 10.0 * math.sin(i * 0.7) + (i % 3),
+                    }
+                    for i in range(100)
+                ],
+                "final_elevations_m": [-3000.0 + i * 10.0 for i in range(10)]
+                + [1000.0 + i * 10.0 for i in range(10)],
+                "mouth_area_length_m": [[10.0, 4.0], [100.0, 12.0], [1000.0, 40.0]],
+            },
+        )
+        save(
+            out_dir / "spatial_diagnostics.json",
+            {
+                "age_ridge_threshold_met": False,
+                "peak_convergence_threshold_met": False,
+                "rift_vent_threshold_met": False,
+            },
+        )
+        save(out_dir / "static_audit.json", {"ok": True, "finding_count": 0})
+        save(out_dir / "ablations.json", {"all_passed": False, "subsystems": []})
+        save(out_dir / "performance.json", {"passed": False})
+        save(out_dir / "land_fixture.json", {"exported": False})
+        save(
+            out_dir / "paired_replicates.json",
+            [{"lip": {"biomass": 10}, "control": {"biomass": 20}}, {"lip": {"biomass": 12}, "control": {"biomass": 25}}],
+        )
+        save(out_dir / "recovery.json", {"measurement_checks": {}})
+        save(out_dir / "soak.json", {"measurement_checks": {}})
+        save(out_dir / "qa_checkpoints/index.json", [])
+        save(out_dir / "viral_2c.json", viral_210k)
+
+        for has_key, tick_val, exp_2a, exp_2c, exp_schema in [
+            (True, 210000, "pass", "pass", True),
+            (True, 210000.0, "fail", "unverified", False),
+            (True, None, "fail", "unverified", False),
+            (False, None, "fail", "unverified", False),
+            (True, True, "fail", "unverified", False),
+        ]:
+            evo_case = copy.deepcopy(base_evo)
+            if has_key:
+                evo_case["ticks"] = tick_val
+            else:
+                evo_case.pop("ticks", None)
+            save(out_dir / "evolution_proof.json", evo_case)
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = main(["--out", str(out_dir), "--report", str(rep_dir)])
+            assert rc == 1
+            sub = read(rep_dir / "subsystems.json")
+            sci = read(out_dir / "science_metrics.json")
+            row_2a = next(
+                r for r in sub["checks"] if r["requirement"] == "Paired 200,000-tick bootstrap from 1-node basal life"
+            )
+            row_2c = next(r for r in sub["checks"] if r["requirement"].startswith("Gate 2C "))
+            assert row_2a["status"] == exp_2a, (has_key, tick_val, row_2a)
+            assert row_2c["status"] == exp_2c, (has_key, tick_val, row_2c)
+            assert sci["viral_2c"]["schema_valid"] is exp_schema, (has_key, tick_val, sci["viral_2c"])
+
+    print(json.dumps({"gate2c_self_test": "ok"}))
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", type=Path, default=ROOT / "artifacts")
     parser.add_argument("--report", type=Path, default=ROOT / "verification/report")
-    args = parser.parse_args()
-    args.report.mkdir(parents=True, exist_ok=True)
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args(argv)
 
     gates_bytes = (ROOT / "verification/gates.toml").read_bytes()
     assert blake3(gates_bytes).hexdigest() == FROZEN, "gates.toml digest mismatch"
     g = tomllib.loads(gates_bytes.decode("utf-8"))
+    if args.self_test:
+        run_gate2c_self_tests(g["gate2"]["c"])
+        return 0
+    args.report.mkdir(parents=True, exist_ok=True)
     p = args.out
     rows = []
 
@@ -217,7 +1004,7 @@ def main():
     abl = read(p / "ablations.json")
     perf = read(p / "performance.json")
     viral = read(p / "viral_2c.json")
-    viral_stats = viral_bootstrap_omega(viral)
+    viral_stats = viral_bootstrap_omega(viral, g["gate2"]["c"], e.get("ticks"))
 
     # ---------------- GATE 1: MECHANISMS ----------------
     check(
@@ -365,10 +1152,12 @@ def main():
     geom_vectors = e.get("body_geometry") or e["traits"]
     hdb = cluster_traits_hdbscan(geom_vectors)
 
+    e_ticks = e.get("ticks")
     check(
         2,
         "Paired 200,000-tick bootstrap from 1-node basal life",
-        e["ticks"] >= g["gate2"]["a"]["ticks"]
+        _is_nonneg_int(e_ticks)
+        and e_ticks >= g["gate2"]["a"]["ticks"]
         and initial["max_nodes"] == 1
         and control["mutations"] == 0,
         "evolution_proof.json",
@@ -448,13 +1237,11 @@ def main():
         ),
         "science_metrics.json",
     )
+    gate2c_ok = evaluate_gate2c(viral_stats, g["gate2"]["c"])
     check(
         2,
         "Gate 2C molecular viral persistence >= 30k ticks and omega_epi(on) > omega_epi(off) (p < 0.05)",
-        viral_stats["persistence_ticks_on"] >= g["gate2"]["c"]["persistence_ticks_min"]
-        and viral_stats["omega_epi_on"] > viral_stats["omega_epi_off"]
-        and viral_stats["bootstrap_p_value"] is not None
-        and viral_stats["bootstrap_p_value"] < g["gate2"]["c"]["omega_p_lt"],
+        gate2c_ok,
         "viral_2c.json, science_metrics.json",
     )
     causal = impact_lip(e)

@@ -1,4 +1,4 @@
-use crate::history::{pack, unpack};
+use crate::history::{pack, unpack_with_provenance, UnpackedWorld};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sim_world::World;
@@ -40,7 +40,7 @@ pub fn write(dir: &Path, name: &str, w: &World, provenance: &str) -> Result<Entr
     load(dir, &e)?;
     Ok(e)
 }
-pub fn load(dir: &Path, e: &Entry) -> Result<World> {
+pub fn load_with_provenance(dir: &Path, e: &Entry) -> Result<UnpackedWorld> {
     ensure!(
         component(&e.name) && e.file == format!("{}.gnsz", e.name),
         "invalid checkpoint filename"
@@ -50,14 +50,17 @@ pub fn load(dir: &Path, e: &Entry) -> Result<World> {
         e.file_blake3 == blake3::hash(&bytes).to_hex().as_str(),
         "file digest mismatch"
     );
-    let w = unpack(&bytes)?;
+    let unpacked = unpack_with_provenance(&bytes)?;
     ensure!(
-        w.tick == e.tick
-            && w.seed == e.seed
-            && w.hash().map_err(anyhow::Error::msg)? == e.state_blake3,
+        unpacked.world.tick == e.tick
+            && unpacked.world.seed == e.seed
+            && unpacked.source_blake3 == e.state_blake3,
         "manifest state mismatch"
     );
-    Ok(w)
+    Ok(unpacked)
+}
+pub fn load(dir: &Path, e: &Entry) -> Result<World> {
+    Ok(load_with_provenance(dir, e)?.world)
 }
 pub fn list(dir: &Path) -> Result<Vec<Entry>> {
     let p = dir.join("index.json");

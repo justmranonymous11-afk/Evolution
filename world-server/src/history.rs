@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use sim_world::World;
 use std::{io::Read, path::Path, time::Duration};
 
-const FORMAT: u32 = 4;
+const FORMAT: u32 = 5;
+const LEGACY_FORMAT_V4: u32 = 4;
 const LEGACY_FORMAT_V3: u32 = 3;
 const MAX_STATE: u64 = 256 * 1024 * 1024;
 
@@ -17,6 +18,7 @@ pub struct UnpackedWorld {
     pub world: World,
     pub format_version: u32,
     pub provenance_notes: Vec<String>,
+    pub source_blake3: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -120,6 +122,10 @@ impl RecordEncoder {
         Ok(&self.compressed)
     }
     fn snapshot_ref(&mut self, w: &World) -> Result<(String, &[u8])> {
+        ensure!(
+            !w.patho.legacy_truncating_salvage,
+            "cannot pack diagnostic legacy_truncating_salvage world"
+        );
         w.audit().map_err(anyhow::Error::msg)?;
         self.encode(w)?;
         let hash = blake3::hash(&self.raw);
@@ -172,7 +178,7 @@ pub fn unpack_with_provenance(data: &[u8]) -> Result<UnpackedWorld> {
     );
     let version = u32::from_le_bytes(data[4..8].try_into()?);
     ensure!(
-        version == FORMAT || version == LEGACY_FORMAT_V3,
+        version == FORMAT || version == LEGACY_FORMAT_V4 || version == LEGACY_FORMAT_V3,
         "unsupported checkpoint version"
     );
     let n = u64::from_le_bytes(data[8..16].try_into()?);
@@ -181,21 +187,29 @@ pub fn unpack_with_provenance(data: &[u8]) -> Result<UnpackedWorld> {
     zstd::stream::read::Decoder::new(&data[48..])?
         .take(n + 1)
         .read_to_end(&mut raw)?;
+    let raw_hash = blake3::hash(&raw);
     ensure!(
-        raw.len() == n as usize && blake3::hash(&raw).as_bytes() == &data[16..48],
+        raw.len() == n as usize && raw_hash.as_bytes() == &data[16..48],
         "checkpoint length or digest mismatch"
     );
-    let (world, provenance_notes) = if version == FORMAT {
-        (codec().deserialize::<World>(&raw)?, Vec::new())
-    } else {
-        let legacy: sim_world::legacy_v3::WorldV3 = codec().deserialize(&raw)?;
-        legacy.into_world_with_provenance()
+    let (world, provenance_notes) = match version {
+        FORMAT => (codec().deserialize::<World>(&raw)?, Vec::new()),
+        LEGACY_FORMAT_V4 => {
+            let legacy: sim_world::legacy_v4::WorldV4 = codec().deserialize(&raw)?;
+            legacy.into_world_with_provenance()
+        }
+        LEGACY_FORMAT_V3 => {
+            let legacy: sim_world::legacy_v3::WorldV3 = codec().deserialize(&raw)?;
+            legacy.into_world_with_provenance()
+        }
+        _ => unreachable!(),
     };
     world.audit().map_err(anyhow::Error::msg)?;
     Ok(UnpackedWorld {
         world,
         format_version: version,
         provenance_notes,
+        source_blake3: raw_hash.to_hex().to_string(),
     })
 }
 
@@ -304,6 +318,10 @@ impl History {
     }
 
     pub fn commit(&mut self, id: u32, w: &World, trace: &[Trace], snapshot: bool) -> Result<()> {
+        ensure!(
+            !w.patho.legacy_truncating_salvage,
+            "cannot commit diagnostic legacy_truncating_salvage world"
+        );
         let first = trace.first().context("empty tick batch")?.tick;
         ensure!(
             first > 0
@@ -387,20 +405,36 @@ impl History {
             .query_row("SELECT head FROM worlds WHERE id=?1", [id], |r| r.get(0))?)
     }
 
-    pub fn restore(&self, id: u32, tick: u64) -> Result<World> {
+    pub fn restore_with_provenance(&self, id: u32, tick: u64) -> Result<UnpackedWorld> {
         ensure!(tick <= self.head(id)?, "tick is beyond committed history");
         let (t, hash, body): (u64, String, Vec<u8>) = self.db.query_row(
             "SELECT tick,digest,body FROM snapshots WHERE world=?1 AND tick<=?2 ORDER BY tick DESC LIMIT 1",
             params![id, tick],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        let mut w = unpack(&body)?;
+        let mut unpacked = unpack_with_provenance(&body)?;
         ensure!(
-            w.tick == t && w.hash().map_err(anyhow::Error::msg)? == hash,
+            unpacked.world.tick == t && unpacked.source_blake3 == hash,
             "indexed snapshot mismatch"
         );
-        w.advance(tick).map_err(anyhow::Error::msg)?;
-        Ok(w)
+        if tick > t {
+            unpacked.world.advance(tick).map_err(anyhow::Error::msg)?;
+            if unpacked.format_version < FORMAT {
+                unpacked.provenance_notes.push(format!(
+                    "Migrated legacy v{} snapshot from tick {} and replayed ticks {}..={} under v{} semantics",
+                    unpacked.format_version,
+                    t,
+                    t + 1,
+                    tick,
+                    FORMAT
+                ));
+            }
+        }
+        Ok(unpacked)
+    }
+
+    pub fn restore(&self, id: u32, tick: u64) -> Result<World> {
+        Ok(self.restore_with_provenance(id, tick)?.world)
     }
 
     pub fn trace(&self, id: u32, tick: u64) -> Result<Trace> {
@@ -502,7 +536,7 @@ mod tests {
 
     #[test]
     fn v1_checkpoint_header_is_rejected_with_unsupported_version() {
-        for bad_ver in [1u32, 2u32, 5u32] {
+        for bad_ver in [1u32, 2u32, 6u32] {
             let mut bad = Vec::with_capacity(64);
             bad.extend_from_slice(b"GNSC");
             bad.extend_from_slice(&bad_ver.to_le_bytes());
@@ -519,15 +553,27 @@ mod tests {
         }
     }
 
+    fn encode_envelope_for_test(version: u32, raw: &[u8]) -> Vec<u8> {
+        let compressed = zstd::bulk::compress(raw, 3).unwrap();
+        let hash = blake3::hash(raw);
+        let mut env = Vec::with_capacity(48 + compressed.len());
+        env.extend_from_slice(b"GNSC");
+        env.extend_from_slice(&version.to_le_bytes());
+        env.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+        env.extend_from_slice(hash.as_bytes());
+        env.extend_from_slice(&compressed);
+        env
+    }
+
     #[test]
-    fn v4_pack_and_unpack_roundtrip_has_empty_provenance() {
+    fn v5_pack_and_unpack_roundtrip_has_empty_provenance() {
         let mut w = World::new(811).unwrap();
         w.advance(32).unwrap();
         let (h, packed) = pack(&w).unwrap();
         assert_eq!(&packed[0..4], b"GNSC");
-        assert_eq!(u32::from_le_bytes(packed[4..8].try_into().unwrap()), 4);
+        assert_eq!(u32::from_le_bytes(packed[4..8].try_into().unwrap()), 5);
         let unpacked = unpack_with_provenance(&packed).unwrap();
-        assert_eq!(unpacked.format_version, 4);
+        assert_eq!(unpacked.format_version, 5);
         assert!(unpacked.provenance_notes.is_empty());
         assert_eq!(unpacked.world.hash().unwrap(), w.hash().unwrap());
         assert_eq!(unpacked.world.audit(), Ok(()));
@@ -535,27 +581,288 @@ mod tests {
     }
 
     #[test]
-    fn v3_legacy_checkpoint_unpacks_with_explicit_provenance_and_audits() {
+    fn v4_and_v3_legacy_checkpoints_with_populated_infected_hosts_unpack_and_audit() {
         let mut w = World::new(811).unwrap();
         w.advance(32).unwrap();
-        let w3 = sim_world::legacy_v3::WorldV3::from_world(&w);
-        let raw = codec().serialize(&w3).unwrap();
-        let compressed = zstd::bulk::compress(&raw, 3).unwrap();
-        let hash = blake3::hash(&raw);
-        let mut env = Vec::with_capacity(48 + compressed.len());
-        env.extend_from_slice(b"GNSC");
-        env.extend_from_slice(&3u32.to_le_bytes());
-        env.extend_from_slice(&(raw.len() as u64).to_le_bytes());
-        env.extend_from_slice(hash.as_bytes());
-        env.extend_from_slice(&compressed);
+        w.seed_viral_strains(2).unwrap();
+        w.advance(64).unwrap();
+        assert!(!w.patho.hosts.is_empty());
+        assert!(w.patho.arena.active_count() > 0);
 
-        let unpacked = unpack_with_provenance(&env).unwrap();
-        assert_eq!(unpacked.format_version, 3);
-        assert!(!unpacked.provenance_notes.is_empty());
-        let joined = unpacked.provenance_notes.join("\n");
+        let w4 = sim_world::legacy_v4::WorldV4::from_world(&w);
+        let env4 = encode_envelope_for_test(4, &codec().serialize(&w4).unwrap());
+        let u4 = unpack_with_provenance(&env4).unwrap();
+        assert_eq!(u4.format_version, 4);
+        assert_eq!(u4.world.patho.hosts.len(), w.patho.hosts.len());
+        assert!(u4
+            .world
+            .patho
+            .hosts
+            .values()
+            .all(|h| h.clearance_salvage_rem == 0));
+        assert!(u4
+            .provenance_notes
+            .join("\n")
+            .contains("clearance_salvage_rem"));
+        assert_eq!(u4.world.audit(), Ok(()));
+
+        let w3 = sim_world::legacy_v3::WorldV3::from_world(&w);
+        let env3 = encode_envelope_for_test(3, &codec().serialize(&w3).unwrap());
+        let u3 = unpack_with_provenance(&env3).unwrap();
+        assert_eq!(u3.format_version, 3);
+        assert_eq!(u3.world.patho.hosts.len(), w.patho.hosts.len());
+        let joined = u3.provenance_notes.join("\n");
         assert!(joined.contains("oxidized"), "{joined}");
         assert!(joined.contains("pending_deaths"), "{joined}");
-        assert_eq!(unpacked.world.tick, w.tick);
-        assert_eq!(unpacked.world.audit(), Ok(()));
+        assert!(joined.contains("clearance_salvage_rem"), "{joined}");
+        assert_eq!(u3.world.audit(), Ok(()));
+    }
+
+    #[test]
+    fn v5_resume_preserves_clearance_salvage_remainder_bit_identically_and_rejects_invalid_rem() {
+        let mut w = World::new(811).unwrap();
+        w.advance(16).unwrap();
+        // Set nonzero active infection and remainder = 1 on first live host.
+        let seeded = w.seed_viral_strains(1).unwrap();
+        let sid = seeded[0];
+        let hid = w.life.organisms[0].id;
+        let hs = w.patho.ensure_host(hid);
+        hs.clearance_salvage_rem = 1;
+        if !hs.is_infected() {
+            let bio = w.life.organisms[0].biomass;
+            if bio > 16 {
+                w.life.organisms[0].biomass -= 1;
+                w.life.organisms[0].debit_autotrophic_on_external_loss(bio, 1);
+                w.patho
+                    .inoculate_host(hid, sid, 1, false, protocol::chemistry::Pool::Living, &mut w.ledger)
+                    .unwrap();
+            }
+        }
+        assert_eq!(w.audit(), Ok(()));
+
+        let (_, packed) = pack(&w).unwrap();
+        let mut w_resumed = unpack(&packed).unwrap();
+        assert_eq!(w_resumed.patho.hosts[&hid].clearance_salvage_rem, 1);
+        w.advance(32).unwrap();
+        w_resumed.advance(32).unwrap();
+        assert_eq!(w_resumed.hash().unwrap(), w.hash().unwrap());
+
+        // Reject invalid clearance_salvage_rem > 1 on pack and unpack.
+        let mut w_bad = w_resumed;
+        if let Some(h) = w_bad.patho.hosts.values_mut().next() {
+            h.clearance_salvage_rem = 2;
+        }
+        assert_eq!(w_bad.audit(), Err("invalid host clearance_salvage_rem"));
+        let env_bad = encode_envelope_for_test(5, &codec().serialize(&w_bad).unwrap());
+        let err = unpack(&env_bad).err().unwrap().to_string();
+        assert!(err.contains("clearance_salvage_rem"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn indexed_history_and_manifest_restore_populated_v4_and_v3_and_reject_bad_digest() {
+        let mut w = World::new(813).unwrap();
+        w.advance(32).unwrap();
+        w.seed_viral_strains(2).unwrap();
+        w.advance(64).unwrap();
+        assert!(!w.patho.hosts.is_empty());
+        assert!(w.patho.arena.active_count() > 0);
+        let snap_tick = w.tick;
+
+        let raw4 = codec()
+            .serialize(&sim_world::legacy_v4::WorldV4::from_world(&w))
+            .unwrap();
+        let h4 = blake3::hash(&raw4).to_hex().to_string();
+        let env4 = encode_envelope_for_test(4, &raw4);
+
+        let raw3 = codec()
+            .serialize(&sim_world::legacy_v3::WorldV3::from_world(&w))
+            .unwrap();
+        let h3 = blake3::hash(&raw3).to_hex().to_string();
+        let env3 = encode_envelope_for_test(3, &raw3);
+
+        let dir = std::env::temp_dir().join(format!(
+            "genesis-legacy-restore-{}-{}",
+            std::process::id(),
+            snap_tick
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sqlite_path = dir.join("history.sqlite");
+        let db = History::open(&sqlite_path).unwrap();
+
+        db.db
+            .execute(
+                "INSERT INTO worlds(id,head,origin,name) VALUES(?1,?2,?3,?4)",
+                params![4u32, snap_tick + 16, snap_tick, "legacy-v4"],
+            )
+            .unwrap();
+        db.db
+            .execute(
+                "INSERT INTO snapshots(world,tick,digest,body) VALUES(?1,?2,?3,?4)",
+                params![4u32, snap_tick, &h4, &env4],
+            )
+            .unwrap();
+        db.db
+            .execute(
+                "INSERT INTO worlds(id,head,origin,name) VALUES(?1,?2,?3,?4)",
+                params![3u32, snap_tick + 16, snap_tick, "legacy-v3"],
+            )
+            .unwrap();
+        db.db
+            .execute(
+                "INSERT INTO snapshots(world,tick,digest,body) VALUES(?1,?2,?3,?4)",
+                params![3u32, snap_tick, &h3, &env3],
+            )
+            .unwrap();
+
+        let u4 = db.restore_with_provenance(4, snap_tick).unwrap();
+        assert_eq!(u4.format_version, 4);
+        assert_eq!(u4.source_blake3, h4);
+        assert!(!u4.provenance_notes.is_empty());
+        assert_eq!(u4.world.patho.hosts.len(), w.patho.hosts.len());
+        assert_eq!(u4.world.audit(), Ok(()));
+        assert_eq!(
+            db.restore(4, snap_tick).unwrap().hash().unwrap(),
+            u4.world.hash().unwrap()
+        );
+
+        let u3 = db.restore_with_provenance(3, snap_tick).unwrap();
+        assert_eq!(u3.format_version, 3);
+        assert_eq!(u3.source_blake3, h3);
+        assert!(!u3.provenance_notes.is_empty());
+        assert_eq!(u3.world.patho.hosts.len(), w.patho.hosts.len());
+        assert_eq!(u3.world.audit(), Ok(()));
+        assert_eq!(
+            db.restore(3, snap_tick).unwrap().hash().unwrap(),
+            u3.world.hash().unwrap()
+        );
+
+        let u4_adv = db.restore_with_provenance(4, snap_tick + 16).unwrap();
+        assert_eq!(u4_adv.world.tick, snap_tick + 16);
+        assert_eq!(u4_adv.world.audit(), Ok(()));
+        assert!(u4_adv.provenance_notes.join("\n").contains("Migrated legacy v4"));
+
+        let u3_adv = db.restore_with_provenance(3, snap_tick + 16).unwrap();
+        assert_eq!(u3_adv.world.tick, snap_tick + 16);
+        assert_eq!(u3_adv.world.audit(), Ok(()));
+        assert!(u3_adv.provenance_notes.join("\n").contains("Migrated legacy v3"));
+
+        // Corrupt SQLite indexed digest -> must fail closed.
+        db.db
+            .execute(
+                "UPDATE snapshots SET digest=?1 WHERE world=4 AND tick=?2",
+                params!["0000000000000000000000000000000000000000000000000000000000000000", snap_tick],
+            )
+            .unwrap();
+        let err_sql = db.restore(4, snap_tick).err().unwrap().to_string();
+        assert!(
+            err_sql.contains("indexed snapshot mismatch"),
+            "unexpected SQLite restore err: {err_sql}"
+        );
+
+        // Manifest checkpoint loads (`checkpoints::load` & `load_with_provenance`) for v4 & v3.
+        std::fs::write(dir.join("legacy-v4.gnsz"), &env4).unwrap();
+        std::fs::write(dir.join("legacy-v3.gnsz"), &env3).unwrap();
+        let e4 = crate::checkpoints::Entry {
+            name: "legacy-v4".into(),
+            file: "legacy-v4.gnsz".into(),
+            tick: snap_tick,
+            seed: w.seed,
+            state_blake3: h4.clone(),
+            file_blake3: blake3::hash(&env4).to_hex().to_string(),
+            provenance: "test v4".into(),
+            certified: false,
+        };
+        let e3 = crate::checkpoints::Entry {
+            name: "legacy-v3".into(),
+            file: "legacy-v3.gnsz".into(),
+            tick: snap_tick,
+            seed: w.seed,
+            state_blake3: h3.clone(),
+            file_blake3: blake3::hash(&env3).to_hex().to_string(),
+            provenance: "test v3".into(),
+            certified: false,
+        };
+        let m4 = crate::checkpoints::load_with_provenance(&dir, &e4).unwrap();
+        assert_eq!(m4.format_version, 4);
+        assert_eq!(m4.source_blake3, h4);
+        assert_eq!(m4.world.audit(), Ok(()));
+        assert_eq!(
+            crate::checkpoints::load(&dir, &e4).unwrap().hash().unwrap(),
+            m4.world.hash().unwrap()
+        );
+        let m3 = crate::checkpoints::load_with_provenance(&dir, &e3).unwrap();
+        assert_eq!(m3.format_version, 3);
+        assert_eq!(m3.source_blake3, h3);
+        assert_eq!(m3.world.audit(), Ok(()));
+        assert_eq!(
+            crate::checkpoints::load(&dir, &e3).unwrap().hash().unwrap(),
+            m3.world.hash().unwrap()
+        );
+
+        let mut bad_e4 = e4;
+        bad_e4.state_blake3 = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into();
+        let err_man = crate::checkpoints::load(&dir, &bad_e4).err().unwrap().to_string();
+        assert!(
+            err_man.contains("manifest state mismatch"),
+            "unexpected manifest err: {err_man}"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_rejects_diagnostic_legacy_truncating_salvage_mode() {
+        let mut w = World::new(814).unwrap();
+        w.patho.legacy_truncating_salvage = true;
+        let err_pack = pack(&w).err().unwrap().to_string();
+        assert!(
+            err_pack.contains("legacy_truncating_salvage"),
+            "unexpected pack err: {err_pack}"
+        );
+
+        let path = std::env::temp_dir().join(format!(
+            "genesis-reject-trunc-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut db = History::open(&path).unwrap();
+        let err_create = db.create(0, "diag", &w).err().unwrap().to_string();
+        assert!(
+            err_create.contains("legacy_truncating_salvage"),
+            "unexpected create err: {err_create}"
+        );
+
+        let mut w_ok = World::new(814).unwrap();
+        db.create(0, "ok", &w_ok).unwrap();
+        w_ok.step().unwrap();
+        let batch = vec![Trace::observe(&w_ok)];
+        w_ok.patho.legacy_truncating_salvage = true;
+        for snap_flag in [false, true] {
+            let err_commit = db
+                .commit(0, &w_ok, &batch, snap_flag)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                err_commit.contains("legacy_truncating_salvage"),
+                "unexpected commit(snapshot={snap_flag}) err: {err_commit}"
+            );
+        }
+        assert_eq!(db.head(0).unwrap(), 0);
+        let n_chunks: i64 = db
+            .db
+            .query_row("SELECT COUNT(*) FROM chunks WHERE world=0", [], |r| r.get(0))
+            .unwrap();
+        let n_snaps: i64 = db
+            .db
+            .query_row("SELECT COUNT(*) FROM snapshots WHERE world=0", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n_chunks, 0);
+        assert_eq!(n_snaps, 1);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 }
