@@ -254,6 +254,68 @@ impl World {
         Ok(world)
     }
 
+    /// Construct a saturated benchmark world directly inside `Life` + `Geo` + `PathoWorld`
+    /// without constructing and overwriting redundant initial organisms in the `Ledger`.
+    pub fn new_saturated_benchmark(
+        seed: u64,
+        free_count: usize,
+        sessile_count: usize,
+    ) -> Result<Self, &'static str> {
+        let physics = CustomPhysics::default();
+        physics.validate()?;
+        let mut geo = Geo::new(seed);
+        geo.set_custom_physics(
+            physics.t_star_k,
+            physics.vent_flux_scale,
+            physics.radiation_scale,
+        );
+        let stock = sim_geo::recommended_initial_stocks(&geo);
+        let mut ledger = Ledger::from_stock(stock)?;
+        let initial = ledger.totals();
+        let mut life =
+            Life::saturated_benchmark_fixture(seed, &mut ledger, free_count, sessile_count);
+        life.mutation_rate = (life.mutation_rate * physics.radiation_scale).clamp(0.005, 0.25);
+
+        let mut patho = PathoWorld::new(CELLS);
+        let mut max_id = 0u64;
+        for org in &life.organisms {
+            patho.ensure_host(org.id);
+            if org.id > max_id {
+                max_id = org.id;
+            }
+        }
+
+        let field = flux::Field::pulse(0, ledger.amount(Pool::Soil, Species::Np));
+        let ocean_chem = ocean_chem::OceanChem::new(&geo, &ledger);
+        let mut world = Self {
+            tick: 0,
+            seed,
+            frame: SimilarityFrame::default(),
+            clocks: TimeScales::default(),
+            custom_physics: physics,
+            ledger,
+            initial,
+            field,
+            ocean_chem,
+            geo,
+            life,
+            patho,
+            processed_deaths: 0,
+            last_registered_host_id: max_id,
+            local_thermal_offset_k: vec![0.0; CELLS],
+            env_buf: Vec::new(),
+            patho_env_buf: Vec::new(),
+            par_depth_cache: Vec::new(),
+            faulted: false,
+            patho_clade_log: None,
+            last_step_deaths: Vec::new(),
+        };
+        world.refresh_env(0);
+        world.life.align_benchmark_habitat_from_env(&world.env_buf);
+        world.audit()?;
+        Ok(world)
+    }
+
     fn find_habitat_cells(geo: &Geo, tick: u64) -> (Vec<usize>, Vec<usize>) {
         let m = mesh();
         let sea = geo.sea_level_m(tick);
@@ -489,7 +551,7 @@ impl World {
         Ok(())
     }
 
-    fn step_patho_coupled(&mut self, t: u64) -> Result<(), &'static str> {
+    fn step_patho_hosts(&mut self, t: u64) -> Result<(), &'static str> {
         let need_uv = self.patho.viral_mass_total() > 0;
         let host_uv = if need_uv {
             self.life.compute_host_uv_exposures(&self.env_buf)
@@ -647,7 +709,10 @@ impl World {
             }
             self.life.organisms.retain(|o| o.biomass > 0);
         }
+        Ok(())
+    }
 
+    fn step_patho_field(&mut self, t: u64, diffusivity: f64) -> Result<(), &'static str> {
         if self.patho.field.total_mass() > 0
             || self.patho.arena.active_count() >= (protocol::STRAIN_CAP * 7) / 8
         {
@@ -659,7 +724,7 @@ impl World {
                 t,
                 &m.neighbors,
                 &self.patho_env_buf,
-                0.06,
+                diffusivity,
                 |from, to| {
                     let (eu, nu) = adv_geom.frame[from];
                     let cur = geo_ref.ocean_current_uv(from);
@@ -693,12 +758,16 @@ impl World {
     /// intracellular infection + shed cell packet strictly conserved `Living -> Particles`.
     pub fn seed_viral_strains(&mut self, count: usize) -> Result<Vec<u32>, &'static str> {
         let mut created = Vec::new();
+        let sea = self.geo.sea_level_m(self.tick);
+        let geo_ref = &self.geo;
+        let t_now = self.tick;
         let can_seed_host = |o: &sim_life::Organism| -> bool {
             let floor = o
                 .structural_biomass()
                 .saturating_add(2)
                 .max(sim_patho::MIN_HOST_BIOMASS);
             o.land.is_none()
+                && geo_ref.elevation_m(o.cell % CELLS, t_now) < sea
                 && o.biomass >= 20
                 && o.biomass.saturating_sub(EXCISE_MASS_UMOL * 2) >= floor
         };
@@ -883,40 +952,52 @@ impl World {
         self.last_step_deaths.clear();
         {
             let _span = tracing::trace_span!("planet").entered();
-            self.geo.tick(t, &mut self.ledger)?;
+            self.geo.tick_split_l2(t, &mut self.ledger, |g| {
+                let _l2 = tracing::trace_span!("l2_weather").entered();
+                g.refresh_l2_now(t);
+            })?;
             self.ocean_chem.reconcile_with_ledger(&self.geo, t, &self.ledger);
         }
         // Exponentially relax any user thermal probe offset back to ambient climate.
-        if t % 8 == 0 && self.local_thermal_offset_k.len() == CELLS {
-            for v in &mut self.local_thermal_offset_k {
-                if *v != 0.0 {
-                    *v *= 0.96;
-                    if v.abs() < 1e-4 {
-                        *v = 0.0;
+        {
+            let _span = tracing::trace_span!("bookkeeping").entered();
+            if t % 8 == 0 && self.local_thermal_offset_k.len() == CELLS {
+                for v in &mut self.local_thermal_offset_k {
+                    if *v != 0.0 {
+                        *v *= 0.96;
+                        if v.abs() < 1e-4 {
+                            *v = 0.0;
+                        }
                     }
                 }
             }
-        }
-        if self.env_buf.len() != CELLS || t % 8 == 1 || t % 8 == 0 || self.geo.events.has_live_work(t) {
-            self.refresh_env(t);
+            if self.env_buf.len() != CELLS || t % 8 == 1 || t % 8 == 0 || self.geo.events.has_live_work(t) {
+                self.refresh_env(t);
+            }
         }
         {
             let _span = tracing::trace_span!("organisms").entered();
             if t % 8 == 0 {
+                let _bk = tracing::trace_span!("bookkeeping").entered();
                 self.refresh_land_weather(t);
             }
             self.life.tick_with_env(t, &mut self.ledger, &self.env_buf);
             if t % 8 == 0 {
+                let _l1 = tracing::trace_span!("l1_flux").entered();
                 if let Err(e) = self.ocean_chem.try_apply_bio_deltas(&self.life.cell_chem_deltas) {
                     self.faulted = true;
                     return Err(e);
                 }
             }
-            if let Err(e) = self.process_new_deaths() {
-                self.faulted = true;
-                return Err(e);
+            {
+                let _bk = tracing::trace_span!("bookkeeping").entered();
+                if let Err(e) = self.process_new_deaths() {
+                    self.faulted = true;
+                    return Err(e);
+                }
             }
             if t % 8 == 0 {
+                let _exc = tracing::trace_span!("patho_excise").entered();
                 if let Err(e) = self.register_newborns_and_excise(t) {
                     self.faulted = true;
                     return Err(e);
@@ -929,26 +1010,38 @@ impl World {
             self.ocean_chem.step_fvm(&self.geo, t);
         }
         if t % 16 == 0 {
-            if let Err(e) = self.step_patho_coupled(t) {
+            let _span = tracing::trace_span!("patho_coupled").entered();
+            if let Err(e) = self.step_patho_hosts(t) {
+                self.faulted = true;
+                return Err(e);
+            }
+            if let Err(e) = self.step_patho_field(t, 0.06) {
                 self.faulted = true;
                 return Err(e);
             }
         }
         if t % 1024 == 0 {
-            // Biotic weathering feedback: terrestrial & sessile anchored biomass drives root weathering index.
-            let flora_bio: i64 = self.life.sessile_flora.iter().map(|f| f.biomass).sum();
-            let land_bio: i64 = self
-                .life
-                .organisms
-                .iter()
-                .filter(|o| o.land.is_some() || o.body_water_umol > 0)
-                .map(|o| o.biomass)
-                .sum();
-            let root_idx = ((flora_bio + land_bio) as f64 / 50_000.0).clamp(0.0, 2.0);
-            self.geo.set_vegetation_root_index(root_idx);
+            self.update_biotic_weathering_root_index();
         }
         self.tick = t;
         Ok(())
+    }
+
+    /// Biotic weathering feedback: terrestrial & sessile anchored biomass drives root weathering index.
+    /// Invoked every 1,024 ticks (`t % 1024 == 0`) in `World::step()` under `"planet_weathering"`.
+    pub fn update_biotic_weathering_root_index(&mut self) -> f64 {
+        let _span = tracing::trace_span!("planet_weathering").entered();
+        let flora_bio: i64 = self.life.sessile_flora.iter().map(|f| f.biomass).sum();
+        let land_bio: i64 = self
+            .life
+            .organisms
+            .iter()
+            .filter(|o| o.land.is_some() || o.body_water_umol > 0)
+            .map(|o| o.biomass)
+            .sum();
+        let root_idx = ((flora_bio + land_bio) as f64 / 50_000.0).clamp(0.0, 2.0);
+        self.geo.set_vegetation_root_index(root_idx);
+        root_idx
     }
 
     pub fn refresh_land_weather(&mut self, t: u64) {
@@ -1005,21 +1098,65 @@ impl World {
         if self.ledger.totals() != self.initial {
             return Err("atomic drift");
         }
+        for pool in [
+            Pool::Air,
+            Pool::Ocean,
+            Pool::Fresh,
+            Pool::Ice,
+            Pool::Soil,
+            Pool::Sediment,
+            Pool::Crust,
+            Pool::Mantle,
+            Pool::Living,
+            Pool::Detritus,
+            Pool::Props,
+            Pool::Particles,
+            Pool::Space,
+        ] {
+            for sp in protocol::chemistry::ALL {
+                if self.ledger.amount(pool, sp) < 0 {
+                    return Err("negative ledger stock");
+                }
+            }
+        }
         if self.field.amounts.len() != CELLS * flux::STRATA
-            || self.field.mass() != self.ledger.amount(Pool::Soil, Species::Np) as i128
+            || self.field.amounts.iter().any(|&v| v < 0)
+            || self.field.mass() != i128::from(self.ledger.amount(Pool::Soil, Species::Np))
         {
             return Err("spatial nutrient partition");
         }
         self.ocean_chem.audit(&self.ledger)?;
-        if self.life.organic_total() != self.ledger.amount(Pool::Living, Species::Organic) {
-            return Err("living organic partition");
-        }
-        if self.life.water_total() != self.ledger.amount(Pool::Living, Species::Water) {
-            return Err("living water partition");
+        for sp in protocol::chemistry::ALL {
+            match sp {
+                Species::Organic => {
+                    if self.life.organic_total_i128()
+                        != i128::from(self.ledger.amount(Pool::Living, sp))
+                    {
+                        return Err("living organic partition");
+                    }
+                }
+                Species::Water => {
+                    if self.life.water_total_i128()
+                        != i128::from(self.ledger.amount(Pool::Living, sp))
+                    {
+                        return Err("living water partition");
+                    }
+                }
+                _ => {
+                    if self.ledger.amount(Pool::Living, sp) != 0 {
+                        return Err("living unexpected species");
+                    }
+                }
+            }
         }
         self.life.audit_carbon_provenance()?;
         if !self.life.pending_deaths.is_empty() || self.processed_deaths != self.life.deaths {
             return Err("unprocessed pending deaths");
+        }
+        for sp in protocol::chemistry::ALL {
+            if sp != Species::Organic && self.ledger.amount(Pool::Detritus, sp) != 0 {
+                return Err("detritus unexpected species");
+            }
         }
         if self.life.cell_detritus.len() != CELLS
             || self.life.cell_pom.len() != CELLS
@@ -1050,18 +1187,51 @@ impl World {
             return Err("spatial detritus partition");
         }
         let mut agg_pom = vec![0i128; CELLS];
+        let mut agg_ids = Vec::with_capacity(self.life.aggregates.len());
         for agg in &self.life.aggregates {
             if agg.cell >= CELLS || agg.mass_umol <= 0 {
                 return Err("spatial pom aggregate invariant");
             }
+            if agg.id != 0 {
+                agg_ids.push(agg.id);
+            }
             agg_pom[agg.cell] += i128::from(agg.mass_umol);
+        }
+        agg_ids.sort_unstable();
+        if agg_ids.windows(2).any(|w| w[0] == w[1]) {
+            return Err("duplicate pom aggregate id");
         }
         if (0..CELLS).any(|c| agg_pom[c] != i128::from(self.life.cell_pom[c])) {
             return Err("spatial pom partition");
         }
-        for sp in [Species::Organic, Species::Calcite] {
-            if self.life.props.tracked_umol(sp) != self.ledger.amount(Pool::Props, sp) {
+        let mut props_org = 0i128;
+        let mut props_cal = 0i128;
+        let mut props_cao = 0i128;
+        for p in &self.life.props.props {
+            if p.amount_umol < 0 {
+                return Err("prop negative amount");
+            }
+            match p.species {
+                Species::Organic => props_org += i128::from(p.amount_umol),
+                Species::Calcite => props_cal += i128::from(p.amount_umol),
+                Species::Cao => props_cao += i128::from(p.amount_umol),
+                _ => return Err("prop invalid species"),
+            }
+        }
+        for sp in protocol::chemistry::ALL {
+            let expected = match sp {
+                Species::Organic => props_org,
+                Species::Calcite => props_cal,
+                Species::Cao => props_cao,
+                _ => 0,
+            };
+            if expected != i128::from(self.ledger.amount(Pool::Props, sp)) {
                 return Err("props partition mismatch");
+            }
+        }
+        for sp in protocol::chemistry::ALL {
+            if sp != Species::Organic && self.ledger.amount(Pool::Particles, sp) != 0 {
+                return Err("particles unexpected species");
             }
         }
         self.patho.audit(&self.ledger)?;
@@ -1566,6 +1736,98 @@ mod tests {
         live.advance(4016).unwrap();
         restored.advance(4016).unwrap();
         assert_eq!(live.hash().unwrap(), restored.hash().unwrap());
+
+        // Astra v18 #1 & #7: Format-5 tick-boundary bincode save/restore preserves aggregate ID determinism
+        // without changing serialized layout, AND expanded-hydro `total_buoyancy_n` is invariant across bincode roundtrip.
+        let mut w_seg = World::new(CANONICAL_SEED).unwrap();
+        let c_wet = sim_life::sphere::sphere().default_shelf_cells[0];
+        let mut env_seg = sim_life::sphere::default_env_cells(0.0, 291.0);
+        env_seg[c_wet].elevation_m = 0.0;
+        env_seg[c_wet].sea_level_m = 2.0;
+        env_seg[c_wet].is_vent = false;
+        env_seg[c_wet].current_uv = [0.0, 0.0];
+        let org_bio: i64 = w_seg.life.organisms.iter().map(|o| o.biomass).sum();
+        if org_bio > 0 {
+            w_seg
+                .ledger
+                .transfer(Pool::Living, Pool::Detritus, Species::Organic, org_bio)
+                .unwrap();
+        }
+        w_seg.life.organisms.clear();
+        w_seg.life.spores.clear();
+        w_seg.life.aggregates.clear();
+        w_seg.life.pending_pelagic_claims.clear();
+        w_seg.life.cell_pom.fill(0);
+        w_seg.life.cell_pom[c_wet] = 1536;
+        w_seg.life.cell_detritus[c_wet] = w_seg.life.cell_detritus[c_wet].max(1536);
+        w_seg.life.aggregates.push(sim_life::SinkingAggregate {
+            id: 50,
+            cell: c_wet,
+            pos: [0.0, 0.0, 0.0245],
+            mass_umol: 1536,
+            radius_m: 0.024,
+            density_kg_m3: 1050.0,
+        });
+        w_seg.life.next_agg_id = 51;
+        w_seg.life.tick_with_env(1, &mut w_seg.ledger, &env_seg);
+        assert!(w_seg.life.aggregates.is_empty());
+        w_seg.life.pending_pelagic_claims.push(sim_life::PelagicClaim {
+            org_id: 1,
+            agg_id: 51,
+            cell: c_wet,
+            settled: true,
+            settled_patch: 0,
+            max_mass: 24,
+            enc_supply: 1.0,
+        });
+        w_seg.life.next_agg_id = 51;
+        let seg_bytes = bincode::serialize(&w_seg).unwrap();
+        let mut seg_restored: World = bincode::deserialize(&seg_bytes).unwrap();
+        w_seg.life.deposit_detritus_at(c_wet, [0.0, 0.0, 1.0], 24, 1050.0, &env_seg[c_wet]);
+        seg_restored.life.deposit_detritus_at(c_wet, [0.0, 0.0, 1.0], 24, 1050.0, &env_seg[c_wet]);
+        assert_eq!(w_seg.life.aggregates[0].id, 52);
+        assert_eq!(seg_restored.life.aggregates[0].id, 52);
+
+        // Astra v18 #7: Expanded hydro `total_buoyancy_n` matches bit-for-bit across Mechanics bincode roundtrip.
+        let mut g_hk =
+            sim_life::development::develop(&sim_life::development::basal(false), 1.0, 0.0);
+        g_hk.nodes.truncate(1);
+        g_hk.nodes[0].radius_m = 0.005;
+        g_hk.nodes[0].rest = [0.0, 0.0, 0.0];
+        g_hk.nodes[0].axis = [1.0, 0.0, 0.0];
+        g_hk.nodes[0].level = 0;
+        let mut n1 = g_hk.nodes[0].clone();
+        n1.parent = Some(0);
+        n1.rest = [0.015, 0.0, 0.0];
+        n1.axis = [1.0, 0.0, 0.0];
+        n1.level = 1;
+        n1.radius_m = 0.005;
+        n1.mineral = 0.0;
+        n1.tissue = [0.0; sim_life::development::TISSUE_COUNT];
+        n1.tissue[sim_life::development::tissue::HYDRO] = 1.0;
+        g_hk.nodes.push(n1);
+        g_hk.edges = vec![[0, 1]];
+        g_hk.webs.clear();
+        let mut m_hk = sim_life::mechanics::Mechanics::from_graph(&g_hk, [0.0, 0.0, 0.0]);
+        m_hk.pos = vec![[0.0, 0.0, 0.0], [0.0132, 0.0, 0.0]];
+        m_hk.radii = vec![0.005, 0.005];
+        let env_hk = sim_life::mechanics::StepEnv {
+            water: sim_life::mechanics::MediumProps::water(),
+            air: sim_life::mechanics::MediumProps::air(0.6),
+            sea_level_m: 1.0,
+            ground_z_m: -1.0,
+            ground_mu: 0.0,
+            gravity_ms2: 9.81,
+            current: [0.0; 3],
+            wind: [0.0; 3],
+        };
+        let _ = m_hk.step_3d_driven_cpg_bounds(&g_hk, &[0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 1.0, 0.0, &env_hk);
+        assert!(m_hk.radii[1] > 0.00533);
+        let b_warm = m_hk.total_buoyancy_n(1025.0, 1.2, 1.0, 9.81);
+        let hk_bytes = bincode::serialize(&m_hk).unwrap();
+        let m_hk_restored: sim_life::mechanics::Mechanics = bincode::deserialize(&hk_bytes).unwrap();
+        let b_restored = m_hk_restored.total_buoyancy_n(1025.0, 1.2, 1.0, 9.81);
+        assert_eq!(b_warm.to_bits(), b_restored.to_bits());
     }
 
     #[test]
@@ -1907,7 +2169,7 @@ mod tests {
         w_hijack.life.debit_bed_detritus(c_shelf, 10);
         w_hijack.life.set_cell_labile_at(c_shelf, 0);
         assert_eq!(w_hijack.audit(), Ok(()));
-        // Advance 64 ticks (`t = 17..=80`) across 4 `step_patho_coupled` events (`32, 48, 64, 80`).
+        // Advance 64 ticks (`t = 17..=80`) across 4 `step_patho_hosts` events (`32, 48, 64, 80`).
         for _ in 0..64 {
             if let Some(o) = w_hijack.life.organisms.iter_mut().find(|o| o.id == fid1) {
                 o.atp_uj = o.atp_uj.max(2_000_000);
@@ -2108,7 +2370,8 @@ mod tests {
         assert!(uvs[idx_deep] < 0.10, "deep 6m host UV should be strongly attenuated: {}", uvs[idx_deep]);
         assert!(uvs[idx_surf] > 0.55, "surface host UV should be high: {}", uvs[idx_surf]);
         assert_eq!(uvs[idx_surf].to_bits(), uvs[idx_extra].to_bits(), "unbuilt mineralized nodes leaked into World host UV");
-        w.step_patho_coupled(16).unwrap();
+        w.step_patho_hosts(16).unwrap();
+        w.step_patho_field(16, 0.06).unwrap();
         assert!(w.patho.hosts[&id_deep].infections[0].unwrap().latent, "deep 6m host must remain latent (zero surface UV leakage)");
         assert!(!w.patho.hosts[&id_surf].infections[0].unwrap().latent, "surface host should excise under high UV");
         assert_eq!(w.audit(), Ok(()));
@@ -2380,7 +2643,7 @@ mod tests {
         assert_eq!(w_sp.audit(), Err("spore negative biomass"));
 
         // 3. Balanced `-1` sessile flora counterexample.
-        let mut w_fl = base;
+        let mut w_fl = base.clone();
         let flora = sim_life::modal::ModalFlora::from_graph(
             999,
             0,
@@ -2396,6 +2659,156 @@ mod tests {
             w_fl.ledger.amount(Pool::Living, Species::Organic)
         );
         assert_eq!(w_fl.audit(), Err("sessile flora negative biomass"));
+
+        // 4. Duplicate nonzero POM aggregate ID counterexample.
+        let mut w_dup = base.clone();
+        let mut rem = 48i64;
+        for o in &mut w_dup.life.organisms {
+            let take = (o.biomass - 1).clamp(0, rem);
+            o.biomass -= take;
+            let cur_auto = *o.autotrophic_stock_mut();
+            if cur_auto > o.biomass as f64 {
+                *o.autotrophic_stock_mut() = o.biomass as f64;
+            }
+            rem -= take;
+            if rem == 0 {
+                break;
+            }
+        }
+        assert_eq!(rem, 0);
+        w_dup
+            .ledger
+            .transfer(Pool::Living, Pool::Detritus, Species::Organic, 48)
+            .unwrap();
+        w_dup.life.cell_detritus[0] += 24;
+        w_dup.life.cell_pom[0] += 24;
+        w_dup.life.cell_detritus[1] += 24;
+        w_dup.life.cell_pom[1] += 24;
+        w_dup.life.aggregates.push(sim_life::SinkingAggregate {
+            id: 777,
+            cell: 0,
+            pos: [0.0, 0.0, 0.5],
+            mass_umol: 24,
+            radius_m: 0.006,
+            density_kg_m3: 1050.0,
+        });
+        w_dup.life.aggregates.push(sim_life::SinkingAggregate {
+            id: 777,
+            cell: 1,
+            pos: [0.0, 0.0, 0.5],
+            mass_umol: 24,
+            radius_m: 0.006,
+            density_kg_m3: 1050.0,
+        });
+        assert_eq!(w_dup.audit(), Err("duplicate pom aggregate id"));
+
+        // 5. Astra v16 #8: 3 spores summing cleanly past 2^64 must not wrap to 0 in audit.
+        let mut w_ovf = base.clone();
+        let sp_tpl = w_ovf.life.organisms[0].clone();
+        for bio in [i64::MAX, i64::MAX, 2] {
+            w_ovf.life.spores.push(sim_life::DormantSpore {
+                id: 9_999_010 + if bio == 2 { 2 } else { w_ovf.life.spores.len() as u64 },
+                parent: sp_tpl.id,
+                orig_birth_tick: 0,
+                generation: 1,
+                cell: sp_tpl.cell,
+                position: sp_tpl.position,
+                genome: sp_tpl.genome.clone(),
+                biomass: bio,
+                autotrophic_stock: 0.0,
+                encyst_tick: 0,
+                fixed: 0,
+                ingested: 0,
+                oxidized: 0,
+                fermented: 0,
+            });
+        }
+        assert_eq!(w_ovf.audit(), Err("living organic partition"));
+
+        // 6. Astra v17 #9a: Negative `body_water_umol` balanced by `+delta` on another organism still fails audit.
+        let mut w_water = base.clone();
+        assert!(w_water.life.organisms.len() >= 2);
+        let delta_w = w_water.life.organisms[0].body_water_umol + 1;
+        w_water.life.organisms[0].body_water_umol -= delta_w;
+        w_water.life.organisms[1].body_water_umol += delta_w;
+        assert_eq!(w_water.audit(), Err("organism negative body water"));
+
+        // 7. Astra v17 #9b: Props `i128` partition catches `2^64` wrap and negative prop amounts.
+        let org_cell = (base.life.organisms[0].cell % CELLS) as u16;
+        let mut w_prop_ovf = base.clone();
+        for amt in [i64::MAX, i64::MAX, 2] {
+            w_prop_ovf.life.props.props.push(sim_life::props::PhysicalProp {
+                id: 9_000_000 + w_prop_ovf.life.props.props.len() as u32,
+                kind: sim_life::props::PropKind::Stem,
+                species: Species::Organic,
+                source_pool: Pool::Detritus,
+                amount_umol: amt,
+                mass_kg: 0.001,
+                radius_m: 0.005,
+                pos: [0.0; 3],
+                vel: [0.0; 3],
+                cell: org_cell,
+                holder_id: 0,
+                holder_node: 0,
+                sleep_ticks: 0,
+                contact_count: 0,
+            });
+        }
+        assert_eq!(w_prop_ovf.audit(), Err("props partition mismatch"));
+
+        let mut w_prop_neg = base.clone();
+        w_prop_neg.life.props.props.push(sim_life::props::PhysicalProp {
+            id: 9_000_010,
+            kind: sim_life::props::PropKind::Stem,
+            species: Species::Organic,
+            source_pool: Pool::Detritus,
+            amount_umol: -1,
+            mass_kg: 0.001,
+            radius_m: 0.005,
+            pos: [0.0; 3],
+            vel: [0.0; 3],
+            cell: org_cell,
+            holder_id: 0,
+            holder_node: 0,
+            sleep_ticks: 0,
+            contact_count: 0,
+        });
+        assert_eq!(w_prop_neg.audit(), Err("prop negative amount"));
+
+        // 8. Astra v18 #10a: Balanced `(-1, +1)` field nutrient amounts still fail audit.
+        let mut w_field = base.clone();
+        w_field.field.amounts[1] = -1;
+        w_field.field.amounts[2] += 1;
+        assert_eq!(w_field.audit(), Err("spatial nutrient partition"));
+
+        // 9. Astra v18 #10b: Unexpected species in Props, Detritus, Living, and Particles fail audit.
+        let mut w_props_water = base.clone();
+        w_props_water
+            .ledger
+            .transfer(Pool::Ocean, Pool::Props, Species::Water, 1)
+            .unwrap();
+        assert_eq!(w_props_water.audit(), Err("props partition mismatch"));
+
+        let mut w_det_water = base.clone();
+        w_det_water
+            .ledger
+            .transfer(Pool::Ocean, Pool::Detritus, Species::Water, 1)
+            .unwrap();
+        assert_eq!(w_det_water.audit(), Err("detritus unexpected species"));
+
+        let mut w_liv_co2 = base.clone();
+        w_liv_co2
+            .ledger
+            .transfer(Pool::Air, Pool::Living, Species::Co2, 1)
+            .unwrap();
+        assert_eq!(w_liv_co2.audit(), Err("living unexpected species"));
+
+        let mut w_part_water = base;
+        w_part_water
+            .ledger
+            .transfer(Pool::Ocean, Pool::Particles, Species::Water, 1)
+            .unwrap();
+        assert_eq!(w_part_water.audit(), Err("particles unexpected species"));
     }
 
     #[test]
@@ -2597,7 +3010,7 @@ mod tests {
         w_on.patho_clade_log = Some(BTreeMap::new());
         w_off.patho_clade_log = Some(BTreeMap::new());
 
-        let target_t = w_on.tick + 16;
+        let target_t = w_on.tick + 32;
         w_on.advance(target_t).unwrap();
         w_off.advance(target_t).unwrap();
 
@@ -2939,5 +3352,283 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn whole_world_0ulp_parity_scalar_sse2_avx2() {
+        use sim_life::SimdMode;
+
+        let mut w = World::new_saturated_benchmark(CANONICAL_SEED, 192, 512).unwrap();
+        w.seed_viral_strains(2).unwrap();
+        w.refresh_env(0);
+
+        // Ensure co-located groups of wet webbed swimmers, unwebbed pelagic swimmers, dry-land webbed
+        // aerial gliders, dry-land legged walkers, and 1-node buoyant/sinking cells so full 4-lane AVX2
+        // quads, 2-lane SSE2 pairs, Scalar paths, and 512 modal flora are all exercised together.
+        let wet_cell = (0..CELLS)
+            .find(|&c| {
+                let e = &w.env_buf[c];
+                !e.is_vent
+                    && e.elevation_m < e.sea_level_m - 1.5
+                    && e.temperature_k >= 278.0
+                    && e.temperature_k <= 315.0
+                    && e.local_o2_umol > 0
+            })
+            .expect("temperate deep wet cell");
+        let dry_cell = (0..CELLS)
+            .find(|&c| {
+                let e = &w.env_buf[c];
+                !e.is_vent
+                    && e.elevation_m >= e.sea_level_m
+                    && e.temperature_k >= 274.0
+                    && e.temperature_k <= 325.0
+            })
+            .expect("temperate dry cell");
+
+        let mut dry_web = 0usize;
+        let mut wet_web = 0usize;
+        let mut dry_leg = 0usize;
+        let mut wet_pel = 0usize;
+        let mut one_node = 0usize;
+        let wet_z = w.env_buf[wet_cell].elevation_m + 0.5;
+        let dry_air_z = w.env_buf[dry_cell].elevation_m + 0.5;
+        let dry_leg_z = w.env_buf[dry_cell].elevation_m + 0.02;
+
+        for (k_i, o) in w.life.organisms.iter_mut().enumerate() {
+            o.atp_uj = o.atp_uj.max(500_000);
+            let n_act = o.nodes.min(o.graph.nodes.len());
+            let has_webs = !o.graph.webs.is_empty();
+            let is_legged = o.mechanics.legged_dispatch_info(&o.graph, n_act).is_some();
+            if has_webs && dry_web < 4 {
+                let pos = [0.04 * (dry_web as f64), -0.03 * (dry_web as f64), dry_air_z];
+                o.cell = dry_cell;
+                o.mechanics.translate([
+                    pos[0] - o.position[0],
+                    pos[1] - o.position[1],
+                    pos[2] - o.position[2],
+                ]);
+                o.position = pos;
+                o.sessile_anchored = false;
+                o.expr.muscle = o.expr.muscle.max(0.35);
+                o.brain.action_vec = [0.65, 0.08 * if k_i % 2 == 0 { 1.0 } else { -1.0 }, 0.0, 0.0];
+                o.refresh_biomech_cache();
+                dry_web += 1;
+            } else if has_webs && wet_web < 4 {
+                let pos = [0.05 * (wet_web as f64), 0.03 * (wet_web as f64), wet_z];
+                o.cell = wet_cell;
+                o.mechanics.translate([
+                    pos[0] - o.position[0],
+                    pos[1] - o.position[1],
+                    pos[2] - o.position[2],
+                ]);
+                o.position = pos;
+                o.sessile_anchored = false;
+                o.expr.muscle = o.expr.muscle.max(0.35);
+                o.brain.action_vec = [0.65, 0.08 * if k_i % 2 == 0 { 1.0 } else { -1.0 }, 0.0, 0.0];
+                o.refresh_biomech_cache();
+                wet_web += 1;
+            } else if is_legged && dry_leg < 4 {
+                let pos = [0.06 * (dry_leg as f64), -0.04 * (dry_leg as f64), dry_leg_z];
+                o.cell = dry_cell;
+                o.mechanics.translate([
+                    pos[0] - o.position[0],
+                    pos[1] - o.position[1],
+                    pos[2] - o.position[2],
+                ]);
+                o.position = pos;
+                o.sessile_anchored = false;
+                o.mechanics.align_legged_upright(&o.graph, 0.2 * (dry_leg as f64));
+                o.expr.muscle = o.expr.muscle.max(0.35);
+                o.brain.action_vec = [0.75, 0.05 * if k_i % 2 == 0 { 1.0 } else { -1.0 }, 0.0, 0.0];
+                o.refresh_biomech_cache();
+                dry_leg += 1;
+            } else if !has_webs && !is_legged && n_act >= 4 && wet_pel < 4 {
+                let pos = [-0.05 * (wet_pel as f64), 0.04 * (wet_pel as f64), wet_z];
+                o.cell = wet_cell;
+                o.mechanics.translate([
+                    pos[0] - o.position[0],
+                    pos[1] - o.position[1],
+                    pos[2] - o.position[2],
+                ]);
+                o.position = pos;
+                o.sessile_anchored = false;
+                o.expr.muscle = o.expr.muscle.max(0.35);
+                o.brain.action_vec = [0.65, -0.06 * if k_i % 2 == 0 { 1.0 } else { -1.0 }, 0.0, 0.0];
+                o.refresh_biomech_cache();
+                wet_pel += 1;
+            } else if !has_webs && !is_legged && one_node < 4 {
+                o.cell = wet_cell;
+                o.position = [-0.02 * (one_node as f64), -0.02 * (one_node as f64), wet_z];
+                o.nodes = 1;
+                o.mechanics = sim_life::mechanics::Mechanics::default();
+                o.sessile_anchored = false;
+                o.refresh_biomech_cache();
+                one_node += 1;
+            }
+        }
+        assert!(
+            dry_web == 4 && wet_web == 4 && dry_leg == 4 && wet_pel == 4 && one_node == 4,
+            "expected all 5 solver cohort quads: dry_web={dry_web} wet_web={wet_web} dry_leg={dry_leg} wet_pel={wet_pel} one_node={one_node}"
+        );
+        w.life.organisms.sort_unstable_by_key(|o| (o.cell, o.id));
+        assert_eq!(w.audit(), Ok(()));
+
+        let bytes = bincode::serialize(&w).unwrap();
+        let restored: World = bincode::deserialize(&bytes).unwrap();
+
+        let mut w_scalar = restored.clone();
+        w_scalar.life.simd_mode = SimdMode::Scalar;
+        let mut w_sse2 = restored.clone();
+        w_sse2.life.simd_mode = SimdMode::Sse2;
+        let mut w_avx2_1t = restored.clone();
+        w_avx2_1t.life.simd_mode = SimdMode::Avx2;
+        let mut w_avx2_4t = restored;
+        w_avx2_4t.life.simd_mode = SimdMode::Avx2;
+
+        let pool_1 = sim_life::rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .stack_size(8 * 1024 * 1024)
+            .build()
+            .unwrap();
+        let pool_4 = sim_life::rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .stack_size(8 * 1024 * 1024)
+            .build()
+            .unwrap();
+
+        for t_step in 1..=64u64 {
+            pool_1.install(|| {
+                w_scalar.step().unwrap();
+                w_sse2.step().unwrap();
+                w_avx2_1t.step().unwrap();
+            });
+            pool_4.install(|| {
+                w_avx2_4t.step().unwrap();
+            });
+            let h_sc = w_scalar.hash().unwrap();
+            let h_s2 = w_sse2.hash().unwrap();
+            let h_a1 = w_avx2_1t.hash().unwrap();
+            let h_a4 = w_avx2_4t.hash().unwrap();
+            assert_eq!(h_s2, h_sc, "SSE2 vs Scalar World::hash diverged at tick {}", w_scalar.tick);
+            assert_eq!(h_a1, h_sc, "AVX2-1T vs Scalar World::hash diverged at tick {}", w_scalar.tick);
+            assert_eq!(h_a4, h_sc, "AVX2-4T vs Scalar World::hash diverged at tick {}", w_scalar.tick);
+            if t_step % 8 == 0 {
+                assert_eq!(w_avx2_4t.audit(), Ok(()));
+            }
+            if t_step == 32 {
+                let re_rt = |src: &World, mode: SimdMode| -> World {
+                    let b = bincode::serialize(src).unwrap();
+                    let mut out: World = bincode::deserialize(&b).unwrap();
+                    out.life.simd_mode = mode;
+                    out
+                };
+                w_scalar = re_rt(&w_scalar, SimdMode::Scalar);
+                w_sse2 = re_rt(&w_sse2, SimdMode::Sse2);
+                w_avx2_1t = re_rt(&w_avx2_1t, SimdMode::Avx2);
+                w_avx2_4t = re_rt(&w_avx2_4t, SimdMode::Avx2);
+            }
+        }
+    }
+
+    #[test]
+    fn saturated_benchmark_retains_full_population_across_72_ticks() {
+        let mut w =
+            World::new_saturated_benchmark(CANONICAL_SEED, protocol::FREE_CAP, protocol::SESSILE_CAP)
+                .unwrap();
+        let seeded = w.seed_viral_strains(2).unwrap();
+        assert_eq!(seeded.len(), 2);
+        assert_ne!(seeded[0], seeded[1], "expected two distinct seeded strains");
+        let check_strains_active = |world: &World, stage: &str| {
+            let sea = world.geo.sea_level_m(world.tick);
+            for &sid in &seeded {
+                let active_single_host = world.patho.hosts.values().any(|h| {
+                    h.infections
+                        .iter()
+                        .flatten()
+                        .any(|inf| inf.strain_id == sid && !inf.latent && inf.load_umol >= 4)
+                });
+                assert!(
+                    active_single_host,
+                    "{stage}: seeded viral strain {sid} lacked non-latent single-host >=4 umol intracellular infection"
+                );
+                let mut marine_field_mass = 0i64;
+                for c in 0..CELLS {
+                    let sm = world.patho.field.strain_mass_in_cell(c, sid);
+                    if sm > 0 {
+                        assert!(
+                            world.geo.elevation_m(c, world.tick) < sea,
+                            "{stage}: strain {sid} shed particles into non-marine cell {c} (elev={} >= sea={sea})",
+                            world.geo.elevation_m(c, world.tick)
+                        );
+                        marine_field_mass += sm;
+                    }
+                }
+                assert!(
+                    marine_field_mass > 0,
+                    "{stage}: seeded viral strain {sid} had zero marine extracellular particle mass"
+                );
+            }
+            for c in 0..CELLS {
+                if world.patho.field.cell_mass(c) > 0 {
+                    assert!(
+                        world.geo.elevation_m(c, world.tick) < sea,
+                        "{stage}: viral particles found in non-marine cell {c} (elev={} >= sea={sea})",
+                        world.geo.elevation_m(c, world.tick)
+                    );
+                }
+            }
+        };
+        check_strains_active(&w, "tick 0");
+
+        let mut min_free = w.life.organisms.len();
+        let mut min_sessile = w.life.sessile_flora.len();
+        let mut all_deaths = Vec::new();
+        for t in 1..=72u64 {
+            w.step().unwrap();
+            if t == 8 {
+                check_strains_active(&w, "post-warmup tick 8");
+            }
+            min_free = min_free.min(w.life.organisms.len());
+            min_sessile = min_sessile.min(w.life.sessile_flora.len());
+            for rec in &w.last_step_deaths {
+                let env = w.env_buf[rec.cell % CELLS];
+                all_deaths.push((
+                    rec.tick,
+                    rec.id,
+                    rec.cell,
+                    rec.cause,
+                    rec.biomass,
+                    env.is_vent,
+                    env.elevation_m,
+                    env.sea_level_m,
+                    env.temperature_k,
+                ));
+            }
+        }
+        check_strains_active(&w, "post-sample tick 72");
+
+        let details = format!(
+            "min_free={} final_free={} min_sessile={} final_sessile={} spores={} predation_deaths={} lysis_deaths={} deaths={:?}",
+            min_free,
+            w.life.organisms.len(),
+            min_sessile,
+            w.life.sessile_flora.len(),
+            w.life.spores.len(),
+            w.life.predation_deaths,
+            w.patho.total_deaths_lysis,
+            all_deaths,
+        );
+        assert!(min_free >= protocol::FREE_CAP, "free dip: {details}");
+        assert!(
+            w.life.organisms.len() >= protocol::FREE_CAP,
+            "final free dip: {details}"
+        );
+        assert_eq!(min_sessile, protocol::SESSILE_CAP, "sessile dip: {details}");
+        assert_eq!(
+            w.life.sessile_flora.len(),
+            protocol::SESSILE_CAP,
+            "final sessile dip: {details}"
+        );
+        assert_eq!(w.audit(), Ok(()));
     }
 }

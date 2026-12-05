@@ -7,8 +7,11 @@ use crate::development::{tissue, Graph, MAX_NODES};
 use crate::simd2::{fast_atan_01_x2, F64x2};
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_arch = "x86_64")]
+mod quad_avx2;
+
 pub const DT: f64 = 1.0 / 32.0;
-/// XPBD substeps per biological tick (`h = DT / 4`, Spec 1.2: 4 substeps x 1 iter).
+/// XPBD substeps per biological tick (`h = DT / 4`, Spec 1.2: 4 substeps × 1 symmetric fwd+rev SGS sweep).
 pub const N_SUB: usize = 4;
 /// Muscular hinge bending gain (rad per unit actuation): `target = rest + 0.55 * act + turn`.
 pub const BEND_GAIN: f64 = 0.55;
@@ -27,6 +30,394 @@ const INLINE_HINGES: usize = 10;
 const INLINE_STRUTS: usize = 8;
 const INLINE_WEBS: usize = 16;
 const MAX_PAIR_HINGES: usize = 16;
+const MAX_NON_ANC: usize = INLINE_NODES - 3;
+
+#[inline(always)]
+fn dyadic_f64_to_mant_exp(x: f64) -> (bool, u64, i32) {
+    let bits = x.to_bits();
+    let neg = (bits >> 63) != 0;
+    let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & 0x000f_ffff_ffff_ffff;
+    if raw_exp == 0 {
+        (neg, frac, -1074)
+    } else {
+        (neg, (1u64 << 52) | frac, raw_exp - 1075)
+    }
+}
+
+#[inline(always)]
+fn dyadic_add_u64_at_34(acc: &mut [u64; 34], chunk: u64, mut word: usize) {
+    if chunk == 0 || word >= 34 {
+        return;
+    }
+    let (s, mut carry) = acc[word].overflowing_add(chunk);
+    acc[word] = s;
+    word += 1;
+    while carry && word < 34 {
+        let (s2, c2) = acc[word].overflowing_add(1);
+        acc[word] = s2;
+        carry = c2;
+        word += 1;
+    }
+}
+
+fn dyadic_add_signed_34(pos: &mut [u64; 34], neg: &mut [u64; 34], x: f64) {
+    if !x.is_finite() || x == 0.0 {
+        return;
+    }
+    let (is_neg, mant, exp) = dyadic_f64_to_mant_exp(x);
+    if mant == 0 {
+        return;
+    }
+    let bit_pos = (exp + 1074) as usize;
+    let w = bit_pos / 64;
+    let rem = (bit_pos % 64) as u32;
+    let dst = if is_neg { neg } else { pos };
+    if rem == 0 {
+        dyadic_add_u64_at_34(dst, mant, w);
+    } else {
+        dyadic_add_u64_at_34(dst, mant << rem, w);
+        dyadic_add_u64_at_34(dst, mant >> (64 - rem), w + 1);
+    }
+}
+
+#[inline]
+fn dyadic_cmp_34(a: &[u64; 34], b: &[u64; 34]) -> core::cmp::Ordering {
+    let mut w = 34usize;
+    while w > 0 {
+        w -= 1;
+        if a[w] != b[w] {
+            return a[w].cmp(&b[w]);
+        }
+    }
+    core::cmp::Ordering::Equal
+}
+
+#[inline]
+fn dyadic_sub_34(a: &[u64; 34], b: &[u64; 34]) -> [u64; 34] {
+    let mut out = [0u64; 34];
+    let mut borrow = false;
+    for w in 0..34 {
+        let (d1, b1) = a[w].overflowing_sub(b[w]);
+        let (d2, b2) = d1.overflowing_sub(borrow as u64);
+        out[w] = d2;
+        borrow = b1 || b2;
+    }
+    out
+}
+
+#[inline]
+fn dyadic_highest_bit_34(acc: &[u64; 34]) -> Option<usize> {
+    let mut w = 34usize;
+    while w > 0 {
+        w -= 1;
+        if acc[w] != 0 {
+            return Some(w * 64 + (63 - acc[w].leading_zeros() as usize));
+        }
+    }
+    None
+}
+
+fn dyadic_pos_diff_34(a: f64, b: f64) -> [u64; 34] {
+    let mut pos = [0u64; 34];
+    let mut neg = [0u64; 34];
+    dyadic_add_signed_34(&mut pos, &mut neg, a);
+    dyadic_add_signed_34(&mut pos, &mut neg, -b);
+    dyadic_sub_34(&pos, &neg)
+}
+
+fn dyadic_round_34_to_f64(mag: &[u64; 34], res_neg: bool) -> f64 {
+    let Some(hb) = dyadic_highest_bit_34(mag) else {
+        return 0.0;
+    };
+    if hb < 52 {
+        return f64::from_bits(((res_neg as u64) << 63) | mag[0]);
+    }
+    let shift = hb - 52;
+    let w = shift / 64;
+    let r = (shift % 64) as u32;
+    let mask53 = (1u64 << 53) - 1;
+    let mut q = if r == 0 {
+        mag[w] & mask53
+    } else if r <= 11 {
+        (mag[w] >> r) & mask53
+    } else {
+        let hi_part = if w + 1 < 34 { mag[w + 1] << (64 - r) } else { 0 };
+        ((mag[w] >> r) | hi_part) & mask53
+    };
+    let mut e_hb = hb;
+    if shift > 0 {
+        let rb_idx = shift - 1;
+        let sb_w = rb_idx / 64;
+        let sb_r = (rb_idx % 64) as u32;
+        let rb = ((mag[sb_w] >> sb_r) & 1) != 0;
+        if rb {
+            let mut sb = if sb_r == 0 {
+                false
+            } else {
+                (mag[sb_w] & ((1u64 << sb_r) - 1)) != 0
+            };
+            if !sb {
+                for ww in 0..sb_w {
+                    if mag[ww] != 0 {
+                        sb = true;
+                        break;
+                    }
+                }
+            }
+            if sb || (q & 1) == 1 {
+                q += 1;
+                if q == (1u64 << 53) {
+                    q >>= 1;
+                    e_hb += 1;
+                }
+            }
+        }
+    }
+    let raw_exp = e_hb - 51;
+    if raw_exp >= 2047 {
+        if res_neg {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        }
+    } else {
+        f64::from_bits(
+            ((res_neg as u64) << 63) | ((raw_exp as u64) << 52) | (q & 0x000f_ffff_ffff_ffff),
+        )
+    }
+}
+
+fn exact_add_shift_34(x: f64, shift_mag: &[u64; 34], shift_neg: bool) -> f64 {
+    let mut pos = if !shift_neg { *shift_mag } else { [0u64; 34] };
+    let mut neg = if shift_neg { *shift_mag } else { [0u64; 34] };
+    dyadic_add_signed_34(&mut pos, &mut neg, x);
+    match dyadic_cmp_34(&pos, &neg) {
+        core::cmp::Ordering::Equal => 0.0,
+        core::cmp::Ordering::Greater => dyadic_round_34_to_f64(&dyadic_sub_34(&pos, &neg), false),
+        core::cmp::Ordering::Less => dyadic_round_34_to_f64(&dyadic_sub_34(&neg, &pos), true),
+    }
+}
+
+/// Returns the exact IEEE-754 binary64 round-to-nearest-even sum of three finite `f64`s
+/// (canonicalizing exact zero, including `-0.0 + -0.0 + -0.0`, to `+0.0`) using the exact
+/// 2,176-bit dyadic accumulator (`dyadic_*_34`), avoiding double-rounding.
+#[cold]
+#[inline(never)]
+pub(crate) fn exact_sum3_rounded(a: f64, b: f64, c: f64) -> f64 {
+    if !a.is_finite() || !b.is_finite() || !c.is_finite() {
+        return f64::NAN;
+    }
+    let mut pos = [0u64; 34];
+    let mut neg = [0u64; 34];
+    dyadic_add_signed_34(&mut pos, &mut neg, a);
+    dyadic_add_signed_34(&mut pos, &mut neg, b);
+    dyadic_add_signed_34(&mut pos, &mut neg, c);
+    match dyadic_cmp_34(&pos, &neg) {
+        core::cmp::Ordering::Equal => 0.0,
+        core::cmp::Ordering::Greater => dyadic_round_34_to_f64(&dyadic_sub_34(&pos, &neg), false),
+        core::cmp::Ordering::Less => dyadic_round_34_to_f64(&dyadic_sub_34(&neg, &pos), true),
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn exact_rigid_floor_lift_z(z: &mut [f64], z_floor: &[f64]) -> bool {
+    if !z.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    let n = z.len().min(z_floor.len());
+    let mut max_pen = [0u64; 34];
+    for i in 0..n {
+        let zf = z_floor[i];
+        if zf.is_finite() && z[i] < zf {
+            let pen = dyadic_pos_diff_34(zf, z[i]);
+            if dyadic_cmp_34(&pen, &max_pen) == core::cmp::Ordering::Greater {
+                max_pen = pen;
+            }
+        }
+    }
+    if dyadic_highest_bit_34(&max_pen).is_none() {
+        return true;
+    }
+    for i in 0..n {
+        let zf = z_floor[i];
+        if zf.is_finite() && z[i] < zf && dyadic_pos_diff_34(zf, z[i]) == max_pen {
+            z[i] = zf;
+        } else {
+            let mut lifted = exact_add_shift_34(z[i], &max_pen, false);
+            if zf.is_finite() && lifted < zf {
+                lifted = zf;
+            }
+            z[i] = lifted;
+        }
+    }
+    z.iter().all(|v| v.is_finite())
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn exact_rigid_ceil_drop_z(z: &mut [f64], z_ceil: &[f64], z_floor: &[f64]) {
+    if !z.iter().all(|v| v.is_finite()) {
+        return;
+    }
+    let n = z.len().min(z_ceil.len()).min(z_floor.len());
+    let mut max_over = [0u64; 34];
+    for i in 0..n {
+        let zc = z_ceil[i];
+        if zc.is_finite() && z[i] > zc {
+            let over = dyadic_pos_diff_34(z[i], zc);
+            if dyadic_cmp_34(&over, &max_over) == core::cmp::Ordering::Greater {
+                max_over = over;
+            }
+        }
+    }
+    if dyadic_highest_bit_34(&max_over).is_none() {
+        return;
+    }
+    for i in 0..n {
+        let zc = z_ceil[i];
+        let zf = z_floor[i];
+        let mut nz = if zc.is_finite() && z[i] > zc && dyadic_pos_diff_34(z[i], zc) == max_over {
+            zc
+        } else {
+            exact_add_shift_34(z[i], &max_over, true)
+        };
+        if zc.is_finite() && nz > zc {
+            nz = zc;
+        }
+        if zf.is_finite() && nz < zf {
+            nz = zf;
+        }
+        z[i] = nz;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn exact_rigid_floor_lift_x2(
+    n: usize,
+    mask: i32,
+    pz: &mut [F64x2; INLINE_NODES],
+    z_floor_v: &[F64x2; INLINE_NODES],
+) {
+    let mut z_buf = [0.0f64; INLINE_NODES];
+    let mut zf_buf = [0.0f64; INLINE_NODES];
+    for lane in 0..2 {
+        if (mask & (1 << lane)) == 0 {
+            continue;
+        }
+        for i in 0..n {
+            z_buf[i] = if lane == 0 { pz[i].lo() } else { pz[i].hi() };
+            zf_buf[i] = if lane == 0 {
+                z_floor_v[i].lo()
+            } else {
+                z_floor_v[i].hi()
+            };
+        }
+        let _ = exact_rigid_floor_lift_z(&mut z_buf[..n], &zf_buf[..n]);
+        for i in 0..n {
+            pz[i] = if lane == 0 {
+                pz[i].with_lo(z_buf[i])
+            } else {
+                pz[i].with_hi(z_buf[i])
+            };
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn exact_rigid_ceil_drop_x2(
+    n: usize,
+    mask: i32,
+    pz: &mut [F64x2; INLINE_NODES],
+    z_ceil_v: &[F64x2; INLINE_NODES],
+    z_floor_v: &[F64x2; INLINE_NODES],
+) {
+    let mut z_buf = [0.0f64; INLINE_NODES];
+    let mut zc_buf = [0.0f64; INLINE_NODES];
+    let mut zf_buf = [0.0f64; INLINE_NODES];
+    for lane in 0..2 {
+        if (mask & (1 << lane)) == 0 {
+            continue;
+        }
+        for i in 0..n {
+            z_buf[i] = if lane == 0 { pz[i].lo() } else { pz[i].hi() };
+            zc_buf[i] = if lane == 0 {
+                z_ceil_v[i].lo()
+            } else {
+                z_ceil_v[i].hi()
+            };
+            zf_buf[i] = if lane == 0 {
+                z_floor_v[i].lo()
+            } else {
+                z_floor_v[i].hi()
+            };
+        }
+        exact_rigid_ceil_drop_z(&mut z_buf[..n], &zc_buf[..n], &zf_buf[..n]);
+        for i in 0..n {
+            pz[i] = if lane == 0 {
+                pz[i].with_lo(z_buf[i])
+            } else {
+                pz[i].with_hi(z_buf[i])
+            };
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn exact_rigid_floor_lift_lanes4(
+    n: usize,
+    mask: i32,
+    pz: &mut [[f64; 4]; INLINE_NODES],
+    zf: &[[f64; 4]; INLINE_NODES],
+) {
+    let mut z_buf = [0.0f64; INLINE_NODES];
+    let mut zf_buf = [0.0f64; INLINE_NODES];
+    for lane in 0..4 {
+        if (mask & (1 << lane)) == 0 {
+            continue;
+        }
+        for i in 0..n {
+            z_buf[i] = pz[i][lane];
+            zf_buf[i] = zf[i][lane];
+        }
+        let _ = exact_rigid_floor_lift_z(&mut z_buf[..n], &zf_buf[..n]);
+        for i in 0..n {
+            pz[i][lane] = z_buf[i];
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn exact_rigid_ceil_drop_lanes4(
+    n: usize,
+    mask: i32,
+    pz: &mut [[f64; 4]; INLINE_NODES],
+    zc: &[[f64; 4]; INLINE_NODES],
+    zf: &[[f64; 4]; INLINE_NODES],
+) {
+    let mut z_buf = [0.0f64; INLINE_NODES];
+    let mut zc_buf = [0.0f64; INLINE_NODES];
+    let mut zf_buf = [0.0f64; INLINE_NODES];
+    for lane in 0..4 {
+        if (mask & (1 << lane)) == 0 {
+            continue;
+        }
+        for i in 0..n {
+            z_buf[i] = pz[i][lane];
+            zc_buf[i] = zc[i][lane];
+            zf_buf[i] = zf[i][lane];
+        }
+        exact_rigid_ceil_drop_z(&mut z_buf[..n], &zc_buf[..n], &zf_buf[..n]);
+        for i in 0..n {
+            pz[i][lane] = z_buf[i];
+        }
+    }
+}
 
 /// Exact structural cache invalidation key (zero `Graph::nodes` dereference on cache hit).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,7 +438,7 @@ struct HotHinge {
     /// Active hinge reference normal (`n_ref` for `unsigned_3d`, rotated `n_world` for signed hinges).
     n_active: [f64; 3],
     target: f64,
-    /// Jacobi under-relaxation factor (`1.0` for unbranched chain hinges, `<= 0.5` for hubs).
+    /// Jacobi under-relaxation factor (`1.0` for unbranched GS hinges, `<= 0.5` for simultaneous hubs/rings).
     jacobi_w: f64,
     a: u8,
     b: u8,
@@ -81,13 +472,26 @@ struct HingeMeta {
 }
 
 /// Cached non-tree cross-strut edge `(u, v, rest_len)`.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct CrossStrut {
     u: u8,
     v: u8,
     rest_l: f64,
+    jacobi_w: f64,
     /// Index into `hot_hinges` / `hinge_meta` when `(u, v)` closes a sibling hinge `(u, p, v)` (`-1` otherwise).
     coupled_hinge: i16,
+}
+
+impl Default for CrossStrut {
+    fn default() -> Self {
+        Self {
+            u: 0,
+            v: 0,
+            rest_l: 0.0,
+            jacobi_w: 1.0,
+            coupled_hinge: -1,
+        }
+    }
 }
 
 /// Substep-hot per-node XPBD record (72 B): contains ONLY fields read inside the 4× inner XPBD loop
@@ -120,6 +524,7 @@ struct ColdNode {
     log_2l_r0: f64,
     c_par_per_mu: f64,
     cyl_added_per_rho: f64,
+    cyl_added: f64,
     area: f64,
     c_par: f64,
     c_perp: f64,
@@ -149,6 +554,8 @@ struct LegChainMeta {
 #[derive(Clone, Debug)]
 struct LeggedCache {
     active_gait: bool,
+    quad_key: u32,
+    quad_sig: u64,
     duty: f64,
     body_len: f64,
     h_sole: f64,
@@ -161,6 +568,13 @@ struct LeggedCache {
     c_anc: u8,
     l_anc: f64,
     c_anc_moved: bool,
+    any_anc_moved: bool,
+    heading_rest_c: Option<[f64; 3]>,
+    rest_anc_len: [f64; 3],
+    rest_qu: [f64; 3],
+    rest_qv: [f64; 3],
+    rest_quxv: [f64; 3],
+    rest_node_tgt: Vec<[f64; 3]>,
     rest_pos: Vec<[f64; 3]>,
     chains: Vec<LegChainMeta>,
     non_anc: Vec<u8>,
@@ -175,6 +589,18 @@ struct LeggedCache {
     sref_anc: [f64; 3],
     anc_inv_den: [f64; 3],
     sref_node: Vec<[f64; 3]>,
+}
+
+/// Compact per-quad legged IK targets and scalars for zero-copy 4-wide AVX2 batching.
+#[cfg(target_arch = "x86_64")]
+pub(super) struct LeggedIkQuad {
+    pub(super) q_anc_len: [[f64; 3]; 4],
+    pub(super) q_node_tgt: [[[f64; 3]; MAX_NON_ANC]; 4],
+    pub(super) ground_z_m: [f64; 4],
+    pub(super) inv_l: [f64; 4],
+    pub(super) inv_l2: [f64; 4],
+    pub(super) mu: [f64; 4],
+    pub(super) grav_h: [f64; 4],
 }
 
 /// Split hot/cold L1-compact structural cache built once whenever `(n, swim_pitched, graph)` changes.
@@ -201,18 +627,41 @@ struct MechanicsCache {
     last_yaw: Option<f64>,
     last_rot: Mat3,
     topo_sig: u64,
+    topo_sig_128: [u64; 2],
     pair_key_base: u32,
+    legged_quad_key: u32,
+    legged_quad_sig: u64,
     any_hydro: bool,
     has_3d_rest: bool,
     has_hub_edges: bool,
     has_jacobi_hinges: bool,
+    has_jacobi_struts: bool,
     has_lateral_feet: bool,
     has_planar_extent: bool,
     yaw_valid: bool,
+    legged_state: u8,
+    n_gs_e: u8,
+    n_jac_e: u8,
+    n_gs_h: u8,
+    n_jac_h: u8,
+    n_gs_s: u8,
+    n_jac_s: u8,
+    r0_inline: [f64; INLINE_NODES],
     hot_nodes_inline: [HotNode; INLINE_NODES],
     hot_hinges_inline: [HotHinge; INLINE_HINGES],
     struts_inline: [CrossStrut; INLINE_STRUTS],
     webs_inline: [[u8; 3]; INLINE_WEBS],
+    parent_inline: [u8; INLINE_NODES],
+    gs_e_inline: [u8; INLINE_NODES],
+    gs_e_rev_inline: [u8; INLINE_NODES],
+    jac_e_inline: [u8; INLINE_NODES],
+    gs_h_inline: [u8; MAX_PAIR_HINGES],
+    gs_h_rev_inline: [u8; MAX_PAIR_HINGES],
+    jac_h_inline: [u8; MAX_PAIR_HINGES],
+    gs_s_inline: [u8; INLINE_STRUTS],
+    gs_s_rev_inline: [u8; INLINE_STRUTS],
+    jac_s_inline: [u8; INLINE_STRUTS],
+    strut_uv_inline: [[u8; 2]; INLINE_STRUTS],
     cold_nodes_inline: [ColdNode; INLINE_NODES],
     hinge_meta_inline: [HingeMeta; INLINE_HINGES],
     legged: Option<Box<LeggedCache>>,
@@ -245,18 +694,41 @@ impl Default for MechanicsCache {
             last_yaw: None,
             last_rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             topo_sig: 0,
+            topo_sig_128: [0; 2],
             pair_key_base: u32::MAX,
+            legged_quad_key: u32::MAX,
+            legged_quad_sig: 0,
             any_hydro: false,
             has_3d_rest: false,
             has_hub_edges: false,
             has_jacobi_hinges: false,
+            has_jacobi_struts: false,
             has_lateral_feet: false,
             has_planar_extent: false,
             yaw_valid: false,
+            legged_state: 0,
+            n_gs_e: 0,
+            n_jac_e: 0,
+            n_gs_h: 0,
+            n_jac_h: 0,
+            n_gs_s: 0,
+            n_jac_s: 0,
+            r0_inline: [0.0; INLINE_NODES],
             hot_nodes_inline: [HotNode::default(); INLINE_NODES],
             hot_hinges_inline: [HotHinge::default(); INLINE_HINGES],
             struts_inline: [CrossStrut::default(); INLINE_STRUTS],
             webs_inline: [[0; 3]; INLINE_WEBS],
+            parent_inline: [255; INLINE_NODES],
+            gs_e_inline: [0; INLINE_NODES],
+            gs_e_rev_inline: [0; INLINE_NODES],
+            jac_e_inline: [0; INLINE_NODES],
+            gs_h_inline: [0; MAX_PAIR_HINGES],
+            gs_h_rev_inline: [0; MAX_PAIR_HINGES],
+            jac_h_inline: [0; MAX_PAIR_HINGES],
+            gs_s_inline: [0; INLINE_STRUTS],
+            gs_s_rev_inline: [0; INLINE_STRUTS],
+            jac_s_inline: [0; INLINE_STRUTS],
+            strut_uv_inline: [[0; 2]; INLINE_STRUTS],
             cold_nodes_inline: [ColdNode::default(); INLINE_NODES],
             hinge_meta_inline: [HingeMeta::default(); INLINE_HINGES],
             legged: None,
@@ -317,6 +789,16 @@ impl MechanicsCache {
     }
 
     #[inline(always)]
+    fn hot_hinges_and_meta_mut(&mut self) -> (&mut [HotHinge], &[HingeMeta]) {
+        let nh = self.n_hinges;
+        if nh <= INLINE_HINGES {
+            (&mut self.hot_hinges_inline[..nh], &self.hinge_meta_inline[..nh])
+        } else {
+            (&mut self.hot_hinges_overflow[..nh], &self.hinge_meta_overflow[..nh])
+        }
+    }
+
+    #[inline(always)]
     fn hinge_meta_slice(&self) -> &[HingeMeta] {
         if self.n_hinges <= INLINE_HINGES {
             &self.hinge_meta_inline[..self.n_hinges]
@@ -340,6 +822,15 @@ impl MechanicsCache {
             &self.struts_inline[..self.n_struts]
         } else {
             &self.struts_overflow
+        }
+    }
+
+    #[inline(always)]
+    fn struts_slice_mut(&mut self) -> &mut [CrossStrut] {
+        if self.n_struts <= INLINE_STRUTS {
+            &mut self.struts_inline[..self.n_struts]
+        } else {
+            &mut self.struts_overflow
         }
     }
 
@@ -536,10 +1027,32 @@ fn fast_atan2_pos(w_len: f64, prod_len: f64, uv_dot: f64) -> f64 {
     }
 }
 
+/// Ordered-select maximum (`if a > b { a } else { b }`), matching SSE2 `_mm_max_pd` and
+/// AVX2 `_mm256_max_pd` bit-for-bit on all inputs including `NaN` and `±0.0` ties.
+#[inline(always)]
+fn select_max(a: f64, b: f64) -> f64 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+/// Ordered-select minimum (`if a < b { a } else { b }`), matching SSE2 `_mm_min_pd` and
+/// AVX2 `_mm256_min_pd` bit-for-bit on all inputs including `NaN` and `±0.0` ties.
+#[inline(always)]
+fn select_min(a: f64, b: f64) -> f64 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn capped_hinge_step_cold(lambda: f64, wa: [f64; 3], wb: [f64; 3], wc: [f64; 3]) -> f64 {
-    let mw2 = dot3(wa, wa).max(dot3(wb, wb)).max(dot3(wc, wc));
+    let mw2 = select_max(select_max(dot3(wa, wa), dot3(wb, wb)), dot3(wc, wc));
     const MAX_HINGE_STEP2: f64 = 0.006 * 0.006;
     if lambda * lambda * mw2 > MAX_HINGE_STEP2 {
         lambda.signum() * libm::sqrt(MAX_HINGE_STEP2 / mw2)
@@ -550,7 +1063,8 @@ fn capped_hinge_step_cold(lambda: f64, wa: [f64; 3], wb: [f64; 3], wc: [f64; 3])
 
 #[inline(always)]
 fn capped_hinge_step(err: f64, denom: f64, wa: [f64; 3], wb: [f64; 3], wc: [f64; 3]) -> f64 {
-    let lambda = -err / denom;
+    let inv_dm = 1.0 / denom;
+    let lambda = (-err) * inv_dm;
     if err.abs() <= 0.20 {
         lambda
     } else {
@@ -1529,6 +2043,7 @@ pub struct MediumProps {
 }
 
 impl MediumProps {
+    #[inline(always)]
     pub fn water() -> Self {
         Self {
             rho: 1025.0,
@@ -1540,6 +2055,7 @@ impl MediumProps {
         }
     }
 
+    #[inline(always)]
     pub fn air(rh: f64) -> Self {
         Self {
             rho: 1.225,
@@ -1577,21 +2093,285 @@ impl MediumProps {
     }
 }
 
+#[inline]
+fn two_sum_mech(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let bb = s - a;
+    let e = (a - (s - bb)) + (b - bb);
+    (s, e)
+}
+
+#[inline(never)]
+fn sum3_exact(a: f64, b: f64, c: f64) -> f64 {
+    let mut exp = [0.0f64; 3];
+    let mut len = 0usize;
+    for &term in &[a, b, c] {
+        if term == 0.0 {
+            continue;
+        }
+        let mut q = term;
+        let mut write = 0usize;
+        for i in 0..len {
+            let (q_new, h) = two_sum_mech(q, exp[i]);
+            q = q_new;
+            if h != 0.0 {
+                exp[write] = h;
+                write += 1;
+            }
+        }
+        if q != 0.0 {
+            exp[write] = q;
+            write += 1;
+        }
+        len = write;
+    }
+    for _ in 0..2 {
+        if len <= 1 {
+            break;
+        }
+        let mut bottom = len - 1;
+        let mut q = exp[bottom];
+        let mut i = len - 1;
+        while i > 0 {
+            i -= 1;
+            let (q_new, h) = two_sum_mech(q, exp[i]);
+            if h != 0.0 {
+                exp[bottom] = q_new;
+                bottom -= 1;
+                q = h;
+            } else {
+                q = q_new;
+            }
+        }
+        exp[bottom] = q;
+        let mut top = 0usize;
+        let mut q = exp[bottom];
+        for idx in (bottom + 1)..len {
+            let (q_new, h) = two_sum_mech(exp[idx], q);
+            if h != 0.0 {
+                exp[top] = h;
+                top += 1;
+            }
+            q = q_new;
+        }
+        if q != 0.0 {
+            exp[top] = q;
+            top += 1;
+        }
+        len = top;
+    }
+    if len == 0 {
+        return 0.0;
+    }
+    let mut val = 0.0f64;
+    for &x in &exp[..len] {
+        val += x;
+    }
+    if val == 0.0 {
+        exp[len - 1]
+    } else {
+        val
+    }
+}
+
+/// Returns `a + b + c <= 0.0` using exact non-overflowing Sterbenz cancellation and zero-FMA Shewchuk expansion.
+#[cold]
+#[inline(never)]
+fn sum3_exact_le_zero(a: f64, b: f64, c: f64) -> bool {
+    let mut t = [a, b, c];
+    if t[0].abs() < t[1].abs() {
+        t.swap(0, 1);
+    }
+    if t[1].abs() < t[2].abs() {
+        t.swap(1, 2);
+    }
+    if t[0].abs() < t[1].abs() {
+        t.swap(0, 1);
+    }
+    let [x0, x1, x2] = t;
+    if x0.abs() <= 1.0e300 {
+        return sum3_exact(x0, x1, x2) <= 0.0;
+    }
+    if (x0 > 0.0) != (x1 > 0.0) && x1.abs() >= 0.5 * x0.abs() {
+        return (x0 + x1) <= -x2;
+    }
+    if x2.abs() >= 1.0e200 {
+        return sum3_exact(x0 * 0.0625, x1 * 0.0625, x2 * 0.0625) <= 0.0;
+    }
+    x0 < 0.0
+}
+
+#[cold]
+#[inline(never)]
+fn sphere_fraction_extreme(z: f64, radius: f64, sea_level_m: f64) -> f64 {
+    if (z >= 0.0) == (sea_level_m >= 0.0)
+        && 0.5 * z.abs() <= sea_level_m.abs()
+        && sea_level_m.abs() <= 2.0 * z.abs()
+    {
+        let delta = sea_level_m - z;
+        if delta <= -radius {
+            return 0.0;
+        }
+        if delta >= radius {
+            return 1.0;
+        }
+        let (ds, rs) = if radius > 1.0e300 || delta.abs() > 1.0e300 {
+            (delta * 0.0625, radius * 0.0625)
+        } else {
+            (delta, radius)
+        };
+        let d = sum3_exact(ds, rs, 0.0);
+        if d <= 0.0 {
+            return 0.0;
+        }
+        let e = sum3_exact(rs, -ds, 0.0);
+        if e <= 0.0 {
+            return 1.0;
+        }
+        return if d <= e {
+            let t = (d / rs).clamp(0.0, 1.0);
+            (((0.25 * (3.0 - t)) * t) * t).clamp(0.0, 1.0)
+        } else {
+            let u = (e / rs).clamp(0.0, 1.0);
+            (1.0 - ((0.25 * (3.0 - u)) * u) * u).clamp(0.0, 1.0)
+        };
+    }
+    if z > 0.0 && 0.5 * z <= radius && radius <= 2.0 * z {
+        let neg_bot = radius - z;
+        if neg_bot.abs() <= 1.0e300 && sea_level_m.abs() <= 1.0e300 {
+            let d = sum3_exact(sea_level_m, neg_bot, 0.0);
+            if d <= 0.0 {
+                return 0.0;
+            }
+            if z <= 1.0e300 && radius <= 1.0e300 && sea_level_m.abs() <= 1.0e300 {
+                let e = sum3_exact(z, radius, -sea_level_m);
+                if e <= 0.0 {
+                    return 1.0;
+                }
+                if d <= e {
+                    let t = (d / radius).clamp(0.0, 1.0);
+                    return (((0.25 * (3.0 - t)) * t) * t).clamp(0.0, 1.0);
+                }
+            } else {
+                let t = (d / radius).clamp(0.0, 1.0);
+                if t <= 0.5 {
+                    return (((0.25 * (3.0 - t)) * t) * t).clamp(0.0, 1.0);
+                }
+            }
+        }
+    }
+    if z < 0.0 && 0.5 * z.abs() <= radius && radius <= 2.0 * z.abs() {
+        let top = z + radius;
+        if top.abs() <= 1.0e300 && sea_level_m.abs() <= 1.0e300 {
+            let e = sum3_exact(top, -sea_level_m, 0.0);
+            if e <= 0.0 {
+                return 1.0;
+            }
+            if e <= radius {
+                let u = (e / radius).clamp(0.0, 1.0);
+                if u <= 1.0 {
+                    return (1.0 - ((0.25 * (3.0 - u)) * u) * u).clamp(0.0, 1.0);
+                }
+            }
+        }
+    }
+    let zs = z * 0.0625;
+    let rs = radius * 0.0625;
+    let ss = sea_level_m * 0.0625;
+    let d = sum3_exact(ss, -zs, rs);
+    if d <= 0.0 {
+        return 0.0;
+    }
+    let e = sum3_exact(zs, rs, -ss);
+    if e <= 0.0 {
+        return 1.0;
+    }
+    if d <= e {
+        let t = (d / rs).clamp(0.0, 1.0);
+        (((0.25 * (3.0 - t)) * t) * t).clamp(0.0, 1.0)
+    } else {
+        let u = (e / rs).clamp(0.0, 1.0);
+        (1.0 - ((0.25 * (3.0 - u)) * u) * u).clamp(0.0, 1.0)
+    }
+}
+
 /// Exact submerged volume fraction of a sphere of radius `r` centered at height `z`
 /// relative to water surface height `sea_level_m`.
 pub fn sphere_submerged_fraction(z: f64, radius: f64, sea_level_m: f64) -> f64 {
+    if !z.is_finite() || !radius.is_finite() {
+        return 0.0;
+    }
+    if !sea_level_m.is_finite() {
+        return if sea_level_m.is_infinite() && sea_level_m.is_sign_positive() {
+            1.0
+        } else {
+            0.0
+        };
+    }
     if radius <= 1e-12 {
         return if z <= sea_level_m { 1.0 } else { 0.0 };
     }
-    let h = sea_level_m - z; // positive when center is underwater
-    if h >= radius {
-        1.0
-    } else if h <= -radius {
-        0.0
-    } else {
-        let d = radius + h;
-        (d * d * (3.0 * radius - d) / (4.0 * radius * radius * radius)).clamp(0.0, 1.0)
+    let top = z + radius;
+    if top.is_finite() && top < sea_level_m {
+        return 1.0;
     }
+    let bot = z - radius;
+    if bot.is_finite() && bot > sea_level_m {
+        return 0.0;
+    }
+    let max_m = z.abs().max(radius).max(sea_level_m.abs());
+    if max_m > 1.0e300 {
+        return sphere_fraction_extreme(z, radius, sea_level_m);
+    }
+    let d = sum3_exact(sea_level_m, -z, radius);
+    if d <= 0.0 {
+        return 0.0;
+    }
+    let e = sum3_exact(z, radius, -sea_level_m);
+    if e <= 0.0 {
+        return 1.0;
+    }
+    if d <= e {
+        let t = (d / radius).clamp(0.0, 1.0);
+        (((0.25 * (3.0 - t)) * t) * t).clamp(0.0, 1.0)
+    } else {
+        let u = (e / radius).clamp(0.0, 1.0);
+        (1.0 - ((0.25 * (3.0 - u)) * u) * u).clamp(0.0, 1.0)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn node_fully_submerged_cold(z: f64, r: f64, sea_level_m: f64) -> bool {
+    if !z.is_finite() || !r.is_finite() || r < 0.0 {
+        return false;
+    }
+    if !sea_level_m.is_finite() {
+        return sea_level_m.is_infinite() && sea_level_m.is_sign_positive();
+    }
+    sum3_exact_le_zero(z, r, -sea_level_m)
+}
+
+#[inline(always)]
+pub(crate) fn node_fully_submerged(z: f64, r: f64, sea_level_m: f64) -> bool {
+    let top = z + r;
+    if r >= 0.0 && top < sea_level_m && top.is_finite() && sea_level_m.is_finite() {
+        return true;
+    }
+    if r >= 0.0 && top > sea_level_m && z.is_finite() && r.is_finite() && sea_level_m.is_finite() {
+        return false;
+    }
+    node_fully_submerged_cold(z, r, sea_level_m)
+}
+
+/// Returns true when the active body prefix `0..n` includes at least one non-degenerate
+/// web triangle whose vertices all fall inside `0..n`.
+#[inline]
+pub fn has_active_webs(g: &Graph, n: usize) -> bool {
+    let n = n.min(g.nodes.len()).min(MAX_NODES);
+    g.webs
+        .iter()
+        .any(|&[ia, ib, ic]| usize::from(ia) < n && usize::from(ib) < n && usize::from(ic) < n)
 }
 
 /// Returns true when the active body prefix `0..n` contains at least two distal lateral foot
@@ -1818,8 +2598,8 @@ fn extract_so3_rotation(a: &Mat3, cy: f64, sy: f64) -> Mat3 {
     }
 
     // Seed quaternion from Z-rotation `(cy, sy)` composed with the winning 180-deg flip.
-    let half_c = libm::sqrt((0.5 * (1.0 + cy)).max(0.0));
-    let half_s_abs = libm::sqrt((0.5 * (1.0 - cy)).max(0.0));
+    let half_c = libm::sqrt(select_max(0.5 * (1.0 + cy), 0.0));
+    let half_s_abs = libm::sqrt(select_max(0.5 * (1.0 - cy), 0.0));
     let half_s = if sy >= 0.0 { half_s_abs } else { -half_s_abs };
     let (qw0, qx0, qy0, qz0) = match best_branch {
         0 => (half_c, 0.0, 0.0, half_s),
@@ -1834,7 +2614,7 @@ fn extract_so3_rotation(a: &Mat3, cy: f64, sy: f64) -> Mat3 {
     let nx0 = qx0 + dx0 * qw0 + dy0 * qz0 - dz0 * qy0;
     let ny0 = qy0 - dx0 * qz0 + dy0 * qw0 + dz0 * qx0;
     let nz0 = qz0 + dx0 * qy0 - dy0 * qx0 + dz0 * qw0;
-    let inv0 = 1.0 / libm::sqrt((nw0 * nw0 + nx0 * nx0 + ny0 * ny0 + nz0 * nz0).max(1e-30));
+    let inv0 = 1.0 / libm::sqrt(select_max(nw0 * nw0 + nx0 * nx0 + ny0 * ny0 + nz0 * nz0, 1e-30));
     let (mut qw, mut qx, mut qy, mut qz) = (nw0 * inv0, nx0 * inv0, ny0 * inv0, nz0 * inv0);
 
     let quat_to_mat = |w: f64, x: f64, y: f64, z: f64| -> Mat3 {
@@ -1875,7 +2655,7 @@ fn extract_so3_rotation(a: &Mat3, cy: f64, sy: f64) -> Mat3 {
         let nx = qx + dx * qw + dy * qz - dz * qy;
         let ny = qy - dx * qz + dy * qw + dz * qx;
         let nz = qz + dx * qy - dy * qx + dz * qw;
-        let inv = 1.0 / libm::sqrt((nw * nw + nx * nx + ny * ny + nz * nz).max(1e-30));
+        let inv = 1.0 / libm::sqrt(select_max(nw * nw + nx * nx + ny * ny + nz * nz, 1e-30));
         qw = nw * inv;
         qx = nx * inv;
         qy = ny * inv;
@@ -2177,6 +2957,58 @@ fn mat3_inv_sym(m: &Mat3) -> Mat3 {
     ]
 }
 
+/// Matrix-vector product reading only the 6 upper-triangular entries of symmetric `m`,
+/// matching left-associative AVX2 addition order `(m_r0 * v0 + m_r1 * v1) + m_r2 * v2`.
+#[inline(always)]
+fn mat3_sym_mul_vec(m: &Mat3, v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[0][1] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+/// Exact 3x3 semi-implicit coupled anisotropic drag solve `(M_inertia + h*C_drag) v_rel_next = M_inertia * rel0 + h_fext`
+/// using `m_eff = M_inertia + h*C_Stokes`, returning `flow + v_rel_next`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn solve_webbed_tensor_drag_vel(
+    m_eff: &Mat3,
+    t: [f64; 3],
+    rel0: [f64; 3],
+    v0_par: [f64; 3],
+    v0_perp: [f64; 3],
+    sp_par: f64,
+    sp_perp: f64,
+    c_par: f64,
+    c_perp: f64,
+    h: f64,
+    h_ra: f64,
+    h_fext: [f64; 3],
+    flow: [f64; 3],
+) -> [f64; 3] {
+    let q_par = h_ra * CD_PAR * sp_par;
+    let q_perp = h_ra * CD_PERP * sp_perp;
+    let me_rel0 = mat3_sym_mul_vec(m_eff, rel0);
+    let hc_par = h * c_par;
+    let hc_perp = h * c_perp;
+    let rhs = [
+        me_rel0[0] - (hc_par * v0_par[0] + hc_perp * v0_perp[0]) + h_fext[0],
+        me_rel0[1] - (hc_par * v0_par[1] + hc_perp * v0_perp[1]) + h_fext[1],
+        me_rel0[2] - (hc_par * v0_par[2] + hc_perp * v0_perp[2]) + h_fext[2],
+    ];
+    let hq_par = h * q_par;
+    let hq_perp = h * q_perp;
+    let mut m_drag = *m_eff;
+    m_drag[0][0] += hq_perp;
+    m_drag[1][1] += hq_perp;
+    m_drag[2][2] += hq_perp;
+    mat3_add_outer_sym(&mut m_drag, t, hq_par - hq_perp);
+    let inv_drag = mat3_inv_sym(&m_drag);
+    let vn = mat3_mul_vec(&inv_drag, rhs);
+    [flow[0] + vn[0], flow[1] + vn[1], flow[2] + vn[2]]
+}
+
 /// External physical environment context for 3D XPBD stepping.
 #[derive(Clone, Copy, Debug)]
 pub struct StepEnv {
@@ -2299,6 +3131,62 @@ fn maybe_clamp_substep_rel_cold(
     false
 }
 
+const MAX_RECOVER_COORD: f64 = 1.0e6;
+
+#[inline]
+fn is_sane_pos(p: [f64; 3]) -> bool {
+    p[0].is_finite()
+        && p[1].is_finite()
+        && p[2].is_finite()
+        && p[0].abs() <= MAX_RECOVER_COORD
+        && p[1].abs() <= MAX_RECOVER_COORD
+        && p[2].abs() <= MAX_RECOVER_COORD
+}
+
+fn finite_centroid_or(points: &[[f64; 3]], fallback: [f64; 3]) -> [f64; 3] {
+    let safe_fb = [
+        if fallback[0].is_finite() {
+            fallback[0].clamp(-MAX_RECOVER_COORD, MAX_RECOVER_COORD)
+        } else {
+            0.0
+        },
+        if fallback[1].is_finite() {
+            fallback[1].clamp(-MAX_RECOVER_COORD, MAX_RECOVER_COORD)
+        } else {
+            0.0
+        },
+        if fallback[2].is_finite() {
+            fallback[2].clamp(-MAX_RECOVER_COORD, MAX_RECOVER_COORD)
+        } else {
+            0.0
+        },
+    ];
+    let mut cnt = 0usize;
+    for &p in points {
+        if is_sane_pos(p) {
+            cnt += 1;
+        }
+    }
+    if cnt == 0 {
+        return safe_fb;
+    }
+    let inv = 1.0 / (cnt as f64);
+    let (mut cx, mut cy, mut cz) = (0.0f64, 0.0f64, 0.0f64);
+    for &p in points {
+        if is_sane_pos(p) {
+            cx += p[0] * inv;
+            cy += p[1] * inv;
+            cz += p[2] * inv;
+        }
+    }
+    let c = [cx, cy, cz];
+    if is_sane_pos(c) {
+        c
+    } else {
+        safe_fb
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn clamp_substep_rel_cold(
@@ -2330,27 +3218,10 @@ fn clamp_substep_rel_cold(
     if !all_ok {
         *nonfinite_count = nonfinite_count.saturating_add(1);
         *clamp_count = clamp_count.saturating_add(1);
-        let mut cx = 0.0;
-        let mut cy = 0.0;
-        let mut cz = 0.0;
-        let mut cnt = 0usize;
-        for p in old_pos.iter() {
-            if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
-                cx += p[0];
-                cy += p[1];
-                cz += p[2];
-                cnt += 1;
-            }
-        }
-        let fallback = if cnt > 0 {
-            let inv = 1.0 / (cnt as f64);
-            [cx * inv, cy * inv, cz * inv]
-        } else {
-            [0.0; 3]
-        };
+        let fallback = finite_centroid_or(old_pos, [0.0; 3]);
         for i in 0..n {
             let op = old_pos[i];
-            pos[i] = if op[0].is_finite() && op[1].is_finite() && op[2].is_finite() {
+            pos[i] = if is_sane_pos(op) {
                 op
             } else {
                 fallback
@@ -2554,18 +3425,528 @@ impl Mechanics {
     }
 
     pub fn center(&self) -> [f64; 3] {
-        let total = self.total_mass();
-        if total <= 1e-18 {
+        #[inline]
+        fn f64_to_mant_exp(x: f64) -> (bool, u64, i32) {
+            let bits = x.to_bits();
+            let neg = (bits >> 63) != 0;
+            let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+            let frac = bits & 0x000f_ffff_ffff_ffff;
+            if raw_exp == 0 {
+                (neg, frac, -1074)
+            } else {
+                (neg, (1u64 << 52) | frac, raw_exp - 1075)
+            }
+        }
+
+        #[inline]
+        fn add_u64_at<const W: usize>(
+            acc: &mut [u64; W],
+            chunk: u64,
+            mut word: usize,
+            lo: &mut usize,
+            hi: &mut usize,
+        ) {
+            if chunk == 0 || word >= W {
+                return;
+            }
+            if word < *lo {
+                *lo = word;
+            }
+            let (s, mut carry) = acc[word].overflowing_add(chunk);
+            acc[word] = s;
+            let mut last = word;
+            word += 1;
+            while carry && word < W {
+                let (s2, c2) = acc[word].overflowing_add(1);
+                acc[word] = s2;
+                last = word;
+                carry = c2;
+                word += 1;
+            }
+            if last > *hi {
+                *hi = last;
+            }
+        }
+
+        #[inline]
+        fn add_u128_at<const W: usize>(
+            acc: &mut [u64; W],
+            val: u128,
+            bit_pos: usize,
+            lo: &mut usize,
+            hi: &mut usize,
+        ) {
+            let w = bit_pos / 64;
+            let rem = (bit_pos % 64) as u32;
+            let num_lo = val as u64;
+            let num_hi = (val >> 64) as u64;
+            if rem == 0 {
+                add_u64_at(acc, num_lo, w, lo, hi);
+                add_u64_at(acc, num_hi, w + 1, lo, hi);
+            } else {
+                add_u64_at(acc, num_lo << rem, w, lo, hi);
+                add_u64_at(acc, (num_lo >> (64 - rem)) | (num_hi << rem), w + 1, lo, hi);
+                add_u64_at(acc, num_hi >> (64 - rem), w + 2, lo, hi);
+            }
+        }
+
+        #[inline]
+        fn highest_bit_range<const W: usize>(
+            acc: &[u64; W],
+            lo: usize,
+            hi: usize,
+        ) -> Option<usize> {
+            if lo > hi {
+                return None;
+            }
+            let mut w = hi + 1;
+            while w > lo {
+                w -= 1;
+                if acc[w] != 0 {
+                    return Some(w * 64 + (63 - acc[w].leading_zeros() as usize));
+                }
+            }
+            None
+        }
+
+        #[inline]
+        fn cmp_words_range<const W: usize>(
+            a: &[u64; W],
+            a_lo: usize,
+            a_hi: usize,
+            b: &[u64; W],
+            b_lo: usize,
+            b_hi: usize,
+        ) -> core::cmp::Ordering {
+            let a_empty = a_lo > a_hi;
+            let b_empty = b_lo > b_hi;
+            if a_empty && b_empty {
+                return core::cmp::Ordering::Equal;
+            }
+            let min_w = if a_empty {
+                b_lo
+            } else if b_empty {
+                a_lo
+            } else {
+                a_lo.min(b_lo)
+            };
+            let max_w = if a_empty {
+                b_hi
+            } else if b_empty {
+                a_hi
+            } else {
+                a_hi.max(b_hi)
+            };
+            let mut w = max_w + 1;
+            while w > min_w {
+                w -= 1;
+                if a[w] != b[w] {
+                    return a[w].cmp(&b[w]);
+                }
+            }
+            core::cmp::Ordering::Equal
+        }
+
+        #[inline]
+        fn sub_words_in_place<const W: usize>(
+            a: &mut [u64; W],
+            a_lo: usize,
+            a_hi: usize,
+            b: &[u64; W],
+            b_lo: usize,
+            b_hi: usize,
+        ) -> (usize, usize) {
+            if b_lo > b_hi || a_lo > a_hi {
+                return (a_lo, a_hi);
+            }
+            let mut borrow = false;
+            for w in b_lo..=a_hi {
+                if w > b_hi && !borrow {
+                    break;
+                }
+                let bw = if w <= b_hi { b[w] } else { 0 };
+                let (d1, b1) = a[w].overflowing_sub(bw);
+                let (d2, b2) = d1.overflowing_sub(borrow as u64);
+                a[w] = d2;
+                borrow = b1 || b2;
+            }
+            let out_lo = a_lo.min(b_lo);
+            let mut out_hi = a_hi;
+            while out_hi > out_lo && a[out_hi] == 0 {
+                out_hi -= 1;
+            }
+            (out_lo, out_hi)
+        }
+
+        #[inline]
+        fn shifted_word(b: &[u64; 36], w: usize, word_shift: usize, bit_shift: u32) -> u64 {
+            let lo_part = if w >= word_shift && w - word_shift < 36 {
+                b[w - word_shift] << bit_shift
+            } else {
+                0
+            };
+            let hi_part = if bit_shift != 0 && w > word_shift && w - word_shift - 1 < 36 {
+                b[w - word_shift - 1] >> (64 - bit_shift)
+            } else {
+                0
+            };
+            lo_part | hi_part
+        }
+
+        #[inline]
+        fn cmp_shifted_72_range(
+            a: &[u64; 72],
+            a_lo: usize,
+            a_hi: usize,
+            b: &[u64; 36],
+            b_lo: usize,
+            b_hi: usize,
+            shift: usize,
+        ) -> core::cmp::Ordering {
+            let word_shift = shift / 64;
+            let bit_shift = (shift % 64) as u32;
+            let a_empty = a_lo > a_hi;
+            let b_empty = b_lo > b_hi || word_shift + b_lo >= 72;
+            if a_empty && b_empty {
+                return core::cmp::Ordering::Equal;
+            }
+            let b_start = (word_shift + b_lo).min(71);
+            let b_end = (word_shift + b_hi + usize::from(bit_shift != 0)).min(71);
+            let max_w = if a_empty {
+                b_end
+            } else if b_empty {
+                a_hi
+            } else {
+                a_hi.max(b_end)
+            };
+            let min_w = if a_empty {
+                b_start
+            } else if b_empty {
+                a_lo
+            } else {
+                a_lo.min(b_start)
+            };
+            let mut w = max_w + 1;
+            while w > min_w {
+                w -= 1;
+                let bw = if !b_empty && w >= b_start && w <= b_end {
+                    shifted_word(b, w, word_shift, bit_shift)
+                } else {
+                    0
+                };
+                if a[w] != bw {
+                    return a[w].cmp(&bw);
+                }
+            }
+            core::cmp::Ordering::Equal
+        }
+
+        #[inline]
+        fn sub_shifted_72_range(
+            a: &mut [u64; 72],
+            a_lo: &mut usize,
+            a_hi: &mut usize,
+            b: &[u64; 36],
+            b_lo: usize,
+            b_hi: usize,
+            shift: usize,
+        ) {
+            if b_lo > b_hi || *a_lo > *a_hi {
+                return;
+            }
+            let word_shift = shift / 64;
+            let bit_shift = (shift % 64) as u32;
+            let b_start = word_shift + b_lo;
+            if b_start >= 72 {
+                return;
+            }
+            let b_end = (word_shift + b_hi + usize::from(bit_shift != 0)).min(71);
+            let mut borrow = false;
+            for w in b_start..=*a_hi {
+                if w > b_end && !borrow {
+                    break;
+                }
+                let bw = if w <= b_end {
+                    shifted_word(b, w, word_shift, bit_shift)
+                } else {
+                    0
+                };
+                if bw == 0 && !borrow {
+                    continue;
+                }
+                let (d1, b1) = a[w].overflowing_sub(bw);
+                let (d2, b2) = d1.overflowing_sub(borrow as u64);
+                a[w] = d2;
+                borrow = b1 || b2;
+            }
+            if b_start < *a_lo {
+                *a_lo = b_start;
+            }
+            while *a_hi > *a_lo && a[*a_hi] == 0 {
+                *a_hi -= 1;
+            }
+        }
+
+        #[inline]
+        fn shl1_in_place(a: &mut [u64; 72], lo: usize, hi: &mut usize) {
+            if lo > *hi {
+                return;
+            }
+            let mut carry = 0u64;
+            for v in &mut a[lo..=*hi] {
+                let x = *v;
+                *v = (x << 1) | carry;
+                carry = x >> 63;
+            }
+            if carry != 0 && *hi + 1 < 72 {
+                *hi += 1;
+                a[*hi] = carry;
+            }
+        }
+
+        let mut any_pos = false;
+        let mut has_pos_inf = false;
+        let mut any_gt_cutoff = false;
+        for &m in &self.mass {
+            if m.is_infinite() && m > 0.0 {
+                has_pos_inf = true;
+            } else if m.is_finite() && m > 0.0 {
+                any_pos = true;
+                if m > 1e-18 {
+                    any_gt_cutoff = true;
+                }
+            }
+        }
+        if !any_pos {
             return [0.0; 3];
         }
-        std::array::from_fn(|d| {
-            self.mass
-                .iter()
-                .zip(&self.pos)
-                .map(|(m, p)| m * p[d])
-                .sum::<f64>()
-                / total
-        })
+
+        let mut den = [0u64; 36];
+        let mut pos_num = [0u64; 72];
+        let mut neg_num = [0u64; 72];
+
+        if !has_pos_inf && !any_gt_cutoff {
+            let (mut d_lo, mut d_hi) = (36usize, 0usize);
+            for &m in &self.mass {
+                if m.is_finite() && m > 0.0 {
+                    let (_, mm, me) = f64_to_mant_exp(m);
+                    add_u128_at(&mut den, u128::from(mm), (me + 1074) as usize, &mut d_lo, &mut d_hi);
+                }
+            }
+            let mut cutoff_den = [0u64; 36];
+            let (mut c_lo, mut c_hi) = (36usize, 0usize);
+            let (_, cm, ce) = f64_to_mant_exp(1e-18f64);
+            add_u128_at(
+                &mut cutoff_den,
+                u128::from(cm),
+                (ce + 1074) as usize,
+                &mut c_lo,
+                &mut c_hi,
+            );
+            let le_cutoff = cmp_words_range(&den, d_lo, d_hi, &cutoff_den, c_lo, c_hi)
+                != core::cmp::Ordering::Greater;
+            if d_lo <= d_hi {
+                den[d_lo..=d_hi].fill(0);
+            }
+            if le_cutoff {
+                return [0.0; 3];
+            }
+        }
+
+        let mut out = [0.0f64; 3];
+        for d in 0..3 {
+            let (mut den_lo, mut den_hi) = (36usize, 0usize);
+            let (mut pos_lo, mut pos_hi) = (72usize, 0usize);
+            let (mut neg_lo, mut neg_hi) = (72usize, 0usize);
+            let val = 'axis: {
+                let mut any_axis = false;
+                let mut all_neg_zero = true;
+                for (m, p) in self.mass.iter().zip(&self.pos) {
+                    if m.is_finite() && *m > 0.0 && p[d].is_finite() {
+                        any_axis = true;
+                        let (_, mm, me) = f64_to_mant_exp(*m);
+                        add_u128_at(
+                            &mut den,
+                            u128::from(mm),
+                            (me + 1074) as usize,
+                            &mut den_lo,
+                            &mut den_hi,
+                        );
+                        if p[d] != 0.0 {
+                            all_neg_zero = false;
+                            let (p_neg, pm, pe) = f64_to_mant_exp(p[d]);
+                            let prod = u128::from(mm) * u128::from(pm);
+                            let bit_pos = (me + pe + 2148) as usize;
+                            if p_neg {
+                                add_u128_at(
+                                    &mut neg_num,
+                                    prod,
+                                    bit_pos,
+                                    &mut neg_lo,
+                                    &mut neg_hi,
+                                );
+                            } else {
+                                add_u128_at(
+                                    &mut pos_num,
+                                    prod,
+                                    bit_pos,
+                                    &mut pos_lo,
+                                    &mut pos_hi,
+                                );
+                            }
+                        } else if p[d].to_bits() != (-0.0f64).to_bits() {
+                            all_neg_zero = false;
+                        }
+                    }
+                }
+                let Some(hb_b) = highest_bit_range(&den, den_lo, den_hi) else {
+                    break 'axis 0.0;
+                };
+                let (res_neg, mut rem_lo, mut rem_hi) =
+                    match cmp_words_range(&pos_num, pos_lo, pos_hi, &neg_num, neg_lo, neg_hi) {
+                        core::cmp::Ordering::Equal => {
+                            break 'axis if all_neg_zero && any_axis { -0.0 } else { 0.0 };
+                        }
+                        core::cmp::Ordering::Greater => {
+                            let (rlo, rhi) = sub_words_in_place(
+                                &mut pos_num,
+                                pos_lo,
+                                pos_hi,
+                                &neg_num,
+                                neg_lo,
+                                neg_hi,
+                            );
+                            if rlo < pos_lo {
+                                pos_lo = rlo;
+                            }
+                            if rhi > pos_hi {
+                                pos_hi = rhi;
+                            }
+                            (false, rlo, rhi)
+                        }
+                        core::cmp::Ordering::Less => {
+                            let (rlo, rhi) = sub_words_in_place(
+                                &mut neg_num,
+                                neg_lo,
+                                neg_hi,
+                                &pos_num,
+                                pos_lo,
+                                pos_hi,
+                            );
+                            if rlo < neg_lo {
+                                neg_lo = rlo;
+                            }
+                            if rhi > neg_hi {
+                                neg_hi = rhi;
+                            }
+                            (true, rlo, rhi)
+                        }
+                    };
+                let rem: &mut [u64; 72] = if res_neg { &mut neg_num } else { &mut pos_num };
+                let Some(hb_a) = highest_bit_range(rem, rem_lo, rem_hi) else {
+                    break 'axis if res_neg { -0.0 } else { 0.0 };
+                };
+                if hb_a + 1 < hb_b {
+                    break 'axis if res_neg { -0.0 } else { 0.0 };
+                }
+                if hb_a + 1 == hb_b {
+                    shl1_in_place(rem, rem_lo, &mut rem_hi);
+                    if res_neg {
+                        neg_hi = neg_hi.max(rem_hi);
+                    } else {
+                        pos_hi = pos_hi.max(rem_hi);
+                    }
+                    if cmp_shifted_72_range(rem, rem_lo, rem_hi, &den, den_lo, den_hi, 0)
+                        == core::cmp::Ordering::Greater
+                    {
+                        break 'axis if res_neg {
+                            -f64::from_bits(1)
+                        } else {
+                            f64::from_bits(1)
+                        };
+                    }
+                    break 'axis if res_neg { -0.0 } else { 0.0 };
+                }
+                let mut e = (hb_a - hb_b) as i32;
+                if cmp_shifted_72_range(rem, rem_lo, rem_hi, &den, den_lo, den_hi, e as usize)
+                    == core::cmp::Ordering::Less
+                {
+                    e -= 1;
+                }
+                if e - 1074 > 1023 {
+                    break 'axis if res_neg { -f64::MAX } else { f64::MAX };
+                }
+                let (shift, num_bits): (usize, u32) = if e >= 52 {
+                    ((e - 52) as usize, 53)
+                } else if e >= 0 {
+                    (0, (e + 1) as u32)
+                } else {
+                    (0, 0)
+                };
+                let mut q = 0u64;
+                for k in (0..num_bits).rev() {
+                    let s = shift + k as usize;
+                    if cmp_shifted_72_range(rem, rem_lo, rem_hi, &den, den_lo, den_hi, s)
+                        != core::cmp::Ordering::Less
+                    {
+                        sub_shifted_72_range(
+                            rem,
+                            &mut rem_lo,
+                            &mut rem_hi,
+                            &den,
+                            den_lo,
+                            den_hi,
+                            s,
+                        );
+                        q |= 1u64 << k;
+                    }
+                }
+                shl1_in_place(rem, rem_lo, &mut rem_hi);
+                if res_neg {
+                    neg_lo = neg_lo.min(rem_lo);
+                    neg_hi = neg_hi.max(rem_hi);
+                } else {
+                    pos_lo = pos_lo.min(rem_lo);
+                    pos_hi = pos_hi.max(rem_hi);
+                }
+                let ord = cmp_shifted_72_range(rem, rem_lo, rem_hi, &den, den_lo, den_hi, shift);
+                if ord == core::cmp::Ordering::Greater
+                    || (ord == core::cmp::Ordering::Equal && (q & 1) == 1)
+                {
+                    q += 1;
+                    if e >= 52 && q == (1u64 << 53) {
+                        q >>= 1;
+                        e += 1;
+                    } else if e < 52 && q == (1u64 << 52) {
+                        e = 52;
+                    }
+                }
+                if e - 1074 > 1023 {
+                    break 'axis if res_neg { -f64::MAX } else { f64::MAX };
+                }
+                if q == 0 {
+                    break 'axis if res_neg { -0.0 } else { 0.0 };
+                }
+                let bits = if e >= 52 {
+                    let raw_exp = (e - 51) as u64;
+                    ((res_neg as u64) << 63) | (raw_exp << 52) | (q & 0x000f_ffff_ffff_ffff)
+                } else {
+                    ((res_neg as u64) << 63) | q
+                };
+                f64::from_bits(bits)
+            };
+            if den_lo <= den_hi {
+                den[den_lo..=den_hi].fill(0);
+            }
+            if pos_lo <= pos_hi {
+                pos_num[pos_lo..=pos_hi].fill(0);
+            }
+            if neg_lo <= neg_hi {
+                neg_num[neg_lo..=neg_hi].fill(0);
+            }
+            out[d] = val;
+        }
+        out
     }
 
     pub fn com_velocity(&self) -> [f64; 3] {
@@ -2660,7 +4041,15 @@ impl Mechanics {
     pub fn translate(&mut self, d: [f64; 3]) {
         for p in &mut self.pos {
             for k in 0..3 {
-                p[k] += d[k];
+                if !d[k].is_finite() {
+                    continue;
+                }
+                let next = p[k] + d[k];
+                p[k] = if next.is_finite() || !p[k].is_finite() {
+                    next
+                } else {
+                    next.clamp(-MAX_RECOVER_COORD, MAX_RECOVER_COORD)
+                };
             }
         }
     }
@@ -2693,13 +4082,28 @@ impl Mechanics {
         }
     }
 
+    #[inline]
+    fn populate_legged_cache(cache: &mut MechanicsCache, g: &Graph, n: usize, pitched: bool) {
+        if cache.legged.is_none() {
+            let lc = Self::build_legged_cache(g, n, cache.rest_fwd, pitched);
+            cache.legged_quad_key = lc.quad_key;
+            cache.legged_quad_sig = lc.quad_sig;
+            cache.legged_state = if !lc.active_gait {
+                1
+            } else if lc.quad_key != u32::MAX && lc.non_anc.len() <= MAX_NON_ANC {
+                3
+            } else {
+                2
+            };
+            cache.legged = Some(Box::new(lc));
+        }
+    }
+
     fn ensure_legged_cache(&mut self, g: &Graph, n: usize) {
         let pitched = self.swim_pitched;
         self.ensure_cache(g, n);
         if let Some(cache) = self.cache.as_deref_mut() {
-            if cache.legged.is_none() {
-                cache.legged = Some(Box::new(Self::build_legged_cache(g, n, cache.rest_fwd, pitched)));
-            }
+            Self::populate_legged_cache(cache, g, n, pitched);
         }
     }
 
@@ -2772,30 +4176,10 @@ impl Mechanics {
             usize::from(lc.b_anc),
             usize::from(lc.c_anc),
         );
-        if ia >= n || ib >= n || ic >= n || lc.rest_pos.len() <= ia.max(ib).max(ic) {
+        if ia >= n || ib >= n || ic >= n {
             return None;
         }
-        let ra = lc.rest_pos[ia];
-        let rb = lc.rest_pos[ib];
-        let rc = lc.rest_pos[ic];
-        let rab = sub3(rb, ra);
-        let rac = sub3(rc, ra);
-        let rab2 = dot3(rab, rab);
-        if rab2 <= 1e-20 {
-            return None;
-        }
-        let ru = scale3(rab, 1.0 / libm::sqrt(rab2));
-        let rn_raw = cross3(ru, rac);
-        let rn2 = dot3(rn_raw, rn_raw);
-        if rn2 <= 1e-20 {
-            return None;
-        }
-        let rn = scale3(rn_raw, 1.0 / libm::sqrt(rn2));
-        let rw = cross3(rn, ru);
-
-        let cu = dot3(lc.e_fwd, ru);
-        let cw = dot3(lc.e_fwd, rw);
-        let cn = dot3(lc.e_fwd, rn);
+        let [cu, cw, cn] = lc.heading_rest_c?;
 
         let pa = pos[ia];
         let pb = pos[ib];
@@ -2876,6 +4260,7 @@ impl Mechanics {
         c.has_3d_rest = false;
         c.has_hub_edges = false;
         c.has_jacobi_hinges = false;
+        c.has_jacobi_struts = false;
         c.has_lateral_feet = false;
         c.rest_fwd = rest_fwd;
         c.rest_fwd_cs = [libm::cos(rest_fwd), libm::sin(rest_fwd)];
@@ -2889,7 +4274,29 @@ impl Mechanics {
         c.fluid_key = (u64::MAX, u64::MAX);
         c.max_r0 = 0.0;
         c.topo_sig = 0;
+        c.topo_sig_128 = [0; 2];
         c.pair_key_base = u32::MAX;
+        c.legged_quad_key = u32::MAX;
+        c.legged_quad_sig = 0;
+        c.legged_state = 0;
+        c.n_gs_e = 0;
+        c.n_jac_e = 0;
+        c.n_gs_h = 0;
+        c.n_jac_h = 0;
+        c.n_gs_s = 0;
+        c.n_jac_s = 0;
+        c.r0_inline = [0.0; INLINE_NODES];
+        c.parent_inline = [255; INLINE_NODES];
+        c.gs_e_inline = [0; INLINE_NODES];
+        c.gs_e_rev_inline = [0; INLINE_NODES];
+        c.jac_e_inline = [0; INLINE_NODES];
+        c.gs_h_inline = [0; MAX_PAIR_HINGES];
+        c.gs_h_rev_inline = [0; MAX_PAIR_HINGES];
+        c.jac_h_inline = [0; MAX_PAIR_HINGES];
+        c.gs_s_inline = [0; INLINE_STRUTS];
+        c.gs_s_rev_inline = [0; INLINE_STRUTS];
+        c.jac_s_inline = [0; INLINE_STRUTS];
+        c.strut_uv_inline = [[0; 2]; INLINE_STRUTS];
         c.legged = None;
         c.hot_nodes_overflow.clear();
         c.cold_nodes_overflow.clear();
@@ -2966,7 +4373,7 @@ impl Mechanics {
                     let deg_i = usize::from(child_count[i]) + 1;
                     let max_d = deg_p.max(deg_i);
                     if cc >= 2 || child_count[i] >= 2 {
-                        hot_nodes[i].edge_jacobi_w = (0.85 / (max_d.max(2) as f64)).clamp(0.10, 0.50);
+                        hot_nodes[i].edge_jacobi_w = (0.85 / (max_d.max(2) as f64)).min(0.50);
                         has_hub_edges = true;
                     }
                 }
@@ -3256,8 +4663,8 @@ impl Mechanics {
                 }
             }
             c.refresh_hinge_lat_arms();
-            // Assign degree-aware Jacobi weights for multi-hinge branching hubs (leaves unbranched
-            // chains at `jacobi_w = 1.0` for exact Gauss-Seidel while stabilizing degree-3/4 forks).
+            // Assign floor-free degree-aware Jacobi weights (`<= 0.85 / max_incidence`) for
+            // multi-hinge branching hubs and cyclic root rings (leaves unbranched chains at `jacobi_w = 1.0`).
             let mut hub_hinge_deg = [0u8; MAX_NODES];
             let mut node_touch = [0u8; MAX_NODES];
             let mut has_root_ring = false;
@@ -3286,7 +4693,7 @@ impl Mechanics {
                         .max(node_touch[usize::from(rh.b)])
                         .max(node_touch[usize::from(rh.c)])
                         .max(2);
-                    rh.jacobi_w = (0.85 / f64::from(max_t)).clamp(0.10, 0.50);
+                    rh.jacobi_w = (0.85 / f64::from(max_t)).min(0.50);
                     has_jacobi_hinges = true;
                 } else {
                     rh.jacobi_w = 1.0;
@@ -3325,9 +4732,30 @@ impl Mechanics {
                     u,
                     v,
                     rest_l,
+                    jacobi_w: 1.0,
                     coupled_hinge,
                 });
             }
+        }
+        if c.n_struts > 0 {
+            let mut strut_touch = [0u8; MAX_NODES];
+            for cs in c.struts_slice() {
+                strut_touch[usize::from(cs.u)] = strut_touch[usize::from(cs.u)].saturating_add(1);
+                strut_touch[usize::from(cs.v)] = strut_touch[usize::from(cs.v)].saturating_add(1);
+            }
+            let mut has_jacobi_struts = false;
+            for cs in c.struts_slice_mut() {
+                let tu = strut_touch[usize::from(cs.u)];
+                let tv = strut_touch[usize::from(cs.v)];
+                if tu >= 2 || tv >= 2 {
+                    let max_st = tu.max(tv).max(2);
+                    cs.jacobi_w = (0.85 / f64::from(max_st)).min(0.50);
+                    has_jacobi_struts = true;
+                } else {
+                    cs.jacobi_w = 1.0;
+                }
+            }
+            c.has_jacobi_struts = has_jacobi_struts;
         }
 
         for &[ia, ib, ic] in &g.webs {
@@ -3353,6 +4781,7 @@ impl Mechanics {
         c.pair_key_base = if (2..=INLINE_NODES).contains(&n)
             && c.n_hinges <= MAX_PAIR_HINGES
             && c.n_struts <= INLINE_STRUTS
+            && c.n_webs <= INLINE_WEBS
         {
             let hh = c.hot_hinges_slice();
             let mut unsigned_mask = 0u32;
@@ -3370,43 +4799,121 @@ impl Mechanics {
                 | (u32::from(c.has_jacobi_hinges) << 10)
                 | (u32::from(c.has_3d_rest) << 11)
                 | (unsigned_mask << 12)
+                | (u32::from(c.has_jacobi_struts) << 28)
         } else {
             u32::MAX
         };
-        c.topo_sig = if c.pair_key_base != u32::MAX {
-            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-            let mut mix = |v: u8| {
-                h ^= u64::from(v);
-                h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            };
-            for b in c.pair_key_base.to_le_bytes() {
-                mix(b);
-            }
+        c.topo_sig_128 = if c.pair_key_base != u32::MAX {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&c.pair_key_base.to_le_bytes());
+            hasher.update(&[c.n as u8, c.n_hinges as u8, c.n_webs as u8, c.n_struts as u8]);
             for hn in c.hot_nodes_slice().iter().skip(1) {
-                mix(hn.parent);
-                mix(u8::from(hn.edge_jacobi_w < 0.999));
+                hasher.update(&[hn.parent, u8::from(hn.edge_jacobi_w < 0.999)]);
             }
             for hg in c.hot_hinges_slice() {
-                mix(hg.a);
-                mix(hg.b);
-                mix(hg.c);
-                mix(u8::from(hg.unsigned_3d));
-                mix(u8::from(hg.is_root_ring));
-                mix(u8::from(hg.jacobi_w < 0.999));
+                hasher.update(&[
+                    hg.a,
+                    hg.b,
+                    hg.c,
+                    u8::from(hg.unsigned_3d),
+                    u8::from(hg.is_root_ring),
+                    u8::from(hg.jacobi_w < 0.999),
+                ]);
             }
             for &[wa, wb, wc] in c.webs_slice() {
-                mix(wa);
-                mix(wb);
-                mix(wc);
+                hasher.update(&[wa, wb, wc]);
             }
             for cs in c.struts_slice() {
-                mix(cs.u);
-                mix(cs.v);
+                hasher.update(&[cs.u, cs.v, u8::from(cs.jacobi_w < 0.999)]);
             }
-            h
+            let hash = hasher.finalize();
+            let bytes = hash.as_bytes();
+            [
+                u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
+                u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+            ]
         } else {
-            0
+            [0; 2]
         };
+        c.topo_sig = c.topo_sig_128[0];
+        if n <= INLINE_NODES {
+            for i in 0..n {
+                c.r0_inline[i] = c.cold_nodes_inline[i].r0;
+                c.parent_inline[i] = c.hot_nodes_inline[i].parent;
+            }
+            let mut n_gs_e = 0usize;
+            let mut n_jac_e = 0usize;
+            for i in 1..n {
+                let p = c.hot_nodes_inline[i].parent;
+                if p == 255 {
+                    continue;
+                }
+                if c.hot_nodes_inline[i].edge_jacobi_w < 0.999 {
+                    c.jac_e_inline[n_jac_e] = i as u8;
+                    n_jac_e += 1;
+                } else {
+                    c.gs_e_inline[n_gs_e] = i as u8;
+                    n_gs_e += 1;
+                }
+            }
+            for k in 0..n_gs_e {
+                c.gs_e_rev_inline[k] = c.gs_e_inline[n_gs_e - 1 - k];
+            }
+            c.n_gs_e = n_gs_e as u8;
+            c.n_jac_e = n_jac_e as u8;
+
+            let n_h = c.n_hinges.min(MAX_PAIR_HINGES);
+            let mut n_gs_h = 0usize;
+            let mut n_jac_h = 0usize;
+            {
+                let hh = if c.n_hinges <= INLINE_HINGES {
+                    &c.hot_hinges_inline[..n_h]
+                } else {
+                    &c.hot_hinges_overflow[..n_h]
+                };
+                for h_i in 0..n_h {
+                    if hh[h_i].jacobi_w < 0.999 {
+                        c.jac_h_inline[n_jac_h] = h_i as u8;
+                        n_jac_h += 1;
+                    } else {
+                        c.gs_h_inline[n_gs_h] = h_i as u8;
+                        n_gs_h += 1;
+                    }
+                }
+            }
+            for k in 0..n_gs_h {
+                c.gs_h_rev_inline[k] = c.gs_h_inline[n_gs_h - 1 - k];
+            }
+            c.n_gs_h = n_gs_h as u8;
+            c.n_jac_h = n_jac_h as u8;
+
+            let n_s = c.n_struts.min(INLINE_STRUTS);
+            let mut n_gs_s = 0usize;
+            let mut n_jac_s = 0usize;
+            {
+                let struts = if c.n_struts <= INLINE_STRUTS {
+                    &c.struts_inline[..n_s]
+                } else {
+                    &c.struts_overflow[..n_s]
+                };
+                for s_idx in 0..n_s {
+                    let st = struts[s_idx];
+                    c.strut_uv_inline[s_idx] = [st.u, st.v];
+                    if st.jacobi_w < 0.999 {
+                        c.jac_s_inline[n_jac_s] = s_idx as u8;
+                        n_jac_s += 1;
+                    } else {
+                        c.gs_s_inline[n_gs_s] = s_idx as u8;
+                        n_gs_s += 1;
+                    }
+                }
+            }
+            for k in 0..n_gs_s {
+                c.gs_s_rev_inline[k] = c.gs_s_inline[n_gs_s - 1 - k];
+            }
+            c.n_gs_s = n_gs_s as u8;
+            c.n_jac_s = n_jac_s as u8;
+        }
     }
 
     /// 1-pass O(n) Procrustes `(cos(yaw), sin(yaw))` from cached `m_rest_xyz[0..2]` (zero `Graph` reads,
@@ -3484,7 +4991,11 @@ impl Mechanics {
             return false;
         }
         self.ensure_cache(g, n);
-        if !self.cache.as_deref().is_some_and(|c| c.has_lateral_feet) {
+        if !self
+            .cache
+            .as_deref()
+            .is_some_and(|c| c.has_lateral_feet && c.n_webs == 0)
+        {
             return false;
         }
         self.ensure_legged_cache(g, n);
@@ -3492,6 +5003,69 @@ impl Mechanics {
             .as_deref()
             .and_then(|c| c.legged.as_deref())
             .is_some_and(|lc| lc.active_gait)
+    }
+
+    /// Returns a lossless `(quad_key, quad_sig)` grouping key for 4-wide no-FMA AVX2 legged
+    /// walker batching when `5 <= n <= INLINE_NODES` and `active_gait == true`.
+    #[inline]
+    pub fn legged_quad_key(&mut self, g: &Graph, n: usize) -> Option<(u32, u64)> {
+        if !(5..=INLINE_NODES).contains(&n)
+            || self.pos.len() < n
+            || self.velocity.len() < n
+            || self.lengths.len() < n
+            || self.radii.len() < n
+            || self.mass.len() < n
+        {
+            return None;
+        }
+        self.ensure_legged_cache(g, n);
+        let c = self.cache.as_deref()?;
+        let lc = c.legged.as_deref()?;
+        if c.n_webs > 0
+            || !lc.active_gait
+            || lc.quad_key == u32::MAX
+            || lc.non_anc.len() > MAX_NON_ANC
+        {
+            return None;
+        }
+        Some((lc.quad_key, lc.quad_sig))
+    }
+
+    /// Single-pass cache query for terrestrial legged dispatch:
+    /// - `None`: legged walker inactive (falls through to general pelagic/air XPBD)
+    /// - `Some(None)`: active legged walker, scalar fallback
+    /// - `Some(Some((quad_key, quad_sig)))`: active legged walker eligible for 4-wide AVX2 batching
+    #[inline]
+    pub fn legged_dispatch_info(&mut self, g: &Graph, n: usize) -> Option<Option<(u32, u64)>> {
+        let n = n.min(g.nodes.len()).min(MAX_NODES);
+        if n < 5 {
+            return None;
+        }
+        self.ensure_cache(g, n);
+        let state = {
+            let c = self.cache.as_deref()?;
+            if !(c.has_lateral_feet && c.n_webs == 0) {
+                return None;
+            }
+            c.legged_state
+        };
+        if state == 0 {
+            self.ensure_legged_cache(g, n);
+        }
+        let c = self.cache.as_deref()?;
+        match c.legged_state {
+            0 | 1 => None,
+            3 if (5..=INLINE_NODES).contains(&n)
+                && self.pos.len() >= n
+                && self.velocity.len() >= n
+                && self.lengths.len() >= n
+                && self.radii.len() >= n
+                && self.mass.len() >= n =>
+            {
+                Some(Some((c.legged_quad_key, c.legged_quad_sig)))
+            }
+            _ => Some(None),
+        }
     }
 
     #[cold]
@@ -3738,19 +5312,202 @@ impl Mechanics {
         }
     }
 
+    #[inline]
+    fn node_rest_sphere_vol_m3(&self, i: usize) -> f64 {
+        if let Some(&rv) = self.rest_volumes.get(i) {
+            if rv.is_finite() && rv > 0.0 {
+                let len = self.lengths.get(i).copied().unwrap_or(0.0);
+                if len.is_finite() && len > 0.0 && rv < std::f64::consts::PI * len * len * len {
+                    let r0_sq = rv / (std::f64::consts::PI * len);
+                    let r0 = libm::sqrt(r0_sq);
+                    return (4.0 / 3.0) * std::f64::consts::PI * r0_sq * r0;
+                }
+                return (4.0 / 3.0) * rv;
+            }
+        }
+        let r = self.radii[i];
+        (4.0 / 3.0) * std::f64::consts::PI * r * r * r
+    }
+
     /// Compute exact total submerged volume & buoyancy across all nodes.
     pub fn total_buoyancy_n(&self, water_rho: f64, air_rho: f64, sea_level_m: f64, g: f64) -> f64 {
         let mut total = 0.0;
-        let cached_nodes = self.cache.as_deref().map(|c| c.cold_nodes_slice());
-        for i in 0..self.pos.len() {
+        let n = self.pos.len().min(self.radii.len());
+        for i in 0..n {
             let r = self.radii[i];
-            let vol = cached_nodes
-                .and_then(|ns| ns.get(i))
-                .map_or((4.0 / 3.0) * std::f64::consts::PI * r * r * r, |cn| cn.vol_m3);
+            let vol = self.node_rest_sphere_vol_m3(i);
             let f_sub = sphere_submerged_fraction(self.pos[i][2], r, sea_level_m);
             total += buoyancy(water_rho, vol, f_sub, g) + buoyancy(air_rho, vol, 1.0 - f_sub, g);
         }
         total
+    }
+
+    /// Maximum angular target excursion `|hh.target - rest|` across cached hinges (read-only diagnostic).
+    pub fn max_hinge_target_delta(&self) -> f64 {
+        let Some(c) = self.cache.as_deref() else {
+            return 0.0;
+        };
+        if c.n_hinges == 0 {
+            return 0.0;
+        }
+        let mut max_delta = 0.0f64;
+        for (hh, hm) in c.hot_hinges_slice().iter().zip(c.hinge_meta_slice().iter()) {
+            let rest = if hh.unsigned_3d { hm.p0 } else { hm.phi_rest };
+            let delta = (hh.target - rest).abs();
+            if delta > max_delta {
+                max_delta = delta;
+            }
+        }
+        max_delta
+    }
+
+    /// Maximum realized hinge angle residual `|actual - rest|` across cached hinges (read-only diagnostic).
+    pub fn max_hinge_angle_residual(&self) -> f64 {
+        let Some(c) = self.cache.as_deref() else {
+            return 0.0;
+        };
+        if c.n_hinges == 0 || self.pos.len() < c.n {
+            return 0.0;
+        }
+        let rot = c.last_rot;
+        let mut max_err = 0.0f64;
+        for (hh, hm) in c.hot_hinges_slice().iter().zip(c.hinge_meta_slice().iter()) {
+            let (a, b, cc) = (usize::from(hh.a), usize::from(hh.b), usize::from(hh.c));
+            if a >= self.pos.len() || b >= self.pos.len() || cc >= self.pos.len() {
+                continue;
+            }
+            let (rest, n_use, rot_opt) = if hh.unsigned_3d {
+                (hm.p0, hm.n_ref, Some(&rot))
+            } else {
+                let n_world = mat3_mul_vec(&rot, hm.n_ref);
+                (hm.phi_rest, n_world, None)
+            };
+            if let Some((err, _)) = hinge_gradients_mode_rot(
+                self.pos[a],
+                self.pos[b],
+                self.pos[cc],
+                n_use,
+                rot_opt,
+                rest,
+                hh.unsigned_3d,
+            ) {
+                let abs_e = err.abs();
+                if abs_e > max_err {
+                    max_err = abs_e;
+                }
+            }
+        }
+        max_err
+    }
+
+    /// Maximum matched per-hinge angle difference between two topologies with matching hinges (read-only diagnostic).
+    pub fn max_matched_hinge_angle_diff(&self, other: &Mechanics) -> f64 {
+        let (Some(c_a), Some(c_b)) = (self.cache.as_deref(), other.cache.as_deref()) else {
+            return 0.0;
+        };
+        if c_a.n_hinges == 0
+            || c_b.n_hinges == 0
+            || self.pos.len() < c_a.n
+            || other.pos.len() < c_b.n
+        {
+            return 0.0;
+        }
+        let rot_a = self.cached_rot.unwrap_or(c_a.last_rot);
+        let rot_b = other.cached_rot.unwrap_or(c_b.last_rot);
+        let mut max_diff = 0.0f64;
+        for ((hh_a, hm_a), (hh_b, hm_b)) in c_a
+            .hot_hinges_slice()
+            .iter()
+            .zip(c_a.hinge_meta_slice().iter())
+            .zip(c_b.hot_hinges_slice().iter().zip(c_b.hinge_meta_slice().iter()))
+        {
+            if hh_a.a != hh_b.a
+                || hh_a.b != hh_b.b
+                || hh_a.c != hh_b.c
+                || hh_a.unsigned_3d != hh_b.unsigned_3d
+            {
+                continue;
+            }
+            let (a, b, cc) = (usize::from(hh_a.a), usize::from(hh_a.b), usize::from(hh_a.c));
+            if a >= self.pos.len()
+                || b >= self.pos.len()
+                || cc >= self.pos.len()
+                || a >= other.pos.len()
+                || b >= other.pos.len()
+                || cc >= other.pos.len()
+            {
+                continue;
+            }
+            let (rest_a, n_a, rot_opt_a) = if hh_a.unsigned_3d {
+                (hm_a.p0, hm_a.n_ref, Some(&rot_a))
+            } else {
+                (hm_a.phi_rest, mat3_mul_vec(&rot_a, hm_a.n_ref), None)
+            };
+            let (rest_b, n_b, rot_opt_b) = if hh_b.unsigned_3d {
+                (hm_b.p0, hm_b.n_ref, Some(&rot_b))
+            } else {
+                (hm_b.phi_rest, mat3_mul_vec(&rot_b, hm_b.n_ref), None)
+            };
+            let (Some((err_a, _)), Some((err_b, _))) = (
+                hinge_gradients_mode_rot(
+                    self.pos[a],
+                    self.pos[b],
+                    self.pos[cc],
+                    n_a,
+                    rot_opt_a,
+                    rest_a,
+                    hh_a.unsigned_3d,
+                ),
+                hinge_gradients_mode_rot(
+                    other.pos[a],
+                    other.pos[b],
+                    other.pos[cc],
+                    n_b,
+                    rot_opt_b,
+                    rest_b,
+                    hh_b.unsigned_3d,
+                ),
+            ) else {
+                continue;
+            };
+            let mut diff = err_a - err_b;
+            if !hh_a.unsigned_3d {
+                if diff > std::f64::consts::PI {
+                    diff -= std::f64::consts::TAU;
+                } else if diff < -std::f64::consts::PI {
+                    diff += std::f64::consts::TAU;
+                }
+            }
+            let abs_d = diff.abs();
+            if abs_d > max_diff {
+                max_diff = abs_d;
+            }
+        }
+        max_diff
+    }
+
+    /// Total translational kinetic energy `0.5 * sum_i m_i |v_i|^2` in Joules (read-only diagnostic).
+    pub fn kinetic_energy_j(&self) -> f64 {
+        let Some(c) = self.cache.as_deref() else {
+            return 0.0;
+        };
+        let hot = c.hot_nodes_slice();
+        let n = c.n.min(self.velocity.len()).min(hot.len());
+        let mut ke = 0.0f64;
+        for i in 0..n {
+            let v = self.velocity[i];
+            let v2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+            ke += 0.5 * hot[i].mi * v2;
+        }
+        ke
+    }
+
+    /// Cached structural mass (kg) of node `idx`, or `0.0` if uncached/out of bounds (read-only diagnostic).
+    pub fn node_mass_kg(&self, idx: usize) -> f64 {
+        self.cache
+            .as_deref()
+            .and_then(|c| c.hot_nodes_slice().get(idx))
+            .map_or(0.0, |hn| hn.mi)
     }
 
     /// Legacy-compatible single-medium step wrapper for fast ecological stepping.
@@ -3849,33 +5606,57 @@ impl Mechanics {
             let cache = self.cache.as_deref().unwrap();
             let hot = cache.hot_nodes_slice();
             let (mut bx, mut by, mut bz) = (0.0, 0.0, 0.0);
-            let mut sub_ok = env.ground_mu == 0.0;
-            let mut air_ok = env.ground_mu == 0.0 && env.gravity_ms2 == 0.0;
-            if sub_ok || env.ground_mu == 0.0 {
-                let cold = cache.cold_nodes_slice();
-                for i in 0..n {
-                    let hn = &hot[i];
-                    let p = self.pos[i];
-                    bx += hn.mi * p[0];
-                    by += hn.mi * p[1];
-                    bz += hn.mi * p[2];
-                    let r_i = if hn.is_hydro { self.radii[i] } else { cold[i].r0 };
-                    if !(p[2] + r_i <= env.sea_level_m + 1e-9
-                        && env.ground_z_m + 2.0 * r_i < env.sea_level_m)
+            let has_gravity = env.gravity_ms2.is_finite() && env.gravity_ms2 > 0.0;
+            let gz_fin = env.ground_z_m.is_finite();
+            let mut any_floor_pen = false;
+            let mut sub_ok = cache.n_webs == 0 && env.ground_mu == 0.0;
+            let mut land_air_ok = cache.n_webs == 0
+                && gz_fin
+                && env.ground_z_m >= env.sea_level_m
+                && env.ground_mu.is_finite()
+                && env.ground_mu >= 0.0
+                && has_gravity;
+            let cold = cache.cold_nodes_slice();
+            for i in 0..n {
+                let hn = &hot[i];
+                let p = self.pos[i];
+                bx += hn.mi * p[0];
+                by += hn.mi * p[1];
+                bz += hn.mi * p[2];
+                let r_i = if hn.is_hydro { self.radii[i] } else { cold[i].r0 };
+                if gz_fin && p[2] < env.ground_z_m + r_i {
+                    any_floor_pen = true;
+                }
+                if sub_ok {
+                    let z_ceil = if env.sea_level_m.is_finite() {
+                        env.sea_level_m - r_i
+                    } else {
+                        env.sea_level_m
+                    };
+                    let z_floor = env.ground_z_m + r_i;
+                    if !(node_fully_submerged(p[2], r_i, env.sea_level_m)
+                        && env.ground_z_m + 2.0 * r_i < env.sea_level_m
+                        && (!gz_fin || z_floor <= z_ceil))
                     {
                         sub_ok = false;
                     }
-                    if !(p[2] - r_i >= env.sea_level_m - 1e-9 && p[2] - r_i > env.ground_z_m + 1.0) {
-                        air_ok = false;
-                    }
                 }
-            } else {
-                for i in 0..n {
-                    let hn = &hot[i];
-                    let p = self.pos[i];
-                    bx += hn.mi * p[0];
-                    by += hn.mi * p[1];
-                    bz += hn.mi * p[2];
+                if land_air_ok && !(p[2] - r_i >= env.sea_level_m - 1e-9) {
+                    land_air_ok = false;
+                }
+            }
+            if any_floor_pen {
+                if sub_ok
+                    && !self.post_floor_lift_within_limit(
+                        n,
+                        env.ground_z_m,
+                        Some(env.sea_level_m),
+                    )
+                {
+                    sub_ok = false;
+                }
+                if land_air_ok && !self.post_floor_lift_within_limit(n, env.ground_z_m, None) {
+                    land_air_ok = false;
                 }
             }
             (
@@ -3887,7 +5668,7 @@ impl Mechanics {
                 cache.any_hydro,
                 cache.rest_fwd,
                 sub_ok,
-                air_ok,
+                land_air_ok,
             )
         };
         if let Some(scaled_cpg) = scaled_cpg_opt {
@@ -3896,53 +5677,65 @@ impl Mechanics {
             self.update_hinges(n, node_actuation, turn_bias);
         }
 
-        let all_single_medium = env.ground_mu == 0.0 && (all_submerged || all_aerial);
+        let has_gravity = env.gravity_ms2.is_finite() && env.gravity_ms2 > 0.0;
+        let all_single_medium = (env.ground_mu == 0.0 && all_submerged) || all_aerial;
         let webs_any_medium = has_webs && (env.water.rho > 0.0 || env.air.rho > 0.0);
+        let mut run_general = !all_single_medium;
         if all_single_medium {
             if let Some(scaled_cpg) = scaled_cpg_opt {
                 if !any_hydro {
-                    self.dispatch_pelagic(
+                    if !self.dispatch_pelagic_checked(
                         n,
                         has_webs,
-                        env.gravity_ms2 > 0.0,
+                        has_gravity,
                         !all_submerged,
                         &[],
                         env,
-                    );
+                        true,
+                    ) {
+                        run_general = true;
+                    }
                 } else {
                     let mut acts = [0.0f64; MAX_NODES];
                     let nodes = self.cache.as_deref().unwrap().hot_nodes_slice();
                     for i in 0..n {
                         acts[i] = scaled_cpg[usize::from(nodes[i].cpg_slot)];
                     }
-                    self.dispatch_pelagic(
+                    if !self.dispatch_pelagic_checked(
                         n,
                         has_webs,
-                        env.gravity_ms2 > 0.0,
+                        has_gravity,
                         !all_submerged,
                         &acts[..n],
                         env,
-                    );
+                        true,
+                    ) {
+                        run_general = true;
+                    }
                 }
+            } else if !self.dispatch_pelagic_checked(
+                n,
+                has_webs,
+                has_gravity,
+                !all_submerged,
+                node_actuation,
+                env,
+                true,
+            ) {
+                run_general = true;
+            }
+        }
+        if run_general {
+            if let Some(scaled_cpg) = scaled_cpg_opt {
+                let mut acts = [0.0f64; MAX_NODES];
+                let nodes = self.cache.as_deref().unwrap().hot_nodes_slice();
+                for i in 0..n {
+                    acts[i] = scaled_cpg[usize::from(nodes[i].cpg_slot)];
+                }
+                self.dispatch_general(n, webs_any_medium, &acts[..n], env);
             } else {
-                self.dispatch_pelagic(
-                    n,
-                    has_webs,
-                    env.gravity_ms2 > 0.0,
-                    !all_submerged,
-                    node_actuation,
-                    env,
-                );
+                self.dispatch_general(n, webs_any_medium, node_actuation, env);
             }
-        } else if let Some(scaled_cpg) = scaled_cpg_opt {
-            let mut acts = [0.0f64; MAX_NODES];
-            let nodes = self.cache.as_deref().unwrap().hot_nodes_slice();
-            for i in 0..n {
-                acts[i] = scaled_cpg[usize::from(nodes[i].cpg_slot)];
-            }
-            self.dispatch_general(n, webs_any_medium, &acts[..n], env);
-        } else {
-            self.dispatch_general(n, webs_any_medium, node_actuation, env);
         }
 
         // Fused single pass for post-step 3D COM + Procrustes `(cos(yaw), sin(yaw))` + 3D SO(3)
@@ -3968,7 +5761,7 @@ impl Mechanics {
         )
     }
 
-    /// Full 3D XPBD step (`N_SUB = 4` substeps x `1` alternating Gauss-Seidel iter, `h = DT / 4`).
+    /// Full 3D XPBD step (`N_SUB = 4` substeps × `1` symmetric fwd+rev Gauss-Seidel sweep, `h = DT / 4`).
     pub fn step_3d_driven(
         &mut self,
         g: &Graph,
@@ -3988,32 +5781,73 @@ impl Mechanics {
             let c = self.cache.as_deref().unwrap();
             let hot = c.hot_nodes_slice();
             let cold = c.cold_nodes_slice();
-            let mut sub_ok = true;
-            let mut air_ok = env.gravity_ms2 == 0.0;
+            let has_gravity = env.gravity_ms2.is_finite() && env.gravity_ms2 > 0.0;
+            let gz_fin = env.ground_z_m.is_finite();
+            let mut any_floor_pen = false;
+            let mut sub_ok = c.n_webs == 0 && env.ground_mu == 0.0;
+            let mut land_air_ok = c.n_webs == 0
+                && gz_fin
+                && env.ground_z_m >= env.sea_level_m
+                && env.ground_mu.is_finite()
+                && env.ground_mu >= 0.0
+                && has_gravity;
             for i in 0..n {
                 let r_i = if hot[i].is_hydro { self.radii[i] } else { cold[i].r0 };
                 let z = self.pos[i][2];
-                if !(z + r_i <= env.sea_level_m + 1e-9 && env.ground_z_m + 2.0 * r_i < env.sea_level_m)
+                if gz_fin && z < env.ground_z_m + r_i {
+                    any_floor_pen = true;
+                }
+                if sub_ok {
+                    let z_ceil = if env.sea_level_m.is_finite() {
+                        env.sea_level_m - r_i
+                    } else {
+                        env.sea_level_m
+                    };
+                    let z_floor = env.ground_z_m + r_i;
+                    if !(node_fully_submerged(z, r_i, env.sea_level_m)
+                        && env.ground_z_m + 2.0 * r_i < env.sea_level_m
+                        && (!gz_fin || z_floor <= z_ceil))
+                    {
+                        sub_ok = false;
+                    }
+                }
+                if land_air_ok && !(z - r_i >= env.sea_level_m - 1e-9) {
+                    land_air_ok = false;
+                }
+            }
+            if any_floor_pen {
+                if sub_ok
+                    && !self.post_floor_lift_within_limit(
+                        n,
+                        env.ground_z_m,
+                        Some(env.sea_level_m),
+                    )
                 {
                     sub_ok = false;
                 }
-                if !(z - r_i >= env.sea_level_m - 1e-9 && z - r_i > env.ground_z_m + 1.0) {
-                    air_ok = false;
+                if land_air_ok && !self.post_floor_lift_within_limit(n, env.ground_z_m, None) {
+                    land_air_ok = false;
                 }
             }
-            (sub_ok, air_ok)
+            (sub_ok, land_air_ok)
         };
+        let has_gravity = env.gravity_ms2.is_finite() && env.gravity_ms2 > 0.0;
         let webs_any_medium = has_webs && (env.water.rho > 0.0 || env.air.rho > 0.0);
-        if env.ground_mu == 0.0 && (all_submerged || all_aerial) {
-            self.dispatch_pelagic(
+        let mut run_general = !((env.ground_mu == 0.0 && all_submerged) || all_aerial);
+        if !run_general
+            && !self.dispatch_pelagic_checked(
                 n,
                 has_webs,
-                env.gravity_ms2 > 0.0,
+                has_gravity,
                 !all_submerged,
                 node_actuation,
                 env,
-            );
-        } else {
+                true,
+            )
+        {
+            run_general = true;
+        }
+        if run_general {
             self.dispatch_general(n, webs_any_medium, node_actuation, env);
         }
         if let Some(c) = self.cache.as_deref_mut() {
@@ -4041,20 +5875,129 @@ impl Mechanics {
 
     #[cold]
     #[inline(never)]
+    fn step_3d_driven_cpg_general_fallback(
+        &mut self,
+        n: usize,
+        scaled_cpg: &[f64; 8],
+        turn_bias: f64,
+        env: &StepEnv,
+    ) -> ([f64; 3], Option<f64>, f64, f64, f64) {
+        let (inv_mt, bx, by, bz, has_webs, rest_fwd) = {
+            let cache = self.cache.as_deref().unwrap();
+            let hot = cache.hot_nodes_slice();
+            let (mut bx, mut by, mut bz) = (0.0, 0.0, 0.0);
+            for i in 0..n {
+                let p = self.pos[i];
+                let mi = hot[i].mi;
+                bx += mi * p[0];
+                by += mi * p[1];
+                bz += mi * p[2];
+            }
+            (cache.inv_total_mass, bx, by, bz, cache.n_webs > 0, cache.rest_fwd)
+        };
+        self.update_hinges_cpg(n, scaled_cpg, turn_bias);
+        let mut acts = [0.0f64; MAX_NODES];
+        {
+            let nodes = self.cache.as_deref().unwrap().hot_nodes_slice();
+            for i in 0..n {
+                acts[i] = scaled_cpg[usize::from(nodes[i].cpg_slot)];
+            }
+        }
+        let webs_any_medium = has_webs && (env.water.rho > 0.0 || env.air.rho > 0.0);
+        self.dispatch_general(n, webs_any_medium, &acts[..n], env);
+        let Self {
+            cache,
+            cached_rot,
+            pos,
+            radii,
+            ..
+        } = self;
+        Self::finish_post_step_scalar(
+            cache.as_deref_mut().unwrap(),
+            cached_rot,
+            pos,
+            radii,
+            n,
+            inv_mt,
+            bx,
+            by,
+            bz,
+            rest_fwd,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
     fn dispatch_pelagic_large(
         &mut self,
         n: usize,
-        webs_active: bool,
         has_gravity: bool,
         use_air: bool,
         node_actuation: &[f64],
         env: &StepEnv,
-    ) {
-        match (webs_active, has_gravity) {
-            (false, false) => self.step_3d_pelagic_impl::<MAX_NODES, 0, 0, false, false>(n, use_air, node_actuation, env),
-            (false, true) => self.step_3d_pelagic_impl::<MAX_NODES, 0, 0, false, true>(n, use_air, node_actuation, env),
-            (true, false) => self.step_3d_pelagic_impl::<MAX_NODES, MAX_NODES, INLINE_WEBS, true, false>(n, use_air, node_actuation, env),
-            (true, true) => self.step_3d_pelagic_impl::<MAX_NODES, MAX_NODES, INLINE_WEBS, true, true>(n, use_air, node_actuation, env),
+        abort_on_breach: bool,
+    ) -> bool {
+        if has_gravity {
+            self.step_3d_pelagic_impl::<MAX_NODES, 0, 0, false, true>(
+                n,
+                use_air,
+                node_actuation,
+                env,
+                abort_on_breach,
+            )
+        } else {
+            self.step_3d_pelagic_impl::<MAX_NODES, 0, 0, false, false>(
+                n,
+                use_air,
+                node_actuation,
+                env,
+                abort_on_breach,
+            )
+        }
+    }
+
+    #[inline(always)]
+    fn dispatch_pelagic_checked(
+        &mut self,
+        n: usize,
+        has_webs: bool,
+        has_gravity: bool,
+        use_air: bool,
+        node_actuation: &[f64],
+        env: &StepEnv,
+        abort_on_breach: bool,
+    ) -> bool {
+        let med_rho = if use_air { env.air.rho } else { env.water.rho };
+        if has_webs && med_rho > 0.0 {
+            return false;
+        }
+        if n <= 8 {
+            if has_gravity {
+                self.step_3d_pelagic_impl::<8, 0, 0, false, true>(
+                    n,
+                    use_air,
+                    node_actuation,
+                    env,
+                    abort_on_breach,
+                )
+            } else {
+                self.step_3d_pelagic_impl::<8, 0, 0, false, false>(
+                    n,
+                    use_air,
+                    node_actuation,
+                    env,
+                    abort_on_breach,
+                )
+            }
+        } else {
+            self.dispatch_pelagic_large(
+                n,
+                has_gravity,
+                use_air,
+                node_actuation,
+                env,
+                abort_on_breach,
+            )
         }
     }
 
@@ -4068,34 +6011,31 @@ impl Mechanics {
         node_actuation: &[f64],
         env: &StepEnv,
     ) {
-        let med_rho = if use_air { env.air.rho } else { env.water.rho };
-        let webs_active = has_webs && med_rho > 0.0;
-        if n <= 8 {
-            match (webs_active, has_gravity) {
-                (false, false) => self.step_3d_pelagic_impl::<8, 0, 0, false, false>(n, use_air, node_actuation, env),
-                (false, true) => self.step_3d_pelagic_impl::<8, 0, 0, false, true>(n, use_air, node_actuation, env),
-                (true, false) => self.step_3d_pelagic_impl::<8, 8, INLINE_WEBS, true, false>(n, use_air, node_actuation, env),
-                (true, true) => self.step_3d_pelagic_impl::<8, 8, INLINE_WEBS, true, true>(n, use_air, node_actuation, env),
-            }
-        } else {
-            self.dispatch_pelagic_large(n, webs_active, has_gravity, use_air, node_actuation, env);
-        }
+        let _ = self.dispatch_pelagic_checked(
+            n,
+            has_webs,
+            has_gravity,
+            use_air,
+            node_actuation,
+            env,
+            false,
+        );
     }
 
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn apply_hinge_grad_cold(
-        err: f64,
-        g_a: [f64; 3],
-        g_b: [f64; 3],
-        g_c: [f64; 3],
+    fn hinge_oop_delta_cold(
+        u: [f64; 3],
+        v: [f64; 3],
+        inv_u2: f64,
+        inv_v2: f64,
+        w: [f64; 3],
+        inv_w: f64,
+        theta: f64,
+        n_active: [f64; 3],
+        target: f64,
         comp: f64,
-        has_jacobi_hinges: bool,
-        jacobi_w: f64,
-        a: usize,
-        b: usize,
-        c: usize,
         iaa: f64,
         dia: f64,
         iab: f64,
@@ -4105,9 +6045,9 @@ impl Mechanics {
         ta: [f64; 3],
         tb: [f64; 3],
         tc: [f64; 3],
-        pos: &mut [[f64; 3]],
-        ring_acc: &mut [[f64; 3]],
-    ) {
+    ) -> Option<(f64, [f64; 3], [f64; 3], [f64; 3])> {
+        let (err_c, [g_a, g_b, g_c]) =
+            hinge_out_of_plane_cold(u, v, inv_u2, inv_v2, w, inv_w, theta, n_active, target);
         let ka = dia * dot3(ta, g_a);
         let wa = [iaa * g_a[0] + ka * ta[0], iaa * g_a[1] + ka * ta[1], iaa * g_a[2] + ka * ta[2]];
         let kb = dib * dot3(tb, g_b);
@@ -4115,32 +6055,10 @@ impl Mechanics {
         let kc = dic * dot3(tc, g_c);
         let wc = [iac * g_c[0] + kc * tc[0], iac * g_c[1] + kc * tc[1], iac * g_c[2] + kc * tc[2]];
         let denom = dot3(g_a, wa) + dot3(g_b, wb) + dot3(g_c, wc) + comp;
-        if denom <= 1e-24 || !denom.is_finite() {
-            return;
+        if !(denom > 1e-24 && denom.is_finite()) {
+            return None;
         }
-        let lambda = capped_hinge_step(err, denom, wa, wb, wc);
-        if has_jacobi_hinges && jacobi_w < 0.999 {
-            let s = jacobi_w * lambda;
-            ring_acc[a][0] += s * wa[0];
-            ring_acc[a][1] += s * wa[1];
-            ring_acc[a][2] += s * wa[2];
-            ring_acc[b][0] += s * wb[0];
-            ring_acc[b][1] += s * wb[1];
-            ring_acc[b][2] += s * wb[2];
-            ring_acc[c][0] += s * wc[0];
-            ring_acc[c][1] += s * wc[1];
-            ring_acc[c][2] += s * wc[2];
-        } else {
-            pos[a][0] += lambda * wa[0];
-            pos[a][1] += lambda * wa[1];
-            pos[a][2] += lambda * wa[2];
-            pos[b][0] += lambda * wb[0];
-            pos[b][1] += lambda * wb[1];
-            pos[b][2] += lambda * wb[2];
-            pos[c][0] += lambda * wc[0];
-            pos[c][1] += lambda * wc[1];
-            pos[c][2] += lambda * wc[2];
-        }
+        Some((capped_hinge_step(err_c, denom, wa, wb, wc), wa, wb, wc))
     }
 
     /// Exact zero-force, zero-3D-torque mass-weighted least-squares projection onto a common
@@ -4376,7 +6294,7 @@ impl Mechanics {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn step_hinge_collinear_cold(
+    fn hinge_collinear_delta_cold(
         u: [f64; 3],
         v: [f64; 3],
         u2: f64,
@@ -4387,11 +6305,6 @@ impl Mechanics {
         target: f64,
         unsigned_3d: bool,
         comp: f64,
-        has_jacobi_hinges: bool,
-        jacobi_w: f64,
-        a: usize,
-        b: usize,
-        c: usize,
         iaa: f64,
         dia: f64,
         iab: f64,
@@ -4401,20 +6314,24 @@ impl Mechanics {
         ta: [f64; 3],
         tb: [f64; 3],
         tc: [f64; 3],
-        pos: &mut [[f64; 3]],
-        ring_acc: &mut [[f64; 3]],
-    ) {
+    ) -> Option<(f64, [f64; 3], [f64; 3], [f64; 3])> {
         let res = if unsigned_3d {
             hinge_collinear_unsigned_cold(u, v, u2, v2, uv_dot, n_active, Some(body_rot), target)
         } else {
             hinge_collinear_signed_cold(u, v, u2, v2, uv_dot, n_active, target)
         };
-        if let Some((err, [ga, gb, gc])) = res {
-            Self::apply_hinge_grad_cold(
-                err, ga, gb, gc, comp, has_jacobi_hinges, jacobi_w, a, b, c, iaa, dia, iab, dib,
-                iac, dic, ta, tb, tc, pos, ring_acc,
-            );
+        let (err, [g_a, g_b, g_c]) = res?;
+        let ka = dia * dot3(ta, g_a);
+        let wa = [iaa * g_a[0] + ka * ta[0], iaa * g_a[1] + ka * ta[1], iaa * g_a[2] + ka * ta[2]];
+        let kb = dib * dot3(tb, g_b);
+        let wb = [iab * g_b[0] + kb * tb[0], iab * g_b[1] + kb * tb[1], iab * g_b[2] + kb * tb[2]];
+        let kc = dic * dot3(tc, g_c);
+        let wc = [iac * g_c[0] + kc * tc[0], iac * g_c[1] + kc * tc[1], iac * g_c[2] + kc * tc[2]];
+        let denom = dot3(g_a, wa) + dot3(g_b, wb) + dot3(g_c, wc) + comp;
+        if !(denom > 1e-24 && denom.is_finite()) {
+            return None;
         }
+        Some((capped_hinge_step(err, denom, wa, wb, wc), wa, wb, wc))
     }
 
     #[cold]
@@ -4428,6 +6345,7 @@ impl Mechanics {
         mu: f64,
         h: f64,
     ) {
+        let fkey_match = cache.fluid_key == fkey;
         let (hot_nodes, cold_nodes) = if cache.n <= INLINE_NODES {
             (&mut cache.hot_nodes_inline[..n], &mut cache.cold_nodes_inline[..n])
         } else {
@@ -4435,6 +6353,9 @@ impl Mechanics {
         };
         for i in 0..n {
             let hn = &mut hot_nodes[i];
+            if fkey_match && !hn.is_hydro {
+                continue;
+            }
             let cn = &mut cold_nodes[i];
             let (c_par, cyl_added, area) = if hn.is_hydro {
                 hydro_rft(cn, radii[i], rho, mu)
@@ -4451,6 +6372,7 @@ impl Mechanics {
             cn.area = area;
             cn.c_par = c_par;
             cn.c_perp = c_perp;
+            cn.cyl_added = cyl_added;
             cn.inv_dm = dm;
             hn.c_par_dm = 1.0 + c_par * dm;
             hn.c_perp_dm = 1.0 + c_perp * dm;
@@ -4489,9 +6411,61 @@ impl Mechanics {
         n_s
     }
 
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_pelagic_dist_delta<const HAS_WEBS: bool>(
+        u: usize,
+        v: usize,
+        target_l: f64,
+        comp: f64,
+        hot_nodes: &[HotNode],
+        tangents: &[[f64; 3]],
+        inv_a_arr: &[f64],
+        d_inv_arr: &[f64],
+        pos: &[[f64; 3]],
+    ) -> Option<(f64, [f64; 3], [f64; 3])> {
+        let dx = sub3(pos[v], pos[u]);
+        let l2 = dot3(dx, dx);
+        if !(l2 >= 1e-30) {
+            return None;
+        }
+        let l = libm::sqrt(l2);
+        let tv = tangents[v];
+        let (iav, div) = if HAS_WEBS {
+            (inv_a_arr[v], d_inv_arr[v])
+        } else {
+            (hot_nodes[v].inv_a, hot_nodes[v].d_inv)
+        };
+        let kv = div * dot3(tv, dx);
+        let wv_dx = [
+            iav * dx[0] + kv * tv[0],
+            iav * dx[1] + kv * tv[1],
+            iav * dx[2] + kv * tv[2],
+        ];
+        let tu = tangents[u];
+        let (iau, diu) = if HAS_WEBS {
+            (inv_a_arr[u], d_inv_arr[u])
+        } else {
+            (hot_nodes[u].inv_a, hot_nodes[u].d_inv)
+        };
+        let ku = diu * dot3(tu, dx);
+        let wu_dx = [
+            iau * dx[0] + ku * tu[0],
+            iau * dx[1] + ku * tu[1],
+            iau * dx[2] + ku * tu[2],
+        ];
+        let denom_dx = dot3(dx, wv_dx) + dot3(dx, wu_dx) + comp * l2;
+        if !(denom_dx > 1e-24 * l2) {
+            return None;
+        }
+        let inv_d = 1.0 / denom_dx;
+        let lam = (l * (l - target_l)) * inv_d;
+        Some((lam, wv_dx, wu_dx))
+    }
+
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn solve_pelagic_struts_cold(
+    fn solve_pelagic_struts_cold<const REV: bool, const JACOBI: bool>(
         cross_struts: &[CrossStrut],
         strut_targets: &[(f64, f64); INLINE_STRUTS],
         n_cached_struts: usize,
@@ -4506,8 +6480,19 @@ impl Mechanics {
         strut_comp: f64,
         any_hydro: bool,
         pos: &mut [[f64; 3]],
+        acc: &mut [[f64; 3]],
     ) {
-        for (s_idx, cs) in cross_struts.iter().enumerate() {
+        let n_s = cross_struts.len();
+        for k in 0..n_s {
+            let s_idx = if REV && !JACOBI { n_s - 1 - k } else { k };
+            let cs = &cross_struts[s_idx];
+            if JACOBI {
+                if cs.jacobi_w >= 0.999 {
+                    continue;
+                }
+            } else if cs.jacobi_w < 0.999 {
+                continue;
+            }
             let (ui, vi) = (usize::from(cs.u), usize::from(cs.v));
             let (target_l, c_strut) = if s_idx < n_cached_struts {
                 strut_targets[s_idx]
@@ -4521,47 +6506,365 @@ impl Mechanics {
                     any_hydro,
                 )
             };
-            let dx = sub3(pos[vi], pos[ui]);
-            let l2 = dot3(dx, dx);
-            if !(l2 >= 1e-30) {
+            let res = if has_webs {
+                Self::eval_pelagic_dist_delta::<true>(
+                    ui, vi, target_l, c_strut, hot_nodes, tangents, inv_a_arr, d_inv_arr, pos,
+                )
+            } else {
+                Self::eval_pelagic_dist_delta::<false>(
+                    ui, vi, target_l, c_strut, hot_nodes, tangents, inv_a_arr, d_inv_arr, pos,
+                )
+            };
+            let Some((lam, wv_dx, wu_dx)) = res else {
+                continue;
+            };
+            if JACOBI {
+                let s = cs.jacobi_w * lam;
+                acc[vi][0] -= s * wv_dx[0];
+                acc[vi][1] -= s * wv_dx[1];
+                acc[vi][2] -= s * wv_dx[2];
+                acc[ui][0] += s * wu_dx[0];
+                acc[ui][1] += s * wu_dx[1];
+                acc[ui][2] += s * wu_dx[2];
+            } else {
+                pos[vi][0] -= lam * wv_dx[0];
+                pos[vi][1] -= lam * wv_dx[1];
+                pos[vi][2] -= lam * wv_dx[2];
+                pos[ui][0] += lam * wu_dx[0];
+                pos[ui][1] += lam * wu_dx[1];
+                pos[ui][2] += lam * wu_dx[2];
+            }
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_pelagic_edges<const HAS_WEBS: bool, const REV: bool, const JACOBI: bool>(
+        n: usize,
+        hot_nodes: &[HotNode],
+        tangents: &[[f64; 3]],
+        inv_a_arr: &[f64],
+        d_inv_arr: &[f64],
+        target_len: &[f64],
+        len_comp: f64,
+        pos: &mut [[f64; 3]],
+        acc: &mut [[f64; 3]],
+    ) {
+        for k in 1..n {
+            let i = if REV && !JACOBI { n - k } else { k };
+            let hn_i = &hot_nodes[i];
+            let p = hn_i.parent;
+            if p == 255 {
                 continue;
             }
-            let l = libm::sqrt(l2);
-            let tv = tangents[vi];
-            let (iav, div) = if has_webs {
-                (inv_a_arr[vi], d_inv_arr[vi])
-            } else {
-                (hot_nodes[vi].inv_a, hot_nodes[vi].d_inv)
-            };
-            let kv = div * dot3(tv, dx);
-            let wv_dx = [
-                iav * dx[0] + kv * tv[0],
-                iav * dx[1] + kv * tv[1],
-                iav * dx[2] + kv * tv[2],
-            ];
-            let tu = tangents[ui];
-            let (iau, diu) = if has_webs {
-                (inv_a_arr[ui], d_inv_arr[ui])
-            } else {
-                (hot_nodes[ui].inv_a, hot_nodes[ui].d_inv)
-            };
-            let ku = diu * dot3(tu, dx);
-            let wu_dx = [
-                iau * dx[0] + ku * tu[0],
-                iau * dx[1] + ku * tu[1],
-                iau * dx[2] + ku * tu[2],
-            ];
-            let denom_dx = dot3(dx, wv_dx) + dot3(dx, wu_dx) + c_strut * l2;
-            if !(denom_dx > 1e-24 * l2) {
+            let ejw = hn_i.edge_jacobi_w;
+            if JACOBI {
+                if ejw >= 0.999 {
+                    continue;
+                }
+            } else if ejw < 0.999 {
                 continue;
             }
-            let lambda = l * (l - target_l) / denom_dx;
-            pos[vi][0] -= lambda * wv_dx[0];
-            pos[vi][1] -= lambda * wv_dx[1];
-            pos[vi][2] -= lambda * wv_dx[2];
-            pos[ui][0] += lambda * wu_dx[0];
-            pos[ui][1] += lambda * wu_dx[1];
-            pos[ui][2] += lambda * wu_dx[2];
+            let pi = usize::from(p);
+            let Some((lam, wi_dx, wp_dx)) = Self::eval_pelagic_dist_delta::<HAS_WEBS>(
+                pi,
+                i,
+                target_len[i],
+                len_comp,
+                hot_nodes,
+                tangents,
+                inv_a_arr,
+                d_inv_arr,
+                pos,
+            ) else {
+                continue;
+            };
+            if JACOBI {
+                let s = ejw * lam;
+                acc[i][0] -= s * wi_dx[0];
+                acc[i][1] -= s * wi_dx[1];
+                acc[i][2] -= s * wi_dx[2];
+                acc[pi][0] += s * wp_dx[0];
+                acc[pi][1] += s * wp_dx[1];
+                acc[pi][2] += s * wp_dx[2];
+            } else {
+                pos[i][0] -= lam * wi_dx[0];
+                pos[i][1] -= lam * wi_dx[1];
+                pos[i][2] -= lam * wi_dx[2];
+                pos[pi][0] += lam * wp_dx[0];
+                pos[pi][1] += lam * wp_dx[1];
+                pos[pi][2] += lam * wp_dx[2];
+            }
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_pelagic_hinge_delta<const HAS_WEBS: bool>(
+        hg: &HotHinge,
+        hinge_comp: f64,
+        use_planar_motor: bool,
+        plane_n: [f64; 3],
+        body_rot: &Mat3,
+        hot_nodes: &[HotNode],
+        tangents: &[[f64; 3]],
+        inv_a_arr: &[f64],
+        d_inv_arr: &[f64],
+        pos: &[[f64; 3]],
+    ) -> Option<(f64, [f64; 3], [f64; 3], [f64; 3])> {
+        let (a, b, c) = (usize::from(hg.a), usize::from(hg.b), usize::from(hg.c));
+        let u = sub3(pos[a], pos[b]);
+        let v = sub3(pos[c], pos[b]);
+        let u2 = dot3(u, u);
+        let v2 = dot3(v, v);
+        if !(u2 >= 1e-24 && v2 >= 1e-24) {
+            return None;
+        }
+        let u2v2 = u2 * v2;
+        if !(u2v2 >= 1e-48) {
+            return None;
+        }
+        let uv_dot = -dot3(u, v);
+        let w = cross3(v, u);
+        let w2 = dot3(w, w);
+        let comp = if hg.is_root_ring { 4.0 * hinge_comp } else { hinge_comp };
+        let (iaa, dia) = if HAS_WEBS {
+            (inv_a_arr[a], d_inv_arr[a])
+        } else {
+            (hot_nodes[a].inv_a, hot_nodes[a].d_inv)
+        };
+        let (iab, dib) = if HAS_WEBS {
+            (inv_a_arr[b], d_inv_arr[b])
+        } else {
+            (hot_nodes[b].inv_a, hot_nodes[b].d_inv)
+        };
+        let (iac, dic) = if HAS_WEBS {
+            (inv_a_arr[c], d_inv_arr[c])
+        } else {
+            (hot_nodes[c].inv_a, hot_nodes[c].d_inv)
+        };
+        let ta = tangents[a];
+        let tb = tangents[b];
+        let tc = tangents[c];
+        if use_planar_motor && !hg.unsigned_3d {
+            let n_use = if dot3(hg.n_active, plane_n) < 0.0 {
+                [-plane_n[0], -plane_n[1], -plane_n[2]]
+            } else {
+                plane_n
+            };
+            let (err, [g_a, g_b, g_c]) =
+                projected_plane_hinge_grad(u, v, u2, v2, n_use, hg.target)?;
+            let ka = dia * dot3(ta, g_a);
+            let wa = [
+                iaa * g_a[0] + ka * ta[0],
+                iaa * g_a[1] + ka * ta[1],
+                iaa * g_a[2] + ka * ta[2],
+            ];
+            let kb = dib * dot3(tb, g_b);
+            let wb = [
+                iab * g_b[0] + kb * tb[0],
+                iab * g_b[1] + kb * tb[1],
+                iab * g_b[2] + kb * tb[2],
+            ];
+            let kc = dic * dot3(tc, g_c);
+            let wc = [
+                iac * g_c[0] + kc * tc[0],
+                iac * g_c[1] + kc * tc[1],
+                iac * g_c[2] + kc * tc[2],
+            ];
+            let denom = dot3(g_a, wa) + dot3(g_b, wb) + dot3(g_c, wc) + comp;
+            if !(denom > 1e-24 && denom.is_finite()) {
+                return None;
+            }
+            return Some((capped_hinge_step(err, denom, wa, wb, wc), wa, wb, wc));
+        }
+        if w2 <= 1e-8 * u2v2 {
+            return Self::hinge_collinear_delta_cold(
+                u,
+                v,
+                u2,
+                v2,
+                uv_dot,
+                hg.n_active,
+                body_rot,
+                hg.target,
+                hg.unsigned_3d,
+                comp,
+                iaa,
+                dia,
+                iab,
+                dib,
+                iac,
+                dic,
+                ta,
+                tb,
+                tc,
+            );
+        }
+        let inv_u2v2 = 1.0 / u2v2;
+        let w_len = libm::sqrt(w2);
+        let lu_lv = libm::sqrt(u2v2);
+        let inv_u2 = v2 * inv_u2v2;
+        let inv_v2 = u2 * inv_u2v2;
+        let ca = cross3(w, u);
+        let cc = cross3(w, v);
+        let g_a_t = [-ca[0] * inv_u2, -ca[1] * inv_u2, -ca[2] * inv_u2];
+        let g_c_t = [cc[0] * inv_v2, cc[1] * inv_v2, cc[2] * inv_v2];
+        let g_b_t = [
+            -(g_a_t[0] + g_c_t[0]),
+            -(g_a_t[1] + g_c_t[1]),
+            -(g_a_t[2] + g_c_t[2]),
+        ];
+        let ka_t = dia * dot3(ta, g_a_t);
+        let wa_t = [
+            iaa * g_a_t[0] + ka_t * ta[0],
+            iaa * g_a_t[1] + ka_t * ta[1],
+            iaa * g_a_t[2] + ka_t * ta[2],
+        ];
+        let kb_t = dib * dot3(tb, g_b_t);
+        let wb_t = [
+            iab * g_b_t[0] + kb_t * tb[0],
+            iab * g_b_t[1] + kb_t * tb[1],
+            iab * g_b_t[2] + kb_t * tb[2],
+        ];
+        let kc_t = dic * dot3(tc, g_c_t);
+        let wc_t = [
+            iac * g_c_t[0] + kc_t * tc[0],
+            iac * g_c_t[1] + kc_t * tc[1],
+            iac * g_c_t[2] + kc_t * tc[2],
+        ];
+        let denom_t_mass =
+            dot3(g_a_t, wa_t) + dot3(g_b_t, wb_t) + dot3(g_c_t, wc_t) + w2 * comp;
+        if !(denom_t_mass > 1e-24 * w2 && denom_t_mass.is_finite()) {
+            return None;
+        }
+        let denom_ang = if uv_dot >= 0.0 {
+            lu_lv + uv_dot
+        } else {
+            lu_lv - uv_dot
+        };
+        let (err, inv_dm) = if hg.unsigned_3d {
+            let inv_both = 1.0 / (denom_ang * denom_t_mass);
+            let inv_da = denom_t_mass * inv_both;
+            let inv_dm = denom_ang * inv_both;
+            let t_arg = (w_len * inv_da).clamp(0.0, 1.0);
+            let theta = if uv_dot >= 0.0 {
+                2.0 * fast_atan_01(t_arg)
+            } else {
+                std::f64::consts::PI - 2.0 * fast_atan_01(t_arg)
+            };
+            (theta - hg.target, inv_dm)
+        } else {
+            let w_da = w_len * denom_ang;
+            let inv_all = 1.0 / (w_da * denom_t_mass);
+            let inv_dm = w_da * inv_all;
+            let inv_w_da = denom_t_mass * inv_all;
+            let inv_w = denom_ang * inv_w_da;
+            let inv_da = w_len * inv_w_da;
+            let bh_dot_n = dot3(w, hg.n_active) * inv_w;
+            let t_arg = (w_len * inv_da).clamp(0.0, 1.0);
+            let theta = if uv_dot >= 0.0 {
+                2.0 * fast_atan_01(t_arg)
+            } else {
+                std::f64::consts::PI - 2.0 * fast_atan_01(t_arg)
+            };
+            if uv_dot > 0.0 && w2 < 0.02 * u2v2 && bh_dot_n.abs() < 0.5 {
+                return Self::hinge_oop_delta_cold(
+                    u,
+                    v,
+                    inv_u2,
+                    inv_v2,
+                    w,
+                    inv_w,
+                    theta,
+                    hg.n_active,
+                    hg.target,
+                    comp,
+                    iaa,
+                    dia,
+                    iab,
+                    dib,
+                    iac,
+                    dic,
+                    ta,
+                    tb,
+                    tc,
+                );
+            }
+            (theta - hg.target * bh_dot_n, inv_dm)
+        };
+        let raw_lt = (-err * w_len) * inv_dm;
+        let lambda_t = if err.abs() <= 0.20 {
+            raw_lt
+        } else {
+            capped_hinge_step_cold(raw_lt, wa_t, wb_t, wc_t)
+        };
+        Some((lambda_t, wa_t, wb_t, wc_t))
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_pelagic_hinges<const HAS_WEBS: bool, const REV: bool, const JACOBI: bool>(
+        hot_hinges: &[HotHinge],
+        hot_nodes: &[HotNode],
+        tangents: &[[f64; 3]],
+        inv_a_arr: &[f64],
+        d_inv_arr: &[f64],
+        hinge_comp: f64,
+        use_planar_motor: bool,
+        plane_n: [f64; 3],
+        body_rot: &Mat3,
+        pos: &mut [[f64; 3]],
+        acc: &mut [[f64; 3]],
+    ) {
+        let n_h = hot_hinges.len();
+        for k in 0..n_h {
+            let idx = if REV && !JACOBI { n_h - 1 - k } else { k };
+            let hg = &hot_hinges[idx];
+            if JACOBI {
+                if hg.jacobi_w >= 0.999 {
+                    continue;
+                }
+            } else if hg.jacobi_w < 0.999 {
+                continue;
+            }
+            let Some((lambda_t, wa, wb, wc)) = Self::eval_pelagic_hinge_delta::<HAS_WEBS>(
+                hg,
+                hinge_comp,
+                use_planar_motor,
+                plane_n,
+                body_rot,
+                hot_nodes,
+                tangents,
+                inv_a_arr,
+                d_inv_arr,
+                pos,
+            ) else {
+                continue;
+            };
+            let (a, b, c) = (usize::from(hg.a), usize::from(hg.b), usize::from(hg.c));
+            if JACOBI {
+                let step_lt = hg.jacobi_w * lambda_t;
+                acc[a][0] += step_lt * wa[0];
+                acc[a][1] += step_lt * wa[1];
+                acc[a][2] += step_lt * wa[2];
+                acc[b][0] += step_lt * wb[0];
+                acc[b][1] += step_lt * wb[1];
+                acc[b][2] += step_lt * wb[2];
+                acc[c][0] += step_lt * wc[0];
+                acc[c][1] += step_lt * wc[1];
+                acc[c][2] += step_lt * wc[2];
+            } else {
+                pos[a][0] += lambda_t * wa[0];
+                pos[a][1] += lambda_t * wa[1];
+                pos[a][2] += lambda_t * wa[2];
+                pos[b][0] += lambda_t * wb[0];
+                pos[b][1] += lambda_t * wb[1];
+                pos[b][2] += lambda_t * wb[2];
+                pos[c][0] += lambda_t * wc[0];
+                pos[c][1] += lambda_t * wc[1];
+                pos[c][2] += lambda_t * wc[2];
+            }
         }
     }
 
@@ -4580,34 +6883,526 @@ impl Mechanics {
             let z_floor = z_floor_arr[i];
             let z_ceil = z_ceil_arr[i];
             let z0 = pos[i][2];
-            let zc = if z0 < z_floor {
-                z_floor
-            } else if z0 > z_ceil {
-                z_ceil
-            } else {
-                z0
-            };
-            if zc != z0 {
-                pos[i][2] = zc;
-                vel[i][2] = (zc - old_pos[i][2]) * inv_h;
+            if z_floor.is_finite() && z0 < z_floor {
+                pos[i][2] = z_floor;
+                let old_z = if old_pos[i][2].is_finite() {
+                    old_pos[i][2].max(z_floor)
+                } else {
+                    z_floor
+                };
+                let vz_new = (z_floor - old_z) * inv_h;
+                vel[i][2] = if vz_new.is_finite() { vz_new } else { 0.0 };
+            } else if z_ceil.is_finite() && z0 > z_ceil {
+                pos[i][2] = z_ceil;
+                let old_z = if old_pos[i][2].is_finite() {
+                    old_pos[i][2].min(z_ceil)
+                } else {
+                    z_ceil
+                };
+                let vz_new = (z_ceil - old_z) * inv_h;
+                vel[i][2] = if vz_new.is_finite() { vz_new } else { 0.0 };
             }
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn update_hydro_radii_cold(cache: &MechanicsCache, pos: &[[f64; 3]], radii: &mut [f64], n: usize) {
+    fn update_hydro_radii_cold(
+        cache: &MechanicsCache,
+        pos: &mut [[f64; 3]],
+        mut vel_opt: Option<&mut [[f64; 3]]>,
+        radii: &mut [f64],
+        n: usize,
+        ground_z_m: f64,
+    ) {
         let hot_nodes = cache.hot_nodes_slice();
         let cold_nodes = cache.cold_nodes_slice();
-        for i in 1..n {
+        let n = n.min(MAX_NODES);
+        if n == 0 {
+            return;
+        }
+        let mut init_pos = [[0.0f64; 3]; MAX_NODES];
+        init_pos[..n].copy_from_slice(&pos[..n]);
+        let mut orig_z = [0.0f64; MAX_NODES];
+        for i in 0..n {
+            orig_z[i] = pos[i][2];
+        }
+        let gz_fin = ground_z_m.is_finite();
+        if gz_fin {
+            for i in 0..n {
+                if !hot_nodes[i].is_hydro {
+                    let z_floor = ground_z_m + cold_nodes[i].r0;
+                    if pos[i][2] < z_floor {
+                        pos[i][2] = z_floor;
+                        orig_z[i] = z_floor;
+                    }
+                }
+            }
+        }
+
+        // Build topological ordering and connected-component ids over the node parent forest.
+        let mut order = [0usize; MAX_NODES];
+        let mut ord_len = 0usize;
+        let mut placed = [false; MAX_NODES];
+        let mut comp = [0u8; MAX_NODES];
+        let mut comp_count = 0usize;
+        for i in 0..n {
+            let p = hot_nodes[i].parent;
+            if p == 255 || usize::from(p) >= n || usize::from(p) == i {
+                comp[i] = comp_count as u8;
+                comp_count += 1;
+                placed[i] = true;
+                order[ord_len] = i;
+                ord_len += 1;
+            }
+        }
+        for _ in 0..n {
+            if ord_len == n {
+                break;
+            }
+            let mut progressed = false;
+            for i in 0..n {
+                if placed[i] {
+                    continue;
+                }
+                let pi = usize::from(hot_nodes[i].parent);
+                if placed[pi] {
+                    comp[i] = comp[pi];
+                    placed[i] = true;
+                    order[ord_len] = i;
+                    ord_len += 1;
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        while ord_len < n {
+            for i in 0..n {
+                if !placed[i] {
+                    comp[i] = comp_count as u8;
+                    comp_count += 1;
+                    placed[i] = true;
+                    order[ord_len] = i;
+                    ord_len += 1;
+                    break;
+                }
+            }
+        }
+        let mut comp_pinned = [false; MAX_NODES];
+        for i in 0..n {
+            if hot_nodes[i].mi <= 0.0 || !hot_nodes[i].mi.is_finite() {
+                comp_pinned[usize::from(comp[i])] = true;
+            }
+        }
+
+        // Phase 1: Topological seabed bisection for vertical ground clearance vs hydro radius.
+        if gz_fin {
+            for _pass in 0..16 {
+                let mut changed = false;
+                for &i in &order[..n] {
+                    let hn = &hot_nodes[i];
+                    if !hn.is_hydro {
+                        continue;
+                    }
+                    let cn = &cold_nodes[i];
+                    let prev_r_bits = radii[i].to_bits();
+                    let prev_z_bits = pos[i][2].to_bits();
+                    if hn.parent != 255 && usize::from(hn.parent) < n && cn.rest_len > 1e-9 {
+                        let pi = usize::from(hn.parent);
+                        let dx_x = pos[i][0] - pos[pi][0];
+                        let dx_y = pos[i][1] - pos[pi][1];
+                        let dx_xy2 = dx_x * dx_x + dx_y * dx_y;
+                        let pz_p = pos[pi][2];
+                        let r0 = cn.r0;
+                        let r_lo = 0.5 * r0;
+                        let r_hi = 1.8 * r0;
+                        let dz_free = orig_z[i] - pz_p;
+                        let l_free_geom = libm::sqrt(dx_xy2 + dz_free * dz_free);
+                        let r_free = if l_free_geom <= 1e-18 {
+                            r_hi
+                        } else {
+                            (r0 * libm::sqrt(cn.rest_len / l_free_geom)).clamp(r_lo, r_hi)
+                        };
+                        if orig_z[i] >= ground_z_m + r_free {
+                            radii[i] = r_free;
+                            pos[i][2] = orig_z[i];
+                        } else {
+                            let eval_g = |r_try: f64| -> f64 {
+                                let z_m = select_max(orig_z[i], ground_z_m + r_try);
+                                let dz_m = z_m - pz_p;
+                                let l_m_geom = libm::sqrt(dx_xy2 + dz_m * dz_m);
+                                if l_m_geom <= 1e-18 {
+                                    r_hi
+                                } else {
+                                    (r0 * libm::sqrt(cn.rest_len / l_m_geom)).clamp(r_lo, r_hi)
+                                }
+                            };
+                            let g_lo = eval_g(r_lo);
+                            let g_hi = eval_g(r_hi);
+                            if g_lo <= r_lo {
+                                radii[i] = r_lo;
+                                pos[i][2] = select_max(orig_z[i], ground_z_m + r_lo);
+                            } else if g_hi >= r_hi {
+                                radii[i] = r_hi;
+                                pos[i][2] = select_max(orig_z[i], ground_z_m + r_hi);
+                            } else {
+                                let mut lo = r_lo;
+                                let mut hi = r_hi;
+                                for _ in 0..56 {
+                                    let mid = 0.5 * (lo + hi);
+                                    if mid == lo || mid == hi {
+                                        break;
+                                    }
+                                    let g_m = eval_g(mid);
+                                    if mid < g_m {
+                                        lo = mid;
+                                    } else {
+                                        hi = mid;
+                                    }
+                                }
+                                let best_r =
+                                    if (lo - eval_g(lo)).abs() < (hi - eval_g(hi)).abs() {
+                                        lo
+                                    } else {
+                                        hi
+                                    };
+                                radii[i] = best_r;
+                                pos[i][2] = select_max(orig_z[i], ground_z_m + best_r);
+                            }
+                        }
+                    } else {
+                        pos[i][2] = select_max(orig_z[i], ground_z_m + radii[i]);
+                    }
+                    if radii[i].to_bits() != prev_r_bits || pos[i][2].to_bits() != prev_z_bits {
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            for i in 0..n {
+                orig_z[i] = pos[i][2];
+            }
+        }
+
+        // Phase 2a: Exact 1-pass closed-form tree projection + COM recentering for dynamic components.
+        let mut edge_vec = [[0.0f64; 3]; MAX_NODES];
+        let mut comp_proj = [false; MAX_NODES];
+        for i in 0..n {
+            let cid = usize::from(comp[i]);
+            if comp_pinned[cid] {
+                continue;
+            }
             let hn = &hot_nodes[i];
             let cn = &cold_nodes[i];
-            if hn.is_hydro && hn.parent != 255 && cn.rest_len > 1e-9 {
+            if hn.parent != 255 && usize::from(hn.parent) < n && usize::from(hn.parent) != i {
                 let pi = usize::from(hn.parent);
-                let dx = sub3(pos[i], pos[pi]);
-                let live_l = libm::sqrt(dot3(dx, dx)).max(0.35 * cn.rest_len);
-                let r0 = cn.r0;
-                radii[i] = (r0 * libm::sqrt(cn.rest_len / live_l)).clamp(0.5 * r0, 1.8 * r0);
+                let d = [
+                    pos[i][0] - pos[pi][0],
+                    pos[i][1] - pos[pi][1],
+                    pos[i][2] - pos[pi][2],
+                ];
+                let l_now = libm::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                if hn.is_hydro && cn.rest_len > 1e-9 {
+                    let r0 = cn.r0;
+                    let r_lo = 0.5 * r0;
+                    let r_hi = 1.8 * r0;
+                    let l_min = (r0 * r0 * cn.rest_len) / (r_hi * r_hi);
+                    let l_max = (r0 * r0 * cn.rest_len) / (r_lo * r_lo);
+                    if l_now < l_min * (1.0 - 1.0e-14) {
+                        comp_proj[cid] = true;
+                        radii[i] = r_hi;
+                        edge_vec[i] = if l_now > 1.0e-18 {
+                            let s = l_min / l_now;
+                            [d[0] * s, d[1] * s, d[2] * s]
+                        } else {
+                            [0.0, 0.0, l_min]
+                        };
+                    } else if l_now > l_max * (1.0 + 1.0e-14) {
+                        comp_proj[cid] = true;
+                        radii[i] = r_lo;
+                        edge_vec[i] = if l_now > 1.0e-18 {
+                            let s = l_max / l_now;
+                            [d[0] * s, d[1] * s, d[2] * s]
+                        } else {
+                            [0.0, 0.0, l_max]
+                        };
+                    } else {
+                        edge_vec[i] = d;
+                        if !gz_fin {
+                            radii[i] = if l_now <= 1.0e-18 {
+                                r_hi
+                            } else {
+                                (r0 * libm::sqrt(cn.rest_len / l_now)).clamp(r_lo, r_hi)
+                            };
+                        }
+                    }
+                } else {
+                    edge_vec[i] = d;
+                }
+            }
+        }
+        let any_dynamic_proj = comp_proj[..comp_count].iter().any(|&b| b);
+        if any_dynamic_proj {
+            let mut new_pos = [[0.0f64; 3]; MAX_NODES];
+            for &i in &order[..n] {
+                let cid = usize::from(comp[i]);
+                if comp_pinned[cid] || !comp_proj[cid] {
+                    continue;
+                }
+                let p = hot_nodes[i].parent;
+                if p == 255 || usize::from(p) >= n || usize::from(p) == i {
+                    new_pos[i] = pos[i];
+                } else {
+                    let pi = usize::from(p);
+                    new_pos[i] = [
+                        new_pos[pi][0] + edge_vec[i][0],
+                        new_pos[pi][1] + edge_vec[i][1],
+                        new_pos[pi][2] + edge_vec[i][2],
+                    ];
+                }
+            }
+            for cid in 0..comp_count {
+                if comp_pinned[cid] || !comp_proj[cid] {
+                    continue;
+                }
+                let mut sum_m = 0.0f64;
+                let mut com_old = [0.0f64; 3];
+                let mut com_new = [0.0f64; 3];
+                for i in 0..n {
+                    if usize::from(comp[i]) == cid {
+                        let mi = hot_nodes[i].mi;
+                        sum_m += mi;
+                        for k in 0..3 {
+                            com_old[k] += mi * pos[i][k];
+                            com_new[k] += mi * new_pos[i][k];
+                        }
+                    }
+                }
+                if sum_m > 0.0 {
+                    let shift = [
+                        (com_old[0] - com_new[0]) / sum_m,
+                        (com_old[1] - com_new[1]) / sum_m,
+                        (com_old[2] - com_new[2]) / sum_m,
+                    ];
+                    for i in 0..n {
+                        if usize::from(comp[i]) == cid {
+                            for k in 0..3 {
+                                new_pos[i][k] += shift[k];
+                            }
+                        }
+                    }
+                }
+                if gz_fin {
+                    let mut dz_bed = 0.0f64;
+                    for i in 0..n {
+                        if usize::from(comp[i]) == cid {
+                            let r_floor = if hot_nodes[i].is_hydro {
+                                radii[i]
+                            } else {
+                                cold_nodes[i].r0
+                            };
+                            let pen = (ground_z_m + r_floor) - new_pos[i][2];
+                            if pen > dz_bed {
+                                dz_bed = pen;
+                            }
+                        }
+                    }
+                    if dz_bed > 0.0 {
+                        for i in 0..n {
+                            if usize::from(comp[i]) == cid {
+                                new_pos[i][2] += dz_bed;
+                            }
+                        }
+                    }
+                }
+                for i in 0..n {
+                    if usize::from(comp[i]) == cid {
+                        pos[i] = new_pos[i];
+                    }
+                }
+            }
+        }
+
+        // Phase 2b: Symmetric forward/backward relaxation for any pinned/anchored component (`mi <= 0`).
+        let any_pinned = comp_pinned[..comp_count].iter().any(|&b| b);
+        if any_pinned {
+            for _pass in 0..256 {
+                let mut changed = false;
+                let mut max_rel_err = 0.0f64;
+                for sweep in 0..2 {
+                    for ord_idx in 0..n {
+                        let i = if sweep == 0 {
+                            order[ord_idx]
+                        } else {
+                            order[n - 1 - ord_idx]
+                        };
+                        let cid = usize::from(comp[i]);
+                        if !comp_pinned[cid] {
+                            continue;
+                        }
+                        let hn = &hot_nodes[i];
+                        if !hn.is_hydro {
+                            continue;
+                        }
+                        let cn = &cold_nodes[i];
+                        let prev_r_bits = radii[i].to_bits();
+                        let prev_pos_bits = [
+                            pos[i][0].to_bits(),
+                            pos[i][1].to_bits(),
+                            pos[i][2].to_bits(),
+                        ];
+                        if hn.parent != 255 && usize::from(hn.parent) < n && cn.rest_len > 1e-9 {
+                            let pi = usize::from(hn.parent);
+                            let r0 = cn.r0;
+                            let r_lo = 0.5 * r0;
+                            let r_hi = 1.8 * r0;
+                            let dx_v = [
+                                pos[i][0] - pos[pi][0],
+                                pos[i][1] - pos[pi][1],
+                                pos[i][2] - pos[pi][2],
+                            ];
+                            let dx_xy2 = dx_v[0] * dx_v[0] + dx_v[1] * dx_v[1];
+                            let l_now =
+                                libm::sqrt(dx_xy2 + dx_v[2] * dx_v[2]);
+                            radii[i] = if l_now <= 1.0e-18 {
+                                r_hi
+                            } else {
+                                (r0 * libm::sqrt(cn.rest_len / l_now)).clamp(r_lo, r_hi)
+                            };
+                            let l_min = (r0 * r0 * cn.rest_len) / (r_hi * r_hi);
+                            let l_max = (r0 * r0 * cn.rest_len) / (r_lo * r_lo);
+                            let proj = if l_now < l_min * (1.0 - 1.0e-14) {
+                                radii[i] = r_hi;
+                                Some((l_min, r_hi, (l_min - l_now) / l_min.max(1e-18)))
+                            } else if l_now > l_max * (1.0 + 1.0e-14) {
+                                radii[i] = r_lo;
+                                Some((l_max, r_lo, (l_now - l_max) / l_max.max(1e-18)))
+                            } else {
+                                None
+                            };
+                            if let Some((l_target, r_target, rel_e)) = proj {
+                                if rel_e > max_rel_err {
+                                    max_rel_err = rel_e;
+                                }
+                                let prev_p_bits = [
+                                    pos[pi][0].to_bits(),
+                                    pos[pi][1].to_bits(),
+                                    pos[pi][2].to_bits(),
+                                ];
+                                let m_p = hot_nodes[pi].mi;
+                                let m_i = hn.mi;
+                                let m_sum = m_p + m_i;
+                                let (f_p, f_i, dynamic_p) =
+                                    if m_p > 0.0 && m_i > 0.0 && m_sum > 0.0 {
+                                        (m_i / m_sum, m_p / m_sum, true)
+                                    } else if m_p <= 0.0 && m_i > 0.0 {
+                                        (0.0, 1.0, false)
+                                    } else if m_i <= 0.0 && m_p > 0.0 {
+                                        (1.0, 0.0, true)
+                                    } else {
+                                        (0.0, 0.0, false)
+                                    };
+                                let u = if l_now > 1.0e-18 {
+                                    [dx_v[0] / l_now, dx_v[1] / l_now, dx_v[2] / l_now]
+                                } else {
+                                    [0.0, 0.0, 1.0]
+                                };
+                                let corr = l_target - l_now;
+                                let p_cand = [
+                                    pos[pi][0] - f_p * corr * u[0],
+                                    pos[pi][1] - f_p * corr * u[1],
+                                    pos[pi][2] - f_p * corr * u[2],
+                                ];
+                                let q_cand = [
+                                    pos[i][0] + f_i * corr * u[0],
+                                    pos[i][1] + f_i * corr * u[1],
+                                    pos[i][2] + f_i * corr * u[2],
+                                ];
+                                if gz_fin {
+                                    let r_p_floor = if hot_nodes[pi].is_hydro {
+                                        radii[pi]
+                                    } else {
+                                        cold_nodes[pi].r0
+                                    };
+                                    let z_floor_p = ground_z_m + r_p_floor;
+                                    let z_floor_i = ground_z_m + r_target;
+                                    if dynamic_p {
+                                        let dz_bed = (z_floor_p - p_cand[2])
+                                            .max(z_floor_i - q_cand[2])
+                                            .max(0.0);
+                                        pos[pi] = [p_cand[0], p_cand[1], p_cand[2] + dz_bed];
+                                        pos[i] = [q_cand[0], q_cand[1], q_cand[2] + dz_bed];
+                                    } else if q_cand[2] >= z_floor_i {
+                                        pos[i] = q_cand;
+                                    } else {
+                                        let dz_min = z_floor_i - pos[pi][2];
+                                        if dz_min.abs() <= l_target {
+                                            let r_xy_t = libm::sqrt(
+                                                (l_target * l_target - dz_min * dz_min).max(0.0),
+                                            );
+                                            let d_xy = libm::sqrt(dx_xy2);
+                                            pos[i] = if d_xy > 1.0e-18 {
+                                                [
+                                                    pos[pi][0] + dx_v[0] * (r_xy_t / d_xy),
+                                                    pos[pi][1] + dx_v[1] * (r_xy_t / d_xy),
+                                                    z_floor_i,
+                                                ]
+                                            } else {
+                                                [pos[pi][0] + r_xy_t, pos[pi][1], z_floor_i]
+                                            };
+                                        } else {
+                                            pos[i] = [q_cand[0], q_cand[1], z_floor_i];
+                                        }
+                                    }
+                                } else {
+                                    pos[pi] = p_cand;
+                                    pos[i] = q_cand;
+                                }
+                                if [
+                                    pos[pi][0].to_bits(),
+                                    pos[pi][1].to_bits(),
+                                    pos[pi][2].to_bits(),
+                                ] != prev_p_bits
+                                {
+                                    changed = true;
+                                }
+                            }
+                        } else if gz_fin {
+                            pos[i][2] = select_max(pos[i][2], ground_z_m + radii[i]);
+                        }
+                        if radii[i].to_bits() != prev_r_bits
+                            || [
+                                pos[i][0].to_bits(),
+                                pos[i][1].to_bits(),
+                                pos[i][2].to_bits(),
+                            ] != prev_pos_bits
+                        {
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed && max_rel_err <= 1.0e-13 {
+                    break;
+                }
+            }
+        }
+
+        if let Some(vel) = vel_opt.as_deref_mut() {
+            let inv_dt = 1.0 / DT;
+            for i in 0..n {
+                for k in 0..3 {
+                    let dp = pos[i][k] - init_pos[i][k];
+                    if dp != 0.0 && dp.is_finite() {
+                        let vn = vel[i][k] + dp * inv_dt;
+                        if vn.is_finite() {
+                            vel[i][k] = vn;
+                        }
+                    }
+                }
             }
         }
     }
@@ -4628,7 +7423,8 @@ impl Mechanics {
         use_air: bool,
         node_actuation: &[f64],
         env: &StepEnv,
-    ) {
+        abort_on_breach: bool,
+    ) -> bool {
         let Self {
             pos: pos_vec,
             velocity: vel_vec,
@@ -4675,13 +7471,15 @@ impl Mechanics {
         let use_planar_motor = !c_ref.has_3d_rest;
         let has_hub_edges = c_ref.has_hub_edges;
         let has_jacobi_hinges = c_ref.has_jacobi_hinges;
+        let has_jacobi_struts = c_ref.has_jacobi_struts;
         let hot_nodes = c_ref.hot_nodes_slice();
         let cold_nodes = c_ref.cold_nodes_slice();
         let hot_hinges = c_ref.hot_hinges_slice();
         let hinge_meta = c_ref.hinge_meta_slice();
         let cross_struts = c_ref.struts_slice();
         let webs = c_ref.webs_slice();
-        let n_h = hot_hinges.len();
+
+        let mut acc = [[0.0; 3]; CAP];
 
         if any_hydro {
             for i in 0..n {
@@ -4708,10 +7506,30 @@ impl Mechanics {
         let mut d_inv_arr = [0.0; ECAP];
         let mut inv_dm_arr = [0.0; ECAP];
         let mut buoy_term = [0.0; CAP];
+        let mut r_arr = [0.0; CAP];
         let mut z_floor_arr = [0.0; CAP];
         let mut z_ceil_arr = [0.0; CAP];
+        let has_bounds = HAS_GRAVITY
+            || env.ground_z_m.is_finite()
+            || (!use_air && env.sea_level_m.is_finite());
+        let check_breach = abort_on_breach && !use_air && env.sea_level_m.is_finite();
+        let mut init_pos = [[0.0f64; 3]; CAP];
+        let mut init_vel = [[0.0f64; 3]; CAP];
+        let mut init_rad = [0.0f64; CAP];
+        let (init_ge, init_sc, init_nf) = if check_breach {
+            init_pos[..n].copy_from_slice(pos);
+            init_vel[..n].copy_from_slice(vel);
+            init_rad[..n].copy_from_slice(radii);
+            (
+                *substep_guard_entries,
+                *substep_clamp_count,
+                *substep_nonfinite_recoveries,
+            )
+        } else {
+            (0, 0, 0)
+        };
         let mut const_buoy = 0.0;
-        if HAS_WEBS || HAS_GRAVITY {
+        if HAS_WEBS || HAS_GRAVITY || has_bounds {
             for i in 0..n {
                 let hn = &hot_nodes[i];
                 let cn = &cold_nodes[i];
@@ -4721,34 +7539,95 @@ impl Mechanics {
                     inv_dm_arr[i] = cn.inv_dm;
                 }
                 if HAS_GRAVITY {
+                    let g_eff = if env.gravity_ms2.is_finite() && env.gravity_ms2 > 0.0 {
+                        env.gravity_ms2
+                    } else {
+                        0.0
+                    };
+                    let f_b = rho * cn.vol_m3 * g_eff;
+                    const_buoy += f_b;
+                    let net_g = f_b - hn.mi * g_eff;
+                    buoy_term[i] = if HAS_WEBS { net_g } else { net_g * cn.inv_dm };
+                }
+                if has_bounds {
                     let r_i = if any_hydro && hn.is_hydro {
                         radii[i]
                     } else {
                         cn.r0
                     };
-                    let f_b = rho * cn.vol_m3 * env.gravity_ms2;
-                    const_buoy += f_b;
-                    let net_g = f_b - hn.mi * env.gravity_ms2;
-                    buoy_term[i] = if HAS_WEBS { net_g } else { net_g * cn.inv_dm };
-                    z_floor_arr[i] = env.ground_z_m + r_i;
-                    z_ceil_arr[i] = env.sea_level_m - r_i;
+                    r_arr[i] = r_i;
+                    z_floor_arr[i] = if env.ground_z_m.is_finite() {
+                        env.ground_z_m + r_i
+                    } else {
+                        f64::NEG_INFINITY
+                    };
+                    z_ceil_arr[i] = if !use_air && env.sea_level_m.is_finite() {
+                        env.sea_level_m - r_i
+                    } else {
+                        f64::INFINITY
+                    };
                 }
             }
         }
+
+        let ground_mu = if use_air { env.ground_mu.max(0.0) } else { 0.0 };
 
         let half_rho_par = 0.5 * rho * CD_PAR;
         let half_rho_perp = 0.5 * rho * CD_PERP;
         let inv_mt = c_ref.inv_total_mass;
 
-        let mut acc = [[0.0f64; 3]; CAP];
         let mut ext_force = [[0.0f64; 3]; ECAP];
         let mut web_geom: [(usize, usize, usize, f64, [f64; 3]); WCAP] =
             [(0, 0, 0, 0.0, [0.0; 3]); WCAP];
+        let mut web_geom_overflow: Vec<(usize, usize, usize, f64, [f64; 3])> = Vec::new();
         let mut n_wg = 0usize;
         let mut last_normal = 0.0;
 
+        if has_bounds && n > 0 {
+            let mut all_pz_fin = (0..n).all(|i| pos[i][2].is_finite());
+            if all_pz_fin && (0..n).any(|i| z_floor_arr[i].is_finite() && pos[i][2] < z_floor_arr[i])
+            {
+                let mut z_buf = [0.0f64; CAP];
+                for i in 0..n {
+                    z_buf[i] = pos[i][2];
+                }
+                all_pz_fin = exact_rigid_floor_lift_z(&mut z_buf[..n], &z_floor_arr[..n]);
+                for i in 0..n {
+                    pos[i][2] = z_buf[i];
+                }
+            }
+            if check_breach {
+                if !all_pz_fin
+                    || (0..n).any(|i| {
+                        (z_ceil_arr[i].is_finite() && pos[i][2] > z_ceil_arr[i])
+                            || (env.sea_level_m - pos[i][2]) < r_arr[i]
+                            || (pos[i][2] + r_arr[i]) > env.sea_level_m
+                    })
+                {
+                    pos.copy_from_slice(&init_pos[..n]);
+                    vel.copy_from_slice(&init_vel[..n]);
+                    *substep_guard_entries = init_ge;
+                    *substep_clamp_count = init_sc;
+                    *substep_nonfinite_recoveries = init_nf;
+                    return false;
+                }
+            } else if !use_air
+                && all_pz_fin
+                && (0..n).any(|i| z_ceil_arr[i].is_finite() && pos[i][2] > z_ceil_arr[i])
+            {
+                let mut z_buf = [0.0f64; CAP];
+                for i in 0..n {
+                    z_buf[i] = pos[i][2];
+                }
+                exact_rigid_ceil_drop_z(&mut z_buf[..n], &z_ceil_arr[..n], &z_floor_arr[..n]);
+                for i in 0..n {
+                    pos[i][2] = z_buf[i];
+                }
+            }
+        }
+
         for sub in 0..N_SUB {
-            if HAS_GRAVITY {
+            if has_bounds {
                 last_normal = 0.0;
             }
 
@@ -4800,6 +7679,7 @@ impl Mechanics {
                 }
                 if HAS_WEBS {
                     n_wg = 0;
+                    web_geom_overflow.clear();
                     let mut m_web = [0.0f64; CAP];
                     for &[ia, ib, ic] in webs {
                         let (a, b, c) = (usize::from(ia), usize::from(ib), usize::from(ic));
@@ -4807,7 +7687,7 @@ impl Mechanics {
                         let ac = sub3(pos[c], pos[a]);
                         let cr = cross3(ab, ac);
                         let area2_sq = dot3(cr, cr);
-                        if area2_sq <= 1e-32 {
+                        if !(area2_sq > 1e-32) {
                             continue;
                         }
                         let area2 = libm::sqrt(area2_sq);
@@ -4821,6 +7701,8 @@ impl Mechanics {
                         if n_wg < web_geom.len() {
                             web_geom[n_wg] = (a, b, c, area, normal);
                             n_wg += 1;
+                        } else {
+                            web_geom_overflow.push((a, b, c, area, normal));
                         }
                     }
                     for i in 0..n {
@@ -4833,12 +7715,12 @@ impl Mechanics {
                             } else {
                                 rho * cn.cyl_added_per_rho
                             };
-                            let alpha = (hn.mi + cyl_added + mw + h * cn.c_perp).max(1e-18);
+                            let alpha = select_max(hn.mi + cyl_added + mw + h * cn.c_perp, 1e-18);
                             let inv_a = 1.0 / alpha;
                             let inv_b = hn.inv_a + hn.d_inv;
                             inv_a_arr[i] = inv_a;
                             d_inv_arr[i] = inv_b - inv_a;
-                            inv_dm_arr[i] = h / (hn.mi + cyl_added + mw).max(1e-18);
+                            inv_dm_arr[i] = h / select_max(hn.mi + cyl_added + mw, 1e-18);
                         } else {
                             inv_a_arr[i] = hn.inv_a;
                             d_inv_arr[i] = hn.d_inv;
@@ -4852,7 +7734,7 @@ impl Mechanics {
                 for f in ext_force.iter_mut().take(n) {
                     *f = [0.0; 3];
                 }
-                for &(a, b, c, area, normal) in &web_geom[..n_wg] {
+                for &(a, b, c, area, normal) in web_geom[..n_wg].iter().chain(web_geom_overflow.iter()) {
                     let v_rel = [
                         (vel[a][0] + vel[b][0] + vel[c][0]) * (1.0 / 3.0) - flow[0],
                         (vel[a][1] + vel[b][1] + vel[c][1]) * (1.0 / 3.0) - flow[1],
@@ -4948,326 +7830,79 @@ impl Mechanics {
                 [0.0, 0.0, 1.0]
             };
 
-            // 3. Alternating Gauss-Seidel length + bending hinge projections (matrix-free W_v).
-            let reverse = sub % 2 == 1;
+            // 3. Live nonlinear Hybrid Palindromic SGS4:
+            //    F = P_Js * L_s * P_Jh * L_h * P_Je * L_e;
+            //    F* = L_e* * P_Je * L_h* * P_Jh * L_s* * P_Js.
+            Self::solve_pelagic_edges::<HAS_WEBS, false, false>(
+                n,
+                hot_nodes,
+                &tangents[..n],
+                &inv_a_arr,
+                &d_inv_arr,
+                &target_len[..n],
+                len_comp,
+                pos,
+                &mut acc[..n],
+            );
             if has_hub_edges {
                 for a in &mut acc[..n] {
                     *a = [0.0; 3];
                 }
-            }
-            for k in 1..n {
-                let i = if reverse { n - k } else { k };
-                let p = hot_nodes[i].parent;
-                if p == 255 {
-                    continue;
-                }
-                let pi = usize::from(p);
-                let dx = sub3(pos[i], pos[pi]);
-                let l2 = dot3(dx, dx);
-                if !(l2 >= 1e-30) {
-                    continue;
-                }
-                let l = libm::sqrt(l2);
-                let ti = tangents[i];
-                let (iai, dii) = if HAS_WEBS {
-                    (inv_a_arr[i], d_inv_arr[i])
-                } else {
-                    (hot_nodes[i].inv_a, hot_nodes[i].d_inv)
-                };
-                let ki = dii * dot3(ti, dx);
-                let wi_dx = [iai * dx[0] + ki * ti[0], iai * dx[1] + ki * ti[1], iai * dx[2] + ki * ti[2]];
-                let tp = tangents[pi];
-                let (iap, dip) = if HAS_WEBS {
-                    (inv_a_arr[pi], d_inv_arr[pi])
-                } else {
-                    (hot_nodes[pi].inv_a, hot_nodes[pi].d_inv)
-                };
-                let kp = dip * dot3(tp, dx);
-                let wp_dx = [iap * dx[0] + kp * tp[0], iap * dx[1] + kp * tp[1], iap * dx[2] + kp * tp[2]];
-                let denom_dx = dot3(dx, wi_dx) + dot3(dx, wp_dx) + len_comp * l2;
-                if !(denom_dx > 1e-24 * l2) {
-                    continue;
-                }
-                let lambda = l * (l - target_len[i]) / denom_dx;
-                let ejw = hot_nodes[i].edge_jacobi_w;
-                if has_hub_edges && ejw < 0.999 {
-                    let s = ejw * lambda;
-                    acc[i][0] -= s * wi_dx[0];
-                    acc[i][1] -= s * wi_dx[1];
-                    acc[i][2] -= s * wi_dx[2];
-                    acc[pi][0] += s * wp_dx[0];
-                    acc[pi][1] += s * wp_dx[1];
-                    acc[pi][2] += s * wp_dx[2];
-                } else {
-                    pos[i][0] -= lambda * wi_dx[0];
-                    pos[i][1] -= lambda * wi_dx[1];
-                    pos[i][2] -= lambda * wi_dx[2];
-                    pos[pi][0] += lambda * wp_dx[0];
-                    pos[pi][1] += lambda * wp_dx[1];
-                    pos[pi][2] += lambda * wp_dx[2];
-                }
-            }
-            if has_hub_edges {
+                Self::solve_pelagic_edges::<HAS_WEBS, false, true>(
+                    n,
+                    hot_nodes,
+                    &tangents[..n],
+                    &inv_a_arr,
+                    &d_inv_arr,
+                    &target_len[..n],
+                    len_comp,
+                    pos,
+                    &mut acc[..n],
+                );
                 for i in 0..n {
                     pos[i][0] += acc[i][0];
                     pos[i][1] += acc[i][1];
                     pos[i][2] += acc[i][2];
                 }
             }
-
+            Self::solve_pelagic_hinges::<HAS_WEBS, false, false>(
+                hot_hinges,
+                hot_nodes,
+                &tangents[..n],
+                &inv_a_arr,
+                &d_inv_arr,
+                hinge_comp,
+                use_planar_motor,
+                plane_n,
+                &body_rot,
+                pos,
+                &mut acc[..n],
+            );
             if has_jacobi_hinges {
                 for a in &mut acc[..n] {
                     *a = [0.0; 3];
                 }
-            }
-            for k in 0..n_h {
-                let hg = hot_hinges[if reverse { n_h - 1 - k } else { k }];
-                let (a, b, c) = (usize::from(hg.a), usize::from(hg.b), usize::from(hg.c));
-                let u = sub3(pos[a], pos[b]);
-                let v = sub3(pos[c], pos[b]);
-                let u2 = dot3(u, u);
-                let v2 = dot3(v, v);
-                if !(u2 >= 1e-24 && v2 >= 1e-24) {
-                    continue;
-                }
-                let u2v2 = u2 * v2;
-                if !(u2v2 >= 1e-48) {
-                    continue;
-                }
-                let uv_dot = -dot3(u, v);
-                let w = cross3(v, u);
-                let w2 = dot3(w, w);
-                let comp = if hg.is_root_ring { 4.0 * hinge_comp } else { hinge_comp };
-                let (iaa, dia) = if HAS_WEBS {
-                    (inv_a_arr[a], d_inv_arr[a])
-                } else {
-                    (hot_nodes[a].inv_a, hot_nodes[a].d_inv)
-                };
-                let (iab, dib) = if HAS_WEBS {
-                    (inv_a_arr[b], d_inv_arr[b])
-                } else {
-                    (hot_nodes[b].inv_a, hot_nodes[b].d_inv)
-                };
-                let (iac, dic) = if HAS_WEBS {
-                    (inv_a_arr[c], d_inv_arr[c])
-                } else {
-                    (hot_nodes[c].inv_a, hot_nodes[c].d_inv)
-                };
-                let ta = tangents[a];
-                let tb = tangents[b];
-                let tc = tangents[c];
-                let (err, raw_lt, wa_t, wb_t, wc_t) = if use_planar_motor && !hg.unsigned_3d {
-                    let n_use = if dot3(hg.n_active, plane_n) < 0.0 {
-                        [-plane_n[0], -plane_n[1], -plane_n[2]]
-                    } else {
-                        plane_n
-                    };
-                    let Some((err, [g_a, g_b, g_c])) =
-                        projected_plane_hinge_grad(u, v, u2, v2, n_use, hg.target)
-                    else {
-                        continue;
-                    };
-                    let ka = dia * dot3(ta, g_a);
-                    let wa = [
-                        iaa * g_a[0] + ka * ta[0],
-                        iaa * g_a[1] + ka * ta[1],
-                        iaa * g_a[2] + ka * ta[2],
-                    ];
-                    let kb = dib * dot3(tb, g_b);
-                    let wb = [
-                        iab * g_b[0] + kb * tb[0],
-                        iab * g_b[1] + kb * tb[1],
-                        iab * g_b[2] + kb * tb[2],
-                    ];
-                    let kc = dic * dot3(tc, g_c);
-                    let wc = [
-                        iac * g_c[0] + kc * tc[0],
-                        iac * g_c[1] + kc * tc[1],
-                        iac * g_c[2] + kc * tc[2],
-                    ];
-                    let denom = dot3(g_a, wa) + dot3(g_b, wb) + dot3(g_c, wc) + comp;
-                    if !(denom > 1e-24 && denom.is_finite()) {
-                        continue;
-                    }
-                    (err, -err / denom, wa, wb, wc)
-                } else {
-                    if w2 <= 1e-8 * u2v2 {
-                        Self::step_hinge_collinear_cold(
-                            u,
-                            v,
-                            u2,
-                            v2,
-                            uv_dot,
-                            hg.n_active,
-                            &body_rot,
-                            hg.target,
-                            hg.unsigned_3d,
-                            comp,
-                            has_jacobi_hinges,
-                            hg.jacobi_w,
-                            a,
-                            b,
-                            c,
-                            iaa,
-                            dia,
-                            iab,
-                            dib,
-                            iac,
-                            dic,
-                            ta,
-                            tb,
-                            tc,
-                            pos,
-                            &mut acc[..n],
-                        );
-                        continue;
-                    }
-                    let inv_u2v2 = 1.0 / u2v2;
-                    let w_len = libm::sqrt(w2);
-                    let lu_lv = libm::sqrt(u2v2);
-                    let inv_u2 = v2 * inv_u2v2;
-                    let inv_v2 = u2 * inv_u2v2;
-                    let ca = cross3(w, u);
-                    let cc = cross3(w, v);
-                    let g_a_t = [-ca[0] * inv_u2, -ca[1] * inv_u2, -ca[2] * inv_u2];
-                    let g_c_t = [cc[0] * inv_v2, cc[1] * inv_v2, cc[2] * inv_v2];
-                    let g_b_t = [
-                        -(g_a_t[0] + g_c_t[0]),
-                        -(g_a_t[1] + g_c_t[1]),
-                        -(g_a_t[2] + g_c_t[2]),
-                    ];
-                    let ka_t = dia * dot3(ta, g_a_t);
-                    let wa_t = [
-                        iaa * g_a_t[0] + ka_t * ta[0],
-                        iaa * g_a_t[1] + ka_t * ta[1],
-                        iaa * g_a_t[2] + ka_t * ta[2],
-                    ];
-                    let kb_t = dib * dot3(tb, g_b_t);
-                    let wb_t = [
-                        iab * g_b_t[0] + kb_t * tb[0],
-                        iab * g_b_t[1] + kb_t * tb[1],
-                        iab * g_b_t[2] + kb_t * tb[2],
-                    ];
-                    let kc_t = dic * dot3(tc, g_c_t);
-                    let wc_t = [
-                        iac * g_c_t[0] + kc_t * tc[0],
-                        iac * g_c_t[1] + kc_t * tc[1],
-                        iac * g_c_t[2] + kc_t * tc[2],
-                    ];
-                    let denom_t_mass =
-                        dot3(g_a_t, wa_t) + dot3(g_b_t, wb_t) + dot3(g_c_t, wc_t) + w2 * comp;
-                    if !(denom_t_mass > 1e-24 * w2 && denom_t_mass.is_finite()) {
-                        continue;
-                    }
-                    let denom_ang = if uv_dot >= 0.0 {
-                        lu_lv + uv_dot
-                    } else {
-                        lu_lv - uv_dot
-                    };
-                    let (err, inv_dm) = if hg.unsigned_3d {
-                        let inv_both = 1.0 / (denom_ang * denom_t_mass);
-                        let inv_da = denom_t_mass * inv_both;
-                        let inv_dm = denom_ang * inv_both;
-                        let t_arg = (w_len * inv_da).clamp(0.0, 1.0);
-                        let theta = if uv_dot >= 0.0 {
-                            2.0 * fast_atan_01(t_arg)
-                        } else {
-                            std::f64::consts::PI - 2.0 * fast_atan_01(t_arg)
-                        };
-                        (theta - hg.target, inv_dm)
-                    } else {
-                        let w_da = w_len * denom_ang;
-                        let inv_all = 1.0 / (w_da * denom_t_mass);
-                        let inv_dm = w_da * inv_all;
-                        let inv_w_da = denom_t_mass * inv_all;
-                        let inv_w = denom_ang * inv_w_da;
-                        let inv_da = w_len * inv_w_da;
-                        let bh_dot_n = dot3(w, hg.n_active) * inv_w;
-                        let t_arg = (w_len * inv_da).clamp(0.0, 1.0);
-                        let theta = if uv_dot >= 0.0 {
-                            2.0 * fast_atan_01(t_arg)
-                        } else {
-                            std::f64::consts::PI - 2.0 * fast_atan_01(t_arg)
-                        };
-                        if uv_dot > 0.0 && w2 < 0.02 * u2v2 && bh_dot_n.abs() < 0.5 {
-                            let (err_c, [ga_c, gb_c, gc_c]) = hinge_out_of_plane_cold(
-                                u,
-                                v,
-                                inv_u2,
-                                inv_v2,
-                                w,
-                                inv_w,
-                                theta,
-                                hg.n_active,
-                                hg.target,
-                            );
-                            Self::apply_hinge_grad_cold(
-                                err_c,
-                                ga_c,
-                                gb_c,
-                                gc_c,
-                                comp,
-                                has_jacobi_hinges,
-                                hg.jacobi_w,
-                                a,
-                                b,
-                                c,
-                                iaa,
-                                dia,
-                                iab,
-                                dib,
-                                iac,
-                                dic,
-                                ta,
-                                tb,
-                                tc,
-                                pos,
-                                &mut acc[..n],
-                            );
-                            continue;
-                        }
-                        (theta - hg.target * bh_dot_n, inv_dm)
-                    };
-                    (err, (-err * w_len) * inv_dm, wa_t, wb_t, wc_t)
-                };
-                let lambda_t = if err.abs() <= 0.20 {
-                    raw_lt
-                } else {
-                    capped_hinge_step_cold(raw_lt, wa_t, wb_t, wc_t)
-                };
-                if has_jacobi_hinges && hg.jacobi_w < 0.999 {
-                    let s = hg.jacobi_w * lambda_t;
-                    acc[a][0] += s * wa_t[0];
-                    acc[a][1] += s * wa_t[1];
-                    acc[a][2] += s * wa_t[2];
-                    acc[b][0] += s * wb_t[0];
-                    acc[b][1] += s * wb_t[1];
-                    acc[b][2] += s * wb_t[2];
-                    acc[c][0] += s * wc_t[0];
-                    acc[c][1] += s * wc_t[1];
-                    acc[c][2] += s * wc_t[2];
-                } else {
-                    pos[a][0] += lambda_t * wa_t[0];
-                    pos[a][1] += lambda_t * wa_t[1];
-                    pos[a][2] += lambda_t * wa_t[2];
-                    pos[b][0] += lambda_t * wb_t[0];
-                    pos[b][1] += lambda_t * wb_t[1];
-                    pos[b][2] += lambda_t * wb_t[2];
-                    pos[c][0] += lambda_t * wc_t[0];
-                    pos[c][1] += lambda_t * wc_t[1];
-                    pos[c][2] += lambda_t * wc_t[2];
-                }
-            }
-            if has_jacobi_hinges {
+                Self::solve_pelagic_hinges::<HAS_WEBS, false, true>(
+                    hot_hinges,
+                    hot_nodes,
+                    &tangents[..n],
+                    &inv_a_arr,
+                    &d_inv_arr,
+                    hinge_comp,
+                    use_planar_motor,
+                    plane_n,
+                    &body_rot,
+                    pos,
+                    &mut acc[..n],
+                );
                 for i in 0..n {
                     pos[i][0] += acc[i][0];
                     pos[i][1] += acc[i][1];
                     pos[i][2] += acc[i][2];
                 }
             }
-
             if !cross_struts.is_empty() {
-                Self::solve_pelagic_struts_cold(
+                Self::solve_pelagic_struts_cold::<false, false>(
                     cross_struts,
                     &strut_targets,
                     n_cached_struts,
@@ -5282,22 +7917,219 @@ impl Mechanics {
                     strut_comp,
                     any_hydro,
                     pos,
+                    &mut acc[..n],
+                );
+                if has_jacobi_struts {
+                    for a in &mut acc[..n] {
+                        *a = [0.0; 3];
+                    }
+                    Self::solve_pelagic_struts_cold::<false, true>(
+                        cross_struts,
+                        &strut_targets,
+                        n_cached_struts,
+                        &target_len[..n],
+                        hot_hinges,
+                        hinge_meta,
+                        hot_nodes,
+                        &tangents[..n],
+                        &inv_a_arr[..ECAP.min(n)],
+                        &d_inv_arr[..ECAP.min(n)],
+                        HAS_WEBS,
+                        strut_comp,
+                        any_hydro,
+                        pos,
+                        &mut acc[..n],
+                    );
+                    for i in 0..n {
+                        pos[i][0] += acc[i][0];
+                        pos[i][1] += acc[i][1];
+                        pos[i][2] += acc[i][2];
+                    }
+                    for a in &mut acc[..n] {
+                        *a = [0.0; 3];
+                    }
+                    Self::solve_pelagic_struts_cold::<true, true>(
+                        cross_struts,
+                        &strut_targets,
+                        n_cached_struts,
+                        &target_len[..n],
+                        hot_hinges,
+                        hinge_meta,
+                        hot_nodes,
+                        &tangents[..n],
+                        &inv_a_arr[..ECAP.min(n)],
+                        &d_inv_arr[..ECAP.min(n)],
+                        HAS_WEBS,
+                        strut_comp,
+                        any_hydro,
+                        pos,
+                        &mut acc[..n],
+                    );
+                    for i in 0..n {
+                        pos[i][0] += acc[i][0];
+                        pos[i][1] += acc[i][1];
+                        pos[i][2] += acc[i][2];
+                    }
+                }
+                Self::solve_pelagic_struts_cold::<true, false>(
+                    cross_struts,
+                    &strut_targets,
+                    n_cached_struts,
+                    &target_len[..n],
+                    hot_hinges,
+                    hinge_meta,
+                    hot_nodes,
+                    &tangents[..n],
+                    &inv_a_arr[..ECAP.min(n)],
+                    &d_inv_arr[..ECAP.min(n)],
+                    HAS_WEBS,
+                    strut_comp,
+                    any_hydro,
+                    pos,
+                    &mut acc[..n],
                 );
             }
+            if has_jacobi_hinges {
+                for a in &mut acc[..n] {
+                    *a = [0.0; 3];
+                }
+                Self::solve_pelagic_hinges::<HAS_WEBS, true, true>(
+                    hot_hinges,
+                    hot_nodes,
+                    &tangents[..n],
+                    &inv_a_arr,
+                    &d_inv_arr,
+                    hinge_comp,
+                    use_planar_motor,
+                    plane_n,
+                    &body_rot,
+                    pos,
+                    &mut acc[..n],
+                );
+                for i in 0..n {
+                    pos[i][0] += acc[i][0];
+                    pos[i][1] += acc[i][1];
+                    pos[i][2] += acc[i][2];
+                }
+            }
+            Self::solve_pelagic_hinges::<HAS_WEBS, true, false>(
+                hot_hinges,
+                hot_nodes,
+                &tangents[..n],
+                &inv_a_arr,
+                &d_inv_arr,
+                hinge_comp,
+                use_planar_motor,
+                plane_n,
+                &body_rot,
+                pos,
+                &mut acc[..n],
+            );
+            if has_hub_edges {
+                for a in &mut acc[..n] {
+                    *a = [0.0; 3];
+                }
+                Self::solve_pelagic_edges::<HAS_WEBS, true, true>(
+                    n,
+                    hot_nodes,
+                    &tangents[..n],
+                    &inv_a_arr,
+                    &d_inv_arr,
+                    &target_len[..n],
+                    len_comp,
+                    pos,
+                    &mut acc[..n],
+                );
+                for i in 0..n {
+                    pos[i][0] += acc[i][0];
+                    pos[i][1] += acc[i][1];
+                    pos[i][2] += acc[i][2];
+                }
+            }
+            Self::solve_pelagic_edges::<HAS_WEBS, true, false>(
+                n,
+                hot_nodes,
+                &tangents[..n],
+                &inv_a_arr,
+                &d_inv_arr,
+                &target_len[..n],
+                len_comp,
+                pos,
+                &mut acc[..n],
+            );
 
-            // 3b & 4. Fused seabed/surface meniscus clamp + velocity derivation; fast COM-relative guard.
+            // 3b & 4. Seabed/surface meniscus clamp + velocity derivation.
             let mut fast_trip = false;
             for i in 0..n {
-                if HAS_GRAVITY {
+                if has_bounds {
                     let z_floor = z_floor_arr[i];
-                    if pos[i][2] < z_floor {
-                        let pen = z_floor - pos[i][2];
-                        pos[i][2] = z_floor;
-                        last_normal += hot_nodes[i].mi * (pen * inv_h2 + env.gravity_ms2);
-                    } else {
-                        let z_ceil = z_ceil_arr[i];
-                        if pos[i][2] > z_ceil {
-                            pos[i][2] = z_ceil;
+                    let z_ceil = z_ceil_arr[i];
+                    let mut pz_i = pos[i][2];
+                    let mut pz_fin = pz_i.is_finite();
+                    let mut old_fin = old_pos[i][2].is_finite();
+                    let old_below = old_fin && old_pos[i][2] < z_floor;
+                    if pz_fin && (pz_i < z_floor || old_below) {
+                        let pen = if old_below {
+                            select_max(old_pos[i][2] - pz_i, 0.0)
+                        } else {
+                            z_floor - pz_i
+                        };
+                        let up_dz = if old_below {
+                            select_max(pz_i - old_pos[i][2], 0.0)
+                        } else {
+                            0.0
+                        };
+                        pz_i = z_floor + up_dz;
+                        pos[i][2] = pz_i;
+                        if old_below {
+                            old_pos[i][2] = z_floor;
+                        }
+                        if pen > 0.0 {
+                            last_normal += hot_nodes[i].mi * (pen * inv_h2);
+                            if ground_mu > 0.0 {
+                                let dx_f = pos[i][0] - old_pos[i][0];
+                                let dy_f = pos[i][1] - old_pos[i][1];
+                                let slip = libm::sqrt(dx_f * dx_f + dy_f * dy_f);
+                                if slip > 1e-15 {
+                                    let max_corr = ground_mu * pen;
+                                    let corr = select_min(slip, max_corr) / slip;
+                                    pos[i][0] -= dx_f * corr;
+                                    pos[i][1] -= dy_f * corr;
+                                }
+                            }
+                        }
+                        pz_fin = pz_i.is_finite();
+                        old_fin = old_pos[i][2].is_finite();
+                    }
+                    let old_above = old_fin && old_pos[i][2] > z_ceil;
+                    if pz_fin
+                        && (pz_i > z_ceil
+                            || old_above
+                            || (check_breach
+                                && ((env.sea_level_m - pz_i) < r_arr[i]
+                                    || (pz_i + r_arr[i]) > env.sea_level_m)))
+                    {
+                        if check_breach {
+                            pos.copy_from_slice(&init_pos[..n]);
+                            vel.copy_from_slice(&init_vel[..n]);
+                            radii.copy_from_slice(&init_rad[..n]);
+                            *substep_guard_entries = init_ge;
+                            *substep_clamp_count = init_sc;
+                            *substep_nonfinite_recoveries = init_nf;
+                            return false;
+                        }
+                        let down_dz = if old_above {
+                            select_max(old_pos[i][2] - pz_i, 0.0)
+                        } else {
+                            0.0
+                        };
+                        let mut pz_c = z_ceil - down_dz;
+                        if pz_c < z_floor {
+                            pz_c = z_floor;
+                        }
+                        pos[i][2] = pz_c;
+                        if old_above {
+                            old_pos[i][2] = z_ceil;
                         }
                     }
                 }
@@ -5310,8 +8142,8 @@ impl Mechanics {
                 }
                 vel[i] = [dx * inv_h, dy * inv_h, dz * inv_h];
             }
-            if fast_trip
-                && maybe_clamp_substep_rel_cold(
+            if fast_trip {
+                let grav_clamp = maybe_clamp_substep_rel_cold(
                     substep_guard_entries,
                     substep_clamp_count,
                     substep_nonfinite_recoveries,
@@ -5321,27 +8153,80 @@ impl Mechanics {
                     hot_nodes,
                     inv_mt,
                     inv_h,
-                )
-                && HAS_GRAVITY
-            {
-                Self::clamp_substep_gravity_cold(
-                    n,
-                    &z_floor_arr[..n],
-                    &z_ceil_arr[..n],
-                    &old_pos[..n],
-                    pos,
-                    vel,
-                    inv_h,
                 );
+                if check_breach
+                    && (0..n).any(|i| {
+                        pos[i][2].is_finite()
+                            && (pos[i][2] > z_ceil_arr[i]
+                                || (env.sea_level_m - pos[i][2]) < r_arr[i]
+                                || (pos[i][2] + r_arr[i]) > env.sea_level_m)
+                    })
+                {
+                    pos.copy_from_slice(&init_pos[..n]);
+                    vel.copy_from_slice(&init_vel[..n]);
+                    radii.copy_from_slice(&init_rad[..n]);
+                    *substep_guard_entries = init_ge;
+                    *substep_clamp_count = init_sc;
+                    *substep_nonfinite_recoveries = init_nf;
+                    return false;
+                }
+                if grav_clamp && has_bounds {
+                    let inf_ceil = [f64::INFINITY; CAP];
+                    let zc_arg = if check_breach {
+                        &inf_ceil[..n]
+                    } else {
+                        &z_ceil_arr[..n]
+                    };
+                    Self::clamp_substep_gravity_cold(
+                        n,
+                        &z_floor_arr[..n],
+                        zc_arg,
+                        &old_pos[..n],
+                        pos,
+                        vel,
+                        inv_h,
+                    );
+                    if check_breach
+                        && (0..n).any(|i| {
+                            pos[i][2].is_finite()
+                                && (pos[i][2] > z_ceil_arr[i]
+                                    || (env.sea_level_m - pos[i][2]) < r_arr[i]
+                                    || (pos[i][2] + r_arr[i]) > env.sea_level_m)
+                        })
+                    {
+                        pos.copy_from_slice(&init_pos[..n]);
+                        vel.copy_from_slice(&init_vel[..n]);
+                        radii.copy_from_slice(&init_rad[..n]);
+                        *substep_guard_entries = init_ge;
+                        *substep_clamp_count = init_sc;
+                        *substep_nonfinite_recoveries = init_nf;
+                        return false;
+                    }
+                }
             }
         }
 
         if any_hydro {
-            Self::update_hydro_radii_cold(c_ref, pos, radii, n);
+            Self::update_hydro_radii_cold(c_ref, pos, Some(vel), radii, n, env.ground_z_m);
+            if check_breach
+                && (0..n).any(|i| {
+                    pos[i][2].is_finite()
+                        && !node_fully_submerged(pos[i][2], radii[i], env.sea_level_m)
+                })
+            {
+                pos.copy_from_slice(&init_pos[..n]);
+                vel.copy_from_slice(&init_vel[..n]);
+                radii.copy_from_slice(&init_rad[..n]);
+                *substep_guard_entries = init_ge;
+                *substep_clamp_count = init_sc;
+                *substep_nonfinite_recoveries = init_nf;
+                return false;
+            }
         }
 
         *last_contact_normal_n = last_normal;
         *last_buoyancy_n = if HAS_GRAVITY { const_buoy } else { 0.0 };
+        true
     }
 
     #[inline(always)]
@@ -5355,6 +8240,62 @@ impl Mechanics {
             crate::simd2::prefetch_t0(self.pos.as_ptr());
             crate::simd2::prefetch_t0(self.velocity.as_ptr());
         }
+        if !self.radii.is_empty() {
+            crate::simd2::prefetch_t0(self.radii.as_ptr());
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn post_floor_lift_within_limit(
+        &self,
+        n: usize,
+        ground_z_m: f64,
+        sea_level_opt: Option<f64>,
+    ) -> bool {
+        if !ground_z_m.is_finite() {
+            return true;
+        }
+        let Some(c) = self.cache.as_deref() else {
+            return false;
+        };
+        if n > MAX_NODES {
+            return false;
+        }
+        let hot = c.hot_nodes_slice();
+        let cold = c.cold_nodes_slice();
+        let mut z_buf = [0.0f64; MAX_NODES];
+        let mut zf_buf = [0.0f64; MAX_NODES];
+        let mut r_buf = [0.0f64; MAX_NODES];
+        for i in 0..n {
+            let pz = self.pos[i][2];
+            if !pz.is_finite() {
+                return false;
+            }
+            let r_i = if c.any_hydro && hot[i].is_hydro {
+                self.radii[i]
+            } else {
+                cold[i].r0
+            };
+            let zf = ground_z_m + r_i;
+            if !zf.is_finite() {
+                return false;
+            }
+            z_buf[i] = pz;
+            zf_buf[i] = zf;
+            r_buf[i] = r_i;
+        }
+        if !exact_rigid_floor_lift_z(&mut z_buf[..n], &zf_buf[..n]) {
+            return false;
+        }
+        if let Some(sea_level_m) = sea_level_opt {
+            for i in 0..n {
+                if !node_fully_submerged(z_buf[i], r_buf[i], sea_level_m) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Pack broad compatibility key + exact ordered topology signature `(pair_key_base, topo_sig)`
@@ -5379,15 +8320,45 @@ impl Mechanics {
         if c.pair_key_base == u32::MAX {
             return None;
         }
-        let cold = c.cold_nodes_slice();
-        let z_lim = sea_level_m + 1e-9;
+        if c.n_webs > 0 {
+            if !sea_level_m.is_finite() || !(ground_z_m < sea_level_m) {
+                return None;
+            }
+            for i in 0..n {
+                let r_i = self.radii[i];
+                let pz = self.pos[i][2];
+                if !(r_i.is_finite()
+                    && r_i > 1e-12
+                    && pz.is_finite()
+                    && (ground_z_m + 2.0 * r_i) < sea_level_m
+                    && (pz + r_i) < sea_level_m)
+                {
+                    return None;
+                }
+            }
+            return Some((c.pair_key_base, c.topo_sig));
+        }
+        let gz_fin = ground_z_m.is_finite();
+        let mut any_floor_pen = false;
         if !c.any_hydro {
             if !(ground_z_m + 2.0 * c.max_r0 < sea_level_m) {
                 return None;
             }
             for i in 0..n {
-                if !(self.pos[i][2] + cold[i].r0 <= z_lim) {
+                let r_i = c.r0_inline[i];
+                let pz = self.pos[i][2];
+                let z_ceil = if sea_level_m.is_finite() {
+                    sea_level_m - r_i
+                } else {
+                    sea_level_m
+                };
+                if !(node_fully_submerged(pz, r_i, sea_level_m)
+                    && (!gz_fin || ground_z_m + r_i <= z_ceil))
+                {
                     return None;
+                }
+                if gz_fin && pz < ground_z_m + r_i {
+                    any_floor_pen = true;
                 }
             }
         } else {
@@ -5396,15 +8367,118 @@ impl Mechanics {
                 let r_i = if hot[i].is_hydro {
                     self.radii[i]
                 } else {
-                    cold[i].r0
+                    c.r0_inline[i]
                 };
                 let pz = self.pos[i][2];
-                if !(pz + r_i <= z_lim && ground_z_m + 2.0 * r_i < sea_level_m) {
+                let z_ceil = if sea_level_m.is_finite() {
+                    sea_level_m - r_i
+                } else {
+                    sea_level_m
+                };
+                if !(node_fully_submerged(pz, r_i, sea_level_m)
+                    && ground_z_m + 2.0 * r_i < sea_level_m
+                    && (!gz_fin || ground_z_m + r_i <= z_ceil))
+                {
                     return None;
+                }
+                if gz_fin && pz < ground_z_m + r_i {
+                    any_floor_pen = true;
                 }
             }
         }
+        if any_floor_pen && !self.post_floor_lift_within_limit(n, ground_z_m, Some(sea_level_m)) {
+            return None;
+        }
         Some((c.pair_key_base, c.topo_sig))
+    }
+
+    /// Pack structural/single-medium compatibility key + exact ordered topology signature
+    /// `(pair_key, topo_sig)` for both submerged pelagic (`ground_mu == 0`, bit 31 = 0) and
+    /// dry-land/aerial (`ground_z_m >= sea_level_m`, bit 31 = 1) single-medium XPBD batching.
+    #[inline]
+    pub fn single_medium_pair_keys(
+        &mut self,
+        g: &Graph,
+        n: usize,
+        ground_z_m: f64,
+        sea_level_m: f64,
+        ground_mu: f64,
+        gravity_ms2: f64,
+    ) -> Option<(u32, u64)> {
+        if !(gravity_ms2.is_finite() && gravity_ms2 > 0.0) {
+            return None;
+        }
+        if ground_mu == 0.0 && ground_z_m < sea_level_m {
+            return self.pelagic_pair_keys(g, n, ground_z_m, sea_level_m);
+        }
+        if !(ground_z_m.is_finite()
+            && ground_z_m >= sea_level_m
+            && ground_mu.is_finite()
+            && ground_mu >= 0.0)
+        {
+            return None;
+        }
+        if !(2..=INLINE_NODES).contains(&n)
+            || self.pos.len() < n
+            || self.velocity.len() < n
+            || self.radii.len() < n
+        {
+            return None;
+        }
+        self.ensure_cache(g, n);
+        let c = self.cache.as_deref()?;
+        if c.pair_key_base == u32::MAX {
+            return None;
+        }
+        let z_min = sea_level_m - 1e-9;
+        let mut any_floor_pen = false;
+        if c.n_webs > 0 {
+            let sl_fin = sea_level_m.is_finite();
+            for i in 0..n {
+                let r_i = self.radii[i];
+                let pz = self.pos[i][2];
+                if !(r_i.is_finite()
+                    && r_i > 1e-12
+                    && pz.is_finite()
+                    && (!sl_fin
+                        || ((sea_level_m - pz) <= -r_i && (pz - r_i) > sea_level_m)))
+                {
+                    return None;
+                }
+            }
+        } else if !c.any_hydro {
+            for i in 0..n {
+                let r_i = c.r0_inline[i];
+                let pz = self.pos[i][2];
+                if !(pz - r_i >= z_min) {
+                    return None;
+                }
+                if pz < ground_z_m + r_i {
+                    any_floor_pen = true;
+                }
+            }
+        } else {
+            let hot = c.hot_nodes_slice();
+            for i in 0..n {
+                let r_i = if hot[i].is_hydro {
+                    self.radii[i]
+                } else {
+                    c.r0_inline[i]
+                };
+                let pz = self.pos[i][2];
+                if !(pz - r_i >= z_min) {
+                    return None;
+                }
+                if pz < ground_z_m + r_i {
+                    any_floor_pen = true;
+                }
+            }
+        }
+        if c.n_webs == 0 && any_floor_pen && !self.post_floor_lift_within_limit(n, ground_z_m, None)
+        {
+            return None;
+        }
+        Some((c.pair_key_base | (1u32 << 31), c.topo_sig))
     }
 
     /// Pack structural/submergence compatibility key for 2-body SIMD pelagic pairing (`None` if
@@ -5421,337 +8495,7 @@ impl Mechanics {
             .map(|(k, _)| k)
     }
 
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn step_pelagic_edge_scalar_one(
-        i: usize,
-        p: u8,
-        target_l: f64,
-        len_comp: f64,
-        has_webs: bool,
-        has_hub_edges: bool,
-        hot_nodes: &[HotNode],
-        tangents: &[[f64; 3]],
-        inv_a_arr: &[f64],
-        d_inv_arr: &[f64],
-        pos: &mut [[f64; 3]],
-        acc: &mut [[f64; 3]],
-    ) {
-        if p == 255 {
-            return;
-        }
-        let pi = usize::from(p);
-        let dx = sub3(pos[i], pos[pi]);
-        let l2 = dot3(dx, dx);
-        if !(l2 >= 1e-30) {
-            return;
-        }
-        let l = libm::sqrt(l2);
-        let ti = tangents[i];
-        let (iai, dii) = if has_webs {
-            (inv_a_arr[i], d_inv_arr[i])
-        } else {
-            (hot_nodes[i].inv_a, hot_nodes[i].d_inv)
-        };
-        let ki = dii * dot3(ti, dx);
-        let wi_dx = [
-            iai * dx[0] + ki * ti[0],
-            iai * dx[1] + ki * ti[1],
-            iai * dx[2] + ki * ti[2],
-        ];
-        let tp = tangents[pi];
-        let (iap, dip) = if has_webs {
-            (inv_a_arr[pi], d_inv_arr[pi])
-        } else {
-            (hot_nodes[pi].inv_a, hot_nodes[pi].d_inv)
-        };
-        let kp = dip * dot3(tp, dx);
-        let wp_dx = [
-            iap * dx[0] + kp * tp[0],
-            iap * dx[1] + kp * tp[1],
-            iap * dx[2] + kp * tp[2],
-        ];
-        let denom_dx = dot3(dx, wi_dx) + dot3(dx, wp_dx) + len_comp * l2;
-        if !(denom_dx > 1e-24 * l2) {
-            return;
-        }
-        let lambda = l * (l - target_l) / denom_dx;
-        let ejw = hot_nodes[i].edge_jacobi_w;
-        if has_hub_edges && ejw < 0.999 {
-            let s = ejw * lambda;
-            acc[i][0] -= s * wi_dx[0];
-            acc[i][1] -= s * wi_dx[1];
-            acc[i][2] -= s * wi_dx[2];
-            acc[pi][0] += s * wp_dx[0];
-            acc[pi][1] += s * wp_dx[1];
-            acc[pi][2] += s * wp_dx[2];
-        } else {
-            pos[i][0] -= lambda * wi_dx[0];
-            pos[i][1] -= lambda * wi_dx[1];
-            pos[i][2] -= lambda * wi_dx[2];
-            pos[pi][0] += lambda * wp_dx[0];
-            pos[pi][1] += lambda * wp_dx[1];
-            pos[pi][2] += lambda * wp_dx[2];
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn step_pelagic_hinge_scalar_one(
-        hg: &HotHinge,
-        hinge_comp: f64,
-        has_webs: bool,
-        has_jacobi_hinges: bool,
-        use_planar_motor: bool,
-        plane_n: [f64; 3],
-        body_rot: &Mat3,
-        hot_nodes: &[HotNode],
-        tangents: &[[f64; 3]],
-        inv_a_arr: &[f64],
-        d_inv_arr: &[f64],
-        pos: &mut [[f64; 3]],
-        acc: &mut [[f64; 3]],
-    ) {
-        let (a, b, c) = (usize::from(hg.a), usize::from(hg.b), usize::from(hg.c));
-        let u = sub3(pos[a], pos[b]);
-        let v = sub3(pos[c], pos[b]);
-        let u2 = dot3(u, u);
-        let v2 = dot3(v, v);
-        if !(u2 >= 1e-24 && v2 >= 1e-24) {
-            return;
-        }
-        let u2v2 = u2 * v2;
-        if !(u2v2 >= 1e-48) {
-            return;
-        }
-        let uv_dot = -dot3(u, v);
-        let w = cross3(v, u);
-        let w2 = dot3(w, w);
-        let comp = if hg.is_root_ring { 4.0 * hinge_comp } else { hinge_comp };
-        let (iaa, dia) = if has_webs {
-            (inv_a_arr[a], d_inv_arr[a])
-        } else {
-            (hot_nodes[a].inv_a, hot_nodes[a].d_inv)
-        };
-        let (iab, dib) = if has_webs {
-            (inv_a_arr[b], d_inv_arr[b])
-        } else {
-            (hot_nodes[b].inv_a, hot_nodes[b].d_inv)
-        };
-        let (iac, dic) = if has_webs {
-            (inv_a_arr[c], d_inv_arr[c])
-        } else {
-            (hot_nodes[c].inv_a, hot_nodes[c].d_inv)
-        };
-        let ta = tangents[a];
-        let tb = tangents[b];
-        let tc = tangents[c];
-        let (err, raw_lt, wa_t, wb_t, wc_t) = if use_planar_motor && !hg.unsigned_3d {
-            let n_use = if dot3(hg.n_active, plane_n) < 0.0 {
-                [-plane_n[0], -plane_n[1], -plane_n[2]]
-            } else {
-                plane_n
-            };
-            let Some((err, [g_a, g_b, g_c])) =
-                projected_plane_hinge_grad(u, v, u2, v2, n_use, hg.target)
-            else {
-                return;
-            };
-            let ka = dia * dot3(ta, g_a);
-            let wa = [
-                iaa * g_a[0] + ka * ta[0],
-                iaa * g_a[1] + ka * ta[1],
-                iaa * g_a[2] + ka * ta[2],
-            ];
-            let kb = dib * dot3(tb, g_b);
-            let wb = [
-                iab * g_b[0] + kb * tb[0],
-                iab * g_b[1] + kb * tb[1],
-                iab * g_b[2] + kb * tb[2],
-            ];
-            let kc = dic * dot3(tc, g_c);
-            let wc = [
-                iac * g_c[0] + kc * tc[0],
-                iac * g_c[1] + kc * tc[1],
-                iac * g_c[2] + kc * tc[2],
-            ];
-            let denom = dot3(g_a, wa) + dot3(g_b, wb) + dot3(g_c, wc) + comp;
-            if !(denom > 1e-24 && denom.is_finite()) {
-                return;
-            }
-            (err, -err / denom, wa, wb, wc)
-        } else {
-            if w2 <= 1e-8 * u2v2 {
-                Self::step_hinge_collinear_cold(
-                    u,
-                    v,
-                    u2,
-                    v2,
-                    uv_dot,
-                    hg.n_active,
-                    body_rot,
-                    hg.target,
-                    hg.unsigned_3d,
-                    comp,
-                    has_jacobi_hinges,
-                    hg.jacobi_w,
-                    a,
-                    b,
-                    c,
-                    iaa,
-                    dia,
-                    iab,
-                    dib,
-                    iac,
-                    dic,
-                    ta,
-                    tb,
-                    tc,
-                    pos,
-                    acc,
-                );
-                return;
-            }
-            let inv_u2v2 = 1.0 / u2v2;
-            let w_len = libm::sqrt(w2);
-            let lu_lv = libm::sqrt(u2v2);
-            let inv_u2 = v2 * inv_u2v2;
-            let inv_v2 = u2 * inv_u2v2;
-            let ca = cross3(w, u);
-            let cc = cross3(w, v);
-            let g_a_t = [-ca[0] * inv_u2, -ca[1] * inv_u2, -ca[2] * inv_u2];
-            let g_c_t = [cc[0] * inv_v2, cc[1] * inv_v2, cc[2] * inv_v2];
-            let g_b_t = [
-                -(g_a_t[0] + g_c_t[0]),
-                -(g_a_t[1] + g_c_t[1]),
-                -(g_a_t[2] + g_c_t[2]),
-            ];
-            let ka_t = dia * dot3(ta, g_a_t);
-            let wa_t = [
-                iaa * g_a_t[0] + ka_t * ta[0],
-                iaa * g_a_t[1] + ka_t * ta[1],
-                iaa * g_a_t[2] + ka_t * ta[2],
-            ];
-            let kb_t = dib * dot3(tb, g_b_t);
-            let wb_t = [
-                iab * g_b_t[0] + kb_t * tb[0],
-                iab * g_b_t[1] + kb_t * tb[1],
-                iab * g_b_t[2] + kb_t * tb[2],
-            ];
-            let kc_t = dic * dot3(tc, g_c_t);
-            let wc_t = [
-                iac * g_c_t[0] + kc_t * tc[0],
-                iac * g_c_t[1] + kc_t * tc[1],
-                iac * g_c_t[2] + kc_t * tc[2],
-            ];
-            let denom_t_mass =
-                dot3(g_a_t, wa_t) + dot3(g_b_t, wb_t) + dot3(g_c_t, wc_t) + w2 * comp;
-            if !(denom_t_mass > 1e-24 * w2 && denom_t_mass.is_finite()) {
-                return;
-            }
-            let denom_ang = if uv_dot >= 0.0 {
-                lu_lv + uv_dot
-            } else {
-                lu_lv - uv_dot
-            };
-            let (err, inv_dm) = if hg.unsigned_3d {
-                let inv_both = 1.0 / (denom_ang * denom_t_mass);
-                let inv_da = denom_t_mass * inv_both;
-                let inv_dm = denom_ang * inv_both;
-                let t_arg = (w_len * inv_da).clamp(0.0, 1.0);
-                let theta = if uv_dot >= 0.0 {
-                    2.0 * fast_atan_01(t_arg)
-                } else {
-                    std::f64::consts::PI - 2.0 * fast_atan_01(t_arg)
-                };
-                (theta - hg.target, inv_dm)
-            } else {
-                let w_da = w_len * denom_ang;
-                let inv_all = 1.0 / (w_da * denom_t_mass);
-                let inv_dm = w_da * inv_all;
-                let inv_w_da = denom_t_mass * inv_all;
-                let inv_w = denom_ang * inv_w_da;
-                let inv_da = w_len * inv_w_da;
-                let bh_dot_n = dot3(w, hg.n_active) * inv_w;
-                let t_arg = (w_len * inv_da).clamp(0.0, 1.0);
-                let theta = if uv_dot >= 0.0 {
-                    2.0 * fast_atan_01(t_arg)
-                } else {
-                    std::f64::consts::PI - 2.0 * fast_atan_01(t_arg)
-                };
-                if uv_dot > 0.0 && w2 < 0.02 * u2v2 && bh_dot_n.abs() < 0.5 {
-                    let (err_c, [ga_c, gb_c, gc_c]) = hinge_out_of_plane_cold(
-                        u,
-                        v,
-                        inv_u2,
-                        inv_v2,
-                        w,
-                        inv_w,
-                        theta,
-                        hg.n_active,
-                        hg.target,
-                    );
-                    Self::apply_hinge_grad_cold(
-                        err_c,
-                        ga_c,
-                        gb_c,
-                        gc_c,
-                        comp,
-                        has_jacobi_hinges,
-                        hg.jacobi_w,
-                        a,
-                        b,
-                        c,
-                        iaa,
-                        dia,
-                        iab,
-                        dib,
-                        iac,
-                        dic,
-                        ta,
-                        tb,
-                        tc,
-                        pos,
-                        acc,
-                    );
-                    return;
-                }
-                (theta - hg.target * bh_dot_n, inv_dm)
-            };
-            (err, (-err * w_len) * inv_dm, wa_t, wb_t, wc_t)
-        };
-        let lambda_t = if err.abs() <= 0.20 {
-            raw_lt
-        } else {
-            capped_hinge_step_cold(raw_lt, wa_t, wb_t, wc_t)
-        };
-        if has_jacobi_hinges && hg.jacobi_w < 0.999 {
-            let s = hg.jacobi_w * lambda_t;
-            acc[a][0] += s * wa_t[0];
-            acc[a][1] += s * wa_t[1];
-            acc[a][2] += s * wa_t[2];
-            acc[b][0] += s * wb_t[0];
-            acc[b][1] += s * wb_t[1];
-            acc[b][2] += s * wb_t[2];
-            acc[c][0] += s * wc_t[0];
-            acc[c][1] += s * wc_t[1];
-            acc[c][2] += s * wc_t[2];
-        } else {
-            pos[a][0] += lambda_t * wa_t[0];
-            pos[a][1] += lambda_t * wa_t[1];
-            pos[a][2] += lambda_t * wa_t[2];
-            pos[b][0] += lambda_t * wb_t[0];
-            pos[b][1] += lambda_t * wb_t[1];
-            pos[b][2] += lambda_t * wb_t[2];
-            pos[c][0] += lambda_t * wc_t[0];
-            pos[c][1] += lambda_t * wc_t[1];
-            pos[c][2] += lambda_t * wc_t[2];
-        }
-    }
-
-    #[inline(always)]
+    #[inline]
     fn finish_post_step_scalar(
         cache: &mut MechanicsCache,
         cached_rot: &mut Option<Mat3>,
@@ -5896,10 +8640,24 @@ impl Mechanics {
             cache.yaw_valid = true;
             None
         };
-        ([(ax - bx) * inv_mt, (ay - by) * inv_mt, (az - bz) * inv_mt], yaw, rest_fwd, z_lo, z_hi)
+        let dx = (ax - bx) * inv_mt;
+        let dy = (ay - by) * inv_mt;
+        let dz = (az - bz) * inv_mt;
+        (
+            [
+                if dx.is_finite() { dx } else { 0.0 },
+                if dy.is_finite() { dy } else { 0.0 },
+                if dz.is_finite() { dz } else { 0.0 },
+            ],
+            yaw,
+            rest_fwd,
+            z_lo,
+            z_hi,
+        )
     }
 
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     fn finish_post_step_so3_tails(
         cache: &mut MechanicsCache,
         cached_rot: &mut Option<Mat3>,
@@ -6005,6 +8763,21 @@ impl Mechanics {
 
     /// Prevalidated joint 2-body SSE2 `F64x2` pelagic CPG XPBD step for callers (`sim-life` Phase 5)
     /// that have already verified identical `pelagic_pair_key` values for the current tick.
+    #[inline(always)]
+    fn caches_match_for_batch(c0: &MechanicsCache, c1: &MechanicsCache) -> (usize, bool, bool) {
+        let same_topo = c0.pair_key_base != u32::MAX
+            && c0.pair_key_base == c1.pair_key_base
+            && c0.topo_sig_128 == c1.topo_sig_128
+            && c0.n == c1.n
+            && c0.n_hinges == c1.n_hinges
+            && c0.n_hinges <= MAX_PAIR_HINGES
+            && c0.n_struts == c1.n_struts
+            && c0.n_struts <= INLINE_STRUTS
+            && c0.n_webs == c1.n_webs
+            && c0.n_webs <= INLINE_WEBS;
+        (c0.n, same_topo, c0.n_webs > 0 && c1.n_webs > 0)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step_3d_pelagic_pair_cpg_bounds_prevalidated(
         m0: &mut Self,
@@ -6023,51 +8796,27 @@ impl Mechanics {
         ([f64; 3], Option<f64>, f64, f64, f64),
         ([f64; 3], Option<f64>, f64, f64, f64),
     ) {
-        let (n, n_ok, has_webs, same_topo) = match (m0.cache.as_deref(), m1.cache.as_deref()) {
-            (Some(c0), Some(c1)) => {
-                let base_ok = c0.n == c1.n
-                    && c0.n_hinges == c1.n_hinges
-                    && c0.n_hinges <= MAX_PAIR_HINGES
-                    && (c0.n_webs > 0) == (c1.n_webs > 0)
-                    && c0.has_hub_edges == c1.has_hub_edges
-                    && c0.has_jacobi_hinges == c1.has_jacobi_hinges
-                    && c0.has_3d_rest == c1.has_3d_rest
-                    && c0.struts_slice().len() == c1.struts_slice().len()
-                    && c0.struts_slice().len() <= INLINE_STRUTS;
-                let has_webs = c0.n_webs > 0 && c1.n_webs > 0;
-                let same_topo = base_ok && c0.topo_sig == c1.topo_sig && {
-                    let h0 = c0.hot_nodes_slice();
-                    let h1 = c1.hot_nodes_slice();
-                    let hh0 = c0.hot_hinges_slice();
-                    let hh1 = c1.hot_hinges_slice();
-                    let same_p = (1..c0.n).all(|i| {
-                        h0[i].parent == h1[i].parent
-                            && (h0[i].edge_jacobi_w < 0.999) == (h1[i].edge_jacobi_w < 0.999)
-                    });
-                    let same_h = (0..c0.n_hinges).all(|h| {
-                        hh0[h].a == hh1[h].a
-                            && hh0[h].b == hh1[h].b
-                            && hh0[h].c == hh1[h].c
-                            && hh0[h].unsigned_3d == hh1[h].unsigned_3d
-                            && hh0[h].is_root_ring == hh1[h].is_root_ring
-                            && (hh0[h].jacobi_w < 0.999) == (hh1[h].jacobi_w < 0.999)
-                    });
-                    let same_w = !has_webs
-                        || (c0.webs_slice().len() <= INLINE_WEBS
-                            && c0.webs_slice() == c1.webs_slice());
-                    let same_s = c0
-                        .struts_slice()
-                        .iter()
-                        .zip(c1.struts_slice())
-                        .all(|(sa, sb)| sa.u == sb.u && sa.v == sb.v);
-                    same_p && same_h && same_w && same_s
-                };
-                (c0.n, base_ok, has_webs, same_topo)
-            }
-            _ => (0, false, false, false),
+        let (n, same_topo, has_webs) = match (m0.cache.as_deref(), m1.cache.as_deref()) {
+            (Some(c0), Some(c1)) => Self::caches_match_for_batch(c0, c1),
+            _ => (0, false, false),
         };
-        if !n_ok
-            || !same_topo
+        let all_sub = !has_webs
+            && env0.ground_mu == 0.0
+            && env1.ground_mu == 0.0
+            && env0.ground_z_m < env0.sea_level_m
+            && env1.ground_z_m < env1.sea_level_m;
+        let all_land_air = !has_webs
+            && env0.ground_z_m.is_finite()
+            && env1.ground_z_m.is_finite()
+            && env0.ground_z_m >= env0.sea_level_m
+            && env1.ground_z_m >= env1.sea_level_m
+            && env0.ground_mu.is_finite()
+            && env0.ground_mu >= 0.0
+            && env1.ground_mu.is_finite()
+            && env1.ground_mu >= 0.0;
+        let use_air = all_land_air;
+        if !same_topo
+            || has_webs
             || n < 2
             || n > INLINE_NODES
             || m0.pos.len() < n
@@ -6076,15 +8825,9 @@ impl Mechanics {
             || m1.velocity.len() < n
             || m0.radii.len() < n
             || m1.radii.len() < n
-            || env0.ground_mu != 0.0
-            || env1.ground_mu != 0.0
+            || !(all_sub || all_land_air)
             || !(env0.gravity_ms2.is_finite() && env0.gravity_ms2 > 0.0)
             || !(env1.gravity_ms2.is_finite() && env1.gravity_ms2 > 0.0)
-            || (has_webs
-                && !(env0.water.rho.is_finite()
-                    && env0.water.rho > 0.0
-                    && env1.water.rho.is_finite()
-                    && env1.water.rho > 0.0))
         {
             return (
                 m0.step_3d_driven_cpg_bounds(g0, cpg0, scale0, turn0, env0),
@@ -6095,15 +8838,229 @@ impl Mechanics {
         let sc1: [f64; 8] = std::array::from_fn(|k| cpg1[k] * scale1);
         m0.update_hinges_cpg(n, &sc0, turn0);
         m1.update_hinges_cpg(n, &sc1, turn1);
-        if has_webs {
-            Self::step_3d_pelagic_pair_impl::<INLINE_NODES, INLINE_WEBS, 0, true>(
-                m0, m1, n, &sc0, &sc1, env0, env1,
-            )
-        } else {
-            Self::step_3d_pelagic_pair_impl::<0, 0, INLINE_NODES, false>(
-                m0, m1, n, &sc0, &sc1, env0, env1,
-            )
+        let (mut res, breach_mask) = Self::step_3d_pelagic_pair_impl_checked::<0, 0, INLINE_NODES, false>(
+            m0, m1, n, &sc0, &sc1, env0, env1, use_air, true,
+        );
+        if (breach_mask & 1) != 0 {
+            res.0 = m0.step_3d_driven_cpg_general_fallback(n, &sc0, turn0, env0);
         }
+        if (breach_mask & 2) != 0 {
+            res.1 = m1.step_3d_driven_cpg_general_fallback(n, &sc1, turn1, env1);
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_3d_pelagic_quad_cpg_bounds_prevalidated(
+        m0: &mut Self,
+        m1: &mut Self,
+        m2: &mut Self,
+        m3: &mut Self,
+        g0: &Graph,
+        g1: &Graph,
+        g2: &Graph,
+        g3: &Graph,
+        cpg0: &[f64; 8],
+        scale0: f64,
+        turn0: f64,
+        env0: &StepEnv,
+        cpg1: &[f64; 8],
+        scale1: f64,
+        turn1: f64,
+        env1: &StepEnv,
+        cpg2: &[f64; 8],
+        scale2: f64,
+        turn2: f64,
+        env2: &StepEnv,
+        cpg3: &[f64; 8],
+        scale3: f64,
+        turn3: f64,
+        env3: &StepEnv,
+    ) -> [([f64; 3], Option<f64>, f64, f64, f64); 4] {
+        #[cfg(target_arch = "x86_64")]
+        if crate::simd4::avx2_available() {
+            let (n, same_topo, has_webs, hinge_mode) = match (
+                m0.cache.as_deref(),
+                m1.cache.as_deref(),
+                m2.cache.as_deref(),
+                m3.cache.as_deref(),
+            ) {
+                (Some(c0), Some(c1), Some(c2), Some(c3)) => {
+                    let (n1, ok1, w1) = Self::caches_match_for_batch(c0, c1);
+                    let (_, ok2, w2) = Self::caches_match_for_batch(c0, c2);
+                    let (_, ok3, w3) = Self::caches_match_for_batch(c0, c3);
+                    let hm = if c0.has_3d_rest {
+                        1u8
+                    } else if (c0.pair_key_base & (0xFFFF << 12)) != 0 {
+                        2u8
+                    } else {
+                        0u8
+                    };
+                    (n1, ok1 && ok2 && ok3, w1 && w2 && w3, hm)
+                }
+                _ => (0, false, false, 1),
+            };
+            let len_ok = same_topo
+                && (2..=INLINE_NODES).contains(&n)
+                && m0.pos.len() >= n && m1.pos.len() >= n && m2.pos.len() >= n && m3.pos.len() >= n
+                && m0.velocity.len() >= n && m1.velocity.len() >= n && m2.velocity.len() >= n && m3.velocity.len() >= n
+                && m0.radii.len() >= n && m1.radii.len() >= n && m2.radii.len() >= n && m3.radii.len() >= n;
+            let all_sub = env0.ground_mu == 0.0
+                && env1.ground_mu == 0.0
+                && env2.ground_mu == 0.0
+                && env3.ground_mu == 0.0
+                && env0.ground_z_m < env0.sea_level_m
+                && env1.ground_z_m < env1.sea_level_m
+                && env2.ground_z_m < env2.sea_level_m
+                && env3.ground_z_m < env3.sea_level_m;
+            let all_land_base = env0.ground_z_m.is_finite()
+                && env1.ground_z_m.is_finite()
+                && env2.ground_z_m.is_finite()
+                && env3.ground_z_m.is_finite()
+                && env0.ground_z_m >= env0.sea_level_m
+                && env1.ground_z_m >= env1.sea_level_m
+                && env2.ground_z_m >= env2.sea_level_m
+                && env3.ground_z_m >= env3.sea_level_m
+                && env0.ground_mu.is_finite()
+                && env0.ground_mu >= 0.0
+                && env1.ground_mu.is_finite()
+                && env1.ground_mu >= 0.0
+                && env2.ground_mu.is_finite()
+                && env2.ground_mu >= 0.0
+                && env3.ground_mu.is_finite()
+                && env3.ground_mu >= 0.0;
+            let all_land_air = !has_webs && all_land_base;
+            let all_land_air_webs = has_webs
+                && all_land_base
+                && env0.air.rho.is_finite() && env0.air.rho > 0.0
+                && env1.air.rho.is_finite() && env1.air.rho > 0.0
+                && env2.air.rho.is_finite() && env2.air.rho > 0.0
+                && env3.air.rho.is_finite() && env3.air.rho > 0.0
+                && env0.air.mu.is_finite() && env0.air.mu >= 0.0
+                && env1.air.mu.is_finite() && env1.air.mu >= 0.0
+                && env2.air.mu.is_finite() && env2.air.mu >= 0.0
+                && env3.air.mu.is_finite() && env3.air.mu >= 0.0;
+            let all_sub_webs = has_webs
+                && all_sub
+                && env0.water.rho.is_finite() && env0.water.rho > 0.0
+                && env1.water.rho.is_finite() && env1.water.rho > 0.0
+                && env2.water.rho.is_finite() && env2.water.rho > 0.0
+                && env3.water.rho.is_finite() && env3.water.rho > 0.0
+                && env0.water.mu.is_finite() && env0.water.mu >= 0.0
+                && env1.water.mu.is_finite() && env1.water.mu >= 0.0
+                && env2.water.mu.is_finite() && env2.water.mu >= 0.0
+                && env3.water.mu.is_finite() && env3.water.mu >= 0.0;
+            let use_air = all_land_air;
+            let grav_ok = env0.gravity_ms2.is_finite() && env0.gravity_ms2 > 0.0
+                && env1.gravity_ms2.is_finite() && env1.gravity_ms2 > 0.0
+                && env2.gravity_ms2.is_finite() && env2.gravity_ms2 > 0.0
+                && env3.gravity_ms2.is_finite() && env3.gravity_ms2 > 0.0;
+            let env_ok = !has_webs && (all_sub || all_land_air) && grav_ok;
+            if len_ok && (all_land_air_webs || all_sub_webs) && grav_ok {
+                let sc0: [f64; 8] = std::array::from_fn(|k| cpg0[k] * scale0);
+                let sc1: [f64; 8] = std::array::from_fn(|k| cpg1[k] * scale1);
+                let sc2: [f64; 8] = std::array::from_fn(|k| cpg2[k] * scale2);
+                let sc3: [f64; 8] = std::array::from_fn(|k| cpg3[k] * scale3);
+                if !m0.cache.as_deref().unwrap().yaw_valid {
+                    m0.ensure_initial_rot_cold(n);
+                }
+                if !m1.cache.as_deref().unwrap().yaw_valid {
+                    m1.ensure_initial_rot_cold(n);
+                }
+                if !m2.cache.as_deref().unwrap().yaw_valid {
+                    m2.ensure_initial_rot_cold(n);
+                }
+                if !m3.cache.as_deref().unwrap().yaw_valid {
+                    m3.ensure_initial_rot_cold(n);
+                }
+                let (mut res, fallback_mask) = unsafe {
+                    match (all_land_air_webs, hinge_mode) {
+                        (true, 0) => Self::step_3d_general_air_web_quad_impl_avx2::<0, true>(
+                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3,
+                        ),
+                        (true, 1) => Self::step_3d_general_air_web_quad_impl_avx2::<1, true>(
+                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3,
+                        ),
+                        (true, _) => Self::step_3d_general_air_web_quad_impl_avx2::<2, true>(
+                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3,
+                        ),
+                        (false, 0) => Self::step_3d_general_air_web_quad_impl_avx2::<0, false>(
+                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3,
+                        ),
+                        (false, 1) => Self::step_3d_general_air_web_quad_impl_avx2::<1, false>(
+                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3,
+                        ),
+                        (false, _) => Self::step_3d_general_air_web_quad_impl_avx2::<2, false>(
+                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3,
+                        ),
+                    }
+                };
+                if (fallback_mask & 1) != 0 {
+                    res[0] = m0.step_3d_driven_cpg_general_fallback(n, &sc0, turn0, env0);
+                }
+                if (fallback_mask & 2) != 0 {
+                    res[1] = m1.step_3d_driven_cpg_general_fallback(n, &sc1, turn1, env1);
+                }
+                if (fallback_mask & 4) != 0 {
+                    res[2] = m2.step_3d_driven_cpg_general_fallback(n, &sc2, turn2, env2);
+                }
+                if (fallback_mask & 8) != 0 {
+                    res[3] = m3.step_3d_driven_cpg_general_fallback(n, &sc3, turn3, env3);
+                }
+                return res;
+            }
+            if len_ok && env_ok {
+                let sc0: [f64; 8] = std::array::from_fn(|k| cpg0[k] * scale0);
+                let sc1: [f64; 8] = std::array::from_fn(|k| cpg1[k] * scale1);
+                let sc2: [f64; 8] = std::array::from_fn(|k| cpg2[k] * scale2);
+                let sc3: [f64; 8] = std::array::from_fn(|k| cpg3[k] * scale3);
+                if !m0.cache.as_deref().unwrap().yaw_valid {
+                    m0.ensure_initial_rot_cold(n);
+                }
+                if !m1.cache.as_deref().unwrap().yaw_valid {
+                    m1.ensure_initial_rot_cold(n);
+                }
+                if !m2.cache.as_deref().unwrap().yaw_valid {
+                    m2.ensure_initial_rot_cold(n);
+                }
+                if !m3.cache.as_deref().unwrap().yaw_valid {
+                    m3.ensure_initial_rot_cold(n);
+                }
+                let (mut res, breach_mask) = unsafe {
+                    match hinge_mode {
+                        0 => Self::step_3d_pelagic_quad_impl_avx2_checked::<0, 0, INLINE_NODES, false, 0>(
+                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3, use_air, true,
+                        ),
+                        1 => Self::step_3d_pelagic_quad_impl_avx2_checked::<0, 0, INLINE_NODES, false, 1>(
+                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3, use_air, true,
+                        ),
+                        _ => Self::step_3d_pelagic_quad_impl_avx2_checked::<0, 0, INLINE_NODES, false, 2>(
+                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3, use_air, true,
+                        ),
+                    }
+                };
+                if (breach_mask & 1) != 0 {
+                    res[0] = m0.step_3d_driven_cpg_general_fallback(n, &sc0, turn0, env0);
+                }
+                if (breach_mask & 2) != 0 {
+                    res[1] = m1.step_3d_driven_cpg_general_fallback(n, &sc1, turn1, env1);
+                }
+                if (breach_mask & 4) != 0 {
+                    res[2] = m2.step_3d_driven_cpg_general_fallback(n, &sc2, turn2, env2);
+                }
+                if (breach_mask & 8) != 0 {
+                    res[3] = m3.step_3d_driven_cpg_general_fallback(n, &sc3, turn3, env3);
+                }
+                return res;
+            }
+        }
+        let (r0, r1) = Self::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+            m0, m1, g0, g1, cpg0, scale0, turn0, env0, cpg1, scale1, turn1, env1,
+        );
+        let (r2, r3) = Self::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+            m2, m3, g2, g3, cpg2, scale2, turn2, env2, cpg3, scale3, turn3, env3,
+        );
+        [r0, r1, r2, r3]
     }
 
     #[inline(always)]
@@ -6287,15 +9244,62 @@ impl Mechanics {
     }
 
     #[inline(always)]
+    fn commit_dist_lane_scalar<const JACOBI: bool>(
+        is_hi: bool,
+        u_idx: usize,
+        v_idx: usize,
+        s: f64,
+        wi_dx: [f64; 3],
+        wp_dx: [f64; 3],
+        px: &mut [F64x2; INLINE_NODES],
+        py: &mut [F64x2; INLINE_NODES],
+        pz: &mut [F64x2; INLINE_NODES],
+        acc_x: &mut [F64x2; INLINE_NODES],
+        acc_y: &mut [F64x2; INLINE_NODES],
+        acc_z: &mut [F64x2; INLINE_NODES],
+    ) {
+        let add_lane = |dst: &mut F64x2, dv: f64| {
+            *dst = if is_hi {
+                dst.with_hi(dst.hi() + dv)
+            } else {
+                dst.with_lo(dst.lo() + dv)
+            };
+        };
+        let (dxv, dyv, dzv) = (s * wi_dx[0], s * wi_dx[1], s * wi_dx[2]);
+        let (dxu, dyu, dzu) = (s * wp_dx[0], s * wp_dx[1], s * wp_dx[2]);
+        if JACOBI {
+            add_lane(&mut acc_x[v_idx], -dxv);
+            add_lane(&mut acc_y[v_idx], -dyv);
+            add_lane(&mut acc_z[v_idx], -dzv);
+            add_lane(&mut acc_x[u_idx], dxu);
+            add_lane(&mut acc_y[u_idx], dyu);
+            add_lane(&mut acc_z[u_idx], dzu);
+        } else {
+            let sub_lane = |dst: &mut F64x2, dv: f64| {
+                *dst = if is_hi {
+                    dst.with_hi(dst.hi() - dv)
+                } else {
+                    dst.with_lo(dst.lo() - dv)
+                };
+            };
+            sub_lane(&mut px[v_idx], dxv);
+            sub_lane(&mut py[v_idx], dyv);
+            sub_lane(&mut pz[v_idx], dzv);
+            add_lane(&mut px[u_idx], dxu);
+            add_lane(&mut py[u_idx], dyu);
+            add_lane(&mut pz[u_idx], dzu);
+        }
+    }
+
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn step_pelagic_edge_lane_local(
-        i: usize,
-        p_idx: u8,
+    fn step_pelagic_dist_lane_local<const JACOBI: bool>(
+        u_idx: usize,
+        v_idx: usize,
         is_hi: bool,
         target_l: f64,
-        len_comp: f64,
-        has_hub_edges: bool,
-        hot_i: HotNode,
+        comp: f64,
+        jw: f64,
         inv_a_v: &[F64x2; INLINE_NODES],
         d_inv_v: &[F64x2; INLINE_NODES],
         tx_v: &[F64x2; INLINE_NODES],
@@ -6308,79 +9312,40 @@ impl Mechanics {
         acc_y: &mut [F64x2; INLINE_NODES],
         acc_z: &mut [F64x2; INLINE_NODES],
     ) {
-        if p_idx == 255 {
-            return;
-        }
-        let pi = usize::from(p_idx);
-        if pi == i {
+        if u_idx >= INLINE_NODES || v_idx >= INLINE_NODES || u_idx == v_idx {
             return;
         }
         let get = |v: F64x2| if is_hi { v.hi() } else { v.lo() };
-        let set = |dst: &mut F64x2, val: f64| {
-            *dst = if is_hi { dst.with_hi(val) } else { dst.with_lo(val) };
-        };
-        let mut lp = [
-            [get(px[pi]), get(py[pi]), get(pz[pi])],
-            [get(px[i]), get(py[i]), get(pz[i])],
+        let lp = [
+            [get(px[u_idx]), get(py[u_idx]), get(pz[u_idx])],
+            [get(px[v_idx]), get(py[v_idx]), get(pz[v_idx])],
         ];
         let lt = [
-            [get(tx_v[pi]), get(ty_v[pi]), get(tz_v[pi])],
-            [get(tx_v[i]), get(ty_v[i]), get(tz_v[i])],
+            [get(tx_v[u_idx]), get(ty_v[u_idx]), get(tz_v[u_idx])],
+            [get(tx_v[v_idx]), get(ty_v[v_idx]), get(tz_v[v_idx])],
         ];
-        let lia = [get(inv_a_v[pi]), get(inv_a_v[i])];
-        let ldi = [get(d_inv_v[pi]), get(d_inv_v[i])];
-        let mut la = if has_hub_edges && hot_i.edge_jacobi_w < 0.999 {
-            [
-                [get(acc_x[pi]), get(acc_y[pi]), get(acc_z[pi])],
-                [get(acc_x[i]), get(acc_y[i]), get(acc_z[i])],
-            ]
-        } else {
-            [[0.0; 3]; 2]
+        let lia = [get(inv_a_v[u_idx]), get(inv_a_v[v_idx])];
+        let ldi = [get(d_inv_v[u_idx]), get(d_inv_v[v_idx])];
+        let Some((lam, wi_dx, wp_dx)) = Self::eval_pelagic_dist_delta::<true>(
+            0, 1, target_l, comp, &[], &lt, &lia, &ldi, &lp,
+        ) else {
+            return;
         };
-        let lhot = [HotNode::default(), hot_i];
-        Self::step_pelagic_edge_scalar_one(
-            1,
-            0,
-            target_l,
-            len_comp,
-            true,
-            has_hub_edges,
-            &lhot,
-            &lt,
-            &lia,
-            &ldi,
-            &mut lp,
-            &mut la,
+        let s = if JACOBI { jw * lam } else { lam };
+        Self::commit_dist_lane_scalar::<JACOBI>(
+            is_hi, u_idx, v_idx, s, wi_dx, wp_dx, px, py, pz, acc_x, acc_y, acc_z,
         );
-        if has_hub_edges && hot_i.edge_jacobi_w < 0.999 {
-            set(&mut acc_x[pi], la[0][0]);
-            set(&mut acc_y[pi], la[0][1]);
-            set(&mut acc_z[pi], la[0][2]);
-            set(&mut acc_x[i], la[1][0]);
-            set(&mut acc_y[i], la[1][1]);
-            set(&mut acc_z[i], la[1][2]);
-        } else {
-            set(&mut px[pi], lp[0][0]);
-            set(&mut py[pi], lp[0][1]);
-            set(&mut pz[pi], lp[0][2]);
-            set(&mut px[i], lp[1][0]);
-            set(&mut py[i], lp[1][1]);
-            set(&mut pz[i], lp[1][2]);
-        }
     }
 
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn run_pelagic_edge_scalar_cold(
-        i: usize,
-        p0_idx: u8,
-        p1_idx: u8,
-        t_len_i: F64x2,
-        len_comp: f64,
-        has_hub_edges: bool,
-        hot0_i: HotNode,
-        hot1_i: HotNode,
+    fn run_pelagic_dist_scalar_cold<const JACOBI: bool>(
+        u_idx: usize,
+        v_idx: usize,
+        t_len_v: F64x2,
+        comp_v: F64x2,
+        jw_v: F64x2,
         inv_a_v: &[F64x2; INLINE_NODES],
         d_inv_v: &[F64x2; INLINE_NODES],
         tx_v: &[F64x2; INLINE_NODES],
@@ -6393,14 +9358,13 @@ impl Mechanics {
         acc_y: &mut [F64x2; INLINE_NODES],
         acc_z: &mut [F64x2; INLINE_NODES],
     ) {
-        Self::step_pelagic_edge_lane_local(
-            i,
-            p0_idx,
+        Self::step_pelagic_dist_lane_local::<JACOBI>(
+            u_idx,
+            v_idx,
             false,
-            t_len_i.lo(),
-            len_comp,
-            has_hub_edges,
-            hot0_i,
+            t_len_v.lo(),
+            comp_v.lo(),
+            jw_v.lo(),
             inv_a_v,
             d_inv_v,
             tx_v,
@@ -6413,14 +9377,13 @@ impl Mechanics {
             acc_y,
             acc_z,
         );
-        Self::step_pelagic_edge_lane_local(
-            i,
-            p1_idx,
+        Self::step_pelagic_dist_lane_local::<JACOBI>(
+            u_idx,
+            v_idx,
             true,
-            t_len_i.hi(),
-            len_comp,
-            has_hub_edges,
-            hot1_i,
+            t_len_v.hi(),
+            comp_v.hi(),
+            jw_v.hi(),
             inv_a_v,
             d_inv_v,
             tx_v,
@@ -6436,13 +9399,55 @@ impl Mechanics {
     }
 
     #[inline(always)]
+    fn commit_hinge_lane_scalar<const JACOBI: bool>(
+        is_hi: bool,
+        a: usize,
+        b: usize,
+        c: usize,
+        s: f64,
+        wa: [f64; 3],
+        wb: [f64; 3],
+        wc: [f64; 3],
+        px: &mut [F64x2; INLINE_NODES],
+        py: &mut [F64x2; INLINE_NODES],
+        pz: &mut [F64x2; INLINE_NODES],
+        acc_x: &mut [F64x2; INLINE_NODES],
+        acc_y: &mut [F64x2; INLINE_NODES],
+        acc_z: &mut [F64x2; INLINE_NODES],
+    ) {
+        let (dx_dst, dy_dst, dz_dst) = if JACOBI {
+            (acc_x, acc_y, acc_z)
+        } else {
+            (px, py, pz)
+        };
+        let add_lane = |dst: &mut F64x2, dv: f64| {
+            *dst = if is_hi {
+                dst.with_hi(dst.hi() + dv)
+            } else {
+                dst.with_lo(dst.lo() + dv)
+            };
+        };
+        let (ax, ay, az) = (s * wa[0], s * wa[1], s * wa[2]);
+        let (bx, by, bz) = (s * wb[0], s * wb[1], s * wb[2]);
+        let (cx, cy, cz) = (s * wc[0], s * wc[1], s * wc[2]);
+        add_lane(&mut dx_dst[a], ax);
+        add_lane(&mut dy_dst[a], ay);
+        add_lane(&mut dz_dst[a], az);
+        add_lane(&mut dx_dst[b], bx);
+        add_lane(&mut dy_dst[b], by);
+        add_lane(&mut dz_dst[b], bz);
+        add_lane(&mut dx_dst[c], cx);
+        add_lane(&mut dy_dst[c], cy);
+        add_lane(&mut dz_dst[c], cz);
+    }
+
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn step_pelagic_hinge_lane_local(
+    fn step_pelagic_hinge_lane_local<const JACOBI: bool>(
         is_hi: bool,
         n: usize,
         hg: &HotHinge,
         hinge_comp: f64,
-        has_jacobi_hinges: bool,
         use_planar_motor: bool,
         plane_n: [f64; 3],
         body_rot: &Mat3,
@@ -6459,13 +9464,9 @@ impl Mechanics {
         acc_z: &mut [F64x2; INLINE_NODES],
     ) {
         let get = |v: F64x2| if is_hi { v.hi() } else { v.lo() };
-        let set = |dst: &mut F64x2, val: f64| {
-            *dst = if is_hi { dst.with_hi(val) } else { dst.with_lo(val) };
-        };
         let (a, b, c) = (usize::from(hg.a), usize::from(hg.b), usize::from(hg.c));
-        let use_acc = has_jacobi_hinges && hg.jacobi_w < 0.999;
-        if a != b && b != c && a != c {
-            let mut lp = [
+        let res = if a != b && b != c && a != c {
+            let lp = [
                 [get(px[a]), get(py[a]), get(pz[a])],
                 [get(px[b]), get(py[b]), get(pz[b])],
                 [get(px[c]), get(py[c]), get(pz[c])],
@@ -6477,26 +9478,15 @@ impl Mechanics {
             ];
             let lia = [get(inv_a_v[a]), get(inv_a_v[b]), get(inv_a_v[c])];
             let ldi = [get(d_inv_v[a]), get(d_inv_v[b]), get(d_inv_v[c])];
-            let mut la = if use_acc {
-                [
-                    [get(acc_x[a]), get(acc_y[a]), get(acc_z[a])],
-                    [get(acc_x[b]), get(acc_y[b]), get(acc_z[b])],
-                    [get(acc_x[c]), get(acc_y[c]), get(acc_z[c])],
-                ]
-            } else {
-                [[0.0; 3]; 3]
-            };
             let hg_loc = HotHinge {
                 a: 0,
                 b: 1,
                 c: 2,
                 ..*hg
             };
-            Self::step_pelagic_hinge_scalar_one(
+            Self::eval_pelagic_hinge_delta::<true>(
                 &hg_loc,
                 hinge_comp,
-                true,
-                has_jacobi_hinges,
                 use_planar_motor,
                 plane_n,
                 body_rot,
@@ -6504,42 +9494,22 @@ impl Mechanics {
                 &lt,
                 &lia,
                 &ldi,
-                &mut lp,
-                &mut la,
-            );
-            if use_acc {
-                for (loc, node_idx) in [a, b, c].into_iter().enumerate() {
-                    set(&mut acc_x[node_idx], la[loc][0]);
-                    set(&mut acc_y[node_idx], la[loc][1]);
-                    set(&mut acc_z[node_idx], la[loc][2]);
-                }
-            } else {
-                for (loc, node_idx) in [a, b, c].into_iter().enumerate() {
-                    set(&mut px[node_idx], lp[loc][0]);
-                    set(&mut py[node_idx], lp[loc][1]);
-                    set(&mut pz[node_idx], lp[loc][2]);
-                }
-            }
+                &lp,
+            )
         } else {
             let mut pos_s = [[0.0; 3]; INLINE_NODES];
             let mut tang_s = [[0.0; 3]; INLINE_NODES];
             let mut lia_s = [0.0; INLINE_NODES];
             let mut ldi_s = [0.0; INLINE_NODES];
-            let mut acc_s = [[0.0; 3]; INLINE_NODES];
             for k in 0..n {
                 pos_s[k] = [get(px[k]), get(py[k]), get(pz[k])];
                 tang_s[k] = [get(tx_v[k]), get(ty_v[k]), get(tz_v[k])];
                 lia_s[k] = get(inv_a_v[k]);
                 ldi_s[k] = get(d_inv_v[k]);
-                if has_jacobi_hinges {
-                    acc_s[k] = [get(acc_x[k]), get(acc_y[k]), get(acc_z[k])];
-                }
             }
-            Self::step_pelagic_hinge_scalar_one(
+            Self::eval_pelagic_hinge_delta::<true>(
                 hg,
                 hinge_comp,
-                true,
-                has_jacobi_hinges,
                 use_planar_motor,
                 plane_n,
                 body_rot,
@@ -6547,36 +9517,28 @@ impl Mechanics {
                 &tang_s,
                 &lia_s,
                 &ldi_s,
-                &mut pos_s[..n],
-                &mut acc_s,
-            );
-            if use_acc {
-                for k in 0..n {
-                    set(&mut acc_x[k], acc_s[k][0]);
-                    set(&mut acc_y[k], acc_s[k][1]);
-                    set(&mut acc_z[k], acc_s[k][2]);
-                }
-            } else {
-                for k in 0..n {
-                    set(&mut px[k], pos_s[k][0]);
-                    set(&mut py[k], pos_s[k][1]);
-                    set(&mut pz[k], pos_s[k][2]);
-                }
-            }
-        }
+                &pos_s[..n],
+            )
+        };
+        let Some((lambda_t, wa, wb, wc)) = res else {
+            return;
+        };
+        let s = if JACOBI { hg.jacobi_w * lambda_t } else { lambda_t };
+        Self::commit_hinge_lane_scalar::<JACOBI>(
+            is_hi, a, b, c, s, wa, wb, wc, px, py, pz, acc_x, acc_y, acc_z,
+        );
     }
 
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn run_pelagic_hinge_scalar_cold(
+    fn run_pelagic_hinge_scalar_cold<const JACOBI: bool>(
         n: usize,
         run0: bool,
         run1: bool,
         hg0: &HotHinge,
         hg1: &HotHinge,
         hinge_comp: f64,
-        has_jacobi_hinges: bool,
         use_planar_motor: bool,
         plane_n_v: [F64x2; 3],
         body_rot0: &Mat3,
@@ -6595,12 +9557,11 @@ impl Mechanics {
     ) {
         if run0 {
             let plane_n0 = [plane_n_v[0].lo(), plane_n_v[1].lo(), plane_n_v[2].lo()];
-            Self::step_pelagic_hinge_lane_local(
+            Self::step_pelagic_hinge_lane_local::<JACOBI>(
                 false,
                 n,
                 hg0,
                 hinge_comp,
-                has_jacobi_hinges,
                 use_planar_motor,
                 plane_n0,
                 body_rot0,
@@ -6619,12 +9580,11 @@ impl Mechanics {
         }
         if run1 {
             let plane_n1 = [plane_n_v[0].hi(), plane_n_v[1].hi(), plane_n_v[2].hi()];
-            Self::step_pelagic_hinge_lane_local(
+            Self::step_pelagic_hinge_lane_local::<JACOBI>(
                 true,
                 n,
                 hg1,
                 hinge_comp,
-                has_jacobi_hinges,
                 use_planar_motor,
                 plane_n1,
                 body_rot1,
@@ -6643,76 +9603,31 @@ impl Mechanics {
         }
     }
 
-    #[inline(always)]
-    fn commit_hinge_lane_scalar(
-        is_hi: bool,
-        use_acc: bool,
-        a: usize,
-        b: usize,
-        c: usize,
-        s: f64,
-        wa: [f64; 3],
-        wb: [f64; 3],
-        wc: [f64; 3],
-        px: &mut [F64x2; INLINE_NODES],
-        py: &mut [F64x2; INLINE_NODES],
-        pz: &mut [F64x2; INLINE_NODES],
-        acc_x: &mut [F64x2; INLINE_NODES],
-        acc_y: &mut [F64x2; INLINE_NODES],
-        acc_z: &mut [F64x2; INLINE_NODES],
-    ) {
-        let add_lane = |dst: &mut F64x2, dv: f64| {
-            *dst = if is_hi {
-                dst.with_hi(dst.hi() + dv)
-            } else {
-                dst.with_lo(dst.lo() + dv)
-            };
-        };
-        let (ax, ay, az) = (s * wa[0], s * wa[1], s * wa[2]);
-        let (bx, by, bz) = (s * wb[0], s * wb[1], s * wb[2]);
-        let (cx, cy, cz) = (s * wc[0], s * wc[1], s * wc[2]);
-        if use_acc {
-            add_lane(&mut acc_x[a], ax);
-            add_lane(&mut acc_y[a], ay);
-            add_lane(&mut acc_z[a], az);
-            add_lane(&mut acc_x[b], bx);
-            add_lane(&mut acc_y[b], by);
-            add_lane(&mut acc_z[b], bz);
-            add_lane(&mut acc_x[c], cx);
-            add_lane(&mut acc_y[c], cy);
-            add_lane(&mut acc_z[c], cz);
-        } else {
-            add_lane(&mut px[a], ax);
-            add_lane(&mut py[a], ay);
-            add_lane(&mut pz[a], az);
-            add_lane(&mut px[b], bx);
-            add_lane(&mut py[b], by);
-            add_lane(&mut pz[b], bz);
-            add_lane(&mut px[c], cx);
-            add_lane(&mut py[c], cy);
-            add_lane(&mut pz[c], cz);
-        }
-    }
-
-    #[inline]
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn apply_hinge_oop_lane_from_intermediates(
-        is_hi: bool,
+    fn eval_pelagic_hinge_oop_mix_cold<const JACOBI: bool>(
+        oop_mask: i32,
         a: usize,
         b: usize,
         c: usize,
-        comp: f64,
-        has_jacobi_hinges: bool,
-        jacobi_w: f64,
-        target: f64,
+        jw_v: F64x2,
+        comp_v: F64x2,
+        target_v: F64x2,
         na_v: [F64x2; 3],
         u: [F64x2; 3],
         v: [F64x2; 3],
         inv_u2: F64x2,
         inv_v2: F64x2,
         w: [F64x2; 3],
+        w_len: F64x2,
         inv_w: F64x2,
+        inv_dm: F64x2,
         theta: F64x2,
+        bh_dot_n: F64x2,
+        wa_t: [F64x2; 3],
+        wb_t: [F64x2; 3],
+        wc_t: [F64x2; 3],
         iaa: F64x2,
         dia: F64x2,
         iab: F64x2,
@@ -6729,62 +9644,614 @@ impl Mechanics {
         acc_y: &mut [F64x2; INLINE_NODES],
         acc_z: &mut [F64x2; INLINE_NODES],
     ) {
-        let get = |x: F64x2| if is_hi { x.hi() } else { x.lo() };
-        let u_s = [get(u[0]), get(u[1]), get(u[2])];
-        let v_s = [get(v[0]), get(v[1]), get(v[2])];
-        let w_s = [get(w[0]), get(w[1]), get(w[2])];
-        let na_s = [get(na_v[0]), get(na_v[1]), get(na_v[2])];
-        let (err_c, [g_a, g_b, g_c]) = hinge_out_of_plane_cold(
-            u_s,
-            v_s,
-            get(inv_u2),
-            get(inv_v2),
-            w_s,
-            get(inv_w),
-            get(theta),
-            na_s,
-            target,
-        );
-        let ta_s = [get(ta[0]), get(ta[1]), get(ta[2])];
-        let tb_s = [get(tb[0]), get(tb[1]), get(tb[2])];
-        let tc_s = [get(tc[0]), get(tc[1]), get(tc[2])];
-        let (iaa_s, dia_s) = (get(iaa), get(dia));
-        let (iab_s, dib_s) = (get(iab), get(dib));
-        let (iac_s, dic_s) = (get(iac), get(dic));
-        let ka = dia_s * dot3(ta_s, g_a);
-        let wa = [
-            iaa_s * g_a[0] + ka * ta_s[0],
-            iaa_s * g_a[1] + ka * ta_s[1],
-            iaa_s * g_a[2] + ka * ta_s[2],
-        ];
-        let kb = dib_s * dot3(tb_s, g_b);
-        let wb = [
-            iab_s * g_b[0] + kb * tb_s[0],
-            iab_s * g_b[1] + kb * tb_s[1],
-            iab_s * g_b[2] + kb * tb_s[2],
-        ];
-        let kc = dic_s * dot3(tc_s, g_c);
-        let wc = [
-            iac_s * g_c[0] + kc * tc_s[0],
-            iac_s * g_c[1] + kc * tc_s[1],
-            iac_s * g_c[2] + kc * tc_s[2],
-        ];
-        let denom = dot3(g_a, wa) + dot3(g_b, wb) + dot3(g_c, wc) + comp;
-        if denom <= 1e-24 || !denom.is_finite() {
-            return;
+        let mut handle_lane = |is_hi: bool, is_oop: bool| {
+            let get = |x: F64x2| if is_hi { x.hi() } else { x.lo() };
+            let (lambda_t, wa, wb, wc) = if is_oop {
+                let Some(res) = Self::hinge_oop_delta_cold(
+                    [get(u[0]), get(u[1]), get(u[2])],
+                    [get(v[0]), get(v[1]), get(v[2])],
+                    get(inv_u2),
+                    get(inv_v2),
+                    [get(w[0]), get(w[1]), get(w[2])],
+                    get(inv_w),
+                    get(theta),
+                    [get(na_v[0]), get(na_v[1]), get(na_v[2])],
+                    get(target_v),
+                    get(comp_v),
+                    get(iaa),
+                    get(dia),
+                    get(iab),
+                    get(dib),
+                    get(iac),
+                    get(dic),
+                    [get(ta[0]), get(ta[1]), get(ta[2])],
+                    [get(tb[0]), get(tb[1]), get(tb[2])],
+                    [get(tc[0]), get(tc[1]), get(tc[2])],
+                ) else {
+                    return;
+                };
+                res
+            } else {
+                let err = get(theta) - get(target_v) * get(bh_dot_n);
+                let raw_lt = (-err * get(w_len)) * get(inv_dm);
+                let wa = [get(wa_t[0]), get(wa_t[1]), get(wa_t[2])];
+                let wb = [get(wb_t[0]), get(wb_t[1]), get(wb_t[2])];
+                let wc = [get(wc_t[0]), get(wc_t[1]), get(wc_t[2])];
+                let lambda_t = if err.abs() <= 0.20 {
+                    raw_lt
+                } else {
+                    capped_hinge_step_cold(raw_lt, wa, wb, wc)
+                };
+                (lambda_t, wa, wb, wc)
+            };
+            let s = if JACOBI { get(jw_v) * lambda_t } else { lambda_t };
+            Self::commit_hinge_lane_scalar::<JACOBI>(
+                is_hi, a, b, c, s, wa, wb, wc, px, py, pz, acc_x, acc_y, acc_z,
+            );
+        };
+        handle_lane(false, (oop_mask & 1) != 0);
+        handle_lane(true, (oop_mask & 2) != 0);
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_pelagic_edges_x2<const REV: bool, const JACOBI: bool>(
+        n: usize,
+        hot0: &[HotNode],
+        hot1: &[HotNode],
+        t_len: &[F64x2; INLINE_NODES],
+        len_comp_v: F64x2,
+        inv_a_v: &[F64x2; INLINE_NODES],
+        d_inv_v: &[F64x2; INLINE_NODES],
+        tx_v: &[F64x2; INLINE_NODES],
+        ty_v: &[F64x2; INLINE_NODES],
+        tz_v: &[F64x2; INLINE_NODES],
+        px: &mut [F64x2; INLINE_NODES],
+        py: &mut [F64x2; INLINE_NODES],
+        pz: &mut [F64x2; INLINE_NODES],
+        acc_x: &mut [F64x2; INLINE_NODES],
+        acc_y: &mut [F64x2; INLINE_NODES],
+        acc_z: &mut [F64x2; INLINE_NODES],
+    ) {
+        let one = F64x2::splat(1.0);
+        let tol30 = F64x2::splat(1e-30);
+        let tol24 = F64x2::splat(1e-24);
+        for k in 1..n {
+            let i = if REV && !JACOBI { n - k } else { k };
+            let p0_idx = hot0[i].parent;
+            if p0_idx == 255 {
+                continue;
+            }
+            let ejw0 = hot0[i].edge_jacobi_w;
+            if JACOBI {
+                if ejw0 >= 0.999 {
+                    continue;
+                }
+            } else if ejw0 < 0.999 {
+                continue;
+            }
+            let pi0 = usize::from(p0_idx);
+            let dx = px[i].vsub(px[pi0]);
+            let dy = py[i].vsub(py[pi0]);
+            let dz = pz[i].vsub(pz[pi0]);
+            let l2 = dot3_x2([dx, dy, dz], [dx, dy, dz]);
+            let ejw_v = if JACOBI {
+                F64x2::new(ejw0, hot1[i].edge_jacobi_w)
+            } else {
+                one
+            };
+            if l2.vge(tol30).movemask() == 3 {
+                let l = l2.vsqrt();
+                let (tix, tiy, tiz) = (tx_v[i], ty_v[i], tz_v[i]);
+                let (iai, dii) = (inv_a_v[i], d_inv_v[i]);
+                let ki = dii.vmul(dot3_x2([tix, tiy, tiz], [dx, dy, dz]));
+                let wi_dx = [
+                    iai.vmul(dx).vadd(ki.vmul(tix)),
+                    iai.vmul(dy).vadd(ki.vmul(tiy)),
+                    iai.vmul(dz).vadd(ki.vmul(tiz)),
+                ];
+
+                let (tpx, tpy, tpz) = (tx_v[pi0], ty_v[pi0], tz_v[pi0]);
+                let (iap, dip) = (inv_a_v[pi0], d_inv_v[pi0]);
+                let kp = dip.vmul(dot3_x2([tpx, tpy, tpz], [dx, dy, dz]));
+                let wp_dx = [
+                    iap.vmul(dx).vadd(kp.vmul(tpx)),
+                    iap.vmul(dy).vadd(kp.vmul(tpy)),
+                    iap.vmul(dz).vadd(kp.vmul(tpz)),
+                ];
+
+                let denom_dx = dot3_x2([dx, dy, dz], wi_dx)
+                    .vadd(dot3_x2([dx, dy, dz], wp_dx))
+                    .vadd(len_comp_v.vmul(l2));
+                if denom_dx.vgt(tol24.vmul(l2)).movemask() == 3 {
+                    let inv_d = one.vdiv(denom_dx);
+                    let lam = l.vmul(l.vsub(t_len[i])).vmul(inv_d);
+                    let s = if JACOBI { ejw_v.vmul(lam) } else { lam };
+                    if JACOBI {
+                        acc_x[i] = acc_x[i].vsub(s.vmul(wi_dx[0]));
+                        acc_y[i] = acc_y[i].vsub(s.vmul(wi_dx[1]));
+                        acc_z[i] = acc_z[i].vsub(s.vmul(wi_dx[2]));
+                        acc_x[pi0] = acc_x[pi0].vadd(s.vmul(wp_dx[0]));
+                        acc_y[pi0] = acc_y[pi0].vadd(s.vmul(wp_dx[1]));
+                        acc_z[pi0] = acc_z[pi0].vadd(s.vmul(wp_dx[2]));
+                    } else {
+                        px[i] = px[i].vsub(s.vmul(wi_dx[0]));
+                        py[i] = py[i].vsub(s.vmul(wi_dx[1]));
+                        pz[i] = pz[i].vsub(s.vmul(wi_dx[2]));
+                        px[pi0] = px[pi0].vadd(s.vmul(wp_dx[0]));
+                        py[pi0] = py[pi0].vadd(s.vmul(wp_dx[1]));
+                        pz[pi0] = pz[pi0].vadd(s.vmul(wp_dx[2]));
+                    }
+                    continue;
+                }
+            }
+            Self::run_pelagic_dist_scalar_cold::<JACOBI>(
+                pi0,
+                i,
+                t_len[i],
+                len_comp_v,
+                ejw_v,
+                inv_a_v,
+                d_inv_v,
+                tx_v,
+                ty_v,
+                tz_v,
+                px,
+                py,
+                pz,
+                acc_x,
+                acc_y,
+                acc_z,
+            );
         }
-        let lambda = capped_hinge_step(err_c, denom, wa, wb, wc);
-        let use_acc = has_jacobi_hinges && jacobi_w < 0.999;
-        let s = if use_acc { jacobi_w * lambda } else { lambda };
-        Self::commit_hinge_lane_scalar(
-            is_hi, use_acc, a, b, c, s, wa, wb, wc, px, py, pz, acc_x, acc_y, acc_z,
-        );
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_pelagic_hinges_x2<const REV: bool, const JACOBI: bool>(
+        n: usize,
+        n_h: usize,
+        hh0: &[HotHinge],
+        hh1: &[HotHinge],
+        hinge_comp: f64,
+        use_planar_motor: bool,
+        plane_n_v: [F64x2; 3],
+        body_rot0: &Mat3,
+        body_rot1: &Mat3,
+        hg_comp_v: &[F64x2; MAX_PAIR_HINGES],
+        hg_target_v: &[F64x2; MAX_PAIR_HINGES],
+        hg_nax_v: &[F64x2; MAX_PAIR_HINGES],
+        hg_nay_v: &[F64x2; MAX_PAIR_HINGES],
+        hg_naz_v: &[F64x2; MAX_PAIR_HINGES],
+        hg_jw_v: &[F64x2; MAX_PAIR_HINGES],
+        inv_a_v: &[F64x2; INLINE_NODES],
+        d_inv_v: &[F64x2; INLINE_NODES],
+        tx_v: &[F64x2; INLINE_NODES],
+        ty_v: &[F64x2; INLINE_NODES],
+        tz_v: &[F64x2; INLINE_NODES],
+        px: &mut [F64x2; INLINE_NODES],
+        py: &mut [F64x2; INLINE_NODES],
+        pz: &mut [F64x2; INLINE_NODES],
+        acc_x: &mut [F64x2; INLINE_NODES],
+        acc_y: &mut [F64x2; INLINE_NODES],
+        acc_z: &mut [F64x2; INLINE_NODES],
+    ) {
+        let zero = F64x2::splat(0.0);
+        let one = F64x2::splat(1.0);
+        let two = F64x2::splat(2.0);
+        let half = F64x2::splat(0.5);
+        let pi = F64x2::splat(std::f64::consts::PI);
+        let half_pi = F64x2::splat(std::f64::consts::FRAC_PI_2);
+        let tau = F64x2::splat(std::f64::consts::TAU);
+        let neg_pi = F64x2::splat(-std::f64::consts::PI);
+        let tol48 = F64x2::splat(1e-48);
+        let tol30 = F64x2::splat(1e-30);
+        let tol24 = F64x2::splat(1e-24);
+        let tol12 = F64x2::splat(1e-12);
+        let tol08 = F64x2::splat(1e-8);
+        let tol02 = F64x2::splat(0.02);
+        let tol20 = F64x2::splat(0.20);
+
+        for k in 0..n_h {
+            let idx_h = if REV && !JACOBI { n_h - 1 - k } else { k };
+            let hg0 = hh0[idx_h];
+            if JACOBI {
+                if hg0.jacobi_w >= 0.999 {
+                    continue;
+                }
+            } else if hg0.jacobi_w < 0.999 {
+                continue;
+            }
+            let hg1 = hh1[idx_h];
+            let (a0, b0, c0) = (usize::from(hg0.a), usize::from(hg0.b), usize::from(hg0.c));
+            let u = [
+                px[a0].vsub(px[b0]),
+                py[a0].vsub(py[b0]),
+                pz[a0].vsub(pz[b0]),
+            ];
+            let v = [
+                px[c0].vsub(px[b0]),
+                py[c0].vsub(py[b0]),
+                pz[c0].vsub(pz[b0]),
+            ];
+            let u2 = dot3_x2(u, u);
+            let v2 = dot3_x2(v, v);
+            let u2v2 = u2.vmul(v2);
+            let uv_ok = u2.vge(tol24).vand(v2.vge(tol24)).vand(u2v2.vge(tol48));
+            if uv_ok.movemask() != 3 {
+                Self::run_pelagic_hinge_scalar_cold::<JACOBI>(
+                    n,
+                    true,
+                    true,
+                    &hg0,
+                    &hg1,
+                    hinge_comp,
+                    use_planar_motor,
+                    plane_n_v,
+                    body_rot0,
+                    body_rot1,
+                    inv_a_v,
+                    d_inv_v,
+                    tx_v,
+                    ty_v,
+                    tz_v,
+                    px,
+                    py,
+                    pz,
+                    acc_x,
+                    acc_y,
+                    acc_z,
+                );
+                continue;
+            }
+            let ((iaa, dia), (iab, dib), (iac, dic), ta, tb, tc) = (
+                (inv_a_v[a0], d_inv_v[a0]),
+                (inv_a_v[b0], d_inv_v[b0]),
+                (inv_a_v[c0], d_inv_v[c0]),
+                [tx_v[a0], ty_v[a0], tz_v[a0]],
+                [tx_v[b0], ty_v[b0], tz_v[b0]],
+                [tx_v[c0], ty_v[c0], tz_v[c0]],
+            );
+            let comp = hg_comp_v[idx_h];
+            let target_v = hg_target_v[idx_h];
+            let na_v = [hg_nax_v[idx_h], hg_nay_v[idx_h], hg_naz_v[idx_h]];
+            let jw_v = hg_jw_v[idx_h];
+            let (wa_t, wb_t, wc_t, raw_lt, err) =
+                if use_planar_motor && !hg0.unsigned_3d {
+                    let flip = dot3_x2(na_v, plane_n_v).vlt(zero);
+                    let n_act = [
+                        F64x2::vselect(flip, plane_n_v[0].vneg(), plane_n_v[0]),
+                        F64x2::vselect(flip, plane_n_v[1].vneg(), plane_n_v[1]),
+                        F64x2::vselect(flip, plane_n_v[2].vneg(), plane_n_v[2]),
+                    ];
+                    let u_n = dot3_x2(u, n_act);
+                    let v_n = dot3_x2(v, n_act);
+                    let u_p = [
+                        u[0].vsub(u_n.vmul(n_act[0])),
+                        u[1].vsub(u_n.vmul(n_act[1])),
+                        u[2].vsub(u_n.vmul(n_act[2])),
+                    ];
+                    let v_p = [
+                        v[0].vsub(v_n.vmul(n_act[0])),
+                        v[1].vsub(v_n.vmul(n_act[1])),
+                        v[2].vsub(v_n.vmul(n_act[2])),
+                    ];
+                    let u_p2 = dot3_x2(u_p, u_p);
+                    let v_p2 = dot3_x2(v_p, v_p);
+                    let w = cross3_x2(v, u);
+                    let s = dot3_x2(n_act, w);
+                    let c = dot3_x2(u_p, v_p).vneg();
+                    let as_ = s.vabs();
+                    let ac_ = c.vabs();
+                    let as_le_ac = as_.vle(ac_);
+                    let m = F64x2::vselect(as_le_ac, ac_, as_);
+                    let min_sc = F64x2::vselect(as_le_ac, as_, ac_);
+                    let geom_ok = u_p2
+                        .vge(tol12.vmul(u2))
+                        .vand(v_p2.vge(tol12.vmul(v2)))
+                        .vand(u_p2.vge(tol24))
+                        .vand(v_p2.vge(tol24))
+                        .vand(m.vge(tol30));
+                    if geom_ok.movemask() != 3 {
+                        Self::run_pelagic_hinge_scalar_cold::<JACOBI>(
+                            n,
+                            true,
+                            true,
+                            &hg0,
+                            &hg1,
+                            hinge_comp,
+                            use_planar_motor,
+                            plane_n_v,
+                            body_rot0,
+                            body_rot1,
+                            inv_a_v,
+                            d_inv_v,
+                            tx_v,
+                            ty_v,
+                            tz_v,
+                            px,
+                            py,
+                            pz,
+                            acc_x,
+                            acc_y,
+                            acc_z,
+                        );
+                        continue;
+                    }
+                    let up_vp = u_p2.vmul(v_p2);
+                    let inv_all = one.vdiv(up_vp.vmul(m));
+                    let inv_m = up_vp.vmul(inv_all);
+                    let inv_uv = m.vmul(inv_all);
+                    let inv_up2 = v_p2.vmul(inv_uv);
+                    let inv_vp2 = u_p2.vmul(inv_uv);
+
+                    let t_arg = min_sc.vmul(inv_m).vclamp01();
+                    let at = fast_atan_01_x2(t_arg);
+                    let alpha = F64x2::vselect(as_le_ac, at, half_pi.vsub(at));
+                    let beta = F64x2::vselect(c.vlt(zero), pi.vsub(alpha), alpha);
+                    let phi = F64x2::vselect(s.vlt(zero), beta.vneg(), beta);
+                    let err0 = phi.vsub(target_v);
+                    let err = F64x2::vselect(
+                        err0.vgt(pi),
+                        err0.vsub(tau),
+                        F64x2::vselect(err0.vlt(neg_pi), err0.vadd(tau), err0),
+                    );
+                    let nu = cross3_x2(n_act, u);
+                    let nv = cross3_x2(n_act, v);
+                    let g_a = [
+                        nu[0].vneg().vmul(inv_up2),
+                        nu[1].vneg().vmul(inv_up2),
+                        nu[2].vneg().vmul(inv_up2),
+                    ];
+                    let g_c = [
+                        nv[0].vmul(inv_vp2),
+                        nv[1].vmul(inv_vp2),
+                        nv[2].vmul(inv_vp2),
+                    ];
+                    let g_b = [
+                        g_a[0].vadd(g_c[0]).vneg(),
+                        g_a[1].vadd(g_c[1]).vneg(),
+                        g_a[2].vadd(g_c[2]).vneg(),
+                    ];
+                    let ka_w = dia.vmul(dot3_x2(ta, g_a));
+                    let wa = [
+                        iaa.vmul(g_a[0]).vadd(ka_w.vmul(ta[0])),
+                        iaa.vmul(g_a[1]).vadd(ka_w.vmul(ta[1])),
+                        iaa.vmul(g_a[2]).vadd(ka_w.vmul(ta[2])),
+                    ];
+                    let kb_w = dib.vmul(dot3_x2(tb, g_b));
+                    let wb = [
+                        iab.vmul(g_b[0]).vadd(kb_w.vmul(tb[0])),
+                        iab.vmul(g_b[1]).vadd(kb_w.vmul(tb[1])),
+                        iab.vmul(g_b[2]).vadd(kb_w.vmul(tb[2])),
+                    ];
+                    let kc_w = dic.vmul(dot3_x2(tc, g_c));
+                    let wc = [
+                        iac.vmul(g_c[0]).vadd(kc_w.vmul(tc[0])),
+                        iac.vmul(g_c[1]).vadd(kc_w.vmul(tc[1])),
+                        iac.vmul(g_c[2]).vadd(kc_w.vmul(tc[2])),
+                    ];
+                    let denom = dot3_x2(g_a, wa)
+                        .vadd(dot3_x2(g_b, wb))
+                        .vadd(dot3_x2(g_c, wc))
+                        .vadd(comp);
+                    if denom.vgt(tol24).vand(denom.vis_finite()).movemask() != 3 {
+                        Self::run_pelagic_hinge_scalar_cold::<JACOBI>(
+                            n,
+                            true,
+                            true,
+                            &hg0,
+                            &hg1,
+                            hinge_comp,
+                            use_planar_motor,
+                            plane_n_v,
+                            body_rot0,
+                            body_rot1,
+                            inv_a_v,
+                            d_inv_v,
+                            tx_v,
+                            ty_v,
+                            tz_v,
+                            px,
+                            py,
+                            pz,
+                            acc_x,
+                            acc_y,
+                            acc_z,
+                        );
+                        continue;
+                    }
+                    let inv_dm = one.vdiv(denom);
+                    let raw_lt = err.vneg().vmul(inv_dm);
+                    (wa, wb, wc, raw_lt, err)
+                } else {
+                    let uv_dot = dot3_x2(u, v).vneg();
+                    let w = cross3_x2(v, u);
+                    let w2 = dot3_x2(w, w);
+                    let non_col = w2.vgt(tol08.vmul(u2v2));
+                    if non_col.movemask() != 3 {
+                        Self::run_pelagic_hinge_scalar_cold::<JACOBI>(
+                            n,
+                            true,
+                            true,
+                            &hg0,
+                            &hg1,
+                            hinge_comp,
+                            use_planar_motor,
+                            plane_n_v,
+                            body_rot0,
+                            body_rot1,
+                            inv_a_v,
+                            d_inv_v,
+                            tx_v,
+                            ty_v,
+                            tz_v,
+                            px,
+                            py,
+                            pz,
+                            acc_x,
+                            acc_y,
+                            acc_z,
+                        );
+                        continue;
+                    }
+                    let inv_u2v2 = one.vdiv(u2v2);
+                    let w_len = w2.vsqrt();
+                    let lu_lv = u2v2.vsqrt();
+                    let inv_u2 = v2.vmul(inv_u2v2);
+                    let inv_v2 = u2.vmul(inv_u2v2);
+                    let ca = cross3_x2(w, u);
+                    let cc = cross3_x2(w, v);
+                    let g_a_t = [
+                        ca[0].vneg().vmul(inv_u2),
+                        ca[1].vneg().vmul(inv_u2),
+                        ca[2].vneg().vmul(inv_u2),
+                    ];
+                    let g_c_t = [cc[0].vmul(inv_v2), cc[1].vmul(inv_v2), cc[2].vmul(inv_v2)];
+                    let g_b_t = [
+                        g_a_t[0].vadd(g_c_t[0]).vneg(),
+                        g_a_t[1].vadd(g_c_t[1]).vneg(),
+                        g_a_t[2].vadd(g_c_t[2]).vneg(),
+                    ];
+                    let ka_t = dia.vmul(dot3_x2(ta, g_a_t));
+                    let wa_t = [
+                        iaa.vmul(g_a_t[0]).vadd(ka_t.vmul(ta[0])),
+                        iaa.vmul(g_a_t[1]).vadd(ka_t.vmul(ta[1])),
+                        iaa.vmul(g_a_t[2]).vadd(ka_t.vmul(ta[2])),
+                    ];
+                    let kb_t = dib.vmul(dot3_x2(tb, g_b_t));
+                    let wb_t = [
+                        iab.vmul(g_b_t[0]).vadd(kb_t.vmul(tb[0])),
+                        iab.vmul(g_b_t[1]).vadd(kb_t.vmul(tb[1])),
+                        iab.vmul(g_b_t[2]).vadd(kb_t.vmul(tb[2])),
+                    ];
+                    let kc_t = dic.vmul(dot3_x2(tc, g_c_t));
+                    let wc_t = [
+                        iac.vmul(g_c_t[0]).vadd(kc_t.vmul(tc[0])),
+                        iac.vmul(g_c_t[1]).vadd(kc_t.vmul(tc[1])),
+                        iac.vmul(g_c_t[2]).vadd(kc_t.vmul(tc[2])),
+                    ];
+                    let denom_t_mass = dot3_x2(g_a_t, wa_t)
+                        .vadd(dot3_x2(g_b_t, wb_t))
+                        .vadd(dot3_x2(g_c_t, wc_t))
+                        .vadd(w2.vmul(comp));
+                    let d_ok = denom_t_mass
+                        .vgt(tol24.vmul(w2))
+                        .vand(denom_t_mass.vis_finite())
+                        .movemask();
+                    if d_ok != 3 {
+                        Self::run_pelagic_hinge_scalar_cold::<JACOBI>(
+                            n,
+                            (d_ok & 1) != 0,
+                            (d_ok & 2) != 0,
+                            &hg0,
+                            &hg1,
+                            hinge_comp,
+                            use_planar_motor,
+                            plane_n_v,
+                            body_rot0,
+                            body_rot1,
+                            inv_a_v,
+                            d_inv_v,
+                            tx_v,
+                            ty_v,
+                            tz_v,
+                            px,
+                            py,
+                            pz,
+                            acc_x,
+                            acc_y,
+                            acc_z,
+                        );
+                        continue;
+                    }
+                    let uv_ge0 = uv_dot.vge(zero);
+                    let denom_ang =
+                        F64x2::vselect(uv_ge0, lu_lv.vadd(uv_dot), lu_lv.vsub(uv_dot));
+                    let (err, inv_dm) = if hg0.unsigned_3d {
+                        let inv_both = one.vdiv(denom_ang.vmul(denom_t_mass));
+                        let inv_da = denom_t_mass.vmul(inv_both);
+                        let inv_dm = denom_ang.vmul(inv_both);
+                        let t_arg = w_len.vmul(inv_da).vclamp01();
+                        let theta_p = two.vmul(fast_atan_01_x2(t_arg));
+                        let theta = F64x2::vselect(uv_ge0, theta_p, pi.vsub(theta_p));
+                        (theta.vsub(target_v), inv_dm)
+                    } else {
+                        let w_da = w_len.vmul(denom_ang);
+                        let inv_all = one.vdiv(w_da.vmul(denom_t_mass));
+                        let inv_dm = w_da.vmul(inv_all);
+                        let inv_w_da = denom_t_mass.vmul(inv_all);
+                        let inv_w = denom_ang.vmul(inv_w_da);
+                        let inv_da = w_len.vmul(inv_w_da);
+                        let bh_dot_n = dot3_x2(w, na_v).vmul(inv_w);
+                        let t_arg = w_len.vmul(inv_da).vclamp01();
+                        let theta_p = two.vmul(fast_atan_01_x2(t_arg));
+                        let theta = F64x2::vselect(uv_ge0, theta_p, pi.vsub(theta_p));
+                        let oop = uv_dot
+                            .vgt(zero)
+                            .vand(w2.vlt(tol02.vmul(u2v2)))
+                            .vand(bh_dot_n.vabs().vlt(half))
+                            .movemask();
+                        if oop != 0 {
+                            Self::eval_pelagic_hinge_oop_mix_cold::<JACOBI>(
+                                oop, a0, b0, c0, jw_v, comp, target_v, na_v, u, v, inv_u2,
+                                inv_v2, w, w_len, inv_w, inv_dm, theta, bh_dot_n,
+                                wa_t, wb_t, wc_t, iaa, dia, iab, dib, iac, dic, ta, tb, tc,
+                                px, py, pz, acc_x, acc_y, acc_z,
+                            );
+                            continue;
+                        }
+                        (theta.vsub(target_v.vmul(bh_dot_n)), inv_dm)
+                    };
+                    let raw_lt = err.vneg().vmul(w_len).vmul(inv_dm);
+                    (wa_t, wb_t, wc_t, raw_lt, err)
+                };
+
+            let need_cap = err.vabs().vgt(tol20);
+            let lambda_t = if need_cap.movemask() == 0 {
+                raw_lt
+            } else {
+                cap_hinge_step_x2(raw_lt, wa_t, wb_t, wc_t, need_cap)
+            };
+            let step_lt = if JACOBI { jw_v.vmul(lambda_t) } else { lambda_t };
+            let dax = step_lt.vmul(wa_t[0]);
+            let day = step_lt.vmul(wa_t[1]);
+            let daz = step_lt.vmul(wa_t[2]);
+            let dbx = step_lt.vmul(wb_t[0]);
+            let dby = step_lt.vmul(wb_t[1]);
+            let dbz = step_lt.vmul(wb_t[2]);
+            let dcx = step_lt.vmul(wc_t[0]);
+            let dcy = step_lt.vmul(wc_t[1]);
+            let dcz = step_lt.vmul(wc_t[2]);
+            if JACOBI {
+                acc_x[a0] = acc_x[a0].vadd(dax);
+                acc_y[a0] = acc_y[a0].vadd(day);
+                acc_z[a0] = acc_z[a0].vadd(daz);
+                acc_x[b0] = acc_x[b0].vadd(dbx);
+                acc_y[b0] = acc_y[b0].vadd(dby);
+                acc_z[b0] = acc_z[b0].vadd(dbz);
+                acc_x[c0] = acc_x[c0].vadd(dcx);
+                acc_y[c0] = acc_y[c0].vadd(dcy);
+                acc_z[c0] = acc_z[c0].vadd(dcz);
+            } else {
+                px[a0] = px[a0].vadd(dax);
+                py[a0] = py[a0].vadd(day);
+                pz[a0] = pz[a0].vadd(daz);
+                px[b0] = px[b0].vadd(dbx);
+                py[b0] = py[b0].vadd(dby);
+                pz[b0] = pz[b0].vadd(dbz);
+                px[c0] = px[c0].vadd(dcx);
+                py[c0] = py[c0].vadd(dcy);
+                pz[c0] = pz[c0].vadd(dcz);
+            }
+        }
     }
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn solve_pelagic_struts_x2(
+    fn solve_pelagic_struts_x2<const REV: bool, const JACOBI: bool>(
         struts: &[CrossStrut],
+        struts1: &[CrossStrut],
         strut_target_v: &[F64x2],
         strut_comp_v: &[F64x2],
         inv_a_v: &[F64x2; INLINE_NODES],
@@ -6795,11 +10262,24 @@ impl Mechanics {
         px: &mut [F64x2; INLINE_NODES],
         py: &mut [F64x2; INLINE_NODES],
         pz: &mut [F64x2; INLINE_NODES],
+        acc_x: &mut [F64x2; INLINE_NODES],
+        acc_y: &mut [F64x2; INLINE_NODES],
+        acc_z: &mut [F64x2; INLINE_NODES],
     ) {
         let one = F64x2::splat(1.0);
         let tol30 = F64x2::splat(1e-30);
         let tol24 = F64x2::splat(1e-24);
-        for (s_idx, cs) in struts.iter().enumerate() {
+        let n_s = struts.len();
+        for k in 0..n_s {
+            let s_idx = if REV && !JACOBI { n_s - 1 - k } else { k };
+            let cs = &struts[s_idx];
+            if JACOBI {
+                if cs.jacobi_w >= 0.999 {
+                    continue;
+                }
+            } else if cs.jacobi_w < 0.999 {
+                continue;
+            }
             let (ui, vi) = (usize::from(cs.u), usize::from(cs.v));
             let dx = [
                 px[vi].vsub(px[ui]),
@@ -6811,39 +10291,72 @@ impl Mechanics {
             if ok_l2.movemask() == 0 {
                 continue;
             }
-            let l = F64x2::vselect(ok_l2, l2, one).vsqrt();
-            let tv = [tx_v[vi], ty_v[vi], tz_v[vi]];
-            let (iav, div) = (inv_a_v[vi], d_inv_v[vi]);
-            let kv = div.vmul(dot3_x2(tv, dx));
-            let wv_dx = [
-                iav.vmul(dx[0]).vadd(kv.vmul(tv[0])),
-                iav.vmul(dx[1]).vadd(kv.vmul(tv[1])),
-                iav.vmul(dx[2]).vadd(kv.vmul(tv[2])),
-            ];
-            let tu = [tx_v[ui], ty_v[ui], tz_v[ui]];
-            let (iau, diu) = (inv_a_v[ui], d_inv_v[ui]);
-            let ku = diu.vmul(dot3_x2(tu, dx));
-            let wu_dx = [
-                iau.vmul(dx[0]).vadd(ku.vmul(tu[0])),
-                iau.vmul(dx[1]).vadd(ku.vmul(tu[1])),
-                iau.vmul(dx[2]).vadd(ku.vmul(tu[2])),
-            ];
-            let denom_dx = dot3_x2(dx, wv_dx)
-                .vadd(dot3_x2(dx, wu_dx))
-                .vadd(strut_comp_v[s_idx].vmul(l2));
-            let active = ok_l2.vand(denom_dx.vgt(tol24.vmul(l2)));
-            if active.movemask() == 0 {
-                continue;
+            let jw_v = if JACOBI {
+                F64x2::new(cs.jacobi_w, struts1[s_idx].jacobi_w)
+            } else {
+                one
+            };
+            if ok_l2.movemask() == 3 {
+                let l = l2.vsqrt();
+                let tv = [tx_v[vi], ty_v[vi], tz_v[vi]];
+                let (iav, div) = (inv_a_v[vi], d_inv_v[vi]);
+                let kv = div.vmul(dot3_x2(tv, dx));
+                let wv_dx = [
+                    iav.vmul(dx[0]).vadd(kv.vmul(tv[0])),
+                    iav.vmul(dx[1]).vadd(kv.vmul(tv[1])),
+                    iav.vmul(dx[2]).vadd(kv.vmul(tv[2])),
+                ];
+                let tu = [tx_v[ui], ty_v[ui], tz_v[ui]];
+                let (iau, diu) = (inv_a_v[ui], d_inv_v[ui]);
+                let ku = diu.vmul(dot3_x2(tu, dx));
+                let wu_dx = [
+                    iau.vmul(dx[0]).vadd(ku.vmul(tu[0])),
+                    iau.vmul(dx[1]).vadd(ku.vmul(tu[1])),
+                    iau.vmul(dx[2]).vadd(ku.vmul(tu[2])),
+                ];
+                let denom_dx = dot3_x2(dx, wv_dx)
+                    .vadd(dot3_x2(dx, wu_dx))
+                    .vadd(strut_comp_v[s_idx].vmul(l2));
+                if denom_dx.vgt(tol24.vmul(l2)).movemask() == 3 {
+                    let inv_d = one.vdiv(denom_dx);
+                    let lam = l.vmul(l.vsub(strut_target_v[s_idx])).vmul(inv_d);
+                    let s = if JACOBI { jw_v.vmul(lam) } else { lam };
+                    if JACOBI {
+                        acc_x[vi] = acc_x[vi].vsub(s.vmul(wv_dx[0]));
+                        acc_y[vi] = acc_y[vi].vsub(s.vmul(wv_dx[1]));
+                        acc_z[vi] = acc_z[vi].vsub(s.vmul(wv_dx[2]));
+                        acc_x[ui] = acc_x[ui].vadd(s.vmul(wu_dx[0]));
+                        acc_y[ui] = acc_y[ui].vadd(s.vmul(wu_dx[1]));
+                        acc_z[ui] = acc_z[ui].vadd(s.vmul(wu_dx[2]));
+                    } else {
+                        px[vi] = px[vi].vsub(s.vmul(wv_dx[0]));
+                        py[vi] = py[vi].vsub(s.vmul(wv_dx[1]));
+                        pz[vi] = pz[vi].vsub(s.vmul(wv_dx[2]));
+                        px[ui] = px[ui].vadd(s.vmul(wu_dx[0]));
+                        py[ui] = py[ui].vadd(s.vmul(wu_dx[1]));
+                        pz[ui] = pz[ui].vadd(s.vmul(wu_dx[2]));
+                    }
+                    continue;
+                }
             }
-            let lambda = l
-                .vmul(l.vsub(strut_target_v[s_idx]))
-                .vdiv(F64x2::vselect(active, denom_dx, one));
-            px[vi] = F64x2::vselect(active, px[vi].vsub(lambda.vmul(wv_dx[0])), px[vi]);
-            py[vi] = F64x2::vselect(active, py[vi].vsub(lambda.vmul(wv_dx[1])), py[vi]);
-            pz[vi] = F64x2::vselect(active, pz[vi].vsub(lambda.vmul(wv_dx[2])), pz[vi]);
-            px[ui] = F64x2::vselect(active, px[ui].vadd(lambda.vmul(wu_dx[0])), px[ui]);
-            py[ui] = F64x2::vselect(active, py[ui].vadd(lambda.vmul(wu_dx[1])), py[ui]);
-            pz[ui] = F64x2::vselect(active, pz[ui].vadd(lambda.vmul(wu_dx[2])), pz[ui]);
+            Self::run_pelagic_dist_scalar_cold::<JACOBI>(
+                ui,
+                vi,
+                strut_target_v[s_idx],
+                strut_comp_v[s_idx],
+                jw_v,
+                inv_a_v,
+                d_inv_v,
+                tx_v,
+                ty_v,
+                tz_v,
+                px,
+                py,
+                pz,
+                acc_x,
+                acc_y,
+                acc_z,
+            );
         }
     }
 
@@ -6859,6 +10372,9 @@ impl Mechanics {
         hot: &[HotNode],
         inv_mt: f64,
         inv_h: f64,
+        check_breach: bool,
+        sea_level_m: f64,
+        r_cur_v: &[F64x2; INLINE_NODES],
         z_floor_v: &[F64x2; INLINE_NODES],
         z_ceil_v: &[F64x2; INLINE_NODES],
         old_px: &[F64x2; INLINE_NODES],
@@ -6870,12 +10386,13 @@ impl Mechanics {
         vx: &mut [F64x2; INLINE_NODES],
         vy: &mut [F64x2; INLINE_NODES],
         vz: &mut [F64x2; INLINE_NODES],
-    ) {
+    ) -> bool {
         let mut pos = [[0.0; 3]; INLINE_NODES];
         let mut old_pos = [[0.0; 3]; INLINE_NODES];
         let mut vel = [[0.0; 3]; INLINE_NODES];
         let mut zf = [0.0; INLINE_NODES];
         let mut zc = [0.0; INLINE_NODES];
+        let mut r_cur = [0.0; INLINE_NODES];
         if is_hi {
             for i in 0..n {
                 pos[i] = [px[i].hi(), py[i].hi(), pz[i].hi()];
@@ -6883,6 +10400,7 @@ impl Mechanics {
                 vel[i] = [vx[i].hi(), vy[i].hi(), vz[i].hi()];
                 zf[i] = z_floor_v[i].hi();
                 zc[i] = z_ceil_v[i].hi();
+                r_cur[i] = r_cur_v[i].hi();
             }
         } else {
             for i in 0..n {
@@ -6891,9 +10409,10 @@ impl Mechanics {
                 vel[i] = [vx[i].lo(), vy[i].lo(), vz[i].lo()];
                 zf[i] = z_floor_v[i].lo();
                 zc[i] = z_ceil_v[i].lo();
+                r_cur[i] = r_cur_v[i].lo();
             }
         }
-        if maybe_clamp_substep_rel_cold(
+        let grav_clamp = maybe_clamp_substep_rel_cold(
             ge,
             sc,
             nf,
@@ -6903,16 +10422,40 @@ impl Mechanics {
             hot,
             inv_mt,
             inv_h,
-        ) {
+        );
+        let sea_fin = check_breach && sea_level_m.is_finite();
+        if sea_fin
+            && (0..n).any(|i| {
+                pos[i][2].is_finite()
+                    && (pos[i][2] > zc[i]
+                        || (sea_level_m - pos[i][2]) < r_cur[i]
+                        || (pos[i][2] + r_cur[i]) > sea_level_m)
+            })
+        {
+            return true;
+        }
+        if grav_clamp {
+            let inf_ceil = [f64::INFINITY; INLINE_NODES];
+            let zc_arg = if check_breach { &inf_ceil[..n] } else { &zc[..n] };
             Self::clamp_substep_gravity_cold(
                 n,
                 &zf[..n],
-                &zc[..n],
+                zc_arg,
                 &old_pos[..n],
                 &mut pos[..n],
                 &mut vel[..n],
                 inv_h,
             );
+            if sea_fin
+                && (0..n).any(|i| {
+                    pos[i][2].is_finite()
+                        && (pos[i][2] > zc[i]
+                            || (sea_level_m - pos[i][2]) < r_cur[i]
+                            || (pos[i][2] + r_cur[i]) > sea_level_m)
+                })
+            {
+                return true;
+            }
         }
         if is_hi {
             for i in 0..n {
@@ -6933,10 +10476,11 @@ impl Mechanics {
                 vz[i] = vz[i].with_lo(vel[i][2]);
             }
         }
+        false
     }
 
     #[inline(never)]
-    fn step_3d_pelagic_pair_impl<
+    fn step_3d_pelagic_pair_impl_checked<
         const ECAP: usize,
         const WCAP: usize,
         const NCAP: usize,
@@ -6949,9 +10493,14 @@ impl Mechanics {
         cpg_sc1: &[f64; 8],
         env0: &StepEnv,
         env1: &StepEnv,
+        use_air: bool,
+        abort_on_breach: bool,
     ) -> (
-        ([f64; 3], Option<f64>, f64, f64, f64),
-        ([f64; 3], Option<f64>, f64, f64, f64),
+        (
+            ([f64; 3], Option<f64>, f64, f64, f64),
+            ([f64; 3], Option<f64>, f64, f64, f64),
+        ),
+        i32,
     ) {
         let Self {
             pos: pos_vec0,
@@ -7000,8 +10549,16 @@ impl Mechanics {
         let inv_h2 = inv_h * inv_h;
         let len_comp = 1e-7 * inv_h2;
         let hinge_comp = HINGE_COMPLIANCE * inv_h2;
-        let (rho0, mu0, flow0) = (env0.water.rho, env0.water.mu, env0.current);
-        let (rho1, mu1, flow1) = (env1.water.rho, env1.water.mu, env1.current);
+        let (rho0, mu0, flow0) = if use_air {
+            (env0.air.rho, env0.air.mu, env0.wind)
+        } else {
+            (env0.water.rho, env0.water.mu, env0.current)
+        };
+        let (rho1, mu1, flow1) = if use_air {
+            (env1.air.rho, env1.air.mu, env1.wind)
+        } else {
+            (env1.water.rho, env1.water.mu, env1.current)
+        };
         let fkey0 = (rho0.to_bits(), mu0.to_bits());
         let fkey1 = (rho1.to_bits(), mu1.to_bits());
 
@@ -7017,6 +10574,9 @@ impl Mechanics {
         }
 
         let strut_comp = 5e-6 * inv_h2;
+        let has_hub_edges = c_mut0.has_hub_edges;
+        let has_jacobi_hinges = c_mut0.has_jacobi_hinges;
+        let has_jacobi_struts = c_mut0.has_jacobi_struts;
         let hot0 = c_mut0.hot_nodes_slice();
         let cold0 = c_mut0.cold_nodes_slice();
         let hh0 = c_mut0.hot_hinges_slice();
@@ -7030,8 +10590,6 @@ impl Mechanics {
         let struts1 = c_mut1.struts_slice();
         let body_rot0 = c_mut0.last_rot;
         let body_rot1 = c_mut1.last_rot;
-        let has_hub_edges = c_mut0.has_hub_edges;
-        let has_jacobi_hinges = c_mut0.has_jacobi_hinges;
         let n_h = hh0.len().min(hh1.len()).min(MAX_PAIR_HINGES);
         let inv_mt0 = c_mut0.inv_total_mass;
         let inv_mt1 = c_mut1.inv_total_mass;
@@ -7047,16 +10605,9 @@ impl Mechanics {
 
         let zero = F64x2::splat(0.0);
         let one = F64x2::splat(1.0);
-        let two = F64x2::splat(2.0);
-        let half = F64x2::splat(0.5);
-        let pi = F64x2::splat(std::f64::consts::PI);
-        let half_pi = F64x2::splat(std::f64::consts::FRAC_PI_2);
-        let tau = F64x2::splat(std::f64::consts::TAU);
-        let neg_pi = F64x2::splat(-std::f64::consts::PI);
         let hv = F64x2::splat(h);
         let inv_hv = F64x2::splat(inv_h);
         let inv_h2v = F64x2::splat(inv_h2);
-        let grav_v = F64x2::new(env0.gravity_ms2, env1.gravity_ms2);
         let len_comp_v = F64x2::splat(len_comp);
         let inv_mt_v = F64x2::new(inv_mt0, inv_mt1);
         let flow_vx = F64x2::new(flow0[0], flow1[0]);
@@ -7104,9 +10655,18 @@ impl Mechanics {
         let mut tx_v = [zero; INLINE_NODES];
         let mut ty_v = [zero; INLINE_NODES];
         let mut tz_v = [F64x2::splat(1.0); INLINE_NODES];
-        let mut acc_x = [zero; INLINE_NODES];
-        let mut acc_y = [zero; INLINE_NODES];
-        let mut acc_z = [zero; INLINE_NODES];
+
+        let check_breach = abort_on_breach && !use_air;
+        let (init_ge0, init_sc0, init_nf0) = (*ge0, *sc0, *nf0);
+        let (init_ge1, init_sc1, init_nf1) = (*ge1, *sc1, *nf1);
+        let sea_v = F64x2::new(env0.sea_level_m, env1.sea_level_m);
+        let sea_fin_v = if check_breach {
+            sea_v.vis_finite()
+        } else {
+            zero
+        };
+        let mut r_cur_v = [zero; INLINE_NODES];
+        let mut breach_mask = 0i32;
 
         let mut const_buoy0 = 0.0;
         let mut const_buoy1 = 0.0;
@@ -7200,8 +10760,19 @@ impl Mechanics {
             };
             let r0_i = if any_hydro0 && hn0.is_hydro { rad0[i] } else { cn0.r0 };
             let r1_i = if any_hydro1 && hn1.is_hydro { rad1[i] } else { cn1.r0 };
-            z_floor_v[i] = F64x2::new(env0.ground_z_m + r0_i, env1.ground_z_m + r1_i);
-            z_ceil_v[i] = F64x2::new(env0.sea_level_m - r0_i, env1.sea_level_m - r1_i);
+            r_cur_v[i] = F64x2::new(r0_i, r1_i);
+            z_floor_v[i] = F64x2::new(
+                if env0.ground_z_m.is_finite() { env0.ground_z_m + r0_i } else { f64::NEG_INFINITY },
+                if env1.ground_z_m.is_finite() { env1.ground_z_m + r1_i } else { f64::NEG_INFINITY },
+            );
+            z_ceil_v[i] = if use_air {
+                F64x2::splat(f64::INFINITY)
+            } else {
+                F64x2::new(
+                    if env0.sea_level_m.is_finite() { env0.sea_level_m - r0_i } else { f64::INFINITY },
+                    if env1.sea_level_m.is_finite() { env1.sea_level_m - r1_i } else { f64::INFINITY },
+                )
+            };
         }
         let n_s = struts0.len();
         let mut strut_target_v = [zero; INLINE_STRUTS];
@@ -7272,6 +10843,7 @@ impl Mechanics {
         let mut hg_naz_v = [zero; MAX_PAIR_HINGES];
         let mut hg_target_v = [zero; MAX_PAIR_HINGES];
         let mut hg_comp_v = [zero; MAX_PAIR_HINGES];
+        let mut hg_jw_v = [one; MAX_PAIR_HINGES];
         for h_i in 0..n_h {
             let h0 = &hh0[h_i];
             let h1 = &hh1[h_i];
@@ -7280,7 +10852,12 @@ impl Mechanics {
             hg_naz_v[h_i] = F64x2::new(h0.n_active[2], h1.n_active[2]);
             hg_target_v[h_i] = F64x2::new(h0.target, h1.target);
             hg_comp_v[h_i] = F64x2::splat(if h0.is_root_ring { 4.0 * hinge_comp } else { hinge_comp });
+            hg_jw_v[h_i] = F64x2::new(h0.jacobi_w, h1.jacobi_w);
         }
+
+        let mut acc_x = [zero; INLINE_NODES];
+        let mut acc_y = [zero; INLINE_NODES];
+        let mut acc_z = [zero; INLINE_NODES];
 
         let mut web_geom_v: [(u8, u8, u8, F64x2, F64x2, [F64x2; 3]); WCAP] =
             [(0, 0, 0, zero, zero, [zero; 3]); WCAP];
@@ -7288,17 +10865,68 @@ impl Mechanics {
         let mut last_normal0 = 0.0;
         let mut last_normal1 = 0.0;
 
-        let tol48 = F64x2::splat(1e-48);
-        let tol30 = F64x2::splat(1e-30);
         let tol24 = F64x2::splat(1e-24);
-        let tol12 = F64x2::splat(1e-12);
         let tol09 = F64x2::splat(0.09);
-        let tol08 = F64x2::splat(1e-8);
-        let tol02 = F64x2::splat(0.02);
-        let tol20 = F64x2::splat(0.20);
         let d2_cap = F64x2::splat(0.00015625);
+        let has_friction = use_air && (env0.ground_mu > 0.0 || env1.ground_mu > 0.0);
+        let mu_v = if use_air {
+            F64x2::new(env0.ground_mu.max(0.0), env1.ground_mu.max(0.0))
+        } else {
+            zero
+        };
+        let mu_pos_v = mu_v.vgt(zero);
+        let tol15 = F64x2::splat(1e-15);
+
+        if n > 0 {
+            let mut all_pz_fin = zero.vge(zero);
+            let mut any_pen = zero;
+            for i in 0..n {
+                let pzi = pz[i];
+                let zf = z_floor_v[i];
+                all_pz_fin = all_pz_fin.vand(pzi.vis_finite());
+                any_pen = any_pen.vor(zf.vis_finite().vand(pzi.vlt(zf)));
+            }
+            let m_pen = all_pz_fin.vand(any_pen).movemask();
+            if m_pen != 0 {
+                exact_rigid_floor_lift_x2(n, m_pen, &mut pz, &z_floor_v);
+                all_pz_fin = zero.vge(zero);
+                for i in 0..n {
+                    all_pz_fin = all_pz_fin.vand(pz[i].vis_finite());
+                }
+            }
+            if check_breach {
+                let mut any_over = zero;
+                for i in 0..n {
+                    let zc = z_ceil_v[i];
+                    let over_zc = zc.vis_finite().vand(pz[i].vgt(zc));
+                    let over_sea = sea_fin_v.vand(
+                        sea_v
+                            .vsub(pz[i])
+                            .vlt(r_cur_v[i])
+                            .vor(pz[i].vadd(r_cur_v[i]).vgt(sea_v)),
+                    );
+                    any_over = any_over.vor(over_zc).vor(over_sea);
+                }
+                let fin_mask = all_pz_fin.movemask() & 3;
+                let over_mask = all_pz_fin.vand(any_over).movemask() & 3;
+                breach_mask |= over_mask | ((!fin_mask) & 3);
+            } else if !use_air {
+                let mut any_over = zero;
+                for i in 0..n {
+                    let zc = z_ceil_v[i];
+                    any_over = any_over.vor(zc.vis_finite().vand(pz[i].vgt(zc)));
+                }
+                let m_over = all_pz_fin.vand(any_over).movemask();
+                if m_over != 0 {
+                    exact_rigid_ceil_drop_x2(n, m_over, &mut pz, &z_ceil_v, &z_floor_v);
+                }
+            }
+        }
 
         for sub in 0..N_SUB {
+            if check_breach && (breach_mask & 3) == 3 {
+                break;
+            }
             last_normal0 = 0.0;
             last_normal1 = 0.0;
 
@@ -7543,7 +11171,7 @@ impl Mechanics {
                 pz[i] = pz[i].vadd(dpz);
             }
 
-            // 3. Alternating Gauss-Seidel length + hinge projections in 2-lane `F64x2`.
+            // 3. Frozen-row hybrid Palindromic SGS4 in 2-lane `F64x2`.
             let plane_n_v = if use_planar_motor {
                 Self::project_planar_body_momentum_neutral_x2(
                     &mut px,
@@ -7565,90 +11193,196 @@ impl Mechanics {
             } else {
                 [zero, zero, one]
             };
-            let reverse = sub % 2 == 1;
+            // 3. Live nonlinear Hybrid Palindromic SGS4:
+            //    F = P_Js * L_s * P_Jh * L_h * P_Je * L_e;
+            //    F* = L_e* * P_Je * L_h* * P_Jh * L_s* * P_Js.
+            Self::solve_pelagic_edges_x2::<false, false>(
+                n,
+                hot0,
+                hot1,
+                &t_len,
+                len_comp_v,
+                &inv_a_v,
+                &d_inv_v,
+                &tx_v,
+                &ty_v,
+                &tz_v,
+                &mut px,
+                &mut py,
+                &mut pz,
+                &mut acc_x,
+                &mut acc_y,
+                &mut acc_z,
+            );
             if has_hub_edges {
+                acc_x = [zero; INLINE_NODES];
+                acc_y = [zero; INLINE_NODES];
+                acc_z = [zero; INLINE_NODES];
+                Self::solve_pelagic_edges_x2::<false, true>(
+                    n,
+                    hot0,
+                    hot1,
+                    &t_len,
+                    len_comp_v,
+                    &inv_a_v,
+                    &d_inv_v,
+                    &tx_v,
+                    &ty_v,
+                    &tz_v,
+                    &mut px,
+                    &mut py,
+                    &mut pz,
+                    &mut acc_x,
+                    &mut acc_y,
+                    &mut acc_z,
+                );
                 for i in 0..n {
-                    acc_x[i] = zero;
-                    acc_y[i] = zero;
-                    acc_z[i] = zero;
+                    px[i] = px[i].vadd(acc_x[i]);
+                    py[i] = py[i].vadd(acc_y[i]);
+                    pz[i] = pz[i].vadd(acc_z[i]);
                 }
             }
-            for k in 1..n {
-                let i = if reverse { n - k } else { k };
-                let p0_idx = hot0[i].parent;
-                if p0_idx != 255 {
-                    let pi0 = usize::from(p0_idx);
-                    let (dx, dy, dz) = (
-                        px[i].vsub(px[pi0]),
-                        py[i].vsub(py[pi0]),
-                        pz[i].vsub(pz[pi0]),
+            Self::solve_pelagic_hinges_x2::<false, false>(
+                n,
+                n_h,
+                hh0,
+                hh1,
+                hinge_comp,
+                use_planar_motor,
+                plane_n_v,
+                &body_rot0,
+                &body_rot1,
+                &hg_comp_v,
+                &hg_target_v,
+                &hg_nax_v,
+                &hg_nay_v,
+                &hg_naz_v,
+                &hg_jw_v,
+                &inv_a_v,
+                &d_inv_v,
+                &tx_v,
+                &ty_v,
+                &tz_v,
+                &mut px,
+                &mut py,
+                &mut pz,
+                &mut acc_x,
+                &mut acc_y,
+                &mut acc_z,
+            );
+            if has_jacobi_hinges {
+                acc_x = [zero; INLINE_NODES];
+                acc_y = [zero; INLINE_NODES];
+                acc_z = [zero; INLINE_NODES];
+                Self::solve_pelagic_hinges_x2::<false, true>(
+                    n,
+                    n_h,
+                    hh0,
+                    hh1,
+                    hinge_comp,
+                    use_planar_motor,
+                    plane_n_v,
+                    &body_rot0,
+                    &body_rot1,
+                    &hg_comp_v,
+                    &hg_target_v,
+                    &hg_nax_v,
+                    &hg_nay_v,
+                    &hg_naz_v,
+                    &hg_jw_v,
+                    &inv_a_v,
+                    &d_inv_v,
+                    &tx_v,
+                    &ty_v,
+                    &tz_v,
+                    &mut px,
+                    &mut py,
+                    &mut pz,
+                    &mut acc_x,
+                    &mut acc_y,
+                    &mut acc_z,
+                );
+                for i in 0..n {
+                    px[i] = px[i].vadd(acc_x[i]);
+                    py[i] = py[i].vadd(acc_y[i]);
+                    pz[i] = pz[i].vadd(acc_z[i]);
+                }
+            }
+            if n_s > 0 {
+                Self::solve_pelagic_struts_x2::<false, false>(
+                    struts0,
+                    struts1,
+                    &strut_target_v[..n_s],
+                    &strut_comp_v[..n_s],
+                    &inv_a_v,
+                    &d_inv_v,
+                    &tx_v,
+                    &ty_v,
+                    &tz_v,
+                    &mut px,
+                    &mut py,
+                    &mut pz,
+                    &mut acc_x,
+                    &mut acc_y,
+                    &mut acc_z,
+                );
+                if has_jacobi_struts {
+                    acc_x = [zero; INLINE_NODES];
+                    acc_y = [zero; INLINE_NODES];
+                    acc_z = [zero; INLINE_NODES];
+                    Self::solve_pelagic_struts_x2::<false, true>(
+                        struts0,
+                        struts1,
+                        &strut_target_v[..n_s],
+                        &strut_comp_v[..n_s],
+                        &inv_a_v,
+                        &d_inv_v,
+                        &tx_v,
+                        &ty_v,
+                        &tz_v,
+                        &mut px,
+                        &mut py,
+                        &mut pz,
+                        &mut acc_x,
+                        &mut acc_y,
+                        &mut acc_z,
                     );
-                    let l2 = dot3_x2([dx, dy, dz], [dx, dy, dz]);
-                    if l2.vge(tol30).movemask() == 3 {
-                        let l = l2.vsqrt();
-                        let (tix, tiy, tiz) = (tx_v[i], ty_v[i], tz_v[i]);
-                        let (iai, dii) = (inv_a_v[i], d_inv_v[i]);
-                        let ki = dii.vmul(dot3_x2([tix, tiy, tiz], [dx, dy, dz]));
-                        let wix = iai.vmul(dx).vadd(ki.vmul(tix));
-                        let wiy = iai.vmul(dy).vadd(ki.vmul(tiy));
-                        let wiz = iai.vmul(dz).vadd(ki.vmul(tiz));
-
-                        let (tpx, tpy, tpz) = (tx_v[pi0], ty_v[pi0], tz_v[pi0]);
-                        let (iap, dip) = (inv_a_v[pi0], d_inv_v[pi0]);
-                        let kp = dip.vmul(dot3_x2([tpx, tpy, tpz], [dx, dy, dz]));
-                        let wpx = iap.vmul(dx).vadd(kp.vmul(tpx));
-                        let wpy = iap.vmul(dy).vadd(kp.vmul(tpy));
-                        let wpz = iap.vmul(dz).vadd(kp.vmul(tpz));
-
-                        let denom_dx = dot3_x2([dx, dy, dz], [wix, wiy, wiz])
-                            .vadd(dot3_x2([dx, dy, dz], [wpx, wpy, wpz]))
-                            .vadd(len_comp_v.vmul(l2));
-                        if denom_dx.vgt(tol24.vmul(l2)).movemask() == 3 {
-                            let lambda = l.vmul(l.vsub(t_len[i])).vdiv(denom_dx);
-                            let ejw0 = hot0[i].edge_jacobi_w;
-                            let ejw1 = hot1[i].edge_jacobi_w;
-                            if !has_hub_edges || ejw0 >= 0.999 {
-                                let dxi = lambda.vmul(wix);
-                                let dyi = lambda.vmul(wiy);
-                                let dzi = lambda.vmul(wiz);
-                                let dxp = lambda.vmul(wpx);
-                                let dyp = lambda.vmul(wpy);
-                                let dzp = lambda.vmul(wpz);
-                                px[i] = px[i].vsub(dxi);
-                                py[i] = py[i].vsub(dyi);
-                                pz[i] = pz[i].vsub(dzi);
-                                px[pi0] = px[pi0].vadd(dxp);
-                                py[pi0] = py[pi0].vadd(dyp);
-                                pz[pi0] = pz[pi0].vadd(dzp);
-                                continue;
-                            } else {
-                                let s = F64x2::new(ejw0, ejw1).vmul(lambda);
-                                let dxi = s.vmul(wix);
-                                let dyi = s.vmul(wiy);
-                                let dzi = s.vmul(wiz);
-                                let dxp = s.vmul(wpx);
-                                let dyp = s.vmul(wpy);
-                                let dzp = s.vmul(wpz);
-                                acc_x[i] = acc_x[i].vsub(dxi);
-                                acc_y[i] = acc_y[i].vsub(dyi);
-                                acc_z[i] = acc_z[i].vsub(dzi);
-                                acc_x[pi0] = acc_x[pi0].vadd(dxp);
-                                acc_y[pi0] = acc_y[pi0].vadd(dyp);
-                                acc_z[pi0] = acc_z[pi0].vadd(dzp);
-                                continue;
-                            }
-                        }
+                    for i in 0..n {
+                        px[i] = px[i].vadd(acc_x[i]);
+                        py[i] = py[i].vadd(acc_y[i]);
+                        pz[i] = pz[i].vadd(acc_z[i]);
+                    }
+                    acc_x = [zero; INLINE_NODES];
+                    acc_y = [zero; INLINE_NODES];
+                    acc_z = [zero; INLINE_NODES];
+                    Self::solve_pelagic_struts_x2::<true, true>(
+                        struts0,
+                        struts1,
+                        &strut_target_v[..n_s],
+                        &strut_comp_v[..n_s],
+                        &inv_a_v,
+                        &d_inv_v,
+                        &tx_v,
+                        &ty_v,
+                        &tz_v,
+                        &mut px,
+                        &mut py,
+                        &mut pz,
+                        &mut acc_x,
+                        &mut acc_y,
+                        &mut acc_z,
+                    );
+                    for i in 0..n {
+                        px[i] = px[i].vadd(acc_x[i]);
+                        py[i] = py[i].vadd(acc_y[i]);
+                        pz[i] = pz[i].vadd(acc_z[i]);
                     }
                 }
-                Self::run_pelagic_edge_scalar_cold(
-                    i,
-                    p0_idx,
-                    p0_idx,
-                    t_len[i],
-                    len_comp,
-                    has_hub_edges,
-                    hot0[i],
-                    hot1[i],
+                Self::solve_pelagic_struts_x2::<true, false>(
+                    struts0,
+                    struts1,
+                    &strut_target_v[..n_s],
+                    &strut_comp_v[..n_s],
                     &inv_a_v,
                     &d_inv_v,
                     &tx_v,
@@ -7662,525 +11396,26 @@ impl Mechanics {
                     &mut acc_z,
                 );
             }
-            if has_hub_edges {
-                for i in 0..n {
-                    px[i] = px[i].vadd(acc_x[i]);
-                    py[i] = py[i].vadd(acc_y[i]);
-                    pz[i] = pz[i].vadd(acc_z[i]);
-                }
-            }
-
             if has_jacobi_hinges {
-                for i in 0..n {
-                    acc_x[i] = zero;
-                    acc_y[i] = zero;
-                    acc_z[i] = zero;
-                }
-            }
-            for k in 0..n_h {
-                let idx_h = if reverse { n_h - 1 - k } else { k };
-                let hg0 = hh0[idx_h];
-                let hg1 = hh1[idx_h];
-                let (a0, b0, c0) = (usize::from(hg0.a), usize::from(hg0.b), usize::from(hg0.c));
-                let u = [
-                    px[a0].vsub(px[b0]),
-                    py[a0].vsub(py[b0]),
-                    pz[a0].vsub(pz[b0]),
-                ];
-                let v = [
-                    px[c0].vsub(px[b0]),
-                    py[c0].vsub(py[b0]),
-                    pz[c0].vsub(pz[b0]),
-                ];
-                let u2 = dot3_x2(u, u);
-                let v2 = dot3_x2(v, v);
-                let u2v2 = u2.vmul(v2);
-                let uv_ok = u2.vge(tol24).vand(v2.vge(tol24)).vand(u2v2.vge(tol48));
-                if uv_ok.movemask() != 3 {
-                    Self::run_pelagic_hinge_scalar_cold(
-                        n,
-                        true,
-                        true,
-                        &hg0,
-                        &hg1,
-                        hinge_comp,
-                        has_jacobi_hinges,
-                        use_planar_motor,
-                        plane_n_v,
-                        &body_rot0,
-                        &body_rot1,
-                        &inv_a_v,
-                        &d_inv_v,
-                        &tx_v,
-                        &ty_v,
-                        &tz_v,
-                        &mut px,
-                        &mut py,
-                        &mut pz,
-                        &mut acc_x,
-                        &mut acc_y,
-                        &mut acc_z,
-                    );
-                    continue;
-                }
-                let ((iaa, dia), (iab, dib), (iac, dic), ta, tb, tc) = (
-                    (inv_a_v[a0], d_inv_v[a0]),
-                    (inv_a_v[b0], d_inv_v[b0]),
-                    (inv_a_v[c0], d_inv_v[c0]),
-                    [tx_v[a0], ty_v[a0], tz_v[a0]],
-                    [tx_v[b0], ty_v[b0], tz_v[b0]],
-                    [tx_v[c0], ty_v[c0], tz_v[c0]],
-                );
-                let comp = hg_comp_v[idx_h];
-                let target_v = hg_target_v[idx_h];
-                let na_v = [hg_nax_v[idx_h], hg_nay_v[idx_h], hg_naz_v[idx_h]];
-                let (err, raw_lt, wa_t, wb_t, wc_t) = if use_planar_motor && !hg0.unsigned_3d {
-                    let flip = dot3_x2(na_v, plane_n_v).vlt(zero);
-                    let n_act = [
-                        F64x2::vselect(flip, plane_n_v[0].vneg(), plane_n_v[0]),
-                        F64x2::vselect(flip, plane_n_v[1].vneg(), plane_n_v[1]),
-                        F64x2::vselect(flip, plane_n_v[2].vneg(), plane_n_v[2]),
-                    ];
-                    let u_n = dot3_x2(u, n_act);
-                    let v_n = dot3_x2(v, n_act);
-                    let u_p = [
-                        u[0].vsub(u_n.vmul(n_act[0])),
-                        u[1].vsub(u_n.vmul(n_act[1])),
-                        u[2].vsub(u_n.vmul(n_act[2])),
-                    ];
-                    let v_p = [
-                        v[0].vsub(v_n.vmul(n_act[0])),
-                        v[1].vsub(v_n.vmul(n_act[1])),
-                        v[2].vsub(v_n.vmul(n_act[2])),
-                    ];
-                    let u_p2 = dot3_x2(u_p, u_p);
-                    let v_p2 = dot3_x2(v_p, v_p);
-                    let w = cross3_x2(v, u);
-                    let s = dot3_x2(n_act, w);
-                    let c = dot3_x2(u_p, v_p).vneg();
-                    let as_ = s.vabs();
-                    let ac_ = c.vabs();
-                    let as_le_ac = as_.vle(ac_);
-                    let m = F64x2::vselect(as_le_ac, ac_, as_);
-                    let min_sc = F64x2::vselect(as_le_ac, as_, ac_);
-                    let geom_ok = u_p2
-                        .vge(tol12.vmul(u2))
-                        .vand(v_p2.vge(tol12.vmul(v2)))
-                        .vand(u_p2.vge(tol24))
-                        .vand(v_p2.vge(tol24))
-                        .vand(m.vge(tol30));
-                    if geom_ok.movemask() != 3 {
-                        Self::run_pelagic_hinge_scalar_cold(
-                            n,
-                            true,
-                            true,
-                            &hg0,
-                            &hg1,
-                            hinge_comp,
-                            has_jacobi_hinges,
-                            use_planar_motor,
-                            plane_n_v,
-                            &body_rot0,
-                            &body_rot1,
-                            &inv_a_v,
-                            &d_inv_v,
-                            &tx_v,
-                            &ty_v,
-                            &tz_v,
-                            &mut px,
-                            &mut py,
-                            &mut pz,
-                            &mut acc_x,
-                            &mut acc_y,
-                            &mut acc_z,
-                        );
-                        continue;
-                    }
-                    let up_vp = u_p2.vmul(v_p2);
-                    let inv_all = one.vdiv(up_vp.vmul(m));
-                    let inv_m = up_vp.vmul(inv_all);
-                    let inv_uv = m.vmul(inv_all);
-                    let inv_up2 = v_p2.vmul(inv_uv);
-                    let inv_vp2 = u_p2.vmul(inv_uv);
-
-                    let t_arg = min_sc.vmul(inv_m).vclamp01();
-                    let at = fast_atan_01_x2(t_arg);
-                    let alpha = F64x2::vselect(as_le_ac, at, half_pi.vsub(at));
-                    let beta = F64x2::vselect(c.vlt(zero), pi.vsub(alpha), alpha);
-                    let phi = F64x2::vselect(s.vlt(zero), beta.vneg(), beta);
-                    let err0 = phi.vsub(target_v);
-                    let err = F64x2::vselect(
-                        err0.vgt(pi),
-                        err0.vsub(tau),
-                        F64x2::vselect(err0.vlt(neg_pi), err0.vadd(tau), err0),
-                    );
-                    let nu = cross3_x2(n_act, u);
-                    let nv = cross3_x2(n_act, v);
-                    let g_a = [
-                        nu[0].vneg().vmul(inv_up2),
-                        nu[1].vneg().vmul(inv_up2),
-                        nu[2].vneg().vmul(inv_up2),
-                    ];
-                    let g_c = [
-                        nv[0].vmul(inv_vp2),
-                        nv[1].vmul(inv_vp2),
-                        nv[2].vmul(inv_vp2),
-                    ];
-                    let g_b = [
-                        g_a[0].vadd(g_c[0]).vneg(),
-                        g_a[1].vadd(g_c[1]).vneg(),
-                        g_a[2].vadd(g_c[2]).vneg(),
-                    ];
-                    let ka = dia.vmul(dot3_x2(ta, g_a));
-                    let wa = [
-                        iaa.vmul(g_a[0]).vadd(ka.vmul(ta[0])),
-                        iaa.vmul(g_a[1]).vadd(ka.vmul(ta[1])),
-                        iaa.vmul(g_a[2]).vadd(ka.vmul(ta[2])),
-                    ];
-                    let kb = dib.vmul(dot3_x2(tb, g_b));
-                    let wb = [
-                        iab.vmul(g_b[0]).vadd(kb.vmul(tb[0])),
-                        iab.vmul(g_b[1]).vadd(kb.vmul(tb[1])),
-                        iab.vmul(g_b[2]).vadd(kb.vmul(tb[2])),
-                    ];
-                    let kc = dic.vmul(dot3_x2(tc, g_c));
-                    let wc = [
-                        iac.vmul(g_c[0]).vadd(kc.vmul(tc[0])),
-                        iac.vmul(g_c[1]).vadd(kc.vmul(tc[1])),
-                        iac.vmul(g_c[2]).vadd(kc.vmul(tc[2])),
-                    ];
-                    let denom = dot3_x2(g_a, wa)
-                        .vadd(dot3_x2(g_b, wb))
-                        .vadd(dot3_x2(g_c, wc))
-                        .vadd(comp);
-                    if denom.vgt(tol24).vand(denom.vis_finite()).movemask() != 3 {
-                        Self::run_pelagic_hinge_scalar_cold(
-                            n,
-                            true,
-                            true,
-                            &hg0,
-                            &hg1,
-                            hinge_comp,
-                            has_jacobi_hinges,
-                            use_planar_motor,
-                            plane_n_v,
-                            &body_rot0,
-                            &body_rot1,
-                            &inv_a_v,
-                            &d_inv_v,
-                            &tx_v,
-                            &ty_v,
-                            &tz_v,
-                            &mut px,
-                            &mut py,
-                            &mut pz,
-                            &mut acc_x,
-                            &mut acc_y,
-                            &mut acc_z,
-                        );
-                        continue;
-                    }
-                    (err, err.vneg().vdiv(denom), wa, wb, wc)
-                } else {
-                    let uv_dot = dot3_x2(u, v).vneg();
-                    let w = cross3_x2(v, u);
-                    let w2 = dot3_x2(w, w);
-                    let non_col = w2.vgt(tol08.vmul(u2v2));
-                    if non_col.movemask() != 3 {
-                        Self::run_pelagic_hinge_scalar_cold(
-                            n,
-                            true,
-                            true,
-                            &hg0,
-                            &hg1,
-                            hinge_comp,
-                            has_jacobi_hinges,
-                            use_planar_motor,
-                            plane_n_v,
-                            &body_rot0,
-                            &body_rot1,
-                            &inv_a_v,
-                            &d_inv_v,
-                            &tx_v,
-                            &ty_v,
-                            &tz_v,
-                            &mut px,
-                            &mut py,
-                            &mut pz,
-                            &mut acc_x,
-                            &mut acc_y,
-                            &mut acc_z,
-                        );
-                        continue;
-                    }
-                    let inv_u2v2 = one.vdiv(u2v2);
-                    let w_len = w2.vsqrt();
-                    let lu_lv = u2v2.vsqrt();
-                    let inv_u2 = v2.vmul(inv_u2v2);
-                    let inv_v2 = u2.vmul(inv_u2v2);
-                    let ca = cross3_x2(w, u);
-                    let cc = cross3_x2(w, v);
-                    let g_a_t = [
-                        ca[0].vneg().vmul(inv_u2),
-                        ca[1].vneg().vmul(inv_u2),
-                        ca[2].vneg().vmul(inv_u2),
-                    ];
-                    let g_c_t = [cc[0].vmul(inv_v2), cc[1].vmul(inv_v2), cc[2].vmul(inv_v2)];
-                    let g_b_t = [
-                        g_a_t[0].vadd(g_c_t[0]).vneg(),
-                        g_a_t[1].vadd(g_c_t[1]).vneg(),
-                        g_a_t[2].vadd(g_c_t[2]).vneg(),
-                    ];
-                    let ka_t = dia.vmul(dot3_x2(ta, g_a_t));
-                    let wa_t = [
-                        iaa.vmul(g_a_t[0]).vadd(ka_t.vmul(ta[0])),
-                        iaa.vmul(g_a_t[1]).vadd(ka_t.vmul(ta[1])),
-                        iaa.vmul(g_a_t[2]).vadd(ka_t.vmul(ta[2])),
-                    ];
-                    let kb_t = dib.vmul(dot3_x2(tb, g_b_t));
-                    let wb_t = [
-                        iab.vmul(g_b_t[0]).vadd(kb_t.vmul(tb[0])),
-                        iab.vmul(g_b_t[1]).vadd(kb_t.vmul(tb[1])),
-                        iab.vmul(g_b_t[2]).vadd(kb_t.vmul(tb[2])),
-                    ];
-                    let kc_t = dic.vmul(dot3_x2(tc, g_c_t));
-                    let wc_t = [
-                        iac.vmul(g_c_t[0]).vadd(kc_t.vmul(tc[0])),
-                        iac.vmul(g_c_t[1]).vadd(kc_t.vmul(tc[1])),
-                        iac.vmul(g_c_t[2]).vadd(kc_t.vmul(tc[2])),
-                    ];
-                    let denom_t_mass = dot3_x2(g_a_t, wa_t)
-                        .vadd(dot3_x2(g_b_t, wb_t))
-                        .vadd(dot3_x2(g_c_t, wc_t))
-                        .vadd(w2.vmul(comp));
-                    let d_ok = denom_t_mass
-                        .vgt(tol24.vmul(w2))
-                        .vand(denom_t_mass.vis_finite())
-                        .movemask();
-                    if d_ok != 3 {
-                        Self::run_pelagic_hinge_scalar_cold(
-                            n,
-                            (d_ok & 1) != 0,
-                            (d_ok & 2) != 0,
-                            &hg0,
-                            &hg1,
-                            hinge_comp,
-                            has_jacobi_hinges,
-                            use_planar_motor,
-                            plane_n_v,
-                            &body_rot0,
-                            &body_rot1,
-                            &inv_a_v,
-                            &d_inv_v,
-                            &tx_v,
-                            &ty_v,
-                            &tz_v,
-                            &mut px,
-                            &mut py,
-                            &mut pz,
-                            &mut acc_x,
-                            &mut acc_y,
-                            &mut acc_z,
-                        );
-                        continue;
-                    }
-                    let uv_ge0 = uv_dot.vge(zero);
-                    let denom_ang = F64x2::vselect(uv_ge0, lu_lv.vadd(uv_dot), lu_lv.vsub(uv_dot));
-                    let (err, inv_dm) = if hg0.unsigned_3d {
-                        let inv_both = one.vdiv(denom_ang.vmul(denom_t_mass));
-                        let inv_da = denom_t_mass.vmul(inv_both);
-                        let inv_dm = denom_ang.vmul(inv_both);
-                        let t_arg = w_len.vmul(inv_da).vclamp01();
-                        let theta_p = two.vmul(fast_atan_01_x2(t_arg));
-                        let theta = F64x2::vselect(uv_ge0, theta_p, pi.vsub(theta_p));
-                        (theta.vsub(target_v), inv_dm)
-                    } else {
-                        let w_da = w_len.vmul(denom_ang);
-                        let inv_all = one.vdiv(w_da.vmul(denom_t_mass));
-                        let inv_dm = w_da.vmul(inv_all);
-                        let inv_w_da = denom_t_mass.vmul(inv_all);
-                        let inv_w = denom_ang.vmul(inv_w_da);
-                        let inv_da = w_len.vmul(inv_w_da);
-                        let bh_dot_n = dot3_x2(w, na_v).vmul(inv_w);
-                        let t_arg = w_len.vmul(inv_da).vclamp01();
-                        let theta_p = two.vmul(fast_atan_01_x2(t_arg));
-                        let theta = F64x2::vselect(uv_ge0, theta_p, pi.vsub(theta_p));
-                        let oop = uv_dot
-                            .vgt(zero)
-                            .vand(w2.vlt(tol02.vmul(u2v2)))
-                            .vand(bh_dot_n.vabs().vlt(half))
-                            .movemask();
-                        if oop != 0 {
-                            if (oop & 1) != 0 {
-                                Self::apply_hinge_oop_lane_from_intermediates(
-                                    false,
-                                    a0,
-                                    b0,
-                                    c0,
-                                    comp.lo(),
-                                    has_jacobi_hinges,
-                                    hg0.jacobi_w,
-                                    target_v.lo(),
-                                    na_v,
-                                    u,
-                                    v,
-                                    inv_u2,
-                                    inv_v2,
-                                    w,
-                                    inv_w,
-                                    theta,
-                                    iaa,
-                                    dia,
-                                    iab,
-                                    dib,
-                                    iac,
-                                    dic,
-                                    ta,
-                                    tb,
-                                    tc,
-                                    &mut px,
-                                    &mut py,
-                                    &mut pz,
-                                    &mut acc_x,
-                                    &mut acc_y,
-                                    &mut acc_z,
-                                );
-                            } else {
-                                let e0 = theta.lo() - target_v.lo() * bh_dot_n.lo();
-                                let raw0 = (-e0 * w_len.lo()) * inv_dm.lo();
-                                let wa0 = [wa_t[0].lo(), wa_t[1].lo(), wa_t[2].lo()];
-                                let wb0 = [wb_t[0].lo(), wb_t[1].lo(), wb_t[2].lo()];
-                                let wc0 = [wc_t[0].lo(), wc_t[1].lo(), wc_t[2].lo()];
-                                let lt0 = if e0.abs() <= 0.20 {
-                                    raw0
-                                } else {
-                                    capped_hinge_step_cold(raw0, wa0, wb0, wc0)
-                                };
-                                let use_acc0 = has_jacobi_hinges && hg0.jacobi_w < 0.999;
-                                let s0 = if use_acc0 { hg0.jacobi_w * lt0 } else { lt0 };
-                                Self::commit_hinge_lane_scalar(
-                                    false, use_acc0, a0, b0, c0, s0, wa0, wb0, wc0, &mut px,
-                                    &mut py, &mut pz, &mut acc_x, &mut acc_y, &mut acc_z,
-                                );
-                            }
-                            if (oop & 2) != 0 {
-                                Self::apply_hinge_oop_lane_from_intermediates(
-                                    true,
-                                    a0,
-                                    b0,
-                                    c0,
-                                    comp.hi(),
-                                    has_jacobi_hinges,
-                                    hg1.jacobi_w,
-                                    target_v.hi(),
-                                    na_v,
-                                    u,
-                                    v,
-                                    inv_u2,
-                                    inv_v2,
-                                    w,
-                                    inv_w,
-                                    theta,
-                                    iaa,
-                                    dia,
-                                    iab,
-                                    dib,
-                                    iac,
-                                    dic,
-                                    ta,
-                                    tb,
-                                    tc,
-                                    &mut px,
-                                    &mut py,
-                                    &mut pz,
-                                    &mut acc_x,
-                                    &mut acc_y,
-                                    &mut acc_z,
-                                );
-                            } else {
-                                let e1 = theta.hi() - target_v.hi() * bh_dot_n.hi();
-                                let raw1 = (-e1 * w_len.hi()) * inv_dm.hi();
-                                let wa1 = [wa_t[0].hi(), wa_t[1].hi(), wa_t[2].hi()];
-                                let wb1 = [wb_t[0].hi(), wb_t[1].hi(), wb_t[2].hi()];
-                                let wc1 = [wc_t[0].hi(), wc_t[1].hi(), wc_t[2].hi()];
-                                let lt1 = if e1.abs() <= 0.20 {
-                                    raw1
-                                } else {
-                                    capped_hinge_step_cold(raw1, wa1, wb1, wc1)
-                                };
-                                let use_acc1 = has_jacobi_hinges && hg1.jacobi_w < 0.999;
-                                let s1 = if use_acc1 { hg1.jacobi_w * lt1 } else { lt1 };
-                                Self::commit_hinge_lane_scalar(
-                                    true, use_acc1, a0, b0, c0, s1, wa1, wb1, wc1, &mut px,
-                                    &mut py, &mut pz, &mut acc_x, &mut acc_y, &mut acc_z,
-                                );
-                            }
-                            continue;
-                        }
-                        (theta.vsub(target_v.vmul(bh_dot_n)), inv_dm)
-                    };
-                    (err, err.vneg().vmul(w_len).vmul(inv_dm), wa_t, wb_t, wc_t)
-                };
-                let need_cap = err.vabs().vgt(tol20);
-                let lambda_t = if need_cap.movemask() == 0 {
-                    raw_lt
-                } else {
-                    cap_hinge_step_x2(raw_lt, wa_t, wb_t, wc_t, need_cap)
-                };
-                if !has_jacobi_hinges || hg0.jacobi_w >= 0.999 {
-                    let dax = lambda_t.vmul(wa_t[0]);
-                    let day = lambda_t.vmul(wa_t[1]);
-                    let daz = lambda_t.vmul(wa_t[2]);
-                    let dbx = lambda_t.vmul(wb_t[0]);
-                    let dby = lambda_t.vmul(wb_t[1]);
-                    let dbz = lambda_t.vmul(wb_t[2]);
-                    let dcx = lambda_t.vmul(wc_t[0]);
-                    let dcy = lambda_t.vmul(wc_t[1]);
-                    let dcz = lambda_t.vmul(wc_t[2]);
-                    px[a0] = px[a0].vadd(dax);
-                    py[a0] = py[a0].vadd(day);
-                    pz[a0] = pz[a0].vadd(daz);
-                    px[b0] = px[b0].vadd(dbx);
-                    py[b0] = py[b0].vadd(dby);
-                    pz[b0] = pz[b0].vadd(dbz);
-                    px[c0] = px[c0].vadd(dcx);
-                    py[c0] = py[c0].vadd(dcy);
-                    pz[c0] = pz[c0].vadd(dcz);
-                } else {
-                    let s = F64x2::new(hg0.jacobi_w, hg1.jacobi_w).vmul(lambda_t);
-                    let dax = s.vmul(wa_t[0]);
-                    let day = s.vmul(wa_t[1]);
-                    let daz = s.vmul(wa_t[2]);
-                    let dbx = s.vmul(wb_t[0]);
-                    let dby = s.vmul(wb_t[1]);
-                    let dbz = s.vmul(wb_t[2]);
-                    let dcx = s.vmul(wc_t[0]);
-                    let dcy = s.vmul(wc_t[1]);
-                    let dcz = s.vmul(wc_t[2]);
-                    acc_x[a0] = acc_x[a0].vadd(dax);
-                    acc_y[a0] = acc_y[a0].vadd(day);
-                    acc_z[a0] = acc_z[a0].vadd(daz);
-                    acc_x[b0] = acc_x[b0].vadd(dbx);
-                    acc_y[b0] = acc_y[b0].vadd(dby);
-                    acc_z[b0] = acc_z[b0].vadd(dbz);
-                    acc_x[c0] = acc_x[c0].vadd(dcx);
-                    acc_y[c0] = acc_y[c0].vadd(dcy);
-                    acc_z[c0] = acc_z[c0].vadd(dcz);
-                }
-            }
-            if has_jacobi_hinges {
-                for i in 0..n {
-                    px[i] = px[i].vadd(acc_x[i]);
-                    py[i] = py[i].vadd(acc_y[i]);
-                    pz[i] = pz[i].vadd(acc_z[i]);
-                }
-            }
-
-            if n_s > 0 {
-                Self::solve_pelagic_struts_x2(
-                    struts0,
-                    &strut_target_v[..n_s],
-                    &strut_comp_v[..n_s],
+                acc_x = [zero; INLINE_NODES];
+                acc_y = [zero; INLINE_NODES];
+                acc_z = [zero; INLINE_NODES];
+                Self::solve_pelagic_hinges_x2::<true, true>(
+                    n,
+                    n_h,
+                    hh0,
+                    hh1,
+                    hinge_comp,
+                    use_planar_motor,
+                    plane_n_v,
+                    &body_rot0,
+                    &body_rot1,
+                    &hg_comp_v,
+                    &hg_target_v,
+                    &hg_nax_v,
+                    &hg_nay_v,
+                    &hg_naz_v,
+                    &hg_jw_v,
                     &inv_a_v,
                     &d_inv_v,
                     &tx_v,
@@ -8189,30 +11424,153 @@ impl Mechanics {
                     &mut px,
                     &mut py,
                     &mut pz,
+                    &mut acc_x,
+                    &mut acc_y,
+                    &mut acc_z,
                 );
+                for i in 0..n {
+                    px[i] = px[i].vadd(acc_x[i]);
+                    py[i] = py[i].vadd(acc_y[i]);
+                    pz[i] = pz[i].vadd(acc_z[i]);
+                }
             }
+            Self::solve_pelagic_hinges_x2::<true, false>(
+                n,
+                n_h,
+                hh0,
+                hh1,
+                hinge_comp,
+                use_planar_motor,
+                plane_n_v,
+                &body_rot0,
+                &body_rot1,
+                &hg_comp_v,
+                &hg_target_v,
+                &hg_nax_v,
+                &hg_nay_v,
+                &hg_naz_v,
+                &hg_jw_v,
+                &inv_a_v,
+                &d_inv_v,
+                &tx_v,
+                &ty_v,
+                &tz_v,
+                &mut px,
+                &mut py,
+                &mut pz,
+                &mut acc_x,
+                &mut acc_y,
+                &mut acc_z,
+            );
+            if has_hub_edges {
+                acc_x = [zero; INLINE_NODES];
+                acc_y = [zero; INLINE_NODES];
+                acc_z = [zero; INLINE_NODES];
+                Self::solve_pelagic_edges_x2::<true, true>(
+                    n,
+                    hot0,
+                    hot1,
+                    &t_len,
+                    len_comp_v,
+                    &inv_a_v,
+                    &d_inv_v,
+                    &tx_v,
+                    &ty_v,
+                    &tz_v,
+                    &mut px,
+                    &mut py,
+                    &mut pz,
+                    &mut acc_x,
+                    &mut acc_y,
+                    &mut acc_z,
+                );
+                for i in 0..n {
+                    px[i] = px[i].vadd(acc_x[i]);
+                    py[i] = py[i].vadd(acc_y[i]);
+                    pz[i] = pz[i].vadd(acc_z[i]);
+                }
+            }
+            Self::solve_pelagic_edges_x2::<true, false>(
+                n,
+                hot0,
+                hot1,
+                &t_len,
+                len_comp_v,
+                &inv_a_v,
+                &d_inv_v,
+                &tx_v,
+                &ty_v,
+                &tz_v,
+                &mut px,
+                &mut py,
+                &mut pz,
+                &mut acc_x,
+                &mut acc_y,
+                &mut acc_z,
+            );
 
-            // 3b & 4. Fused seabed/surface clamp + velocity derivation in `F64x2`.
+            // 3b & 4. Seabed/surface clamp + velocity derivation in `F64x2`.
             let mut trip_mask = 0i32;
             for i in 0..n {
                 let mut pz_i = pz[i];
                 let zf = z_floor_v[i];
                 let zc = z_ceil_v[i];
-                let below = pz_i.vlt(zf).movemask();
+                let mut pz_fin = pz_i.vis_finite();
+                let mut old_fin = old_pz[i].vis_finite();
+                let old_below = old_fin.vand(old_pz[i].vlt(zf));
+                let below_v = pz_fin.vand(pz_i.vlt(zf).vor(old_below));
+                let below = below_v.movemask();
                 if below != 0 {
-                    let pen = zf.vsub(pz_i);
-                    let fn_v = mi_v[i].vmul(pen.vmul(inv_h2v).vadd(grav_v));
-                    if (below & 1) != 0 {
-                        last_normal0 += fn_v.lo();
+                    let pen =
+                        F64x2::vselect(old_below, old_pz[i].vsub(pz_i).vmax(zero), zf.vsub(pz_i));
+                    let pen_pos_v = below_v.vand(pen.vgt(zero));
+                    let pen_pos = pen_pos_v.movemask();
+                    if pen_pos != 0 {
+                        let fn_v = mi_v[i].vmul(pen.vmul(inv_h2v));
+                        if (pen_pos & 1) != 0 {
+                            last_normal0 += fn_v.lo();
+                        }
+                        if (pen_pos & 2) != 0 {
+                            last_normal1 += fn_v.hi();
+                        }
                     }
-                    if (below & 2) != 0 {
-                        last_normal1 += fn_v.hi();
+                    let up_dz = F64x2::vselect(old_below, pz_i.vsub(old_pz[i]).vmax(zero), zero);
+                    pz_i = F64x2::vselect(below_v, zf.vadd(up_dz), pz_i);
+                    old_pz[i] = F64x2::vselect(below_v.vand(old_below), zf, old_pz[i]);
+                    if has_friction && pen_pos != 0 {
+                        let dx_f = px[i].vsub(old_px[i]);
+                        let dy_f = py[i].vsub(old_py[i]);
+                        let slip = dx_f.vmul(dx_f).vadd(dy_f.vmul(dy_f)).vsqrt();
+                        let fric_v = pen_pos_v.vand(mu_pos_v).vand(slip.vgt(tol15));
+                        if fric_v.movemask() != 0 {
+                            let max_corr = mu_v.vmul(pen);
+                            let corr = slip.vmin(max_corr).vdiv(F64x2::vselect(fric_v, slip, one));
+                            px[i] = F64x2::vselect(fric_v, px[i].vsub(dx_f.vmul(corr)), px[i]);
+                            py[i] = F64x2::vselect(fric_v, py[i].vsub(dy_f.vmul(corr)), py[i]);
+                        }
                     }
-                    pz_i = F64x2::vselect(pz_i.vlt(zf), zf, pz_i);
+                    pz_fin = pz_i.vis_finite();
+                    old_fin = old_pz[i].vis_finite();
                 }
-                let above = pz_i.vgt(zc).movemask();
-                if above != 0 {
-                    pz_i = F64x2::vselect(pz_i.vgt(zc), zc, pz_i);
+                let old_above = old_fin.vand(old_pz[i].vgt(zc));
+                let sea_breach = sea_fin_v.vand(
+                    sea_v
+                        .vsub(pz_i)
+                        .vlt(r_cur_v[i])
+                        .vor(pz_i.vadd(r_cur_v[i]).vgt(sea_v)),
+                );
+                let above_v = pz_fin.vand(pz_i.vgt(zc).vor(sea_breach).vor(old_above));
+                let m_above = above_v.movemask();
+                if m_above != 0 {
+                    if check_breach {
+                        breach_mask |= m_above & 3;
+                    } else {
+                        let down_dz = F64x2::vselect(old_above, old_pz[i].vsub(pz_i).vmax(zero), zero);
+                        let mut pz_c = zc.vsub(down_dz);
+                        pz_c = F64x2::vselect(pz_c.vlt(zf), zf, pz_c);
+                        pz_i = F64x2::vselect(above_v, pz_c, pz_i);
+                        old_pz[i] = F64x2::vselect(above_v.vand(old_above), zc, old_pz[i]);
+                    }
                 }
                 pz[i] = pz_i;
                 let dx = px[i].vsub(old_px[i]);
@@ -8225,8 +11583,8 @@ impl Mechanics {
                 vz[i] = dz.vmul(inv_hv);
             }
             if trip_mask != 0 {
-                if (trip_mask & 1) != 0 {
-                    Self::clamp_pelagic_pair_lane_cold(
+                if (trip_mask & 1) != 0
+                    && Self::clamp_pelagic_pair_lane_cold(
                         false,
                         n,
                         ge0,
@@ -8235,6 +11593,9 @@ impl Mechanics {
                         hot0,
                         inv_mt0,
                         inv_h,
+                        check_breach,
+                        env0.sea_level_m,
+                        &r_cur_v,
                         &z_floor_v,
                         &z_ceil_v,
                         &old_px,
@@ -8246,10 +11607,12 @@ impl Mechanics {
                         &mut vx,
                         &mut vy,
                         &mut vz,
-                    );
+                    )
+                {
+                    breach_mask |= 1;
                 }
-                if (trip_mask & 2) != 0 {
-                    Self::clamp_pelagic_pair_lane_cold(
+                if (trip_mask & 2) != 0
+                    && Self::clamp_pelagic_pair_lane_cold(
                         true,
                         n,
                         ge1,
@@ -8258,6 +11621,9 @@ impl Mechanics {
                         hot1,
                         inv_mt1,
                         inv_h,
+                        check_breach,
+                        env1.sea_level_m,
+                        &r_cur_v,
                         &z_floor_v,
                         &z_ceil_v,
                         &old_px,
@@ -8269,19 +11635,136 @@ impl Mechanics {
                         &mut vx,
                         &mut vy,
                         &mut vz,
-                    );
+                    )
+                {
+                    breach_mask |= 2;
                 }
             }
+            if check_breach && (breach_mask & 3) == 3 {
+                break;
+            }
+        }
+
+        if check_breach && (any_hydro0 || any_hydro1) {
+            let mut tmp_pos = [[0.0f64; 3]; INLINE_NODES];
+            let mut tmp_rad = [0.0f64; INLINE_NODES];
+            if any_hydro0 && (breach_mask & 1) == 0 {
+                for i in 0..n {
+                    tmp_pos[i] = [px[i].lo(), py[i].lo(), pz[i].lo()];
+                    tmp_rad[i] = rad0[i];
+                }
+                Self::update_hydro_radii_cold(
+                    &*c_mut0,
+                    &mut tmp_pos[..n],
+                    None,
+                    &mut tmp_rad[..n],
+                    n,
+                    env0.ground_z_m,
+                );
+                if (0..n).any(|i| {
+                    tmp_pos[i][2].is_finite()
+                        && !node_fully_submerged(tmp_pos[i][2], tmp_rad[i], env0.sea_level_m)
+                }) {
+                    breach_mask |= 1;
+                }
+            }
+            if any_hydro1 && (breach_mask & 2) == 0 {
+                for i in 0..n {
+                    tmp_pos[i] = [px[i].hi(), py[i].hi(), pz[i].hi()];
+                    tmp_rad[i] = rad1[i];
+                }
+                Self::update_hydro_radii_cold(
+                    &*c_mut1,
+                    &mut tmp_pos[..n],
+                    None,
+                    &mut tmp_rad[..n],
+                    n,
+                    env1.ground_z_m,
+                );
+                if (0..n).any(|i| {
+                    tmp_pos[i][2].is_finite()
+                        && !node_fully_submerged(tmp_pos[i][2], tmp_rad[i], env1.sea_level_m)
+                }) {
+                    breach_mask |= 2;
+                }
+            }
+        }
+
+        if check_breach && breach_mask != 0 {
+            let res0 = if (breach_mask & 1) != 0 {
+                *ge0 = init_ge0;
+                *sc0 = init_sc0;
+                *nf0 = init_nf0;
+                ([0.0; 3], None, 0.0, 0.0, 0.0)
+            } else {
+                for i in 0..n {
+                    pos0[i] = [px[i].lo(), py[i].lo(), pz[i].lo()];
+                    vel0[i] = [vx[i].lo(), vy[i].lo(), vz[i].lo()];
+                }
+                if any_hydro0 {
+                    Self::update_hydro_radii_cold(c_mut0, pos0, Some(vel0), rad0, n, env0.ground_z_m);
+                }
+                *lcn0 = last_normal0;
+                *lb0 = const_buoy0;
+                Self::finish_post_step_scalar(
+                    c_mut0,
+                    cached_rot0,
+                    pos0,
+                    rad0,
+                    n,
+                    inv_mt0,
+                    bx_v.lo(),
+                    by_v.lo(),
+                    bz_v.lo(),
+                    rest_fwd0,
+                )
+            };
+            let res1 = if (breach_mask & 2) != 0 {
+                *ge1 = init_ge1;
+                *sc1 = init_sc1;
+                *nf1 = init_nf1;
+                ([0.0; 3], None, 0.0, 0.0, 0.0)
+            } else {
+                for i in 0..n {
+                    pos1[i] = [px[i].hi(), py[i].hi(), pz[i].hi()];
+                    vel1[i] = [vx[i].hi(), vy[i].hi(), vz[i].hi()];
+                }
+                if any_hydro1 {
+                    Self::update_hydro_radii_cold(c_mut1, pos1, Some(vel1), rad1, n, env1.ground_z_m);
+                }
+                *lcn1 = last_normal1;
+                *lb1 = const_buoy1;
+                Self::finish_post_step_scalar(
+                    c_mut1,
+                    cached_rot1,
+                    pos1,
+                    rad1,
+                    n,
+                    inv_mt1,
+                    bx_v.hi(),
+                    by_v.hi(),
+                    bz_v.hi(),
+                    rest_fwd1,
+                )
+            };
+            return ((res0, res1), breach_mask);
         }
 
         Self::unpack_pair_vec(n, &px, &py, &pz, pos0, pos1);
         Self::unpack_pair_vec(n, &vx, &vy, &vz, vel0, vel1);
 
         if any_hydro0 {
-            Self::update_hydro_radii_cold(c_mut0, pos0, rad0, n);
+            Self::update_hydro_radii_cold(c_mut0, pos0, Some(vel0), rad0, n, env0.ground_z_m);
         }
         if any_hydro1 {
-            Self::update_hydro_radii_cold(c_mut1, pos1, rad1, n);
+            Self::update_hydro_radii_cold(c_mut1, pos1, Some(vel1), rad1, n, env1.ground_z_m);
+        }
+        if any_hydro0 || any_hydro1 {
+            for i in 0..n {
+                px[i] = F64x2::new(pos0[i][0], pos1[i][0]);
+                py[i] = F64x2::new(pos0[i][1], pos1[i][1]);
+                pz[i] = F64x2::new(pos0[i][2], pos1[i][2]);
+            }
         }
 
         *lcn0 = last_normal0;
@@ -8401,9 +11884,13 @@ impl Mechanics {
                 [[b00, b01, 0.0], [b10, b11, 0.0], [b20, b21, 0.0]],
             )
         };
-        let dcm_x = ax_v.vsub(bx_v).vmul(inv_mt_v);
-        let dcm_y = ay_v.vsub(by_v).vmul(inv_mt_v);
-        let dcm_z = az_v.vsub(bz_v).vmul(inv_mt_v);
+        let dcm_x_raw = ax_v.vsub(bx_v).vmul(inv_mt_v);
+        let dcm_y_raw = ay_v.vsub(by_v).vmul(inv_mt_v);
+        let dcm_z_raw = az_v.vsub(bz_v).vmul(inv_mt_v);
+        let zero_dcm = F64x2::splat(0.0);
+        let dcm_x = F64x2::vselect(dcm_x_raw.vis_finite(), dcm_x_raw, zero_dcm);
+        let dcm_y = F64x2::vselect(dcm_y_raw.vis_finite(), dcm_y_raw, zero_dcm);
+        let dcm_z = F64x2::vselect(dcm_z_raw.vis_finite(), dcm_z_raw, zero_dcm);
 
         let r2_0 = sc_0 * sc_0 + ss_0 * ss_0;
         let r2_1 = sc_1 * sc_1 + ss_1 * ss_1;
@@ -8546,9 +12033,254 @@ impl Mechanics {
             (y0, y1)
         };
         (
-            ([dcm_x.lo(), dcm_y.lo(), dcm_z.lo()], yaw0, rest_fwd0, zlo0, zhi0),
-            ([dcm_x.hi(), dcm_y.hi(), dcm_z.hi()], yaw1, rest_fwd1, zlo1, zhi1),
+            (
+                ([dcm_x.lo(), dcm_y.lo(), dcm_z.lo()], yaw0, rest_fwd0, zlo0, zhi0),
+                ([dcm_x.hi(), dcm_y.hi(), dcm_z.hi()], yaw1, rest_fwd1, zlo1, zhi1),
+            ),
+            0,
         )
+    }
+
+    #[inline(always)]
+    fn apply_general_w<const HAS_WEBS: bool>(
+        idx: usize,
+        v: [f64; 3],
+        has_web: &[bool],
+        w_inv: &[Mat3],
+        tangents: &[[f64; 3]],
+        inv_a_arr: &[f64],
+        d_inv_arr: &[f64],
+    ) -> [f64; 3] {
+        if HAS_WEBS && has_web[idx] {
+            mat3_mul_vec(&w_inv[idx], v)
+        } else {
+            let t = tangents[idx];
+            let ia = inv_a_arr[idx];
+            let k = d_inv_arr[idx] * dot3(t, v);
+            [ia * v[0] + k * t[0], ia * v[1] + k * t[1], ia * v[2] + k * t[2]]
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_general_edges<const HAS_WEBS: bool, const REV: bool, const JACOBI: bool>(
+        n: usize,
+        hot_nodes: &[HotNode],
+        has_web: &[bool],
+        w_inv: &[Mat3],
+        tangents: &[[f64; 3]],
+        inv_a_arr: &[f64],
+        d_inv_arr: &[f64],
+        target_len: &[f64],
+        len_comp: f64,
+        pos: &mut [[f64; 3]],
+        acc: &mut [[f64; 3]],
+    ) {
+        for k in 1..n {
+            let i = if REV && !JACOBI { n - k } else { k };
+            let hn_i = &hot_nodes[i];
+            let p = hn_i.parent;
+            if p == 255 {
+                continue;
+            }
+            let ejw = hn_i.edge_jacobi_w;
+            if JACOBI {
+                if ejw >= 0.999 {
+                    continue;
+                }
+            } else if ejw < 0.999 {
+                continue;
+            }
+            let pi = usize::from(p);
+            let dx = sub3(pos[i], pos[pi]);
+            let l2 = dot3(dx, dx);
+            if !(l2 >= 1e-30) {
+                continue;
+            }
+            let l = libm::sqrt(l2);
+            let wi_dx = Self::apply_general_w::<HAS_WEBS>(i, dx, has_web, w_inv, tangents, inv_a_arr, d_inv_arr);
+            let wp_dx = Self::apply_general_w::<HAS_WEBS>(pi, dx, has_web, w_inv, tangents, inv_a_arr, d_inv_arr);
+            let denom_dx = dot3(dx, wi_dx) + dot3(dx, wp_dx) + len_comp * l2;
+            if !(denom_dx > 1e-24 * l2) {
+                continue;
+            }
+            let inv_d = 1.0 / denom_dx;
+            let lam = (l * (l - target_len[i])) * inv_d;
+            if JACOBI {
+                let s = ejw * lam;
+                acc[i][0] -= s * wi_dx[0];
+                acc[i][1] -= s * wi_dx[1];
+                acc[i][2] -= s * wi_dx[2];
+                acc[pi][0] += s * wp_dx[0];
+                acc[pi][1] += s * wp_dx[1];
+                acc[pi][2] += s * wp_dx[2];
+            } else {
+                pos[i][0] -= lam * wi_dx[0];
+                pos[i][1] -= lam * wi_dx[1];
+                pos[i][2] -= lam * wi_dx[2];
+                pos[pi][0] += lam * wp_dx[0];
+                pos[pi][1] += lam * wp_dx[1];
+                pos[pi][2] += lam * wp_dx[2];
+            }
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_general_hinges<const HAS_WEBS: bool, const REV: bool, const JACOBI: bool>(
+        hot_hinges: &[HotHinge],
+        hinge_comp: f64,
+        use_planar_motor: bool,
+        plane_n: [f64; 3],
+        body_rot: &Mat3,
+        has_web: &[bool],
+        w_inv: &[Mat3],
+        tangents: &[[f64; 3]],
+        inv_a_arr: &[f64],
+        d_inv_arr: &[f64],
+        pos: &mut [[f64; 3]],
+        acc: &mut [[f64; 3]],
+    ) {
+        let n_h = hot_hinges.len();
+        for k in 0..n_h {
+            let idx = if REV && !JACOBI { n_h - 1 - k } else { k };
+            let hg = &hot_hinges[idx];
+            if JACOBI {
+                if hg.jacobi_w >= 0.999 {
+                    continue;
+                }
+            } else if hg.jacobi_w < 0.999 {
+                continue;
+            }
+            let (a, b, c) = (usize::from(hg.a), usize::from(hg.b), usize::from(hg.c));
+            let n_arg = if use_planar_motor && !hg.unsigned_3d {
+                if dot3(hg.n_active, plane_n) < 0.0 {
+                    [-plane_n[0], -plane_n[1], -plane_n[2]]
+                } else {
+                    plane_n
+                }
+            } else {
+                hg.n_active
+            };
+            let Some((err, [g_a, g_b, g_c])) = hinge_gradients_mode_rot(
+                pos[a],
+                pos[b],
+                pos[c],
+                n_arg,
+                if hg.unsigned_3d { Some(body_rot) } else { None },
+                hg.target,
+                hg.unsigned_3d,
+            ) else {
+                continue;
+            };
+            let wa = Self::apply_general_w::<HAS_WEBS>(a, g_a, has_web, w_inv, tangents, inv_a_arr, d_inv_arr);
+            let wb = Self::apply_general_w::<HAS_WEBS>(b, g_b, has_web, w_inv, tangents, inv_a_arr, d_inv_arr);
+            let wc = Self::apply_general_w::<HAS_WEBS>(c, g_c, has_web, w_inv, tangents, inv_a_arr, d_inv_arr);
+            let comp = if hg.is_root_ring { 4.0 * hinge_comp } else { hinge_comp };
+            let denom = dot3(g_a, wa) + dot3(g_b, wb) + dot3(g_c, wc) + comp;
+            if denom <= 1e-24 || !denom.is_finite() {
+                continue;
+            }
+            let lambda = capped_hinge_step(err, denom, wa, wb, wc);
+            if JACOBI {
+                let s = hg.jacobi_w * lambda;
+                acc[a][0] += s * wa[0];
+                acc[a][1] += s * wa[1];
+                acc[a][2] += s * wa[2];
+                acc[b][0] += s * wb[0];
+                acc[b][1] += s * wb[1];
+                acc[b][2] += s * wb[2];
+                acc[c][0] += s * wc[0];
+                acc[c][1] += s * wc[1];
+                acc[c][2] += s * wc[2];
+            } else {
+                pos[a][0] += lambda * wa[0];
+                pos[a][1] += lambda * wa[1];
+                pos[a][2] += lambda * wa[2];
+                pos[b][0] += lambda * wb[0];
+                pos[b][1] += lambda * wb[1];
+                pos[b][2] += lambda * wb[2];
+                pos[c][0] += lambda * wc[0];
+                pos[c][1] += lambda * wc[1];
+                pos[c][2] += lambda * wc[2];
+            }
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_general_struts<const HAS_WEBS: bool, const REV: bool, const JACOBI: bool>(
+        cross_struts: &[CrossStrut],
+        strut_targets: &[(f64, f64); INLINE_STRUTS],
+        n_cached_struts: usize,
+        target_len: &[f64],
+        hot_hinges: &[HotHinge],
+        hinge_meta: &[HingeMeta],
+        strut_comp: f64,
+        any_hydro: bool,
+        has_web: &[bool],
+        w_inv: &[Mat3],
+        tangents: &[[f64; 3]],
+        inv_a_arr: &[f64],
+        d_inv_arr: &[f64],
+        pos: &mut [[f64; 3]],
+        acc: &mut [[f64; 3]],
+    ) {
+        let n_s = cross_struts.len();
+        for k in 0..n_s {
+            let s_idx = if REV && !JACOBI { n_s - 1 - k } else { k };
+            let cs = &cross_struts[s_idx];
+            if JACOBI {
+                if cs.jacobi_w >= 0.999 {
+                    continue;
+                }
+            } else if cs.jacobi_w < 0.999 {
+                continue;
+            }
+            let (ui, vi) = (usize::from(cs.u), usize::from(cs.v));
+            let (target_l, c_strut) = if s_idx < n_cached_struts {
+                strut_targets[s_idx]
+            } else {
+                resolve_strut_target(
+                    cs,
+                    target_len,
+                    hot_hinges,
+                    hinge_meta,
+                    strut_comp,
+                    any_hydro,
+                )
+            };
+            let dx = sub3(pos[vi], pos[ui]);
+            let l2 = dot3(dx, dx);
+            if !(l2 >= 1e-30) {
+                continue;
+            }
+            let l = libm::sqrt(l2);
+            let wv_dx = Self::apply_general_w::<HAS_WEBS>(vi, dx, has_web, w_inv, tangents, inv_a_arr, d_inv_arr);
+            let wu_dx = Self::apply_general_w::<HAS_WEBS>(ui, dx, has_web, w_inv, tangents, inv_a_arr, d_inv_arr);
+            let denom_dx = dot3(dx, wv_dx) + dot3(dx, wu_dx) + c_strut * l2;
+            if !(denom_dx > 1e-24 * l2) {
+                continue;
+            }
+            let inv_d = 1.0 / denom_dx;
+            let lam = (l * (l - target_l)) * inv_d;
+            if JACOBI {
+                let s = cs.jacobi_w * lam;
+                acc[vi][0] -= s * wv_dx[0];
+                acc[vi][1] -= s * wv_dx[1];
+                acc[vi][2] -= s * wv_dx[2];
+                acc[ui][0] += s * wu_dx[0];
+                acc[ui][1] += s * wu_dx[1];
+                acc[ui][2] += s * wu_dx[2];
+            } else {
+                pos[vi][0] -= lam * wv_dx[0];
+                pos[vi][1] -= lam * wv_dx[1];
+                pos[vi][2] -= lam * wv_dx[2];
+                pos[ui][0] += lam * wu_dx[0];
+                pos[ui][1] += lam * wu_dx[1];
+                pos[ui][2] += lam * wu_dx[2];
+            }
+        }
     }
 
     /// General 3D XPBD path for webbed membranes, buoyancy/gravity, air-water interfaces, and ground contact.
@@ -8590,6 +12322,7 @@ impl Mechanics {
         let mut c_perp_arr = [0.0; CAP];
         let mut area_arr = [0.0; CAP];
         let mut inv_dm_arr = [0.0; CAP];
+        let mut buoy_z = [0.0; CAP];
         let mut ext_force = [[0.0; 3]; CAP];
         let mut has_web = [false; MCAP];
         let mut target_len = [0.0; CAP];
@@ -8598,6 +12331,7 @@ impl Mechanics {
         let mut t_deg = [0u8; CAP];
         let mut web_geom: [(usize, usize, usize, f64, f64, [f64; 3]); WCAP] =
             [(0, 0, 0, 0.0, 0.0, [0.0; 3]); WCAP];
+        let mut web_geom_overflow: Vec<(usize, usize, usize, f64, f64, [f64; 3])> = Vec::new();
         let mut strut_targets = [(0.0f64, 0.0f64); INLINE_STRUTS];
 
         pos[..n].copy_from_slice(&self.pos[..n]);
@@ -8647,24 +12381,29 @@ impl Mechanics {
         let use_planar_motor = !cache.has_3d_rest;
         let has_hub_edges = cache.has_hub_edges;
         let has_jacobi_hinges = cache.has_jacobi_hinges;
+        let has_jacobi_struts = cache.has_jacobi_struts;
         let hot_nodes = cache.hot_nodes_slice();
         let cold_nodes = cache.cold_nodes_slice();
         let hot_hinges = cache.hot_hinges_slice();
         let hinge_meta = cache.hinge_meta_slice();
         let cross_struts = cache.struts_slice();
         let webs = cache.webs_slice();
-        let n_h = hot_hinges.len();
-        let has_gravity = env.gravity_ms2 > 0.0;
-        let has_ext = has_gravity || HAS_WEBS;
+        let mut acc = [[0.0; 3]; CAP];
+        let has_gravity = env.gravity_ms2.is_finite() && env.gravity_ms2 > 0.0;
         let deep_water = !has_gravity
             && env.ground_z_m < -1.0e3
+            && env.ground_z_m < env.sea_level_m
             && (0..n).all(|i| {
                 let r_bound = if hot_nodes[i].is_hydro {
                     1.8 * cold_nodes[i].r0
                 } else {
                     cold_nodes[i].r0
                 };
-                pos[i][2] + r_bound + 1.0 < env.sea_level_m
+                let v_l1 = vel[i][0].abs() + vel[i][1].abs() + vel[i][2].abs();
+                let c_l1 = env.current[0].abs() + env.current[1].abs() + env.current[2].abs();
+                let z_margin = r_bound + 1.0 + DT * (v_l1 + 2.0 * c_l1);
+                pos[i][2] + z_margin < env.sea_level_m
+                    && pos[i][2] - z_margin > env.ground_z_m
             });
 
         // Hoist per-node water medium & live hydrostatic RFT once per tick when deeply submerged.
@@ -8703,10 +12442,28 @@ impl Mechanics {
             }
         }
 
-        let mut hub_acc = [[0.0f64; 3]; CAP];
-        let mut ring_acc = [[0.0f64; 3]; CAP];
+        if env.ground_z_m.is_finite() && n > 0 {
+            let all_pz_fin = pos[..n].iter().all(|p| p[2].is_finite());
+            if all_pz_fin
+                && (0..n).any(|i| {
+                    let zf = env.ground_z_m + self.radii[i];
+                    zf.is_finite() && pos[i][2] < zf
+                })
+            {
+                let mut z_buf = [0.0f64; MAX_NODES];
+                let mut zf_buf = [0.0f64; MAX_NODES];
+                for i in 0..n {
+                    z_buf[i] = pos[i][2];
+                    zf_buf[i] = env.ground_z_m + self.radii[i];
+                }
+                let _ = exact_rigid_floor_lift_z(&mut z_buf[..n], &zf_buf[..n]);
+                for i in 0..n {
+                    pos[i][2] = z_buf[i];
+                }
+            }
+        }
 
-        for sub in 0..N_SUB {
+        for _sub in 0..N_SUB {
             last_normal = 0.0;
             last_buoy = 0.0;
             old_pos[..n].copy_from_slice(&pos[..n]);
@@ -8783,22 +12540,32 @@ impl Mechanics {
                     let cn = &cold_nodes[i];
                     let r = self.radii[i];
                     let z = pos[i][2];
-                    let (rho, mu, flow) = if z + r <= env.sea_level_m {
+                    let (rho, mu, flow) = if node_fully_submerged(z, r, env.sea_level_m) {
                         (env.water.rho, env.water.mu, env.current)
-                    } else if z - r >= env.sea_level_m {
+                    } else if !env.sea_level_m.is_finite()
+                        || !z.is_finite()
+                        || !r.is_finite()
+                        || (env.sea_level_m - z) <= -r
+                    {
                         (env.air.rho, env.air.mu, env.wind)
                     } else {
                         let f_sub = sphere_submerged_fraction(z, r, env.sea_level_m);
-                        let med = MediumProps::blend(env.water, env.air, f_sub);
-                        (
-                            med.rho,
-                            med.mu,
-                            [
-                                env.current[0] * f_sub + env.wind[0] * (1.0 - f_sub),
-                                env.current[1] * f_sub + env.wind[1] * (1.0 - f_sub),
-                                env.current[2] * f_sub + env.wind[2] * (1.0 - f_sub),
-                            ],
-                        )
+                        if f_sub <= 0.0 {
+                            (env.air.rho, env.air.mu, env.wind)
+                        } else if f_sub >= 1.0 {
+                            (env.water.rho, env.water.mu, env.current)
+                        } else {
+                            let med = MediumProps::blend(env.water, env.air, f_sub);
+                            (
+                                med.rho,
+                                med.mu,
+                                [
+                                    env.current[0] * f_sub + env.wind[0] * (1.0 - f_sub),
+                                    env.current[1] * f_sub + env.wind[1] * (1.0 - f_sub),
+                                    env.current[2] * f_sub + env.wind[2] * (1.0 - f_sub),
+                                ],
+                            )
+                        }
                     };
                     local_rho[i] = rho;
                     local_flow[i] = flow;
@@ -8840,6 +12607,7 @@ impl Mechanics {
             }
 
             let mut n_wg = 0usize;
+            web_geom_overflow.clear();
             if HAS_WEBS {
                 for &[ia, ib, ic] in webs {
                     let (a, b, c) = (usize::from(ia), usize::from(ib), usize::from(ic));
@@ -8847,7 +12615,7 @@ impl Mechanics {
                     let ac = sub3(pos[c], pos[a]);
                     let cr = cross3(ab, ac);
                     let area2_sq = dot3(cr, cr);
-                    if area2_sq <= 1e-32 {
+                    if !(area2_sq > 1e-32) {
                         continue;
                     }
                     let area2 = libm::sqrt(area2_sq);
@@ -8870,6 +12638,8 @@ impl Mechanics {
                         if n_wg < web_geom.len() {
                             web_geom[n_wg] = (a, b, c, area, rho, normal);
                             n_wg += 1;
+                        } else {
+                            web_geom_overflow.push((a, b, c, area, rho, normal));
                         }
                     }
                 }
@@ -8880,70 +12650,63 @@ impl Mechanics {
                 }
             }
 
-            let apply_w = |idx: usize, v: [f64; 3]| -> [f64; 3] {
-                if HAS_WEBS && has_web[idx] {
-                    mat3_mul_vec(&w_inv[idx], v)
-                } else {
-                    let t = tangents[idx];
-                    let ia = inv_a_arr[idx];
-                    let k = d_inv_arr[idx] * dot3(t, v);
-                    [ia * v[0] + k * t[0], ia * v[1] + k * t[1], ia * v[2] + k * t[2]]
+            // 3. External forces: Archimedes buoyancy/gravity and membrane lift/drag polar.
+            if has_gravity {
+                for i in 0..n {
+                    let r = self.radii[i];
+                    let vol = cold_nodes[i].vol_m3;
+                    let f_sub = sphere_submerged_fraction(pos[i][2], r, env.sea_level_m);
+                    let f_b = if f_sub >= 1.0 {
+                        buoyancy(env.water.rho, vol, 1.0, env.gravity_ms2)
+                    } else if f_sub <= 0.0 {
+                        buoyancy(env.air.rho, vol, 1.0, env.gravity_ms2)
+                    } else {
+                        buoyancy(env.water.rho, vol, f_sub, env.gravity_ms2)
+                            + buoyancy(env.air.rho, vol, 1.0 - f_sub, env.gravity_ms2)
+                    };
+                    buoy_z[i] = f_b - hot_nodes[i].mi * env.gravity_ms2;
+                    last_buoy += f_b;
                 }
-            };
-
-            // 3. External forces: gravity, Archimedes buoyancy, membrane lift/drag polar.
-            if has_ext {
+            }
+            if HAS_WEBS {
                 for f in ext_force.iter_mut().take(n) {
                     *f = [0.0; 3];
                 }
-                if has_gravity {
-                    for i in 0..n {
-                        let r = self.radii[i];
-                        let vol = cold_nodes[i].vol_m3;
-                        let f_sub = sphere_submerged_fraction(pos[i][2], r, env.sea_level_m);
-                        let f_b = buoyancy(env.water.rho, vol, f_sub, env.gravity_ms2)
-                            + buoyancy(env.air.rho, vol, 1.0 - f_sub, env.gravity_ms2);
-                        ext_force[i][2] += f_b - hot_nodes[i].mi * env.gravity_ms2;
-                        last_buoy += f_b;
-                    }
-                }
-                if HAS_WEBS {
-                    for &(a, b, c, area, rho, normal) in &web_geom[..n_wg] {
-                        let v_rel = [
-                            (vel[a][0] + vel[b][0] + vel[c][0] - local_flow[a][0] - local_flow[b][0] - local_flow[c][0]) * (1.0 / 3.0),
-                            (vel[a][1] + vel[b][1] + vel[c][1] - local_flow[a][1] - local_flow[b][1] - local_flow[c][1]) * (1.0 / 3.0),
-                            (vel[a][2] + vel[b][2] + vel[c][2] - local_flow[a][2] - local_flow[b][2] - local_flow[c][2]) * (1.0 / 3.0),
+                for &(a, b, c, area, rho, normal) in web_geom[..n_wg].iter().chain(web_geom_overflow.iter()) {
+                    let v_rel = [
+                        (vel[a][0] + vel[b][0] + vel[c][0] - local_flow[a][0] - local_flow[b][0] - local_flow[c][0]) * (1.0 / 3.0),
+                        (vel[a][1] + vel[b][1] + vel[c][1] - local_flow[a][1] - local_flow[b][1] - local_flow[c][1]) * (1.0 / 3.0),
+                        (vel[a][2] + vel[b][2] + vel[c][2] - local_flow[a][2] - local_flow[b][2] - local_flow[c][2]) * (1.0 / 3.0),
+                    ];
+                    let speed2 = dot3(v_rel, v_rel);
+                    if speed2 > 1e-18 {
+                        let speed = libm::sqrt(speed2);
+                        let inv_sp = 1.0 / speed;
+                        let v_hat = [v_rel[0] * inv_sp, v_rel[1] * inv_sp, v_rel[2] * inv_sp];
+                        let sin_a = dot3(v_hat, normal).clamp(-1.0, 1.0);
+                        // Exact algebraic identity (`|normal - sin_a * v_hat| == cos_a`):
+                        // `-c_d * v_hat - c_l * lift_dir == (1.8 * sin_a^2 - 0.08) * v_hat - 3.2 * sin_a * normal`.
+                        let k_v = 1.8 * sin_a * sin_a - 0.08;
+                        let k_n = -3.2 * sin_a;
+                        let q_dyn = 0.5 * rho * speed2 * area;
+                        let f_tot = [
+                            q_dyn * (k_v * v_hat[0] + k_n * normal[0]),
+                            q_dyn * (k_v * v_hat[1] + k_n * normal[1]),
+                            q_dyn * (k_v * v_hat[2] + k_n * normal[2]),
                         ];
-                        let speed2 = dot3(v_rel, v_rel);
-                        if speed2 > 1e-18 {
-                            let speed = libm::sqrt(speed2);
-                            let inv_sp = 1.0 / speed;
-                            let v_hat = [v_rel[0] * inv_sp, v_rel[1] * inv_sp, v_rel[2] * inv_sp];
-                            let sin_a = dot3(v_hat, normal).clamp(-1.0, 1.0);
-                            // Exact algebraic identity (`|normal - sin_a * v_hat| == cos_a`):
-                            // `-c_d * v_hat - c_l * lift_dir == (1.8 * sin_a^2 - 0.08) * v_hat - 3.2 * sin_a * normal`.
-                            let k_v = 1.8 * sin_a * sin_a - 0.08;
-                            let k_n = -3.2 * sin_a;
-                            let q_dyn = 0.5 * rho * speed2 * area;
-                            let f_tot = [
-                                q_dyn * (k_v * v_hat[0] + k_n * normal[0]),
-                                q_dyn * (k_v * v_hat[1] + k_n * normal[1]),
-                                q_dyn * (k_v * v_hat[2] + k_n * normal[2]),
-                            ];
-                            let f_mag_cap =
-                                (hot_nodes[a].mi + hot_nodes[b].mi + hot_nodes[c].mi) * speed * (0.5 * inv_h);
-                            let f_norm2 = dot3(f_tot, f_tot);
-                            let scale = if f_norm2 > f_mag_cap * f_mag_cap && f_norm2 > 1e-24 {
-                                f_mag_cap / libm::sqrt(f_norm2)
-                            } else {
-                                1.0
-                            };
-                            let s3 = scale * (1.0 / 3.0);
-                            for idx in [a, b, c] {
-                                ext_force[idx][0] += f_tot[0] * s3;
-                                ext_force[idx][1] += f_tot[1] * s3;
-                                ext_force[idx][2] += f_tot[2] * s3;
-                            }
+                        let f_mag_cap =
+                            (hot_nodes[a].mi + hot_nodes[b].mi + hot_nodes[c].mi) * speed * (0.5 * inv_h);
+                        let f_norm2 = dot3(f_tot, f_tot);
+                        let scale = if f_norm2 > f_mag_cap * f_mag_cap && f_norm2 > 1e-24 {
+                            f_mag_cap / libm::sqrt(f_norm2)
+                        } else {
+                            1.0
+                        };
+                        let s3 = scale * (1.0 / 3.0);
+                        for idx in [a, b, c] {
+                            ext_force[idx][0] += f_tot[0] * s3;
+                            ext_force[idx][1] += f_tot[1] * s3;
+                            ext_force[idx][2] += f_tot[2] * s3;
                         }
                     }
                 }
@@ -8955,12 +12718,29 @@ impl Mechanics {
                 let t = tangents[i];
                 let flow = local_flow[i];
                 let area_link = area_arr[i];
-                let v_pre = if has_ext {
-                    let dv_ext = apply_w(
+                let h_fext = if HAS_WEBS {
+                    let fz_tot = if has_gravity {
+                        ext_force[i][2] + buoy_z[i]
+                    } else {
+                        ext_force[i][2]
+                    };
+                    [ext_force[i][0] * h, ext_force[i][1] * h, fz_tot * h]
+                } else {
+                    [0.0; 3]
+                };
+                let v_pre = if HAS_WEBS {
+                    let dv_ext = Self::apply_general_w::<HAS_WEBS>(
                         i,
-                        [ext_force[i][0] * h, ext_force[i][1] * h, ext_force[i][2] * h],
+                        h_fext,
+                        &has_web,
+                        &w_inv,
+                        &tangents[..n],
+                        &inv_a_arr[..n],
+                        &d_inv_arr[..n],
                     );
                     [vel[i][0] + dv_ext[0], vel[i][1] + dv_ext[1], vel[i][2] + dv_ext[2]]
+                } else if has_gravity {
+                    [vel[i][0], vel[i][1], vel[i][2] + buoy_z[i] * inv_dm_arr[i]]
                 } else {
                     vel[i]
                 };
@@ -8971,18 +12751,46 @@ impl Mechanics {
                 let sp_par = v_par_s.abs();
                 let vp2 = dot3(v_perp, v_perp);
                 let sp_perp = if vp2 > 0.0 { libm::sqrt(vp2) } else { 0.0 };
-                let inv_dm = inv_dm_arr[i];
-                let d_par = 1.0 + (c_par_arr[i] + 0.5 * rho * area_link * CD_PAR * sp_par) * inv_dm;
-                let d_perp = 1.0 + (c_perp_arr[i] + 0.5 * rho * area_link * CD_PERP * sp_perp) * inv_dm;
-                let inv_pp = 1.0 / (d_par * d_perp);
-                let s_par = d_perp * inv_pp;
-                let s_perp = d_par * inv_pp;
-                pos[i][0] += h * (flow[0] + v_par[0] * s_par + v_perp[0] * s_perp);
-                pos[i][1] += h * (flow[1] + v_par[1] * s_par + v_perp[1] * s_perp);
-                pos[i][2] += h * (flow[2] + v_par[2] * s_par + v_perp[2] * s_perp);
+                let h_ra = 0.5 * rho * area_link;
+                if HAS_WEBS {
+                    let rel0 = sub3(vel[i], flow);
+                    let v0_par_s = dot3(rel0, t);
+                    let v0_par = [v0_par_s * t[0], v0_par_s * t[1], v0_par_s * t[2]];
+                    let v0_perp = sub3(rel0, v0_par);
+                    let dv_w = solve_webbed_tensor_drag_vel(
+                        &m_eff[i],
+                        t,
+                        rel0,
+                        v0_par,
+                        v0_perp,
+                        sp_par,
+                        sp_perp,
+                        c_par_arr[i],
+                        c_perp_arr[i],
+                        h,
+                        h_ra,
+                        h_fext,
+                        flow,
+                    );
+                    pos[i][0] += h * dv_w[0];
+                    pos[i][1] += h * dv_w[1];
+                    pos[i][2] += h * dv_w[2];
+                } else {
+                    let inv_dm = inv_dm_arr[i];
+                    let d_par = 1.0 + (c_par_arr[i] + h_ra * CD_PAR * sp_par) * inv_dm;
+                    let d_perp = 1.0 + (c_perp_arr[i] + h_ra * CD_PERP * sp_perp) * inv_dm;
+                    let inv_pp = 1.0 / (d_par * d_perp);
+                    let s_par = d_perp * inv_pp;
+                    let s_perp = d_par * inv_pp;
+                    pos[i][0] += h * (flow[0] + v_par[0] * s_par + v_perp[0] * s_perp);
+                    pos[i][1] += h * (flow[1] + v_par[1] * s_par + v_perp[1] * s_perp);
+                    pos[i][2] += h * (flow[2] + v_par[2] * s_par + v_perp[2] * s_perp);
+                }
             }
 
-            // 5. Alternating Gauss-Seidel lengths + hinges + cached cross-struts.
+            // 5. Live nonlinear Hybrid Palindromic SGS4:
+            //    F = P_Js * L_s * P_Jh * L_h * P_Je * L_e;
+            //    F* = L_e* * P_Je * L_h* * P_Jh * L_s* * P_Js.
             let plane_n = if use_planar_motor {
                 Self::project_planar_body_momentum_neutral(
                     &mut pos[..n],
@@ -8994,177 +12802,283 @@ impl Mechanics {
             } else {
                 [0.0, 0.0, 1.0]
             };
-            let reverse = sub % 2 == 1;
+
+            Self::solve_general_edges::<HAS_WEBS, false, false>(
+                n,
+                hot_nodes,
+                &has_web,
+                &w_inv,
+                &tangents[..n],
+                &inv_a_arr[..n],
+                &d_inv_arr[..n],
+                &target_len[..n],
+                len_comp,
+                &mut pos[..n],
+                &mut acc[..n],
+            );
             if has_hub_edges {
-                for a in &mut hub_acc[..n] {
+                for a in &mut acc[..n] {
                     *a = [0.0; 3];
                 }
-            }
-            for k in 1..n {
-                let i = if reverse { n - k } else { k };
-                let p = hot_nodes[i].parent;
-                if p == 255 {
-                    continue;
-                }
-                let pi = usize::from(p);
-                let dx = sub3(pos[i], pos[pi]);
-                let l2 = dot3(dx, dx);
-                if !(l2 >= 1e-30) {
-                    continue;
-                }
-                let l = libm::sqrt(l2);
-                let wi_dx = apply_w(i, dx);
-                let wp_dx = apply_w(pi, dx);
-                let denom_dx = dot3(dx, wi_dx) + dot3(dx, wp_dx) + len_comp * l2;
-                if !(denom_dx > 1e-24 * l2) {
-                    continue;
-                }
-                let lambda = l * (l - target_len[i]) / denom_dx;
-                let ejw = hot_nodes[i].edge_jacobi_w;
-                if has_hub_edges && ejw < 0.999 {
-                    let s = ejw * lambda;
-                    hub_acc[i][0] -= s * wi_dx[0];
-                    hub_acc[i][1] -= s * wi_dx[1];
-                    hub_acc[i][2] -= s * wi_dx[2];
-                    hub_acc[pi][0] += s * wp_dx[0];
-                    hub_acc[pi][1] += s * wp_dx[1];
-                    hub_acc[pi][2] += s * wp_dx[2];
-                } else {
-                    pos[i][0] -= lambda * wi_dx[0];
-                    pos[i][1] -= lambda * wi_dx[1];
-                    pos[i][2] -= lambda * wi_dx[2];
-                    pos[pi][0] += lambda * wp_dx[0];
-                    pos[pi][1] += lambda * wp_dx[1];
-                    pos[pi][2] += lambda * wp_dx[2];
-                }
-            }
-            if has_hub_edges {
+                Self::solve_general_edges::<HAS_WEBS, false, true>(
+                    n,
+                    hot_nodes,
+                    &has_web,
+                    &w_inv,
+                    &tangents[..n],
+                    &inv_a_arr[..n],
+                    &d_inv_arr[..n],
+                    &target_len[..n],
+                    len_comp,
+                    &mut pos[..n],
+                    &mut acc[..n],
+                );
                 for i in 0..n {
-                    pos[i][0] += hub_acc[i][0];
-                    pos[i][1] += hub_acc[i][1];
-                    pos[i][2] += hub_acc[i][2];
+                    pos[i][0] += acc[i][0];
+                    pos[i][1] += acc[i][1];
+                    pos[i][2] += acc[i][2];
                 }
             }
+            Self::solve_general_hinges::<HAS_WEBS, false, false>(
+                hot_hinges,
+                hinge_comp,
+                use_planar_motor,
+                plane_n,
+                &body_rot,
+                &has_web,
+                &w_inv,
+                &tangents[..n],
+                &inv_a_arr[..n],
+                &d_inv_arr[..n],
+                &mut pos[..n],
+                &mut acc[..n],
+            );
             if has_jacobi_hinges {
-                for a in &mut ring_acc[..n] {
+                for a in &mut acc[..n] {
                     *a = [0.0; 3];
                 }
+                Self::solve_general_hinges::<HAS_WEBS, false, true>(
+                    hot_hinges,
+                    hinge_comp,
+                    use_planar_motor,
+                    plane_n,
+                    &body_rot,
+                    &has_web,
+                    &w_inv,
+                    &tangents[..n],
+                    &inv_a_arr[..n],
+                    &d_inv_arr[..n],
+                    &mut pos[..n],
+                    &mut acc[..n],
+                );
+                for i in 0..n {
+                    pos[i][0] += acc[i][0];
+                    pos[i][1] += acc[i][1];
+                    pos[i][2] += acc[i][2];
+                }
             }
-            for k in 0..n_h {
-                let hg = hot_hinges[if reverse { n_h - 1 - k } else { k }];
-                let (a, b, c) = (usize::from(hg.a), usize::from(hg.b), usize::from(hg.c));
-                let n_arg = if use_planar_motor && !hg.unsigned_3d {
-                    if dot3(hg.n_active, plane_n) < 0.0 {
-                        [-plane_n[0], -plane_n[1], -plane_n[2]]
-                    } else {
-                        plane_n
+            if !cross_struts.is_empty() {
+                Self::solve_general_struts::<HAS_WEBS, false, false>(
+                    cross_struts,
+                    &strut_targets,
+                    n_cached_struts,
+                    &target_len[..n],
+                    hot_hinges,
+                    hinge_meta,
+                    strut_comp,
+                    any_hydro,
+                    &has_web,
+                    &w_inv,
+                    &tangents[..n],
+                    &inv_a_arr[..n],
+                    &d_inv_arr[..n],
+                    &mut pos[..n],
+                    &mut acc[..n],
+                );
+                if has_jacobi_struts {
+                    for a in &mut acc[..n] {
+                        *a = [0.0; 3];
                     }
-                } else {
-                    hg.n_active
-                };
-                let Some((err, [g_a, g_b, g_c])) = hinge_gradients_mode_rot(
-                    pos[a],
-                    pos[b],
-                    pos[c],
-                    n_arg,
-                    if hg.unsigned_3d { Some(&body_rot) } else { None },
-                    hg.target,
-                    hg.unsigned_3d,
-                ) else {
-                    continue;
-                };
-                let wa = apply_w(a, g_a);
-                let wb = apply_w(b, g_b);
-                let wc = apply_w(c, g_c);
-                let comp = if hg.is_root_ring { 4.0 * hinge_comp } else { hinge_comp };
-                let denom = dot3(g_a, wa) + dot3(g_b, wb) + dot3(g_c, wc) + comp;
-                if denom <= 1e-24 || !denom.is_finite() {
-                    continue;
-                }
-                let lambda = capped_hinge_step(err, denom, wa, wb, wc);
-                if has_jacobi_hinges && hg.jacobi_w < 0.999 {
-                    let s = hg.jacobi_w * lambda;
-                    ring_acc[a][0] += s * wa[0];
-                    ring_acc[a][1] += s * wa[1];
-                    ring_acc[a][2] += s * wa[2];
-                    ring_acc[b][0] += s * wb[0];
-                    ring_acc[b][1] += s * wb[1];
-                    ring_acc[b][2] += s * wb[2];
-                    ring_acc[c][0] += s * wc[0];
-                    ring_acc[c][1] += s * wc[1];
-                    ring_acc[c][2] += s * wc[2];
-                } else {
-                    pos[a][0] += lambda * wa[0];
-                    pos[a][1] += lambda * wa[1];
-                    pos[a][2] += lambda * wa[2];
-                    pos[b][0] += lambda * wb[0];
-                    pos[b][1] += lambda * wb[1];
-                    pos[b][2] += lambda * wb[2];
-                    pos[c][0] += lambda * wc[0];
-                    pos[c][1] += lambda * wc[1];
-                    pos[c][2] += lambda * wc[2];
-                }
-            }
-            if has_jacobi_hinges {
-                for i in 0..n {
-                    pos[i][0] += ring_acc[i][0];
-                    pos[i][1] += ring_acc[i][1];
-                    pos[i][2] += ring_acc[i][2];
-                }
-            }
-            for (s_idx, cs) in cross_struts.iter().enumerate() {
-                let (ui, vi) = (usize::from(cs.u), usize::from(cs.v));
-                let (target_l, c_strut) = if s_idx < n_cached_struts {
-                    strut_targets[s_idx]
-                } else {
-                    resolve_strut_target(
-                        cs,
-                        &target_len,
+                    Self::solve_general_struts::<HAS_WEBS, false, true>(
+                        cross_struts,
+                        &strut_targets,
+                        n_cached_struts,
+                        &target_len[..n],
                         hot_hinges,
                         hinge_meta,
                         strut_comp,
                         any_hydro,
-                    )
-                };
-                let dx = sub3(pos[vi], pos[ui]);
-                let l2 = dot3(dx, dx);
-                if !(l2 >= 1e-30) {
-                    continue;
+                        &has_web,
+                        &w_inv,
+                        &tangents[..n],
+                        &inv_a_arr[..n],
+                        &d_inv_arr[..n],
+                        &mut pos[..n],
+                        &mut acc[..n],
+                    );
+                    for i in 0..n {
+                        pos[i][0] += acc[i][0];
+                        pos[i][1] += acc[i][1];
+                        pos[i][2] += acc[i][2];
+                    }
+                    for a in &mut acc[..n] {
+                        *a = [0.0; 3];
+                    }
+                    Self::solve_general_struts::<HAS_WEBS, true, true>(
+                        cross_struts,
+                        &strut_targets,
+                        n_cached_struts,
+                        &target_len[..n],
+                        hot_hinges,
+                        hinge_meta,
+                        strut_comp,
+                        any_hydro,
+                        &has_web,
+                        &w_inv,
+                        &tangents[..n],
+                        &inv_a_arr[..n],
+                        &d_inv_arr[..n],
+                        &mut pos[..n],
+                        &mut acc[..n],
+                    );
+                    for i in 0..n {
+                        pos[i][0] += acc[i][0];
+                        pos[i][1] += acc[i][1];
+                        pos[i][2] += acc[i][2];
+                    }
                 }
-                let l = libm::sqrt(l2);
-                let wv_dx = apply_w(vi, dx);
-                let wu_dx = apply_w(ui, dx);
-                let denom_dx = dot3(dx, wv_dx) + dot3(dx, wu_dx) + c_strut * l2;
-                if !(denom_dx > 1e-24 * l2) {
-                    continue;
-                }
-                let lambda = l * (l - target_l) / denom_dx;
-                pos[vi][0] -= lambda * wv_dx[0];
-                pos[vi][1] -= lambda * wv_dx[1];
-                pos[vi][2] -= lambda * wv_dx[2];
-                pos[ui][0] += lambda * wu_dx[0];
-                pos[ui][1] += lambda * wu_dx[1];
-                pos[ui][2] += lambda * wu_dx[2];
+                Self::solve_general_struts::<HAS_WEBS, true, false>(
+                    cross_struts,
+                    &strut_targets,
+                    n_cached_struts,
+                    &target_len[..n],
+                    hot_hinges,
+                    hinge_meta,
+                    strut_comp,
+                    any_hydro,
+                    &has_web,
+                    &w_inv,
+                    &tangents[..n],
+                    &inv_a_arr[..n],
+                    &d_inv_arr[..n],
+                    &mut pos[..n],
+                    &mut acc[..n],
+                );
             }
+            if has_jacobi_hinges {
+                for a in &mut acc[..n] {
+                    *a = [0.0; 3];
+                }
+                Self::solve_general_hinges::<HAS_WEBS, true, true>(
+                    hot_hinges,
+                    hinge_comp,
+                    use_planar_motor,
+                    plane_n,
+                    &body_rot,
+                    &has_web,
+                    &w_inv,
+                    &tangents[..n],
+                    &inv_a_arr[..n],
+                    &d_inv_arr[..n],
+                    &mut pos[..n],
+                    &mut acc[..n],
+                );
+                for i in 0..n {
+                    pos[i][0] += acc[i][0];
+                    pos[i][1] += acc[i][1];
+                    pos[i][2] += acc[i][2];
+                }
+            }
+            Self::solve_general_hinges::<HAS_WEBS, true, false>(
+                hot_hinges,
+                hinge_comp,
+                use_planar_motor,
+                plane_n,
+                &body_rot,
+                &has_web,
+                &w_inv,
+                &tangents[..n],
+                &inv_a_arr[..n],
+                &d_inv_arr[..n],
+                &mut pos[..n],
+                &mut acc[..n],
+            );
+            if has_hub_edges {
+                for a in &mut acc[..n] {
+                    *a = [0.0; 3];
+                }
+                Self::solve_general_edges::<HAS_WEBS, true, true>(
+                    n,
+                    hot_nodes,
+                    &has_web,
+                    &w_inv,
+                    &tangents[..n],
+                    &inv_a_arr[..n],
+                    &d_inv_arr[..n],
+                    &target_len[..n],
+                    len_comp,
+                    &mut pos[..n],
+                    &mut acc[..n],
+                );
+                for i in 0..n {
+                    pos[i][0] += acc[i][0];
+                    pos[i][1] += acc[i][1];
+                    pos[i][2] += acc[i][2];
+                }
+            }
+            Self::solve_general_edges::<HAS_WEBS, true, false>(
+                n,
+                hot_nodes,
+                &has_web,
+                &w_inv,
+                &tangents[..n],
+                &inv_a_arr[..n],
+                &d_inv_arr[..n],
+                &target_len[..n],
+                len_comp,
+                &mut pos[..n],
+                &mut acc[..n],
+            );
 
             // 6. Ground contact projection + Coulomb friction `mu`.
-            if !deep_water && (env.ground_z_m > -1.0e3 || has_gravity) {
+            if env.ground_z_m.is_finite() {
                 for i in 0..n {
                     let z_floor = env.ground_z_m + self.radii[i];
-                    if pos[i][2] < z_floor {
-                        let pen = z_floor - pos[i][2];
-                        pos[i][2] = z_floor;
-                        let normal_force = hot_nodes[i].mi * (pen * inv_h2 + env.gravity_ms2.max(0.0));
-                        last_normal += normal_force;
-                        if env.ground_mu > 0.0 && normal_force > 0.0 {
-                            let dx = pos[i][0] - old_pos[i][0];
-                            let dy = pos[i][1] - old_pos[i][1];
-                            let slip = libm::sqrt(dx * dx + dy * dy);
-                            let max_corr = env.ground_mu * (pen + env.gravity_ms2 * h * h);
-                            if slip > 1e-15 {
-                                let corr = slip.min(max_corr) / slip;
-                                pos[i][0] -= dx * corr;
-                                pos[i][1] -= dy * corr;
+                    if !z_floor.is_finite() {
+                        continue;
+                    }
+                    let pz_i = pos[i][2];
+                    let pz_fin = pz_i.is_finite();
+                    let old_fin = old_pos[i][2].is_finite();
+                    let old_below = old_fin && old_pos[i][2] < z_floor;
+                    if pz_fin && (pz_i < z_floor || old_below) {
+                        let pen = if old_below {
+                            select_max(old_pos[i][2] - pz_i, 0.0)
+                        } else {
+                            z_floor - pz_i
+                        };
+                        let up_dz = if old_below {
+                            select_max(pz_i - old_pos[i][2], 0.0)
+                        } else {
+                            0.0
+                        };
+                        pos[i][2] = z_floor + up_dz;
+                        if old_below {
+                            old_pos[i][2] = z_floor;
+                        }
+                        if pen > 0.0 {
+                            let normal_force = hot_nodes[i].mi * (pen * inv_h2);
+                            last_normal += normal_force;
+                            if env.ground_mu > 0.0 && normal_force > 0.0 {
+                                let dx = pos[i][0] - old_pos[i][0];
+                                let dy = pos[i][1] - old_pos[i][1];
+                                let slip = libm::sqrt(dx * dx + dy * dy);
+                                if slip > 1e-15 {
+                                    let max_corr = env.ground_mu * pen;
+                                    let corr = select_min(slip, max_corr) / slip;
+                                    pos[i][0] -= dx * corr;
+                                    pos[i][1] -= dy * corr;
+                                }
                             }
                         }
                     }
@@ -9195,14 +13109,19 @@ impl Mechanics {
                     inv_mt,
                     inv_h,
                 )
-                && !deep_water
-                && (env.ground_z_m > -1.0e3 || has_gravity)
+                && env.ground_z_m.is_finite()
             {
                 for i in 0..n {
                     let z_floor = env.ground_z_m + self.radii[i];
-                    if pos[i][2] < z_floor {
+                    if z_floor.is_finite() && pos[i][2] < z_floor {
                         pos[i][2] = z_floor;
-                        vel[i][2] = (z_floor - old_pos[i][2]) * inv_h;
+                        let old_z = if old_pos[i][2].is_finite() {
+                            old_pos[i][2].max(z_floor)
+                        } else {
+                            z_floor
+                        };
+                        let vz_new = (z_floor - old_z) * inv_h;
+                        vel[i][2] = if vz_new.is_finite() { vz_new } else { 0.0 };
                     }
                 }
             }
@@ -9210,18 +13129,14 @@ impl Mechanics {
 
         // Update hydrostatic constant-volume radii once per tick from the final deformed link lengths.
         if any_hydro {
-            for i in 1..n {
-                let hn = &hot_nodes[i];
-                let cn = &cold_nodes[i];
-                if hn.is_hydro && hn.parent != 255 && cn.rest_len > 1e-9 {
-                    let pi = usize::from(hn.parent);
-                    let dx = sub3(pos[i], pos[pi]);
-                    let live_l = libm::sqrt(dot3(dx, dx)).max(0.35 * cn.rest_len);
-                    let r0 = cn.r0;
-                    self.radii[i] =
-                        (r0 * libm::sqrt(cn.rest_len / live_l)).clamp(0.5 * r0, 1.8 * r0);
-                }
-            }
+            Self::update_hydro_radii_cold(
+                cache,
+                &mut pos[..n],
+                Some(&mut vel[..n]),
+                &mut self.radii[..n],
+                n,
+                env.ground_z_m,
+            );
         }
         self.pos[..n].copy_from_slice(&pos[..n]);
         self.velocity[..n].copy_from_slice(&vel[..n]);
@@ -9550,7 +13465,8 @@ impl Mechanics {
         } else {
             1e-4
         };
-        let active_gait = chains.len() >= 3 && !has_shared_branch && ft != lt && best_area > 1e-10;
+        let has_active_web = has_active_webs(g, n);
+        let active_gait = !has_active_web && chains.len() >= 3 && !has_shared_branch && ft != lt && best_area > 1e-10;
         let mut non_anc = Vec::with_capacity(n);
         let mut non_anc_moved = Vec::with_capacity(n);
         if active_gait {
@@ -9561,8 +13477,74 @@ impl Mechanics {
                 }
             }
         }
+        let (quad_key, quad_sig) = if active_gait
+            && (5..=INLINE_NODES).contains(&n)
+            && non_anc.len() <= INLINE_NODES
+        {
+            let key = ((n as u32) & 0xF)
+                | (((a_anc as u32) & 0xF) << 4)
+                | (((b_anc as u32) & 0xF) << 8)
+                | (((best_c as u32) & 0xF) << 12)
+                | (((non_anc.len() as u32) & 0xF) << 16)
+                | (u32::from(n > 6) << 20);
+            let mut sig = 0u64;
+            for i in 1..n {
+                let p = g.nodes[i].parent.filter(|&p| usize::from(p) < n).unwrap_or(255);
+                sig |= u64::from(p) << ((i - 1) * 8);
+            }
+            (key, sig)
+        } else {
+            (u32::MAX, 0)
+        };
+        let any_anc_moved = moved_mask[a_anc] || moved_mask[b_anc] || moved_mask[best_c];
+        let heading_rest_c = if a_anc < n && b_anc < n && best_c < n {
+            let ra = rest_pos[a_anc];
+            let rb = rest_pos[b_anc];
+            let rc = rest_pos[best_c];
+            let rab = sub3(rb, ra);
+            let rac = sub3(rc, ra);
+            let rab2 = dot3(rab, rab);
+            if rab2 > 1e-20 {
+                let ru = scale3(rab, 1.0 / libm::sqrt(rab2));
+                let rn_raw = cross3(ru, rac);
+                let rn2 = dot3(rn_raw, rn_raw);
+                if rn2 > 1e-20 {
+                    let rn = scale3(rn_raw, 1.0 / libm::sqrt(rn2));
+                    let rw = cross3(rn, ru);
+                    Some([dot3(e_fwd, ru), dot3(e_fwd, rw), dot3(e_fwd, rn)])
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (qa, qb, qc) = (rest_pos[a_anc], rest_pos[b_anc], rest_pos[best_c]);
+        let rest_qu = sub3(qb, qa);
+        let rest_qv = sub3(qc, qa);
+        let rest_quxv = cross3(rest_qu, rest_qv);
+        let rest_anc_len = [
+            libm::sqrt(dot3(rest_qu, rest_qu)),
+            libm::sqrt(dot3(rest_qv, rest_qv)),
+            libm::sqrt(dot3(sub3(qc, qb), sub3(qc, qb))),
+        ];
+        let inv_l_r = 1.0 / l_anc;
+        let inv_l2_r = inv_l_r * inv_l_r;
+        let mut rest_node_tgt = Vec::with_capacity(non_anc.len());
+        for &nid_u8 in &non_anc {
+            let qd = sub3(rest_pos[usize::from(nid_u8)], qa);
+            rest_node_tgt.push([
+                dot3(qd, rest_qu) * inv_l_r,
+                dot3(qd, rest_qv) * inv_l_r,
+                dot3(qd, rest_quxv) * inv_l2_r,
+            ]);
+        }
         LeggedCache {
             active_gait,
+            quad_key,
+            quad_sig,
             duty,
             body_len,
             h_sole,
@@ -9575,6 +13557,13 @@ impl Mechanics {
             c_anc: best_c as u8,
             l_anc,
             c_anc_moved: moved_mask[best_c],
+            any_anc_moved,
+            heading_rest_c,
+            rest_anc_len,
+            rest_qu,
+            rest_qv,
+            rest_quxv,
+            rest_node_tgt,
             rest_pos,
             chains,
             non_anc,
@@ -9717,29 +13706,8 @@ impl Mechanics {
         self.step_legged_3d_core(g, n, phase, amplitude, mu, gravity, ground_z_m);
     }
 
-    /// Fused `step_legged_3d` returning `(com_delta, yaw_opt, fwd_offset, z_lo, z_hi)` in one pass.
-    pub fn step_legged_3d_bounds(
-        &mut self,
-        g: &Graph,
-        phase: f64,
-        amplitude: f64,
-        mu: f64,
-        gravity: f64,
-        ground_z_m: f64,
-    ) -> ([f64; 3], Option<f64>, f64, f64, f64) {
-        let n = self.pos.len().min(g.nodes.len()).min(MAX_NODES);
-        if n < 5 {
-            let mut z_lo = f64::INFINITY;
-            let mut z_hi = f64::NEG_INFINITY;
-            let n_m = self.pos.len().min(self.radii.len());
-            for k in 0..n_m {
-                let rk = self.radii[k];
-                let zk = self.pos[k][2];
-                z_lo = z_lo.min(zk - rk);
-                z_hi = z_hi.max(zk + rk);
-            }
-            return ([0.0; 3], self.planar_yaw(g), self.cached_rest_forward_angle(g), z_lo, z_hi);
-        }
+    #[inline]
+    fn legged_pre_com(&self) -> (f64, f64, f64, f64) {
         let n_m = self.pos.len().min(self.mass.len());
         let mut m_tot = 0.0f64;
         let (mut bx, mut by, mut bz) = (0.0f64, 0.0f64, 0.0f64);
@@ -9752,12 +13720,20 @@ impl Mechanics {
             bz += mi * pi[2];
         }
         let inv_mt = if m_tot > 1e-18 { 1.0 / m_tot } else { 0.0 };
-        bx *= inv_mt;
-        by *= inv_mt;
-        bz *= inv_mt;
+        (inv_mt, bx * inv_mt, by * inv_mt, bz * inv_mt)
+    }
 
-        self.step_legged_3d_core(g, n, phase, amplitude, mu, gravity, ground_z_m);
-
+    #[inline]
+    fn finish_legged_bounds(
+        &mut self,
+        g: &Graph,
+        n: usize,
+        inv_mt: f64,
+        bx: f64,
+        by: f64,
+        bz: f64,
+    ) -> ([f64; 3], Option<f64>, f64, f64, f64) {
+        let n_m = self.pos.len().min(self.mass.len());
         let (mut ax, mut ay, mut az) = (0.0f64, 0.0f64, 0.0f64);
         let mut z_lo = f64::INFINITY;
         let mut z_hi = f64::NEG_INFINITY;
@@ -9779,18 +13755,527 @@ impl Mechanics {
             ay += mi * pi[1];
             az += mi * pi[2];
         }
-        let delta = [ax * inv_mt - bx, ay * inv_mt - by, az * inv_mt - bz];
+        let delta = [
+            if ax.is_finite() && bx.is_finite() {
+                let d = ax * inv_mt - bx;
+                if d.is_finite() { d } else { 0.0 }
+            } else {
+                0.0
+            },
+            if ay.is_finite() && by.is_finite() {
+                let d = ay * inv_mt - by;
+                if d.is_finite() { d } else { 0.0 }
+            } else {
+                0.0
+            },
+            if az.is_finite() && bz.is_finite() {
+                let d = az * inv_mt - bz;
+                if d.is_finite() { d } else { 0.0 }
+            } else {
+                0.0
+            },
+        ];
+        if !z_lo.is_finite() || !z_hi.is_finite() {
+            z_lo = 0.0;
+            z_hi = 0.0;
+        }
         let cached_h = self
             .cache
             .as_deref()
             .and_then(|c| c.legged.as_deref())
-            .and_then(|lc| Self::legged_world_heading_cached(&self.pos, n, lc));
+            .and_then(|lc| Self::legged_world_heading_cached(&self.pos, n, lc))
+            .filter(|h| h.is_finite());
         let (yaw_opt, fwd) = if let Some(h) = cached_h {
             (Some(h), 0.0)
         } else {
-            (self.planar_yaw(g), self.cached_rest_forward_angle(g))
+            let f = self.cached_rest_forward_angle(g);
+            (
+                self.planar_yaw(g).filter(|y| y.is_finite()),
+                if f.is_finite() { f } else { 0.0 },
+            )
         };
         (delta, yaw_opt, fwd, z_lo, z_hi)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn recover_legged_nonfinite_cold(
+        guard_entries: &mut u64,
+        clamp_count: &mut u64,
+        nonfinite_count: &mut u64,
+        pos: &mut [[f64; 3]],
+        vel: &mut [[f64; 3]],
+        radii: &[f64],
+        last_contact_normal_n: &mut f64,
+        ground_z_m: f64,
+    ) {
+        *guard_entries = guard_entries.saturating_add(1);
+        *clamp_count = clamp_count.saturating_add(1);
+        *nonfinite_count = nonfinite_count.saturating_add(1);
+        let gz_safe = if ground_z_m.is_finite() {
+            ground_z_m.clamp(-MAX_RECOVER_COORD, MAX_RECOVER_COORD)
+        } else {
+            0.0
+        };
+        let fallback = finite_centroid_or(pos, [0.0, 0.0, gz_safe]);
+        for i in 0..pos.len() {
+            if !is_sane_pos(pos[i]) {
+                pos[i] = fallback;
+            }
+            if i < radii.len() && radii[i].is_finite() {
+                let r_safe = radii[i].clamp(0.0, MAX_RECOVER_COORD);
+                let z_min = (gz_safe + r_safe).clamp(-MAX_RECOVER_COORD, MAX_RECOVER_COORD);
+                if pos[i][2] < z_min {
+                    pos[i][2] = z_min;
+                }
+            }
+            vel[i] = [0.0; 3];
+        }
+        *last_contact_normal_n = 0.0;
+    }
+
+    #[inline]
+    fn clear_cached_yaw_rot(&mut self) {
+        self.cached_rot = None;
+        if let Some(c) = self.cache.as_deref_mut() {
+            c.yaw_valid = false;
+            c.last_yaw = None;
+            c.last_cy = 1.0;
+            c.last_sy = 0.0;
+            c.last_rot = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        }
+    }
+
+    #[inline]
+    fn ensure_legged_ready(&mut self, g: &Graph, n: usize) {
+        let pitched = self.swim_pitched;
+        self.ensure_cache(g, n);
+        let mass = &self.mass[..n];
+        let cache = self.cache.as_deref_mut().unwrap();
+        Self::populate_legged_cache(cache, g, n, pitched);
+        let (hot_inline, hot_overflow, cache_n, legged) = (
+            &cache.hot_nodes_inline,
+            &cache.hot_nodes_overflow,
+            cache.n,
+            cache.legged.as_deref_mut().unwrap(),
+        );
+        let hot_nodes = if cache_n <= INLINE_NODES {
+            &hot_inline[..cache_n]
+        } else {
+            &hot_overflow[..]
+        };
+        let mass_stale = legged.cached_mass_bits.len() != n
+            || legged
+                .cached_mass_bits
+                .iter()
+                .zip(mass)
+                .any(|(&b, &m)| b != m.to_bits());
+        if mass_stale {
+            Self::refresh_legged_mass_cache(legged, hot_nodes, mass, n);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_legged_ik_targets_raw<const NCAP: usize, const NON_CAP: usize>(
+        lc: &LeggedCache,
+        n: usize,
+        phase: f64,
+        amplitude: f64,
+        q_anc_len: &mut [f64; 3],
+        q_node_tgt: &mut [[f64; 3]; NON_CAP],
+    ) -> usize {
+        let a_anc = usize::from(lc.a_anc);
+        let b_anc = usize::from(lc.b_anc);
+        let c_anc = usize::from(lc.c_anc);
+        let inv_l = 1.0 / lc.l_anc;
+        let inv_l2 = inv_l * inv_l;
+
+        let mut q = [[0.0f64; 3]; NCAP];
+        for i in 0..n {
+            q[i] = lc.rest_pos[i];
+        }
+        let a_cl = amplitude.clamp(0.0, 1.0);
+        let amp_u = 0.08 * a_cl * lc.body_len;
+        let amp_w = 0.20 * a_cl * lc.d_leg;
+        for ch in &lc.chains {
+            let x = phase / std::f64::consts::TAU + ch.phi;
+            let s = if x > 0.0 && x < 1.0 {
+                x
+            } else if x >= 1.0 && x < 2.0 {
+                x - 1.0
+            } else {
+                x - libm::floor(x)
+            };
+            let (fs, t) = quintic_stride(s, lc.duty);
+            let u_t = ch.u0 + amp_u * (fs - ch.f_phi0);
+            let v_t = ch.v0;
+            let om_t = 1.0 - t;
+            let lift_shape = 64.0 * t * t * t * om_t * om_t * om_t;
+            let w_t = lc.h_sole + ch.foot_r + amp_w * lift_shape;
+            let mut qf = add3(
+                add3(scale3(lc.e_fwd, u_t), scale3(lc.e_lat, v_t)),
+                scale3(lc.e_up, w_t),
+            );
+            let h_idx = usize::from(ch.path[0]);
+            let f_idx = usize::from(*ch.path.last().unwrap());
+            let qh = q[h_idx];
+            let mut d = sub3(qf, qh);
+            let mut r = libm::sqrt(dot3(d, d));
+            if ch.path.len() >= 3 {
+                let (l1, l2) = (ch.l1, ch.l2);
+                let r_min = (l1 - l2).abs() + 0.02 * (l1 + l2);
+                let r_max = (l1 + l2) * 0.995;
+                if r <= 1e-12 {
+                    qf = add3(qh, scale3(ch.e0, r_min));
+                    d = sub3(qf, qh);
+                    r = r_min;
+                } else if r > r_max {
+                    qf = add3(qh, scale3(d, r_max / r));
+                    d = sub3(qf, qh);
+                    r = r_max;
+                } else if r < r_min {
+                    qf = add3(qh, scale3(d, r_min / r));
+                    d = sub3(qf, qh);
+                    r = r_min;
+                }
+                let e = scale3(d, 1.0 / r);
+                let xi = (l1 * l1 - l2 * l2 + r * r) / (2.0 * r);
+                let eta = libm::sqrt((l1 * l1 - xi * xi).max(0.0));
+                let b_rot_raw = rotate_vec_to_vec(ch.e0, e, ch.b0);
+                let b_rot = norm3_or(sub3(b_rot_raw, scale3(e, dot3(b_rot_raw, e))), lc.e_up);
+                let qk = add3(add3(qh, scale3(e, xi)), scale3(b_rot, eta));
+                let k_idx = usize::from(ch.path[ch.k_pos]);
+                q[k_idx] = qk;
+                q[f_idx] = qf;
+                let c1_new = norm3_or(sub3(qk, qh), ch.c1_dir0);
+                for (off_i, &nid) in ch.path.iter().take(ch.k_pos).skip(1).enumerate() {
+                    q[usize::from(nid)] =
+                        add3(qh, rotate_vec_to_vec(ch.c1_dir0, c1_new, ch.c1_offs[off_i]));
+                }
+                let c2_new = norm3_or(sub3(qf, qk), ch.c2_dir0);
+                for (off_i, &nid) in ch
+                    .path
+                    .iter()
+                    .take(ch.path.len() - 1)
+                    .skip(ch.k_pos + 1)
+                    .enumerate()
+                {
+                    q[usize::from(nid)] =
+                        add3(qk, rotate_vec_to_vec(ch.c2_dir0, c2_new, ch.c2_offs[off_i]));
+                }
+            } else {
+                if r > 1e-12 {
+                    qf = add3(qh, scale3(d, ch.l1 / r));
+                } else {
+                    qf = add3(qh, scale3(ch.e0, ch.l1));
+                }
+                q[f_idx] = qf;
+            }
+        }
+        let (qa, qu, qv, quxv) = if !lc.any_anc_moved {
+            *q_anc_len = lc.rest_anc_len;
+            (lc.rest_pos[a_anc], lc.rest_qu, lc.rest_qv, lc.rest_quxv)
+        } else {
+            let (qa, qb, qc) = (q[a_anc], q[b_anc], q[c_anc]);
+            let qu = sub3(qb, qa);
+            let qv = sub3(qc, qa);
+            let quxv = cross3(qu, qv);
+            *q_anc_len = [
+                libm::sqrt(dot3(qu, qu)),
+                libm::sqrt(dot3(qv, qv)),
+                libm::sqrt(dot3(sub3(qc, qb), sub3(qc, qb))),
+            ];
+            (qa, qu, qv, quxv)
+        };
+        let m_non_anc = lc.non_anc.len();
+        for idx in 0..m_non_anc {
+            if !lc.any_anc_moved && !lc.non_anc_moved[idx] {
+                q_node_tgt[idx] = lc.rest_node_tgt[idx];
+            } else {
+                let nid = usize::from(lc.non_anc[idx]);
+                let qd = sub3(q[nid], qa);
+                q_node_tgt[idx] = [
+                    dot3(qd, qu) * inv_l,
+                    dot3(qd, qv) * inv_l,
+                    dot3(qd, quxv) * inv_l2,
+                ];
+            }
+        }
+        m_non_anc
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_legged_ik_targets<const CAP: usize>(
+        lc: &LeggedCache,
+        n: usize,
+        phase: f64,
+        amplitude: f64,
+        q_anc_len: &mut [f64; 3],
+        q_node_tgt: &mut [[f64; 3]; CAP],
+        non_anc_idx: &mut [usize; CAP],
+        sref_a: &mut [f64; 3],
+        a_inv_den: &mut [f64; 3],
+        sref_n: &mut [[f64; 3]; CAP],
+    ) -> usize {
+        let m_non_anc = Self::prepare_legged_ik_targets_raw::<CAP, CAP>(
+            lc,
+            n,
+            phase,
+            amplitude,
+            q_anc_len,
+            q_node_tgt,
+        );
+        for k in 0..3 {
+            sref_a[k] = lc.sref_anc[k];
+            a_inv_den[k] = lc.anc_inv_den[k];
+        }
+        for idx in 0..m_non_anc {
+            non_anc_idx[idx] = usize::from(lc.non_anc[idx]);
+            sref_n[idx] = lc.sref_node[idx];
+        }
+        m_non_anc
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_legged_batch_scalar_cold(
+        lanes: &mut [(&mut Self, &Graph, f64, f64, f64, f64, f64)],
+        out: &mut [([f64; 3], Option<f64>, f64, f64, f64)],
+    ) {
+        for (k, (m, g, phase, amplitude, mu, gravity, ground_z_m)) in
+            lanes.iter_mut().enumerate()
+        {
+            out[k] = m.step_legged_3d_bounds(
+                g,
+                *phase,
+                *amplitude,
+                *mu,
+                *gravity,
+                *ground_z_m,
+            );
+        }
+    }
+
+    /// Batched 4-wide no-FMA AVX2 articulated legged XPBD solver for `2..=4` compatible
+    /// organisms (`5 <= n <= INLINE_NODES`, `active_gait == true`), with bit-exact scalar fallback.
+    pub(crate) fn step_legged_3d_batch_bounds_prevalidated(
+        lanes: &mut [(&mut Self, &Graph, f64, f64, f64, f64, f64)],
+        out: &mut [([f64; 3], Option<f64>, f64, f64, f64)],
+    ) {
+        assert_eq!(lanes.len(), out.len());
+
+        #[cfg(target_arch = "x86_64")]
+        if crate::simd4::avx2_available() && (2..=4).contains(&lanes.len()) {
+            let k_len = lanes.len();
+            let n0 = lanes[0].0.pos.len().min(lanes[0].1.nodes.len()).min(MAX_NODES);
+            let lens_ok = (5..=INLINE_NODES).contains(&n0)
+                && lanes.iter().all(|(m, g, _, _, _, _, _)| {
+                    let nk = m.pos.len().min(g.nodes.len()).min(MAX_NODES);
+                    nk == n0
+                        && m.pos.len() >= n0
+                        && m.velocity.len() >= n0
+                        && m.lengths.len() >= n0
+                        && m.radii.len() >= n0
+                        && m.mass.len() >= n0
+                });
+            if !lens_ok {
+                Self::step_legged_batch_scalar_cold(lanes, out);
+                return;
+            }
+
+            for (m, g, _, _, _, _, _) in lanes.iter_mut() {
+                m.ensure_legged_ready(g, n0);
+            }
+
+            let topo_ok = {
+                let c0 = lanes[0].0.cache.as_deref().unwrap();
+                let lc0 = c0.legged.as_deref().unwrap();
+                let hn0 = c0.hot_nodes_slice();
+                lc0.active_gait
+                    && lc0.non_anc.len() <= MAX_NON_ANC
+                    && lanes[1..].iter().all(|(m, _, _, _, _, _, _)| {
+                        let ck = m.cache.as_deref().unwrap();
+                        let lck = ck.legged.as_deref().unwrap();
+                        let hnk = ck.hot_nodes_slice();
+                        lck.active_gait
+                            && lck.non_anc.len() <= MAX_NON_ANC
+                            && lck.a_anc == lc0.a_anc
+                            && lck.b_anc == lc0.b_anc
+                            && lck.c_anc == lc0.c_anc
+                            && lck.non_anc == lc0.non_anc
+                            && (1..n0).all(|i| hnk[i].parent == hn0[i].parent)
+                    })
+            };
+            if !topo_ok {
+                Self::step_legged_batch_scalar_cold(lanes, out);
+                return;
+            }
+
+            const SUB_N: usize = 4;
+            let h = DT / (SUB_N as f64);
+            let mut parents = [255u8; INLINE_NODES];
+            let mut non_anc_idx = [0usize; MAX_NON_ANC];
+            let (a_anc, b_anc, c_anc, m_non_anc);
+            {
+                let c0 = lanes[0].0.cache.as_deref().unwrap();
+                let hn0 = c0.hot_nodes_slice();
+                let lc0 = c0.legged.as_deref().unwrap();
+                for i in 0..n0 {
+                    parents[i] = hn0[i].parent;
+                }
+                a_anc = usize::from(lc0.a_anc);
+                b_anc = usize::from(lc0.b_anc);
+                c_anc = usize::from(lc0.c_anc);
+                m_non_anc = lc0.non_anc.len();
+                for idx in 0..m_non_anc {
+                    non_anc_idx[idx] = usize::from(lc0.non_anc[idx]);
+                }
+            }
+
+            let mut exact_bounds = true;
+            let mut ik = LeggedIkQuad {
+                q_anc_len: [[0.0; 3]; 4],
+                q_node_tgt: [[[0.0; 3]; MAX_NON_ANC]; 4],
+                ground_z_m: [0.0; 4],
+                inv_l: [0.0; 4],
+                inv_l2: [0.0; 4],
+                mu: [0.0; 4],
+                grav_h: [0.0; 4],
+            };
+            for k in 0..k_len {
+                let (ref m, _, phase, amplitude, mu, gravity, ground_z_m) = lanes[k];
+                exact_bounds &= m.pos.len() == n0 && m.mass.len() == n0 && m.radii.len() >= n0;
+                let lc = m.cache.as_deref().unwrap().legged.as_deref().unwrap();
+                let inv_l = 1.0 / lc.l_anc;
+                ik.ground_z_m[k] = ground_z_m;
+                ik.inv_l[k] = inv_l;
+                ik.inv_l2[k] = inv_l * inv_l;
+                ik.mu[k] = mu;
+                ik.grav_h[k] = gravity * h;
+                Self::prepare_legged_ik_targets_raw::<INLINE_NODES, MAX_NON_ANC>(
+                    lc,
+                    n0,
+                    phase,
+                    amplitude,
+                    &mut ik.q_anc_len[k],
+                    &mut ik.q_node_tgt[k],
+                );
+            }
+            for k in k_len..4 {
+                ik.q_anc_len[k] = ik.q_anc_len[0];
+                ik.q_node_tgt[k] = ik.q_node_tgt[0];
+                ik.ground_z_m[k] = ik.ground_z_m[0];
+                ik.inv_l[k] = ik.inv_l[0];
+                ik.inv_l2[k] = ik.inv_l2[0];
+                ik.mu[k] = ik.mu[0];
+                ik.grav_h[k] = ik.grav_h[0];
+            }
+
+            let mut pre_com = [(0.0f64, 0.0f64, 0.0f64, 0.0f64); 4];
+            if !exact_bounds {
+                for k in 0..k_len {
+                    pre_com[k] = lanes[k].0.legged_pre_com();
+                }
+            }
+
+            let sweeps = if n0 <= 6 { 4usize } else { 8usize };
+            let (finite_mask, bounds_ok_mask, deltas, z_los, z_his, pre_coms, headings) = unsafe {
+                Self::step_legged_3d_quad_impl_avx2(
+                    sweeps,
+                    n0,
+                    &parents,
+                    a_anc,
+                    b_anc,
+                    c_anc,
+                    m_non_anc,
+                    &non_anc_idx,
+                    &ik,
+                    exact_bounds,
+                    lanes,
+                )
+            };
+
+            for (k, (m, g, _, _, _, _, ground_z_m)) in lanes.iter_mut().enumerate() {
+                let is_fin = (finite_mask & (1 << k)) != 0;
+                if !is_fin {
+                    Self::recover_legged_nonfinite_cold(
+                        &mut m.substep_guard_entries,
+                        &mut m.substep_clamp_count,
+                        &mut m.substep_nonfinite_recoveries,
+                        &mut m.pos[..n0],
+                        &mut m.velocity[..n0],
+                        &m.radii[..n0],
+                        &mut m.last_contact_normal_n,
+                        *ground_z_m,
+                    );
+                }
+                m.clear_cached_yaw_rot();
+                if exact_bounds && is_fin && (bounds_ok_mask & (1 << k)) != 0 {
+                    out[k] = if let Some(hv) = headings[k] {
+                        (deltas[k], Some(hv), 0.0, z_los[k], z_his[k])
+                    } else {
+                        let f = m.cached_rest_forward_angle(g);
+                        (
+                            deltas[k],
+                            m.planar_yaw(g).filter(|y| y.is_finite()),
+                            if f.is_finite() { f } else { 0.0 },
+                            z_los[k],
+                            z_his[k],
+                        )
+                    };
+                } else {
+                    let (inv_mt, bx, by, bz) = if exact_bounds {
+                        pre_coms[k]
+                    } else {
+                        pre_com[k]
+                    };
+                    out[k] = m.finish_legged_bounds(g, n0, inv_mt, bx, by, bz);
+                }
+            }
+            return;
+        }
+
+        Self::step_legged_batch_scalar_cold(lanes, out);
+    }
+
+    /// Fused `step_legged_3d` returning `(com_delta, yaw_opt, fwd_offset, z_lo, z_hi)` in one pass.
+    pub fn step_legged_3d_bounds(
+        &mut self,
+        g: &Graph,
+        phase: f64,
+        amplitude: f64,
+        mu: f64,
+        gravity: f64,
+        ground_z_m: f64,
+    ) -> ([f64; 3], Option<f64>, f64, f64, f64) {
+        let n = self.pos.len().min(g.nodes.len()).min(MAX_NODES);
+        if n < 5 {
+            let mut z_lo = f64::INFINITY;
+            let mut z_hi = f64::NEG_INFINITY;
+            let n_m = self.pos.len().min(self.radii.len());
+            for k in 0..n_m {
+                let rk = self.radii[k];
+                let zk = self.pos[k][2];
+                z_lo = z_lo.min(zk - rk);
+                z_hi = z_hi.max(zk + rk);
+            }
+            if !z_lo.is_finite() || !z_hi.is_finite() {
+                z_lo = 0.0;
+                z_hi = 0.0;
+            }
+            let fwd = self.cached_rest_forward_angle(g);
+            return (
+                [0.0; 3],
+                self.planar_yaw(g).filter(|y| y.is_finite()),
+                if fwd.is_finite() { fwd } else { 0.0 },
+                z_lo,
+                z_hi,
+            );
+        }
+        let (inv_mt, bx, by, bz) = self.legged_pre_com();
+        self.step_legged_3d_core(g, n, phase, amplitude, mu, gravity, ground_z_m);
+        self.finish_legged_bounds(g, n, inv_mt, bx, by, bz)
     }
 
     fn step_legged_3d_core(
@@ -9803,35 +14288,7 @@ impl Mechanics {
         gravity: f64,
         ground_z_m: f64,
     ) {
-        let pitched = self.swim_pitched;
-        self.ensure_cache(g, n);
-        {
-            let mass = &self.mass[..n];
-            let cache = self.cache.as_deref_mut().unwrap();
-            if cache.legged.is_none() {
-                cache.legged = Some(Box::new(Self::build_legged_cache(g, n, cache.rest_fwd, pitched)));
-            }
-            let (hot_inline, hot_overflow, cache_n, legged) = (
-                &cache.hot_nodes_inline,
-                &cache.hot_nodes_overflow,
-                cache.n,
-                cache.legged.as_deref_mut().unwrap(),
-            );
-            let hot_nodes = if cache_n <= INLINE_NODES {
-                &hot_inline[..cache_n]
-            } else {
-                &hot_overflow[..]
-            };
-            let mass_stale = legged.cached_mass_bits.len() != n
-                || legged
-                    .cached_mass_bits
-                    .iter()
-                    .zip(mass)
-                    .any(|(&b, &m)| b != m.to_bits());
-            if mass_stale {
-                Self::refresh_legged_mass_cache(legged, hot_nodes, mass, n);
-            }
-        }
+        self.ensure_legged_ready(g, n);
         if n <= 6 {
             self.step_legged_3d_impl::<6>(n, phase, amplitude, mu, gravity, ground_z_m);
         } else if n <= 12 {
@@ -9839,14 +14296,7 @@ impl Mechanics {
         } else {
             self.step_legged_3d_large(n, phase, amplitude, mu, gravity, ground_z_m);
         }
-        self.cached_rot = None;
-        if let Some(c) = self.cache.as_deref_mut() {
-            c.yaw_valid = false;
-            c.last_yaw = None;
-            c.last_cy = 1.0;
-            c.last_sy = 0.0;
-            c.last_rot = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        }
+        self.clear_cached_yaw_rot();
     }
 
     #[cold]
@@ -9880,6 +14330,9 @@ impl Mechanics {
             radii: rad_vec,
             cache,
             last_contact_normal_n,
+            substep_guard_entries,
+            substep_clamp_count,
+            substep_nonfinite_recoveries,
             ..
         } = self;
         assert!(
@@ -9947,107 +14400,18 @@ impl Mechanics {
         let mut sref_n = [[0.0f64; 3]; CAP];
 
         if active_gait {
-            let mut q = [[0.0f64; 3]; CAP];
-            for i in 0..n {
-                q[i] = lc.rest_pos[i];
-            }
-            let a_cl = amplitude.clamp(0.0, 1.0);
-            let amp_u = 0.08 * a_cl * lc.body_len;
-            let amp_w = 0.20 * a_cl * lc.d_leg;
-            for ch in &lc.chains {
-                let x = phase / std::f64::consts::TAU + ch.phi;
-                let s = x - libm::floor(x);
-                let (fs, t) = quintic_stride(s, lc.duty);
-                let u_t = ch.u0 + amp_u * (fs - ch.f_phi0);
-                let v_t = ch.v0;
-                let om_t = 1.0 - t;
-                let lift_shape = 64.0 * t * t * t * om_t * om_t * om_t;
-                let w_t = lc.h_sole + ch.foot_r + amp_w * lift_shape;
-                let mut qf = add3(
-                    add3(scale3(lc.e_fwd, u_t), scale3(lc.e_lat, v_t)),
-                    scale3(lc.e_up, w_t),
-                );
-                let h_idx = usize::from(ch.path[0]);
-                let f_idx = usize::from(*ch.path.last().unwrap());
-                let qh = q[h_idx];
-                let mut d = sub3(qf, qh);
-                let mut r = libm::sqrt(dot3(d, d));
-                if ch.path.len() >= 3 {
-                    let (l1, l2) = (ch.l1, ch.l2);
-                    let r_min = (l1 - l2).abs() + 0.02 * (l1 + l2);
-                    let r_max = (l1 + l2) * 0.995;
-                    if r <= 1e-12 {
-                        qf = add3(qh, scale3(ch.e0, r_min));
-                        d = sub3(qf, qh);
-                        r = r_min;
-                    } else if r > r_max {
-                        qf = add3(qh, scale3(d, r_max / r));
-                        d = sub3(qf, qh);
-                        r = r_max;
-                    } else if r < r_min {
-                        qf = add3(qh, scale3(d, r_min / r));
-                        d = sub3(qf, qh);
-                        r = r_min;
-                    }
-                    let e = scale3(d, 1.0 / r);
-                    let xi = (l1 * l1 - l2 * l2 + r * r) / (2.0 * r);
-                    let eta = libm::sqrt((l1 * l1 - xi * xi).max(0.0));
-                    let b_rot_raw = rotate_vec_to_vec(ch.e0, e, ch.b0);
-                    let b_rot = norm3_or(sub3(b_rot_raw, scale3(e, dot3(b_rot_raw, e))), lc.e_up);
-                    let qk = add3(add3(qh, scale3(e, xi)), scale3(b_rot, eta));
-                    let k_idx = usize::from(ch.path[ch.k_pos]);
-                    q[k_idx] = qk;
-                    q[f_idx] = qf;
-                    let c1_new = norm3_or(sub3(qk, qh), ch.c1_dir0);
-                    for (off_i, &nid) in ch.path.iter().take(ch.k_pos).skip(1).enumerate() {
-                        q[usize::from(nid)] =
-                            add3(qh, rotate_vec_to_vec(ch.c1_dir0, c1_new, ch.c1_offs[off_i]));
-                    }
-                    let c2_new = norm3_or(sub3(qf, qk), ch.c2_dir0);
-                    for (off_i, &nid) in ch
-                        .path
-                        .iter()
-                        .take(ch.path.len() - 1)
-                        .skip(ch.k_pos + 1)
-                        .enumerate()
-                    {
-                        q[usize::from(nid)] =
-                            add3(qk, rotate_vec_to_vec(ch.c2_dir0, c2_new, ch.c2_offs[off_i]));
-                    }
-                } else {
-                    if r > 1e-12 {
-                        qf = add3(qh, scale3(d, ch.l1 / r));
-                    } else {
-                        qf = add3(qh, scale3(ch.e0, ch.l1));
-                    }
-                    q[f_idx] = qf;
-                }
-            }
-            let (qa, qb, qc) = (q[a_anc], q[b_anc], q[c_anc]);
-            let qu = sub3(qb, qa);
-            let qv = sub3(qc, qa);
-            let quxv = cross3(qu, qv);
-            q_anc_len = [
-                libm::sqrt(dot3(qu, qu)),
-                libm::sqrt(dot3(qv, qv)),
-                libm::sqrt(dot3(sub3(qc, qb), sub3(qc, qb))),
-            ];
-            m_non_anc = lc.non_anc.len();
-            for k in 0..3 {
-                sref_a[k] = lc.sref_anc[k];
-                a_inv_den[k] = lc.anc_inv_den[k];
-            }
-            for idx in 0..m_non_anc {
-                let nid = usize::from(lc.non_anc[idx]);
-                non_anc_idx[idx] = nid;
-                sref_n[idx] = lc.sref_node[idx];
-                let qd = sub3(q[nid], qa);
-                q_node_tgt[idx] = [
-                    dot3(qd, qu) * inv_l,
-                    dot3(qd, qv) * inv_l,
-                    dot3(qd, quxv) * inv_l2,
-                ];
-            }
+            m_non_anc = Self::prepare_legged_ik_targets::<CAP>(
+                lc,
+                n,
+                phase,
+                amplitude,
+                &mut q_anc_len,
+                &mut q_node_tgt,
+                &mut non_anc_idx,
+                &mut sref_a,
+                &mut a_inv_den,
+                &mut sref_n,
+            );
         }
 
         let mut e_dir = [[0.0f64; 3]; CAP];
@@ -10064,11 +14428,24 @@ impl Mechanics {
         let mut n_inv_den = [[0.0f64; 3]; CAP];
         let mut g0 = [0.0f64; CAP];
 
+        let mut max_pen = 0.0f64;
+        for i in 0..n {
+            let pen = floor_z[i] - p_arr[i][2];
+            if pen > max_pen {
+                max_pen = pen;
+            }
+        }
+        if max_pen > 0.0 {
+            for i in 0..n {
+                p_arr[i][2] += max_pen;
+            }
+        }
         let mut final_normal_sum = 0.0f64;
         for sub in 0..SUB_N {
             for i in 0..n {
                 v_arr[i][2] -= grav_h;
-                g0[i] = p_arr[i][2] - floor_z[i];
+                let raw_g0 = p_arr[i][2] - floor_z[i];
+                g0[i] = if raw_g0 < 0.0 { 0.0 } else { raw_g0 };
             }
             for i in 1..n {
                 let p = parents[i];
@@ -10281,7 +14658,7 @@ impl Mechanics {
                     for i in 0..n {
                         let gi = g0[i] + h * v_arr[i][2];
                         let old_ln = lam_cn[i];
-                        let new_ln = (old_ln - gi * m_arr[i]).max(0.0);
+                        let new_ln = select_max(old_ln - gi * m_arr[i], 0.0);
                         let dln = new_ln - old_ln;
                         if dln != 0.0 {
                             lam_cn[i] = new_ln;
@@ -10316,7 +14693,7 @@ impl Mechanics {
                     for i in 0..n {
                         let gi = g0[i] + h * v_arr[i][2];
                         let old_ln = lam_cn[i];
-                        let new_ln = (old_ln - gi * m_arr[i]).max(0.0);
+                        let new_ln = select_max(old_ln - gi * m_arr[i], 0.0);
                         let dln = new_ln - old_ln;
                         if dln != 0.0 {
                             lam_cn[i] = new_ln;
@@ -10329,15 +14706,37 @@ impl Mechanics {
             for i in 0..n {
                 p_arr[i][0] += h * v_arr[i][0];
                 p_arr[i][1] += h * v_arr[i][1];
-                p_arr[i][2] += h * v_arr[i][2];
+                let pz_next = p_arr[i][2] + h * v_arr[i][2];
+                p_arr[i][2] = if pz_next < floor_z[i] { floor_z[i] } else { pz_next };
             }
             if sub == SUB_N - 1 {
                 final_normal_sum = lam_cn[..n].iter().sum();
             }
         }
-        pos.copy_from_slice(&p_arr[..n]);
-        vel.copy_from_slice(&v_arr[..n]);
-        *last_contact_normal_n = final_normal_sum * inv_h * inv_h;
+        let final_normal = final_normal_sum * inv_h * inv_h;
+        let all_finite = p_arr[..n]
+            .iter()
+            .all(|p| p[0].is_finite() && p[1].is_finite() && p[2].is_finite())
+            && v_arr[..n]
+                .iter()
+                .all(|v| v[0].is_finite() && v[1].is_finite() && v[2].is_finite())
+            && final_normal.is_finite();
+        if all_finite {
+            pos.copy_from_slice(&p_arr[..n]);
+            vel.copy_from_slice(&v_arr[..n]);
+            *last_contact_normal_n = final_normal;
+        } else {
+            Self::recover_legged_nonfinite_cold(
+                substep_guard_entries,
+                substep_clamp_count,
+                substep_nonfinite_recoveries,
+                pos,
+                vel,
+                radii,
+                last_contact_normal_n,
+                ground_z_m,
+            );
+        }
     }
 
     /// 1-hinge symmetric scallop hydrodynamic test harness (hinge `0`, symmetric flaps `1` & `2`).
@@ -10416,6 +14815,32 @@ impl Mechanics {
             }
         }
         x.abs()
+    }
+
+    #[cfg(test)]
+    #[inline(never)]
+    fn step_3d_pelagic_pair_impl<
+        const ECAP: usize,
+        const WCAP: usize,
+        const NCAP: usize,
+        const HAS_WEBS: bool,
+    >(
+        m0: &mut Self,
+        m1: &mut Self,
+        n: usize,
+        cpg_sc0: &[f64; 8],
+        cpg_sc1: &[f64; 8],
+        env0: &StepEnv,
+        env1: &StepEnv,
+        use_air: bool,
+    ) -> (
+        ([f64; 3], Option<f64>, f64, f64, f64),
+        ([f64; 3], Option<f64>, f64, f64, f64),
+    ) {
+        Self::step_3d_pelagic_pair_impl_checked::<ECAP, WCAP, NCAP, HAS_WEBS>(
+            m0, m1, n, cpg_sc0, cpg_sc1, env0, env1, use_air, false,
+        )
+        .0
     }
 }
 
@@ -12741,5 +17166,7431 @@ mod tests {
         let mut m_two = Mechanics::from_graph(&g_full, [0.0; 3]);
         assert!(m_two.cached_has_lateral_feet(&g_full, 5));
         assert!(!m_two.cached_has_active_gait(&g_full, 5));
+    }
+
+    fn test_zero_momentum_transverse_kick(m: &mut Mechanics, amp_ms: f64) {
+        let n = m.pos.len();
+        let com = m.center();
+        let masses: Vec<f64> = (0..n)
+            .map(|i| {
+                let mi = m.mass.get(i).copied().unwrap_or(1e-6);
+                if mi > 0.0 { mi } else { 1e-6 }
+            })
+            .collect();
+        let mt: f64 = masses.iter().sum();
+        let mut v: Vec<[f64; 3]> = (0..n)
+            .map(|i| {
+                let s = if i % 2 == 0 { 1.0 } else { -1.0 };
+                [0.0, s * amp_ms, 0.25 * s * amp_ms]
+            })
+            .collect();
+        let mut v_cm = [0.0; 3];
+        for i in 0..n {
+            for d in 0..3 {
+                v_cm[d] += masses[i] * v[i][d];
+            }
+        }
+        for d in 0..3 {
+            v_cm[d] /= mt;
+        }
+        for i in 0..n {
+            for d in 0..3 {
+                v[i][d] -= v_cm[d];
+            }
+        }
+        // Remove net angular momentum L = sum m_i (r_i x v_i) via exact 3x3 inertia tensor.
+        let mut l_vec = [0.0; 3];
+        let mut inertia = [[0.0f64; 3]; 3];
+        for i in 0..n {
+            let r = sub3(m.pos[i], com);
+            let mv = [masses[i] * v[i][0], masses[i] * v[i][1], masses[i] * v[i][2]];
+            let c = cross3(r, mv);
+            l_vec[0] += c[0];
+            l_vec[1] += c[1];
+            l_vec[2] += c[2];
+            let r2 = dot3(r, r);
+            for a in 0..3 {
+                for b in 0..3 {
+                    let diag = if a == b { r2 } else { 0.0 };
+                    inertia[a][b] += masses[i] * (diag - r[a] * r[b]);
+                }
+            }
+        }
+        for k in 0..3 {
+            inertia[k][k] += 1e-18;
+        }
+        // Solve I * omega = L via exact 3x3 cofactor inverse.
+        let imat = inertia;
+        let c00 = imat[1][1] * imat[2][2] - imat[1][2] * imat[2][1];
+        let c01 = imat[1][2] * imat[2][0] - imat[1][0] * imat[2][2];
+        let c02 = imat[1][0] * imat[2][1] - imat[1][1] * imat[2][0];
+        let det = imat[0][0] * c00 + imat[0][1] * c01 + imat[0][2] * c02;
+        let inv_i = if det.abs() > 1e-36 {
+            let inv_d = 1.0 / det;
+            [
+                [
+                    c00 * inv_d,
+                    (imat[0][2] * imat[2][1] - imat[0][1] * imat[2][2]) * inv_d,
+                    (imat[0][1] * imat[1][2] - imat[0][2] * imat[1][1]) * inv_d,
+                ],
+                [
+                    c01 * inv_d,
+                    (imat[0][0] * imat[2][2] - imat[0][2] * imat[2][0]) * inv_d,
+                    (imat[0][2] * imat[1][0] - imat[0][0] * imat[1][2]) * inv_d,
+                ],
+                [
+                    c02 * inv_d,
+                    (imat[0][1] * imat[2][0] - imat[0][0] * imat[2][1]) * inv_d,
+                    (imat[0][0] * imat[1][1] - imat[0][1] * imat[1][0]) * inv_d,
+                ],
+            ]
+        } else {
+            [[0.0; 3]; 3]
+        };
+        let omega = mat3_mul_vec(&inv_i, l_vec);
+        for i in 0..n {
+            let r = sub3(m.pos[i], com);
+            let corr = cross3(omega, r);
+            m.velocity[i] = add3(m.velocity[i], sub3(v[i], corr));
+        }
+    }
+
+    fn test_star_hub_graph(k_spokes: usize) -> Graph {
+        let g0 = chain_graph(2);
+        let mut nodes = Vec::with_capacity(k_spokes + 1);
+        let mut root = g0.nodes[0].clone();
+        root.rest = [0.0, 0.0, 0.0];
+        root.parent = None;
+        nodes.push(root);
+        let mut edges = Vec::new();
+        for s in 0..k_spokes {
+            let th = std::f64::consts::TAU * (s as f64) / (k_spokes as f64);
+            let (st, ct) = (libm::sin(th), libm::cos(th));
+            let mut nd = g0.nodes[1].clone();
+            nd.rest = [0.025 * ct, 0.025 * st, 0.0];
+            nd.axis = [ct, st, 0.0];
+            nd.parent = Some(0);
+            nd.level = 1;
+            nodes.push(nd);
+            edges.push([0, (s + 1) as u8]);
+        }
+        for s in 0..k_spokes {
+            let u = (s + 1) as u8;
+            let v = (((s + 1) % k_spokes) + 1) as u8;
+            edges.push([u, v]);
+        }
+        Graph {
+            nodes,
+            edges,
+            webs: Vec::new(),
+            revision: 11,
+        }
+    }
+
+    fn test_bent_fork_graph() -> Graph {
+        let g0 = chain_graph(5);
+        let mut nodes = g0.nodes.clone();
+        // Bent spine 0->1->2 + two lateral angled branches 1->3, 1->4
+        nodes[1].rest = [0.015, 0.004, 0.0];
+        nodes[2].rest = [0.030, -0.002, 0.0];
+        nodes[3].parent = Some(1);
+        nodes[3].rest = [0.022, 0.020, 0.0];
+        nodes[4].parent = Some(1);
+        nodes[4].rest = [0.022, -0.016, 0.0];
+        Graph {
+            nodes,
+            edges: vec![[0, 1], [1, 2], [1, 3], [1, 4]],
+            webs: Vec::new(),
+            revision: 12,
+        }
+    }
+
+    fn test_6node_axial_counterexample_graph() -> Graph {
+        let mut g = chain_graph(6);
+        g.edges.push([0, 4]);
+        g.edges.push([2, 4]);
+        g.revision = 13;
+        g
+    }
+
+    fn spectral_radius_qr_upper_hessenberg(mat: &[Vec<f64>]) -> f64 {
+        let d = mat.len();
+        if d == 0 {
+            return 0.0;
+        }
+        if d == 1 {
+            return mat[0][0].abs();
+        }
+        let mut h: Vec<Vec<f64>> = mat.to_vec();
+        // Householder reduction to upper Hessenberg form.
+        for k in 0..d.saturating_sub(2) {
+            let mut norm2 = 0.0f64;
+            for i in (k + 1)..d {
+                norm2 += h[i][k] * h[i][k];
+            }
+            if norm2 <= 1e-30 {
+                continue;
+            }
+            let norm = libm::sqrt(norm2);
+            let alpha = if h[k + 1][k] >= 0.0 { -norm } else { norm };
+            let mut v = vec![0.0; d - k - 1];
+            v[0] = h[k + 1][k] - alpha;
+            for i in 1..v.len() {
+                v[i] = h[k + 1 + i][k];
+            }
+            let vn2: f64 = v.iter().map(|x| x * x).sum();
+            if vn2 <= 1e-30 {
+                continue;
+            }
+            let beta = 2.0 / vn2;
+            // H <- (I - beta v v^T) H on rows k+1..d, cols k..d
+            for col in k..d {
+                let mut dot = 0.0;
+                for i in 0..v.len() {
+                    dot += v[i] * h[k + 1 + i][col];
+                }
+                let s = beta * dot;
+                for i in 0..v.len() {
+                    h[k + 1 + i][col] -= s * v[i];
+                }
+            }
+            // H <- H (I - beta v v^T) on rows 0..d, cols k+1..d
+            for row in 0..d {
+                let mut dot = 0.0;
+                for i in 0..v.len() {
+                    dot += h[row][k + 1 + i] * v[i];
+                }
+                let s = beta * dot;
+                for i in 0..v.len() {
+                    h[row][k + 1 + i] -= s * v[i];
+                }
+            }
+        }
+        // Explicit complex-arithmetic Givens Hessenberg QR with complex Wilkinson shift
+        // (breaks real 2x2 conjugate & cyclic unit-circle stalls cleanly).
+        #[inline(always)]
+        fn cadd(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+            (a.0 + b.0, a.1 + b.1)
+        }
+        #[inline(always)]
+        fn csub(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+            (a.0 - b.0, a.1 - b.1)
+        }
+        #[inline(always)]
+        fn cmul(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+            (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+        }
+        #[inline(always)]
+        fn cconj(a: (f64, f64)) -> (f64, f64) {
+            (a.0, -a.1)
+        }
+        #[inline(always)]
+        fn cabs2(a: (f64, f64)) -> f64 {
+            a.0 * a.0 + a.1 * a.1
+        }
+        #[inline(always)]
+        fn cabs(a: (f64, f64)) -> f64 {
+            libm::sqrt(cabs2(a))
+        }
+        #[inline(always)]
+        fn cdiv(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+            let denom = cabs2(b);
+            if denom <= 1e-300 {
+                (0.0, 0.0)
+            } else {
+                ((a.0 * b.0 + a.1 * b.1) / denom, (a.1 * b.0 - a.0 * b.1) / denom)
+            }
+        }
+        #[inline(always)]
+        fn csqrt(a: (f64, f64)) -> (f64, f64) {
+            let r = cabs(a);
+            if r <= 1e-300 {
+                return (0.0, 0.0);
+            }
+            if a.0 >= 0.0 {
+                let re = libm::sqrt(0.5 * (r + a.0));
+                (re, a.1 / (2.0 * re))
+            } else {
+                let im = libm::sqrt(0.5 * (r - a.0));
+                let im = if a.1 >= 0.0 { im } else { -im };
+                (a.1 / (2.0 * im), im)
+            }
+        }
+
+        let mut hc: Vec<Vec<(f64, f64)>> = h
+            .into_iter()
+            .map(|row| row.into_iter().map(|x| (x, 0.0)).collect())
+            .collect();
+        let mut rots = vec![((1.0, 0.0), (0.0, 0.0)); d];
+        let mut hi = d;
+        let mut max_eig = 0.0f64;
+        let mut iter = 0usize;
+        while hi > 0 && iter < 150 * d {
+            iter += 1;
+            if hi == 1 {
+                max_eig = max_eig.max(cabs(hc[0][0]));
+                hi = 0;
+                break;
+            }
+            let mut lo = hi - 1;
+            while lo > 0 {
+                let tol = 1e-12 * (cabs(hc[lo - 1][lo - 1]) + cabs(hc[lo][lo])).max(1e-3);
+                if cabs(hc[lo][lo - 1]) <= tol {
+                    hc[lo][lo - 1] = (0.0, 0.0);
+                    break;
+                }
+                lo -= 1;
+            }
+            if lo == hi - 1 {
+                max_eig = max_eig.max(cabs(hc[hi - 1][hi - 1]));
+                hi -= 1;
+                iter = 0;
+                continue;
+            }
+            // Wilkinson shift from trailing 2x2 block, plus non-Hermitian irrational-angle rotation
+            // on periodic stalls so exact degenerate / unit-circle symmetries always break.
+            let mu = if iter % 10 == 0 {
+                let sh = (cabs(hc[hi - 1][hi - 2]) + cabs(hc[hi - 2][hi - 2])).max(0.5);
+                let ang = 0.618_033_988_749_894_9 * ((iter / 10) as f64) * std::f64::consts::TAU;
+                (sh * libm::cos(ang), sh * libm::sin(ang))
+            } else {
+                let a = hc[hi - 2][hi - 2];
+                let b = hc[hi - 2][hi - 1];
+                let c = hc[hi - 1][hi - 2];
+                let d0 = hc[hi - 1][hi - 1];
+                let tr = cadd(a, d0);
+                let det = csub(cmul(a, d0), cmul(b, c));
+                let disc = csub(cmul(tr, tr), (4.0 * det.0, 4.0 * det.1));
+                let sd = csqrt(disc);
+                let l1 = (0.5 * (tr.0 + sd.0), 0.5 * (tr.1 + sd.1));
+                let l2 = (0.5 * (tr.0 - sd.0), 0.5 * (tr.1 - sd.1));
+                if cabs2(csub(l1, d0)) <= cabs2(csub(l2, d0)) { l1 } else { l2 }
+            };
+            for i in lo..hi {
+                hc[i][i] = csub(hc[i][i], mu);
+            }
+            for k in lo..(hi - 1) {
+                let x = hc[k][k];
+                let y = hc[k + 1][k];
+                let r = libm::sqrt(cabs2(x) + cabs2(y));
+                let (cs, sn) = if r <= 1e-30 {
+                    ((1.0, 0.0), (0.0, 0.0))
+                } else {
+                    (cdiv(cconj(x), (r, 0.0)), cdiv(cconj(y), (r, 0.0)))
+                };
+                rots[k] = (cs, sn);
+                // Left unitary rotation G = [[cs, sn], [-sn*, cs*]] applied to rows k, k+1 across cols k..hi.
+                let nsn = (-sn.0, sn.1);
+                let ccs = cconj(cs);
+                for col in k..hi {
+                    let t0 = hc[k][col];
+                    let t1 = hc[k + 1][col];
+                    hc[k][col] = cadd(cmul(cs, t0), cmul(sn, t1));
+                    hc[k + 1][col] = cadd(cmul(nsn, t0), cmul(ccs, t1));
+                }
+                hc[k + 1][k] = (0.0, 0.0);
+            }
+            for k in lo..(hi - 1) {
+                let (cs, sn) = rots[k];
+                let ccs = cconj(cs);
+                let csn = cconj(sn);
+                let nsn = (-sn.0, -sn.1);
+                let row_end = (k + 3).min(hi);
+                // Right multiply by G* = [[cs*, -sn], [sn*, cs]] on cols k, k+1.
+                for row in lo..row_end {
+                    let t0 = hc[row][k];
+                    let t1 = hc[row][k + 1];
+                    hc[row][k] = cadd(cmul(t0, ccs), cmul(t1, csn));
+                    hc[row][k + 1] = cadd(cmul(t0, nsn), cmul(t1, cs));
+                }
+            }
+            for i in lo..hi {
+                hc[i][i] = cadd(hc[i][i], mu);
+            }
+        }
+        assert!(
+            hi == 0,
+            "QR eigensolver did not fully deflate block of size {hi} (d={d}, iter={iter})"
+        );
+        max_eig
+    }
+
+    #[test]
+    fn passive_xpbd_velocity_kick_256_ticks_non_expanding() {
+        let ang_g = crate::development::develop(
+            &crate::development::anguilliform_swimmer_fixture(),
+            0.8,
+            0.0,
+        );
+        assert_eq!(ang_g.nodes.len(), 8);
+        let fixtures: Vec<(&str, Graph, Option<Vec<f64>>, bool)> = vec![
+            ("chain5", chain_graph(5), None, true),
+            ("chain8", chain_graph(8), None, true),
+            ("ang8", ang_g, None, true),
+            ("bent_fork", test_bent_fork_graph(), None, false),
+            ("deg12_star", test_star_hub_graph(12), None, false),
+            (
+                "astra6",
+                test_6node_axial_counterexample_graph(),
+                Some(vec![5e-3, 5e-5, 5e-3, 5e-5, 5e-4, 5e-3]),
+                true,
+            ),
+        ];
+        let envs = [
+            ("vac", fluid_env(0.0, 0.0, [0.0; 3]), false),
+            ("water", fluid_env(1025.0, 1e-3, [0.0; 3]), false),
+            (
+                "bed",
+                StepEnv {
+                    water: MediumProps::water(),
+                    air: MediumProps::vacuum(),
+                    sea_level_m: 0.0,
+                    ground_z_m: -3.0,
+                    ground_mu: 0.78,
+                    gravity_ms2: 9.81,
+                    current: [0.0; 3],
+                    wind: [0.0; 3],
+                },
+                true,
+            ),
+        ];
+
+        for (fname, g, masses_opt, is_straight) in &fixtures {
+            let n = g.nodes.len();
+            for (ename, env, on_bed) in &envs {
+                if *fname == "astra6" && *on_bed {
+                    continue;
+                }
+                let mut m_base = Mechanics::from_graph(g, [0.0, 0.0, if *on_bed { -2.92 } else { 0.0 }]);
+                if let Some(ms) = masses_opt {
+                    m_base.mass = ms.clone();
+                    m_base.cache = None;
+                }
+                for _ in 0..16 {
+                    let _ = m_base.step_3d_driven_cpg(g, &[0.0; 8], 0.0, 0.0, env);
+                }
+                let mut m_twin = m_base.clone();
+                let mut m_kick = m_base;
+                test_zero_momentum_transverse_kick(&mut m_kick, 1e-4);
+                let com0 = m_kick.center();
+                let mut sum_p = [0.0f64; 3];
+                let mut sum_l = [0.0f64; 3];
+                let mut init_ke = 0.0f64;
+                for i in 0..n {
+                    let mi = m_kick.node_mass_kg(i);
+                    let dv = sub3(m_kick.velocity[i], m_twin.velocity[i]);
+                    let r = sub3(m_kick.pos[i], com0);
+                    let mv = [mi * dv[0], mi * dv[1], mi * dv[2]];
+                    let c = cross3(r, mv);
+                    for d in 0..3 {
+                        sum_p[d] += mv[d];
+                        sum_l[d] += c[d];
+                    }
+                    init_ke += 0.5 * mi * dot3(dv, dv);
+                }
+                assert!(
+                    libm::sqrt(dot3(sum_p, sum_p)) < 1e-12
+                        && libm::sqrt(dot3(sum_l, sum_l)) < 1e-12,
+                    "{fname}/{ename}: kick leaked momentum p={sum_p:?} l={sum_l:?}"
+                );
+                assert!(init_ke > 0.0);
+
+                let mut peak_ke = 0.0f64;
+                let mut max_dv_t1 = 0.0f64;
+                let mut max_dv_end = 0.0f64;
+                let mut final_ke = 0.0f64;
+                let mut late_peak_ke = 0.0f64;
+                let mut peak_hinge_res = 0.0f64;
+                let mut late_peak_hinge_res = 0.0f64;
+                let mut final_hinge_res = 0.0f64;
+                for tick in 1..=256 {
+                    let _ = m_kick.step_3d_driven_cpg(g, &[0.0; 8], 0.0, 0.0, env);
+                    let _ = m_twin.step_3d_driven_cpg(g, &[0.0; 8], 0.0, 0.0, env);
+                    let mut ke = 0.0f64;
+                    let mut mdv = 0.0f64;
+                    for i in 0..n {
+                        let dv = sub3(m_kick.velocity[i], m_twin.velocity[i]);
+                        let dv2 = dot3(dv, dv);
+                        ke += 0.5 * m_kick.node_mass_kg(i) * dv2;
+                        mdv = mdv.max(libm::sqrt(dv2));
+                    }
+                    let h_res = m_kick.max_matched_hinge_angle_diff(&m_twin);
+                    peak_ke = peak_ke.max(ke);
+                    peak_hinge_res = peak_hinge_res.max(h_res);
+                    if tick >= 128 {
+                        late_peak_ke = late_peak_ke.max(ke);
+                        late_peak_hinge_res = late_peak_hinge_res.max(h_res);
+                    }
+                    if tick == 1 {
+                        max_dv_t1 = mdv;
+                    }
+                    if tick == 256 {
+                        max_dv_end = mdv;
+                        final_ke = ke;
+                        final_hinge_res = h_res;
+                    }
+                    assert!(
+                        m_kick.max_hinge_target_delta() < 1e-12,
+                        "{fname}/{ename}: non-zero rest target residual"
+                    );
+                }
+                assert_eq!(m_kick.substep_clamp_count, 0, "{fname}/{ename} clamped");
+                assert_eq!(m_kick.substep_nonfinite_recoveries, 0, "{fname}/{ename} recovered");
+                assert!(
+                    peak_hinge_res < 5e-3,
+                    "{fname}/{ename}: excessive hinge angle excursion {peak_hinge_res:.4e}"
+                );
+                if *ename == "vac" {
+                    let limit = if *is_straight { 1.01 } else { 1.05 } * init_ke + 1e-18;
+                    assert!(
+                        peak_ke <= limit && final_ke <= limit,
+                        "{fname}/vac expanded: init={init_ke:.4e} peak={peak_ke:.4e} final={final_ke:.4e}"
+                    );
+                    assert!(
+                        late_peak_ke <= peak_ke + 1e-18
+                            && late_peak_hinge_res <= peak_hinge_res + 1e-12,
+                        "{fname}/vac late blowup"
+                    );
+                } else {
+                    assert!(
+                        final_ke < init_ke && max_dv_end < max_dv_t1,
+                        "{fname}/{ename} failed viscous decay: init={init_ke:.4e} final={final_ke:.4e} dv1={max_dv_t1:.4e} dv256={max_dv_end:.4e}"
+                    );
+                    assert!(
+                        final_hinge_res <= 0.25 * peak_hinge_res + 1e-10,
+                        "{fname}/{ename} hinge residual failed to decay: peak={peak_hinge_res:.4e} final={final_hinge_res:.4e}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn passive_xpbd_full_tick_spectral_radius_regression() {
+        let vac_env = fluid_env(0.0, 0.0, [0.0; 3]);
+        let h_sub = DT / (N_SUB as f64);
+
+        let compute_shape_jac = |g: &Graph, masses_opt: Option<&[f64]>, eps: f64, planar_only: bool| -> Vec<Vec<f64>> {
+            let n = g.nodes.len();
+            let coord_dims = if planar_only { 2 } else { 3 };
+            let n_q = coord_dims * n;
+            let state_dim = 2 * n_q;
+            let mut m0 = Mechanics::from_graph(g, [0.0; 3]);
+            if let Some(ms) = masses_opt {
+                m0.mass = ms.to_vec();
+            }
+            m0.ensure_cache(g, n);
+            let mut base_pos = m0.pos.clone();
+            // Settle 1 passive tick cleanly so initial geometry is at exact solver fixed point.
+            let _ = m0.step_3d_driven_cpg(g, &[0.0; 8], 0.0, 0.0, &vac_env);
+            base_pos.clone_from_slice(&m0.pos);
+            let com = m0.center();
+            let zero_vel = vec![[0.0; 3]; n];
+
+            let mut full_m = vec![vec![0.0; state_dim]; state_dim];
+            for col in 0..state_dim {
+                let mut row_accum = vec![0.0; state_dim];
+                for &sign in &[1.0f64, -1.0f64] {
+                    let mut mp = m0.clone();
+                    mp.pos = base_pos.clone();
+                    mp.velocity = zero_vel.clone();
+                    if col < n_q {
+                        let node = col / coord_dims;
+                        let comp = col % coord_dims;
+                        mp.pos[node][comp] += sign * eps;
+                    } else {
+                        let v_idx = col - n_q;
+                        let node = v_idx / coord_dims;
+                        let comp = v_idx % coord_dims;
+                        mp.velocity[node][comp] += sign * (eps / h_sub);
+                    }
+                    let _ = mp.step_3d_driven_cpg(g, &[0.0; 8], 0.0, 0.0, &vac_env);
+                    for i in 0..n {
+                        for d in 0..coord_dims {
+                            row_accum[i * coord_dims + d] += sign * (mp.pos[i][d] - base_pos[i][d]);
+                            row_accum[n_q + i * coord_dims + d] += sign * (mp.velocity[i][d] * h_sub);
+                        }
+                    }
+                }
+                for r in 0..state_dim {
+                    full_m[r][col] = row_accum[r] / (2.0 * eps);
+                }
+            }
+
+            // Orthonormal basis for rigid modes (translations + infinitesimal rotations) in q, lifted to [q; hv].
+            let mut rigid_q: Vec<Vec<f64>> = Vec::new();
+            for d in 0..coord_dims {
+                let mut u = vec![0.0; n_q];
+                for i in 0..n {
+                    u[i * coord_dims + d] = 1.0;
+                }
+                rigid_q.push(u);
+            }
+            if planar_only {
+                let mut rot = vec![0.0; n_q];
+                for i in 0..n {
+                    let r = sub3(base_pos[i], com);
+                    rot[i * 2] = -r[1];
+                    rot[i * 2 + 1] = r[0];
+                }
+                rigid_q.push(rot);
+            } else {
+                for axis in 0..3 {
+                    let mut rot = vec![0.0; n_q];
+                    for i in 0..n {
+                        let r = sub3(base_pos[i], com);
+                        let e = match axis {
+                            0 => [0.0, -r[2], r[1]],
+                            1 => [r[2], 0.0, -r[0]],
+                            _ => [-r[1], r[0], 0.0],
+                        };
+                        rot[i * 3] = e[0];
+                        rot[i * 3 + 1] = e[1];
+                        rot[i * 3 + 2] = e[2];
+                    }
+                    rigid_q.push(rot);
+                }
+            }
+
+            let gram_schmidt_keep = |vecs: Vec<Vec<f64>>, dim: usize| -> Vec<Vec<f64>> {
+                let mut basis: Vec<Vec<f64>> = Vec::new();
+                for mut v in vecs {
+                    for b in &basis {
+                        let dot: f64 = (0..dim).map(|i| v[i] * b[i]).sum();
+                        for i in 0..dim {
+                            v[i] -= dot * b[i];
+                        }
+                    }
+                    let norm2: f64 = (0..dim).map(|i| v[i] * v[i]).sum();
+                    if norm2 > 1e-18 {
+                        let inv = 1.0 / libm::sqrt(norm2);
+                        for x in &mut v {
+                            *x *= inv;
+                        }
+                        basis.push(v);
+                    }
+                }
+                basis
+            };
+            let rigid_q_basis = gram_schmidt_keep(rigid_q, n_q);
+            let mut full_rigid: Vec<Vec<f64>> = Vec::new();
+            for rq in &rigid_q_basis {
+                let mut v1 = vec![0.0; state_dim];
+                v1[..n_q].copy_from_slice(rq);
+                let mut v2 = vec![0.0; state_dim];
+                v2[n_q..].copy_from_slice(rq);
+                full_rigid.push(v1);
+                full_rigid.push(v2);
+            }
+            let rigid_all = gram_schmidt_keep(full_rigid, state_dim);
+            let mut shape_basis: Vec<Vec<f64>> = Vec::new();
+            for e in 0..state_dim {
+                let mut cand = vec![0.0; state_dim];
+                cand[e] = 1.0;
+                for b in rigid_all.iter().chain(shape_basis.iter()) {
+                    let dot: f64 = (0..state_dim).map(|i| cand[i] * b[i]).sum();
+                    for i in 0..state_dim {
+                        cand[i] -= dot * b[i];
+                    }
+                }
+                let norm2: f64 = (0..state_dim).map(|i| cand[i] * cand[i]).sum();
+                if norm2 > 1e-14 {
+                    let inv = 1.0 / libm::sqrt(norm2);
+                    for x in &mut cand {
+                        *x *= inv;
+                    }
+                    shape_basis.push(cand);
+                }
+            }
+            let ds = shape_basis.len();
+            let mut m_shape = vec![vec![0.0; ds]; ds];
+            for col in 0..ds {
+                let mut mv = vec![0.0; state_dim];
+                for r in 0..state_dim {
+                    mv[r] = (0..state_dim).map(|k| full_m[r][k] * shape_basis[col][k]).sum();
+                }
+                for row in 0..ds {
+                    m_shape[row][col] = (0..state_dim).map(|r| shape_basis[row][r] * mv[r]).sum();
+                }
+            }
+            m_shape
+        };
+
+        let cases: Vec<(&str, Graph, Option<Vec<f64>>, bool)> = vec![
+            ("chain3", chain_graph(3), None, false),
+            ("chain4", chain_graph(4), None, false),
+            ("chain5", chain_graph(5), None, false),
+            ("chain8", chain_graph(8), None, false),
+            ("chain12", chain_graph(12), None, false),
+            ("chain24_planar", chain_graph(24), None, true),
+            ("bent_fork", test_bent_fork_graph(), None, false),
+            ("root_ring6", test_star_hub_graph(6), None, false),
+            (
+                "astra_6node_axial_counterexample",
+                test_6node_axial_counterexample_graph(),
+                Some(vec![5e-3, 5e-5, 5e-3, 5e-5, 5e-4, 5e-3]),
+                false,
+            ),
+        ];
+
+        for (label, g, masses_opt, planar) in &cases {
+            let ms6 = compute_shape_jac(g, masses_opt.as_deref(), 1e-6, *planar);
+            let ms7 = compute_shape_jac(g, masses_opt.as_deref(), 1e-7, *planar);
+            let ds = ms6.len();
+            let mut diff2 = 0.0f64;
+            let mut norm2 = 0.0f64;
+            for r in 0..ds {
+                for c in 0..ds {
+                    let d = ms6[r][c] - ms7[r][c];
+                    diff2 += d * d;
+                    norm2 += ms6[r][c] * ms6[r][c];
+                }
+            }
+            let rel_err = libm::sqrt(diff2) / libm::sqrt(norm2).max(1e-12);
+            assert!(rel_err < 1e-4, "{label}: eps step mismatch {rel_err}");
+            let rho = spectral_radius_qr_upper_hessenberg(&ms7);
+            eprintln!("SPECTRAL_RADIUS {label} d_shape={ds} eps_diff={rel_err:.3e} rho={rho:.8}");
+            assert!(
+                rho <= 1.0 + 1e-5,
+                "{label}: unstable spectral radius rho={rho:.8} > 1 + 1e-5"
+            );
+        }
+
+        // Unsigned 3D hinges + both sides of collinearity switch (w2 <= 1e-8 * u2v2) under +/- one-sided kicks.
+        let mut g_unsigned = chain_graph(5);
+        for i in 1..5 {
+            g_unsigned.nodes[i].rest = [
+                0.015 * libm::cos(0.45 * i as f64),
+                0.015 * libm::sin(0.80 * i as f64),
+                0.015 * 0.40 * (i as f64),
+            ];
+        }
+        g_unsigned.revision = 21;
+        let g_collinear_off = {
+            let mut g = chain_graph(5);
+            g.nodes[2].rest[1] = 1.6e-5; // w2 / (u2*v2) slightly > 1e-8 -> regular signed branch
+            g.revision = 22;
+            g
+        };
+        for (tag, g) in [
+            ("unsigned_3d", &g_unsigned),
+            ("collinear_exact", &chain_graph(5)),
+            ("collinear_edge_gt_1e8", &g_collinear_off),
+        ] {
+            for &kick in &[1e-4f64, -1e-4f64] {
+                let n = g.nodes.len();
+                let mut m_k = Mechanics::from_graph(g, [0.0; 3]);
+                let mut m_t = Mechanics::from_graph(g, [0.0; 3]);
+                m_k.ensure_cache(g, n);
+                m_t.ensure_cache(g, n);
+                test_zero_momentum_transverse_kick(&mut m_k, kick);
+                let mut init_ke = 0.0f64;
+                for i in 0..n {
+                    let dv = sub3(m_k.velocity[i], m_t.velocity[i]);
+                    init_ke += 0.5 * m_k.node_mass_kg(i) * dot3(dv, dv);
+                }
+                let mut peak_ke = 0.0f64;
+                for _ in 0..64 {
+                    let _ = m_k.step_3d_driven_cpg(g, &[0.0; 8], 0.0, 0.0, &vac_env);
+                    let _ = m_t.step_3d_driven_cpg(g, &[0.0; 8], 0.0, 0.0, &vac_env);
+                    let mut ke = 0.0f64;
+                    for i in 0..n {
+                        let dv = sub3(m_k.velocity[i], m_t.velocity[i]);
+                        ke += 0.5 * m_k.node_mass_kg(i) * dot3(dv, dv);
+                    }
+                    peak_ke = peak_ke.max(ke);
+                }
+                assert!(
+                    peak_ke <= 1.05 * init_ke + 1e-18,
+                    "{tag} kick={kick} expanded: init={init_ke:.4e} peak={peak_ke:.4e}"
+                );
+                assert_eq!(m_k.substep_clamp_count, 0);
+                assert_eq!(m_k.substep_nonfinite_recoveries, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn palindromic_sgs_scalar_general_simd_and_cold_parity() {
+        // 1. High-degree hub + multi-strut graphs activate Jacobi edge/hinge/strut weights and remain non-expanding.
+        for k_touch in [9usize, 10, 11] {
+            let mut g = test_star_hub_graph(k_touch);
+            let n_nodes = g.nodes.len();
+            for t in 2..n_nodes {
+                if !g.edges.iter().any(|&[a, b]| (a == 1 && b == t as u8) || (b == 1 && a == t as u8)) {
+                    g.edges.push([1, t as u8]);
+                }
+            }
+            if k_touch >= 10 {
+                let mut extra = g.nodes[1].clone();
+                extra.rest = [0.04, 0.0, 0.0];
+                extra.parent = Some(0);
+                let ei = g.nodes.len() as u8;
+                g.nodes.push(extra);
+                g.edges.push([0, ei]);
+                g.edges.push([1, ei]);
+            }
+            g.revision += k_touch as u32;
+            let vac_env = fluid_env(0.0, 0.0, [0.0; 3]);
+            let mut m = Mechanics::from_graph(&g, [0.0; 3]);
+            let mut twin = m.clone();
+            m.ensure_cache(&g, g.nodes.len());
+            twin.ensure_cache(&g, g.nodes.len());
+            let cm = m.cache.as_deref().unwrap();
+            assert!(
+                cm.has_hub_edges && cm.has_jacobi_hinges && cm.has_jacobi_struts,
+                "expected Jacobi flags on deg-{k_touch} star+struts: hub={} h={} s={}",
+                cm.has_hub_edges,
+                cm.has_jacobi_hinges,
+                cm.has_jacobi_struts
+            );
+            test_zero_momentum_transverse_kick(&mut m, 1e-4);
+            let ke0 = m.kinetic_energy_j();
+            let mut peak_ke = 0.0f64;
+            for _ in 0..64 {
+                let _ = m.step_3d_driven_cpg(&g, &[0.0; 8], 0.0, 0.0, &vac_env);
+                let _ = twin.step_3d_driven_cpg(&g, &[0.0; 8], 0.0, 0.0, &vac_env);
+                let mut ke = 0.0f64;
+                for i in 0..g.nodes.len() {
+                    let dv = sub3(m.velocity[i], twin.velocity[i]);
+                    ke += 0.5 * m.node_mass_kg(i) * dot3(dv, dv);
+                }
+                peak_ke = peak_ke.max(ke);
+            }
+            assert!(
+                peak_ke <= 1.05 * ke0 + 1e-18,
+                "deg-{k_touch} star+struts expanded in vac: {ke0:.4e} -> {peak_ke:.4e}"
+            );
+        }
+
+        // 2. Bit-exact scalar vs direct SIMD F64x2 prevalidated parity (BOTH lanes) using true
+        // gravity_ms2 = 9.81 submerged environment (never falling back to scalar!) + mixed-lane cold hinge fallback.
+        let env_sub = StepEnv {
+            water: MediumProps::water(),
+            air: MediumProps::vacuum(),
+            sea_level_m: 0.0,
+            ground_z_m: -20.0,
+            ground_mu: 0.0,
+            gravity_ms2: 9.81,
+            current: [0.01, -0.005, 0.0],
+            wind: [0.0; 3],
+        };
+        let g6_strut = test_6node_axial_counterexample_graph();
+        let g_star4_ring = {
+            let mut g = test_star_hub_graph(4);
+            g.edges.truncate(4);
+            g.revision = 40;
+            g
+        };
+        let g_star4_ring_struts = {
+            let mut g = test_star_hub_graph(4);
+            g.edges.truncate(4);
+            g.edges.push([1, 2]);
+            g.edges.push([1, 3]);
+            g.edges.push([1, 4]);
+            g.revision = 41;
+            g
+        };
+        let g_shared_hip_branch = {
+            let g0 = chain_graph(7);
+            let mut nodes = g0.nodes;
+            nodes[0].rest = [0.0, 0.0, 0.0];
+            nodes[1].parent = Some(0);
+            nodes[1].rest = [0.015, 0.0, 0.0];
+            nodes[2].parent = Some(1);
+            nodes[2].rest = [0.030, 0.0, 0.0];
+            nodes[3].parent = Some(2);
+            nodes[3].rest = [0.045, 0.0, 0.0];
+            nodes[4].parent = Some(3);
+            nodes[4].rest = [0.058, 0.012, 0.0];
+            nodes[5].parent = Some(3);
+            nodes[5].rest = [0.058, -0.012, 0.0];
+            nodes[6].parent = Some(4);
+            nodes[6].rest = [0.072, 0.014, 0.0];
+            Graph {
+                nodes,
+                edges: vec![[0, 1], [1, 2], [2, 3], [3, 4], [3, 5], [4, 6]],
+                webs: Vec::new(),
+                revision: 42,
+            }
+        };
+        let g_mixed_cold = {
+            let mut g = chain_graph(5);
+            g.nodes[4].rest[2] = 0.002; // has_3d_rest = true -> exercises non-planar 3D hinge branch & collinear cold fallback
+            g.revision = 31;
+            g
+        };
+        let g_mixed_oop_cap = {
+            let mut g = chain_graph(5);
+            g.nodes[4].rest[2] = 0.005;
+            g.revision = 43;
+            g
+        };
+        let cpg = [0.45, -0.35, 0.5, -0.25, 0.15, -0.45, 0.35, -0.15];
+        for (label, g, mode) in [
+            ("chain5", chain_graph(5), 0u8),
+            ("chain8", chain_graph(8), 0),
+            ("strut6", g6_strut, 0),
+            ("bent_fork", test_bent_fork_graph(), 0),
+            ("star4_ring", g_star4_ring, 0),
+            ("star4_ring_struts", g_star4_ring_struts, 0),
+            ("shared_hip_branch", g_shared_hip_branch, 0),
+            ("mixed_cold_3d_hinge", g_mixed_cold, 1),
+            ("mixed_oop_and_cap_3d", g_mixed_oop_cap, 2),
+        ] {
+            let n = g.nodes.len();
+            let (base0, base1) = if mode == 2 {
+                ([123.45, -67.89, -2.5], [123.55, -67.99, -2.5])
+            } else {
+                ([0.0, 0.0, -5.0], [0.1, -0.1, -5.0])
+            };
+            let mut s0 = Mechanics::from_graph(&g, base0);
+            let mut s1 = Mechanics::from_graph(&g, base1);
+            if mode == 1 {
+                // Lane 0: clearly non-collinear hinge at 0-1-2; Lane 1: exact collinear 0-1-2-3 while sharing Graph!
+                s0.pos[2][1] += 0.003;
+                for i in 0..n {
+                    s1.pos[i] = [0.015 * (i as f64), 0.0, -5.0];
+                }
+            } else if mode == 2 {
+                // Large offset + Lane 0 hits out-of-plane & |err|>0.20 capped hinge while Lane 1 stays near rest.
+                s0.pos[0][2] += 0.002;
+                s0.pos[3][1] += 0.012;
+                test_zero_momentum_transverse_kick(&mut s1, -1e-4);
+            } else {
+                test_zero_momentum_transverse_kick(&mut s0, 1e-4);
+                test_zero_momentum_transverse_kick(&mut s1, -1e-4);
+            }
+            s0.ensure_cache(&g, n);
+            s1.ensure_cache(&g, n);
+            if label == "star4_ring" {
+                let c = s0.cache.as_deref().unwrap();
+                assert!(c.has_hub_edges && c.has_jacobi_hinges && !c.has_jacobi_struts);
+            } else if label == "star4_ring_struts" {
+                let c = s0.cache.as_deref().unwrap();
+                assert!(c.has_hub_edges && c.has_jacobi_hinges && c.has_jacobi_struts);
+            } else if label == "shared_hip_branch" {
+                let c = s0.cache.as_deref().unwrap();
+                assert!(c.has_hub_edges && c.has_jacobi_hinges);
+            }
+            let pk0 = s0
+                .pelagic_pair_keys(&g, n, env_sub.ground_z_m, env_sub.sea_level_m)
+                .expect("expected valid pelagic_pair_keys on lane 0");
+            let pk1 = s1
+                .pelagic_pair_keys(&g, n, env_sub.ground_z_m, env_sub.sea_level_m)
+                .expect("expected valid pelagic_pair_keys on lane 1");
+            assert_eq!(pk0, pk1, "{label}: pair keys diverged");
+            if mode >= 1 {
+                assert!(s0.cache.as_deref().unwrap().has_3d_rest);
+            }
+
+            let mut p0_pre = s0.clone();
+            let mut p1_pre = s1.clone();
+            let mut p0_pub = s0.clone();
+            let mut p1_pub = s1.clone();
+            for tick in 0..8 {
+                let rs0 = s0.step_3d_driven_cpg_bounds(&g, &cpg, 0.8, 0.12, &env_sub);
+                let rs1 = s1.step_3d_driven_cpg_bounds(&g, &cpg, 0.7, -0.10, &env_sub);
+                let (rp0, rp1) = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+                    &mut p0_pre, &mut p1_pre, &g, &g, &cpg, 0.8, 0.12, &env_sub, &cpg, 0.7, -0.10, &env_sub,
+                );
+                let (rq0, rq1) = Mechanics::step_3d_pelagic_pair_cpg_bounds(
+                    &mut p0_pub, &mut p1_pub, &g, &g, &cpg, 0.8, 0.12, &env_sub, &cpg, 0.7, -0.10, &env_sub,
+                );
+                assert_eq!(rs0.1.map(f64::to_bits), rp0.1.map(f64::to_bits), "{label} t={tick} lane0 pre yaw");
+                assert_eq!(rs1.1.map(f64::to_bits), rp1.1.map(f64::to_bits), "{label} t={tick} lane1 pre yaw");
+                assert_eq!(rs0.1.map(f64::to_bits), rq0.1.map(f64::to_bits), "{label} t={tick} lane0 pub yaw");
+                assert_eq!(rs1.1.map(f64::to_bits), rq1.1.map(f64::to_bits), "{label} t={tick} lane1 pub yaw");
+                for i in 0..n {
+                    for d in 0..3 {
+                        assert_eq!(p0_pre.pos[i][d].to_bits(), s0.pos[i][d].to_bits(), "{label} lane0 pre pos");
+                        assert_eq!(p1_pre.pos[i][d].to_bits(), s1.pos[i][d].to_bits(), "{label} lane1 pre pos");
+                        assert_eq!(p0_pre.velocity[i][d].to_bits(), s0.velocity[i][d].to_bits(), "{label} lane0 pre vel");
+                        assert_eq!(p1_pre.velocity[i][d].to_bits(), s1.velocity[i][d].to_bits(), "{label} lane1 pre vel");
+                        assert_eq!(p0_pub.pos[i][d].to_bits(), s0.pos[i][d].to_bits(), "{label} lane0 pub pos");
+                        assert_eq!(p1_pub.pos[i][d].to_bits(), s1.pos[i][d].to_bits(), "{label} lane1 pub pos");
+                    }
+                }
+            }
+
+            // Exercise dispatch_general directly via surface-straddling z = 0.0.
+            let mut gen_env = fluid_env(1025.0, 1e-3, [0.0; 3]);
+            gen_env.sea_level_m = 0.0;
+            gen_env.ground_z_m = -5.0;
+            let mut m_g = Mechanics::from_graph(&g, [0.0, 0.0, 0.0]);
+            let mut m_t = Mechanics::from_graph(&g, [0.0, 0.0, 0.0]);
+            m_g.ensure_cache(&g, n);
+            m_t.ensure_cache(&g, n);
+            test_zero_momentum_transverse_kick(&mut m_g, 1e-4);
+            let mut ke0 = 0.0;
+            for i in 0..n {
+                let dv = sub3(m_g.velocity[i], m_t.velocity[i]);
+                ke0 += 0.5 * m_g.node_mass_kg(i) * dot3(dv, dv);
+            }
+            for _ in 0..64 {
+                let _ = m_g.step_3d_driven_cpg(&g, &[0.0; 8], 0.0, 0.0, &gen_env);
+                let _ = m_t.step_3d_driven_cpg(&g, &[0.0; 8], 0.0, 0.0, &gen_env);
+            }
+            let mut ke1 = 0.0;
+            for i in 0..n {
+                let dv = sub3(m_g.velocity[i], m_t.velocity[i]);
+                ke1 += 0.5 * m_g.node_mass_kg(i) * dot3(dv, dv);
+            }
+            assert!(ke1 < ke0, "{label} dispatch_general failed decay: {ke0:.4e} -> {ke1:.4e}");
+        }
+    }
+
+    #[test]
+    fn driven_cpg_response_baseline_2p5hz_3p2hz_and_1p25hz() {
+        let ang_g = crate::development::develop(
+            &crate::development::anguilliform_swimmer_fixture(),
+            0.8,
+            0.0,
+        );
+        let env = fluid_env(1025.0, 1e-3, [0.0; 3]);
+        let wrap_pi = |mut a: f64| -> f64 {
+            while a > std::f64::consts::PI {
+                a -= std::f64::consts::TAU;
+            }
+            while a < -std::f64::consts::PI {
+                a += std::f64::consts::TAU;
+            }
+            a
+        };
+
+        eprintln!("XPBD_DRIVEN_BASELINE_BEGIN");
+        for (fname, g) in [("chain5", chain_graph(5)), ("ang8", ang_g)] {
+            let n = g.nodes.len();
+            for &freq_hz in &[1.25f64, 2.50, 3.20] {
+                let omega = std::f64::consts::TAU * freq_hz;
+                let measure_cmd = |wave_dir: f64, turn_bias: f64, phase0: f64| -> (Vec<f64>, f64, f64, f64) {
+                    let mut m = Mechanics::from_graph(&g, [0.0; 3]);
+                    m.ensure_cache(&g, n);
+                    let rf = m.cached_rest_forward_angle(&g);
+                    let (cf, sf) = (libm::cos(rf), libm::sin(rf));
+                    let n_h = m.cache.as_deref().map_or(0, |c| c.n_hinges);
+                    let mut phase = phase0;
+                    let mut max_phi = vec![0.0f64; n_h];
+                    let mut cos_lag = 0.0f64;
+                    let mut sin_lag = 0.0f64;
+                    let mut prev_yaw = 0.0f64;
+                    let mut primed = false;
+                    let mut yaw_tot = 0.0f64;
+                    let mut fwd_dist = 0.0f64;
+                    for tick in 0..64 {
+                        phase = (phase + omega * DT).rem_euclid(std::f64::consts::TAU);
+                        let cpg_out: [f64; 8] =
+                            std::array::from_fn(|k| 0.85 * libm::sin(phase - wave_dir * (k as f64)));
+                        let (delta, yaw_opt, _) =
+                            m.step_3d_driven_cpg(&g, &cpg_out, 0.85, turn_bias, &env);
+                        if tick >= 16 {
+                            fwd_dist += delta[0] * cf + delta[1] * sf;
+                            let h_count = m.cache.as_deref().map_or(0, |c| c.n_hinges);
+                            for h_i in 0..h_count {
+                                let hh = m.cache.as_deref().unwrap().hot_hinges_slice()[h_i];
+                                let (a, b, c) = (usize::from(hh.a), usize::from(hh.b), usize::from(hh.c));
+                                let u = sub3(m.pos[a], m.pos[b]);
+                                let v = sub3(m.pos[c], m.pos[b]);
+                                let phi = libm::atan2(u[1] * v[0] - u[0] * v[1], -(u[0] * v[0] + u[1] * v[1]));
+                                max_phi[h_i] = max_phi[h_i].max(phi.abs());
+                                if h_i == 0 {
+                                    let th = phase - wave_dir * (usize::from(hh.b_cpg_slot) as f64);
+                                    cos_lag += phi * libm::sin(th);
+                                    sin_lag += phi * libm::cos(th);
+                                }
+                            }
+                        }
+                        if let Some(y) = yaw_opt {
+                            if primed && tick >= 8 {
+                                yaw_tot += wrap_pi(y - prev_yaw);
+                            }
+                            prev_yaw = y;
+                            primed = true;
+                        }
+                    }
+                    let target_amp = BEND_GAIN * 0.85 * 0.85;
+                    let ratios: Vec<f64> = max_phi.into_iter().map(|p| p / target_amp.max(1e-9)).collect();
+                    let fwd_speed = fwd_dist / (48.0 * DT);
+                    let phase_lag_rad = libm::atan2(sin_lag, cos_lag);
+                    (ratios, phase_lag_rad, fwd_speed, yaw_tot)
+                };
+                let (ratios_f, lag_0, spd_fwd, y0_a) = measure_cmd(1.0, 0.0, 0.0);
+                let (_, _, _, y0_b) = measure_cmd(1.0, 0.0, std::f64::consts::PI);
+                let (_, _, spd_rev, _) = measure_cmd(-1.0, 0.0, 0.0);
+                let (_, _, _, yp_a) = measure_cmd(1.0, 0.25, 0.0);
+                let (_, _, _, yp_b) = measure_cmd(1.0, 0.25, std::f64::consts::PI);
+                let (_, _, _, yn_a) = measure_cmd(1.0, -0.25, 0.0);
+                let (_, _, _, yn_b) = measure_cmd(1.0, -0.25, std::f64::consts::PI);
+                let dy_z = 0.5 * (y0_a + y0_b);
+                let dy_p = 0.5 * (yp_a + yp_b) - dy_z;
+                let dy_n = 0.5 * (yn_a + yn_b) - dy_z;
+                let r_min = ratios_f.iter().copied().fold(f64::INFINITY, f64::min);
+                let r_max = ratios_f.iter().copied().fold(0.0f64, f64::max);
+                eprintln!(
+                    "body={fname} freq={freq_hz:.2}Hz hinge_min={r_min:.4} hinge_max={r_max:.4} ratios={ratios_f:.4?} phase_lag_rad={lag_0:.4} fwd_speed={spd_fwd:.5} rev_speed={spd_rev:.5} yaw+={dy_p:.5} yaw-={dy_n:.5}"
+                );
+                assert!(
+                    r_min > 0.35 && r_max < 1.35 && spd_fwd > 0.005 && spd_rev < -0.005,
+                    "{fname}@{freq_hz} bad drive/reverse: min={r_min} max={r_max} fwd={spd_fwd} rev={spd_rev}"
+                );
+                assert!(
+                    dy_p < -0.02 && dy_n > 0.02,
+                    "{fname}@{freq_hz} broken mirrored steer: +={dy_p} -={dy_n}"
+                );
+            }
+        }
+        eprintln!("XPBD_DRIVEN_BASELINE_END");
+    }
+
+    #[test]
+    fn pelagic_quad_f64x4_matches_scalar_bit_exact() {
+        #[cfg(target_arch = "x86_64")]
+        eprintln!("avx2_available={}", crate::simd4::avx2_available());
+
+        let assert_quad_bit_exact = |label: &str,
+                                     gs: [&Graph; 4],
+                                     mut ms_init: [Mechanics; 4],
+                                     envs: [&StepEnv; 4],
+                                     cpgs: [[f64; 8]; 4],
+                                     scales: [f64; 4],
+                                     turns: [f64; 4],
+                                     ticks: usize|
+         -> [Mechanics; 4] {
+            for l in 0..4 {
+                let nl = ms_init[l].pos.len().min(gs[l].nodes.len()).min(MAX_NODES);
+                ms_init[l].ensure_cache(gs[l], nl);
+            }
+            let [s0_i, s1_i, s2_i, s3_i] = ms_init.clone();
+            let mut ss = [s0_i, s1_i, s2_i, s3_i];
+            let mut qs = ms_init;
+
+            for tick in 0..ticks {
+                let phase = 0.17 * tick as f64;
+                let mut acts = [[0.0f64; 8]; 4];
+                for l in 0..4 {
+                    for k in 0..8 {
+                        let s = if l % 2 == 0 { 1.0 } else { -1.0 };
+                        acts[l][k] = (cpgs[l][k] * libm::cos(phase + 0.35 * l as f64)
+                            + s * 0.07 * k as f64 * libm::sin(phase))
+                        .clamp(-1.0, 1.0);
+                    }
+                }
+                let rs = [
+                    ss[0].step_3d_driven_cpg_bounds(gs[0], &acts[0], scales[0], turns[0], envs[0]),
+                    ss[1].step_3d_driven_cpg_bounds(gs[1], &acts[1], scales[1], turns[1], envs[1]),
+                    ss[2].step_3d_driven_cpg_bounds(gs[2], &acts[2], scales[2], turns[2], envs[2]),
+                    ss[3].step_3d_driven_cpg_bounds(gs[3], &acts[3], scales[3], turns[3], envs[3]),
+                ];
+                let [q0, q1, q2, q3] = &mut qs;
+                let rq = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+                    q0, q1, q2, q3, gs[0], gs[1], gs[2], gs[3], &acts[0], scales[0], turns[0],
+                    envs[0], &acts[1], scales[1], turns[1], envs[1], &acts[2], scales[2], turns[2],
+                    envs[2], &acts[3], scales[3], turns[3], envs[3],
+                );
+                for l in 0..4 {
+                    let (r_s, r_q, ms, mq) = (rs[l], rq[l], &ss[l], &qs[l]);
+                    for d in 0..3 {
+                        assert_eq!(
+                            r_q.0[d].to_bits(),
+                            r_s.0[d].to_bits(),
+                            "{label} lane{l} t={tick} delta[{d}]"
+                        );
+                    }
+                    assert_eq!(
+                        r_q.1.map(f64::to_bits),
+                        r_s.1.map(f64::to_bits),
+                        "{label} lane{l} t={tick} yaw"
+                    );
+                    assert_eq!(r_q.2.to_bits(), r_s.2.to_bits(), "{label} lane{l} t={tick} fwd");
+                    assert_eq!(r_q.3.to_bits(), r_s.3.to_bits(), "{label} lane{l} t={tick} z_lo");
+                    assert_eq!(r_q.4.to_bits(), r_s.4.to_bits(), "{label} lane{l} t={tick} z_hi");
+                    assert_eq!(
+                        mq.last_contact_normal_n.to_bits(),
+                        ms.last_contact_normal_n.to_bits(),
+                        "{label} lane{l} t={tick} normal"
+                    );
+                    assert_eq!(
+                        mq.last_buoyancy_n.to_bits(),
+                        ms.last_buoyancy_n.to_bits(),
+                        "{label} lane{l} t={tick} buoy"
+                    );
+                    assert_eq!(mq.pos.len(), ms.pos.len(), "{label} lane{l} t={tick} pos len");
+                    assert_eq!(mq.radii.len(), ms.radii.len(), "{label} lane{l} t={tick} radii len");
+                    for k in 0..mq.pos.len() {
+                        for d in 0..3 {
+                            assert_eq!(
+                                mq.pos[k][d].to_bits(),
+                                ms.pos[k][d].to_bits(),
+                                "{label} lane{l} t={tick} pos[{k}][{d}]"
+                            );
+                            assert_eq!(
+                                mq.velocity[k][d].to_bits(),
+                                ms.velocity[k][d].to_bits(),
+                                "{label} lane{l} t={tick} vel[{k}][{d}]"
+                            );
+                        }
+                        assert_eq!(
+                            mq.radii[k].to_bits(),
+                            ms.radii[k].to_bits(),
+                            "{label} lane{l} t={tick} radii[{k}]"
+                        );
+                    }
+                    let rc_s = ms.cache.as_deref().unwrap().last_rot;
+                    let rc_q = mq.cache.as_deref().unwrap().last_rot;
+                    for r in 0..3 {
+                        for c in 0..3 {
+                            assert_eq!(
+                                rc_q[r][c].to_bits(),
+                                rc_s[r][c].to_bits(),
+                                "{label} lane{l} t={tick} rot[{r}][{c}]"
+                            );
+                        }
+                    }
+                    assert_eq!(
+                        mq.cached_rot.map(|m| m.map(|r| r.map(f64::to_bits))),
+                        ms.cached_rot.map(|m| m.map(|r| r.map(f64::to_bits))),
+                        "{label} lane{l} t={tick} cached_rot"
+                    );
+                    assert_eq!(
+                        mq.substep_guard_entries, ms.substep_guard_entries,
+                        "{label} lane{l} t={tick} guard_entries"
+                    );
+                    assert_eq!(
+                        mq.substep_clamp_count, ms.substep_clamp_count,
+                        "{label} lane{l} t={tick} clamp_count"
+                    );
+                    assert_eq!(
+                        mq.substep_nonfinite_recoveries, ms.substep_nonfinite_recoveries,
+                        "{label} lane{l} t={tick} nonfinite"
+                    );
+                }
+            }
+            qs
+        };
+
+        let make_n_node_body = |g: &Graph, n: usize, pos: [f64; 3], yaw: f64| -> Mechanics {
+            let mut m = Mechanics::default();
+            m.swim_pitched = rest_body_axis(g, n)[2].abs() > 0.5;
+            for _ in 0..n {
+                m.append_with_yaw(g, [0.0; 3], yaw);
+            }
+            let c = m.center();
+            m.translate([pos[0] - c[0], pos[1] - c[1], pos[2] - c[2]]);
+            m
+        };
+
+        let make_cpg = |seed: f64| -> [f64; 8] {
+            std::array::from_fn(|k| libm::sin(seed + 0.57 * k as f64))
+        };
+        let default_cpgs = [make_cpg(0.31), make_cpg(0.89), make_cpg(1.47), make_cpg(2.13)];
+        let default_scales = [0.82, 0.77, 0.71, 0.85];
+        let default_turns = [0.14, -0.19, 0.08, -0.11];
+
+        // 1. All 6 pelagic fixtures (4 distinct instances per form, 16 ticks each).
+        let fixtures = eight_form_fixtures();
+        let mut tested_forms = 0usize;
+        let mut tested_webbed = 0usize;
+        let mut tested_noweb = 0usize;
+        for (idx, (fname, genome)) in fixtures.iter().take(6).enumerate() {
+            let g = develop(genome, 1.0, 0.0);
+            let n = g.nodes.len().min(6);
+            let positions = [
+                [0.10 * idx as f64, -0.05 * idx as f64, -2.5],
+                [-0.20 * idx as f64, 0.15 * idx as f64, -2.9],
+                [0.14 * idx as f64 + 0.05, 0.12, -2.2],
+                [-0.12, -0.16, -3.1 - 0.1 * idx as f64],
+            ];
+            let yaws = [
+                if idx % 3 == 1 { 2.8 } else { 0.0 },
+                0.75 * idx as f64 + 0.4,
+                -0.65 * idx as f64 + 1.1,
+                0.35 * idx as f64 + 2.2,
+            ];
+            let mut ms = [
+                make_n_node_body(&g, n, positions[0], yaws[0]),
+                make_n_node_body(&g, n, positions[1], yaws[1]),
+                make_n_node_body(&g, n, positions[2], yaws[2]),
+                make_n_node_body(&g, n, positions[3], yaws[3]),
+            ];
+            let mut envs: [StepEnv; 4] = std::array::from_fn(|l| {
+                let mut env = fluid_env(
+                    1025.0,
+                    8e-4 + 1.7e-4 * (idx + l) as f64,
+                    [0.05 - 0.025 * l as f64, -0.04 + 0.02 * idx as f64, 0.0],
+                );
+                env.sea_level_m = 0.0;
+                env.ground_z_m = -5.5 - 0.4 * l as f64 - idx as f64;
+                env.gravity_ms2 = 9.81;
+                env
+            });
+            let k0 = ms[0]
+                .pelagic_pair_keys(&g, n, envs[0].ground_z_m, envs[0].sea_level_m)
+                .unwrap_or_else(|| panic!("fixture {idx} ({fname}) must be pelagic-admissible"));
+            for l in 1..4 {
+                let kl = ms[l].pelagic_pair_keys(&g, n, envs[l].ground_z_m, envs[l].sea_level_m);
+                assert_eq!(kl, Some(k0), "fixture {idx} ({fname}) lane {l} key mismatch");
+            }
+            tested_forms += 1;
+            if (k0.0 & (1 << 8)) != 0 {
+                tested_webbed += 1;
+            } else {
+                tested_noweb += 1;
+            }
+            let cpgs = [
+                make_cpg(0.37 * (idx as f64 + 1.0)),
+                make_cpg(0.41 * (idx as f64 + 2.0)),
+                make_cpg(0.53 * (idx as f64 + 3.0)),
+                make_cpg(0.67 * (idx as f64 + 4.0)),
+            ];
+            envs[2].current[2] = 0.008;
+            envs[3].air = MediumProps::air(0.65);
+            assert_quad_bit_exact(
+                fname,
+                [&g, &g, &g, &g],
+                ms,
+                [&envs[0], &envs[1], &envs[2], &envs[3]],
+                cpgs,
+                default_scales,
+                default_turns,
+                16,
+            );
+        }
+        assert_eq!(tested_forms, 6);
+        assert!(tested_webbed >= 1);
+        assert!(tested_noweb >= 1);
+
+        // Shared ocean environments for targeted edge-case scenarios 2..6.
+        let std_envs: [StepEnv; 4] = std::array::from_fn(|l| {
+            let mut env = fluid_env(
+                1025.0,
+                9e-4 + 1.5e-4 * l as f64,
+                [0.04 - 0.02 * l as f64, -0.03 + 0.02 * l as f64, 0.0],
+            );
+            env.sea_level_m = 0.0;
+            env.ground_z_m = -6.0 - 0.3 * l as f64;
+            env.gravity_ms2 = 9.81;
+            env
+        });
+        let std_env_refs = [&std_envs[0], &std_envs[1], &std_envs[2], &std_envs[3]];
+
+        // 2. Mixed hydro (`tissue::HYDRO`).
+        let mut g_hydro = chain_graph(4);
+        for i in [1usize, 2usize] {
+            for x in &mut g_hydro.nodes[i].tissue {
+                *x = 0.0;
+            }
+            g_hydro.nodes[i].tissue[tissue::HYDRO] = 1.0;
+            g_hydro.nodes[i].mineral = 0.0;
+        }
+        let mut ms_hydro = [
+            make_n_node_body(&g_hydro, 4, [0.05, 0.0, -2.4], 0.1),
+            make_n_node_body(&g_hydro, 4, [-0.1, 0.12, -2.7], 0.8),
+            make_n_node_body(&g_hydro, 4, [0.15, -0.08, -2.5], -0.6),
+            make_n_node_body(&g_hydro, 4, [-0.05, -0.14, -2.9], 1.7),
+        ];
+        for (l, m) in ms_hydro.iter_mut().enumerate() {
+            assert!(
+                m.pelagic_pair_keys(&g_hydro, 4, std_envs[l].ground_z_m, std_envs[l].sea_level_m)
+                    .is_some(),
+                "mixed_hydro lane {l} must admit quad"
+            );
+        }
+        assert_quad_bit_exact(
+            "mixed_hydro",
+            [&g_hydro, &g_hydro, &g_hydro, &g_hydro],
+            ms_hydro,
+            std_env_refs,
+            default_cpgs,
+            default_scales,
+            default_turns,
+            12,
+        );
+
+        // 3. Partial-lane OOP + hinge-step cap (`oop_mask` & `need_cap` subset).
+        let mut g_oop = chain_graph(4);
+        g_oop.nodes[3].rest = [0.045, 0.0, 0.008];
+        let mut ms_oop = [
+            make_n_node_body(&g_oop, 4, [0.05, 0.02, -2.4], 0.0),
+            make_n_node_body(&g_oop, 4, [-0.10, 0.04, -2.8], 0.5),
+            make_n_node_body(&g_oop, 4, [0.12, -0.06, -2.6], 1.2),
+            make_n_node_body(&g_oop, 4, [-0.08, -0.10, -2.9], -0.4),
+        ];
+        ms_oop[0].pos[2][2] += 0.008;
+        ms_oop[2].pos[2][2] += 0.008;
+        assert_quad_bit_exact(
+            "partial_oop_and_hinge_cap",
+            [&g_oop, &g_oop, &g_oop, &g_oop],
+            ms_oop,
+            std_env_refs,
+            [[1.0; 8], default_cpgs[1], [-1.0; 8], default_cpgs[3]],
+            [2.2, 0.6, 2.4, 0.5],
+            [1.8, -0.1, -1.9, 0.15],
+            12,
+        );
+
+        // 4a. Local cold edge/hinge fallback in lane 0 only.
+        let g_lin = chain_graph(4);
+        let mut ms_cold = [
+            make_n_node_body(&g_lin, 4, [0.0, 0.0, -2.5], 0.0),
+            make_n_node_body(&g_lin, 4, [0.2, 0.1, -2.8], 0.9),
+            make_n_node_body(&g_lin, 4, [-0.15, 0.05, -2.6], -0.7),
+            make_n_node_body(&g_lin, 4, [0.08, -0.18, -2.4], 1.6),
+        ];
+        ms_cold[0].pos[1] = ms_cold[0].pos[0];
+        ms_cold[0].velocity[1] = ms_cold[0].velocity[0];
+        assert_quad_bit_exact(
+            "local_cold_lane0",
+            [&g_lin, &g_lin, &g_lin, &g_lin],
+            ms_cold,
+            std_env_refs,
+            default_cpgs,
+            default_scales,
+            default_turns,
+            8,
+        );
+
+        // 4b. Degenerate zero-area web triangle in lane 2 only (`HAS_WEBS = true`).
+        let g_web = fixtures
+            .iter()
+            .find_map(|(_, genome)| {
+                let g = develop(genome, 1.0, 0.0);
+                let n = g.nodes.len().min(6);
+                let mut m = make_n_node_body(&g, n, [0.0, 0.0, -2.5], 0.2);
+                let k = m.pelagic_pair_keys(&g, n, -6.0, 0.0)?;
+                if (k.0 & (1 << 8)) != 0 && !g.webs.is_empty() {
+                    Some(g)
+                } else {
+                    None
+                }
+            })
+            .expect("expected a pelagic webbed fixture");
+        let n_web = g_web.nodes.len().min(6);
+        let [wa, wb, _wc] = g_web
+            .webs
+            .iter()
+            .copied()
+            .find(|&[a, b, c]| {
+                usize::from(a) < n_web && usize::from(b) < n_web && usize::from(c) < n_web
+            })
+            .expect("webbed fixture should have an in-bounds web triangle");
+        let mut ms_web = [
+            make_n_node_body(&g_web, n_web, [0.05, 0.02, -2.5], 0.15),
+            make_n_node_body(&g_web, n_web, [-0.08, -0.04, -2.9], 1.10),
+            make_n_node_body(&g_web, n_web, [0.10, -0.07, -2.4], -0.5),
+            make_n_node_body(&g_web, n_web, [-0.12, 0.09, -2.7], 2.0),
+        ];
+        ms_web[2].pos[usize::from(wb)] = ms_web[2].pos[usize::from(wa)];
+        ms_web[2].velocity[usize::from(wb)] = ms_web[2].velocity[usize::from(wa)];
+        assert_quad_bit_exact(
+            "degenerate_web_lane2",
+            [&g_web, &g_web, &g_web, &g_web],
+            ms_web,
+            std_env_refs,
+            default_cpgs,
+            default_scales,
+            default_turns,
+            8,
+        );
+
+        // 5. Split-lane seabed `below` (lane 0), surface `above` (lane 2), and substep clamp (lane 1).
+        let clamp_envs: [StepEnv; 4] = std::array::from_fn(|_| {
+            let mut env = fluid_env(1025.0, 1e-3, [0.0, 0.0, 0.0]);
+            env.sea_level_m = 0.0;
+            env.ground_z_m = -4.0;
+            env.gravity_ms2 = 9.81;
+            env
+        });
+        let mut g_clamp = chain_graph(4);
+        for nd in &mut g_clamp.nodes {
+            nd.radius_m = 0.025;
+            nd.mineral = 0.85;
+        }
+        let clamp_env_refs = [&clamp_envs[0], &clamp_envs[1], &clamp_envs[2], &clamp_envs[3]];
+        let mut ms_clamp = [
+            make_n_node_body(&g_clamp, 4, [0.0, 0.0, -3.95], 0.0),
+            make_n_node_body(&g_clamp, 4, [0.2, -0.1, -2.0], 0.4),
+            make_n_node_body(&g_clamp, 4, [-0.2, 0.1, -0.05], 0.9),
+            make_n_node_body(&g_clamp, 4, [0.1, 0.2, -2.2], 1.5),
+        ];
+        // Snap lane 0 right above seabed and lane 2 right below sea surface so admission succeeds
+        // and downward/upward velocities trigger split-lane clamps during substeps.
+        let min_z0 = (0..4)
+            .map(|i| ms_clamp[0].pos[i][2] - ms_clamp[0].radii[i])
+            .fold(f64::INFINITY, f64::min);
+        ms_clamp[0].translate([0.0, 0.0, (clamp_envs[0].ground_z_m + 0.002) - min_z0]);
+        for v in &mut ms_clamp[0].velocity {
+            *v = [0.0, 0.0, -2.5];
+        }
+        let max_z2 = (0..4)
+            .map(|i| ms_clamp[2].pos[i][2] + ms_clamp[2].radii[i])
+            .fold(f64::NEG_INFINITY, f64::max);
+        ms_clamp[2].translate([0.0, 0.0, (clamp_envs[2].sea_level_m - 0.002) - max_z2]);
+        for v in &mut ms_clamp[2].velocity {
+            *v = [0.0, 0.0, 2.5];
+        }
+        ms_clamp[1].velocity[0] = [0.0, 20.0, 0.0];
+        ms_clamp[1].velocity[2] = [0.0, -20.0, 0.0];
+        let quad_out = assert_quad_bit_exact(
+            "split_lane_clamps",
+            [&g_clamp, &g_clamp, &g_clamp, &g_clamp],
+            ms_clamp,
+            clamp_env_refs,
+            default_cpgs,
+            default_scales,
+            default_turns,
+            8,
+        );
+        assert!(
+            quad_out[1].substep_clamp_count > 0,
+            "lane 1 relative velocity must trigger substep_clamp_count > 0"
+        );
+        assert_eq!(
+            quad_out[3].substep_clamp_count, 0,
+            "lane 3 calm midwater must have substep_clamp_count == 0"
+        );
+
+        // 6. Mixed-topology fallback (`!same_topo` in lane 3).
+        let mut g_perm = g_lin.clone();
+        g_perm.nodes[1].rest = [0.030, 0.0, 0.0];
+        g_perm.nodes[1].parent = Some(2);
+        g_perm.nodes[1].level = 2;
+        g_perm.nodes[2].rest = [0.015, 0.0, 0.0];
+        g_perm.nodes[2].parent = Some(0);
+        g_perm.nodes[2].level = 1;
+        g_perm.nodes[3].parent = Some(1);
+        g_perm.edges = vec![[0, 2], [2, 1], [1, 3]];
+        let mut ms_mixed = [
+            make_n_node_body(&g_lin, 4, [0.1, -0.05, -2.2], 0.25),
+            make_n_node_body(&g_lin, 4, [-0.15, 0.08, -2.7], -0.45),
+            make_n_node_body(&g_lin, 4, [0.05, 0.14, -2.4], 1.10),
+            make_n_node_body(&g_perm, 4, [-0.10, -0.12, -2.6], 0.65),
+        ];
+        let k_lin = ms_mixed[0]
+            .pelagic_pair_keys(&g_lin, 4, std_envs[0].ground_z_m, std_envs[0].sea_level_m)
+            .unwrap();
+        let k_perm = ms_mixed[3]
+            .pelagic_pair_keys(&g_perm, 4, std_envs[3].ground_z_m, std_envs[3].sea_level_m)
+            .unwrap();
+        assert_eq!(k_lin.0, k_perm.0, "expected matching broad pair_key_base");
+        assert_ne!(k_lin.1, k_perm.1, "expected distinct topo_sig in lane 3");
+        assert_quad_bit_exact(
+            "mixed_topo_fallback_lane3",
+            [&g_lin, &g_lin, &g_lin, &g_perm],
+            ms_mixed,
+            std_env_refs,
+            default_cpgs,
+            default_scales,
+            default_turns,
+            12,
+        );
+
+        // 7. Randomized mutated DevGRN topologies (0-ULP parity across distinct node counts,
+        // actual HINGE_MODE dispatch modes, distinct 128-bit topology signatures, and webbed topologies).
+        let mut tested_evolved = 0usize;
+        let mut evolved_webbed = 0usize;
+        let mut hm_counts = [0usize; 3];
+        let mut seen_n = [false; INLINE_NODES + 1];
+        let mut distinct_sigs = std::collections::BTreeSet::<[u64; 2]>::new();
+        let hinge_mode_from_key = |key: u32| -> usize {
+            if (key & (1u32 << 11)) != 0 {
+                1
+            } else if (key & (0xFFFFu32 << 12)) != 0 {
+                2
+            } else {
+                0
+            }
+        };
+        let try_evolved_case = |label: &str,
+                                seed_idx: u64,
+                                genome: &protocol::Genome,
+                                seen_sigs: &mut std::collections::BTreeSet<[u64; 2]>|
+         -> Option<(usize, bool, usize)> {
+            let g_evo = develop(
+                genome,
+                0.55 + 0.10 * (seed_idx % 5) as f64,
+                0.05 * (seed_idx % 4) as f64,
+            );
+            let n = g_evo.nodes.len();
+            if n < 3 || n > INLINE_NODES {
+                return None;
+            }
+            let mut ms = [
+                make_n_node_body(
+                    &g_evo,
+                    n,
+                    [0.06 * (seed_idx % 4) as f64, -0.05, -2.2 - 0.1 * (seed_idx % 3) as f64],
+                    0.25 * (seed_idx % 7) as f64,
+                ),
+                make_n_node_body(
+                    &g_evo,
+                    n,
+                    [-0.12, 0.08, -2.55],
+                    0.85 + 0.15 * (seed_idx % 5) as f64,
+                ),
+                make_n_node_body(
+                    &g_evo,
+                    n,
+                    [0.14, 0.06, -2.85],
+                    -0.70 - 0.12 * (seed_idx % 4) as f64,
+                ),
+                make_n_node_body(
+                    &g_evo,
+                    n,
+                    [-0.09, -0.11, -3.15],
+                    2.05 + 0.18 * (seed_idx % 3) as f64,
+                ),
+            ];
+            let envs: [StepEnv; 4] = std::array::from_fn(|l| {
+                let mut env = fluid_env(
+                    1025.0,
+                    8e-4 + 1.5e-4 * l as f64,
+                    [
+                        0.04 - 0.02 * l as f64 + 0.005 * (seed_idx % 3) as f64,
+                        -0.03 + 0.018 * l as f64,
+                        0.0,
+                    ],
+                );
+                env.sea_level_m = 0.0;
+                env.ground_z_m = -5.5 - 0.3 * l as f64;
+                env.gravity_ms2 = 9.81;
+                env
+            });
+            let k0 = ms[0].pelagic_pair_keys(&g_evo, n, envs[0].ground_z_m, envs[0].sea_level_m)?;
+            for l in 1..4 {
+                if ms[l].pelagic_pair_keys(&g_evo, n, envs[l].ground_z_m, envs[l].sea_level_m)
+                    != Some(k0)
+                {
+                    return None;
+                }
+            }
+            let sig_128 = ms[0].cache.as_deref().unwrap().topo_sig_128;
+            if seen_sigs.contains(&sig_128) {
+                return None;
+            }
+            let hm = hinge_mode_from_key(k0.0);
+            let evo_cpgs = [
+                make_cpg(0.29 * (seed_idx as f64 + 1.0)),
+                make_cpg(0.43 * (seed_idx as f64 + 2.0)),
+                make_cpg(0.61 * (seed_idx as f64 + 3.0)),
+                make_cpg(0.79 * (seed_idx as f64 + 4.0)),
+            ];
+            let evo_scales = [
+                0.55 + 0.08 * ((seed_idx % 5) as f64),
+                0.62 + 0.07 * (((seed_idx + 1) % 5) as f64),
+                0.70 + 0.06 * (((seed_idx + 2) % 4) as f64),
+                0.58 + 0.09 * (((seed_idx + 3) % 4) as f64),
+            ];
+            let evo_turns = [
+                0.05 * (((seed_idx % 9) as f64) - 4.0),
+                -0.05 * ((((seed_idx + 2) % 9) as f64) - 4.0),
+                0.04 * ((((seed_idx + 5) % 9) as f64) - 4.0),
+                -0.06 * ((((seed_idx + 7) % 9) as f64) - 4.0),
+            ];
+            assert_quad_bit_exact(
+                &format!("{label}_{seed_idx}_n{n}"),
+                [&g_evo, &g_evo, &g_evo, &g_evo],
+                ms,
+                [&envs[0], &envs[1], &envs[2], &envs[3]],
+                evo_cpgs,
+                evo_scales,
+                evo_turns,
+                8,
+            );
+            seen_sigs.insert(sig_128);
+            Some((n, (k0.0 & (1u32 << 8)) != 0, hm))
+        };
+        for seed_idx in 0u64..500 {
+            let distinct_n_now = seen_n.iter().filter(|&&b| b).count();
+            if distinct_sigs.len() >= 10 && distinct_n_now >= 2 {
+                break;
+            }
+            let mut genome = crate::development::basal(seed_idx % 2 == 1);
+            let mut_steps = 12 + (seed_idx % 36);
+            for step in 0u64..mut_steps {
+                crate::development::mutate(
+                    &mut genome,
+                    0x5EED_0A00u64.wrapping_add(seed_idx),
+                    step,
+                    seed_idx * 37 + step,
+                    0.45,
+                );
+            }
+            if let Some((n, is_webbed, hm)) =
+                try_evolved_case("evolved_devgrn", seed_idx, &genome, &mut distinct_sigs)
+            {
+                tested_evolved += 1;
+                seen_n[n] = true;
+                if is_webbed {
+                    evolved_webbed += 1;
+                }
+                hm_counts[hm] += 1;
+            }
+        }
+        let webbed_founders: Vec<&protocol::Genome> = fixtures
+            .iter()
+            .take(7)
+            .filter_map(|(_, genome)| {
+                let g = develop(genome, 1.0, 0.0);
+                if !g.webs.is_empty() {
+                    Some(genome)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(!webbed_founders.is_empty());
+        for seed_idx in 0u64..300 {
+            if evolved_webbed >= 6 && distinct_sigs.len() >= 16 {
+                break;
+            }
+            let mut genome = webbed_founders[(seed_idx as usize) % webbed_founders.len()].clone();
+            let mut_steps = 1 + (seed_idx % 12);
+            for step in 0u64..mut_steps {
+                crate::development::mutate(
+                    &mut genome,
+                    0x5EED_0B00u64.wrapping_add(seed_idx),
+                    step,
+                    seed_idx * 41 + step,
+                    0.30,
+                );
+            }
+            if let Some((n, is_webbed, hm)) =
+                try_evolved_case("evolved_web_devgrn", seed_idx, &genome, &mut distinct_sigs)
+            {
+                tested_evolved += 1;
+                seen_n[n] = true;
+                if is_webbed {
+                    evolved_webbed += 1;
+                }
+                hm_counts[hm] += 1;
+            }
+        }
+        let mut motile_founders: Vec<protocol::Genome> =
+            fixtures.iter().take(7).map(|(_, g)| g.clone()).collect();
+        motile_founders.push(crate::development::anguilliform_swimmer_fixture());
+        for seed_idx in 0u64..600 {
+            if tested_evolved >= 18 && distinct_sigs.len() >= 16 && evolved_webbed >= 4 {
+                break;
+            }
+            let mut genome = motile_founders[(seed_idx as usize) % motile_founders.len()].clone();
+            let mut_steps = 2 + (seed_idx % 24);
+            for step in 0u64..mut_steps {
+                crate::development::mutate(
+                    &mut genome,
+                    0x5EED_0C00u64.wrapping_add(seed_idx),
+                    step,
+                    seed_idx * 43 + step,
+                    0.45,
+                );
+            }
+            if let Some((n, is_webbed, hm)) =
+                try_evolved_case("evolved_fixture_devgrn", seed_idx, &genome, &mut distinct_sigs)
+            {
+                tested_evolved += 1;
+                seen_n[n] = true;
+                if is_webbed {
+                    evolved_webbed += 1;
+                }
+                hm_counts[hm] += 1;
+            }
+        }
+        let distinct_n = seen_n.iter().filter(|&&b| b).count();
+        let n_sigs = distinct_sigs.len();
+        eprintln!(
+            "evolved_devgrn_tested={tested_evolved} distinct_n={distinct_n} distinct_sigs={n_sigs} webbed={evolved_webbed} hm0={} hm1={} hm2={}",
+            hm_counts[0], hm_counts[1], hm_counts[2]
+        );
+        assert!(
+            tested_evolved >= 16
+                && distinct_n >= 2
+                && evolved_webbed >= 4
+                && n_sigs >= 12
+                && hm_counts.iter().all(|&c| c > 0),
+            "insufficient evolved DevGRN coverage: tested={tested_evolved} distinct_n={distinct_n} webbed={evolved_webbed} sigs={n_sigs} hm_counts={hm_counts:?}"
+        );
+
+        // 8. Differential NaN-injected submerged webbed test across scalar, SSE2 F64x2, and AVX2 F64x4.
+        let mut ms_nan_init = [
+            make_n_node_body(&g_web, n_web, [0.04, 0.02, -2.5], 0.15),
+            make_n_node_body(&g_web, n_web, [-0.07, -0.05, -2.5], 0.85),
+            make_n_node_body(&g_web, n_web, [0.09, -0.06, -2.5], -0.45),
+            make_n_node_body(&g_web, n_web, [-0.11, 0.08, -2.5], 1.75),
+        ];
+        ms_nan_init[1].pos[usize::from(wb)][0] = f64::NAN;
+        let nan_envs: [StepEnv; 4] = std::array::from_fn(|l| {
+            let mut env = fluid_env(
+                1025.0,
+                9e-4 + 1e-4 * l as f64,
+                [0.25 - 0.02 * l as f64, -0.15 + 0.015 * l as f64, 0.0],
+            );
+            env.sea_level_m = 0.0;
+            env.ground_z_m = -6.0;
+            env.gravity_ms2 = 9.81;
+            env
+        });
+        let k_nan0 = ms_nan_init[0]
+            .pelagic_pair_keys(&g_web, n_web, nan_envs[0].ground_z_m, nan_envs[0].sea_level_m)
+            .expect("nan lane 0 must be pelagic-admissible");
+        for l in 1..4 {
+            assert_eq!(
+                ms_nan_init[l].pelagic_pair_keys(
+                    &g_web,
+                    n_web,
+                    nan_envs[l].ground_z_m,
+                    nan_envs[l].sea_level_m
+                ),
+                Some(k_nan0),
+                "nan lane {l} must stay pelagic-admissible with finite z"
+            );
+        }
+        let mut ss_nan = ms_nan_init.clone();
+        let mut ps_nan = ms_nan_init.clone();
+        let mut qs_nan = ms_nan_init;
+        for tick in 0..4usize {
+            let phase = 0.19 * tick as f64;
+            let mut acts = [[0.0f64; 8]; 4];
+            for l in 0..4 {
+                for k in 0..8 {
+                    acts[l][k] = (default_cpgs[l][k] * libm::cos(phase)).clamp(-1.0, 1.0);
+                }
+            }
+            let rs = [
+                ss_nan[0].step_3d_driven_cpg_bounds(&g_web, &acts[0], default_scales[0], default_turns[0], &nan_envs[0]),
+                ss_nan[1].step_3d_driven_cpg_bounds(&g_web, &acts[1], default_scales[1], default_turns[1], &nan_envs[1]),
+                ss_nan[2].step_3d_driven_cpg_bounds(&g_web, &acts[2], default_scales[2], default_turns[2], &nan_envs[2]),
+                ss_nan[3].step_3d_driven_cpg_bounds(&g_web, &acts[3], default_scales[3], default_turns[3], &nan_envs[3]),
+            ];
+            let [p0, p1, p2, p3] = &mut ps_nan;
+            let rp01 = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+                p0,
+                p1,
+                &g_web,
+                &g_web,
+                &acts[0],
+                default_scales[0],
+                default_turns[0],
+                &nan_envs[0],
+                &acts[1],
+                default_scales[1],
+                default_turns[1],
+                &nan_envs[1],
+            );
+            let rp23 = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+                p2,
+                p3,
+                &g_web,
+                &g_web,
+                &acts[2],
+                default_scales[2],
+                default_turns[2],
+                &nan_envs[2],
+                &acts[3],
+                default_scales[3],
+                default_turns[3],
+                &nan_envs[3],
+            );
+            let rp = [rp01.0, rp01.1, rp23.0, rp23.1];
+            let [q0, q1, q2, q3] = &mut qs_nan;
+            let rq = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+                q0, q1, q2, q3, &g_web, &g_web, &g_web, &g_web,
+                &acts[0], default_scales[0], default_turns[0], &nan_envs[0],
+                &acts[1], default_scales[1], default_turns[1], &nan_envs[1],
+                &acts[2], default_scales[2], default_turns[2], &nan_envs[2],
+                &acts[3], default_scales[3], default_turns[3], &nan_envs[3],
+            );
+            for l in 0..4 {
+                for d in 0..3 {
+                    assert!(
+                        rs[l].0[d].is_finite(),
+                        "nan scalar lane{l} t{tick} delta[{d}] must recover finite, got {}",
+                        rs[l].0[d]
+                    );
+                }
+                assert!(
+                    rs[l].3.is_finite() && rs[l].4.is_finite(),
+                    "nan scalar lane{l} t{tick} z extrema nonfinite"
+                );
+                if let Some(y) = rs[l].1 {
+                    assert!(y.is_finite(), "nan scalar lane{l} t{tick} yaw nonfinite");
+                }
+                for k in 0..n_web {
+                    for d in 0..3 {
+                        assert!(
+                            ss_nan[l].pos[k][d].is_finite() && ss_nan[l].velocity[k][d].is_finite(),
+                            "nan scalar lane{l} t{tick} node{k} dim{d} state nonfinite"
+                        );
+                    }
+                    assert!(ss_nan[l].radii[k].is_finite());
+                }
+                for (tag, other_r, other_m) in [("pair", rp[l], &ps_nan[l]), ("quad", rq[l], &qs_nan[l])] {
+                    for d in 0..3 {
+                        assert_eq!(other_r.0[d].to_bits(), rs[l].0[d].to_bits(), "nan {tag} lane{l} t{tick} d{d}");
+                    }
+                    assert_eq!(other_r.1.map(f64::to_bits), rs[l].1.map(f64::to_bits));
+                    assert_eq!(other_r.2.to_bits(), rs[l].2.to_bits());
+                    assert_eq!(other_r.3.to_bits(), rs[l].3.to_bits());
+                    assert_eq!(other_r.4.to_bits(), rs[l].4.to_bits());
+                    assert_eq!(other_m.substep_guard_entries, ss_nan[l].substep_guard_entries);
+                    assert_eq!(other_m.substep_clamp_count, ss_nan[l].substep_clamp_count);
+                    assert_eq!(other_m.substep_nonfinite_recoveries, ss_nan[l].substep_nonfinite_recoveries);
+                    for k in 0..n_web {
+                        for d in 0..3 {
+                            assert_eq!(other_m.pos[k][d].to_bits(), ss_nan[l].pos[k][d].to_bits());
+                            assert_eq!(other_m.velocity[k][d].to_bits(), ss_nan[l].velocity[k][d].to_bits());
+                        }
+                        assert_eq!(other_m.radii[k].to_bits(), ss_nan[l].radii[k].to_bits());
+                    }
+                }
+            }
+        }
+        assert!(
+            ss_nan[1].substep_nonfinite_recoveries > 0
+                && ss_nan[0].substep_nonfinite_recoveries == 0
+                && ss_nan[2].substep_nonfinite_recoveries == 0
+                && ss_nan[3].substep_nonfinite_recoveries == 0,
+            "expected nonfinite recovery on lane 1 only, got l0={} l1={} l2={} l3={}",
+            ss_nan[0].substep_nonfinite_recoveries,
+            ss_nan[1].substep_nonfinite_recoveries,
+            ss_nan[2].substep_nonfinite_recoveries,
+            ss_nan[3].substep_nonfinite_recoveries
+        );
+
+        // 9. Dry-land aerial Coulomb traction (`ground_mu = 0.78`):
+        //    - Non-webbed (fixtures[1]): single-medium scalar/SSE2/AVX2 0-ULP parity, friction braking,
+        //      and agreement with general XPBD path (`dispatch_general`).
+        //    - Zero-gravity dry-land contact (fixtures[1], gravity = 0): general fallback prevents penetration.
+        //    - Webbed dry-land tensor preservation (fixtures[0]): rejected from single-medium key and
+        //      routed 0-ULP bit-exact through `dispatch_general` (`normal * normal^T` added mass).
+        let land_envs: [StepEnv; 4] = std::array::from_fn(|l| {
+            let mut env = fluid_env(1025.0, 1e-3, [0.0; 3]);
+            env.air = MediumProps::air(0.6);
+            env.sea_level_m = 0.0;
+            env.ground_z_m = 2.0;
+            env.ground_mu = 0.78;
+            env.gravity_ms2 = 9.81;
+            env.wind = [0.01 * l as f64, -0.005 * l as f64, 0.0];
+            env
+        });
+        let free_envs: [StepEnv; 4] = std::array::from_fn(|l| {
+            let mut env = land_envs[l];
+            env.ground_mu = 0.0;
+            env
+        });
+        let land_env_refs = [&land_envs[0], &land_envs[1], &land_envs[2], &land_envs[3]];
+        {
+            let g_land = develop(&fixtures[1].1, 1.0, 0.0);
+            let n_land = g_land.nodes.len().min(6);
+            let ms_base: [Mechanics; 4] = std::array::from_fn(|l| {
+                let mut m = make_n_node_body(
+                    &g_land,
+                    n_land,
+                    [0.06 * l as f64 - 0.09, -0.04 * l as f64, 2.008],
+                    0.35 * l as f64,
+                );
+                for v in m.velocity.iter_mut().take(n_land) {
+                    *v = [0.18, -0.11, 0.0];
+                }
+                let k = m
+                    .single_medium_pair_keys(&g_land, n_land, 2.0, 0.0, 0.78, 9.81)
+                    .expect("non-webbed dry-land organism must admit into single_medium_pair_keys");
+                assert_ne!(k.0 & (1u32 << 31), 0, "nonweb lane{l} must set dry-land key bit");
+                m
+            });
+
+            // 9a. Active CPG locomotion on dry land: AVX2 quad == SSE2 pair == scalar (8 ticks)
+            // plus direct equivalence against `dispatch_general`.
+            let mut ps_act = ms_base.clone();
+            let mut ss_act = ms_base.clone();
+            let mut gen_act = ms_base[0].clone();
+            let q_act = assert_quad_bit_exact(
+                "land_cpg_nonweb",
+                [&g_land, &g_land, &g_land, &g_land],
+                ms_base.clone(),
+                land_env_refs,
+                default_cpgs,
+                default_scales,
+                default_turns,
+                8,
+            );
+            for tick in 0..8 {
+                let phase = 0.17 * tick as f64;
+                let mut acts = [[0.0f64; 8]; 4];
+                for l in 0..4 {
+                    for k in 0..8 {
+                        let s = if l % 2 == 0 { 1.0 } else { -1.0 };
+                        acts[l][k] = (default_cpgs[l][k] * libm::cos(phase + 0.35 * l as f64)
+                            + s * 0.07 * k as f64 * libm::sin(phase))
+                        .clamp(-1.0, 1.0);
+                    }
+                    let _ = ss_act[l].step_3d_driven_cpg_bounds(
+                        &g_land,
+                        &acts[l],
+                        default_scales[l],
+                        default_turns[l],
+                        &land_envs[l],
+                    );
+                }
+                {
+                    gen_act.ensure_cache(&g_land, n_land);
+                    let mut sc = [0.0f64; 8];
+                    for k in 0..8 {
+                        sc[k] = acts[0][k] * default_scales[0];
+                    }
+                    gen_act.update_hinges_cpg(n_land, &sc, default_turns[0]);
+                    let mut node_acts = [0.0f64; MAX_NODES];
+                    let hot = gen_act.cache.as_deref().unwrap().hot_nodes_slice();
+                    for i in 0..n_land {
+                        node_acts[i] = sc[usize::from(hot[i].cpg_slot)];
+                    }
+                    gen_act.dispatch_general(n_land, false, &node_acts[..n_land], &land_envs[0]);
+                }
+                let [p0, p1, p2, p3] = &mut ps_act;
+                let _ = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+                    p0, p1, &g_land, &g_land, &acts[0], default_scales[0], default_turns[0],
+                    &land_envs[0], &acts[1], default_scales[1], default_turns[1], &land_envs[1],
+                );
+                let _ = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+                    p2, p3, &g_land, &g_land, &acts[2], default_scales[2], default_turns[2],
+                    &land_envs[2], &acts[3], default_scales[3], default_turns[3], &land_envs[3],
+                );
+            }
+            for l in 0..4 {
+                assert!(
+                    q_act[l].last_contact_normal_n > 0.0,
+                    "land_cpg_nonweb lane{l} must contact ground"
+                );
+                for k in 0..n_land {
+                    for d in 0..3 {
+                        assert_eq!(ps_act[l].pos[k][d].to_bits(), ss_act[l].pos[k][d].to_bits());
+                        assert_eq!(ps_act[l].velocity[k][d].to_bits(), ss_act[l].velocity[k][d].to_bits());
+                        assert_eq!(q_act[l].pos[k][d].to_bits(), ss_act[l].pos[k][d].to_bits());
+                        assert_eq!(q_act[l].velocity[k][d].to_bits(), ss_act[l].velocity[k][d].to_bits());
+                    }
+                }
+            }
+            let mut max_gen_dpos = 0.0f64;
+            for k in 0..n_land {
+                for d in 0..3 {
+                    max_gen_dpos = max_gen_dpos.max((ss_act[0].pos[k][d] - gen_act.pos[k][d]).abs());
+                }
+            }
+            assert!(
+                max_gen_dpos < 1e-6,
+                "single-medium dry-land non-webbed must match general XPBD closely, max_dpos={max_gen_dpos:.3e}"
+            );
+
+            // 9b. Passive Coulomb friction braking check (`scales = 0`) vs `ground_mu = 0.0`.
+            let mut qs_fric = ms_base.clone();
+            let mut ps_fric = ms_base.clone();
+            let mut ss_fric = ms_base.clone();
+            let mut qs_free = ms_base.clone();
+            let zero_acts = [0.0; 8];
+            let free_refs = [&free_envs[0], &free_envs[1], &free_envs[2], &free_envs[3]];
+            for _ in 0..4 {
+                for l in 0..4 {
+                    let _ = ss_fric[l].step_3d_driven_cpg_bounds(
+                        &g_land,
+                        &zero_acts,
+                        0.0,
+                        0.0,
+                        &land_envs[l],
+                    );
+                }
+                let [p0, p1, p2, p3] = &mut ps_fric;
+                let _ = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+                    p0, p1, &g_land, &g_land, &zero_acts, 0.0, 0.0, &land_envs[0], &zero_acts,
+                    0.0, 0.0, &land_envs[1],
+                );
+                let _ = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+                    p2, p3, &g_land, &g_land, &zero_acts, 0.0, 0.0, &land_envs[2], &zero_acts,
+                    0.0, 0.0, &land_envs[3],
+                );
+                let [q0, q1, q2, q3] = &mut qs_fric;
+                let _ = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+                    q0, q1, q2, q3, &g_land, &g_land, &g_land, &g_land, &zero_acts, 0.0, 0.0,
+                    land_env_refs[0], &zero_acts, 0.0, 0.0, land_env_refs[1], &zero_acts, 0.0, 0.0,
+                    land_env_refs[2], &zero_acts, 0.0, 0.0, land_env_refs[3],
+                );
+                let [f0, f1, f2, f3] = &mut qs_free;
+                let _ = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+                    f0, f1, f2, f3, &g_land, &g_land, &g_land, &g_land, &zero_acts, 0.0, 0.0,
+                    free_refs[0], &zero_acts, 0.0, 0.0, free_refs[1], &zero_acts, 0.0, 0.0,
+                    free_refs[2], &zero_acts, 0.0, 0.0, free_refs[3],
+                );
+            }
+            for l in 0..4 {
+                let inv_n = 1.0 / (n_land as f64);
+                let vxy = |m: &Mechanics| {
+                    let (mut vx_s, mut vy_s) = (0.0, 0.0);
+                    for k in 0..n_land {
+                        vx_s += m.velocity[k][0] * inv_n;
+                        vy_s += m.velocity[k][1] * inv_n;
+                    }
+                    libm::sqrt(vx_s * vx_s + vy_s * vy_s)
+                };
+                assert!(qs_fric[l].last_contact_normal_n > 0.0);
+                let sp_fric = vxy(&qs_fric[l]);
+                let sp_free = vxy(&qs_free[l]);
+                assert!(
+                    sp_fric < sp_free * 0.5,
+                    "land_brake_nonweb lane{l}: friction must decelerate slide ({sp_fric} vs free {sp_free})"
+                );
+                for k in 0..n_land {
+                    for d in 0..3 {
+                        assert_eq!(ps_fric[l].pos[k][d].to_bits(), ss_fric[l].pos[k][d].to_bits());
+                        assert_eq!(ps_fric[l].velocity[k][d].to_bits(), ss_fric[l].velocity[k][d].to_bits());
+                        assert_eq!(qs_fric[l].pos[k][d].to_bits(), ss_fric[l].pos[k][d].to_bits());
+                        assert_eq!(qs_fric[l].velocity[k][d].to_bits(), ss_fric[l].velocity[k][d].to_bits());
+                    }
+                }
+            }
+
+            // 9c. Zero-gravity dry-land floor contact: downward body routes to general solver
+            // with zero floor penetration, positive normal force, and Coulomb braking.
+            let mut env_zero_g = land_envs[0];
+            env_zero_g.gravity_ms2 = 0.0;
+            let mut env_zero_g_free = env_zero_g;
+            env_zero_g_free.ground_mu = 0.0;
+            let mut m_zg = make_n_node_body(&g_land, n_land, [0.0, 0.0, 2.008], 0.25);
+            for v in m_zg.velocity.iter_mut().take(n_land) {
+                *v = [0.08, -0.05, -0.25];
+            }
+            let mut m_zg_free = m_zg.clone();
+            let mut peak_normal = 0.0f64;
+            for _ in 0..4 {
+                let _ = m_zg.step_3d_driven_cpg_bounds(&g_land, &zero_acts, 0.0, 0.0, &env_zero_g);
+                peak_normal = peak_normal.max(m_zg.last_contact_normal_n);
+                let _ = m_zg_free.step_3d_driven_cpg_bounds(
+                    &g_land,
+                    &zero_acts,
+                    0.0,
+                    0.0,
+                    &env_zero_g_free,
+                );
+                for k in 0..n_land {
+                    assert!(
+                        m_zg.pos[k][2] >= 2.0 + m_zg.radii[k] - 1e-12,
+                        "zero-g node {k} penetrated dry floor: z={} < {}",
+                        m_zg.pos[k][2],
+                        2.0 + m_zg.radii[k]
+                    );
+                }
+            }
+            assert!(
+                peak_normal > 0.0,
+                "zero-g dry-land downward contact must produce positive impact normal force, got {peak_normal}"
+            );
+            let sp_zg = libm::sqrt(
+                m_zg.velocity[0][0] * m_zg.velocity[0][0]
+                    + m_zg.velocity[0][1] * m_zg.velocity[0][1],
+            );
+            let sp_zg_free = libm::sqrt(
+                m_zg_free.velocity[0][0] * m_zg_free.velocity[0][0]
+                    + m_zg_free.velocity[0][1] * m_zg_free.velocity[0][1],
+            );
+            assert!(
+                sp_zg < sp_zg_free * 0.75,
+                "zero-g dry-land Coulomb contact must decelerate horizontal slide ({sp_zg} vs {sp_zg_free})"
+            );
+            assert!(
+                m_zg.single_medium_pair_keys(&g_land, n_land, 2.0, 0.0, 0.78, 0.0).is_none(),
+                "zero-g dry-land organism must not admit into single_medium_pair_keys"
+            );
+            let mut m_sub_zg = make_n_node_body(&g_land, n_land, [0.0, 0.0, -3.0], 0.25);
+            assert!(
+                m_sub_zg.single_medium_pair_keys(&g_land, n_land, -6.0, 0.0, 0.0, 9.81).is_some(),
+                "submerged positive-g organism must admit into single_medium_pair_keys"
+            );
+            assert!(
+                m_sub_zg.single_medium_pair_keys(&g_land, n_land, -6.0, 0.0, 0.0, 0.0).is_none(),
+                "zero-g submerged organism must not admit into SIMD single_medium_pair_keys"
+            );
+
+            // 9e. Zero-gravity high-altitude downward plunge (`> ground_z + 1.0 m`, `ground_mu = 0`, `vz = -40 m/s`)
+            // and deep dry basin zero-g floor contact (`ground_z_m = -1000.0`, `sea_level_m = -1002.0`, `gravity = 0`):
+            // former `air_ok` exception & `-1000 m` elevation skip removed -> routes 0-ULP to `dispatch_general`.
+            let mut env_plunge = free_envs[0];
+            env_plunge.gravity_ms2 = 0.0;
+            env_plunge.wind = [0.0, 0.0, -40.0];
+            let mut m_hi_drv = make_n_node_body(&g_land, n_land, [0.0, 0.0, 3.15], 0.25);
+            for k in 0..n_land {
+                assert!(m_hi_drv.pos[k][2] - m_hi_drv.radii[k] > env_plunge.ground_z_m + 1.0);
+                m_hi_drv.velocity[k] = [0.0, 0.0, -40.0];
+            }
+            let mut m_hi_gen = m_hi_drv.clone();
+            let zero_node_acts = [0.0f64; MAX_NODES];
+            m_hi_drv.step_3d_driven(&g_land, &zero_node_acts[..n_land], 0.0, &env_plunge);
+            m_hi_gen.ensure_cache(&g_land, n_land);
+            m_hi_gen.update_hinges(n_land, &zero_node_acts[..n_land], 0.0);
+            m_hi_gen.dispatch_general(n_land, false, &zero_node_acts[..n_land], &env_plunge);
+            assert!(
+                m_hi_drv.last_contact_normal_n > 0.0,
+                "zero-g high-altitude plunge must register dry-floor contact normal force, got {}",
+                m_hi_drv.last_contact_normal_n
+            );
+            for k in 0..n_land {
+                assert!(
+                    m_hi_drv.pos[k][2] >= env_plunge.ground_z_m + m_hi_drv.radii[k] - 1e-12,
+                    "zero-g high-altitude plunge penetrated dry floor at node {k}: z={} < {}",
+                    m_hi_drv.pos[k][2],
+                    env_plunge.ground_z_m + m_hi_drv.radii[k]
+                );
+                for d in 0..3 {
+                    assert_eq!(m_hi_drv.pos[k][d].to_bits(), m_hi_gen.pos[k][d].to_bits());
+                    assert_eq!(m_hi_drv.velocity[k][d].to_bits(), m_hi_gen.velocity[k][d].to_bits());
+                }
+            }
+            let mut env_deep_dry = free_envs[0];
+            env_deep_dry.ground_z_m = -1000.0;
+            env_deep_dry.sea_level_m = -1002.0;
+            env_deep_dry.gravity_ms2 = 0.0;
+            env_deep_dry.wind = [0.0, 0.0, -20.0];
+            let mut m_deep_dry = make_n_node_body(&g_land, n_land, [0.0, 0.0, -999.9], 0.25);
+            for k in 0..n_land {
+                m_deep_dry.velocity[k] = [0.0, 0.0, -20.0];
+            }
+            m_deep_dry.step_3d_driven(&g_land, &zero_node_acts[..n_land], 0.0, &env_deep_dry);
+            assert!(
+                m_deep_dry.last_contact_normal_n > 0.0,
+                "deep dry basin zero-g floor contact must register positive normal force, got {}",
+                m_deep_dry.last_contact_normal_n
+            );
+            for k in 0..n_land {
+                assert!(
+                    m_deep_dry.pos[k][2] >= -1000.0 + m_deep_dry.radii[k] - 1e-12,
+                    "deep dry basin zero-g body penetrated floor at node {k}: z={} < {}",
+                    m_deep_dry.pos[k][2],
+                    -1000.0 + m_deep_dry.radii[k]
+                );
+            }
+
+            // Astra v6 Finding #2 & v7 #2 exact counterexamples:
+            //  (1) Stationary body restored below dry bed (`ground_z_m = -2000`, `sea_level_m = -2001`,
+            //      `z = -2003`, `vel = 0`) and abyssal bed (`sea_level_m = 0`) must settle at bed without launch.
+            //  (2) Downward-moving body near bed (`z = -1999.9`, `vz = -20`) must register positive normal force on bed.
+            let g_chain2 = chain_graph(2);
+            for &(sea_lvl, label) in &[(-2001.0, "dry_below_minus1000"), (0.0, "abyssal_near_bed")] {
+                let mut env_sub = free_envs[0];
+                env_sub.ground_z_m = -2000.0;
+                env_sub.sea_level_m = sea_lvl;
+                env_sub.gravity_ms2 = 0.0;
+                env_sub.wind = [0.0; 3];
+                env_sub.current = [0.0; 3];
+                let mut m_stat = make_n_node_body(&g_land, n_land, [0.0, 0.0, -2003.0], 0.15);
+                m_stat.step_3d_driven(&g_land, &zero_node_acts[..n_land], 0.0, &env_sub);
+                for k in 0..n_land {
+                    assert!(
+                        m_stat.pos[k][2] >= -2000.0 + m_stat.radii[k] - 1e-12,
+                        "{label} stationary: penetrated bed at node {k}: z={} < {}",
+                        m_stat.pos[k][2],
+                        -2000.0 + m_stat.radii[k]
+                    );
+                }
+                for &(use_vac, env_tag) in &[(true, "vac"), (false, "fluid")] {
+                    let mut env_ov = env_sub;
+                    if use_vac {
+                        env_ov.air = MediumProps::vacuum();
+                        env_ov.water = MediumProps::vacuum();
+                    }
+                    let mut m_ch = Mechanics::from_graph(&g_chain2, [0.0, 0.0, -2003.0]);
+                    m_ch.step_3d_driven(&g_chain2, &[0.0, 0.0], 0.0, &env_ov);
+                    for k in 0..2 {
+                        let z_exp = -2000.0 + m_ch.radii[k];
+                        assert!(
+                            (m_ch.pos[k][2] - z_exp).abs() < 1e-12,
+                            "{label} {env_tag} overlap settle failed k={k}: z={} vs exp={z_exp}",
+                            m_ch.pos[k][2]
+                        );
+                        assert!(
+                            m_ch.velocity[k][2].abs() < 1e-9,
+                            "{label} {env_tag} overlap launched node k={k}: vz={}",
+                            m_ch.velocity[k][2]
+                        );
+                    }
+                }
+
+                let mut m_down = make_n_node_body(&g_land, n_land, [0.0, 0.0, -1999.9], 0.15);
+                for k in 0..n_land {
+                    m_down.velocity[k] = [0.0, 0.0, -20.0];
+                }
+                env_sub.wind = [0.0, 0.0, -20.0];
+                env_sub.current = [0.0, 0.0, -20.0];
+                m_down.step_3d_driven(&g_land, &zero_node_acts[..n_land], 0.0, &env_sub);
+                assert!(
+                    m_down.last_contact_normal_n > 0.0,
+                    "{label} downward: expected positive bed normal force, got {}",
+                    m_down.last_contact_normal_n
+                );
+                for k in 0..n_land {
+                    assert!(
+                        m_down.pos[k][2] >= -2000.0 + m_down.radii[k] - 1e-12,
+                        "{label} downward: penetrated bed at node {k}: z={} < {}",
+                        m_down.pos[k][2],
+                        -2000.0 + m_down.radii[k]
+                    );
+                }
+            }
+        }
+
+        // 9d. Webbed dry-land tensor preservation: admitted into `single_medium_pair_keys`
+        // (with bit 8 `n_webs > 0` and bit 31 `use_air` set) and matched 0-ULP bit-exact across
+        // `step_3d_driven_cpg_bounds`, 4-wide AVX2 quad, and `dispatch_general` (`normal * normal^T`).
+        {
+            let g_web_land = develop(&fixtures[0].1, 1.0, 0.0);
+            let n_web_land = g_web_land.nodes.len().min(6);
+            let mut m_web_drv = make_n_node_body(&g_web_land, n_web_land, [0.0, 0.0, 2.008], 0.25);
+            for v in m_web_drv.velocity.iter_mut().take(n_web_land) {
+                *v = [0.14, -0.09, 0.0];
+            }
+            let k_web_land = m_web_drv
+                .single_medium_pair_keys(&g_web_land, n_web_land, 2.0, 0.0, 0.78, 9.81)
+                .expect("webbed organism on dry land must admit into single_medium_pair_keys");
+            assert_ne!(k_web_land.0 & (1u32 << 8), 0, "expected bit 8 (n_webs > 0)");
+            assert_ne!(k_web_land.0 & (1u32 << 31), 0, "expected bit 31 (use_air)");
+            assert!(
+                m_web_drv
+                    .single_medium_pair_keys(&g_web_land, n_web_land, 2.0, 0.0, 0.78, 0.0)
+                    .is_none(),
+                "zero-g webbed dry-land organism must not admit into single_medium_pair_keys"
+            );
+            let mut m_web_gen = m_web_drv.clone();
+            let mut qs_web = [
+                m_web_drv.clone(),
+                make_n_node_body(&g_web_land, n_web_land, [0.05, -0.04, 2.012], 0.85),
+                make_n_node_body(&g_web_land, n_web_land, [-0.07, 0.06, 2.015], -0.55),
+                make_n_node_body(&g_web_land, n_web_land, [0.03, 0.09, 2.020], 1.45),
+            ];
+            for l in 1..4 {
+                qs_web[l].ensure_cache(&g_web_land, n_web_land);
+            }
+            for tick in 0..8 {
+                let phase = 0.17 * tick as f64;
+                let acts: [f64; 8] = std::array::from_fn(|k| {
+                    (default_cpgs[0][k] * libm::cos(phase) + 0.07 * k as f64 * libm::sin(phase))
+                        .clamp(-1.0, 1.0)
+                });
+                let _ = m_web_drv.step_3d_driven_cpg_bounds(
+                    &g_web_land,
+                    &acts,
+                    default_scales[0],
+                    default_turns[0],
+                    &land_envs[0],
+                );
+                m_web_gen.ensure_cache(&g_web_land, n_web_land);
+                let sc: [f64; 8] = std::array::from_fn(|k| acts[k] * default_scales[0]);
+                m_web_gen.update_hinges_cpg(n_web_land, &sc, default_turns[0]);
+                let mut node_acts = [0.0f64; MAX_NODES];
+                let hot = m_web_gen.cache.as_deref().unwrap().hot_nodes_slice();
+                for i in 0..n_web_land {
+                    node_acts[i] = sc[usize::from(hot[i].cpg_slot)];
+                }
+                m_web_gen.dispatch_general(
+                    n_web_land,
+                    true,
+                    &node_acts[..n_web_land],
+                    &land_envs[0],
+                );
+                let [q0, q1, q2, q3] = &mut qs_web;
+                let _ = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+                    q0,
+                    q1,
+                    q2,
+                    q3,
+                    &g_web_land,
+                    &g_web_land,
+                    &g_web_land,
+                    &g_web_land,
+                    &acts,
+                    default_scales[0],
+                    default_turns[0],
+                    &land_envs[0],
+                    &acts,
+                    default_scales[1],
+                    default_turns[1],
+                    &land_envs[1],
+                    &acts,
+                    default_scales[2],
+                    default_turns[2],
+                    &land_envs[2],
+                    &acts,
+                    default_scales[3],
+                    default_turns[3],
+                    &land_envs[3],
+                );
+            }
+            for k in 0..n_web_land {
+                for d in 0..3 {
+                    assert_eq!(m_web_drv.pos[k][d].to_bits(), m_web_gen.pos[k][d].to_bits());
+                    assert_eq!(m_web_drv.velocity[k][d].to_bits(), m_web_gen.velocity[k][d].to_bits());
+                    assert_eq!(qs_web[0].pos[k][d].to_bits(), m_web_gen.pos[k][d].to_bits());
+                    assert_eq!(qs_web[0].velocity[k][d].to_bits(), m_web_gen.velocity[k][d].to_bits());
+                }
+            }
+
+            // 9e. Submerged wet webbed tensor preservation (`normal * normal^T` 3x3 added mass):
+            // must agree 0-ULP across `ground_mu = 0.0` (`step_3d_driven_cpg_bounds`), `ground_mu = 0.5`,
+            // `dispatch_general`, SSE2 fallback, and 4-wide AVX2 quad (`USE_AIR = false`).
+            {
+                let wet_envs: [StepEnv; 4] = std::array::from_fn(|l| {
+                    let mut env = fluid_env(1025.0, 1e-3 + 2e-4 * l as f64, [0.12 * (l as f64 + 1.0), -0.07 * l as f64, 0.0]);
+                    env.sea_level_m = 0.0;
+                    env.ground_z_m = -6.0 - 0.2 * l as f64;
+                    env.ground_mu = 0.0;
+                    env.gravity_ms2 = 9.81;
+                    env
+                });
+                let mut wet_env_mu5 = wet_envs[0];
+                wet_env_mu5.ground_mu = 0.5;
+                let mut m_wet_mu0 = make_n_node_body(&g_web_land, n_web_land, [0.0, 0.0, -2.5], 0.25);
+                for v in m_wet_mu0.velocity.iter_mut().take(n_web_land) {
+                    *v = [0.14, -0.09, -0.04];
+                }
+                let k_wet = m_wet_mu0
+                    .pelagic_pair_keys(&g_web_land, n_web_land, wet_envs[0].ground_z_m, wet_envs[0].sea_level_m)
+                    .expect("submerged webbed organism must admit into pelagic_pair_keys");
+                assert_ne!(k_wet.0 & (1u32 << 8), 0, "expected bit 8 (n_webs > 0)");
+                assert_eq!(k_wet.0 & (1u32 << 31), 0, "expected bit 31 clear for wet webbed");
+                let mut m_wet_mu5 = m_wet_mu0.clone();
+                let mut m_wet_gen = m_wet_mu0.clone();
+                let mut m_wet_sse0 = m_wet_mu0.clone();
+                let mut m_wet_sse1 = make_n_node_body(&g_web_land, n_web_land, [0.05, -0.04, -2.7], 0.85);
+                let mut qs_wet = [
+                    m_wet_mu0.clone(),
+                    m_wet_sse1.clone(),
+                    make_n_node_body(&g_web_land, n_web_land, [-0.07, 0.06, -2.9], -0.55),
+                    make_n_node_body(&g_web_land, n_web_land, [0.03, 0.09, -3.1], 1.45),
+                ];
+                m_wet_sse0.ensure_cache(&g_web_land, n_web_land);
+                m_wet_sse1.ensure_cache(&g_web_land, n_web_land);
+                for l in 0..4 {
+                    qs_wet[l].ensure_cache(&g_web_land, n_web_land);
+                }
+                for tick in 0..8 {
+                    let phase = 0.17 * tick as f64;
+                    let acts: [f64; 8] = std::array::from_fn(|k| {
+                        (default_cpgs[0][k] * libm::cos(phase) + 0.07 * k as f64 * libm::sin(phase))
+                            .clamp(-1.0, 1.0)
+                    });
+                    let r0 = m_wet_mu0.step_3d_driven_cpg_bounds(
+                        &g_web_land,
+                        &acts,
+                        default_scales[0],
+                        default_turns[0],
+                        &wet_envs[0],
+                    );
+                    let r5 = m_wet_mu5.step_3d_driven_cpg_bounds(
+                        &g_web_land,
+                        &acts,
+                        default_scales[0],
+                        default_turns[0],
+                        &wet_env_mu5,
+                    );
+                    for d in 0..3 {
+                        assert_eq!(r0.0[d].to_bits(), r5.0[d].to_bits(), "wet web mu0 vs mu5 t{tick} d{d}");
+                    }
+                    m_wet_gen.ensure_cache(&g_web_land, n_web_land);
+                    let sc: [f64; 8] = std::array::from_fn(|k| acts[k] * default_scales[0]);
+                    m_wet_gen.update_hinges_cpg(n_web_land, &sc, default_turns[0]);
+                    let mut node_acts = [0.0f64; MAX_NODES];
+                    let hot = m_wet_gen.cache.as_deref().unwrap().hot_nodes_slice();
+                    for i in 0..n_web_land {
+                        node_acts[i] = sc[usize::from(hot[i].cpg_slot)];
+                    }
+                    m_wet_gen.dispatch_general(
+                        n_web_land,
+                        true,
+                        &node_acts[..n_web_land],
+                        &wet_envs[0],
+                    );
+                    let (rp0, _) = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+                        &mut m_wet_sse0,
+                        &mut m_wet_sse1,
+                        &g_web_land,
+                        &g_web_land,
+                        &acts,
+                        default_scales[0],
+                        default_turns[0],
+                        &wet_envs[0],
+                        &acts,
+                        default_scales[1],
+                        default_turns[1],
+                        &wet_envs[1],
+                    );
+                    let [q0, q1, q2, q3] = &mut qs_wet;
+                    let rq = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+                        q0,
+                        q1,
+                        q2,
+                        q3,
+                        &g_web_land,
+                        &g_web_land,
+                        &g_web_land,
+                        &g_web_land,
+                        &acts,
+                        default_scales[0],
+                        default_turns[0],
+                        &wet_envs[0],
+                        &acts,
+                        default_scales[1],
+                        default_turns[1],
+                        &wet_envs[1],
+                        &acts,
+                        default_scales[2],
+                        default_turns[2],
+                        &wet_envs[2],
+                        &acts,
+                        default_scales[3],
+                        default_turns[3],
+                        &wet_envs[3],
+                    );
+                    assert_eq!(rp0.0.map(f64::to_bits), r0.0.map(f64::to_bits));
+                    assert_eq!(rq[0].0.map(f64::to_bits), r0.0.map(f64::to_bits));
+                }
+                for k in 0..n_web_land {
+                    for d in 0..3 {
+                        assert_eq!(m_wet_mu0.pos[k][d].to_bits(), m_wet_gen.pos[k][d].to_bits());
+                        assert_eq!(m_wet_mu0.velocity[k][d].to_bits(), m_wet_gen.velocity[k][d].to_bits());
+                        assert_eq!(m_wet_mu5.pos[k][d].to_bits(), m_wet_gen.pos[k][d].to_bits());
+                        assert_eq!(m_wet_mu5.velocity[k][d].to_bits(), m_wet_gen.velocity[k][d].to_bits());
+                        assert_eq!(m_wet_sse0.pos[k][d].to_bits(), m_wet_gen.pos[k][d].to_bits());
+                        assert_eq!(m_wet_sse0.velocity[k][d].to_bits(), m_wet_gen.velocity[k][d].to_bits());
+                        assert_eq!(qs_wet[0].pos[k][d].to_bits(), m_wet_gen.pos[k][d].to_bits());
+                        assert_eq!(qs_wet[0].velocity[k][d].to_bits(), m_wet_gen.velocity[k][d].to_bits());
+                    }
+                }
+            }
+
+            // 9f. Zero-gravity high-altitude webbed aerial body (`z_floor + 1.5 m`, `ground_mu = 0`):
+            // must also route 0-ULP to `dispatch_general` (`normal * normal^T` 3x3 added mass).
+            let mut env_web_hi = free_envs[0];
+            env_web_hi.gravity_ms2 = 0.0;
+            env_web_hi.wind = [0.0, 0.12, 0.0];
+            let mut m_web_hi_drv =
+                make_n_node_body(&g_web_land, n_web_land, [0.0, 0.0, 3.5], 0.25);
+            for k in 0..n_web_land {
+                assert!(m_web_hi_drv.pos[k][2] - m_web_hi_drv.radii[k] > env_web_hi.ground_z_m + 1.0);
+                m_web_hi_drv.velocity[k] = [0.25, -0.35, -0.15];
+            }
+            let mut m_web_hi_gen = m_web_hi_drv.clone();
+            let web_acts = [0.15f64; MAX_NODES];
+            for _ in 0..4 {
+                m_web_hi_drv.step_3d_driven(
+                    &g_web_land,
+                    &web_acts[..n_web_land],
+                    default_turns[0],
+                    &env_web_hi,
+                );
+                m_web_hi_gen.ensure_cache(&g_web_land, n_web_land);
+                m_web_hi_gen.update_hinges(n_web_land, &web_acts[..n_web_land], default_turns[0]);
+                m_web_hi_gen.dispatch_general(
+                    n_web_land,
+                    true,
+                    &web_acts[..n_web_land],
+                    &env_web_hi,
+                );
+            }
+            for k in 0..n_web_land {
+                for d in 0..3 {
+                    assert_eq!(
+                        m_web_hi_drv.pos[k][d].to_bits(),
+                        m_web_hi_gen.pos[k][d].to_bits()
+                    );
+                    assert_eq!(
+                        m_web_hi_drv.velocity[k][d].to_bits(),
+                        m_web_hi_gen.velocity[k][d].to_bits()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dry_land_webbed_quad_f64x4_matches_scalar_bit_exact() {
+        #[cfg(target_arch = "x86_64")]
+        eprintln!("avx2_available={}", crate::simd4::avx2_available());
+
+        let make_n_node_body = |g: &Graph, n: usize, pos: [f64; 3], yaw: f64| -> Mechanics {
+            let mut m = Mechanics::default();
+            m.swim_pitched = rest_body_axis(g, n)[2].abs() > 0.5;
+            for _ in 0..n {
+                m.append_with_yaw(g, [0.0; 3], yaw);
+            }
+            let c = m.center();
+            m.translate([pos[0] - c[0], pos[1] - c[1], pos[2] - c[2]]);
+            m
+        };
+        let assert_quad_bit_exact = |label: &str,
+                                     g: &Graph,
+                                     mut ms_init: [Mechanics; 4],
+                                     envs: [&StepEnv; 4],
+                                     cpgs: [[f64; 8]; 4],
+                                     scales: [f64; 4],
+                                     turns: [f64; 4],
+                                     ticks: usize|
+         -> [Mechanics; 4] {
+            let nl = ms_init[0].pos.len().min(g.nodes.len()).min(MAX_NODES);
+            for l in 0..4 {
+                ms_init[l].ensure_cache(g, nl);
+            }
+            let [s0, s1, s2, s3] = ms_init.clone();
+            let mut ss = [s0, s1, s2, s3];
+            let mut qs = ms_init;
+            for tick in 0..ticks {
+                let phase = 0.19 * tick as f64;
+                let mut acts = [[0.0f64; 8]; 4];
+                for l in 0..4 {
+                    for k in 0..8 {
+                        let s = if l % 2 == 0 { 1.0 } else { -1.0 };
+                        acts[l][k] = (cpgs[l][k] * libm::cos(phase + 0.31 * l as f64)
+                            + s * 0.09 * k as f64 * libm::sin(phase))
+                        .clamp(-1.0, 1.0);
+                    }
+                }
+                let rs = [
+                    ss[0].step_3d_driven_cpg_bounds(g, &acts[0], scales[0], turns[0], envs[0]),
+                    ss[1].step_3d_driven_cpg_bounds(g, &acts[1], scales[1], turns[1], envs[1]),
+                    ss[2].step_3d_driven_cpg_bounds(g, &acts[2], scales[2], turns[2], envs[2]),
+                    ss[3].step_3d_driven_cpg_bounds(g, &acts[3], scales[3], turns[3], envs[3]),
+                ];
+                let [q0, q1, q2, q3] = &mut qs;
+                let rq = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+                    q0, q1, q2, q3, g, g, g, g, &acts[0], scales[0], turns[0], envs[0], &acts[1],
+                    scales[1], turns[1], envs[1], &acts[2], scales[2], turns[2], envs[2],
+                    &acts[3], scales[3], turns[3], envs[3],
+                );
+                for l in 0..4 {
+                    let (r_s, r_q, ms, mq) = (rs[l], rq[l], &ss[l], &qs[l]);
+                    for d in 0..3 {
+                        assert_eq!(r_q.0[d].to_bits(), r_s.0[d].to_bits(), "{label} l{l} t{tick} d{d}");
+                    }
+                    assert_eq!(r_q.1.map(f64::to_bits), r_s.1.map(f64::to_bits), "{label} l{l} t{tick} yaw");
+                    assert_eq!(r_q.2.to_bits(), r_s.2.to_bits(), "{label} l{l} t{tick} fwd");
+                    assert_eq!(r_q.3.to_bits(), r_s.3.to_bits(), "{label} l{l} t{tick} zlo");
+                    assert_eq!(r_q.4.to_bits(), r_s.4.to_bits(), "{label} l{l} t{tick} zhi");
+                    assert_eq!(mq.last_contact_normal_n.to_bits(), ms.last_contact_normal_n.to_bits(), "{label} l{l} t{tick} normal");
+                    assert_eq!(mq.last_buoyancy_n.to_bits(), ms.last_buoyancy_n.to_bits(), "{label} l{l} t{tick} buoy");
+                    for k in 0..mq.pos.len() {
+                        for d in 0..3 {
+                            assert_eq!(mq.pos[k][d].to_bits(), ms.pos[k][d].to_bits(), "{label} l{l} t{tick} pos[{k}][{d}]");
+                            assert_eq!(mq.velocity[k][d].to_bits(), ms.velocity[k][d].to_bits(), "{label} l{l} t{tick} vel[{k}][{d}]");
+                        }
+                        assert_eq!(mq.radii[k].to_bits(), ms.radii[k].to_bits(), "{label} l{l} t{tick} rad[{k}]");
+                    }
+                    let rc_s = ms.cache.as_deref().unwrap().last_rot;
+                    let rc_q = mq.cache.as_deref().unwrap().last_rot;
+                    for r in 0..3 {
+                        for c in 0..3 {
+                            assert_eq!(rc_q[r][c].to_bits(), rc_s[r][c].to_bits(), "{label} l{l} t{tick} rot[{r}][{c}]");
+                        }
+                    }
+                    assert_eq!(
+                        mq.cached_rot.map(|m| m.map(|r| r.map(f64::to_bits))),
+                        ms.cached_rot.map(|m| m.map(|r| r.map(f64::to_bits))),
+                        "{label} l{l} t{tick} cached_rot"
+                    );
+                    assert_eq!(mq.substep_guard_entries, ms.substep_guard_entries);
+                    assert_eq!(mq.substep_clamp_count, ms.substep_clamp_count);
+                    assert_eq!(mq.substep_nonfinite_recoveries, ms.substep_nonfinite_recoveries);
+                }
+            }
+            qs
+        };
+
+        let land_envs: [StepEnv; 4] = std::array::from_fn(|l| {
+            let mut env = fluid_env(1025.0, 1e-3, [0.0; 3]);
+            env.air = MediumProps::air(0.6);
+            env.sea_level_m = 0.0;
+            env.ground_z_m = 2.0 + 0.05 * l as f64;
+            env.ground_mu = 0.78;
+            env.gravity_ms2 = 9.81;
+            env.wind = [0.15 * (l as f64 + 1.0), -0.09 * l as f64, 0.02];
+            env
+        });
+        let make_cpg = |seed: f64| -> [f64; 8] {
+            std::array::from_fn(|k| libm::sin(seed + 0.61 * k as f64))
+        };
+        let cpgs = [make_cpg(0.2), make_cpg(0.9), make_cpg(1.7), make_cpg(2.5)];
+        let scales = [0.85, 0.72, 0.90, 0.65];
+        let turns = [0.18, -0.22, 0.07, -0.15];
+
+        let fixtures = eight_form_fixtures();
+        let mut tested = 0usize;
+        let mut hm_counts = [0usize; 3];
+        let mut tested_hydro = 0usize;
+        let try_graph = |label: &str, g: &Graph| -> Option<(usize, bool)> {
+            let n = g.nodes.len();
+            if n < 3 || n > INLINE_NODES || g.webs.is_empty() || g.webs.len() > INLINE_WEBS {
+                return None;
+            }
+            let mut ms = [
+                make_n_node_body(g, n, [0.02, -0.03, land_envs[0].ground_z_m + 0.008], 0.15),
+                make_n_node_body(g, n, [-0.04, 0.05, land_envs[1].ground_z_m + 0.011], 0.75),
+                make_n_node_body(g, n, [0.06, 0.02, land_envs[2].ground_z_m + 0.006], -0.60),
+                make_n_node_body(g, n, [-0.03, -0.05, land_envs[3].ground_z_m + 0.015], 1.40),
+            ];
+            for (l, m) in ms.iter_mut().enumerate() {
+                m.ensure_cache(g, n);
+                for v in m.velocity.iter_mut().take(n) {
+                    *v = [0.12 - 0.03 * l as f64, -0.08 + 0.02 * l as f64, 0.0];
+                }
+            }
+            let key = ms[0].single_medium_pair_keys(
+                g, n, land_envs[0].ground_z_m, land_envs[0].sea_level_m, land_envs[0].ground_mu, land_envs[0].gravity_ms2,
+            )?;
+            assert_ne!(key.0 & (1u32 << 8), 0);
+            assert_ne!(key.0 & (1u32 << 31), 0);
+            let hm = if (key.0 & (1u32 << 11)) != 0 {
+                1
+            } else if (key.0 & (0xFFFFu32 << 12)) != 0 {
+                2
+            } else {
+                0
+            };
+            let is_hydro = ms[0].cache.as_deref().unwrap().any_hydro;
+            let qs_out = assert_quad_bit_exact(
+                label, g, ms, [&land_envs[0], &land_envs[1], &land_envs[2], &land_envs[3]],
+                cpgs, scales, turns, 32,
+            );
+            assert!(
+                qs_out[0].last_contact_normal_n > 0.0,
+                "{label} expected positive dry ground contact normal"
+            );
+            Some((hm, is_hydro))
+        };
+
+        for (name, genome) in &fixtures {
+            let g = develop(genome, 1.0, 0.0);
+            if let Some((hm, is_hydro)) = try_graph(&format!("fixture_{name}"), &g) {
+                tested += 1;
+                hm_counts[hm] += 1;
+                if is_hydro {
+                    tested_hydro += 1;
+                }
+            }
+        }
+        let web_founders: Vec<&protocol::Genome> = fixtures
+            .iter()
+            .filter_map(|(_, gn)| {
+                let g = develop(gn, 1.0, 0.0);
+                if !g.webs.is_empty() { Some(gn) } else { None }
+            })
+            .collect();
+        for seed in 0u64..400 {
+            if tested >= 10 && hm_counts[0] > 0 && hm_counts[1] > 0 && tested_hydro > 0 {
+                break;
+            }
+            let mut gn = web_founders[(seed as usize) % web_founders.len()].clone();
+            for step in 0..(1 + (seed % 14)) {
+                crate::development::mutate(
+                    &mut gn,
+                    0x7EBB_EA00u64.wrapping_add(seed),
+                    step,
+                    seed * 31 + step,
+                    0.35,
+                );
+            }
+            let g = develop(&gn, 0.85 + 0.1 * ((seed % 3) as f64), 0.0);
+            if let Some((hm, is_hydro)) = try_graph(&format!("evolved_web_{seed}"), &g) {
+                tested += 1;
+                hm_counts[hm] += 1;
+                if is_hydro {
+                    tested_hydro += 1;
+                }
+            }
+        }
+        eprintln!(
+            "dry_land_webbed_tested={tested} hm0={} hm1={} hm2={} hydro={tested_hydro}",
+            hm_counts[0], hm_counts[1], hm_counts[2]
+        );
+        assert!(tested >= 4, "expected >= 4 webbed dry-land bodies tested");
+
+        // Mixed-lane beach-edge air-dip fallback (`ground_z_m == sea_level_m` in lane 1)
+        // + extreme velocity substep clamp in lane 2.
+        let g0 = develop(&fixtures[0].1, 1.0, 0.0);
+        let n0 = g0.nodes.len();
+        let mut beach_envs = land_envs;
+        beach_envs[1].ground_z_m = beach_envs[1].sea_level_m;
+        let mut ms_mix = [
+            make_n_node_body(&g0, n0, [0.0, 0.0, beach_envs[0].ground_z_m + 0.008], 0.2),
+            make_n_node_body(&g0, n0, [0.0, 0.0, beach_envs[1].ground_z_m + 0.004], -0.4),
+            make_n_node_body(&g0, n0, [0.0, 0.0, beach_envs[2].ground_z_m + 0.015], 0.9),
+            make_n_node_body(&g0, n0, [0.0, 0.0, beach_envs[3].ground_z_m + 0.012], 1.7),
+        ];
+        ms_mix[2].velocity[0] = [0.0, 30.0, -5.0];
+        let q_mix = assert_quad_bit_exact(
+            "beach_and_clamp_mixed", &g0, ms_mix,
+            [&beach_envs[0], &beach_envs[1], &beach_envs[2], &beach_envs[3]],
+            cpgs, scales, turns, 8,
+        );
+        assert!(q_mix[2].substep_clamp_count > 0, "lane 2 must trigger substep clamp");
+    }
+
+    #[test]
+    fn dry_floor_vacuum_contact_normal_and_coulomb_friction_exact() {
+        let g = chain_graph(2);
+        let n = 2;
+        let z_floor = 2.0 + 0.005;
+        let mut base = Mechanics::from_graph(&g, [0.0, 0.0, z_floor]);
+        base.mass = vec![0.5, 0.5];
+        base.cache = None;
+        base.ensure_cache(&g, n);
+        assert!((base.total_mass() - 1.0).abs() < 1e-12);
+
+        let env = StepEnv {
+            water: MediumProps::water(),
+            air: MediumProps::vacuum(),
+            sea_level_m: 0.0,
+            ground_z_m: 2.0,
+            ground_mu: 0.5,
+            gravity_ms2: 8.0,
+            current: [0.0; 3],
+            wind: [0.0; 3],
+        };
+        let zero_cpg = [0.0; 8];
+        let zero_acts = [0.0; 2];
+
+        let run_all_4_paths = |seed_m: Mechanics| -> [Mechanics; 4] {
+            let mut m_scalar = seed_m.clone();
+            m_scalar.step_3d_driven(&g, &zero_acts, 0.0, &env);
+
+            let mut m_general = seed_m.clone();
+            m_general.ensure_cache(&g, n);
+            m_general.update_hinges(n, &zero_acts, 0.0);
+            m_general.dispatch_general(n, false, &zero_acts, &env);
+
+            let mut m_pair0 = seed_m.clone();
+            let mut m_pair1 = seed_m.clone();
+            let _ = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+                &mut m_pair0, &mut m_pair1, &g, &g,
+                &zero_cpg, 1.0, 0.0, &env,
+                &zero_cpg, 1.0, 0.0, &env,
+            );
+
+            let mut q0 = seed_m.clone();
+            let mut q1 = seed_m.clone();
+            let mut q2 = seed_m.clone();
+            let mut q3 = seed_m;
+            let _ = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+                &mut q0, &mut q1, &mut q2, &mut q3,
+                &g, &g, &g, &g,
+                &zero_cpg, 1.0, 0.0, &env,
+                &zero_cpg, 1.0, 0.0, &env,
+                &zero_cpg, 1.0, 0.0, &env,
+                &zero_cpg, 1.0, 0.0, &env,
+            );
+
+            [m_scalar, m_general, m_pair0, q0]
+        };
+
+        // Part A: 1 kg resting on dry floor in vacuum with g = 8.0 => 8.0 N normal (not 16.0 N).
+        let static_res = run_all_4_paths(base.clone());
+        for (idx, m) in static_res.iter().enumerate() {
+            assert!(
+                (m.last_contact_normal_n - 8.0).abs() < 1e-9,
+                "path {idx}: expected 8.0 N normal force, got {}",
+                m.last_contact_normal_n
+            );
+            assert_eq!(
+                m.last_contact_normal_n.to_bits(),
+                static_res[0].last_contact_normal_n.to_bits(),
+                "path {idx} normal must match scalar 0-ULP"
+            );
+            for k in 0..n {
+                assert!((m.pos[k][2] - z_floor).abs() < 1e-12);
+                for d in 0..3 {
+                    assert_eq!(m.pos[k][d].to_bits(), static_res[0].pos[k][d].to_bits());
+                    assert_eq!(m.velocity[k][d].to_bits(), static_res[0].velocity[k][d].to_bits());
+                }
+            }
+        }
+
+        // Part B: vx = 1.0 m/s, mu = 0.5, g = 8.0, DT = 1/32 => vx = 1.0 - mu*g*DT = 0.875 m/s (not 0.75 m/s).
+        let expected_vx = 1.0 - env.ground_mu * env.gravity_ms2 * DT;
+        let mut slip_init = base;
+        for v in &mut slip_init.velocity {
+            *v = [1.0, 0.0, 0.0];
+        }
+        let slip_res = run_all_4_paths(slip_init);
+        for (idx, m) in slip_res.iter().enumerate() {
+            assert!(
+                (m.last_contact_normal_n - 8.0).abs() < 1e-9,
+                "slip path {idx}: expected 8.0 N normal force, got {}",
+                m.last_contact_normal_n
+            );
+            assert_eq!(
+                m.last_contact_normal_n.to_bits(),
+                slip_res[0].last_contact_normal_n.to_bits()
+            );
+            for k in 0..n {
+                assert!(
+                    (m.velocity[k][0] - expected_vx).abs() < 1e-9,
+                    "slip path {idx} node {k}: expected vx = {expected_vx} m/s, got {}",
+                    m.velocity[k][0]
+                );
+                for d in 0..3 {
+                    assert_eq!(m.pos[k][d].to_bits(), slip_res[0].pos[k][d].to_bits());
+                    assert_eq!(m.velocity[k][d].to_bits(), slip_res[0].velocity[k][d].to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zero_g_high_speed_inclined_link_and_hydro_contraction_respect_bed() {
+        // Part A (Astra v7 #1): 15 mm inclined 45 deg downward link, 0.5 kg nodes, r=5 mm,
+        // horizontal vx=300 m/s in still water (`rho=1000, mu=0.001`, zero-g) must not tunnel bed.
+        let mut g_inc = chain_graph(2);
+        let d = 0.015 * std::f64::consts::FRAC_1_SQRT_2;
+        g_inc.nodes[1].rest = [d, 0.0, -d];
+        let mut m_inc = Mechanics::from_graph(&g_inc, [0.0, 0.0, -1998.98]);
+        m_inc.mass = vec![0.5, 0.5];
+        m_inc.cache = None;
+        for v in &mut m_inc.velocity {
+            *v = [300.0, 0.0, 0.0];
+        }
+        let mut env_inc = fluid_env(1000.0, 0.001, [0.0; 3]);
+        env_inc.ground_z_m = -2000.0;
+        env_inc.sea_level_m = 0.0;
+        env_inc.gravity_ms2 = 0.0;
+        env_inc.ground_mu = 0.0;
+        m_inc.step_3d_driven(&g_inc, &[0.0, 0.0], 0.0, &env_inc);
+        for k in 0..2 {
+            assert!(
+                m_inc.pos[k][2] >= -2000.0 + m_inc.radii[k] - 1e-12,
+                "Part A inclined high-speed node {k} tunneled bed: z={} < {}",
+                m_inc.pos[k][2],
+                -2000.0 + m_inc.radii[k]
+            );
+        }
+
+        // Part B (Astra v7 #3): Hydrostatic contraction (`15 mm -> 13.2 mm`, r grows `5 mm -> ~5.330 mm`)
+        // on bed must re-clamp pos above `-2000.0 + radii[k]` across general, scalar, SSE2, and AVX2.
+        let mut g_h = chain_graph(2);
+        g_h.nodes[1].tissue = [0.0; TISSUE_COUNT];
+        g_h.nodes[1].tissue[tissue::HYDRO] = 1.0;
+        g_h.nodes[1].mineral = 0.0;
+        g_h.nodes[1].radius_m = 0.005;
+        let bed_z = -2000.0 + 0.005;
+        let base_h = Mechanics::from_graph(&g_h, [0.0, 0.0, bed_z]);
+        let cpg_contract = [0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let acts_contract = [0.0, -1.0];
+
+        // B1: Zero-g general (`ground_mu = 0.5`) and zero-g scalar pelagic (`ground_mu = 0.0`,
+        // explicitly verified bit-identical to direct `dispatch_pelagic`).
+        for &(mu_val, tag) in &[(0.5, "zero_g_general"), (0.0, "zero_g_pelagic")] {
+            let mut m = base_h.clone();
+            let mut env_b = fluid_env(1025.0, 1e-3, [0.0; 3]);
+            env_b.ground_z_m = -2000.0;
+            env_b.sea_level_m = 0.0;
+            env_b.gravity_ms2 = 0.0;
+            env_b.ground_mu = mu_val;
+            m.step_3d_driven(&g_h, &acts_contract, 0.0, &env_b);
+            assert!(
+                m.radii[1] > 0.0053,
+                "{tag}: expected hydro radius growth > 5.3 mm, got {}",
+                m.radii[1]
+            );
+            for k in 0..2 {
+                assert!(
+                    m.pos[k][2] >= -2000.0 + m.radii[k] - 1e-12,
+                    "{tag} node {k} penetrated bed after hydro update: z={} < {}",
+                    m.pos[k][2],
+                    -2000.0 + m.radii[k]
+                );
+            }
+            let v_rest_hydro = 0.005 * 0.005 * 0.015;
+            let dx_b1 = sub3(m.pos[1], m.pos[0]);
+            let live_l_b1 = libm::sqrt(dot3(dx_b1, dx_b1));
+            let vol_b1 = m.radii[1] * m.radii[1] * live_l_b1;
+            assert!(
+                (vol_b1 / v_rest_hydro - 1.0).abs() < 1e-12,
+                "{tag}: hydro volume drifted after bed clamp: vol={vol_b1} vs {v_rest_hydro} (r={}, L={live_l_b1})",
+                m.radii[1]
+            );
+            if mu_val == 0.0 {
+                let mut m_pel = base_h.clone();
+                m_pel.ensure_cache(&g_h, 2);
+                m_pel.update_hinges(2, &acts_contract, 0.0);
+                m_pel.dispatch_pelagic(2, false, false, false, &acts_contract, &env_b);
+                assert_eq!(m.radii[1].to_bits(), m_pel.radii[1].to_bits());
+                for k in 0..2 {
+                    for d in 0..3 {
+                        assert_eq!(m.pos[k][d].to_bits(), m_pel.pos[k][d].to_bits());
+                        assert_eq!(m.velocity[k][d].to_bits(), m_pel.velocity[k][d].to_bits());
+                    }
+                }
+            }
+        }
+
+        // B2: Submerged gravity (`g = 9.81`) scalar vs SSE2 pair vs AVX2 quad 0-ULP parity + bed clamp.
+        let mut env_g = fluid_env(1025.0, 1e-3, [0.0; 3]);
+        env_g.ground_z_m = -2000.0;
+        env_g.sea_level_m = 0.0;
+        env_g.gravity_ms2 = 9.81;
+        env_g.ground_mu = 0.0;
+
+        let mut ms = base_h.clone();
+        ms.ensure_cache(&g_h, 2);
+        let rs = ms.step_3d_driven_cpg_bounds(&g_h, &cpg_contract, 1.0, 0.0, &env_g);
+
+        let mut p0 = base_h.clone();
+        let mut p1 = base_h.clone();
+        p0.ensure_cache(&g_h, 2);
+        p1.ensure_cache(&g_h, 2);
+        let (rp0, _) = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+            &mut p0, &mut p1, &g_h, &g_h, &cpg_contract, 1.0, 0.0, &env_g, &cpg_contract, 1.0,
+            0.0, &env_g,
+        );
+
+        let mut q0 = base_h.clone();
+        let mut q1 = base_h.clone();
+        let mut q2 = base_h.clone();
+        let mut q3 = base_h;
+        q0.ensure_cache(&g_h, 2);
+        q1.ensure_cache(&g_h, 2);
+        q2.ensure_cache(&g_h, 2);
+        q3.ensure_cache(&g_h, 2);
+        let rq = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+            &mut q0, &mut q1, &mut q2, &mut q3, &g_h, &g_h, &g_h, &g_h, &cpg_contract, 1.0, 0.0,
+            &env_g, &cpg_contract, 1.0, 0.0, &env_g, &cpg_contract, 1.0, 0.0, &env_g,
+            &cpg_contract, 1.0, 0.0, &env_g,
+        );
+
+        assert!(ms.radii[1] > 0.0053, "submerged hydro radius={}", ms.radii[1]);
+        assert!(rs.3 >= -2000.0 - 1e-12, "reported z_lo penetrated bed: {}", rs.3);
+        let v_rest_b2 = 0.005 * 0.005 * 0.015;
+        let dx_b2 = sub3(ms.pos[1], ms.pos[0]);
+        let live_l_b2 = libm::sqrt(dot3(dx_b2, dx_b2));
+        let vol_b2 = ms.radii[1] * ms.radii[1] * live_l_b2;
+        assert!(
+            (vol_b2 / v_rest_b2 - 1.0).abs() < 1e-12,
+            "B2 hydro volume drifted after bed clamp: vol={vol_b2} vs {v_rest_b2} (r={}, L={live_l_b2})",
+            ms.radii[1]
+        );
+        assert_eq!(rp0.3.to_bits(), rs.3.to_bits(), "pair z_lo must match scalar 0-ULP");
+        assert_eq!(rq[0].3.to_bits(), rs.3.to_bits(), "quad z_lo must match scalar 0-ULP");
+        for (tag, mm, rm) in [("pair", &p0, rp0), ("quad", &q0, rq[0])] {
+            for d in 0..3 {
+                assert_eq!(rm.0[d].to_bits(), rs.0[d].to_bits(), "{tag} delta[{d}]");
+            }
+            for k in 0..2 {
+                assert!(
+                    mm.pos[k][2] >= -2000.0 + mm.radii[k] - 1e-12,
+                    "{tag} node {k} penetrated bed: z={} < {}",
+                    mm.pos[k][2],
+                    -2000.0 + mm.radii[k]
+                );
+                assert_eq!(mm.radii[k].to_bits(), ms.radii[k].to_bits(), "{tag} radii[{k}]");
+                for d in 0..3 {
+                    assert_eq!(mm.pos[k][d].to_bits(), ms.pos[k][d].to_bits(), "{tag} pos[{k}][{d}]");
+                    assert_eq!(
+                        mm.velocity[k][d].to_bits(),
+                        ms.velocity[k][d].to_bits(),
+                        "{tag} vel[{k}][{d}]"
+                    );
+                }
+            }
+        }
+
+        // B3: Free-surface horizontal hydro fixture at z = -0.005 m (`sea_level_m = 0.0`, bed far below):
+        // radial growth past 0.0053 m must emerge cleanly into air (zero artificial downward teleport
+        // under a fake sea-surface ceiling) while staying bit-identical across General, Scalar, SSE2, and AVX2.
+        {
+            let base_ceil = Mechanics::from_graph(&g_h, [0.0, 0.0, -0.005]);
+            let mut m_gen0 = base_ceil.clone();
+            let mut env_c_gen = fluid_env(1025.0, 1e-3, [0.0; 3]);
+            env_c_gen.ground_z_m = -2000.0;
+            env_c_gen.sea_level_m = 0.0;
+            env_c_gen.gravity_ms2 = 0.0;
+            env_c_gen.ground_mu = 0.5;
+            m_gen0.step_3d_driven(&g_h, &acts_contract, 0.0, &env_c_gen);
+
+            let mut m_drv0 = base_ceil.clone();
+            let mut env_c_pel = env_c_gen;
+            env_c_pel.ground_mu = 0.0;
+            m_drv0.step_3d_driven(&g_h, &acts_contract, 0.0, &env_c_pel);
+
+            let mut m_pel0 = base_ceil.clone();
+            m_pel0.ensure_cache(&g_h, 2);
+            m_pel0.update_hinges(2, &acts_contract, 0.0);
+            m_pel0.dispatch_pelagic(2, false, false, false, &acts_contract, &env_c_pel);
+
+            assert!(m_gen0.radii[1] > 0.0053, "free_zero_g radius={}", m_gen0.radii[1]);
+            assert!(
+                m_gen0.pos[1][2] + m_gen0.radii[1] > 0.0,
+                "expanding hydro node must poke freely into air without sea-lid teleport: top={}",
+                m_gen0.pos[1][2] + m_gen0.radii[1]
+            );
+            for (tag, mm) in [
+                ("free_zero_g_general", &m_gen0),
+                ("free_zero_g_driven", &m_drv0),
+                ("free_zero_g_pelagic", &m_pel0),
+            ] {
+                for k in 0..2 {
+                    assert!(
+                        mm.pos[k][2] - mm.radii[k] >= -2000.0 - 1e-12,
+                        "{tag} node {k} breached bed"
+                    );
+                    assert_eq!(mm.radii[k].to_bits(), m_gen0.radii[k].to_bits());
+                    for d in 0..3 {
+                        assert_eq!(mm.pos[k][d].to_bits(), m_gen0.pos[k][d].to_bits());
+                        assert_eq!(mm.velocity[k][d].to_bits(), m_gen0.velocity[k][d].to_bits());
+                    }
+                }
+            }
+
+            let mut env_g_mu05 = env_g;
+            env_g_mu05.ground_mu = 0.5;
+            let mut mg_c = base_ceil.clone();
+            mg_c.ensure_cache(&g_h, 2);
+            let rg_c = mg_c.step_3d_driven_cpg_bounds(&g_h, &cpg_contract, 1.0, 0.0, &env_g_mu05);
+
+            let mut ms_c = base_ceil.clone();
+            ms_c.ensure_cache(&g_h, 2);
+            let rs_c = ms_c.step_3d_driven_cpg_bounds(&g_h, &cpg_contract, 1.0, 0.0, &env_g);
+            let mut p0_c = base_ceil.clone();
+            let mut p1_c = base_ceil.clone();
+            p0_c.ensure_cache(&g_h, 2);
+            p1_c.ensure_cache(&g_h, 2);
+            let (rp0_c, _) = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+                &mut p0_c, &mut p1_c, &g_h, &g_h, &cpg_contract, 1.0, 0.0, &env_g, &cpg_contract,
+                1.0, 0.0, &env_g,
+            );
+            let mut q0_c = base_ceil.clone();
+            let mut q1_c = base_ceil.clone();
+            let mut q2_c = base_ceil.clone();
+            let mut q3_c = base_ceil;
+            q0_c.ensure_cache(&g_h, 2);
+            q1_c.ensure_cache(&g_h, 2);
+            q2_c.ensure_cache(&g_h, 2);
+            q3_c.ensure_cache(&g_h, 2);
+            let rq_c = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+                &mut q0_c, &mut q1_c, &mut q2_c, &mut q3_c, &g_h, &g_h, &g_h, &g_h,
+                &cpg_contract, 1.0, 0.0, &env_g, &cpg_contract, 1.0, 0.0, &env_g, &cpg_contract,
+                1.0, 0.0, &env_g, &cpg_contract, 1.0, 0.0, &env_g,
+            );
+            assert!(ms_c.radii[1] > 0.0053);
+            assert!(rs_c.4 > 0.0, "free-surface buoyancy+growth must emerge freely: z_hi={}", rs_c.4);
+            assert_eq!(rs_c.4.to_bits(), rg_c.4.to_bits());
+            assert_eq!(rp0_c.4.to_bits(), rg_c.4.to_bits());
+            assert_eq!(rq_c[0].4.to_bits(), rg_c.4.to_bits());
+            for (tag, mm) in [
+                ("general_free", &mg_c),
+                ("scalar_free", &ms_c),
+                ("pair_free", &p0_c),
+                ("quad_free", &q0_c),
+            ] {
+                for k in 0..2 {
+                    assert!(
+                        mm.pos[k][2] - mm.radii[k] >= -2000.0 - 1e-12,
+                        "{tag} node {k} breached bed"
+                    );
+                    assert_eq!(mm.radii[k].to_bits(), mg_c.radii[k].to_bits());
+                    for d in 0..3 {
+                        assert_eq!(mm.pos[k][d].to_bits(), mg_c.pos[k][d].to_bits());
+                        assert_eq!(mm.velocity[k][d].to_bits(), mg_c.velocity[k][d].to_bits());
+                    }
+                }
+            }
+
+            let mut m_em = Mechanics::from_graph(&g_h, [0.0, 0.0, 0.02]);
+            let mut env_em = fluid_env(1025.0, 1e-3, [0.0; 3]);
+            env_em.ground_z_m = -2.0;
+            env_em.sea_level_m = 0.0;
+            env_em.gravity_ms2 = 0.0;
+            env_em.ground_mu = 0.5;
+            m_em.step_3d_driven(&g_h, &acts_contract, 0.0, &env_em);
+            assert!(m_em.radii[1] > 0.0053);
+            for k in 0..2 {
+                assert!(m_em.pos[k][2] > 0.0, "emergent node {k} pulled underwater: {}", m_em.pos[k][2]);
+            }
+
+            // B4 (Astra v17 #6, v18 #6, v19 #4): Exact seabed fixed-point hydro solver preserves geometric
+            // `r^2 * L` even below `0.35 * rest_len` AND when `r_hi` / `r_lo` radius bounds bind, including
+            // seabed bisection at `r_lo + 1 ULP` and free-space COM + linear-momentum conservation.
+            for (b4_tag, p_parent, p_child, g_z, exp_r_opt) in [
+                ("interior_dx003", [0.0, 0.0, 0.005], [0.003, 0.0, 0.005], 0.0, Some(0.00880051518)),
+                ("r_hi_dx001", [0.0, 0.0, 0.005], [0.001, 0.0, 0.005], 0.0, Some(0.009)),
+                ("r_hi_seabed_slide", [0.0, 0.0, 0.012], [0.001, 0.0, 0.005], 0.0, Some(0.009)),
+                ("r_lo_dx080", [0.0, 0.0, 0.005], [0.080, 0.0, 0.005], 0.0, Some(0.0025)),
+                ("r_lo_seabed_bisect", [0.0, 0.0, 0.005], [0.080, 0.0, 0.001], 0.0, Some(0.0025)),
+                ("r_lo_freespace_com", [0.0, 0.0, 0.0], [0.080, 0.0, 0.0], -10.0, Some(0.0025)),
+            ] {
+                let mut m_b4 = Mechanics::from_graph(&g_h, [0.0, 0.0, 0.005]);
+                m_b4.pos = vec![p_parent, p_child];
+                m_b4.velocity = vec![[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+                m_b4.ensure_cache(&g_h, 2);
+                let mut rad_b4 = m_b4.radii.clone();
+                Mechanics::update_hydro_radii_cold(
+                    m_b4.cache.as_deref().unwrap(),
+                    &mut m_b4.pos,
+                    Some(&mut m_b4.velocity),
+                    &mut rad_b4,
+                    2,
+                    g_z,
+                );
+                m_b4.radii = rad_b4;
+                if let Some(exp_r) = exp_r_opt {
+                    assert!(
+                        (m_b4.radii[1] - exp_r).abs() < 1e-12,
+                        "B4 {b4_tag} hydro radius expected ~{exp_r}, got {}",
+                        m_b4.radii[1]
+                    );
+                }
+                assert!(
+                    m_b4.pos[0][2] >= g_z + m_b4.radii[0] - 1e-12
+                        && m_b4.pos[1][2] >= g_z + m_b4.radii[1] - 1e-12,
+                    "B4 {b4_tag} penetrated seabed: z=({}, {}) r=({}, {})",
+                    m_b4.pos[0][2],
+                    m_b4.pos[1][2],
+                    m_b4.radii[0],
+                    m_b4.radii[1]
+                );
+                let dx_b4 = sub3(m_b4.pos[1], m_b4.pos[0]);
+                let geom_l_b4 = libm::sqrt(dot3(dx_b4, dx_b4));
+                let vol_b4 = m_b4.radii[1] * m_b4.radii[1] * geom_l_b4;
+                assert!(
+                    (vol_b4 / 3.75e-7 - 1.0).abs() < 1e-12,
+                    "B4 {b4_tag} geometric volume drifted: vol={vol_b4} (r={}, L={geom_l_b4})",
+                    m_b4.radii[1]
+                );
+                if g_z < -5.0 {
+                    let m0 = m_b4.mass[0];
+                    let m1 = m_b4.mass[1];
+                    let mt = m0 + m1;
+                    let com_before = (m0 * p_parent[0] + m1 * p_child[0]) / mt;
+                    let com_after = (m0 * m_b4.pos[0][0] + m1 * m_b4.pos[1][0]) / mt;
+                    let vel_com_after = (m0 * m_b4.velocity[0][0] + m1 * m_b4.velocity[1][0]) / mt;
+                    assert!(
+                        (com_after - com_before).abs() < 1e-15,
+                        "B4 {b4_tag} shifted free-space COM: before={com_before} after={com_after}"
+                    );
+                    assert!(
+                        (vel_com_after - 1.0).abs() < 1e-14,
+                        "B4 {b4_tag} shifted free-space momentum: {vel_com_after}"
+                    );
+                }
+            }
+
+            // Free-space hydro contraction 0-ULP parity & COM/momentum conservation across Scalar, SSE2, and AVX2.
+            let mut m_fs = Mechanics::from_graph(&g_h, [0.0, 0.0, -5.0]);
+            m_fs.pos = vec![[0.0, 0.0, -5.0], [0.080, 0.0, -5.0]];
+            m_fs.velocity = vec![[0.0; 3]; 2];
+            let m0_fs = m_fs.mass[0];
+            let m1_fs = m_fs.mass[1];
+            let mt_fs = m0_fs + m1_fs;
+            let com_before_fs = (m0_fs * 0.0 + m1_fs * 0.080) / mt_fs;
+            let mut env_fs = fluid_env(0.0, 0.0, [0.0; 3]);
+            env_fs.ground_z_m = -10.0;
+            env_fs.sea_level_m = 0.0;
+            env_fs.gravity_ms2 = 0.0;
+            env_fs.ground_mu = 0.0;
+            let cpg_zero = [0.0; 8];
+            let mut fs_s = m_fs.clone();
+            fs_s.ensure_cache(&g_h, 2);
+            let rs_fs = fs_s.step_3d_driven_cpg_bounds(&g_h, &cpg_zero, 0.0, 0.0, &env_fs);
+            let mut fs_p0 = m_fs.clone();
+            let mut fs_p1 = m_fs.clone();
+            fs_p0.ensure_cache(&g_h, 2);
+            fs_p1.ensure_cache(&g_h, 2);
+            let (rp_fs, _) = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+                &mut fs_p0, &mut fs_p1, &g_h, &g_h, &cpg_zero, 0.0, 0.0, &env_fs, &cpg_zero, 0.0, 0.0, &env_fs,
+            );
+            let mut fs_q0 = m_fs.clone();
+            let mut fs_q1 = m_fs.clone();
+            let mut fs_q2 = m_fs.clone();
+            let mut fs_q3 = m_fs;
+            fs_q0.ensure_cache(&g_h, 2);
+            fs_q1.ensure_cache(&g_h, 2);
+            fs_q2.ensure_cache(&g_h, 2);
+            fs_q3.ensure_cache(&g_h, 2);
+            let rq_fs = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+                &mut fs_q0, &mut fs_q1, &mut fs_q2, &mut fs_q3, &g_h, &g_h, &g_h, &g_h,
+                &cpg_zero, 0.0, 0.0, &env_fs, &cpg_zero, 0.0, 0.0, &env_fs,
+                &cpg_zero, 0.0, 0.0, &env_fs, &cpg_zero, 0.0, 0.0, &env_fs,
+            );
+            let dx_fs = sub3(fs_s.pos[1], fs_s.pos[0]);
+            let live_l_fs = libm::sqrt(dot3(dx_fs, dx_fs));
+            let vol_fs = fs_s.radii[1] * fs_s.radii[1] * live_l_fs;
+            assert!(
+                (vol_fs / 3.75e-7 - 1.0).abs() < 1e-12,
+                "free-space hydro volume drifted: vol={vol_fs}"
+            );
+            let com_after_fs = (m0_fs * fs_s.pos[0][0] + m1_fs * fs_s.pos[1][0]) / mt_fs;
+            let vel_com_after_fs = (m0_fs * fs_s.velocity[0][0] + m1_fs * fs_s.velocity[1][0]) / mt_fs;
+            assert!(
+                (com_after_fs - com_before_fs).abs() < 1e-12,
+                "free-space step shifted mass-weighted COM: before={com_before_fs} after={com_after_fs}"
+            );
+            assert!(
+                vel_com_after_fs.abs() < 1e-12,
+                "free-space step created spurious linear momentum: {vel_com_after_fs}"
+            );
+            for (tag, mm, rm) in [("pair_fs", &fs_p0, rp_fs), ("quad_fs", &fs_q0, rq_fs[0])] {
+                for d in 0..3 {
+                    assert_eq!(rm.0[d].to_bits(), rs_fs.0[d].to_bits(), "{tag} delta[{d}]");
+                }
+                for k in 0..2 {
+                    assert_eq!(mm.radii[k].to_bits(), fs_s.radii[k].to_bits());
+                    for d in 0..3 {
+                        assert_eq!(mm.pos[k][d].to_bits(), fs_s.pos[k][d].to_bits(), "{tag} pos[{k}][{d}]");
+                        assert_eq!(mm.velocity[k][d].to_bits(), fs_s.velocity[k][d].to_bits(), "{tag} vel[{k}][{d}]");
+                    }
+                }
+            }
+
+            // B4b (Astra v20 #4): 6-node equal-mass collinear hydro chain spaced 0.080 m (r0=0.005, rest_len=0.015, l_max=0.060)
+            // in free space and on seabed preserves exact volume (< 1e-12 rel err), COM, momentum, and 0-ULP parity.
+            let mut g_h6 = chain_graph(6);
+            for k in 0..6 {
+                g_h6.nodes[k].tissue = [0.0; TISSUE_COUNT];
+                g_h6.nodes[k].tissue[tissue::HYDRO] = 1.0;
+                g_h6.nodes[k].mineral = 0.0;
+                g_h6.nodes[k].radius_m = 0.005;
+            }
+            for &(gz_b4, z_init, b46_tag) in &[
+                (f64::NAN, 0.0, "six_node_freespace"),
+                (-0.0025, 0.005, "six_node_shallow_bed"),
+                (0.0, 0.001, "six_node_seabed_lift"),
+            ] {
+                let mut m6 = Mechanics::from_graph(&g_h6, [0.0, 0.0, z_init]);
+                m6.mass = vec![0.1; 6];
+                m6.cache = None;
+                m6.pos = (0..6).map(|i| [0.080 * i as f64, 0.0, z_init]).collect();
+                m6.velocity = vec![[0.5, 0.0, 0.0]; 6];
+                m6.ensure_cache(&g_h6, 6);
+                let com0: [f64; 3] = [
+                    m6.pos.iter().map(|p| p[0]).sum::<f64>() / 6.0,
+                    m6.pos.iter().map(|p| p[1]).sum::<f64>() / 6.0,
+                    m6.pos.iter().map(|p| p[2]).sum::<f64>() / 6.0,
+                ];
+                let mut rad6 = m6.radii.clone();
+                Mechanics::update_hydro_radii_cold(
+                    m6.cache.as_deref().unwrap(),
+                    &mut m6.pos,
+                    Some(&mut m6.velocity),
+                    &mut rad6,
+                    6,
+                    gz_b4,
+                );
+                m6.radii = rad6;
+                for i in 1..6 {
+                    let dx = sub3(m6.pos[i], m6.pos[i - 1]);
+                    let li = libm::sqrt(dot3(dx, dx));
+                    let vol = m6.radii[i] * m6.radii[i] * li;
+                    assert!(
+                        (li - 0.060).abs() < 1e-13,
+                        "B4b {b46_tag} link {i} length violated l_max=0.060: {li}"
+                    );
+                    assert!(
+                        (vol / 3.75e-7 - 1.0).abs() < 1e-12,
+                        "B4b {b46_tag} link {i} volume error: vol={vol} r={} L={li}",
+                        m6.radii[i]
+                    );
+                    assert_eq!(m6.radii[i], 0.0025);
+                }
+                let com1_x = m6.pos.iter().map(|p| p[0]).sum::<f64>() / 6.0;
+                let vcom_x = m6.velocity.iter().map(|v| v[0]).sum::<f64>() / 6.0;
+                assert!((com1_x - com0[0]).abs() < 1e-14, "B4b {b46_tag} COM x shifted");
+                assert!((vcom_x - 0.5).abs() < 1e-13, "B4b {b46_tag} momentum shifted: {vcom_x}");
+                if gz_b4.is_finite() {
+                    for i in 0..6 {
+                        assert!(
+                            m6.pos[i][2] >= gz_b4 + m6.radii[i] - 1e-14,
+                            "B4b {b46_tag} node {i} penetrated seabed"
+                        );
+                    }
+                } else {
+                    let com1_z = m6.pos.iter().map(|p| p[2]).sum::<f64>() / 6.0;
+                    assert!((com1_z - com0[2]).abs() < 1e-14);
+                }
+            }
+            let mut m6_step = Mechanics::from_graph(&g_h6, [0.0, 0.0, -5.0]);
+            m6_step.mass = vec![0.1; 6];
+            m6_step.cache = None;
+            m6_step.pos = (0..6).map(|i| [0.080 * i as f64, 0.0, -5.0]).collect();
+            m6_step.velocity = vec![[0.0; 3]; 6];
+            let mut s6_g = m6_step.clone();
+            let mut s6_s = m6_step.clone();
+            let mut s6_p0 = m6_step.clone();
+            let mut s6_p1 = m6_step.clone();
+            let mut s6_q0 = m6_step.clone();
+            let mut s6_q1 = m6_step.clone();
+            let mut s6_q2 = m6_step.clone();
+            let mut s6_q3 = m6_step;
+            let env_fs_mu = StepEnv { ground_mu: 0.5, ..env_fs };
+            let r6_g = s6_g.step_3d_driven_cpg_bounds(&g_h6, &cpg_zero, 0.0, 0.0, &env_fs_mu);
+            let r6_s = s6_s.step_3d_driven_cpg_bounds(&g_h6, &cpg_zero, 0.0, 0.0, &env_fs);
+            s6_p0.ensure_cache(&g_h6, 6);
+            s6_p1.ensure_cache(&g_h6, 6);
+            let (r6_p, _) = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+                &mut s6_p0, &mut s6_p1, &g_h6, &g_h6, &cpg_zero, 0.0, 0.0, &env_fs, &cpg_zero, 0.0, 0.0, &env_fs,
+            );
+            s6_q0.ensure_cache(&g_h6, 6);
+            s6_q1.ensure_cache(&g_h6, 6);
+            s6_q2.ensure_cache(&g_h6, 6);
+            s6_q3.ensure_cache(&g_h6, 6);
+            let r6_q = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+                &mut s6_q0, &mut s6_q1, &mut s6_q2, &mut s6_q3, &g_h6, &g_h6, &g_h6, &g_h6,
+                &cpg_zero, 0.0, 0.0, &env_fs, &cpg_zero, 0.0, 0.0, &env_fs,
+                &cpg_zero, 0.0, 0.0, &env_fs, &cpg_zero, 0.0, 0.0, &env_fs,
+            );
+            for i in 1..6 {
+                let d6 = sub3(s6_s.pos[i], s6_s.pos[i - 1]);
+                let l6 = libm::sqrt(dot3(d6, d6));
+                let v6 = s6_s.radii[i] * s6_s.radii[i] * l6;
+                assert!(l6 <= 0.060 + 1e-13, "step 6-node link {i} exceeded 0.060: {l6}");
+                assert!((v6 / 3.75e-7 - 1.0).abs() < 1e-12, "step 6-node link {i} vol drifted: {v6}");
+            }
+            for (tag, mm, rm) in [("pair6", &s6_p0, r6_p), ("quad6", &s6_q0, r6_q[0]), ("gen6", &s6_g, r6_g)] {
+                for d in 0..3 {
+                    assert_eq!(rm.0[d].to_bits(), r6_s.0[d].to_bits(), "{tag} delta[{d}]");
+                }
+                for k in 0..6 {
+                    assert_eq!(mm.radii[k].to_bits(), s6_s.radii[k].to_bits(), "{tag} radii[{k}]");
+                    for d in 0..3 {
+                        assert_eq!(mm.pos[k][d].to_bits(), s6_s.pos[k][d].to_bits(), "{tag} pos[{k}][{d}]");
+                        assert_eq!(mm.velocity[k][d].to_bits(), s6_s.velocity[k][d].to_bits(), "{tag} vel[{k}][{d}]");
+                    }
+                }
+            }
+        }
+
+        // Part C (Astra v7 #4): 17 equal-mass nodes at `f64::MAX`, `-f64::MAX`, and extreme mass at `1.7e308`.
+        for &(val, tag) in &[(f64::MAX, "pos_max"), (-f64::MAX, "neg_max")] {
+            let mut m_ext = Mechanics::default();
+            m_ext.mass = vec![1.0; 17];
+            m_ext.pos = vec![[0.0, 0.0, val]; 17];
+            let c_ext = m_ext.center();
+            assert!(c_ext[2].is_finite(), "{tag}: center[2] not finite: {}", c_ext[2]);
+            assert_eq!(c_ext[2], val, "{tag}: expected {val}, got {}", c_ext[2]);
+        }
+        let mut m_heavy = Mechanics::default();
+        m_heavy.mass = vec![f64::MAX; 17];
+        m_heavy.pos = vec![[0.0, 0.0, 1.7e308]; 17];
+        let c_heavy = m_heavy.center();
+        assert!(c_heavy[2].is_finite());
+        assert!((c_heavy[2] - 1.7e308).abs() / 1.7e308 < 1e-12);
+    }
+
+    #[test]
+    fn legged_quad_f64x4_matches_scalar_bit_exact() {
+        #[cfg(target_arch = "x86_64")]
+        eprintln!("avx2_available={}", crate::simd4::avx2_available());
+
+        let fixtures = eight_form_fixtures();
+        let make_legged = |g: &Graph, n: usize, pos: [f64; 3], yaw: f64| -> Mechanics {
+            let mut m = Mechanics::default();
+            m.swim_pitched = rest_body_axis(g, n)[2].abs() > 0.5;
+            for _ in 0..n {
+                m.append_with_yaw(g, [0.0; 3], 0.0);
+            }
+            m.align_legged_upright(g, yaw);
+            m.translate(pos);
+            m
+        };
+
+        let assert_batch_bit_exact = |label: &str,
+                                      gs: [&Graph; 4],
+                                      ms_init: [Mechanics; 4],
+                                      k_len: usize,
+                                      phases0: [f64; 4],
+                                      amps: [f64; 4],
+                                      mus: [f64; 4],
+                                      gzs: [f64; 4],
+                                      ticks: usize| {
+            let mut ss = ms_init.clone();
+            let mut bs = ms_init;
+            for tick in 0..ticks {
+                let mut rs = Vec::with_capacity(k_len);
+                let mut phases = [0.0f64; 4];
+                for l in 0..k_len {
+                    phases[l] = phases0[l] + 0.19 * tick as f64;
+                    rs.push(ss[l].step_legged_3d_bounds(
+                        gs[l],
+                        phases[l],
+                        amps[l],
+                        mus[l],
+                        9.81,
+                        gzs[l],
+                    ));
+                }
+                let mut rb = [([0.0; 3], None, 0.0, 0.0, 0.0); 4];
+                let [b0, b1, b2, b3] = &mut bs;
+                match k_len {
+                    2 => {
+                        let mut lanes = [
+                            (b0, gs[0], phases[0], amps[0], mus[0], 9.81, gzs[0]),
+                            (b1, gs[1], phases[1], amps[1], mus[1], 9.81, gzs[1]),
+                        ];
+                        Mechanics::step_legged_3d_batch_bounds_prevalidated(&mut lanes, &mut rb[..2]);
+                    }
+                    3 => {
+                        let mut lanes = [
+                            (b0, gs[0], phases[0], amps[0], mus[0], 9.81, gzs[0]),
+                            (b1, gs[1], phases[1], amps[1], mus[1], 9.81, gzs[1]),
+                            (b2, gs[2], phases[2], amps[2], mus[2], 9.81, gzs[2]),
+                        ];
+                        Mechanics::step_legged_3d_batch_bounds_prevalidated(&mut lanes, &mut rb[..3]);
+                    }
+                    4 => {
+                        let mut lanes = [
+                            (b0, gs[0], phases[0], amps[0], mus[0], 9.81, gzs[0]),
+                            (b1, gs[1], phases[1], amps[1], mus[1], 9.81, gzs[1]),
+                            (b2, gs[2], phases[2], amps[2], mus[2], 9.81, gzs[2]),
+                            (b3, gs[3], phases[3], amps[3], mus[3], 9.81, gzs[3]),
+                        ];
+                        Mechanics::step_legged_3d_batch_bounds_prevalidated(&mut lanes, &mut rb[..4]);
+                    }
+                    _ => unreachable!(),
+                }
+                for l in 0..k_len {
+                    let (r_s, r_b, ms, mb) = (rs[l], rb[l], &ss[l], &bs[l]);
+                    for d in 0..3 {
+                        assert_eq!(
+                            r_b.0[d].to_bits(),
+                            r_s.0[d].to_bits(),
+                            "{label} k={k_len} lane{l} t={tick} delta[{d}]"
+                        );
+                    }
+                    assert_eq!(
+                        r_b.1.map(f64::to_bits),
+                        r_s.1.map(f64::to_bits),
+                        "{label} k={k_len} lane{l} t={tick} yaw"
+                    );
+                    assert_eq!(
+                        r_b.2.to_bits(),
+                        r_s.2.to_bits(),
+                        "{label} k={k_len} lane{l} t={tick} fwd"
+                    );
+                    assert_eq!(
+                        r_b.3.to_bits(),
+                        r_s.3.to_bits(),
+                        "{label} k={k_len} lane{l} t={tick} z_lo"
+                    );
+                    assert_eq!(
+                        r_b.4.to_bits(),
+                        r_s.4.to_bits(),
+                        "{label} k={k_len} lane{l} t={tick} z_hi"
+                    );
+                    assert_eq!(
+                        mb.last_contact_normal_n.to_bits(),
+                        ms.last_contact_normal_n.to_bits(),
+                        "{label} k={k_len} lane{l} t={tick} normal"
+                    );
+                    for k in 0..mb.pos.len() {
+                        for d in 0..3 {
+                            assert_eq!(
+                                mb.pos[k][d].to_bits(),
+                                ms.pos[k][d].to_bits(),
+                                "{label} k={k_len} lane{l} t={tick} pos[{k}][{d}]"
+                            );
+                            assert_eq!(
+                                mb.velocity[k][d].to_bits(),
+                                ms.velocity[k][d].to_bits(),
+                                "{label} k={k_len} lane{l} t={tick} vel[{k}][{d}]"
+                            );
+                        }
+                    }
+                }
+            }
+            (rs_last_disp(&bs[0]), bs)
+        };
+        fn rs_last_disp(m: &Mechanics) -> f64 {
+            let c = m.center();
+            libm::sqrt(c[0] * c[0] + c[1] * c[1])
+        }
+
+        let mut tested_combos = 0usize;
+        for fx_idx in [1usize, 4usize, 5usize] {
+            let (fname, ref genome) = fixtures[fx_idx];
+            let g = develop(genome, 1.0, 0.0);
+            for target_n in [6usize, 7usize, 8usize] {
+                let n = g.nodes.len().min(target_n);
+                assert_eq!(n, target_n, "{fname} must have >= {target_n} nodes");
+                let mut probe = make_legged(&g, n, [0.0, 0.0, 2.02], 0.1);
+                assert!(
+                    probe.cached_has_active_gait(&g, n),
+                    "{fname} n={n} must satisfy cached_has_active_gait"
+                );
+                assert!(
+                    probe.legged_quad_key(&g, n).is_some(),
+                    "{fname} n={n} must return legged_quad_key"
+                );
+                tested_combos += 1;
+
+                // Test batch widths k_len = 4, 3, 2 across mixed contact/airborne/slip/friction regimes.
+                for k_len in [4usize, 3usize, 2usize] {
+                    let mut ms = [
+                        make_legged(&g, n, [0.0, 0.0, 2.01], 0.0),
+                        make_legged(&g, n, [0.1, -0.05, 2.15], 0.9),
+                        make_legged(&g, n, [-0.12, 0.08, 2.005], 2.1),
+                        make_legged(&g, n, [0.05, 0.14, 1.995], -0.7),
+                    ];
+                    // Add tangential slip + airborne vertical velocities on mixed lanes.
+                    for v in ms[1].velocity.iter_mut().take(n) {
+                        *v = [-0.0, -0.0, 0.05];
+                    }
+                    for v in ms[2].velocity.iter_mut().take(n) {
+                        *v = [0.22, -0.15, -0.02];
+                    }
+                    for (mu_tag, mus) in [
+                        ("mu78", [0.78, 0.78, 0.78, 0.78]),
+                        ("mu0", [0.0, 0.0, 0.0, 0.0]),
+                        ("mixed", [0.78, 0.0, 0.78, 0.0]),
+                    ] {
+                        let (_, bs_out) = assert_batch_bit_exact(
+                            &format!("{fname}_n{n}_{mu_tag}"),
+                            [&g, &g, &g, &g],
+                            ms.clone(),
+                            k_len,
+                            [0.1, 1.4, 3.2, 4.9],
+                            [0.85, 0.65, 0.95, 0.45],
+                            mus,
+                            [2.0, 2.0, 2.0, 2.0],
+                            16,
+                        );
+                        if mu_tag != "mu0" {
+                            assert!(
+                                bs_out[0].last_contact_normal_n > 0.0,
+                                "{fname}_n{n}_{mu_tag} k={k_len} lane0 must establish ground contact"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(tested_combos, 9);
+
+        // Explicit `-0.0` preservation check when lane is airborne & mu > 0 vs zero-friction lane.
+        let g5 = develop(&fixtures[5].1, 1.0, 0.0);
+        let mut ms_nz = [
+            make_legged(&g5, 6, [0.0, 0.0, 2.005], 0.2),
+            make_legged(&g5, 6, [0.2, 0.0, 5.0], 0.5),
+            make_legged(&g5, 6, [-0.2, 0.1, 2.005], 1.2),
+            make_legged(&g5, 6, [0.0, -0.2, 4.5], -0.4),
+        ];
+        for v in ms_nz[1].velocity.iter_mut().take(6) {
+            *v = [-0.0, -0.0, 0.0];
+        }
+        for v in ms_nz[3].velocity.iter_mut().take(6) {
+            *v = [0.08, -0.0, 0.15];
+        }
+        let (_, bs_nz) = assert_batch_bit_exact(
+            "legged_signed_zero_airborne",
+            [&g5, &g5, &g5, &g5],
+            ms_nz,
+            4,
+            [0.2, 0.7, 1.5, 2.3],
+            [0.9, 0.5, 0.8, 0.6],
+            [0.78, 0.78, 0.0, 0.78],
+            [2.0, 2.0, 2.0, 2.0],
+            8,
+        );
+        assert_eq!(bs_nz[1].last_contact_normal_n.to_bits(), 0.0f64.to_bits());
+        assert_eq!(bs_nz[3].last_contact_normal_n.to_bits(), 0.0f64.to_bits());
+        assert!(bs_nz[0].last_contact_normal_n > 0.0);
+        assert!(bs_nz[2].last_contact_normal_n > 0.0);
+
+        // NaN recovery & 0-ULP scalar <-> AVX2 parity for dry legged walkers (n=6 SWEEPS=4 and n=7 SWEEPS=8).
+        for n_nan in [6usize, 7usize] {
+            let mut ms_nan = [
+                make_legged(&g5, n_nan, [0.0, 0.0, 2.008], 0.1),
+                make_legged(&g5, n_nan, [0.1, -0.05, 2.008], 0.8),
+                make_legged(&g5, n_nan, [-0.1, 0.06, 2.008], 1.7),
+                make_legged(&g5, n_nan, [0.04, 0.11, 2.008], -0.5),
+            ];
+            ms_nan[1].pos[2][0] = f64::NAN;
+            let mut ss_ln = ms_nan.clone();
+            let mut bs_ln = ms_nan;
+            for tick in 0..4 {
+                let mut rs = Vec::with_capacity(4);
+                let mut phases = [0.0f64; 4];
+                for l in 0..4 {
+                    phases[l] = 0.25 * (l as f64 + 1.0) + 0.19 * tick as f64;
+                    rs.push(ss_ln[l].step_legged_3d_bounds(
+                        &g5, phases[l], 0.85, 0.78, 9.81, 2.0,
+                    ));
+                }
+                let mut rb = [([0.0; 3], None, 0.0, 0.0, 0.0); 4];
+                let [b0, b1, b2, b3] = &mut bs_ln;
+                let mut lanes = [
+                    (b0, &g5, phases[0], 0.85, 0.78, 9.81, 2.0),
+                    (b1, &g5, phases[1], 0.85, 0.78, 9.81, 2.0),
+                    (b2, &g5, phases[2], 0.85, 0.78, 9.81, 2.0),
+                    (b3, &g5, phases[3], 0.85, 0.78, 9.81, 2.0),
+                ];
+                Mechanics::step_legged_3d_batch_bounds_prevalidated(&mut lanes, &mut rb);
+                for l in 0..4 {
+                    for d in 0..3 {
+                        assert!(rs[l].0[d].is_finite(), "legged nan n={n_nan} l={l} d={d}");
+                        assert_eq!(rb[l].0[d].to_bits(), rs[l].0[d].to_bits());
+                    }
+                    if let Some(y) = rs[l].1 {
+                        assert!(y.is_finite());
+                    }
+                    assert!(rs[l].2.is_finite() && rs[l].3.is_finite() && rs[l].4.is_finite());
+                    assert_eq!(rb[l].1.map(f64::to_bits), rs[l].1.map(f64::to_bits));
+                    assert_eq!(rb[l].2.to_bits(), rs[l].2.to_bits());
+                    assert_eq!(rb[l].3.to_bits(), rs[l].3.to_bits());
+                    assert_eq!(rb[l].4.to_bits(), rs[l].4.to_bits());
+                    assert!(ss_ln[l].last_contact_normal_n.is_finite());
+                    assert_eq!(
+                        bs_ln[l].last_contact_normal_n.to_bits(),
+                        ss_ln[l].last_contact_normal_n.to_bits()
+                    );
+                    assert_eq!(
+                        bs_ln[l].substep_nonfinite_recoveries,
+                        ss_ln[l].substep_nonfinite_recoveries
+                    );
+                    for k in 0..n_nan {
+                        for d in 0..3 {
+                            assert!(ss_ln[l].pos[k][d].is_finite() && ss_ln[l].velocity[k][d].is_finite());
+                            assert_eq!(bs_ln[l].pos[k][d].to_bits(), ss_ln[l].pos[k][d].to_bits());
+                            assert_eq!(
+                                bs_ln[l].velocity[k][d].to_bits(),
+                                ss_ln[l].velocity[k][d].to_bits()
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(
+                bs_ln[1].substep_nonfinite_recoveries > 0
+                    && bs_ln[0].substep_nonfinite_recoveries == 0
+                    && bs_ln[2].substep_nonfinite_recoveries == 0
+                    && bs_ln[3].substep_nonfinite_recoveries == 0,
+                "legged NaN recovery must trigger on lane 1 only for n={n_nan}, got {:?}/{:?}/{:?}/{:?}",
+                bs_ln[0].substep_nonfinite_recoveries,
+                bs_ln[1].substep_nonfinite_recoveries,
+                bs_ln[2].substep_nonfinite_recoveries,
+                bs_ln[3].substep_nonfinite_recoveries
+            );
+        }
+
+        // Overflow-centroid NaN counterexample: two finite nodes at x = 1.0e308 plus one NaN node
+        // must not overflow `cx + cy` into `+inf` during `recover_legged_nonfinite_cold`.
+        {
+            let mut ms_ovf = [
+                make_legged(&g5, 6, [0.0, 0.0, 2.008], 0.1),
+                make_legged(&g5, 6, [0.1, -0.05, 2.008], 0.8),
+                make_legged(&g5, 6, [-0.1, 0.06, 2.008], 1.7),
+                make_legged(&g5, 6, [0.04, 0.11, 2.008], -0.5),
+            ];
+            ms_ovf[1].pos[0][0] = 1.0e308;
+            ms_ovf[1].pos[1][0] = 1.0e308;
+            ms_ovf[1].pos[2][0] = f64::NAN;
+            let mut ss_ovf = ms_ovf.clone();
+            let mut bs_ovf = ms_ovf;
+            let mut rs_ovf = Vec::with_capacity(4);
+            for l in 0..4 {
+                rs_ovf.push(ss_ovf[l].step_legged_3d_bounds(
+                    &g5,
+                    0.25 * (l as f64 + 1.0),
+                    0.85,
+                    0.78,
+                    9.81,
+                    2.0,
+                ));
+            }
+            let mut rb_ovf = [([0.0; 3], None, 0.0, 0.0, 0.0); 4];
+            let [b0, b1, b2, b3] = &mut bs_ovf;
+            let mut lanes = [
+                (b0, &g5, 0.25, 0.85, 0.78, 9.81, 2.0),
+                (b1, &g5, 0.50, 0.85, 0.78, 9.81, 2.0),
+                (b2, &g5, 0.75, 0.85, 0.78, 9.81, 2.0),
+                (b3, &g5, 1.00, 0.85, 0.78, 9.81, 2.0),
+            ];
+            Mechanics::step_legged_3d_batch_bounds_prevalidated(&mut lanes, &mut rb_ovf);
+            for l in 0..4 {
+                for d in 0..3 {
+                    assert!(rs_ovf[l].0[d].is_finite(), "ovf delta finite l={l} d={d}");
+                    assert_eq!(rb_ovf[l].0[d].to_bits(), rs_ovf[l].0[d].to_bits());
+                }
+                assert!(rs_ovf[l].2.is_finite() && rs_ovf[l].3.is_finite() && rs_ovf[l].4.is_finite());
+                assert_eq!(rb_ovf[l].2.to_bits(), rs_ovf[l].2.to_bits());
+                assert_eq!(rb_ovf[l].3.to_bits(), rs_ovf[l].3.to_bits());
+                assert_eq!(rb_ovf[l].4.to_bits(), rs_ovf[l].4.to_bits());
+                for k in 0..6 {
+                    for d in 0..3 {
+                        assert!(ss_ovf[l].pos[k][d].is_finite(), "ovf pos finite l={l} k={k} d={d}");
+                        assert!(ss_ovf[l].velocity[k][d].is_finite(), "ovf vel finite l={l} k={k} d={d}");
+                        assert_eq!(bs_ovf[l].pos[k][d].to_bits(), ss_ovf[l].pos[k][d].to_bits());
+                        assert_eq!(bs_ovf[l].velocity[k][d].to_bits(), ss_ovf[l].velocity[k][d].to_bits());
+                    }
+                }
+            }
+            assert!(
+                bs_ovf[1].substep_nonfinite_recoveries > 0
+                    && bs_ovf[0].substep_nonfinite_recoveries == 0
+                    && bs_ovf[2].substep_nonfinite_recoveries == 0
+                    && bs_ovf[3].substep_nonfinite_recoveries == 0
+            );
+        }
+
+        // Webbed walker exclusion: adding an active web triangle to a qualifying walker must
+        // force `cached_has_active_gait == false` and `legged_quad_key == None` so production routes to `dispatch_general`.
+        {
+            let mut m_unweb = make_legged(&g5, 6, [0.0, 0.0, 2.008], 0.1);
+            assert!(
+                m_unweb.cached_has_active_gait(&g5, 6),
+                "unwebbed 6-node walker fixture must qualify for active gait"
+            );
+            assert!(
+                m_unweb.legged_quad_key(&g5, 6).is_some(),
+                "unwebbed 6-node walker fixture must have legged_quad_key"
+            );
+            let mut g5_web = g5.clone();
+            g5_web.webs.push([0, 1, 2]);
+            let mut m_web_walk = make_legged(&g5_web, 6, [0.0, 0.0, 2.008], 0.1);
+            assert!(
+                !m_web_walk.cached_has_active_gait(&g5_web, 6),
+                "webbed walker must be excluded from cached_has_active_gait"
+            );
+            assert!(
+                m_web_walk.legged_quad_key(&g5_web, 6).is_none(),
+                "webbed walker must be excluded from legged_quad_key"
+            );
+        }
+
+        // Finding #3 counterexample: 4 equal-mass nodes at +1.7e308, 1 at -1.7e308, 1 NaN,
+        // followed by live terrestrial caller `center()` + `translate()` back to gait displacement.
+        {
+            let mut ms_tr = [
+                make_legged(&g5, 6, [0.0, 0.0, 2.008], 0.1),
+                make_legged(&g5, 6, [0.1, -0.05, 2.008], 0.8),
+                make_legged(&g5, 6, [-0.1, 0.06, 2.008], 1.7),
+                make_legged(&g5, 6, [0.04, 0.11, 2.008], -0.5),
+            ];
+            for k in 0..4 {
+                ms_tr[1].pos[k][0] = 1.7e308;
+            }
+            ms_tr[1].pos[4][0] = -1.7e308;
+            ms_tr[1].pos[5][0] = f64::NAN;
+            let mut ss_tr = ms_tr.clone();
+            let mut bs_tr = ms_tr;
+            let r_s = ss_tr[1].step_legged_3d_bounds(&g5, 0.5, 0.85, 0.78, 9.81, 2.0);
+            let mut rb_tr = [([0.0; 3], None, 0.0, 0.0, 0.0); 4];
+            let [b0, b1, b2, b3] = &mut bs_tr;
+            let mut lanes = [
+                (b0, &g5, 0.25, 0.85, 0.78, 9.81, 2.0),
+                (b1, &g5, 0.50, 0.85, 0.78, 9.81, 2.0),
+                (b2, &g5, 0.75, 0.85, 0.78, 9.81, 2.0),
+                (b3, &g5, 1.00, 0.85, 0.78, 9.81, 2.0),
+            ];
+            Mechanics::step_legged_3d_batch_bounds_prevalidated(&mut lanes, &mut rb_tr);
+            for d in 0..3 {
+                assert!(r_s.0[d].is_finite());
+                assert_eq!(rb_tr[1].0[d].to_bits(), r_s.0[d].to_bits());
+            }
+            let mc_s = ss_tr[1].center();
+            let mc_b = bs_tr[1].center();
+            for d in 0..3 {
+                assert!(mc_s[d].is_finite() && mc_b[d].is_finite());
+                assert_eq!(mc_b[d].to_bits(), mc_s[d].to_bits());
+            }
+            ss_tr[1].translate([0.05 - mc_s[0], -mc_s[1], 0.0]);
+            bs_tr[1].translate([0.05 - mc_b[0], -mc_b[1], 0.0]);
+            for k in 0..6 {
+                for d in 0..3 {
+                    assert!(ss_tr[1].pos[k][d].is_finite(), "post-translate pos not finite k={k} d={d}");
+                    assert!(ss_tr[1].velocity[k][d].is_finite(), "post-translate vel not finite k={k} d={d}");
+                    assert_eq!(bs_tr[1].pos[k][d].to_bits(), ss_tr[1].pos[k][d].to_bits());
+                    assert_eq!(bs_tr[1].velocity[k][d].to_bits(), ss_tr[1].velocity[k][d].to_bits());
+                }
+            }
+            assert!(
+                bs_tr[1].substep_nonfinite_recoveries > 0
+                    && bs_tr[0].substep_nonfinite_recoveries == 0
+                    && bs_tr[2].substep_nonfinite_recoveries == 0
+                    && bs_tr[3].substep_nonfinite_recoveries == 0
+            );
+        }
+
+        // Astra v6 Finding #3 counterexample: NaN recovery with extreme `ground_z_m = 1.7e308`
+        // + six 1-kg nodes at `z = 1.7e308` calling `center()` must stay strictly finite.
+        {
+            let mut ms_gz = [
+                make_legged(&g5, 6, [0.0, 0.0, 2.008], 0.1),
+                make_legged(&g5, 6, [0.1, -0.05, 2.008], 0.8),
+                make_legged(&g5, 6, [-0.1, 0.06, 2.008], 1.7),
+                make_legged(&g5, 6, [0.04, 0.11, 2.008], -0.5),
+            ];
+            for k in 0..6 {
+                ms_gz[1].mass[k] = 1.0;
+            }
+            ms_gz[1].pos[2][0] = f64::NAN;
+            let mut ss_gz = ms_gz.clone();
+            let mut bs_gz = ms_gz;
+            let r_s = ss_gz[1].step_legged_3d_bounds(&g5, 0.5, 0.85, 0.78, 9.81, 1.7e308);
+            let mut rb_gz = [([0.0; 3], None, 0.0, 0.0, 0.0); 4];
+            let [b0, b1, b2, b3] = &mut bs_gz;
+            let mut lanes = [
+                (b0, &g5, 0.25, 0.85, 0.78, 9.81, 2.0),
+                (b1, &g5, 0.50, 0.85, 0.78, 9.81, 1.7e308),
+                (b2, &g5, 0.75, 0.85, 0.78, 9.81, 2.0),
+                (b3, &g5, 1.00, 0.85, 0.78, 9.81, 2.0),
+            ];
+            Mechanics::step_legged_3d_batch_bounds_prevalidated(&mut lanes, &mut rb_gz);
+            for d in 0..3 {
+                assert!(r_s.0[d].is_finite());
+                assert_eq!(rb_gz[1].0[d].to_bits(), r_s.0[d].to_bits());
+            }
+            let mc_s = ss_gz[1].center();
+            let mc_b = bs_gz[1].center();
+            for d in 0..3 {
+                assert!(mc_s[d].is_finite() && mc_b[d].is_finite());
+                assert_eq!(mc_b[d].to_bits(), mc_s[d].to_bits());
+            }
+            for k in 0..6 {
+                for d in 0..3 {
+                    assert!(
+                        ss_gz[1].pos[k][d].is_finite() && ss_gz[1].pos[k][d].abs() <= 1.0e6,
+                        "recovered pos[{k}][{d}] out of bounds: {}",
+                        ss_gz[1].pos[k][d]
+                    );
+                    assert_eq!(bs_gz[1].pos[k][d].to_bits(), ss_gz[1].pos[k][d].to_bits());
+                    assert_eq!(bs_gz[1].velocity[k][d].to_bits(), ss_gz[1].velocity[k][d].to_bits());
+                }
+            }
+            ss_gz[1].translate([0.05 - mc_s[0], -mc_s[1], 0.0]);
+            for k in 0..6 {
+                for d in 0..3 {
+                    assert!(ss_gz[1].pos[k][d].is_finite());
+                }
+            }
+
+            let mut m_six = make_legged(&g5, 6, [0.0; 3], 0.0);
+            for k in 0..6 {
+                m_six.mass[k] = 1.0;
+                m_six.pos[k] = [0.0, 0.0, 1.7e308];
+            }
+            let c_six = m_six.center();
+            assert!(c_six[0].is_finite() && c_six[1].is_finite() && c_six[2].is_finite());
+            assert!((c_six[2] - 1.7e308).abs() / 1.7e308 < 1e-12);
+        }
+    }
+
+    #[test]
+    fn cap_hinge_step_matches_scalar_sse2_avx2_on_nan_and_signed_zero() {
+        let cases: [(f64, [f64; 3], [f64; 3], [f64; 3]); 10] = [
+            (-0.5, [f64::NAN, 0.0, 0.0], [0.2, 0.0, 0.0], [0.2, 0.0, 0.0]),
+            (0.5, [0.2, 0.0, 0.0], [0.0, f64::NAN, 0.0], [0.2, 0.0, 0.0]),
+            (-0.5, [0.2, 0.0, 0.0], [0.2, 0.0, 0.0], [0.0, 0.0, f64::NAN]),
+            (0.5, [1.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.1, 0.0, 0.0]),
+            (-0.5, [0.1, 0.0, 0.0], [1.0, 0.0, 0.0], [0.1, 0.0, 0.0]),
+            (0.0, [-0.0, 0.0, -0.0], [0.0, -0.0, 0.0], [-0.0, -0.0, 0.0]),
+            (-0.0, [0.0, -0.0, 0.0], [-0.0, 0.0, -0.0], [0.0, 0.0, -0.0]),
+            (-0.0, [f64::NAN, 0.0, 0.0], [0.0; 3], [0.0; 3]),
+            (0.0, [0.0; 3], [f64::NAN, 0.0, 0.0], [0.0; 3]),
+            (0.25, [0.0, -0.0, 0.0], [-0.0, 0.0, -0.0], [0.0, 0.0, 0.0]),
+        ];
+        let to_vec_x2 = |a: [f64; 3], b: [f64; 3]| -> [F64x2; 3] {
+            [
+                F64x2::new(a[0], b[0]),
+                F64x2::new(a[1], b[1]),
+                F64x2::new(a[2], b[2]),
+            ]
+        };
+        let all_true_bits = f64::from_bits(u64::MAX);
+        for chunk_start in (0..cases.len()).step_by(2) {
+            let c0 = cases[chunk_start];
+            let c1 = cases[(chunk_start + 1).min(cases.len() - 1)];
+            let s0 = capped_hinge_step_cold(c0.0, c0.1, c0.2, c0.3);
+            let s1 = capped_hinge_step_cold(c1.0, c1.1, c1.2, c1.3);
+            let rx2 = cap_hinge_step_x2(
+                F64x2::new(c0.0, c1.0),
+                to_vec_x2(c0.1, c1.1),
+                to_vec_x2(c0.2, c1.2),
+                to_vec_x2(c0.3, c1.3),
+                F64x2::splat(all_true_bits),
+            );
+            assert_eq!(rx2.lo().to_bits(), s0.to_bits(), "x2 lo case {chunk_start}");
+            assert_eq!(rx2.hi().to_bits(), s1.to_bits(), "x2 hi case {chunk_start}");
+        }
+        #[cfg(target_arch = "x86_64")]
+        if crate::simd4::avx2_available() {
+            let to_vec_x4 = |a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]| -> [crate::simd4::F64x4; 3] {
+                unsafe {
+                    [
+                        crate::simd4::F64x4::new(a[0], b[0], c[0], d[0]),
+                        crate::simd4::F64x4::new(a[1], b[1], c[1], d[1]),
+                        crate::simd4::F64x4::new(a[2], b[2], c[2], d[2]),
+                    ]
+                }
+            };
+            for base in 0..cases.len() {
+                let c0 = cases[base];
+                let c1 = cases[(base + 1) % cases.len()];
+                let c2 = cases[(base + 2) % cases.len()];
+                let c3 = cases[(base + 3) % cases.len()];
+                let sc = [
+                    capped_hinge_step_cold(c0.0, c0.1, c0.2, c0.3),
+                    capped_hinge_step_cold(c1.0, c1.1, c1.2, c1.3),
+                    capped_hinge_step_cold(c2.0, c2.1, c2.2, c2.3),
+                    capped_hinge_step_cold(c3.0, c3.1, c3.2, c3.3),
+                ];
+                let rx4 = unsafe {
+                    crate::mechanics::quad_avx2::cap_hinge_step_x4(
+                        crate::simd4::F64x4::new(c0.0, c1.0, c2.0, c3.0),
+                        to_vec_x4(c0.1, c1.1, c2.1, c3.1),
+                        to_vec_x4(c0.2, c1.2, c2.2, c3.2),
+                        to_vec_x4(c0.3, c1.3, c2.3, c3.3),
+                        crate::simd4::F64x4::splat(all_true_bits),
+                    )
+                    .to_array()
+                };
+                for l in 0..4 {
+                    assert_eq!(rx4[l].to_bits(), sc[l].to_bits(), "x4 base={base} lane={l}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_web_overflow_above_16_applies_membrane_forces_to_all_triangles() {
+        let mut tis = [0.0; TISSUE_COUNT];
+        tis[tissue::STRUCTURE] = 1.0;
+        let mk_node = |rest: [f64; 3], parent: Option<u8>, level: u8| Node {
+            rest,
+            axis: [1.0, 0.0, 0.0],
+            parent,
+            radius_m: 0.004,
+            level,
+            voltage: -0.7,
+            morphogen: [0.0; 4],
+            tf: [0.0; K_TF],
+            tissue: tis,
+            mineral: 0.0,
+            invagination: 0.0,
+            light_bar: 0.0,
+            stress_bar: 0.0,
+            module_id: 0,
+            severed_stump: false,
+            expected_children: 0,
+        };
+        // A. General 21-node, 20-edge, 20-triangle 5-fan graph for mass-matched permutation invariance.
+        let hubs = [
+            [0.05, 0.00, 0.015],
+            [0.00, 0.05, -0.015],
+            [-0.05, 0.00, 0.012],
+            [0.00, -0.05, -0.012],
+        ];
+        let mut nodes = vec![mk_node([0.0, 0.0, 0.0], None, 0)];
+        let mut edges = Vec::with_capacity(20);
+        for (idx, hpos) in hubs.iter().enumerate() {
+            let b = (idx + 1) as u8;
+            nodes.push(mk_node(*hpos, Some(0), 1));
+            edges.push([0, b]);
+        }
+        let mut webs: Vec<[u8; 3]> = vec![[0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 1]];
+        let tip_offsets = [
+            [0.030, 0.012, 0.018],
+            [-0.012, 0.030, -0.018],
+            [-0.030, -0.012, 0.014],
+            [0.012, -0.030, -0.014],
+        ];
+        for (h_idx, hpos) in hubs.iter().enumerate() {
+            let hub = (h_idx + 1) as u8;
+            let base = nodes.len() as u8;
+            for off in &tip_offsets {
+                let id = nodes.len() as u8;
+                nodes.push(mk_node(
+                    [hpos[0] + off[0], hpos[1] + off[1], hpos[2] + off[2]],
+                    Some(hub),
+                    2,
+                ));
+                edges.push([hub, id]);
+            }
+            for t in 0..4u8 {
+                webs.push([hub, base + t, base + ((t + 1) % 4)]);
+            }
+        }
+        assert_eq!(nodes.len(), 21);
+        assert_eq!(edges.len(), 20);
+        assert_eq!(webs.len(), 20);
+
+        let g_perm_a = Graph { nodes, edges, webs, revision: 0 };
+        let mut g_perm_b = g_perm_a.clone();
+        g_perm_b.webs.rotate_left(16);
+
+        for &(ground_mu, label) in &[(0.0, "pelagic"), (0.5, "general")] {
+            let mut m_a = Mechanics::from_graph(&g_perm_a, [0.0, 0.0, -2.5]);
+            let mut m_b = Mechanics::from_graph(&g_perm_b, [0.0, 0.0, -2.5]);
+            let mut env = fluid_env(1025.0, 1e-3, [0.55, -0.35, 0.22]);
+            env.sea_level_m = 2.0;
+            env.ground_z_m = -6.0;
+            env.gravity_ms2 = 9.81;
+            env.ground_mu = ground_mu;
+            let acts = [0.0; 21];
+            for _ in 0..4 {
+                m_a.step_3d_driven(&g_perm_a, &acts, 0.0, &env);
+                m_b.step_3d_driven(&g_perm_b, &acts, 0.0, &env);
+            }
+            let max_dv = (0..21)
+                .map(|i| norm(sub3(m_a.velocity[i], m_b.velocity[i])))
+                .fold(0.0f64, f64::max);
+            let max_dx = (0..21)
+                .map(|i| norm(sub3(m_a.pos[i], m_b.pos[i])))
+                .fold(0.0f64, f64::max);
+            eprintln!("web_overflow mass_matched_perm {label}: max_dv={max_dv:.3e} max_dx={max_dx:.3e}");
+            assert!(
+                max_dv < 1e-12 && max_dx < 1e-12,
+                "{label}: mass-matched rotated web list diverged (dv={max_dv}, dx={max_dx})"
+            );
+        }
+
+        // B. Independent analytical membrane-lift isolation on z-mirror-symmetric 21-node skeleton
+        // under pure x-flow: first 16 triangles cancel strictly in z, overflow triangles 17..=20
+        // deliver net positive lift f_web_z_ref > 0 matching simulated momentum impulse without f_mag_cap clamping.
+        let mk_sym_node = |rest: [f64; 3], parent: Option<u8>, level: u8| {
+            let mut nd = mk_node(rest, parent, level);
+            nd.radius_m = 0.018;
+            nd
+        };
+        let sym_hubs = [
+            [0.05, 0.00, 0.0],
+            [0.00, 0.05, 0.0],
+            [-0.05, 0.00, 0.0],
+            [0.03, -0.03, 0.0],
+        ];
+        let mut sym_nodes = vec![mk_sym_node([0.0, 0.0, 0.0], None, 0)];
+        let mut sym_edges = Vec::with_capacity(20);
+        for (idx, hpos) in sym_hubs.iter().enumerate() {
+            let b = (idx + 1) as u8;
+            sym_nodes.push(mk_sym_node(*hpos, Some(0), 1));
+            sym_edges.push([0, b]);
+        }
+        let sym_hub_tips = [
+            // Hub 1 (+x): two symmetric +z/-z pairs
+            [[0.025, 0.020, 0.022], [0.025, 0.020, -0.022], [0.025, -0.020, 0.022], [0.025, -0.020, -0.022]],
+            // Hub 2 (+y): two symmetric +z/-z pairs
+            [[0.020, 0.025, 0.022], [0.020, 0.025, -0.022], [-0.020, 0.025, 0.022], [-0.020, 0.025, -0.022]],
+            // Hub 3 (-x): two symmetric +z/-z pairs
+            [[-0.025, 0.020, 0.022], [-0.025, 0.020, -0.022], [-0.025, -0.020, 0.022], [-0.025, -0.020, -0.022]],
+            // Hub 4 ([0.03, -0.03, 0]): tips 17..=20 form two z-mirror pairs; 18 & 20 are (-z) base at y=-0.06,-0.02.
+            [[-0.010, -0.030, 0.025], [-0.010, -0.030, -0.025], [0.030, 0.010, 0.025], [0.030, 0.010, -0.025]],
+        ];
+        for (h_idx, hpos) in sym_hubs.iter().enumerate() {
+            let hub = (h_idx + 1) as u8;
+            for off in &sym_hub_tips[h_idx] {
+                let id = sym_nodes.len() as u8;
+                sym_nodes.push(mk_sym_node(
+                    [hpos[0] + off[0], hpos[1] + off[1], hpos[2] + off[2]],
+                    Some(hub),
+                    2,
+                ));
+                sym_edges.push([hub, id]);
+            }
+        }
+        let sym_webs: Vec<[u8; 3]> = vec![
+            // First 16 triangles: flat z=0 root fan + strictly z-reflected mirror pairs -> sum F_web_z == 0.
+            [0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 1],
+            [1, 5, 7], [1, 6, 8], [1, 5, 8], [1, 6, 7],
+            [2, 9, 11], [2, 10, 12], [2, 9, 12], [2, 10, 11],
+            [3, 13, 15], [3, 14, 16], [3, 13, 16], [3, 14, 15],
+            // Overflow triangles 17..=20: shared edge (18, 20) at z=-0.025 with vertices 4, 0, 3, 2 at z=0.
+            [4, 18, 20], [0, 18, 20], [3, 18, 20], [2, 18, 20],
+        ];
+        let g_sym_a = Graph {
+            nodes: sym_nodes,
+            edges: sym_edges,
+            webs: sym_webs,
+            revision: 0,
+        };
+        let mut g_sym_b = g_sym_a.clone();
+        g_sym_b.webs.rotate_left(16);
+        // z-reflected overflow twin keeping identical node masses, edges, first 16 triangles, and web areas/added-masses.
+        let mut g_sym_mirror = g_sym_a.clone();
+        for w in &mut g_sym_mirror.webs[16..] {
+            w[1] = 17;
+            w[2] = 19;
+        }
+
+        let rho_flow = 1025.0f64;
+        let flow_x = 0.08f64;
+        let v_rel = [-flow_x, 0.0, 0.0];
+        let inv_h_sub = (N_SUB as f64) / DT;
+        let mut sym_seg_len = vec![0.0f64; 21];
+        for i in 1..21 {
+            if let Some(p) = g_sym_a.nodes[i].parent {
+                let pi = usize::from(p);
+                let l = norm(sub3(g_sym_a.nodes[i].rest, g_sym_a.nodes[pi].rest));
+                sym_seg_len[i] += 0.5 * l;
+                sym_seg_len[pi] += 0.5 * l;
+            }
+        }
+        let m_cyl: Vec<f64> = (0..21)
+            .map(|i| {
+                let r = g_sym_a.nodes[i].radius_m;
+                let l_seg = sym_seg_len[i].max(2.0 * r);
+                rho_flow * 0.5 * std::f64::consts::PI * r * r * l_seg
+            })
+            .collect();
+        let node_mass_vec = Mechanics::from_graph(&g_sym_a, [0.0; 3]).mass;
+        let tri_force_z = |tri: [u8; 3]| -> f64 {
+            let (ia, ib, ic) = (usize::from(tri[0]), usize::from(tri[1]), usize::from(tri[2]));
+            let pa = g_sym_a.nodes[ia].rest;
+            let pb = g_sym_a.nodes[ib].rest;
+            let pc = g_sym_a.nodes[ic].rest;
+            let cr = cross3(sub3(pb, pa), sub3(pc, pa));
+            let area2 = libm::sqrt(dot3(cr, cr));
+            assert!(area2 * area2 > 1e-16, "degenerate analytical test triangle {tri:?}");
+            let area = 0.5 * area2;
+            let nrm = [cr[0] / area2, cr[1] / area2, cr[2] / area2];
+            let speed2 = dot3(v_rel, v_rel);
+            let speed = libm::sqrt(speed2);
+            let inv_sp = 1.0 / speed;
+            let v_hat = [v_rel[0] * inv_sp, 0.0, 0.0];
+            let sin_a = dot3(v_hat, nrm).clamp(-1.0, 1.0);
+            let k_v = 1.8 * sin_a * sin_a - 0.08;
+            let k_n = -3.2 * sin_a;
+            let q_dyn = 0.5 * rho_flow * speed2 * area;
+            let f_tot = [
+                q_dyn * (k_v * v_hat[0] + k_n * nrm[0]),
+                q_dyn * (k_v * v_hat[1] + k_n * nrm[1]),
+                q_dyn * (k_v * v_hat[2] + k_n * nrm[2]),
+            ];
+            let f_mag_cap =
+                (node_mass_vec[ia] + node_mass_vec[ib] + node_mass_vec[ic]) * speed * (0.5 * inv_h_sub);
+            assert!(
+                dot3(f_tot, f_tot) <= f_mag_cap * f_mag_cap,
+                "analytical test tri {tri:?} must remain uncapped ({} <= {f_mag_cap})",
+                libm::sqrt(dot3(f_tot, f_tot))
+            );
+            f_tot[2]
+        };
+        let f_z_first16: f64 = g_sym_a.webs[..16].iter().copied().map(tri_force_z).sum();
+        let f_z_overflow: f64 = g_sym_a.webs[16..].iter().copied().map(tri_force_z).sum();
+        let f_z_mirror: f64 = g_sym_mirror.webs[16..].iter().copied().map(tri_force_z).sum();
+        assert!(
+            f_z_first16.abs() < 1e-12,
+            "first 16 symmetric triangles must cancel in z, got {f_z_first16}"
+        );
+        assert!(
+            f_z_overflow > 1e-3 && (f_z_overflow + f_z_mirror).abs() < 1e-12,
+            "overflow triangles 17..=20 must yield positive lift equal-opposite to mirror, got {f_z_overflow} vs {f_z_mirror}"
+        );
+        let mut m_web_z_row = [[0.0f64; 3]; 21];
+        for &[ia, ib, ic] in &g_sym_a.webs {
+            let (a, b, c) = (usize::from(ia), usize::from(ib), usize::from(ic));
+            let cr = cross3(
+                sub3(g_sym_a.nodes[b].rest, g_sym_a.nodes[a].rest),
+                sub3(g_sym_a.nodes[c].rest, g_sym_a.nodes[a].rest),
+            );
+            let area2 = libm::sqrt(dot3(cr, cr));
+            let area = 0.5 * area2;
+            let n = [cr[0] / area2, cr[1] / area2, cr[2] / area2];
+            let added_scale = (1.0 / 3.0) * rho_flow * area * libm::sqrt(area);
+            for v in [a, b, c] {
+                m_web_z_row[v][0] += added_scale * n[2] * n[0];
+                m_web_z_row[v][1] += added_scale * n[2] * n[1];
+                m_web_z_row[v][2] += added_scale * n[2] * n[2];
+            }
+        }
+        let mut t_acc_sym = [[0.0f64; 3]; 21];
+        for i in 1..21 {
+            if let Some(p) = g_sym_a.nodes[i].parent {
+                let pi = usize::from(p);
+                let d = sub3(g_sym_a.nodes[i].rest, g_sym_a.nodes[pi].rest);
+                let l = norm(d);
+                let e = [d[0] / l, d[1] / l, d[2] / l];
+                for dim in 0..3 {
+                    t_acc_sym[i][dim] += e[dim];
+                    t_acc_sym[pi][dim] += e[dim];
+                }
+            }
+        }
+        let cyl_z_row: [[f64; 3]; 21] = std::array::from_fn(|i| {
+            let t2 = dot3(t_acc_sym[i], t_acc_sym[i]);
+            if t2 > 1e-18 {
+                let inv_t = 1.0 / libm::sqrt(t2);
+                let t = [
+                    t_acc_sym[i][0] * inv_t,
+                    t_acc_sym[i][1] * inv_t,
+                    t_acc_sym[i][2] * inv_t,
+                ];
+                [
+                    -(t[2] * t[0]),
+                    -(t[2] * t[1]),
+                    (1.0 - t[2] * t[2]).max(0.0),
+                ]
+            } else {
+                [0.0, 0.0, 1.0]
+            }
+        });
+
+        let mut pz_by_mu = Vec::with_capacity(2);
+        for &(ground_mu, label) in &[(0.0, "pelagic"), (0.5, "general")] {
+            let mut m_a = Mechanics::from_graph(&g_sym_a, [0.0, 0.0, -2.5]);
+            let mut m_b = Mechanics::from_graph(&g_sym_b, [0.0, 0.0, -2.5]);
+            let mut m_m = Mechanics::from_graph(&g_sym_mirror, [0.0, 0.0, -2.5]);
+            let mut env = fluid_env(rho_flow, 1e-3, [flow_x, 0.0, 0.0]);
+            env.sea_level_m = 2.0;
+            env.ground_z_m = -6.0;
+            env.gravity_ms2 = 0.0;
+            env.ground_mu = ground_mu;
+            let acts = [0.0; 21];
+            m_a.step_3d_driven(&g_sym_a, &acts, 0.0, &env);
+            m_b.step_3d_driven(&g_sym_b, &acts, 0.0, &env);
+            m_m.step_3d_driven(&g_sym_mirror, &acts, 0.0, &env);
+            let pz_a: f64 = (0..21).map(|i| m_a.mass[i] * m_a.velocity[i][2]).sum();
+            let pz_b: f64 = (0..21).map(|i| m_b.mass[i] * m_b.velocity[i][2]).sum();
+            let pz_m: f64 = (0..21).map(|i| m_m.mass[i] * m_m.velocity[i][2]).sum();
+            let pz_eff: f64 = (0..21)
+                .map(|i| {
+                    let v = m_a.velocity[i];
+                    let m_zx = m_cyl[i] * cyl_z_row[i][0] + m_web_z_row[i][0];
+                    let m_zy = m_cyl[i] * cyl_z_row[i][1] + m_web_z_row[i][1];
+                    let m_zz = m_a.mass[i] + m_cyl[i] * cyl_z_row[i][2] + m_web_z_row[i][2];
+                    m_zx * v[0] + m_zy * v[1] + m_zz * v[2]
+                })
+                .sum();
+            let dry_ratio = pz_a / (DT * f_z_overflow);
+            let eff_ratio = pz_eff / (DT * f_z_overflow);
+            eprintln!(
+                "web_overflow analytical_isolation {label}: pz_a={pz_a:.6e} pz_b={pz_b:.6e} pz_m={pz_m:.6e} pz_eff={pz_eff:.6e} fz_ref={f_z_overflow:.6e} dry_ratio={dry_ratio:.4} eff_ratio={eff_ratio:.4}"
+            );
+            assert!(pz_a > 0.0, "{label}: overflow membrane z momentum must be positive, got {pz_a}");
+            assert!(
+                (pz_a - pz_b).abs() < 1e-12,
+                "{label}: mass-matched permutation changed net z momentum ({pz_a} vs {pz_b})"
+            );
+            assert!(
+                (pz_a + pz_m).abs() < 1e-12,
+                "{label}: z-mirror overflow broke antisymmetry ({pz_a} vs {pz_m})"
+            );
+            assert!(
+                dry_ratio > 0.04 && dry_ratio < 1.10,
+                "{label}: dry momentum ratio mismatched ({dry_ratio})"
+            );
+            assert!(
+                eff_ratio > 0.50 && eff_ratio < 1.15,
+                "{label}: effective momentum ratio mismatched ({eff_ratio})"
+            );
+            pz_by_mu.push(pz_a);
+        }
+        assert_eq!(
+            pz_by_mu[0].to_bits(),
+            pz_by_mu[1].to_bits(),
+            "submerged webbed body clear of bed must yield bit-identical z momentum across ground_mu=0.0 and ground_mu=0.5"
+        );
+
+        // C. Ensure >16 webs on an 8-node body is rejected by SIMD pairing (never truncates).
+        let mut g8 = chain_graph(8);
+        for &[wa, wb, wc] in g_perm_a.webs.iter().take(18) {
+            g8.webs.push([wa % 8, wb % 8, wc % 8]);
+        }
+        let mut m8 = Mechanics::from_graph(&g8, [0.0, 0.0, -2.5]);
+        assert!(m8.pelagic_pair_keys(&g8, 8, -6.0, 0.0).is_none());
+        assert!(m8.pelagic_pair_key(&g8, 8, -6.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn vertical_web_does_not_attenuate_gravity_buoyancy_and_matches_avx2() {
+        let make_tris = |p1: [f64; 3], p2: [f64; 3], n_webs: usize| -> Graph {
+            let mut g = chain_graph(3);
+            g.nodes[0].rest = [0.0, 0.0, 0.0];
+            g.nodes[1].rest = p1;
+            g.nodes[2].rest = p2;
+            for n in &mut g.nodes {
+                n.mineral = 0.9;
+                n.tissue = [0.0; TISSUE_COUNT];
+                n.tissue[tissue::STRUCTURE] = 1.0;
+            }
+            for _ in 0..n_webs {
+                g.webs.push([0, 1, 2]);
+            }
+            g
+        };
+        let make_degenerate_base = |p1: [f64; 3], p2: [f64; 3]| -> Graph {
+            let mut g = make_tris(p1, p2, 0);
+            // Zero-area degenerate triangle routes through HAS_WEBS=true (identical 3D cylindrical
+            // apply_general_w tensor base inertia) with zero membrane added mass and zero skin drag.
+            g.webs.push([0, 0, 1]);
+            g
+        };
+
+        let g_vert_base = make_degenerate_base([0.20, 0.0, 0.0], [0.10, 0.0, 0.20]);
+        let g_vert_1 = make_tris([0.20, 0.0, 0.0], [0.10, 0.0, 0.20], 1);
+        let g_vert_8 = make_tris([0.20, 0.0, 0.0], [0.10, 0.0, 0.20], 8);
+        let g_horiz_base = make_degenerate_base([0.20, 0.0, 0.0], [0.10, 0.20, 0.0]);
+        let g_horiz_1 = make_tris([0.20, 0.0, 0.0], [0.10, 0.20, 0.0], 1);
+        let g_horiz_8 = make_tris([0.20, 0.0, 0.0], [0.10, 0.20, 0.0], 8);
+
+        // 1. Direct tensor added-mass isolation on M_eff = beta*t*t^T + alpha*(I - t*t^T) + sum m_w*n*n^T.
+        let mi = 1.0e-5f64;
+        let cyl = 2.0e-5f64;
+        let t_xz = [0.6, 0.0, 0.8];
+        let beta = mi;
+        let alpha = mi + cyl;
+        let mut m0_eff = [[0.0; 3]; 3];
+        let diff = beta - alpha;
+        m0_eff[0][0] = alpha + diff * t_xz[0] * t_xz[0];
+        m0_eff[0][2] = diff * t_xz[0] * t_xz[2];
+        m0_eff[1][1] = alpha;
+        m0_eff[2][2] = alpha + diff * t_xz[2] * t_xz[2];
+        let w0 = mat3_inv_sym(&m0_eff);
+        let added_w = 1.0e-3f64;
+        let mut mv1 = m0_eff;
+        mat3_add_outer_sym(&mut mv1, [0.0, 1.0, 0.0], added_w);
+        let wv1 = mat3_inv_sym(&mv1);
+        let mut mv8 = m0_eff;
+        for _ in 0..8 {
+            mat3_add_outer_sym(&mut mv8, [0.0, 1.0, 0.0], added_w);
+        }
+        let wv8 = mat3_inv_sym(&mv8);
+        let mut mh1 = m0_eff;
+        mat3_add_outer_sym(&mut mh1, [0.0, 0.0, 1.0], added_w);
+        let wh1 = mat3_inv_sym(&mh1);
+        let fz_imp = -1.0e-4;
+        let dz0 = mat3_mul_vec(&w0, [0.0, 0.0, fz_imp])[2];
+        let dz_v1 = mat3_mul_vec(&wv1, [0.0, 0.0, fz_imp])[2];
+        let dz_v8 = mat3_mul_vec(&wv8, [0.0, 0.0, fz_imp])[2];
+        let dy0 = mat3_mul_vec(&w0, [0.0, fz_imp, 0.0])[1];
+        let dy_v1 = mat3_mul_vec(&wv1, [0.0, fz_imp, 0.0])[1];
+        let dz_h1 = mat3_mul_vec(&wh1, [0.0, 0.0, fz_imp])[2];
+        assert!(
+            (dz_v1 - dz0).abs() <= 1e-12 * dz0.abs() && (dz_v8 - dz0).abs() <= 1e-12 * dz0.abs(),
+            "vertical membrane n=[0,1,0] altered M_eff^-1_zz: dz0={dz0} dz_v1={dz_v1} dz_v8={dz_v8}"
+        );
+        assert!(dy_v1.abs() < 0.20 * dy0.abs(), "vertical membrane must attenuate Y impulse");
+        assert!(dz_h1.abs() < 0.20 * dz0.abs(), "horizontal membrane must attenuate Z impulse");
+
+        let mut env_mu0 = fluid_env(1025.0, 1e-3, [0.0, 0.0, 0.0]);
+        env_mu0.sea_level_m = 0.0;
+        env_mu0.ground_z_m = -10.0;
+        env_mu0.gravity_ms2 = 9.81;
+        env_mu0.ground_mu = 0.0;
+        let mut env_mu5 = env_mu0;
+        env_mu5.ground_mu = 0.5;
+
+        let acts = [0.0f64; 8];
+        let step_scalar_v = |g: &Graph, env: &StepEnv, v0: [f64; 3]| -> Mechanics {
+            let mut m = Mechanics::from_graph(g, [0.0, 0.0, -3.0]);
+            for v in &mut m.velocity {
+                *v = v0;
+            }
+            let _ = m.step_3d_driven_cpg_bounds(g, &acts, 0.0, 0.0, env);
+            m
+        };
+        let mean_vz = |m: &Mechanics| m.velocity.iter().map(|v| v[2]).sum::<f64>() / 3.0;
+
+        // 2. Full 8-substep rest gravity + buoyancy with identical HAS_WEBS tensor base inertia:
+        // vertical membranes avoid added-mass attenuation (only weak 0.08 skin drag on substeps 1..7),
+        // whereas horizontal membranes strongly attenuate vertical acceleration.
+        let vz_vb = mean_vz(&step_scalar_v(&g_vert_base, &env_mu0, [0.0; 3]));
+        let vz_v1 = mean_vz(&step_scalar_v(&g_vert_1, &env_mu0, [0.0; 3]));
+        let vz_v8 = mean_vz(&step_scalar_v(&g_vert_8, &env_mu0, [0.0; 3]));
+        let vz_hb = mean_vz(&step_scalar_v(&g_horiz_base, &env_mu0, [0.0; 3]));
+        let vz_h1 = mean_vz(&step_scalar_v(&g_horiz_1, &env_mu0, [0.0; 3]));
+        let vz_h8 = mean_vz(&step_scalar_v(&g_horiz_8, &env_mu0, [0.0; 3]));
+        assert!(vz_vb < -1e-6 && vz_v1 < -1e-6 && vz_v8 < -1e-6 && vz_h1 < -1e-6 && vz_h8 < -1e-6);
+        assert!(
+            vz_v1.abs() >= 0.85 * vz_vb.abs()
+                && vz_v8.abs() >= 0.65 * vz_v1.abs()
+                && vz_v8.abs() > 5.0 * vz_h1.abs(),
+            "vertical membrane (n_z=0) attenuated vertical gravity impulse beyond edge-on skin drag: vb={vz_vb:.6e} v1={vz_v1:.6e} v8={vz_v8:.6e} h1={vz_h1:.6e}"
+        );
+        assert!(
+            vz_h1.abs() < vz_hb.abs() * 0.25 && vz_h8.abs() < vz_h1.abs() * 0.35,
+            "horizontal membranes (|n_z|=1) must strongly attenuate vertical acceleration: hb={vz_hb:.6e} h1={vz_h1:.6e} h8={vz_h8:.6e}"
+        );
+
+        // 3. Moving edge-on (0.08 skin drag) vs normal (1.8 pressure drag) at unsaturated vz0 = -0.15 m/s:
+        let vz_vb_mov = mean_vz(&step_scalar_v(&g_vert_base, &env_mu0, [0.0, 0.0, -0.15]));
+        let vz_v1_mov = mean_vz(&step_scalar_v(&g_vert_1, &env_mu0, [0.0, 0.0, -0.15]));
+        let vz_v8_mov = mean_vz(&step_scalar_v(&g_vert_8, &env_mu0, [0.0, 0.0, -0.15]));
+        let vz_hb_mov = mean_vz(&step_scalar_v(&g_horiz_base, &env_mu0, [0.0, 0.0, -0.15]));
+        let vz_h1_mov = mean_vz(&step_scalar_v(&g_horiz_1, &env_mu0, [0.0, 0.0, -0.15]));
+        assert!(
+            vz_vb_mov < vz_v1_mov && vz_v1_mov < vz_v8_mov && vz_v8_mov < 0.0,
+            "expected monotonic edge-on 0.08 skin drag on vertical membranes: vb={vz_vb_mov:.6e} v1={vz_v1_mov:.6e} v8={vz_v8_mov:.6e}"
+        );
+        assert!(
+            (vz_h1_mov - vz_hb_mov).abs() > 1e-3,
+            "horizontal membrane must alter vertical drag+added-mass response: h1={vz_h1_mov:.6e} hb={vz_hb_mov:.6e}"
+        );
+
+        // 4. Check 0-ULP agreement across mu=0.0, mu=0.5, dispatch_general(webs_active=true), SSE2 fallback,
+        // and AVX2 quad (USE_AIR=false) both from rest and with nonzero parallel+perpendicular velocity.
+        for (tag, g, v_init) in [
+            ("vert1_rest", &g_vert_1, [0.0, 0.0, 0.0]),
+            ("horiz1_rest", &g_horiz_1, [0.0, 0.0, 0.0]),
+            ("vert1_mov", &g_vert_1, [0.1, -0.15, -2.0]),
+            ("horiz1_mov", &g_horiz_1, [0.1, -0.15, -2.0]),
+        ] {
+            let mut m0 = Mechanics::from_graph(g, [0.0, 0.0, -3.0]);
+            for v in &mut m0.velocity {
+                *v = v_init;
+            }
+            let mut m5 = m0.clone();
+            let mut mg = m0.clone();
+            let mut s0 = m0.clone();
+            let mut s1 = Mechanics::from_graph(g, [0.1, -0.1, -3.5]);
+            for v in &mut s1.velocity {
+                *v = v_init;
+            }
+            let mut m_lane2 = Mechanics::from_graph(g, [-0.1, 0.1, -4.0]);
+            let mut m_lane3 = Mechanics::from_graph(g, [0.2, 0.2, -4.5]);
+            for v in &mut m_lane2.velocity {
+                *v = v_init;
+            }
+            for v in &mut m_lane3.velocity {
+                *v = v_init;
+            }
+            let mut qs = [m0.clone(), s1.clone(), m_lane2, m_lane3];
+            let r0 = m0.step_3d_driven_cpg_bounds(g, &acts, 0.0, 0.0, &env_mu0);
+            let r5 = m5.step_3d_driven_cpg_bounds(g, &acts, 0.0, 0.0, &env_mu5);
+            assert_eq!(r0.0.map(f64::to_bits), r5.0.map(f64::to_bits), "{tag} mu0 vs mu5 delta");
+            mg.ensure_cache(g, 3);
+            mg.update_hinges_cpg(3, &acts, 0.0);
+            mg.dispatch_general(3, !g.webs.is_empty(), &[0.0; 3], &env_mu0);
+
+            s0.ensure_cache(g, 3);
+            s1.ensure_cache(g, 3);
+            let _ = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+                &mut s0, &mut s1, g, g, &acts, 0.0, 0.0, &env_mu0, &acts, 0.0, 0.0, &env_mu0,
+            );
+            for l in 0..4 {
+                qs[l].ensure_cache(g, 3);
+            }
+            let [q0, q1, q2, q3] = &mut qs;
+            let _ = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+                q0, q1, q2, q3, g, g, g, g,
+                &acts, 0.0, 0.0, &env_mu0,
+                &acts, 0.0, 0.0, &env_mu0,
+                &acts, 0.0, 0.0, &env_mu0,
+                &acts, 0.0, 0.0, &env_mu0,
+            );
+            for k in 0..3 {
+                for d in 0..3 {
+                    assert_eq!(m0.pos[k][d].to_bits(), mg.pos[k][d].to_bits(), "{tag} mu0 vs gen pos[{k}][{d}]");
+                    assert_eq!(m0.velocity[k][d].to_bits(), mg.velocity[k][d].to_bits(), "{tag} mu0 vs gen vel[{k}][{d}]");
+                    assert_eq!(m5.pos[k][d].to_bits(), mg.pos[k][d].to_bits(), "{tag} mu5 vs gen pos[{k}][{d}]");
+                    assert_eq!(s0.pos[k][d].to_bits(), mg.pos[k][d].to_bits(), "{tag} sse2 vs gen pos[{k}][{d}]");
+                    assert_eq!(s0.velocity[k][d].to_bits(), mg.velocity[k][d].to_bits(), "{tag} sse2 vs gen vel[{k}][{d}]");
+                    assert_eq!(qs[0].pos[k][d].to_bits(), mg.pos[k][d].to_bits(), "{tag} avx2 vs gen pos[{k}][{d}]");
+                    assert_eq!(qs[0].velocity[k][d].to_bits(), mg.velocity[k][d].to_bits(), "{tag} avx2 vs gen vel[{k}][{d}]");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn webbed_oblique_cylinder_drag_matches_exact_3x3_tensor_solve_and_avx2() {
+        let solve_3x3_gauss = |mut a: [[f64; 3]; 3], mut b: [f64; 3]| -> [f64; 3] {
+            for col in 0..3 {
+                let mut piv = col;
+                let mut best = a[col][col].abs();
+                for r in (col + 1)..3 {
+                    if a[r][col].abs() > best {
+                        best = a[r][col].abs();
+                        piv = r;
+                    }
+                }
+                assert!(best > 1e-24, "singular 3x3 system");
+                if piv != col {
+                    a.swap(col, piv);
+                    b.swap(col, piv);
+                }
+                let inv = 1.0 / a[col][col];
+                for r in (col + 1)..3 {
+                    let f = a[r][col] * inv;
+                    for c in col..3 {
+                        a[r][c] -= f * a[col][c];
+                    }
+                    b[r] -= f * b[col];
+                }
+            }
+            let mut x = [0.0; 3];
+            for r in (0..3).rev() {
+                let mut s = b[r];
+                for c in (r + 1)..3 {
+                    s -= a[r][c] * x[c];
+                }
+                x[r] = s / a[r][r];
+            }
+            x
+        };
+
+        let inv_s2 = 1.0 / libm::sqrt(2.0);
+        let h = DT / 8.0;
+        let mi = 1.0e-5;
+        let cyl = 2.0e-5;
+        let added_w = 4.0e-4;
+        let c_par = 1.0e-3;
+        let c_perp = 2.0e-3;
+        let rho = 1025.0;
+        let area_link = 2.0e-3;
+        let h_ra = 0.5 * rho * area_link;
+
+        for (tag, t, n_vec, v_pre, flow, expect_aniso_yz) in [
+            ("ortho_yz", [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, -1.0], [0.0, 0.0, 0.0], true),
+            ("oblique_45", [0.6, 0.0, 0.8], [0.0, inv_s2, inv_s2], [0.2, -1.0, -1.0], [0.05, -0.02, 0.03], false),
+        ] {
+            let rel = sub3(v_pre, flow);
+            let v_par_s = dot3(rel, t);
+            let v_par = [v_par_s * t[0], v_par_s * t[1], v_par_s * t[2]];
+            let v_perp = sub3(rel, v_par);
+            let sp_par = v_par_s.abs();
+            let sp_perp = libm::sqrt(dot3(v_perp, v_perp));
+
+            // Upper-triangular-only M_eff (matching step_3d_general_impl layout).
+            let alpha = mi + cyl + h * c_perp;
+            let beta = mi + h * c_par;
+            let diff = beta - alpha;
+            let mut m_eff_upper = [[0.0; 3]; 3];
+            m_eff_upper[0][0] = alpha + diff * t[0] * t[0];
+            m_eff_upper[0][1] = diff * t[0] * t[1];
+            m_eff_upper[0][2] = diff * t[0] * t[2];
+            m_eff_upper[1][1] = alpha + diff * t[1] * t[1];
+            m_eff_upper[1][2] = diff * t[1] * t[2];
+            m_eff_upper[2][2] = alpha + diff * t[2] * t[2];
+            mat3_add_outer_sym(&mut m_eff_upper, n_vec, added_w);
+
+            let dv_prod = solve_webbed_tensor_drag_vel(
+                &m_eff_upper, t, rel, v_par, v_perp, sp_par, sp_perp, c_par, c_perp, h, h_ra, [0.0; 3], flow,
+            );
+
+            // Independent full dense (M_inertia + h*C_drag) v_next = M_inertia * rel via Gaussian elimination.
+            let mut m_inertia = [[0.0; 3]; 3];
+            let mut a_ref = [[0.0; 3]; 3];
+            let q_par = h_ra * CD_PAR * sp_par;
+            let q_perp = h_ra * CD_PERP * sp_perp;
+            for r in 0..3 {
+                for c in 0..3 {
+                    let delta = if r == c { 1.0 } else { 0.0 };
+                    let m_ij = mi * delta + cyl * (delta - t[r] * t[c]) + added_w * n_vec[r] * n_vec[c];
+                    let c_ij = (c_par + q_par) * t[r] * t[c] + (c_perp + q_perp) * (delta - t[r] * t[c]);
+                    m_inertia[r][c] = m_ij;
+                    a_ref[r][c] = m_ij + h * c_ij;
+                }
+            }
+            let b_ref = mat3_mul_vec(&m_inertia, rel);
+            let v_rel_ref = solve_3x3_gauss(a_ref, b_ref);
+            let dv_ref = add3(flow, v_rel_ref);
+            for d in 0..3 {
+                assert!(
+                    (dv_prod[d] - dv_ref[d]).abs() <= 1e-12 * dv_ref[d].abs().max(1e-12),
+                    "{tag} dim {d} mismatch vs exact Gaussian solve: prod={} ref={}",
+                    dv_prod[d],
+                    dv_ref[d]
+                );
+            }
+            let h_fext_nz = [0.015, -0.025, 0.04];
+            let dv_prod_f = solve_webbed_tensor_drag_vel(
+                &m_eff_upper, t, rel, v_par, v_perp, sp_par, sp_perp, c_par, c_perp, h, h_ra, h_fext_nz, flow,
+            );
+            let b_ref_f = add3(b_ref, h_fext_nz);
+            let dv_ref_f = add3(flow, solve_3x3_gauss(a_ref, b_ref_f));
+            for d in 0..3 {
+                assert!(
+                    (dv_prod_f[d] - dv_ref_f[d]).abs() <= 1e-12 * dv_ref_f[d].abs().max(1e-12),
+                    "{tag} forced dim {d} mismatch vs exact Gaussian solve: prod={} ref={}",
+                    dv_prod_f[d],
+                    dv_ref_f[d]
+                );
+            }
+            if expect_aniso_yz {
+                assert!(
+                    dv_prod[1].abs() > dv_prod[2].abs() + 1e-2,
+                    "ortho web normal along Y must preserve Y speed over Z under equal v_y, v_z: {:?}",
+                    dv_prod
+                );
+            }
+        }
+
+        // Full-step 0-ULP parity across all 5 solvers for both orthogonal and oblique webbed bodies
+        // with oblique velocity and ambient flow.
+        let make_web_tri = |p1: [f64; 3], p2: [f64; 3]| -> Graph {
+            let mut g = chain_graph(3);
+            g.nodes[0].rest = [0.0, 0.0, 0.0];
+            g.nodes[1].rest = p1;
+            g.nodes[2].rest = p2;
+            for n in &mut g.nodes {
+                n.mineral = 0.9;
+                n.tissue = [0.0; TISSUE_COUNT];
+                n.tissue[tissue::STRUCTURE] = 1.0;
+            }
+            g.webs.push([0, 1, 2]);
+            g
+        };
+        let g_ortho = make_web_tri([0.20, 0.0, 0.0], [0.10, 0.0, 0.20]);
+        let g_oblique = make_web_tri([0.20, 0.0, 0.0], [0.10, 0.20, 0.20]);
+        let mut env_mu0 = fluid_env(1025.0, 1e-3, [0.05, -0.03, 0.02]);
+        env_mu0.sea_level_m = 0.0;
+        env_mu0.ground_z_m = -10.0;
+        env_mu0.gravity_ms2 = 9.81;
+        env_mu0.ground_mu = 0.0;
+        let acts = [0.0f64; 8];
+        let v_init = [0.15, -1.0, -1.0];
+
+        for (tag, g) in [("ortho", &g_ortho), ("oblique", &g_oblique)] {
+            let mut m0 = Mechanics::from_graph(g, [0.0, 0.0, -3.0]);
+            for v in &mut m0.velocity {
+                *v = v_init;
+            }
+            let mut mg = m0.clone();
+            let mut s0 = m0.clone();
+            let mut s1 = Mechanics::from_graph(g, [0.1, -0.1, -3.5]);
+            let mut l2 = Mechanics::from_graph(g, [-0.1, 0.1, -4.0]);
+            let mut l3 = Mechanics::from_graph(g, [0.2, 0.2, -4.5]);
+            for m_other in [&mut s1, &mut l2, &mut l3] {
+                for v in &mut m_other.velocity {
+                    *v = v_init;
+                }
+            }
+            let mut qs = [m0.clone(), s1.clone(), l2, l3];
+            let _ = m0.step_3d_driven_cpg_bounds(g, &acts, 0.0, 0.0, &env_mu0);
+            mg.ensure_cache(g, 3);
+            mg.update_hinges_cpg(3, &acts, 0.0);
+            mg.dispatch_general(3, !g.webs.is_empty(), &[0.0; 3], &env_mu0);
+            s0.ensure_cache(g, 3);
+            s1.ensure_cache(g, 3);
+            let _ = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+                &mut s0, &mut s1, g, g, &acts, 0.0, 0.0, &env_mu0, &acts, 0.0, 0.0, &env_mu0,
+            );
+            for l in 0..4 {
+                qs[l].ensure_cache(g, 3);
+            }
+            let [q0, q1, q2, q3] = &mut qs;
+            let _ = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+                q0, q1, q2, q3, g, g, g, g,
+                &acts, 0.0, 0.0, &env_mu0,
+                &acts, 0.0, 0.0, &env_mu0,
+                &acts, 0.0, 0.0, &env_mu0,
+                &acts, 0.0, 0.0, &env_mu0,
+            );
+            for k in 0..3 {
+                for d in 0..3 {
+                    assert_eq!(m0.pos[k][d].to_bits(), mg.pos[k][d].to_bits(), "{tag} drv vs gen pos[{k}][{d}]");
+                    assert_eq!(m0.velocity[k][d].to_bits(), mg.velocity[k][d].to_bits(), "{tag} drv vs gen vel[{k}][{d}]");
+                    assert_eq!(s0.pos[k][d].to_bits(), mg.pos[k][d].to_bits(), "{tag} sse2 vs gen pos[{k}][{d}]");
+                    assert_eq!(s0.velocity[k][d].to_bits(), mg.velocity[k][d].to_bits(), "{tag} sse2 vs gen vel[{k}][{d}]");
+                    assert_eq!(qs[0].pos[k][d].to_bits(), mg.pos[k][d].to_bits(), "{tag} avx2 vs gen pos[{k}][{d}]");
+                    assert_eq!(qs[0].velocity[k][d].to_bits(), mg.velocity[k][d].to_bits(), "{tag} avx2 vs gen vel[{k}][{d}]");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn webbed_body_uncovered_node_matches_single_solve_and_avx2() {
+        let mut g_web = chain_graph(4);
+        g_web.nodes[0].rest = [0.0, 0.0, 0.0];
+        g_web.nodes[1].rest = [0.10, 0.0, 0.0];
+        g_web.nodes[2].rest = [0.05, 0.0, 0.10];
+        g_web.nodes[3].rest = [0.20, 0.0, 0.0];
+        g_web.nodes[3].parent = Some(1);
+        for n in &mut g_web.nodes {
+            n.mineral = 0.9;
+            n.tissue = [0.0; TISSUE_COUNT];
+            n.tissue[tissue::STRUCTURE] = 1.0;
+        }
+        let g_unweb = g_web.clone();
+        g_web.webs.push([0, 1, 2]); // Vertical web (normal along +-Y), node 3 is uncovered.
+
+        let mut env_visc = fluid_env(1025.0, 2.0, [0.0, 0.0, 0.0]);
+        env_visc.sea_level_m = 0.0;
+        env_visc.ground_z_m = -10.0;
+        env_visc.gravity_ms2 = 9.81;
+        env_visc.ground_mu = 0.0;
+        let acts = [0.0f64; 8];
+
+        let mut m_web = Mechanics::from_graph(&g_web, [0.0, 0.0, -3.0]);
+        let mut m_unweb = Mechanics::from_graph(&g_unweb, [0.0, 0.0, -3.0]);
+        m_web.ensure_cache(&g_web, 4);
+        let stokes_damp_ratio = {
+            let h = DT / 4.0;
+            let c = m_web.cache.as_deref().unwrap();
+            let mi = c.hot_nodes_slice()[3].mi;
+            let cn = &c.cold_nodes_slice()[3];
+            let m_zz = mi + env_visc.water.rho * cn.cyl_added_per_rho;
+            let c_perp = 2.0 * env_visc.water.mu * cn.c_par_per_mu;
+            m_zz / (m_zz + h * c_perp)
+        };
+        assert!(
+            stokes_damp_ratio < 0.70,
+            "test requires significant Stokes damping (M/(M+h*c) = {stokes_damp_ratio})"
+        );
+        let _ = m_web.step_3d_driven_cpg_bounds(&g_web, &acts, 0.0, 0.0, &env_visc);
+        let _ = m_unweb.step_3d_driven_cpg_bounds(&g_unweb, &acts, 0.0, 0.0, &env_visc);
+        let vz_web = m_web.velocity[3][2];
+        let vz_unweb = m_unweb.velocity[3][2];
+        assert!(vz_web < -1e-4 && vz_unweb < -1e-4, "expected downward settle: web={vz_web} unweb={vz_unweb}");
+        let ratio = vz_web / vz_unweb;
+        assert!(
+            ratio > 0.90 && ratio < 1.10,
+            "uncovered node 3 on webbed body must not be twice-damped: ratio={ratio} (stokes={stokes_damp_ratio}) web={vz_web} unweb={vz_unweb}"
+        );
+
+        let v_oblique = [0.15, -0.8, -0.6];
+        let mut env_sub_flow = fluid_env(1025.0, 1e-3, [0.05, -0.03, 0.02]);
+        env_sub_flow.sea_level_m = 0.0;
+        env_sub_flow.ground_z_m = -10.0;
+        env_sub_flow.gravity_ms2 = 9.81;
+        let mut env_dry = env_sub_flow;
+        env_dry.ground_z_m = 0.5;
+        env_dry.ground_mu = 0.5;
+
+        for (tag, z_start, env_base) in [("sub", -3.0, env_sub_flow), ("dry", 3.0, env_dry)] {
+            for &mu in &[0.0, 0.5] {
+                let mut e_test = env_base;
+                e_test.ground_mu = mu;
+                let mut m_drv = Mechanics::from_graph(&g_web, [0.0, 0.0, z_start]);
+                for v in &mut m_drv.velocity {
+                    *v = v_oblique;
+                }
+                let mut m_gen = m_drv.clone();
+                let mut s0 = m_drv.clone();
+                let mut s1 = Mechanics::from_graph(&g_web, [0.1, -0.1, z_start + 0.1]);
+                let mut q2 = Mechanics::from_graph(&g_web, [-0.1, 0.1, z_start + 0.2]);
+                let mut q3 = Mechanics::from_graph(&g_web, [0.2, 0.2, z_start + 0.3]);
+                for m_other in [&mut s1, &mut q2, &mut q3] {
+                    for v in &mut m_other.velocity {
+                        *v = v_oblique;
+                    }
+                }
+                let mut qs = [m_drv.clone(), s1.clone(), q2, q3];
+                let _ = m_drv.step_3d_driven_cpg_bounds(&g_web, &acts, 0.0, 0.0, &e_test);
+                m_gen.ensure_cache(&g_web, 4);
+                m_gen.update_hinges_cpg(4, &acts, 0.0);
+                m_gen.dispatch_general(4, true, &[0.0; 4], &e_test);
+                s0.ensure_cache(&g_web, 4);
+                s1.ensure_cache(&g_web, 4);
+                let _ = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+                    &mut s0, &mut s1, &g_web, &g_web, &acts, 0.0, 0.0, &e_test, &acts, 0.0, 0.0, &e_test,
+                );
+                for l in 0..4 {
+                    qs[l].ensure_cache(&g_web, 4);
+                }
+                let [r0, r1, r2, r3] = &mut qs;
+                let _ = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+                    r0, r1, r2, r3, &g_web, &g_web, &g_web, &g_web,
+                    &acts, 0.0, 0.0, &e_test,
+                    &acts, 0.0, 0.0, &e_test,
+                    &acts, 0.0, 0.0, &e_test,
+                    &acts, 0.0, 0.0, &e_test,
+                );
+                for k in 0..4 {
+                    for d in 0..3 {
+                        assert_eq!(m_drv.pos[k][d].to_bits(), m_gen.pos[k][d].to_bits(), "{tag} mu={mu} drv vs gen pos[{k}][{d}]");
+                        assert_eq!(m_drv.velocity[k][d].to_bits(), m_gen.velocity[k][d].to_bits(), "{tag} mu={mu} drv vs gen vel[{k}][{d}]");
+                        assert_eq!(s0.pos[k][d].to_bits(), m_gen.pos[k][d].to_bits(), "{tag} mu={mu} sse2 vs gen pos[{k}][{d}]");
+                        assert_eq!(s0.velocity[k][d].to_bits(), m_gen.velocity[k][d].to_bits(), "{tag} mu={mu} sse2 vs gen vel[{k}][{d}]");
+                        assert_eq!(qs[0].pos[k][d].to_bits(), m_gen.pos[k][d].to_bits(), "{tag} mu={mu} avx2 vs gen pos[{k}][{d}]");
+                        assert_eq!(qs[0].velocity[k][d].to_bits(), m_gen.velocity[k][d].to_bits(), "{tag} mu={mu} avx2 vs gen vel[{k}][{d}]");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legged_buried_overlap_split_impulse_no_launch_and_avx2_parity() {
+        // 1. Astra v8 #1 exact counterexample: horizontal 5-node chain at rest, gravity=0, 3 m below floor.
+        let g_chain = chain_graph(5);
+        let r0 = g_chain.nodes[0].radius_m;
+        for &(mu, vx0) in &[(0.0, 0.0), (0.5, 0.0), (0.5, 1.0)] {
+            let mut m = Mechanics::from_graph(&g_chain, [0.0, 0.0, r0 - 3.0]);
+            for v in &mut m.velocity {
+                *v = [vx0, 0.0, 0.0];
+            }
+            m.step_legged_3d(&g_chain, 0.0, 0.0, mu, 0.0, 0.0);
+            assert!(
+                m.last_contact_normal_n.abs() < 1e-12,
+                "buried chain mu={mu} vx0={vx0} unexpected normal={}",
+                m.last_contact_normal_n
+            );
+            for k in 0..5 {
+                let floor_k = m.radii[k];
+                assert!(
+                    (m.pos[k][2] - floor_k).abs() < 1e-12,
+                    "buried chain k={k} pos_z={} != floor={floor_k}",
+                    m.pos[k][2]
+                );
+                assert!(
+                    m.velocity[k][2].abs() < 1e-12,
+                    "buried chain k={k} launched vz={}",
+                    m.velocity[k][2]
+                );
+                assert!(
+                    (m.velocity[k][0] - vx0).abs() < 1e-12,
+                    "buried chain k={k} static overlap altered vx: {} vs {vx0}",
+                    m.velocity[k][0]
+                );
+            }
+        }
+
+        // 2. Resting horizontal 5-node chain under gravity=9.81, mu=0.5 checks true weight & Coulomb friction.
+        let mut m_g = Mechanics::from_graph(&g_chain, [0.0, 0.0, r0]);
+        for v in &mut m_g.velocity {
+            *v = [1.0, 0.0, 0.0];
+        }
+        let m_tot = m_g.total_mass();
+        m_g.step_legged_3d(&g_chain, 0.0, 0.0, 0.5, 9.81, 0.0);
+        assert!(
+            (m_g.last_contact_normal_n - m_tot * 9.81).abs() < 1e-9,
+            "resting weight mismatch: got {} vs {}",
+            m_g.last_contact_normal_n,
+            m_tot * 9.81
+        );
+        let vx_exp = 1.0 - 0.5 * 9.81 * DT;
+        assert!(
+            (m_g.velocity[0][0] - vx_exp).abs() < 1e-9,
+            "Coulomb friction vx mismatch: got {} vs {vx_exp}",
+            m_g.velocity[0][0]
+        );
+
+        // 3. Tilted/single-foot & full-body buried active-gait walker (n=6): 0-ULP scalar <-> AVX2 parity.
+        let fixtures = eight_form_fixtures();
+        let g5 = develop(&fixtures[5].1, 1.0, 0.0);
+        let make_legged = |pos: [f64; 3], yaw: f64| -> Mechanics {
+            let mut m = Mechanics::default();
+            m.swim_pitched = rest_body_axis(&g5, 6)[2].abs() > 0.5;
+            for _ in 0..6 {
+                m.append_with_yaw(&g5, [0.0; 3], 0.0);
+            }
+            m.align_legged_upright(&g5, yaw);
+            m.translate(pos);
+            m
+        };
+
+        let ground_z = 2.0;
+        let mus = [0.5, 0.5, 0.0, 0.5];
+        let mut m_ref_surface = make_legged([0.0, 0.0, ground_z], 0.1);
+        let min_clear = (0..6)
+            .map(|k| m_ref_surface.pos[k][2] - (ground_z + m_ref_surface.radii[k]))
+            .fold(f64::INFINITY, f64::min);
+        m_ref_surface.translate([0.0, 0.0, -min_clear]);
+        let mut m_ref_surface_vx = m_ref_surface.clone();
+        for v in m_ref_surface_vx.velocity.iter_mut().take(6) {
+            *v = [1.0, 0.0, 0.0];
+        }
+        let mut refs = [
+            m_ref_surface.clone(),
+            m_ref_surface.clone(),
+            m_ref_surface,
+            m_ref_surface_vx,
+        ];
+        for l in 0..4 {
+            let _ = refs[l].step_legged_3d_bounds(&g5, 0.0, 0.0, mus[l], 0.0, ground_z);
+        }
+
+        let mut m_single_foot = make_legged([0.0, 0.0, ground_z], 0.1);
+        m_single_foot.translate([0.0, 0.0, -(min_clear + 0.5)]);
+        let mut m_deep0 = m_single_foot.clone();
+        m_deep0.translate([0.0, 0.0, -2.5]);
+        let m_deep_free = m_deep0.clone();
+        let mut m_deep_vx = m_deep0.clone();
+        for v in m_deep_vx.velocity.iter_mut().take(6) {
+            *v = [1.0, 0.0, 0.0];
+        }
+
+        let mut ss = [m_single_foot, m_deep0, m_deep_free, m_deep_vx];
+        let mut bs = ss.clone();
+        let mut rs = Vec::with_capacity(4);
+        for l in 0..4 {
+            rs.push(ss[l].step_legged_3d_bounds(&g5, 0.0, 0.0, mus[l], 0.0, ground_z));
+        }
+        let mut rb = [([0.0; 3], None, 0.0, 0.0, 0.0); 4];
+        let [b0, b1, b2, b3] = &mut bs;
+        let mut lanes = [
+            (b0, &g5, 0.0, 0.0, mus[0], 0.0, ground_z),
+            (b1, &g5, 0.0, 0.0, mus[1], 0.0, ground_z),
+            (b2, &g5, 0.0, 0.0, mus[2], 0.0, ground_z),
+            (b3, &g5, 0.0, 0.0, mus[3], 0.0, ground_z),
+        ];
+        Mechanics::step_legged_3d_batch_bounds_prevalidated(&mut lanes, &mut rb);
+
+        for l in 0..4 {
+            assert!(
+                ss[l].last_contact_normal_n.abs() < 1e-12,
+                "lane {l} unexpected normal={}",
+                ss[l].last_contact_normal_n
+            );
+            assert_eq!(bs[l].last_contact_normal_n.to_bits(), ss[l].last_contact_normal_n.to_bits());
+            for d in 0..3 {
+                assert_eq!(rb[l].0[d].to_bits(), rs[l].0[d].to_bits());
+            }
+            assert!(
+                ss[l].com_velocity()[2].abs() < 1e-12,
+                "lane {l} COM launched vertically: {}",
+                ss[l].com_velocity()[2]
+            );
+            for k in 0..6 {
+                assert!(
+                    ss[l].pos[k][2] >= ground_z + ss[l].radii[k] - 1e-12,
+                    "lane {l} k={k} penetrated bed: {}",
+                    ss[l].pos[k][2]
+                );
+                for d in 0..3 {
+                    assert!(
+                        (ss[l].pos[k][d] - refs[l].pos[k][d]).abs() < 1e-12,
+                        "lane {l} k={k} d={d} pos diverged from surface ref: {} vs {}",
+                        ss[l].pos[k][d],
+                        refs[l].pos[k][d]
+                    );
+                    assert!(
+                        (ss[l].velocity[k][d] - refs[l].velocity[k][d]).abs() < 1e-12,
+                        "lane {l} k={k} d={d} vel diverged from surface ref: {} vs {}",
+                        ss[l].velocity[k][d],
+                        refs[l].velocity[k][d]
+                    );
+                    assert_eq!(bs[l].pos[k][d].to_bits(), ss[l].pos[k][d].to_bits());
+                    assert_eq!(bs[l].velocity[k][d].to_bits(), ss[l].velocity[k][d].to_bits());
+                }
+            }
+        }
+
+        // Active gait over 8 ticks with gravity=9.81 after depenetration keeps 0-ULP scalar <-> AVX2 parity.
+        for tick in 0..8 {
+            let phase = 0.2 * tick as f64;
+            let mut rs_g = Vec::with_capacity(4);
+            for l in 0..4 {
+                rs_g.push(ss[l].step_legged_3d_bounds(&g5, phase, 0.85, mus[l], 9.81, ground_z));
+            }
+            let mut rb_g = [([0.0; 3], None, 0.0, 0.0, 0.0); 4];
+            let [g0_l, g1_l, g2_l, g3_l] = &mut bs;
+            let mut lanes_g = [
+                (g0_l, &g5, phase, 0.85, mus[0], 9.81, ground_z),
+                (g1_l, &g5, phase, 0.85, mus[1], 9.81, ground_z),
+                (g2_l, &g5, phase, 0.85, mus[2], 9.81, ground_z),
+                (g3_l, &g5, phase, 0.85, mus[3], 9.81, ground_z),
+            ];
+            Mechanics::step_legged_3d_batch_bounds_prevalidated(&mut lanes_g, &mut rb_g);
+            for l in 0..4 {
+                assert_eq!(
+                    bs[l].last_contact_normal_n.to_bits(),
+                    ss[l].last_contact_normal_n.to_bits()
+                );
+                for k in 0..6 {
+                    assert!(ss[l].pos[k][2] >= ground_z + ss[l].radii[k] - 1e-12);
+                    for d in 0..3 {
+                        assert_eq!(bs[l].pos[k][d].to_bits(), ss[l].pos[k][d].to_bits());
+                        assert_eq!(bs[l].velocity[k][d].to_bits(), ss[l].velocity[k][d].to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn static_overlap_zero_g_vacuum_no_spurious_normal_or_friction_all_four_solvers() {
+        // 1. Astra v8 #2 exact single-node 0.5 kg counterexample in general solver.
+        let mut g1 = chain_graph(2);
+        g1.nodes.truncate(1);
+        g1.edges.clear();
+        g1.nodes[0].radius_m = 0.005;
+        let z_floor = 2.0 + 0.005;
+        let overlap = 1.0 / 64.0;
+
+        let mut env0 = StepEnv {
+            water: MediumProps::vacuum(),
+            air: MediumProps::vacuum(),
+            sea_level_m: 0.0,
+            ground_z_m: 2.0,
+            ground_mu: 0.5,
+            gravity_ms2: 0.0,
+            current: [0.0; 3],
+            wind: [0.0; 3],
+        };
+
+        let mut m1 = Mechanics::from_graph(&g1, [0.0, 0.0, z_floor - overlap]);
+        m1.mass = vec![0.5];
+        m1.velocity = vec![[1.0, 0.0, 0.0]];
+        m1.cache = None;
+        m1.step_3d_driven(&g1, &[0.0], 0.0, &env0);
+        assert_eq!(m1.last_contact_normal_n, 0.0);
+        assert!((m1.pos[0][2] - z_floor).abs() < 1e-12);
+        assert!((m1.velocity[0][0] - 1.0).abs() < 1e-12);
+        assert!(m1.velocity[0][2].abs() < 1e-12);
+
+        // 2. 2-node 1.0 kg chain overlapping by 1/64 m in zero-g vacuum (`driven` -> general & direct pelagic).
+        let mut g2 = chain_graph(2);
+        for node in &mut g2.nodes {
+            node.radius_m = 0.005;
+        }
+        let mut base = Mechanics::from_graph(&g2, [0.0, 0.0, z_floor - overlap]);
+        base.mass = vec![0.5, 0.5];
+        base.velocity = vec![[1.0, 0.0, 0.0]; 2];
+        base.cache = None;
+        base.ensure_cache(&g2, 2);
+
+        let mut m_drv0 = base.clone();
+        m_drv0.step_3d_driven(&g2, &[0.0, 0.0], 0.0, &env0);
+        let mut m_pel0 = base.clone();
+        m_pel0.update_hinges(2, &[0.0, 0.0], 0.0);
+        m_pel0.dispatch_pelagic(2, false, false, true, &[0.0, 0.0], &env0);
+        for mm in [&m_drv0, &m_pel0] {
+            assert_eq!(mm.last_contact_normal_n, 0.0);
+            for k in 0..2 {
+                assert!((mm.pos[k][2] - z_floor).abs() < 1e-12);
+                assert!((mm.velocity[k][0] - 1.0).abs() < 1e-12);
+                assert!(mm.velocity[k][2].abs() < 1e-12);
+            }
+        }
+
+        // 3. Same 1/64 m static overlap with gravity = 10.0 m/s^2 across ALL 4 solvers (scalar/general/SSE2/AVX2):
+        // normal force must equal M*g = 10.0 N (not 522 N), and vx = 1.0 - mu*g*DT = 0.84375 m/s at 0-ULP parity.
+        env0.gravity_ms2 = 10.0;
+        let zero_cpg = [0.0; 8];
+
+        let mut m_sc = base.clone();
+        m_sc.step_3d_driven(&g2, &[0.0, 0.0], 0.0, &env0);
+        let mut m_gen = base.clone();
+        m_gen.update_hinges(2, &[0.0, 0.0], 0.0);
+        m_gen.dispatch_general(2, false, &[0.0, 0.0], &env0);
+        let mut p0 = base.clone();
+        let mut p1 = base.clone();
+        let _ = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+            &mut p0, &mut p1, &g2, &g2, &zero_cpg, 1.0, 0.0, &env0, &zero_cpg, 1.0, 0.0, &env0,
+        );
+        let mut q0 = base.clone();
+        let mut q1 = base.clone();
+        let mut q2 = base.clone();
+        let mut q3 = base;
+        let _ = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+            &mut q0, &mut q1, &mut q2, &mut q3, &g2, &g2, &g2, &g2, &zero_cpg, 1.0, 0.0, &env0,
+            &zero_cpg, 1.0, 0.0, &env0, &zero_cpg, 1.0, 0.0, &env0, &zero_cpg, 1.0, 0.0, &env0,
+        );
+
+        let expected_vx = 1.0 - env0.ground_mu * env0.gravity_ms2 * DT;
+        for (idx, mm) in [&m_sc, &m_gen, &p0, &q0].iter().enumerate() {
+            assert!(
+                (mm.last_contact_normal_n - 10.0).abs() < 1e-9,
+                "path {idx}: expected 10.0 N normal, got {}",
+                mm.last_contact_normal_n
+            );
+            assert_eq!(mm.last_contact_normal_n.to_bits(), m_sc.last_contact_normal_n.to_bits());
+            for k in 0..2 {
+                assert!(
+                    (mm.velocity[k][0] - expected_vx).abs() < 1e-9,
+                    "path {idx} k={k} vx={} vs {expected_vx}",
+                    mm.velocity[k][0]
+                );
+                for d in 0..3 {
+                    assert_eq!(mm.pos[k][d].to_bits(), m_sc.pos[k][d].to_bits());
+                    assert_eq!(mm.velocity[k][d].to_bits(), m_sc.velocity[k][d].to_bits());
+                }
+            }
+        }
+
+        // 4. Astra v9 #2 exact counterexample: starting 1/64 m below floor with vz = +1.0 m/s
+        // must preserve upward separating velocity across all 4 solvers (not overwrite to vz = 0).
+        env0.gravity_ms2 = 0.0;
+        let mut m1_up = Mechanics::from_graph(&g1, [0.0, 0.0, z_floor - overlap]);
+        m1_up.mass = vec![0.5];
+        m1_up.velocity = vec![[0.0, 0.0, 1.0]];
+        m1_up.cache = None;
+        m1_up.step_3d_driven(&g1, &[0.0], 0.0, &env0);
+        assert_eq!(m1_up.last_contact_normal_n, 0.0);
+        assert!((m1_up.pos[0][2] - (z_floor + DT)).abs() < 1e-12);
+        assert!((m1_up.velocity[0][2] - 1.0).abs() < 1e-12);
+
+        let mut base_up = Mechanics::from_graph(&g2, [0.0, 0.0, z_floor - overlap]);
+        base_up.mass = vec![0.5, 0.5];
+        base_up.velocity = vec![[0.0, 0.0, 1.0]; 2];
+        base_up.ensure_cache(&g2, 2);
+
+        let mut surf_up0 = Mechanics::from_graph(&g2, [0.0, 0.0, z_floor]);
+        surf_up0.mass = vec![0.5, 0.5];
+        surf_up0.velocity = vec![[0.0, 0.0, 1.0]; 2];
+        surf_up0.ensure_cache(&g2, 2);
+        surf_up0.step_3d_driven(&g2, &[0.0, 0.0], 0.0, &env0);
+
+        let mut m_up_drv = base_up.clone();
+        m_up_drv.step_3d_driven(&g2, &[0.0, 0.0], 0.0, &env0);
+        let mut m_up_pel = base_up.clone();
+        m_up_pel.update_hinges(2, &[0.0, 0.0], 0.0);
+        m_up_pel.dispatch_pelagic(2, false, false, true, &[0.0, 0.0], &env0);
+        for mm in [&m_up_drv, &m_up_pel] {
+            assert_eq!(mm.last_contact_normal_n, 0.0);
+            for k in 0..2 {
+                assert!((mm.pos[k][2] - surf_up0.pos[k][2]).abs() < 1e-12);
+                assert!((mm.velocity[k][2] - 1.0).abs() < 1e-12);
+            }
+        }
+
+        // Astra v11 #3a: One-node and two-node g=0 vacuum with deep initial burial (old_z = -128.0)
+        // and tiny separating velocity vz = 2^-40 (where h*vz = 2^-47 rounds away against -128.0)
+        // must still match starting ON z_floor to exact 0-ULP across General, driven, scalar, SSE2, and AVX2.
+        let tiny_vz = f64::from_bits((1023u64 - 40) << 52);
+        let mut s1_tiny_ref = Mechanics::from_graph(&g1, [0.0, 0.0, z_floor]);
+        s1_tiny_ref.mass = vec![0.5];
+        s1_tiny_ref.velocity = vec![[0.0, 0.0, tiny_vz]];
+        s1_tiny_ref.cache = None;
+        s1_tiny_ref.step_3d_driven(&g1, &[0.0], 0.0, &env0);
+
+        let mut m1_tiny_buried = Mechanics::from_graph(&g1, [0.0, 0.0, -128.0]);
+        m1_tiny_buried.mass = vec![0.5];
+        m1_tiny_buried.velocity = vec![[0.0, 0.0, tiny_vz]];
+        m1_tiny_buried.cache = None;
+        m1_tiny_buried.step_3d_driven(&g1, &[0.0], 0.0, &env0);
+        assert_eq!(m1_tiny_buried.last_contact_normal_n, 0.0);
+        assert_eq!(m1_tiny_buried.pos[0][2].to_bits(), s1_tiny_ref.pos[0][2].to_bits());
+        assert_eq!(m1_tiny_buried.velocity[0][2].to_bits(), tiny_vz.to_bits());
+
+        let mut s2_tiny_ref = Mechanics::from_graph(&g2, [0.0, 0.0, z_floor]);
+        s2_tiny_ref.mass = vec![0.5, 0.5];
+        s2_tiny_ref.velocity = vec![[0.0, 0.0, tiny_vz]; 2];
+        s2_tiny_ref.ensure_cache(&g2, 2);
+        let hinge_mode_g2 = {
+            let c0 = s2_tiny_ref.cache.as_deref().unwrap();
+            if c0.has_3d_rest {
+                1u8
+            } else if (c0.pair_key_base & (0xFFFF << 12)) != 0 {
+                2u8
+            } else {
+                0u8
+            }
+        };
+        s2_tiny_ref.step_3d_driven(&g2, &[0.0, 0.0], 0.0, &env0);
+
+        let mut bu_tiny = Mechanics::from_graph(&g2, [0.0, 0.0, -128.0]);
+        bu_tiny.mass = vec![0.5, 0.5];
+        bu_tiny.velocity = vec![[0.0, 0.0, tiny_vz]; 2];
+        bu_tiny.ensure_cache(&g2, 2);
+
+        let mut t_drv = bu_tiny.clone();
+        t_drv.step_3d_driven(&g2, &[0.0, 0.0], 0.0, &env0);
+        let mut t_pel = bu_tiny.clone();
+        t_pel.update_hinges(2, &[0.0, 0.0], 0.0);
+        t_pel.dispatch_pelagic(2, false, false, true, &[0.0, 0.0], &env0);
+        let mut t_gen = bu_tiny.clone();
+        t_gen.update_hinges(2, &[0.0, 0.0], 0.0);
+        t_gen.dispatch_general(2, false, &[0.0, 0.0], &env0);
+        let mut t_p0 = bu_tiny.clone();
+        let mut t_p1 = bu_tiny.clone();
+        t_p0.update_hinges_cpg(2, &zero_cpg, 0.0);
+        t_p1.update_hinges_cpg(2, &zero_cpg, 0.0);
+        let _ = Mechanics::step_3d_pelagic_pair_impl::<0, 0, INLINE_NODES, false>(
+            &mut t_p0, &mut t_p1, 2, &zero_cpg, &zero_cpg, &env0, &env0, true,
+        );
+        let mut t_list: Vec<(&str, &Mechanics)> = vec![
+            ("tiny_drv", &t_drv),
+            ("tiny_pel", &t_pel),
+            ("tiny_gen", &t_gen),
+            ("tiny_sse2", &t_p0),
+        ];
+        #[allow(unused_mut)]
+        let mut t_q0 = bu_tiny.clone();
+        let mut t_q1 = bu_tiny.clone();
+        let mut t_q2 = bu_tiny.clone();
+        let mut t_q3 = bu_tiny;
+        #[cfg(target_arch = "x86_64")]
+        if crate::simd4::avx2_available() {
+            t_q0.update_hinges_cpg(2, &zero_cpg, 0.0);
+            t_q1.update_hinges_cpg(2, &zero_cpg, 0.0);
+            t_q2.update_hinges_cpg(2, &zero_cpg, 0.0);
+            t_q3.update_hinges_cpg(2, &zero_cpg, 0.0);
+            unsafe {
+                match hinge_mode_g2 {
+                    0 => {
+                        let _ = Mechanics::step_3d_pelagic_quad_impl_avx2::<0, 0, INLINE_NODES, false, 0>(
+                            &mut t_q0, &mut t_q1, &mut t_q2, &mut t_q3, 2,
+                            &zero_cpg, &zero_cpg, &zero_cpg, &zero_cpg, 0.0, 0.0, 0.0, 0.0,
+                            &env0, &env0, &env0, &env0, true,
+                        );
+                    }
+                    _ => {
+                        let _ = Mechanics::step_3d_pelagic_quad_impl_avx2::<0, 0, INLINE_NODES, false, 1>(
+                            &mut t_q0, &mut t_q1, &mut t_q2, &mut t_q3, 2,
+                            &zero_cpg, &zero_cpg, &zero_cpg, &zero_cpg, 0.0, 0.0, 0.0, 0.0,
+                            &env0, &env0, &env0, &env0, true,
+                        );
+                    }
+                }
+            }
+            t_list.push(("tiny_avx2", &t_q0));
+        }
+        for (tag, mm) in t_list {
+            assert_eq!(mm.last_contact_normal_n, 0.0, "{tag}");
+            for k in 0..2 {
+                for d in 0..3 {
+                    assert_eq!(mm.pos[k][d].to_bits(), s2_tiny_ref.pos[k][d].to_bits(), "{tag} pos[{k}][{d}]");
+                    assert_eq!(mm.velocity[k][d].to_bits(), s2_tiny_ref.velocity[k][d].to_bits(), "{tag} vel[{k}][{d}]");
+                }
+                assert_eq!(mm.velocity[k][2].to_bits(), tiny_vz.to_bits(), "{tag}");
+            }
+        }
+
+        // At g = 0 and g = 9.81, all starting z0 at/below floor (including 1/128, exact 1-ULP deeper, and -128.0)
+        // match starting ON z_floor to exact 0-ULP across scalar pelagic, general, SSE2, AVX2, and public driven.
+        let z_floor_128_ulp = f64::from_bits((z_floor - 1.0 / 128.0).to_bits() - 1);
+        assert!(z_floor_128_ulp < z_floor - 1.0 / 128.0);
+        for &z0 in &[
+            z_floor,
+            z_floor - 1.0 / 256.0,
+            z_floor - 1.0 / 128.0,
+            z_floor_128_ulp,
+            z_floor - overlap,
+            -128.0,
+        ] {
+            let mut bu = Mechanics::from_graph(&g2, [0.0, 0.0, z0]);
+            bu.mass = vec![0.5, 0.5];
+            bu.velocity = vec![[0.0, 0.0, 1.0]; 2];
+            bu.ensure_cache(&g2, 2);
+
+            env0.gravity_ms2 = 0.0;
+            let mut d0 = bu.clone();
+            d0.step_3d_driven(&g2, &[0.0, 0.0], 0.0, &env0);
+            let mut p0 = bu.clone();
+            p0.update_hinges(2, &[0.0, 0.0], 0.0);
+            p0.dispatch_pelagic(2, false, false, true, &[0.0, 0.0], &env0);
+            let mut g0_drv = bu.clone();
+            g0_drv.update_hinges(2, &[0.0, 0.0], 0.0);
+            g0_drv.dispatch_general(2, false, &[0.0, 0.0], &env0);
+            let mut s0_a = bu.clone();
+            let mut s0_b = bu.clone();
+            s0_a.update_hinges_cpg(2, &zero_cpg, 0.0);
+            s0_b.update_hinges_cpg(2, &zero_cpg, 0.0);
+            let _ = Mechanics::step_3d_pelagic_pair_impl::<0, 0, INLINE_NODES, false>(
+                &mut s0_a, &mut s0_b, 2, &zero_cpg, &zero_cpg, &env0, &env0, true,
+            );
+            let mut g0_list: Vec<(&str, &Mechanics)> = vec![
+                ("floor0_driven", &d0),
+                ("floor0_pelagic", &p0),
+                ("floor0_general", &g0_drv),
+                ("floor0_sse2", &s0_a),
+            ];
+            #[allow(unused_mut)]
+            let mut q0_a = bu.clone();
+            let mut q0_b = bu.clone();
+            let mut q0_c = bu.clone();
+            let mut q0_d = bu.clone();
+            #[cfg(target_arch = "x86_64")]
+            if crate::simd4::avx2_available() {
+                q0_a.update_hinges_cpg(2, &zero_cpg, 0.0);
+                q0_b.update_hinges_cpg(2, &zero_cpg, 0.0);
+                q0_c.update_hinges_cpg(2, &zero_cpg, 0.0);
+                q0_d.update_hinges_cpg(2, &zero_cpg, 0.0);
+                unsafe {
+                    match hinge_mode_g2 {
+                        0 => {
+                            let _ = Mechanics::step_3d_pelagic_quad_impl_avx2::<0, 0, INLINE_NODES, false, 0>(
+                                &mut q0_a, &mut q0_b, &mut q0_c, &mut q0_d, 2,
+                                &zero_cpg, &zero_cpg, &zero_cpg, &zero_cpg, 0.0, 0.0, 0.0, 0.0,
+                                &env0, &env0, &env0, &env0, true,
+                            );
+                        }
+                        _ => {
+                            let _ = Mechanics::step_3d_pelagic_quad_impl_avx2::<0, 0, INLINE_NODES, false, 1>(
+                                &mut q0_a, &mut q0_b, &mut q0_c, &mut q0_d, 2,
+                                &zero_cpg, &zero_cpg, &zero_cpg, &zero_cpg, 0.0, 0.0, 0.0, 0.0,
+                                &env0, &env0, &env0, &env0, true,
+                            );
+                        }
+                    }
+                }
+                g0_list.push(("floor0_avx2", &q0_a));
+            }
+            for (tag, mm) in g0_list {
+                assert_eq!(mm.last_contact_normal_n, 0.0, "{tag} z0={z0}");
+                for k in 0..2 {
+                    for d in 0..3 {
+                        assert_eq!(mm.pos[k][d].to_bits(), surf_up0.pos[k][d].to_bits(), "{tag} z0={z0} pos[{k}][{d}]");
+                        assert_eq!(mm.velocity[k][d].to_bits(), surf_up0.velocity[k][d].to_bits(), "{tag} z0={z0} vel[{k}][{d}]");
+                    }
+                    assert!((mm.pos[k][2] - (z_floor + DT)).abs() < 1e-12);
+                    assert!((mm.velocity[k][2] - 1.0).abs() < 1e-12);
+                }
+            }
+
+            env0.gravity_ms2 = 9.81;
+            let mut surf_up_g = Mechanics::from_graph(&g2, [0.0, 0.0, z_floor]);
+            surf_up_g.mass = vec![0.5, 0.5];
+            surf_up_g.velocity = vec![[0.0, 0.0, 1.0]; 2];
+            surf_up_g.ensure_cache(&g2, 2);
+            surf_up_g.step_3d_driven(&g2, &[0.0, 0.0], 0.0, &env0);
+
+            let mut us = bu.clone();
+            us.update_hinges(2, &[0.0, 0.0], 0.0);
+            us.dispatch_pelagic(2, false, true, true, &[0.0, 0.0], &env0);
+            let mut u_drv = bu.clone();
+            u_drv.step_3d_driven(&g2, &[0.0, 0.0], 0.0, &env0);
+            let mut ug = bu.clone();
+            ug.update_hinges(2, &[0.0, 0.0], 0.0);
+            ug.dispatch_general(2, false, &[0.0, 0.0], &env0);
+            let mut up0 = bu.clone();
+            let mut up1 = bu.clone();
+            let _ = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+                &mut up0, &mut up1, &g2, &g2, &zero_cpg, 1.0, 0.0, &env0, &zero_cpg, 1.0, 0.0, &env0,
+            );
+            let mut uq0 = bu.clone();
+            let mut uq1 = bu.clone();
+            let mut uq2 = bu.clone();
+            let mut uq3 = bu;
+            let _ = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+                &mut uq0, &mut uq1, &mut uq2, &mut uq3, &g2, &g2, &g2, &g2, &zero_cpg, 1.0, 0.0,
+                &env0, &zero_cpg, 1.0, 0.0, &env0, &zero_cpg, 1.0, 0.0, &env0, &zero_cpg, 1.0, 0.0,
+                &env0,
+            );
+            for (tag, mm) in [
+                ("floor_scalar", &us),
+                ("floor_driven", &u_drv),
+                ("floor_general", &ug),
+                ("floor_pair", &up0),
+                ("floor_quad", &uq0),
+            ] {
+                assert_eq!(mm.last_contact_normal_n, 0.0, "{tag} z0={z0}");
+                for k in 0..2 {
+                    for d in 0..3 {
+                        assert_eq!(mm.pos[k][d].to_bits(), surf_up_g.pos[k][d].to_bits(), "{tag} z0={z0} pos[{k}][{d}]");
+                        assert_eq!(mm.velocity[k][d].to_bits(), surf_up_g.velocity[k][d].to_bits(), "{tag} z0={z0} vel[{k}][{d}]");
+                    }
+                    assert!((mm.velocity[k][2] - (1.0 - 9.81 * DT)).abs() < 1e-12);
+                }
+            }
+        }
+
+        // Symmetric ceiling continuity across all 3 pelagic solvers (scalar, SSE2 pair, AVX2 quad)
+        // plus reachable public `step_3d_driven` (within +1e-9 submergence margin) vs General free-surface.
+        let z_ceil = -0.005;
+        let mut env_ceil = StepEnv {
+            water: MediumProps::vacuum(),
+            air: MediumProps::vacuum(),
+            sea_level_m: 0.0,
+            ground_z_m: -20.0,
+            ground_mu: 0.0,
+            gravity_ms2: 0.0,
+            current: [0.0; 3],
+            wind: [0.0; 3],
+        };
+        let mut surf_dive0 = Mechanics::from_graph(&g2, [0.0, 0.0, z_ceil]);
+        surf_dive0.mass = vec![0.5, 0.5];
+        surf_dive0.velocity = vec![[0.0, 0.0, -1.0]; 2];
+        surf_dive0.ensure_cache(&g2, 2);
+        surf_dive0.update_hinges(2, &[0.0, 0.0], 0.0);
+        surf_dive0.dispatch_pelagic(2, false, false, false, &[0.0, 0.0], &env_ceil);
+
+        let mut c_tiny_ref = Mechanics::from_graph(&g2, [0.0, 0.0, z_ceil]);
+        c_tiny_ref.mass = vec![0.5, 0.5];
+        c_tiny_ref.velocity = vec![[0.0, 0.0, -tiny_vz]; 2];
+        c_tiny_ref.ensure_cache(&g2, 2);
+        c_tiny_ref.update_hinges(2, &[0.0, 0.0], 0.0);
+        c_tiny_ref.dispatch_pelagic(2, false, false, false, &[0.0, 0.0], &env_ceil);
+
+        let mut c_tiny_over = Mechanics::from_graph(&g2, [0.0, 0.0, 128.0]);
+        c_tiny_over.mass = vec![0.5, 0.5];
+        c_tiny_over.velocity = vec![[0.0, 0.0, -tiny_vz]; 2];
+        c_tiny_over.ensure_cache(&g2, 2);
+        let mut ct_sc = c_tiny_over.clone();
+        ct_sc.update_hinges(2, &[0.0, 0.0], 0.0);
+        ct_sc.dispatch_pelagic(2, false, false, false, &[0.0, 0.0], &env_ceil);
+        let mut ct_p0 = c_tiny_over.clone();
+        let mut ct_p1 = c_tiny_over.clone();
+        ct_p0.update_hinges_cpg(2, &zero_cpg, 0.0);
+        ct_p1.update_hinges_cpg(2, &zero_cpg, 0.0);
+        let _ = Mechanics::step_3d_pelagic_pair_impl::<0, 0, INLINE_NODES, false>(
+            &mut ct_p0, &mut ct_p1, 2, &zero_cpg, &zero_cpg, &env_ceil, &env_ceil, false,
+        );
+        for k in 0..2 {
+            assert_eq!(ct_sc.pos[k][2].to_bits(), c_tiny_ref.pos[k][2].to_bits());
+            assert_eq!(ct_sc.velocity[k][2].to_bits(), (-tiny_vz).to_bits());
+            assert_eq!(ct_p0.pos[k][2].to_bits(), c_tiny_ref.pos[k][2].to_bits());
+            assert_eq!(ct_p0.velocity[k][2].to_bits(), (-tiny_vz).to_bits());
+        }
+
+        env_ceil.gravity_ms2 = 9.81;
+        let mut surf_dive_g = Mechanics::from_graph(&g2, [0.0, 0.0, z_ceil]);
+        surf_dive_g.mass = vec![0.5, 0.5];
+        surf_dive_g.velocity = vec![[0.0, 0.0, -1.0]; 2];
+        surf_dive_g.ensure_cache(&g2, 2);
+        surf_dive_g.update_hinges(2, &[0.0, 0.0], 0.0);
+        surf_dive_g.dispatch_pelagic(2, false, true, false, &[0.0, 0.0], &env_ceil);
+
+        let z_ceil_128_ulp = f64::from_bits((z_ceil + 1.0 / 128.0).to_bits() + 1);
+        assert!(z_ceil_128_ulp > z_ceil + 1.0 / 128.0);
+        for &(z0, test_pub) in &[
+            (z_ceil, true),
+            (z_ceil + 5e-10, false),
+            (z_ceil + 1.0 / 256.0, false),
+            (z_ceil + 1.0 / 128.0, false),
+            (z_ceil_128_ulp, false),
+            (z_ceil + overlap, false),
+            (128.0, false),
+        ] {
+            let mut dive_over = Mechanics::from_graph(&g2, [0.0, 0.0, z0]);
+            dive_over.mass = vec![0.5, 0.5];
+            dive_over.velocity = vec![[0.0, 0.0, -1.0]; 2];
+            dive_over.ensure_cache(&g2, 2);
+
+            env_ceil.gravity_ms2 = 0.0;
+            let mut dp0 = dive_over.clone();
+            dp0.update_hinges(2, &[0.0, 0.0], 0.0);
+            dp0.dispatch_pelagic(2, false, false, false, &[0.0, 0.0], &env_ceil);
+            let mut dp0_s0 = dive_over.clone();
+            let mut dp0_s1 = dive_over.clone();
+            dp0_s0.update_hinges_cpg(2, &zero_cpg, 0.0);
+            dp0_s1.update_hinges_cpg(2, &zero_cpg, 0.0);
+            let _ = Mechanics::step_3d_pelagic_pair_impl::<0, 0, INLINE_NODES, false>(
+                &mut dp0_s0, &mut dp0_s1, 2, &zero_cpg, &zero_cpg, &env_ceil, &env_ceil, false,
+            );
+            let mut ceil0_list: Vec<(&str, &Mechanics)> = vec![
+                ("ceil0_scalar", &dp0),
+                ("ceil0_sse2", &dp0_s0),
+            ];
+            #[allow(unused_mut)]
+            let mut dp0_q0 = dive_over.clone();
+            let mut dp0_q1 = dive_over.clone();
+            let mut dp0_q2 = dive_over.clone();
+            let mut dp0_q3 = dive_over.clone();
+            #[cfg(target_arch = "x86_64")]
+            if crate::simd4::avx2_available() {
+                dp0_q0.update_hinges_cpg(2, &zero_cpg, 0.0);
+                dp0_q1.update_hinges_cpg(2, &zero_cpg, 0.0);
+                dp0_q2.update_hinges_cpg(2, &zero_cpg, 0.0);
+                dp0_q3.update_hinges_cpg(2, &zero_cpg, 0.0);
+                unsafe {
+                    match hinge_mode_g2 {
+                        0 => {
+                            let _ = Mechanics::step_3d_pelagic_quad_impl_avx2::<0, 0, INLINE_NODES, false, 0>(
+                                &mut dp0_q0, &mut dp0_q1, &mut dp0_q2, &mut dp0_q3, 2,
+                                &zero_cpg, &zero_cpg, &zero_cpg, &zero_cpg, 0.0, 0.0, 0.0, 0.0,
+                                &env_ceil, &env_ceil, &env_ceil, &env_ceil, false,
+                            );
+                        }
+                        _ => {
+                            let _ = Mechanics::step_3d_pelagic_quad_impl_avx2::<0, 0, INLINE_NODES, false, 1>(
+                                &mut dp0_q0, &mut dp0_q1, &mut dp0_q2, &mut dp0_q3, 2,
+                                &zero_cpg, &zero_cpg, &zero_cpg, &zero_cpg, 0.0, 0.0, 0.0, 0.0,
+                                &env_ceil, &env_ceil, &env_ceil, &env_ceil, false,
+                            );
+                        }
+                    }
+                }
+                ceil0_list.push(("ceil0_avx2", &dp0_q0));
+            }
+            for (tag, mm) in ceil0_list {
+                for k in 0..2 {
+                    for d in 0..3 {
+                        assert_eq!(mm.pos[k][d].to_bits(), surf_dive0.pos[k][d].to_bits(), "{tag} z0={z0} pos[{k}][{d}]");
+                        assert_eq!(mm.velocity[k][d].to_bits(), surf_dive0.velocity[k][d].to_bits(), "{tag} z0={z0} vel[{k}][{d}]");
+                    }
+                    assert!((mm.pos[k][2] - (z_ceil - DT)).abs() < 1e-12);
+                    assert!((mm.velocity[k][2] + 1.0).abs() < 1e-12);
+                }
+            }
+
+            env_ceil.gravity_ms2 = 9.81;
+            let mut ds = dive_over.clone();
+            ds.update_hinges(2, &[0.0, 0.0], 0.0);
+            ds.dispatch_pelagic(2, false, true, false, &[0.0, 0.0], &env_ceil);
+
+            let mut dp_raw0 = dive_over.clone();
+            let mut dp_raw1 = dive_over.clone();
+            dp_raw0.update_hinges_cpg(2, &zero_cpg, 0.0);
+            dp_raw1.update_hinges_cpg(2, &zero_cpg, 0.0);
+            let _ = Mechanics::step_3d_pelagic_pair_impl::<0, 0, INLINE_NODES, false>(
+                &mut dp_raw0, &mut dp_raw1, 2, &zero_cpg, &zero_cpg, &env_ceil, &env_ceil, false,
+            );
+            let mut ceil_g_list: Vec<(&str, &Mechanics)> = vec![
+                ("ceil_scalar", &ds),
+                ("ceil_pair_raw", &dp_raw0),
+            ];
+            #[allow(unused_mut)]
+            let mut dq_raw0 = dive_over.clone();
+            let mut dq_raw1 = dive_over.clone();
+            let mut dq_raw2 = dive_over.clone();
+            let mut dq_raw3 = dive_over.clone();
+            #[cfg(target_arch = "x86_64")]
+            if crate::simd4::avx2_available() {
+                dq_raw0.update_hinges_cpg(2, &zero_cpg, 0.0);
+                dq_raw1.update_hinges_cpg(2, &zero_cpg, 0.0);
+                dq_raw2.update_hinges_cpg(2, &zero_cpg, 0.0);
+                dq_raw3.update_hinges_cpg(2, &zero_cpg, 0.0);
+                unsafe {
+                    match hinge_mode_g2 {
+                        0 => {
+                            let _ = Mechanics::step_3d_pelagic_quad_impl_avx2::<0, 0, INLINE_NODES, false, 0>(
+                                &mut dq_raw0, &mut dq_raw1, &mut dq_raw2, &mut dq_raw3, 2,
+                                &zero_cpg, &zero_cpg, &zero_cpg, &zero_cpg, 0.0, 0.0, 0.0, 0.0,
+                                &env_ceil, &env_ceil, &env_ceil, &env_ceil, false,
+                            );
+                        }
+                        _ => {
+                            let _ = Mechanics::step_3d_pelagic_quad_impl_avx2::<0, 0, INLINE_NODES, false, 1>(
+                                &mut dq_raw0, &mut dq_raw1, &mut dq_raw2, &mut dq_raw3, 2,
+                                &zero_cpg, &zero_cpg, &zero_cpg, &zero_cpg, 0.0, 0.0, 0.0, 0.0,
+                                &env_ceil, &env_ceil, &env_ceil, &env_ceil, false,
+                            );
+                        }
+                    }
+                }
+                ceil_g_list.push(("ceil_quad_raw", &dq_raw0));
+            }
+            for (tag, mm) in ceil_g_list {
+                for k in 0..2 {
+                    for d in 0..3 {
+                        assert_eq!(mm.pos[k][d].to_bits(), surf_dive_g.pos[k][d].to_bits(), "{tag} z0={z0} pos[{k}][{d}]");
+                        assert_eq!(mm.velocity[k][d].to_bits(), surf_dive_g.velocity[k][d].to_bits(), "{tag} z0={z0} vel[{k}][{d}]");
+                    }
+                    assert!((mm.pos[k][2] - (z_ceil - DT - 0.625 * 9.81 * DT * DT)).abs() < 1e-12);
+                    assert!(
+                        (mm.velocity[k][2] - (-1.0 - 9.81 * DT)).abs() < 1e-12,
+                        "{tag} z0={z0} k={k} vz={}",
+                        mm.velocity[k][2]
+                    );
+                }
+            }
+
+            let mut d_pub_cpg = dive_over.clone();
+            let _ = d_pub_cpg.step_3d_driven_cpg_bounds(&g2, &zero_cpg, 1.0, 0.0, &env_ceil);
+            let mut dp = dive_over.clone();
+            let mut dp1 = dive_over.clone();
+            let _ = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+                &mut dp, &mut dp1, &g2, &g2, &zero_cpg, 1.0, 0.0, &env_ceil, &zero_cpg, 1.0, 0.0,
+                &env_ceil,
+            );
+            let mut dq0 = dive_over.clone();
+            let mut dq1 = dive_over.clone();
+            let mut dq2 = dive_over.clone();
+            let mut dq3 = dive_over.clone();
+            let _ = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+                &mut dq0, &mut dq1, &mut dq2, &mut dq3, &g2, &g2, &g2, &g2, &zero_cpg, 1.0, 0.0,
+                &env_ceil, &zero_cpg, 1.0, 0.0, &env_ceil, &zero_cpg, 1.0, 0.0, &env_ceil, &zero_cpg,
+                1.0, 0.0, &env_ceil,
+            );
+            if test_pub {
+                let mut d_pub = dive_over.clone();
+                d_pub.step_3d_driven(&g2, &[0.0, 0.0], 0.0, &env_ceil);
+                for (tag, mm) in [
+                    ("checked_cpg", &d_pub_cpg),
+                    ("checked_pair", &dp),
+                    ("checked_quad", &dq0),
+                    ("checked_driven", &d_pub),
+                ] {
+                    for k in 0..2 {
+                        for d in 0..3 {
+                            assert_eq!(mm.pos[k][d].to_bits(), surf_dive_g.pos[k][d].to_bits(), "{tag} z0={z0} pos[{k}][{d}]");
+                            assert_eq!(mm.velocity[k][d].to_bits(), surf_dive_g.velocity[k][d].to_bits(), "{tag} z0={z0} vel[{k}][{d}]");
+                        }
+                    }
+                }
+            } else {
+                assert!(dp.pos[0][2] > surf_dive_g.pos[0][2]);
+                for (tag, mm) in [("checked_pair", &dp), ("checked_quad", &dq0)] {
+                    for k in 0..2 {
+                        for d in 0..3 {
+                            assert_eq!(mm.pos[k][d].to_bits(), d_pub_cpg.pos[k][d].to_bits(), "{tag} z0={z0} pos[{k}][{d}]");
+                            assert_eq!(mm.velocity[k][d].to_bits(), d_pub_cpg.velocity[k][d].to_bits(), "{tag} z0={z0} vel[{k}][{d}]");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Above sea_level - r_i, public `step_3d_driven` intentionally routes to General free-surface solver.
+        env_ceil.gravity_ms2 = 0.0;
+        let mut free_surf = Mechanics::from_graph(&g2, [0.0, 0.0, z_ceil + overlap]);
+        free_surf.mass = vec![0.5, 0.5];
+        free_surf.velocity = vec![[0.0, 0.0, -1.0]; 2];
+        free_surf.ensure_cache(&g2, 2);
+        free_surf.step_3d_driven(&g2, &[0.0, 0.0], 0.0, &env_ceil);
+        for k in 0..2 {
+            assert!((free_surf.pos[k][2] - (z_ceil + overlap - DT)).abs() < 1e-12);
+            assert!((free_surf.velocity[k][2] + 1.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn center_exact_under_overflow_and_multiscale_cancellation() {
+        let make_1d = |masses: Vec<f64>, xs: Vec<f64>| -> Mechanics {
+            let mut m = Mechanics::default();
+            m.mass = masses;
+            m.pos = xs.into_iter().map(|x| [x, 0.0, 0.0]).collect();
+            m
+        };
+
+        // Astra v8 #4 exact counterexample: [f64::MAX, 3.0, -f64::MAX] with [2, 2, 2] -> 1.0
+        let c1 = make_1d(vec![2.0, 2.0, 2.0], vec![f64::MAX, 3.0, -f64::MAX]).center();
+        assert!((c1[0] - 1.0).abs() < 1e-12, "expected 1.0, got {}", c1[0]);
+
+        // Multiscale cancellation across 1e308, 1e100, and O(1).
+        let c2 = make_1d(
+            vec![1.0; 5],
+            vec![f64::MAX, 1e100, 5.0, -f64::MAX, -1e100],
+        )
+        .center();
+        assert!((c2[0] - 1.0).abs() < 1e-12, "expected 1.0, got {}", c2[0]);
+
+        // Fine small residual surviving extreme cancellation.
+        let c3 = make_1d(
+            vec![1.0; 6],
+            vec![f64::MAX, 1.5, -0.75, -0.75, 5e-30, -f64::MAX],
+        )
+        .center();
+        assert!(
+            (c3[0] - (5e-30 / 6.0)).abs() <= 1e-44,
+            "expected {}, got {}",
+            5e-30 / 6.0,
+            c3[0]
+        );
+
+        // Residual below SPLIT = 2^-900 merged back cleanly after large cancellation.
+        let c4 = make_1d(
+            vec![1.0; 4],
+            vec![f64::MAX, 4e-280, -f64::MAX, 4e-280],
+        )
+        .center();
+        assert!(
+            (c4[0] - 2e-280).abs() <= 1e-293,
+            "expected 2e-280, got {}",
+            c4[0]
+        );
+
+        // Non-overflow cancellation caught by condition-number guard in fast path.
+        let c5 = make_1d(vec![1.0; 3], vec![1e200, 3.0, -1e200]).center();
+        assert!((c5[0] - 1.0).abs() < 1e-12, "expected 1.0, got {}", c5[0]);
+
+        // Equal-opposite extreme mass + extreme coordinates.
+        let c6 = make_1d(vec![f64::MAX, f64::MAX], vec![f64::MAX, -f64::MAX]).center();
+        assert_eq!(c6[0], 0.0);
+
+        // Normal well-conditioned path keeps exact value.
+        let c7 = make_1d(vec![0.5, 1.5], vec![1.0, 2.0]).center();
+        assert_eq!(c7[0].to_bits(), ((0.5f64 * 1.0 + 1.5 * 2.0) / 2.0).to_bits());
+
+        // Astra v9 #1 exact counterexample: unequal masses [3, 1, 2] and [2^60, -2^60, -2^60] -> 0.0.
+        let p60 = f64::from_bits((1023u64 + 60) << 52);
+        let p50 = f64::from_bits((1023u64 + 50) << 52);
+        let c8 = make_1d(vec![3.0, 1.0, 2.0], vec![p60, -p60, -p60]).center();
+        assert_eq!(c8[0], 0.0, "unequal-mass exact zero cancellation failed: {}", c8[0]);
+
+        // Shifted unequal-mass cancellation: [2^50 + 1, -2^50 + 1, -2^50 + 1] -> 1.0.
+        let c9 = make_1d(vec![3.0, 1.0, 2.0], vec![p50 + 1.0, -p50 + 1.0, -p50 + 1.0]).center();
+        assert!((c9[0] - 1.0).abs() < 1e-12, "shifted unequal-mass failed: {}", c9[0]);
+
+        // 106-bit product cancellation: (1 + eps)^2 - (1 + eps) - eps*(1 + eps) == 0.
+        let eps = f64::EPSILON;
+        let c10 = make_1d(
+            vec![1.0 + eps, 1.0, eps],
+            vec![1.0 + eps, -(1.0 + eps), -(1.0 + eps)],
+        )
+        .center();
+        assert_eq!(c10[0], 0.0, "106-bit product cancellation failed: {}", c10[0]);
+
+        // Extreme mass & coordinate dynamic range: (1e200 * 0 + 1e-200 * 1e200) / 1e200 -> 1e-200.
+        let c11 = make_1d(vec![1.0e200, 1.0e-200], vec![0.0, 1.0e200]).center();
+        assert!(
+            ((c11[0] - 1.0e-200).abs() / 1.0e-200) < 1e-12,
+            "extreme mass ratio failed: {}",
+            c11[0]
+        );
+
+        // Subnormal coordinates stay exact, including Astra v10 #1b [0.5, 0.5] * sub_min -> sub_min.
+        let sub_min = f64::from_bits(1);
+        let c12 = make_1d(vec![1.0, 1.0], vec![sub_min, sub_min]).center();
+        assert_eq!(c12[0].to_bits(), sub_min.to_bits());
+        let c13 = make_1d(vec![0.5, 0.5], vec![sub_min, sub_min]).center();
+        assert_eq!(c13[0].to_bits(), sub_min.to_bits(), "underflow sub_min fast-path bypass failed: {}", c13[0]);
+        let c14 = make_1d(vec![0.5, 0.5], vec![-sub_min, -sub_min]).center();
+        assert_eq!(c14[0].to_bits(), (-sub_min).to_bits());
+
+        // Astra v10 #1a exact counterexample: [2^52, 0.5, -2^52, 16384] across all 24 permutations == 4096.125.
+        let p52 = f64::from_bits((1023u64 + 52) << 52);
+        let vals = [p52, 0.5, -p52, 16384.0];
+        let expected_bits = 4096.125f64.to_bits();
+        for a in 0..4 {
+            for b in 0..4 {
+                if b == a {
+                    continue;
+                }
+                for c in 0..4 {
+                    if c == a || c == b {
+                        continue;
+                    }
+                    let d = 6 - a - b - c;
+                    let res = make_1d(vec![1.0; 4], vec![vals[a], vals[b], vals[c], vals[d]]).center();
+                    assert_eq!(
+                        res[0].to_bits(),
+                        expected_bits,
+                        "perm ({a},{b},{c},{d}) returned {} instead of 4096.125",
+                        res[0]
+                    );
+                }
+            }
+        }
+
+        // Per-axis non-finite position filtering excludes NaN nodes from m_max & u_partials on that axis.
+        let c_nan1 = make_1d(vec![1.0, 1.0], vec![f64::NAN, 2.0]).center();
+        assert_eq!(c_nan1[0], 2.0);
+        let c_nan2 = make_1d(vec![1.0e200, 1.0e-200], vec![f64::NAN, 5.0]).center();
+        assert_eq!(c_nan2[0], 5.0);
+
+        // Astra v11 #1: Order-independent total-mass cutoff at 1e-18.
+        let m_cut_s = f64::from_bits((1023u64 - 114) << 52);
+        let cut_m = [1e-18, m_cut_s, m_cut_s, m_cut_s];
+        for a in 0..4 {
+            for b in 0..4 {
+                if b == a {
+                    continue;
+                }
+                for c in 0..4 {
+                    if c == a || c == b {
+                        continue;
+                    }
+                    let d = 6 - a - b - c;
+                    let res = make_1d(vec![cut_m[a], cut_m[b], cut_m[c], cut_m[d]], vec![1.0; 4]).center();
+                    assert_eq!(res[0].to_bits(), 1.0f64.to_bits(), "cutoff perm ({a},{b},{c},{d})");
+                }
+            }
+        }
+        assert_eq!(make_1d(vec![1e-18], vec![1.0]).center()[0].to_bits(), 0.0f64.to_bits());
+        assert_eq!(make_1d(vec![0.5e-18, 0.5e-18], vec![1.0, 1.0]).center()[0].to_bits(), 0.0f64.to_bits());
+
+        // Astra v11 #2a: Exact IEEE-754 tie-breaking on ordinary quotient [4, 2^-51, 2^-105, 0] -> 0x3ff0000000000001.
+        let p51n = f64::from_bits((1023u64 - 51) << 52);
+        let p105n = f64::from_bits((1023u64 - 105) << 52);
+        let vals_q = [4.0, p51n, p105n, 0.0];
+        for a in 0..4 {
+            for b in 0..4 {
+                if b == a {
+                    continue;
+                }
+                for c in 0..4 {
+                    if c == a || c == b {
+                        continue;
+                    }
+                    let d = 6 - a - b - c;
+                    let res = make_1d(vec![1.0; 4], vec![vals_q[a], vals_q[b], vals_q[c], vals_q[d]]).center();
+                    assert_eq!(res[0].to_bits(), 0x3ff0_0000_0000_0001u64, "quotient perm ({a},{b},{c},{d})");
+                }
+            }
+        }
+
+        // Astra v11 #2b: Single-rounding subnormal quotient exactness (no double rounding).
+        let eps53 = f64::from_bits((1023u64 - 53) << 52);
+        assert_eq!(
+            make_1d(vec![1.0, 1.0 - eps53], vec![sub_min, 0.0]).center()[0].to_bits(),
+            sub_min.to_bits()
+        );
+        assert_eq!(
+            make_1d(vec![1.0, 1.0], vec![sub_min, 0.0]).center()[0].to_bits(),
+            0.0f64.to_bits()
+        );
+        let p500n = f64::from_bits((1023u64 - 500) << 52);
+        assert_eq!(
+            make_1d(vec![1.0, 1.0, p500n], vec![sub_min, 0.0, sub_min]).center()[0].to_bits(),
+            sub_min.to_bits()
+        );
+
+        // Astra v12 #3: Negative quotient underflowing to zero preserves IEEE negative zero sign bit.
+        assert_eq!(
+            make_1d(vec![1.0, 1.0], vec![-sub_min, 0.0]).center()[0].to_bits(),
+            (-0.0f64).to_bits()
+        );
+        assert_eq!(
+            make_1d(vec![2.0, 2.0], vec![-sub_min, 0.0]).center()[0].to_bits(),
+            (-0.0f64).to_bits()
+        );
+        assert_eq!(
+            make_1d(vec![1.0, 1.0 - eps53], vec![-sub_min, 0.0]).center()[0].to_bits(),
+            (-sub_min).to_bits()
+        );
+        assert_eq!(
+            make_1d(vec![1.0, 1.0], vec![-sub_min, sub_min]).center()[0].to_bits(),
+            0.0f64.to_bits()
+        );
+        assert_eq!(
+            make_1d(vec![1.0, 1.0], vec![-0.0, -0.0]).center()[0].to_bits(),
+            (-0.0f64).to_bits()
+        );
+        let mut multi = Mechanics::default();
+        multi.mass = vec![1.0, 1.0];
+        multi.pos = vec![[f64::MAX, 1.0, -sub_min], [-f64::MAX, 2.0, 0.0]];
+        let mc = multi.center();
+        assert_eq!(mc[0].to_bits(), 0.0f64.to_bits());
+        assert_eq!(mc[1].to_bits(), 1.5f64.to_bits());
+        assert_eq!(mc[2].to_bits(), (-0.0f64).to_bits());
+    }
+
+    #[test]
+    fn dry_infinite_ground_z_rejected_from_simd_and_matches_scalar() {
+        let g = chain_graph(2);
+        let base = Mechanics::from_graph(&g, [0.0, 0.0, 2.0]);
+        let mut m_key = base.clone();
+        assert!(
+            m_key
+                .single_medium_pair_keys(&g, 2, f64::INFINITY, 0.0, 0.78, 9.81)
+                .is_none(),
+            "infinite ground_z_m must be rejected from dry SIMD batching"
+        );
+
+        let env_inf = StepEnv {
+            water: MediumProps::water(),
+            air: MediumProps::air(0.5),
+            sea_level_m: 0.0,
+            ground_z_m: f64::INFINITY,
+            ground_mu: 0.78,
+            gravity_ms2: 9.81,
+            current: [0.0; 3],
+            wind: [0.0; 3],
+        };
+        let cpg = [0.0; 8];
+
+        let mut ms = base.clone();
+        let _ = ms.step_3d_driven_cpg_bounds(&g, &cpg, 1.0, 0.0, &env_inf);
+        let mut mg = base.clone();
+        mg.ensure_cache(&g, 2);
+        mg.update_hinges_cpg(2, &cpg, 0.0);
+        mg.dispatch_general(2, false, &[0.0, 0.0], &env_inf);
+        let mut p0 = base.clone();
+        let mut p1 = base.clone();
+        p0.ensure_cache(&g, 2);
+        p1.ensure_cache(&g, 2);
+        let _ = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+            &mut p0, &mut p1, &g, &g, &cpg, 1.0, 0.0, &env_inf, &cpg, 1.0, 0.0, &env_inf,
+        );
+        let mut q0 = base.clone();
+        let mut q1 = base.clone();
+        let mut q2 = base.clone();
+        let mut q3 = base.clone();
+        q0.ensure_cache(&g, 2);
+        q1.ensure_cache(&g, 2);
+        q2.ensure_cache(&g, 2);
+        q3.ensure_cache(&g, 2);
+        let _ = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+            &mut q0, &mut q1, &mut q2, &mut q3, &g, &g, &g, &g, &cpg, 1.0, 0.0, &env_inf,
+            &cpg, 1.0, 0.0, &env_inf, &cpg, 1.0, 0.0, &env_inf, &cpg, 1.0, 0.0, &env_inf,
+        );
+        for (tag, mm) in [("scalar", &ms), ("general", &mg), ("pair", &p0), ("quad", &q0)] {
+            for k in 0..2 {
+                for d in 0..3 {
+                    assert!(
+                        mm.pos[k][d].is_finite() && mm.velocity[k][d].is_finite(),
+                        "{tag} non-finite k={k} d={d}: pos={} vel={}",
+                        mm.pos[k][d],
+                        mm.velocity[k][d]
+                    );
+                    assert_eq!(mm.pos[k][d].to_bits(), ms.pos[k][d].to_bits(), "{tag} pos[{k}][{d}]");
+                    assert_eq!(
+                        mm.velocity[k][d].to_bits(),
+                        ms.velocity[k][d].to_bits(),
+                        "{tag} vel[{k}][{d}]"
+                    );
+                }
+            }
+        }
+
+        // Carbon clamp_substep_gravity_cold hardening:
+        // (1) Pre-existing NaN in pos (and thus old_pos on substep 0) near floor:
+        //     `step_3d_driven_cpg_bounds` & `single_medium_pair_keys` reject into `dispatch_general`,
+        //     while prevalidated SSE2/AVX2 match scalar `dispatch_pelagic` 0-ULP.
+        // (2) Finite-start `1e200` velocity overflows mid-step -> all 3 paths enter single-medium
+        //     and match 0-ULP with finite pos/vel above floor.
+        for &(sea_lvl, gz, mu, z0, label) in &[
+            (0.0, -20.0, 0.0, -19.99, "submerged_nan_old_pos"),
+            (0.0, 2.0, 0.78, 2.01, "dry_nan_old_pos"),
+        ] {
+            let mut env_nan = env_inf;
+            env_nan.sea_level_m = sea_lvl;
+            env_nan.ground_z_m = gz;
+            env_nan.ground_mu = mu;
+
+            let mut nan_seed = Mechanics::from_graph(&g, [0.0, 0.0, z0]);
+            nan_seed.pos[0][2] = f64::NAN;
+            nan_seed.velocity[0] = [500.0, 0.0, 500.0];
+            nan_seed.ensure_cache(&g, 2);
+            assert!(
+                nan_seed
+                    .single_medium_pair_keys(&g, 2, gz, sea_lvl, mu, 9.81)
+                    .is_none(),
+                "{label}: NaN pos must reject SIMD key admission"
+            );
+
+            let mut ns = nan_seed.clone();
+            let _ = ns.step_3d_driven_cpg_bounds(&g, &cpg, 1.0, 0.0, &env_nan);
+            let mut np_sc = nan_seed.clone();
+            np_sc.update_hinges_cpg(2, &cpg, 0.0);
+            np_sc.dispatch_pelagic(2, false, true, gz >= sea_lvl, &[0.0, 0.0], &env_nan);
+            let mut np0 = nan_seed.clone();
+            let mut np1 = Mechanics::from_graph(&g, [0.0, 0.0, z0]);
+            np1.ensure_cache(&g, 2);
+            let _ = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+                &mut np0, &mut np1, &g, &g, &cpg, 1.0, 0.0, &env_nan, &cpg, 1.0, 0.0, &env_nan,
+            );
+            let mut nq0 = nan_seed.clone();
+            let mut nq1 = np1.clone();
+            let mut nq2 = np1.clone();
+            let mut nq3 = np1.clone();
+            let _ = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+                &mut nq0, &mut nq1, &mut nq2, &mut nq3, &g, &g, &g, &g, &cpg, 1.0, 0.0, &env_nan,
+                &cpg, 1.0, 0.0, &env_nan, &cpg, 1.0, 0.0, &env_nan, &cpg, 1.0, 0.0, &env_nan,
+            );
+            let mut np_raw0 = nan_seed.clone();
+            let mut np_raw1 = np1.clone();
+            np_raw0.update_hinges_cpg(2, &cpg, 0.0);
+            np_raw1.update_hinges_cpg(2, &cpg, 0.0);
+            let _ = Mechanics::step_3d_pelagic_pair_impl::<0, 0, INLINE_NODES, false>(
+                &mut np_raw0, &mut np_raw1, 2, &cpg, &cpg, &env_nan, &env_nan, gz >= sea_lvl,
+            );
+            #[allow(unused_mut)]
+            let mut nq_raw0 = nan_seed.clone();
+            let mut nq_raw1 = np1.clone();
+            let mut nq_raw2 = np1.clone();
+            let mut nq_raw3 = np1;
+            let mut ng = nan_seed;
+            ng.update_hinges_cpg(2, &cpg, 0.0);
+            ng.dispatch_general(2, false, &[0.0, 0.0], &env_nan);
+
+            for k in 0..2 {
+                assert!(ng.pos[k][2] >= gz + ng.radii[k] - 1e-12);
+                assert!(ns.pos[k][2] >= gz + ns.radii[k] - 1e-12);
+                for d in 0..3 {
+                    assert!(ng.pos[k][d].is_finite() && ng.velocity[k][d].is_finite());
+                    assert!(ns.pos[k][d].is_finite() && ns.velocity[k][d].is_finite());
+                    assert_eq!(ns.pos[k][d].to_bits(), ng.pos[k][d].to_bits());
+                    assert_eq!(ns.velocity[k][d].to_bits(), ng.velocity[k][d].to_bits());
+                }
+            }
+            if gz < sea_lvl {
+                for (tag, mm) in [("checked_pair", &np0), ("checked_quad", &nq0)] {
+                    for k in 0..2 {
+                        assert!(
+                            mm.pos[k][2] >= gz + mm.radii[k] - 1e-12,
+                            "{label} {tag} k={k} below floor: {}",
+                            mm.pos[k][2]
+                        );
+                        for d in 0..3 {
+                            assert!(mm.pos[k][d].is_finite() && mm.velocity[k][d].is_finite());
+                            assert_eq!(mm.pos[k][d].to_bits(), ns.pos[k][d].to_bits());
+                            assert_eq!(mm.velocity[k][d].to_bits(), ns.velocity[k][d].to_bits());
+                        }
+                    }
+                }
+                let mut raw_list: Vec<(&str, &Mechanics)> = vec![("pair_raw", &np_raw0)];
+                #[cfg(target_arch = "x86_64")]
+                if crate::simd4::avx2_available() {
+                    nq_raw0.update_hinges_cpg(2, &cpg, 0.0);
+                    nq_raw1.update_hinges_cpg(2, &cpg, 0.0);
+                    nq_raw2.update_hinges_cpg(2, &cpg, 0.0);
+                    nq_raw3.update_hinges_cpg(2, &cpg, 0.0);
+                    unsafe {
+                        let _ = Mechanics::step_3d_pelagic_quad_impl_avx2::<0, 0, INLINE_NODES, false, 0>(
+                            &mut nq_raw0, &mut nq_raw1, &mut nq_raw2, &mut nq_raw3, 2,
+                            &cpg, &cpg, &cpg, &cpg, 0.0, 0.0, 0.0, 0.0,
+                            &env_nan, &env_nan, &env_nan, &env_nan, false,
+                        );
+                    }
+                    raw_list.push(("quad_raw", &nq_raw0));
+                }
+                for (tag, mm) in raw_list {
+                    for k in 0..2 {
+                        assert!(
+                            mm.pos[k][2] >= gz + mm.radii[k] - 1e-12,
+                            "{label} {tag} k={k} below floor: {}",
+                            mm.pos[k][2]
+                        );
+                        for d in 0..3 {
+                            assert!(mm.pos[k][d].is_finite() && mm.velocity[k][d].is_finite());
+                            assert_eq!(mm.pos[k][d].to_bits(), np_sc.pos[k][d].to_bits());
+                            assert_eq!(mm.velocity[k][d].to_bits(), np_sc.velocity[k][d].to_bits());
+                        }
+                    }
+                }
+            } else {
+                for (tag, mm) in [("pelagic_scalar", &np_sc), ("pair", &np0), ("quad", &nq0)] {
+                    for k in 0..2 {
+                        assert!(
+                            mm.pos[k][2] >= gz + mm.radii[k] - 1e-12,
+                            "{label} {tag} k={k} below floor: {}",
+                            mm.pos[k][2]
+                        );
+                        for d in 0..3 {
+                            assert!(mm.pos[k][d].is_finite() && mm.velocity[k][d].is_finite());
+                            assert_eq!(mm.pos[k][d].to_bits(), np_sc.pos[k][d].to_bits());
+                            assert_eq!(mm.velocity[k][d].to_bits(), np_sc.velocity[k][d].to_bits());
+                        }
+                    }
+                }
+            }
+
+            let mut ovf_seed = Mechanics::from_graph(&g, [0.0, 0.0, z0]);
+            ovf_seed.velocity[0] = [1.0e200, 0.0, -1.0e200];
+            ovf_seed.ensure_cache(&g, 2);
+            assert!(
+                ovf_seed
+                    .single_medium_pair_keys(&g, 2, gz, sea_lvl, mu, 9.81)
+                    .is_some(),
+                "{label}: finite-pos extreme-vel seed must qualify for single-medium batching"
+            );
+            let mut os = ovf_seed.clone();
+            let _ = os.step_3d_driven_cpg_bounds(&g, &cpg, 1.0, 0.0, &env_nan);
+            let mut op0 = ovf_seed.clone();
+            let mut op1 = Mechanics::from_graph(&g, [0.0, 0.0, z0]);
+            op1.ensure_cache(&g, 2);
+            let _ = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+                &mut op0, &mut op1, &g, &g, &cpg, 1.0, 0.0, &env_nan, &cpg, 1.0, 0.0, &env_nan,
+            );
+            let mut oq0 = ovf_seed;
+            let mut oq1 = op1.clone();
+            let mut oq2 = op1.clone();
+            let mut oq3 = op1;
+            let _ = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+                &mut oq0, &mut oq1, &mut oq2, &mut oq3, &g, &g, &g, &g, &cpg, 1.0, 0.0, &env_nan,
+                &cpg, 1.0, 0.0, &env_nan, &cpg, 1.0, 0.0, &env_nan, &cpg, 1.0, 0.0, &env_nan,
+            );
+            for (tag, mm) in [("ovf_scalar", &os), ("ovf_pair", &op0), ("ovf_quad", &oq0)] {
+                for k in 0..2 {
+                    assert!(
+                        mm.pos[k][2] >= gz + mm.radii[k] - 1e-12,
+                        "{label} {tag} k={k} below floor: {}",
+                        mm.pos[k][2]
+                    );
+                    for d in 0..3 {
+                        assert!(mm.pos[k][d].is_finite() && mm.velocity[k][d].is_finite());
+                        assert_eq!(mm.pos[k][d].to_bits(), os.pos[k][d].to_bits());
+                        assert_eq!(mm.velocity[k][d].to_bits(), os.velocity[k][d].to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn buried_shallow_water_routes_to_general_not_pelagic() {
+        let r = 1.0 / 128.0;
+        let mut g = chain_graph(2);
+        g.nodes[0].radius_m = r;
+        g.nodes[1].radius_m = r;
+        g.nodes[1].rest = [0.0, 0.0, 4.0 * r];
+        let sea_shallow = 4.0 * r;
+        let mut m0 = Mechanics::from_graph(&g, [0.0, 0.0, -2.0 * r]);
+        m0.pos[0] = [0.0, 0.0, -2.0 * r];
+        m0.pos[1] = [0.0, 0.0, 2.0 * r];
+        m0.velocity = vec![[0.0; 3]; 2];
+        m0.ensure_cache(&g, 2);
+
+        // Buried at [-2r, 2r] with bed=0, sea=4r lifts to [r, 5r] (above sea_level), so SIMD key & router MUST reject Pelagic.
+        assert!(
+            m0.pelagic_pair_keys(&g, 2, 0.0, sea_shallow).is_none(),
+            "buried body lifting above sea_level must be rejected by pelagic_pair_keys"
+        );
+        assert!(
+            m0.single_medium_pair_keys(&g, 2, 0.0, sea_shallow, 0.0, 9.81)
+                .is_none(),
+            "buried body lifting above sea_level must be rejected by single_medium_pair_keys"
+        );
+
+        let mut lifted_start = m0.clone();
+        lifted_start.pos[0] = [0.0, 0.0, r];
+        lifted_start.pos[1] = [0.0, 0.0, 5.0 * r];
+        lifted_start.ensure_cache(&g, 2);
+
+        for &grav in &[0.0, 9.81] {
+            let env = StepEnv {
+                water: MediumProps::vacuum(),
+                air: MediumProps::vacuum(),
+                sea_level_m: sea_shallow,
+                ground_z_m: 0.0,
+                ground_mu: 0.0,
+                gravity_ms2: grav,
+                current: [0.0; 3],
+                wind: [0.0; 3],
+            };
+            let mut a = m0.clone();
+            let mut b = lifted_start.clone();
+            a.step_3d_driven(&g, &[0.0, 0.0], 0.0, &env);
+            b.step_3d_driven(&g, &[0.0, 0.0], 0.0, &env);
+            for k in 0..2 {
+                for d in 0..3 {
+                    assert_eq!(a.pos[k][d].to_bits(), b.pos[k][d].to_bits(), "grav={grav} k={k} d={d} pos");
+                    assert_eq!(a.velocity[k][d].to_bits(), b.velocity[k][d].to_bits(), "grav={grav} k={k} d={d} vel");
+                }
+            }
+            // Upper node stays near 5r (free surface), NEVER crushed to 3r by pelagic ceiling.
+            assert!(a.pos[1][2] > 4.5 * r, "grav={grav} upper node compressed below 4.5r: {}", a.pos[1][2]);
+
+            let mut a_delta = m0.clone();
+            let mut b_delta = lifted_start.clone();
+            let _ = a_delta.step_3d_driven_delta(&g, &[0.0, 0.0], 0.0, &env);
+            let _ = b_delta.step_3d_driven_delta(&g, &[0.0, 0.0], 0.0, &env);
+            for k in 0..2 {
+                for d in 0..3 {
+                    assert_eq!(a_delta.pos[k][d].to_bits(), b_delta.pos[k][d].to_bits());
+                    assert_eq!(a_delta.velocity[k][d].to_bits(), b_delta.velocity[k][d].to_bits());
+                }
+            }
+        }
+
+        // With deeper sea_level = 8r, lifted [r, 5r] stays strictly submerged ([r, 5r] + r <= 8r) and admits SIMD keys.
+        assert!(m0.pelagic_pair_keys(&g, 2, 0.0, 8.0 * r).is_some());
+        assert!(m0.single_medium_pair_keys(&g, 2, 0.0, 8.0 * r, 0.0, 9.81).is_some());
+    }
+
+    #[test]
+    fn floor_and_ceiling_pre_lift_preserve_representable_separation_all_solvers() {
+        let z_floor = 2.005f64;
+        let ground_z = 2.0f64;
+        let r0 = z_floor - ground_z;
+        assert_eq!((ground_z + r0).to_bits(), z_floor.to_bits());
+
+        let mut g2 = chain_graph(2);
+        g2.nodes[0].radius_m = r0;
+        g2.nodes[1].radius_m = r0;
+        let hinge_mode = {
+            let mut tmp = Mechanics::from_graph(&g2, [0.0; 3]);
+            tmp.ensure_cache(&g2, 2);
+            let c0 = tmp.cache.as_deref().unwrap();
+            if c0.has_3d_rest {
+                1u8
+            } else if (c0.pair_key_base & (0xFFFF << 12)) != 0 {
+                2u8
+            } else {
+                0u8
+            }
+        };
+
+        let delta = f64::from_bits((1023u64 - 46) << 52);
+        let z0 = -128.0f64;
+        let z1 = z0 + delta;
+        let expected_z1 = z_floor + delta;
+        assert_eq!(expected_z1 - z_floor, delta);
+
+        let mut base = Mechanics::from_graph(&g2, [0.0, 0.0, z0]);
+        base.pos[0] = [0.0, 0.0, z0];
+        base.pos[1] = [0.015, 0.0, z1];
+        base.velocity = vec![[0.0; 3]; 2];
+        base.ensure_cache(&g2, 2);
+
+        let env_floor = StepEnv {
+            water: MediumProps::vacuum(),
+            air: MediumProps::vacuum(),
+            sea_level_m: 100.0,
+            ground_z_m: ground_z,
+            ground_mu: 0.0,
+            gravity_ms2: 0.0,
+            current: [0.0; 3],
+            wind: [0.0; 3],
+        };
+        let zero_cpg = [0.0; 8];
+
+        let mut m_drv = base.clone();
+        m_drv.step_3d_driven(&g2, &[0.0, 0.0], 0.0, &env_floor);
+        let mut m_pel = base.clone();
+        m_pel.update_hinges(2, &[0.0, 0.0], 0.0);
+        m_pel.dispatch_pelagic(2, false, false, false, &[0.0, 0.0], &env_floor);
+        let mut m_gen = base.clone();
+        m_gen.update_hinges(2, &[0.0, 0.0], 0.0);
+        m_gen.dispatch_general(2, false, &[0.0, 0.0], &env_floor);
+        let mut m_sse0 = base.clone();
+        let mut m_sse1 = base.clone();
+        m_sse0.update_hinges_cpg(2, &zero_cpg, 0.0);
+        m_sse1.update_hinges_cpg(2, &zero_cpg, 0.0);
+        let _ = Mechanics::step_3d_pelagic_pair_impl::<0, 0, INLINE_NODES, false>(
+            &mut m_sse0, &mut m_sse1, 2, &zero_cpg, &zero_cpg, &env_floor, &env_floor, false,
+        );
+        let mut floor_list: Vec<(&str, &Mechanics)> = vec![
+            ("driven", &m_drv),
+            ("pelagic", &m_pel),
+            ("general", &m_gen),
+            ("sse2", &m_sse0),
+        ];
+        #[allow(unused_mut)]
+        let mut m_q0 = base.clone();
+        let mut m_q1 = base.clone();
+        let mut m_q2 = base.clone();
+        let mut m_q3 = base;
+        #[cfg(target_arch = "x86_64")]
+        if crate::simd4::avx2_available() {
+            m_q0.update_hinges_cpg(2, &zero_cpg, 0.0);
+            m_q1.update_hinges_cpg(2, &zero_cpg, 0.0);
+            m_q2.update_hinges_cpg(2, &zero_cpg, 0.0);
+            m_q3.update_hinges_cpg(2, &zero_cpg, 0.0);
+            unsafe {
+                match hinge_mode {
+                    0 => {
+                        let _ = Mechanics::step_3d_pelagic_quad_impl_avx2::<0, 0, INLINE_NODES, false, 0>(
+                            &mut m_q0, &mut m_q1, &mut m_q2, &mut m_q3, 2,
+                            &zero_cpg, &zero_cpg, &zero_cpg, &zero_cpg, 0.0, 0.0, 0.0, 0.0,
+                            &env_floor, &env_floor, &env_floor, &env_floor, false,
+                        );
+                    }
+                    _ => {
+                        let _ = Mechanics::step_3d_pelagic_quad_impl_avx2::<0, 0, INLINE_NODES, false, 1>(
+                            &mut m_q0, &mut m_q1, &mut m_q2, &mut m_q3, 2,
+                            &zero_cpg, &zero_cpg, &zero_cpg, &zero_cpg, 0.0, 0.0, 0.0, 0.0,
+                            &env_floor, &env_floor, &env_floor, &env_floor, false,
+                        );
+                    }
+                }
+            }
+            floor_list.push(("avx2", &m_q0));
+        }
+        for (tag, mm) in floor_list {
+            assert_eq!(mm.pos[0][2].to_bits(), z_floor.to_bits(), "{tag} node 0 floor mismatch: {}", mm.pos[0][2]);
+            assert_eq!(
+                mm.pos[1][2].to_bits(),
+                expected_z1.to_bits(),
+                "{tag} node 1 lost 2^-46 separation: {} vs {}",
+                mm.pos[1][2],
+                expected_z1
+            );
+        }
+
+        // Symmetric ceiling pre-drop check across Scalar, SSE2, and AVX2.
+        let sea_ceil = -2.0f64;
+        let z_ceil = -2.005f64;
+        assert_eq!((sea_ceil - r0).to_bits(), z_ceil.to_bits());
+        let c0 = 128.0f64;
+        let c1 = c0 - delta;
+        let expected_c1 = z_ceil - delta;
+        let mut cbase = Mechanics::from_graph(&g2, [0.0, 0.0, c0]);
+        cbase.pos[0] = [0.0, 0.0, c0];
+        cbase.pos[1] = [0.015, 0.0, c1];
+        cbase.velocity = vec![[0.0; 3]; 2];
+        cbase.ensure_cache(&g2, 2);
+        let env_ceil = StepEnv {
+            water: MediumProps::vacuum(),
+            air: MediumProps::vacuum(),
+            sea_level_m: sea_ceil,
+            ground_z_m: -100.0,
+            ground_mu: 0.0,
+            gravity_ms2: 0.0,
+            current: [0.0; 3],
+            wind: [0.0; 3],
+        };
+        let mut c_pel = cbase.clone();
+        c_pel.update_hinges(2, &[0.0, 0.0], 0.0);
+        c_pel.dispatch_pelagic(2, false, false, false, &[0.0, 0.0], &env_ceil);
+        let mut c_sse0 = cbase.clone();
+        let mut c_sse1 = cbase.clone();
+        c_sse0.update_hinges_cpg(2, &zero_cpg, 0.0);
+        c_sse1.update_hinges_cpg(2, &zero_cpg, 0.0);
+        let _ = Mechanics::step_3d_pelagic_pair_impl::<0, 0, INLINE_NODES, false>(
+            &mut c_sse0, &mut c_sse1, 2, &zero_cpg, &zero_cpg, &env_ceil, &env_ceil, false,
+        );
+        let mut ceil_list: Vec<(&str, &Mechanics)> = vec![
+            ("ceil_pelagic", &c_pel),
+            ("ceil_sse2", &c_sse0),
+        ];
+        #[allow(unused_mut)]
+        let mut c_q0 = cbase.clone();
+        let mut c_q1 = cbase.clone();
+        let mut c_q2 = cbase.clone();
+        let mut c_q3 = cbase;
+        #[cfg(target_arch = "x86_64")]
+        if crate::simd4::avx2_available() {
+            c_q0.update_hinges_cpg(2, &zero_cpg, 0.0);
+            c_q1.update_hinges_cpg(2, &zero_cpg, 0.0);
+            c_q2.update_hinges_cpg(2, &zero_cpg, 0.0);
+            c_q3.update_hinges_cpg(2, &zero_cpg, 0.0);
+            unsafe {
+                match hinge_mode {
+                    0 => {
+                        let _ = Mechanics::step_3d_pelagic_quad_impl_avx2::<0, 0, INLINE_NODES, false, 0>(
+                            &mut c_q0, &mut c_q1, &mut c_q2, &mut c_q3, 2,
+                            &zero_cpg, &zero_cpg, &zero_cpg, &zero_cpg, 0.0, 0.0, 0.0, 0.0,
+                            &env_ceil, &env_ceil, &env_ceil, &env_ceil, false,
+                        );
+                    }
+                    _ => {
+                        let _ = Mechanics::step_3d_pelagic_quad_impl_avx2::<0, 0, INLINE_NODES, false, 1>(
+                            &mut c_q0, &mut c_q1, &mut c_q2, &mut c_q3, 2,
+                            &zero_cpg, &zero_cpg, &zero_cpg, &zero_cpg, 0.0, 0.0, 0.0, 0.0,
+                            &env_ceil, &env_ceil, &env_ceil, &env_ceil, false,
+                        );
+                    }
+                }
+            }
+            ceil_list.push(("ceil_avx2", &c_q0));
+        }
+        for (tag, mm) in ceil_list {
+            assert_eq!(mm.pos[0][2].to_bits(), z_ceil.to_bits(), "{tag} node 0 ceil mismatch");
+            assert_eq!(mm.pos[1][2].to_bits(), expected_c1.to_bits(), "{tag} node 1 lost 2^-46 ceil sep");
+        }
+
+        // Astra v13 #1: Floor 1.0 with [-2^-53, 2^-107] -> [1.0, next_up(1.0)] (and reversed / negated ceiling) across all solvers.
+        {
+            let gz1 = 0.75f64;
+            let r1 = 0.25f64;
+            assert_eq!((gz1 + r1).to_bits(), 1.0f64.to_bits());
+            let mut g_unit = chain_graph(2);
+            g_unit.nodes[0].radius_m = r1;
+            g_unit.nodes[1].radius_m = r1;
+            let hm_u = {
+                let mut tmp = Mechanics::from_graph(&g_unit, [0.0; 3]);
+                tmp.ensure_cache(&g_unit, 2);
+                let c0 = tmp.cache.as_deref().unwrap();
+                if c0.has_3d_rest { 1u8 } else if (c0.pair_key_base & (0xFFFF << 12)) != 0 { 2u8 } else { 0u8 }
+            };
+            let p53n = f64::from_bits((1023u64 - 53) << 52);
+            let p107n = f64::from_bits((1023u64 - 107) << 52);
+            let next_up_1 = f64::from_bits(1.0f64.to_bits() + 1);
+            let env_1 = StepEnv { sea_level_m: 100.0, ground_z_m: gz1, ..env_floor };
+            for &(za, zb, exp_a, exp_b, ord_lbl) in &[
+                (-p53n, p107n, 1.0f64, next_up_1, "asc"),
+                (p107n, -p53n, next_up_1, 1.0f64, "desc"),
+            ] {
+                let mut b1 = Mechanics::from_graph(&g_unit, [0.0, 0.0, za]);
+                b1.pos[0] = [0.0, 0.0, za];
+                b1.pos[1] = [0.015, 0.0, zb];
+                b1.velocity = vec![[0.0; 3]; 2];
+                b1.ensure_cache(&g_unit, 2);
+                let mut d = b1.clone();
+                d.step_3d_driven(&g_unit, &[0.0, 0.0], 0.0, &env_1);
+                let mut p = b1.clone();
+                p.update_hinges(2, &[0.0, 0.0], 0.0);
+                p.dispatch_pelagic(2, false, false, false, &[0.0, 0.0], &env_1);
+                let mut g = b1.clone();
+                g.update_hinges(2, &[0.0, 0.0], 0.0);
+                g.dispatch_general(2, false, &[0.0, 0.0], &env_1);
+                let mut s0 = b1.clone();
+                let mut s1 = b1.clone();
+                s0.update_hinges_cpg(2, &zero_cpg, 0.0);
+                s1.update_hinges_cpg(2, &zero_cpg, 0.0);
+                let _ = Mechanics::step_3d_pelagic_pair_impl::<0, 0, INLINE_NODES, false>(
+                    &mut s0, &mut s1, 2, &zero_cpg, &zero_cpg, &env_1, &env_1, false,
+                );
+                let mut list: Vec<(&str, &Mechanics)> =
+                    vec![("drv", &d), ("pel", &p), ("gen", &g), ("sse2", &s0)];
+                #[allow(unused_mut)]
+                let (mut q0, mut q1, mut q2, mut q3) = (b1.clone(), b1.clone(), b1.clone(), b1);
+                #[cfg(target_arch = "x86_64")]
+                if crate::simd4::avx2_available() {
+                    q0.update_hinges_cpg(2, &zero_cpg, 0.0);
+                    q1.update_hinges_cpg(2, &zero_cpg, 0.0);
+                    q2.update_hinges_cpg(2, &zero_cpg, 0.0);
+                    q3.update_hinges_cpg(2, &zero_cpg, 0.0);
+                    unsafe {
+                        match hm_u {
+                            0 => {
+                                let _ = Mechanics::step_3d_pelagic_quad_impl_avx2::<0, 0, INLINE_NODES, false, 0>(
+                                    &mut q0, &mut q1, &mut q2, &mut q3, 2,
+                                    &zero_cpg, &zero_cpg, &zero_cpg, &zero_cpg, 0.0, 0.0, 0.0, 0.0,
+                                    &env_1, &env_1, &env_1, &env_1, false,
+                                );
+                            }
+                            _ => {
+                                let _ = Mechanics::step_3d_pelagic_quad_impl_avx2::<0, 0, INLINE_NODES, false, 1>(
+                                    &mut q0, &mut q1, &mut q2, &mut q3, 2,
+                                    &zero_cpg, &zero_cpg, &zero_cpg, &zero_cpg, 0.0, 0.0, 0.0, 0.0,
+                                    &env_1, &env_1, &env_1, &env_1, false,
+                                );
+                            }
+                        }
+                    }
+                    list.push(("avx2", &q0));
+                }
+                for (tag, mm) in list {
+                    assert_eq!(mm.pos[0][2].to_bits(), exp_a.to_bits(), "v13 #1 floor {ord_lbl} {tag} node0");
+                    assert_eq!(mm.pos[1][2].to_bits(), exp_b.to_bits(), "v13 #1 floor {ord_lbl} {tag} node1");
+                }
+            }
+
+            let next_down_n1 = f64::from_bits((-1.0f64).to_bits() + 1);
+            assert!(next_down_n1 < -1.0);
+            let env_n1 = StepEnv { sea_level_m: -0.75, ground_z_m: -100.0, ..env_floor };
+            for &(za, zb, exp_a, exp_b, ord_lbl) in &[
+                (p53n, -p107n, -1.0f64, next_down_n1, "asc"),
+                (-p107n, p53n, next_down_n1, -1.0f64, "desc"),
+            ] {
+                let mut b1 = Mechanics::from_graph(&g_unit, [0.0, 0.0, za]);
+                b1.pos[0] = [0.0, 0.0, za];
+                b1.pos[1] = [0.015, 0.0, zb];
+                b1.velocity = vec![[0.0; 3]; 2];
+                b1.ensure_cache(&g_unit, 2);
+                let mut p = b1.clone();
+                p.update_hinges(2, &[0.0, 0.0], 0.0);
+                p.dispatch_pelagic(2, false, false, false, &[0.0, 0.0], &env_n1);
+                let mut s0 = b1.clone();
+                let mut s1 = b1.clone();
+                s0.update_hinges_cpg(2, &zero_cpg, 0.0);
+                s1.update_hinges_cpg(2, &zero_cpg, 0.0);
+                let _ = Mechanics::step_3d_pelagic_pair_impl::<0, 0, INLINE_NODES, false>(
+                    &mut s0, &mut s1, 2, &zero_cpg, &zero_cpg, &env_n1, &env_n1, false,
+                );
+                let mut list: Vec<(&str, &Mechanics)> = vec![("pel", &p), ("sse2", &s0)];
+                #[allow(unused_mut)]
+                let (mut q0, mut q1, mut q2, mut q3) = (b1.clone(), b1.clone(), b1.clone(), b1);
+                #[cfg(target_arch = "x86_64")]
+                if crate::simd4::avx2_available() {
+                    q0.update_hinges_cpg(2, &zero_cpg, 0.0);
+                    q1.update_hinges_cpg(2, &zero_cpg, 0.0);
+                    q2.update_hinges_cpg(2, &zero_cpg, 0.0);
+                    q3.update_hinges_cpg(2, &zero_cpg, 0.0);
+                    unsafe {
+                        match hm_u {
+                            0 => {
+                                let _ = Mechanics::step_3d_pelagic_quad_impl_avx2::<0, 0, INLINE_NODES, false, 0>(
+                                    &mut q0, &mut q1, &mut q2, &mut q3, 2,
+                                    &zero_cpg, &zero_cpg, &zero_cpg, &zero_cpg, 0.0, 0.0, 0.0, 0.0,
+                                    &env_n1, &env_n1, &env_n1, &env_n1, false,
+                                );
+                            }
+                            _ => {
+                                let _ = Mechanics::step_3d_pelagic_quad_impl_avx2::<0, 0, INLINE_NODES, false, 1>(
+                                    &mut q0, &mut q1, &mut q2, &mut q3, 2,
+                                    &zero_cpg, &zero_cpg, &zero_cpg, &zero_cpg, 0.0, 0.0, 0.0, 0.0,
+                                    &env_n1, &env_n1, &env_n1, &env_n1, false,
+                                );
+                            }
+                        }
+                    }
+                    list.push(("avx2", &q0));
+                }
+                for (tag, mm) in list {
+                    assert_eq!(mm.pos[0][2].to_bits(), exp_a.to_bits(), "v13 #1 ceil {ord_lbl} {tag} node0");
+                    assert_eq!(mm.pos[1][2].to_bits(), exp_b.to_bits(), "v13 #1 ceil {ord_lbl} {tag} node1");
+                }
+            }
+        }
+
+        // Astra v13 #2: F = 2^1023, U = 2^971, floor = F, [-F, -F + U] -> exact [F, F + U] across Pelagic, General, SSE2, AVX2.
+        {
+            let big_f = f64::from_bits(2046u64 << 52);
+            let big_u = f64::from_bits((1023u64 + 971) << 52);
+            let exp_top = big_f + big_u;
+            assert_eq!(exp_top.to_bits(), big_f.to_bits() + 1);
+            assert_eq!((big_f + 0.005).to_bits(), big_f.to_bits());
+
+            let mut g_ind = chain_graph(2);
+            g_ind.edges.clear();
+            g_ind.nodes[1].parent = None;
+            let mut b_big = Mechanics::from_graph(&g_ind, [0.0, 0.0, -big_f]);
+            b_big.pos[0] = [0.0, 0.0, -big_f];
+            b_big.pos[1] = [0.015, 0.0, -big_f + big_u];
+            b_big.velocity = vec![[0.0; 3]; 2];
+            b_big.ensure_cache(&g_ind, 2);
+
+            for &(sea_lvl, check_pelagic, tag_env) in &[
+                (big_f + 4.0 * big_u, true, "pel_route"),
+                (big_f, false, "gen_route"),
+            ] {
+                let env_big = StepEnv { sea_level_m: sea_lvl, ground_z_m: big_f, ..env_floor };
+                let mut d = b_big.clone();
+                d.step_3d_driven(&g_ind, &[0.0, 0.0], 0.0, &env_big);
+                let mut g = b_big.clone();
+                g.update_hinges(2, &[0.0, 0.0], 0.0);
+                g.dispatch_general(2, false, &[0.0, 0.0], &env_big);
+                let mut list: Vec<(&str, &Mechanics)> = vec![("drv", &d), ("gen", &g)];
+                #[allow(unused_mut)]
+                let mut p = b_big.clone();
+                let mut s0 = b_big.clone();
+                let mut s1 = b_big.clone();
+                #[allow(unused_mut)]
+                let (mut q0, mut q1, mut q2, mut q3) =
+                    (b_big.clone(), b_big.clone(), b_big.clone(), b_big.clone());
+                if check_pelagic {
+                    p.update_hinges(2, &[0.0, 0.0], 0.0);
+                    p.dispatch_pelagic(2, false, false, false, &[0.0, 0.0], &env_big);
+                    list.push(("pel", &p));
+                    s0.update_hinges_cpg(2, &zero_cpg, 0.0);
+                    s1.update_hinges_cpg(2, &zero_cpg, 0.0);
+                    let _ = Mechanics::step_3d_pelagic_pair_impl::<0, 0, INLINE_NODES, false>(
+                        &mut s0, &mut s1, 2, &zero_cpg, &zero_cpg, &env_big, &env_big, false,
+                    );
+                    list.push(("sse2", &s0));
+                    #[cfg(target_arch = "x86_64")]
+                    if crate::simd4::avx2_available() {
+                        q0.update_hinges_cpg(2, &zero_cpg, 0.0);
+                        q1.update_hinges_cpg(2, &zero_cpg, 0.0);
+                        q2.update_hinges_cpg(2, &zero_cpg, 0.0);
+                        q3.update_hinges_cpg(2, &zero_cpg, 0.0);
+                        unsafe {
+                            let _ = Mechanics::step_3d_pelagic_quad_impl_avx2::<0, 0, INLINE_NODES, false, 0>(
+                                &mut q0, &mut q1, &mut q2, &mut q3, 2,
+                                &zero_cpg, &zero_cpg, &zero_cpg, &zero_cpg, 0.0, 0.0, 0.0, 0.0,
+                                &env_big, &env_big, &env_big, &env_big, false,
+                            );
+                        }
+                        list.push(("avx2", &q0));
+                    }
+                }
+                for (tag, mm) in list {
+                    assert_eq!(mm.pos[0][2].to_bits(), big_f.to_bits(), "v13 #2 {tag_env} {tag} node0");
+                    assert_eq!(mm.pos[1][2].to_bits(), exp_top.to_bits(), "v13 #2 {tag_env} {tag} node1");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn infinite_gravity_vacuum_submerged_has_finite_zero_buoyancy() {
+        let g = chain_graph(2);
+        let env = StepEnv {
+            water: MediumProps::vacuum(),
+            air: MediumProps::vacuum(),
+            sea_level_m: 10.0,
+            ground_z_m: -10.0,
+            ground_mu: 0.0,
+            gravity_ms2: f64::INFINITY,
+            current: [0.0; 3],
+            wind: [0.0; 3],
+        };
+        let mut base = Mechanics::from_graph(&g, [0.0, 0.0, 0.0]);
+        base.velocity = vec![[0.0; 3]; 2];
+        base.ensure_cache(&g, 2);
+
+        let mut d = base.clone();
+        d.step_3d_driven(&g, &[0.0, 0.0], 0.0, &env);
+        let mut dd = base.clone();
+        let _ = dd.step_3d_driven_delta(&g, &[0.0, 0.0], 0.0, &env);
+        let mut dc = base.clone();
+        let _ = dc.step_3d_driven_cpg_bounds(&g, &[0.0; 8], 1.0, 0.0, &env);
+        let mut dp = base.clone();
+        dp.update_hinges(2, &[0.0, 0.0], 0.0);
+        dp.dispatch_pelagic(2, false, true, false, &[0.0, 0.0], &env);
+        let mut dg = base;
+        dg.update_hinges(2, &[0.0, 0.0], 0.0);
+        dg.dispatch_general(2, false, &[0.0, 0.0], &env);
+
+        for (tag, mm) in [("drv", &d), ("delta", &dd), ("cpg", &dc), ("pel_hg", &dp), ("gen", &dg)] {
+            assert_eq!(mm.last_buoyancy_n, 0.0, "{tag}: non-finite gravity leaked NaN/inf into last_buoyancy_n");
+            for k in 0..2 {
+                for dim in 0..3 {
+                    assert!(mm.pos[k][dim].is_finite(), "{tag} pos non-finite");
+                    assert!(mm.velocity[k][dim].is_finite(), "{tag} vel non-finite");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn submerged_boundary_one_ulp_agrees_across_ground_mu_and_solvers() {
+        let mut g = chain_graph(2);
+        g.edges.clear();
+        g.nodes[1].parent = None;
+        let r = 0.005f64;
+        g.nodes[0].radius_m = r;
+        g.nodes[1].radius_m = r;
+
+        let sea = 1.0f64;
+        let z_ceil = sea - r;
+        let z_over = f64::from_bits(z_ceil.to_bits() + 1);
+        assert_eq!((z_over + r).to_bits(), sea.to_bits());
+        assert!(z_over > z_ceil);
+
+        let zero_cpg = [0.0f64; 8];
+        let env_mu0 = StepEnv {
+            water: MediumProps::vacuum(),
+            air: MediumProps::vacuum(),
+            sea_level_m: sea,
+            ground_z_m: -1.0,
+            ground_mu: 0.0,
+            gravity_ms2: 0.0,
+            current: [0.0; 3],
+            wind: [0.0; 3],
+        };
+        let env_mu5 = StepEnv {
+            ground_mu: 0.5,
+            ..env_mu0
+        };
+
+        // Case A (Astra v14 #3): z = 0.9950000000000001 -> all routers send to General, leaving z unchanged.
+        let mut base_over = Mechanics::from_graph(&g, [0.0, 0.0, z_over]);
+        base_over.pos = vec![[0.0, 0.0, z_over], [0.015, 0.0, z_over]];
+        base_over.velocity = vec![[0.0; 3]; 2];
+        base_over.ensure_cache(&g, 2);
+        assert!(
+            base_over
+                .pelagic_pair_keys(&g, 2, env_mu0.ground_z_m, env_mu0.sea_level_m)
+                .is_none(),
+            "z > sea - r must reject pelagic_pair_keys"
+        );
+        for (mu_tag, env_m) in [("mu0", &env_mu0), ("mu5", &env_mu5)] {
+            let mut m_drv = base_over.clone();
+            m_drv.step_3d_driven(&g, &[0.0, 0.0], 0.0, env_m);
+            let mut m_dlt = base_over.clone();
+            let _ = m_dlt.step_3d_driven_delta(&g, &[0.0, 0.0], 0.0, env_m);
+            let mut m_cpg = base_over.clone();
+            let _ = m_cpg.step_3d_driven_cpg_bounds(&g, &zero_cpg, 1.0, 0.0, env_m);
+            let mut m_gen = base_over.clone();
+            m_gen.update_hinges(2, &[0.0, 0.0], 0.0);
+            m_gen.dispatch_general(2, false, &[0.0, 0.0], env_m);
+            for (tag, mm) in [("drv", &m_drv), ("dlt", &m_dlt), ("cpg", &m_cpg), ("gen", &m_gen)] {
+                for k in 0..2 {
+                    assert_eq!(
+                        mm.pos[k][2].to_bits(),
+                        z_over.to_bits(),
+                        "Case A {mu_tag} {tag} node {k}"
+                    );
+                }
+            }
+        }
+
+        // Case B: exact z_ceil = 0.995 -> Pelagic and General both stay at exact z_ceil.
+        let mut base_ceil = Mechanics::from_graph(&g, [0.0, 0.0, z_ceil]);
+        base_ceil.pos = vec![[0.0, 0.0, z_ceil], [0.015, 0.0, z_ceil]];
+        base_ceil.velocity = vec![[0.0; 3]; 2];
+        base_ceil.ensure_cache(&g, 2);
+        assert!(
+            base_ceil
+                .pelagic_pair_keys(&g, 2, env_mu0.ground_z_m, env_mu0.sea_level_m)
+                .is_some()
+        );
+        for (mu_tag, env_m) in [("mu0", &env_mu0), ("mu5", &env_mu5)] {
+            let mut m_drv = base_ceil.clone();
+            m_drv.step_3d_driven(&g, &[0.0, 0.0], 0.0, env_m);
+            let mut m_dlt = base_ceil.clone();
+            let _ = m_dlt.step_3d_driven_delta(&g, &[0.0, 0.0], 0.0, env_m);
+            let mut m_cpg = base_ceil.clone();
+            let _ = m_cpg.step_3d_driven_cpg_bounds(&g, &zero_cpg, 1.0, 0.0, env_m);
+            let mut m_pel = base_ceil.clone();
+            m_pel.update_hinges(2, &[0.0, 0.0], 0.0);
+            m_pel.dispatch_pelagic(2, false, false, false, &[0.0, 0.0], env_m);
+            let mut m_gen = base_ceil.clone();
+            m_gen.update_hinges(2, &[0.0, 0.0], 0.0);
+            m_gen.dispatch_general(2, false, &[0.0, 0.0], env_m);
+            let mut s0 = base_ceil.clone();
+            let mut s1 = base_ceil.clone();
+            let env_g1 = StepEnv {
+                gravity_ms2: 0.0,
+                ..*env_m
+            };
+            s0.update_hinges_cpg(2, &zero_cpg, 0.0);
+            s1.update_hinges_cpg(2, &zero_cpg, 0.0);
+            let _ = Mechanics::step_3d_pelagic_pair_impl::<0, 0, INLINE_NODES, false>(
+                &mut s0, &mut s1, 2, &zero_cpg, &zero_cpg, &env_g1, &env_g1, false,
+            );
+            let mut check_list: Vec<(&str, &Mechanics)> = vec![
+                ("drv", &m_drv),
+                ("dlt", &m_dlt),
+                ("cpg", &m_cpg),
+                ("pel", &m_pel),
+                ("gen", &m_gen),
+                ("sse2", &s0),
+            ];
+            #[allow(unused_mut)]
+            let (mut q0, mut q1, mut q2, mut q3) =
+                (base_ceil.clone(), base_ceil.clone(), base_ceil.clone(), base_ceil.clone());
+            #[cfg(target_arch = "x86_64")]
+            if crate::simd4::avx2_available() {
+                q0.update_hinges_cpg(2, &zero_cpg, 0.0);
+                q1.update_hinges_cpg(2, &zero_cpg, 0.0);
+                q2.update_hinges_cpg(2, &zero_cpg, 0.0);
+                q3.update_hinges_cpg(2, &zero_cpg, 0.0);
+                unsafe {
+                    let _ = Mechanics::step_3d_pelagic_quad_impl_avx2::<0, 0, INLINE_NODES, false, 0>(
+                        &mut q0, &mut q1, &mut q2, &mut q3, 2,
+                        &zero_cpg, &zero_cpg, &zero_cpg, &zero_cpg, 0.0, 0.0, 0.0, 0.0,
+                        &env_g1, &env_g1, &env_g1, &env_g1, false,
+                    );
+                }
+                check_list.push(("avx2", &q0));
+            }
+            for (tag, mm) in check_list {
+                for k in 0..2 {
+                    assert_eq!(
+                        mm.pos[k][2].to_bits(),
+                        z_ceil.to_bits(),
+                        "Case B {mu_tag} {tag} node {k}"
+                    );
+                }
+            }
+        }
+
+        // Case C: post-floor-lift 1-ULP overshoot past z_ceil routes both ground_mu = 0 and 0.5 identically.
+        let z1_over = 0.4900000000000001f64;
+        let mut base_lift = Mechanics::from_graph(&g, [0.0, 0.0, -0.5]);
+        base_lift.pos = vec![[0.0, 0.0, -0.5], [0.015, 0.0, z1_over]];
+        base_lift.velocity = vec![[0.0; 3]; 2];
+        base_lift.ensure_cache(&g, 2);
+        let env_c0 = StepEnv {
+            ground_z_m: 0.0,
+            ..env_mu0
+        };
+        let env_c5 = StepEnv {
+            ground_mu: 0.5,
+            ..env_c0
+        };
+        assert!(base_lift.pelagic_pair_keys(&g, 2, 0.0, sea).is_none());
+        let mut c_mu0 = base_lift.clone();
+        let mut c_mu5 = base_lift;
+        c_mu0.step_3d_driven(&g, &[0.0, 0.0], 0.0, &env_c0);
+        c_mu5.step_3d_driven(&g, &[0.0, 0.0], 0.0, &env_c5);
+        assert_eq!(c_mu0.pos[0][2].to_bits(), c_mu5.pos[0][2].to_bits());
+        assert_eq!(c_mu0.pos[1][2].to_bits(), c_mu5.pos[1][2].to_bits());
+
+        // Case D: sea = -2.0, r = 0.005: at z = -2.005 (h < r) both mu0/mu5 route to General identically;
+        // at z = next_down(-2.005) = -2.0050000000000003, f_sub == 1.0 and Pelagic/General agree.
+        let z_sub_exact = f64::from_bits((-2.005f64).to_bits() + 1);
+        assert_eq!(sphere_submerged_fraction(z_sub_exact, 0.005, -2.0), 1.0);
+        let mut g_neu = chain_graph(2);
+        g_neu.edges.clear();
+        g_neu.nodes[1].parent = None;
+        for node in &mut g_neu.nodes {
+            node.radius_m = 0.005;
+            node.tissue[tissue::HYDRO] = 1.0;
+            node.tissue[tissue::STRUCTURE] = 0.0;
+        }
+        let env_w0 = StepEnv {
+            water: MediumProps::water(),
+            air: MediumProps::air(0.5),
+            sea_level_m: -2.0,
+            ground_z_m: -10.0,
+            ground_mu: 0.0,
+            gravity_ms2: 9.81,
+            current: [0.0; 3],
+            wind: [0.0; 3],
+        };
+        let env_w5 = StepEnv {
+            ground_mu: 0.5,
+            ..env_w0
+        };
+        for &(z_test, require_exact) in &[(-2.005f64, true), (z_sub_exact, false)] {
+            let mut neu_base = Mechanics::from_graph(&g_neu, [0.0, 0.0, z_test]);
+            neu_base.pos = vec![[0.0, 0.0, z_test], [0.015, 0.0, z_test]];
+            neu_base.velocity = vec![[0.0; 3]; 2];
+            neu_base.ensure_cache(&g_neu, 2);
+            let mut nw0 = neu_base.clone();
+            let mut nw5 = neu_base;
+            nw0.step_3d_driven(&g_neu, &[0.0, 0.0], 0.0, &env_w0);
+            nw5.step_3d_driven(&g_neu, &[0.0, 0.0], 0.0, &env_w5);
+            for k in 0..2 {
+                if require_exact {
+                    assert_eq!(nw0.pos[k][2].to_bits(), nw5.pos[k][2].to_bits());
+                } else {
+                    assert!(
+                        (nw0.pos[k][2] - nw5.pos[k][2]).abs() <= 1e-12,
+                        "Case D node {k} mu0={} vs mu5={}",
+                        nw0.pos[k][2],
+                        nw5.pos[k][2]
+                    );
+                }
+            }
+        }
+
+        // Case E (Astra v15 #1): Upward velocity breaching free surface rolls back cleanly from Pelagic
+        // (Scalar, SSE2 Pair, AVX2 Quad) to General so ground_mu = 0 and 0.5 agree bit-for-bit.
+        {
+            let mut base_up = Mechanics::from_graph(&g, [0.0, 0.0, z_ceil]);
+            base_up.pos = vec![[0.0, 0.0, z_ceil], [0.015, 0.0, z_ceil]];
+            base_up.velocity = vec![[0.0, 0.0, 1.0 / 32.0]; 2];
+            base_up.ensure_cache(&g, 2);
+            let mut u0 = base_up.clone();
+            let mut u5 = base_up.clone();
+            u0.step_3d_driven(&g, &[0.0, 0.0], 0.0, &env_mu0);
+            u5.step_3d_driven(&g, &[0.0, 0.0], 0.0, &env_mu5);
+            let mut u0_dlt = base_up.clone();
+            let mut u5_dlt = base_up.clone();
+            let _ = u0_dlt.step_3d_driven_delta(&g, &[0.0, 0.0], 0.0, &env_mu0);
+            let _ = u5_dlt.step_3d_driven_delta(&g, &[0.0, 0.0], 0.0, &env_mu5);
+            let mut u0_cpg = base_up.clone();
+            let mut u5_cpg = base_up.clone();
+            let _ = u0_cpg.step_3d_driven_cpg_bounds(&g, &zero_cpg, 1.0, 0.0, &env_mu0);
+            let _ = u5_cpg.step_3d_driven_cpg_bounds(&g, &zero_cpg, 1.0, 0.0, &env_mu5);
+            let mut u_gen = base_up;
+            u_gen.update_hinges(2, &[0.0, 0.0], 0.0);
+            u_gen.dispatch_general(2, false, &[0.0, 0.0], &env_mu5);
+            assert!((u_gen.pos[0][2] - 0.9959765625).abs() < 1e-12);
+            for (tag, mm) in [
+                ("u0", &u0),
+                ("u5", &u5),
+                ("u0_dlt", &u0_dlt),
+                ("u5_dlt", &u5_dlt),
+                ("u0_cpg", &u0_cpg),
+                ("u5_cpg", &u5_cpg),
+            ] {
+                for k in 0..2 {
+                    for d in 0..3 {
+                        assert_eq!(mm.pos[k][d].to_bits(), u_gen.pos[k][d].to_bits(), "Case E0 {tag} pos[{k}][{d}]");
+                        assert_eq!(mm.velocity[k][d].to_bits(), u_gen.velocity[k][d].to_bits(), "Case E0 {tag} vel[{k}][{d}]");
+                    }
+                }
+            }
+
+            // Mixed gravity breach vs non-breach across Scalar, SSE2 Pair, and AVX2 Quad.
+            let mut base_breach = Mechanics::from_graph(&g, [0.0, 0.0, z_ceil - 0.005]);
+            base_breach.pos = vec![[0.0, 0.0, z_ceil - 0.005], [0.015, 0.0, z_ceil - 0.005]];
+            base_breach.velocity = vec![[0.0, 0.0, 1.0]; 2];
+            base_breach.ensure_cache(&g, 2);
+            let mut base_stay = Mechanics::from_graph(&g, [0.0, 0.0, 0.0]);
+            base_stay.pos = vec![[0.0, 0.0, 0.0], [0.015, 0.0, 0.0]];
+            base_stay.velocity = vec![[0.0, 0.0, -0.5]; 2];
+            base_stay.ensure_cache(&g, 2);
+            let env_g0 = StepEnv {
+                gravity_ms2: 9.81,
+                ..env_mu0
+            };
+            let env_g5 = StepEnv {
+                ground_mu: 0.5,
+                ..env_g0
+            };
+            let mut sc_b0 = base_breach.clone();
+            let r_sc_b0 = sc_b0.step_3d_driven_cpg_bounds(&g, &zero_cpg, 1.0, 0.0, &env_g0);
+            let mut sc_b5 = base_breach.clone();
+            let r_sc_b5 = sc_b5.step_3d_driven_cpg_bounds(&g, &zero_cpg, 1.0, 0.0, &env_g5);
+            let mut sc_s0 = base_stay.clone();
+            let r_sc_s0 = sc_s0.step_3d_driven_cpg_bounds(&g, &zero_cpg, 1.0, 0.0, &env_g0);
+            assert_eq!(r_sc_b0.0[2].to_bits(), r_sc_b5.0[2].to_bits());
+            assert_eq!(sc_b0.pos[0][2].to_bits(), sc_b5.pos[0][2].to_bits());
+
+            let (mut p_b, mut p_s) = (base_breach.clone(), base_stay.clone());
+            let (rp_b, rp_s) = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+                &mut p_b, &mut p_s, &g, &g, &zero_cpg, 1.0, 0.0, &env_g0, &zero_cpg, 1.0, 0.0,
+                &env_g0,
+            );
+            for d in 0..3 {
+                assert_eq!(rp_b.0[d].to_bits(), r_sc_b0.0[d].to_bits());
+                assert_eq!(rp_s.0[d].to_bits(), r_sc_s0.0[d].to_bits());
+            }
+            for k in 0..2 {
+                assert_eq!(p_b.pos[k][2].to_bits(), sc_b0.pos[k][2].to_bits());
+                assert_eq!(p_s.pos[k][2].to_bits(), sc_s0.pos[k][2].to_bits());
+            }
+
+            let (mut q0, mut q1, mut q2, mut q3) = (
+                base_breach.clone(),
+                base_stay.clone(),
+                base_breach.clone(),
+                base_stay.clone(),
+            );
+            let rq = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+                &mut q0, &mut q1, &mut q2, &mut q3, &g, &g, &g, &g, &zero_cpg, 1.0, 0.0,
+                &env_g0, &zero_cpg, 1.0, 0.0, &env_g0, &zero_cpg, 1.0, 0.0, &env_g0, &zero_cpg,
+                1.0, 0.0, &env_g0,
+            );
+            for (qlane, qmm, rref, mref) in [
+                (0usize, &q0, r_sc_b0, &sc_b0),
+                (1, &q1, r_sc_s0, &sc_s0),
+                (2, &q2, r_sc_b0, &sc_b0),
+                (3, &q3, r_sc_s0, &sc_s0),
+            ] {
+                for d in 0..3 {
+                    assert_eq!(rq[qlane].0[d].to_bits(), rref.0[d].to_bits(), "quad lane {qlane}");
+                }
+                for k in 0..2 {
+                    assert_eq!(qmm.pos[k][2].to_bits(), mref.pos[k][2].to_bits(), "quad lane {qlane} node {k}");
+                }
+            }
+        }
+
+        // Case F (Astra v15 #2): Stationary hydrostatic node at z = 0.9950000000000001 must NOT drop to 0.995.
+        {
+            let mut g_h = chain_graph(2);
+            g_h.edges.clear();
+            g_h.nodes[1].parent = None;
+            for node in &mut g_h.nodes {
+                node.radius_m = r;
+            }
+            g_h.nodes[1].tissue[tissue::HYDRO] = 1.0;
+            g_h.nodes[1].tissue[tissue::STRUCTURE] = 0.0;
+            let mut h_base = Mechanics::from_graph(&g_h, [0.0, 0.0, z_over]);
+            h_base.pos = vec![[0.0, 0.0, z_over], [0.015, 0.0, z_over]];
+            h_base.velocity = vec![[0.0; 3]; 2];
+            h_base.ensure_cache(&g_h, 2);
+            let mut h0 = h_base.clone();
+            h0.step_3d_driven(&g_h, &[0.0, 0.0], 0.0, &env_mu0);
+            let mut h5 = h_base.clone();
+            h5.step_3d_driven(&g_h, &[0.0, 0.0], 0.0, &env_mu5);
+            let mut hg = h_base;
+            hg.update_hinges(2, &[0.0, 0.0], 0.0);
+            hg.dispatch_general(2, false, &[0.0, 0.0], &env_mu5);
+            for (tag, mm) in [("h0", &h0), ("h5", &h5), ("hg", &hg)] {
+                for k in 0..2 {
+                    assert_eq!(mm.pos[k][2].to_bits(), z_over.to_bits(), "Case F {tag} node {k}");
+                }
+            }
+        }
+
+        // Case G (Astra v15 #7): At z = sea = 2^48, r = 1/128, f_sub == 0.5 and General blends 50/50 water/air.
+        {
+            let z2p48 = f64::from_bits((1023u64 + 48) << 52);
+            let r128 = 1.0 / 128.0;
+            assert_eq!(sphere_submerged_fraction(z2p48, r128, z2p48), 0.5);
+            let mut g_b = chain_graph(2);
+            g_b.edges.clear();
+            g_b.nodes[1].parent = None;
+            g_b.nodes[0].radius_m = r128;
+            g_b.nodes[1].radius_m = r128;
+            let mut b48 = Mechanics::from_graph(&g_b, [0.0, 0.0, z2p48]);
+            b48.pos = vec![[0.0, 0.0, z2p48], [0.015, 0.0, z2p48]];
+            b48.velocity = vec![[0.0; 3]; 2];
+            b48.ensure_cache(&g_b, 2);
+            assert!(b48.pelagic_pair_keys(&g_b, 2, 0.0, z2p48).is_none());
+            let env_b0 = StepEnv {
+                water: MediumProps::water(),
+                air: MediumProps::air(0.5),
+                sea_level_m: z2p48,
+                ground_z_m: 0.0,
+                ground_mu: 0.0,
+                gravity_ms2: 9.81,
+                current: [0.0; 3],
+                wind: [0.0; 3],
+            };
+            let env_b5 = StepEnv {
+                ground_mu: 0.5,
+                ..env_b0
+            };
+            let mut m_b0 = b48.clone();
+            m_b0.step_3d_driven(&g_b, &[0.0, 0.0], 0.0, &env_b0);
+            let mut m_b5 = b48;
+            m_b5.step_3d_driven(&g_b, &[0.0, 0.0], 0.0, &env_b5);
+            assert_eq!(m_b0.last_buoyancy_n.to_bits(), m_b5.last_buoyancy_n.to_bits());
+            let vol_tot = {
+                let c = m_b0.cache.as_deref().unwrap();
+                let cn = c.cold_nodes_slice();
+                cn[0].vol_m3 + cn[1].vol_m3
+            };
+            let expected_buoy = 0.5 * (env_b0.water.rho + env_b0.air.rho) * vol_tot * 9.81;
+            assert!(
+                (m_b0.last_buoyancy_n - expected_buoy).abs() <= 1e-12 * expected_buoy,
+                "Case G expected 50/50 buoyancy {expected_buoy}, got {}",
+                m_b0.last_buoyancy_n
+            );
+            for k in 0..2 {
+                assert_eq!(m_b0.pos[k][2].to_bits(), m_b5.pos[k][2].to_bits());
+                assert_eq!(m_b0.velocity[k][2].to_bits(), m_b5.velocity[k][2].to_bits());
+            }
+        }
+
+        // Case H (Carbon Warning #1): `+f64::NAN` and `-f64::NAN` sea_level_m must never claim submerged.
+        assert!(!node_fully_submerged(0.0, 0.005, f64::NAN));
+        assert!(!node_fully_submerged(0.0, 0.005, -f64::NAN));
+        assert!(node_fully_submerged(0.0, 0.005, f64::INFINITY));
+        assert!(!node_fully_submerged(0.0, 0.005, f64::NEG_INFINITY));
+
+        // Case I (Astra v16 #2): COM-relative displacement clamp must not let gravity clamp erase a breach
+        // before SSE2 / AVX2 rollback check runs.
+        {
+            let r_i = 1.0 / 128.0;
+            let mut g_i = chain_graph(2);
+            g_i.edges.clear();
+            g_i.nodes[1].parent = None;
+            g_i.nodes[0].radius_m = r_i;
+            g_i.nodes[1].radius_m = r_i;
+            let mut base_i = Mechanics::from_graph(&g_i, [0.0, 0.0, -r_i]);
+            base_i.mass = vec![0.5, 0.5];
+            base_i.pos = vec![[0.0, 0.0, -r_i], [0.015, 0.0, -1.0]];
+            base_i.velocity = vec![[0.0, 0.0, 0.0], [0.0, 0.0, 16.0]];
+            base_i.ensure_cache(&g_i, 2);
+
+            let mut deep_i = Mechanics::from_graph(&g_i, [0.0, 0.0, -5.0]);
+            deep_i.mass = vec![0.5, 0.5];
+            deep_i.velocity = vec![[0.0; 3]; 2];
+            deep_i.ensure_cache(&g_i, 2);
+
+            let env_i0 = StepEnv {
+                water: MediumProps::vacuum(),
+                air: MediumProps::vacuum(),
+                sea_level_m: 0.0,
+                ground_z_m: -10.0,
+                ground_mu: 0.0,
+                gravity_ms2: 8.0,
+                current: [0.0; 3],
+                wind: [0.0; 3],
+            };
+            let env_i5 = StepEnv {
+                ground_mu: 0.5,
+                ..env_i0
+            };
+
+            let cpg = [0.0f64; 8];
+            let mut mg_i = base_i.clone();
+            let _ = mg_i.step_3d_driven_cpg_bounds(&g_i, &cpg, 1.0, 0.0, &env_i5);
+            let mut ms_i = base_i.clone();
+            let _ = ms_i.step_3d_driven_cpg_bounds(&g_i, &cpg, 1.0, 0.0, &env_i0);
+            let mut md_i = base_i.clone();
+            md_i.step_3d_driven(&g_i, &[0.0, 0.0], 0.0, &env_i0);
+            let mut ms_deep = deep_i.clone();
+            let _ = ms_deep.step_3d_driven_cpg_bounds(&g_i, &cpg, 1.0, 0.0, &env_i0);
+
+            let mut p0_i = base_i.clone();
+            let mut p1_i = deep_i.clone();
+            let _ = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+                &mut p0_i, &mut p1_i, &g_i, &g_i, &cpg, 1.0, 0.0, &env_i0, &cpg, 1.0, 0.0,
+                &env_i0,
+            );
+            let mut q0_i = base_i;
+            let mut q1_i = deep_i.clone();
+            let mut q2_i = deep_i.clone();
+            let mut q3_i = deep_i;
+            let _ = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+                &mut q0_i, &mut q1_i, &mut q2_i, &mut q3_i, &g_i, &g_i, &g_i, &g_i, &cpg, 1.0,
+                0.0, &env_i0, &cpg, 1.0, 0.0, &env_i0, &cpg, 1.0, 0.0, &env_i0, &cpg, 1.0, 0.0,
+                &env_i0,
+            );
+
+            assert!(mg_i.pos[0][2] > 0.13, "Case I node 0 expected > 0.13, got {}", mg_i.pos[0][2]);
+            for (tag, mm) in [
+                ("scalar_cpg", &ms_i),
+                ("scalar_drv", &md_i),
+                ("pair", &p0_i),
+                ("quad", &q0_i),
+            ] {
+                for k in 0..2 {
+                    for d in 0..3 {
+                        assert_eq!(mm.pos[k][d].to_bits(), mg_i.pos[k][d].to_bits(), "Case I {tag} pos[{k}][{d}]");
+                        assert_eq!(mm.velocity[k][d].to_bits(), mg_i.velocity[k][d].to_bits(), "Case I {tag} vel[{k}][{d}]");
+                    }
+                }
+            }
+            for (tag, mm) in [("pair_buddy", &p1_i), ("quad_buddy", &q1_i)] {
+                for k in 0..2 {
+                    for d in 0..3 {
+                        assert_eq!(mm.pos[k][d].to_bits(), ms_deep.pos[k][d].to_bits(), "Case I {tag} pos[{k}][{d}]");
+                        assert_eq!(mm.velocity[k][d].to_bits(), ms_deep.velocity[k][d].to_bits(), "Case I {tag} vel[{k}][{d}]");
+                    }
+                }
+            }
+        }
+
+        // Case J (Astra v16 #3): Vertical-tangent submerged node acceleration must not depend on `ground_mu` far from bed.
+        {
+            let mut g_v1 = chain_graph(2);
+            g_v1.nodes.truncate(1);
+            g_v1.edges.clear();
+            g_v1.nodes[0].radius_m = 0.005;
+            g_v1.nodes[0].rest = [0.0, 0.0, 1.0];
+            let mut m1_v = Mechanics::from_graph(&g_v1, [0.0, 0.0, -1.0]);
+            m1_v.mass = vec![0.001];
+            m1_v.velocity = vec![[0.0; 3]];
+            m1_v.ensure_cache(&g_v1, 1);
+
+            let env_v0 = StepEnv {
+                water: MediumProps::water(),
+                air: MediumProps::air(0.5),
+                sea_level_m: 0.0,
+                ground_z_m: -10.0,
+                ground_mu: 0.0,
+                gravity_ms2: 9.81,
+                current: [0.0; 3],
+                wind: [0.0; 3],
+            };
+            let env_v5 = StepEnv {
+                ground_mu: 0.5,
+                ..env_v0
+            };
+            let mut m1_0 = m1_v.clone();
+            let mut m1_5 = m1_v;
+            m1_0.step_3d_driven(&g_v1, &[0.0], 0.0, &env_v0);
+            m1_5.step_3d_driven(&g_v1, &[0.0], 0.0, &env_v5);
+            assert_eq!(m1_0.pos[0][2].to_bits(), m1_5.pos[0][2].to_bits());
+            assert_eq!(m1_0.velocity[0][2].to_bits(), m1_5.velocity[0][2].to_bits());
+
+            let mut g_v2 = chain_graph(2);
+            g_v2.nodes[0].radius_m = 0.005;
+            g_v2.nodes[1].radius_m = 0.005;
+            g_v2.nodes[1].rest = [0.0, 0.0, 0.015];
+            let mut m2_base = Mechanics::from_graph(&g_v2, [0.0, 0.0, -1.0]);
+            m2_base.mass = vec![0.001, 0.001];
+            m2_base.pos = vec![[0.0, 0.0, -1.0], [0.0, 0.0, -0.985]];
+            m2_base.velocity = vec![[0.0; 3]; 2];
+            m2_base.ensure_cache(&g_v2, 2);
+
+            let cpg = [0.0f64; 8];
+            let mut mg_j = m2_base.clone();
+            let _ = mg_j.step_3d_driven_cpg_bounds(&g_v2, &cpg, 1.0, 0.0, &env_v5);
+            let mut ms_j = m2_base.clone();
+            let _ = ms_j.step_3d_driven_cpg_bounds(&g_v2, &cpg, 1.0, 0.0, &env_v0);
+            let mut p0_j = m2_base.clone();
+            let mut p1_j = m2_base.clone();
+            let _ = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+                &mut p0_j, &mut p1_j, &g_v2, &g_v2, &cpg, 1.0, 0.0, &env_v0, &cpg, 1.0, 0.0,
+                &env_v0,
+            );
+            let mut q0_j = m2_base.clone();
+            let mut q1_j = m2_base.clone();
+            let mut q2_j = m2_base.clone();
+            let mut q3_j = m2_base;
+            let _ = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+                &mut q0_j, &mut q1_j, &mut q2_j, &mut q3_j, &g_v2, &g_v2, &g_v2, &g_v2, &cpg,
+                1.0, 0.0, &env_v0, &cpg, 1.0, 0.0, &env_v0, &cpg, 1.0, 0.0, &env_v0, &cpg, 1.0,
+                0.0, &env_v0,
+            );
+            for (tag, mm) in [("scalar", &ms_j), ("pair", &p0_j), ("quad", &q0_j)] {
+                for k in 0..2 {
+                    for d in 0..3 {
+                        assert_eq!(mm.pos[k][d].to_bits(), mg_j.pos[k][d].to_bits(), "Case J {tag} pos[{k}][{d}]");
+                        assert_eq!(mm.velocity[k][d].to_bits(), mg_j.velocity[k][d].to_bits(), "Case J {tag} vel[{k}][{d}]");
+                    }
+                }
+            }
+        }
+
+        // Case K (Astra v17 #4): Hydrostatic expansion after final substep triggers breach & general fallback across all solvers.
+        {
+            let mut g_k = chain_graph(2);
+            g_k.nodes[0].radius_m = 0.005;
+            g_k.nodes[1].radius_m = 0.005;
+            g_k.nodes[1].rest = [0.015, 0.0, 0.0];
+            g_k.nodes[1].tissue = [0.0; TISSUE_COUNT];
+            g_k.nodes[1].tissue[tissue::HYDRO] = 1.0;
+            g_k.nodes[1].mineral = 0.0;
+
+            let mut base_k = Mechanics::from_graph(&g_k, [0.0, 0.0, 0.0]);
+            base_k.ensure_cache(&g_k, 2);
+            let neutral_m: Vec<f64> = base_k
+                .cache
+                .as_deref()
+                .unwrap()
+                .cold_nodes_slice()
+                .iter()
+                .take(2)
+                .map(|cn| 1025.0 * cn.vol_m3)
+                .collect();
+            let vol_tot_k: f64 = base_k
+                .cache
+                .as_deref()
+                .unwrap()
+                .cold_nodes_slice()
+                .iter()
+                .take(2)
+                .map(|cn| cn.vol_m3)
+                .sum();
+            base_k.mass = neutral_m;
+            base_k.pos = vec![[0.0, 0.0, 0.0], [0.0132, 0.0, 0.0]];
+            base_k.velocity = vec![[0.0; 3]; 2];
+            base_k.radii = vec![0.005, 0.005];
+            base_k.cache = None;
+            base_k.ensure_cache(&g_k, 2);
+
+            let cpg_k = [0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            let env_k0 = StepEnv {
+                water: MediumProps::water(),
+                air: MediumProps::air(0.6),
+                sea_level_m: 0.0051,
+                ground_z_m: -1.0,
+                ground_mu: 0.0,
+                gravity_ms2: 9.81,
+                current: [0.0; 3],
+                wind: [0.0; 3],
+            };
+            let env_k5 = StepEnv {
+                ground_mu: 0.5,
+                ..env_k0
+            };
+
+            // Direct checked pelagic calls must report post-hydro breach on scalar, SSE2, and AVX2 without mutating inputs.
+            let mut sc_chk = base_k.clone();
+            sc_chk.update_hinges(2, &[0.0, -1.0], 0.0);
+            assert!(
+                !sc_chk.step_3d_pelagic_impl::<8, 0, 0, false, true>(
+                    2,
+                    false,
+                    &[0.0, -1.0],
+                    &env_k0,
+                    true,
+                ),
+                "Case K scalar pelagic missed post-hydro breach"
+            );
+            assert_eq!(sc_chk.radii, base_k.radii);
+            assert_eq!(sc_chk.pos, base_k.pos);
+
+            let mut p0_chk = base_k.clone();
+            let mut p1_chk = base_k.clone();
+            p0_chk.update_hinges_cpg(2, &cpg_k, 0.0);
+            p1_chk.update_hinges_cpg(2, &cpg_k, 0.0);
+            let (_, p_mask) = Mechanics::step_3d_pelagic_pair_impl_checked::<0, 0, INLINE_NODES, false>(
+                &mut p0_chk,
+                &mut p1_chk,
+                2,
+                &cpg_k,
+                &cpg_k,
+                &env_k0,
+                &env_k0,
+                false,
+                true,
+            );
+            assert_eq!(p_mask & 3, 3, "Case K SSE2 missed post-hydro breach");
+            assert_eq!(p0_chk.radii, base_k.radii);
+
+            #[cfg(target_arch = "x86_64")]
+            if crate::simd4::avx2_available() {
+                let mut q0_chk = base_k.clone();
+                let mut q1_chk = base_k.clone();
+                let mut q2_chk = base_k.clone();
+                let mut q3_chk = base_k.clone();
+                for qq in [&mut q0_chk, &mut q1_chk, &mut q2_chk, &mut q3_chk] {
+                    qq.update_hinges_cpg(2, &cpg_k, 0.0);
+                }
+                let (_, q_mask) = unsafe {
+                    Mechanics::step_3d_pelagic_quad_impl_avx2_checked::<0, 0, INLINE_NODES, false, 0>(
+                        &mut q0_chk, &mut q1_chk, &mut q2_chk, &mut q3_chk, 2,
+                        &cpg_k, &cpg_k, &cpg_k, &cpg_k, 0.0, 0.0, 0.0, 0.0,
+                        &env_k0, &env_k0, &env_k0, &env_k0, false, true,
+                    )
+                };
+                assert_eq!(q_mask & 15, 15, "Case K AVX2 missed post-hydro breach");
+                assert_eq!(q0_chk.radii, base_k.radii);
+            }
+
+            let mut mg_k = base_k.clone();
+            let _ = mg_k.step_3d_driven_cpg_bounds(&g_k, &cpg_k, 1.0, 0.0, &env_k5);
+            let mut ms_k = base_k.clone();
+            let _ = ms_k.step_3d_driven_cpg_bounds(&g_k, &cpg_k, 1.0, 0.0, &env_k0);
+            let mut p0_k = base_k.clone();
+            let mut p1_k = base_k.clone();
+            let _ = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+                &mut p0_k, &mut p1_k, &g_k, &g_k, &cpg_k, 1.0, 0.0, &env_k0, &cpg_k, 1.0, 0.0,
+                &env_k0,
+            );
+            let mut q0_k = base_k.clone();
+            let mut q1_k = base_k.clone();
+            let mut q2_k = base_k.clone();
+            let mut q3_k = base_k;
+            let _ = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+                &mut q0_k, &mut q1_k, &mut q2_k, &mut q3_k, &g_k, &g_k, &g_k, &g_k, &cpg_k,
+                1.0, 0.0, &env_k0, &cpg_k, 1.0, 0.0, &env_k0, &cpg_k, 1.0, 0.0, &env_k0, &cpg_k,
+                1.0, 0.0, &env_k0,
+            );
+            assert!(ms_k.pos[1][2] + ms_k.radii[1] > 0.0051);
+            for (tag, mm) in [("scalar", &ms_k), ("pair", &p0_k), ("quad", &q0_k)] {
+                assert_eq!(mm.last_buoyancy_n.to_bits(), mg_k.last_buoyancy_n.to_bits());
+                for k in 0..2 {
+                    assert_eq!(mm.radii[k].to_bits(), mg_k.radii[k].to_bits(), "Case K {tag} radii[{k}]");
+                    for d in 0..3 {
+                        assert_eq!(mm.pos[k][d].to_bits(), mg_k.pos[k][d].to_bits(), "Case K {tag} pos[{k}][{d}]");
+                        assert_eq!(mm.velocity[k][d].to_bits(), mg_k.velocity[k][d].to_bits(), "Case K {tag} vel[{k}][{d}]");
+                    }
+                }
+            }
+            // Tick 2 now starts with expanded `radii[1] > 0.00533` breaching `sea_level_m = 0.0051`, reducing buoyancy below full water.
+            let _ = mg_k.step_3d_driven_cpg_bounds(&g_k, &cpg_k, 1.0, 0.0, &env_k5);
+            let _ = ms_k.step_3d_driven_cpg_bounds(&g_k, &cpg_k, 1.0, 0.0, &env_k0);
+            assert!(ms_k.last_buoyancy_n < 1025.0 * vol_tot_k * 9.81);
+            assert_eq!(ms_k.last_buoyancy_n.to_bits(), mg_k.last_buoyancy_n.to_bits());
+
+            // Astra v18 #7: With both expanded nodes fully submerged (`sea_level_m = 1.0`), `total_buoyancy_n`
+            // is bit-identical before and after `cache` invalidation / checkpoint restore.
+            assert!(ms_k.radii[1] > 0.00533);
+            let b_warm = ms_k.total_buoyancy_n(1025.0, 1.2, 1.0, 9.81);
+            let mut ms_uncached = ms_k.clone();
+            ms_uncached.invalidate_cache();
+            let b_cold = ms_uncached.total_buoyancy_n(1025.0, 1.2, 1.0, 9.81);
+            assert_eq!(b_warm.to_bits(), b_cold.to_bits(), "buoyancy diagnostic diverged across cache loss");
+            assert!((b_warm - 1025.0 * vol_tot_k * 9.81).abs() < 1e-12);
+        }
+
+        // Case L (Astra v17 #5): 1-ULP surface breach (`z = -0.004, r = 0.005, sea = next_down(0.001)`) caught across all solvers.
+        {
+            let sea_l = f64::from_bits(0.001f64.to_bits() - 1);
+            assert!(!node_fully_submerged(-0.004, 0.005, sea_l));
+            let mut g_l = chain_graph(2);
+            g_l.nodes[0].radius_m = 0.005;
+            g_l.nodes[1].radius_m = 0.005;
+            let mut base_l = Mechanics::from_graph(&g_l, [0.0, 0.0, -0.004]);
+            base_l.pos = vec![[0.0, 0.0, -0.004], [0.015, 0.0, -0.004]];
+            base_l.velocity = vec![[0.0; 3]; 2];
+            base_l.radii = vec![0.005, 0.005];
+            base_l.ensure_cache(&g_l, 2);
+
+            let env_l0 = StepEnv {
+                water: MediumProps::water(),
+                air: MediumProps::air(0.6),
+                sea_level_m: sea_l,
+                ground_z_m: -1.0,
+                ground_mu: 0.0,
+                gravity_ms2: 9.81,
+                current: [0.0; 3],
+                wind: [0.0; 3],
+            };
+            let env_l5 = StepEnv {
+                ground_mu: 0.5,
+                ..env_l0
+            };
+            let cpg = [0.0f64; 8];
+
+            let mut sc_chk = base_l.clone();
+            assert!(!sc_chk.step_3d_pelagic_impl::<8, 0, 0, false, true>(2, false, &[0.0, 0.0], &env_l0, true));
+            let mut p0_chk = base_l.clone();
+            let mut p1_chk = base_l.clone();
+            let (_, p_mask) = Mechanics::step_3d_pelagic_pair_impl_checked::<0, 0, INLINE_NODES, false>(
+                &mut p0_chk, &mut p1_chk, 2, &cpg, &cpg, &env_l0, &env_l0, false, true,
+            );
+            assert_eq!(p_mask & 3, 3);
+            #[cfg(target_arch = "x86_64")]
+            if crate::simd4::avx2_available() {
+                let mut q0_chk = base_l.clone();
+                let mut q1_chk = base_l.clone();
+                let mut q2_chk = base_l.clone();
+                let mut q3_chk = base_l.clone();
+                let (_, q_mask) = unsafe {
+                    Mechanics::step_3d_pelagic_quad_impl_avx2_checked::<0, 0, INLINE_NODES, false, 0>(
+                        &mut q0_chk, &mut q1_chk, &mut q2_chk, &mut q3_chk, 2,
+                        &cpg, &cpg, &cpg, &cpg, 0.0, 0.0, 0.0, 0.0,
+                        &env_l0, &env_l0, &env_l0, &env_l0, false, true,
+                    )
+                };
+                assert_eq!(q_mask & 15, 15);
+            }
+
+            let mut mg_l = base_l.clone();
+            let _ = mg_l.step_3d_driven_cpg_bounds(&g_l, &cpg, 1.0, 0.0, &env_l5);
+            let mut ms_l = base_l.clone();
+            let _ = ms_l.step_3d_driven_cpg_bounds(&g_l, &cpg, 1.0, 0.0, &env_l0);
+            let mut p0_l = base_l.clone();
+            let mut p1_l = base_l.clone();
+            let _ = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+                &mut p0_l, &mut p1_l, &g_l, &g_l, &cpg, 1.0, 0.0, &env_l0, &cpg, 1.0, 0.0,
+                &env_l0,
+            );
+            let mut q0_l = base_l.clone();
+            let mut q1_l = base_l.clone();
+            let mut q2_l = base_l.clone();
+            let mut q3_l = base_l;
+            let _ = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated(
+                &mut q0_l, &mut q1_l, &mut q2_l, &mut q3_l, &g_l, &g_l, &g_l, &g_l, &cpg,
+                1.0, 0.0, &env_l0, &cpg, 1.0, 0.0, &env_l0, &cpg, 1.0, 0.0, &env_l0, &cpg,
+                1.0, 0.0, &env_l0,
+            );
+            for (tag, mm) in [("scalar", &ms_l), ("pair", &p0_l), ("quad", &q0_l)] {
+                for k in 0..2 {
+                    for d in 0..3 {
+                        assert_eq!(mm.pos[k][d].to_bits(), mg_l.pos[k][d].to_bits(), "Case L {tag} pos[{k}][{d}]");
+                        assert_eq!(mm.velocity[k][d].to_bits(), mg_l.velocity[k][d].to_bits(), "Case L {tag} vel[{k}][{d}]");
+                    }
+                }
+            }
+
+            // Case M (Astra v17 #11, v18 #9, v19 #9): `sea_level_m = f64::NAN`, huge radii,
+            // and subtle large-radius submerged caps (`2^400, 2^400, 2^345`) compute accurately.
+            assert_eq!(sphere_submerged_fraction(0.0, 0.005, f64::NAN), 0.0);
+            assert_eq!(sphere_submerged_fraction(0.0, 4.0e102, 0.0), 0.5);
+            assert_eq!(sphere_submerged_fraction(0.0, f64::MAX, 0.0), 0.5);
+            assert_eq!(sphere_submerged_fraction(2.0e102, 4.0e102, 0.0), 0.15625);
+            let f_cap_big = sphere_submerged_fraction(
+                2.0_f64.powi(400),
+                2.0_f64.powi(400),
+                2.0_f64.powi(345),
+            );
+            let f_cap_exp = 0.75 * 2.0_f64.powi(-110);
+            assert!(
+                ((f_cap_big / f_cap_exp) - 1.0).abs() < 1e-12,
+                "Case M huge cap mismatch: got {f_cap_big} vs {f_cap_exp}"
+            );
+            let f_full_big = sphere_submerged_fraction(
+                -(2.0_f64.powi(400)),
+                2.0_f64.powi(400),
+                -(2.0_f64.powi(380)),
+            );
+            let f_full_exp = 1.0 - 0.75 * 2.0_f64.powi(-40);
+            assert!(
+                ((f_full_big - f_full_exp).abs()) < 1e-14,
+                "Case M huge nearly-submerged mismatch: got {f_full_big} vs {f_full_exp}"
+            );
+            assert!(!node_fully_submerged(
+                -(2.0_f64.powi(400)),
+                2.0_f64.powi(400),
+                -(2.0_f64.powi(345))
+            ));
+            // Astra v20 #8: Subnormal cap `sphere_submerged_fraction(1, 1, 2^-537) == 2^-1074`
+            // and `node_fully_submerged(2^1000, 2^-1074, 2^1000) == false`.
+            let f_subnorm = sphere_submerged_fraction(1.0, 1.0, libm::ldexp(1.0, -537));
+            assert_eq!(f_subnorm, f64::from_bits(1), "expected 2^-1074 subnormal cap, got {f_subnorm:e}");
+            let z_huge = libm::ldexp(1.0, 1000);
+            let r_tiny = f64::from_bits(1);
+            assert!(!node_fully_submerged(z_huge, r_tiny, z_huge));
+            assert!(node_fully_submerged(z_huge - libm::ldexp(1.0, 947), libm::ldexp(1.0, 947), z_huge));
+            assert!(node_fully_submerged(-r_tiny, z_huge, z_huge));
+            assert!(!node_fully_submerged(r_tiny, z_huge, z_huge));
+            assert_eq!(sphere_submerged_fraction(z_huge, r_tiny, z_huge), 1.0);
+            assert_eq!(sphere_submerged_fraction(z_huge, 1.0e-11, z_huge), 0.5);
+            assert_eq!(sphere_submerged_fraction(-z_huge, z_huge, r_tiny), 1.0);
+            let mut env_m = env_l0;
+            env_m.sea_level_m = f64::NAN;
+            env_m.ground_z_m = -2.0;
+            let mut m_m = Mechanics::from_graph(&g_l, [0.0, 0.0, 0.0]);
+            let _ = m_m.step_3d_driven_cpg_bounds(&g_l, &cpg, 1.0, 0.0, &env_m);
+            assert!(m_m.last_buoyancy_n.is_finite(), "NaN sea_level poisoned last_buoyancy_n");
+            for k in 0..2 {
+                assert!(m_m.pos[k].iter().all(|v| v.is_finite()));
+                assert!(m_m.velocity[k].iter().all(|v| v.is_finite()));
+            }
+        }
     }
 }

@@ -17,7 +17,7 @@ use hydrology::{
     advect_moisture_day_prepared, mesh_geom, prepare_moisture_day, saturation_pa,
     MoistureWorkspace, SeaSolution,
 };
-use jobs::{Input, Job, Output, Surface, ICE_DELAY, PLATE_DELAY, ROUTE_DELAY};
+use jobs::{Input, Job, Output, Surface, ICE_DELAY, ROUTE_DELAY};
 use mesh::{mesh, BANDS, CELLS};
 use protocol::{
     chemistry::{Ledger, Pool, Species, POOLS, SPECIES},
@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 pub const STRIDE: u64 = DAY * 8;
+pub const PLATE_DELAY: u64 = jobs::PLATE_DELAY;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Site {
@@ -1450,7 +1451,24 @@ impl Geo {
         Ok(())
     }
 
-    pub fn tick(&mut self, t: u64, l: &mut Ledger) -> Result<(), &'static str> {
+    pub fn l2_phase(&self) -> u64 {
+        self.l2_phase
+    }
+
+    pub fn pending_jobs_len(&self) -> usize {
+        self.jobs.len()
+    }
+
+    pub fn refresh_l2_now(&mut self, phase: u64) {
+        self.refresh_l2(phase);
+    }
+
+    pub fn tick_split_l2(
+        &mut self,
+        t: u64,
+        l: &mut Ledger,
+        on_l2: impl FnOnce(&mut Self),
+    ) -> Result<(), &'static str> {
         if t == 0 {
             return Ok(());
         }
@@ -1459,12 +1477,16 @@ impl Geo {
             self.process_events_tick(t, l)?;
         }
         if self.weather_enabled && t % 64 == 0 {
-            self.refresh_l2(t);
+            on_l2(self);
         }
         if t % DAY == 0 || self.jobs.iter().any(|j| j.commit == t) {
             self.step(t, l, true)?;
         }
         Ok(())
+    }
+
+    pub fn tick(&mut self, t: u64, l: &mut Ledger) -> Result<(), &'static str> {
+        self.tick_split_l2(t, l, |g| g.refresh_l2(t))
     }
 
     /// Advance (start, end], jumping only over ticks with no L3-L6 transition.

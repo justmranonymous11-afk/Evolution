@@ -95,12 +95,15 @@ impl F64x2 {
         unsafe { Self(_mm_xor_pd(_mm_set1_pd(-0.0), self.0)) }
     }
 
+    /// x86 `_mm_max_pd` ordered-select (`if a > b { a } else { b }`): returns `b` whenever
+    /// either lane is `NaN` or on `±0.0` ties (matching `select_max` and `F64x4::vmax`,
+    /// intentionally distinct from `f64::max` on `(finite, NaN)`). Put constant `>= 0.0` in `b`.
     #[inline(always)]
     pub(crate) fn vmax(self, b: Self) -> Self {
-        // Put constant `0.0` as `b` so `_mm_max_pd(-0.0, 0.0)` yields `+0.0`.
         unsafe { Self(_mm_max_pd(self.0, b.0)) }
     }
 
+    /// x86 `_mm_min_pd` ordered-select (`if a < b { a } else { b }`): returns `b` on `NaN` or `±0.0` ties.
     #[inline(always)]
     pub(crate) fn vmin(self, b: Self) -> Self {
         unsafe { Self(_mm_min_pd(self.0, b.0)) }
@@ -132,6 +135,11 @@ impl F64x2 {
     #[inline(always)]
     pub(crate) fn vlt(self, b: Self) -> Self {
         unsafe { Self(_mm_cmplt_pd(self.0, b.0)) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn veq(self, b: Self) -> Self {
+        unsafe { Self(_mm_cmpeq_pd(self.0, b.0)) }
     }
 
     #[inline(always)]
@@ -243,6 +251,7 @@ impl F64x2 {
         Self([-self.0[0], -self.0[1]])
     }
 
+    /// Ordered-select maximum (`if a > b { a } else { b }`), bit-identical to x86 `_mm_max_pd` / `_mm256_max_pd`.
     #[inline(always)]
     pub(crate) fn vmax(self, b: Self) -> Self {
         Self([
@@ -251,6 +260,7 @@ impl F64x2 {
         ])
     }
 
+    /// Ordered-select minimum (`if a < b { a } else { b }`), bit-identical to x86 `_mm_min_pd` / `_mm256_min_pd`.
     #[inline(always)]
     pub(crate) fn vmin(self, b: Self) -> Self {
         Self([
@@ -293,6 +303,11 @@ impl F64x2 {
     #[inline(always)]
     pub(crate) fn vlt(self, b: Self) -> Self {
         Self::mask_pair(self.0[0] < b.0[0], self.0[1] < b.0[1])
+    }
+
+    #[inline(always)]
+    pub(crate) fn veq(self, b: Self) -> Self {
+        Self::mask_pair(self.0[0] == b.0[0], self.0[1] == b.0[1])
     }
 
     #[inline(always)]
