@@ -9,6 +9,20 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(target_arch = "x86_64")]
 mod quad_avx2;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use quad_avx2::QuadAvx2Scratch;
+#[cfg(not(target_arch = "x86_64"))]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct QuadAvx2Scratch;
+
+#[cfg(not(target_arch = "x86_64"))]
+impl QuadAvx2Scratch {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn new_boxed() -> Box<Self> {
+        Box::new(Self)
+    }
+}
 
 pub const DT: f64 = 1.0 / 32.0;
 /// XPBD substeps per biological tick (`h = DT / 4`, Spec 1.2: 4 substeps × 1 symmetric fwd+rev SGS sweep).
@@ -31,6 +45,7 @@ const INLINE_STRUTS: usize = 8;
 const INLINE_WEBS: usize = 16;
 const MAX_PAIR_HINGES: usize = 16;
 const MAX_NON_ANC: usize = INLINE_NODES - 3;
+const GENERAL_U3D_BATCH_CHUNK: usize = INLINE_NODES;
 
 #[inline(always)]
 fn dyadic_f64_to_mant_exp(x: f64) -> (bool, u64, i32) {
@@ -532,9 +547,22 @@ struct ColdNode {
     level_sign: f64,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub(super) struct LeggedNodeConsts {
+    pub(super) inv_m: f64,
+    pub(super) m_eff: f64,
+    pub(super) im_ih: f64,
+    pub(super) mh: f64,
+    pub(super) sref_edge: f64,
+    pub(super) edge_inv_den: f64,
+}
+
 #[derive(Clone, Debug)]
 struct LegChainMeta {
     path: Vec<u8>,
+    path_inline: [u8; INLINE_NODES],
+    path_len: u8,
     k_pos: usize,
     phi: f64,
     f_phi0: f64,
@@ -551,11 +579,35 @@ struct LegChainMeta {
     c2_offs: Vec<[f64; 3]>,
 }
 
+impl LegChainMeta {
+    #[inline(always)]
+    fn path_slice(&self) -> &[u8] {
+        if self.path_len > 0 {
+            &self.path_inline[..usize::from(self.path_len)]
+        } else {
+            &self.path
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct LeggedCache {
     active_gait: bool,
+    inline_valid: bool,
+    any_multi_seg_chain: bool,
+    all_chains_plen2: bool,
+    n_cached: u8,
+    m_non_anc: u8,
     quad_key: u32,
     quad_sig: u64,
+    ik_sig: [u64; 2],
+    node_consts_inline: [LeggedNodeConsts; INLINE_NODES],
+    cached_mass_bits_inline: [u64; INLINE_NODES],
+    rest_pos_inline: [[f64; 3]; INLINE_NODES],
+    sref_node_inline: [[f64; 3]; MAX_NON_ANC],
+    rest_node_tgt_inline: [[f64; 3]; MAX_NON_ANC],
+    non_anc_inline: [u8; MAX_NON_ANC],
+    non_anc_moved_inline: [bool; MAX_NON_ANC],
     duty: f64,
     body_len: f64,
     h_sole: f64,
@@ -567,6 +619,10 @@ struct LeggedCache {
     b_anc: u8,
     c_anc: u8,
     l_anc: f64,
+    inv_duty: f64,
+    inv_one_minus_duty: f64,
+    inv_l_anc: f64,
+    inv_total_mass_inline: f64,
     c_anc_moved: bool,
     any_anc_moved: bool,
     heading_rest_c: Option<[f64; 3]>,
@@ -593,6 +649,7 @@ struct LeggedCache {
 
 /// Compact per-quad legged IK targets and scalars for zero-copy 4-wide AVX2 batching.
 #[cfg(target_arch = "x86_64")]
+#[derive(Clone, Debug, Default)]
 pub(super) struct LeggedIkQuad {
     pub(super) q_anc_len: [[f64; 3]; 4],
     pub(super) q_node_tgt: [[[f64; 3]; MAX_NON_ANC]; 4],
@@ -603,34 +660,22 @@ pub(super) struct LeggedIkQuad {
     pub(super) grav_h: [f64; 4],
 }
 
-/// Split hot/cold L1-compact structural cache built once whenever `(n, swim_pitched, graph)` changes.
-/// Keeps hot header (`key` at `+0x00`), inline `HotNode`, and `HotHinge` slices first in memory
-/// with zero `Graph::nodes` chasing and zero per-organism heap strut scratch.
+/// Shared immutable developmental topology & static geometry deduplicated via `Arc`.
 #[derive(Clone, Debug)]
-#[repr(C)]
-struct MechanicsCache {
-    key: CacheKey,
-    fluid_key: (u64, u64),
+struct MechGeomShared {
     n: usize,
     n_hinges: usize,
     n_struts: usize,
     n_webs: usize,
-    inv_total_mass: f64,
     curv_scale: f64,
     turn_sign: f64,
     rest_fwd: f64,
     rest_fwd_cs: [f64; 2],
     rest_inertia_sq_tol: f64,
     max_r0: f64,
-    last_cy: f64,
-    last_sy: f64,
-    last_yaw: Option<f64>,
-    last_rot: Mat3,
     topo_sig: u64,
     topo_sig_128: [u64; 2],
     pair_key_base: u32,
-    legged_quad_key: u32,
-    legged_quad_sig: u64,
     any_hydro: bool,
     has_3d_rest: bool,
     has_hub_edges: bool,
@@ -638,8 +683,6 @@ struct MechanicsCache {
     has_jacobi_struts: bool,
     has_lateral_feet: bool,
     has_planar_extent: bool,
-    yaw_valid: bool,
-    legged_state: u8,
     n_gs_e: u8,
     n_jac_e: u8,
     n_gs_h: u8,
@@ -647,8 +690,6 @@ struct MechanicsCache {
     n_gs_s: u8,
     n_jac_s: u8,
     r0_inline: [f64; INLINE_NODES],
-    hot_nodes_inline: [HotNode; INLINE_NODES],
-    hot_hinges_inline: [HotHinge; INLINE_HINGES],
     struts_inline: [CrossStrut; INLINE_STRUTS],
     webs_inline: [[u8; 3]; INLINE_WEBS],
     parent_inline: [u8; INLINE_NODES],
@@ -662,42 +703,28 @@ struct MechanicsCache {
     gs_s_rev_inline: [u8; INLINE_STRUTS],
     jac_s_inline: [u8; INLINE_STRUTS],
     strut_uv_inline: [[u8; 2]; INLINE_STRUTS],
-    cold_nodes_inline: [ColdNode; INLINE_NODES],
     hinge_meta_inline: [HingeMeta; INLINE_HINGES],
-    legged: Option<Box<LeggedCache>>,
-    hot_nodes_overflow: Vec<HotNode>,
-    cold_nodes_overflow: Vec<ColdNode>,
-    hot_hinges_overflow: Vec<HotHinge>,
     hinge_meta_overflow: Vec<HingeMeta>,
     struts_overflow: Vec<CrossStrut>,
     webs_overflow: Vec<[u8; 3]>,
 }
 
-impl Default for MechanicsCache {
+impl Default for MechGeomShared {
     fn default() -> Self {
         Self {
-            key: CacheKey::default(),
-            fluid_key: (u64::MAX, u64::MAX),
             n: 0,
             n_hinges: 0,
             n_struts: 0,
             n_webs: 0,
-            inv_total_mass: 0.0,
             curv_scale: 1.0,
             turn_sign: 1.0,
             rest_fwd: 0.0,
             rest_fwd_cs: [1.0, 0.0],
             rest_inertia_sq_tol: 0.0,
             max_r0: 0.0,
-            last_cy: 1.0,
-            last_sy: 0.0,
-            last_yaw: None,
-            last_rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             topo_sig: 0,
             topo_sig_128: [0; 2],
             pair_key_base: u32::MAX,
-            legged_quad_key: u32::MAX,
-            legged_quad_sig: 0,
             any_hydro: false,
             has_3d_rest: false,
             has_hub_edges: false,
@@ -705,8 +732,6 @@ impl Default for MechanicsCache {
             has_jacobi_struts: false,
             has_lateral_feet: false,
             has_planar_extent: false,
-            yaw_valid: false,
-            legged_state: 0,
             n_gs_e: 0,
             n_jac_e: 0,
             n_gs_h: 0,
@@ -714,8 +739,6 @@ impl Default for MechanicsCache {
             n_gs_s: 0,
             n_jac_s: 0,
             r0_inline: [0.0; INLINE_NODES],
-            hot_nodes_inline: [HotNode::default(); INLINE_NODES],
-            hot_hinges_inline: [HotHinge::default(); INLINE_HINGES],
             struts_inline: [CrossStrut::default(); INLINE_STRUTS],
             webs_inline: [[0; 3]; INLINE_WEBS],
             parent_inline: [255; INLINE_NODES],
@@ -729,12 +752,7 @@ impl Default for MechanicsCache {
             gs_s_rev_inline: [0; INLINE_STRUTS],
             jac_s_inline: [0; INLINE_STRUTS],
             strut_uv_inline: [[0; 2]; INLINE_STRUTS],
-            cold_nodes_inline: [ColdNode::default(); INLINE_NODES],
             hinge_meta_inline: [HingeMeta::default(); INLINE_HINGES],
-            legged: None,
-            hot_nodes_overflow: Vec::new(),
-            cold_nodes_overflow: Vec::new(),
-            hot_hinges_overflow: Vec::new(),
             hinge_meta_overflow: Vec::new(),
             struts_overflow: Vec::new(),
             webs_overflow: Vec::new(),
@@ -742,62 +760,708 @@ impl Default for MechanicsCache {
     }
 }
 
+/// Shared fluid-conditioned node arrays deduplicated via `Arc` for non-hydrostatic morphologies.
+#[derive(Clone, Debug)]
+struct MechFluidNodes {
+    fluid_key: (u64, u64),
+    n: usize,
+    hot_nodes_inline: [HotNode; INLINE_NODES],
+    cold_nodes_inline: [ColdNode; INLINE_NODES],
+    hot_nodes_overflow: Vec<HotNode>,
+    cold_nodes_overflow: Vec<ColdNode>,
+}
+
+impl Default for MechFluidNodes {
+    fn default() -> Self {
+        Self {
+            fluid_key: (u64::MAX, u64::MAX),
+            n: 0,
+            hot_nodes_inline: [HotNode::default(); INLINE_NODES],
+            cold_nodes_inline: [ColdNode::default(); INLINE_NODES],
+            hot_nodes_overflow: Vec::new(),
+            cold_nodes_overflow: Vec::new(),
+        }
+    }
+}
+
+#[inline(always)]
+fn mix_u64_step(h: &mut u64, x: u64) {
+    let mut v = x ^ *h;
+    v = v.wrapping_add(0x9e3779b97f4a7c15);
+    v = (v ^ (v >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    v = (v ^ (v >> 27)).wrapping_mul(0x94d049bb133111eb);
+    *h = v ^ (v >> 31);
+}
+
+#[inline(always)]
+fn mix_f64_bits(h: &mut u64, x: f64) {
+    mix_u64_step(h, x.to_bits());
+}
+
+#[inline(always)]
+fn hot_node_eq_bits(a: &HotNode, b: &HotNode) -> bool {
+    a.mi.to_bits() == b.mi.to_bits()
+        && a.edge_jacobi_w.to_bits() == b.edge_jacobi_w.to_bits()
+        && a.inv_a.to_bits() == b.inv_a.to_bits()
+        && a.d_inv.to_bits() == b.d_inv.to_bits()
+        && a.c_par_dm.to_bits() == b.c_par_dm.to_bits()
+        && a.c_perp_dm.to_bits() == b.c_perp_dm.to_bits()
+        && a.c_q_par_dm.to_bits() == b.c_q_par_dm.to_bits()
+        && a.c_q_perp_dm.to_bits() == b.c_q_perp_dm.to_bits()
+        && a.parent == b.parent
+        && a.cpg_slot == b.cpg_slot
+        && a.is_hydro == b.is_hydro
+}
+
+#[inline(always)]
+fn cold_node_eq_bits(a: &ColdNode, b: &ColdNode) -> bool {
+    a.m_rest_xyz[0].to_bits() == b.m_rest_xyz[0].to_bits()
+        && a.m_rest_xyz[1].to_bits() == b.m_rest_xyz[1].to_bits()
+        && a.m_rest_xyz[2].to_bits() == b.m_rest_xyz[2].to_bits()
+        && a.rest_axis[0].to_bits() == b.rest_axis[0].to_bits()
+        && a.rest_axis[1].to_bits() == b.rest_axis[1].to_bits()
+        && a.rest_axis[2].to_bits() == b.rest_axis[2].to_bits()
+        && a.vol_m3.to_bits() == b.vol_m3.to_bits()
+        && a.rest_len.to_bits() == b.rest_len.to_bits()
+        && a.r0.to_bits() == b.r0.to_bits()
+        && a.seg_len.to_bits() == b.seg_len.to_bits()
+        && a.log_2l_r0.to_bits() == b.log_2l_r0.to_bits()
+        && a.c_par_per_mu.to_bits() == b.c_par_per_mu.to_bits()
+        && a.cyl_added_per_rho.to_bits() == b.cyl_added_per_rho.to_bits()
+        && a.cyl_added.to_bits() == b.cyl_added.to_bits()
+        && a.area.to_bits() == b.area.to_bits()
+        && a.c_par.to_bits() == b.c_par.to_bits()
+        && a.c_perp.to_bits() == b.c_perp.to_bits()
+        && a.inv_dm.to_bits() == b.inv_dm.to_bits()
+        && a.level_sign.to_bits() == b.level_sign.to_bits()
+}
+
+#[inline(always)]
+fn hinge_meta_eq_bits(a: &HingeMeta, b: &HingeMeta) -> bool {
+    a.n_ref[0].to_bits() == b.n_ref[0].to_bits()
+        && a.n_ref[1].to_bits() == b.n_ref[1].to_bits()
+        && a.n_ref[2].to_bits() == b.n_ref[2].to_bits()
+        && a.phi_rest.to_bits() == b.phi_rest.to_bits()
+        && a.mid_xy[0].to_bits() == b.mid_xy[0].to_bits()
+        && a.mid_xy[1].to_bits() == b.mid_xy[1].to_bits()
+        && a.lat_arm.to_bits() == b.lat_arm.to_bits()
+        && a.bend_gain.to_bits() == b.bend_gain.to_bits()
+        && a.p0.to_bits() == b.p0.to_bits()
+        && a.lo.to_bits() == b.lo.to_bits()
+        && a.hi.to_bits() == b.hi.to_bits()
+        && a.yaw_align.to_bits() == b.yaw_align.to_bits()
+}
+
+#[inline(always)]
+fn cross_strut_eq_bits(a: &CrossStrut, b: &CrossStrut) -> bool {
+    a.u == b.u
+        && a.v == b.v
+        && a.rest_l.to_bits() == b.rest_l.to_bits()
+        && a.jacobi_w.to_bits() == b.jacobi_w.to_bits()
+        && a.coupled_hinge == b.coupled_hinge
+}
+
+#[inline(always)]
+fn legged_node_consts_eq_bits(a: &LeggedNodeConsts, b: &LeggedNodeConsts) -> bool {
+    a.inv_m.to_bits() == b.inv_m.to_bits()
+        && a.m_eff.to_bits() == b.m_eff.to_bits()
+        && a.im_ih.to_bits() == b.im_ih.to_bits()
+        && a.mh.to_bits() == b.mh.to_bits()
+        && a.sref_edge.to_bits() == b.sref_edge.to_bits()
+        && a.edge_inv_den.to_bits() == b.edge_inv_den.to_bits()
+}
+
+fn leg_chain_meta_eq_bits(a: &LegChainMeta, b: &LegChainMeta) -> bool {
+    a.path_slice() == b.path_slice()
+        && a.k_pos == b.k_pos
+        && a.phi.to_bits() == b.phi.to_bits()
+        && a.f_phi0.to_bits() == b.f_phi0.to_bits()
+        && a.u0.to_bits() == b.u0.to_bits()
+        && a.v0.to_bits() == b.v0.to_bits()
+        && a.foot_r.to_bits() == b.foot_r.to_bits()
+        && a.l1.to_bits() == b.l1.to_bits()
+        && a.l2.to_bits() == b.l2.to_bits()
+        && a.e0[0].to_bits() == b.e0[0].to_bits()
+        && a.e0[1].to_bits() == b.e0[1].to_bits()
+        && a.e0[2].to_bits() == b.e0[2].to_bits()
+        && a.b0[0].to_bits() == b.b0[0].to_bits()
+        && a.b0[1].to_bits() == b.b0[1].to_bits()
+        && a.b0[2].to_bits() == b.b0[2].to_bits()
+        && a.c1_dir0[0].to_bits() == b.c1_dir0[0].to_bits()
+        && a.c1_dir0[1].to_bits() == b.c1_dir0[1].to_bits()
+        && a.c1_dir0[2].to_bits() == b.c1_dir0[2].to_bits()
+        && a.c2_dir0[0].to_bits() == b.c2_dir0[0].to_bits()
+        && a.c2_dir0[1].to_bits() == b.c2_dir0[1].to_bits()
+        && a.c2_dir0[2].to_bits() == b.c2_dir0[2].to_bits()
+        && a.c1_offs.len() == b.c1_offs.len()
+        && a.c1_offs.iter().zip(&b.c1_offs).all(|(x, y)| {
+            x[0].to_bits() == y[0].to_bits()
+                && x[1].to_bits() == y[1].to_bits()
+                && x[2].to_bits() == y[2].to_bits()
+        })
+        && a.c2_offs.len() == b.c2_offs.len()
+        && a.c2_offs.iter().zip(&b.c2_offs).all(|(x, y)| {
+            x[0].to_bits() == y[0].to_bits()
+                && x[1].to_bits() == y[1].to_bits()
+                && x[2].to_bits() == y[2].to_bits()
+        })
+}
+
+fn mech_geom_hash(g: &MechGeomShared) -> u64 {
+    let mut h = 0x9e3779b97f4a7c15u64;
+    mix_u64_step(&mut h, g.n as u64);
+    mix_u64_step(&mut h, g.n_hinges as u64);
+    mix_u64_step(&mut h, g.n_struts as u64);
+    mix_u64_step(&mut h, g.n_webs as u64);
+    mix_f64_bits(&mut h, g.curv_scale);
+    mix_f64_bits(&mut h, g.turn_sign);
+    mix_f64_bits(&mut h, g.rest_fwd);
+    mix_f64_bits(&mut h, g.rest_fwd_cs[0]);
+    mix_f64_bits(&mut h, g.rest_fwd_cs[1]);
+    mix_f64_bits(&mut h, g.rest_inertia_sq_tol);
+    mix_f64_bits(&mut h, g.max_r0);
+    mix_u64_step(&mut h, g.topo_sig);
+    mix_u64_step(&mut h, g.topo_sig_128[0]);
+    mix_u64_step(&mut h, g.topo_sig_128[1]);
+    mix_u64_step(&mut h, u64::from(g.pair_key_base));
+    let flags = u64::from(g.any_hydro)
+        | (u64::from(g.has_3d_rest) << 1)
+        | (u64::from(g.has_hub_edges) << 2)
+        | (u64::from(g.has_jacobi_hinges) << 3)
+        | (u64::from(g.has_jacobi_struts) << 4)
+        | (u64::from(g.has_lateral_feet) << 5)
+        | (u64::from(g.has_planar_extent) << 6);
+    mix_u64_step(&mut h, flags);
+    mix_u64_step(
+        &mut h,
+        u64::from(g.n_gs_e)
+            | (u64::from(g.n_jac_e) << 8)
+            | (u64::from(g.n_gs_h) << 16)
+            | (u64::from(g.n_jac_h) << 24)
+            | (u64::from(g.n_gs_s) << 32)
+            | (u64::from(g.n_jac_s) << 40),
+    );
+    for &v in &g.r0_inline {
+        mix_f64_bits(&mut h, v);
+    }
+    for &v in &g.parent_inline {
+        mix_u64_step(&mut h, u64::from(v));
+    }
+    for i in 0..g.n_hinges.min(INLINE_HINGES) {
+        let hm = &g.hinge_meta_inline[i];
+        mix_f64_bits(&mut h, hm.phi_rest);
+        mix_f64_bits(&mut h, hm.lat_arm);
+        mix_f64_bits(&mut h, hm.bend_gain);
+        mix_f64_bits(&mut h, hm.n_ref[0]);
+        mix_f64_bits(&mut h, hm.n_ref[1]);
+        mix_f64_bits(&mut h, hm.n_ref[2]);
+    }
+    for hm in &g.hinge_meta_overflow {
+        mix_f64_bits(&mut h, hm.phi_rest);
+        mix_f64_bits(&mut h, hm.lat_arm);
+    }
+    h
+}
+
+fn mech_geom_eq_bits(a: &MechGeomShared, b: &MechGeomShared) -> bool {
+    a.n == b.n
+        && a.n_hinges == b.n_hinges
+        && a.n_struts == b.n_struts
+        && a.n_webs == b.n_webs
+        && a.curv_scale.to_bits() == b.curv_scale.to_bits()
+        && a.turn_sign.to_bits() == b.turn_sign.to_bits()
+        && a.rest_fwd.to_bits() == b.rest_fwd.to_bits()
+        && a.rest_fwd_cs[0].to_bits() == b.rest_fwd_cs[0].to_bits()
+        && a.rest_fwd_cs[1].to_bits() == b.rest_fwd_cs[1].to_bits()
+        && a.rest_inertia_sq_tol.to_bits() == b.rest_inertia_sq_tol.to_bits()
+        && a.max_r0.to_bits() == b.max_r0.to_bits()
+        && a.topo_sig == b.topo_sig
+        && a.topo_sig_128 == b.topo_sig_128
+        && a.pair_key_base == b.pair_key_base
+        && a.any_hydro == b.any_hydro
+        && a.has_3d_rest == b.has_3d_rest
+        && a.has_hub_edges == b.has_hub_edges
+        && a.has_jacobi_hinges == b.has_jacobi_hinges
+        && a.has_jacobi_struts == b.has_jacobi_struts
+        && a.has_lateral_feet == b.has_lateral_feet
+        && a.has_planar_extent == b.has_planar_extent
+        && a.n_gs_e == b.n_gs_e
+        && a.n_jac_e == b.n_jac_e
+        && a.n_gs_h == b.n_gs_h
+        && a.n_jac_h == b.n_jac_h
+        && a.n_gs_s == b.n_gs_s
+        && a.n_jac_s == b.n_jac_s
+        && a.r0_inline.iter().zip(&b.r0_inline).all(|(x, y)| x.to_bits() == y.to_bits())
+        && a.struts_inline.iter().zip(&b.struts_inline).all(|(x, y)| cross_strut_eq_bits(x, y))
+        && a.webs_inline == b.webs_inline
+        && a.parent_inline == b.parent_inline
+        && a.gs_e_inline == b.gs_e_inline
+        && a.gs_e_rev_inline == b.gs_e_rev_inline
+        && a.jac_e_inline == b.jac_e_inline
+        && a.gs_h_inline == b.gs_h_inline
+        && a.gs_h_rev_inline == b.gs_h_rev_inline
+        && a.jac_h_inline == b.jac_h_inline
+        && a.gs_s_inline == b.gs_s_inline
+        && a.gs_s_rev_inline == b.gs_s_rev_inline
+        && a.jac_s_inline == b.jac_s_inline
+        && a.strut_uv_inline == b.strut_uv_inline
+        && a.hinge_meta_inline.iter().zip(&b.hinge_meta_inline).all(|(x, y)| hinge_meta_eq_bits(x, y))
+        && a.hinge_meta_overflow.len() == b.hinge_meta_overflow.len()
+        && a.hinge_meta_overflow.iter().zip(&b.hinge_meta_overflow).all(|(x, y)| hinge_meta_eq_bits(x, y))
+        && a.struts_overflow.len() == b.struts_overflow.len()
+        && a.struts_overflow.iter().zip(&b.struts_overflow).all(|(x, y)| cross_strut_eq_bits(x, y))
+        && a.webs_overflow == b.webs_overflow
+}
+
+fn mech_fluid_hash(f: &MechFluidNodes) -> u64 {
+    let mut h = 0x517cc1b727220a95u64;
+    mix_u64_step(&mut h, f.fluid_key.0);
+    mix_u64_step(&mut h, f.fluid_key.1);
+    mix_u64_step(&mut h, f.n as u64);
+    let n_in = f.n.min(INLINE_NODES);
+    for i in 0..n_in {
+        let hn = &f.hot_nodes_inline[i];
+        let cn = &f.cold_nodes_inline[i];
+        mix_f64_bits(&mut h, hn.mi);
+        mix_f64_bits(&mut h, hn.inv_a);
+        mix_f64_bits(&mut h, hn.c_par_dm);
+        mix_f64_bits(&mut h, cn.rest_len);
+        mix_f64_bits(&mut h, cn.m_rest_xyz[0]);
+        mix_u64_step(&mut h, u64::from(hn.parent) | (u64::from(hn.cpg_slot) << 8) | (u64::from(hn.is_hydro) << 16));
+    }
+    for hn in &f.hot_nodes_overflow {
+        mix_f64_bits(&mut h, hn.mi);
+        mix_f64_bits(&mut h, hn.inv_a);
+    }
+    h
+}
+
+fn mech_fluid_eq_bits(a: &MechFluidNodes, b: &MechFluidNodes) -> bool {
+    a.fluid_key == b.fluid_key
+        && a.n == b.n
+        && a.hot_nodes_inline.iter().zip(&b.hot_nodes_inline).all(|(x, y)| hot_node_eq_bits(x, y))
+        && a.cold_nodes_inline.iter().zip(&b.cold_nodes_inline).all(|(x, y)| cold_node_eq_bits(x, y))
+        && a.hot_nodes_overflow.len() == b.hot_nodes_overflow.len()
+        && a.hot_nodes_overflow.iter().zip(&b.hot_nodes_overflow).all(|(x, y)| hot_node_eq_bits(x, y))
+        && a.cold_nodes_overflow.len() == b.cold_nodes_overflow.len()
+        && a.cold_nodes_overflow.iter().zip(&b.cold_nodes_overflow).all(|(x, y)| cold_node_eq_bits(x, y))
+}
+
+fn legged_cache_hash(lc: &LeggedCache) -> u64 {
+    let mut h = 0x243f6a8885a308d3u64;
+    let flags = u64::from(lc.active_gait)
+        | (u64::from(lc.inline_valid) << 1)
+        | (u64::from(lc.n_cached) << 8)
+        | (u64::from(lc.m_non_anc) << 16)
+        | (u64::from(lc.a_anc) << 24)
+        | (u64::from(lc.b_anc) << 32)
+        | (u64::from(lc.c_anc) << 40)
+        | (u64::from(lc.c_anc_moved) << 48)
+        | (u64::from(lc.any_anc_moved) << 49)
+        | (u64::from(lc.all_chains_plen2) << 50);
+    mix_u64_step(&mut h, flags);
+    mix_u64_step(&mut h, u64::from(lc.quad_key));
+    mix_u64_step(&mut h, lc.quad_sig);
+    mix_u64_step(&mut h, lc.ik_sig[0]);
+    mix_u64_step(&mut h, lc.ik_sig[1]);
+    for &b in &lc.cached_mass_bits_inline[..usize::from(lc.n_cached).min(INLINE_NODES)] {
+        mix_u64_step(&mut h, b);
+    }
+    mix_f64_bits(&mut h, lc.duty);
+    mix_f64_bits(&mut h, lc.body_len);
+    mix_f64_bits(&mut h, lc.h_sole);
+    mix_f64_bits(&mut h, lc.d_leg);
+    mix_f64_bits(&mut h, lc.l_anc);
+    mix_f64_bits(&mut h, lc.inv_duty);
+    mix_f64_bits(&mut h, lc.inv_one_minus_duty);
+    mix_f64_bits(&mut h, lc.inv_l_anc);
+    mix_f64_bits(&mut h, lc.inv_total_mass_inline);
+    for v in lc.e_fwd.iter().chain(&lc.e_lat).chain(&lc.e_up) {
+        mix_f64_bits(&mut h, *v);
+    }
+    for ch in &lc.chains {
+        mix_f64_bits(&mut h, ch.phi);
+        mix_f64_bits(&mut h, ch.foot_r);
+        mix_f64_bits(&mut h, ch.l1);
+        mix_f64_bits(&mut h, ch.l2);
+    }
+    h
+}
+
+fn legged_cache_eq_bits(a: &LeggedCache, b: &LeggedCache) -> bool {
+    if a.active_gait != b.active_gait
+        || a.inline_valid != b.inline_valid
+        || a.any_multi_seg_chain != b.any_multi_seg_chain
+        || a.all_chains_plen2 != b.all_chains_plen2
+        || a.n_cached != b.n_cached
+        || a.m_non_anc != b.m_non_anc
+        || a.quad_key != b.quad_key
+        || a.quad_sig != b.quad_sig
+        || a.ik_sig != b.ik_sig
+        || a.a_anc != b.a_anc
+        || a.b_anc != b.b_anc
+        || a.c_anc != b.c_anc
+        || a.l_anc.to_bits() != b.l_anc.to_bits()
+        || a.inv_duty.to_bits() != b.inv_duty.to_bits()
+        || a.inv_one_minus_duty.to_bits() != b.inv_one_minus_duty.to_bits()
+        || a.inv_l_anc.to_bits() != b.inv_l_anc.to_bits()
+        || a.inv_total_mass_inline.to_bits() != b.inv_total_mass_inline.to_bits()
+        || a.c_anc_moved != b.c_anc_moved
+        || a.any_anc_moved != b.any_anc_moved
+        || a.duty.to_bits() != b.duty.to_bits()
+        || a.body_len.to_bits() != b.body_len.to_bits()
+        || a.h_sole.to_bits() != b.h_sole.to_bits()
+        || a.d_leg.to_bits() != b.d_leg.to_bits()
+    {
+        return false;
+    }
+    for k in 0..3 {
+        if a.e_fwd[k].to_bits() != b.e_fwd[k].to_bits()
+            || a.e_lat[k].to_bits() != b.e_lat[k].to_bits()
+            || a.e_up[k].to_bits() != b.e_up[k].to_bits()
+            || a.rest_anc_len[k].to_bits() != b.rest_anc_len[k].to_bits()
+            || a.rest_qu[k].to_bits() != b.rest_qu[k].to_bits()
+            || a.rest_qv[k].to_bits() != b.rest_qv[k].to_bits()
+            || a.rest_quxv[k].to_bits() != b.rest_quxv[k].to_bits()
+            || a.sref_anc[k].to_bits() != b.sref_anc[k].to_bits()
+            || a.anc_inv_den[k].to_bits() != b.anc_inv_den[k].to_bits()
+        {
+            return false;
+        }
+    }
+    match (a.heading_rest_c, b.heading_rest_c) {
+        (None, None) => {}
+        (Some(x), Some(y)) => {
+            if x[0].to_bits() != y[0].to_bits()
+                || x[1].to_bits() != y[1].to_bits()
+                || x[2].to_bits() != y[2].to_bits()
+            {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    if a.cached_mass_bits_inline != b.cached_mass_bits_inline
+        || a.non_anc_inline != b.non_anc_inline
+        || a.non_anc_moved_inline != b.non_anc_moved_inline
+        || !a.node_consts_inline.iter().zip(&b.node_consts_inline).all(|(x, y)| legged_node_consts_eq_bits(x, y))
+        || !a.rest_pos_inline.iter().zip(&b.rest_pos_inline).all(|(x, y)| {
+            x[0].to_bits() == y[0].to_bits() && x[1].to_bits() == y[1].to_bits() && x[2].to_bits() == y[2].to_bits()
+        })
+        || !a.sref_node_inline.iter().zip(&b.sref_node_inline).all(|(x, y)| {
+            x[0].to_bits() == y[0].to_bits() && x[1].to_bits() == y[1].to_bits() && x[2].to_bits() == y[2].to_bits()
+        })
+        || !a.rest_node_tgt_inline.iter().zip(&b.rest_node_tgt_inline).all(|(x, y)| {
+            x[0].to_bits() == y[0].to_bits() && x[1].to_bits() == y[1].to_bits() && x[2].to_bits() == y[2].to_bits()
+        })
+        || a.chains.len() != b.chains.len()
+        || !a.chains.iter().zip(&b.chains).all(|(x, y)| leg_chain_meta_eq_bits(x, y))
+    {
+        return false;
+    }
+    let slice_f64_eq = |xs: &[f64], ys: &[f64]| {
+        xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| x.to_bits() == y.to_bits())
+    };
+    let slice_f64_3_eq = |xs: &[[f64; 3]], ys: &[[f64; 3]]| {
+        xs.len() == ys.len()
+            && xs.iter().zip(ys).all(|(x, y)| {
+                x[0].to_bits() == y[0].to_bits()
+                    && x[1].to_bits() == y[1].to_bits()
+                    && x[2].to_bits() == y[2].to_bits()
+            })
+    };
+    slice_f64_3_eq(&a.rest_node_tgt, &b.rest_node_tgt)
+        && slice_f64_3_eq(&a.rest_pos, &b.rest_pos)
+        && a.non_anc == b.non_anc
+        && a.non_anc_moved == b.non_anc_moved
+        && a.cached_mass_bits == b.cached_mass_bits
+        && slice_f64_eq(&a.inv_m, &b.inv_m)
+        && slice_f64_eq(&a.m_eff, &b.m_eff)
+        && slice_f64_eq(&a.im_ih, &b.im_ih)
+        && slice_f64_eq(&a.mh, &b.mh)
+        && slice_f64_eq(&a.sref_edge, &b.sref_edge)
+        && slice_f64_eq(&a.edge_inv_den, &b.edge_inv_den)
+        && slice_f64_3_eq(&a.sref_node, &b.sref_node)
+}
+
+const CACHE_INTERN_POOL_CAP: usize = 256;
+
+#[cold]
+fn intern_mech_geom(g: MechGeomShared) -> std::sync::Arc<MechGeomShared> {
+    static MECH_GEOM_POOL: std::sync::Mutex<Vec<(u64, std::sync::Arc<MechGeomShared>)>> =
+        std::sync::Mutex::new(Vec::new());
+    let h = mech_geom_hash(&g);
+    let mut pool = MECH_GEOM_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    for &(eh, ref arc) in pool.iter().rev() {
+        if eh == h && mech_geom_eq_bits(arc, &g) {
+            return std::sync::Arc::clone(arc);
+        }
+    }
+    let arc = std::sync::Arc::new(g);
+    if pool.len() >= CACHE_INTERN_POOL_CAP {
+        pool.remove(0);
+    }
+    pool.push((h, std::sync::Arc::clone(&arc)));
+    arc
+}
+
+#[cold]
+fn intern_mech_fluid(f: MechFluidNodes) -> std::sync::Arc<MechFluidNodes> {
+    static MECH_FLUID_POOL: std::sync::Mutex<Vec<(u64, std::sync::Arc<MechFluidNodes>)>> =
+        std::sync::Mutex::new(Vec::new());
+    let h = mech_fluid_hash(&f);
+    let mut pool = MECH_FLUID_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    for &(eh, ref arc) in pool.iter().rev() {
+        if eh == h && mech_fluid_eq_bits(arc, &f) {
+            return std::sync::Arc::clone(arc);
+        }
+    }
+    let arc = std::sync::Arc::new(f);
+    if pool.len() >= CACHE_INTERN_POOL_CAP {
+        pool.remove(0);
+    }
+    pool.push((h, std::sync::Arc::clone(&arc)));
+    arc
+}
+
+#[cold]
+fn intern_legged_cache(lc: LeggedCache) -> std::sync::Arc<LeggedCache> {
+    static LEGGED_CACHE_POOL: std::sync::Mutex<Vec<(u64, std::sync::Arc<LeggedCache>)>> =
+        std::sync::Mutex::new(Vec::new());
+    let h = legged_cache_hash(&lc);
+    let mut pool = LEGGED_CACHE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    for &(eh, ref arc) in pool.iter().rev() {
+        if eh == h && legged_cache_eq_bits(arc, &lc) {
+            return std::sync::Arc::clone(arc);
+        }
+    }
+    let arc = std::sync::Arc::new(lc);
+    if pool.len() >= CACHE_INTERN_POOL_CAP {
+        pool.remove(0);
+    }
+    pool.push((h, std::sync::Arc::clone(&arc)));
+    arc
+}
+
+fn empty_mech_geom_arc() -> std::sync::Arc<MechGeomShared> {
+    static EMPTY: std::sync::OnceLock<std::sync::Arc<MechGeomShared>> = std::sync::OnceLock::new();
+    std::sync::Arc::clone(EMPTY.get_or_init(|| std::sync::Arc::new(MechGeomShared::default())))
+}
+
+fn empty_mech_fluid_arc() -> std::sync::Arc<MechFluidNodes> {
+    static EMPTY: std::sync::OnceLock<std::sync::Arc<MechFluidNodes>> = std::sync::OnceLock::new();
+    std::sync::Arc::clone(EMPTY.get_or_init(|| std::sync::Arc::new(MechFluidNodes::default())))
+}
+
+/// Split hot/cold L1-compact structural cache built once whenever `(n, swim_pitched, graph)` changes.
+/// Keeps hot header (`key` at `+0x00`), immutable shared `geom`/`nodes`/`legged` `Arc`s, and per-organism
+/// live `HotHinge` targets/pose state without duplicating ~18 MB across clonal populations.
+#[derive(Clone, Debug)]
+#[repr(C)]
+struct MechanicsCache {
+    key: CacheKey,
+    legged_state: u8,
+    yaw_valid: bool,
+    legged_quad_key: u32,
+    legged_quad_sig: u64,
+    geom: std::sync::Arc<MechGeomShared>,
+    nodes: std::sync::Arc<MechFluidNodes>,
+    legged: Option<std::sync::Arc<LeggedCache>>,
+    n: usize,
+    n_hinges: usize,
+    inv_total_mass: f64,
+    last_cy: f64,
+    last_sy: f64,
+    last_yaw: Option<f64>,
+    last_rot: Mat3,
+    hot_hinges: Vec<HotHinge>,
+}
+
+const _: () = assert!(core::mem::size_of::<MechanicsCache>() <= 208);
+
+#[inline(always)]
+pub(crate) fn mechanics_cache_size_bytes() -> usize {
+    core::mem::size_of::<MechanicsCache>()
+}
+
+impl Default for MechanicsCache {
+    fn default() -> Self {
+        Self {
+            key: CacheKey::default(),
+            legged_state: 0,
+            yaw_valid: false,
+            legged_quad_key: u32::MAX,
+            legged_quad_sig: 0,
+            geom: empty_mech_geom_arc(),
+            nodes: empty_mech_fluid_arc(),
+            legged: None,
+            n: 0,
+            n_hinges: 0,
+            inv_total_mass: 0.0,
+            last_cy: 1.0,
+            last_sy: 0.0,
+            last_yaw: None,
+            last_rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            hot_hinges: Vec::new(),
+        }
+    }
+}
+
 impl MechanicsCache {
     #[inline(always)]
     fn hot_nodes_slice(&self) -> &[HotNode] {
-        if self.n <= INLINE_NODES {
-            &self.hot_nodes_inline[..self.n]
+        let nd = &*self.nodes;
+        if nd.n <= INLINE_NODES {
+            &nd.hot_nodes_inline[..nd.n]
         } else {
-            &self.hot_nodes_overflow
+            &nd.hot_nodes_overflow
         }
     }
 
     #[inline(always)]
     fn cold_nodes_slice(&self) -> &[ColdNode] {
-        if self.n <= INLINE_NODES {
-            &self.cold_nodes_inline[..self.n]
+        let nd = &*self.nodes;
+        if nd.n <= INLINE_NODES {
+            &nd.cold_nodes_inline[..nd.n]
         } else {
-            &self.cold_nodes_overflow
+            &nd.cold_nodes_overflow
         }
     }
 
     #[inline(always)]
     fn cold_nodes_slice_mut(&mut self) -> &mut [ColdNode] {
-        if self.n <= INLINE_NODES {
-            &mut self.cold_nodes_inline[..self.n]
+        let nd = std::sync::Arc::make_mut(&mut self.nodes);
+        if nd.n <= INLINE_NODES {
+            &mut nd.cold_nodes_inline[..nd.n]
         } else {
-            &mut self.cold_nodes_overflow
+            &mut nd.cold_nodes_overflow
         }
     }
 
     #[inline(always)]
     fn hot_hinges_slice(&self) -> &[HotHinge] {
-        if self.n_hinges <= INLINE_HINGES {
-            &self.hot_hinges_inline[..self.n_hinges]
-        } else {
-            &self.hot_hinges_overflow
-        }
+        &self.hot_hinges[..self.n_hinges]
     }
 
     #[inline(always)]
     fn hot_hinges_slice_mut(&mut self) -> &mut [HotHinge] {
-        if self.n_hinges <= INLINE_HINGES {
-            &mut self.hot_hinges_inline[..self.n_hinges]
-        } else {
-            &mut self.hot_hinges_overflow
-        }
+        &mut self.hot_hinges[..self.n_hinges]
     }
 
     #[inline(always)]
     fn hot_hinges_and_meta_mut(&mut self) -> (&mut [HotHinge], &[HingeMeta]) {
         let nh = self.n_hinges;
-        if nh <= INLINE_HINGES {
-            (&mut self.hot_hinges_inline[..nh], &self.hinge_meta_inline[..nh])
-        } else {
-            (&mut self.hot_hinges_overflow[..nh], &self.hinge_meta_overflow[..nh])
-        }
+        (&mut self.hot_hinges[..nh], self.geom.hinge_meta_slice())
     }
 
+    #[inline(always)]
+    fn hinge_meta_slice(&self) -> &[HingeMeta] {
+        self.geom.hinge_meta_slice()
+    }
+
+    #[inline(always)]
+    fn hinge_meta_slice_mut(&mut self) -> &mut [HingeMeta] {
+        std::sync::Arc::make_mut(&mut self.geom).hinge_meta_slice_mut()
+    }
+
+    #[inline(always)]
+    fn struts_slice(&self) -> &[CrossStrut] {
+        self.geom.struts_slice()
+    }
+
+    #[inline(always)]
+    fn struts_slice_mut(&mut self) -> &mut [CrossStrut] {
+        std::sync::Arc::make_mut(&mut self.geom).struts_slice_mut()
+    }
+
+    #[inline(always)]
+    fn webs_slice(&self) -> &[[u8; 3]] {
+        self.geom.webs_slice()
+    }
+
+    fn push_hinge(&mut self, hh: HotHinge, hm: HingeMeta) {
+        if self.n_hinges >= MAX_HINGES {
+            return;
+        }
+        let geom = std::sync::Arc::make_mut(&mut self.geom);
+        self.hot_hinges.push(hh);
+        if self.n_hinges < INLINE_HINGES {
+            geom.hinge_meta_inline[self.n_hinges] = hm;
+        } else {
+            if self.n_hinges == INLINE_HINGES {
+                geom.hinge_meta_overflow.clear();
+                geom.hinge_meta_overflow.extend_from_slice(&geom.hinge_meta_inline);
+            }
+            geom.hinge_meta_overflow.push(hm);
+        }
+        self.n_hinges += 1;
+        geom.n_hinges = self.n_hinges;
+    }
+
+    fn push_strut(&mut self, cs: CrossStrut) {
+        let geom = std::sync::Arc::make_mut(&mut self.geom);
+        if geom.n_struts < INLINE_STRUTS {
+            geom.struts_inline[geom.n_struts] = cs;
+        } else {
+            if geom.n_struts == INLINE_STRUTS {
+                geom.struts_overflow.clear();
+                geom.struts_overflow.extend_from_slice(&geom.struts_inline);
+            }
+            geom.struts_overflow.push(cs);
+        }
+        geom.n_struts += 1;
+    }
+
+    fn push_web(&mut self, w: [u8; 3]) {
+        let geom = std::sync::Arc::make_mut(&mut self.geom);
+        if geom.n_webs < INLINE_WEBS {
+            geom.webs_inline[geom.n_webs] = w;
+        } else {
+            if geom.n_webs == INLINE_WEBS {
+                geom.webs_overflow.clear();
+                geom.webs_overflow.extend_from_slice(&geom.webs_inline);
+            }
+            geom.webs_overflow.push(w);
+        }
+        geom.n_webs += 1;
+    }
+
+    /// Recompute normalized lateral moment arms `lat_arm in [-1, 1]` along rest-right
+    /// `[sin(rest_fwd), -cos(rest_fwd)]`, scaled by true body planar span `max(max_fwd, max_lat)`
+    /// (never `max_lat` alone, so slender spines with tiny curvature never inflate jitter to `±1`).
+    fn refresh_hinge_lat_arms(&mut self) {
+        let rest_fwd = self.geom.rest_fwd;
+        let fwd = [libm::cos(rest_fwd), libm::sin(rest_fwd)];
+        let geom = std::sync::Arc::make_mut(&mut self.geom);
+        geom.rest_fwd_cs = fwd;
+        let right = [fwd[1], -fwd[0]];
+        let mut max_extent = 0.0f64;
+        for hm in geom.hinge_meta_slice() {
+            let p_f = (hm.mid_xy[0] * fwd[0] + hm.mid_xy[1] * fwd[1]).abs();
+            let p_r = (hm.mid_xy[0] * right[0] + hm.mid_xy[1] * right[1]).abs();
+            if p_f > max_extent {
+                max_extent = p_f;
+            }
+            if p_r > max_extent {
+                max_extent = p_r;
+            }
+        }
+        if max_extent < 1e-6 {
+            for hm in geom.hinge_meta_slice_mut() {
+                hm.lat_arm = 0.0;
+            }
+            return;
+        }
+        let inv_ext = 1.0 / max_extent;
+        for hm in geom.hinge_meta_slice_mut() {
+            let norm =
+                ((hm.mid_xy[0] * right[0] + hm.mid_xy[1] * right[1]) * inv_ext).clamp(-1.0, 1.0);
+            hm.lat_arm = if norm.abs() < 0.12 { 0.0 } else { norm };
+        }
+    }
+}
+
+impl MechGeomShared {
     #[inline(always)]
     fn hinge_meta_slice(&self) -> &[HingeMeta] {
         if self.n_hinges <= INLINE_HINGES {
@@ -840,84 +1504,6 @@ impl MechanicsCache {
             &self.webs_inline[..self.n_webs]
         } else {
             &self.webs_overflow
-        }
-    }
-
-    fn push_hinge(&mut self, hh: HotHinge, hm: HingeMeta) {
-        if self.n_hinges >= MAX_HINGES {
-            return;
-        }
-        if self.n_hinges < INLINE_HINGES {
-            self.hot_hinges_inline[self.n_hinges] = hh;
-            self.hinge_meta_inline[self.n_hinges] = hm;
-        } else {
-            if self.n_hinges == INLINE_HINGES {
-                self.hot_hinges_overflow.clear();
-                self.hot_hinges_overflow.extend_from_slice(&self.hot_hinges_inline);
-                self.hinge_meta_overflow.clear();
-                self.hinge_meta_overflow.extend_from_slice(&self.hinge_meta_inline);
-            }
-            self.hot_hinges_overflow.push(hh);
-            self.hinge_meta_overflow.push(hm);
-        }
-        self.n_hinges += 1;
-    }
-
-    fn push_strut(&mut self, cs: CrossStrut) {
-        if self.n_struts < INLINE_STRUTS {
-            self.struts_inline[self.n_struts] = cs;
-        } else {
-            if self.n_struts == INLINE_STRUTS {
-                self.struts_overflow.clear();
-                self.struts_overflow.extend_from_slice(&self.struts_inline);
-            }
-            self.struts_overflow.push(cs);
-        }
-        self.n_struts += 1;
-    }
-
-    fn push_web(&mut self, w: [u8; 3]) {
-        if self.n_webs < INLINE_WEBS {
-            self.webs_inline[self.n_webs] = w;
-        } else {
-            if self.n_webs == INLINE_WEBS {
-                self.webs_overflow.clear();
-                self.webs_overflow.extend_from_slice(&self.webs_inline);
-            }
-            self.webs_overflow.push(w);
-        }
-        self.n_webs += 1;
-    }
-
-    /// Recompute normalized lateral moment arms `lat_arm in [-1, 1]` along rest-right
-    /// `[sin(rest_fwd), -cos(rest_fwd)]`, scaled by true body planar span `max(max_fwd, max_lat)`
-    /// (never `max_lat` alone, so slender spines with tiny curvature never inflate jitter to `±1`).
-    fn refresh_hinge_lat_arms(&mut self) {
-        let fwd = [libm::cos(self.rest_fwd), libm::sin(self.rest_fwd)];
-        self.rest_fwd_cs = fwd;
-        let right = [fwd[1], -fwd[0]];
-        let mut max_extent = 0.0f64;
-        for hm in self.hinge_meta_slice() {
-            let p_f = (hm.mid_xy[0] * fwd[0] + hm.mid_xy[1] * fwd[1]).abs();
-            let p_r = (hm.mid_xy[0] * right[0] + hm.mid_xy[1] * right[1]).abs();
-            if p_f > max_extent {
-                max_extent = p_f;
-            }
-            if p_r > max_extent {
-                max_extent = p_r;
-            }
-        }
-        if max_extent < 1e-6 {
-            for hm in self.hinge_meta_slice_mut() {
-                hm.lat_arm = 0.0;
-            }
-            return;
-        }
-        let inv_ext = 1.0 / max_extent;
-        for hm in self.hinge_meta_slice_mut() {
-            let norm =
-                ((hm.mid_xy[0] * right[0] + hm.mid_xy[1] * right[1]) * inv_ext).clamp(-1.0, 1.0);
-            hm.lat_arm = if norm.abs() < 0.12 { 0.0 } else { norm };
         }
     }
 }
@@ -1414,6 +2000,250 @@ fn hinge_gradients_mode_rot(
     Some((err, [g_a, g_b, g_c]))
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_general_hinge_fallback_cold(
+    xa: [f64; 3],
+    xb: [f64; 3],
+    xc: [f64; 3],
+    n_arg: [f64; 3],
+    body_rot: Option<&Mat3>,
+    target: f64,
+    unsigned_3d: bool,
+    comp: f64,
+    mut apply_w: impl FnMut(u8, [f64; 3]) -> [f64; 3],
+) -> Option<(f64, [f64; 3], [f64; 3], [f64; 3])> {
+    let (err, [g_a, g_b, g_c]) =
+        hinge_gradients_mode_rot(xa, xb, xc, n_arg, body_rot, target, unsigned_3d)?;
+    let wa = apply_w(0, g_a);
+    let wb = apply_w(1, g_b);
+    let wc = apply_w(2, g_c);
+    let denom = dot3(g_a, wa) + dot3(g_b, wb) + dot3(g_c, wc) + comp;
+    if denom <= 1e-24 || !denom.is_finite() {
+        return None;
+    }
+    Some((capped_hinge_step(err, denom, wa, wb, wc), wa, wb, wc))
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_general_hinge_step_scalar(
+    xa: [f64; 3],
+    xb: [f64; 3],
+    xc: [f64; 3],
+    n_arg: [f64; 3],
+    body_rot: Option<&Mat3>,
+    target: f64,
+    unsigned_3d: bool,
+    comp: f64,
+    mut apply_w: impl FnMut(u8, [f64; 3]) -> [f64; 3],
+) -> Option<(f64, [f64; 3], [f64; 3], [f64; 3])> {
+    let u = sub3(xa, xb);
+    let v = sub3(xc, xb);
+    let u2 = dot3(u, u);
+    let v2 = dot3(v, v);
+    let u2v2 = u2 * v2;
+    if !(u2 >= 1e-24 && v2 >= 1e-24 && u2v2 >= 1e-48) {
+        return None;
+    }
+    if !unsigned_3d {
+        let n2 = dot3(n_arg, n_arg);
+        let u_n = dot3(u, n_arg);
+        let v_n = dot3(v, n_arg);
+        if n2 > 1e-18 && u_n * u_n <= 1e-12 * u2 * n2 && v_n * v_n <= 1e-12 * v2 * n2 {
+            let n_unit = if (n2 - 1.0).abs() < 1e-12 {
+                n_arg
+            } else {
+                let inv_n = 1.0 / libm::sqrt(n2);
+                [n_arg[0] * inv_n, n_arg[1] * inv_n, n_arg[2] * inv_n]
+            };
+            let u_nu = dot3(u, n_unit);
+            let v_nu = dot3(v, n_unit);
+            let u_p = [
+                u[0] - u_nu * n_unit[0],
+                u[1] - u_nu * n_unit[1],
+                u[2] - u_nu * n_unit[2],
+            ];
+            let v_p = [
+                v[0] - v_nu * n_unit[0],
+                v[1] - v_nu * n_unit[1],
+                v[2] - v_nu * n_unit[2],
+            ];
+            let u_p2 = dot3(u_p, u_p);
+            let v_p2 = dot3(v_p, v_p);
+            let w = cross3(v, u);
+            let s = dot3(n_unit, w);
+            let c = -dot3(u_p, v_p);
+            let as_ = s.abs();
+            let ac_ = c.abs();
+            let as_le_ac = as_ <= ac_;
+            let m = if as_le_ac { ac_ } else { as_ };
+            let min_sc = if as_le_ac { as_ } else { ac_ };
+            if !(u_p2 >= 1e-12 * u2 && v_p2 >= 1e-12 * v2 && u_p2 >= 1e-24 && v_p2 >= 1e-24 && m >= 1e-30) {
+                return None;
+            }
+            let nu = cross3(n_unit, u);
+            let nv = cross3(n_unit, v);
+            let ga_raw = [-nu[0] * v_p2, -nu[1] * v_p2, -nu[2] * v_p2];
+            let gc_raw = [nv[0] * u_p2, nv[1] * u_p2, nv[2] * u_p2];
+            let gb_raw = [
+                -(ga_raw[0] + gc_raw[0]),
+                -(ga_raw[1] + gc_raw[1]),
+                -(ga_raw[2] + gc_raw[2]),
+            ];
+            let wa_raw = apply_w(0, ga_raw);
+            let d_a = dot3(ga_raw, wa_raw);
+            let wb_raw = apply_w(1, gb_raw);
+            let d_ab = d_a + dot3(gb_raw, wb_raw);
+            let wc_raw = apply_w(2, gc_raw);
+            let up_vp = u_p2 * v_p2;
+            let up_vp2 = up_vp * up_vp;
+            let denom_raw = d_ab + dot3(gc_raw, wc_raw) + up_vp2 * comp;
+            let prod = m * denom_raw;
+            if prod.is_finite()
+                && prod > 1.0e-150
+                && prod < 1.0e150
+                && denom_raw > 1e-24 * up_vp2
+                && denom_raw.is_finite()
+            {
+                let inv_all = 1.0 / prod;
+                let inv_m = denom_raw * inv_all;
+                let inv_dm_raw = m * inv_all;
+                let t_arg = (min_sc * inv_m).clamp(0.0, 1.0);
+                let at = fast_atan_01(t_arg);
+                let alpha = if as_le_ac {
+                    at
+                } else {
+                    std::f64::consts::FRAC_PI_2 - at
+                };
+                let beta = if c < 0.0 {
+                    std::f64::consts::PI - alpha
+                } else {
+                    alpha
+                };
+                let phi = if s < 0.0 { -beta } else { beta };
+                let err0 = phi - target;
+                let err = if err0 > std::f64::consts::PI {
+                    err0 - std::f64::consts::TAU
+                } else if err0 < -std::f64::consts::PI {
+                    err0 + std::f64::consts::TAU
+                } else {
+                    err0
+                };
+                let raw_lt = (-err * up_vp) * inv_dm_raw;
+                let lam = if err.abs() <= 0.20 {
+                    raw_lt
+                } else {
+                    capped_hinge_step_cold(raw_lt, wa_raw, wb_raw, wc_raw)
+                };
+                return Some((lam, wa_raw, wb_raw, wc_raw));
+            }
+            return eval_general_hinge_fallback_cold(
+                xa, xb, xc, n_arg, body_rot, target, unsigned_3d, comp, apply_w,
+            );
+        }
+    }
+    let uv_dot = -dot3(u, v);
+    let w = cross3(v, u);
+    let w2 = dot3(w, w);
+    if w2 <= 1e-8 * u2v2 {
+        return eval_general_hinge_fallback_cold(
+            xa, xb, xc, n_arg, body_rot, target, unsigned_3d, comp, apply_w,
+        );
+    }
+    let w_len = libm::sqrt(w2);
+    let lu_lv = libm::sqrt(u2v2);
+    let ca = cross3(w, u);
+    let cc = cross3(w, v);
+    let ga_t = [-ca[0] * v2, -ca[1] * v2, -ca[2] * v2];
+    let gc_t = [cc[0] * u2, cc[1] * u2, cc[2] * u2];
+    let gb_t = [
+        -(ga_t[0] + gc_t[0]),
+        -(ga_t[1] + gc_t[1]),
+        -(ga_t[2] + gc_t[2]),
+    ];
+    let wa_t = apply_w(0, ga_t);
+    let d_a = dot3(ga_t, wa_t);
+    let wb_t = apply_w(1, gb_t);
+    let d_ab = d_a + dot3(gb_t, wb_t);
+    let wc_t = apply_w(2, gc_t);
+    let scale = w_len * u2v2;
+    let scale2 = w2 * (u2v2 * u2v2);
+    let denom_t_mass = d_ab + dot3(gc_t, wc_t) + scale2 * comp;
+    let uv_ge0 = uv_dot >= 0.0;
+    let denom_ang = if uv_ge0 { lu_lv + uv_dot } else { lu_lv - uv_dot };
+    if unsigned_3d {
+        let prod = denom_ang * denom_t_mass;
+        if prod.is_finite()
+            && prod > 1.0e-150
+            && prod < 1.0e150
+            && denom_t_mass > 1e-24 * scale2
+            && denom_t_mass.is_finite()
+        {
+            let inv_both = 1.0 / prod;
+            let inv_da = denom_t_mass * inv_both;
+            let inv_dm = denom_ang * inv_both;
+            let t_arg = (w_len * inv_da).clamp(0.0, 1.0);
+            let theta_p = 2.0 * fast_atan_01(t_arg);
+            let theta = if uv_ge0 {
+                theta_p
+            } else {
+                std::f64::consts::PI - theta_p
+            };
+            let err = theta - target;
+            let raw_lt = (-err * scale) * inv_dm;
+            let lam = if err.abs() <= 0.20 {
+                raw_lt
+            } else {
+                capped_hinge_step_cold(raw_lt, wa_t, wb_t, wc_t)
+            };
+            return Some((lam, wa_t, wb_t, wc_t));
+        }
+        return eval_general_hinge_fallback_cold(
+            xa, xb, xc, n_arg, body_rot, target, unsigned_3d, comp, apply_w,
+        );
+    }
+    let w_da = w_len * denom_ang;
+    let prod = w_da * denom_t_mass;
+    if prod.is_finite()
+        && prod > 1.0e-150
+        && prod < 1.0e150
+        && denom_t_mass > 1e-24 * scale2
+        && denom_t_mass.is_finite()
+    {
+        let inv_all = 1.0 / prod;
+        let inv_dm = w_da * inv_all;
+        let inv_w_da = denom_t_mass * inv_all;
+        let inv_w = denom_ang * inv_w_da;
+        let inv_da = w_len * inv_w_da;
+        let bh_dot_n = dot3(w, n_arg) * inv_w;
+        if uv_dot > 0.0 && w2 < 0.02 * u2v2 && bh_dot_n.abs() < 0.5 {
+            return eval_general_hinge_fallback_cold(
+                xa, xb, xc, n_arg, body_rot, target, unsigned_3d, comp, apply_w,
+            );
+        }
+        let t_arg = (w_len * inv_da).clamp(0.0, 1.0);
+        let theta_p = 2.0 * fast_atan_01(t_arg);
+        let theta = if uv_ge0 {
+            theta_p
+        } else {
+            std::f64::consts::PI - theta_p
+        };
+        let err = theta - target * bh_dot_n;
+        let raw_lt = (-err * scale) * inv_dm;
+        let lam = if err.abs() <= 0.20 {
+            raw_lt
+        } else {
+            capped_hinge_step_cold(raw_lt, wa_t, wb_t, wc_t)
+        };
+        return Some((lam, wa_t, wb_t, wc_t));
+    }
+    eval_general_hinge_fallback_cold(
+        xa, xb, xc, n_arg, body_rot, target, unsigned_3d, comp, apply_w,
+    )
+}
+
 /// Physical mass density (`kg/m^3`) computed from an articulated node's 11-component continuous
 /// tissue simplex and biomineral fraction. Structural/hydrostatic/phototrophic/chemotrophic/
 /// vascular/adhesive/cuticular cytoplasm stays neutral at seawater (`1025.0 kg/m^3`);
@@ -1696,7 +2526,7 @@ fn cal_l2_shards() -> &'static [std::sync::Mutex<Box<[(u64, u64, f64, f64); CAL_
 /// pure-function table so clonal offspring & cross-thread workers resolve in ~15 ns with 100%
 /// bit-exact determinism).
 fn calibrate_intrinsic_axes(g: &Graph, n: usize, swim_pitched: bool, cache: &mut MechanicsCache) {
-    if n < 3 || !cache.has_planar_extent || cache.n_hinges == 0 {
+    if n < 3 || !cache.geom.has_planar_extent || cache.n_hinges == 0 {
         return;
     }
     let (k_lo, k_hi) = calibration_geom_key(g, n, swim_pitched, cache);
@@ -1706,8 +2536,11 @@ fn calibrate_intrinsic_axes(g: &Graph, n: usize, swim_pitched: bool, cache: &mut
         let entry = tbl[l1_slot];
         (entry.0 == k_lo && entry.1 == k_hi).then_some((entry.2, entry.3))
     }) {
-        cache.rest_fwd = rf;
-        cache.turn_sign = ts;
+        {
+            let geom = std::sync::Arc::make_mut(&mut cache.geom);
+            geom.rest_fwd = rf;
+            geom.turn_sign = ts;
+        }
         cache.refresh_hinge_lat_arms();
         return;
     }
@@ -1721,8 +2554,11 @@ fn calibrate_intrinsic_axes(g: &Graph, n: usize, swim_pitched: bool, cache: &mut
             CAL_L1.with(|cell| {
                 cell.borrow_mut()[l1_slot] = (k_lo, k_hi, rf, ts);
             });
-            cache.rest_fwd = rf;
-            cache.turn_sign = ts;
+            {
+                let geom = std::sync::Arc::make_mut(&mut cache.geom);
+                geom.rest_fwd = rf;
+                geom.turn_sign = ts;
+            }
             cache.refresh_hinge_lat_arms();
             return;
         }
@@ -1769,6 +2605,7 @@ fn calibrate_intrinsic_axes(g: &Graph, n: usize, swim_pitched: bool, cache: &mut
             substep_clamp_count: 0,
             substep_nonfinite_recoveries: 0,
             cache: Some(Box::new(probe_cache.clone())),
+            dispatch_fast: DispatchFastCache::default(),
         };
         if let Some(lc) = local.cache.as_deref_mut() {
             lc.yaw_valid = false;
@@ -1794,8 +2631,8 @@ fn calibrate_intrinsic_axes(g: &Graph, n: usize, swim_pitched: bool, cache: &mut
         prev_cy *= inv_mt;
         prev_cz *= inv_mt;
         let mut cur_rot: Mat3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        let cf0 = libm::cos(probe_cache.rest_fwd);
-        let sf0 = libm::sin(probe_cache.rest_fwd);
+        let cf0 = libm::cos(probe_cache.geom.rest_fwd);
+        let sf0 = libm::sin(probe_cache.geom.rest_fwd);
         for step_idx in 0..ticks {
             cpg.step_intero(0.8, 0.0, 0.5, DT);
             {
@@ -1805,7 +2642,7 @@ fn calibrate_intrinsic_axes(g: &Graph, n: usize, swim_pitched: bool, cache: &mut
                 }
             }
             local.update_hinges(n, &acts[..n], turn);
-            let has_webs = local.cache.as_deref().unwrap().n_webs > 0;
+            let has_webs = local.cache.as_deref().unwrap().geom.n_webs > 0;
             local.dispatch_pelagic(n, has_webs, false, false, &acts[..n], &still_env);
             let (mut cx, mut cy_pos, mut cz_pos) = (0.0, 0.0, 0.0);
             for i in 0..n {
@@ -1855,7 +2692,7 @@ fn calibrate_intrinsic_axes(g: &Graph, n: usize, swim_pitched: bool, cache: &mut
                 let yaw = if has_3d {
                     let fw = mat3_mul_vec(&rot, [cf0, sf0, 0.0]);
                     if fw[0] * fw[0] + fw[1] * fw[1] > 1e-8 {
-                        libm::atan2(fw[1], fw[0]) - probe_cache.rest_fwd
+                        libm::atan2(fw[1], fw[0]) - probe_cache.geom.rest_fwd
                     } else {
                         yaw2d
                     }
@@ -1879,7 +2716,7 @@ fn calibrate_intrinsic_axes(g: &Graph, n: usize, swim_pitched: bool, cache: &mut
                 yaw_primed = true;
             } else {
                 let p0 = local.pos[0];
-                let mut has_3d = probe_cache.has_3d_rest;
+                let mut has_3d = probe_cache.geom.has_3d_rest;
                 let mut cov = [[0.0f64; 3]; 3];
                 {
                     let nodes = local.cache.as_deref().unwrap().cold_nodes_slice();
@@ -1899,7 +2736,7 @@ fn calibrate_intrinsic_axes(g: &Graph, n: usize, swim_pitched: bool, cache: &mut
                 }
                 if has_3d {
                     let cov_n2: f64 = cov.iter().flatten().map(|&v| v * v).sum();
-                    let cov_tol = probe_cache.rest_inertia_sq_tol.max(1e-36);
+                    let cov_tol = probe_cache.geom.rest_inertia_sq_tol.max(1e-36);
                     if cov_n2 > cov_tol {
                         let lc = local.cache.as_deref_mut().unwrap();
                         let (seed_cy, seed_sy) = {
@@ -1919,7 +2756,7 @@ fn calibrate_intrinsic_axes(g: &Graph, n: usize, swim_pitched: bool, cache: &mut
                             let inv_fw = 1.0 / libm::sqrt(fw2);
                             lc.last_cy = fw[0] * inv_fw;
                             lc.last_sy = fw[1] * inv_fw;
-                            let yaw = libm::atan2(fw[1], fw[0]) - probe_cache.rest_fwd;
+                            let yaw = libm::atan2(fw[1], fw[0]) - probe_cache.geom.rest_fwd;
                             lc.last_yaw = Some(yaw);
                             lc.yaw_valid = true;
                             if yaw_primed && step_idx >= 8 {
@@ -1967,7 +2804,7 @@ fn calibrate_intrinsic_axes(g: &Graph, n: usize, swim_pitched: bool, cache: &mut
         && dyaw_0_b.is_finite()
         && (1e-6..=0.25).contains(&dist0)
     {
-        cache.rest_fwd = libm::atan2(d0[1], d0[0]);
+        std::sync::Arc::make_mut(&mut cache.geom).rest_fwd = libm::atan2(d0[1], d0[0]);
         cache.refresh_hinge_lat_arms();
     }
 
@@ -1975,7 +2812,7 @@ fn calibrate_intrinsic_axes(g: &Graph, n: usize, swim_pitched: bool, cache: &mut
     // steering probes (`STEER_GAIN * 0.85`, still-water g=0, warm-up ticks 0..8 skipped) ->
     // align `+turn` with CW (`Δyaw < 0`) relative to neutral zero-turn yaw (`base_yaw`).
     const PROBE_TURN: f64 = 0.3575 * 0.85;
-    cache.turn_sign = 1.0;
+    std::sync::Arc::make_mut(&mut cache.geom).turn_sign = 1.0;
     let (dz_a, dyaw_z_a) = run_probe(cache, 24, 0.0, 0.0);
     let (dz_b, dyaw_z_b) = run_probe(cache, 24, 0.0, std::f64::consts::PI);
     let (dp_a, dyaw_p_a) = run_probe(cache, 24, PROBE_TURN, 0.0);
@@ -1994,7 +2831,7 @@ fn calibrate_intrinsic_axes(g: &Graph, n: usize, swim_pitched: bool, cache: &mut
         && dn_b[0].is_finite()
         && dn_b[1].is_finite()
         && dyaw_n_b.is_finite();
-    cache.turn_sign = if pos_ok && neg_ok {
+    let ts_val = if pos_ok && neg_ok {
         let dyaw_pos = 0.5 * (dyaw_p_a + dyaw_p_b);
         let dyaw_neg = 0.5 * (dyaw_n_a + dyaw_n_b);
         let base_yaw = if dz_a[0].is_finite()
@@ -2014,9 +2851,10 @@ fn calibrate_intrinsic_axes(g: &Graph, n: usize, swim_pitched: bool, cache: &mut
     } else {
         1.0
     };
+    std::sync::Arc::make_mut(&mut cache.geom).turn_sign = ts_val;
 
-    let rf_out = cache.rest_fwd;
-    let ts_out = cache.turn_sign;
+    let rf_out = cache.geom.rest_fwd;
+    let ts_out = cache.geom.turn_sign;
     CAL_L1.with(|cell| {
         cell.borrow_mut()[l1_slot] = (k_lo, k_hi, rf_out, ts_out);
     });
@@ -2516,12 +3354,153 @@ fn rotate_vec_to_vec(v_from: [f64; 3], v_to: [f64; 3], vec: [f64; 3]) -> [f64; 3
 
 #[inline]
 fn quintic_stride(s: f64, duty: f64) -> (f64, f64) {
-    let denom = (1.0 - duty).max(1e-6);
-    let t = ((s - duty) / denom).clamp(0.0, 1.0);
+    let inv_denom = 1.0 / (1.0 - duty).max(1e-6);
+    let t = ((s - duty) * inv_denom).clamp(0.0, 1.0);
     let t3 = t * t * t;
     let p = t3 * (10.0 - 15.0 * t + 6.0 * t * t);
     let inv_d = 1.0 / duty.max(1e-6);
     (1.0 - 2.0 * s * inv_d + 2.0 * p * inv_d, t)
+}
+
+#[inline]
+fn montgomery_batch_inv_slice(vals: &[f64], out: &mut [f64]) {
+    let k = vals.len();
+    if k == 0 {
+        return;
+    }
+    if k == 1 {
+        out[0] = 1.0 / vals[0];
+        return;
+    }
+    debug_assert!(k <= MAX_NODES + 4);
+    let mut pref = [1.0f64; MAX_NODES + 4];
+    for i in 1..k {
+        pref[i] = pref[i - 1] * vals[i - 1];
+    }
+    let prod = pref[k - 1] * vals[k - 1];
+    if prod.is_finite() && prod > 1.0e-150 && prod < 1.0e150 {
+        let mut suf = 1.0 / prod;
+        for i in (1..k).rev() {
+            out[i] = pref[i] * suf;
+            suf *= vals[i];
+        }
+        out[0] = suf;
+    } else {
+        for i in 0..k {
+            out[i] = 1.0 / vals[i];
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_substep_tangents_large_cold(
+    n: usize,
+    hot_nodes: &[HotNode],
+    cold_nodes: &[ColdNode],
+    body_rot: &Mat3,
+    pos: &[[f64; 3]],
+    tangents: &mut [[f64; 3]],
+) {
+    let mut t_acc = [[0.0; 3]; MAX_NODES];
+    let mut edge_dir = [[0.0; 3]; MAX_NODES];
+    let mut t_deg = [0u8; MAX_NODES];
+    for i in 1..n {
+        let p = hot_nodes[i].parent;
+        if p == 255 {
+            continue;
+        }
+        let pi = usize::from(p);
+        let dx = sub3(pos[i], pos[pi]);
+        let len2 = dot3(dx, dx);
+        if len2 > 1e-24 {
+            let inv_l = 1.0 / libm::sqrt(len2);
+            let e = [dx[0] * inv_l, dx[1] * inv_l, dx[2] * inv_l];
+            edge_dir[i] = e;
+            t_acc[i][0] += e[0];
+            t_acc[i][1] += e[1];
+            t_acc[i][2] += e[2];
+            t_deg[i] += 1;
+            t_acc[pi][0] += e[0];
+            t_acc[pi][1] += e[1];
+            t_acc[pi][2] += e[2];
+            t_deg[pi] += 1;
+        }
+    }
+    for i in 0..n {
+        tangents[i] = match t_deg[i] {
+            1 => t_acc[i],
+            0 => mat3_mul_vec(body_rot, cold_nodes[i].rest_axis),
+            _ => {
+                let tn2 = dot3(t_acc[i], t_acc[i]);
+                if tn2 > 0.09 {
+                    let inv_t = 1.0 / libm::sqrt(tn2);
+                    [t_acc[i][0] * inv_t, t_acc[i][1] * inv_t, t_acc[i][2] * inv_t]
+                } else if hot_nodes[i].parent != 255 && dot3(edge_dir[i], edge_dir[i]) > 0.5 {
+                    edge_dir[i]
+                } else {
+                    mat3_mul_vec(body_rot, cold_nodes[i].rest_axis)
+                }
+            }
+        };
+    }
+}
+
+#[inline]
+fn resolve_substep_tangents_scalar(
+    n: usize,
+    hot_nodes: &[HotNode],
+    cold_nodes: &[ColdNode],
+    body_rot: &Mat3,
+    pos: &[[f64; 3]],
+    tangents: &mut [[f64; 3]],
+) {
+    if n > INLINE_NODES {
+        resolve_substep_tangents_large_cold(n, hot_nodes, cold_nodes, body_rot, pos, tangents);
+        return;
+    }
+    let mut t_acc = [[0.0f64; 3]; INLINE_NODES];
+    let mut edge_dir = [[0.0f64; 3]; INLINE_NODES];
+    let mut t_deg = [0u8; INLINE_NODES];
+    for i in 1..n {
+        let p = hot_nodes[i].parent;
+        if p == 255 {
+            continue;
+        }
+        let pi = usize::from(p);
+        let dx = sub3(pos[i], pos[pi]);
+        let len2 = dot3(dx, dx);
+        if len2 > 1e-24 {
+            let inv_l = 1.0 / libm::sqrt(len2);
+            let e = [dx[0] * inv_l, dx[1] * inv_l, dx[2] * inv_l];
+            edge_dir[i] = e;
+            t_acc[i][0] += e[0];
+            t_acc[i][1] += e[1];
+            t_acc[i][2] += e[2];
+            t_deg[i] += 1;
+            t_acc[pi][0] += e[0];
+            t_acc[pi][1] += e[1];
+            t_acc[pi][2] += e[2];
+            t_deg[pi] += 1;
+        }
+    }
+    for i in 0..n {
+        tangents[i] = match t_deg[i] {
+            1 => t_acc[i],
+            0 => mat3_mul_vec(body_rot, cold_nodes[i].rest_axis),
+            _ => {
+                let tn2 = dot3(t_acc[i], t_acc[i]);
+                if tn2 > 0.09 {
+                    let inv_t = 1.0 / libm::sqrt(tn2);
+                    [t_acc[i][0] * inv_t, t_acc[i][1] * inv_t, t_acc[i][2] * inv_t]
+                } else if hot_nodes[i].parent != 255 && dot3(edge_dir[i], edge_dir[i]) > 0.5 {
+                    edge_dir[i]
+                } else {
+                    mat3_mul_vec(body_rot, cold_nodes[i].rest_axis)
+                }
+            }
+        };
+    }
 }
 
 #[inline]
@@ -2928,6 +3907,7 @@ fn mat3_add_outer_sym(m: &mut Mat3, n: [f64; 3], scale: f64) {
 
 /// Analytical 6-cofactor symmetric positive-definite 3x3 inverse for unconditionally stable
 /// XPBD mass tensors. Reads only the 6 upper-triangular entries of `m` and outputs a full symmetric `Mat3`.
+#[cfg(test)]
 #[inline(always)]
 fn mat3_inv_sym(m: &Mat3) -> Mat3 {
     let m00 = m[0][0];
@@ -2970,6 +3950,7 @@ fn mat3_sym_mul_vec(m: &Mat3, v: [f64; 3]) -> [f64; 3] {
 
 /// Exact 3x3 semi-implicit coupled anisotropic drag solve `(M_inertia + h*C_drag) v_rel_next = M_inertia * rel0 + h_fext`
 /// using `m_eff = M_inertia + h*C_Stokes`, returning `flow + v_rel_next`.
+#[cfg(test)]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn solve_webbed_tensor_drag_vel(
@@ -3037,6 +4018,20 @@ impl Default for StepEnv {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct DispatchFastCache {
+    key: CacheKey,
+    legged_state: u8,
+    /// Bit 0: `n_webs > 0`, Bit 1: `any_hydro`, Bit 2: `pair_key_base != u32::MAX`,
+    /// Bit 3: `radii` matched `r0_inline` at cache build (immutable when `!any_hydro`).
+    pel_flags: u8,
+    legged_quad_key: u32,
+    pair_key_base: u32,
+    legged_quad_sig: u64,
+    topo_sig: u64,
+    max_r0: f64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Mechanics {
     pub pos: Vec<[f64; 3]>,
@@ -3056,7 +4051,7 @@ pub struct Mechanics {
     /// Last validated world-frame SO(3) body orientation so checkpoint save/restore preserves
     /// warm orientation bit-identically across unserialized `MechanicsCache` invalidation.
     #[serde(default)]
-    pub cached_rot: Option<[[f64; 3]; 3]>,
+    pub cached_rot: Option<Box<Mat3>>,
     /// Diagnostic counts of substep guard entries, actual finite relative rescales (`> 0.025 m`),
     /// and non-finite recoveries (zero runtime physics impact).
     #[serde(skip)]
@@ -3069,6 +4064,9 @@ pub struct Mechanics {
     /// `Organism` stays compact and 1-node/static bodies allocate zero cache memory).
     #[serde(skip)]
     cache: Option<Box<MechanicsCache>>,
+    /// Inline dispatch metadata mirror for zero-pointer-chase Phase-5 prep.
+    #[serde(skip)]
+    dispatch_fast: DispatchFastCache,
 }
 
 #[cold]
@@ -4085,18 +5083,45 @@ impl Mechanics {
     #[inline]
     fn populate_legged_cache(cache: &mut MechanicsCache, g: &Graph, n: usize, pitched: bool) {
         if cache.legged.is_none() {
-            let lc = Self::build_legged_cache(g, n, cache.rest_fwd, pitched);
+            let lc = Self::build_legged_cache(g, n, cache.geom.rest_fwd, pitched);
             cache.legged_quad_key = lc.quad_key;
             cache.legged_quad_sig = lc.quad_sig;
             cache.legged_state = if !lc.active_gait {
                 1
-            } else if lc.quad_key != u32::MAX && lc.non_anc.len() <= MAX_NON_ANC {
+            } else if lc.quad_key != u32::MAX && usize::from(lc.m_non_anc) <= MAX_NON_ANC {
                 3
             } else {
                 2
             };
-            cache.legged = Some(Box::new(lc));
+            cache.legged = Some(intern_legged_cache(lc));
         }
+    }
+
+    #[inline]
+    fn sync_dispatch_fast(&mut self) {
+        let Some(c) = self.cache.as_deref() else {
+            return;
+        };
+        let n = c.n;
+        let n_cl = n.min(INLINE_NODES);
+        let radii_eq_r0 = !c.geom.any_hydro
+            && n <= INLINE_NODES
+            && self.radii.len() >= n_cl
+            && (0..n_cl).all(|i| self.radii[i].to_bits() == c.geom.r0_inline[i].to_bits());
+        let pel_flags = u8::from(c.geom.n_webs > 0)
+            | (u8::from(c.geom.any_hydro) << 1)
+            | (u8::from(c.geom.pair_key_base != u32::MAX) << 2)
+            | (u8::from(radii_eq_r0) << 3);
+        self.dispatch_fast = DispatchFastCache {
+            key: c.key,
+            legged_state: c.legged_state,
+            pel_flags,
+            legged_quad_key: c.legged_quad_key,
+            pair_key_base: c.geom.pair_key_base,
+            legged_quad_sig: c.legged_quad_sig,
+            topo_sig: c.geom.topo_sig,
+            max_r0: c.geom.max_r0,
+        };
     }
 
     fn ensure_legged_cache(&mut self, g: &Graph, n: usize) {
@@ -4105,6 +5130,7 @@ impl Mechanics {
         if let Some(cache) = self.cache.as_deref_mut() {
             Self::populate_legged_cache(cache, g, n, pitched);
         }
+        self.sync_dispatch_fast();
     }
 
     /// Rigidly orient a freshly built legged walker so anatomical `e_up` points along `+Z`
@@ -4218,6 +5244,40 @@ impl Mechanics {
         Self::legged_world_heading_cached(&self.pos, n, lc)
     }
 
+    /// Read-only anchor triangle geometry `(sin_theta, edge_ratio)` for diagnostic convergence analysis.
+    pub fn legged_anchor_geom(&mut self, g: &Graph) -> Option<(f64, f64)> {
+        let n = self.pos.len().min(g.nodes.len()).min(MAX_NODES);
+        if n < 5 {
+            return None;
+        }
+        self.ensure_legged_ready(g, n);
+        let lc = self.cache.as_deref()?.legged.as_deref()?;
+        if !lc.active_gait {
+            return None;
+        }
+        let a = usize::from(lc.a_anc);
+        let b = usize::from(lc.b_anc);
+        let c = usize::from(lc.c_anc);
+        if a >= n || b >= n || c >= n {
+            return None;
+        }
+        let u = sub3(self.pos[b], self.pos[a]);
+        let v = sub3(self.pos[c], self.pos[a]);
+        let w = sub3(self.pos[c], self.pos[b]);
+        let lu = libm::sqrt(dot3(u, u));
+        let lv = libm::sqrt(dot3(v, v));
+        let lw = libm::sqrt(dot3(w, w));
+        let min_e = lu.min(lv).min(lw);
+        let max_e = lu.max(lv).max(lw);
+        if !(min_e > 1e-12 && max_e.is_finite() && lu > 1e-12 && lv > 1e-12) {
+            return None;
+        }
+        let uxv = cross3(u, v);
+        let sin_theta = (libm::sqrt(dot3(uxv, uxv)) / (lu * lv)).clamp(0.0, 1.0);
+        let edge_ratio = max_e / min_e;
+        Some((sin_theta, edge_ratio))
+    }
+
     /// Ensure the split hot/cold structural cache matches `(n, self.swim_pitched, g)`.
     /// Hit path checks inline `key` at offset `+0x00` with zero stack spills (`__chkstk`);
     /// cache misses call outlined `#[cold] #[inline(never)] rebuild_cache`.
@@ -4254,77 +5314,39 @@ impl Mechanics {
         c.key = key;
         c.n = n;
         c.n_hinges = 0;
-        c.n_struts = 0;
-        c.n_webs = 0;
-        c.any_hydro = false;
-        c.has_3d_rest = false;
-        c.has_hub_edges = false;
-        c.has_jacobi_hinges = false;
-        c.has_jacobi_struts = false;
-        c.has_lateral_feet = false;
-        c.rest_fwd = rest_fwd;
-        c.rest_fwd_cs = [libm::cos(rest_fwd), libm::sin(rest_fwd)];
-        c.curv_scale = 1.0;
-        c.turn_sign = 1.0;
         c.yaw_valid = false;
         c.last_yaw = None;
         c.last_cy = 1.0;
         c.last_sy = 0.0;
         c.last_rot = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        c.fluid_key = (u64::MAX, u64::MAX);
-        c.max_r0 = 0.0;
-        c.topo_sig = 0;
-        c.topo_sig_128 = [0; 2];
-        c.pair_key_base = u32::MAX;
         c.legged_quad_key = u32::MAX;
         c.legged_quad_sig = 0;
         c.legged_state = 0;
-        c.n_gs_e = 0;
-        c.n_jac_e = 0;
-        c.n_gs_h = 0;
-        c.n_jac_h = 0;
-        c.n_gs_s = 0;
-        c.n_jac_s = 0;
-        c.r0_inline = [0.0; INLINE_NODES];
-        c.parent_inline = [255; INLINE_NODES];
-        c.gs_e_inline = [0; INLINE_NODES];
-        c.gs_e_rev_inline = [0; INLINE_NODES];
-        c.jac_e_inline = [0; INLINE_NODES];
-        c.gs_h_inline = [0; MAX_PAIR_HINGES];
-        c.gs_h_rev_inline = [0; MAX_PAIR_HINGES];
-        c.jac_h_inline = [0; MAX_PAIR_HINGES];
-        c.gs_s_inline = [0; INLINE_STRUTS];
-        c.gs_s_rev_inline = [0; INLINE_STRUTS];
-        c.jac_s_inline = [0; INLINE_STRUTS];
-        c.strut_uv_inline = [[0; 2]; INLINE_STRUTS];
         c.legged = None;
-        c.hot_nodes_overflow.clear();
-        c.cold_nodes_overflow.clear();
-        c.hot_hinges_overflow.clear();
-        c.hinge_meta_overflow.clear();
-        c.struts_overflow.clear();
-        c.webs_overflow.clear();
-        if n <= INLINE_NODES {
-            for hn in &mut c.hot_nodes_inline[..n] {
-                *hn = HotNode::default();
-            }
-            for cn in &mut c.cold_nodes_inline[..n] {
-                *cn = ColdNode::default();
-            }
-        } else {
-            c.hot_nodes_overflow.resize(n, HotNode::default());
-            c.cold_nodes_overflow.resize(n, ColdNode::default());
+        c.hot_hinges.clear();
+        let mut geom_fresh = MechGeomShared::default();
+        geom_fresh.n = n;
+        geom_fresh.rest_fwd = rest_fwd;
+        geom_fresh.rest_fwd_cs = [libm::cos(rest_fwd), libm::sin(rest_fwd)];
+        c.geom = std::sync::Arc::new(geom_fresh);
+        let mut nodes_fresh = MechFluidNodes::default();
+        nodes_fresh.n = n;
+        if n > INLINE_NODES {
+            nodes_fresh.hot_nodes_overflow.resize(n, HotNode::default());
+            nodes_fresh.cold_nodes_overflow.resize(n, ColdNode::default());
         }
+        c.nodes = std::sync::Arc::new(nodes_fresh);
 
         let mut mt = 0.0;
         let mut rc3 = [0.0; 3];
         let mut any_hydro = false;
         let mut child_count = [0u8; MAX_NODES];
         {
-            let (hot_nodes, cold_nodes) = if c.n <= INLINE_NODES {
-                (&mut c.hot_nodes_inline[..n], &mut c.cold_nodes_inline[..n])
+            let nd = std::sync::Arc::make_mut(&mut c.nodes);
+            let (hot_nodes, cold_nodes) = if n <= INLINE_NODES {
+                (&mut nd.hot_nodes_inline[..n], &mut nd.cold_nodes_inline[..n])
             } else {
-                (&mut c.hot_nodes_overflow[..n], &mut c.cold_nodes_overflow[..n])
+                (&mut nd.hot_nodes_overflow[..n], &mut nd.cold_nodes_overflow[..n])
             };
             for i in 0..n {
                 let gn = &g.nodes[i];
@@ -4378,7 +5400,7 @@ impl Mechanics {
                     }
                 }
             }
-            c.has_hub_edges = has_hub_edges;
+            std::sync::Arc::make_mut(&mut c.geom).has_hub_edges = has_hub_edges;
         }
         if n >= 5 {
             let mut foot_count = 0usize;
@@ -4399,13 +5421,13 @@ impl Mechanics {
                         cur = pi;
                     }
                     if foot_count >= 2 {
-                        c.has_lateral_feet = true;
+                        std::sync::Arc::make_mut(&mut c.geom).has_lateral_feet = true;
                         break;
                     }
                 }
             }
         }
-        c.any_hydro = any_hydro;
+        std::sync::Arc::make_mut(&mut c.geom).any_hydro = any_hydro;
         c.inv_total_mass = if mt > 1e-18 { 1.0 / mt } else { 0.0 };
         let rc = if mt > 1e-18 {
             [rc3[0] / mt, rc3[1] / mt]
@@ -4416,30 +5438,35 @@ impl Mechanics {
             rc3 = [rc3[0] / mt, rc3[1] / mt, rc3[2] / mt];
             let mut inertia = 0.0;
             let mut has_3d_rest = false;
-            let (hot_nodes, cold_nodes) = if c.n <= INLINE_NODES {
-                (&c.hot_nodes_inline[..n], &mut c.cold_nodes_inline[..n])
-            } else {
-                (&c.hot_nodes_overflow[..n], &mut c.cold_nodes_overflow[..n])
-            };
-            for i in 0..n {
-                let mi = hot_nodes[i].mi;
-                let r = swim_frame_vec(g.nodes[i].rest, swim_pitched);
-                let rx = r[0] - rc3[0];
-                let ry = r[1] - rc3[1];
-                let rz = r[2] - rc3[2];
-                if (mi * rz).abs() > 1e-12 {
-                    has_3d_rest = true;
+            {
+                let nd = std::sync::Arc::make_mut(&mut c.nodes);
+                let (hot_nodes, cold_nodes) = if n <= INLINE_NODES {
+                    (&nd.hot_nodes_inline[..n], &mut nd.cold_nodes_inline[..n])
+                } else {
+                    (&nd.hot_nodes_overflow[..n], &mut nd.cold_nodes_overflow[..n])
+                };
+                for i in 0..n {
+                    let mi = hot_nodes[i].mi;
+                    let r = swim_frame_vec(g.nodes[i].rest, swim_pitched);
+                    let rx = r[0] - rc3[0];
+                    let ry = r[1] - rc3[1];
+                    let rz = r[2] - rc3[2];
+                    if (mi * rz).abs() > 1e-12 {
+                        has_3d_rest = true;
+                    }
+                    inertia += mi * (rx * rx + ry * ry);
+                    cold_nodes[i].m_rest_xyz = [mi * rx, mi * ry, mi * rz];
                 }
-                inertia += mi * (rx * rx + ry * ry);
-                cold_nodes[i].m_rest_xyz = [mi * rx, mi * ry, mi * rz];
             }
-            c.has_3d_rest = has_3d_rest;
-            c.has_planar_extent = inertia > 1e-24;
-            c.rest_inertia_sq_tol = 1e-12 * inertia * inertia;
+            let gm = std::sync::Arc::make_mut(&mut c.geom);
+            gm.has_3d_rest = has_3d_rest;
+            gm.has_planar_extent = inertia > 1e-24;
+            gm.rest_inertia_sq_tol = 1e-12 * inertia * inertia;
         } else {
-            c.has_3d_rest = false;
-            c.has_planar_extent = false;
-            c.rest_inertia_sq_tol = 0.0;
+            let gm = std::sync::Arc::make_mut(&mut c.geom);
+            gm.has_3d_rest = false;
+            gm.has_planar_extent = false;
+            gm.rest_inertia_sq_tol = 0.0;
         }
 
         {
@@ -4699,8 +5726,9 @@ impl Mechanics {
                     rh.jacobi_w = 1.0;
                 }
             }
-            c.has_jacobi_hinges = has_jacobi_hinges;
-            c.curv_scale = (4.0 / n_open.max(4) as f64).min(1.0);
+            let gm = std::sync::Arc::make_mut(&mut c.geom);
+            gm.has_jacobi_hinges = has_jacobi_hinges;
+            gm.curv_scale = (4.0 / n_open.max(4) as f64).min(1.0);
         }
 
         for &[u, v] in &g.edges {
@@ -4737,7 +5765,7 @@ impl Mechanics {
                 });
             }
         }
-        if c.n_struts > 0 {
+        if c.geom.n_struts > 0 {
             let mut strut_touch = [0u8; MAX_NODES];
             for cs in c.struts_slice() {
                 strut_touch[usize::from(cs.u)] = strut_touch[usize::from(cs.u)].saturating_add(1);
@@ -4755,7 +5783,7 @@ impl Mechanics {
                     cs.jacobi_w = 1.0;
                 }
             }
-            c.has_jacobi_struts = has_jacobi_struts;
+            std::sync::Arc::make_mut(&mut c.geom).has_jacobi_struts = has_jacobi_struts;
         }
 
         for &[ia, ib, ic] in &g.webs {
@@ -4777,11 +5805,10 @@ impl Mechanics {
                 max_r0 = cn.r0;
             }
         }
-        c.max_r0 = max_r0;
-        c.pair_key_base = if (2..=INLINE_NODES).contains(&n)
+        let pair_key_base = if (2..=INLINE_NODES).contains(&n)
             && c.n_hinges <= MAX_PAIR_HINGES
-            && c.n_struts <= INLINE_STRUTS
-            && c.n_webs <= INLINE_WEBS
+            && c.geom.n_struts <= INLINE_STRUTS
+            && c.geom.n_webs <= INLINE_WEBS
         {
             let hh = c.hot_hinges_slice();
             let mut unsigned_mask = 0u32;
@@ -4794,19 +5821,19 @@ impl Mechanics {
             }
             ((n - 2) as u32)
                 | ((c.n_hinges as u32) << 3)
-                | (u32::from(c.n_webs > 0) << 8)
-                | (u32::from(c.has_hub_edges) << 9)
-                | (u32::from(c.has_jacobi_hinges) << 10)
-                | (u32::from(c.has_3d_rest) << 11)
+                | (u32::from(c.geom.n_webs > 0) << 8)
+                | (u32::from(c.geom.has_hub_edges) << 9)
+                | (u32::from(c.geom.has_jacobi_hinges) << 10)
+                | (u32::from(c.geom.has_3d_rest) << 11)
                 | (unsigned_mask << 12)
-                | (u32::from(c.has_jacobi_struts) << 28)
+                | (u32::from(c.geom.has_jacobi_struts) << 28)
         } else {
             u32::MAX
         };
-        c.topo_sig_128 = if c.pair_key_base != u32::MAX {
+        let topo_sig_128 = if pair_key_base != u32::MAX {
             let mut hasher = blake3::Hasher::new();
-            hasher.update(&c.pair_key_base.to_le_bytes());
-            hasher.update(&[c.n as u8, c.n_hinges as u8, c.n_webs as u8, c.n_struts as u8]);
+            hasher.update(&pair_key_base.to_le_bytes());
+            hasher.update(&[c.n as u8, c.n_hinges as u8, c.geom.n_webs as u8, c.geom.n_struts as u8]);
             for hn in c.hot_nodes_slice().iter().skip(1) {
                 hasher.update(&[hn.parent, u8::from(hn.edge_jacobi_w < 0.999)]);
             }
@@ -4835,85 +5862,117 @@ impl Mechanics {
         } else {
             [0; 2]
         };
-        c.topo_sig = c.topo_sig_128[0];
+
+        {
+            let gm = std::sync::Arc::make_mut(&mut c.geom);
+            gm.max_r0 = max_r0;
+            gm.pair_key_base = pair_key_base;
+            gm.topo_sig_128 = topo_sig_128;
+            gm.topo_sig = topo_sig_128[0];
+        }
         if n <= INLINE_NODES {
-            for i in 0..n {
-                c.r0_inline[i] = c.cold_nodes_inline[i].r0;
-                c.parent_inline[i] = c.hot_nodes_inline[i].parent;
-            }
+            let nd_ref = &*c.nodes;
+            let n_h = c.n_hinges.min(MAX_PAIR_HINGES);
+            let hh_slice = &c.hot_hinges[..n_h];
+            let mut jac_e = [0u8; INLINE_NODES];
+            let mut gs_e = [0u8; INLINE_NODES];
+            let mut gs_e_rev = [0u8; INLINE_NODES];
             let mut n_gs_e = 0usize;
             let mut n_jac_e = 0usize;
             for i in 1..n {
-                let p = c.hot_nodes_inline[i].parent;
+                let p = nd_ref.hot_nodes_inline[i].parent;
                 if p == 255 {
                     continue;
                 }
-                if c.hot_nodes_inline[i].edge_jacobi_w < 0.999 {
-                    c.jac_e_inline[n_jac_e] = i as u8;
+                if nd_ref.hot_nodes_inline[i].edge_jacobi_w < 0.999 {
+                    jac_e[n_jac_e] = i as u8;
                     n_jac_e += 1;
                 } else {
-                    c.gs_e_inline[n_gs_e] = i as u8;
+                    gs_e[n_gs_e] = i as u8;
                     n_gs_e += 1;
                 }
             }
             for k in 0..n_gs_e {
-                c.gs_e_rev_inline[k] = c.gs_e_inline[n_gs_e - 1 - k];
+                gs_e_rev[k] = gs_e[n_gs_e - 1 - k];
             }
-            c.n_gs_e = n_gs_e as u8;
-            c.n_jac_e = n_jac_e as u8;
-
-            let n_h = c.n_hinges.min(MAX_PAIR_HINGES);
+            let mut jac_h = [0u8; MAX_PAIR_HINGES];
+            let mut gs_h = [0u8; MAX_PAIR_HINGES];
+            let mut gs_h_rev = [0u8; MAX_PAIR_HINGES];
             let mut n_gs_h = 0usize;
             let mut n_jac_h = 0usize;
-            {
-                let hh = if c.n_hinges <= INLINE_HINGES {
-                    &c.hot_hinges_inline[..n_h]
+            for h_i in 0..n_h {
+                if hh_slice[h_i].jacobi_w < 0.999 {
+                    jac_h[n_jac_h] = h_i as u8;
+                    n_jac_h += 1;
                 } else {
-                    &c.hot_hinges_overflow[..n_h]
-                };
-                for h_i in 0..n_h {
-                    if hh[h_i].jacobi_w < 0.999 {
-                        c.jac_h_inline[n_jac_h] = h_i as u8;
-                        n_jac_h += 1;
-                    } else {
-                        c.gs_h_inline[n_gs_h] = h_i as u8;
-                        n_gs_h += 1;
-                    }
+                    gs_h[n_gs_h] = h_i as u8;
+                    n_gs_h += 1;
                 }
             }
             for k in 0..n_gs_h {
-                c.gs_h_rev_inline[k] = c.gs_h_inline[n_gs_h - 1 - k];
+                gs_h_rev[k] = gs_h[n_gs_h - 1 - k];
             }
-            c.n_gs_h = n_gs_h as u8;
-            c.n_jac_h = n_jac_h as u8;
+            let gm = std::sync::Arc::make_mut(&mut c.geom);
+            for i in 0..n {
+                gm.r0_inline[i] = nd_ref.cold_nodes_inline[i].r0;
+                gm.parent_inline[i] = nd_ref.hot_nodes_inline[i].parent;
+            }
+            gm.gs_e_inline = gs_e;
+            gm.gs_e_rev_inline = gs_e_rev;
+            gm.jac_e_inline = jac_e;
+            gm.n_gs_e = n_gs_e as u8;
+            gm.n_jac_e = n_jac_e as u8;
+            gm.gs_h_inline = gs_h;
+            gm.gs_h_rev_inline = gs_h_rev;
+            gm.jac_h_inline = jac_h;
+            gm.n_gs_h = n_gs_h as u8;
+            gm.n_jac_h = n_jac_h as u8;
 
-            let n_s = c.n_struts.min(INLINE_STRUTS);
+            let n_s = gm.n_struts.min(INLINE_STRUTS);
             let mut n_gs_s = 0usize;
             let mut n_jac_s = 0usize;
-            {
-                let struts = if c.n_struts <= INLINE_STRUTS {
-                    &c.struts_inline[..n_s]
+            let mut gs_s = [0u8; INLINE_STRUTS];
+            let mut gs_s_rev = [0u8; INLINE_STRUTS];
+            let mut jac_s = [0u8; INLINE_STRUTS];
+            let mut strut_uv = [[0u8; 2]; INLINE_STRUTS];
+            for s_idx in 0..n_s {
+                let st = if gm.n_struts <= INLINE_STRUTS {
+                    gm.struts_inline[s_idx]
                 } else {
-                    &c.struts_overflow[..n_s]
+                    gm.struts_overflow[s_idx]
                 };
-                for s_idx in 0..n_s {
-                    let st = struts[s_idx];
-                    c.strut_uv_inline[s_idx] = [st.u, st.v];
-                    if st.jacobi_w < 0.999 {
-                        c.jac_s_inline[n_jac_s] = s_idx as u8;
-                        n_jac_s += 1;
-                    } else {
-                        c.gs_s_inline[n_gs_s] = s_idx as u8;
-                        n_gs_s += 1;
-                    }
+                strut_uv[s_idx] = [st.u, st.v];
+                if st.jacobi_w < 0.999 {
+                    jac_s[n_jac_s] = s_idx as u8;
+                    n_jac_s += 1;
+                } else {
+                    gs_s[n_gs_s] = s_idx as u8;
+                    n_gs_s += 1;
                 }
             }
             for k in 0..n_gs_s {
-                c.gs_s_rev_inline[k] = c.gs_s_inline[n_gs_s - 1 - k];
+                gs_s_rev[k] = gs_s[n_gs_s - 1 - k];
             }
-            c.n_gs_s = n_gs_s as u8;
-            c.n_jac_s = n_jac_s as u8;
+            gm.strut_uv_inline = strut_uv;
+            gm.gs_s_inline = gs_s;
+            gm.gs_s_rev_inline = gs_s_rev;
+            gm.jac_s_inline = jac_s;
+            gm.n_gs_s = n_gs_s as u8;
+            gm.n_jac_s = n_jac_s as u8;
         }
+        let geom_done = std::mem::replace(&mut c.geom, empty_mech_geom_arc());
+        let geom_owned = match std::sync::Arc::try_unwrap(geom_done) {
+            Ok(v) => v,
+            Err(a) => (*a).clone(),
+        };
+        c.geom = intern_mech_geom(geom_owned);
+        let nodes_done = std::mem::replace(&mut c.nodes, empty_mech_fluid_arc());
+        let nodes_owned = match std::sync::Arc::try_unwrap(nodes_done) {
+            Ok(v) => v,
+            Err(a) => (*a).clone(),
+        };
+        c.nodes = intern_mech_fluid(nodes_owned);
+        self.sync_dispatch_fast();
     }
 
     /// 1-pass O(n) Procrustes `(cos(yaw), sin(yaw))` from cached `m_rest_xyz[0..2]` (zero `Graph` reads,
@@ -4921,12 +5980,12 @@ impl Mechanics {
     #[inline]
     fn planar_yaw_cs(&self, pos: &[[f64; 3]], n: usize) -> Option<(f64, f64, f64)> {
         let c = self.cache.as_deref()?;
-        if n < 2 || !c.has_planar_extent || c.n < n || pos.len() < n {
+        if n < 2 || !c.geom.has_planar_extent || c.n < n || pos.len() < n {
             return None;
         }
         let nodes = c.cold_nodes_slice();
         let p0 = pos[0];
-        let (s_c, s_s) = if c.has_3d_rest {
+        let (s_c, s_s) = if c.geom.has_3d_rest {
             let (mut sc, mut ss) = (0.0, 0.0);
             for i in 0..n {
                 let mr = nodes[i].m_rest_xyz;
@@ -4950,7 +6009,7 @@ impl Mechanics {
             (c00 + c11, c10 - c01)
         };
         let r2 = s_c * s_c + s_s * s_s;
-        if r2 <= c.rest_inertia_sq_tol {
+        if r2 <= c.geom.rest_inertia_sq_tol {
             return None;
         }
         let inv_r = 1.0 / libm::sqrt(r2);
@@ -4961,14 +6020,14 @@ impl Mechanics {
     pub fn cached_rest_forward_angle(&mut self, g: &Graph) -> f64 {
         let n = self.pos.len().min(g.nodes.len()).min(MAX_NODES);
         self.ensure_cache(g, n);
-        self.cache.as_deref().map_or(0.0, |c| c.rest_fwd)
+        self.cache.as_deref().map_or(0.0, |c| c.geom.rest_fwd)
     }
 
     /// Cached calibrated steering sign (`+1.0` or `-1.0`) aligning positive turn with CW yaw.
     pub fn cached_turn_sign(&mut self, g: &Graph) -> f64 {
         let n = self.pos.len().min(g.nodes.len()).min(MAX_NODES);
         self.ensure_cache(g, n);
-        self.cache.as_deref().map_or(1.0, |c| c.turn_sign)
+        self.cache.as_deref().map_or(1.0, |c| c.geom.turn_sign)
     }
 
     /// Cached lateral-foot query for Phase-5 dispatch without re-walking `Graph::nodes`.
@@ -4979,7 +6038,7 @@ impl Mechanics {
             return false;
         }
         self.ensure_cache(g, n);
-        self.cache.as_deref().is_some_and(|c| c.has_lateral_feet)
+        self.cache.as_deref().is_some_and(|c| c.geom.has_lateral_feet)
     }
 
     /// True only when the organism's legged walker solver actually activates (`active_gait == true`),
@@ -4994,7 +6053,7 @@ impl Mechanics {
         if !self
             .cache
             .as_deref()
-            .is_some_and(|c| c.has_lateral_feet && c.n_webs == 0)
+            .is_some_and(|c| c.geom.has_lateral_feet && c.geom.n_webs == 0)
         {
             return false;
         }
@@ -5021,14 +6080,41 @@ impl Mechanics {
         self.ensure_legged_cache(g, n);
         let c = self.cache.as_deref()?;
         let lc = c.legged.as_deref()?;
-        if c.n_webs > 0
+        if c.geom.n_webs > 0
             || !lc.active_gait
             || lc.quad_key == u32::MAX
-            || lc.non_anc.len() > MAX_NON_ANC
+            || usize::from(lc.m_non_anc) > MAX_NON_ANC
         {
             return None;
         }
         Some((lc.quad_key, lc.quad_sig))
+    }
+
+    /// Prefetch the lazily populated `MechanicsCache` into L2 cache before hot-path dispatch.
+    #[inline(always)]
+    pub fn prefetch_cache_t0(&self) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(c) = self.cache.as_deref() {
+            // SAFETY: `c` points to a valid live `MechanicsCache`; `_mm_prefetch` is a non-faulting hint.
+            unsafe {
+                core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
+                    (c as *const MechanicsCache) as *const i8,
+                );
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn prefetch_cache_t1(&self) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(c) = self.cache.as_deref() {
+            // SAFETY: `c` points to a valid live `MechanicsCache`; `_mm_prefetch` is a non-faulting hint.
+            unsafe {
+                core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T1 }>(
+                    (c as *const MechanicsCache) as *const i8,
+                );
+            }
+        }
     }
 
     /// Single-pass cache query for terrestrial legged dispatch:
@@ -5041,16 +6127,57 @@ impl Mechanics {
         if n < 5 {
             return None;
         }
+        let key = CacheKey {
+            n: n as u8,
+            swim_pitched: self.swim_pitched,
+            revision: g.revision,
+            nodes_len: g.nodes.len().min(u16::MAX as usize) as u16,
+            edges_len: g.edges.len().min(u16::MAX as usize) as u16,
+            webs_len: g.webs.len().min(u16::MAX as usize) as u16,
+        };
+        if self.cache.is_some() && self.dispatch_fast.key == key {
+            let state = self.dispatch_fast.legged_state;
+            if state == 1 {
+                return None;
+            } else if state == 3 {
+                return if (5..=INLINE_NODES).contains(&n)
+                    && self.pos.len() >= n
+                    && self.velocity.len() >= n
+                    && self.lengths.len() >= n
+                    && self.radii.len() >= n
+                    && self.mass.len() >= n
+                {
+                    Some(Some((
+                        self.dispatch_fast.legged_quad_key,
+                        self.dispatch_fast.legged_quad_sig,
+                    )))
+                } else {
+                    Some(None)
+                };
+            } else if state == 2 {
+                return Some(None);
+            }
+        }
         self.ensure_cache(g, n);
         let state = {
             let c = self.cache.as_deref()?;
-            if !(c.has_lateral_feet && c.n_webs == 0) {
-                return None;
-            }
             c.legged_state
         };
         if state == 0 {
+            let need_legged = {
+                let c = self.cache.as_deref()?;
+                c.geom.has_lateral_feet && c.geom.n_webs == 0
+            };
+            if !need_legged {
+                if let Some(c) = self.cache.as_deref_mut() {
+                    c.legged_state = 1;
+                }
+                self.dispatch_fast.legged_state = 1;
+                return None;
+            }
             self.ensure_legged_cache(g, n);
+        } else if state == 1 {
+            return None;
         }
         let c = self.cache.as_deref()?;
         match c.legged_state {
@@ -5068,20 +6195,29 @@ impl Mechanics {
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn set_cached_rot_opt(slot: &mut Option<Box<Mat3>>, rot: Mat3) {
+        if let Some(b) = slot.as_deref_mut() {
+            *b = rot;
+        } else {
+            *slot = Some(Box::new(rot));
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn ensure_initial_rot_cold(&mut self, n: usize) -> Mat3 {
-        if let Some(rot) = self.cached_rot {
+        if let Some(&rot) = self.cached_rot.as_deref() {
             let planar_opt = self.planar_yaw_cs(&self.pos, n);
             let has_3d_pos_z = (1..n).any(|i| (self.pos[i][2] - self.pos[0][2]).abs() > 1e-9);
             let c = self.cache.as_deref_mut().unwrap();
-            let [cf, sf] = c.rest_fwd_cs;
+            let [cf, sf] = c.geom.rest_fwd_cs;
             let (cy, sy, yaw_opt) = if let Some((p_cy, p_sy, yaw_val)) = planar_opt {
-                let has_3d_z = c.has_3d_rest || has_3d_pos_z;
+                let has_3d_z = c.geom.has_3d_rest || has_3d_pos_z;
                 let yaw = if has_3d_z {
                     let fw = mat3_mul_vec(&rot, [cf, sf, 0.0]);
                     if fw[0] * fw[0] + fw[1] * fw[1] > 1e-8 {
-                        libm::atan2(fw[1], fw[0]) - c.rest_fwd
+                        libm::atan2(fw[1], fw[0]) - c.geom.rest_fwd
                     } else {
                         yaw_val
                     }
@@ -5097,7 +6233,7 @@ impl Mechanics {
                     (
                         fw[0] * inv_fw,
                         fw[1] * inv_fw,
-                        Some(libm::atan2(fw[1], fw[0]) - c.rest_fwd),
+                        Some(libm::atan2(fw[1], fw[0]) - c.geom.rest_fwd),
                     )
                 } else {
                     let (cy_s, sy_s) = normalize_planar_seed(rot[0][0], rot[1][0]);
@@ -5112,7 +6248,7 @@ impl Mechanics {
             return rot;
         }
         let computed = self.planar_yaw_cs(&self.pos, n);
-        let mut has_3d_z = self.cache.as_deref().unwrap().has_3d_rest;
+        let mut has_3d_z = self.cache.as_deref().unwrap().geom.has_3d_rest;
         let p0 = self.pos[0];
         if !has_3d_z {
             for i in 1..n {
@@ -5126,7 +6262,7 @@ impl Mechanics {
         if has_3d_z {
             let c_ref = self.cache.as_deref().unwrap();
             let nodes = c_ref.cold_nodes_slice();
-            if c_ref.has_3d_rest {
+            if c_ref.geom.has_3d_rest {
                 for i in 0..n {
                     let mr = nodes[i].m_rest_xyz;
                     let p = sub3(self.pos[i], p0);
@@ -5168,7 +6304,7 @@ impl Mechanics {
             r
         } else if has_3d_z {
             let cov_n2: f64 = cov.iter().flatten().map(|&v| v * v).sum();
-            let cov_tol = c.rest_inertia_sq_tol.max(1e-36);
+            let cov_tol = c.geom.rest_inertia_sq_tol.max(1e-36);
             if cov_n2 > cov_tol {
                 let (seed_cy, seed_sy) = {
                     let c2_s2 = c.last_cy * c.last_cy + c.last_sy * c.last_sy;
@@ -5180,14 +6316,14 @@ impl Mechanics {
                 };
                 let r = extract_so3_rotation(&cov, seed_cy, seed_sy);
                 c.last_rot = r;
-                let [cf, sf] = c.rest_fwd_cs;
+                let [cf, sf] = c.geom.rest_fwd_cs;
                 let fw = mat3_mul_vec(&r, [cf, sf, 0.0]);
                 let fw2 = fw[0] * fw[0] + fw[1] * fw[1];
                 c.last_yaw = if fw2 > 1e-8 {
                     let inv_fw = 1.0 / libm::sqrt(fw2);
                     c.last_cy = fw[0] * inv_fw;
                     c.last_sy = fw[1] * inv_fw;
-                    Some(libm::atan2(fw[1], fw[0]) - c.rest_fwd)
+                    Some(libm::atan2(fw[1], fw[0]) - c.geom.rest_fwd)
                 } else {
                     let (cy_s, sy_s) = normalize_planar_seed(r[0][0], r[1][0]);
                     c.last_cy = cy_s;
@@ -5256,18 +6392,13 @@ impl Mechanics {
             return;
         }
         let c = self.cache.as_deref_mut().unwrap();
-        let turn = (turn_bias * c.turn_sign).clamp(-0.75, 0.75);
+        let turn = (turn_bias * c.geom.turn_sign).clamp(-0.75, 0.75);
         let turn_norm = (turn / (BEND_GAIN * 0.65)).clamp(-1.0, 1.0);
         let steer_lat = 0.65 * turn_norm;
-        let bend_turn = turn * c.curv_scale;
+        let bend_turn = turn * c.geom.curv_scale;
         let b85 = 0.85 * bend_turn;
         let b35 = 0.35 * bend_turn;
-        let nh = c.n_hinges;
-        let (hot, meta) = if nh <= INLINE_HINGES {
-            (&mut c.hot_hinges_inline[..nh], &c.hinge_meta_inline[..nh])
-        } else {
-            (&mut c.hot_hinges_overflow[..nh], &c.hinge_meta_overflow[..nh])
-        };
+        let (hot, meta) = c.hot_hinges_and_meta_mut();
         for (hh, hm) in hot.iter_mut().zip(meta.iter()) {
             let act = node_actuation
                 .get(usize::from(hh.b))
@@ -5294,18 +6425,13 @@ impl Mechanics {
             return;
         }
         let c = self.cache.as_deref_mut().unwrap();
-        let turn = (turn_bias * c.turn_sign).clamp(-0.75, 0.75);
+        let turn = (turn_bias * c.geom.turn_sign).clamp(-0.75, 0.75);
         let turn_norm = (turn / (BEND_GAIN * 0.65)).clamp(-1.0, 1.0);
         let steer_lat = 0.65 * turn_norm;
-        let bend_turn = turn * c.curv_scale;
+        let bend_turn = turn * c.geom.curv_scale;
         let b85 = 0.85 * bend_turn;
         let b35 = 0.35 * bend_turn;
-        let nh = c.n_hinges;
-        let (hot, meta) = if nh <= INLINE_HINGES {
-            (&mut c.hot_hinges_inline[..nh], &c.hinge_meta_inline[..nh])
-        } else {
-            (&mut c.hot_hinges_overflow[..nh], &c.hinge_meta_overflow[..nh])
-        };
+        let (hot, meta) = c.hot_hinges_and_meta_mut();
         for (hh, hm) in hot.iter_mut().zip(meta.iter()) {
             let act = scaled_cpg[usize::from(hh.b_cpg_slot)].clamp(-1.0, 1.0);
             Self::update_hinge_entry(hh, hm, act, &rot, steer_lat, bend_turn, b85, b35);
@@ -5412,8 +6538,8 @@ impl Mechanics {
         {
             return 0.0;
         }
-        let rot_a = self.cached_rot.unwrap_or(c_a.last_rot);
-        let rot_b = other.cached_rot.unwrap_or(c_b.last_rot);
+        let rot_a = self.cached_rot.as_deref().copied().unwrap_or(c_a.last_rot);
+        let rot_b = other.cached_rot.as_deref().copied().unwrap_or(c_b.last_rot);
         let mut max_diff = 0.0f64;
         for ((hh_a, hm_a), (hh_b, hm_b)) in c_a
             .hot_hinges_slice()
@@ -5609,8 +6735,8 @@ impl Mechanics {
             let has_gravity = env.gravity_ms2.is_finite() && env.gravity_ms2 > 0.0;
             let gz_fin = env.ground_z_m.is_finite();
             let mut any_floor_pen = false;
-            let mut sub_ok = cache.n_webs == 0 && env.ground_mu == 0.0;
-            let mut land_air_ok = cache.n_webs == 0
+            let mut sub_ok = cache.geom.n_webs == 0 && env.ground_mu == 0.0;
+            let mut land_air_ok = cache.geom.n_webs == 0
                 && gz_fin
                 && env.ground_z_m >= env.sea_level_m
                 && env.ground_mu.is_finite()
@@ -5664,9 +6790,9 @@ impl Mechanics {
                 bx,
                 by,
                 bz,
-                cache.n_webs > 0,
-                cache.any_hydro,
-                cache.rest_fwd,
+                cache.geom.n_webs > 0,
+                cache.geom.any_hydro,
+                cache.geom.rest_fwd,
                 sub_ok,
                 land_air_ok,
             )
@@ -5776,7 +6902,7 @@ impl Mechanics {
         self.ensure_cache(g, n);
         self.update_hinges(n, node_actuation, turn_bias);
 
-        let has_webs = self.cache.as_deref().unwrap().n_webs > 0;
+        let has_webs = self.cache.as_deref().unwrap().geom.n_webs > 0;
         let (all_submerged, all_aerial) = {
             let c = self.cache.as_deref().unwrap();
             let hot = c.hot_nodes_slice();
@@ -5784,8 +6910,8 @@ impl Mechanics {
             let has_gravity = env.gravity_ms2.is_finite() && env.gravity_ms2 > 0.0;
             let gz_fin = env.ground_z_m.is_finite();
             let mut any_floor_pen = false;
-            let mut sub_ok = c.n_webs == 0 && env.ground_mu == 0.0;
-            let mut land_air_ok = c.n_webs == 0
+            let mut sub_ok = c.geom.n_webs == 0 && env.ground_mu == 0.0;
+            let mut land_air_ok = c.geom.n_webs == 0
                 && gz_fin
                 && env.ground_z_m >= env.sea_level_m
                 && env.ground_mu.is_finite()
@@ -5893,7 +7019,7 @@ impl Mechanics {
                 by += mi * p[1];
                 bz += mi * p[2];
             }
-            (cache.inv_total_mass, bx, by, bz, cache.n_webs > 0, cache.rest_fwd)
+            (cache.inv_total_mass, bx, by, bz, cache.geom.n_webs > 0, cache.geom.rest_fwd)
         };
         self.update_hinges_cpg(n, scaled_cpg, turn_bias);
         let mut acts = [0.0f64; MAX_NODES];
@@ -6334,10 +7460,8 @@ impl Mechanics {
         Some((capped_hinge_step(err, denom, wa, wb, wc), wa, wb, wc))
     }
 
-    #[cold]
-    #[inline(never)]
-    fn refresh_pelagic_fluid_rft_cold(
-        cache: &mut MechanicsCache,
+    fn compute_fluid_rft_into(
+        nd: &mut MechFluidNodes,
         radii: &[f64],
         n: usize,
         fkey: (u64, u64),
@@ -6345,11 +7469,11 @@ impl Mechanics {
         mu: f64,
         h: f64,
     ) {
-        let fkey_match = cache.fluid_key == fkey;
-        let (hot_nodes, cold_nodes) = if cache.n <= INLINE_NODES {
-            (&mut cache.hot_nodes_inline[..n], &mut cache.cold_nodes_inline[..n])
+        let fkey_match = nd.fluid_key == fkey;
+        let (hot_nodes, cold_nodes) = if nd.n <= INLINE_NODES {
+            (&mut nd.hot_nodes_inline[..n], &mut nd.cold_nodes_inline[..n])
         } else {
-            (&mut cache.hot_nodes_overflow[..n], &mut cache.cold_nodes_overflow[..n])
+            (&mut nd.hot_nodes_overflow[..n], &mut nd.cold_nodes_overflow[..n])
         };
         for i in 0..n {
             let hn = &mut hot_nodes[i];
@@ -6383,7 +7507,28 @@ impl Mechanics {
             hn.inv_a = inv_a;
             hn.d_inv = inv_b - inv_a;
         }
-        cache.fluid_key = fkey;
+        nd.fluid_key = fkey;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh_pelagic_fluid_rft_cold(
+        cache: &mut MechanicsCache,
+        radii: &[f64],
+        n: usize,
+        fkey: (u64, u64),
+        rho: f64,
+        mu: f64,
+        h: f64,
+    ) {
+        if !cache.geom.any_hydro {
+            let mut next_nodes = (*cache.nodes).clone();
+            Self::compute_fluid_rft_into(&mut next_nodes, radii, n, fkey, rho, mu, h);
+            cache.nodes = intern_mech_fluid(next_nodes);
+        } else {
+            let nodes_mut = std::sync::Arc::make_mut(&mut cache.nodes);
+            Self::compute_fluid_rft_into(nodes_mut, radii, n, fkey, rho, mu, h);
+        }
     }
 
     #[inline(never)]
@@ -6394,7 +7539,7 @@ impl Mechanics {
         any_hydro: bool,
         strut_targets: &mut [(f64, f64); INLINE_STRUTS],
     ) -> usize {
-        let n_s = cache.n_struts.min(INLINE_STRUTS);
+        let n_s = cache.geom.n_struts.min(INLINE_STRUTS);
         let hot_hinges = cache.hot_hinges_slice();
         let hinge_meta = cache.hinge_meta_slice();
         let struts = cache.struts_slice();
@@ -6598,6 +7743,136 @@ impl Mechanics {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_pelagic_hinge_planar_fallback_cold(
+        u: [f64; 3],
+        v: [f64; 3],
+        u2: f64,
+        v2: f64,
+        n_use: [f64; 3],
+        target: f64,
+        comp: f64,
+        iaa: f64,
+        dia: f64,
+        iab: f64,
+        dib: f64,
+        iac: f64,
+        dic: f64,
+        ta: [f64; 3],
+        tb: [f64; 3],
+        tc: [f64; 3],
+    ) -> Option<(f64, [f64; 3], [f64; 3], [f64; 3])> {
+        let (err, [g_a, g_b, g_c]) = projected_plane_hinge_grad(u, v, u2, v2, n_use, target)?;
+        let ka = dia * dot3(ta, g_a);
+        let wa = [iaa * g_a[0] + ka * ta[0], iaa * g_a[1] + ka * ta[1], iaa * g_a[2] + ka * ta[2]];
+        let kb = dib * dot3(tb, g_b);
+        let wb = [iab * g_b[0] + kb * tb[0], iab * g_b[1] + kb * tb[1], iab * g_b[2] + kb * tb[2]];
+        let kc = dic * dot3(tc, g_c);
+        let wc = [iac * g_c[0] + kc * tc[0], iac * g_c[1] + kc * tc[1], iac * g_c[2] + kc * tc[2]];
+        let denom = dot3(g_a, wa) + dot3(g_b, wb) + dot3(g_c, wc) + comp;
+        if !(denom > 1e-24 && denom.is_finite()) {
+            return None;
+        }
+        Some((capped_hinge_step(err, denom, wa, wb, wc), wa, wb, wc))
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_pelagic_hinge_3d_fallback_cold(
+        u: [f64; 3],
+        v: [f64; 3],
+        u2: f64,
+        v2: f64,
+        u2v2: f64,
+        uv_dot: f64,
+        w: [f64; 3],
+        w2: f64,
+        n_active: [f64; 3],
+        body_rot: &Mat3,
+        target: f64,
+        unsigned_3d: bool,
+        comp: f64,
+        iaa: f64,
+        dia: f64,
+        iab: f64,
+        dib: f64,
+        iac: f64,
+        dic: f64,
+        ta: [f64; 3],
+        tb: [f64; 3],
+        tc: [f64; 3],
+    ) -> Option<(f64, [f64; 3], [f64; 3], [f64; 3])> {
+        let inv_u2v2 = 1.0 / u2v2;
+        let w_len = libm::sqrt(w2);
+        let lu_lv = libm::sqrt(u2v2);
+        let inv_u2 = v2 * inv_u2v2;
+        let inv_v2 = u2 * inv_u2v2;
+        let ca = cross3(w, u);
+        let cc = cross3(w, v);
+        let g_a_t = [-ca[0] * inv_u2, -ca[1] * inv_u2, -ca[2] * inv_u2];
+        let g_c_t = [cc[0] * inv_v2, cc[1] * inv_v2, cc[2] * inv_v2];
+        let g_b_t = [
+            -(g_a_t[0] + g_c_t[0]),
+            -(g_a_t[1] + g_c_t[1]),
+            -(g_a_t[2] + g_c_t[2]),
+        ];
+        let ka_t = dia * dot3(ta, g_a_t);
+        let wa_t = [iaa * g_a_t[0] + ka_t * ta[0], iaa * g_a_t[1] + ka_t * ta[1], iaa * g_a_t[2] + ka_t * ta[2]];
+        let kb_t = dib * dot3(tb, g_b_t);
+        let wb_t = [iab * g_b_t[0] + kb_t * tb[0], iab * g_b_t[1] + kb_t * tb[1], iab * g_b_t[2] + kb_t * tb[2]];
+        let kc_t = dic * dot3(tc, g_c_t);
+        let wc_t = [iac * g_c_t[0] + kc_t * tc[0], iac * g_c_t[1] + kc_t * tc[1], iac * g_c_t[2] + kc_t * tc[2]];
+        let denom_t_mass = dot3(g_a_t, wa_t) + dot3(g_b_t, wb_t) + dot3(g_c_t, wc_t) + w2 * comp;
+        if !(denom_t_mass > 1e-24 * w2 && denom_t_mass.is_finite()) {
+            return None;
+        }
+        let denom_ang = if uv_dot >= 0.0 { lu_lv + uv_dot } else { lu_lv - uv_dot };
+        let (err, inv_dm) = if unsigned_3d {
+            let inv_both = 1.0 / (denom_ang * denom_t_mass);
+            let inv_da = denom_t_mass * inv_both;
+            let inv_dm = denom_ang * inv_both;
+            let t_arg = (w_len * inv_da).clamp(0.0, 1.0);
+            let theta = if uv_dot >= 0.0 {
+                2.0 * fast_atan_01(t_arg)
+            } else {
+                std::f64::consts::PI - 2.0 * fast_atan_01(t_arg)
+            };
+            (theta - target, inv_dm)
+        } else {
+            let w_da = w_len * denom_ang;
+            let inv_all = 1.0 / (w_da * denom_t_mass);
+            let inv_dm = w_da * inv_all;
+            let inv_w_da = denom_t_mass * inv_all;
+            let inv_w = denom_ang * inv_w_da;
+            let inv_da = w_len * inv_w_da;
+            let bh_dot_n = dot3(w, n_active) * inv_w;
+            let t_arg = (w_len * inv_da).clamp(0.0, 1.0);
+            let theta = if uv_dot >= 0.0 {
+                2.0 * fast_atan_01(t_arg)
+            } else {
+                std::f64::consts::PI - 2.0 * fast_atan_01(t_arg)
+            };
+            if uv_dot > 0.0 && w2 < 0.02 * u2v2 && bh_dot_n.abs() < 0.5 {
+                let _ = body_rot;
+                return Self::hinge_oop_delta_cold(
+                    u, v, inv_u2, inv_v2, w, inv_w, theta, n_active, target, comp,
+                    iaa, dia, iab, dib, iac, dic, ta, tb, tc,
+                );
+            }
+            (theta - target * bh_dot_n, inv_dm)
+        };
+        let raw_lt = (-err * w_len) * inv_dm;
+        let lambda_t = if err.abs() <= 0.20 {
+            raw_lt
+        } else {
+            capped_hinge_step_cold(raw_lt, wa_t, wb_t, wc_t)
+        };
+        Some((lambda_t, wa_t, wb_t, wc_t))
+    }
+
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn eval_pelagic_hinge_delta<const HAS_WEBS: bool>(
@@ -6652,31 +7927,84 @@ impl Mechanics {
             } else {
                 plane_n
             };
-            let (err, [g_a, g_b, g_c]) =
-                projected_plane_hinge_grad(u, v, u2, v2, n_use, hg.target)?;
-            let ka = dia * dot3(ta, g_a);
-            let wa = [
-                iaa * g_a[0] + ka * ta[0],
-                iaa * g_a[1] + ka * ta[1],
-                iaa * g_a[2] + ka * ta[2],
+            let u_n = dot3(u, n_use);
+            let v_n = dot3(v, n_use);
+            let u_p = [
+                u[0] - u_n * n_use[0],
+                u[1] - u_n * n_use[1],
+                u[2] - u_n * n_use[2],
             ];
-            let kb = dib * dot3(tb, g_b);
-            let wb = [
-                iab * g_b[0] + kb * tb[0],
-                iab * g_b[1] + kb * tb[1],
-                iab * g_b[2] + kb * tb[2],
+            let v_p = [
+                v[0] - v_n * n_use[0],
+                v[1] - v_n * n_use[1],
+                v[2] - v_n * n_use[2],
             ];
-            let kc = dic * dot3(tc, g_c);
-            let wc = [
-                iac * g_c[0] + kc * tc[0],
-                iac * g_c[1] + kc * tc[1],
-                iac * g_c[2] + kc * tc[2],
-            ];
-            let denom = dot3(g_a, wa) + dot3(g_b, wb) + dot3(g_c, wc) + comp;
-            if !(denom > 1e-24 && denom.is_finite()) {
+            let u_p2 = dot3(u_p, u_p);
+            let v_p2 = dot3(v_p, v_p);
+            let s = dot3(n_use, w);
+            let c = -dot3(u_p, v_p);
+            let as_ = s.abs();
+            let ac_ = c.abs();
+            let as_le_ac = as_ <= ac_;
+            let m = if as_le_ac { ac_ } else { as_ };
+            let min_sc = if as_le_ac { as_ } else { ac_ };
+            if !(u_p2 >= 1e-12 * u2 && v_p2 >= 1e-12 * v2 && u_p2 >= 1e-24 && v_p2 >= 1e-24 && m >= 1e-30) {
                 return None;
             }
-            return Some((capped_hinge_step(err, denom, wa, wb, wc), wa, wb, wc));
+            let nu = cross3(n_use, u);
+            let nv = cross3(n_use, v);
+            let ga_raw = [-nu[0] * v_p2, -nu[1] * v_p2, -nu[2] * v_p2];
+            let gc_raw = [nv[0] * u_p2, nv[1] * u_p2, nv[2] * u_p2];
+            let gb_raw = [
+                -(ga_raw[0] + gc_raw[0]),
+                -(ga_raw[1] + gc_raw[1]),
+                -(ga_raw[2] + gc_raw[2]),
+            ];
+            let ka = dia * dot3(ta, ga_raw);
+            let wa_raw = [iaa * ga_raw[0] + ka * ta[0], iaa * ga_raw[1] + ka * ta[1], iaa * ga_raw[2] + ka * ta[2]];
+            let d_a = dot3(ga_raw, wa_raw);
+            let kb = dib * dot3(tb, gb_raw);
+            let wb_raw = [iab * gb_raw[0] + kb * tb[0], iab * gb_raw[1] + kb * tb[1], iab * gb_raw[2] + kb * tb[2]];
+            let d_ab = d_a + dot3(gb_raw, wb_raw);
+            let kc = dic * dot3(tc, gc_raw);
+            let wc_raw = [iac * gc_raw[0] + kc * tc[0], iac * gc_raw[1] + kc * tc[1], iac * gc_raw[2] + kc * tc[2]];
+            let up_vp = u_p2 * v_p2;
+            let up_vp2 = up_vp * up_vp;
+            let denom_raw = d_ab + dot3(gc_raw, wc_raw) + up_vp2 * comp;
+            let prod = m * denom_raw;
+            if prod.is_finite()
+                && prod > 1.0e-150
+                && prod < 1.0e150
+                && denom_raw > 1e-24 * up_vp2
+                && denom_raw.is_finite()
+            {
+                let inv_all = 1.0 / prod;
+                let inv_m = denom_raw * inv_all;
+                let inv_dm_raw = m * inv_all;
+                let t_arg = (min_sc * inv_m).clamp(0.0, 1.0);
+                let at = fast_atan_01(t_arg);
+                let alpha = if as_le_ac { at } else { std::f64::consts::FRAC_PI_2 - at };
+                let beta = if c < 0.0 { std::f64::consts::PI - alpha } else { alpha };
+                let phi = if s < 0.0 { -beta } else { beta };
+                let err0 = phi - hg.target;
+                let err = if err0 > std::f64::consts::PI {
+                    err0 - std::f64::consts::TAU
+                } else if err0 < -std::f64::consts::PI {
+                    err0 + std::f64::consts::TAU
+                } else {
+                    err0
+                };
+                let raw_lt = (-err) * (up_vp * inv_dm_raw);
+                let lam = if err.abs() <= 0.20 {
+                    raw_lt
+                } else {
+                    capped_hinge_step_cold(raw_lt, wa_raw, wb_raw, wc_raw)
+                };
+                return Some((lam, wa_raw, wb_raw, wc_raw));
+            }
+            return Self::eval_pelagic_hinge_planar_fallback_cold(
+                u, v, u2, v2, n_use, hg.target, comp, iaa, dia, iab, dib, iac, dic, ta, tb, tc,
+            );
         }
         if w2 <= 1e-8 * u2v2 {
             return Self::hinge_collinear_delta_cold(
@@ -6701,15 +8029,68 @@ impl Mechanics {
                 tc,
             );
         }
-        let inv_u2v2 = 1.0 / u2v2;
         let w_len = libm::sqrt(w2);
         let lu_lv = libm::sqrt(u2v2);
-        let inv_u2 = v2 * inv_u2v2;
-        let inv_v2 = u2 * inv_u2v2;
+        let uv_ge0 = uv_dot >= 0.0;
+        let denom_ang = if uv_ge0 { lu_lv + uv_dot } else { lu_lv - uv_dot };
         let ca = cross3(w, u);
         let cc = cross3(w, v);
-        let g_a_t = [-ca[0] * inv_u2, -ca[1] * inv_u2, -ca[2] * inv_u2];
-        let g_c_t = [cc[0] * inv_v2, cc[1] * inv_v2, cc[2] * inv_v2];
+        if hg.unsigned_3d {
+            let inv_u2v2 = 1.0 / u2v2;
+            let inv_u2 = v2 * inv_u2v2;
+            let inv_v2 = u2 * inv_u2v2;
+            let g_a_t = [-ca[0] * inv_u2, -ca[1] * inv_u2, -ca[2] * inv_u2];
+            let g_c_t = [cc[0] * inv_v2, cc[1] * inv_v2, cc[2] * inv_v2];
+            let g_b_t = [
+                -(g_a_t[0] + g_c_t[0]),
+                -(g_a_t[1] + g_c_t[1]),
+                -(g_a_t[2] + g_c_t[2]),
+            ];
+            let ka_t = dia * dot3(ta, g_a_t);
+            let wa_t = [
+                iaa * g_a_t[0] + ka_t * ta[0],
+                iaa * g_a_t[1] + ka_t * ta[1],
+                iaa * g_a_t[2] + ka_t * ta[2],
+            ];
+            let d_a = dot3(g_a_t, wa_t);
+            let kb_t = dib * dot3(tb, g_b_t);
+            let wb_t = [
+                iab * g_b_t[0] + kb_t * tb[0],
+                iab * g_b_t[1] + kb_t * tb[1],
+                iab * g_b_t[2] + kb_t * tb[2],
+            ];
+            let d_ab = d_a + dot3(g_b_t, wb_t);
+            let kc_t = dic * dot3(tc, g_c_t);
+            let wc_t = [
+                iac * g_c_t[0] + kc_t * tc[0],
+                iac * g_c_t[1] + kc_t * tc[1],
+                iac * g_c_t[2] + kc_t * tc[2],
+            ];
+            let denom_t_mass = d_ab + dot3(g_c_t, wc_t) + w2 * comp;
+            if !(denom_t_mass > 1e-24 * w2 && denom_t_mass.is_finite()) {
+                return None;
+            }
+            let inv_both = 1.0 / (denom_ang * denom_t_mass);
+            let inv_da = denom_t_mass * inv_both;
+            let inv_dm = denom_ang * inv_both;
+            let t_arg = (w_len * inv_da).clamp(0.0, 1.0);
+            let theta_p = 2.0 * fast_atan_01(t_arg);
+            let theta = if uv_ge0 {
+                theta_p
+            } else {
+                std::f64::consts::PI - theta_p
+            };
+            let err = theta - hg.target;
+            let raw_lt = (-err * w_len) * inv_dm;
+            let lambda_t = if err.abs() <= 0.20 {
+                raw_lt
+            } else {
+                capped_hinge_step_cold(raw_lt, wa_t, wb_t, wc_t)
+            };
+            return Some((lambda_t, wa_t, wb_t, wc_t));
+        }
+        let g_a_t = [-ca[0] * v2, -ca[1] * v2, -ca[2] * v2];
+        let g_c_t = [cc[0] * u2, cc[1] * u2, cc[2] * u2];
         let g_b_t = [
             -(g_a_t[0] + g_c_t[0]),
             -(g_a_t[1] + g_c_t[1]),
@@ -6721,85 +8102,66 @@ impl Mechanics {
             iaa * g_a_t[1] + ka_t * ta[1],
             iaa * g_a_t[2] + ka_t * ta[2],
         ];
+        let d_a = dot3(g_a_t, wa_t);
         let kb_t = dib * dot3(tb, g_b_t);
         let wb_t = [
             iab * g_b_t[0] + kb_t * tb[0],
             iab * g_b_t[1] + kb_t * tb[1],
             iab * g_b_t[2] + kb_t * tb[2],
         ];
+        let d_ab = d_a + dot3(g_b_t, wb_t);
         let kc_t = dic * dot3(tc, g_c_t);
         let wc_t = [
             iac * g_c_t[0] + kc_t * tc[0],
             iac * g_c_t[1] + kc_t * tc[1],
             iac * g_c_t[2] + kc_t * tc[2],
         ];
-        let denom_t_mass =
-            dot3(g_a_t, wa_t) + dot3(g_b_t, wb_t) + dot3(g_c_t, wc_t) + w2 * comp;
-        if !(denom_t_mass > 1e-24 * w2 && denom_t_mass.is_finite()) {
-            return None;
-        }
-        let denom_ang = if uv_dot >= 0.0 {
-            lu_lv + uv_dot
-        } else {
-            lu_lv - uv_dot
-        };
-        let (err, inv_dm) = if hg.unsigned_3d {
-            let inv_both = 1.0 / (denom_ang * denom_t_mass);
-            let inv_da = denom_t_mass * inv_both;
-            let inv_dm = denom_ang * inv_both;
-            let t_arg = (w_len * inv_da).clamp(0.0, 1.0);
-            let theta = if uv_dot >= 0.0 {
-                2.0 * fast_atan_01(t_arg)
-            } else {
-                std::f64::consts::PI - 2.0 * fast_atan_01(t_arg)
-            };
-            (theta - hg.target, inv_dm)
-        } else {
-            let w_da = w_len * denom_ang;
-            let inv_all = 1.0 / (w_da * denom_t_mass);
+        let scale = w_len * u2v2;
+        let scale2 = scale * scale;
+        let denom_t_mass = d_ab + dot3(g_c_t, wc_t) + scale2 * comp;
+        let w_da = w_len * denom_ang;
+        let prod = w_da * denom_t_mass;
+        if prod.is_finite()
+            && prod > 1.0e-150
+            && prod < 1.0e150
+            && denom_t_mass > 1e-24 * scale2
+            && denom_t_mass.is_finite()
+        {
+            let inv_all = 1.0 / prod;
             let inv_dm = w_da * inv_all;
             let inv_w_da = denom_t_mass * inv_all;
             let inv_w = denom_ang * inv_w_da;
             let inv_da = w_len * inv_w_da;
             let bh_dot_n = dot3(w, hg.n_active) * inv_w;
             let t_arg = (w_len * inv_da).clamp(0.0, 1.0);
-            let theta = if uv_dot >= 0.0 {
-                2.0 * fast_atan_01(t_arg)
+            let theta_p = 2.0 * fast_atan_01(t_arg);
+            let theta = if uv_ge0 {
+                theta_p
             } else {
-                std::f64::consts::PI - 2.0 * fast_atan_01(t_arg)
+                std::f64::consts::PI - theta_p
             };
             if uv_dot > 0.0 && w2 < 0.02 * u2v2 && bh_dot_n.abs() < 0.5 {
+                let inv_u2v2 = 1.0 / u2v2;
+                let inv_u2 = v2 * inv_u2v2;
+                let inv_v2 = u2 * inv_u2v2;
                 return Self::hinge_oop_delta_cold(
-                    u,
-                    v,
-                    inv_u2,
-                    inv_v2,
-                    w,
-                    inv_w,
-                    theta,
-                    hg.n_active,
-                    hg.target,
-                    comp,
-                    iaa,
-                    dia,
-                    iab,
-                    dib,
-                    iac,
-                    dic,
-                    ta,
-                    tb,
-                    tc,
+                    u, v, inv_u2, inv_v2, w, inv_w, theta, hg.n_active, hg.target, comp,
+                    iaa, dia, iab, dib, iac, dic, ta, tb, tc,
                 );
             }
-            (theta - hg.target * bh_dot_n, inv_dm)
-        };
-        let raw_lt = (-err * w_len) * inv_dm;
-        let lambda_t = if err.abs() <= 0.20 {
-            raw_lt
-        } else {
-            capped_hinge_step_cold(raw_lt, wa_t, wb_t, wc_t)
-        };
-        Some((lambda_t, wa_t, wb_t, wc_t))
+            let err = theta - hg.target * bh_dot_n;
+            let raw_lt = (-err * scale) * inv_dm;
+            let lambda_t = if err.abs() <= 0.20 {
+                raw_lt
+            } else {
+                capped_hinge_step_cold(raw_lt, wa_t, wb_t, wc_t)
+            };
+            return Some((lambda_t, wa_t, wb_t, wc_t));
+        }
+        Self::eval_pelagic_hinge_3d_fallback_cold(
+            u, v, u2, v2, u2v2, uv_dot, w, w2, hg.n_active, body_rot, hg.target,
+            hg.unsigned_3d, comp, iaa, dia, iab, dib, iac, dic, ta, tb, tc,
+        )
     }
 
     #[inline(always)]
@@ -7462,16 +8824,16 @@ impl Mechanics {
         // Hoisted once-per-tick RFT update (zero `libm::log`) + coupled-strut scratch targets.
         let fkey = (rho.to_bits(), mu.to_bits());
         let cache_mut = cache.as_deref_mut().unwrap();
-        let any_hydro = cache_mut.any_hydro;
-        if cache_mut.fluid_key != fkey || any_hydro {
+        let any_hydro = cache_mut.geom.any_hydro;
+        if cache_mut.nodes.fluid_key != fkey || any_hydro {
             Self::refresh_pelagic_fluid_rft_cold(cache_mut, radii, n, fkey, rho, mu, h);
         }
         let c_ref: &MechanicsCache = &*cache_mut;
         let body_rot = c_ref.last_rot;
-        let use_planar_motor = !c_ref.has_3d_rest;
-        let has_hub_edges = c_ref.has_hub_edges;
-        let has_jacobi_hinges = c_ref.has_jacobi_hinges;
-        let has_jacobi_struts = c_ref.has_jacobi_struts;
+        let use_planar_motor = !c_ref.geom.has_3d_rest;
+        let has_hub_edges = c_ref.geom.has_hub_edges;
+        let has_jacobi_hinges = c_ref.geom.has_jacobi_hinges;
+        let has_jacobi_struts = c_ref.geom.has_jacobi_struts;
         let hot_nodes = c_ref.hot_nodes_slice();
         let cold_nodes = c_ref.cold_nodes_slice();
         let hot_hinges = c_ref.hot_hinges_slice();
@@ -7632,51 +8994,14 @@ impl Mechanics {
             }
 
             if sub == 0 || sub == 2 {
-                let mut t_acc = [[0.0; 3]; CAP];
-                let mut edge_dir = [[0.0; 3]; CAP];
-                let mut t_deg = [0u8; CAP];
-                for i in 1..n {
-                    let p = hot_nodes[i].parent;
-                    if p == 255 {
-                        edge_dir[i] = [0.0; 3];
-                        continue;
-                    }
-                    let pi = usize::from(p);
-                    let dx = sub3(pos[i], pos[pi]);
-                    let len2 = dot3(dx, dx);
-                    if len2 > 1e-24 {
-                        let inv_l = 1.0 / libm::sqrt(len2);
-                        let e = [dx[0] * inv_l, dx[1] * inv_l, dx[2] * inv_l];
-                        edge_dir[i] = e;
-                        t_acc[i][0] += e[0];
-                        t_acc[i][1] += e[1];
-                        t_acc[i][2] += e[2];
-                        t_deg[i] += 1;
-                        t_acc[pi][0] += e[0];
-                        t_acc[pi][1] += e[1];
-                        t_acc[pi][2] += e[2];
-                        t_deg[pi] += 1;
-                    } else {
-                        edge_dir[i] = [0.0; 3];
-                    }
-                }
-                for i in 0..n {
-                    tangents[i] = match t_deg[i] {
-                        1 => t_acc[i],
-                        0 => mat3_mul_vec(&body_rot, cold_nodes[i].rest_axis),
-                        _ => {
-                            let tn2 = dot3(t_acc[i], t_acc[i]);
-                            if tn2 > 0.09 {
-                                let inv_t = 1.0 / libm::sqrt(tn2);
-                                [t_acc[i][0] * inv_t, t_acc[i][1] * inv_t, t_acc[i][2] * inv_t]
-                            } else if hot_nodes[i].parent != 255 && dot3(edge_dir[i], edge_dir[i]) > 0.5 {
-                                edge_dir[i]
-                            } else {
-                                mat3_mul_vec(&body_rot, cold_nodes[i].rest_axis)
-                            }
-                        }
-                    };
-                }
+                resolve_substep_tangents_scalar(
+                    n,
+                    hot_nodes,
+                    cold_nodes,
+                    &body_rot,
+                    &pos[..n],
+                    &mut tangents[..n],
+                );
                 if HAS_WEBS {
                     n_wg = 0;
                     web_geom_overflow.clear();
@@ -8229,22 +9554,6 @@ impl Mechanics {
         true
     }
 
-    #[inline(always)]
-    pub(crate) fn prefetch_hot(&self) {
-        if let Some(cache_ptr) = self.cache.as_deref() {
-            crate::simd2::prefetch_t0(cache_ptr);
-            crate::simd2::prefetch_t0(&cache_ptr.hot_nodes_inline[0]);
-            crate::simd2::prefetch_t0(&cache_ptr.hot_hinges_inline[0]);
-        }
-        if !self.pos.is_empty() {
-            crate::simd2::prefetch_t0(self.pos.as_ptr());
-            crate::simd2::prefetch_t0(self.velocity.as_ptr());
-        }
-        if !self.radii.is_empty() {
-            crate::simd2::prefetch_t0(self.radii.as_ptr());
-        }
-    }
-
     #[cold]
     #[inline(never)]
     fn post_floor_lift_within_limit(
@@ -8272,7 +9581,7 @@ impl Mechanics {
             if !pz.is_finite() {
                 return false;
             }
-            let r_i = if c.any_hydro && hot[i].is_hydro {
+            let r_i = if c.geom.any_hydro && hot[i].is_hydro {
                 self.radii[i]
             } else {
                 cold[i].r0
@@ -8317,10 +9626,10 @@ impl Mechanics {
         }
         self.ensure_cache(g, n);
         let c = self.cache.as_deref()?;
-        if c.pair_key_base == u32::MAX {
+        if c.geom.pair_key_base == u32::MAX {
             return None;
         }
-        if c.n_webs > 0 {
+        if c.geom.n_webs > 0 {
             if !sea_level_m.is_finite() || !(ground_z_m < sea_level_m) {
                 return None;
             }
@@ -8336,16 +9645,16 @@ impl Mechanics {
                     return None;
                 }
             }
-            return Some((c.pair_key_base, c.topo_sig));
+            return Some((c.geom.pair_key_base, c.geom.topo_sig));
         }
         let gz_fin = ground_z_m.is_finite();
         let mut any_floor_pen = false;
-        if !c.any_hydro {
-            if !(ground_z_m + 2.0 * c.max_r0 < sea_level_m) {
+        if !c.geom.any_hydro {
+            if !(ground_z_m + 2.0 * c.geom.max_r0 < sea_level_m) {
                 return None;
             }
             for i in 0..n {
-                let r_i = c.r0_inline[i];
+                let r_i = c.geom.r0_inline[i];
                 let pz = self.pos[i][2];
                 let z_ceil = if sea_level_m.is_finite() {
                     sea_level_m - r_i
@@ -8367,7 +9676,7 @@ impl Mechanics {
                 let r_i = if hot[i].is_hydro {
                     self.radii[i]
                 } else {
-                    c.r0_inline[i]
+                    c.geom.r0_inline[i]
                 };
                 let pz = self.pos[i][2];
                 let z_ceil = if sea_level_m.is_finite() {
@@ -8389,7 +9698,7 @@ impl Mechanics {
         if any_floor_pen && !self.post_floor_lift_within_limit(n, ground_z_m, Some(sea_level_m)) {
             return None;
         }
-        Some((c.pair_key_base, c.topo_sig))
+        Some((c.geom.pair_key_base, c.geom.topo_sig))
     }
 
     /// Pack structural/single-medium compatibility key + exact ordered topology signature
@@ -8427,12 +9736,12 @@ impl Mechanics {
         }
         self.ensure_cache(g, n);
         let c = self.cache.as_deref()?;
-        if c.pair_key_base == u32::MAX {
+        if c.geom.pair_key_base == u32::MAX {
             return None;
         }
         let z_min = sea_level_m - 1e-9;
         let mut any_floor_pen = false;
-        if c.n_webs > 0 {
+        if c.geom.n_webs > 0 {
             let sl_fin = sea_level_m.is_finite();
             for i in 0..n {
                 let r_i = self.radii[i];
@@ -8446,9 +9755,9 @@ impl Mechanics {
                     return None;
                 }
             }
-        } else if !c.any_hydro {
+        } else if !c.geom.any_hydro {
             for i in 0..n {
-                let r_i = c.r0_inline[i];
+                let r_i = c.geom.r0_inline[i];
                 let pz = self.pos[i][2];
                 if !(pz - r_i >= z_min) {
                     return None;
@@ -8463,7 +9772,7 @@ impl Mechanics {
                 let r_i = if hot[i].is_hydro {
                     self.radii[i]
                 } else {
-                    c.r0_inline[i]
+                    c.geom.r0_inline[i]
                 };
                 let pz = self.pos[i][2];
                 if !(pz - r_i >= z_min) {
@@ -8474,11 +9783,71 @@ impl Mechanics {
                 }
             }
         }
-        if c.n_webs == 0 && any_floor_pen && !self.post_floor_lift_within_limit(n, ground_z_m, None)
+        if c.geom.n_webs == 0 && any_floor_pen && !self.post_floor_lift_within_limit(n, ground_z_m, None)
         {
             return None;
         }
-        Some((c.pair_key_base | (1u32 << 31), c.topo_sig))
+        Some((c.geom.pair_key_base | (1u32 << 31), c.geom.topo_sig))
+    }
+
+    /// Pre-scanned variant of [`Self::single_medium_pair_keys`] for Phase-5 prep where the
+    /// submerged wet-floor pass already verified `pos` & `radii` clearance and `all_sub_valid`.
+    #[inline]
+    pub fn single_medium_pair_keys_prefloored(
+        &mut self,
+        g: &Graph,
+        n: usize,
+        ground_z_m: f64,
+        sea_level_m: f64,
+        ground_mu: f64,
+        gravity_ms2: f64,
+        wet_scan: Option<bool>,
+    ) -> Option<(u32, u64)> {
+        if !(gravity_ms2.is_finite() && gravity_ms2 > 0.0) {
+            return None;
+        }
+        if ground_mu == 0.0 && ground_z_m < sea_level_m {
+            if let Some(all_sub_valid) = wet_scan {
+                if (2..=INLINE_NODES).contains(&n)
+                    && self.pos.len() >= n
+                    && self.velocity.len() >= n
+                    && self.radii.len() >= n
+                    && self.cache.is_some()
+                {
+                    let key = CacheKey {
+                        n: n as u8,
+                        swim_pitched: self.swim_pitched,
+                        revision: g.revision,
+                        nodes_len: g.nodes.len().min(u16::MAX as usize) as u16,
+                        edges_len: g.edges.len().min(u16::MAX as usize) as u16,
+                        webs_len: g.webs.len().min(u16::MAX as usize) as u16,
+                    };
+                    if self.dispatch_fast.key == key {
+                        let df = self.dispatch_fast;
+                        if (df.pel_flags & 4) == 0 {
+                            debug_assert_eq!(None, self.pelagic_pair_keys(g, n, ground_z_m, sea_level_m));
+                            return None;
+                        }
+                        if (df.pel_flags & 1) != 0 {
+                            let res = all_sub_valid.then_some((df.pair_key_base, df.topo_sig));
+                            debug_assert_eq!(res, self.pelagic_pair_keys(g, n, ground_z_m, sea_level_m));
+                            return res;
+                        }
+                        if (df.pel_flags & 2) == 0
+                            && (df.pel_flags & 8) != 0
+                            && all_sub_valid
+                            && (ground_z_m + 2.0 * df.max_r0 + 1e-9) < sea_level_m
+                        {
+                            let res = Some((df.pair_key_base, df.topo_sig));
+                            debug_assert_eq!(res, self.pelagic_pair_keys(g, n, ground_z_m, sea_level_m));
+                            return res;
+                        }
+                    }
+                }
+            }
+            return self.pelagic_pair_keys(g, n, ground_z_m, sea_level_m);
+        }
+        self.single_medium_pair_keys(g, n, ground_z_m, sea_level_m, ground_mu, gravity_ms2)
     }
 
     /// Pack structural/submergence compatibility key for 2-body SIMD pelagic pairing (`None` if
@@ -8498,7 +9867,7 @@ impl Mechanics {
     #[inline]
     fn finish_post_step_scalar(
         cache: &mut MechanicsCache,
-        cached_rot: &mut Option<Mat3>,
+        cached_rot: &mut Option<Box<Mat3>>,
         pos: &[[f64; 3]],
         radii: &[f64],
         n: usize,
@@ -8512,7 +9881,7 @@ impl Mechanics {
         let mut z_lo = f64::INFINITY;
         let mut z_hi = f64::NEG_INFINITY;
         let p0 = pos[0];
-        let rest_3d = cache.has_3d_rest;
+        let rest_3d = cache.geom.has_3d_rest;
         let mut has_3d_z = rest_3d;
         let mut cov = [[0.0f64; 3]; 3];
         {
@@ -8571,7 +9940,7 @@ impl Mechanics {
             }
         }
         let r2 = s_c * s_c + s_s * s_s;
-        let yaw = if cache.has_planar_extent && r2 > cache.rest_inertia_sq_tol {
+        let yaw = if cache.geom.has_planar_extent && r2 > cache.geom.rest_inertia_sq_tol {
             let inv_r = 1.0 / libm::sqrt(r2);
             let cy = s_c * inv_r;
             let sy = s_s * inv_r;
@@ -8583,9 +9952,9 @@ impl Mechanics {
             cache.last_cy = cy;
             cache.last_sy = sy;
             cache.last_rot = rot;
-            *cached_rot = Some(rot);
+            Self::set_cached_rot_opt(cached_rot, rot);
             let yaw = if has_3d_z {
-                let [cf, sf] = cache.rest_fwd_cs;
+                let [cf, sf] = cache.geom.rest_fwd_cs;
                 let fw = mat3_mul_vec(&rot, [cf, sf, 0.0]);
                 if fw[0] * fw[0] + fw[1] * fw[1] > 1e-8 {
                     libm::atan2(fw[1], fw[0]) - rest_fwd
@@ -8600,7 +9969,7 @@ impl Mechanics {
             Some(yaw)
         } else if has_3d_z {
             let cov_n2: f64 = cov.iter().flatten().map(|&v| v * v).sum();
-            let cov_tol = cache.rest_inertia_sq_tol.max(1e-36);
+            let cov_tol = cache.geom.rest_inertia_sq_tol.max(1e-36);
             if cov_n2 > cov_tol {
                 let (seed_cy, seed_sy) = {
                     let c2_s2 = cache.last_cy * cache.last_cy + cache.last_sy * cache.last_sy;
@@ -8612,8 +9981,8 @@ impl Mechanics {
                 };
                 let rot = extract_so3_rotation(&cov, seed_cy, seed_sy);
                 cache.last_rot = rot;
-                *cached_rot = Some(rot);
-                let [cf, sf] = cache.rest_fwd_cs;
+                Self::set_cached_rot_opt(cached_rot, rot);
+                let [cf, sf] = cache.geom.rest_fwd_cs;
                 let fw = mat3_mul_vec(&rot, [cf, sf, 0.0]);
                 let fw2 = fw[0] * fw[0] + fw[1] * fw[1];
                 let yaw_opt = if fw2 > 1e-8 {
@@ -8660,7 +10029,7 @@ impl Mechanics {
     #[inline(never)]
     fn finish_post_step_so3_tails(
         cache: &mut MechanicsCache,
-        cached_rot: &mut Option<Mat3>,
+        cached_rot: &mut Option<Box<Mat3>>,
         cov: &Mat3,
         has_3d_z: bool,
         s_c: f64,
@@ -8670,7 +10039,7 @@ impl Mechanics {
     ) -> Option<f64> {
         if has_3d_z {
             let cov_n2: f64 = cov.iter().flatten().map(|&v| v * v).sum();
-            let cov_tol = cache.rest_inertia_sq_tol.max(1e-36);
+            let cov_tol = cache.geom.rest_inertia_sq_tol.max(1e-36);
             let _ = (s_c, s_s, r2);
             if cov_n2 > cov_tol {
                 let (seed_cy, seed_sy) = {
@@ -8683,8 +10052,8 @@ impl Mechanics {
                 };
                 let rot = extract_so3_rotation(cov, seed_cy, seed_sy);
                 cache.last_rot = rot;
-                *cached_rot = Some(rot);
-                let [cf, sf] = cache.rest_fwd_cs;
+                Self::set_cached_rot_opt(cached_rot, rot);
+                let [cf, sf] = cache.geom.rest_fwd_cs;
                 let fw = mat3_mul_vec(&rot, [cf, sf, 0.0]);
                 let fw2 = fw[0] * fw[0] + fw[1] * fw[1];
                 let yaw_opt = if fw2 > 1e-8 {
@@ -8765,17 +10134,21 @@ impl Mechanics {
     /// that have already verified identical `pelagic_pair_key` values for the current tick.
     #[inline(always)]
     fn caches_match_for_batch(c0: &MechanicsCache, c1: &MechanicsCache) -> (usize, bool, bool) {
-        let same_topo = c0.pair_key_base != u32::MAX
-            && c0.pair_key_base == c1.pair_key_base
-            && c0.topo_sig_128 == c1.topo_sig_128
+        let g0 = &*c0.geom;
+        let g1 = &*c1.geom;
+        let same_geom = std::sync::Arc::ptr_eq(&c0.geom, &c1.geom)
+            || (g0.pair_key_base == g1.pair_key_base
+                && g0.topo_sig_128 == g1.topo_sig_128
+                && g0.n_struts == g1.n_struts
+                && g0.n_webs == g1.n_webs);
+        let same_topo = g0.pair_key_base != u32::MAX
+            && same_geom
             && c0.n == c1.n
             && c0.n_hinges == c1.n_hinges
             && c0.n_hinges <= MAX_PAIR_HINGES
-            && c0.n_struts == c1.n_struts
-            && c0.n_struts <= INLINE_STRUTS
-            && c0.n_webs == c1.n_webs
-            && c0.n_webs <= INLINE_WEBS;
-        (c0.n, same_topo, c0.n_webs > 0 && c1.n_webs > 0)
+            && g0.n_struts <= INLINE_STRUTS
+            && g0.n_webs <= INLINE_WEBS;
+        (c0.n, same_topo, g0.n_webs > 0 && g1.n_webs > 0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8850,6 +10223,7 @@ impl Mechanics {
         res
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step_3d_pelagic_quad_cpg_bounds_prevalidated(
         m0: &mut Self,
@@ -8877,8 +10251,94 @@ impl Mechanics {
         turn3: f64,
         env3: &StepEnv,
     ) -> [([f64; 3], Option<f64>, f64, f64, f64); 4] {
+        let mut scratch = QuadAvx2Scratch::new_boxed();
+        Self::step_3d_pelagic_quad_cpg_bounds_prevalidated_with_scratch(
+            m0, m1, m2, m3, g0, g1, g2, g3,
+            cpg0, scale0, turn0, env0,
+            cpg1, scale1, turn1, env1,
+            cpg2, scale2, turn2, env2,
+            cpg3, scale3, turn3, env3,
+            &mut scratch,
+        )
+    }
+
+    #[cfg(test)]
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_3d_pelagic_quad_cpg_bounds_prevalidated_with_scratch(
+        m0: &mut Self,
+        m1: &mut Self,
+        m2: &mut Self,
+        m3: &mut Self,
+        g0: &Graph,
+        g1: &Graph,
+        g2: &Graph,
+        g3: &Graph,
+        cpg0: &[f64; 8],
+        scale0: f64,
+        turn0: f64,
+        env0: &StepEnv,
+        cpg1: &[f64; 8],
+        scale1: f64,
+        turn1: f64,
+        env1: &StepEnv,
+        cpg2: &[f64; 8],
+        scale2: f64,
+        turn2: f64,
+        env2: &StepEnv,
+        cpg3: &[f64; 8],
+        scale3: f64,
+        turn3: f64,
+        env3: &StepEnv,
+        scratch: &mut QuadAvx2Scratch,
+    ) -> [([f64; 3], Option<f64>, f64, f64, f64); 4] {
         #[cfg(target_arch = "x86_64")]
-        if crate::simd4::avx2_available() {
+        let use_avx2 = crate::simd4::avx2_available();
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 = false;
+        Self::step_3d_pelagic_quad_cpg_bounds_prevalidated_with_scratch_mode(
+            m0, m1, m2, m3, g0, g1, g2, g3,
+            cpg0, scale0, turn0, env0,
+            cpg1, scale1, turn1, env1,
+            cpg2, scale2, turn2, env2,
+            cpg3, scale3, turn3, env3,
+            scratch, use_avx2,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_3d_pelagic_quad_cpg_bounds_prevalidated_with_scratch_mode(
+        m0: &mut Self,
+        m1: &mut Self,
+        m2: &mut Self,
+        m3: &mut Self,
+        g0: &Graph,
+        g1: &Graph,
+        g2: &Graph,
+        g3: &Graph,
+        cpg0: &[f64; 8],
+        scale0: f64,
+        turn0: f64,
+        env0: &StepEnv,
+        cpg1: &[f64; 8],
+        scale1: f64,
+        turn1: f64,
+        env1: &StepEnv,
+        cpg2: &[f64; 8],
+        scale2: f64,
+        turn2: f64,
+        env2: &StepEnv,
+        cpg3: &[f64; 8],
+        scale3: f64,
+        turn3: f64,
+        env3: &StepEnv,
+        scratch: &mut QuadAvx2Scratch,
+        use_avx2: bool,
+    ) -> [([f64; 3], Option<f64>, f64, f64, f64); 4] {
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (scratch, use_avx2);
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
             let (n, same_topo, has_webs, hinge_mode) = match (
                 m0.cache.as_deref(),
                 m1.cache.as_deref(),
@@ -8889,12 +10349,23 @@ impl Mechanics {
                     let (n1, ok1, w1) = Self::caches_match_for_batch(c0, c1);
                     let (_, ok2, w2) = Self::caches_match_for_batch(c0, c2);
                     let (_, ok3, w3) = Self::caches_match_for_batch(c0, c3);
-                    let hm = if c0.has_3d_rest {
+                    let hm = if c0.geom.has_3d_rest {
                         1u8
-                    } else if (c0.pair_key_base & (0xFFFF << 12)) != 0 {
-                        2u8
                     } else {
-                        0u8
+                        let u_mask = (c0.geom.pair_key_base >> 12) & 0xFFFF;
+                        if u_mask == 0 {
+                            0u8
+                        } else {
+                            let n_h = (c0.geom.pair_key_base >> 3) & 0x1F;
+                            if n_h > 0
+                                && n_h <= MAX_PAIR_HINGES as u32
+                                && u_mask == ((1u32 << n_h) - 1)
+                            {
+                                3u8
+                            } else {
+                                2u8
+                            }
+                        }
                     };
                     (n1, ok1 && ok2 && ok3, w1 && w2 && w3, hm)
                 }
@@ -8974,38 +10445,38 @@ impl Mechanics {
                     m3.ensure_initial_rot_cold(n);
                 }
                 let (mut res, fallback_mask) = unsafe {
-                    match (all_land_air_webs, hinge_mode) {
-                        (true, 0) => Self::step_3d_general_air_web_quad_impl_avx2::<0, true>(
-                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3,
+                    if scratch.prof_enabled {
+                        scratch.hinge_mode_quads[usize::from(hinge_mode) & 3] += 1;
+                    }
+                    match hinge_mode {
+                        0 => Self::step_3d_general_air_web_quad_impl_avx2::<0>(
+                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3, all_land_air_webs, &mut scratch.web,
                         ),
-                        (true, 1) => Self::step_3d_general_air_web_quad_impl_avx2::<1, true>(
-                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3,
+                        1 => Self::step_3d_general_air_web_quad_impl_avx2::<1>(
+                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3, all_land_air_webs, &mut scratch.web,
                         ),
-                        (true, _) => Self::step_3d_general_air_web_quad_impl_avx2::<2, true>(
-                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3,
+                        3 => Self::step_3d_general_air_web_quad_impl_avx2::<3>(
+                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3, all_land_air_webs, &mut scratch.web,
                         ),
-                        (false, 0) => Self::step_3d_general_air_web_quad_impl_avx2::<0, false>(
-                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3,
-                        ),
-                        (false, 1) => Self::step_3d_general_air_web_quad_impl_avx2::<1, false>(
-                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3,
-                        ),
-                        (false, _) => Self::step_3d_general_air_web_quad_impl_avx2::<2, false>(
-                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3,
+                        _ => Self::step_3d_general_air_web_quad_impl_avx2::<2>(
+                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3, all_land_air_webs, &mut scratch.web,
                         ),
                     }
                 };
-                if (fallback_mask & 1) != 0 {
-                    res[0] = m0.step_3d_driven_cpg_general_fallback(n, &sc0, turn0, env0);
-                }
-                if (fallback_mask & 2) != 0 {
-                    res[1] = m1.step_3d_driven_cpg_general_fallback(n, &sc1, turn1, env1);
-                }
-                if (fallback_mask & 4) != 0 {
-                    res[2] = m2.step_3d_driven_cpg_general_fallback(n, &sc2, turn2, env2);
-                }
-                if (fallback_mask & 8) != 0 {
-                    res[3] = m3.step_3d_driven_cpg_general_fallback(n, &sc3, turn3, env3);
+                if fallback_mask != 0 {
+                    scratch.general_fallback_lanes += (fallback_mask & 15).count_ones() as u64;
+                    if (fallback_mask & 1) != 0 {
+                        res[0] = m0.step_3d_driven_cpg_general_fallback(n, &sc0, turn0, env0);
+                    }
+                    if (fallback_mask & 2) != 0 {
+                        res[1] = m1.step_3d_driven_cpg_general_fallback(n, &sc1, turn1, env1);
+                    }
+                    if (fallback_mask & 4) != 0 {
+                        res[2] = m2.step_3d_driven_cpg_general_fallback(n, &sc2, turn2, env2);
+                    }
+                    if (fallback_mask & 8) != 0 {
+                        res[3] = m3.step_3d_driven_cpg_general_fallback(n, &sc3, turn3, env3);
+                    }
                 }
                 return res;
             }
@@ -9027,29 +10498,35 @@ impl Mechanics {
                     m3.ensure_initial_rot_cold(n);
                 }
                 let (mut res, breach_mask) = unsafe {
+                    if scratch.prof_enabled {
+                        scratch.hinge_mode_quads[usize::from(hinge_mode) & 3] += 1;
+                    }
                     match hinge_mode {
                         0 => Self::step_3d_pelagic_quad_impl_avx2_checked::<0, 0, INLINE_NODES, false, 0>(
-                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3, use_air, true,
+                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3, use_air, true, &mut scratch.pelagic,
                         ),
                         1 => Self::step_3d_pelagic_quad_impl_avx2_checked::<0, 0, INLINE_NODES, false, 1>(
-                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3, use_air, true,
+                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3, use_air, true, &mut scratch.pelagic,
                         ),
                         _ => Self::step_3d_pelagic_quad_impl_avx2_checked::<0, 0, INLINE_NODES, false, 2>(
-                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3, use_air, true,
+                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3, use_air, true, &mut scratch.pelagic,
                         ),
                     }
                 };
-                if (breach_mask & 1) != 0 {
-                    res[0] = m0.step_3d_driven_cpg_general_fallback(n, &sc0, turn0, env0);
-                }
-                if (breach_mask & 2) != 0 {
-                    res[1] = m1.step_3d_driven_cpg_general_fallback(n, &sc1, turn1, env1);
-                }
-                if (breach_mask & 4) != 0 {
-                    res[2] = m2.step_3d_driven_cpg_general_fallback(n, &sc2, turn2, env2);
-                }
-                if (breach_mask & 8) != 0 {
-                    res[3] = m3.step_3d_driven_cpg_general_fallback(n, &sc3, turn3, env3);
+                if breach_mask != 0 {
+                    scratch.breach_fallback_lanes += (breach_mask & 15).count_ones() as u64;
+                    if (breach_mask & 1) != 0 {
+                        res[0] = m0.step_3d_driven_cpg_general_fallback(n, &sc0, turn0, env0);
+                    }
+                    if (breach_mask & 2) != 0 {
+                        res[1] = m1.step_3d_driven_cpg_general_fallback(n, &sc1, turn1, env1);
+                    }
+                    if (breach_mask & 4) != 0 {
+                        res[2] = m2.step_3d_driven_cpg_general_fallback(n, &sc2, turn2, env2);
+                    }
+                    if (breach_mask & 8) != 0 {
+                        res[3] = m3.step_3d_driven_cpg_general_fallback(n, &sc3, turn3, env3);
+                    }
                 }
                 return res;
             }
@@ -9620,7 +11097,7 @@ impl Mechanics {
         inv_u2: F64x2,
         inv_v2: F64x2,
         w: [F64x2; 3],
-        w_len: F64x2,
+        scale_v: F64x2,
         inv_w: F64x2,
         inv_dm: F64x2,
         theta: F64x2,
@@ -9673,7 +11150,7 @@ impl Mechanics {
                 res
             } else {
                 let err = get(theta) - get(target_v) * get(bh_dot_n);
-                let raw_lt = (-err * get(w_len)) * get(inv_dm);
+                let raw_lt = (-err * get(scale_v)) * get(inv_dm);
                 let wa = [get(wa_t[0]), get(wa_t[1]), get(wa_t[2])];
                 let wb = [get(wb_t[0]), get(wb_t[1]), get(wb_t[2])];
                 let wc = [get(wc_t[0]), get(wc_t[1]), get(wc_t[2])];
@@ -9978,64 +11455,56 @@ impl Mechanics {
                         );
                         continue;
                     }
-                    let up_vp = u_p2.vmul(v_p2);
-                    let inv_all = one.vdiv(up_vp.vmul(m));
-                    let inv_m = up_vp.vmul(inv_all);
-                    let inv_uv = m.vmul(inv_all);
-                    let inv_up2 = v_p2.vmul(inv_uv);
-                    let inv_vp2 = u_p2.vmul(inv_uv);
-
-                    let t_arg = min_sc.vmul(inv_m).vclamp01();
-                    let at = fast_atan_01_x2(t_arg);
-                    let alpha = F64x2::vselect(as_le_ac, at, half_pi.vsub(at));
-                    let beta = F64x2::vselect(c.vlt(zero), pi.vsub(alpha), alpha);
-                    let phi = F64x2::vselect(s.vlt(zero), beta.vneg(), beta);
-                    let err0 = phi.vsub(target_v);
-                    let err = F64x2::vselect(
-                        err0.vgt(pi),
-                        err0.vsub(tau),
-                        F64x2::vselect(err0.vlt(neg_pi), err0.vadd(tau), err0),
-                    );
+                    let lo150 = F64x2::splat(1.0e-150);
+                    let hi150 = F64x2::splat(1.0e150);
                     let nu = cross3_x2(n_act, u);
                     let nv = cross3_x2(n_act, v);
-                    let g_a = [
-                        nu[0].vneg().vmul(inv_up2),
-                        nu[1].vneg().vmul(inv_up2),
-                        nu[2].vneg().vmul(inv_up2),
+                    let ga_raw = [
+                        nu[0].vneg().vmul(v_p2),
+                        nu[1].vneg().vmul(v_p2),
+                        nu[2].vneg().vmul(v_p2),
                     ];
-                    let g_c = [
-                        nv[0].vmul(inv_vp2),
-                        nv[1].vmul(inv_vp2),
-                        nv[2].vmul(inv_vp2),
+                    let gc_raw = [
+                        nv[0].vmul(u_p2),
+                        nv[1].vmul(u_p2),
+                        nv[2].vmul(u_p2),
                     ];
-                    let g_b = [
-                        g_a[0].vadd(g_c[0]).vneg(),
-                        g_a[1].vadd(g_c[1]).vneg(),
-                        g_a[2].vadd(g_c[2]).vneg(),
+                    let gb_raw = [
+                        ga_raw[0].vadd(gc_raw[0]).vneg(),
+                        ga_raw[1].vadd(gc_raw[1]).vneg(),
+                        ga_raw[2].vadd(gc_raw[2]).vneg(),
                     ];
-                    let ka_w = dia.vmul(dot3_x2(ta, g_a));
+                    let ka_w = dia.vmul(dot3_x2(ta, ga_raw));
                     let wa = [
-                        iaa.vmul(g_a[0]).vadd(ka_w.vmul(ta[0])),
-                        iaa.vmul(g_a[1]).vadd(ka_w.vmul(ta[1])),
-                        iaa.vmul(g_a[2]).vadd(ka_w.vmul(ta[2])),
+                        iaa.vmul(ga_raw[0]).vadd(ka_w.vmul(ta[0])),
+                        iaa.vmul(ga_raw[1]).vadd(ka_w.vmul(ta[1])),
+                        iaa.vmul(ga_raw[2]).vadd(ka_w.vmul(ta[2])),
                     ];
-                    let kb_w = dib.vmul(dot3_x2(tb, g_b));
+                    let d_a = dot3_x2(ga_raw, wa);
+                    let kb_w = dib.vmul(dot3_x2(tb, gb_raw));
                     let wb = [
-                        iab.vmul(g_b[0]).vadd(kb_w.vmul(tb[0])),
-                        iab.vmul(g_b[1]).vadd(kb_w.vmul(tb[1])),
-                        iab.vmul(g_b[2]).vadd(kb_w.vmul(tb[2])),
+                        iab.vmul(gb_raw[0]).vadd(kb_w.vmul(tb[0])),
+                        iab.vmul(gb_raw[1]).vadd(kb_w.vmul(tb[1])),
+                        iab.vmul(gb_raw[2]).vadd(kb_w.vmul(tb[2])),
                     ];
-                    let kc_w = dic.vmul(dot3_x2(tc, g_c));
+                    let d_ab = d_a.vadd(dot3_x2(gb_raw, wb));
+                    let kc_w = dic.vmul(dot3_x2(tc, gc_raw));
                     let wc = [
-                        iac.vmul(g_c[0]).vadd(kc_w.vmul(tc[0])),
-                        iac.vmul(g_c[1]).vadd(kc_w.vmul(tc[1])),
-                        iac.vmul(g_c[2]).vadd(kc_w.vmul(tc[2])),
+                        iac.vmul(gc_raw[0]).vadd(kc_w.vmul(tc[0])),
+                        iac.vmul(gc_raw[1]).vadd(kc_w.vmul(tc[1])),
+                        iac.vmul(gc_raw[2]).vadd(kc_w.vmul(tc[2])),
                     ];
-                    let denom = dot3_x2(g_a, wa)
-                        .vadd(dot3_x2(g_b, wb))
-                        .vadd(dot3_x2(g_c, wc))
-                        .vadd(comp);
-                    if denom.vgt(tol24).vand(denom.vis_finite()).movemask() != 3 {
+                    let up_vp = u_p2.vmul(v_p2);
+                    let up_vp2 = up_vp.vmul(up_vp);
+                    let denom_raw = d_ab.vadd(dot3_x2(gc_raw, wc)).vadd(up_vp2.vmul(comp));
+                    let prod = m.vmul(denom_raw);
+                    let fast_ok = prod
+                        .vis_finite()
+                        .vand(prod.vgt(lo150))
+                        .vand(prod.vlt(hi150))
+                        .vand(denom_raw.vgt(tol24.vmul(up_vp2)))
+                        .vand(denom_raw.vis_finite());
+                    if fast_ok.movemask() != 3 {
                         Self::run_pelagic_hinge_scalar_cold::<JACOBI>(
                             n,
                             true,
@@ -10061,8 +11530,22 @@ impl Mechanics {
                         );
                         continue;
                     }
-                    let inv_dm = one.vdiv(denom);
-                    let raw_lt = err.vneg().vmul(inv_dm);
+                    let inv_all = one.vdiv(prod);
+                    let inv_m = denom_raw.vmul(inv_all);
+                    let inv_dm_raw = m.vmul(inv_all);
+
+                    let t_arg = min_sc.vmul(inv_m).vclamp01();
+                    let at = fast_atan_01_x2(t_arg);
+                    let alpha = F64x2::vselect(as_le_ac, at, half_pi.vsub(at));
+                    let beta = F64x2::vselect(c.vlt(zero), pi.vsub(alpha), alpha);
+                    let phi = F64x2::vselect(s.vlt(zero), beta.vneg(), beta);
+                    let err0 = phi.vsub(target_v);
+                    let err = F64x2::vselect(
+                        err0.vgt(pi),
+                        err0.vsub(tau),
+                        F64x2::vselect(err0.vlt(neg_pi), err0.vadd(tau), err0),
+                    );
+                    let raw_lt = err.vneg().vmul(up_vp.vmul(inv_dm_raw));
                     (wa, wb, wc, raw_lt, err)
                 } else {
                     let uv_dot = dot3_x2(u, v).vneg();
@@ -10095,90 +11578,167 @@ impl Mechanics {
                         );
                         continue;
                     }
-                    let inv_u2v2 = one.vdiv(u2v2);
+                    let lo150 = F64x2::splat(1.0e-150);
+                    let hi150 = F64x2::splat(1.0e150);
                     let w_len = w2.vsqrt();
                     let lu_lv = u2v2.vsqrt();
-                    let inv_u2 = v2.vmul(inv_u2v2);
-                    let inv_v2 = u2.vmul(inv_u2v2);
-                    let ca = cross3_x2(w, u);
-                    let cc = cross3_x2(w, v);
-                    let g_a_t = [
-                        ca[0].vneg().vmul(inv_u2),
-                        ca[1].vneg().vmul(inv_u2),
-                        ca[2].vneg().vmul(inv_u2),
-                    ];
-                    let g_c_t = [cc[0].vmul(inv_v2), cc[1].vmul(inv_v2), cc[2].vmul(inv_v2)];
-                    let g_b_t = [
-                        g_a_t[0].vadd(g_c_t[0]).vneg(),
-                        g_a_t[1].vadd(g_c_t[1]).vneg(),
-                        g_a_t[2].vadd(g_c_t[2]).vneg(),
-                    ];
-                    let ka_t = dia.vmul(dot3_x2(ta, g_a_t));
-                    let wa_t = [
-                        iaa.vmul(g_a_t[0]).vadd(ka_t.vmul(ta[0])),
-                        iaa.vmul(g_a_t[1]).vadd(ka_t.vmul(ta[1])),
-                        iaa.vmul(g_a_t[2]).vadd(ka_t.vmul(ta[2])),
-                    ];
-                    let kb_t = dib.vmul(dot3_x2(tb, g_b_t));
-                    let wb_t = [
-                        iab.vmul(g_b_t[0]).vadd(kb_t.vmul(tb[0])),
-                        iab.vmul(g_b_t[1]).vadd(kb_t.vmul(tb[1])),
-                        iab.vmul(g_b_t[2]).vadd(kb_t.vmul(tb[2])),
-                    ];
-                    let kc_t = dic.vmul(dot3_x2(tc, g_c_t));
-                    let wc_t = [
-                        iac.vmul(g_c_t[0]).vadd(kc_t.vmul(tc[0])),
-                        iac.vmul(g_c_t[1]).vadd(kc_t.vmul(tc[1])),
-                        iac.vmul(g_c_t[2]).vadd(kc_t.vmul(tc[2])),
-                    ];
-                    let denom_t_mass = dot3_x2(g_a_t, wa_t)
-                        .vadd(dot3_x2(g_b_t, wb_t))
-                        .vadd(dot3_x2(g_c_t, wc_t))
-                        .vadd(w2.vmul(comp));
-                    let d_ok = denom_t_mass
-                        .vgt(tol24.vmul(w2))
-                        .vand(denom_t_mass.vis_finite())
-                        .movemask();
-                    if d_ok != 3 {
-                        Self::run_pelagic_hinge_scalar_cold::<JACOBI>(
-                            n,
-                            (d_ok & 1) != 0,
-                            (d_ok & 2) != 0,
-                            &hg0,
-                            &hg1,
-                            hinge_comp,
-                            use_planar_motor,
-                            plane_n_v,
-                            body_rot0,
-                            body_rot1,
-                            inv_a_v,
-                            d_inv_v,
-                            tx_v,
-                            ty_v,
-                            tz_v,
-                            px,
-                            py,
-                            pz,
-                            acc_x,
-                            acc_y,
-                            acc_z,
-                        );
-                        continue;
-                    }
                     let uv_ge0 = uv_dot.vge(zero);
                     let denom_ang =
                         F64x2::vselect(uv_ge0, lu_lv.vadd(uv_dot), lu_lv.vsub(uv_dot));
-                    let (err, inv_dm) = if hg0.unsigned_3d {
+                    let ca = cross3_x2(w, u);
+                    let cc = cross3_x2(w, v);
+                    if hg0.unsigned_3d {
+                        let inv_u2v2 = one.vdiv(u2v2);
+                        let inv_u2 = v2.vmul(inv_u2v2);
+                        let inv_v2 = u2.vmul(inv_u2v2);
+                        let g_a_t = [
+                            ca[0].vneg().vmul(inv_u2),
+                            ca[1].vneg().vmul(inv_u2),
+                            ca[2].vneg().vmul(inv_u2),
+                        ];
+                        let g_c_t = [
+                            cc[0].vmul(inv_v2),
+                            cc[1].vmul(inv_v2),
+                            cc[2].vmul(inv_v2),
+                        ];
+                        let g_b_t = [
+                            g_a_t[0].vadd(g_c_t[0]).vneg(),
+                            g_a_t[1].vadd(g_c_t[1]).vneg(),
+                            g_a_t[2].vadd(g_c_t[2]).vneg(),
+                        ];
+                        let ka_t = dia.vmul(dot3_x2(ta, g_a_t));
+                        let wa_t = [
+                            iaa.vmul(g_a_t[0]).vadd(ka_t.vmul(ta[0])),
+                            iaa.vmul(g_a_t[1]).vadd(ka_t.vmul(ta[1])),
+                            iaa.vmul(g_a_t[2]).vadd(ka_t.vmul(ta[2])),
+                        ];
+                        let d_a = dot3_x2(g_a_t, wa_t);
+                        let kb_t = dib.vmul(dot3_x2(tb, g_b_t));
+                        let wb_t = [
+                            iab.vmul(g_b_t[0]).vadd(kb_t.vmul(tb[0])),
+                            iab.vmul(g_b_t[1]).vadd(kb_t.vmul(tb[1])),
+                            iab.vmul(g_b_t[2]).vadd(kb_t.vmul(tb[2])),
+                        ];
+                        let d_ab = d_a.vadd(dot3_x2(g_b_t, wb_t));
+                        let kc_t = dic.vmul(dot3_x2(tc, g_c_t));
+                        let wc_t = [
+                            iac.vmul(g_c_t[0]).vadd(kc_t.vmul(tc[0])),
+                            iac.vmul(g_c_t[1]).vadd(kc_t.vmul(tc[1])),
+                            iac.vmul(g_c_t[2]).vadd(kc_t.vmul(tc[2])),
+                        ];
+                        let denom_t_mass = d_ab
+                            .vadd(dot3_x2(g_c_t, wc_t))
+                            .vadd(w2.vmul(comp));
+                        let denom_ok = denom_t_mass
+                            .vgt(tol24.vmul(w2))
+                            .vand(denom_t_mass.vis_finite());
+                        if denom_ok.movemask() != 3 {
+                            Self::run_pelagic_hinge_scalar_cold::<JACOBI>(
+                                n,
+                                true,
+                                true,
+                                &hg0,
+                                &hg1,
+                                hinge_comp,
+                                use_planar_motor,
+                                plane_n_v,
+                                body_rot0,
+                                body_rot1,
+                                inv_a_v,
+                                d_inv_v,
+                                tx_v,
+                                ty_v,
+                                tz_v,
+                                px,
+                                py,
+                                pz,
+                                acc_x,
+                                acc_y,
+                                acc_z,
+                            );
+                            continue;
+                        }
                         let inv_both = one.vdiv(denom_ang.vmul(denom_t_mass));
                         let inv_da = denom_t_mass.vmul(inv_both);
                         let inv_dm = denom_ang.vmul(inv_both);
                         let t_arg = w_len.vmul(inv_da).vclamp01();
                         let theta_p = two.vmul(fast_atan_01_x2(t_arg));
                         let theta = F64x2::vselect(uv_ge0, theta_p, pi.vsub(theta_p));
-                        (theta.vsub(target_v), inv_dm)
+                        let err = theta.vsub(target_v);
+                        let raw_lt = err.vneg().vmul(w_len).vmul(inv_dm);
+                        (wa_t, wb_t, wc_t, raw_lt, err)
                     } else {
+                        let g_a_t = [
+                            ca[0].vneg().vmul(v2),
+                            ca[1].vneg().vmul(v2),
+                            ca[2].vneg().vmul(v2),
+                        ];
+                        let g_c_t = [cc[0].vmul(u2), cc[1].vmul(u2), cc[2].vmul(u2)];
+                        let g_b_t = [
+                            g_a_t[0].vadd(g_c_t[0]).vneg(),
+                            g_a_t[1].vadd(g_c_t[1]).vneg(),
+                            g_a_t[2].vadd(g_c_t[2]).vneg(),
+                        ];
+                        let ka_t = dia.vmul(dot3_x2(ta, g_a_t));
+                        let wa_t = [
+                            iaa.vmul(g_a_t[0]).vadd(ka_t.vmul(ta[0])),
+                            iaa.vmul(g_a_t[1]).vadd(ka_t.vmul(ta[1])),
+                            iaa.vmul(g_a_t[2]).vadd(ka_t.vmul(ta[2])),
+                        ];
+                        let d_a = dot3_x2(g_a_t, wa_t);
+                        let kb_t = dib.vmul(dot3_x2(tb, g_b_t));
+                        let wb_t = [
+                            iab.vmul(g_b_t[0]).vadd(kb_t.vmul(tb[0])),
+                            iab.vmul(g_b_t[1]).vadd(kb_t.vmul(tb[1])),
+                            iab.vmul(g_b_t[2]).vadd(kb_t.vmul(tb[2])),
+                        ];
+                        let d_ab = d_a.vadd(dot3_x2(g_b_t, wb_t));
+                        let kc_t = dic.vmul(dot3_x2(tc, g_c_t));
+                        let wc_t = [
+                            iac.vmul(g_c_t[0]).vadd(kc_t.vmul(tc[0])),
+                            iac.vmul(g_c_t[1]).vadd(kc_t.vmul(tc[1])),
+                            iac.vmul(g_c_t[2]).vadd(kc_t.vmul(tc[2])),
+                        ];
+                        let scale = w_len.vmul(u2v2);
+                        let scale2 = scale.vmul(scale);
+                        let denom_t_mass = d_ab
+                            .vadd(dot3_x2(g_c_t, wc_t))
+                            .vadd(scale2.vmul(comp));
                         let w_da = w_len.vmul(denom_ang);
-                        let inv_all = one.vdiv(w_da.vmul(denom_t_mass));
+                        let prod = w_da.vmul(denom_t_mass);
+                        let fast_ok = prod
+                            .vis_finite()
+                            .vand(prod.vgt(lo150))
+                            .vand(prod.vlt(hi150))
+                            .vand(denom_t_mass.vgt(tol24.vmul(scale2)))
+                            .vand(denom_t_mass.vis_finite());
+                        if fast_ok.movemask() != 3 {
+                            Self::run_pelagic_hinge_scalar_cold::<JACOBI>(
+                                n,
+                                true,
+                                true,
+                                &hg0,
+                                &hg1,
+                                hinge_comp,
+                                use_planar_motor,
+                                plane_n_v,
+                                body_rot0,
+                                body_rot1,
+                                inv_a_v,
+                                d_inv_v,
+                                tx_v,
+                                ty_v,
+                                tz_v,
+                                px,
+                                py,
+                                pz,
+                                acc_x,
+                                acc_y,
+                                acc_z,
+                            );
+                            continue;
+                        }
+                        let inv_all = one.vdiv(prod);
                         let inv_dm = w_da.vmul(inv_all);
                         let inv_w_da = denom_t_mass.vmul(inv_all);
                         let inv_w = denom_ang.vmul(inv_w_da);
@@ -10193,18 +11753,21 @@ impl Mechanics {
                             .vand(bh_dot_n.vabs().vlt(half))
                             .movemask();
                         if oop != 0 {
+                            let inv_u2v2 = one.vdiv(u2v2);
+                            let inv_u2 = v2.vmul(inv_u2v2);
+                            let inv_v2 = u2.vmul(inv_u2v2);
                             Self::eval_pelagic_hinge_oop_mix_cold::<JACOBI>(
                                 oop, a0, b0, c0, jw_v, comp, target_v, na_v, u, v, inv_u2,
-                                inv_v2, w, w_len, inv_w, inv_dm, theta, bh_dot_n,
+                                inv_v2, w, scale, inv_w, inv_dm, theta, bh_dot_n,
                                 wa_t, wb_t, wc_t, iaa, dia, iab, dib, iac, dic, ta, tb, tc,
                                 px, py, pz, acc_x, acc_y, acc_z,
                             );
                             continue;
                         }
-                        (theta.vsub(target_v.vmul(bh_dot_n)), inv_dm)
-                    };
-                    let raw_lt = err.vneg().vmul(w_len).vmul(inv_dm);
-                    (wa_t, wb_t, wc_t, raw_lt, err)
+                        let err_s = theta.vsub(target_v.vmul(bh_dot_n));
+                        let raw_lt = err_s.vneg().vmul(scale).vmul(inv_dm);
+                        (wa_t, wb_t, wc_t, raw_lt, err_s)
+                    }
                 };
 
             let need_cap = err.vabs().vgt(tol20);
@@ -10564,19 +12127,19 @@ impl Mechanics {
 
         let c_mut0 = cache0.as_deref_mut().unwrap();
         let c_mut1 = cache1.as_deref_mut().unwrap();
-        let any_hydro0 = c_mut0.any_hydro;
-        let any_hydro1 = c_mut1.any_hydro;
-        if c_mut0.fluid_key != fkey0 || any_hydro0 {
+        let any_hydro0 = c_mut0.geom.any_hydro;
+        let any_hydro1 = c_mut1.geom.any_hydro;
+        if c_mut0.nodes.fluid_key != fkey0 || any_hydro0 {
             Self::refresh_pelagic_fluid_rft_cold(c_mut0, rad0, n, fkey0, rho0, mu0, h);
         }
-        if c_mut1.fluid_key != fkey1 || any_hydro1 {
+        if c_mut1.nodes.fluid_key != fkey1 || any_hydro1 {
             Self::refresh_pelagic_fluid_rft_cold(c_mut1, rad1, n, fkey1, rho1, mu1, h);
         }
 
         let strut_comp = 5e-6 * inv_h2;
-        let has_hub_edges = c_mut0.has_hub_edges;
-        let has_jacobi_hinges = c_mut0.has_jacobi_hinges;
-        let has_jacobi_struts = c_mut0.has_jacobi_struts;
+        let has_hub_edges = c_mut0.geom.has_hub_edges;
+        let has_jacobi_hinges = c_mut0.geom.has_jacobi_hinges;
+        let has_jacobi_struts = c_mut0.geom.has_jacobi_struts;
         let hot0 = c_mut0.hot_nodes_slice();
         let cold0 = c_mut0.cold_nodes_slice();
         let hh0 = c_mut0.hot_hinges_slice();
@@ -10593,9 +12156,9 @@ impl Mechanics {
         let n_h = hh0.len().min(hh1.len()).min(MAX_PAIR_HINGES);
         let inv_mt0 = c_mut0.inv_total_mass;
         let inv_mt1 = c_mut1.inv_total_mass;
-        let rest_fwd0 = c_mut0.rest_fwd;
-        let rest_fwd1 = c_mut1.rest_fwd;
-        let rest_3d = c_mut0.has_3d_rest;
+        let rest_fwd0 = c_mut0.geom.rest_fwd;
+        let rest_fwd1 = c_mut1.geom.rest_fwd;
+        let rest_3d = c_mut0.geom.has_3d_rest;
         let use_planar_motor = !rest_3d;
 
         let mut r_len0 = [0.0; INLINE_NODES];
@@ -11894,8 +13457,8 @@ impl Mechanics {
 
         let r2_0 = sc_0 * sc_0 + ss_0 * ss_0;
         let r2_1 = sc_1 * sc_1 + ss_1 * ss_1;
-        let p_ok0 = c_mut0.has_planar_extent && r2_0 > c_mut0.rest_inertia_sq_tol;
-        let p_ok1 = c_mut1.has_planar_extent && r2_1 > c_mut1.rest_inertia_sq_tol;
+        let p_ok0 = c_mut0.geom.has_planar_extent && r2_0 > c_mut0.geom.rest_inertia_sq_tol;
+        let p_ok1 = c_mut1.geom.has_planar_extent && r2_1 > c_mut1.geom.rest_inertia_sq_tol;
 
         let (yaw0, yaw1) = if p_ok0 && p_ok1 {
             let inv_r = one.vdiv(F64x2::new(r2_0, r2_1).vsqrt());
@@ -11921,13 +13484,13 @@ impl Mechanics {
             c_mut0.last_cy = cy0;
             c_mut0.last_sy = sy0;
             c_mut0.last_rot = rot0;
-            *cached_rot0 = Some(rot0);
+            Self::set_cached_rot_opt(cached_rot0, rot0);
             c_mut1.last_cy = cy1;
             c_mut1.last_sy = sy1;
             c_mut1.last_rot = rot1;
-            *cached_rot1 = Some(rot1);
+            Self::set_cached_rot_opt(cached_rot1, rot1);
             let y0 = if has_3d_z0 {
-                let [cf, sf] = c_mut0.rest_fwd_cs;
+                let [cf, sf] = c_mut0.geom.rest_fwd_cs;
                 let fw = mat3_mul_vec(&rot0, [cf, sf, 0.0]);
                 if fw[0] * fw[0] + fw[1] * fw[1] > 1e-8 {
                     libm::atan2(fw[1], fw[0]) - rest_fwd0
@@ -11938,7 +13501,7 @@ impl Mechanics {
                 libm::atan2(ss_0, sc_0)
             };
             let y1 = if has_3d_z1 {
-                let [cf, sf] = c_mut1.rest_fwd_cs;
+                let [cf, sf] = c_mut1.geom.rest_fwd_cs;
                 let fw = mat3_mul_vec(&rot1, [cf, sf, 0.0]);
                 if fw[0] * fw[0] + fw[1] * fw[1] > 1e-8 {
                     libm::atan2(fw[1], fw[0]) - rest_fwd1
@@ -11965,9 +13528,9 @@ impl Mechanics {
                 c_mut0.last_cy = cy;
                 c_mut0.last_sy = sy;
                 c_mut0.last_rot = rot;
-                *cached_rot0 = Some(rot);
+                Self::set_cached_rot_opt(cached_rot0, rot);
                 let y = if has_3d_z0 {
-                    let [cf, sf] = c_mut0.rest_fwd_cs;
+                    let [cf, sf] = c_mut0.geom.rest_fwd_cs;
                     let fw = mat3_mul_vec(&rot, [cf, sf, 0.0]);
                     if fw[0] * fw[0] + fw[1] * fw[1] > 1e-8 {
                         libm::atan2(fw[1], fw[0]) - rest_fwd0
@@ -12003,9 +13566,9 @@ impl Mechanics {
                 c_mut1.last_cy = cy;
                 c_mut1.last_sy = sy;
                 c_mut1.last_rot = rot;
-                *cached_rot1 = Some(rot);
+                Self::set_cached_rot_opt(cached_rot1, rot);
                 let y = if has_3d_z1 {
-                    let [cf, sf] = c_mut1.rest_fwd_cs;
+                    let [cf, sf] = c_mut1.geom.rest_fwd_cs;
                     let fw = mat3_mul_vec(&rot, [cf, sf, 0.0]);
                     if fw[0] * fw[0] + fw[1] * fw[1] > 1e-8 {
                         libm::atan2(fw[1], fw[0]) - rest_fwd1
@@ -12076,6 +13639,72 @@ impl Mechanics {
         pos: &mut [[f64; 3]],
         acc: &mut [[f64; 3]],
     ) {
+        if HAS_WEBS && JACOBI {
+            let mut k = 1usize;
+            while k < n {
+                let mut idxs = [0usize; INLINE_NODES];
+                let mut m = 0usize;
+                while k < n && m < INLINE_NODES {
+                    let hn_k = &hot_nodes[k];
+                    if hn_k.parent != 255 && hn_k.edge_jacobi_w < 0.999 {
+                        idxs[m] = k;
+                        m += 1;
+                    }
+                    k += 1;
+                }
+                if m == 0 {
+                    break;
+                }
+                let mut ok_arr = [false; INLINE_NODES];
+                let mut safe_denoms = [1.0f64; INLINE_NODES];
+                let mut nums = [0.0f64; INLINE_NODES];
+                let mut wi_arr = [[0.0f64; 3]; INLINE_NODES];
+                let mut wp_arr = [[0.0f64; 3]; INLINE_NODES];
+                let mut any_ok = false;
+                for c in 0..m {
+                    let i = idxs[c];
+                    let pi = usize::from(hot_nodes[i].parent);
+                    let dx = sub3(pos[i], pos[pi]);
+                    let l2 = dot3(dx, dx);
+                    if !(l2 >= 1e-30) {
+                        continue;
+                    }
+                    let l = libm::sqrt(l2);
+                    let wi_dx = Self::apply_general_w::<true>(i, dx, has_web, w_inv, tangents, inv_a_arr, d_inv_arr);
+                    let wp_dx = Self::apply_general_w::<true>(pi, dx, has_web, w_inv, tangents, inv_a_arr, d_inv_arr);
+                    let denom_dx = dot3(dx, wi_dx) + dot3(dx, wp_dx) + len_comp * l2;
+                    if !(denom_dx > 1e-24 * l2) {
+                        continue;
+                    }
+                    ok_arr[c] = true;
+                    any_ok = true;
+                    safe_denoms[c] = denom_dx;
+                    nums[c] = l * (l - target_len[i]);
+                    wi_arr[c] = wi_dx;
+                    wp_arr[c] = wp_dx;
+                }
+                if any_ok {
+                    let mut invs = [0.0f64; INLINE_NODES];
+                    montgomery_batch_inv_slice(&safe_denoms[..m], &mut invs[..m]);
+                    for c in 0..m {
+                        if !ok_arr[c] {
+                            continue;
+                        }
+                        let i = idxs[c];
+                        let pi = usize::from(hot_nodes[i].parent);
+                        let lam = nums[c] * invs[c];
+                        let s = hot_nodes[i].edge_jacobi_w * lam;
+                        acc[i][0] -= s * wi_arr[c][0];
+                        acc[i][1] -= s * wi_arr[c][1];
+                        acc[i][2] -= s * wi_arr[c][2];
+                        acc[pi][0] += s * wp_arr[c][0];
+                        acc[pi][1] += s * wp_arr[c][1];
+                        acc[pi][2] += s * wp_arr[c][2];
+                    }
+                }
+            }
+            return;
+        }
         for k in 1..n {
             let i = if REV && !JACOBI { n - k } else { k };
             let hn_i = &hot_nodes[i];
@@ -12125,6 +13754,249 @@ impl Mechanics {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_general_hinges_jac_3d_batch<const HAS_WEBS: bool>(
+        hot_hinges: &[HotHinge],
+        hinge_comp: f64,
+        body_rot: &Mat3,
+        has_web: &[bool],
+        w_inv: &[Mat3],
+        tangents: &[[f64; 3]],
+        inv_a_arr: &[f64],
+        d_inv_arr: &[f64],
+        pos: &[[f64; 3]],
+        acc: &mut [[f64; 3]],
+    ) {
+        let mut jac_idxs = [0usize; MAX_PAIR_HINGES];
+        let mut n_jac = 0usize;
+        for (idx_h, hg) in hot_hinges.iter().enumerate() {
+            if hg.jacobi_w < 0.999 {
+                if n_jac < MAX_PAIR_HINGES {
+                    jac_idxs[n_jac] = idx_h;
+                    n_jac += 1;
+                }
+            }
+        }
+        let mut start = 0usize;
+        while start < n_jac {
+            let end = (start + GENERAL_U3D_BATCH_CHUNK).min(n_jac);
+            let m = end - start;
+            let mut prods = [1.0f64; GENERAL_U3D_BATCH_CHUNK];
+            let mut inv_prods = [1.0f64; GENERAL_U3D_BATCH_CHUNK];
+            let mut w_lens = [0.0f64; GENERAL_U3D_BATCH_CHUNK];
+            let mut scales = [0.0f64; GENERAL_U3D_BATCH_CHUNK];
+            let mut denom_angs = [0.0f64; GENERAL_U3D_BATCH_CHUNK];
+            let mut denom_t_masses = [0.0f64; GENERAL_U3D_BATCH_CHUNK];
+            let mut w_das = [0.0f64; GENERAL_U3D_BATCH_CHUNK];
+            let mut w_dot_ns = [0.0f64; GENERAL_U3D_BATCH_CHUNK];
+            let mut uv_ge0s = [false; GENERAL_U3D_BATCH_CHUNK];
+            let mut oop_geoms = [false; GENERAL_U3D_BATCH_CHUNK];
+            let mut fast_oks = [false; GENERAL_U3D_BATCH_CHUNK];
+            let mut wa_ts = [[0.0f64; 3]; GENERAL_U3D_BATCH_CHUNK];
+            let mut wb_ts = [[0.0f64; 3]; GENERAL_U3D_BATCH_CHUNK];
+            let mut wc_ts = [[0.0f64; 3]; GENERAL_U3D_BATCH_CHUNK];
+
+            for j in 0..m {
+                let hg = &hot_hinges[jac_idxs[start + j]];
+                let (a, b, c) = (usize::from(hg.a), usize::from(hg.b), usize::from(hg.c));
+                let u = sub3(pos[a], pos[b]);
+                let v = sub3(pos[c], pos[b]);
+                let u2 = dot3(u, u);
+                let v2 = dot3(v, v);
+                let u2v2 = u2 * v2;
+                let uv_ok = u2 >= 1e-24 && v2 >= 1e-24 && u2v2 >= 1e-48;
+                let n_arg = hg.n_active;
+                let is_planar = if uv_ok && !hg.unsigned_3d {
+                    let n2 = dot3(n_arg, n_arg);
+                    let u_n = dot3(u, n_arg);
+                    let v_n = dot3(v, n_arg);
+                    n2 > 1e-18 && u_n * u_n <= 1e-12 * u2 * n2 && v_n * v_n <= 1e-12 * v2 * n2
+                } else {
+                    false
+                };
+                if uv_ok && !is_planar {
+                    let w = cross3(v, u);
+                    let w2 = dot3(w, w);
+                    if w2 > 1e-8 * u2v2 {
+                        let w_len = libm::sqrt(w2);
+                        let lu_lv = libm::sqrt(u2v2);
+                        let ca = cross3(w, u);
+                        let cc = cross3(w, v);
+                        let ga_t = [-ca[0] * v2, -ca[1] * v2, -ca[2] * v2];
+                        let gc_t = [cc[0] * u2, cc[1] * u2, cc[2] * u2];
+                        let gb_t = [
+                            -(ga_t[0] + gc_t[0]),
+                            -(ga_t[1] + gc_t[1]),
+                            -(ga_t[2] + gc_t[2]),
+                        ];
+                        let wa_t = Self::apply_general_w::<HAS_WEBS>(
+                            a, ga_t, has_web, w_inv, tangents, inv_a_arr, d_inv_arr,
+                        );
+                        let d_a = dot3(ga_t, wa_t);
+                        let wb_t = Self::apply_general_w::<HAS_WEBS>(
+                            b, gb_t, has_web, w_inv, tangents, inv_a_arr, d_inv_arr,
+                        );
+                        let d_ab = d_a + dot3(gb_t, wb_t);
+                        let wc_t = Self::apply_general_w::<HAS_WEBS>(
+                            c, gc_t, has_web, w_inv, tangents, inv_a_arr, d_inv_arr,
+                        );
+                        let comp = if hg.is_root_ring { 4.0 * hinge_comp } else { hinge_comp };
+                        let scale = w_len * u2v2;
+                        let scale2 = w2 * (u2v2 * u2v2);
+                        let denom_t_mass = d_ab + dot3(gc_t, wc_t) + scale2 * comp;
+                        let uv_dot = -dot3(u, v);
+                        let uv_ge0 = uv_dot >= 0.0;
+                        let denom_ang = if uv_ge0 { lu_lv + uv_dot } else { lu_lv - uv_dot };
+                        let (w_da, prod) = if hg.unsigned_3d {
+                            (0.0, denom_ang * denom_t_mass)
+                        } else {
+                            let w_da = w_len * denom_ang;
+                            (w_da, w_da * denom_t_mass)
+                        };
+                        if prod.is_finite()
+                            && prod > 1.0e-150
+                            && prod < 1.0e150
+                            && denom_t_mass > 1e-24 * scale2
+                            && denom_t_mass.is_finite()
+                        {
+                            prods[j] = prod;
+                            w_lens[j] = w_len;
+                            scales[j] = scale;
+                            denom_angs[j] = denom_ang;
+                            denom_t_masses[j] = denom_t_mass;
+                            w_das[j] = w_da;
+                            if !hg.unsigned_3d {
+                                w_dot_ns[j] = dot3(w, n_arg);
+                                oop_geoms[j] = uv_dot > 0.0 && w2 < 0.02 * u2v2;
+                            }
+                            uv_ge0s[j] = uv_ge0;
+                            wa_ts[j] = wa_t;
+                            wb_ts[j] = wb_t;
+                            wc_ts[j] = wc_t;
+                            fast_oks[j] = true;
+                        }
+                    }
+                }
+            }
+
+            montgomery_batch_inv_slice(&prods[..m], &mut inv_prods[..m]);
+
+            for j in 0..m {
+                let hg = &hot_hinges[jac_idxs[start + j]];
+                let (a, b, c) = (usize::from(hg.a), usize::from(hg.b), usize::from(hg.c));
+                let step = if fast_oks[j] {
+                    if hg.unsigned_3d {
+                        let inv_both = inv_prods[j];
+                        let inv_da = denom_t_masses[j] * inv_both;
+                        let inv_dm = denom_angs[j] * inv_both;
+                        let t_arg = (w_lens[j] * inv_da).clamp(0.0, 1.0);
+                        let theta_p = 2.0 * fast_atan_01(t_arg);
+                        let theta = if uv_ge0s[j] {
+                            theta_p
+                        } else {
+                            std::f64::consts::PI - theta_p
+                        };
+                        let err = theta - hg.target;
+                        let raw_lt = (-err * scales[j]) * inv_dm;
+                        let lam = if err.abs() <= 0.20 {
+                            raw_lt
+                        } else {
+                            capped_hinge_step_cold(raw_lt, wa_ts[j], wb_ts[j], wc_ts[j])
+                        };
+                        Some((lam, wa_ts[j], wb_ts[j], wc_ts[j]))
+                    } else {
+                        let inv_all = inv_prods[j];
+                        let inv_dm = w_das[j] * inv_all;
+                        let inv_w_da = denom_t_masses[j] * inv_all;
+                        let inv_w = denom_angs[j] * inv_w_da;
+                        let inv_da = w_lens[j] * inv_w_da;
+                        let bh_dot_n = w_dot_ns[j] * inv_w;
+                        if oop_geoms[j] && bh_dot_n.abs() < 0.5 {
+                            let comp = if hg.is_root_ring { 4.0 * hinge_comp } else { hinge_comp };
+                            let nodes = [a, b, c];
+                            eval_general_hinge_fallback_cold(
+                                pos[a],
+                                pos[b],
+                                pos[c],
+                                hg.n_active,
+                                None,
+                                hg.target,
+                                false,
+                                comp,
+                                |slot, g| {
+                                    Self::apply_general_w::<HAS_WEBS>(
+                                        nodes[usize::from(slot)],
+                                        g,
+                                        has_web,
+                                        w_inv,
+                                        tangents,
+                                        inv_a_arr,
+                                        d_inv_arr,
+                                    )
+                                },
+                            )
+                        } else {
+                            let t_arg = (w_lens[j] * inv_da).clamp(0.0, 1.0);
+                            let theta_p = 2.0 * fast_atan_01(t_arg);
+                            let theta = if uv_ge0s[j] {
+                                theta_p
+                            } else {
+                                std::f64::consts::PI - theta_p
+                            };
+                            let err = theta - hg.target * bh_dot_n;
+                            let raw_lt = (-err * scales[j]) * inv_dm;
+                            let lam = if err.abs() <= 0.20 {
+                                raw_lt
+                            } else {
+                                capped_hinge_step_cold(raw_lt, wa_ts[j], wb_ts[j], wc_ts[j])
+                            };
+                            Some((lam, wa_ts[j], wb_ts[j], wc_ts[j]))
+                        }
+                    }
+                } else {
+                    let comp = if hg.is_root_ring { 4.0 * hinge_comp } else { hinge_comp };
+                    let nodes = [a, b, c];
+                    eval_general_hinge_step_scalar(
+                        pos[a],
+                        pos[b],
+                        pos[c],
+                        hg.n_active,
+                        if hg.unsigned_3d { Some(body_rot) } else { None },
+                        hg.target,
+                        hg.unsigned_3d,
+                        comp,
+                        |slot, g| {
+                            Self::apply_general_w::<HAS_WEBS>(
+                                nodes[usize::from(slot)],
+                                g,
+                                has_web,
+                                w_inv,
+                                tangents,
+                                inv_a_arr,
+                                d_inv_arr,
+                            )
+                        },
+                    )
+                };
+                if let Some((lam, wa, wb, wc)) = step {
+                    let s = hg.jacobi_w * lam;
+                    acc[a][0] += s * wa[0];
+                    acc[a][1] += s * wa[1];
+                    acc[a][2] += s * wa[2];
+                    acc[b][0] += s * wb[0];
+                    acc[b][1] += s * wb[1];
+                    acc[b][2] += s * wb[2];
+                    acc[c][0] += s * wc[0];
+                    acc[c][1] += s * wc[1];
+                    acc[c][2] += s * wc[2];
+                }
+            }
+            start = end;
+        }
+    }
+
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn solve_general_hinges<const HAS_WEBS: bool, const REV: bool, const JACOBI: bool>(
@@ -12140,7 +14012,23 @@ impl Mechanics {
         d_inv_arr: &[f64],
         pos: &mut [[f64; 3]],
         acc: &mut [[f64; 3]],
+        jac_h_batch: bool,
     ) {
+        if HAS_WEBS && JACOBI && jac_h_batch {
+            Self::solve_general_hinges_jac_3d_batch::<HAS_WEBS>(
+                hot_hinges,
+                hinge_comp,
+                body_rot,
+                has_web,
+                w_inv,
+                tangents,
+                inv_a_arr,
+                d_inv_arr,
+                pos,
+                acc,
+            );
+            return;
+        }
         let n_h = hot_hinges.len();
         for k in 0..n_h {
             let idx = if REV && !JACOBI { n_h - 1 - k } else { k };
@@ -12162,7 +14050,9 @@ impl Mechanics {
             } else {
                 hg.n_active
             };
-            let Some((err, [g_a, g_b, g_c])) = hinge_gradients_mode_rot(
+            let comp = if hg.is_root_ring { 4.0 * hinge_comp } else { hinge_comp };
+            let nodes = [a, b, c];
+            let Some((lambda, wa, wb, wc)) = eval_general_hinge_step_scalar(
                 pos[a],
                 pos[b],
                 pos[c],
@@ -12170,18 +14060,21 @@ impl Mechanics {
                 if hg.unsigned_3d { Some(body_rot) } else { None },
                 hg.target,
                 hg.unsigned_3d,
+                comp,
+                |slot, g| {
+                    Self::apply_general_w::<HAS_WEBS>(
+                        nodes[usize::from(slot)],
+                        g,
+                        has_web,
+                        w_inv,
+                        tangents,
+                        inv_a_arr,
+                        d_inv_arr,
+                    )
+                },
             ) else {
                 continue;
             };
-            let wa = Self::apply_general_w::<HAS_WEBS>(a, g_a, has_web, w_inv, tangents, inv_a_arr, d_inv_arr);
-            let wb = Self::apply_general_w::<HAS_WEBS>(b, g_b, has_web, w_inv, tangents, inv_a_arr, d_inv_arr);
-            let wc = Self::apply_general_w::<HAS_WEBS>(c, g_c, has_web, w_inv, tangents, inv_a_arr, d_inv_arr);
-            let comp = if hg.is_root_ring { 4.0 * hinge_comp } else { hinge_comp };
-            let denom = dot3(g_a, wa) + dot3(g_b, wb) + dot3(g_c, wc) + comp;
-            if denom <= 1e-24 || !denom.is_finite() {
-                continue;
-            }
-            let lambda = capped_hinge_step(err, denom, wa, wb, wc);
             if JACOBI {
                 let s = hg.jacobi_w * lambda;
                 acc[a][0] += s * wa[0];
@@ -12226,6 +14119,85 @@ impl Mechanics {
         pos: &mut [[f64; 3]],
         acc: &mut [[f64; 3]],
     ) {
+        if HAS_WEBS && JACOBI {
+            let n_s = cross_struts.len();
+            let mut k = 0usize;
+            while k < n_s {
+                let mut idxs = [0usize; INLINE_NODES];
+                let mut m = 0usize;
+                while k < n_s && m < INLINE_NODES {
+                    if cross_struts[k].jacobi_w < 0.999 {
+                        idxs[m] = k;
+                        m += 1;
+                    }
+                    k += 1;
+                }
+                if m == 0 {
+                    break;
+                }
+                let mut ok_arr = [false; INLINE_NODES];
+                let mut safe_denoms = [1.0f64; INLINE_NODES];
+                let mut nums = [0.0f64; INLINE_NODES];
+                let mut wv_arr = [[0.0f64; 3]; INLINE_NODES];
+                let mut wu_arr = [[0.0f64; 3]; INLINE_NODES];
+                let mut any_ok = false;
+                for c in 0..m {
+                    let s_idx = idxs[c];
+                    let cs = &cross_struts[s_idx];
+                    let (ui, vi) = (usize::from(cs.u), usize::from(cs.v));
+                    let (target_l, c_strut) = if s_idx < n_cached_struts {
+                        strut_targets[s_idx]
+                    } else {
+                        resolve_strut_target(
+                            cs,
+                            target_len,
+                            hot_hinges,
+                            hinge_meta,
+                            strut_comp,
+                            any_hydro,
+                        )
+                    };
+                    let dx = sub3(pos[vi], pos[ui]);
+                    let l2 = dot3(dx, dx);
+                    if !(l2 >= 1e-30) {
+                        continue;
+                    }
+                    let l = libm::sqrt(l2);
+                    let wv_dx = Self::apply_general_w::<true>(vi, dx, has_web, w_inv, tangents, inv_a_arr, d_inv_arr);
+                    let wu_dx = Self::apply_general_w::<true>(ui, dx, has_web, w_inv, tangents, inv_a_arr, d_inv_arr);
+                    let denom_dx = dot3(dx, wv_dx) + dot3(dx, wu_dx) + c_strut * l2;
+                    if !(denom_dx > 1e-24 * l2) {
+                        continue;
+                    }
+                    ok_arr[c] = true;
+                    any_ok = true;
+                    safe_denoms[c] = denom_dx;
+                    nums[c] = l * (l - target_l);
+                    wv_arr[c] = wv_dx;
+                    wu_arr[c] = wu_dx;
+                }
+                if any_ok {
+                    let mut invs = [0.0f64; INLINE_NODES];
+                    montgomery_batch_inv_slice(&safe_denoms[..m], &mut invs[..m]);
+                    for c in 0..m {
+                        if !ok_arr[c] {
+                            continue;
+                        }
+                        let cs = &cross_struts[idxs[c]];
+                        let (ui, vi) = (usize::from(cs.u), usize::from(cs.v));
+                        let lam = nums[c] * invs[c];
+                        let s = cs.jacobi_w * lam;
+                        acc[vi][0] -= s * wv_arr[c][0];
+                        acc[vi][1] -= s * wv_arr[c][1];
+                        acc[vi][2] -= s * wv_arr[c][2];
+                        acc[ui][0] += s * wu_arr[c][0];
+                        acc[ui][1] += s * wu_arr[c][1];
+                        acc[ui][2] += s * wu_arr[c][2];
+                    }
+                }
+            }
+            return;
+        }
         let n_s = cross_struts.len();
         for k in 0..n_s {
             let s_idx = if REV && !JACOBI { n_s - 1 - k } else { k };
@@ -12326,9 +14298,6 @@ impl Mechanics {
         let mut ext_force = [[0.0; 3]; CAP];
         let mut has_web = [false; MCAP];
         let mut target_len = [0.0; CAP];
-        let mut t_acc = [[0.0; 3]; CAP];
-        let mut edge_dir = [[0.0; 3]; CAP];
-        let mut t_deg = [0u8; CAP];
         let mut web_geom: [(usize, usize, usize, f64, f64, [f64; 3]); WCAP] =
             [(0, 0, 0, 0.0, 0.0, [0.0; 3]); WCAP];
         let mut web_geom_overflow: Vec<(usize, usize, usize, f64, f64, [f64; 3])> = Vec::new();
@@ -12339,7 +14308,7 @@ impl Mechanics {
 
         let (any_hydro, n_cached_struts) = {
             let cache = self.cache.as_deref().unwrap();
-            let any_hydro = cache.any_hydro;
+            let any_hydro = cache.geom.any_hydro;
             {
                 let hot_nodes = cache.hot_nodes_slice();
                 let cold_nodes = cache.cold_nodes_slice();
@@ -12353,8 +14322,8 @@ impl Mechanics {
                     };
                 }
             }
-            let n_cached_struts = if cache.n_struts > 0 {
-                let n_s = cache.n_struts.min(INLINE_STRUTS);
+            let n_cached_struts = if cache.geom.n_struts > 0 {
+                let n_s = cache.geom.n_struts.min(INLINE_STRUTS);
                 let hot_hinges = cache.hot_hinges_slice();
                 let hinge_meta = cache.hinge_meta_slice();
                 let struts = cache.struts_slice();
@@ -12378,14 +14347,29 @@ impl Mechanics {
         let cache = self.cache.as_deref().unwrap();
         let inv_mt = cache.inv_total_mass;
         let body_rot = cache.last_rot;
-        let use_planar_motor = !cache.has_3d_rest;
-        let has_hub_edges = cache.has_hub_edges;
-        let has_jacobi_hinges = cache.has_jacobi_hinges;
-        let has_jacobi_struts = cache.has_jacobi_struts;
+        let use_planar_motor = !cache.geom.has_3d_rest;
+        let has_hub_edges = cache.geom.has_hub_edges;
+        let has_jacobi_hinges = cache.geom.has_jacobi_hinges;
+        let has_jacobi_struts = cache.geom.has_jacobi_struts;
         let hot_nodes = cache.hot_nodes_slice();
         let cold_nodes = cache.cold_nodes_slice();
         let hot_hinges = cache.hot_hinges_slice();
         let hinge_meta = cache.hinge_meta_slice();
+        let jac_h_batch = HAS_WEBS
+            && n <= INLINE_NODES
+            && cache.n_hinges == hot_hinges.len()
+            && hot_hinges.len() <= MAX_PAIR_HINGES
+            && cache.geom.n_struts <= INLINE_STRUTS
+            && cache.geom.n_webs <= INLINE_WEBS
+            && cache.geom.pair_key_base != u32::MAX
+            && (cache.geom.has_3d_rest || {
+                let u_mask = (cache.geom.pair_key_base >> 12) & 0xFFFF;
+                let n_h = (cache.geom.pair_key_base >> 3) & 0x1F;
+                n_h > 0
+                    && n_h <= MAX_PAIR_HINGES as u32
+                    && hot_hinges.len() == n_h as usize
+                    && u_mask == ((1u32 << n_h) - 1)
+            });
         let cross_struts = cache.struts_slice();
         let webs = cache.webs_slice();
         let mut acc = [[0.0; 3]; CAP];
@@ -12469,52 +14453,14 @@ impl Mechanics {
             old_pos[..n].copy_from_slice(&pos[..n]);
 
             // 1. Per-substep link tangents with degree-1 leaf shortcut.
-            for i in 0..n {
-                t_acc[i] = [0.0; 3];
-                t_deg[i] = 0;
-            }
-            for i in 1..n {
-                let p = hot_nodes[i].parent;
-                if p == 255 {
-                    edge_dir[i] = [0.0; 3];
-                    continue;
-                }
-                let pi = usize::from(p);
-                let dx = sub3(pos[i], pos[pi]);
-                let len2 = dot3(dx, dx);
-                if len2 > 1e-24 {
-                    let inv_l = 1.0 / libm::sqrt(len2);
-                    let e = [dx[0] * inv_l, dx[1] * inv_l, dx[2] * inv_l];
-                    edge_dir[i] = e;
-                    t_acc[i][0] += e[0];
-                    t_acc[i][1] += e[1];
-                    t_acc[i][2] += e[2];
-                    t_deg[i] += 1;
-                    t_acc[pi][0] += e[0];
-                    t_acc[pi][1] += e[1];
-                    t_acc[pi][2] += e[2];
-                    t_deg[pi] += 1;
-                } else {
-                    edge_dir[i] = [0.0; 3];
-                }
-            }
-            for i in 0..n {
-                tangents[i] = match t_deg[i] {
-                    1 => t_acc[i],
-                    0 => mat3_mul_vec(&body_rot, cold_nodes[i].rest_axis),
-                    _ => {
-                        let tn2 = dot3(t_acc[i], t_acc[i]);
-                        if tn2 > 0.09 {
-                            let inv_t = 1.0 / libm::sqrt(tn2);
-                            [t_acc[i][0] * inv_t, t_acc[i][1] * inv_t, t_acc[i][2] * inv_t]
-                        } else if hot_nodes[i].parent != 255 && dot3(edge_dir[i], edge_dir[i]) > 0.5 {
-                            edge_dir[i]
-                        } else {
-                            mat3_mul_vec(&body_rot, cold_nodes[i].rest_axis)
-                        }
-                    }
-                };
-            }
+            resolve_substep_tangents_scalar(
+                n,
+                hot_nodes,
+                cold_nodes,
+                &body_rot,
+                &pos[..n],
+                &mut tangents[..n],
+            );
 
             // 2. Blended medium, slender-body RFT drag, and upper-triangular symmetric mass tensor.
             if deep_water {
@@ -12609,43 +14555,120 @@ impl Mechanics {
             let mut n_wg = 0usize;
             web_geom_overflow.clear();
             if HAS_WEBS {
-                for &[ia, ib, ic] in webs {
-                    let (a, b, c) = (usize::from(ia), usize::from(ib), usize::from(ic));
-                    let ab = sub3(pos[b], pos[a]);
-                    let ac = sub3(pos[c], pos[a]);
-                    let cr = cross3(ab, ac);
-                    let area2_sq = dot3(cr, cr);
-                    if !(area2_sq > 1e-32) {
-                        continue;
+                for chunk in webs.chunks(8) {
+                    let k = chunk.len();
+                    let mut crs = [[0.0; 3]; 8];
+                    let mut valids = [false; 8];
+                    let mut a2_in = [1.0; 8];
+                    let mut any_valid = false;
+                    for (j, &[ia, ib, ic]) in chunk.iter().enumerate() {
+                        let (a, b, c) = (usize::from(ia), usize::from(ib), usize::from(ic));
+                        let ab = sub3(pos[b], pos[a]);
+                        let ac = sub3(pos[c], pos[a]);
+                        let cr = cross3(ab, ac);
+                        let area2_sq = dot3(cr, cr);
+                        let ok = area2_sq > 1e-32;
+                        crs[j] = cr;
+                        valids[j] = ok;
+                        if ok {
+                            any_valid = true;
+                            a2_in[j] = libm::sqrt(area2_sq);
+                        }
                     }
-                    let area2 = libm::sqrt(area2_sq);
-                    let inv_a2 = 1.0 / area2;
-                    let area = 0.5 * area2;
-                    let normal = [cr[0] * inv_a2, cr[1] * inv_a2, cr[2] * inv_a2];
-                    let rho = if deep_water {
-                        env.water.rho
-                    } else {
-                        (local_rho[a] + local_rho[b] + local_rho[c]) * (1.0 / 3.0)
-                    };
-                    if rho > 0.0 {
-                        let added_scale = (1.0 / 3.0) * rho * area * libm::sqrt(area);
-                        mat3_add_outer_sym(&mut m_eff[a], normal, added_scale);
-                        mat3_add_outer_sym(&mut m_eff[b], normal, added_scale);
-                        mat3_add_outer_sym(&mut m_eff[c], normal, added_scale);
-                        has_web[a] = true;
-                        has_web[b] = true;
-                        has_web[c] = true;
+                    let mut a2_inv = [1.0; 8];
+                    if any_valid {
+                        montgomery_batch_inv_slice(&a2_in[..k], &mut a2_inv[..k]);
+                    }
+                    for (j, &[ia, ib, ic]) in chunk.iter().enumerate() {
+                        let (a, b, c) = (usize::from(ia), usize::from(ib), usize::from(ic));
+                        let (area, rho_eff, normal) = if valids[j] {
+                            let inv_a2 = a2_inv[j];
+                            let area = 0.5 * a2_in[j];
+                            let cr = crs[j];
+                            let normal = [cr[0] * inv_a2, cr[1] * inv_a2, cr[2] * inv_a2];
+                            let rho = if deep_water {
+                                env.water.rho
+                            } else {
+                                (local_rho[a] + local_rho[b] + local_rho[c]) * (1.0 / 3.0)
+                            };
+                            if rho > 0.0 {
+                                let added_scale = (1.0 / 3.0) * rho * area * libm::sqrt(area);
+                                mat3_add_outer_sym(&mut m_eff[a], normal, added_scale);
+                                mat3_add_outer_sym(&mut m_eff[b], normal, added_scale);
+                                mat3_add_outer_sym(&mut m_eff[c], normal, added_scale);
+                                has_web[a] = true;
+                                has_web[b] = true;
+                                has_web[c] = true;
+                            }
+                            (area, rho, normal)
+                        } else {
+                            (0.0, 0.0, [0.0; 3])
+                        };
+                        let entry = (a, b, c, area, rho_eff, normal);
                         if n_wg < web_geom.len() {
-                            web_geom[n_wg] = (a, b, c, area, rho, normal);
+                            web_geom[n_wg] = entry;
                             n_wg += 1;
                         } else {
-                            web_geom_overflow.push((a, b, c, area, rho, normal));
+                            web_geom_overflow.push(entry);
                         }
                     }
                 }
-                for i in 0..n {
-                    if has_web[i] {
-                        w_inv[i] = mat3_inv_sym(&m_eff[i]);
+                for base in (0..n).step_by(INLINE_NODES) {
+                    let k = (n - base).min(INLINE_NODES);
+                    let mut any_w = false;
+                    for j in 0..k {
+                        if has_web[base + j] {
+                            any_w = true;
+                            break;
+                        }
+                    }
+                    if !any_w {
+                        continue;
+                    }
+                    let mut c_chunk = [[0.0; 6]; INLINE_NODES];
+                    let mut det_ok = [false; INLINE_NODES];
+                    let mut safe_dets = [1.0; INLINE_NODES];
+                    for j in 0..k {
+                        let i = base + j;
+                        if !has_web[i] {
+                            continue;
+                        }
+                        let m = &m_eff[i];
+                        let (m00, m01, m02) = (m[0][0], m[0][1], m[0][2]);
+                        let (m11, m12, m22) = (m[1][1], m[1][2], m[2][2]);
+                        let c00 = m11 * m22 - m12 * m12;
+                        let c01 = m02 * m12 - m01 * m22;
+                        let c02 = m01 * m12 - m11 * m02;
+                        let det = m00 * c00 + m01 * c01 + m02 * c02;
+                        let c11 = m00 * m22 - m02 * m02;
+                        let c12 = m01 * m02 - m00 * m12;
+                        let c22 = m00 * m11 - m01 * m01;
+                        let ok = det > 1e-30 && det.is_finite();
+                        det_ok[j] = ok;
+                        safe_dets[j] = if ok { det } else { 1.0 };
+                        c_chunk[j] = [c00, c01, c02, c11, c12, c22];
+                    }
+                    let mut invs = [0.0; INLINE_NODES];
+                    montgomery_batch_inv_slice(&safe_dets[..k], &mut invs[..k]);
+                    for j in 0..k {
+                        let i = base + j;
+                        if !has_web[i] {
+                            continue;
+                        }
+                        w_inv[i] = if det_ok[j] {
+                            let inv = invs[j];
+                            let [c00, c01, c02, c11, c12, c22] = c_chunk[j];
+                            let a01 = c01 * inv;
+                            let a02 = c02 * inv;
+                            let a12 = c12 * inv;
+                            [
+                                [c00 * inv, a01, a02],
+                                [a01, c11 * inv, a12],
+                                [a02, a12, c22 * inv],
+                            ]
+                        } else {
+                            [[0.0; 3]; 3]
+                        };
                     }
                 }
             }
@@ -12672,16 +14695,41 @@ impl Mechanics {
                 for f in ext_force.iter_mut().take(n) {
                     *f = [0.0; 3];
                 }
-                for &(a, b, c, area, rho, normal) in web_geom[..n_wg].iter().chain(web_geom_overflow.iter()) {
-                    let v_rel = [
-                        (vel[a][0] + vel[b][0] + vel[c][0] - local_flow[a][0] - local_flow[b][0] - local_flow[c][0]) * (1.0 / 3.0),
-                        (vel[a][1] + vel[b][1] + vel[c][1] - local_flow[a][1] - local_flow[b][1] - local_flow[c][1]) * (1.0 / 3.0),
-                        (vel[a][2] + vel[b][2] + vel[c][2] - local_flow[a][2] - local_flow[b][2] - local_flow[c][2]) * (1.0 / 3.0),
-                    ];
-                    let speed2 = dot3(v_rel, v_rel);
-                    if speed2 > 1e-18 {
-                        let speed = libm::sqrt(speed2);
-                        let inv_sp = 1.0 / speed;
+                for chunk in web_geom[..n_wg].chunks(8).chain(web_geom_overflow.chunks(8)) {
+                    let k = chunk.len();
+                    let mut vrels = [[0.0; 3]; 8];
+                    let mut sp2s = [0.0; 8];
+                    let mut actives = [false; 8];
+                    let mut sp_in = [1.0; 8];
+                    let mut any_active = false;
+                    for (j, &(a, b, c, _area, rho, _normal)) in chunk.iter().enumerate() {
+                        let v_rel = [
+                            (vel[a][0] + vel[b][0] + vel[c][0] - local_flow[a][0] - local_flow[b][0] - local_flow[c][0]) * (1.0 / 3.0),
+                            (vel[a][1] + vel[b][1] + vel[c][1] - local_flow[a][1] - local_flow[b][1] - local_flow[c][1]) * (1.0 / 3.0),
+                            (vel[a][2] + vel[b][2] + vel[c][2] - local_flow[a][2] - local_flow[b][2] - local_flow[c][2]) * (1.0 / 3.0),
+                        ];
+                        let speed2 = dot3(v_rel, v_rel);
+                        let active = rho > 0.0 && speed2 > 1e-18;
+                        vrels[j] = v_rel;
+                        sp2s[j] = speed2;
+                        actives[j] = active;
+                        if active {
+                            any_active = true;
+                            sp_in[j] = libm::sqrt(speed2);
+                        }
+                    }
+                    let mut sp_inv = [1.0; 8];
+                    if any_active {
+                        montgomery_batch_inv_slice(&sp_in[..k], &mut sp_inv[..k]);
+                    }
+                    for (j, &(a, b, c, area, rho, normal)) in chunk.iter().enumerate() {
+                        if !actives[j] {
+                            continue;
+                        }
+                        let v_rel = vrels[j];
+                        let speed2 = sp2s[j];
+                        let speed = sp_in[j];
+                        let inv_sp = sp_inv[j];
                         let v_hat = [v_rel[0] * inv_sp, v_rel[1] * inv_sp, v_rel[2] * inv_sp];
                         let sin_a = dot3(v_hat, normal).clamp(-1.0, 1.0);
                         // Exact algebraic identity (`|normal - sin_a * v_hat| == cos_a`):
@@ -12713,69 +14761,118 @@ impl Mechanics {
             }
 
             // 4. Semi-implicit RFT viscous + quadratic form drag prediction.
-            for i in 0..n {
-                let rho = local_rho[i];
-                let t = tangents[i];
-                let flow = local_flow[i];
-                let area_link = area_arr[i];
-                let h_fext = if HAS_WEBS {
-                    let fz_tot = if has_gravity {
-                        ext_force[i][2] + buoy_z[i]
+            if HAS_WEBS {
+                for base in (0..n).step_by(INLINE_NODES) {
+                    let k = (n - base).min(INLINE_NODES);
+                    let mut raw_chunk = [[0.0; 3]; INLINE_NODES];
+                    let mut det_ok = [false; INLINE_NODES];
+                    let mut safe_dets = [1.0; INLINE_NODES];
+                    for j in 0..k {
+                        let i = base + j;
+                        let rho = local_rho[i];
+                        let t = tangents[i];
+                        let flow = local_flow[i];
+                        let area_link = area_arr[i];
+                        let fz_tot = if has_gravity {
+                            ext_force[i][2] + buoy_z[i]
+                        } else {
+                            ext_force[i][2]
+                        };
+                        let h_fext = [ext_force[i][0] * h, ext_force[i][1] * h, fz_tot * h];
+                        let rel0 = sub3(vel[i], flow);
+                        let v0_par_s = dot3(rel0, t);
+                        let v0_par = [v0_par_s * t[0], v0_par_s * t[1], v0_par_s * t[2]];
+                        let v0_perp = sub3(rel0, v0_par);
+                        let me_rel0 = mat3_sym_mul_vec(&m_eff[i], rel0);
+                        let hc_par = h * c_par_arr[i];
+                        let hc_perp = h * c_perp_arr[i];
+                        let r = [
+                            me_rel0[0] - (hc_par * v0_par[0] + hc_perp * v0_perp[0]) + h_fext[0],
+                            me_rel0[1] - (hc_par * v0_par[1] + hc_perp * v0_perp[1]) + h_fext[1],
+                            me_rel0[2] - (hc_par * v0_par[2] + hc_perp * v0_perp[2]) + h_fext[2],
+                        ];
+                        let dv_ext = Self::apply_general_w::<true>(
+                            i,
+                            h_fext,
+                            &has_web,
+                            &w_inv,
+                            &tangents[..n],
+                            &inv_a_arr[..n],
+                            &d_inv_arr[..n],
+                        );
+                        let v_pre = [vel[i][0] + dv_ext[0], vel[i][1] + dv_ext[1], vel[i][2] + dv_ext[2]];
+                        let rel = sub3(v_pre, flow);
+                        let v_par_s = dot3(rel, t);
+                        let v_par = [v_par_s * t[0], v_par_s * t[1], v_par_s * t[2]];
+                        let v_perp = sub3(rel, v_par);
+                        let sp_par = v_par_s.abs();
+                        let vp2 = dot3(v_perp, v_perp);
+                        let sp_perp = if vp2 > 0.0 { libm::sqrt(vp2) } else { 0.0 };
+                        let h_ra = 0.5 * rho * area_link;
+                        let q_par = h_ra * CD_PAR * sp_par;
+                        let q_perp = h_ra * CD_PERP * sp_perp;
+                        let hq_par = h * q_par;
+                        let hq_perp = h * q_perp;
+                        let mut m_drag = m_eff[i];
+                        m_drag[0][0] += hq_perp;
+                        m_drag[1][1] += hq_perp;
+                        m_drag[2][2] += hq_perp;
+                        mat3_add_outer_sym(&mut m_drag, t, hq_par - hq_perp);
+                        let (d00, d01, d02) = (m_drag[0][0], m_drag[0][1], m_drag[0][2]);
+                        let (d11, d12, d22) = (m_drag[1][1], m_drag[1][2], m_drag[2][2]);
+                        let c00 = d11 * d22 - d12 * d12;
+                        let c01 = d02 * d12 - d01 * d22;
+                        let c02 = d01 * d12 - d11 * d02;
+                        let det = d00 * c00 + d01 * c01 + d02 * c02;
+                        let c11 = d00 * d22 - d02 * d02;
+                        let c12 = d01 * d02 - d00 * d12;
+                        let c22 = d00 * d11 - d01 * d01;
+                        let ok = det > 1e-30 && det.is_finite();
+                        det_ok[j] = ok;
+                        safe_dets[j] = if ok { det } else { 1.0 };
+                        raw_chunk[j] = [
+                            c00 * r[0] + c01 * r[1] + c02 * r[2],
+                            c01 * r[0] + c11 * r[1] + c12 * r[2],
+                            c02 * r[0] + c12 * r[1] + c22 * r[2],
+                        ];
+                    }
+                    let mut invs = [0.0; INLINE_NODES];
+                    montgomery_batch_inv_slice(&safe_dets[..k], &mut invs[..k]);
+                    for j in 0..k {
+                        let i = base + j;
+                        let flow = local_flow[i];
+                        let vn = if det_ok[j] {
+                            let inv = invs[j];
+                            let raw = raw_chunk[j];
+                            [raw[0] * inv, raw[1] * inv, raw[2] * inv]
+                        } else {
+                            [0.0; 3]
+                        };
+                        let dv_w = [flow[0] + vn[0], flow[1] + vn[1], flow[2] + vn[2]];
+                        pos[i][0] += h * dv_w[0];
+                        pos[i][1] += h * dv_w[1];
+                        pos[i][2] += h * dv_w[2];
+                    }
+                }
+            } else {
+                for i in 0..n {
+                    let rho = local_rho[i];
+                    let t = tangents[i];
+                    let flow = local_flow[i];
+                    let area_link = area_arr[i];
+                    let v_pre = if has_gravity {
+                        [vel[i][0], vel[i][1], vel[i][2] + buoy_z[i] * inv_dm_arr[i]]
                     } else {
-                        ext_force[i][2]
+                        vel[i]
                     };
-                    [ext_force[i][0] * h, ext_force[i][1] * h, fz_tot * h]
-                } else {
-                    [0.0; 3]
-                };
-                let v_pre = if HAS_WEBS {
-                    let dv_ext = Self::apply_general_w::<HAS_WEBS>(
-                        i,
-                        h_fext,
-                        &has_web,
-                        &w_inv,
-                        &tangents[..n],
-                        &inv_a_arr[..n],
-                        &d_inv_arr[..n],
-                    );
-                    [vel[i][0] + dv_ext[0], vel[i][1] + dv_ext[1], vel[i][2] + dv_ext[2]]
-                } else if has_gravity {
-                    [vel[i][0], vel[i][1], vel[i][2] + buoy_z[i] * inv_dm_arr[i]]
-                } else {
-                    vel[i]
-                };
-                let rel = sub3(v_pre, flow);
-                let v_par_s = dot3(rel, t);
-                let v_par = [v_par_s * t[0], v_par_s * t[1], v_par_s * t[2]];
-                let v_perp = sub3(rel, v_par);
-                let sp_par = v_par_s.abs();
-                let vp2 = dot3(v_perp, v_perp);
-                let sp_perp = if vp2 > 0.0 { libm::sqrt(vp2) } else { 0.0 };
-                let h_ra = 0.5 * rho * area_link;
-                if HAS_WEBS {
-                    let rel0 = sub3(vel[i], flow);
-                    let v0_par_s = dot3(rel0, t);
-                    let v0_par = [v0_par_s * t[0], v0_par_s * t[1], v0_par_s * t[2]];
-                    let v0_perp = sub3(rel0, v0_par);
-                    let dv_w = solve_webbed_tensor_drag_vel(
-                        &m_eff[i],
-                        t,
-                        rel0,
-                        v0_par,
-                        v0_perp,
-                        sp_par,
-                        sp_perp,
-                        c_par_arr[i],
-                        c_perp_arr[i],
-                        h,
-                        h_ra,
-                        h_fext,
-                        flow,
-                    );
-                    pos[i][0] += h * dv_w[0];
-                    pos[i][1] += h * dv_w[1];
-                    pos[i][2] += h * dv_w[2];
-                } else {
+                    let rel = sub3(v_pre, flow);
+                    let v_par_s = dot3(rel, t);
+                    let v_par = [v_par_s * t[0], v_par_s * t[1], v_par_s * t[2]];
+                    let v_perp = sub3(rel, v_par);
+                    let sp_par = v_par_s.abs();
+                    let vp2 = dot3(v_perp, v_perp);
+                    let sp_perp = if vp2 > 0.0 { libm::sqrt(vp2) } else { 0.0 };
+                    let h_ra = 0.5 * rho * area_link;
                     let inv_dm = inv_dm_arr[i];
                     let d_par = 1.0 + (c_par_arr[i] + h_ra * CD_PAR * sp_par) * inv_dm;
                     let d_perp = 1.0 + (c_perp_arr[i] + h_ra * CD_PERP * sp_perp) * inv_dm;
@@ -12852,6 +14949,7 @@ impl Mechanics {
                 &d_inv_arr[..n],
                 &mut pos[..n],
                 &mut acc[..n],
+                jac_h_batch,
             );
             if has_jacobi_hinges {
                 for a in &mut acc[..n] {
@@ -12870,6 +14968,7 @@ impl Mechanics {
                     &d_inv_arr[..n],
                     &mut pos[..n],
                     &mut acc[..n],
+                    jac_h_batch,
                 );
                 for i in 0..n {
                     pos[i][0] += acc[i][0];
@@ -12982,6 +15081,7 @@ impl Mechanics {
                     &d_inv_arr[..n],
                     &mut pos[..n],
                     &mut acc[..n],
+                    jac_h_batch,
                 );
                 for i in 0..n {
                     pos[i][0] += acc[i][0];
@@ -13002,6 +15102,7 @@ impl Mechanics {
                 &d_inv_arr[..n],
                 &mut pos[..n],
                 &mut acc[..n],
+                jac_h_batch,
             );
             if has_hub_edges {
                 for a in &mut acc[..n] {
@@ -13388,8 +15489,19 @@ impl Mechanics {
             for &nid in ch.path.iter().skip(1) {
                 moved_mask[usize::from(nid)] = true;
             }
+            let mut path_inline = [0u8; INLINE_NODES];
+            let path_len = if ch.path.len() <= INLINE_NODES {
+                for (pi, &nid) in ch.path.iter().enumerate() {
+                    path_inline[pi] = nid;
+                }
+                ch.path.len() as u8
+            } else {
+                0
+            };
             chains.push(LegChainMeta {
-                path: ch.path,
+                path: if path_len > 0 { Vec::new() } else { ch.path },
+                path_inline,
+                path_len,
                 k_pos,
                 phi,
                 f_phi0,
@@ -13419,7 +15531,7 @@ impl Mechanics {
         if ft != lt && n >= 3 {
             let mut is_foot = [false; MAX_NODES];
             for ch in &chains {
-                is_foot[usize::from(*ch.path.last().unwrap())] = true;
+                is_foot[usize::from(*ch.path_slice().last().unwrap())] = true;
             }
             for &t_idx in &trunk_nodes[..n_trunk] {
                 if t_idx == a_anc || t_idx == b_anc {
@@ -13497,6 +15609,39 @@ impl Mechanics {
             (u32::MAX, 0)
         };
         let any_anc_moved = moved_mask[a_anc] || moved_mask[b_anc] || moved_mask[best_c];
+        let ik_sig = if quad_key != u32::MAX && non_anc_moved.len() <= 8 && chains.len() <= 14 {
+            let mut acc: u128 = u128::from(any_anc_moved);
+            let mut bit_pos: u32 = 1;
+            let mut ok = true;
+            let push_bits = |val: u128, width: u32, acc: &mut u128, bp: &mut u32, ok: &mut bool| {
+                if *bp + width > 127 || val >= (1u128 << width) {
+                    *ok = false;
+                    return;
+                }
+                *acc |= val << *bp;
+                *bp += width;
+            };
+            push_bits(non_anc_moved.len() as u128, 4, &mut acc, &mut bit_pos, &mut ok);
+            for &mv in &non_anc_moved {
+                push_bits(u128::from(mv), 1, &mut acc, &mut bit_pos, &mut ok);
+            }
+            push_bits(chains.len() as u128, 4, &mut acc, &mut bit_pos, &mut ok);
+            for ch in &chains {
+                push_bits(ch.k_pos as u128, 4, &mut acc, &mut bit_pos, &mut ok);
+                let p = ch.path_slice();
+                push_bits(p.len() as u128, 4, &mut acc, &mut bit_pos, &mut ok);
+                for &nid in p {
+                    push_bits(u128::from(nid), 3, &mut acc, &mut bit_pos, &mut ok);
+                }
+            }
+            if ok && bit_pos <= 127 {
+                [acc as u64, (acc >> 64) as u64]
+            } else {
+                [u64::MAX, u64::MAX]
+            }
+        } else {
+            [u64::MAX, u64::MAX]
+        };
         let heading_rest_c = if a_anc < n && b_anc < n && best_c < n {
             let ra = rest_pos[a_anc];
             let rb = rest_pos[b_anc];
@@ -13541,10 +15686,40 @@ impl Mechanics {
                 dot3(qd, rest_quxv) * inv_l2_r,
             ]);
         }
+        let mut rest_pos_inline = [[0.0f64; 3]; INLINE_NODES];
+        for i in 0..n.min(INLINE_NODES) {
+            rest_pos_inline[i] = rest_pos[i];
+        }
+        let mut rest_node_tgt_inline = [[0.0f64; 3]; MAX_NON_ANC];
+        let mut non_anc_inline = [0u8; MAX_NON_ANC];
+        let mut non_anc_moved_inline = [false; MAX_NON_ANC];
+        let m_na_in = non_anc.len().min(MAX_NON_ANC);
+        for idx in 0..m_na_in {
+            non_anc_inline[idx] = non_anc[idx];
+            non_anc_moved_inline[idx] = non_anc_moved[idx];
+            rest_node_tgt_inline[idx] = rest_node_tgt[idx];
+        }
+        let any_multi_seg_chain = chains
+            .iter()
+            .any(|c| c.k_pos > 1 || c.k_pos + 2 < c.path_slice().len());
+        let all_chains_plen2 = !chains.is_empty() && chains.iter().all(|c| c.path_slice().len() == 2);
         LeggedCache {
             active_gait,
+            inline_valid: false,
+            any_multi_seg_chain,
+            all_chains_plen2,
+            n_cached: n.min(255) as u8,
+            m_non_anc: non_anc.len().min(255) as u8,
             quad_key,
             quad_sig,
+            ik_sig,
+            node_consts_inline: [LeggedNodeConsts::default(); INLINE_NODES],
+            cached_mass_bits_inline: [0u64; INLINE_NODES],
+            rest_pos_inline,
+            sref_node_inline: [[0.0f64; 3]; MAX_NON_ANC],
+            rest_node_tgt_inline,
+            non_anc_inline,
+            non_anc_moved_inline,
             duty,
             body_len,
             h_sole,
@@ -13556,6 +15731,10 @@ impl Mechanics {
             b_anc: b_anc as u8,
             c_anc: best_c as u8,
             l_anc,
+            inv_duty: 1.0 / duty.max(1e-6),
+            inv_one_minus_duty: 1.0 / (1.0 - duty).max(1e-6),
+            inv_l_anc: inv_l_r,
+            inv_total_mass_inline: 0.0,
             c_anc_moved: moved_mask[best_c],
             any_anc_moved,
             heading_rest_c,
@@ -13592,6 +15771,111 @@ impl Mechanics {
         const SUB_N: usize = 4;
         let h = DT / (SUB_N as f64);
         let inv_h = 1.0 / h;
+        let m_non_anc = usize::from(lc.m_non_anc);
+        let inline_ok = n <= INLINE_NODES && m_non_anc <= MAX_NON_ANC;
+        lc.n_cached = n.min(255) as u8;
+        if inline_ok {
+            let mut inv_m_arr = [0.0f64; INLINE_NODES];
+            let mut mt = 0.0f64;
+            for i in 0..n {
+                let m = mass[i];
+                mt += m;
+                let im = 1.0 / m.max(1e-15);
+                let mi = 1.0 / im;
+                inv_m_arr[i] = im;
+                lc.cached_mass_bits_inline[i] = m.to_bits();
+                lc.node_consts_inline[i] = LeggedNodeConsts {
+                    inv_m: im,
+                    m_eff: mi,
+                    im_ih: im * inv_h,
+                    mh: mi * h,
+                    sref_edge: 0.0,
+                    edge_inv_den: 0.0,
+                };
+            }
+            lc.inv_total_mass_inline = if mt > 1e-18 { 1.0 / mt } else { 0.0 };
+            for i in 1..n {
+                let p = hot_nodes[i].parent;
+                if p != 255 {
+                    let pi = usize::from(p);
+                    let sref = 0.002 * (inv_m_arr[i] + inv_m_arr[pi]);
+                    lc.node_consts_inline[i].sref_edge = sref;
+                    lc.node_consts_inline[i].edge_inv_den = 1.0 / (inv_m_arr[i] + inv_m_arr[pi] + sref);
+                }
+            }
+            if !lc.active_gait {
+                lc.sref_anc = [0.0; 3];
+                lc.anc_inv_den = [0.0; 3];
+                lc.sref_node_inline = [[0.0; 3]; MAX_NON_ANC];
+            } else {
+                let a = usize::from(lc.a_anc);
+                let b = usize::from(lc.b_anc);
+                let c = usize::from(lc.c_anc);
+                let eps_c = if lc.c_anc_moved { 0.01 } else { 0.002 };
+                lc.sref_anc = [
+                    0.002 * (inv_m_arr[a] + inv_m_arr[b]),
+                    eps_c * (inv_m_arr[a] + inv_m_arr[c]),
+                    eps_c * (inv_m_arr[b] + inv_m_arr[c]),
+                ];
+                lc.anc_inv_den = [
+                    1.0 / (inv_m_arr[a] + inv_m_arr[b] + lc.sref_anc[0]),
+                    1.0 / (inv_m_arr[a] + inv_m_arr[c] + lc.sref_anc[1]),
+                    1.0 / (inv_m_arr[b] + inv_m_arr[c] + lc.sref_anc[2]),
+                ];
+                let inv_l = 1.0 / lc.l_anc;
+                let inv_l2 = inv_l * inv_l;
+                let ra = lc.rest_pos_inline[a];
+                let rb = lc.rest_pos_inline[b];
+                let rc = lc.rest_pos_inline[c];
+                let u0 = sub3(rb, ra);
+                let v0 = sub3(rc, ra);
+                let g1i = scale3(u0, inv_l);
+                let g2i = scale3(v0, inv_l);
+                let g3i = scale3(cross3(u0, v0), inv_l2);
+                for idx in 0..m_non_anc {
+                    let i = usize::from(lc.non_anc_inline[idx]);
+                    let d = sub3(lc.rest_pos_inline[i], ra);
+                    let g1b = scale3(d, inv_l);
+                    let g1a = scale3(add3(g1i, g1b), -1.0);
+                    let s1 = inv_m_arr[i] * dot3(g1i, g1i)
+                        + inv_m_arr[b] * dot3(g1b, g1b)
+                        + inv_m_arr[a] * dot3(g1a, g1a);
+                    let g2c = g1b;
+                    let g2a = scale3(add3(g2i, g2c), -1.0);
+                    let s2 = inv_m_arr[i] * dot3(g2i, g2i)
+                        + inv_m_arr[c] * dot3(g2c, g2c)
+                        + inv_m_arr[a] * dot3(g2a, g2a);
+                    let g3b = scale3(cross3(v0, d), inv_l2);
+                    let g3c = scale3(cross3(d, u0), inv_l2);
+                    let g3a = scale3(add3(add3(g3i, g3b), g3c), -1.0);
+                    let s3 = inv_m_arr[i] * dot3(g3i, g3i)
+                        + inv_m_arr[b] * dot3(g3b, g3b)
+                        + inv_m_arr[c] * dot3(g3c, g3c)
+                        + inv_m_arr[a] * dot3(g3a, g3a);
+                    let eps = if lc.non_anc_moved_inline[idx] || lc.c_anc_moved {
+                        0.01
+                    } else {
+                        0.002
+                    };
+                    lc.sref_node_inline[idx] = [eps * s1, eps * s2, eps * s3];
+                }
+            }
+            lc.inline_valid = true;
+            lc.rest_node_tgt = Vec::new();
+            lc.rest_pos = Vec::new();
+            lc.non_anc = Vec::new();
+            lc.non_anc_moved = Vec::new();
+            lc.cached_mass_bits = Vec::new();
+            lc.inv_m = Vec::new();
+            lc.m_eff = Vec::new();
+            lc.im_ih = Vec::new();
+            lc.mh = Vec::new();
+            lc.sref_edge = Vec::new();
+            lc.edge_inv_den = Vec::new();
+            lc.sref_node = Vec::new();
+            return;
+        }
+        lc.inline_valid = false;
         lc.cached_mass_bits.clear();
         lc.cached_mass_bits.reserve(n);
         lc.inv_m.clear();
@@ -13847,6 +16131,25 @@ impl Mechanics {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn refresh_legged_mass_cold(cache: &mut MechanicsCache, mass: &[f64], n: usize) {
+        let Some(arc) = cache.legged.take() else {
+            return;
+        };
+        let mut lc = std::sync::Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone());
+        {
+            let nd = &*cache.nodes;
+            let hot_nodes = if nd.n <= INLINE_NODES {
+                &nd.hot_nodes_inline[..nd.n]
+            } else {
+                &nd.hot_nodes_overflow
+            };
+            Self::refresh_legged_mass_cache(&mut lc, hot_nodes, mass, n);
+        }
+        cache.legged = Some(intern_legged_cache(lc));
+    }
+
     #[inline]
     fn ensure_legged_ready(&mut self, g: &Graph, n: usize) {
         let pitched = self.swim_pitched;
@@ -13854,26 +16157,28 @@ impl Mechanics {
         let mass = &self.mass[..n];
         let cache = self.cache.as_deref_mut().unwrap();
         Self::populate_legged_cache(cache, g, n, pitched);
-        let (hot_inline, hot_overflow, cache_n, legged) = (
-            &cache.hot_nodes_inline,
-            &cache.hot_nodes_overflow,
-            cache.n,
-            cache.legged.as_deref_mut().unwrap(),
-        );
-        let hot_nodes = if cache_n <= INLINE_NODES {
-            &hot_inline[..cache_n]
+        let legged = cache.legged.as_deref().unwrap();
+        let mass_stale = if legged.inline_valid && usize::from(legged.n_cached) == n {
+            let mut dirty = false;
+            for i in 0..n {
+                if legged.cached_mass_bits_inline[i] != mass[i].to_bits() {
+                    dirty = true;
+                    break;
+                }
+            }
+            dirty
         } else {
-            &hot_overflow[..]
+            legged.cached_mass_bits.len() != n
+                || legged
+                    .cached_mass_bits
+                    .iter()
+                    .zip(mass)
+                    .any(|(&b, &m)| b != m.to_bits())
         };
-        let mass_stale = legged.cached_mass_bits.len() != n
-            || legged
-                .cached_mass_bits
-                .iter()
-                .zip(mass)
-                .any(|(&b, &m)| b != m.to_bits());
         if mass_stale {
-            Self::refresh_legged_mass_cache(legged, hot_nodes, mass, n);
+            Self::refresh_legged_mass_cold(cache, mass, n);
         }
+        self.sync_dispatch_fast();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -13885,97 +16190,204 @@ impl Mechanics {
         q_anc_len: &mut [f64; 3],
         q_node_tgt: &mut [[f64; 3]; NON_CAP],
     ) -> usize {
+        Self::prepare_legged_ik_targets_raw_with_q::<NCAP, NON_CAP>(
+            lc,
+            n,
+            phase,
+            amplitude,
+            q_anc_len,
+            q_node_tgt,
+            None,
+        )
+    }
+
+    fn prepare_legged_ik_targets_raw_with_q<const NCAP: usize, const NON_CAP: usize>(
+        lc: &LeggedCache,
+        n: usize,
+        phase: f64,
+        amplitude: f64,
+        q_anc_len: &mut [f64; 3],
+        q_node_tgt: &mut [[f64; 3]; NON_CAP],
+        q_out: Option<&mut [[f64; 3]]>,
+    ) -> usize {
         let a_anc = usize::from(lc.a_anc);
         let b_anc = usize::from(lc.b_anc);
         let c_anc = usize::from(lc.c_anc);
         let inv_l = 1.0 / lc.l_anc;
         let inv_l2 = inv_l * inv_l;
 
+        let rest_pos_slice: &[[f64; 3]] = if lc.inline_valid || lc.rest_pos.is_empty() {
+            &lc.rest_pos_inline[..n]
+        } else {
+            &lc.rest_pos[..n]
+        };
         let mut q = [[0.0f64; 3]; NCAP];
         for i in 0..n {
-            q[i] = lc.rest_pos[i];
+            q[i] = rest_pos_slice[i];
         }
         let a_cl = amplitude.clamp(0.0, 1.0);
         let amp_u = 0.08 * a_cl * lc.body_len;
         let amp_w = 0.20 * a_cl * lc.d_leg;
-        for ch in &lc.chains {
-            let x = phase / std::f64::consts::TAU + ch.phi;
-            let s = if x > 0.0 && x < 1.0 {
-                x
-            } else if x >= 1.0 && x < 2.0 {
-                x - 1.0
-            } else {
-                x - libm::floor(x)
-            };
-            let (fs, t) = quintic_stride(s, lc.duty);
-            let u_t = ch.u0 + amp_u * (fs - ch.f_phi0);
-            let v_t = ch.v0;
-            let om_t = 1.0 - t;
-            let lift_shape = 64.0 * t * t * t * om_t * om_t * om_t;
-            let w_t = lc.h_sole + ch.foot_r + amp_w * lift_shape;
-            let mut qf = add3(
-                add3(scale3(lc.e_fwd, u_t), scale3(lc.e_lat, v_t)),
-                scale3(lc.e_up, w_t),
-            );
-            let h_idx = usize::from(ch.path[0]);
-            let f_idx = usize::from(*ch.path.last().unwrap());
-            let qh = q[h_idx];
-            let mut d = sub3(qf, qh);
-            let mut r = libm::sqrt(dot3(d, d));
-            if ch.path.len() >= 3 {
-                let (l1, l2) = (ch.l1, ch.l2);
-                let r_min = (l1 - l2).abs() + 0.02 * (l1 + l2);
-                let r_max = (l1 + l2) * 0.995;
-                if r <= 1e-12 {
-                    qf = add3(qh, scale3(ch.e0, r_min));
-                    d = sub3(qf, qh);
-                    r = r_min;
-                } else if r > r_max {
-                    qf = add3(qh, scale3(d, r_max / r));
-                    d = sub3(qf, qh);
-                    r = r_max;
-                } else if r < r_min {
-                    qf = add3(qh, scale3(d, r_min / r));
-                    d = sub3(qf, qh);
-                    r = r_min;
-                }
-                let e = scale3(d, 1.0 / r);
-                let xi = (l1 * l1 - l2 * l2 + r * r) / (2.0 * r);
-                let eta = libm::sqrt((l1 * l1 - xi * xi).max(0.0));
-                let b_rot_raw = rotate_vec_to_vec(ch.e0, e, ch.b0);
-                let b_rot = norm3_or(sub3(b_rot_raw, scale3(e, dot3(b_rot_raw, e))), lc.e_up);
-                let qk = add3(add3(qh, scale3(e, xi)), scale3(b_rot, eta));
-                let k_idx = usize::from(ch.path[ch.k_pos]);
-                q[k_idx] = qk;
-                q[f_idx] = qf;
-                let c1_new = norm3_or(sub3(qk, qh), ch.c1_dir0);
-                for (off_i, &nid) in ch.path.iter().take(ch.k_pos).skip(1).enumerate() {
-                    q[usize::from(nid)] =
-                        add3(qh, rotate_vec_to_vec(ch.c1_dir0, c1_new, ch.c1_offs[off_i]));
-                }
-                let c2_new = norm3_or(sub3(qf, qk), ch.c2_dir0);
-                for (off_i, &nid) in ch
-                    .path
-                    .iter()
-                    .take(ch.path.len() - 1)
-                    .skip(ch.k_pos + 1)
-                    .enumerate()
-                {
-                    q[usize::from(nid)] =
-                        add3(qk, rotate_vec_to_vec(ch.c2_dir0, c2_new, ch.c2_offs[off_i]));
-                }
-            } else {
-                if r > 1e-12 {
-                    qf = add3(qh, scale3(d, ch.l1 / r));
+        let tau_inv_base = phase / std::f64::consts::TAU;
+        let inv_denom = 1.0 / (1.0 - lc.duty).max(1e-6);
+        let inv_d = 1.0 / lc.duty.max(1e-6);
+        for chunk in lc.chains.chunks(INLINE_NODES) {
+            let k_c = chunk.len();
+            let mut qh_arr = [[0.0f64; 3]; INLINE_NODES];
+            let mut d_arr = [[0.0f64; 3]; INLINE_NODES];
+            let mut r_arr = [0.0f64; INLINE_NODES];
+            let mut r_in = [1.0f64; INLINE_NODES];
+            let mut r_inv = [0.0f64; INLINE_NODES];
+            let mut plen_arr = [0usize; INLINE_NODES];
+            for (ci, ch) in chunk.iter().enumerate() {
+                let x = tau_inv_base + ch.phi;
+                let s = if x > 0.0 && x < 1.0 {
+                    x
+                } else if x >= 1.0 && x < 2.0 {
+                    x - 1.0
                 } else {
-                    qf = add3(qh, scale3(ch.e0, ch.l1));
+                    x - libm::floor(x)
+                };
+                let t = ((s - lc.duty) * inv_denom).clamp(0.0, 1.0);
+                let t3 = t * t * t;
+                let p_str = t3 * (10.0 - 15.0 * t + 6.0 * t * t);
+                let fs = 1.0 - 2.0 * s * inv_d + 2.0 * p_str * inv_d;
+                let u_t = ch.u0 + amp_u * (fs - ch.f_phi0);
+                let v_t = ch.v0;
+                let om_t = 1.0 - t;
+                let lift_shape = 64.0 * t * t * t * om_t * om_t * om_t;
+                let w_t = lc.h_sole + ch.foot_r + amp_w * lift_shape;
+                let mut qf = add3(
+                    add3(scale3(lc.e_fwd, u_t), scale3(lc.e_lat, v_t)),
+                    scale3(lc.e_up, w_t),
+                );
+                let p = ch.path_slice();
+                let plen = p.len();
+                let h_idx = usize::from(p[0]);
+                let qh = q[h_idx];
+                let mut d = sub3(qf, qh);
+                let mut r = libm::sqrt(dot3(d, d));
+                if plen >= 3 {
+                    let (l1, l2) = (ch.l1, ch.l2);
+                    let r_min = (l1 - l2).abs() + 0.02 * (l1 + l2);
+                    let r_max = (l1 + l2) * 0.995;
+                    if r <= 1e-12 {
+                        qf = add3(qh, scale3(ch.e0, r_min));
+                        d = sub3(qf, qh);
+                        r = r_min;
+                    } else if r > r_max {
+                        qf = add3(qh, scale3(d, r_max / r));
+                        d = sub3(qf, qh);
+                        r = r_max;
+                    } else if r < r_min {
+                        qf = add3(qh, scale3(d, r_min / r));
+                        d = sub3(qf, qh);
+                        r = r_min;
+                    }
+                    r_in[ci] = r;
+                } else if r > 1e-12 {
+                    r_in[ci] = r;
                 }
-                q[f_idx] = qf;
+                qh_arr[ci] = qh;
+                d_arr[ci] = d;
+                r_arr[ci] = r;
+                plen_arr[ci] = plen;
+            }
+            montgomery_batch_inv_slice(&r_in[..k_c], &mut r_inv[..k_c]);
+
+            let mut e_arr = [[0.0f64; 3]; INLINE_NODES];
+            let mut xi_arr = [0.0f64; INLINE_NODES];
+            let mut eta_arr = [0.0f64; INLINE_NODES];
+            let mut bp_raw_arr = [[0.0f64; 3]; INLINE_NODES];
+            let mut bp_ok_arr = [false; INLINE_NODES];
+            let mut bp_in = [1.0f64; INLINE_NODES];
+            let mut bp_inv = [0.0f64; INLINE_NODES];
+            for (ci, ch) in chunk.iter().enumerate() {
+                if plen_arr[ci] < 3 {
+                    continue;
+                }
+                let r = r_arr[ci];
+                let inv_r = r_inv[ci];
+                let (l1, l2) = (ch.l1, ch.l2);
+                let e = scale3(d_arr[ci], inv_r);
+                let xi = (l1 * l1 - l2 * l2 + r * r) * (0.5 * inv_r);
+                let eta = libm::sqrt((l1 * l1 - xi * xi).max(0.0));
+                let c_rot = dot3(ch.e0, e).clamp(-1.0, 1.0);
+                let k_rot = cross3(ch.e0, e);
+                let s2 = dot3(k_rot, k_rot);
+                let op_c = 1.0 + c_rot;
+                let b_rot_raw = if s2 < 1e-18 || op_c <= 0.1 {
+                    rotate_vec_to_vec(ch.e0, e, ch.b0)
+                } else {
+                    let kxv = cross3(k_rot, ch.b0);
+                    add3(
+                        scale3(add3(scale3(ch.b0, c_rot), kxv), op_c),
+                        scale3(k_rot, dot3(k_rot, ch.b0)),
+                    )
+                };
+                let b_perp = sub3(b_rot_raw, scale3(e, dot3(b_rot_raw, e)));
+                let n2 = dot3(b_perp, b_perp);
+                let bp_ok = n2 > 1e-24 && n2.is_finite();
+                if bp_ok {
+                    bp_in[ci] = libm::sqrt(n2);
+                }
+                e_arr[ci] = e;
+                xi_arr[ci] = xi;
+                eta_arr[ci] = eta;
+                bp_raw_arr[ci] = b_perp;
+                bp_ok_arr[ci] = bp_ok;
+            }
+            montgomery_batch_inv_slice(&bp_in[..k_c], &mut bp_inv[..k_c]);
+
+            for (ci, ch) in chunk.iter().enumerate() {
+                let p = ch.path_slice();
+                let plen = plen_arr[ci];
+                let f_idx = usize::from(*p.last().unwrap());
+                let qh = qh_arr[ci];
+                if plen >= 3 {
+                    let b_rot = if bp_ok_arr[ci] {
+                        scale3(bp_raw_arr[ci], bp_inv[ci])
+                    } else {
+                        lc.e_up
+                    };
+                    let e = e_arr[ci];
+                    let qk = add3(add3(qh, scale3(e, xi_arr[ci])), scale3(b_rot, eta_arr[ci]));
+                    let qf = add3(qh, d_arr[ci]);
+                    let k_idx = usize::from(p[ch.k_pos]);
+                    q[k_idx] = qk;
+                    q[f_idx] = qf;
+                    if ch.k_pos > 1 {
+                        let c1_new = norm3_or(sub3(qk, qh), ch.c1_dir0);
+                        for (off_i, &nid) in p.iter().take(ch.k_pos).skip(1).enumerate() {
+                            q[usize::from(nid)] =
+                                add3(qh, rotate_vec_to_vec(ch.c1_dir0, c1_new, ch.c1_offs[off_i]));
+                        }
+                    }
+                    if ch.k_pos + 2 < plen {
+                        let c2_new = norm3_or(sub3(qf, qk), ch.c2_dir0);
+                        for (off_i, &nid) in p
+                            .iter()
+                            .take(plen - 1)
+                            .skip(ch.k_pos + 1)
+                            .enumerate()
+                        {
+                            q[usize::from(nid)] =
+                                add3(qk, rotate_vec_to_vec(ch.c2_dir0, c2_new, ch.c2_offs[off_i]));
+                        }
+                    }
+                } else {
+                    let qf = if r_arr[ci] > 1e-12 {
+                        add3(qh, scale3(d_arr[ci], ch.l1 * r_inv[ci]))
+                    } else {
+                        add3(qh, scale3(ch.e0, ch.l1))
+                    };
+                    q[f_idx] = qf;
+                }
             }
         }
         let (qa, qu, qv, quxv) = if !lc.any_anc_moved {
             *q_anc_len = lc.rest_anc_len;
-            (lc.rest_pos[a_anc], lc.rest_qu, lc.rest_qv, lc.rest_quxv)
+            (rest_pos_slice[a_anc], lc.rest_qu, lc.rest_qv, lc.rest_quxv)
         } else {
             let (qa, qb, qc) = (q[a_anc], q[b_anc], q[c_anc]);
             let qu = sub3(qb, qa);
@@ -13988,19 +16400,39 @@ impl Mechanics {
             ];
             (qa, qu, qv, quxv)
         };
-        let m_non_anc = lc.non_anc.len();
-        for idx in 0..m_non_anc {
-            if !lc.any_anc_moved && !lc.non_anc_moved[idx] {
-                q_node_tgt[idx] = lc.rest_node_tgt[idx];
-            } else {
-                let nid = usize::from(lc.non_anc[idx]);
-                let qd = sub3(q[nid], qa);
-                q_node_tgt[idx] = [
-                    dot3(qd, qu) * inv_l,
-                    dot3(qd, qv) * inv_l,
-                    dot3(qd, quxv) * inv_l2,
-                ];
+        let m_non_anc = usize::from(lc.m_non_anc);
+        if lc.inline_valid || lc.non_anc.is_empty() {
+            for idx in 0..m_non_anc {
+                if !lc.any_anc_moved && !lc.non_anc_moved_inline[idx] {
+                    q_node_tgt[idx] = lc.rest_node_tgt_inline[idx];
+                } else {
+                    let nid = usize::from(lc.non_anc_inline[idx]);
+                    let qd = sub3(q[nid], qa);
+                    q_node_tgt[idx] = [
+                        dot3(qd, qu) * inv_l,
+                        dot3(qd, qv) * inv_l,
+                        dot3(qd, quxv) * inv_l2,
+                    ];
+                }
             }
+        } else {
+            for idx in 0..m_non_anc {
+                if !lc.any_anc_moved && !lc.non_anc_moved[idx] {
+                    q_node_tgt[idx] = lc.rest_node_tgt[idx];
+                } else {
+                    let nid = usize::from(lc.non_anc[idx]);
+                    let qd = sub3(q[nid], qa);
+                    q_node_tgt[idx] = [
+                        dot3(qd, qu) * inv_l,
+                        dot3(qd, qv) * inv_l,
+                        dot3(qd, quxv) * inv_l2,
+                    ];
+                }
+            }
+        }
+        if let Some(dst) = q_out {
+            let k = n.min(dst.len());
+            dst[..k].copy_from_slice(&q[..k]);
         }
         m_non_anc
     }
@@ -14018,21 +16450,58 @@ impl Mechanics {
         a_inv_den: &mut [f64; 3],
         sref_n: &mut [[f64; 3]; CAP],
     ) -> usize {
-        let m_non_anc = Self::prepare_legged_ik_targets_raw::<CAP, CAP>(
+        Self::prepare_legged_ik_targets_with_q::<CAP>(
             lc,
             n,
             phase,
             amplitude,
             q_anc_len,
             q_node_tgt,
+            non_anc_idx,
+            sref_a,
+            a_inv_den,
+            sref_n,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_legged_ik_targets_with_q<const CAP: usize>(
+        lc: &LeggedCache,
+        n: usize,
+        phase: f64,
+        amplitude: f64,
+        q_anc_len: &mut [f64; 3],
+        q_node_tgt: &mut [[f64; 3]; CAP],
+        non_anc_idx: &mut [usize; CAP],
+        sref_a: &mut [f64; 3],
+        a_inv_den: &mut [f64; 3],
+        sref_n: &mut [[f64; 3]; CAP],
+        q_out: Option<&mut [[f64; 3]]>,
+    ) -> usize {
+        let m_non_anc = Self::prepare_legged_ik_targets_raw_with_q::<CAP, CAP>(
+            lc,
+            n,
+            phase,
+            amplitude,
+            q_anc_len,
+            q_node_tgt,
+            q_out,
         );
         for k in 0..3 {
             sref_a[k] = lc.sref_anc[k];
             a_inv_den[k] = lc.anc_inv_den[k];
         }
-        for idx in 0..m_non_anc {
-            non_anc_idx[idx] = usize::from(lc.non_anc[idx]);
-            sref_n[idx] = lc.sref_node[idx];
+        if lc.inline_valid {
+            for idx in 0..m_non_anc {
+                non_anc_idx[idx] = usize::from(lc.non_anc_inline[idx]);
+                sref_n[idx] = lc.sref_node_inline[idx];
+            }
+        } else {
+            for idx in 0..m_non_anc {
+                non_anc_idx[idx] = usize::from(lc.non_anc[idx]);
+                sref_n[idx] = lc.sref_node[idx];
+            }
         }
         m_non_anc
     }
@@ -14059,14 +16528,351 @@ impl Mechanics {
 
     /// Batched 4-wide no-FMA AVX2 articulated legged XPBD solver for `2..=4` compatible
     /// organisms (`5 <= n <= INLINE_NODES`, `active_gait == true`), with bit-exact scalar fallback.
+    #[cfg(test)]
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) fn step_legged_3d_batch_bounds_prevalidated(
         lanes: &mut [(&mut Self, &Graph, f64, f64, f64, f64, f64)],
         out: &mut [([f64; 3], Option<f64>, f64, f64, f64)],
     ) {
+        let mut scratch = QuadAvx2Scratch::new_boxed();
+        Self::step_legged_3d_batch_bounds_prevalidated_with_scratch(lanes, out, &mut scratch);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn step_legged_3d_batch_bounds_prevalidated_with_scratch(
+        lanes: &mut [(&mut Self, &Graph, f64, f64, f64, f64, f64)],
+        out: &mut [([f64; 3], Option<f64>, f64, f64, f64)],
+        scratch: &mut QuadAvx2Scratch,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = crate::simd4::avx2_available();
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 = false;
+        Self::step_legged_3d_batch_bounds_prevalidated_with_scratch_mode(
+            lanes, out, scratch, use_avx2,
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg(target_arch = "x86_64")]
+    fn prepare_legged_ik_scalar_fallback_cold(
+        ms: &[(&Self, f64, f64, f64, f64, f64)],
+        lcs: [&LeggedCache; 4],
+        n0: usize,
+        m_non_anc: usize,
+        leg_s: &mut quad_avx2::LeggedQuadScratch,
+    ) {
+        let k_len = ms.len();
+        for k in 0..k_len {
+            let phase = ms[k].1;
+            let amplitude = ms[k].2;
+            Self::prepare_legged_ik_targets_raw::<INLINE_NODES, MAX_NON_ANC>(
+                lcs[k],
+                n0,
+                phase,
+                amplitude,
+                &mut leg_s.ik.q_anc_len[k],
+                &mut leg_s.ik.q_node_tgt[k],
+            );
+        }
+        for k in k_len..4 {
+            leg_s.ik.q_anc_len[k] = leg_s.ik.q_anc_len[0];
+            leg_s.ik.q_node_tgt[k] = leg_s.ik.q_node_tgt[0];
+        }
+        // SAFETY: AVX2 was already checked by caller.
+        unsafe {
+            Self::transpose_legged_ik_from_scalar_x4(m_non_anc, leg_s);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_legged_quad_half_avx2_with_lcs(
+        n0: usize,
+        h: f64,
+        a_anc: usize,
+        b_anc: usize,
+        c_anc: usize,
+        m_non_anc: usize,
+        ms: &[(&Self, f64, f64, f64, f64, f64)],
+        c0: &MechanicsCache,
+        lcs_arcs: [&std::sync::Arc<LeggedCache>; 4],
+        leg_s: &mut quad_avx2::LeggedQuadScratch,
+    ) -> (bool, usize, [(f64, f64, f64, f64); 4]) {
+        let k_len = ms.len();
+        let lc0_arc = lcs_arcs[0];
+        let lcs = [
+            lc0_arc.as_ref(),
+            lcs_arcs[1].as_ref(),
+            lcs_arcs[2].as_ref(),
+            lcs_arcs[3].as_ref(),
+        ];
+        let lc0 = lcs[0];
+        let lc1 = lcs[1];
+        let lc2 = lcs[2];
+        let lc3 = lcs[3];
+        let same_lc = std::sync::Arc::ptr_eq(lc0_arc, lcs_arcs[1])
+            && std::sync::Arc::ptr_eq(lc0_arc, lcs_arcs[2])
+            && std::sync::Arc::ptr_eq(lc0_arc, lcs_arcs[3]);
+        let ik_simd_ok = if lc0.ik_sig[0] != u64::MAX && (1..=INLINE_NODES).contains(&lc0.chains.len()) {
+            let sig0 = lc0.ik_sig;
+            lc1.ik_sig == sig0
+                && (k_len <= 2 || lc2.ik_sig == sig0)
+                && (k_len <= 3 || lc3.ik_sig == sig0)
+        } else {
+            false
+        };
+        let prev_hit = same_lc
+            && ik_simd_ok
+            && leg_s.last_same_lc_n == n0
+            && leg_s.last_same_lc_klen == k_len as u8
+            && leg_s
+                .last_same_lc
+                .as_ref()
+                .is_some_and(|p| std::sync::Arc::ptr_eq(p, lc0_arc));
+
+        if !prev_hit {
+            let hn0 = c0.hot_nodes_slice();
+            for i in 0..n0 {
+                leg_s.jac.parents[i] = hn0[i].parent;
+            }
+            for i in n0..INLINE_NODES {
+                leg_s.jac.parents[i] = 255;
+            }
+            for idx in 0..m_non_anc {
+                leg_s.st.non_anc_idx[idx] = usize::from(lc0.non_anc_inline[idx]);
+            }
+        }
+
+        let mut exact_bounds = true;
+        for k in 0..k_len {
+            let (m, _, _, mu, gravity, ground_z_m) = ms[k];
+            exact_bounds &= m.pos.len() == n0 && m.mass.len() == n0 && m.radii.len() >= n0;
+            leg_s.ik.ground_z_m[k] = ground_z_m;
+            leg_s.ik.mu[k] = mu;
+            leg_s.ik.grav_h[k] = gravity * h;
+            if !prev_hit {
+                let inv_l = lcs[k].inv_l_anc;
+                leg_s.ik.inv_l[k] = inv_l;
+                leg_s.ik.inv_l2[k] = inv_l * inv_l;
+            }
+        }
+        for k in k_len..4 {
+            leg_s.ik.ground_z_m[k] = leg_s.ik.ground_z_m[0];
+            leg_s.ik.mu[k] = leg_s.ik.mu[0];
+            leg_s.ik.grav_h[k] = leg_s.ik.grav_h[0];
+            if !prev_hit {
+                leg_s.ik.inv_l[k] = leg_s.ik.inv_l[0];
+                leg_s.ik.inv_l2[k] = leg_s.ik.inv_l2[0];
+            }
+        }
+        if ik_simd_ok {
+            let phases = [
+                ms[0].1,
+                ms[1].1,
+                if k_len > 2 { ms[2].1 } else { ms[0].1 },
+                if k_len > 3 { ms[3].1 } else { ms[0].1 },
+            ];
+            let amplitudes = [
+                ms[0].2,
+                ms[1].2,
+                if k_len > 2 { ms[2].2 } else { ms[0].2 },
+                if k_len > 3 { ms[3].2 } else { ms[0].2 },
+            ];
+            unsafe {
+                if same_lc {
+                    Self::prepare_legged_ik_targets_x4::<true>(
+                        n0,
+                        a_anc,
+                        b_anc,
+                        c_anc,
+                        m_non_anc,
+                        prev_hit,
+                        lcs,
+                        phases,
+                        amplitudes,
+                        leg_s,
+                    );
+                } else {
+                    Self::prepare_legged_ik_targets_x4::<false>(
+                        n0,
+                        a_anc,
+                        b_anc,
+                        c_anc,
+                        m_non_anc,
+                        false,
+                        lcs,
+                        phases,
+                        amplitudes,
+                        leg_s,
+                    );
+                }
+            }
+        } else {
+            Self::prepare_legged_ik_scalar_fallback_cold(ms, lcs, n0, m_non_anc, leg_s);
+        }
+
+        let (n_edges, mut pre_coms) = unsafe {
+            if same_lc {
+                Self::load_legged_quad_inputs_x4::<true>(
+                    n0,
+                    m_non_anc,
+                    exact_bounds,
+                    prev_hit,
+                    ms,
+                    lcs,
+                    leg_s,
+                )
+            } else {
+                Self::load_legged_quad_inputs_x4::<false>(
+                    n0,
+                    m_non_anc,
+                    exact_bounds,
+                    false,
+                    ms,
+                    lcs,
+                    leg_s,
+                )
+            }
+        };
+        if same_lc && ik_simd_ok {
+            if !prev_hit {
+                leg_s.last_same_lc = Some(std::sync::Arc::clone(lc0_arc));
+                leg_s.last_same_lc_n = n0;
+                leg_s.last_same_lc_nedges = n_edges;
+                leg_s.last_same_lc_klen = k_len as u8;
+            }
+        } else {
+            leg_s.last_same_lc = None;
+            leg_s.last_same_lc_n = 0;
+            leg_s.last_same_lc_nedges = 0;
+            leg_s.last_same_lc_klen = 0;
+        }
+        if !exact_bounds {
+            for k in 0..k_len {
+                pre_coms[k] = ms[k].0.legged_pre_com();
+            }
+        }
+        (exact_bounds, n_edges, pre_coms)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_legged_quad_half_avx2(
+        n0: usize,
+        h: f64,
+        a_anc: usize,
+        b_anc: usize,
+        c_anc: usize,
+        m_non_anc: usize,
+        lanes: &[(&mut Self, &Graph, f64, f64, f64, f64, f64)],
+        leg_s: &mut quad_avx2::LeggedQuadScratch,
+    ) -> (bool, usize, [(f64, f64, f64, f64); 4]) {
+        let k_len = lanes.len();
+        let c0 = lanes[0].0.cache.as_deref().unwrap();
+        let lc0_arc = c0.legged.as_ref().unwrap();
+        let lc1_arc = lanes[1].0.cache.as_deref().unwrap().legged.as_ref().unwrap();
+        let lc2_arc = if k_len > 2 {
+            lanes[2].0.cache.as_deref().unwrap().legged.as_ref().unwrap()
+        } else {
+            lc0_arc
+        };
+        let lc3_arc = if k_len > 3 {
+            lanes[3].0.cache.as_deref().unwrap().legged.as_ref().unwrap()
+        } else {
+            lc0_arc
+        };
+        let mut ms_buf = [(&*lanes[0].0, lanes[0].2, lanes[0].3, lanes[0].4, lanes[0].5, lanes[0].6); 4];
+        for k in 1..k_len {
+            ms_buf[k] = (&*lanes[k].0, lanes[k].2, lanes[k].3, lanes[k].4, lanes[k].5, lanes[k].6);
+        }
+        Self::prepare_legged_quad_half_avx2_with_lcs(
+            n0,
+            h,
+            a_anc,
+            b_anc,
+            c_anc,
+            m_non_anc,
+            &ms_buf[..k_len],
+            c0,
+            [lc0_arc, lc1_arc, lc2_arc, lc3_arc],
+            leg_s,
+        )
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn commit_legged_quad_outputs(
+        n0: usize,
+        exact_bounds: bool,
+        pre_coms: &[(f64, f64, f64, f64); 4],
+        res: (i32, i32, [[f64; 3]; 4], [f64; 4], [f64; 4], (i32, [f64; 4], [f64; 4])),
+        lanes: &mut [(&mut Self, &Graph, f64, f64, f64, f64, f64)],
+        out: &mut [([f64; 3], Option<f64>, f64, f64, f64)],
+    ) {
+        let (finite_mask, bounds_ok_mask, deltas, z_los, z_his, (ok_h, wf0_a, wf1_a)) = res;
+        for (k, (m, g, _, _, _, _, ground_z_m)) in lanes.iter_mut().enumerate() {
+            let is_fin = (finite_mask & (1 << k)) != 0;
+            if !is_fin {
+                Self::recover_legged_nonfinite_cold(
+                    &mut m.substep_guard_entries,
+                    &mut m.substep_clamp_count,
+                    &mut m.substep_nonfinite_recoveries,
+                    &mut m.pos[..n0],
+                    &mut m.velocity[..n0],
+                    &m.radii[..n0],
+                    &mut m.last_contact_normal_n,
+                    *ground_z_m,
+                );
+            }
+            m.clear_cached_yaw_rot();
+            if exact_bounds && is_fin && (bounds_ok_mask & (1 << k)) != 0 {
+                let heading_opt = if (ok_h & (1 << k)) != 0 {
+                    let raw_h = libm::atan2(wf1_a[k], wf0_a[k]);
+                    let hv = if raw_h < 0.0 {
+                        raw_h + std::f64::consts::TAU
+                    } else {
+                        raw_h
+                    };
+                    hv.is_finite().then_some(hv)
+                } else {
+                    None
+                };
+                out[k] = if let Some(hv) = heading_opt {
+                    (deltas[k], Some(hv), 0.0, z_los[k], z_his[k])
+                } else {
+                    let f = m.cached_rest_forward_angle(g);
+                    (
+                        deltas[k],
+                        m.planar_yaw(g).filter(|y| y.is_finite()),
+                        if f.is_finite() { f } else { 0.0 },
+                        z_los[k],
+                        z_his[k],
+                    )
+                };
+            } else {
+                let (inv_mt, bx, by, bz) = pre_coms[k];
+                out[k] = m.finish_legged_bounds(g, n0, inv_mt, bx, by, bz);
+            }
+        }
+    }
+
+    pub(crate) fn step_legged_3d_batch_bounds_prevalidated_with_scratch_mode(
+        lanes: &mut [(&mut Self, &Graph, f64, f64, f64, f64, f64)],
+        out: &mut [([f64; 3], Option<f64>, f64, f64, f64)],
+        scratch: &mut QuadAvx2Scratch,
+        use_avx2: bool,
+    ) {
         assert_eq!(lanes.len(), out.len());
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (scratch, use_avx2);
 
         #[cfg(target_arch = "x86_64")]
-        if crate::simd4::avx2_available() && (2..=4).contains(&lanes.len()) {
+        if use_avx2 && (2..=4).contains(&lanes.len()) {
             let k_len = lanes.len();
             let n0 = lanes[0].0.pos.len().min(lanes[0].1.nodes.len()).min(MAX_NODES);
             let lens_ok = (5..=INLINE_NODES).contains(&n0)
@@ -14085,28 +16891,85 @@ impl Mechanics {
             }
 
             for (m, g, _, _, _, _, _) in lanes.iter_mut() {
-                m.ensure_legged_ready(g, n0);
+                let key_ok = if let Some(c) = m.cache.as_deref() {
+                    c.key == CacheKey {
+                        n: n0 as u8,
+                        swim_pitched: m.swim_pitched,
+                        revision: g.revision,
+                        nodes_len: g.nodes.len().min(u16::MAX as usize) as u16,
+                        edges_len: g.edges.len().min(u16::MAX as usize) as u16,
+                        webs_len: g.webs.len().min(u16::MAX as usize) as u16,
+                    } && c.legged_state == 3
+                } else {
+                    false
+                };
+                let fast_ok = key_ok
+                    && m.cache
+                        .as_deref()
+                        .and_then(|c| c.legged.as_deref())
+                        .is_some_and(|lc| {
+                            if lc.inline_valid && usize::from(lc.n_cached) == n0 {
+                                let mut same = true;
+                                for i in 0..n0 {
+                                    if lc.cached_mass_bits_inline[i] != m.mass[i].to_bits() {
+                                        same = false;
+                                        break;
+                                    }
+                                }
+                                same
+                            } else {
+                                lc.cached_mass_bits.len() == n0
+                                    && (0..n0).all(|i| lc.cached_mass_bits[i] == m.mass[i].to_bits())
+                            }
+                        });
+                if !fast_ok {
+                    m.ensure_legged_ready(g, n0);
+                }
             }
 
-            let topo_ok = {
-                let c0 = lanes[0].0.cache.as_deref().unwrap();
-                let lc0 = c0.legged.as_deref().unwrap();
-                let hn0 = c0.hot_nodes_slice();
-                lc0.active_gait
-                    && lc0.non_anc.len() <= MAX_NON_ANC
-                    && lanes[1..].iter().all(|(m, _, _, _, _, _, _)| {
-                        let ck = m.cache.as_deref().unwrap();
-                        let lck = ck.legged.as_deref().unwrap();
-                        let hnk = ck.hot_nodes_slice();
-                        lck.active_gait
-                            && lck.non_anc.len() <= MAX_NON_ANC
-                            && lck.a_anc == lc0.a_anc
-                            && lck.b_anc == lc0.b_anc
-                            && lck.c_anc == lc0.c_anc
-                            && lck.non_anc == lc0.non_anc
-                            && (1..n0).all(|i| hnk[i].parent == hn0[i].parent)
-                    })
+            let Some(lc0) = lanes[0].0.cache.as_deref().and_then(|c| c.legged.as_deref()) else {
+                Self::step_legged_batch_scalar_cold(lanes, out);
+                return;
             };
+            let Some(lc1) = lanes[1].0.cache.as_deref().and_then(|c| c.legged.as_deref()) else {
+                Self::step_legged_batch_scalar_cold(lanes, out);
+                return;
+            };
+            let lc2 = if k_len > 2 {
+                let Some(lc) = lanes[2].0.cache.as_deref().and_then(|c| c.legged.as_deref()) else {
+                    Self::step_legged_batch_scalar_cold(lanes, out);
+                    return;
+                };
+                lc
+            } else {
+                lc0
+            };
+            let lc3 = if k_len > 3 {
+                let Some(lc) = lanes[3].0.cache.as_deref().and_then(|c| c.legged.as_deref()) else {
+                    Self::step_legged_batch_scalar_cold(lanes, out);
+                    return;
+                };
+                lc
+            } else {
+                lc0
+            };
+
+            let qk0 = lc0.quad_key;
+            let qs0 = lc0.quad_sig;
+            let m_na_c = usize::from(lc0.m_non_anc);
+            let a_anc = usize::from(lc0.a_anc) & 7;
+            let b_anc = usize::from(lc0.b_anc) & 7;
+            let c_anc = usize::from(lc0.c_anc) & 7;
+            let topo_ok = lc0.active_gait
+                && lc0.inline_valid
+                && m_na_c <= MAX_NON_ANC
+                && qk0 != u32::MAX
+                && lc1.active_gait
+                && lc1.inline_valid
+                && lc1.quad_key == qk0
+                && lc1.quad_sig == qs0
+                && (k_len <= 2 || (lc2.active_gait && lc2.inline_valid && lc2.quad_key == qk0 && lc2.quad_sig == qs0))
+                && (k_len <= 3 || (lc3.active_gait && lc3.inline_valid && lc3.quad_key == qk0 && lc3.quad_sig == qs0));
             if !topo_ok {
                 Self::step_legged_batch_scalar_cold(lanes, out);
                 return;
@@ -14114,129 +16977,353 @@ impl Mechanics {
 
             const SUB_N: usize = 4;
             let h = DT / (SUB_N as f64);
-            let mut parents = [255u8; INLINE_NODES];
-            let mut non_anc_idx = [0usize; MAX_NON_ANC];
-            let (a_anc, b_anc, c_anc, m_non_anc);
-            {
-                let c0 = lanes[0].0.cache.as_deref().unwrap();
-                let hn0 = c0.hot_nodes_slice();
-                let lc0 = c0.legged.as_deref().unwrap();
-                for i in 0..n0 {
-                    parents[i] = hn0[i].parent;
-                }
-                a_anc = usize::from(lc0.a_anc);
-                b_anc = usize::from(lc0.b_anc);
-                c_anc = usize::from(lc0.c_anc);
-                m_non_anc = lc0.non_anc.len();
-                for idx in 0..m_non_anc {
-                    non_anc_idx[idx] = usize::from(lc0.non_anc[idx]);
-                }
-            }
-
-            let mut exact_bounds = true;
-            let mut ik = LeggedIkQuad {
-                q_anc_len: [[0.0; 3]; 4],
-                q_node_tgt: [[[0.0; 3]; MAX_NON_ANC]; 4],
-                ground_z_m: [0.0; 4],
-                inv_l: [0.0; 4],
-                inv_l2: [0.0; 4],
-                mu: [0.0; 4],
-                grav_h: [0.0; 4],
-            };
-            for k in 0..k_len {
-                let (ref m, _, phase, amplitude, mu, gravity, ground_z_m) = lanes[k];
-                exact_bounds &= m.pos.len() == n0 && m.mass.len() == n0 && m.radii.len() >= n0;
-                let lc = m.cache.as_deref().unwrap().legged.as_deref().unwrap();
-                let inv_l = 1.0 / lc.l_anc;
-                ik.ground_z_m[k] = ground_z_m;
-                ik.inv_l[k] = inv_l;
-                ik.inv_l2[k] = inv_l * inv_l;
-                ik.mu[k] = mu;
-                ik.grav_h[k] = gravity * h;
-                Self::prepare_legged_ik_targets_raw::<INLINE_NODES, MAX_NON_ANC>(
-                    lc,
-                    n0,
-                    phase,
-                    amplitude,
-                    &mut ik.q_anc_len[k],
-                    &mut ik.q_node_tgt[k],
-                );
-            }
-            for k in k_len..4 {
-                ik.q_anc_len[k] = ik.q_anc_len[0];
-                ik.q_node_tgt[k] = ik.q_node_tgt[0];
-                ik.ground_z_m[k] = ik.ground_z_m[0];
-                ik.inv_l[k] = ik.inv_l[0];
-                ik.inv_l2[k] = ik.inv_l2[0];
-                ik.mu[k] = ik.mu[0];
-                ik.grav_h[k] = ik.grav_h[0];
-            }
-
-            let mut pre_com = [(0.0f64, 0.0f64, 0.0f64, 0.0f64); 4];
-            if !exact_bounds {
-                for k in 0..k_len {
-                    pre_com[k] = lanes[k].0.legged_pre_com();
-                }
-            }
+            let leg_s = &mut scratch.legged_pair[0];
+            let m_non_anc = m_na_c.min(MAX_NON_ANC);
+            let (exact_bounds, n_edges, pre_coms) = Self::prepare_legged_quad_half_avx2(
+                n0, h, a_anc, b_anc, c_anc, m_non_anc, lanes, leg_s,
+            );
 
             let sweeps = if n0 <= 6 { 4usize } else { 8usize };
-            let (finite_mask, bounds_ok_mask, deltas, z_los, z_his, pre_coms, headings) = unsafe {
+            let res = unsafe {
                 Self::step_legged_3d_quad_impl_avx2(
                     sweeps,
                     n0,
-                    &parents,
+                    n_edges,
                     a_anc,
                     b_anc,
                     c_anc,
                     m_non_anc,
-                    &non_anc_idx,
-                    &ik,
                     exact_bounds,
                     lanes,
+                    leg_s,
                 )
             };
 
-            for (k, (m, g, _, _, _, _, ground_z_m)) in lanes.iter_mut().enumerate() {
-                let is_fin = (finite_mask & (1 << k)) != 0;
-                if !is_fin {
-                    Self::recover_legged_nonfinite_cold(
-                        &mut m.substep_guard_entries,
-                        &mut m.substep_clamp_count,
-                        &mut m.substep_nonfinite_recoveries,
-                        &mut m.pos[..n0],
-                        &mut m.velocity[..n0],
-                        &m.radii[..n0],
-                        &mut m.last_contact_normal_n,
-                        *ground_z_m,
-                    );
-                }
-                m.clear_cached_yaw_rot();
-                if exact_bounds && is_fin && (bounds_ok_mask & (1 << k)) != 0 {
-                    out[k] = if let Some(hv) = headings[k] {
-                        (deltas[k], Some(hv), 0.0, z_los[k], z_his[k])
-                    } else {
-                        let f = m.cached_rest_forward_angle(g);
-                        (
-                            deltas[k],
-                            m.planar_yaw(g).filter(|y| y.is_finite()),
-                            if f.is_finite() { f } else { 0.0 },
-                            z_los[k],
-                            z_his[k],
-                        )
-                    };
-                } else {
-                    let (inv_mt, bx, by, bz) = if exact_bounds {
-                        pre_coms[k]
-                    } else {
-                        pre_com[k]
-                    };
-                    out[k] = m.finish_legged_bounds(g, n0, inv_mt, bx, by, bz);
-                }
-            }
+            Self::commit_legged_quad_outputs(n0, exact_bounds, &pre_coms, res, lanes, out);
             return;
         }
 
         Self::step_legged_batch_scalar_cold(lanes, out);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn try_prepare_legged_oct_fast(
+        lanes: &[(&mut Self, &Graph, f64, f64, f64, f64, f64); 8],
+        scratch: &mut QuadAvx2Scratch,
+    ) -> Result<
+        (
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            bool,
+            usize,
+            [(f64, f64, f64, f64); 4],
+            bool,
+            usize,
+            [(f64, f64, f64, f64); 4],
+        ),
+        bool,
+    > {
+        let n0 = lanes[0].0.pos.len().min(lanes[0].1.nodes.len()).min(MAX_NODES);
+        if !(5..=INLINE_NODES).contains(&n0) {
+            return Err(false);
+        }
+        let mut qk0 = 0u32;
+        let mut qs0 = 0u64;
+        let mut a_anc = 0usize;
+        let mut b_anc = 0usize;
+        let mut c_anc = 0usize;
+        let mut m_non_anc = 0usize;
+        let mut cs_opt: [Option<&MechanicsCache>; 8] = [None; 8];
+        let mut lcs_opt: [Option<&std::sync::Arc<LeggedCache>>; 8] = [None; 8];
+        for (k, (m, g, _, _, _, _, _)) in lanes.iter().enumerate() {
+            let nk = m.pos.len().min(g.nodes.len()).min(MAX_NODES);
+            if nk != n0
+                || m.pos.len() < n0
+                || m.velocity.len() < n0
+                || m.lengths.len() < n0
+                || m.radii.len() < n0
+                || m.mass.len() < n0
+            {
+                return Err(false);
+            }
+            let Some(c) = m.cache.as_deref() else {
+                return Err(true);
+            };
+            if c.key
+                != (CacheKey {
+                    n: n0 as u8,
+                    swim_pitched: m.swim_pitched,
+                    revision: g.revision,
+                    nodes_len: g.nodes.len().min(u16::MAX as usize) as u16,
+                    edges_len: g.edges.len().min(u16::MAX as usize) as u16,
+                    webs_len: g.webs.len().min(u16::MAX as usize) as u16,
+                })
+                || c.legged_state != 3
+            {
+                return Err(true);
+            }
+            let Some(lc_arc) = c.legged.as_ref() else {
+                return Err(true);
+            };
+            let lc = lc_arc.as_ref();
+            let mass_ok = if lc.inline_valid && usize::from(lc.n_cached) == n0 {
+                let mut same = true;
+                for i in 0..n0 {
+                    if lc.cached_mass_bits_inline[i] != m.mass[i].to_bits() {
+                        same = false;
+                        break;
+                    }
+                }
+                same
+            } else {
+                lc.cached_mass_bits.len() == n0
+                    && (0..n0).all(|i| lc.cached_mass_bits[i] == m.mass[i].to_bits())
+            };
+            if !mass_ok {
+                return Err(true);
+            }
+            if !lc.active_gait || !lc.inline_valid || lc.quad_key == u32::MAX {
+                return Err(false);
+            }
+            if k == 0 {
+                m_non_anc = usize::from(lc.m_non_anc);
+                if m_non_anc != n0 - 3 || m_non_anc > MAX_NON_ANC || m_non_anc == 0 {
+                    return Err(false);
+                }
+                qk0 = lc.quad_key;
+                qs0 = lc.quad_sig;
+                a_anc = usize::from(lc.a_anc) & 7;
+                b_anc = usize::from(lc.b_anc) & 7;
+                c_anc = usize::from(lc.c_anc) & 7;
+            } else if lc.quad_key != qk0 || lc.quad_sig != qs0 {
+                return Err(false);
+            }
+            cs_opt[k] = Some(c);
+            lcs_opt[k] = Some(lc_arc);
+        }
+        let c0_a = cs_opt[0].unwrap();
+        let c0_b = cs_opt[4].unwrap();
+        let lc0 = lcs_opt[0].unwrap();
+        let lc1 = lcs_opt[1].unwrap();
+        let lc2 = lcs_opt[2].unwrap();
+        let lc3 = lcs_opt[3].unwrap();
+        let lc4 = lcs_opt[4].unwrap();
+        let lc5 = lcs_opt[5].unwrap();
+        let lc6 = lcs_opt[6].unwrap();
+        let lc7 = lcs_opt[7].unwrap();
+        const SUB_N: usize = 4;
+        let h = DT / (SUB_N as f64);
+        let ms_a = [
+            (&*lanes[0].0, lanes[0].2, lanes[0].3, lanes[0].4, lanes[0].5, lanes[0].6),
+            (&*lanes[1].0, lanes[1].2, lanes[1].3, lanes[1].4, lanes[1].5, lanes[1].6),
+            (&*lanes[2].0, lanes[2].2, lanes[2].3, lanes[2].4, lanes[2].5, lanes[2].6),
+            (&*lanes[3].0, lanes[3].2, lanes[3].3, lanes[3].4, lanes[3].5, lanes[3].6),
+        ];
+        let ms_b = [
+            (&*lanes[4].0, lanes[4].2, lanes[4].3, lanes[4].4, lanes[4].5, lanes[4].6),
+            (&*lanes[5].0, lanes[5].2, lanes[5].3, lanes[5].4, lanes[5].5, lanes[5].6),
+            (&*lanes[6].0, lanes[6].2, lanes[6].3, lanes[6].4, lanes[6].5, lanes[6].6),
+            (&*lanes[7].0, lanes[7].2, lanes[7].3, lanes[7].4, lanes[7].5, lanes[7].6),
+        ];
+        let [s_a, s_b] = &mut scratch.legged_pair;
+        let (eb_a, ne_a, pc_a) = Self::prepare_legged_quad_half_avx2_with_lcs(
+            n0, h, a_anc, b_anc, c_anc, m_non_anc, &ms_a, c0_a, [lc0, lc1, lc2, lc3], s_a,
+        );
+        let (eb_b, ne_b, pc_b) = Self::prepare_legged_quad_half_avx2_with_lcs(
+            n0, h, a_anc, b_anc, c_anc, m_non_anc, &ms_b, c0_b, [lc4, lc5, lc6, lc7], s_b,
+        );
+        Ok((n0, m_non_anc, a_anc, b_anc, c_anc, eb_a, ne_a, pc_a, eb_b, ne_b, pc_b))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[cold]
+    #[inline(never)]
+    fn ensure_legged_oct_ready_cold(
+        n0: usize,
+        lanes: &mut [(&mut Self, &Graph, f64, f64, f64, f64, f64); 8],
+    ) {
+        for (m, g, _, _, _, _, _) in lanes.iter_mut() {
+            let fast_ok = if let Some(c) = m.cache.as_deref() {
+                c.key
+                    == (CacheKey {
+                        n: n0 as u8,
+                        swim_pitched: m.swim_pitched,
+                        revision: g.revision,
+                        nodes_len: g.nodes.len().min(u16::MAX as usize) as u16,
+                        edges_len: g.edges.len().min(u16::MAX as usize) as u16,
+                        webs_len: g.webs.len().min(u16::MAX as usize) as u16,
+                    })
+                    && c.legged_state == 3
+                    && c.legged.as_deref().is_some_and(|lc| {
+                        if lc.inline_valid && usize::from(lc.n_cached) == n0 {
+                            (0..n0).all(|i| lc.cached_mass_bits_inline[i] == m.mass[i].to_bits())
+                        } else {
+                            lc.cached_mass_bits.len() == n0
+                                && (0..n0).all(|i| lc.cached_mass_bits[i] == m.mass[i].to_bits())
+                        }
+                    })
+            } else {
+                false
+            };
+            if !fast_ok {
+                m.ensure_legged_ready(g, n0);
+            }
+        }
+    }
+
+    pub(crate) fn step_legged_3d_oct_bounds_prevalidated_with_scratch_mode(
+        lanes: &mut [(&mut Self, &Graph, f64, f64, f64, f64, f64); 8],
+        out: &mut [([f64; 3], Option<f64>, f64, f64, f64); 8],
+        scratch: &mut QuadAvx2Scratch,
+        use_avx2: bool,
+    ) {
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (scratch, use_avx2);
+
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            let prof_en = scratch.prof_enabled;
+            let tp0 = if prof_en { Some(std::time::Instant::now()) } else { None };
+            let prep = match Self::try_prepare_legged_oct_fast(lanes, scratch) {
+                Ok(v) => Some(v),
+                Err(true) => {
+                    let n0 = lanes[0].0.pos.len().min(lanes[0].1.nodes.len()).min(MAX_NODES);
+                    if (5..=INLINE_NODES).contains(&n0) {
+                        Self::ensure_legged_oct_ready_cold(n0, lanes);
+                        Self::try_prepare_legged_oct_fast(lanes, scratch).ok()
+                    } else {
+                        None
+                    }
+                }
+                Err(false) => None,
+            };
+            if let Some(t0) = tp0 {
+                scratch.leg_oct_prep_ik_ns += t0.elapsed().as_nanos() as u64;
+            }
+            let Some((n0, m_non_anc, a_anc, b_anc, c_anc, exact_bounds_a, n_edges_a, pre_coms_a, exact_bounds_b, n_edges_b, pre_coms_b)) = prep else {
+                if prof_en {
+                    scratch.leg_oct_fallback_quads += 1;
+                }
+                let (lanes_a, lanes_b) = lanes.split_at_mut(4);
+                let (out_a, out_b) = out.split_at_mut(4);
+                Self::step_legged_3d_batch_bounds_prevalidated_with_scratch_mode(
+                    lanes_a, out_a, scratch, use_avx2,
+                );
+                Self::step_legged_3d_batch_bounds_prevalidated_with_scratch_mode(
+                    lanes_b, out_b, scratch, use_avx2,
+                );
+                return;
+            };
+
+            let [res_a, res_b] = match (n0, n_edges_a, n_edges_b, m_non_anc) {
+                (5, 4, 4, 2) => {
+                    if prof_en {
+                        scratch.leg_oct_n_counts[0] += 1;
+                    }
+                    unsafe {
+                        Self::step_legged_3d_oct_impl_avx2::<5, 4, 2, 4, 7, 6>(
+                            a_anc,
+                            b_anc,
+                            c_anc,
+                            exact_bounds_a,
+                            exact_bounds_b,
+                            lanes,
+                            &mut scratch.legged_pair,
+                        )
+                    }
+                }
+                (6, 5, 5, 3) => {
+                    if prof_en {
+                        scratch.leg_oct_n_counts[1] += 1;
+                    }
+                    unsafe {
+                        Self::step_legged_3d_oct_impl_avx2::<6, 5, 3, 4, 8, 9>(
+                            a_anc,
+                            b_anc,
+                            c_anc,
+                            exact_bounds_a,
+                            exact_bounds_b,
+                            lanes,
+                            &mut scratch.legged_pair,
+                        )
+                    }
+                }
+                (7, 6, 6, 4) => {
+                    if prof_en {
+                        scratch.leg_oct_n_counts[2] += 1;
+                    }
+                    unsafe {
+                        Self::step_legged_3d_oct_impl_avx2::<7, 6, 4, 8, 9, 12>(
+                            a_anc,
+                            b_anc,
+                            c_anc,
+                            exact_bounds_a,
+                            exact_bounds_b,
+                            lanes,
+                            &mut scratch.legged_pair,
+                        )
+                    }
+                }
+                (8, 7, 7, 5) => {
+                    if prof_en {
+                        scratch.leg_oct_n_counts[3] += 1;
+                    }
+                    unsafe {
+                        Self::step_legged_3d_oct_impl_avx2::<8, 7, 5, 8, 10, 15>(
+                            a_anc,
+                            b_anc,
+                            c_anc,
+                            exact_bounds_a,
+                            exact_bounds_b,
+                            lanes,
+                            &mut scratch.legged_pair,
+                        )
+                    }
+                }
+                _ => {
+                    if prof_en {
+                        scratch.leg_oct_fallback_quads += 1;
+                    }
+                    let sweeps = if n0 <= 6 { 4 } else { 8 };
+                    let (lanes_a, lanes_b) = lanes.split_at_mut(4);
+                    let [s_a, s_b] = &mut scratch.legged_pair;
+                    let ra = unsafe {
+                        Self::step_legged_3d_quad_impl_avx2(
+                            sweeps, n0, n_edges_a, a_anc, b_anc, c_anc, m_non_anc, exact_bounds_a, lanes_a, s_a,
+                        )
+                    };
+                    let rb = unsafe {
+                        Self::step_legged_3d_quad_impl_avx2(
+                            sweeps, n0, n_edges_b, a_anc, b_anc, c_anc, m_non_anc, exact_bounds_b, lanes_b, s_b,
+                        )
+                    };
+                    [ra, rb]
+                }
+            };
+
+            let tf0 = if prof_en { Some(std::time::Instant::now()) } else { None };
+            let (lanes_a, lanes_b) = lanes.split_at_mut(4);
+            let (out_a, out_b) = out.split_at_mut(4);
+            Self::commit_legged_quad_outputs(n0, exact_bounds_a, &pre_coms_a, res_a, lanes_a, out_a);
+            Self::commit_legged_quad_outputs(n0, exact_bounds_b, &pre_coms_b, res_b, lanes_b, out_b);
+            if let Some(t0) = tf0 {
+                scratch.legged_pair[0].prof_finish_ns += t0.elapsed().as_nanos() as u64;
+            }
+            return;
+        }
+
+        let (lanes_a, lanes_b) = lanes.split_at_mut(4);
+        let (out_a, out_b) = out.split_at_mut(4);
+        Self::step_legged_3d_batch_bounds_prevalidated_with_scratch_mode(
+            lanes_a, out_a, scratch, use_avx2,
+        );
+        Self::step_legged_3d_batch_bounds_prevalidated_with_scratch_mode(
+            lanes_b, out_b, scratch, use_avx2,
+        );
     }
 
     /// Fused `step_legged_3d` returning `(com_delta, yaw_opt, fwd_offset, z_lo, z_hi)` in one pass.
@@ -14350,7 +17437,6 @@ impl Mechanics {
         let c_ref = cache.as_deref().unwrap();
         let hot_nodes = c_ref.hot_nodes_slice();
         let lc = c_ref.legged.as_deref().unwrap();
-        let inv_m = &lc.inv_m;
 
         const SUB_N: usize = 4;
         let h = DT / (SUB_N as f64);
@@ -14369,21 +17455,39 @@ impl Mechanics {
         let mut sref_e = [0.0f64; CAP];
         let mut e_inv_den = [0.0f64; CAP];
 
-        for i in 0..n {
-            parents[i] = hot_nodes[i].parent;
-            p_arr[i] = pos[i];
-            v_arr[i] = vel[i];
-            len_arr[i] = lengths[i];
-            floor_z[i] = ground_z_m + radii[i];
-            im_arr[i] = inv_m[i];
-            m_arr[i] = lc.m_eff[i];
-            im_ih_arr[i] = lc.im_ih[i];
-            mh_arr[i] = lc.mh[i];
-            sref_e[i] = lc.sref_edge[i];
-            e_inv_den[i] = lc.edge_inv_den[i];
+        if lc.inline_valid {
+            for i in 0..n {
+                parents[i] = hot_nodes[i].parent;
+                p_arr[i] = pos[i];
+                v_arr[i] = vel[i];
+                len_arr[i] = lengths[i];
+                floor_z[i] = ground_z_m + radii[i];
+                let nc = lc.node_consts_inline[i];
+                im_arr[i] = nc.inv_m;
+                m_arr[i] = nc.m_eff;
+                im_ih_arr[i] = nc.im_ih;
+                mh_arr[i] = nc.mh;
+                sref_e[i] = nc.sref_edge;
+                e_inv_den[i] = nc.edge_inv_den;
+            }
+        } else {
+            let inv_m = &lc.inv_m;
+            for i in 0..n {
+                parents[i] = hot_nodes[i].parent;
+                p_arr[i] = pos[i];
+                v_arr[i] = vel[i];
+                len_arr[i] = lengths[i];
+                floor_z[i] = ground_z_m + radii[i];
+                im_arr[i] = inv_m[i];
+                m_arr[i] = lc.m_eff[i];
+                im_ih_arr[i] = lc.im_ih[i];
+                mh_arr[i] = lc.mh[i];
+                sref_e[i] = lc.sref_edge[i];
+                e_inv_den[i] = lc.edge_inv_den[i];
+            }
         }
 
-        let active_gait = lc.active_gait && lc.non_anc.len() <= CAP;
+        let active_gait = lc.active_gait && usize::from(lc.m_non_anc) <= CAP;
         let a_anc = usize::from(lc.a_anc);
         let b_anc = usize::from(lc.b_anc);
         let c_anc = usize::from(lc.c_anc);
@@ -14421,9 +17525,6 @@ impl Mechanics {
         let mut n_d_l = [[0.0f64; 3]; CAP];
         let mut n_vxd = [[0.0f64; 3]; CAP];
         let mut n_dxu = [[0.0f64; 3]; CAP];
-        let mut n_g1a = [[0.0f64; 3]; CAP];
-        let mut n_g2a = [[0.0f64; 3]; CAP];
-        let mut n_g3a = [[0.0f64; 3]; CAP];
         let mut n_c = [[0.0f64; 3]; CAP];
         let mut n_inv_den = [[0.0f64; 3]; CAP];
         let mut g0 = [0.0f64; CAP];
@@ -14447,6 +17548,19 @@ impl Mechanics {
                 let raw_g0 = p_arr[i][2] - floor_z[i];
                 g0[i] = if raw_g0 < 0.0 { 0.0 } else { raw_g0 };
             }
+            let mut n_edges = 0usize;
+            let mut e_node = [0usize; CAP];
+            let mut e_dx = [[0.0f64; 3]; CAP];
+            let mut e_l = [0.0f64; CAP];
+            let mut e_mask = [false; CAP];
+            let mut matched_idx = [usize::MAX; 3];
+            let mut n_um = 0usize;
+            let mut um_aks = [0usize; 3];
+            let mut um_dx = [[0.0f64; 3]; 3];
+            let mut um_l = [0.0f64; 3];
+            let mut um_mask = [false; 3];
+            let mut batch_len = [1.0f64; MAX_NODES + 4];
+            let mut batch_inv = [0.0f64; MAX_NODES + 4];
             for i in 1..n {
                 let p = parents[i];
                 if p == 255 {
@@ -14455,9 +17569,46 @@ impl Mechanics {
                 let pi = usize::from(p);
                 let dx = sub3(p_arr[i], p_arr[pi]);
                 let l = libm::sqrt(dot3(dx, dx));
-                if l > 1e-15 {
-                    e_dir[i] = scale3(dx, 1.0 / l);
-                    e_c[i] = l - len_arr[i];
+                let mask = l > 1e-15;
+                e_node[n_edges] = i;
+                e_dx[n_edges] = dx;
+                e_l[n_edges] = l;
+                e_mask[n_edges] = mask;
+                batch_len[n_edges] = if mask { l } else { 1.0 };
+                n_edges += 1;
+            }
+            if active_gait {
+                for ak in 0..3 {
+                    let (ia, ib) = anc_pairs[ak];
+                    let mut m_ek = usize::MAX;
+                    for ek in 0..n_edges {
+                        let i = e_node[ek];
+                        if usize::from(parents[i]) == ia && i == ib {
+                            m_ek = ek;
+                            break;
+                        }
+                    }
+                    matched_idx[ak] = m_ek;
+                    if m_ek == usize::MAX {
+                        let dx = sub3(p_arr[ib], p_arr[ia]);
+                        let l = libm::sqrt(dot3(dx, dx));
+                        let mask = l > 1e-15;
+                        um_aks[n_um] = ak;
+                        um_dx[n_um] = dx;
+                        um_l[n_um] = l;
+                        um_mask[n_um] = mask;
+                        batch_len[n_edges + n_um] = if mask { l } else { 1.0 };
+                        n_um += 1;
+                    }
+                }
+            }
+            let total_inv = n_edges + n_um;
+            montgomery_batch_inv_slice(&batch_len[..total_inv], &mut batch_inv[..total_inv]);
+            for ek in 0..n_edges {
+                let i = e_node[ek];
+                if e_mask[ek] {
+                    e_dir[i] = scale3(e_dx[ek], batch_inv[ek]);
+                    e_c[i] = e_l[ek] - len_arr[i];
                 } else {
                     e_dir[i] = [1.0, 0.0, 0.0];
                     e_c[i] = -len_arr[i];
@@ -14468,16 +17619,26 @@ impl Mechanics {
             let mut g2i = [0.0f64; 3];
             let mut g3i = [0.0f64; 3];
             if active_gait {
-                for idx_a in 0..3 {
-                    let (ia, ib) = anc_pairs[idx_a];
-                    let dx = sub3(p_arr[ib], p_arr[ia]);
-                    let l = libm::sqrt(dot3(dx, dx));
-                    if l > 1e-15 {
-                        a_dir[idx_a] = scale3(dx, 1.0 / l);
-                        a_c[idx_a] = l - q_anc_len[idx_a];
+                for ak in 0..3 {
+                    let m_ek = matched_idx[ak];
+                    if m_ek != usize::MAX {
+                        let i = e_node[m_ek];
+                        a_dir[ak] = e_dir[i];
+                        a_c[ak] = if e_mask[m_ek] {
+                            e_l[m_ek] - q_anc_len[ak]
+                        } else {
+                            -q_anc_len[ak]
+                        };
+                    }
+                }
+                for u_i in 0..n_um {
+                    let ak = um_aks[u_i];
+                    if um_mask[u_i] {
+                        a_dir[ak] = scale3(um_dx[u_i], batch_inv[n_edges + u_i]);
+                        a_c[ak] = um_l[u_i] - q_anc_len[ak];
                     } else {
-                        a_dir[idx_a] = [1.0, 0.0, 0.0];
-                        a_c[idx_a] = -q_anc_len[idx_a];
+                        a_dir[ak] = [1.0, 0.0, 0.0];
+                        a_c[ak] = -q_anc_len[ak];
                     }
                 }
                 let (xa, xb, xc) = (p_arr[a_anc], p_arr[b_anc], p_arr[c_anc]);
@@ -14493,35 +17654,45 @@ impl Mechanics {
                 let im_a = im_arr[a_anc];
                 let im_b = im_arr[b_anc];
                 let im_c = im_arr[c_anc];
-                for idx in 0..m_non_anc {
-                    let i = non_anc_idx[idx];
-                    let im_i = im_arr[i];
-                    let d = sub3(p_arr[i], xa);
-                    let dl = scale3(d, inv_l);
-                    let vxd = scale3(cross3(v, d), inv_l2);
-                    let dxu = scale3(cross3(d, u), inv_l2);
-                    n_d_l[idx] = dl;
-                    n_vxd[idx] = vxd;
-                    n_dxu[idx] = dxu;
-                    n_c[idx][0] = dot3(d, u) * inv_l - q_node_tgt[idx][0];
-                    n_c[idx][1] = dot3(d, v) * inv_l - q_node_tgt[idx][1];
-                    n_c[idx][2] = dot3(d, uxv) * inv_l2 - q_node_tgt[idx][2];
-                    let g1a = scale3(add3(g1i, dl), -1.0);
-                    let g2a = scale3(add3(g2i, dl), -1.0);
-                    let g3a = scale3(add3(add3(g3i, vxd), dxu), -1.0);
-                    n_g1a[idx] = g1a;
-                    n_g2a[idx] = g2a;
-                    n_g3a[idx] = g3a;
-                    let dl2 = dot3(dl, dl);
-                    let s0 = im_i * g1i2 + im_b * dl2 + im_a * dot3(g1a, g1a);
-                    let s1 = im_i * g2i2 + im_c * dl2 + im_a * dot3(g2a, g2a);
-                    let s2 = im_i * g3i2
-                        + im_b * dot3(vxd, vxd)
-                        + im_c * dot3(dxu, dxu)
-                        + im_a * dot3(g3a, g3a);
-                    n_inv_den[idx][0] = 1.0 / (s0 + sref_n[idx][0]);
-                    n_inv_den[idx][1] = 1.0 / (s1 + sref_n[idx][1]);
-                    n_inv_den[idx][2] = 1.0 / (s2 + sref_n[idx][2]);
+                let mut base_na = 0usize;
+                while base_na < m_non_anc {
+                    let k_na = (m_non_anc - base_na).min(MAX_NON_ANC);
+                    let mut d_buf = [1.0f64; 3 * MAX_NON_ANC];
+                    let mut inv_buf = [0.0f64; 3 * MAX_NON_ANC];
+                    for j in 0..k_na {
+                        let idx = base_na + j;
+                        let i = non_anc_idx[idx];
+                        let im_i = im_arr[i];
+                        let d = sub3(p_arr[i], xa);
+                        let dl = scale3(d, inv_l);
+                        let vxd = scale3(cross3(v, d), inv_l2);
+                        let dxu = scale3(cross3(d, u), inv_l2);
+                        n_d_l[idx] = dl;
+                        n_vxd[idx] = vxd;
+                        n_dxu[idx] = dxu;
+                        n_c[idx][0] = dot3(d, u) * inv_l - q_node_tgt[idx][0];
+                        n_c[idx][1] = dot3(d, v) * inv_l - q_node_tgt[idx][1];
+                        n_c[idx][2] = dot3(d, uxv) * inv_l2 - q_node_tgt[idx][2];
+                        let g1a = scale3(add3(g1i, dl), -1.0);
+                        let g2a = scale3(add3(g2i, dl), -1.0);
+                        let g3a = scale3(add3(add3(g3i, vxd), dxu), -1.0);
+                        let dl2 = dot3(dl, dl);
+                        let s0 = im_i * g1i2 + im_b * dl2 + im_a * dot3(g1a, g1a);
+                        let s1 = im_i * g2i2 + im_c * dl2 + im_a * dot3(g2a, g2a);
+                        let s2 = im_i * g3i2
+                            + im_b * dot3(vxd, vxd)
+                            + im_c * dot3(dxu, dxu)
+                            + im_a * dot3(g3a, g3a);
+                        d_buf[3 * j] = s0 + sref_n[idx][0];
+                        d_buf[3 * j + 1] = s1 + sref_n[idx][1];
+                        d_buf[3 * j + 2] = s2 + sref_n[idx][2];
+                    }
+                    montgomery_batch_inv_slice(&d_buf[..3 * k_na], &mut inv_buf[..3 * k_na]);
+                    for j in 0..k_na {
+                        let idx = base_na + j;
+                        n_inv_den[idx] = [inv_buf[3 * j], inv_buf[3 * j + 1], inv_buf[3 * j + 2]];
+                    }
+                    base_na += k_na;
                 }
             }
 
@@ -14586,9 +17757,8 @@ impl Mechanics {
                         let al = sref_n[idx];
                         let inv_d = n_inv_den[idx];
 
-                        // Row 1: d . u / L
-                        let g1a = n_g1a[idx];
-                        let jv1 = dot3(g1i, vi) + dot3(dl_v, vb) + dot3(g1a, va);
+                        // Row 1: d . u / L (relative velocity via Newton's 3rd law: g1a = -(g1i + dl))
+                        let jv1 = dot3(g1i, sub3(vi, va)) + dot3(dl_v, sub3(vb, va));
                         let dl1 = -(n_c[idx][0] + h * jv1 + al[0] * lam_n[idx][0]) * inv_d[0];
                         lam_n[idx][0] += dl1;
                         let si1 = imh_i * dl1;
@@ -14600,13 +17770,12 @@ impl Mechanics {
                         vb[0] += sb1 * dl_v[0];
                         vb[1] += sb1 * dl_v[1];
                         vb[2] += sb1 * dl_v[2];
-                        va[0] += sa1 * g1a[0];
-                        va[1] += sa1 * g1a[1];
-                        va[2] += sa1 * g1a[2];
+                        va[0] -= sa1 * (g1i[0] + dl_v[0]);
+                        va[1] -= sa1 * (g1i[1] + dl_v[1]);
+                        va[2] -= sa1 * (g1i[2] + dl_v[2]);
 
-                        // Row 2: d . v / L
-                        let g2a = n_g2a[idx];
-                        let jv2 = dot3(g2i, vi) + dot3(dl_v, vc) + dot3(g2a, va);
+                        // Row 2: d . v / L (g2a = -(g2i + dl))
+                        let jv2 = dot3(g2i, sub3(vi, va)) + dot3(dl_v, sub3(vc, va));
                         let dl2 = -(n_c[idx][1] + h * jv2 + al[1] * lam_n[idx][1]) * inv_d[1];
                         lam_n[idx][1] += dl2;
                         let si2 = imh_i * dl2;
@@ -14618,15 +17787,14 @@ impl Mechanics {
                         vc[0] += sc2 * dl_v[0];
                         vc[1] += sc2 * dl_v[1];
                         vc[2] += sc2 * dl_v[2];
-                        va[0] += sa2 * g2a[0];
-                        va[1] += sa2 * g2a[1];
-                        va[2] += sa2 * g2a[2];
+                        va[0] -= sa2 * (g2i[0] + dl_v[0]);
+                        va[1] -= sa2 * (g2i[1] + dl_v[1]);
+                        va[2] -= sa2 * (g2i[2] + dl_v[2]);
 
-                        // Row 3: d . (u x v) / L^2
+                        // Row 3: d . (u x v) / L^2 (g3a = -((g3i + vxd) + dxu))
                         let vxd = n_vxd[idx];
                         let dxu = n_dxu[idx];
-                        let g3a = n_g3a[idx];
-                        let jv3 = dot3(g3i, vi) + dot3(vxd, vb) + dot3(dxu, vc) + dot3(g3a, va);
+                        let jv3 = dot3(g3i, sub3(vi, va)) + dot3(vxd, sub3(vb, va)) + dot3(dxu, sub3(vc, va));
                         let dl3 = -(n_c[idx][2] + h * jv3 + al[2] * lam_n[idx][2]) * inv_d[2];
                         lam_n[idx][2] += dl3;
                         let si3 = imh_i * dl3;
@@ -14642,9 +17810,9 @@ impl Mechanics {
                         vc[0] += sc3 * dxu[0];
                         vc[1] += sc3 * dxu[1];
                         vc[2] += sc3 * dxu[2];
-                        va[0] += sa3 * g3a[0];
-                        va[1] += sa3 * g3a[1];
-                        va[2] += sa3 * g3a[2];
+                        va[0] -= sa3 * ((g3i[0] + vxd[0]) + dxu[0]);
+                        va[1] -= sa3 * ((g3i[1] + vxd[1]) + dxu[1]);
+                        va[2] -= sa3 * ((g3i[2] + vxd[2]) + dxu[2]);
 
                         v_arr[i] = vi;
                     }
@@ -14737,6 +17905,1509 @@ impl Mechanics {
                 ground_z_m,
             );
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_legged_ik_large(
+        lc: &LeggedCache,
+        n: usize,
+        phase: f64,
+        amplitude: f64,
+        q_anc_len: &mut [f64; 3],
+        q_node_tgt: &mut [[f64; 3]],
+        non_anc_idx: &mut [usize],
+        sref_a: &mut [f64; 3],
+        a_inv_den: &mut [f64; 3],
+        sref_n: &mut [[f64; 3]],
+    ) -> usize {
+        let mut qt = vec![[0.0f64; 3]; MAX_NODES];
+        let mut nidx = vec![0usize; MAX_NODES];
+        let mut sn = vec![[0.0f64; 3]; MAX_NODES];
+        let qt_arr: &mut [[f64; 3]; MAX_NODES] = qt.as_mut_slice().try_into().unwrap();
+        let nidx_arr: &mut [usize; MAX_NODES] = nidx.as_mut_slice().try_into().unwrap();
+        let sn_arr: &mut [[f64; 3]; MAX_NODES] = sn.as_mut_slice().try_into().unwrap();
+        let m_na = Self::prepare_legged_ik_targets::<MAX_NODES>(
+            lc,
+            n,
+            phase,
+            amplitude,
+            q_anc_len,
+            qt_arr,
+            nidx_arr,
+            sref_a,
+            a_inv_den,
+            sn_arr,
+        );
+        q_node_tgt[..m_na].copy_from_slice(&qt[..m_na]);
+        non_anc_idx[..m_na].copy_from_slice(&nidx[..m_na]);
+        sref_n[..m_na].copy_from_slice(&sn[..m_na]);
+        m_na
+    }
+
+    /// Offline fixed-compliance convergence reference solver for legged 3D gait.
+    /// Matches `step_legged_3d` at 0 ULP when `sub_n == 4`, `sweeps == if n <= 6 { 4 } else { 8 }`,
+    /// and `block3_na == false`. When `sub_n != 4`, holds physical compliance constant by scaling
+    /// `sref` by `(h_0 / h)^2` (`h_0 = DT / 4.0`). When `block3_na == true`, solves each non-anchor
+    /// node's coupled 3x3 subsystem via Cholesky (`L L^T = A`) with deterministic scalar GS fallback.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_legged_3d_ref(
+        &mut self,
+        g: &Graph,
+        phase: f64,
+        amplitude: f64,
+        mu: f64,
+        gravity: f64,
+        ground_z_m: f64,
+        sub_n: usize,
+        sweeps: usize,
+        block3_na: bool,
+    ) -> LeggedRefDiag {
+        let n = self.pos.len().min(g.nodes.len()).min(MAX_NODES);
+        if n < 5 || sub_n == 0 || sweeps == 0 {
+            return LeggedRefDiag::default();
+        }
+        self.ensure_legged_ready(g, n);
+        let Self {
+            pos: pos_vec,
+            velocity: vel_vec,
+            lengths: len_vec,
+            radii: rad_vec,
+            cache,
+            last_contact_normal_n,
+            substep_guard_entries,
+            substep_clamp_count,
+            substep_nonfinite_recoveries,
+            ..
+        } = self;
+        assert!(
+            pos_vec.len() >= n && vel_vec.len() >= n && len_vec.len() >= n && rad_vec.len() >= n
+        );
+        let pos = &mut pos_vec[..n];
+        let vel = &mut vel_vec[..n];
+        let lengths = &len_vec[..n];
+        let radii = &rad_vec[..n];
+
+        let c_ref = cache.as_deref().unwrap();
+        let hot_nodes = c_ref.hot_nodes_slice();
+        let lc = c_ref.legged.as_deref().unwrap();
+
+        let h0 = DT / 4.0;
+        let h = DT / (sub_n as f64);
+        let inv_h = 1.0 / h;
+        let grav_h = gravity * h;
+        let ratio = h0 / h;
+        let sref_scale = ratio * ratio;
+
+        let mut parents = vec![255u8; n];
+        let mut p_arr = vec![[0.0f64; 3]; n];
+        let mut v_arr = vec![[0.0f64; 3]; n];
+        let mut len_arr = vec![0.0f64; n];
+        let mut floor_z = vec![0.0f64; n];
+        let mut im_arr = vec![0.0f64; n];
+        let mut m_arr = vec![0.0f64; n];
+        let mut im_ih_arr = vec![0.0f64; n];
+        let mut mh_arr = vec![0.0f64; n];
+        let mut sref_e = vec![0.0f64; n];
+        let mut e_inv_den = vec![0.0f64; n];
+
+        if lc.inline_valid {
+            for i in 0..n {
+                parents[i] = hot_nodes[i].parent;
+                p_arr[i] = pos[i];
+                v_arr[i] = vel[i];
+                len_arr[i] = lengths[i];
+                floor_z[i] = ground_z_m + radii[i];
+                let nc = lc.node_consts_inline[i];
+                im_arr[i] = nc.inv_m;
+                m_arr[i] = nc.m_eff;
+                im_ih_arr[i] = nc.im_ih;
+                mh_arr[i] = nc.mh;
+                sref_e[i] = nc.sref_edge;
+                e_inv_den[i] = nc.edge_inv_den;
+            }
+        } else {
+            let inv_m = &lc.inv_m;
+            for i in 0..n {
+                parents[i] = hot_nodes[i].parent;
+                p_arr[i] = pos[i];
+                v_arr[i] = vel[i];
+                len_arr[i] = lengths[i];
+                floor_z[i] = ground_z_m + radii[i];
+                im_arr[i] = inv_m[i];
+                m_arr[i] = lc.m_eff[i];
+                im_ih_arr[i] = lc.im_ih[i];
+                mh_arr[i] = lc.mh[i];
+                sref_e[i] = lc.sref_edge[i];
+                e_inv_den[i] = lc.edge_inv_den[i];
+            }
+        }
+        if sub_n != 4 {
+            for i in 0..n {
+                im_ih_arr[i] = im_arr[i] * inv_h;
+                mh_arr[i] = m_arr[i] * h;
+            }
+            for i in 1..n {
+                let p = parents[i];
+                if p != 255 {
+                    let pi = usize::from(p);
+                    sref_e[i] *= sref_scale;
+                    e_inv_den[i] = 1.0 / (im_arr[i] + im_arr[pi] + sref_e[i]);
+                }
+            }
+        }
+
+        let active_gait = lc.active_gait && usize::from(lc.m_non_anc) <= n;
+        let a_anc = usize::from(lc.a_anc);
+        let b_anc = usize::from(lc.b_anc);
+        let c_anc = usize::from(lc.c_anc);
+        let inv_l = 1.0 / lc.l_anc;
+        let inv_l2 = inv_l * inv_l;
+        let anc_pairs = [(a_anc, b_anc), (a_anc, c_anc), (b_anc, c_anc)];
+
+        let mut q_anc_len = [0.0f64; 3];
+        let mut q_node_tgt = vec![[0.0f64; 3]; n];
+        let mut m_non_anc = 0usize;
+        let mut non_anc_idx = vec![0usize; n];
+        let mut sref_a = [0.0f64; 3];
+        let mut a_inv_den = [0.0f64; 3];
+        let mut sref_n = vec![[0.0f64; 3]; n];
+
+        if active_gait {
+            if n <= 12 {
+                let mut qt12 = [[0.0f64; 3]; 12];
+                let mut nidx12 = [0usize; 12];
+                let mut sn12 = [[0.0f64; 3]; 12];
+                m_non_anc = Self::prepare_legged_ik_targets::<12>(
+                    lc,
+                    n,
+                    phase,
+                    amplitude,
+                    &mut q_anc_len,
+                    &mut qt12,
+                    &mut nidx12,
+                    &mut sref_a,
+                    &mut a_inv_den,
+                    &mut sn12,
+                );
+                q_node_tgt[..m_non_anc].copy_from_slice(&qt12[..m_non_anc]);
+                non_anc_idx[..m_non_anc].copy_from_slice(&nidx12[..m_non_anc]);
+                sref_n[..m_non_anc].copy_from_slice(&sn12[..m_non_anc]);
+            } else {
+                m_non_anc = Self::prepare_legged_ik_large(
+                    lc,
+                    n,
+                    phase,
+                    amplitude,
+                    &mut q_anc_len,
+                    &mut q_node_tgt,
+                    &mut non_anc_idx,
+                    &mut sref_a,
+                    &mut a_inv_den,
+                    &mut sref_n,
+                );
+            }
+            if sub_n != 4 {
+                for k in 0..3 {
+                    let (ia, ib) = anc_pairs[k];
+                    sref_a[k] *= sref_scale;
+                    a_inv_den[k] = 1.0 / (im_arr[ia] + im_arr[ib] + sref_a[k]);
+                }
+                for idx in 0..m_non_anc {
+                    sref_n[idx][0] *= sref_scale;
+                    sref_n[idx][1] *= sref_scale;
+                    sref_n[idx][2] *= sref_scale;
+                }
+            }
+        }
+
+        let mut e_dir = vec![[0.0f64; 3]; n];
+        let mut e_c = vec![0.0f64; n];
+        let mut a_dir = [[0.0f64; 3]; 3];
+        let mut a_c = [0.0f64; 3];
+        let mut n_d_l = vec![[0.0f64; 3]; n];
+        let mut n_vxd = vec![[0.0f64; 3]; n];
+        let mut n_dxu = vec![[0.0f64; 3]; n];
+        let mut n_c = vec![[0.0f64; 3]; n];
+        let mut n_inv_den = vec![[0.0f64; 3]; n];
+        let mut chol = vec![[0.0f64; 6]; if block3_na { n } else { 0 }];
+        let mut block3_ok = vec![false; if block3_na { n } else { 0 }];
+        let mut g0 = vec![0.0f64; n];
+
+        let mut e_node = vec![0usize; n];
+        let mut e_dx = vec![[0.0f64; 3]; n];
+        let mut e_l = vec![0.0f64; n];
+        let mut e_mask = vec![false; n];
+        let mut batch_len = vec![1.0f64; n + 4];
+        let mut batch_inv = vec![0.0f64; n + 4];
+        let mut lam_e = vec![0.0f64; n];
+        let mut lam_n = vec![[0.0f64; 3]; n];
+        let mut lam_cn = vec![0.0f64; n];
+        let mut lam_ct = vec![[0.0f64; 2]; n];
+
+        let mut max_pen = 0.0f64;
+        for i in 0..n {
+            let pen = floor_z[i] - p_arr[i][2];
+            if pen > max_pen {
+                max_pen = pen;
+            }
+        }
+        if max_pen > 0.0 {
+            for i in 0..n {
+                p_arr[i][2] += max_pen;
+            }
+        }
+
+        let mut diag = LeggedRefDiag::default();
+        let mut final_normal_sum = 0.0f64;
+        let mut total_normal_sum = 0.0f64;
+        let mut max_ground_pen_m = 0.0f64;
+
+        for sub in 0..sub_n {
+            for i in 0..n {
+                v_arr[i][2] -= grav_h;
+                let raw_g0 = p_arr[i][2] - floor_z[i];
+                g0[i] = if raw_g0 < 0.0 { 0.0 } else { raw_g0 };
+            }
+            let mut n_edges = 0usize;
+            let mut matched_idx = [usize::MAX; 3];
+            let mut n_um = 0usize;
+            let mut um_aks = [0usize; 3];
+            let mut um_dx = [[0.0f64; 3]; 3];
+            let mut um_l = [0.0f64; 3];
+            let mut um_mask = [false; 3];
+            for i in 1..n {
+                let p = parents[i];
+                if p == 255 {
+                    continue;
+                }
+                let pi = usize::from(p);
+                let dx = sub3(p_arr[i], p_arr[pi]);
+                let l = libm::sqrt(dot3(dx, dx));
+                let mask = l > 1e-15;
+                e_node[n_edges] = i;
+                e_dx[n_edges] = dx;
+                e_l[n_edges] = l;
+                e_mask[n_edges] = mask;
+                batch_len[n_edges] = if mask { l } else { 1.0 };
+                n_edges += 1;
+            }
+            if active_gait {
+                for ak in 0..3 {
+                    let (ia, ib) = anc_pairs[ak];
+                    let mut m_ek = usize::MAX;
+                    for ek in 0..n_edges {
+                        let i = e_node[ek];
+                        if usize::from(parents[i]) == ia && i == ib {
+                            m_ek = ek;
+                            break;
+                        }
+                    }
+                    matched_idx[ak] = m_ek;
+                    if m_ek == usize::MAX {
+                        let dx = sub3(p_arr[ib], p_arr[ia]);
+                        let l = libm::sqrt(dot3(dx, dx));
+                        let mask = l > 1e-15;
+                        um_aks[n_um] = ak;
+                        um_dx[n_um] = dx;
+                        um_l[n_um] = l;
+                        um_mask[n_um] = mask;
+                        batch_len[n_edges + n_um] = if mask { l } else { 1.0 };
+                        n_um += 1;
+                    }
+                }
+            }
+            let total_inv = n_edges + n_um;
+            montgomery_batch_inv_slice(&batch_len[..total_inv], &mut batch_inv[..total_inv]);
+            for ek in 0..n_edges {
+                let i = e_node[ek];
+                if e_mask[ek] {
+                    e_dir[i] = scale3(e_dx[ek], batch_inv[ek]);
+                    e_c[i] = e_l[ek] - len_arr[i];
+                } else {
+                    e_dir[i] = [1.0, 0.0, 0.0];
+                    e_c[i] = -len_arr[i];
+                }
+            }
+
+            let mut g1i = [0.0f64; 3];
+            let mut g2i = [0.0f64; 3];
+            let mut g3i = [0.0f64; 3];
+            if active_gait {
+                for ak in 0..3 {
+                    let m_ek = matched_idx[ak];
+                    if m_ek != usize::MAX {
+                        let i = e_node[m_ek];
+                        a_dir[ak] = e_dir[i];
+                        a_c[ak] = if e_mask[m_ek] {
+                            e_l[m_ek] - q_anc_len[ak]
+                        } else {
+                            -q_anc_len[ak]
+                        };
+                    }
+                }
+                for u_i in 0..n_um {
+                    let ak = um_aks[u_i];
+                    if um_mask[u_i] {
+                        a_dir[ak] = scale3(um_dx[u_i], batch_inv[n_edges + u_i]);
+                        a_c[ak] = um_l[u_i] - q_anc_len[ak];
+                    } else {
+                        a_dir[ak] = [1.0, 0.0, 0.0];
+                        a_c[ak] = -q_anc_len[ak];
+                    }
+                }
+                let (xa, xb, xc) = (p_arr[a_anc], p_arr[b_anc], p_arr[c_anc]);
+                let u = sub3(xb, xa);
+                let v = sub3(xc, xa);
+                let uxv = cross3(u, v);
+                g1i = scale3(u, inv_l);
+                g2i = scale3(v, inv_l);
+                g3i = scale3(uxv, inv_l2);
+                let g1i2 = dot3(g1i, g1i);
+                let g2i2 = dot3(g2i, g2i);
+                let g3i2 = dot3(g3i, g3i);
+                let im_a = im_arr[a_anc];
+                let im_b = im_arr[b_anc];
+                let im_c = im_arr[c_anc];
+                let mut base_na = 0usize;
+                while base_na < m_non_anc {
+                    let k_na = (m_non_anc - base_na).min(MAX_NON_ANC);
+                    let mut d_buf = [1.0f64; 3 * MAX_NON_ANC];
+                    let mut inv_buf = [0.0f64; 3 * MAX_NON_ANC];
+                    for j in 0..k_na {
+                        let idx = base_na + j;
+                        let i = non_anc_idx[idx];
+                        let im_i = im_arr[i];
+                        let d = sub3(p_arr[i], xa);
+                        let dl = scale3(d, inv_l);
+                        let vxd = scale3(cross3(v, d), inv_l2);
+                        let dxu = scale3(cross3(d, u), inv_l2);
+                        n_d_l[idx] = dl;
+                        n_vxd[idx] = vxd;
+                        n_dxu[idx] = dxu;
+                        n_c[idx][0] = dot3(d, u) * inv_l - q_node_tgt[idx][0];
+                        n_c[idx][1] = dot3(d, v) * inv_l - q_node_tgt[idx][1];
+                        n_c[idx][2] = dot3(d, uxv) * inv_l2 - q_node_tgt[idx][2];
+                        let g1a = scale3(add3(g1i, dl), -1.0);
+                        let g2a = scale3(add3(g2i, dl), -1.0);
+                        let g3a = scale3(add3(add3(g3i, vxd), dxu), -1.0);
+                        let dl2 = dot3(dl, dl);
+                        let s0 = im_i * g1i2 + im_b * dl2 + im_a * dot3(g1a, g1a);
+                        let s1 = im_i * g2i2 + im_c * dl2 + im_a * dot3(g2a, g2a);
+                        let s2 = im_i * g3i2
+                            + im_b * dot3(vxd, vxd)
+                            + im_c * dot3(dxu, dxu)
+                            + im_a * dot3(g3a, g3a);
+                        let a00 = s0 + sref_n[idx][0];
+                        let a11 = s1 + sref_n[idx][1];
+                        let a22 = s2 + sref_n[idx][2];
+                        d_buf[3 * j] = a00;
+                        d_buf[3 * j + 1] = a11;
+                        d_buf[3 * j + 2] = a22;
+                        if block3_na {
+                            let a01 = im_i * dot3(g1i, g2i) + im_a * dot3(g1a, g2a);
+                            let a02 = im_i * dot3(g1i, g3i)
+                                + im_b * dot3(dl, vxd)
+                                + im_a * dot3(g1a, g3a);
+                            let a12 = im_i * dot3(g2i, g3i)
+                                + im_c * dot3(dl, dxu)
+                                + im_a * dot3(g2a, g3a);
+                            let mut ok = a00 > 1e-30
+                                && a00.is_finite()
+                                && a11.is_finite()
+                                && a22.is_finite()
+                                && a01.is_finite()
+                                && a02.is_finite()
+                                && a12.is_finite();
+                            if ok {
+                                let inv_l00 = 1.0 / libm::sqrt(a00);
+                                let l10 = a01 * inv_l00;
+                                let l20 = a02 * inv_l00;
+                                let d1 = a11 - l10 * l10;
+                                ok = d1 > 1e-30 && d1.is_finite() && inv_l00.is_finite();
+                                if ok {
+                                    let inv_l11 = 1.0 / libm::sqrt(d1);
+                                    let l21 = (a12 - l20 * l10) * inv_l11;
+                                    let d2 = a22 - l20 * l20 - l21 * l21;
+                                    ok = d2 > 1e-30 && d2.is_finite() && inv_l11.is_finite();
+                                    if ok {
+                                        let inv_l22 = 1.0 / libm::sqrt(d2);
+                                        let vals = [inv_l00, inv_l11, inv_l22, l10, l20, l21];
+                                        if vals.iter().all(|v| v.is_finite()) {
+                                            chol[idx] = vals;
+                                            block3_ok[idx] = true;
+                                        } else {
+                                            ok = false;
+                                        }
+                                    }
+                                }
+                            }
+                            if !ok {
+                                block3_ok[idx] = false;
+                                diag.block3_fallbacks += 1;
+                            }
+                        }
+                    }
+                    montgomery_batch_inv_slice(&d_buf[..3 * k_na], &mut inv_buf[..3 * k_na]);
+                    for j in 0..k_na {
+                        let idx = base_na + j;
+                        n_inv_den[idx] = [inv_buf[3 * j], inv_buf[3 * j + 1], inv_buf[3 * j + 2]];
+                    }
+                    base_na += k_na;
+                }
+            }
+
+            lam_e.fill(0.0);
+            let mut lam_a = [0.0f64; 3];
+            lam_n.fill([0.0f64; 3]);
+            lam_cn.fill(0.0);
+            lam_ct.fill([0.0f64; 2]);
+
+            for _sw in 0..sweeps {
+                for i in 1..n {
+                    let p = parents[i];
+                    if p == 255 {
+                        continue;
+                    }
+                    let pi = usize::from(p);
+                    let ed = e_dir[i];
+                    let jv = ed[0] * (v_arr[i][0] - v_arr[pi][0])
+                        + ed[1] * (v_arr[i][1] - v_arr[pi][1])
+                        + ed[2] * (v_arr[i][2] - v_arr[pi][2]);
+                    let dl = -(e_c[i] + h * jv + sref_e[i] * lam_e[i]) * e_inv_den[i];
+                    lam_e[i] += dl;
+                    let sci = im_ih_arr[i] * dl;
+                    let scp = im_ih_arr[pi] * dl;
+                    v_arr[i][0] += sci * ed[0];
+                    v_arr[i][1] += sci * ed[1];
+                    v_arr[i][2] += sci * ed[2];
+                    v_arr[pi][0] -= scp * ed[0];
+                    v_arr[pi][1] -= scp * ed[1];
+                    v_arr[pi][2] -= scp * ed[2];
+                }
+                if active_gait {
+                    for idx_a in 0..3 {
+                        let (ia, ib) = anc_pairs[idx_a];
+                        let ad = a_dir[idx_a];
+                        let jv = ad[0] * (v_arr[ib][0] - v_arr[ia][0])
+                            + ad[1] * (v_arr[ib][1] - v_arr[ia][1])
+                            + ad[2] * (v_arr[ib][2] - v_arr[ia][2]);
+                        let dl = -(a_c[idx_a] + h * jv + sref_a[idx_a] * lam_a[idx_a])
+                            * a_inv_den[idx_a];
+                        lam_a[idx_a] += dl;
+                        let scb = im_ih_arr[ib] * dl;
+                        let sca = im_ih_arr[ia] * dl;
+                        v_arr[ib][0] += scb * ad[0];
+                        v_arr[ib][1] += scb * ad[1];
+                        v_arr[ib][2] += scb * ad[2];
+                        v_arr[ia][0] -= sca * ad[0];
+                        v_arr[ia][1] -= sca * ad[1];
+                        v_arr[ia][2] -= sca * ad[2];
+                    }
+                    let mut va = v_arr[a_anc];
+                    let mut vb = v_arr[b_anc];
+                    let mut vc = v_arr[c_anc];
+                    let imh_a = im_ih_arr[a_anc];
+                    let imh_b = im_ih_arr[b_anc];
+                    let imh_c = im_ih_arr[c_anc];
+                    for idx in 0..m_non_anc {
+                        let i = non_anc_idx[idx];
+                        let mut vi = v_arr[i];
+                        let imh_i = im_ih_arr[i];
+                        let dl_v = n_d_l[idx];
+                        let al = sref_n[idx];
+                        let vxd = n_vxd[idx];
+                        let dxu = n_dxu[idx];
+
+                        if block3_na && block3_ok[idx] {
+                            let jv1 = dot3(g1i, sub3(vi, va)) + dot3(dl_v, sub3(vb, va));
+                            let jv2 = dot3(g2i, sub3(vi, va)) + dot3(dl_v, sub3(vc, va));
+                            let jv3 = dot3(g3i, sub3(vi, va))
+                                + dot3(vxd, sub3(vb, va))
+                                + dot3(dxu, sub3(vc, va));
+                            let rhs0 = -(n_c[idx][0] + h * jv1 + al[0] * lam_n[idx][0]);
+                            let rhs1 = -(n_c[idx][1] + h * jv2 + al[1] * lam_n[idx][1]);
+                            let rhs2 = -(n_c[idx][2] + h * jv3 + al[2] * lam_n[idx][2]);
+                            let [inv_l00, inv_l11, inv_l22, l10, l20, l21] = chol[idx];
+                            let y0 = rhs0 * inv_l00;
+                            let y1 = (rhs1 - l10 * y0) * inv_l11;
+                            let y2 = (rhs2 - l20 * y0 - l21 * y1) * inv_l22;
+                            let dl2 = y2 * inv_l22;
+                            let dl1 = (y1 - l21 * dl2) * inv_l11;
+                            let dl0 = (y0 - l10 * dl1 - l20 * dl2) * inv_l00;
+                            lam_n[idx][0] += dl0;
+                            lam_n[idx][1] += dl1;
+                            lam_n[idx][2] += dl2;
+                            let fi =
+                                add3(add3(scale3(g1i, dl0), scale3(g2i, dl1)), scale3(g3i, dl2));
+                            let fb = add3(scale3(dl_v, dl0), scale3(vxd, dl2));
+                            let fc = add3(scale3(dl_v, dl1), scale3(dxu, dl2));
+                            let fa = scale3(add3(add3(fi, fb), fc), -1.0);
+                            vi[0] += imh_i * fi[0];
+                            vi[1] += imh_i * fi[1];
+                            vi[2] += imh_i * fi[2];
+                            vb[0] += imh_b * fb[0];
+                            vb[1] += imh_b * fb[1];
+                            vb[2] += imh_b * fb[2];
+                            vc[0] += imh_c * fc[0];
+                            vc[1] += imh_c * fc[1];
+                            vc[2] += imh_c * fc[2];
+                            va[0] += imh_a * fa[0];
+                            va[1] += imh_a * fa[1];
+                            va[2] += imh_a * fa[2];
+                        } else {
+                            let inv_d = n_inv_den[idx];
+
+                            let jv1 = dot3(g1i, sub3(vi, va)) + dot3(dl_v, sub3(vb, va));
+                            let dl1 =
+                                -(n_c[idx][0] + h * jv1 + al[0] * lam_n[idx][0]) * inv_d[0];
+                            lam_n[idx][0] += dl1;
+                            let si1 = imh_i * dl1;
+                            let sb1 = imh_b * dl1;
+                            let sa1 = imh_a * dl1;
+                            vi[0] += si1 * g1i[0];
+                            vi[1] += si1 * g1i[1];
+                            vi[2] += si1 * g1i[2];
+                            vb[0] += sb1 * dl_v[0];
+                            vb[1] += sb1 * dl_v[1];
+                            vb[2] += sb1 * dl_v[2];
+                            va[0] -= sa1 * (g1i[0] + dl_v[0]);
+                            va[1] -= sa1 * (g1i[1] + dl_v[1]);
+                            va[2] -= sa1 * (g1i[2] + dl_v[2]);
+
+                            let jv2 = dot3(g2i, sub3(vi, va)) + dot3(dl_v, sub3(vc, va));
+                            let dl2 =
+                                -(n_c[idx][1] + h * jv2 + al[1] * lam_n[idx][1]) * inv_d[1];
+                            lam_n[idx][1] += dl2;
+                            let si2 = imh_i * dl2;
+                            let sc2 = imh_c * dl2;
+                            let sa2 = imh_a * dl2;
+                            vi[0] += si2 * g2i[0];
+                            vi[1] += si2 * g2i[1];
+                            vi[2] += si2 * g2i[2];
+                            vc[0] += sc2 * dl_v[0];
+                            vc[1] += sc2 * dl_v[1];
+                            vc[2] += sc2 * dl_v[2];
+                            va[0] -= sa2 * (g2i[0] + dl_v[0]);
+                            va[1] -= sa2 * (g2i[1] + dl_v[1]);
+                            va[2] -= sa2 * (g2i[2] + dl_v[2]);
+
+                            let jv3 = dot3(g3i, sub3(vi, va))
+                                + dot3(vxd, sub3(vb, va))
+                                + dot3(dxu, sub3(vc, va));
+                            let dl3 =
+                                -(n_c[idx][2] + h * jv3 + al[2] * lam_n[idx][2]) * inv_d[2];
+                            lam_n[idx][2] += dl3;
+                            let si3 = imh_i * dl3;
+                            let sb3 = imh_b * dl3;
+                            let sc3 = imh_c * dl3;
+                            let sa3 = imh_a * dl3;
+                            vi[0] += si3 * g3i[0];
+                            vi[1] += si3 * g3i[1];
+                            vi[2] += si3 * g3i[2];
+                            vb[0] += sb3 * vxd[0];
+                            vb[1] += sb3 * vxd[1];
+                            vb[2] += sb3 * vxd[2];
+                            vc[0] += sc3 * dxu[0];
+                            vc[1] += sc3 * dxu[1];
+                            vc[2] += sc3 * dxu[2];
+                            va[0] -= sa3 * ((g3i[0] + vxd[0]) + dxu[0]);
+                            va[1] -= sa3 * ((g3i[1] + vxd[1]) + dxu[1]);
+                            va[2] -= sa3 * ((g3i[2] + vxd[2]) + dxu[2]);
+                        }
+
+                        v_arr[i] = vi;
+                    }
+                    v_arr[a_anc] = va;
+                    v_arr[b_anc] = vb;
+                    v_arr[c_anc] = vc;
+                }
+
+                if mu > 0.0 {
+                    for i in 0..n {
+                        let gi = g0[i] + h * v_arr[i][2];
+                        let old_ln = lam_cn[i];
+                        let new_ln = select_max(old_ln - gi * m_arr[i], 0.0);
+                        let dln = new_ln - old_ln;
+                        if dln != 0.0 {
+                            lam_cn[i] = new_ln;
+                            v_arr[i][2] += im_ih_arr[i] * dln;
+                        }
+                        if new_ln > 0.0 {
+                            let mut tx = lam_ct[i][0] - mh_arr[i] * v_arr[i][0];
+                            let mut ty = lam_ct[i][1] - mh_arr[i] * v_arr[i][1];
+                            let lim = mu * new_ln;
+                            let tn2 = tx * tx + ty * ty;
+                            if tn2 > lim * lim && tn2 > 1e-60 {
+                                let s = lim / libm::sqrt(tn2);
+                                tx *= s;
+                                ty *= s;
+                            }
+                            let dtx = tx - lam_ct[i][0];
+                            let dty = ty - lam_ct[i][1];
+                            lam_ct[i][0] = tx;
+                            lam_ct[i][1] = ty;
+                            let sc = im_ih_arr[i];
+                            v_arr[i][0] += sc * dtx;
+                            v_arr[i][1] += sc * dty;
+                        } else if lam_ct[i][0] != 0.0 || lam_ct[i][1] != 0.0 {
+                            let sc = im_ih_arr[i];
+                            v_arr[i][0] -= sc * lam_ct[i][0];
+                            v_arr[i][1] -= sc * lam_ct[i][1];
+                            lam_ct[i][0] = 0.0;
+                            lam_ct[i][1] = 0.0;
+                        }
+                    }
+                } else {
+                    for i in 0..n {
+                        let gi = g0[i] + h * v_arr[i][2];
+                        let old_ln = lam_cn[i];
+                        let new_ln = select_max(old_ln - gi * m_arr[i], 0.0);
+                        let dln = new_ln - old_ln;
+                        if dln != 0.0 {
+                            lam_cn[i] = new_ln;
+                            v_arr[i][2] += im_ih_arr[i] * dln;
+                        }
+                    }
+                }
+            }
+
+            for i in 0..n {
+                p_arr[i][0] += h * v_arr[i][0];
+                p_arr[i][1] += h * v_arr[i][1];
+                let pz_next = p_arr[i][2] + h * v_arr[i][2];
+                if sub == sub_n - 1 {
+                    let pen = floor_z[i] - pz_next;
+                    if pen > max_ground_pen_m {
+                        max_ground_pen_m = pen;
+                    }
+                }
+                p_arr[i][2] = if pz_next < floor_z[i] { floor_z[i] } else { pz_next };
+            }
+            let sub_normal_sum: f64 = lam_cn[..n].iter().sum();
+            total_normal_sum += sub_normal_sum;
+            if sub == sub_n - 1 {
+                final_normal_sum = sub_normal_sum;
+            }
+        }
+
+        let final_normal = final_normal_sum * inv_h * inv_h;
+        let avg_normal = (total_normal_sum / (sub_n as f64)) * inv_h * inv_h;
+        let all_finite = p_arr[..n]
+            .iter()
+            .all(|p| p[0].is_finite() && p[1].is_finite() && p[2].is_finite())
+            && v_arr[..n]
+                .iter()
+                .all(|v| v[0].is_finite() && v[1].is_finite() && v[2].is_finite())
+            && final_normal.is_finite();
+        if all_finite {
+            pos.copy_from_slice(&p_arr[..n]);
+            vel.copy_from_slice(&v_arr[..n]);
+            *last_contact_normal_n = final_normal;
+            diag.final_normal_n = final_normal;
+            diag.avg_normal_n = avg_normal;
+            diag.max_ground_pen_m = max_ground_pen_m;
+
+            let mut max_edge = 0.0f64;
+            for i in 1..n {
+                let p = parents[i];
+                if p != 255 {
+                    let dx = sub3(p_arr[i], p_arr[usize::from(p)]);
+                    let res = (libm::sqrt(dot3(dx, dx)) - len_arr[i]).abs();
+                    if res > max_edge {
+                        max_edge = res;
+                    }
+                }
+            }
+            diag.max_edge_res_m = max_edge;
+
+            if active_gait {
+                let mut max_anc = 0.0f64;
+                for (ak, &(ia, ib)) in anc_pairs.iter().enumerate() {
+                    let dx = sub3(p_arr[ib], p_arr[ia]);
+                    let res = (libm::sqrt(dot3(dx, dx)) - q_anc_len[ak]).abs();
+                    if res > max_anc {
+                        max_anc = res;
+                    }
+                }
+                diag.max_anc_res_m = max_anc;
+
+                let (xa, xb, xc) = (p_arr[a_anc], p_arr[b_anc], p_arr[c_anc]);
+                let u = sub3(xb, xa);
+                let v = sub3(xc, xa);
+                let uxv = cross3(u, v);
+                let mut max_na = 0.0f64;
+                for idx in 0..m_non_anc {
+                    let i = non_anc_idx[idx];
+                    let d = sub3(p_arr[i], xa);
+                    let r0 = (dot3(d, u) * inv_l - q_node_tgt[idx][0]).abs();
+                    let r1 = (dot3(d, v) * inv_l - q_node_tgt[idx][1]).abs();
+                    let r2 = (dot3(d, uxv) * inv_l2 - q_node_tgt[idx][2]).abs();
+                    max_na = max_na.max(r0).max(r1).max(r2);
+                }
+                diag.max_na_res_m = max_na;
+            }
+        } else {
+            Self::recover_legged_nonfinite_cold(
+                substep_guard_entries,
+                substep_clamp_count,
+                substep_nonfinite_recoveries,
+                pos,
+                vel,
+                radii,
+                last_contact_normal_n,
+                ground_z_m,
+            );
+            diag.nonfinite_recovered = true;
+        }
+        self.clear_cached_yaw_rot();
+        diag
+    }
+
+    /// Frozen `sub == 0` target-compatibility and exact 4-term geometric residual decomposition
+    /// diagnostic (read-only on `self`, reuses `step_legged_3d_ref` substep-0 linearization).
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn diag_legged_substep0(
+        &self,
+        g: &Graph,
+        n: usize,
+        phase: f64,
+        amplitude: f64,
+        ground_z_m: f64,
+        ground_mu: f64,
+        gravity: f64,
+        sub_n: usize,
+        sweep_counts: &[usize],
+    ) -> Option<LeggedSubstep0Diag> {
+        let n = self.pos.len().min(g.nodes.len()).min(n).min(MAX_NODES);
+        if n < 5 || sub_n == 0 {
+            return None;
+        }
+        let mut work = self.clone();
+        work.ensure_legged_ready(g, n);
+        let c_ref = work.cache.as_deref()?;
+        let hot_nodes = c_ref.hot_nodes_slice();
+        let lc = c_ref.legged.as_deref()?;
+        if work.pos.len() < n
+            || work.velocity.len() < n
+            || work.lengths.len() < n
+            || work.radii.len() < n
+        {
+            return None;
+        }
+
+        let h0 = DT / 4.0;
+        let h = DT / (sub_n as f64);
+        let inv_h = 1.0 / h;
+        let grav_h = gravity * h;
+        let ratio = h0 / h;
+        let sref_scale = ratio * ratio;
+
+        let mut parents = vec![255u8; n];
+        let mut x0 = vec![[0.0f64; 3]; n];
+        let mut v0 = vec![[0.0f64; 3]; n];
+        let mut len_arr = vec![0.0f64; n];
+        let mut floor_z = vec![0.0f64; n];
+        let mut im_arr = vec![0.0f64; n];
+        let mut m_arr = vec![0.0f64; n];
+        let mut im_ih_arr = vec![0.0f64; n];
+        let mut mh_arr = vec![0.0f64; n];
+        let mut sref_e = vec![0.0f64; n];
+        let mut e_inv_den = vec![0.0f64; n];
+
+        for i in 0..n {
+            parents[i] = hot_nodes[i].parent;
+            x0[i] = work.pos[i];
+            v0[i] = work.velocity[i];
+            len_arr[i] = work.lengths[i];
+            floor_z[i] = ground_z_m + work.radii[i];
+            if lc.inline_valid {
+                let nc = lc.node_consts_inline[i];
+                im_arr[i] = nc.inv_m;
+                m_arr[i] = nc.m_eff;
+                im_ih_arr[i] = nc.im_ih;
+                mh_arr[i] = nc.mh;
+                sref_e[i] = nc.sref_edge;
+                e_inv_den[i] = nc.edge_inv_den;
+            } else {
+                im_arr[i] = lc.inv_m[i];
+                m_arr[i] = lc.m_eff[i];
+                im_ih_arr[i] = lc.im_ih[i];
+                mh_arr[i] = lc.mh[i];
+                sref_e[i] = lc.sref_edge[i];
+                e_inv_den[i] = lc.edge_inv_den[i];
+            }
+        }
+        if sub_n != 4 {
+            for i in 0..n {
+                im_ih_arr[i] = im_arr[i] * inv_h;
+                mh_arr[i] = m_arr[i] * h;
+            }
+            for i in 1..n {
+                let p = parents[i];
+                if p != 255 {
+                    let pi = usize::from(p);
+                    sref_e[i] *= sref_scale;
+                    e_inv_den[i] = 1.0 / (im_arr[i] + im_arr[pi] + sref_e[i]);
+                }
+            }
+        }
+
+        let mut max_pen = 0.0f64;
+        for i in 0..n {
+            let pen = floor_z[i] - x0[i][2];
+            if pen > max_pen {
+                max_pen = pen;
+            }
+        }
+        if max_pen > 0.0 {
+            for i in 0..n {
+                x0[i][2] += max_pen;
+            }
+        }
+        let mut g0 = vec![0.0f64; n];
+        for i in 0..n {
+            v0[i][2] -= grav_h;
+            let raw_g0 = x0[i][2] - floor_z[i];
+            g0[i] = if raw_g0 < 0.0 { 0.0 } else { raw_g0 };
+        }
+
+        let active_gait = lc.active_gait && usize::from(lc.m_non_anc) <= n;
+        let a_anc = usize::from(lc.a_anc);
+        let b_anc = usize::from(lc.b_anc);
+        let c_anc = usize::from(lc.c_anc);
+        let inv_l = 1.0 / lc.l_anc;
+        let inv_l2 = inv_l * inv_l;
+        let anc_pairs_idx = [(a_anc, b_anc), (a_anc, c_anc), (b_anc, c_anc)];
+
+        let mut q_anc_len = [0.0f64; 3];
+        let mut q_pose = vec![[0.0f64; 3]; n];
+        let mut q_node_tgt = vec![[0.0f64; 3]; n];
+        let mut non_anc_idx = vec![0usize; n];
+        let mut sref_a = [0.0f64; 3];
+        let mut a_inv_den = [0.0f64; 3];
+        let mut sref_n = vec![[0.0f64; 3]; n];
+        let mut m_non_anc = 0usize;
+
+        if active_gait {
+            if n <= 12 {
+                let mut qt12 = [[0.0f64; 3]; 12];
+                let mut nidx12 = [0usize; 12];
+                let mut sn12 = [[0.0f64; 3]; 12];
+                m_non_anc = Self::prepare_legged_ik_targets_with_q::<12>(
+                    lc,
+                    n,
+                    phase,
+                    amplitude,
+                    &mut q_anc_len,
+                    &mut qt12,
+                    &mut nidx12,
+                    &mut sref_a,
+                    &mut a_inv_den,
+                    &mut sn12,
+                    Some(&mut q_pose),
+                );
+                q_node_tgt[..m_non_anc].copy_from_slice(&qt12[..m_non_anc]);
+                non_anc_idx[..m_non_anc].copy_from_slice(&nidx12[..m_non_anc]);
+                sref_n[..m_non_anc].copy_from_slice(&sn12[..m_non_anc]);
+            } else {
+                let mut qt = vec![[0.0f64; 3]; MAX_NODES];
+                let mut nidx = vec![0usize; MAX_NODES];
+                let mut sn = vec![[0.0f64; 3]; MAX_NODES];
+                let qt_arr: &mut [[f64; 3]; MAX_NODES] = qt.as_mut_slice().try_into().unwrap();
+                let nidx_arr: &mut [usize; MAX_NODES] = nidx.as_mut_slice().try_into().unwrap();
+                let sn_arr: &mut [[f64; 3]; MAX_NODES] = sn.as_mut_slice().try_into().unwrap();
+                m_non_anc = Self::prepare_legged_ik_targets_with_q::<MAX_NODES>(
+                    lc,
+                    n,
+                    phase,
+                    amplitude,
+                    &mut q_anc_len,
+                    qt_arr,
+                    nidx_arr,
+                    &mut sref_a,
+                    &mut a_inv_den,
+                    sn_arr,
+                    Some(&mut q_pose),
+                );
+                q_node_tgt[..m_non_anc].copy_from_slice(&qt[..m_non_anc]);
+                non_anc_idx[..m_non_anc].copy_from_slice(&nidx[..m_non_anc]);
+                sref_n[..m_non_anc].copy_from_slice(&sn[..m_non_anc]);
+            }
+            if sub_n != 4 {
+                for k in 0..3 {
+                    let (ia, ib) = anc_pairs_idx[k];
+                    sref_a[k] *= sref_scale;
+                    a_inv_den[k] = 1.0 / (im_arr[ia] + im_arr[ib] + sref_a[k]);
+                }
+                for idx in 0..m_non_anc {
+                    sref_n[idx][0] *= sref_scale;
+                    sref_n[idx][1] *= sref_scale;
+                    sref_n[idx][2] *= sref_scale;
+                }
+            }
+        } else {
+            let rest_pos_slice: &[[f64; 3]] = if lc.inline_valid || lc.rest_pos.is_empty() {
+                &lc.rest_pos_inline[..n]
+            } else {
+                &lc.rest_pos[..n]
+            };
+            q_pose.copy_from_slice(rest_pos_slice);
+        }
+
+        let mut tree_edges = Vec::with_capacity(n);
+        let mut max_abs_tree_compat_err_m = 0.0f64;
+        for i in 1..n {
+            let p = parents[i];
+            if p == 255 {
+                continue;
+            }
+            let pi = usize::from(p);
+            let dq = sub3(q_pose[i], q_pose[pi]);
+            let q_dist = libm::sqrt(dot3(dq, dq));
+            let diff = q_dist - len_arr[i];
+            if diff.abs() > max_abs_tree_compat_err_m {
+                max_abs_tree_compat_err_m = diff.abs();
+            }
+            tree_edges.push(TreeEdgeCompatDiag {
+                child: i as u8,
+                parent: p,
+                q_dist_m: q_dist,
+                length_m: len_arr[i],
+                diff_m: diff,
+            });
+        }
+        let anc_pairs = std::array::from_fn(|ak| {
+            let (ia, ib) = anc_pairs_idx[ak];
+            let matched_tree_len_m = if usize::from(parents[ib]) == ia {
+                Some(len_arr[ib])
+            } else if usize::from(parents[ia]) == ib {
+                Some(len_arr[ia])
+            } else {
+                None
+            };
+            let matched_diff_m = matched_tree_len_m.map(|tlen| q_anc_len[ak] - tlen);
+            AncPairCompatDiag {
+                u: ia as u8,
+                v: ib as u8,
+                q_anc_len_m: q_anc_len[ak],
+                matched_tree_len_m,
+                matched_diff_m,
+            }
+        });
+
+        let mut e_dir = vec![[0.0f64; 3]; n];
+        let mut e_c = vec![0.0f64; n];
+        let mut a_dir = [[0.0f64; 3]; 3];
+        let mut a_c = [0.0f64; 3];
+        let mut n_d_l = vec![[0.0f64; 3]; n];
+        let mut n_vxd = vec![[0.0f64; 3]; n];
+        let mut n_dxu = vec![[0.0f64; 3]; n];
+        let mut n_c = vec![[0.0f64; 3]; n];
+        let mut n_inv_den = vec![[0.0f64; 3]; n];
+        let mut chol = vec![[0.0f64; 6]; n];
+        let mut block3_ok = vec![false; n];
+        let mut chol_fallbacks = 0u64;
+
+        let mut e_node = vec![0usize; n];
+        let mut e_dx = vec![[0.0f64; 3]; n];
+        let mut e_l = vec![0.0f64; n];
+        let mut e_mask = vec![false; n];
+        let mut batch_len = vec![1.0f64; n + 4];
+        let mut batch_inv = vec![0.0f64; n + 4];
+        let mut n_edges = 0usize;
+        let mut matched_idx = [usize::MAX; 3];
+        let mut n_um = 0usize;
+        let mut um_aks = [0usize; 3];
+        let mut um_dx = [[0.0f64; 3]; 3];
+        let mut um_l = [0.0f64; 3];
+        let mut um_mask = [false; 3];
+        for i in 1..n {
+            let p = parents[i];
+            if p == 255 {
+                continue;
+            }
+            let pi = usize::from(p);
+            let dx = sub3(x0[i], x0[pi]);
+            let l = libm::sqrt(dot3(dx, dx));
+            let mask = l > 1e-15;
+            e_node[n_edges] = i;
+            e_dx[n_edges] = dx;
+            e_l[n_edges] = l;
+            e_mask[n_edges] = mask;
+            batch_len[n_edges] = if mask { l } else { 1.0 };
+            n_edges += 1;
+        }
+        if active_gait {
+            for ak in 0..3 {
+                let (ia, ib) = anc_pairs_idx[ak];
+                let mut m_ek = usize::MAX;
+                for ek in 0..n_edges {
+                    let i = e_node[ek];
+                    if usize::from(parents[i]) == ia && i == ib {
+                        m_ek = ek;
+                        break;
+                    }
+                }
+                matched_idx[ak] = m_ek;
+                if m_ek == usize::MAX {
+                    let dx = sub3(x0[ib], x0[ia]);
+                    let l = libm::sqrt(dot3(dx, dx));
+                    let mask = l > 1e-15;
+                    um_aks[n_um] = ak;
+                    um_dx[n_um] = dx;
+                    um_l[n_um] = l;
+                    um_mask[n_um] = mask;
+                    batch_len[n_edges + n_um] = if mask { l } else { 1.0 };
+                    n_um += 1;
+                }
+            }
+        }
+        let total_inv = n_edges + n_um;
+        montgomery_batch_inv_slice(&batch_len[..total_inv], &mut batch_inv[..total_inv]);
+        for ek in 0..n_edges {
+            let i = e_node[ek];
+            if e_mask[ek] {
+                e_dir[i] = scale3(e_dx[ek], batch_inv[ek]);
+                e_c[i] = e_l[ek] - len_arr[i];
+            } else {
+                e_dir[i] = [1.0, 0.0, 0.0];
+                e_c[i] = -len_arr[i];
+            }
+        }
+
+        let mut g1i = [0.0f64; 3];
+        let mut g2i = [0.0f64; 3];
+        let mut g3i = [0.0f64; 3];
+        if active_gait {
+            for ak in 0..3 {
+                let m_ek = matched_idx[ak];
+                if m_ek != usize::MAX {
+                    let i = e_node[m_ek];
+                    a_dir[ak] = e_dir[i];
+                    a_c[ak] = if e_mask[m_ek] {
+                        e_l[m_ek] - q_anc_len[ak]
+                    } else {
+                        -q_anc_len[ak]
+                    };
+                }
+            }
+            for u_i in 0..n_um {
+                let ak = um_aks[u_i];
+                if um_mask[u_i] {
+                    a_dir[ak] = scale3(um_dx[u_i], batch_inv[n_edges + u_i]);
+                    a_c[ak] = um_l[u_i] - q_anc_len[ak];
+                } else {
+                    a_dir[ak] = [1.0, 0.0, 0.0];
+                    a_c[ak] = -q_anc_len[ak];
+                }
+            }
+            let (xa, xb, xc) = (x0[a_anc], x0[b_anc], x0[c_anc]);
+            let u = sub3(xb, xa);
+            let v = sub3(xc, xa);
+            let uxv = cross3(u, v);
+            g1i = scale3(u, inv_l);
+            g2i = scale3(v, inv_l);
+            g3i = scale3(uxv, inv_l2);
+            let g1i2 = dot3(g1i, g1i);
+            let g2i2 = dot3(g2i, g2i);
+            let g3i2 = dot3(g3i, g3i);
+            let im_a = im_arr[a_anc];
+            let im_b = im_arr[b_anc];
+            let im_c = im_arr[c_anc];
+            let mut base_na = 0usize;
+            while base_na < m_non_anc {
+                let k_na = (m_non_anc - base_na).min(MAX_NON_ANC);
+                let mut d_buf = [1.0f64; 3 * MAX_NON_ANC];
+                let mut inv_buf = [0.0f64; 3 * MAX_NON_ANC];
+                for j in 0..k_na {
+                    let idx = base_na + j;
+                    let i = non_anc_idx[idx];
+                    let im_i = im_arr[i];
+                    let d = sub3(x0[i], xa);
+                    let dl = scale3(d, inv_l);
+                    let vxd = scale3(cross3(v, d), inv_l2);
+                    let dxu = scale3(cross3(d, u), inv_l2);
+                    n_d_l[idx] = dl;
+                    n_vxd[idx] = vxd;
+                    n_dxu[idx] = dxu;
+                    n_c[idx][0] = dot3(d, u) * inv_l - q_node_tgt[idx][0];
+                    n_c[idx][1] = dot3(d, v) * inv_l - q_node_tgt[idx][1];
+                    n_c[idx][2] = dot3(d, uxv) * inv_l2 - q_node_tgt[idx][2];
+                    let g1a = scale3(add3(g1i, dl), -1.0);
+                    let g2a = scale3(add3(g2i, dl), -1.0);
+                    let g3a = scale3(add3(add3(g3i, vxd), dxu), -1.0);
+                    let dl2 = dot3(dl, dl);
+                    let s0 = im_i * g1i2 + im_b * dl2 + im_a * dot3(g1a, g1a);
+                    let s1 = im_i * g2i2 + im_c * dl2 + im_a * dot3(g2a, g2a);
+                    let s2 = im_i * g3i2
+                        + im_b * dot3(vxd, vxd)
+                        + im_c * dot3(dxu, dxu)
+                        + im_a * dot3(g3a, g3a);
+                    let a00 = s0 + sref_n[idx][0];
+                    let a11 = s1 + sref_n[idx][1];
+                    let a22 = s2 + sref_n[idx][2];
+                    d_buf[3 * j] = a00;
+                    d_buf[3 * j + 1] = a11;
+                    d_buf[3 * j + 2] = a22;
+                    let a01 = im_i * dot3(g1i, g2i) + im_a * dot3(g1a, g2a);
+                    let a02 = im_i * dot3(g1i, g3i) + im_b * dot3(dl, vxd) + im_a * dot3(g1a, g3a);
+                    let a12 = im_i * dot3(g2i, g3i) + im_c * dot3(dl, dxu) + im_a * dot3(g2a, g3a);
+                    let mut ok = a00 > 1e-30
+                        && a00.is_finite()
+                        && a11.is_finite()
+                        && a22.is_finite()
+                        && a01.is_finite()
+                        && a02.is_finite()
+                        && a12.is_finite();
+                    if ok {
+                        let inv_l00 = 1.0 / libm::sqrt(a00);
+                        let l10 = a01 * inv_l00;
+                        let l20 = a02 * inv_l00;
+                        let d1 = a11 - l10 * l10;
+                        ok = d1 > 1e-30 && d1.is_finite() && inv_l00.is_finite();
+                        if ok {
+                            let inv_l11 = 1.0 / libm::sqrt(d1);
+                            let l21 = (a12 - l20 * l10) * inv_l11;
+                            let d2 = a22 - l20 * l20 - l21 * l21;
+                            ok = d2 > 1e-30 && d2.is_finite() && inv_l11.is_finite();
+                            if ok {
+                                let inv_l22 = 1.0 / libm::sqrt(d2);
+                                let vals = [inv_l00, inv_l11, inv_l22, l10, l20, l21];
+                                if vals.iter().all(|v| v.is_finite()) {
+                                    chol[idx] = vals;
+                                    block3_ok[idx] = true;
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                        }
+                    }
+                    if !ok {
+                        block3_ok[idx] = false;
+                        chol_fallbacks += 1;
+                    }
+                }
+                montgomery_batch_inv_slice(&d_buf[..3 * k_na], &mut inv_buf[..3 * k_na]);
+                for j in 0..k_na {
+                    let idx = base_na + j;
+                    n_inv_den[idx] = [inv_buf[3 * j], inv_buf[3 * j + 1], inv_buf[3 * j + 2]];
+                }
+                base_na += k_na;
+            }
+        }
+
+        let eval_na_c = |poses: &[[f64; 3]], node_i: usize, idx: usize, row: usize| -> f64 {
+            let u = sub3(poses[b_anc], poses[a_anc]);
+            let v = sub3(poses[c_anc], poses[a_anc]);
+            let d = sub3(poses[node_i], poses[a_anc]);
+            match row {
+                0 => dot3(d, u) * inv_l - q_node_tgt[idx][0],
+                1 => dot3(d, v) * inv_l - q_node_tgt[idx][1],
+                _ => dot3(d, cross3(u, v)) * inv_l2 - q_node_tgt[idx][2],
+            }
+        };
+
+        let mut sweeps_out = Vec::with_capacity(2 * sweep_counts.len());
+        for &block3_na in &[false, true] {
+            for &sweeps in sweep_counts {
+                let mut v_arr = v0.clone();
+                let mut lam_e = vec![0.0f64; n];
+                let mut lam_a = [0.0f64; 3];
+                let mut lam_n = vec![[0.0f64; 3]; n];
+                let mut lam_cn = vec![0.0f64; n];
+                let mut lam_ct = vec![[0.0f64; 2]; n];
+
+                for _sw in 0..sweeps {
+                    for i in 1..n {
+                        let p = parents[i];
+                        if p == 255 {
+                            continue;
+                        }
+                        let pi = usize::from(p);
+                        let ed = e_dir[i];
+                        let jv = dot3(ed, sub3(v_arr[i], v_arr[pi]));
+                        let dl = -(e_c[i] + h * jv + sref_e[i] * lam_e[i]) * e_inv_den[i];
+                        lam_e[i] += dl;
+                        let sci = im_ih_arr[i] * dl;
+                        let scp = im_ih_arr[pi] * dl;
+                        for d_k in 0..3 {
+                            v_arr[i][d_k] += sci * ed[d_k];
+                            v_arr[pi][d_k] -= scp * ed[d_k];
+                        }
+                    }
+                    if active_gait {
+                        for idx_a in 0..3 {
+                            let (ia, ib) = anc_pairs_idx[idx_a];
+                            let ad = a_dir[idx_a];
+                            let jv = dot3(ad, sub3(v_arr[ib], v_arr[ia]));
+                            let dl = -(a_c[idx_a] + h * jv + sref_a[idx_a] * lam_a[idx_a])
+                                * a_inv_den[idx_a];
+                            lam_a[idx_a] += dl;
+                            let scb = im_ih_arr[ib] * dl;
+                            let sca = im_ih_arr[ia] * dl;
+                            for d_k in 0..3 {
+                                v_arr[ib][d_k] += scb * ad[d_k];
+                                v_arr[ia][d_k] -= sca * ad[d_k];
+                            }
+                        }
+                        let mut va = v_arr[a_anc];
+                        let mut vb = v_arr[b_anc];
+                        let mut vc = v_arr[c_anc];
+                        let imh_a = im_ih_arr[a_anc];
+                        let imh_b = im_ih_arr[b_anc];
+                        let imh_c = im_ih_arr[c_anc];
+                        for idx in 0..m_non_anc {
+                            let i = non_anc_idx[idx];
+                            let mut vi = v_arr[i];
+                            let imh_i = im_ih_arr[i];
+                            let dl_v = n_d_l[idx];
+                            let al = sref_n[idx];
+                            let vxd = n_vxd[idx];
+                            let dxu = n_dxu[idx];
+                            if block3_na && block3_ok[idx] {
+                                let jv1 = dot3(g1i, sub3(vi, va)) + dot3(dl_v, sub3(vb, va));
+                                let jv2 = dot3(g2i, sub3(vi, va)) + dot3(dl_v, sub3(vc, va));
+                                let jv3 = dot3(g3i, sub3(vi, va))
+                                    + dot3(vxd, sub3(vb, va))
+                                    + dot3(dxu, sub3(vc, va));
+                                let rhs0 = -(n_c[idx][0] + h * jv1 + al[0] * lam_n[idx][0]);
+                                let rhs1 = -(n_c[idx][1] + h * jv2 + al[1] * lam_n[idx][1]);
+                                let rhs2 = -(n_c[idx][2] + h * jv3 + al[2] * lam_n[idx][2]);
+                                let [inv_l00, inv_l11, inv_l22, l10, l20, l21] = chol[idx];
+                                let y0 = rhs0 * inv_l00;
+                                let y1 = (rhs1 - l10 * y0) * inv_l11;
+                                let y2 = (rhs2 - l20 * y0 - l21 * y1) * inv_l22;
+                                let dl2 = y2 * inv_l22;
+                                let dl1 = (y1 - l21 * dl2) * inv_l11;
+                                let dl0 = (y0 - l10 * dl1 - l20 * dl2) * inv_l00;
+                                lam_n[idx][0] += dl0;
+                                lam_n[idx][1] += dl1;
+                                lam_n[idx][2] += dl2;
+                                let fi = add3(add3(scale3(g1i, dl0), scale3(g2i, dl1)), scale3(g3i, dl2));
+                                let fb = add3(scale3(dl_v, dl0), scale3(vxd, dl2));
+                                let fc = add3(scale3(dl_v, dl1), scale3(dxu, dl2));
+                                let fa = scale3(add3(add3(fi, fb), fc), -1.0);
+                                for d_k in 0..3 {
+                                    vi[d_k] += imh_i * fi[d_k];
+                                    vb[d_k] += imh_b * fb[d_k];
+                                    vc[d_k] += imh_c * fc[d_k];
+                                    va[d_k] += imh_a * fa[d_k];
+                                }
+                            } else {
+                                let inv_d = n_inv_den[idx];
+                                let jv1 = dot3(g1i, sub3(vi, va)) + dot3(dl_v, sub3(vb, va));
+                                let dl1 = -(n_c[idx][0] + h * jv1 + al[0] * lam_n[idx][0]) * inv_d[0];
+                                lam_n[idx][0] += dl1;
+                                let (si1, sb1, sa1) = (imh_i * dl1, imh_b * dl1, imh_a * dl1);
+                                for d_k in 0..3 {
+                                    vi[d_k] += si1 * g1i[d_k];
+                                    vb[d_k] += sb1 * dl_v[d_k];
+                                    va[d_k] -= sa1 * (g1i[d_k] + dl_v[d_k]);
+                                }
+                                let jv2 = dot3(g2i, sub3(vi, va)) + dot3(dl_v, sub3(vc, va));
+                                let dl2 = -(n_c[idx][1] + h * jv2 + al[1] * lam_n[idx][1]) * inv_d[1];
+                                lam_n[idx][1] += dl2;
+                                let (si2, sc2, sa2) = (imh_i * dl2, imh_c * dl2, imh_a * dl2);
+                                for d_k in 0..3 {
+                                    vi[d_k] += si2 * g2i[d_k];
+                                    vc[d_k] += sc2 * dl_v[d_k];
+                                    va[d_k] -= sa2 * (g2i[d_k] + dl_v[d_k]);
+                                }
+                                let jv3 = dot3(g3i, sub3(vi, va))
+                                    + dot3(vxd, sub3(vb, va))
+                                    + dot3(dxu, sub3(vc, va));
+                                let dl3 = -(n_c[idx][2] + h * jv3 + al[2] * lam_n[idx][2]) * inv_d[2];
+                                lam_n[idx][2] += dl3;
+                                let (si3, sb3, sc3, sa3) = (imh_i * dl3, imh_b * dl3, imh_c * dl3, imh_a * dl3);
+                                for d_k in 0..3 {
+                                    vi[d_k] += si3 * g3i[d_k];
+                                    vb[d_k] += sb3 * vxd[d_k];
+                                    vc[d_k] += sc3 * dxu[d_k];
+                                    va[d_k] -= sa3 * ((g3i[d_k] + vxd[d_k]) + dxu[d_k]);
+                                }
+                            }
+                            v_arr[i] = vi;
+                        }
+                        v_arr[a_anc] = va;
+                        v_arr[b_anc] = vb;
+                        v_arr[c_anc] = vc;
+                    }
+                    for i in 0..n {
+                        let gi = g0[i] + h * v_arr[i][2];
+                        let old_ln = lam_cn[i];
+                        let new_ln = select_max(old_ln - gi * m_arr[i], 0.0);
+                        let dln = new_ln - old_ln;
+                        if dln != 0.0 {
+                            lam_cn[i] = new_ln;
+                            v_arr[i][2] += im_ih_arr[i] * dln;
+                        }
+                        if ground_mu > 0.0 {
+                            if new_ln > 0.0 {
+                                let mut tx = lam_ct[i][0] - mh_arr[i] * v_arr[i][0];
+                                let mut ty = lam_ct[i][1] - mh_arr[i] * v_arr[i][1];
+                                let lim = ground_mu * new_ln;
+                                let tn2 = tx * tx + ty * ty;
+                                if tn2 > lim * lim && tn2 > 1e-60 {
+                                    let s = lim / libm::sqrt(tn2);
+                                    tx *= s;
+                                    ty *= s;
+                                }
+                                let dtx = tx - lam_ct[i][0];
+                                let dty = ty - lam_ct[i][1];
+                                lam_ct[i][0] = tx;
+                                lam_ct[i][1] = ty;
+                                let sc = im_ih_arr[i];
+                                v_arr[i][0] += sc * dtx;
+                                v_arr[i][1] += sc * dty;
+                            } else if lam_ct[i][0] != 0.0 || lam_ct[i][1] != 0.0 {
+                                let sc = im_ih_arr[i];
+                                v_arr[i][0] -= sc * lam_ct[i][0];
+                                v_arr[i][1] -= sc * lam_ct[i][1];
+                                lam_ct[i][0] = 0.0;
+                                lam_ct[i][1] = 0.0;
+                            }
+                        }
+                    }
+                }
+
+                let mut x_star = vec![[0.0f64; 3]; n];
+                let mut x_plus = vec![[0.0f64; 3]; n];
+                let mut max_ground_pen_m = 0.0f64;
+                for i in 0..n {
+                    let sx = x0[i][0] + h * v_arr[i][0];
+                    let sy = x0[i][1] + h * v_arr[i][1];
+                    let sz = x0[i][2] + h * v_arr[i][2];
+                    x_star[i] = [sx, sy, sz];
+                    let pen = floor_z[i] - sz;
+                    if pen > max_ground_pen_m {
+                        max_ground_pen_m = pen;
+                    }
+                    x_plus[i] = [sx, sy, if sz < floor_z[i] { floor_z[i] } else { sz }];
+                }
+
+                let mut max_abs_edge_r = 0.0f64;
+                let mut max_edge_c_plus = 0.0f64;
+                for i in 1..n {
+                    let p = parents[i];
+                    if p == 255 {
+                        continue;
+                    }
+                    let pi = usize::from(p);
+                    let dxp = sub3(x_plus[i], x_plus[pi]);
+                    let cp = (libm::sqrt(dot3(dxp, dxp)) - len_arr[i]).abs();
+                    if cp > max_edge_c_plus {
+                        max_edge_c_plus = cp;
+                    }
+                    let jv = dot3(e_dir[i], sub3(v_arr[i], v_arr[pi]));
+                    let r_e = (e_c[i] + h * jv + sref_e[i] * lam_e[i]).abs();
+                    if r_e > max_abs_edge_r {
+                        max_abs_edge_r = r_e;
+                    }
+                }
+
+                let mut max_abs_anc_r = 0.0f64;
+                let mut max_anc_c_plus = 0.0f64;
+                let mut max_abs_na_r = 0.0f64;
+                let mut worst_node = 0u8;
+                let mut worst_row = 0u8;
+                let mut worst_abs_c = -1.0f64;
+                let mut worst_c_plus = 0.0f64;
+                let mut worst_r_alg = 0.0f64;
+                let mut worst_neg_s_lam = 0.0f64;
+                let mut worst_lin_err = 0.0f64;
+                let mut worst_floor_err = 0.0f64;
+                let mut worst_id_err = 0.0f64;
+
+                if active_gait {
+                    for ak in 0..3 {
+                        let (ia, ib) = anc_pairs_idx[ak];
+                        let dxp = sub3(x_plus[ib], x_plus[ia]);
+                        let cp = (libm::sqrt(dot3(dxp, dxp)) - q_anc_len[ak]).abs();
+                        if cp > max_anc_c_plus {
+                            max_anc_c_plus = cp;
+                        }
+                        let jv = dot3(a_dir[ak], sub3(v_arr[ib], v_arr[ia]));
+                        let r_a = (a_c[ak] + h * jv + sref_a[ak] * lam_a[ak]).abs();
+                        if r_a > max_abs_anc_r {
+                            max_abs_anc_r = r_a;
+                        }
+                    }
+                    let va = v_arr[a_anc];
+                    let vb = v_arr[b_anc];
+                    let vc = v_arr[c_anc];
+                    for idx in 0..m_non_anc {
+                        let i = non_anc_idx[idx];
+                        let vi = v_arr[i];
+                        let jvs = [
+                            dot3(g1i, sub3(vi, va)) + dot3(n_d_l[idx], sub3(vb, va)),
+                            dot3(g2i, sub3(vi, va)) + dot3(n_d_l[idx], sub3(vc, va)),
+                            dot3(g3i, sub3(vi, va))
+                                + dot3(n_vxd[idx], sub3(vb, va))
+                                + dot3(n_dxu[idx], sub3(vc, va)),
+                        ];
+                        for row in 0..3 {
+                            let c0 = n_c[idx][row];
+                            let s_lam = sref_n[idx][row] * lam_n[idx][row];
+                            let r_alg = c0 + h * jvs[row] + s_lam;
+                            if r_alg.abs() > max_abs_na_r {
+                                max_abs_na_r = r_alg.abs();
+                            }
+                            let c_star = eval_na_c(&x_star, i, idx, row);
+                            let c_plus = eval_na_c(&x_plus, i, idx, row);
+                            let neg_s_lam = -s_lam;
+                            let lin_err = c_star - c0 - h * jvs[row];
+                            let floor_err = c_plus - c_star;
+                            let id_err = (c_plus - (r_alg + neg_s_lam + lin_err + floor_err)).abs();
+                            if c_plus.abs() > worst_abs_c {
+                                worst_abs_c = c_plus.abs();
+                                worst_node = i as u8;
+                                worst_row = row as u8;
+                                worst_c_plus = c_plus;
+                                worst_r_alg = r_alg;
+                                worst_neg_s_lam = neg_s_lam;
+                                worst_lin_err = lin_err;
+                                worst_floor_err = floor_err;
+                                worst_id_err = id_err;
+                            }
+                        }
+                    }
+                }
+
+                sweeps_out.push(FrozenSubstepSweepDiag {
+                    block3_na,
+                    sweeps,
+                    node: worst_node,
+                    row: worst_row,
+                    c_x_plus: worst_c_plus,
+                    r_alg: worst_r_alg,
+                    neg_s_lam: worst_neg_s_lam,
+                    lin_err: worst_lin_err,
+                    floor_err: worst_floor_err,
+                    identity_err: worst_id_err,
+                    max_abs_edge_r,
+                    max_abs_anc_r,
+                    max_abs_na_r,
+                    max_edge_c_plus,
+                    max_anc_c_plus,
+                    max_ground_pen_m,
+                    sum_normal_n: lam_cn[..n].iter().sum::<f64>() * inv_h * inv_h,
+                    block3_fallbacks: if block3_na { chol_fallbacks } else { 0 },
+                });
+            }
+        }
+
+        Some(LeggedSubstep0Diag {
+            tree_edges,
+            max_abs_tree_compat_err_m,
+            anc_pairs,
+            sweeps: sweeps_out,
+        })
     }
 
     /// 1-hinge symmetric scallop hydrodynamic test harness (hinge `0`, symmetric flaps `1` & `2`).
@@ -14842,6 +19513,66 @@ impl Mechanics {
         )
         .0
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TreeEdgeCompatDiag {
+    pub child: u8,
+    pub parent: u8,
+    pub q_dist_m: f64,
+    pub length_m: f64,
+    pub diff_m: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AncPairCompatDiag {
+    pub u: u8,
+    pub v: u8,
+    pub q_anc_len_m: f64,
+    pub matched_tree_len_m: Option<f64>,
+    pub matched_diff_m: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FrozenSubstepSweepDiag {
+    pub block3_na: bool,
+    pub sweeps: usize,
+    pub node: u8,
+    pub row: u8,
+    pub c_x_plus: f64,
+    pub r_alg: f64,
+    pub neg_s_lam: f64,
+    pub lin_err: f64,
+    pub floor_err: f64,
+    pub identity_err: f64,
+    pub max_abs_edge_r: f64,
+    pub max_abs_anc_r: f64,
+    pub max_abs_na_r: f64,
+    pub max_edge_c_plus: f64,
+    pub max_anc_c_plus: f64,
+    pub max_ground_pen_m: f64,
+    pub sum_normal_n: f64,
+    pub block3_fallbacks: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LeggedSubstep0Diag {
+    pub tree_edges: Vec<TreeEdgeCompatDiag>,
+    pub max_abs_tree_compat_err_m: f64,
+    pub anc_pairs: [AncPairCompatDiag; 3],
+    pub sweeps: Vec<FrozenSubstepSweepDiag>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LeggedRefDiag {
+    pub final_normal_n: f64,
+    pub avg_normal_n: f64,
+    pub max_edge_res_m: f64,
+    pub max_anc_res_m: f64,
+    pub max_na_res_m: f64,
+    pub max_ground_pen_m: f64,
+    pub block3_fallbacks: u64,
+    pub nonfinite_recovered: bool,
 }
 
 #[cfg(test)]
@@ -15464,7 +20195,7 @@ mod tests {
         m.ensure_cache(&g, 3);
         let (nodes, inv_mt) = {
             let c = m.cache.as_deref().unwrap();
-            (c.hot_nodes_inline, c.inv_total_mass)
+            (c.nodes.hot_nodes_inline, c.inv_total_mass)
         };
         clamp_substep_rel_cold(
             &mut m.substep_guard_entries,
@@ -15858,8 +20589,8 @@ mod tests {
                                 );
                             }
                         }
-                        let cr_s = ms.cached_rot.expect("scalar cached_rot populated");
-                        let cr_p = mp.cached_rot.expect("pair cached_rot populated");
+                        let cr_s = *ms.cached_rot.as_deref().expect("scalar cached_rot populated");
+                        let cr_p = *mp.cached_rot.as_deref().expect("pair cached_rot populated");
                         for r in 0..3 {
                             for c in 0..3 {
                                 assert_eq!(
@@ -15982,8 +20713,8 @@ mod tests {
                         }
                     }
                     assert_eq!(
-                        mp.cached_rot.map(|m| m.map(|r| r.map(f64::to_bits))),
-                        ms.cached_rot.map(|m| m.map(|r| r.map(f64::to_bits))),
+                        mp.cached_rot.as_deref().map(|m| m.map(|r| r.map(f64::to_bits))),
+                        ms.cached_rot.as_deref().map(|m| m.map(|r| r.map(f64::to_bits))),
                         "{label} {tag} t={tick} cached_rot"
                     );
                 }
@@ -16232,7 +20963,7 @@ mod tests {
             let mut base = Mechanics::from_graph(g, [0.0; 3]);
             base.swim_pitched = rest_body_axis(g, n)[2].abs() > 0.5;
             base.ensure_cache(g, n);
-            let ts = base.cache.as_deref().unwrap().turn_sign;
+            let ts = base.cache.as_deref().unwrap().geom.turn_sign;
             assert!(ts == 1.0 || ts == -1.0);
 
             let run_24 = |turn_cmd: f64| -> f64 {
@@ -16312,8 +21043,8 @@ mod tests {
             assert_eq!(rw.1.map(f64::to_bits), rr.1.map(f64::to_bits));
         }
         assert_eq!(
-            warm.cached_rot.map(|m| m.map(|r| r.map(f64::to_bits))),
-            restored.cached_rot.map(|m| m.map(|r| r.map(f64::to_bits)))
+            warm.cached_rot.as_deref().map(|m| m.map(|r| r.map(f64::to_bits))),
+            restored.cached_rot.as_deref().map(|m| m.map(|r| r.map(f64::to_bits)))
         );
         for i in 0..n {
             for d in 0..3 {
@@ -16384,8 +21115,8 @@ mod tests {
             restored.cache.as_deref().unwrap().last_yaw.map(f64::to_bits)
         );
         assert_eq!(
-            warm.cached_rot.map(|m| m.map(|r| r.map(f64::to_bits))),
-            restored.cached_rot.map(|m| m.map(|r| r.map(f64::to_bits)))
+            warm.cached_rot.as_deref().map(|m| m.map(|r| r.map(f64::to_bits))),
+            restored.cached_rot.as_deref().map(|m| m.map(|r| r.map(f64::to_bits)))
         );
     }
 
@@ -16653,9 +21384,9 @@ mod tests {
         m3.ensure_cache(&graph3, 3);
         let c3 = m3.cache.as_deref().unwrap();
         assert!(
-            libm::sin(c3.rest_fwd).abs() < 1e-3,
+            libm::sin(c3.geom.rest_fwd).abs() < 1e-3,
             "chain_3node rest_fwd={} rad polluted by lateral wobble",
-            c3.rest_fwd
+            c3.geom.rest_fwd
         );
         for (hi, hm) in c3.hinge_meta_slice().iter().enumerate() {
             assert!(
@@ -16783,8 +21514,8 @@ mod tests {
             m_grow.append_with_yaw(&graph5, [0.0; 3], 0.0);
             m_grow.ensure_cache(&graph5, k);
             let c = m_grow.cache.as_deref().unwrap();
-            assert!(c.rest_fwd.is_finite() && c.turn_sign.is_finite());
-            rf_ts_by_n.push((k, c.rest_fwd.to_bits(), c.turn_sign.to_bits()));
+            assert!(c.geom.rest_fwd.is_finite() && c.geom.turn_sign.is_finite());
+            rf_ts_by_n.push((k, c.geom.rest_fwd.to_bits(), c.geom.turn_sign.to_bits()));
         }
         // Repeated lookup at n=5 (hitting L1/L2) must return bit-identical (rest_fwd, turn_sign).
         let mut m_repeat = Mechanics::from_graph(&graph5, [0.0; 3]);
@@ -16792,8 +21523,8 @@ mod tests {
         m_repeat.ensure_cache(&graph5, 5);
         let c5_grow = m_grow.cache.as_deref().unwrap();
         let c5_rep = m_repeat.cache.as_deref().unwrap();
-        assert_eq!(c5_grow.rest_fwd.to_bits(), c5_rep.rest_fwd.to_bits());
-        assert_eq!(c5_grow.turn_sign.to_bits(), c5_rep.turn_sign.to_bits());
+        assert_eq!(c5_grow.geom.rest_fwd.to_bits(), c5_rep.geom.rest_fwd.to_bits());
+        assert_eq!(c5_grow.geom.turn_sign.to_bits(), c5_rep.geom.turn_sign.to_bits());
         assert_eq!(rf_ts_by_n.len(), 5);
     }
 
@@ -17938,11 +22669,11 @@ mod tests {
             twin.ensure_cache(&g, g.nodes.len());
             let cm = m.cache.as_deref().unwrap();
             assert!(
-                cm.has_hub_edges && cm.has_jacobi_hinges && cm.has_jacobi_struts,
+                cm.geom.has_hub_edges && cm.geom.has_jacobi_hinges && cm.geom.has_jacobi_struts,
                 "expected Jacobi flags on deg-{k_touch} star+struts: hub={} h={} s={}",
-                cm.has_hub_edges,
-                cm.has_jacobi_hinges,
-                cm.has_jacobi_struts
+                cm.geom.has_hub_edges,
+                cm.geom.has_jacobi_hinges,
+                cm.geom.has_jacobi_struts
             );
             test_zero_momentum_transverse_kick(&mut m, 1e-4);
             let ke0 = m.kinetic_energy_j();
@@ -18065,13 +22796,13 @@ mod tests {
             s1.ensure_cache(&g, n);
             if label == "star4_ring" {
                 let c = s0.cache.as_deref().unwrap();
-                assert!(c.has_hub_edges && c.has_jacobi_hinges && !c.has_jacobi_struts);
+                assert!(c.geom.has_hub_edges && c.geom.has_jacobi_hinges && !c.geom.has_jacobi_struts);
             } else if label == "star4_ring_struts" {
                 let c = s0.cache.as_deref().unwrap();
-                assert!(c.has_hub_edges && c.has_jacobi_hinges && c.has_jacobi_struts);
+                assert!(c.geom.has_hub_edges && c.geom.has_jacobi_hinges && c.geom.has_jacobi_struts);
             } else if label == "shared_hip_branch" {
                 let c = s0.cache.as_deref().unwrap();
-                assert!(c.has_hub_edges && c.has_jacobi_hinges);
+                assert!(c.geom.has_hub_edges && c.geom.has_jacobi_hinges);
             }
             let pk0 = s0
                 .pelagic_pair_keys(&g, n, env_sub.ground_z_m, env_sub.sea_level_m)
@@ -18081,7 +22812,7 @@ mod tests {
                 .expect("expected valid pelagic_pair_keys on lane 1");
             assert_eq!(pk0, pk1, "{label}: pair keys diverged");
             if mode >= 1 {
-                assert!(s0.cache.as_deref().unwrap().has_3d_rest);
+                assert!(s0.cache.as_deref().unwrap().geom.has_3d_rest);
             }
 
             let mut p0_pre = s0.clone();
@@ -18347,8 +23078,8 @@ mod tests {
                         }
                     }
                     assert_eq!(
-                        mq.cached_rot.map(|m| m.map(|r| r.map(f64::to_bits))),
-                        ms.cached_rot.map(|m| m.map(|r| r.map(f64::to_bits))),
+                        mq.cached_rot.as_deref().map(|m| m.map(|r| r.map(f64::to_bits))),
+                        ms.cached_rot.as_deref().map(|m| m.map(|r| r.map(f64::to_bits))),
                         "{label} lane{l} t={tick} cached_rot"
                     );
                     assert_eq!(
@@ -18763,7 +23494,7 @@ mod tests {
                     return None;
                 }
             }
-            let sig_128 = ms[0].cache.as_deref().unwrap().topo_sig_128;
+            let sig_128 = ms[0].cache.as_deref().unwrap().geom.topo_sig_128;
             if seen_sigs.contains(&sig_128) {
                 return None;
             }
@@ -19784,8 +24515,8 @@ mod tests {
                         }
                     }
                     assert_eq!(
-                        mq.cached_rot.map(|m| m.map(|r| r.map(f64::to_bits))),
-                        ms.cached_rot.map(|m| m.map(|r| r.map(f64::to_bits))),
+                        mq.cached_rot.as_deref().map(|m| m.map(|r| r.map(f64::to_bits))),
+                        ms.cached_rot.as_deref().map(|m| m.map(|r| r.map(f64::to_bits))),
                         "{label} l{l} t{tick} cached_rot"
                     );
                     assert_eq!(mq.substep_guard_entries, ms.substep_guard_entries);
@@ -19846,7 +24577,7 @@ mod tests {
             } else {
                 0
             };
-            let is_hydro = ms[0].cache.as_deref().unwrap().any_hydro;
+            let is_hydro = ms[0].cache.as_deref().unwrap().geom.any_hydro;
             let qs_out = assert_quad_bit_exact(
                 label, g, ms, [&land_envs[0], &land_envs[1], &land_envs[2], &land_envs[3]],
                 cpgs, scales, turns, 32,
@@ -21068,6 +25799,158 @@ mod tests {
             let c_six = m_six.center();
             assert!(c_six[0].is_finite() && c_six[1].is_finite() && c_six[2].is_finite());
             assert!((c_six[2] - 1.7e308).abs() / 1.7e308 < 1e-12);
+        }
+    }
+
+    #[test]
+    fn legged_oct_avx2_0ulp_parity_with_scalar() {
+        let fixtures = eight_form_fixtures();
+        let make_legged = |g: &Graph, n: usize, pos: [f64; 3], yaw: f64| -> Mechanics {
+            let mut m = Mechanics::default();
+            m.swim_pitched = rest_body_axis(g, n)[2].abs() > 0.5;
+            for _ in 0..n {
+                m.append_with_yaw(g, [0.0; 3], 0.0);
+            }
+            m.align_legged_upright(g, yaw);
+            m.translate(pos);
+            m
+        };
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = crate::simd4::avx2_available();
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 = false;
+
+        let g5 = develop(&fixtures[5].1, 1.0, 0.0);
+        let g4 = develop(&fixtures[4].1, 1.0, 0.0);
+
+        let init_8: [Mechanics; 8] = [
+            make_legged(&g5, 6, [0.0, 0.0, 2.008], 0.1),
+            make_legged(&g5, 6, [0.1, -0.05, 2.12], 0.8),
+            make_legged(&g5, 6, [-0.12, 0.07, 2.004], 1.7),
+            make_legged(&g5, 6, [0.04, 0.11, 1.996], -0.5),
+            make_legged(&g5, 6, [0.22, -0.14, 2.006], 2.4),
+            make_legged(&g5, 6, [-0.18, 0.02, 4.2], -1.2),
+            make_legged(&g5, 6, [0.07, 0.19, 2.002], 0.6),
+            make_legged(&g5, 6, [-0.05, -0.21, 2.015], -2.3),
+        ];
+        let mut ss = init_8.clone();
+        let mut os = init_8;
+        for v in os[1].velocity.iter_mut().take(6) {
+            *v = [-0.0, -0.0, 0.04];
+        }
+        ss[1].velocity = os[1].velocity.clone();
+        os[2].pos[2][0] = f64::NAN;
+        ss[2].pos[2][0] = f64::NAN;
+        os[6].pos[4][1] = f64::NAN;
+        ss[6].pos[4][1] = f64::NAN;
+
+        let phases0 = [0.1, 1.0, 2.1, 3.0, 0.6, 1.9, 2.7, 4.1];
+        let amps = [0.85, 0.65, 0.90, 0.50, 0.78, 0.88, 0.70, 0.95];
+        let mus = [0.78, 0.0, 0.78, 0.78, 0.0, 0.78, 0.78, 0.65];
+        let gzs = [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0];
+        let mut scratch = QuadAvx2Scratch::new_boxed();
+
+        for tick in 0..8 {
+            let mut rs = Vec::with_capacity(8);
+            let mut ph = [0.0f64; 8];
+            for l in 0..8 {
+                ph[l] = phases0[l] + 0.19 * tick as f64;
+                rs.push(ss[l].step_legged_3d_bounds(&g5, ph[l], amps[l], mus[l], 9.81, gzs[l]));
+            }
+            let mut ro = [([0.0; 3], None, 0.0, 0.0, 0.0); 8];
+            let [o0, o1, o2, o3, o4, o5, o6, o7] = &mut os;
+            let mut lanes = [
+                (o0, &g5, ph[0], amps[0], mus[0], 9.81, gzs[0]),
+                (o1, &g5, ph[1], amps[1], mus[1], 9.81, gzs[1]),
+                (o2, &g5, ph[2], amps[2], mus[2], 9.81, gzs[2]),
+                (o3, &g5, ph[3], amps[3], mus[3], 9.81, gzs[3]),
+                (o4, &g5, ph[4], amps[4], mus[4], 9.81, gzs[4]),
+                (o5, &g5, ph[5], amps[5], mus[5], 9.81, gzs[5]),
+                (o6, &g5, ph[6], amps[6], mus[6], 9.81, gzs[6]),
+                (o7, &g5, ph[7], amps[7], mus[7], 9.81, gzs[7]),
+            ];
+            Mechanics::step_legged_3d_oct_bounds_prevalidated_with_scratch_mode(
+                &mut lanes,
+                &mut ro,
+                &mut scratch,
+                use_avx2,
+            );
+            for l in 0..8 {
+                for d in 0..3 {
+                    assert_eq!(ro[l].0[d].to_bits(), rs[l].0[d].to_bits(), "oct t={tick} l={l} d={d}");
+                }
+                assert_eq!(ro[l].1.map(f64::to_bits), rs[l].1.map(f64::to_bits));
+                assert_eq!(ro[l].2.to_bits(), rs[l].2.to_bits());
+                assert_eq!(ro[l].3.to_bits(), rs[l].3.to_bits());
+                assert_eq!(ro[l].4.to_bits(), rs[l].4.to_bits());
+                assert_eq!(os[l].last_contact_normal_n.to_bits(), ss[l].last_contact_normal_n.to_bits());
+                assert_eq!(os[l].substep_nonfinite_recoveries, ss[l].substep_nonfinite_recoveries);
+                for k in 0..6 {
+                    for d in 0..3 {
+                        assert_eq!(os[l].pos[k][d].to_bits(), ss[l].pos[k][d].to_bits());
+                        assert_eq!(os[l].velocity[k][d].to_bits(), ss[l].velocity[k][d].to_bits());
+                    }
+                }
+            }
+        }
+        assert!(os[2].substep_nonfinite_recoveries > 0 && os[6].substep_nonfinite_recoveries > 0);
+
+        // Fallback parity checks: n != 6 (7-node) and mixed-topology 6-node oct call.
+        for (mixed_tag, gs) in [
+            ("n7", [&g5, &g5, &g5, &g5, &g5, &g5, &g5, &g5]),
+            ("mixed_topo", [&g5, &g5, &g5, &g5, &g4, &g4, &g4, &g4]),
+        ] {
+            let n_nodes = if mixed_tag == "n7" { 7 } else { 6 };
+            let mut ss_fb = [
+                make_legged(gs[0], n_nodes, [0.0, 0.0, 2.008], 0.1),
+                make_legged(gs[1], n_nodes, [0.1, -0.05, 2.01], 0.8),
+                make_legged(gs[2], n_nodes, [-0.1, 0.06, 2.004], 1.7),
+                make_legged(gs[3], n_nodes, [0.04, 0.11, 2.002], -0.5),
+                make_legged(gs[4], n_nodes, [0.15, -0.09, 2.008], 0.3),
+                make_legged(gs[5], n_nodes, [-0.14, 0.02, 2.012], -1.1),
+                make_legged(gs[6], n_nodes, [0.02, 0.16, 2.005], 1.3),
+                make_legged(gs[7], n_nodes, [-0.08, -0.17, 2.009], -0.9),
+            ];
+            let mut os_fb = ss_fb.clone();
+            let mut rs_fb = Vec::with_capacity(8);
+            for l in 0..8 {
+                rs_fb.push(ss_fb[l].step_legged_3d_bounds(
+                    gs[l], phases0[l], amps[l], mus[l], 9.81, gzs[l],
+                ));
+            }
+            let mut ro_fb = [([0.0; 3], None, 0.0, 0.0, 0.0); 8];
+            let [o0, o1, o2, o3, o4, o5, o6, o7] = &mut os_fb;
+            let mut lanes = [
+                (o0, gs[0], phases0[0], amps[0], mus[0], 9.81, gzs[0]),
+                (o1, gs[1], phases0[1], amps[1], mus[1], 9.81, gzs[1]),
+                (o2, gs[2], phases0[2], amps[2], mus[2], 9.81, gzs[2]),
+                (o3, gs[3], phases0[3], amps[3], mus[3], 9.81, gzs[3]),
+                (o4, gs[4], phases0[4], amps[4], mus[4], 9.81, gzs[4]),
+                (o5, gs[5], phases0[5], amps[5], mus[5], 9.81, gzs[5]),
+                (o6, gs[6], phases0[6], amps[6], mus[6], 9.81, gzs[6]),
+                (o7, gs[7], phases0[7], amps[7], mus[7], 9.81, gzs[7]),
+            ];
+            Mechanics::step_legged_3d_oct_bounds_prevalidated_with_scratch_mode(
+                &mut lanes,
+                &mut ro_fb,
+                &mut scratch,
+                use_avx2,
+            );
+            for l in 0..8 {
+                for d in 0..3 {
+                    assert_eq!(ro_fb[l].0[d].to_bits(), rs_fb[l].0[d].to_bits(), "{mixed_tag} l={l} d={d}");
+                }
+                assert_eq!(ro_fb[l].1.map(f64::to_bits), rs_fb[l].1.map(f64::to_bits));
+                assert_eq!(ro_fb[l].2.to_bits(), rs_fb[l].2.to_bits());
+                assert_eq!(ro_fb[l].3.to_bits(), rs_fb[l].3.to_bits());
+                assert_eq!(ro_fb[l].4.to_bits(), rs_fb[l].4.to_bits());
+                for k in 0..n_nodes {
+                    for d in 0..3 {
+                        assert_eq!(os_fb[l].pos[k][d].to_bits(), ss_fb[l].pos[k][d].to_bits());
+                        assert_eq!(os_fb[l].velocity[k][d].to_bits(), ss_fb[l].velocity[k][d].to_bits());
+                    }
+                }
+            }
         }
     }
 
@@ -22338,9 +27221,9 @@ mod tests {
         s2_tiny_ref.ensure_cache(&g2, 2);
         let hinge_mode_g2 = {
             let c0 = s2_tiny_ref.cache.as_deref().unwrap();
-            if c0.has_3d_rest {
+            if c0.geom.has_3d_rest {
                 1u8
-            } else if (c0.pair_key_base & (0xFFFF << 12)) != 0 {
+            } else if (c0.geom.pair_key_base & (0xFFFF << 12)) != 0 {
                 2u8
             } else {
                 0u8
@@ -23335,9 +28218,9 @@ mod tests {
             let mut tmp = Mechanics::from_graph(&g2, [0.0; 3]);
             tmp.ensure_cache(&g2, 2);
             let c0 = tmp.cache.as_deref().unwrap();
-            if c0.has_3d_rest {
+            if c0.geom.has_3d_rest {
                 1u8
-            } else if (c0.pair_key_base & (0xFFFF << 12)) != 0 {
+            } else if (c0.geom.pair_key_base & (0xFFFF << 12)) != 0 {
                 2u8
             } else {
                 0u8
@@ -23515,7 +28398,7 @@ mod tests {
                 let mut tmp = Mechanics::from_graph(&g_unit, [0.0; 3]);
                 tmp.ensure_cache(&g_unit, 2);
                 let c0 = tmp.cache.as_deref().unwrap();
-                if c0.has_3d_rest { 1u8 } else if (c0.pair_key_base & (0xFFFF << 12)) != 0 { 2u8 } else { 0u8 }
+                if c0.geom.has_3d_rest { 1u8 } else if (c0.geom.pair_key_base & (0xFFFF << 12)) != 0 { 2u8 } else { 0u8 }
             };
             let p53n = f64::from_bits((1023u64 - 53) << 52);
             let p107n = f64::from_bits((1023u64 - 107) << 52);
@@ -24398,11 +29281,12 @@ mod tests {
                 for qq in [&mut q0_chk, &mut q1_chk, &mut q2_chk, &mut q3_chk] {
                     qq.update_hinges_cpg(2, &cpg_k, 0.0);
                 }
+                let mut scratch_k = QuadAvx2Scratch::new_boxed();
                 let (_, q_mask) = unsafe {
                     Mechanics::step_3d_pelagic_quad_impl_avx2_checked::<0, 0, INLINE_NODES, false, 0>(
                         &mut q0_chk, &mut q1_chk, &mut q2_chk, &mut q3_chk, 2,
                         &cpg_k, &cpg_k, &cpg_k, &cpg_k, 0.0, 0.0, 0.0, 0.0,
-                        &env_k0, &env_k0, &env_k0, &env_k0, false, true,
+                        &env_k0, &env_k0, &env_k0, &env_k0, false, true, &mut scratch_k.pelagic,
                     )
                 };
                 assert_eq!(q_mask & 15, 15, "Case K AVX2 missed post-hydro breach");
@@ -24499,11 +29383,12 @@ mod tests {
                 let mut q1_chk = base_l.clone();
                 let mut q2_chk = base_l.clone();
                 let mut q3_chk = base_l.clone();
+                let mut scratch_l = QuadAvx2Scratch::new_boxed();
                 let (_, q_mask) = unsafe {
                     Mechanics::step_3d_pelagic_quad_impl_avx2_checked::<0, 0, INLINE_NODES, false, 0>(
                         &mut q0_chk, &mut q1_chk, &mut q2_chk, &mut q3_chk, 2,
                         &cpg, &cpg, &cpg, &cpg, 0.0, 0.0, 0.0, 0.0,
-                        &env_l0, &env_l0, &env_l0, &env_l0, false, true,
+                        &env_l0, &env_l0, &env_l0, &env_l0, false, true, &mut scratch_l.pelagic,
                     )
                 };
                 assert_eq!(q_mask & 15, 15);
@@ -24591,6 +29476,153 @@ mod tests {
                 assert!(m_m.pos[k].iter().all(|v| v.is_finite()));
                 assert!(m_m.velocity[k].iter().all(|v| v.is_finite()));
             }
+        }
+    }
+
+    #[test]
+    fn legged_ref_parity_and_block3_momentum() {
+        let fixtures = eight_form_fixtures();
+        let g_fx = develop(&fixtures[5].1, 1.0, 0.0);
+        let make_walker = |n_nodes: usize| -> Mechanics {
+            let mut m = Mechanics::default();
+            m.swim_pitched = rest_body_axis(&g_fx, n_nodes)[2].abs() > 0.5;
+            for _ in 0..n_nodes {
+                m.append_with_yaw(&g_fx, [0.0; 3], 0.0);
+            }
+            m.align_legged_upright(&g_fx, 0.35);
+            let z_lo = m.pos[..n_nodes]
+                .iter()
+                .zip(m.radii[..n_nodes].iter())
+                .map(|(p, &r)| p[2] - r)
+                .fold(f64::INFINITY, f64::min);
+            m.translate([0.0, 0.0, -z_lo]);
+            m
+        };
+
+        // 1. 0-ULP parity with step_legged_3d at sub_n=4 for both n=6 (sweeps=4) and n=8 (sweeps=8).
+        for (n_nodes, sweeps) in [(6usize, 4usize), (8usize, 8usize)] {
+            let mut m_prod = make_walker(n_nodes);
+            let mut m_ref = m_prod.clone();
+            assert!(
+                m_prod.cached_has_active_gait(&g_fx, n_nodes),
+                "n={n_nodes} walker must have active gait"
+            );
+            for t in 0..10 {
+                let phase = 0.4 * (t as f64);
+                m_prod.step_legged_3d(&g_fx, phase, 1.0, 0.8, 9.81, 0.0);
+                let diag = m_ref.step_legged_3d_ref(
+                    &g_fx, phase, 1.0, 0.8, 9.81, 0.0, 4, sweeps, false,
+                );
+                assert!(!diag.nonfinite_recovered, "n={n_nodes} t={t} nonfinite");
+                assert_eq!(
+                    m_ref.last_contact_normal_n.to_bits(),
+                    m_prod.last_contact_normal_n.to_bits(),
+                    "n={n_nodes} t={t} normal mismatch"
+                );
+                for i in 0..n_nodes {
+                    for d in 0..3 {
+                        assert_eq!(
+                            m_ref.pos[i][d].to_bits(),
+                            m_prod.pos[i][d].to_bits(),
+                            "n={n_nodes} t={t} pos[{i}][{d}]"
+                        );
+                        assert_eq!(
+                            m_ref.velocity[i][d].to_bits(),
+                            m_prod.velocity[i][d].to_bits(),
+                            "n={n_nodes} t={t} vel[{i}][{d}]"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Free-float linear & angular momentum conservation under block3_na = true.
+        {
+            let n_nodes = 8usize;
+            let mut m_ff = make_walker(n_nodes);
+            for (i, v) in m_ff.velocity[..n_nodes].iter_mut().enumerate() {
+                let s = (i as f64) - 3.5;
+                *v = [0.15 - 0.02 * s, -0.08 + 0.03 * s, 0.05 * s];
+            }
+            let lin_mom = |m: &Mechanics| -> [f64; 3] {
+                let mut p = [0.0; 3];
+                for i in 0..n_nodes {
+                    for d in 0..3 {
+                        p[d] += m.mass[i] * m.velocity[i][d];
+                    }
+                }
+                p
+            };
+            let ang_mom = |m: &Mechanics| -> [f64; 3] {
+                let mut l = [0.0; 3];
+                for i in 0..n_nodes {
+                    let c = cross3(m.pos[i], scale3(m.velocity[i], m.mass[i]));
+                    for d in 0..3 {
+                        l[d] += c[d];
+                    }
+                }
+                l
+            };
+            let p0 = lin_mom(&m_ff);
+            let l0 = ang_mom(&m_ff);
+            for t in 0..10 {
+                let diag = m_ff.step_legged_3d_ref(
+                    &g_fx,
+                    0.4 * (t as f64),
+                    1.0,
+                    0.0,
+                    0.0,
+                    -100.0,
+                    4,
+                    8,
+                    true,
+                );
+                assert!(!diag.nonfinite_recovered, "free-float t={t} nonfinite");
+                assert_eq!(diag.block3_fallbacks, 0, "free-float t={t} fallback");
+            }
+            let p1 = lin_mom(&m_ff);
+            let l1 = ang_mom(&m_ff);
+            for d in 0..3 {
+                assert!(
+                    (p1[d] - p0[d]).abs() < 1e-12,
+                    "linear momentum drift d={d}: p0={} p1={}",
+                    p0[d],
+                    p1[d]
+                );
+                assert!(
+                    (l1[d] - l0[d]).abs() < 1e-12,
+                    "angular momentum drift d={d}: l0={} l1={}",
+                    l0[d],
+                    l1[d]
+                );
+            }
+        }
+
+        // 3. Convergence check at sub_n=4 on grounded n=8 walker: scalar sw=32 & block3 sw=8 vs scalar sw=4.
+        {
+            let mut m4 = make_walker(8);
+            let mut m32 = m4.clone();
+            let mut mb8 = m4.clone();
+            let (mut d4_max, mut d32_max, mut db8_max) = (0.0f64, 0.0f64, 0.0f64);
+            for t in 0..10 {
+                let ph = 0.4 * (t as f64);
+                let r4 = m4.step_legged_3d_ref(&g_fx, ph, 1.0, 0.8, 9.81, 0.0, 4, 4, false);
+                let r32 = m32.step_legged_3d_ref(&g_fx, ph, 1.0, 0.8, 9.81, 0.0, 4, 32, false);
+                let rb8 = mb8.step_legged_3d_ref(&g_fx, ph, 1.0, 0.8, 9.81, 0.0, 4, 8, true);
+                assert!(!r32.nonfinite_recovered && !rb8.nonfinite_recovered);
+                assert_eq!(rb8.block3_fallbacks, 0);
+                d4_max = d4_max.max(r4.max_na_res_m);
+                d32_max = d32_max.max(r32.max_na_res_m);
+                db8_max = db8_max.max(rb8.max_na_res_m);
+            }
+            assert!(
+                d32_max.is_finite() && d32_max <= d4_max.max(1e-6),
+                "scalar sw=32 NA residual did not tighten: d32={d32_max} vs d4={d4_max}"
+            );
+            assert!(
+                db8_max.is_finite() && db8_max <= d4_max.max(1e-6),
+                "block3 sw=8 NA residual did not tighten: db8={db8_max} vs d4={d4_max}"
+            );
         }
     }
 }

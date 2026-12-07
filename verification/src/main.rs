@@ -43,6 +43,12 @@ enum Mode {
     Mechanisms,
     Ablations,
     SaturationBench,
+    #[command(name = "profile-8t")]
+    Profile8t,
+    #[command(name = "converge-legged")]
+    ConvergeLegged,
+    #[command(name = "diag-n8")]
+    DiagN8,
     Mutations,
     Audit,
     #[command(long_flag = "calibrate-ecology")]
@@ -1251,6 +1257,21 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
+        Mode::Profile8t => {
+            let res = bench::run_profile_8t()?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Mode::ConvergeLegged => {
+            let res = bench::run_converge_legged()?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Mode::DiagN8 => {
+            let res = bench::run_diag_n8()?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
         Mode::Mutations => mutation_harness::run(Some(&args.out)),
         Mode::Replicates => replicates(&args.out),
         Mode::Audit => audit(&args.out),
@@ -1329,7 +1350,7 @@ fn main() -> Result<()> {
                 sum_abs_drive_w += f64::from(o.brain.w_reflex[0][0].abs() + o.brain.w_reflex[0][1].abs());
                 sum_turn_w += f64::from(o.brain.w_reflex[1][2] + o.brain.w_reflex[1][3]);
                 sum_abs_turn_w += f64::from(o.brain.w_reflex[1][2].abs() + o.brain.w_reflex[1][3].abs());
-                sum_act0_abs += o.brain.action_vec[0].abs();
+                sum_act0_abs += o.action_vec[0].abs();
                 sum_speed += o.active_speed_ms;
                 if o.active_speed_ms > max_speed {
                     max_speed = o.active_speed_ms;
@@ -1414,7 +1435,7 @@ fn main() -> Result<()> {
                 "inns": o.genome.loci.iter().map(|l| l.innovation).collect::<Vec<_>>(),
                 "w_drv": [o.brain.w_reflex[0][0], o.brain.w_reflex[0][1]],
                 "w_trn": [o.brain.w_reflex[1][2], o.brain.w_reflex[1][3]],
-                "act01": [o.brain.action_vec[0], o.brain.action_vec[1]],
+                "act01": [o.action_vec[0], o.action_vec[1]],
                 "v_act": o.active_speed_ms,
                 "cell": o.cell,
                 "z": o.position[2],
@@ -1534,7 +1555,7 @@ fn main() -> Result<()> {
                 }
                 s.reserves = 0.5;
                 b.observe_full(&s, [0.0; 4], 0.04, 0.2, 0, sim_life::mechanics::DT);
-                mirror_bias_max = mirror_bias_max.max(b.action_vec[1].abs());
+                mirror_bias_max = mirror_bias_max.max(b.action_vec()[1].abs());
             }
             let mut nonzero_mirror_equiv_max = 0.0f64;
             let mut mirror_nonzero_tested = 0usize;
@@ -1566,9 +1587,9 @@ fn main() -> Result<()> {
                     s.reserves = 0.5;
                     b.observe_full(&s, [0.0; 4], 0.0, 0.3, 0, sim_life::mechanics::DT);
                     if side > 0.0 {
-                        act_pos = b.action_vec[1];
+                        act_pos = b.action_vec()[1];
                     } else {
-                        act_neg = b.action_vec[1];
+                        act_neg = b.action_vec()[1];
                     }
                 }
                 nonzero_mirror_equiv_max = nonzero_mirror_equiv_max.max((act_pos + act_neg).abs());
@@ -1697,7 +1718,7 @@ fn main() -> Result<()> {
                                             let mot_act0 = if motile.is_empty() {
                                                 0.0
                                             } else {
-                                                motile.iter().map(|o| o.brain.action_vec[0].abs()).sum::<f64>()
+                                                motile.iter().map(|o| o.action_vec[0].abs()).sum::<f64>()
                                                     / motile.len() as f64
                                             };
                                             let mot_spd = if motile.is_empty() {
@@ -1923,7 +1944,7 @@ fn main() -> Result<()> {
                                                 "muscle": (o.expr.muscle * 1000.0).round() / 1000.0,
                                                 "neural": (o.expr.neural * 1000.0).round() / 1000.0,
                                                 "v_act": o.active_speed_ms,
-                                                "act01": [o.brain.action_vec[0], o.brain.action_vec[1]],
+                                                "act01": [o.action_vec[0], o.action_vec[1]],
                                                 "w_drv03": [o.brain.w_reflex[0][0], o.brain.w_reflex[0][1], o.brain.w_reflex[0][2], o.brain.w_reflex[0][3]],
                                                 "w_trn03": [o.brain.w_reflex[1][0], o.brain.w_reflex[1][1], o.brain.w_reflex[1][2], o.brain.w_reflex[1][3]],
                                                 "w_trn5": o.brain.w_reflex[1][5],
@@ -4044,14 +4065,14 @@ fn dissect_step1q(w0: &World) -> Value {
                 self.neg_buoyant += 1;
             }
             self.rho_sum += rho;
-            self.contact_sum += o.last_sense.contact_force;
+            self.contact_sum += o.contact_force;
             self.photo_sum += o.expr.photo;
             self.gut_sum += o.expr.gut;
             self.chemo_sum += o.expr.chemo;
             self.muscle_sum += o.expr.muscle;
             self.neural_sum += o.expr.neural;
             for d in 0..4 {
-                self.act_sum[d] += o.brain.action_vec[d];
+                self.act_sum[d] += o.action_vec[d];
             }
         }
         fn summarize(&mut self) -> Value {
@@ -4152,10 +4173,12 @@ fn dissect_step1q(w0: &World) -> Value {
             body.rotate_about_center_z(o.heading_rad - fwd);
             let mc0 = body.center();
             body.translate([-mc0[0], -mc0[1], -2.0 - mc0[2]]);
-            let mut brain = (*o.brain).clone();
+            let mut brain = o.brain.forebrain.clone();
+            brain.set_action_vec(o.action_vec);
+            let mut cpg = o.cpg.clone();
             let neural_rec = libm::tanh(16.0 * o.expr.neural.max(0.0));
             let muscle_gain = libm::tanh(10.0 * o.expr.muscle.max(0.0));
-            let mut prev_act = brain.action_vec;
+            let mut prev_act = brain.action_vec();
             let mut z_min = -2.0f64;
             let mut z_max = -2.0f64;
             let mut org_spd = 0.0;
@@ -4185,7 +4208,7 @@ fn dissect_step1q(w0: &World) -> Value {
                 s.chemicals[0] = par_z * o.expr.photo;
                 s.chemicals[1] = 0.5 * det_z;
                 s.temperature_k = 291.0;
-                s.reserves = (o.last_sense.reserves).clamp(0.05, 0.98);
+                s.reserves = (o.brain.last_sense.reserves).clamp(0.05, 0.98);
                 s.damage = o.damage;
                 let (drive_raw, turn_raw) = match arm_mode {
                     0 => {
@@ -4199,15 +4222,15 @@ fn dissect_step1q(w0: &World) -> Value {
                                 sim_life::mechanics::DT,
                             );
                         }
-                        prev_act = brain.action_vec;
-                        (brain.action_vec[0] * neural_rec, brain.action_vec[1] * neural_rec)
+                        prev_act = brain.action_vec();
+                        (prev_act[0] * neural_rec, prev_act[1] * neural_rec)
                     }
                     1 => (0.85 * neural_rec.max(0.5), 0.0),
                     _ => (0.0, 0.0),
                 };
                 org_turn += turn_raw.abs();
-                brain.cpg.step_intero(drive_raw, turn_raw, s.reserves, sim_life::mechanics::DT);
-                let stroke = brain.cpg.amplitude * muscle_gain;
+                cpg.step_intero(drive_raw, turn_raw, s.reserves, sim_life::mechanics::DT);
+                let stroke = cpg.amplitude * muscle_gain;
                 let (act_scale, active_stroke) = if arm_mode == 0 {
                     let (paid, gain) =
                         sim_life::compute_funded_actuation(stroke, n_act, replay_atp_uj);
@@ -4218,13 +4241,13 @@ fn dissect_step1q(w0: &World) -> Value {
                     (muscle_gain, stroke)
                 };
                 let turn_bias = if active_stroke > 1e-6 {
-                    sim_life::mechanics::BEND_GAIN * 0.65 * brain.cpg.turn * act_scale
+                    sim_life::mechanics::BEND_GAIN * 0.65 * cpg.turn * act_scale
                 } else {
                     0.0
                 };
                 let (delta, _yaw, _fwd, z_lo, z_hi) = body.step_3d_driven_cpg_bounds(
                     &o.graph,
-                    &brain.cpg.outputs,
+                    &cpg.outputs,
                     act_scale,
                     turn_bias,
                     &step_env,
@@ -4885,8 +4908,8 @@ fn dissect_step1q(w0: &World) -> Value {
                 o.brain.w_act[1] = [0.0; sim_life::brain::N_LAT];
                 o.brain.elig_act[0] = [0.0; sim_life::brain::N_LAT];
                 o.brain.elig_act[1] = [0.0; sim_life::brain::N_LAT];
-                o.brain.action_vec[0] = 0.0;
-                o.brain.action_vec[1] = 0.0;
+                o.action_vec[0] = 0.0;
+                o.action_vec[1] = 0.0;
             } else {
                 // Symmetric active steering arms: isolate ONLY w_reflex[1][5] sign/zero.
                 o.brain.w_act[1] = [0.0; sim_life::brain::N_LAT];
@@ -5893,7 +5916,7 @@ mod tests {
         o.expr = sim_life::development::express(&g);
         o.expr.muscle = 0.25;
         o.expr.neural = 0.08;
-        o.genome = g;
+        *o.genome = g;
         o.nodes = 3;
         o.sessile_anchored = false;
         o

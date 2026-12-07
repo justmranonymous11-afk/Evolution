@@ -375,6 +375,20 @@ pub(crate) fn prefetch_t0<T>(ptr: *const T) {
     }
 }
 
+/// Software L2 temporal cache prefetch (`PREFETCHT1` on `x86_64`, no-op elsewhere).
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn prefetch_t1<T>(ptr: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        _mm_prefetch(ptr as *const i8, _MM_HINT_T1);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = ptr;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

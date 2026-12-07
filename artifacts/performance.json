@@ -1,89 +1,332 @@
 {
+  "cpu_budget_pass": true,
   "free_organisms": 4096,
-  "host_parallel_saturated_tps": 218.46090198410286,
+  "geo_l2_weather_phase": 64,
+  "geo_l2_weather_refreshed": true,
+  "host_parallel_saturated_tps": 420.5515665217297,
   "host_rayon_threads": 16,
-  "live_evolved_ticks_per_second": 882.3904318717357,
-  "max_phase_overrun_factor": 1.3531,
-  "measured_8thread_saturated_tps": 199.61225319816256,
-  "measured_total_core_ms_per_tick": 15.197621875000001,
+  "l2_dev_core_ms_per_tick": 0.63121875,
+  "l2_dev_enter_count": 2,
+  "l2_modal_dev_core_ms_per_tick": 0.0,
+  "l2_modal_dev_enter_count": 0,
+  "l2_newborn_dev_core_ms_per_tick": 0.0,
+  "l2_newborn_dev_enter_count": 0,
+  "l2_somatic_dev_core_ms_per_tick": 0.63121875,
+  "l2_somatic_dev_enter_count": 2,
+  "l2_weather_core_ms_per_tick": 0.000346875,
+  "l2_weather_enter_count": 1,
+  "live_evolved_ticks_per_second": 2032.2739592621358,
+  "max_phase_overrun_factor": 1.1824947265625,
+  "measured_8thread_saturated_tps": 387.68564993681935,
+  "measured_8thread_tps_pass": false,
+  "measured_total_core_ms_per_tick": 13.1826040184021,
+  "metabolism_core_ms_per_tick": 0.29250625,
+  "metabolism_enter_count": 64,
+  "metabolism_viral_core_ms_per_tick": 0.35119375,
+  "metabolism_viral_overrun_factor": 0.35119375,
+  "min_free_organisms_required": 4096,
+  "min_sample_free_organisms": 4096,
+  "min_sample_sessile_flora": 16384,
+  "observed_all_phases": true,
   "overrun_factor_max": 1.5,
-  "passed": true,
+  "passed": false,
+  "patho_coupled_core_ms_per_tick": 0.04864375,
+  "patho_coupled_enter_count": 4,
+  "patho_excise_core_ms_per_tick": 0.0015375,
+  "patho_excise_enter_count": 8,
+  "patho_field_core_ms_per_tick": 0.00850625,
+  "patho_field_enter_count": 4,
   "phases": [
     {
       "budget_core_ms": 8.0,
-      "measured_core_ms_per_tick": 10.8248,
-      "overrun_factor": 1.3531,
+      "coverage_ok": true,
+      "enter_count": 64,
+      "measured_core_ms_per_tick": 9.4599578125,
+      "overrun_factor": 1.1824947265625,
       "passed": true,
-      "phase": "xpbd"
+      "phase": "xpbd",
+      "sub_spans": [
+        {
+          "enter_count": 64,
+          "measured_core_ms_per_tick": 9.4599578125,
+          "span": "xpbd"
+        }
+      ]
     },
     {
       "budget_core_ms": 3.0,
-      "measured_core_ms_per_tick": 1.7476125,
-      "overrun_factor": 0.5825375,
+      "coverage_ok": true,
+      "enter_count": 64,
+      "measured_core_ms_per_tick": 1.0278015625,
+      "overrun_factor": 0.34260052083333337,
       "passed": true,
-      "phase": "brains"
+      "phase": "brains",
+      "sub_spans": [
+        {
+          "enter_count": 64,
+          "measured_core_ms_per_tick": 1.0278015625,
+          "span": "brains"
+        }
+      ]
     },
     {
       "budget_core_ms": 3.0,
-      "measured_core_ms_per_tick": 1.63456875,
-      "overrun_factor": 0.5448562499999999,
+      "coverage_ok": true,
+      "enter_count": 64,
+      "measured_core_ms_per_tick": 0.9037125,
+      "overrun_factor": 0.3012375,
       "passed": true,
-      "phase": "vision"
+      "phase": "vision",
+      "sub_spans": [
+        {
+          "enter_count": 64,
+          "measured_core_ms_per_tick": 0.9037125,
+          "span": "vision"
+        }
+      ]
     },
     {
       "budget_core_ms": 1.0,
-      "measured_core_ms_per_tick": 0.00013125,
-      "overrun_factor": 0.00013125,
+      "coverage_ok": true,
+      "enter_count": 64,
+      "measured_core_ms_per_tick": 0.081240625,
+      "overrun_factor": 0.081240625,
       "passed": true,
-      "phase": "acoustics"
+      "phase": "acoustics",
+      "sub_spans": [
+        {
+          "enter_count": 64,
+          "measured_core_ms_per_tick": 0.081240625,
+          "span": "acoustics"
+        }
+      ]
     },
     {
       "budget_core_ms": 1.0,
-      "measured_core_ms_per_tick": 0.12338125,
-      "overrun_factor": 0.12338125,
+      "coverage_ok": true,
+      "enter_count": 80,
+      "measured_core_ms_per_tick": 0.35119375,
+      "overrun_factor": 0.35119375,
       "passed": true,
-      "phase": "l1_flux"
+      "phase": "metabolism_viral",
+      "sub_spans": [
+        {
+          "enter_count": 64,
+          "measured_core_ms_per_tick": 0.29250625,
+          "span": "metabolism"
+        },
+        {
+          "enter_count": 0,
+          "measured_core_ms_per_tick": 0.0,
+          "span": "meta_holling"
+        },
+        {
+          "enter_count": 0,
+          "measured_core_ms_per_tick": 0.0,
+          "span": "meta_eco_prep"
+        },
+        {
+          "enter_count": 0,
+          "measured_core_ms_per_tick": 0.0,
+          "span": "meta_org_slice"
+        },
+        {
+          "enter_count": 0,
+          "measured_core_ms_per_tick": 0.0,
+          "span": "meta_repro"
+        },
+        {
+          "enter_count": 8,
+          "measured_core_ms_per_tick": 0.0015375,
+          "span": "patho_excise"
+        },
+        {
+          "enter_count": 4,
+          "measured_core_ms_per_tick": 0.04864375,
+          "span": "patho_coupled"
+        },
+        {
+          "enter_count": 4,
+          "measured_core_ms_per_tick": 0.00850625,
+          "span": "patho_field"
+        }
+      ]
     },
     {
       "budget_core_ms": 1.0,
-      "measured_core_ms_per_tick": 0.09619375,
-      "overrun_factor": 0.09619375,
+      "coverage_ok": true,
+      "enter_count": 176,
+      "measured_core_ms_per_tick": 0.3766,
+      "overrun_factor": 0.3766,
       "passed": true,
-      "phase": "l2_weather"
+      "phase": "l1_flux",
+      "sub_spans": [
+        {
+          "enter_count": 176,
+          "measured_core_ms_per_tick": 0.3766,
+          "span": "l1_flux"
+        },
+        {
+          "enter_count": 0,
+          "measured_core_ms_per_tick": 0.0,
+          "span": "l1_visser"
+        },
+        {
+          "enter_count": 0,
+          "measured_core_ms_per_tick": 0.0,
+          "span": "l1_canopy"
+        },
+        {
+          "enter_count": 0,
+          "measured_core_ms_per_tick": 0.0,
+          "span": "l1_ocean_fvm"
+        }
+      ]
     },
     {
       "budget_core_ms": 1.0,
-      "measured_core_ms_per_tick": 0.00809375,
-      "overrun_factor": 0.00809375,
+      "coverage_ok": true,
+      "enter_count": 3,
+      "measured_core_ms_per_tick": 0.631565625,
+      "overrun_factor": 0.631565625,
       "passed": true,
-      "phase": "patho_field"
+      "phase": "l2_dev_weather",
+      "sub_spans": [
+        {
+          "enter_count": 1,
+          "measured_core_ms_per_tick": 0.000346875,
+          "span": "l2_weather"
+        },
+        {
+          "enter_count": 2,
+          "measured_core_ms_per_tick": 0.63121875,
+          "span": "l2_somatic_dev"
+        },
+        {
+          "enter_count": 0,
+          "measured_core_ms_per_tick": 0.0,
+          "span": "l2_newborn_dev"
+        },
+        {
+          "enter_count": 0,
+          "measured_core_ms_per_tick": 0.0,
+          "span": "l2_modal_dev"
+        }
+      ]
     },
     {
       "budget_core_ms": 1.0,
-      "measured_core_ms_per_tick": 0.7622,
-      "overrun_factor": 0.7622,
+      "coverage_ok": true,
+      "enter_count": 352,
+      "measured_core_ms_per_tick": 0.3426453125,
+      "overrun_factor": 0.3426453125,
       "passed": true,
-      "phase": "bookkeeping"
+      "phase": "bookkeeping",
+      "sub_spans": [
+        {
+          "enter_count": 352,
+          "measured_core_ms_per_tick": 0.3426453125,
+          "span": "bookkeeping"
+        },
+        {
+          "enter_count": 0,
+          "measured_core_ms_per_tick": 0.0,
+          "span": "bk_refresh_env"
+        },
+        {
+          "enter_count": 0,
+          "measured_core_ms_per_tick": 0.0,
+          "span": "bk_sort_orgs"
+        },
+        {
+          "enter_count": 0,
+          "measured_core_ms_per_tick": 0.0,
+          "span": "bk_phase1_par"
+        },
+        {
+          "enter_count": 0,
+          "measured_core_ms_per_tick": 0.0,
+          "span": "bk_phase1_merge"
+        }
+      ]
     },
     {
       "budget_core_ms": 1.0,
-      "measured_core_ms_per_tick": 0.000640625,
-      "overrun_factor": 0.000640625,
+      "coverage_ok": true,
+      "enter_count": 81,
+      "measured_core_ms_per_tick": 0.00788683090209961,
+      "overrun_factor": 0.00788683090209961,
       "passed": true,
-      "phase": "planet"
+      "phase": "planet",
+      "sub_spans": [
+        {
+          "enter_count": 64,
+          "measured_core_ms_per_tick": 0.0078265625,
+          "span": "planet"
+        },
+        {
+          "enter_count": 0,
+          "measured_core_ms_per_tick": 0.0,
+          "span": "planet_weathering"
+        },
+        {
+          "enter_count": 1,
+          "measured_core_ms_per_tick": 0.00003725814819335937,
+          "span": "planet_l3_l6_amortized"
+        },
+        {
+          "enter_count": 16,
+          "measured_core_ms_per_tick": 0.00002301025390625,
+          "span": "planet_weathering_amortized"
+        }
+      ]
     }
   ],
+  "planet_l3_l6_amortized_core_ms_per_tick": 0.00003725814819335937,
+  "planet_l3_l6_conservation_ok": true,
+  "planet_l3_l6_geological_years": 20000,
+  "planet_l3_l6_orbital_years": 1000,
+  "planet_l3_l6_pending_jobs_after": 0,
+  "planet_l3_l6_wall_ms": 19.534,
+  "planet_l3_l6_window_ticks": 589824,
+  "planet_weathering_amortized_core_ms_per_tick": 0.00002301025390625,
+  "planet_weathering_call_ms": 0.0235625,
+  "planet_weathering_reps": 16,
+  "planet_weathering_root_index": 2.0,
+  "post_sample_free_organisms": 4096,
+  "post_sample_sessile_flora": 16384,
+  "post_warmup_free_organisms": 4096,
+  "post_warmup_sessile_flora": 16384,
   "reference_cores": 8,
-  "sample_ticks": 32,
-  "saturated_ref_8core_tps": 526.3981474075199,
+  "sample_ticks": 64,
+  "saturated_ref_8core_tps": 606.8603736281917,
   "saturation_fixture": true,
+  "seeded_viral_strain_ids": [
+    1,
+    2
+  ],
+  "seeded_viral_strains_active_individually": true,
+  "seeded_viral_strains_init_active": true,
+  "seeded_viral_strains_ok": true,
+  "seeded_viral_strains_post_sample_active": true,
+  "seeded_viral_strains_post_sample_active_load_umol": [
+    5,
+    4
+  ],
+  "seeded_viral_strains_post_sample_field_umol": [
+    9,
+    10
+  ],
+  "seeded_viral_strains_post_warmup_active": true,
   "sessile_flora": 16384,
   "throughput_semantics": "saturated_ref_8core_tps = 8000 / sum_core_ms (projected 8-core bound from 1-thread phase timings); measured_8thread_saturated_tps = actual 8-thread saturation loop",
   "ticks_per_second_min": 400.0,
   "total_budget_core_ms": 20.0,
-  "unaccounted_wall_core_ms_per_tick": 1.2604593749999982,
-  "wall_core_ms_per_tick": 16.45808125,
-  "wall_seconds_1core": 0.5266586,
-  "wall_seconds_8threads": 0.1603108,
-  "wall_seconds_parallel": 0.1464793
+  "unaccounted_wall_core_ms_per_tick": 0.019223437499999108,
+  "wall_core_ms_per_tick": 13.2017671875,
+  "wall_seconds_1core": 0.8449131,
+  "wall_seconds_8threads": 0.1650822,
+  "wall_seconds_parallel": 0.1521811,
+  "workload_hashes_match": true,
+  "world_audit_passed": true
 }

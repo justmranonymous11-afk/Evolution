@@ -13,6 +13,7 @@
 //! - Planetary `sim-geo` source/sink deltas reconcile mechanistically: `H2s` to hydrothermal
 //!   vents, `Np` to coastal river mouths, and `O2`/`Co2` through ice-free open-water solubility.
 use protocol::chemistry::{Ledger, Pool, Species};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sim_geo::{
     mesh::{mesh, CELLS},
@@ -200,6 +201,16 @@ pub struct OceanChem {
     scratch_delta: Vec<[i64; CHEM_SPECIES]>,
     #[serde(skip)]
     scratch_vol: Vec<f64>,
+    #[serde(skip)]
+    scratch_inv_vol: Vec<f64>,
+    #[serde(skip)]
+    scratch_uv: Vec<[f64; 2]>,
+    #[serde(skip)]
+    scratch_face_flux: Vec<[i64; CHEM_SPECIES]>,
+    #[serde(skip)]
+    topo_flow_cache_key: Option<(u64, u64, u64, u64)>,
+    #[serde(skip)]
+    cached_vol_sum: f64,
 }
 
 impl OceanChem {
@@ -214,6 +225,11 @@ impl OceanChem {
             np: vec![0; CELLS],
             scratch_delta: Vec::new(),
             scratch_vol: Vec::new(),
+            scratch_inv_vol: Vec::new(),
+            scratch_uv: Vec::new(),
+            scratch_face_flux: Vec::new(),
+            topo_flow_cache_key: None,
+            cached_vol_sum: 0.0,
         };
         let m = mesh();
         let sea = geo.sea_level_m(0);
@@ -395,12 +411,51 @@ impl OceanChem {
         }
         let m = mesh();
         let sea = geo.sea_level_m(tick);
-        if self.scratch_vol.len() != CELLS {
-            self.scratch_vol.resize(CELLS, 0.0);
-        }
-        for i in 0..CELLS {
-            let depth = (sea - geo.elevation_m(i, tick)).max(0.0);
-            self.scratch_vol[i] = depth * (m.weight[i] as f64 * 1e-6);
+        let cache_key = geo
+            .bed_interp_settled(tick)
+            .then(|| (sea.to_bits(), geo.l2_phase(), geo.bed_commit(), geo.elev_rev()));
+        let cache_hit = cache_key.is_some()
+            && self.topo_flow_cache_key == cache_key
+            && self.scratch_vol.len() == CELLS
+            && self.scratch_inv_vol.len() == CELLS
+            && self.scratch_uv.len() == CELLS;
+        if !cache_hit {
+            if self.scratch_vol.len() != CELLS {
+                self.scratch_vol.resize(CELLS, 0.0);
+            }
+            if self.scratch_inv_vol.len() != CELLS {
+                self.scratch_inv_vol.resize(CELLS, 0.0);
+            }
+            if self.scratch_uv.len() != CELLS {
+                self.scratch_uv.resize(CELLS, [0.0; 2]);
+            }
+            self.scratch_vol
+                .par_chunks_mut(64)
+                .zip(self.scratch_inv_vol.par_chunks_mut(64))
+                .zip(self.scratch_uv.par_chunks_mut(64))
+                .enumerate()
+                .for_each(|(ci, ((vols, inv_vols), uvs))| {
+                    let base = ci * 64;
+                    for off in 0..vols.len() {
+                        let i = base + off;
+                        let depth = (sea - geo.elevation_m(i, tick)).max(0.0);
+                        let v = depth * (m.weight[i] as f64 * 1e-6);
+                        vols[off] = v;
+                        if v > 1e-9 {
+                            inv_vols[off] = 1.0 / v;
+                            uvs[off] = geo.ocean_current_uv(i);
+                        } else {
+                            inv_vols[off] = 0.0;
+                            uvs[off] = [0.0, 0.0];
+                        }
+                    }
+                });
+            let mut vol_sum = 0.0f64;
+            for &v in &self.scratch_vol {
+                vol_sum += v;
+            }
+            self.cached_vol_sum = vol_sum;
+            self.topo_flow_cache_key = cache_key;
         }
         if self.scratch_delta.len() != CELLS {
             self.scratch_delta.resize(CELLS, [0; CHEM_SPECIES]);
@@ -411,56 +466,82 @@ impl OceanChem {
         }
 
         let faces = ocean_faces();
+        if self.scratch_face_flux.len() != faces.len() {
+            self.scratch_face_flux.resize(faces.len(), [0; CHEM_SPECIES]);
+        }
         let vol = &self.scratch_vol;
+        let inv_vol = &self.scratch_inv_vol;
+        let uv = &self.scratch_uv;
+        let o2 = &self.o2;
+        let co2 = &self.co2;
+        let h2s = &self.h2s;
+        let np = &self.np;
+        self.scratch_face_flux
+            .par_chunks_mut(128)
+            .enumerate()
+            .for_each(|(ci, out_chunk)| {
+                let base = ci * 128;
+                for off in 0..out_chunk.len() {
+                    let f = &faces[base + off];
+                    let i = usize::from(f.i);
+                    let j = usize::from(f.j);
+                    let vi = vol[i];
+                    let vj = vol[j];
+                    if vi <= 1e-9 || vj <= 1e-9 {
+                        // Dry/continental boundary: zero ocean flux across land!
+                        out_chunk[off] = [0; CHEM_SPECIES];
+                        continue;
+                    }
+                    let ui = uv[i];
+                    let uj = uv[j];
+                    let u_face = 0.5
+                        * ((ui[0] * f.dir_i[0] + ui[1] * f.dir_i[1])
+                            + (uj[0] * f.dir_j[0] + uj[1] * f.dir_j[1]));
+                    let a_ij = (u_face * ADV_SCALE).clamp(-ADV_MAX, ADV_MAX);
+                    let v_min = vi.min(vj);
+                    let inv_vi = inv_vol[i];
+                    let inv_vj = inv_vol[j];
+
+                    let pairs = [o2[i], co2[i], h2s[i], np[i]];
+                    let pairs_j = [o2[j], co2[j], h2s[j], np[j]];
+                    let mut out_fl = [0i64; CHEM_SPECIES];
+                    for k in 0..CHEM_SPECIES {
+                        let ai = pairs[k];
+                        let aj = pairs_j[k];
+                        let ci_conc = ai as f64 * inv_vi;
+                        let cj_conc = aj as f64 * inv_vj;
+                        let f_diff = DIFF_COEFF * (ci_conc - cj_conc) * v_min;
+                        let f_adv = if a_ij >= 0.0 {
+                            a_ij * ci_conc * v_min
+                        } else {
+                            a_ij * cj_conc * v_min
+                        };
+                        let raw = (f_diff + f_adv) as i64;
+                        // Strictly bound single-face transfer to <= 1/8 of donor cell so sum of <= 6 faces
+                        // can never drive any cell negative.
+                        out_fl[k] = if raw > 0 {
+                            raw.min(ai / 8)
+                        } else if raw < 0 {
+                            -((-raw).min(aj / 8))
+                        } else {
+                            0
+                        };
+                    }
+                    out_chunk[off] = out_fl;
+                }
+            });
+
         let deltas = &mut self.scratch_delta;
-        for f in faces {
-            let i = usize::from(f.i);
-            let j = usize::from(f.j);
-            let vi = vol[i];
-            let vj = vol[j];
-            if vi <= 1e-9 || vj <= 1e-9 {
-                // Dry/continental boundary: zero ocean flux across land!
+        for (idx, f) in faces.iter().enumerate() {
+            let fl = self.scratch_face_flux[idx];
+            if fl == [0; CHEM_SPECIES] {
                 continue;
             }
-            let ui = geo.ocean_current_uv(i);
-            let uj = geo.ocean_current_uv(j);
-            let u_face = 0.5
-                * ((ui[0] * f.dir_i[0] + ui[1] * f.dir_i[1])
-                    + (uj[0] * f.dir_j[0] + uj[1] * f.dir_j[1]));
-            let a_ij = (u_face * ADV_SCALE).clamp(-ADV_MAX, ADV_MAX);
-            let v_min = vi.min(vj);
-            let inv_vi = 1.0 / vi;
-            let inv_vj = 1.0 / vj;
-
-            let pairs = [
-                (IDX_O2, self.o2[i], self.o2[j]),
-                (IDX_CO2, self.co2[i], self.co2[j]),
-                (IDX_H2S, self.h2s[i], self.h2s[j]),
-                (IDX_NP, self.np[i], self.np[j]),
-            ];
-            for (k, ai, aj) in pairs {
-                let ci = ai as f64 * inv_vi;
-                let cj = aj as f64 * inv_vj;
-                let f_diff = DIFF_COEFF * (ci - cj) * v_min;
-                let f_adv = if a_ij >= 0.0 {
-                    a_ij * ci * v_min
-                } else {
-                    a_ij * cj * v_min
-                };
-                let raw = (f_diff + f_adv) as i64;
-                // Strictly bound single-face transfer to <= 1/8 of donor cell so sum of <= 6 faces
-                // can never drive any cell negative.
-                let flux = if raw > 0 {
-                    raw.min(ai / 8)
-                } else if raw < 0 {
-                    -((-raw).min(aj / 8))
-                } else {
-                    0
-                };
-                if flux != 0 {
-                    deltas[i][k] -= flux;
-                    deltas[j][k] += flux;
-                }
+            let i = usize::from(f.i);
+            let j = usize::from(f.j);
+            for k in 0..CHEM_SPECIES {
+                deltas[i][k] -= fl[k];
+                deltas[j][k] += fl[k];
             }
         }
 
@@ -476,6 +557,7 @@ impl OceanChem {
     }
 
     /// Compute normalized per-cell `(o2_norm, h2s_norm, np_norm, local_omega)` for `EnvCell`.
+    #[inline]
     pub fn cell_metrics(
         &self,
         cell: usize,
@@ -488,9 +570,68 @@ impl OceanChem {
         mean_h2s_conc: f64,
         mean_np_conc: f64,
     ) -> (f64, f64, f64, f64) {
-        let m = mesh();
         let sea = geo.sea_level_m(tick);
-        let depth = (sea - geo.elevation_m(cell, tick)).max(0.0);
+        let mean_co2_conc = if global_vol > 1e-9 {
+            global_co2 / global_vol
+        } else {
+            1.0
+        };
+        self.cell_metrics_precomputed(
+            cell,
+            geo,
+            tick,
+            sea,
+            global_omega,
+            mean_co2_conc,
+            mean_o2_conc,
+            mean_h2s_conc,
+            mean_np_conc,
+        )
+    }
+
+    /// Fast precomputed-sea/mean-CO2 variant of [`Self::cell_metrics`].
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn cell_metrics_precomputed(
+        &self,
+        cell: usize,
+        geo: &Geo,
+        tick: u64,
+        sea: f64,
+        global_omega: f64,
+        mean_co2_conc: f64,
+        mean_o2_conc: f64,
+        mean_h2s_conc: f64,
+        mean_np_conc: f64,
+    ) -> (f64, f64, f64, f64) {
+        self.cell_metrics_precomputed_elev(
+            cell,
+            geo.elevation_m(cell, tick),
+            sea,
+            global_omega,
+            mean_co2_conc,
+            mean_o2_conc,
+            mean_h2s_conc,
+            mean_np_conc,
+        )
+    }
+
+    /// Fast precomputed-elevation variant of [`Self::cell_metrics_precomputed`].
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn cell_metrics_precomputed_elev(
+        &self,
+        cell: usize,
+        elev_m: f64,
+        sea: f64,
+        global_omega: f64,
+        mean_co2_conc: f64,
+        mean_o2_conc: f64,
+        mean_h2s_conc: f64,
+        mean_np_conc: f64,
+    ) -> (f64, f64, f64, f64) {
+        let m = mesh();
+        let depth = (sea - elev_m).max(0.0);
         let vol = depth * (m.weight[cell] as f64 * 1e-6);
         if vol <= 1e-9 || !self.is_initialized() {
             return (0.0, 0.0, 0.2, global_omega);
@@ -518,11 +659,6 @@ impl OceanChem {
         };
         // Local carbonate saturation `Omega[c]` responds inversely to excess local DIC/CO2
         // (high-CO2 upwelling, volcanic, or hypoxic respired cells have lower local Omega).
-        let mean_co2_conc = if global_vol > 1e-9 {
-            global_co2 / global_vol
-        } else {
-            1.0
-        };
         let dic_ratio = if mean_co2_conc > 1e-12 {
             (co2_c / mean_co2_conc).clamp(0.5, 2.5)
         } else {
@@ -534,13 +670,22 @@ impl OceanChem {
 
     /// Global submerged volume sum (matching `cell_metrics` volume units) and mean concentrations.
     pub fn global_conc_refs(&self, geo: &Geo, tick: u64) -> (f64, f64, f64, f64) {
-        let m = mesh();
         let sea = geo.sea_level_m(tick);
-        let mut vol_sum = 0.0f64;
-        for i in 0..CELLS {
-            let depth = (sea - geo.elevation_m(i, tick)).max(0.0);
-            vol_sum += depth * (m.weight[i] as f64 * 1e-6);
-        }
+        let vol_sum = if geo.bed_interp_settled(tick)
+            && self.topo_flow_cache_key
+                == Some((sea.to_bits(), geo.l2_phase(), geo.bed_commit(), geo.elev_rev()))
+            && self.scratch_vol.len() == CELLS
+        {
+            self.cached_vol_sum
+        } else {
+            let m = mesh();
+            let mut sum = 0.0f64;
+            for i in 0..CELLS {
+                let depth = (sea - geo.elevation_m(i, tick)).max(0.0);
+                sum += depth * (m.weight[i] as f64 * 1e-6);
+            }
+            sum
+        };
         let inv_v = if vol_sum > 1e-9 { 1.0 / vol_sum } else { 0.0 };
         let tots = self.totals();
         (
@@ -589,8 +734,7 @@ mod tests {
             co2: vec![0; CELLS],
             h2s: vec![0; CELLS],
             np: vec![0; CELLS],
-            scratch_delta: Vec::new(),
-            scratch_vol: Vec::new(),
+            ..OceanChem::default()
         };
         let mut sum_o2 = 0i64;
         for i in 0..CELLS {

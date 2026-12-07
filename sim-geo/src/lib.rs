@@ -107,6 +107,8 @@ pub struct Geo {
     weather_pair: f64,
     #[serde(default)]
     l2_phase: u64,
+    #[serde(skip)]
+    elev_rev: u64,
     #[serde(default)]
     l2_rain: Vec<f64>,
     #[serde(default)]
@@ -252,6 +254,7 @@ impl Geo {
             pending_ir_strata: Vec::new(),
             weather_pair: 0.0,
             l2_phase: 0,
+            elev_rev: 0,
             l2_rain: vec![0.0; CELLS],
             l2_wind_u: vec![0.0; CELLS],
             l2_wind_v: vec![0.0; CELLS],
@@ -454,6 +457,7 @@ impl Geo {
         if cell < self.previous_bed.len() {
             self.previous_bed[cell] = self.previous_bed[cell].saturating_add(delta_um);
         }
+        self.elev_rev = self.elev_rev.wrapping_add(1);
     }
 
     pub fn site(&self, i: usize, tick: u64) -> Option<Site> {
@@ -540,6 +544,7 @@ impl Geo {
                 false,
             );
             self.surface = Arc::new(Surface::new(crust));
+            self.elev_rev = self.elev_rev.wrapping_add(1);
         }
     }
 
@@ -547,6 +552,7 @@ impl Geo {
         let mut crust = self.surface.crust.clone();
         crust.vent_flux_scale = self.vent_flux_scale;
         self.surface = Arc::new(Surface::new(crust));
+        self.elev_rev = self.elev_rev.wrapping_add(1);
     }
 
     pub fn drill_core(&self, cell: usize) -> Vec<StratumLayer> {
@@ -1135,6 +1141,7 @@ impl Geo {
                         }
                         self.surface = s;
                         self.bed_commit = t;
+                        self.elev_rev = self.elev_rev.wrapping_add(1);
                         self.sync_vent_flux_if_changed();
                     }
                     Output::Routing(q) => self.flow = q,
@@ -1323,6 +1330,7 @@ impl Geo {
             if !strata_updates.is_empty() {
                 let surf = Arc::make_mut(&mut self.surface);
                 surf.crust.deposit_cell_strata_batch(&strata_updates);
+                self.elev_rev = self.elev_rev.wrapping_add(1);
             }
 
             self.flush_ir_strata(t);
@@ -1396,6 +1404,7 @@ impl Geo {
                 surf.crust.excavate_crater(*site, *diam, t);
             }
             self.surface = Arc::new(Surface::new(surf.crust.clone()));
+            self.elev_rev = self.elev_rev.wrapping_add(1);
             if self.pending_l5() {
                 for (site, diam) in craters {
                     self.post_l5_edits.push(SurfaceEdit::Crater {
@@ -1442,6 +1451,7 @@ impl Geo {
                 }
                 let surf = Arc::make_mut(&mut self.surface);
                 surf.crust.deposit_cell_strata_batch(&ash_updates);
+                self.elev_rev = self.elev_rev.wrapping_add(1);
             }
         }
 
@@ -1453,6 +1463,18 @@ impl Geo {
 
     pub fn l2_phase(&self) -> u64 {
         self.l2_phase
+    }
+
+    pub fn bed_commit(&self) -> u64 {
+        self.bed_commit
+    }
+
+    pub fn elev_rev(&self) -> u64 {
+        self.elev_rev
+    }
+
+    pub fn bed_interp_settled(&self, tick: u64) -> bool {
+        tick.saturating_sub(self.bed_commit) >= PLATE_DELAY
     }
 
     pub fn pending_jobs_len(&self) -> usize {

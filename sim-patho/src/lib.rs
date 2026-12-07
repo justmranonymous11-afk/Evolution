@@ -26,10 +26,10 @@ pub use field::{
 };
 pub use host::{
     expressed_trait_vector, splice_cargo_into_genome, step_host_state,
-    step_host_state_with_source, step_host_state_with_source_mode, ActiveInfection, HostContext,
-    HostPathoState, HostStepOutcome, EXCISE_MASS_UMOL, LETHAL_BIOMASS_THRESHOLD,
-    MAX_HOST_INFECTIONS, MEMORY_SLOTS, MICROBIOME_SLOTS, MIN_HOST_BIOMASS, P_SPLICE_CLEAR,
-    P_SPLICE_ENTRY,
+    step_host_state_with_source, step_host_state_with_source_mode,
+    step_host_state_with_source_mode_opt, ActiveInfection, HostContext, HostPathoState,
+    HostStepOutcome, EXCISE_MASS_UMOL, LETHAL_BIOMASS_THRESHOLD, MAX_HOST_INFECTIONS,
+    MEMORY_SLOTS, MICROBIOME_SLOTS, MIN_HOST_BIOMASS, P_SPLICE_CLEAR, P_SPLICE_ENTRY,
 };
 pub use microscopy::{
     build_microscopy_packet, packet_probe_totals, probe_fluorescence, HostNodeSample,
@@ -47,6 +47,18 @@ use std::collections::BTreeMap;
 
 fn default_true() -> bool {
     true
+}
+
+/// Fast-path classification returned by [`PathoWorld::fast_classify_host`].
+#[derive(Clone, Copy, Debug)]
+pub enum HostFastClass {
+    /// Registered, uninfected host in a particle-free cell with no adaptive memory or microbiome
+    /// mass: `step_host_with_source_options(..., compute_catalytic = false)` reduces bit-identically
+    /// to baseline immune maintenance ATP charge (`base_atp`).
+    CleanIdle { base_atp: f64 },
+    /// Host requires full state update in `PathoWorld` (unregistered, infected, has memory or
+    /// microbiome, or occupies a cell with free viral particles).
+    Slow { needs_uv: bool },
 }
 
 /// Authoritative serializable world state for mobile replicators, free particle fields,
@@ -516,6 +528,20 @@ impl PathoWorld {
         autotrophic_stock: Option<&mut f64>,
         ledger: &mut Ledger,
     ) -> Result<HostStepOutcome, &'static str> {
+        self.step_host_with_source_options(seed, tick, host, autotrophic_stock, true, ledger)
+    }
+
+    /// Option-controlled variant of [`Self::step_host_with_source`] allowing callers that
+    /// ignore `catalytic_efficiencies` / `microbiome_digestive_bonus` to skip computing them.
+    pub fn step_host_with_source_options(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        host: &mut HostContext<'_>,
+        autotrophic_stock: Option<&mut f64>,
+        compute_catalytic: bool,
+        ledger: &mut Ledger,
+    ) -> Result<HostStepOutcome, &'static str> {
         let immune_on = self.immune_enabled;
         let payload_on = self.payload_enabled;
         let host_state = self
@@ -523,7 +549,7 @@ impl PathoWorld {
             .entry(host.host_id)
             .or_insert_with(|| HostPathoState::new(0.5, immune_on, payload_on));
 
-        let outcome = step_host_state_with_source_mode(
+        let outcome = step_host_state_with_source_mode_opt(
             seed,
             tick,
             host_state,
@@ -535,12 +561,53 @@ impl PathoWorld {
             immune_on,
             payload_on,
             self.legacy_truncating_salvage,
+            compute_catalytic,
         )?;
 
         self.total_transductions += u64::from(outcome.transductions);
         self.total_clearances += u64::from(outcome.clearances);
         self.total_bursts += u64::from(outcome.bursts);
         Ok(outcome)
+    }
+
+    /// Returns `true` if `host_id` at `cell` could actually observe UV transmittance during this
+    /// tick (either `cell` has extracellular viral particles or `host_id` is currently infected).
+    #[inline]
+    pub fn host_needs_uv(&self, host_id: u64, cell: usize) -> bool {
+        self.field.cell_has_particles(cell)
+            || self.hosts.get(&host_id).is_some_and(|h| h.is_infected())
+    }
+
+    /// Classifies `host_id` at `cell` into a lock-free parallel fast path vs slow host step.
+    ///
+    /// Returns [`HostFastClass::CleanIdle`] only when the cell is free of extracellular
+    /// viral particles, the host is already registered in `self.hosts`, carries no active/latent
+    /// infections, holds zero adaptive immune memory slots, and has zero commensal microbiome
+    /// mass, guaranteeing `step_host_with_source_options(..., compute_catalytic = false)` reduces
+    /// bit-identically to baseline immune maintenance ATP expenditure (`0.02 * inv`).
+    #[inline]
+    pub fn fast_classify_host(&self, host_id: u64, cell: usize) -> HostFastClass {
+        if cell >= self.field.num_cells() {
+            return HostFastClass::Slow { needs_uv: false };
+        }
+        if self.field.cell_has_particles(cell) {
+            return HostFastClass::Slow { needs_uv: true };
+        }
+        let Some(h) = self.hosts.get(&host_id) else {
+            return HostFastClass::Slow { needs_uv: false };
+        };
+        if h.is_infected() {
+            return HostFastClass::Slow { needs_uv: true };
+        }
+        if h.has_any_memory() || h.microbiome_mass() > 0 {
+            return HostFastClass::Slow { needs_uv: false };
+        }
+        let base_atp = if self.immune_enabled && h.immune_enabled {
+            0.02 * (h.immune_investment as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        HostFastClass::CleanIdle { base_atp }
     }
 
     /// Steps an externally owned `&mut HostPathoState` against this world's `arena` and `field`.
@@ -783,6 +850,12 @@ impl PathoWorld {
     /// (commensal microbiome mass does NOT trigger true).
     pub fn has_live_virus(&self) -> bool {
         self.field.total_mass() > 0 || self.hosts.values().any(|h| h.is_infected())
+    }
+
+    /// True iff any extracellular viral particle or non-zero intracellular viral load exists,
+    /// short-circuiting immediately when `field.total_mass() > 0`.
+    pub fn has_any_viral_mass(&self) -> bool {
+        self.field.total_mass() > 0 || self.hosts.values().any(|h| h.intracellular_mass() > 0)
     }
 
     /// Count of organism IDs in `ids` currently carrying at least one active or latent viral infection.

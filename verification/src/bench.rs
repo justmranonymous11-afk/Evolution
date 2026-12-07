@@ -36,6 +36,40 @@ const TRACKED_SPAN_NAMES: [&str; 16] = [
     "planet_weathering",
 ];
 
+const PROFILE_SPAN_NAMES: [&str; 31] = [
+    "xpbd",
+    "xpbd_pass1",
+    "xpbd_merge_sort_flora",
+    "xpbd_pass2",
+    "xpbd_phase5b",
+    "brains",
+    "vision",
+    "acoustics",
+    "metabolism",
+    "meta_holling",
+    "meta_eco_prep",
+    "meta_org_slice",
+    "meta_repro",
+    "patho_excise",
+    "patho_coupled",
+    "patho_field",
+    "l1_flux",
+    "l1_visser",
+    "l1_canopy",
+    "l1_ocean_fvm",
+    "l2_weather",
+    "l2_somatic_dev",
+    "l2_newborn_dev",
+    "l2_modal_dev",
+    "bookkeeping",
+    "bk_refresh_env",
+    "bk_sort_orgs",
+    "bk_phase1_par",
+    "bk_phase1_merge",
+    "planet",
+    "planet_weathering",
+];
+
 struct PhaseSpec {
     name: &'static str,
     spans: &'static [&'static str],
@@ -48,14 +82,77 @@ const MASTER_PHASES: [PhaseSpec; 9] = [
     PhaseSpec { name: "acoustics", spans: &["acoustics"] },
     PhaseSpec {
         name: "metabolism_viral",
-        spans: &["metabolism", "patho_excise", "patho_coupled", "patho_field"],
+        spans: &[
+            "metabolism",
+            "meta_holling",
+            "meta_eco_prep",
+            "meta_org_slice",
+            "meta_repro",
+            "patho_excise",
+            "patho_coupled",
+            "patho_field",
+        ],
     },
-    PhaseSpec { name: "l1_flux", spans: &["l1_flux"] },
+    PhaseSpec {
+        name: "l1_flux",
+        spans: &["l1_flux", "l1_visser", "l1_canopy", "l1_ocean_fvm"],
+    },
     PhaseSpec {
         name: "l2_dev_weather",
         spans: &["l2_weather", "l2_somatic_dev", "l2_newborn_dev", "l2_modal_dev"],
     },
-    PhaseSpec { name: "bookkeeping", spans: &["bookkeeping"] },
+    PhaseSpec {
+        name: "bookkeeping",
+        spans: &[
+            "bookkeeping",
+            "bk_refresh_env",
+            "bk_sort_orgs",
+            "bk_phase1_par",
+            "bk_phase1_merge",
+        ],
+    },
+    PhaseSpec { name: "planet", spans: &["planet", "planet_weathering"] },
+];
+
+const PROFILE_PHASES: [PhaseSpec; 9] = [
+    PhaseSpec {
+        name: "xpbd",
+        spans: &["xpbd", "xpbd_pass1", "xpbd_merge_sort_flora", "xpbd_pass2", "xpbd_phase5b"],
+    },
+    PhaseSpec { name: "brains", spans: &["brains"] },
+    PhaseSpec { name: "vision", spans: &["vision"] },
+    PhaseSpec { name: "acoustics", spans: &["acoustics"] },
+    PhaseSpec {
+        name: "metabolism_viral",
+        spans: &[
+            "metabolism",
+            "meta_holling",
+            "meta_eco_prep",
+            "meta_org_slice",
+            "meta_repro",
+            "patho_excise",
+            "patho_coupled",
+            "patho_field",
+        ],
+    },
+    PhaseSpec {
+        name: "l1_flux",
+        spans: &["l1_flux", "l1_visser", "l1_canopy", "l1_ocean_fvm"],
+    },
+    PhaseSpec {
+        name: "l2_dev_weather",
+        spans: &["l2_weather", "l2_somatic_dev", "l2_newborn_dev", "l2_modal_dev"],
+    },
+    PhaseSpec {
+        name: "bookkeeping",
+        spans: &[
+            "bookkeeping",
+            "bk_refresh_env",
+            "bk_sort_orgs",
+            "bk_phase1_par",
+            "bk_phase1_merge",
+        ],
+    },
     PhaseSpec { name: "planet", spans: &["planet", "planet_weathering"] },
 ];
 
@@ -76,15 +173,21 @@ struct SpanStats {
 
 struct SpanTimer {
     next_id: AtomicU64,
+    tracked: &'static [&'static str],
     inner: Arc<Mutex<TimerInner>>,
 }
 
 impl SpanTimer {
     fn new() -> (Self, Arc<Mutex<TimerInner>>) {
+        Self::new_for(&TRACKED_SPAN_NAMES)
+    }
+
+    fn new_for(tracked: &'static [&'static str]) -> (Self, Arc<Mutex<TimerInner>>) {
         let inner = Arc::new(Mutex::new(TimerInner::default()));
         (
             Self {
                 next_id: AtomicU64::new(1),
+                tracked,
                 inner: inner.clone(),
             },
             inner,
@@ -102,12 +205,12 @@ impl SpanTimer {
 
 impl Subscriber for SpanTimer {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        TRACKED_SPAN_NAMES.contains(&metadata.name())
+        self.tracked.contains(&metadata.name())
     }
     fn new_span(&self, span: &Attributes<'_>) -> Id {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let name = span.metadata().name();
-        if let Some(&known) = TRACKED_SPAN_NAMES.iter().find(|&&p| p == name) {
+        if let Some(&known) = self.tracked.iter().find(|&&p| p == name) {
             if let Ok(mut guard) = self.inner.lock() {
                 guard.span_names.insert(id, known);
             }
@@ -618,6 +721,1091 @@ pub fn run_saturation_bench() -> Result<Value> {
     out.insert("phases".into(), json!(phases));
     out.insert("passed".into(), json!(cpu_budget_pass && tps_pass));
     Ok(Value::Object(out))
+}
+
+/// Diagnostic 1-thread vs 8-thread per-phase & per-sub-span profiler on the exact Gate 1 saturation fixture.
+pub fn run_profile_8t() -> Result<Value> {
+    let contract = verification::GateContract::load_frozen().map_err(anyhow::Error::msg)?;
+    let free_target = contract.get_u64("gate1.cpu", "free").map_err(anyhow::Error::msg)? as usize;
+    let sessile_target = contract.get_u64("gate1.cpu", "sessile").map_err(anyhow::Error::msg)? as usize;
+
+    let mut w = World::new_saturated_benchmark(CANONICAL_SEED, free_target, sessile_target)
+        .map_err(anyhow::Error::msg)?;
+    let seeded_strains = w.seed_viral_strains(2).map_err(anyhow::Error::msg)?;
+    ensure!(
+        seeded_strains.len() == 2 && seeded_strains[0] != seeded_strains[1],
+        "expected 2 distinct seeded viral strains, got {:?}",
+        seeded_strains
+    );
+    advance_world_ticks(&mut w, 8)?;
+    w.audit().map_err(anyhow::Error::msg)?;
+
+    let mut w_1 = w.clone();
+    let mut w_8_raw = w.clone();
+    let mut w_1_xpbd = w.clone();
+    let mut w_8_diag = w.clone();
+    let w_ab_base = w.clone();
+    let mut w_8_prof = w;
+    let sample_ticks = 64u64;
+
+    let pool_1 = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .stack_size(8 * 1024 * 1024)
+        .build()?;
+    let (sub_1, inner_1) = SpanTimer::new_for(&PROFILE_SPAN_NAMES);
+    let wall_1core_s = pool_1.install(|| -> Result<f64> {
+        let st = Instant::now();
+        tracing::subscriber::with_default(sub_1, || advance_world_ticks(&mut w_1, sample_ticks))?;
+        Ok(st.elapsed().as_secs_f64())
+    })?;
+
+    let pool_8 = rayon::ThreadPoolBuilder::new()
+        .num_threads(8)
+        .stack_size(8 * 1024 * 1024)
+        .build()?;
+    let wall_8raw_s = pool_8.install(|| -> Result<f64> {
+        let st = Instant::now();
+        advance_world_ticks(&mut w_8_raw, sample_ticks)?;
+        Ok(st.elapsed().as_secs_f64())
+    })?;
+
+    let (sub_8, inner_8) = SpanTimer::new_for(&PROFILE_SPAN_NAMES);
+    let wall_8prof_s = pool_8.install(|| -> Result<f64> {
+        let st = Instant::now();
+        tracing::subscriber::with_default(sub_8, || advance_world_ticks(&mut w_8_prof, sample_ticks))?;
+        Ok(st.elapsed().as_secs_f64())
+    })?;
+
+    let world_audit_passed =
+        w_1.audit().is_ok() && w_8_raw.audit().is_ok() && w_8_prof.audit().is_ok();
+    ensure!(world_audit_passed, "world conservation audit failed after profile-8t");
+    let h1 = w_1.hash().map_err(anyhow::Error::msg)?;
+    let h8_raw = w_8_raw.hash().map_err(anyhow::Error::msg)?;
+    let h8_prof = w_8_prof.hash().map_err(anyhow::Error::msg)?;
+    let workload_hashes_match = h1 == h8_raw && h1 == h8_prof;
+
+    w_1_xpbd.life.profile_xpbd_enabled = true;
+    pool_1.install(|| advance_world_ticks(&mut w_1_xpbd, sample_ticks))?;
+    let h1_xpbd = w_1_xpbd.hash().map_err(anyhow::Error::msg)?;
+    ensure!(
+        h1_xpbd == h1,
+        "profile_xpbd_enabled altered 1T determinism: {h1_xpbd:?} != {h1:?}"
+    );
+    w_8_diag.life.profile_p1_diag_enabled = true;
+    let wall_8diag_s = pool_8.install(|| -> Result<f64> {
+        let st = Instant::now();
+        advance_world_ticks(&mut w_8_diag, sample_ticks)?;
+        Ok(st.elapsed().as_secs_f64())
+    })?;
+    let h8_diag = w_8_diag.hash().map_err(anyhow::Error::msg)?;
+    ensure!(
+        h8_diag == h1,
+        "profile_p1_diag_enabled altered 8T determinism: {h8_diag:?} != {h1:?}"
+    );
+    let diag = &w_8_diag.life.profile_p1_diag;
+    let diag_denom = diag.ticks.max(1) as f64;
+    let diag_ns_to_ms = |ns: u64| ns as f64 / 1.0e6 / diag_denom;
+    let p1_worker_busy_ms: [f64; 8] = std::array::from_fn(|i| diag_ns_to_ms(diag.p1_worker_ns[i]));
+    let p1_flora_worker_ms: [f64; 8] =
+        std::array::from_fn(|i| diag_ns_to_ms(diag.p1_flora_worker_ns[i]));
+    let p2_worker_busy_ms: [f64; 8] = std::array::from_fn(|i| diag_ns_to_ms(diag.p2_worker_ns[i]));
+    let p1_mean_ms = p1_worker_busy_ms.iter().sum::<f64>() / 8.0;
+    let p1_max_ms = p1_worker_busy_ms.iter().copied().fold(0.0f64, f64::max);
+    let p1_worker_imbalance_ratio = if p1_mean_ms > 0.0 {
+        p1_max_ms / p1_mean_ms
+    } else {
+        0.0
+    };
+    let mut chunk_samples = diag.p1_chunk_ns_samples.clone();
+    chunk_samples.sort_unstable();
+    let chunk_pct_ms = |q: f64| -> f64 {
+        if chunk_samples.is_empty() {
+            0.0
+        } else {
+            let idx = (((chunk_samples.len() - 1) as f64) * q).round() as usize;
+            chunk_samples[idx] as f64 / 1.0e6
+        }
+    };
+    let mut top5_chunk_ms: Vec<f64> = chunk_samples
+        .iter()
+        .rev()
+        .take(5)
+        .map(|&ns| ns as f64 / 1.0e6)
+        .collect();
+    while top5_chunk_ms.len() < 5 {
+        top5_chunk_ms.push(0.0);
+    }
+    let p1_last_finish_ms = diag_ns_to_ms(diag.p1_last_finish_ns);
+    let p1_mean_finish_ms = diag_ns_to_ms(diag.p1_mean_finish_ns);
+    let p1_tail_gap_ms = p1_last_finish_ms - p1_mean_finish_ms;
+    let p1_b1_wait_ms = diag_ns_to_ms(diag.p1_b1_wait_ns);
+    let p1_b2_wait_ms = diag_ns_to_ms(diag.p1_b2_wait_ns);
+    let p1_mean_entry_ms = diag_ns_to_ms(diag.p1_mean_entry_ns);
+    let p1_max_entry_ms = diag_ns_to_ms(diag.p1_max_entry_ns);
+    let p1_mean_first_claim_ms = diag_ns_to_ms(diag.p1_mean_first_claim_ns);
+    let p1_max_first_claim_ms = diag_ns_to_ms(diag.p1_max_first_claim_ns);
+    let p1_per_tick_imbalance_ms = diag_ns_to_ms(diag.p1_per_tick_imbalance_ns);
+    let p1_finisher_entry_ms = diag_ns_to_ms(diag.p1_finisher_entry_ns);
+    let p1_finisher_busy_ms = diag_ns_to_ms(diag.p1_finisher_busy_ns);
+    let p1_finisher_mean_rank = diag.p1_finisher_rank_sum as f64 / diag_denom;
+    let p1_finisher_last_chunk_ms = diag_ns_to_ms(diag.p1_finisher_last_chunk_ns);
+    let p2_last_finish_ms = diag_ns_to_ms(diag.p2_last_finish_ns);
+    let hot_sway_occupied_cells = w_8_diag.life.sessile_flora.hot_sway_occupied_cells();
+    let diag_8t_fused = json!({
+        "wall_8t_diag_ms_per_tick": wall_8diag_s * 1000.0 / (sample_ticks as f64),
+        "p1_worker_busy_ms": p1_worker_busy_ms,
+        "p1_flora_worker_ms": p1_flora_worker_ms,
+        "p1_sum_chunk_ms": diag_ns_to_ms(diag.p1_chunk_ns_sum),
+        "p1_min_chunk_ms": chunk_pct_ms(0.0),
+        "p1_p50_chunk_ms": chunk_pct_ms(0.50),
+        "p1_p95_chunk_ms": chunk_pct_ms(0.95),
+        "p1_p99_chunk_ms": chunk_pct_ms(0.99),
+        "p1_max_chunk_ms": chunk_pct_ms(1.0),
+        "p1_top5_chunk_ms": top5_chunk_ms,
+        "p1_worker_imbalance_ratio": p1_worker_imbalance_ratio,
+        "p1_last_finish_ms": p1_last_finish_ms,
+        "p1_mean_finish_ms": p1_mean_finish_ms,
+        "p1_tail_gap_ms": p1_tail_gap_ms,
+        "p1_b1_wait_ms": p1_b1_wait_ms,
+        "p1_b2_wait_ms": p1_b2_wait_ms,
+        "p1_mean_entry_ms": p1_mean_entry_ms,
+        "p1_max_entry_ms": p1_max_entry_ms,
+        "p1_mean_first_claim_ms": p1_mean_first_claim_ms,
+        "p1_max_first_claim_ms": p1_max_first_claim_ms,
+        "p1_per_tick_imbalance_ms": p1_per_tick_imbalance_ms,
+        "p1_finisher_entry_ms": p1_finisher_entry_ms,
+        "p1_finisher_busy_ms": p1_finisher_busy_ms,
+        "p1_finisher_mean_rank": p1_finisher_mean_rank,
+        "p1_finisher_last_chunk_ms": p1_finisher_last_chunk_ms,
+        "p2_last_finish_ms": p2_last_finish_ms,
+        "hot_sway_occupied_cells": hot_sway_occupied_cells,
+        "p2_worker_busy_ms": p2_worker_busy_ms,
+        "bk_opt_snap_orgs_per_tick": diag.bk_opt_snap_orgs as f64 / diag_denom,
+        "fuse_vab_xpbd_ticks": diag.fuse_vab_xpbd_ticks,
+        "brain_calls_per_tick": diag.brain_calls as f64 / diag_denom,
+        "brain_horiz_gt0_per_tick": diag.brain_horiz_gt0 as f64 / diag_denom,
+        "brain_pred_upd_per_tick": diag.brain_pred_upd as f64 / diag_denom,
+        "brain_pol_upd_per_tick": diag.brain_pol_upd as f64 / diag_denom,
+    });
+    let xp = &w_1_xpbd.life.profile_xpbd;
+    let xp_denom = xp.ticks.max(1) as f64;
+    let ns_to_ms = |ns: u64| ns as f64 / 1.0e6 / xp_denom;
+    let p1_sub_ns = xp.p1_pel_web_solve_ns
+        + xp.p1_pel_web_post_ns
+        + xp.p1_pel_noweb_solve_ns
+        + xp.p1_pel_noweb_post_ns
+        + xp.p1_leg_oct_solve_ns
+        + xp.p1_leg_oct_post_ns
+        + xp.p1_leg_batch_solve_ns
+        + xp.p1_leg_batch_post_ns
+        + xp.p1_scalar_nonleg_ns
+        + xp.p1_scalar_leg_ns
+        + xp.p1_passive_ns
+        + xp.p1_rooted_ns;
+    let p1_prep_plus_flora_ms = ns_to_ms(xp.pass1_total_ns.saturating_sub(p1_sub_ns));
+    let p1_prep_accounted_ns = p1_sub_ns
+        + xp.p1_prep_cpg_ns
+        + xp.p1_prep_sync_floor_ns
+        + xp.p1_prep_dispatch_ns
+        + xp.p1_prep_bucket_ns
+        + xp.run_flora_ns;
+    let p1_prep_unaccounted_ms = ns_to_ms(xp.pass1_total_ns.saturating_sub(p1_prep_accounted_ns));
+
+    let wall_1core_ms = wall_1core_s * 1000.0 / (sample_ticks as f64);
+    let wall_8raw_ms = wall_8raw_s * 1000.0 / (sample_ticks as f64);
+    let wall_8prof_ms = wall_8prof_s * 1000.0 / (sample_ticks as f64);
+    let profiler_overhead_ms = wall_8prof_ms - wall_8raw_ms;
+    let measured_8thread_raw_tps = sample_ticks as f64 / wall_8raw_s.max(1e-9);
+    let measured_8thread_prof_tps = sample_ticks as f64 / wall_8prof_s.max(1e-9);
+    let overall_speedup_1t_to_8t = wall_1core_ms / wall_8raw_ms.max(1e-9);
+
+    let stats_1 = SpanTimer::snapshot(&inner_1);
+    let stats_8 = SpanTimer::snapshot(&inner_8);
+    let span_count = |stats: &SpanStats, sp: &str| -> u64 {
+        *stats.enter_counts.get(sp).unwrap_or(&0)
+    };
+    let span_ms = |stats: &SpanStats, sp: &str| -> f64 {
+        (*stats.exclusive_ns.get(sp).unwrap_or(&0) as f64) / 1.0e6 / (sample_ticks as f64)
+    };
+
+    let mut phases = Vec::with_capacity(9);
+    let mut sum_phases_1t_ms = 0.0f64;
+    let mut sum_phases_8t_ms = 0.0f64;
+    for spec in &PROFILE_PHASES {
+        let mut core_1t_ms = 0.0f64;
+        let mut wall_8t_ms = 0.0f64;
+        let mut sub_spans = Vec::with_capacity(spec.spans.len());
+        for &sp in spec.spans {
+            let ms1 = span_ms(&stats_1, sp);
+            let ms8 = span_ms(&stats_8, sp);
+            core_1t_ms += ms1;
+            wall_8t_ms += ms8;
+            sub_spans.push(json!({
+                "span": sp,
+                "enter_count_1t": span_count(&stats_1, sp),
+                "enter_count_8t": span_count(&stats_8, sp),
+                "core_1t_ms": ms1,
+                "wall_8t_ms": ms8,
+                "speedup": if ms8 > 1e-9 { ms1 / ms8 } else { 0.0 },
+                "share_8t_pct": 100.0 * ms8 / wall_8prof_ms.max(1e-9),
+            }));
+        }
+        sum_phases_1t_ms += core_1t_ms;
+        sum_phases_8t_ms += wall_8t_ms;
+        phases.push(json!({
+            "phase": spec.name,
+            "core_1t_ms": core_1t_ms,
+            "wall_8t_ms": wall_8t_ms,
+            "speedup": if wall_8t_ms > 1e-9 { core_1t_ms / wall_8t_ms } else { 0.0 },
+            "share_8t_pct": 100.0 * wall_8t_ms / wall_8prof_ms.max(1e-9),
+            "sub_spans": sub_spans,
+        }));
+    }
+
+    let unaccounted_1t_ms = wall_1core_ms - sum_phases_1t_ms;
+    let unaccounted_8t_ms = wall_8prof_ms - sum_phases_8t_ms;
+
+    let xpbd_breakdown_1t = {
+        let mut m = serde_json::Map::new();
+        m.insert("ticks".into(), json!(xp.ticks));
+        m.insert("pass1_total_ms".into(), json!(ns_to_ms(xp.pass1_total_ns)));
+        m.insert("stage2_merge_sort_ms".into(), json!(ns_to_ms(xp.stage2_merge_sort_ns)));
+        m.insert("run_flora_ms".into(), json!(ns_to_ms(xp.run_flora_ns)));
+        m.insert("pass2_total_ms".into(), json!(ns_to_ms(xp.pass2_total_ns)));
+        m.insert("p1_prep_plus_flora_ms".into(), json!(p1_prep_plus_flora_ms));
+        m.insert("p1_prep_unaccounted_ms".into(), json!(p1_prep_unaccounted_ms));
+        m.insert("p1_pel_web_quads_per_tick".into(), json!(xp.p1_pel_web_quads as f64 / xp_denom));
+        m.insert("p1_pel_web_solve_ms".into(), json!(ns_to_ms(xp.p1_pel_web_solve_ns)));
+        m.insert("p1_pel_web_post_ms".into(), json!(ns_to_ms(xp.p1_pel_web_post_ns)));
+        m.insert("p1_pel_noweb_quads_per_tick".into(), json!(xp.p1_pel_noweb_quads as f64 / xp_denom));
+        m.insert("p1_pel_noweb_solve_ms".into(), json!(ns_to_ms(xp.p1_pel_noweb_solve_ns)));
+        m.insert("p1_pel_noweb_post_ms".into(), json!(ns_to_ms(xp.p1_pel_noweb_post_ns)));
+        m.insert("p1_leg_octs_per_tick".into(), json!(xp.p1_leg_octs as f64 / xp_denom));
+        m.insert("p1_leg_oct_solve_ms".into(), json!(ns_to_ms(xp.p1_leg_oct_solve_ns)));
+        m.insert("p1_leg_oct_post_ms".into(), json!(ns_to_ms(xp.p1_leg_oct_post_ns)));
+        m.insert("p1_leg_batches_per_tick".into(), json!(xp.p1_leg_batches as f64 / xp_denom));
+        m.insert("p1_leg_batch_orgs_per_tick".into(), json!(xp.p1_leg_batch_orgs as f64 / xp_denom));
+        m.insert("p1_leg_batch_solve_ms".into(), json!(ns_to_ms(xp.p1_leg_batch_solve_ns)));
+        m.insert("p1_leg_batch_post_ms".into(), json!(ns_to_ms(xp.p1_leg_batch_post_ns)));
+        m.insert("p1_scalar_nonleg_per_tick".into(), json!(xp.p1_scalar_nonleg as f64 / xp_denom));
+        m.insert("p1_scalar_nonleg_ms".into(), json!(ns_to_ms(xp.p1_scalar_nonleg_ns)));
+        m.insert("p1_scalar_leg_per_tick".into(), json!(xp.p1_scalar_leg as f64 / xp_denom));
+        m.insert("p1_scalar_leg_ms".into(), json!(ns_to_ms(xp.p1_scalar_leg_ns)));
+        m.insert("p1_passive_orgs_per_tick".into(), json!(xp.p1_passive_orgs as f64 / xp_denom));
+        m.insert("p1_passive_ms".into(), json!(ns_to_ms(xp.p1_passive_ns)));
+        m.insert("p1_rooted_orgs_per_tick".into(), json!(xp.p1_rooted_orgs as f64 / xp_denom));
+        m.insert("p1_rooted_ms".into(), json!(ns_to_ms(xp.p1_rooted_ns)));
+        m.insert("p2_leg_octs_per_tick".into(), json!(xp.p2_leg_octs as f64 / xp_denom));
+        m.insert("p2_pel_web_quads_per_tick".into(), json!(xp.p2_pel_web_quads as f64 / xp_denom));
+        m.insert("p2_pel_noweb_quads_per_tick".into(), json!(xp.p2_pel_noweb_quads as f64 / xp_denom));
+        m.insert("p2_leg_batches_per_tick".into(), json!(xp.p2_leg_batches as f64 / xp_denom));
+        m.insert("p2_pel_pairs_per_tick".into(), json!(xp.p2_pel_pairs as f64 / xp_denom));
+        m.insert("p2_leg_scalars_per_tick".into(), json!(xp.p2_leg_scalars as f64 / xp_denom));
+        m.insert("p2_pel_scalars_per_tick".into(), json!(xp.p2_pel_scalars as f64 / xp_denom));
+        m.insert("p2_solve_ms".into(), json!(ns_to_ms(xp.p2_solve_ns)));
+        m.insert("p2_post_ms".into(), json!(ns_to_ms(xp.p2_post_ns)));
+        m.insert("breach_fallback_lanes_total".into(), json!(xp.breach_fallback_lanes));
+        m.insert("general_fallback_lanes_total".into(), json!(xp.general_fallback_lanes));
+        m.insert("hinge_cold_hits_total".into(), json!(xp.hinge_cold_hits));
+        m.insert("dist_cold_hits_total".into(), json!(xp.dist_cold_hits));
+        m.insert("p1_prep_cpg_ms".into(), json!(ns_to_ms(xp.p1_prep_cpg_ns)));
+        m.insert("p1_prep_sync_floor_ms".into(), json!(ns_to_ms(xp.p1_prep_sync_floor_ns)));
+        m.insert("p1_prep_dispatch_ms".into(), json!(ns_to_ms(xp.p1_prep_dispatch_ns)));
+        m.insert("p1_prep_bucket_ms".into(), json!(ns_to_ms(xp.p1_prep_bucket_ns)));
+        m.insert("capture_lane_ms".into(), json!(ns_to_ms(xp.capture_lane_ns)));
+        m.insert("leg_oct_prep_ik_ms".into(), json!(ns_to_ms(xp.leg_oct_prep_ik_ns)));
+        m.insert("leg_oct_jac_ms".into(), json!(ns_to_ms(xp.leg_oct_jac_ns)));
+        m.insert("leg_oct_sweeps_ms".into(), json!(ns_to_ms(xp.leg_oct_sweeps_ns)));
+        m.insert("leg_oct_finish_ms".into(), json!(ns_to_ms(xp.leg_oct_finish_ns)));
+        m.insert("leg_oct_sw_edge_anc_ms".into(), json!(ns_to_ms(xp.leg_oct_sw_edge_anc_ns)));
+        m.insert("leg_oct_sw_na_ms".into(), json!(ns_to_ms(xp.leg_oct_sw_na_ns)));
+        m.insert("leg_oct_sw_contact_ms".into(), json!(ns_to_ms(xp.leg_oct_sw_contact_ns)));
+        m.insert("web_tan_ms".into(), json!(ns_to_ms(xp.web_tan_ns)));
+        m.insert("web_mass_ms".into(), json!(ns_to_ms(xp.web_mass_ns)));
+        m.insert("web_aero_ms".into(), json!(ns_to_ms(xp.web_aero_ns)));
+        m.insert("web_rft_ms".into(), json!(ns_to_ms(xp.web_rft_ns)));
+        m.insert("web_sgs_edge_ms".into(), json!(ns_to_ms(xp.web_sgs_edge_ns)));
+        m.insert("web_sgs_hgs_ms".into(), json!(ns_to_ms(xp.web_sgs_hgs_ns)));
+        m.insert("web_sgs_hjac_ms".into(), json!(ns_to_ms(xp.web_sgs_hjac_ns)));
+        m.insert("web_sgs_strut_ms".into(), json!(ns_to_ms(xp.web_sgs_strut_ns)));
+        m.insert("web_fin_ms".into(), json!(ns_to_ms(xp.web_fin_ns)));
+        m.insert("leg_oct_n_counts".into(), json!(xp.leg_oct_n_counts));
+        m.insert("leg_oct_fallback_quads".into(), json!(xp.leg_oct_fallback_quads));
+        m.insert("hinge_mode_quads".into(), json!(xp.hinge_mode_quads));
+        m.insert("hc_pel_uv_total".into(), json!(xp.hc_pel_uv));
+        m.insert("hc_pel_planar_total".into(), json!(xp.hc_pel_planar));
+        m.insert("hc_pel_3d_col_total".into(), json!(xp.hc_pel_3d_col));
+        m.insert("hc_pel_3d_fast_total".into(), json!(xp.hc_pel_3d_fast));
+        m.insert("hc_pel_u3d_total".into(), json!(xp.hc_pel_u3d));
+        m.insert("hc_pel_pm_mix_total".into(), json!(xp.hc_pel_pm_mix));
+        m.insert("hc_gen_uv_total".into(), json!(xp.hc_gen_uv));
+        m.insert("hc_gen_planar_total".into(), json!(xp.hc_gen_planar));
+        m.insert("hc_gen_3d_col_total".into(), json!(xp.hc_gen_3d_col));
+        m.insert("hc_gen_3d_fast_total".into(), json!(xp.hc_gen_3d_fast));
+        m.insert("hc_gen_3d_oop_total".into(), json!(xp.hc_gen_3d_oop));
+        m.insert("hc_gen_pm_mix_total".into(), json!(xp.hc_gen_pm_mix));
+        serde_json::Value::Object(m)
+    };
+    let sizes = sim_life::struct_sizes_bytes();
+    let struct_sizes_bytes = json!({
+        "organism": sizes[0],
+        "mechanics_cache": sizes[1],
+        "predictive_forebrain": sizes[2],
+        "local_sensory_input": sizes[3],
+        "global_legged_job": sizes[4],
+        "global_pelagic_job": sizes[5],
+        "brain_and_sense": sim_life::brain_and_sense_size_bytes(),
+    });
+
+    let ab_pattern = [true, false, false, true, true, false, false, true];
+    let ab_ticks = 32u64;
+    let mut ab_blocks = Vec::with_capacity(ab_pattern.len());
+    let mut ab_on_ms = Vec::with_capacity(4);
+    let mut ab_off_ms = Vec::with_capacity(4);
+    let mut ab_ref_hash: Option<String> = None;
+    let mut ab_hashes_match = true;
+    for (bi, &epoch_fused) in ab_pattern.iter().enumerate() {
+        let mut w_ab = w_ab_base.clone();
+        w_ab.life.disable_xpbd_epoch_fuse = !epoch_fused;
+        let sec = pool_8.install(|| -> Result<f64> {
+            let st = Instant::now();
+            advance_world_ticks(&mut w_ab, ab_ticks)?;
+            Ok(st.elapsed().as_secs_f64())
+        })?;
+        w_ab.audit().map_err(anyhow::Error::msg)?;
+        let h = w_ab.hash().map_err(anyhow::Error::msg)?;
+        if let Some(ref rh) = ab_ref_hash {
+            if &h != rh {
+                ab_hashes_match = false;
+            }
+        } else {
+            ab_ref_hash = Some(h);
+        }
+        let ms_per_tick = sec * 1000.0 / (ab_ticks as f64);
+        if epoch_fused {
+            ab_on_ms.push(ms_per_tick);
+        } else {
+            ab_off_ms.push(ms_per_tick);
+        }
+        ab_blocks.push(json!({
+            "block": bi,
+            "epoch_fused": epoch_fused,
+            "ms_per_tick": ms_per_tick,
+        }));
+    }
+    ensure!(ab_hashes_match, "ab_epoch_same_vab world hash mismatch");
+    let mean_f = |xs: &[f64]| xs.iter().sum::<f64>() / (xs.len().max(1) as f64);
+    let median_f = |xs: &[f64]| {
+        let mut v = xs.to_vec();
+        v.sort_by(f64::total_cmp);
+        0.5 * (v[v.len() / 2 - 1] + v[v.len() / 2])
+    };
+    let fused_on_mean_ms = mean_f(&ab_on_ms);
+    let fused_off_mean_ms = mean_f(&ab_off_ms);
+    let fused_on_median_ms = median_f(&ab_on_ms);
+    let fused_off_median_ms = median_f(&ab_off_ms);
+    let ab_epoch_same_vab = json!({
+        "ticks_per_block": ab_ticks,
+        "hashes_match": ab_hashes_match,
+        "fused_on_mean_ms": fused_on_mean_ms,
+        "fused_off_mean_ms": fused_off_mean_ms,
+        "delta_on_minus_off_ms": fused_on_mean_ms - fused_off_mean_ms,
+        "fused_on_median_ms": fused_on_median_ms,
+        "fused_off_median_ms": fused_off_median_ms,
+        "delta_median_on_minus_off_ms": fused_on_median_ms - fused_off_median_ms,
+        "blocks": ab_blocks,
+    });
+
+    Ok(json!({
+        "sample_ticks": sample_ticks,
+        "world_audit_passed": world_audit_passed,
+        "workload_hashes_match": workload_hashes_match,
+        "wall_1core_ms_per_tick": wall_1core_ms,
+        "wall_8thread_raw_ms_per_tick": wall_8raw_ms,
+        "wall_8thread_prof_ms_per_tick": wall_8prof_ms,
+        "profiler_overhead_ms_per_tick": profiler_overhead_ms,
+        "measured_8thread_raw_tps": measured_8thread_raw_tps,
+        "measured_8thread_prof_tps": measured_8thread_prof_tps,
+        "overall_speedup_1t_to_8t": overall_speedup_1t_to_8t,
+        "unaccounted_1t_ms_per_tick": unaccounted_1t_ms,
+        "unaccounted_8t_ms_per_tick": unaccounted_8t_ms,
+        "struct_sizes_bytes": struct_sizes_bytes,
+        "xpbd_breakdown_1t": xpbd_breakdown_1t,
+        "diag_8t_fused": diag_8t_fused,
+        "ab_epoch_same_vab": ab_epoch_same_vab,
+        "phases": phases,
+    }))
+}
+
+fn synthetic_5node_walker() -> (sim_life::development::Graph, sim_life::mechanics::Mechanics) {
+    use sim_life::development::{tissue, Graph, Node, K_TF, TISSUE_COUNT};
+    use sim_life::mechanics::Mechanics;
+    let mut tis = [0.0f64; TISSUE_COUNT];
+    tis[tissue::STRUCTURE] = 0.55;
+    tis[tissue::MUSCLE] = 0.45;
+    let mk_node = |rest: [f64; 3], axis: [f64; 3], parent: Option<u8>, m_ap: f64, m_dv: f64, m_pd: f64, phi: f64, lvl: u8| Node {
+        rest,
+        axis,
+        parent,
+        radius_m: 0.005,
+        level: lvl,
+        voltage: -0.7,
+        morphogen: [m_ap, m_dv, m_pd, phi],
+        tf: [0.0; K_TF],
+        tissue: tis,
+        mineral: 0.2,
+        invagination: 0.2,
+        light_bar: 0.0,
+        stress_bar: 0.0,
+        module_id: 0,
+        severed_stump: false,
+        expected_children: 0,
+    };
+    let nodes = vec![
+        mk_node([0.04, 0.0, 0.025], [1.0, 0.0, 0.0], None, 0.5, 0.0, 0.0, 0.0, 0),
+        mk_node([-0.04, 0.0, 0.025], [-1.0, 0.0, 0.0], Some(0), -0.5, 0.0, 0.0, 0.0, 1),
+        mk_node([0.02, 0.035, 0.0], [-0.2, 0.7, -0.7], Some(0), 0.3, 0.6, 0.5, 0.0, 1),
+        mk_node([0.02, -0.035, 0.0], [-0.2, -0.7, -0.7], Some(0), 0.3, -0.6, 0.5, std::f64::consts::PI, 1),
+        mk_node([-0.03, 0.035, 0.0], [0.1, 0.7, -0.7], Some(1), -0.4, 0.6, 0.5, 0.0, 2),
+    ];
+    let g = Graph {
+        nodes,
+        edges: vec![[0, 1], [0, 2], [0, 3], [1, 4]],
+        webs: Vec::new(),
+        revision: 0,
+    };
+    let mut m = Mechanics::from_graph(&g, [0.0, 0.0, 0.0]);
+    let z_lo = (0..5)
+        .map(|i| m.pos[i][2] - m.radii[i])
+        .fold(f64::INFINITY, f64::min);
+    if z_lo.is_finite() {
+        m.translate([0.0, 0.0, -z_lo]);
+    }
+    m.velocity.fill([0.0; 3]);
+    (g, m)
+}
+
+struct LeggedHarvestSpecimen {
+    node_count: usize,
+    sampled_tick: u64,
+    org_id: u64,
+    synthetic: bool,
+    active_gait: bool,
+    graph: sim_life::development::Graph,
+    mech0: sim_life::mechanics::Mechanics,
+    phase0: f64,
+    amp: f64,
+}
+
+struct LeggedHarvest {
+    specimens: Vec<LeggedHarvestSpecimen>,
+    histogram: BTreeMap<usize, usize>,
+    histogram_by_tick: BTreeMap<u64, BTreeMap<String, usize>>,
+    spontaneous_dry_count: usize,
+    land_state_count: usize,
+    world_tick: u64,
+}
+
+fn harvest_converge_specimens(amp: f64) -> Result<LeggedHarvest> {
+    let contract = verification::GateContract::load_frozen().map_err(anyhow::Error::msg)?;
+    let free_target = contract.get_u64("gate1.cpu", "free").map_err(anyhow::Error::msg)? as usize;
+    let sessile_target = contract.get_u64("gate1.cpu", "sessile").map_err(anyhow::Error::msg)? as usize;
+
+    let mut w = World::new_saturated_benchmark(CANONICAL_SEED, free_target, sessile_target)
+        .map_err(anyhow::Error::msg)?;
+    let seeded_strains = w.seed_viral_strains(2).map_err(anyhow::Error::msg)?;
+    ensure!(
+        seeded_strains.len() == 2 && seeded_strains[0] != seeded_strains[1],
+        "expected 2 distinct seeded viral strains, got {:?}",
+        seeded_strains
+    );
+    advance_world_ticks(&mut w, 8)?;
+    w.audit().map_err(anyhow::Error::msg)?;
+
+    let mut histogram: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut histogram_by_tick: BTreeMap<u64, BTreeMap<String, usize>> = BTreeMap::new();
+    let mut sampled_counts: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let mut specimens: Vec<LeggedHarvestSpecimen> = Vec::new();
+    let mut spontaneous_dry_count = 0usize;
+    let mut land_state_count = 0usize;
+
+    let harvest_specs = [(8u64, 0u64), (32u64, 24u64), (64u64, 32u64)];
+    for &(target_tick, delta_ticks) in &harvest_specs {
+        if delta_ticks > 0 {
+            advance_world_ticks(&mut w, delta_ticks)?;
+            w.audit().map_err(anyhow::Error::msg)?;
+        }
+        let sea = w.geo.sea_level_m(w.tick);
+        let mut by_n_tick: BTreeMap<usize, Vec<(&sim_life::Organism, bool)>> = BTreeMap::new();
+        let mut tick_hist: BTreeMap<usize, usize> = BTreeMap::new();
+        for o in &w.life.organisms {
+            if o.nodes < 5 || o.expr.muscle <= 0.02 {
+                continue;
+            }
+            let n = o
+                .mechanics
+                .pos
+                .len()
+                .min(o.graph.nodes.len())
+                .min(sim_life::development::MAX_NODES);
+            if n < 5 {
+                continue;
+            }
+            let c = o.cell % sim_geo::mesh::CELLS;
+            let on_dry_land = w.geo.elevation_m(c, w.tick) >= sea;
+            let rooted = o.sessile_anchored || o.modal_sway.is_some();
+            let is_spontaneous_dry = o.land.is_none()
+                && on_dry_land
+                && !rooted
+                && sim_life::mechanics::has_lateral_feet(&o.graph, n);
+            if o.land.is_some() {
+                land_state_count += 1;
+            } else if is_spontaneous_dry {
+                spontaneous_dry_count += 1;
+            } else {
+                continue;
+            }
+            let active_gait = o.mechanics.clone().cached_has_active_gait(&o.graph, n);
+            *histogram.entry(n).or_insert(0) += 1;
+            *tick_hist.entry(n).or_insert(0) += 1;
+            by_n_tick.entry(n).or_default().push((o, active_gait));
+        }
+        histogram_by_tick.insert(
+            target_tick,
+            tick_hist
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        );
+        for (n, mut list) in by_n_tick {
+            if sampled_counts.contains(&n) {
+                continue;
+            }
+            sampled_counts.insert(n);
+            list.sort_by_key(|(o, act)| (!*act, o.id));
+            let cap = if n <= 8 { 4 } else { 2 };
+            for &(o, active_gait) in list.iter().take(cap) {
+                let mut mech0 = o.mechanics.clone();
+                let z_lo = (0..n)
+                    .map(|i| mech0.pos[i][2] - mech0.radii[i])
+                    .fold(f64::INFINITY, f64::min);
+                if z_lo.is_finite() {
+                    mech0.translate([0.0, 0.0, -z_lo]);
+                }
+                let phase0 = o.land.as_ref().map(|l| l.gait.phase).unwrap_or(o.cpg.phase);
+                specimens.push(LeggedHarvestSpecimen {
+                    node_count: n,
+                    sampled_tick: target_tick,
+                    org_id: o.id,
+                    synthetic: false,
+                    active_gait,
+                    graph: o.graph.clone(),
+                    mech0,
+                    phase0,
+                    amp,
+                });
+            }
+        }
+    }
+    if !sampled_counts.contains(&5) {
+        let (g, mech0) = synthetic_5node_walker();
+        let mut m0 = mech0;
+        let active_gait = m0.cached_has_active_gait(&g, 5);
+        specimens.push(LeggedHarvestSpecimen {
+            node_count: 5,
+            sampled_tick: 0,
+            org_id: 0,
+            synthetic: true,
+            active_gait,
+            graph: g,
+            mech0: m0,
+            phase0: 0.0,
+            amp,
+        });
+    }
+    Ok(LeggedHarvest {
+        specimens,
+        histogram,
+        histogram_by_tick,
+        spontaneous_dry_count,
+        land_state_count,
+        world_tick: w.tick,
+    })
+}
+
+/// Offline fixed-compliance convergence assay for legged 3D walking across live organisms.
+pub fn run_converge_legged() -> Result<Value> {
+    const ROLLOUT_TICKS: usize = 96;
+    const GAIT_AMP: f64 = 0.85;
+    const GROUND_MU: f64 = 0.78;
+    let omega_per_tick = std::f64::consts::TAU * 1.2 * sim_life::mechanics::DT;
+
+    let harvest = harvest_converge_specimens(GAIT_AMP)?;
+    let specimens = harvest.specimens;
+    let histogram = harvest.histogram;
+    let histogram_by_tick = harvest.histogram_by_tick;
+    let spontaneous_dry_count = harvest.spontaneous_dry_count;
+    let land_state_count = harvest.land_state_count;
+    let world_tick = harvest.world_tick;
+
+    #[derive(Clone, Copy)]
+    struct Cfg {
+        name: &'static str,
+        sub_n: usize,
+        sweeps: usize,
+        block3_na: bool,
+    }
+    let configs = [
+        Cfg { name: "gold_sub32_sw16_scalar", sub_n: 32, sweeps: 16, block3_na: false },
+        Cfg { name: "ref_sub64_sw16_scalar", sub_n: 64, sweeps: 16, block3_na: false },
+        Cfg { name: "ref_sub64_sw32_scalar", sub_n: 64, sweeps: 32, block3_na: false },
+        Cfg { name: "ref_sub4_sw64_scalar", sub_n: 4, sweeps: 64, block3_na: false },
+        Cfg { name: "sub4_sw4_scalar", sub_n: 4, sweeps: 4, block3_na: false },
+        Cfg { name: "sub4_sw5_scalar", sub_n: 4, sweeps: 5, block3_na: false },
+        Cfg { name: "sub4_sw6_scalar", sub_n: 4, sweeps: 6, block3_na: false },
+        Cfg { name: "sub4_sw8_scalar", sub_n: 4, sweeps: 8, block3_na: false },
+        Cfg { name: "sub4_sw32_scalar", sub_n: 4, sweeps: 32, block3_na: false },
+        Cfg { name: "sub4_sw4_block3", sub_n: 4, sweeps: 4, block3_na: true },
+        Cfg { name: "sub4_sw5_block3", sub_n: 4, sweeps: 5, block3_na: true },
+        Cfg { name: "sub4_sw6_block3", sub_n: 4, sweeps: 6, block3_na: true },
+        Cfg { name: "sub4_sw8_block3", sub_n: 4, sweeps: 8, block3_na: true },
+        Cfg { name: "gold_sub32_sw16_block3", sub_n: 32, sweeps: 16, block3_na: true },
+        Cfg { name: "ref_sub64_sw32_block3", sub_n: 64, sweeps: 32, block3_na: true },
+        Cfg { name: "ref_sub4_sw64_block3", sub_n: 4, sweeps: 64, block3_na: true },
+        Cfg { name: "sub4_sw32_block3", sub_n: 4, sweeps: 32, block3_na: true },
+    ];
+    const GOLD_IDX: usize = 0;
+    const SUB4_REF_IDX: usize = 3;
+    const SW8_SCALAR_IDX: usize = 7;
+
+    struct RolloutOutcome {
+        final_pos: Vec<[f64; 3]>,
+        com_xy_disp_m: f64,
+        disp_xy: [f64; 2],
+        yaw_rad: f64,
+        mean_avg_normal_n: f64,
+        max_edge_res_m: f64,
+        max_anc_res_m: f64,
+        max_na_res_m: f64,
+        max_ground_pen_m: f64,
+        block3_fallbacks_total: u64,
+        nonfinite_recoveries_total: u64,
+        wall_us_per_step: f64,
+        worst_pre_state: Option<(sim_life::mechanics::Mechanics, usize, f64)>,
+    }
+
+    let rollout = |sp: &LeggedHarvestSpecimen, cfg: Cfg, capture_worst: bool| -> RolloutOutcome {
+        let mut m = sp.mech0.clone();
+        let c0 = m.center();
+        let mut sum_avg_n = 0.0f64;
+        let mut max_edge = 0.0f64;
+        let mut max_anc = 0.0f64;
+        let mut max_na = 0.0f64;
+        let mut max_pen = 0.0f64;
+        let mut fb_tot = 0u64;
+        let mut nf_tot = 0u64;
+        let mut worst_na_seen = -1.0f64;
+        let mut worst_pre_state: Option<(sim_life::mechanics::Mechanics, usize, f64)> = None;
+        let t0 = Instant::now();
+        for tick in 0..ROLLOUT_TICKS {
+            let phase = sp.phase0 + (tick as f64) * omega_per_tick;
+            let pre_m = if capture_worst { Some(m.clone()) } else { None };
+            let diag = m.step_legged_3d_ref(
+                &sp.graph,
+                phase,
+                sp.amp,
+                GROUND_MU,
+                9.81,
+                0.0,
+                cfg.sub_n,
+                cfg.sweeps,
+                cfg.block3_na,
+            );
+            if let Some(pm) = pre_m {
+                if diag.max_na_res_m > worst_na_seen {
+                    worst_na_seen = diag.max_na_res_m;
+                    worst_pre_state = Some((pm, tick, phase));
+                }
+            }
+            sum_avg_n += diag.avg_normal_n;
+            max_edge = max_edge.max(diag.max_edge_res_m);
+            max_anc = max_anc.max(diag.max_anc_res_m);
+            max_na = max_na.max(diag.max_na_res_m);
+            max_pen = max_pen.max(diag.max_ground_pen_m);
+            fb_tot += diag.block3_fallbacks;
+            if diag.nonfinite_recovered {
+                nf_tot += 1;
+            }
+        }
+        let wall_us_per_step = (t0.elapsed().as_secs_f64() * 1.0e6) / (ROLLOUT_TICKS as f64);
+        let cf = m.center();
+        let dx = cf[0] - c0[0];
+        let dy = cf[1] - c0[1];
+        let yaw_rad = m
+            .legged_world_heading(&sp.graph)
+            .or_else(|| m.planar_yaw(&sp.graph))
+            .unwrap_or(0.0);
+        RolloutOutcome {
+            final_pos: m.pos[..sp.node_count].to_vec(),
+            com_xy_disp_m: dx.hypot(dy),
+            disp_xy: [dx, dy],
+            yaw_rad,
+            mean_avg_normal_n: sum_avg_n / (ROLLOUT_TICKS as f64),
+            max_edge_res_m: max_edge,
+            max_anc_res_m: max_anc,
+            max_na_res_m: max_na,
+            max_ground_pen_m: max_pen,
+            block3_fallbacks_total: fb_tot,
+            nonfinite_recoveries_total: nf_tot,
+            wall_us_per_step,
+            worst_pre_state,
+        }
+    };
+
+    const INIT_SWEEPS: [usize; 9] = [1, 2, 4, 5, 6, 8, 16, 32, 64];
+    const WORST_SWEEPS: [usize; 5] = [4, 8, 16, 32, 64];
+
+    #[derive(Default, Clone, Copy)]
+    struct StepDecayAgg {
+        max_na_res_m: f64,
+        max_anc_res_m: f64,
+        max_edge_res_m: f64,
+        block3_fallbacks_total: u64,
+    }
+
+    let mut init_decay: BTreeMap<usize, Vec<(usize, bool, StepDecayAgg)>> = BTreeMap::new();
+    let mut worst_decay: BTreeMap<usize, Vec<(usize, bool, StepDecayAgg)>> = BTreeMap::new();
+    let mut anc_geom_by_n: BTreeMap<usize, (f64, f64, f64, f64)> = BTreeMap::new();
+
+    let wrap_angle = |a: f64| -> f64 {
+        let mut d = (a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
+            - std::f64::consts::PI;
+        if d <= -std::f64::consts::PI {
+            d += std::f64::consts::TAU;
+        }
+        d
+    };
+
+    struct MetricRow {
+        com_xy_disp_m: f64,
+        com_xy_rel_err_vs_gold: f64,
+        com_xy_vec_err_m: f64,
+        yaw_err_rad_vs_gold: f64,
+        max_node_pos_err_m_vs_gold: f64,
+        normal_rel_err_vs_gold: f64,
+        com_xy_rel_err_vs_sub4_ref: f64,
+        com_xy_vec_err_m_vs_sub4_ref: f64,
+        yaw_err_rad_vs_sub4_ref: f64,
+        max_node_pos_err_m_vs_sub4_ref: f64,
+        normal_rel_err_vs_sub4_ref: f64,
+        mean_avg_normal_n: f64,
+        max_edge_res_m: f64,
+        max_anc_res_m: f64,
+        max_na_res_m: f64,
+        max_ground_pen_m: f64,
+        block3_fallbacks_total: u64,
+        nonfinite_recoveries_total: u64,
+        wall_us_per_step: f64,
+    }
+
+    let mut per_n_rows: BTreeMap<usize, Vec<Vec<MetricRow>>> = BTreeMap::new();
+    let mut per_n_meta: BTreeMap<usize, (usize, usize, usize, Vec<Value>)> = BTreeMap::new();
+
+    for sp in &specimens {
+        let entry = per_n_meta
+            .entry(sp.node_count)
+            .or_insert_with(|| (0, 0, 0, Vec::new()));
+        entry.0 += 1;
+        if sp.synthetic {
+            entry.1 += 1;
+        }
+        if sp.active_gait {
+            entry.2 += 1;
+        }
+        let init_geom = sp.mech0.clone().legged_anchor_geom(&sp.graph);
+
+        let outcomes: Vec<RolloutOutcome> = configs
+            .iter()
+            .enumerate()
+            .map(|(ci, &cfg)| rollout(sp, cfg, ci == SW8_SCALAR_IDX))
+            .collect();
+        let (mut worst_m, worst_tick, worst_phase) = outcomes[SW8_SCALAR_IDX]
+            .worst_pre_state
+            .clone()
+            .unwrap_or_else(|| (sp.mech0.clone(), 0, sp.phase0));
+        let worst_geom = worst_m.legged_anchor_geom(&sp.graph);
+        entry.3.push(json!({
+            "org_id": sp.org_id,
+            "sampled_tick": sp.sampled_tick,
+            "synthetic": sp.synthetic,
+            "active_gait": sp.active_gait,
+            "phase0": sp.phase0,
+            "amp": sp.amp,
+            "init_anc_sin_theta": init_geom.map(|g| g.0),
+            "init_anc_edge_ratio": init_geom.map(|g| g.1),
+            "worst_tick": worst_tick,
+            "worst_anc_sin_theta": worst_geom.map(|g| g.0),
+            "worst_anc_edge_ratio": worst_geom.map(|g| g.1),
+        }));
+        let geom_agg = anc_geom_by_n
+            .entry(sp.node_count)
+            .or_insert((f64::INFINITY, 0.0, f64::INFINITY, 0.0));
+        if let Some((st, er)) = init_geom {
+            geom_agg.0 = geom_agg.0.min(st);
+            geom_agg.1 = geom_agg.1.max(er);
+        }
+        if let Some((st, er)) = worst_geom {
+            geom_agg.2 = geom_agg.2.min(st);
+            geom_agg.3 = geom_agg.3.max(er);
+        }
+
+        let init_vec = init_decay.entry(sp.node_count).or_insert_with(|| {
+            let mut v = Vec::with_capacity(INIT_SWEEPS.len() * 2);
+            for b3 in [false, true] {
+                for &sw in &INIT_SWEEPS {
+                    v.push((sw, b3, StepDecayAgg::default()));
+                }
+            }
+            v
+        });
+        for &mut (sw, b3, ref mut agg) in init_vec.iter_mut() {
+            let mut m = sp.mech0.clone();
+            let d = m.step_legged_3d_ref(&sp.graph, sp.phase0, sp.amp, GROUND_MU, 9.81, 0.0, 4, sw, b3);
+            agg.max_na_res_m = agg.max_na_res_m.max(d.max_na_res_m);
+            agg.max_anc_res_m = agg.max_anc_res_m.max(d.max_anc_res_m);
+            agg.max_edge_res_m = agg.max_edge_res_m.max(d.max_edge_res_m);
+            agg.block3_fallbacks_total += d.block3_fallbacks;
+        }
+
+        let worst_vec = worst_decay.entry(sp.node_count).or_insert_with(|| {
+            let mut v = Vec::with_capacity(WORST_SWEEPS.len() * 2);
+            for b3 in [false, true] {
+                for &sw in &WORST_SWEEPS {
+                    v.push((sw, b3, StepDecayAgg::default()));
+                }
+            }
+            v
+        });
+        for &mut (sw, b3, ref mut agg) in worst_vec.iter_mut() {
+            let mut m = worst_m.clone();
+            let d = m.step_legged_3d_ref(&sp.graph, worst_phase, sp.amp, GROUND_MU, 9.81, 0.0, 4, sw, b3);
+            agg.max_na_res_m = agg.max_na_res_m.max(d.max_na_res_m);
+            agg.max_anc_res_m = agg.max_anc_res_m.max(d.max_anc_res_m);
+            agg.max_edge_res_m = agg.max_edge_res_m.max(d.max_edge_res_m);
+            agg.block3_fallbacks_total += d.block3_fallbacks;
+        }
+        let gold = &outcomes[GOLD_IDX];
+        let sub4_ref = &outcomes[SUB4_REF_IDX];
+        let err_against = |out: &RolloutOutcome, reference: &RolloutOutcome| -> (f64, f64, f64, f64, f64) {
+            let vec_err = (out.disp_xy[0] - reference.disp_xy[0])
+                .hypot(out.disp_xy[1] - reference.disp_xy[1]);
+            let rel_err = if reference.com_xy_disp_m > 1e-6 {
+                vec_err / reference.com_xy_disp_m
+            } else {
+                vec_err
+            };
+            let yaw_err = wrap_angle(out.yaw_rad - reference.yaw_rad).abs();
+            let pos_err = out
+                .final_pos
+                .iter()
+                .zip(reference.final_pos.iter())
+                .map(|(p, q)| {
+                    let dx = p[0] - q[0];
+                    let dy = p[1] - q[1];
+                    let dz = p[2] - q[2];
+                    (dx * dx + dy * dy + dz * dz).sqrt()
+                })
+                .fold(0.0f64, f64::max);
+            let norm_err = (out.mean_avg_normal_n - reference.mean_avg_normal_n).abs()
+                / reference.mean_avg_normal_n.abs().max(1e-6);
+            (rel_err, vec_err, yaw_err, pos_err, norm_err)
+        };
+
+        let rows_vec = per_n_rows
+            .entry(sp.node_count)
+            .or_insert_with(|| (0..configs.len()).map(|_| Vec::new()).collect());
+        for (ci, out) in outcomes.iter().enumerate() {
+            let (
+                com_xy_rel_err_vs_gold,
+                com_xy_vec_err_m,
+                yaw_err_rad_vs_gold,
+                max_node_pos_err_m_vs_gold,
+                normal_rel_err_vs_gold,
+            ) = err_against(out, gold);
+            let (
+                com_xy_rel_err_vs_sub4_ref,
+                com_xy_vec_err_m_vs_sub4_ref,
+                yaw_err_rad_vs_sub4_ref,
+                max_node_pos_err_m_vs_sub4_ref,
+                normal_rel_err_vs_sub4_ref,
+            ) = err_against(out, sub4_ref);
+
+            rows_vec[ci].push(MetricRow {
+                com_xy_disp_m: out.com_xy_disp_m,
+                com_xy_rel_err_vs_gold,
+                com_xy_vec_err_m,
+                yaw_err_rad_vs_gold,
+                max_node_pos_err_m_vs_gold,
+                normal_rel_err_vs_gold,
+                com_xy_rel_err_vs_sub4_ref,
+                com_xy_vec_err_m_vs_sub4_ref,
+                yaw_err_rad_vs_sub4_ref,
+                max_node_pos_err_m_vs_sub4_ref,
+                normal_rel_err_vs_sub4_ref,
+                mean_avg_normal_n: out.mean_avg_normal_n,
+                max_edge_res_m: out.max_edge_res_m,
+                max_anc_res_m: out.max_anc_res_m,
+                max_na_res_m: out.max_na_res_m,
+                max_ground_pen_m: out.max_ground_pen_m,
+                block3_fallbacks_total: out.block3_fallbacks_total,
+                nonfinite_recoveries_total: out.nonfinite_recoveries_total,
+                wall_us_per_step: out.wall_us_per_step,
+            });
+        }
+    }
+
+    let mut groups: Vec<Value> = Vec::new();
+    for (&n, rows_per_cfg) in &per_n_rows {
+        let (cnt, synth_cnt, act_cnt, samples_meta) = &per_n_meta[&n];
+        let mut cfg_json = Vec::with_capacity(configs.len());
+        for (ci, cfg) in configs.iter().enumerate() {
+            let rows = &rows_per_cfg[ci];
+            let k = rows.len().max(1) as f64;
+            let mean_of = |f: fn(&MetricRow) -> f64| -> f64 {
+                rows.iter().map(f).sum::<f64>() / k
+            };
+            let max_of = |f: fn(&MetricRow) -> f64| -> f64 {
+                rows.iter().map(f).fold(0.0f64, f64::max)
+            };
+            cfg_json.push(json!({
+                "config": cfg.name,
+                "sub_n": cfg.sub_n,
+                "sweeps": cfg.sweeps,
+                "block3_na": cfg.block3_na,
+                "mean_com_xy_disp_m": mean_of(|r| r.com_xy_disp_m),
+                "mean_com_xy_rel_err_vs_gold": mean_of(|r| r.com_xy_rel_err_vs_gold),
+                "max_com_xy_rel_err_vs_gold": max_of(|r| r.com_xy_rel_err_vs_gold),
+                "mean_com_xy_vec_err_m": mean_of(|r| r.com_xy_vec_err_m),
+                "max_com_xy_vec_err_m": max_of(|r| r.com_xy_vec_err_m),
+                "mean_yaw_err_rad_vs_gold": mean_of(|r| r.yaw_err_rad_vs_gold),
+                "max_yaw_err_rad_vs_gold": max_of(|r| r.yaw_err_rad_vs_gold),
+                "mean_max_node_pos_err_m_vs_gold": mean_of(|r| r.max_node_pos_err_m_vs_gold),
+                "max_node_pos_err_m_vs_gold": max_of(|r| r.max_node_pos_err_m_vs_gold),
+                "mean_normal_rel_err_vs_gold": mean_of(|r| r.normal_rel_err_vs_gold),
+                "max_normal_rel_err_vs_gold": max_of(|r| r.normal_rel_err_vs_gold),
+                "mean_com_xy_rel_err_vs_sub4_ref": mean_of(|r| r.com_xy_rel_err_vs_sub4_ref),
+                "max_com_xy_rel_err_vs_sub4_ref": max_of(|r| r.com_xy_rel_err_vs_sub4_ref),
+                "mean_com_xy_vec_err_m_vs_sub4_ref": mean_of(|r| r.com_xy_vec_err_m_vs_sub4_ref),
+                "mean_yaw_err_rad_vs_sub4_ref": mean_of(|r| r.yaw_err_rad_vs_sub4_ref),
+                "max_node_pos_err_m_vs_sub4_ref": max_of(|r| r.max_node_pos_err_m_vs_sub4_ref),
+                "mean_normal_rel_err_vs_sub4_ref": mean_of(|r| r.normal_rel_err_vs_sub4_ref),
+                "mean_avg_normal_n": mean_of(|r| r.mean_avg_normal_n),
+                "max_edge_res_m": max_of(|r| r.max_edge_res_m),
+                "max_anc_res_m": max_of(|r| r.max_anc_res_m),
+                "max_na_res_m": max_of(|r| r.max_na_res_m),
+                "max_ground_pen_m": max_of(|r| r.max_ground_pen_m),
+                "block3_fallbacks_total": rows.iter().map(|r| r.block3_fallbacks_total).sum::<u64>(),
+                "nonfinite_recoveries_total": rows.iter().map(|r| r.nonfinite_recoveries_total).sum::<u64>(),
+                "mean_wall_us_per_step": mean_of(|r| r.wall_us_per_step),
+            }));
+        }
+        let decay_to_json = |items: &[(usize, bool, StepDecayAgg)]| -> Vec<Value> {
+            items
+                .iter()
+                .map(|&(sw, b3, agg)| {
+                    json!({
+                        "sweeps": sw,
+                        "block3_na": b3,
+                        "max_na_res_m": agg.max_na_res_m,
+                        "max_anc_res_m": agg.max_anc_res_m,
+                        "max_edge_res_m": agg.max_edge_res_m,
+                        "block3_fallbacks_total": agg.block3_fallbacks_total,
+                    })
+                })
+                .collect()
+        };
+        let ga = anc_geom_by_n
+            .get(&n)
+            .copied()
+            .unwrap_or((f64::NAN, f64::NAN, f64::NAN, f64::NAN));
+        groups.push(json!({
+            "node_count": n,
+            "specimen_count": cnt,
+            "synthetic_count": synth_cnt,
+            "active_gait_count": act_cnt,
+            "min_init_anc_sin_theta": if ga.0.is_finite() { Some(ga.0) } else { None },
+            "max_init_anc_edge_ratio": if ga.1 > 0.0 && ga.1.is_finite() { Some(ga.1) } else { None },
+            "min_worst_anc_sin_theta": if ga.2.is_finite() { Some(ga.2) } else { None },
+            "max_worst_anc_edge_ratio": if ga.3 > 0.0 && ga.3.is_finite() { Some(ga.3) } else { None },
+            "specimens": samples_meta,
+            "configs": cfg_json,
+            "single_step_init": init_decay.get(&n).map(|v| decay_to_json(v)).unwrap_or_default(),
+            "single_step_worst_tick": worst_decay.get(&n).map(|v| decay_to_json(v)).unwrap_or_default(),
+        }));
+    }
+
+    let hist_json: BTreeMap<String, usize> = histogram
+        .iter()
+        .map(|(k, v)| (k.to_string(), *v))
+        .collect();
+    let hist_by_tick_json: BTreeMap<String, BTreeMap<String, usize>> = histogram_by_tick
+        .into_iter()
+        .map(|(t, m)| (t.to_string(), m))
+        .collect();
+
+    Ok(json!({
+        "rollout_ticks": ROLLOUT_TICKS,
+        "omega_per_tick": omega_per_tick,
+        "amp": GAIT_AMP,
+        "mu": GROUND_MU,
+        "world_tick": world_tick,
+        "spontaneous_dry_count": spontaneous_dry_count,
+        "land_state_count": land_state_count,
+        "histogram_by_tick": hist_by_tick_json,
+        "terrestrial_node_histogram": hist_json,
+        "total_specimens": specimens.len(),
+        "groups": groups,
+    }))
+}
+
+/// Frozen `sub == 0` target-compatibility and 4-term residual decomposition diagnostic for spontaneous `N=8` walkers.
+pub fn run_diag_n8() -> Result<Value> {
+    const GAIT_AMP: f64 = 0.85;
+    const GROUND_MU: f64 = 0.78;
+    const SWEEP_COUNTS: &[usize] = &[1, 2, 4, 5, 6, 8, 16, 32, 64];
+    let harvest = harvest_converge_specimens(GAIT_AMP)?;
+    let mut out_specimens = Vec::new();
+    for sp in harvest.specimens.into_iter().filter(|s| s.node_count == 8) {
+        let diag = sp.mech0.diag_legged_substep0(
+            &sp.graph,
+            sp.node_count,
+            sp.phase0,
+            sp.amp,
+            0.0,
+            GROUND_MU,
+            9.81,
+            4,
+            SWEEP_COUNTS,
+        );
+        out_specimens.push(json!({
+            "org_id": sp.org_id,
+            "node_count": sp.node_count,
+            "sampled_tick": sp.sampled_tick,
+            "synthetic": sp.synthetic,
+            "active_gait": sp.active_gait,
+            "phase0": sp.phase0,
+            "amp": sp.amp,
+            "substep0": diag,
+        }));
+    }
+    Ok(json!({
+        "world_tick": harvest.world_tick,
+        "sub_n": 4,
+        "mu": GROUND_MU,
+        "sweep_counts": SWEEP_COUNTS,
+        "specimen_count": out_specimens.len(),
+        "specimens": out_specimens,
+    }))
 }
 
 #[cfg(test)]

@@ -67,12 +67,41 @@ def resolve_cmd(args: list[str], path_env: str) -> list[str]:
     return args
 
 
+def check_windows_ac_power(cmd: list[str], env: dict[str, str]) -> int:
+    """Refuse heavy CPU benchmarks on battery power unless GENESIS_ALLOW_BATTERY=1."""
+    if os.name != "nt" or env.get("GENESIS_ALLOW_BATTERY") == "1":
+        return 0
+    if not any(arg in ("saturation-bench", "profile-8t") for arg in cmd):
+        return 0
+    import ctypes
+
+    class SYSTEM_POWER_STATUS(ctypes.Structure):
+        _fields_ = [
+            ("ACLineStatus", ctypes.c_ubyte),
+            ("BatteryFlag", ctypes.c_ubyte),
+            ("BatteryLifePercent", ctypes.c_ubyte),
+            ("SystemStatusFlag", ctypes.c_ubyte),
+            ("BatteryLifeTime", ctypes.c_uint32),
+            ("BatteryFullLifeTime", ctypes.c_uint32),
+        ]
+
+    status = SYSTEM_POWER_STATUS()
+    if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(status)) and status.ACLineStatus == 0:
+        print(
+            "Refusing to run benchmark on battery power (ACLineStatus=0); "
+            "plug in AC or set GENESIS_ALLOW_BATTERY=1",
+            file=sys.stderr,
+        )
+        return 3
+    return 0
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print("usage: heavy.py <command> [args...]", file=sys.stderr)
         return 2
     env = os.environ.copy()
-    env.setdefault("CARGO_BUILD_JOBS", "2")
+    env.setdefault("CARGO_BUILD_JOBS", "4")
     env.setdefault("CARGO_TARGET_DIR", str(ROOT / "target"))
     env.setdefault("NODE_OPTIONS", "--max-old-space-size=4096")
     cargo_bin = Path.home() / ".cargo" / "bin"
@@ -80,6 +109,9 @@ def main() -> int:
         env["PATH"] = str(cargo_bin) + os.pathsep + env.get("PATH", "")
 
     cmd = resolve_cmd(sys.argv[1:], env.get("PATH", ""))
+    ac_rc = check_windows_ac_power(cmd, env)
+    if ac_rc != 0:
+        return ac_rc
     LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
     with open(LOCK_PATH, "a+b") as fh:
         acquire_lock(fh)

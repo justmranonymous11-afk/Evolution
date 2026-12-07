@@ -45,9 +45,9 @@ def main() -> int:
     tests_log.write_text("", encoding="utf-8")
 
     run([PY, str(ROOT / "scripts" / "static_audit.py"), str(out / "static_audit.json")])
-    run(HEAVY + ["cargo", "test", "--release", "--workspace", "--", "--test-threads=1"], capture_to=tests_log)
+    run(HEAVY + ["cargo", "test", "--locked", "--release", "--workspace", "--", "--test-threads=1"], capture_to=tests_log)
     run(["node", str(ROOT / "protocol" / "golden_vectors" / "verify.ts")], capture_to=tests_log)
-    run(HEAVY + ["cargo", "build", "--release", "--bins"])
+    run(HEAVY + ["cargo", "build", "--locked", "--release", "--bins"])
 
     ver = str(ROOT / "target" / "release" / f"verification{EXE}")
     run(HEAVY + [ver, "mechanisms", "--out", str(out)])

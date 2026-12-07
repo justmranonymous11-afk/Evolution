@@ -142,6 +142,12 @@ impl HostPathoState {
         self.infections.iter().any(|o| o.is_some())
     }
 
+    /// Returns `true` if the host has any non-zero adaptive memory strength.
+    #[inline]
+    pub fn has_any_memory(&self) -> bool {
+        self.memory_strength.iter().any(|&s| s > 0.0)
+    }
+
     /// Returns `true` if the host already harbors `strain_id`.
     #[inline]
     pub fn has_strain(&self, strain_id: u32) -> bool {
@@ -433,6 +439,38 @@ pub fn step_host_state_with_source_mode(
     tick: u64,
     host_state: &mut HostPathoState,
     host: &mut HostContext<'_>,
+    autotrophic_stock: Option<&mut f64>,
+    arena: &mut StrainArena,
+    field: &mut ParticleField,
+    ledger: &mut Ledger,
+    global_immune_enabled: bool,
+    global_payload_enabled: bool,
+    legacy_truncating_salvage: bool,
+) -> Result<HostStepOutcome, &'static str> {
+    step_host_state_with_source_mode_opt(
+        seed,
+        tick,
+        host_state,
+        host,
+        autotrophic_stock,
+        arena,
+        field,
+        ledger,
+        global_immune_enabled,
+        global_payload_enabled,
+        legacy_truncating_salvage,
+        true,
+    )
+}
+
+/// Option-controlled variant of [`step_host_state_with_source_mode`], allowing callers
+/// that ignore `catalytic_efficiencies` to skip computing it on every host.
+#[allow(clippy::too_many_arguments)]
+pub fn step_host_state_with_source_mode_opt(
+    seed: u64,
+    tick: u64,
+    host_state: &mut HostPathoState,
+    host: &mut HostContext<'_>,
     mut autotrophic_stock: Option<&mut f64>,
     arena: &mut StrainArena,
     field: &mut ParticleField,
@@ -440,6 +478,7 @@ pub fn step_host_state_with_source_mode(
     global_immune_enabled: bool,
     global_payload_enabled: bool,
     legacy_truncating_salvage: bool,
+    compute_catalytic: bool,
 ) -> Result<HostStepOutcome, &'static str> {
     if host.cell >= field.num_cells() {
         return Err("host cell out of range");
@@ -448,17 +487,21 @@ pub fn step_host_state_with_source_mode(
     let immune_on = global_immune_enabled && host_state.immune_enabled;
     let payload_on = global_payload_enabled && host_state.payload_enabled;
     let inv = (host_state.immune_investment as f64).clamp(0.0, 1.0);
-    let shield = host_state.competitive_shield();
     let structural_floor = host.min_structural_biomass.max(0);
     let hijack_floor = structural_floor.saturating_add(2).max(MIN_HOST_BIOMASS);
     let lethal_floor = structural_floor.max(LETHAL_BIOMASS_THRESHOLD);
 
     let mut outcome = HostStepOutcome {
-        microbiome_digestive_bonus: host_state.microbiome_digestive_bonus(),
-        catalytic_efficiencies: host_catalytic_efficiencies(
-            &host.genome.surface_tags,
-            &DEFAULT_CATALYTIC_OPTIMA,
-        ),
+        microbiome_digestive_bonus: if compute_catalytic {
+            host_state.microbiome_digestive_bonus()
+        } else {
+            0.0
+        },
+        catalytic_efficiencies: if compute_catalytic {
+            host_catalytic_efficiencies(&host.genome.surface_tags, &DEFAULT_CATALYTIC_OPTIMA)
+        } else {
+            [1.0; 3]
+        },
         ..HostStepOutcome::default()
     };
 
@@ -470,48 +513,53 @@ pub fn step_host_state_with_source_mode(
         outcome.atp_cost += spent;
         outcome.immune_atp_cost += spent;
 
-        for s in 0..MEMORY_SLOTS {
-            let strength = host_state.memory_strength[s];
-            if strength <= 0.0 {
-                continue;
-            }
-            if is_self_reactive(host_state.memory[s], host.genome.self_tag) {
-                let dmg = 0.06 * (strength as f64) * (0.5 + 0.5 * inv);
-                outcome.autoimmune_damage += dmg;
-                let auto_atp = (4.0 * dmg).min(host.atp.max(0.0));
-                *host.atp = (*host.atp - auto_atp).max(0.0);
-                outcome.atp_cost += auto_atp;
-                outcome.immune_atp_cost += auto_atp;
+        if host_state.has_any_memory() {
+            for s in 0..MEMORY_SLOTS {
+                let strength = host_state.memory_strength[s];
+                if strength <= 0.0 {
+                    continue;
+                }
+                if is_self_reactive(host_state.memory[s], host.genome.self_tag) {
+                    let dmg = 0.06 * (strength as f64) * (0.5 + 0.5 * inv);
+                    outcome.autoimmune_damage += dmg;
+                    let auto_atp = (4.0 * dmg).min(host.atp.max(0.0));
+                    *host.atp = (*host.atp - auto_atp).max(0.0);
+                    outcome.atp_cost += auto_atp;
+                    outcome.immune_atp_cost += auto_atp;
 
-                if *host.biomass > 0 {
-                    let raw_loss = libm::ceil((*host.biomass as f64) * dmg * 0.25) as i64;
-                    let loss = raw_loss.max(1).min(*host.biomass);
-                    if loss > 0 {
-                        ledger.transfer(Pool::Living, Pool::Detritus, Species::Organic, loss)?;
-                        debit_host_biomass(host.biomass, &mut autotrophic_stock, loss);
-                        outcome.autoimmune_loss_umol += loss;
-                        outcome.detritus_delta += loss;
+                    if *host.biomass > 0 {
+                        let raw_loss = libm::ceil((*host.biomass as f64) * dmg * 0.25) as i64;
+                        let loss = raw_loss.max(1).min(*host.biomass);
+                        if loss > 0 {
+                            ledger.transfer(Pool::Living, Pool::Detritus, Species::Organic, loss)?;
+                            debit_host_biomass(host.biomass, &mut autotrophic_stock, loss);
+                            outcome.autoimmune_loss_umol += loss;
+                            outcome.detritus_delta += loss;
+                        }
+                    }
+                    if (*host.biomass <= lethal_floor || outcome.autoimmune_damage >= 1.0)
+                        && outcome.lethal_cause.is_none()
+                    {
+                        outcome.lethal_cause = Some(DeathCause::Autoimmune);
                     }
                 }
-                if (*host.biomass <= lethal_floor || outcome.autoimmune_damage >= 1.0)
-                    && outcome.lethal_cause.is_none()
-                {
-                    outcome.lethal_cause = Some(DeathCause::Autoimmune);
+                // Gentle memory decay (half-life ~13,860 ticks).
+                let decayed = strength * 0.99995;
+                if decayed < 0.01 {
+                    host_state.memory[s] = 0;
+                    host_state.memory_strength[s] = 0.0;
+                } else {
+                    host_state.memory_strength[s] = decayed;
                 }
-            }
-            // Gentle memory decay (half-life ~13,860 ticks).
-            let decayed = strength * 0.99995;
-            if decayed < 0.01 {
-                host_state.memory[s] = 0;
-                host_state.memory_strength[s] = 0.0;
-            } else {
-                host_state.memory_strength[s] = decayed;
             }
         }
     }
 
     // 2. Exposure to extracellular free particles in host's local cell.
-    if host_state.active_infection_count() < MAX_HOST_INFECTIONS {
+    if field.cell_has_particles(host.cell)
+        && host_state.active_infection_count() < MAX_HOST_INFECTIONS
+    {
+        let shield = host_state.competitive_shield();
         let local_slots = *field.cell_slots(host.cell);
         for slot in local_slots {
             if slot.strain_id == 0 || slot.mass_umol <= 0 {
@@ -592,274 +640,276 @@ pub fn step_host_state_with_source_mode(
     }
 
     // 3. Step each intracellular infection (latency -> hijacking -> burst -> clearance -> shedding).
-    let eff_stress = host.stress.max(host.uv_transmittance * 0.9);
-    for slot_idx in 0..MAX_HOST_INFECTIONS {
-        let Some(mut inf) = host_state.infections[slot_idx] else {
-            continue;
-        };
-        let Some(strain) = arena.get(inf.strain_id).cloned() else {
-            // Defensive cleanup if strain was somehow missing.
-            if inf.load_umol > 0 {
-                ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, inf.load_umol)?;
-                outcome.detritus_delta += inf.load_umol;
-            }
-            host_state.infections[slot_idx] = None;
-            continue;
-        };
+    if host_state.is_infected() {
+        let eff_stress = host.stress.max(host.uv_transmittance * 0.9);
+        for slot_idx in 0..MAX_HOST_INFECTIONS {
+            let Some(mut inf) = host_state.infections[slot_idx] else {
+                continue;
+            };
+            let Some(strain) = arena.get(inf.strain_id).cloned() else {
+                // Defensive cleanup if strain was somehow missing.
+                if inf.load_umol > 0 {
+                    ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, inf.load_umol)?;
+                    outcome.detritus_delta += inf.load_umol;
+                }
+                host_state.infections[slot_idx] = None;
+                continue;
+            };
 
-        // 3a. Latency: strictly silent (0 hijack, 0 shed, 0 burst, hidden from innate ramp)
-        // until host stress crosses `stress_excision_threshold`.
-        if inf.latent {
-            if eff_stress >= strain.stress_excision_threshold {
-                inf.latent = false;
-                inf.age_ticks = 0;
-                outcome.latent_excisions += 1;
-            } else {
-                host_state.infections[slot_idx] = Some(inf);
+            // 3a. Latency: strictly silent (0 hijack, 0 shed, 0 burst, hidden from innate ramp)
+            // until host stress crosses `stress_excision_threshold`.
+            if inf.latent {
+                if eff_stress >= strain.stress_excision_threshold {
+                    inf.latent = false;
+                    inf.age_ticks = 0;
+                    outcome.latent_excisions += 1;
+                } else {
+                    host_state.infections[slot_idx] = Some(inf);
+                    continue;
+                }
+            }
+
+            inf.age_ticks = inf.age_ticks.saturating_add(1);
+
+            // 3b. Active intracellular hijacking (`Pool::Living` -> `Pool::Particles`).
+            let avail_biomass = (*host.biomass - hijack_floor).max(0);
+            if avail_biomass > 0 && inf.load_umol > 0 {
+                let avail_f = avail_biomass as f64;
+                let load_f = inf.load_umol as f64;
+                let resource_factor = avail_f / (avail_f + 0.25 * load_f);
+                let atp_factor = 0.6 + 0.4 * ((*host.atp / 10.0).clamp(0.0, 1.0));
+                let h_rate = (strain.hijack_rate as f64).clamp(0.0, 0.5);
+                let virulence_mult = 2.2 + 12.0 * (h_rate - 0.055).max(0.0);
+                let rep_f = load_f * h_rate * virulence_mult * resource_factor * atp_factor;
+                let u_rep = draw_f64(
+                    seed,
+                    tick,
+                    host.host_id,
+                    0x2000u64.wrapping_add((slot_idx as u64) * 17),
+                );
+                let atp_affordable = libm::floor(host.atp.max(0.0) / 0.25) as i64;
+                let hijack = stoch_round(rep_f, u_rep)
+                    .min(avail_biomass)
+                    .min(atp_affordable);
+                if hijack > 0 {
+                    ledger.transfer(Pool::Living, Pool::Particles, Species::Organic, hijack)?;
+                    debit_host_biomass(host.biomass, &mut autotrophic_stock, hijack);
+                    inf.load_umol += hijack;
+                    outcome.hijacked_umol += hijack;
+
+                    let rep_atp = (0.25 * (hijack as f64)).min(host.atp.max(0.0));
+                    *host.atp = (*host.atp - rep_atp).max(0.0);
+                    outcome.atp_cost += rep_atp;
+                    outcome.replication_atp_cost += rep_atp;
+                }
+            }
+
+            // 3c. Burst / Tissue Lysis when intracellular load reaches `burst_threshold`.
+            if inf.load_umol >= strain.burst_threshold.max(1) {
+                let burst_umol = inf.load_umol;
+                let daughter_id = arena.mutate_daughter(
+                    seed,
+                    tick,
+                    host.host_id,
+                    inf.strain_id,
+                    host.genome,
+                    payload_on,
+                    DEFAULT_PACKAGE_PROB,
+                    0x3000u64.wrapping_add((slot_idx as u64) * 512),
+                );
+                if daughter_id != inf.strain_id && burst_umol >= 4 {
+                    let mut_share = (burst_umol * 3 / 10).max(1);
+                    let parent_share = burst_umol - mut_share;
+                    outcome.detritus_delta += field.deposit_particles(
+                        host.cell,
+                        inf.strain_id,
+                        parent_share,
+                        ledger,
+                        Some(arena),
+                    )?;
+                    outcome.detritus_delta += field.deposit_particles(
+                        host.cell,
+                        daughter_id,
+                        mut_share,
+                        ledger,
+                        Some(arena),
+                    )?;
+                } else {
+                    outcome.detritus_delta += field.deposit_particles(
+                        host.cell,
+                        inf.strain_id,
+                        burst_umol,
+                        ledger,
+                        Some(arena),
+                    )?;
+                }
+                outcome.shed_umol += burst_umol;
+                outcome.bursts += 1;
+
+                let dmg = ((burst_umol as f64)
+                    / ((*host.biomass as f64) + (burst_umol as f64)).max(1.0))
+                .clamp(0.15, 0.85);
+                outcome.lysis_damage += dmg;
+
+                if *host.biomass > 0 {
+                    let rupture_loss = (burst_umol / 4).max(1).min(*host.biomass);
+                    ledger.transfer(Pool::Living, Pool::Detritus, Species::Organic, rupture_loss)?;
+                    debit_host_biomass(host.biomass, &mut autotrophic_stock, rupture_loss);
+                    outcome.rupture_loss_umol += rupture_loss;
+                    outcome.detritus_delta += rupture_loss;
+                }
+                if *host.biomass <= lethal_floor || outcome.lysis_damage >= 0.75 {
+                    if outcome.lethal_cause.is_none() {
+                        outcome.lethal_cause = Some(DeathCause::ViralLysis);
+                    }
+                } else if immune_on && outcome.lethal_cause.is_none() {
+                    host_state.imprint_memory(seed, tick, host.host_id, strain.key);
+                }
+
+                arena.dec_active_hosts(inf.strain_id);
+                host_state.infections[slot_idx] = None;
                 continue;
             }
-        }
 
-        inf.age_ticks = inf.age_ticks.saturating_add(1);
+            // 3d. Innate + Adaptive Immune Clearance (`Pool::Particles` -> `Living` salvage + `Detritus`).
+            let innate_ramp = ((inf.age_ticks as f64) / 28.0).min(1.0);
+            let innate_rate = 0.015 + 0.115 * innate_ramp;
+            let innate_floor = 0.12 * innate_ramp;
 
-        // 3b. Active intracellular hijacking (`Pool::Living` -> `Pool::Particles`).
-        let avail_biomass = (*host.biomass - hijack_floor).max(0);
-        if avail_biomass > 0 && inf.load_umol > 0 {
-            let avail_f = avail_biomass as f64;
-            let load_f = inf.load_umol as f64;
-            let resource_factor = avail_f / (avail_f + 0.25 * load_f);
-            let atp_factor = 0.6 + 0.4 * ((*host.atp / 10.0).clamp(0.0, 1.0));
-            let h_rate = (strain.hijack_rate as f64).clamp(0.0, 0.5);
-            let virulence_mult = 2.2 + 12.0 * (h_rate - 0.055).max(0.0);
-            let rep_f = load_f * h_rate * virulence_mult * resource_factor * atp_factor;
-            let u_rep = draw_f64(
-                seed,
-                tick,
-                host.host_id,
-                0x2000u64.wrapping_add((slot_idx as u64) * 17),
-            );
-            let atp_affordable = libm::floor(host.atp.max(0.0) / 0.25) as i64;
-            let hijack = stoch_round(rep_f, u_rep)
-                .min(avail_biomass)
-                .min(atp_affordable);
-            if hijack > 0 {
-                ledger.transfer(Pool::Living, Pool::Particles, Species::Organic, hijack)?;
-                debit_host_biomass(host.biomass, &mut autotrophic_stock, hijack);
-                inf.load_umol += hijack;
-                outcome.hijacked_umol += hijack;
-
-                let rep_atp = (0.25 * (hijack as f64)).min(host.atp.max(0.0));
-                *host.atp = (*host.atp - rep_atp).max(0.0);
-                outcome.atp_cost += rep_atp;
-                outcome.replication_atp_cost += rep_atp;
-            }
-        }
-
-        // 3c. Burst / Tissue Lysis when intracellular load reaches `burst_threshold`.
-        if inf.load_umol >= strain.burst_threshold.max(1) {
-            let burst_umol = inf.load_umol;
-            let daughter_id = arena.mutate_daughter(
-                seed,
-                tick,
-                host.host_id,
-                inf.strain_id,
-                host.genome,
-                payload_on,
-                DEFAULT_PACKAGE_PROB,
-                0x3000u64.wrapping_add((slot_idx as u64) * 512),
-            );
-            if daughter_id != inf.strain_id && burst_umol >= 4 {
-                let mut_share = (burst_umol * 3 / 10).max(1);
-                let parent_share = burst_umol - mut_share;
-                outcome.detritus_delta += field.deposit_particles(
-                    host.cell,
-                    inf.strain_id,
-                    parent_share,
-                    ledger,
-                    Some(arena),
-                )?;
-                outcome.detritus_delta += field.deposit_particles(
-                    host.cell,
-                    daughter_id,
-                    mut_share,
-                    ledger,
-                    Some(arena),
-                )?;
-            } else {
-                outcome.detritus_delta += field.deposit_particles(
-                    host.cell,
-                    inf.strain_id,
-                    burst_umol,
-                    ledger,
-                    Some(arena),
-                )?;
-            }
-            outcome.shed_umol += burst_umol;
-            outcome.bursts += 1;
-
-            let dmg = ((burst_umol as f64)
-                / ((*host.biomass as f64) + (burst_umol as f64)).max(1.0))
-            .clamp(0.15, 0.85);
-            outcome.lysis_damage += dmg;
-
-            if *host.biomass > 0 {
-                let rupture_loss = (burst_umol / 4).max(1).min(*host.biomass);
-                ledger.transfer(Pool::Living, Pool::Detritus, Species::Organic, rupture_loss)?;
-                debit_host_biomass(host.biomass, &mut autotrophic_stock, rupture_loss);
-                outcome.rupture_loss_umol += rupture_loss;
-                outcome.detritus_delta += rupture_loss;
-            }
-            if *host.biomass <= lethal_floor || outcome.lysis_damage >= 0.75 {
-                if outcome.lethal_cause.is_none() {
-                    outcome.lethal_cause = Some(DeathCause::ViralLysis);
-                }
-            } else if immune_on && outcome.lethal_cause.is_none() {
-                host_state.imprint_memory(seed, tick, host.host_id, strain.key);
-            }
-
-            arena.dec_active_hosts(inf.strain_id);
-            host_state.infections[slot_idx] = None;
-            continue;
-        }
-
-        // 3d. Innate + Adaptive Immune Clearance (`Pool::Particles` -> `Living` salvage + `Detritus`).
-        let innate_ramp = ((inf.age_ticks as f64) / 28.0).min(1.0);
-        let innate_rate = 0.015 + 0.115 * innate_ramp;
-        let innate_floor = 0.12 * innate_ramp;
-
-        let mut adaptive_rate = 0.0f64;
-        let mut adaptive_floor = 0.0f64;
-        if immune_on && *host.atp > 0.0 {
-            let atp_avail = (*host.atp / 5.0).clamp(0.0, 1.0);
-            if let Some((mem_idx, mem_eff)) = host_state.best_memory_match(strain.key) {
-                // Immediate anamnestic clonal recall (>= 2.5x faster clearance than naive 1st exposure).
-                let mem_rate = (0.34 * mem_eff * (0.4 + 0.6 * inv)) * atp_avail;
-                adaptive_rate = mem_rate;
-                adaptive_floor = 0.65 * mem_rate;
-                // Clonal expansion reinforces memory strength and debits real ATP.
-                host_state.memory_strength[mem_idx] =
-                    (host_state.memory_strength[mem_idx] + 0.08).min(1.0);
-                let clonal_atp =
-                    (0.35 * mem_rate * (inf.load_umol as f64).max(1.0) + 0.45 * inv)
+            let mut adaptive_rate = 0.0f64;
+            let mut adaptive_floor = 0.0f64;
+            if immune_on && *host.atp > 0.0 {
+                let atp_avail = (*host.atp / 5.0).clamp(0.0, 1.0);
+                if let Some((mem_idx, mem_eff)) = host_state.best_memory_match(strain.key) {
+                    // Immediate anamnestic clonal recall (>= 2.5x faster clearance than naive 1st exposure).
+                    let mem_rate = (0.34 * mem_eff * (0.4 + 0.6 * inv)) * atp_avail;
+                    adaptive_rate = mem_rate;
+                    adaptive_floor = 0.65 * mem_rate;
+                    // Clonal expansion reinforces memory strength and debits real ATP.
+                    host_state.memory_strength[mem_idx] =
+                        (host_state.memory_strength[mem_idx] + 0.08).min(1.0);
+                    let clonal_atp =
+                        (0.35 * mem_rate * (inf.load_umol as f64).max(1.0) + 0.45 * inv)
+                            .min(host.atp.max(0.0));
+                    *host.atp = (*host.atp - clonal_atp).max(0.0);
+                    outcome.atp_cost += clonal_atp;
+                    outcome.immune_atp_cost += clonal_atp;
+                } else {
+                    // Slow naive primary adaptive induction.
+                    let primary_ramp = ((inf.age_ticks as f64) / 30.0).min(1.0);
+                    let prim_rate = 0.03 * primary_ramp * inv * atp_avail;
+                    adaptive_rate = prim_rate;
+                    adaptive_floor = 0.03 * primary_ramp * inv;
+                    let prim_atp = (0.25 * prim_rate * (inf.load_umol as f64).max(1.0))
                         .min(host.atp.max(0.0));
-                *host.atp = (*host.atp - clonal_atp).max(0.0);
-                outcome.atp_cost += clonal_atp;
-                outcome.immune_atp_cost += clonal_atp;
-            } else {
-                // Slow naive primary adaptive induction.
-                let primary_ramp = ((inf.age_ticks as f64) / 30.0).min(1.0);
-                let prim_rate = 0.03 * primary_ramp * inv * atp_avail;
-                adaptive_rate = prim_rate;
-                adaptive_floor = 0.03 * primary_ramp * inv;
-                let prim_atp = (0.25 * prim_rate * (inf.load_umol as f64).max(1.0))
-                    .min(host.atp.max(0.0));
-                *host.atp = (*host.atp - prim_atp).max(0.0);
-                outcome.atp_cost += prim_atp;
-                outcome.immune_atp_cost += prim_atp;
-            }
-        }
-
-        let clear_f = (inf.load_umol as f64) * (innate_rate + adaptive_rate)
-            + innate_floor
-            + adaptive_floor;
-        let u_clr = draw_f64(
-            seed,
-            tick,
-            host.host_id,
-            0x2800u64.wrapping_add((slot_idx as u64) * 19),
-        );
-        let cleared = stoch_round(clear_f, u_clr).min(inf.load_umol);
-        if cleared > 0 {
-            inf.load_umol -= cleared;
-            outcome.cleared_umol += cleared;
-            // Salvage 50% back into host biomass (`Living`), release 50% debris to `Detritus`,
-            // carrying one parity remainder bit per host so repeated 1-umol clearances yield exact 50%.
-            let (recycle, debris) = if legacy_truncating_salvage {
-                let r = cleared / 2;
-                (r, cleared - r)
-            } else {
-                let sum = cleared + i64::from(host_state.clearance_salvage_rem & 1);
-                let r = sum / 2;
-                host_state.clearance_salvage_rem = (sum & 1) as u8;
-                (r, cleared - r)
-            };
-            if recycle > 0 {
-                ledger.transfer(Pool::Particles, Pool::Living, Species::Organic, recycle)?;
-                *host.biomass += recycle;
-                outcome.salvaged_umol += recycle;
-                if let Some(stock) = autotrophic_stock.as_deref_mut() {
-                    *stock = stock.clamp(0.0, (*host.biomass).max(0) as f64);
+                    *host.atp = (*host.atp - prim_atp).max(0.0);
+                    outcome.atp_cost += prim_atp;
+                    outcome.immune_atp_cost += prim_atp;
                 }
             }
-            if debris > 0 {
-                ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, debris)?;
-                outcome.detritus_delta += debris;
-            }
-        }
 
-        if inf.load_umol == 0 {
-            if immune_on {
-                host_state.imprint_memory(seed, tick, host.host_id, strain.key);
-            }
-            if payload_on
-                && (strain.cargo[0].is_some() || strain.cargo[1].is_some())
-                && draw_f64(
-                    seed,
-                    tick,
-                    host.host_id,
-                    0x2C00u64.wrapping_add((slot_idx as u64) * 23),
-                ) < P_SPLICE_CLEAR
-            {
-                let spliced = splice_cargo_into_genome(host.genome, &strain.cargo);
-                outcome.transductions += spliced;
-                host_state.total_transductions += u64::from(spliced);
-            }
-            host_state.clearance_events += 1;
-            outcome.clearances += 1;
-            arena.dec_active_hosts(inf.strain_id);
-            host_state.infections[slot_idx] = None;
-            continue;
-        }
-
-        // 3e. Chronic shedding into local cell `ParticleField` (`Pool::Particles` conserved).
-        if inf.load_umol >= 3 {
-            let shed_f = 0.06 * (inf.load_umol as f64);
-            let u_shed = draw_f64(
+            let clear_f = (inf.load_umol as f64) * (innate_rate + adaptive_rate)
+                + innate_floor
+                + adaptive_floor;
+            let u_clr = draw_f64(
                 seed,
                 tick,
                 host.host_id,
-                0x3800u64.wrapping_add((slot_idx as u64) * 29),
+                0x2800u64.wrapping_add((slot_idx as u64) * 19),
             );
-            let shed = stoch_round(shed_f, u_shed).min(inf.load_umol - 1);
-            if shed > 0 {
-                let u_mut = draw_f64(
-                    seed,
-                    tick,
-                    host.host_id,
-                    0x3C00u64.wrapping_add((slot_idx as u64) * 31),
-                );
-                let out_strain_id = if u_mut < 0.25 {
-                    arena.mutate_daughter(
+            let cleared = stoch_round(clear_f, u_clr).min(inf.load_umol);
+            if cleared > 0 {
+                inf.load_umol -= cleared;
+                outcome.cleared_umol += cleared;
+                // Salvage 50% back into host biomass (`Living`), release 50% debris to `Detritus`,
+                // carrying one parity remainder bit per host so repeated 1-umol clearances yield exact 50%.
+                let (recycle, debris) = if legacy_truncating_salvage {
+                    let r = cleared / 2;
+                    (r, cleared - r)
+                } else {
+                    let sum = cleared + i64::from(host_state.clearance_salvage_rem & 1);
+                    let r = sum / 2;
+                    host_state.clearance_salvage_rem = (sum & 1) as u8;
+                    (r, cleared - r)
+                };
+                if recycle > 0 {
+                    ledger.transfer(Pool::Particles, Pool::Living, Species::Organic, recycle)?;
+                    *host.biomass += recycle;
+                    outcome.salvaged_umol += recycle;
+                    if let Some(stock) = autotrophic_stock.as_deref_mut() {
+                        *stock = stock.clamp(0.0, (*host.biomass).max(0) as f64);
+                    }
+                }
+                if debris > 0 {
+                    ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, debris)?;
+                    outcome.detritus_delta += debris;
+                }
+            }
+
+            if inf.load_umol == 0 {
+                if immune_on {
+                    host_state.imprint_memory(seed, tick, host.host_id, strain.key);
+                }
+                if payload_on
+                    && (strain.cargo[0].is_some() || strain.cargo[1].is_some())
+                    && draw_f64(
                         seed,
                         tick,
                         host.host_id,
-                        inf.strain_id,
-                        host.genome,
-                        payload_on,
-                        DEFAULT_PACKAGE_PROB,
-                        0x4000u64.wrapping_add((slot_idx as u64) * 512),
-                    )
-                } else {
-                    inf.strain_id
-                };
-                inf.load_umol -= shed;
-                outcome.detritus_delta +=
-                    field.deposit_particles(host.cell, out_strain_id, shed, ledger, Some(arena))?;
-                outcome.shed_umol += shed;
+                        0x2C00u64.wrapping_add((slot_idx as u64) * 23),
+                    ) < P_SPLICE_CLEAR
+                {
+                    let spliced = splice_cargo_into_genome(host.genome, &strain.cargo);
+                    outcome.transductions += spliced;
+                    host_state.total_transductions += u64::from(spliced);
+                }
+                host_state.clearance_events += 1;
+                outcome.clearances += 1;
+                arena.dec_active_hosts(inf.strain_id);
+                host_state.infections[slot_idx] = None;
+                continue;
             }
-        }
 
-        host_state.infections[slot_idx] = Some(inf);
+            // 3e. Chronic shedding into local cell `ParticleField` (`Pool::Particles` conserved).
+            if inf.load_umol >= 3 {
+                let shed_f = 0.06 * (inf.load_umol as f64);
+                let u_shed = draw_f64(
+                    seed,
+                    tick,
+                    host.host_id,
+                    0x3800u64.wrapping_add((slot_idx as u64) * 29),
+                );
+                let shed = stoch_round(shed_f, u_shed).min(inf.load_umol - 1);
+                if shed > 0 {
+                    let u_mut = draw_f64(
+                        seed,
+                        tick,
+                        host.host_id,
+                        0x3C00u64.wrapping_add((slot_idx as u64) * 31),
+                    );
+                    let out_strain_id = if u_mut < 0.25 {
+                        arena.mutate_daughter(
+                            seed,
+                            tick,
+                            host.host_id,
+                            inf.strain_id,
+                            host.genome,
+                            payload_on,
+                            DEFAULT_PACKAGE_PROB,
+                            0x4000u64.wrapping_add((slot_idx as u64) * 512),
+                        )
+                    } else {
+                        inf.strain_id
+                    };
+                    inf.load_umol -= shed;
+                    outcome.detritus_delta +=
+                        field.deposit_particles(host.cell, out_strain_id, shed, ledger, Some(arena))?;
+                    outcome.shed_umol += shed;
+                }
+            }
+
+            host_state.infections[slot_idx] = Some(inf);
+        }
     }
 
     // 4. Gentle stress-driven commensal microbiome turnover (`Particles` -> `Detritus`).

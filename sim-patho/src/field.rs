@@ -95,6 +95,13 @@ impl ParticleField {
         self.cells[cell].iter().map(|s| s.mass_umol).sum()
     }
 
+    /// Returns `true` iff `cell` contains at least one extracellular particle slot.
+    /// Relies on `sort_cell_slots` maintaining descending `(mass_umol, strain_id)` order.
+    #[inline]
+    pub fn cell_has_particles(&self, cell: usize) -> bool {
+        self.cells.get(cell).is_some_and(|row| row[0].mass_umol > 0)
+    }
+
     #[inline]
     pub fn strain_mass_in_cell(&self, cell: usize, strain_id: u32) -> i64 {
         if strain_id == 0 {

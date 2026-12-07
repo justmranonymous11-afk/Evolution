@@ -865,4 +865,128 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
+
+    #[test]
+    fn golden_disk_gnsz_v3_v4_v5_unpack_audit_and_step_and_v1_rejected_cleanly() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let v1_path = root.join("artifacts/qa_checkpoints/canonical-200k.gnsz");
+        if v1_path.exists() {
+            let v1_bytes = std::fs::read(&v1_path).unwrap();
+            let err = match unpack_with_provenance(&v1_bytes) {
+                Ok(_) => panic!("expected GNSC v1 canonical-200k.gnsz rejection"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                err.contains("unsupported checkpoint version"),
+                "unexpected v1 error for {}: {err}",
+                v1_path.display()
+            );
+        }
+
+        let golden = [
+            (
+                "verification/report/pilot_40k_step1rd2/pilot_20261126_40000.gnsz",
+                3u32,
+            ),
+            (
+                "verification/report/pilot_40k_step1rd4/pilot_20261126_40000.gnsz",
+                4u32,
+            ),
+            (
+                "verification/report/pilot_40k_step1rd5a/pilot_20261126_40000.gnsz",
+                5u32,
+            ),
+        ];
+        let mut tested = Vec::new();
+        for (rel, expected_ver) in golden {
+            let path = root.join(rel);
+            if !path.exists() {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let mut u = unpack_with_provenance(&bytes).unwrap_or_else(|e| {
+                panic!("failed to unpack {} (expected v{expected_ver}): {e}", path.display())
+            });
+            assert_eq!(u.format_version, expected_ver, "{}", path.display());
+            assert_eq!(u.world.tick, 40_000, "{}", path.display());
+            assert!(
+                !u.world.life.organisms.is_empty(),
+                "empty organisms in {}",
+                path.display()
+            );
+            assert_eq!(u.world.audit(), Ok(()), "initial audit {}", path.display());
+            u.world.step().unwrap();
+            u.world.step().unwrap();
+            assert_eq!(u.world.audit(), Ok(()), "post-step audit {}", path.display());
+            let expected_hash = u.world.hash().unwrap();
+            let (_snap_h, packed) = pack(&u.world).unwrap();
+            let rt = unpack_with_provenance(&packed).unwrap();
+            assert_eq!(rt.format_version, FORMAT);
+            assert_eq!(rt.world.hash().unwrap(), expected_hash);
+            tested.push((rel, expected_ver, u.world.life.organisms.len()));
+        }
+        eprintln!("golden_disk_gnsz verified: {tested:?}");
+    }
+
+    #[test]
+    fn organism_wire_matches_b3dbcb4_positional_bincode_layout() {
+        let w = World::new(77).unwrap();
+        let mut org = w.life.organisms[0].clone();
+        org.id = 0x0102_0304_0506_0708;
+        org.parent = 0x1112_1314_1516_1718;
+        org.second_parent = 0x2122_2324_2526_2728;
+        org.birth_tick = 0x3132_3334_3536_3738;
+        org.generation = 0x4142_4344;
+        org.cpg.phase = 1.2345;
+        // Modify `action_vec` directly without calling `forebrain.set_action_vec`
+        org.action_vec = [0.75, -0.25, 0.5, 0.125];
+        org.contact_force = 3.25;
+        org.strain = -0.375;
+        org.bed_disp_acc = 0.875;
+        org.bed_patch_mask = 0x5A3C;
+        org.body_water_umol = 123_456;
+        org.terrestrial_ticks = 99;
+        org.graph_matches_genome = true;
+
+        let encoded = bincode::serialize(&org).unwrap();
+        let mut expected_prefix = Vec::with_capacity(36);
+        expected_prefix.extend_from_slice(&org.id.to_le_bytes());
+        expected_prefix.extend_from_slice(&org.parent.to_le_bytes());
+        expected_prefix.extend_from_slice(&org.second_parent.to_le_bytes());
+        expected_prefix.extend_from_slice(&org.birth_tick.to_le_bytes());
+        expected_prefix.extend_from_slice(&org.generation.to_le_bytes());
+        assert_eq!(&encoded[..36], &expected_prefix[..]);
+        assert_eq!(&encoded[encoded.len() - 2..], &org.bed_patch_mask.to_le_bytes());
+
+        let decoded: sim_life::Organism = bincode::deserialize(&encoded).unwrap();
+        assert_eq!(decoded.id, org.id);
+        assert_eq!(decoded.parent, org.parent);
+        assert_eq!(decoded.second_parent, org.second_parent);
+        assert_eq!(decoded.birth_tick, org.birth_tick);
+        assert_eq!(decoded.generation, org.generation);
+        assert_eq!(decoded.cpg.phase, org.cpg.phase);
+        assert_eq!(decoded.action_vec, org.action_vec);
+        assert_eq!(decoded.brain.forebrain.action_vec(), org.action_vec);
+        assert_eq!(decoded.contact_force, org.contact_force);
+        assert_eq!(decoded.brain.last_sense.contact_force, org.contact_force);
+        assert_eq!(decoded.strain, org.strain);
+        assert_eq!(decoded.brain.last_sense.strain, org.strain);
+        assert_eq!(decoded.bed_disp_acc, org.bed_disp_acc);
+        assert_eq!(decoded.bed_patch_mask, org.bed_patch_mask);
+        assert_eq!(decoded.body_water_umol, org.body_water_umol);
+        assert_eq!(decoded.terrestrial_ticks, org.terrestrial_ticks);
+        assert!(!decoded.graph_matches_genome);
+
+        let val = serde_json::to_value(&org).unwrap();
+        let obj = val.as_object().unwrap();
+        let ls = obj.get("last_sense").unwrap().as_object().unwrap();
+        assert_eq!(ls.get("contact_force").and_then(|v| v.as_f64()), Some(3.25));
+        assert_eq!(ls.get("strain").and_then(|v| v.as_f64()), Some(-0.375));
+        let br = obj.get("brain").unwrap().as_object().unwrap();
+        assert!(br.contains_key("cpg"));
+        assert!(br.contains_key("action_vec"));
+        let decoded_json: sim_life::Organism = serde_json::from_value(val).unwrap();
+        assert_eq!(decoded_json.action_vec, org.action_vec);
+        assert_eq!(decoded_json.cpg.phase, org.cpg.phase);
+    }
 }

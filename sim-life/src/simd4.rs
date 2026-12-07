@@ -175,8 +175,20 @@ impl F64x4 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
+    pub(crate) fn vandnot(self, b: Self) -> Self {
+        Self(_mm256_andnot_pd(self.0, b.0))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
     pub(crate) fn vor(self, b: Self) -> Self {
         Self(_mm256_or_pd(self.0, b.0))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn vxor(self, b: Self) -> Self {
+        Self(_mm256_xor_pd(self.0, b.0))
     }
 
     #[inline]
@@ -214,14 +226,16 @@ pub(crate) fn fast_atan_01_x4(t: F64x4) -> F64x4 {
 
 /// 4-wide no-FMA AVX2 chunk stepper for `ModalFlora`, caching shared `Arc<ModalCoeffs>` in YMM registers
 /// while preserving 0-ULP IEEE-754 identity with `ModalFlora::step`.
+#[cfg(test)]
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn step_modal_flora_chunk_avx2(
     chunk: &mut [crate::modal::ModalFlora],
-    surge_flows: &[[f64; 3]],
+    base_uv: &[[f64; 2]],
+    surge: f64,
     dt: f64,
 ) {
-    let n_cells = surge_flows.len();
+    let n_cells = base_uv.len();
     let len = chunk.len();
     if n_cells == 0 || len == 0 {
         return;
@@ -238,12 +252,15 @@ pub(crate) unsafe fn step_modal_flora_chunk_avx2(
     let mut inv_d = zero;
 
     for i in 0..len {
-        if i + 4 < len {
-            crate::simd2::prefetch_t0(&chunk[i + 4] as *const crate::modal::ModalFlora);
+        if i + 8 < len {
+            let p8 = (&chunk[i + 8] as *const crate::modal::ModalFlora) as *const u8;
+            crate::simd2::prefetch_t0(p8);
+            crate::simd2::prefetch_t0(p8.add(64));
         }
         let f = &mut chunk[i];
         let ci = usize::from(f.cell);
-        let flow = surge_flows[if ci < n_cells { ci } else { ci % n_cells }];
+        let uv = base_uv[if ci < n_cells { ci } else { ci % n_cells }];
+        let flow = [uv[0] * surge, uv[1] * surge, 0.0];
         if f.detail.is_none() {
             if f.last_flow != flow {
                 f.last_flow = flow;
@@ -280,6 +297,137 @@ pub(crate) unsafe fn step_modal_flora_chunk_avx2(
         }
         f.step(flow, dt);
         cached_ptr = core::ptr::null();
+    }
+}
+
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FloraSwayState {
+    pub q: [f64; 4],
+    pub q_dot: [f64; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FloraSwayMeta {
+    pub cell: u16,
+    pub coeffs_idx: u16,
+}
+
+#[repr(C, align(32))]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FloraCoeffsFlat {
+    pub flow_proj_x: [f64; 4],
+    pub flow_proj_y: [f64; 4],
+    pub flow_proj_z: [f64; 4],
+    pub cached_w2: [f64; 4],
+    pub cached_inv_denom: [f64; 4],
+}
+
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn step_modal_flora_hot_chunk_avx2(
+    hot_chunk: &mut [FloraSwayState],
+    meta_chunk: &[FloraSwayMeta],
+    items_chunk: &mut [crate::modal::ModalFlora],
+    coeffs: &[FloraCoeffsFlat],
+    base_uv: &[[f64; 2]],
+    surge: f64,
+    dt: f64,
+) {
+    let n_cells = base_uv.len();
+    let len = hot_chunk
+        .len()
+        .min(meta_chunk.len())
+        .min(items_chunk.len());
+    if n_cells == 0 || len == 0 {
+        return;
+    }
+    let hv = F64x4::splat(dt);
+    let zero = F64x4::splat(0.0);
+    let mut cached_cidx = u16::MAX;
+    let mut fp_x = zero;
+    let mut fp_y = zero;
+    let mut fp_z = zero;
+    let mut w2 = zero;
+    let mut inv_d = zero;
+
+    for i in 0..len {
+        let m = meta_chunk[i];
+        let ci = usize::from(m.cell);
+        let uv = base_uv[if ci < n_cells { ci } else { ci % n_cells }];
+        let flow = [uv[0] * surge, uv[1] * surge, 0.0];
+        let cidx = m.coeffs_idx;
+        if cidx == u16::MAX {
+            items_chunk[i].step(flow, dt);
+            continue;
+        }
+        let st = &mut hot_chunk[i];
+        if flow == [0.0; 3] && st.q == [0.0; 4] && st.q_dot == [0.0; 4] {
+            continue;
+        }
+        if cidx != cached_cidx {
+            let c = &coeffs[usize::from(cidx)];
+            cached_cidx = cidx;
+            fp_x = F64x4::load_unaligned(&c.flow_proj_x);
+            fp_y = F64x4::load_unaligned(&c.flow_proj_y);
+            fp_z = F64x4::load_unaligned(&c.flow_proj_z);
+            w2 = F64x4::load_unaligned(&c.cached_w2);
+            inv_d = F64x4::load_unaligned(&c.cached_inv_denom);
+        }
+        let fx = F64x4::splat(flow[0]);
+        let fy = F64x4::splat(flow[1]);
+        let fz = F64x4::splat(flow[2]);
+        let f_mod = fp_x.vmul(fx).vadd(fp_y.vmul(fy)).vadd(fp_z.vmul(fz));
+        let qv = F64x4::load_unaligned(&st.q);
+        let qdv = F64x4::load_unaligned(&st.q_dot);
+        let qd_new = qdv.vadd(hv.vmul(f_mod.vsub(w2.vmul(qv)))).vmul(inv_d);
+        let q_new = qv.vadd(hv.vmul(qd_new));
+        qd_new.store_unaligned(&mut st.q_dot);
+        q_new.store_unaligned(&mut st.q);
+    }
+}
+
+pub(crate) fn step_modal_flora_hot_chunk_scalar(
+    hot_chunk: &mut [FloraSwayState],
+    meta_chunk: &[FloraSwayMeta],
+    items_chunk: &mut [crate::modal::ModalFlora],
+    coeffs: &[FloraCoeffsFlat],
+    base_uv: &[[f64; 2]],
+    surge: f64,
+    dt: f64,
+    cold_step: fn(&mut crate::modal::ModalFlora, [f64; 3], f64),
+) {
+    let n_cells = base_uv.len();
+    let len = hot_chunk
+        .len()
+        .min(meta_chunk.len())
+        .min(items_chunk.len());
+    if n_cells == 0 || len == 0 {
+        return;
+    }
+    for i in 0..len {
+        let m = meta_chunk[i];
+        let ci = usize::from(m.cell);
+        let uv = base_uv[if ci < n_cells { ci } else { ci % n_cells }];
+        let flow = [uv[0] * surge, uv[1] * surge, 0.0];
+        let cidx = m.coeffs_idx;
+        if cidx == u16::MAX {
+            cold_step(&mut items_chunk[i], flow, dt);
+            continue;
+        }
+        let st = &mut hot_chunk[i];
+        if flow == [0.0; 3] && st.q == [0.0; 4] && st.q_dot == [0.0; 4] {
+            continue;
+        }
+        let c = &coeffs[usize::from(cidx)];
+        for mode_i in 0..4 {
+            let f_m = (c.flow_proj_x[mode_i] * flow[0] + c.flow_proj_y[mode_i] * flow[1])
+                + c.flow_proj_z[mode_i] * flow[2];
+            let qd_new = (st.q_dot[mode_i] + dt * (f_m - c.cached_w2[mode_i] * st.q[mode_i]))
+                * c.cached_inv_denom[mode_i];
+            st.q_dot[mode_i] = qd_new;
+            st.q[mode_i] += dt * qd_new;
+        }
     }
 }
 
@@ -478,12 +626,12 @@ mod tests {
             coeffs2.flow_proj_z = [-0.015, 0.022, -0.009, 0.004];
         }
 
-        let surge_flows = [
-            [0.0, 0.0, 0.0],
-            [0.08, -0.05, 0.03],
-            [-0.12, 0.09, -0.04],
-            [-0.0, 0.0, -0.0],
-            [0.03, 0.11, -0.07],
+        let base_uv = [
+            [0.0, 0.0],
+            [0.08, -0.05],
+            [-0.12, 0.09],
+            [-0.0, 0.0],
+            [0.03, 0.11],
         ];
 
         let mut promoted = tmpl1.clone();
@@ -504,9 +652,11 @@ mod tests {
 
         for step_idx in 0..8 {
             let dt = if step_idx == 5 { DT * 0.5 } else { DT };
-            unsafe { step_modal_flora_chunk_avx2(&mut chunk_avx, &surge_flows, dt) };
+            let surge = if step_idx % 2 == 0 { 1.0 } else { 1.45 };
+            unsafe { step_modal_flora_chunk_avx2(&mut chunk_avx, &base_uv, surge, dt) };
             for f in &mut chunk_ref {
-                let flow = surge_flows[usize::from(f.cell) % surge_flows.len()];
+                let uv = base_uv[usize::from(f.cell) % base_uv.len()];
+                let flow = [uv[0] * surge, uv[1] * surge, 0.0];
                 f.step(flow, dt);
             }
             for (idx, (fa, fr)) in chunk_avx.iter().zip(&chunk_ref).enumerate() {

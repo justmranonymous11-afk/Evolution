@@ -117,15 +117,13 @@ impl Reaction {
         if extent == 0 {
             return Ok(0);
         }
-        let postings = terms
-            .iter()
-            .map(|&(p, s, q)| {
-                q.checked_mul(extent)
-                    .map(|x| (p, s, x))
-                    .ok_or("extent overflow")
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        ledger.post(&postings)?;
+        let mut postings = [(Ocean, Co2, 0i64); 6];
+        debug_assert!(terms.len() <= postings.len());
+        for (slot, &(p, s, q)) in postings.iter_mut().zip(terms.iter()) {
+            let scaled = q.checked_mul(extent).ok_or("extent overflow")?;
+            *slot = (p, s, scaled);
+        }
+        ledger.post(&postings[..terms.len()])?;
         Ok(extent)
     }
 }

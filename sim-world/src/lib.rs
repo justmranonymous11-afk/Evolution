@@ -16,10 +16,13 @@ use protocol::{
     },
     CustomPhysics, DeathCause, Genome, SimilarityFrame, TimeScales,
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sim_geo::{mesh::{mesh, CELLS}, Geo};
 use sim_life::{development::outer_mineral_mass_fraction_active, EnvCell, Life, PATCH_CAP};
-use sim_patho::{CellParticleEnv, HostContext, HostNodeSample, PathoWorld, EXCISE_MASS_UMOL};
+use sim_patho::{
+    CellParticleEnv, HostContext, HostFastClass, HostNodeSample, PathoWorld, EXCISE_MASS_UMOL,
+};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -125,6 +128,8 @@ pub struct World {
     #[serde(skip)]
     patho_env_buf: Vec<CellParticleEnv>,
     #[serde(skip)]
+    patho_env_valid: bool,
+    #[serde(skip)]
     par_depth_cache: Vec<f64>,
     /// Latched on mid-tick invariant violation so a failed step cannot be retried to double-commit work.
     #[serde(skip)]
@@ -206,7 +211,7 @@ impl World {
             org.position[2] = geo.elevation_m(cell, 0) + 0.25;
             if let Some(ref g) = custom_founder {
                 if !is_chemo && !g.loci.is_empty() && g.loci.len() <= 16 {
-                    org.genome = g.clone();
+                    *org.genome = g.clone();
                     org.expr = sim_life::development::express(&org.genome);
                     org.graph = sim_life::development::develop(&org.genome, 1.0, 0.0);
                 }
@@ -244,6 +249,7 @@ impl World {
             local_thermal_offset_k: vec![0.0; CELLS],
             env_buf: Vec::new(),
             patho_env_buf: Vec::new(),
+            patho_env_valid: false,
             par_depth_cache: Vec::new(),
             faulted: false,
             patho_clade_log: None,
@@ -305,6 +311,7 @@ impl World {
             local_thermal_offset_k: vec![0.0; CELLS],
             env_buf: Vec::new(),
             patho_env_buf: Vec::new(),
+            patho_env_valid: false,
             par_depth_cache: Vec::new(),
             faulted: false,
             patho_clade_log: None,
@@ -382,6 +389,11 @@ impl World {
         let (global_vol, mean_o2_conc, mean_h2s_conc, mean_np_conc) =
             self.ocean_chem.global_conc_refs(&self.geo, t);
         let global_co2 = self.ledger.amount(Pool::Ocean, Species::Co2).max(1) as f64;
+        let mean_co2_conc = if global_vol > 1e-9 {
+            global_co2 / global_vol
+        } else {
+            1.0
+        };
 
         // Cache surface latitudinal PAR factor `(0.30 + 0.70 * lat_cos)` once per world.
         // Column UV attenuation `exp(-0.15 * depth)` for free particles is computed directly per
@@ -395,34 +407,36 @@ impl World {
             }
         }
 
-        for i in 0..CELLS {
-            let site = self.geo.site(i, t).expect("cell inside mesh");
-            let par_local = par_global * self.par_depth_cache[i];
-            let t_off = self.local_thermal_offset_k[i];
+        let geo = &self.geo;
+        let par_depth_cache = &self.par_depth_cache;
+        let local_thermal_offset_k = &self.local_thermal_offset_k;
+        let field_amounts = &self.field.amounts;
+        let ocean_chem = &self.ocean_chem;
+        let build_env = |i: usize| -> (EnvCell, f64, [f64; 2]) {
+            let site = geo.site(i, t).expect("cell inside mesh");
+            let par_local = par_global * par_depth_cache[i];
+            let t_off = local_thermal_offset_k[i];
             let temp_k = (site.temperature_k + t_off).clamp(245.0, 360.0);
             let vent_temp_k = if site.vent {
-                (self.geo.vent_temperature_k(i) + t_off).max(292.0).min(360.0)
+                (geo.vent_temperature_k(i) + t_off).max(292.0).min(360.0)
             } else {
                 temp_k
             };
-            let cur = self.geo.ocean_current_uv(i);
-            let field_bonus = (self.field.amounts[i] as f64 / soil_np_total) * 16.0;
-            let (local_o2_norm, local_h2s_norm, chem_np_norm, local_omega) = self
-                .ocean_chem
-                .cell_metrics(
+            let cur = geo.ocean_current_uv(i);
+            let field_bonus = (field_amounts[i] as f64 / soil_np_total) * 16.0;
+            let (local_o2_norm, local_h2s_norm, chem_np_norm, local_omega) = ocean_chem
+                .cell_metrics_precomputed_elev(
                     i,
-                    &self.geo,
-                    t,
+                    site.elevation_m,
+                    sea,
                     omega_global,
-                    global_co2,
-                    global_vol,
+                    mean_co2_conc,
                     mean_o2_conc,
                     mean_h2s_conc,
                     mean_np_conc,
                 );
             let local_np_norm = (chem_np_norm + field_bonus).clamp(0.2, 2.5);
-
-            self.env_buf[i] = EnvCell {
+            let cell = EnvCell {
                 elevation_m: site.elevation_m,
                 sea_level_m: sea,
                 temperature_k: temp_k,
@@ -436,20 +450,47 @@ impl World {
                 local_np_norm,
                 ocean_omega: local_omega,
                 water_viscosity_pas: water_mu,
-                local_o2_umol: self.ocean_chem.o2[i],
-                local_co2_umol: self.ocean_chem.co2[i],
-                local_h2s_umol: self.ocean_chem.h2s[i],
-                local_np_umol: self.ocean_chem.np[i],
+                local_o2_umol: ocean_chem.o2[i],
+                local_co2_umol: ocean_chem.co2[i],
+                local_h2s_umol: ocean_chem.h2s[i],
+                local_np_umol: ocean_chem.np[i],
                 local_o2_norm,
                 local_h2s_norm,
             };
-            let uv_depth = (sea - site.elevation_m).max(0.0);
-            let uv_atten = libm::exp(-0.15 * uv_depth);
-            self.patho_env_buf[i] = CellParticleEnv {
-                uv_transmittance: uv_global * uv_atten,
-                temperature_k: temp_k,
-                flow_speed_ms: libm::sqrt(cur[0] * cur[0] + cur[1] * cur[1]),
-            };
+            (cell, temp_k, cur)
+        };
+        let need_patho_env = t % 16 == 0 || !self.patho_env_valid || self.patho_env_buf.len() != CELLS;
+        if need_patho_env {
+            self.env_buf
+                .par_chunks_mut(64)
+                .zip(self.patho_env_buf.par_chunks_mut(64))
+                .enumerate()
+                .for_each(|(ci, (env_chunk, patho_chunk))| {
+                    let base = ci * 64;
+                    for off in 0..env_chunk.len() {
+                        let i = base + off;
+                        let (cell, temp_k, cur) = build_env(i);
+                        let uv_depth = (sea - cell.elevation_m).max(0.0);
+                        let uv_atten = libm::exp(-0.15 * uv_depth);
+                        env_chunk[off] = cell;
+                        patho_chunk[off] = CellParticleEnv {
+                            uv_transmittance: uv_global * uv_atten,
+                            temperature_k: temp_k,
+                            flow_speed_ms: libm::sqrt(cur[0] * cur[0] + cur[1] * cur[1]),
+                        };
+                    }
+                });
+            self.patho_env_valid = true;
+        } else {
+            self.env_buf
+                .par_chunks_mut(64)
+                .enumerate()
+                .for_each(|(ci, env_chunk)| {
+                    let base = ci * 64;
+                    for off in 0..env_chunk.len() {
+                        env_chunk[off] = build_env(base + off).0;
+                    }
+                });
         }
     }
 
@@ -552,17 +593,97 @@ impl World {
     }
 
     fn step_patho_hosts(&mut self, t: u64) -> Result<(), &'static str> {
-        let need_uv = self.patho.viral_mass_total() > 0;
-        let host_uv = if need_uv {
-            self.life.compute_host_uv_exposures(&self.env_buf)
-        } else {
-            Vec::new()
-        };
+        let need_uv = self.patho.has_any_viral_mass();
+        let (slow_hosts, uv_values): (Vec<(usize, bool)>, Vec<f64>) =
+            if self.patho_clade_log.is_none() {
+                let patho_ref = &self.patho;
+                let orgs = &mut self.life.organisms;
+                const HOST_PAR_CHUNK: usize = 256;
+                let n_chunks = orgs.len().div_ceil(HOST_PAR_CHUNK);
+                let mut chunk_res: Vec<(i128, Vec<(usize, bool)>)> =
+                    (0..n_chunks).map(|_| (0i128, Vec::new())).collect();
+                orgs.par_chunks_mut(HOST_PAR_CHUNK)
+                    .zip(chunk_res.par_iter_mut())
+                    .enumerate()
+                    .for_each(|(ci, (chunk, (local_spent_uj, slow_vec)))| {
+                        let base = ci * HOST_PAR_CHUNK;
+                        for (off, org) in chunk.iter_mut().enumerate() {
+                            if org.land.is_some() || org.biomass <= 0 {
+                                continue;
+                            }
+                            match patho_ref.fast_classify_host(org.id, org.cell % CELLS) {
+                                HostFastClass::CleanIdle { base_atp } => {
+                                    if base_atp > 0.0 {
+                                        let atp_before = org.atp_uj as f64 * 1e-3;
+                                        let spent = base_atp.min(atp_before.max(0.0));
+                                        let atp_f = (atp_before - spent).max(0.0);
+                                        let spent_f = (atp_before - atp_f).max(0.0);
+                                        let debit_uj = (libm::round(spent_f * 1000.0) as i64)
+                                            .min(org.atp_uj);
+                                        if debit_uj > 0 {
+                                            org.atp_uj -= debit_uj;
+                                            *local_spent_uj += i128::from(debit_uj);
+                                        }
+                                    }
+                                }
+                                HostFastClass::Slow { needs_uv } => {
+                                    slow_vec.push((base + off, needs_uv));
+                                }
+                            }
+                        }
+                    });
+                let mut total_spent_uj = 0i128;
+                let mut slow = Vec::new();
+                let mut uv_indices = Vec::new();
+                for (c_spent, c_slow) in chunk_res {
+                    total_spent_uj += c_spent;
+                    for (idx, needs_uv) in c_slow {
+                        slow.push((idx, needs_uv));
+                        if need_uv && needs_uv {
+                            uv_indices.push(idx);
+                        }
+                    }
+                }
+                self.life.spent_uj += total_spent_uj;
+                let uvs = if !uv_indices.is_empty() {
+                    self.life
+                        .compute_host_uv_exposures_indices(&self.env_buf, &uv_indices)
+                } else {
+                    Vec::new()
+                };
+                (slow, uvs)
+            } else {
+                let mut slow = Vec::with_capacity(self.life.organisms.len());
+                let mut uv_indices = Vec::new();
+                for (idx, org) in self.life.organisms.iter().enumerate() {
+                    if org.land.is_some() || org.biomass <= 0 {
+                        continue;
+                    }
+                    let needs_uv = need_uv && self.patho.host_needs_uv(org.id, org.cell % CELLS);
+                    slow.push((idx, needs_uv));
+                    if needs_uv {
+                        uv_indices.push(idx);
+                    }
+                }
+                let uvs = if !uv_indices.is_empty() {
+                    self.life
+                        .compute_host_uv_exposures_indices(&self.env_buf, &uv_indices)
+                } else {
+                    Vec::new()
+                };
+                (slow, uvs)
+            };
         let mut lethal_deaths: Vec<(usize, DeathCause)> = Vec::new();
-        for (idx, org) in self.life.organisms.iter_mut().enumerate() {
-            if org.land.is_some() || org.biomass <= 0 {
-                continue;
-            }
+        let mut uv_cursor = 0usize;
+        for (idx, has_uv) in slow_hosts {
+            let uv_trans = if has_uv && need_uv {
+                let v = uv_values.get(uv_cursor).copied().unwrap_or(0.0);
+                uv_cursor += 1;
+                v as f32
+            } else {
+                0.0
+            };
+            let org = &mut self.life.organisms[idx];
             let c = org.cell % CELLS;
             let env = self.env_buf[c];
             let temp = if env.is_vent {
@@ -588,13 +709,14 @@ impl World {
                 min_structural_biomass: structural_biomass,
                 atp: &mut atp_f,
                 stress,
-                uv_transmittance: host_uv.get(idx).copied().unwrap_or(0.0) as f32,
+                uv_transmittance: uv_trans,
             };
-            let outcome = self.patho.step_host_with_source(
+            let outcome = self.patho.step_host_with_source_options(
                 self.seed,
                 t,
                 &mut ctx,
                 Some(org_auto),
+                false,
                 &mut self.ledger,
             )?;
             if outcome.detritus_delta > 0 {
@@ -959,7 +1081,7 @@ impl World {
             self.ocean_chem.reconcile_with_ledger(&self.geo, t, &self.ledger);
         }
         // Exponentially relax any user thermal probe offset back to ambient climate.
-        {
+        let env_refreshed = {
             let _span = tracing::trace_span!("bookkeeping").entered();
             if t % 8 == 0 && self.local_thermal_offset_k.len() == CELLS {
                 for v in &mut self.local_thermal_offset_k {
@@ -971,17 +1093,23 @@ impl World {
                     }
                 }
             }
-            if self.env_buf.len() != CELLS || t % 8 == 1 || t % 8 == 0 || self.geo.events.has_live_work(t) {
+            let refreshed = self.env_buf.len() != CELLS
+                || t % 8 == 1
+                || t % 8 == 0
+                || self.geo.events.has_live_work(t);
+            if refreshed {
+                let _bk_ref = tracing::trace_span!("bk_refresh_env").entered();
                 self.refresh_env(t);
             }
-        }
+            refreshed
+        };
         {
             let _span = tracing::trace_span!("organisms").entered();
             if t % 8 == 0 {
                 let _bk = tracing::trace_span!("bookkeeping").entered();
                 self.refresh_land_weather(t);
             }
-            self.life.tick_with_env(t, &mut self.ledger, &self.env_buf);
+            self.life.tick_with_env_hint(t, &mut self.ledger, &self.env_buf, !env_refreshed);
             if t % 8 == 0 {
                 let _l1 = tracing::trace_span!("l1_flux").entered();
                 if let Err(e) = self.ocean_chem.try_apply_bio_deltas(&self.life.cell_chem_deltas) {
@@ -1007,7 +1135,10 @@ impl World {
         if t % 8 == 0 {
             let _span = tracing::trace_span!("l1_flux").entered();
             self.field.step();
-            self.ocean_chem.step_fvm(&self.geo, t);
+            {
+                let _fvm = tracing::trace_span!("l1_ocean_fvm").entered();
+                self.ocean_chem.step_fvm(&self.geo, t);
+            }
         }
         if t % 16 == 0 {
             let _span = tracing::trace_span!("patho_coupled").entered();
@@ -1541,6 +1672,7 @@ pub mod legacy_v3 {
                 local_thermal_offset_k: self.local_thermal_offset_k,
                 env_buf: Vec::new(),
                 patho_env_buf: Vec::new(),
+                patho_env_valid: false,
                 par_depth_cache: Vec::new(),
                 faulted: false,
                 patho_clade_log: None,
@@ -1617,6 +1749,7 @@ pub mod legacy_v4 {
                 local_thermal_offset_k: self.local_thermal_offset_k,
                 env_buf: Vec::new(),
                 patho_env_buf: Vec::new(),
+                patho_env_valid: false,
                 par_depth_cache: Vec::new(),
                 faulted: false,
                 patho_clade_log: None,
@@ -1975,7 +2108,7 @@ mod tests {
                 o.nodes = o.graph.nodes.len().min(6);
                 o.expr.muscle = o.expr.muscle.max(0.35);
                 o.sessile_anchored = false;
-                o.brain.action_vec[0] = 0.75;
+                o.action_vec[0] = 0.75;
             }
         }
         live.advance(1041).unwrap();
@@ -2626,7 +2759,7 @@ mod tests {
             generation: 1,
             cell: template.cell,
             position: template.position,
-            genome: template.genome.clone(),
+            genome: (*template.genome).clone(),
             biomass: -1,
             autotrophic_stock: 0.0,
             encyst_tick: 0,
@@ -2713,7 +2846,7 @@ mod tests {
                 generation: 1,
                 cell: sp_tpl.cell,
                 position: sp_tpl.position,
-                genome: sp_tpl.genome.clone(),
+                genome: (*sp_tpl.genome).clone(),
                 biomass: bio,
                 autotrophic_stock: 0.0,
                 encyst_tick: 0,
@@ -3127,7 +3260,7 @@ mod tests {
                 generation: o.generation,
                 cell: o.cell,
                 position: o.position,
-                genome: o.genome.clone(),
+                genome: (*o.genome).clone(),
                 biomass: o.biomass,
                 autotrophic_stock: o.autotrophic_stock().clamp(0.0, o.biomass.max(0) as f64),
                 encyst_tick: w.tick,
@@ -3410,7 +3543,7 @@ mod tests {
                 o.position = pos;
                 o.sessile_anchored = false;
                 o.expr.muscle = o.expr.muscle.max(0.35);
-                o.brain.action_vec = [0.65, 0.08 * if k_i % 2 == 0 { 1.0 } else { -1.0 }, 0.0, 0.0];
+                o.action_vec = [0.65, 0.08 * if k_i % 2 == 0 { 1.0 } else { -1.0 }, 0.0, 0.0];
                 o.refresh_biomech_cache();
                 dry_web += 1;
             } else if has_webs && wet_web < 4 {
@@ -3424,7 +3557,7 @@ mod tests {
                 o.position = pos;
                 o.sessile_anchored = false;
                 o.expr.muscle = o.expr.muscle.max(0.35);
-                o.brain.action_vec = [0.65, 0.08 * if k_i % 2 == 0 { 1.0 } else { -1.0 }, 0.0, 0.0];
+                o.action_vec = [0.65, 0.08 * if k_i % 2 == 0 { 1.0 } else { -1.0 }, 0.0, 0.0];
                 o.refresh_biomech_cache();
                 wet_web += 1;
             } else if is_legged && dry_leg < 4 {
@@ -3439,7 +3572,7 @@ mod tests {
                 o.sessile_anchored = false;
                 o.mechanics.align_legged_upright(&o.graph, 0.2 * (dry_leg as f64));
                 o.expr.muscle = o.expr.muscle.max(0.35);
-                o.brain.action_vec = [0.75, 0.05 * if k_i % 2 == 0 { 1.0 } else { -1.0 }, 0.0, 0.0];
+                o.action_vec = [0.75, 0.05 * if k_i % 2 == 0 { 1.0 } else { -1.0 }, 0.0, 0.0];
                 o.refresh_biomech_cache();
                 dry_leg += 1;
             } else if !has_webs && !is_legged && n_act >= 4 && wet_pel < 4 {
@@ -3453,7 +3586,7 @@ mod tests {
                 o.position = pos;
                 o.sessile_anchored = false;
                 o.expr.muscle = o.expr.muscle.max(0.35);
-                o.brain.action_vec = [0.65, -0.06 * if k_i % 2 == 0 { 1.0 } else { -1.0 }, 0.0, 0.0];
+                o.action_vec = [0.65, -0.06 * if k_i % 2 == 0 { 1.0 } else { -1.0 }, 0.0, 0.0];
                 o.refresh_biomech_cache();
                 wet_pel += 1;
             } else if !has_webs && !is_legged && one_node < 4 {
@@ -3482,8 +3615,12 @@ mod tests {
         w_sse2.life.simd_mode = SimdMode::Sse2;
         let mut w_avx2_1t = restored.clone();
         w_avx2_1t.life.simd_mode = SimdMode::Avx2;
-        let mut w_avx2_4t = restored;
+        let mut w_avx2_4t = restored.clone();
         w_avx2_4t.life.simd_mode = SimdMode::Avx2;
+        let mut w_avx2_8t = restored.clone();
+        w_avx2_8t.life.simd_mode = SimdMode::Avx2;
+        let mut w_avx2_16t = restored;
+        w_avx2_16t.life.simd_mode = SimdMode::Avx2;
 
         let pool_1 = sim_life::rayon::ThreadPoolBuilder::new()
             .num_threads(1)
@@ -3492,6 +3629,16 @@ mod tests {
             .unwrap();
         let pool_4 = sim_life::rayon::ThreadPoolBuilder::new()
             .num_threads(4)
+            .stack_size(8 * 1024 * 1024)
+            .build()
+            .unwrap();
+        let pool_8 = sim_life::rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .stack_size(8 * 1024 * 1024)
+            .build()
+            .unwrap();
+        let pool_16 = sim_life::rayon::ThreadPoolBuilder::new()
+            .num_threads(16)
             .stack_size(8 * 1024 * 1024)
             .build()
             .unwrap();
@@ -3505,15 +3652,26 @@ mod tests {
             pool_4.install(|| {
                 w_avx2_4t.step().unwrap();
             });
+            pool_8.install(|| {
+                w_avx2_8t.step().unwrap();
+            });
+            pool_16.install(|| {
+                w_avx2_16t.step().unwrap();
+            });
             let h_sc = w_scalar.hash().unwrap();
             let h_s2 = w_sse2.hash().unwrap();
             let h_a1 = w_avx2_1t.hash().unwrap();
             let h_a4 = w_avx2_4t.hash().unwrap();
+            let h_a8 = w_avx2_8t.hash().unwrap();
+            let h_a16 = w_avx2_16t.hash().unwrap();
             assert_eq!(h_s2, h_sc, "SSE2 vs Scalar World::hash diverged at tick {}", w_scalar.tick);
             assert_eq!(h_a1, h_sc, "AVX2-1T vs Scalar World::hash diverged at tick {}", w_scalar.tick);
             assert_eq!(h_a4, h_sc, "AVX2-4T vs Scalar World::hash diverged at tick {}", w_scalar.tick);
+            assert_eq!(h_a8, h_sc, "AVX2-8T vs Scalar World::hash diverged at tick {}", w_scalar.tick);
+            assert_eq!(h_a16, h_sc, "AVX2-16T vs Scalar World::hash diverged at tick {}", w_scalar.tick);
             if t_step % 8 == 0 {
                 assert_eq!(w_avx2_4t.audit(), Ok(()));
+                assert_eq!(w_avx2_8t.audit(), Ok(()));
             }
             if t_step == 32 {
                 let re_rt = |src: &World, mode: SimdMode| -> World {
@@ -3526,6 +3684,8 @@ mod tests {
                 w_sse2 = re_rt(&w_sse2, SimdMode::Sse2);
                 w_avx2_1t = re_rt(&w_avx2_1t, SimdMode::Avx2);
                 w_avx2_4t = re_rt(&w_avx2_4t, SimdMode::Avx2);
+                w_avx2_8t = re_rt(&w_avx2_8t, SimdMode::Avx2);
+                w_avx2_16t = re_rt(&w_avx2_16t, SimdMode::Avx2);
             }
         }
     }
@@ -3630,5 +3790,61 @@ mod tests {
             "final sessile dip: {details}"
         );
         assert_eq!(w.audit(), Ok(()));
+    }
+
+    #[test]
+    fn fuse_vab_xpbd_stays_active_after_scoped_tracing_guard() {
+        struct EnableAllTracing;
+        impl tracing::Subscriber for EnableAllTracing {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(
+                &self,
+                _span: &tracing::span::Id,
+                _follows: &tracing::span::Id,
+            ) {
+            }
+            fn event(&self, _event: &tracing::Event<'_>) {}
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let mut w = World::new_saturated_benchmark(CANONICAL_SEED, 64, 256).unwrap();
+        w.life.profile_p1_diag_enabled = true;
+
+        let traced_fuse_before = w.life.profile_p1_diag.fuse_vab_xpbd_ticks;
+        let traced_ticks_before = w.life.profile_p1_diag.ticks;
+        tracing::subscriber::with_default(EnableAllTracing, || {
+            for _ in 0..2 {
+                w.step().unwrap();
+            }
+        });
+        assert_eq!(
+            w.life.profile_p1_diag.ticks - traced_ticks_before,
+            2,
+            "expected 2 diag ticks recorded under scoped tracing subscriber"
+        );
+        assert_eq!(
+            w.life.profile_p1_diag.fuse_vab_xpbd_ticks - traced_fuse_before,
+            0,
+            "fused XPBD path must stay disabled while tracing spans are enabled"
+        );
+
+        let fuse_before = w.life.profile_p1_diag.fuse_vab_xpbd_ticks;
+        let ticks_before = w.life.profile_p1_diag.ticks;
+        for _ in 0..8 {
+            w.step().unwrap();
+        }
+        assert_eq!(w.life.profile_p1_diag.ticks - ticks_before, 8);
+        assert_eq!(
+            w.life.profile_p1_diag.fuse_vab_xpbd_ticks - fuse_before,
+            8,
+            "fused XPBD path failed to resume after scoped tracing subscriber dropped"
+        );
     }
 }

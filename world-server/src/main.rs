@@ -1309,7 +1309,7 @@ mod tests {
                 generation: o.generation,
                 cell: o.cell,
                 position: o.position,
-                genome: o.genome.clone(),
+                genome: (*o.genome).clone(),
                 biomass: o.biomass,
                 autotrophic_stock: o.autotrophic_stock().clamp(0.0, o.biomass.max(0) as f64),
                 encyst_tick: w.tick,
