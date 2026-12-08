@@ -93,6 +93,11 @@ enum Mode {
         #[arg(long)]
         save_ckpt: Option<PathBuf>,
     },
+    /// Run exact standalone 60,000-tick Gate 2C viral coevolution immune twins on a checkpoint.
+    ViralFork {
+        #[arg(long)]
+        ckpt: PathBuf,
+    },
 }
 
 fn sim<T>(r: Result<T, &'static str>) -> Result<T> {
@@ -2160,6 +2165,36 @@ fn main() -> Result<()> {
             };
             let _ = &mut errs;
             ensure!(errs.is_empty(), "dissect-step1q verification errors:\n{}", errs.join("\n"));
+            Ok(())
+        }
+        Mode::ViralFork { ckpt } => {
+            let unpacked = unpack_with_provenance(&fs::read(&ckpt)?)?;
+            let w = unpacked.world;
+            let init_prev = w.live_viral_prevalence();
+            let base_snapshot = json!({
+                "ckpt": ckpt.display().to_string(),
+                "format_version": unpacked.format_version,
+                "tick": w.tick,
+                "seed": w.seed,
+                "live_population": init_prev.live_population,
+                "live_infected_hosts": init_prev.live_infected,
+                "dormant_infected_spores": init_prev.dormant_infected,
+                "live_viral_prevalence": init_prev.live_prevalence,
+                "total_excisions": w.patho.total_excisions,
+                "total_bursts": w.patho.total_bursts,
+                "total_clearances": w.patho.total_clearances,
+                "total_transductions": w.patho.total_transductions,
+                "omega_summary": w.patho.arena.omega_summary(),
+            });
+            let qa = args.out.join("qa_checkpoints");
+            fs::create_dir_all(&qa)?;
+            let (_, viral_2c) = run_viral_2c(&w, &qa, &args.out)?;
+            let summary = json!({
+                "base_snapshot": base_snapshot,
+                "viral_2c": viral_2c,
+            });
+            save(&args.out, "viral_fork_summary.json", &summary)?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
             Ok(())
         }
     }
