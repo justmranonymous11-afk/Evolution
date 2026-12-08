@@ -644,9 +644,12 @@ pub(crate) struct LeggedQuadScratch {
 pub(crate) struct QuadAvx2Scratch {
     pub(super) pelagic: PelagicQuadScratch,
     pub(super) web: WebQuadScratch,
+    pub(super) proto3: super::proto3_simd::Proto3QuadScratch,
     pub(super) legged_pair: [LeggedQuadScratch; 2],
     pub(crate) breach_fallback_lanes: u64,
     pub(crate) general_fallback_lanes: u64,
+    pub(crate) proto3_quad_hits: u64,
+    pub(crate) proto3_quad_fallbacks: u64,
     pub(crate) prof_enabled: bool,
     pub(crate) leg_oct_prep_ik_ns: u64,
     pub(crate) hinge_mode_quads: [u64; 4],

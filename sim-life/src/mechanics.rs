@@ -10,18 +10,23 @@ use serde::{Deserialize, Serialize};
 #[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 mod quad_avx2;
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+mod proto3_simd;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use quad_avx2::QuadAvx2Scratch;
 #[cfg(not(target_arch = "x86_64"))]
 #[derive(Clone, Debug, Default)]
-pub(crate) struct QuadAvx2Scratch;
+pub(crate) struct QuadAvx2Scratch {
+    pub(crate) proto3_quad_hits: u64,
+    pub(crate) proto3_quad_fallbacks: u64,
+}
 
 #[cfg(not(target_arch = "x86_64"))]
 impl QuadAvx2Scratch {
     #[cold]
     #[inline(never)]
     pub(crate) fn new_boxed() -> Box<Self> {
-        Box::new(Self)
+        Box::new(Self::default())
     }
 }
 
@@ -15314,6 +15319,11 @@ impl Mechanics {
         ([f64; 3], Option<f64>, f64, f64, f64),
         ([f64; 3], Option<f64>, f64, f64, f64),
     ) {
+        if let Some(res) = proto3_simd::try_step_pelagic_proto3_pair_sse2(
+            m0, m1, g0, g1, cpg0, scale0, turn0, env0, cpg1, scale1, turn1, env1,
+        ) {
+            return res;
+        }
         (
             m0.step_3d_driven_cpg_bounds(g0, cpg0, scale0, turn0, env0),
             m1.step_3d_driven_cpg_bounds(g1, cpg1, scale1, turn1, env1),
@@ -15432,13 +15442,48 @@ impl Mechanics {
         scratch: &mut QuadAvx2Scratch,
         use_avx2: bool,
     ) -> [([f64; 3], Option<f64>, f64, f64, f64); 4] {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 && crate::simd4::avx2_available() {
+            // SAFETY: `crate::simd4::avx2_available()` was just verified.
+            match unsafe {
+                proto3_simd::try_step_pelagic_proto3_quad_avx2(
+                    m0, m1, m2, m3, g0, g1, g2, g3,
+                    cpg0, scale0, turn0, env0,
+                    cpg1, scale1, turn1, env1,
+                    cpg2, scale2, turn2, env2,
+                    cpg3, scale3, turn3, env3,
+                    scratch,
+                )
+            } {
+                Ok(res) => {
+                    scratch.proto3_quad_hits += 1;
+                    return res;
+                }
+                Err(proto3_simd::BatchFail::Breach) => {
+                    scratch.proto3_quad_fallbacks += 1;
+                    scratch.breach_fallback_lanes += 4;
+                }
+                Err(proto3_simd::BatchFail::General) => {
+                    scratch.proto3_quad_fallbacks += 1;
+                    scratch.general_fallback_lanes += 4;
+                }
+            }
+            return [
+                m0.step_3d_driven_cpg_bounds(g0, cpg0, scale0, turn0, env0),
+                m1.step_3d_driven_cpg_bounds(g1, cpg1, scale1, turn1, env1),
+                m2.step_3d_driven_cpg_bounds(g2, cpg2, scale2, turn2, env2),
+                m3.step_3d_driven_cpg_bounds(g3, cpg3, scale3, turn3, env3),
+            ];
+        }
+        #[cfg(not(target_arch = "x86_64"))]
         let _ = (scratch, use_avx2);
-        [
-            m0.step_3d_driven_cpg_bounds(g0, cpg0, scale0, turn0, env0),
-            m1.step_3d_driven_cpg_bounds(g1, cpg1, scale1, turn1, env1),
-            m2.step_3d_driven_cpg_bounds(g2, cpg2, scale2, turn2, env2),
-            m3.step_3d_driven_cpg_bounds(g3, cpg3, scale3, turn3, env3),
-        ]
+        let (r0, r1) = Self::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+            m0, m1, g0, g1, cpg0, scale0, turn0, env0, cpg1, scale1, turn1, env1,
+        );
+        let (r2, r3) = Self::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+            m2, m3, g2, g3, cpg2, scale2, turn2, env2, cpg3, scale3, turn3, env3,
+        );
+        [r0, r1, r2, r3]
     }
 
     #[inline(always)]
@@ -36038,5 +36083,1365 @@ mod tests {
             );
         }
         let _ = &mut g_rigid;
+    }
+
+    fn make_m3c2b_body(g: &Graph, n: usize, pos: [f64; 3], yaw: f64) -> Mechanics {
+        let mut m = Mechanics::default();
+        m.swim_pitched = rest_body_axis(g, n)[2].abs() > 0.5;
+        for _ in 0..n {
+            m.append_with_yaw(g, [0.0; 3], yaw);
+        }
+        let c = m.center();
+        m.translate([pos[0] - c[0], pos[1] - c[1], pos[2] - c[2]]);
+        m
+    }
+
+    fn make_m3c2b_planar_hub_graph(n: usize) -> Graph {
+        let mut tis = [0.0; TISSUE_COUNT];
+        tis[tissue::STRUCTURE] = 0.4;
+        tis[tissue::MUSCLE] = 0.6;
+        let hub_k = n.min(4);
+        let mut nodes: Vec<Node> = Vec::with_capacity(n);
+        let mut edges = Vec::with_capacity(n.saturating_sub(1));
+        for i in 0..n {
+            let (rest, parent) = if i == 0 {
+                ([0.0, 0.0, 0.0], None)
+            } else if i < hub_k {
+                let ang = 2.1 * (i as f64 - 1.0);
+                ([0.018 * libm::cos(ang), 0.018 * libm::sin(ang), 0.0], Some(0u8))
+            } else {
+                let prev = nodes[i - 1].rest;
+                ([prev[0] + 0.017, prev[1] + 0.004 * if i % 2 == 0 { 1.0 } else { -1.0 }, 0.0], Some((i - 1) as u8))
+            };
+            if let Some(p) = parent {
+                edges.push([p, i as u8]);
+            }
+            let axis = if i == 0 {
+                [1.0, 0.0, 0.0]
+            } else {
+                let pr = nodes[usize::from(parent.unwrap())].rest;
+                let dx = [rest[0] - pr[0], rest[1] - pr[1], rest[2] - pr[2]];
+                let inv = 1.0 / libm::sqrt(dot3(dx, dx));
+                [dx[0] * inv, dx[1] * inv, dx[2] * inv]
+            };
+            nodes.push(Node {
+                rest,
+                axis,
+                parent,
+                radius_m: 0.005,
+                level: i as u8,
+                voltage: -0.7,
+                morphogen: [0.0; 4],
+                tf: [0.0; K_TF],
+                tissue: tis,
+                mineral: 0.0,
+                invagination: 0.0,
+                light_bar: 0.0,
+                stress_bar: 0.0,
+                module_id: 0,
+                severed_stump: false,
+                expected_children: 0,
+            });
+        }
+        Graph { nodes, edges, webs: Vec::new(), revision: 0 }
+    }
+
+    fn make_m3c2b_3d_graph(n: usize) -> Graph {
+        let mut tis = [0.0; TISSUE_COUNT];
+        tis[tissue::STRUCTURE] = 0.45;
+        tis[tissue::MUSCLE] = 0.55;
+        let mut nodes: Vec<Node> = Vec::with_capacity(n);
+        let mut edges = Vec::with_capacity(n.saturating_sub(1));
+        for i in 0..n {
+            let y_alt = match i % 4 {
+                1 => 0.015,
+                2 => 0.015,
+                3 => -0.015,
+                _ => -0.015,
+            };
+            let z_alt = match i % 4 {
+                1 => 0.014,
+                2 => -0.014,
+                3 => -0.014,
+                _ => 0.014,
+            };
+            let (rest, parent) = if i == 0 {
+                ([0.0, 0.0, 0.0], None)
+            } else {
+                ([0.018 * i as f64, y_alt, z_alt], Some((i - 1) as u8))
+            };
+            if let Some(p) = parent {
+                edges.push([p, i as u8]);
+            }
+            let axis = if i == 0 {
+                [1.0, 0.0, 0.0]
+            } else {
+                let pr = nodes[usize::from(parent.unwrap())].rest;
+                let dx = [rest[0] - pr[0], rest[1] - pr[1], rest[2] - pr[2]];
+                let inv = 1.0 / libm::sqrt(dot3(dx, dx));
+                [dx[0] * inv, dx[1] * inv, dx[2] * inv]
+            };
+            nodes.push(Node {
+                rest,
+                axis,
+                parent,
+                radius_m: 0.005,
+                level: i as u8,
+                voltage: -0.7,
+                morphogen: [0.0; 4],
+                tf: [0.0; K_TF],
+                tissue: tis,
+                mineral: 0.0,
+                invagination: 0.0,
+                light_bar: 0.0,
+                stress_bar: 0.0,
+                module_id: 0,
+                severed_stump: false,
+                expected_children: 0,
+            });
+        }
+        Graph { nodes, edges, webs: Vec::new(), revision: 0 }
+    }
+
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    struct Proto3RunSummary {
+        q_hits: u64,
+        q_breach_fb: u64,
+        q_general_fb: u64,
+        t0_breach_lanes: u64,
+        t0_general_lanes: u64,
+        p_hits: u64,
+        avx2_same_tick_contact: u64,
+        sse2_same_tick_contact: u64,
+        qs: [Mechanics; 4],
+    }
+
+    fn assert_cosserat_bit_exact(
+        label: &str,
+        tag: &str,
+        tick: usize,
+        l: usize,
+        actual: Option<&CosseratState>,
+        expected: Option<&CosseratState>,
+    ) {
+        assert_eq!(
+            actual.is_some(),
+            expected.is_some(),
+            "{label} ({tag}) l{l} t{tick} cosserat.is_some"
+        );
+        if let (Some(ac), Some(ex)) = (actual, expected) {
+            assert_eq!(
+                ac.edges.len(),
+                ex.edges.len(),
+                "{label} ({tag}) l{l} t{tick} cosserat.edges.len"
+            );
+            for (ei, (a, e)) in ac.edges.iter().zip(ex.edges.iter()).enumerate() {
+                assert_eq!(a.a, e.a, "{label} ({tag}) l{l} t{tick} coss[{ei}].a");
+                assert_eq!(a.b, e.b, "{label} ({tag}) l{l} t{tick} coss[{ei}].b");
+                for d_idx in 0..3 {
+                    assert_eq!(
+                        a.d[d_idx].to_bits(),
+                        e.d[d_idx].to_bits(),
+                        "{label} ({tag}) l{l} t{tick} coss[{ei}].d[{d_idx}]"
+                    );
+                    assert_eq!(
+                        a.prev_t[d_idx].to_bits(),
+                        e.prev_t[d_idx].to_bits(),
+                        "{label} ({tag}) l{l} t{tick} coss[{ei}].prev_t[{d_idx}]"
+                    );
+                }
+                assert_eq!(
+                    a.omega.to_bits(),
+                    e.omega.to_bits(),
+                    "{label} ({tag}) l{l} t{tick} coss[{ei}].omega"
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assert_proto3_pair_and_quad_0ulp_detailed(
+        label: &str,
+        gs: [&Graph; 4],
+        mut ms_init: [Mechanics; 4],
+        envs: [&StepEnv; 4],
+        cpgs: [[f64; 8]; 4],
+        scales: [f64; 4],
+        turns: [f64; 4],
+        ticks: usize,
+        precache: bool,
+    ) -> Proto3RunSummary {
+        if precache {
+            for l in 0..4 {
+                let nl = ms_init[l].pos.len().min(gs[l].nodes.len()).min(MAX_NODES);
+                ms_init[l].ensure_cache(gs[l], nl);
+            }
+        }
+        let mut ss = ms_init.clone();
+        let mut ps_sse2 = ms_init.clone();
+        let mut ps_noavx = ms_init.clone();
+        let mut qs = ms_init;
+        let mut scratch_quad = QuadAvx2Scratch::new_boxed();
+        let mut scratch_noavx = QuadAvx2Scratch::new_boxed();
+        let mut sse2_pair_hits = 0u64;
+        let mut avx2_same_tick_contact = 0u64;
+        let mut sse2_same_tick_contact = 0u64;
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+        let mut t0_breach_lanes = 0u64;
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+        let mut t0_general_lanes = 0u64;
+
+        let check_lane = |tag: &str,
+                          tick: usize,
+                          l: usize,
+                          r_s: ([f64; 3], Option<f64>, f64, f64, f64),
+                          r_t: ([f64; 3], Option<f64>, f64, f64, f64),
+                          ms: &Mechanics,
+                          mt: &Mechanics| {
+            for d in 0..3 {
+                assert_eq!(r_t.0[d].to_bits(), r_s.0[d].to_bits(), "{label} ({tag}) l{l} t{tick} delta[{d}]");
+            }
+            assert_eq!(r_t.1.map(f64::to_bits), r_s.1.map(f64::to_bits), "{label} ({tag}) l{l} t{tick} yaw");
+            assert_eq!(r_t.2.to_bits(), r_s.2.to_bits(), "{label} ({tag}) l{l} t{tick} fwd");
+            assert_eq!(r_t.3.to_bits(), r_s.3.to_bits(), "{label} ({tag}) l{l} t{tick} zlo");
+            assert_eq!(r_t.4.to_bits(), r_s.4.to_bits(), "{label} ({tag}) l{l} t{tick} zhi");
+            assert_eq!(mt.last_contact_normal_n.to_bits(), ms.last_contact_normal_n.to_bits(), "{label} ({tag}) l{l} t{tick} normal");
+            assert_eq!(mt.last_buoyancy_n.to_bits(), ms.last_buoyancy_n.to_bits(), "{label} ({tag}) l{l} t{tick} buoy");
+            for k in 0..ms.pos.len() {
+                for d in 0..3 {
+                    assert_eq!(mt.pos[k][d].to_bits(), ms.pos[k][d].to_bits(), "{label} ({tag}) l{l} t{tick} pos[{k}][{d}]");
+                    assert_eq!(mt.velocity[k][d].to_bits(), ms.velocity[k][d].to_bits(), "{label} ({tag}) l{l} t{tick} vel[{k}][{d}]");
+                }
+                assert_eq!(mt.radii[k].to_bits(), ms.radii[k].to_bits(), "{label} ({tag}) l{l} t{tick} radii[{k}]");
+            }
+            let rs_m = ms.cache.as_deref().unwrap().last_rot;
+            let rt_m = mt.cache.as_deref().unwrap().last_rot;
+            for r in 0..3 {
+                for c in 0..3 {
+                    assert_eq!(rt_m[r][c].to_bits(), rs_m[r][c].to_bits(), "{label} ({tag}) l{l} t{tick} rot[{r}][{c}]");
+                }
+            }
+            assert_eq!(
+                mt.cached_rot.as_deref().map(|m| m.map(|r| r.map(f64::to_bits))),
+                ms.cached_rot.as_deref().map(|m| m.map(|r| r.map(f64::to_bits))),
+                "{label} ({tag}) l{l} t{tick} cached_rot"
+            );
+            assert_cosserat_bit_exact(label, tag, tick, l, mt.cosserat.as_deref(), ms.cosserat.as_deref());
+            assert_eq!(mt.substep_guard_entries, ms.substep_guard_entries, "{label} ({tag}) l{l} t{tick} guard");
+            assert_eq!(mt.substep_clamp_count, ms.substep_clamp_count, "{label} ({tag}) l{l} t{tick} clamp");
+            assert_eq!(mt.substep_nonfinite_recoveries, ms.substep_nonfinite_recoveries, "{label} ({tag}) l{l} t{tick} nonfin");
+            assert_eq!(mt.hd_runtime_fallbacks, ms.hd_runtime_fallbacks, "{label} ({tag}) l{l} t{tick} hd_fb");
+        };
+
+        for tick in 0..ticks {
+            let phase = 0.23 * tick as f64;
+            let mut acts = [[0.0f64; 8]; 4];
+            for l in 0..4 {
+                for k in 0..8 {
+                    let s = if l % 2 == 0 { 1.0 } else { -1.0 };
+                    acts[l][k] = (cpgs[l][k] * libm::cos(phase + 0.37 * l as f64)
+                        + s * 0.08 * k as f64 * libm::sin(phase))
+                    .clamp(-1.0, 1.0);
+                }
+            }
+            let rs = [
+                ss[0].step_3d_driven_cpg_bounds(gs[0], &acts[0], scales[0], turns[0], envs[0]),
+                ss[1].step_3d_driven_cpg_bounds(gs[1], &acts[1], scales[1], turns[1], envs[1]),
+                ss[2].step_3d_driven_cpg_bounds(gs[2], &acts[2], scales[2], turns[2], envs[2]),
+                ss[3].step_3d_driven_cpg_bounds(gs[3], &acts[3], scales[3], turns[3], envs[3]),
+            ];
+            let mut p01_hit = false;
+            let [p0, p1, p2, p3] = &mut ps_sse2;
+            let rp01 = if let Some(res) = super::proto3_simd::try_step_pelagic_proto3_pair_sse2(
+                p0, p1, gs[0], gs[1], &acts[0], scales[0], turns[0], envs[0], &acts[1], scales[1], turns[1], envs[1],
+            ) {
+                sse2_pair_hits += 1;
+                p01_hit = true;
+                res
+            } else {
+                (
+                    p0.step_3d_driven_cpg_bounds(gs[0], &acts[0], scales[0], turns[0], envs[0]),
+                    p1.step_3d_driven_cpg_bounds(gs[1], &acts[1], scales[1], turns[1], envs[1]),
+                )
+            };
+            let rp23 = if let Some(res) = super::proto3_simd::try_step_pelagic_proto3_pair_sse2(
+                p2, p3, gs[2], gs[3], &acts[2], scales[2], turns[2], envs[2], &acts[3], scales[3], turns[3], envs[3],
+            ) {
+                sse2_pair_hits += 1;
+                res
+            } else {
+                (
+                    p2.step_3d_driven_cpg_bounds(gs[2], &acts[2], scales[2], turns[2], envs[2]),
+                    p3.step_3d_driven_cpg_bounds(gs[3], &acts[3], scales[3], turns[3], envs[3]),
+                )
+            };
+            let rp_arr = [rp01.0, rp01.1, rp23.0, rp23.1];
+
+            let [n0, n1, n2, n3] = &mut ps_noavx;
+            let r_noavx = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated_with_scratch_mode(
+                n0, n1, n2, n3, gs[0], gs[1], gs[2], gs[3],
+                &acts[0], scales[0], turns[0], envs[0],
+                &acts[1], scales[1], turns[1], envs[1],
+                &acts[2], scales[2], turns[2], envs[2],
+                &acts[3], scales[3], turns[3], envs[3],
+                &mut scratch_noavx, false,
+            );
+            let qh_before = scratch_quad.proto3_quad_hits;
+            #[cfg(target_arch = "x86_64")]
+            let (b_before, g_before) = (
+                scratch_quad.breach_fallback_lanes,
+                scratch_quad.general_fallback_lanes,
+            );
+            let [q0, q1, q2, q3] = &mut qs;
+            let rq = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated_with_scratch_mode(
+                q0, q1, q2, q3, gs[0], gs[1], gs[2], gs[3],
+                &acts[0], scales[0], turns[0], envs[0],
+                &acts[1], scales[1], turns[1], envs[1],
+                &acts[2], scales[2], turns[2], envs[2],
+                &acts[3], scales[3], turns[3], envs[3],
+                &mut scratch_quad, true,
+            );
+            #[cfg(target_arch = "x86_64")]
+            if tick == 0 {
+                t0_breach_lanes = scratch_quad.breach_fallback_lanes - b_before;
+                t0_general_lanes = scratch_quad.general_fallback_lanes - g_before;
+            }
+            for l in 0..4 {
+                check_lane("sse2", tick, l, rs[l], rp_arr[l], &ss[l], &ps_sse2[l]);
+                check_lane("noavx", tick, l, rs[l], r_noavx[l], &ss[l], &ps_noavx[l]);
+                check_lane("avx2", tick, l, rs[l], rq[l], &ss[l], &qs[l]);
+            }
+            if scratch_quad.proto3_quad_hits > qh_before && qs[0].last_contact_normal_n > 0.0 {
+                avx2_same_tick_contact += 1;
+            }
+            if p01_hit && ps_sse2[0].last_contact_normal_n > 0.0 {
+                sse2_same_tick_contact += 1;
+            }
+        }
+        assert_eq!(scratch_noavx.proto3_quad_hits, 0, "{label} use_avx2=false must not hit AVX2");
+        #[cfg(target_arch = "x86_64")]
+        let (q_breach_fb, q_general_fb) = (
+            scratch_quad.breach_fallback_lanes / 4,
+            scratch_quad.general_fallback_lanes / 4,
+        );
+        #[cfg(not(target_arch = "x86_64"))]
+        let (q_breach_fb, q_general_fb) = (0u64, 0u64);
+        Proto3RunSummary {
+            q_hits: scratch_quad.proto3_quad_hits,
+            q_breach_fb,
+            q_general_fb,
+            t0_breach_lanes,
+            t0_general_lanes,
+            p_hits: sse2_pair_hits,
+            avx2_same_tick_contact,
+            sse2_same_tick_contact,
+            qs,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assert_proto3_pair_and_quad_0ulp(
+        label: &str,
+        gs: [&Graph; 4],
+        ms_init: [Mechanics; 4],
+        envs: [&StepEnv; 4],
+        cpgs: [[f64; 8]; 4],
+        scales: [f64; 4],
+        turns: [f64; 4],
+        ticks: usize,
+    ) -> (u64, u64, u64, [Mechanics; 4]) {
+        let s = assert_proto3_pair_and_quad_0ulp_detailed(
+            label, gs, ms_init, envs, cpgs, scales, turns, ticks, true,
+        );
+        (s.q_hits, s.q_breach_fb + s.q_general_fb, s.p_hits, s.qs)
+    }
+
+    #[test]
+    fn proto3_simd_nonwebbed_planar_and_3d_n2_to_n8_0ulp() {
+        let make_cpg = |s: f64| -> [f64; 8] {
+            std::array::from_fn(|k| libm::sin(s + 0.61 * k as f64))
+        };
+        let cpgs = [make_cpg(0.4), make_cpg(1.1), make_cpg(1.9), make_cpg(2.7)];
+        let scales = [0.95, 0.90, 0.85, 1.0];
+        let turns = [0.25, -0.30, 0.15, -0.20];
+        let envs: [StepEnv; 4] = std::array::from_fn(|l| {
+            let mut env = fluid_env(
+                1025.0,
+                8.5e-4 + 1.4e-4 * l as f64,
+                [0.08 - 0.03 * l as f64, -0.06 + 0.04 * l as f64, 0.015 * if l == 2 { 1.0 } else { -0.5 }],
+            );
+            env.sea_level_m = 0.0;
+            env.ground_z_m = -8.0 - 0.4 * l as f64;
+            env.gravity_ms2 = 9.81;
+            env
+        });
+        let env_refs = [&envs[0], &envs[1], &envs[2], &envs[3]];
+
+        for n in 2..=8 {
+            let g_planar = make_m3c2b_planar_hub_graph(n);
+            let ms_p = std::array::from_fn(|l| {
+                make_m3c2b_body(&g_planar, n, [0.1 * l as f64, -0.05 * l as f64, -2.5 - 0.2 * l as f64], 0.45 * l as f64)
+            });
+            let (q_hits, q_fb, p_hits, _) = assert_proto3_pair_and_quad_0ulp(
+                &format!("nonwebbed_planar_n{n}"),
+                [&g_planar, &g_planar, &g_planar, &g_planar],
+                ms_p,
+                env_refs,
+                cpgs,
+                scales,
+                turns,
+                8,
+            );
+            assert!(p_hits > 0, "planar n={n} SSE2 pair must hit");
+            assert_eq!(q_fb, 0, "planar n={n} unexpected quad fallback");
+            #[cfg(target_arch = "x86_64")]
+            if crate::simd4::avx2_available() {
+                assert!(q_hits > 0, "planar n={n} AVX2 quad must hit");
+            }
+            let _ = q_hits;
+
+            if n >= 4 {
+                let g_3d = make_m3c2b_3d_graph(n);
+                let ms_3d = std::array::from_fn(|l| {
+                    make_m3c2b_body(&g_3d, n, [-0.12 * l as f64, 0.09 * l as f64, -2.7 - 0.25 * l as f64], 0.6 * l as f64 + 0.2)
+                });
+                let (q3_hits, q3_fb, p3_hits, _) = assert_proto3_pair_and_quad_0ulp(
+                    &format!("nonwebbed_3d_n{n}"),
+                    [&g_3d, &g_3d, &g_3d, &g_3d],
+                    ms_3d,
+                    env_refs,
+                    cpgs,
+                    scales,
+                    turns,
+                    8,
+                );
+                assert!(p3_hits > 0, "3d n={n} SSE2 pair must hit");
+                assert_eq!(q3_fb, 0, "3d n={n} unexpected quad fallback");
+                #[cfg(target_arch = "x86_64")]
+                if crate::simd4::avx2_available() {
+                    assert!(q3_hits > 0, "3d n={n} AVX2 quad must hit");
+                }
+                let _ = q3_hits;
+            }
+        }
+    }
+
+    #[test]
+    fn proto3_simd_webbed_submerged_and_aerial_n3_to_n8_0ulp() {
+        let make_cpg = |s: f64| -> [f64; 8] {
+            std::array::from_fn(|k| libm::sin(s + 0.73 * k as f64))
+        };
+        let cpgs = [make_cpg(0.25), make_cpg(0.95), make_cpg(1.65), make_cpg(2.35)];
+        let scales = [0.88, 0.92, 0.80, 0.96];
+        let turns = [0.18, -0.22, 0.27, -0.14];
+
+        let sub_envs: [StepEnv; 4] = std::array::from_fn(|l| {
+            let mut env = fluid_env(
+                1025.0,
+                9e-4 + 1.2e-4 * l as f64,
+                [0.12 - 0.04 * l as f64, -0.09 + 0.03 * l as f64, 0.04 - 0.02 * l as f64],
+            );
+            env.sea_level_m = 0.0;
+            env.ground_z_m = -9.0 - 0.3 * l as f64;
+            env.gravity_ms2 = 9.81;
+            env
+        });
+        let air_envs: [StepEnv; 4] = std::array::from_fn(|l| {
+            let mut env = fluid_env(1025.0, 1.0e-3, [0.0; 3]);
+            env.air = MediumProps::air(1.225 + 0.05 * l as f64);
+            env.sea_level_m = 0.0;
+            env.ground_z_m = 0.0;
+            env.gravity_ms2 = 9.81;
+            env.wind = [0.8 - 0.25 * l as f64, -0.6 + 0.2 * l as f64, 0.25 - 0.1 * l as f64];
+            env
+        });
+        let sub_refs = [&sub_envs[0], &sub_envs[1], &sub_envs[2], &sub_envs[3]];
+        let air_refs = [&air_envs[0], &air_envs[1], &air_envs[2], &air_envs[3]];
+
+        for n in 3..=8 {
+            let mut g = if n == 3 {
+                make_m3c2b_planar_hub_graph(3)
+            } else {
+                make_m3c2b_3d_graph(n)
+            };
+            g.webs = if n >= 5 {
+                vec![[0, 1, 2], [1, 2, 3]]
+            } else {
+                vec![[0, 1, 2]]
+            };
+
+            let ms_sub = std::array::from_fn(|l| {
+                make_m3c2b_body(&g, n, [0.08 * l as f64, -0.07 * l as f64, -2.5 - 0.15 * l as f64], 0.4 * l as f64)
+            });
+            let (qh_s, qfb_s, ph_s, _) = assert_proto3_pair_and_quad_0ulp(
+                &format!("web_sub_n{n}"),
+                [&g, &g, &g, &g],
+                ms_sub,
+                sub_refs,
+                cpgs,
+                scales,
+                turns,
+                8,
+            );
+            assert!(ph_s > 0, "web sub n={n} SSE2 pair must hit");
+            assert_eq!(qfb_s, 0, "web sub n={n} unexpected quad fallback");
+            #[cfg(target_arch = "x86_64")]
+            if crate::simd4::avx2_available() {
+                assert!(qh_s > 0, "web sub n={n} AVX2 quad must hit");
+            }
+            let _ = qh_s;
+
+            let ms_air = std::array::from_fn(|l| {
+                let mut m = make_m3c2b_body(&g, n, [0.05 * l as f64, 0.06 * l as f64, 2.0 + 0.2 * l as f64], 0.55 * l as f64);
+                m.set_velocity_all([0.3 - 0.1 * l as f64, -0.2, 0.9]);
+                m
+            });
+            let (qh_a, qfb_a, ph_a, _) = assert_proto3_pair_and_quad_0ulp(
+                &format!("web_air_n{n}"),
+                [&g, &g, &g, &g],
+                ms_air,
+                air_refs,
+                cpgs,
+                scales,
+                turns,
+                5,
+            );
+            assert!(ph_a > 0, "web air n={n} SSE2 pair must hit");
+            assert_eq!(qfb_a, 0, "web air n={n} unexpected quad fallback");
+            #[cfg(target_arch = "x86_64")]
+            if crate::simd4::avx2_available() {
+                assert!(qh_a > 0, "web air n={n} AVX2 quad must hit");
+            }
+            let _ = qh_a;
+        }
+    }
+
+    #[test]
+    fn proto3_simd_grounded_contact_nonwebbed_and_webbed_0ulp() {
+        let make_cpg = |s: f64| -> [f64; 8] {
+            std::array::from_fn(|k| libm::sin(s + 0.51 * k as f64))
+        };
+        let cpgs = [make_cpg(0.3), make_cpg(0.8), make_cpg(1.4), make_cpg(2.0)];
+        let scales = [0.05, 0.06, 0.04, 0.07];
+        let turns = [0.04, -0.05, 0.03, -0.04];
+
+        for mu_val in [0.0f64, 0.65f64] {
+            let envs: [StepEnv; 4] = std::array::from_fn(|l| {
+                let mut env = fluid_env(1025.0, 1.0e-3, [0.0; 3]);
+                env.air = MediumProps::air(1.225 + 0.04 * l as f64);
+                env.sea_level_m = -2.0;
+                env.ground_z_m = 0.0;
+                env.ground_mu = mu_val;
+                env.gravity_ms2 = 9.81;
+                env.wind = [0.20 - 0.05 * l as f64, -0.15 + 0.04 * l as f64, -2.0];
+                env
+            });
+            let env_refs = [&envs[0], &envs[1], &envs[2], &envs[3]];
+
+            for webbed in [false, true] {
+                for n in 4..=7 {
+                    let mut g = make_m3c2b_3d_graph(n);
+                    for i in 0..n {
+                        g.nodes[i].rest[2] = if i % 2 == 1 { 0.012 } else { 0.0 };
+                        if let Some(p) = g.nodes[i].parent {
+                            let d = sub3(g.nodes[i].rest, g.nodes[usize::from(p)].rest);
+                            let inv = 1.0 / libm::sqrt(dot3(d, d));
+                            g.nodes[i].axis = [d[0] * inv, d[1] * inv, d[2] * inv];
+                        }
+                    }
+                    if webbed {
+                        g.webs = vec![[0, 1, 2]];
+                    }
+                    let ms = std::array::from_fn(|l| {
+                        let mut m = make_m3c2b_body(&g, n, [0.1 * l as f64, -0.05 * l as f64, 1.0], 0.5 * l as f64);
+                        let min_bot = m
+                            .pos
+                            .iter()
+                            .enumerate()
+                            .map(|(i, p)| p[2] - g.nodes[i].radius_m)
+                            .fold(f64::INFINITY, f64::min);
+                        m.translate([0.0, 0.0, -min_bot + 1e-7]);
+                        m.set_velocity_all([0.15 - 0.04 * l as f64, -0.10, -0.25]);
+                        m
+                    });
+                    let tag = if webbed { "web" } else { "noweb" };
+                    let s = assert_proto3_pair_and_quad_0ulp_detailed(
+                        &format!("gnd_{tag}_mu{mu_val:.2}_n{n}"),
+                        [&g, &g, &g, &g],
+                        ms,
+                        env_refs,
+                        cpgs,
+                        scales,
+                        turns,
+                        3,
+                        true,
+                    );
+                    assert!(s.p_hits > 0, "grounded {tag} mu={mu_val} n={n} SSE2 pair must hit");
+                    assert!(
+                        s.sse2_same_tick_contact > 0,
+                        "grounded {tag} mu={mu_val} n={n} expected SSE2 hit + positive contact normal on same tick"
+                    );
+                    #[cfg(target_arch = "x86_64")]
+                    if crate::simd4::avx2_available() {
+                        assert!(
+                            s.q_hits >= 2,
+                            "grounded {tag} mu={mu_val} n={n} expected >=2 AVX2 quad hits (got qh={}, q_breach_fb={}, q_general_fb={})",
+                            s.q_hits, s.q_breach_fb, s.q_general_fb
+                        );
+                        assert!(
+                            s.avx2_same_tick_contact > 0,
+                            "grounded {tag} mu={mu_val} n={n} expected AVX2 quad hit + positive contact normal on same tick"
+                        );
+                    }
+                    assert!(
+                        s.qs[0].last_contact_normal_n > 0.0,
+                        "grounded {tag} mu={mu_val} n={n} expected positive contact normal"
+                    );
+                }
+            }
+        }
+    }
+
+    fn make_m3c2b_hd_branch_graph(rest2: [f64; 3], rest3: [f64; 3], rest4: [f64; 3]) -> Graph {
+        let mut tis = [0.0; TISSUE_COUNT];
+        tis[tissue::STRUCTURE] = 0.45;
+        tis[tissue::MUSCLE] = 0.55;
+        let rests = [[0.0, 0.0, 0.0], [0.020, 0.0, 0.0], rest2, rest3, rest4];
+        let parents = [None, Some(0u8), Some(1u8), Some(0u8), Some(2u8)];
+        let edges = vec![[0, 1], [1, 2], [0, 3], [2, 4]];
+        let nodes: Vec<Node> = (0..5)
+            .map(|i| {
+                let axis = if let Some(p) = parents[i] {
+                    let d = sub3(rests[i], rests[usize::from(p)]);
+                    let inv = 1.0 / libm::sqrt(dot3(d, d));
+                    [d[0] * inv, d[1] * inv, d[2] * inv]
+                } else {
+                    [1.0, 0.0, 0.0]
+                };
+                Node {
+                    rest: rests[i],
+                    axis,
+                    parent: parents[i],
+                    radius_m: 0.005,
+                    level: i as u8,
+                    voltage: -0.7,
+                    morphogen: [0.0; 4],
+                    tf: [0.0; K_TF],
+                    tissue: tis,
+                    mineral: 0.0,
+                    invagination: 0.0,
+                    light_bar: 0.0,
+                    stress_bar: 0.0,
+                    module_id: 0,
+                    severed_stump: false,
+                    expected_children: 0,
+                }
+            })
+            .collect();
+        Graph { nodes, edges, webs: Vec::new(), revision: 0 }
+    }
+
+    #[test]
+    fn proto3_simd_fallback_paths_and_hd_blended_single_0ulp() {
+        let cpgs = [[0.5; 8]; 4];
+        let scales = [0.6; 4];
+        let turns = [0.1, -0.1, 0.05, -0.05];
+
+        // 1. Surface breach fallback (zero-mutation scalar fallback + separate Breach counter).
+        {
+            let g = make_m3c2b_planar_hub_graph(4);
+            let envs: [StepEnv; 4] = std::array::from_fn(|_| {
+                let mut e = fluid_env(1025.0, 1.0e-3, [0.0; 3]);
+                e.sea_level_m = 0.0;
+                e.ground_z_m = -5.0;
+                e.gravity_ms2 = 9.81;
+                e
+            });
+            let ms = std::array::from_fn(|l| {
+                let mut m = make_m3c2b_body(&g, 4, [0.0, 0.0, if l == 1 { -0.0056 } else { -1.5 }], 0.2 * l as f64);
+                if l == 1 {
+                    m.set_velocity_all([0.0, 0.0, 0.8]);
+                }
+                m
+            });
+            let s_breach = assert_proto3_pair_and_quad_0ulp_detailed(
+                "fb_breach",
+                [&g, &g, &g, &g],
+                ms,
+                [&envs[0], &envs[1], &envs[2], &envs[3]],
+                cpgs,
+                scales,
+                turns,
+                3,
+                true,
+            );
+            #[cfg(target_arch = "x86_64")]
+            if crate::simd4::avx2_available() {
+                assert_eq!(s_breach.t0_breach_lanes, 4, "breach tick 0 must record exactly 4 breach_fallback_lanes");
+                assert_eq!(s_breach.t0_general_lanes, 0, "breach tick 0 must record 0 general_fallback_lanes");
+            }
+            let _ = s_breach;
+        }
+
+        // 2. fast_trip clamp fallback (large CoM-relative node stretch/velocity so clamp_substep_rel triggers).
+        {
+            let g = make_m3c2b_3d_graph(4);
+            let mut env = fluid_env(1025.0, 1.0e-3, [0.0; 3]);
+            env.air = MediumProps::air(1.225);
+            env.sea_level_m = -2.0;
+            env.ground_z_m = 0.0;
+            env.gravity_ms2 = 9.81;
+            let ms = std::array::from_fn(|l| {
+                let mut m = make_m3c2b_body(&g, 4, [0.0, 0.0, 2.0], 0.3 * l as f64);
+                if l == 0 {
+                    m.pos[3][0] += 0.12;
+                    m.pos[3][1] += 0.08;
+                    m.velocity[3] = [10.0, 0.0, 0.0];
+                }
+                m
+            });
+            let (qh, qfb, _, qs) = assert_proto3_pair_and_quad_0ulp(
+                "fb_fast_trip",
+                [&g, &g, &g, &g],
+                ms,
+                [&env, &env, &env, &env],
+                cpgs,
+                scales,
+                turns,
+                2,
+            );
+            #[cfg(target_arch = "x86_64")]
+            if crate::simd4::avx2_available() {
+                assert!(qfb > 0, "fast_trip must trigger quad fallback");
+            }
+            let _ = (qh, qfb);
+            assert!(qs[0].substep_clamp_count > 0, "fast_trip must record substep clamp");
+        }
+
+        // 3. Cold (!yaw_valid) & warm Cosserat off-plane/grounded promotion fallback (full cosserat parity).
+        {
+            let mut tis = [0.0; TISSUE_COUNT];
+            tis[tissue::STRUCTURE] = 0.5;
+            tis[tissue::MUSCLE] = 0.5;
+            let mut g_chain = chain_graph(4);
+            for node in &mut g_chain.nodes {
+                node.tissue = tis;
+            }
+            let mut env_w = fluid_env(1025.0, 1.0e-3, [0.02, -0.01, 0.0]);
+            env_w.sea_level_m = 0.0;
+            env_w.ground_z_m = -8.0;
+            env_w.gravity_ms2 = 0.0;
+
+            // 3a. Cold (!yaw_valid) Cosserat-capable body falls back on tick 0 cleanly, then hits SIMD on ticks 1..2.
+            let ms_cold = std::array::from_fn(|l| {
+                make_m3c2b_body(&g_chain, 4, [0.0, 0.0, -2.5], 0.25 * l as f64)
+            });
+            let s_cold = assert_proto3_pair_and_quad_0ulp_detailed(
+                "fb_cosserat_cold_retry",
+                [&g_chain, &g_chain, &g_chain, &g_chain],
+                ms_cold,
+                [&env_w, &env_w, &env_w, &env_w],
+                cpgs,
+                scales,
+                turns,
+                3,
+                false,
+            );
+            assert!(
+                s_cold.p_hits >= 4,
+                "cold retry must still hit SSE2 on subsequent warm ticks"
+            );
+            assert!(s_cold.qs[0].cosserat.is_none(), "planar zero-g chain must stay non-Cosserat");
+            #[cfg(target_arch = "x86_64")]
+            if crate::simd4::avx2_available() {
+                assert_eq!(s_cold.q_general_fb, 1, "cold !yaw_valid cosserat batch must bail cleanly on tick 0");
+                assert_eq!(s_cold.q_hits, 2, "warmed cosserat batch must hit AVX2 on ticks 1..2");
+            }
+
+            // 3b. Warm (yaw_valid == true) off-plane perturbation across lanes.
+            let ms_mix = std::array::from_fn(|l| {
+                let mut m = make_m3c2b_body(&g_chain, 4, [0.0, 0.0, -2.5], 0.25 * l as f64);
+                let _ = m.step_3d_driven_cpg_bounds(&g_chain, &cpgs[l], scales[l], turns[l], &env_w);
+                assert!(m.cache.as_deref().unwrap().yaw_valid);
+                assert!(m.cosserat.is_none());
+                if l == 2 {
+                    m.pos[2][2] += 0.002;
+                }
+                m
+            });
+            let (qh_m, qfb_m, _, qs_m) = assert_proto3_pair_and_quad_0ulp(
+                "fb_mixed_in_plane",
+                [&g_chain, &g_chain, &g_chain, &g_chain],
+                ms_mix,
+                [&env_w, &env_w, &env_w, &env_w],
+                cpgs,
+                scales,
+                turns,
+                2,
+            );
+            #[cfg(target_arch = "x86_64")]
+            if crate::simd4::avx2_available() {
+                assert!(qfb_m > 0, "warm mixed in_plane/coss must trigger quad fallback");
+            }
+            assert!(qs_m[2].cosserat.is_some(), "off-plane lane must promote Cosserat with bit-exact state");
+            let _ = (qh_m, qfb_m);
+
+            // 3c. Cosserat grounded promotion on planar muscle chain falling onto floor (cold -> promoted).
+            let mut env_air = fluid_env(1025.0, 1.0e-3, [0.0; 3]);
+            env_air.air = MediumProps::air(1.225);
+            env_air.sea_level_m = -2.0;
+            env_air.ground_z_m = 0.0;
+            env_air.ground_mu = 0.5;
+            env_air.gravity_ms2 = 9.81;
+            let ms_coss = std::array::from_fn(|l| {
+                let mut m = make_m3c2b_body(&g_chain, 4, [0.05 * l as f64, 0.0, 0.005 + 1e-7], 0.1 * l as f64);
+                m.set_velocity_all([0.05, 0.0, -0.2]);
+                m
+            });
+            let s_coss = assert_proto3_pair_and_quad_0ulp_detailed(
+                "fb_cosserat_promote",
+                [&g_chain, &g_chain, &g_chain, &g_chain],
+                ms_coss,
+                [&env_air, &env_air, &env_air, &env_air],
+                cpgs,
+                scales,
+                turns,
+                2,
+                false,
+            );
+            #[cfg(target_arch = "x86_64")]
+            if crate::simd4::avx2_available() {
+                assert!(s_coss.q_general_fb > 0, "cosserat grounded promotion must trigger quad fallback");
+            }
+            assert!(s_coss.qs[0].cosserat.is_some(), "expected Cosserat runtime promotion on grounded planar body");
+        }
+
+        // 4. H-D BlendedSingle, AntipodeChord, and guarded Zero fallbacks (0-ULP retry parity).
+        {
+            let mut env = fluid_env(1025.0, 1.0e-3, [0.0; 3]);
+            env.sea_level_m = 0.0;
+            env.ground_z_m = -8.0;
+            env.gravity_ms2 = 9.81;
+
+            let g_hd = make_m3c2b_hd_branch_graph(
+                [0.040, 0.003, 0.002],
+                [0.0, 0.018, 0.016],
+                [0.060, 0.005, 0.001],
+            );
+
+            // 4a. BlendedSingle (`d1 - d2` collinear with `e1`, bent hinge).
+            let mut setup_blended = false;
+            let ms_hd = std::array::from_fn(|l| {
+                let mut m = make_m3c2b_body(&g_hd, 5, [0.05 * l as f64, 0.0, -2.5], 0.0);
+                m.ensure_cache(&g_hd, 5);
+                if l == 0 {
+                    let cache = m.cache.as_deref().unwrap();
+                    let hfs = cache.hd_frames_slice();
+                    let hhs = cache.hot_hinges_slice();
+                    for idx in 0..hhs.len() {
+                        if !hhs[idx].unsigned_3d && hfs[idx].well_supported() {
+                            let (a, b, c) = (usize::from(hhs[idx].a), usize::from(hhs[idx].b), usize::from(hhs[idx].c));
+                            let (d1, d2) = (usize::from(hfs[idx].d1), usize::from(hfs[idx].d2));
+                            let (mv, anchor) = if d1 != a && d1 != b && d1 != c {
+                                (d1, d2)
+                            } else if d2 != a && d2 != b && d2 != c {
+                                (d2, d1)
+                            } else {
+                                continue;
+                            };
+                            m.pos[c][2] += 0.005;
+                            let u = sub3(m.pos[a], m.pos[b]);
+                            let inv_u = 1.0 / libm::sqrt(dot3(u, u));
+                            let e1 = [-u[0] * inv_u, -u[1] * inv_u, -u[2] * inv_u];
+                            m.pos[mv] = [
+                                m.pos[anchor][0] + 0.020 * e1[0] + 1e-7,
+                                m.pos[anchor][1] + 0.020 * e1[1] + 1e-7,
+                                m.pos[anchor][2] + 0.020 * e1[2],
+                            ];
+                            setup_blended = true;
+                            break;
+                        }
+                    }
+                }
+                m
+            });
+            assert!(setup_blended, "must find independent d1/d2 to trigger BlendedSingle");
+            let (qh_b, qfb_b, _, qs_b) = assert_proto3_pair_and_quad_0ulp(
+                "fb_hd_blended_single",
+                [&g_hd, &g_hd, &g_hd, &g_hd],
+                ms_hd,
+                [&env, &env, &env, &env],
+                cpgs,
+                scales,
+                turns,
+                2,
+            );
+            #[cfg(target_arch = "x86_64")]
+            if crate::simd4::avx2_available() {
+                assert!(qfb_b > 0, "BlendedSingle must trigger quad fallback");
+            }
+            let _ = (qh_b, qfb_b);
+            assert!(qs_b[0].hd_runtime_fallbacks > 0, "expected hd_runtime_fallbacks > 0 for BlendedSingle");
+
+            // 4b. AntipodeChord (`vh == -dstar`, well-supported orthogonal reference `p`).
+            let mut setup_anti = false;
+            let ms_anti = std::array::from_fn(|l| {
+                let mut m = make_m3c2b_body(&g_hd, 5, [0.05 * l as f64, 0.0, -2.5], 0.0);
+                m.ensure_cache(&g_hd, 5);
+                if l == 0 {
+                    let cache = m.cache.as_deref().unwrap();
+                    let hfs = cache.hd_frames_slice();
+                    let hhs = cache.hot_hinges_slice();
+                    for idx in 0..hhs.len() {
+                        if !hhs[idx].unsigned_3d && hfs[idx].well_supported() {
+                            let (a, b, c) = (usize::from(hhs[idx].a), usize::from(hhs[idx].b), usize::from(hhs[idx].c));
+                            let (d1, d2) = (usize::from(hfs[idx].d1), usize::from(hfs[idx].d2));
+                            let u = sub3(m.pos[a], m.pos[b]);
+                            let inv_u = 1.0 / libm::sqrt(dot3(u, u));
+                            let e1 = [-u[0] * inv_u, -u[1] * inv_u, -u[2] * inv_u];
+                            let p = sub3(m.pos[d1], m.pos[d2]);
+                            let e1xp = cross3(e1, p);
+                            let inv_p2 = 1.0 / libm::sqrt(dot3(e1xp, e1xp));
+                            let e3 = [e1xp[0] * inv_p2, e1xp[1] * inv_p2, e1xp[2] * inv_p2];
+                            let e2 = cross3(e3, e1);
+                            let basis = compute_hd_target_basis(&hfs[idx], hhs[idx].target);
+                            let dstar = [
+                                basis.dstar_loc[0] * e1[0] + basis.dstar_loc[1] * e2[0] + basis.dstar_loc[2] * e3[0],
+                                basis.dstar_loc[0] * e1[1] + basis.dstar_loc[1] * e2[1] + basis.dstar_loc[2] * e3[1],
+                                basis.dstar_loc[0] * e1[2] + basis.dstar_loc[1] * e2[2] + basis.dstar_loc[2] * e3[2],
+                            ];
+                            let lv = libm::sqrt(dot3(sub3(m.pos[c], m.pos[b]), sub3(m.pos[c], m.pos[b])));
+                            let old_c = m.pos[c];
+                            let new_c = sub3(m.pos[b], scale3(dstar, lv));
+                            m.pos[c] = new_c;
+                            if c + 2 < m.pos.len() {
+                                let d4 = sub3(m.pos[4], old_c);
+                                let l24 = libm::sqrt(dot3(d4, d4));
+                                m.pos[4] = sub3(new_c, scale3(dstar, l24));
+                            }
+                            assert!(
+                                matches!(
+                                    eval_hd_hinge_op(&m.pos, a, b, c, &hfs[idx], &basis),
+                                    HdHingeEval::AntipodeChord { .. }
+                                ),
+                                "constructed pose must classify directly as HdHingeEval::AntipodeChord"
+                            );
+                            setup_anti = true;
+                            break;
+                        }
+                    }
+                }
+                m
+            });
+            assert!(setup_anti, "must set up AntipodeChord geometry");
+            let (qh_ap, qfb_ap, _, qs_ap) = assert_proto3_pair_and_quad_0ulp(
+                "fb_hd_antipode_chord",
+                [&g_hd, &g_hd, &g_hd, &g_hd],
+                ms_anti,
+                [&env, &env, &env, &env],
+                [[0.0; 8]; 4],
+                [0.0; 4],
+                [0.0; 4],
+                2,
+            );
+            #[cfg(target_arch = "x86_64")]
+            if crate::simd4::avx2_available() {
+                assert!(qfb_ap > 0, "AntipodeChord must trigger quad fallback");
+            }
+            let _ = (qh_ap, qfb_ap);
+            assert!(qs_ap[0].hd_runtime_fallbacks > 0, "expected hd_runtime_fallbacks > 0 for AntipodeChord");
+
+            // 4c. Guarded Zero (`d1 - d2` collinear with `e1` AND straight hinge `vh == e1 == dstar` -> `v_tot == 0`).
+            let g_hd_zero = make_m3c2b_hd_branch_graph(
+                [0.040, 0.0, 0.0],
+                [0.0, 0.018, 0.016],
+                [0.060, 0.0, 0.0],
+            );
+            let mut setup_zero = false;
+            let ms_zero = std::array::from_fn(|l| {
+                let mut m = make_m3c2b_body(&g_hd_zero, 5, [0.05 * l as f64, 0.0, -2.5], 0.0);
+                m.ensure_cache(&g_hd_zero, 5);
+                if l == 0 {
+                    let cache = m.cache.as_deref().unwrap();
+                    let hfs = cache.hd_frames_slice();
+                    let hhs = cache.hot_hinges_slice();
+                    for idx in 0..hhs.len() {
+                        if !hhs[idx].unsigned_3d && hfs[idx].well_supported() {
+                            let (a, b, c) = (usize::from(hhs[idx].a), usize::from(hhs[idx].b), usize::from(hhs[idx].c));
+                            let (d1, d2) = (usize::from(hfs[idx].d1), usize::from(hfs[idx].d2));
+                            let (mv, anchor) = if d1 != a && d1 != b && d1 != c {
+                                (d1, d2)
+                            } else if d2 != a && d2 != b && d2 != c {
+                                (d2, d1)
+                            } else {
+                                continue;
+                            };
+                            let u = sub3(m.pos[a], m.pos[b]);
+                            let inv_u = 1.0 / libm::sqrt(dot3(u, u));
+                            let e1 = [-u[0] * inv_u, -u[1] * inv_u, -u[2] * inv_u];
+                            m.pos[mv] = [
+                                m.pos[anchor][0] + 0.020 * e1[0],
+                                m.pos[anchor][1] + 0.020 * e1[1],
+                                m.pos[anchor][2] + 0.020 * e1[2],
+                            ];
+                            let basis = compute_hd_target_basis(&hfs[idx], hhs[idx].target);
+                            assert!(
+                                matches!(
+                                    eval_hd_hinge_op(&m.pos, a, b, c, &hfs[idx], &basis),
+                                    HdHingeEval::Zero { guarded: true }
+                                ),
+                                "constructed pose must classify directly as HdHingeEval::Zero {{ guarded: true }}"
+                            );
+                            setup_zero = true;
+                            break;
+                        }
+                    }
+                }
+                m
+            });
+            assert!(setup_zero, "must set up guarded Zero geometry");
+            let (qh_z, qfb_z, _, qs_z) = assert_proto3_pair_and_quad_0ulp(
+                "fb_hd_zero_guarded",
+                [&g_hd_zero, &g_hd_zero, &g_hd_zero, &g_hd_zero],
+                ms_zero,
+                [&env, &env, &env, &env],
+                [[0.0; 8]; 4],
+                [0.0; 4],
+                [0.0; 4],
+                2,
+            );
+            #[cfg(target_arch = "x86_64")]
+            if crate::simd4::avx2_available() {
+                assert!(qfb_z > 0, "guarded Zero H-D must trigger quad fallback");
+            }
+            let _ = (qh_z, qfb_z);
+            assert!(qs_z[0].hd_runtime_fallbacks > 0, "expected hd_runtime_fallbacks > 0 for guarded Zero");
+        }
+    }
+
+    #[test]
+    fn proto3_simd_zero_gravity_signed_zero_0ulp() {
+        let mut tis = [0.0; TISSUE_COUNT];
+        tis[tissue::STRUCTURE] = 0.5;
+        tis[tissue::MUSCLE] = 0.5;
+        let nodes = vec![
+            Node {
+                rest: [0.0, 0.0, 0.0],
+                axis: [1.0, 0.0, 0.0],
+                parent: None,
+                radius_m: 0.005,
+                level: 0,
+                voltage: -0.7,
+                morphogen: [0.0; 4],
+                tf: [0.0; K_TF],
+                tissue: tis,
+                mineral: 0.0,
+                invagination: 0.0,
+                light_bar: 0.0,
+                stress_bar: 0.0,
+                module_id: 0,
+                severed_stump: false,
+                expected_children: 0,
+            },
+            Node {
+                rest: [0.018, 0.0, 0.0],
+                axis: [1.0, 0.0, 0.0],
+                parent: Some(0),
+                radius_m: 0.005,
+                level: 1,
+                voltage: -0.7,
+                morphogen: [0.0; 4],
+                tf: [0.0; K_TF],
+                tissue: tis,
+                mineral: 0.0,
+                invagination: 0.0,
+                light_bar: 0.0,
+                stress_bar: 0.0,
+                module_id: 0,
+                severed_stump: false,
+                expected_children: 0,
+            },
+        ];
+        let g = Graph { nodes, edges: vec![[0, 1]], webs: Vec::new(), revision: 0 };
+
+        let mut env = fluid_env(1025.0, 10.0, [0.0, -f64::from_bits(1), 0.0]);
+        env.sea_level_m = 10.0;
+        env.ground_z_m = 0.0;
+        env.ground_mu = 0.0;
+        env.gravity_ms2 = 0.0;
+
+        let make_m = || -> Mechanics {
+            let mut m = make_m3c2b_body(&g, 2, [0.0, 0.0, 0.005], 0.0);
+            m.pos[0] = [0.0, -0.0_f64, 0.005];
+            m.pos[1] = [0.0, -0.0_f64, 0.005];
+            m.set_velocity_all([0.0; 3]);
+            assert_eq!(m.pos[0][1].to_bits(), (-0.0f64).to_bits());
+            assert_eq!(m.pos[1][1].to_bits(), (-0.0f64).to_bits());
+            m.ensure_cache(&g, 2);
+            m
+        };
+
+        let cpg = [0.0; 8];
+        let mut ss = [make_m(), make_m(), make_m(), make_m()];
+        let mut ps = [make_m(), make_m()];
+        let mut qs = [make_m(), make_m(), make_m(), make_m()];
+
+        let rs = [
+            ss[0].step_3d_driven_cpg_bounds(&g, &cpg, 0.0, 0.0, &env),
+            ss[1].step_3d_driven_cpg_bounds(&g, &cpg, 0.0, 0.0, &env),
+            ss[2].step_3d_driven_cpg_bounds(&g, &cpg, 0.0, 0.0, &env),
+            ss[3].step_3d_driven_cpg_bounds(&g, &cpg, 0.0, 0.0, &env),
+        ];
+        assert_eq!(ss[0].pos[0][1].to_bits(), 0u64, "scalar y[0] must be +0.0");
+        assert_eq!(ss[0].pos[1][1].to_bits(), 0u64, "scalar y[1] must be +0.0");
+
+        let [p0, p1] = &mut ps;
+        let rp = super::proto3_simd::try_step_pelagic_proto3_pair_sse2(
+            p0, p1, &g, &g, &cpg, 0.0, 0.0, &env, &cpg, 0.0, 0.0, &env,
+        )
+        .expect("zero-gravity signed-zero fixture must hit SSE2 pair directly");
+        for l in 0..2 {
+            let rp_l = if l == 0 { rp.0 } else { rp.1 };
+            assert_eq!(ps[l].pos[0][1].to_bits(), 0u64, "SSE2 l{l} pos[0].y must be +0.0");
+            assert_eq!(ps[l].pos[1][1].to_bits(), 0u64, "SSE2 l{l} pos[1].y must be +0.0");
+            for d in 0..3 {
+                assert_eq!(rp_l.0[d].to_bits(), rs[l].0[d].to_bits(), "SSE2 l{l} delta[{d}]");
+            }
+            for k in 0..2 {
+                for d in 0..3 {
+                    assert_eq!(ps[l].pos[k][d].to_bits(), ss[l].pos[k][d].to_bits(), "SSE2 l{l} pos[{k}][{d}]");
+                    assert_eq!(ps[l].velocity[k][d].to_bits(), ss[l].velocity[k][d].to_bits(), "SSE2 l{l} vel[{k}][{d}]");
+                }
+            }
+        }
+
+        let mut scratch = QuadAvx2Scratch::new_boxed();
+        let [q0, q1, q2, q3] = &mut qs;
+        let rq = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated_with_scratch_mode(
+            q0, q1, q2, q3, &g, &g, &g, &g,
+            &cpg, 0.0, 0.0, &env,
+            &cpg, 0.0, 0.0, &env,
+            &cpg, 0.0, 0.0, &env,
+            &cpg, 0.0, 0.0, &env,
+            &mut scratch, true,
+        );
+        #[cfg(target_arch = "x86_64")]
+        if crate::simd4::avx2_available() {
+            assert_eq!(scratch.proto3_quad_hits, 1, "zero-gravity signed-zero fixture must hit AVX2 quad");
+            assert_eq!(scratch.proto3_quad_fallbacks, 0);
+        }
+        for l in 0..4 {
+            assert_eq!(qs[l].pos[0][1].to_bits(), 0u64, "AVX2 l{l} pos[0].y must be +0.0");
+            assert_eq!(qs[l].pos[1][1].to_bits(), 0u64, "AVX2 l{l} pos[1].y must be +0.0");
+            for d in 0..3 {
+                assert_eq!(rq[l].0[d].to_bits(), rs[l].0[d].to_bits(), "AVX2 l{l} delta[{d}]");
+            }
+            for k in 0..2 {
+                for d in 0..3 {
+                    assert_eq!(qs[l].pos[k][d].to_bits(), ss[l].pos[k][d].to_bits(), "AVX2 l{l} pos[{k}][{d}]");
+                    assert_eq!(qs[l].velocity[k][d].to_bits(), ss[l].velocity[k][d].to_bits(), "AVX2 l{l} vel[{k}][{d}]");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn proto3_simd_distinct_graph_cross_organism_0ulp() {
+        let make_cpg = |s: f64| -> [f64; 8] {
+            std::array::from_fn(|k| libm::sin(s + 0.59 * k as f64))
+        };
+        let cpgs = [make_cpg(0.3), make_cpg(1.0), make_cpg(1.7), make_cpg(2.4)];
+        let scales = [0.85, 0.92, 0.78, 0.95];
+        let turns = [0.22, -0.18, 0.14, -0.25];
+        let envs: [StepEnv; 4] = std::array::from_fn(|l| {
+            let mut env = fluid_env(
+                1025.0,
+                9.0e-4 + 1.1e-4 * l as f64,
+                [0.06 - 0.02 * l as f64, -0.04 + 0.03 * l as f64, 0.01],
+            );
+            env.sea_level_m = 0.0;
+            env.ground_z_m = -8.0;
+            env.gravity_ms2 = 9.81;
+            env
+        });
+        let env_refs = [&envs[0], &envs[1], &envs[2], &envs[3]];
+
+        let build_variant_graph = |l: usize, webbed: bool| -> Graph {
+            let s = l as f64;
+            let l_seg = 0.018 + 0.0018 * s;
+            let rests = [
+                [0.0, 0.0, 0.0],
+                [l_seg, 0.0, 0.0],
+                [l_seg * 2.0, 0.0020 + 0.0007 * s, 0.0015 + 0.0005 * s],
+                [0.0, 0.019 + 0.002 * s, 0.017 + 0.0015 * s],
+                [l_seg * 3.0 + 0.001 * s, 0.0032 + 0.0009 * s, 0.0022 + 0.0004 * s],
+            ];
+            let parents = [None, Some(0u8), Some(1u8), Some(0u8), Some(2u8)];
+            // Include non-parent sibling strut `[1, 3]` coupled to root-hub hinge `(1, 0, 3)`.
+            let edges = vec![[0, 1], [1, 2], [0, 3], [2, 4], [1, 3]];
+            let mut tis_base = [0.0; TISSUE_COUNT];
+            tis_base[tissue::STRUCTURE] = 0.42 + 0.04 * s;
+            tis_base[tissue::MUSCLE] = 0.58 - 0.04 * s;
+            let mut tis_hydro = [0.0; TISSUE_COUNT];
+            tis_hydro[tissue::STRUCTURE] = 0.30;
+            tis_hydro[tissue::MUSCLE] = 0.32 - 0.02 * s;
+            tis_hydro[tissue::HYDRO] = 0.38 + 0.02 * s;
+            let nodes: Vec<Node> = (0..5)
+                .map(|i| {
+                    let axis = if let Some(p) = parents[i] {
+                        let d = sub3(rests[i], rests[usize::from(p)]);
+                        let inv = 1.0 / libm::sqrt(dot3(d, d));
+                        [d[0] * inv, d[1] * inv, d[2] * inv]
+                    } else {
+                        [1.0, 0.0, 0.0]
+                    };
+                    Node {
+                        rest: rests[i],
+                        axis,
+                        parent: parents[i],
+                        radius_m: 0.0046 + 0.0004 * s + 0.0002 * i as f64,
+                        level: (i + l) as u8,
+                        voltage: -0.7,
+                        morphogen: [0.0; 4],
+                        tf: [0.0; K_TF],
+                        tissue: if i == 1 { tis_hydro } else { tis_base },
+                        mineral: 0.0,
+                        invagination: 0.0,
+                        light_bar: 0.0,
+                        stress_bar: 0.0,
+                        module_id: 0,
+                        severed_stump: false,
+                        expected_children: 0,
+                    }
+                })
+                .collect();
+            let webs = if webbed { vec![[0, 1, 3]] } else { Vec::new() };
+            Graph { nodes, edges, webs, revision: l as u32 }
+        };
+
+        for webbed in [false, true] {
+            let gs: [Graph; 4] = std::array::from_fn(|l| build_variant_graph(l, webbed));
+            let mut ms: [Mechanics; 4] = std::array::from_fn(|l| {
+                let mut m = make_m3c2b_body(&gs[l], 5, [0.09 * l as f64, -0.06 * l as f64, -2.6 - 0.15 * l as f64], 0.35 * l as f64);
+                m.radii[1] = 0.0052 + 0.0007 * l as f64;
+                m.ensure_cache(&gs[l], 5);
+                m
+            });
+            let c0_geom = std::sync::Arc::clone(&ms[0].cache.as_deref().unwrap().geom);
+            for (l, m) in ms.iter().enumerate().skip(1) {
+                let cl_geom = &m.cache.as_deref().unwrap().geom;
+                assert!(
+                    !std::sync::Arc::ptr_eq(&c0_geom, cl_geom),
+                    "distinct-graph test requires !Arc::ptr_eq for lane {l}"
+                );
+            }
+            let tag = if webbed { "distinct_webbed" } else { "distinct_nonwebbed" };
+            let _ = &mut ms;
+            let (qh, qfb, ph, _) = assert_proto3_pair_and_quad_0ulp(
+                tag,
+                [&gs[0], &gs[1], &gs[2], &gs[3]],
+                ms,
+                env_refs,
+                cpgs,
+                scales,
+                turns,
+                4,
+            );
+            assert!(ph > 0, "{tag}: SSE2 pair must hit across distinct graphs");
+            assert_eq!(qfb, 0, "{tag}: unexpected quad fallback across distinct graphs");
+            #[cfg(target_arch = "x86_64")]
+            if crate::simd4::avx2_available() {
+                assert!(qh > 0, "{tag}: AVX2 quad must hit across distinct graphs");
+            }
+            let _ = qh;
+        }
+
+        // Negative guard: same topology & topo_sig_128, mismatched `hd_frames[idx].well_supported()` across lanes.
+        {
+            let make_planar_hd = |y3: f64, rev: u32| -> Graph {
+                let mut tis = [0.0; TISSUE_COUNT];
+                tis[tissue::STRUCTURE] = 0.5;
+                tis[tissue::MUSCLE] = 0.5;
+                let rests = [
+                    [0.0, 0.0, 0.0],
+                    [0.020, 0.0, 0.0],
+                    [0.040, 0.002, 0.0],
+                    [0.0, y3, 0.0],
+                    [0.060, 0.003, 0.0],
+                ];
+                let parents = [None, Some(0u8), Some(1u8), Some(0u8), Some(2u8)];
+                let edges = vec![[0, 1], [1, 2], [0, 3], [2, 4]];
+                let nodes: Vec<Node> = (0..5)
+                    .map(|i| {
+                        let axis = if let Some(p) = parents[i] {
+                            let d = sub3(rests[i], rests[usize::from(p)]);
+                            let inv = 1.0 / libm::sqrt(dot3(d, d));
+                            [d[0] * inv, d[1] * inv, d[2] * inv]
+                        } else {
+                            [1.0, 0.0, 0.0]
+                        };
+                        Node {
+                            rest: rests[i],
+                            axis,
+                            parent: parents[i],
+                            radius_m: 0.005,
+                            level: i as u8,
+                            voltage: -0.7,
+                            morphogen: [0.0; 4],
+                            tf: [0.0; K_TF],
+                            tissue: tis,
+                            mineral: 0.0,
+                            invagination: 0.0,
+                            light_bar: 0.0,
+                            stress_bar: 0.0,
+                            module_id: 0,
+                            severed_stump: false,
+                            expected_children: 0,
+                        }
+                    })
+                    .collect();
+                Graph { nodes, edges, webs: Vec::new(), revision: rev }
+            };
+            let g_sup = make_planar_hd(0.018, 0);
+            let g_unsup = make_planar_hd(0.004, 1);
+            let ms_rej: [Mechanics; 4] = std::array::from_fn(|l| {
+                let g = if l == 3 { &g_unsup } else { &g_sup };
+                let mut m = make_m3c2b_body(g, 5, [0.05 * l as f64, 0.0, -2.5], 0.0);
+                let _ = m.step_3d_driven_cpg_bounds(g, &cpgs[l], scales[l], turns[l], &envs[l]);
+                assert!(m.cache.as_deref().unwrap().yaw_valid);
+                m
+            });
+            let c0 = ms_rej[0].cache.as_deref().unwrap();
+            let c3 = ms_rej[3].cache.as_deref().unwrap();
+            assert_eq!(c0.geom.topo_sig_128, c3.geom.topo_sig_128, "expected matching topo_sig_128");
+            assert!(c0.hd_frames_slice()[1].well_supported());
+            assert!(c3.hd_frames_slice()[1].valid && !c3.hd_frames_slice()[1].well_supported());
+            let mut m_pair0 = ms_rej[2].clone();
+            let mut m_pair3 = ms_rej[3].clone();
+            assert!(
+                super::proto3_simd::try_step_pelagic_proto3_pair_sse2(
+                    &mut m_pair0, &mut m_pair3, &g_sup, &g_unsup,
+                    &cpgs[2], scales[2], turns[2], &envs[2],
+                    &cpgs[3], scales[3], turns[3], &envs[3],
+                ).is_none(),
+                "mismatched hd_frames well_supported() must reject SSE2 pair"
+            );
+            let (qh_r, qfb_r, _, _) = assert_proto3_pair_and_quad_0ulp(
+                "distinct_well_sup_mismatch",
+                [&g_sup, &g_sup, &g_sup, &g_unsup],
+                ms_rej,
+                env_refs,
+                cpgs,
+                scales,
+                turns,
+                2,
+            );
+            assert_eq!(qh_r, 0, "mismatched well_supported() must reject AVX2 quad");
+            #[cfg(target_arch = "x86_64")]
+            if crate::simd4::avx2_available() {
+                assert!(qfb_r > 0);
+            }
+            let _ = qfb_r;
+        }
     }
 }

@@ -13,6 +13,13 @@ pub(crate) struct F64x2(
     #[cfg(not(target_arch = "x86_64"))] pub(crate) [f64; 2],
 );
 
+impl Default for F64x2 {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::splat(0.0)
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 impl F64x2 {
@@ -143,13 +150,28 @@ impl F64x2 {
     }
 
     #[inline(always)]
+    pub(crate) fn vne(self, b: Self) -> Self {
+        unsafe { Self(_mm_cmpneq_pd(self.0, b.0)) }
+    }
+
+    #[inline(always)]
     pub(crate) fn vand(self, b: Self) -> Self {
         unsafe { Self(_mm_and_pd(self.0, b.0)) }
     }
 
     #[inline(always)]
+    pub(crate) fn vandnot(self, b: Self) -> Self {
+        unsafe { Self(_mm_andnot_pd(self.0, b.0)) }
+    }
+
+    #[inline(always)]
     pub(crate) fn vor(self, b: Self) -> Self {
         unsafe { Self(_mm_or_pd(self.0, b.0)) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn vxor(self, b: Self) -> Self {
+        unsafe { Self(_mm_xor_pd(self.0, b.0)) }
     }
 
     #[inline(always)]
@@ -311,6 +333,11 @@ impl F64x2 {
     }
 
     #[inline(always)]
+    pub(crate) fn vne(self, b: Self) -> Self {
+        Self::mask_pair(self.0[0] != b.0[0], self.0[1] != b.0[1])
+    }
+
+    #[inline(always)]
     pub(crate) fn vand(self, b: Self) -> Self {
         Self([
             f64::from_bits(self.0[0].to_bits() & b.0[0].to_bits()),
@@ -319,10 +346,26 @@ impl F64x2 {
     }
 
     #[inline(always)]
+    pub(crate) fn vandnot(self, b: Self) -> Self {
+        Self([
+            f64::from_bits((!self.0[0].to_bits()) & b.0[0].to_bits()),
+            f64::from_bits((!self.0[1].to_bits()) & b.0[1].to_bits()),
+        ])
+    }
+
+    #[inline(always)]
     pub(crate) fn vor(self, b: Self) -> Self {
         Self([
             f64::from_bits(self.0[0].to_bits() | b.0[0].to_bits()),
             f64::from_bits(self.0[1].to_bits() | b.0[1].to_bits()),
+        ])
+    }
+
+    #[inline(always)]
+    pub(crate) fn vxor(self, b: Self) -> Self {
+        Self([
+            f64::from_bits(self.0[0].to_bits() ^ b.0[0].to_bits()),
+            f64::from_bits(self.0[1].to_bits() ^ b.0[1].to_bits()),
         ])
     }
 
