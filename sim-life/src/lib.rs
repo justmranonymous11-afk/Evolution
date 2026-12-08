@@ -1239,6 +1239,36 @@ pub fn local_water_current_3d(env: &EnvCell, z_m: f64) -> [f64; 3] {
     [env.current_uv[0] * f, env.current_uv[1] * f, 0.0]
 }
 
+#[inline]
+fn aquatic_sh_transport(
+    base_shading: f64,
+    rooted: bool,
+    current_uv: [f64; 2],
+    fluid_slip_ms: f64,
+    canopy_h: f64,
+    z_above_bed_m: f64,
+    nodes: usize,
+) -> f64 {
+    let bl_escape = if nodes <= 1 {
+        0.0
+    } else {
+        let z_top = if rooted {
+            canopy_h
+        } else {
+            z_above_bed_m.max(0.0) + canopy_h
+        };
+        ((z_top - 0.008) / 0.072).clamp(0.0, 1.0)
+    };
+    let slip = if rooted {
+        sqrt_nonneg_exact(current_uv[0] * current_uv[0] + current_uv[1] * current_uv[1])
+    } else if fluid_slip_ms.is_finite() {
+        fluid_slip_ms.max(0.0)
+    } else {
+        0.0
+    };
+    (0.65 + 0.35 * base_shading + 3.0 * slip.min(0.04) * bl_escape).clamp(0.55, 2.5)
+}
+
 #[inline(always)]
 fn two_sum_ef(a: f64, b: f64) -> (f64, f64) {
     let s = a + b;
@@ -4566,8 +4596,10 @@ pub struct Organism {
     pub mechanics: Mechanics,
     pub graph: Graph,
     pub active_speed_ms: f64,
+    pub fluid_slip_ms: f64,
     pub drift_speed_ms: f64,
     pub last_vz_ms: f64,
+    pub step_vel_ms: [f64; 3],
     pub(crate) step_old_cell: usize,
     pub(crate) step_p0: [f64; 3],
     pub(crate) step_solve_z0: f64,
@@ -4620,6 +4652,16 @@ pub struct Organism {
 }
 
 impl Organism {
+    #[inline]
+    pub fn force(&self) -> f64 {
+        self.force
+    }
+
+    #[inline]
+    pub fn fix_residue0(&self) -> f64 {
+        self.fix_residue[0]
+    }
+
     fn born(
         id: u64,
         parent: u64,
@@ -4691,6 +4733,7 @@ impl Organism {
             position,
             heading_rad: heading,
             active_speed_ms: 0.0,
+            fluid_slip_ms: 0.0,
             drift_speed_ms: 0.0,
             cell: cell % CELLS,
             land: None,
@@ -4727,6 +4770,7 @@ impl Organism {
             bed_disp_acc: 0.0,
             bed_patch_mask: 0,
             last_vz_ms: 0.0,
+            step_vel_ms: [0.0; 3],
             step_old_cell: cell % CELLS,
             step_p0: position,
             step_solve_z0: position[2],
@@ -6234,6 +6278,8 @@ pub mod legacy_v3 {
                 has_land_hint: None,
                 land_colonization_events: self.land_colonization_events,
                 land_births: self.land_births,
+                #[cfg(test)]
+                force_serial_p6_fallback: false,
             };
             (life, notes)
         }
@@ -6590,6 +6636,9 @@ pub struct Life {
     pub land_colonization_events: u64,
     #[serde(default)]
     pub land_births: u64,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) force_serial_p6_fallback: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -7335,6 +7384,18 @@ struct EmitterSnap {
 }
 
 impl Life {
+    #[inline]
+    fn allow_p6_prep_reuse(&self) -> bool {
+        #[cfg(test)]
+        {
+            !self.force_serial_p6_fallback
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
+    }
+
     /// Seed pure Epoch-0 minimal 1-node basal autotrophs (on sunlit shelves) and
     /// 1-node basal chemotrophs (on deep hydrothermal vent cells), strictly funded by `Ledger`.
     pub fn new(seed: u64, ledger: &mut Ledger) -> Self {
@@ -7515,6 +7576,8 @@ impl Life {
             has_land_hint: None,
             land_colonization_events: 0,
             land_births: 0,
+            #[cfg(test)]
+            force_serial_p6_fallback: false,
         };
 
         let sg = geo_sphere();
@@ -7831,9 +7894,11 @@ impl Life {
                 let pc = PATCH_COUNT as i64;
                 let base = eff / pc;
                 let extra = (eff % pc) as usize;
-                // `tot` (cell_detritus[c]) advances by `mass` on every deposit, so `(c + tot) % 16`
-                // rotates deterministically across all 16 patches on repeated 1-unit deposits.
-                let rot = c.wrapping_add(tot as usize) % PATCH_COUNT;
+                // `tot` (cell_detritus[c]) already includes `mass` on entry, so rotating by
+                // pre-credit `(c + pre_tot) % 16` tiles `[c + pre_tot, c + pre_tot + eff) mod 16`
+                // without mixed-packet parity bias.
+                let pre_tot = tot.saturating_sub(mass).max(0);
+                let rot = c.wrapping_add(pre_tot as usize) % PATCH_COUNT;
                 for k in 0..PATCH_COUNT {
                     let p = (rot + k) % PATCH_COUNT;
                     let share = base + i64::from(k < extra);
@@ -12394,6 +12459,22 @@ impl Life {
                                 o.position[2] = z_raw.max(env.elevation_m + r_bound);
                             }
                         }
+                        let vx_step = if delta[0].is_finite() { delta[0] / DT } else { 0.0 };
+                        let vy_step = if delta[1].is_finite() { delta[1] / DT } else { 0.0 };
+                        let vz_step = if o.position[2].is_finite() && o.step_p0[2].is_finite() {
+                            (o.position[2] - o.step_p0[2]) / DT
+                        } else {
+                            0.0
+                        };
+                        o.step_vel_ms = [vx_step, vy_step, vz_step];
+                        let slip_x = vx_step - amb_flow[0];
+                        let slip_y = vy_step - amb_flow[1];
+                        let slip_z = vz_step - amb_flow[2];
+                        o.fluid_slip_ms = if submerged_cell {
+                            sqrt_nonneg_exact(slip_x * slip_x + slip_y * slip_y + slip_z * slip_z)
+                        } else {
+                            0.0
+                        };
                         let (active_speed, v_act_opt) = if o.force > 1e-6 {
                             let v_act = [
                                 delta[0] / DT - amb_flow[0],
@@ -12433,6 +12514,7 @@ impl Life {
                             );
                         }
                         o.last_vz_ms = (o.position[2] - o.step_p0[2]) / DT;
+                        o.step_vel_ms[2] = o.last_vz_ms;
                         dg[0] += o.mechanics.substep_guard_entries.saturating_sub(ge0);
                         dg[1] += o.mechanics.substep_clamp_count.saturating_sub(sc0);
                         dg[2] += o.mechanics.substep_nonfinite_recoveries.saturating_sub(nf0);
@@ -12520,6 +12602,7 @@ impl Life {
                                                 o.mechanics.translate([0.0, 0.0, dz_bed]);
                                             }
                                             o.last_vz_ms = (o.position[2] - o.step_p0[2]) / DT;
+                                            o.step_vel_ms[2] = o.last_vz_ms;
                                         }
                                         o.contact_force =
                                             destination_bed_contact_force_n(
@@ -12591,6 +12674,7 @@ impl Life {
                                                     o.mechanics.translate([0.0, 0.0, dz_bed]);
                                                 }
                                                 o.last_vz_ms = (o.position[2] - o.step_p0[2]) / DT;
+                                                o.step_vel_ms[2] = o.last_vz_ms;
                                                 dry_contact_known = None;
                                             }
                                             let has_dc1 = match dry_contact_known {
@@ -13638,6 +13722,8 @@ impl Life {
                                                 if o.biomass <= 0 {
                                                     has_zero_bio = true;
                                                 }
+                                                o.fluid_slip_ms = 0.0;
+                                                o.step_vel_ms = [0.0; 3];
                                                 if o.land.is_some() {
                                                     has_land = true;
                                                     break 'org None;
@@ -13656,6 +13742,11 @@ impl Life {
                                                     o.drift_speed_ms = 0.0;
                                                     o.force = 0.0;
                                                     o.active_speed_ms = 0.0;
+                                                    o.step_vel_ms = [0.0; 3];
+                                                    o.fluid_slip_ms = sqrt_nonneg_exact(
+                                                        env.current_uv[0] * env.current_uv[0]
+                                                            + env.current_uv[1] * env.current_uv[1],
+                                                    );
                                                     if o.sessile_anchored {
                                                         refresh_rooted_contact_force(o, env);
                                                     }
@@ -13901,6 +13992,11 @@ impl Life {
                                 let t_r = if prof_xpbd { Some(std::time::Instant::now()) } else { None };
                                 o.force = 0.0;
                                 o.active_speed_ms = 0.0;
+                                o.step_vel_ms = [0.0; 3];
+                                o.fluid_slip_ms = sqrt_nonneg_exact(
+                                    env.current_uv[0] * env.current_uv[0]
+                                        + env.current_uv[1] * env.current_uv[1],
+                                );
                                 let flow_f = [drift_u * surge, drift_v * surge, 0.0];
                                 if matches!(effective_simd, SimdMode::Scalar) {
                                     step_modal_flora_scalar_exact(flora, flow_f, DT);
@@ -14043,13 +14139,15 @@ impl Life {
                                     0.0
                                 };
                                 let loc_u = local_water_current_3d(env, o.position[2]);
-                                if f_sub == 1.0 {
-                                    o.position[0] += loc_u[0] * DT;
-                                    o.position[1] += loc_u[1] * DT;
+                                let (dx_d, dy_d) = if f_sub == 1.0 {
+                                    (loc_u[0] * DT, loc_u[1] * DT)
                                 } else if f_sub > 0.0 {
-                                    o.position[0] += loc_u[0] * (f_sub * DT);
-                                    o.position[1] += loc_u[1] * (f_sub * DT);
-                                }
+                                    (loc_u[0] * (f_sub * DT), loc_u[1] * (f_sub * DT))
+                                } else {
+                                    (0.0, 0.0)
+                                };
+                                o.position[0] += dx_d;
+                                o.position[1] += dy_d;
                                 if env.elevation_m < env.sea_level_m {
                                     let (density, r_eq) = o.live_density_and_radius_m();
                                     let v_buoy = if o.mechanics.pos.is_empty() {
@@ -14291,7 +14389,22 @@ impl Life {
                                             o.position[1] = (o.position[1] / r_xy) * 1.98;
                                         }
                                     }
-                                    o.last_vz_ms = (o.position[2] - old[2]) / DT;
+                                    let vz_d = (o.position[2] - old[2]) / DT;
+                                    o.last_vz_ms = vz_d;
+                                    let (vx_d, vy_d) = if o.step_boundary_blocked {
+                                        (
+                                            (o.position[0] - old[0]) / DT,
+                                            (o.position[1] - old[1]) / DT,
+                                        )
+                                    } else {
+                                        (dx_d / DT, dy_d / DT)
+                                    };
+                                    o.step_vel_ms = [vx_d, vy_d, vz_d];
+                                    let sx = vx_d - loc_u[0];
+                                    let sy = vy_d - loc_u[1];
+                                    let sz = vz_d - loc_u[2];
+                                    o.fluid_slip_ms =
+                                        sqrt_nonneg_exact(sx * sx + sy * sy + sz * sz);
                                     if !o.mechanics.pos.is_empty() {
                                         o.mechanics.translate([
                                             o.position[0] - old[0],
@@ -14527,7 +14640,10 @@ impl Life {
                                             o.position[1] = (o.position[1] / r_xy) * 1.98;
                                         }
                                     }
-                                    o.last_vz_ms = (o.position[2] - old[2]) / DT;
+                                    let vz_d = (o.position[2] - old[2]) / DT;
+                                    o.last_vz_ms = vz_d;
+                                    o.step_vel_ms = [0.0, 0.0, vz_d];
+                                    o.fluid_slip_ms = 0.0;
                                     if !o.mechanics.pos.is_empty() {
                                         o.mechanics.translate([
                                             o.position[0] - old[0],
@@ -16079,33 +16195,42 @@ impl Life {
                     }
                     let bite_cmd = self.organisms[a].action_vec[2].max(0.0);
                     let neural_rec = self.organisms[a].neural_rec_fast();
-                    let speed_boost =
-                        0.60 + 0.80 * (self.organisms[a].active_speed_ms / 0.025).clamp(0.0, 1.5);
                     let n_scale = SQRT_U8[self.organisms[a].nodes.clamp(1, MAX_NODES)];
-                    let bite_power = libm::sqrt(
+                    let bite_power_base = libm::sqrt(
                         self.organisms[a].expr.gut * self.organisms[a].expr.muscle,
                     ) * n_scale
                         * (1.0 + 0.8 * self.organisms[a].expr.mineral)
                         * neural_rec
-                        * (0.45 + 1.15 * bite_cmd)
-                        * speed_boost;
+                        * (0.45 + 1.15 * bite_cmd);
                     self.pred_attempts = self.pred_attempts.saturating_add(1);
-                    let lunge_ext = (0.045 + 1.25 * self.organisms[a].active_speed_ms).min(0.14);
                     let n_a = self.organisms[a].nodes.min(self.organisms[a].graph.nodes.len()).max(1);
-                    // Search for a colliding 3D node pair `(u, v)` within speed-swept physical reach.
-                    let mut target_b: Option<(usize, usize, f64)> = None;
+                    // Search for a colliding 3D node pair `(u, v)` within closing-speed physical reach.
+                    let mut target_b: Option<(usize, usize, f64, f64)> = None;
                     let mut any_contact = false;
                     let mut contact_thresh: Option<f64> = None;
+                    let mut contact_bite_power: Option<f64> = None;
                     for b in start..idx {
                         if a == b || self.organisms[b].land.is_some() || self.organisms[b].biomass <= NODE_MASS {
                             continue;
                         }
-                        let dx = self.organisms[a].position[0] - self.organisms[b].position[0];
-                        let dy = self.organisms[a].position[1] - self.organisms[b].position[1];
-                        let dz = self.organisms[a].position[2] - self.organisms[b].position[2];
-                        if dx * dx + dy * dy + dz * dz > 0.49 {
+                        let rx = self.organisms[b].position[0] - self.organisms[a].position[0];
+                        let ry = self.organisms[b].position[1] - self.organisms[a].position[1];
+                        let rz = self.organisms[b].position[2] - self.organisms[a].position[2];
+                        let d2_cm = rx * rx + ry * ry + rz * rz;
+                        if d2_cm > 0.49 {
                             continue;
                         }
+                        let r_dist = sqrt_nonneg_exact(d2_cm);
+                        let v_close = if r_dist > 1e-12 {
+                            let rvx = self.organisms[a].step_vel_ms[0] - self.organisms[b].step_vel_ms[0];
+                            let rvy = self.organisms[a].step_vel_ms[1] - self.organisms[b].step_vel_ms[1];
+                            let rvz = self.organisms[a].step_vel_ms[2] - self.organisms[b].step_vel_ms[2];
+                            let proj = (rvx * rx + rvy * ry + rvz * rz) / r_dist;
+                            if proj.is_finite() { proj.max(0.0) } else { 0.0 }
+                        } else {
+                            0.0
+                        };
+                        let lunge_ext = (0.045 + 1.25 * v_close).min(0.14);
                         let n_b = self.organisms[b].nodes.min(self.organisms[b].graph.nodes.len()).max(1);
                         let mut hit_node: Option<(usize, f64)> = None;
                         for u in 0..n_a {
@@ -16132,29 +16257,33 @@ impl Life {
                         let prey_tissue_tough = 0.28 * self.organisms[b].expr.structure;
                         let prey_armor = prey_mineral_armor + prey_tissue_tough;
                         let pen_thresh = 0.22 * prey_mineral_armor + 0.08 * prey_tissue_tough;
+                        let speed_boost = 0.60 + 0.80 * (v_close / 0.025).clamp(0.0, 1.5);
+                        let pair_bite_power = bite_power_base * speed_boost;
                         if contact_thresh.is_none() {
                             contact_thresh = Some(pen_thresh);
+                            contact_bite_power = Some(pair_bite_power);
                         }
-                        if bite_power > pen_thresh {
+                        if pair_bite_power > pen_thresh {
                             contact_thresh = Some(pen_thresh);
-                            target_b = Some((b, v_hit, prey_armor));
+                            contact_bite_power = Some(pair_bite_power);
+                            target_b = Some((b, v_hit, prey_armor, pair_bite_power));
                             break;
                         }
                     }
                     if any_contact {
                         self.pred_contacts = self.pred_contacts.saturating_add(1);
-                        self.pred_contact_bite_power_sum += bite_power;
+                        self.pred_contact_bite_power_sum += contact_bite_power.unwrap_or(0.0);
                         self.pred_contact_thresh_sum += contact_thresh.unwrap_or(0.0);
                         self.pred_contact_gut_sum += self.organisms[a].expr.gut;
                         self.pred_contact_neural_sum += self.organisms[a].expr.neural;
                     }
-                    if let Some((b, v_hit, prey_armor)) = target_b {
+                    if let Some((b, v_hit, prey_armor, pair_bite_power)) = target_b {
                         self.pred_penetrations = self.pred_penetrations.saturating_add(1);
                         let gut_a = self.organisms[a].expr.gut.clamp(0.0, 1.0);
                         let max_bite = (6.0 + 18.0 * gut_a).clamp(6.0, 24.0);
                         let assim_frac = (0.50 + 0.32 * gut_a).clamp(0.50, 0.82);
                         let raw_bite =
-                            ((bite_power / prey_armor.max(0.1)) * 10.0).clamp(3.0, max_bite) as i64;
+                            ((pair_bite_power / prey_armor.max(0.1)) * 10.0).clamp(3.0, max_bite) as i64;
                         let bite = raw_bite.min(self.organisms[b].biomass);
                         if bite > 0 {
                             self.pred_bites = self.pred_bites.saturating_add(1);
@@ -17362,25 +17491,22 @@ impl Life {
                             let acid = (1.5 - env.ocean_omega).max(0.0);
                             let fix_eff = (1.0 - 0.35 * acid).clamp(0.2, 1.0);
                             let rooted_i = o.sessile_anchored || o.modal_sway.is_some();
-                            let rel_flow_ms = if rooted_i {
-                                let u = env.current_uv[0];
-                                let v = env.current_uv[1];
-                                libm::sqrt(u * u + v * v)
+                            let z_above_bed_m = if o.position[2].is_finite()
+                                && env.elevation_m.is_finite()
+                            {
+                                (o.position[2] - env.elevation_m).max(0.0)
                             } else {
                                 0.0
                             };
-                            let bl_escape = if o.nodes <= 1 {
-                                0.0
-                            } else {
-                                ((canopy_h - 0.008) / 0.072).clamp(0.0, 1.0)
-                            };
-                            let sh_transport = (0.65
-                                + 0.35 * base_shading
-                                + 3.0 * rel_flow_ms.min(0.04) * bl_escape
-                                + 3.0
-                                    * o.active_speed_ms.min(0.04)
-                                    * o.force.clamp(0.0, 1.0))
-                            .clamp(0.55, 2.5);
+                            let sh_transport = aquatic_sh_transport(
+                                base_shading,
+                                rooted_i,
+                                env.current_uv,
+                                o.fluid_slip_ms,
+                                canopy_h,
+                                z_above_bed_m,
+                                o.nodes,
+                            );
                             let photo_rate = photon_ratio
                                 * 1.55
                                 * absorbed_photons
@@ -18818,7 +18944,7 @@ impl Life {
                     uv_repair_uj,
                     lipid_maint_uj,
                     precomputed_non_quiescent_maint,
-                ) = if prep.valid && !prep.on_land {
+                ) = if prep.valid && !prep.on_land && self.allow_p6_prep_reuse() {
                     (
                         prep.temp,
                         None,
@@ -18975,28 +19101,25 @@ impl Life {
                     let absorbed_photons = self.scratch_org_photons[i];
                     let rooted_i =
                         self.organisms[i].sessile_anchored || self.organisms[i].modal_sway.is_some();
-                    let rel_flow_ms = if rooted_i {
-                        let u = env.current_uv[0];
-                        let v = env.current_uv[1];
-                        libm::sqrt(u * u + v * v)
-                    } else {
-                        0.0
-                    };
-                    let bl_escape = if self.organisms[i].nodes <= 1 {
-                        0.0
-                    } else {
-                        ((canopy_h - 0.008) / 0.072).clamp(0.0, 1.0)
-                    };
                     let sh_transport = if on_land {
                         1.0
                     } else {
-                        (0.65
-                            + 0.35 * base_shading
-                            + 3.0 * rel_flow_ms.min(0.04) * bl_escape
-                            + 3.0
-                                * self.organisms[i].active_speed_ms.min(0.04)
-                                * self.organisms[i].force.clamp(0.0, 1.0))
-                        .clamp(0.55, 2.5)
+                        let z_above_bed_m = if self.organisms[i].position[2].is_finite()
+                            && env.elevation_m.is_finite()
+                        {
+                            (self.organisms[i].position[2] - env.elevation_m).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        aquatic_sh_transport(
+                            base_shading,
+                            rooted_i,
+                            env.current_uv,
+                            self.organisms[i].fluid_slip_ms,
+                            canopy_h,
+                            z_above_bed_m,
+                            self.organisms[i].nodes,
+                        )
                     };
                     let photo_rate = self.photon_ratio
                         * 1.55
@@ -21574,7 +21697,7 @@ mod competition_tests {
         );
 
         // Same-body current-on vs current-off comparison across 1-node anchor, tall anchor, and detached swimmer.
-        let run_same_body = |nodes_cap: usize, anchored: bool, cur_x: f64, drive: f64, g_in: Genome| -> f64 {
+        let run_same_body = |nodes_cap: usize, anchored: bool, cur_x: f64, drive: f64, g_in: Genome| -> (f64, f64) {
             let mut led = inventory();
             let mut life = Life::new(603, &mut led);
             life.mutations_enabled = false;
@@ -21608,21 +21731,63 @@ mod competition_tests {
                 }
                 life.tick_with_env(t, &mut led, &env);
             }
-            life.photo_carbon as f64 + life.organisms[0].fix_residue[0]
+            (
+                life.photo_carbon as f64 + life.organisms[0].fix_residue[0],
+                life.organisms[0].fluid_slip_ms,
+            )
         };
         let mut g1 = development::basal(false);
         g1.loci[1].weights[6] = 28_000;
-        let s1_off = run_same_body(1, true, 0.0, 0.0, g1.clone());
-        let s1_on = run_same_body(1, true, 0.04, 0.0, g1);
+        let (s1_off, _) = run_same_body(1, true, 0.0, 0.0, g1.clone());
+        let (s1_on, _) = run_same_body(1, true, 0.04, 0.0, g1);
         assert!((s1_on - s1_off).abs() < 1e-12, "1-node anchor must be insensitive to ambient current");
-        let tall_off = run_same_body(6, true, 0.0, 0.0, g_sessile.clone());
-        let tall_on = run_same_body(6, true, 0.04, 0.0, g_sessile);
+        let (tall_off, _) = run_same_body(6, true, 0.0, 0.0, g_sessile.clone());
+        let (tall_on, _) = run_same_body(6, true, 0.04, 0.0, g_sessile);
         assert!(tall_on > tall_off, "tall anchored kelp must benefit slightly from ambient flow: {tall_on} vs {tall_off}");
         let mut g_sw = development::anguilliform_swimmer_fixture();
         g_sw.loci[1].weights[6] = 28_000;
-        let sw_anchored = run_same_body(6, true, 0.04, 0.0, g_sw.clone());
-        let sw_detached = run_same_body(6, false, 0.04, 0.85, g_sw);
-        assert!(sw_detached > sw_anchored, "detached active swimmer must exceed anchored sibling without detachment cliff: {sw_detached} vs {sw_anchored}");
+        let (sw_anchored, slip_anch) = run_same_body(6, true, 0.04, 0.0, g_sw.clone());
+        let (sw_detached, slip_det) = run_same_body(6, false, 0.04, 0.85, g_sw.clone());
+        // Detached swimming uses its true realized fluid_slip_ms (not motor-gated artificial thrust bonus),
+        // remaining close to its anchored sibling without a detachment cliff; check physical transport laws directly.
+        assert!(
+            sw_detached > 0.0
+                && sw_anchored > 0.0
+                && (sw_detached - sw_anchored).abs() / sw_anchored < 1e-3,
+            "detached vs anchored continuity: det={sw_detached} (slip={slip_det}), anch={sw_anchored} (slip={slip_anch})"
+        );
+        // Physical falsifiers: 0-ULP motor-toggle invariance at fixed slip + strict positive slip monotonicity above BBL.
+        let sh_m0 = aquatic_sh_transport(0.8, false, [0.04, 0.0], 0.03, 0.03, 0.5, 6);
+        let sh_m1 = aquatic_sh_transport(0.8, false, [0.04, 0.0], 0.04, 0.03, 0.5, 6);
+        let sh_m2 = aquatic_sh_transport(0.8, false, [0.04, 0.0], 0.0, 0.03, 0.5, 6);
+        assert!(sh_m2 < sh_m0 && sh_m0 < sh_m1, "slip monotonicity: {sh_m2} < {sh_m0} < {sh_m1}");
+        let run_fixed_slip_motor = |force: f64, drive: f64| -> u64 {
+            let mut led = inventory();
+            let mut life = Life::new(603, &mut led);
+            life.mutations_enabled = false;
+            let ob: i64 = life.organisms.iter().map(|o| o.biomass).sum();
+            if ob > 0 {
+                led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob).unwrap();
+            }
+            life.organisms.clear();
+            let sg_loc = geo_sphere();
+            let cell = sg_loc.default_shelf_cells[0];
+            let mut env = sphere::default_env_cells(1.2, 291.0);
+            for e in &mut env {
+                e.current_uv = [0.04, 0.0];
+            }
+            let mass = Reaction::Photosynthesis.react(&mut led, 48).unwrap();
+            let mut org = Organism::born(1, 0, 0, 0, 1, g_sw.clone(), cell, [0.0, 0.0, -2.0], mass, 200_000);
+            org.nodes = 6.min(org.graph.nodes.len());
+            org.expr.photo = 0.6;
+            org.force = force;
+            org.action_vec[0] = drive;
+            org.fluid_slip_ms = 0.035;
+            life.organisms.push(org);
+            life.ecology_step_env_inner(8, &mut led, &env, true);
+            (life.photo_carbon as f64 + life.organisms[0].fix_residue[0]).to_bits()
+        };
+        assert_eq!(run_fixed_slip_motor(0.0, 0.0), run_fixed_slip_motor(0.85, 0.85));
     }
 
     #[test]
@@ -22996,6 +23161,96 @@ mod competition_tests {
         life_closed.tick_with_env(8, &mut led_closed, &env);
         assert_eq!(life_closed.pred_attempts, 0);
         assert_eq!(life_closed.prey_ingested, 0);
+    }
+
+    #[test]
+    fn predation_closing_speed_is_galilean_and_motor_invariant() {
+        let sg = geo_sphere();
+        let cell = sg.default_shelf_cells[0];
+        let mut env = sphere::default_env_cells(0.0, 291.0);
+        for e in &mut env {
+            e.current_uv = [0.0, 0.0];
+        }
+        env[cell].elevation_m = -12.0;
+        env[cell].sea_level_m = 0.0;
+
+        let run_eco = |prey_x: f64,
+                       v_pred: [f64; 3],
+                       v_prey: [f64; 3],
+                       force_pred: f64,
+                       act_spd_pred: f64|
+         -> (u64, u64, u64, f64) {
+            let mut led = inventory();
+            let mut life = Life::new(911, &mut led);
+            life.mutations_enabled = false;
+            let ob: i64 = life.organisms.iter().map(|o| o.biomass).sum();
+            if ob > 0 {
+                led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob).unwrap();
+            }
+            life.organisms.clear();
+            let mp = Reaction::Photosynthesis.react(&mut led, 44).unwrap();
+            let mq = Reaction::Photosynthesis.react(&mut led, 44).unwrap();
+            let g = development::anguilliform_swimmer_fixture();
+            let mut pred = Organism::born(1, 0, 0, 0, 1, g.clone(), cell, [0.0, 0.0, -2.0], mp, 200_000);
+            pred.nodes = 3;
+            pred.expr.gut = 0.30;
+            pred.expr.muscle = 0.20;
+            pred.expr.neural = 0.25;
+            pred.expr.photo = 0.0;
+            pred.action_vec = [0.0, 0.0, 0.8, 0.0];
+            pred.force = force_pred;
+            pred.active_speed_ms = act_spd_pred;
+            pred.step_vel_ms = v_pred;
+
+            let mut prey = Organism::born(2, 0, 0, 0, 1, g, cell, [prey_x, 0.0, -2.0], mq, 200_000);
+            prey.nodes = 3;
+            prey.expr.mineral = 0.0;
+            prey.expr.structure = 0.2;
+            prey.expr.photo = 0.0;
+            prey.step_vel_ms = v_prey;
+
+            if prey_x > 0.05 {
+                let ra = pred.graph.nodes[0].radius_m;
+                let rb = prey.graph.nodes[0].radius_m;
+                assert!(ra + rb + 0.045 < prey_x && prey_x < ra + rb + 0.095);
+            }
+
+            life.organisms.push(pred);
+            life.organisms.push(prey);
+            life.ecology_step_env_inner(8, &mut led, &env, false);
+            (
+                life.pred_contacts,
+                life.pred_bites,
+                life.prey_ingested,
+                life.pred_contact_bite_power_sum,
+            )
+        };
+
+        // 1. Motor/active_speed_ms toggling at fixed step_vel_ms is 0-ULP identical.
+        let r0 = run_eco(0.03, [0.02, 0.0, 0.0], [0.0; 3], 0.0, 0.0);
+        let r1 = run_eco(0.03, [0.02, 0.0, 0.0], [0.0; 3], 1.0, 0.04);
+        assert_eq!(r0.0, r1.0);
+        assert_eq!(r0.1, r1.1);
+        assert_eq!(r0.2, r1.2);
+        assert_eq!(r0.3.to_bits(), r1.3.to_bits());
+        assert!(r0.0 > 0 && r0.1 > 0);
+
+        // 2. Co-drifting pair at near-miss gap (beyond stationary reach 0.045) has v_close == 0 -> ZERO contact.
+        let r_codrift = run_eco(0.085, [0.04, 0.0, 0.0], [0.04, 0.0, 0.0], 1.0, 0.04);
+        assert_eq!(r_codrift.0, 0);
+        assert_eq!(r_codrift.2, 0);
+
+        // 3. Receding predator at same near-miss gap has v_close == 0 -> ZERO contact.
+        let r_recede = run_eco(0.085, [-0.04, 0.0, 0.0], [0.0; 3], 1.0, 0.04);
+        assert_eq!(r_recede.0, 0);
+        assert_eq!(r_recede.2, 0);
+
+        // 4. Actively closing predator reaches across 0.085 m gap AND gets higher closing bite power.
+        let r_close = run_eco(0.085, [0.04, 0.0, 0.0], [0.0; 3], 0.0, 0.0);
+        assert_eq!(r_close.0, 1);
+        assert!(r_close.2 > 0);
+        let r_stat = run_eco(0.03, [0.0; 3], [0.0; 3], 0.0, 0.0);
+        assert!(r_close.3 > r_stat.3, "closing power={} must exceed stationary={}", r_close.3, r_stat.3);
     }
 
     #[test]
@@ -26536,6 +26791,95 @@ mod competition_tests {
     }
 
     #[test]
+    fn diffuse_labile_mixed_packet_sequences_achieve_exact_equal_area() {
+        let mut led = inventory();
+        let init0 = led.totals();
+        let mut life = Life::new(780, &mut led);
+        life.mutations_enabled = false;
+        let ob: i64 = life.organisms.iter().map(|o| o.biomass).sum();
+        if ob > 0 {
+            led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob).unwrap();
+        }
+        life.organisms.clear();
+        life.zero_cell_labile();
+        life.cell_detritus.fill(0);
+        life.cell_pom.fill(0);
+        life.aggregates.clear();
+
+        // 1. Astra counterexample: alternating (1, 15) ten times into empty cell 0 gives exact [10; 16].
+        for _ in 0..10 {
+            for pkt in [1i64, 15i64] {
+                let m = Reaction::Photosynthesis.react(&mut led, pkt).unwrap();
+                led.transfer(Pool::Living, Pool::Detritus, Species::Organic, m).unwrap();
+                life.deposit_bed_detritus(0, pkt);
+            }
+        }
+        assert_eq!(life.cell_detritus[0], 160);
+        assert_eq!(life.cell_labile[0], 160);
+        assert_eq!(life.cell_labile_patches[0], [10i64; PATCH_COUNT]);
+
+        // 2. Arbitrary unsaturated mixed packets into empty cell 3 keep spread <= 1.
+        let seq = [1i64, 3, 7, 2, 19, 5, 11, 13, 4, 15, 2, 6, 8, 9, 14, 17, 3, 21];
+        let expected_sum: i64 = seq.iter().sum();
+        for &pkt in &seq {
+            let m = Reaction::Photosynthesis.react(&mut led, pkt).unwrap();
+            led.transfer(Pool::Living, Pool::Detritus, Species::Organic, m).unwrap();
+            Life::add_bed_detritus_in_place(
+                &mut life.cell_detritus,
+                &life.cell_pom,
+                &mut life.cell_labile,
+                &mut life.cell_labile_patches,
+                3,
+                pkt,
+            );
+        }
+        let min_p = *life.cell_labile_patches[3].iter().min().unwrap();
+        let max_p = *life.cell_labile_patches[3].iter().max().unwrap();
+        assert!(max_p - min_p <= 1, "spread={} > 1: {:?}", max_p - min_p, life.cell_labile_patches[3]);
+        assert_eq!(life.cell_labile[3], expected_sum);
+        assert_eq!(life.cell_detritus[3], expected_sum);
+
+        // 3. 15 full patches + 1 empty patch: add_bed_detritus_in_place caps empty gain at ceil(mass/16).
+        let setup_15_full = |life: &mut Life, led: &mut Ledger, c: usize, empty_idx: usize| {
+            for p in 0..PATCH_COUNT {
+                if p != empty_idx {
+                    let m = Reaction::Photosynthesis.react(led, PATCH_CAP).unwrap();
+                    led.transfer(Pool::Living, Pool::Detritus, Species::Organic, m).unwrap();
+                    life.cell_detritus[c] += PATCH_CAP;
+                    life.cell_labile_patches[c][p] = PATCH_CAP;
+                }
+            }
+            life.cell_labile[c] = PATCH_CAP * ((PATCH_COUNT - 1) as i64);
+        };
+        setup_15_full(&mut life, &mut led, 4, 2);
+        let m16 = Reaction::Photosynthesis.react(&mut led, 16).unwrap();
+        led.transfer(Pool::Living, Pool::Detritus, Species::Organic, m16).unwrap();
+        Life::add_bed_detritus_in_place(
+            &mut life.cell_detritus,
+            &life.cell_pom,
+            &mut life.cell_labile,
+            &mut life.cell_labile_patches,
+            4,
+            16,
+        );
+        assert_eq!(life.cell_labile_patches[4][2], 1);
+
+        setup_15_full(&mut life, &mut led, 5, 11);
+        let m17 = Reaction::Photosynthesis.react(&mut led, 17).unwrap();
+        led.transfer(Pool::Living, Pool::Detritus, Species::Organic, m17).unwrap();
+        Life::add_bed_detritus_in_place(
+            &mut life.cell_detritus,
+            &life.cell_pom,
+            &mut life.cell_labile,
+            &mut life.cell_labile_patches,
+            5,
+            17,
+        );
+        assert!(life.cell_labile_patches[5][11] <= 2);
+        assert_eq!(led.totals(), init0);
+    }
+
+    #[test]
     fn sherwood_micro_twitch_has_no_step_cliff_and_matches_ambient_scale() {
         let sg = geo_sphere();
         let cell = sg.default_shelf_cells[0];
@@ -26543,10 +26887,20 @@ mod competition_tests {
         for e in &mut env {
             e.current_uv = [0.0, 0.0];
         }
-        let run_case = |count: usize, force: f64, spd: f64| -> (u64, u64, f64, [i128; 8]) {
+        let elev = env[cell].elevation_m;
+        let run_case = |count: usize,
+                        nodes_cap: usize,
+                        z: f64,
+                        force: f64,
+                        action0: f64,
+                        active_spd: f64,
+                        fluid_slip: f64,
+                        force_serial: bool|
+         -> (u64, u64, f64, [i128; 8]) {
             let mut led = inventory();
             let mut life = Life::new(603, &mut led);
             life.mutations_enabled = false;
+            life.force_serial_p6_fallback = force_serial;
             let ob: i64 = life.organisms.iter().map(|o| o.biomass).sum();
             if ob > 0 {
                 led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob).unwrap();
@@ -26564,15 +26918,17 @@ mod competition_tests {
                     1,
                     g.clone(),
                     cell,
-                    [0.0, 0.0, -2.0],
+                    [0.0, 0.0, z],
                     mass,
                     200_000,
                 );
-                org.nodes = 3.min(org.graph.nodes.len());
+                org.nodes = nodes_cap.min(org.graph.nodes.len()).max(1);
                 org.expr.photo = 0.70;
                 org.expr.muscle = 0.0;
                 org.force = force;
-                org.active_speed_ms = spd;
+                org.action_vec[0] = action0;
+                org.active_speed_ms = active_spd;
+                org.fluid_slip_ms = fluid_slip;
                 life.organisms.push(org);
             }
             life.ecology_step_env_inner(8, &mut led, &env, true);
@@ -26584,35 +26940,48 @@ mod competition_tests {
             )
         };
         for count in [1usize, 128usize] {
-            let (pc0, f0, res0, tot0) = run_case(count, 0.0, 0.0);
-            let total0 = (f0 as f64) + res0;
-            assert!(pc0 > 0 && total0 > 0.0);
+            for force_serial in [false, true] {
+                let r_slip0 = run_case(count, 3, -2.0, 0.0, 0.0, 0.0, 0.0, force_serial);
+                let total0 = (r_slip0.1 as f64) + r_slip0.2;
+                assert!(r_slip0.0 > 0 && total0 > 0.0);
 
-            // 1. Zero-force passive slip is bit-identical to stationary.
-            let (pc_sl, f_sl, res_sl, tot_sl) = run_case(count, 0.0, 0.036);
-            assert_eq!(pc0, pc_sl);
-            assert_eq!(f0, f_sl);
-            assert_eq!(res0.to_bits(), res_sl.to_bits());
-            assert_eq!(tot0, tot_sl);
+                // 1. 0-ULP motor-toggle invariance at identical fluid_slip_ms (0.02) and geometry across (force, action0, active_speed_ms).
+                let r_m0 = run_case(count, 3, -2.0, 0.0, 0.0, 0.0, 0.02, force_serial);
+                let r_m1 = run_case(count, 3, -2.0, 0.005, 0.85, 0.0233, 0.02, force_serial);
+                let r_m2 = run_case(count, 3, -2.0, 1.0, 0.85, 0.04, 0.02, force_serial);
+                assert_eq!(r_m0.0, r_m1.0);
+                assert_eq!(r_m0.1, r_m1.1);
+                assert_eq!(r_m0.2.to_bits(), r_m1.2.to_bits());
+                assert_eq!(r_m0.3, r_m1.3);
+                assert_eq!(r_m0.0, r_m2.0);
+                assert_eq!(r_m0.1, r_m2.1);
+                assert_eq!(r_m0.2.to_bits(), r_m2.2.to_bits());
+                assert_eq!(r_m0.3, r_m2.3);
 
-            // 2. Near-threshold micro-twitch (`1e-5`) changes fixation by < 1e-4 relative (no cliff).
-            let (_, f_tw, res_tw, tot_tw) = run_case(count, 1e-5, 0.036);
-            let rel_tw = ((f_tw as f64) + res_tw - total0).abs() / total0;
-            assert!(rel_tw < 1e-4, "count={count} rel_tw={rel_tw}");
-            assert_eq!(tot0, tot_tw);
+                // 2. Strict slip monotonicity below saturation for multi-node body with bl_escape > 0.
+                let r_s4 = run_case(count, 3, -2.0, 0.0, 0.0, 0.0, 0.04, force_serial);
+                let t2 = (r_m0.1 as f64) + r_m0.2;
+                let t4 = (r_s4.1 as f64) + r_s4.2;
+                assert!(total0 < t2 && t2 < t4, "count={count} serial={force_serial} {total0} < {t2} < {t4}");
+                let ratio_hi = t4 / total0;
+                assert!(ratio_hi > 1.0 && ratio_hi <= 1.25, "count={count} ratio_hi={ratio_hi}");
+                assert_eq!(r_slip0.3, r_s4.3);
 
-            // 3. Seed-27 weak-force bed skater (`0.005`, `0.0233 m/s`) changes fixation by < 1e-3 (<0.1%).
-            let (_, f_wk, res_wk, tot_wk) = run_case(count, 0.005, 0.0233);
-            let rel_wk = ((f_wk as f64) + res_wk - total0).abs() / total0;
-            assert!(rel_wk < 1e-3, "count={count} rel_wk={rel_wk}");
-            assert_eq!(tot0, tot_wk);
-
-            // 4. Full-effort swimmer (`1.0`, `0.04`) stays strictly bounded at <= +0.12 over basal sh_transport
-            // (ratio bounded above by `(1.0 + 0.12) / 1.0 = 1.12` even if base_shading = 1.0, < 1.25).
-            let (_, f_hi, res_hi, tot_hi) = run_case(count, 1.0, 0.04);
-            let ratio_hi = ((f_hi as f64) + res_hi) / total0;
-            assert!(ratio_hi > 1.0 && ratio_hi <= 1.25, "count={count} ratio_hi={ratio_hi}");
-            assert_eq!(tot0, tot_hi);
+                // 3. 1-node benthic cell (bl_escape == 0) is 0-ULP invariant to fluid_slip_ms and motor.
+                let n1_0 = run_case(count, 1, elev, 0.0, 0.0, 0.0, 0.0, force_serial);
+                let n1_4 = run_case(count, 1, elev, 1.0, 0.85, 0.04, 0.04, force_serial);
+                assert_eq!(n1_0.0, n1_4.0);
+                assert_eq!(n1_0.1, n1_4.1);
+                assert_eq!(n1_0.2.to_bits(), n1_4.2.to_bits());
+                assert_eq!(n1_0.3, n1_4.3);
+            }
+            // 4. Parallel meta_eco_prep vs true serial aquatic fallback match bit-for-bit.
+            let par_r = run_case(count, 3, -2.0, 0.25, 0.5, 0.02, 0.025, false);
+            let ser_r = run_case(count, 3, -2.0, 0.25, 0.5, 0.02, 0.025, true);
+            assert_eq!(par_r.0, ser_r.0);
+            assert_eq!(par_r.1, ser_r.1);
+            assert_eq!(par_r.2.to_bits(), ser_r.2.to_bits());
+            assert_eq!(par_r.3, ser_r.3);
         }
     }
 

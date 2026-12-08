@@ -98,6 +98,11 @@ enum Mode {
         #[arg(long)]
         ckpt: PathBuf,
     },
+    /// Replay exact live native-vs-passive kinematics and fixation over 1 and 8 ticks on a checkpoint.
+    ReplayS27 {
+        #[arg(long)]
+        ckpt: PathBuf,
+    },
 }
 
 fn sim<T>(r: Result<T, &'static str>) -> Result<T> {
@@ -560,6 +565,15 @@ impl ViralPersistenceTracker {
 }
 
 fn run_viral_2c(base: &World, qa: &Path, out: &Path) -> Result<(Option<checkpoints::Entry>, Value)> {
+    let (entry, report, _) = run_viral_2c_inner(base, qa, out)?;
+    Ok((entry, report))
+}
+
+fn run_viral_2c_inner(
+    base: &World,
+    qa: &Path,
+    out: &Path,
+) -> Result<(Option<checkpoints::Entry>, Value, (u64, u64, u64, u64))> {
     let contract = verification::GateContract::load_frozen().map_err(anyhow::Error::msg)?;
     let viral_ticks = contract.get_u64("gate2.c", "ticks").map_err(anyhow::Error::msg)?;
     let trigger_prev = contract
@@ -584,18 +598,18 @@ fn run_viral_2c(base: &World, qa: &Path, out: &Path) -> Result<(Option<checkpoin
 
     // Run both independent 60,000-tick viral forks in parallel on dedicated 6-thread Rayon pools
     // (World is 1/4/16-thread bit-identical, so outputs are 100% identical to sequential execution).
-    let viral_runs: Result<Vec<(&'static str, Option<checkpoints::Entry>, Value)>> =
+    let viral_runs: Result<Vec<(&'static str, Option<checkpoints::Entry>, Value, u64, u64)>> =
         std::thread::scope(|s| {
             let handles: Vec<_> = [("immune_on", true), ("immune_off", false)]
                 .into_iter()
                 .map(|(label, immune_on)| {
                     let mut fork = seed_template.clone();
-                    s.spawn(move || -> Result<(&'static str, Option<checkpoints::Entry>, Value)> {
+                    s.spawn(move || -> Result<(&'static str, Option<checkpoints::Entry>, Value, u64, u64)> {
                         let pool = rayon::ThreadPoolBuilder::new()
                             .num_threads(6)
                             .stack_size(8 * 1024 * 1024)
                             .build()?;
-                        pool.install(|| -> Result<(&'static str, Option<checkpoints::Entry>, Value)> {
+                        pool.install(|| -> Result<(&'static str, Option<checkpoints::Entry>, Value, u64, u64)> {
                             fork.patho.set_immune_enabled(immune_on);
                             let start = fork.tick;
                             let start_excisions = fork.patho.total_excisions;
@@ -701,7 +715,13 @@ fn run_viral_2c(base: &World, qa: &Path, out: &Path) -> Result<(Option<checkpoin
                             val_map.insert("hash".to_string(), json!(sim(fork.hash())?));
                             val_map.insert("series".to_string(), json!(series));
                             let val = Value::Object(val_map);
-                            Ok((label, ckpt, val))
+                            Ok((
+                                label,
+                                ckpt,
+                                val,
+                                fork.patho_host_updates_run,
+                                fork.patho_field_updates_run,
+                            ))
                         })
                     })
                 })
@@ -712,9 +732,20 @@ fn run_viral_2c(base: &World, qa: &Path, out: &Path) -> Result<(Option<checkpoin
             }
             Ok(out_vec)
         });
-    for (label, ckpt, val) in viral_runs? {
+    let mut on_host_updates = 0u64;
+    let mut on_field_updates = 0u64;
+    let mut off_host_updates = 0u64;
+    let mut off_field_updates = 0u64;
+    for (label, ckpt, val, h_upd, f_upd) in viral_runs? {
         if let Some(ve) = ckpt {
             viral_entry = Some(ve);
+        }
+        if label == "immune_on" {
+            on_host_updates = h_upd;
+            on_field_updates = f_upd;
+        } else {
+            off_host_updates = h_upd;
+            off_field_updates = f_upd;
         }
         results.insert(label, val);
     }
@@ -731,7 +762,11 @@ fn run_viral_2c(base: &World, qa: &Path, out: &Path) -> Result<(Option<checkpoin
         "immune_off": results["immune_off"]
     });
     save(out, "viral_2c.json", &report)?;
-    Ok((viral_entry, report))
+    Ok((
+        viral_entry,
+        report,
+        (on_host_updates, on_field_updates, off_host_updates, off_field_updates),
+    ))
 }
 
 fn replicates(out: &Path) -> Result<()> {
@@ -2168,11 +2203,23 @@ fn main() -> Result<()> {
             Ok(())
         }
         Mode::ViralFork { ckpt } => {
-            let unpacked = unpack_with_provenance(&fs::read(&ckpt)?)?;
+            let raw_bytes = fs::read(&ckpt)?;
+            let ckpt_blake3 = blake3::hash(&raw_bytes).to_hex().to_string();
+            let unpacked = unpack_with_provenance(&raw_bytes)?;
             let w = unpacked.world;
+            let git_sha = std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "unknown".to_string());
             let init_prev = w.live_viral_prevalence();
             let base_snapshot = json!({
                 "ckpt": ckpt.display().to_string(),
+                "ckpt_blake3": ckpt_blake3,
                 "format_version": unpacked.format_version,
                 "tick": w.tick,
                 "seed": w.seed,
@@ -2188,8 +2235,22 @@ fn main() -> Result<()> {
             });
             let qa = args.out.join("qa_checkpoints");
             fs::create_dir_all(&qa)?;
-            let (_, viral_2c) = run_viral_2c(&w, &qa, &args.out)?;
+            let (_, viral_2c, update_counts) = run_viral_2c_inner(&w, &qa, &args.out)?;
+            let provenance = json!({
+                "git_sha": git_sha,
+                "ckpt_blake3": ckpt_blake3,
+                "host_cadence_ticks": sim_world::PATHO_HOST_CADENCE_TICKS,
+                "field_cadence_ticks": sim_world::PATHO_FIELD_CADENCE_TICKS,
+                "field_diffusivity": sim_world::PATHO_FIELD_DIFFUSIVITY,
+                "field_rate_mode": sim_world::PATHO_FIELD_RATE_MODE,
+                "hijack_floor_mode": sim_world::PATHO_HIJACK_FLOOR_MODE,
+                "immune_on_host_updates_run": update_counts.0,
+                "immune_on_field_updates_run": update_counts.1,
+                "immune_off_host_updates_run": update_counts.2,
+                "immune_off_field_updates_run": update_counts.3,
+            });
             let summary = json!({
+                "provenance": provenance,
                 "base_snapshot": base_snapshot,
                 "viral_2c": viral_2c,
             });
@@ -2197,7 +2258,278 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&summary)?);
             Ok(())
         }
+        Mode::ReplayS27 { ckpt } => run_replay_s27(&ckpt, &args.out),
     }
+}
+
+fn run_replay_s27(ckpt: &Path, out_dir: &Path) -> Result<()> {
+    use std::collections::BTreeSet;
+
+    const DT_PHYS: f64 = 1.0 / 32.0;
+
+    let raw_bytes = fs::read(ckpt)?;
+    let ckpt_blake3 = blake3::hash(&raw_bytes).to_hex().to_string();
+    let unpacked = unpack_with_provenance(&raw_bytes)?;
+    let w0 = unpacked.world;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ForceCohort {
+        Zero,
+        Weak,
+        Strong,
+    }
+    struct TrackInit {
+        cohort: ForceCohort,
+        in_canon_32: bool,
+        cos_h0: f64,
+        sin_h0: f64,
+        init_fix: f64,
+    }
+    #[derive(Clone, Default)]
+    struct ArmOrgAcc {
+        survived: bool,
+        cum_dx: f64,
+        cum_dy: f64,
+        motor_atp_uj: i64,
+        fluid_slip_ms: f64,
+        active_speed_ms: f64,
+        force: f64,
+        contact_force: f64,
+        fix_delta: f64,
+    }
+
+    let (_, canon_idxs) = sim_life::select_taxis_cohort_indices(&w0.life.organisms);
+    let canon_set: BTreeSet<u64> = canon_idxs
+        .iter()
+        .filter_map(|&idx| w0.life.organisms.get(idx).map(|o| o.id))
+        .collect();
+
+    let mut tracked: BTreeMap<u64, TrackInit> = BTreeMap::new();
+    for o in &w0.life.organisms {
+        if o.land.is_some() || o.biomass <= 0 {
+            continue;
+        }
+        let cohort = if o.force() <= 1e-6 {
+            ForceCohort::Zero
+        } else if o.force() <= 0.01 {
+            ForceCohort::Weak
+        } else {
+            ForceCohort::Strong
+        };
+        tracked.insert(
+            o.id,
+            TrackInit {
+                cohort,
+                in_canon_32: canon_set.contains(&o.id),
+                cos_h0: o.heading_rad.cos(),
+                sin_h0: o.heading_rad.sin(),
+                init_fix: (o.fixed as f64) + o.fix_residue0(),
+            },
+        );
+    }
+
+    let zero_all_motors = |w: &mut World| {
+        for o in &mut w.life.organisms {
+            o.brain.w_reflex[0] = [0.0; sim_life::brain::N_AFF];
+            o.brain.w_reflex[1] = [0.0; sim_life::brain::N_AFF];
+            o.brain.w_act[0] = [0.0; sim_life::brain::N_LAT];
+            o.brain.w_act[1] = [0.0; sim_life::brain::N_LAT];
+            o.brain.elig_reflex[0] = [0.0; sim_life::brain::N_AFF];
+            o.brain.elig_reflex[1] = [0.0; sim_life::brain::N_AFF];
+            o.brain.elig_act[0] = [0.0; sim_life::brain::N_LAT];
+            o.brain.elig_act[1] = [0.0; sim_life::brain::N_LAT];
+            o.action_vec[0] = 0.0;
+            o.action_vec[1] = 0.0;
+            o.cpg.amplitude = 0.0;
+            o.cpg.turn = 0.0;
+        }
+    };
+
+    let summarize_cohort = |name: &str,
+                            filter_fn: &dyn Fn(&TrackInit) -> bool,
+                            nat_acc: &BTreeMap<u64, ArmOrgAcc>,
+                            pas_acc: &BTreeMap<u64, ArmOrgAcc>|
+     -> Value {
+        let summarize_arm = |acc_map: &BTreeMap<u64, ArmOrgAcc>| -> (f64, Value) {
+            let mut count = 0usize;
+            let mut survived = 0usize;
+            let mut contacts = 0usize;
+            let mut slips = Vec::new();
+            let mut act_spds = Vec::new();
+            let mut disps = Vec::new();
+            let mut atp_total = 0i64;
+            let mut fix_total = 0.0f64;
+            let mut max_force = 0.0f64;
+            for (&oid, init) in &tracked {
+                if !filter_fn(init) {
+                    continue;
+                }
+                count += 1;
+                if let Some(a) = acc_map.get(&oid) {
+                    atp_total += a.motor_atp_uj;
+                    if a.survived {
+                        survived += 1;
+                        if a.contact_force > 0.0 {
+                            contacts += 1;
+                        }
+                        slips.push(a.fluid_slip_ms);
+                        act_spds.push(a.active_speed_ms);
+                        disps.push(a.cum_dx * init.cos_h0 + a.cum_dy * init.sin_h0);
+                        fix_total += a.fix_delta;
+                        if a.force > max_force {
+                            max_force = a.force;
+                        }
+                    }
+                }
+            }
+            slips.sort_by(|a, b| a.total_cmp(b));
+            let mean = |v: &[f64]| -> f64 {
+                if v.is_empty() {
+                    0.0
+                } else {
+                    v.iter().sum::<f64>() / (v.len() as f64)
+                }
+            };
+            let pct = |sorted: &[f64], q: f64| -> f64 {
+                if sorted.is_empty() {
+                    0.0
+                } else {
+                    let idx = ((sorted.len() - 1) as f64 * q).round() as usize;
+                    sorted[idx]
+                }
+            };
+            let slip_mean = mean(&slips);
+            let denom = survived.max(1) as f64;
+            (
+                slip_mean,
+                json!({
+                    "count": count,
+                    "survived": survived,
+                    "contact_frac": (contacts as f64) / denom,
+                    "fluid_slip_mean_ms": slip_mean,
+                    "fluid_slip_p50_ms": pct(&slips, 0.50),
+                    "fluid_slip_p90_ms": pct(&slips, 0.90),
+                    "active_speed_mean_ms": mean(&act_spds),
+                    "signed_disp_mean_m": mean(&disps),
+                    "total_motor_atp_uj": atp_total,
+                    "mean_motor_atp_uj": (atp_total as f64) / (count.max(1) as f64),
+                    "total_fix_delta": fix_total,
+                    "mean_fix_delta": fix_total / denom,
+                    "max_force": max_force,
+                }),
+            )
+        };
+        let (nat_slip, nat_val) = summarize_arm(nat_acc);
+        let (pas_slip, pas_val) = summarize_arm(pas_acc);
+        let slip_ratio = if nat_slip > 0.0 {
+            pas_slip / nat_slip
+        } else if pas_slip == 0.0 {
+            1.0
+        } else {
+            f64::INFINITY
+        };
+        json!({
+            "cohort": name,
+            "native": nat_val,
+            "passive": pas_val,
+            "passive_over_native_slip_ratio": slip_ratio,
+        })
+    };
+
+    let run_horizon = |steps: u64| -> Result<(Value, bool, bool)> {
+        let mut w_native = w0.clone();
+        let mut w_passive = w0.clone();
+        w_native.life.track_stroke_telemetry = true;
+        w_passive.life.track_stroke_telemetry = true;
+        let mut nat_acc: BTreeMap<u64, ArmOrgAcc> =
+            tracked.keys().map(|&id| (id, ArmOrgAcc::default())).collect();
+        let mut pas_acc: BTreeMap<u64, ArmOrgAcc> =
+            tracked.keys().map(|&id| (id, ArmOrgAcc::default())).collect();
+
+        for _ in 1..=steps {
+            zero_all_motors(&mut w_passive);
+            sim(w_native.step())?;
+            sim(w_passive.step())?;
+
+            for (w_arm, acc_map) in [(&w_native, &mut nat_acc), (&w_passive, &mut pas_acc)] {
+                for ev in &w_arm.life.last_step_paid_strokes {
+                    if let Some(a) = acc_map.get_mut(&ev.org_id) {
+                        a.motor_atp_uj += ev.paid_uj;
+                    }
+                }
+                for a in acc_map.values_mut() {
+                    a.survived = false;
+                }
+                for o in &w_arm.life.organisms {
+                    if let (Some(init), Some(a)) = (tracked.get(&o.id), acc_map.get_mut(&o.id)) {
+                        a.survived = true;
+                        a.cum_dx += o.step_vel_ms[0] * DT_PHYS;
+                        a.cum_dy += o.step_vel_ms[1] * DT_PHYS;
+                        a.fluid_slip_ms = o.fluid_slip_ms;
+                        a.active_speed_ms = o.active_speed_ms;
+                        a.force = o.force();
+                        a.contact_force = o.contact_force;
+                        a.fix_delta = ((o.fixed as f64) + o.fix_residue0()) - init.init_fix;
+                    }
+                }
+            }
+        }
+        let nat_ok = w_native.audit().is_ok() && w_native.ledger.totals() == w_native.initial;
+        let pas_ok = w_passive.audit().is_ok() && w_passive.ledger.totals() == w_passive.initial;
+        let out = json!({
+            "zero_force": summarize_cohort("zero_force", &|t| t.cohort == ForceCohort::Zero, &nat_acc, &pas_acc),
+            "weak_force": summarize_cohort("weak_force", &|t| t.cohort == ForceCohort::Weak, &nat_acc, &pas_acc),
+            "strong_force": summarize_cohort("strong_force", &|t| t.cohort == ForceCohort::Strong, &nat_acc, &pas_acc),
+            "canon_32": summarize_cohort("canon_32", &|t| t.in_canon_32, &nat_acc, &pas_acc),
+        });
+        Ok((out, nat_ok, pas_ok))
+    };
+
+    let (snap_1t, nat_ok_1t, pas_ok_1t) = run_horizon(1)?;
+    let (snap_8t, nat_ok_8t, pas_ok_8t) = run_horizon(8)?;
+    let summary = json!({
+        "ckpt": ckpt.display().to_string(),
+        "ckpt_blake3": ckpt_blake3,
+        "tick": w0.tick,
+        "seed": w0.seed,
+        "tracked_aquatic_live": tracked.len(),
+        "canon_32_count": canon_set.len(),
+        "audit_zero_drift": {
+            "1t_native": nat_ok_1t,
+            "1t_passive": pas_ok_1t,
+            "8t_native": nat_ok_8t,
+            "8t_passive": pas_ok_8t,
+        },
+        "1t": snap_1t,
+        "8t": snap_8t,
+    });
+    save(out_dir, "s27_replay.json", &summary)?;
+    println!("=== Seed Replay Summary (tick={}, tracked={}) ===", w0.tick, tracked.len());
+    for (hz, snap) in [("1t", &summary["1t"]), ("8t", &summary["8t"])] {
+        for cname in ["zero_force", "weak_force", "strong_force", "canon_32"] {
+            let c = &snap[cname];
+            let nat = &c["native"];
+            let pas = &c["passive"];
+            println!(
+                "{} {:12} n={:4} | nat(slip={:.5} disp={:+.6} atp={:6} fix={:.2} maxf={:.4}) | pas(slip={:.5} disp={:+.6} atp={:2} fix={:.2} maxf={:.4}) | ratio={:.4}",
+                hz,
+                cname,
+                nat["count"].as_u64().unwrap_or(0),
+                nat["fluid_slip_mean_ms"].as_f64().unwrap_or(0.0),
+                nat["signed_disp_mean_m"].as_f64().unwrap_or(0.0),
+                nat["total_motor_atp_uj"].as_i64().unwrap_or(0),
+                nat["total_fix_delta"].as_f64().unwrap_or(0.0),
+                nat["max_force"].as_f64().unwrap_or(0.0),
+                pas["fluid_slip_mean_ms"].as_f64().unwrap_or(0.0),
+                pas["signed_disp_mean_m"].as_f64().unwrap_or(0.0),
+                pas["total_motor_atp_uj"].as_i64().unwrap_or(0),
+                pas["total_fix_delta"].as_f64().unwrap_or(0.0),
+                pas["max_force"].as_f64().unwrap_or(0.0),
+                c["passive_over_native_slip_ratio"].as_f64().unwrap_or(0.0),
+            );
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

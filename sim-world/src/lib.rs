@@ -27,6 +27,11 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 pub const CANONICAL_SEED: u64 = 20261126;
+pub const PATHO_HOST_CADENCE_TICKS: u64 = 16;
+pub const PATHO_FIELD_CADENCE_TICKS: u64 = 16;
+pub const PATHO_FIELD_DIFFUSIVITY: f64 = 0.06;
+pub const PATHO_FIELD_RATE_MODE: &str = "per_call_16t_baseline";
+pub const PATHO_HIJACK_FLOOR_MODE: &str = "structural_plus_2";
 
 struct AdvectEdgeGeom {
     frame: Vec<([f64; 3], [f64; 3])>,
@@ -140,6 +145,12 @@ pub struct World {
     /// Complete lossless list of all ecological and viral-lethal deaths processed in the latest `World::step()`.
     #[serde(skip)]
     pub last_step_deaths: Vec<sim_life::DeathRecord>,
+    #[serde(skip)]
+    pub patho_missing_death_origins: u64,
+    #[serde(skip)]
+    pub patho_host_updates_run: u64,
+    #[serde(skip)]
+    pub patho_field_updates_run: u64,
 }
 
 impl World {
@@ -254,6 +265,9 @@ impl World {
             faulted: false,
             patho_clade_log: None,
             last_step_deaths: Vec::new(),
+            patho_missing_death_origins: 0,
+            patho_host_updates_run: 0,
+            patho_field_updates_run: 0,
         };
         world.refresh_env(0);
         world.audit()?;
@@ -316,6 +330,9 @@ impl World {
             faulted: false,
             patho_clade_log: None,
             last_step_deaths: Vec::new(),
+            patho_missing_death_origins: 0,
+            patho_host_updates_run: 0,
+            patho_field_updates_run: 0,
         };
         world.refresh_env(0);
         world.life.align_benchmark_habitat_from_env(&world.env_buf);
@@ -522,6 +539,7 @@ impl World {
                     self.life
                         .deposit_detritus_at(death_c, pos, host_det, rho, &env);
                 } else {
+                    self.patho_missing_death_origins += 1;
                     self.life.deposit_bed_detritus(death_c, host_det);
                 }
             }
@@ -608,6 +626,7 @@ impl World {
     }
 
     fn step_patho_hosts(&mut self, t: u64) -> Result<(), &'static str> {
+        self.patho_host_updates_run += 1;
         let need_uv = self.patho.has_any_viral_mass();
         let (slow_hosts, uv_values): (Vec<(usize, bool)>, Vec<f64>) =
             if self.patho_clade_log.is_none() {
@@ -880,6 +899,7 @@ impl World {
     }
 
     fn step_patho_field(&mut self, t: u64, diffusivity: f64) -> Result<(), &'static str> {
+        self.patho_field_updates_run += 1;
         if self.patho.field.total_mass() > 0
             || self.patho.arena.active_count() >= (protocol::STRAIN_CAP * 7) / 8
         {
@@ -1185,13 +1205,16 @@ impl World {
                 self.ocean_chem.step_fvm(&self.geo, t);
             }
         }
-        if t % 16 == 0 {
-            let _span = tracing::trace_span!("patho_coupled").entered();
+        if t % PATHO_HOST_CADENCE_TICKS == 0 {
+            let _span = tracing::trace_span!("patho_hosts").entered();
             if let Err(e) = self.step_patho_hosts(t) {
                 self.faulted = true;
                 return Err(e);
             }
-            if let Err(e) = self.step_patho_field(t, 0.06) {
+        }
+        if t % PATHO_FIELD_CADENCE_TICKS == 0 {
+            let _span = tracing::trace_span!("patho_field").entered();
+            if let Err(e) = self.step_patho_field(t, PATHO_FIELD_DIFFUSIVITY) {
                 self.faulted = true;
                 return Err(e);
             }
@@ -1722,6 +1745,9 @@ pub mod legacy_v3 {
                 faulted: false,
                 patho_clade_log: None,
                 last_step_deaths: Vec::new(),
+                patho_missing_death_origins: 0,
+                patho_host_updates_run: 0,
+                patho_field_updates_run: 0,
             };
             (world, notes)
         }
@@ -1799,6 +1825,9 @@ pub mod legacy_v4 {
                 faulted: false,
                 patho_clade_log: None,
                 last_step_deaths: Vec::new(),
+                patho_missing_death_origins: 0,
+                patho_host_updates_run: 0,
+                patho_field_updates_run: 0,
             };
             (world, notes)
         }
@@ -2533,41 +2562,43 @@ mod tests {
         assert_eq!(w.audit(), Ok(()));
     }
 
+    fn test_prep_deep_world(w: &mut World) -> (usize, f64) {
+        w.life.mutations_enabled = false;
+        let sea = w.geo.sea_level_m(w.tick);
+        let deep_cell = (0..CELLS)
+            .min_by(|&a, &b| {
+                w.geo
+                    .elevation_m(a, w.tick)
+                    .total_cmp(&w.geo.elevation_m(b, w.tick))
+            })
+            .unwrap();
+        let elev = w.geo.elevation_m(deep_cell, w.tick);
+        let z_mid = elev + (0.5 * (sea - elev)).max(2.0);
+        let drained: Vec<_> = w.life.organisms.drain(..).collect();
+        for o in drained {
+            if o.biomass > 0 {
+                w.ledger
+                    .transfer(Pool::Living, Pool::Detritus, Species::Organic, o.biomass)
+                    .unwrap();
+                w.life.deposit_bed_detritus(deep_cell, o.biomass);
+            }
+        }
+        for c in 0..CELLS {
+            if c != deep_cell {
+                let b = w.life.bed_detritus(c);
+                if b > 0 {
+                    w.life.debit_bed_detritus(c, b);
+                    w.life.deposit_bed_detritus(deep_cell, b);
+                }
+            }
+        }
+        assert!(w.life.bed_detritus(deep_cell) >= 200);
+        (deep_cell, z_mid)
+    }
+
     #[test]
     fn host_clearance_and_queued_death_route_3d_while_ninth_strain_eviction_stays_cell_level() {
-        let prep_deep_world = |w: &mut World| -> (usize, f64) {
-            w.life.mutations_enabled = false;
-            let sea = w.geo.sea_level_m(w.tick);
-            let deep_cell = (0..CELLS)
-                .min_by(|&a, &b| {
-                    w.geo
-                        .elevation_m(a, w.tick)
-                        .total_cmp(&w.geo.elevation_m(b, w.tick))
-                })
-                .unwrap();
-            let elev = w.geo.elevation_m(deep_cell, w.tick);
-            let z_mid = elev + (0.5 * (sea - elev)).max(2.0);
-            let drained: Vec<_> = w.life.organisms.drain(..).collect();
-            for o in drained {
-                if o.biomass > 0 {
-                    w.ledger
-                        .transfer(Pool::Living, Pool::Detritus, Species::Organic, o.biomass)
-                        .unwrap();
-                    w.life.deposit_bed_detritus(deep_cell, o.biomass);
-                }
-            }
-            for c in 0..CELLS {
-                if c != deep_cell {
-                    let b = w.life.bed_detritus(c);
-                    if b > 0 {
-                        w.life.debit_bed_detritus(c, b);
-                        w.life.deposit_bed_detritus(deep_cell, b);
-                    }
-                }
-            }
-            assert!(w.life.bed_detritus(deep_cell) >= 200);
-            (deep_cell, z_mid)
-        };
+        let prep_deep_world = test_prep_deep_world;
         let mut g5 = sim_life::development::anguilliform_swimmer_fixture();
         g5.loci.retain(|l| l.innovation < 2);
 
@@ -2744,6 +2775,92 @@ mod tests {
         let remin_delta_die = (w_c.life.bed_remineralized - remin_before_die) as i64;
         assert_eq!(w_c.life.bed_detritus(deep_c) + remin_delta_die, bed_before_die);
         assert_eq!(w_c.audit(), Ok(()));
+    }
+
+    #[test]
+    fn normal_step_deaths_always_carry_origins_and_field_decay_defers_labile() {
+        // 1. Ecological starvation death with latent load during normal stepping + post-tick
+        //    checkpoint roundtrip must record ZERO missing origins.
+        let mut w = World::new(CANONICAL_SEED).unwrap();
+        let (deep_c, z_c) = test_prep_deep_world(&mut w);
+        let g5 = sim_life::development::anguilliform_swimmer_fixture();
+        let fid = w
+            .life
+            .inject_detrital_founder(&mut w.ledger, w.tick, deep_c, [0.1, 0.1, z_c], g5, 5, 24)
+            .unwrap();
+        let mut st = sim_patho::MobileStrain::new_excised(0, 0, 0xCAFE_BABE_1122_3344, 0, [None, None]);
+        st.hijack_rate = 0.0;
+        st.burst_threshold = 200;
+        st.latency_prob = 1.0;
+        st.stress_excision_threshold = 2.0;
+        let sid = w.patho.arena.insert_custom(st).unwrap();
+        w.life.debit_bed_detritus(deep_c, 10);
+        w.patho
+            .inoculate_host(fid, sid, 10, true, Pool::Detritus, &mut w.ledger)
+            .unwrap();
+        w.last_registered_host_id = fid;
+
+        let mut died = false;
+        for _ in 0..32 {
+            if let Some(o) = w.life.organisms.iter_mut().find(|o| o.id == fid) {
+                o.oxidized = o.oxidized.max(400);
+                o.atp_uj = o.atp_uj.max(2_000_000);
+                o.position[2] = z_c;
+                o.mechanics.translate([0.0, 0.0, z_c - o.mechanics.center()[2]]);
+            }
+            w.step().unwrap();
+            if !w.life.organisms.iter().any(|o| o.id == fid) {
+                died = true;
+                break;
+            }
+        }
+        assert!(died, "expected ecological senescence death within 32 ticks");
+        assert_eq!(w.patho_missing_death_origins, 0);
+        assert_eq!(w.audit(), Ok(()));
+
+        // Checkpoint serialize -> deserialize at end-of-tick boundary preserves 0 missing origins.
+        let bytes = bincode::serialize(&w).unwrap();
+        let mut restored: World = bincode::deserialize(&bytes).unwrap();
+        restored.step().unwrap();
+        assert_eq!(restored.patho_missing_death_origins, 0);
+        assert_eq!(restored.audit(), Ok(()));
+
+        // 2. Extracellular field decay/overflow credits `cell_detritus` with ZERO immediate `cell_labile` credit.
+        let mut wf = World::new(CANONICAL_SEED).unwrap();
+        let (cell_f, _) = test_prep_deep_world(&mut wf);
+        let mut s_f = sim_patho::MobileStrain::new_excised(0, 0, 0x1122_3344_5566_7788, 0, [None, None]);
+        s_f.hijack_rate = 0.0;
+        let sid_f = wf.patho.arena.insert_custom(s_f).unwrap();
+        let m_dep = wf.life.bed_detritus(cell_f).min(200);
+        assert!(m_dep >= 200);
+        wf.life.debit_bed_detritus(cell_f, m_dep);
+        let ov = wf
+            .patho
+            .field
+            .deposit_from_pool(
+                Pool::Detritus,
+                cell_f,
+                sid_f,
+                m_dep,
+                &mut wf.ledger,
+                Some(&mut wf.patho.arena),
+            )
+            .unwrap();
+        assert_eq!(ov, 0);
+        wf.patho_env_buf[cell_f].uv_transmittance = 1.0;
+        wf.life.zero_cell_labile_at(cell_f);
+        let det_before: i64 = wf.life.cell_detritus.iter().sum();
+        let lab_before: i64 = wf.life.cell_labile.iter().sum();
+        let p_before = wf.patho.field.total_mass();
+        wf.step_patho_field(16, 0.06).unwrap();
+        let p_after = wf.patho.field.total_mass();
+        let det_after: i64 = wf.life.cell_detritus.iter().sum();
+        let lab_after: i64 = wf.life.cell_labile.iter().sum();
+        let decayed = p_before - p_after;
+        assert!(decayed > 0, "expected field decay > 0 from {m_dep} umol");
+        assert_eq!(det_after - det_before, decayed);
+        assert_eq!(lab_after, lab_before);
+        assert_eq!(wf.audit(), Ok(()));
     }
 
     #[test]
