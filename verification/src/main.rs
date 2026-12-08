@@ -4230,26 +4230,31 @@ fn dissect_step1q(w0: &World) -> Value {
                 };
                 org_turn += turn_raw.abs();
                 cpg.step_intero(drive_raw, turn_raw, s.reserves, sim_life::mechanics::DT);
-                let stroke = cpg.amplitude * muscle_gain;
-                let (act_scale, active_stroke) = if arm_mode == 0 {
-                    let (paid, gain) =
-                        sim_life::compute_funded_actuation(stroke, n_act, replay_atp_uj);
-                    replay_atp_uj -= paid;
-                    paid_atp_org += paid;
-                    (muscle_gain * gain, stroke * gain)
+                let funded = if arm_mode == 0 {
+                    let f = sim_life::compute_funded_actuation_with_turn(
+                        cpg.amplitude,
+                        muscle_gain,
+                        cpg.turn,
+                        n_act,
+                        replay_atp_uj,
+                    );
+                    replay_atp_uj -= f.paid_uj;
+                    paid_atp_org += f.paid_uj;
+                    f
                 } else {
-                    (muscle_gain, stroke)
-                };
-                let turn_bias = if active_stroke > 1e-6 {
-                    sim_life::mechanics::BEND_GAIN * 0.65 * cpg.turn * act_scale
-                } else {
-                    0.0
+                    sim_life::compute_funded_actuation_with_turn(
+                        cpg.amplitude,
+                        muscle_gain,
+                        cpg.turn,
+                        n_act,
+                        i64::MAX,
+                    )
                 };
                 let (delta, _yaw, _fwd, z_lo, z_hi) = body.step_3d_driven_cpg_bounds(
                     &o.graph,
                     &cpg.outputs,
-                    act_scale,
-                    turn_bias,
+                    funded.act_scale,
+                    funded.turn_bias,
                     &step_env,
                 );
                 if z_hi - z_lo < 4.0 {

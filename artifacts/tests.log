@@ -1,8 +1,8 @@
-   Compiling world-server v0.1.0 (C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\world-server)
-   Compiling sim-world v0.1.0 (C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\sim-world)
    Compiling sim-life v0.1.0 (C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\sim-life)
+   Compiling sim-world v0.1.0 (C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\sim-world)
+   Compiling world-server v0.1.0 (C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\world-server)
    Compiling verification v0.1.0 (C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\verification)
-    Finished `release` profile [optimized + debuginfo] target(s) in 2m 29s
+    Finished `release` profile [optimized + debuginfo] target(s) in 3m 07s
      Running unittests src\lib.rs (target\release\build\protocol/18fcbe773fd9cdc3\out\protocol-18fcbe773fd9cdc3.exe)
 
 running 4 tests
@@ -34,11 +34,11 @@ test tests::ten_year_weather_invariance ... ok
 test tests::thread_determinism_1_4_16 ... ok
 test tests::tsunami_wave_speed_matches_shallow_water ... ok
 
-test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.36s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.65s
 
      Running unittests src\lib.rs (target\release\build\sim-life/01f77e6bf2060904\out\sim_life-01f77e6bf2060904.exe)
 
-running 213 tests
+running 214 tests
 test brain::tests::brain_avx2_0ulp_parity_with_scalar ... ok
 test brain::tests::brain_coherent_optical_polarity_and_normalized_scalar_turn ... ok
 test brain::tests::efference_copy_in_unpredictable_replay ... ok
@@ -132,6 +132,7 @@ test competition_tests::suspended_wet_wound_regeneration_cannot_draw_bed_detritu
 test competition_tests::sync_patches_evenly_distributes_remainder_across_distinct_patches ... ok
 test competition_tests::taxis_yoked_pi_rotated_control_eliminates_scalar_orthokinesis_leak ... ok
 test competition_tests::terrestrial_photosynthesis_uses_fresh_or_intertidal_np_not_ocean_cell_np ... ok
+test competition_tests::tiny_stroke_steering_quadratic_budget_sweep_and_controls ... ok
 test competition_tests::top_down_beer_lambert_non_retroactive_and_exact_energy_balance ... ok
 test competition_tests::umwelt_invariance_for_bioluminescence_and_larval_quiescence ... ok
 test competition_tests::unmineralized_prey_has_zero_mineral_armor_and_gut_pays_maintenance ... ok
@@ -253,7 +254,7 @@ test tests::taxis_assay_and_clade_isolation_helpers ... ok
 test tests::thread_count_determinism_and_saturated_fixture ... ok
 test tests::zero_input_cannot_bootstrap ... ok
 
-test result: ok. 213 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 119.14s
+test result: ok. 214 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 127.43s
 
      Running unittests src\lib.rs (target\release\build\sim-patho/a31785fa73fc570d\out\sim_patho-a31785fa73fc570d.exe)
 
@@ -307,7 +308,7 @@ test tests::virus_empty_worlds_match_immune_upkeep_and_memory_decay_regardless_o
 test tests::whole_world_0ulp_parity_scalar_sse2_avx2 ... ok
 test tests::world_conservation_and_patho_integration ... ok
 
-test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.51s
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.33s
 
      Running unittests src\lib.rs (target\release\build\verification/c78df3149acf654c\out\verification-c78df3149acf654c.exe)
 
@@ -331,7 +332,7 @@ test tests::dissect_validator_rejects_zero_founder_treatment_and_skipped_probe .
 test tests::empty_tissue_stratum_emits_null_and_zero_contributing_seeds ... ok
 test tests::gate2c_viral_persistence_rejects_commensal_only_and_detects_extinction_gaps ... ok
 
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
 
      Running unittests src\lib.rs (target\release\build\world-server/33b78e55151e5335\out\world_server-33b78e55151e5335.exe)
 
@@ -347,7 +348,7 @@ test history::tests::v4_and_v3_legacy_checkpoints_with_populated_infected_hosts_
 test history::tests::v5_pack_and_unpack_roundtrip_has_empty_provenance ... ok
 test history::tests::v5_resume_preserves_clearance_salvage_remainder_bit_identically_and_rejects_invalid_rem ... ok
 
-test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.45s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.34s
 
      Running unittests src\main.rs (target\release\build\world-server/93bcc1acdf42a35e\out\world_server-93bcc1acdf42a35e.exe)
 

@@ -164,7 +164,8 @@ impl SegmentCpg {
         } else {
             p_next.rem_euclid(std::f64::consts::TAU)
         };
-        self.amplitude = fast_tanh(2.5 * d);
+        let amp = fast_tanh(2.5 * d).clamp(0.0, 1.0);
+        self.amplitude = amp;
         self.turn = if turn.is_finite() { turn.clamp(-1.0, 1.0) } else { 0.0 };
         // Exact angle-addition recurrence for `sin(phase - i * phase_lag)`: 1 sincos
         // instead of `N_CPG` separate `libm::sin` calls per tick.
@@ -174,9 +175,8 @@ impl SegmentCpg {
         } else {
             libm::sincos(self.phase_lag)
         };
-        let amp = self.amplitude;
         for out in &mut self.outputs {
-            *out = (amp * s).clamp(-1.0, 1.0);
+            *out = (amp * s).clamp(-amp, amp);
             let next_s = s * cl - c * sl;
             let next_c = c * cl + s * sl;
             s = next_s;

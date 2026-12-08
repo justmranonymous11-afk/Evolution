@@ -429,24 +429,157 @@ fn wrap_tau_exact(x: f64) -> f64 {
     }
 }
 
-/// Shared live/assay ATP-funded muscular actuation curve: avoids zeroing legitimate sub-uJ
-/// swimming strokes (`< 1 uJ`) while strictly enforcing `>= 1 uJ` integer ATP payment (`0` free work).
-#[inline]
-pub fn compute_funded_actuation(stroke: f64, n_act: usize, avail_atp_uj: i64) -> (i64, f64) {
-    if stroke <= 1e-6 || n_act < 2 || avail_atp_uj <= 0 {
-        return (0, 0.0);
+/// ATP-funded muscular drive + bilateral steering allocation under a single quadratic effort budget.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FundedActuation {
+    pub paid_uj: i64,
+    pub funded_amp: f64,
+    pub drive_amp: f64,
+    pub turn_amp: f64,
+    pub act_scale: f64,
+    pub turn_bias: f64,
+}
+
+impl FundedActuation {
+    #[inline]
+    pub const fn zero() -> Self {
+        Self {
+            paid_uj: 0,
+            funded_amp: 0.0,
+            drive_amp: 0.0,
+            turn_amp: 0.0,
+            act_scale: 0.0,
+            turn_bias: 0.0,
+        }
+    }
+}
+
+/// Exact greatest IEEE-754 `f64` value strictly less than or equal to non-negative integer `x`.
+/// Needed at large `i64` (e.g. `i64::MAX`, whose `as f64` rounds up to `2^63`).
+#[inline(always)]
+fn i64_to_f64_floor(x: i64) -> f64 {
+    debug_assert!(x >= 0);
+    let f = x as f64;
+    if f >= 9_223_372_036_854_775_808.0 || (f as i64) > x {
+        f64::from_bits(f.to_bits() - 1)
+    } else {
+        f
+    }
+}
+
+#[inline(always)]
+fn solve_funded_amp(stroke: f64, n_act: usize, avail_atp_uj: i64) -> Option<(i64, f64)> {
+    if !stroke.is_finite() || stroke <= 1e-6 || n_act < 2 || avail_atp_uj <= 0 {
+        return None;
     }
     let n_c = n_act.min(MAX_NODES);
-    let v = 600.0 * stroke * stroke * SQRT_U8[n_c];
-    let desired = if v > 0.0 && v < 4_503_599_627_370_496.0 {
-        let t = v as i64;
-        if (t as f64) < v { t + 1 } else { t.max(1) }
+    let k = 600.0 * SQRT_U8[n_c];
+    let v = k * (stroke * stroke);
+    let (paid, mut funded_amp) = if !v.is_finite() || v >= 9_223_372_036_854_775_808.0 {
+        let paid = avail_atp_uj;
+        let paid_f = i64_to_f64_floor(paid);
+        (paid, stroke.min(sqrt_nonneg_exact(paid_f / k)))
     } else {
-        (libm::ceil(v) as i64).max(1)
+        let desired = if v > 0.0 && v < 4_503_599_627_370_496.0 {
+            let t = v as i64;
+            if (t as f64) < v { t + 1 } else { t.max(1) }
+        } else {
+            (libm::ceil(v) as i64).max(1)
+        };
+        let paid = avail_atp_uj.min(desired);
+        let amp = if paid < desired {
+            let paid_f = i64_to_f64_floor(paid);
+            stroke.min(sqrt_nonneg_exact(paid_f / k))
+        } else {
+            stroke
+        };
+        (paid, amp)
     };
-    let paid = avail_atp_uj.min(desired);
-    let gain = paid as f64 / desired as f64;
-    (paid, gain)
+    let paid_f = i64_to_f64_floor(paid);
+    while funded_amp > 0.0 && k * (funded_amp * funded_amp) > paid_f {
+        funded_amp = f64::from_bits(funded_amp.to_bits() - 1);
+    }
+    Some((paid, funded_amp))
+}
+
+/// Shared live/assay ATP-funded muscular actuation curve: avoids zeroing legitimate sub-uJ
+/// swimming strokes (`< 1 uJ`) while scaling amplitude with the exact quadratic ATP budget `sqrt(paid / k)`.
+#[inline]
+pub fn compute_funded_actuation(stroke: f64, n_act: usize, avail_atp_uj: i64) -> (i64, f64) {
+    let Some((paid, funded_amp)) = solve_funded_amp(stroke, n_act, avail_atp_uj) else {
+        return (0, 0.0);
+    };
+    let mut scale = (funded_amp / stroke).min(1.0);
+    while scale > 0.0 && stroke * scale > funded_amp {
+        scale = f64::from_bits(scale.to_bits() - 1);
+    }
+    (paid, scale)
+}
+
+/// Amplitude-coupled quadratic command budget `k * (drive_amp^2 + turn_amp^2) <= paid_uj` shared
+/// identically across live Phase 5, sensory-shuffling `taxis_assay`, and `exp2` native replay.
+///
+/// Exact-zero ATP / unfunded / rejected calls (`paid_uj == 0`) return `FundedActuation::zero()`
+/// with canonical `+0.0` (`0x0`) across every float field (`funded_amp`, `drive_amp`, `turn_amp`,
+/// `act_scale`, `turn_bias`). For funded calls (`paid_uj > 0`), `turn_amp` and `turn_bias` preserve
+/// the IEEE-754 sign bit of `cpg_turn` whenever `cpg_turn` is nonzero and finite (giving bitwise
+/// sign-flip mirror antisymmetry including signed-zero subnormal underflow), while exact-zero or
+/// non-finite `cpg_turn` canonicalizes `turn_amp` and `turn_bias` to `+0.0` (`0x0`).
+#[inline]
+pub fn compute_funded_actuation_with_turn(
+    cpg_amp: f64,
+    muscle_gain: f64,
+    cpg_turn: f64,
+    n_act: usize,
+    avail_atp_uj: i64,
+) -> FundedActuation {
+    if !cpg_amp.is_finite()
+        || !muscle_gain.is_finite()
+        || cpg_amp <= 1e-12
+        || muscle_gain <= 0.0
+    {
+        return FundedActuation::zero();
+    }
+    let stroke = cpg_amp * muscle_gain;
+    let Some((paid_uj, funded_amp)) = solve_funded_amp(stroke, n_act, avail_atp_uj) else {
+        return FundedActuation::zero();
+    };
+    let u = if cpg_turn.is_finite() {
+        cpg_turn.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let (drive_amp, turn_amp) = if u == 0.0 {
+        (funded_amp, 0.0)
+    } else {
+        let k = 600.0 * SQRT_U8[n_act.min(MAX_NODES)];
+        let paid_f = i64_to_f64_floor(paid_uj);
+        let mut d = funded_amp / sqrt_nonneg_exact(1.0 + u * u);
+        let mut t = d * u;
+        while d > 0.0 && k * (d * d + t * t) > paid_f {
+            d = f64::from_bits(d.to_bits() - 1);
+            t = d * u;
+        }
+        (d, t)
+    };
+    let mut act_scale = drive_amp / cpg_amp;
+    while act_scale > 0.0 && cpg_amp * act_scale > drive_amp {
+        act_scale = f64::from_bits(act_scale.to_bits() - 1);
+    }
+    let turn_abs = turn_amp.abs();
+    let mut tb_mag = STEER_GAIN * turn_abs;
+    while tb_mag > 0.0 && tb_mag / STEER_GAIN > turn_abs {
+        tb_mag = f64::from_bits(tb_mag.to_bits() - 1);
+    }
+    let turn_bias = f64::from_bits(tb_mag.to_bits() | (turn_amp.to_bits() & (1u64 << 63)));
+    FundedActuation {
+        paid_uj,
+        funded_amp,
+        drive_amp,
+        turn_amp,
+        act_scale,
+        turn_bias,
+    }
 }
 
 fn update_cell_u_shear(sg: &sphere::SphereGrid, cells: &[EnvCell], out: &mut Vec<f64>) {
@@ -6536,7 +6669,7 @@ pub fn count_isolated_clades(organisms: &[Organism], delta_compat: f64) -> usize
 }
 
 /// Bilateral steering gain: hinge-bias radians per unit CPG `turn` (mirrored hinges get mirrored bias).
-const STEER_GAIN: f64 = BEND_GAIN * 0.65;
+pub const STEER_GAIN: f64 = BEND_GAIN * 0.65;
 
 /// Muscular force capacity in `[0, 1)` from the expressed muscle tissue fraction.
 fn muscle_capacity(muscle: f64) -> f64 {
@@ -6784,7 +6917,7 @@ pub fn taxis_assay_cohort_split_eta(
 
 /// Full-modality-isolated variant of [`taxis_assay_cohort_split_eta`] allowing independent toggles
 /// for position-dependent `light_scalar_on` and `chem_scalar_on` channels alongside live funded
-/// actuation (`compute_funded_actuation`).
+/// actuation (`compute_funded_actuation_with_turn`).
 #[allow(clippy::too_many_arguments)]
 pub fn taxis_assay_cohort_split_eta_ext(
     organisms: &[Organism],
@@ -6994,7 +7127,7 @@ pub fn taxis_assay_cohort_split_eta_ext(
                 s.temperature_k = 291.0;
 
                 let before_intero = brain.prev_intero;
-                let mut stroke = cpg.amplitude * muscle_gain;
+                let stroke = cpg.amplitude * muscle_gain;
                 let spend = 0.00045 * stroke;
                 sim_reserves = (sim_reserves + gain_f - spend).clamp(0.05, 0.98);
                 s.reserves = sim_reserves;
@@ -7024,20 +7157,19 @@ pub fn taxis_assay_cohort_split_eta_ext(
                 let drive = cur_act[0] * neural_rec;
                 let turn = cur_act[1] * neural_rec;
                 cpg.step_intero(drive, turn, s.reserves, DT);
-                stroke = cpg.amplitude * muscle_gain;
-                let (paid, gain) = compute_funded_actuation(stroke, n_act, assay_atp_uj);
-                assay_atp_uj -= paid;
-                let act_scale = muscle_gain * gain;
-                let turn_bias = if stroke * gain > 1e-6 {
-                    STEER_GAIN * cpg.turn * act_scale
-                } else {
-                    0.0
-                };
+                let funded = compute_funded_actuation_with_turn(
+                    cpg.amplitude,
+                    muscle_gain,
+                    cpg.turn,
+                    n_act,
+                    assay_atp_uj,
+                );
+                assay_atp_uj -= funded.paid_uj;
                 let (delta, yaw_opt, fwd_c) = body.step_3d_driven_cpg(
                     &org.graph,
                     &cpg.outputs,
-                    act_scale,
-                    turn_bias,
+                    funded.act_scale,
+                    funded.turn_bias,
                     &env,
                 );
                 let step_xy = libm::sqrt(delta[0] * delta[0] + delta[1] * delta[1]);
@@ -13560,15 +13692,20 @@ impl Life {
                                 let turn = o.action_vec[1] * neural_rec;
                                 o.cpg.step_intero(drive, turn, 0.0, DT);
                                 let n_act = o.nodes.min(o.graph.nodes.len()).min(MAX_NODES);
-                                let stroke = o.cpg.amplitude * muscle_gain;
-                                let (paid, gain) = compute_funded_actuation(stroke, n_act, o.atp_uj);
-                                o.atp_uj -= paid;
-                                chunk_spent += paid;
-                                o.force = stroke * gain;
-                                if track_strokes && paid > 0 {
+                                let funded = compute_funded_actuation_with_turn(
+                                    o.cpg.amplitude,
+                                    muscle_gain,
+                                    o.cpg.turn,
+                                    n_act,
+                                    o.atp_uj,
+                                );
+                                o.atp_uj -= funded.paid_uj;
+                                chunk_spent += funded.paid_uj;
+                                o.force = funded.funded_amp;
+                                if track_strokes && funded.paid_uj > 0 {
                                     local_strokes.push(PaidStrokeEvent {
                                         org_id: o.id,
-                                        paid_uj: paid,
+                                        paid_uj: funded.paid_uj,
                                         nodes: o.nodes.min(255) as u8,
                                         anchored: o.sessile_anchored,
                                         muscle_ge_008: o.expr.muscle >= 0.08,
@@ -13668,8 +13805,8 @@ impl Life {
                                     None
                                 };
 
-                                let act_scale = muscle_gain * gain;
-                                let turn_bias = STEER_GAIN * o.cpg.turn * act_scale;
+                                let act_scale = funded.act_scale;
+                                let turn_bias = funded.turn_bias;
                                 let legged_info = if on_dry_land && env.elevation_m.is_finite() {
                                     o.mechanics.legged_dispatch_info(&o.graph, n_act)
                                 } else {
@@ -13678,7 +13815,7 @@ impl Life {
                                 let global_idx = (base_org_idx + idx) as u32;
                                 if let Some(quad_opt) = legged_info {
                                     let phase = o.cpg.phase;
-                                    let amp = (stroke * gain).clamp(0.0, 1.0);
+                                    let amp = funded.drive_amp.clamp(0.0, 1.0);
                                     if pairing_enabled && use_quad {
                                         if let Some((lkey, lsig)) = quad_opt {
                                             if let Some(td) = t_disp0 {
@@ -27629,7 +27766,9 @@ mod competition_tests {
         assert_eq!(compute_funded_actuation(sub_stroke, 4, 0), (0, 0.0));
         assert_eq!(compute_funded_actuation(0.0, 4, 68_149), (0, 0.0));
         assert_eq!(compute_funded_actuation(sub_stroke, 1, 68_149), (0, 0.0));
-        assert_eq!(compute_funded_actuation(0.5, 4, 150), (150, 0.5));
+        let (p_half, g_half) = compute_funded_actuation(0.5, 4, 150);
+        assert_eq!(p_half, 150);
+        assert!((g_half - libm::sqrt(0.5)).abs() < 1e-12, "g_half={g_half}");
 
         // 2. Assay ATP funding parity: zero-ATP zero-surplus clone must remain unactuated vs funded clone.
         let g_sw = development::anguilliform_swimmer_fixture();
@@ -27934,6 +28073,835 @@ mod competition_tests {
                 + 2 * child.fermented as i64;
             assert_eq!(clade_inflow - clade_outflow, 0);
         }
+    }
+
+    #[test]
+    fn tiny_stroke_steering_quadratic_budget_sweep_and_controls() {
+        // (a) Algebraic budget invariants, mirror antisymmetry, and cutoff guards.
+        for bad_s in [0.0, 0.9e-6, 1.0e-6, f64::NAN, f64::INFINITY, -0.5] {
+            let f = compute_funded_actuation_with_turn(bad_s, 1.0, 0.85, 5, 100_000);
+            assert_eq!(f, FundedActuation::zero(), "non-zero work for bad stroke {bad_s}");
+        }
+        assert_eq!(
+            compute_funded_actuation_with_turn(0.5, 0.85, 0.85, 1, 100_000),
+            FundedActuation::zero()
+        );
+        assert_eq!(
+            compute_funded_actuation_with_turn(0.5, 0.85, 0.85, 5, 0),
+            FundedActuation::zero()
+        );
+
+        let strokes = [
+            0.0,
+            0.9e-6,
+            1.01e-6,
+            1e-5,
+            1e-4,
+            1e-3,
+            0.01,
+            0.0270,
+            0.0273011,
+            0.0273013,
+            0.0276,
+            0.05,
+            0.2,
+            0.5,
+            0.8,
+        ];
+        let muscle_gain = 0.85;
+        let turn_u = 0.85;
+        let n_act = 5usize;
+        let k_budget = 600.0 * SQRT_U8[n_act];
+
+        for &s in &strokes {
+            let cpg_amp = if s > 0.0 { s / muscle_gain } else { 0.0 };
+            for &atp in &[0i64, 1, 100_000] {
+                let fp = compute_funded_actuation_with_turn(cpg_amp, muscle_gain, turn_u, n_act, atp);
+                let fn_ =
+                    compute_funded_actuation_with_turn(cpg_amp, muscle_gain, -turn_u, n_act, atp);
+                assert_eq!(fp.paid_uj, fn_.paid_uj);
+                assert_eq!(fp.funded_amp.to_bits(), fn_.funded_amp.to_bits());
+                assert_eq!(fp.drive_amp.to_bits(), fn_.drive_amp.to_bits());
+                assert_eq!(fp.act_scale.to_bits(), fn_.act_scale.to_bits());
+                assert_eq!(fp.turn_amp, -fn_.turn_amp);
+                assert_eq!(fp.turn_bias, -fn_.turn_bias);
+                if fp.paid_uj > 0 {
+                    assert_eq!(fp.turn_amp.to_bits(), (-fn_.turn_amp).to_bits());
+                    assert_eq!(fp.turn_bias.to_bits(), (-fn_.turn_bias).to_bits());
+                    let spent_q = k_budget * (fp.drive_amp * fp.drive_amp + fp.turn_amp * fp.turn_amp);
+                    let spent_q_n = k_budget * (fn_.drive_amp * fn_.drive_amp + fn_.turn_amp * fn_.turn_amp);
+                    let paid_f = i64_to_f64_floor(fp.paid_uj);
+                    assert!(
+                        spent_q <= paid_f && spent_q_n <= paid_f,
+                        "strict quadratic budget exceeded: +{spent_q} / -{spent_q_n} > {paid_f} (paid={})",
+                        fp.paid_uj
+                    );
+                    let d_eff_p = cpg_amp * fp.act_scale;
+                    let d_eff_n = cpg_amp * fn_.act_scale;
+                    let t_eff_p = (fp.turn_bias / STEER_GAIN).abs();
+                    let t_eff_n = (fn_.turn_bias / STEER_GAIN).abs();
+                    assert!(d_eff_p <= fp.drive_amp && d_eff_n <= fn_.drive_amp);
+                    assert!(t_eff_p <= fp.turn_amp.abs() && t_eff_n <= fn_.turn_amp.abs());
+                    let spent_eff_p = k_budget * (d_eff_p * d_eff_p + t_eff_p * t_eff_p);
+                    let spent_eff_n = k_budget * (d_eff_n * d_eff_n + t_eff_n * t_eff_n);
+                    assert!(
+                        spent_eff_p <= paid_f && spent_eff_n <= paid_f,
+                        "post-XPBD-scale budget exceeded: +{spent_eff_p} / -{spent_eff_n} > {paid_f}"
+                    );
+                } else {
+                    assert_eq!(fp, FundedActuation::zero());
+                    assert_eq!(fn_, FundedActuation::zero());
+                    assert_eq!(fp.funded_amp.to_bits(), 0);
+                    assert_eq!(fp.drive_amp.to_bits(), 0);
+                    assert_eq!(fp.turn_amp.to_bits(), 0);
+                    assert_eq!(fp.act_scale.to_bits(), 0);
+                    assert_eq!(fp.turn_bias.to_bits(), 0);
+                    assert_eq!(fn_.funded_amp.to_bits(), 0);
+                    assert_eq!(fn_.drive_amp.to_bits(), 0);
+                    assert_eq!(fn_.turn_amp.to_bits(), 0);
+                    assert_eq!(fn_.act_scale.to_bits(), 0);
+                    assert_eq!(fn_.turn_bias.to_bits(), 0);
+                }
+            }
+        }
+        // Strict 0-ULP overshoot regressions (raw + post-XPBD-scale cpg_amp * act_scale & turn_bias / STEER_GAIN).
+        let f_1ul_0 = compute_funded_actuation_with_turn(0.5, 1.0, 0.0, 4, 1);
+        assert_eq!(f_1ul_0.paid_uj, 1);
+        assert_eq!(f_1ul_0.turn_amp, 0.0);
+        assert_eq!(f_1ul_0.turn_bias, 0.0);
+        assert!(
+            1200.0 * (f_1ul_0.drive_amp * f_1ul_0.drive_amp) <= 1.0,
+            "1-ULP overshoot at n_act=4, avail=1: {}",
+            1200.0 * (f_1ul_0.drive_amp * f_1ul_0.drive_amp)
+        );
+        let cpg_astra_0 = 0.2689894782000045_f64;
+        let f_astra_0 = compute_funded_actuation_with_turn(cpg_astra_0, 0.85, 0.0, 4, 1);
+        assert_eq!(f_astra_0.paid_uj, 1);
+        let d_eff_astra_0 = cpg_astra_0 * f_astra_0.act_scale;
+        assert!(d_eff_astra_0 <= f_astra_0.drive_amp);
+        assert!(
+            1200.0 * (d_eff_astra_0 * d_eff_astra_0) <= 1.0,
+            "post-scale overshoot at Astra case 0: {}",
+            1200.0 * (d_eff_astra_0 * d_eff_astra_0)
+        );
+        let (p_legacy_a0, sc_legacy_a0) = compute_funded_actuation(cpg_astra_0 * 0.85, 4, 1);
+        assert_eq!(p_legacy_a0, 1);
+        let s_eff_legacy_a0 = (cpg_astra_0 * 0.85) * sc_legacy_a0;
+        assert!(
+            1200.0 * (s_eff_legacy_a0 * s_eff_legacy_a0) <= 1.0,
+            "legacy compute_funded_actuation post-scale overshoot: {}",
+            1200.0 * (s_eff_legacy_a0 * s_eff_legacy_a0)
+        );
+        let cpg_astra_t = 0.5428571428571429_f64;
+        let f_astra_tp = compute_funded_actuation_with_turn(cpg_astra_t, 0.85, 0.85, 4, 1);
+        let f_astra_tn = compute_funded_actuation_with_turn(cpg_astra_t, 0.85, -0.85, 4, 1);
+        assert_eq!(f_astra_tp.paid_uj, 1);
+        assert_eq!(f_astra_tp.act_scale.to_bits(), f_astra_tn.act_scale.to_bits());
+        assert_eq!(f_astra_tp.turn_bias.to_bits(), (-f_astra_tn.turn_bias).to_bits());
+        let d_eff_at = cpg_astra_t * f_astra_tp.act_scale;
+        let t_eff_at = (f_astra_tp.turn_bias / STEER_GAIN).abs();
+        assert!(d_eff_at <= f_astra_tp.drive_amp && t_eff_at <= f_astra_tp.turn_amp.abs());
+        assert!(
+            1200.0 * (d_eff_at * d_eff_at + t_eff_at * t_eff_at) <= 1.0,
+            "post-scale overshoot at Astra turn case: {}",
+            1200.0 * (d_eff_at * d_eff_at + t_eff_at * t_eff_at)
+        );
+        let f_tb_p = compute_funded_actuation_with_turn(0.5, 1.0, 0.512, 4, 1);
+        let f_tb_n = compute_funded_actuation_with_turn(0.5, 1.0, -0.512, 4, 1);
+        assert_eq!(f_tb_p.paid_uj, 1);
+        assert_eq!(f_tb_p.act_scale.to_bits(), f_tb_n.act_scale.to_bits());
+        assert_eq!(f_tb_p.turn_bias.to_bits(), (-f_tb_n.turn_bias).to_bits());
+        let d_eff_tb = 0.5 * f_tb_p.act_scale;
+        let t_eff_tb = (f_tb_p.turn_bias / STEER_GAIN).abs();
+        assert!(d_eff_tb <= f_tb_p.drive_amp && t_eff_tb <= f_tb_p.turn_amp.abs());
+        assert!(
+            1200.0 * (d_eff_tb * d_eff_tb + t_eff_tb * t_eff_tb) <= 1.0,
+            "turn_bias/STEER_GAIN roundtrip overshoot at u=0.512: {}",
+            1200.0 * (d_eff_tb * d_eff_tb + t_eff_tb * t_eff_tb)
+        );
+        // Actual CPG slot counterexample regression: phase recurrence drift cannot let `cpg.outputs[i] * act_scale` exceed budget.
+        let mut cpg_repro = brain::SegmentCpg::default();
+        cpg_repro.phase = 6.15279278896401;
+        cpg_repro.step_intero(0.5, 0.0, 0.0, mechanics::DT);
+        let f_repro = compute_funded_actuation_with_turn(cpg_repro.amplitude, 0.85, cpg_repro.turn, 4, 1);
+        assert_eq!(f_repro.paid_uj, 1);
+        for &slot in &cpg_repro.outputs {
+            assert!(slot.abs() <= cpg_repro.amplitude, "CPG slot exceeded amplitude: {slot} > {}", cpg_repro.amplitude);
+            let d_slot = slot * f_repro.act_scale;
+            assert!(d_slot.abs() <= f_repro.drive_amp);
+            assert!(1200.0 * (d_slot * d_slot) <= 1.0, "actual scaled slot overshoot: {d_slot}");
+        }
+        // Dense CPG slot sweep across 2048 phases x 3 phase lags x 3 drives x 3 turns at n_act=4, avail=1.
+        for &lag in &[0.7_f64, 1.0, 1.37] {
+            for &drv in &[0.1_f64, 0.5, 1.0] {
+                for &trn in &[0.0_f64, 0.512, 0.85] {
+                    for ph_i in 0..2048usize {
+                        let mut cpg_s = brain::SegmentCpg::default();
+                        cpg_s.phase_lag = lag;
+                        cpg_s.phase = (ph_i as f64) * (std::f64::consts::TAU / 2048.0);
+                        cpg_s.step_intero(drv, trn, 0.0, mechanics::DT);
+                        let fs = compute_funded_actuation_with_turn(cpg_s.amplitude, 0.85, cpg_s.turn, 4, 1);
+                        let t_eff_s = (fs.turn_bias / STEER_GAIN).abs();
+                        let paid_f_s = i64_to_f64_floor(fs.paid_uj);
+                        for &slot in &cpg_s.outputs {
+                            assert!(slot.abs() <= cpg_s.amplitude);
+                            let d_slot = slot * fs.act_scale;
+                            assert!(d_slot.abs() <= fs.drive_amp);
+                            if fs.paid_uj > 0 {
+                                assert!(
+                                    1200.0 * (d_slot * d_slot + t_eff_s * t_eff_s) <= paid_f_s,
+                                    "CPG slot sweep overshoot lag={lag} ph_i={ph_i} drv={drv} trn={trn}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Signed-zero underflow mirror symmetry (±f64::from_bits(1)) and exact ±0.0 canonicalization.
+        let u_sub = f64::from_bits(1);
+        let f_sub_p = compute_funded_actuation_with_turn(0.5, 1.0, u_sub, 4, 1);
+        let f_sub_n = compute_funded_actuation_with_turn(0.5, 1.0, -u_sub, 4, 1);
+        assert_eq!(f_sub_p.paid_uj, f_sub_n.paid_uj);
+        assert_eq!(f_sub_p.drive_amp.to_bits(), f_sub_n.drive_amp.to_bits());
+        assert_eq!(f_sub_p.act_scale.to_bits(), f_sub_n.act_scale.to_bits());
+        assert_eq!(f_sub_p.turn_amp.to_bits(), (-f_sub_n.turn_amp).to_bits());
+        assert_eq!(f_sub_p.turn_bias.to_bits(), (-f_sub_n.turn_bias).to_bits());
+        let f_z_p = compute_funded_actuation_with_turn(0.5, 1.0, 0.0, 4, 1);
+        let f_z_n = compute_funded_actuation_with_turn(0.5, 1.0, -0.0, 4, 1);
+        assert_eq!(f_z_p.turn_amp.to_bits(), 0);
+        assert_eq!(f_z_n.turn_amp.to_bits(), 0);
+        assert_eq!(f_z_p.turn_bias.to_bits(), 0);
+        assert_eq!(f_z_n.turn_bias.to_bits(), 0);
+        let f_unfunded_p = compute_funded_actuation_with_turn(0.5, 1.0, 0.85, 4, 0);
+        let f_unfunded_n = compute_funded_actuation_with_turn(0.5, 1.0, -0.85, 4, 0);
+        for f in [f_unfunded_p, f_unfunded_n] {
+            assert_eq!(f, FundedActuation::zero());
+            assert_eq!(f.paid_uj, 0);
+            assert_eq!(f.funded_amp.to_bits(), 0);
+            assert_eq!(f.drive_amp.to_bits(), 0);
+            assert_eq!(f.turn_amp.to_bits(), 0);
+            assert_eq!(f.act_scale.to_bits(), 0);
+            assert_eq!(f.turn_bias.to_bits(), 0);
+        }
+        let f_ref = compute_funded_actuation_with_turn(0.5, 1.0, 0.0, 4, 100_000);
+        assert!(f_ref.paid_uj > 0 && f_ref.drive_amp > 0.0 && f_ref.act_scale > 0.0);
+        assert_eq!(f_ref.turn_amp.to_bits(), 0);
+        assert_eq!(f_ref.turn_bias.to_bits(), 0);
+        for bad_turn in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let f_nf = compute_funded_actuation_with_turn(0.5, 1.0, bad_turn, 4, 100_000);
+            assert_eq!(f_nf.paid_uj, f_ref.paid_uj);
+            assert_eq!(f_nf.funded_amp.to_bits(), f_ref.funded_amp.to_bits());
+            assert_eq!(f_nf.drive_amp.to_bits(), f_ref.drive_amp.to_bits());
+            assert_eq!(f_nf.act_scale.to_bits(), f_ref.act_scale.to_bits());
+            assert_eq!(f_nf.turn_amp.to_bits(), 0);
+            assert_eq!(f_nf.turn_bias.to_bits(), 0);
+
+            let f_nf_1 = compute_funded_actuation_with_turn(0.5, 1.0, bad_turn, 4, 1);
+            assert_eq!(f_nf_1.paid_uj, f_z_p.paid_uj);
+            assert_eq!(f_nf_1.funded_amp.to_bits(), f_z_p.funded_amp.to_bits());
+            assert_eq!(f_nf_1.drive_amp.to_bits(), f_z_p.drive_amp.to_bits());
+            assert_eq!(f_nf_1.act_scale.to_bits(), f_z_p.act_scale.to_bits());
+            assert_eq!(f_nf_1.turn_amp.to_bits(), 0);
+            assert_eq!(f_nf_1.turn_bias.to_bits(), 0);
+        }
+
+        for &n_c in &[2usize, 3, 4, 5, 8, MAX_NODES] {
+            let k_c = 600.0 * SQRT_U8[n_c];
+            for &av in &[1i64, 2, 3, 7, 100] {
+                for &u_c in &[0.0, 0.25, 0.5, 0.85, 1.0] {
+                    let fp = compute_funded_actuation_with_turn(0.5, 1.0, u_c, n_c, av);
+                    let fn_ = compute_funded_actuation_with_turn(0.5, 1.0, -u_c, n_c, av);
+                    assert_eq!(fp.paid_uj, fn_.paid_uj);
+                    assert_eq!(fp.drive_amp.to_bits(), fn_.drive_amp.to_bits());
+                    assert_eq!(fp.act_scale.to_bits(), fn_.act_scale.to_bits());
+                    assert_eq!(fp.turn_amp, -fn_.turn_amp);
+                    assert_eq!(fp.turn_bias, -fn_.turn_bias);
+                    if fp.paid_uj > 0 {
+                        if u_c != 0.0 {
+                            assert_eq!(fp.turn_bias.to_bits(), (-fn_.turn_bias).to_bits());
+                        }
+                        let paid_f = i64_to_f64_floor(fp.paid_uj);
+                        let spent_q = k_c * (fp.drive_amp * fp.drive_amp + fp.turn_amp * fp.turn_amp);
+                        assert!(
+                            spent_q <= paid_f,
+                            "strict split budget exceeded at n_c={n_c}, av={av}, u={u_c}: {spent_q} > {}",
+                            fp.paid_uj
+                        );
+                        let d_eff = 0.5 * fp.act_scale;
+                        let t_eff = (fp.turn_bias / STEER_GAIN).abs();
+                        assert!(d_eff <= fp.drive_amp && t_eff <= fp.turn_amp.abs());
+                        let spent_eff = k_c * (d_eff * d_eff + t_eff * t_eff);
+                        assert!(
+                            spent_eff <= paid_f,
+                            "strict post-XPBD-scale budget exceeded at n_c={n_c}, av={av}, u={u_c}: {spent_eff} > {}",
+                            fp.paid_uj
+                        );
+                    }
+                }
+            }
+        }
+        // Intentional `k * (s * s)` ceil boundary regression: at n_act=5, s=0.027301208627090668,
+        // left-associated `(k * s) * s` rounds to 1.0 while `k * (s * s)` yields 1.0000000000000002 -> ceil = 2,
+        // matching the budget parenthesization `k * (drive^2 + turn^2)`. Stepping down 1 ULP gives ceil = 1.
+        let s_bnd = 0.027301208627090668_f64;
+        let f_bnd = compute_funded_actuation_with_turn(s_bnd, 1.0, 0.0, 5, 100_000);
+        assert_eq!(f_bnd.paid_uj, 2);
+        let s_bnd_prev = f64::from_bits(s_bnd.to_bits() - 1);
+        let f_bnd_prev = compute_funded_actuation_with_turn(s_bnd_prev, 1.0, 0.0, 5, 100_000);
+        assert_eq!(f_bnd_prev.paid_uj, 1);
+        // Oversized finite stroke with `avail = i64::MAX` must stay strictly underfunded and <= floor(i64::MAX).
+        let f_huge_p = compute_funded_actuation_with_turn(1e100, 1.0, 0.85, 5, i64::MAX);
+        let f_huge_n = compute_funded_actuation_with_turn(1e100, 1.0, -0.85, 5, i64::MAX);
+        assert_eq!(f_huge_p.paid_uj, i64::MAX);
+        assert_eq!(f_huge_p.drive_amp.to_bits(), f_huge_n.drive_amp.to_bits());
+        assert_eq!(f_huge_p.act_scale.to_bits(), f_huge_n.act_scale.to_bits());
+        assert_eq!(f_huge_p.turn_amp, -f_huge_n.turn_amp);
+        assert_eq!(f_huge_p.turn_bias.to_bits(), (-f_huge_n.turn_bias).to_bits());
+        assert!(f_huge_p.funded_amp.is_finite() && f_huge_p.funded_amp < 1e100);
+        assert!(f_huge_p.drive_amp.is_finite() && f_huge_p.drive_amp < 1e100);
+        assert!(
+            k_budget * (f_huge_p.drive_amp * f_huge_p.drive_amp + f_huge_p.turn_amp * f_huge_p.turn_amp)
+                <= i64_to_f64_floor(i64::MAX)
+        );
+        let d_eff_hp = 1e100 * f_huge_p.act_scale;
+        let t_eff_hp = (f_huge_p.turn_bias / STEER_GAIN).abs();
+        assert!(d_eff_hp <= f_huge_p.drive_amp && t_eff_hp <= f_huge_p.turn_amp.abs());
+        assert!(
+            k_budget * (d_eff_hp * d_eff_hp + t_eff_hp * t_eff_hp) <= i64_to_f64_floor(i64::MAX)
+        );
+        let f_huge0 = compute_funded_actuation_with_turn(1e200, 1.0, 0.0, 5, i64::MAX);
+        assert_eq!(f_huge0.paid_uj, i64::MAX);
+        assert!(f_huge0.drive_amp.is_finite() && f_huge0.drive_amp < 1e200);
+        assert!(k_budget * (f_huge0.drive_amp * f_huge0.drive_amp) <= i64_to_f64_floor(i64::MAX));
+        let d_eff_h0 = 1e200 * f_huge0.act_scale;
+        assert!(d_eff_h0 <= f_huge0.drive_amp);
+        assert!(k_budget * (d_eff_h0 * d_eff_h0) <= i64_to_f64_floor(i64::MAX));
+        // Check 1 -> 2 uJ funding boundary continuity: zero step jump in turn_bias/act_scale.
+        let s_lo = 0.0273011;
+        let s_hi = 0.0273013;
+        let f_lo = compute_funded_actuation_with_turn(s_lo / muscle_gain, muscle_gain, turn_u, n_act, 100_000);
+        let f_hi = compute_funded_actuation_with_turn(s_hi / muscle_gain, muscle_gain, turn_u, n_act, 100_000);
+        assert_eq!(f_lo.paid_uj, 1);
+        assert_eq!(f_hi.paid_uj, 2);
+        assert!(
+            (f_hi.funded_amp - f_lo.funded_amp).abs() < 1e-6
+                && (f_hi.turn_bias - f_lo.turn_bias).abs() < 1e-6,
+            "1->2 uJ boundary jump: lo={f_lo:?} hi={f_hi:?}"
+        );
+
+        // (b) Full 3D XPBD sweep on exact 5-node prefix body against matched passive trajectory
+        // across both still midwater and live-matched shelf seabed (`ground_mu = 0.0`), ATP in {0, 1, 100_000}, and mirrored turn sign.
+        let g5_genome = development::anguilliform_swimmer_fixture();
+        let g5_org = Organism::born(1, 0, 0, 0, 1, g5_genome.clone(), 0, [0.0; 3], 20, 200_000);
+        let g5 = &g5_org.graph;
+        let still_env = mechanics::StepEnv {
+            water: mechanics::MediumProps::water(),
+            air: mechanics::MediumProps::vacuum(),
+            sea_level_m: 1e6,
+            ground_z_m: -1e6,
+            ground_mu: 0.0,
+            gravity_ms2: 0.0,
+            current: [0.0; 3],
+            wind: [0.0; 3],
+        };
+        let bed_env = mechanics::StepEnv {
+            water: mechanics::MediumProps::water(),
+            air: mechanics::MediumProps::vacuum(),
+            sea_level_m: 0.0,
+            ground_z_m: -3.0,
+            ground_mu: 0.0,
+            gravity_ms2: 9.81,
+            current: [0.0; 3],
+            wind: [0.0; 3],
+        };
+        let wrap_pi = |mut a: f64| -> f64 {
+            while a > std::f64::consts::PI {
+                a -= std::f64::consts::TAU;
+            }
+            while a < -std::f64::consts::PI {
+                a += std::f64::consts::TAU;
+            }
+            a
+        };
+
+        let run_xpbd_once = |stroke: f64,
+                             u_cmd: f64,
+                             atp_init: i64,
+                             phase0: f64,
+                             env: &mechanics::StepEnv,
+                             on_bed: bool|
+         -> (i64, f64, f64, f64, f64, f64) {
+            let offset = [0.0, 0.0, if on_bed { -2.92 } else { 0.0 }];
+            let mut m_base = mechanics::Mechanics::default();
+            for _ in 0..n_act {
+                m_base.append(g5, offset);
+            }
+            assert_eq!(m_base.pos.len(), n_act, "expected {n_act}-node prefix body");
+            let cpg0 = brain::SegmentCpg::default();
+            for _ in 0..8 {
+                let _ = m_base.step_3d_driven_cpg(g5, &cpg0.outputs, 0.0, 0.0, env);
+            }
+            let mut m_act = m_base.clone();
+            let mut m_pas = m_base;
+            let mut cpg = brain::SegmentCpg::default();
+            cpg.phase = phase0;
+            let mut atp = atp_init;
+            let mut paid_total = 0i64;
+            let mut max_hinge_delta = 0.0f64;
+            let mut motion_drag_j = 0.0f64;
+            let mut yaw_sum = 0.0f64;
+            let mut max_abs_rel_yaw = 0.0f64;
+            let mut prev_rel_yaw = 0.0f64;
+
+            for tick_i in 0..24 {
+                let cpg_amp = if stroke > 0.0 { stroke / muscle_gain } else { 0.0 };
+                cpg.step_intero(1.0, u_cmd, 1.0, mechanics::DT);
+                if cpg.amplitude > 1e-12 && cpg_amp > 0.0 {
+                    let ratio = cpg_amp / cpg.amplitude;
+                    cpg.amplitude = cpg_amp;
+                    for out in &mut cpg.outputs {
+                        *out = (*out * ratio).clamp(-cpg_amp, cpg_amp);
+                    }
+                } else {
+                    cpg.amplitude = 0.0;
+                    cpg.outputs = [0.0; brain::N_CPG];
+                }
+                let funded = compute_funded_actuation_with_turn(
+                    cpg.amplitude,
+                    muscle_gain,
+                    cpg.turn,
+                    n_act,
+                    atp,
+                );
+                if funded.paid_uj > 0 {
+                    let paid_f = i64_to_f64_floor(funded.paid_uj);
+                    let t_eff = (funded.turn_bias / STEER_GAIN).abs();
+                    for &slot in &cpg.outputs {
+                        let d_slot = slot * funded.act_scale;
+                        assert!(
+                            k_budget * (d_slot * d_slot + t_eff * t_eff) <= paid_f,
+                            "XPBD sweep actual scaled slot exceeded budget"
+                        );
+                    }
+                }
+                atp -= funded.paid_uj;
+                paid_total += funded.paid_uj;
+
+                let (_, y_a_opt, f_a) = m_act.step_3d_driven_cpg(
+                    g5,
+                    &cpg.outputs,
+                    funded.act_scale,
+                    funded.turn_bias,
+                    env,
+                );
+                let (_, y_p_opt, f_p) = m_pas.step_3d_driven_cpg(g5, &[0.0; 8], 0.0, 0.0, env);
+
+                let hd = (m_act.max_hinge_target_delta() - m_pas.max_hinge_target_delta()).abs();
+                if hd > max_hinge_delta {
+                    max_hinge_delta = hd;
+                }
+                let mut tick_motion_j = 0.0f64;
+                let mut max_dv = 0.0f64;
+                for i in 0..n_act {
+                    let r_i = m_act.radii[i];
+                    let va = m_act.velocity[i];
+                    let vp = m_pas.velocity[i];
+                    let dv = [va[0] - vp[0], va[1] - vp[1], va[2] - vp[2]];
+                    let dv2 = dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2];
+                    let dv_mag = libm::sqrt(dv2);
+                    if dv_mag > max_dv {
+                        max_dv = dv_mag;
+                    }
+                    let stokes = 6.0 * std::f64::consts::PI * env.water.mu * r_i;
+                    let form = 0.5 * 0.44 * env.water.rho * std::f64::consts::PI * r_i * r_i;
+                    tick_motion_j += (stokes * dv2 + form * dv2 * dv_mag) * mechanics::DT;
+                }
+                motion_drag_j += tick_motion_j;
+                let mut step_dy = 0.0f64;
+                let mut rel_now = 0.0f64;
+                if let (Some(ya), Some(yp)) = (y_a_opt, y_p_opt) {
+                    let rel = wrap_pi((ya + f_a) - (yp + f_p));
+                    rel_now = rel;
+                    step_dy = wrap_pi(rel - prev_rel_yaw);
+                    yaw_sum += step_dy;
+                    if rel.abs() > max_abs_rel_yaw {
+                        max_abs_rel_yaw = rel.abs();
+                    }
+                    prev_rel_yaw = rel;
+                }
+                if !on_bed && atp_init == 1 && (stroke - 1.01e-6).abs() < 1e-8 && u_cmd > 0.0 {
+                    let za = m_act.pos.iter().map(|p| p[2].abs()).fold(0.0f64, f64::max);
+                    let zp = m_pas.pos.iter().map(|p| p[2].abs()).fold(0.0f64, f64::max);
+                    let ca_t = m_act.center();
+                    let cp_t = m_pas.center();
+                    let dx_t = ca_t[0] - cp_t[0];
+                    let dy_t = ca_t[1] - cp_t[1];
+                    let dz_t = ca_t[2] - cp_t[2];
+                    let disp_t = libm::sqrt(dx_t * dx_t + dy_t * dy_t + dz_t * dz_t);
+                    eprintln!(
+                        "TRACE t={tick_i} ph0={phase0:.2} nodes={}/{} (graph={}) paid={} hd={hd:.3e} rel={rel_now:.3e} step_dy={step_dy:.3e} disp={disp_t:.3e} motion_j={tick_motion_j:.3e} max_dv={max_dv:.3e} za={za:.3e} zp={zp:.3e}",
+                        m_act.pos.len(),
+                        n_act,
+                        g5.nodes.len(),
+                        funded.paid_uj
+                    );
+                }
+            }
+            let mut rel_ke_j = 0.0f64;
+            for i in 0..n_act {
+                let va = m_act.velocity[i];
+                let vp = m_pas.velocity[i];
+                let dv = [va[0] - vp[0], va[1] - vp[1], va[2] - vp[2]];
+                let dv2 = dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2];
+                rel_ke_j += 0.5 * m_act.node_mass_kg(i) * dv2;
+            }
+            let ca = m_act.center();
+            let cp = m_pas.center();
+            let dcom = [ca[0] - cp[0], ca[1] - cp[1], ca[2] - cp[2]];
+            let rel_disp = libm::sqrt(dcom[0] * dcom[0] + dcom[1] * dcom[1] + dcom[2] * dcom[2]);
+            (paid_total, max_hinge_delta, yaw_sum, rel_disp, motion_drag_j + rel_ke_j, max_abs_rel_yaw)
+        };
+        let run_xpbd_probe =
+            |stroke: f64, u_cmd: f64, atp_init: i64, env: &mechanics::StepEnv, on_bed: bool|
+             -> (i64, f64, f64, f64, f64, f64, f64, f64, f64) {
+                let a = run_xpbd_once(stroke, u_cmd, atp_init, 0.0, env, on_bed);
+                let b = run_xpbd_once(stroke, u_cmd, atp_init, std::f64::consts::PI, env, on_bed);
+                assert_eq!(a.0, b.0);
+                (
+                    a.0,
+                    a.1.max(b.1),
+                    0.5 * (a.2 + b.2),
+                    0.5 * (a.3 + b.3),
+                    0.5 * (a.4 + b.4),
+                    a.2.abs().max(b.2.abs()),
+                    a.3.max(b.3),
+                    a.4.max(b.4),
+                    a.5.max(b.5),
+                )
+            };
+
+        eprintln!("STEERING_SWEEP_BEGIN");
+        for &(env_name, ref env_ref, on_bed) in &[
+            ("still", still_env.clone(), false),
+            ("bed", bed_env.clone(), true),
+        ] {
+            for &atp in &[0i64, 1, 100_000] {
+                for &s in &strokes {
+                    let (pp, hp, yp, dp, wp, yp_max, dp_max, wp_max, yp_peak) =
+                        run_xpbd_probe(s, 0.85, atp, env_ref, on_bed);
+                    let (pn, hn, yn, _dn, _wn, yn_max, dn_max, wn_max, yn_peak) =
+                        run_xpbd_probe(s, -0.85, atp, env_ref, on_bed);
+                    assert_eq!(pp, pn);
+                    eprintln!(
+                        "env={env_name} atp={atp} stroke={s:.7e} paid={pp} hinge_d={hp:.6e} yaw+={yp:.6e} (max={yp_max:.6e} peak={yp_peak:.6e}) yaw-={yn:.6e} (max={yn_max:.6e} peak={yn_peak:.6e}) disp={dp:.6e} (max={dp_max:.6e}) motion_j={wp:.6e}"
+                    );
+                    if atp == 0 || s <= 1e-6 {
+                        assert_eq!(pp, 0);
+                        assert!(hp < 1e-15 && hn < 1e-15);
+                        assert!(
+                            yp_max < 1e-15 && yn_max < 1e-15 && yp_peak < 1e-15 && yn_peak < 1e-15
+                        );
+                        assert!(dp_max < 1e-15 && dn_max < 1e-15);
+                        assert!(wp_max < 1e-24 && wn_max < 1e-24);
+                    } else if s <= 1.05e-6 {
+                        assert!(hp < 1e-5 && hn < 1e-5, "tiny stroke hinge jump: env={env_name} hp={hp} hn={hn}");
+                        assert!(
+                            yp_max < 1e-5 && yn_max < 1e-5 && yp_peak < 1e-5 && yn_peak < 1e-5,
+                            "tiny stroke phase-worst yaw jump: yp_max={yp_max} yn_max={yn_max} yp_peak={yp_peak} yn_peak={yn_peak}"
+                        );
+                        assert!(dp_max < 1e-5 && dn_max < 1e-5, "tiny stroke phase-worst disp jump: dp_max={dp_max} dn_max={dn_max}");
+                        assert!(wp_max < 1e-10 && wn_max < 1e-10, "tiny stroke phase-worst motion_j jump: wp_max={wp_max} wn_max={wn_max}");
+                    }
+                    if !on_bed && (atp == 0 || atp == 100_000) && s > 1e-6 {
+                        assert!(
+                            yp * yn <= 0.0 && (yp + yn).abs() < 1e-4 + 0.05 * yp.abs(),
+                            "still mirror symmetry broke at s={s}: {yp} vs {yn}"
+                        );
+                    }
+                }
+            }
+            for &ph0 in &[0.0_f64, std::f64::consts::PI] {
+                let (pp_ph, _, yp_ph, dp_ph, wp_ph, _) =
+                    run_xpbd_once(0.65, 0.85, 100_000, ph0, env_ref, on_bed);
+                let (pn_ph, _, yn_ph, dn_ph, wn_ph, _) =
+                    run_xpbd_once(0.65, -0.85, 100_000, ph0, env_ref, on_bed);
+                assert_eq!(pp_ph, pn_ph);
+                eprintln!(
+                    "OPERATING env={env_name} ph0={ph0:.2} stroke=0.65 paid={pp_ph} yaw+={yp_ph:.6e} yaw-={yn_ph:.6e} disp+={dp_ph:.6e} disp-={dn_ph:.6e} motion+={wp_ph:.6e}"
+                );
+                assert!(
+                    yp_ph.abs() > 0.02 && yn_ph.abs() > 0.02 && yp_ph * yn_ph < 0.0,
+                    "operating steer weak/same sign on {env_name} ph0={ph0}: yp={yp_ph} yn={yn_ph}"
+                );
+                assert!(
+                    dp_ph > 1e-4 && dn_ph > 1e-4 && wp_ph > 1e-9 && wn_ph > 1e-9,
+                    "operating motion/disp too small on {env_name} ph0={ph0}"
+                );
+            }
+        }
+        eprintln!("STEERING_SWEEP_END");
+
+        // (c) Live Phase 5 + Assay check: tiny drive + strong turn weight produces negligible
+        // steering deflection vs strong drive + strong turn weight, and zero-ATP matches passive.
+        let make_swimmer = |drive_w: f32, turn_w: f32, atp_uj: i64| -> Organism {
+            let mut o = Organism::born(1, 0, 0, 0, 1, g5_genome.clone(), 0, [0.0, 0.0, -2.0], 20, atp_uj);
+            o.nodes = 5;
+            o.biomass = o.structural_biomass();
+            o.heading_rad = 0.0;
+            o.sync_mechanics([0.0; 3]);
+            o.refresh_biomech_cache();
+            o.expr.neural = 0.4;
+            o.expr.muscle = 0.5;
+            o.brain.w_act = [[0.0; brain::N_LAT]; brain::N_ACT];
+            o.brain.w_reflex = [[0.0; brain::N_AFF]; brain::N_ACT];
+            o.brain.w_reflex[0][0] = drive_w;
+            o.brain.w_reflex[1][0] = turn_w;
+            o
+        };
+
+        let (_, tel_tiny_p) = taxis_assay_cohort_split_eta_ext(
+            &[make_swimmer(2e-5, 2.0, 200_000)],
+            0,
+            &[0],
+            99,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            TaxisTransferMode::CleanCadence4,
+            true,
+            true,
+        );
+        let (_, tel_tiny_n) = taxis_assay_cohort_split_eta_ext(
+            &[make_swimmer(2e-5, -2.0, 200_000)],
+            0,
+            &[0],
+            99,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            TaxisTransferMode::CleanCadence4,
+            true,
+            true,
+        );
+        let (_, tel_big_p) = taxis_assay_cohort_split_eta_ext(
+            &[make_swimmer(2.0, 2.0, 200_000)],
+            0,
+            &[0],
+            99,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            TaxisTransferMode::CleanCadence4,
+            true,
+            true,
+        );
+        let (_, tel_big_n) = taxis_assay_cohort_split_eta_ext(
+            &[make_swimmer(2.0, -2.0, 200_000)],
+            0,
+            &[0],
+            99,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            TaxisTransferMode::CleanCadence4,
+            true,
+            true,
+        );
+        assert!(
+            tel_tiny_p.mean_signed_yaw_rad.abs() < 1e-4 && tel_tiny_n.mean_signed_yaw_rad.abs() < 1e-4,
+            "assay tiny-stroke leaked turn: +{} -{}",
+            tel_tiny_p.mean_signed_yaw_rad,
+            tel_tiny_n.mean_signed_yaw_rad
+        );
+        assert!(
+            tel_big_p.mean_signed_yaw_rad.abs() > 0.05
+                && tel_big_n.mean_signed_yaw_rad.abs() > 0.05
+                && tel_big_p.mean_signed_yaw_rad * tel_big_n.mean_signed_yaw_rad < 0.0,
+            "assay normal-stroke failed mirrored turn: +{} -{}",
+            tel_big_p.mean_signed_yaw_rad,
+            tel_big_n.mean_signed_yaw_rad
+        );
+
+        // (c) Live Phase 5 + Assay check: tiny drive + strong turn weight produces negligible
+        // steering deflection vs strong drive + strong turn weight; plus strict clamp-free,
+        // command-positive ticks 1..=7 zero-ATP control and 32-tick funded steering symmetry.
+        let run_live_zero_atp_window = |drive_w: f32,
+                                        turn_w: f32,
+                                        init_action: [f64; 4],
+                                        atp_uj: i64|
+         -> (Vec<(u64, [u64; 3], f64, f64, f64, usize)>, i64) {
+            let mut led = inventory();
+            let mut life = Life::new(712, &mut led);
+            life.mutations_enabled = false;
+            life.track_stroke_telemetry = true;
+            let ob: i64 = life.organisms.iter().map(|o| o.biomass).sum();
+            if ob > 0 {
+                led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob).unwrap();
+            }
+            life.organisms.clear();
+            let mut env = sphere::default_env_cells(0.0, 291.0);
+            for e in &mut env {
+                e.current_uv = [0.0, 0.0];
+            }
+            let cell = geo_sphere().default_shelf_cells[0];
+            let mass = Reaction::Photosynthesis.react(&mut led, 10).unwrap();
+            let z0 = (env[cell].elevation_m + env[cell].sea_level_m) * 0.5;
+            let mut o = Organism::born(1, 0, 0, 0, 1, g5_genome.clone(), cell, [0.0, 0.0, z0], mass, atp_uj);
+            o.nodes = 5;
+            assert_eq!(o.biomass, o.structural_biomass());
+            o.heading_rad = 0.0;
+            o.sync_mechanics([0.0; 3]);
+            o.refresh_biomech_cache();
+            o.expr.neural = 0.4;
+            o.expr.muscle = 0.5;
+            o.expr.photo = 0.0;
+            o.brain.w_act = [[0.0; brain::N_LAT]; brain::N_ACT];
+            o.brain.elig_act = [[0.0; brain::N_LAT]; brain::N_ACT];
+            o.brain.w_reflex = [[0.0; brain::N_AFF]; brain::N_ACT];
+            o.brain.elig_reflex = [[0.0; brain::N_AFF]; brain::N_ACT];
+            o.brain.w_reflex[0][0] = drive_w;
+            o.brain.w_reflex[1][0] = turn_w;
+            o.action_vec = init_action;
+            life.organisms.push(o);
+
+            let mut trace = Vec::with_capacity(7);
+            let mut total_paid = 0i64;
+            for t in 1..=7u64 {
+                life.tick_with_env(t, &mut led, &env);
+                assert_eq!(life.organisms.len(), 1, "organism died on tick {t}");
+                let step_paid: i64 = life.last_step_paid_strokes.iter().map(|e| e.paid_uj).sum();
+                total_paid += step_paid;
+                let org = &mut life.organisms[0];
+                let (_, mg) = org.ensure_expr_cache();
+                let req_stroke = org.cpg.amplitude * mg;
+                let req_turn = org.cpg.turn;
+                if atp_uj == 0 {
+                    assert_eq!(org.atp_uj, 0, "unexpected non-zero atp_uj without clamp on tick {t}");
+                    assert_eq!(org.action_vec, init_action, "action_vec mutated under zero ATP on tick {t}");
+                    assert_eq!(org.force, 0.0);
+                    assert!(life.last_step_paid_strokes.is_empty(), "paid strokes under zero ATP on tick {t}");
+                }
+                trace.push((
+                    org.heading_rad.to_bits(),
+                    [org.position[0].to_bits(), org.position[1].to_bits(), org.position[2].to_bits()],
+                    req_stroke,
+                    req_turn,
+                    org.force,
+                    life.last_step_paid_strokes.len(),
+                ));
+            }
+            (trace, total_paid)
+        };
+
+        let (tr_z_pas, paid_z_pas) = run_live_zero_atp_window(0.0, 0.0, [0.0; 4], 0);
+        let (tr_z_cmd, paid_z_cmd) = run_live_zero_atp_window(2.0, 2.0, [0.85, 0.85, 0.0, 0.0], 0);
+        assert_eq!(paid_z_pas, 0);
+        assert_eq!(paid_z_cmd, 0);
+        for ti in 0..7 {
+            assert!(
+                tr_z_cmd[ti].2 > 1e-6 && tr_z_cmd[ti].3.abs() > 1e-6,
+                "zero-ATP commanded animal failed to request stroke+turn on tick {}: {:?}",
+                ti + 1,
+                tr_z_cmd[ti]
+            );
+            assert_eq!(tr_z_cmd[ti].0, tr_z_pas[ti].0, "heading diverged at zero ATP on tick {}", ti + 1);
+            assert_eq!(tr_z_cmd[ti].1, tr_z_pas[ti].1, "position[0..3] diverged at zero ATP on tick {}", ti + 1);
+        }
+        let (tr_f_pas, _) = run_live_zero_atp_window(0.0, 0.0, [0.0; 4], 200_000);
+        let (tr_f_cmd, paid_f_cmd) = run_live_zero_atp_window(2.0, 2.0, [0.85, 0.85, 0.0, 0.0], 200_000);
+        assert!(paid_f_cmd > 0, "funded commanded copy failed to pay ATP strokes");
+        let h_fc = f64::from_bits(tr_f_cmd[6].0);
+        let h_zp = f64::from_bits(tr_z_pas[6].0);
+        let h_fp = f64::from_bits(tr_f_pas[6].0);
+        let d_fc_zp = {
+            let dx = f64::from_bits(tr_f_cmd[6].1[0]) - f64::from_bits(tr_z_pas[6].1[0]);
+            let dy = f64::from_bits(tr_f_cmd[6].1[1]) - f64::from_bits(tr_z_pas[6].1[1]);
+            let dz = f64::from_bits(tr_f_cmd[6].1[2]) - f64::from_bits(tr_z_pas[6].1[2]);
+            libm::sqrt(dx * dx + dy * dy + dz * dz)
+        };
+        let d_fc_fp = {
+            let dx = f64::from_bits(tr_f_cmd[6].1[0]) - f64::from_bits(tr_f_pas[6].1[0]);
+            let dy = f64::from_bits(tr_f_cmd[6].1[1]) - f64::from_bits(tr_f_pas[6].1[1]);
+            let dz = f64::from_bits(tr_f_cmd[6].1[2]) - f64::from_bits(tr_f_pas[6].1[2]);
+            libm::sqrt(dx * dx + dy * dy + dz * dz)
+        };
+        assert!(
+            wrap_pi(h_fc - h_zp).abs() > 1e-4 && d_fc_zp > 1e-6,
+            "funded copy did not diverge from zero-ATP passive: dh={} disp={d_fc_zp}",
+            wrap_pi(h_fc - h_zp)
+        );
+        assert!(
+            wrap_pi(h_fc - h_fp).abs() > 1e-4 && d_fc_fp > 1e-6,
+            "funded copy did not diverge from funded passive: dh={} disp={d_fc_fp}",
+            wrap_pi(h_fc - h_fp)
+        );
+
+        let run_live = |drive_w: f32, turn_w: f32, atp_uj: i64| -> (f64, [f64; 3]) {
+            let mut led = inventory();
+            let mut life = Life::new(712, &mut led);
+            life.mutations_enabled = false;
+            let ob: i64 = life.organisms.iter().map(|o| o.biomass).sum();
+            if ob > 0 {
+                led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob).unwrap();
+            }
+            life.organisms.clear();
+            let mut env = sphere::default_env_cells(0.0, 291.0);
+            for e in &mut env {
+                e.current_uv = [0.0, 0.0];
+            }
+            let cell = geo_sphere().default_shelf_cells[0];
+            let mass = Reaction::Photosynthesis.react(&mut led, 40).unwrap();
+            let z0 = (env[cell].elevation_m + env[cell].sea_level_m) * 0.5;
+            let mut o = Organism::born(1, 0, 0, 0, 1, g5_genome.clone(), cell, [0.0, 0.0, z0], mass, atp_uj);
+            o.nodes = 5;
+            o.heading_rad = 0.0;
+            o.sync_mechanics([0.0; 3]);
+            o.refresh_biomech_cache();
+            let set_w = |org: &mut Organism| {
+                org.expr.neural = 0.4;
+                org.expr.muscle = 0.5;
+                org.brain.w_act = [[0.0; brain::N_LAT]; brain::N_ACT];
+                org.brain.elig_act = [[0.0; brain::N_LAT]; brain::N_ACT];
+                org.brain.w_reflex = [[0.0; brain::N_AFF]; brain::N_ACT];
+                org.brain.elig_reflex = [[0.0; brain::N_AFF]; brain::N_ACT];
+                org.brain.w_reflex[0][0] = drive_w;
+                org.brain.w_reflex[1][0] = turn_w;
+            };
+            set_w(&mut o);
+            life.organisms.push(o);
+            for t in 1..=32u64 {
+                set_w(&mut life.organisms[0]);
+                life.tick_with_env(t, &mut led, &env);
+            }
+            (life.organisms[0].heading_rad, life.organisms[0].position)
+        };
+        let (h_pas, _) = run_live(0.0, 0.0, 200_000);
+
+        let (h_tp, _) = run_live(2e-5, 2.0, 200_000);
+        let (h_tn, _) = run_live(2e-5, -2.0, 200_000);
+        let (h_bp, _) = run_live(2.0, 2.0, 200_000);
+        let (h_bn, _) = run_live(2.0, -2.0, 200_000);
+        let dh_tp = wrap_pi(h_tp - h_pas);
+        let dh_tn = wrap_pi(h_tn - h_pas);
+        let dh_bp = wrap_pi(h_bp - h_pas);
+        let dh_bn = wrap_pi(h_bn - h_pas);
+        assert!(
+            dh_tp.abs() < 1e-4 && dh_tn.abs() < 1e-4,
+            "live tiny-stroke leaked turn: +{dh_tp} -{dh_tn}"
+        );
+        assert!(
+            dh_bp.abs() > 0.05 && dh_bn.abs() > 0.05 && dh_bp * dh_bn < 0.0,
+            "live normal-stroke failed mirrored turn: +{dh_bp} -{dh_bn}"
+        );
     }
 
     #[test]
@@ -33865,7 +34833,7 @@ mod competition_tests {
                 let expected = if stroke <= 1e-6 {
                     0
                 } else {
-                    (libm::ceil(600.0 * stroke * stroke * SQRT_U8[n_c]) as i64).max(1)
+                    (libm::ceil((600.0 * SQRT_U8[n_c]) * (stroke * stroke)) as i64).max(1)
                 };
                 assert_eq!(p0, expected, "ceil mismatch stroke={stroke} n_c={n_c}");
                 assert_eq!(g0, if expected > 0 { 1.0 } else { 0.0 });
