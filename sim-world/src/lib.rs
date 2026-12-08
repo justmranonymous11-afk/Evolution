@@ -476,7 +476,9 @@ impl World {
             };
             (cell, temp_k, cur)
         };
-        let need_patho_env = t % 16 == 0 || !self.patho_env_valid || self.patho_env_buf.len() != CELLS;
+        let need_patho_env = t % PATHO_FIELD_CADENCE_TICKS == 0
+            || !self.patho_env_valid
+            || self.patho_env_buf.len() != CELLS;
         if need_patho_env {
             self.env_buf
                 .par_chunks_mut(64)
@@ -4310,5 +4312,114 @@ mod tests {
             8,
             "fused XPBD path failed to resume after scoped tracing subscriber dropped"
         );
+    }
+
+    #[test]
+    fn patho_env_refreshes_on_field_cadence_and_emits_single_field_span() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Metadata, Subscriber};
+
+        let mut w = World::new(CANONICAL_SEED).unwrap();
+        assert!(w.patho_env_valid);
+        w.patho_env_buf[0].uv_transmittance = -1.0;
+        w.refresh_env(1);
+        assert_eq!(
+            w.patho_env_buf[0].uv_transmittance, -1.0,
+            "patho_env_buf refreshed prematurely off field cadence"
+        );
+        w.refresh_env(PATHO_FIELD_CADENCE_TICKS);
+        assert!(
+            (0.0..=1.0).contains(&w.patho_env_buf[0].uv_transmittance),
+            "patho_env_buf did not refresh on field cadence {}: got {}",
+            PATHO_FIELD_CADENCE_TICKS,
+            w.patho_env_buf[0].uv_transmittance
+        );
+
+        let mut wf = World::new(CANONICAL_SEED).unwrap();
+        let (cell_f, _) = test_prep_deep_world(&mut wf);
+        let mut s_f = sim_patho::MobileStrain::new_excised(0, 0, 0x1122_3344_5566_7788, 0, [None, None]);
+        s_f.hijack_rate = 0.0;
+        let sid_f = wf.patho.arena.insert_custom(s_f).unwrap();
+        let m_dep = wf.life.bed_detritus(cell_f).min(200);
+        assert!(m_dep >= 200);
+        wf.life.debit_bed_detritus(cell_f, m_dep);
+        let ov = wf
+            .patho
+            .field
+            .deposit_from_pool(
+                Pool::Detritus,
+                cell_f,
+                sid_f,
+                m_dep,
+                &mut wf.ledger,
+                Some(&mut wf.patho.arena),
+            )
+            .unwrap();
+        assert_eq!(ov, 0);
+        assert!(wf.patho.field.total_mass() > 0);
+        wf.tick = 0;
+
+        struct CadenceSpanCounter {
+            next_id: AtomicU64,
+            hosts_spans: AtomicU64,
+            field_spans: AtomicU64,
+        }
+        impl Subscriber for CadenceSpanCounter {
+            fn enabled(&self, _: &Metadata<'_>) -> bool {
+                true
+            }
+            fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+                Some(tracing::level_filters::LevelFilter::TRACE)
+            }
+            fn new_span(&self, attrs: &Attributes<'_>) -> Id {
+                match attrs.metadata().name() {
+                    "patho_hosts" => {
+                        self.hosts_spans.fetch_add(1, Ordering::Relaxed);
+                    }
+                    "patho_field" => {
+                        self.field_spans.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+                Id::from_u64(self.next_id.fetch_add(1, Ordering::Relaxed))
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, _: &Event<'_>) {}
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        let sub = std::sync::Arc::new(CadenceSpanCounter {
+            next_id: AtomicU64::new(1),
+            hosts_spans: AtomicU64::new(0),
+            field_spans: AtomicU64::new(0),
+        });
+        let n_ticks = 2 * PATHO_FIELD_CADENCE_TICKS.max(PATHO_HOST_CADENCE_TICKS);
+        wf.patho_env_buf[0].uv_transmittance = -1.0;
+        tracing::subscriber::with_default(sub.clone(), || {
+            for k in 1..=n_ticks {
+                wf.step().unwrap();
+                if k == PATHO_FIELD_CADENCE_TICKS {
+                    assert!(
+                        (0.0..=1.0).contains(&wf.patho_env_buf[0].uv_transmittance),
+                        "live step did not refresh patho_env_buf on field tick {k}"
+                    );
+                }
+            }
+        });
+        assert_eq!(
+            sub.hosts_spans.load(Ordering::Relaxed),
+            n_ticks / PATHO_HOST_CADENCE_TICKS
+        );
+        assert_eq!(
+            sub.field_spans.load(Ordering::Relaxed),
+            n_ticks / PATHO_FIELD_CADENCE_TICKS,
+            "duplicate patho_field span detected"
+        );
+        assert_eq!(wf.patho_host_updates_run, n_ticks / PATHO_HOST_CADENCE_TICKS);
+        assert_eq!(wf.patho_field_updates_run, n_ticks / PATHO_FIELD_CADENCE_TICKS);
+        assert_eq!(wf.audit(), Ok(()));
     }
 }

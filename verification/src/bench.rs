@@ -3,7 +3,7 @@
 //! `4,096` free articulated organisms + `16,384` modal-reduced sessile flora + active Geo/Patho.
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
-use sim_world::{World, CANONICAL_SEED};
+use sim_world::{World, CANONICAL_SEED, PATHO_FIELD_CADENCE_TICKS, PATHO_HOST_CADENCE_TICKS};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -24,7 +24,7 @@ const TRACKED_SPAN_NAMES: [&str; 16] = [
     "acoustics",
     "metabolism",
     "patho_excise",
-    "patho_coupled",
+    "patho_hosts",
     "patho_field",
     "l1_flux",
     "l2_weather",
@@ -51,7 +51,7 @@ const PROFILE_SPAN_NAMES: [&str; 31] = [
     "meta_org_slice",
     "meta_repro",
     "patho_excise",
-    "patho_coupled",
+    "patho_hosts",
     "patho_field",
     "l1_flux",
     "l1_visser",
@@ -89,7 +89,7 @@ const MASTER_PHASES: [PhaseSpec; 9] = [
             "meta_org_slice",
             "meta_repro",
             "patho_excise",
-            "patho_coupled",
+            "patho_hosts",
             "patho_field",
         ],
     },
@@ -131,7 +131,7 @@ const PROFILE_PHASES: [PhaseSpec; 9] = [
             "meta_org_slice",
             "meta_repro",
             "patho_excise",
-            "patho_coupled",
+            "patho_hosts",
             "patho_field",
         ],
     },
@@ -517,10 +517,12 @@ pub fn run_saturation_bench() -> Result<Value> {
         let coverage_ok = match spec.name {
             "xpbd" | "brains" | "vision" | "acoustics" => enter_count == sample_ticks,
             "metabolism_viral" => {
-                span_count("metabolism") == sample_ticks
+                sample_ticks % PATHO_HOST_CADENCE_TICKS == 0
+                    && sample_ticks % PATHO_FIELD_CADENCE_TICKS == 0
+                    && span_count("metabolism") == sample_ticks
                     && span_count("patho_excise") == sample_ticks / 8
-                    && span_count("patho_coupled") == sample_ticks / 16
-                    && span_count("patho_field") == sample_ticks / 16
+                    && span_count("patho_hosts") == sample_ticks / PATHO_HOST_CADENCE_TICKS
+                    && span_count("patho_field") == sample_ticks / PATHO_FIELD_CADENCE_TICKS
             }
             "l1_flux" => enter_count == sample_ticks * 2 + (sample_ticks / 8) * 6,
             "l2_dev_weather" => {
@@ -581,13 +583,13 @@ pub fn run_saturation_bench() -> Result<Value> {
     let metabolism_core_ms_per_tick = span_ms("metabolism");
     let patho_excise_enter_count = span_count("patho_excise");
     let patho_excise_core_ms_per_tick = span_ms("patho_excise");
-    let patho_coupled_enter_count = span_count("patho_coupled");
-    let patho_coupled_core_ms_per_tick = span_ms("patho_coupled");
+    let patho_hosts_enter_count = span_count("patho_hosts");
+    let patho_hosts_core_ms_per_tick = span_ms("patho_hosts");
     let patho_field_enter_count = span_count("patho_field");
     let patho_field_core_ms_per_tick = span_ms("patho_field");
     let metabolism_viral_core_ms_per_tick = metabolism_core_ms_per_tick
         + patho_excise_core_ms_per_tick
-        + patho_coupled_core_ms_per_tick
+        + patho_hosts_core_ms_per_tick
         + patho_field_core_ms_per_tick;
     let metabolism_viral_overrun_factor = metabolism_viral_core_ms_per_tick / budgets[4];
     let l2_weather_enter_count = span_count("l2_weather");
@@ -686,10 +688,12 @@ pub fn run_saturation_bench() -> Result<Value> {
     out.insert("metabolism_enter_count".into(), json!(metabolism_enter_count));
     out.insert("patho_excise_core_ms_per_tick".into(), json!(patho_excise_core_ms_per_tick));
     out.insert("patho_excise_enter_count".into(), json!(patho_excise_enter_count));
-    out.insert("patho_coupled_core_ms_per_tick".into(), json!(patho_coupled_core_ms_per_tick));
-    out.insert("patho_coupled_enter_count".into(), json!(patho_coupled_enter_count));
+    out.insert("patho_hosts_core_ms_per_tick".into(), json!(patho_hosts_core_ms_per_tick));
+    out.insert("patho_hosts_enter_count".into(), json!(patho_hosts_enter_count));
     out.insert("patho_field_core_ms_per_tick".into(), json!(patho_field_core_ms_per_tick));
     out.insert("patho_field_enter_count".into(), json!(patho_field_enter_count));
+    out.insert("patho_host_cadence_ticks".into(), json!(PATHO_HOST_CADENCE_TICKS));
+    out.insert("patho_field_cadence_ticks".into(), json!(PATHO_FIELD_CADENCE_TICKS));
     out.insert("metabolism_viral_core_ms_per_tick".into(), json!(metabolism_viral_core_ms_per_tick));
     out.insert("metabolism_viral_overrun_factor".into(), json!(metabolism_viral_overrun_factor));
     out.insert("l2_weather_core_ms_per_tick".into(), json!(l2_weather_core_ms_per_tick));
@@ -1828,7 +1832,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(4));
             }
             {
-                let _pc = tracing::trace_span!("patho_coupled").entered();
+                let _pc = tracing::trace_span!("patho_hosts").entered();
                 std::thread::sleep(Duration::from_millis(14));
                 {
                     let _pf = tracing::trace_span!("patho_field").entered();
@@ -1856,7 +1860,7 @@ mod tests {
         let stats = SpanTimer::snapshot(&inner);
         let m_ns = *stats.exclusive_ns.get("metabolism").unwrap_or(&0);
         let d_ns = *stats.exclusive_ns.get("l2_somatic_dev").unwrap_or(&0);
-        let pc_ns = *stats.exclusive_ns.get("patho_coupled").unwrap_or(&0);
+        let pc_ns = *stats.exclusive_ns.get("patho_hosts").unwrap_or(&0);
         let pf_ns = *stats.exclusive_ns.get("patho_field").unwrap_or(&0);
         let p_ns = *stats.exclusive_ns.get("planet").unwrap_or(&0);
         let w_ns = *stats.exclusive_ns.get("l2_weather").unwrap_or(&0);
@@ -1865,7 +1869,7 @@ mod tests {
 
         assert_eq!(*stats.enter_counts.get("metabolism").unwrap_or(&0), 1);
         assert_eq!(*stats.enter_counts.get("l2_somatic_dev").unwrap_or(&0), 1);
-        assert_eq!(*stats.enter_counts.get("patho_coupled").unwrap_or(&0), 1);
+        assert_eq!(*stats.enter_counts.get("patho_hosts").unwrap_or(&0), 1);
         assert_eq!(*stats.enter_counts.get("patho_field").unwrap_or(&0), 1);
         assert_eq!(*stats.enter_counts.get("planet").unwrap_or(&0), 1);
         assert_eq!(*stats.enter_counts.get("l2_weather").unwrap_or(&0), 1);
@@ -1880,7 +1884,7 @@ mod tests {
         // Each exclusive span must retain a meaningful share of its own sleep window without double-counting child spans.
         assert!(m_ns >= 14_000_000 && m_ns < 50_000_000, "unexpected metabolism ns={m_ns}");
         assert!(d_ns >= 7_000_000 && d_ns < 35_000_000, "unexpected l2_somatic_dev ns={d_ns}");
-        assert!(pc_ns >= 8_000_000 && pc_ns < 40_000_000, "unexpected patho_coupled ns={pc_ns}");
+        assert!(pc_ns >= 8_000_000 && pc_ns < 40_000_000, "unexpected patho_hosts ns={pc_ns}");
         assert!(pf_ns >= 5_000_000 && pf_ns < 35_000_000, "unexpected patho_field ns={pf_ns}");
         assert!(p_ns >= 7_000_000 && p_ns < 35_000_000, "unexpected planet ns={p_ns}");
         assert!(w_ns >= 4_000_000 && w_ns < 30_000_000, "unexpected l2_weather ns={w_ns}");

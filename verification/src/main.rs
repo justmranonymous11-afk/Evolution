@@ -604,6 +604,8 @@ fn run_viral_2c_inner(
                 .into_iter()
                 .map(|(label, immune_on)| {
                     let mut fork = seed_template.clone();
+                    let base_host_updates = fork.patho_host_updates_run;
+                    let base_field_updates = fork.patho_field_updates_run;
                     s.spawn(move || -> Result<(&'static str, Option<checkpoints::Entry>, Value, u64, u64)> {
                         let pool = rayon::ThreadPoolBuilder::new()
                             .num_threads(6)
@@ -719,8 +721,8 @@ fn run_viral_2c_inner(
                                 label,
                                 ckpt,
                                 val,
-                                fork.patho_host_updates_run,
-                                fork.patho_field_updates_run,
+                                fork.patho_host_updates_run.saturating_sub(base_host_updates),
+                                fork.patho_field_updates_run.saturating_sub(base_field_updates),
                             ))
                         })
                     })
@@ -2216,6 +2218,16 @@ fn main() -> Result<()> {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "unknown".to_string());
+            let git_dirty = std::process::Command::new("git")
+                .args(["diff", "--quiet", "HEAD"])
+                .status()
+                .map(|s| !s.success())
+                .unwrap_or(true);
+            let exe_blake3 = std::env::current_exe()
+                .ok()
+                .and_then(|p| fs::read(p).ok())
+                .map(|b| blake3::hash(&b).to_hex().to_string())
+                .unwrap_or_else(|| "unknown".to_string());
             let init_prev = w.live_viral_prevalence();
             let base_snapshot = json!({
                 "ckpt": ckpt.display().to_string(),
@@ -2238,6 +2250,8 @@ fn main() -> Result<()> {
             let (_, viral_2c, update_counts) = run_viral_2c_inner(&w, &qa, &args.out)?;
             let provenance = json!({
                 "git_sha": git_sha,
+                "git_dirty": git_dirty,
+                "exe_blake3": exe_blake3,
                 "ckpt_blake3": ckpt_blake3,
                 "host_cadence_ticks": sim_world::PATHO_HOST_CADENCE_TICKS,
                 "field_cadence_ticks": sim_world::PATHO_FIELD_CADENCE_TICKS,

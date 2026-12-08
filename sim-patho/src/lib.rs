@@ -806,7 +806,6 @@ impl PathoWorld {
     where
         F: Fn(usize, usize) -> f64,
     {
-        let _span = tracing::trace_span!("patho_field").entered();
         let (transported_umol, overflow_to_detritus_umol) = self.field.transport_spatial(
             neighbors,
             diffusivity,

@@ -2134,6 +2134,41 @@ fn handle_motile_cell_crossing_cold(
         o.step_t_cross = t_cross;
         o.step_exit_p = p_exit;
         o.step_entry_p = cross_entry_pos(o.position, old, p_exit, d_angle, entry_z);
+        let vx0 = if delta[0].is_finite() {
+            delta[0] / DT
+        } else {
+            0.0
+        };
+        let vy0 = if delta[1].is_finite() {
+            delta[1] / DT
+        } else {
+            0.0
+        };
+        let vz0 = if old[2].is_finite() && p0[2].is_finite() {
+            (old[2] - p0[2]) / DT
+        } else {
+            0.0
+        };
+        let (sd, cd) = libm::sincos(d_angle);
+        let vx_dst = vx0 * cd - vy0 * sd;
+        let vy_dst = vx0 * sd + vy0 * cd;
+        let vz_post = if o.position[2].is_finite() && p0[2].is_finite() {
+            (o.position[2] - p0[2]) / DT
+        } else {
+            vz0
+        };
+        // Clamp against pre-snap `vz0` so shelf elevation jumps never create fake vertical cliff slip.
+        let vz_dst = vz_post.clamp(vz0.min(0.0), vz0.max(0.0));
+        o.step_vel_ms = [vx_dst, vy_dst, vz_dst];
+        o.fluid_slip_ms = if !target_is_dry && o.position[2].is_finite() {
+            let dst_flow = local_water_current_3d(ne, o.position[2]);
+            let sx = vx_dst - dst_flow[0];
+            let sy = vy_dst - dst_flow[1];
+            let sz = vz_dst - dst_flow[2];
+            sqrt_nonneg_exact(sx * sx + sy * sy + sz * sz)
+        } else {
+            0.0
+        };
     } else {
         o.step_boundary_blocked = true;
         let (nx, ny) = if r_xy > 1e-12 {
@@ -2156,6 +2191,35 @@ fn handle_motile_cell_crossing_cold(
                 v[1] -= vn * ny;
             }
         }
+        let mut vx_b = if o.position[0].is_finite() && p0[0].is_finite() {
+            (o.position[0] - p0[0]) / DT
+        } else {
+            0.0
+        };
+        let mut vy_b = if o.position[1].is_finite() && p0[1].is_finite() {
+            (o.position[1] - p0[1]) / DT
+        } else {
+            0.0
+        };
+        let vn_b = vx_b * nx + vy_b * ny;
+        if vn_b > 0.0 {
+            vx_b -= vn_b * nx;
+            vy_b -= vn_b * ny;
+        }
+        let vz_b = if o.position[2].is_finite() && p0[2].is_finite() {
+            (o.position[2] - p0[2]) / DT
+        } else {
+            0.0
+        };
+        o.step_vel_ms = [vx_b, vy_b, vz_b];
+        o.fluid_slip_ms = if submerged_cell {
+            let sx = vx_b - amb_flow[0];
+            let sy = vy_b - amb_flow[1];
+            let sz = vz_b - amb_flow[2];
+            sqrt_nonneg_exact(sx * sx + sy * sy + sz * sz)
+        } else {
+            0.0
+        };
     }
 }
 
@@ -12514,7 +12578,9 @@ impl Life {
                             );
                         }
                         o.last_vz_ms = (o.position[2] - o.step_p0[2]) / DT;
-                        o.step_vel_ms[2] = o.last_vz_ms;
+                        if !o.step_crossed && !o.step_boundary_blocked {
+                            o.step_vel_ms[2] = o.last_vz_ms;
+                        }
                         dg[0] += o.mechanics.substep_guard_entries.saturating_sub(ge0);
                         dg[1] += o.mechanics.substep_clamp_count.saturating_sub(sc0);
                         dg[2] += o.mechanics.substep_nonfinite_recoveries.saturating_sub(nf0);
@@ -23251,6 +23317,538 @@ mod competition_tests {
         assert!(r_close.2 > 0);
         let r_stat = run_eco(0.03, [0.0; 3], [0.0; 3], 0.0, 0.0);
         assert!(r_close.3 > r_stat.3, "closing power={} must exceed stationary={}", r_close.3, r_stat.3);
+    }
+
+    #[test]
+    fn crossing_blocked_strips_outward_step_vel_and_updates_slip() {
+        let mut led = inventory();
+        let mut env = sphere::default_env_cells(0.0, 291.0);
+        for e in &mut env {
+            e.elevation_m = -2.0;
+            e.sea_level_m = 1.0;
+            e.is_vent = false;
+            e.current_uv = [0.05, 0.02];
+            e.local_o2_umol = 1_000_000;
+        }
+        let c_a = geo_sphere().default_shelf_cells[0];
+        let dir = [2.015, 0.015];
+        let c_shoal = step_to_neighbor(c_a, dir[0], dir[1]);
+        env[c_shoal].elevation_m = -0.001;
+        env[c_shoal].sea_level_m = 1.0;
+
+        let g = development::anguilliform_swimmer_fixture();
+        let init_m = Reaction::Photosynthesis.react(&mut led, 10).unwrap();
+        let mut o = Organism::born(111, 0, 0, 0, 1, g, c_a, [1.95, 0.0, 0.0], init_m, 200_000);
+        o.nodes = 2;
+        for nd in &mut o.graph.nodes {
+            nd.radius_m = 0.005;
+            nd.mineral = 0.0;
+            nd.tissue = [0.0; development::TISSUE_COUNT];
+            nd.tissue[development::tissue::LIPID] = 0.95;
+        }
+        o.expr.muscle = 0.0;
+        o.force = 0.0;
+        o.refresh_biomech_cache();
+        o.sync_mechanics_on_terrain([0.0; 3], false);
+        o.step_p0 = [1.95, 0.0, 0.0];
+        let delta = [0.065, 0.015, 0.0];
+        o.position = [1.95 + delta[0], delta[1], 0.0];
+        o.mechanics.translate(delta);
+        for v in &mut o.mechanics.velocity {
+            *v = [delta[0] / mechanics::DT, delta[1] / mechanics::DT, 0.0];
+        }
+        let old = o.position;
+        let r_xy = libm::sqrt(old[0] * old[0] + old[1] * old[1]);
+        let (nx, ny) = (old[0] / r_xy, old[1] / r_xy);
+        let amb_flow = local_water_current_3d(&env[c_a], o.position[2]);
+        o.step_vel_ms = [delta[0] / mechanics::DT, delta[1] / mechanics::DT, 0.0];
+        o.fluid_slip_ms = 999.0;
+
+        let z_lo = o
+            .mechanics
+            .pos
+            .iter()
+            .zip(&o.mechanics.radii)
+            .map(|(p, r)| p[2] - r)
+            .fold(f64::INFINITY, f64::min);
+        let z_hi = o
+            .mechanics
+            .pos
+            .iter()
+            .zip(&o.mechanics.radii)
+            .map(|(p, r)| p[2] + r)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let mut spent = 0i64;
+        handle_motile_cell_crossing_cold(
+            &mut o,
+            c_a,
+            &env,
+            true,
+            0.0,
+            z_lo,
+            z_hi,
+            0.0,
+            None,
+            delta,
+            amb_flow,
+            None,
+            2.0,
+            &mut spent,
+        );
+        assert!(o.step_boundary_blocked && !o.step_crossed);
+        let vn_out = o.step_vel_ms[0] * nx + o.step_vel_ms[1] * ny;
+        assert!(
+            vn_out <= 1e-12,
+            "blocked crossing failed to strip outward step_vel_ms: vn={vn_out} v={:?}",
+            o.step_vel_ms
+        );
+        let sx = o.step_vel_ms[0] - amb_flow[0];
+        let sy = o.step_vel_ms[1] - amb_flow[1];
+        let sz = o.step_vel_ms[2] - amb_flow[2];
+        let expected_slip = sqrt_nonneg_exact(sx * sx + sy * sy + sz * sz);
+        assert!(
+            (o.fluid_slip_ms - expected_slip).abs() <= 1e-12,
+            "blocked crossing fluid_slip_ms mismatch: got={} expected={expected_slip}",
+            o.fluid_slip_ms
+        );
+
+        // Production-path verification via `Life::tick_with_env`: pushing a passive swimmer into
+        // an impassable shoal via current must also strip outward `step_vel_ms` and update `fluid_slip_ms`.
+        let mut led_live = inventory();
+        let mut life_live = Life::new(720, &mut led_live);
+        life_live.mutations_enabled = false;
+        let ob_live: i64 = life_live.organisms.iter().map(|org| org.biomass).sum();
+        if ob_live > 0 {
+            led_live.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob_live).unwrap();
+        }
+        life_live.organisms.clear();
+        let mut env_live = env;
+        for (idx_e, e) in env_live.iter_mut().enumerate() {
+            e.elevation_m = if idx_e == c_a { -2.0 } else { -0.001 };
+            e.sea_level_m = 1.0;
+            e.is_vent = false;
+            e.current_uv = if idx_e == c_a { [1.5, 0.25] } else { [0.0, 0.0] };
+            e.local_o2_umol = 1_000_000;
+        }
+        let g_live = development::anguilliform_swimmer_fixture();
+        let m_live = Reaction::Photosynthesis.react(&mut led_live, 48).unwrap();
+        let mut o_live = Organism::born(121, 0, 0, 0, 1, g_live, c_a, [1.99, 0.005, -0.5], m_live, 0);
+        o_live.nodes = 2;
+        for nd in &mut o_live.graph.nodes {
+            nd.radius_m = 0.005;
+            nd.mineral = 0.6;
+        }
+        o_live.expr.muscle = 0.5;
+        o_live.expr.neural = 0.0;
+        o_live.expr.photo = 0.0;
+        o_live.refresh_biomech_cache();
+        o_live.sync_mechanics_on_terrain([0.0; 3], false);
+        life_live.organisms.push(o_live);
+        let mut saw_blocked = false;
+        for t in 1..=7u64 {
+            life_live.tick_with_env(t, &mut led_live, &env_live);
+            let org = &life_live.organisms[0];
+            if org.step_boundary_blocked {
+                saw_blocked = true;
+                assert!(!org.step_crossed && org.cell == c_a);
+                let r_p = libm::sqrt(org.position[0] * org.position[0] + org.position[1] * org.position[1]);
+                let (nx_l, ny_l) = (org.position[0] / r_p.max(1e-12), org.position[1] / r_p.max(1e-12));
+                let vn_live = org.step_vel_ms[0] * nx_l + org.step_vel_ms[1] * ny_l;
+                assert!(
+                    vn_live <= 1e-12,
+                    "tick_with_env blocked crossing leaked outward step_vel_ms: vn={vn_live} vel={:?}",
+                    org.step_vel_ms
+                );
+                let flow_l = local_water_current_3d(&env_live[c_a], org.position[2]);
+                let lx = org.step_vel_ms[0] - flow_l[0];
+                let ly = org.step_vel_ms[1] - flow_l[1];
+                let lz = org.step_vel_ms[2] - flow_l[2];
+                let exp_slip_l = sqrt_nonneg_exact(lx * lx + ly * ly + lz * lz);
+                assert!(
+                    (org.fluid_slip_ms - exp_slip_l).abs() <= 1e-12,
+                    "tick_with_env blocked slip mismatch: got={} exp={exp_slip_l}",
+                    org.fluid_slip_ms
+                );
+                break;
+            }
+        }
+        assert!(saw_blocked, "expected passive swimmer to hit blocked boundary within 8 ticks");
+    }
+
+    #[test]
+    fn crossing_accepted_rotates_step_vel_into_dest_frame() {
+        let mut c_src = None;
+        let mut d_angle_pick = 0.0f64;
+        for c in 0..CELLS {
+            let nc = step_to_neighbor(c, 2.02, 0.0);
+            let (_, d_ang) = cross_cell_parallel_transport(c, nc, [2.02, 0.0], 2.0);
+            if d_ang.abs() > 0.05 {
+                c_src = Some(c);
+                d_angle_pick = d_ang;
+                break;
+            }
+        }
+        let c_a = c_src.expect("expected at least one sphere seam edge with |d_angle| > 0.05");
+        let c_next = step_to_neighbor(c_a, 2.02, 0.0);
+
+        let mut led = inventory();
+        let mut env = sphere::default_env_cells(0.0, 291.0);
+        for e in &mut env {
+            e.elevation_m = -2.0;
+            e.sea_level_m = 1.0;
+            e.is_vent = false;
+            e.current_uv = [0.0; 2];
+            e.local_o2_umol = 1_000_000;
+        }
+        env[c_a].current_uv = [0.02, -0.01];
+        env[c_next].current_uv = [-0.03, 0.04];
+
+        let g = development::anguilliform_swimmer_fixture();
+        let init_m = Reaction::Photosynthesis.react(&mut led, 10).unwrap();
+        let mut o = Organism::born(112, 0, 0, 0, 1, g, c_a, [1.98, -0.01, -0.5], init_m, 200_000);
+        o.nodes = 2;
+        o.expr.muscle = 0.4;
+        o.force = 0.2;
+        o.refresh_biomech_cache();
+        o.sync_mechanics_on_terrain([0.0; 3], false);
+        o.step_p0 = [1.98, -0.01, -0.5];
+        let delta = [0.04, 0.02, 0.005];
+        o.position = [2.02, 0.01, -0.495];
+        o.mechanics.translate(delta);
+        let z_lo = o
+            .mechanics
+            .pos
+            .iter()
+            .zip(&o.mechanics.radii)
+            .map(|(p, r)| p[2] - r)
+            .fold(f64::INFINITY, f64::min);
+        let z_hi = o
+            .mechanics
+            .pos
+            .iter()
+            .zip(&o.mechanics.radii)
+            .map(|(p, r)| p[2] + r)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let mut spent = 0i64;
+        let z_raw_p = o.position[2];
+        let amb_flow = local_water_current_3d(&env[c_a], z_raw_p);
+        handle_motile_cell_crossing_cold(
+            &mut o,
+            c_a,
+            &env,
+            true,
+            z_raw_p,
+            z_lo,
+            z_hi,
+            -0.5,
+            None,
+            delta,
+            amb_flow,
+            None,
+            2.0,
+            &mut spent,
+        );
+        assert!(o.step_crossed && o.cell == c_next);
+        let (sd, cd) = libm::sincos(d_angle_pick);
+        let vx0 = delta[0] / mechanics::DT;
+        let vy0 = delta[1] / mechanics::DT;
+        let exp_vx = vx0 * cd - vy0 * sd;
+        let exp_vy = vx0 * sd + vy0 * cd;
+        let exp_vz = delta[2] / mechanics::DT;
+        assert!((o.step_vel_ms[0] - exp_vx).abs() <= 1e-12);
+        assert!((o.step_vel_ms[1] - exp_vy).abs() <= 1e-12);
+        assert!((o.step_vel_ms[2] - exp_vz).abs() <= 1e-12);
+        let dst_flow = local_water_current_3d(&env[c_next], o.position[2]);
+        let dx_s = exp_vx - dst_flow[0];
+        let dy_s = exp_vy - dst_flow[1];
+        let dz_s = exp_vz - dst_flow[2];
+        let exp_slip = sqrt_nonneg_exact(dx_s * dx_s + dy_s * dy_s + dz_s * dz_s);
+        assert!(
+            (o.fluid_slip_ms - exp_slip).abs() <= 1e-12,
+            "rotated crossing slip mismatch: got={} expected={exp_slip}",
+            o.fluid_slip_ms
+        );
+
+        // Production-path verification via `Life::tick_with_env` across the curved seam `(c_a -> c_next)`:
+        let mut led_live = inventory();
+        let mut life_live = Life::new(721, &mut led_live);
+        life_live.mutations_enabled = false;
+        let ob_live: i64 = life_live.organisms.iter().map(|org| org.biomass).sum();
+        if ob_live > 0 {
+            led_live.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob_live).unwrap();
+        }
+        life_live.organisms.clear();
+        let mut env_live = env;
+        env_live[c_a].current_uv = [1.5, 0.0];
+        env_live[c_next].current_uv = [-0.2, 0.3];
+        let g_live = development::anguilliform_swimmer_fixture();
+        let m_live = Reaction::Photosynthesis.react(&mut led_live, 10).unwrap();
+        let mut o_live = Organism::born(122, 0, 0, 0, 1, g_live, c_a, [1.99, 0.0, -0.5], m_live, 200_000);
+        o_live.nodes = 5;
+        o_live.expr.muscle = 0.5;
+        o_live.expr.neural = 0.0;
+        o_live.expr.photo = 0.0;
+        o_live.refresh_biomech_cache();
+        o_live.sync_mechanics_on_terrain([0.0; 3], false);
+        life_live.organisms.push(o_live);
+        let mut saw_crossed = false;
+        for t in 1..=8u64 {
+            life_live.tick_with_env(t, &mut led_live, &env_live);
+            let org = &life_live.organisms[0];
+            if org.step_crossed {
+                saw_crossed = true;
+                assert_eq!(org.cell, c_next);
+                let dflow = local_water_current_3d(&env_live[c_next], org.position[2]);
+                let sx = org.step_vel_ms[0] - dflow[0];
+                let sy = org.step_vel_ms[1] - dflow[1];
+                let sz = org.step_vel_ms[2] - dflow[2];
+                let exp_l = sqrt_nonneg_exact(sx * sx + sy * sy + sz * sz);
+                assert!(
+                    (org.fluid_slip_ms - exp_l).abs() <= 1e-12,
+                    "tick_with_env crossed slip mismatch: got={} exp={exp_l}",
+                    org.fluid_slip_ms
+                );
+                break;
+            }
+        }
+        assert!(saw_crossed, "expected swimmer to cross seam c_a -> c_next within 8 ticks");
+    }
+
+    #[test]
+    fn crossing_accepted_with_dest_height_step_avoids_cliff_teleport_slip() {
+        let mut led = inventory();
+        let c_a = geo_sphere().default_shelf_cells[0];
+        let c_next = step_to_neighbor(c_a, 2.02, 0.0);
+        let mut life = Life::new(718, &mut led);
+        life.mutations_enabled = false;
+        let ob: i64 = life.organisms.iter().map(|o| o.biomass).sum();
+        if ob > 0 {
+            led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob).unwrap();
+        }
+        life.organisms.clear();
+
+        let mut env = sphere::default_env_cells(0.0, 291.0);
+        for e in &mut env {
+            e.elevation_m = -2.0;
+            e.sea_level_m = 1.0;
+            e.is_vent = false;
+            e.current_uv = [0.0; 2];
+            e.local_o2_umol = 1_000_000;
+        }
+        env[c_a].current_uv = [1.5, 0.0];
+        env[c_next].elevation_m = -0.25;
+        env[c_next].sea_level_m = 1.0;
+        env[c_next].current_uv = [0.0, 0.0];
+
+        let g = development::anguilliform_swimmer_fixture();
+        let init_m = Reaction::Photosynthesis.react(&mut led, 10).unwrap();
+        let mut o = Organism::born(113, 0, 0, 0, 1, g, c_a, [1.99, 0.0, -1.0], init_m, 200_000);
+        o.nodes = 5;
+        o.expr.muscle = 0.5;
+        o.expr.photo = 0.0;
+        o.expr.neural = 0.0;
+        for nd in &mut o.graph.nodes {
+            nd.radius_m = 0.005;
+            nd.mineral = 0.0;
+            nd.tissue = [0.0; development::TISSUE_COUNT];
+            nd.tissue[development::tissue::LIPID] = 0.95;
+        }
+        o.refresh_biomech_cache();
+        o.sync_mechanics_on_terrain([0.0; 3], false);
+        life.organisms.push(o);
+
+        let mut crossed_on_tick = false;
+        for t in 1..=8u64 {
+            life.tick_with_env(t, &mut led, &env);
+            let org = &life.organisms[0];
+            if org.step_crossed {
+                crossed_on_tick = true;
+                assert_eq!(org.cell, c_next);
+                assert!(
+                    org.position[2] >= -0.25,
+                    "crossed organism was not lifted onto destination shoal: z={}",
+                    org.position[2]
+                );
+                assert!(
+                    org.last_vz_ms > 5.0,
+                    "expected real cliff snap in last_vz_ms, got {}",
+                    org.last_vz_ms
+                );
+                assert!(
+                    org.step_vel_ms[2].abs() < 1.0 && org.fluid_slip_ms < 2.5,
+                    "shelf height jump leaked cliff teleport into step_vel_ms/slip: vel={:?} slip={} last_vz={}",
+                    org.step_vel_ms,
+                    org.fluid_slip_ms,
+                    org.last_vz_ms
+                );
+                break;
+            }
+        }
+        assert!(crossed_on_tick, "expected organism to cross into shallow cell within 8 ticks");
+    }
+
+    #[test]
+    fn zero_atp_every_decision_trace_256t_matches_passive_and_1uj_funds() {
+        let g5_genome = development::anguilliform_swimmer_fixture();
+        let mut env = sphere::default_env_cells(0.0, 291.0);
+        for e in &mut env {
+            e.par = 0.0;
+            e.is_vent = false;
+            e.current_uv = [0.0, 0.0];
+            e.local_o2_umol = 1_000_000;
+        }
+        let cell = geo_sphere().default_shelf_cells[0];
+        let z0 = (env[cell].elevation_m + env[cell].sea_level_m) * 0.5;
+
+        let setup_swimmer = |led: &mut Ledger,
+                             drive_w: f32,
+                             turn_w: f32,
+                             init_action: [f64; 4],
+                             init_atp: i64|
+         -> Life {
+            let mut life = Life::new(719, led);
+            life.mutations_enabled = false;
+            life.track_stroke_telemetry = true;
+            let ob: i64 = life.organisms.iter().map(|o| o.biomass).sum();
+            if ob > 0 {
+                led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob).unwrap();
+            }
+            life.organisms.clear();
+            let mass = Reaction::Photosynthesis.react(led, 48).unwrap();
+            let mut o = Organism::born(1, 0, 0, 0, 1, g5_genome.clone(), cell, [0.0, 0.0, z0], mass, init_atp);
+            o.nodes = 5;
+            o.heading_rad = 0.0;
+            o.sync_mechanics([0.0; 3]);
+            o.refresh_biomech_cache();
+            o.expr.neural = 0.4;
+            o.expr.muscle = 0.5;
+            o.expr.photo = 0.0;
+            o.expr.chemo = 0.0;
+            o.brain.w_act = [[0.0; brain::N_LAT]; brain::N_ACT];
+            o.brain.elig_act = [[0.0; brain::N_LAT]; brain::N_ACT];
+            o.brain.w_reflex = [[0.0; brain::N_AFF]; brain::N_ACT];
+            o.brain.elig_reflex = [[0.0; brain::N_AFF]; brain::N_ACT];
+            o.brain.w_reflex[0][0] = drive_w;
+            o.brain.w_reflex[1][0] = turn_w;
+            o.action_vec = init_action;
+            life.organisms.push(o);
+            life
+        };
+
+        let mut led_pas = inventory();
+        let mut life_pas = setup_swimmer(&mut led_pas, 0.0, 0.0, [0.0; 4], 0);
+        let mut led_cmd = inventory();
+        let mut life_cmd = setup_swimmer(&mut led_cmd, 2.0, 2.0, [0.85, 0.85, 0.0, 0.0], 0);
+
+        let mut decision_ticks_seen = 0usize;
+        let mut prev_spent_cmd = life_cmd.spent_uj;
+        for t in 1..=256u64 {
+            life_pas.organisms[0].atp_uj = 0;
+            life_cmd.organisms[0].atp_uj = 0;
+            life_pas.tick_with_env(t, &mut led_pas, &env);
+            life_cmd.tick_with_env(t, &mut led_cmd, &env);
+            assert_eq!(life_pas.organisms.len(), 1, "passive died or divided on tick {t}");
+            assert_eq!(life_cmd.organisms.len(), 1, "cmd died or divided on tick {t}");
+            if t % 8 != 0 {
+                assert_eq!(life_cmd.spent_uj, prev_spent_cmd, "unexpected ATP debit on tick {t}");
+            }
+            let (_, mg) = life_cmd.organisms[0].ensure_expr_cache();
+            let op = &life_pas.organisms[0];
+            let oc = &life_cmd.organisms[0];
+            if (oc.id.wrapping_add(t)) % 4 == 0 {
+                decision_ticks_seen += 1;
+            }
+            assert!(
+                oc.cpg.amplitude * mg > 1e-6 && oc.cpg.turn.abs() > 1e-6,
+                "commanded swimmer failed to request nonzero stroke+turn on tick {t}"
+            );
+            let f0 = compute_funded_actuation_with_turn(oc.cpg.amplitude, mg, oc.cpg.turn, 5, 0);
+            assert_eq!(
+                (
+                    f0.paid_uj,
+                    f0.funded_amp.to_bits(),
+                    f0.drive_amp.to_bits(),
+                    f0.turn_amp.to_bits(),
+                    f0.act_scale.to_bits(),
+                    f0.turn_bias.to_bits(),
+                ),
+                (0, 0, 0, 0, 0, 0),
+                "funding guard failed canonical +0.0 on tick {t}"
+            );
+            assert_eq!(oc.force.to_bits(), 0, "non-canonical or non-zero force at 0 ATP on tick {t}");
+            assert_eq!(oc.active_speed_ms, 0.0, "non-zero active_speed_ms at 0 ATP on tick {t}");
+            assert!(life_cmd.last_step_paid_strokes.is_empty(), "paid stroke at 0 ATP on tick {t}");
+            assert_eq!(oc.action_vec, [0.85, 0.85, 0.0, 0.0], "action_vec mutated at 0 ATP tick {t}");
+            assert_eq!(oc.heading_rad.to_bits(), op.heading_rad.to_bits(), "heading diverged at tick {t}");
+            for d in 0..3 {
+                assert_eq!(oc.position[d].to_bits(), op.position[d].to_bits(), "pos[{d}] diverged tick {t}");
+                assert_eq!(oc.step_vel_ms[d].to_bits(), op.step_vel_ms[d].to_bits(), "step_vel_ms[{d}] diverged tick {t}");
+            }
+            assert_eq!(oc.fluid_slip_ms.to_bits(), op.fluid_slip_ms.to_bits(), "fluid_slip_ms diverged tick {t}");
+            for (pa, pp) in oc.mechanics.pos.iter().zip(&op.mechanics.pos) {
+                for d in 0..3 {
+                    assert_eq!(pa[d].to_bits(), pp[d].to_bits(), "node pos[{d}] diverged tick {t}");
+                }
+            }
+            for (va, vp) in oc.mechanics.velocity.iter().zip(&op.mechanics.velocity) {
+                for d in 0..3 {
+                    assert_eq!(va[d].to_bits(), vp[d].to_bits(), "node vel[{d}] diverged tick {t}");
+                }
+            }
+            if t % 8 == 0 {
+                if life_pas.organisms[0].biomass < 48 {
+                    let add_p = 48 - life_pas.organisms[0].biomass;
+                    let top_p = Reaction::Photosynthesis.react(&mut led_pas, add_p).unwrap();
+                    life_pas.organisms[0].biomass += top_p;
+                }
+                if life_cmd.organisms[0].biomass < 48 {
+                    let add_c = 48 - life_cmd.organisms[0].biomass;
+                    let top_c = Reaction::Photosynthesis.react(&mut led_cmd, add_c).unwrap();
+                    life_cmd.organisms[0].biomass += top_c;
+                }
+            }
+            prev_spent_cmd = life_cmd.spent_uj;
+        }
+        assert_eq!(decision_ticks_seen, 64);
+
+        // 1 uJ funds real motor actuation on non-decision tick `t = 1` (`(1 + 1) % 4 != 0`).
+        let mut led_1pas = inventory();
+        let mut life_1pas = setup_swimmer(&mut led_1pas, 0.0, 0.0, [0.0; 4], 1);
+        let mut led_1cmd = inventory();
+        let mut life_1cmd = setup_swimmer(&mut led_1cmd, 2.0, 2.0, [0.85, 0.85, 0.0, 0.0], 1);
+        life_1pas.tick_with_env(1, &mut led_1pas, &env);
+        life_1cmd.tick_with_env(1, &mut led_1cmd, &env);
+        let o1p = &life_1pas.organisms[0];
+        let o1c = &life_1cmd.organisms[0];
+        let paid_1cmd: i64 = life_1cmd.last_step_paid_strokes.iter().map(|s| s.paid_uj).sum();
+        assert_eq!(paid_1cmd, 1, "1 uJ failed to fund exactly 1 paid stroke");
+        assert!(o1c.force > 0.0, "1 uJ failed to fund nonzero actuation force");
+        let dh_1cmd = (o1c.heading_rad - o1p.heading_rad + std::f64::consts::PI)
+            .rem_euclid(std::f64::consts::TAU)
+            - std::f64::consts::PI;
+        assert!(
+            dh_1cmd.abs() > 1e-6
+                || o1c.mechanics.max_hinge_target_delta() > 1e-6,
+            "1 uJ funded stroke failed to produce measurable mechanical actuation vs passive"
+        );
+
+        // On decision tick `t = 3` (`(1 + 3) % 4 == 0`), 1 uJ is consumed by neural inference (motor gets 0),
+        // while `8 + 1 = 9 uJ` funds neural (8 uJ) AND 1 uJ motor stroke.
+        let mut led_d1 = inventory();
+        let mut life_d1 = setup_swimmer(&mut led_d1, 2.0, 2.0, [0.85, 0.85, 0.0, 0.0], 1);
+        life_d1.tick_with_env(3, &mut led_d1, &env);
+        assert_eq!(life_d1.organisms[0].force, 0.0);
+        assert!(life_d1.last_step_paid_strokes.is_empty());
+
+        let mut led_d9 = inventory();
+        let mut life_d9 = setup_swimmer(&mut led_d9, 2.0, 2.0, [0.85, 0.85, 0.0, 0.0], 9);
+        life_d9.tick_with_env(3, &mut led_d9, &env);
+        assert_eq!(life_d9.organisms[0].atp_uj, 0);
+        assert_eq!(
+            life_d9.last_step_paid_strokes.iter().map(|s| s.paid_uj).sum::<i64>(),
+            1
+        );
+        assert!(life_d9.organisms[0].force > 0.0);
     }
 
     #[test]
