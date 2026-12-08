@@ -1574,51 +1574,22 @@ impl Mechanics {
         let theta = F64x4::vselect(uv_ge0, theta_p, pi.vsub(theta_p));
 
         let jw_arr = jw_v.to_array();
-        let comp_arr = comp_v.to_array();
         let target_arr = target_v.to_array();
         let theta_arr = theta.to_array();
         let bhn_arr = bh_dot_n.to_array();
         let scale_arr = scale.to_array();
         let idm_arr = inv_dm.to_array();
+        let _ = (oop_mask, comp_v, na_v, u, v, inv_u2, inv_v2, w, inv_w, iaa, dia, iab, dib, iac, dic, ta, tb, tc);
         for lane in 0..4 {
-            let is_oop = (oop_mask & (1 << lane)) != 0;
-            let (lambda_t, wa, wb, wc) = if is_oop {
-                let Some(res) = Self::hinge_oop_delta_cold(
-                    [u[0].lane(lane), u[1].lane(lane), u[2].lane(lane)],
-                    [v[0].lane(lane), v[1].lane(lane), v[2].lane(lane)],
-                    inv_u2.lane(lane),
-                    inv_v2.lane(lane),
-                    [w[0].lane(lane), w[1].lane(lane), w[2].lane(lane)],
-                    inv_w.lane(lane),
-                    theta_arr[lane],
-                    [na_v[0].lane(lane), na_v[1].lane(lane), na_v[2].lane(lane)],
-                    target_arr[lane],
-                    comp_arr[lane],
-                    iaa.lane(lane),
-                    dia.lane(lane),
-                    iab.lane(lane),
-                    dib.lane(lane),
-                    iac.lane(lane),
-                    dic.lane(lane),
-                    [ta[0].lane(lane), ta[1].lane(lane), ta[2].lane(lane)],
-                    [tb[0].lane(lane), tb[1].lane(lane), tb[2].lane(lane)],
-                    [tc[0].lane(lane), tc[1].lane(lane), tc[2].lane(lane)],
-                ) else {
-                    continue;
-                };
-                res
+            let err = theta_arr[lane] - target_arr[lane] * bhn_arr[lane];
+            let raw_lt = (-err * scale_arr[lane]) * idm_arr[lane];
+            let wa = [wa_t[0].lane(lane), wa_t[1].lane(lane), wa_t[2].lane(lane)];
+            let wb = [wb_t[0].lane(lane), wb_t[1].lane(lane), wb_t[2].lane(lane)];
+            let wc = [wc_t[0].lane(lane), wc_t[1].lane(lane), wc_t[2].lane(lane)];
+            let lambda_t = if err.abs() <= 0.20 {
+                raw_lt
             } else {
-                let err = theta_arr[lane] - target_arr[lane] * bhn_arr[lane];
-                let raw_lt = (-err * scale_arr[lane]) * idm_arr[lane];
-                let wa = [wa_t[0].lane(lane), wa_t[1].lane(lane), wa_t[2].lane(lane)];
-                let wb = [wb_t[0].lane(lane), wb_t[1].lane(lane), wb_t[2].lane(lane)];
-                let wc = [wc_t[0].lane(lane), wc_t[1].lane(lane), wc_t[2].lane(lane)];
-                let lambda_t = if err.abs() <= 0.20 {
-                    raw_lt
-                } else {
-                    capped_hinge_step_cold(raw_lt, wa, wb, wc)
-                };
-                (lambda_t, wa, wb, wc)
+                capped_hinge_step_cold(raw_lt, wa, wb, wc)
             };
             let s = if JACOBI { jw_arr[lane] * lambda_t } else { lambda_t };
             Self::commit_hinge_lane_scalar_x4::<JACOBI>(lane, a, b, c, s, wa, wb, wc, pa);
@@ -3021,9 +2992,11 @@ impl Mechanics {
 
     #[inline(never)]
     #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
     fn predict_pelagic_rft_x4<const HAS_WEBS: bool>(
         n: usize,
         hv: F64x4,
+        has_grav_mask: F64x4,
         flow_vx: F64x4,
         flow_vy: F64x4,
         flow_vz: F64x4,
@@ -3034,13 +3007,15 @@ impl Mechanics {
         let n = n.min(INLINE_NODES);
         let zero = F64x4::splat(0.0);
         let one = F64x4::splat(1.0);
+        let h2v = hv.vmul(hv);
+        let tol18 = F64x4::splat(1e-18);
         for i in 0..n {
             s.old_px[i] = s.pos.px[i];
             s.old_py[i] = s.pos.py[i];
             s.old_pz[i] = s.pos.pz[i];
             let (tx, ty, tz) = (s.ro.tx_v[i], s.ro.ty_v[i], s.ro.tz_v[i]);
-            let (mut vxi, mut vyi, mut vzi) = (s.vx[i], s.vy[i], s.vz[i]);
             if HAS_WEBS {
+                let (mut vxi, mut vyi, mut vzi) = (s.vx[i], s.vy[i], s.vz[i]);
                 let (fx, fy, fz) = (s.fx_v[i].vmul(hv), s.fy_v[i].vmul(hv), s.fz_v[i].vmul(hv));
                 let ia = s.ro.inv_a_v[i];
                 let di = s.ro.d_inv_v[i];
@@ -3049,42 +3024,73 @@ impl Mechanics {
                 vyi = vyi.vadd(ia.vmul(fy).vadd(k.vmul(ty)));
                 vzi = vzi.vadd(ia.vmul(fz).vadd(k.vmul(tz)));
                 vzi = vzi.vadd(s.buoy_v[i].vmul(s.inv_dm_v[i]));
-            } else {
-                vzi = vzi.vadd(s.buoy_v[i]);
-            }
-            let rx = vxi.vsub(flow_vx);
-            let ry = vyi.vsub(flow_vy);
-            let rz = vzi.vsub(flow_vz);
-            let v_par_s = dot3_x4([rx, ry, rz], [tx, ty, tz]);
-            let (vpx, vpy, vpz) = (v_par_s.vmul(tx), v_par_s.vmul(ty), v_par_s.vmul(tz));
-            let (ppx, ppy, ppz) = (rx.vsub(vpx), ry.vsub(vpy), rz.vsub(vpz));
-            let sp_par = v_par_s.vabs();
-            let vp2 = dot3_x4([ppx, ppy, ppz], [ppx, ppy, ppz]);
-            let sp_perp = F64x4::vselect(vp2.vgt(zero), vp2.vsqrt(), zero);
-            let (d_par, d_perp) = if HAS_WEBS {
+                let rx = vxi.vsub(flow_vx);
+                let ry = vyi.vsub(flow_vy);
+                let rz = vzi.vsub(flow_vz);
+                let v_par_s = dot3_x4([rx, ry, rz], [tx, ty, tz]);
+                let (vpx, vpy, vpz) = (v_par_s.vmul(tx), v_par_s.vmul(ty), v_par_s.vmul(tz));
+                let (ppx, ppy, ppz) = (rx.vsub(vpx), ry.vsub(vpy), rz.vsub(vpz));
+                let sp_par = v_par_s.vabs();
+                let vp2 = dot3_x4([ppx, ppy, ppz], [ppx, ppy, ppz]);
+                let sp_perp = F64x4::vselect(vp2.vgt(zero), vp2.vsqrt(), zero);
                 let inv_dm = s.inv_dm_v[i];
                 let area = s.web_area_v[i];
                 let cp = s.web_cpar_v[i];
                 let cq = s.web_cperp_v[i];
-                (
-                    one.vadd(cp.vadd(half_rho_par.vmul(area).vmul(sp_par)).vmul(inv_dm)),
-                    one.vadd(cq.vadd(half_rho_perp.vmul(area).vmul(sp_perp)).vmul(inv_dm)),
-                )
+                let d_par = one.vadd(cp.vadd(half_rho_par.vmul(area).vmul(sp_par)).vmul(inv_dm));
+                let d_perp = one.vadd(cq.vadd(half_rho_perp.vmul(area).vmul(sp_perp)).vmul(inv_dm));
+                let inv_pp = one.vdiv(d_par.vmul(d_perp));
+                let s_par = d_perp.vmul(inv_pp);
+                let s_perp = d_par.vmul(inv_pp);
+                let dpx = hv.vmul(flow_vx.vadd(vpx.vmul(s_par)).vadd(ppx.vmul(s_perp)));
+                let dpy = hv.vmul(flow_vy.vadd(vpy.vmul(s_par)).vadd(ppy.vmul(s_perp)));
+                let dpz = hv.vmul(flow_vz.vadd(vpz.vmul(s_par)).vadd(ppz.vmul(s_perp)));
+                s.pos.px[i] = s.pos.px[i].vadd(dpx);
+                s.pos.py[i] = s.pos.py[i].vadd(dpy);
+                s.pos.pz[i] = s.pos.pz[i].vadd(dpz);
             } else {
-                (
-                    s.c_par_v[i].vadd(s.c_q_par_v[i].vmul(sp_par)),
-                    s.c_perp_v[i].vadd(s.c_q_perp_v[i].vmul(sp_perp)),
-                )
-            };
-            let inv_pp = one.vdiv(d_par.vmul(d_perp));
-            let s_par = d_perp.vmul(inv_pp);
-            let s_perp = d_par.vmul(inv_pp);
-            let dpx = hv.vmul(flow_vx.vadd(vpx.vmul(s_par)).vadd(ppx.vmul(s_perp)));
-            let dpy = hv.vmul(flow_vy.vadd(vpy.vmul(s_par)).vadd(ppy.vmul(s_perp)));
-            let dpz = hv.vmul(flow_vz.vadd(vpz.vmul(s_par)).vadd(ppz.vmul(s_perp)));
-            s.pos.px[i] = s.pos.px[i].vadd(dpx);
-            s.pos.py[i] = s.pos.py[i].vadd(dpy);
-            s.pos.pz[i] = s.pos.pz[i].vadd(dpz);
+                let rx = s.vx[i].vsub(flow_vx);
+                let ry = s.vy[i].vsub(flow_vy);
+                let rz = s.vz[i].vsub(flow_vz);
+                let v_par_s = dot3_x4([rx, ry, rz], [tx, ty, tz]);
+                let (vpx, vpy, vpz) = (v_par_s.vmul(tx), v_par_s.vmul(ty), v_par_s.vmul(tz));
+                let (ppx, ppy, ppz) = (rx.vsub(vpx), ry.vsub(vpy), rz.vsub(vpz));
+                let sp_par = v_par_s.vabs();
+                let vp2 = dot3_x4([ppx, ppy, ppz], [ppx, ppy, ppz]);
+                let sp_perp = F64x4::vselect(vp2.vgt(zero), vp2.vsqrt(), zero);
+                let m_par = s.mi_v[i];
+                let m_perp = m_par.vadd(s.base_cyl_v[i]);
+                let c_q_par = s.c_q_par_v[i].vmul(sp_par);
+                let c_q_perp = s.c_q_perp_v[i].vmul(sp_perp);
+                let den_bw = m_par.vadd(hv.vmul(s.c_par_v[i]));
+                let den_aw = m_perp.vadd(hv.vmul(s.c_perp_v[i]));
+                let inv_b_w = one.vdiv(F64x4::vselect(den_bw.vgt(tol18), den_bw, tol18));
+                let inv_a_w = one.vdiv(F64x4::vselect(den_aw.vgt(tol18), den_aw, tol18));
+                let d_inv_w = inv_b_w.vsub(inv_a_w);
+                let den_qp = m_par.vadd(hv.vmul(c_q_par));
+                let den_qn = m_perp.vadd(hv.vmul(c_q_perp));
+                let q_par = m_par.vdiv(F64x4::vselect(den_qp.vgt(tol18), den_qp, tol18));
+                let q_perp = m_perp.vdiv(F64x4::vselect(den_qn.vgt(tol18), den_qn, tol18));
+                let s_par = m_par.vmul(inv_b_w).vmul(q_par);
+                let s_perp = m_perp.vmul(inv_a_w).vmul(q_perp);
+                let bz = s.buoy_v[i];
+                let kz = d_inv_w.vmul(dot3_x4([tx, ty, tz], [zero, zero, bz]));
+                let wfx = F64x4::vselect(has_grav_mask, inv_a_w.vmul(zero).vadd(kz.vmul(tx)), zero);
+                let wfy = F64x4::vselect(has_grav_mask, inv_a_w.vmul(zero).vadd(kz.vmul(ty)), zero);
+                let wfz = F64x4::vselect(has_grav_mask, inv_a_w.vmul(bz).vadd(kz.vmul(tz)), zero);
+                let dpx = hv
+                    .vmul(flow_vx.vadd(vpx.vmul(s_par)).vadd(ppx.vmul(s_perp)))
+                    .vadd(h2v.vmul(wfx));
+                let dpy = hv
+                    .vmul(flow_vy.vadd(vpy.vmul(s_par)).vadd(ppy.vmul(s_perp)))
+                    .vadd(h2v.vmul(wfy));
+                let dpz = hv
+                    .vmul(flow_vz.vadd(vpz.vmul(s_par)).vadd(ppz.vmul(s_perp)))
+                    .vadd(h2v.vmul(wfz));
+                s.pos.px[i] = s.pos.px[i].vadd(dpx);
+                s.pos.py[i] = s.pos.py[i].vadd(dpy);
+                s.pos.pz[i] = s.pos.pz[i].vadd(dpz);
+            }
         }
     }
 
@@ -3137,6 +3143,14 @@ impl Mechanics {
                 && hot2.len() >= n && cold2.len() >= n
                 && hot3.len() >= n && cold3.len() >= n
         );
+        let g0_ok = env0.gravity_ms2.is_finite() && env0.gravity_ms2 > 0.0;
+        let g1_ok = env1.gravity_ms2.is_finite() && env1.gravity_ms2 > 0.0;
+        let g2_ok = env2.gravity_ms2.is_finite() && env2.gravity_ms2 > 0.0;
+        let g3_ok = env3.gravity_ms2.is_finite() && env3.gravity_ms2 > 0.0;
+        let g0_eff = if g0_ok { env0.gravity_ms2 } else { 0.0 };
+        let g1_eff = if g1_ok { env1.gravity_ms2 } else { 0.0 };
+        let g2_eff = if g2_ok { env2.gravity_ms2 } else { 0.0 };
+        let g3_eff = if g3_ok { env3.gravity_ms2 } else { 0.0 };
         for i in 0..n {
             s.ro.edge_jw_v[i] = one;
             s.ro.tx_v[i] = zero;
@@ -3185,28 +3199,29 @@ impl Mechanics {
                     s.base_inv_dm_v[i] = s.inv_dm_v[i];
                     s.base_cyl_v[i] = F64x4::splat(cn0.cyl_added);
                 } else {
-                    s.c_par_v[i] = F64x4::splat(hn0.c_par_dm);
-                    s.c_q_par_v[i] = F64x4::splat(hn0.c_q_par_dm);
-                    s.c_perp_v[i] = F64x4::splat(hn0.c_perp_dm);
-                    s.c_q_perp_v[i] = F64x4::splat(hn0.c_q_perp_dm);
+                    let hra0 = 0.5 * rho0 * cn0.area;
+                    let hra1 = 0.5 * rho1 * cn0.area;
+                    let hra2 = 0.5 * rho2 * cn0.area;
+                    let hra3 = 0.5 * rho3 * cn0.area;
+                    s.c_par_v[i] = F64x4::splat(cn0.c_par);
+                    s.c_q_par_v[i] = F64x4::new(hra0 * CD_PAR, hra1 * CD_PAR, hra2 * CD_PAR, hra3 * CD_PAR);
+                    s.c_perp_v[i] = F64x4::splat(cn0.c_perp);
+                    s.c_q_perp_v[i] = F64x4::new(hra0 * CD_PERP, hra1 * CD_PERP, hra2 * CD_PERP, hra3 * CD_PERP);
+                    s.base_cyl_v[i] = F64x4::splat(cn0.cyl_added);
                 }
-                let fb0 = rho0 * cn0.vol_m3 * env0.gravity_ms2;
-                let fb1 = rho1 * cn0.vol_m3 * env1.gravity_ms2;
-                let fb2 = rho2 * cn0.vol_m3 * env2.gravity_ms2;
-                let fb3 = rho3 * cn0.vol_m3 * env3.gravity_ms2;
+                let fb0 = rho0 * cn0.vol_m3 * g0_eff;
+                let fb1 = rho1 * cn0.vol_m3 * g1_eff;
+                let fb2 = rho2 * cn0.vol_m3 * g2_eff;
+                let fb3 = rho3 * cn0.vol_m3 * g3_eff;
                 const_buoy0 += fb0;
                 const_buoy1 += fb1;
                 const_buoy2 += fb2;
                 const_buoy3 += fb3;
-                let ng0 = fb0 - hn0.mi * env0.gravity_ms2;
-                let ng1 = fb1 - hn0.mi * env1.gravity_ms2;
-                let ng2 = fb2 - hn0.mi * env2.gravity_ms2;
-                let ng3 = fb3 - hn0.mi * env3.gravity_ms2;
-                s.buoy_v[i] = if HAS_WEBS {
-                    F64x4::new(ng0, ng1, ng2, ng3)
-                } else {
-                    F64x4::new(ng0 * cn0.inv_dm, ng1 * cn0.inv_dm, ng2 * cn0.inv_dm, ng3 * cn0.inv_dm)
-                };
+                let ng0 = fb0 - hn0.mi * g0_eff;
+                let ng1 = fb1 - hn0.mi * g1_eff;
+                let ng2 = fb2 - hn0.mi * g2_eff;
+                let ng3 = fb3 - hn0.mi * g3_eff;
+                s.buoy_v[i] = F64x4::new(ng0, ng1, ng2, ng3);
                 if same_hydro || !hn0.is_hydro {
                     let r0_i = cn0.r0;
                     let r_v = F64x4::splat(r0_i);
@@ -3284,28 +3299,29 @@ impl Mechanics {
                     s.base_inv_dm_v[i] = s.inv_dm_v[i];
                     s.base_cyl_v[i] = F64x4::new(cn0.cyl_added, cn1.cyl_added, cn2.cyl_added, cn3.cyl_added);
                 } else {
-                    s.c_par_v[i] = F64x4::new(hn0.c_par_dm, hn1.c_par_dm, hn2.c_par_dm, hn3.c_par_dm);
-                    s.c_q_par_v[i] = F64x4::new(hn0.c_q_par_dm, hn1.c_q_par_dm, hn2.c_q_par_dm, hn3.c_q_par_dm);
-                    s.c_perp_v[i] = F64x4::new(hn0.c_perp_dm, hn1.c_perp_dm, hn2.c_perp_dm, hn3.c_perp_dm);
-                    s.c_q_perp_v[i] = F64x4::new(hn0.c_q_perp_dm, hn1.c_q_perp_dm, hn2.c_q_perp_dm, hn3.c_q_perp_dm);
+                    let hra0 = 0.5 * rho0 * cn0.area;
+                    let hra1 = 0.5 * rho1 * cn1.area;
+                    let hra2 = 0.5 * rho2 * cn2.area;
+                    let hra3 = 0.5 * rho3 * cn3.area;
+                    s.c_par_v[i] = F64x4::new(cn0.c_par, cn1.c_par, cn2.c_par, cn3.c_par);
+                    s.c_q_par_v[i] = F64x4::new(hra0 * CD_PAR, hra1 * CD_PAR, hra2 * CD_PAR, hra3 * CD_PAR);
+                    s.c_perp_v[i] = F64x4::new(cn0.c_perp, cn1.c_perp, cn2.c_perp, cn3.c_perp);
+                    s.c_q_perp_v[i] = F64x4::new(hra0 * CD_PERP, hra1 * CD_PERP, hra2 * CD_PERP, hra3 * CD_PERP);
+                    s.base_cyl_v[i] = F64x4::new(cn0.cyl_added, cn1.cyl_added, cn2.cyl_added, cn3.cyl_added);
                 }
-                let fb0 = rho0 * cn0.vol_m3 * env0.gravity_ms2;
-                let fb1 = rho1 * cn1.vol_m3 * env1.gravity_ms2;
-                let fb2 = rho2 * cn2.vol_m3 * env2.gravity_ms2;
-                let fb3 = rho3 * cn3.vol_m3 * env3.gravity_ms2;
+                let fb0 = rho0 * cn0.vol_m3 * g0_eff;
+                let fb1 = rho1 * cn1.vol_m3 * g1_eff;
+                let fb2 = rho2 * cn2.vol_m3 * g2_eff;
+                let fb3 = rho3 * cn3.vol_m3 * g3_eff;
                 const_buoy0 += fb0;
                 const_buoy1 += fb1;
                 const_buoy2 += fb2;
                 const_buoy3 += fb3;
-                let ng0 = fb0 - hn0.mi * env0.gravity_ms2;
-                let ng1 = fb1 - hn1.mi * env1.gravity_ms2;
-                let ng2 = fb2 - hn2.mi * env2.gravity_ms2;
-                let ng3 = fb3 - hn3.mi * env3.gravity_ms2;
-                s.buoy_v[i] = if HAS_WEBS {
-                    F64x4::new(ng0, ng1, ng2, ng3)
-                } else {
-                    F64x4::new(ng0 * cn0.inv_dm, ng1 * cn1.inv_dm, ng2 * cn2.inv_dm, ng3 * cn3.inv_dm)
-                };
+                let ng0 = fb0 - hn0.mi * g0_eff;
+                let ng1 = fb1 - hn1.mi * g1_eff;
+                let ng2 = fb2 - hn2.mi * g2_eff;
+                let ng3 = fb3 - hn3.mi * g3_eff;
+                s.buoy_v[i] = F64x4::new(ng0, ng1, ng2, ng3);
                 let r0_i = if any_hydro0 && hn0.is_hydro { rad0[i] } else { cn0.r0 };
                 let r1_i = if any_hydro1 && hn1.is_hydro { rad1[i] } else { cn1.r0 };
                 let r2_i = if any_hydro2 && hn2.is_hydro { rad2[i] } else { cn2.r0 };
@@ -3783,6 +3799,13 @@ impl Mechanics {
         let mut n_wg_v = 0usize;
         let mut last_normals = [0.0f64; 4];
 
+        let has_grav_mask = F64x4::new(
+            if env0.gravity_ms2.is_finite() && env0.gravity_ms2 > 0.0 { 1.0 } else { 0.0 },
+            if env1.gravity_ms2.is_finite() && env1.gravity_ms2 > 0.0 { 1.0 } else { 0.0 },
+            if env2.gravity_ms2.is_finite() && env2.gravity_ms2 > 0.0 { 1.0 } else { 0.0 },
+            if env3.gravity_ms2.is_finite() && env3.gravity_ms2 > 0.0 { 1.0 } else { 0.0 },
+        )
+        .vgt(zero);
         let d2_cap = F64x4::splat(0.00015625);
         let has_friction = use_air
             && (env0.ground_mu > 0.0
@@ -3929,6 +3952,7 @@ impl Mechanics {
             Self::predict_pelagic_rft_x4::<HAS_WEBS>(
                 n,
                 hv,
+                has_grav_mask,
                 flow_vx,
                 flow_vy,
                 flow_vz,

@@ -4,11 +4,240 @@
 use crate::brain;
 use crate::development::{Expression, Graph};
 use crate::land;
-use crate::mechanics::Mechanics;
+use crate::mechanics::{Mechanics, MechanicsV5};
 use crate::modal::ModalFlora;
 use crate::Organism;
 use protocol::{Genome, LocalSensoryInput};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+#[derive(Clone, Debug)]
+pub struct OrganismV5(pub Organism);
+
+impl OrganismV5 {
+    pub fn from_organism(o: &Organism) -> Self {
+        Self(o.clone())
+    }
+
+    pub fn into_organism(self) -> Organism {
+        self.0
+    }
+}
+
+#[derive(Serialize)]
+struct OrganismV5WireRef<'a> {
+    id: u64,
+    parent: u64,
+    second_parent: u64,
+    birth_tick: u64,
+    generation: u32,
+    genome: &'a Genome,
+    biomass: i64,
+    atp_uj: i64,
+    nodes: usize,
+    position: [f64; 3],
+    heading_rad: f64,
+    active_speed_ms: f64,
+    drift_speed_ms: f64,
+    cell: usize,
+    land: Option<&'a land::LandState>,
+    last_sense: LocalSensoryInput,
+    brain: brain::PredictiveForebrainWireRef<'a>,
+    mechanics: MechanicsV5,
+    graph: &'a Graph,
+    expr: &'a Expression,
+    chromo_rgba: [u8; 4],
+    biolum_rgb: [u8; 3],
+    reflectance: [f64; 5],
+    vocal_power_w: f64,
+    damage: f64,
+    gut_fill: f64,
+    sessile_anchored: bool,
+    oxidized: u64,
+    fermented: u64,
+    fixed: u64,
+    ingested: u64,
+    fix_residue: [f64; 2],
+    ingest_residue_bed: f64,
+    ingest_residue_pel: f64,
+    force: f64,
+    autotrophic_stock: f64,
+    modal_sway: Option<&'a ModalFlora>,
+    body_water_umol: i64,
+    dry_frac_acc: f64,
+    rain_frac_acc: f64,
+    terrestrial_ticks: u64,
+    bed_disp_acc: f64,
+    bed_patch_mask: u16,
+}
+
+#[derive(Deserialize)]
+struct OrganismV5WireOwned {
+    id: u64,
+    parent: u64,
+    second_parent: u64,
+    birth_tick: u64,
+    generation: u32,
+    genome: Genome,
+    biomass: i64,
+    atp_uj: i64,
+    nodes: usize,
+    position: [f64; 3],
+    heading_rad: f64,
+    active_speed_ms: f64,
+    drift_speed_ms: f64,
+    cell: usize,
+    land: Option<Box<land::LandState>>,
+    last_sense: LocalSensoryInput,
+    brain: brain::PredictiveForebrainWireOwned,
+    mechanics: MechanicsV5,
+    graph: Graph,
+    expr: Expression,
+    chromo_rgba: [u8; 4],
+    biolum_rgb: [u8; 3],
+    reflectance: [f64; 5],
+    vocal_power_w: f64,
+    damage: f64,
+    gut_fill: f64,
+    sessile_anchored: bool,
+    oxidized: u64,
+    fermented: u64,
+    fixed: u64,
+    ingested: u64,
+    fix_residue: [f64; 2],
+    #[serde(default)]
+    ingest_residue_bed: f64,
+    #[serde(default)]
+    ingest_residue_pel: f64,
+    force: f64,
+    autotrophic_stock: f64,
+    #[serde(default)]
+    modal_sway: Option<Box<ModalFlora>>,
+    #[serde(default)]
+    body_water_umol: i64,
+    #[serde(default)]
+    dry_frac_acc: f64,
+    #[serde(default)]
+    rain_frac_acc: f64,
+    #[serde(default)]
+    terrestrial_ticks: u64,
+    #[serde(default)]
+    bed_disp_acc: f64,
+    #[serde(default)]
+    bed_patch_mask: u16,
+}
+
+impl Serialize for OrganismV5 {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let o = &self.0;
+        let mut last_sense = o.brain.last_sense.clone();
+        last_sense.contact_force = o.contact_force;
+        last_sense.strain = o.strain;
+        let wire = OrganismV5WireRef {
+            id: o.id,
+            parent: o.parent,
+            second_parent: o.second_parent,
+            birth_tick: o.birth_tick,
+            generation: o.generation,
+            genome: &o.genome,
+            biomass: o.biomass,
+            atp_uj: o.atp_uj,
+            nodes: o.nodes,
+            position: o.position,
+            heading_rad: o.heading_rad,
+            active_speed_ms: o.active_speed_ms,
+            drift_speed_ms: o.drift_speed_ms,
+            cell: o.cell,
+            land: o.land.as_deref(),
+            last_sense,
+            brain: o.brain.forebrain.as_wire_ref(&o.cpg, &o.action_vec),
+            mechanics: MechanicsV5::from_mechanics(&o.mechanics),
+            graph: &o.graph,
+            expr: &o.expr,
+            chromo_rgba: o.chromo_rgba,
+            biolum_rgb: o.biolum_rgb,
+            reflectance: o.reflectance,
+            vocal_power_w: o.vocal_power_w,
+            damage: o.damage,
+            gut_fill: o.gut_fill,
+            sessile_anchored: o.sessile_anchored,
+            oxidized: o.oxidized,
+            fermented: o.fermented,
+            fixed: o.fixed,
+            ingested: o.ingested,
+            fix_residue: o.fix_residue,
+            ingest_residue_bed: o.ingest_residue_bed,
+            ingest_residue_pel: o.ingest_residue_pel,
+            force: o.force,
+            autotrophic_stock: o.autotrophic_stock,
+            modal_sway: o.modal_sway.as_deref(),
+            body_water_umol: o.body_water_umol,
+            dry_frac_acc: o.dry_frac_acc,
+            rain_frac_acc: o.rain_frac_acc,
+            terrestrial_ticks: o.terrestrial_ticks,
+            bed_disp_acc: o.bed_disp_acc,
+            bed_patch_mask: o.bed_patch_mask,
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for OrganismV5 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let w = OrganismV5WireOwned::deserialize(deserializer)?;
+        let mech = w.mechanics.into_mechanics();
+        Ok(Self(OrganismWireOwned::into_organism_with_mech(
+            w.id,
+            w.parent,
+            w.second_parent,
+            w.birth_tick,
+            w.generation,
+            w.genome,
+            w.biomass,
+            w.atp_uj,
+            w.nodes,
+            w.position,
+            w.heading_rad,
+            w.active_speed_ms,
+            w.drift_speed_ms,
+            w.cell,
+            w.land,
+            w.last_sense,
+            w.brain,
+            mech,
+            w.graph,
+            w.expr,
+            w.chromo_rgba,
+            w.biolum_rgb,
+            w.reflectance,
+            w.vocal_power_w,
+            w.damage,
+            w.gut_fill,
+            w.sessile_anchored,
+            w.oxidized,
+            w.fermented,
+            w.fixed,
+            w.ingested,
+            w.fix_residue,
+            w.ingest_residue_bed,
+            w.ingest_residue_pel,
+            w.force,
+            w.autotrophic_stock,
+            w.modal_sway,
+            w.body_water_umol,
+            w.dry_frac_acc,
+            w.rain_frac_acc,
+            w.terrestrial_ticks,
+            w.bed_disp_acc,
+            w.bed_patch_mask,
+        )))
+    }
+}
 
 #[derive(Serialize)]
 struct OrganismWireRef<'a> {
@@ -173,37 +402,78 @@ impl Serialize for Organism {
     }
 }
 
-impl<'de> Deserialize<'de> for Organism {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let wire = OrganismWireOwned::deserialize(deserializer)?;
-        let (cpg, forebrain) = wire.brain.into_parts();
+impl OrganismWireOwned {
+    #[allow(clippy::too_many_arguments)]
+    fn into_organism_with_mech(
+        id: u64,
+        parent: u64,
+        second_parent: u64,
+        birth_tick: u64,
+        generation: u32,
+        genome: Genome,
+        biomass: i64,
+        atp_uj: i64,
+        nodes: usize,
+        position: [f64; 3],
+        heading_rad: f64,
+        active_speed_ms: f64,
+        drift_speed_ms: f64,
+        cell: usize,
+        land: Option<Box<land::LandState>>,
+        last_sense: LocalSensoryInput,
+        brain_wire: brain::PredictiveForebrainWireOwned,
+        mechanics: Mechanics,
+        graph: Graph,
+        expr: Expression,
+        chromo_rgba: [u8; 4],
+        biolum_rgb: [u8; 3],
+        reflectance: [f64; 5],
+        vocal_power_w: f64,
+        damage: f64,
+        gut_fill: f64,
+        sessile_anchored: bool,
+        oxidized: u64,
+        fermented: u64,
+        fixed: u64,
+        ingested: u64,
+        fix_residue: [f64; 2],
+        ingest_residue_bed: f64,
+        ingest_residue_pel: f64,
+        force: f64,
+        autotrophic_stock: f64,
+        modal_sway: Option<Box<ModalFlora>>,
+        body_water_umol: i64,
+        dry_frac_acc: f64,
+        rain_frac_acc: f64,
+        terrestrial_ticks: u64,
+        bed_disp_acc: f64,
+        bed_patch_mask: u16,
+    ) -> Organism {
+        let (cpg, forebrain) = brain_wire.into_parts();
         let action_vec = forebrain.action_vec();
-        let contact_force = wire.last_sense.contact_force;
-        let strain = wire.last_sense.strain;
+        let contact_force = last_sense.contact_force;
+        let strain = last_sense.strain;
         let brain = Box::new(brain::BrainAndSense {
             forebrain,
-            last_sense: wire.last_sense,
+            last_sense,
         });
-        Ok(Self {
-            cell: wire.cell,
-            id: wire.id,
-            atp_uj: wire.atp_uj,
-            nodes: wire.nodes,
-            vocal_power_w: wire.vocal_power_w,
-            land: wire.land,
-            modal_sway: wire.modal_sway,
-            sessile_anchored: wire.sessile_anchored,
-            biolum_rgb: wire.biolum_rgb,
-            chromo_rgba: wire.chromo_rgba,
-            expr: wire.expr,
-            position: wire.position,
-            biomass: wire.biomass,
-            heading_rad: wire.heading_rad,
-            force: wire.force,
-            reflectance: wire.reflectance,
+        Organism {
+            cell,
+            id,
+            atp_uj,
+            nodes,
+            vocal_power_w,
+            land,
+            modal_sway,
+            sessile_anchored,
+            biolum_rgb,
+            chromo_rgba,
+            expr,
+            position,
+            biomass,
+            heading_rad,
+            force,
+            reflectance,
             cached_opt_r_est: 0.0,
             cached_sin_h: 0.0,
             cached_cos_h: 0.0,
@@ -218,11 +488,11 @@ impl<'de> Deserialize<'de> for Organism {
             contact_force,
             strain,
             brain,
-            mechanics: wire.mechanics,
-            graph: wire.graph,
-            active_speed_ms: wire.active_speed_ms,
+            mechanics,
+            graph,
+            active_speed_ms,
             fluid_slip_ms: 0.0,
-            drift_speed_ms: wire.drift_speed_ms,
+            drift_speed_ms,
             last_vz_ms: 0.0,
             step_vel_ms: [0.0; 3],
             step_old_cell: 0,
@@ -233,10 +503,10 @@ impl<'de> Deserialize<'de> for Organism {
             step_t_cross: 0.0,
             step_crossed: false,
             step_boundary_blocked: false,
-            damage: wire.damage,
-            gut_fill: wire.gut_fill,
-            bed_disp_acc: wire.bed_disp_acc,
-            bed_patch_mask: wire.bed_patch_mask,
+            damage,
+            gut_fill,
+            bed_disp_acc,
+            bed_patch_mask,
             cached_root_r_p: 0.0,
             cached_optical_span_m: 0.0,
             cached_canopy_height_m: 0.0,
@@ -245,24 +515,78 @@ impl<'de> Deserialize<'de> for Organism {
             cached_biomech_valid: false,
             cached_density_key: (0, 0, 0, 0, 0, 0),
             cached_density_radius: (0.0, 0.0),
-            genome: Box::new(wire.genome),
-            parent: wire.parent,
-            second_parent: wire.second_parent,
-            birth_tick: wire.birth_tick,
-            generation: wire.generation,
-            oxidized: wire.oxidized,
-            fermented: wire.fermented,
-            fixed: wire.fixed,
-            ingested: wire.ingested,
-            fix_residue: wire.fix_residue,
-            ingest_residue_bed: wire.ingest_residue_bed,
-            ingest_residue_pel: wire.ingest_residue_pel,
-            autotrophic_stock: wire.autotrophic_stock,
+            genome: Box::new(genome),
+            parent,
+            second_parent,
+            birth_tick,
+            generation,
+            oxidized,
+            fermented,
+            fixed,
+            ingested,
+            fix_residue,
+            ingest_residue_bed,
+            ingest_residue_pel,
+            autotrophic_stock,
             graph_matches_genome: false,
-            body_water_umol: wire.body_water_umol,
-            dry_frac_acc: wire.dry_frac_acc,
-            rain_frac_acc: wire.rain_frac_acc,
-            terrestrial_ticks: wire.terrestrial_ticks,
-        })
+            body_water_umol,
+            dry_frac_acc,
+            rain_frac_acc,
+            terrestrial_ticks,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Organism {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = OrganismWireOwned::deserialize(deserializer)?;
+        Ok(OrganismWireOwned::into_organism_with_mech(
+            wire.id,
+            wire.parent,
+            wire.second_parent,
+            wire.birth_tick,
+            wire.generation,
+            wire.genome,
+            wire.biomass,
+            wire.atp_uj,
+            wire.nodes,
+            wire.position,
+            wire.heading_rad,
+            wire.active_speed_ms,
+            wire.drift_speed_ms,
+            wire.cell,
+            wire.land,
+            wire.last_sense,
+            wire.brain,
+            wire.mechanics,
+            wire.graph,
+            wire.expr,
+            wire.chromo_rgba,
+            wire.biolum_rgb,
+            wire.reflectance,
+            wire.vocal_power_w,
+            wire.damage,
+            wire.gut_fill,
+            wire.sessile_anchored,
+            wire.oxidized,
+            wire.fermented,
+            wire.fixed,
+            wire.ingested,
+            wire.fix_residue,
+            wire.ingest_residue_bed,
+            wire.ingest_residue_pel,
+            wire.force,
+            wire.autotrophic_stock,
+            wire.modal_sway,
+            wire.body_water_umol,
+            wire.dry_frac_acc,
+            wire.rain_frac_acc,
+            wire.terrestrial_ticks,
+            wire.bed_disp_acc,
+            wire.bed_patch_mask,
+        ))
     }
 }

@@ -8,6 +8,7 @@ use crate::simd2::{fast_atan_01_x2, F64x2};
 use serde::{Deserialize, Serialize};
 
 #[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
 mod quad_avx2;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use quad_avx2::QuadAvx2Scratch;
@@ -44,6 +45,7 @@ const INLINE_HINGES: usize = 10;
 const INLINE_STRUTS: usize = 8;
 const INLINE_WEBS: usize = 16;
 const MAX_PAIR_HINGES: usize = 16;
+const PAIR_KEY_NEAR_FLOOR_BIT: u32 = 1u32 << 30;
 const MAX_NON_ANC: usize = INLINE_NODES - 3;
 const GENERAL_U3D_BATCH_CHUNK: usize = INLINE_NODES;
 
@@ -310,6 +312,7 @@ pub(crate) fn exact_rigid_ceil_drop_z(z: &mut [f64], z_ceil: &[f64], z_floor: &[
 
 #[cold]
 #[inline(never)]
+#[allow(dead_code)]
 fn exact_rigid_floor_lift_x2(
     n: usize,
     mask: i32,
@@ -343,6 +346,7 @@ fn exact_rigid_floor_lift_x2(
 
 #[cold]
 #[inline(never)]
+#[allow(dead_code)]
 fn exact_rigid_ceil_drop_x2(
     n: usize,
     mask: i32,
@@ -383,6 +387,7 @@ fn exact_rigid_ceil_drop_x2(
 
 #[cold]
 #[inline(never)]
+#[allow(dead_code)]
 pub(super) fn exact_rigid_floor_lift_lanes4(
     n: usize,
     mask: i32,
@@ -408,6 +413,7 @@ pub(super) fn exact_rigid_floor_lift_lanes4(
 
 #[cold]
 #[inline(never)]
+#[allow(dead_code)]
 pub(super) fn exact_rigid_ceil_drop_lanes4(
     n: usize,
     mask: i32,
@@ -484,6 +490,353 @@ struct HingeMeta {
     hi: f64,
     /// Precomputed `n_ref[2]` for body-yaw steering alignment.
     yaw_align: f64,
+}
+
+/// Precomputed coordinate-free 4/5-node material-frame state for conservative 3D signed hinges (`H-D`).
+#[derive(Clone, Copy, Debug)]
+struct HdFrame {
+    valid: bool,
+    is_dipole: bool,
+    d1: u8,
+    d2: u8,
+    dedup_len: u8,
+    dedup_idx: [u8; 5],
+    slot_map: [u8; 5],
+    p2_rest: f64,
+    lu_rest: f64,
+    vh_loc: [f64; 3],
+    nb_loc: [f64; 3],
+    phi_rest: f64,
+}
+
+impl HdFrame {
+    #[inline(always)]
+    fn well_supported(&self) -> bool {
+        self.valid && self.p2_rest >= HD_MIN_SUPPORT_RATIO * self.lu_rest
+    }
+}
+
+impl Default for HdFrame {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            is_dipole: false,
+            d1: 0,
+            d2: 0,
+            dedup_len: 0,
+            dedup_idx: [0; 5],
+            slot_map: [0; 5],
+            p2_rest: 0.0,
+            lu_rest: 0.0,
+            vh_loc: [0.0; 3],
+            nb_loc: [0.0; 3],
+            phi_rest: 0.0,
+        }
+    }
+}
+
+/// Read-only inspection record for a hinge's cached `H-D` material-frame selection.
+#[derive(Clone, Copy, Debug)]
+pub struct HdFrameInfo {
+    pub hinge_idx: usize,
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub unsigned_3d: bool,
+    pub valid: bool,
+    pub is_dipole: bool,
+    pub d1: u8,
+    pub d2: u8,
+    pub dedup_len: u8,
+    pub p2_rest: f64,
+    pub lu_rest: f64,
+    pub phi_rest: f64,
+}
+
+const HD_MIN_SUPPORT_RATIO: f64 = 0.35;
+const HD_P2_S_LO: f64 = 1e-10;
+const HD_P2_S_HI: f64 = 1e-8;
+const HD_P_SQ_LO: f64 = 1e-22;
+const HD_P_SQ_HI: f64 = 1e-20;
+const HD_ANTI_EPS: f64 = 1e-6;
+const HD_FB_EPS: f64 = 1e-4;
+const UNSIGNED_REG_EPS2: f64 = 1e-10;
+
+/// Selective local Cosserat material roll state attached ONLY to bodies with poorly-supported
+/// signed hinges (`!hf.well_supported()`). Well-supported `H-D` bodies keep `None`.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct CosseratEdgeState {
+    pub a: u8,
+    pub b: u8,
+    pub d: [f64; 3],
+    pub omega: f64,
+    pub prev_t: [f64; 3],
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct CosseratState {
+    pub edges: Vec<CosseratEdgeState>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CosseratEdgeMeta {
+    a: u8,
+    b: u8,
+    i_par: f64,
+    c_spin_per_mu: f64,
+    e1_r: [f64; 3],
+    d_r: [f64; 3],
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CosseratHingeRest {
+    vh_loc: [f64; 3],
+    nb_loc: [f64; 3],
+    phi_rest: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CosseratTwistPair {
+    a: u8,
+    b: u8,
+    c: u8,
+    e_in: u8,
+    e_out: u8,
+    jacobi_w: f64,
+    theta_ref: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CosseratGeom {
+    edges: Vec<CosseratEdgeMeta>,
+    hinge_in_edge: Vec<u8>,
+    hinge_rest: Vec<CosseratHingeRest>,
+    twist_pairs: Vec<CosseratTwistPair>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct HdTargetBasis {
+    dstar_loc: [f64; 3],
+    tin_loc: [f64; 3],
+    t2_loc: [f64; 3],
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Copy, Debug)]
+enum HdHingeEval {
+    Pair {
+        c1: f64,
+        g1: [[f64; 3]; 5],
+        c2: f64,
+        g2: [[f64; 3]; 5],
+    },
+    AntipodeChord {
+        c: [f64; 3],
+        g: [[[f64; 3]; 5]; 3],
+    },
+    BlendedSingle {
+        c: f64,
+        g: [[f64; 3]; 5],
+    },
+    Zero {
+        guarded: bool,
+    },
+}
+
+/// Diagnostic ledger recorded when running grounded `Proto 3` substeps with `audit = Some(...)`.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GroundedStepAudit {
+    pub last_contact_normal_n: f64,
+    pub contact_work_j: f64,
+    pub max_hinge_torque_nm: f64,
+    pub max_hinge_torque_plane_n: f64,
+    pub max_hinge_torque_perp: f64,
+    pub grounded_substeps: u32,
+    pub total_ext_impulse_xyz: [f64; 3],
+    pub total_ext_torque_com: [f64; 3],
+    pub total_hinge_torque_com: [f64; 3],
+    pub total_delta_l_com: [f64; 3],
+    pub final_max_pen_m: f64,
+    pub final_max_cone_violation: f64,
+    pub hd_antipode_chord_events: u64,
+    pub hd_antipode_chord_rows: u64,
+    pub hd_blended_single_events: u64,
+    pub hd_blended_single_rows: u64,
+    pub hd_zero_guarded_events: u64,
+    pub hd_zero_unguarded_events: u64,
+    pub coss_antipode_chord_events: u64,
+    pub coss_antipode_chord_rows: u64,
+    pub coss_none_events: u64,
+    pub hd_fallback_dropped_zero_inv_d: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct NodeWeff {
+    inv_a: f64,
+    d_inv: f64,
+    t: [f64; 3],
+    has_mat: bool,
+    mat: Mat3,
+}
+
+impl NodeWeff {
+    #[inline(always)]
+    fn apply(&self, g: [f64; 3]) -> [f64; 3] {
+        if self.has_mat {
+            mat3_mul_vec(&self.mat, g)
+        } else {
+            let k = self.d_inv * dot3(self.t, g);
+            [
+                self.inv_a * g[0] + k * self.t[0],
+                self.inv_a * g[1] + k * self.t[1],
+                self.inv_a * g[2] + k * self.t[2],
+            ]
+        }
+    }
+
+    #[inline(always)]
+    fn col(&self, col: usize) -> [f64; 3] {
+        if self.has_mat {
+            [self.mat[0][col], self.mat[1][col], self.mat[2][col]]
+        } else {
+            let tc = self.t[col];
+            let k = self.d_inv * tc;
+            let mut v = [k * self.t[0], k * self.t[1], k * self.t[2]];
+            v[col] += self.inv_a;
+            v
+        }
+    }
+
+    #[inline(always)]
+    fn upper_2x2_xy(&self) -> (f64, f64, f64) {
+        if self.has_mat {
+            (self.mat[0][0], self.mat[0][1], self.mat[1][1])
+        } else {
+            (
+                self.inv_a + self.d_inv * self.t[0] * self.t[0],
+                self.d_inv * self.t[0] * self.t[1],
+                self.inv_a + self.d_inv * self.t[1] * self.t[1],
+            )
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct LinPair {
+    u: usize,
+    v: usize,
+    g: [f64; 3],
+    c0: f64,
+    half_inv_l: f64,
+    max_arc_corr: f64,
+    comp: f64,
+    wu: [f64; 3],
+    wv: [f64; 3],
+    inv_d: f64,
+    is_jac: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LinHinge3 {
+    a: usize,
+    b: usize,
+    c: usize,
+    ga: [f64; 3],
+    gb: [f64; 3],
+    gc: [f64; 3],
+    err0: f64,
+    comp: f64,
+    wa: [f64; 3],
+    wb: [f64; 3],
+    wc: [f64; 3],
+    inv_d: f64,
+    lam_cap: f64,
+    is_jac: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LinRow5 {
+    c0: f64,
+    g: [[f64; 3]; 5],
+    w: [[f64; 3]; 5],
+    inv_d: f64,
+    lam_cap: f64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LinCosseratRow {
+    c0: f64,
+    g: [[f64; 3]; 3],
+    gp: f64,
+    w: [[f64; 3]; 3],
+    wp: f64,
+    inv_d: f64,
+    lam_cap: f64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LinTwistRow {
+    c0: f64,
+    g: [[f64; 3]; 3],
+    gp1: f64,
+    gp2: f64,
+    w: [[f64; 3]; 3],
+    wp1: f64,
+    wp2: f64,
+    inv_d: f64,
+    lam_cap: f64,
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Copy)]
+enum LinHingeOp {
+    H3(LinHinge3),
+    H5Pair {
+        len: u8,
+        nodes: [u8; 5],
+        comp: f64,
+        is_jac: bool,
+        row1: LinRow5,
+        row2: LinRow5,
+    },
+    H5Single {
+        len: u8,
+        nodes: [u8; 5],
+        comp: f64,
+        is_jac: bool,
+        row: LinRow5,
+    },
+    H5Triplet {
+        len: u8,
+        nodes: [u8; 5],
+        comp: f64,
+        is_jac: bool,
+        rows: [LinRow5; 3],
+    },
+    CosseratPair {
+        nodes: [usize; 3],
+        e_idx: usize,
+        comp: f64,
+        is_jac: bool,
+        row1: LinCosseratRow,
+        row2: LinCosseratRow,
+    },
+    CosseratTriplet {
+        nodes: [usize; 3],
+        e_idx: usize,
+        comp: f64,
+        is_jac: bool,
+        rows: [LinCosseratRow; 3],
+    },
+    CosseratTwist {
+        nodes: [usize; 3],
+        e_in: usize,
+        e_out: usize,
+        comp: f64,
+        is_jac: bool,
+        row: LinTwistRow,
+    },
 }
 
 /// Cached non-tree cross-strut edge `(u, v, rest_len)`.
@@ -678,6 +1031,7 @@ struct MechGeomShared {
     pair_key_base: u32,
     any_hydro: bool,
     has_3d_rest: bool,
+    needs_cosserat_3d: bool,
     has_hub_edges: bool,
     has_jacobi_hinges: bool,
     has_jacobi_struts: bool,
@@ -704,9 +1058,12 @@ struct MechGeomShared {
     jac_s_inline: [u8; INLINE_STRUTS],
     strut_uv_inline: [[u8; 2]; INLINE_STRUTS],
     hinge_meta_inline: [HingeMeta; INLINE_HINGES],
+    hd_frames_inline: [HdFrame; INLINE_HINGES],
     hinge_meta_overflow: Vec<HingeMeta>,
+    hd_frames_overflow: Vec<HdFrame>,
     struts_overflow: Vec<CrossStrut>,
     webs_overflow: Vec<[u8; 3]>,
+    cosserat_geom: Option<Box<CosseratGeom>>,
 }
 
 impl Default for MechGeomShared {
@@ -727,6 +1084,7 @@ impl Default for MechGeomShared {
             pair_key_base: u32::MAX,
             any_hydro: false,
             has_3d_rest: false,
+            needs_cosserat_3d: false,
             has_hub_edges: false,
             has_jacobi_hinges: false,
             has_jacobi_struts: false,
@@ -753,9 +1111,32 @@ impl Default for MechGeomShared {
             jac_s_inline: [0; INLINE_STRUTS],
             strut_uv_inline: [[0; 2]; INLINE_STRUTS],
             hinge_meta_inline: [HingeMeta::default(); INLINE_HINGES],
+            hd_frames_inline: [HdFrame::default(); INLINE_HINGES],
             hinge_meta_overflow: Vec::new(),
+            hd_frames_overflow: Vec::new(),
             struts_overflow: Vec::new(),
             webs_overflow: Vec::new(),
+            cosserat_geom: None,
+        }
+    }
+}
+
+impl MechGeomShared {
+    #[inline(always)]
+    fn hd_frames_slice(&self) -> &[HdFrame] {
+        if self.n_hinges <= INLINE_HINGES {
+            &self.hd_frames_inline[..self.n_hinges]
+        } else {
+            &self.hd_frames_overflow[..self.n_hinges]
+        }
+    }
+
+    #[inline(always)]
+    fn hd_frames_slice_mut(&mut self) -> &mut [HdFrame] {
+        if self.n_hinges <= INLINE_HINGES {
+            &mut self.hd_frames_inline[..self.n_hinges]
+        } else {
+            &mut self.hd_frames_overflow[..self.n_hinges]
         }
     }
 }
@@ -834,6 +1215,26 @@ fn cold_node_eq_bits(a: &ColdNode, b: &ColdNode) -> bool {
         && a.c_perp.to_bits() == b.c_perp.to_bits()
         && a.inv_dm.to_bits() == b.inv_dm.to_bits()
         && a.level_sign.to_bits() == b.level_sign.to_bits()
+}
+
+#[inline(always)]
+fn hd_frame_eq_bits(a: &HdFrame, b: &HdFrame) -> bool {
+    a.valid == b.valid
+        && a.is_dipole == b.is_dipole
+        && a.d1 == b.d1
+        && a.d2 == b.d2
+        && a.dedup_len == b.dedup_len
+        && a.dedup_idx == b.dedup_idx
+        && a.slot_map == b.slot_map
+        && a.p2_rest.to_bits() == b.p2_rest.to_bits()
+        && a.lu_rest.to_bits() == b.lu_rest.to_bits()
+        && a.vh_loc[0].to_bits() == b.vh_loc[0].to_bits()
+        && a.vh_loc[1].to_bits() == b.vh_loc[1].to_bits()
+        && a.vh_loc[2].to_bits() == b.vh_loc[2].to_bits()
+        && a.nb_loc[0].to_bits() == b.nb_loc[0].to_bits()
+        && a.nb_loc[1].to_bits() == b.nb_loc[1].to_bits()
+        && a.nb_loc[2].to_bits() == b.nb_loc[2].to_bits()
+        && a.phi_rest.to_bits() == b.phi_rest.to_bits()
 }
 
 #[inline(always)]
@@ -930,7 +1331,9 @@ fn mech_geom_hash(g: &MechGeomShared) -> u64 {
         | (u64::from(g.has_jacobi_hinges) << 3)
         | (u64::from(g.has_jacobi_struts) << 4)
         | (u64::from(g.has_lateral_feet) << 5)
-        | (u64::from(g.has_planar_extent) << 6);
+        | (u64::from(g.has_planar_extent) << 6)
+        | (u64::from(g.needs_cosserat_3d) << 7)
+        | (u64::from(g.cosserat_geom.is_some()) << 8);
     mix_u64_step(&mut h, flags);
     mix_u64_step(
         &mut h,
@@ -960,7 +1363,89 @@ fn mech_geom_hash(g: &MechGeomShared) -> u64 {
         mix_f64_bits(&mut h, hm.phi_rest);
         mix_f64_bits(&mut h, hm.lat_arm);
     }
+    for hf in g.hd_frames_slice() {
+        mix_u64_step(
+            &mut h,
+            u64::from(hf.valid)
+                | (u64::from(hf.is_dipole) << 1)
+                | (u64::from(hf.d1) << 8)
+                | (u64::from(hf.d2) << 16)
+                | (u64::from(hf.dedup_len) << 24),
+        );
+        for d in 0..5 {
+            mix_u64_step(&mut h, u64::from(hf.dedup_idx[d]) | (u64::from(hf.slot_map[d]) << 8));
+        }
+        mix_f64_bits(&mut h, hf.p2_rest);
+        mix_f64_bits(&mut h, hf.phi_rest);
+        for d in 0..3 {
+            mix_f64_bits(&mut h, hf.vh_loc[d]);
+            mix_f64_bits(&mut h, hf.nb_loc[d]);
+        }
+    }
+    if let Some(cg) = g.cosserat_geom.as_deref() {
+        mix_u64_step(&mut h, cg.edges.len() as u64);
+        for em in &cg.edges {
+            mix_u64_step(&mut h, u64::from(em.a) | (u64::from(em.b) << 8));
+            mix_f64_bits(&mut h, em.i_par);
+            mix_f64_bits(&mut h, em.c_spin_per_mu);
+            for d in 0..3 {
+                mix_f64_bits(&mut h, em.e1_r[d]);
+                mix_f64_bits(&mut h, em.d_r[d]);
+            }
+        }
+        mix_u64_step(&mut h, cg.twist_pairs.len() as u64);
+        for tp in &cg.twist_pairs {
+            mix_u64_step(
+                &mut h,
+                u64::from(tp.a)
+                    | (u64::from(tp.b) << 8)
+                    | (u64::from(tp.c) << 16)
+                    | (u64::from(tp.e_in) << 24)
+                    | (u64::from(tp.e_out) << 32),
+            );
+            mix_f64_bits(&mut h, tp.theta_ref);
+        }
+    }
     h
+}
+
+fn cosserat_geom_eq_bits(a: Option<&CosseratGeom>, b: Option<&CosseratGeom>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            x.edges.len() == y.edges.len()
+                && x.edges.iter().zip(&y.edges).all(|(u, v)| {
+                    u.a == v.a
+                        && u.b == v.b
+                        && u.i_par.to_bits() == v.i_par.to_bits()
+                        && u.c_spin_per_mu.to_bits() == v.c_spin_per_mu.to_bits()
+                        && (0..3).all(|d| {
+                            u.e1_r[d].to_bits() == v.e1_r[d].to_bits()
+                                && u.d_r[d].to_bits() == v.d_r[d].to_bits()
+                        })
+                })
+                && x.hinge_in_edge == y.hinge_in_edge
+                && x.hinge_rest.len() == y.hinge_rest.len()
+                && x.hinge_rest.iter().zip(&y.hinge_rest).all(|(u, v)| {
+                    u.phi_rest.to_bits() == v.phi_rest.to_bits()
+                        && (0..3).all(|d| {
+                            u.vh_loc[d].to_bits() == v.vh_loc[d].to_bits()
+                                && u.nb_loc[d].to_bits() == v.nb_loc[d].to_bits()
+                        })
+                })
+                && x.twist_pairs.len() == y.twist_pairs.len()
+                && x.twist_pairs.iter().zip(&y.twist_pairs).all(|(u, v)| {
+                    u.a == v.a
+                        && u.b == v.b
+                        && u.c == v.c
+                        && u.e_in == v.e_in
+                        && u.e_out == v.e_out
+                        && u.jacobi_w.to_bits() == v.jacobi_w.to_bits()
+                        && u.theta_ref.to_bits() == v.theta_ref.to_bits()
+                })
+        }
+        _ => false,
+    }
 }
 
 fn mech_geom_eq_bits(a: &MechGeomShared, b: &MechGeomShared) -> bool {
@@ -980,6 +1465,7 @@ fn mech_geom_eq_bits(a: &MechGeomShared, b: &MechGeomShared) -> bool {
         && a.pair_key_base == b.pair_key_base
         && a.any_hydro == b.any_hydro
         && a.has_3d_rest == b.has_3d_rest
+        && a.needs_cosserat_3d == b.needs_cosserat_3d
         && a.has_hub_edges == b.has_hub_edges
         && a.has_jacobi_hinges == b.has_jacobi_hinges
         && a.has_jacobi_struts == b.has_jacobi_struts
@@ -1008,9 +1494,13 @@ fn mech_geom_eq_bits(a: &MechGeomShared, b: &MechGeomShared) -> bool {
         && a.hinge_meta_inline.iter().zip(&b.hinge_meta_inline).all(|(x, y)| hinge_meta_eq_bits(x, y))
         && a.hinge_meta_overflow.len() == b.hinge_meta_overflow.len()
         && a.hinge_meta_overflow.iter().zip(&b.hinge_meta_overflow).all(|(x, y)| hinge_meta_eq_bits(x, y))
+        && a.hd_frames_inline.iter().zip(&b.hd_frames_inline).all(|(x, y)| hd_frame_eq_bits(x, y))
+        && a.hd_frames_overflow.len() == b.hd_frames_overflow.len()
+        && a.hd_frames_overflow.iter().zip(&b.hd_frames_overflow).all(|(x, y)| hd_frame_eq_bits(x, y))
         && a.struts_overflow.len() == b.struts_overflow.len()
         && a.struts_overflow.iter().zip(&b.struts_overflow).all(|(x, y)| cross_strut_eq_bits(x, y))
         && a.webs_overflow == b.webs_overflow
+        && cosserat_geom_eq_bits(a.cosserat_geom.as_deref(), b.cosserat_geom.as_deref())
 }
 
 fn mech_fluid_hash(f: &MechFluidNodes) -> u64 {
@@ -1365,6 +1855,11 @@ impl MechanicsCache {
     }
 
     #[inline(always)]
+    fn hd_frames_slice(&self) -> &[HdFrame] {
+        self.geom.hd_frames_slice()
+    }
+
+    #[inline(always)]
     fn struts_slice(&self) -> &[CrossStrut] {
         self.geom.struts_slice()
     }
@@ -1387,12 +1882,16 @@ impl MechanicsCache {
         self.hot_hinges.push(hh);
         if self.n_hinges < INLINE_HINGES {
             geom.hinge_meta_inline[self.n_hinges] = hm;
+            geom.hd_frames_inline[self.n_hinges] = HdFrame::default();
         } else {
             if self.n_hinges == INLINE_HINGES {
                 geom.hinge_meta_overflow.clear();
                 geom.hinge_meta_overflow.extend_from_slice(&geom.hinge_meta_inline);
+                geom.hd_frames_overflow.clear();
+                geom.hd_frames_overflow.extend_from_slice(&geom.hd_frames_inline);
             }
             geom.hinge_meta_overflow.push(hm);
+            geom.hd_frames_overflow.push(HdFrame::default());
         }
         self.n_hinges += 1;
         geom.n_hinges = self.n_hinges;
@@ -1544,14 +2043,10 @@ fn hydro_rft(cn: &ColdNode, r: f64, rho: f64, mu: f64) -> (f64, f64, f64) {
     (c_par, cyl_added, area)
 }
 
-/// Degree-11 Hastings minimax `atan(t)` on `t in [0, 1]` (max error `< 1.6e-6` rad, exact at 0,
-/// strictly monotone, deterministic pure IEEE-754 arithmetic with zero `libm` calls).
+/// Exact `atan(t)` via `libm::atan` (deterministic pure IEEE-754, matching analytic hinge gradients).
 #[inline(always)]
 fn fast_atan_01(t: f64) -> f64 {
-    let t2 = t * t;
-    t * (0.99997726
-        + t2 * (-0.33262347
-            + t2 * (0.19354346 + t2 * (-0.11643287 + t2 * (0.05265332 - 0.01172120 * t2)))))
+    libm::atan(t)
 }
 
 /// Compute tick-invariant coupled-strut target length and XPBD compliance once per tick.
@@ -1659,6 +2154,7 @@ fn capped_hinge_step(err: f64, denom: f64, wa: [f64; 3], wb: [f64; 3], wc: [f64;
 }
 
 #[inline(always)]
+#[allow(dead_code)]
 fn cap_hinge_step_x2(
     raw_lt: F64x2,
     wa: [F64x2; 3],
@@ -1681,6 +2177,1329 @@ fn cap_hinge_step_x2(
 
 #[cold]
 #[inline(never)]
+fn capped_hinge_step_dedup_cold(lambda: f64, w: &[[f64; 3]], len: usize) -> f64 {
+    let mut mw2 = 0.0f64;
+    for k in 0..len {
+        let d = dot3(w[k], w[k]);
+        if d > mw2 {
+            mw2 = d;
+        }
+    }
+    const MAX_HINGE_STEP2: f64 = 0.006 * 0.006;
+    if mw2 > 0.0 && lambda * lambda * mw2 > MAX_HINGE_STEP2 {
+        lambda.signum() * libm::sqrt(MAX_HINGE_STEP2 / mw2)
+    } else {
+        lambda
+    }
+}
+
+#[inline(always)]
+fn capped_hinge_step_dedup(err: f64, denom: f64, w: &[[f64; 3]], len: usize) -> f64 {
+    let lambda = (-err) / denom;
+    if err.abs() <= 0.20 {
+        lambda
+    } else {
+        capped_hinge_step_dedup_cold(lambda, w, len)
+    }
+}
+
+#[inline(always)]
+fn norm3_hd_or(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    let n2 = dot3(v, v);
+    if n2 > 1e-30 && n2.is_finite() {
+        let inv = 1.0 / libm::sqrt(n2);
+        [v[0] * inv, v[1] * inv, v[2] * inv]
+    } else {
+        fallback
+    }
+}
+
+#[inline(always)]
+fn parallel_transport_perp(t1: [f64; 3], t2: [f64; 3], v: [f64; 3]) -> [f64; 3] {
+    let denom = 1.0 + dot3(t1, t2);
+    let raw = if denom > 1e-12 {
+        let c = dot3(v, t2) / denom;
+        [
+            v[0] - c * (t1[0] + t2[0]),
+            v[1] - c * (t1[1] + t2[1]),
+            v[2] - c * (t1[2] + t2[2]),
+        ]
+    } else {
+        [-v[0], -v[1], -v[2]]
+    };
+    let proj_k = dot3(raw, t2);
+    let proj = [
+        raw[0] - proj_k * t2[0],
+        raw[1] - proj_k * t2[1],
+        raw[2] - proj_k * t2[2],
+    ];
+    let n2 = dot3(proj, proj);
+    if n2 > 1e-24 && n2.is_finite() {
+        let inv = 1.0 / libm::sqrt(n2);
+        [proj[0] * inv, proj[1] * inv, proj[2] * inv]
+    } else {
+        let fb = if t2[0].abs() < 0.9 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        norm3_hd_or(cross3(t2, fb), [0.0, 1.0, 0.0])
+    }
+}
+
+#[inline(always)]
+fn rot_about_unit_axis(v: [f64; 3], axis: [f64; 3], ang: f64) -> [f64; 3] {
+    if ang == 0.0 {
+        return v;
+    }
+    let (s, c) = libm::sincos(ang);
+    let axv = cross3(axis, v);
+    let k = (1.0 - c) * dot3(axis, v);
+    let rot = [
+        c * v[0] + s * axv[0] + k * axis[0],
+        c * v[1] + s * axv[1] + k * axis[1],
+        c * v[2] + s * axv[2] + k * axis[2],
+    ];
+    let pk = dot3(rot, axis);
+    let proj = [
+        rot[0] - pk * axis[0],
+        rot[1] - pk * axis[1],
+        rot[2] - pk * axis[2],
+    ];
+    norm3_hd_or(proj, v)
+}
+
+#[inline(always)]
+fn cosserat_twist_angle(
+    ra: [f64; 3],
+    rb: [f64; 3],
+    rc: [f64; 3],
+    d1: [f64; 3],
+    d2: [f64; 3],
+) -> Option<f64> {
+    let e1_v = sub3(rb, ra);
+    let e2_v = sub3(rc, rb);
+    let l1_2 = dot3(e1_v, e1_v);
+    let l2_2 = dot3(e2_v, e2_v);
+    if !(l1_2 >= 1e-24 && l2_2 >= 1e-24) {
+        return None;
+    }
+    let inv1 = 1.0 / libm::sqrt(l1_2);
+    let inv2 = 1.0 / libm::sqrt(l2_2);
+    let t1 = [e1_v[0] * inv1, e1_v[1] * inv1, e1_v[2] * inv1];
+    let t2 = [e2_v[0] * inv2, e2_v[1] * inv2, e2_v[2] * inv2];
+    if 1.0 + dot3(t1, t2) <= 1e-12 {
+        return None;
+    }
+    let pd1 = parallel_transport_perp(t1, t2, d1);
+    let pm1 = cross3(t2, pd1);
+    Some(libm::atan2(dot3(d2, pm1), dot3(d2, pd1)))
+}
+
+#[inline(always)]
+fn is_hinge_in_plane(u: [f64; 3], v: [f64; 3], u2: f64, v2: f64, plane_n: [f64; 3]) -> bool {
+    let n2 = dot3(plane_n, plane_n);
+    if !(n2 > 1e-18) {
+        return false;
+    }
+    let u_n = dot3(u, plane_n);
+    let v_n = dot3(v, plane_n);
+    u_n * u_n <= 1e-28 * u2 * n2 && v_n * v_n <= 1e-28 * v2 * n2
+}
+
+#[inline(always)]
+fn substep_induced_floor_contact(
+    n: usize,
+    pos: &[[f64; 3]],
+    old_pos: &[[f64; 3]],
+    z_floor_arr: &[f64],
+) -> bool {
+    for i in 0..n {
+        let zf = z_floor_arr[i];
+        if zf.is_finite()
+            && pos[i][2].is_finite()
+            && (pos[i][2] < zf || (old_pos[i][2].is_finite() && old_pos[i][2] < zf))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cold]
+fn build_cosserat_geom_into(
+    g: &Graph,
+    swim_pitched: bool,
+    n: usize,
+    hot_nodes: &[HotNode],
+    hot_hinges: &[HotHinge],
+    hinge_meta: &[HingeMeta],
+    hd_frames: &[HdFrame],
+) -> Option<Box<CosseratGeom>> {
+    if n < 3 || hot_hinges.is_empty() {
+        return None;
+    }
+    let mut need_any = false;
+    for idx in 0..hot_hinges.len() {
+        if !hot_hinges[idx].unsigned_3d && !hd_frames[idx].well_supported() {
+            need_any = true;
+            break;
+        }
+    }
+    if !need_any {
+        return None;
+    }
+
+    let mut deg = [0u8; MAX_NODES];
+    for i in 0..n {
+        let p = hot_nodes[i].parent;
+        if usize::from(p) < n {
+            let pi = usize::from(p);
+            deg[i] = deg[i].saturating_add(1);
+            deg[pi] = deg[pi].saturating_add(1);
+        }
+    }
+
+    let mut r = [[0.0f64; 3]; MAX_NODES];
+    for i in 0..n {
+        r[i] = swim_frame_vec(g.nodes[i].rest, swim_pitched);
+    }
+
+    let mut edge_pairs: Vec<(u8, u8, usize)> = Vec::new();
+    for idx in 0..hot_hinges.len() {
+        let hg = &hot_hinges[idx];
+        if hg.unsigned_3d || hd_frames[idx].well_supported() {
+            continue;
+        }
+        let (a, b) = (usize::from(hg.a), usize::from(hg.b));
+        if a >= n || b >= n {
+            continue;
+        }
+        let ev = sub3(r[b], r[a]);
+        if !(dot3(ev, ev) >= 1e-24) {
+            continue;
+        }
+        if !edge_pairs.iter().any(|&(ea, eb, _)| ea == hg.a && eb == hg.b) {
+            edge_pairs.push((hg.a, hg.b, idx));
+        }
+    }
+    if edge_pairs.is_empty() {
+        return None;
+    }
+    edge_pairs.sort_by_key(|&(a, b, _)| (a, b));
+
+    let mut edges: Vec<CosseratEdgeMeta> = Vec::with_capacity(edge_pairs.len());
+    for &(ea, eb, owner_h) in &edge_pairs {
+        let (a, b) = (usize::from(ea), usize::from(eb));
+        let ev = sub3(r[b], r[a]);
+        let l_e = libm::sqrt(dot3(ev, ev)).max(1e-6);
+        let e1_r = norm3_hd_or(ev, [1.0, 0.0, 0.0]);
+        let n_ref = hinge_meta[owner_h].n_ref;
+        let np = sub3(n_ref, scale3(e1_r, dot3(n_ref, e1_r)));
+        let e3_r = if dot3(np, np) > 1e-18 {
+            norm3_hd_or(np, [0.0, 0.0, 1.0])
+        } else {
+            let fb = if e1_r[2].abs() < 0.9 {
+                [0.0, 0.0, 1.0]
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            norm3_hd_or(cross3(e1_r, fb), [0.0, 0.0, 1.0])
+        };
+        let d_r = norm3_hd_or(cross3(e3_r, e1_r), [0.0, 1.0, 0.0]);
+        let m_e = (hot_nodes[a].mi / f64::from(deg[a].max(1))
+            + hot_nodes[b].mi / f64::from(deg[b].max(1)))
+        .max(1e-12);
+        let r_e = (0.5 * (g.nodes[a].radius_m + g.nodes[b].radius_m)).max(1e-6);
+        let i_par = (0.5 * m_e * r_e * r_e).max(1e-24);
+        let c_spin_per_mu = 4.0 * std::f64::consts::PI * r_e * r_e * l_e;
+        edges.push(CosseratEdgeMeta {
+            a: ea,
+            b: eb,
+            i_par,
+            c_spin_per_mu,
+            e1_r,
+            d_r,
+        });
+    }
+
+    let find_edge = |ua: u8, ub: u8| -> Option<usize> {
+        edges.iter().position(|em| em.a == ua && em.b == ub)
+    };
+
+    let n_h = hot_hinges.len();
+    let mut hinge_in_edge = vec![u8::MAX; n_h];
+    let mut hinge_rest = vec![CosseratHingeRest::default(); n_h];
+    let mut twist_pairs = Vec::new();
+    for idx in 0..n_h {
+        let hg = &hot_hinges[idx];
+        if hg.unsigned_3d || hd_frames[idx].well_supported() {
+            continue;
+        }
+        let Some(e_in) = find_edge(hg.a, hg.b) else {
+            continue;
+        };
+        let (b, c) = (usize::from(hg.b), usize::from(hg.c));
+        if c >= n {
+            continue;
+        }
+        let v_r = sub3(r[c], r[b]);
+        if !(dot3(v_r, v_r) >= 1e-24) {
+            continue;
+        }
+        let vh_r = norm3_hd_or(v_r, [1.0, 0.0, 0.0]);
+        let em = &edges[e_in];
+        let e1_r = em.e1_r;
+        let d_r = em.d_r;
+        let e3_r = cross3(e1_r, d_r);
+        let hm = &hinge_meta[idx];
+        let vh_loc = norm3_hd_or(
+            [dot3(vh_r, e1_r), dot3(vh_r, d_r), dot3(vh_r, e3_r)],
+            [1.0, 0.0, 0.0],
+        );
+        let np_h = sub3(hm.n_ref, scale3(e1_r, dot3(hm.n_ref, e1_r)));
+        let nb_w = if dot3(np_h, np_h) > 1e-18 {
+            norm3_hd_or(np_h, e3_r)
+        } else {
+            e3_r
+        };
+        let nb_loc = norm3_hd_or([0.0, dot3(nb_w, d_r), dot3(nb_w, e3_r)], [0.0, 0.0, 1.0]);
+        hinge_in_edge[idx] = e_in as u8;
+        hinge_rest[idx] = CosseratHingeRest {
+            vh_loc,
+            nb_loc,
+            phi_rest: hm.phi_rest,
+        };
+        if let Some(e_out) = find_edge(hg.b, hg.c) {
+            if e_out != e_in {
+                let ra = r[usize::from(hg.a)];
+                let rb = r[b];
+                let rc = r[c];
+                let theta_ref = cosserat_twist_angle(ra, rb, rc, edges[e_in].d_r, edges[e_out].d_r)
+                    .unwrap_or(0.0);
+                twist_pairs.push(CosseratTwistPair {
+                    a: hg.a,
+                    b: hg.b,
+                    c: hg.c,
+                    e_in: e_in as u8,
+                    e_out: e_out as u8,
+                    jacobi_w: hg.jacobi_w,
+                    theta_ref,
+                });
+            }
+        }
+    }
+
+    Some(Box::new(CosseratGeom {
+        edges,
+        hinge_in_edge,
+        hinge_rest,
+        twist_pairs,
+    }))
+}
+
+#[cold]
+fn build_hd_frames_into(
+    g: &Graph,
+    swim_pitched: bool,
+    n: usize,
+    _has_3d_rest: bool,
+    hot_hinges: &[HotHinge],
+    hinge_meta: &[HingeMeta],
+    dst: &mut [HdFrame],
+) {
+    for d in dst.iter_mut() {
+        *d = HdFrame::default();
+    }
+    if n < 4 || hot_hinges.is_empty() {
+        return;
+    }
+    let mut r = [[0.0f64; 3]; MAX_NODES];
+    for i in 0..n {
+        r[i] = swim_frame_vec(g.nodes[i].rest, swim_pitched);
+    }
+    for h_idx in 0..hot_hinges.len().min(dst.len()) {
+        let hg = &hot_hinges[h_idx];
+        if hg.unsigned_3d {
+            continue;
+        }
+        let hm = &hinge_meta[h_idx];
+        let (a, b, c) = (usize::from(hg.a), usize::from(hg.b), usize::from(hg.c));
+        if a >= n || b >= n || c >= n {
+            continue;
+        }
+        let u_r = sub3(r[a], r[b]);
+        let lu_r2 = dot3(u_r, u_r);
+        let v_r = sub3(r[c], r[b]);
+        let lv_r2 = dot3(v_r, v_r);
+        if !(lu_r2 >= 1e-24 && lv_r2 >= 1e-24) {
+            continue;
+        }
+        let lu_r = libm::sqrt(lu_r2);
+        let lv_r = libm::sqrt(lv_r2);
+        let inv_lu_r = 1.0 / lu_r;
+        let inv_lv_r = 1.0 / lv_r;
+        let e1_r = [-u_r[0] * inv_lu_r, -u_r[1] * inv_lu_r, -u_r[2] * inv_lu_r];
+        let vh_r = [v_r[0] * inv_lv_r, v_r[1] * inv_lv_r, v_r[2] * inv_lv_r];
+
+        let mut dist = [u8::MAX; MAX_NODES];
+        let mut queue = [0usize; MAX_NODES];
+        let mut q_head = 0usize;
+        let mut q_tail = 0usize;
+        dist[a] = 0;
+        queue[q_tail] = a;
+        q_tail += 1;
+        if b != a {
+            dist[b] = 0;
+            queue[q_tail] = b;
+            q_tail += 1;
+        }
+        while q_head < q_tail {
+            let cur = queue[q_head];
+            q_head += 1;
+            let d_next = dist[cur].saturating_add(1);
+            for &[eu, ev] in &g.edges {
+                let (ui, vi) = (usize::from(eu), usize::from(ev));
+                if ui >= n || vi >= n {
+                    continue;
+                }
+                if ui == cur && dist[vi] == u8::MAX {
+                    dist[vi] = d_next;
+                    if q_tail < MAX_NODES {
+                        queue[q_tail] = vi;
+                        q_tail += 1;
+                    }
+                } else if vi == cur && dist[ui] == u8::MAX {
+                    dist[ui] = d_next;
+                    if q_tail < MAX_NODES {
+                        queue[q_tail] = ui;
+                        q_tail += 1;
+                    }
+                }
+            }
+        }
+
+        let mut s_j = [-1.0f64; MAX_NODES];
+        let mut global_max = -1.0f64;
+        for j in 0..n {
+            if j == a || j == b || j == c {
+                continue;
+            }
+            let cr = cross3(e1_r, sub3(r[j], r[b]));
+            let sj = libm::sqrt(dot3(cr, cr));
+            s_j[j] = sj;
+            if sj > global_max {
+                global_max = sj;
+            }
+        }
+
+        let mut pool = [0usize; MAX_NODES];
+        let mut pool_len = 0usize;
+        let mut s_best = -1.0f64;
+        let thresh_shell = 0.1 * lu_r;
+        for shell in 1..=n {
+            let mut sh_max = -1.0f64;
+            let mut sh_len = 0usize;
+            for j in 0..n {
+                if usize::from(dist[j]) == shell && s_j[j] >= 0.0 {
+                    if s_j[j] > sh_max {
+                        sh_max = s_j[j];
+                    }
+                    pool[sh_len] = j;
+                    sh_len += 1;
+                }
+            }
+            if sh_len > 0 && sh_max >= thresh_shell {
+                pool_len = sh_len;
+                s_best = sh_max;
+                break;
+            }
+        }
+        if pool_len == 0 && global_max > 1e-4 * lu_r {
+            s_best = global_max;
+            for j in 0..n {
+                if s_j[j] >= 0.0 {
+                    pool[pool_len] = j;
+                    pool_len += 1;
+                }
+            }
+        }
+        if pool_len == 0 || !(s_best > 1e-4 * lu_r) {
+            continue;
+        }
+
+        let mut ties = [0usize; MAX_NODES];
+        let mut ties_len = 0usize;
+        let tie_cut = s_best * (1.0 - 1e-6);
+        for &j in &pool[..pool_len] {
+            if s_j[j] >= tie_cut {
+                ties[ties_len] = j;
+                ties_len += 1;
+            }
+        }
+        if ties_len == 0 {
+            continue;
+        }
+
+        let mut chosen_d1 = ties[0];
+        let mut chosen_d2 = b;
+        let mut is_dipole = false;
+        let mut found_dipole = false;
+        if ties_len >= 2 {
+            let mut best_abs_dot = -1.0f64;
+            let mut best_p_len = -1.0f64;
+            for i1 in 0..ties_len {
+                for i2 in (i1 + 1)..ties_len {
+                    let (j1, j2) = if ties[i1] < ties[i2] {
+                        (ties[i1], ties[i2])
+                    } else {
+                        (ties[i2], ties[i1])
+                    };
+                    let cr = cross3(e1_r, sub3(r[j1], r[j2]));
+                    let p_len = libm::sqrt(dot3(cr, cr));
+                    if p_len > 0.5 * s_best {
+                        let abs_dot = dot3(cr, hm.n_ref).abs();
+                        if abs_dot > best_abs_dot + 1e-12
+                            || ((abs_dot - best_abs_dot).abs() <= 1e-12 && p_len > best_p_len)
+                        {
+                            best_abs_dot = abs_dot;
+                            best_p_len = p_len;
+                            chosen_d1 = j1;
+                            chosen_d2 = j2;
+                            found_dipole = true;
+                        }
+                    }
+                }
+            }
+            if found_dipole {
+                let cr = cross3(e1_r, sub3(r[chosen_d1], r[chosen_d2]));
+                if dot3(cr, hm.n_ref) < 0.0 {
+                    core::mem::swap(&mut chosen_d1, &mut chosen_d2);
+                }
+                is_dipole = true;
+            }
+        }
+        if !found_dipole {
+            let j1 = ties[0];
+            chosen_d1 = j1;
+            chosen_d2 = b;
+            if let Some(pj) = g.nodes[j1].parent {
+                let pi = usize::from(pj);
+                if pi < n && pi != j1 {
+                    let cr = cross3(e1_r, sub3(r[j1], r[pi]));
+                    let p_cand = libm::sqrt(dot3(cr, cr));
+                    if p_cand >= 0.5 * s_j[j1] {
+                        chosen_d2 = pi;
+                    }
+                }
+            }
+        }
+
+        let p_r = sub3(r[chosen_d1], r[chosen_d2]);
+        let e3_raw = cross3(e1_r, p_r);
+        let p2_rest2 = dot3(e3_raw, e3_raw);
+        if !(p2_rest2 > 1e-24 * lu_r2) {
+            continue;
+        }
+        let p2_rest = libm::sqrt(p2_rest2);
+        let inv_p2_r = 1.0 / p2_rest;
+        let e3_r = [e3_raw[0] * inv_p2_r, e3_raw[1] * inv_p2_r, e3_raw[2] * inv_p2_r];
+        let e2_r = cross3(e3_r, e1_r);
+
+        let vh_loc = norm3_hd_or(
+            [dot3(vh_r, e1_r), dot3(vh_r, e2_r), dot3(vh_r, e3_r)],
+            [1.0, 0.0, 0.0],
+        );
+        let np = sub3(hm.n_ref, scale3(e1_r, dot3(hm.n_ref, e1_r)));
+        let nb_r = if dot3(np, np) > 1e-18 {
+            norm3_hd_or(np, e3_r)
+        } else {
+            e3_r
+        };
+        let nb_loc = norm3_hd_or([0.0, dot3(nb_r, e2_r), dot3(nb_r, e3_r)], [0.0, 0.0, 1.0]);
+
+        let raw_nodes = [a as u8, b as u8, c as u8, chosen_d1 as u8, chosen_d2 as u8];
+        let mut dedup_idx = [0u8; 5];
+        let mut slot_map = [0u8; 5];
+        let mut dedup_len = 0usize;
+        for (s, &nd) in raw_nodes.iter().enumerate() {
+            let mut found = None;
+            for k in 0..dedup_len {
+                if dedup_idx[k] == nd {
+                    found = Some(k);
+                    break;
+                }
+            }
+            if let Some(k) = found {
+                slot_map[s] = k as u8;
+            } else {
+                dedup_idx[dedup_len] = nd;
+                slot_map[s] = dedup_len as u8;
+                dedup_len += 1;
+            }
+        }
+
+        dst[h_idx] = HdFrame {
+            valid: true,
+            is_dipole,
+            d1: chosen_d1 as u8,
+            d2: chosen_d2 as u8,
+            dedup_len: dedup_len as u8,
+            dedup_idx,
+            slot_map,
+            p2_rest,
+            lu_rest: lu_r,
+            vh_loc,
+            nb_loc,
+            phi_rest: hm.phi_rest,
+        };
+    }
+}
+
+#[inline(always)]
+fn compute_target_basis_loc(
+    vh_loc: [f64; 3],
+    nb_loc: [f64; 3],
+    phi_rest: f64,
+    target: f64,
+) -> HdTargetBasis {
+    let motor_eff = target - phi_rest;
+    let dstar_loc = if motor_eff == 0.0 {
+        vh_loc
+    } else {
+        let (sm, cm) = libm::sincos(motor_eff);
+        let nv = dot3(nb_loc, vh_loc);
+        let nxv = cross3(nb_loc, vh_loc);
+        let k_nb = (1.0 - cm) * nv;
+        let raw = [
+            cm * vh_loc[0] + sm * nxv[0] + k_nb * nb_loc[0],
+            cm * vh_loc[1] + sm * nxv[1] + k_nb * nb_loc[1],
+            cm * vh_loc[2] + sm * nxv[2] + k_nb * nb_loc[2],
+        ];
+        norm3_hd_or(raw, vh_loc)
+    };
+    let t_raw = cross3(nb_loc, dstar_loc);
+    let tin_loc = if dot3(t_raw, t_raw) > 1e-18 {
+        norm3_hd_or(t_raw, [0.0, 1.0, 0.0])
+    } else {
+        let e_fb = if dstar_loc[0].abs() < 0.9 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        norm3_hd_or(cross3(dstar_loc, e_fb), [0.0, 1.0, 0.0])
+    };
+    let t2_loc = cross3(dstar_loc, tin_loc);
+    HdTargetBasis {
+        dstar_loc,
+        tin_loc,
+        t2_loc,
+    }
+}
+
+#[inline(always)]
+fn compute_hd_target_basis(hf: &HdFrame, target: f64) -> HdTargetBasis {
+    compute_target_basis_loc(hf.vh_loc, hf.nb_loc, hf.phi_rest, target)
+}
+
+#[inline(always)]
+fn compute_cosserat_target_basis(hr: &CosseratHingeRest, target: f64) -> HdTargetBasis {
+    compute_target_basis_loc(hr.vh_loc, hr.nb_loc, hr.phi_rest, target)
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Copy, Debug)]
+enum CosseratHingeEval {
+    Pair {
+        c1: f64,
+        g1: [[f64; 3]; 3],
+        gp1: f64,
+        c2: f64,
+        g2: [[f64; 3]; 3],
+        gp2: f64,
+    },
+    AntipodeChord {
+        c: [f64; 3],
+        g: [[[f64; 3]; 3]; 3],
+        gp: [f64; 3],
+    },
+    None,
+}
+
+#[inline(always)]
+fn cosserat_grad_dot(
+    f: [f64; 3],
+    vh: [f64; 3],
+    inv_lu: f64,
+    inv_lv: f64,
+    e1: [f64; 3],
+    d: [f64; 3],
+    e3: [f64; 3],
+) -> ([[f64; 3]; 3], f64) {
+    let fv = dot3(f, vh);
+    let gc = [
+        (f[0] - fv * vh[0]) * inv_lv,
+        (f[1] - fv * vh[1]) * inv_lv,
+        (f[2] - fv * vh[2]) * inv_lv,
+    ];
+    let m = cross3(f, vh);
+    let m1 = dot3(m, e1);
+    let m2 = dot3(m, d);
+    let m3 = dot3(m, e3);
+    let ga = [
+        (m2 * e3[0] - m3 * d[0]) * inv_lu,
+        (m2 * e3[1] - m3 * d[1]) * inv_lu,
+        (m2 * e3[2] - m3 * d[2]) * inv_lu,
+    ];
+    let gb = [-(ga[0] + gc[0]), -(ga[1] + gc[1]), -(ga[2] + gc[2])];
+    ([ga, gb, gc], m1)
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_cosserat_antipode_cold(
+    basis: &HdTargetBasis,
+    e1: [f64; 3],
+    d: [f64; 3],
+    e3: [f64; 3],
+    vh: [f64; 3],
+    inv_lu: f64,
+    inv_lv: f64,
+) -> CosseratHingeEval {
+    let axes = [e1, d, e3];
+    let mut c = [0.0f64; 3];
+    let mut g = [[[0.0f64; 3]; 3]; 3];
+    let mut gp = [0.0f64; 3];
+    for m in 0..3 {
+        let em = axes[m];
+        c[m] = dot3(vh, em) - basis.dstar_loc[m];
+        let (gm, gpm) = cosserat_grad_dot(em, vh, inv_lu, inv_lv, e1, d, e3);
+        g[m] = gm;
+        gp[m] = gpm;
+    }
+    CosseratHingeEval::AntipodeChord { c, g, gp }
+}
+
+#[inline(always)]
+fn eval_cosserat_hinge_op(
+    pos: &[[f64; 3]],
+    a: usize,
+    b: usize,
+    c: usize,
+    d_e: [f64; 3],
+    basis: &HdTargetBasis,
+) -> CosseratHingeEval {
+    let e1_v = sub3(pos[b], pos[a]);
+    let v = sub3(pos[c], pos[b]);
+    let u2 = dot3(e1_v, e1_v);
+    let v2 = dot3(v, v);
+    if !(u2 >= 1e-24 && v2 >= 1e-24 && u2.is_finite() && v2.is_finite()) {
+        return CosseratHingeEval::None;
+    }
+    let inv_lu = 1.0 / libm::sqrt(u2);
+    let inv_lv = 1.0 / libm::sqrt(v2);
+    let e1 = [e1_v[0] * inv_lu, e1_v[1] * inv_lu, e1_v[2] * inv_lu];
+    let vh = [v[0] * inv_lv, v[1] * inv_lv, v[2] * inv_lv];
+    let d_k = dot3(d_e, e1);
+    let d_proj = [
+        d_e[0] - d_k * e1[0],
+        d_e[1] - d_k * e1[1],
+        d_e[2] - d_k * e1[2],
+    ];
+    let d = norm3_hd_or(d_proj, parallel_transport_perp(e1, e1, d_e));
+    let e3 = cross3(e1, d);
+    let to_world = |loc: [f64; 3]| -> [f64; 3] {
+        [
+            loc[0] * e1[0] + loc[1] * d[0] + loc[2] * e3[0],
+            loc[0] * e1[1] + loc[1] * d[1] + loc[2] * e3[1],
+            loc[0] * e1[2] + loc[1] * d[2] + loc[2] * e3[2],
+        ]
+    };
+    let dstar = to_world(basis.dstar_loc);
+    let c0 = dot3(vh, dstar);
+    let one_plus_c0 = 1.0 + c0;
+    if !(one_plus_c0 > HD_ANTI_EPS && one_plus_c0.is_finite()) {
+        return eval_cosserat_antipode_cold(basis, e1, d, e3, vh, inv_lu, inv_lv);
+    }
+    let hc = libm::sqrt(0.5 * one_plus_c0);
+    let ih = 1.0 / hc;
+    let tin = to_world(basis.tin_loc);
+    let t2 = to_world(basis.t2_loc);
+    let c1 = dot3(vh, tin) * ih;
+    let c2 = dot3(vh, t2) * ih;
+    let (gd0, gp0) = cosserat_grad_dot(dstar, vh, inv_lu, inv_lv, e1, d, e3);
+    let (gds1, gps1) = cosserat_grad_dot(tin, vh, inv_lu, inv_lv, e1, d, e3);
+    let (gds2, gps2) = cosserat_grad_dot(t2, vh, inv_lu, inv_lv, e1, d, e3);
+    let inv_4hc2 = 0.25 / (hc * hc);
+    let k1 = c1 * inv_4hc2;
+    let k2 = c2 * inv_4hc2;
+    let mut g1 = [[0.0f64; 3]; 3];
+    let mut g2 = [[0.0f64; 3]; 3];
+    for s in 0..3 {
+        for dim in 0..3 {
+            g1[s][dim] = gds1[s][dim] * ih - gd0[s][dim] * k1;
+            g2[s][dim] = gds2[s][dim] * ih - gd0[s][dim] * k2;
+        }
+    }
+    let gp1 = gps1 * ih - gp0 * k1;
+    let gp2 = gps2 * ih - gp0 * k2;
+    CosseratHingeEval::Pair {
+        c1,
+        g1,
+        gp1,
+        c2,
+        g2,
+        gp2,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_cosserat_twist_tapered_cold(
+    u: f64,
+    q: f64,
+    t1: [f64; 3],
+    t2: [f64; 3],
+    inv1: f64,
+    inv2: f64,
+    dth: f64,
+    ga_th: [f64; 3],
+    gb_th: [f64; 3],
+    gc_th: [f64; 3],
+) -> Option<(f64, [[f64; 3]; 3], f64, f64)> {
+    const TW_U_LO: f64 = 1e-4;
+    const TW_U_HI: f64 = 1e-2;
+    if !(u > TW_U_LO) {
+        return None;
+    }
+    let inv_span = 1.0 / (TW_U_HI - TW_U_LO);
+    let s = ((u - TW_U_LO) * inv_span).clamp(0.0, 1.0);
+    let oms = 1.0 - s;
+    let w = s * s * s * (10.0 + s * (-15.0 + 6.0 * s));
+    let dw_du = 30.0 * s * s * oms * oms * inv_span;
+    let v_tw = 0.5 * w * dth * dth;
+    if !(v_tw > 1e-30 && v_tw.is_finite()) {
+        return None;
+    }
+    let c_tw = libm::sqrt(2.0 * v_tw);
+    let inv_c = 1.0 / c_tw;
+    let a_t = w * dth * inv_c;
+    let b_t = 0.5 * dth * dth * dw_du * inv_c;
+    let ga_u = [
+        -(t2[0] - q * t1[0]) * inv1,
+        -(t2[1] - q * t1[1]) * inv1,
+        -(t2[2] - q * t1[2]) * inv1,
+    ];
+    let gc_u = [
+        (t1[0] - q * t2[0]) * inv2,
+        (t1[1] - q * t2[1]) * inv2,
+        (t1[2] - q * t2[2]) * inv2,
+    ];
+    let gb_u = [-(ga_u[0] + gc_u[0]), -(ga_u[1] + gc_u[1]), -(ga_u[2] + gc_u[2])];
+    let ga = [
+        a_t * ga_th[0] + b_t * ga_u[0],
+        a_t * ga_th[1] + b_t * ga_u[1],
+        a_t * ga_th[2] + b_t * ga_u[2],
+    ];
+    let gb = [
+        a_t * gb_th[0] + b_t * gb_u[0],
+        a_t * gb_th[1] + b_t * gb_u[1],
+        a_t * gb_th[2] + b_t * gb_u[2],
+    ];
+    let gc = [
+        a_t * gc_th[0] + b_t * gc_u[0],
+        a_t * gc_th[1] + b_t * gc_u[1],
+        a_t * gc_th[2] + b_t * gc_u[2],
+    ];
+    Some((c_tw, [ga, gb, gc], -a_t, a_t))
+}
+
+#[inline(always)]
+fn eval_cosserat_twist_op(
+    pos: &[[f64; 3]],
+    a: usize,
+    b: usize,
+    c: usize,
+    d1: [f64; 3],
+    d2: [f64; 3],
+    theta_ref: f64,
+) -> Option<(f64, [[f64; 3]; 3], f64, f64)> {
+    let e1_v = sub3(pos[b], pos[a]);
+    let e2_v = sub3(pos[c], pos[b]);
+    let l1_2 = dot3(e1_v, e1_v);
+    let l2_2 = dot3(e2_v, e2_v);
+    if !(l1_2 >= 1e-24 && l2_2 >= 1e-24 && l1_2.is_finite() && l2_2.is_finite()) {
+        return None;
+    }
+    let inv1 = 1.0 / libm::sqrt(l1_2);
+    let inv2 = 1.0 / libm::sqrt(l2_2);
+    let t1 = [e1_v[0] * inv1, e1_v[1] * inv1, e1_v[2] * inv1];
+    let t2 = [e2_v[0] * inv2, e2_v[1] * inv2, e2_v[2] * inv2];
+    let q = dot3(t1, t2);
+    let u = 1.0 + q;
+    if !(u > 1e-4 && u.is_finite()) {
+        return None;
+    }
+    let pd1 = parallel_transport_perp(t1, t2, d1);
+    let pm1 = cross3(t2, pd1);
+    let th = libm::atan2(dot3(d2, pm1), dot3(d2, pd1));
+    let diff = th - theta_ref;
+    let dth = libm::atan2(libm::sin(diff), libm::cos(diff));
+    let k_fac = 2.0 / u;
+    let t1xt2 = cross3(t1, t2);
+    let kb = [t1xt2[0] * k_fac, t1xt2[1] * k_fac, t1xt2[2] * k_fac];
+    let sa = -0.5 * inv1;
+    let sc = 0.5 * inv2;
+    let ga_th = [kb[0] * sa, kb[1] * sa, kb[2] * sa];
+    let gc_th = [kb[0] * sc, kb[1] * sc, kb[2] * sc];
+    let gb_th = [
+        -(ga_th[0] + gc_th[0]),
+        -(ga_th[1] + gc_th[1]),
+        -(ga_th[2] + gc_th[2]),
+    ];
+    if u >= 1e-2 {
+        Some((dth, [ga_th, gb_th, gc_th], -1.0, 1.0))
+    } else {
+        eval_cosserat_twist_tapered_cold(u, q, t1, t2, inv1, inv2, dth, ga_th, gb_th, gc_th)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn ensure_cosserat_state_with(
+    slot: &mut Option<Box<CosseratState>>,
+    cg: &CosseratGeom,
+    pos: &[[f64; 3]],
+    body_rot: &Mat3,
+) {
+    let mut new_edges = Vec::with_capacity(cg.edges.len());
+    for em in &cg.edges {
+        let (a, b) = (usize::from(em.a), usize::from(em.b));
+        let e1_live = if a < pos.len() && b < pos.len() {
+            let ev = sub3(pos[b], pos[a]);
+            if dot3(ev, ev) >= 1e-24 {
+                norm3_hd_or(ev, mat3_mul_vec(body_rot, em.e1_r))
+            } else {
+                mat3_mul_vec(body_rot, em.e1_r)
+            }
+        } else {
+            mat3_mul_vec(body_rot, em.e1_r)
+        };
+        if let Some(prev_st) = slot
+            .as_deref()
+            .and_then(|s| s.edges.iter().find(|e| e.a == em.a && e.b == em.b))
+        {
+            let d = parallel_transport_perp(prev_st.prev_t, e1_live, prev_st.d);
+            new_edges.push(CosseratEdgeState {
+                a: em.a,
+                b: em.b,
+                d,
+                omega: prev_st.omega,
+                prev_t: e1_live,
+            });
+        } else {
+            let e1_ref_w = mat3_mul_vec(body_rot, em.e1_r);
+            let d_ref_w = mat3_mul_vec(body_rot, em.d_r);
+            let d = parallel_transport_perp(e1_ref_w, e1_live, d_ref_w);
+            new_edges.push(CosseratEdgeState {
+                a: em.a,
+                b: em.b,
+                d,
+                omega: 0.0,
+                prev_t: e1_live,
+            });
+        }
+    }
+    if let Some(bx) = slot.as_deref_mut() {
+        bx.edges = new_edges;
+    } else {
+        *slot = Some(Box::new(CosseratState { edges: new_edges }));
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn any_cosserat_hinge_off_plane(
+    pos: &[[f64; 3]],
+    n: usize,
+    hot_nodes: &[HotNode],
+    inv_mt: f64,
+    hot_hinges: &[HotHinge],
+    hd_frames: &[HdFrame],
+    body_rot: &Mat3,
+) -> bool {
+    let mut tmp = [[0.0f64; 3]; MAX_NODES];
+    tmp[..n].copy_from_slice(&pos[..n]);
+    let plane_n = Mechanics::project_planar_body_momentum_neutral(
+        &mut tmp[..n],
+        hot_nodes,
+        n,
+        inv_mt,
+        body_rot,
+    );
+    for (idx, hg) in hot_hinges.iter().enumerate() {
+        if hg.unsigned_3d || hd_frames[idx].well_supported() {
+            continue;
+        }
+        let (a, b, c) = (usize::from(hg.a), usize::from(hg.b), usize::from(hg.c));
+        let u = sub3(pos[a], pos[b]);
+        let v = sub3(pos[c], pos[b]);
+        let u2 = dot3(u, u);
+        let v2 = dot3(v, v);
+        if u2 >= 1e-24 && v2 >= 1e-24 && !is_hinge_in_plane(u, v, u2, v2, plane_n) {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline(always)]
+fn hd_grad_dot(
+    f: [f64; 3],
+    vh: [f64; 3],
+    inv_lu: f64,
+    inv_lv: f64,
+    inv_p2: f64,
+    p1_div_p2: f64,
+    e1: [f64; 3],
+    e2: [f64; 3],
+    e3: [f64; 3],
+) -> [[f64; 3]; 5] {
+    let fv = dot3(f, vh);
+    let gv = [
+        (f[0] - fv * vh[0]) * inv_lv,
+        (f[1] - fv * vh[1]) * inv_lv,
+        (f[2] - fv * vh[2]) * inv_lv,
+    ];
+    let m = cross3(f, vh);
+    let m1 = dot3(m, e1);
+    let m2 = dot3(m, e2);
+    let m3 = dot3(m, e3);
+    let gp_s = m1 * inv_p2;
+    let gp = [gp_s * e3[0], gp_s * e3[1], gp_s * e3[2]];
+    let gu_e3 = (m2 + m1 * p1_div_p2) * inv_lu;
+    let gu_e2 = -m3 * inv_lu;
+    let gu = [
+        gu_e3 * e3[0] + gu_e2 * e2[0],
+        gu_e3 * e3[1] + gu_e2 * e2[1],
+        gu_e3 * e3[2] + gu_e2 * e2[2],
+    ];
+    let gb = [-(gu[0] + gv[0]), -(gu[1] + gv[1]), -(gu[2] + gv[2])];
+    [gu, gb, gv, gp, [-gp[0], -gp[1], -gp[2]]]
+}
+
+#[inline(always)]
+fn quintic_step_01(x: f64, lo: f64, hi: f64) -> (f64, f64) {
+    if x <= lo {
+        (0.0, 0.0)
+    } else if x >= hi {
+        (1.0, 0.0)
+    } else {
+        let inv_span = 1.0 / (hi - lo);
+        let t = (x - lo) * inv_span;
+        let omt = 1.0 - t;
+        let w = t * t * t * (10.0 + t * (-15.0 + 6.0 * t));
+        let dw = 30.0 * t * t * omt * omt * inv_span;
+        (w, dw)
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_hd_blended_cold(
+    hf: &HdFrame,
+    basis: &HdTargetBasis,
+    p: [f64; 3],
+    p_sq: f64,
+    e1: [f64; 3],
+    vh: [f64; 3],
+    inv_lu: f64,
+    inv_lv: f64,
+    e1xp: [f64; 3],
+    p2_sq: f64,
+) -> HdHingeEval {
+    let (w_p, dw_p) = if p_sq > HD_P_SQ_LO && p2_sq.is_finite() {
+        quintic_step_01(p_sq, HD_P_SQ_LO, HD_P_SQ_HI)
+    } else {
+        (0.0, 0.0)
+    };
+    let s = if w_p > 0.0 {
+        (p2_sq / p_sq).max(0.0)
+    } else {
+        0.0
+    };
+    let (w_s, dw_s) = if w_p > 0.0 {
+        quintic_step_01(s, HD_P2_S_LO, HD_P2_S_HI)
+    } else {
+        (0.0, 0.0)
+    };
+    let w = w_s * w_p;
+
+    let ct = basis.dstar_loc[0];
+    let st = libm::sqrt(
+        (basis.dstar_loc[1] * basis.dstar_loc[1] + basis.dstar_loc[2] * basis.dstar_loc[2])
+            .max(0.0),
+    );
+    let q = dot3(e1, vh);
+    let cx = cross3(e1, vh);
+    let r = libm::sqrt(dot3(cx, cx) + HD_FB_EPS * HD_FB_EPS);
+    let v_fb = 1.0 - ct * q - st * (r - HD_FB_EPS);
+    let dv_dq = -ct + st * (q / r);
+    let s_gu = -dv_dq * inv_lu;
+    let s_gv = dv_dq * inv_lv;
+    let gu_fb = [
+        (vh[0] - q * e1[0]) * s_gu,
+        (vh[1] - q * e1[1]) * s_gu,
+        (vh[2] - q * e1[2]) * s_gu,
+    ];
+    let gv_fb = [
+        (e1[0] - q * vh[0]) * s_gv,
+        (e1[1] - q * vh[1]) * s_gv,
+        (e1[2] - q * vh[2]) * s_gv,
+    ];
+    let gb_fb = [
+        -(gu_fb[0] + gv_fb[0]),
+        -(gu_fb[1] + gv_fb[1]),
+        -(gu_fb[2] + gv_fb[2]),
+    ];
+
+    let (v_tot, g_raw): (f64, [[f64; 3]; 5]) = if w == 0.0 {
+        (v_fb, [gu_fb, gb_fb, gv_fb, [0.0; 3], [0.0; 3]])
+    } else {
+        let p2 = libm::sqrt(p2_sq);
+        let inv_p2 = 1.0 / p2;
+        let e3 = [e1xp[0] * inv_p2, e1xp[1] * inv_p2, e1xp[2] * inv_p2];
+        let e2 = cross3(e3, e1);
+        let p1 = dot3(p, e1);
+        let p1_div_p2 = p1 * inv_p2;
+        let dstar = [
+            basis.dstar_loc[0] * e1[0] + basis.dstar_loc[1] * e2[0] + basis.dstar_loc[2] * e3[0],
+            basis.dstar_loc[0] * e1[1] + basis.dstar_loc[1] * e2[1] + basis.dstar_loc[2] * e3[1],
+            basis.dstar_loc[0] * e1[2] + basis.dstar_loc[1] * e2[2] + basis.dstar_loc[2] * e3[2],
+        ];
+        let v_hd = 1.0 - dot3(vh, dstar);
+        let gd0 = hd_grad_dot(dstar, vh, inv_lu, inv_lv, inv_p2, p1_div_p2, e1, e2, e3);
+        let g_hd: [[f64; 3]; 5] = [
+            [-gd0[0][0], -gd0[0][1], -gd0[0][2]],
+            [-gd0[1][0], -gd0[1][1], -gd0[1][2]],
+            [-gd0[2][0], -gd0[2][1], -gd0[2][2]],
+            [-gd0[3][0], -gd0[3][1], -gd0[3][2]],
+            [-gd0[4][0], -gd0[4][1], -gd0[4][2]],
+        ];
+        let v_tot = w * v_hd + (1.0 - w) * v_fb;
+        let coeff_s = (v_hd - v_fb) * w_p * dw_s;
+        let coeff_p = (v_hd - v_fb) * w_s * dw_p * 2.0;
+        let inv_psq = 1.0 / p_sq;
+        let ks_u = 2.0 * p1 * p2 * inv_psq * inv_lu;
+        let gu_s = [ks_u * e2[0], ks_u * e2[1], ks_u * e2[2]];
+        let inv_p4 = inv_psq * inv_psq;
+        let gp_e1 = -2.0 * p1 * p2_sq * inv_p4;
+        let gp_e2 = 2.0 * p1 * p1 * p2 * inv_p4;
+        let gp_s = [
+            gp_e1 * e1[0] + gp_e2 * e2[0],
+            gp_e1 * e1[1] + gp_e2 * e2[1],
+            gp_e1 * e1[2] + gp_e2 * e2[2],
+        ];
+        let g_s: [[f64; 3]; 5] = [
+            gu_s,
+            [-gu_s[0], -gu_s[1], -gu_s[2]],
+            [0.0; 3],
+            gp_s,
+            [-gp_s[0], -gp_s[1], -gp_s[2]],
+        ];
+        let g_fb: [[f64; 3]; 5] = [gu_fb, gb_fb, gv_fb, [0.0; 3], [0.0; 3]];
+        let mut out = [[0.0f64; 3]; 5];
+        let omw = 1.0 - w;
+        for slot in 0..5 {
+            for d in 0..3 {
+                out[slot][d] =
+                    w * g_hd[slot][d] + omw * g_fb[slot][d] + coeff_s * g_s[slot][d];
+            }
+        }
+        if coeff_p != 0.0 {
+            for d in 0..3 {
+                out[3][d] += coeff_p * p[d];
+                out[4][d] -= coeff_p * p[d];
+            }
+        }
+        (v_tot, out)
+    };
+
+    if !(v_tot > 1e-30 && v_tot.is_finite()) {
+        return HdHingeEval::Zero { guarded: true };
+    }
+    let c = libm::sqrt(2.0 * v_tot);
+    let inv_c = 1.0 / c;
+    let mut g = [[0.0f64; 3]; 5];
+    for slot in 0..5 {
+        let dk = usize::from(hf.slot_map[slot]);
+        g[dk][0] += g_raw[slot][0] * inv_c;
+        g[dk][1] += g_raw[slot][1] * inv_c;
+        g[dk][2] += g_raw[slot][2] * inv_c;
+    }
+    HdHingeEval::BlendedSingle { c, g }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_hd_antipode_cold(
+    hf: &HdFrame,
+    basis: &HdTargetBasis,
+    e1: [f64; 3],
+    e2: [f64; 3],
+    e3: [f64; 3],
+    vh: [f64; 3],
+    inv_lu: f64,
+    inv_lv: f64,
+    inv_p2: f64,
+    p1_div_p2: f64,
+) -> HdHingeEval {
+    let mut c = [0.0f64; 3];
+    let mut g = [[[0.0f64; 3]; 5]; 3];
+    let axes = [e1, e2, e3];
+    for m in 0..3 {
+        let em = axes[m];
+        c[m] = dot3(vh, em) - basis.dstar_loc[m];
+        let gdm = hd_grad_dot(em, vh, inv_lu, inv_lv, inv_p2, p1_div_p2, e1, e2, e3);
+        for s in 0..5 {
+            let dk = usize::from(hf.slot_map[s]);
+            g[m][dk][0] += gdm[s][0];
+            g[m][dk][1] += gdm[s][1];
+            g[m][dk][2] += gdm[s][2];
+        }
+    }
+    HdHingeEval::AntipodeChord { c, g }
+}
+
+/// Evaluate exact deduplicated `(c1, g1, c2, g2)` or smooth conservative runtime guard rows
+/// for an `H-D` 4/5-node material-frame hinge at `pos`.
+#[inline(always)]
+fn eval_hd_hinge_op(
+    pos: &[[f64; 3]],
+    a: usize,
+    b: usize,
+    c: usize,
+    hf: &HdFrame,
+    basis: &HdTargetBasis,
+) -> HdHingeEval {
+    if !hf.valid {
+        return HdHingeEval::Zero { guarded: false };
+    }
+    let (d1, d2) = (usize::from(hf.d1), usize::from(hf.d2));
+    let u = sub3(pos[a], pos[b]);
+    let v = sub3(pos[c], pos[b]);
+    let p = sub3(pos[d1], pos[d2]);
+    let u2 = dot3(u, u);
+    let v2 = dot3(v, v);
+    let p_sq = dot3(p, p);
+    if !(u2 >= 1e-24 && v2 >= 1e-24 && u2.is_finite() && v2.is_finite() && p_sq.is_finite()) {
+        return HdHingeEval::Zero { guarded: true };
+    }
+    let lu = libm::sqrt(u2);
+    let lv = libm::sqrt(v2);
+    let inv_lu = 1.0 / lu;
+    let inv_lv = 1.0 / lv;
+    let e1 = [-u[0] * inv_lu, -u[1] * inv_lu, -u[2] * inv_lu];
+    let vh = [v[0] * inv_lv, v[1] * inv_lv, v[2] * inv_lv];
+    if !(p_sq > HD_P_SQ_HI) {
+        let (e1xp, p2_sq) = if p_sq > HD_P_SQ_LO {
+            let cr = cross3(e1, p);
+            (cr, dot3(cr, cr))
+        } else {
+            ([0.0; 3], 0.0)
+        };
+        return eval_hd_blended_cold(hf, basis, p, p_sq, e1, vh, inv_lu, inv_lv, e1xp, p2_sq);
+    }
+    let e1xp = cross3(e1, p);
+    let p2_sq = dot3(e1xp, e1xp);
+    if !(p2_sq > HD_P2_S_HI * p_sq && p2_sq.is_finite()) {
+        return eval_hd_blended_cold(hf, basis, p, p_sq, e1, vh, inv_lu, inv_lv, e1xp, p2_sq);
+    }
+    let p2 = libm::sqrt(p2_sq);
+    let inv_p2 = 1.0 / p2;
+    let e3 = [e1xp[0] * inv_p2, e1xp[1] * inv_p2, e1xp[2] * inv_p2];
+    let e2 = cross3(e3, e1);
+    let p1 = dot3(p, e1);
+    let p1_div_p2 = p1 * inv_p2;
+
+    let to_world = |loc: [f64; 3]| -> [f64; 3] {
+        [
+            loc[0] * e1[0] + loc[1] * e2[0] + loc[2] * e3[0],
+            loc[0] * e1[1] + loc[1] * e2[1] + loc[2] * e3[1],
+            loc[0] * e1[2] + loc[1] * e2[2] + loc[2] * e3[2],
+        ]
+    };
+    let dstar = to_world(basis.dstar_loc);
+    let c0 = dot3(vh, dstar);
+    let one_plus_c0 = 1.0 + c0;
+    if !(one_plus_c0 > HD_ANTI_EPS && one_plus_c0.is_finite()) {
+        return eval_hd_antipode_cold(
+            hf,
+            basis,
+            e1,
+            e2,
+            e3,
+            vh,
+            inv_lu,
+            inv_lv,
+            inv_p2,
+            p1_div_p2,
+        );
+    }
+    let hc = libm::sqrt(0.5 * one_plus_c0);
+    let ih = 1.0 / hc;
+    let tin = to_world(basis.tin_loc);
+    let t2 = to_world(basis.t2_loc);
+    let c1 = dot3(vh, tin) * ih;
+    let c2 = dot3(vh, t2) * ih;
+
+    let gd0 = hd_grad_dot(dstar, vh, inv_lu, inv_lv, inv_p2, p1_div_p2, e1, e2, e3);
+    let gds1 = hd_grad_dot(tin, vh, inv_lu, inv_lv, inv_p2, p1_div_p2, e1, e2, e3);
+    let gds2 = hd_grad_dot(t2, vh, inv_lu, inv_lv, inv_p2, p1_div_p2, e1, e2, e3);
+
+    let inv_4hc2 = 0.25 / (hc * hc);
+    let k1 = c1 * inv_4hc2;
+    let k2 = c2 * inv_4hc2;
+
+    let mut g1 = [[0.0f64; 3]; 5];
+    let mut g2 = [[0.0f64; 3]; 5];
+    for s in 0..5 {
+        let dk = usize::from(hf.slot_map[s]);
+        g1[dk][0] += gds1[s][0] * ih - gd0[s][0] * k1;
+        g1[dk][1] += gds1[s][1] * ih - gd0[s][1] * k1;
+        g1[dk][2] += gds1[s][2] * ih - gd0[s][2] * k1;
+        g2[dk][0] += gds2[s][0] * ih - gd0[s][0] * k2;
+        g2[dk][1] += gds2[s][1] * ih - gd0[s][1] * k2;
+        g2[dk][2] += gds2[s][2] * ih - gd0[s][2] * k2;
+    }
+    HdHingeEval::Pair { c1, g1, c2, g2 }
+}
+
+/// Convenience hot-path wrapper returning `Some((c1, g1, c2, g2))` when `eval_hd_hinge_op`
+/// takes the regular 2-row `Pair` branch.
+#[inline(always)]
+#[allow(dead_code)]
+fn eval_hd_hinge_rows(
+    pos: &[[f64; 3]],
+    a: usize,
+    b: usize,
+    c: usize,
+    hf: &HdFrame,
+    basis: &HdTargetBasis,
+) -> Option<(f64, [[f64; 3]; 5], f64, [[f64; 3]; 5])> {
+    match eval_hd_hinge_op(pos, a, b, c, hf, basis) {
+        HdHingeEval::Pair { c1, g1, c2, g2 } => Some((c1, g1, c2, g2)),
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 fn hinge_collinear_unsigned_cold(
     u: [f64; 3],
@@ -1711,11 +3530,15 @@ fn hinge_collinear_unsigned_cold(
         let inv_bn = 1.0 / libm::sqrt(bn2);
         [bh_raw[0] * inv_bn, bh_raw[1] * inv_bn, bh_raw[2] * inv_bn]
     } else {
-        let alt = if u[2] * u[2] < 0.8 * u2 {
-            [0.0, 0.0, 1.0]
-        } else {
-            [1.0, 0.0, 0.0]
+        let (c2, c0) = match body_rot {
+            Some(rot) => (
+                [rot[0][2], rot[1][2], rot[2][2]],
+                [rot[0][0], rot[1][0], rot[2][0]],
+            ),
+            None => ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
         };
+        let dc2 = dot3(c2, u);
+        let alt = if dc2 * dc2 < 0.8 * u2 { c2 } else { c0 };
         let fb = cross3(alt, u);
         bn2 = dot3(fb, fb);
         if !(bn2 >= 1e-24) {
@@ -1735,82 +3558,6 @@ fn hinge_collinear_unsigned_cold(
     let g_c = [cc[0] * inv_v2, cc[1] * inv_v2, cc[2] * inv_v2];
     let g_b = [-(g_a[0] + g_c[0]), -(g_a[1] + g_c[1]), -(g_a[2] + g_c[2])];
     Some((err, [g_a, g_b, g_c]))
-}
-
-#[cold]
-#[inline(never)]
-fn hinge_collinear_signed_cold(
-    u: [f64; 3],
-    v: [f64; 3],
-    u2: f64,
-    v2: f64,
-    uv_dot: f64,
-    n_world: [f64; 3],
-    target: f64,
-) -> Option<(f64, [[f64; 3]; 3])> {
-    if uv_dot < 0.0 {
-        return None;
-    }
-    let inv_uv = 1.0 / (u2 * v2);
-    let inv_u2 = v2 * inv_uv;
-    let inv_v2 = u2 * inv_uv;
-    let k = dot3(u, n_world) * inv_u2;
-    let bh_raw = [
-        n_world[0] - k * u[0],
-        n_world[1] - k * u[1],
-        n_world[2] - k * u[2],
-    ];
-    let bn2 = dot3(bh_raw, bh_raw);
-    if bn2 < 1e-18 {
-        return None;
-    }
-    let inv_bn = 1.0 / libm::sqrt(bn2);
-    let bh = [bh_raw[0] * inv_bn, bh_raw[1] * inv_bn, bh_raw[2] * inv_bn];
-    let err = -target * dot3(bh, n_world);
-    let ca = cross3(bh, u);
-    let cc = cross3(bh, v);
-    let g_a = [-ca[0] * inv_u2, -ca[1] * inv_u2, -ca[2] * inv_u2];
-    let g_c = [cc[0] * inv_v2, cc[1] * inv_v2, cc[2] * inv_v2];
-    let g_b = [-(g_a[0] + g_c[0]), -(g_a[1] + g_c[1]), -(g_a[2] + g_c[2])];
-    Some((err, [g_a, g_b, g_c]))
-}
-
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn hinge_out_of_plane_cold(
-    u: [f64; 3],
-    v: [f64; 3],
-    inv_u2: f64,
-    inv_v2: f64,
-    w: [f64; 3],
-    inv_w: f64,
-    theta: f64,
-    n_world: [f64; 3],
-    target: f64,
-) -> (f64, [[f64; 3]; 3]) {
-    let bh = [w[0] * inv_w, w[1] * inv_w, w[2] * inv_w];
-    let bh_dot_n = dot3(bh, n_world);
-    let k = dot3(u, n_world) * inv_u2;
-    let bh_raw = [
-        n_world[0] - k * u[0],
-        n_world[1] - k * u[1],
-        n_world[2] - k * u[2],
-    ];
-    let bn2 = dot3(bh_raw, bh_raw);
-    let (b_hat, err) = if bn2 >= 1e-18 {
-        let inv_bn = 1.0 / libm::sqrt(bn2);
-        let bh_n = [bh_raw[0] * inv_bn, bh_raw[1] * inv_bn, bh_raw[2] * inv_bn];
-        let e_n = theta * dot3(bh, bh_n) - target * dot3(bh_n, n_world);
-        (bh_n, e_n)
-    } else {
-        (bh, theta - target * bh_dot_n)
-    };
-    let ca = cross3(b_hat, u);
-    let cc = cross3(b_hat, v);
-    let g_a = [-ca[0] * inv_u2, -ca[1] * inv_u2, -ca[2] * inv_u2];
-    let g_c = [cc[0] * inv_v2, cc[1] * inv_v2, cc[2] * inv_v2];
-    let g_b = [-(g_a[0] + g_c[0]), -(g_a[1] + g_c[1]), -(g_a[2] + g_c[2])];
-    (err, [g_a, g_b, g_c])
 }
 
 /// Projected-plane signed bending motor residual `wrap(atan2(n . (v x u), -u_perp . v_perp) - target)`
@@ -1907,7 +3654,7 @@ fn hinge_gradients_mode_rot(
     xb: [f64; 3],
     xc: [f64; 3],
     n_world_or_ref: [f64; 3],
-    body_rot: Option<&Mat3>,
+    _body_rot: Option<&Mat3>,
     target: f64,
     unsigned_3d: bool,
 ) -> Option<(f64, [[f64; 3]; 3])> {
@@ -1940,62 +3687,26 @@ fn hinge_gradients_mode_rot(
             return projected_plane_hinge_grad(u, v, u2, v2, n_unit, target);
         }
     }
-    let uv_dot = -dot3(u, v);
-    let w = cross3(v, u);
-    let w2 = dot3(w, w);
-    if w2 <= 1e-8 * u2v2 {
-        return if unsigned_3d {
-            hinge_collinear_unsigned_cold(u, v, u2, v2, uv_dot, n_world_or_ref, body_rot, target)
-        } else {
-            hinge_collinear_signed_cold(u, v, u2, v2, uv_dot, n_world_or_ref, target)
-        };
-    }
-    let w_len = libm::sqrt(w2);
-    let lu_lv = libm::sqrt(u2v2);
-    let denom_t = if uv_dot >= 0.0 { lu_lv + uv_dot } else { lu_lv - uv_dot };
-    let w_u2v2 = w_len * u2v2;
-    let inv_all = 1.0 / (w_u2v2 * denom_t);
-    let inv_w_uv = denom_t * inv_all;
-    let inv_dt = w_u2v2 * inv_all;
-    let inv_w = u2v2 * inv_w_uv;
-    let w_inv_uv = w_len * inv_w_uv;
-    let inv_u2 = v2 * w_inv_uv;
-    let inv_v2 = u2 * w_inv_uv;
-    let b_hat = [w[0] * inv_w, w[1] * inv_w, w[2] * inv_w];
-    let t_arg = (w_len * inv_dt).clamp(0.0, 1.0);
-    let theta = if uv_dot >= 0.0 {
-        2.0 * fast_atan_01(t_arg)
-    } else {
-        std::f64::consts::PI - 2.0 * fast_atan_01(t_arg)
-    };
-    if unsigned_3d {
-        let err = theta - target;
-        let ca = cross3(b_hat, u);
-        let cc = cross3(b_hat, v);
-        let g_a = [-ca[0] * inv_u2, -ca[1] * inv_u2, -ca[2] * inv_u2];
-        let g_c = [cc[0] * inv_v2, cc[1] * inv_v2, cc[2] * inv_v2];
-        let g_b = [-(g_a[0] + g_c[0]), -(g_a[1] + g_c[1]), -(g_a[2] + g_c[2])];
-        return Some((err, [g_a, g_b, g_c]));
-    }
-    let bh_dot_n = dot3(b_hat, n_world_or_ref);
-    if uv_dot > 0.0 && w2 < 0.02 * u2v2 && bh_dot_n.abs() < 0.5 {
-        return Some(hinge_out_of_plane_cold(
-            u,
-            v,
-            inv_u2,
-            inv_v2,
-            w,
-            inv_w,
-            theta,
-            n_world_or_ref,
-            target,
-        ));
-    }
-    let err = theta - target * bh_dot_n;
-    let ca = cross3(b_hat, u);
-    let cc = cross3(b_hat, v);
-    let g_a = [-ca[0] * inv_u2, -ca[1] * inv_u2, -ca[2] * inv_u2];
-    let g_c = [cc[0] * inv_v2, cc[1] * inv_v2, cc[2] * inv_v2];
+    let tgt_abs = if unsigned_3d { target } else { target.abs() };
+    let lu = libm::sqrt(u2);
+    let lv = libm::sqrt(v2);
+    let inv_lu = 1.0 / lu;
+    let inv_lv = 1.0 / lv;
+    let e1 = [-u[0] * inv_lu, -u[1] * inv_lu, -u[2] * inv_lu];
+    let vh = [v[0] * inv_lv, v[1] * inv_lv, v[2] * inv_lv];
+    let q = dot3(e1, vh).clamp(-1.0, 1.0);
+    let e1xvh = cross3(e1, vh);
+    let s2 = dot3(e1xvh, e1xvh);
+    let r = libm::sqrt(s2 + UNSIGNED_REG_EPS2);
+    let inv_r = 1.0 / r;
+    let theta_reg = libm::atan2(r, q);
+    let err = theta_reg - tgt_abs;
+    let du_p = cross3(e1xvh, e1);
+    let dv_p = cross3(vh, e1xvh);
+    let sa = inv_r * inv_lu;
+    let sc = -inv_r * inv_lv;
+    let g_a = [du_p[0] * sa, du_p[1] * sa, du_p[2] * sa];
+    let g_c = [dv_p[0] * sc, dv_p[1] * sc, dv_p[2] * sc];
     let g_b = [-(g_a[0] + g_c[0]), -(g_a[1] + g_c[1]), -(g_a[2] + g_c[2])];
     Some((err, [g_a, g_b, g_c]))
 }
@@ -2173,56 +3884,17 @@ pub(super) fn eval_general_hinge_step_scalar(
     let denom_t_mass = d_ab + dot3(gc_t, wc_t) + scale2 * comp;
     let uv_ge0 = uv_dot >= 0.0;
     let denom_ang = if uv_ge0 { lu_lv + uv_dot } else { lu_lv - uv_dot };
-    if unsigned_3d {
-        let prod = denom_ang * denom_t_mass;
-        if prod.is_finite()
-            && prod > 1.0e-150
-            && prod < 1.0e150
-            && denom_t_mass > 1e-24 * scale2
-            && denom_t_mass.is_finite()
-        {
-            let inv_both = 1.0 / prod;
-            let inv_da = denom_t_mass * inv_both;
-            let inv_dm = denom_ang * inv_both;
-            let t_arg = (w_len * inv_da).clamp(0.0, 1.0);
-            let theta_p = 2.0 * fast_atan_01(t_arg);
-            let theta = if uv_ge0 {
-                theta_p
-            } else {
-                std::f64::consts::PI - theta_p
-            };
-            let err = theta - target;
-            let raw_lt = (-err * scale) * inv_dm;
-            let lam = if err.abs() <= 0.20 {
-                raw_lt
-            } else {
-                capped_hinge_step_cold(raw_lt, wa_t, wb_t, wc_t)
-            };
-            return Some((lam, wa_t, wb_t, wc_t));
-        }
-        return eval_general_hinge_fallback_cold(
-            xa, xb, xc, n_arg, body_rot, target, unsigned_3d, comp, apply_w,
-        );
-    }
-    let w_da = w_len * denom_ang;
-    let prod = w_da * denom_t_mass;
+    let prod = denom_ang * denom_t_mass;
+    let tgt_abs = if unsigned_3d { target } else { target.abs() };
     if prod.is_finite()
         && prod > 1.0e-150
         && prod < 1.0e150
         && denom_t_mass > 1e-24 * scale2
         && denom_t_mass.is_finite()
     {
-        let inv_all = 1.0 / prod;
-        let inv_dm = w_da * inv_all;
-        let inv_w_da = denom_t_mass * inv_all;
-        let inv_w = denom_ang * inv_w_da;
-        let inv_da = w_len * inv_w_da;
-        let bh_dot_n = dot3(w, n_arg) * inv_w;
-        if uv_dot > 0.0 && w2 < 0.02 * u2v2 && bh_dot_n.abs() < 0.5 {
-            return eval_general_hinge_fallback_cold(
-                xa, xb, xc, n_arg, body_rot, target, unsigned_3d, comp, apply_w,
-            );
-        }
+        let inv_both = 1.0 / prod;
+        let inv_da = denom_t_mass * inv_both;
+        let inv_dm = denom_ang * inv_both;
         let t_arg = (w_len * inv_da).clamp(0.0, 1.0);
         let theta_p = 2.0 * fast_atan_01(t_arg);
         let theta = if uv_ge0 {
@@ -2230,7 +3902,7 @@ pub(super) fn eval_general_hinge_step_scalar(
         } else {
             std::f64::consts::PI - theta_p
         };
-        let err = theta - target * bh_dot_n;
+        let err = theta - tgt_abs;
         let raw_lt = (-err * scale) * inv_dm;
         let lam = if err.abs() <= 0.20 {
             raw_lt
@@ -2240,7 +3912,7 @@ pub(super) fn eval_general_hinge_step_scalar(
         return Some((lam, wa_t, wb_t, wc_t));
     }
     eval_general_hinge_fallback_cold(
-        xa, xb, xc, n_arg, body_rot, target, unsigned_3d, comp, apply_w,
+        xa, xb, xc, n_arg, body_rot, tgt_abs, true, comp, apply_w,
     )
 }
 
@@ -2348,6 +4020,7 @@ fn rest_hinge(
     rb: [f64; 3],
     rc: [f64; 3],
     d_body: [f64; 3],
+    preserve_proj_phi: bool,
 ) -> Option<([f64; 3], f64)> {
     let u = sub3(rb, ra);
     let v = sub3(rc, rb);
@@ -2392,8 +4065,37 @@ fn rest_hinge(
     if uv_dot < 0.0 {
         return None;
     }
+    let proj_phi = |n_ref: [f64; 3]| -> f64 {
+        let u_n = dot3(u, n_ref);
+        let v_n = dot3(v, n_ref);
+        let u_p = [
+            u[0] - u_n * n_ref[0],
+            u[1] - u_n * n_ref[1],
+            u[2] - u_n * n_ref[2],
+        ];
+        let v_p = [
+            v[0] - v_n * n_ref[0],
+            v[1] - v_n * n_ref[1],
+            v[2] - v_n * n_ref[2],
+        ];
+        let u_p2 = dot3(u_p, u_p);
+        let v_p2 = dot3(v_p, v_p);
+        if u_p2 >= 1e-24 && v_p2 >= 1e-24 {
+            let s = dot3(n_ref, w);
+            let c = dot3(u_p, v_p);
+            if s == 0.0 && c >= 0.0 {
+                0.0
+            } else {
+                libm::atan2(s, c)
+            }
+        } else {
+            0.0
+        }
+    };
     if pn_body > 0.15 {
-        return Some(([p_body[0] / pn_body, p_body[1] / pn_body, p_body[2] / pn_body], 0.0));
+        let n_ref = [p_body[0] / pn_body, p_body[1] / pn_body, p_body[2] / pn_body];
+        let phi = if preserve_proj_phi { proj_phi(n_ref) } else { 0.0 };
+        return Some((n_ref, phi));
     }
     let mut zt = [-t1[2] * t1[0], -t1[2] * t1[1], 1.0 - t1[2] * t1[2]];
     let mut zn = libm::sqrt(dot3(zt, zt));
@@ -2404,7 +4106,9 @@ fn rest_hinge(
     if zn < 1e-12 {
         return None;
     }
-    Some(([zt[0] / zn, zt[1] / zn, zt[2] / zn], 0.0))
+    let n_ref = [zt[0] / zn, zt[1] / zn, zt[2] / zn];
+    let phi = if preserve_proj_phi { proj_phi(n_ref) } else { 0.0 };
+    Some((n_ref, phi))
 }
 
 /// Rest-frame hinge normal & angle for a closed `m >= 3` cyclic root-hub ring
@@ -2601,12 +4305,20 @@ fn calibrate_intrinsic_axes(g: &Graph, n: usize, swim_pitched: bool, cache: &mut
             last_buoyancy_n: 0.0,
             swim_pitched,
             cached_rot: None,
+            cosserat: None,
             substep_guard_entries: 0,
             substep_clamp_count: 0,
             substep_nonfinite_recoveries: 0,
+            hd_runtime_fallbacks: 0,
             cache: Some(Box::new(probe_cache.clone())),
             dispatch_fast: DispatchFastCache::default(),
         };
+        if probe_cache.geom.needs_cosserat_3d {
+            if let Some(cg) = probe_cache.geom.cosserat_geom.as_deref() {
+                let id_rot = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+                ensure_cosserat_state_with(&mut local.cosserat, cg, &local.pos, &id_rot);
+            }
+        }
         if let Some(lc) = local.cache.as_deref_mut() {
             lc.yaw_valid = false;
             lc.last_cy = 1.0;
@@ -3644,11 +5356,13 @@ fn extract_so3_rotation(a: &Mat3, cy: f64, sy: f64) -> Mat3 {
 }
 
 #[inline(always)]
+#[allow(dead_code)]
 fn dot3_x2(a: [F64x2; 3], b: [F64x2; 3]) -> F64x2 {
     a[0].vmul(b[0]).vadd(a[1].vmul(b[1])).vadd(a[2].vmul(b[2]))
 }
 
 #[inline(always)]
+#[allow(dead_code)]
 fn cross3_x2(a: [F64x2; 3], b: [F64x2; 3]) -> [F64x2; 3] {
     [
         a[1].vmul(b[2]).vsub(a[2].vmul(b[1])),
@@ -3658,6 +5372,7 @@ fn cross3_x2(a: [F64x2; 3], b: [F64x2; 3]) -> [F64x2; 3] {
 }
 
 #[inline(always)]
+#[allow(dead_code)]
 fn quat_to_mat_x2(w: F64x2, x: F64x2, y: F64x2, z: F64x2) -> [[F64x2; 3]; 3] {
     let one = F64x2::splat(1.0);
     let two = F64x2::splat(2.0);
@@ -3690,6 +5405,7 @@ fn quat_to_mat_x2(w: F64x2, x: F64x2, y: F64x2, z: F64x2) -> [[F64x2; 3]; 3] {
 }
 
 #[inline(always)]
+#[allow(dead_code)]
 fn extract_mat_lanes(m: &[[F64x2; 3]; 3]) -> (Mat3, Mat3) {
     (
         [
@@ -3706,6 +5422,7 @@ fn extract_mat_lanes(m: &[[F64x2; 3]; 3]) -> (Mat3, Mat3) {
 }
 
 #[inline(always)]
+#[allow(dead_code)]
 fn cayley_scale_x2(w_len2: F64x2, one: F64x2, half: F64x2, eps30: F64x2) -> F64x2 {
     let gt1 = w_len2.vgt(one);
     if gt1.movemask() == 0 {
@@ -3716,6 +5433,7 @@ fn cayley_scale_x2(w_len2: F64x2, one: F64x2, half: F64x2, eps30: F64x2) -> F64x
 }
 
 #[inline]
+#[allow(dead_code)]
 fn extract_so3_rotation_x2(
     a_m0: &Mat3,
     raw_cy0: f64,
@@ -4052,6 +5770,10 @@ pub struct Mechanics {
     /// warm orientation bit-identically across unserialized `MechanicsCache` invalidation.
     #[serde(default)]
     pub cached_rot: Option<Box<Mat3>>,
+    /// Selective local Cosserat material roll state (strictly `None` unless poorly-supported signed
+    /// hinges trigger `p2_0 / lu_0 < 0.35` or a planar signed hinge goes off-plane).
+    #[serde(default)]
+    pub cosserat: Option<Box<CosseratState>>,
     /// Diagnostic counts of substep guard entries, actual finite relative rescales (`> 0.025 m`),
     /// and non-finite recoveries (zero runtime physics impact).
     #[serde(skip)]
@@ -4060,6 +5782,9 @@ pub struct Mechanics {
     pub substep_clamp_count: u64,
     #[serde(skip)]
     pub substep_nonfinite_recoveries: u64,
+    /// Diagnostic count of runtime `H-D` hinge fallback activations (p2 or antipodal guard).
+    #[serde(skip)]
+    pub hd_runtime_fallbacks: u64,
     /// Cached L1-hot structural geometry & hinges (lazily boxed on first motile step so
     /// `Organism` stays compact and 1-node/static bodies allocate zero cache memory).
     #[serde(skip)]
@@ -4067,6 +5792,57 @@ pub struct Mechanics {
     /// Inline dispatch metadata mirror for zero-pointer-chase Phase-5 prep.
     #[serde(skip)]
     dispatch_fast: DispatchFastCache,
+}
+
+/// Binary-compatible bincode layout for format v3/v4/v5 `Mechanics` prior to `cosserat`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MechanicsV5 {
+    pub pos: Vec<[f64; 3]>,
+    pub velocity: Vec<[f64; 3]>,
+    pub mass: Vec<f64>,
+    pub radii: Vec<f64>,
+    pub lengths: Vec<f64>,
+    pub rest_volumes: Vec<f64>,
+    pub last_contact_normal_n: f64,
+    pub last_buoyancy_n: f64,
+    #[serde(default)]
+    pub swim_pitched: bool,
+    #[serde(default)]
+    pub cached_rot: Option<Box<Mat3>>,
+}
+
+impl MechanicsV5 {
+    pub fn from_mechanics(m: &Mechanics) -> Self {
+        Self {
+            pos: m.pos.clone(),
+            velocity: m.velocity.clone(),
+            mass: m.mass.clone(),
+            radii: m.radii.clone(),
+            lengths: m.lengths.clone(),
+            rest_volumes: m.rest_volumes.clone(),
+            last_contact_normal_n: m.last_contact_normal_n,
+            last_buoyancy_n: m.last_buoyancy_n,
+            swim_pitched: m.swim_pitched,
+            cached_rot: m.cached_rot.clone(),
+        }
+    }
+
+    pub fn into_mechanics(self) -> Mechanics {
+        Mechanics {
+            pos: self.pos,
+            velocity: self.velocity,
+            mass: self.mass,
+            radii: self.radii,
+            lengths: self.lengths,
+            rest_volumes: self.rest_volumes,
+            last_contact_normal_n: self.last_contact_normal_n,
+            last_buoyancy_n: self.last_buoyancy_n,
+            swim_pitched: self.swim_pitched,
+            cached_rot: self.cached_rot,
+            cosserat: None,
+            ..Default::default()
+        }
+    }
 }
 
 #[cold]
@@ -4261,6 +6037,456 @@ fn clamp_substep_rel_cold(
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct CosseratSubstepBuf {
+    old_t: Vec<[f64; 3]>,
+    old_d: Vec<[f64; 3]>,
+    old_omega: Vec<f64>,
+    inv_i_eff: Vec<f64>,
+    c_spin: Vec<f64>,
+    psi_acc: Vec<f64>,
+    psi_jac_acc: Vec<f64>,
+}
+
+#[cold]
+#[inline(never)]
+fn capped_coss_twist_step_cold(
+    lambda: f64,
+    wa: [f64; 3],
+    wb: [f64; 3],
+    wc: [f64; 3],
+    wp1: f64,
+    wp2: f64,
+) -> f64 {
+    let mw2 = select_max(select_max(dot3(wa, wa), dot3(wb, wb)), dot3(wc, wc));
+    let mp = select_max(wp1.abs(), wp2.abs());
+    const MAX_X2: f64 = 0.006 * 0.006;
+    const MAX_PSI: f64 = 0.25;
+    let mut cap_lam = f64::INFINITY;
+    if mw2 > 0.0 && lambda * lambda * mw2 > MAX_X2 {
+        cap_lam = libm::sqrt(MAX_X2 / mw2);
+    }
+    if mp > 0.0 && lambda.abs() * mp > MAX_PSI {
+        let lp = MAX_PSI / mp;
+        if lp < cap_lam {
+            cap_lam = lp;
+        }
+    }
+    if cap_lam.is_finite() && lambda.abs() > cap_lam {
+        lambda.signum() * cap_lam
+    } else {
+        lambda
+    }
+}
+
+#[inline(always)]
+fn capped_coss_twist_step(
+    err: f64,
+    denom: f64,
+    wa: [f64; 3],
+    wb: [f64; 3],
+    wc: [f64; 3],
+    wp1: f64,
+    wp2: f64,
+) -> f64 {
+    let lambda = (-err) / denom;
+    if err.abs() <= 0.20 {
+        lambda
+    } else {
+        capped_coss_twist_step_cold(lambda, wa, wb, wc, wp1, wp2)
+    }
+}
+
+impl CosseratSubstepBuf {
+    #[cold]
+    fn prepare(cg: &CosseratGeom) -> Self {
+        let ne = cg.edges.len();
+        Self {
+            old_t: vec![[1.0, 0.0, 0.0]; ne],
+            old_d: vec![[0.0, 1.0, 0.0]; ne],
+            old_omega: vec![0.0; ne],
+            inv_i_eff: vec![0.0; ne],
+            c_spin: vec![0.0; ne],
+            psi_acc: vec![0.0; ne],
+            psi_jac_acc: vec![0.0; ne],
+        }
+    }
+
+    #[cold]
+    fn begin_substep(
+        &mut self,
+        cg: &CosseratGeom,
+        cs: &CosseratState,
+        old_pos: &[[f64; 3]],
+        h: f64,
+        mut mu_edge: impl FnMut(usize, usize) -> f64,
+    ) {
+        let ne = cg.edges.len();
+        for e in 0..ne {
+            let em = &cg.edges[e];
+            let st = &cs.edges[e];
+            let (a, b) = (usize::from(em.a), usize::from(em.b));
+            let ev = sub3(old_pos[b], old_pos[a]);
+            let ot = norm3_hd_or(ev, st.prev_t);
+            let od = parallel_transport_perp(st.prev_t, ot, st.d);
+            let mu_e = mu_edge(a, b);
+            let c_spin = em.c_spin_per_mu * mu_e;
+            let i_eff = (em.i_par + h * c_spin).max(1e-24);
+            let inv_i = 1.0 / i_eff;
+            self.old_t[e] = ot;
+            self.old_d[e] = od;
+            self.old_omega[e] = st.omega;
+            self.inv_i_eff[e] = inv_i;
+            self.c_spin[e] = c_spin;
+            self.psi_acc[e] = h * (em.i_par * inv_i) * st.omega;
+            self.psi_jac_acc[e] = 0.0;
+        }
+    }
+
+    #[allow(dead_code)]
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_hinge<const REV: bool, const JACOBI: bool>(
+        &mut self,
+        hg: &HotHinge,
+        basis: &HdTargetBasis,
+        e_idx: usize,
+        comp: f64,
+        pos: &mut [[f64; 3]],
+        acc: &mut [[f64; 3]],
+        mut apply_w: impl FnMut(usize, [f64; 3]) -> [f64; 3],
+    ) -> bool {
+        let (a, b, c) = (usize::from(hg.a), usize::from(hg.b), usize::from(hg.c));
+        let ev = sub3(pos[b], pos[a]);
+        let e1_cur = norm3_hd_or(ev, self.old_t[e_idx]);
+        let d_spun = rot_about_unit_axis(self.old_d[e_idx], self.old_t[e_idx], self.psi_acc[e_idx]);
+        let d_cur = parallel_transport_perp(self.old_t[e_idx], e1_cur, d_spun);
+        let inv_i = self.inv_i_eff[e_idx];
+        let jw = hg.jacobi_w;
+        match eval_cosserat_hinge_op(pos, a, b, c, d_cur, basis) {
+            CosseratHingeEval::Pair {
+                c1,
+                g1,
+                gp1,
+                c2,
+                g2,
+                gp2,
+            } => {
+                let wa1 = apply_w(a, g1[0]);
+                let wb1 = apply_w(b, g1[1]);
+                let wc1 = apply_w(c, g1[2]);
+                let wp1 = gp1 * inv_i;
+                let d1 = dot3(g1[0], wa1)
+                    + dot3(g1[1], wb1)
+                    + dot3(g1[2], wc1)
+                    + gp1 * wp1
+                    + comp;
+                let wa2 = apply_w(a, g2[0]);
+                let wb2 = apply_w(b, g2[1]);
+                let wc2 = apply_w(c, g2[2]);
+                let wp2 = gp2 * inv_i;
+                let d2 = dot3(g2[0], wa2)
+                    + dot3(g2[1], wb2)
+                    + dot3(g2[2], wc2)
+                    + gp2 * wp2
+                    + comp;
+                let d1_ok = d1 > 1e-24 && d1.is_finite();
+                let d2_ok = d2 > 1e-24 && d2.is_finite();
+                if !d1_ok && !d2_ok {
+                    return true;
+                }
+                if JACOBI {
+                    if d1_ok {
+                        let dl1 = jw * capped_coss_twist_step(c1, d1, wa1, wb1, wc1, wp1, 0.0);
+                        for d in 0..3 {
+                            acc[a][d] += dl1 * wa1[d];
+                            acc[b][d] += dl1 * wb1[d];
+                            acc[c][d] += dl1 * wc1[d];
+                        }
+                        self.psi_jac_acc[e_idx] += dl1 * wp1;
+                    }
+                    if d2_ok {
+                        let dl2 = jw * capped_coss_twist_step(c2, d2, wa2, wb2, wc2, wp2, 0.0);
+                        for d in 0..3 {
+                            acc[a][d] += dl2 * wa2[d];
+                            acc[b][d] += dl2 * wb2[d];
+                            acc[c][d] += dl2 * wc2[d];
+                        }
+                        self.psi_jac_acc[e_idx] += dl2 * wp2;
+                    }
+                } else {
+                    let (ef, waf, wbf, wcf, wpf, df, df_ok, es, gs, gps, was, wbs, wcs, wps, ds, ds_ok) =
+                        if !REV {
+                            (c1, wa1, wb1, wc1, wp1, d1, d1_ok, c2, g2, gp2, wa2, wb2, wc2, wp2, d2, d2_ok)
+                        } else {
+                            (c2, wa2, wb2, wc2, wp2, d2, d2_ok, c1, g1, gp1, wa1, wb1, wc1, wp1, d1, d1_ok)
+                        };
+                    let mut shift = 0.0f64;
+                    if df_ok {
+                        let dl_f = capped_coss_twist_step(ef, df, waf, wbf, wcf, wpf, 0.0);
+                        if dl_f != 0.0 {
+                            for d in 0..3 {
+                                let da = dl_f * waf[d];
+                                let db = dl_f * wbf[d];
+                                let dc = dl_f * wcf[d];
+                                pos[a][d] += da;
+                                pos[b][d] += db;
+                                pos[c][d] += dc;
+                                shift += gs[0][d] * da + gs[1][d] * db + gs[2][d] * dc;
+                            }
+                            let dpsi = dl_f * wpf;
+                            self.psi_acc[e_idx] += dpsi;
+                            shift += gps * dpsi;
+                        }
+                    }
+                    if ds_ok {
+                        let dl_s = capped_coss_twist_step(es + shift, ds, was, wbs, wcs, wps, 0.0);
+                        if dl_s != 0.0 {
+                            for d in 0..3 {
+                                pos[a][d] += dl_s * was[d];
+                                pos[b][d] += dl_s * wbs[d];
+                                pos[c][d] += dl_s * wcs[d];
+                            }
+                            self.psi_acc[e_idx] += dl_s * wps;
+                        }
+                    }
+                }
+                true
+            }
+            CosseratHingeEval::AntipodeChord { c: cc, g, gp } => {
+                let mut w = [[[0.0f64; 3]; 3]; 3];
+                let mut wp = [0.0f64; 3];
+                let mut d_arr = [comp; 3];
+                for m in 0..3 {
+                    w[m][0] = apply_w(a, g[m][0]);
+                    w[m][1] = apply_w(b, g[m][1]);
+                    w[m][2] = apply_w(c, g[m][2]);
+                    wp[m] = gp[m] * inv_i;
+                    d_arr[m] += dot3(g[m][0], w[m][0])
+                        + dot3(g[m][1], w[m][1])
+                        + dot3(g[m][2], w[m][2])
+                        + gp[m] * wp[m];
+                }
+                if JACOBI {
+                    for m in 0..3 {
+                        if d_arr[m] > 1e-24 && d_arr[m].is_finite() {
+                            let dl = jw
+                                * capped_coss_twist_step(
+                                    cc[m],
+                                    d_arr[m],
+                                    w[m][0],
+                                    w[m][1],
+                                    w[m][2],
+                                    wp[m],
+                                    0.0,
+                                );
+                            for dim in 0..3 {
+                                acc[a][dim] += dl * w[m][0][dim];
+                                acc[b][dim] += dl * w[m][1][dim];
+                                acc[c][dim] += dl * w[m][2][dim];
+                            }
+                            self.psi_jac_acc[e_idx] += dl * wp[m];
+                        }
+                    }
+                } else {
+                    let order = if !REV { [0usize, 1, 2] } else { [2usize, 1, 0] };
+                    let mut dx_acc = [[0.0f64; 3]; 3];
+                    let mut dpsi_acc = 0.0f64;
+                    for &m in &order {
+                        if d_arr[m] > 1e-24 && d_arr[m].is_finite() {
+                            let c_eff = cc[m]
+                                + dot3(g[m][0], dx_acc[0])
+                                + dot3(g[m][1], dx_acc[1])
+                                + dot3(g[m][2], dx_acc[2])
+                                + gp[m] * dpsi_acc;
+                            let dl = capped_coss_twist_step(
+                                c_eff,
+                                d_arr[m],
+                                w[m][0],
+                                w[m][1],
+                                w[m][2],
+                                wp[m],
+                                0.0,
+                            );
+                            if dl != 0.0 {
+                                for dim in 0..3 {
+                                    let da = dl * w[m][0][dim];
+                                    let db = dl * w[m][1][dim];
+                                    let dc = dl * w[m][2][dim];
+                                    dx_acc[0][dim] += da;
+                                    dx_acc[1][dim] += db;
+                                    dx_acc[2][dim] += dc;
+                                    pos[a][dim] += da;
+                                    pos[b][dim] += db;
+                                    pos[c][dim] += dc;
+                                }
+                                let dp = dl * wp[m];
+                                dpsi_acc += dp;
+                                self.psi_acc[e_idx] += dp;
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            CosseratHingeEval::None => false,
+        }
+    }
+
+    #[allow(dead_code)]
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_twists<const REV: bool, const JACOBI: bool>(
+        &mut self,
+        cg: &CosseratGeom,
+        hinge_comp: f64,
+        pos: &mut [[f64; 3]],
+        acc: &mut [[f64; 3]],
+        mut apply_w: impl FnMut(usize, [f64; 3]) -> [f64; 3],
+    ) {
+        let nt = cg.twist_pairs.len();
+        if nt == 0 {
+            return;
+        }
+        let twist_comp = 1.5 * hinge_comp;
+        for step in 0..nt {
+            let tidx = if REV && !JACOBI { nt - 1 - step } else { step };
+            let tp = &cg.twist_pairs[tidx];
+            if JACOBI {
+                if tp.jacobi_w >= 0.999 {
+                    continue;
+                }
+            } else if tp.jacobi_w < 0.999 {
+                continue;
+            }
+            let (a, b, c) = (usize::from(tp.a), usize::from(tp.b), usize::from(tp.c));
+            let (e_in, e_out) = (usize::from(tp.e_in), usize::from(tp.e_out));
+            let t1_cur = norm3_hd_or(sub3(pos[b], pos[a]), self.old_t[e_in]);
+            let t2_cur = norm3_hd_or(sub3(pos[c], pos[b]), self.old_t[e_out]);
+            let d1 = parallel_transport_perp(
+                self.old_t[e_in],
+                t1_cur,
+                rot_about_unit_axis(self.old_d[e_in], self.old_t[e_in], self.psi_acc[e_in]),
+            );
+            let d2 = parallel_transport_perp(
+                self.old_t[e_out],
+                t2_cur,
+                rot_about_unit_axis(self.old_d[e_out], self.old_t[e_out], self.psi_acc[e_out]),
+            );
+            let Some((c0, [ga, gb, gc], gp1, gp2)) =
+                eval_cosserat_twist_op(pos, a, b, c, d1, d2, tp.theta_ref)
+            else {
+                continue;
+            };
+            let wa = apply_w(a, ga);
+            let wb = apply_w(b, gb);
+            let wc = apply_w(c, gc);
+            let wp1 = gp1 * self.inv_i_eff[e_in];
+            let wp2 = gp2 * self.inv_i_eff[e_out];
+            let den = dot3(ga, wa)
+                + dot3(gb, wb)
+                + dot3(gc, wc)
+                + gp1 * wp1
+                + gp2 * wp2
+                + twist_comp;
+            if !(den > 1e-24 && den.is_finite()) {
+                continue;
+            }
+            let dl = capped_coss_twist_step(c0, den, wa, wb, wc, wp1, wp2);
+            if dl == 0.0 {
+                continue;
+            }
+            if JACOBI {
+                let s = tp.jacobi_w * dl;
+                for d in 0..3 {
+                    acc[a][d] += s * wa[d];
+                    acc[b][d] += s * wb[d];
+                    acc[c][d] += s * wc[d];
+                }
+                self.psi_jac_acc[e_in] += s * wp1;
+                self.psi_jac_acc[e_out] += s * wp2;
+            } else {
+                for d in 0..3 {
+                    pos[a][d] += dl * wa[d];
+                    pos[b][d] += dl * wb[d];
+                    pos[c][d] += dl * wc[d];
+                }
+                self.psi_acc[e_in] += dl * wp1;
+                self.psi_acc[e_out] += dl * wp2;
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    #[cold]
+    fn commit_jacobi_psi(&mut self) {
+        for e in 0..self.psi_acc.len() {
+            self.psi_acc[e] += self.psi_jac_acc[e];
+            self.psi_jac_acc[e] = 0.0;
+        }
+    }
+
+    #[cold]
+    fn finish_substep_and_lperp(
+        &self,
+        cg: &CosseratGeom,
+        cs: &mut CosseratState,
+        pos: &[[f64; 3]],
+        vel: &mut [[f64; 3]],
+        hot_nodes: &[HotNode],
+        inv_h: f64,
+    ) -> ([f64; 3], [f64; 3]) {
+        let mut l_perp_tot = [0.0f64; 3];
+        let mut dl_spin_tot = [0.0f64; 3];
+        for (e, em) in cg.edges.iter().enumerate() {
+            let st = &mut cs.edges[e];
+            let (a, b) = (usize::from(em.a), usize::from(em.b));
+            let ev_new = sub3(pos[b], pos[a]);
+            let l_new2 = dot3(ev_new, ev_new);
+            let (l_new, new_t) = if l_new2 >= 1e-24 && l_new2.is_finite() {
+                let ln = libm::sqrt(l_new2);
+                let inv = 1.0 / ln;
+                (ln, [ev_new[0] * inv, ev_new[1] * inv, ev_new[2] * inv])
+            } else {
+                (0.0, self.old_t[e])
+            };
+            let d_spun = rot_about_unit_axis(self.old_d[e], self.old_t[e], self.psi_acc[e]);
+            st.d = parallel_transport_perp(self.old_t[e], new_t, d_spun);
+            st.prev_t = new_t;
+            let omega_pre = self.psi_acc[e] * inv_h;
+            let old_l_spin = scale3(self.old_t[e], em.i_par * self.old_omega[e]);
+            let l_spin_pre = scale3(self.old_t[e], em.i_par * omega_pre);
+            let omega_new_raw = omega_pre * dot3(self.old_t[e], new_t);
+            let omega_new = if omega_new_raw.is_finite() {
+                omega_new_raw
+            } else {
+                0.0
+            };
+            st.omega = omega_new;
+            let new_l_spin = scale3(new_t, em.i_par * omega_new);
+            let l_perp = sub3(l_spin_pre, new_l_spin);
+            for d in 0..3 {
+                dl_spin_tot[d] += new_l_spin[d] - old_l_spin[d];
+            }
+            if l_new >= 1e-12 && dot3(l_perp, l_perp) > 0.0 {
+                let jb = scale3(cross3(l_perp, new_t), 1.0 / l_new);
+                let inv_mb = 1.0 / hot_nodes[b].mi.max(1e-18);
+                let inv_ma = 1.0 / hot_nodes[a].mi.max(1e-18);
+                vel[b][0] += jb[0] * inv_mb;
+                vel[b][1] += jb[1] * inv_mb;
+                vel[b][2] += jb[2] * inv_mb;
+                vel[a][0] -= jb[0] * inv_ma;
+                vel[a][1] -= jb[1] * inv_ma;
+                vel[a][2] -= jb[2] * inv_ma;
+                for d in 0..3 {
+                    l_perp_tot[d] += l_perp[d];
+                }
+            }
+        }
+        (l_perp_tot, dl_spin_tot)
+    }
+}
+
 impl Mechanics {
     /// Invalidate cached biomechanics topology so external structural graph edits trigger a clean rebuild.
     #[inline]
@@ -4274,6 +6500,7 @@ impl Mechanics {
         if self.pos.is_empty() {
             self.cache = None;
             self.cached_rot = None;
+            self.cosserat = None;
             return remap.iter().filter(|s| s.is_some()).count().max(1);
         }
         let active_old = self.pos.len();
@@ -4307,6 +6534,25 @@ impl Mechanics {
         self.radii = new_radii;
         self.lengths = new_lengths;
         self.rest_volumes = new_vols;
+        if let Some(cs) = self.cosserat.as_deref_mut() {
+            cs.edges.retain_mut(|e| {
+                let Some(Some(na)) = remap.get(usize::from(e.a)).copied() else {
+                    return false;
+                };
+                let Some(Some(nb)) = remap.get(usize::from(e.b)).copied() else {
+                    return false;
+                };
+                if usize::from(na) >= keep || usize::from(nb) >= keep {
+                    return false;
+                }
+                e.a = na;
+                e.b = nb;
+                true
+            });
+            if cs.edges.is_empty() {
+                self.cosserat = None;
+            }
+        }
         self.cache = None;
         self.cached_rot = None;
         keep.max(1)
@@ -5067,10 +7313,126 @@ impl Mechanics {
             v[0] = ca * vx - sa * vy;
             v[1] = sa * vx + ca * vy;
         }
+        if let Some(cs) = self.cosserat.as_deref_mut() {
+            for e in &mut cs.edges {
+                let (dx, dy) = (e.d[0], e.d[1]);
+                e.d[0] = ca * dx - sa * dy;
+                e.d[1] = sa * dx + ca * dy;
+                let (tx, ty) = (e.prev_t[0], e.prev_t[1]);
+                e.prev_t[0] = ca * tx - sa * ty;
+                e.prev_t[1] = sa * tx + ca * ty;
+            }
+        }
         if let Some(c) = &mut self.cache {
             c.yaw_valid = false;
         }
         self.cached_rot = None;
+    }
+
+    /// Mean embodied 3D Cosserat body frame `(forward, right, up)` derived from live deformed
+    /// edges and transported twist directors relative to rest, when Cosserat directors are active.
+    pub fn cosserat_body_frame(&self) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
+        let c = self.cache.as_deref()?;
+        let cg = c.geom.cosserat_geom.as_deref()?;
+        let cs = self.cosserat.as_deref()?;
+        if cg.edges.is_empty() || cs.edges.len() != cg.edges.len() {
+            return None;
+        }
+        let f_r = [c.geom.rest_fwd_cs[0], c.geom.rest_fwd_cs[1], 0.0];
+        let r_r = [c.geom.rest_fwd_cs[1], -c.geom.rest_fwd_cs[0], 0.0];
+        let u_r = [0.0, 0.0, 1.0];
+        let mut f_sum = [0.0f64; 3];
+        let mut r_sum = [0.0f64; 3];
+        let mut u_sum = [0.0f64; 3];
+        let mut used = 0usize;
+        for (em, es) in cg.edges.iter().zip(cs.edges.iter()) {
+            let (a, b) = (usize::from(em.a), usize::from(em.b));
+            if a >= self.pos.len() || b >= self.pos.len() {
+                continue;
+            }
+            let e3_r = cross3(em.e1_r, em.d_r);
+            let e1_c = norm3_hd_or(sub3(self.pos[b], self.pos[a]), es.prev_t);
+            let d_c = parallel_transport_perp(es.prev_t, e1_c, es.d);
+            let e3_c = cross3(e1_c, d_c);
+            let map_vec = |v_r: [f64; 3]| -> [f64; 3] {
+                let c1 = dot3(v_r, em.e1_r);
+                let c2 = dot3(v_r, em.d_r);
+                let c3 = dot3(v_r, e3_r);
+                [
+                    c1 * e1_c[0] + c2 * d_c[0] + c3 * e3_c[0],
+                    c1 * e1_c[1] + c2 * d_c[1] + c3 * e3_c[1],
+                    c1 * e1_c[2] + c2 * d_c[2] + c3 * e3_c[2],
+                ]
+            };
+            let mf = map_vec(f_r);
+            let mr = map_vec(r_r);
+            let mu = map_vec(u_r);
+            for k in 0..3 {
+                f_sum[k] += mf[k];
+                r_sum[k] += mr[k];
+                u_sum[k] += mu[k];
+            }
+            used += 1;
+        }
+        if used == 0 {
+            return None;
+        }
+        let fn2 = dot3(f_sum, f_sum);
+        if !(fn2 > 1e-18 && fn2.is_finite()) {
+            return None;
+        }
+        let inv_f = 1.0 / libm::sqrt(fn2);
+        let fwd = [f_sum[0] * inv_f, f_sum[1] * inv_f, f_sum[2] * inv_f];
+        let rf = dot3(r_sum, fwd);
+        let mut r_orth = [
+            r_sum[0] - rf * fwd[0],
+            r_sum[1] - rf * fwd[1],
+            r_sum[2] - rf * fwd[2],
+        ];
+        let mut rn2 = dot3(r_orth, r_orth);
+        if !(rn2 > 1e-18 && rn2.is_finite()) {
+            r_orth = cross3(fwd, u_sum);
+            rn2 = dot3(r_orth, r_orth);
+            if !(rn2 > 1e-18 && rn2.is_finite()) {
+                return None;
+            }
+        }
+        let inv_r = 1.0 / libm::sqrt(rn2);
+        let right = [r_orth[0] * inv_r, r_orth[1] * inv_r, r_orth[2] * inv_r];
+        let up = cross3(right, fwd);
+        Some((fwd, right, up))
+    }
+
+    #[inline(always)]
+    pub fn ensure_cache_if_cosserat(&mut self, g: &Graph, n: usize) {
+        if self.cosserat.is_some() {
+            let nn = n.min(self.pos.len()).min(g.nodes.len()).min(MAX_NODES);
+            if nn > 0 {
+                self.ensure_cache(g, nn);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn cosserat_body_frame_for_graph(
+        &self,
+        g: &Graph,
+        n: usize,
+    ) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
+        if self.cache.is_some() {
+            return self.cosserat_body_frame();
+        }
+        if self.cosserat.is_none() {
+            return None;
+        }
+        let nn = n.min(self.pos.len()).min(g.nodes.len()).min(MAX_NODES);
+        if nn == 0 {
+            return None;
+        }
+        let mut tmp = self.clone();
+        tmp.ensure_cache(g, nn);
+        tmp.cosserat_body_frame()
     }
 
     /// Set every node velocity (e.g. co-moving with the ambient current at construction).
@@ -5185,6 +7547,12 @@ impl Mechanics {
         }
         for v in &mut self.velocity {
             *v = rot(*v);
+        }
+        if let Some(cs) = self.cosserat.as_deref_mut() {
+            for e in &mut cs.edges {
+                e.d = rot(e.d);
+                e.prev_t = rot(e.prev_t);
+            }
         }
         if let Some(cache) = self.cache.as_deref_mut() {
             cache.yaw_valid = false;
@@ -5512,7 +7880,7 @@ impl Mechanics {
                 let res = if let Some(ha) = ring_axis {
                     rest_hinge_ring(ra_pos, rb_pos, rc_pos, ha)
                 } else {
-                    rest_hinge(ra_pos, rb_pos, rc_pos, chain_axis)
+                    rest_hinge(ra_pos, rb_pos, rc_pos, chain_axis, !dst.geom.has_3d_rest)
                 };
                 if let Some((n_ref, mut phi_rest)) = res {
                     let mid_xy = [
@@ -5792,6 +8160,26 @@ impl Mechanics {
             }
         }
 
+        {
+            let has_3d = c.geom.has_3d_rest;
+            let hh = c.hot_hinges.clone();
+            let hm = c.geom.hinge_meta_slice().to_vec();
+            let hn = c.hot_nodes_slice().to_vec();
+            let gm = std::sync::Arc::make_mut(&mut c.geom);
+            build_hd_frames_into(g, swim_pitched, n, has_3d, &hh[..c.n_hinges], &hm[..c.n_hinges], gm.hd_frames_slice_mut());
+            let cg = build_cosserat_geom_into(
+                g,
+                swim_pitched,
+                n,
+                &hn[..n],
+                &hh[..c.n_hinges],
+                &hm[..c.n_hinges],
+                gm.hd_frames_slice(),
+            );
+            gm.needs_cosserat_3d = has_3d && cg.is_some();
+            gm.cosserat_geom = cg;
+        }
+
         // Intrinsic developmental still-water calibration (zero external inputs, non-recursive).
         calibrate_intrinsic_axes(g, n, swim_pitched, c);
 
@@ -5806,6 +8194,7 @@ impl Mechanics {
             }
         }
         let pair_key_base = if (2..=INLINE_NODES).contains(&n)
+            && !c.geom.needs_cosserat_3d
             && c.n_hinges <= MAX_PAIR_HINGES
             && c.geom.n_struts <= INLINE_STRUTS
             && c.geom.n_webs <= INLINE_WEBS
@@ -5837,7 +8226,7 @@ impl Mechanics {
             for hn in c.hot_nodes_slice().iter().skip(1) {
                 hasher.update(&[hn.parent, u8::from(hn.edge_jacobi_w < 0.999)]);
             }
-            for hg in c.hot_hinges_slice() {
+            for (hg, hf) in c.hot_hinges_slice().iter().zip(c.hd_frames_slice().iter()) {
                 hasher.update(&[
                     hg.a,
                     hg.b,
@@ -5845,7 +8234,13 @@ impl Mechanics {
                     u8::from(hg.unsigned_3d),
                     u8::from(hg.is_root_ring),
                     u8::from(hg.jacobi_w < 0.999),
+                    u8::from(hf.valid),
+                    hf.d1,
+                    hf.d2,
+                    hf.dedup_len,
                 ]);
+                hasher.update(&hf.dedup_idx);
+                hasher.update(&hf.slot_map);
             }
             for &[wa, wb, wc] in c.webs_slice() {
                 hasher.update(&[wa, wb, wc]);
@@ -6028,6 +8423,656 @@ impl Mechanics {
         let n = self.pos.len().min(g.nodes.len()).min(MAX_NODES);
         self.ensure_cache(g, n);
         self.cache.as_deref().map_or(1.0, |c| c.geom.turn_sign)
+    }
+
+    #[allow(dead_code)]
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn solve_hd_sgs_hinge<const REV: bool, const JACOBI: bool>(
+        a: usize,
+        b: usize,
+        c: usize,
+        hf: &HdFrame,
+        basis: &HdTargetBasis,
+        comp: f64,
+        jacobi_w: f64,
+        hd_fallbacks: &mut u64,
+        pos: &mut [[f64; 3]],
+        acc: &mut [[f64; 3]],
+        mut apply_w: impl FnMut(usize, [f64; 3]) -> [f64; 3],
+    ) -> bool {
+        let len = usize::from(hf.dedup_len);
+        match eval_hd_hinge_op(pos, a, b, c, hf, basis) {
+            HdHingeEval::Pair { c1, g1, c2, g2 } => {
+                let mut w1 = [[0.0f64; 3]; 5];
+                let mut w2 = [[0.0f64; 3]; 5];
+                let mut d1 = comp;
+                let mut d2 = comp;
+                for k in 0..len {
+                    let ni = usize::from(hf.dedup_idx[k]);
+                    let wi1 = apply_w(ni, g1[k]);
+                    let wi2 = apply_w(ni, g2[k]);
+                    w1[k] = wi1;
+                    w2[k] = wi2;
+                    d1 += dot3(g1[k], wi1);
+                    d2 += dot3(g2[k], wi2);
+                }
+                let d1_ok = d1 > 1e-24 && d1.is_finite();
+                let d2_ok = d2 > 1e-24 && d2.is_finite();
+                if !d1_ok && !d2_ok {
+                    return true;
+                }
+                if JACOBI {
+                    let dl1 = if d1_ok {
+                        jacobi_w * capped_hinge_step_dedup(c1, d1, &w1, len)
+                    } else {
+                        0.0
+                    };
+                    let dl2 = if d2_ok {
+                        jacobi_w * capped_hinge_step_dedup(c2, d2, &w2, len)
+                    } else {
+                        0.0
+                    };
+                    for k in 0..len {
+                        let ni = usize::from(hf.dedup_idx[k]);
+                        acc[ni][0] += dl1 * w1[k][0] + dl2 * w2[k][0];
+                        acc[ni][1] += dl1 * w1[k][1] + dl2 * w2[k][1];
+                        acc[ni][2] += dl1 * w1[k][2] + dl2 * w2[k][2];
+                    }
+                } else {
+                    let (err_f, _gf, wf, df, df_ok, err_s, gs, ws, ds, ds_ok) = if !REV {
+                        (c1, &g1, &w1, d1, d1_ok, c2, &g2, &w2, d2, d2_ok)
+                    } else {
+                        (c2, &g2, &w2, d2, d2_ok, c1, &g1, &w1, d1, d1_ok)
+                    };
+                    let dl_f = if df_ok {
+                        capped_hinge_step_dedup(err_f, df, wf, len)
+                    } else {
+                        0.0
+                    };
+                    let mut shift = 0.0f64;
+                    if dl_f != 0.0 {
+                        for k in 0..len {
+                            let ni = usize::from(hf.dedup_idx[k]);
+                            let dp0 = dl_f * wf[k][0];
+                            let dp1 = dl_f * wf[k][1];
+                            let dp2 = dl_f * wf[k][2];
+                            shift += gs[k][0] * dp0 + gs[k][1] * dp1 + gs[k][2] * dp2;
+                            pos[ni][0] += dp0;
+                            pos[ni][1] += dp1;
+                            pos[ni][2] += dp2;
+                        }
+                    }
+                    if ds_ok {
+                        let err_s_eff = err_s + shift;
+                        let dl_s = capped_hinge_step_dedup(err_s_eff, ds, ws, len);
+                        if dl_s != 0.0 {
+                            for k in 0..len {
+                                let ni = usize::from(hf.dedup_idx[k]);
+                                pos[ni][0] += dl_s * ws[k][0];
+                                pos[ni][1] += dl_s * ws[k][1];
+                                pos[ni][2] += dl_s * ws[k][2];
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            HdHingeEval::AntipodeChord { c, g } => {
+                *hd_fallbacks += 1;
+                let mut w = [[[0.0f64; 3]; 5]; 3];
+                let mut d = [comp; 3];
+                for m in 0..3 {
+                    for k in 0..len {
+                        let ni = usize::from(hf.dedup_idx[k]);
+                        let wi = apply_w(ni, g[m][k]);
+                        w[m][k] = wi;
+                        d[m] += dot3(g[m][k], wi);
+                    }
+                }
+                if JACOBI {
+                    for m in 0..3 {
+                        if d[m] > 1e-24 && d[m].is_finite() {
+                            let dl = jacobi_w * capped_hinge_step_dedup(c[m], d[m], &w[m], len);
+                            if dl != 0.0 {
+                                for k in 0..len {
+                                    let ni = usize::from(hf.dedup_idx[k]);
+                                    acc[ni][0] += dl * w[m][k][0];
+                                    acc[ni][1] += dl * w[m][k][1];
+                                    acc[ni][2] += dl * w[m][k][2];
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let order = if !REV { [0usize, 1, 2] } else { [2usize, 1, 0] };
+                    let mut dx_acc = [[0.0f64; 3]; 5];
+                    for &m in &order {
+                        if d[m] > 1e-24 && d[m].is_finite() {
+                            let mut c_eff = c[m];
+                            for k in 0..len {
+                                c_eff += dot3(g[m][k], dx_acc[k]);
+                            }
+                            let dl = capped_hinge_step_dedup(c_eff, d[m], &w[m], len);
+                            if dl != 0.0 {
+                                for k in 0..len {
+                                    let ni = usize::from(hf.dedup_idx[k]);
+                                    let dp0 = dl * w[m][k][0];
+                                    let dp1 = dl * w[m][k][1];
+                                    let dp2 = dl * w[m][k][2];
+                                    dx_acc[k][0] += dp0;
+                                    dx_acc[k][1] += dp1;
+                                    dx_acc[k][2] += dp2;
+                                    pos[ni][0] += dp0;
+                                    pos[ni][1] += dp1;
+                                    pos[ni][2] += dp2;
+                                }
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            HdHingeEval::BlendedSingle { c, g } => {
+                *hd_fallbacks += 1;
+                let mut w = [[0.0f64; 3]; 5];
+                let mut d = comp;
+                for k in 0..len {
+                    let ni = usize::from(hf.dedup_idx[k]);
+                    let wi = apply_w(ni, g[k]);
+                    w[k] = wi;
+                    d += dot3(g[k], wi);
+                }
+                if !(d > 1e-24 && d.is_finite()) {
+                    return true;
+                }
+                let dl = capped_hinge_step_dedup(c, d, &w, len);
+                if dl == 0.0 {
+                    return true;
+                }
+                if JACOBI {
+                    let s = jacobi_w * dl;
+                    for k in 0..len {
+                        let ni = usize::from(hf.dedup_idx[k]);
+                        acc[ni][0] += s * w[k][0];
+                        acc[ni][1] += s * w[k][1];
+                        acc[ni][2] += s * w[k][2];
+                    }
+                } else {
+                    for k in 0..len {
+                        let ni = usize::from(hf.dedup_idx[k]);
+                        pos[ni][0] += dl * w[k][0];
+                        pos[ni][1] += dl * w[k][1];
+                        pos[ni][2] += dl * w[k][2];
+                    }
+                }
+                true
+            }
+            HdHingeEval::Zero { guarded } => {
+                if guarded {
+                    *hd_fallbacks += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn hd_unit_check_eval(
+        pts: [[f64; 3]; 5],
+        vh_loc: [f64; 3],
+        nb_loc: [f64; 3],
+        phi_rest: f64,
+        target: f64,
+    ) -> Option<((f64, [[f64; 3]; 5]), (f64, [[f64; 3]; 5]))> {
+        let hf = HdFrame {
+            valid: true,
+            is_dipole: false,
+            d1: 3,
+            d2: 4,
+            dedup_len: 5,
+            dedup_idx: [0, 1, 2, 3, 4],
+            slot_map: [0, 1, 2, 3, 4],
+            p2_rest: 1.0,
+            lu_rest: 1.0,
+            vh_loc,
+            nb_loc,
+            phi_rest,
+        };
+        let basis = compute_hd_target_basis(&hf, target);
+        let (c1, g1, c2, g2) = eval_hd_hinge_rows(&pts, 0, 1, 2, &hf, &basis)?;
+        Some(((c1, g1), (c2, g2)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn inspect_hd_frames(&mut self, g: &Graph) -> (bool, usize, Vec<HdFrameInfo>) {
+        let n = self.pos.len().min(g.nodes.len()).min(MAX_NODES);
+        if n == 0 {
+            return (false, 0, Vec::new());
+        }
+        self.ensure_cache(g, n);
+        let Some(c) = self.cache.as_deref() else {
+            return (false, 0, Vec::new());
+        };
+        let mut infos = Vec::with_capacity(c.n_hinges);
+        let hh = c.hot_hinges_slice();
+        let hfs = c.hd_frames_slice();
+        for (idx, (hg, hf)) in hh.iter().zip(hfs.iter()).enumerate() {
+            infos.push(HdFrameInfo {
+                hinge_idx: idx,
+                a: hg.a,
+                b: hg.b,
+                c: hg.c,
+                unsigned_3d: hg.unsigned_3d,
+                valid: hf.valid,
+                is_dipole: hf.is_dipole,
+                d1: hf.d1,
+                d2: hf.d2,
+                dedup_len: hf.dedup_len,
+                p2_rest: hf.p2_rest,
+                lu_rest: hf.lu_rest,
+                phi_rest: hf.phi_rest,
+            });
+        }
+        (c.geom.has_3d_rest, n, infos)
+    }
+
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn eval_hinge0_conservative_force(
+        &mut self,
+        g: &Graph,
+        target: f64,
+    ) -> (bool, Vec<[f64; 3]>) {
+        let (used, f, _) = self.eval_hinge0_conservative_force_with_spin(g, target);
+        (used, f)
+    }
+
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn eval_hinge0_conservative_force_with_spin(
+        &mut self,
+        g: &Graph,
+        target: f64,
+    ) -> (bool, Vec<[f64; 3]>, f64) {
+        self.eval_hinge_conservative_force_with_spin(g, 0, target)
+    }
+
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn eval_hinge_conservative_force_with_spin(
+        &mut self,
+        g: &Graph,
+        hinge_idx: usize,
+        target: f64,
+    ) -> (bool, Vec<[f64; 3]>, f64) {
+        let (used, _, f, f_psi) = self.eval_hinge_potential_and_force_with_spin(g, hinge_idx, target);
+        (used, f, f_psi)
+    }
+
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn eval_hinge_potential_and_force_with_spin(
+        &mut self,
+        g: &Graph,
+        hinge_idx: usize,
+        target: f64,
+    ) -> (bool, f64, Vec<[f64; 3]>, f64) {
+        let n = self.pos.len().min(g.nodes.len()).min(MAX_NODES);
+        if n == 0 {
+            return (false, 0.0, Vec::new(), 0.0);
+        }
+        self.ensure_cache(g, n);
+        let (hg, hf, n_ref, last_rot) = {
+            let c = self.cache.as_deref().unwrap();
+            let hh = c.hot_hinges_slice();
+            if hinge_idx >= hh.len() {
+                return (false, 0.0, vec![[0.0f64; 3]; n], 0.0);
+            }
+            (
+                hh[hinge_idx],
+                c.hd_frames_slice()[hinge_idx],
+                c.hinge_meta_slice()[hinge_idx].n_ref,
+                c.last_rot,
+            )
+        };
+        if !hg.unsigned_3d && !hf.well_supported() {
+            let need_init = match (
+                self.cache.as_deref().and_then(|c| c.geom.cosserat_geom.as_deref()),
+                self.cosserat.as_deref(),
+            ) {
+                (Some(cg), Some(cs)) => cs.edges.len() != cg.edges.len(),
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if need_init {
+                let c = self.cache.as_deref().unwrap();
+                if let Some(cg) = c.geom.cosserat_geom.as_deref() {
+                    ensure_cosserat_state_with(&mut self.cosserat, cg, &self.pos[..n], &last_rot);
+                }
+            }
+        }
+        let c = self.cache.as_deref().unwrap();
+        let mut f = vec![[0.0f64; 3]; n];
+        let (a, b, c_i) = (usize::from(hg.a), usize::from(hg.b), usize::from(hg.c));
+        if !hg.unsigned_3d {
+            if hf.well_supported() {
+                let basis = compute_hd_target_basis(&hf, target);
+                match eval_hd_hinge_op(&self.pos, a, b, c_i, &hf, &basis) {
+                    HdHingeEval::Pair { c1, g1, c2, g2 } => {
+                        for k in 0..usize::from(hf.dedup_len) {
+                            let ni = usize::from(hf.dedup_idx[k]);
+                            for d in 0..3 {
+                                f[ni][d] -= c1 * g1[k][d] + c2 * g2[k][d];
+                            }
+                        }
+                        return (true, 0.5 * (c1 * c1 + c2 * c2), f, 0.0);
+                    }
+                    HdHingeEval::AntipodeChord { c: cc, g } => {
+                        for k in 0..usize::from(hf.dedup_len) {
+                            let ni = usize::from(hf.dedup_idx[k]);
+                            for m in 0..3 {
+                                for d in 0..3 {
+                                    f[ni][d] -= cc[m] * g[m][k][d];
+                                }
+                            }
+                        }
+                        let v_e = 0.5 * (cc[0] * cc[0] + cc[1] * cc[1] + cc[2] * cc[2]);
+                        return (false, v_e, f, 0.0);
+                    }
+                    HdHingeEval::BlendedSingle { c: cs, g } => {
+                        for k in 0..usize::from(hf.dedup_len) {
+                            let ni = usize::from(hf.dedup_idx[k]);
+                            for d in 0..3 {
+                                f[ni][d] -= cs * g[k][d];
+                            }
+                        }
+                        return (false, 0.5 * cs * cs, f, 0.0);
+                    }
+                    HdHingeEval::Zero { guarded: true } => {
+                        return (false, 0.0, f, 0.0);
+                    }
+                    HdHingeEval::Zero { guarded: false } => {}
+                }
+            } else if let (Some(cg), Some(cs)) =
+                (c.geom.cosserat_geom.as_deref(), self.cosserat.as_deref())
+            {
+                let e_idx = cg.hinge_in_edge[hinge_idx];
+                if e_idx != u8::MAX {
+                    let ei = usize::from(e_idx);
+                    let basis = compute_cosserat_target_basis(&cg.hinge_rest[hinge_idx], target);
+                    let e1_cur = norm3_hd_or(sub3(self.pos[b], self.pos[a]), cs.edges[ei].prev_t);
+                    let d_cur = parallel_transport_perp(cs.edges[ei].prev_t, e1_cur, cs.edges[ei].d);
+                    match eval_cosserat_hinge_op(&self.pos, a, b, c_i, d_cur, &basis) {
+                        CosseratHingeEval::Pair {
+                            c1,
+                            g1,
+                            gp1,
+                            c2,
+                            g2,
+                            gp2,
+                        } => {
+                            let idxs = [a, b, c_i];
+                            for s in 0..3 {
+                                for d in 0..3 {
+                                    f[idxs[s]][d] -= c1 * g1[s][d] + c2 * g2[s][d];
+                                }
+                            }
+                            let f_psi = -(c1 * gp1 + c2 * gp2);
+                            return (true, 0.5 * (c1 * c1 + c2 * c2), f, f_psi);
+                        }
+                        CosseratHingeEval::AntipodeChord { c: cc, g, gp } => {
+                            let idxs = [a, b, c_i];
+                            let mut f_psi = 0.0f64;
+                            for m in 0..3 {
+                                f_psi -= cc[m] * gp[m];
+                                for s in 0..3 {
+                                    for d in 0..3 {
+                                        f[idxs[s]][d] -= cc[m] * g[m][s][d];
+                                    }
+                                }
+                            }
+                            let v_e = 0.5 * (cc[0] * cc[0] + cc[1] * cc[1] + cc[2] * cc[2]);
+                            return (false, v_e, f, f_psi);
+                        }
+                        CosseratHingeEval::None => {}
+                    }
+                }
+            }
+        }
+        let mut v_out = 0.0f64;
+        if let Some((err, [ga, gb, gc])) = hinge_gradients_mode_rot(
+            self.pos[a],
+            self.pos[b],
+            self.pos[c_i],
+            if hg.unsigned_3d {
+                hg.n_active
+            } else {
+                n_ref
+            },
+            Some(&last_rot),
+            if hg.unsigned_3d {
+                target
+            } else {
+                target.abs()
+            },
+            true,
+        ) {
+            v_out = 0.5 * err * err;
+            for d in 0..3 {
+                f[a][d] -= err * ga[d];
+                f[b][d] -= err * gb[d];
+                f[c_i][d] -= err * gc[d];
+            }
+        }
+        (false, v_out, f, 0.0)
+    }
+
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn eval_twist0_conservative_force_with_spin(
+        &mut self,
+        g: &Graph,
+    ) -> (bool, Vec<[f64; 3]>, f64, f64) {
+        let (ok, _, f, fp1, fp2) = self.eval_twist_potential_and_force_with_spin(g, 0);
+        (ok, f, fp1, fp2)
+    }
+
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn eval_twist_potential_and_force_with_spin(
+        &mut self,
+        g: &Graph,
+        twist_idx: usize,
+    ) -> (bool, f64, Vec<[f64; 3]>, f64, f64) {
+        let n = self.pos.len().min(g.nodes.len()).min(MAX_NODES);
+        if n == 0 {
+            return (false, 0.0, Vec::new(), 0.0, 0.0);
+        }
+        self.ensure_cache(g, n);
+        let c = self.cache.as_deref().unwrap();
+        let mut f = vec![[0.0f64; 3]; n];
+        let (Some(cg), Some(cs)) = (c.geom.cosserat_geom.as_deref(), self.cosserat.as_deref()) else {
+            return (false, 0.0, f, 0.0, 0.0);
+        };
+        let Some(tp) = cg.twist_pairs.get(twist_idx) else {
+            return (false, 0.0, f, 0.0, 0.0);
+        };
+        let (a, b, c_i) = (usize::from(tp.a), usize::from(tp.b), usize::from(tp.c));
+        let (e1, e2) = (usize::from(tp.e_in), usize::from(tp.e_out));
+        let t1_cur = norm3_hd_or(sub3(self.pos[b], self.pos[a]), cs.edges[e1].prev_t);
+        let t2_cur = norm3_hd_or(sub3(self.pos[c_i], self.pos[b]), cs.edges[e2].prev_t);
+        let d1 = parallel_transport_perp(cs.edges[e1].prev_t, t1_cur, cs.edges[e1].d);
+        let d2 = parallel_transport_perp(cs.edges[e2].prev_t, t2_cur, cs.edges[e2].d);
+        if let Some((c_tw, [ga, gb, gc], gp1, gp2)) =
+            eval_cosserat_twist_op(&self.pos, a, b, c_i, d1, d2, tp.theta_ref)
+        {
+            for d in 0..3 {
+                f[a][d] -= c_tw * ga[d];
+                f[b][d] -= c_tw * gb[d];
+                f[c_i][d] -= c_tw * gc[d];
+            }
+            return (true, 0.5 * c_tw * c_tw, f, -c_tw * gp1, -c_tw * gp2);
+        }
+        (false, 0.0, f, 0.0, 0.0)
+    }
+
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn set_cosserat_edge_roll(&mut self, g: &Graph, edge_idx: usize, angle: f64) {
+        let n = self.pos.len().min(g.nodes.len()).min(MAX_NODES);
+        self.ensure_cache(g, n);
+        let (cg_opt, rot) = {
+            let c = self.cache.as_deref().unwrap();
+            (c.geom.cosserat_geom.clone(), c.last_rot)
+        };
+        let Some(cg) = cg_opt else {
+            return;
+        };
+        if edge_idx >= cg.edges.len() {
+            return;
+        }
+        if self.cosserat.is_none() {
+            ensure_cosserat_state_with(&mut self.cosserat, &cg, &self.pos[..n], &rot);
+        }
+        if let Some(cs) = self.cosserat.as_deref_mut() {
+            let em = &cg.edges[edge_idx];
+            let st = &mut cs.edges[edge_idx];
+            let (a, b) = (usize::from(em.a), usize::from(em.b));
+            let t_live = norm3_hd_or(sub3(self.pos[b], self.pos[a]), mat3_mul_vec(&rot, em.e1_r));
+            let d_base = parallel_transport_perp(mat3_mul_vec(&rot, em.e1_r), t_live, mat3_mul_vec(&rot, em.d_r));
+            st.d = rot_about_unit_axis(d_base, t_live, angle);
+            st.prev_t = t_live;
+        }
+    }
+
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn total_spin_angular_momentum(&mut self, g: &Graph) -> ([f64; 3], f64) {
+        let n = self.pos.len().min(g.nodes.len()).min(MAX_NODES);
+        if n == 0 {
+            return ([0.0; 3], 0.0);
+        }
+        self.ensure_cache(g, n);
+        let (Some(cg), Some(cs)) = (
+            self.cache.as_deref().and_then(|c| c.geom.cosserat_geom.as_deref()),
+            self.cosserat.as_deref(),
+        ) else {
+            return ([0.0; 3], 0.0);
+        };
+        let mut l_tot = [0.0f64; 3];
+        let mut l_mag_sum = 0.0f64;
+        for (em, st) in cg.edges.iter().zip(cs.edges.iter()) {
+            let (a, b) = (usize::from(em.a), usize::from(em.b));
+            let ev = sub3(self.pos[b], self.pos[a]);
+            let t_live = if dot3(ev, ev) >= 1e-24 {
+                norm3_hd_or(ev, st.prev_t)
+            } else {
+                st.prev_t
+            };
+            let ls = scale3(t_live, em.i_par * st.omega);
+            for d in 0..3 {
+                l_tot[d] += ls[d];
+            }
+            l_mag_sum += libm::sqrt(dot3(ls, ls));
+        }
+        (l_tot, l_mag_sum)
+    }
+
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn mirror_about_plane(&mut self, axis: usize) {
+        if axis >= 3 {
+            return;
+        }
+        for p in &mut self.pos {
+            p[axis] = -p[axis];
+        }
+        for v in &mut self.velocity {
+            v[axis] = -v[axis];
+        }
+        if let Some(cs) = self.cosserat.as_deref_mut() {
+            for e in &mut cs.edges {
+                // Under reflection M (det=-1): e1' = M e1, e3' = +M e3 => d' = -M d, omega' = -omega.
+                for dim in 0..3 {
+                    if dim != axis {
+                        e.d[dim] = -e.d[dim];
+                    }
+                }
+                e.prev_t[axis] = -e.prev_t[axis];
+                e.omega = -e.omega;
+            }
+        }
+        if let Some(c) = self.cache.as_deref_mut() {
+            c.yaw_valid = false;
+            c.last_yaw = None;
+        }
+        self.cached_rot = None;
+    }
+
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn rotate_rigid_3d(&mut self, rot: &Mat3) {
+        let c = self.center();
+        for p in &mut self.pos {
+            let r = mat3_mul_vec(rot, sub3(*p, c));
+            *p = add3(c, r);
+        }
+        for v in &mut self.velocity {
+            *v = mat3_mul_vec(rot, *v);
+        }
+        if let Some(cs) = self.cosserat.as_deref_mut() {
+            for e in &mut cs.edges {
+                e.d = mat3_mul_vec(rot, e.d);
+                e.prev_t = mat3_mul_vec(rot, e.prev_t);
+            }
+        }
+        if let Some(cache) = self.cache.as_deref_mut() {
+            cache.yaw_valid = false;
+            cache.last_yaw = None;
+            let lr = cache.last_rot;
+            let mut next_rot = [[0.0f64; 3]; 3];
+            for r in 0..3 {
+                for c in 0..3 {
+                    next_rot[r][c] = rot[r][0] * lr[0][c] + rot[r][1] * lr[1][c] + rot[r][2] * lr[2][c];
+                }
+            }
+            cache.last_rot = next_rot;
+        }
+        self.cached_rot = None;
+    }
+
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn inspect_cosserat_status(&mut self, g: &Graph) -> (bool, usize, usize) {
+        let n = self.pos.len().min(g.nodes.len()).min(MAX_NODES);
+        if n == 0 {
+            return (false, 0, 0);
+        }
+        self.ensure_cache(g, n);
+        let c = self.cache.as_deref().unwrap();
+        let (has_cg, tw) = c
+            .geom
+            .cosserat_geom
+            .as_deref()
+            .map_or((false, 0), |cg| (true, cg.twist_pairs.len()));
+        let active_edges = self.cosserat.as_deref().map_or(0, |cs| cs.edges.len());
+        (has_cg, active_edges, tw)
     }
 
     /// Cached lateral-foot query for Phase-5 dispatch without re-walking `Graph::nodes`.
@@ -6728,6 +9773,156 @@ impl Mechanics {
         turn_bias: f64,
         env: &StepEnv,
     ) -> ([f64; 3], Option<f64>, f64, f64, f64) {
+        self.step_3d_driven_delta_cached_core_opts(
+            n,
+            scaled_cpg_opt,
+            node_actuation,
+            turn_bias,
+            env,
+            2,
+            None,
+        )
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_3d_driven_proto3_with_k(
+        &mut self,
+        g: &Graph,
+        cpg_outputs: &[f64; 8],
+        scale: f64,
+        turn_bias: f64,
+        env: &StepEnv,
+        k_sweeps: usize,
+        audit: Option<&mut GroundedStepAudit>,
+    ) -> ([f64; 3], Option<f64>, f64, f64, f64) {
+        self.step_3d_driven_proto3_with_opts(
+            g,
+            cpg_outputs,
+            scale,
+            turn_bias,
+            env,
+            k_sweeps,
+            N_SUB,
+            audit,
+        )
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_3d_driven_proto3_with_opts(
+        &mut self,
+        g: &Graph,
+        cpg_outputs: &[f64; 8],
+        scale: f64,
+        turn_bias: f64,
+        env: &StepEnv,
+        k_sweeps: usize,
+        n_sub: usize,
+        audit: Option<&mut GroundedStepAudit>,
+    ) -> ([f64; 3], Option<f64>, f64, f64, f64) {
+        let n = self.pos.len().min(g.nodes.len()).min(MAX_NODES);
+        if n == 0 {
+            return ([0.0, 0.0, 0.0], None, 0.0, f64::INFINITY, f64::NEG_INFINITY);
+        }
+        self.ensure_cache(g, n);
+        let scaled_cpg: [f64; 8] = std::array::from_fn(|k| cpg_outputs[k] * scale);
+        if n_sub.max(1) == N_SUB {
+            self.step_3d_driven_delta_cached_core_opts(
+                n,
+                Some(&scaled_cpg),
+                &[],
+                turn_bias,
+                env,
+                k_sweeps.max(1),
+                audit,
+            )
+        } else {
+            self.step_3d_driven_general_with_opts(
+                n,
+                Some(&scaled_cpg),
+                &[],
+                turn_bias,
+                env,
+                k_sweeps.max(1),
+                n_sub.max(1),
+                audit,
+            )
+        }
+    }
+
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn step_3d_driven_general_with_opts(
+        &mut self,
+        n: usize,
+        scaled_cpg_opt: Option<&[f64; 8]>,
+        node_actuation: &[f64],
+        turn_bias: f64,
+        env: &StepEnv,
+        k_grounded: usize,
+        n_sub: usize,
+        audit: Option<&mut GroundedStepAudit>,
+    ) -> ([f64; 3], Option<f64>, f64, f64, f64) {
+        let (inv_mt, bx, by, bz, has_webs, rest_fwd) = {
+            let cache = self.cache.as_deref().unwrap();
+            let hot = cache.hot_nodes_slice();
+            let (mut bx, mut by, mut bz) = (0.0, 0.0, 0.0);
+            for i in 0..n {
+                let mi = hot[i].mi;
+                let p = self.pos[i];
+                bx += mi * p[0];
+                by += mi * p[1];
+                bz += mi * p[2];
+            }
+            (cache.inv_total_mass, bx, by, bz, cache.geom.n_webs > 0, cache.geom.rest_fwd)
+        };
+        if let Some(scaled_cpg) = scaled_cpg_opt {
+            self.update_hinges_cpg(n, scaled_cpg, turn_bias);
+            let mut acts = [0.0f64; MAX_NODES];
+            let nodes = self.cache.as_deref().unwrap().hot_nodes_slice();
+            for i in 0..n {
+                acts[i] = scaled_cpg[usize::from(nodes[i].cpg_slot)];
+            }
+            let webs_any = has_webs && (env.water.rho > 0.0 || env.air.rho > 0.0);
+            self.dispatch_general_opts(n, webs_any, &acts[..n], env, k_grounded, n_sub, audit);
+        } else {
+            self.update_hinges(n, node_actuation, turn_bias);
+            let webs_any = has_webs && (env.water.rho > 0.0 || env.air.rho > 0.0);
+            self.dispatch_general_opts(n, webs_any, node_actuation, env, k_grounded, n_sub, audit);
+        }
+        let Self {
+            cache,
+            cached_rot,
+            pos,
+            radii,
+            ..
+        } = self;
+        Self::finish_post_step_scalar(
+            cache.as_deref_mut().unwrap(),
+            cached_rot,
+            pos,
+            radii,
+            n,
+            inv_mt,
+            bx,
+            by,
+            bz,
+            rest_fwd,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_3d_driven_delta_cached_core_opts(
+        &mut self,
+        n: usize,
+        scaled_cpg_opt: Option<&[f64; 8]>,
+        node_actuation: &[f64],
+        turn_bias: f64,
+        env: &StepEnv,
+        k_grounded: usize,
+        mut audit: Option<&mut GroundedStepAudit>,
+    ) -> ([f64; 3], Option<f64>, f64, f64, f64) {
         let (inv_mt, bx, by, bz, has_webs, any_hydro, rest_fwd, all_submerged, all_aerial) = {
             let cache = self.cache.as_deref().unwrap();
             let hot = cache.hot_nodes_slice();
@@ -6810,7 +10005,7 @@ impl Mechanics {
         if all_single_medium {
             if let Some(scaled_cpg) = scaled_cpg_opt {
                 if !any_hydro {
-                    if !self.dispatch_pelagic_checked(
+                    if !self.dispatch_pelagic_checked_opts(
                         n,
                         has_webs,
                         has_gravity,
@@ -6818,6 +10013,8 @@ impl Mechanics {
                         &[],
                         env,
                         true,
+                        k_grounded,
+                        audit.as_deref_mut(),
                     ) {
                         run_general = true;
                     }
@@ -6827,7 +10024,7 @@ impl Mechanics {
                     for i in 0..n {
                         acts[i] = scaled_cpg[usize::from(nodes[i].cpg_slot)];
                     }
-                    if !self.dispatch_pelagic_checked(
+                    if !self.dispatch_pelagic_checked_opts(
                         n,
                         has_webs,
                         has_gravity,
@@ -6835,11 +10032,13 @@ impl Mechanics {
                         &acts[..n],
                         env,
                         true,
+                        k_grounded,
+                        audit.as_deref_mut(),
                     ) {
                         run_general = true;
                     }
                 }
-            } else if !self.dispatch_pelagic_checked(
+            } else if !self.dispatch_pelagic_checked_opts(
                 n,
                 has_webs,
                 has_gravity,
@@ -6847,6 +10046,8 @@ impl Mechanics {
                 node_actuation,
                 env,
                 true,
+                k_grounded,
+                audit.as_deref_mut(),
             ) {
                 run_general = true;
             }
@@ -6858,9 +10059,17 @@ impl Mechanics {
                 for i in 0..n {
                     acts[i] = scaled_cpg[usize::from(nodes[i].cpg_slot)];
                 }
-                self.dispatch_general(n, webs_any_medium, &acts[..n], env);
+                self.dispatch_general_opts(n, webs_any_medium, &acts[..n], env, k_grounded, N_SUB, audit);
             } else {
-                self.dispatch_general(n, webs_any_medium, node_actuation, env);
+                self.dispatch_general_opts(
+                    n,
+                    webs_any_medium,
+                    node_actuation,
+                    env,
+                    k_grounded,
+                    N_SUB,
+                    audit,
+                );
             }
         }
 
@@ -6991,16 +10200,70 @@ impl Mechanics {
         node_actuation: &[f64],
         env: &StepEnv,
     ) {
-        match (n <= 8, webs_active) {
-            (true, false) => self.step_3d_general_impl::<8, 0, 0, false>(n, node_actuation, env),
-            (true, true) => self.step_3d_general_impl::<8, 8, INLINE_WEBS, true>(n, node_actuation, env),
-            (false, false) => self.step_3d_general_impl::<MAX_NODES, 0, 0, false>(n, node_actuation, env),
-            (false, true) => self.step_3d_general_impl::<MAX_NODES, MAX_NODES, INLINE_WEBS, true>(n, node_actuation, env),
+        self.dispatch_general_opts(n, webs_active, node_actuation, env, 2, N_SUB, None);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_general_opts(
+        &mut self,
+        n: usize,
+        webs_active: bool,
+        node_actuation: &[f64],
+        env: &StepEnv,
+        k_grounded: usize,
+        n_sub: usize,
+        audit: Option<&mut GroundedStepAudit>,
+    ) {
+        let n_h_ops = self.cache.as_deref().map_or(2 * MAX_HINGES, |c| {
+            c.n_hinges
+                + c.geom
+                    .cosserat_geom
+                    .as_deref()
+                    .map_or(0, |cg| cg.twist_pairs.len())
+        });
+        match (n <= 8 && n_h_ops <= 24, webs_active) {
+            (true, false) => self.step_3d_general_impl::<8, 24, 0, 0, false>(
+                n,
+                n_sub,
+                node_actuation,
+                env,
+                k_grounded,
+                audit,
+            ),
+            (true, true) => self.step_3d_general_impl::<8, 24, 8, INLINE_WEBS, true>(
+                n,
+                n_sub,
+                node_actuation,
+                env,
+                k_grounded,
+                audit,
+            ),
+            (false, false) => self.step_3d_general_impl::<MAX_NODES, { 2 * MAX_HINGES }, 0, 0, false>(
+                n,
+                n_sub,
+                node_actuation,
+                env,
+                k_grounded,
+                audit,
+            ),
+            (false, true) => {
+                self.step_3d_general_impl::<MAX_NODES, { 2 * MAX_HINGES }, MAX_NODES, INLINE_WEBS, true>(
+                    n,
+                    n_sub,
+                    node_actuation,
+                    env,
+                    k_grounded,
+                    audit,
+                )
+            }
         }
     }
 
     #[cold]
     #[inline(never)]
+    #[allow(dead_code)]
     fn step_3d_driven_cpg_general_fallback(
         &mut self,
         n: usize,
@@ -7054,6 +10317,7 @@ impl Mechanics {
 
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_pelagic_large(
         &mut self,
         n: usize,
@@ -7062,22 +10326,28 @@ impl Mechanics {
         node_actuation: &[f64],
         env: &StepEnv,
         abort_on_breach: bool,
+        k_grounded: usize,
+        audit: Option<&mut GroundedStepAudit>,
     ) -> bool {
         if has_gravity {
-            self.step_3d_pelagic_impl::<MAX_NODES, 0, 0, false, true>(
+            self.step_3d_pelagic_impl::<MAX_NODES, { 2 * MAX_HINGES }, 0, 0, false, true>(
                 n,
                 use_air,
                 node_actuation,
                 env,
                 abort_on_breach,
+                k_grounded,
+                audit,
             )
         } else {
-            self.step_3d_pelagic_impl::<MAX_NODES, 0, 0, false, false>(
+            self.step_3d_pelagic_impl::<MAX_NODES, { 2 * MAX_HINGES }, 0, 0, false, false>(
                 n,
                 use_air,
                 node_actuation,
                 env,
                 abort_on_breach,
+                k_grounded,
+                audit,
             )
         }
     }
@@ -7093,26 +10363,64 @@ impl Mechanics {
         env: &StepEnv,
         abort_on_breach: bool,
     ) -> bool {
+        self.dispatch_pelagic_checked_opts(
+            n,
+            has_webs,
+            has_gravity,
+            use_air,
+            node_actuation,
+            env,
+            abort_on_breach,
+            2,
+            None,
+        )
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_pelagic_checked_opts(
+        &mut self,
+        n: usize,
+        has_webs: bool,
+        has_gravity: bool,
+        use_air: bool,
+        node_actuation: &[f64],
+        env: &StepEnv,
+        abort_on_breach: bool,
+        k_grounded: usize,
+        audit: Option<&mut GroundedStepAudit>,
+    ) -> bool {
         let med_rho = if use_air { env.air.rho } else { env.water.rho };
         if has_webs && med_rho > 0.0 {
             return false;
         }
-        if n <= 8 {
+        let n_h_ops = self.cache.as_deref().map_or(2 * MAX_HINGES, |c| {
+            c.n_hinges
+                + c.geom
+                    .cosserat_geom
+                    .as_deref()
+                    .map_or(0, |cg| cg.twist_pairs.len())
+        });
+        if n <= 8 && n_h_ops <= 24 {
             if has_gravity {
-                self.step_3d_pelagic_impl::<8, 0, 0, false, true>(
+                self.step_3d_pelagic_impl::<8, 24, 0, 0, false, true>(
                     n,
                     use_air,
                     node_actuation,
                     env,
                     abort_on_breach,
+                    k_grounded,
+                    audit,
                 )
             } else {
-                self.step_3d_pelagic_impl::<8, 0, 0, false, false>(
+                self.step_3d_pelagic_impl::<8, 24, 0, 0, false, false>(
                     n,
                     use_air,
                     node_actuation,
                     env,
                     abort_on_breach,
+                    k_grounded,
+                    audit,
                 )
             }
         } else {
@@ -7123,6 +10431,8 @@ impl Mechanics {
                 node_actuation,
                 env,
                 abort_on_breach,
+                k_grounded,
+                audit,
             )
         }
     }
@@ -7146,45 +10456,6 @@ impl Mechanics {
             env,
             false,
         );
-    }
-
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn hinge_oop_delta_cold(
-        u: [f64; 3],
-        v: [f64; 3],
-        inv_u2: f64,
-        inv_v2: f64,
-        w: [f64; 3],
-        inv_w: f64,
-        theta: f64,
-        n_active: [f64; 3],
-        target: f64,
-        comp: f64,
-        iaa: f64,
-        dia: f64,
-        iab: f64,
-        dib: f64,
-        iac: f64,
-        dic: f64,
-        ta: [f64; 3],
-        tb: [f64; 3],
-        tc: [f64; 3],
-    ) -> Option<(f64, [f64; 3], [f64; 3], [f64; 3])> {
-        let (err_c, [g_a, g_b, g_c]) =
-            hinge_out_of_plane_cold(u, v, inv_u2, inv_v2, w, inv_w, theta, n_active, target);
-        let ka = dia * dot3(ta, g_a);
-        let wa = [iaa * g_a[0] + ka * ta[0], iaa * g_a[1] + ka * ta[1], iaa * g_a[2] + ka * ta[2]];
-        let kb = dib * dot3(tb, g_b);
-        let wb = [iab * g_b[0] + kb * tb[0], iab * g_b[1] + kb * tb[1], iab * g_b[2] + kb * tb[2]];
-        let kc = dic * dot3(tc, g_c);
-        let wc = [iac * g_c[0] + kc * tc[0], iac * g_c[1] + kc * tc[1], iac * g_c[2] + kc * tc[2]];
-        let denom = dot3(g_a, wa) + dot3(g_b, wb) + dot3(g_c, wc) + comp;
-        if !(denom > 1e-24 && denom.is_finite()) {
-            return None;
-        }
-        Some((capped_hinge_step(err_c, denom, wa, wb, wc), wa, wb, wc))
     }
 
     /// Exact zero-force, zero-3D-torque mass-weighted least-squares projection onto a common
@@ -7284,7 +10555,7 @@ impl Mechanics {
 
     #[cold]
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     fn project_planar_cold(
         px: &mut [F64x2; INLINE_NODES],
         py: &mut [F64x2; INLINE_NODES],
@@ -7318,7 +10589,7 @@ impl Mechanics {
     }
 
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     fn project_planar_body_momentum_neutral_x2(
         px: &mut [F64x2; INLINE_NODES],
         py: &mut [F64x2; INLINE_NODES],
@@ -7441,11 +10712,16 @@ impl Mechanics {
         tb: [f64; 3],
         tc: [f64; 3],
     ) -> Option<(f64, [f64; 3], [f64; 3], [f64; 3])> {
-        let res = if unsigned_3d {
-            hinge_collinear_unsigned_cold(u, v, u2, v2, uv_dot, n_active, Some(body_rot), target)
-        } else {
-            hinge_collinear_signed_cold(u, v, u2, v2, uv_dot, n_active, target)
-        };
+        let res = hinge_collinear_unsigned_cold(
+            u,
+            v,
+            u2,
+            v2,
+            uv_dot,
+            n_active,
+            Some(body_rot),
+            if unsigned_3d { target } else { target.abs() },
+        );
         let (err, [g_a, g_b, g_c]) = res?;
         let ka = dia * dot3(ta, g_a);
         let wa = [iaa * g_a[0] + ka * ta[0], iaa * g_a[1] + ka * ta[1], iaa * g_a[2] + ka * ta[2]];
@@ -7608,6 +10884,7 @@ impl Mechanics {
         Some((lam, wv_dx, wu_dx))
     }
 
+    #[allow(dead_code)]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn solve_pelagic_struts_cold<const REV: bool, const JACOBI: bool>(
@@ -7682,6 +10959,7 @@ impl Mechanics {
         }
     }
 
+    #[allow(dead_code)]
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn solve_pelagic_edges<const HAS_WEBS: bool, const REV: bool, const JACOBI: bool>(
@@ -7776,101 +11054,6 @@ impl Mechanics {
             return None;
         }
         Some((capped_hinge_step(err, denom, wa, wb, wc), wa, wb, wc))
-    }
-
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn eval_pelagic_hinge_3d_fallback_cold(
-        u: [f64; 3],
-        v: [f64; 3],
-        u2: f64,
-        v2: f64,
-        u2v2: f64,
-        uv_dot: f64,
-        w: [f64; 3],
-        w2: f64,
-        n_active: [f64; 3],
-        body_rot: &Mat3,
-        target: f64,
-        unsigned_3d: bool,
-        comp: f64,
-        iaa: f64,
-        dia: f64,
-        iab: f64,
-        dib: f64,
-        iac: f64,
-        dic: f64,
-        ta: [f64; 3],
-        tb: [f64; 3],
-        tc: [f64; 3],
-    ) -> Option<(f64, [f64; 3], [f64; 3], [f64; 3])> {
-        let inv_u2v2 = 1.0 / u2v2;
-        let w_len = libm::sqrt(w2);
-        let lu_lv = libm::sqrt(u2v2);
-        let inv_u2 = v2 * inv_u2v2;
-        let inv_v2 = u2 * inv_u2v2;
-        let ca = cross3(w, u);
-        let cc = cross3(w, v);
-        let g_a_t = [-ca[0] * inv_u2, -ca[1] * inv_u2, -ca[2] * inv_u2];
-        let g_c_t = [cc[0] * inv_v2, cc[1] * inv_v2, cc[2] * inv_v2];
-        let g_b_t = [
-            -(g_a_t[0] + g_c_t[0]),
-            -(g_a_t[1] + g_c_t[1]),
-            -(g_a_t[2] + g_c_t[2]),
-        ];
-        let ka_t = dia * dot3(ta, g_a_t);
-        let wa_t = [iaa * g_a_t[0] + ka_t * ta[0], iaa * g_a_t[1] + ka_t * ta[1], iaa * g_a_t[2] + ka_t * ta[2]];
-        let kb_t = dib * dot3(tb, g_b_t);
-        let wb_t = [iab * g_b_t[0] + kb_t * tb[0], iab * g_b_t[1] + kb_t * tb[1], iab * g_b_t[2] + kb_t * tb[2]];
-        let kc_t = dic * dot3(tc, g_c_t);
-        let wc_t = [iac * g_c_t[0] + kc_t * tc[0], iac * g_c_t[1] + kc_t * tc[1], iac * g_c_t[2] + kc_t * tc[2]];
-        let denom_t_mass = dot3(g_a_t, wa_t) + dot3(g_b_t, wb_t) + dot3(g_c_t, wc_t) + w2 * comp;
-        if !(denom_t_mass > 1e-24 * w2 && denom_t_mass.is_finite()) {
-            return None;
-        }
-        let denom_ang = if uv_dot >= 0.0 { lu_lv + uv_dot } else { lu_lv - uv_dot };
-        let (err, inv_dm) = if unsigned_3d {
-            let inv_both = 1.0 / (denom_ang * denom_t_mass);
-            let inv_da = denom_t_mass * inv_both;
-            let inv_dm = denom_ang * inv_both;
-            let t_arg = (w_len * inv_da).clamp(0.0, 1.0);
-            let theta = if uv_dot >= 0.0 {
-                2.0 * fast_atan_01(t_arg)
-            } else {
-                std::f64::consts::PI - 2.0 * fast_atan_01(t_arg)
-            };
-            (theta - target, inv_dm)
-        } else {
-            let w_da = w_len * denom_ang;
-            let inv_all = 1.0 / (w_da * denom_t_mass);
-            let inv_dm = w_da * inv_all;
-            let inv_w_da = denom_t_mass * inv_all;
-            let inv_w = denom_ang * inv_w_da;
-            let inv_da = w_len * inv_w_da;
-            let bh_dot_n = dot3(w, n_active) * inv_w;
-            let t_arg = (w_len * inv_da).clamp(0.0, 1.0);
-            let theta = if uv_dot >= 0.0 {
-                2.0 * fast_atan_01(t_arg)
-            } else {
-                std::f64::consts::PI - 2.0 * fast_atan_01(t_arg)
-            };
-            if uv_dot > 0.0 && w2 < 0.02 * u2v2 && bh_dot_n.abs() < 0.5 {
-                let _ = body_rot;
-                return Self::hinge_oop_delta_cold(
-                    u, v, inv_u2, inv_v2, w, inv_w, theta, n_active, target, comp,
-                    iaa, dia, iab, dib, iac, dic, ta, tb, tc,
-                );
-            }
-            (theta - target * bh_dot_n, inv_dm)
-        };
-        let raw_lt = (-err * w_len) * inv_dm;
-        let lambda_t = if err.abs() <= 0.20 {
-            raw_lt
-        } else {
-            capped_hinge_step_cold(raw_lt, wa_t, wb_t, wc_t)
-        };
-        Some((lambda_t, wa_t, wb_t, wc_t))
     }
 
     #[inline(always)]
@@ -8035,62 +11218,11 @@ impl Mechanics {
         let denom_ang = if uv_ge0 { lu_lv + uv_dot } else { lu_lv - uv_dot };
         let ca = cross3(w, u);
         let cc = cross3(w, v);
-        if hg.unsigned_3d {
-            let inv_u2v2 = 1.0 / u2v2;
-            let inv_u2 = v2 * inv_u2v2;
-            let inv_v2 = u2 * inv_u2v2;
-            let g_a_t = [-ca[0] * inv_u2, -ca[1] * inv_u2, -ca[2] * inv_u2];
-            let g_c_t = [cc[0] * inv_v2, cc[1] * inv_v2, cc[2] * inv_v2];
-            let g_b_t = [
-                -(g_a_t[0] + g_c_t[0]),
-                -(g_a_t[1] + g_c_t[1]),
-                -(g_a_t[2] + g_c_t[2]),
-            ];
-            let ka_t = dia * dot3(ta, g_a_t);
-            let wa_t = [
-                iaa * g_a_t[0] + ka_t * ta[0],
-                iaa * g_a_t[1] + ka_t * ta[1],
-                iaa * g_a_t[2] + ka_t * ta[2],
-            ];
-            let d_a = dot3(g_a_t, wa_t);
-            let kb_t = dib * dot3(tb, g_b_t);
-            let wb_t = [
-                iab * g_b_t[0] + kb_t * tb[0],
-                iab * g_b_t[1] + kb_t * tb[1],
-                iab * g_b_t[2] + kb_t * tb[2],
-            ];
-            let d_ab = d_a + dot3(g_b_t, wb_t);
-            let kc_t = dic * dot3(tc, g_c_t);
-            let wc_t = [
-                iac * g_c_t[0] + kc_t * tc[0],
-                iac * g_c_t[1] + kc_t * tc[1],
-                iac * g_c_t[2] + kc_t * tc[2],
-            ];
-            let denom_t_mass = d_ab + dot3(g_c_t, wc_t) + w2 * comp;
-            if !(denom_t_mass > 1e-24 * w2 && denom_t_mass.is_finite()) {
-                return None;
-            }
-            let inv_both = 1.0 / (denom_ang * denom_t_mass);
-            let inv_da = denom_t_mass * inv_both;
-            let inv_dm = denom_ang * inv_both;
-            let t_arg = (w_len * inv_da).clamp(0.0, 1.0);
-            let theta_p = 2.0 * fast_atan_01(t_arg);
-            let theta = if uv_ge0 {
-                theta_p
-            } else {
-                std::f64::consts::PI - theta_p
-            };
-            let err = theta - hg.target;
-            let raw_lt = (-err * w_len) * inv_dm;
-            let lambda_t = if err.abs() <= 0.20 {
-                raw_lt
-            } else {
-                capped_hinge_step_cold(raw_lt, wa_t, wb_t, wc_t)
-            };
-            return Some((lambda_t, wa_t, wb_t, wc_t));
-        }
-        let g_a_t = [-ca[0] * v2, -ca[1] * v2, -ca[2] * v2];
-        let g_c_t = [cc[0] * u2, cc[1] * u2, cc[2] * u2];
+        let inv_u2v2 = 1.0 / u2v2;
+        let inv_u2 = v2 * inv_u2v2;
+        let inv_v2 = u2 * inv_u2v2;
+        let g_a_t = [-ca[0] * inv_u2, -ca[1] * inv_u2, -ca[2] * inv_u2];
+        let g_c_t = [cc[0] * inv_v2, cc[1] * inv_v2, cc[2] * inv_v2];
         let g_b_t = [
             -(g_a_t[0] + g_c_t[0]),
             -(g_a_t[1] + g_c_t[1]),
@@ -8116,58 +11248,41 @@ impl Mechanics {
             iac * g_c_t[1] + kc_t * tc[1],
             iac * g_c_t[2] + kc_t * tc[2],
         ];
-        let scale = w_len * u2v2;
-        let scale2 = scale * scale;
-        let denom_t_mass = d_ab + dot3(g_c_t, wc_t) + scale2 * comp;
-        let w_da = w_len * denom_ang;
-        let prod = w_da * denom_t_mass;
-        if prod.is_finite()
-            && prod > 1.0e-150
-            && prod < 1.0e150
-            && denom_t_mass > 1e-24 * scale2
-            && denom_t_mass.is_finite()
-        {
-            let inv_all = 1.0 / prod;
-            let inv_dm = w_da * inv_all;
-            let inv_w_da = denom_t_mass * inv_all;
-            let inv_w = denom_ang * inv_w_da;
-            let inv_da = w_len * inv_w_da;
-            let bh_dot_n = dot3(w, hg.n_active) * inv_w;
-            let t_arg = (w_len * inv_da).clamp(0.0, 1.0);
-            let theta_p = 2.0 * fast_atan_01(t_arg);
-            let theta = if uv_ge0 {
-                theta_p
-            } else {
-                std::f64::consts::PI - theta_p
-            };
-            if uv_dot > 0.0 && w2 < 0.02 * u2v2 && bh_dot_n.abs() < 0.5 {
-                let inv_u2v2 = 1.0 / u2v2;
-                let inv_u2 = v2 * inv_u2v2;
-                let inv_v2 = u2 * inv_u2v2;
-                return Self::hinge_oop_delta_cold(
-                    u, v, inv_u2, inv_v2, w, inv_w, theta, hg.n_active, hg.target, comp,
-                    iaa, dia, iab, dib, iac, dic, ta, tb, tc,
-                );
-            }
-            let err = theta - hg.target * bh_dot_n;
-            let raw_lt = (-err * scale) * inv_dm;
-            let lambda_t = if err.abs() <= 0.20 {
-                raw_lt
-            } else {
-                capped_hinge_step_cold(raw_lt, wa_t, wb_t, wc_t)
-            };
-            return Some((lambda_t, wa_t, wb_t, wc_t));
+        let denom_t_mass = d_ab + dot3(g_c_t, wc_t) + w2 * comp;
+        if !(denom_t_mass > 1e-24 * w2 && denom_t_mass.is_finite()) {
+            return None;
         }
-        Self::eval_pelagic_hinge_3d_fallback_cold(
-            u, v, u2, v2, u2v2, uv_dot, w, w2, hg.n_active, body_rot, hg.target,
-            hg.unsigned_3d, comp, iaa, dia, iab, dib, iac, dic, ta, tb, tc,
-        )
+        let inv_both = 1.0 / (denom_ang * denom_t_mass);
+        let inv_da = denom_t_mass * inv_both;
+        let inv_dm = denom_ang * inv_both;
+        let t_arg = (w_len * inv_da).clamp(0.0, 1.0);
+        let theta_p = 2.0 * fast_atan_01(t_arg);
+        let theta = if uv_ge0 {
+            theta_p
+        } else {
+            std::f64::consts::PI - theta_p
+        };
+        let tgt_abs = if hg.unsigned_3d { hg.target } else { hg.target.abs() };
+        let err = theta - tgt_abs;
+        let raw_lt = (-err * w_len) * inv_dm;
+        let lambda_t = if err.abs() <= 0.20 {
+            raw_lt
+        } else {
+            capped_hinge_step_cold(raw_lt, wa_t, wb_t, wc_t)
+        };
+        Some((lambda_t, wa_t, wb_t, wc_t))
     }
 
+    #[allow(dead_code)]
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn solve_pelagic_hinges<const HAS_WEBS: bool, const REV: bool, const JACOBI: bool>(
         hot_hinges: &[HotHinge],
+        hinge_meta: &[HingeMeta],
+        hd_frames: &[HdFrame],
+        hd_basis: &[HdTargetBasis],
+        mut coss: Option<(&CosseratGeom, &mut CosseratSubstepBuf)>,
+        hd_fallbacks: &mut u64,
         hot_nodes: &[HotNode],
         tangents: &[[f64; 3]],
         inv_a_arr: &[f64],
@@ -8190,8 +11305,138 @@ impl Mechanics {
             } else if hg.jacobi_w < 0.999 {
                 continue;
             }
+            let (a, b, c) = (usize::from(hg.a), usize::from(hg.b), usize::from(hg.c));
+            let comp = if hg.is_root_ring { 4.0 * hinge_comp } else { hinge_comp };
+            let in_plane = if use_planar_motor && !hg.unsigned_3d {
+                let u = sub3(pos[a], pos[b]);
+                let v = sub3(pos[c], pos[b]);
+                let u2 = dot3(u, u);
+                let v2 = dot3(v, v);
+                u2 >= 1e-24 && v2 >= 1e-24 && is_hinge_in_plane(u, v, u2, v2, plane_n)
+            } else {
+                false
+            };
+            if !hg.unsigned_3d && (!use_planar_motor || !in_plane) {
+                let hf = &hd_frames[idx];
+                let apply_w = |ni: usize, g: [f64; 3]| {
+                    let (ia, di) = if HAS_WEBS {
+                        (inv_a_arr[ni], d_inv_arr[ni])
+                    } else {
+                        (hot_nodes[ni].inv_a, hot_nodes[ni].d_inv)
+                    };
+                    let t = tangents[ni];
+                    let kt = di * dot3(t, g);
+                    [ia * g[0] + kt * t[0], ia * g[1] + kt * t[1], ia * g[2] + kt * t[2]]
+                };
+                if hf.well_supported() {
+                    let b_tmp;
+                    let basis_ref = if !use_planar_motor {
+                        &hd_basis[idx]
+                    } else {
+                        b_tmp = compute_hd_target_basis(hf, hg.target);
+                        &b_tmp
+                    };
+                    let solved = Self::solve_hd_sgs_hinge::<REV, JACOBI>(
+                        a,
+                        b,
+                        c,
+                        hf,
+                        basis_ref,
+                        comp,
+                        hg.jacobi_w,
+                        hd_fallbacks,
+                        pos,
+                        acc,
+                        apply_w,
+                    );
+                    if solved {
+                        continue;
+                    }
+                    *hd_fallbacks += 1;
+                } else if let Some((cg, cws)) = coss.as_mut() {
+                    let e_raw = cg.hinge_in_edge[idx];
+                    if e_raw != u8::MAX {
+                        let basis = compute_cosserat_target_basis(&cg.hinge_rest[idx], hg.target);
+                        let solved = cws.solve_hinge::<REV, JACOBI>(
+                            hg,
+                            &basis,
+                            usize::from(e_raw),
+                            comp,
+                            pos,
+                            acc,
+                            apply_w,
+                        );
+                        if solved {
+                            continue;
+                        }
+                        *hd_fallbacks += 1;
+                    } else if hf.valid {
+                        let b_tmp;
+                        let basis_ref = if !use_planar_motor {
+                            &hd_basis[idx]
+                        } else {
+                            b_tmp = compute_hd_target_basis(hf, hg.target);
+                            &b_tmp
+                        };
+                        let solved = Self::solve_hd_sgs_hinge::<REV, JACOBI>(
+                            a,
+                            b,
+                            c,
+                            hf,
+                            basis_ref,
+                            comp,
+                            hg.jacobi_w,
+                            hd_fallbacks,
+                            pos,
+                            acc,
+                            apply_w,
+                        );
+                        if solved {
+                            continue;
+                        }
+                        *hd_fallbacks += 1;
+                    }
+                } else if hf.valid {
+                    let b_tmp;
+                    let basis_ref = if !use_planar_motor {
+                        &hd_basis[idx]
+                    } else {
+                        b_tmp = compute_hd_target_basis(hf, hg.target);
+                        &b_tmp
+                    };
+                    let solved = Self::solve_hd_sgs_hinge::<REV, JACOBI>(
+                        a,
+                        b,
+                        c,
+                        hf,
+                        basis_ref,
+                        comp,
+                        hg.jacobi_w,
+                        hd_fallbacks,
+                        pos,
+                        acc,
+                        apply_w,
+                    );
+                    if solved {
+                        continue;
+                    }
+                    *hd_fallbacks += 1;
+                }
+            }
+            let hg_fb;
+            let hg_use = if !hg.unsigned_3d && (!use_planar_motor || !in_plane) {
+                hg_fb = HotHinge {
+                    n_active: hinge_meta[idx].n_ref,
+                    unsigned_3d: true,
+                    target: hg.target.abs(),
+                    ..*hg
+                };
+                &hg_fb
+            } else {
+                hg
+            };
             let Some((lambda_t, wa, wb, wc)) = Self::eval_pelagic_hinge_delta::<HAS_WEBS>(
-                hg,
+                hg_use,
                 hinge_comp,
                 use_planar_motor,
                 plane_n,
@@ -8204,7 +11449,6 @@ impl Mechanics {
             ) else {
                 continue;
             };
-            let (a, b, c) = (usize::from(hg.a), usize::from(hg.b), usize::from(hg.c));
             if JACOBI {
                 let step_lt = hg.jacobi_w * lambda_t;
                 acc[a][0] += step_lt * wa[0];
@@ -8769,12 +12013,1852 @@ impl Mechanics {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn project_contact_node(
+        i: usize,
+        c0: f64,
+        weff: &NodeWeff,
+        ground_mu: f64,
+        dp: &mut [[f64; 3]],
+        lam_n: &mut [f64],
+        lam_tx: &mut [f64],
+        lam_ty: &mut [f64],
+    ) -> bool {
+        if !c0.is_finite() {
+            return false;
+        }
+        let wz = weff.col(2);
+        if !(wz[2] > 1e-30 && wz[2].is_finite()) {
+            return false;
+        }
+        let inv_wzz = 1.0 / wz[2];
+        let old_n = lam_n[i];
+        let c_n = c0 + dp[i][2];
+        let new_n = select_max(old_n - c_n * inv_wzz, 0.0);
+        let dl_n = new_n - old_n;
+        if dl_n != 0.0 {
+            lam_n[i] = new_n;
+            dp[i][0] += dl_n * wz[0];
+            dp[i][1] += dl_n * wz[1];
+            dp[i][2] += dl_n * wz[2];
+        }
+        if ground_mu <= 0.0 {
+            return (dl_n * wz[2]).abs() > 1e-15;
+        }
+        let wx = weff.col(0);
+        let wy = weff.col(1);
+        let old_tx = lam_tx[i];
+        let old_ty = lam_ty[i];
+        let r_cone = if new_n > 0.0 { ground_mu * new_n } else { 0.0 };
+        let (new_tx, new_ty) = if r_cone <= 0.0 {
+            (0.0, 0.0)
+        } else {
+            let (w00, w01, w11) = weff.upper_2x2_xy();
+            let vfx = dp[i][0] - (w00 * old_tx + w01 * old_ty);
+            let vfy = dp[i][1] - (w01 * old_tx + w11 * old_ty);
+            let det = w00 * w11 - w01 * w01;
+            let (sx, sy) = if det > 1e-18 * w00 * w11 && det.is_finite() {
+                let inv_d = 1.0 / det;
+                (-(w11 * vfx - w01 * vfy) * inv_d, -(w00 * vfy - w01 * vfx) * inv_d)
+            } else {
+                (
+                    if w00 > 0.0 { -vfx / w00 } else { 0.0 },
+                    if w11 > 0.0 { -vfy / w11 } else { 0.0 },
+                )
+            };
+            let inv_r = 1.0 / r_cone;
+            let rx = sx * inv_r;
+            let ry = sy * inv_r;
+            if rx * rx + ry * ry <= 1.0 {
+                (sx, sy)
+            } else {
+                let vf2 = vfx * vfx + vfy * vfy;
+                if !(vf2 > 0.0 && vf2.is_finite()) {
+                    (0.0, 0.0)
+                } else {
+                    let vf_norm = libm::sqrt(vf2);
+                    let tr = w00 + w11;
+                    let half_d = 0.5 * (w00 - w11);
+                    let disc = libm::sqrt(half_d * half_d + w01 * w01);
+                    let w_hi = 0.5 * tr + disc;
+                    let w_lo = select_max(0.5 * tr - disc, 0.0);
+                    let mut a_lo = select_max(vf_norm * inv_r - w_hi, 0.0);
+                    let mut a_hi = select_max((vf_norm * inv_r - w_lo) * (1.0 + 1e-12), a_lo);
+                    if !(a_hi > a_lo) {
+                        a_hi = a_lo + 1e-12 * w_hi + 1e-30;
+                    }
+                    let mut a = 0.5 * (a_lo + a_hi);
+                    let mut best_x = [sx, sy];
+                    let mut best_l = libm::sqrt(sx * sx + sy * sy);
+                    for _iter in 0..10 {
+                        let d0 = w00 + a;
+                        let d1 = w11 + a;
+                        let det_a = d0 * d1 - w01 * w01;
+                        if !(det_a > 1e-18 * d0 * d1 && det_a.is_finite()) {
+                            a = 0.5 * (a_lo + a_hi);
+                            continue;
+                        }
+                        let inv_da = 1.0 / det_a;
+                        let x0 = -(d1 * vfx - w01 * vfy) * inv_da;
+                        let x1 = -(d0 * vfy - w01 * vfx) * inv_da;
+                        let s2 = x0 * x0 + x1 * x1;
+                        if !(s2 > 0.0 && s2.is_finite()) {
+                            break;
+                        }
+                        let l_a = libm::sqrt(s2);
+                        best_x = [x0, x1];
+                        best_l = l_a;
+                        if (l_a - r_cone).abs() <= 1e-13 * r_cone {
+                            break;
+                        }
+                        let psi = (1.0 / l_a) - inv_r;
+                        if psi < 0.0 {
+                            a_lo = a;
+                        } else {
+                            a_hi = a;
+                        }
+                        let y0 = (d1 * x0 - w01 * x1) * inv_da;
+                        let y1 = (d0 * x1 - w01 * x0) * inv_da;
+                        let x_dot_y = x0 * y0 + x1 * y1;
+                        let psi_p = x_dot_y / (l_a * s2);
+                        let mut a_next = if psi_p > 0.0 && psi_p.is_finite() {
+                            a - psi / psi_p
+                        } else {
+                            0.5 * (a_lo + a_hi)
+                        };
+                        if !(a_next > a_lo && a_next < a_hi) {
+                            a_next = 0.5 * (a_lo + a_hi);
+                        }
+                        if (a_next - a).abs() <= 1e-14 * (1.0 + a) {
+                            a = a_next;
+                            let d0n = w00 + a;
+                            let d1n = w11 + a;
+                            let det_n = d0n * d1n - w01 * w01;
+                            if det_n > 1e-18 * d0n * d1n && det_n.is_finite() {
+                                let inv_dn = 1.0 / det_n;
+                                let xn0 = -(d1n * vfx - w01 * vfy) * inv_dn;
+                                let xn1 = -(d0n * vfy - w01 * vfx) * inv_dn;
+                                let sn2 = xn0 * xn0 + xn1 * xn1;
+                                if sn2 > 0.0 && sn2.is_finite() {
+                                    best_x = [xn0, xn1];
+                                    best_l = libm::sqrt(sn2);
+                                }
+                            }
+                            break;
+                        }
+                        a = a_next;
+                    }
+                    if best_l > 0.0 && best_l.is_finite() {
+                        let s = r_cone / best_l;
+                        (best_x[0] * s, best_x[1] * s)
+                    } else {
+                        let inv_v = r_cone / vf_norm;
+                        (-vfx * inv_v, -vfy * inv_v)
+                    }
+                }
+            }
+        };
+        let dl_tx = new_tx - old_tx;
+        let dl_ty = new_ty - old_ty;
+        if dl_tx != 0.0 || dl_ty != 0.0 {
+            lam_tx[i] = new_tx;
+            lam_ty[i] = new_ty;
+            dp[i][0] += dl_tx * wx[0] + dl_ty * wy[0];
+            dp[i][1] += dl_tx * wx[1] + dl_ty * wy[1];
+            dp[i][2] += dl_tx * wx[2] + dl_ty * wy[2];
+        }
+        (dl_n * wz[2]).abs() > 1e-15
+            || (dl_tx * wx[0]).abs() > 1e-15
+            || (dl_ty * wy[1]).abs() > 1e-15
+    }
+
+    #[inline(always)]
+    fn solve_lin_pairs(
+        pairs: &[LinPair],
+        lam_arr: &mut [f64],
+        rev: bool,
+        do_jac: bool,
+        dp: &mut [[f64; 3]],
+        acc: &mut [[f64; 3]],
+    ) {
+        let np = pairs.len();
+        for step in 0..np {
+            let idx = if rev { np - 1 - step } else { step };
+            let p = &pairs[idx];
+            if p.is_jac != do_jac {
+                continue;
+            }
+            let rel_d = [
+                dp[p.v][0] - dp[p.u][0],
+                dp[p.v][1] - dp[p.u][1],
+                dp[p.v][2] - dp[p.u][2],
+            ];
+            let d_par = dot3(p.g, rel_d);
+            let d_perp2 = select_max(dot3(rel_d, rel_d) - d_par * d_par, 0.0);
+            let arc = select_min(d_perp2 * p.half_inv_l, p.max_arc_corr);
+            let c = p.c0 + d_par + arc;
+            let dl = (-c - p.comp * lam_arr[idx]) * p.inv_d;
+            lam_arr[idx] += dl;
+            if do_jac {
+                acc[p.v][0] += dl * p.wv[0];
+                acc[p.v][1] += dl * p.wv[1];
+                acc[p.v][2] += dl * p.wv[2];
+                acc[p.u][0] -= dl * p.wu[0];
+                acc[p.u][1] -= dl * p.wu[1];
+                acc[p.u][2] -= dl * p.wu[2];
+            } else {
+                dp[p.v][0] += dl * p.wv[0];
+                dp[p.v][1] += dl * p.wv[1];
+                dp[p.v][2] += dl * p.wv[2];
+                dp[p.u][0] -= dl * p.wu[0];
+                dp[p.u][1] -= dl * p.wu[1];
+                dp[p.u][2] -= dl * p.wu[2];
+            }
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_lin_hinge_row5(
+        row: &LinRow5,
+        len: usize,
+        nodes: &[u8; 5],
+        comp: f64,
+        lam: &mut f64,
+        do_jac: bool,
+        dp: &mut [[f64; 3]],
+        acc: &mut [[f64; 3]],
+    ) {
+        if row.inv_d <= 0.0 {
+            return;
+        }
+        let mut c = row.c0;
+        for k in 0..len {
+            let ni = usize::from(nodes[k]);
+            c += dot3(row.g[k], dp[ni]);
+        }
+        let raw = (-c - comp * *lam) * row.inv_d;
+        let dl = if row.lam_cap.is_finite() {
+            let cand = (*lam + raw).clamp(-row.lam_cap, row.lam_cap);
+            cand - *lam
+        } else {
+            raw
+        };
+        *lam += dl;
+        if dl == 0.0 {
+            return;
+        }
+        if do_jac {
+            for k in 0..len {
+                let ni = usize::from(nodes[k]);
+                acc[ni][0] += dl * row.w[k][0];
+                acc[ni][1] += dl * row.w[k][1];
+                acc[ni][2] += dl * row.w[k][2];
+            }
+        } else {
+            for k in 0..len {
+                let ni = usize::from(nodes[k]);
+                dp[ni][0] += dl * row.w[k][0];
+                dp[ni][1] += dl * row.w[k][1];
+                dp[ni][2] += dl * row.w[k][2];
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn make_lin_row5(
+        c0: f64,
+        g_in: &[[f64; 3]; 5],
+        len: usize,
+        nodes: &[u8; 5],
+        comp: f64,
+        wj: f64,
+        weff: &[NodeWeff],
+    ) -> LinRow5 {
+        let mut w = [[0.0f64; 3]; 5];
+        let mut d = comp;
+        let mut mw2 = 0.0f64;
+        for k in 0..len {
+            let ni = usize::from(nodes[k]);
+            let wi = weff[ni].apply(g_in[k]);
+            w[k] = wi;
+            d += dot3(g_in[k], wi);
+            let wn2 = dot3(wi, wi);
+            if wn2 > mw2 {
+                mw2 = wn2;
+            }
+        }
+        let inv_d = if d > 1e-24 && d.is_finite() { wj / d } else { 0.0 };
+        let lam_cap = if c0.abs() > 0.20 && mw2 > 0.0 {
+            0.006 / libm::sqrt(mw2)
+        } else {
+            f64::INFINITY
+        };
+        LinRow5 {
+            c0,
+            g: *g_in,
+            w,
+            inv_d,
+            lam_cap,
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn make_lin_cosserat_row(
+        c0: f64,
+        g_in: &[[f64; 3]; 3],
+        gp: f64,
+        nodes: [usize; 3],
+        inv_i_eff: f64,
+        comp: f64,
+        wj: f64,
+        weff: &[NodeWeff],
+    ) -> LinCosseratRow {
+        let mut w = [[0.0f64; 3]; 3];
+        let mut d = comp;
+        let mut mw2 = 0.0f64;
+        for k in 0..3 {
+            let wi = weff[nodes[k]].apply(g_in[k]);
+            w[k] = wi;
+            d += dot3(g_in[k], wi);
+            let wn2 = dot3(wi, wi);
+            if wn2 > mw2 {
+                mw2 = wn2;
+            }
+        }
+        let wp = gp * inv_i_eff;
+        d += gp * wp;
+        let inv_d = if d > 1e-24 && d.is_finite() { wj / d } else { 0.0 };
+        let lam_cap = if c0.abs() > 0.20 {
+            let mut cap = f64::INFINITY;
+            if mw2 > 0.0 {
+                cap = 0.006 / libm::sqrt(mw2);
+            }
+            let awp = wp.abs();
+            if awp > 0.0 {
+                let p_cap = 0.25 / awp;
+                if p_cap < cap {
+                    cap = p_cap;
+                }
+            }
+            cap
+        } else {
+            f64::INFINITY
+        };
+        LinCosseratRow {
+            c0,
+            g: *g_in,
+            gp,
+            w,
+            wp,
+            inv_d,
+            lam_cap,
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_lin_cosserat_row(
+        row: &LinCosseratRow,
+        nodes: [usize; 3],
+        e_idx: usize,
+        comp: f64,
+        lam: &mut f64,
+        do_jac: bool,
+        dp: &mut [[f64; 3]],
+        acc: &mut [[f64; 3]],
+        coss_dpsi: &mut [f64],
+        coss_dpsi_acc: &mut [f64],
+    ) {
+        if !(row.inv_d > 0.0) {
+            return;
+        }
+        let mut c = row.c0 + row.gp * coss_dpsi[e_idx];
+        for k in 0..3 {
+            c += dot3(row.g[k], dp[nodes[k]]);
+        }
+        let raw = (-c - comp * *lam) * row.inv_d;
+        let dl = if row.lam_cap.is_finite() {
+            let cand = (*lam + raw).clamp(-row.lam_cap, row.lam_cap);
+            cand - *lam
+        } else {
+            raw
+        };
+        *lam += dl;
+        if dl == 0.0 {
+            return;
+        }
+        if do_jac {
+            for k in 0..3 {
+                let ni = nodes[k];
+                acc[ni][0] += dl * row.w[k][0];
+                acc[ni][1] += dl * row.w[k][1];
+                acc[ni][2] += dl * row.w[k][2];
+            }
+            coss_dpsi_acc[e_idx] += dl * row.wp;
+        } else {
+            for k in 0..3 {
+                let ni = nodes[k];
+                dp[ni][0] += dl * row.w[k][0];
+                dp[ni][1] += dl * row.w[k][1];
+                dp[ni][2] += dl * row.w[k][2];
+            }
+            coss_dpsi[e_idx] += dl * row.wp;
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn make_lin_twist_row(
+        c0: f64,
+        g_in: &[[f64; 3]; 3],
+        gp1: f64,
+        gp2: f64,
+        nodes: [usize; 3],
+        inv_i1: f64,
+        inv_i2: f64,
+        comp: f64,
+        wj: f64,
+        weff: &[NodeWeff],
+    ) -> LinTwistRow {
+        let mut w = [[0.0f64; 3]; 3];
+        let mut d = comp;
+        let mut mw2 = 0.0f64;
+        for k in 0..3 {
+            let wi = weff[nodes[k]].apply(g_in[k]);
+            w[k] = wi;
+            d += dot3(g_in[k], wi);
+            let wn2 = dot3(wi, wi);
+            if wn2 > mw2 {
+                mw2 = wn2;
+            }
+        }
+        let wp1 = gp1 * inv_i1;
+        let wp2 = gp2 * inv_i2;
+        d += gp1 * wp1 + gp2 * wp2;
+        let inv_d = if d > 1e-24 && d.is_finite() { wj / d } else { 0.0 };
+        let lam_cap = if c0.abs() > 0.20 {
+            let mut cap = f64::INFINITY;
+            if mw2 > 0.0 {
+                cap = 0.006 / libm::sqrt(mw2);
+            }
+            let mp = select_max(wp1.abs(), wp2.abs());
+            if mp > 0.0 {
+                let p_cap = 0.25 / mp;
+                if p_cap < cap {
+                    cap = p_cap;
+                }
+            }
+            cap
+        } else {
+            f64::INFINITY
+        };
+        LinTwistRow {
+            c0,
+            g: *g_in,
+            gp1,
+            gp2,
+            w,
+            wp1,
+            wp2,
+            inv_d,
+            lam_cap,
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_lin_twist_row(
+        row: &LinTwistRow,
+        nodes: [usize; 3],
+        e_in: usize,
+        e_out: usize,
+        comp: f64,
+        lam: &mut f64,
+        do_jac: bool,
+        dp: &mut [[f64; 3]],
+        acc: &mut [[f64; 3]],
+        coss_dpsi: &mut [f64],
+        coss_dpsi_acc: &mut [f64],
+    ) {
+        if !(row.inv_d > 0.0) {
+            return;
+        }
+        let mut c = row.c0 + row.gp1 * coss_dpsi[e_in] + row.gp2 * coss_dpsi[e_out];
+        for k in 0..3 {
+            c += dot3(row.g[k], dp[nodes[k]]);
+        }
+        let raw = (-c - comp * *lam) * row.inv_d;
+        let dl = if row.lam_cap.is_finite() {
+            let cand = (*lam + raw).clamp(-row.lam_cap, row.lam_cap);
+            cand - *lam
+        } else {
+            raw
+        };
+        *lam += dl;
+        if dl == 0.0 {
+            return;
+        }
+        if do_jac {
+            for k in 0..3 {
+                let ni = nodes[k];
+                acc[ni][0] += dl * row.w[k][0];
+                acc[ni][1] += dl * row.w[k][1];
+                acc[ni][2] += dl * row.w[k][2];
+            }
+            coss_dpsi_acc[e_in] += dl * row.wp1;
+            coss_dpsi_acc[e_out] += dl * row.wp2;
+        } else {
+            for k in 0..3 {
+                let ni = nodes[k];
+                dp[ni][0] += dl * row.w[k][0];
+                dp[ni][1] += dl * row.w[k][1];
+                dp[ni][2] += dl * row.w[k][2];
+            }
+            coss_dpsi[e_in] += dl * row.wp1;
+            coss_dpsi[e_out] += dl * row.wp2;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_lin_hinges(
+        hinges: &[LinHingeOp],
+        lam_h1: &mut [f64],
+        lam_h2: &mut [f64],
+        lam_h3: &mut [f64],
+        rev: bool,
+        do_jac: bool,
+        dp: &mut [[f64; 3]],
+        acc: &mut [[f64; 3]],
+        coss_dpsi: &mut [f64],
+        coss_dpsi_acc: &mut [f64],
+    ) {
+        let nh = hinges.len();
+        for step in 0..nh {
+            let idx = if rev { nh - 1 - step } else { step };
+            match &hinges[idx] {
+                LinHingeOp::H3(h) => {
+                    if h.is_jac != do_jac {
+                        continue;
+                    }
+                    let c =
+                        h.err0 + dot3(h.ga, dp[h.a]) + dot3(h.gb, dp[h.b]) + dot3(h.gc, dp[h.c]);
+                    let raw = (-c - h.comp * lam_h1[idx]) * h.inv_d;
+                    let dl = if h.lam_cap.is_finite() {
+                        let cand = (lam_h1[idx] + raw).clamp(-h.lam_cap, h.lam_cap);
+                        cand - lam_h1[idx]
+                    } else {
+                        raw
+                    };
+                    lam_h1[idx] += dl;
+                    if dl == 0.0 {
+                        continue;
+                    }
+                    if do_jac {
+                        acc[h.a][0] += dl * h.wa[0];
+                        acc[h.a][1] += dl * h.wa[1];
+                        acc[h.a][2] += dl * h.wa[2];
+                        acc[h.b][0] += dl * h.wb[0];
+                        acc[h.b][1] += dl * h.wb[1];
+                        acc[h.b][2] += dl * h.wb[2];
+                        acc[h.c][0] += dl * h.wc[0];
+                        acc[h.c][1] += dl * h.wc[1];
+                        acc[h.c][2] += dl * h.wc[2];
+                    } else {
+                        dp[h.a][0] += dl * h.wa[0];
+                        dp[h.a][1] += dl * h.wa[1];
+                        dp[h.a][2] += dl * h.wa[2];
+                        dp[h.b][0] += dl * h.wb[0];
+                        dp[h.b][1] += dl * h.wb[1];
+                        dp[h.b][2] += dl * h.wb[2];
+                        dp[h.c][0] += dl * h.wc[0];
+                        dp[h.c][1] += dl * h.wc[1];
+                        dp[h.c][2] += dl * h.wc[2];
+                    }
+                }
+                LinHingeOp::H5Pair {
+                    len,
+                    nodes,
+                    comp,
+                    is_jac,
+                    row1,
+                    row2,
+                } => {
+                    if *is_jac != do_jac {
+                        continue;
+                    }
+                    let l = usize::from(*len);
+                    if rev && !do_jac {
+                        Self::solve_lin_hinge_row5(
+                            row2,
+                            l,
+                            nodes,
+                            *comp,
+                            &mut lam_h2[idx],
+                            false,
+                            dp,
+                            acc,
+                        );
+                        Self::solve_lin_hinge_row5(
+                            row1,
+                            l,
+                            nodes,
+                            *comp,
+                            &mut lam_h1[idx],
+                            false,
+                            dp,
+                            acc,
+                        );
+                    } else {
+                        Self::solve_lin_hinge_row5(
+                            row1,
+                            l,
+                            nodes,
+                            *comp,
+                            &mut lam_h1[idx],
+                            do_jac,
+                            dp,
+                            acc,
+                        );
+                        Self::solve_lin_hinge_row5(
+                            row2,
+                            l,
+                            nodes,
+                            *comp,
+                            &mut lam_h2[idx],
+                            do_jac,
+                            dp,
+                            acc,
+                        );
+                    }
+                }
+                LinHingeOp::H5Single {
+                    len,
+                    nodes,
+                    comp,
+                    is_jac,
+                    row,
+                } => {
+                    if *is_jac != do_jac {
+                        continue;
+                    }
+                    Self::solve_lin_hinge_row5(
+                        row,
+                        usize::from(*len),
+                        nodes,
+                        *comp,
+                        &mut lam_h1[idx],
+                        do_jac,
+                        dp,
+                        acc,
+                    );
+                }
+                LinHingeOp::H5Triplet {
+                    len,
+                    nodes,
+                    comp,
+                    is_jac,
+                    rows,
+                } => {
+                    if *is_jac != do_jac {
+                        continue;
+                    }
+                    let l = usize::from(*len);
+                    if rev && !do_jac {
+                        Self::solve_lin_hinge_row5(&rows[2], l, nodes, *comp, &mut lam_h3[idx], false, dp, acc);
+                        Self::solve_lin_hinge_row5(&rows[1], l, nodes, *comp, &mut lam_h2[idx], false, dp, acc);
+                        Self::solve_lin_hinge_row5(&rows[0], l, nodes, *comp, &mut lam_h1[idx], false, dp, acc);
+                    } else {
+                        Self::solve_lin_hinge_row5(&rows[0], l, nodes, *comp, &mut lam_h1[idx], do_jac, dp, acc);
+                        Self::solve_lin_hinge_row5(&rows[1], l, nodes, *comp, &mut lam_h2[idx], do_jac, dp, acc);
+                        Self::solve_lin_hinge_row5(&rows[2], l, nodes, *comp, &mut lam_h3[idx], do_jac, dp, acc);
+                    }
+                }
+                LinHingeOp::CosseratPair {
+                    nodes,
+                    e_idx,
+                    comp,
+                    is_jac,
+                    row1,
+                    row2,
+                } => {
+                    if *is_jac != do_jac {
+                        continue;
+                    }
+                    if rev && !do_jac {
+                        Self::solve_lin_cosserat_row(
+                            row2,
+                            *nodes,
+                            *e_idx,
+                            *comp,
+                            &mut lam_h2[idx],
+                            false,
+                            dp,
+                            acc,
+                            coss_dpsi,
+                            coss_dpsi_acc,
+                        );
+                        Self::solve_lin_cosserat_row(
+                            row1,
+                            *nodes,
+                            *e_idx,
+                            *comp,
+                            &mut lam_h1[idx],
+                            false,
+                            dp,
+                            acc,
+                            coss_dpsi,
+                            coss_dpsi_acc,
+                        );
+                    } else {
+                        Self::solve_lin_cosserat_row(
+                            row1,
+                            *nodes,
+                            *e_idx,
+                            *comp,
+                            &mut lam_h1[idx],
+                            do_jac,
+                            dp,
+                            acc,
+                            coss_dpsi,
+                            coss_dpsi_acc,
+                        );
+                        Self::solve_lin_cosserat_row(
+                            row2,
+                            *nodes,
+                            *e_idx,
+                            *comp,
+                            &mut lam_h2[idx],
+                            do_jac,
+                            dp,
+                            acc,
+                            coss_dpsi,
+                            coss_dpsi_acc,
+                        );
+                    }
+                }
+                LinHingeOp::CosseratTriplet {
+                    nodes,
+                    e_idx,
+                    comp,
+                    is_jac,
+                    rows,
+                } => {
+                    if *is_jac != do_jac {
+                        continue;
+                    }
+                    if rev && !do_jac {
+                        Self::solve_lin_cosserat_row(&rows[2], *nodes, *e_idx, *comp, &mut lam_h3[idx], false, dp, acc, coss_dpsi, coss_dpsi_acc);
+                        Self::solve_lin_cosserat_row(&rows[1], *nodes, *e_idx, *comp, &mut lam_h2[idx], false, dp, acc, coss_dpsi, coss_dpsi_acc);
+                        Self::solve_lin_cosserat_row(&rows[0], *nodes, *e_idx, *comp, &mut lam_h1[idx], false, dp, acc, coss_dpsi, coss_dpsi_acc);
+                    } else {
+                        Self::solve_lin_cosserat_row(&rows[0], *nodes, *e_idx, *comp, &mut lam_h1[idx], do_jac, dp, acc, coss_dpsi, coss_dpsi_acc);
+                        Self::solve_lin_cosserat_row(&rows[1], *nodes, *e_idx, *comp, &mut lam_h2[idx], do_jac, dp, acc, coss_dpsi, coss_dpsi_acc);
+                        Self::solve_lin_cosserat_row(&rows[2], *nodes, *e_idx, *comp, &mut lam_h3[idx], do_jac, dp, acc, coss_dpsi, coss_dpsi_acc);
+                    }
+                }
+                LinHingeOp::CosseratTwist {
+                    nodes,
+                    e_in,
+                    e_out,
+                    comp,
+                    is_jac,
+                    row,
+                } => {
+                    if *is_jac != do_jac {
+                        continue;
+                    }
+                    Self::solve_lin_twist_row(
+                        row,
+                        *nodes,
+                        *e_in,
+                        *e_out,
+                        *comp,
+                        &mut lam_h1[idx],
+                        do_jac,
+                        dp,
+                        acc,
+                        coss_dpsi,
+                        coss_dpsi_acc,
+                    );
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn push_hd_lin_hinge(
+        old_pos: &[[f64; 3]],
+        a: usize,
+        b: usize,
+        c: usize,
+        hf: &HdFrame,
+        basis_ref: &HdTargetBasis,
+        comp: f64,
+        wj: f64,
+        is_jac: bool,
+        weff: &[NodeWeff],
+        lin_hinges: &mut [LinHingeOp],
+        n_lh: &mut usize,
+        hd_fallbacks: &mut u64,
+        audit: Option<&mut GroundedStepAudit>,
+    ) -> bool {
+        let len = usize::from(hf.dedup_len);
+        match eval_hd_hinge_op(old_pos, a, b, c, hf, basis_ref) {
+            HdHingeEval::Pair { c1, g1, c2, g2 } => {
+                let row1 = Self::make_lin_row5(c1, &g1, len, &hf.dedup_idx, comp, wj, weff);
+                let row2 = Self::make_lin_row5(c2, &g2, len, &hf.dedup_idx, comp, wj, weff);
+                if row1.inv_d > 0.0 || row2.inv_d > 0.0 {
+                    lin_hinges[*n_lh] = LinHingeOp::H5Pair {
+                        len: hf.dedup_len,
+                        nodes: hf.dedup_idx,
+                        comp,
+                        is_jac,
+                        row1,
+                        row2,
+                    };
+                    *n_lh += 1;
+                }
+                true
+            }
+            HdHingeEval::AntipodeChord { c: cc, g } => {
+                *hd_fallbacks += 1;
+                let r0 = Self::make_lin_row5(cc[0], &g[0], len, &hf.dedup_idx, comp, wj, weff);
+                let r1 = Self::make_lin_row5(cc[1], &g[1], len, &hf.dedup_idx, comp, wj, weff);
+                let r2 = Self::make_lin_row5(cc[2], &g[2], len, &hf.dedup_idx, comp, wj, weff);
+                let n_rows = u64::from(r0.inv_d > 0.0)
+                    + u64::from(r1.inv_d > 0.0)
+                    + u64::from(r2.inv_d > 0.0);
+                if n_rows > 0 {
+                    lin_hinges[*n_lh] = LinHingeOp::H5Triplet {
+                        len: hf.dedup_len,
+                        nodes: hf.dedup_idx,
+                        comp,
+                        is_jac,
+                        rows: [r0, r1, r2],
+                    };
+                    *n_lh += 1;
+                }
+                if let Some(aud) = audit {
+                    aud.hd_antipode_chord_events += 1;
+                    aud.hd_antipode_chord_rows += n_rows;
+                    if n_rows == 0 {
+                        aud.hd_fallback_dropped_zero_inv_d += 1;
+                    }
+                }
+                true
+            }
+            HdHingeEval::BlendedSingle { c: cs, g } => {
+                *hd_fallbacks += 1;
+                let row = Self::make_lin_row5(cs, &g, len, &hf.dedup_idx, comp, wj, weff);
+                let n_rows = u64::from(row.inv_d > 0.0);
+                if n_rows > 0 {
+                    lin_hinges[*n_lh] = LinHingeOp::H5Single {
+                        len: hf.dedup_len,
+                        nodes: hf.dedup_idx,
+                        comp,
+                        is_jac,
+                        row,
+                    };
+                    *n_lh += 1;
+                }
+                if let Some(aud) = audit {
+                    aud.hd_blended_single_events += 1;
+                    aud.hd_blended_single_rows += n_rows;
+                    if n_rows == 0 {
+                        aud.hd_fallback_dropped_zero_inv_d += 1;
+                    }
+                }
+                true
+            }
+            HdHingeEval::Zero { guarded: true } => {
+                *hd_fallbacks += 1;
+                if let Some(aud) = audit {
+                    aud.hd_zero_guarded_events += 1;
+                }
+                true
+            }
+            HdHingeEval::Zero { guarded: false } => {
+                *hd_fallbacks += 1;
+                if let Some(aud) = audit {
+                    aud.hd_zero_unguarded_events += 1;
+                }
+                false
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_grounded_proto3_substep<const CAP: usize, const HCAP: usize, const WITH_CONTACT: bool>(
+        n: usize,
+        k_sweeps: usize,
+        _h: f64,
+        inv_h: f64,
+        inv_h2: f64,
+        len_comp: f64,
+        hinge_comp: f64,
+        strut_comp: f64,
+        any_hydro: bool,
+        ground_mu: f64,
+        use_planar_motor: bool,
+        has_hub_edges: bool,
+        has_jacobi_hinges: bool,
+        has_jacobi_struts: bool,
+        body_rot: &Mat3,
+        inv_mt: f64,
+        hot_nodes: &[HotNode],
+        hot_hinges: &[HotHinge],
+        hd_frames: &[HdFrame],
+        hd_basis: &[HdTargetBasis],
+        mut coss: Option<(&CosseratGeom, &mut CosseratSubstepBuf)>,
+        hd_fallbacks: &mut u64,
+        hinge_meta: &[HingeMeta],
+        cross_struts: &[CrossStrut],
+        strut_targets: &[(f64, f64)],
+        n_cached_struts: usize,
+        target_len: &[f64],
+        z_floor_arr: &[f64],
+        old_pos: &[[f64; 3]],
+        dp_free: &[[f64; 3]],
+        weff: &[NodeWeff],
+        f_ext: &[[f64; 3]],
+        pos: &mut [[f64; 3]],
+        mut audit: Option<&mut GroundedStepAudit>,
+    ) -> f64 {
+        let mut c0_n = [f64::INFINITY; CAP];
+        if WITH_CONTACT {
+            for i in 0..n {
+                if z_floor_arr[i].is_finite() && old_pos[i][2].is_finite() {
+                    c0_n[i] = select_max(old_pos[i][2] - z_floor_arr[i], 0.0);
+                }
+            }
+        }
+
+        let plane_n = if use_planar_motor && !WITH_CONTACT && coss.is_none() {
+            let mut tmp_pos = [[0.0f64; 3]; CAP];
+            tmp_pos[..n].copy_from_slice(&old_pos[..n]);
+            Self::project_planar_body_momentum_neutral(
+                &mut tmp_pos[..n],
+                hot_nodes,
+                n,
+                inv_mt,
+                body_rot,
+            )
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+
+        let mut lin_edges = [LinPair::default(); CAP];
+        let mut n_le = 0usize;
+        for i in 1..n {
+            let p = hot_nodes[i].parent;
+            if p == 255 {
+                continue;
+            }
+            let pi = usize::from(p);
+            let dx = sub3(old_pos[i], old_pos[pi]);
+            let l2 = dot3(dx, dx);
+            if !(l2 >= 1e-30) {
+                continue;
+            }
+            let l = libm::sqrt(l2);
+            let inv_l = 1.0 / l;
+            let g_vec = [dx[0] * inv_l, dx[1] * inv_l, dx[2] * inv_l];
+            let wv = weff[i].apply(g_vec);
+            let wu = weff[pi].apply(g_vec);
+            let den = dot3(g_vec, wv) + dot3(g_vec, wu) + len_comp;
+            if !(den > 1e-24 && den.is_finite()) {
+                continue;
+            }
+            let is_jac = has_hub_edges && hot_nodes[i].edge_jacobi_w < 0.999;
+            let wj = if is_jac { hot_nodes[i].edge_jacobi_w } else { 1.0 };
+            let (half_inv_l, max_arc_corr) = if target_len[i].is_finite() && target_len[i] > 1e-12 {
+                (0.5 / target_len[i], 0.25 * target_len[i])
+            } else {
+                (0.0, 0.0)
+            };
+            lin_edges[n_le] = LinPair {
+                u: pi,
+                v: i,
+                g: g_vec,
+                c0: l - target_len[i],
+                half_inv_l,
+                max_arc_corr,
+                comp: len_comp,
+                wu,
+                wv,
+                inv_d: wj / den,
+                is_jac,
+            };
+            n_le += 1;
+        }
+
+        let default_h = LinHingeOp::H3(LinHinge3::default());
+        let mut lin_hinges = [default_h; HCAP];
+        let mut n_lh = 0usize;
+        let mut any_jac_h = has_jacobi_hinges;
+        let max_h = hot_hinges.len().min(HCAP);
+        for idx in 0..max_h {
+            let hg = &hot_hinges[idx];
+            let (a, b, c) = (usize::from(hg.a), usize::from(hg.b), usize::from(hg.c));
+            let comp = if hg.is_root_ring { 4.0 * hinge_comp } else { hinge_comp };
+            let is_jac = has_jacobi_hinges && hg.jacobi_w < 0.999;
+            let wj = if is_jac { hg.jacobi_w } else { 1.0 };
+            let in_plane = if !WITH_CONTACT
+                && use_planar_motor
+                && !hg.unsigned_3d
+                && coss.is_none()
+                && !hd_frames[idx].well_supported()
+            {
+                let u = sub3(old_pos[a], old_pos[b]);
+                let v = sub3(old_pos[c], old_pos[b]);
+                let u2 = dot3(u, u);
+                let v2 = dot3(v, v);
+                u2 >= 1e-24 && v2 >= 1e-24 && is_hinge_in_plane(u, v, u2, v2, plane_n)
+            } else {
+                false
+            };
+
+            let mut used_hd = false;
+            if !hg.unsigned_3d && (!use_planar_motor || !in_plane) {
+                let hf = &hd_frames[idx];
+                if hf.well_supported() {
+                    let b_tmp;
+                    let basis_ref = if !use_planar_motor {
+                        &hd_basis[idx]
+                    } else {
+                        b_tmp = compute_hd_target_basis(hf, hg.target);
+                        &b_tmp
+                    };
+                    used_hd = Self::push_hd_lin_hinge(
+                        &old_pos[..n],
+                        a,
+                        b,
+                        c,
+                        hf,
+                        basis_ref,
+                        comp,
+                        wj,
+                        is_jac,
+                        weff,
+                        &mut lin_hinges,
+                        &mut n_lh,
+                        hd_fallbacks,
+                        audit.as_deref_mut(),
+                    );
+                } else if let Some((cg, cws)) = coss.as_ref() {
+                    let e_raw = cg.hinge_in_edge[idx];
+                    if e_raw != u8::MAX {
+                        let ei = usize::from(e_raw);
+                        let inv_ie = cws.inv_i_eff[ei];
+                        let basis = compute_cosserat_target_basis(&cg.hinge_rest[idx], hg.target);
+                        match eval_cosserat_hinge_op(
+                            &old_pos[..n],
+                            a,
+                            b,
+                            c,
+                            cws.old_d[ei],
+                            &basis,
+                        ) {
+                            CosseratHingeEval::Pair {
+                                c1,
+                                g1,
+                                gp1,
+                                c2,
+                                g2,
+                                gp2,
+                            } => {
+                                let row1 = Self::make_lin_cosserat_row(
+                                    c1,
+                                    &g1,
+                                    gp1,
+                                    [a, b, c],
+                                    inv_ie,
+                                    comp,
+                                    wj,
+                                    weff,
+                                );
+                                let row2 = Self::make_lin_cosserat_row(
+                                    c2,
+                                    &g2,
+                                    gp2,
+                                    [a, b, c],
+                                    inv_ie,
+                                    comp,
+                                    wj,
+                                    weff,
+                                );
+                                if row1.inv_d > 0.0 || row2.inv_d > 0.0 {
+                                    lin_hinges[n_lh] = LinHingeOp::CosseratPair {
+                                        nodes: [a, b, c],
+                                        e_idx: ei,
+                                        comp,
+                                        is_jac,
+                                        row1,
+                                        row2,
+                                    };
+                                    n_lh += 1;
+                                }
+                                used_hd = true;
+                            }
+                            CosseratHingeEval::AntipodeChord { c: cc, g, gp } => {
+                                *hd_fallbacks += 1;
+                                let r0 = Self::make_lin_cosserat_row(cc[0], &g[0], gp[0], [a, b, c], inv_ie, comp, wj, weff);
+                                let r1 = Self::make_lin_cosserat_row(cc[1], &g[1], gp[1], [a, b, c], inv_ie, comp, wj, weff);
+                                let r2 = Self::make_lin_cosserat_row(cc[2], &g[2], gp[2], [a, b, c], inv_ie, comp, wj, weff);
+                                let n_rows = u64::from(r0.inv_d > 0.0)
+                                    + u64::from(r1.inv_d > 0.0)
+                                    + u64::from(r2.inv_d > 0.0);
+                                if n_rows > 0 {
+                                    lin_hinges[n_lh] = LinHingeOp::CosseratTriplet {
+                                        nodes: [a, b, c],
+                                        e_idx: ei,
+                                        comp,
+                                        is_jac,
+                                        rows: [r0, r1, r2],
+                                    };
+                                    n_lh += 1;
+                                }
+                                if let Some(aud) = audit.as_deref_mut() {
+                                    aud.coss_antipode_chord_events += 1;
+                                    aud.coss_antipode_chord_rows += n_rows;
+                                    if n_rows == 0 {
+                                        aud.hd_fallback_dropped_zero_inv_d += 1;
+                                    }
+                                }
+                                used_hd = true;
+                            }
+                            CosseratHingeEval::None => {
+                                *hd_fallbacks += 1;
+                                if let Some(aud) = audit.as_deref_mut() {
+                                    aud.coss_none_events += 1;
+                                }
+                            }
+                        }
+                    } else if hf.valid {
+                        let b_tmp;
+                        let basis_ref = if !use_planar_motor {
+                            &hd_basis[idx]
+                        } else {
+                            b_tmp = compute_hd_target_basis(hf, hg.target);
+                            &b_tmp
+                        };
+                        used_hd = Self::push_hd_lin_hinge(
+                            &old_pos[..n],
+                            a,
+                            b,
+                            c,
+                            hf,
+                            basis_ref,
+                            comp,
+                            wj,
+                            is_jac,
+                            weff,
+                            &mut lin_hinges,
+                            &mut n_lh,
+                            hd_fallbacks,
+                            audit.as_deref_mut(),
+                        );
+                    }
+                } else if hf.valid {
+                    let b_tmp;
+                    let basis_ref = if !use_planar_motor {
+                        &hd_basis[idx]
+                    } else {
+                        b_tmp = compute_hd_target_basis(hf, hg.target);
+                        &b_tmp
+                    };
+                    used_hd = Self::push_hd_lin_hinge(
+                        &old_pos[..n],
+                        a,
+                        b,
+                        c,
+                        hf,
+                        basis_ref,
+                        comp,
+                        wj,
+                        is_jac,
+                        weff,
+                        &mut lin_hinges,
+                        &mut n_lh,
+                        hd_fallbacks,
+                        audit.as_deref_mut(),
+                    );
+                }
+            }
+            if !used_hd {
+                let eval_3node = if use_planar_motor && !hg.unsigned_3d && in_plane {
+                    let u = sub3(old_pos[a], old_pos[b]);
+                    let v = sub3(old_pos[c], old_pos[b]);
+                    let u2 = dot3(u, u);
+                    let v2 = dot3(v, v);
+                    if u2 >= 1e-24 && v2 >= 1e-24 && u2 * v2 >= 1e-48 {
+                        let n_use = if dot3(hg.n_active, plane_n) < 0.0 {
+                            [-plane_n[0], -plane_n[1], -plane_n[2]]
+                        } else {
+                            plane_n
+                        };
+                        projected_plane_hinge_grad(u, v, u2, v2, n_use, hg.target)
+                    } else {
+                        None
+                    }
+                } else {
+                    let tgt = if hg.unsigned_3d { hg.target } else { hg.target.abs() };
+                    let n_fb = if hg.unsigned_3d { hg.n_active } else { hinge_meta[idx].n_ref };
+                    hinge_gradients_mode_rot(
+                        old_pos[a],
+                        old_pos[b],
+                        old_pos[c],
+                        n_fb,
+                        Some(body_rot),
+                        tgt,
+                        true,
+                    )
+                };
+                if let Some((err0, [ga, gb, gc])) = eval_3node {
+                    let wa = weff[a].apply(ga);
+                    let wb = weff[b].apply(gb);
+                    let wc = weff[c].apply(gc);
+                    let den = dot3(ga, wa) + dot3(gb, wb) + dot3(gc, wc) + comp;
+                    if den > 1e-24 && den.is_finite() {
+                        let lam_cap = if err0.abs() > 0.20 {
+                            let mw2 = select_max(
+                                select_max(dot3(wa, wa), dot3(wb, wb)),
+                                dot3(wc, wc),
+                            )
+                            .max(1e-30);
+                            0.006 / libm::sqrt(mw2)
+                        } else {
+                            f64::INFINITY
+                        };
+                        lin_hinges[n_lh] = LinHingeOp::H3(LinHinge3 {
+                            a,
+                            b,
+                            c,
+                            ga,
+                            gb,
+                            gc,
+                            err0,
+                            comp,
+                            wa,
+                            wb,
+                            wc,
+                            inv_d: wj / den,
+                            lam_cap,
+                            is_jac,
+                        });
+                        n_lh += 1;
+                    }
+                }
+            }
+        }
+        if let Some((cg, cws)) = coss.as_ref() {
+            let twist_comp = 1.5 * hinge_comp;
+            for tp in &cg.twist_pairs {
+                if n_lh >= HCAP {
+                    break;
+                }
+                let (a, b, c) = (usize::from(tp.a), usize::from(tp.b), usize::from(tp.c));
+                let (e_in, e_out) = (usize::from(tp.e_in), usize::from(tp.e_out));
+                if let Some((c0, g, gp1, gp2)) = eval_cosserat_twist_op(
+                    &old_pos[..n],
+                    a,
+                    b,
+                    c,
+                    cws.old_d[e_in],
+                    cws.old_d[e_out],
+                    tp.theta_ref,
+                ) {
+                    let is_jac = tp.jacobi_w < 0.999;
+                    if is_jac {
+                        any_jac_h = true;
+                    }
+                    let wj = if is_jac { tp.jacobi_w } else { 1.0 };
+                    let row = Self::make_lin_twist_row(
+                        c0,
+                        &g,
+                        gp1,
+                        gp2,
+                        [a, b, c],
+                        cws.inv_i_eff[e_in],
+                        cws.inv_i_eff[e_out],
+                        twist_comp,
+                        wj,
+                        weff,
+                    );
+                    if row.inv_d > 0.0 {
+                        lin_hinges[n_lh] = LinHingeOp::CosseratTwist {
+                            nodes: [a, b, c],
+                            e_in,
+                            e_out,
+                            comp: twist_comp,
+                            is_jac,
+                            row,
+                        };
+                        n_lh += 1;
+                    }
+                }
+            }
+        }
+
+        let mut lin_struts = [LinPair::default(); CAP];
+        let mut lin_struts_ovf: Vec<LinPair> = Vec::new();
+        let mut n_ls = 0usize;
+        for (s_idx, cs) in cross_struts.iter().enumerate() {
+            let (ui, vi) = (usize::from(cs.u), usize::from(cs.v));
+            let (tl, cs_comp) = if s_idx < n_cached_struts {
+                strut_targets[s_idx]
+            } else {
+                resolve_strut_target(cs, target_len, hot_hinges, hinge_meta, strut_comp, any_hydro)
+            };
+            let dx = sub3(old_pos[vi], old_pos[ui]);
+            let l2 = dot3(dx, dx);
+            if !(l2 >= 1e-30) {
+                continue;
+            }
+            let l = libm::sqrt(l2);
+            let inv_l = 1.0 / l;
+            let g_vec = [dx[0] * inv_l, dx[1] * inv_l, dx[2] * inv_l];
+            let wv = weff[vi].apply(g_vec);
+            let wu = weff[ui].apply(g_vec);
+            let den = dot3(g_vec, wv) + dot3(g_vec, wu) + cs_comp;
+            if !(den > 1e-24 && den.is_finite()) {
+                continue;
+            }
+            let is_jac = has_jacobi_struts && cs.jacobi_w < 0.999;
+            let wj = if is_jac { cs.jacobi_w } else { 1.0 };
+            let (half_inv_l, max_arc_corr) = if tl.is_finite() && tl > 1e-12 {
+                (0.5 / tl, 0.25 * tl)
+            } else {
+                (0.0, 0.0)
+            };
+            let entry = LinPair {
+                u: ui,
+                v: vi,
+                g: g_vec,
+                c0: l - tl,
+                half_inv_l,
+                max_arc_corr,
+                comp: cs_comp,
+                wu,
+                wv,
+                inv_d: wj / den,
+                is_jac,
+            };
+            if lin_struts_ovf.is_empty() && n_ls < CAP {
+                lin_struts[n_ls] = entry;
+                n_ls += 1;
+            } else {
+                if lin_struts_ovf.is_empty() {
+                    lin_struts_ovf.extend_from_slice(&lin_struts[..n_ls]);
+                }
+                lin_struts_ovf.push(entry);
+            }
+        }
+        let n_ls_tot = if lin_struts_ovf.is_empty() {
+            n_ls
+        } else {
+            lin_struts_ovf.len()
+        };
+
+        let mut dp = [[0.0f64; 3]; CAP];
+        dp[..n].copy_from_slice(&dp_free[..n]);
+        let mut acc = [[0.0f64; 3]; CAP];
+        let mut lam_e = [0.0f64; CAP];
+        let mut lam_h1 = [0.0f64; HCAP];
+        let mut lam_h2 = [0.0f64; HCAP];
+        let mut lam_h3 = [0.0f64; HCAP];
+        let mut lam_s = [0.0f64; CAP];
+        let mut lam_s_ovf: Vec<f64> = if lin_struts_ovf.is_empty() {
+            Vec::new()
+        } else {
+            vec![0.0; n_ls_tot]
+        };
+        let mut lam_n = [0.0f64; CAP];
+        let mut lam_tx = [0.0f64; CAP];
+        let mut lam_ty = [0.0f64; CAP];
+
+        let (coss_dpsi, coss_dpsi_acc): (&mut [f64], &mut [f64]) =
+            if let Some((_, ref mut cws)) = coss {
+                (&mut cws.psi_acc[..], &mut cws.psi_jac_acc[..])
+            } else {
+                (&mut [], &mut [])
+            };
+        let k_iter = k_sweeps.max(1);
+        for _it in 0..k_iter {
+            Self::solve_lin_pairs(
+                &lin_edges[..n_le],
+                &mut lam_e[..n_le],
+                false,
+                false,
+                &mut dp[..n],
+                &mut acc[..n],
+            );
+            if has_hub_edges {
+                acc[..n].fill([0.0; 3]);
+                Self::solve_lin_pairs(
+                    &lin_edges[..n_le],
+                    &mut lam_e[..n_le],
+                    false,
+                    true,
+                    &mut dp[..n],
+                    &mut acc[..n],
+                );
+                for i in 0..n {
+                    dp[i][0] += acc[i][0];
+                    dp[i][1] += acc[i][1];
+                    dp[i][2] += acc[i][2];
+                }
+            }
+            Self::solve_lin_hinges(
+                &lin_hinges[..n_lh],
+                &mut lam_h1[..n_lh],
+                &mut lam_h2[..n_lh],
+                &mut lam_h3[..n_lh],
+                false,
+                false,
+                &mut dp[..n],
+                &mut acc[..n],
+                coss_dpsi,
+                coss_dpsi_acc,
+            );
+            if any_jac_h {
+                acc[..n].fill([0.0; 3]);
+                coss_dpsi_acc.fill(0.0);
+                Self::solve_lin_hinges(
+                    &lin_hinges[..n_lh],
+                    &mut lam_h1[..n_lh],
+                    &mut lam_h2[..n_lh],
+                    &mut lam_h3[..n_lh],
+                    false,
+                    true,
+                    &mut dp[..n],
+                    &mut acc[..n],
+                    coss_dpsi,
+                    coss_dpsi_acc,
+                );
+                for i in 0..n {
+                    dp[i][0] += acc[i][0];
+                    dp[i][1] += acc[i][1];
+                    dp[i][2] += acc[i][2];
+                }
+                for e in 0..coss_dpsi.len() {
+                    coss_dpsi[e] += coss_dpsi_acc[e];
+                }
+            }
+            if n_ls_tot > 0 {
+                let (ls_sl, lam_ls_sl): (&[LinPair], &mut [f64]) = if lin_struts_ovf.is_empty() {
+                    (&lin_struts[..n_ls], &mut lam_s[..n_ls])
+                } else {
+                    (&lin_struts_ovf[..], &mut lam_s_ovf[..])
+                };
+                Self::solve_lin_pairs(ls_sl, lam_ls_sl, false, false, &mut dp[..n], &mut acc[..n]);
+                if has_jacobi_struts {
+                    acc[..n].fill([0.0; 3]);
+                    Self::solve_lin_pairs(
+                        ls_sl,
+                        lam_ls_sl,
+                        false,
+                        true,
+                        &mut dp[..n],
+                        &mut acc[..n],
+                    );
+                    for i in 0..n {
+                        dp[i][0] += acc[i][0];
+                        dp[i][1] += acc[i][1];
+                        dp[i][2] += acc[i][2];
+                    }
+                }
+            }
+
+            if WITH_CONTACT {
+                for i in 0..n {
+                    let _ = Self::project_contact_node(
+                        i,
+                        c0_n[i],
+                        &weff[i],
+                        ground_mu,
+                        &mut dp[..n],
+                        &mut lam_n[..n],
+                        &mut lam_tx[..n],
+                        &mut lam_ty[..n],
+                    );
+                }
+            }
+
+            if n_ls_tot > 0 {
+                let (ls_sl, lam_ls_sl): (&[LinPair], &mut [f64]) = if lin_struts_ovf.is_empty() {
+                    (&lin_struts[..n_ls], &mut lam_s[..n_ls])
+                } else {
+                    (&lin_struts_ovf[..], &mut lam_s_ovf[..])
+                };
+                if has_jacobi_struts {
+                    acc[..n].fill([0.0; 3]);
+                    Self::solve_lin_pairs(
+                        ls_sl,
+                        lam_ls_sl,
+                        true,
+                        true,
+                        &mut dp[..n],
+                        &mut acc[..n],
+                    );
+                    for i in 0..n {
+                        dp[i][0] += acc[i][0];
+                        dp[i][1] += acc[i][1];
+                        dp[i][2] += acc[i][2];
+                    }
+                }
+                Self::solve_lin_pairs(ls_sl, lam_ls_sl, true, false, &mut dp[..n], &mut acc[..n]);
+            }
+            if any_jac_h {
+                acc[..n].fill([0.0; 3]);
+                coss_dpsi_acc.fill(0.0);
+                Self::solve_lin_hinges(
+                    &lin_hinges[..n_lh],
+                    &mut lam_h1[..n_lh],
+                    &mut lam_h2[..n_lh],
+                    &mut lam_h3[..n_lh],
+                    true,
+                    true,
+                    &mut dp[..n],
+                    &mut acc[..n],
+                    coss_dpsi,
+                    coss_dpsi_acc,
+                );
+                for i in 0..n {
+                    dp[i][0] += acc[i][0];
+                    dp[i][1] += acc[i][1];
+                    dp[i][2] += acc[i][2];
+                }
+                for e in 0..coss_dpsi.len() {
+                    coss_dpsi[e] += coss_dpsi_acc[e];
+                }
+            }
+            Self::solve_lin_hinges(
+                &lin_hinges[..n_lh],
+                &mut lam_h1[..n_lh],
+                &mut lam_h2[..n_lh],
+                &mut lam_h3[..n_lh],
+                true,
+                false,
+                &mut dp[..n],
+                &mut acc[..n],
+                coss_dpsi,
+                coss_dpsi_acc,
+            );
+            if has_hub_edges {
+                acc[..n].fill([0.0; 3]);
+                Self::solve_lin_pairs(
+                    &lin_edges[..n_le],
+                    &mut lam_e[..n_le],
+                    true,
+                    true,
+                    &mut dp[..n],
+                    &mut acc[..n],
+                );
+                for i in 0..n {
+                    dp[i][0] += acc[i][0];
+                    dp[i][1] += acc[i][1];
+                    dp[i][2] += acc[i][2];
+                }
+            }
+            Self::solve_lin_pairs(
+                &lin_edges[..n_le],
+                &mut lam_e[..n_le],
+                true,
+                false,
+                &mut dp[..n],
+                &mut acc[..n],
+            );
+        }
+
+        if WITH_CONTACT {
+            if ground_mu > 0.0 {
+                let mut active = [true; CAP];
+                for _pol in 0..32 {
+                    let mut any_active = false;
+                    for i in 0..n {
+                        if !active[i] {
+                            continue;
+                        }
+                        let changed = Self::project_contact_node(
+                            i,
+                            c0_n[i],
+                            &weff[i],
+                            ground_mu,
+                            &mut dp[..n],
+                            &mut lam_n[..n],
+                            &mut lam_tx[..n],
+                            &mut lam_ty[..n],
+                        );
+                        active[i] = changed;
+                        any_active |= changed;
+                    }
+                    if !any_active {
+                        break;
+                    }
+                }
+            } else {
+                for i in 0..n {
+                    let _ = Self::project_contact_node(
+                        i,
+                        c0_n[i],
+                        &weff[i],
+                        0.0,
+                        &mut dp[..n],
+                        &mut lam_n[..n],
+                        &mut lam_tx[..n],
+                        &mut lam_ty[..n],
+                    );
+                }
+            }
+        }
+
+        let mut sub_fn = 0.0f64;
+        let mut sub_work_j = 0.0f64;
+        for i in 0..n {
+            pos[i] = [
+                old_pos[i][0] + dp[i][0],
+                old_pos[i][1] + dp[i][1],
+                old_pos[i][2] + dp[i][2],
+            ];
+            if WITH_CONTACT {
+                let f_i = lam_n[i] * inv_h2;
+                sub_fn += f_i;
+                sub_work_j += f_i * dp[i][2]
+                    + (lam_tx[i] * inv_h2) * dp[i][0]
+                    + (lam_ty[i] * inv_h2) * dp[i][1];
+            }
+        }
+
+        let empty_t: &[[f64; 3]] = &[];
+        let old_t_ref = coss.as_ref().map_or(empty_t, |(_, cws)| &cws.old_t[..]);
+        if let Some(aud) = audit.as_deref_mut() {
+            if WITH_CONTACT {
+                aud.grounded_substeps += 1;
+                aud.last_contact_normal_n = sub_fn;
+                aud.contact_work_j += sub_work_j;
+            }
+            let mut cm = [0.0f64; 3];
+            for i in 0..n {
+                let mi = hot_nodes[i].mi;
+                cm[0] += mi * old_pos[i][0];
+                cm[1] += mi * old_pos[i][1];
+                cm[2] += mi * old_pos[i][2];
+            }
+            cm[0] *= inv_mt;
+            cm[1] *= inv_mt;
+            cm[2] *= inv_mt;
+            for i in 0..n {
+                let ri = sub3(old_pos[i], cm);
+                let jx = _h * f_ext[i][0] + if WITH_CONTACT { inv_h * lam_tx[i] } else { 0.0 };
+                let jy = _h * f_ext[i][1] + if WITH_CONTACT { inv_h * lam_ty[i] } else { 0.0 };
+                let jz = _h * f_ext[i][2] + if WITH_CONTACT { inv_h * lam_n[i] } else { 0.0 };
+                aud.total_ext_impulse_xyz[0] += jx;
+                aud.total_ext_impulse_xyz[1] += jy;
+                aud.total_ext_impulse_xyz[2] += jz;
+                let tau_e = cross3(ri, [jx, jy, jz]);
+                aud.total_ext_torque_com[0] += tau_e[0];
+                aud.total_ext_torque_com[1] += tau_e[1];
+                aud.total_ext_torque_com[2] += tau_e[2];
+                if WITH_CONTACT {
+                    if z_floor_arr[i].is_finite() {
+                        aud.final_max_pen_m = select_max(
+                            aud.final_max_pen_m,
+                            select_max(z_floor_arr[i] - pos[i][2], 0.0),
+                        );
+                    }
+                    let cone_viol = libm::sqrt(lam_tx[i] * lam_tx[i] + lam_ty[i] * lam_ty[i])
+                        - ground_mu * lam_n[i];
+                    aud.final_max_cone_violation =
+                        select_max(aud.final_max_cone_violation, select_max(cone_viol, 0.0));
+                }
+            }
+            if let Some((_, cws)) = coss.as_ref() {
+                for e in 0..cws.c_spin.len() {
+                    let cs_e = cws.c_spin[e];
+                    if cs_e != 0.0 {
+                        let j_drag = -cs_e * cws.psi_acc[e];
+                        let t_e = cws.old_t[e];
+                        aud.total_ext_torque_com[0] += j_drag * t_e[0];
+                        aud.total_ext_torque_com[1] += j_drag * t_e[1];
+                        aud.total_ext_torque_com[2] += j_drag * t_e[2];
+                    }
+                }
+            }
+            for idx in 0..n_lh {
+                let tau_imp = match &lin_hinges[idx] {
+                    LinHingeOp::H3(hg) => {
+                        let l = lam_h1[idx] * inv_h;
+                        let t_sum = [
+                            cross3(sub3(old_pos[hg.a], cm), hg.ga),
+                            cross3(sub3(old_pos[hg.b], cm), hg.gb),
+                            cross3(sub3(old_pos[hg.c], cm), hg.gc),
+                        ];
+                        [
+                            l * (t_sum[0][0] + t_sum[1][0] + t_sum[2][0]),
+                            l * (t_sum[0][1] + t_sum[1][1] + t_sum[2][1]),
+                            l * (t_sum[0][2] + t_sum[1][2] + t_sum[2][2]),
+                        ]
+                    }
+                    LinHingeOp::H5Pair {
+                        len,
+                        nodes,
+                        row1,
+                        row2,
+                        ..
+                    } => {
+                        let mut sum = [0.0f64; 3];
+                        let l1 = lam_h1[idx] * inv_h;
+                        let l2 = lam_h2[idx] * inv_h;
+                        for k in 0..usize::from(*len) {
+                            let ri = sub3(old_pos[usize::from(nodes[k])], cm);
+                            let t1 = cross3(ri, row1.g[k]);
+                            let t2 = cross3(ri, row2.g[k]);
+                            sum[0] += l1 * t1[0] + l2 * t2[0];
+                            sum[1] += l1 * t1[1] + l2 * t2[1];
+                            sum[2] += l1 * t1[2] + l2 * t2[2];
+                        }
+                        sum
+                    }
+                    LinHingeOp::H5Single {
+                        len,
+                        nodes,
+                        row,
+                        ..
+                    } => {
+                        let mut sum = [0.0f64; 3];
+                        let l1 = lam_h1[idx] * inv_h;
+                        for k in 0..usize::from(*len) {
+                            let ri = sub3(old_pos[usize::from(nodes[k])], cm);
+                            let t1 = cross3(ri, row.g[k]);
+                            sum[0] += l1 * t1[0];
+                            sum[1] += l1 * t1[1];
+                            sum[2] += l1 * t1[2];
+                        }
+                        sum
+                    }
+                    LinHingeOp::H5Triplet {
+                        len,
+                        nodes,
+                        rows,
+                        ..
+                    } => {
+                        let mut sum = [0.0f64; 3];
+                        let l0 = lam_h1[idx] * inv_h;
+                        let l1 = lam_h2[idx] * inv_h;
+                        let l2 = lam_h3[idx] * inv_h;
+                        for k in 0..usize::from(*len) {
+                            let ri = sub3(old_pos[usize::from(nodes[k])], cm);
+                            let t0 = cross3(ri, rows[0].g[k]);
+                            let t1 = cross3(ri, rows[1].g[k]);
+                            let t2 = cross3(ri, rows[2].g[k]);
+                            sum[0] += l0 * t0[0] + l1 * t1[0] + l2 * t2[0];
+                            sum[1] += l0 * t0[1] + l1 * t1[1] + l2 * t2[1];
+                            sum[2] += l0 * t0[2] + l1 * t1[2] + l2 * t2[2];
+                        }
+                        sum
+                    }
+                    LinHingeOp::CosseratPair {
+                        nodes,
+                        e_idx,
+                        row1,
+                        row2,
+                        ..
+                    } => {
+                        let mut sum = [0.0f64; 3];
+                        let l1 = lam_h1[idx] * inv_h;
+                        let l2 = lam_h2[idx] * inv_h;
+                        for k in 0..3 {
+                            let ri = sub3(old_pos[nodes[k]], cm);
+                            let t1 = cross3(ri, row1.g[k]);
+                            let t2 = cross3(ri, row2.g[k]);
+                            sum[0] += l1 * t1[0] + l2 * t2[0];
+                            sum[1] += l1 * t1[1] + l2 * t2[1];
+                            sum[2] += l1 * t1[2] + l2 * t2[2];
+                        }
+                        let ts = scale3(old_t_ref[*e_idx], l1 * row1.gp + l2 * row2.gp);
+                        [sum[0] + ts[0], sum[1] + ts[1], sum[2] + ts[2]]
+                    }
+                    LinHingeOp::CosseratTriplet {
+                        nodes,
+                        e_idx,
+                        rows,
+                        ..
+                    } => {
+                        let mut sum = [0.0f64; 3];
+                        let l0 = lam_h1[idx] * inv_h;
+                        let l1 = lam_h2[idx] * inv_h;
+                        let l2 = lam_h3[idx] * inv_h;
+                        for k in 0..3 {
+                            let ri = sub3(old_pos[nodes[k]], cm);
+                            let t0 = cross3(ri, rows[0].g[k]);
+                            let t1 = cross3(ri, rows[1].g[k]);
+                            let t2 = cross3(ri, rows[2].g[k]);
+                            sum[0] += l0 * t0[0] + l1 * t1[0] + l2 * t2[0];
+                            sum[1] += l0 * t0[1] + l1 * t1[1] + l2 * t2[1];
+                            sum[2] += l0 * t0[2] + l1 * t1[2] + l2 * t2[2];
+                        }
+                        let ts = scale3(
+                            old_t_ref[*e_idx],
+                            l0 * rows[0].gp + l1 * rows[1].gp + l2 * rows[2].gp,
+                        );
+                        [sum[0] + ts[0], sum[1] + ts[1], sum[2] + ts[2]]
+                    }
+                    LinHingeOp::CosseratTwist {
+                        nodes,
+                        e_in,
+                        e_out,
+                        row,
+                        ..
+                    } => {
+                        let mut sum = [0.0f64; 3];
+                        let l1 = lam_h1[idx] * inv_h;
+                        for k in 0..3 {
+                            let ri = sub3(old_pos[nodes[k]], cm);
+                            let t1 = cross3(ri, row.g[k]);
+                            sum[0] += l1 * t1[0];
+                            sum[1] += l1 * t1[1];
+                            sum[2] += l1 * t1[2];
+                        }
+                        let ts1 = scale3(old_t_ref[*e_in], l1 * row.gp1);
+                        let ts2 = scale3(old_t_ref[*e_out], l1 * row.gp2);
+                        [sum[0] + ts1[0] + ts2[0], sum[1] + ts1[1] + ts2[1], sum[2] + ts1[2] + ts2[2]]
+                    }
+                };
+                aud.total_hinge_torque_com[0] += tau_imp[0];
+                aud.total_hinge_torque_com[1] += tau_imp[1];
+                aud.total_hinge_torque_com[2] += tau_imp[2];
+                let tau_nm = [tau_imp[0] * inv_h, tau_imp[1] * inv_h, tau_imp[2] * inv_h];
+                let mag = libm::sqrt(dot3(tau_nm, tau_nm));
+                aud.max_hinge_torque_nm = select_max(aud.max_hinge_torque_nm, mag);
+                let par = dot3(tau_nm, plane_n);
+                aud.max_hinge_torque_plane_n = select_max(aud.max_hinge_torque_plane_n, par.abs());
+                let perp = [
+                    tau_nm[0] - par * plane_n[0],
+                    tau_nm[1] - par * plane_n[1],
+                    tau_nm[2] - par * plane_n[2],
+                ];
+                aud.max_hinge_torque_perp =
+                    select_max(aud.max_hinge_torque_perp, libm::sqrt(dot3(perp, perp)));
+            }
+        }
+
+        sub_fn
+    }
+
     /// Lean const-generic L1-cache-hot single-medium (pelagic water or free-air) XPBD path.
     /// Outlined (`#[inline(never)]`) with in-place `pos`/`vel` slicing (zero `memcpy`) and cold
     /// fallback helpers so the hot kernel stays compact inside 32 KiB L1I.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn step_3d_pelagic_impl<
         const CAP: usize,
+        const HCAP: usize,
         const ECAP: usize,
         const WCAP: usize,
         const HAS_WEBS: bool,
@@ -8786,15 +13870,19 @@ impl Mechanics {
         node_actuation: &[f64],
         env: &StepEnv,
         abort_on_breach: bool,
+        k_grounded: usize,
+        mut audit: Option<&mut GroundedStepAudit>,
     ) -> bool {
         let Self {
             pos: pos_vec,
             velocity: vel_vec,
             radii: radii_vec,
             cache,
+            cosserat,
             substep_guard_entries,
             substep_clamp_count,
             substep_nonfinite_recoveries,
+            hd_runtime_fallbacks,
             last_contact_normal_n,
             last_buoyancy_n,
             ..
@@ -8837,11 +13925,19 @@ impl Mechanics {
         let hot_nodes = c_ref.hot_nodes_slice();
         let cold_nodes = c_ref.cold_nodes_slice();
         let hot_hinges = c_ref.hot_hinges_slice();
+        let hd_frames = c_ref.hd_frames_slice();
         let hinge_meta = c_ref.hinge_meta_slice();
         let cross_struts = c_ref.struts_slice();
         let webs = c_ref.webs_slice();
-
-        let mut acc = [[0.0; 3]; CAP];
+        let mut hd_basis = [HdTargetBasis::default(); MAX_HINGES];
+        if !use_planar_motor {
+            for idx in 0..hot_hinges.len() {
+                let hg = &hot_hinges[idx];
+                if !hg.unsigned_3d && hd_frames[idx].well_supported() {
+                    hd_basis[idx] = compute_hd_target_basis(&hd_frames[idx], hg.target);
+                }
+            }
+        }
 
         if any_hydro {
             for i in 0..n {
@@ -8864,13 +13960,15 @@ impl Mechanics {
             0
         };
 
-        let mut inv_a_arr = [0.0; ECAP];
-        let mut d_inv_arr = [0.0; ECAP];
-        let mut inv_dm_arr = [0.0; ECAP];
-        let mut buoy_term = [0.0; CAP];
+        let mut net_g_force = [0.0; CAP];
+        let mut mw_arr = [0.0; CAP];
+        let mut dp_free = [[0.0f64; 3]; CAP];
+        let mut weff_arr = [NodeWeff::default(); CAP];
+        let mut f_ext_audit = [[0.0f64; 3]; CAP];
+        let mut v_sub0 = [[0.0f64; 3]; CAP];
         let mut r_arr = [0.0; CAP];
-        let mut z_floor_arr = [0.0; CAP];
-        let mut z_ceil_arr = [0.0; CAP];
+        let mut z_floor_arr = [f64::NEG_INFINITY; CAP];
+        let mut z_ceil_arr = [f64::INFINITY; CAP];
         let has_bounds = HAS_GRAVITY
             || env.ground_z_m.is_finite()
             || (!use_air && env.sea_level_m.is_finite());
@@ -8878,7 +13976,7 @@ impl Mechanics {
         let mut init_pos = [[0.0f64; 3]; CAP];
         let mut init_vel = [[0.0f64; 3]; CAP];
         let mut init_rad = [0.0f64; CAP];
-        let (init_ge, init_sc, init_nf) = if check_breach {
+        let (init_ge, init_sc, init_nf, init_hd_fb, init_audit, init_coss) = if check_breach {
             init_pos[..n].copy_from_slice(pos);
             init_vel[..n].copy_from_slice(vel);
             init_rad[..n].copy_from_slice(radii);
@@ -8886,20 +13984,42 @@ impl Mechanics {
                 *substep_guard_entries,
                 *substep_clamp_count,
                 *substep_nonfinite_recoveries,
+                *hd_runtime_fallbacks,
+                audit.as_deref().copied(),
+                cosserat.clone(),
             )
         } else {
-            (0, 0, 0)
+            (0, 0, 0, 0, None, None)
+        };
+        let inv_mt = c_ref.inv_total_mass;
+        let cg_opt = c_ref.geom.cosserat_geom.as_deref();
+        let mut coss_ws = if let Some(cg) = cg_opt {
+            let active_coss = c_ref.geom.needs_cosserat_3d
+                || cosserat.is_some()
+                || any_cosserat_hinge_off_plane(
+                    pos,
+                    n,
+                    hot_nodes,
+                    inv_mt,
+                    hot_hinges,
+                    hd_frames,
+                    &body_rot,
+                );
+            if active_coss {
+                ensure_cosserat_state_with(cosserat, cg, pos, &body_rot);
+                Some(CosseratSubstepBuf::prepare(cg))
+            } else {
+                None
+            }
+        } else {
+            *cosserat = None;
+            None
         };
         let mut const_buoy = 0.0;
-        if HAS_WEBS || HAS_GRAVITY || has_bounds {
+        if HAS_GRAVITY || has_bounds {
             for i in 0..n {
                 let hn = &hot_nodes[i];
                 let cn = &cold_nodes[i];
-                if HAS_WEBS {
-                    inv_a_arr[i] = hn.inv_a;
-                    d_inv_arr[i] = hn.d_inv;
-                    inv_dm_arr[i] = cn.inv_dm;
-                }
                 if HAS_GRAVITY {
                     let g_eff = if env.gravity_ms2.is_finite() && env.gravity_ms2 > 0.0 {
                         env.gravity_ms2
@@ -8908,8 +14028,7 @@ impl Mechanics {
                     };
                     let f_b = rho * cn.vol_m3 * g_eff;
                     const_buoy += f_b;
-                    let net_g = f_b - hn.mi * g_eff;
-                    buoy_term[i] = if HAS_WEBS { net_g } else { net_g * cn.inv_dm };
+                    net_g_force[i] = f_b - hn.mi * g_eff;
                 }
                 if has_bounds {
                     let r_i = if any_hydro && hn.is_hydro {
@@ -8936,7 +14055,6 @@ impl Mechanics {
 
         let half_rho_par = 0.5 * rho * CD_PAR;
         let half_rho_perp = 0.5 * rho * CD_PERP;
-        let inv_mt = c_ref.inv_total_mass;
 
         let mut ext_force = [[0.0f64; 3]; ECAP];
         let mut web_geom: [(usize, usize, usize, f64, [f64; 3]); WCAP] =
@@ -8971,6 +14089,11 @@ impl Mechanics {
                     *substep_guard_entries = init_ge;
                     *substep_clamp_count = init_sc;
                     *substep_nonfinite_recoveries = init_nf;
+                    *hd_runtime_fallbacks = init_hd_fb;
+                    *cosserat = init_coss;
+                    if let (Some(dst), Some(src)) = (audit.as_deref_mut(), init_audit) {
+                        *dst = src;
+                    }
                     return false;
                 }
             } else if !use_air
@@ -8989,10 +14112,6 @@ impl Mechanics {
         }
 
         for sub in 0..N_SUB {
-            if has_bounds {
-                last_normal = 0.0;
-            }
-
             if sub == 0 || sub == 2 {
                 resolve_substep_tangents_scalar(
                     n,
@@ -9031,26 +14150,7 @@ impl Mechanics {
                         }
                     }
                     for i in 0..n {
-                        let hn = &hot_nodes[i];
-                        let cn = &cold_nodes[i];
-                        let mw = m_web[i];
-                        if mw > 0.0 {
-                            let cyl_added = if hn.is_hydro {
-                                hydro_rft(cn, radii[i], rho, mu).1
-                            } else {
-                                rho * cn.cyl_added_per_rho
-                            };
-                            let alpha = select_max(hn.mi + cyl_added + mw + h * cn.c_perp, 1e-18);
-                            let inv_a = 1.0 / alpha;
-                            let inv_b = hn.inv_a + hn.d_inv;
-                            inv_a_arr[i] = inv_a;
-                            d_inv_arr[i] = inv_b - inv_a;
-                            inv_dm_arr[i] = h / select_max(hn.mi + cyl_added + mw, 1e-18);
-                        } else {
-                            inv_a_arr[i] = hn.inv_a;
-                            d_inv_arr[i] = hn.d_inv;
-                            inv_dm_arr[i] = cn.inv_dm;
-                        }
+                        mw_arr[i] = m_web[i];
                     }
                 }
             }
@@ -9097,301 +14197,253 @@ impl Mechanics {
                 }
             }
 
-            // 2. Semi-implicit RFT viscous + quadratic anisotropic drag + Archimedes buoyancy prediction.
+            let mut near_floor = false;
             for i in 0..n {
                 old_pos[i] = pos[i];
+                if has_bounds
+                    && env.ground_z_m.is_finite()
+                    && z_floor_arr[i].is_finite()
+                    && old_pos[i][2] <= z_floor_arr[i] + 1e-6
+                {
+                    near_floor = true;
+                }
+            }
+            if audit.is_some() {
+                v_sub0[..n].copy_from_slice(vel);
+            }
+
+            // 2. Unified semi-implicit RFT + quadratic anisotropic drag + Archimedes prediction.
+            let h2 = h * h;
+            for i in 0..n {
                 let hn = &hot_nodes[i];
+                let cn = &cold_nodes[i];
                 let t = tangents[i];
-                let mut v_pre = vel[i];
-                if HAS_WEBS {
-                    let fx = ext_force[i][0] * h;
-                    let fy = ext_force[i][1] * h;
-                    let fz = ext_force[i][2] * h;
-                    let ia = inv_a_arr[i];
-                    let k = d_inv_arr[i] * (t[0] * fx + t[1] * fy + t[2] * fz);
-                    v_pre[0] += ia * fx + k * t[0];
-                    v_pre[1] += ia * fy + k * t[1];
-                    v_pre[2] += ia * fz + k * t[2];
-                }
-                if HAS_GRAVITY {
-                    v_pre[2] += if HAS_WEBS {
-                        buoy_term[i] * inv_dm_arr[i]
-                    } else {
-                        buoy_term[i]
-                    };
-                }
-                let rel = sub3(v_pre, flow);
+                let mw = if HAS_WEBS { mw_arr[i] } else { 0.0 };
+                let (c_par0, c_perp0, cyl_added, area) = if HAS_WEBS && hn.is_hydro {
+                    let (cp, ca, ar) = hydro_rft(cn, radii[i], rho, mu);
+                    (cp, 2.0 * cp, ca, ar)
+                } else {
+                    (cn.c_par, cn.c_perp, cn.cyl_added, cn.area)
+                };
+                let m_par = hn.mi;
+                let m_perp = hn.mi + cyl_added + mw;
+                let rel = sub3(vel[i], flow);
                 let v_par_s = dot3(rel, t);
                 let v_par = [v_par_s * t[0], v_par_s * t[1], v_par_s * t[2]];
                 let v_perp = sub3(rel, v_par);
                 let sp_par = v_par_s.abs();
                 let vp2 = dot3(v_perp, v_perp);
                 let sp_perp = if vp2 > 0.0 { libm::sqrt(vp2) } else { 0.0 };
-                let (d_par, d_perp) = if HAS_WEBS {
-                    let cn = &cold_nodes[i];
-                    let inv_dm = inv_dm_arr[i];
-                    let area = cn.area;
-                    (
-                        1.0 + (cn.c_par + half_rho_par * area * sp_par) * inv_dm,
-                        1.0 + (cn.c_perp + half_rho_perp * area * sp_perp) * inv_dm,
-                    )
-                } else {
-                    (
-                        hn.c_par_dm + hn.c_q_par_dm * sp_par,
-                        hn.c_perp_dm + hn.c_q_perp_dm * sp_perp,
-                    )
+                let c_q_par = half_rho_par * area * sp_par;
+                let c_q_perp = half_rho_perp * area * sp_perp;
+                let inv_b_w = 1.0 / select_max(m_par + h * c_par0, 1e-18);
+                let inv_a_w = 1.0 / select_max(m_perp + h * c_perp0, 1e-18);
+                weff_arr[i] = NodeWeff {
+                    inv_a: inv_a_w,
+                    d_inv: inv_b_w - inv_a_w,
+                    t,
+                    has_mat: false,
+                    mat: [[0.0; 3]; 3],
                 };
-                let inv_pp = 1.0 / (d_par * d_perp);
-                let s_par = d_perp * inv_pp;
-                let s_perp = d_par * inv_pp;
-                pos[i][0] += h * (flow[0] + v_par[0] * s_par + v_perp[0] * s_perp);
-                pos[i][1] += h * (flow[1] + v_par[1] * s_par + v_perp[1] * s_perp);
-                pos[i][2] += h * (flow[2] + v_par[2] * s_par + v_perp[2] * s_perp);
+                let q_par = m_par / select_max(m_par + h * c_q_par, 1e-18);
+                let q_perp = m_perp / select_max(m_perp + h * c_q_perp, 1e-18);
+                let s_par = (m_par * inv_b_w) * q_par;
+                let s_perp = (m_perp * inv_a_w) * q_perp;
+                let gz_force = if HAS_GRAVITY { net_g_force[i] } else { 0.0 };
+                let f_tot = if HAS_WEBS {
+                    [ext_force[i][0], ext_force[i][1], ext_force[i][2] + gz_force]
+                } else {
+                    [0.0, 0.0, gz_force]
+                };
+                f_ext_audit[i] = f_tot;
+                let wf = if HAS_WEBS || HAS_GRAVITY {
+                    weff_arr[i].apply(f_tot)
+                } else {
+                    [0.0; 3]
+                };
+                dp_free[i] = [
+                    h * (flow[0] + v_par[0] * s_par + v_perp[0] * s_perp) + h2 * wf[0],
+                    h * (flow[1] + v_par[1] * s_par + v_perp[1] * s_perp) + h2 * wf[1],
+                    h * (flow[2] + v_par[2] * s_par + v_perp[2] * s_perp) + h2 * wf[2],
+                ];
             }
 
-            let plane_n = if use_planar_motor {
-                Self::project_planar_body_momentum_neutral(pos, hot_nodes, n, inv_mt, &body_rot)
-            } else {
-                [0.0, 0.0, 1.0]
-            };
-
-            // 3. Live nonlinear Hybrid Palindromic SGS4:
-            //    F = P_Js * L_s * P_Jh * L_h * P_Je * L_e;
-            //    F* = L_e* * P_Je * L_h* * P_Jh * L_s* * P_Js.
-            Self::solve_pelagic_edges::<HAS_WEBS, false, false>(
-                n,
-                hot_nodes,
-                &tangents[..n],
-                &inv_a_arr,
-                &d_inv_arr,
-                &target_len[..n],
-                len_comp,
-                pos,
-                &mut acc[..n],
-            );
-            if has_hub_edges {
-                for a in &mut acc[..n] {
-                    *a = [0.0; 3];
-                }
-                Self::solve_pelagic_edges::<HAS_WEBS, false, true>(
-                    n,
-                    hot_nodes,
-                    &tangents[..n],
-                    &inv_a_arr,
-                    &d_inv_arr,
-                    &target_len[..n],
-                    len_comp,
-                    pos,
-                    &mut acc[..n],
-                );
+            let mut sub_grounded = near_floor;
+            if !sub_grounded && has_bounds && env.ground_z_m.is_finite() {
                 for i in 0..n {
-                    pos[i][0] += acc[i][0];
-                    pos[i][1] += acc[i][1];
-                    pos[i][2] += acc[i][2];
-                }
-            }
-            Self::solve_pelagic_hinges::<HAS_WEBS, false, false>(
-                hot_hinges,
-                hot_nodes,
-                &tangents[..n],
-                &inv_a_arr,
-                &d_inv_arr,
-                hinge_comp,
-                use_planar_motor,
-                plane_n,
-                &body_rot,
-                pos,
-                &mut acc[..n],
-            );
-            if has_jacobi_hinges {
-                for a in &mut acc[..n] {
-                    *a = [0.0; 3];
-                }
-                Self::solve_pelagic_hinges::<HAS_WEBS, false, true>(
-                    hot_hinges,
-                    hot_nodes,
-                    &tangents[..n],
-                    &inv_a_arr,
-                    &d_inv_arr,
-                    hinge_comp,
-                    use_planar_motor,
-                    plane_n,
-                    &body_rot,
-                    pos,
-                    &mut acc[..n],
-                );
-                for i in 0..n {
-                    pos[i][0] += acc[i][0];
-                    pos[i][1] += acc[i][1];
-                    pos[i][2] += acc[i][2];
-                }
-            }
-            if !cross_struts.is_empty() {
-                Self::solve_pelagic_struts_cold::<false, false>(
-                    cross_struts,
-                    &strut_targets,
-                    n_cached_struts,
-                    &target_len[..n],
-                    hot_hinges,
-                    hinge_meta,
-                    hot_nodes,
-                    &tangents[..n],
-                    &inv_a_arr[..ECAP.min(n)],
-                    &d_inv_arr[..ECAP.min(n)],
-                    HAS_WEBS,
-                    strut_comp,
-                    any_hydro,
-                    pos,
-                    &mut acc[..n],
-                );
-                if has_jacobi_struts {
-                    for a in &mut acc[..n] {
-                        *a = [0.0; 3];
+                    if z_floor_arr[i].is_finite() && (old_pos[i][2] + dp_free[i][2]) < z_floor_arr[i] {
+                        sub_grounded = true;
+                        break;
                     }
-                    Self::solve_pelagic_struts_cold::<false, true>(
+                }
+            }
+
+            if use_planar_motor && coss_ws.is_none() {
+                if let Some(cg) = cg_opt {
+                    if sub_grounded
+                        || any_cosserat_hinge_off_plane(
+                            &old_pos[..n],
+                            n,
+                            hot_nodes,
+                            inv_mt,
+                            hot_hinges,
+                            hd_frames,
+                            &body_rot,
+                        )
+                    {
+                        ensure_cosserat_state_with(cosserat, cg, &old_pos[..n], &body_rot);
+                        coss_ws = Some(CosseratSubstepBuf::prepare(cg));
+                    }
+                }
+            }
+
+            let mut dp_free_raw = [[0.0f64; 3]; CAP];
+            let mut projected_planar_dp = false;
+            if !sub_grounded && use_planar_motor && coss_ws.is_none() {
+                dp_free_raw[..n].copy_from_slice(&dp_free[..n]);
+                projected_planar_dp = true;
+                let mut pos_pred = [[0.0f64; 3]; CAP];
+                for i in 0..n {
+                    pos_pred[i] = [
+                        old_pos[i][0] + dp_free[i][0],
+                        old_pos[i][1] + dp_free[i][1],
+                        old_pos[i][2] + dp_free[i][2],
+                    ];
+                }
+                let _ = Self::project_planar_body_momentum_neutral(
+                    &mut pos_pred[..n],
+                    hot_nodes,
+                    n,
+                    inv_mt,
+                    &body_rot,
+                );
+                for i in 0..n {
+                    dp_free[i] = sub3(pos_pred[i], old_pos[i]);
+                }
+            }
+
+            // 3. Common-configuration `Proto 3` substep solver (`old_pos`).
+            let mut sub_audit_snap = None;
+            let mut sub_hd_fb_snap = 0u64;
+            if !sub_grounded {
+                sub_audit_snap = audit.as_deref().copied();
+                sub_hd_fb_snap = *hd_runtime_fallbacks;
+            }
+            loop {
+                if sub_grounded && coss_ws.is_none() && use_planar_motor {
+                    if let Some(cg) = cg_opt {
+                        ensure_cosserat_state_with(cosserat, cg, &old_pos[..n], &body_rot);
+                        coss_ws = Some(CosseratSubstepBuf::prepare(cg));
+                    }
+                }
+                if let (Some(cg), Some(cs), Some(cws)) =
+                    (cg_opt, cosserat.as_deref(), coss_ws.as_mut())
+                {
+                    cws.begin_substep(cg, cs, &old_pos[..n], h, |_, _| mu);
+                }
+                let coss_arg = match (cg_opt, coss_ws.as_mut()) {
+                    (Some(cg), Some(cws)) => Some((cg, cws)),
+                    _ => None,
+                };
+                if sub_grounded {
+                    last_normal = Self::solve_grounded_proto3_substep::<CAP, HCAP, true>(
+                        n,
+                        k_grounded,
+                        h,
+                        inv_h,
+                        inv_h2,
+                        len_comp,
+                        hinge_comp,
+                        strut_comp,
+                        any_hydro,
+                        ground_mu,
+                        use_planar_motor,
+                        has_hub_edges,
+                        has_jacobi_hinges,
+                        has_jacobi_struts,
+                        &body_rot,
+                        inv_mt,
+                        hot_nodes,
+                        hot_hinges,
+                        hd_frames,
+                        &hd_basis[..hot_hinges.len()],
+                        coss_arg,
+                        hd_runtime_fallbacks,
+                        hinge_meta,
                         cross_struts,
                         &strut_targets,
                         n_cached_struts,
                         &target_len[..n],
-                        hot_hinges,
-                        hinge_meta,
-                        hot_nodes,
-                        &tangents[..n],
-                        &inv_a_arr[..ECAP.min(n)],
-                        &d_inv_arr[..ECAP.min(n)],
-                        HAS_WEBS,
-                        strut_comp,
-                        any_hydro,
+                        &z_floor_arr[..n],
+                        &old_pos[..n],
+                        &dp_free[..n],
+                        &weff_arr[..n],
+                        &f_ext_audit[..n],
                         pos,
-                        &mut acc[..n],
+                        audit.as_deref_mut(),
                     );
-                    for i in 0..n {
-                        pos[i][0] += acc[i][0];
-                        pos[i][1] += acc[i][1];
-                        pos[i][2] += acc[i][2];
-                    }
-                    for a in &mut acc[..n] {
-                        *a = [0.0; 3];
-                    }
-                    Self::solve_pelagic_struts_cold::<true, true>(
-                        cross_struts,
-                        &strut_targets,
-                        n_cached_struts,
-                        &target_len[..n],
-                        hot_hinges,
-                        hinge_meta,
-                        hot_nodes,
-                        &tangents[..n],
-                        &inv_a_arr[..ECAP.min(n)],
-                        &d_inv_arr[..ECAP.min(n)],
-                        HAS_WEBS,
-                        strut_comp,
-                        any_hydro,
-                        pos,
-                        &mut acc[..n],
-                    );
-                    for i in 0..n {
-                        pos[i][0] += acc[i][0];
-                        pos[i][1] += acc[i][1];
-                        pos[i][2] += acc[i][2];
-                    }
+                    break;
                 }
-                Self::solve_pelagic_struts_cold::<true, false>(
+                last_normal = Self::solve_grounded_proto3_substep::<CAP, HCAP, false>(
+                    n,
+                    k_grounded,
+                    h,
+                    inv_h,
+                    inv_h2,
+                    len_comp,
+                    hinge_comp,
+                    strut_comp,
+                    any_hydro,
+                    ground_mu,
+                    use_planar_motor,
+                    has_hub_edges,
+                    has_jacobi_hinges,
+                    has_jacobi_struts,
+                    &body_rot,
+                    inv_mt,
+                    hot_nodes,
+                    hot_hinges,
+                    hd_frames,
+                    &hd_basis[..hot_hinges.len()],
+                    coss_arg,
+                    hd_runtime_fallbacks,
+                    hinge_meta,
                     cross_struts,
                     &strut_targets,
                     n_cached_struts,
                     &target_len[..n],
-                    hot_hinges,
-                    hinge_meta,
-                    hot_nodes,
-                    &tangents[..n],
-                    &inv_a_arr[..ECAP.min(n)],
-                    &d_inv_arr[..ECAP.min(n)],
-                    HAS_WEBS,
-                    strut_comp,
-                    any_hydro,
+                    &z_floor_arr[..n],
+                    &old_pos[..n],
+                    &dp_free[..n],
+                    &weff_arr[..n],
+                    &f_ext_audit[..n],
                     pos,
-                    &mut acc[..n],
+                    audit.as_deref_mut(),
                 );
+                if !(has_bounds
+                    && env.ground_z_m.is_finite()
+                    && substep_induced_floor_contact(n, pos, &old_pos[..n], &z_floor_arr[..n]))
+                {
+                    break;
+                }
+                if let (Some(dst), Some(src)) = (audit.as_deref_mut(), sub_audit_snap) {
+                    *dst = src;
+                }
+                *hd_runtime_fallbacks = sub_hd_fb_snap;
+                if projected_planar_dp {
+                    dp_free[..n].copy_from_slice(&dp_free_raw[..n]);
+                }
+                sub_grounded = true;
             }
-            if has_jacobi_hinges {
-                for a in &mut acc[..n] {
-                    *a = [0.0; 3];
-                }
-                Self::solve_pelagic_hinges::<HAS_WEBS, true, true>(
-                    hot_hinges,
-                    hot_nodes,
-                    &tangents[..n],
-                    &inv_a_arr,
-                    &d_inv_arr,
-                    hinge_comp,
-                    use_planar_motor,
-                    plane_n,
-                    &body_rot,
-                    pos,
-                    &mut acc[..n],
-                );
-                for i in 0..n {
-                    pos[i][0] += acc[i][0];
-                    pos[i][1] += acc[i][1];
-                    pos[i][2] += acc[i][2];
-                }
-            }
-            Self::solve_pelagic_hinges::<HAS_WEBS, true, false>(
-                hot_hinges,
-                hot_nodes,
-                &tangents[..n],
-                &inv_a_arr,
-                &d_inv_arr,
-                hinge_comp,
-                use_planar_motor,
-                plane_n,
-                &body_rot,
-                pos,
-                &mut acc[..n],
-            );
-            if has_hub_edges {
-                for a in &mut acc[..n] {
-                    *a = [0.0; 3];
-                }
-                Self::solve_pelagic_edges::<HAS_WEBS, true, true>(
-                    n,
-                    hot_nodes,
-                    &tangents[..n],
-                    &inv_a_arr,
-                    &d_inv_arr,
-                    &target_len[..n],
-                    len_comp,
-                    pos,
-                    &mut acc[..n],
-                );
-                for i in 0..n {
-                    pos[i][0] += acc[i][0];
-                    pos[i][1] += acc[i][1];
-                    pos[i][2] += acc[i][2];
-                }
-            }
-            Self::solve_pelagic_edges::<HAS_WEBS, true, false>(
-                n,
-                hot_nodes,
-                &tangents[..n],
-                &inv_a_arr,
-                &d_inv_arr,
-                &target_len[..n],
-                len_comp,
-                pos,
-                &mut acc[..n],
-            );
 
-            // 3b & 4. Seabed/surface meniscus clamp + velocity derivation.
+            // 4. Seabed safety / surface meniscus clamp + velocity derivation + angular momentum audit.
             let mut fast_trip = false;
             for i in 0..n {
-                if has_bounds {
+                if !sub_grounded && has_bounds {
                     let z_floor = z_floor_arr[i];
-                    let z_ceil = z_ceil_arr[i];
-                    let mut pz_i = pos[i][2];
-                    let mut pz_fin = pz_i.is_finite();
-                    let mut old_fin = old_pos[i][2].is_finite();
+                    let pz_i = pos[i][2];
+                    let pz_fin = pz_i.is_finite();
+                    let old_fin = old_pos[i][2].is_finite();
                     let old_below = old_fin && old_pos[i][2] < z_floor;
                     if pz_fin && (pz_i < z_floor || old_below) {
                         let pen = if old_below {
@@ -9404,8 +14456,7 @@ impl Mechanics {
                         } else {
                             0.0
                         };
-                        pz_i = z_floor + up_dz;
-                        pos[i][2] = pz_i;
+                        pos[i][2] = z_floor + up_dz;
                         if old_below {
                             old_pos[i][2] = z_floor;
                         }
@@ -9423,10 +14474,14 @@ impl Mechanics {
                                 }
                             }
                         }
-                        pz_fin = pz_i.is_finite();
-                        old_fin = old_pos[i][2].is_finite();
                     }
-                    let old_above = old_fin && old_pos[i][2] > z_ceil;
+                }
+                if !use_air && env.sea_level_m.is_finite() {
+                    let z_floor = z_floor_arr[i];
+                    let z_ceil = z_ceil_arr[i];
+                    let pz_i = pos[i][2];
+                    let pz_fin = pz_i.is_finite();
+                    let old_above = old_pos[i][2].is_finite() && old_pos[i][2] > z_ceil;
                     if pz_fin
                         && (pz_i > z_ceil
                             || old_above
@@ -9441,6 +14496,11 @@ impl Mechanics {
                             *substep_guard_entries = init_ge;
                             *substep_clamp_count = init_sc;
                             *substep_nonfinite_recoveries = init_nf;
+                            *hd_runtime_fallbacks = init_hd_fb;
+                            *cosserat = init_coss;
+                            if let (Some(dst), Some(src)) = (audit.as_deref_mut(), init_audit) {
+                                *dst = src;
+                            }
                             return false;
                         }
                         let down_dz = if old_above {
@@ -9493,6 +14553,11 @@ impl Mechanics {
                     *substep_guard_entries = init_ge;
                     *substep_clamp_count = init_sc;
                     *substep_nonfinite_recoveries = init_nf;
+                    *hd_runtime_fallbacks = init_hd_fb;
+                    *cosserat = init_coss;
+                    if let (Some(dst), Some(src)) = (audit.as_deref_mut(), init_audit) {
+                        *dst = src;
+                    }
                     return false;
                 }
                 if grav_clamp && has_bounds {
@@ -9525,9 +14590,55 @@ impl Mechanics {
                         *substep_guard_entries = init_ge;
                         *substep_clamp_count = init_sc;
                         *substep_nonfinite_recoveries = init_nf;
+                        *hd_runtime_fallbacks = init_hd_fb;
+                        *cosserat = init_coss;
+                        if let (Some(dst), Some(src)) = (audit.as_deref_mut(), init_audit) {
+                            *dst = src;
+                        }
                         return false;
                     }
                 }
+            }
+            let mut sub_dl_spin = [0.0f64; 3];
+            if let (Some(cg), Some(cs), Some(cws)) =
+                (cg_opt, cosserat.as_deref_mut(), coss_ws.as_ref())
+            {
+                let (_l_perp, dl_spin_tot) =
+                    cws.finish_substep_and_lperp(cg, cs, pos, vel, hot_nodes, inv_h);
+                sub_dl_spin = dl_spin_tot;
+            }
+            if let Some(aud) = audit.as_deref_mut() {
+                let (mut cm0, mut cm1) = ([0.0f64; 3], [0.0f64; 3]);
+                for i in 0..n {
+                    let mi = hot_nodes[i].mi;
+                    cm0[0] += mi * old_pos[i][0];
+                    cm0[1] += mi * old_pos[i][1];
+                    cm0[2] += mi * old_pos[i][2];
+                    cm1[0] += mi * pos[i][0];
+                    cm1[1] += mi * pos[i][1];
+                    cm1[2] += mi * pos[i][2];
+                }
+                cm0[0] *= inv_mt;
+                cm0[1] *= inv_mt;
+                cm0[2] *= inv_mt;
+                cm1[0] *= inv_mt;
+                cm1[1] *= inv_mt;
+                cm1[2] *= inv_mt;
+                let (mut l_old, mut l_new) = ([0.0f64; 3], [0.0f64; 3]);
+                for i in 0..n {
+                    let mi = hot_nodes[i].mi;
+                    let lo = cross3(sub3(old_pos[i], cm0), scale3(v_sub0[i], mi));
+                    let ln = cross3(sub3(pos[i], cm1), scale3(vel[i], mi));
+                    l_old[0] += lo[0];
+                    l_old[1] += lo[1];
+                    l_old[2] += lo[2];
+                    l_new[0] += ln[0];
+                    l_new[1] += ln[1];
+                    l_new[2] += ln[2];
+                }
+                aud.total_delta_l_com[0] += (l_new[0] - l_old[0]) + sub_dl_spin[0];
+                aud.total_delta_l_com[1] += (l_new[1] - l_old[1]) + sub_dl_spin[1];
+                aud.total_delta_l_com[2] += (l_new[2] - l_old[2]) + sub_dl_spin[2];
             }
         }
 
@@ -9545,6 +14656,11 @@ impl Mechanics {
                 *substep_guard_entries = init_ge;
                 *substep_clamp_count = init_sc;
                 *substep_nonfinite_recoveries = init_nf;
+                *hd_runtime_fallbacks = init_hd_fb;
+                *cosserat = init_coss;
+                if let (Some(dst), Some(src)) = (audit.as_deref_mut(), init_audit) {
+                    *dst = src;
+                }
                 return false;
             }
         }
@@ -9617,7 +14733,8 @@ impl Mechanics {
         ground_z_m: f64,
         sea_level_m: f64,
     ) -> Option<(u32, u64)> {
-        if !(2..=INLINE_NODES).contains(&n)
+        if self.cosserat.is_some()
+            || !(2..=INLINE_NODES).contains(&n)
             || self.pos.len() < n
             || self.velocity.len() < n
             || self.radii.len() < n
@@ -9629,6 +14746,8 @@ impl Mechanics {
         if c.geom.pair_key_base == u32::MAX {
             return None;
         }
+        let gz_fin = ground_z_m.is_finite();
+        let mut near_floor = false;
         if c.geom.n_webs > 0 {
             if !sea_level_m.is_finite() || !(ground_z_m < sea_level_m) {
                 return None;
@@ -9644,10 +14763,13 @@ impl Mechanics {
                 {
                     return None;
                 }
+                if gz_fin && pz <= ground_z_m + r_i + 1e-6 {
+                    near_floor = true;
+                }
             }
-            return Some((c.geom.pair_key_base, c.geom.topo_sig));
+            let nf_bit = if near_floor { PAIR_KEY_NEAR_FLOOR_BIT } else { 0 };
+            return Some((c.geom.pair_key_base | nf_bit, c.geom.topo_sig));
         }
-        let gz_fin = ground_z_m.is_finite();
         let mut any_floor_pen = false;
         if !c.geom.any_hydro {
             if !(ground_z_m + 2.0 * c.geom.max_r0 < sea_level_m) {
@@ -9668,6 +14790,9 @@ impl Mechanics {
                 }
                 if gz_fin && pz < ground_z_m + r_i {
                     any_floor_pen = true;
+                }
+                if gz_fin && pz <= ground_z_m + r_i + 1e-6 {
+                    near_floor = true;
                 }
             }
         } else {
@@ -9693,12 +14818,16 @@ impl Mechanics {
                 if gz_fin && pz < ground_z_m + r_i {
                     any_floor_pen = true;
                 }
+                if gz_fin && pz <= ground_z_m + r_i + 1e-6 {
+                    near_floor = true;
+                }
             }
         }
         if any_floor_pen && !self.post_floor_lift_within_limit(n, ground_z_m, Some(sea_level_m)) {
             return None;
         }
-        Some((c.geom.pair_key_base, c.geom.topo_sig))
+        let nf_bit = if near_floor { PAIR_KEY_NEAR_FLOOR_BIT } else { 0 };
+        Some((c.geom.pair_key_base | nf_bit, c.geom.topo_sig))
     }
 
     /// Pack structural/single-medium compatibility key + exact ordered topology signature
@@ -9727,7 +14856,8 @@ impl Mechanics {
         {
             return None;
         }
-        if !(2..=INLINE_NODES).contains(&n)
+        if self.cosserat.is_some()
+            || !(2..=INLINE_NODES).contains(&n)
             || self.pos.len() < n
             || self.velocity.len() < n
             || self.radii.len() < n
@@ -9741,6 +14871,7 @@ impl Mechanics {
         }
         let z_min = sea_level_m - 1e-9;
         let mut any_floor_pen = false;
+        let mut near_floor = false;
         if c.geom.n_webs > 0 {
             let sl_fin = sea_level_m.is_finite();
             for i in 0..n {
@@ -9754,6 +14885,9 @@ impl Mechanics {
                 {
                     return None;
                 }
+                if pz <= ground_z_m + r_i + 1e-6 {
+                    near_floor = true;
+                }
             }
         } else if !c.geom.any_hydro {
             for i in 0..n {
@@ -9764,6 +14898,9 @@ impl Mechanics {
                 }
                 if pz < ground_z_m + r_i {
                     any_floor_pen = true;
+                }
+                if pz <= ground_z_m + r_i + 1e-6 {
+                    near_floor = true;
                 }
             }
         } else {
@@ -9781,13 +14918,17 @@ impl Mechanics {
                 if pz < ground_z_m + r_i {
                     any_floor_pen = true;
                 }
+                if pz <= ground_z_m + r_i + 1e-6 {
+                    near_floor = true;
+                }
             }
         }
         if c.geom.n_webs == 0 && any_floor_pen && !self.post_floor_lift_within_limit(n, ground_z_m, None)
         {
             return None;
         }
-        Some((c.geom.pair_key_base | (1u32 << 31), c.geom.topo_sig))
+        let nf_bit = if near_floor { PAIR_KEY_NEAR_FLOOR_BIT } else { 0 };
+        Some((c.geom.pair_key_base | (1u32 << 31) | nf_bit, c.geom.topo_sig))
     }
 
     /// Pre-scanned variant of [`Self::single_medium_pair_keys`] for Phase-5 prep where the
@@ -9801,13 +14942,13 @@ impl Mechanics {
         sea_level_m: f64,
         ground_mu: f64,
         gravity_ms2: f64,
-        wet_scan: Option<bool>,
+        wet_scan: Option<(bool, bool)>,
     ) -> Option<(u32, u64)> {
-        if !(gravity_ms2.is_finite() && gravity_ms2 > 0.0) {
+        if self.cosserat.is_some() || !(gravity_ms2.is_finite() && gravity_ms2 > 0.0) {
             return None;
         }
         if ground_mu == 0.0 && ground_z_m < sea_level_m {
-            if let Some(all_sub_valid) = wet_scan {
+            if let Some((all_sub_valid, near_floor)) = wet_scan {
                 if (2..=INLINE_NODES).contains(&n)
                     && self.pos.len() >= n
                     && self.velocity.len() >= n
@@ -9828,8 +14969,10 @@ impl Mechanics {
                             debug_assert_eq!(None, self.pelagic_pair_keys(g, n, ground_z_m, sea_level_m));
                             return None;
                         }
+                        let nf_bit = if near_floor { PAIR_KEY_NEAR_FLOOR_BIT } else { 0 };
                         if (df.pel_flags & 1) != 0 {
-                            let res = all_sub_valid.then_some((df.pair_key_base, df.topo_sig));
+                            let res =
+                                all_sub_valid.then_some((df.pair_key_base | nf_bit, df.topo_sig));
                             debug_assert_eq!(res, self.pelagic_pair_keys(g, n, ground_z_m, sea_level_m));
                             return res;
                         }
@@ -9838,7 +14981,7 @@ impl Mechanics {
                             && all_sub_valid
                             && (ground_z_m + 2.0 * df.max_r0 + 1e-9) < sea_level_m
                         {
-                            let res = Some((df.pair_key_base, df.topo_sig));
+                            let res = Some((df.pair_key_base | nf_bit, df.topo_sig));
                             debug_assert_eq!(res, self.pelagic_pair_keys(g, n, ground_z_m, sea_level_m));
                             return res;
                         }
@@ -10027,6 +15170,7 @@ impl Mechanics {
 
     #[cold]
     #[inline(never)]
+    #[allow(dead_code)]
     fn finish_post_step_so3_tails(
         cache: &mut MechanicsCache,
         cached_rot: &mut Option<Box<Mat3>>,
@@ -10133,6 +15277,7 @@ impl Mechanics {
     /// Prevalidated joint 2-body SSE2 `F64x2` pelagic CPG XPBD step for callers (`sim-life` Phase 5)
     /// that have already verified identical `pelagic_pair_key` values for the current tick.
     #[inline(always)]
+    #[allow(dead_code)]
     fn caches_match_for_batch(c0: &MechanicsCache, c1: &MechanicsCache) -> (usize, bool, bool) {
         let g0 = &*c0.geom;
         let g1 = &*c1.geom;
@@ -10169,58 +15314,10 @@ impl Mechanics {
         ([f64; 3], Option<f64>, f64, f64, f64),
         ([f64; 3], Option<f64>, f64, f64, f64),
     ) {
-        let (n, same_topo, has_webs) = match (m0.cache.as_deref(), m1.cache.as_deref()) {
-            (Some(c0), Some(c1)) => Self::caches_match_for_batch(c0, c1),
-            _ => (0, false, false),
-        };
-        let all_sub = !has_webs
-            && env0.ground_mu == 0.0
-            && env1.ground_mu == 0.0
-            && env0.ground_z_m < env0.sea_level_m
-            && env1.ground_z_m < env1.sea_level_m;
-        let all_land_air = !has_webs
-            && env0.ground_z_m.is_finite()
-            && env1.ground_z_m.is_finite()
-            && env0.ground_z_m >= env0.sea_level_m
-            && env1.ground_z_m >= env1.sea_level_m
-            && env0.ground_mu.is_finite()
-            && env0.ground_mu >= 0.0
-            && env1.ground_mu.is_finite()
-            && env1.ground_mu >= 0.0;
-        let use_air = all_land_air;
-        if !same_topo
-            || has_webs
-            || n < 2
-            || n > INLINE_NODES
-            || m0.pos.len() < n
-            || m1.pos.len() < n
-            || m0.velocity.len() < n
-            || m1.velocity.len() < n
-            || m0.radii.len() < n
-            || m1.radii.len() < n
-            || !(all_sub || all_land_air)
-            || !(env0.gravity_ms2.is_finite() && env0.gravity_ms2 > 0.0)
-            || !(env1.gravity_ms2.is_finite() && env1.gravity_ms2 > 0.0)
-        {
-            return (
-                m0.step_3d_driven_cpg_bounds(g0, cpg0, scale0, turn0, env0),
-                m1.step_3d_driven_cpg_bounds(g1, cpg1, scale1, turn1, env1),
-            );
-        }
-        let sc0: [f64; 8] = std::array::from_fn(|k| cpg0[k] * scale0);
-        let sc1: [f64; 8] = std::array::from_fn(|k| cpg1[k] * scale1);
-        m0.update_hinges_cpg(n, &sc0, turn0);
-        m1.update_hinges_cpg(n, &sc1, turn1);
-        let (mut res, breach_mask) = Self::step_3d_pelagic_pair_impl_checked::<0, 0, INLINE_NODES, false>(
-            m0, m1, n, &sc0, &sc1, env0, env1, use_air, true,
-        );
-        if (breach_mask & 1) != 0 {
-            res.0 = m0.step_3d_driven_cpg_general_fallback(n, &sc0, turn0, env0);
-        }
-        if (breach_mask & 2) != 0 {
-            res.1 = m1.step_3d_driven_cpg_general_fallback(n, &sc1, turn1, env1);
-        }
-        res
+        (
+            m0.step_3d_driven_cpg_bounds(g0, cpg0, scale0, turn0, env0),
+            m1.step_3d_driven_cpg_bounds(g1, cpg1, scale1, turn1, env1),
+        )
     }
 
     #[cfg(test)]
@@ -10335,213 +15432,17 @@ impl Mechanics {
         scratch: &mut QuadAvx2Scratch,
         use_avx2: bool,
     ) -> [([f64; 3], Option<f64>, f64, f64, f64); 4] {
-        #[cfg(not(target_arch = "x86_64"))]
         let _ = (scratch, use_avx2);
-        #[cfg(target_arch = "x86_64")]
-        if use_avx2 {
-            let (n, same_topo, has_webs, hinge_mode) = match (
-                m0.cache.as_deref(),
-                m1.cache.as_deref(),
-                m2.cache.as_deref(),
-                m3.cache.as_deref(),
-            ) {
-                (Some(c0), Some(c1), Some(c2), Some(c3)) => {
-                    let (n1, ok1, w1) = Self::caches_match_for_batch(c0, c1);
-                    let (_, ok2, w2) = Self::caches_match_for_batch(c0, c2);
-                    let (_, ok3, w3) = Self::caches_match_for_batch(c0, c3);
-                    let hm = if c0.geom.has_3d_rest {
-                        1u8
-                    } else {
-                        let u_mask = (c0.geom.pair_key_base >> 12) & 0xFFFF;
-                        if u_mask == 0 {
-                            0u8
-                        } else {
-                            let n_h = (c0.geom.pair_key_base >> 3) & 0x1F;
-                            if n_h > 0
-                                && n_h <= MAX_PAIR_HINGES as u32
-                                && u_mask == ((1u32 << n_h) - 1)
-                            {
-                                3u8
-                            } else {
-                                2u8
-                            }
-                        }
-                    };
-                    (n1, ok1 && ok2 && ok3, w1 && w2 && w3, hm)
-                }
-                _ => (0, false, false, 1),
-            };
-            let len_ok = same_topo
-                && (2..=INLINE_NODES).contains(&n)
-                && m0.pos.len() >= n && m1.pos.len() >= n && m2.pos.len() >= n && m3.pos.len() >= n
-                && m0.velocity.len() >= n && m1.velocity.len() >= n && m2.velocity.len() >= n && m3.velocity.len() >= n
-                && m0.radii.len() >= n && m1.radii.len() >= n && m2.radii.len() >= n && m3.radii.len() >= n;
-            let all_sub = env0.ground_mu == 0.0
-                && env1.ground_mu == 0.0
-                && env2.ground_mu == 0.0
-                && env3.ground_mu == 0.0
-                && env0.ground_z_m < env0.sea_level_m
-                && env1.ground_z_m < env1.sea_level_m
-                && env2.ground_z_m < env2.sea_level_m
-                && env3.ground_z_m < env3.sea_level_m;
-            let all_land_base = env0.ground_z_m.is_finite()
-                && env1.ground_z_m.is_finite()
-                && env2.ground_z_m.is_finite()
-                && env3.ground_z_m.is_finite()
-                && env0.ground_z_m >= env0.sea_level_m
-                && env1.ground_z_m >= env1.sea_level_m
-                && env2.ground_z_m >= env2.sea_level_m
-                && env3.ground_z_m >= env3.sea_level_m
-                && env0.ground_mu.is_finite()
-                && env0.ground_mu >= 0.0
-                && env1.ground_mu.is_finite()
-                && env1.ground_mu >= 0.0
-                && env2.ground_mu.is_finite()
-                && env2.ground_mu >= 0.0
-                && env3.ground_mu.is_finite()
-                && env3.ground_mu >= 0.0;
-            let all_land_air = !has_webs && all_land_base;
-            let all_land_air_webs = has_webs
-                && all_land_base
-                && env0.air.rho.is_finite() && env0.air.rho > 0.0
-                && env1.air.rho.is_finite() && env1.air.rho > 0.0
-                && env2.air.rho.is_finite() && env2.air.rho > 0.0
-                && env3.air.rho.is_finite() && env3.air.rho > 0.0
-                && env0.air.mu.is_finite() && env0.air.mu >= 0.0
-                && env1.air.mu.is_finite() && env1.air.mu >= 0.0
-                && env2.air.mu.is_finite() && env2.air.mu >= 0.0
-                && env3.air.mu.is_finite() && env3.air.mu >= 0.0;
-            let all_sub_webs = has_webs
-                && all_sub
-                && env0.water.rho.is_finite() && env0.water.rho > 0.0
-                && env1.water.rho.is_finite() && env1.water.rho > 0.0
-                && env2.water.rho.is_finite() && env2.water.rho > 0.0
-                && env3.water.rho.is_finite() && env3.water.rho > 0.0
-                && env0.water.mu.is_finite() && env0.water.mu >= 0.0
-                && env1.water.mu.is_finite() && env1.water.mu >= 0.0
-                && env2.water.mu.is_finite() && env2.water.mu >= 0.0
-                && env3.water.mu.is_finite() && env3.water.mu >= 0.0;
-            let use_air = all_land_air;
-            let grav_ok = env0.gravity_ms2.is_finite() && env0.gravity_ms2 > 0.0
-                && env1.gravity_ms2.is_finite() && env1.gravity_ms2 > 0.0
-                && env2.gravity_ms2.is_finite() && env2.gravity_ms2 > 0.0
-                && env3.gravity_ms2.is_finite() && env3.gravity_ms2 > 0.0;
-            let env_ok = !has_webs && (all_sub || all_land_air) && grav_ok;
-            if len_ok && (all_land_air_webs || all_sub_webs) && grav_ok {
-                let sc0: [f64; 8] = std::array::from_fn(|k| cpg0[k] * scale0);
-                let sc1: [f64; 8] = std::array::from_fn(|k| cpg1[k] * scale1);
-                let sc2: [f64; 8] = std::array::from_fn(|k| cpg2[k] * scale2);
-                let sc3: [f64; 8] = std::array::from_fn(|k| cpg3[k] * scale3);
-                if !m0.cache.as_deref().unwrap().yaw_valid {
-                    m0.ensure_initial_rot_cold(n);
-                }
-                if !m1.cache.as_deref().unwrap().yaw_valid {
-                    m1.ensure_initial_rot_cold(n);
-                }
-                if !m2.cache.as_deref().unwrap().yaw_valid {
-                    m2.ensure_initial_rot_cold(n);
-                }
-                if !m3.cache.as_deref().unwrap().yaw_valid {
-                    m3.ensure_initial_rot_cold(n);
-                }
-                let (mut res, fallback_mask) = unsafe {
-                    if scratch.prof_enabled {
-                        scratch.hinge_mode_quads[usize::from(hinge_mode) & 3] += 1;
-                    }
-                    match hinge_mode {
-                        0 => Self::step_3d_general_air_web_quad_impl_avx2::<0>(
-                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3, all_land_air_webs, &mut scratch.web,
-                        ),
-                        1 => Self::step_3d_general_air_web_quad_impl_avx2::<1>(
-                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3, all_land_air_webs, &mut scratch.web,
-                        ),
-                        3 => Self::step_3d_general_air_web_quad_impl_avx2::<3>(
-                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3, all_land_air_webs, &mut scratch.web,
-                        ),
-                        _ => Self::step_3d_general_air_web_quad_impl_avx2::<2>(
-                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3, all_land_air_webs, &mut scratch.web,
-                        ),
-                    }
-                };
-                if fallback_mask != 0 {
-                    scratch.general_fallback_lanes += (fallback_mask & 15).count_ones() as u64;
-                    if (fallback_mask & 1) != 0 {
-                        res[0] = m0.step_3d_driven_cpg_general_fallback(n, &sc0, turn0, env0);
-                    }
-                    if (fallback_mask & 2) != 0 {
-                        res[1] = m1.step_3d_driven_cpg_general_fallback(n, &sc1, turn1, env1);
-                    }
-                    if (fallback_mask & 4) != 0 {
-                        res[2] = m2.step_3d_driven_cpg_general_fallback(n, &sc2, turn2, env2);
-                    }
-                    if (fallback_mask & 8) != 0 {
-                        res[3] = m3.step_3d_driven_cpg_general_fallback(n, &sc3, turn3, env3);
-                    }
-                }
-                return res;
-            }
-            if len_ok && env_ok {
-                let sc0: [f64; 8] = std::array::from_fn(|k| cpg0[k] * scale0);
-                let sc1: [f64; 8] = std::array::from_fn(|k| cpg1[k] * scale1);
-                let sc2: [f64; 8] = std::array::from_fn(|k| cpg2[k] * scale2);
-                let sc3: [f64; 8] = std::array::from_fn(|k| cpg3[k] * scale3);
-                if !m0.cache.as_deref().unwrap().yaw_valid {
-                    m0.ensure_initial_rot_cold(n);
-                }
-                if !m1.cache.as_deref().unwrap().yaw_valid {
-                    m1.ensure_initial_rot_cold(n);
-                }
-                if !m2.cache.as_deref().unwrap().yaw_valid {
-                    m2.ensure_initial_rot_cold(n);
-                }
-                if !m3.cache.as_deref().unwrap().yaw_valid {
-                    m3.ensure_initial_rot_cold(n);
-                }
-                let (mut res, breach_mask) = unsafe {
-                    if scratch.prof_enabled {
-                        scratch.hinge_mode_quads[usize::from(hinge_mode) & 3] += 1;
-                    }
-                    match hinge_mode {
-                        0 => Self::step_3d_pelagic_quad_impl_avx2_checked::<0, 0, INLINE_NODES, false, 0>(
-                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3, use_air, true, &mut scratch.pelagic,
-                        ),
-                        1 => Self::step_3d_pelagic_quad_impl_avx2_checked::<0, 0, INLINE_NODES, false, 1>(
-                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3, use_air, true, &mut scratch.pelagic,
-                        ),
-                        _ => Self::step_3d_pelagic_quad_impl_avx2_checked::<0, 0, INLINE_NODES, false, 2>(
-                            m0, m1, m2, m3, n, &sc0, &sc1, &sc2, &sc3, turn0, turn1, turn2, turn3, env0, env1, env2, env3, use_air, true, &mut scratch.pelagic,
-                        ),
-                    }
-                };
-                if breach_mask != 0 {
-                    scratch.breach_fallback_lanes += (breach_mask & 15).count_ones() as u64;
-                    if (breach_mask & 1) != 0 {
-                        res[0] = m0.step_3d_driven_cpg_general_fallback(n, &sc0, turn0, env0);
-                    }
-                    if (breach_mask & 2) != 0 {
-                        res[1] = m1.step_3d_driven_cpg_general_fallback(n, &sc1, turn1, env1);
-                    }
-                    if (breach_mask & 4) != 0 {
-                        res[2] = m2.step_3d_driven_cpg_general_fallback(n, &sc2, turn2, env2);
-                    }
-                    if (breach_mask & 8) != 0 {
-                        res[3] = m3.step_3d_driven_cpg_general_fallback(n, &sc3, turn3, env3);
-                    }
-                }
-                return res;
-            }
-        }
-        let (r0, r1) = Self::step_3d_pelagic_pair_cpg_bounds_prevalidated(
-            m0, m1, g0, g1, cpg0, scale0, turn0, env0, cpg1, scale1, turn1, env1,
-        );
-        let (r2, r3) = Self::step_3d_pelagic_pair_cpg_bounds_prevalidated(
-            m2, m3, g2, g3, cpg2, scale2, turn2, env2, cpg3, scale3, turn3, env3,
-        );
-        [r0, r1, r2, r3]
+        [
+            m0.step_3d_driven_cpg_bounds(g0, cpg0, scale0, turn0, env0),
+            m1.step_3d_driven_cpg_bounds(g1, cpg1, scale1, turn1, env1),
+            m2.step_3d_driven_cpg_bounds(g2, cpg2, scale2, turn2, env2),
+            m3.step_3d_driven_cpg_bounds(g3, cpg3, scale3, turn3, env3),
+        ]
     }
 
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     fn refresh_web_geom_x2(
         webs: &[[u8; 3]],
         px: &[F64x2; INLINE_NODES],
@@ -10620,7 +15521,7 @@ impl Mechanics {
     }
 
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     fn accumulate_web_forces_x2(
         web_geom_v: &[(u8, u8, u8, F64x2, F64x2, [F64x2; 3])],
         vx: &[F64x2; INLINE_NODES],
@@ -10706,6 +15607,7 @@ impl Mechanics {
     }
 
     #[inline(always)]
+    #[allow(dead_code)]
     fn unpack_pair_vec(
         n: usize,
         vx: &[F64x2; INLINE_NODES],
@@ -10721,6 +15623,7 @@ impl Mechanics {
     }
 
     #[inline(always)]
+    #[allow(dead_code)]
     fn commit_dist_lane_scalar<const JACOBI: bool>(
         is_hi: bool,
         u_idx: usize,
@@ -10769,7 +15672,7 @@ impl Mechanics {
     }
 
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     fn step_pelagic_dist_lane_local<const JACOBI: bool>(
         u_idx: usize,
         v_idx: usize,
@@ -10816,7 +15719,7 @@ impl Mechanics {
 
     #[cold]
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     fn run_pelagic_dist_scalar_cold<const JACOBI: bool>(
         u_idx: usize,
         v_idx: usize,
@@ -10919,7 +15822,7 @@ impl Mechanics {
     }
 
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     fn step_pelagic_hinge_lane_local<const JACOBI: bool>(
         is_hi: bool,
         n: usize,
@@ -11008,7 +15911,7 @@ impl Mechanics {
 
     #[cold]
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     fn run_pelagic_hinge_scalar_cold<const JACOBI: bool>(
         n: usize,
         run0: bool,
@@ -11080,40 +15983,41 @@ impl Mechanics {
         }
     }
 
+    #[allow(dead_code)]
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn eval_pelagic_hinge_oop_mix_cold<const JACOBI: bool>(
-        oop_mask: i32,
+        _oop_mask: i32,
         a: usize,
         b: usize,
         c: usize,
         jw_v: F64x2,
-        comp_v: F64x2,
+        _comp_v: F64x2,
         target_v: F64x2,
-        na_v: [F64x2; 3],
-        u: [F64x2; 3],
-        v: [F64x2; 3],
-        inv_u2: F64x2,
-        inv_v2: F64x2,
-        w: [F64x2; 3],
+        _na_v: [F64x2; 3],
+        _u: [F64x2; 3],
+        _v: [F64x2; 3],
+        _inv_u2: F64x2,
+        _inv_v2: F64x2,
+        _w: [F64x2; 3],
         scale_v: F64x2,
-        inv_w: F64x2,
+        _inv_w: F64x2,
         inv_dm: F64x2,
         theta: F64x2,
         bh_dot_n: F64x2,
         wa_t: [F64x2; 3],
         wb_t: [F64x2; 3],
         wc_t: [F64x2; 3],
-        iaa: F64x2,
-        dia: F64x2,
-        iab: F64x2,
-        dib: F64x2,
-        iac: F64x2,
-        dic: F64x2,
-        ta: [F64x2; 3],
-        tb: [F64x2; 3],
-        tc: [F64x2; 3],
+        _iaa: F64x2,
+        _dia: F64x2,
+        _iab: F64x2,
+        _dib: F64x2,
+        _iac: F64x2,
+        _dic: F64x2,
+        _ta: [F64x2; 3],
+        _tb: [F64x2; 3],
+        _tc: [F64x2; 3],
         px: &mut [F64x2; INLINE_NODES],
         py: &mut [F64x2; INLINE_NODES],
         pz: &mut [F64x2; INLINE_NODES],
@@ -11121,57 +16025,29 @@ impl Mechanics {
         acc_y: &mut [F64x2; INLINE_NODES],
         acc_z: &mut [F64x2; INLINE_NODES],
     ) {
-        let mut handle_lane = |is_hi: bool, is_oop: bool| {
+        let mut handle_lane = |is_hi: bool| {
             let get = |x: F64x2| if is_hi { x.hi() } else { x.lo() };
-            let (lambda_t, wa, wb, wc) = if is_oop {
-                let Some(res) = Self::hinge_oop_delta_cold(
-                    [get(u[0]), get(u[1]), get(u[2])],
-                    [get(v[0]), get(v[1]), get(v[2])],
-                    get(inv_u2),
-                    get(inv_v2),
-                    [get(w[0]), get(w[1]), get(w[2])],
-                    get(inv_w),
-                    get(theta),
-                    [get(na_v[0]), get(na_v[1]), get(na_v[2])],
-                    get(target_v),
-                    get(comp_v),
-                    get(iaa),
-                    get(dia),
-                    get(iab),
-                    get(dib),
-                    get(iac),
-                    get(dic),
-                    [get(ta[0]), get(ta[1]), get(ta[2])],
-                    [get(tb[0]), get(tb[1]), get(tb[2])],
-                    [get(tc[0]), get(tc[1]), get(tc[2])],
-                ) else {
-                    return;
-                };
-                res
+            let err = get(theta) - get(target_v) * get(bh_dot_n);
+            let raw_lt = (-err * get(scale_v)) * get(inv_dm);
+            let wa = [get(wa_t[0]), get(wa_t[1]), get(wa_t[2])];
+            let wb = [get(wb_t[0]), get(wb_t[1]), get(wb_t[2])];
+            let wc = [get(wc_t[0]), get(wc_t[1]), get(wc_t[2])];
+            let lambda_t = if err.abs() <= 0.20 {
+                raw_lt
             } else {
-                let err = get(theta) - get(target_v) * get(bh_dot_n);
-                let raw_lt = (-err * get(scale_v)) * get(inv_dm);
-                let wa = [get(wa_t[0]), get(wa_t[1]), get(wa_t[2])];
-                let wb = [get(wb_t[0]), get(wb_t[1]), get(wb_t[2])];
-                let wc = [get(wc_t[0]), get(wc_t[1]), get(wc_t[2])];
-                let lambda_t = if err.abs() <= 0.20 {
-                    raw_lt
-                } else {
-                    capped_hinge_step_cold(raw_lt, wa, wb, wc)
-                };
-                (lambda_t, wa, wb, wc)
+                capped_hinge_step_cold(raw_lt, wa, wb, wc)
             };
             let s = if JACOBI { get(jw_v) * lambda_t } else { lambda_t };
             Self::commit_hinge_lane_scalar::<JACOBI>(
                 is_hi, a, b, c, s, wa, wb, wc, px, py, pz, acc_x, acc_y, acc_z,
             );
         };
-        handle_lane(false, (oop_mask & 1) != 0);
-        handle_lane(true, (oop_mask & 2) != 0);
+        handle_lane(false);
+        handle_lane(true);
     }
 
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     fn solve_pelagic_edges_x2<const REV: bool, const JACOBI: bool>(
         n: usize,
         hot0: &[HotNode],
@@ -11284,7 +16160,7 @@ impl Mechanics {
     }
 
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     fn solve_pelagic_hinges_x2<const REV: bool, const JACOBI: bool>(
         n: usize,
         n_h: usize,
@@ -11316,7 +16192,7 @@ impl Mechanics {
         let zero = F64x2::splat(0.0);
         let one = F64x2::splat(1.0);
         let two = F64x2::splat(2.0);
-        let half = F64x2::splat(0.5);
+        let _half = F64x2::splat(0.5);
         let pi = F64x2::splat(std::f64::consts::PI);
         let half_pi = F64x2::splat(std::f64::consts::FRAC_PI_2);
         let tau = F64x2::splat(std::f64::consts::TAU);
@@ -11747,11 +16623,8 @@ impl Mechanics {
                         let t_arg = w_len.vmul(inv_da).vclamp01();
                         let theta_p = two.vmul(fast_atan_01_x2(t_arg));
                         let theta = F64x2::vselect(uv_ge0, theta_p, pi.vsub(theta_p));
-                        let oop = uv_dot
-                            .vgt(zero)
-                            .vand(w2.vlt(tol02.vmul(u2v2)))
-                            .vand(bh_dot_n.vabs().vlt(half))
-                            .movemask();
+                        let _ = tol02;
+                        let oop = 0i32;
                         if oop != 0 {
                             let inv_u2v2 = one.vdiv(u2v2);
                             let inv_u2 = v2.vmul(inv_u2v2);
@@ -11811,7 +16684,7 @@ impl Mechanics {
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     fn solve_pelagic_struts_x2<const REV: bool, const JACOBI: bool>(
         struts: &[CrossStrut],
         struts1: &[CrossStrut],
@@ -11925,7 +16798,7 @@ impl Mechanics {
 
     #[cold]
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     fn clamp_pelagic_pair_lane_cold(
         is_hi: bool,
         n: usize,
@@ -12043,6 +16916,7 @@ impl Mechanics {
     }
 
     #[inline(never)]
+    #[allow(dead_code)]
     fn step_3d_pelagic_pair_impl_checked<
         const ECAP: usize,
         const WCAP: usize,
@@ -12169,9 +17043,20 @@ impl Mechanics {
         let zero = F64x2::splat(0.0);
         let one = F64x2::splat(1.0);
         let hv = F64x2::splat(h);
+        let h2v = hv.vmul(hv);
+        let tol18 = F64x2::splat(1e-18);
         let inv_hv = F64x2::splat(inv_h);
         let inv_h2v = F64x2::splat(inv_h2);
         let len_comp_v = F64x2::splat(len_comp);
+        let g0_ok = env0.gravity_ms2.is_finite() && env0.gravity_ms2 > 0.0;
+        let g1_ok = env1.gravity_ms2.is_finite() && env1.gravity_ms2 > 0.0;
+        let g0_eff = if g0_ok { env0.gravity_ms2 } else { 0.0 };
+        let g1_eff = if g1_ok { env1.gravity_ms2 } else { 0.0 };
+        let has_grav_mask = F64x2::new(
+            if g0_ok { 1.0 } else { 0.0 },
+            if g1_ok { 1.0 } else { 0.0 },
+        )
+        .vgt(zero);
         let inv_mt_v = F64x2::new(inv_mt0, inv_mt1);
         let flow_vx = F64x2::new(flow0[0], flow1[0]);
         let flow_vy = F64x2::new(flow0[1], flow1[1]);
@@ -12200,6 +17085,7 @@ impl Mechanics {
         let mut c_q_par_v = [zero; NCAP];
         let mut c_perp_v = [zero; NCAP];
         let mut c_q_perp_v = [zero; NCAP];
+        let mut m_perp_v = [zero; NCAP];
         let rho_v = F64x2::new(rho0, rho1);
         let mut web_area_v = [zero; ECAP];
         let mut web_cpar_v = [zero; ECAP];
@@ -12305,22 +17191,21 @@ impl Mechanics {
                 };
                 base_cyl_v[i] = F64x2::new(cyl0, cyl1);
             } else {
-                c_par_v[i] = F64x2::new(hn0.c_par_dm, hn1.c_par_dm);
-                c_q_par_v[i] = F64x2::new(hn0.c_q_par_dm, hn1.c_q_par_dm);
-                c_perp_v[i] = F64x2::new(hn0.c_perp_dm, hn1.c_perp_dm);
-                c_q_perp_v[i] = F64x2::new(hn0.c_q_perp_dm, hn1.c_q_perp_dm);
+                let hra0 = 0.5 * rho0 * cn0.area;
+                let hra1 = 0.5 * rho1 * cn1.area;
+                c_par_v[i] = F64x2::new(cn0.c_par, cn1.c_par);
+                c_q_par_v[i] = F64x2::new(hra0 * CD_PAR, hra1 * CD_PAR);
+                c_perp_v[i] = F64x2::new(cn0.c_perp, cn1.c_perp);
+                c_q_perp_v[i] = F64x2::new(hra0 * CD_PERP, hra1 * CD_PERP);
+                m_perp_v[i] = mi.vadd(F64x2::new(cn0.cyl_added, cn1.cyl_added));
             }
-            let fb0 = rho0 * cn0.vol_m3 * env0.gravity_ms2;
-            let fb1 = rho1 * cn1.vol_m3 * env1.gravity_ms2;
+            let fb0 = rho0 * cn0.vol_m3 * g0_eff;
+            let fb1 = rho1 * cn1.vol_m3 * g1_eff;
             const_buoy0 += fb0;
             const_buoy1 += fb1;
-            let ng0 = fb0 - hn0.mi * env0.gravity_ms2;
-            let ng1 = fb1 - hn1.mi * env1.gravity_ms2;
-            buoy_v[i] = if HAS_WEBS {
-                F64x2::new(ng0, ng1)
-            } else {
-                F64x2::new(ng0 * cn0.inv_dm, ng1 * cn1.inv_dm)
-            };
+            let ng0 = fb0 - hn0.mi * g0_eff;
+            let ng1 = fb1 - hn1.mi * g1_eff;
+            buoy_v[i] = F64x2::new(ng0, ng1);
             let r0_i = if any_hydro0 && hn0.is_hydro { rad0[i] } else { cn0.r0 };
             let r1_i = if any_hydro1 && hn1.is_hydro { rad1[i] } else { cn1.r0 };
             r_cur_v[i] = F64x2::new(r0_i, r1_i);
@@ -12680,10 +17565,10 @@ impl Mechanics {
                 let tx = tx_v[i];
                 let ty = ty_v[i];
                 let tz = tz_v[i];
-                let mut vxi = vx[i];
-                let mut vyi = vy[i];
-                let mut vzi = vz[i];
                 if HAS_WEBS {
+                    let mut vxi = vx[i];
+                    let mut vyi = vy[i];
+                    let mut vzi = vz[i];
                     let (fx, fy, fz) = (fx_v[i].vmul(hv), fy_v[i].vmul(hv), fz_v[i].vmul(hv));
                     let ia = inv_a_v[i];
                     let di = d_inv_v[i];
@@ -12692,46 +17577,81 @@ impl Mechanics {
                     vyi = vyi.vadd(ia.vmul(fy).vadd(k.vmul(ty)));
                     vzi = vzi.vadd(ia.vmul(fz).vadd(k.vmul(tz)));
                     vzi = vzi.vadd(buoy_v[i].vmul(inv_dm_v[i]));
-                } else {
-                    vzi = vzi.vadd(buoy_v[i]);
-                }
-                let rx = vxi.vsub(flow_vx);
-                let ry = vyi.vsub(flow_vy);
-                let rz = vzi.vsub(flow_vz);
-                let v_par_s = dot3_x2([rx, ry, rz], [tx, ty, tz]);
-                let vpx = v_par_s.vmul(tx);
-                let vpy = v_par_s.vmul(ty);
-                let vpz = v_par_s.vmul(tz);
-                let ppx = rx.vsub(vpx);
-                let ppy = ry.vsub(vpy);
-                let ppz = rz.vsub(vpz);
-                let sp_par = v_par_s.vabs();
-                let vp2 = dot3_x2([ppx, ppy, ppz], [ppx, ppy, ppz]);
-                let sp_perp = F64x2::vselect(vp2.vgt(zero), vp2.vsqrt(), zero);
-                let (d_par, d_perp) = if HAS_WEBS {
+                    let rx = vxi.vsub(flow_vx);
+                    let ry = vyi.vsub(flow_vy);
+                    let rz = vzi.vsub(flow_vz);
+                    let v_par_s = dot3_x2([rx, ry, rz], [tx, ty, tz]);
+                    let vpx = v_par_s.vmul(tx);
+                    let vpy = v_par_s.vmul(ty);
+                    let vpz = v_par_s.vmul(tz);
+                    let ppx = rx.vsub(vpx);
+                    let ppy = ry.vsub(vpy);
+                    let ppz = rz.vsub(vpz);
+                    let sp_par = v_par_s.vabs();
+                    let vp2 = dot3_x2([ppx, ppy, ppz], [ppx, ppy, ppz]);
+                    let sp_perp = F64x2::vselect(vp2.vgt(zero), vp2.vsqrt(), zero);
                     let inv_dm = inv_dm_v[i];
                     let area = web_area_v[i];
                     let cp = web_cpar_v[i];
                     let cq = web_cperp_v[i];
-                    (
-                        one.vadd(cp.vadd(half_rho_par.vmul(area).vmul(sp_par)).vmul(inv_dm)),
-                        one.vadd(cq.vadd(half_rho_perp.vmul(area).vmul(sp_perp)).vmul(inv_dm)),
-                    )
+                    let d_par = one.vadd(cp.vadd(half_rho_par.vmul(area).vmul(sp_par)).vmul(inv_dm));
+                    let d_perp = one.vadd(cq.vadd(half_rho_perp.vmul(area).vmul(sp_perp)).vmul(inv_dm));
+                    let inv_pp = one.vdiv(d_par.vmul(d_perp));
+                    let s_par = d_perp.vmul(inv_pp);
+                    let s_perp = d_par.vmul(inv_pp);
+                    let dpx = hv.vmul(flow_vx.vadd(vpx.vmul(s_par)).vadd(ppx.vmul(s_perp)));
+                    let dpy = hv.vmul(flow_vy.vadd(vpy.vmul(s_par)).vadd(ppy.vmul(s_perp)));
+                    let dpz = hv.vmul(flow_vz.vadd(vpz.vmul(s_par)).vadd(ppz.vmul(s_perp)));
+                    px[i] = px[i].vadd(dpx);
+                    py[i] = py[i].vadd(dpy);
+                    pz[i] = pz[i].vadd(dpz);
                 } else {
-                    (
-                        c_par_v[i].vadd(c_q_par_v[i].vmul(sp_par)),
-                        c_perp_v[i].vadd(c_q_perp_v[i].vmul(sp_perp)),
-                    )
-                };
-                let inv_pp = one.vdiv(d_par.vmul(d_perp));
-                let s_par = d_perp.vmul(inv_pp);
-                let s_perp = d_par.vmul(inv_pp);
-                let dpx = hv.vmul(flow_vx.vadd(vpx.vmul(s_par)).vadd(ppx.vmul(s_perp)));
-                let dpy = hv.vmul(flow_vy.vadd(vpy.vmul(s_par)).vadd(ppy.vmul(s_perp)));
-                let dpz = hv.vmul(flow_vz.vadd(vpz.vmul(s_par)).vadd(ppz.vmul(s_perp)));
-                px[i] = px[i].vadd(dpx);
-                py[i] = py[i].vadd(dpy);
-                pz[i] = pz[i].vadd(dpz);
+                    let rx = vx[i].vsub(flow_vx);
+                    let ry = vy[i].vsub(flow_vy);
+                    let rz = vz[i].vsub(flow_vz);
+                    let v_par_s = dot3_x2([rx, ry, rz], [tx, ty, tz]);
+                    let vpx = v_par_s.vmul(tx);
+                    let vpy = v_par_s.vmul(ty);
+                    let vpz = v_par_s.vmul(tz);
+                    let ppx = rx.vsub(vpx);
+                    let ppy = ry.vsub(vpy);
+                    let ppz = rz.vsub(vpz);
+                    let sp_par = v_par_s.vabs();
+                    let vp2 = dot3_x2([ppx, ppy, ppz], [ppx, ppy, ppz]);
+                    let sp_perp = F64x2::vselect(vp2.vgt(zero), vp2.vsqrt(), zero);
+                    let m_par = mi_v[i];
+                    let m_perp = m_perp_v[i];
+                    let c_q_par = c_q_par_v[i].vmul(sp_par);
+                    let c_q_perp = c_q_perp_v[i].vmul(sp_perp);
+                    let den_bw = m_par.vadd(hv.vmul(c_par_v[i]));
+                    let den_aw = m_perp.vadd(hv.vmul(c_perp_v[i]));
+                    let inv_b_w = one.vdiv(F64x2::vselect(den_bw.vgt(tol18), den_bw, tol18));
+                    let inv_a_w = one.vdiv(F64x2::vselect(den_aw.vgt(tol18), den_aw, tol18));
+                    let d_inv_w = inv_b_w.vsub(inv_a_w);
+                    let den_qp = m_par.vadd(hv.vmul(c_q_par));
+                    let den_qn = m_perp.vadd(hv.vmul(c_q_perp));
+                    let q_par = m_par.vdiv(F64x2::vselect(den_qp.vgt(tol18), den_qp, tol18));
+                    let q_perp = m_perp.vdiv(F64x2::vselect(den_qn.vgt(tol18), den_qn, tol18));
+                    let s_par = m_par.vmul(inv_b_w).vmul(q_par);
+                    let s_perp = m_perp.vmul(inv_a_w).vmul(q_perp);
+                    let bz = buoy_v[i];
+                    let kz = d_inv_w.vmul(dot3_x2([tx, ty, tz], [zero, zero, bz]));
+                    let wfx = F64x2::vselect(has_grav_mask, inv_a_w.vmul(zero).vadd(kz.vmul(tx)), zero);
+                    let wfy = F64x2::vselect(has_grav_mask, inv_a_w.vmul(zero).vadd(kz.vmul(ty)), zero);
+                    let wfz = F64x2::vselect(has_grav_mask, inv_a_w.vmul(bz).vadd(kz.vmul(tz)), zero);
+                    let dpx = hv
+                        .vmul(flow_vx.vadd(vpx.vmul(s_par)).vadd(ppx.vmul(s_perp)))
+                        .vadd(h2v.vmul(wfx));
+                    let dpy = hv
+                        .vmul(flow_vy.vadd(vpy.vmul(s_par)).vadd(ppy.vmul(s_perp)))
+                        .vadd(h2v.vmul(wfy));
+                    let dpz = hv
+                        .vmul(flow_vz.vadd(vpz.vmul(s_par)).vadd(ppz.vmul(s_perp)))
+                        .vadd(h2v.vmul(wfz));
+                    px[i] = px[i].vadd(dpx);
+                    py[i] = py[i].vadd(dpy);
+                    pz[i] = pz[i].vadd(dpz);
+                }
             }
 
             // 3. Frozen-row hybrid Palindromic SGS4 in 2-lane `F64x2`.
@@ -13604,6 +18524,7 @@ impl Mechanics {
         )
     }
 
+    #[allow(dead_code)]
     #[inline(always)]
     fn apply_general_w<const HAS_WEBS: bool>(
         idx: usize,
@@ -13624,6 +18545,7 @@ impl Mechanics {
         }
     }
 
+    #[allow(dead_code)]
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn solve_general_edges<const HAS_WEBS: bool, const REV: bool, const JACOBI: bool>(
@@ -13754,29 +18676,35 @@ impl Mechanics {
         }
     }
 
+    #[allow(dead_code)]
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn solve_general_hinges_jac_3d_batch<const HAS_WEBS: bool>(
         hot_hinges: &[HotHinge],
+        hinge_meta: &[HingeMeta],
+        hd_frames: &[HdFrame],
+        hd_basis: &[HdTargetBasis],
+        mut coss: Option<(&CosseratGeom, &mut CosseratSubstepBuf)>,
+        hd_fallbacks: &mut u64,
         hinge_comp: f64,
+        use_planar_motor: bool,
+        plane_n: [f64; 3],
         body_rot: &Mat3,
         has_web: &[bool],
         w_inv: &[Mat3],
         tangents: &[[f64; 3]],
         inv_a_arr: &[f64],
         d_inv_arr: &[f64],
-        pos: &[[f64; 3]],
+        pos: &mut [[f64; 3]],
         acc: &mut [[f64; 3]],
     ) {
         let mut jac_idxs = [0usize; MAX_PAIR_HINGES];
         let mut n_jac = 0usize;
         for (idx_h, hg) in hot_hinges.iter().enumerate() {
-            if hg.jacobi_w < 0.999 {
-                if n_jac < MAX_PAIR_HINGES {
-                    jac_idxs[n_jac] = idx_h;
-                    n_jac += 1;
-                }
+            if hg.jacobi_w < 0.999 && n_jac < MAX_PAIR_HINGES {
+                jac_idxs[n_jac] = idx_h;
+                n_jac += 1;
             }
         }
         let mut start = 0usize;
@@ -13789,17 +18717,15 @@ impl Mechanics {
             let mut scales = [0.0f64; GENERAL_U3D_BATCH_CHUNK];
             let mut denom_angs = [0.0f64; GENERAL_U3D_BATCH_CHUNK];
             let mut denom_t_masses = [0.0f64; GENERAL_U3D_BATCH_CHUNK];
-            let mut w_das = [0.0f64; GENERAL_U3D_BATCH_CHUNK];
-            let mut w_dot_ns = [0.0f64; GENERAL_U3D_BATCH_CHUNK];
             let mut uv_ge0s = [false; GENERAL_U3D_BATCH_CHUNK];
-            let mut oop_geoms = [false; GENERAL_U3D_BATCH_CHUNK];
             let mut fast_oks = [false; GENERAL_U3D_BATCH_CHUNK];
             let mut wa_ts = [[0.0f64; 3]; GENERAL_U3D_BATCH_CHUNK];
             let mut wb_ts = [[0.0f64; 3]; GENERAL_U3D_BATCH_CHUNK];
             let mut wc_ts = [[0.0f64; 3]; GENERAL_U3D_BATCH_CHUNK];
 
             for j in 0..m {
-                let hg = &hot_hinges[jac_idxs[start + j]];
+                let idx_h = jac_idxs[start + j];
+                let hg = &hot_hinges[idx_h];
                 let (a, b, c) = (usize::from(hg.a), usize::from(hg.b), usize::from(hg.c));
                 let u = sub3(pos[a], pos[b]);
                 let v = sub3(pos[c], pos[b]);
@@ -13807,15 +18733,22 @@ impl Mechanics {
                 let v2 = dot3(v, v);
                 let u2v2 = u2 * v2;
                 let uv_ok = u2 >= 1e-24 && v2 >= 1e-24 && u2v2 >= 1e-48;
-                let n_arg = hg.n_active;
-                let is_planar = if uv_ok && !hg.unsigned_3d {
-                    let n2 = dot3(n_arg, n_arg);
-                    let u_n = dot3(u, n_arg);
-                    let v_n = dot3(v, n_arg);
-                    n2 > 1e-18 && u_n * u_n <= 1e-12 * u2 * n2 && v_n * v_n <= 1e-12 * v2 * n2
+                let n_arg = if dot3(hg.n_active, plane_n) < 0.0 {
+                    [-plane_n[0], -plane_n[1], -plane_n[2]]
                 } else {
-                    false
+                    plane_n
                 };
+                let is_planar =
+                    uv_ok && use_planar_motor && !hg.unsigned_3d && is_hinge_in_plane(u, v, u2, v2, n_arg);
+                if !hg.unsigned_3d
+                    && (!use_planar_motor || !is_planar)
+                    && (hd_frames[idx_h].well_supported()
+                        || coss
+                            .as_ref()
+                            .is_some_and(|(cg, _)| cg.hinge_in_edge[idx_h] != u8::MAX))
+                {
+                    continue;
+                }
                 if uv_ok && !is_planar {
                     let w = cross3(v, u);
                     let w2 = dot3(w, w);
@@ -13849,12 +18782,7 @@ impl Mechanics {
                         let uv_dot = -dot3(u, v);
                         let uv_ge0 = uv_dot >= 0.0;
                         let denom_ang = if uv_ge0 { lu_lv + uv_dot } else { lu_lv - uv_dot };
-                        let (w_da, prod) = if hg.unsigned_3d {
-                            (0.0, denom_ang * denom_t_mass)
-                        } else {
-                            let w_da = w_len * denom_ang;
-                            (w_da, w_da * denom_t_mass)
-                        };
+                        let prod = denom_ang * denom_t_mass;
                         if prod.is_finite()
                             && prod > 1.0e-150
                             && prod < 1.0e150
@@ -13866,11 +18794,6 @@ impl Mechanics {
                             scales[j] = scale;
                             denom_angs[j] = denom_ang;
                             denom_t_masses[j] = denom_t_mass;
-                            w_das[j] = w_da;
-                            if !hg.unsigned_3d {
-                                w_dot_ns[j] = dot3(w, n_arg);
-                                oop_geoms[j] = uv_dot > 0.0 && w2 < 0.02 * u2v2;
-                            }
                             uv_ge0s[j] = uv_ge0;
                             wa_ts[j] = wa_t;
                             wb_ts[j] = wb_t;
@@ -13884,88 +18807,141 @@ impl Mechanics {
             montgomery_batch_inv_slice(&prods[..m], &mut inv_prods[..m]);
 
             for j in 0..m {
-                let hg = &hot_hinges[jac_idxs[start + j]];
+                let idx_h = jac_idxs[start + j];
+                let hg = &hot_hinges[idx_h];
                 let (a, b, c) = (usize::from(hg.a), usize::from(hg.b), usize::from(hg.c));
-                let step = if fast_oks[j] {
-                    if hg.unsigned_3d {
-                        let inv_both = inv_prods[j];
-                        let inv_da = denom_t_masses[j] * inv_both;
-                        let inv_dm = denom_angs[j] * inv_both;
-                        let t_arg = (w_lens[j] * inv_da).clamp(0.0, 1.0);
-                        let theta_p = 2.0 * fast_atan_01(t_arg);
-                        let theta = if uv_ge0s[j] {
-                            theta_p
-                        } else {
-                            std::f64::consts::PI - theta_p
-                        };
-                        let err = theta - hg.target;
-                        let raw_lt = (-err * scales[j]) * inv_dm;
-                        let lam = if err.abs() <= 0.20 {
-                            raw_lt
-                        } else {
-                            capped_hinge_step_cold(raw_lt, wa_ts[j], wb_ts[j], wc_ts[j])
-                        };
-                        Some((lam, wa_ts[j], wb_ts[j], wc_ts[j]))
-                    } else {
-                        let inv_all = inv_prods[j];
-                        let inv_dm = w_das[j] * inv_all;
-                        let inv_w_da = denom_t_masses[j] * inv_all;
-                        let inv_w = denom_angs[j] * inv_w_da;
-                        let inv_da = w_lens[j] * inv_w_da;
-                        let bh_dot_n = w_dot_ns[j] * inv_w;
-                        if oop_geoms[j] && bh_dot_n.abs() < 0.5 {
-                            let comp = if hg.is_root_ring { 4.0 * hinge_comp } else { hinge_comp };
-                            let nodes = [a, b, c];
-                            eval_general_hinge_fallback_cold(
-                                pos[a],
-                                pos[b],
-                                pos[c],
-                                hg.n_active,
-                                None,
-                                hg.target,
-                                false,
-                                comp,
-                                |slot, g| {
-                                    Self::apply_general_w::<HAS_WEBS>(
-                                        nodes[usize::from(slot)],
-                                        g,
-                                        has_web,
-                                        w_inv,
-                                        tangents,
-                                        inv_a_arr,
-                                        d_inv_arr,
-                                    )
-                                },
-                            )
-                        } else {
-                            let t_arg = (w_lens[j] * inv_da).clamp(0.0, 1.0);
-                            let theta_p = 2.0 * fast_atan_01(t_arg);
-                            let theta = if uv_ge0s[j] {
-                                theta_p
-                            } else {
-                                std::f64::consts::PI - theta_p
-                            };
-                            let err = theta - hg.target * bh_dot_n;
-                            let raw_lt = (-err * scales[j]) * inv_dm;
-                            let lam = if err.abs() <= 0.20 {
-                                raw_lt
-                            } else {
-                                capped_hinge_step_cold(raw_lt, wa_ts[j], wb_ts[j], wc_ts[j])
-                            };
-                            Some((lam, wa_ts[j], wb_ts[j], wc_ts[j]))
-                        }
-                    }
+                let comp = if hg.is_root_ring { 4.0 * hinge_comp } else { hinge_comp };
+                let in_plane = if use_planar_motor && !hg.unsigned_3d {
+                    let u = sub3(pos[a], pos[b]);
+                    let v = sub3(pos[c], pos[b]);
+                    let u2 = dot3(u, u);
+                    let v2 = dot3(v, v);
+                    u2 >= 1e-24 && v2 >= 1e-24 && is_hinge_in_plane(u, v, u2, v2, plane_n)
                 } else {
-                    let comp = if hg.is_root_ring { 4.0 * hinge_comp } else { hinge_comp };
+                    false
+                };
+                if !hg.unsigned_3d && (!use_planar_motor || !in_plane) {
+                    let hf = &hd_frames[idx_h];
+                    let apply_w = |ni: usize, g: [f64; 3]| {
+                        Self::apply_general_w::<HAS_WEBS>(
+                            ni, g, has_web, w_inv, tangents, inv_a_arr, d_inv_arr,
+                        )
+                    };
+                    if hf.well_supported() {
+                        let b_tmp;
+                        let basis_ref = if !use_planar_motor {
+                            &hd_basis[idx_h]
+                        } else {
+                            b_tmp = compute_hd_target_basis(hf, hg.target);
+                            &b_tmp
+                        };
+                        let solved = Self::solve_hd_sgs_hinge::<false, true>(
+                            a, b, c, hf, basis_ref, comp, hg.jacobi_w, hd_fallbacks, pos, acc,
+                            apply_w,
+                        );
+                        if solved {
+                            continue;
+                        }
+                        *hd_fallbacks += 1;
+                    } else if let Some((cg, cws)) = coss.as_mut() {
+                        let e_raw = cg.hinge_in_edge[idx_h];
+                        if e_raw != u8::MAX {
+                            let basis = compute_cosserat_target_basis(&cg.hinge_rest[idx_h], hg.target);
+                            let solved = cws.solve_hinge::<false, true>(
+                                hg,
+                                &basis,
+                                usize::from(e_raw),
+                                comp,
+                                pos,
+                                acc,
+                                apply_w,
+                            );
+                            if solved {
+                                continue;
+                            }
+                            *hd_fallbacks += 1;
+                        } else if hf.valid {
+                            let b_tmp;
+                            let basis_ref = if !use_planar_motor {
+                                &hd_basis[idx_h]
+                            } else {
+                                b_tmp = compute_hd_target_basis(hf, hg.target);
+                                &b_tmp
+                            };
+                            let solved = Self::solve_hd_sgs_hinge::<false, true>(
+                                a, b, c, hf, basis_ref, comp, hg.jacobi_w, hd_fallbacks, pos, acc,
+                                apply_w,
+                            );
+                            if solved {
+                                continue;
+                            }
+                            *hd_fallbacks += 1;
+                        }
+                    } else if hf.valid {
+                        let b_tmp;
+                        let basis_ref = if !use_planar_motor {
+                            &hd_basis[idx_h]
+                        } else {
+                            b_tmp = compute_hd_target_basis(hf, hg.target);
+                            &b_tmp
+                        };
+                        let solved = Self::solve_hd_sgs_hinge::<false, true>(
+                            a, b, c, hf, basis_ref, comp, hg.jacobi_w, hd_fallbacks, pos, acc,
+                            apply_w,
+                        );
+                        if solved {
+                            continue;
+                        }
+                        *hd_fallbacks += 1;
+                    }
+                }
+                let step = if fast_oks[j] {
+                    let inv_both = inv_prods[j];
+                    let inv_da = denom_t_masses[j] * inv_both;
+                    let inv_dm = denom_angs[j] * inv_both;
+                    let t_arg = (w_lens[j] * inv_da).clamp(0.0, 1.0);
+                    let theta_p = 2.0 * fast_atan_01(t_arg);
+                    let theta = if uv_ge0s[j] {
+                        theta_p
+                    } else {
+                        std::f64::consts::PI - theta_p
+                    };
+                    let tgt = if hg.unsigned_3d { hg.target } else { hg.target.abs() };
+                    let err = theta - tgt;
+                    let raw_lt = (-err * scales[j]) * inv_dm;
+                    let lam = if err.abs() <= 0.20 {
+                        raw_lt
+                    } else {
+                        capped_hinge_step_cold(raw_lt, wa_ts[j], wb_ts[j], wc_ts[j])
+                    };
+                    Some((lam, wa_ts[j], wb_ts[j], wc_ts[j]))
+                } else {
+                    let use_u3d = hg.unsigned_3d || !use_planar_motor || !in_plane;
+                    let tgt = if !use_u3d || hg.unsigned_3d {
+                        hg.target
+                    } else {
+                        hg.target.abs()
+                    };
+                    let n_arg = if !use_u3d {
+                        if dot3(hg.n_active, plane_n) < 0.0 {
+                            [-plane_n[0], -plane_n[1], -plane_n[2]]
+                        } else {
+                            plane_n
+                        }
+                    } else if hg.unsigned_3d {
+                        hg.n_active
+                    } else {
+                        hinge_meta[idx_h].n_ref
+                    };
                     let nodes = [a, b, c];
                     eval_general_hinge_step_scalar(
                         pos[a],
                         pos[b],
                         pos[c],
-                        hg.n_active,
-                        if hg.unsigned_3d { Some(body_rot) } else { None },
-                        hg.target,
-                        hg.unsigned_3d,
+                        n_arg,
+                        if use_u3d { Some(body_rot) } else { None },
+                        tgt,
+                        use_u3d,
                         comp,
                         |slot, g| {
                             Self::apply_general_w::<HAS_WEBS>(
@@ -13997,10 +18973,16 @@ impl Mechanics {
         }
     }
 
+    #[allow(dead_code)]
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn solve_general_hinges<const HAS_WEBS: bool, const REV: bool, const JACOBI: bool>(
         hot_hinges: &[HotHinge],
+        hinge_meta: &[HingeMeta],
+        hd_frames: &[HdFrame],
+        hd_basis: &[HdTargetBasis],
+        mut coss: Option<(&CosseratGeom, &mut CosseratSubstepBuf)>,
+        hd_fallbacks: &mut u64,
         hinge_comp: f64,
         use_planar_motor: bool,
         plane_n: [f64; 3],
@@ -14017,7 +18999,14 @@ impl Mechanics {
         if HAS_WEBS && JACOBI && jac_h_batch {
             Self::solve_general_hinges_jac_3d_batch::<HAS_WEBS>(
                 hot_hinges,
+                hinge_meta,
+                hd_frames,
+                hd_basis,
+                coss,
+                hd_fallbacks,
                 hinge_comp,
+                use_planar_motor,
+                plane_n,
                 body_rot,
                 has_web,
                 w_inv,
@@ -14041,25 +19030,115 @@ impl Mechanics {
                 continue;
             }
             let (a, b, c) = (usize::from(hg.a), usize::from(hg.b), usize::from(hg.c));
-            let n_arg = if use_planar_motor && !hg.unsigned_3d {
+            let comp = if hg.is_root_ring { 4.0 * hinge_comp } else { hinge_comp };
+            let in_plane = if use_planar_motor && !hg.unsigned_3d {
+                let u = sub3(pos[a], pos[b]);
+                let v = sub3(pos[c], pos[b]);
+                let u2 = dot3(u, u);
+                let v2 = dot3(v, v);
+                u2 >= 1e-24 && v2 >= 1e-24 && is_hinge_in_plane(u, v, u2, v2, plane_n)
+            } else {
+                false
+            };
+            if !hg.unsigned_3d && (!use_planar_motor || !in_plane) {
+                let hf = &hd_frames[idx];
+                let apply_w = |ni: usize, g: [f64; 3]| {
+                    Self::apply_general_w::<HAS_WEBS>(
+                        ni, g, has_web, w_inv, tangents, inv_a_arr, d_inv_arr,
+                    )
+                };
+                if hf.well_supported() {
+                    let b_tmp;
+                    let basis_ref = if !use_planar_motor {
+                        &hd_basis[idx]
+                    } else {
+                        b_tmp = compute_hd_target_basis(hf, hg.target);
+                        &b_tmp
+                    };
+                    let solved = Self::solve_hd_sgs_hinge::<REV, JACOBI>(
+                        a, b, c, hf, basis_ref, comp, hg.jacobi_w, hd_fallbacks, pos, acc, apply_w,
+                    );
+                    if solved {
+                        continue;
+                    }
+                    *hd_fallbacks += 1;
+                } else if let Some((cg, cws)) = coss.as_mut() {
+                    let e_raw = cg.hinge_in_edge[idx];
+                    if e_raw != u8::MAX {
+                        let basis = compute_cosserat_target_basis(&cg.hinge_rest[idx], hg.target);
+                        let solved = cws.solve_hinge::<REV, JACOBI>(
+                            hg,
+                            &basis,
+                            usize::from(e_raw),
+                            comp,
+                            pos,
+                            acc,
+                            apply_w,
+                        );
+                        if solved {
+                            continue;
+                        }
+                        *hd_fallbacks += 1;
+                    } else if hf.valid {
+                        let b_tmp;
+                        let basis_ref = if !use_planar_motor {
+                            &hd_basis[idx]
+                        } else {
+                            b_tmp = compute_hd_target_basis(hf, hg.target);
+                            &b_tmp
+                        };
+                        let solved = Self::solve_hd_sgs_hinge::<REV, JACOBI>(
+                            a, b, c, hf, basis_ref, comp, hg.jacobi_w, hd_fallbacks, pos, acc,
+                            apply_w,
+                        );
+                        if solved {
+                            continue;
+                        }
+                        *hd_fallbacks += 1;
+                    }
+                } else if hf.valid {
+                    let b_tmp;
+                    let basis_ref = if !use_planar_motor {
+                        &hd_basis[idx]
+                    } else {
+                        b_tmp = compute_hd_target_basis(hf, hg.target);
+                        &b_tmp
+                    };
+                    let solved = Self::solve_hd_sgs_hinge::<REV, JACOBI>(
+                        a, b, c, hf, basis_ref, comp, hg.jacobi_w, hd_fallbacks, pos, acc, apply_w,
+                    );
+                    if solved {
+                        continue;
+                    }
+                    *hd_fallbacks += 1;
+                }
+            }
+            let use_u3d = hg.unsigned_3d || !use_planar_motor || !in_plane;
+            let tgt = if !use_u3d || hg.unsigned_3d {
+                hg.target
+            } else {
+                hg.target.abs()
+            };
+            let n_arg = if !use_u3d {
                 if dot3(hg.n_active, plane_n) < 0.0 {
                     [-plane_n[0], -plane_n[1], -plane_n[2]]
                 } else {
                     plane_n
                 }
-            } else {
+            } else if hg.unsigned_3d {
                 hg.n_active
+            } else {
+                hinge_meta[idx].n_ref
             };
-            let comp = if hg.is_root_ring { 4.0 * hinge_comp } else { hinge_comp };
             let nodes = [a, b, c];
             let Some((lambda, wa, wb, wc)) = eval_general_hinge_step_scalar(
                 pos[a],
                 pos[b],
                 pos[c],
                 n_arg,
-                if hg.unsigned_3d { Some(body_rot) } else { None },
-                hg.target,
-                hg.unsigned_3d,
+                if use_u3d { Some(body_rot) } else { None },
+                tgt,
+                use_u3d,
                 comp,
                 |slot, g| {
                     Self::apply_general_w::<HAS_WEBS>(
@@ -14100,6 +19179,7 @@ impl Mechanics {
         }
     }
 
+    #[allow(dead_code)]
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn solve_general_struts<const HAS_WEBS: bool, const REV: bool, const JACOBI: bool>(
@@ -14258,23 +19338,37 @@ impl Mechanics {
     /// General 3D XPBD path for webbed membranes, buoyancy/gravity, air-water interfaces, and ground contact.
     /// Outlined (`#[inline(never)]`) with stack-allocated `strut_targets` and hot/cold split slices.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn step_3d_general_impl<
         const CAP: usize,
+        const HCAP: usize,
         const MCAP: usize,
         const WCAP: usize,
         const HAS_WEBS: bool,
     >(
         &mut self,
         n: usize,
+        n_sub: usize,
         node_actuation: &[f64],
         env: &StepEnv,
+        k_grounded: usize,
+        mut audit: Option<&mut GroundedStepAudit>,
     ) {
-        let h = DT / N_SUB as f64;
+        let n_sub = n_sub.max(1);
+        let h = DT / (n_sub as f64);
         let inv_h = 1.0 / h;
         let inv_h2 = inv_h * inv_h;
         let len_comp = 1e-7 * inv_h2;
         let hinge_comp = HINGE_COMPLIANCE * inv_h2;
         let strut_comp = 5e-6 * inv_h2;
+        let ground_mu = if env.ground_mu.is_finite() {
+            env.ground_mu.max(0.0)
+        } else {
+            0.0
+        };
+        let half_rho_par = 0.5 * CD_PAR;
+        let half_rho_perp = 0.5 * CD_PERP;
         let mut last_normal = 0.0;
         let mut last_buoy = 0.0;
 
@@ -14282,32 +19376,49 @@ impl Mechanics {
         let mut vel = [[0.0; 3]; CAP];
         let mut old_pos = [[0.0; 3]; CAP];
         let mut tangents = [[0.0, 0.0, 1.0]; CAP];
-        let mut inv_a_arr = [0.0; CAP];
-        let mut d_inv_arr = [0.0; CAP];
         let mut alpha_arr = [0.0; CAP];
         let mut diff_arr = [0.0; CAP];
         let mut m_eff = [[[0.0; 3]; 3]; MCAP];
-        let mut w_inv = [[[0.0; 3]; 3]; MCAP];
         let mut local_rho = [0.0; CAP];
+        let mut local_mu = [0.0; CAP];
         let mut local_flow = [[0.0; 3]; CAP];
         let mut c_par_arr = [0.0; CAP];
         let mut c_perp_arr = [0.0; CAP];
         let mut area_arr = [0.0; CAP];
-        let mut inv_dm_arr = [0.0; CAP];
+        let mut cyl_added_arr = [0.0; CAP];
         let mut buoy_z = [0.0; CAP];
         let mut ext_force = [[0.0; 3]; CAP];
         let mut has_web = [false; MCAP];
+        let mut z_floor_arr = [f64::NEG_INFINITY; CAP];
+        let mut dp_free = [[0.0f64; 3]; CAP];
+        let mut weff_arr = [NodeWeff::default(); CAP];
+        let mut f_ext_audit = [[0.0f64; 3]; CAP];
+        let mut v_sub0 = [[0.0f64; 3]; CAP];
         let mut target_len = [0.0; CAP];
         let mut web_geom: [(usize, usize, usize, f64, f64, [f64; 3]); WCAP] =
             [(0, 0, 0, 0.0, 0.0, [0.0; 3]); WCAP];
         let mut web_geom_overflow: Vec<(usize, usize, usize, f64, f64, [f64; 3])> = Vec::new();
         let mut strut_targets = [(0.0f64, 0.0f64); INLINE_STRUTS];
 
-        pos[..n].copy_from_slice(&self.pos[..n]);
-        vel[..n].copy_from_slice(&self.velocity[..n]);
+        let Self {
+            pos: pos_vec,
+            velocity: vel_vec,
+            radii: radii_vec,
+            cache: cache_slot,
+            cosserat,
+            substep_guard_entries,
+            substep_clamp_count,
+            substep_nonfinite_recoveries,
+            hd_runtime_fallbacks,
+            last_contact_normal_n,
+            last_buoyancy_n,
+            ..
+        } = self;
+        pos[..n].copy_from_slice(&pos_vec[..n]);
+        vel[..n].copy_from_slice(&vel_vec[..n]);
 
         let (any_hydro, n_cached_struts) = {
-            let cache = self.cache.as_deref().unwrap();
+            let cache = cache_slot.as_deref().unwrap();
             let any_hydro = cache.geom.any_hydro;
             {
                 let hot_nodes = cache.hot_nodes_slice();
@@ -14344,7 +19455,7 @@ impl Mechanics {
             (any_hydro, n_cached_struts)
         };
 
-        let cache = self.cache.as_deref().unwrap();
+        let cache = cache_slot.as_deref().unwrap();
         let inv_mt = cache.inv_total_mass;
         let body_rot = cache.last_rot;
         let use_planar_motor = !cache.geom.has_3d_rest;
@@ -14354,25 +19465,43 @@ impl Mechanics {
         let hot_nodes = cache.hot_nodes_slice();
         let cold_nodes = cache.cold_nodes_slice();
         let hot_hinges = cache.hot_hinges_slice();
+        let hd_frames = cache.hd_frames_slice();
         let hinge_meta = cache.hinge_meta_slice();
-        let jac_h_batch = HAS_WEBS
-            && n <= INLINE_NODES
-            && cache.n_hinges == hot_hinges.len()
-            && hot_hinges.len() <= MAX_PAIR_HINGES
-            && cache.geom.n_struts <= INLINE_STRUTS
-            && cache.geom.n_webs <= INLINE_WEBS
-            && cache.geom.pair_key_base != u32::MAX
-            && (cache.geom.has_3d_rest || {
-                let u_mask = (cache.geom.pair_key_base >> 12) & 0xFFFF;
-                let n_h = (cache.geom.pair_key_base >> 3) & 0x1F;
-                n_h > 0
-                    && n_h <= MAX_PAIR_HINGES as u32
-                    && hot_hinges.len() == n_h as usize
-                    && u_mask == ((1u32 << n_h) - 1)
-            });
+        let mut hd_fb_local = 0u64;
+        let mut hd_basis = [HdTargetBasis::default(); MAX_HINGES];
+        if !use_planar_motor {
+            for idx in 0..hot_hinges.len() {
+                let hg = &hot_hinges[idx];
+                if !hg.unsigned_3d && hd_frames[idx].well_supported() {
+                    hd_basis[idx] = compute_hd_target_basis(&hd_frames[idx], hg.target);
+                }
+            }
+        }
+        let cg_opt = cache.geom.cosserat_geom.as_deref();
+        let mut coss_ws = if let Some(cg) = cg_opt {
+            let active_coss = cache.geom.needs_cosserat_3d
+                || cosserat.is_some()
+                || any_cosserat_hinge_off_plane(
+                    &pos[..n],
+                    n,
+                    hot_nodes,
+                    inv_mt,
+                    hot_hinges,
+                    hd_frames,
+                    &body_rot,
+                );
+            if active_coss {
+                ensure_cosserat_state_with(cosserat, cg, &pos[..n], &body_rot);
+                Some(CosseratSubstepBuf::prepare(cg))
+            } else {
+                None
+            }
+        } else {
+            *cosserat = None;
+            None
+        };
         let cross_struts = cache.struts_slice();
         let webs = cache.webs_slice();
-        let mut acc = [[0.0; 3]; CAP];
         let has_gravity = env.gravity_ms2.is_finite() && env.gravity_ms2 > 0.0;
         let deep_water = !has_gravity
             && env.ground_z_m < -1.0e3
@@ -14399,7 +19528,7 @@ impl Mechanics {
                 let hn = &hot_nodes[i];
                 let cn = &cold_nodes[i];
                 let (c_par, cyl_added, area) = if hn.is_hydro {
-                    hydro_rft(cn, self.radii[i], rho, mu)
+                    hydro_rft(cn, radii_vec[i], rho, mu)
                 } else {
                     (
                         mu * cn.c_par_per_mu,
@@ -14409,46 +19538,48 @@ impl Mechanics {
                 };
                 let c_perp = 2.0 * c_par;
                 local_rho[i] = rho;
+                local_mu[i] = mu;
                 local_flow[i] = flow;
                 c_par_arr[i] = c_par;
                 c_perp_arr[i] = c_perp;
                 area_arr[i] = area;
-                let mi = hn.mi;
-                inv_dm_arr[i] = h / (mi + cyl_added).max(1e-18);
-                let alpha = mi + cyl_added + h * c_perp;
-                let beta = mi + h * c_par;
-                let inv_a = 1.0 / alpha.max(1e-18);
-                let inv_b = 1.0 / beta.max(1e-18);
-                inv_a_arr[i] = inv_a;
-                d_inv_arr[i] = inv_b - inv_a;
-                alpha_arr[i] = alpha;
-                diff_arr[i] = beta - alpha;
+                cyl_added_arr[i] = cyl_added;
+                if HAS_WEBS {
+                    let mi = hn.mi;
+                    let alpha = mi + cyl_added + h * c_perp;
+                    let beta = mi + h * c_par;
+                    alpha_arr[i] = alpha;
+                    diff_arr[i] = beta - alpha;
+                }
             }
         }
 
         if env.ground_z_m.is_finite() && n > 0 {
+            for i in 0..n {
+                let zf = env.ground_z_m + radii_vec[i];
+                if zf.is_finite() {
+                    z_floor_arr[i] = zf;
+                }
+            }
             let all_pz_fin = pos[..n].iter().all(|p| p[2].is_finite());
             if all_pz_fin
                 && (0..n).any(|i| {
-                    let zf = env.ground_z_m + self.radii[i];
+                    let zf = z_floor_arr[i];
                     zf.is_finite() && pos[i][2] < zf
                 })
             {
                 let mut z_buf = [0.0f64; MAX_NODES];
-                let mut zf_buf = [0.0f64; MAX_NODES];
                 for i in 0..n {
                     z_buf[i] = pos[i][2];
-                    zf_buf[i] = env.ground_z_m + self.radii[i];
                 }
-                let _ = exact_rigid_floor_lift_z(&mut z_buf[..n], &zf_buf[..n]);
+                let _ = exact_rigid_floor_lift_z(&mut z_buf[..n], &z_floor_arr[..n]);
                 for i in 0..n {
                     pos[i][2] = z_buf[i];
                 }
             }
         }
 
-        for _sub in 0..N_SUB {
-            last_normal = 0.0;
+        for _sub in 0..n_sub {
             last_buoy = 0.0;
             old_pos[..n].copy_from_slice(&pos[..n]);
 
@@ -14484,7 +19615,7 @@ impl Mechanics {
                 for i in 0..n {
                     let hn = &hot_nodes[i];
                     let cn = &cold_nodes[i];
-                    let r = self.radii[i];
+                    let r = radii_vec[i];
                     let z = pos[i][2];
                     let (rho, mu, flow) = if node_fully_submerged(z, r, env.sea_level_m) {
                         (env.water.rho, env.water.mu, env.current)
@@ -14514,6 +19645,7 @@ impl Mechanics {
                         }
                     };
                     local_rho[i] = rho;
+                    local_mu[i] = mu;
                     local_flow[i] = flow;
                     let (c_par, cyl_added, area) = if hn.is_hydro {
                         hydro_rft(cn, r, rho, mu)
@@ -14528,15 +19660,11 @@ impl Mechanics {
                     c_par_arr[i] = c_par;
                     c_perp_arr[i] = c_perp;
                     area_arr[i] = area;
-                    let mi = hn.mi;
-                    inv_dm_arr[i] = h / (mi + cyl_added).max(1e-18);
-                    let alpha = mi + cyl_added + h * c_perp;
-                    let beta = mi + h * c_par;
-                    let inv_a = 1.0 / alpha.max(1e-18);
-                    let inv_b = 1.0 / beta.max(1e-18);
-                    inv_a_arr[i] = inv_a;
-                    d_inv_arr[i] = inv_b - inv_a;
+                    cyl_added_arr[i] = cyl_added;
                     if HAS_WEBS {
+                        let mi = hn.mi;
+                        let alpha = mi + cyl_added + h * c_perp;
+                        let beta = mi + h * c_par;
                         has_web[i] = false;
                         let t = tangents[i];
                         let diff = beta - alpha;
@@ -14613,70 +19741,12 @@ impl Mechanics {
                         }
                     }
                 }
-                for base in (0..n).step_by(INLINE_NODES) {
-                    let k = (n - base).min(INLINE_NODES);
-                    let mut any_w = false;
-                    for j in 0..k {
-                        if has_web[base + j] {
-                            any_w = true;
-                            break;
-                        }
-                    }
-                    if !any_w {
-                        continue;
-                    }
-                    let mut c_chunk = [[0.0; 6]; INLINE_NODES];
-                    let mut det_ok = [false; INLINE_NODES];
-                    let mut safe_dets = [1.0; INLINE_NODES];
-                    for j in 0..k {
-                        let i = base + j;
-                        if !has_web[i] {
-                            continue;
-                        }
-                        let m = &m_eff[i];
-                        let (m00, m01, m02) = (m[0][0], m[0][1], m[0][2]);
-                        let (m11, m12, m22) = (m[1][1], m[1][2], m[2][2]);
-                        let c00 = m11 * m22 - m12 * m12;
-                        let c01 = m02 * m12 - m01 * m22;
-                        let c02 = m01 * m12 - m11 * m02;
-                        let det = m00 * c00 + m01 * c01 + m02 * c02;
-                        let c11 = m00 * m22 - m02 * m02;
-                        let c12 = m01 * m02 - m00 * m12;
-                        let c22 = m00 * m11 - m01 * m01;
-                        let ok = det > 1e-30 && det.is_finite();
-                        det_ok[j] = ok;
-                        safe_dets[j] = if ok { det } else { 1.0 };
-                        c_chunk[j] = [c00, c01, c02, c11, c12, c22];
-                    }
-                    let mut invs = [0.0; INLINE_NODES];
-                    montgomery_batch_inv_slice(&safe_dets[..k], &mut invs[..k]);
-                    for j in 0..k {
-                        let i = base + j;
-                        if !has_web[i] {
-                            continue;
-                        }
-                        w_inv[i] = if det_ok[j] {
-                            let inv = invs[j];
-                            let [c00, c01, c02, c11, c12, c22] = c_chunk[j];
-                            let a01 = c01 * inv;
-                            let a02 = c02 * inv;
-                            let a12 = c12 * inv;
-                            [
-                                [c00 * inv, a01, a02],
-                                [a01, c11 * inv, a12],
-                                [a02, a12, c22 * inv],
-                            ]
-                        } else {
-                            [[0.0; 3]; 3]
-                        };
-                    }
-                }
             }
 
             // 3. External forces: Archimedes buoyancy/gravity and membrane lift/drag polar.
             if has_gravity {
                 for i in 0..n {
-                    let r = self.radii[i];
+                    let r = radii_vec[i];
                     let vol = cold_nodes[i].vol_m3;
                     let f_sub = sphere_submerged_fraction(pos[i][2], r, env.sea_level_m);
                     let f_b = if f_sub >= 1.0 {
@@ -14760,15 +19830,33 @@ impl Mechanics {
                 }
             }
 
-            // 4. Semi-implicit RFT viscous + quadratic form drag prediction.
+            let mut near_floor = false;
+            if env.ground_z_m.is_finite() {
+                for i in 0..n {
+                    if z_floor_arr[i].is_finite() && old_pos[i][2] <= z_floor_arr[i] + 1e-6 {
+                        near_floor = true;
+                        break;
+                    }
+                }
+            }
+            if audit.is_some() {
+                v_sub0[..n].copy_from_slice(&vel[..n]);
+            }
+
+            // 4. Unified semi-implicit RFT viscous + quadratic form drag prediction.
+            let h2 = h * h;
             if HAS_WEBS {
                 for base in (0..n).step_by(INLINE_NODES) {
                     let k = (n - base).min(INLINE_NODES);
-                    let mut raw_chunk = [[0.0; 3]; INLINE_NODES];
+                    let mut c_chunk = [[0.0; 6]; INLINE_NODES];
+                    let mut r_chunk = [[0.0; 3]; INLINE_NODES];
                     let mut det_ok = [false; INLINE_NODES];
                     let mut safe_dets = [1.0; INLINE_NODES];
                     for j in 0..k {
                         let i = base + j;
+                        if !has_web[i] {
+                            continue;
+                        }
                         let rho = local_rho[i];
                         let t = tangents[i];
                         let flow = local_flow[i];
@@ -14778,6 +19866,7 @@ impl Mechanics {
                         } else {
                             ext_force[i][2]
                         };
+                        f_ext_audit[i] = [ext_force[i][0], ext_force[i][1], fz_tot];
                         let h_fext = [ext_force[i][0] * h, ext_force[i][1] * h, fz_tot * h];
                         let rel0 = sub3(vel[i], flow);
                         let v0_par_s = dot3(rel0, t);
@@ -14786,33 +19875,17 @@ impl Mechanics {
                         let me_rel0 = mat3_sym_mul_vec(&m_eff[i], rel0);
                         let hc_par = h * c_par_arr[i];
                         let hc_perp = h * c_perp_arr[i];
-                        let r = [
+                        r_chunk[j] = [
                             me_rel0[0] - (hc_par * v0_par[0] + hc_perp * v0_perp[0]) + h_fext[0],
                             me_rel0[1] - (hc_par * v0_par[1] + hc_perp * v0_perp[1]) + h_fext[1],
                             me_rel0[2] - (hc_par * v0_par[2] + hc_perp * v0_perp[2]) + h_fext[2],
                         ];
-                        let dv_ext = Self::apply_general_w::<true>(
-                            i,
-                            h_fext,
-                            &has_web,
-                            &w_inv,
-                            &tangents[..n],
-                            &inv_a_arr[..n],
-                            &d_inv_arr[..n],
-                        );
-                        let v_pre = [vel[i][0] + dv_ext[0], vel[i][1] + dv_ext[1], vel[i][2] + dv_ext[2]];
-                        let rel = sub3(v_pre, flow);
-                        let v_par_s = dot3(rel, t);
-                        let v_par = [v_par_s * t[0], v_par_s * t[1], v_par_s * t[2]];
-                        let v_perp = sub3(rel, v_par);
-                        let sp_par = v_par_s.abs();
-                        let vp2 = dot3(v_perp, v_perp);
+                        let sp_par = v0_par_s.abs();
+                        let vp2 = dot3(v0_perp, v0_perp);
                         let sp_perp = if vp2 > 0.0 { libm::sqrt(vp2) } else { 0.0 };
                         let h_ra = 0.5 * rho * area_link;
-                        let q_par = h_ra * CD_PAR * sp_par;
-                        let q_perp = h_ra * CD_PERP * sp_perp;
-                        let hq_par = h * q_par;
-                        let hq_perp = h * q_perp;
+                        let hq_par = h * (h_ra * CD_PAR * sp_par);
+                        let hq_perp = h * (h_ra * CD_PERP * sp_perp);
                         let mut m_drag = m_eff[i];
                         m_drag[0][0] += hq_perp;
                         m_drag[1][1] += hq_perp;
@@ -14830,28 +19903,84 @@ impl Mechanics {
                         let ok = det > 1e-30 && det.is_finite();
                         det_ok[j] = ok;
                         safe_dets[j] = if ok { det } else { 1.0 };
-                        raw_chunk[j] = [
-                            c00 * r[0] + c01 * r[1] + c02 * r[2],
-                            c01 * r[0] + c11 * r[1] + c12 * r[2],
-                            c02 * r[0] + c12 * r[1] + c22 * r[2],
-                        ];
+                        c_chunk[j] = [c00, c01, c02, c11, c12, c22];
                     }
                     let mut invs = [0.0; INLINE_NODES];
                     montgomery_batch_inv_slice(&safe_dets[..k], &mut invs[..k]);
                     for j in 0..k {
                         let i = base + j;
+                        let t = tangents[i];
                         let flow = local_flow[i];
-                        let vn = if det_ok[j] {
-                            let inv = invs[j];
-                            let raw = raw_chunk[j];
-                            [raw[0] * inv, raw[1] * inv, raw[2] * inv]
+                        if has_web[i] {
+                            let w_mat = if det_ok[j] {
+                                let inv = invs[j];
+                                let [c00, c01, c02, c11, c12, c22] = c_chunk[j];
+                                let a01 = c01 * inv;
+                                let a02 = c02 * inv;
+                                let a12 = c12 * inv;
+                                [
+                                    [c00 * inv, a01, a02],
+                                    [a01, c11 * inv, a12],
+                                    [a02, a12, c22 * inv],
+                                ]
+                            } else {
+                                [[0.0; 3]; 3]
+                            };
+                            weff_arr[i] = NodeWeff {
+                                inv_a: 0.0,
+                                d_inv: 0.0,
+                                t,
+                                has_mat: true,
+                                mat: w_mat,
+                            };
+                            let vn = mat3_mul_vec(&w_mat, r_chunk[j]);
+                            dp_free[i] = [
+                                h * (flow[0] + vn[0]),
+                                h * (flow[1] + vn[1]),
+                                h * (flow[2] + vn[2]),
+                            ];
                         } else {
-                            [0.0; 3]
-                        };
-                        let dv_w = [flow[0] + vn[0], flow[1] + vn[1], flow[2] + vn[2]];
-                        pos[i][0] += h * dv_w[0];
-                        pos[i][1] += h * dv_w[1];
-                        pos[i][2] += h * dv_w[2];
+                            let rho = local_rho[i];
+                            let area_link = area_arr[i];
+                            let mi = hot_nodes[i].mi;
+                            let m_par = mi;
+                            let m_perp = mi + cyl_added_arr[i];
+                            let rel = sub3(vel[i], flow);
+                            let v_par_s = dot3(rel, t);
+                            let v_par = [v_par_s * t[0], v_par_s * t[1], v_par_s * t[2]];
+                            let v_perp = sub3(rel, v_par);
+                            let sp_par = v_par_s.abs();
+                            let vp2 = dot3(v_perp, v_perp);
+                            let sp_perp = if vp2 > 0.0 { libm::sqrt(vp2) } else { 0.0 };
+                            let c_q_par = half_rho_par * rho * area_link * sp_par;
+                            let c_q_perp = half_rho_perp * rho * area_link * sp_perp;
+                            let inv_b_w = 1.0 / select_max(m_par + h * c_par_arr[i], 1e-18);
+                            let inv_a_w = 1.0 / select_max(m_perp + h * c_perp_arr[i], 1e-18);
+                            weff_arr[i] = NodeWeff {
+                                inv_a: inv_a_w,
+                                d_inv: inv_b_w - inv_a_w,
+                                t,
+                                has_mat: false,
+                                mat: [[0.0; 3]; 3],
+                            };
+                            let q_par = m_par / select_max(m_par + h * c_q_par, 1e-18);
+                            let q_perp = m_perp / select_max(m_perp + h * c_q_perp, 1e-18);
+                            let s_par = (m_par * inv_b_w) * q_par;
+                            let s_perp = (m_perp * inv_a_w) * q_perp;
+                            let fz_tot = if has_gravity {
+                                ext_force[i][2] + buoy_z[i]
+                            } else {
+                                ext_force[i][2]
+                            };
+                            let f_tot = [ext_force[i][0], ext_force[i][1], fz_tot];
+                            f_ext_audit[i] = f_tot;
+                            let wf = weff_arr[i].apply(f_tot);
+                            dp_free[i] = [
+                                h * (flow[0] + s_par * v_par[0] + s_perp * v_perp[0]) + h2 * wf[0],
+                                h * (flow[1] + s_par * v_par[1] + s_perp * v_perp[1]) + h2 * wf[1],
+                                h * (flow[2] + s_par * v_par[2] + s_perp * v_perp[2]) + h2 * wf[2],
+                            ];
+                        }
                     }
                 }
             } else {
@@ -14860,291 +19989,218 @@ impl Mechanics {
                     let t = tangents[i];
                     let flow = local_flow[i];
                     let area_link = area_arr[i];
-                    let v_pre = if has_gravity {
-                        [vel[i][0], vel[i][1], vel[i][2] + buoy_z[i] * inv_dm_arr[i]]
-                    } else {
-                        vel[i]
-                    };
-                    let rel = sub3(v_pre, flow);
+                    let mi = hot_nodes[i].mi;
+                    let m_par = mi;
+                    let m_perp = mi + cyl_added_arr[i];
+                    let rel = sub3(vel[i], flow);
                     let v_par_s = dot3(rel, t);
                     let v_par = [v_par_s * t[0], v_par_s * t[1], v_par_s * t[2]];
                     let v_perp = sub3(rel, v_par);
                     let sp_par = v_par_s.abs();
                     let vp2 = dot3(v_perp, v_perp);
                     let sp_perp = if vp2 > 0.0 { libm::sqrt(vp2) } else { 0.0 };
-                    let h_ra = 0.5 * rho * area_link;
-                    let inv_dm = inv_dm_arr[i];
-                    let d_par = 1.0 + (c_par_arr[i] + h_ra * CD_PAR * sp_par) * inv_dm;
-                    let d_perp = 1.0 + (c_perp_arr[i] + h_ra * CD_PERP * sp_perp) * inv_dm;
-                    let inv_pp = 1.0 / (d_par * d_perp);
-                    let s_par = d_perp * inv_pp;
-                    let s_perp = d_par * inv_pp;
-                    pos[i][0] += h * (flow[0] + v_par[0] * s_par + v_perp[0] * s_perp);
-                    pos[i][1] += h * (flow[1] + v_par[1] * s_par + v_perp[1] * s_perp);
-                    pos[i][2] += h * (flow[2] + v_par[2] * s_par + v_perp[2] * s_perp);
+                    let c_q_par = half_rho_par * rho * area_link * sp_par;
+                    let c_q_perp = half_rho_perp * rho * area_link * sp_perp;
+                    let inv_b_w = 1.0 / select_max(m_par + h * c_par_arr[i], 1e-18);
+                    let inv_a_w = 1.0 / select_max(m_perp + h * c_perp_arr[i], 1e-18);
+                    weff_arr[i] = NodeWeff {
+                        inv_a: inv_a_w,
+                        d_inv: inv_b_w - inv_a_w,
+                        t,
+                        has_mat: false,
+                        mat: [[0.0; 3]; 3],
+                    };
+                    let q_par = m_par / select_max(m_par + h * c_q_par, 1e-18);
+                    let q_perp = m_perp / select_max(m_perp + h * c_q_perp, 1e-18);
+                    let s_par = (m_par * inv_b_w) * q_par;
+                    let s_perp = (m_perp * inv_a_w) * q_perp;
+                    let fz_tot = if has_gravity { buoy_z[i] } else { 0.0 };
+                    let f_tot = [0.0, 0.0, fz_tot];
+                    f_ext_audit[i] = f_tot;
+                    let wf = if has_gravity {
+                        weff_arr[i].apply(f_tot)
+                    } else {
+                        [0.0; 3]
+                    };
+                    dp_free[i] = [
+                        h * (flow[0] + s_par * v_par[0] + s_perp * v_perp[0]) + h2 * wf[0],
+                        h * (flow[1] + s_par * v_par[1] + s_perp * v_perp[1]) + h2 * wf[1],
+                        h * (flow[2] + s_par * v_par[2] + s_perp * v_perp[2]) + h2 * wf[2],
+                    ];
                 }
             }
 
-            // 5. Live nonlinear Hybrid Palindromic SGS4:
-            //    F = P_Js * L_s * P_Jh * L_h * P_Je * L_e;
-            //    F* = L_e* * P_Je * L_h* * P_Jh * L_s* * P_Js.
-            let plane_n = if use_planar_motor {
-                Self::project_planar_body_momentum_neutral(
-                    &mut pos[..n],
+            let mut sub_grounded = near_floor;
+            if !sub_grounded && env.ground_z_m.is_finite() {
+                for i in 0..n {
+                    if z_floor_arr[i].is_finite() && (old_pos[i][2] + dp_free[i][2]) < z_floor_arr[i] {
+                        sub_grounded = true;
+                        break;
+                    }
+                }
+            }
+
+            if use_planar_motor && coss_ws.is_none() {
+                if let Some(cg) = cg_opt {
+                    if sub_grounded
+                        || any_cosserat_hinge_off_plane(
+                            &old_pos[..n],
+                            n,
+                            hot_nodes,
+                            inv_mt,
+                            hot_hinges,
+                            hd_frames,
+                            &body_rot,
+                        )
+                    {
+                        ensure_cosserat_state_with(cosserat, cg, &old_pos[..n], &body_rot);
+                        coss_ws = Some(CosseratSubstepBuf::prepare(cg));
+                    }
+                }
+            }
+
+            let mut dp_free_raw = [[0.0f64; 3]; CAP];
+            let mut projected_planar_dp = false;
+            if !sub_grounded && use_planar_motor && coss_ws.is_none() {
+                dp_free_raw[..n].copy_from_slice(&dp_free[..n]);
+                projected_planar_dp = true;
+                let mut pos_pred = [[0.0f64; 3]; CAP];
+                for i in 0..n {
+                    pos_pred[i] = [
+                        old_pos[i][0] + dp_free[i][0],
+                        old_pos[i][1] + dp_free[i][1],
+                        old_pos[i][2] + dp_free[i][2],
+                    ];
+                }
+                let _ = Self::project_planar_body_momentum_neutral(
+                    &mut pos_pred[..n],
                     hot_nodes,
                     n,
                     inv_mt,
                     &body_rot,
-                )
-            } else {
-                [0.0, 0.0, 1.0]
-            };
+                );
+                for i in 0..n {
+                    dp_free[i] = sub3(pos_pred[i], old_pos[i]);
+                }
+            }
 
-            Self::solve_general_edges::<HAS_WEBS, false, false>(
-                n,
-                hot_nodes,
-                &has_web,
-                &w_inv,
-                &tangents[..n],
-                &inv_a_arr[..n],
-                &d_inv_arr[..n],
-                &target_len[..n],
-                len_comp,
-                &mut pos[..n],
-                &mut acc[..n],
-            );
-            if has_hub_edges {
-                for a in &mut acc[..n] {
-                    *a = [0.0; 3];
-                }
-                Self::solve_general_edges::<HAS_WEBS, false, true>(
-                    n,
-                    hot_nodes,
-                    &has_web,
-                    &w_inv,
-                    &tangents[..n],
-                    &inv_a_arr[..n],
-                    &d_inv_arr[..n],
-                    &target_len[..n],
-                    len_comp,
-                    &mut pos[..n],
-                    &mut acc[..n],
-                );
-                for i in 0..n {
-                    pos[i][0] += acc[i][0];
-                    pos[i][1] += acc[i][1];
-                    pos[i][2] += acc[i][2];
-                }
+            // 5. Common-configuration `Proto 3` substep solver (`old_pos`).
+            let mut sub_audit_snap = None;
+            let mut sub_hd_fb_snap = 0u64;
+            if !sub_grounded {
+                sub_audit_snap = audit.as_deref().copied();
+                sub_hd_fb_snap = hd_fb_local;
             }
-            Self::solve_general_hinges::<HAS_WEBS, false, false>(
-                hot_hinges,
-                hinge_comp,
-                use_planar_motor,
-                plane_n,
-                &body_rot,
-                &has_web,
-                &w_inv,
-                &tangents[..n],
-                &inv_a_arr[..n],
-                &d_inv_arr[..n],
-                &mut pos[..n],
-                &mut acc[..n],
-                jac_h_batch,
-            );
-            if has_jacobi_hinges {
-                for a in &mut acc[..n] {
-                    *a = [0.0; 3];
-                }
-                Self::solve_general_hinges::<HAS_WEBS, false, true>(
-                    hot_hinges,
-                    hinge_comp,
-                    use_planar_motor,
-                    plane_n,
-                    &body_rot,
-                    &has_web,
-                    &w_inv,
-                    &tangents[..n],
-                    &inv_a_arr[..n],
-                    &d_inv_arr[..n],
-                    &mut pos[..n],
-                    &mut acc[..n],
-                    jac_h_batch,
-                );
-                for i in 0..n {
-                    pos[i][0] += acc[i][0];
-                    pos[i][1] += acc[i][1];
-                    pos[i][2] += acc[i][2];
-                }
-            }
-            if !cross_struts.is_empty() {
-                Self::solve_general_struts::<HAS_WEBS, false, false>(
-                    cross_struts,
-                    &strut_targets,
-                    n_cached_struts,
-                    &target_len[..n],
-                    hot_hinges,
-                    hinge_meta,
-                    strut_comp,
-                    any_hydro,
-                    &has_web,
-                    &w_inv,
-                    &tangents[..n],
-                    &inv_a_arr[..n],
-                    &d_inv_arr[..n],
-                    &mut pos[..n],
-                    &mut acc[..n],
-                );
-                if has_jacobi_struts {
-                    for a in &mut acc[..n] {
-                        *a = [0.0; 3];
+            loop {
+                if sub_grounded && coss_ws.is_none() && use_planar_motor {
+                    if let Some(cg) = cg_opt {
+                        ensure_cosserat_state_with(cosserat, cg, &old_pos[..n], &body_rot);
+                        coss_ws = Some(CosseratSubstepBuf::prepare(cg));
                     }
-                    Self::solve_general_struts::<HAS_WEBS, false, true>(
+                }
+                if let (Some(cg), Some(cs), Some(cws)) =
+                    (cg_opt, cosserat.as_deref(), coss_ws.as_mut())
+                {
+                    cws.begin_substep(cg, cs, &old_pos[..n], h, |a, b| 0.5 * (local_mu[a] + local_mu[b]));
+                }
+                let coss_arg = match (cg_opt, coss_ws.as_mut()) {
+                    (Some(cg), Some(cws)) => Some((cg, cws)),
+                    _ => None,
+                };
+                if sub_grounded {
+                    last_normal = Self::solve_grounded_proto3_substep::<CAP, HCAP, true>(
+                        n,
+                        k_grounded,
+                        h,
+                        inv_h,
+                        inv_h2,
+                        len_comp,
+                        hinge_comp,
+                        strut_comp,
+                        any_hydro,
+                        ground_mu,
+                        use_planar_motor,
+                        has_hub_edges,
+                        has_jacobi_hinges,
+                        has_jacobi_struts,
+                        &body_rot,
+                        inv_mt,
+                        hot_nodes,
+                        hot_hinges,
+                        hd_frames,
+                        &hd_basis[..hot_hinges.len()],
+                        coss_arg,
+                        &mut hd_fb_local,
+                        hinge_meta,
                         cross_struts,
                         &strut_targets,
                         n_cached_struts,
                         &target_len[..n],
-                        hot_hinges,
-                        hinge_meta,
-                        strut_comp,
-                        any_hydro,
-                        &has_web,
-                        &w_inv,
-                        &tangents[..n],
-                        &inv_a_arr[..n],
-                        &d_inv_arr[..n],
+                        &z_floor_arr[..n],
+                        &old_pos[..n],
+                        &dp_free[..n],
+                        &weff_arr[..n],
+                        &f_ext_audit[..n],
                         &mut pos[..n],
-                        &mut acc[..n],
+                        audit.as_deref_mut(),
                     );
-                    for i in 0..n {
-                        pos[i][0] += acc[i][0];
-                        pos[i][1] += acc[i][1];
-                        pos[i][2] += acc[i][2];
-                    }
-                    for a in &mut acc[..n] {
-                        *a = [0.0; 3];
-                    }
-                    Self::solve_general_struts::<HAS_WEBS, true, true>(
-                        cross_struts,
-                        &strut_targets,
-                        n_cached_struts,
-                        &target_len[..n],
-                        hot_hinges,
-                        hinge_meta,
-                        strut_comp,
-                        any_hydro,
-                        &has_web,
-                        &w_inv,
-                        &tangents[..n],
-                        &inv_a_arr[..n],
-                        &d_inv_arr[..n],
-                        &mut pos[..n],
-                        &mut acc[..n],
-                    );
-                    for i in 0..n {
-                        pos[i][0] += acc[i][0];
-                        pos[i][1] += acc[i][1];
-                        pos[i][2] += acc[i][2];
-                    }
+                    break;
                 }
-                Self::solve_general_struts::<HAS_WEBS, true, false>(
+                last_normal = Self::solve_grounded_proto3_substep::<CAP, HCAP, false>(
+                    n,
+                    k_grounded,
+                    h,
+                    inv_h,
+                    inv_h2,
+                    len_comp,
+                    hinge_comp,
+                    strut_comp,
+                    any_hydro,
+                    ground_mu,
+                    use_planar_motor,
+                    has_hub_edges,
+                    has_jacobi_hinges,
+                    has_jacobi_struts,
+                    &body_rot,
+                    inv_mt,
+                    hot_nodes,
+                    hot_hinges,
+                    hd_frames,
+                    &hd_basis[..hot_hinges.len()],
+                    coss_arg,
+                    &mut hd_fb_local,
+                    hinge_meta,
                     cross_struts,
                     &strut_targets,
                     n_cached_struts,
                     &target_len[..n],
-                    hot_hinges,
-                    hinge_meta,
-                    strut_comp,
-                    any_hydro,
-                    &has_web,
-                    &w_inv,
-                    &tangents[..n],
-                    &inv_a_arr[..n],
-                    &d_inv_arr[..n],
+                    &z_floor_arr[..n],
+                    &old_pos[..n],
+                    &dp_free[..n],
+                    &weff_arr[..n],
+                    &f_ext_audit[..n],
                     &mut pos[..n],
-                    &mut acc[..n],
+                    audit.as_deref_mut(),
                 );
+                if !(env.ground_z_m.is_finite()
+                    && substep_induced_floor_contact(n, &pos[..n], &old_pos[..n], &z_floor_arr[..n]))
+                {
+                    break;
+                }
+                if let (Some(dst), Some(src)) = (audit.as_deref_mut(), sub_audit_snap) {
+                    *dst = src;
+                }
+                hd_fb_local = sub_hd_fb_snap;
+                if projected_planar_dp {
+                    dp_free[..n].copy_from_slice(&dp_free_raw[..n]);
+                }
+                sub_grounded = true;
             }
-            if has_jacobi_hinges {
-                for a in &mut acc[..n] {
-                    *a = [0.0; 3];
-                }
-                Self::solve_general_hinges::<HAS_WEBS, true, true>(
-                    hot_hinges,
-                    hinge_comp,
-                    use_planar_motor,
-                    plane_n,
-                    &body_rot,
-                    &has_web,
-                    &w_inv,
-                    &tangents[..n],
-                    &inv_a_arr[..n],
-                    &d_inv_arr[..n],
-                    &mut pos[..n],
-                    &mut acc[..n],
-                    jac_h_batch,
-                );
-                for i in 0..n {
-                    pos[i][0] += acc[i][0];
-                    pos[i][1] += acc[i][1];
-                    pos[i][2] += acc[i][2];
-                }
-            }
-            Self::solve_general_hinges::<HAS_WEBS, true, false>(
-                hot_hinges,
-                hinge_comp,
-                use_planar_motor,
-                plane_n,
-                &body_rot,
-                &has_web,
-                &w_inv,
-                &tangents[..n],
-                &inv_a_arr[..n],
-                &d_inv_arr[..n],
-                &mut pos[..n],
-                &mut acc[..n],
-                jac_h_batch,
-            );
-            if has_hub_edges {
-                for a in &mut acc[..n] {
-                    *a = [0.0; 3];
-                }
-                Self::solve_general_edges::<HAS_WEBS, true, true>(
-                    n,
-                    hot_nodes,
-                    &has_web,
-                    &w_inv,
-                    &tangents[..n],
-                    &inv_a_arr[..n],
-                    &d_inv_arr[..n],
-                    &target_len[..n],
-                    len_comp,
-                    &mut pos[..n],
-                    &mut acc[..n],
-                );
-                for i in 0..n {
-                    pos[i][0] += acc[i][0];
-                    pos[i][1] += acc[i][1];
-                    pos[i][2] += acc[i][2];
-                }
-            }
-            Self::solve_general_edges::<HAS_WEBS, true, false>(
-                n,
-                hot_nodes,
-                &has_web,
-                &w_inv,
-                &tangents[..n],
-                &inv_a_arr[..n],
-                &d_inv_arr[..n],
-                &target_len[..n],
-                len_comp,
-                &mut pos[..n],
-                &mut acc[..n],
-            );
 
-            // 6. Ground contact projection + Coulomb friction `mu`.
-            if env.ground_z_m.is_finite() {
+            // 6. Safety ground clamp (when `!sub_grounded`) + velocity derivation + angular momentum audit.
+            if !sub_grounded && env.ground_z_m.is_finite() {
                 for i in 0..n {
-                    let z_floor = env.ground_z_m + self.radii[i];
+                    let z_floor = z_floor_arr[i];
                     if !z_floor.is_finite() {
                         continue;
                     }
@@ -15170,12 +20226,12 @@ impl Mechanics {
                         if pen > 0.0 {
                             let normal_force = hot_nodes[i].mi * (pen * inv_h2);
                             last_normal += normal_force;
-                            if env.ground_mu > 0.0 && normal_force > 0.0 {
+                            if ground_mu > 0.0 && normal_force > 0.0 {
                                 let dx = pos[i][0] - old_pos[i][0];
                                 let dy = pos[i][1] - old_pos[i][1];
                                 let slip = libm::sqrt(dx * dx + dy * dy);
                                 if slip > 1e-15 {
-                                    let max_corr = env.ground_mu * pen;
+                                    let max_corr = ground_mu * pen;
                                     let corr = select_min(slip, max_corr) / slip;
                                     pos[i][0] -= dx * corr;
                                     pos[i][1] -= dy * corr;
@@ -15185,8 +20241,6 @@ impl Mechanics {
                     }
                 }
             }
-
-            // 7. Derive velocities in 1 pass; fast COM-relative guard with post-recovery bed clamp.
             let mut fast_trip = false;
             for i in 0..n {
                 let dx = pos[i][0] - old_pos[i][0];
@@ -15200,9 +20254,9 @@ impl Mechanics {
             }
             if fast_trip
                 && maybe_clamp_substep_rel_cold(
-                    &mut self.substep_guard_entries,
-                    &mut self.substep_clamp_count,
-                    &mut self.substep_nonfinite_recoveries,
+                    substep_guard_entries,
+                    substep_clamp_count,
+                    substep_nonfinite_recoveries,
                     &mut pos[..n],
                     &old_pos[..n],
                     &mut vel[..n],
@@ -15213,7 +20267,7 @@ impl Mechanics {
                 && env.ground_z_m.is_finite()
             {
                 for i in 0..n {
-                    let z_floor = env.ground_z_m + self.radii[i];
+                    let z_floor = z_floor_arr[i];
                     if z_floor.is_finite() && pos[i][2] < z_floor {
                         pos[i][2] = z_floor;
                         let old_z = if old_pos[i][2].is_finite() {
@@ -15226,6 +20280,53 @@ impl Mechanics {
                     }
                 }
             }
+            let mut sub_dl_spin = [0.0f64; 3];
+            if let (Some(cg), Some(cs), Some(cws)) =
+                (cg_opt, cosserat.as_deref_mut(), coss_ws.as_ref())
+            {
+                let (_l_perp, dl_spin_tot) = cws.finish_substep_and_lperp(
+                    cg,
+                    cs,
+                    &pos[..n],
+                    &mut vel[..n],
+                    hot_nodes,
+                    inv_h,
+                );
+                sub_dl_spin = dl_spin_tot;
+            }
+            if let Some(aud) = audit.as_deref_mut() {
+                let (mut cm0, mut cm1) = ([0.0f64; 3], [0.0f64; 3]);
+                for i in 0..n {
+                    let mi = hot_nodes[i].mi;
+                    cm0[0] += mi * old_pos[i][0];
+                    cm0[1] += mi * old_pos[i][1];
+                    cm0[2] += mi * old_pos[i][2];
+                    cm1[0] += mi * pos[i][0];
+                    cm1[1] += mi * pos[i][1];
+                    cm1[2] += mi * pos[i][2];
+                }
+                cm0[0] *= inv_mt;
+                cm0[1] *= inv_mt;
+                cm0[2] *= inv_mt;
+                cm1[0] *= inv_mt;
+                cm1[1] *= inv_mt;
+                cm1[2] *= inv_mt;
+                let (mut l_old, mut l_new) = ([0.0f64; 3], [0.0f64; 3]);
+                for i in 0..n {
+                    let mi = hot_nodes[i].mi;
+                    let lo = cross3(sub3(old_pos[i], cm0), scale3(v_sub0[i], mi));
+                    let ln = cross3(sub3(pos[i], cm1), scale3(vel[i], mi));
+                    l_old[0] += lo[0];
+                    l_old[1] += lo[1];
+                    l_old[2] += lo[2];
+                    l_new[0] += ln[0];
+                    l_new[1] += ln[1];
+                    l_new[2] += ln[2];
+                }
+                aud.total_delta_l_com[0] += (l_new[0] - l_old[0]) + sub_dl_spin[0];
+                aud.total_delta_l_com[1] += (l_new[1] - l_old[1]) + sub_dl_spin[1];
+                aud.total_delta_l_com[2] += (l_new[2] - l_old[2]) + sub_dl_spin[2];
+            }
         }
 
         // Update hydrostatic constant-volume radii once per tick from the final deformed link lengths.
@@ -15234,15 +20335,16 @@ impl Mechanics {
                 cache,
                 &mut pos[..n],
                 Some(&mut vel[..n]),
-                &mut self.radii[..n],
+                &mut radii_vec[..n],
                 n,
                 env.ground_z_m,
             );
         }
-        self.pos[..n].copy_from_slice(&pos[..n]);
-        self.velocity[..n].copy_from_slice(&vel[..n]);
-        self.last_contact_normal_n = last_normal;
-        self.last_buoyancy_n = last_buoy;
+        pos_vec[..n].copy_from_slice(&pos[..n]);
+        vel_vec[..n].copy_from_slice(&vel[..n]);
+        *last_contact_normal_n = last_normal;
+        *last_buoyancy_n = last_buoy;
+        *hd_runtime_fallbacks += hd_fb_local;
     }
 
     #[cold]
@@ -22757,6 +27859,13 @@ mod tests {
             g.revision = 43;
             g
         };
+        let g_well_supported_3d = {
+            let mut g = chain_graph(5);
+            g.nodes[0].rest[2] = 0.008;
+            g.nodes[4].rest[2] = 0.008;
+            g.revision = 44;
+            g
+        };
         let cpg = [0.45, -0.35, 0.5, -0.25, 0.15, -0.45, 0.35, -0.15];
         for (label, g, mode) in [
             ("chain5", chain_graph(5), 0u8),
@@ -22768,6 +27877,7 @@ mod tests {
             ("shared_hip_branch", g_shared_hip_branch, 0),
             ("mixed_cold_3d_hinge", g_mixed_cold, 1),
             ("mixed_oop_and_cap_3d", g_mixed_oop_cap, 2),
+            ("well_supported_3d_chain", g_well_supported_3d, 3),
         ] {
             let n = g.nodes.len();
             let (base0, base1) = if mode == 2 {
@@ -22804,13 +27914,24 @@ mod tests {
                 let c = s0.cache.as_deref().unwrap();
                 assert!(c.geom.has_hub_edges && c.geom.has_jacobi_hinges);
             }
-            let pk0 = s0
-                .pelagic_pair_keys(&g, n, env_sub.ground_z_m, env_sub.sea_level_m)
-                .expect("expected valid pelagic_pair_keys on lane 0");
-            let pk1 = s1
-                .pelagic_pair_keys(&g, n, env_sub.ground_z_m, env_sub.sea_level_m)
-                .expect("expected valid pelagic_pair_keys on lane 1");
-            assert_eq!(pk0, pk1, "{label}: pair keys diverged");
+            let pk0 = s0.pelagic_pair_keys(&g, n, env_sub.ground_z_m, env_sub.sea_level_m);
+            let pk1 = s1.pelagic_pair_keys(&g, n, env_sub.ground_z_m, env_sub.sea_level_m);
+            let needs_coss = s0.cache.as_deref().unwrap().geom.needs_cosserat_3d;
+            if mode == 1 || mode == 2 {
+                assert!(
+                    needs_coss,
+                    "{label}: poorly supported 3D chain must set needs_cosserat_3d"
+                );
+                assert!(
+                    pk0.is_none() && pk1.is_none(),
+                    "{label}: Cosserat body must stay off 2-body SIMD batching"
+                );
+            } else {
+                assert!(!needs_coss, "{label}: must not set needs_cosserat_3d");
+                let pk0 = pk0.expect("expected valid pelagic_pair_keys on lane 0");
+                let pk1 = pk1.expect("expected valid pelagic_pair_keys on lane 1");
+                assert_eq!(pk0, pk1, "{label}: pair keys diverged");
+            }
             if mode >= 1 {
                 assert!(s0.cache.as_deref().unwrap().geom.has_3d_rest);
             }
@@ -29242,12 +34363,14 @@ mod tests {
             let mut sc_chk = base_k.clone();
             sc_chk.update_hinges(2, &[0.0, -1.0], 0.0);
             assert!(
-                !sc_chk.step_3d_pelagic_impl::<8, 0, 0, false, true>(
+                !sc_chk.step_3d_pelagic_impl::<8, 24, 0, 0, false, true>(
                     2,
                     false,
                     &[0.0, -1.0],
                     &env_k0,
                     true,
+                    2,
+                    None,
                 ),
                 "Case K scalar pelagic missed post-hydro breach"
             );
@@ -29370,7 +34493,15 @@ mod tests {
             let cpg = [0.0f64; 8];
 
             let mut sc_chk = base_l.clone();
-            assert!(!sc_chk.step_3d_pelagic_impl::<8, 0, 0, false, true>(2, false, &[0.0, 0.0], &env_l0, true));
+            assert!(!sc_chk.step_3d_pelagic_impl::<8, 24, 0, 0, false, true>(
+                2,
+                false,
+                &[0.0, 0.0],
+                &env_l0,
+                true,
+                2,
+                None,
+            ));
             let mut p0_chk = base_l.clone();
             let mut p1_chk = base_l.clone();
             let (_, p_mask) = Mechanics::step_3d_pelagic_pair_impl_checked::<0, 0, INLINE_NODES, false>(
@@ -29624,5 +34755,1288 @@ mod tests {
                 "block3 sw=8 NA residual did not tighten: db8={db8_max} vs d4={d4_max}"
             );
         }
+    }
+
+    fn make_test_node(rest: [f64; 3], axis: [f64; 3], parent: Option<u8>, level: u8) -> Node {
+        let mut tis = [0.0; TISSUE_COUNT];
+        tis[tissue::STRUCTURE] = 1.0;
+        Node {
+            rest,
+            axis,
+            parent,
+            radius_m: 0.005,
+            level,
+            voltage: -0.7,
+            morphogen: [0.0; 4],
+            tf: [0.0; K_TF],
+            tissue: tis,
+            mineral: 0.0,
+            invagination: 0.0,
+            light_bar: 0.0,
+            stress_bar: 0.0,
+            module_id: 0,
+            severed_stump: false,
+            expected_children: 0,
+        }
+    }
+
+    #[test]
+    fn hd_analytical_fd_and_conservation() {
+        let vh_z = [1.0, 0.0, 0.0];
+        let nb_z = [0.0, 0.0, 1.0];
+        let mut max_fd_rel = 0.0f64;
+        let mut max_f_bal = 0.0f64;
+        let mut max_t_bal = 0.0f64;
+
+        // 1. Scale-aware FD + force/torque balance across 1.0m and 0.015m scales & 5-node non-overlapping poses.
+        let targets = [-2.5, -0.5, -0.02, 0.0, 0.02, 0.5, 2.5];
+        let base_poses: [([f64; 3], [f64; 3], [f64; 3], [f64; 3], [f64; 3]); 4] = [
+            ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+            ([0.1, -0.2, 0.3], [1.1, 0.1, -0.1], [1.9, 0.7, 0.25], [0.8, 1.2, 0.9], [0.4, -0.3, -0.5]),
+            ([-0.2, 0.4, 0.1], [0.7, -0.1, -0.4], [1.5, -0.4, 0.2], [0.3, 0.6, -1.1], [1.2, -0.2, -0.2]),
+            ([0.0, 0.0, 0.0], [1.2, 0.3, -0.2], [2.1, -0.5, 0.6], [1.5, 1.4, 0.3], [0.5, 0.1, -0.4]),
+        ];
+        for &scale in &[1.0, 0.015] {
+            let eps = 1e-6 * scale;
+            for &pts1 in &base_poses {
+                let pts = [
+                    [pts1.0[0] * scale, pts1.0[1] * scale, pts1.0[2] * scale],
+                    [pts1.1[0] * scale, pts1.1[1] * scale, pts1.1[2] * scale],
+                    [pts1.2[0] * scale, pts1.2[1] * scale, pts1.2[2] * scale],
+                    [pts1.3[0] * scale, pts1.3[1] * scale, pts1.3[2] * scale],
+                    [pts1.4[0] * scale, pts1.4[1] * scale, pts1.4[2] * scale],
+                ];
+                for &tgt in &targets {
+                    let Some(((c1, g1), (c2, g2))) =
+                        Mechanics::hd_unit_check_eval(pts, vh_z, nb_z, 0.0, tgt)
+                    else {
+                        continue;
+                    };
+                    let mut gn_max = 0.0f64;
+                    let mut f1 = [0.0f64; 3];
+                    let mut f2 = [0.0f64; 3];
+                    let mut t1 = [0.0f64; 3];
+                    let mut t2 = [0.0f64; 3];
+                    for i in 0..5 {
+                        gn_max = select_max(gn_max, libm::sqrt(dot3(g1[i], g1[i])));
+                        gn_max = select_max(gn_max, libm::sqrt(dot3(g2[i], g2[i])));
+                        for d in 0..3 {
+                            f1[d] += g1[i][d];
+                            f2[d] += g2[i][d];
+                        }
+                        let x1 = cross3(pts[i], g1[i]);
+                        let x2 = cross3(pts[i], g2[i]);
+                        for d in 0..3 {
+                            t1[d] += x1[d];
+                            t2[d] += x2[d];
+                        }
+                    }
+                    let inv_scale = if gn_max > 0.0 { 1.0 / gn_max } else { 1.0 };
+                    max_f_bal = select_max(max_f_bal, norm(f1) * inv_scale);
+                    max_f_bal = select_max(max_f_bal, norm(f2) * inv_scale);
+                    max_t_bal = select_max(max_t_bal, norm(t1) * inv_scale / scale);
+                    max_t_bal = select_max(max_t_bal, norm(t2) * inv_scale / scale);
+
+                    for i in 0..5 {
+                        for d in 0..3 {
+                            let mut pp = pts;
+                            let mut pm = pts;
+                            pp[i][d] += eps;
+                            pm[i][d] -= eps;
+                            let ((c1p, _), (c2p, _)) =
+                                Mechanics::hd_unit_check_eval(pp, vh_z, nb_z, 0.0, tgt).unwrap();
+                            let ((c1m, _), (c2m, _)) =
+                                Mechanics::hd_unit_check_eval(pm, vh_z, nb_z, 0.0, tgt).unwrap();
+                            let fd1 = (c1p - c1m) / (2.0 * eps);
+                            let fd2 = (c2p - c2m) / (2.0 * eps);
+                            max_fd_rel = select_max(max_fd_rel, (g1[i][d] - fd1).abs() * inv_scale);
+                            max_fd_rel = select_max(max_fd_rel, (g2[i][d] - fd2).abs() * inv_scale);
+                        }
+                    }
+                    let _ = (c1, c2);
+                }
+            }
+        }
+        assert!(max_fd_rel < 1e-7, "H-D FD max scaled error {max_fd_rel}");
+        assert!(max_f_bal < 1e-12, "H-D force balance residual {max_f_bal}");
+        assert!(max_t_bal < 1e-12, "H-D torque balance residual {max_t_bal}");
+
+        // 2. Overlapping node dedup (`d2 == b` and `d2 == c`) via full Graph HdFrame construction.
+        {
+            let mut g = chain_graph(4);
+            g.nodes[3] = make_test_node([0.015, 0.0, 0.012], [0.0, 0.0, 1.0], Some(1), 2);
+            g.edges.push([1, 3]);
+            let mut m = Mechanics::from_graph(&g, [0.0; 3]);
+            m.pos[2][1] += 0.004;
+            m.pos[2][2] += 0.002;
+            m.pos[3][0] += 0.001;
+            let (_, _, infos) = m.inspect_hd_frames(&g);
+            let spine = infos.iter().find(|h| h.a == 0 && h.b == 1 && h.c == 2 && h.valid).unwrap();
+            assert!(!spine.is_dipole && spine.dedup_len < 5);
+            let hf = &m.cache.as_deref().unwrap().hd_frames_slice()[spine.hinge_idx];
+            let basis = compute_hd_target_basis(hf, -0.37);
+            let (_c1, g1, _c2, g2) = eval_hd_hinge_rows(&m.pos, 0, 1, 2, hf, &basis).unwrap();
+            let mut f1 = [0.0f64; 3];
+            let mut t1 = [0.0f64; 3];
+            let mut f2 = [0.0f64; 3];
+            let mut t2 = [0.0f64; 3];
+            for k in 0..usize::from(hf.dedup_len) {
+                let ni = usize::from(hf.dedup_idx[k]);
+                for d in 0..3 {
+                    f1[d] += g1[k][d];
+                    f2[d] += g2[k][d];
+                }
+                let tr1 = cross3(m.pos[ni], g1[k]);
+                let tr2 = cross3(m.pos[ni], g2[k]);
+                for d in 0..3 {
+                    t1[d] += tr1[d];
+                    t2[d] += tr2[d];
+                }
+            }
+            assert!(norm(f1) < 1e-12 && norm(f2) < 1e-12);
+            assert!(norm(t1) < 1e-12 && norm(t2) < 1e-12);
+        }
+
+        // 3. Closed 4000-step loop work at constant motor (`-0.37` and `+0.02`).
+        for &motor in &[-0.37, 0.02] {
+            let p_base = [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.9, 0.2, 0.05],
+                [1.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0],
+            ];
+            let loop_pt = |theta: f64| -> [[f64; 3]; 5] {
+                let mut q = p_base;
+                let s = libm::sin(theta);
+                let c = libm::cos(theta);
+                q[2][1] += 0.25 * c;
+                q[2][2] += 0.20 * s;
+                q[3][2] += 0.15 * s;
+                q
+            };
+            let n_steps = 4000usize;
+            let mut work = 0.0f64;
+            let mut prev = loop_pt(0.0);
+            for k in 1..=n_steps {
+                let cur = loop_pt(std::f64::consts::TAU * (k as f64) / (n_steps as f64));
+                let mut mid = [[0.0f64; 3]; 5];
+                for i in 0..5 {
+                    for d in 0..3 {
+                        mid[i][d] = 0.5 * (prev[i][d] + cur[i][d]);
+                    }
+                }
+                let ((c1, g1), (c2, g2)) =
+                    Mechanics::hd_unit_check_eval(mid, vh_z, nb_z, 0.0, motor).unwrap();
+                for i in 0..5 {
+                    for d in 0..3 {
+                        let grad_v = c1 * g1[i][d] + c2 * g2[i][d];
+                        work += grad_v * (cur[i][d] - prev[i][d]);
+                    }
+                }
+                prev = cur;
+            }
+            assert!(
+                work.abs() < 1e-8,
+                "closed loop work at motor={motor}: {work:.3e}"
+            );
+        }
+
+        // 4. Straight-spine small-stroke startup (`amp = 1e-4` & `0.02`) + exact odd symmetry.
+        let pts_str = [
+            [0.0, 0.0, 0.0],
+            [0.015, 0.0, 0.0],
+            [0.030, 0.0, 0.0],
+            [0.015, 0.015, 0.0],
+            [0.015, 0.0, 0.0],
+        ];
+        for &amp in &[1e-4, 0.02] {
+            let ((c1p, _), (c2p, _)) =
+                Mechanics::hd_unit_check_eval(pts_str, vh_z, nb_z, 0.0, amp).unwrap();
+            let ((c1m, _), (c2m, _)) =
+                Mechanics::hd_unit_check_eval(pts_str, vh_z, nb_z, 0.0, -amp).unwrap();
+            assert_eq!(c2p, 0.0);
+            assert_eq!(c2m, 0.0);
+            assert!((c1p + c1m).abs() < 1e-15);
+            let expect = -2.0 * libm::sin(0.5 * amp);
+            assert!((c1p - expect).abs() < 1e-13);
+        }
+
+        // Real water propulsion at amp = 0.02 (zero deadzone).
+        let mut g_fish = chain_graph(5);
+        g_fish.nodes.push(make_test_node([0.015, 0.0, 0.008], [0.0, 0.0, 1.0], Some(1), 2));
+        g_fish.edges.push([1, 5]);
+        let mut m_swim = Mechanics::from_graph(&g_fish, [0.0; 3]);
+        let p0 = m_swim.center();
+        let env_w = fluid_env(1025.0, 1e-3, [0.0; 3]);
+        for t in 0..64 {
+            let ph = std::f64::consts::TAU * 2.8 * (t as f64) * DT;
+            let mut cpg = [0.0f64; 8];
+            for k in 0..5 {
+                cpg[k] = 0.02 * libm::sin(ph - 0.9 * (k as f64));
+            }
+            let _ = m_swim.step_3d_driven_cpg_bounds(&g_fish, &cpg, 1.0, 0.0, &env_w);
+        }
+        assert!(norm(sub3(m_swim.center(), p0)) > 1e-5, "amp=0.02 swim stalled");
+    }
+
+    #[test]
+    fn hd_mirrored_rest_continuity() {
+        let make_asym = |z3: f64, mirror_x: bool| -> Graph {
+            let sx = if mirror_x { -1.0 } else { 1.0 };
+            let mut nodes = vec![
+                make_test_node([0.0 * sx, 0.0, 0.0], [1.0 * sx, 0.0, 0.0], None, 0),
+                make_test_node([0.015 * sx, 0.0, 0.0], [1.0 * sx, 0.0, 0.0], Some(0), 1),
+                make_test_node([0.029970 * sx, 0.000946, 0.0], [1.0 * sx, 0.0, 0.0], Some(1), 2),
+                make_test_node([0.015 * sx, 0.004, z3], [0.0, 0.0, 1.0], Some(1), 2),
+            ];
+            nodes[2].axis = [0.998 * sx, 0.063, 0.0];
+            Graph {
+                nodes,
+                edges: vec![[0, 1], [1, 2], [1, 3]],
+                webs: Vec::new(),
+                revision: if mirror_x { 1 } else { 0 },
+            }
+        };
+
+        for (expect_gentle, z3) in [(true, 0.012), (false, 0.020)] {
+            let g_orig = make_asym(z3, false);
+            let g_mir = make_asym(z3, true);
+            let mut m_o = Mechanics::from_graph(&g_orig, [0.0; 3]);
+            let mut m_m = Mechanics::from_graph(&g_mir, [0.0; 3]);
+            let (has3d_o, _, infos_o) = m_o.inspect_hd_frames(&g_orig);
+            let (has3d_m, _, infos_m) = m_m.inspect_hd_frames(&g_mir);
+            assert!(has3d_o && has3d_m);
+            let ho = infos_o.iter().find(|h| h.a == 0 && h.b == 1 && h.c == 2 && h.valid).unwrap();
+            let hm = infos_m.iter().find(|h| h.a == 0 && h.b == 1 && h.c == 2 && h.valid).unwrap();
+            if expect_gentle {
+                assert_eq!(ho.phi_rest, 0.0);
+                assert_eq!(hm.phi_rest, 0.0);
+            } else {
+                assert!((ho.phi_rest.abs() - 0.0631).abs() < 0.002, "phi_rest={}", ho.phi_rest);
+            }
+
+            let no = m_o.cache.as_deref().unwrap().hinge_meta_slice()[ho.hinge_idx].n_ref;
+            let nm = m_m.cache.as_deref().unwrap().hinge_meta_slice()[hm.hinge_idx].n_ref;
+            let no_ref = [no[0], -no[1], -no[2]];
+            let s_rel = if dot3(nm, no_ref) >= 0.0 { 1.0 } else { -1.0 };
+            assert!((hm.phi_rest - s_rel * ho.phi_rest).abs() < 1e-12);
+
+            let hfo = &m_o.cache.as_deref().unwrap().hd_frames_slice()[ho.hinge_idx];
+            let hfm = &m_m.cache.as_deref().unwrap().hd_frames_slice()[hm.hinge_idx];
+
+            // At zero motor (`target = phi_rest`), BOTH rest residuals must vanish to < 1e-12!
+            let bo0 = compute_hd_target_basis(hfo, hfo.phi_rest);
+            let (c1o0, _, c2o0, _) = eval_hd_hinge_rows(&m_o.pos, 0, 1, 2, hfo, &bo0).unwrap();
+            let bm0 = compute_hd_target_basis(hfm, hfm.phi_rest);
+            let (c1m0, _, c2m0, _) = eval_hd_hinge_rows(&m_m.pos, 0, 1, 2, hfm, &bm0).unwrap();
+            assert!(c1o0.abs() < 1e-12 && c2o0.abs() < 1e-12, "z3={z3} orig rest residual {c1o0} {c2o0}");
+            assert!(c1m0.abs() < 1e-12 && c2m0.abs() < 1e-12, "z3={z3} mir rest residual {c1m0} {c2m0}");
+
+            // Smooth odd symmetry across motor = +-1e-6 & exact reflected 3D conservative forces.
+            let b_op = compute_hd_target_basis(hfo, hfo.phi_rest + 1e-6);
+            let b_om = compute_hd_target_basis(hfo, hfo.phi_rest - 1e-6);
+            let b_mp = compute_hd_target_basis(hfm, hfm.phi_rest + s_rel * 1e-6);
+            let (c1op, g1op, c2op, g2op) = eval_hd_hinge_rows(&m_o.pos, 0, 1, 2, hfo, &b_op).unwrap();
+            let (c1om, _, _, _) = eval_hd_hinge_rows(&m_o.pos, 0, 1, 2, hfo, &b_om).unwrap();
+            let (c1mp, g1mp, c2mp, g2mp) = eval_hd_hinge_rows(&m_m.pos, 0, 1, 2, hfm, &b_mp).unwrap();
+            assert!((c1op + c1om).abs() < 1e-15);
+
+            let mut fo = [[0.0f64; 3]; 4];
+            let mut fm = [[0.0f64; 3]; 4];
+            for d in 0..usize::from(hfo.dedup_len) {
+                let ni = usize::from(hfo.dedup_idx[d]);
+                for j in 0..3 {
+                    fo[ni][j] -= c1op * g1op[d][j] + c2op * g2op[d][j];
+                }
+            }
+            for d in 0..usize::from(hfm.dedup_len) {
+                let ni = usize::from(hfm.dedup_idx[d]);
+                for j in 0..3 {
+                    fm[ni][j] -= c1mp * g1mp[d][j] + c2mp * g2mp[d][j];
+                }
+            }
+            for k in 0..4 {
+                let err = norm(sub3(fm[k], [-fo[k][0], fo[k][1], fo[k][2]]));
+                assert!(err < 1e-12, "z3={z3} node {k} reflected force err {err}: {:?} vs {:?}", fm[k], fo[k]);
+            }
+        }
+    }
+
+    #[test]
+    fn hd_runtime_guard_crossings() {
+        let mut g = chain_graph(3);
+        g.nodes.push(make_test_node([0.015, 0.0, 0.015], [0.0, 0.0, 1.0], Some(1), 2));
+        g.edges.push([1, 3]);
+        let mut m = Mechanics::from_graph(&g, [0.0; 3]);
+        m.ensure_cache(&g, 4);
+
+        let hf = m.cache.as_deref().unwrap().hd_frames_slice()[0];
+        assert!(hf.valid);
+        let basis = compute_hd_target_basis(&hf, 0.0);
+
+        // Guard 1: p2_sq <= 1e-8 * p_sq (reference vector aligned parallel to e1 = -u / |u|).
+        let mut p_col_ref = m.pos.clone();
+        p_col_ref[usize::from(hf.d1)] = p_col_ref[usize::from(hf.d2)];
+        p_col_ref[usize::from(hf.d1)][0] += 0.015;
+        assert!(eval_hd_hinge_rows(&p_col_ref, 0, 1, 2, &hf, &basis).is_none());
+
+        // Guard 2: 1 + c0 <= 1e-6 (vh bent antipodal to dstar).
+        let mut p_anti = m.pos.clone();
+        p_anti[2] = [0.0, 0.0, 0.0]; // c == a -> vh = -vh_rest = -dstar
+        assert!(eval_hd_hinge_rows(&p_anti, 0, 1, 2, &hf, &basis).is_none());
+
+        // Production step exercises fallback & increments hd_runtime_fallbacks cleanly without NaN.
+        let mut m_run = m.clone();
+        m_run.pos = p_anti.clone();
+        let env = fluid_env(1025.0, 1e-3, [0.0; 3]);
+        let _ = m_run.step_3d_driven_cpg_bounds(&g, &[0.0; 8], 0.0, 0.0, &env);
+        assert!(m_run.hd_runtime_fallbacks > 0);
+        assert!(m_run.pos.iter().all(|p| p.iter().all(|x| x.is_finite())));
+
+        // Check breach rollback restores hd_runtime_fallbacks to exact pre-step count!
+        let mut m_breach = m.clone();
+        m_breach.pos = p_anti;
+        m_breach.pos[0][2] = 0.0;
+        m_breach.pos[1][2] = 0.0;
+        m_breach.pos[2][2] = 0.0;
+        m_breach.pos[3][2] = 0.004;
+        let fb0 = m_breach.hd_runtime_fallbacks;
+        let env_breach = StepEnv {
+            sea_level_m: 0.005, // triggers post-step breach for node 3 + r = 0.009
+            ground_z_m: -1.0,
+            gravity_ms2: 9.81,
+            ..env
+        };
+        assert!(!m_breach.step_3d_pelagic_impl::<8, 24, 0, 0, false, true>(
+            4,
+            false,
+            &[0.0; 4],
+            &env_breach,
+            true,
+            2,
+            None,
+        ));
+        assert_eq!(m_breach.hd_runtime_fallbacks, fb0);
+
+        // SO(3) equivariance of `hinge_collinear_unsigned_cold` under arbitrary 3D rotations R
+        // (including axis alignment with [0,0,1] and [1,0,0]).
+        let make_rot = |ax: [f64; 3], ang: f64| -> Mat3 {
+            let n2 = norm(ax);
+            let k = [ax[0] / n2, ax[1] / n2, ax[2] / n2];
+            let s = libm::sin(ang);
+            let c = libm::cos(ang);
+            let mc = 1.0 - c;
+            [
+                [c + k[0] * k[0] * mc, k[0] * k[1] * mc - k[2] * s, k[0] * k[2] * mc + k[1] * s],
+                [k[1] * k[0] * mc + k[2] * s, c + k[1] * k[1] * mc, k[1] * k[2] * mc - k[0] * s],
+                [k[2] * k[0] * mc - k[1] * s, k[2] * k[1] * mc + k[0] * s, c + k[2] * k[2] * mc],
+            ]
+        };
+        let u0 = [-0.015, 0.0, 0.0];
+        let v0 = [0.015, 0.0, 0.0];
+        let rot0: Mat3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        for n_ref0 in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            let (_, g0) = hinge_collinear_unsigned_cold(
+                u0, v0, dot3(u0, u0), dot3(v0, v0), -dot3(u0, v0), n_ref0, Some(&rot0), 0.2,
+            )
+            .unwrap();
+            for r in [
+                make_rot([0.0, 1.0, 0.0], std::f64::consts::FRAC_PI_2), // maps +x -> -z (world Z!)
+                make_rot([0.3, -0.7, 0.6], 1.23),
+            ] {
+                let u1 = mat3_mul_vec(&r, u0);
+                let v1 = mat3_mul_vec(&r, v0);
+                // Pass body-local `n_ref0`; `hinge_collinear_unsigned_cold` applies `Some(&r)` once.
+                let (_, g1) = hinge_collinear_unsigned_cold(
+                    u1, v1, dot3(u1, u1), dot3(v1, v1), -dot3(u1, v1), n_ref0, Some(&r), 0.2,
+                )
+                .unwrap();
+                for k in 0..3 {
+                    let rg0 = mat3_mul_vec(&r, g0[k]);
+                    assert!(
+                        norm(sub3(rg0, g1[k])) < 1e-11,
+                        "SO(3) equivariance mismatch n_ref0={n_ref0:?} node {k}: {rg0:?} vs {:?}",
+                        g1[k]
+                    );
+                }
+            }
+        }
+
+        // Smooth C2 blend + antipodal chord FD & force/torque balance across s = p2^2 / |p|^2.
+        let mut p_bend = m.pos.clone();
+        p_bend[2] = [0.025, 0.008, 0.004];
+        let basis_anti = compute_hd_target_basis(&hf, 0.35);
+        let dstar_anti_w = [
+            basis_anti.dstar_loc[0],
+            -basis_anti.dstar_loc[2],
+            basis_anti.dstar_loc[1],
+        ];
+        let vh_anti = norm3_hd_or(
+            [
+                -dstar_anti_w[0],
+                -dstar_anti_w[1] + 7.0e-4,
+                -dstar_anti_w[2] + 7.0e-4,
+            ],
+            [-1.0, 0.0, 0.0],
+        );
+        let c_pos_anti = [
+            0.015 + 0.015 * vh_anti[0],
+            0.015 * vh_anti[1],
+            0.015 * vh_anti[2],
+        ];
+        let mut max_fd_g = 0.0f64;
+        let mut max_fbal_g = 0.0f64;
+        let mut max_tbal_g = 0.0f64;
+        for &(tag, p2_z, c_pos) in &[
+            ("below_lo", 5.0e-8, p_bend[2]),
+            ("inside_band", 1.06e-6, p_bend[2]),
+            ("above_hi", 3.0e-6, p_bend[2]),
+            ("antipode", 0.015, c_pos_anti),
+        ] {
+            let mut m_g = m.clone();
+            m_g.pos = p_bend.clone();
+            m_g.pos[2] = c_pos;
+            m_g.pos[usize::from(hf.d1)] = m_g.pos[usize::from(hf.d2)];
+            m_g.pos[usize::from(hf.d1)][0] += 0.015;
+            m_g.pos[usize::from(hf.d1)][2] += p2_z;
+            let base_p = m_g.pos.clone();
+            let (is_reg, _, f_vec, _) = m_g.eval_hinge_potential_and_force_with_spin(&g, 0, 0.35);
+            assert_eq!(is_reg, tag == "above_hi", "unexpected guard branch for {tag}");
+            let mut fn_max = 0.0f64;
+            let mut f_sum = [0.0f64; 3];
+            let mut t_sum = [0.0f64; 3];
+            for i in 0..4 {
+                fn_max = select_max(fn_max, norm(f_vec[i]));
+                let trq = cross3(base_p[i], f_vec[i]);
+                for d in 0..3 {
+                    f_sum[d] += f_vec[i][d];
+                    t_sum[d] += trq[d];
+                }
+            }
+            let inv_fn = if fn_max > 0.0 { 1.0 / fn_max } else { 1.0 };
+            max_fbal_g = select_max(max_fbal_g, norm(f_sum) * inv_fn);
+            max_tbal_g = select_max(max_tbal_g, norm(t_sum) * inv_fn / 0.015);
+            let eps = if tag == "inside_band" || tag == "above_hi" {
+                1e-10
+            } else if tag == "antipode" {
+                1e-7
+            } else {
+                1e-8
+            };
+            for i in 0..4 {
+                for d in 0..3 {
+                    m_g.pos = base_p.clone();
+                    m_g.pos[i][d] += eps;
+                    let (_, vp, _, _) = m_g.eval_hinge_potential_and_force_with_spin(&g, 0, 0.35);
+                    m_g.pos = base_p.clone();
+                    m_g.pos[i][d] -= eps;
+                    let (_, vm, _, _) = m_g.eval_hinge_potential_and_force_with_spin(&g, 0, 0.35);
+                    let f_fd = -(vp - vm) / (2.0 * eps);
+                    max_fd_g = select_max(max_fd_g, (f_vec[i][d] - f_fd).abs() * inv_fn);
+                }
+            }
+        }
+        assert!(max_fd_g < 1e-7, "H-D guard smooth FD err {max_fd_g}");
+        assert!(max_fbal_g < 1e-12, "H-D guard force balance err {max_fbal_g}");
+        assert!(max_tbal_g < 1e-12, "H-D guard torque balance err {max_tbal_g}");
+
+        // Unsigned 3D C^infinity regularization: interior FD, balance & SO(3) equivariance across collinearity.
+        let n_dummy = [0.0, 0.0, 1.0];
+        let mut max_fd_u = 0.0f64;
+        let mut max_fbal_u = 0.0f64;
+        let mut max_tbal_u = 0.0f64;
+        let rot_u = make_rot([0.4, -0.7, 0.5], 1.13);
+        let xa_u = [-0.015, 0.0, 0.0];
+        let xb_u = [0.0, 0.0, 0.0];
+        for &th in &[0.0, 5e-6, 5e-5, 1e-4, std::f64::consts::PI - 5e-6] {
+            let (sth, cth) = libm::sincos(th);
+            let xc_u = [0.015 * cth, 0.015 * sth * 0.8, 0.015 * sth * 0.6];
+            let (err, [ga, gb, gc]) =
+                hinge_gradients_mode_rot(xa_u, xb_u, xc_u, n_dummy, None, 0.45, true).unwrap();
+            let f_vec = [scale3(ga, -err), scale3(gb, -err), scale3(gc, -err)];
+            let pts_u = [xa_u, xb_u, xc_u];
+            let mut fn_max = 0.0f64;
+            let mut fs = [0.0f64; 3];
+            let mut ts = [0.0f64; 3];
+            for k in 0..3 {
+                fn_max = select_max(fn_max, norm(f_vec[k]));
+                let trq = cross3(pts_u[k], f_vec[k]);
+                for d in 0..3 {
+                    fs[d] += f_vec[k][d];
+                    ts[d] += trq[d];
+                }
+            }
+            let inv_fn = if fn_max > 0.0 { 1.0 / fn_max } else { 1.0 };
+            max_fbal_u = select_max(max_fbal_u, norm(fs) * inv_fn);
+            max_tbal_u = select_max(max_tbal_u, norm(ts) * inv_fn / 0.015);
+            let h_fd = 1e-9;
+            for i in 0..3 {
+                for d in 0..3 {
+                    let eval_pot = |delta: f64| -> f64 {
+                        let mut p3 = pts_u;
+                        p3[i][d] += delta;
+                        let (e_d, _) =
+                            hinge_gradients_mode_rot(p3[0], p3[1], p3[2], n_dummy, None, 0.45, true)
+                                .unwrap();
+                        0.5 * e_d * e_d
+                    };
+                    let vp1 = eval_pot(h_fd);
+                    let vm1 = eval_pot(-h_fd);
+                    let vp2 = eval_pot(2.0 * h_fd);
+                    let vm2 = eval_pot(-2.0 * h_fd);
+                    let f_fd = -(8.0 * (vp1 - vm1) - (vp2 - vm2)) / (12.0 * h_fd);
+                    max_fd_u = select_max(max_fd_u, (f_vec[i][d] - f_fd).abs() * inv_fn);
+                }
+            }
+            let x1 = [mat3_mul_vec(&rot_u, xa_u), mat3_mul_vec(&rot_u, xb_u), mat3_mul_vec(&rot_u, xc_u)];
+            let (err1, g1) =
+                hinge_gradients_mode_rot(x1[0], x1[1], x1[2], n_dummy, Some(&rot_u), 0.45, true).unwrap();
+            assert!((err - err1).abs() < 1e-12);
+            let g_scale = 1.0 / (1e-5 * 0.015);
+            for (k, g0k) in [ga, gb, gc].iter().enumerate() {
+                let rg = mat3_mul_vec(&rot_u, *g0k);
+                let derr = norm(sub3(rg, g1[k]));
+                assert!(
+                    derr < 1e-8 && derr / g_scale < 1e-12,
+                    "unsigned SO(3) err {k}: {derr}"
+                );
+            }
+        }
+        assert!(max_fd_u < 1e-7, "unsigned reg FD err {max_fd_u}");
+        assert!(max_fbal_u < 1e-12, "unsigned reg force balance err {max_fbal_u}");
+        assert!(max_tbal_u < 1e-12, "unsigned reg torque balance err {max_tbal_u}");
+
+        // Transverse support-vector collapse w_p(||p||^2) FD & balance across [1e-22, 1e-20].
+        // Check BOTH deduplicated 4-node support (d2 == c) and disjoint 5-node dipole support (d1, d2 not in {a,b,c}).
+        let g_disjoint = {
+            let nodes = vec![
+                make_test_node([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], None, 0),
+                make_test_node([0.015, 0.0, 0.0], [1.0, 0.0, 0.0], Some(0), 1),
+                make_test_node([0.030, 0.0, 0.0], [1.0, 0.0, 0.0], Some(1), 2),
+                make_test_node([0.030, 0.0, 0.015], [0.0, 0.0, 1.0], Some(2), 3),
+                make_test_node([0.030, 0.0, -0.015], [0.0, 0.0, -1.0], Some(2), 3),
+            ];
+            let edges = vec![[0, 1], [1, 2], [2, 3], [2, 4]];
+            Graph {
+                nodes,
+                edges,
+                webs: Vec::new(),
+                revision: 77,
+            }
+        };
+        let mut max_fd_p = 0.0f64;
+        let mut max_fbal_p = 0.0f64;
+        let mut max_tbal_p = 0.0f64;
+        for is_disjoint in [false, true] {
+            let g_u = if is_disjoint { &g_disjoint } else { &g };
+            let n_u = g_u.nodes.len();
+            let mut m_base_p = Mechanics::from_graph(g_u, [0.0; 3]);
+            m_base_p.ensure_cache(g_u, n_u);
+            let hfs_p = m_base_p.cache.as_deref().unwrap().hd_frames_slice();
+            let h_idx_p = hfs_p.iter().position(|h| h.valid).expect("valid hd frame");
+            let hf_p = hfs_p[h_idx_p];
+            let (d1_p, d2_p) = (usize::from(hf_p.d1), usize::from(hf_p.d2));
+            let dedup_sup = !is_disjoint && (d2_p <= 2 || d1_p <= 2);
+            for &p_len in &[5e-12, 7e-11, 2e-10] {
+                let mut m_p = m_base_p.clone();
+                m_p.pos[2] = p_bend[2];
+                let shift = m_p.pos[d2_p];
+                for k in 0..n_u {
+                    m_p.pos[k] = sub3(m_p.pos[k], shift);
+                }
+                m_p.pos[d1_p] = [0.1 * p_len, 0.2 * p_len, 0.9746794344808963 * p_len];
+                let base_p = m_p.pos.clone();
+                let (is_reg, _, f_vec, _) = m_p.eval_hinge_potential_and_force_with_spin(g_u, h_idx_p, 0.35);
+                assert_eq!(is_reg, p_len >= 1.5e-10, "unexpected support branch at p_len={p_len}");
+                let mut fn_max = 0.0f64;
+                let mut f_sum = [0.0f64; 3];
+                let mut t_sum = [0.0f64; 3];
+                for i in 0..n_u {
+                    fn_max = select_max(fn_max, norm(f_vec[i]));
+                    let trq = cross3(base_p[i], f_vec[i]);
+                    for d in 0..3 {
+                        f_sum[d] += f_vec[i][d];
+                        t_sum[d] += trq[d];
+                    }
+                }
+                let inv_fn = if fn_max > 0.0 { 1.0 / fn_max } else { 1.0 };
+                max_fbal_p = select_max(max_fbal_p, norm(f_sum) * inv_fn);
+                max_tbal_p = select_max(max_tbal_p, norm(t_sum) * inv_fn / 0.015);
+                for i in 0..n_u {
+                    if dedup_sup && p_len < 1e-11 && (i == d1_p || i == d2_p) && i <= 2 {
+                        // When d2 == c and w_p == 0 (||p|| < 1e-11), d2 inherits only O(1) c-force while
+                        // ||p|| < 1e-11 limits eps below what resolves ulp(V_fb)/(eps * |f_c|).
+                        continue;
+                    }
+                    let eps = if i == d1_p || i == d2_p {
+                        if p_len < 1e-11 {
+                            4e-12
+                        } else {
+                            select_max(1e-4 * p_len, 1e-14)
+                        }
+                    } else {
+                        1e-8
+                    };
+                    for d in 0..3 {
+                        m_p.pos = base_p.clone();
+                        m_p.pos[i][d] += eps;
+                        let (_, vp, _, _) = m_p.eval_hinge_potential_and_force_with_spin(g_u, h_idx_p, 0.35);
+                        m_p.pos = base_p.clone();
+                        m_p.pos[i][d] -= eps;
+                        let (_, vm, _, _) = m_p.eval_hinge_potential_and_force_with_spin(g_u, h_idx_p, 0.35);
+                        let f_fd = -(vp - vm) / (2.0 * eps);
+                        max_fd_p = select_max(max_fd_p, (f_vec[i][d] - f_fd).abs() * inv_fn);
+                    }
+                }
+            }
+        }
+        assert!(max_fd_p < 1e-7, "H-D support collapse FD err {max_fd_p}");
+        assert!(max_fbal_p < 1e-12, "H-D support collapse force balance err {max_fbal_p}");
+        assert!(max_tbal_p < 1e-12, "H-D support collapse torque balance err {max_tbal_p}");
+    }
+
+    #[test]
+    fn cosserat_director_fd_conservation_twist_and_mirror() {
+        let g = chain_graph(4);
+        let mut m = Mechanics::from_graph(&g, [0.0; 3]);
+        m.ensure_cache(&g, 4);
+        let (has_cg, _, nt_init) = m.inspect_cosserat_status(&g);
+        assert!(has_cg && nt_init == 1, "4-node chain must enable Cosserat with 1 twist pair");
+
+        // Trigger lazy Cosserat init via 3D pose check.
+        m.pos[2] = [0.024, 0.008, 0.005];
+        m.pos[3] = [0.033, 0.016, -0.004];
+        let mut max_fd = 0.0f64;
+        let mut max_f_bal = 0.0f64;
+        let mut max_t_bal = 0.0f64;
+
+        // 1. Bending (regular Pair + AntipodeChord) FD wrt pos and roll psi + spin torque balance.
+        let coss_anti_c_pos = {
+            let cg = m.cache.as_deref().unwrap().geom.cosserat_geom.as_deref().unwrap();
+            let basis_a = compute_cosserat_target_basis(&cg.hinge_rest[0], 0.25);
+            let em0 = &cg.edges[0];
+            let e1_r = em0.e1_r;
+            let d_r = em0.d_r;
+            let e3_r = cross3(e1_r, d_r);
+            let dstar = [
+                basis_a.dstar_loc[0] * e1_r[0] + basis_a.dstar_loc[1] * d_r[0] + basis_a.dstar_loc[2] * e3_r[0],
+                basis_a.dstar_loc[0] * e1_r[1] + basis_a.dstar_loc[1] * d_r[1] + basis_a.dstar_loc[2] * e3_r[1],
+                basis_a.dstar_loc[0] * e1_r[2] + basis_a.dstar_loc[1] * d_r[2] + basis_a.dstar_loc[2] * e3_r[2],
+            ];
+            let vh_a = norm3_hd_or(
+                [-dstar[0], -dstar[1] + 7.0e-4, -dstar[2] + 7.0e-4],
+                [-1.0, 0.0, 0.0],
+            );
+            [
+                m.pos[1][0] + 0.015 * vh_a[0],
+                m.pos[1][1] + 0.015 * vh_a[1],
+                m.pos[1][2] + 0.015 * vh_a[2],
+            ]
+        };
+        let bend_poses: &[(&str, [f64; 3], f64, f64)] = &[
+            ("coss_reg", [0.024, 0.008, 0.005], 0.42, -0.35),
+            ("coss_anti", coss_anti_c_pos, 0.0, 0.25),
+        ];
+        for &(tag, c_p, ang, tgt) in bend_poses {
+            let mut mb = m.clone();
+            mb.pos[2] = c_p;
+            mb.set_cosserat_edge_roll(&g, 0, ang);
+            let base_pos = mb.pos.clone();
+            let (is_reg, _, f_vec, f_psi) = mb.eval_hinge_potential_and_force_with_spin(&g, 0, tgt);
+            if tag == "coss_anti" {
+                assert!(!is_reg);
+            }
+            let e1 = norm3_hd_or(sub3(base_pos[1], base_pos[0]), [1.0, 0.0, 0.0]);
+            let mut fn_max = 0.0f64;
+            let mut fs = [0.0f64; 3];
+            let mut ts = scale3(e1, f_psi);
+            for i in 0..4 {
+                fn_max = select_max(fn_max, norm(f_vec[i]));
+                let trq = cross3(base_pos[i], f_vec[i]);
+                for d in 0..3 {
+                    fs[d] += f_vec[i][d];
+                    ts[d] += trq[d];
+                }
+            }
+            let inv_fn = if fn_max > 0.0 { 1.0 / fn_max } else { 1.0 };
+            max_f_bal = select_max(max_f_bal, norm(fs) * inv_fn);
+            max_t_bal = select_max(max_t_bal, norm(ts) * inv_fn / 0.015);
+            let eps = if tag == "coss_anti" { 1e-7 } else { 1e-8 };
+            for i in 0..4 {
+                for d in 0..3 {
+                    let mut mp = mb.clone();
+                    mp.pos[i][d] += eps;
+                    let (_, vp, _, _) = mp.eval_hinge_potential_and_force_with_spin(&g, 0, tgt);
+                    let mut mm = mb.clone();
+                    mm.pos[i][d] -= eps;
+                    let (_, vm, _, _) = mm.eval_hinge_potential_and_force_with_spin(&g, 0, tgt);
+                    let f_fd = -(vp - vm) / (2.0 * eps);
+                    max_fd = select_max(max_fd, (f_vec[i][d] - f_fd).abs() * inv_fn);
+                }
+            }
+            let eps_p = 1e-7;
+            let mut mpp = mb.clone();
+            mpp.set_cosserat_edge_roll(&g, 0, ang + eps_p);
+            let (_, vpp, _, _) = mpp.eval_hinge_potential_and_force_with_spin(&g, 0, tgt);
+            let mut mpm = mb.clone();
+            mpm.set_cosserat_edge_roll(&g, 0, ang - eps_p);
+            let (_, vpm, _, _) = mpm.eval_hinge_potential_and_force_with_spin(&g, 0, tgt);
+            let fp_fd = -(vpp - vpm) / (2.0 * eps_p);
+            let psi_scale = (inv_fn / 0.015).min(1.0);
+            max_fd = select_max(max_fd, (f_psi - fp_fd).abs() * psi_scale);
+        }
+
+        // 2. Bergou twist (regular u >= 1e-2 AND tapered 1e-4 < u < 1e-2) FD + balance.
+        for &(c_p, a1, a2) in &[
+            ([0.024, 0.008, 0.005], 0.30, -0.45),
+            ([0.0005, 0.0007, 0.0002], 0.15, -0.25),
+        ] {
+            let mut mt = m.clone();
+            mt.pos[2] = c_p;
+            mt.set_cosserat_edge_roll(&g, 0, a1);
+            mt.set_cosserat_edge_roll(&g, 1, a2);
+            let base_pos = mt.pos.clone();
+            let (ok, _, f_vec, fp1, fp2) = mt.eval_twist_potential_and_force_with_spin(&g, 0);
+            assert!(ok, "Bergou twist should evaluate at {c_p:?}");
+            let t1 = norm3_hd_or(sub3(base_pos[1], base_pos[0]), [1.0, 0.0, 0.0]);
+            let t2 = norm3_hd_or(sub3(base_pos[2], base_pos[1]), [1.0, 0.0, 0.0]);
+            let mut fn_max = 0.0f64;
+            let mut fs = [0.0f64; 3];
+            let mut ts = [
+                fp1 * t1[0] + fp2 * t2[0],
+                fp1 * t1[1] + fp2 * t2[1],
+                fp1 * t1[2] + fp2 * t2[2],
+            ];
+            for i in 0..4 {
+                fn_max = select_max(fn_max, norm(f_vec[i]));
+                let trq = cross3(base_pos[i], f_vec[i]);
+                for d in 0..3 {
+                    fs[d] += f_vec[i][d];
+                    ts[d] += trq[d];
+                }
+            }
+            let inv_fn = if fn_max > 0.0 { 1.0 / fn_max } else { 1.0 };
+            max_f_bal = select_max(max_f_bal, norm(fs) * inv_fn);
+            max_t_bal = select_max(max_t_bal, norm(ts) * inv_fn / 0.015);
+            let eps = 1e-8;
+            for i in 0..4 {
+                for d in 0..3 {
+                    let mut mp = mt.clone();
+                    mp.pos[i][d] += eps;
+                    let (_, vp, _, _, _) = mp.eval_twist_potential_and_force_with_spin(&g, 0);
+                    let mut mm = mt.clone();
+                    mm.pos[i][d] -= eps;
+                    let (_, vm, _, _, _) = mm.eval_twist_potential_and_force_with_spin(&g, 0);
+                    let f_fd = -(vp - vm) / (2.0 * eps);
+                    max_fd = select_max(max_fd, (f_vec[i][d] - f_fd).abs() * inv_fn);
+                }
+            }
+            let eps_p = 1e-7;
+            let mut mp1 = mt.clone();
+            mp1.set_cosserat_edge_roll(&g, 0, a1 + eps_p);
+            let (_, vp1, _, _, _) = mp1.eval_twist_potential_and_force_with_spin(&g, 0);
+            let mut mm1 = mt.clone();
+            mm1.set_cosserat_edge_roll(&g, 0, a1 - eps_p);
+            let (_, vm1, _, _, _) = mm1.eval_twist_potential_and_force_with_spin(&g, 0);
+            max_fd = select_max(max_fd, (fp1 - (-(vp1 - vm1) / (2.0 * eps_p))).abs());
+
+            let mut mp2 = mt.clone();
+            mp2.set_cosserat_edge_roll(&g, 1, a2 + eps_p);
+            let (_, vp2, _, _, _) = mp2.eval_twist_potential_and_force_with_spin(&g, 0);
+            let mut mm2 = mt.clone();
+            mm2.set_cosserat_edge_roll(&g, 1, a2 - eps_p);
+            let (_, vm2, _, _, _) = mm2.eval_twist_potential_and_force_with_spin(&g, 0);
+            max_fd = select_max(max_fd, (fp2 - (-(vp2 - vm2) / (2.0 * eps_p))).abs());
+        }
+        assert!(max_fd < 1e-7, "Cosserat FD max err {max_fd}");
+        assert!(max_f_bal < 1e-12, "Cosserat force balance max err {max_f_bal}");
+        assert!(max_t_bal < 1e-12, "Cosserat torque+spin balance max err {max_t_bal}");
+
+        // 3. SO(3) equivariance, rotate_about_center_z, remap_survivors, bincode roundtrip.
+        let make_rot = |ax: [f64; 3], ang: f64| -> Mat3 {
+            let n2 = norm(ax);
+            let k = [ax[0] / n2, ax[1] / n2, ax[2] / n2];
+            let (s, c) = libm::sincos(ang);
+            let mc = 1.0 - c;
+            [
+                [c + k[0] * k[0] * mc, k[0] * k[1] * mc - k[2] * s, k[0] * k[2] * mc + k[1] * s],
+                [k[1] * k[0] * mc + k[2] * s, c + k[1] * k[1] * mc, k[1] * k[2] * mc - k[0] * s],
+                [k[2] * k[0] * mc - k[1] * s, k[2] * k[1] * mc + k[0] * s, c + k[2] * k[2] * mc],
+            ]
+        };
+        let rot = make_rot([0.4, -0.7, 0.5], 1.17);
+        let mut mr0 = m.clone();
+        mr0.set_cosserat_edge_roll(&g, 0, 0.37);
+        let (_, _, f0, fpsi0) = mr0.eval_hinge_potential_and_force_with_spin(&g, 0, -0.35);
+        let mut mr1 = mr0.clone();
+        mr1.rotate_rigid_3d(&rot);
+        let (_, _, f1, fpsi1) = mr1.eval_hinge_potential_and_force_with_spin(&g, 0, -0.35);
+        assert!((fpsi0 - fpsi1).abs() < 1e-12);
+        for i in 0..4 {
+            let rf0 = mat3_mul_vec(&rot, f0[i]);
+            assert!(norm(sub3(rf0, f1[i])) < 1e-12, "SO(3) Cosserat force err node {i}");
+        }
+
+        let mut mr_z = mr0.clone();
+        mr_z.rotate_about_center_z(0.6);
+        assert_eq!(mr_z.remap_survivors(&[Some(0), Some(1), Some(2), None]), 3);
+        assert!(mr_z.cosserat.as_deref().unwrap().edges.iter().all(|e| e.a < 3 && e.b < 3));
+
+        // 4. Finite-step L_perp endpoint couple + spin + orbital angular momentum conservation in vacuum.
+        let mut mv = mr0.clone();
+        mv.cosserat.as_deref_mut().unwrap().edges[0].omega = 25.0;
+        let com0 = mv.center();
+        let mut l0_orb = [0.0f64; 3];
+        for i in 0..4 {
+            l0_orb = add3(l0_orb, cross3(sub3(mv.pos[i], com0), scale3(mv.velocity[i], mv.mass[i])));
+        }
+        let (l0_spin, _) = mv.total_spin_angular_momentum(&g);
+        let l0_tot = add3(l0_orb, l0_spin);
+        let env_vac = StepEnv {
+            water: MediumProps::vacuum(),
+            air: MediumProps::vacuum(),
+            sea_level_m: 1e6,
+            ground_z_m: -1e6,
+            ground_mu: 0.0,
+            gravity_ms2: 0.0,
+            current: [0.0; 3],
+            wind: [0.0; 3],
+        };
+        for _ in 0..16 {
+            let _ = mv.step_3d_driven_proto3_with_k(&g, &[0.3, -0.4, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0], 1.0, 0.2, &env_vac, 2, None);
+        }
+        let com1 = mv.center();
+        let mut l1_orb = [0.0f64; 3];
+        for i in 0..4 {
+            l1_orb = add3(l1_orb, cross3(sub3(mv.pos[i], com1), scale3(mv.velocity[i], mv.mass[i])));
+        }
+        let (l1_spin, _) = mv.total_spin_angular_momentum(&g);
+        let l1_tot = add3(l1_orb, l1_spin);
+        assert!(norm(sub3(l1_tot, l0_tot)) < 1e-16, "vacuum L_perp+spin drift {}", norm(sub3(l1_tot, l0_tot)));
+
+        // Wet spinning-rod axial drag impulse closure (straight rod so linear RFT drag is 0):
+        // `total_ext_torque_com` must close `ΔL_orb+spin` including `-c_spin * psi_acc`.
+        let mut mw = Mechanics::from_graph(&g, [0.0; 3]);
+        mw.ensure_cache(&g, 4);
+        let _ = mw.eval_hinge_potential_and_force_with_spin(&g, 0, 0.0);
+        mw.cosserat.as_deref_mut().unwrap().edges[0].omega = 25.0;
+        let mut aud_spin = GroundedStepAudit::default();
+        let env_spin = StepEnv {
+            water: MediumProps { rho: 0.0, mu: 1.5, ..MediumProps::vacuum() },
+            air: MediumProps { rho: 0.0, mu: 1.5, ..MediumProps::vacuum() },
+            sea_level_m: 1e6,
+            ground_z_m: -1e6,
+            ground_mu: 0.0,
+            gravity_ms2: 0.0,
+            current: [0.0; 3],
+            wind: [0.0; 3],
+        };
+        for _ in 0..16 {
+            let _ = mw.step_3d_driven_proto3_with_k(&g, &[0.0; 8], 0.0, 0.0, &env_spin, 2, Some(&mut aud_spin));
+        }
+        let spin_budget_err = norm(sub3(aud_spin.total_delta_l_com, aud_spin.total_ext_torque_com));
+        assert!(
+            norm(aud_spin.total_ext_torque_com) > 1e-12 && spin_budget_err < 1e-18,
+            "wet spin-drag audit mismatch: err={spin_budget_err} ext={:?}",
+            aud_spin.total_ext_torque_com
+        );
+
+        // 5. Finless 6-node explicitly arched slice1 64-tick mirror pair at g = 9.81 and g = 0.0.
+        let mut g_sw = crate::development::anguilliform_swimmer_fixture();
+        g_sw.loci[0].weights[0] = 16000;
+        g_sw.loci[0].weights[3] = 16000;
+        g_sw.loci[0].weights[4] = 12000;
+        g_sw.loci[2].weights = [14000, 0, 0, 0, 0, 0, 0, 0];
+        g_sw.loci[3].weights = [0, 14000, 0, 0, 0, 0, 0, 0];
+        g_sw.loci[4].weights = [0, 0, 24000, 12000, 0, 0, 0, 0];
+        let mut g_s1 = crate::development::develop(&g_sw, 1.0, 0.0);
+        let n_s1 = 6.min(g_s1.nodes.len());
+        g_s1.nodes.truncate(n_s1);
+        g_s1.edges.retain(|&[u, v]| usize::from(u) < n_s1 && usize::from(v) < n_s1);
+        g_s1.webs.retain(|&[a, b, c]| usize::from(a) < n_s1 && usize::from(b) < n_s1 && usize::from(c) < n_s1);
+        const ARCH_Z: [f64; 6] = [0.0, 0.00060, 0.00165, 0.00309, 0.00487, 0.00693];
+        for i in 0..n_s1 {
+            g_s1.nodes[i].rest[2] = ARCH_Z[i];
+        }
+        g_s1.revision = g_s1.revision.wrapping_add(1);
+        let mut m_base = Mechanics::from_graph(&g_s1, [0.0; 3]);
+        m_base.ensure_cache(&g_s1, n_s1);
+        let (has_3d_arch, _, _) = m_base.inspect_hd_frames(&g_s1);
+        assert!(has_3d_arch, "arched mirror fixture must have nonzero 3D rest curvature");
+        {
+            let c_m = m_base.cache.as_deref_mut().unwrap();
+            std::sync::Arc::make_mut(&mut c_m.geom).rest_fwd = std::f64::consts::PI;
+            c_m.refresh_hinge_lat_arms();
+        }
+        let cg_s1 = m_base.cache.as_deref().unwrap().geom.cosserat_geom.clone().unwrap();
+        let rot0 = m_base.cache.as_deref().unwrap().last_rot;
+        ensure_cosserat_state_with(&mut m_base.cosserat, &cg_s1, &m_base.pos[..n_s1], &rot0);
+        assert!(m_base.inspect_cosserat_status(&g_s1).1 > 0, "arched mirror fixture must activate Cosserat directors");
+        let c_mid = m_base.center();
+        m_base.translate([-c_mid[0], -c_mid[1], -1.5 - c_mid[2]]);
+
+        let wrap_pi = |a: f64| {
+            let mut x = a;
+            while x > std::f64::consts::PI {
+                x -= std::f64::consts::TAU;
+            }
+            while x <= -std::f64::consts::PI {
+                x += std::f64::consts::TAU;
+            }
+            x
+        };
+        for &grav in &[9.81f64, 0.0f64] {
+            let env_s1 = StepEnv {
+                water: MediumProps::water(),
+                air: MediumProps::air(0.6),
+                sea_level_m: 0.0,
+                ground_z_m: -2.0,
+                ground_mu: 0.0,
+                gravity_ms2: grav,
+                current: [0.0; 3],
+                wind: [0.0; 3],
+            };
+            let mut mp = m_base.clone();
+            let mut mn = m_base.clone();
+            mn.mirror_about_plane(1);
+            let mut cpg_p = crate::brain::SegmentCpg::default();
+            let mut cpg_n = crate::brain::SegmentCpg::default();
+            let yp0 = mp.planar_yaw(&g_s1).expect("initial mirror +yaw");
+            let yn0 = mn.planar_yaw(&g_s1).expect("initial mirror -yaw");
+            let (mut yp, mut yn) = (yp0, yn0);
+            for _ in 0..64 {
+                cpg_p.step_intero(0.8, 0.0, 0.5, DT);
+                cpg_n.step_intero(0.8, 0.0, 0.5, DT);
+                let cpg_neg: [f64; 8] = std::array::from_fn(|k| -cpg_n.outputs[k]);
+                let (_, y1, _, _, _) = mp.step_3d_driven_cpg_bounds(&g_s1, &cpg_p.outputs, 1.0, 0.5, &env_s1);
+                let (_, y2, _, _, _) = mn.step_3d_driven_cpg_bounds(&g_s1, &cpg_neg, 1.0, -0.5, &env_s1);
+                yp = y1.unwrap_or(yp);
+                yn = y2.unwrap_or(yn);
+            }
+            let dy_p = wrap_pi(yp - yp0);
+            let dy_n = wrap_pi(yn - yn0);
+            let mut max_mir_err = 0.0f64;
+            for i in 0..n_s1 {
+                let err = norm(sub3(mn.pos[i], [mp.pos[i][0], -mp.pos[i][1], mp.pos[i][2]]));
+                max_mir_err = select_max(max_mir_err, err);
+            }
+            assert!(
+                dy_p.abs() >= 0.05 && dy_n.abs() >= 0.05 && dy_p * dy_n < 0.0,
+                "slice1 mirror grav={grav} failed authority: yp={dy_p} yn={dy_n}"
+            );
+            assert!(
+                wrap_pi(dy_p + dy_n).abs() < 1e-10,
+                "slice1 mirror grav={grav} yaw asymmetry {}",
+                wrap_pi(dy_p + dy_n)
+            );
+            assert!(max_mir_err < 1e-12, "slice1 mirror grav={grav} pos err {max_mir_err}");
+        }
+    }
+
+    #[test]
+    fn dorsal_fish_rigid_and_active_fin_controls() {
+        let make_dorsal = |two_seg_fin: bool| -> Graph {
+            let mut nodes: Vec<Node> = (0..5)
+                .map(|i| {
+                    make_test_node(
+                        [0.015 * (i as f64), 0.0, 0.0],
+                        [1.0, 0.0, 0.0],
+                        (i > 0).then_some((i - 1) as u8),
+                        i as u8,
+                    )
+                })
+                .collect();
+            let fin_lvl = if two_seg_fin { 5 } else { 2 };
+            let fin = make_test_node([0.015, 0.0, 0.008], [0.0, 0.0, 1.0], Some(1), fin_lvl);
+            nodes.push(fin);
+            let mut edges = vec![[0, 1], [1, 2], [2, 3], [3, 4], [1, 5]];
+            if two_seg_fin {
+                let fin_tip = make_test_node([0.023, 0.0, 0.014], [0.8, 0.0, 0.6], Some(5), 6);
+                nodes.push(fin_tip);
+                edges.push([5, 6]);
+            }
+            Graph {
+                nodes,
+                edges,
+                webs: Vec::new(),
+                revision: u32::from(two_seg_fin),
+            }
+        };
+        let env = fluid_env(1025.0, 1e-3, [0.0; 3]);
+
+        // 1. Small amp=0.02 startup control (zero deadzone).
+        let g6 = make_dorsal(false);
+        let mut m0 = Mechanics::from_graph(&g6, [0.0; 3]);
+        let (has3d, n_m, infos) = m0.inspect_hd_frames(&g6);
+        assert!(has3d && n_m == 6 && infos.iter().filter(|h| !h.unsigned_3d && h.valid).count() >= 3);
+        let start = m0.center();
+        for t in 0..64 {
+            let ph = std::f64::consts::TAU * 2.8 * (t as f64) * DT;
+            let mut cpg = [0.0f64; 8];
+            for k in 0..5 {
+                cpg[k] = 0.02 * libm::sin(ph - 0.9 * (k as f64));
+            }
+            let _ = m0.step_3d_driven_cpg_bounds(&g6, &cpg, 1.0, 0.0, &env);
+        }
+        assert!(norm(sub3(m0.center(), start)) > 1e-5, "dorsal amp=0.02 stalled");
+        assert_eq!(m0.hd_runtime_fallbacks, 0);
+
+        // 2. Control A (6 nodes, unactuated dorsal fin cpg[1]=0) & Control B (7 nodes, active swept fin).
+        let wrap_pi = |a: f64| {
+            (a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
+        };
+        let run_ctrl = |g: &Graph,
+                        sgn: f64,
+                        fin_slot5_amp: f64,
+                        force_sym_rest_fwd: bool|
+         -> (f64, f64, f64, Vec<[f64; 3]>) {
+            let mut m = Mechanics::from_graph(g, [0.0; 3]);
+            let mut rest_fwd = m.cached_rest_forward_angle(g);
+            if force_sym_rest_fwd {
+                let c = m.cache.as_deref_mut().unwrap();
+                std::sync::Arc::make_mut(&mut c.geom).rest_fwd = std::f64::consts::PI;
+                c.refresh_hinge_lat_arms();
+                rest_fwd = std::f64::consts::PI;
+            }
+            let p0 = m.center();
+            let mut yaw_final = 0.0;
+            for t in 0..64 {
+                let ph = std::f64::consts::TAU * 2.8 * (t as f64) * DT;
+                let mut cpg = [0.0f64; 8];
+                for k in 2..=3 {
+                    cpg[k] = 0.65 * libm::sin(sgn * (ph - 0.9 * (k as f64)));
+                }
+                cpg[5] = fin_slot5_amp * libm::sin(ph);
+                let (_, yaw_opt, _, _, _) =
+                    m.step_3d_driven_cpg_bounds(g, &cpg, 1.0, sgn * 0.85, &env);
+                assert!(m.pos.iter().all(|p| p.iter().all(|x| x.is_finite())));
+                yaw_final = yaw_opt.unwrap_or(0.0);
+            }
+            assert_eq!(m.hd_runtime_fallbacks, 0, "sgn={sgn} fin5={fin_slot5_amp}");
+            (norm(sub3(m.center(), p0)), yaw_final, rest_fwd, m.pos)
+        };
+        let max_mirror_err = |pa: &[[f64; 3]], pb: &[[f64; 3]]| -> f64 {
+            let mut me = 0.0f64;
+            for (a, b) in pa.iter().zip(pb.iter()) {
+                me = select_max(me, norm(sub3(*b, [a[0], -a[1], a[2]])));
+            }
+            me
+        };
+
+        // Log unforced calibrated behavior on Control A first (diagnosing calibration pitch bias).
+        {
+            let (dp_cal, yp_cal, rfp_cal, pp_cal) = run_ctrl(&g6, 1.0, 0.0, false);
+            let (dm_cal, ym_cal, rfm_cal, pm_cal) = run_ctrl(&g6, -1.0, 0.0, false);
+            let dy_cal = wrap_pi(yp_cal + ym_cal);
+            let me_cal = max_mirror_err(&pp_cal, &pm_cal);
+            println!(
+                "dorsal_fish_calibrated ctrlA: rest_fwd_p={rfp_cal} rest_fwd_m={rfm_cal} dp={dp_cal} dm={dm_cal} wrap_yaw_sum={dy_cal} max_pos_mirror_err={me_cal}"
+            );
+        }
+
+        // True Control A symmetry isolating H-D solver with exact midline rest_fwd = PI.
+        let (dp, yp, rfp, pp) = run_ctrl(&g6, 1.0, 0.0, true);
+        let (dm, ym, rfm, pm) = run_ctrl(&g6, -1.0, 0.0, true);
+        let me_a = max_mirror_err(&pp, &pm);
+        assert!(dp > 1e-4 && wrap_pi(yp).abs() > 0.05, "ctrlA dp={dp} yp={yp} rest_fwd={rfp}");
+        assert!(
+            (dp - dm).abs() / dp < 1e-10,
+            "ctrlA L/R disp asymmetry: dp={dp} dm={dm} rfp={rfp} rfm={rfm}"
+        );
+        assert!(
+            wrap_pi(yp + ym).abs() < 1e-10,
+            "ctrlA L/R yaw asymmetry: yp={yp} ym={ym} sum={}",
+            wrap_pi(yp + ym)
+        );
+        assert!(me_a < 1e-12, "ctrlA pos mirror err {me_a}");
+
+        // 3. Control B (7 nodes, active swept sagittal fin (1,5,6) unsigned_3d on b_cpg_slot=5).
+        let g7 = make_dorsal(true);
+        let mut m7 = Mechanics::from_graph(&g7, [0.0; 3]);
+        let (_, n7, infos7) = m7.inspect_hd_frames(&g7);
+        assert_eq!(n7, 7);
+        assert!(infos7.iter().any(|h| h.a == 1 && h.b == 5 && h.c == 6 && h.unsigned_3d));
+        let (dp7, yp7, rfp7, pp7) = run_ctrl(&g7, 1.0, 0.55, true);
+        let (dm7, ym7, rfm7, pm7) = run_ctrl(&g7, -1.0, 0.55, true);
+        let me_b = max_mirror_err(&pp7, &pm7);
+        assert!(dp7 > 1e-4 && wrap_pi(yp7).abs() > 0.05, "ctrlB dp={dp7} yp={yp7} rest_fwd={rfp7}");
+        assert!(
+            (dp7 - dm7).abs() / dp7 < 1e-10,
+            "ctrlB L/R disp asymmetry: dp={dp7} dm={dm7} rfp={rfp7} rfm={rfm7}"
+        );
+        assert!(
+            wrap_pi(yp7 + ym7).abs() < 1e-10,
+            "ctrlB L/R yaw asymmetry: yp={yp7} ym={ym7} sum={}",
+            wrap_pi(yp7 + ym7)
+        );
+        assert!(me_b < 1e-12, "ctrlB pos mirror err {me_b}");
+        let (dm7_broken, ym7_broken, _, _) = run_ctrl(&g7, -1.0, -0.55, true);
+        let asym_broken = ((dp7 - dm7_broken).abs() / dp7).max(wrap_pi(yp7 + ym7_broken).abs());
+        assert!(
+            asym_broken > 1e-4,
+            "negating sagittal cpg[5] should break Y-reflection symmetry, got asym={asym_broken}"
+        );
+    }
+
+    #[test]
+    fn dry_land_coupled_coulomb_suite() {
+        let mut g_noweb = chain_graph(4);
+        for nd in &mut g_noweb.nodes {
+            nd.mineral = 0.6;
+        }
+        let mut g_web = g_noweb.clone();
+        g_web.webs = vec![[0, 1, 2], [1, 2, 3]];
+
+        let env_dry = StepEnv {
+            water: MediumProps::water(),
+            air: MediumProps::air(0.6),
+            sea_level_m: -1.0,
+            ground_z_m: 0.0,
+            ground_mu: 0.6,
+            gravity_ms2: 9.81,
+            current: [0.0; 3],
+            wind: [0.0; 3],
+        };
+
+        for (label, g) in [("noweb", &g_noweb), ("web", &g_web)] {
+            // 1. Static hold on dry ground: zero drift, exact weight normal force, zero penetration/cone violation.
+            let mut m_hold = Mechanics::from_graph(g, [0.0, 0.0, 0.005]);
+            let net_weight = m_hold.total_mass() * 9.81
+                - m_hold.total_buoyancy_n(1025.0, env_dry.air.rho, env_dry.sea_level_m, 9.81);
+            let mut aud = GroundedStepAudit::default();
+            let cpg0 = [0.0f64; 8];
+            let (com_d, _, _, _, _) =
+                m_hold.step_3d_driven_proto3_with_k(g, &cpg0, 0.0, 0.0, &env_dry, 2, Some(&mut aud));
+            assert!(norm([com_d[0], com_d[1], 0.0]) < 1e-12, "{label} hold xy drift {com_d:?}");
+            assert!(
+                (m_hold.last_contact_normal_n - net_weight).abs() / net_weight < 1e-9,
+                "{label} net_weight {net_weight} vs {}",
+                m_hold.last_contact_normal_n
+            );
+            assert!(aud.final_max_pen_m <= 1e-14, "{label} hold pen {}", aud.final_max_pen_m);
+            assert!(aud.final_max_cone_violation <= 1e-14, "{label} hold cone {}", aud.final_max_cone_violation);
+
+            // 2. Anisotropic oblique slide: strictly dissipative work, zero penetration/cone violation.
+            let mut m_slide = Mechanics::from_graph(g, [0.0, 0.0, 0.005]);
+            m_slide.set_velocity_all([0.5, 0.25, 0.0]);
+            let mut aud_s = GroundedStepAudit::default();
+            for _ in 0..8 {
+                let _ = m_slide.step_3d_driven_proto3_with_k(
+                    g,
+                    &cpg0,
+                    0.0,
+                    0.0,
+                    &env_dry,
+                    2,
+                    Some(&mut aud_s),
+                );
+            }
+            assert!(aud_s.contact_work_j < 0.0, "{label} slide work {}", aud_s.contact_work_j);
+            assert!(aud_s.final_max_pen_m <= 1e-14, "{label} slide pen {}", aud_s.final_max_pen_m);
+            assert!(
+                aud_s.final_max_cone_violation <= 1e-14,
+                "{label} slide cone {}",
+                aud_s.final_max_cone_violation
+            );
+
+            // 3. Lift-off release: touching at start with upward velocity +0.2 m/s and nonzero XY speed.
+            // Accumulated lam_t must undo completely when normal separates => last_contact_normal_n == 0.0,
+            // bit-exact match vs ground_mu=0 on the same grounded solver path, < 1e-5 vs free flight in air,
+            // and < 1e-12 vs free flight in vacuum.
+            let mut m_lift = Mechanics::from_graph(g, [0.0, 0.0, 0.005]);
+            m_lift.set_velocity_all([0.3, -0.15, 0.2]);
+            let mut m_lift_mu0 = Mechanics::from_graph(g, [0.0, 0.0, 0.005]);
+            m_lift_mu0.set_velocity_all([0.3, -0.15, 0.2]);
+            let env_dry_mu0 = StepEnv {
+                ground_mu: 0.0,
+                ..env_dry
+            };
+            let mut m_air = Mechanics::from_graph(g, [0.0, 0.0, 0.5]);
+            m_air.set_velocity_all([0.3, -0.15, 0.2]);
+            let mut aud_l = GroundedStepAudit::default();
+            let _ = m_lift.step_3d_driven_proto3_with_k(g, &cpg0, 0.0, 0.0, &env_dry, 2, Some(&mut aud_l));
+            let _ = m_lift_mu0.step_3d_driven_proto3_with_k(g, &cpg0, 0.0, 0.0, &env_dry_mu0, 2, None);
+            let _ = m_air.step_3d_driven_cpg_bounds(g, &cpg0, 0.0, 0.0, &env_dry);
+            assert_eq!(m_lift.last_contact_normal_n, 0.0, "{label} lift normal != 0");
+            for i in 0..m_lift.pos.len() {
+                for d in 0..3 {
+                    assert_eq!(
+                        m_lift.pos[i][d].to_bits(),
+                        m_lift_mu0.pos[i][d].to_bits(),
+                        "{label} lift vs mu=0 mismatch node {i} axis {d}: {} vs {}",
+                        m_lift.pos[i][d],
+                        m_lift_mu0.pos[i][d]
+                    );
+                }
+                assert!((m_lift.pos[i][0] - m_air.pos[i][0]).abs() < 1e-5);
+                assert!((m_lift.pos[i][1] - m_air.pos[i][1]).abs() < 1e-5);
+            }
+
+            let env_vac = StepEnv {
+                air: MediumProps::vacuum(),
+                ..env_dry
+            };
+            let mut m_lift_vac = Mechanics::from_graph(g, [0.0, 0.0, 0.005]);
+            m_lift_vac.set_velocity_all([0.3, -0.15, 0.2]);
+            let mut m_air_vac = Mechanics::from_graph(g, [0.0, 0.0, 0.5]);
+            m_air_vac.set_velocity_all([0.3, -0.15, 0.2]);
+            let _ = m_lift_vac.step_3d_driven_proto3_with_k(g, &cpg0, 0.0, 0.0, &env_vac, 2, None);
+            let _ = m_air_vac.step_3d_driven_cpg_bounds(g, &cpg0, 0.0, 0.0, &env_vac);
+            assert_eq!(m_lift_vac.last_contact_normal_n, 0.0, "{label} vac lift normal != 0");
+            for i in 0..m_lift_vac.pos.len() {
+                assert!((m_lift_vac.pos[i][0] - m_air_vac.pos[i][0]).abs() < 1e-12);
+                assert!((m_lift_vac.pos[i][1] - m_air_vac.pos[i][1]).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn near_floor_pair_key_cached_and_webbed_parity() {
+        let mut g_rigid = chain_graph(4);
+        let mut g_hydro = chain_graph(4);
+        g_hydro.nodes[1].tissue[tissue::HYDRO] = 0.8;
+        let mut g_web = chain_graph(4);
+        g_web.webs = vec![[0, 1, 2], [1, 2, 3]];
+
+        for (tag, g) in [("rigid", &g_rigid), ("hydro", &g_hydro), ("web", &g_web)] {
+            let z_near = 0.005 + 0.5e-6;
+            let z_clear = 0.005 + 2.0e-6;
+            let mut m_near = Mechanics::from_graph(g, [0.0, 0.0, z_near]);
+            let mut m_clear = Mechanics::from_graph(g, [0.0, 0.0, z_clear]);
+
+            // 1. Submerged parity across pelagic_pair_keys, single_medium_pair_keys, prefloored uncached & cached.
+            let k_pel_n = m_near.pelagic_pair_keys(g, 4, 0.0, 1.0).unwrap();
+            let k_pel_c = m_clear.pelagic_pair_keys(g, 4, 0.0, 1.0).unwrap();
+            assert_ne!(k_pel_n.0 & PAIR_KEY_NEAR_FLOOR_BIT, 0, "{tag} wet near bit missing");
+            assert_eq!(k_pel_c.0 & PAIR_KEY_NEAR_FLOOR_BIT, 0, "{tag} wet clear bit set");
+            assert_ne!(k_pel_n, k_pel_c);
+
+            assert_eq!(m_near.single_medium_pair_keys(g, 4, 0.0, 1.0, 0.0, 9.81), Some(k_pel_n));
+            assert_eq!(m_clear.single_medium_pair_keys(g, 4, 0.0, 1.0, 0.0, 9.81), Some(k_pel_c));
+            assert_eq!(
+                m_near.single_medium_pair_keys_prefloored(g, 4, 0.0, 1.0, 0.0, 9.81, Some((true, true))),
+                Some(k_pel_n)
+            );
+            assert_eq!(
+                m_clear.single_medium_pair_keys_prefloored(g, 4, 0.0, 1.0, 0.0, 9.81, Some((true, false))),
+                Some(k_pel_c)
+            );
+
+            // 2. Dry-land parity across single_medium_pair_keys & prefloored.
+            let k_dry_n = m_near.single_medium_pair_keys(g, 4, 0.0, -1.0, 0.78, 9.81).unwrap();
+            let k_dry_c = m_clear.single_medium_pair_keys(g, 4, 0.0, -1.0, 0.78, 9.81).unwrap();
+            assert_ne!(k_dry_n.0 & PAIR_KEY_NEAR_FLOOR_BIT, 0, "{tag} dry near bit missing");
+            assert_eq!(k_dry_c.0 & PAIR_KEY_NEAR_FLOOR_BIT, 0, "{tag} dry clear bit set");
+            assert_eq!(
+                m_near.single_medium_pair_keys_prefloored(g, 4, 0.0, -1.0, 0.78, 9.81, None),
+                Some(k_dry_n)
+            );
+            assert_eq!(
+                m_clear.single_medium_pair_keys_prefloored(g, 4, 0.0, -1.0, 0.78, 9.81, None),
+                Some(k_dry_c)
+            );
+        }
+        let _ = &mut g_rigid;
     }
 }

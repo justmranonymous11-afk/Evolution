@@ -760,6 +760,10 @@ fn run_viral_2c_inner(
         "initial_dormant_infected_spores": init_prev.dormant_infected,
         "seeded_by_de_novo_excision": seeded_by_excision,
         "seeded_strain_ids": seeded_strains,
+        "on_host_updates": on_host_updates,
+        "on_field_updates": on_field_updates,
+        "off_host_updates": off_host_updates,
+        "off_field_updates": off_field_updates,
         "immune_on": results["immune_on"],
         "immune_off": results["immune_off"]
     });
@@ -7066,5 +7070,1429 @@ mod tests {
         assert_eq!(g["expr"]["muscle"]["median"], Value::Null);
         assert_eq!(g["gut_root_fallback_frac"]["contributing_seeds"].as_u64(), Some(0));
         assert_eq!(g["gut_root_fallback_frac"]["median"], Value::Null);
+    }
+
+    #[test]
+    #[ignore]
+    fn m3c2a_physics_audit() {
+        use sim_life::mechanics::{GroundedStepAudit, Mechanics, MediumProps, StepEnv, DT};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let ckpt_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("report/pilot_200k_step0b/pilot_20261127_200000.gnsz");
+        let raw_bytes = fs::read(&ckpt_path).expect("read pilot_20261127_200000.gnsz");
+        let w = unpack(&raw_bytes).expect("unpack pilot_20261127_200000.gnsz");
+
+        let norm3 = |v: [f64; 3]| -> f64 { (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt() };
+        let sub3 = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] };
+        let cross3 = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] {
+            [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+        };
+
+        let mut motile_orgs: Vec<&sim_life::Organism> = w
+            .life
+            .organisms
+            .iter()
+            .filter(|o| {
+                if o.biomass <= 0 || o.sessile_anchored || o.land.is_some() || o.nodes < 2 {
+                    return false;
+                }
+                w.geo
+                    .site(o.cell, w.tick)
+                    .map_or(false, |s| s.elevation_m < w.geo.sea_level_m(w.tick))
+            })
+            .collect();
+        motile_orgs.sort_by_key(|o| o.id);
+
+        let active_graph = |o: &sim_life::Organism| -> sim_life::development::Graph {
+            let mut g = o.graph.clone();
+            let n = o.nodes.min(g.nodes.len()).min(sim_life::development::MAX_NODES);
+            g.nodes.truncate(n);
+            g.edges.retain(|&[u, v]| usize::from(u) < n && usize::from(v) < n);
+            g.webs.retain(|&[a, b, c]| usize::from(a) < n && usize::from(b) < n && usize::from(c) < n);
+            g.revision = g.revision.wrapping_add(1);
+            g
+        };
+
+        let build_mech = |o: &sim_life::Organism, ag: &sim_life::development::Graph, z_shift: f64| -> Mechanics {
+            let mut m = if o.mechanics.pos.len() == ag.nodes.len() && o.mechanics.pos.len() >= 2 {
+                o.mechanics.clone()
+            } else {
+                Mechanics::from_graph(ag, o.position)
+            };
+            if z_shift != 0.0 {
+                m.translate([0.0, 0.0, z_shift]);
+            }
+            m.invalidate_cache();
+            m
+        };
+
+        // 1. Full pilot fallback census (static classification vs runtime fallback count).
+        let mut total_hinges = 0usize;
+        let mut planar_hinges = 0usize;
+        let mut unsigned_3d_hinges = 0usize;
+        let mut signed_3d_hinges = 0usize;
+        let mut hd_valid_dipole = 0usize;
+        let mut hd_valid_single = 0usize;
+        let mut static_hd_invalid_total = 0usize;
+        let mut static_hd_invalid_n_lt_4 = 0usize;
+        let mut static_hd_invalid_n_ge_4 = 0usize;
+        let mut has_3d_orgs = 0usize;
+        let mut n_eq_3_orgs = 0usize;
+        let mut hd_single_unbranched_count = 0usize;
+        let mut hd_single_unbranched_orgs = 0usize;
+        let mut hd_valid_min_p2_over_lu = f64::INFINITY;
+        let mut p2_lt_0_05 = 0usize;
+        let mut p2_0_05_0_10 = 0usize;
+        let mut p2_0_10_0_20 = 0usize;
+        let mut p2_0_20_0_30 = 0usize;
+        let mut p2_total_lt_0_3 = 0usize;
+        let mut invalid_reasons: BTreeMap<String, usize> = BTreeMap::new();
+        let mut invalid_samples: Vec<Value> = Vec::new();
+        for &o in &motile_orgs {
+            let ag = active_graph(o);
+            let mut m = build_mech(o, &ag, 0.0);
+            let (has3d, n_m, infos) = m.inspect_hd_frames(&ag);
+            if n_m == 3 {
+                n_eq_3_orgs += 1;
+            }
+            if has3d {
+                has_3d_orgs += 1;
+            }
+            let mut deg = [0u8; sim_life::development::MAX_NODES];
+            for &[u, v] in &ag.edges {
+                let (ui, vi) = (usize::from(u), usize::from(v));
+                if ui < n_m && vi < n_m {
+                    deg[ui] = deg[ui].saturating_add(1);
+                    deg[vi] = deg[vi].saturating_add(1);
+                }
+            }
+            let is_unbranched = deg[..n_m].iter().copied().max().unwrap_or(0) <= 2;
+            let mut org_has_single_unbranched = false;
+            for inf in infos {
+                total_hinges += 1;
+                if !has3d {
+                    planar_hinges += 1;
+                    continue;
+                }
+                if inf.unsigned_3d {
+                    unsigned_3d_hinges += 1;
+                    continue;
+                }
+                signed_3d_hinges += 1;
+                if inf.valid {
+                    let ratio = if inf.lu_rest > 0.0 {
+                        inf.p2_rest / inf.lu_rest
+                    } else {
+                        0.0
+                    };
+                    if ratio < hd_valid_min_p2_over_lu {
+                        hd_valid_min_p2_over_lu = ratio;
+                    }
+                    if ratio < 0.3 {
+                        p2_total_lt_0_3 += 1;
+                        if ratio < 0.05 {
+                            p2_lt_0_05 += 1;
+                        } else if ratio < 0.10 {
+                            p2_0_05_0_10 += 1;
+                        } else if ratio < 0.20 {
+                            p2_0_10_0_20 += 1;
+                        } else {
+                            p2_0_20_0_30 += 1;
+                        }
+                    }
+                    if inf.is_dipole {
+                        hd_valid_dipole += 1;
+                    } else {
+                        hd_valid_single += 1;
+                        if is_unbranched {
+                            hd_single_unbranched_count += 1;
+                            org_has_single_unbranched = true;
+                        }
+                    }
+                } else {
+                    static_hd_invalid_total += 1;
+                    if n_m < 4 {
+                        static_hd_invalid_n_lt_4 += 1;
+                    } else {
+                        static_hd_invalid_n_ge_4 += 1;
+                    }
+                    let a = usize::from(inf.a);
+                    let b = usize::from(inf.b);
+                    let c_i = usize::from(inf.c);
+                    let u = sub3(ag.nodes[a].rest, ag.nodes[b].rest);
+                    let v = sub3(ag.nodes[c_i].rest, ag.nodes[b].rest);
+                    let lu = norm3(u);
+                    let lv = norm3(v);
+                    let reason = if n_m == 3 {
+                        "n_eq_3"
+                    } else if n_m < 4 {
+                        "n_lt_3"
+                    } else if lu < 1e-12 || lv < 1e-12 {
+                        "n_ge_4_short_uv"
+                    } else {
+                        "n_ge_4_collinear_or_small_p2"
+                    };
+                    *invalid_reasons.entry(reason.to_string()).or_default() += 1;
+                    if invalid_samples.len() < 12 {
+                        invalid_samples.push(json!({
+                            "id": o.id, "n": n_m, "a": inf.a, "b": inf.b, "c": inf.c,
+                            "phi_rest": inf.phi_rest, "lu_rest": inf.lu_rest, "p2_rest": inf.p2_rest,
+                            "reason": reason
+                        }));
+                    }
+                }
+            }
+            if org_has_single_unbranched {
+                hd_single_unbranched_orgs += 1;
+            }
+        }
+        let pilot_census = json!({
+            "total_motile_multinode_orgs": motile_orgs.len(),
+            "n_eq_3_orgs": n_eq_3_orgs,
+            "has_3d_orgs": has_3d_orgs,
+            "total_hinges": total_hinges,
+            "planar_hinges": planar_hinges,
+            "unsigned_3d_hinges": unsigned_3d_hinges,
+            "signed_3d_hinges": signed_3d_hinges,
+            "hd_valid_dipole": hd_valid_dipole,
+            "hd_valid_single": hd_valid_single,
+            "hd_single_unbranched_count": hd_single_unbranched_count,
+            "hd_single_unbranched_orgs": hd_single_unbranched_orgs,
+            "hd_valid_min_p2_over_lu": if hd_valid_min_p2_over_lu.is_finite() { json!(hd_valid_min_p2_over_lu) } else { Value::Null },
+            "p2_over_lu_lt_0_3": {
+                "lt_0_05": p2_lt_0_05,
+                "b_0_05_0_10": p2_0_05_0_10,
+                "b_0_10_0_20": p2_0_10_0_20,
+                "b_0_20_0_30": p2_0_20_0_30,
+                "total_lt_0_3": p2_total_lt_0_3,
+            },
+            "static_hd_invalid_total": static_hd_invalid_total,
+            "static_hd_invalid_n_lt_4": static_hd_invalid_n_lt_4,
+            "static_hd_invalid_n_ge_4": static_hd_invalid_n_ge_4,
+            "static_invalid_reasons": invalid_reasons,
+            "static_invalid_samples": invalid_samples,
+        });
+
+        // 2. Targeted org 955548 planar grounded angular-momentum budget closure.
+        let org_955548_opt = w.life.organisms.iter().find(|o| o.id == 955548).or_else(|| {
+            motile_orgs.iter().copied().find(|o| {
+                let ag = active_graph(o);
+                let mut mm = build_mech(o, &ag, 0.0);
+                let (h3, n_m, _) = mm.inspect_hd_frames(&ag);
+                !h3 && n_m >= 5
+            })
+        });
+        let budget_955548 = if let Some(o9) = org_955548_opt {
+            let ag9 = active_graph(o9);
+            let mut m0 = build_mech(o9, &ag9, 0.0);
+            let (has3d, n_m, infos) = m0.inspect_hd_frames(&ag9);
+            let n_use = n_m.min(m0.pos.len());
+            let mut z_min = f64::INFINITY;
+            for i in 0..n_use {
+                z_min = z_min.min(m0.pos[i][2] - m0.radii[i]);
+            }
+            m0.translate([0.0, 0.0, -z_min]);
+            for i in 0..n_use {
+                m0.pos[i][2] += 0.002 * ((i % 3) as f64);
+                m0.velocity[i] = [0.0; 3];
+            }
+
+            let mut m_reb = Mechanics::default();
+            m_reb.swim_pitched = m0.swim_pitched;
+            for _ in 0..ag9.nodes.len() {
+                m_reb.append(&ag9, [0.0; 3]);
+            }
+            let _ = m_reb.inspect_hd_frames(&ag9);
+            let mut zr_min = f64::INFINITY;
+            for i in 0..n_use {
+                zr_min = zr_min.min(m_reb.pos[i][2] - m_reb.radii[i]);
+            }
+            m_reb.translate([0.0, 0.0, -zr_min]);
+            for i in 0..n_use {
+                m_reb.pos[i][2] += 0.002 * ((i % 3) as f64);
+                m_reb.velocity[i] = [0.0; 3];
+            }
+
+            let mk_rot = |ax: [f64; 3], ang: f64| -> [[f64; 3]; 3] {
+                let n2 = norm3(ax);
+                let k = [ax[0] / n2, ax[1] / n2, ax[2] / n2];
+                let (s, c) = ang.sin_cos();
+                let mc = 1.0 - c;
+                [
+                    [c + k[0] * k[0] * mc, k[0] * k[1] * mc - k[2] * s, k[0] * k[2] * mc + k[1] * s],
+                    [k[1] * k[0] * mc + k[2] * s, c + k[1] * k[1] * mc, k[1] * k[2] * mc - k[0] * s],
+                    [k[2] * k[0] * mc - k[1] * s, k[2] * k[1] * mc + k[0] * s, c + k[2] * k[2] * mc],
+                ]
+            };
+            let mut m_rot = m0.clone();
+            m_rot.rotate_rigid_3d(&mk_rot([0.4, -0.7, 0.6], 0.55));
+            let mut zrot_min = f64::INFINITY;
+            for i in 0..n_use {
+                zrot_min = zrot_min.min(m_rot.pos[i][2] - m_rot.radii[i]);
+            }
+            m_rot.translate([0.0, 0.0, -zrot_min]);
+
+            let cpg_load = [0.4, -0.35, 0.3, -0.25, 0.2, -0.15, 0.1, -0.05];
+            let env_vac = StepEnv {
+                water: MediumProps::vacuum(),
+                air: MediumProps::vacuum(),
+                sea_level_m: -1.0,
+                ground_z_m: 0.0,
+                ground_mu: 0.0,
+                gravity_ms2: 9.81,
+                current: [0.0; 3],
+                wind: [0.0; 3],
+            };
+            let env_wat = StepEnv {
+                water: MediumProps::water(),
+                air: MediumProps::air(0.6),
+                sea_level_m: 1.0,
+                ground_z_m: 0.0,
+                ground_mu: 0.0,
+                gravity_ms2: 9.81,
+                current: [0.0; 3],
+                wind: [0.0; 3],
+            };
+            let eval_fixture = |label: &str, m_init: Mechanics| -> Value {
+                let mut m_stat = m_init.clone();
+                let (_, _, inf_list) = m_stat.inspect_hd_frames(&ag9);
+                let mut max_f_bal = 0.0f64;
+                let mut max_t_bal = 0.0f64;
+                let mut max_fd = 0.0f64;
+                let mut max_roll_fd = 0.0f64;
+                let eps = 1e-8;
+                let eps_p = 1e-7;
+                let rotate_edge_d = |mm: &mut Mechanics, ei: usize, delta_psi: f64| {
+                    if let Some(cs) = mm.cosserat.as_deref_mut() {
+                        let st = &mut cs.edges[ei];
+                        let a_i = usize::from(st.a);
+                        let b_i = usize::from(st.b);
+                        let ev = [
+                            mm.pos[b_i][0] - mm.pos[a_i][0],
+                            mm.pos[b_i][1] - mm.pos[a_i][1],
+                            mm.pos[b_i][2] - mm.pos[a_i][2],
+                        ];
+                        let ev_n = norm3(ev);
+                        let t = if ev_n > 1e-12 {
+                            [ev[0] / ev_n, ev[1] / ev_n, ev[2] / ev_n]
+                        } else {
+                            st.prev_t
+                        };
+                        let dk = st.d[0] * t[0] + st.d[1] * t[1] + st.d[2] * t[2];
+                        let dp = [st.d[0] - dk * t[0], st.d[1] - dk * t[1], st.d[2] - dk * t[2]];
+                        let dn = norm3(dp).max(1e-12);
+                        let d0 = [dp[0] / dn, dp[1] / dn, dp[2] / dn];
+                        let tx = cross3(t, d0);
+                        let (s, c) = delta_psi.sin_cos();
+                        st.d = [
+                            c * d0[0] + s * tx[0],
+                            c * d0[1] + s * tx[1],
+                            c * d0[2] + s * tx[2],
+                        ];
+                        st.prev_t = t;
+                    }
+                };
+                for &active_tgt in &[false, true] {
+                    for inf in &inf_list {
+                        let tgt = if active_tgt { 0.35 } else { inf.phi_rest };
+                        let base_pos = m_stat.pos.clone();
+                        let com = m_stat.center();
+                        let (_, _, f_vec, f_psi) =
+                            m_stat.eval_hinge_potential_and_force_with_spin(&ag9, inf.hinge_idx, tgt);
+                        let mut fn_max = 0.0f64;
+                        let mut f_sum = [0.0f64; 3];
+                        let mut t_sum = if f_psi != 0.0 {
+                            let d = sub3(base_pos[usize::from(inf.b)], base_pos[usize::from(inf.a)]);
+                            let dl = norm3(d).max(1e-12);
+                            [f_psi * d[0] / dl, f_psi * d[1] / dl, f_psi * d[2] / dl]
+                        } else {
+                            [0.0; 3]
+                        };
+                        for i in 0..n_use {
+                            fn_max = fn_max.max(norm3(f_vec[i]));
+                            let tr = cross3(sub3(base_pos[i], com), f_vec[i]);
+                            for d in 0..3 {
+                                f_sum[d] += f_vec[i][d];
+                                t_sum[d] += tr[d];
+                            }
+                        }
+                        if fn_max > 0.0 {
+                            let inv_fn = 1.0 / fn_max;
+                            max_f_bal = max_f_bal.max(norm3(f_sum) * inv_fn);
+                            max_t_bal = max_t_bal.max(norm3(t_sum) * inv_fn / 0.015);
+                            for i in 0..n_use {
+                                for d in 0..3 {
+                                    let mut mp = m_stat.clone();
+                                    mp.pos = base_pos.clone();
+                                    mp.pos[i][d] += eps;
+                                    let (_, vp, _, _) = mp.eval_hinge_potential_and_force_with_spin(&ag9, inf.hinge_idx, tgt);
+                                    let mut mm = m_stat.clone();
+                                    mm.pos = base_pos.clone();
+                                    mm.pos[i][d] -= eps;
+                                    let (_, vm, _, _) = mm.eval_hinge_potential_and_force_with_spin(&ag9, inf.hinge_idx, tgt);
+                                    let f_fd = -(vp - vm) / (2.0 * eps);
+                                    max_fd = max_fd.max((f_vec[i][d] - f_fd).abs() * inv_fn);
+                                }
+                            }
+                            if let Some(ei) = m_stat
+                                .cosserat
+                                .as_deref()
+                                .and_then(|cs| cs.edges.iter().position(|e| e.a == inf.a && e.b == inf.b))
+                            {
+                                let mut mpp = m_stat.clone();
+                                rotate_edge_d(&mut mpp, ei, eps_p);
+                                let (_, vpp, _, _) = mpp.eval_hinge_potential_and_force_with_spin(&ag9, inf.hinge_idx, tgt);
+                                let mut mpm = m_stat.clone();
+                                rotate_edge_d(&mut mpm, ei, -eps_p);
+                                let (_, vpm, _, _) = mpm.eval_hinge_potential_and_force_with_spin(&ag9, inf.hinge_idx, tgt);
+                                let fp_fd = -(vpp - vpm) / (2.0 * eps_p);
+                                let psi_scale = (inv_fn / 0.015).min(1.0);
+                                let r_err = (f_psi - fp_fd).abs() * psi_scale;
+                                max_roll_fd = max_roll_fd.max(r_err);
+                                max_fd = max_fd.max(r_err);
+                            }
+                        }
+                    }
+                }
+
+                let mut m_vac = m_init.clone();
+                let mut aud_v = GroundedStepAudit::default();
+                for _ in 0..8 {
+                    let _ = m_vac.step_3d_driven_proto3_with_k(
+                        &ag9, &cpg_load, 1.0, 0.3, &env_vac, 2, Some(&mut aud_v),
+                    );
+                }
+                let mut m_wat = m_init;
+                let mut aud_w = GroundedStepAudit::default();
+                for _ in 0..8 {
+                    let _ = m_wat.step_3d_driven_proto3_with_k(
+                        &ag9, &cpg_load, 1.0, 0.3, &env_wat, 2, Some(&mut aud_w),
+                    );
+                }
+                let resid_no_h = norm3([
+                    aud_v.total_delta_l_com[0] - aud_v.total_ext_torque_com[0],
+                    aud_v.total_delta_l_com[1] - aud_v.total_ext_torque_com[1],
+                    aud_v.total_delta_l_com[2] - aud_v.total_ext_torque_com[2],
+                ]);
+                let resid_with_h = norm3([
+                    aud_v.total_delta_l_com[0] - aud_v.total_ext_torque_com[0] - aud_v.total_hinge_torque_com[0],
+                    aud_v.total_delta_l_com[1] - aud_v.total_ext_torque_com[1] - aud_v.total_hinge_torque_com[1],
+                    aud_v.total_delta_l_com[2] - aud_v.total_ext_torque_com[2] - aud_v.total_hinge_torque_com[2],
+                ]);
+                json!({
+                    "fixture": label,
+                    "static_max_f_bal": max_f_bal,
+                    "static_max_t_bal": max_t_bal,
+                    "static_max_fd": max_fd,
+                    "static_max_roll_fd": max_roll_fd,
+                    "vac_8t": {
+                        "grounded_substeps": aud_v.grounded_substeps,
+                        "max_hinge_torque_nm": aud_v.max_hinge_torque_nm,
+                        "max_hinge_torque_plane_n": aud_v.max_hinge_torque_plane_n,
+                        "max_hinge_torque_perp": aud_v.max_hinge_torque_perp,
+                        "total_hinge_torque_com": aud_v.total_hinge_torque_com,
+                        "total_ext_torque_com": aud_v.total_ext_torque_com,
+                        "total_ext_impulse_xyz": aud_v.total_ext_impulse_xyz,
+                        "last_contact_normal_n": m_vac.last_contact_normal_n,
+                        "total_delta_l_com": aud_v.total_delta_l_com,
+                        "budget_residual_without_hinge_torque": resid_no_h,
+                        "budget_residual_with_hinge_torque": resid_with_h,
+                        "internal_hinge_torque_norm": norm3(aud_v.total_hinge_torque_com),
+                    },
+                    "water_8t": {
+                        "grounded_substeps": aud_w.grounded_substeps,
+                        "max_hinge_torque_nm": aud_w.max_hinge_torque_nm,
+                        "max_hinge_torque_plane_n": aud_w.max_hinge_torque_plane_n,
+                        "max_hinge_torque_perp": aud_w.max_hinge_torque_perp,
+                        "total_hinge_torque_com_norm": norm3(aud_w.total_hinge_torque_com),
+                        "final_com_speed_ms": norm3([
+                            m_wat.velocity[0][0], m_wat.velocity[0][1], m_wat.velocity[0][2]
+                        ]),
+                    }
+                })
+            };
+            let f_saved = eval_fixture("saved_pitched", m0);
+            let f_rebuilt = eval_fixture("rebuilt", m_reb);
+            let f_rot = eval_fixture("rotated_3d", m_rot);
+            json!({
+                "found_exact_955548": o9.id == 955548,
+                "tested_id": o9.id,
+                "n": n_m,
+                "hinges": infos.len(),
+                "has_3d_rest": has3d,
+                "saved_pitched": f_saved,
+                "rebuilt": f_rebuilt,
+                "rotated_3d": f_rot,
+                "vac_8t": f_saved["vac_8t"],
+                "water_8t": f_saved["water_8t"],
+            })
+        } else {
+            json!({ "found_exact_955548": false, "error": "no planar n>=5 body found" })
+        };
+
+        // 3. Runtime guard closed-loop work across BOTH H-D guard crossings at fixed motor m = 0.15.
+        let loop_cross = {
+            use sim_life::development::{tissue, Graph, Node, K_TF, TISSUE_COUNT};
+            let mk_n = |rest: [f64; 3], ax: [f64; 3], p: Option<u8>, lv: u8| -> Node {
+                let mut tis = [0.0; TISSUE_COUNT];
+                tis[tissue::STRUCTURE] = 1.0;
+                Node {
+                    rest, axis: ax, parent: p, radius_m: 0.005, level: lv,
+                    voltage: -0.7, morphogen: [0.0; 4], tf: [0.0; K_TF], tissue: tis,
+                    mineral: 0.0, invagination: 0.0, light_bar: 0.0, stress_bar: 0.0,
+                    module_id: 0, severed_stump: false, expected_children: 0,
+                }
+            };
+            let g_hd = Graph {
+                nodes: vec![
+                    mk_n([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], None, 0),
+                    mk_n([0.015, 0.0, 0.0], [1.0, 0.0, 0.0], Some(0), 1),
+                    mk_n([0.030, 0.0, 0.0], [1.0, 0.0, 0.0], Some(1), 2),
+                    mk_n([0.015, 0.0, 0.015], [0.0, 0.0, 1.0], Some(1), 2),
+                ],
+                edges: vec![[0, 1], [1, 2], [1, 3]],
+                webs: Vec::new(),
+                revision: 0,
+            };
+            let g_c3 = Graph {
+                nodes: vec![
+                    mk_n([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], None, 0),
+                    mk_n([0.015, 0.0, 0.0], [1.0, 0.0, 0.0], Some(0), 1),
+                    mk_n([0.030, 0.0, 0.0], [1.0, 0.0, 0.0], Some(1), 2),
+                ],
+                edges: vec![[0, 1], [1, 2]],
+                webs: Vec::new(),
+                revision: 0,
+            };
+            let run_loop = |guard_kind: &str, rev: bool, n_steps: usize| -> Value {
+                let g_use = if guard_kind == "cosserat_pos_and_roll_loop" { &g_c3 } else { &g_hd };
+                let n_nod = g_use.nodes.len();
+                let mut m = Mechanics::from_graph(g_use, [0.0; 3]);
+                m.inspect_hd_frames(g_use);
+                let eval_at = |k: usize| -> (Vec<[f64; 3]>, f64) {
+                    let seg = (k * 4) / n_steps;
+                    let s = ((k % (n_steps / 4)) as f64) / ((n_steps / 4) as f64);
+                    if guard_kind == "p2_guard" {
+                        let mut q = vec![
+                            [0.0, 0.0, 0.0],
+                            [0.015, 0.0, 0.0],
+                            [0.030, 0.0, 0.0],
+                            [0.015, 0.0, 0.015],
+                        ];
+                        let (phi_c, p_perp) = match seg {
+                            0 => (0.25, 3.0e-6 * (1.0 - s)),
+                            1 => (0.25 + 0.40 * s, 0.0),
+                            2 => (0.65, 3.0e-6 * s),
+                            _ => (0.65 - 0.40 * s, 3.0e-6),
+                        };
+                        let (sp, cp) = libm::sincos(phi_c);
+                        q[2] = [0.015 + 0.015 * cp, 0.015 * sp, 0.002];
+                        q[3] = [0.030, 0.0, p_perp];
+                        (q, 0.0)
+                    } else if guard_kind == "antipodal_guard" {
+                        let mut q = vec![
+                            [0.0, 0.0, 0.0],
+                            [0.015, 0.0, 0.0],
+                            [0.030, 0.0, 0.0],
+                            [0.015, 0.0, 0.015],
+                        ];
+                        let (alpha, psi) = match seg {
+                            0 => (0.004 * (1.0 - s), 0.0),
+                            1 => (0.0, 0.40 * s),
+                            2 => (0.004 * s, 0.40),
+                            _ => (0.004, 0.40 * (1.0 - s)),
+                        };
+                        let (s_psi, c_psi) = libm::sincos(psi);
+                        let (s_t, c_t) = libm::sincos(0.15);
+                        let d_minus = [-c_t, s_t * s_psi, s_t * c_psi];
+                        let raw_vh = [
+                            d_minus[0],
+                            d_minus[1] + alpha * 1.0,
+                            d_minus[2] + alpha * 0.5,
+                        ];
+                        let vn = norm3(raw_vh);
+                        q[2] = [
+                            0.015 + 0.015 * raw_vh[0] / vn,
+                            0.015 * raw_vh[1] / vn,
+                            0.015 * raw_vh[2] / vn,
+                        ];
+                        q[3] = [0.015, 0.015 * s_psi, 0.015 * c_psi];
+                        (q, 0.0)
+                    } else {
+                        let (alpha, psi_r, y_b) = match seg {
+                            0 => (0.004 * (1.0 - s), 0.0, 0.003 * s),
+                            1 => (0.0, 0.50 * s, 0.003),
+                            2 => (0.004 * s, 0.50, 0.003 * (1.0 - s)),
+                            _ => (0.004, 0.50 * (1.0 - s), 0.0),
+                        };
+                        let b_pt = [0.015, y_b, 0.0];
+                        let bl = norm3(b_pt);
+                        let e1 = [b_pt[0] / bl, b_pt[1] / bl, 0.0];
+                        let d_base = [-e1[1], e1[0], 0.0];
+                        let (sp, cp) = psi_r.sin_cos();
+                        let d_psi = [cp * d_base[0], cp * d_base[1], sp];
+                        let e3_psi = [-sp * d_base[0], -sp * d_base[1], cp];
+                        let (st, ct) = 0.15f64.sin_cos();
+                        let d_minus = [
+                            -ct * e1[0] - st * d_psi[0],
+                            -ct * e1[1] - st * d_psi[1],
+                            -ct * e1[2] - st * d_psi[2],
+                        ];
+                        let t_in = [
+                            -st * e1[0] + ct * d_psi[0],
+                            -st * e1[1] + ct * d_psi[1],
+                            -st * e1[2] + ct * d_psi[2],
+                        ];
+                        let raw_vh = [
+                            d_minus[0] + alpha * (0.6 * t_in[0] + 0.8 * e3_psi[0]),
+                            d_minus[1] + alpha * (0.6 * t_in[1] + 0.8 * e3_psi[1]),
+                            d_minus[2] + alpha * (0.6 * t_in[2] + 0.8 * e3_psi[2]),
+                        ];
+                        let dn = norm3(raw_vh);
+                        let q = vec![
+                            [0.0, 0.0, 0.0],
+                            b_pt,
+                            [
+                                b_pt[0] + 0.015 * raw_vh[0] / dn,
+                                b_pt[1] + 0.015 * raw_vh[1] / dn,
+                                0.015 * raw_vh[2] / dn,
+                            ],
+                        ];
+                        (q, psi_r)
+                    }
+                };
+                let idx_at = |step: usize| if rev { n_steps - step } else { step };
+                let mut work = 0.0f64;
+                let mut hd_cnt = 0u64;
+                let mut fb_cnt = 0u64;
+                let (mut prev, mut prev_psi) = eval_at(idx_at(0) % n_steps);
+                for step in 1..=n_steps {
+                    let k = idx_at(step);
+                    let (cur, cur_psi) = eval_at(if k == n_steps { 0 } else { k });
+                    for i in 0..n_nod {
+                        for d in 0..3 {
+                            m.pos[i][d] = 0.5 * (prev[i][d] + cur[i][d]);
+                        }
+                    }
+                    if guard_kind == "cosserat_pos_and_roll_loop" {
+                        m.set_cosserat_edge_roll(g_use, 0, 0.5 * (prev_psi + cur_psi));
+                    }
+                    let (used_reg, _, f, f_psi) = m.eval_hinge_potential_and_force_with_spin(g_use, 0, 0.15);
+                    if used_reg { hd_cnt += 1; } else { fb_cnt += 1; }
+                    for i in 0..n_nod {
+                        for d in 0..3 {
+                            work += f[i][d] * (cur[i][d] - prev[i][d]);
+                        }
+                    }
+                    if guard_kind == "cosserat_pos_and_roll_loop" {
+                        work += f_psi * (cur_psi - prev_psi);
+                    }
+                    prev = cur;
+                    prev_psi = cur_psi;
+                }
+                assert!(hd_cnt >= 50 && fb_cnt >= 50, "{guard_kind} n={n_steps} rev={rev} expected >= 50 regular & fallback steps, got hd={hd_cnt} fb={fb_cnt}");
+                json!({
+                    "guard_kind": guard_kind,
+                    "rev": rev,
+                    "steps": n_steps,
+                    "hd_eval_steps": hd_cnt,
+                    "fallback_eval_steps": fb_cnt,
+                    "closed_loop_work": work,
+                })
+            };
+            let mut band_max_fd = 0.0f64;
+            for &p2_z in &[5.0e-8, 1.06e-6, 3.0e-6] {
+                let mut m_fd = Mechanics::from_graph(&g_hd, [0.0; 3]);
+                m_fd.inspect_hd_frames(&g_hd);
+                m_fd.pos[2] = [0.025, 0.008, 0.004];
+                m_fd.pos[3] = [0.030, 0.0, p2_z];
+                let base_p = m_fd.pos.clone();
+                let (_, _, f_vec, _) = m_fd.eval_hinge_potential_and_force_with_spin(&g_hd, 0, 0.15);
+                let fn_max = (0..4).map(|i| norm3(f_vec[i])).fold(0.0f64, f64::max).max(1e-12);
+                let eps = 1e-10;
+                for i in 0..4 {
+                    for d in 0..3 {
+                        m_fd.pos = base_p.clone();
+                        m_fd.pos[i][d] += eps;
+                        let (_, vp, _, _) = m_fd.eval_hinge_potential_and_force_with_spin(&g_hd, 0, 0.15);
+                        m_fd.pos = base_p.clone();
+                        m_fd.pos[i][d] -= eps;
+                        let (_, vm, _, _) = m_fd.eval_hinge_potential_and_force_with_spin(&g_hd, 0, 0.15);
+                        band_max_fd = band_max_fd.max((f_vec[i][d] - (-(vp - vm) / (2.0 * eps))).abs() / fn_max);
+                    }
+                }
+            }
+            let mut rows = Vec::new();
+            for kind in ["p2_guard", "antipodal_guard", "cosserat_pos_and_roll_loop"] {
+                for &n_st in &[4000usize, 8000] {
+                    for &rev in &[false, true] {
+                        rows.push(run_loop(kind, rev, n_st));
+                    }
+                }
+            }
+            json!({ "band_max_fd": band_max_fd, "loops": rows })
+        };
+
+        // 4. snap32 contact-work closure (64 ticks across ALL alive non-anchored submerged motile multi-node orgs).
+        let snap32_audit = {
+            let mut n_hist: BTreeMap<usize, usize> = BTreeMap::new();
+            let mut n_le_8 = 0usize;
+            let mut n_gt_8 = 0usize;
+            let mut tick1_prelift_pen = 0usize;
+            let mut post_tick1_neg_clr = 0usize;
+            let mut feasible_work_j = 0.0f64;
+            let mut tick1_lifted_work_j = 0.0f64;
+            let mut max_pos_feasible_work = 0.0f64;
+            let mut max_pen_m = 0.0f64;
+            let mut rt_fb = 0u64;
+            let mut tot_hd_anti = 0u64;
+            let mut tot_hd_anti_rows = 0u64;
+            let mut tot_hd_blend = 0u64;
+            let mut tot_hd_blend_rows = 0u64;
+            let mut tot_hd_z_g = 0u64;
+            let mut tot_hd_z_u = 0u64;
+            let mut tot_coss_anti = 0u64;
+            let mut tot_coss_anti_rows = 0u64;
+            let mut tot_coss_none = 0u64;
+            let mut tot_dropped_zero_inv_d = 0u64;
+            let mut fb_events: Vec<serde_json::Value> = Vec::new();
+            let mut any_nan = false;
+
+            let t0 = Instant::now();
+            for &o in &motile_orgs {
+                let Some(site) = w.geo.site(o.cell, w.tick) else { continue };
+                let sl = w.geo.sea_level_m(w.tick);
+                let elev = site.elevation_m;
+                let ag = active_graph(o);
+                let mut m = build_mech(o, &ag, 0.0);
+                let n_m = ag.nodes.len();
+                *n_hist.entry(n_m).or_default() += 1;
+                if n_m <= 8 { n_le_8 += 1; } else { n_gt_8 += 1; }
+                let cur_uv = w.geo.ocean_current_uv(o.cell);
+                let env_s = StepEnv {
+                    water: MediumProps::water(),
+                    air: MediumProps::air(0.6),
+                    sea_level_m: sl,
+                    ground_z_m: elev,
+                    ground_mu: 0.0,
+                    gravity_ms2: 9.81,
+                    current: [cur_uv[0], cur_uv[1], 0.0],
+                    wind: [0.0; 3],
+                };
+                let cpg = o.cpg.outputs;
+                let fb0 = m.hd_runtime_fallbacks;
+                for tick in 0..64 {
+                    let pre_pen = elev.is_finite()
+                        && (0..n_m).any(|i| m.pos[i][2] < elev + m.radii[i]);
+                    if tick == 0 && pre_pen {
+                        tick1_prelift_pen += 1;
+                    }
+                    let fb_tick0 = m.hd_runtime_fallbacks;
+                    let mut aud = GroundedStepAudit::default();
+                    let _ = m.step_3d_driven_proto3_with_k(
+                        &ag, &cpg, 1.0, o.cpg.turn, &env_s, 2, Some(&mut aud),
+                    );
+                    tot_hd_anti += aud.hd_antipode_chord_events;
+                    tot_hd_anti_rows += aud.hd_antipode_chord_rows;
+                    tot_hd_blend += aud.hd_blended_single_events;
+                    tot_hd_blend_rows += aud.hd_blended_single_rows;
+                    tot_hd_z_g += aud.hd_zero_guarded_events;
+                    tot_hd_z_u += aud.hd_zero_unguarded_events;
+                    tot_coss_anti += aud.coss_antipode_chord_events;
+                    tot_coss_anti_rows += aud.coss_antipode_chord_rows;
+                    tot_coss_none += aud.coss_none_events;
+                    tot_dropped_zero_inv_d += aud.hd_fallback_dropped_zero_inv_d;
+                    let dfb = m.hd_runtime_fallbacks - fb_tick0;
+                    if dfb > 0 && fb_events.len() < 64 {
+                        fb_events.push(json!({
+                            "id": o.id,
+                            "tick": tick,
+                            "n": n_m,
+                            "webs": ag.webs.len(),
+                            "gnd_sub": aud.grounded_substeps,
+                            "dfb": dfb,
+                            "hd_antipode_chord_events": aud.hd_antipode_chord_events,
+                            "hd_antipode_chord_rows": aud.hd_antipode_chord_rows,
+                            "hd_blended_single_events": aud.hd_blended_single_events,
+                            "hd_blended_single_rows": aud.hd_blended_single_rows,
+                            "hd_zero_guarded_events": aud.hd_zero_guarded_events,
+                            "hd_zero_unguarded_events": aud.hd_zero_unguarded_events,
+                            "coss_antipode_chord_events": aud.coss_antipode_chord_events,
+                            "coss_antipode_chord_rows": aud.coss_antipode_chord_rows,
+                            "coss_none_events": aud.coss_none_events,
+                            "dropped_zero_inv_d": aud.hd_fallback_dropped_zero_inv_d,
+                        }));
+                    }
+                    if !m.pos[..n_m].iter().all(|p| p.iter().all(|x| x.is_finite())) {
+                        any_nan = true;
+                    }
+                    let min_clr = (0..n_m)
+                        .map(|i| m.pos[i][2] - (elev + m.radii[i]))
+                        .fold(f64::INFINITY, f64::min);
+                    if min_clr < -1e-12 {
+                        post_tick1_neg_clr += 1;
+                    }
+                    max_pen_m = max_pen_m.max(aud.final_max_pen_m);
+                    if tick == 0 && pre_pen {
+                        tick1_lifted_work_j += aud.contact_work_j;
+                    } else {
+                        feasible_work_j += aud.contact_work_j;
+                        if aud.contact_work_j > max_pos_feasible_work {
+                            max_pos_feasible_work = aud.contact_work_j;
+                        }
+                    }
+                }
+                rt_fb += m.hd_runtime_fallbacks - fb0;
+            }
+            assert_eq!(
+                tot_hd_anti + tot_hd_blend + tot_hd_z_g + tot_hd_z_u + tot_coss_anti + tot_coss_none,
+                rt_fb,
+                "hd_fallback_breakdown mismatch"
+            );
+            let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            json!({
+                "total_motile": motile_orgs.len(),
+                "n_le_8": n_le_8,
+                "n_gt_8": n_gt_8,
+                "n_hist": n_hist,
+                "tick1_prelift_penetrating_count": tick1_prelift_pen,
+                "post_tick1_negative_clearance_count": post_tick1_neg_clr,
+                "feasible_start_contact_work_j": feasible_work_j,
+                "tick1_lifted_contact_work_j": tick1_lifted_work_j,
+                "max_pos_tick_work_feasible_j": max_pos_feasible_work,
+                "max_pen_m": max_pen_m,
+                "hd_runtime_fallbacks": rt_fb,
+                "hd_fallback_breakdown": {
+                    "hd_antipode_chord_events": tot_hd_anti,
+                    "hd_antipode_chord_rows": tot_hd_anti_rows,
+                    "hd_blended_single_events": tot_hd_blend,
+                    "hd_blended_single_rows": tot_hd_blend_rows,
+                    "hd_zero_guarded_events": tot_hd_z_g,
+                    "hd_zero_unguarded_events": tot_hd_z_u,
+                    "coss_antipode_chord_events": tot_coss_anti,
+                    "coss_antipode_chord_rows": tot_coss_anti_rows,
+                    "coss_none_events": tot_coss_none,
+                    "hd_fallback_dropped_zero_inv_d": tot_dropped_zero_inv_d,
+                },
+                "hd_fallback_events": fb_events,
+                "any_nan": any_nan,
+                "wall_ms_64t": wall_ms,
+            })
+        };
+
+        // Helper for grounded zero-motor & constant-motor settles on ground_z_m = 0.
+        let run_grounded = |o: &sim_life::Organism, ticks: usize, motor: f64, k_sweeps: usize, dry_mu: f64, mirror_x: bool| -> Value {
+            let mut g = active_graph(o);
+            if mirror_x {
+                for nd in &mut g.nodes {
+                    nd.rest[0] = -nd.rest[0];
+                    nd.axis[0] = -nd.axis[0];
+                }
+                g.revision = g.revision.wrapping_add(1);
+            }
+            let mut m = Mechanics::from_graph(&g, [0.0; 3]);
+            let (has3d, n_m, _) = m.inspect_hd_frames(&g);
+            let mut z_orig_min = f64::INFINITY;
+            for i in 0..n_m {
+                z_orig_min = z_orig_min.min(m.pos[i][2] - m.radii[i]);
+            }
+            m.translate([0.0, 0.0, -z_orig_min]);
+            let env = StepEnv {
+                water: MediumProps::water(),
+                air: MediumProps::air(0.6),
+                sea_level_m: if dry_mu > 0.0 { -1.0 } else { 1.0 },
+                ground_z_m: 0.0,
+                ground_mu: dry_mu,
+                gravity_ms2: 9.81,
+                current: [0.0; 3],
+                wind: [0.0; 3],
+            };
+            let net_weight_n = m.total_mass() * 9.81
+                - m.total_buoyancy_n(env.water.rho, env.air.rho, env.sea_level_m, env.gravity_ms2);
+            let any_hydro = g
+                .nodes
+                .iter()
+                .any(|nd| nd.tissue[sim_life::development::tissue::HYDRO] > 0.15);
+            let cpg = [motor; 8];
+            let p_start = m.center();
+            let mut max_tail_v = 0.0f64;
+            let mut max_tail_vh = 0.0f64;
+            let mut max_tail_vv = 0.0f64;
+            let mut floor_impulse_tail = 0.0f64;
+            let mut grounded_ticks_tail = 0u64;
+            let mut finv = 0.0f64;
+            let mut yaw_final = 0.0f64;
+            let mut max_pen = 0.0f64;
+            let mut max_cone = 0.0f64;
+            let mut tot_work = 0.0f64;
+            let fb0 = m.hd_runtime_fallbacks;
+            for t in 0..ticks {
+                let p_prev = m.center();
+                let mut aud = GroundedStepAudit::default();
+                let (_, y_opt, _, _, _) =
+                    m.step_3d_driven_proto3_with_k(&g, &cpg, 1.0, 0.0, &env, k_sweeps, Some(&mut aud));
+                let p_cur = m.center();
+                let dp_com = sub3(p_cur, p_prev);
+                let v_com = norm3(dp_com) / DT;
+                let v_h = (dp_com[0] * dp_com[0] + dp_com[1] * dp_com[1]).sqrt() / DT;
+                let v_v = dp_com[2].abs() / DT;
+                if t >= ticks.saturating_sub(256) {
+                    max_tail_v = max_tail_v.max(v_com);
+                    max_tail_vh = max_tail_vh.max(v_h);
+                    max_tail_vv = max_tail_vv.max(v_v);
+                    if aud.grounded_substeps > 0 {
+                        grounded_ticks_tail += 1;
+                        floor_impulse_tail += m.last_contact_normal_n * DT;
+                    }
+                    tot_work += aud.contact_work_j;
+                }
+                max_pen = max_pen.max(aud.final_max_pen_m);
+                max_cone = max_cone.max(aud.final_max_cone_violation);
+                if t + 1 == ticks {
+                    finv = v_com;
+                    yaw_final = y_opt.unwrap_or(0.0);
+                }
+            }
+            let z_final_min = (0..n_m).map(|i| m.pos[i][2] - m.radii[i]).fold(f64::INFINITY, f64::min);
+            let z_final_max = (0..n_m).map(|i| m.pos[i][2] + m.radii[i]).fold(f64::NEG_INFINITY, f64::max);
+            json!({
+                "id": o.id,
+                "n": n_m,
+                "has_3d_rest": has3d,
+                "n_edges": g.edges.len(),
+                "n_webs": g.webs.len(),
+                "any_hydro": any_hydro,
+                "net_weight_n": net_weight_n,
+                "z_final_min": z_final_min,
+                "z_final_max": z_final_max,
+                "k": k_sweeps,
+                "motor": motor,
+                "mirror_x": mirror_x,
+                "disp_m": norm3(sub3(m.center(), p_start)),
+                "finv_ms": finv,
+                "max_tail_v_ms": max_tail_v,
+                "max_tail_v_horiz_ms": max_tail_vh,
+                "max_tail_v_vert_ms": max_tail_vv,
+                "floor_impulse_last_256t": floor_impulse_tail,
+                "grounded_ticks_last_256t": grounded_ticks_tail,
+                "yaw_final": yaw_final,
+                "max_pen_m": max_pen,
+                "max_cone_viol": max_cone,
+                "tail_work_j": tot_work,
+                "runtime_fallbacks": m.hd_runtime_fallbacks - fb0,
+            })
+        };
+
+        // 5a. canon_32
+        let (_, canon_idxs) = sim_life::select_taxis_cohort_indices(&w.life.organisms);
+        let mut canon_gt_1e8 = 0usize;
+        let mut canon_max_v = 0.0f64;
+        let mut canon_fb = 0u64;
+        for &idx in &canon_idxs {
+            let r = run_grounded(&w.life.organisms[idx], 4096, 0.0, 2, 0.0, false);
+            let mv = r["max_tail_v_ms"].as_f64().unwrap();
+            if mv > 1e-8 { canon_gt_1e8 += 1; }
+            canon_max_v = canon_max_v.max(mv);
+            canon_fb += r["runtime_fallbacks"].as_u64().unwrap();
+        }
+
+        // 5b. diverse_16 at 4096t & 8192t
+        let mut seen_sigs: BTreeSet<(usize, usize, usize, usize)> = BTreeSet::new();
+        let mut diverse_orgs: Vec<&sim_life::Organism> = Vec::new();
+        for &target_id in &[940878u64, 940941, 940730, 955548] {
+            if let Some(o) = motile_orgs.iter().copied().find(|o| o.id == target_id) {
+                let sig = (o.nodes, o.graph.edges.len(), o.graph.webs.len(), usize::from(o.expr.muscle > 0.0));
+                seen_sigs.insert(sig);
+                diverse_orgs.push(o);
+            }
+        }
+        for &o in &motile_orgs {
+            if diverse_orgs.len() >= 16 { break; }
+            let sig = (o.nodes, o.graph.edges.len(), o.graph.webs.len(), usize::from(o.expr.muscle > 0.0));
+            if seen_sigs.insert(sig) {
+                diverse_orgs.push(o);
+            }
+        }
+        let mut div_gt_4k = 0usize;
+        let mut div_gt_8k = 0usize;
+        let mut div_neg_buoy_gt_8k = 0usize;
+        let mut div_max_4k = 0.0f64;
+        let mut div_max_8k = 0.0f64;
+        let mut div_neg_buoy_max_8k = 0.0f64;
+        let mut div_fb = 0u64;
+        let mut div_details = Vec::new();
+        for &o in &diverse_orgs {
+            let r4 = run_grounded(o, 4096, 0.0, 2, 0.0, false);
+            let r8 = run_grounded(o, 8192, 0.0, 2, 0.0, false);
+            let mv4 = r4["max_tail_v_ms"].as_f64().unwrap();
+            let mv8 = r8["max_tail_v_ms"].as_f64().unwrap();
+            let nw = r8["net_weight_n"].as_f64().unwrap();
+            if mv4 > 1e-8 { div_gt_4k += 1; }
+            if mv8 > 1e-8 {
+                div_gt_8k += 1;
+                if nw > 0.0 {
+                    div_neg_buoy_gt_8k += 1;
+                }
+            }
+            if nw > 0.0 {
+                div_neg_buoy_max_8k = div_neg_buoy_max_8k.max(mv8);
+            }
+            div_max_4k = div_max_4k.max(mv4);
+            div_max_8k = div_max_8k.max(mv8);
+            let rf = r8["runtime_fallbacks"].as_u64().unwrap();
+            div_fb += rf;
+            div_details.push(json!({
+                "id": o.id,
+                "n": r8["n"],
+                "has_3d_rest": r8["has_3d_rest"],
+                "n_edges": r8["n_edges"],
+                "n_webs": r8["n_webs"],
+                "any_hydro": r8["any_hydro"],
+                "net_weight_n": nw,
+                "z_final_4096_min": r4["z_final_min"],
+                "z_final_8192_max": r8["z_final_max"],
+                "finv_4096": r4["finv_ms"],
+                "max_tail_v_4096": mv4,
+                "finv_8192": r8["finv_ms"],
+                "max_tail_v_8192": mv8,
+                "max_tail_v_horiz_8192": r8["max_tail_v_horiz_ms"],
+                "max_tail_v_vert_8192": r8["max_tail_v_vert_ms"],
+                "floor_impulse_last_256t": r8["floor_impulse_last_256t"],
+                "grounded_ticks_last_256t": r8["grounded_ticks_last_256t"],
+                "runtime_fallbacks": rf,
+            }));
+        }
+
+        // 5c. constant_motor_4096t on 940878, 940941, 940730 + 940878 mirror check
+        let mut const_motor_res = Vec::new();
+        for &tid in &[940878u64, 940941, 940730] {
+            if let Some(o) = motile_orgs.iter().copied().find(|o| o.id == tid) {
+                for &m_val in &[0.02, -0.02] {
+                    const_motor_res.push(run_grounded(o, 4096, m_val, 2, 0.0, false));
+                }
+                if tid == 940878 {
+                    const_motor_res.push(run_grounded(o, 4096, -0.02, 2, 0.0, true));
+                    const_motor_res.push(run_grounded(o, 4096, 0.02, 2, 0.0, true));
+                }
+            }
+        }
+
+        // 5d. dry_land K=2 vs K=4 comparison under active oscillatory crawl (mu = 0.78, g = 9.81)
+        let mut dry_k_cmp = Vec::new();
+        for &o in diverse_orgs.iter().take(4) {
+            let ag = active_graph(o);
+            let run_crawl = |k_sw: usize| -> (f64, f64, f64, f64) {
+                let mut m = Mechanics::from_graph(&ag, [0.0; 3]);
+                let n_m = ag.nodes.len();
+                let mut z_min = f64::INFINITY;
+                for i in 0..n_m { z_min = z_min.min(m.pos[i][2] - m.radii[i]); }
+                m.translate([0.0, 0.0, -z_min]);
+                let env_d = StepEnv {
+                    water: MediumProps::water(),
+                    air: MediumProps::air(0.6),
+                    sea_level_m: -1.0,
+                    ground_z_m: 0.0,
+                    ground_mu: 0.78,
+                    gravity_ms2: 9.81,
+                    current: [0.0; 3],
+                    wind: [0.0; 3],
+                };
+                let p0 = m.center();
+                let mut max_pen = 0.0f64;
+                let mut max_cone = 0.0f64;
+                let mut aud_work = 0.0f64;
+                for t in 0..128 {
+                    let ph = std::f64::consts::TAU * 2.5 * (t as f64) * DT;
+                    let cpg: [f64; 8] = std::array::from_fn(|k| 0.55 * (ph - 0.7 * (k as f64)).sin());
+                    let mut aud = GroundedStepAudit::default();
+                    let _ = m.step_3d_driven_proto3_with_k(&ag, &cpg, 1.0, 0.0, &env_d, k_sw, Some(&mut aud));
+                    max_pen = max_pen.max(aud.final_max_pen_m);
+                    max_cone = max_cone.max(aud.final_max_cone_violation);
+                    aud_work += aud.contact_work_j;
+                }
+                (norm3(sub3(m.center(), p0)), max_pen, max_cone, aud_work)
+            };
+            let (d2, p2, c2, w2) = run_crawl(2);
+            let (d4, p4, c4, w4) = run_crawl(4);
+            dry_k_cmp.push(json!({
+                "id": o.id, "n": ag.nodes.len(), "disp_k2": d2, "disp_k4": d4,
+                "rel_diff": if d4 > 1e-12 { (d2 - d4).abs() / d4 } else { (d2 - d4).abs() },
+                "max_pen_k2": p2, "max_pen_k4": p4,
+                "max_cone_k2": c2, "max_cone_k4": c4,
+                "work_k2": w2, "work_k4": w4,
+            }));
+        }
+
+        // 5e. drop_bounce_512t (from +0.02m clearance, vel = 0, g = 9.81, mu = 0)
+        let mut drop_results = Vec::new();
+        for &o in diverse_orgs.iter().take(2) {
+            let ag = active_graph(o);
+            let mut m = Mechanics::from_graph(&ag, [0.0; 3]);
+            let n_m = ag.nodes.len();
+            let mut z_min = f64::INFINITY;
+            for i in 0..n_m { z_min = z_min.min(m.pos[i][2] - m.radii[i]); }
+            m.translate([0.0, 0.0, -z_min + 0.02]);
+            let env_d = StepEnv {
+                water: MediumProps::water(),
+                air: MediumProps::air(0.6),
+                sea_level_m: 1.0,
+                ground_z_m: 0.0,
+                ground_mu: 0.0,
+                gravity_ms2: 9.81,
+                current: [0.0; 3],
+                wind: [0.0; 3],
+            };
+            let net_w = m.total_mass() * 9.81 - m.total_buoyancy_n(1025.0, 1.225, 1.0, 9.81);
+            let mut air_fn_t1 = 0.0;
+            let mut tot_work = 0.0;
+            let mut max_pen = 0.0f64;
+            for t in 0..512 {
+                let mut aud = GroundedStepAudit::default();
+                let _ = m.step_3d_driven_proto3_with_k(&ag, &[0.0; 8], 0.0, 0.0, &env_d, 2, Some(&mut aud));
+                if t == 0 { air_fn_t1 = m.last_contact_normal_n; }
+                tot_work += aud.contact_work_j;
+                max_pen = max_pen.max(aud.final_max_pen_m);
+            }
+            drop_results.push(json!({
+                "id": o.id,
+                "n": n_m,
+                "airborne_fn_tick1": air_fn_t1,
+                "total_contact_work_j": tot_work,
+                "max_pen_m": max_pen,
+                "final_fn_rel_err_pct": if net_w.abs() > 1e-12 {
+                    100.0 * (m.last_contact_normal_n - net_w).abs() / net_w.abs()
+                } else { 0.0 },
+            }));
+        }
+
+        // 5f. vacuum_momentum_256t (rho=0, mu=0, g=0) across n_sub = 4, 8, 16 (h, h/2, h/4) with L_spin.
+        let mut vac_results = Vec::new();
+        for &tid in &[940878u64, 940941, 955548] {
+            if let Some(o) = motile_orgs.iter().copied().find(|o| o.id == tid) {
+                let ag = active_graph(o);
+                let n_m = ag.nodes.len();
+                for active in [false, true] {
+                    for &n_sub in &[4usize, 8, 16] {
+                        let mut m = Mechanics::from_graph(&ag, [0.0; 3]);
+                        m.velocity.fill([0.0; 3]);
+                        let env_v = StepEnv {
+                            water: MediumProps::vacuum(),
+                            air: MediumProps::vacuum(),
+                            sea_level_m: 1e6,
+                            ground_z_m: -1e6,
+                            ground_mu: 0.0,
+                            gravity_ms2: 0.0,
+                            current: [0.0; 3],
+                            wind: [0.0; 3],
+                        };
+                        let com0 = m.center();
+                        let (l0_spin, _) = m.total_spin_angular_momentum(&ag);
+                        let mut max_dp_lin = 0.0f64;
+                        let mut max_com_disp_m = 0.0f64;
+                        let mut max_dl = 0.0f64;
+                        let mut peak_l_mag_sum = 0.0f64;
+                        let fb0 = m.hd_runtime_fallbacks;
+                        for t in 0..256 {
+                            let cpg: [f64; 8] = if active {
+                                let ph = std::f64::consts::TAU * 2.5 * (t as f64) * DT;
+                                std::array::from_fn(|k| 0.45 * (ph - 0.7 * (k as f64)).sin())
+                            } else {
+                                [0.0; 8]
+                            };
+                            let turn = if active { 0.25 } else { 0.0 };
+                            let _ = m.step_3d_driven_proto3_with_opts(
+                                &ag, &cpg, 1.0, turn, &env_v, 2, n_sub, None,
+                            );
+                            let p_lin: [f64; 3] = (0..n_m).fold([0.0; 3], |acc, i| [
+                                acc[0] + m.mass[i] * m.velocity[i][0],
+                                acc[1] + m.mass[i] * m.velocity[i][1],
+                                acc[2] + m.mass[i] * m.velocity[i][2],
+                            ]);
+                            let com = m.center();
+                            max_dp_lin = max_dp_lin.max(norm3(p_lin));
+                            max_com_disp_m = max_com_disp_m.max(norm3(sub3(com, com0)));
+                            let (l_spin, l_spin_mag) = m.total_spin_angular_momentum(&ag);
+                            let mut l = [l_spin[0] - l0_spin[0], l_spin[1] - l0_spin[1], l_spin[2] - l0_spin[2]];
+                            let mut l_mag_sum = l_spin_mag;
+                            for i in 0..n_m {
+                                let r = sub3(m.pos[i], com);
+                                let mv = [m.mass[i] * m.velocity[i][0], m.mass[i] * m.velocity[i][1], m.mass[i] * m.velocity[i][2]];
+                                let li = cross3(r, mv);
+                                l[0] += li[0];
+                                l[1] += li[1];
+                                l[2] += li[2];
+                                l_mag_sum += norm3(li);
+                            }
+                            max_dl = max_dl.max(norm3(l));
+                            peak_l_mag_sum = peak_l_mag_sum.max(l_mag_sum);
+                        }
+                        let max_dl_rel_pct = if peak_l_mag_sum > 1e-30 {
+                            100.0 * max_dl / peak_l_mag_sum
+                        } else {
+                            0.0
+                        };
+                        vac_results.push(json!({
+                            "id": tid,
+                            "n": n_m,
+                            "mode": if active { "active" } else { "passive" },
+                            "n_sub": n_sub,
+                            "max_dp_lin": max_dp_lin,
+                            "max_com_disp_m": max_com_disp_m,
+                            "max_dl": max_dl,
+                            "peak_l_mag_sum": peak_l_mag_sum,
+                            "max_dl_rel_pct": max_dl_rel_pct,
+                            "runtime_fallbacks": m.hd_runtime_fallbacks - fb0,
+                        }));
+                    }
+                }
+            }
+        }
+
+        // 6. Slice-1 phototaxis arched unbranched chain diagnostic (`anguilliform_swimmer_fixture` with PHOTO=16000, n=6).
+        let slice1_phototaxis_diag = {
+            let mut g_sw = sim_life::development::anguilliform_swimmer_fixture();
+            g_sw.loci[0].weights[0] = 16000;
+            g_sw.loci[0].weights[3] = 16000;
+            g_sw.loci[0].weights[4] = 12000;
+            g_sw.loci[2].weights = [14000, 0, 0, 0, 0, 0, 0, 0];
+            g_sw.loci[3].weights = [0, 14000, 0, 0, 0, 0, 0, 0];
+            g_sw.loci[4].weights = [0, 0, 24000, 12000, 0, 0, 0, 0];
+            let g_full = sim_life::development::develop(&g_sw, 1.0, 0.0);
+            let n_s1 = 6.min(g_full.nodes.len());
+            let mut g_s1 = g_full.clone();
+            g_s1.nodes.truncate(n_s1);
+            g_s1.edges.retain(|&[u, v]| usize::from(u) < n_s1 && usize::from(v) < n_s1);
+            g_s1.webs.retain(|&[a, b, c]| usize::from(a) < n_s1 && usize::from(b) < n_s1 && usize::from(c) < n_s1);
+
+            let mut m0 = Mechanics::default();
+            m0.swim_pitched = sim_life::mechanics::rest_body_axis(&g_s1, n_s1)[2].abs() > 0.5;
+            for _ in 0..n_s1 {
+                m0.append_with_yaw(&g_s1, [0.0; 3], 0.0);
+            }
+            let rest_fwd = m0.cached_rest_forward_angle(&g_s1);
+            m0.rotate_about_center_z(std::f64::consts::FRAC_PI_2 - rest_fwd);
+            let c_init = m0.center();
+            m0.translate([-c_init[0], -c_init[1], -1.5 - c_init[2]]);
+            let turn_sign = m0.cached_turn_sign(&g_s1);
+            let (has_3d_rest, n_m, infos) = m0.inspect_hd_frames(&g_s1);
+            let frames_json: Vec<Value> = infos
+                .iter()
+                .map(|inf| {
+                    json!({
+                        "a": inf.a,
+                        "b": inf.b,
+                        "c": inf.c,
+                        "unsigned_3d": inf.unsigned_3d,
+                        "valid": inf.valid,
+                        "is_dipole": inf.is_dipole,
+                        "d1": inf.d1,
+                        "d2": inf.d2,
+                        "p2_rest": inf.p2_rest,
+                        "lu_rest": inf.lu_rest,
+                        "p2_over_lu": if inf.lu_rest > 0.0 { inf.p2_rest / inf.lu_rest } else { 0.0 },
+                        "phi_rest": inf.phi_rest,
+                    })
+                })
+                .collect();
+            let rest_pos: Vec<[f64; 3]> = g_s1.nodes.iter().map(|nd| nd.rest).collect();
+
+            let dev_rest_z_max = g_s1
+                .nodes
+                .iter()
+                .map(|nd| nd.rest[2].abs())
+                .fold(0.0f64, f64::max);
+            const ARCH_Z: [f64; 6] = [0.0, 0.00060, 0.00165, 0.00309, 0.00487, 0.00693];
+            let mut g_arch = g_s1.clone();
+            for i in 0..n_s1 {
+                g_arch.nodes[i].rest[2] = ARCH_Z[i];
+            }
+            g_arch.revision = g_arch.revision.wrapping_add(1);
+
+            let coss_status = m0.inspect_cosserat_status(&g_s1);
+            let mut runs = Vec::new();
+            let mut mirror_runs = Vec::new();
+            let wrap_pi = |a: f64| (a + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+            let mut m_mir_base = Mechanics::from_graph(&g_arch, [0.0; 3]);
+            let (arch_3d, _, _) = m_mir_base.inspect_hd_frames(&g_arch);
+            let _ = m_mir_base.eval_hinge_potential_and_force_with_spin(&g_arch, 0, 0.0);
+            let (_, arch_coss_edges, _) = m_mir_base.inspect_cosserat_status(&g_arch);
+            assert!(arch_3d && arch_coss_edges > 0, "arched mirror fixture must activate 3D Cosserat");
+            let c_mir = m_mir_base.center();
+            m_mir_base.translate([-c_mir[0], -c_mir[1], -1.5 - c_mir[2]]);
+            for &grav in &[0.0f64, 9.81] {
+                let env_s1 = StepEnv {
+                    water: MediumProps::water(),
+                    air: MediumProps::air(0.6),
+                    sea_level_m: 0.0,
+                    ground_z_m: -2.0,
+                    ground_mu: 0.0,
+                    gravity_ms2: grav,
+                    current: [0.0; 3],
+                    wind: [0.0; 3],
+                };
+                for &turn_cmd in &[0.5f64, 0.0, -0.5] {
+                    let mut m = m0.clone();
+                    let mut cpg = sim_life::brain::SegmentCpg::default();
+                    let fb0 = m.hd_runtime_fallbacks;
+                    let cl0 = m.substep_clamp_count;
+                    let ge0 = m.substep_guard_entries;
+                    let mut last_yaw = None;
+                    for _ in 0..64 {
+                        cpg.step_intero(0.8, 0.0, 0.5, DT);
+                        let (_, y, _, _, _) = m.step_3d_driven_cpg_bounds(&g_s1, &cpg.outputs, 1.0, turn_cmd, &env_s1);
+                        last_yaw = y;
+                    }
+                    runs.push(json!({
+                        "gravity_ms2": grav,
+                        "turn_cmd": turn_cmd,
+                        "center_end": m.center(),
+                        "yaw_end": last_yaw,
+                        "hd_runtime_fallbacks": m.hd_runtime_fallbacks - fb0,
+                        "substep_clamp_count": m.substep_clamp_count - cl0,
+                        "substep_guard_entries": m.substep_guard_entries - ge0,
+                        "pos_end": m.pos,
+                    }));
+                }
+
+                // True finless explicitly-arched Y-reflected mirror pair (`mirror_about_plane(1)` + negated CPG + negated turn).
+                let mut mp = m_mir_base.clone();
+                let mut mn = m_mir_base.clone();
+                mn.mirror_about_plane(1);
+                let mut cpg_p = sim_life::brain::SegmentCpg::default();
+                let mut cpg_n = sim_life::brain::SegmentCpg::default();
+                let yp0 = mp.planar_yaw(&g_arch).expect("initial mirror +yaw");
+                let yn0 = mn.planar_yaw(&g_arch).expect("initial mirror -yaw");
+                let (mut yp, mut yn) = (yp0, yn0);
+                for _ in 0..64 {
+                    cpg_p.step_intero(0.8, 0.0, 0.5, DT);
+                    cpg_n.step_intero(0.8, 0.0, 0.5, DT);
+                    let cpg_neg: [f64; 8] = std::array::from_fn(|k| -cpg_n.outputs[k]);
+                    let (_, y1, _, _, _) = mp.step_3d_driven_cpg_bounds(&g_arch, &cpg_p.outputs, 1.0, 0.5, &env_s1);
+                    let (_, y2, _, _, _) = mn.step_3d_driven_cpg_bounds(&g_arch, &cpg_neg, 1.0, -0.5, &env_s1);
+                    yp = y1.unwrap_or(yp);
+                    yn = y2.unwrap_or(yn);
+                }
+                let mut max_mir_err = 0.0f64;
+                for i in 0..n_s1 {
+                    max_mir_err = max_mir_err.max(norm3(sub3(mn.pos[i], [mp.pos[i][0], -mp.pos[i][1], mp.pos[i][2]])));
+                }
+                let exc_p = wrap_pi(yp - yp0);
+                let exc_n = wrap_pi(yn - yn0);
+                mirror_runs.push(json!({
+                    "gravity_ms2": grav,
+                    "yaw0_pos": yp0,
+                    "yaw0_neg": yn0,
+                    "yaw_exc_pos": exc_p,
+                    "yaw_exc_neg": exc_n,
+                    "wrapped_yaw_exc_sum": wrap_pi(exc_p + exc_n),
+                    "max_pos_mirror_err": max_mir_err,
+                }));
+            }
+            let mut arch_causation_replay = Vec::new();
+            let env_zero_g = StepEnv {
+                water: MediumProps::water(),
+                air: MediumProps::air(0.6),
+                sea_level_m: 0.0,
+                ground_z_m: -2.0,
+                ground_mu: 0.0,
+                gravity_ms2: 0.0,
+                current: [0.0; 3],
+                wind: [0.0; 3],
+            };
+            let body_pitch = |pos: &[[f64; 3]]| -> f64 {
+                let dx = pos[0][0] - pos[n_s1 - 1][0];
+                let dy = pos[0][1] - pos[n_s1 - 1][1];
+                let dz = pos[0][2] - pos[n_s1 - 1][2];
+                dz.atan2((dx * dx + dy * dy).sqrt())
+            };
+            for &arch_sign in &[1.0f64, 0.0, -1.0] {
+                let mut g_case = g_s1.clone();
+                for i in 0..n_s1 {
+                    g_case.nodes[i].rest[2] = arch_sign * ARCH_Z[i];
+                }
+                g_case.revision = g_case.revision.wrapping_add(1);
+                for &n_sub in &[4usize, 8] {
+                    let mut m_c = Mechanics::from_graph(&g_case, [0.0; 3]);
+                    let _ = m_c.eval_hinge_potential_and_force_with_spin(&g_case, 0, 0.0);
+                    let cc = m_c.center();
+                    m_c.translate([-cc[0], -cc[1], -1.5 - cc[2]]);
+                    let c0 = m_c.center();
+                    let p_init = body_pitch(&m_c.pos);
+                    let mut cpg_r = sim_life::brain::SegmentCpg::default();
+                    for _ in 0..64 {
+                        cpg_r.step_intero(0.8, 0.0, 0.5, DT);
+                        let _ = m_c.step_3d_driven_proto3_with_opts(
+                            &g_case, &cpg_r.outputs, 1.0, 0.0, &env_zero_g, 2, n_sub, None,
+                        );
+                    }
+                    let disp_m = norm3(sub3(m_c.center(), c0));
+                    let p_end = body_pitch(&m_c.pos);
+                    let dp = p_end - p_init;
+                    arch_causation_replay.push(json!({
+                        "arch_sign": arch_sign,
+                        "n_sub": n_sub,
+                        "disp_m": disp_m,
+                        "head_pitch_deg": p_end.to_degrees(),
+                        "delta_pitch_rad": dp,
+                        "pitch_per_dist_rad_m": if disp_m > 1e-12 { dp / disp_m } else { 0.0 },
+                    }));
+                }
+            }
+            json!({
+                "full_graph_nodes": g_full.nodes.len(),
+                "active_nodes": n_m,
+                "dev_rest_z_max": dev_rest_z_max,
+                "swim_pitched": m0.swim_pitched,
+                "has_3d_rest": has_3d_rest,
+                "rest_fwd": rest_fwd,
+                "turn_sign": turn_sign,
+                "cosserat_active": {
+                    "has_geom": coss_status.0,
+                    "edges": coss_status.1,
+                    "twists": coss_status.2,
+                },
+                "rest_pos": rest_pos,
+                "edges": g_s1.edges,
+                "hd_frames": frames_json,
+                "traj_64t": runs,
+                "mirror_pair_64t": mirror_runs,
+                "arch_causation_replay": arch_causation_replay,
+            })
+        };
+
+        let audit_out = json!({
+            "pilot_fallback_census": pilot_census,
+            "org_955548_planar_budget": budget_955548,
+            "runtime_guard_closed_loop_work": loop_cross,
+            "snap32_contact_work_64t": snap32_audit,
+            "slice1_phototaxis_diag": slice1_phototaxis_diag,
+            "grounded_cohorts": {
+                "canon_32": {
+                    "count": canon_idxs.len(),
+                    "gt_1e8_count": canon_gt_1e8,
+                    "max_tail_v_ms": canon_max_v,
+                    "runtime_fallbacks": canon_fb,
+                },
+                "diverse_16": {
+                    "count": diverse_orgs.len(),
+                    "gt_1e8_4096": div_gt_4k,
+                    "gt_1e8_8192": div_gt_8k,
+                    "neg_buoyant_gt_1e8_8192": div_neg_buoy_gt_8k,
+                    "max_tail_v_4096": div_max_4k,
+                    "max_tail_v_8192": div_max_8k,
+                    "neg_buoyant_max_tail_v_8192": div_neg_buoy_max_8k,
+                    "runtime_fallbacks": div_fb,
+                    "details": div_details,
+                },
+                "constant_motor_4096t": const_motor_res,
+                "dry_land_k2_vs_k4": dry_k_cmp,
+                "drop_bounce_512t": drop_results,
+                "vacuum_momentum_256t": vac_results,
+            }
+        });
+        let out_path = Path::new(r"C:\Users\George\.gemini\antigravity\brain\d983f592-949f-4cbd-a00c-10cf2344e7aa\scratch\m3c2a_audit.json");
+        fs::write(out_path, serde_json::to_string_pretty(&audit_out).unwrap()).expect("write m3c2a_audit.json");
+        println!("M3C2A_AUDIT_SUMMARY {}", serde_json::to_string_pretty(&audit_out).unwrap());
     }
 }

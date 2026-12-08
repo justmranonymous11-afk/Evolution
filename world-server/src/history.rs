@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use sim_world::World;
 use std::{io::Read, path::Path, time::Duration};
 
-const FORMAT: u32 = 5;
+const FORMAT: u32 = 6;
+const LEGACY_FORMAT_V5: u32 = 5;
 const LEGACY_FORMAT_V4: u32 = 4;
 const LEGACY_FORMAT_V3: u32 = 3;
 const MAX_STATE: u64 = 256 * 1024 * 1024;
@@ -178,7 +179,10 @@ pub fn unpack_with_provenance(data: &[u8]) -> Result<UnpackedWorld> {
     );
     let version = u32::from_le_bytes(data[4..8].try_into()?);
     ensure!(
-        version == FORMAT || version == LEGACY_FORMAT_V4 || version == LEGACY_FORMAT_V3,
+        version == FORMAT
+            || version == LEGACY_FORMAT_V5
+            || version == LEGACY_FORMAT_V4
+            || version == LEGACY_FORMAT_V3,
         "unsupported checkpoint version"
     );
     let n = u64::from_le_bytes(data[8..16].try_into()?);
@@ -194,6 +198,10 @@ pub fn unpack_with_provenance(data: &[u8]) -> Result<UnpackedWorld> {
     );
     let (world, provenance_notes) = match version {
         FORMAT => (codec().deserialize::<World>(&raw)?, Vec::new()),
+        LEGACY_FORMAT_V5 => {
+            let legacy: sim_world::legacy_v5::WorldV5 = codec().deserialize(&raw)?;
+            legacy.into_world_with_provenance()
+        }
         LEGACY_FORMAT_V4 => {
             let legacy: sim_world::legacy_v4::WorldV4 = codec().deserialize(&raw)?;
             legacy.into_world_with_provenance()
@@ -536,7 +544,7 @@ mod tests {
 
     #[test]
     fn v1_checkpoint_header_is_rejected_with_unsupported_version() {
-        for bad_ver in [1u32, 2u32, 6u32] {
+        for bad_ver in [1u32, 2u32, 7u32] {
             let mut bad = Vec::with_capacity(64);
             bad.extend_from_slice(b"GNSC");
             bad.extend_from_slice(&bad_ver.to_le_bytes());
@@ -566,14 +574,14 @@ mod tests {
     }
 
     #[test]
-    fn v5_pack_and_unpack_roundtrip_has_empty_provenance() {
+    fn v6_pack_and_unpack_roundtrip_has_empty_provenance() {
         let mut w = World::new(811).unwrap();
         w.advance(32).unwrap();
         let (h, packed) = pack(&w).unwrap();
         assert_eq!(&packed[0..4], b"GNSC");
-        assert_eq!(u32::from_le_bytes(packed[4..8].try_into().unwrap()), 5);
+        assert_eq!(u32::from_le_bytes(packed[4..8].try_into().unwrap()), 6);
         let unpacked = unpack_with_provenance(&packed).unwrap();
-        assert_eq!(unpacked.format_version, 5);
+        assert_eq!(unpacked.format_version, 6);
         assert!(unpacked.provenance_notes.is_empty());
         assert_eq!(unpacked.world.hash().unwrap(), w.hash().unwrap());
         assert_eq!(unpacked.world.audit(), Ok(()));
@@ -581,13 +589,21 @@ mod tests {
     }
 
     #[test]
-    fn v4_and_v3_legacy_checkpoints_with_populated_infected_hosts_unpack_and_audit() {
+    fn v5_v4_and_v3_legacy_checkpoints_with_populated_infected_hosts_unpack_and_audit() {
         let mut w = World::new(811).unwrap();
         w.advance(32).unwrap();
         w.seed_viral_strains(2).unwrap();
         w.advance(64).unwrap();
         assert!(!w.patho.hosts.is_empty());
         assert!(w.patho.arena.active_count() > 0);
+
+        let w5 = sim_world::legacy_v5::WorldV5::from_world(&w);
+        let env5 = encode_envelope_for_test(5, &codec().serialize(&w5).unwrap());
+        let u5 = unpack_with_provenance(&env5).unwrap();
+        assert_eq!(u5.format_version, 5);
+        assert!(u5.provenance_notes.join("\n").contains("cosserat"));
+        assert_eq!(u5.world.audit(), Ok(()));
+        assert_eq!(u5.world.hash().unwrap(), w.hash().unwrap());
 
         let w4 = sim_world::legacy_v4::WorldV4::from_world(&w);
         let env4 = encode_envelope_for_test(4, &codec().serialize(&w4).unwrap());
@@ -653,7 +669,7 @@ mod tests {
             h.clearance_salvage_rem = 2;
         }
         assert_eq!(w_bad.audit(), Err("invalid host clearance_salvage_rem"));
-        let env_bad = encode_envelope_for_test(5, &codec().serialize(&w_bad).unwrap());
+        let env_bad = encode_envelope_for_test(FORMAT, &codec().serialize(&w_bad).unwrap());
         let err = unpack(&env_bad).err().unwrap().to_string();
         assert!(err.contains("clearance_salvage_rem"), "unexpected err: {err}");
     }

@@ -1774,7 +1774,7 @@ pub mod legacy_v4 {
         pub field: flux::Field,
         pub ocean_chem: ocean_chem::OceanChem,
         pub geo: Geo,
-        pub life: Life,
+        pub life: sim_life::legacy_v5::LifeV5,
         pub patho: sim_patho::legacy_v4::PathoWorldV4,
         pub processed_deaths: u64,
         pub last_registered_host_id: u64,
@@ -1794,7 +1794,7 @@ pub mod legacy_v4 {
                 field: w.field.clone(),
                 ocean_chem: w.ocean_chem.clone(),
                 geo: w.geo.clone(),
-                life: w.life.clone(),
+                life: sim_life::legacy_v5::LifeV5::from_life(&w.life),
                 patho: sim_patho::legacy_v4::PathoWorldV4::from_patho(&w.patho),
                 processed_deaths: w.processed_deaths,
                 last_registered_host_id: w.last_registered_host_id,
@@ -1803,7 +1803,9 @@ pub mod legacy_v4 {
         }
 
         pub fn into_world_with_provenance(self) -> (World, Vec<String>) {
-            let (patho, notes) = self.patho.into_patho_with_provenance();
+            let (life, mut notes) = self.life.into_life_with_provenance();
+            let (patho, p_notes) = self.patho.into_patho_with_provenance();
+            notes.extend(p_notes);
             let world = World {
                 tick: self.tick,
                 seed: self.seed,
@@ -1815,8 +1817,90 @@ pub mod legacy_v4 {
                 field: self.field,
                 ocean_chem: self.ocean_chem,
                 geo: self.geo,
-                life: self.life,
+                life,
                 patho,
+                processed_deaths: self.processed_deaths,
+                last_registered_host_id: self.last_registered_host_id,
+                local_thermal_offset_k: self.local_thermal_offset_k,
+                env_buf: Vec::new(),
+                patho_env_buf: Vec::new(),
+                patho_env_valid: false,
+                par_depth_cache: Vec::new(),
+                faulted: false,
+                patho_clade_log: None,
+                last_step_deaths: Vec::new(),
+                patho_missing_death_origins: 0,
+                patho_host_updates_run: 0,
+                patho_field_updates_run: 0,
+            };
+            (world, notes)
+        }
+    }
+}
+
+/// Binary-compatible bincode layout for format v5 checkpoints prior to M3C-2a
+/// (`Mechanics` without selective `cosserat` state).
+pub mod legacy_v5 {
+    use super::*;
+
+    #[derive(Clone, Serialize, Deserialize)]
+    pub struct WorldV5 {
+        pub tick: u64,
+        pub seed: u64,
+        pub frame: SimilarityFrame,
+        pub clocks: TimeScales,
+        #[serde(default)]
+        pub custom_physics: CustomPhysics,
+        pub ledger: Ledger,
+        pub initial: [i128; 8],
+        pub field: flux::Field,
+        #[serde(default)]
+        pub ocean_chem: ocean_chem::OceanChem,
+        pub geo: Geo,
+        pub life: sim_life::legacy_v5::LifeV5,
+        pub patho: PathoWorld,
+        pub processed_deaths: u64,
+        pub last_registered_host_id: u64,
+        #[serde(default)]
+        pub local_thermal_offset_k: Vec<f64>,
+    }
+
+    impl WorldV5 {
+        pub fn from_world(w: &World) -> Self {
+            Self {
+                tick: w.tick,
+                seed: w.seed,
+                frame: w.frame,
+                clocks: w.clocks,
+                custom_physics: w.custom_physics,
+                ledger: w.ledger.clone(),
+                initial: w.initial,
+                field: w.field.clone(),
+                ocean_chem: w.ocean_chem.clone(),
+                geo: w.geo.clone(),
+                life: sim_life::legacy_v5::LifeV5::from_life(&w.life),
+                patho: w.patho.clone(),
+                processed_deaths: w.processed_deaths,
+                last_registered_host_id: w.last_registered_host_id,
+                local_thermal_offset_k: w.local_thermal_offset_k.clone(),
+            }
+        }
+
+        pub fn into_world_with_provenance(self) -> (World, Vec<String>) {
+            let (life, notes) = self.life.into_life_with_provenance();
+            let world = World {
+                tick: self.tick,
+                seed: self.seed,
+                frame: self.frame,
+                clocks: self.clocks,
+                custom_physics: self.custom_physics,
+                ledger: self.ledger,
+                initial: self.initial,
+                field: self.field,
+                ocean_chem: self.ocean_chem,
+                geo: self.geo,
+                life,
+                patho: self.patho,
                 processed_deaths: self.processed_deaths,
                 last_registered_host_id: self.last_registered_host_id,
                 local_thermal_offset_k: self.local_thermal_offset_k,
@@ -1840,6 +1924,34 @@ pub mod legacy_v4 {
 mod tests {
     use super::*;
     use sim_life::{FERMENTATION_YIELD_UJ, RESPIRATORY_YIELD_UJ};
+
+    fn run_in_isolated_tracing_process(exact_test_name: &str, body: impl FnOnce()) {
+        const ENV_KEY: &str = "GENESIS_SIM_WORLD_ISOLATED_TRACING_TEST";
+        if std::env::var_os(ENV_KEY).as_deref() == Some(std::ffi::OsStr::new(exact_test_name)) {
+            body();
+            return;
+        }
+        let exe = std::env::current_exe().expect("locate sim-world test binary");
+        let output = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg(exact_test_name)
+            .arg("--test-threads=1")
+            .arg("--nocapture")
+            .env(ENV_KEY, exact_test_name)
+            .output()
+            .expect("spawn isolated tracing test subprocess");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "isolated tracing test `{exact_test_name}` failed ({:?}):\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
+            output.status
+        );
+        assert!(
+            stdout.contains("1 passed; 0 failed"),
+            "isolated tracing test `{exact_test_name}` did not run exactly 1 test:\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+        );
+    }
 
     #[test]
     fn world_conservation_and_patho_integration() {
@@ -1924,6 +2036,21 @@ mod tests {
             restored.hash().unwrap(),
             "bincode save/restore diverged after resume (unserialized mechanics/brain cache leak!)"
         );
+
+        let sw = sim_life::development::anguilliform_swimmer_fixture();
+        let mut g_c = sim_life::development::develop(&sw, 1.0, 0.0);
+        let n_c = 6.min(g_c.nodes.len());
+        g_c.nodes.truncate(n_c);
+        g_c.edges.retain(|&[u, v]| usize::from(u) < n_c && usize::from(v) < n_c);
+        g_c.webs.retain(|&[a, b, c]| usize::from(a) < n_c && usize::from(b) < n_c && usize::from(c) < n_c);
+        let mut m_c = sim_life::mechanics::Mechanics::from_graph(&g_c, [0.0; 3]);
+        m_c.translate([0.0, 0.0, 0.01]);
+        let _ = m_c.eval_hinge0_conservative_force_with_spin(&g_c, 0.3);
+        m_c.set_cosserat_edge_roll(&g_c, 0, 0.42);
+        assert!(m_c.cosserat.is_some());
+        let mb = bincode::serialize(&m_c).unwrap();
+        let m_dec: sim_life::mechanics::Mechanics = bincode::deserialize(&mb).unwrap();
+        assert_eq!(m_dec.cosserat, m_c.cosserat);
     }
 
     #[test]
@@ -4260,166 +4387,180 @@ mod tests {
 
     #[test]
     fn fuse_vab_xpbd_stays_active_after_scoped_tracing_guard() {
-        struct EnableAllTracing;
-        impl tracing::Subscriber for EnableAllTracing {
-            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
-                true
-            }
-            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-                tracing::span::Id::from_u64(1)
-            }
-            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-            fn record_follows_from(
-                &self,
-                _span: &tracing::span::Id,
-                _follows: &tracing::span::Id,
-            ) {
-            }
-            fn event(&self, _event: &tracing::Event<'_>) {}
-            fn enter(&self, _span: &tracing::span::Id) {}
-            fn exit(&self, _span: &tracing::span::Id) {}
-        }
+        run_in_isolated_tracing_process(
+            "tests::fuse_vab_xpbd_stays_active_after_scoped_tracing_guard",
+            || {
+                struct EnableAllTracing;
+                impl tracing::Subscriber for EnableAllTracing {
+                    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                        true
+                    }
+                    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+                        Some(tracing::level_filters::LevelFilter::TRACE)
+                    }
+                    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                        tracing::span::Id::from_u64(1)
+                    }
+                    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+                    fn record_follows_from(
+                        &self,
+                        _span: &tracing::span::Id,
+                        _follows: &tracing::span::Id,
+                    ) {
+                    }
+                    fn event(&self, _event: &tracing::Event<'_>) {}
+                    fn enter(&self, _span: &tracing::span::Id) {}
+                    fn exit(&self, _span: &tracing::span::Id) {}
+                }
 
-        let mut w = World::new_saturated_benchmark(CANONICAL_SEED, 64, 256).unwrap();
-        w.life.profile_p1_diag_enabled = true;
+                let mut w = World::new_saturated_benchmark(CANONICAL_SEED, 64, 256).unwrap();
+                w.life.profile_p1_diag_enabled = true;
 
-        let traced_fuse_before = w.life.profile_p1_diag.fuse_vab_xpbd_ticks;
-        let traced_ticks_before = w.life.profile_p1_diag.ticks;
-        tracing::subscriber::with_default(EnableAllTracing, || {
-            for _ in 0..2 {
-                w.step().unwrap();
-            }
-        });
-        assert_eq!(
-            w.life.profile_p1_diag.ticks - traced_ticks_before,
-            2,
-            "expected 2 diag ticks recorded under scoped tracing subscriber"
-        );
-        assert_eq!(
-            w.life.profile_p1_diag.fuse_vab_xpbd_ticks - traced_fuse_before,
-            0,
-            "fused XPBD path must stay disabled while tracing spans are enabled"
-        );
+                let traced_fuse_before = w.life.profile_p1_diag.fuse_vab_xpbd_ticks;
+                let traced_ticks_before = w.life.profile_p1_diag.ticks;
+                tracing::subscriber::with_default(EnableAllTracing, || {
+                    for _ in 0..2 {
+                        w.step().unwrap();
+                    }
+                });
+                assert_eq!(
+                    w.life.profile_p1_diag.ticks - traced_ticks_before,
+                    2,
+                    "expected 2 diag ticks recorded under scoped tracing subscriber"
+                );
+                assert_eq!(
+                    w.life.profile_p1_diag.fuse_vab_xpbd_ticks - traced_fuse_before,
+                    0,
+                    "fused XPBD path must stay disabled while tracing spans are enabled"
+                );
 
-        let fuse_before = w.life.profile_p1_diag.fuse_vab_xpbd_ticks;
-        let ticks_before = w.life.profile_p1_diag.ticks;
-        for _ in 0..8 {
-            w.step().unwrap();
-        }
-        assert_eq!(w.life.profile_p1_diag.ticks - ticks_before, 8);
-        assert_eq!(
-            w.life.profile_p1_diag.fuse_vab_xpbd_ticks - fuse_before,
-            8,
-            "fused XPBD path failed to resume after scoped tracing subscriber dropped"
+                let fuse_before = w.life.profile_p1_diag.fuse_vab_xpbd_ticks;
+                let ticks_before = w.life.profile_p1_diag.ticks;
+                for _ in 0..8 {
+                    w.step().unwrap();
+                }
+                assert_eq!(w.life.profile_p1_diag.ticks - ticks_before, 8);
+                assert_eq!(
+                    w.life.profile_p1_diag.fuse_vab_xpbd_ticks - fuse_before,
+                    8,
+                    "fused XPBD path failed to resume after scoped tracing subscriber dropped"
+                );
+            },
         );
     }
 
     #[test]
     fn patho_env_refreshes_on_field_cadence_and_emits_single_field_span() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use tracing::span::{Attributes, Id, Record};
-        use tracing::{Event, Metadata, Subscriber};
+        run_in_isolated_tracing_process(
+            "tests::patho_env_refreshes_on_field_cadence_and_emits_single_field_span",
+            || {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                use tracing::span::{Attributes, Id, Record};
+                use tracing::{Event, Metadata, Subscriber};
 
-        let mut w = World::new(CANONICAL_SEED).unwrap();
-        assert!(w.patho_env_valid);
-        w.patho_env_buf[0].uv_transmittance = -1.0;
-        w.refresh_env(1);
-        assert_eq!(
-            w.patho_env_buf[0].uv_transmittance, -1.0,
-            "patho_env_buf refreshed prematurely off field cadence"
-        );
-        w.refresh_env(PATHO_FIELD_CADENCE_TICKS);
-        assert!(
-            (0.0..=1.0).contains(&w.patho_env_buf[0].uv_transmittance),
-            "patho_env_buf did not refresh on field cadence {}: got {}",
-            PATHO_FIELD_CADENCE_TICKS,
-            w.patho_env_buf[0].uv_transmittance
-        );
+                let mut w = World::new(CANONICAL_SEED).unwrap();
+                assert!(w.patho_env_valid);
+                w.patho_env_buf[0].uv_transmittance = -1.0;
+                w.refresh_env(1);
+                assert_eq!(
+                    w.patho_env_buf[0].uv_transmittance, -1.0,
+                    "patho_env_buf refreshed prematurely off field cadence"
+                );
+                w.refresh_env(PATHO_FIELD_CADENCE_TICKS);
+                assert!(
+                    (0.0..=1.0).contains(&w.patho_env_buf[0].uv_transmittance),
+                    "patho_env_buf did not refresh on field cadence {}: got {}",
+                    PATHO_FIELD_CADENCE_TICKS,
+                    w.patho_env_buf[0].uv_transmittance
+                );
 
-        let mut wf = World::new(CANONICAL_SEED).unwrap();
-        let (cell_f, _) = test_prep_deep_world(&mut wf);
-        let mut s_f = sim_patho::MobileStrain::new_excised(0, 0, 0x1122_3344_5566_7788, 0, [None, None]);
-        s_f.hijack_rate = 0.0;
-        let sid_f = wf.patho.arena.insert_custom(s_f).unwrap();
-        let m_dep = wf.life.bed_detritus(cell_f).min(200);
-        assert!(m_dep >= 200);
-        wf.life.debit_bed_detritus(cell_f, m_dep);
-        let ov = wf
-            .patho
-            .field
-            .deposit_from_pool(
-                Pool::Detritus,
-                cell_f,
-                sid_f,
-                m_dep,
-                &mut wf.ledger,
-                Some(&mut wf.patho.arena),
-            )
-            .unwrap();
-        assert_eq!(ov, 0);
-        assert!(wf.patho.field.total_mass() > 0);
-        wf.tick = 0;
+                let mut wf = World::new(CANONICAL_SEED).unwrap();
+                let (cell_f, _) = test_prep_deep_world(&mut wf);
+                let mut s_f =
+                    sim_patho::MobileStrain::new_excised(0, 0, 0x1122_3344_5566_7788, 0, [None, None]);
+                s_f.hijack_rate = 0.0;
+                let sid_f = wf.patho.arena.insert_custom(s_f).unwrap();
+                let m_dep = wf.life.bed_detritus(cell_f).min(200);
+                assert!(m_dep >= 200);
+                wf.life.debit_bed_detritus(cell_f, m_dep);
+                let ov = wf
+                    .patho
+                    .field
+                    .deposit_from_pool(
+                        Pool::Detritus,
+                        cell_f,
+                        sid_f,
+                        m_dep,
+                        &mut wf.ledger,
+                        Some(&mut wf.patho.arena),
+                    )
+                    .unwrap();
+                assert_eq!(ov, 0);
+                assert!(wf.patho.field.total_mass() > 0);
+                wf.tick = 0;
 
-        struct CadenceSpanCounter {
-            next_id: AtomicU64,
-            hosts_spans: AtomicU64,
-            field_spans: AtomicU64,
-        }
-        impl Subscriber for CadenceSpanCounter {
-            fn enabled(&self, _: &Metadata<'_>) -> bool {
-                true
-            }
-            fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
-                Some(tracing::level_filters::LevelFilter::TRACE)
-            }
-            fn new_span(&self, attrs: &Attributes<'_>) -> Id {
-                match attrs.metadata().name() {
-                    "patho_hosts" => {
-                        self.hosts_spans.fetch_add(1, Ordering::Relaxed);
-                    }
-                    "patho_field" => {
-                        self.field_spans.fetch_add(1, Ordering::Relaxed);
-                    }
-                    _ => {}
+                struct CadenceSpanCounter {
+                    next_id: AtomicU64,
+                    hosts_spans: AtomicU64,
+                    field_spans: AtomicU64,
                 }
-                Id::from_u64(self.next_id.fetch_add(1, Ordering::Relaxed))
-            }
-            fn record(&self, _: &Id, _: &Record<'_>) {}
-            fn record_follows_from(&self, _: &Id, _: &Id) {}
-            fn event(&self, _: &Event<'_>) {}
-            fn enter(&self, _: &Id) {}
-            fn exit(&self, _: &Id) {}
-        }
-
-        let sub = std::sync::Arc::new(CadenceSpanCounter {
-            next_id: AtomicU64::new(1),
-            hosts_spans: AtomicU64::new(0),
-            field_spans: AtomicU64::new(0),
-        });
-        let n_ticks = 2 * PATHO_FIELD_CADENCE_TICKS.max(PATHO_HOST_CADENCE_TICKS);
-        wf.patho_env_buf[0].uv_transmittance = -1.0;
-        tracing::subscriber::with_default(sub.clone(), || {
-            for k in 1..=n_ticks {
-                wf.step().unwrap();
-                if k == PATHO_FIELD_CADENCE_TICKS {
-                    assert!(
-                        (0.0..=1.0).contains(&wf.patho_env_buf[0].uv_transmittance),
-                        "live step did not refresh patho_env_buf on field tick {k}"
-                    );
+                impl Subscriber for CadenceSpanCounter {
+                    fn enabled(&self, _: &Metadata<'_>) -> bool {
+                        true
+                    }
+                    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+                        Some(tracing::level_filters::LevelFilter::TRACE)
+                    }
+                    fn new_span(&self, attrs: &Attributes<'_>) -> Id {
+                        match attrs.metadata().name() {
+                            "patho_hosts" => {
+                                self.hosts_spans.fetch_add(1, Ordering::Relaxed);
+                            }
+                            "patho_field" => {
+                                self.field_spans.fetch_add(1, Ordering::Relaxed);
+                            }
+                            _ => {}
+                        }
+                        Id::from_u64(self.next_id.fetch_add(1, Ordering::Relaxed))
+                    }
+                    fn record(&self, _: &Id, _: &Record<'_>) {}
+                    fn record_follows_from(&self, _: &Id, _: &Id) {}
+                    fn event(&self, _: &Event<'_>) {}
+                    fn enter(&self, _: &Id) {}
+                    fn exit(&self, _: &Id) {}
                 }
-            }
-        });
-        assert_eq!(
-            sub.hosts_spans.load(Ordering::Relaxed),
-            n_ticks / PATHO_HOST_CADENCE_TICKS
+
+                let sub = std::sync::Arc::new(CadenceSpanCounter {
+                    next_id: AtomicU64::new(1),
+                    hosts_spans: AtomicU64::new(0),
+                    field_spans: AtomicU64::new(0),
+                });
+                let n_ticks = 2 * PATHO_FIELD_CADENCE_TICKS.max(PATHO_HOST_CADENCE_TICKS);
+                wf.patho_env_buf[0].uv_transmittance = -1.0;
+                tracing::subscriber::with_default(sub.clone(), || {
+                    for k in 1..=n_ticks {
+                        wf.step().unwrap();
+                        if k == PATHO_FIELD_CADENCE_TICKS {
+                            assert!(
+                                (0.0..=1.0).contains(&wf.patho_env_buf[0].uv_transmittance),
+                                "live step did not refresh patho_env_buf on field tick {k}"
+                            );
+                        }
+                    }
+                });
+                assert_eq!(
+                    sub.hosts_spans.load(Ordering::Relaxed),
+                    n_ticks / PATHO_HOST_CADENCE_TICKS
+                );
+                assert_eq!(
+                    sub.field_spans.load(Ordering::Relaxed),
+                    n_ticks / PATHO_FIELD_CADENCE_TICKS,
+                    "duplicate patho_field span detected"
+                );
+                assert_eq!(wf.patho_host_updates_run, n_ticks / PATHO_HOST_CADENCE_TICKS);
+                assert_eq!(wf.patho_field_updates_run, n_ticks / PATHO_FIELD_CADENCE_TICKS);
+                assert_eq!(wf.audit(), Ok(()));
+            },
         );
-        assert_eq!(
-            sub.field_spans.load(Ordering::Relaxed),
-            n_ticks / PATHO_FIELD_CADENCE_TICKS,
-            "duplicate patho_field span detected"
-        );
-        assert_eq!(wf.patho_host_updates_run, n_ticks / PATHO_HOST_CADENCE_TICKS);
-        assert_eq!(wf.patho_field_updates_run, n_ticks / PATHO_FIELD_CADENCE_TICKS);
-        assert_eq!(wf.audit(), Ok(()));
     }
 }

@@ -133,6 +133,7 @@ struct GrnParams {
     d_gap: f64,
     chirality_step: f64,
     limb_drop: f64,
+    photo_trop_delta: f64,
 }
 
 impl GrnParams {
@@ -145,6 +146,7 @@ impl GrnParams {
             d_gap: 0.12,
             chirality_step: 0.0,
             limb_drop: 0.0,
+            photo_trop_delta: 0.0,
         };
         // Universal biophysical coupling baselines (no taxon branching).
         p.w_env[6][0] = 0.05; // light modestly boosts growth drive
@@ -184,6 +186,9 @@ impl GrnParams {
                     p.w_tf[k][s1] += 0.85 * f[6];
                     p.w_tf[k][s2] += 0.65 * f[7];
                     p.d_gap += 0.04 * libm::tanh(f[7]);
+                    if inn % 4 == 1 {
+                        p.photo_trop_delta += 1.25 * f[5];
+                    }
                     if inn % 4 == 2 {
                         p.chirality_step += 1.40 * f[2];
                     }
@@ -741,6 +746,12 @@ pub fn develop(g: &Genome, light: f64, stress: f64) -> Graph {
     let root_radius = 0.005 * (1.0 + 0.55 * root_adh);
     // Continuous root tilt from the axial-elongation field (upright -> recumbent body axis).
     let theta0 = std::f64::consts::FRAC_PI_2 * smoothstep(TILT_E0, TILT_E1, params.bias[8]);
+    let base_photo_trop = if theta0 >= std::f64::consts::FRAC_PI_2 {
+        0.0
+    } else {
+        libm::cos(theta0).max(0.0)
+    };
+    let photo_gain = (base_photo_trop + params.photo_trop_delta).clamp(0.0, 1.5);
     let root_axis = [libm::sin(theta0), 0.0, libm::cos(theta0)];
 
     let root = Node {
@@ -850,7 +861,10 @@ pub fn develop(g: &Genome, light: f64, stress: f64) -> Graph {
                 p.module_id
             };
             // Tropisms along the vertical body-plane axis.
-            let lift = C_PHOTO_LIFT * p.tissue[tissue::PHOTO] * p.light_bar.clamp(0.0, 1.0)
+            let lift = C_PHOTO_LIFT
+                * photo_gain
+                * p.tissue[tissue::PHOTO]
+                * p.light_bar.clamp(0.0, 1.0)
                 - C_DROOP * limb_drop * child_dv.abs();
             let mut axis: [f64; 3] =
                 std::array::from_fn(|d| p.axis[d] * ca + sa * (cphi * bx[d] + sphi * by[d]));
@@ -2362,5 +2376,49 @@ mod tests {
             g_overflow.edges.push([0, 1]);
         }
         check_isolated(g_overflow, 3);
+    }
+
+    #[test]
+    fn recumbent_phototropism_defaults_flat_and_remains_evolvable() {
+        let mut g_flat_photo = anguilliform_swimmer_fixture();
+        g_flat_photo.loci[0].weights[0] = 16000;
+        let gr_flat = develop(&g_flat_photo, 1.0, 0.0);
+        assert!(gr_flat.nodes.len() >= 6);
+        for nd in &gr_flat.nodes {
+            assert!(
+                nd.rest[2].abs() < 1e-12,
+                "recumbent phototrophic swimmer should default flat, got rest={:?}",
+                nd.rest
+            );
+        }
+
+        let mut g_arch_photo = g_flat_photo.clone();
+        g_arch_photo.loci.push(GeneLocus {
+            innovation: 5,
+            weights: [0, 0, 0, 0, 0, 16384, 0, 0],
+            neural_cis: [[0; 8]; 2],
+            neural_flip_mask: 0,
+        });
+        let gr_arch = develop(&g_arch_photo, 1.0, 0.0);
+        let z_max = gr_arch.nodes.iter().map(|nd| nd.rest[2]).fold(0.0f64, f64::max);
+        assert!(z_max > 0.005, "evolvable photo_trop_delta should restore arch, got z_max={z_max}");
+
+        let fixtures = eight_form_fixtures();
+        for &(name, ref gf) in &fixtures {
+            if name == "branching" || name == "sessile" {
+                let p = GrnParams::from_genome(gf);
+                let theta0 = std::f64::consts::FRAC_PI_2 * smoothstep(TILT_E0, TILT_E1, p.bias[8]);
+                let base = if theta0 >= std::f64::consts::FRAC_PI_2 {
+                    0.0
+                } else {
+                    libm::cos(theta0).max(0.0)
+                };
+                assert!(
+                    (base - 1.0).abs() < 1e-12 && p.photo_trop_delta == 0.0,
+                    "{name} base_photo_trop={base} delta={}",
+                    p.photo_trop_delta
+                );
+            }
+        }
     }
 }
