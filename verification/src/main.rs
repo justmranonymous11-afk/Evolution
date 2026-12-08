@@ -75,6 +75,10 @@ enum Mode {
     DissectStep1q {
         #[arg(long)]
         ckpt: PathBuf,
+        #[arg(long, default_value_t = false)]
+        exp4_only: bool,
+        #[arg(long, default_value_t = false)]
+        include_vf: bool,
     },
     /// Fast multi-seed 20k-tick pilot + symmetry/reachability audit (Astra 6.2 & Carbon pre-200k gate).
     PilotTaxis {
@@ -2120,11 +2124,41 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
-        Mode::DissectStep1q { ckpt } => {
+        Mode::DissectStep1q {
+            ckpt,
+            exp4_only,
+            include_vf,
+        } => {
             let w = unpack(&fs::read(&ckpt)?)?;
-            let out = dissect_step1q(&w);
+            let out = if !exp4_only {
+                dissect_step1q(&w)
+            } else {
+                dissect_step1q_opts(&w, true, include_vf)
+            };
             println!("{}", serde_json::to_string_pretty(&out)?);
-            let errs = validate_dissect_report(&out);
+            let mut errs = if exp4_only {
+                let mut e = Vec::new();
+                let mut suites = vec!["exp4_within_body_crossover"];
+                if include_vf {
+                    suites.push("exp4_virus_free_crossover");
+                }
+                for kname in suites {
+                    for arm in [
+                        "motor_off_uniform",
+                        "motor_on_uniform",
+                        "motor_off_patchy",
+                        "motor_on_intact_patchy",
+                        "motor_on_blind_patchy",
+                        "motor_on_reversed_patchy",
+                    ] {
+                        validate_dissect_arm("exp4", kname, arm, &out[kname][arm], false, &mut e);
+                    }
+                }
+                e
+            } else {
+                validate_dissect_report(&out)
+            };
+            let _ = &mut errs;
             ensure!(errs.is_empty(), "dissect-step1q verification errors:\n{}", errs.join("\n"));
             Ok(())
         }
@@ -3973,50 +4007,59 @@ fn diagnose_live_ecology(w0: &World, ticks: u64) -> Value {
 }
 
 fn dissect_step1q(w0: &World) -> Value {
+    dissect_step1q_opts(w0, false, true)
+}
+
+fn dissect_step1q_opts(w0: &World, exp4_only: bool, include_vf: bool) -> Value {
     let seed = w0.seed;
     let orgs = &w0.life.organisms;
     let (tier, cohort_idx) = sim_life::select_taxis_cohort_indices(orgs);
 
     // Experiment 1: 2x2 independent predictor vs policy plasticity on the taxis cohort.
-    let eval_2x2 = |pred_eta: f64, policy_eta: f64| {
-        let (d, t) = sim_life::taxis_assay_cohort_split_eta(
-            orgs,
-            tier,
-            &cohort_idx,
-            seed,
-            1.0,
-            pred_eta,
-            policy_eta,
-            1.0,
-            1.0,
-            sim_life::TaxisTransferMode::CleanTransfer,
-        );
-        (d, t)
+    let exp1 = if !exp4_only {
+        let eval_2x2 = |pred_eta: f64, policy_eta: f64| {
+            let (d, t) = sim_life::taxis_assay_cohort_split_eta(
+                orgs,
+                tier,
+                &cohort_idx,
+                seed,
+                1.0,
+                pred_eta,
+                policy_eta,
+                1.0,
+                1.0,
+                sim_life::TaxisTransferMode::CleanTransfer,
+            );
+            (d, t)
+        };
+        let (d00, t00) = eval_2x2(0.0, 0.0);
+        let (d10, t10) = eval_2x2(0.05, 0.0);
+        let (d01, t01) = eval_2x2(0.0, 0.05);
+        let (d11, t11) = eval_2x2(0.05, 0.05);
+        json!({
+            "tier": tier,
+            "cohort_n": cohort_idx.len(),
+            "arm_00_pred0_policy0": { "diag": d00, "tel": t00 },
+            "arm_10_pred05_policy0": { "diag": d10, "tel": t10 },
+            "arm_01_pred0_policy05": { "diag": d01, "tel": t01 },
+            "arm_11_pred05_policy05": { "diag": d11, "tel": t11 },
+            "contrasts_taxis_gain": {
+                "pred_main": 0.5 * ((d10.taxis_gain + d11.taxis_gain) - (d00.taxis_gain + d01.taxis_gain)),
+                "policy_main": 0.5 * ((d01.taxis_gain + d11.taxis_gain) - (d00.taxis_gain + d10.taxis_gain)),
+                "interaction": 0.5 * ((d11.taxis_gain - d10.taxis_gain) - (d01.taxis_gain - d00.taxis_gain)),
+            },
+            "contrasts_v_ratio": {
+                "pred_main": 0.5 * ((d10.v_ratio + d11.v_ratio) - (d00.v_ratio + d01.v_ratio)),
+                "policy_main": 0.5 * ((d01.v_ratio + d11.v_ratio) - (d00.v_ratio + d10.v_ratio)),
+            },
+        })
+    } else {
+        Value::Null
     };
-    let (d00, t00) = eval_2x2(0.0, 0.0);
-    let (d10, t10) = eval_2x2(0.05, 0.0);
-    let (d01, t01) = eval_2x2(0.0, 0.05);
-    let (d11, t11) = eval_2x2(0.05, 0.05);
-    let exp1 = json!({
-        "tier": tier,
-        "cohort_n": cohort_idx.len(),
-        "arm_00_pred0_policy0": { "diag": d00, "tel": t00 },
-        "arm_10_pred05_policy0": { "diag": d10, "tel": t10 },
-        "arm_01_pred0_policy05": { "diag": d01, "tel": t01 },
-        "arm_11_pred05_policy05": { "diag": d11, "tel": t11 },
-        "contrasts_taxis_gain": {
-            "pred_main": 0.5 * ((d10.taxis_gain + d11.taxis_gain) - (d00.taxis_gain + d01.taxis_gain)),
-            "policy_main": 0.5 * ((d01.taxis_gain + d11.taxis_gain) - (d00.taxis_gain + d10.taxis_gain)),
-            "interaction": 0.5 * ((d11.taxis_gain - d10.taxis_gain) - (d01.taxis_gain - d00.taxis_gain)),
-        },
-        "contrasts_v_ratio": {
-            "pred_main": 0.5 * ((d10.v_ratio + d11.v_ratio) - (d00.v_ratio + d01.v_ratio)),
-            "policy_main": 0.5 * ((d01.v_ratio + d11.v_ratio) - (d00.v_ratio + d10.v_ratio)),
-        },
-    });
 
     // Experiment 2a: Full live water-column depth/density/contact/expression census.
     let sea = w0.geo.sea_level_m(w0.tick);
+    let exp2 = if !exp4_only {
     struct CensusAcc {
         depths: Vec<f64>,
         near_surf_2cm: usize,
@@ -4300,20 +4343,23 @@ fn dissect_step1q(w0: &World) -> Value {
             "mean_abs_turn_cmd": turn_abs_sum / nf,
         })
     };
-    let exp2 = json!({
-        "live_census": {
-            "all_wet": c_all.summarize(),
-            "motile_ge3_mus08": c_mot.summarize(),
-            "photo_dom": c_pho.summarize(),
-            "hetero_dom": c_het.summarize(),
-            "func_het": c_fhet.summarize(),
-        },
-        "water_column_replay_256t": {
-            "native_brain": replay_arm(0),
-            "forced_straight_thrust": replay_arm(1),
-            "zero_actuation": replay_arm(2),
-        },
-    });
+        json!({
+            "live_census": {
+                "all_wet": c_all.summarize(),
+                "motile_ge3_mus08": c_mot.summarize(),
+                "photo_dom": c_pho.summarize(),
+                "hetero_dom": c_het.summarize(),
+                "func_het": c_fhet.summarize(),
+            },
+            "water_column_replay_256t": {
+                "native_brain": replay_arm(0),
+                "forced_straight_thrust": replay_arm(1),
+                "zero_actuation": replay_arm(2),
+            },
+        })
+    } else {
+        Value::Null
+    };
 
     // Clean empty-world pathogen & microbiome reset used strictly by `exp4_first_passage_probe`
     // (`w_iso` has zero living organisms/spores and zero aggregates).
@@ -4389,7 +4435,8 @@ fn dissect_step1q(w0: &World) -> Value {
     shelf_det.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     shelf_det.truncate(8);
 
-    let make_static_het_genome = || -> protocol::Genome {
+    let exp3 = if !exp4_only {
+        let make_static_het_genome = || -> protocol::Genome {
         let mut g = sim_life::development::basal(false);
         g.loci[0].weights = [-24000, -24000, 28000, -18000, -18000, 6000, -3200, -4000];
         g.loci[1].weights[4] = 2000;
@@ -4746,16 +4793,19 @@ fn dissect_step1q(w0: &World) -> Value {
             "motile_benthic_het_neg": outcomes_inv[base + 3],
         })
     };
-    let exp3 = json!({
-        "top_shelf_cells_used": shelf_det.iter().map(|&(c, bd, elev)| json!({ "cell": c, "bed_det": bd, "elev_m": elev })).collect::<Vec<_>>(),
-        "baseline": outcomes_inv[0],
-        "static_benthic_het": outcomes_inv[1],
-        "motile_benthic_het_pos": outcomes_inv[2],
-        "motile_benthic_het_neg": outcomes_inv[3],
-        "endemic_remainder_salvage": exp3_block(0),
-        "endemic_truncating_salvage": exp3_block(4),
-        "matched_virus_free": exp3_block(8),
-    });
+        json!({
+            "top_shelf_cells_used": shelf_det.iter().map(|&(c, bd, elev)| json!({ "cell": c, "bed_det": bd, "elev_m": elev })).collect::<Vec<_>>(),
+            "baseline": outcomes_inv[0],
+            "static_benthic_het": outcomes_inv[1],
+            "motile_benthic_het_pos": outcomes_inv[2],
+            "motile_benthic_het_neg": outcomes_inv[3],
+            "endemic_remainder_salvage": exp3_block(0),
+            "endemic_truncating_salvage": exp3_block(4),
+            "matched_virus_free": exp3_block(8),
+        })
+    } else {
+        Value::Null
+    };
 
     // Experiment 4: Matched within-body fitness crossover on the exact same 5-node heterotroph genome
     // (`motor_on/off` x `intact/blind/reversed` x `patchy_depleted/uniform_matched`) under BOTH live
@@ -5266,6 +5316,10 @@ fn dissect_step1q(w0: &World) -> Value {
             Value::Object(m) => m,
             _ => unreachable!(),
         };
+        let end_prev = w.live_viral_prevalence();
+        obj.insert("end_live_prevalence".to_string(), json!(end_prev.live_prevalence));
+        obj.insert("end_infected_hosts".to_string(), json!(end_prev.live_infected));
+        obj.insert("end_population".to_string(), json!(end_prev.live_population));
         obj.insert("total_ingested_clade".to_string(), json!(total_ingested_clade));
         obj.insert("total_fixed_clade".to_string(), json!(total_fixed_clade));
         obj.insert("total_oxidized_clade".to_string(), json!(total_oxidized_clade));
@@ -5371,11 +5425,20 @@ fn dissect_step1q(w0: &World) -> Value {
         Value::Object(exp4_map)
     };
     let exp4 = run_crossover_suite(DissectPathoMode::EndemicRemainderSalvage);
-    let exp4_trunc = run_crossover_suite(DissectPathoMode::EndemicTruncatingSalvage);
-    let exp4_vf = run_crossover_suite(DissectPathoMode::MatchedVirusFree);
+    let exp4_trunc = if !exp4_only {
+        run_crossover_suite(DissectPathoMode::EndemicTruncatingSalvage)
+    } else {
+        Value::Null
+    };
+    let exp4_vf = if !exp4_only || include_vf {
+        run_crossover_suite(DissectPathoMode::MatchedVirusFree)
+    } else {
+        Value::Null
+    };
 
     // Isolated first-passage kinematics & energetics probe on the cleared top shelf cell.
-    let exp4_first_passage_probe = if let Some(&(top_c, _, top_elev)) = shelf_det.first() {
+    let exp4_first_passage_probe = if !exp4_only {
+        if let Some(&(top_c, _, top_elev)) = shelf_det.first() {
         let mut w_iso = w0.clone();
         let mut iso_host_cells: BTreeMap<u64, usize> = BTreeMap::new();
         for o in &w_iso.life.organisms {
@@ -5740,11 +5803,111 @@ fn dissect_step1q(w0: &World) -> Value {
             "horizon_ticks": 1200,
             "by_distance": Value::Object(by_dist),
         })
+        } else {
+            json!({ "skipped": "no_shelf_cells" })
+        }
     } else {
-        json!({ "skipped": "no_shelf_cells" })
+        Value::Null
     };
 
-    json!({
+    let gate2a_census = if exp4_only {
+        let m = w0.life.metrics();
+        let prev0 = w0.live_viral_prevalence();
+        let ing = m.ingested as f64;
+        let ing_frac = ing / (ing + m.gross_fixed as f64).max(1.0);
+        let (canon_diag, canon_tel) = sim_life::taxis_assay_cohort_opts(
+            orgs,
+            tier,
+            &cohort_idx,
+            seed,
+            1.0,
+            0.04,
+            1.0,
+            1.0,
+            sim_life::TaxisTransferMode::CleanCadence4,
+        );
+        let mut strata: Vec<(f64, usize)> = orgs
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| {
+                o.land.is_none()
+                    && !o.sessile_anchored
+                    && o.nodes >= 3
+                    && o.expr.muscle >= 0.08
+                    && o.expr.neural > 0.02
+            })
+            .map(|(i, o)| (o.expr.muscle * o.expr.neural, i))
+            .collect();
+        let mut strata_tier = 1usize;
+        if strata.len() < 4 {
+            strata_tier = 3;
+            strata = orgs
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| {
+                    o.land.is_none()
+                        && !o.sessile_anchored
+                        && o.nodes >= 3
+                        && o.expr.muscle > 0.0
+                        && o.expr.neural > 0.0
+                })
+                .map(|(i, o)| (o.expr.muscle * o.expr.neural, i))
+                .collect();
+        }
+        strata.sort_unstable_by(|&(sa, ia), &(sb, ib)| {
+            sb.total_cmp(&sa)
+                .then_with(|| orgs[ib].nodes.cmp(&orgs[ia].nodes))
+                .then_with(|| orgs[ia].id.cmp(&orgs[ib].id))
+        });
+        strata.truncate(32);
+        let strata_idx: Vec<usize> = strata.into_iter().map(|(_, i)| i).collect();
+        let (str_diag, str_tel) = sim_life::taxis_assay_cohort_opts(
+            orgs,
+            strata_tier,
+            &strata_idx,
+            seed,
+            1.0,
+            0.04,
+            1.0,
+            1.0,
+            sim_life::TaxisTransferMode::CleanCadence4,
+        );
+        let str_nf = strata_idx.len().max(1) as f64;
+        let str_mean_mus = strata_idx.iter().map(|&i| orgs[i].expr.muscle).sum::<f64>() / str_nf;
+        let str_mean_neu = strata_idx.iter().map(|&i| orgs[i].expr.neural).sum::<f64>() / str_nf;
+        let str_mean_nodes = strata_idx.iter().map(|&i| orgs[i].nodes as f64).sum::<f64>() / str_nf;
+        let max_nodes = orgs.iter().map(|o| o.nodes).max().unwrap_or(0);
+        json!({
+            "population": orgs.len(),
+            "max_nodes": max_nodes,
+            "isolated_clades": m.isolated_clades,
+            "disparity": m.disparity,
+            "neural_variance": m.neural_variance,
+            "autotroph_count": m.autotroph_count,
+            "heterotroph_count": m.heterotroph_count,
+            "ingested": m.ingested,
+            "gross_fixed": m.gross_fixed,
+            "ingested_fraction": ing_frac,
+            "live_viral_prevalence": prev0.live_prevalence,
+            "live_infected": prev0.live_infected,
+            "live_population": prev0.live_population,
+            "dormant_infected": prev0.dormant_infected,
+            "canonical_taxis": { "diag": canon_diag, "tel": canon_tel },
+            "stratified_muscle_neural_taxis": {
+                "strata_tier": strata_tier,
+                "cohort_n": strata_idx.len(),
+                "mean_muscle": str_mean_mus,
+                "mean_neural": str_mean_neu,
+                "mean_nodes": str_mean_nodes,
+                "diag": str_diag,
+                "tel": str_tel,
+            }
+        })
+    } else {
+        Value::Null
+    };
+
+    let mut report = match json!({
         "tick": w0.tick,
         "seed": seed,
         "exp1_plasticity_2x2": exp1,
@@ -5755,7 +5918,14 @@ fn dissect_step1q(w0: &World) -> Value {
         "exp4_truncating_salvage": exp4_trunc,
         "exp4_virus_free_crossover": exp4_vf,
         "exp4_first_passage_probe": exp4_first_passage_probe,
-    })
+    }) {
+        Value::Object(m) => m,
+        _ => unreachable!(),
+    };
+    if exp4_only {
+        report.insert("gate2a_census".to_string(), gate2a_census);
+    }
+    Value::Object(report)
 }
 
 fn validate_dissect_arm(

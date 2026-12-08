@@ -674,6 +674,7 @@ impl World {
                 (slow, uvs)
             };
         let mut lethal_deaths: Vec<(usize, DeathCause)> = Vec::new();
+        let mut rupture_deposits: Vec<(usize, [f64; 3], i64, f64)> = Vec::new();
         let mut uv_cursor = 0usize;
         for (idx, has_uv) in slow_hosts {
             let uv_trans = if has_uv && need_uv {
@@ -720,14 +721,30 @@ impl World {
                 &mut self.ledger,
             )?;
             if outcome.detritus_delta > 0 {
-                sim_life::Life::add_bed_detritus_in_place(
-                    &mut self.life.cell_detritus,
-                    &self.life.cell_pom,
-                    &mut self.life.cell_labile,
-                    &mut self.life.cell_labile_patches,
-                    c,
-                    outcome.detritus_delta,
+                debug_assert!(
+                    outcome.rupture_loss_umol >= 0
+                        && outcome.rupture_loss_umol <= outcome.detritus_delta
                 );
+                let r_umol = outcome.rupture_loss_umol.clamp(0, outcome.detritus_delta);
+                let rem_umol = outcome.detritus_delta - r_umol;
+                if r_umol > 0 {
+                    rupture_deposits.push((
+                        c,
+                        org.position,
+                        r_umol,
+                        org.carcass_density_kg_m3(),
+                    ));
+                }
+                if rem_umol > 0 {
+                    sim_life::Life::add_bed_detritus_in_place(
+                        &mut self.life.cell_detritus,
+                        &self.life.cell_pom,
+                        &mut self.life.cell_labile,
+                        &mut self.life.cell_labile_patches,
+                        c,
+                        rem_umol,
+                    );
+                }
             }
 
             // Conserve exact integer ATP accounting between `sim-patho` and `sim-life`.
@@ -765,6 +782,12 @@ impl World {
             if let Some(cause) = outcome.lethal_cause {
                 lethal_deaths.push((idx, cause));
             }
+        }
+
+        for (c, org_pos, r_umol, org_rho) in rupture_deposits {
+            let env = self.env_buf.get(c).copied().unwrap_or_default();
+            self.life
+                .deposit_detritus_at(c, org_pos, r_umol, org_rho, &env);
         }
 
         if !lethal_deaths.is_empty() {
@@ -2397,6 +2420,95 @@ mod tests {
             .expect("burst rupture on 12-umol 5-node host must record death");
         assert_eq!(rec.cause, DeathCause::ViralLysis);
         assert_eq!(w_burst.audit(), Ok(()));
+    }
+
+    #[test]
+    fn pelagic_viral_rupture_credits_3d_deposit_and_preserves_cell_overflow() {
+        let mut w = World::new(CANONICAL_SEED).unwrap();
+        w.life.mutations_enabled = false;
+        let sea = w.geo.sea_level_m(w.tick);
+        let deep_cell = (0..CELLS)
+            .find(|&c| w.geo.elevation_m(c, w.tick) < sea - 3.0)
+            .unwrap();
+        let elev = w.geo.elevation_m(deep_cell, w.tick);
+        let mut g5 = sim_life::development::anguilliform_swimmer_fixture();
+        g5.loci.retain(|l| l.innovation < 2);
+        g5.loci[0].weights = [-24000, -24000, 28000, 20000, 12000, 8000, 1800, -4500];
+        g5.loci[1].weights[4] = -6000;
+
+        let drained: Vec<_> = w.life.organisms.drain(..).collect();
+        for o in drained {
+            if o.biomass > 0 {
+                w.ledger
+                    .transfer(Pool::Living, Pool::Detritus, Species::Organic, o.biomass)
+                    .unwrap();
+                w.life.deposit_bed_detritus(deep_cell, o.biomass);
+            }
+        }
+        assert!(w.life.aggregates.is_empty() && w.life.cell_pom[deep_cell] == 0);
+
+        let z_mid = elev + 1.5;
+        assert!(z_mid + 0.25 < sea && z_mid - elev > 0.5);
+        let fid = w
+            .life
+            .inject_detrital_founder(
+                &mut w.ledger,
+                w.tick,
+                deep_cell,
+                [0.0, 0.0, z_mid],
+                g5,
+                5,
+                24,
+            )
+            .unwrap();
+        w.last_registered_host_id = fid;
+
+        let mut s_nonlethal = sim_patho::MobileStrain::new_excised(0, 0, 0, 0, [None, None]);
+        s_nonlethal.hijack_rate = 0.05;
+        s_nonlethal.burst_threshold = 20;
+        s_nonlethal.latency_prob = 0.0;
+        let sid = w.patho.arena.insert_custom(s_nonlethal).unwrap();
+        assert!(w.life.bed_detritus(deep_cell) >= 20);
+        w.life.debit_bed_detritus(deep_cell, 20);
+        w.life.set_cell_labile_at(deep_cell, 0);
+        w.patho
+            .inoculate_host(fid, sid, 20, false, Pool::Detritus, &mut w.ledger)
+            .unwrap();
+        w.patho_clade_log = Some(BTreeMap::new());
+        assert_eq!(w.audit(), Ok(()));
+        assert_eq!(w.life.cell_pom[deep_cell], 0);
+
+        let mut bursted = false;
+        for _ in 0..16 {
+            if let Some(o) = w.life.organisms.iter_mut().find(|o| o.id == fid) {
+                o.atp_uj = o.atp_uj.max(2_000_000);
+                o.position[2] = z_mid;
+                o.mechanics.translate([0.0, 0.0, z_mid - o.mechanics.center()[2]]);
+            }
+            w.step().unwrap();
+            if w.patho.total_bursts > 0 {
+                bursted = true;
+                break;
+            }
+        }
+        assert!(bursted, "expected pelagic non-lethal burst within 16 ticks");
+        let stats = w.patho_clade_log.as_ref().unwrap().get(&fid).unwrap();
+        assert!(stats.rupture_loss_umol > 0);
+        assert!(
+            w.life.organisms.iter().any(|o| o.id == fid && o.biomass > 10),
+            "host should survive non-lethal burst so only rupture_loss_umol enters aggregates"
+        );
+        assert!(
+            w.life.cell_pom[deep_cell] >= stats.rupture_loss_umol,
+            "pelagic burst must route rupture_loss_umol via 3D deposit_detritus_at (pom={}, rupture={})",
+            w.life.cell_pom[deep_cell],
+            stats.rupture_loss_umol
+        );
+        assert!(
+            w.life.aggregates.iter().any(|a| a.cell == deep_cell && a.mass_umol >= stats.rupture_loss_umol),
+            "expected SinkingAggregate created from pelagic viral rupture"
+        );
+        assert_eq!(w.audit(), Ok(()));
     }
 
     #[test]
