@@ -47,7 +47,7 @@ use senses::{
 use serde::{Deserialize, Serialize};
 pub use sphere::EnvCell;
 use sphere::{fill_default_env_cells, sphere as geo_sphere, step_to_neighbor, CELLS};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 #[repr(align(64))]
@@ -6083,6 +6083,7 @@ pub mod legacy_v3 {
                 cell_transmittance: self.cell_transmittance,
                 recent_deaths,
                 pending_deaths: Vec::new(),
+                pending_death_origins: BTreeMap::new(),
                 lineage_log: self.lineage_log,
                 mutations: self.mutations,
                 births: self.births,
@@ -6289,6 +6290,9 @@ pub struct Life {
     /// Unbounded lossless terminal death queue drained completely by `World::process_new_deaths`.
     #[serde(default)]
     pub pending_deaths: Vec<DeathRecord>,
+    /// Transient 3D `[x, y, z]` + carcass density for pending deaths (excluded from wire/checkpoint format).
+    #[serde(skip)]
+    pending_death_origins: BTreeMap<u64, ([f64; 3], f64)>,
     pub lineage_log: VecDeque<LineageRecord>,
     pub mutations: u64,
     pub births: u64,
@@ -7360,6 +7364,7 @@ impl Life {
             cell_transmittance: vec![1.0; CELLS],
             recent_deaths: VecDeque::new(),
             pending_deaths: Vec::new(),
+            pending_death_origins: BTreeMap::new(),
             lineage_log: VecDeque::new(),
             mutations: 0,
             births: 0,
@@ -7822,28 +7827,18 @@ impl Life {
                 let g0 = rem.min(cap0);
                 patches[p0] += g0;
             } else {
-                let mut sum_def = 0i64;
-                let mut defs = [0i64; PATCH_COUNT];
-                for p in 0..PATCH_COUNT {
-                    let d = (PATCH_CAP - patches[p]).max(0);
-                    defs[p] = d;
-                    sum_def += d;
-                }
-                if sum_def > 0 {
-                    let rot = c % PATCH_COUNT;
-                    let mut prev_cum = 0i128;
-                    let mut prev_alloc = 0i64;
-                    let add128 = i128::from(rem.min(sum_def));
-                    let sum128 = i128::from(sum_def);
-                    for k in 0..PATCH_COUNT {
-                        let p = (rot + k) % PATCH_COUNT;
-                        let cur_cum = prev_cum + i128::from(defs[p]);
-                        let cur_alloc = ((add128 * cur_cum) / sum128) as i64;
-                        let g = (cur_alloc - prev_alloc).min(defs[p]);
-                        patches[p] += g;
-                        prev_cum = cur_cum;
-                        prev_alloc = cur_alloc;
-                    }
+                let eff = mass.min((bed - cur).max(0));
+                let pc = PATCH_COUNT as i64;
+                let base = eff / pc;
+                let extra = (eff % pc) as usize;
+                // `tot` (cell_detritus[c]) advances by `mass` on every deposit, so `(c + tot) % 16`
+                // rotates deterministically across all 16 patches on repeated 1-unit deposits.
+                let rot = c.wrapping_add(tot as usize) % PATCH_COUNT;
+                for k in 0..PATCH_COUNT {
+                    let p = (rot + k) % PATCH_COUNT;
+                    let share = base + i64::from(k < extra);
+                    let cap_p = (PATCH_CAP - patches[p]).max(0);
+                    patches[p] += share.min(cap_p);
                 }
             }
             cell_labile[c] = cell_labile_patches[c].iter().sum::<i64>().min(bed);
@@ -15713,6 +15708,7 @@ impl Life {
                     if let Some(cause) = cause {
                         let land_water = state.water_umol;
                         state.water_umol = 0;
+                        let dead_origin = (o.position, o.carcass_density_kg_m3());
                         ledger
                             .transfer(Pool::Living, Pool::Detritus, Species::Organic, o.biomass)
                             .expect("land organic partition");
@@ -15727,6 +15723,7 @@ impl Life {
                             o.cell % CELLS,
                             o.biomass,
                         );
+                        self.pending_death_origins.insert(o.id, dead_origin);
                         Self::push_death_in_place(
                             &mut self.recent_deaths,
                             &mut self.pending_deaths,
@@ -15777,12 +15774,27 @@ impl Life {
         }
     }
 
-    fn push_death(&mut self, rec: DeathRecord) {
+    fn push_death_with_origin(&mut self, rec: DeathRecord, origin: ([f64; 3], f64)) {
+        self.pending_death_origins.insert(rec.id, origin);
         Self::push_death_in_place(&mut self.recent_deaths, &mut self.pending_deaths, rec);
     }
 
     pub fn drain_pending_deaths(&mut self) -> Vec<DeathRecord> {
+        self.pending_death_origins.clear();
         std::mem::take(&mut self.pending_deaths)
+    }
+
+    pub fn drain_pending_deaths_with_origins(
+        &mut self,
+    ) -> Vec<(DeathRecord, Option<([f64; 3], f64)>)> {
+        let recs = std::mem::take(&mut self.pending_deaths);
+        let mut origins = std::mem::take(&mut self.pending_death_origins);
+        recs.into_iter()
+            .map(|r| {
+                let orig = origins.remove(&r.id);
+                (r, orig)
+            })
+            .collect()
     }
 
     pub fn record_display_death(&mut self, rec: DeathRecord) {
@@ -16198,7 +16210,7 @@ impl Life {
                                     oxidized: self.organisms[b].oxidized,
                                     fermented: self.organisms[b].fermented,
                                 };
-                                self.push_death(rec);
+                                self.push_death_with_origin(rec, (prey_pos, prey_rho));
                                 self.deaths += 1;
                                 self.predation_deaths += 1;
                                 self.spent_uj += i128::from(self.organisms[b].atp_uj);
@@ -18550,7 +18562,7 @@ impl Life {
                             oxidized: self.organisms[i].oxidized,
                             fermented: self.organisms[i].fermented,
                         };
-                        self.push_death(rec);
+                        self.push_death_with_origin(rec, (dead_pos, dead_rho));
                         self.deaths += 1;
                         self.spent_uj += i128::from(self.organisms[i].atp_uj);
                         self.organisms[i].atp_uj = 0;
@@ -19442,7 +19454,7 @@ impl Life {
                         oxidized: self.organisms[i].oxidized,
                         fermented: self.organisms[i].fermented,
                     };
-                    self.push_death(rec);
+                    self.push_death_with_origin(rec, (dead_pos, dead_rho));
                     self.deaths += 1;
                     self.spent_uj += i128::from(self.organisms[i].atp_uj);
                     self.organisms[i].atp_uj = 0;
@@ -26461,6 +26473,65 @@ mod competition_tests {
         assert_eq!(life.cell_labile_patches[cell][p_nb], 0);
         assert_eq!(life.cell_labile[cell], PATCH_CAP);
         assert_eq!(life.cell_detritus[cell], PATCH_CAP + 50 + 30 + 40);
+        assert_eq!(led.totals(), init0);
+    }
+
+    #[test]
+    fn diffuse_labile_deposit_uses_equal_area_without_deficit_pumping() {
+        let sg = geo_sphere();
+        let cell = sg.default_shelf_cells[0];
+        let mut led = inventory();
+        let init0 = led.totals();
+        let mut life = Life::new(779, &mut led);
+        life.mutations_enabled = false;
+        let ob: i64 = life.organisms.iter().map(|o| o.biomass).sum();
+        if ob > 0 {
+            led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob).unwrap();
+        }
+        life.organisms.clear();
+        life.zero_cell_labile();
+        life.cell_detritus.fill(0);
+        life.cell_pom.fill(0);
+        life.aggregates.clear();
+
+        // (a) 15 patches full at PATCH_CAP (60), 1 empty patch (0): diffuse 16 must give
+        // ONLY 1 umol (1/16) to the empty patch and bury the remaining 15 in bed detritus.
+        let empty_p = 5usize;
+        for p in 0..PATCH_COUNT {
+            if p != empty_p {
+                let m = Reaction::Photosynthesis.react(&mut led, PATCH_CAP).unwrap();
+                led.transfer(Pool::Living, Pool::Detritus, Species::Organic, m).unwrap();
+                life.cell_detritus[cell] += PATCH_CAP;
+                life.cell_labile_patches[cell][p] = PATCH_CAP;
+            }
+        }
+        life.cell_labile[cell] = PATCH_CAP * ((PATCH_COUNT - 1) as i64);
+
+        let m_diff = Reaction::Photosynthesis.react(&mut led, 16).unwrap();
+        led.transfer(Pool::Living, Pool::Detritus, Species::Organic, m_diff).unwrap();
+        life.deposit_bed_detritus(cell, 16);
+        assert_eq!(life.cell_labile_patches[cell][empty_p], 1);
+        for p in 0..PATCH_COUNT {
+            if p != empty_p {
+                assert_eq!(life.cell_labile_patches[cell][p], PATCH_CAP);
+            }
+        }
+        assert_eq!(life.cell_labile[cell], PATCH_CAP * ((PATCH_COUNT - 1) as i64) + 1);
+        assert_eq!(life.cell_labile_patches[cell].iter().sum::<i64>(), life.cell_labile[cell]);
+        assert!(life.cell_labile[cell] <= life.bed_detritus(cell));
+
+        // (b) On a clean empty cell, 16 repeated 1-umol diffuse deposits visit all 16 patches once.
+        let nb = sg.neighbors[cell][0];
+        life.zero_cell_labile_at(nb);
+        life.cell_detritus[nb] = 0;
+        life.cell_pom[nb] = 0;
+        for _ in 0..PATCH_COUNT {
+            let m1 = Reaction::Photosynthesis.react(&mut led, 1).unwrap();
+            led.transfer(Pool::Living, Pool::Detritus, Species::Organic, m1).unwrap();
+            life.deposit_bed_detritus(nb, 1);
+        }
+        assert_eq!(life.cell_labile[nb], PATCH_COUNT as i64);
+        assert_eq!(life.cell_labile_patches[nb], [1i64; PATCH_COUNT]);
         assert_eq!(led.totals(), init0);
     }
 

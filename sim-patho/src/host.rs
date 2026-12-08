@@ -283,6 +283,11 @@ pub struct HostStepOutcome {
     pub rupture_loss_umol: i64,
     pub salvaged_umol: i64,
     pub detritus_delta: i64,
+    /// Host-derived non-overflow detritus (`autoimmune`, `rupture`, `clearance_debris`, `microbiome`, missing-strain cleanup)
+    /// routed spatially at the host's 3D position by `sim-world`.
+    pub host_detritus_umol: i64,
+    /// Extracellular `ParticleField` slot-8 eviction overflow routed at cell resolution.
+    pub field_overflow_umol: i64,
     pub atp_cost: f64,
     pub replication_atp_cost: f64,
     pub immune_atp_cost: f64,
@@ -534,6 +539,7 @@ pub fn step_host_state_with_source_mode_opt(
                             ledger.transfer(Pool::Living, Pool::Detritus, Species::Organic, loss)?;
                             debit_host_biomass(host.biomass, &mut autotrophic_stock, loss);
                             outcome.autoimmune_loss_umol += loss;
+                            outcome.host_detritus_umol += loss;
                             outcome.detritus_delta += loss;
                         }
                     }
@@ -650,6 +656,7 @@ pub fn step_host_state_with_source_mode_opt(
                 // Defensive cleanup if strain was somehow missing.
                 if inf.load_umol > 0 {
                     ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, inf.load_umol)?;
+                    outcome.host_detritus_umol += inf.load_umol;
                     outcome.detritus_delta += inf.load_umol;
                 }
                 host_state.infections[slot_idx] = None;
@@ -720,28 +727,32 @@ pub fn step_host_state_with_source_mode_opt(
                 if daughter_id != inf.strain_id && burst_umol >= 4 {
                     let mut_share = (burst_umol * 3 / 10).max(1);
                     let parent_share = burst_umol - mut_share;
-                    outcome.detritus_delta += field.deposit_particles(
+                    let ov_p = field.deposit_particles(
                         host.cell,
                         inf.strain_id,
                         parent_share,
                         ledger,
                         Some(arena),
                     )?;
-                    outcome.detritus_delta += field.deposit_particles(
+                    let ov_d = field.deposit_particles(
                         host.cell,
                         daughter_id,
                         mut_share,
                         ledger,
                         Some(arena),
                     )?;
+                    outcome.field_overflow_umol += ov_p + ov_d;
+                    outcome.detritus_delta += ov_p + ov_d;
                 } else {
-                    outcome.detritus_delta += field.deposit_particles(
+                    let ov = field.deposit_particles(
                         host.cell,
                         inf.strain_id,
                         burst_umol,
                         ledger,
                         Some(arena),
                     )?;
+                    outcome.field_overflow_umol += ov;
+                    outcome.detritus_delta += ov;
                 }
                 outcome.shed_umol += burst_umol;
                 outcome.bursts += 1;
@@ -756,6 +767,7 @@ pub fn step_host_state_with_source_mode_opt(
                     ledger.transfer(Pool::Living, Pool::Detritus, Species::Organic, rupture_loss)?;
                     debit_host_biomass(host.biomass, &mut autotrophic_stock, rupture_loss);
                     outcome.rupture_loss_umol += rupture_loss;
+                    outcome.host_detritus_umol += rupture_loss;
                     outcome.detritus_delta += rupture_loss;
                 }
                 if *host.biomass <= lethal_floor || outcome.lysis_damage >= 0.75 {
@@ -842,6 +854,7 @@ pub fn step_host_state_with_source_mode_opt(
                 }
                 if debris > 0 {
                     ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, debris)?;
+                    outcome.host_detritus_umol += debris;
                     outcome.detritus_delta += debris;
                 }
             }
@@ -902,8 +915,10 @@ pub fn step_host_state_with_source_mode_opt(
                         inf.strain_id
                     };
                     inf.load_umol -= shed;
-                    outcome.detritus_delta +=
+                    let ov =
                         field.deposit_particles(host.cell, out_strain_id, shed, ledger, Some(arena))?;
+                    outcome.field_overflow_umol += ov;
+                    outcome.detritus_delta += ov;
                     outcome.shed_umol += shed;
                 }
             }
@@ -925,6 +940,7 @@ pub fn step_host_state_with_source_mode_opt(
                 );
                 if u < 0.01 * (host.stress as f64) {
                     ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, 1)?;
+                    outcome.host_detritus_umol += 1;
                     outcome.detritus_delta += 1;
                     let rem = mass - 1;
                     host_state.microbiome[slot_idx] = if rem == 0 { (0, 0) } else { (gid, rem) };
@@ -933,6 +949,10 @@ pub fn step_host_state_with_source_mode_opt(
         }
     }
 
+    debug_assert_eq!(
+        outcome.host_detritus_umol + outcome.field_overflow_umol,
+        outcome.detritus_delta
+    );
     Ok(outcome)
 }
 

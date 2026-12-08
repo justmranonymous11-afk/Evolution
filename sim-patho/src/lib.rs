@@ -638,6 +638,72 @@ impl PathoWorld {
         Ok(outcome)
     }
 
+    /// Reclaims or disperses intracellular infection loads and microbiome mass when a host dies,
+    /// splitting host-origin material (`host_origin_umol`) from extracellular `ParticleField`
+    /// slot-8 eviction overflow (`field_overflow_umol`).
+    pub fn on_host_death_split(
+        &mut self,
+        host_id: u64,
+        cell: usize,
+        cause: DeathCause,
+        ledger: &mut Ledger,
+    ) -> Result<(i64, i64), &'static str> {
+        if cause == DeathCause::ViralLysis {
+            self.total_deaths_lysis += 1;
+        } else if cause == DeathCause::Autoimmune {
+            self.total_deaths_autoimmune += 1;
+        }
+        let Some(state) = self.hosts.remove(&host_id) else {
+            return Ok((0, 0));
+        };
+        let mut host_origin_umol = 0i64;
+        let mut field_overflow_umol = 0i64;
+        let cell_valid = cell < self.field.num_cells();
+
+        for inf in state.infections.into_iter().flatten() {
+            self.arena.dec_active_hosts(inf.strain_id);
+            if inf.load_umol <= 0 {
+                continue;
+            }
+            if cell_valid && cause == DeathCause::ViralLysis {
+                field_overflow_umol += self.field.deposit_particles(
+                    cell,
+                    inf.strain_id,
+                    inf.load_umol,
+                    ledger,
+                    Some(&mut self.arena),
+                )?;
+            } else if cell_valid && !inf.latent {
+                let release = inf.load_umol / 4;
+                let decay = inf.load_umol - release;
+                if release > 0 {
+                    field_overflow_umol += self.field.deposit_particles(
+                        cell,
+                        inf.strain_id,
+                        release,
+                        ledger,
+                        Some(&mut self.arena),
+                    )?;
+                }
+                if decay > 0 {
+                    ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, decay)?;
+                    host_origin_umol += decay;
+                }
+            } else {
+                ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, inf.load_umol)?;
+                host_origin_umol += inf.load_umol;
+            }
+        }
+
+        let micro_mass = state.microbiome_mass();
+        if micro_mass > 0 {
+            ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, micro_mass)?;
+            host_origin_umol += micro_mass;
+        }
+
+        Ok((host_origin_umol, field_overflow_umol))
+    }
+
     /// Cleans up all intracellular infection loads and microbiome mass when a host dies.
     ///
     /// - On `DeathCause::ViralLysis`: releases remaining intracellular particle load into `cell`.
@@ -651,59 +717,8 @@ impl PathoWorld {
         cause: DeathCause,
         ledger: &mut Ledger,
     ) -> Result<i64, &'static str> {
-        if cause == DeathCause::ViralLysis {
-            self.total_deaths_lysis += 1;
-        } else if cause == DeathCause::Autoimmune {
-            self.total_deaths_autoimmune += 1;
-        }
-        let Some(state) = self.hosts.remove(&host_id) else {
-            return Ok(0);
-        };
-        let mut to_detritus = 0i64;
-        let cell_valid = cell < self.field.num_cells();
-
-        for inf in state.infections.into_iter().flatten() {
-            self.arena.dec_active_hosts(inf.strain_id);
-            if inf.load_umol <= 0 {
-                continue;
-            }
-            if cell_valid && cause == DeathCause::ViralLysis {
-                to_detritus += self.field.deposit_particles(
-                    cell,
-                    inf.strain_id,
-                    inf.load_umol,
-                    ledger,
-                    Some(&mut self.arena),
-                )?;
-            } else if cell_valid && !inf.latent {
-                let release = inf.load_umol / 4;
-                let decay = inf.load_umol - release;
-                if release > 0 {
-                    to_detritus += self.field.deposit_particles(
-                        cell,
-                        inf.strain_id,
-                        release,
-                        ledger,
-                        Some(&mut self.arena),
-                    )?;
-                }
-                if decay > 0 {
-                    ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, decay)?;
-                    to_detritus += decay;
-                }
-            } else {
-                ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, inf.load_umol)?;
-                to_detritus += inf.load_umol;
-            }
-        }
-
-        let micro_mass = state.microbiome_mass();
-        if micro_mass > 0 {
-            ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, micro_mass)?;
-            to_detritus += micro_mass;
-        }
-
-        Ok(to_detritus)
+        let (h, f) = self.on_host_death_split(host_id, cell, cause, ledger)?;
+        Ok(h + f)
     }
 
     /// Advances the spatial particle field with isotropic antisymmetric neighbor diffusion,

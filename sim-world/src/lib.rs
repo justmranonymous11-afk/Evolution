@@ -495,7 +495,7 @@ impl World {
     }
 
     fn process_new_deaths(&mut self) -> Result<(), &'static str> {
-        let new_records = self.life.drain_pending_deaths();
+        let new_records = self.life.drain_pending_deaths_with_origins();
         if self.life.deaths < self.processed_deaths
             || (self.life.deaths - self.processed_deaths) as usize != new_records.len()
         {
@@ -508,11 +508,26 @@ impl World {
 
         let o2_norm =
             (self.ledger.amount(Pool::Ocean, Species::O2).max(0) as f64 / 500_000.0).clamp(0.0, 1.0);
-        for rec in new_records {
-            let patho_det =
-                self.patho
-                    .on_host_death(rec.id, rec.cell, rec.cause, &mut self.ledger)?;
-            self.life.deposit_bed_detritus(rec.cell % CELLS, patho_det);
+        for (rec, origin_opt) in new_records {
+            let death_c = rec.cell % CELLS;
+            let (host_det, ov_det) = self.patho.on_host_death_split(
+                rec.id,
+                rec.cell,
+                rec.cause,
+                &mut self.ledger,
+            )?;
+            if host_det > 0 {
+                if let Some((pos, rho)) = origin_opt {
+                    let env = self.env_buf.get(death_c).copied().unwrap_or_default();
+                    self.life
+                        .deposit_detritus_at(death_c, pos, host_det, rho, &env);
+                } else {
+                    self.life.deposit_bed_detritus(death_c, host_det);
+                }
+            }
+            if ov_det > 0 {
+                self.life.deposit_bed_detritus(death_c, ov_det);
+            }
             let burial_rate = if let Some(env) = self.env_buf.get(rec.cell) {
                 if env.is_vent {
                     1.6
@@ -674,7 +689,7 @@ impl World {
                 (slow, uvs)
             };
         let mut lethal_deaths: Vec<(usize, DeathCause)> = Vec::new();
-        let mut rupture_deposits: Vec<(usize, [f64; 3], i64, f64)> = Vec::new();
+        let mut host_deposits: Vec<(usize, [f64; 3], i64, f64)> = Vec::new();
         let mut uv_cursor = 0usize;
         for (idx, has_uv) in slow_hosts {
             let uv_trans = if has_uv && need_uv {
@@ -721,28 +736,26 @@ impl World {
                 &mut self.ledger,
             )?;
             if outcome.detritus_delta > 0 {
-                debug_assert!(
-                    outcome.rupture_loss_umol >= 0
-                        && outcome.rupture_loss_umol <= outcome.detritus_delta
+                debug_assert_eq!(
+                    outcome.host_detritus_umol + outcome.field_overflow_umol,
+                    outcome.detritus_delta
                 );
-                let r_umol = outcome.rupture_loss_umol.clamp(0, outcome.detritus_delta);
-                let rem_umol = outcome.detritus_delta - r_umol;
-                if r_umol > 0 {
-                    rupture_deposits.push((
+                if outcome.host_detritus_umol > 0 {
+                    host_deposits.push((
                         c,
                         org.position,
-                        r_umol,
+                        outcome.host_detritus_umol,
                         org.carcass_density_kg_m3(),
                     ));
                 }
-                if rem_umol > 0 {
+                if outcome.field_overflow_umol > 0 {
                     sim_life::Life::add_bed_detritus_in_place(
                         &mut self.life.cell_detritus,
                         &self.life.cell_pom,
                         &mut self.life.cell_labile,
                         &mut self.life.cell_labile_patches,
                         c,
-                        rem_umol,
+                        outcome.field_overflow_umol,
                     );
                 }
             }
@@ -784,10 +797,10 @@ impl World {
             }
         }
 
-        for (c, org_pos, r_umol, org_rho) in rupture_deposits {
+        for (c, org_pos, h_umol, org_rho) in host_deposits {
             let env = self.env_buf.get(c).copied().unwrap_or_default();
             self.life
-                .deposit_detritus_at(c, org_pos, r_umol, org_rho, &env);
+                .deposit_detritus_at(c, org_pos, h_umol, org_rho, &env);
         }
 
         if !lethal_deaths.is_empty() {
@@ -848,8 +861,17 @@ impl World {
                 self.life.record_display_death(rec);
                 self.life.deaths += 1;
                 self.processed_deaths += 1;
-                let patho_det = self.patho.on_host_death(id, c, cause, &mut self.ledger)?;
-                self.life.deposit_bed_detritus(c, patho_det);
+                let (host_det, ov_det) =
+                    self.patho
+                        .on_host_death_split(id, c, cause, &mut self.ledger)?;
+                if host_det > 0 {
+                    let env = self.env_buf.get(c).copied().unwrap_or_default();
+                    self.life
+                        .deposit_detritus_at(c, org_pos, host_det, org_rho, &env);
+                }
+                if ov_det > 0 {
+                    self.life.deposit_bed_detritus(c, ov_det);
+                }
                 self.geo.record_fossil(c, fossil, 0.9, o2_norm);
             }
             self.life.organisms.retain(|o| o.biomass > 0);
@@ -2509,6 +2531,219 @@ mod tests {
             "expected SinkingAggregate created from pelagic viral rupture"
         );
         assert_eq!(w.audit(), Ok(()));
+    }
+
+    #[test]
+    fn host_clearance_and_queued_death_route_3d_while_ninth_strain_eviction_stays_cell_level() {
+        let prep_deep_world = |w: &mut World| -> (usize, f64) {
+            w.life.mutations_enabled = false;
+            let sea = w.geo.sea_level_m(w.tick);
+            let deep_cell = (0..CELLS)
+                .min_by(|&a, &b| {
+                    w.geo
+                        .elevation_m(a, w.tick)
+                        .total_cmp(&w.geo.elevation_m(b, w.tick))
+                })
+                .unwrap();
+            let elev = w.geo.elevation_m(deep_cell, w.tick);
+            let z_mid = elev + (0.5 * (sea - elev)).max(2.0);
+            let drained: Vec<_> = w.life.organisms.drain(..).collect();
+            for o in drained {
+                if o.biomass > 0 {
+                    w.ledger
+                        .transfer(Pool::Living, Pool::Detritus, Species::Organic, o.biomass)
+                        .unwrap();
+                    w.life.deposit_bed_detritus(deep_cell, o.biomass);
+                }
+            }
+            for c in 0..CELLS {
+                if c != deep_cell {
+                    let b = w.life.bed_detritus(c);
+                    if b > 0 {
+                        w.life.debit_bed_detritus(c, b);
+                        w.life.deposit_bed_detritus(deep_cell, b);
+                    }
+                }
+            }
+            assert!(w.life.bed_detritus(deep_cell) >= 200);
+            (deep_cell, z_mid)
+        };
+        let mut g5 = sim_life::development::anguilliform_swimmer_fixture();
+        g5.loci.retain(|l| l.innovation < 2);
+
+        // Case A: Saturate all K_v = 8 slots of deep_cell with 15 umol each, then burst a pelagic host
+        // carrying a 9th strain (`12 < 15`): host rupture routes to 3D `cell_pom`/`aggregates` while
+        // evicted burst overflow stays at cell resolution (`bed_detritus`).
+        let mut w_a = World::new(CANONICAL_SEED).unwrap();
+        let (deep_a, z_a) = prep_deep_world(&mut w_a);
+        for k in 0..sim_patho::field::MAX_CELL_STRAINS {
+            let mut s = sim_patho::MobileStrain::new_excised(
+                0,
+                0,
+                (k as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                0,
+                [None, None],
+            );
+            s.latency_prob = 0.0;
+            let sid = w_a.patho.arena.insert_custom(s).unwrap();
+            w_a.life.debit_bed_detritus(deep_a, 15);
+            w_a.ledger
+                .transfer(Pool::Detritus, Pool::Particles, Species::Organic, 15)
+                .unwrap();
+            let ov = w_a
+                .patho
+                .field
+                .deposit_particles(deep_a, sid, 15, &mut w_a.ledger, Some(&mut w_a.patho.arena))
+                .unwrap();
+            assert_eq!(ov, 0);
+        }
+        let fid_burst = w_a
+            .life
+            .inject_detrital_founder(
+                &mut w_a.ledger,
+                w_a.tick,
+                deep_a,
+                [0.0, 0.0, z_a],
+                g5.clone(),
+                5,
+                24,
+            )
+            .unwrap();
+        let mut s9 = sim_patho::MobileStrain::new_excised(0, 0, 0xCAFE_BABE_1234_5678, 0, [None, None]);
+        s9.hijack_rate = 0.0;
+        s9.burst_threshold = 12;
+        s9.latency_prob = 0.0;
+        let sid9 = w_a.patho.arena.insert_custom(s9).unwrap();
+        w_a.life.debit_bed_detritus(deep_a, 12);
+        w_a.patho
+            .inoculate_host(fid_burst, sid9, 12, false, Pool::Detritus, &mut w_a.ledger)
+            .unwrap();
+        w_a.patho.set_immune_enabled(false);
+        w_a.patho_clade_log = Some(BTreeMap::new());
+        w_a.last_registered_host_id = fid_burst;
+        let bed_before = w_a.life.bed_detritus(deep_a);
+        assert_eq!(w_a.life.cell_pom[deep_a], 0);
+        let mut bursted = false;
+        for _ in 0..16 {
+            if let Some(o) = w_a.life.organisms.iter_mut().find(|o| o.id == fid_burst) {
+                o.atp_uj = o.atp_uj.max(2_000_000);
+                o.position[2] = z_a;
+                o.mechanics.translate([0.0, 0.0, z_a - o.mechanics.center()[2]]);
+            }
+            w_a.step().unwrap();
+            if w_a.patho.total_bursts > 0 {
+                bursted = true;
+                break;
+            }
+        }
+        assert!(bursted, "expected 9th-strain burst within 16 ticks");
+        let rupt = w_a.patho_clade_log.as_ref().unwrap().get(&fid_burst).unwrap().rupture_loss_umol;
+        assert!(rupt > 0 && rupt < 12);
+        assert_eq!(w_a.life.cell_pom[deep_a], rupt);
+        assert!(w_a.life.bed_detritus(deep_a) >= bed_before + 12);
+        assert_eq!(w_a.audit(), Ok(()));
+
+        // Case B: Pelagic immune clearance debris (`cleared - salvaged > 0`) routes to 3D `cell_pom`,
+        // leaving `bed_detritus` unchanged (`field` starts empty so zero particle decay occurs).
+        let mut w_b = World::new(CANONICAL_SEED).unwrap();
+        let (deep_b, z_b) = prep_deep_world(&mut w_b);
+        w_b.patho.set_immune_enabled(true);
+        let fid_clr = w_b
+            .life
+            .inject_detrital_founder(
+                &mut w_b.ledger,
+                w_b.tick,
+                deep_b,
+                [0.2, 0.2, z_b],
+                g5.clone(),
+                5,
+                24,
+            )
+            .unwrap();
+        let mut s_clr = sim_patho::MobileStrain::new_excised(0, 0, 0x0102_0304_0506_0708, 0, [None, None]);
+        s_clr.hijack_rate = 0.0;
+        s_clr.burst_threshold = 200;
+        s_clr.latency_prob = 0.0;
+        let sid_clr = w_b.patho.arena.insert_custom(s_clr).unwrap();
+        w_b.life.debit_bed_detritus(deep_b, 2);
+        w_b.patho
+            .inoculate_host(fid_clr, sid_clr, 2, false, Pool::Detritus, &mut w_b.ledger)
+            .unwrap();
+        w_b.patho_clade_log = Some(BTreeMap::new());
+        w_b.last_registered_host_id = fid_clr;
+        let bed_before_clr = w_b.life.bed_detritus(deep_b);
+        let remin_before_clr = w_b.life.bed_remineralized;
+        let mut cleared_deb = 0i64;
+        for _ in 0..256 {
+            if let Some(o) = w_b.life.organisms.iter_mut().find(|o| o.id == fid_clr) {
+                o.atp_uj = o.atp_uj.max(2_000_000);
+                o.position[2] = z_b;
+                o.mechanics.translate([0.0, 0.0, z_b - o.mechanics.center()[2]]);
+            }
+            w_b.step().unwrap();
+            let st_c = w_b.patho_clade_log.as_ref().unwrap().get(&fid_clr).copied().unwrap_or_default();
+            if st_c.cleared_umol - st_c.salvaged_umol > 0 {
+                cleared_deb = st_c.cleared_umol - st_c.salvaged_umol;
+                break;
+            }
+        }
+        assert!(cleared_deb > 0, "expected clearance debris > 0 within 256 ticks");
+        assert_eq!(w_b.life.cell_pom[deep_b], cleared_deb);
+        let remin_delta_clr = (w_b.life.bed_remineralized - remin_before_clr) as i64;
+        assert_eq!(w_b.life.bed_detritus(deep_b) + remin_delta_clr, bed_before_clr);
+        assert_eq!(w_b.audit(), Ok(()));
+
+        // Case C: Queued non-viral starvation death with latent viral load routes BOTH carcass biomass
+        // and latent viral load to 3D `cell_pom`/`aggregates`, NOT `bed_detritus`.
+        let mut w_c = World::new(CANONICAL_SEED).unwrap();
+        let (deep_c, z_c) = prep_deep_world(&mut w_c);
+        let fid_lat = w_c
+            .life
+            .inject_detrital_founder(
+                &mut w_c.ledger,
+                w_c.tick,
+                deep_c,
+                [0.1, 0.1, z_c],
+                g5,
+                5,
+                24,
+            )
+            .unwrap();
+        let mut s_lat = sim_patho::MobileStrain::new_excised(0, 0, 0xDEAD_BEEF_9988_7766, 0, [None, None]);
+        s_lat.hijack_rate = 0.0;
+        s_lat.burst_threshold = 200;
+        s_lat.latency_prob = 1.0;
+        s_lat.stress_excision_threshold = 2.0;
+        let sid_lat = w_c.patho.arena.insert_custom(s_lat).unwrap();
+        w_c.life.debit_bed_detritus(deep_c, 10);
+        w_c.patho
+            .inoculate_host(fid_lat, sid_lat, 10, true, Pool::Detritus, &mut w_c.ledger)
+            .unwrap();
+        w_c.last_registered_host_id = fid_lat;
+
+        let bed_before_die = w_c.life.bed_detritus(deep_c);
+        let remin_before_die = w_c.life.bed_remineralized;
+        let mut last_bio = 24i64;
+        let mut died = false;
+        for _ in 0..32 {
+            if let Some(o) = w_c.life.organisms.iter_mut().find(|o| o.id == fid_lat) {
+                o.oxidized = o.oxidized.max(400);
+                last_bio = o.biomass;
+                o.atp_uj = o.atp_uj.max(2_000_000);
+                o.position[2] = z_c;
+                o.mechanics.translate([0.0, 0.0, z_c - o.mechanics.center()[2]]);
+            }
+            w_c.step().unwrap();
+            if !w_c.life.organisms.iter().any(|o| o.id == fid_lat) {
+                died = true;
+                break;
+            }
+        }
+        assert!(died, "expected pelagic queued senescence death within 32 ticks");
+        assert_eq!(w_c.life.cell_pom[deep_c], last_bio + 10);
+        let remin_delta_die = (w_c.life.bed_remineralized - remin_before_die) as i64;
+        assert_eq!(w_c.life.bed_detritus(deep_c) + remin_delta_die, bed_before_die);
+        assert_eq!(w_c.audit(), Ok(()));
     }
 
     #[test]
