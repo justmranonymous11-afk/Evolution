@@ -17146,9 +17146,7 @@ impl Life {
                         let local_crowd = crowd_ref[c];
                         let base_shading = 1.0 / (1.0 + local_crowd * dep_r * 14.0);
                         let canopy_h = o.canopy_height_m_fast();
-                        let canopy_relief = 1.0
-                            + 18.0 * canopy_h.min(0.08)
-                            + 10.0 * o.active_speed_ms.min(0.08);
+                        let canopy_relief = 1.0 + 18.0 * canopy_h.min(0.08);
                         let shading = (base_shading * canopy_relief).clamp(0.04, 1.0);
                         let exposed_nodes = o.exposed_nodes();
                         let usable = cell_usable_ref[c];
@@ -17379,7 +17377,9 @@ impl Life {
                             let sh_transport = (0.65
                                 + 0.35 * base_shading
                                 + 3.0 * rel_flow_ms.min(0.04) * bl_escape
-                                + 32.0 * o.active_speed_ms.min(0.08))
+                                + 3.0
+                                    * o.active_speed_ms.min(0.04)
+                                    * o.force.clamp(0.0, 1.0))
                             .clamp(0.55, 2.5);
                             let photo_rate = photon_ratio
                                 * 1.55
@@ -18884,9 +18884,7 @@ impl Life {
                     // Emergent-land & coastal organisms depend on shared mutable `Fresh::Np` and `rem_np`.
                     let base_shading = 1.0 / (1.0 + local_crowd * self.depletion_radius_m * 14.0);
                     let canopy_h = self.organisms[i].canopy_height_m_fast();
-                    let canopy_relief = 1.0
-                        + 18.0 * canopy_h.min(0.08)
-                        + 10.0 * self.organisms[i].active_speed_ms.min(0.08);
+                    let canopy_relief = 1.0 + 18.0 * canopy_h.min(0.08);
                     let shading = (base_shading * canopy_relief).clamp(0.04, 1.0);
                     let exposed_nodes = self.organisms[i].exposed_nodes();
 
@@ -18995,7 +18993,9 @@ impl Life {
                         (0.65
                             + 0.35 * base_shading
                             + 3.0 * rel_flow_ms.min(0.04) * bl_escape
-                            + 32.0 * self.organisms[i].active_speed_ms.min(0.08))
+                            + 3.0
+                                * self.organisms[i].active_speed_ms.min(0.04)
+                                * self.organisms[i].force.clamp(0.0, 1.0))
                         .clamp(0.55, 2.5)
                     };
                     let photo_rate = self.photon_ratio
@@ -26533,6 +26533,87 @@ mod competition_tests {
         assert_eq!(life.cell_labile[nb], PATCH_COUNT as i64);
         assert_eq!(life.cell_labile_patches[nb], [1i64; PATCH_COUNT]);
         assert_eq!(led.totals(), init0);
+    }
+
+    #[test]
+    fn sherwood_micro_twitch_has_no_step_cliff_and_matches_ambient_scale() {
+        let sg = geo_sphere();
+        let cell = sg.default_shelf_cells[0];
+        let mut env = sphere::default_env_cells(1.2, 291.0);
+        for e in &mut env {
+            e.current_uv = [0.0, 0.0];
+        }
+        let run_case = |count: usize, force: f64, spd: f64| -> (u64, u64, f64, [i128; 8]) {
+            let mut led = inventory();
+            let mut life = Life::new(603, &mut led);
+            life.mutations_enabled = false;
+            let ob: i64 = life.organisms.iter().map(|o| o.biomass).sum();
+            if ob > 0 {
+                led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob).unwrap();
+            }
+            life.organisms.clear();
+            let mut g = development::basal(false);
+            g.loci[0].weights[6] = 28_000;
+            for idx in 0..count {
+                let mass = Reaction::Photosynthesis.react(&mut led, 24).unwrap();
+                let mut org = Organism::born(
+                    (idx + 1) as u64,
+                    0,
+                    0,
+                    0,
+                    1,
+                    g.clone(),
+                    cell,
+                    [0.0, 0.0, -2.0],
+                    mass,
+                    200_000,
+                );
+                org.nodes = 3.min(org.graph.nodes.len());
+                org.expr.photo = 0.70;
+                org.expr.muscle = 0.0;
+                org.force = force;
+                org.active_speed_ms = spd;
+                life.organisms.push(org);
+            }
+            life.ecology_step_env_inner(8, &mut led, &env, true);
+            (
+                life.photo_carbon,
+                life.organisms[0].fixed,
+                life.organisms[0].fix_residue[0],
+                led.totals(),
+            )
+        };
+        for count in [1usize, 128usize] {
+            let (pc0, f0, res0, tot0) = run_case(count, 0.0, 0.0);
+            let total0 = (f0 as f64) + res0;
+            assert!(pc0 > 0 && total0 > 0.0);
+
+            // 1. Zero-force passive slip is bit-identical to stationary.
+            let (pc_sl, f_sl, res_sl, tot_sl) = run_case(count, 0.0, 0.036);
+            assert_eq!(pc0, pc_sl);
+            assert_eq!(f0, f_sl);
+            assert_eq!(res0.to_bits(), res_sl.to_bits());
+            assert_eq!(tot0, tot_sl);
+
+            // 2. Near-threshold micro-twitch (`1e-5`) changes fixation by < 1e-4 relative (no cliff).
+            let (_, f_tw, res_tw, tot_tw) = run_case(count, 1e-5, 0.036);
+            let rel_tw = ((f_tw as f64) + res_tw - total0).abs() / total0;
+            assert!(rel_tw < 1e-4, "count={count} rel_tw={rel_tw}");
+            assert_eq!(tot0, tot_tw);
+
+            // 3. Seed-27 weak-force bed skater (`0.005`, `0.0233 m/s`) changes fixation by < 1e-3 (<0.1%).
+            let (_, f_wk, res_wk, tot_wk) = run_case(count, 0.005, 0.0233);
+            let rel_wk = ((f_wk as f64) + res_wk - total0).abs() / total0;
+            assert!(rel_wk < 1e-3, "count={count} rel_wk={rel_wk}");
+            assert_eq!(tot0, tot_wk);
+
+            // 4. Full-effort swimmer (`1.0`, `0.04`) stays strictly bounded at <= +0.12 over basal sh_transport
+            // (ratio bounded above by `(1.0 + 0.12) / 1.0 = 1.12` even if base_shading = 1.0, < 1.25).
+            let (_, f_hi, res_hi, tot_hi) = run_case(count, 1.0, 0.04);
+            let ratio_hi = ((f_hi as f64) + res_hi) / total0;
+            assert!(ratio_hi > 1.0 && ratio_hi <= 1.25, "count={count} ratio_hi={ratio_hi}");
+            assert_eq!(tot0, tot_hi);
+        }
     }
 
     #[test]
