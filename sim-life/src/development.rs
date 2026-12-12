@@ -341,11 +341,22 @@ pub fn mutate(g: &mut Genome, seed: u64, tick: u64, child: u64, rate: f64) -> bo
             // if only basal loci exist): decouples neural policy/reflex signs from DevGRN pleiotropy
             // with exact 1/8 effective-weight sign-flip involution and 7/8 symmetric 50/50 signed delta.
             if g.loci.len() > 2 {
-                let which = 2 + (((r & 0xFF) as usize) % (g.loci.len() - 2));
+                let which = ((r & 0xFF) as usize) % g.loci.len();
                 let slot = ((r >> 16) as usize) & 1;
                 let lane = ((r >> 24) as usize) % 8;
                 let l = &mut g.loci[which];
-                if ((r >> 8) & 7) == 0 {
+                if l.innovation < 2 {
+                    if ((r >> 8) & 7) == 0 {
+                        l.neural_cis[slot][lane] =
+                            (-i32::from(l.neural_cis[slot][lane])).clamp(-32_767, 32_767) as i16;
+                    } else {
+                        let mag = ((((r >> 40) & 0x3FFF) as i32) + 1) / 2;
+                        let sign = if ((r >> 54) & 1) == 0 { 1 } else { -1 };
+                        l.neural_cis[slot][lane] = (i32::from(l.neural_cis[slot][lane])
+                            + sign * mag)
+                            .clamp(-32_767, 32_767) as i16;
+                    }
+                } else if ((r >> 8) & 7) == 0 {
                     l.neural_flip_mask ^= 1u16 << (slot * 8 + lane);
                     l.neural_cis[slot][lane] =
                         (-i32::from(l.neural_cis[slot][lane])).clamp(-32_767, 32_767) as i16;
@@ -355,6 +366,24 @@ pub fn mutate(g: &mut Genome, seed: u64, tick: u64, child: u64, rate: f64) -> bo
                     l.neural_cis[slot][lane] = (i32::from(l.neural_cis[slot][lane])
                         + sign * mag)
                         .clamp(-32_767, 32_767) as i16;
+                }
+            } else if g.loci.len() == 2
+                && g.loci[0].innovation == 0
+                && g.loci[1].innovation == 1
+            {
+                let rc = draw(seed, tick, child, 6);
+                let addr = (rc & 31) as usize;
+                let which = (addr >> 4) & 1;
+                let slot = (addr >> 3) & 1;
+                let lane = addr & 7;
+                let cur = i32::from(g.loci[which].neural_cis[slot][lane]);
+                if ((rc >> 5) & 7) == 0 {
+                    g.loci[which].neural_cis[slot][lane] = (-cur).clamp(-32_767, 32_767) as i16;
+                } else {
+                    let mag = (((rc >> 8) & 0x1FFF) as i32) + 1;
+                    let sign = if ((rc >> 21) & 1) == 0 { 1 } else { -1 };
+                    g.loci[which].neural_cis[slot][lane] =
+                        (cur + sign * mag).clamp(-32_767, 32_767) as i16;
                 }
             } else {
                 let lane = ((r >> 24) as usize) % 8;
@@ -2142,13 +2171,17 @@ mod tests {
             let r = draw(909, t, 1, 2);
             let r2 = draw(909, t, 1, 3);
             let kind = (r2 & 0xFF) as u8;
-            if rate_ok && (105..=149).contains(&kind) && ((r >> 8) & 7) == 0 {
+            if rate_ok
+                && (105..=149).contains(&kind)
+                && ((r >> 8) & 7) == 0
+                && ((r & 0xFF) as usize) % 3 == 2
+            {
                 let slot = ((r >> 16) as usize) & 1;
                 let lane = ((r >> 24) as usize) % 8;
                 flip_ticks.push((t, slot, lane));
             }
         }
-        assert!(flip_ticks.len() >= 8);
+        assert!(flip_ticks.len() >= 2);
         let &(t_flip, slot, lane) = &flip_ticks[0];
         let som_lane = if slot == 0 { lane } else { (lane + 4) & 7 };
 
@@ -2420,5 +2453,152 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn basal_two_locus_cis_mutation_uniform_32_addresses_and_exact_parity() {
+        let base = basal(false);
+        let mut hits = [0usize; 32];
+        let mut pos_count = 0usize;
+        let mut neg_count = 0usize;
+        let mut flip_checked = 0usize;
+
+        for t in 1u64..=20_000 {
+            let mut g = base.clone();
+            assert!(mutate(&mut g, 20261126, t, t + 1, 1.0));
+            if g.loci.len() == 2
+                && (g.loci[0].neural_cis != base.loci[0].neural_cis
+                    || g.loci[1].neural_cis != base.loci[1].neural_cis)
+            {
+                // Cis mutation on basal must leave somatic weights and flip masks untouched.
+                assert_eq!(g.loci[0].weights, base.loci[0].weights);
+                assert_eq!(g.loci[1].weights, base.loci[1].weights);
+                assert_eq!(g.loci[0].neural_flip_mask, 0);
+                assert_eq!(g.loci[1].neural_flip_mask, 0);
+
+                let mut changed = 0usize;
+                for which in 0..2 {
+                    for slot in 0..2 {
+                        for lane in 0..8 {
+                            let val = g.loci[which].neural_cis[slot][lane];
+                            if val != 0 {
+                                changed += 1;
+                                hits[which * 16 + slot * 8 + lane] += 1;
+                                assert!(val.abs() >= 1 && val.abs() <= 8192);
+                                if val > 0 {
+                                    pos_count += 1;
+                                } else {
+                                    neg_count += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                assert_eq!(changed, 1);
+
+                // Find a tick whose rc >> 5 & 7 == 0 (1/8 sign-flip involution) and verify exact negation.
+                let r2 = draw(20261126, t, t + 1, 3);
+                let kind = (r2 & 0xFF) as u8;
+                assert!((105..=149).contains(&kind));
+            }
+        }
+        assert!(
+            hits.iter().all(|&c| c >= 30),
+            "all 32 basal neural_cis addresses must be hit cleanly: {hits:?}"
+        );
+        let tot = (pos_count + neg_count) as f64;
+        assert!(tot >= 2000.0);
+        let frac = pos_count as f64 / tot;
+        assert!(
+            (frac - 0.5).abs() < 0.03,
+            "basal neural_cis sign fraction must be unbiased: pos={pos_count} neg={neg_count} frac={frac}"
+        );
+
+        // Verify 1/8 sign-flip branch on non-zero basal cis entries leaves weights untouched.
+        for k_tick in 1u64..=2000 {
+            let mut g_seed = base.clone();
+            g_seed.loci[0].neural_cis[1][5] = 4321;
+            let mut g_pos = g_seed.clone();
+            let r2 = draw(777, k_tick, 2, 3);
+            let rc = draw(777, k_tick, 2, 6);
+            if (105..=149).contains(&((r2 & 0xFF) as u8))
+                && ((rc >> 5) & 7) == 0
+                && (rc & 31) == 13
+            {
+                assert!(mutate(&mut g_pos, 777, k_tick, 2, 1.0));
+                assert_eq!(g_pos.loci[0].neural_cis[1][5], -4321);
+                assert_eq!(g_pos.loci[0].weights, base.loci[0].weights);
+                assert_eq!(g_pos.loci[1].weights, base.loci[1].weights);
+                flip_checked += 1;
+                if flip_checked >= 2 {
+                    break;
+                }
+            }
+        }
+        assert!(flip_checked >= 1, "expected >=1 sign-flip involution match");
+    }
+
+    #[test]
+    fn three_locus_neural_cis_mutation_reaches_basal_and_duplicated_loci_unbiased() {
+        let mut base = basal(false);
+        base.loci.push(GeneLocus {
+            innovation: 16,
+            weights: [0; 8],
+            neural_cis: [[0; 8]; 2],
+            neural_flip_mask: 0,
+        });
+        let w_orig: Vec<[i16; 8]> = base.loci.iter().map(|l| l.weights).collect();
+        let mut locus_hits = [0usize; 3];
+        let mut pos_count = 0usize;
+        let mut neg_count = 0usize;
+
+        for t in 1u64..=20_000 {
+            let mut g = base.clone();
+            assert!(mutate(&mut g, 20261126, t, t + 1, 1.0));
+            if g.loci.len() == 3 && g.loci.iter().enumerate().all(|(i, l)| l.weights == w_orig[i]) {
+                let mut touched_loci = 0usize;
+                for (which, l) in g.loci.iter().enumerate() {
+                    let mut nonzero_cnt = 0usize;
+                    let mut sum_val = 0i32;
+                    for slot in 0..2 {
+                        for lane in 0..8 {
+                            let v = l.neural_cis[slot][lane];
+                            if v != 0 {
+                                nonzero_cnt += 1;
+                                sum_val += i32::from(v);
+                            }
+                        }
+                    }
+                    if nonzero_cnt > 0 || l.neural_flip_mask != 0 {
+                        touched_loci += 1;
+                        locus_hits[which] += 1;
+                        if l.innovation < 2 {
+                            assert_eq!(l.neural_flip_mask, 0, "basal locus must not mutate neural_flip_mask");
+                        }
+                        if sum_val > 0 {
+                            pos_count += 1;
+                        } else if sum_val < 0 {
+                            neg_count += 1;
+                        }
+                    }
+                }
+                if touched_loci == 1 {
+                    for (i, l) in g.loci.iter().enumerate() {
+                        assert_eq!(l.weights, w_orig[i], "weights must stay unchanged on cis-only draw");
+                    }
+                }
+            }
+        }
+        assert!(
+            locus_hits.iter().all(|&c| c >= 800),
+            "expected uniform ~1/3 hits across all 3 loci [0, 1, 16]: {locus_hits:?}"
+        );
+        let tot = (pos_count + neg_count) as f64;
+        assert!(tot >= 2000.0);
+        let frac = pos_count as f64 / tot;
+        assert!(
+            (frac - 0.5).abs() < 0.03,
+            "3-locus cis sign fraction biased: pos={pos_count} neg={neg_count} frac={frac}"
+        );
     }
 }

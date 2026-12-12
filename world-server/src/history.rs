@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use sim_world::World;
 use std::{io::Read, path::Path, time::Duration};
 
-const FORMAT: u32 = 7;
+const FORMAT: u32 = 8;
+const LEGACY_FORMAT_V7: u32 = 7;
 const LEGACY_FORMAT_V6: u32 = 6;
 const LEGACY_FORMAT_V5: u32 = 5;
 const LEGACY_FORMAT_V4: u32 = 4;
@@ -181,6 +182,7 @@ pub fn unpack_with_provenance(data: &[u8]) -> Result<UnpackedWorld> {
     let version = u32::from_le_bytes(data[4..8].try_into()?);
     ensure!(
         version == FORMAT
+            || version == LEGACY_FORMAT_V7
             || version == LEGACY_FORMAT_V6
             || version == LEGACY_FORMAT_V5
             || version == LEGACY_FORMAT_V4
@@ -198,8 +200,12 @@ pub fn unpack_with_provenance(data: &[u8]) -> Result<UnpackedWorld> {
         raw.len() == n as usize && raw_hash.as_bytes() == &data[16..48],
         "checkpoint length or digest mismatch"
     );
-    let (world, provenance_notes) = match version {
+    let (mut world, mut provenance_notes) = match version {
         FORMAT => (codec().deserialize::<World>(&raw)?, Vec::new()),
+        LEGACY_FORMAT_V7 => {
+            let legacy: sim_world::legacy_v7::WorldV7 = codec().deserialize(&raw)?;
+            legacy.into_world_with_provenance()
+        }
         LEGACY_FORMAT_V6 => {
             let legacy: sim_world::legacy_v6::WorldV6 = codec().deserialize(&raw)?;
             legacy.into_world_with_provenance()
@@ -218,6 +224,12 @@ pub fn unpack_with_provenance(data: &[u8]) -> Result<UnpackedWorld> {
         }
         _ => unreachable!(),
     };
+    let stripped_modal = world.life.sanitize_modal_ownership();
+    if stripped_modal > 0 {
+        provenance_notes.push(format!(
+            "sanitized {stripped_modal} unanchored modal_sway record(s) on load"
+        ));
+    }
     world.audit().map_err(anyhow::Error::msg)?;
     Ok(UnpackedWorld {
         world,
@@ -550,7 +562,7 @@ mod tests {
 
     #[test]
     fn v1_checkpoint_header_is_rejected_with_unsupported_version() {
-        for bad_ver in [1u32, 2u32, 8u32] {
+        for bad_ver in [1u32, 2u32, 9u32] {
             let mut bad = Vec::with_capacity(64);
             bad.extend_from_slice(b"GNSC");
             bad.extend_from_slice(&bad_ver.to_le_bytes());
@@ -580,14 +592,14 @@ mod tests {
     }
 
     #[test]
-    fn v7_pack_and_unpack_roundtrip_has_empty_provenance() {
+    fn v8_pack_and_unpack_roundtrip_has_empty_provenance() {
         let mut w = World::new(811).unwrap();
         w.advance(32).unwrap();
         let (h, packed) = pack(&w).unwrap();
         assert_eq!(&packed[0..4], b"GNSC");
-        assert_eq!(u32::from_le_bytes(packed[4..8].try_into().unwrap()), 7);
+        assert_eq!(u32::from_le_bytes(packed[4..8].try_into().unwrap()), 8);
         let unpacked = unpack_with_provenance(&packed).unwrap();
-        assert_eq!(unpacked.format_version, 7);
+        assert_eq!(unpacked.format_version, 8);
         assert!(unpacked.provenance_notes.is_empty());
         assert_eq!(unpacked.world.hash().unwrap(), w.hash().unwrap());
         assert_eq!(unpacked.world.audit(), Ok(()));
@@ -604,13 +616,15 @@ mod tests {
         assert!(w.patho.arena.active_count() > 0);
         assert!(!w.faulted);
 
-        let full = codec().serialize(&w).unwrap();
+        let raw_v7 = codec()
+            .serialize(&sim_world::legacy_v7::WorldV7::from_world(&w))
+            .unwrap();
         let raw_v6 = codec()
             .serialize(&sim_world::legacy_v6::WorldV6::from_world(&w))
             .unwrap();
         assert_eq!(
             raw_v6.as_slice(),
-            &full[..full.len() - 1],
+            &raw_v7[..raw_v7.len() - 1],
             "only trailing faulted byte should differ between GNSC v6 and v7"
         );
         let env6 = encode_envelope_for_test(6, &raw_v6);
@@ -625,11 +639,25 @@ mod tests {
         assert_eq!(u6.world.audit(), Ok(()));
         assert_eq!(u6.world.hash().unwrap(), w.hash().unwrap());
 
+        let env7 = encode_envelope_for_test(7, &raw_v7);
+        let mut u7 = unpack_with_provenance(&env7).unwrap();
+        assert_eq!(u7.format_version, 7);
+        assert!(
+            u7.provenance_notes.join("\n").contains("GNSC v7"),
+            "missing v7 provenance note: {:?}",
+            u7.provenance_notes
+        );
+        assert_eq!(u7.world.audit(), Ok(()));
+        assert_eq!(u7.world.hash().unwrap(), w.hash().unwrap());
+
         let target_tick = w.tick + 16;
         w.advance(target_tick).unwrap();
         u6.world.advance(target_tick).unwrap();
+        u7.world.advance(target_tick).unwrap();
         assert_eq!(u6.world.audit(), Ok(()));
+        assert_eq!(u7.world.audit(), Ok(()));
         assert_eq!(u6.world.hash().unwrap(), w.hash().unwrap());
+        assert_eq!(u7.world.hash().unwrap(), w.hash().unwrap());
     }
 
     #[test]
@@ -637,7 +665,7 @@ mod tests {
         let mut w = World::new(811).unwrap();
         w.advance(16).unwrap();
         let (_, packed_ok) = pack(&w).unwrap();
-        assert_eq!(u32::from_le_bytes(packed_ok[4..8].try_into().unwrap()), 7);
+        assert_eq!(u32::from_le_bytes(packed_ok[4..8].try_into().unwrap()), 8);
         assert!(unpack_with_provenance(&packed_ok).unwrap().provenance_notes.is_empty());
 
         w.faulted = true;
@@ -645,14 +673,27 @@ mod tests {
         let decoded: World = codec().deserialize(&raw).unwrap();
         assert!(decoded.faulted);
 
-        let env_faulted = encode_envelope_for_test(7, &raw);
+        let env_faulted = encode_envelope_for_test(FORMAT, &raw);
         let err = unpack_with_provenance(&env_faulted)
+            .err()
+            .expect("faulted v8 checkpoint must fail audit on unpack")
+            .to_string();
+        assert!(
+            err.contains("world halted after prior failed step"),
+            "unexpected v8 faulted error: {err}"
+        );
+
+        let raw_v7 = codec()
+            .serialize(&sim_world::legacy_v7::WorldV7::from_world(&w))
+            .unwrap();
+        let env7_faulted = encode_envelope_for_test(7, &raw_v7);
+        let err7 = unpack_with_provenance(&env7_faulted)
             .err()
             .expect("faulted v7 checkpoint must fail audit on unpack")
             .to_string();
         assert!(
-            err.contains("world halted after prior failed step"),
-            "unexpected v7 faulted error: {err}"
+            err7.contains("world halted after prior failed step"),
+            "unexpected v7 faulted error: {err7}"
         );
     }
 
@@ -1063,17 +1104,27 @@ mod tests {
         org.bed_patch_mask = 0x5A3C;
         org.body_water_umol = 123_456;
         org.terrestrial_ticks = 99;
+        org.holdfast_bond_area_m2 = 2.5e-5;
+        org.holdfast_legacy_retention = true;
         org.graph_matches_genome = true;
 
-        let encoded = bincode::serialize(&org).unwrap();
+        let encoded_v7 = bincode::serialize(&sim_life::OrganismV7::from_organism(&org)).unwrap();
         let mut expected_prefix = Vec::with_capacity(36);
         expected_prefix.extend_from_slice(&org.id.to_le_bytes());
         expected_prefix.extend_from_slice(&org.parent.to_le_bytes());
         expected_prefix.extend_from_slice(&org.second_parent.to_le_bytes());
         expected_prefix.extend_from_slice(&org.birth_tick.to_le_bytes());
         expected_prefix.extend_from_slice(&org.generation.to_le_bytes());
+        assert_eq!(&encoded_v7[..36], &expected_prefix[..]);
+        assert_eq!(&encoded_v7[encoded_v7.len() - 2..], &org.bed_patch_mask.to_le_bytes());
+
+        let encoded = bincode::serialize(&org).unwrap();
         assert_eq!(&encoded[..36], &expected_prefix[..]);
-        assert_eq!(&encoded[encoded.len() - 2..], &org.bed_patch_mask.to_le_bytes());
+        let mut expected_tail = Vec::with_capacity(11);
+        expected_tail.extend_from_slice(&org.bed_patch_mask.to_le_bytes());
+        expected_tail.extend_from_slice(&org.holdfast_bond_area_m2.to_le_bytes());
+        expected_tail.push(1u8);
+        assert_eq!(&encoded[encoded.len() - 11..], &expected_tail[..]);
 
         let decoded: sim_life::Organism = bincode::deserialize(&encoded).unwrap();
         assert_eq!(decoded.id, org.id);
@@ -1092,6 +1143,8 @@ mod tests {
         assert_eq!(decoded.bed_patch_mask, org.bed_patch_mask);
         assert_eq!(decoded.body_water_umol, org.body_water_umol);
         assert_eq!(decoded.terrestrial_ticks, org.terrestrial_ticks);
+        assert_eq!(decoded.holdfast_bond_area_m2, org.holdfast_bond_area_m2);
+        assert_eq!(decoded.holdfast_legacy_retention, org.holdfast_legacy_retention);
         assert!(!decoded.graph_matches_genome);
 
         let val = serde_json::to_value(&org).unwrap();
@@ -1105,5 +1158,221 @@ mod tests {
         let decoded_json: sim_life::Organism = serde_json::from_value(val).unwrap();
         assert_eq!(decoded_json.action_vec, org.action_vec);
         assert_eq!(decoded_json.cpg.phase, org.cpg.phase);
+    }
+
+    #[test]
+    fn v8_unpack_sanitizes_unanchored_modal_sway_and_records_provenance() {
+        let mut w = World::new(811).unwrap();
+        assert!(!w.life.organisms.is_empty());
+        {
+            let org = &mut w.life.organisms[0];
+            org.sessile_anchored = false;
+            let flora = sim_life::modal::ModalFlora::from_graph(
+                1,
+                org.cell as u16,
+                org.position,
+                &org.graph,
+                1.2e3,
+                0,
+            );
+            org.modal_sway = Some(Box::new(flora));
+        }
+        let raw = codec().serialize(&w).unwrap();
+        let packed = encode_envelope_for_test(FORMAT, &raw);
+        let unpacked = unpack_with_provenance(&packed).unwrap();
+        assert_eq!(unpacked.format_version, FORMAT);
+        assert!(
+            unpacked
+                .world
+                .life
+                .organisms
+                .iter()
+                .all(|o| o.sessile_anchored || o.modal_sway.is_none()),
+            "all unanchored organisms must have modal_sway stripped on unpack"
+        );
+        assert!(
+            unpacked
+                .provenance_notes
+                .iter()
+                .any(|n| n.contains("sanitized 1 unanchored modal_sway")),
+            "expected modal sanitization provenance note, got {:?}",
+            unpacked.provenance_notes
+        );
+        assert_eq!(unpacked.world.audit(), Ok(()));
+    }
+
+    #[test]
+    fn v7_legacy_checkpoint_unpacks_including_anchored_unloaded_fixture() {
+        let mut w = World::new(811).unwrap();
+        let sea = w.geo.sea_level_m(w.tick);
+        let wet_cell = (0..sim_geo::mesh::CELLS)
+            .find(|&c| w.geo.elevation_m(c, w.tick) < sea - 0.5)
+            .expect("wet benthic cell");
+        let elev = w.geo.elevation_m(wet_cell, w.tick);
+        let mut idx_pair = Vec::new();
+        for (i, o) in w.life.organisms.iter_mut().enumerate() {
+            if o.land.is_none() {
+                idx_pair.push(i);
+                if idx_pair.len() == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(idx_pair.len(), 2);
+
+        // First fixture: seated dense wet anchored host -> backfills positive holdfast_bond_area_m2.
+        {
+            let o = &mut w.life.organisms[idx_pair[0]];
+            o.cell = wet_cell;
+            o.sessile_anchored = true;
+            o.holdfast_bond_area_m2 = 0.0;
+            o.holdfast_legacy_retention = false;
+            o.last_vz_ms = 0.0;
+            o.mechanics.pos.clear();
+            o.expr.adhesion = 0.60;
+            o.expr.mineral = 0.55;
+            o.expr.lipid = 0.0;
+            o.expr.muscle = 0.0;
+            for nd in &mut o.graph.nodes {
+                nd.mineral = 0.55;
+                nd.tissue = [0.0; sim_life::development::TISSUE_COUNT];
+                nd.tissue[sim_life::development::tissue::ADH] = 0.60;
+                nd.tissue[sim_life::development::tissue::STRUCTURE] = 0.40;
+            }
+            o.graph.revision = o.graph.revision.wrapping_add(1);
+            o.refresh_biomech_cache();
+            o.position = [0.0, 0.0, elev + o.root_r_p_fast()];
+        }
+
+        // Second fixture: legacy 2 mm hovering wet anchored host (`root_clr > 1 um`) -> retains legacy anchor.
+        {
+            let o = &mut w.life.organisms[idx_pair[1]];
+            o.cell = wet_cell;
+            o.sessile_anchored = true;
+            o.holdfast_bond_area_m2 = 0.0;
+            o.holdfast_legacy_retention = false;
+            o.nodes = 2.min(o.graph.nodes.len());
+            o.expr.adhesion = 0.60;
+            o.expr.mineral = 0.55;
+            o.expr.lipid = 0.0;
+            o.expr.muscle = 0.15;
+            for nd in &mut o.graph.nodes {
+                nd.mineral = 0.55;
+                nd.tissue = [0.0; sim_life::development::TISSUE_COUNT];
+                nd.tissue[sim_life::development::tissue::ADH] = 0.60;
+                nd.tissue[sim_life::development::tissue::STRUCTURE] = 0.40;
+            }
+            o.graph.revision = o.graph.revision.wrapping_add(1);
+            o.refresh_biomech_cache();
+            o.mechanics.pos.clear();
+            o.position = [0.0, 0.0, elev + o.root_r_p_fast() + 0.002];
+        }
+        let seated_id = w.life.organisms[idx_pair[0]].id;
+        let legacy_id = w.life.organisms[idx_pair[1]].id;
+
+        let raw_v7 = codec()
+            .serialize(&sim_world::legacy_v7::WorldV7::from_world(&w))
+            .unwrap();
+        let env7 = encode_envelope_for_test(LEGACY_FORMAT_V7, &raw_v7);
+        let mut unpacked = unpack_with_provenance(&env7).unwrap();
+        assert_eq!(unpacked.format_version, 7);
+        assert!(unpacked.provenance_notes.join("\n").contains("GNSC v7"));
+        assert_eq!(unpacked.world.audit(), Ok(()));
+
+        let s_org = unpacked.world.life.organisms.iter().find(|o| o.id == seated_id).unwrap();
+        assert!(s_org.sessile_anchored && s_org.holdfast_bond_area_m2 > 0.0 && !s_org.holdfast_legacy_retention);
+        let l_org = unpacked.world.life.organisms.iter().find(|o| o.id == legacy_id).unwrap();
+        assert!(l_org.sessile_anchored && l_org.holdfast_legacy_retention && l_org.holdfast_bond_area_m2 == 0.0);
+
+        unpacked.world.step().unwrap();
+        assert_eq!(unpacked.world.audit(), Ok(()));
+    }
+
+    #[test]
+    fn v8_uninterrupted_matches_save_resume_through_detachment_tick() {
+        let mut w_ref = World::new(811).unwrap();
+        let sea = w_ref.geo.sea_level_m(w_ref.tick);
+        let fast_cell = (0..sim_geo::mesh::CELLS)
+            .filter(|&c| w_ref.geo.elevation_m(c, w_ref.tick) < sea - 0.5)
+            .max_by(|&a, &b| {
+                let uva = w_ref.geo.ocean_current_uv(a);
+                let uvb = w_ref.geo.ocean_current_uv(b);
+                let sa = uva[0] * uva[0] + uva[1] * uva[1];
+                let sb = uvb[0] * uvb[0] + uvb[1] * uvb[1];
+                sa.total_cmp(&sb)
+            })
+            .expect("wet flowing benthic cell");
+        let uv_fast = w_ref.geo.ocean_current_uv(fast_cell);
+        assert!(uv_fast[0] * uv_fast[0] + uv_fast[1] * uv_fast[1] > 0.0004);
+        let elev = w_ref.geo.elevation_m(fast_cell, w_ref.tick);
+        let drained: Vec<_> = w_ref.life.organisms.drain(1..).collect();
+        for d in drained {
+            if d.biomass > 0 {
+                w_ref
+                    .ledger
+                    .transfer(
+                        protocol::chemistry::Pool::Living,
+                        protocol::chemistry::Pool::Detritus,
+                        protocol::chemistry::Species::Organic,
+                        d.biomass,
+                    )
+                    .unwrap();
+                w_ref.life.deposit_bed_detritus(fast_cell, d.biomass);
+            }
+            if d.body_water_umol > 0 {
+                w_ref
+                    .ledger
+                    .transfer(
+                        protocol::chemistry::Pool::Living,
+                        protocol::chemistry::Pool::Fresh,
+                        protocol::chemistry::Species::Water,
+                        d.body_water_umol,
+                    )
+                    .unwrap();
+            }
+        }
+        {
+            let g_stalk = sim_life::development::eight_form_fixtures()[7].1.clone();
+            let o = &mut w_ref.life.organisms[0];
+            *o.genome = g_stalk.clone();
+            o.graph = sim_life::development::develop(&g_stalk, 1.0, 0.0);
+            o.nodes = o.graph.nodes.len();
+            o.cell = fast_cell;
+            o.atp_uj = 800_000;
+            o.sessile_anchored = false;
+            o.expr.adhesion = 0.05;
+            o.expr.mineral = 0.0;
+            o.expr.lipid = 0.55;
+            o.expr.muscle = 0.0;
+            o.expr.neural = 0.0;
+            for nd in &mut o.graph.nodes {
+                nd.mineral = 0.0;
+                nd.tissue = [0.0; sim_life::development::TISSUE_COUNT];
+                nd.tissue[sim_life::development::tissue::ADH] = 0.05;
+                nd.tissue[sim_life::development::tissue::LIPID] = 0.55;
+                nd.tissue[sim_life::development::tissue::STRUCTURE] = 0.40;
+            }
+            o.graph.revision = o.graph.revision.wrapping_add(1);
+            o.mechanics.pos.clear();
+            o.mechanics.radii.clear();
+            o.mechanics.mass.clear();
+            o.refresh_biomech_cache();
+            o.position = [0.0, 0.0, elev + o.root_r_p_fast()];
+            o.sessile_anchored = true;
+            o.holdfast_bond_area_m2 = 1.0e-11;
+            o.holdfast_legacy_retention = false;
+        }
+
+        let (_, packed_pre) = pack(&w_ref).unwrap();
+        let mut w_sr = unpack(&packed_pre).unwrap();
+        assert_eq!(w_ref.hash().unwrap(), w_sr.hash().unwrap());
+
+        let target = w_ref.tick + 4;
+        w_ref.advance(target).unwrap();
+        w_sr.advance(target).unwrap();
+        assert!(!w_ref.life.organisms.is_empty());
+        assert!(!w_ref.life.organisms[0].sessile_anchored, "expected holdfast detachment");
+        assert_eq!(w_ref.life.organisms[0].holdfast_bond_area_m2, 0.0);
+        assert_eq!(w_ref.hash().unwrap(), w_sr.hash().unwrap());
     }
 }

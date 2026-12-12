@@ -35,13 +35,16 @@ All v2.1 Scientific Realism Slices **0 through 4** are already implemented and u
 ## 3. MANDATORY ADVERSARIAL MULTI-AGENT CONFIRMATION PROTOCOL
 
 For EVERY hard decision, physics/biology tweak, Phase A certification sign-off, and Phase B visual QA review, you MUST confirm with **critical-by-default specialist reviewers**:
-- **Biology, Evolution, Neuroscience & Statistical Validity**: **Astra 6.2 (`gpt-6.2-astra`, `model_reasoning_effort=xhigh`)** via Codex CLI:
+- **Biology, Evolution, Neuroscience, Statistical Validity & Phase B Visual QA**: **Astra 6.3 (`gpt-6.3-astra`, `model_reasoning_effort=max` / `ultra`, or `persistent` for deep multi-stage objectives)** via Codex CLI:
   ```bash
-  codex exec --skip-git-repo-check -m gpt-6.2-astra -c model_reasoning_effort=xhigh -o reply.md - < prompt.md
+  codex exec --skip-git-repo-check -m gpt-6.3-astra -c model_reasoning_effort=max -o reply.md - < prompt.md
   ```
+  - **Prompting & Anti-Laziness Monitoring**: Always give Astra 6.3 exact file paths, concrete metrics, and explicit verification targets; require `file:line` citations and reproduced numbers (never accept superficial skimming or rubber-stamping), while enforcing the P0-vs-P2/P3 severity boundary so reviews never degenerate into unbounded regex/syntax golf.
+  - **Safe Abstract-ALife Framing**: When reviewing `sim-patho`, state upfront that it is a purely synthetic Rust integer-conserved 64-bit XOR/`popcnt` artificial-life competition model (zero real biology or wet-lab relevance) to avoid false-positive bio-risk filter triggers.
+  - **Phase B Visual Input**: Use Astra 6.3's direct visual understanding alongside Carbon to inspect all 12 rendered `1600x900` Gate 4 PNG screenshots for photorealism, lighting, tissue realism, and render-truth fidelity.
 - **Heavy Systems / Rust / WebGPU Engineering & Second-Opinion Code Review**: **Sol 6.2 (`gpt-6.2-sol`)** via Codex CLI (`-m gpt-6.2-sol`) AND/OR **Carbon (`gemini-4-carbon-high`)** / **Neon (`gemini-4-neon-xhigh`)** subagents.
-- **Adversarial Default**: Explicitly instruct every reviewer to **reject by default** — actively hunt for evolutionary free-rider exploits (e.g., passive buoyancy masquerading as `active_speed_ms`, `neural == 0` blind biters, uncoupled sensor vs fitness gradients, saturated DA reward clamping), fake proxies, silent regressions, and shader/pixel-assertion cheats. Fix every real finding and re-test until it genuinely excels.
-- **Codex Rate/Quota Limit Protocol**: If Codex CLI (`gpt-6.2-astra` or `gpt-6.2-sol`) ever hits a usage limit, **use a banked reset** (or notify the user to trigger a banked reset) rather than skipping Astra 6.2 / Sol 6.2 biological/engineering sign-off.
+- **Adversarial Default**: Explicitly instruct every reviewer to **reject by default** on demonstrable P0 defects — actively hunt for evolutionary free-rider exploits (e.g., passive buoyancy masquerading as `active_speed_ms`, `neural == 0` blind biters, uncoupled sensor vs fitness gradients, saturated DA reward clamping), fake proxies, silent regressions, and shader/pixel-assertion cheats. Fix every real finding and re-test until it genuinely excels.
+- **Codex Rate/Quota Limit Protocol**: If Codex CLI (`gpt-6.3-astra` or `gpt-6.2-sol`) ever hits a usage limit, **use a banked reset** (or notify the user to trigger a banked reset) rather than skipping Astra 6.3 / Sol 6.2 biological, engineering, or visual sign-off.
 
 ---
 
@@ -59,7 +62,7 @@ For EVERY hard decision, physics/biology tweak, Phase A certification sign-off, 
 1. **Step 1 — Verify `optical_span_m` Fix via 5-Seed 40k Pilot + Cool `saturation-bench`**:
    - Run `target/release/verification.exe pilot-taxis --ticks 40000 --seeds 5` (after building release) and cool standalone `saturation-bench`.
    - Inspect all 5 seeds: confirm `basal_all_zero = true`, `mirror_bias_max = 0.0`, active `neural > 0.05` horizontal swimmers, live `predation_deaths > 0`, `modal_sway > 0`, AND `top32` / `reset_heritable_top32` showing `v_ratio > 3.0` + `taxis_gain > 0.0` cleanly.
-   - If any seed still lags on `v_ratio` or `predation_deaths`, inspect top organisms with `inspect-world` and consult **Astra 6.2 (`xhigh`) + Carbon** before tuning (NEVER re-introduce any hardcoded reflex or sign bias!).
+   - If any seed still lags on `v_ratio` or `predation_deaths`, inspect top organisms with `inspect-world` and consult **Astra 6.3 (`max`/`persistent`) + Carbon** before tuning (NEVER re-introduce any hardcoded reflex or sign bias!).
    - Commit & push once 5-seed pilot + `saturation-bench` are solid.
 
 2. **Step 2 — Full Phase A v2.1 Re-Certification (Gates 1, 2, 3) & Dual-Model Sign-Off**:
@@ -68,14 +71,14 @@ For EVERY hard decision, physics/biology tweak, Phase A certification sign-off, 
    - Run Gate 2D resumable `replicates` (12 paired LIP seeds).
    - Run Gate 3 (`recovery-origin`, `audit`, `server_evidence.py recovery`, `server_evidence.py soak`, `lab_evidence.py`, `plot_evidence.py`, `assess.py`).
    - Confirm `subsystems.json`: **Gates 1, 2, 3 = `"pass"`, `certified: true`, 78/78 checks passed**.
-   - Submit complete Phase A v2.1 quantitative report to **Astra 6.2 (`xhigh`)** and **Carbon** for ruthless sign-off; fix any real findings, then commit & push.
+   - Submit complete Phase A v2.1 quantitative report to **Astra 6.3 (`max`/`ultra`)** and **Carbon** for ruthless sign-off; fix any real findings, then commit & push.
 
 3. **Step 3 — Phase B: `world-server` Readiness Patch + AAA WebGPU/WebGL2 `web-client` + Gate 4 Visual QA**:
    - Follow [`docs/PHASE_B_ARCHITECTURE.md`](docs/PHASE_B_ARCHITECTURE.md) strictly (using **Sol 6.2** / **Carbon** to review shader math, SDF mesher, and zero-taxon tissue rendering).
-   - Add `naga` (`wgsl-in` + `glsl-in`) to `verification/Cargo.toml`, validate every `.wgsl`/`.glsl` offline, build `web-client`, run live `world-server --static-dir web-client/dist`, capture all 12 `1600x900` Playwright views, pass all automated pixel assertions, **visually inspect all 12 PNGs via `read_file`**, iterate until AAA photorealistic, and get **Carbon + Astra 6.2** visual/scientific sign-off.
+   - Add `naga` (`wgsl-in` + `glsl-in`) to `verification/Cargo.toml`, validate every `.wgsl`/`.glsl` offline, build `web-client`, run live `world-server --static-dir web-client/dist`, capture all 12 `1600x900` Playwright views, pass all automated pixel assertions, **visually inspect all 12 PNGs via `read_file`**, iterate until AAA photorealistic, and get **Carbon + Astra 6.3** direct visual/scientific sign-off.
    - Commit & push.
 
 4. **Step 4 — Gate 5 Packaging, High-Scale Verification (`--scale-tier high`), & Final Sign-Off**:
    - Deliver reproducible `Dockerfile`, `docker-compose.yml`, `scripts/launch.py` (live-tested end-to-end), `ARCHITECTURE.md`, `README.md`, and final all-green 5-gate `verification/report/subsystems.json`.
    - Optional 64 GB showcase: test `--scale-tier high` live on the 64 GB workstation!
-   - Obtain final adversarial sign-off from **Astra 6.2 (`xhigh`) + Sol 6.2 + Carbon**, commit & push everything to `origin/main`, and present the final certified report.
+   - Obtain final adversarial sign-off from **Astra 6.3 (`max`/`ultra`) + Sol 6.2 + Carbon**, commit & push everything to `origin/main`, and present the final certified report.

@@ -10,6 +10,7 @@ pub mod land;
 pub mod mechanics;
 pub mod modal;
 pub(crate) mod organism_wire;
+pub use organism_wire::OrganismV7;
 pub mod props;
 pub mod reactions;
 pub mod senses;
@@ -210,7 +211,6 @@ fn bk_scan_chunk(
         let w_base = if o.nodes > 1
             && !o.sessile_anchored
             && o.expr.muscle > 0.02
-            && o.modal_sway.is_none()
         {
             let nn = o.nodes.min(16) as u32;
             if nn >= 7 { nn * nn * 2 } else { nn * nn }
@@ -2337,7 +2337,7 @@ fn exact_sum3_finite(a: f64, b: f64, c: f64) -> f64 {
 }
 
 #[inline]
-fn exact_bed_clearance_m(zk: f64, rk: f64, elev: f64) -> f64 {
+pub fn exact_bed_clearance_m(zk: f64, rk: f64, elev: f64) -> f64 {
     exact_sum3_finite(zk, -elev, -rk)
 }
 
@@ -2568,6 +2568,1000 @@ fn destination_bed_contact_force_n(
         1.0e-6
     } else {
         0.0
+    }
+}
+
+/// Evaluates Part C2 wet benthic holdfast Hertz contact capacity `(F_max_N, load_ratio)` using
+/// expressed adhesive allocation `a = min(expr.adhesion, root.tissue[ADH])`, submerged root weight
+/// `N_bed` on the local bed, Hertz bonded disc `A_b = pi * r_c^2` (`E* = 50 kPa`, `tau* = 300 kPa`),
+/// BBL flow drag at canopy center of pressure `h_cp = max(0.5 * canopy_height, r_root)`,
+/// overturning moment lever `0.5 * r_c`, and attempted muscular wrench.
+const HOLDFAST_E_STAR_PA: f64 = 5.0e4;
+const HOLDFAST_TAU_STAR_PA: f64 = 3.0e5;
+
+#[inline]
+fn release_organism_anchor(o: &mut Organism) {
+    o.sessile_anchored = false;
+    o.holdfast_bond_area_m2 = 0.0;
+    o.holdfast_legacy_retention = false;
+    o.modal_sway = None;
+}
+
+/// Returns `(z_root, r_root, z_lowest_bot)` in a single validated coordinate frame shared across
+/// `root_bed_normal_reaction_n`, Hertz area formation/loading, Phase 6 wet latching, growth,
+/// regeneration, and modal flora admission. Returns `None` if active geometry arrays or radii/masses
+/// are inconsistent or non-finite.
+#[inline]
+pub fn organism_root_and_lowest_geometry(o: &Organism) -> Option<(f64, f64, f64)> {
+    if !o.mechanics.pos.is_empty() {
+        let n_m = o.mechanics.pos.len();
+        if n_m == 0
+            || n_m > MAX_NODES
+            || o.mechanics.radii.len() != n_m
+            || o.mechanics.mass.len() != n_m
+        {
+            return None;
+        }
+        let mut z_lowest_bot = f64::INFINITY;
+        for k in 0..n_m {
+            let p = o.mechanics.pos[k];
+            let rk = o.mechanics.radii[k];
+            let mk = o.mechanics.mass[k];
+            if !p[0].is_finite()
+                || !p[1].is_finite()
+                || !p[2].is_finite()
+                || !rk.is_finite()
+                || rk <= 0.0
+                || !mk.is_finite()
+                || mk <= 0.0
+            {
+                return None;
+            }
+            let bot = p[2] - rk;
+            if bot < z_lowest_bot {
+                z_lowest_bot = bot;
+            }
+        }
+        let z_root = o.mechanics.pos[0][2];
+        let r_root = o.mechanics.radii[0];
+        if !z_root.is_finite() || !r_root.is_finite() || r_root <= 0.0 || !z_lowest_bot.is_finite()
+        {
+            return None;
+        }
+        return Some((z_root, r_root, z_lowest_bot));
+    }
+
+    if !o.position[2].is_finite() {
+        return None;
+    }
+    if o.nodes > 1 && o.graph.nodes.len() > 1 {
+        let n_b = o.nodes.min(o.graph.nodes.len()).min(MAX_NODES);
+        let r_root = o.graph.nodes[0].radius_m;
+        if !r_root.is_finite() || r_root <= 0.0 {
+            return None;
+        }
+        let mut min_k_bot = f64::INFINITY;
+        for k in 0..n_b {
+            let nd = &o.graph.nodes[k];
+            let rk = nd.radius_m;
+            if !nd.rest[0].is_finite()
+                || !nd.rest[1].is_finite()
+                || !nd.rest[2].is_finite()
+                || !rk.is_finite()
+                || rk <= 0.0
+            {
+                return None;
+            }
+            let bot = nd.rest[2] - rk;
+            if bot < min_k_bot {
+                min_k_bot = bot;
+            }
+        }
+        let dz_shift = (o.position[2] - r_root) - min_k_bot;
+        if !min_k_bot.is_finite() || !dz_shift.is_finite() {
+            return None;
+        }
+        let z_root = o.graph.nodes[0].rest[2] + dz_shift;
+        let z_lowest_bot = min_k_bot + dz_shift;
+        if !z_root.is_finite() || !z_lowest_bot.is_finite() {
+            return None;
+        }
+        return Some((z_root, r_root, z_lowest_bot));
+    }
+
+    let r_root = o
+        .graph
+        .nodes
+        .first()
+        .map(|nd| nd.radius_m)
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .unwrap_or_else(|| o.root_r_p_fast());
+    if !r_root.is_finite() || r_root <= 0.0 {
+        return None;
+    }
+    let z_lowest_bot = o.position[2] - r_root;
+    if !z_lowest_bot.is_finite() {
+        return None;
+    }
+    Some((o.position[2], r_root, z_lowest_bot))
+}
+
+#[inline]
+fn solve_3x3_linear(h: [[f64; 3]; 3], rhs: [f64; 3]) -> Option<[f64; 3]> {
+    let mut mat = [
+        [h[0][0], h[0][1], h[0][2], rhs[0]],
+        [h[1][0], h[1][1], h[1][2], rhs[1]],
+        [h[2][0], h[2][1], h[2][2], rhs[2]],
+    ];
+    for col in 0..3 {
+        let mut piv = col;
+        let mut best = mat[col][col].abs();
+        for r in (col + 1)..3 {
+            let v = mat[r][col].abs();
+            if v > best {
+                best = v;
+                piv = r;
+            }
+        }
+        if !best.is_finite() || best < 1.0e-18 {
+            return None;
+        }
+        if piv != col {
+            mat.swap(col, piv);
+        }
+        let inv = 1.0 / mat[col][col];
+        for r in (col + 1)..3 {
+            let fac = mat[r][col] * inv;
+            for c in col..4 {
+                mat[r][c] -= fac * mat[col][c];
+            }
+        }
+    }
+    let mut x = [0.0f64; 3];
+    for r_rev in 0..3 {
+        let r = 2 - r_rev;
+        let mut s = mat[r][3];
+        for c in (r + 1)..3 {
+            s -= mat[r][c] * x[c];
+        }
+        x[r] = s / mat[r][r];
+        if !x[r].is_finite() {
+            return None;
+        }
+    }
+    Some(x)
+}
+
+/// Solves the equal-stiffness unilateral Winkler KKT equilibrium
+/// `min_{R >= 0, sum R = w_tot} 0.5 * sum R_a^2` matching horizontal moments `(mx, my)` (or the
+/// minimum-moment-residual convex hull projection when the COM lies outside/on a hull edge),
+/// using stack-only damped Semismooth Newton (2D + 1D) so contacts can reactivate cleanly.
+fn solve_equal_stiffness_winkler_unilateral(
+    u: &[f64],
+    v: &[f64],
+    w_tot: f64,
+    mx: f64,
+    my: f64,
+    reactions: &mut [f64; MAX_NODES],
+) -> bool {
+    let m = u.len().min(v.len()).min(MAX_NODES);
+    if m == 0 || !w_tot.is_finite() || w_tot <= 0.0 || !mx.is_finite() || !my.is_finite() {
+        return false;
+    }
+    let x_com = mx / w_tot;
+    let y_com = my / w_tot;
+    if !x_com.is_finite() || !y_com.is_finite() {
+        return false;
+    }
+    let mut span = 0.0f64;
+    for i in 0..m {
+        if !u[i].is_finite() || !v[i].is_finite() {
+            return false;
+        }
+        let r = sqrt_nonneg_exact(u[i] * u[i] + v[i] * v[i]);
+        if !r.is_finite() {
+            return false;
+        }
+        if r > span {
+            span = r;
+        }
+    }
+    if m == 1 || span <= 1.0e-12 {
+        let r_each = w_tot / (m as f64);
+        for k in reactions.iter_mut().take(m) {
+            *k = r_each;
+        }
+        return r_each.is_finite();
+    }
+
+    let mut un = [0.0f64; MAX_NODES];
+    let mut vn = [0.0f64; MAX_NODES];
+    for i in 0..m {
+        un[i] = u[i] / span;
+        vn[i] = v[i] / span;
+    }
+    let xc = x_com / span;
+    let yc = y_com / span;
+
+    let eval_2d = |th: [f64; 3]| -> (f64, [f64; 3], [[f64; 3]; 3]) {
+        let (a, bx, by) = (th[0], th[1], th[2]);
+        let mut phi = -(a + bx * xc + by * yc);
+        let mut g = [-1.0, -xc, -yc];
+        let mut h = [[0.0f64; 3]; 3];
+        for i in 0..m {
+            let s = a + bx * un[i] + by * vn[i];
+            if s > 0.0 {
+                phi += 0.5 * s * s;
+                g[0] += s;
+                g[1] += s * un[i];
+                g[2] += s * vn[i];
+                h[0][0] += 1.0;
+                h[0][1] += un[i];
+                h[0][2] += vn[i];
+                h[1][1] += un[i] * un[i];
+                h[1][2] += un[i] * vn[i];
+                h[2][2] += vn[i] * vn[i];
+            }
+        }
+        h[1][0] = h[0][1];
+        h[2][0] = h[0][2];
+        h[2][1] = h[1][2];
+        (phi, g, h)
+    };
+
+    let mut th = [1.0 / (m as f64), 0.0, 0.0];
+    let mut conv_2d = false;
+    for _ in 0..64 {
+        let (phi, g, h) = eval_2d(th);
+        let gn = sqrt_nonneg_exact(g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
+        if !phi.is_finite() || !gn.is_finite() {
+            break;
+        }
+        if gn <= 1.0e-11 {
+            conv_2d = true;
+            break;
+        }
+        let mut step = None;
+        for lam in [0.0, 1.0e-12, 1.0e-9, 1.0e-6, 1.0e-4, 1.0e-2, 1.0e-1, 1.0] {
+            let mut hd = h;
+            hd[0][0] += lam;
+            hd[1][1] += lam;
+            hd[2][2] += lam;
+            if let Some(d) = solve_3x3_linear(hd, [-g[0], -g[1], -g[2]]) {
+                let slope = d[0] * g[0] + d[1] * g[1] + d[2] * g[2];
+                if slope.is_finite() && slope < -1.0e-18 * gn {
+                    step = Some(d);
+                    break;
+                }
+            }
+        }
+        let Some(d) = step else {
+            break;
+        };
+        let dg = d[0] * g[0] + d[1] * g[1] + d[2] * g[2];
+        let mut alpha = 1.0f64;
+        let mut accepted = false;
+        for _ in 0..40 {
+            let cand = [
+                th[0] + alpha * d[0],
+                th[1] + alpha * d[1],
+                th[2] + alpha * d[2],
+            ];
+            let max_c = cand[0].abs().max(cand[1].abs()).max(cand[2].abs());
+            if max_c.is_finite() && max_c <= 1.0e8 {
+                let (phi_c, _, _) = eval_2d(cand);
+                if phi_c.is_finite() && phi_c <= phi + 1.0e-4 * alpha * dg {
+                    th = cand;
+                    accepted = true;
+                    break;
+                }
+            }
+            alpha *= 0.5;
+        }
+        if !accepted {
+            break;
+        }
+    }
+
+    if conv_2d {
+        let mut sum_f = 0.0f64;
+        let mut cx = 0.0f64;
+        let mut cy = 0.0f64;
+        for i in 0..m {
+            let fi = (th[0] + th[1] * un[i] + th[2] * vn[i]).max(0.0);
+            reactions[i] = w_tot * fi;
+            sum_f += fi;
+            cx += fi * un[i];
+            cy += fi * vn[i];
+        }
+        let m_res = sqrt_nonneg_exact((xc - cx) * (xc - cx) + (yc - cy) * (yc - cy));
+        if sum_f.is_finite()
+            && (sum_f - 1.0).abs() <= 1.0e-9
+            && m_res.is_finite()
+            && m_res <= 1.0e-9
+        {
+            return true;
+        }
+    }
+
+    // Collinear or boundary/exterior hull projection fallback: minimize moment residual to conv,
+    // breaking ties by minimum equal-stiffness elastic energy 0.5 * sum f_i^2.
+    let mut best_d2 = f64::INFINITY;
+    let mut best_e = f64::INFINITY;
+    let mut best_f = [0.0f64; MAX_NODES];
+    let mut has_best = false;
+    let tol_d2 = 1.0e-16;
+
+    for i in 0..m {
+        let dx_i = xc - un[i];
+        let dy_i = yc - vn[i];
+        let d2 = dx_i * dx_i + dy_i * dy_i;
+        let mut coinc_count = 0usize;
+        let mut f = [0.0f64; MAX_NODES];
+        for j in 0..m {
+            let du = un[j] - un[i];
+            let dv = vn[j] - vn[i];
+            if sqrt_nonneg_exact(du * du + dv * dv) <= 1.0e-12 {
+                coinc_count += 1;
+            }
+        }
+        if coinc_count == 0 {
+            continue;
+        }
+        let share = 1.0 / (coinc_count as f64);
+        let mut e = 0.0f64;
+        for j in 0..m {
+            let du = un[j] - un[i];
+            let dv = vn[j] - vn[i];
+            if sqrt_nonneg_exact(du * du + dv * dv) <= 1.0e-12 {
+                f[j] = share;
+                e += share * share;
+            }
+        }
+        if !has_best
+            || d2 < best_d2 - tol_d2
+            || ((d2 - best_d2).abs() <= tol_d2 && e < best_e - 1.0e-12)
+        {
+            best_d2 = d2;
+            best_e = e;
+            best_f = f;
+            has_best = true;
+        }
+    }
+
+    for i in 0..m {
+        for j in (i + 1)..m {
+            let dx = un[j] - un[i];
+            let dy = vn[j] - vn[i];
+            let l2 = dx * dx + dy * dy;
+            if l2 <= 1.0e-24 {
+                continue;
+            }
+            let t = ((xc - un[i]) * dx + (yc - vn[i]) * dy) / l2;
+            if t <= 0.0 || t >= 1.0 {
+                continue;
+            }
+            let px = un[i] + t * dx;
+            let py = vn[i] + t * dy;
+            let d2_seg = (xc - px) * (xc - px) + (yc - py) * (yc - py);
+            if has_best && d2_seg > best_d2 + tol_d2 {
+                continue;
+            }
+            let elen = sqrt_nonneg_exact(l2);
+            if elen <= 1.0e-12 {
+                continue;
+            }
+            let ex = dx / elen;
+            let ey = dy / elen;
+            let mut col = [0usize; MAX_NODES];
+            let mut sc = [0.0f64; MAX_NODES];
+            let mut n_col = 0usize;
+            let mut s_scale = 0.0f64;
+            for k in 0..m {
+                let dux = un[k] - un[i];
+                let duy = vn[k] - vn[i];
+                let perp = (dux * (-ey) + duy * ex).abs();
+                if perp <= 1.0e-9 {
+                    let s_val = dux * ex + duy * ey;
+                    col[n_col] = k;
+                    sc[n_col] = s_val;
+                    s_scale = s_scale.max(s_val.abs());
+                    n_col += 1;
+                }
+            }
+            if n_col < 2 || s_scale <= 1.0e-12 {
+                continue;
+            }
+            let mut sn = [0.0f64; MAX_NODES];
+            for idx_c in 0..n_col {
+                sn[idx_c] = sc[idx_c] / s_scale;
+            }
+            let st = (t * elen) / s_scale;
+            let mut a1 = 1.0 / (n_col as f64);
+            let mut b1 = 0.0f64;
+            let mut conv1 = false;
+            for _ in 0..40 {
+                let mut p1 = -(a1 + b1 * st);
+                let mut g0 = -1.0f64;
+                let mut g1 = -st;
+                let mut h00 = 0.0f64;
+                let mut h01 = 0.0f64;
+                let mut h11 = 0.0f64;
+                for idx_c in 0..n_col {
+                    let val = a1 + b1 * sn[idx_c];
+                    if val > 0.0 {
+                        p1 += 0.5 * val * val;
+                        g0 += val;
+                        g1 += val * sn[idx_c];
+                        h00 += 1.0;
+                        h01 += sn[idx_c];
+                        h11 += sn[idx_c] * sn[idx_c];
+                    }
+                }
+                let gn1 = sqrt_nonneg_exact(g0 * g0 + g1 * g1);
+                if !p1.is_finite() || !gn1.is_finite() {
+                    break;
+                }
+                if gn1 <= 1.0e-11 {
+                    conv1 = true;
+                    break;
+                }
+                let mut step1: Option<(f64, f64)> = None;
+                for lam in [0.0, 1.0e-12, 1.0e-9, 1.0e-6, 1.0e-3, 1.0e-1] {
+                    let h00d = h00 + lam;
+                    let h11d = h11 + lam;
+                    let det2 = h00d * h11d - h01 * h01;
+                    if det2.abs() > 1.0e-18 {
+                        let da = -(h11d * g0 - h01 * g1) / det2;
+                        let db = -(-h01 * g0 + h00d * g1) / det2;
+                        if da.is_finite() && db.is_finite() && da * g0 + db * g1 < 0.0 {
+                            step1 = Some((da, db));
+                            break;
+                        }
+                    }
+                }
+                let Some((da, db)) = step1 else {
+                    break;
+                };
+                let dg1 = da * g0 + db * g1;
+                let mut al = 1.0f64;
+                let mut acc1 = false;
+                for _ in 0..30 {
+                    let ca = a1 + al * da;
+                    let cb = b1 + al * db;
+                    if ca.abs().max(cb.abs()) <= 1.0e8 {
+                        let mut pc1 = -(ca + cb * st);
+                        for idx_c in 0..n_col {
+                            let val = (ca + cb * sn[idx_c]).max(0.0);
+                            pc1 += 0.5 * val * val;
+                        }
+                        if pc1.is_finite() && pc1 <= p1 + 1.0e-4 * al * dg1 {
+                            a1 = ca;
+                            b1 = cb;
+                            acc1 = true;
+                            break;
+                        }
+                    }
+                    al *= 0.5;
+                }
+                if !acc1 {
+                    break;
+                }
+            }
+            let mut f = [0.0f64; MAX_NODES];
+            if conv1 {
+                for idx_c in 0..n_col {
+                    f[col[idx_c]] = (a1 + b1 * sn[idx_c]).max(0.0);
+                }
+            } else {
+                f[i] = 1.0 - t;
+                f[j] = t;
+            }
+            let mut sum_f = 0.0f64;
+            let mut cx_f = 0.0f64;
+            let mut cy_f = 0.0f64;
+            let mut e_f = 0.0f64;
+            for k in 0..m {
+                sum_f += f[k];
+                cx_f += f[k] * un[k];
+                cy_f += f[k] * vn[k];
+                e_f += f[k] * f[k];
+            }
+            let d2_f = (xc - cx_f) * (xc - cx_f) + (yc - cy_f) * (yc - cy_f);
+            if sum_f.is_finite()
+                && (sum_f - 1.0).abs() <= 1.0e-9
+                && d2_f.is_finite()
+                && (!has_best
+                    || d2_f < best_d2 - tol_d2
+                    || ((d2_f - best_d2).abs() <= tol_d2 && e_f < best_e - 1.0e-12))
+            {
+                best_d2 = d2_f;
+                best_e = e_f;
+                best_f = f;
+                has_best = true;
+            }
+        }
+    }
+
+    if !has_best {
+        return false;
+    }
+    for i in 0..m {
+        reactions[i] = w_tot * best_f[i];
+        if !reactions[i].is_finite() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Computes the static unilateral normal reaction `N_root` (in N) borne by node 0
+/// (the root holdfast) on the bed plane `env.elevation_m` under buoyancy-net weights and
+/// equal-stiffness unilateral Winkler equilibrium across all active bed-contacting nodes
+/// (`<= 1 um` clearance) in the rigid-bed seated configuration (`dz_seat`).
+/// Static equilibrium acceptance uses the idealized unilateral Hertz rim-tipping bound
+/// `M_rim = sum_a R_a * r_{c,a}` for freely redistributable nonnegative pressure inside each
+/// circular contact disc of radius `r_{c,a} = min((3 * R_a * rad_a / (4 * E*))^(1/3), rad_a)`
+/// (whereas `r_c / 4` is the conservative affine elastic kern). Returns `0.0` when unseated,
+/// drooping, actively rebounding, non-finite, net-buoyant, or statically tipping (`dm > M_rim`).
+fn root_bed_normal_reaction_n_shifted(o: &Organism, env: &EnvCell, dz_seat: f64) -> f64 {
+    if !env.elevation_m.is_finite() || !env.sea_level_m.is_finite() || !dz_seat.is_finite() {
+        return 0.0;
+    }
+    let Some((_, _, z_lowest_raw)) = organism_root_and_lowest_geometry(o) else {
+        return 0.0;
+    };
+    let elev = env.elevation_m;
+    let wet = elev < env.sea_level_m;
+    let dz_eff = if dz_seat != 0.0 {
+        dz_seat
+    } else if z_lowest_raw < elev {
+        elev - z_lowest_raw
+    } else {
+        0.0
+    };
+    if !dz_eff.is_finite() {
+        return 0.0;
+    }
+
+    let mut px = [0.0f64; MAX_NODES];
+    let mut py = [0.0f64; MAX_NODES];
+    let mut pz = [0.0f64; MAX_NODES];
+    let mut rad = [0.0f64; MAX_NODES];
+    let mut w = [0.0f64; MAX_NODES];
+    let mut n = 0usize;
+
+    if !o.mechanics.pos.is_empty() {
+        let n_m = o.mechanics.pos.len();
+        if n_m == 0
+            || n_m > MAX_NODES
+            || o.mechanics.radii.len() != n_m
+            || o.mechanics.mass.len() != n_m
+            || !o.mechanics.last_contact_normal_n.is_finite()
+        {
+            return 0.0;
+        }
+        if !o.sessile_anchored
+            && o.nodes > 1
+            && o.expr.muscle > 0.02
+            && o.mechanics.last_contact_normal_n <= 0.0
+        {
+            return 0.0;
+        }
+        for k in 0..n_m {
+            let p = o.mechanics.pos[k];
+            let rk = o.mechanics.radii[k];
+            let mk = o.mechanics.mass[k];
+            let pz_k = p[2] + dz_eff;
+            if !p[0].is_finite()
+                || !p[1].is_finite()
+                || !pz_k.is_finite()
+                || !rk.is_finite()
+                || rk <= 0.0
+                || !mk.is_finite()
+                || mk <= 0.0
+            {
+                return 0.0;
+            }
+            let r0 = o
+                .graph
+                .nodes
+                .get(k)
+                .map(|nd| nd.radius_m)
+                .filter(|r| r.is_finite() && *r > 0.0)
+                .unwrap_or(rk);
+            let vol_k = (4.0 / 3.0) * std::f64::consts::PI * r0 * r0 * r0;
+            let f_sub_k = if wet {
+                mechanics::sphere_submerged_fraction(pz_k, rk, env.sea_level_m)
+            } else {
+                0.0
+            };
+            let f_b_k = mechanics::buoyancy(1025.0, vol_k, f_sub_k, 9.81)
+                + mechanics::buoyancy(1.225, vol_k, 1.0 - f_sub_k, 9.81);
+            px[k] = p[0];
+            py[k] = p[1];
+            pz[k] = pz_k;
+            rad[k] = rk;
+            w[k] = mk * 9.81 - f_b_k;
+            if !w[k].is_finite() {
+                return 0.0;
+            }
+        }
+        n = n_m;
+    }
+
+    if n == 0 {
+        if !o.last_vz_ms.is_finite() || (!o.sessile_anchored && o.last_vz_ms > 1.0e-9) {
+            return 0.0;
+        }
+        let Some((z_root_raw, r_root, _)) = organism_root_and_lowest_geometry(o) else {
+            return 0.0;
+        };
+        if o.nodes > 1 && o.graph.nodes.len() > 1 {
+            let n_b = o.nodes.min(o.graph.nodes.len()).min(MAX_NODES);
+            let cy = libm::cos(o.heading_rad);
+            let sy = libm::sin(o.heading_rad);
+            let mut min_k_bot = f64::INFINITY;
+            for k in 0..n_b {
+                let bot = o.graph.nodes[k].rest[2] - o.graph.nodes[k].radius_m;
+                if bot < min_k_bot {
+                    min_k_bot = bot;
+                }
+            }
+            let dz_shift = ((o.position[2] - r_root) - min_k_bot) + dz_eff;
+            if !dz_shift.is_finite() {
+                return 0.0;
+            }
+            for k in 0..n_b {
+                let nd = &o.graph.nodes[k];
+                let rk = nd.radius_m;
+                let rx = nd.rest[0];
+                let ry = nd.rest[1];
+                let pz_k = nd.rest[2] + dz_shift;
+                let vol_k = (4.0 / 3.0) * std::f64::consts::PI * rk * rk * rk;
+                let density_k = mechanics::tissue_density_kg_m3(&nd.tissue, nd.mineral);
+                let mk = (density_k * vol_k).max(1e-12);
+                let f_sub_k = if wet {
+                    mechanics::sphere_submerged_fraction(pz_k, rk, env.sea_level_m)
+                } else {
+                    0.0
+                };
+                let f_b_k = mechanics::buoyancy(1025.0, vol_k, f_sub_k, 9.81)
+                    + mechanics::buoyancy(1.225, vol_k, 1.0 - f_sub_k, 9.81);
+                px[k] = cy * rx - sy * ry;
+                py[k] = sy * rx + cy * ry;
+                pz[k] = pz_k;
+                rad[k] = rk;
+                w[k] = mk * 9.81 - f_b_k;
+                if !px[k].is_finite() || !py[k].is_finite() || !pz[k].is_finite() || !w[k].is_finite()
+                {
+                    return 0.0;
+                }
+            }
+            n = n_b;
+        } else {
+            let z_root_seated = z_root_raw + dz_eff;
+            if !z_root_seated.is_finite()
+                || node_bed_clearance_le_1um(z_root_seated, r_root, elev) != Some(true)
+            {
+                return 0.0;
+            }
+            let (density, r_eq) = o.live_density_and_radius_m();
+            let f_sub = if wet {
+                mechanics::sphere_submerged_fraction(z_root_seated, r_root, env.sea_level_m)
+            } else {
+                0.0
+            };
+            let rho_med = 1025.0 * f_sub + 1.225 * (1.0 - f_sub);
+            let w_single = (density - rho_med)
+                * (4.0 / 3.0)
+                * std::f64::consts::PI
+                * r_eq
+                * r_eq
+                * r_eq
+                * 9.81;
+            return if w_single.is_finite() && w_single > 0.0 {
+                w_single
+            } else {
+                0.0
+            };
+        }
+    }
+
+    if n == 0
+        || node_bed_clearance_le_1um(pz[0], rad[0], elev) != Some(true)
+        || (pz[0] - rad[0]) - (z_lowest_raw + dz_eff) > 1.0e-6
+    {
+        return 0.0;
+    }
+
+    let mut w_tot = 0.0f64;
+    let mut mx = 0.0f64;
+    let mut my = 0.0f64;
+    let x0 = px[0];
+    let y0 = py[0];
+    for k in 0..n {
+        w_tot += w[k];
+        mx += w[k] * (px[k] - x0);
+        my += w[k] * (py[k] - y0);
+    }
+    if !w_tot.is_finite() || w_tot <= 0.0 || !mx.is_finite() || !my.is_finite() {
+        return 0.0;
+    }
+
+    let mut active = [0usize; MAX_NODES];
+    let mut u_act = [0.0f64; MAX_NODES];
+    let mut v_act = [0.0f64; MAX_NODES];
+    active[0] = 0;
+    u_act[0] = 0.0;
+    v_act[0] = 0.0;
+    let mut m_a = 1usize;
+    for k in 1..n {
+        if node_bed_clearance_le_1um(pz[k], rad[k], elev) == Some(true) {
+            active[m_a] = k;
+            u_act[m_a] = px[k] - x0;
+            v_act[m_a] = py[k] - y0;
+            m_a += 1;
+        }
+    }
+
+    let mut reactions = [0.0f64; MAX_NODES];
+    if !solve_equal_stiffness_winkler_unilateral(
+        &u_act[..m_a],
+        &v_act[..m_a],
+        w_tot,
+        mx,
+        my,
+        &mut reactions,
+    ) {
+        return 0.0;
+    }
+
+    let mut sum_r = 0.0f64;
+    let mut sum_rx = 0.0f64;
+    let mut sum_ry = 0.0f64;
+    let mut m_cap = 0.0f64;
+    for a_idx in 0..m_a {
+        let raw_r = reactions[a_idx];
+        if !raw_r.is_finite() {
+            return 0.0;
+        }
+        let r_a = raw_r.max(0.0);
+        let rk = rad[active[a_idx]];
+        sum_r += r_a;
+        sum_rx += r_a * u_act[a_idx];
+        sum_ry += r_a * v_act[a_idx];
+        if r_a > 0.0 {
+            let rc_a = cbrt_exact((3.0 * r_a * rk) / (4.0 * HOLDFAST_E_STAR_PA)).min(rk);
+            if !rc_a.is_finite() {
+                return 0.0;
+            }
+            m_cap += r_a * rc_a;
+        }
+    }
+    if !sum_r.is_finite() || (sum_r - w_tot).abs() > 1.0e-9 * w_tot {
+        return 0.0;
+    }
+    let dmx = mx - sum_rx;
+    let dmy = my - sum_ry;
+    let dm = sqrt_nonneg_exact(dmx * dmx + dmy * dmy);
+    if !dm.is_finite() || !m_cap.is_finite() || dm > m_cap + 1.0e-12 * w_tot * rad[0] {
+        return 0.0;
+    }
+    reactions[0].max(0.0)
+}
+
+/// Computes the static unilateral normal reaction `N_root` (in N) borne by node 0
+/// (the root holdfast) on the bed plane `env.elevation_m` under buoyancy-net weights and
+/// equal-stiffness unilateral Winkler equilibrium across all active bed-contacting nodes
+/// (`<= 1 um` clearance).
+pub fn root_bed_normal_reaction_n(o: &Organism, env: &EnvCell) -> f64 {
+    root_bed_normal_reaction_n_shifted(o, env, 0.0)
+}
+
+fn holdfast_hertz_formation_area_m2_shifted(
+    o: &Organism,
+    env: &EnvCell,
+    dz_seat: f64,
+) -> Option<f64> {
+    if o.land.is_some()
+        || !env.elevation_m.is_finite()
+        || !env.sea_level_m.is_finite()
+        || !dz_seat.is_finite()
+        || env.elevation_m >= env.sea_level_m
+    {
+        return None;
+    }
+    let root_adh_tissue = o
+        .graph
+        .nodes
+        .first()
+        .map_or(0.0, |nd| nd.tissue[development::tissue::ADH]);
+    let a = o.expr.adhesion.min(root_adh_tissue).clamp(0.0, 1.0);
+    if !a.is_finite() || a <= 0.0 {
+        return None;
+    }
+    let (_, r_root, _) = organism_root_and_lowest_geometry(o)?;
+    if !r_root.is_finite() || r_root <= 0.0 {
+        return None;
+    }
+    let n_bed = root_bed_normal_reaction_n_shifted(o, env, dz_seat);
+    if !n_bed.is_finite() || n_bed <= 0.0 {
+        return None;
+    }
+    let rc_raw = cbrt_exact((3.0 * n_bed * r_root) / (4.0 * HOLDFAST_E_STAR_PA));
+    if !rc_raw.is_finite() || rc_raw <= 0.0 {
+        return None;
+    }
+    let rc = rc_raw.min(r_root);
+    let a_b = std::f64::consts::PI * rc * rc;
+    if a_b.is_finite() && a_b > 0.0 {
+        Some(a_b)
+    } else {
+        None
+    }
+}
+
+/// Computes the Hertzian plaque bond formation area `A_b = pi * r_c^2` (with `r_c` capped at `r_root`)
+/// required for initial wet holdfast attachment under local bed normal reaction `N_root`.
+pub fn holdfast_hertz_formation_area_m2(o: &Organism, env: &EnvCell) -> Option<f64> {
+    holdfast_hertz_formation_area_m2_shifted(o, env, 0.0)
+}
+
+/// Evaluates Part C2 wet benthic holdfast shear/moment load ratio `(F_max_N, ratio)` for a given
+/// cemented plaque area `a_b` (in m^2).
+pub fn holdfast_wet_load_ratio_for_area(
+    o: &Organism,
+    env: &EnvCell,
+    a_b: f64,
+) -> Option<(f64, f64)> {
+    if o.land.is_some()
+        || !env.elevation_m.is_finite()
+        || !env.sea_level_m.is_finite()
+        || env.elevation_m >= env.sea_level_m
+    {
+        return None;
+    }
+    if !a_b.is_finite() || a_b <= 0.0 {
+        return None;
+    }
+    let root_adh_tissue = o
+        .graph
+        .nodes
+        .first()
+        .map_or(0.0, |nd| nd.tissue[development::tissue::ADH]);
+    let a = o.expr.adhesion.min(root_adh_tissue).clamp(0.0, 1.0);
+    if !a.is_finite() || a <= 0.0 {
+        return None;
+    }
+    let (_, r_root, _) = organism_root_and_lowest_geometry(o)?;
+    if !r_root.is_finite() || r_root <= 0.0 {
+        return None;
+    }
+    let rc = sqrt_nonneg_exact(a_b / std::f64::consts::PI);
+    if !rc.is_finite() || rc <= 0.0 {
+        return None;
+    }
+    let f_max = HOLDFAST_TAU_STAR_PA * a * a_b;
+    if !f_max.is_finite() || f_max <= 0.0 {
+        return None;
+    }
+    let canopy_h = o.canopy_height_m().max(0.0);
+    let h_cp = (0.5 * canopy_h).max(r_root);
+    let u_vec = local_water_current_3d(env, env.elevation_m + h_cp);
+    let u = sqrt_nonneg_exact(u_vec[0] * u_vec[0] + u_vec[1] * u_vec[1] + u_vec[2] * u_vec[2]);
+    let n_act = o.nodes.min(o.graph.nodes.len()).max(1);
+    let mut a_proj = 0.0f64;
+    if !o.mechanics.radii.is_empty() {
+        let nm = n_act.min(o.mechanics.radii.len());
+        for k in 0..nm {
+            let rk = o.mechanics.radii[k].max(1e-4);
+            a_proj += std::f64::consts::PI * rk * rk;
+        }
+    } else if !o.graph.nodes.is_empty() {
+        for nd in o.graph.nodes.iter().take(n_act) {
+            let rk = nd.radius_m.max(1e-4);
+            a_proj += std::f64::consts::PI * rk * rk;
+        }
+    } else {
+        a_proj = std::f64::consts::PI * r_root * r_root;
+    }
+    let (_, r_eq) = o.live_density_and_radius_m();
+    let f_hydro = 0.5 * 1025.0 * 1.2 * a_proj * u * u
+        + 6.0 * std::f64::consts::PI * 1.0e-3 * r_eq.max(1e-4) * u;
+    let f_act = if o.nodes > 1 && o.expr.muscle > 0.02 && o.expr.neural > 1e-4 && o.atp_uj > 0 {
+        let cmd = o.action_vec[0]
+            .abs()
+            .max(o.action_vec[1].abs())
+            .max(o.force.abs());
+        0.02 * o.expr.muscle * ((o.nodes - 1) as f64) * cmd
+    } else {
+        0.0
+    };
+    let l_act = (0.5 * o.optical_span_m().max(0.0)).max(r_root);
+    let f_moment = (f_hydro * h_cp + f_act * l_act) / (0.5 * rc);
+    let ratio = (f_hydro + f_act + f_moment) / f_max;
+    if ratio.is_finite() {
+        Some((f_max, ratio))
+    } else {
+        None
+    }
+}
+
+/// Evaluates Part C2 wet benthic holdfast Hertz contact capacity `(F_max_N, load_ratio)`:
+/// anchored organisms test their persisted plaque area (`holdfast_bond_area_m2`, or legacy
+/// fallback only when `holdfast_legacy_retention` is set); unanchored candidates compute fresh
+/// formation area strictly from current bed normal reaction `root_bed_normal_reaction_n`.
+pub fn holdfast_wet_load_ratio(o: &Organism, env: &EnvCell) -> Option<(f64, f64)> {
+    let a_b = if o.sessile_anchored {
+        if o.holdfast_bond_area_m2.is_finite() && o.holdfast_bond_area_m2 > 0.0 {
+            o.holdfast_bond_area_m2
+        } else if o.holdfast_legacy_retention {
+            if let Some(a_strict) = holdfast_hertz_formation_area_m2(o, env) {
+                a_strict
+            } else {
+                let r_root = organism_root_and_lowest_geometry(o)
+                    .map(|g| g.1)
+                    .unwrap_or_else(|| o.root_r_p_fast());
+                if !r_root.is_finite() || r_root <= 0.0 {
+                    return None;
+                }
+                let n_bed = destination_bed_contact_force_n(
+                    o,
+                    env,
+                    o.position[2],
+                    o.position[2],
+                    r_root,
+                );
+                if !n_bed.is_finite() || n_bed <= 0.0 {
+                    return None;
+                }
+                let rc = cbrt_exact((3.0 * n_bed * r_root) / (4.0 * HOLDFAST_E_STAR_PA)).min(r_root);
+                if !rc.is_finite() || rc <= 0.0 {
+                    return None;
+                }
+                std::f64::consts::PI * rc * rc
+            }
+        } else {
+            holdfast_hertz_formation_area_m2(o, env)?
+        }
+    } else {
+        holdfast_hertz_formation_area_m2(o, env)?
+    };
+    holdfast_wet_load_ratio_for_area(o, env, a_b)
+}
+
+#[inline]
+fn enforce_anchored_bed_seating(o: &mut Organism, env: &EnvCell, try_accrete_wet_bond: bool) {
+    if !o.sessile_anchored || !env.elevation_m.is_finite() {
+        return;
+    }
+    let Some((z_root, r_root, z_lowest_bot)) = organism_root_and_lowest_geometry(o) else {
+        release_organism_anchor(o);
+        return;
+    };
+    let dz_bed = env.elevation_m - z_lowest_bot;
+    if !dz_bed.is_finite()
+        || node_bed_clearance_le_1um(z_root + dz_bed, r_root, env.elevation_m) != Some(true)
+    {
+        release_organism_anchor(o);
+        return;
+    }
+    if dz_bed.abs() > 1.0e-12 {
+        o.position[2] += dz_bed;
+        if !o.mechanics.pos.is_empty() {
+            o.mechanics.translate([0.0, 0.0, dz_bed]);
+        }
+    }
+    if try_accrete_wet_bond
+        && o.land.is_none()
+        && env.sea_level_m.is_finite()
+        && env.elevation_m < env.sea_level_m
+        && !o.holdfast_legacy_retention
+    {
+        if let Some(a_now) = holdfast_hertz_formation_area_m2(o, env) {
+            o.holdfast_bond_area_m2 = o.holdfast_bond_area_m2.max(a_now);
+        }
     }
 }
 
@@ -5651,6 +6645,8 @@ pub struct Organism {
     pub(crate) dry_frac_acc: f64,
     pub(crate) rain_frac_acc: f64,
     pub terrestrial_ticks: u64,
+    pub holdfast_bond_area_m2: f64,
+    pub holdfast_legacy_retention: bool,
 }
 
 impl Organism {
@@ -5769,6 +6765,8 @@ impl Organism {
             dry_frac_acc: 0.0,
             rain_frac_acc: 0.0,
             terrestrial_ticks: 0,
+            holdfast_bond_area_m2: 0.0,
+            holdfast_legacy_retention: false,
             bed_disp_acc: 0.0,
             bed_patch_mask: 0,
             last_vz_ms: 0.0,
@@ -6237,7 +7235,7 @@ impl Organism {
     }
 
     #[inline(always)]
-    fn root_r_p_fast(&self) -> f64 {
+    pub fn root_r_p_fast(&self) -> f64 {
         if self.cached_biomech_valid
             && self.cached_density_key.1 == self.graph.revision
             && self.cached_density_key.2 == self.graph.nodes.len()
@@ -7323,6 +8321,391 @@ pub mod legacy_v3 {
                 force_serial_p6_fallback: false,
             };
             (life, notes)
+        }
+    }
+}
+
+/// Binary-compatible bincode layout for format v6/v7 checkpoints prior to Step 1p3-C2
+/// (`Organism` without `holdfast_bond_area_m2` and `holdfast_legacy_retention`).
+pub mod legacy_v7 {
+    use super::*;
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    pub struct LifeV7 {
+        pub seed: u64,
+        pub mutations_enabled: bool,
+        pub mutation_rate: f64,
+        pub photon_ratio: f64,
+        pub detritus_ratio: f64,
+        pub depletion_radius_m: f64,
+        pub compat_threshold: f64,
+        pub organisms: Vec<crate::organism_wire::OrganismV7>,
+        pub sessile_flora: FloraVec,
+        pub spores: Vec<DormantSpore>,
+        pub props: PropArena,
+        pub acoustic_grid: AcousticFvmGrid,
+        pub cell_detritus: Vec<i64>,
+        #[serde(default = "default_zero_cells")]
+        pub cell_pom: Vec<i64>,
+        #[serde(default = "default_zero_cells")]
+        pub cell_labile: Vec<i64>,
+        #[serde(default = "default_zero_patch_cells")]
+        pub cell_labile_patches: Vec<[i64; PATCH_COUNT]>,
+        #[serde(default)]
+        pub pending_pelagic_claims: Vec<PelagicClaim>,
+        #[serde(default = "default_one_u64")]
+        pub next_agg_id: u64,
+        #[serde(default = "default_zero_cells_f64")]
+        pub cell_remin_acc: Vec<f64>,
+        #[serde(default = "default_zero_cells_f64")]
+        pub cell_reexpose_acc: Vec<f64>,
+        #[serde(default)]
+        pub aggregates: Vec<SinkingAggregate>,
+        pub cell_depletion: Vec<f64>,
+        #[serde(default = "default_transmittance")]
+        pub cell_transmittance: Vec<f64>,
+        pub recent_deaths: VecDeque<DeathRecord>,
+        #[serde(default)]
+        pub pending_deaths: Vec<DeathRecord>,
+        pub lineage_log: VecDeque<LineageRecord>,
+        pub mutations: u64,
+        pub births: u64,
+        pub sexual_births: u64,
+        pub deaths: u64,
+        pub predation_deaths: u64,
+        pub gross_fixed: u64,
+        pub respired: u64,
+        pub fermented: u64,
+        pub ingested: u64,
+        #[serde(default)]
+        pub pelagic_detritus_ingested: u64,
+        #[serde(default)]
+        pub bed_detritus_ingested: u64,
+        #[serde(default)]
+        pub prey_ingested: u64,
+        #[serde(default)]
+        pub bed_remineralized: u64,
+        #[serde(default)]
+        pub bed_remin_heat_uj: i128,
+        pub spent_uj: i128,
+        pub respiratory_heat_uj: i128,
+        pub photo_carbon: u64,
+        pub chemo_carbon: u64,
+        pub autotrophic_respired: f64,
+        pub npp_last_interval: f64,
+        pub gross_photo_last_interval: u64,
+        pub abiogenesis_events: u64,
+        pub regeneration_events: u64,
+        #[serde(default)]
+        pub pred_attempts: u64,
+        #[serde(default)]
+        pub pred_contacts: u64,
+        #[serde(default)]
+        pub pred_penetrations: u64,
+        #[serde(default)]
+        pub pred_bites: u64,
+        #[serde(default)]
+        pub pred_contact_bite_power_sum: f64,
+        #[serde(default)]
+        pub pred_contact_thresh_sum: f64,
+        #[serde(default)]
+        pub pred_contact_gut_sum: f64,
+        #[serde(default)]
+        pub pred_contact_neural_sum: f64,
+        #[serde(default)]
+        pub pred_failed_bite_atp_uj: u64,
+        #[serde(default)]
+        pub cap_denied_births: u64,
+        #[serde(default)]
+        pub cap_denied_distinct_ticks: u64,
+        #[serde(default)]
+        pub cap_denied_vacant_slots: u64,
+        #[serde(default)]
+        pub spore_cap_denied: u64,
+        pub next_id: u64,
+        pub next_flora_id: u32,
+        #[serde(default)]
+        pub scratch_tau_col: Vec<f64>,
+        #[serde(default = "default_zero_tau_bins")]
+        pub scratch_col_tau_bins: Vec<[f64; N_LIGHT_BINS]>,
+        #[serde(default)]
+        pub land_colonization_events: u64,
+        #[serde(default)]
+        pub land_births: u64,
+    }
+
+    impl LifeV7 {
+        pub fn from_life(life: &Life) -> Self {
+            Self {
+                seed: life.seed,
+                mutations_enabled: life.mutations_enabled,
+                mutation_rate: life.mutation_rate,
+                photon_ratio: life.photon_ratio,
+                detritus_ratio: life.detritus_ratio,
+                depletion_radius_m: life.depletion_radius_m,
+                compat_threshold: life.compat_threshold,
+                organisms: life
+                    .organisms
+                    .iter()
+                    .map(crate::organism_wire::OrganismV7::from_organism)
+                    .collect(),
+                sessile_flora: life.sessile_flora.clone(),
+                spores: life.spores.clone(),
+                props: life.props.clone(),
+                acoustic_grid: life.acoustic_grid.clone(),
+                cell_detritus: life.cell_detritus.clone(),
+                cell_pom: life.cell_pom.clone(),
+                cell_labile: life.cell_labile.clone(),
+                cell_labile_patches: life.cell_labile_patches.clone(),
+                pending_pelagic_claims: life.pending_pelagic_claims.clone(),
+                next_agg_id: life.next_agg_id,
+                cell_remin_acc: life.cell_remin_acc.clone(),
+                cell_reexpose_acc: life.cell_reexpose_acc.clone(),
+                aggregates: life.aggregates.clone(),
+                cell_depletion: life.cell_depletion.clone(),
+                cell_transmittance: life.cell_transmittance.clone(),
+                recent_deaths: life.recent_deaths.clone(),
+                pending_deaths: life.pending_deaths.clone(),
+                lineage_log: life.lineage_log.clone(),
+                mutations: life.mutations,
+                births: life.births,
+                sexual_births: life.sexual_births,
+                deaths: life.deaths,
+                predation_deaths: life.predation_deaths,
+                gross_fixed: life.gross_fixed,
+                respired: life.respired,
+                fermented: life.fermented,
+                ingested: life.ingested,
+                pelagic_detritus_ingested: life.pelagic_detritus_ingested,
+                bed_detritus_ingested: life.bed_detritus_ingested,
+                prey_ingested: life.prey_ingested,
+                bed_remineralized: life.bed_remineralized,
+                bed_remin_heat_uj: life.bed_remin_heat_uj,
+                spent_uj: life.spent_uj,
+                respiratory_heat_uj: life.respiratory_heat_uj,
+                photo_carbon: life.photo_carbon,
+                chemo_carbon: life.chemo_carbon,
+                autotrophic_respired: life.autotrophic_respired,
+                npp_last_interval: life.npp_last_interval,
+                gross_photo_last_interval: life.gross_photo_last_interval,
+                abiogenesis_events: life.abiogenesis_events,
+                regeneration_events: life.regeneration_events,
+                pred_attempts: life.pred_attempts,
+                pred_contacts: life.pred_contacts,
+                pred_penetrations: life.pred_penetrations,
+                pred_bites: life.pred_bites,
+                pred_contact_bite_power_sum: life.pred_contact_bite_power_sum,
+                pred_contact_thresh_sum: life.pred_contact_thresh_sum,
+                pred_contact_gut_sum: life.pred_contact_gut_sum,
+                pred_contact_neural_sum: life.pred_contact_neural_sum,
+                pred_failed_bite_atp_uj: life.pred_failed_bite_atp_uj,
+                cap_denied_births: life.cap_denied_births,
+                cap_denied_distinct_ticks: life.cap_denied_distinct_ticks,
+                cap_denied_vacant_slots: life.cap_denied_vacant_slots,
+                spore_cap_denied: life.spore_cap_denied,
+                next_id: life.next_id,
+                next_flora_id: life.next_flora_id,
+                scratch_tau_col: life.scratch_tau_col.clone(),
+                scratch_col_tau_bins: life.scratch_col_tau_bins.clone(),
+                land_colonization_events: life.land_colonization_events,
+                land_births: life.land_births,
+            }
+        }
+
+        pub fn into_life_with_provenance(self) -> (Life, Vec<String>) {
+            let organisms: Vec<Organism> = self
+                .organisms
+                .into_iter()
+                .map(|o| o.into_organism())
+                .collect();
+            let life = Life {
+                seed: self.seed,
+                mutations_enabled: self.mutations_enabled,
+                mutation_rate: self.mutation_rate,
+                photon_ratio: self.photon_ratio,
+                detritus_ratio: self.detritus_ratio,
+                depletion_radius_m: self.depletion_radius_m,
+                compat_threshold: self.compat_threshold,
+                organisms,
+                sessile_flora: self.sessile_flora,
+                spores: self.spores,
+                props: self.props,
+                acoustic_grid: self.acoustic_grid,
+                cell_detritus: self.cell_detritus,
+                cell_pom: self.cell_pom,
+                cell_labile: self.cell_labile,
+                cell_labile_patches: self.cell_labile_patches,
+                pending_pelagic_claims: self.pending_pelagic_claims,
+                next_agg_id: self.next_agg_id,
+                cell_remin_acc: self.cell_remin_acc,
+                cell_reexpose_acc: self.cell_reexpose_acc,
+                aggregates: self.aggregates,
+                cell_depletion: self.cell_depletion,
+                cell_transmittance: self.cell_transmittance,
+                recent_deaths: self.recent_deaths,
+                pending_deaths: self.pending_deaths,
+                pending_death_origins: BTreeMap::new(),
+                lineage_log: self.lineage_log,
+                mutations: self.mutations,
+                births: self.births,
+                sexual_births: self.sexual_births,
+                deaths: self.deaths,
+                predation_deaths: self.predation_deaths,
+                gross_fixed: self.gross_fixed,
+                respired: self.respired,
+                fermented: self.fermented,
+                ingested: self.ingested,
+                pelagic_detritus_ingested: self.pelagic_detritus_ingested,
+                bed_detritus_ingested: self.bed_detritus_ingested,
+                prey_ingested: self.prey_ingested,
+                bed_remineralized: self.bed_remineralized,
+                bed_remin_heat_uj: self.bed_remin_heat_uj,
+                spent_uj: self.spent_uj,
+                respiratory_heat_uj: self.respiratory_heat_uj,
+                photo_carbon: self.photo_carbon,
+                chemo_carbon: self.chemo_carbon,
+                autotrophic_respired: self.autotrophic_respired,
+                npp_last_interval: self.npp_last_interval,
+                gross_photo_last_interval: self.gross_photo_last_interval,
+                abiogenesis_events: self.abiogenesis_events,
+                regeneration_events: self.regeneration_events,
+                pred_attempts: self.pred_attempts,
+                pred_contacts: self.pred_contacts,
+                pred_penetrations: self.pred_penetrations,
+                pred_bites: self.pred_bites,
+                pred_contact_bite_power_sum: self.pred_contact_bite_power_sum,
+                pred_contact_thresh_sum: self.pred_contact_thresh_sum,
+                pred_contact_gut_sum: self.pred_contact_gut_sum,
+                pred_contact_neural_sum: self.pred_contact_neural_sum,
+                pred_failed_bite_atp_uj: self.pred_failed_bite_atp_uj,
+                total_substep_guard_entries: 0,
+                total_substep_clamp_count: 0,
+                total_substep_nonfinite_recoveries: 0,
+                cap_denied_births: self.cap_denied_births,
+                cap_denied_distinct_ticks: self.cap_denied_distinct_ticks,
+                cap_denied_vacant_slots: self.cap_denied_vacant_slots,
+                spore_cap_denied: self.spore_cap_denied,
+                next_id: self.next_id,
+                next_flora_id: self.next_flora_id,
+                env_cache: Vec::new(),
+                env_cache_key: (u64::MAX, u64::MAX),
+                scratch_ranges: Vec::new(),
+                scratch_agg_ranges: Vec::new(),
+                scratch_agg_ranges_clean: false,
+                scratch_opt: Vec::new(),
+                scratch_em: Vec::new(),
+                scratch_em_ranges: Vec::new(),
+                scratch_costs: Vec::new(),
+                scratch_p5_pass1: Vec::new(),
+                scratch_p1_order: Vec::new(),
+                scratch_p1_split: Vec::new(),
+                scratch_epoch_sticky: EpochStickySlot::default(),
+                scratch_bk_cache: CachedBkLayout::default(),
+                scratch_p5_leg_all: Vec::new(),
+                scratch_p5_pel_all: Vec::new(),
+                scratch_p5_leg_octs: Vec::new(),
+                scratch_p5_leg_batches: Vec::new(),
+                scratch_p5_pel_quads: Vec::new(),
+                scratch_p5_pel_noweb: Vec::new(),
+                scratch_p5_pel_pairs: Vec::new(),
+                scratch_p5_leg_scalars: Vec::new(),
+                scratch_p5_pel_scalars: Vec::new(),
+                scratch_p5_leg_buckets: Vec::new(),
+                scratch_p5_pel_buckets: Vec::new(),
+                scratch_p5_pass2_tasks: Vec::new(),
+                scratch_p5b_claims: Vec::new(),
+                cell_geomag_world: Vec::new(),
+                scratch_dirty_opt_cells: Vec::new(),
+                scratch_dirty_em_cells: Vec::new(),
+                scratch_p1_em: Vec::new(),
+                scratch_drift_speed_valid: false,
+                scratch_active_vision: Vec::new(),
+                scratch_active_brains: Vec::new(),
+                scratch_par_col: Vec::new(),
+                scratch_par_grad: Vec::new(),
+                scratch_surf_par_grad: Vec::new(),
+                scratch_tau_col: self.scratch_tau_col,
+                scratch_col_tau_bins: self.scratch_col_tau_bins,
+                scratch_col_rad_balance: Vec::new(),
+                scratch_org_photons: Vec::new(),
+                scratch_flora_photons: Vec::new(),
+                scratch_agg_segs: Vec::new(),
+                scratch_agg_seg_ranges: Vec::new(),
+                scratch_agg_seg_ranges_clean: false,
+                scratch_bed_patch_grants: Vec::new(),
+                scratch_pel_grants: Vec::new(),
+                scratch_patch_reserved: Vec::new(),
+                scratch_dirty_patch_cells: Vec::new(),
+                scratch_tau_grad: Vec::new(),
+                scratch_det_grad: Vec::new(),
+                wet_grad_mask: Vec::new(),
+                scratch_elev_bits: Vec::new(),
+                wet_grad_w: Vec::new(),
+                wet_grad_len: Vec::new(),
+                max_nb_elev_m: Vec::new(),
+                scratch_par_bits: Vec::new(),
+                scratch_labile_cache: Vec::new(),
+                labile_patches_clean_tick: None,
+                labile_grad_dirty: true,
+                scratch_sea_bits: Vec::new(),
+                scratch_drift_speed: Vec::new(),
+                scratch_base_uv: Vec::new(),
+                scratch_canopy: CanopyScratch::default(),
+                scratch_uv_canopy: CanopyUvWorkspace::default(),
+                canopy_geom_epoch: 1,
+                scratch_eco_prep: Vec::new(),
+                scratch_uv_bits: Vec::new(),
+                scratch_sort_keys: Vec::new(),
+                scratch_sort_buf: Vec::new(),
+                scratch_p1_chunks: Vec::new(),
+                scratch_ep_bounds: Vec::new(),
+                scratch_np_prof: Vec::new(),
+                scratch_rem_o2: Vec::new(),
+                scratch_rem_co2: Vec::new(),
+                scratch_rem_h2s: Vec::new(),
+                scratch_rem_np: Vec::new(),
+                scratch_crowd: Vec::new(),
+                scratch_quiescent_flags: Vec::new(),
+                scratch_simple_grow_eligible: Vec::new(),
+                scratch_alive_mature_eligible: Vec::new(),
+                scratch_mature_candidates: Vec::new(),
+                scratch_pre_mature: Vec::new(),
+                scratch_cand_ranges: Vec::new(),
+                scratch_mated: Vec::new(),
+                flora_csr: FloraCellCsr::default(),
+                scratch_eco_org_ranges: Vec::new(),
+                scratch_cell_usable: Vec::new(),
+                scratch_cell_usable_temp_bits: Vec::new(),
+                scratch_np_cache_valid: false,
+                scratch_np_disabled_cache: false,
+                canopy_cache_valid: false,
+                orgs_sorted_hint: false,
+                cell_chem_deltas_clean: false,
+                cell_chem_deltas: Vec::new(),
+                disable_pelagic_pairing: false,
+                simd_mode: SimdMode::Auto,
+                cell_u_shear: Vec::new(),
+                np_strat_disabled: false,
+                track_stroke_telemetry: false,
+                last_step_paid_strokes: Vec::new(),
+                track_ecology_ledger: false,
+                last_step_external_losses: Vec::new(),
+                last_step_births: Vec::new(),
+                last_step_cap_denied: Vec::new(),
+                last_step_lifecycle_stages: Vec::new(),
+                last_step_patho_death_stages: Vec::new(),
+                profile_xpbd_enabled: false,
+                profile_xpbd: XpbdBreakdown::default(),
+                profile_p1_diag_enabled: false,
+                profile_p1_diag: Pass1Diag::default(),
+                disable_xpbd_epoch_fuse: false,
+                has_land_hint: None,
+                land_colonization_events: self.land_colonization_events,
+                land_births: self.land_births,
+                #[cfg(test)]
+                force_serial_p6_fallback: false,
+            };
+            (life, Vec::new())
         }
     }
 }
@@ -12326,7 +13709,11 @@ impl Life {
         LifeMetrics {
             population: self.individual_count(),
             sessile_count: self.sessile_flora.len()
-                + self.organisms.iter().filter(|o| o.modal_sway.is_some()).count(),
+                + self
+                    .organisms
+                    .iter()
+                    .filter(|o| o.sessile_anchored && o.modal_sway.is_some())
+                    .count(),
             spore_count: self.spores.len(),
             prop_count: self.props.props.len(),
             biomass: self.organic_total(),
@@ -12462,6 +13849,9 @@ impl Life {
             for o in &self.organisms {
                 if flora.len() >= MAX_FLORA {
                     break;
+                }
+                if !o.sessile_anchored {
+                    continue;
                 }
                 if let Some(f) = o.modal_sway.as_deref() {
                     flora.push(FloraWire {
@@ -12643,6 +14033,7 @@ impl Life {
                 && self.cell_labile.len() == CELLS
                 && self.cell_labile_patches.len() == CELLS;
             if !labile_fast_clean {
+                self.sanitize_modal_ownership();
                 self.ensure_labile_patches();
                 self.labile_grad_dirty = true;
             } else {
@@ -14054,58 +15445,73 @@ impl Life {
                             && cur_env.sea_level_m.is_finite()
                             && cur_env.elevation_m < cur_env.sea_level_m;
                         let mut dry_contact_known: Option<bool> = dry_contact_hint;
-                        if !o.sessile_anchored && o.expr.muscle < 0.08 && o.expr.adhesion >= 0.42 {
-                            if cur_elev_fin && !cur_env.sea_level_m.is_nan() {
-                                if on_wet_cell {
-                                    if (o.position[2] - cur_env.elevation_m) <= 0.12 {
-                                        o.sessile_anchored = true;
-                                        let dz_bed = if !o.mechanics.pos.is_empty() {
-                                            let n_m =
-                                                o.mechanics.pos.len().min(o.mechanics.radii.len());
-                                            let mut zlo = f64::INFINITY;
-                                            for k in 0..n_m {
-                                                let zk =
-                                                    o.mechanics.pos[k][2] - o.mechanics.radii[k];
-                                                if zk < zlo {
-                                                    zlo = zk;
-                                                }
-                                            }
-                                            if zlo.is_finite() {
-                                                cur_env.elevation_m - zlo
-                                            } else {
-                                                cur_env.elevation_m - o.position[2]
-                                            }
-                                        } else {
-                                            cur_env.elevation_m - o.position[2]
-                                        };
-                                        if dz_bed.is_finite() && dz_bed.abs() > 1e-12 {
-                                            let vz_prev = o.step_vel_ms[2];
-                                            o.position[2] += dz_bed;
-                                            if !o.mechanics.pos.is_empty() {
-                                                o.mechanics.translate([0.0, 0.0, dz_bed]);
-                                            }
-                                            o.last_vz_ms = (o.position[2] - o.step_p0[2]) / DT;
-                                            o.step_vel_ms[2] =
-                                                o.last_vz_ms.clamp(vz_prev.min(0.0), vz_prev.max(0.0));
-                                            let cur_flow =
-                                                local_water_current_3d(cur_env, o.position[2]);
-                                            let sx = o.step_vel_ms[0] - cur_flow[0];
-                                            let sy = o.step_vel_ms[1] - cur_flow[1];
-                                            let sz = o.step_vel_ms[2] - cur_flow[2];
-                                            o.fluid_slip_ms =
-                                                sqrt_nonneg_exact(sx * sx + sy * sy + sz * sz);
-                                        }
-                                        o.contact_force =
-                                            destination_bed_contact_force_n(
-                                                o,
-                                                cur_env,
-                                                o.position[2],
-                                                o.position[2],
-                                                o.root_r_p_fast(),
-                                            );
+                        if !o.sessile_anchored && cur_elev_fin && !cur_env.sea_level_m.is_nan() {
+                            if on_wet_cell {
+                                let wet_latch = if let Some((z_root, r_root, z_lowest_bot)) =
+                                    organism_root_and_lowest_geometry(o)
+                                {
+                                    let root_clr = exact_bed_clearance_m(
+                                        z_root,
+                                        r_root,
+                                        cur_env.elevation_m,
+                                    );
+                                    let dz_bed = cur_env.elevation_m - z_lowest_bot;
+                                    if root_clr.is_finite()
+                                        && root_clr <= 1.0e-6
+                                        && dz_bed.is_finite()
+                                        && node_bed_clearance_le_1um(
+                                            z_root + dz_bed,
+                                            r_root,
+                                            cur_env.elevation_m,
+                                        ) == Some(true)
+                                    {
+                                        holdfast_hertz_formation_area_m2_shifted(
+                                            o, cur_env, dz_bed,
+                                        )
+                                        .filter(|&a_b| {
+                                            holdfast_wet_load_ratio_for_area(o, cur_env, a_b)
+                                                .is_some_and(|(f_max, ratio)| {
+                                                    f_max > 0.0 && ratio <= 1.0
+                                                })
+                                        })
+                                        .map(|a_b| (a_b, dz_bed, r_root))
+                                    } else {
+                                        None
                                     }
                                 } else {
-                                    let has_dc0 = organism_has_dry_bed_contact(o, cur_env.elevation_m);
+                                    None
+                                };
+                                if let Some((a_b, dz_bed, r_root)) = wet_latch {
+                                    o.sessile_anchored = true;
+                                    o.holdfast_bond_area_m2 = a_b;
+                                    o.holdfast_legacy_retention = false;
+                                    if dz_bed.abs() > 1e-12 {
+                                        let vz_prev = o.step_vel_ms[2];
+                                        o.position[2] += dz_bed;
+                                        if !o.mechanics.pos.is_empty() {
+                                            o.mechanics.translate([0.0, 0.0, dz_bed]);
+                                        }
+                                        o.last_vz_ms = (o.position[2] - o.step_p0[2]) / DT;
+                                        o.step_vel_ms[2] =
+                                            o.last_vz_ms.clamp(vz_prev.min(0.0), vz_prev.max(0.0));
+                                        let cur_flow =
+                                            local_water_current_3d(cur_env, o.position[2]);
+                                        let sx = o.step_vel_ms[0] - cur_flow[0];
+                                        let sy = o.step_vel_ms[1] - cur_flow[1];
+                                        let sz = o.step_vel_ms[2] - cur_flow[2];
+                                        o.fluid_slip_ms =
+                                            sqrt_nonneg_exact(sx * sx + sy * sy + sz * sz);
+                                    }
+                                    o.contact_force = destination_bed_contact_force_n(
+                                        o,
+                                        cur_env,
+                                        o.position[2],
+                                        o.position[2],
+                                        r_root,
+                                    );
+                                }
+                            } else if o.expr.muscle < 0.08 && o.expr.adhesion >= 0.42 {
+                                let has_dc0 = organism_has_dry_bed_contact(o, cur_env.elevation_m);
                                     dry_contact_known = Some(has_dc0);
                                     if has_dc0 {
                                         let dry_clr =
@@ -14184,6 +15590,8 @@ impl Life {
                                             };
                                             if has_dc1 {
                                                 o.sessile_anchored = true;
+                                                o.holdfast_bond_area_m2 = 0.0;
+                                                o.holdfast_legacy_retention = false;
                                                 o.contact_force =
                                                     destination_bed_contact_force_n(
                                                         o,
@@ -14196,7 +15604,6 @@ impl Life {
                                         }
                                     }
                                 }
-                            }
                         }
                         if !o.contact_force.is_finite() || !cur_elev_fin {
                             o.contact_force = 0.0;
@@ -15264,7 +16671,6 @@ impl Life {
                             && o.nodes > 1
                             && o.expr.muscle > 0.02
                             && !o.sessile_anchored
-                            && o.modal_sway.is_none()
                         {
                             let (neural_rec, muscle_gain) = o.ensure_expr_cache();
                             let drive = o.action_vec[0] * neural_rec;
@@ -15329,7 +16735,45 @@ impl Life {
                                                 o.last_vz_ms = 0.0;
                                                 let c = o.step_old_cell;
                                                 let env = &cells[c];
-                                                let rooted = o.sessile_anchored || o.modal_sway.is_some();
+                                                if !o.sessile_anchored && o.modal_sway.is_some() {
+                                                    o.modal_sway = None;
+                                                }
+                                                let on_wet_cell_p5 = env.elevation_m.is_finite()
+                                                    && env.sea_level_m.is_finite()
+                                                    && env.elevation_m < env.sea_level_m;
+                                                if o.sessile_anchored && on_wet_cell_p5 {
+                                                    if !o.holdfast_legacy_retention
+                                                        && o.holdfast_bond_area_m2 == 0.0
+                                                    {
+                                                        if let Some(a_b) =
+                                                            holdfast_hertz_formation_area_m2(o, env)
+                                                                .filter(|&a| {
+                                                                    holdfast_wet_load_ratio_for_area(
+                                                                        o, env, a,
+                                                                    )
+                                                                    .is_some_and(|(f_max, ratio)| {
+                                                                        f_max > 0.0 && ratio <= 1.0
+                                                                    })
+                                                                })
+                                                        {
+                                                            o.holdfast_bond_area_m2 = a_b;
+                                                        } else {
+                                                            release_organism_anchor(o);
+                                                        }
+                                                    } else if !o.holdfast_legacy_retention
+                                                        && (!o.holdfast_bond_area_m2.is_finite()
+                                                            || o.holdfast_bond_area_m2 < 0.0)
+                                                    {
+                                                        release_organism_anchor(o);
+                                                    } else if !holdfast_wet_load_ratio(o, env)
+                                                        .is_some_and(|(f_max, ratio)| {
+                                                            f_max > 0.0 && ratio <= 1.0
+                                                        })
+                                                    {
+                                                        release_organism_anchor(o);
+                                                    }
+                                                }
+                                                let rooted = o.sessile_anchored;
                                                 if rooted && o.modal_sway.is_none() {
                                                     let t_r = if prof_xpbd { Some(std::time::Instant::now()) } else { None };
                                                     o.drift_speed_ms = 0.0;
@@ -15600,7 +17044,7 @@ impl Life {
                                     );
                                 }
                             } else {
-                                if let Some(flora) = o.modal_sway.as_deref_mut() {
+                                if let Some(flora) = o.modal_sway.as_deref_mut().filter(|_| rooted) {
                                 let t_r = if prof_xpbd { Some(std::time::Instant::now()) } else { None };
                                 o.force = 0.0;
                                 o.active_speed_ms = 0.0;
@@ -18668,7 +20112,6 @@ impl Life {
                     if o.land.is_some()
                         || o.biomass <= 0
                         || o.sessile_anchored
-                        || o.modal_sway.is_some()
                     {
                         continue;
                     }
@@ -19412,8 +20855,13 @@ impl Life {
                         let cc = o.cell % CELLS;
                         let env_c = cells[cc];
                         let on_land_c = env_c.elevation_m >= env_c.sea_level_m;
-                        let r_root = o.mechanics.radii.first().copied().unwrap_or(0.005).max(0.005);
-                        let bottom_z = (o.position[2] - r_root).max(env_c.elevation_m);
+                        let bottom_z = organism_root_and_lowest_geometry(o)
+                            .map(|(_, _, z_lo)| z_lo)
+                            .unwrap_or_else(|| {
+                                let r_fb = o.mechanics.radii.first().copied().unwrap_or(0.005).max(0.005);
+                                o.position[2] - r_fb
+                            })
+                            .max(env_c.elevation_m);
                         let end_contact_w = if on_land_c {
                             1.0
                         } else {
@@ -20183,7 +21631,7 @@ impl Life {
                             };
                             let acid = (1.5 - env.ocean_omega).max(0.0);
                             let fix_eff = (1.0 - 0.35 * acid).clamp(0.2, 1.0);
-                            let rooted_i = o.sessile_anchored || o.modal_sway.is_some();
+                            let rooted_i = o.sessile_anchored;
                             let z_above_bed_m = if o.position[2].is_finite()
                                 && env.elevation_m.is_finite()
                             {
@@ -21440,14 +22888,20 @@ impl Life {
                                 let o = &mut self.organisms[i];
                                 o.nodes = built_after.min(o.graph.nodes.len());
                                 o.graph_matches_genome = false;
+                                let mut need_cache = true;
                                 if !o.mechanics.pos.is_empty() {
+                                    let pre_len = o.mechanics.pos.len();
                                     o.sync_mechanics_on_terrain(
                                         local_water_current_3d(&env, o.position[2]),
                                         env.elevation_m >= env.sea_level_m,
                                     );
                                     o.mechanics.sync_node_masses(&o.graph);
+                                    need_cache = o.mechanics.pos.len() == pre_len;
                                 }
-                                o.refresh_biomech_cache();
+                                if need_cache {
+                                    o.refresh_biomech_cache();
+                                }
+                                enforce_anchored_bed_seating(o, &env, true);
                                 self.regeneration_events += r as u64;
                                 grew_nodes = true;
                                 canopy_dirty_after_rad = true;
@@ -21792,8 +23246,7 @@ impl Life {
                     let f_pi = 1.0 / (1.0 + 0.20 * uv_eff + 2.0 * par_excess * par_excess);
 
                     let absorbed_photons = self.scratch_org_photons[i];
-                    let rooted_i =
-                        self.organisms[i].sessile_anchored || self.organisms[i].modal_sway.is_some();
+                    let rooted_i = self.organisms[i].sessile_anchored;
                     let sh_transport = if on_land {
                         1.0
                     } else {
@@ -22354,14 +23807,20 @@ impl Life {
                                 let o = &mut self.organisms[i];
                                 o.nodes = built_after.min(o.graph.nodes.len());
                                 o.graph_matches_genome = false;
+                                let mut need_cache = true;
                                 if !o.mechanics.pos.is_empty() {
+                                    let pre_len = o.mechanics.pos.len();
                                     o.sync_mechanics_on_terrain(
                                         local_water_current_3d(&env, o.position[2]),
                                         env.elevation_m >= env.sea_level_m,
                                     );
                                     o.mechanics.sync_node_masses(&o.graph);
+                                    need_cache = o.mechanics.pos.len() == pre_len;
                                 }
-                                o.refresh_biomech_cache();
+                                if need_cache {
+                                    o.refresh_biomech_cache();
+                                }
+                                enforce_anchored_bed_seating(o, &env, true);
                                 self.regeneration_events += r as u64;
                                 grew_nodes = true;
                                 canopy_dirty_after_rad = true;
@@ -22407,15 +23866,18 @@ impl Life {
                             let env = cells[c];
                             o.nodes += 1;
                             let pre_len = o.mechanics.pos.len();
+                            let mut need_cache = true;
                             if pre_len > 0 {
                                 o.sync_mechanics_on_terrain(
                                     local_water_current_3d(&env, o.position[2]),
                                     env.elevation_m >= env.sea_level_m,
                                 );
+                                need_cache = o.mechanics.pos.len() == pre_len;
                             }
-                            if pre_len == 0 || o.mechanics.pos.len() == pre_len {
+                            if need_cache {
                                 o.refresh_biomech_cache();
                             }
+                            enforce_anchored_bed_seating(o, &env, true);
                             o.atp_uj -= SYNTHESIS_COST_UJ;
                             spent += SYNTHESIS_COST_UJ;
                             grown += 1;
@@ -22975,7 +24437,11 @@ impl Life {
                 let c = o.cell % CELLS;
                 let env = cells[c];
                 if o.modal_sway.is_some() {
-                    if env.elevation_m >= env.sea_level_m || o.land.is_some() || o.biomass <= 0 {
+                    if !o.sessile_anchored
+                        || env.elevation_m >= env.sea_level_m
+                        || o.land.is_some()
+                        || o.biomass <= 0
+                    {
                         o.modal_sway = None;
                         active_sway = active_sway.saturating_sub(1);
                     }
@@ -22990,7 +24456,7 @@ impl Life {
                     || o.nodes < 3
                     || o.expr.muscle >= 0.025
                     || o.expr.photo < 0.35
-                    || (!o.sessile_anchored && o.expr.adhesion < 0.03 && o.expr.structure < 0.28)
+                    || !o.sessile_anchored
                     || (o.position[2] - env.elevation_m) > 0.15
                     || !env.elevation_m.is_finite()
                     || !env.sea_level_m.is_finite()
@@ -23012,12 +24478,9 @@ impl Life {
                 if local_par < 0.25 {
                     continue;
                 }
-                let dz_anchor = env.elevation_m - o.position[2];
-                if dz_anchor != 0.0 {
-                    o.position[2] = env.elevation_m;
-                    if !o.mechanics.pos.is_empty() {
-                        o.mechanics.translate([0.0, 0.0, dz_anchor]);
-                    }
+                enforce_anchored_bed_seating(o, &env, false);
+                if !o.sessile_anchored {
+                    continue;
                 }
                 let _l2 = tracing::trace_span!("l2_modal_dev").entered();
                 let fid = self.next_flora_id;
@@ -23195,6 +24658,19 @@ impl Life {
         self.npp_last_interval =
             (self.gross_fixed - before) as f64 - (self.autotrophic_respired - resp_before);
         self.gross_photo_last_interval = self.photo_carbon - photo_before;
+    }
+
+    /// Strips invalid `modal_sway` from organisms lacking an anchor (`!o.sessile_anchored`),
+    /// returning the number of modal records cleared.
+    pub fn sanitize_modal_ownership(&mut self) -> usize {
+        let mut stripped = 0usize;
+        for o in &mut self.organisms {
+            if !o.sessile_anchored && o.modal_sway.is_some() {
+                o.modal_sway = None;
+                stripped += 1;
+            }
+        }
+        stripped
     }
 }
 
@@ -24562,6 +26038,10 @@ mod competition_tests {
             let mut org = Organism::born(1, 0, 0, 0, 1, g_in, cell, [0.0, 0.0, z_bed], mass, 200_000);
             org.nodes = nodes_cap.min(org.graph.nodes.len()).max(1);
             org.sessile_anchored = anchored;
+            if anchored {
+                org.holdfast_bond_area_m2 = 1.0e-4;
+                org.position[2] = z_bed + org.root_r_p_fast();
+            }
             org.expr.photo = 0.6;
             org.action_vec[0] = drive;
             life.organisms.push(org);
@@ -25133,6 +26613,7 @@ mod competition_tests {
             life.cell_labile.fill(0);
             life.deposit_bed_detritus(c, det_m);
             let mut env = sphere::default_env_cells(0.0, 291.0);
+            env[c].current_uv = [0.0, 0.0];
             if on_dry {
                 env[dry_c].elevation_m = 1.0;
                 env[dry_c].sea_level_m = 0.0;
@@ -25145,6 +26626,9 @@ mod competition_tests {
             g.loci[1].weights[7] = 28_000;
             let mass = Reaction::Photosynthesis.react(&mut led, 48).unwrap();
             let mut org = Organism::born(1, 0, 0, 0, 1, g, c, [0.0, 0.0, z], mass, 200_000);
+            if !on_dry {
+                org.position[2] = env[wet_c].elevation_m + org.root_r_p_fast();
+            }
             org.expr.photo = 0.0;
             org.expr.gut = 0.70;
             life.organisms.push(org);
@@ -25499,6 +26983,9 @@ mod competition_tests {
             1, 0, 0, 0, 1, development::basal(false), cell, [0.0, 0.0, elev + 1.5], mass, 200_000,
         );
         org.expr.adhesion = 0.70;
+        org.graph.nodes[0].tissue = [0.0; development::TISSUE_COUNT];
+        org.graph.nodes[0].tissue[development::tissue::ADH] = 0.70;
+        org.graph.nodes[0].tissue[development::tissue::STRUCTURE] = 0.30;
         org.expr.muscle = 0.0;
         assert!(!org.sessile_anchored, "newborn must not anchor in mid-water at birth");
         life.organisms.push(org);
@@ -25508,19 +26995,21 @@ mod competition_tests {
         }
         assert!(
             !life.organisms[0].sessile_anchored,
-            "organism remained above substrate (h > 0.12 m) and must stay unanchored"
+            "organism remained above substrate (root clearance > 5 mm) and must stay unanchored"
         );
 
-        life.organisms[0].position[2] = elev + 0.08;
+        let z_contact = elev + life.organisms[0].root_r_p_fast() + 0.002;
+        life.organisms[0].position[2] = z_contact;
         if !life.organisms[0].mechanics.pos.is_empty() {
-            let dz = (elev + 0.08) - life.organisms[0].mechanics.pos[0][2];
+            let dz = z_contact - life.organisms[0].mechanics.pos[0][2];
             life.organisms[0].mechanics.translate([0.0, 0.0, dz]);
         }
         for t in 9..=16 {
             life.tick_with_env(t, &mut led, &env);
         }
-        assert!(life.organisms[0].sessile_anchored, "must anchor within 0.12 m of seabed");
-        assert!((life.organisms[0].position[2] - elev).abs() < 1e-12);
+        assert!(life.organisms[0].sessile_anchored, "must anchor within 5 mm root contact of seabed");
+        let r_root = organism_root_and_lowest_geometry(&life.organisms[0]).unwrap().1;
+        assert!(exact_bed_clearance_m(life.organisms[0].position[2], r_root, elev).abs() < 1e-12);
     }
 
     #[test]
@@ -27094,20 +28583,26 @@ mod competition_tests {
             1,
             eight_form_fixtures()[1].1.clone(),
             cell,
-            [0.0, 0.0, -3.92],
+            [0.0, 0.0, -3.99],
             m,
             150_000,
         );
         org.expr.adhesion = 0.70;
         org.expr.muscle = 0.05;
         org.nodes = org.graph.nodes.len().min(4);
+        for nd in &mut org.graph.nodes {
+            nd.tissue = [0.0; development::TISSUE_COUNT];
+            nd.tissue[development::tissue::ADH] = 0.70;
+            nd.tissue[development::tissue::STRUCTURE] = 0.30;
+        }
+        org.refresh_biomech_cache();
         org.sync_mechanics([0.0; 3]);
         assert!(org.mechanics.pos.len() >= 3);
-        let com0 = org.mechanics.center();
-        let dz0 = -3.92 - com0[2];
+        let dz0 = (-4.0 + org.mechanics.radii[0] + 0.004) - org.mechanics.pos[0][2];
+        org.position[2] += dz0;
         org.mechanics.translate([0.0, 0.0, dz0]);
         // Extend distal node lower to ensure multi-node vertical span differs from COM.
-        org.mechanics.pos[1][2] -= 0.035;
+        org.mechanics.pos[1][2] -= 0.002;
         life.organisms.push(org);
 
         let mut saw_snap_tick = false;
@@ -27187,20 +28682,32 @@ mod competition_tests {
             1,
             eight_form_fixtures()[1].1.clone(),
             c_a,
-            [1.995, 0.0, -0.04],
+            [1.995, 0.0, -0.09],
             m2,
             150_000,
         );
         org2.nodes = org2.graph.nodes.len().min(3);
+        org2.graph.nodes.truncate(3);
+        org2.graph.nodes[0].rest = [0.0, 0.0, 0.0];
+        org2.graph.nodes[1].rest = [0.0, 0.0, 0.015];
+        org2.graph.nodes[2].rest = [0.0, 0.0, 0.030];
+        org2.graph.revision = org2.graph.revision.wrapping_add(1);
         for nd in &mut org2.graph.nodes {
             nd.mineral = 0.85;
             nd.tissue = [0.0; development::TISSUE_COUNT];
-            nd.tissue[development::tissue::STRUCTURE] = 1.0;
+            nd.tissue[development::tissue::ADH] = 0.70;
+            nd.tissue[development::tissue::STRUCTURE] = 0.30;
         }
         org2.expr.adhesion = 0.70;
-        org2.expr.muscle = 0.05;
+        org2.expr.muscle = 0.01;
         org2.sessile_anchored = false;
         org2.sync_mechanics([0.15, 0.0, 0.0]);
+        let z0_root2 = -0.10 + org2.mechanics.radii[0] + 0.0006;
+        for k in 0..org2.mechanics.pos.len() {
+            let r = org2.graph.nodes[k].rest;
+            org2.mechanics.pos[k] = [1.995 + r[0], r[1], z0_root2 + r[2]];
+        }
+        org2.position = org2.mechanics.center();
         let z2_start = org2.position[2];
         life2.organisms.push(org2);
 
@@ -27208,7 +28715,7 @@ mod competition_tests {
         let latched = life2.organisms.iter().find(|o| o.id == 101).expect("latched organism");
         assert_eq!(latched.cell, c_b, "expected crossing into c_b before holdfast latch");
         assert!(latched.step_crossed);
-        assert!(latched.sessile_anchored, "expected holdfast latch when <= 0.12 m above destination bed");
+        assert!(latched.sessile_anchored, "expected holdfast latch within 1 um root contact above destination bed");
         let z2_lo = latched
             .mechanics
             .pos
@@ -27294,20 +28801,32 @@ mod competition_tests {
                 1,
                 eight_form_fixtures()[1].1.clone(),
                 c_a,
-                [1.995, 0.0, -0.04],
+                [1.995, 0.0, -0.09],
                 m,
                 150_000,
             );
             org.nodes = org.graph.nodes.len().min(3);
+            org.graph.nodes.truncate(3);
+            org.graph.nodes[0].rest = [0.0, 0.0, 0.0];
+            org.graph.nodes[1].rest = [0.0, 0.0, 0.015];
+            org.graph.nodes[2].rest = [0.0, 0.0, 0.030];
+            org.graph.revision = org.graph.revision.wrapping_add(1);
             for nd in &mut org.graph.nodes {
                 nd.mineral = 0.85;
                 nd.tissue = [0.0; development::TISSUE_COUNT];
-                nd.tissue[development::tissue::STRUCTURE] = 1.0;
+                nd.tissue[development::tissue::ADH] = 0.70;
+                nd.tissue[development::tissue::STRUCTURE] = 0.30;
             }
             org.expr.adhesion = 0.70;
-            org.expr.muscle = 0.05;
+            org.expr.muscle = 0.01;
             org.sessile_anchored = false;
             org.sync_mechanics([0.15, 0.0, 0.0]);
+            let z0_root = -0.10 + org.mechanics.radii[0] + 0.0006;
+            for k in 0..org.mechanics.pos.len() {
+                let r = org.graph.nodes[k].rest;
+                org.mechanics.pos[k] = [1.995 + r[0], r[1], z0_root + r[2]];
+            }
+            org.position = org.mechanics.center();
             let z0 = org.position[2];
             life.organisms.push(org);
 
@@ -28639,7 +30158,12 @@ mod competition_tests {
                 o.expr.photo = 1.0;
                 o.expr.chemo = 0.0;
                 o.expr.gut = 0.0;
+                o.expr.adhesion = 0.70;
+                o.graph.nodes[0].tissue = [0.0; development::TISSUE_COUNT];
+                o.graph.nodes[0].tissue[development::tissue::ADH] = 0.70;
+                o.graph.nodes[0].tissue[development::tissue::STRUCTURE] = 0.30;
                 o.sessile_anchored = true;
+                o.holdfast_bond_area_m2 = 1.0e-4;
                 o
             };
             for k in 0..bloom_n {
@@ -28806,7 +30330,12 @@ mod competition_tests {
             life.organisms.clear();
             let m = Reaction::Photosynthesis.react(&mut led, BIRTH_MASS).unwrap();
             let mut o = Organism::born(1, 0, 0, 0, 1, development::basal(false), cell, [0.0, 0.0, -2.0], m, 200_000);
+            o.expr.adhesion = 0.70;
+            o.graph.nodes[0].tissue = [0.0; development::TISSUE_COUNT];
+            o.graph.nodes[0].tissue[development::tissue::ADH] = 0.70;
+            o.graph.nodes[0].tissue[development::tissue::STRUCTURE] = 0.30;
             o.sessile_anchored = true;
+            o.holdfast_bond_area_m2 = 1.0e-4;
             o.expr.photo = 0.0;
             o.expr.chemo = 0.0;
             o.expr.gut = gut_val;
@@ -29050,7 +30579,12 @@ mod competition_tests {
                 o.active_speed_ms = 0.03;
                 o.action_vec = [0.85, 0.0, 0.0, 0.0];
             } else {
+                o.expr.adhesion = 0.70;
+                o.graph.nodes[0].tissue = [0.0; development::TISSUE_COUNT];
+                o.graph.nodes[0].tissue[development::tissue::ADH] = 0.70;
+                o.graph.nodes[0].tissue[development::tissue::STRUCTURE] = 0.30;
                 o.sessile_anchored = true;
+                o.holdfast_bond_area_m2 = 1.0e-4;
             }
             let tot_after = led.totals();
             life.organisms.push(o);
@@ -29332,7 +30866,12 @@ mod competition_tests {
             top_org.expr.gut = 0.0;
             top_org.expr.chemo = 0.0;
             top_org.expr.lipid = 0.0;
+            top_org.expr.adhesion = 0.70;
+            top_org.graph.nodes[0].tissue = [0.0; development::TISSUE_COUNT];
+            top_org.graph.nodes[0].tissue[development::tissue::ADH] = 0.70;
+            top_org.graph.nodes[0].tissue[development::tissue::STRUCTURE] = 0.30;
             top_org.sessile_anchored = true;
+            top_org.holdfast_bond_area_m2 = 1.0e-4;
             life.organisms.push(top_org);
 
             if with_deep_bloom {
@@ -29354,7 +30893,12 @@ mod competition_tests {
                     deep.expr.photo = 0.95;
                     deep.expr.gut = 0.0;
                     deep.expr.chemo = 0.0;
+                    deep.expr.adhesion = 0.70;
+                    deep.graph.nodes[0].tissue = [0.0; development::TISSUE_COUNT];
+                    deep.graph.nodes[0].tissue[development::tissue::ADH] = 0.70;
+                    deep.graph.nodes[0].tissue[development::tissue::STRUCTURE] = 0.30;
                     deep.sessile_anchored = true;
+                    deep.holdfast_bond_area_m2 = 1.0e-4;
                     life.organisms.push(deep);
                 }
             }
@@ -29794,7 +31338,12 @@ mod competition_tests {
             o.expr.chemo = 0.0;
             o.expr.gut = 0.0;
             o.expr.lipid = 0.0;
+            o.expr.adhesion = 0.70;
+            o.graph.nodes[0].tissue = [0.0; development::TISSUE_COUNT];
+            o.graph.nodes[0].tissue[development::tissue::ADH] = 0.70;
+            o.graph.nodes[0].tissue[development::tissue::STRUCTURE] = 0.30;
             o.sessile_anchored = true;
+            o.holdfast_bond_area_m2 = 1.0e-4;
             o
         };
         // Same bin (layer 0), 1e-6 m depth offset + bright east position -> must receive identical photons.
@@ -30913,7 +32462,16 @@ mod competition_tests {
             }
             o.expr.lipid = 0.0;
             o.expr.muscle = 0.0;
+            o.expr.adhesion = 0.70;
+            o.graph.nodes[0].tissue = [0.0; development::TISSUE_COUNT];
+            o.graph.nodes[0].tissue[development::tissue::ADH] = 0.70;
+            if cut_shield {
+                o.graph.nodes[0].tissue[development::tissue::CUTICLE] = 0.30;
+            } else {
+                o.graph.nodes[0].tissue[development::tissue::STRUCTURE] = 0.30;
+            }
             o.sessile_anchored = true;
+            o.holdfast_bond_area_m2 = 1.0e-4;
             life.organisms.push(o);
             life.tick_with_env(8, &mut led, &env);
             let fin = &life.organisms[0];
@@ -31759,7 +33317,8 @@ mod competition_tests {
             let mut o = Organism::born(1, 0, 0, 0, 1, base_g.clone(), cell, [0.0, 0.0, -12.0], m, 100_000);
             o.nodes = 1;
             o.biomass = 2;
-            o.sessile_anchored = true;
+            o.ingested = 1;
+            o.sessile_anchored = false;
             o.expr.photo = 0.0;
             o.expr.chemo = 0.0;
             o.expr.gut = 0.0;
@@ -40552,6 +42111,1374 @@ mod competition_tests {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 panic!("watchdog channel disconnected unexpectedly");
             }
+        }
+    }
+
+    #[test]
+    fn modal_admission_rejects_unanchored_high_structure_organism() {
+        let sg = geo_sphere();
+        let cell = sg.default_shelf_cells[0];
+        let mut env = sphere::default_env_cells(0.0, 291.0);
+        let elev = -2.0;
+        for c in &mut env {
+            c.elevation_m = elev;
+            c.sea_level_m = 0.0;
+            c.current_uv = [0.06, 0.0];
+            c.par = 1.0;
+        }
+        let mut led = inventory();
+        let mut life = Life::new(711, &mut led);
+        life.mutations_enabled = false;
+        let ob: i64 = life.organisms.iter().map(|o| o.biomass).sum();
+        if ob > 0 {
+            led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob)
+                .unwrap();
+        }
+        life.organisms.clear();
+        life.zero_cell_labile();
+        life.aggregates.clear();
+
+        let mass = Reaction::Photosynthesis.react(&mut led, 48).unwrap();
+        let g = eight_form_fixtures()[7].1.clone();
+        let mut org = Organism::born(
+            1,
+            0,
+            0,
+            0,
+            1,
+            g,
+            cell,
+            [0.0, 0.0, elev + 0.05],
+            mass,
+            400_000,
+        );
+        org.nodes = 3.min(org.graph.nodes.len());
+        org.expr.muscle = 0.0;
+        org.expr.photo = 0.55;
+        org.expr.structure = 0.40;
+        org.expr.adhesion = 0.0;
+        org.sessile_anchored = false;
+        life.organisms.push(org);
+
+        life.tick_with_env(64, &mut led, &env);
+        let kept = life
+            .organisms
+            .iter()
+            .find(|o| o.id == 1)
+            .expect("organism alive after tick 64");
+        assert!(!kept.sessile_anchored);
+        assert!(
+            kept.modal_sway.is_none(),
+            "unanchored high-structure organism must not enter modal_sway"
+        );
+        assert_eq!(life.metrics().sessile_count, 0);
+    }
+
+    #[test]
+    fn modal_admission_accepts_anchored_flora_and_preserves_bed_clearance() {
+        let sg = geo_sphere();
+        let cell = sg.default_shelf_cells[0];
+        let mut env = sphere::default_env_cells(0.0, 291.0);
+        let elev = -2.0;
+        for c in &mut env {
+            c.elevation_m = elev;
+            c.sea_level_m = 0.0;
+            c.current_uv = [0.06, 0.0];
+            c.par = 1.0;
+        }
+        let mut led = inventory();
+        let mut life = Life::new(712, &mut led);
+        life.mutations_enabled = false;
+        let ob: i64 = life.organisms.iter().map(|o| o.biomass).sum();
+        if ob > 0 {
+            led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob)
+                .unwrap();
+        }
+        life.organisms.clear();
+        life.zero_cell_labile();
+        life.aggregates.clear();
+
+        let mass = Reaction::Photosynthesis.react(&mut led, 48).unwrap();
+        let g = eight_form_fixtures()[7].1.clone();
+        let mut org = Organism::born(1, 0, 0, 0, 1, g, cell, [0.0, 0.0, elev], mass, 400_000);
+        org.nodes = 3.min(org.graph.nodes.len());
+        let r_p = org.root_r_p_fast();
+        org.position[2] = elev + r_p + 0.02;
+        org.sync_mechanics_on_terrain([0.0; 3], false);
+        let r0 = org.mechanics.radii[0];
+        for k in 0..org.mechanics.pos.len() {
+            let r = org.graph.nodes[k].rest;
+            org.mechanics.pos[k] = [r[0], r[1], elev + r0 + 0.02 + r[2]];
+        }
+        org.position = org.mechanics.center();
+        org.expr.muscle = 0.0;
+        org.expr.photo = 0.55;
+        org.expr.structure = 0.40;
+        org.expr.adhesion = 0.70;
+        org.sessile_anchored = true;
+        org.holdfast_bond_area_m2 = 1.0e-4;
+        life.organisms.push(org);
+
+        life.tick_with_env(64, &mut led, &env);
+        let kept = life
+            .organisms
+            .iter()
+            .find(|o| o.id == 1)
+            .expect("anchored flora alive after tick 64");
+        assert!(kept.sessile_anchored);
+        assert!(
+            kept.modal_sway.is_some(),
+            "anchored sunlit flora must enter modal_sway"
+        );
+        assert_eq!(life.metrics().sessile_count, 1);
+        let clr = organism_bed_clearance_m(kept, elev);
+        assert!(
+            clr.abs() < 1e-9,
+            "modal admission must preserve lowest-sphere bed tangency, got clearance={clr}"
+        );
+    }
+
+    #[test]
+    fn sanitize_modal_ownership_strips_corrupted_unanchored_sway_and_restores_swimming() {
+        let sg = geo_sphere();
+        let cell = sg.default_shelf_cells[0];
+        let mut env = sphere::default_env_cells(0.0, 291.0);
+        let elev = -10.0;
+        for c in &mut env {
+            c.elevation_m = elev;
+            c.sea_level_m = 0.0;
+            c.current_uv = [0.20, 0.0];
+            c.par = 1.0;
+        }
+        let mut led = inventory();
+        let mut life = Life::new(713, &mut led);
+        life.mutations_enabled = false;
+        let ob: i64 = life.organisms.iter().map(|o| o.biomass).sum();
+        if ob > 0 {
+            led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob)
+                .unwrap();
+        }
+        life.organisms.clear();
+        life.zero_cell_labile();
+        life.aggregates.clear();
+
+        let mass = Reaction::Photosynthesis.react(&mut led, 48).unwrap();
+        let g = eight_form_fixtures()[1].1.clone();
+        let mut org = Organism::born(1, 0, 0, 0, 1, g, cell, [0.0, 0.0, -5.0], mass, 1_500_000);
+        org.nodes = 3.min(org.graph.nodes.len());
+        org.expr.muscle = 0.35;
+        org.expr.adhesion = 0.0;
+        org.sessile_anchored = false;
+        let flora = ModalFlora::from_graph(1, cell as u16, [0.0, 0.0, elev], &org.graph, 1.2e3, 0);
+        org.modal_sway = Some(Box::new(flora));
+        life.organisms.push(org);
+
+        assert_eq!(life.metrics().sessile_count, 0);
+        assert_eq!(life.sanitize_modal_ownership(), 1);
+        assert!(life.organisms[0].modal_sway.is_none());
+
+        let flora_re = ModalFlora::from_graph(
+            2,
+            cell as u16,
+            [0.0, 0.0, elev],
+            &life.organisms[0].graph,
+            1.2e3,
+            0,
+        );
+        life.organisms[0].modal_sway = Some(Box::new(flora_re));
+        let x0 = life.organisms[0].position[0];
+        life.tick_with_env_hint(65, &mut led, &env, false);
+        assert!(life.organisms[0].modal_sway.is_none());
+        assert!(
+            (life.organisms[0].position[0] - x0).abs() > 1e-5,
+            "stripped organism must move freely rather than stalling in modal flora branch"
+        );
+    }
+
+    #[test]
+    fn phase5_defensively_strips_unanchored_modal_sway_even_on_fast_clean_tick() {
+        let sg = geo_sphere();
+        let cell = sg.default_shelf_cells[0];
+        let mut env = sphere::default_env_cells(0.0, 291.0);
+        let elev = -10.0;
+        for c in &mut env {
+            c.elevation_m = elev;
+            c.sea_level_m = 0.0;
+            c.current_uv = [0.20, 0.0];
+            c.par = 1.0;
+        }
+        let mut led = inventory();
+        let mut life = Life::new(714, &mut led);
+        life.mutations_enabled = false;
+        let ob: i64 = life.organisms.iter().map(|o| o.biomass).sum();
+        if ob > 0 {
+            led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob)
+                .unwrap();
+        }
+        life.organisms.clear();
+        life.zero_cell_labile();
+        life.aggregates.clear();
+
+        let mass = Reaction::Photosynthesis.react(&mut led, 48).unwrap();
+        let g = eight_form_fixtures()[1].1.clone();
+        let mut org = Organism::born(1, 0, 0, 0, 1, g, cell, [0.0, 0.0, -5.0], mass, 1_500_000);
+        org.nodes = 3.min(org.graph.nodes.len());
+        org.expr.muscle = 0.35;
+        org.expr.adhesion = 0.0;
+        org.sessile_anchored = false;
+        life.organisms.push(org);
+
+        life.tick_with_env_hint(1, &mut led, &env, false);
+        let flora = ModalFlora::from_graph(
+            1,
+            cell as u16,
+            [0.0, 0.0, elev],
+            &life.organisms[0].graph,
+            1.2e3,
+            0,
+        );
+        life.organisms[0].modal_sway = Some(Box::new(flora));
+        life.organisms[0].sessile_anchored = false;
+        let x0 = life.organisms[0].position[0];
+
+        life.tick_with_env_hint(2, &mut led, &env, true);
+        assert!(
+            life.organisms[0].modal_sway.is_none(),
+            "Phase 5 must defensively clear unanchored modal_sway even on fast-clean tick"
+        );
+        assert!((life.organisms[0].position[0] - x0).abs() > 1e-5);
+    }
+
+    #[test]
+    fn rooted_sh_transport_requires_true_anchor_not_corrupted_sway() {
+        assert!(
+            aquatic_sh_transport(1.0, true, [0.25, 0.0], 0.0, 0.2, 0.0, 3)
+                > aquatic_sh_transport(1.0, false, [0.25, 0.0], 0.0, 0.2, 0.0, 3)
+        );
+
+        let sg = geo_sphere();
+        let cell = sg.default_shelf_cells[0];
+        let mut env = sphere::default_env_cells(0.0, 291.0);
+        let elev = -2.0;
+        for c in &mut env {
+            c.elevation_m = elev;
+            c.sea_level_m = 0.0;
+            c.current_uv = [0.25, 0.0];
+            c.par = 1.0;
+        }
+        let mut led_clean = inventory();
+        let mut life_clean = Life::new(715, &mut led_clean);
+        life_clean.mutations_enabled = false;
+        let ob: i64 = life_clean.organisms.iter().map(|o| o.biomass).sum();
+        if ob > 0 {
+            led_clean
+                .transfer(Pool::Living, Pool::Detritus, Species::Organic, ob)
+                .unwrap();
+        }
+        life_clean.organisms.clear();
+        life_clean.zero_cell_labile();
+        life_clean.aggregates.clear();
+
+        let mass = Reaction::Photosynthesis.react(&mut led_clean, 48).unwrap();
+        let g = eight_form_fixtures()[7].1.clone();
+        let mut org = Organism::born(1, 0, 0, 0, 1, g, cell, [0.0, 0.0, -1.2], mass, 800_000);
+        org.nodes = 3.min(org.graph.nodes.len());
+        org.expr.muscle = 0.0;
+        org.expr.photo = 0.55;
+        org.expr.adhesion = 0.0;
+        org.sessile_anchored = false;
+        life_clean.organisms.push(org);
+        life_clean.tick_with_env_hint(1, &mut led_clean, &env, false);
+
+        let mut life_corrupt = life_clean.clone();
+        let mut led_corrupt = led_clean.clone();
+        let flora = ModalFlora::from_graph(
+            1,
+            cell as u16,
+            [0.0, 0.0, elev],
+            &life_corrupt.organisms[0].graph,
+            1.2e3,
+            0,
+        );
+        life_corrupt.organisms[0].modal_sway = Some(Box::new(flora));
+        life_corrupt.organisms[0].sessile_anchored = false;
+
+        life_clean.tick_with_env_hint(8, &mut led_clean, &env, true);
+        life_corrupt.tick_with_env_hint(8, &mut led_corrupt, &env, true);
+
+        assert!(life_corrupt.organisms[0].modal_sway.is_none());
+        assert_eq!(life_corrupt.photo_carbon, life_clean.photo_carbon);
+        assert_eq!(life_corrupt.gross_fixed, life_clean.gross_fixed);
+        assert_eq!(life_corrupt.organisms[0].biomass, life_clean.organisms[0].biomass);
+        assert_eq!(life_corrupt.organisms[0].position, life_clean.organisms[0].position);
+    }
+
+    #[test]
+    fn wet_holdfast_breakable_hertz_contact_zero_gap_wrong_node_and_overload() {
+        let sg = geo_sphere();
+        let cell = sg.default_shelf_cells[0];
+        let elev = -2.0;
+        let base_env = |current_u: f64| -> Vec<EnvCell> {
+            let mut env = sphere::default_env_cells(0.0, 291.0);
+            for c in &mut env {
+                c.elevation_m = elev;
+                c.sea_level_m = 0.0;
+                c.current_uv = [current_u, 0.0];
+                c.par = 1.0;
+            }
+            env
+        };
+
+        let make_benthic_3node = |led: &mut Ledger, adh_val: f64, inverted_distal: bool| -> Organism {
+            let g = eight_form_fixtures()[7].1.clone();
+            let mass = Reaction::Photosynthesis.react(led, 48).unwrap();
+            let mut o = Organism::born(1, 0, 0, 0, 1, g, cell, [0.0, 0.0, elev], mass, 800_000);
+            let target_n = if inverted_distal { 4 } else { 3 };
+            o.graph.nodes.truncate(target_n);
+            o.graph.edges.retain(|&[u, v]| usize::from(u) < target_n && usize::from(v) < target_n);
+            o.graph.webs.retain(|&[a, b, c]| {
+                usize::from(a) < target_n && usize::from(b) < target_n && usize::from(c) < target_n
+            });
+            if inverted_distal && o.graph.nodes.len() == 4 {
+                // Symmetric horizontal tripod (distal legs 1, 2, 3 rest on bed while root 0 hovers +25 mm above).
+                o.graph.nodes[0].rest = [0.0, 0.0, 0.0];
+                o.graph.nodes[0].parent = None;
+                o.graph.nodes[1].rest = [0.04, 0.0, -0.025];
+                o.graph.nodes[1].parent = Some(0);
+                o.graph.nodes[2].rest = [-0.02, 0.035, -0.025];
+                o.graph.nodes[2].parent = Some(0);
+                o.graph.nodes[3].rest = [-0.02, -0.035, -0.025];
+                o.graph.nodes[3].parent = Some(0);
+                o.graph.edges = vec![[0, 1], [0, 2], [0, 3], [1, 2], [2, 3], [1, 3]];
+                o.graph.webs.clear();
+                o.graph.revision = o.graph.revision.wrapping_add(1);
+            } else if o.graph.nodes.len() == 3 {
+                o.graph.nodes[0].rest = [0.0, 0.0, 0.0];
+                o.graph.nodes[1].rest = [0.0, 0.0, 0.035];
+                o.graph.nodes[2].rest = [0.0, 0.0, 0.075];
+                o.graph.revision = o.graph.revision.wrapping_add(1);
+            }
+            for nd in &mut o.graph.nodes {
+                nd.mineral = 0.45;
+                nd.tissue = [0.0; development::TISSUE_COUNT];
+                if adh_val > 0.0 {
+                    nd.tissue[development::tissue::ADH] = adh_val;
+                    nd.tissue[development::tissue::PHOTO] = (1.0 - adh_val - 0.10).max(0.0);
+                    nd.tissue[development::tissue::STRUCTURE] = 1.0
+                        - nd.tissue[development::tissue::ADH]
+                        - nd.tissue[development::tissue::PHOTO];
+                } else {
+                    nd.tissue[development::tissue::PHOTO] = 0.60;
+                    nd.tissue[development::tissue::STRUCTURE] = 0.40;
+                }
+            }
+            o.nodes = o.graph.nodes.len().min(target_n);
+            o.expr.adhesion = adh_val;
+            o.expr.photo = 0.55;
+            o.expr.muscle = 0.0;
+            o.expr.neural = 0.0;
+            o.expr.lipid = 0.0;
+            o.expr.mineral = 0.45;
+            o.sessile_anchored = false;
+            o.mechanics = Mechanics::default();
+            o.refresh_biomech_cache();
+            o.sync_mechanics([0.0; 3]);
+            if !inverted_distal && o.mechanics.pos.len() == 3 {
+                let r0 = o.mechanics.radii[0];
+                for k in 0..3 {
+                    let r = o.graph.nodes[k].rest;
+                    o.mechanics.pos[k] = [r[0], r[1], elev + r0 + r[2]];
+                }
+                o.position = [0.0, 0.0, elev + r0];
+            }
+            o
+        };
+
+        let reset_clean_life = |seed_id: u64| -> (Ledger, Life) {
+            let mut led = inventory();
+            let mut life = Life::new(seed_id, &mut led);
+            life.mutations_enabled = false;
+            let ob: i64 = life.organisms.iter().map(|o| o.biomass).sum();
+            if ob > 0 {
+                led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob)
+                    .unwrap();
+            }
+            life.organisms.clear();
+            life.zero_cell_labile();
+            life.aggregates.clear();
+            (led, life)
+        };
+
+        // 1. Zero adhesion at exact root bed tangency -> zero capacity -> no latch.
+        {
+            let env = base_env(0.0);
+            let (mut led, mut life) = reset_clean_life(721);
+            let mut org = make_benthic_3node(&mut led, 0.0, false);
+            let dz = (elev + org.mechanics.radii[0]) - org.mechanics.pos[0][2];
+            org.position[2] += dz;
+            org.mechanics.translate([0.0, 0.0, dz]);
+            assert!(holdfast_wet_load_ratio(&org, &env[cell]).is_none());
+            life.organisms.push(org);
+            for t in 1..=4 {
+                life.tick_with_env(t, &mut led, &env);
+            }
+            assert!(!life.organisms[0].sessile_anchored, "zero adhesion must never latch");
+            assert!(life.organisms[0].modal_sway.is_none());
+        }
+
+        // 2. Positive gap (> 5 mm root clearance) -> no latch.
+        {
+            let env = base_env(0.0);
+            let (mut led, mut life) = reset_clean_life(722);
+            let mut org = make_benthic_3node(&mut led, 0.50, false);
+            let dz = (elev + org.mechanics.radii[0] + 0.025) - org.mechanics.pos[0][2];
+            org.position[2] += dz;
+            org.mechanics.translate([0.0, 0.0, dz]);
+            life.organisms.push(org);
+            life.tick_with_env(1, &mut led, &env);
+            assert!(
+                !life.organisms[0].sessile_anchored,
+                "root hovering > 5 mm must not false-latch"
+            );
+        }
+
+        // 3. Wrong-node contact: distal node rests on bed while root stays > 15 mm above bed -> no latch.
+        {
+            let env = base_env(0.0);
+            let (mut led, mut life) = reset_clean_life(723);
+            let mut org = make_benthic_3node(&mut led, 0.50, true);
+            let z_lo = (0..org.mechanics.pos.len())
+                .map(|k| org.mechanics.pos[k][2] - org.mechanics.radii[k])
+                .fold(f64::INFINITY, f64::min);
+            let dz = elev - z_lo;
+            org.position[2] += dz;
+            org.mechanics.translate([0.0, 0.0, dz]);
+            life.organisms.push(org);
+            for t in 1..=3 {
+                life.tick_with_env(t, &mut led, &env);
+            }
+            let root_clr = exact_bed_clearance_m(
+                life.organisms[0].mechanics.pos[0][2],
+                life.organisms[0].mechanics.radii[0],
+                elev,
+            );
+            assert!(root_clr > 0.015, "expected hovering root clr > 15 mm, got {root_clr}");
+            assert!(
+                !life.organisms[0].sessile_anchored,
+                "wrong-node distal bed contact must NOT latch hovering root"
+            );
+        }
+
+        // 4 & 5. Calibrate ~0.92 * F_max (retain + enter modal_sway at tick 64) vs ~1.08 * F_max (same-step release).
+        let (mut led, mut life) = reset_clean_life(724);
+        let mut org = make_benthic_3node(&mut led, 0.50, false);
+        let dz = (elev + org.mechanics.radii[0]) - org.mechanics.pos[0][2];
+        org.position[2] += dz;
+        org.mechanics.translate([0.0, 0.0, dz]);
+        org.mechanics.last_contact_normal_n = 0.01;
+
+        let find_u_for_ratio = |target_ratio: f64| -> f64 {
+            let mut lo = 0.01f64;
+            let mut hi = 250.0f64;
+            for _ in 0..48 {
+                let mid = 0.5 * (lo + hi);
+                let env_t = base_env(mid);
+                let r = holdfast_wet_load_ratio(&org, &env_t[cell])
+                    .map(|x| x.1)
+                    .unwrap_or(0.0);
+                if r < target_ratio {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            0.5 * (lo + hi)
+        };
+        let u_hold = find_u_for_ratio(0.92);
+        let u_rip = find_u_for_ratio(1.08);
+        let env_hold = base_env(u_hold);
+        let env_rip = base_env(u_rip);
+        let (_, r_hold) = holdfast_wet_load_ratio(&org, &env_hold[cell]).expect("valid hold capacity");
+        let (_, r_rip) = holdfast_wet_load_ratio(&org, &env_rip[cell]).expect("valid rip capacity");
+        assert!((r_hold - 0.92).abs() < 0.02, "r_hold={r_hold}");
+        assert!((r_rip - 1.08).abs() < 0.02, "r_rip={r_rip}");
+
+        life.organisms.push(org);
+        life.tick_with_env(1, &mut led, &env_hold);
+        assert!(
+            life.organisms[0].sessile_anchored,
+            "true root contact at {r_hold:.3} * F_max must latch"
+        );
+        for t in 2..=64 {
+            life.organisms[0].atp_uj = 800_000;
+            life.tick_with_env(t, &mut led, &env_hold);
+            assert!(
+                life.organisms[0].sessile_anchored,
+                "must retain anchor below capacity at tick {t}"
+            );
+            assert!(
+                !life.organisms
+                    .iter()
+                    .any(|o| !o.sessile_anchored && o.modal_sway.is_some()),
+                "zero unanchored modal records invariant failed at tick {t}"
+            );
+        }
+        assert!(
+            life.organisms[0].modal_sway.is_some(),
+            "retained benthic phototroph under flow at ~0.92 F_max must enter modal_sway at tick 64"
+        );
+
+        // Increase current past F_max: must detach on the VERY NEXT single tick with modal_sway cleared & no impulse spike.
+        life.organisms[0].atp_uj = 800_000;
+        life.tick_with_env(65, &mut led, &env_rip);
+        let rel = &life.organisms[0];
+        assert!(
+            !rel.sessile_anchored,
+            "holdfast overload at {r_rip:.3} * F_max must release on the same step"
+        );
+        assert!(
+            rel.modal_sway.is_none(),
+            "overloaded release must clear modal_sway on the same step"
+        );
+        assert_eq!(
+            rel.holdfast_bond_area_m2, 0.0,
+            "overloaded release must clear persisted holdfast_bond_area_m2"
+        );
+        let vmag = sqrt_nonneg_exact(
+            rel.step_vel_ms[0] * rel.step_vel_ms[0]
+                + rel.step_vel_ms[1] * rel.step_vel_ms[1]
+                + rel.step_vel_ms[2] * rel.step_vel_ms[2],
+        );
+        assert!(
+            vmag.is_finite() && vmag <= 2.0 * u_rip + 0.05,
+            "release velocity must stay physically bounded (no catch-up impulse): v={vmag} u_rip={u_rip}"
+        );
+
+        // 6. Muscular peeling moment: an anchored benthic swimmer with moderate adhesion stays
+        //    anchored in calm water at zero drive, and peels off on the same tick when commanded to swim.
+        {
+            let env_calm = base_env(0.0);
+            let (mut led_m, mut life_m) = reset_clean_life(725);
+            let mut m_org = make_benthic_3node(&mut led_m, 0.25, false);
+            for nd in &mut m_org.graph.nodes {
+                nd.mineral = 0.15;
+                nd.radius_m = 0.005;
+            }
+            m_org.expr.mineral = 0.15;
+            m_org.expr.muscle = 0.18;
+            m_org.expr.neural = 0.06;
+            m_org.graph.nodes[0].rest = [0.0, 0.0, 0.0];
+            m_org.graph.nodes[1].rest = [0.04, 0.0, 0.0];
+            m_org.graph.nodes[2].rest = [0.08, 0.0, 0.0];
+            m_org.graph.revision = m_org.graph.revision.wrapping_add(1);
+            m_org.mechanics = Mechanics::default();
+            m_org.refresh_biomech_cache();
+            m_org.sync_mechanics([0.0; 3]);
+            let dz_m = (elev + m_org.mechanics.radii[0]) - m_org.mechanics.pos[0][2];
+            m_org.position[2] += dz_m;
+            m_org.mechanics.translate([0.0, 0.0, dz_m]);
+            m_org.mechanics.last_contact_normal_n = 0.01;
+            m_org.brain.w_reflex = [[0.0; brain::N_AFF]; brain::N_ACT];
+            m_org.brain.w_act = [[0.0; brain::N_LAT]; brain::N_ACT];
+            life_m.organisms.push(m_org);
+
+            life_m.tick_with_env(1, &mut led_m, &env_calm);
+            assert!(
+                life_m.organisms[0].sessile_anchored,
+                "idle calm-water muscular holdfast must latch and hold when cmd == 0"
+            );
+
+            life_m.organisms[0].atp_uj = 800_000;
+            life_m.organisms[0].brain.w_reflex[0][0] = 2.0;
+            life_m.organisms[0].action_vec[0] = 0.85;
+            life_m.tick_with_env(2, &mut led_m, &env_calm);
+            assert!(
+                !life_m.organisms[0].sessile_anchored,
+                "active swimming command must peel muscular swimmer off wet holdfast on the same tick"
+            );
+        }
+    }
+
+    #[test]
+    fn wet_holdfast_gap_sweep_zero_reaction_and_asymmetric_torque_balance() {
+        let sg = geo_sphere();
+        let cell = sg.default_shelf_cells[0];
+        let elev = -2.0;
+        let mut env_vec = sphere::default_env_cells(0.0, 291.0);
+        for c in &mut env_vec {
+            c.elevation_m = elev;
+            c.sea_level_m = 0.0;
+            c.current_uv = [0.0, 0.0];
+        }
+        let env = env_vec[cell];
+
+        let mut led = inventory();
+        let make_heavy_3 = |led: &mut Ledger| -> Organism {
+            let g = eight_form_fixtures()[7].1.clone();
+            let mass = Reaction::Photosynthesis.react(led, 48).unwrap();
+            let mut o = Organism::born(1, 0, 0, 0, 1, g, cell, [0.0, 0.0, elev], mass, 400_000);
+            o.graph.nodes.truncate(3);
+            o.graph.edges = vec![[0, 1], [1, 2]];
+            o.graph.webs.clear();
+            o.graph.nodes[0].rest = [0.0, 0.0, 0.0];
+            o.graph.nodes[0].parent = None;
+            o.graph.nodes[0].radius_m = 0.005;
+            o.graph.nodes[1].rest = [0.0, 0.0, 0.015];
+            o.graph.nodes[1].parent = Some(0);
+            o.graph.nodes[1].radius_m = 0.005;
+            o.graph.nodes[2].rest = [0.0, 0.0, 0.030];
+            o.graph.nodes[2].parent = Some(1);
+            o.graph.nodes[2].radius_m = 0.005;
+            o.graph.revision = o.graph.revision.wrapping_add(1);
+            for nd in &mut o.graph.nodes {
+                nd.mineral = 0.65;
+                nd.tissue = [0.0; development::TISSUE_COUNT];
+                nd.tissue[development::tissue::ADH] = 0.45;
+                nd.tissue[development::tissue::STRUCTURE] = 0.55;
+            }
+            o.nodes = 3;
+            o.expr.adhesion = 0.45;
+            o.expr.mineral = 0.65;
+            o.expr.muscle = 0.0;
+            o.expr.lipid = 0.0;
+            o.refresh_biomech_cache();
+            o
+        };
+
+        // 1. Gap sweep on populated mechanics AND empty mechanics.
+        for (gap, expect_pos) in [
+            (0.0, true),
+            (0.5e-6, true),
+            (1.0e-6, true),
+            (1.01e-6, false),
+            (100.0e-6, false),
+            (5000.0e-6, false),
+        ] {
+            let mut o_empty = make_heavy_3(&mut led);
+            o_empty.position[2] = elev + o_empty.root_r_p_fast() + gap;
+            let n_empty = root_bed_normal_reaction_n(&o_empty, &env);
+            let lr_empty = holdfast_wet_load_ratio(&o_empty, &env);
+            assert_eq!(n_empty > 0.0, expect_pos, "empty gap={gap} N={n_empty}");
+            assert_eq!(lr_empty.is_some(), expect_pos, "empty gap={gap}");
+
+            let mut o_mech = make_heavy_3(&mut led);
+            o_mech.sync_mechanics([0.0; 3]);
+            let dz = (elev + o_mech.mechanics.radii[0] + gap) - o_mech.mechanics.pos[0][2];
+            o_mech.position[2] += dz;
+            o_mech.mechanics.translate([0.0, 0.0, dz]);
+            let n_mech = root_bed_normal_reaction_n(&o_mech, &env);
+            let lr_mech = holdfast_wet_load_ratio(&o_mech, &env);
+            assert_eq!(n_mech > 0.0, expect_pos, "mech gap={gap} N={n_mech}");
+            assert_eq!(lr_mech.is_some(), expect_pos, "mech gap={gap}");
+        }
+
+        // 2. Zero-reaction / rebounding guards at exact 0.0 gap.
+        {
+            // Neutrally / positively buoyant (`lipid = 0.90`) at gap == 0.0 -> 0.0.
+            let mut o_buoy = make_heavy_3(&mut led);
+            for nd in &mut o_buoy.graph.nodes {
+                nd.mineral = 0.0;
+                nd.tissue = [0.0; development::TISSUE_COUNT];
+                nd.tissue[development::tissue::ADH] = 0.25;
+                nd.tissue[development::tissue::LIPID] = 0.75;
+            }
+            o_buoy.graph.revision = o_buoy.graph.revision.wrapping_add(1);
+            o_buoy.expr.mineral = 0.0;
+            o_buoy.expr.lipid = 0.75;
+            o_buoy.sync_mechanics([0.0; 3]);
+            let dz = (elev + o_buoy.mechanics.radii[0]) - o_buoy.mechanics.pos[0][2];
+            o_buoy.position[2] += dz;
+            o_buoy.mechanics.translate([0.0, 0.0, dz]);
+            assert_eq!(root_bed_normal_reaction_n(&o_buoy, &env), 0.0);
+            assert!(holdfast_wet_load_ratio(&o_buoy, &env).is_none());
+
+            // Muscular organism with populated mechanics & `last_contact_normal_n == 0.0` -> 0.0.
+            let mut o_rebound = make_heavy_3(&mut led);
+            o_rebound.expr.muscle = 0.20;
+            o_rebound.sync_mechanics([0.0; 3]);
+            let dz = (elev + o_rebound.mechanics.radii[0]) - o_rebound.mechanics.pos[0][2];
+            o_rebound.position[2] += dz;
+            o_rebound.mechanics.translate([0.0, 0.0, dz]);
+            o_rebound.mechanics.last_contact_normal_n = 0.0;
+            assert_eq!(root_bed_normal_reaction_n(&o_rebound, &env), 0.0);
+            assert!(holdfast_wet_load_ratio(&o_rebound, &env).is_none());
+
+            // Empty mechanics moving upward (`last_vz_ms > 1e-9`) -> 0.0.
+            let mut o_up = make_heavy_3(&mut led);
+            o_up.position[2] = elev + o_up.root_r_p_fast();
+            o_up.last_vz_ms = 1.0e-6;
+            assert_eq!(root_bed_normal_reaction_n(&o_up, &env), 0.0);
+        }
+
+        // 3. Asymmetric 2-support lever (x/L = 0.1, 0.5, 0.9 -> 0.90, 0.50, 0.10 within 1e-9).
+        {
+            let span = 0.20;
+            for (frac, exp_ratio) in [(0.1, 0.90), (0.5, 0.50), (0.9, 0.10)] {
+                let mut o = make_heavy_3(&mut led);
+                o.graph.nodes[0].radius_m = 0.002;
+                o.graph.nodes[1].radius_m = 0.002;
+                o.graph.nodes[2].radius_m = 0.016;
+                o.graph.nodes[0].rest = [0.0, 0.0, 0.0];
+                o.graph.nodes[1].rest = [span, 0.0, 0.0];
+                o.graph.nodes[2].rest = [0.0, 0.0, 0.03];
+                o.graph.revision = o.graph.revision.wrapping_add(1);
+                o.sync_mechanics([0.0; 3]);
+                o.mechanics.pos[0] = [0.0, 0.0, elev + 0.002];
+                o.mechanics.pos[1] = [span, 0.0, elev + 0.002];
+                let w0 = o.mechanics.mass[0] * 9.81
+                    - mechanics::buoyancy(
+                        1025.0,
+                        (4.0 / 3.0) * std::f64::consts::PI * 0.002f64.powi(3),
+                        1.0,
+                        9.81,
+                    );
+                let w1 = o.mechanics.mass[1] * 9.81
+                    - mechanics::buoyancy(
+                        1025.0,
+                        (4.0 / 3.0) * std::f64::consts::PI * 0.002f64.powi(3),
+                        1.0,
+                        9.81,
+                    );
+                let w2 = o.mechanics.mass[2] * 9.81
+                    - mechanics::buoyancy(
+                        1025.0,
+                        (4.0 / 3.0) * std::f64::consts::PI * 0.016f64.powi(3),
+                        1.0,
+                        9.81,
+                    );
+                let w_tot = w0 + w1 + w2;
+                let x2 = (frac * span * w_tot - w1 * span) / w2;
+                o.mechanics.pos[2] = [x2, 0.0, elev + 0.04];
+                let n0 = root_bed_normal_reaction_n(&o, &env);
+                assert!(
+                    (n0 / w_tot - exp_ratio).abs() < 1e-9,
+                    "2-support lever frac={frac}: got N0/W={} expected={exp_ratio}",
+                    n0 / w_tot
+                );
+            }
+        }
+
+        // 4. Asymmetric 3-support Winkler reaction strictly differs from naive 1/3 equal split.
+        {
+            let g = eight_form_fixtures()[7].1.clone();
+            let mass = Reaction::Photosynthesis.react(&mut led, 48).unwrap();
+            let mut o = Organism::born(2, 0, 0, 0, 1, g, cell, [0.0, 0.0, elev], mass, 400_000);
+            o.graph.nodes.truncate(4);
+            o.graph.edges = vec![[0, 1], [0, 2], [0, 3]];
+            o.graph.webs.clear();
+            for nd in &mut o.graph.nodes {
+                nd.mineral = 0.70;
+                nd.tissue = [0.0; development::TISSUE_COUNT];
+                nd.tissue[development::tissue::ADH] = 0.45;
+                nd.tissue[development::tissue::STRUCTURE] = 0.55;
+            }
+            o.graph.nodes[0].radius_m = 0.003;
+            o.graph.nodes[1].radius_m = 0.003;
+            o.graph.nodes[2].radius_m = 0.003;
+            o.graph.nodes[3].radius_m = 0.020;
+            o.graph.nodes[0].rest = [0.0, 0.0, 0.0];
+            o.graph.nodes[1].rest = [0.20, 0.0, 0.0];
+            o.graph.nodes[2].rest = [0.0, 0.20, 0.0];
+            o.graph.nodes[3].rest = [0.02, 0.02, 0.05];
+            o.graph.revision = o.graph.revision.wrapping_add(1);
+            o.nodes = 4;
+            o.expr.adhesion = 0.45;
+            o.expr.mineral = 0.70;
+            o.expr.muscle = 0.0;
+            o.sync_mechanics([0.0; 3]);
+            o.mechanics.pos[0] = [0.0, 0.0, elev + 0.003];
+            o.mechanics.pos[1] = [0.20, 0.0, elev + 0.003];
+            o.mechanics.pos[2] = [0.0, 0.20, elev + 0.003];
+            o.mechanics.pos[3] = [0.02, 0.02, elev + 0.06];
+            let w_tot: f64 = (0..4)
+                .map(|k| {
+                    let rk = o.mechanics.radii[k];
+                    o.mechanics.mass[k] * 9.81
+                        - mechanics::buoyancy(
+                            1025.0,
+                            (4.0 / 3.0) * std::f64::consts::PI * rk * rk * rk,
+                            1.0,
+                            9.81,
+                        )
+                })
+                .sum();
+            let n0 = root_bed_normal_reaction_n(&o, &env);
+            let frac = n0 / w_tot;
+            assert!(
+                (frac - (1.0 / 3.0)).abs() > 0.30 && frac > 0.65,
+                "3-support eccentric Winkler must differ sharply from 1/3 split: got {frac}"
+            );
+        }
+
+        // 5. 1-support centered upright stalk bears 100% of W_net, and empty-vs-populated mechanics agree.
+        {
+            let mut o_emp = make_heavy_3(&mut led);
+            o_emp.heading_rad = 0.43;
+            o_emp.graph.nodes[1].rest = [0.0, 0.0, 0.04];
+            o_emp.graph.nodes[2].rest = [0.0, 0.0, 0.08];
+            o_emp.graph.revision = o_emp.graph.revision.wrapping_add(1);
+            o_emp.refresh_biomech_cache();
+            o_emp.position[2] = elev + o_emp.root_r_p_fast();
+            let n_emp = root_bed_normal_reaction_n(&o_emp, &env);
+
+            let mut o_pop = o_emp.clone();
+            o_pop.sync_mechanics([0.0; 3]);
+            // Place populated nodes rigidly to match upright centered rest frame.
+            let (sy, cy) = libm::sincos(o_pop.heading_rad);
+            for k in 0..3 {
+                let r = o_pop.graph.nodes[k].rest;
+                o_pop.mechanics.pos[k] = [
+                    cy * r[0] - sy * r[1],
+                    sy * r[0] + cy * r[1],
+                    elev + o_pop.mechanics.radii[0] + (r[2] - o_pop.graph.nodes[0].rest[2]),
+                ];
+            }
+            let n_pop = root_bed_normal_reaction_n(&o_pop, &env);
+            let w_tot: f64 = (0..3)
+                .map(|k| {
+                    let rk = o_pop.mechanics.radii[k];
+                    o_pop.mechanics.mass[k] * 9.81
+                        - mechanics::buoyancy(
+                            1025.0,
+                            (4.0 / 3.0) * std::f64::consts::PI * rk * rk * rk,
+                            1.0,
+                            9.81,
+                        )
+                })
+                .sum();
+            assert!((n_pop - w_tot).abs() < 1e-9, "1-support stalk N0={n_pop} vs W_tot={w_tot}");
+            assert!((n_emp - n_pop).abs() < 1e-9, "empty={n_emp} vs populated={n_pop}");
+        }
+    }
+
+    #[test]
+    fn wet_holdfast_hertz_scaling_persisted_area_growth_and_modal_sway_control() {
+        let sg = geo_sphere();
+        let cell = sg.default_shelf_cells[0];
+        let elev = -2.0;
+        let base_env = |current_u: f64| -> Vec<EnvCell> {
+            let mut env = sphere::default_env_cells(0.0, 291.0);
+            for c in &mut env {
+                c.elevation_m = elev;
+                c.sea_level_m = 0.0;
+                c.current_uv = [current_u, 0.0];
+                c.par = 1.0;
+            }
+            env
+        };
+
+        let reset_clean_life = |seed_id: u64| -> (Ledger, Life) {
+            let mut led = inventory();
+            let mut life = Life::new(seed_id, &mut led);
+            life.mutations_enabled = false;
+            let ob: i64 = life.organisms.iter().map(|o| o.biomass).sum();
+            if ob > 0 {
+                led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob)
+                    .unwrap();
+            }
+            life.organisms.clear();
+            life.zero_cell_labile();
+            life.aggregates.clear();
+            (led, life)
+        };
+
+        // 1. Hertz N^(2/3) scaling: 8x bed normal reaction yields 4x formation area (when uncapped).
+        {
+            let env = base_env(0.0);
+            let mut led = inventory();
+            let g = eight_form_fixtures()[7].1.clone();
+            let m = Reaction::Photosynthesis.react(&mut led, 48).unwrap();
+            let mut o_lo = Organism::born(1, 0, 0, 0, 1, g, cell, [0.0, 0.0, elev], m, 400_000);
+            o_lo.nodes = 3;
+            o_lo.graph.nodes.truncate(3);
+            for (idx, nd) in o_lo.graph.nodes.iter_mut().enumerate() {
+                nd.radius_m = 0.008;
+                nd.mineral = 0.40;
+                nd.rest = [0.0, 0.0, idx as f64 * 0.02];
+                nd.tissue = [0.0; development::TISSUE_COUNT];
+                nd.tissue[development::tissue::ADH] = 0.45;
+                nd.tissue[development::tissue::PHOTO] = 0.35;
+                nd.tissue[development::tissue::STRUCTURE] = 0.20;
+            }
+            o_lo.graph.revision = o_lo.graph.revision.wrapping_add(1);
+            o_lo.expr.adhesion = 0.45;
+            o_lo.expr.photo = 0.35;
+            o_lo.expr.muscle = 0.0;
+            o_lo.refresh_biomech_cache();
+            o_lo.sync_mechanics([0.0; 3]);
+            for k in 0..3 {
+                o_lo.mechanics.pos[k] = [0.0, 0.0, elev + 0.008 + k as f64 * 0.02];
+            }
+            o_lo.position = [0.0, 0.0, elev + 0.008];
+            let w_lo = root_bed_normal_reaction_n(&o_lo, &env[cell]);
+            let a_lo = holdfast_hertz_formation_area_m2(&o_lo, &env[cell]).unwrap();
+
+            let mut o_hi = o_lo.clone();
+            let extra_w = 7.0 * w_lo;
+            o_hi.mechanics.mass[0] += extra_w / 9.81;
+            let w_hi = root_bed_normal_reaction_n(&o_hi, &env[cell]);
+            let a_hi = holdfast_hertz_formation_area_m2(&o_hi, &env[cell]).unwrap();
+            assert!((w_hi / w_lo - 8.0).abs() < 1e-9);
+            assert!(
+                (a_hi / a_lo - 4.0).abs() < 1e-9,
+                "Hertz A_b must scale 8^(2/3)=4x: ratio={}",
+                a_hi / a_lo
+            );
+        }
+
+        // 2. Persisted bond area stays invariant across unload/reload/support shifts until overload break, then resets to 0.0.
+        {
+            let env_calm = base_env(0.05);
+            let (mut led, mut life) = reset_clean_life(731);
+            let g = eight_form_fixtures()[7].1.clone();
+            let m = Reaction::Photosynthesis.react(&mut led, 48).unwrap();
+            let mut o = Organism::born(1, 0, 0, 0, 1, g, cell, [0.0, 0.0, elev], m, 800_000);
+            o.graph.nodes.truncate(3);
+            for (idx, nd) in o.graph.nodes.iter_mut().enumerate() {
+                nd.mineral = 0.50;
+                nd.rest = [0.0, 0.0, idx as f64 * 0.03];
+                nd.tissue = [0.0; development::TISSUE_COUNT];
+                nd.tissue[development::tissue::ADH] = 0.45;
+                nd.tissue[development::tissue::PHOTO] = 0.35;
+                nd.tissue[development::tissue::STRUCTURE] = 0.20;
+            }
+            o.graph.revision = o.graph.revision.wrapping_add(1);
+            o.nodes = 3;
+            o.expr.adhesion = 0.45;
+            o.expr.photo = 0.35;
+            o.expr.mineral = 0.50;
+            o.expr.muscle = 0.0;
+            o.sync_mechanics([0.0; 3]);
+            for k in 0..3 {
+                o.mechanics.pos[k] = [0.0, 0.0, elev + o.mechanics.radii[0] + k as f64 * 0.03];
+            }
+            o.position = [0.0, 0.0, elev + o.mechanics.radii[0]];
+            life.organisms.push(o);
+            life.tick_with_env(1, &mut led, &env_calm);
+            assert!(life.organisms[0].sessile_anchored);
+            let a_persisted = life.organisms[0].holdfast_bond_area_m2;
+            assert!(a_persisted > 0.0);
+            let (f_ref, r_ref) = holdfast_wet_load_ratio(&life.organisms[0], &env_calm[cell]).unwrap();
+
+            // Adding buoyant lipid / zeroing mass or touching distal nodes does NOT alter persisted plaque capacity.
+            let mut o_unloaded = life.organisms[0].clone();
+            o_unloaded.mechanics.mass[0] = 1e-9;
+            o_unloaded.mechanics.pos[1] = [0.08, 0.0, elev + o_unloaded.mechanics.radii[1]];
+            let (f_unloaded, _) = holdfast_wet_load_ratio(&o_unloaded, &env_calm[cell]).unwrap();
+            assert!((f_unloaded - f_ref).abs() < 1e-12, "persisted bond area must remain invariant while anchored");
+            assert!(r_ref < 1.0);
+
+            // Surge past failure breaks bond and clears persisted area to 0.0.
+            let env_surge = base_env(80.0);
+            life.organisms[0].atp_uj = 800_000;
+            life.tick_with_env(2, &mut led, &env_surge);
+            assert!(!life.organisms[0].sessile_anchored);
+            assert_eq!(life.organisms[0].holdfast_bond_area_m2, 0.0);
+        }
+
+        // 3. Phase 6 anchored node growth keeps anchor & monotonically increases holdfast_bond_area_m2,
+        //    plus modal_sway responds to u > 0 and stays zero at u == 0.
+        {
+            let env_slow = base_env(0.06);
+            let (mut led, mut life) = reset_clean_life(732);
+            let g = eight_form_fixtures()[7].1.clone();
+            let m = Reaction::Photosynthesis.react(&mut led, 96).unwrap();
+            let mut o = Organism::born(1, 0, 0, 0, 1, g, cell, [0.0, 0.0, elev], m, 800_000);
+            o.graph.nodes.truncate(3);
+            o.graph.edges = vec![[0, 1], [1, 2]];
+            o.graph.webs.clear();
+            for (idx, nd) in o.graph.nodes.iter_mut().enumerate() {
+                nd.mineral = 0.55;
+                nd.radius_m = 0.008;
+                nd.rest = [0.0, 0.0, idx as f64 * 0.03];
+                nd.tissue = [0.0; development::TISSUE_COUNT];
+                nd.tissue[development::tissue::ADH] = 0.55;
+                nd.tissue[development::tissue::PHOTO] = 0.35;
+                nd.tissue[development::tissue::STRUCTURE] = 0.10;
+            }
+            o.graph.revision = o.graph.revision.wrapping_add(1);
+            o.nodes = 2;
+            o.expr.adhesion = 0.55;
+            o.expr.photo = 0.55;
+            o.expr.mineral = 0.55;
+            o.expr.muscle = 0.0;
+            o.refresh_biomech_cache();
+            o.position = [0.0, 0.0, elev + o.root_r_p_fast()];
+            life.organisms.push(o);
+            life.tick_with_env(31, &mut led, &env_slow);
+            assert!(life.organisms[0].sessile_anchored);
+            let a_before_growth = life.organisms[0].holdfast_bond_area_m2;
+            assert!(a_before_growth > 0.0);
+
+            life.organisms[0].atp_uj = 800_000;
+            life.tick_with_env(32, &mut led, &env_slow);
+            let grown = &life.organisms[0];
+            assert_eq!(grown.nodes, 3, "Phase 6 growth at tick 32 must add 3rd node");
+            assert!(grown.sessile_anchored, "anchored flora must retain anchor through Phase 6 growth");
+            let clr_after = exact_bed_clearance_m(grown.position[2], grown.root_r_p_fast(), elev);
+            assert!(clr_after.abs() <= 1e-6, "Phase 6 growth must keep root seated: clr={clr_after}");
+            assert!(
+                grown.holdfast_bond_area_m2 > a_before_growth,
+                "monotonic plaque accretion failed: before={a_before_growth} after={}",
+                grown.holdfast_bond_area_m2
+            );
+
+            // Step to tick 64 for modal_sway admission & driven flow vs calm zero displacement.
+            for t in 33..=64 {
+                life.organisms[0].atp_uj = 800_000;
+                life.tick_with_env(t, &mut led, &env_slow);
+            }
+            assert!(life.organisms[0].modal_sway.is_some());
+            let mut min_q0 = f64::INFINITY;
+            let mut max_q0 = f64::NEG_INFINITY;
+            let mut max_tip = 0.0f64;
+            for t in 65..=128 {
+                life.organisms[0].atp_uj = 800_000;
+                life.tick_with_env(t, &mut led, &env_slow);
+                let fl = life.organisms[0].modal_sway.as_deref().unwrap();
+                min_q0 = min_q0.min(fl.q[0]);
+                max_q0 = max_q0.max(fl.q[0]);
+                if let Some(ref d) = fl.detail {
+                    for fi in 0..d.free_nodes.len() {
+                        let mut dx = 0.0;
+                        let mut dy = 0.0;
+                        let mut dz = 0.0;
+                        for m in 0..modal::MODES {
+                            dx += fl.q[m] * d.modes[m][fi][0];
+                            dy += fl.q[m] * d.modes[m][fi][1];
+                            dz += fl.q[m] * d.modes[m][fi][2];
+                        }
+                        max_tip = max_tip.max(sqrt_nonneg_exact(dx * dx + dy * dy + dz * dz));
+                    }
+                }
+            }
+            assert!(max_q0 - min_q0 > 1e-6, "driven modal flora must oscillate: [{min_q0}, {max_q0}]");
+            assert!(max_tip > 1e-6, "driven modal flora tip disp={max_tip}");
+
+            // Calm flow on reset modal flora gives identically 0 mode amplitudes & 0 tip displacement.
+            let env_calm = base_env(0.0);
+            if let Some(fl) = life.organisms[0].modal_sway.as_deref_mut() {
+                fl.q = [0.0; modal::MODES];
+                fl.q_dot = [0.0; modal::MODES];
+            }
+            for t in 129..=160 {
+                life.organisms[0].atp_uj = 800_000;
+                life.tick_with_env(t, &mut led, &env_calm);
+                let fl = life.organisms[0].modal_sway.as_deref().unwrap();
+                assert_eq!(fl.q, [0.0; modal::MODES], "calm u=0 must produce q == 0");
+            }
+        }
+    }
+
+    #[test]
+    fn part_c2_exact_unilateral_winkler_seating_tipping_flooding_and_droop_regressions() {
+        let sg = geo_sphere();
+        let cell = sg.default_shelf_cells[0];
+        let elev = -2.0;
+        let base_env = |current_u: f64, sea_level: f64, cell_elev: f64| -> Vec<EnvCell> {
+            let mut env = sphere::default_env_cells(0.0, 291.0);
+            for c in &mut env {
+                c.elevation_m = cell_elev;
+                c.sea_level_m = sea_level;
+                c.current_uv = [current_u, 0.0];
+                c.par = 1.0;
+            }
+            env
+        };
+        let reset_clean_life = |seed_id: u64| -> (Ledger, Life) {
+            let mut led = inventory();
+            let mut life = Life::new(seed_id, &mut led);
+            life.mutations_enabled = false;
+            let ob: i64 = life.organisms.iter().map(|o| o.biomass).sum();
+            if ob > 0 {
+                led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob)
+                    .unwrap();
+            }
+            life.organisms.clear();
+            life.zero_cell_labile();
+            life.aggregates.clear();
+            (led, life)
+        };
+        let make_custom_stalk = |led: &mut Ledger, n_nodes: usize, rad_m: f64| -> Organism {
+            let g = eight_form_fixtures()[7].1.clone();
+            let m = Reaction::Photosynthesis.react(led, 96).unwrap();
+            let mut o = Organism::born(1, 0, 0, 0, 1, g, cell, [0.0, 0.0, elev], m, 800_000);
+            o.graph.nodes.truncate(n_nodes);
+            o.graph.edges = (0..n_nodes.saturating_sub(1))
+                .map(|k| [k as u8, (k + 1) as u8])
+                .collect();
+            o.graph.webs.clear();
+            for (k, nd) in o.graph.nodes.iter_mut().enumerate() {
+                nd.parent = if k == 0 { None } else { Some((k - 1) as u8) };
+                nd.radius_m = rad_m;
+                nd.mineral = 0.65;
+                nd.rest = [0.0, 0.0, k as f64 * 0.03];
+                nd.tissue = [0.0; development::TISSUE_COUNT];
+                nd.tissue[development::tissue::ADH] = 0.55;
+                nd.tissue[development::tissue::PHOTO] = 0.35;
+                nd.tissue[development::tissue::STRUCTURE] = 0.10;
+            }
+            o.graph.revision = o.graph.revision.wrapping_add(1);
+            o.nodes = n_nodes;
+            o.expr.adhesion = 0.55;
+            o.expr.photo = 0.35;
+            o.expr.mineral = 0.65;
+            o.expr.muscle = 0.0;
+            o.expr.lipid = 0.0;
+            o.refresh_biomech_cache();
+            o
+        };
+
+        // 1. Astra 8-contact unilateral Winkler KKT counterexample (reactivation required; greedy active-set fails).
+        {
+            let u = [0.0, -1.0, 2.0, -3.0, -2.0, 0.0, 7.0, 1.0];
+            let v = [0.0, -1.0, -2.0, -11.0, -4.0, -2.0, -1.0, -2.0];
+            let expected = [1.0, 0.0, 3.0, 0.0, 0.0, 0.0, 14.0, 1.0];
+            let mut reactions = [0.0f64; MAX_NODES];
+            assert!(solve_equal_stiffness_winkler_unilateral(
+                &u,
+                &v,
+                19.0,
+                105.0,
+                -22.0,
+                &mut reactions
+            ));
+            for k in 0..8 {
+                assert!(
+                    (reactions[k] - expected[k]).abs() < 1e-9,
+                    "8-contact Winkler reaction[{k}]={} expected={}",
+                    reactions[k],
+                    expected[k]
+                );
+            }
+        }
+
+        // 2. P0-C2-1 pre-seating ghost support counterexample:
+        //    Root 0 at -1 mm below bed, distal node 1 at 0 mm bed tangency, 40 mm horizontal separation.
+        {
+            let env = base_env(0.0, 0.0, elev);
+            let (mut led, mut life) = reset_clean_life(741);
+            let mut o = make_custom_stalk(&mut led, 2, 0.005);
+            o.graph.nodes[1].rest = [0.040, 0.0, 0.001];
+            o.graph.revision = o.graph.revision.wrapping_add(1);
+            o.sync_mechanics([0.0; 3]);
+            o.mechanics.pos[0] = [0.0, 0.0, elev + 0.005 - 0.001];
+            o.mechanics.pos[1] = [0.040, 0.0, elev + 0.005];
+            o.position = o.mechanics.center();
+            assert_eq!(
+                root_bed_normal_reaction_n(&o, &env[cell]),
+                0.0,
+                "post-seating lifting of distal node must leave root unsupported (20 mm >> r_c)"
+            );
+            assert!(holdfast_wet_load_ratio(&o, &env[cell]).is_none());
+            life.organisms.push(o);
+            life.tick_with_env(1, &mut led, &env);
+            assert!(
+                !life.organisms[0].sessile_anchored,
+                "P0-C2-1 ghost support must NOT latch in live tick"
+            );
+        }
+
+        // 3. 1-support lateral overhang & rotated Hertz rim boundary test (`0.5*r_c` pass vs `1.5*r_c` fail).
+        {
+            let env = base_env(0.0, 0.0, elev);
+            let mut led = inventory();
+            let mut o_off = make_custom_stalk(&mut led, 3, 0.005);
+            o_off.graph.nodes[1].rest = [0.02, 0.0, 0.04];
+            o_off.graph.nodes[2].rest = [0.04, 0.01, 0.08];
+            o_off.graph.revision = o_off.graph.revision.wrapping_add(1);
+            o_off.refresh_biomech_cache();
+            o_off.position = [0.0, 0.0, elev + 0.005];
+            assert_eq!(
+                root_bed_normal_reaction_n(&o_off, &env[cell]),
+                0.0,
+                "off-axis 1-support stalk (> r_c) must reject"
+            );
+
+            let mut o_bnd = make_custom_stalk(&mut led, 2, 0.005);
+            o_bnd.heading_rad = 0.73;
+            o_bnd.graph.nodes[1].rest = [0.0, 0.0, 0.04];
+            o_bnd.graph.revision = o_bnd.graph.revision.wrapping_add(1);
+            o_bnd.refresh_biomech_cache();
+            o_bnd.sync_mechanics([0.0; 3]);
+            o_bnd.mechanics.pos[0] = [0.0, 0.0, elev + 0.005];
+            o_bnd.mechanics.pos[1] = [0.0, 0.0, elev + 0.005 + 0.04];
+            let w_tot = root_bed_normal_reaction_n(&o_bnd, &env[cell]);
+            assert!(w_tot > 0.0);
+            let rc = cbrt_exact((3.0 * w_tot * 0.005) / (4.0 * HOLDFAST_E_STAR_PA)).min(0.005);
+            let mut w_net = [0.0f64; 2];
+            for k in 0..2 {
+                let rk = o_bnd.mechanics.radii[k];
+                let vol_k = (4.0 / 3.0) * std::f64::consts::PI * rk * rk * rk;
+                w_net[k] = o_bnd.mechanics.mass[k] * 9.81 - mechanics::buoyancy(1025.0, vol_k, 1.0, 9.81);
+            }
+            let (sy, cy) = libm::sincos(o_bnd.heading_rad);
+            let place_frac_rc = |org: &mut Organism, frac_rc: f64| {
+                let d_com = frac_rc * rc;
+                let x1 = d_com * (w_tot / w_net[1]);
+                org.mechanics.pos[1] = [cy * x1, sy * x1, elev + 0.005 + 0.04];
+            };
+            place_frac_rc(&mut o_bnd, 0.50);
+            let n_in = root_bed_normal_reaction_n(&o_bnd, &env[cell]);
+            assert!((n_in - w_tot).abs() < 1e-9, "within 0.5*r_c must bear W_tot: {n_in} vs {w_tot}");
+            place_frac_rc(&mut o_bnd, 1.50);
+            assert_eq!(
+                root_bed_normal_reaction_n(&o_bnd, &env[cell]),
+                0.0,
+                "beyond 1.5*r_c must tip and return 0.0"
+            );
+        }
+
+        // 4. 2-support collinear & nearly-collinear (`1e-4`) perpendicular overturning moment check.
+        {
+            let env = base_env(0.0, 0.0, elev);
+            let mut led = inventory();
+            let mut o = make_custom_stalk(&mut led, 3, 0.003);
+            o.sync_mechanics([0.0; 3]);
+            o.mechanics.pos[0] = [0.0, 0.0, elev + 0.003];
+            o.mechanics.pos[1] = [0.20, 0.0, elev + 0.003];
+            o.mechanics.pos[2] = [0.10, 0.05, elev + 0.04];
+            assert_eq!(
+                root_bed_normal_reaction_n(&o, &env[cell]),
+                0.0,
+                "2 collinear supports at y=0 with elevated mass at y=0.05 must overturn"
+            );
+
+            // Nearly collinear triangle (`y2 = 1e-4`): COM inside triangle succeeds cleanly,
+            // while orthogonal COM offset well outside edge (0,1) rejects cleanly.
+            o.mechanics.pos[0] = [0.0, 0.0, elev + 0.003];
+            o.mechanics.pos[1] = [0.20, 0.0, elev + 0.003];
+            o.mechanics.pos[2] = [0.10, 1.0e-4, elev + 0.003];
+            let w_tot: f64 = (0..3)
+                .map(|k| {
+                    let rk = o.mechanics.radii[k];
+                    o.mechanics.mass[k] * 9.81
+                        - mechanics::buoyancy(
+                            1025.0,
+                            (4.0 / 3.0) * std::f64::consts::PI * rk * rk * rk,
+                            1.0,
+                            9.81,
+                        )
+                })
+                .sum();
+            let n_near_in = root_bed_normal_reaction_n(&o, &env[cell]);
+            assert!(n_near_in > 0.0 && n_near_in <= w_tot + 1e-9);
+            o.mechanics.pos[2] = [0.10, -0.02, elev + 0.02];
+            assert_eq!(root_bed_normal_reaction_n(&o, &env[cell]), 0.0);
+        }
+
+        // 5. Single-node wet seating via live tick (|exact_bed_clearance_m| <= 1e-6, zero r_root burial).
+        {
+            let env = base_env(0.02, 0.0, elev);
+            let (mut led, mut life) = reset_clean_life(742);
+            let mut o = make_custom_stalk(&mut led, 1, 0.006);
+            o.position = [0.0, 0.0, elev + 0.006 + 0.5e-6];
+            o.mechanics = Mechanics::default();
+            o.last_vz_ms = 0.0;
+            life.organisms.push(o);
+            life.tick_with_env(1, &mut led, &env);
+            let org = &life.organisms[0];
+            assert!(org.sessile_anchored, "single-node benthic cell must latch");
+            assert!(org.holdfast_bond_area_m2 > 0.0);
+            let clr = exact_bed_clearance_m(org.position[2], 0.006, elev);
+            assert!(clr.abs() <= 1.0e-6, "single-node seating must leave |clr| <= 1e-6, got {clr}");
+            assert!(org.last_vz_ms.abs() < 1.0e-3, "single-node must not suffer r_root burial velocity: {}", org.last_vz_ms);
+        }
+
+        // 6. Drooping-root rejection (empty + populated, including buried below bed) + P0-C2-2 Phase-6 release.
+        {
+            let env = base_env(0.0, 0.0, elev);
+            let (mut led, mut life) = reset_clean_life(743);
+
+            // 6a. Empty mechanics drooping below root (`rest[1][2] = -0.010`), positioned at bed or buried.
+            let mut o_emp = make_custom_stalk(&mut led, 2, 0.005);
+            o_emp.graph.nodes[1].rest = [0.0, 0.0, -0.010];
+            o_emp.graph.revision = o_emp.graph.revision.wrapping_add(1);
+            o_emp.refresh_biomech_cache();
+            o_emp.position = [0.0, 0.0, elev + 0.005];
+            assert_eq!(root_bed_normal_reaction_n(&o_emp, &env[cell]), 0.0);
+            o_emp.position = [0.0, 0.0, elev + 0.005 - 0.003];
+            assert_eq!(root_bed_normal_reaction_n(&o_emp, &env[cell]), 0.0);
+
+            // 6b. Populated mechanics drooping buried distal node.
+            let mut o_pop = o_emp.clone();
+            o_pop.sync_mechanics([0.0; 3]);
+            o_pop.mechanics.pos[0] = [0.0, 0.0, elev + 0.005];
+            o_pop.mechanics.pos[1] = [0.0, 0.0, elev + 0.005 - 0.010];
+            assert_eq!(root_bed_normal_reaction_n(&o_pop, &env[cell]), 0.0);
+
+            // 6c. P0-C2-2: wet-anchored upright 2-node grows a 3rd drooping node at tick 32 -> releases cleanly.
+            let mut o_grow = make_custom_stalk(&mut led, 3, 0.006);
+            o_grow.nodes = 2;
+            o_grow.graph.nodes[2].rest = [0.0, 0.0, -0.012];
+            o_grow.graph.revision = o_grow.graph.revision.wrapping_add(1);
+            o_grow.refresh_biomech_cache();
+            o_grow.position = [0.0, 0.0, elev + 0.006];
+            life.organisms.push(o_grow);
+            life.tick_with_env(31, &mut led, &env);
+            assert!(life.organisms[0].sessile_anchored && life.organisms[0].holdfast_bond_area_m2 > 0.0);
+            life.organisms[0].atp_uj = 800_000;
+            life.tick_with_env(32, &mut led, &env);
+            let grown = &life.organisms[0];
+            assert_eq!(grown.nodes, 3);
+            assert!(!grown.sessile_anchored, "P0-C2-2 drooping Phase-6 growth must release lifted root");
+            assert_eq!(grown.holdfast_bond_area_m2, 0.0);
+            assert!(grown.modal_sway.is_none());
+        }
+
+        // 7. Dry-anchored -> first flooding: calm flood persists bond once; surge flood releases cleanly.
+        for (current_u, expect_hold) in [(0.05, true), (80.0, false)] {
+            let env_dry = base_env(0.0, 0.0, 0.5);
+            let (mut led, mut life) = reset_clean_life(744 + if expect_hold { 0 } else { 1 });
+            let mut o = make_custom_stalk(&mut led, 3, 0.007);
+            o.position = [0.0, 0.0, 0.5 + 0.007];
+            life.organisms.push(o);
+            life.tick_with_env(1, &mut led, &env_dry);
+            assert!(life.organisms[0].sessile_anchored, "must latch on dry land");
+            assert_eq!(life.organisms[0].holdfast_bond_area_m2, 0.0);
+
+            let env_flood = base_env(current_u, 2.0, 0.5);
+            life.organisms[0].atp_uj = 800_000;
+            life.tick_with_env(2, &mut led, &env_flood);
+            let flooded = &life.organisms[0];
+            assert_eq!(
+                flooded.sessile_anchored, expect_hold,
+                "first flooding current={current_u} anchor state mismatch"
+            );
+            if expect_hold {
+                let a_b = flooded.holdfast_bond_area_m2;
+                assert!(a_b > 0.0, "calm first flooding must persist positive Hertz bond area");
+                let mut o_unloaded = flooded.clone();
+                o_unloaded.sync_mechanics([0.0; 3]);
+                for k in 0..3 {
+                    o_unloaded.mechanics.pos[k] = [0.0, 0.0, 0.5 + 0.007 + k as f64 * 0.03];
+                }
+                o_unloaded.mechanics.mass[0] = 1e-9;
+                let f0 = holdfast_wet_load_ratio(flooded, &env_flood[cell]).unwrap().0;
+                let f1 = holdfast_wet_load_ratio(&o_unloaded, &env_flood[cell]).unwrap().0;
+                assert!((f0 - f1).abs() < 1e-12, "flooded persisted area must be invariant to subsequent unload");
+            } else {
+                assert_eq!(flooded.holdfast_bond_area_m2, 0.0);
+                assert!(flooded.modal_sway.is_none());
+            }
+        }
+
+        // 8. Sub-2mm custom root radius (0.0015 m) avoids root_r_p_fast() 2mm clamp bias.
+        {
+            let env = base_env(0.0, 0.0, elev);
+            let mut led = inventory();
+            let mut o = make_custom_stalk(&mut led, 3, 0.0015);
+            o.position = [0.0, 0.0, elev + 0.0015];
+            let geom = organism_root_and_lowest_geometry(&o).unwrap();
+            assert!((geom.1 - 0.0015).abs() < 1e-12, "sub-2mm r_root mismatch: {}", geom.1);
+            let n0 = root_bed_normal_reaction_n(&o, &env[cell]);
+            let rc_exp = cbrt_exact((3.0 * n0 * 0.0015) / (4.0 * HOLDFAST_E_STAR_PA)).min(0.0015);
+            let a_exp = std::f64::consts::PI * rc_exp * rc_exp;
+            let a_got = holdfast_hertz_formation_area_m2(&o, &env[cell]).unwrap();
+            assert!(
+                (a_got - a_exp).abs() < 1e-15,
+                "sub-2mm Hertz area must use 0.0015 not 0.002 clamp: got={a_got} exp={a_exp}"
+            );
         }
     }
 }

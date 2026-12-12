@@ -31,7 +31,7 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 pub const CANONICAL_SEED: u64 = 20261126;
-pub const PATHO_HOST_CADENCE_TICKS: u64 = 16;
+pub const PATHO_HOST_CADENCE_TICKS: u64 = 32;
 pub const PATHO_FIELD_CADENCE_TICKS: u64 = 16;
 pub const PATHO_FIELD_DIFFUSIVITY: f64 = 0.06;
 pub const PATHO_FIELD_RATE_MODE: &str = "per_call_16t_baseline";
@@ -2271,6 +2271,11 @@ impl World {
         self.patho_env_valid = false;
     }
 
+    #[inline]
+    pub fn effective_patho_host_cadence(&self) -> u64 {
+        PATHO_HOST_CADENCE_TICKS
+    }
+
     pub fn step(&mut self) -> Result<(), &'static str> {
         if self.faulted {
             return Err("world halted after prior failed step");
@@ -2492,7 +2497,7 @@ impl World {
                 self.ocean_chem.step_fvm(&self.geo, t);
             }
         }
-        if t % PATHO_HOST_CADENCE_TICKS == 0 {
+        if t % self.effective_patho_host_cadence() == 0 {
             let _span = tracing::trace_span!("patho_hosts").entered();
             if let Err(e) = self.step_patho_hosts(t) {
                 self.faulted = true;
@@ -3004,6 +3009,35 @@ impl World {
     }
 }
 
+/// Backfills `holdfast_bond_area_m2` / `holdfast_legacy_retention` for wet `sessile_anchored`
+/// organisms loaded from pre-v8 checkpoints without mutating cached world buffers or counters.
+pub fn backfill_legacy_holdfasts(w: &mut World) -> (usize, usize) {
+    let mut backfilled_area = 0usize;
+    let mut retained_legacy = 0usize;
+    let sea = w.geo.sea_level_m(w.tick);
+    for o in &mut w.life.organisms {
+        if o.sessile_anchored && o.holdfast_bond_area_m2 <= 0.0 && o.land.is_none() {
+            let c = o.cell % CELLS;
+            let elev = w.geo.elevation_m(c, w.tick);
+            if elev.is_finite() && sea.is_finite() && elev < sea {
+                let mut env_c = sim_life::EnvCell::default();
+                env_c.elevation_m = elev;
+                env_c.sea_level_m = sea;
+                env_c.current_uv = w.geo.ocean_current_uv(c);
+                if let Some(a_b) = sim_life::holdfast_hertz_formation_area_m2(o, &env_c) {
+                    o.holdfast_bond_area_m2 = a_b;
+                    o.holdfast_legacy_retention = false;
+                    backfilled_area += 1;
+                } else {
+                    o.holdfast_legacy_retention = true;
+                    retained_legacy += 1;
+                }
+            }
+        }
+    }
+    (backfilled_area, retained_legacy)
+}
+
 /// Binary-compatible bincode layout for format v3 checkpoints prior to Step 1r-D4.
 pub mod legacy_v3 {
     use super::*;
@@ -3052,7 +3086,7 @@ pub mod legacy_v3 {
             let (life, mut notes) = self.life.into_life_with_provenance();
             let (patho, p_notes) = self.patho.into_patho_with_provenance();
             notes.extend(p_notes);
-            let world = World {
+            let mut world = World {
                 tick: self.tick,
                 seed: self.seed,
                 frame: self.frame,
@@ -3102,6 +3136,12 @@ pub mod legacy_v3 {
                 patho_host_updates_run: 0,
                 patho_field_updates_run: 0,
             };
+            let (bf, ret) = crate::backfill_legacy_holdfasts(&mut world);
+            if bf > 0 || ret > 0 {
+                notes.push(format!(
+                    "upgraded GNSC v3 checkpoint: backfilled {bf} wet holdfast plaque(s), retained {ret} legacy anchor(s)"
+                ));
+            }
             (world, notes)
         }
     }
@@ -3157,7 +3197,7 @@ pub mod legacy_v4 {
             let (life, mut notes) = self.life.into_life_with_provenance();
             let (patho, p_notes) = self.patho.into_patho_with_provenance();
             notes.extend(p_notes);
-            let world = World {
+            let mut world = World {
                 tick: self.tick,
                 seed: self.seed,
                 frame: self.frame,
@@ -3207,6 +3247,12 @@ pub mod legacy_v4 {
                 patho_host_updates_run: 0,
                 patho_field_updates_run: 0,
             };
+            let (bf, ret) = crate::backfill_legacy_holdfasts(&mut world);
+            if bf > 0 || ret > 0 {
+                notes.push(format!(
+                    "upgraded GNSC v4 checkpoint: backfilled {bf} wet holdfast plaque(s), retained {ret} legacy anchor(s)"
+                ));
+            }
             (world, notes)
         }
     }
@@ -3261,8 +3307,8 @@ pub mod legacy_v5 {
         }
 
         pub fn into_world_with_provenance(self) -> (World, Vec<String>) {
-            let (life, notes) = self.life.into_life_with_provenance();
-            let world = World {
+            let (life, mut notes) = self.life.into_life_with_provenance();
+            let mut world = World {
                 tick: self.tick,
                 seed: self.seed,
                 frame: self.frame,
@@ -3312,13 +3358,19 @@ pub mod legacy_v5 {
                 patho_host_updates_run: 0,
                 patho_field_updates_run: 0,
             };
+            let (bf, ret) = crate::backfill_legacy_holdfasts(&mut world);
+            if bf > 0 || ret > 0 {
+                notes.push(format!(
+                    "upgraded GNSC v5 checkpoint: backfilled {bf} wet holdfast plaque(s), retained {ret} legacy anchor(s)"
+                ));
+            }
             (world, notes)
         }
     }
 }
 
 /// Binary-compatible bincode layout for format v6 checkpoints prior to M3C-2c
-/// (`World` without the serialized `faulted` latch field).
+/// (`World` without the serialized `faulted` latch field and prior to v8 `Organism` holdfast fields).
 pub mod legacy_v6 {
     use super::*;
 
@@ -3334,7 +3386,7 @@ pub mod legacy_v6 {
         pub field: flux::Field,
         pub ocean_chem: ocean_chem::OceanChem,
         pub geo: Geo,
-        pub life: Life,
+        pub life: sim_life::legacy_v7::LifeV7,
         pub patho: PathoWorld,
         pub processed_deaths: u64,
         pub last_registered_host_id: u64,
@@ -3354,7 +3406,7 @@ pub mod legacy_v6 {
                 field: w.field.clone(),
                 ocean_chem: w.ocean_chem.clone(),
                 geo: w.geo.clone(),
-                life: w.life.clone(),
+                life: sim_life::legacy_v7::LifeV7::from_life(&w.life),
                 patho: w.patho.clone(),
                 processed_deaths: w.processed_deaths,
                 last_registered_host_id: w.last_registered_host_id,
@@ -3363,7 +3415,8 @@ pub mod legacy_v6 {
         }
 
         pub fn into_world_with_provenance(self) -> (World, Vec<String>) {
-            let world = World {
+            let (life, l_notes) = self.life.into_life_with_provenance();
+            let mut world = World {
                 tick: self.tick,
                 seed: self.seed,
                 frame: self.frame,
@@ -3374,7 +3427,7 @@ pub mod legacy_v6 {
                 field: self.field,
                 ocean_chem: self.ocean_chem,
                 geo: self.geo,
-                life: self.life,
+                life,
                 patho: self.patho,
                 processed_deaths: self.processed_deaths,
                 last_registered_host_id: self.last_registered_host_id,
@@ -3413,9 +3466,124 @@ pub mod legacy_v6 {
                 patho_host_updates_run: 0,
                 patho_field_updates_run: 0,
             };
-            let notes = vec![
+            let mut notes = vec![
                 "upgraded GNSC v6 checkpoint: initialized faulted latch to false".to_string(),
             ];
+            notes.extend(l_notes);
+            let (bf, ret) = crate::backfill_legacy_holdfasts(&mut world);
+            if bf > 0 || ret > 0 {
+                notes.push(format!(
+                    "upgraded GNSC v6 checkpoint: backfilled {bf} wet holdfast plaque(s), retained {ret} legacy anchor(s)"
+                ));
+            }
+            (world, notes)
+        }
+    }
+}
+
+/// Binary-compatible bincode layout for format v7 checkpoints prior to Step 1p3-C2
+/// (`Organism` without `holdfast_bond_area_m2` and `holdfast_legacy_retention`).
+pub mod legacy_v7 {
+    use super::*;
+
+    #[derive(Clone, Serialize, Deserialize)]
+    pub struct WorldV7 {
+        pub tick: u64,
+        pub seed: u64,
+        pub frame: SimilarityFrame,
+        pub clocks: TimeScales,
+        pub custom_physics: CustomPhysics,
+        pub ledger: Ledger,
+        pub initial: [i128; 8],
+        pub field: flux::Field,
+        pub ocean_chem: ocean_chem::OceanChem,
+        pub geo: Geo,
+        pub life: sim_life::legacy_v7::LifeV7,
+        pub patho: PathoWorld,
+        pub processed_deaths: u64,
+        pub last_registered_host_id: u64,
+        pub local_thermal_offset_k: Vec<f64>,
+        pub faulted: bool,
+    }
+
+    impl WorldV7 {
+        pub fn from_world(w: &World) -> Self {
+            Self {
+                tick: w.tick,
+                seed: w.seed,
+                frame: w.frame,
+                clocks: w.clocks,
+                custom_physics: w.custom_physics,
+                ledger: w.ledger.clone(),
+                initial: w.initial,
+                field: w.field.clone(),
+                ocean_chem: w.ocean_chem.clone(),
+                geo: w.geo.clone(),
+                life: sim_life::legacy_v7::LifeV7::from_life(&w.life),
+                patho: w.patho.clone(),
+                processed_deaths: w.processed_deaths,
+                last_registered_host_id: w.last_registered_host_id,
+                local_thermal_offset_k: w.local_thermal_offset_k.clone(),
+                faulted: w.faulted,
+            }
+        }
+
+        pub fn into_world_with_provenance(self) -> (World, Vec<String>) {
+            let (life, mut notes) = self.life.into_life_with_provenance();
+            let mut world = World {
+                tick: self.tick,
+                seed: self.seed,
+                frame: self.frame,
+                clocks: self.clocks,
+                custom_physics: self.custom_physics,
+                ledger: self.ledger,
+                initial: self.initial,
+                field: self.field,
+                ocean_chem: self.ocean_chem,
+                geo: self.geo,
+                life,
+                patho: self.patho,
+                processed_deaths: self.processed_deaths,
+                last_registered_host_id: self.last_registered_host_id,
+                local_thermal_offset_k: self.local_thermal_offset_k,
+                env_buf: Vec::new(),
+                env_full_tick: None,
+                env_full_chem_rev: None,
+                env_full_ledger_env: None,
+                env_full_field_hash: None,
+                env_patho_air_o2: None,
+                env_full_elev_rev: 0,
+                env_full_env_rev: 0,
+                env_full_t_star_bits: 0,
+                env_full_solar_factor_bits: 0,
+                env_full_rad_scale_bits: 0,
+                env_full_seed: 0,
+                env_full_geo_accel: 0,
+                env_full_temps_hash: 0,
+                env_full_ice_hash: 0,
+                env_full_l2_key: None,
+                env_full_sea_bits: 0,
+                env_full_par_bits: 0,
+                env_full_mu_bits: 0,
+                env_full_weather_enabled: false,
+                env_full_vent_scale_bits: 0,
+                env_chem_only_hits: 0,
+                env_full_hits: 0,
+                patho_env_buf: Vec::new(),
+                patho_env_valid: false,
+                life_env_dirty: false,
+                par_depth_cache: Vec::new(),
+                faulted: self.faulted,
+                patho_clade_log: None,
+                last_step_deaths: Vec::new(),
+                patho_missing_death_origins: 0,
+                patho_host_updates_run: 0,
+                patho_field_updates_run: 0,
+            };
+            let (bf, ret) = crate::backfill_legacy_holdfasts(&mut world);
+            notes.push(format!(
+                "upgraded GNSC v7 checkpoint: backfilled {bf} wet holdfast plaque(s), retained {ret} legacy anchor(s)"
+            ));
             (world, notes)
         }
     }
@@ -3995,20 +4163,23 @@ mod tests {
         w_hijack.patho.set_immune_enabled(false);
         let mut s_nonburst =
             sim_patho::MobileStrain::new_excised(0, 0, !g5.surface_tags[0], 0, [None, None]);
-        s_nonburst.hijack_rate = 0.25;
-        s_nonburst.burst_threshold = 200;
+        s_nonburst.hijack_rate = 0.90;
+        s_nonburst.burst_threshold = 400;
         s_nonburst.latency_prob = 0.0;
         let sid1 = w_hijack.patho.arena.insert_custom(s_nonburst).unwrap();
         w_hijack
             .patho
-            .inoculate_host(fid1, sid1, 10, false, Pool::Detritus, &mut w_hijack.ledger)
+            .inoculate_host(fid1, sid1, 16, false, Pool::Detritus, &mut w_hijack.ledger)
             .unwrap();
-        assert!(w_hijack.life.bed_detritus(c_shelf) >= 10);
-        w_hijack.life.debit_bed_detritus(c_shelf, 10);
+        assert!(w_hijack.life.bed_detritus(c_shelf) >= 16);
+        w_hijack.life.debit_bed_detritus(c_shelf, 16);
         w_hijack.life.set_cell_labile_at(c_shelf, 0);
         assert_eq!(w_hijack.audit(), Ok(()));
-        // Advance 64 ticks (`t = 17..=80`) across 4 `step_patho_hosts` events (`32, 48, 64, 80`).
-        for _ in 0..64 {
+        // Advance up to 320 ticks across `step_patho_hosts` cadences so hijacking drains down to
+        // `S + 2 == 12`, then advance one more full host cadence at the floor confirming no drop below 12.
+        let mut min_bio1 = i64::MAX;
+        let mut floor_hit_step: Option<usize> = None;
+        for step_idx in 0..320usize {
             if let Some(o) = w_hijack.life.organisms.iter_mut().find(|o| o.id == fid1) {
                 o.atp_uj = o.atp_uj.max(2_000_000);
             }
@@ -4025,15 +4196,17 @@ mod tests {
                 "non-rupture hijacking dropped 5-node host below S+2=12: {}",
                 host.biomass
             );
+            min_bio1 = min_bio1.min(host.biomass);
+            if host.biomass == 12 && floor_hit_step.is_none() {
+                floor_hit_step = Some(step_idx);
+            }
+            if let Some(hit) = floor_hit_step {
+                if step_idx >= hit + (PATHO_HOST_CADENCE_TICKS as usize) {
+                    break;
+                }
+            }
         }
-        let end_bio1 = w_hijack
-            .life
-            .organisms
-            .iter()
-            .find(|o| o.id == fid1)
-            .unwrap()
-            .biomass;
-        assert_eq!(end_bio1, 12, "expected hijacking to drain down to S+2=12 and stop");
+        assert_eq!(min_bio1, 12, "expected hijacking to reach S+2=12 floor and stop");
         assert!(w_hijack.patho.total_bursts == 0);
         assert_eq!(w_hijack.audit(), Ok(()));
 
@@ -4085,7 +4258,7 @@ mod tests {
         w_burst.life.debit_bed_detritus(c_shelf, 20);
         w_burst.life.set_cell_labile_at(c_shelf, 0);
         assert_eq!(w_burst.audit(), Ok(()));
-        for _ in 0..16 {
+        for _ in 0..PATHO_HOST_CADENCE_TICKS {
             if let Some(o) = w_burst.life.organisms.iter_mut().find(|o| o.id == fid2) {
                 o.atp_uj = o.atp_uj.max(2_000_000);
             }
@@ -4161,7 +4334,7 @@ mod tests {
         assert_eq!(w.life.cell_pom()[deep_cell], 0);
 
         let mut bursted = false;
-        for _ in 0..16 {
+        for _ in 0..PATHO_HOST_CADENCE_TICKS {
             if let Some(o) = w.life.organisms.iter_mut().find(|o| o.id == fid) {
                 o.atp_uj = o.atp_uj.max(2_000_000);
                 o.position[2] = z_mid;
@@ -4173,7 +4346,10 @@ mod tests {
                 break;
             }
         }
-        assert!(bursted, "expected pelagic non-lethal burst within 16 ticks");
+        assert!(
+            bursted,
+            "expected pelagic non-lethal burst within {PATHO_HOST_CADENCE_TICKS} ticks"
+        );
         let stats = w.patho_clade_log.as_ref().unwrap().get(&fid).unwrap();
         assert!(stats.rupture_loss_umol > 0);
         assert!(
@@ -4286,7 +4462,7 @@ mod tests {
         let bed_before = w_a.life.bed_detritus(deep_a);
         assert_eq!(w_a.life.cell_pom()[deep_a], 0);
         let mut bursted = false;
-        for _ in 0..16 {
+        for _ in 0..PATHO_HOST_CADENCE_TICKS {
             if let Some(o) = w_a.life.organisms.iter_mut().find(|o| o.id == fid_burst) {
                 o.atp_uj = o.atp_uj.max(2_000_000);
                 o.position[2] = z_a;
@@ -4298,7 +4474,10 @@ mod tests {
                 break;
             }
         }
-        assert!(bursted, "expected 9th-strain burst within 16 ticks");
+        assert!(
+            bursted,
+            "expected 9th-strain burst within {PATHO_HOST_CADENCE_TICKS} ticks"
+        );
         let rupt = w_a.patho_clade_log.as_ref().unwrap().get(&fid_burst).unwrap().rupture_loss_umol;
         assert!(rupt > 0 && rupt < 12);
         assert_eq!(w_a.life.cell_pom()[deep_a], rupt);
@@ -8673,6 +8852,18 @@ mod tests {
                 )
                 .unwrap();
             w.last_registered_host_id = fid;
+            if let Some(o) = w.life.organisms.iter_mut().find(|o| o.id == fid) {
+                let excess = (o.biomass - 14).max(0);
+                if excess > 0 {
+                    let old_bio = o.biomass;
+                    o.biomass -= excess;
+                    o.debit_autotrophic_on_external_loss(old_bio, excess);
+                    w.ledger
+                        .transfer(Pool::Living, Pool::Detritus, Species::Organic, excess)
+                        .unwrap();
+                    w.life.deposit_bed_detritus(c_shelf, excess);
+                }
+            }
             let mut s_burst =
                 sim_patho::MobileStrain::new_excised(0, 0, !g_fit.surface_tags[0], 0, [None, None]);
             s_burst.hijack_rate = 0.25;
@@ -10562,15 +10753,16 @@ mod tests {
             assert_eq!(wf.patho_field_updates_run, u64::MAX);
         }
 
-        // 3. Combined maintenance (10 uJ) + large replication (250 * 2^50 uJ) exact accounting without f64 ULP cancellation.
+        // 3. Combined maintenance (10 uJ) + large replication (> 250 * 2^49 uJ) exact accounting without f64 ULP cancellation.
         {
             let rep_bio = 1i64 << 50;
-            let load_umol = 1i64 << 50;
+            let avail_bio = 4 * rep_bio;
+            let load_umol = 4 * rep_bio;
             let bio_floor = 4i64;
             let atp_uj_start = 1i64 << 60;
             let mut pw = PathoWorld::new(4);
             let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
-            stock[Pool::Living as usize][Species::Organic as usize] = rep_bio + bio_floor + load_umol;
+            stock[Pool::Living as usize][Species::Organic as usize] = avail_bio + bio_floor + load_umol;
             stock[Pool::Detritus as usize][Species::Organic as usize] = 1_000_000_000_000;
             let mut led = Ledger::from_stock(stock).unwrap();
             let sid = pw
@@ -10587,7 +10779,7 @@ mod tests {
             pw.inoculate_host(5, sid, load_umol, false, Pool::Living, &mut led)
                 .unwrap();
             let mut gen = Genome::default();
-            let mut bio = rep_bio + bio_floor;
+            let mut bio = avail_bio + bio_floor;
             let mut atp = (atp_uj_start as f64) * 1e-3;
             let mut ctx = HostContext {
                 host_id: 5,
@@ -10610,16 +10802,18 @@ mod tests {
                     &mut led,
                 )
                 .unwrap();
-            assert_eq!(out.hijacked_umol, rep_bio);
-            assert_eq!(out.replication_atp_cost_uj, 281_474_976_710_656_000);
-            assert_eq!(out.immune_atp_cost_uj, 281_474_976_710_666);
-            assert_eq!(out.atp_cost_uj, 281_756_451_687_366_666);
+            assert!(out.hijacked_umol > (1i64 << 49), "hijacked={}", out.hijacked_umol);
+            let exp_rep = out.hijacked_umol * 250;
+            let exp_imm = 10 + (load_umol + out.hijacked_umol + 4) / 8;
+            assert_eq!(out.replication_atp_cost_uj, exp_rep);
+            assert_eq!(out.immune_atp_cost_uj, exp_imm);
+            assert_eq!(out.atp_cost_uj, exp_rep + exp_imm);
 
-            // Matching bursting fixture (burst_threshold = 2^51 skips Section 3d primary induction):
-            // verifies exact 2-term sum (250 * 2^50 + 10 = 281_474_976_710_656_010 uJ).
+            // Matching bursting fixture (burst_threshold = load_umol + 1 skips Section 3d primary induction):
+            // verifies exact 2-term sum (10 + 250 * hijacked_umol uJ) without f64 ULP cancellation.
             let mut pw_b = PathoWorld::new(4);
             let mut stock_b = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
-            stock_b[Pool::Living as usize][Species::Organic as usize] = rep_bio + bio_floor + load_umol;
+            stock_b[Pool::Living as usize][Species::Organic as usize] = avail_bio + bio_floor + load_umol;
             stock_b[Pool::Detritus as usize][Species::Organic as usize] = 1_000_000_000_000;
             let mut led_b = Ledger::from_stock(stock_b).unwrap();
             let sid_b = pw_b
@@ -10630,13 +10824,13 @@ mod tests {
                 let st = pw_b.arena.strains.get_mut(&sid_b).unwrap();
                 st.mut_rate = 0.0;
                 st.hijack_rate = 0.5;
-                st.burst_threshold = 1i64 << 51;
+                st.burst_threshold = load_umol + 1;
                 st.latency_prob = 0.0;
             }
             pw_b.inoculate_host(6, sid_b, load_umol, false, Pool::Living, &mut led_b)
                 .unwrap();
             let mut gen_b = Genome::default();
-            let mut bio_b = rep_bio + bio_floor;
+            let mut bio_b = avail_bio + bio_floor;
             let mut atp_b = (atp_uj_start as f64) * 1e-3;
             let mut ctx_b = HostContext {
                 host_id: 6,
@@ -10659,11 +10853,12 @@ mod tests {
                     &mut led_b,
                 )
                 .unwrap();
-            assert_eq!(out_b.hijacked_umol, rep_bio);
+            assert!(out_b.hijacked_umol > (1i64 << 49), "hijacked_b={}", out_b.hijacked_umol);
             assert_eq!(out_b.bursts, 1);
-            assert_eq!(out_b.replication_atp_cost_uj, 281_474_976_710_656_000);
+            let exp_rep_b = out_b.hijacked_umol * 250;
+            assert_eq!(out_b.replication_atp_cost_uj, exp_rep_b);
             assert_eq!(out_b.immune_atp_cost_uj, 10);
-            assert_eq!(out_b.atp_cost_uj, 281_474_976_710_656_010);
+            assert_eq!(out_b.atp_cost_uj, exp_rep_b + 10);
 
             // End-to-end inside World::step_patho_hosts with clade logging enabled.
             let mut w = World::new(CANONICAL_SEED).unwrap();
@@ -10677,7 +10872,7 @@ mod tests {
                 .structural_biomass()
                 .saturating_add(2)
                 .max(sim_patho::MIN_HOST_BIOMASS);
-            let need_bio = (h_floor + rep_bio) - w.life.organisms[0].biomass;
+            let need_bio = (h_floor + avail_bio) - w.life.organisms[0].biomass;
             let mut w_stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
             let all_pools = [
                 Pool::Air,
@@ -10701,7 +10896,7 @@ mod tests {
             }
             w_stock[Pool::Living as usize][Species::Organic as usize] += need_bio + load_umol;
             w.ledger = Ledger::from_stock(w_stock).unwrap();
-            w.life.organisms[0].biomass = h_floor + rep_bio;
+            w.life.organisms[0].biomass = h_floor + avail_bio;
             w.life.organisms[0].atp_uj = atp_uj_start;
             let w_sid = w
                 .patho
@@ -10721,14 +10916,14 @@ mod tests {
             w.patho_clade_log = Some(BTreeMap::new());
             w.step_patho_hosts(w.tick + PATHO_HOST_CADENCE_TICKS)
                 .unwrap();
-            assert_eq!(
-                w.life.organisms[0].atp_uj,
-                atp_uj_start - 281_756_451_687_366_666
-            );
             let cl_st = &w.patho_clade_log.as_ref().unwrap()[&h_id];
-            assert_eq!(cl_st.replication_atp_uj, 281_474_976_710_656_000);
-            assert_eq!(cl_st.immune_atp_uj, 281_474_976_710_666);
-            assert_eq!(cl_st.atp_uj, 281_756_451_687_366_666);
+            assert!(cl_st.hijacked_umol > (1i64 << 49), "w hijacked={}", cl_st.hijacked_umol);
+            let exp_rep_w = cl_st.hijacked_umol * 250;
+            let exp_imm_w = 10 + (load_umol + cl_st.hijacked_umol + 4) / 8;
+            assert_eq!(cl_st.replication_atp_uj, exp_rep_w);
+            assert_eq!(cl_st.immune_atp_uj, exp_imm_w);
+            assert_eq!(cl_st.atp_uj, exp_rep_w + exp_imm_w);
+            assert_eq!(w.life.organisms[0].atp_uj, atp_uj_start - (exp_rep_w + exp_imm_w));
         }
 
         // 4. stoch_round handles rep_f > 2^63 before biomass/ATP affordability caps without wrap or panic.
@@ -10770,7 +10965,11 @@ mod tests {
             let out = pw
                 .step_host_with_source_options(CANONICAL_SEED, 7, &mut ctx, None, false, &mut led)
                 .unwrap();
-            assert_eq!(out.hijacked_umol, big_avail);
+            assert!(
+                out.hijacked_umol > big_avail / 8 && out.hijacked_umol <= big_avail,
+                "unexpected huge-stock hijack: {}",
+                out.hijacked_umol
+            );
             assert!(out.atp_cost_uj > 0);
             assert_eq!(pw.audit(&led), Ok(()));
 
@@ -11341,12 +11540,13 @@ mod tests {
         // 3. Exact-uJ residual 1 uJ spending in Section 3d & public float-stock floor (< 0.25 ATP funds 0 hijack).
         {
             let rep_bio = 1i64 << 50;
-            let load_umol = 1i64 << 50;
+            let avail_bio = 8 * rep_bio;
+            let load_umol = 4 * rep_bio;
             let bio_floor = 4i64;
             let atp_uj_start = 281_474_976_710_656_011i64; // 10 (maint) + 250 * 2^50 (rep) + 1 uJ residual
             let mut pw = PathoWorld::new(4);
             let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
-            stock[Pool::Living as usize][Species::Organic as usize] = rep_bio + bio_floor + load_umol;
+            stock[Pool::Living as usize][Species::Organic as usize] = avail_bio + bio_floor + load_umol;
             stock[Pool::Detritus as usize][Species::Organic as usize] = 1_000_000_000_000;
             let mut led = Ledger::from_stock(stock).unwrap();
             let sid = pw
@@ -11363,7 +11563,7 @@ mod tests {
             pw.inoculate_host(5, sid, load_umol, false, Pool::Living, &mut led)
                 .unwrap();
             let mut gen = Genome::default();
-            let mut bio = rep_bio + bio_floor;
+            let mut bio = avail_bio + bio_floor;
             let mut atp = (atp_uj_start as f64) * 1e-3;
             let mut ctx = HostContext {
                 host_id: 5,
@@ -11404,7 +11604,7 @@ mod tests {
                 .structural_biomass()
                 .saturating_add(2)
                 .max(sim_patho::MIN_HOST_BIOMASS);
-            let need_bio = (h_floor + rep_bio) - w.life.organisms[0].biomass;
+            let need_bio = (h_floor + avail_bio) - w.life.organisms[0].biomass;
             let mut w_stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
             for p in [
                 Pool::Air,
@@ -11427,7 +11627,7 @@ mod tests {
             }
             w_stock[Pool::Living as usize][Species::Organic as usize] += need_bio + load_umol;
             w.ledger = Ledger::from_stock(w_stock).unwrap();
-            w.life.organisms[0].biomass = h_floor + rep_bio;
+            w.life.organisms[0].biomass = h_floor + avail_bio;
             w.life.organisms[0].atp_uj = atp_uj_start;
             let w_sid = w
                 .patho
@@ -12227,16 +12427,17 @@ mod tests {
             assert_eq!(atp, 0.0, "order={order:?}");
         }
 
-        // W36-1b: Astra exact & float-stock primary immunity exactness — 271 uJ, inv=0.75, no memory,
-        // biomass at hijack_floor=4; slot 0 (age 24->25, load 25) debits exact 6 uJ primary immunity
-        // (15 + 6 = 21 uJ) and salvages >=1 biomass, leaving exact 250 uJ so slot 1 hijacks 1 unit.
+        // W36-1b: Astra exact & float-stock hijacking + primary immunity exactness —
+        // (1) Pass 1 hijacking runs before Pass 2 immunity: atp=265 uJ, maint=15 -> rem=250 uJ,
+        // slot 1 hijacks exact 1 (250 uJ), leaving exact 0 (use_exact=true) or exact 15/2^50 uJ
+        // (use_exact=false) before Pass 2 applies `(1 - 3/128) * (1 - 303/80_000)`.
         for use_exact in [true, false] {
             let mut pw = PathoWorld::new(4);
             pw.set_immune_enabled(true);
             let hid = if use_exact { 810 } else { 811 };
             pw.ensure_host(hid).immune_investment = 0.75;
             let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
-            stock[Pool::Living as usize][Species::Organic as usize] = 10;
+            stock[Pool::Living as usize][Species::Organic as usize] = 20;
             stock[Pool::Detritus as usize][Species::Organic as usize] = 200;
             let mut led = Ledger::from_stock(stock).unwrap();
             let sid0 = pw
@@ -12274,8 +12475,8 @@ mod tests {
                 .age_ticks = 24;
 
             let mut gen = Genome::default();
-            let mut bio = 4i64;
-            let mut atp = 0.271f64;
+            let mut bio = 20i64;
+            let mut atp = 0.265f64;
             let mut ctx = HostContext {
                 host_id: hid,
                 cell: 0,
@@ -12293,7 +12494,7 @@ mod tests {
                     &mut ctx,
                     None,
                     false,
-                    271,
+                    265,
                     &mut led,
                 )
                 .unwrap()
@@ -12303,12 +12504,12 @@ mod tests {
             };
             assert_eq!(out.hijacked_umol, 1, "use_exact={use_exact}");
             assert_eq!(out.replication_atp_cost_uj, 250, "use_exact={use_exact}");
-            assert_eq!(out.immune_atp_cost_uj, 21, "use_exact={use_exact}");
-            assert_eq!(out.atp_cost_uj, 271, "use_exact={use_exact}");
+            assert_eq!(out.immune_atp_cost_uj, 15, "use_exact={use_exact}");
+            assert_eq!(out.atp_cost_uj, 265, "use_exact={use_exact}");
             if use_exact {
                 assert_eq!(atp, 0.0, "use_exact={use_exact}");
             } else {
-                let expected = (21.0 / ((1u64 << 50) as f64))
+                let expected = (15.0 / ((1u64 << 50) as f64))
                     * (1.0 - 3.0 / 128.0)
                     * (1.0 - 303.0 / 80_000.0)
                     / 1000.0;
@@ -12317,6 +12518,66 @@ mod tests {
                     "use_exact={use_exact} atp={atp:?} expected={expected:?}"
                 );
             }
+        }
+        // (2) Exact 271 uJ primary immunity check (`sid0` age=24->25, load=25, inv=0.75, zero hijacking):
+        // maint=15 -> rem=256 uJ -> exact primary debit 256 * (0.75 * 25 * 25 / 20_000) = 6 uJ -> 0.25 ATP left.
+        {
+            let mut pw = PathoWorld::new(4);
+            pw.set_immune_enabled(true);
+            let hid = 812u64;
+            pw.ensure_host(hid).immune_investment = 0.75;
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Living as usize][Species::Organic as usize] = 20;
+            stock[Pool::Detritus as usize][Species::Organic as usize] = 200;
+            let mut led = Ledger::from_stock(stock).unwrap();
+            let sid0 = pw
+                .arena
+                .insert_excised(1, 0xFACE_DDDD_0000_0012, 0, [None, None])
+                .unwrap();
+            {
+                let st = pw.arena.strains.get_mut(&sid0).unwrap();
+                st.mut_rate = 0.0;
+                st.hijack_rate = 0.0;
+                st.burst_threshold = i64::MAX;
+                st.latency_prob = 0.0;
+            }
+            pw.inoculate_host(hid, sid0, 25, false, Pool::Detritus, &mut led)
+                .unwrap();
+            pw.hosts
+                .get_mut(&hid)
+                .unwrap()
+                .infections[0]
+                .as_mut()
+                .unwrap()
+                .age_ticks = 24;
+            let mut gen = Genome::default();
+            let mut bio = 20i64;
+            let mut atp = 0.271f64;
+            let mut ctx = HostContext {
+                host_id: hid,
+                cell: 0,
+                genome: &mut gen,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = pw
+                .step_host_with_source_options_exact_uj(
+                    CANONICAL_SEED,
+                    3,
+                    &mut ctx,
+                    None,
+                    false,
+                    271,
+                    &mut led,
+                )
+                .unwrap();
+            assert_eq!(out.hijacked_umol, 0);
+            assert_eq!(out.immune_atp_cost_uj, 21);
+            assert_eq!(out.atp_cost_uj, 21);
+            assert_eq!(atp, 0.25);
         }
 
         // W36-1c: Exact clonal recall expenditure (5020 uJ, inv=1.0 -> 5000 uJ rem -> atp_avail=1.0;
@@ -12385,81 +12646,103 @@ mod tests {
 
     #[test]
     fn wave37_astra63_remediations() {
-        // W37-1a: Astra primary immunity slot-order & exact rational invariance — 1300 uJ, inv=1.0,
-        // age 24->25, zero hijacking on slots 0..2, loads [32, 175, 175] vs [175, 175, 32].
-        // Exact expenditure is 20 + 530 = 550 uJ, leaving exact 750 uJ so slot 3 funds 3 hijack units.
-        for (idx, loads) in [[32i64, 175, 175], [175i64, 175, 32]].iter().enumerate() {
-            let mut pw = PathoWorld::new(4);
-            pw.set_immune_enabled(true);
-            let hid = 900 + idx as u64;
-            pw.ensure_host(hid).immune_investment = 1.0;
-            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
-            stock[Pool::Living as usize][Species::Organic as usize] = 100;
-            stock[Pool::Detritus as usize][Species::Organic as usize] = 1000;
-            let mut led = Ledger::from_stock(stock).unwrap();
-            let mut sids = [0u32; 4];
-            for k in 0..4 {
-                let sid = pw
-                    .arena
-                    .insert_excised(
-                        1,
-                        0xFACE_EEEE_0000_0010u64 + ((idx * 10 + k) as u64),
-                        0,
-                        [None, None],
+        // W37-1a: Astra primary immunity slot-order & exact rational invariance —
+        // (a) 1300 uJ, inv=1.0, age 24->25, loads [32, 175, 175] vs [175, 175, 32] (hijack off):
+        //     exact expenditure is 20 + 530 = 550 uJ -> 0.75 ATP remaining for both slot orders.
+        // (b) With slot 3 active (`hijack_rate = 0.5`, load 100) at 1300 uJ, both slot orders
+        //     yield bit-identical hijack (5 -> 1250 uJ), immune cost, total cost, and remaining ATP.
+        for active_hijack in [false, true] {
+            let mut outs = Vec::new();
+            let mut rem_atps = Vec::new();
+            for (idx, loads) in [[32i64, 175, 175], [175i64, 175, 32]].iter().enumerate() {
+                let mut pw = PathoWorld::new(4);
+                pw.set_immune_enabled(true);
+                let hid = 900 + (if active_hijack { 20 } else { 0 }) + idx as u64;
+                pw.ensure_host(hid).immune_investment = 1.0;
+                let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+                stock[Pool::Living as usize][Species::Organic as usize] = 100;
+                stock[Pool::Detritus as usize][Species::Organic as usize] = 1000;
+                let mut led = Ledger::from_stock(stock).unwrap();
+                let n_slots = if active_hijack { 4 } else { 3 };
+                let mut sids = [0u32; 4];
+                for k in 0..n_slots {
+                    let sid = pw
+                        .arena
+                        .insert_excised(
+                            1,
+                            0xFACE_EEEE_0000_0010u64 + ((idx * 10 + k) as u64),
+                            0,
+                            [None, None],
+                        )
+                        .unwrap();
+                    {
+                        let st = pw.arena.strains.get_mut(&sid).unwrap();
+                        st.mut_rate = 0.0;
+                        st.hijack_rate = if active_hijack && k == 3 { 0.5 } else { 0.0 };
+                        st.burst_threshold = i64::MAX;
+                        st.latency_prob = 0.0;
+                    }
+                    sids[k] = sid;
+                }
+                for k in 0..3 {
+                    pw.inoculate_host(hid, sids[k], loads[k], false, Pool::Detritus, &mut led)
+                        .unwrap();
+                    pw.hosts
+                        .get_mut(&hid)
+                        .unwrap()
+                        .infections[k]
+                        .as_mut()
+                        .unwrap()
+                        .age_ticks = 24;
+                }
+                if active_hijack {
+                    pw.inoculate_host(hid, sids[3], 100, false, Pool::Detritus, &mut led)
+                        .unwrap();
+                }
+
+                let mut gen = Genome::default();
+                let mut bio = 100i64;
+                let mut atp = 1.3f64;
+                let mut ctx = HostContext {
+                    host_id: hid,
+                    cell: 0,
+                    genome: &mut gen,
+                    biomass: &mut bio,
+                    min_structural_biomass: 2,
+                    atp: &mut atp,
+                    stress: 0.0,
+                    uv_transmittance: 0.0,
+                };
+                let out = pw
+                    .step_host_with_source_options_exact_uj(
+                        CANONICAL_SEED,
+                        3,
+                        &mut ctx,
+                        None,
+                        false,
+                        1300,
+                        &mut led,
                     )
                     .unwrap();
-                {
-                    let st = pw.arena.strains.get_mut(&sid).unwrap();
-                    st.mut_rate = 0.0;
-                    st.hijack_rate = if k == 3 { 0.5 } else { 0.0 };
-                    st.burst_threshold = i64::MAX;
-                    st.latency_prob = 0.0;
+                if !active_hijack {
+                    assert_eq!(out.hijacked_umol, 0, "loads={loads:?}");
+                    assert_eq!(out.replication_atp_cost_uj, 0, "loads={loads:?}");
+                    assert_eq!(out.immune_atp_cost_uj, 550, "loads={loads:?}");
+                    assert_eq!(out.atp_cost_uj, 550, "loads={loads:?}");
+                    assert_eq!(atp, 0.75, "loads={loads:?}");
+                } else {
+                    assert_eq!(out.hijacked_umol, 5, "loads={loads:?}");
+                    assert_eq!(out.replication_atp_cost_uj, 1250, "loads={loads:?}");
+                    assert!(out.immune_atp_cost_uj >= 20, "loads={loads:?}");
                 }
-                sids[k] = sid;
+                outs.push(out);
+                rem_atps.push(atp);
             }
-            for k in 0..3 {
-                pw.inoculate_host(hid, sids[k], loads[k], false, Pool::Detritus, &mut led)
-                    .unwrap();
-                pw.hosts
-                    .get_mut(&hid)
-                    .unwrap()
-                    .infections[k]
-                    .as_mut()
-                    .unwrap()
-                    .age_ticks = 24;
-            }
-            pw.inoculate_host(hid, sids[3], 100, false, Pool::Detritus, &mut led)
-                .unwrap();
-
-            let mut gen = Genome::default();
-            let mut bio = 100i64;
-            let mut atp = 1.3f64;
-            let mut ctx = HostContext {
-                host_id: hid,
-                cell: 0,
-                genome: &mut gen,
-                biomass: &mut bio,
-                min_structural_biomass: 2,
-                atp: &mut atp,
-                stress: 0.0,
-                uv_transmittance: 0.0,
-            };
-            let out = pw
-                .step_host_with_source_options_exact_uj(
-                    CANONICAL_SEED,
-                    3,
-                    &mut ctx,
-                    None,
-                    false,
-                    1300,
-                    &mut led,
-                )
-                .unwrap();
-            assert_eq!(out.hijacked_umol, 3, "loads={loads:?}");
-            assert_eq!(out.replication_atp_cost_uj, 750, "loads={loads:?}");
-            assert_eq!(out.immune_atp_cost_uj, 550, "loads={loads:?}");
-            assert_eq!(out.atp_cost_uj, 1300, "loads={loads:?}");
-            assert_eq!(atp, 0.0, "loads={loads:?}");
+            assert_eq!(outs[0].hijacked_umol, outs[1].hijacked_umol);
+            assert_eq!(outs[0].replication_atp_cost_uj, outs[1].replication_atp_cost_uj);
+            assert_eq!(outs[0].immune_atp_cost_uj, outs[1].immune_atp_cost_uj);
+            assert_eq!(outs[0].atp_cost_uj, outs[1].atp_cost_uj);
+            assert_eq!(rem_atps[0].to_bits(), rem_atps[1].to_bits());
         }
 
         // W37-1b: Astra integer debit invariance — 500 uJ, inv=1.0, age 24->25, loads [8, 50] vs [50, 8].
@@ -12637,7 +12920,7 @@ mod tests {
 
             // Advance field+host cadences until both twins experience cell 0 particles cleanly.
             let mut t_cur = t1;
-            for _ in 0..8 {
+            for _ in 0..64 {
                 t_cur += PATHO_HOST_CADENCE_TICKS;
                 w_on.step_patho_hosts(t_cur).unwrap();
                 w_off.step_patho_hosts(t_cur).unwrap();

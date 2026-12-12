@@ -550,6 +550,24 @@ impl PredictiveForebrain {
             brain.w_reflex[1][0] *= inv1;
             brain.w_reflex[1][1] *= inv1;
         }
+        for l in &g.loci {
+            if l.innovation < 2 {
+                for slot in 0..2 {
+                    let a = (l.innovation as usize) * 2 + slot;
+                    for k in 0..N_AFF {
+                        let raw = i32::from(l.neural_cis[slot][k]);
+                        if raw != 0 {
+                            let mut d = 0.65 * (raw as f64 / 16384.0);
+                            if (k == 0 || k == 1) && a == 1 {
+                                d *= 0.15;
+                            }
+                            brain.w_reflex[a][k] =
+                                (f64::from(brain.w_reflex[a][k]) + d).clamp(-2.5, 2.5) as f32;
+                        }
+                    }
+                }
+            }
+        }
         for a in 0..N_ACT {
             if act_cnt[a] > 0 {
                 let inv_c = 1.0 / (act_cnt[a] as f64);
@@ -2289,12 +2307,14 @@ mod tests {
         let base_graph = crate::development::develop(&base, 1.0, 0.0);
 
         let mut cis_hits = 0usize;
+        let mut basal_hits = 0usize;
+        let mut dup_hits = 0usize;
         let mut sign_flips = 0usize;
         let mut pos_deltas = 0usize;
         let mut neg_deltas = 0usize;
         let mut slot_mask = 0u8;
         let mut lane_mask = 0u8;
-        for t in 1..=4000u64 {
+        for t in 1..=8000u64 {
             let r2 = protocol::draw(777, t, 1, 3);
             if (105..=149).contains(&((r2 & 0xFF) as u8)) {
                 let mut m = base.clone();
@@ -2302,29 +2322,55 @@ mod tests {
                 assert_eq!(crate::development::express(&m), base_expr);
                 assert_eq!(crate::development::develop(&m, 1.0, 0.0), base_graph);
                 cis_hits += 1;
-                for slot in 0..2 {
-                    for lane in 0..8 {
-                        let c = m.loci[2].neural_cis[slot][lane];
-                        let eff = m.loci[2].effective_neural_weight(slot, lane);
-                        if c != 0 || m.loci[2].neural_flip_mask != 0 && ((m.loci[2].neural_flip_mask >> (slot * 8 + lane)) & 1) != 0 {
-                            slot_mask |= 1 << slot;
-                            lane_mask |= 1 << lane;
-                            if eff == -8_000 {
-                                sign_flips += 1;
-                            } else if c > 0 {
-                                pos_deltas += 1;
-                            } else {
-                                neg_deltas += 1;
+                let mut mutated_basal = false;
+                let mut mutated_dup = false;
+                for (li, loc) in m.loci.iter().enumerate() {
+                    for slot in 0..2 {
+                        for lane in 0..8 {
+                            let c = loc.neural_cis[slot][lane];
+                            let flipped = loc.neural_flip_mask != 0
+                                && ((loc.neural_flip_mask >> (slot * 8 + lane)) & 1) != 0;
+                            if c != 0 || flipped {
+                                if li < 2 {
+                                    mutated_basal = true;
+                                } else if li == 2 {
+                                    mutated_dup = true;
+                                    slot_mask |= 1 << slot;
+                                    lane_mask |= 1 << lane;
+                                    if loc.effective_neural_weight(slot, lane) == -8_000 {
+                                        sign_flips += 1;
+                                    }
+                                }
+                                if !flipped {
+                                    if c > 0 {
+                                        pos_deltas += 1;
+                                    } else {
+                                        neg_deltas += 1;
+                                    }
+                                }
                             }
                         }
                     }
                 }
+                if mutated_basal {
+                    basal_hits += 1;
+                }
+                if mutated_dup {
+                    dup_hits += 1;
+                }
             }
         }
-        assert!(cis_hits >= 500, "cis_hits={cis_hits}");
+        assert!(cis_hits >= 1000, "cis_hits={cis_hits}");
+        assert!(basal_hits >= 550, "basal_hits={basal_hits}/{cis_hits}");
+        assert!(dup_hits >= 280, "dup_hits={dup_hits}/{cis_hits}");
         assert_eq!(slot_mask, 0b11);
         assert_eq!(lane_mask, 0xFF);
-        assert!(sign_flips >= 35, "expected ~1/8 exact flips, got {sign_flips}/{cis_hits}");
+        assert!(sign_flips >= 35, "expected ~1/8 exact flips on dup locus, got {sign_flips}/{dup_hits}");
+        let flip_frac = sign_flips as f64 / dup_hits.max(1) as f64;
+        assert!(
+            (0.06..=0.20).contains(&flip_frac),
+            "unexpected dup flip fraction: {sign_flips}/{dup_hits} = {flip_frac}"
+        );
         let total_shifts = pos_deltas + neg_deltas;
         let frac_pos = pos_deltas as f64 / total_shifts.max(1) as f64;
         assert!(
@@ -2573,5 +2619,94 @@ mod tests {
                 b_avx2.last_weight_delta_norm.to_bits()
             );
         }
+    }
+
+    #[test]
+    fn basal_raw_cis_32_address_symmetry_4quadrant_and_zero_somatic_leak() {
+        for vent in [false, true] {
+            let base = crate::development::basal(vent);
+            let b0 = PredictiveForebrain::from_genome(&base);
+            assert_eq!(b0.w_reflex, [[0.0; N_AFF]; N_ACT]);
+            assert_eq!(b0.w_act, [[0.0; N_LAT]; N_ACT]);
+            assert_eq!(b0.w_val, [0.0; 3]);
+            let expr0 = crate::development::express(&base);
+            let dev0 = crate::development::develop(&base, 1.0, 0.0);
+
+            for i in 0..2usize {
+                for slot in 0..2usize {
+                    for lane in 0..N_AFF {
+                        for q in [1i16, 8192, 16384, 32767] {
+                            let mut gp = base.clone();
+                            let mut gn = base.clone();
+                            gp.loci[i].neural_cis[slot][lane] = q;
+                            gn.loci[i].neural_cis[slot][lane] = -q;
+                            gp.loci[i].neural_flip_mask = u16::MAX; // Decoder must use raw neural_cis only.
+                            let bp = PredictiveForebrain::from_genome(&gp);
+                            let bn = PredictiveForebrain::from_genome(&gn);
+                            let row = i * 2 + slot;
+                            assert!(bp.w_reflex[row][lane] > 0.0);
+                            assert_eq!(
+                                bp.w_reflex[row][lane],
+                                -bn.w_reflex[row][lane],
+                                "mismatch at ({i},{slot},{lane}) q={q}"
+                            );
+                            for a in 0..N_ACT {
+                                assert_eq!(bp.w_act[a], [0.0; N_LAT]);
+                                for k in 0..N_AFF {
+                                    if a != row || k != lane {
+                                        assert_eq!(bp.w_reflex[a][k], 0.0);
+                                        assert_eq!(bn.w_reflex[a][k], 0.0);
+                                    }
+                                }
+                            }
+                            assert_eq!(bp.w_val, [0.0; 3]);
+                            assert_eq!(crate::development::express(&gp), expr0);
+                            assert_eq!(crate::development::develop(&gp, 1.0, 0.0), dev0);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Exact 4-quadrant (++, +-, -+, --) reachability for (drive, turn) and (optical, chem) turn,
+        // plus zero mirror bias on mirrored optical/acoustic inputs.
+        let mut quad_dt = [0usize; 4];
+        let mut quad_oc = [0usize; 4];
+        for s0 in [-1i16, 1] {
+            for s1 in [-1i16, 1] {
+                let mut g = crate::development::basal(false);
+                g.loci[0].neural_cis[0][0] = s0 * 16_384; // drive const (a=0, k=0)
+                g.loci[0].neural_cis[1][2] = s1 * 16_384; // turn optical (a=1, k=2)
+                let b = PredictiveForebrain::from_genome(&g);
+                let qi = usize::from(b.w_reflex[0][0] < 0.0) * 2 + usize::from(b.w_reflex[1][2] < 0.0);
+                quad_dt[qi] += 1;
+
+                let mut g2 = crate::development::basal(false);
+                g2.loci[0].neural_cis[1][2] = s0 * 16_384; // optical turn (a=1, k=2)
+                g2.loci[0].neural_cis[1][5] = s1 * 16_384; // chem turn (a=1, k=5)
+                let b2 = PredictiveForebrain::from_genome(&g2);
+                let q2 = usize::from(b2.w_reflex[1][2] < 0.0) * 2 + usize::from(b2.w_reflex[1][5] < 0.0);
+                quad_oc[q2] += 1;
+            }
+        }
+        assert_eq!(quad_dt, [1, 1, 1, 1]);
+        assert_eq!(quad_oc, [1, 1, 1, 1]);
+
+        let mut s_l = LocalSensoryInput::default();
+        s_l.photons = [0.6, 0.4, 0.2, 0.4, 0.2];
+        s_l.eye_hexels = [0.8, 0.8, 0.1, 0.1, 0.8, 0.8, 0.1, 0.1, 0.8, 0.8, 0.1, 0.1, 0.8, 0.8, 0.1, 0.1];
+        s_l.sound_lr = [[0.2; 8], [0.05; 8]];
+        let mut s_r = s_l.clone();
+        s_r.eye_hexels = [0.1, 0.1, 0.8, 0.8, 0.1, 0.1, 0.8, 0.8, 0.1, 0.1, 0.8, 0.8, 0.1, 0.1, 0.8, 0.8];
+        s_r.sound_lr = [[0.05; 8], [0.2; 8]];
+        let mut gm = crate::development::basal(false);
+        gm.loci[0].neural_cis[1][2] = 16_384;
+        gm.loci[0].neural_cis[1][4] = 12_000;
+        let mut bm_l = PredictiveForebrain::from_genome(&gm);
+        let mut bm_r = PredictiveForebrain::from_genome(&gm);
+        bm_l.observe_full_mode(&s_l, [0.0; 4], 0.0, 0.9, 0, 0.03125, crate::SimdMode::Scalar);
+        bm_r.observe_full_mode(&s_r, [0.0; 4], 0.0, 0.9, 0, 0.03125, crate::SimdMode::Scalar);
+        assert!(bm_l.action_vec[1].abs() > 0.05);
+        assert!((bm_l.action_vec[1] + bm_r.action_vec[1]).abs() < 1e-12);
     }
 }
