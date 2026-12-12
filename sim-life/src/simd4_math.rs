@@ -1,5 +1,5 @@
 //! Exact 0-ULP bit-identical 4-wide AVX2 transcendentals matching `libm 0.2.16`
-//! (`log`, `cos` on `[0, TAU]`, `exp`) with strictly NO FMA instructions.
+//! (`log`, `cos` on `[0, TAU]`, `exp`, `atan`, `atan2`) with strictly NO FMA instructions.
 
 use core::arch::x86_64::*;
 
@@ -169,6 +169,178 @@ pub(crate) unsafe fn cos_0_tau_x4_exact(x: F64x4) -> F64x4 {
     res
 }
 
+#[cold]
+#[inline(never)]
+fn sincos_x4_fallback_cold(
+    xs: [f64; 4],
+    bad_m: i32,
+    s_out: &mut [f64; 4],
+    c_out: &mut [f64; 4],
+) {
+    for lane in 0..4usize {
+        if (bad_m & (1 << lane)) != 0 {
+            let (s, c) = libm::sincos(xs[lane]);
+            s_out[lane] = s;
+            c_out[lane] = c;
+        }
+    }
+}
+
+/// Bit-exact 4-wide `(libm::sin(x), libm::cos(x))` on `[0, TAU]` in AVX2 (`x: F64x4`).
+/// Falls back per bad lane to `libm::sincos` near multiples of `PI/2`, outside `[lo_bound, hi_bound]`,
+/// or on NaN/Inf/signed-zero.
+macro_rules! sincos_0_tau_x4_eval {
+    ($x:expr) => {{
+        let x: F64x4 = $x;
+        let lo_bound = F64x4::splat(f64::from_bits(0x3e46_a09e_0000_0000));
+        let hi_bound = F64x4::splat(f64::from_bits(0x401c_463b_ffff_ffff));
+        let ui = _mm256_castpd_si256(x.0);
+        let hi = _mm256_srli_epi64::<32>(ui);
+        let c0 = _mm256_cmpeq_epi64(hi, _mm256_set1_epi64x(0x3ff9_21fb));
+        let c1 = _mm256_cmpeq_epi64(hi, _mm256_set1_epi64x(0x4009_21fb));
+        let c2 = _mm256_cmpeq_epi64(hi, _mm256_set1_epi64x(0x4012_d97c));
+        let c3 = _mm256_cmpeq_epi64(hi, _mm256_set1_epi64x(0x4019_21fb));
+        let canc_v = F64x4(_mm256_castsi256_pd(_mm256_or_si256(
+            _mm256_or_si256(c0, c1),
+            _mm256_or_si256(c2, c3),
+        )));
+        let dom_ok = x.vge(lo_bound).vand(x.vle(hi_bound));
+        let fast_ok = F64x4(_mm256_andnot_pd(canc_v.0, dom_ok.0));
+        let bad_m = (!fast_ok.movemask()) & 15;
+        if bad_m == 15 {
+            let mut sout = [0.0f64; 4];
+            let mut cout = [0.0f64; 4];
+            sincos_x4_fallback_cold(x.to_array(), 15, &mut sout, &mut cout);
+            (F64x4::load_unaligned(&sout), F64x4::load_unaligned(&cout))
+        } else {
+            let xv = if bad_m != 0 {
+                F64x4::vselect(fast_ok, x, F64x4::splat(0.5))
+            } else {
+                x
+            };
+
+            let m1 = xv.vgt(F64x4::splat(f64::from_bits(0x3fe9_21fb_ffff_ffff)));
+            let m2 = xv.vgt(F64x4::splat(f64::from_bits(0x4002_d97c_ffff_ffff)));
+            let m3 = xv.vgt(F64x4::splat(f64::from_bits(0x400f_6a7a_ffff_ffff)));
+            let m4 = xv.vgt(F64x4::splat(f64::from_bits(0x4015_fdbc_ffff_ffff)));
+
+            let zero = F64x4::splat(0.0);
+            let one = F64x4::splat(1.0);
+            let half = F64x4::splat(0.5);
+            let pio2_1 = F64x4::splat(1.57079632673412561417e+00);
+            let pio2_1t = F64x4::splat(6.07710050650619224932e-11);
+
+            let fn_v = F64x4::vselect(m1, one, zero)
+                .vadd(F64x4::vselect(m2, one, zero))
+                .vadd(F64x4::vselect(m3, one, zero))
+                .vadd(F64x4::vselect(m4, one, zero));
+            let k_p1 = fn_v.vmul(pio2_1);
+            let k_p1t = fn_v.vmul(pio2_1t);
+            let z = xv.vsub(k_p1);
+            let y0 = z.vsub(k_p1t);
+            let y1 = z.vsub(y0).vsub(k_p1t);
+
+            let zz = y0.vmul(y0);
+            let ww = zz.vmul(zz);
+
+            let kc1 = F64x4::splat(4.16666666666666019037e-02);
+            let kc2 = F64x4::splat(-1.38888888888741095749e-03);
+            let kc3 = F64x4::splat(2.48015872894767294178e-05);
+            let kc4 = F64x4::splat(-2.75573143513906633035e-07);
+            let kc5 = F64x4::splat(2.08757232129817482790e-09);
+            let kc6 = F64x4::splat(-1.13596475577881948265e-11);
+            let rc = zz
+                .vmul(kc1.vadd(zz.vmul(kc2.vadd(zz.vmul(kc3)))))
+                .vadd(ww.vmul(ww).vmul(kc4.vadd(zz.vmul(kc5.vadd(zz.vmul(kc6))))));
+            let hz = half.vmul(zz);
+            let wc = one.vsub(hz);
+            let cv = wc.vadd(one.vsub(wc).vsub(hz).vadd(zz.vmul(rc).vsub(y0.vmul(y1))));
+
+            let ks1 = F64x4::splat(-1.66666666666666324348e-01);
+            let ks2 = F64x4::splat(8.33333333332248946124e-03);
+            let ks3 = F64x4::splat(-1.98412698298579493134e-04);
+            let ks4 = F64x4::splat(2.75573137070700676789e-06);
+            let ks5 = F64x4::splat(-2.50507602534068634195e-08);
+            let ks6 = F64x4::splat(1.58969099521155010221e-10);
+            let rs = ks2
+                .vadd(zz.vmul(ks3.vadd(zz.vmul(ks4))))
+                .vadd(zz.vmul(ww).vmul(ks5.vadd(zz.vmul(ks6))));
+            let vv = zz.vmul(y0);
+            let sv = y0.vsub(
+                zz.vmul(half.vmul(y1).vsub(vv.vmul(rs)))
+                    .vsub(y1)
+                    .vsub(vv.vmul(ks1)),
+            );
+            let sv_k0 = y0.vadd(vv.vmul(ks1.vadd(zz.vmul(rs))));
+
+            let odd_k = m1.vxor(m2).vor(m3.vxor(m4));
+            let cos_neg = m1.vxor(m3);
+            let sin_neg = m2.vxor(m4);
+            let cos_mag = F64x4::vselect(odd_k, sv, cv);
+            let sv_use = F64x4::vselect(m1, sv, sv_k0);
+            let sin_mag = F64x4::vselect(odd_k, cv, sv_use);
+            let mut cos_res = F64x4::vselect(cos_neg, cos_mag.vneg(), cos_mag);
+            let mut sin_res = F64x4::vselect(sin_neg, sin_mag.vneg(), sin_mag);
+
+            if bad_m != 0 {
+                let mut sout = sin_res.to_array();
+                let mut cout = cos_res.to_array();
+                sincos_x4_fallback_cold(x.to_array(), bad_m, &mut sout, &mut cout);
+                sin_res = F64x4::load_unaligned(&sout);
+                cos_res = F64x4::load_unaligned(&cout);
+            }
+            (sin_res, cos_res)
+        }
+    }};
+}
+
+#[cfg(test)]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn sincos_0_tau_x4_exact(x: F64x4) -> (F64x4, F64x4) {
+    sincos_0_tau_x4_eval!(x)
+}
+
+/// Compute bit-exact `(libm::sin(x), libm::cos(x))` across `phases` inside a single
+/// AVX2 invocation, amortizing call / `vzeroupper` overhead per Pass-1 organism chunk.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn batch_sincos_0_tau_avx2(
+    phases: &[f64],
+    sin_out: &mut [f64],
+    cos_out: &mut [f64],
+) {
+    let n = phases.len().min(sin_out.len()).min(cos_out.len());
+    let mut k = 0usize;
+    while k + 4 <= n {
+        // SAFETY: `k + 4 <= n` and caller verified AVX2 availability.
+        unsafe {
+            let p_arr = &*(phases.as_ptr().add(k) as *const [f64; 4]);
+            let pv = F64x4::load_unaligned(p_arr);
+            let (sg, cg) = sincos_0_tau_x4_eval!(pv);
+            sg.store_unaligned(&mut *(sin_out.as_mut_ptr().add(k) as *mut [f64; 4]));
+            cg.store_unaligned(&mut *(cos_out.as_mut_ptr().add(k) as *mut [f64; 4]));
+        }
+        k += 4;
+    }
+    if k < n {
+        let rem = n - k;
+        let pv = F64x4::new(
+            phases[k],
+            if rem > 1 { phases[k + 1] } else { 0.5 },
+            if rem > 2 { phases[k + 2] } else { 0.5 },
+            0.5,
+        );
+        let (sg, cg) = sincos_0_tau_x4_eval!(pv);
+        let sa = sg.to_array();
+        let ca = cg.to_array();
+        for l in 0..rem {
+            sin_out[k + l] = sa[l];
+            cos_out[k + l] = ca[l];
+        }
+    }
+    crate::simd4::vzeroupper_after_ptr_win64(cos_out.as_ptr());
+}
+
 /// Bit-exact 4-wide `libm::exp` in AVX2 (`x: F64x4`).
 #[inline]
 #[target_feature(enable = "avx2")]
@@ -248,6 +420,205 @@ pub(crate) unsafe fn exp_x4_exact(x: F64x4) -> F64x4 {
         res = F64x4::load_unaligned(&out);
     }
     res
+}
+
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+unsafe fn atan_x4_scalar_fallback(x: F64x4) -> F64x4 {
+    let a = x.to_array();
+    F64x4::new(
+        libm::atan(a[0]),
+        libm::atan(a[1]),
+        libm::atan(a[2]),
+        libm::atan(a[3]),
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+unsafe fn atan2_x4_scalar_fallback(y: F64x4, x: F64x4) -> F64x4 {
+    let ya = y.to_array();
+    let xa = x.to_array();
+    F64x4::new(
+        libm::atan2(ya[0], xa[0]),
+        libm::atan2(ya[1], xa[1]),
+        libm::atan2(ya[2], xa[2]),
+        libm::atan2(ya[3], xa[3]),
+    )
+}
+
+/// Bit-exact 4-wide `libm::atan` in AVX2 (`x: F64x4`), strictly zero FMA.
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn atan_x4_exact(x: F64x4) -> F64x4 {
+    let bits = _mm256_castpd_si256(x.0);
+    let ix_v = _mm256_and_si256(
+        _mm256_srli_epi64::<32>(bits),
+        _mm256_set1_epi64x(0x7fff_ffff),
+    );
+    let abs_bits = _mm256_and_si256(bits, _mm256_set1_epi64x(0x7fff_ffff_ffff_ffffu64 as i64));
+
+    // Fall back if any lane has ix >= 0x4410_0000 (|x| >= 2^66, Inf, NaN)
+    // or is a nonzero subnormal (ix < 0x0010_0000 && abs_bits != 0).
+    let ge_huge = _mm256_cmpgt_epi64(ix_v, _mm256_set1_epi64x(0x440f_ffff));
+    let lt_min_norm = _mm256_cmpgt_epi64(_mm256_set1_epi64x(0x0010_0000), ix_v);
+    let is_zero = _mm256_cmpeq_epi64(abs_bits, _mm256_setzero_si256());
+    let bad_sub = _mm256_andnot_si256(is_zero, lt_min_norm);
+    let bad = _mm256_or_si256(ge_huge, bad_sub);
+    if _mm256_movemask_pd(_mm256_castsi256_pd(bad)) != 0 {
+        return atan_x4_scalar_fallback(x);
+    }
+
+    let m_tiny = F64x4(_mm256_castsi256_pd(_mm256_cmpgt_epi64(
+        _mm256_set1_epi64x(0x3e40_0000),
+        ix_v,
+    )));
+    if m_tiny.movemask() == 15 {
+        return x;
+    }
+
+    let ax = F64x4(_mm256_castsi256_pd(abs_bits));
+    let m_neg1 = F64x4(_mm256_castsi256_pd(_mm256_cmpgt_epi64(
+        _mm256_set1_epi64x(0x3fdc_0000),
+        ix_v,
+    )));
+    let neg1_mask = m_neg1.movemask();
+
+    let one = F64x4::splat(1.0);
+    let at0 = F64x4::splat(f64::from_bits(0x3fd5_5555_5555_550d));
+    let at1 = F64x4::splat(f64::from_bits(0xbfc9_9999_9998_ebc4));
+    let at2 = F64x4::splat(f64::from_bits(0x3fc2_4924_9200_83ff));
+    let at3 = F64x4::splat(f64::from_bits(0xbfbc_71c6_fe23_1671));
+    let at4 = F64x4::splat(f64::from_bits(0x3fb7_45cd_c54c_206e));
+    let at5 = F64x4::splat(f64::from_bits(0xbfb3_b0f2_af74_9a6d));
+    let at6 = F64x4::splat(f64::from_bits(0x3fb1_0d66_a0d0_3d51));
+    let at7 = F64x4::splat(f64::from_bits(0xbfad_de2d_52de_fd9a));
+    let at8 = F64x4::splat(f64::from_bits(0x3fa9_7b4b_2476_0deb));
+    let at9 = F64x4::splat(f64::from_bits(0xbfa2_b444_2c6a_6c2f));
+    let at10 = F64x4::splat(f64::from_bits(0x3f90_ad3a_e322_da11));
+
+    let (xr, hi, lo) = if neg1_mask == 15 {
+        (ax, ax, ax)
+    } else {
+        let m_lt_11_16 = F64x4(_mm256_castsi256_pd(_mm256_cmpgt_epi64(
+            _mm256_set1_epi64x(0x3fe6_0000),
+            ix_v,
+        )));
+        let m_lt_19_16 = F64x4(_mm256_castsi256_pd(_mm256_cmpgt_epi64(
+            _mm256_set1_epi64x(0x3ff3_0000),
+            ix_v,
+        )));
+        let m_lt_39_16 = F64x4(_mm256_castsi256_pd(_mm256_cmpgt_epi64(
+            _mm256_set1_epi64x(0x4003_8000),
+            ix_v,
+        )));
+
+        let two = F64x4::splat(2.0);
+        let one_half = F64x4::splat(1.5);
+        let neg_one = F64x4::splat(-1.0);
+        let atanhi0 = F64x4::splat(f64::from_bits(0x3fdd_ac67_0561_bb4f));
+        let atanhi1 = F64x4::splat(f64::from_bits(0x3fe9_21fb_5444_2d18));
+        let atanhi2 = F64x4::splat(f64::from_bits(0x3fef_730b_d281_f69b));
+        let atanhi3 = F64x4::splat(f64::from_bits(0x3ff9_21fb_5444_2d18));
+        let atanlo0 = F64x4::splat(f64::from_bits(0x3c7a_2b7f_222f_65e2));
+        let atanlo1 = F64x4::splat(f64::from_bits(0x3c81_a626_3314_5c07));
+        let atanlo2 = F64x4::splat(f64::from_bits(0x3c70_0788_7af0_cbbd));
+        let atanlo3 = F64x4::splat(f64::from_bits(0x3c91_a626_3314_5c07));
+
+        let mut num = neg_one;
+        let mut den = ax;
+        let mut hi = atanhi3;
+        let mut lo = atanlo3;
+
+        num = F64x4::vselect(m_lt_39_16, ax.vsub(one_half), num);
+        den = F64x4::vselect(m_lt_39_16, one.vadd(one_half.vmul(ax)), den);
+        hi = F64x4::vselect(m_lt_39_16, atanhi2, hi);
+        lo = F64x4::vselect(m_lt_39_16, atanlo2, lo);
+
+        num = F64x4::vselect(m_lt_19_16, ax.vsub(one), num);
+        den = F64x4::vselect(m_lt_19_16, ax.vadd(one), den);
+        hi = F64x4::vselect(m_lt_19_16, atanhi1, hi);
+        lo = F64x4::vselect(m_lt_19_16, atanlo1, lo);
+
+        num = F64x4::vselect(m_lt_11_16, two.vmul(ax).vsub(one), num);
+        den = F64x4::vselect(m_lt_11_16, two.vadd(ax), den);
+        hi = F64x4::vselect(m_lt_11_16, atanhi0, hi);
+        lo = F64x4::vselect(m_lt_11_16, atanlo0, lo);
+
+        let safe_den = F64x4::vselect(m_neg1, one, den);
+        let xr_red = num.vdiv(safe_den);
+        (F64x4::vselect(m_neg1, ax, xr_red), hi, lo)
+    };
+
+    let z = xr.vmul(xr);
+    let w = z.vmul(z);
+    let s1 = z.vmul(at0.vadd(w.vmul(
+        at2.vadd(w.vmul(at4.vadd(w.vmul(at6.vadd(w.vmul(at8.vadd(w.vmul(at10)))))))),
+    )));
+    let s2 = w.vmul(at1.vadd(w.vmul(at3.vadd(w.vmul(at5.vadd(w.vmul(at7.vadd(w.vmul(at9)))))))));
+    let p = xr.vmul(s1.vadd(s2));
+
+    let mag = if neg1_mask == 15 {
+        xr.vsub(p)
+    } else {
+        let res_neg1 = xr.vsub(p);
+        let res_ge0 = hi.vsub(p.vsub(lo).vsub(xr));
+        F64x4::vselect(m_neg1, res_neg1, res_ge0)
+    };
+
+    let sign_bit = _mm256_and_pd(x.0, _mm256_set1_pd(f64::from_bits(0x8000_0000_0000_0000)));
+    let signed = F64x4(_mm256_xor_pd(mag.0, sign_bit));
+    F64x4::vselect(m_tiny, x, signed)
+}
+
+/// Bit-exact 4-wide `libm::atan2` in AVX2 (`y: F64x4, x: F64x4`), strictly zero FMA.
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn atan2_x4_exact(y: F64x4, x: F64x4) -> F64x4 {
+    let xb = _mm256_castpd_si256(x.0);
+    let yb = _mm256_castpd_si256(y.0);
+    let mask31 = _mm256_set1_epi64x(0x7fff_ffff);
+    let ix_v = _mm256_and_si256(_mm256_srli_epi64::<32>(xb), mask31);
+    let iy_v = _mm256_and_si256(_mm256_srli_epi64::<32>(yb), mask31);
+
+    // Require normal finite x and y (0x0010_0000 <= hi < 0x7ff0_0000) and
+    // |exp(x) - exp(y)| <= 64 so no extreme ratio/zero/Inf/NaN/subnormal paths trigger.
+    let lo_ok = _mm256_set1_epi64x(0x000f_ffff);
+    let hi_ok = _mm256_set1_epi64x(0x7ff0_0000);
+    let x_norm = _mm256_and_si256(
+        _mm256_cmpgt_epi64(ix_v, lo_ok),
+        _mm256_cmpgt_epi64(hi_ok, ix_v),
+    );
+    let y_norm = _mm256_and_si256(
+        _mm256_cmpgt_epi64(iy_v, lo_ok),
+        _mm256_cmpgt_epi64(hi_ok, iy_v),
+    );
+    let span = _mm256_set1_epi64x(64 << 20);
+    let ix_plus_64 = _mm256_add_epi64(ix_v, span);
+    let iy_plus_64 = _mm256_add_epi64(iy_v, span);
+    let no_hi = _mm256_cmpgt_epi64(iy_v, ix_plus_64);
+    let no_lo = _mm256_cmpgt_epi64(ix_v, iy_plus_64);
+    let range_ok = _mm256_andnot_si256(_mm256_or_si256(no_hi, no_lo), _mm256_and_si256(x_norm, y_norm));
+    if _mm256_movemask_pd(_mm256_castsi256_pd(range_ok)) != 15 {
+        return atan2_x4_scalar_fallback(y, x);
+    }
+
+    let q = y.vdiv(x).vabs();
+    let z = atan_x4_exact(q);
+    let pi = F64x4::splat(f64::from_bits(0x4009_21fb_5444_2d18));
+    let pi_lo = F64x4::splat(f64::from_bits(0x3ca1_a626_3314_5c07));
+    let zero = F64x4::splat(0.0);
+    let x_neg = x.vlt(zero);
+    let y_neg = y.vlt(zero);
+    let pos_x = F64x4::vselect(y_neg, z.vneg(), z);
+    if x_neg.movemask() == 0 {
+        return pos_x;
+    }
+    let zm = z.vsub(pi_lo);
+    let neg_x = F64x4::vselect(y_neg, zm.vsub(pi), pi.vsub(zm));
+    F64x4::vselect(x_neg, neg_x, pos_x)
 }
 
 #[cfg(test)]
@@ -401,6 +772,109 @@ mod tests {
     }
 
     #[test]
+    fn avx2_sincos_0_tau_x4_bit_exact_one_million() {
+        if !crate::simd4::avx2_available() {
+            return;
+        }
+        let mut rng = 0x1357_2468_9abc_def0u64;
+        for step in 0..250_000usize {
+            let vals = [
+                core::f64::consts::TAU * unit_53(&mut rng),
+                core::f64::consts::TAU * unit_53(&mut rng),
+                core::f64::consts::TAU * unit_53(&mut rng),
+                core::f64::consts::TAU * unit_53(&mut rng),
+            ];
+            let (sa, ca) = unsafe {
+                let (sg, cg) = sincos_0_tau_x4_exact(F64x4::load_unaligned(&vals));
+                (sg.to_array(), cg.to_array())
+            };
+            for l in 0..4 {
+                let (es, ec) = libm::sincos(vals[l]);
+                assert_eq!(
+                    sa[l].to_bits(),
+                    es.to_bits(),
+                    "sin mismatch at step={step} lane={l} x={:?}",
+                    vals[l]
+                );
+                assert_eq!(
+                    ca[l].to_bits(),
+                    ec.to_bits(),
+                    "cos mismatch at step={step} lane={l} x={:?}",
+                    vals[l]
+                );
+            }
+        }
+        let mut edges = vec![
+            0.0,
+            -0.0,
+            1e-300,
+            f64::from_bits(0x3e46_a09e_0000_0000),
+            core::f64::consts::FRAC_PI_4,
+            core::f64::consts::FRAC_PI_2,
+            3.0 * core::f64::consts::FRAC_PI_4,
+            core::f64::consts::PI,
+            5.0 * core::f64::consts::FRAC_PI_4,
+            3.0 * core::f64::consts::FRAC_PI_2,
+            7.0 * core::f64::consts::FRAC_PI_4,
+            core::f64::consts::TAU,
+            9.0 * core::f64::consts::FRAC_PI_4,
+            -0.5,
+            8.0,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        let hex_bounds = [
+            0x3e46_a09e_0000_0000u64,
+            0x3fe9_21fb_ffff_ffffu64,
+            0x3ff9_21fb_0000_0000u64,
+            0x4002_d97c_ffff_ffffu64,
+            0x4009_21fb_0000_0000u64,
+            0x400f_6a7a_ffff_ffffu64,
+            0x4012_d97c_0000_0000u64,
+            0x4015_fdbc_ffff_ffffu64,
+            0x4019_21fb_0000_0000u64,
+            0x401c_463b_ffff_ffffu64,
+        ];
+        for b in hex_bounds {
+            for delta in -100i64..=100 {
+                edges.push(f64::from_bits((b as i64 + delta) as u64));
+            }
+        }
+        for mid in [
+            core::f64::consts::FRAC_PI_2,
+            core::f64::consts::PI,
+            3.0 * core::f64::consts::FRAC_PI_2,
+            core::f64::consts::TAU,
+        ] {
+            let mb = mid.to_bits() as i64;
+            for delta in -10i64..=10 {
+                edges.push(f64::from_bits((mb + delta) as u64));
+            }
+        }
+        for chunk in edges.chunks(4) {
+            let mut vals = [0.5f64; 4];
+            vals[..chunk.len()].copy_from_slice(chunk);
+            let (sa, ca) = unsafe {
+                let (sg, cg) = sincos_0_tau_x4_exact(F64x4::load_unaligned(&vals));
+                (sg.to_array(), cg.to_array())
+            };
+            for l in 0..4 {
+                let (es, ec) = libm::sincos(vals[l]);
+                if es.is_nan() {
+                    assert!(sa[l].is_nan());
+                } else {
+                    assert_eq!(sa[l].to_bits(), es.to_bits(), "sin edge x={:?}", vals[l]);
+                }
+                if ec.is_nan() {
+                    assert!(ca[l].is_nan());
+                } else {
+                    assert_eq!(ca[l].to_bits(), ec.to_bits(), "cos edge x={:?}", vals[l]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn avx2_exp_x4_bit_exact_one_million() {
         if !crate::simd4::avx2_available() {
             return;
@@ -463,6 +937,169 @@ mod tests {
                     assert!(got[l].is_nan());
                 } else {
                     assert_eq!(got[l].to_bits(), exp.to_bits(), "exp edge x={:?}", vals[l]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn avx2_atan_x4_bit_exact() {
+        if !crate::simd4::avx2_available() {
+            return;
+        }
+        let mut rng = 0x5150_a7a9_f640_1234u64;
+        for step in 0..100_000usize {
+            let mut vals = [0.0f64; 4];
+            for l in 0..4 {
+                let sign = if (splitmix64(&mut rng) & 1) == 0 { 1.0 } else { -1.0 };
+                vals[l] = match step % 4 {
+                    0 => sign * (2.5 * unit_53(&mut rng)),
+                    1 => sign * (1.0 + unit_53(&mut rng)) * libm::scalbn(1.0, ((splitmix64(&mut rng) % 160) as i32) - 80),
+                    2 => sign * unit_53(&mut rng) * 1e-12,
+                    _ => sign * (1.0 + unit_53(&mut rng)) * libm::scalbn(1.0, ((splitmix64(&mut rng) % 1900) as i32) - 950),
+                };
+            }
+            let got = unsafe { atan_x4_exact(F64x4::load_unaligned(&vals)).to_array() };
+            for l in 0..4 {
+                assert_eq!(
+                    got[l].to_bits(),
+                    libm::atan(vals[l]).to_bits(),
+                    "atan mismatch at step={step} lane={l} x={:?}",
+                    vals[l]
+                );
+            }
+        }
+        let mut edges = vec![
+            0.0,
+            -0.0,
+            f64::from_bits(1),
+            f64::from_bits(0x8000_0000_0000_0001),
+            f64::from_bits(0x000f_ffff_ffff_ffff),
+            f64::from_bits(0x800f_ffff_ffff_ffff),
+            f64::from_bits(0x0010_0000_0000_0000),
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        let hex_bounds = [
+            0x3e40_0000_0000_0000u64,
+            0x3fdc_0000_0000_0000u64,
+            0x3fe6_0000_0000_0000u64,
+            0x3ff0_0000_0000_0000u64,
+            0x3ff3_0000_0000_0000u64,
+            0x4003_8000_0000_0000u64,
+            0x4410_0000_0000_0000u64,
+        ];
+        for b in hex_bounds {
+            for delta in -8i64..=8 {
+                let bits = (b as i64 + delta) as u64;
+                edges.push(f64::from_bits(bits));
+                edges.push(f64::from_bits(bits | 0x8000_0000_0000_0000));
+            }
+        }
+        for chunk in edges.chunks(4) {
+            let mut vals = [0.25f64; 4];
+            vals[..chunk.len()].copy_from_slice(chunk);
+            let got = unsafe { atan_x4_exact(F64x4::load_unaligned(&vals)).to_array() };
+            for l in 0..4 {
+                let exp = libm::atan(vals[l]);
+                if exp.is_nan() {
+                    assert!(got[l].is_nan());
+                } else {
+                    assert_eq!(got[l].to_bits(), exp.to_bits(), "atan edge x={:?}", vals[l]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn avx2_atan2_x4_bit_exact() {
+        if !crate::simd4::avx2_available() {
+            return;
+        }
+        let mut rng = 0x7777_a7a2_cafe_babeu64;
+        for step in 0..100_000usize {
+            let mut ys = [0.0f64; 4];
+            let mut xs = [0.0f64; 4];
+            for l in 0..4 {
+                if step % 3 == 0 {
+                    let s2 = unit_53(&mut rng) * 0.5;
+                    ys[l] = libm::sqrt(s2 + 1e-24);
+                    xs[l] = (2.0 * unit_53(&mut rng) - 1.0).clamp(-1.0, 1.0);
+                } else {
+                    let sy = if (splitmix64(&mut rng) & 1) == 0 { 1.0 } else { -1.0 };
+                    let sx = if (splitmix64(&mut rng) & 1) == 0 { 1.0 } else { -1.0 };
+                    let ey = ((splitmix64(&mut rng) % 1900) as i32) - 950;
+                    let ex = ((splitmix64(&mut rng) % 1900) as i32) - 950;
+                    ys[l] = sy * (1.0 + unit_53(&mut rng)) * libm::scalbn(1.0, ey);
+                    xs[l] = sx * (1.0 + unit_53(&mut rng)) * libm::scalbn(1.0, ex);
+                }
+            }
+            let got = unsafe {
+                atan2_x4_exact(F64x4::load_unaligned(&ys), F64x4::load_unaligned(&xs)).to_array()
+            };
+            for l in 0..4 {
+                assert_eq!(
+                    got[l].to_bits(),
+                    libm::atan2(ys[l], xs[l]).to_bits(),
+                    "atan2 mismatch at step={step} lane={l} y={:?} x={:?}",
+                    ys[l],
+                    xs[l]
+                );
+            }
+        }
+        let pairs: Vec<(f64, f64)> = vec![
+            (0.0, 1.0),
+            (-0.0, 1.0),
+            (0.0, -1.0),
+            (-0.0, -1.0),
+            (1.0, 0.0),
+            (-1.0, 0.0),
+            (1.0, -0.0),
+            (-1.0, -0.0),
+            (0.0, 0.0),
+            (-0.0, -0.0),
+            (0.75, 1.0),
+            (-0.75, 1.0),
+            (2.0, -1.0),
+            (-2.0, -1.0),
+            (libm::scalbn(1.0, 63), 1.0),
+            (libm::scalbn(1.0, 64), 1.0),
+            (libm::scalbn(1.0, 65), 1.0),
+            (libm::scalbn(1.0, 65), -1.0),
+            (-libm::scalbn(1.0, 65), -1.0),
+            (libm::scalbn(1.0, -64), -1.0),
+            (libm::scalbn(1.0, -65), -1.0),
+            (f64::from_bits(1), 1.0),
+            (1.0, f64::from_bits(1)),
+            (f64::INFINITY, 1.0),
+            (1.0, f64::NEG_INFINITY),
+            (f64::INFINITY, f64::INFINITY),
+            (f64::NAN, 1.0),
+            (1.0, f64::NAN),
+        ];
+        for chunk in pairs.chunks(4) {
+            let mut ys = [0.5f64; 4];
+            let mut xs = [1.5f64; 4];
+            for (l, &(y, x)) in chunk.iter().enumerate() {
+                ys[l] = y;
+                xs[l] = x;
+            }
+            let got = unsafe {
+                atan2_x4_exact(F64x4::load_unaligned(&ys), F64x4::load_unaligned(&xs)).to_array()
+            };
+            for l in 0..4 {
+                let exp = libm::atan2(ys[l], xs[l]);
+                if exp.is_nan() {
+                    assert!(got[l].is_nan());
+                } else {
+                    assert_eq!(
+                        got[l].to_bits(),
+                        exp.to_bits(),
+                        "atan2 edge y={:?} x={:?}",
+                        ys[l],
+                        xs[l]
+                    );
                 }
             }
         }

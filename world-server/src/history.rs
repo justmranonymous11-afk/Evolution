@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use sim_world::World;
 use std::{io::Read, path::Path, time::Duration};
 
-const FORMAT: u32 = 6;
+const FORMAT: u32 = 7;
+const LEGACY_FORMAT_V6: u32 = 6;
 const LEGACY_FORMAT_V5: u32 = 5;
 const LEGACY_FORMAT_V4: u32 = 4;
 const LEGACY_FORMAT_V3: u32 = 3;
@@ -180,6 +181,7 @@ pub fn unpack_with_provenance(data: &[u8]) -> Result<UnpackedWorld> {
     let version = u32::from_le_bytes(data[4..8].try_into()?);
     ensure!(
         version == FORMAT
+            || version == LEGACY_FORMAT_V6
             || version == LEGACY_FORMAT_V5
             || version == LEGACY_FORMAT_V4
             || version == LEGACY_FORMAT_V3,
@@ -198,6 +200,10 @@ pub fn unpack_with_provenance(data: &[u8]) -> Result<UnpackedWorld> {
     );
     let (world, provenance_notes) = match version {
         FORMAT => (codec().deserialize::<World>(&raw)?, Vec::new()),
+        LEGACY_FORMAT_V6 => {
+            let legacy: sim_world::legacy_v6::WorldV6 = codec().deserialize(&raw)?;
+            legacy.into_world_with_provenance()
+        }
         LEGACY_FORMAT_V5 => {
             let legacy: sim_world::legacy_v5::WorldV5 = codec().deserialize(&raw)?;
             legacy.into_world_with_provenance()
@@ -544,7 +550,7 @@ mod tests {
 
     #[test]
     fn v1_checkpoint_header_is_rejected_with_unsupported_version() {
-        for bad_ver in [1u32, 2u32, 7u32] {
+        for bad_ver in [1u32, 2u32, 8u32] {
             let mut bad = Vec::with_capacity(64);
             bad.extend_from_slice(b"GNSC");
             bad.extend_from_slice(&bad_ver.to_le_bytes());
@@ -574,18 +580,113 @@ mod tests {
     }
 
     #[test]
-    fn v6_pack_and_unpack_roundtrip_has_empty_provenance() {
+    fn v7_pack_and_unpack_roundtrip_has_empty_provenance() {
         let mut w = World::new(811).unwrap();
         w.advance(32).unwrap();
         let (h, packed) = pack(&w).unwrap();
         assert_eq!(&packed[0..4], b"GNSC");
-        assert_eq!(u32::from_le_bytes(packed[4..8].try_into().unwrap()), 6);
+        assert_eq!(u32::from_le_bytes(packed[4..8].try_into().unwrap()), 7);
         let unpacked = unpack_with_provenance(&packed).unwrap();
-        assert_eq!(unpacked.format_version, 6);
+        assert_eq!(unpacked.format_version, 7);
         assert!(unpacked.provenance_notes.is_empty());
         assert_eq!(unpacked.world.hash().unwrap(), w.hash().unwrap());
         assert_eq!(unpacked.world.audit(), Ok(()));
         assert!(!h.is_empty());
+    }
+
+    #[test]
+    fn v6_legacy_checkpoint_unpacks_audits_and_advances_matching_v7() {
+        let mut w = World::new(811).unwrap();
+        w.advance(32).unwrap();
+        w.seed_viral_strains(2).unwrap();
+        w.advance(64).unwrap();
+        assert!(!w.patho.hosts.is_empty());
+        assert!(w.patho.arena.active_count() > 0);
+        assert!(!w.faulted);
+
+        let full = codec().serialize(&w).unwrap();
+        let raw_v6 = codec()
+            .serialize(&sim_world::legacy_v6::WorldV6::from_world(&w))
+            .unwrap();
+        assert_eq!(
+            raw_v6.as_slice(),
+            &full[..full.len() - 1],
+            "only trailing faulted byte should differ between GNSC v6 and v7"
+        );
+        let env6 = encode_envelope_for_test(6, &raw_v6);
+        let mut u6 = unpack_with_provenance(&env6).unwrap();
+        assert_eq!(u6.format_version, 6);
+        assert!(
+            u6.provenance_notes.join("\n").contains("faulted"),
+            "missing faulted provenance note: {:?}",
+            u6.provenance_notes
+        );
+        assert!(!u6.world.faulted);
+        assert_eq!(u6.world.audit(), Ok(()));
+        assert_eq!(u6.world.hash().unwrap(), w.hash().unwrap());
+
+        let target_tick = w.tick + 16;
+        w.advance(target_tick).unwrap();
+        u6.world.advance(target_tick).unwrap();
+        assert_eq!(u6.world.audit(), Ok(()));
+        assert_eq!(u6.world.hash().unwrap(), w.hash().unwrap());
+    }
+
+    #[test]
+    fn v7_faulted_world_round_trip_preserves_latch_and_fails_audit() {
+        let mut w = World::new(811).unwrap();
+        w.advance(16).unwrap();
+        let (_, packed_ok) = pack(&w).unwrap();
+        assert_eq!(u32::from_le_bytes(packed_ok[4..8].try_into().unwrap()), 7);
+        assert!(unpack_with_provenance(&packed_ok).unwrap().provenance_notes.is_empty());
+
+        w.faulted = true;
+        let raw = codec().serialize(&w).unwrap();
+        let decoded: World = codec().deserialize(&raw).unwrap();
+        assert!(decoded.faulted);
+
+        let env_faulted = encode_envelope_for_test(7, &raw);
+        let err = unpack_with_provenance(&env_faulted)
+            .err()
+            .expect("faulted v7 checkpoint must fail audit on unpack")
+            .to_string();
+        assert!(
+            err.contains("world halted after prior failed step"),
+            "unexpected v7 faulted error: {err}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires GENESIS_VERIFY_V6_DIR containing archived Wave 15 pilot_20261126..30_40000.gnsz files"]
+    fn archived_v6_pilot_checkpoints_unpack_audit_and_advance() {
+        let dir = std::env::var("GENESIS_VERIFY_V6_DIR")
+            .expect("GENESIS_VERIFY_V6_DIR must point to archived Wave 15 v6 checkpoints");
+        let files = [
+            "pilot_20261126_40000.gnsz",
+            "pilot_20261127_40000.gnsz",
+            "pilot_20261128_40000.gnsz",
+            "pilot_20261129_40000.gnsz",
+            "pilot_20261130_40000.gnsz",
+        ];
+        for name in files {
+            let p = Path::new(&dir).join(name);
+            let bytes = std::fs::read(&p).unwrap_or_else(|e| panic!("read {}: {e}", p.display()));
+            let mut u = unpack_with_provenance(&bytes)
+                .unwrap_or_else(|e| panic!("unpack {}: {e}", p.display()));
+            assert_eq!(u.format_version, 6, "{name}");
+            assert_eq!(u.world.tick, 40_000, "{name}");
+            assert!(!u.world.faulted, "{name}");
+            assert_eq!(u.world.audit(), Ok(()), "{name} audit at 40000");
+            let h_before = u.world.hash().unwrap();
+            u.world.advance(40_016).unwrap();
+            assert_eq!(u.world.tick, 40_016, "{name}");
+            assert_eq!(u.world.audit(), Ok(()), "{name} audit at 40016");
+            let h_after = u.world.hash().unwrap();
+            println!(
+                "{name}: format_v={} notes={:?} tick=40000->40016 hash_before={h_before} hash_after={h_after}",
+                u.format_version, u.provenance_notes
+            );
+        }
     }
 
     #[test]

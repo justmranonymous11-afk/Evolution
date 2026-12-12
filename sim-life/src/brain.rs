@@ -149,6 +149,57 @@ impl SegmentCpg {
         self.step_intero(drive, turn, 1.0, dt);
     }
 
+    /// Advance `omega` and wrapped `phase` `[0, TAU)` once for batched `sincos`, returning `(phase, d)`.
+    #[inline]
+    pub(crate) fn begin_intero_phase(&mut self, drive: f64, dt: f64) -> (f64, f64) {
+        let drive = if drive.is_finite() { drive } else { 0.0 };
+        let d = drive.abs().clamp(0.0, 1.0);
+        self.omega = std::f64::consts::TAU * CPG_BASE_HZ * (1.0 + 0.28 * d);
+        let p_next = self.phase + self.omega * dt;
+        self.phase = if p_next >= 0.0 && p_next < std::f64::consts::TAU {
+            p_next
+        } else if p_next >= std::f64::consts::TAU && p_next < 2.0 * std::f64::consts::TAU {
+            p_next - std::f64::consts::TAU
+        } else {
+            p_next.rem_euclid(std::f64::consts::TAU)
+        };
+        (self.phase, d)
+    }
+
+    /// Finish CPG step using `d` from `begin_intero_phase` and precomputed `(sin(phase), cos(phase))`.
+    #[inline]
+    pub(crate) fn finish_intero_with_sincos(
+        &mut self,
+        d: f64,
+        turn: f64,
+        s_init: f64,
+        c_init: f64,
+    ) {
+        let amp = fast_tanh(2.5 * d).clamp(0.0, 1.0);
+        self.amplitude = amp;
+        self.turn = if turn.is_finite() { turn.clamp(-1.0, 1.0) } else { 0.0 };
+        debug_assert_eq!(
+            (s_init.to_bits(), c_init.to_bits()),
+            {
+                let (es, ec) = libm::sincos(self.phase);
+                (es.to_bits(), ec.to_bits())
+            }
+        );
+        let (mut s, mut c) = (s_init, c_init);
+        let (sl, cl) = if self.phase_lag == 1.0 {
+            (0.8414709848078965_f64, 0.5403023058681398_f64)
+        } else {
+            libm::sincos(self.phase_lag)
+        };
+        for out in &mut self.outputs {
+            *out = (amp * s).clamp(-amp, amp);
+            let next_s = s * cl - c * sl;
+            let next_c = c * cl + s * sl;
+            s = next_s;
+            c = next_c;
+        }
+    }
+
     /// Advance the CPG by `dt` purely from the descending neural motor drive `drive` and steering
     /// bias `turn` (zero hardwired hunger-swimming floor: foraging drive must evolve via neural
     /// `w_reflex` / `w_act` weights acting on local interoceptive `reserves`).
@@ -741,7 +792,7 @@ impl PredictiveForebrain {
     }
 
     #[cfg(target_arch = "x86_64")]
-    #[inline(never)]
+    #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn predict_latent_avx2(
         &mut self,
@@ -796,7 +847,7 @@ impl PredictiveForebrain {
     }
 
     #[cfg(target_arch = "x86_64")]
-    #[inline(never)]
+    #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn predict_sensory_avx2(&self, z_hat: &[f64; N_LAT]) -> [F64x4; 4] {
         let bs = self.b_s.as_ptr();
@@ -829,7 +880,7 @@ impl PredictiveForebrain {
     }
 
     #[cfg(target_arch = "x86_64")]
-    #[inline(never)]
+    #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn update_w_pred_avx2(&mut self, eff_pred_eta: f64) -> f64 {
         let lo = F64x4::splat(-3.5);
@@ -876,10 +927,11 @@ impl PredictiveForebrain {
     #[target_feature(enable = "avx2")]
     unsafe fn imagine_rollout_scored_4cand_avx2(
         &self,
+        out: &mut core::mem::MaybeUninit<[f64; 4]>,
         cands: &[[f64; N_ACT]; 4],
         k_steps: usize,
         tbl: &[(f64, f64); N_LAT / 2],
-    ) -> [f64; 4] {
+    ) {
         let c08 = F64x4::splat(0.08);
         let mut z_sim = [F64x4::splat(0.0); N_LAT];
         for j in 0..N_LAT {
@@ -948,7 +1000,8 @@ impl PredictiveForebrain {
                 .vadd(wv2.vmul(s15));
             val = val.vadd(disc.vmul(v));
         }
-        val.to_array()
+        out.write(val.to_array());
+        crate::simd4::vzeroupper_after_ptr_win64(out.as_ptr());
     }
 
     #[inline]
@@ -1258,6 +1311,7 @@ impl PredictiveForebrain {
         self.predicted = self.s_hat[0];
         self.error = self.eps[0];
         self.state = self.z[0];
+        crate::simd4::vzeroupper_after_ptr_win64(self as *const Self);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1681,8 +1735,9 @@ impl PredictiveForebrain {
             // SAFETY: `avx2` was verified by `use_avx2_brain`.
             {
                 let arr: &[[f64; N_ACT]; 4] = candidates[..4].try_into().unwrap();
-                let v4 =
-                    unsafe { self.imagine_rollout_scored_4cand_avx2(arr, k_steps, rot_tbl) };
+                let mut v4 = core::mem::MaybeUninit::uninit();
+                unsafe { self.imagine_rollout_scored_4cand_avx2(&mut v4, arr, k_steps, rot_tbl) };
+                let v4 = unsafe { v4.assume_init() };
                 return self.select_rollout_winner(&candidates[..4], &v4, k_steps);
             }
         }

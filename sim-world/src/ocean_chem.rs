@@ -19,7 +19,22 @@ use sim_geo::{
     mesh::{mesh, CELLS},
     Geo,
 };
-use std::sync::OnceLock;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    OnceLock,
+};
+
+static NEXT_CHEM_REV: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_chem_rev() -> u64 {
+    loop {
+        let r = NEXT_CHEM_REV.fetch_add(1, Ordering::Relaxed);
+        if r != 0 {
+            return r;
+        }
+    }
+}
 
 pub const CHEM_SPECIES: usize = 4;
 pub const IDX_O2: usize = 0;
@@ -190,12 +205,34 @@ fn distribute_weighted(arr: &mut [i64], delta: i64, weights: &[f64]) {
     }
 }
 
+fn distribute_weighted_i128(arr: &mut [i64], delta: i128, weights: &[f64]) {
+    if delta == 0 || arr.is_empty() {
+        return;
+    }
+    if delta >= i128::from(i64::MIN + 1) && delta <= i128::from(i64::MAX) {
+        distribute_weighted(arr, delta as i64, weights);
+        return;
+    }
+    let mut rem = delta;
+    while rem != 0 {
+        let step = rem.clamp(i128::from(i64::MIN + 1), i128::from(i64::MAX)) as i64;
+        let before: i128 = arr.iter().map(|&v| i128::from(v)).sum();
+        distribute_weighted(arr, step, weights);
+        let after: i128 = arr.iter().map(|&v| i128::from(v)).sum();
+        let applied = after - before;
+        if applied == 0 {
+            break;
+        }
+        rem -= applied;
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct OceanChem {
-    pub o2: Vec<i64>,
-    pub co2: Vec<i64>,
-    pub h2s: Vec<i64>,
-    pub np: Vec<i64>,
+    o2: Vec<i64>,
+    co2: Vec<i64>,
+    h2s: Vec<i64>,
+    np: Vec<i64>,
     /// Reusable zero-allocation FVM delta workspace (never serialized).
     #[serde(skip)]
     scratch_delta: Vec<[i64; CHEM_SPECIES]>,
@@ -211,6 +248,12 @@ pub struct OceanChem {
     topo_flow_cache_key: Option<(u64, u64, u64, u64)>,
     #[serde(skip)]
     cached_vol_sum: f64,
+    #[serde(skip)]
+    cached_totals: Option<[i128; CHEM_SPECIES]>,
+    #[serde(skip)]
+    rev: u64,
+    #[serde(skip)]
+    external_mut: bool,
 }
 
 impl OceanChem {
@@ -230,6 +273,9 @@ impl OceanChem {
             scratch_face_flux: Vec::new(),
             topo_flow_cache_key: None,
             cached_vol_sum: 0.0,
+            cached_totals: None,
+            rev: next_chem_rev(),
+            external_mut: false,
         };
         let m = mesh();
         let sea = geo.sea_level_m(0);
@@ -258,6 +304,7 @@ impl OceanChem {
         distribute_weighted(&mut chem.co2, ledger.amount(Pool::Ocean, Species::Co2), &vol_w);
         distribute_weighted(&mut chem.h2s, ledger.amount(Pool::Ocean, Species::H2s), &h2s_w);
         distribute_weighted(&mut chem.np, ledger.amount(Pool::Ocean, Species::Np), &vol_w);
+        chem.cached_totals = Some(chem.totals());
         chem
     }
 
@@ -269,9 +316,89 @@ impl OceanChem {
     }
 
     #[inline]
+    pub fn o2(&self) -> &[i64] {
+        &self.o2
+    }
+
+    #[inline]
+    pub fn co2(&self) -> &[i64] {
+        &self.co2
+    }
+
+    #[inline]
+    pub fn h2s(&self) -> &[i64] {
+        &self.h2s
+    }
+
+    #[inline]
+    pub fn np(&self) -> &[i64] {
+        &self.np
+    }
+
+    #[inline]
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    #[inline]
+    pub fn ensure_rev(&mut self) -> u64 {
+        if self.rev == 0 {
+            self.rev = next_chem_rev();
+        }
+        self.rev
+    }
+
+    #[inline]
+    pub fn has_external_mut(&self) -> bool {
+        self.external_mut
+    }
+
+    #[inline]
+    pub fn clear_external_mut(&mut self) {
+        self.external_mut = false;
+    }
+
+    #[inline]
+    pub fn o2_mut(&mut self) -> &mut [i64] {
+        self.cached_totals = None;
+        self.rev = next_chem_rev();
+        self.external_mut = true;
+        &mut self.o2
+    }
+
+    #[inline]
+    pub fn co2_mut(&mut self) -> &mut [i64] {
+        self.cached_totals = None;
+        self.rev = next_chem_rev();
+        self.external_mut = true;
+        &mut self.co2
+    }
+
+    #[inline]
+    pub fn h2s_mut(&mut self) -> &mut [i64] {
+        self.cached_totals = None;
+        self.rev = next_chem_rev();
+        self.external_mut = true;
+        &mut self.h2s
+    }
+
+    #[inline]
+    pub fn np_mut(&mut self) -> &mut [i64] {
+        self.cached_totals = None;
+        self.rev = next_chem_rev();
+        self.external_mut = true;
+        &mut self.np
+    }
+
+    #[inline]
     pub fn totals(&self) -> [i128; CHEM_SPECIES] {
         let sum = |v: &[i64]| v.iter().map(|&x| i128::from(x)).sum::<i128>();
         [sum(&self.o2), sum(&self.co2), sum(&self.h2s), sum(&self.np)]
+    }
+
+    #[inline]
+    fn totals_fast(&self) -> [i128; CHEM_SPECIES] {
+        self.cached_totals.unwrap_or_else(|| self.totals())
     }
 
     /// Strict conservation audit checked by `World::audit`: exact `0` drift vs `Pool::Ocean`
@@ -305,14 +432,24 @@ impl OceanChem {
             *self = Self::new(geo, ledger);
             return;
         }
+        let target = [
+            i128::from(ledger.amount(Pool::Ocean, Species::O2)),
+            i128::from(ledger.amount(Pool::Ocean, Species::Co2)),
+            i128::from(ledger.amount(Pool::Ocean, Species::H2s)),
+            i128::from(ledger.amount(Pool::Ocean, Species::Np)),
+        ];
+        if self.cached_totals == Some(target) {
+            return;
+        }
         let cur = self.totals();
         let deltas = [
-            ledger.amount(Pool::Ocean, Species::O2) - cur[IDX_O2] as i64,
-            ledger.amount(Pool::Ocean, Species::Co2) - cur[IDX_CO2] as i64,
-            ledger.amount(Pool::Ocean, Species::H2s) - cur[IDX_H2S] as i64,
-            ledger.amount(Pool::Ocean, Species::Np) - cur[IDX_NP] as i64,
+            target[IDX_O2] - cur[IDX_O2],
+            target[IDX_CO2] - cur[IDX_CO2],
+            target[IDX_H2S] - cur[IDX_H2S],
+            target[IDX_NP] - cur[IDX_NP],
         ];
         if deltas == [0; CHEM_SPECIES] {
+            self.cached_totals = Some(cur);
             return;
         }
         let m = mesh();
@@ -320,9 +457,10 @@ impl OceanChem {
 
         if deltas[IDX_O2] != 0 || deltas[IDX_CO2] != 0 {
             let mut gas_w = vec![0.0f64; CELLS];
+            let cell_ice = geo.cell_ice();
             for i in 0..CELLS {
                 if geo.elevation_m(i, tick) < sea {
-                    let ice_m = geo.cell_ice[i] as f64 / m.weight[i] as f64 * 1e-6;
+                    let ice_m = cell_ice[i] as f64 / m.weight[i] as f64 * 1e-6;
                     let open = (1.0 - (ice_m / 0.05).clamp(0.0, 1.0)).max(0.0);
                     let temp = geo.cell_temperature_k(i);
                     let sol = ((315.0 - temp).clamp(5.0, 60.0)) / 30.0;
@@ -330,10 +468,10 @@ impl OceanChem {
                 }
             }
             if deltas[IDX_O2] != 0 {
-                distribute_weighted(&mut self.o2, deltas[IDX_O2], &gas_w);
+                distribute_weighted_i128(&mut self.o2, deltas[IDX_O2], &gas_w);
             }
             if deltas[IDX_CO2] != 0 {
-                distribute_weighted(&mut self.co2, deltas[IDX_CO2], &gas_w);
+                distribute_weighted_i128(&mut self.co2, deltas[IDX_CO2], &gas_w);
             }
         }
         if deltas[IDX_H2S] != 0 {
@@ -344,25 +482,28 @@ impl OceanChem {
                     vent_w[i] = if is_vent { 1.0 } else { 0.0005 };
                 }
             }
-            distribute_weighted(&mut self.h2s, deltas[IDX_H2S], &vent_w);
+            distribute_weighted_i128(&mut self.h2s, deltas[IDX_H2S], &vent_w);
         }
         if deltas[IDX_NP] != 0 {
             let mut np_w = vec![0.0f64; CELLS];
+            let flow = geo.flow();
             for i in 0..CELLS {
                 let elev = geo.elevation_m(i, tick);
                 if elev < sea {
                     let mut river_in = 0.0f64;
                     for &nb in &m.neighbors[i] {
                         if geo.elevation_m(nb, tick) >= sea {
-                            river_in += geo.flow[nb].max(0) as f64;
+                            river_in += flow[nb].max(0) as f64;
                         }
                     }
                     let shelf = if sea - elev < 10.0 { 0.15 } else { 0.02 };
                     np_w[i] = shelf + (river_in / 1_000_000.0).min(12.0);
                 }
             }
-            distribute_weighted(&mut self.np, deltas[IDX_NP], &np_w);
+            distribute_weighted_i128(&mut self.np, deltas[IDX_NP], &np_w);
         }
+        self.cached_totals = Some(self.totals());
+        self.rev = next_chem_rev();
     }
 
     /// Validate and atomically apply exact cell-level biological reaction deltas
@@ -384,14 +525,29 @@ impl OceanChem {
                 }
             }
         }
+        let mut d_sums = [0i128; CHEM_SPECIES];
+        let mut changed = false;
         for c in 0..CELLS {
             let d = deltas[c];
             if d != [0; CHEM_SPECIES] {
+                changed = true;
                 self.o2[c] += d[IDX_O2];
                 self.co2[c] += d[IDX_CO2];
                 self.h2s[c] += d[IDX_H2S];
                 self.np[c] += d[IDX_NP];
+                d_sums[IDX_O2] += i128::from(d[IDX_O2]);
+                d_sums[IDX_CO2] += i128::from(d[IDX_CO2]);
+                d_sums[IDX_H2S] += i128::from(d[IDX_H2S]);
+                d_sums[IDX_NP] += i128::from(d[IDX_NP]);
             }
+        }
+        if let Some(ref mut ct) = self.cached_totals {
+            for k in 0..CHEM_SPECIES {
+                ct[k] += d_sums[k];
+            }
+        }
+        if changed {
+            self.rev = next_chem_rev();
         }
         Ok(())
     }
@@ -554,6 +710,8 @@ impl OceanChem {
                 self.np[c] += d[IDX_NP];
             }
         }
+        self.rev = next_chem_rev();
+        debug_assert!(self.cached_totals.is_none_or(|ct| ct == self.totals()));
     }
 
     /// Compute normalized per-cell `(o2_norm, h2s_norm, np_norm, local_omega)` for `EnvCell`.
@@ -687,7 +845,7 @@ impl OceanChem {
             sum
         };
         let inv_v = if vol_sum > 1e-9 { 1.0 / vol_sum } else { 0.0 };
-        let tots = self.totals();
+        let tots = self.totals_fast();
         (
             vol_sum,
             tots[IDX_O2] as f64 * inv_v,
@@ -850,5 +1008,45 @@ mod tests {
             assert_eq!(chem.o2, snap_o2);
             assert_eq!(chem.np, snap_np);
         }
+    }
+
+    #[test]
+    fn ocean_chem_cached_totals_invalidates_and_reconciles_large_i128_deltas() {
+        let geo = Geo::new(20261126);
+        let stock = recommended_initial_stocks(&geo);
+        let ledger = Ledger::from_stock(stock).unwrap();
+        let mut chem = OceanChem::new(&geo, &ledger);
+        chem.audit(&ledger).unwrap();
+
+        let sea = geo.sea_level_m(0);
+        let wet_cells: Vec<usize> = (0..CELLS)
+            .filter(|&i| geo.elevation_m(i, 0) < sea - 1.0)
+            .take(3)
+            .collect();
+        assert_eq!(wet_cells.len(), 3);
+
+        // Warm cache, verify +1 umol bump and larger bump via o2_mut() across clone + reconcile.
+        let (vol, base_o2_conc, _, _) = chem.global_conc_refs(&geo, 0);
+        chem.o2_mut()[wet_cells[0]] += 1;
+        let mut plus_one_clone = chem.clone();
+        plus_one_clone.reconcile_with_ledger(&geo, 0, &ledger);
+        plus_one_clone.audit(&ledger).unwrap();
+
+        let big_bump = libm::round((vol * 10.0).max(1_000.0)) as i64;
+        chem.o2_mut()[wet_cells[0]] += big_bump;
+        let clone_chem = chem.clone();
+        let (_, mutated_o2_conc, _, _) = clone_chem.global_conc_refs(&geo, 0);
+        assert!(mutated_o2_conc > base_o2_conc);
+        let mut clone_reconcile = clone_chem;
+        clone_reconcile.reconcile_with_ledger(&geo, 0, &ledger);
+        clone_reconcile.audit(&ledger).unwrap();
+
+        // 3 * 2^62 overflow test against normal ledger target (~3 * 2^62 exceeds i64::MAX).
+        let huge = 1i64 << 62;
+        for &c in &wet_cells {
+            chem.o2_mut()[c] = huge;
+        }
+        chem.reconcile_with_ledger(&geo, 0, &ledger);
+        chem.audit(&ledger).unwrap();
     }
 }

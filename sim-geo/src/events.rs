@@ -259,32 +259,72 @@ impl Events {
         }
     }
 
-    pub fn distribute_ir(&mut self, n: i64) -> Vec<i32> {
+    pub fn distribute_ir(&mut self, n: i64) -> Result<Vec<i32>, &'static str> {
         if n <= 0 {
-            return Vec::new();
+            return Ok(Vec::new());
+        }
+        if self.cell_ir_umol.len() != CELLS {
+            return Err("cell_ir_umol length mismatch");
         }
         let mut per_cell = vec![0i32; CELLS];
+        let mut next_cell_ir = self.cell_ir_umol.clone();
+        let mut next_cursor = self.ir_cursor;
         let m = mesh();
         let total_w: i128 = m.weight.iter().map(|&w| i128::from(w)).sum();
         let mut allocated = 0i64;
         for i in 0..CELLS {
-            let share = ((i128::from(n) * i128::from(m.weight[i])) / total_w) as i64;
-            per_cell[i] = share as i32;
-            self.cell_ir_umol[i] += share;
-            allocated += share;
+            let share = i64::try_from((i128::from(n) * i128::from(m.weight[i])) / total_w)
+                .map_err(|_| "ir cell share overflow")?;
+            per_cell[i] = i32::try_from(share).map_err(|_| "ir per_cell i32 overflow")?;
+            next_cell_ir[i] = next_cell_ir[i]
+                .checked_add(share)
+                .ok_or("cell_ir_umol overflow")?;
+            allocated = allocated
+                .checked_add(share)
+                .ok_or("ir allocated overflow")?;
         }
-        let mut rem = n - allocated;
+        let mut rem = n
+            .checked_sub(allocated)
+            .ok_or("ir remainder underflow")?;
         while rem > 0 {
-            let idx = self.ir_cursor % CELLS;
-            self.ir_cursor = (self.ir_cursor + 131) % CELLS;
-            per_cell[idx] += 1;
-            self.cell_ir_umol[idx] += 1;
+            let idx = next_cursor % CELLS;
+            next_cursor = (idx + 131) % CELLS;
+            per_cell[idx] = per_cell[idx]
+                .checked_add(1)
+                .ok_or("ir per_cell i32 overflow")?;
+            next_cell_ir[idx] = next_cell_ir[idx]
+                .checked_add(1)
+                .ok_or("cell_ir_umol overflow")?;
             rem -= 1;
         }
-        per_cell
+        self.cell_ir_umol = next_cell_ir;
+        self.ir_cursor = next_cursor;
+        Ok(per_cell)
     }
 
     pub fn material(&mut self, tick: u64, book: &mut Ledger) -> Result<Vec<i32>, &'static str> {
+        use Pool::*;
+        use Species::*;
+        if self.impact.is_none()
+            && self.lip.is_none()
+            && self.active.is_empty()
+            && (book.amount(Air, So2) < 2 || book.amount(Air, O2) < 1 || book.amount(Ocean, Water) < 2)
+        {
+            return Ok(Vec::new());
+        }
+        let self_backup = self.clone();
+        let book_backup = book.clone();
+        match self.material_inner(tick, book) {
+            Ok(res) => Ok(res),
+            Err(e) => {
+                *self = self_backup;
+                *book = book_backup;
+                Err(e)
+            }
+        }
+    }
+
+    fn material_inner(&mut self, tick: u64, book: &mut Ledger) -> Result<Vec<i32>, &'static str> {
         use Pool::*;
         use Species::*;
         // Ensure legacy impact/lip flags also register in `active` if set externally.
@@ -310,26 +350,53 @@ impl Events {
                 EventKind::Impact => {
                     let target = self.active[idx].ir_target;
                     let w = Self::window(tick, Some(start), IMPACT_WINDOW);
-                    let ir_due = (target as f64 * w) as i64;
-                    let n = (ir_due - self.active[idx].ir_injected)
+                    let ir_due = if w >= 1.0 {
+                        target
+                    } else {
+                        ((target as f64 * w) as i64).min(target)
+                    };
+                    let n = ir_due
+                        .saturating_sub(self.active[idx].ir_injected)
                         .max(0)
                         .min(book.amount(Space, Ir));
                     if n > 0 {
+                        let next_ev_inj = self.active[idx]
+                            .ir_injected
+                            .checked_add(n)
+                            .ok_or("impact ir_injected overflow")?;
+                        let next_tot_inj = self
+                            .injected_ir
+                            .checked_add(n)
+                            .ok_or("events injected_ir overflow")?;
                         book.transfer(Space, Air, Ir, n)?;
-                        self.active[idx].ir_injected += n;
-                        self.injected_ir += n;
+                        self.active[idx].ir_injected = next_ev_inj;
+                        self.injected_ir = next_tot_inj;
                     }
                     let tau_ev =
                         Self::tau(tick, Some(start), IMPACT_WINDOW, SETTLING_TICKS, 2.8);
                     let in_air = (tau_ev / 2.8 * target as f64) as i64;
-                    let dep = (self.active[idx].ir_injected - self.active[idx].ir_deposited - in_air)
+                    let dep = self.active[idx]
+                        .ir_injected
+                        .saturating_sub(self.active[idx].ir_deposited)
+                        .saturating_sub(in_air)
                         .max(0)
                         .min(book.amount(Air, Ir));
                     if dep > 0 {
+                        let next_ev_dep = self.active[idx]
+                            .ir_deposited
+                            .checked_add(dep)
+                            .ok_or("impact ir_deposited overflow")?;
+                        let next_tot_dep = self
+                            .deposited_ir
+                            .checked_add(dep)
+                            .ok_or("events deposited_ir overflow")?;
+                        let next_dep_now = total_ir_deposited_now
+                            .checked_add(dep)
+                            .ok_or("events ir deposition batch overflow")?;
                         book.transfer(Air, Sediment, Ir, dep)?;
-                        self.active[idx].ir_deposited += dep;
-                        self.deposited_ir += dep;
-                        total_ir_deposited_now += dep;
+                        self.active[idx].ir_deposited = next_ev_dep;
+                        self.deposited_ir = next_tot_dep;
+                        total_ir_deposited_now = next_dep_now;
                     }
                 }
                 EventKind::Lip => {
@@ -343,7 +410,8 @@ impl Events {
                                 c += i128::from(book.amount(p, s));
                             }
                         }
-                        let q = (c / 10).min(i128::from(book.amount(Mantle, Co2))) as i64;
+                        let q = i64::try_from((c / 10).min(i128::from(book.amount(Mantle, Co2))).max(0))
+                            .map_err(|_| "lip quota overflow")?;
                         self.active[idx].carbon_quota = Some(q);
                         if self.carbon_quota.is_none() {
                             self.carbon_quota = Some(q);
@@ -353,25 +421,51 @@ impl Events {
                         self.active[idx].carbon_quota.unwrap_or(0)
                     };
 
-                    let co2_due = (f * quota as f64) as i64;
-                    let n_co2 = (co2_due - self.active[idx].co2_released)
+                    let co2_due = if f >= 1.0 {
+                        quota
+                    } else {
+                        ((f * quota as f64) as i64).min(quota)
+                    };
+                    let n_co2 = co2_due
+                        .saturating_sub(self.active[idx].co2_released)
                         .max(0)
                         .min(book.amount(Mantle, Co2));
                     if n_co2 > 0 {
+                        let next_ev_co2 = self.active[idx]
+                            .co2_released
+                            .checked_add(n_co2)
+                            .ok_or("lip co2_released overflow")?;
+                        let next_tot_co2 = self
+                            .released_co2
+                            .checked_add(n_co2)
+                            .ok_or("events released_co2 overflow")?;
                         book.transfer(Mantle, Air, Co2, n_co2)?;
-                        self.active[idx].co2_released += n_co2;
-                        self.released_co2 += n_co2;
+                        self.active[idx].co2_released = next_ev_co2;
+                        self.released_co2 = next_tot_co2;
                     }
 
                     let so2_target = self.active[idx].so2_target;
-                    let so2_due = (f * so2_target as f64) as i64;
-                    let n_so2 = (so2_due - self.active[idx].so2_released)
+                    let so2_due = if f >= 1.0 {
+                        so2_target
+                    } else {
+                        ((f * so2_target as f64) as i64).min(so2_target)
+                    };
+                    let n_so2 = so2_due
+                        .saturating_sub(self.active[idx].so2_released)
                         .max(0)
                         .min(book.amount(Mantle, So2));
                     if n_so2 > 0 {
+                        let next_ev_so2 = self.active[idx]
+                            .so2_released
+                            .checked_add(n_so2)
+                            .ok_or("lip so2_released overflow")?;
+                        let next_tot_so2 = self
+                            .released_so2
+                            .checked_add(n_so2)
+                            .ok_or("events released_so2 overflow")?;
                         book.transfer(Mantle, Air, So2, n_so2)?;
-                        self.active[idx].so2_released += n_so2;
-                        self.released_so2 += n_so2;
+                        self.active[idx].so2_released = next_ev_so2;
+                        self.released_so2 = next_tot_so2;
                     }
                 }
             }
@@ -390,7 +484,7 @@ impl Events {
             ])?;
         }
 
-        Ok(self.distribute_ir(total_ir_deposited_now))
+        self.distribute_ir(total_ir_deposited_now)
     }
 
     /// Initialize a radial tsunami wave disturbance around `site` over submerged cells.
@@ -530,7 +624,7 @@ impl Events {
         let just_started = self
             .active
             .iter()
-            .any(|ev| tick == ev.start_tick + 1 || tick == ev.start_tick);
+            .any(|ev| tick.checked_sub(ev.start_tick).is_some_and(|age| age <= 1));
         if tick % 64 != 0 && !just_started {
             return;
         }

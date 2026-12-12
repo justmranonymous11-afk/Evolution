@@ -14,7 +14,6 @@ pub mod props;
 pub mod reactions;
 pub mod senses;
 pub mod simd2;
-#[cfg(target_arch = "x86_64")]
 pub(crate) mod simd4;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod simd4_math;
@@ -54,27 +53,665 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[derive(Clone, Debug, Default)]
 struct P1ChunkSummary {
     sorted: bool,
+    has_land: bool,
     first_key: (usize, u64),
     last_key: (usize, u64),
     len: u16,
     p1_weights: [u32; 2],
+    p1_base_weights: [u32; 2],
+    p1_phase_bonus: [[u32; 4]; 2],
     opt_snap_orgs: u32,
     vis_mask: [u64; 4],
     brn_mask: [u64; 4],
     single_cell: bool,
     first_cell: u16,
     first_end: u16,
-    first_has_viewer: bool,
+    first_phase_mask: u8,
     last_cell: u16,
     last_start: u16,
-    last_has_viewer: bool,
-    interior_runs: Vec<(u16, u32, u32)>,
+    last_phase_mask: u8,
+    interior_runs: Vec<(u16, u32, u32, u8)>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct P1Task {
+    weight: u32,
+    start: u32,
+    len: u16,
+    slot: u32,
+}
+
+#[inline]
+fn build_opt_snap(o: &Organism) -> OpticalSnap {
+    let r_est = o.opt_r_est_fast();
+    let e_str = (o.force.abs() + o.expr.neural * 0.2) * 1e-4;
+    let dipole = if e_str == 0.0 {
+        [0.0, 0.0, 0.0]
+    } else {
+        let (sh, ch) = o.heading_sincos_fast();
+        [e_str * ch, e_str * sh, 0.0]
+    };
+    OpticalSnap {
+        id: o.id,
+        pos: o.position,
+        radius_m: r_est,
+        reflectance: o.reflectance,
+        dipole,
+        biolum_rgb: o.biolum_rgb,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bk_scan_chunk(
+    ci: usize,
+    ochunk: &[Organism],
+    oschunk: &mut [OpticalSnap],
+    sum_out: &mut P1ChunkSummary,
+    em_chunk: &mut Vec<EmitterSnap>,
+    tick: u64,
+    diag_p1: bool,
+    fuse_vab_xpbd: bool,
+    check_sorted: bool,
+) {
+    em_chunk.clear();
+    sum_out.interior_runs.clear();
+    let n_loc = ochunk.len();
+    if n_loc == 0 {
+        sum_out.sorted = true;
+        sum_out.has_land = false;
+        sum_out.len = 0;
+        sum_out.p1_weights = [0; 2];
+        sum_out.p1_base_weights = [0; 2];
+        sum_out.p1_phase_bonus = [[0; 4]; 2];
+        sum_out.opt_snap_orgs = 0;
+        sum_out.vis_mask = [0; 4];
+        sum_out.brn_mask = [0; 4];
+        sum_out.single_cell = true;
+        sum_out.first_cell = 0;
+        sum_out.first_end = 0;
+        sum_out.first_phase_mask = 0;
+        sum_out.last_cell = 0;
+        sum_out.last_start = 0;
+        sum_out.last_phase_mask = 0;
+        return;
+    }
+    let viewer_ph = ((4 - (tick & 3)) & 3) as usize;
+    let viewer_bit = 1u8 << (viewer_ph as u8);
+    let first_key = (ochunk[0].cell, ochunk[0].id);
+    let mut prev = first_key;
+    let mut sorted = true;
+    let mut has_land = false;
+    let mut vis_mask = [0u64; 4];
+    let mut brn_mask = [0u64; 4];
+    let mut p1_weights = [0u32; 2];
+    let mut p1_base_weights = [0u32; 2];
+    let mut p1_phase_bonus = [[0u32; 4]; 2];
+    let mut opt_snap_orgs = 0u32;
+    let mut single_cell = true;
+    let mut first_cell = 0u16;
+    let mut first_end = 0u16;
+    let mut first_phase_mask = 0u8;
+    let mut run_start = 0usize;
+    let mut run_cell = (if ochunk[0].cell < CELLS {
+        ochunk[0].cell
+    } else {
+        ochunk[0].cell % CELLS
+    }) as u16;
+    let mut run_phase_mask = 0u8;
+    let base = ci * PAR_CHUNK_BK;
+    for off in 0..n_loc {
+        if check_sorted && off + 4 < n_loc {
+            let nx4 = &ochunk[off + 4];
+            let p0 = (nx4 as *const Organism) as *const u8;
+            simd2::prefetch_t0(p0);
+            simd2::prefetch_t0(unsafe { p0.add(64) });
+        }
+        let o = &ochunk[off];
+        if check_sorted {
+            let key = (o.cell, o.id);
+            if off > 0 {
+                if key < prev {
+                    sorted = false;
+                }
+                prev = key;
+            }
+        }
+        let cell_u16 = (if o.cell < CELLS {
+            o.cell
+        } else {
+            o.cell % CELLS
+        }) as u16;
+        if off > 0 && cell_u16 != run_cell {
+            if run_start == 0 {
+                single_cell = false;
+                first_cell = run_cell;
+                first_end = off as u16;
+                first_phase_mask = run_phase_mask;
+            } else if off - run_start >= 2 && run_phase_mask != 0 {
+                if (run_phase_mask & viewer_bit) != 0 {
+                    for k in run_start..off {
+                        oschunk[k] = build_opt_snap(&ochunk[k]);
+                    }
+                    if diag_p1 {
+                        opt_snap_orgs += (off - run_start) as u32;
+                    }
+                }
+                sum_out.interior_runs.push((
+                    run_cell,
+                    (base + run_start) as u32,
+                    (base + off) as u32,
+                    run_phase_mask,
+                ));
+            }
+            run_start = off;
+            run_cell = cell_u16;
+            run_phase_mask = 0;
+        }
+        let w_base = if o.nodes > 1
+            && !o.sessile_anchored
+            && o.expr.muscle > 0.02
+            && o.modal_sway.is_none()
+        {
+            let nn = o.nodes.min(16) as u32;
+            if nn >= 7 { nn * nn * 2 } else { nn * nn }
+        } else {
+            16
+        };
+        let half = off >> 6;
+        p1_base_weights[half] += w_base;
+        let mut w_p1 = w_base;
+        if o.land.is_none() {
+            let ph = (o.id & 3) as usize;
+            run_phase_mask |= 1u8 << (ph as u8);
+            let bonus = if o.expr.neural > 1e-4 && o.atp_uj > 0 { 90 } else { 42 };
+            p1_phase_bonus[half][ph] += bonus;
+            if ph == viewer_ph {
+                if !fuse_vab_xpbd {
+                    let bit = 1u64 << (off & 63);
+                    vis_mask[half] |= bit;
+                    if o.expr.neural > 1e-4 && o.atp_uj > 0 {
+                        brn_mask[half] |= bit;
+                    }
+                } else {
+                    w_p1 += bonus;
+                }
+            }
+        } else {
+            has_land = true;
+        }
+        p1_weights[half] += w_p1;
+        if o.vocal_power_w > 0.0 {
+            em_chunk.push(EmitterSnap {
+                id: o.id,
+                cell: usize::from(cell_u16),
+                pos: o.position,
+                band_power_w: [o.vocal_power_w * 0.125; 8],
+            });
+        }
+    }
+    let (last_cell, last_start, last_phase_mask) = if single_cell {
+        first_cell = run_cell;
+        first_end = n_loc as u16;
+        first_phase_mask = run_phase_mask;
+        (0, 0, 0)
+    } else {
+        (run_cell, run_start as u16, run_phase_mask)
+    };
+    if check_sorted {
+        sum_out.sorted = sorted;
+        sum_out.first_key = first_key;
+        sum_out.last_key = prev;
+    }
+    sum_out.has_land = has_land;
+    sum_out.len = n_loc as u16;
+    sum_out.p1_weights = p1_weights;
+    sum_out.p1_base_weights = p1_base_weights;
+    sum_out.p1_phase_bonus = p1_phase_bonus;
+    sum_out.opt_snap_orgs = opt_snap_orgs;
+    sum_out.vis_mask = vis_mask;
+    sum_out.brn_mask = brn_mask;
+    sum_out.single_cell = single_cell;
+    sum_out.first_cell = first_cell;
+    sum_out.first_end = first_end;
+    sum_out.first_phase_mask = first_phase_mask;
+    sum_out.last_cell = last_cell;
+    sum_out.last_start = last_start;
+    sum_out.last_phase_mask = last_phase_mask;
+}
+
+fn build_p1_order_from_weights(
+    n_orgs: usize,
+    weights: &[u32],
+    p1_order: &mut Vec<P1Task>,
+    p1_split_slots: &mut Vec<u32>,
+) -> usize {
+    assert!(n_orgs <= u32::MAX as usize, "organism count exceeds u32 task index");
+    let n_p1_base = n_orgs.div_ceil(PAR_CHUNK_XPBD);
+    let mut p1_heavy_len = 0usize;
+    p1_order.clear();
+    if n_p1_base > 0 {
+        debug_assert_eq!(weights.len(), n_p1_base);
+        let split_k = n_p1_base.min(16);
+        let n_p1_max = n_p1_base + split_k;
+        p1_order.reserve(n_p1_max);
+        for (c_i, &w) in weights.iter().enumerate() {
+            let start = u32::try_from(c_i * PAR_CHUNK_XPBD).expect("p1 chunk start overflow");
+            let len = (n_orgs - start as usize).min(PAR_CHUNK_XPBD) as u16;
+            p1_order.push(P1Task {
+                weight: w,
+                start,
+                len,
+                slot: 0,
+            });
+        }
+        p1_order.sort_unstable_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.start.cmp(&b.start)));
+
+        p1_split_slots.clear();
+        p1_split_slots.resize(n_p1_base, 1);
+        for task in &p1_order[(n_p1_base - split_k)..n_p1_base] {
+            if task.len > 32 {
+                p1_split_slots[(task.start as usize) / PAR_CHUNK_XPBD] = 2;
+            }
+        }
+        let mut slot_acc = 0u32;
+        for s in &mut p1_split_slots[..n_p1_base] {
+            let cnt = *s;
+            *s = slot_acc;
+            slot_acc = slot_acc.checked_add(cnt).expect("p1 slot overflow");
+        }
+        let n_p1_actual = slot_acc;
+        let mut heavy_len = 0usize;
+        let mut split_buf = [P1Task::default(); 32];
+        let mut split_len = 0usize;
+        for i in 0..n_p1_base {
+            let t = p1_order[i];
+            let ci = (t.start as usize) / PAR_CHUNK_XPBD;
+            let base_slot = p1_split_slots[ci];
+            let next_slot = if ci + 1 < n_p1_base {
+                p1_split_slots[ci + 1]
+            } else {
+                n_p1_actual
+            };
+            if next_slot - base_slot == 2 {
+                let h1 = t.len / 2;
+                let h2 = t.len - h1;
+                let w1 = t.weight / 2;
+                let w2 = t.weight - w1;
+                split_buf[split_len] = P1Task {
+                    weight: w1,
+                    start: t.start,
+                    len: h1,
+                    slot: base_slot,
+                };
+                split_buf[split_len + 1] = P1Task {
+                    weight: w2,
+                    start: t.start + u32::from(h1),
+                    len: h2,
+                    slot: base_slot + 1,
+                };
+                split_len += 2;
+            } else {
+                p1_order[heavy_len] = P1Task { slot: base_slot, ..t };
+                heavy_len += 1;
+            }
+        }
+        split_buf[..split_len]
+            .sort_unstable_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.start.cmp(&b.start)));
+        p1_order.truncate(heavy_len);
+        p1_order.extend_from_slice(&split_buf[..split_len]);
+        p1_heavy_len = heavy_len;
+    }
+    p1_heavy_len
+}
+
+fn scatter_p1_tier_bounds(
+    slice: &mut [P1Task],
+    base_off: usize,
+    n_orgs: usize,
+    n_home: usize,
+) -> [(usize, usize); MAX_HOME_WORKERS] {
+    let mut bounds = [(0usize, 0usize); MAX_HOME_WORKERS];
+    if slice.is_empty() {
+        return bounds;
+    }
+    let home_of = |t: P1Task| -> usize {
+        if n_orgs > 0 {
+            (((t.start as usize) * n_home) / n_orgs).min(n_home - 1)
+        } else {
+            0
+        }
+    };
+    let mut counts = [0usize; MAX_HOME_WORKERS];
+    for &t in slice.iter() {
+        counts[home_of(t)] += 1;
+    }
+    let mut offs = [0usize; MAX_HOME_WORKERS];
+    let mut acc_off = 0usize;
+    for w in 0..n_home {
+        offs[w] = acc_off;
+        let lo = base_off + acc_off;
+        acc_off += counts[w];
+        bounds[w] = (lo, base_off + acc_off);
+    }
+    debug_assert_eq!(acc_off, slice.len());
+    if slice.len() <= 256 {
+        let mut tmp = [P1Task::default(); 256];
+        for &t in slice.iter() {
+            let hw = home_of(t);
+            tmp[offs[hw]] = t;
+            offs[hw] += 1;
+        }
+        slice.copy_from_slice(&tmp[..slice.len()]);
+    } else {
+        let mut tmp = vec![P1Task::default(); slice.len()];
+        for &t in slice.iter() {
+            let hw = home_of(t);
+            tmp[offs[hw]] = t;
+            offs[hw] += 1;
+        }
+        slice.copy_from_slice(&tmp[..slice.len()]);
+    }
+    bounds
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bk_merge(
+    tick: u64,
+    n_orgs: usize,
+    n_bk_chunks: usize,
+    diag_p1: bool,
+    fuse_vab_xpbd: bool,
+    organisms: &[Organism],
+    opt_snaps: &mut [OpticalSnap],
+    cell_ranges: &mut Vec<(usize, usize)>,
+    dirty_opt_cells: &mut Vec<u16>,
+    em_snaps: &mut Vec<EmitterSnap>,
+    em_ranges: &mut Vec<(usize, usize)>,
+    dirty_em_cells: &mut Vec<u16>,
+    active_vision: &mut Vec<u32>,
+    active_brains: &mut Vec<u32>,
+    p1_chunks: &[P1ChunkSummary],
+    p1_em: &[Vec<EmitterSnap>],
+    p1_order: &mut Vec<P1Task>,
+    p1_split_slots: &mut Vec<u32>,
+    mut build_cache: Option<(&mut CachedBkLayout, usize)>,
+) -> (u64, usize) {
+    if cell_ranges.len() != CELLS {
+        cell_ranges.resize(CELLS, (0usize, 0usize));
+        dirty_opt_cells.clear();
+    } else {
+        for &dc in dirty_opt_cells.iter() {
+            cell_ranges[usize::from(dc)] = (0usize, 0usize);
+        }
+        dirty_opt_cells.clear();
+    }
+    em_snaps.clear();
+    active_vision.clear();
+    active_brains.clear();
+    let viewer_ph = ((4 - (tick & 3)) & 3) as usize;
+    let viewer_bit = 1u8 << (viewer_ph as u8);
+    let can_cache = build_cache.is_some()
+        && fuse_vab_xpbd
+        && n_orgs > 0
+        && (0..n_bk_chunks).all(|ci| p1_em[ci].is_empty() && !p1_chunks[ci].has_land);
+    if can_cache {
+        if let Some((ref mut cache, _)) = build_cache {
+            for pr in &mut cache.phase_runs {
+                pr.clear();
+            }
+        }
+    }
+    let mut open: Option<(u16, usize, usize, u8)> = None;
+    let mut diag_bk_opt_snaps = 0u64;
+    for ci in 0..n_bk_chunks {
+        let s = &p1_chunks[ci];
+        let base = ci * PAR_CHUNK_BK;
+        if diag_p1 {
+            diag_bk_opt_snaps += u64::from(s.opt_snap_orgs);
+        }
+        if !fuse_vab_xpbd {
+            for w in 0..4usize {
+                let mut vm = s.vis_mask[w];
+                let w_base = base + (w << 6);
+                while vm != 0 {
+                    let off = vm.trailing_zeros() as usize;
+                    active_vision.push((w_base + off) as u32);
+                    vm &= vm - 1;
+                }
+                let mut bm = s.brn_mask[w];
+                while bm != 0 {
+                    let off = bm.trailing_zeros() as usize;
+                    active_brains.push((w_base + off) as u32);
+                    bm &= bm - 1;
+                }
+            }
+        }
+        em_snaps.extend_from_slice(&p1_em[ci]);
+        let slen = usize::from(s.len);
+        if slen == 0 {
+            continue;
+        }
+        let f_end = base + usize::from(s.first_end);
+        match open {
+            Some((oc, os, _, omask)) if oc == s.first_cell => {
+                open = Some((oc, os, f_end, omask | s.first_phase_mask));
+            }
+            Some((oc, os, oe, omask)) => {
+                if omask != 0 && oe - os >= 2 {
+                    if (omask & viewer_bit) != 0 {
+                        for k in os..oe {
+                            opt_snaps[k] = build_opt_snap(&organisms[k]);
+                        }
+                        if diag_p1 {
+                            diag_bk_opt_snaps += (oe - os) as u64;
+                        }
+                        cell_ranges[usize::from(oc)] = (os, oe);
+                        dirty_opt_cells.push(oc);
+                    }
+                    if can_cache {
+                        if let Some((ref mut cache, _)) = build_cache {
+                            for ph in 0..4usize {
+                                if (omask & (1u8 << ph)) != 0 {
+                                    cache.phase_runs[ph].push((oc, os as u32, oe as u32));
+                                }
+                            }
+                        }
+                    }
+                }
+                open = Some((s.first_cell, base, f_end, s.first_phase_mask));
+            }
+            None => {
+                open = Some((s.first_cell, base, f_end, s.first_phase_mask));
+            }
+        }
+        if !s.single_cell {
+            if let Some((oc, os, oe, omask)) = open.take() {
+                if omask != 0 && oe - os >= 2 {
+                    if (omask & viewer_bit) != 0 {
+                        for k in os..oe {
+                            opt_snaps[k] = build_opt_snap(&organisms[k]);
+                        }
+                        if diag_p1 {
+                            diag_bk_opt_snaps += (oe - os) as u64;
+                        }
+                        cell_ranges[usize::from(oc)] = (os, oe);
+                        dirty_opt_cells.push(oc);
+                    }
+                    if can_cache {
+                        if let Some((ref mut cache, _)) = build_cache {
+                            for ph in 0..4usize {
+                                if (omask & (1u8 << ph)) != 0 {
+                                    cache.phase_runs[ph].push((oc, os as u32, oe as u32));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for &(ic, istart, iend, ipm) in &s.interior_runs {
+                if (ipm & viewer_bit) != 0 {
+                    cell_ranges[usize::from(ic)] = (istart as usize, iend as usize);
+                    dirty_opt_cells.push(ic);
+                }
+                if can_cache {
+                    if let Some((ref mut cache, _)) = build_cache {
+                        for ph in 0..4usize {
+                            if (ipm & (1u8 << ph)) != 0 {
+                                cache.phase_runs[ph].push((ic, istart, iend));
+                            }
+                        }
+                    }
+                }
+            }
+            open = Some((
+                s.last_cell,
+                base + usize::from(s.last_start),
+                base + slen,
+                s.last_phase_mask,
+            ));
+        }
+    }
+    if let Some((oc, os, oe, omask)) = open {
+        if omask != 0 && oe - os >= 2 {
+            if (omask & viewer_bit) != 0 {
+                for k in os..oe {
+                    opt_snaps[k] = build_opt_snap(&organisms[k]);
+                }
+                if diag_p1 {
+                    diag_bk_opt_snaps += (oe - os) as u64;
+                }
+                cell_ranges[usize::from(oc)] = (os, oe);
+                dirty_opt_cells.push(oc);
+            }
+            if can_cache {
+                if let Some((ref mut cache, _)) = build_cache {
+                    for ph in 0..4usize {
+                        if (omask & (1u8 << ph)) != 0 {
+                            cache.phase_runs[ph].push((oc, os as u32, oe as u32));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let n_p1_base = n_orgs.div_ceil(PAR_CHUNK_XPBD);
+    let mut p1_heavy_len = 0usize;
+    if can_cache {
+        let (cache, n_home) = build_cache.unwrap();
+        let mut stack_w = [0u32; 256];
+        let mut heap_w = Vec::new();
+        for ph in 0..4usize {
+            let runs = &cache.phase_runs[ph];
+            let mut r_idx = 0usize;
+            for w in 0..n_home {
+                let lo = r_idx;
+                while r_idx < runs.len() {
+                    let hw = (((runs[r_idx].1 as usize) * n_home) / n_orgs).min(n_home - 1);
+                    if hw > w {
+                        break;
+                    }
+                    r_idx += 1;
+                }
+                cache.phase_run_bounds[ph][w] = (lo, r_idx);
+            }
+            if n_home < MAX_HOME_WORKERS {
+                for b in &mut cache.phase_run_bounds[ph][n_home..] {
+                    *b = (0, 0);
+                }
+            }
+
+            let weights_slice: &mut [u32] = if n_p1_base <= 256 {
+                &mut stack_w[..n_p1_base]
+            } else {
+                heap_w.resize(n_p1_base, 0);
+                &mut heap_w[..n_p1_base]
+            };
+            for ci in 0..n_bk_chunks {
+                let s = &p1_chunks[ci];
+                let c0 = ci * 2;
+                weights_slice[c0] = s.p1_base_weights[0] + s.p1_phase_bonus[0][ph];
+                let c1 = c0 + 1;
+                if c1 < n_p1_base {
+                    weights_slice[c1] = s.p1_base_weights[1] + s.p1_phase_bonus[1][ph];
+                }
+            }
+            let po = &mut cache.phase_p1_order[ph];
+            let hl = build_p1_order_from_weights(n_orgs, weights_slice, po, p1_split_slots);
+            let n_act = po.len();
+            cache.phase_p1_heavy_bounds[ph] =
+                scatter_p1_tier_bounds(&mut po[..hl], 0, n_orgs, n_home);
+            cache.phase_p1_tail_bounds[ph] =
+                scatter_p1_tier_bounds(&mut po[hl..n_act], hl, n_orgs, n_home);
+            if ph == viewer_ph {
+                p1_order.clear();
+                p1_order.extend_from_slice(po);
+                p1_heavy_len = hl;
+            }
+        }
+        cache.n_orgs = n_orgs;
+        cache.n_home = n_home;
+        cache.last_tick = tick;
+        cache.first_key = (organisms[0].cell, organisms[0].id);
+        cache.last_key = (organisms[n_orgs - 1].cell, organisms[n_orgs - 1].id);
+        cache.org_keys.clear();
+        cache.org_keys.extend(organisms.iter().map(|o| (o.cell, o.id)));
+        cache.any_vocal = false;
+        cache.valid = true;
+    } else {
+        if let Some((cache, _)) = build_cache {
+            cache.valid = false;
+            cache.any_vocal = !em_snaps.is_empty();
+        }
+        let mut stack_w = [0u32; 256];
+        let mut heap_w = Vec::new();
+        let weights_slice: &mut [u32] = if n_p1_base <= 256 {
+            &mut stack_w[..n_p1_base]
+        } else {
+            heap_w.resize(n_p1_base, 0);
+            &mut heap_w[..n_p1_base]
+        };
+        for ci in 0..n_bk_chunks {
+            let s = &p1_chunks[ci];
+            let c0 = ci * 2;
+            weights_slice[c0] = s.p1_weights[0];
+            let c1 = c0 + 1;
+            if c1 < n_p1_base {
+                weights_slice[c1] = s.p1_weights[1];
+            }
+        }
+        p1_heavy_len = build_p1_order_from_weights(n_orgs, weights_slice, p1_order, p1_split_slots);
+    }
+
+    if em_ranges.len() != CELLS {
+        em_ranges.resize(CELLS, (0usize, 0usize));
+        dirty_em_cells.clear();
+    } else {
+        for &dc in dirty_em_cells.iter() {
+            em_ranges[usize::from(dc)] = (0usize, 0usize);
+        }
+        dirty_em_cells.clear();
+    }
+    if !em_snaps.is_empty() {
+        let mut k = 0usize;
+        while k < em_snaps.len() {
+            let c = em_snaps[k].cell;
+            let start = k;
+            while k < em_snaps.len() && em_snaps[k].cell == c {
+                k += 1;
+            }
+            em_ranges[c] = (start, k);
+            dirty_em_cells.push(c as u16);
+        }
+    }
+    (diag_bk_opt_snaps, p1_heavy_len)
 }
 
 const PAR_CHUNK: usize = 64;
 const PAR_CHUNK_VISION: usize = 16;
 const PAR_CHUNK_BRAINS: usize = 16;
 const PAR_CHUNK_XPBD: usize = 64;
+const _: () = assert!(PAR_CHUNK_XPBD <= 64);
 const PAR_CHUNK_BK: usize = 128;
 const PAR_CHUNK_FLORA: usize = 128;
 const _: () = assert!(PAR_CHUNK_XPBD <= 256);
@@ -241,11 +878,44 @@ pub fn local_irradiance_and_uv_3d_canopy_bins(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[inline]
+#[inline(never)]
 #[target_feature(enable = "avx2")]
-unsafe fn exp3_x4_avx2(e0: f64, e1: f64, e2: f64) -> (f64, f64, f64) {
+unsafe fn exp3_x4_avx2_into(out: &mut core::mem::MaybeUninit<[f64; 3]>, e0: f64, e1: f64, e2: f64) {
     let r = crate::simd4_math::exp_x4_exact(crate::simd4::F64x4::new(e0, e1, e2, 0.0)).to_array();
-    (r[0], r[1], r[2])
+    out.write([r[0], r[1], r[2]]);
+    crate::simd4::vzeroupper_after_ptr_win64(out.as_ptr());
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn exp3_x4_avx2(e0: f64, e1: f64, e2: f64) -> (f64, f64, f64) {
+    let mut out = core::mem::MaybeUninit::uninit();
+    exp3_x4_avx2_into(&mut out, e0, e1, e2);
+    let out = out.assume_init();
+    (out[0], out[1], out[2])
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+unsafe fn exp4_x4_avx2_into(
+    out: &mut core::mem::MaybeUninit<[f64; 4]>,
+    e0: f64,
+    e1: f64,
+    e2: f64,
+    e3: f64,
+) {
+    out.write(crate::simd4_math::exp_x4_exact(crate::simd4::F64x4::new(e0, e1, e2, e3)).to_array());
+    crate::simd4::vzeroupper_after_ptr_win64(out.as_ptr());
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn exp4_x4_avx2(e0: f64, e1: f64, e2: f64, e3: f64) -> (f64, f64, f64, f64) {
+    let mut out = core::mem::MaybeUninit::uninit();
+    exp4_x4_avx2_into(&mut out, e0, e1, e2, e3);
+    let out = out.assume_init();
+    (out[0], out[1], out[2], out[3])
 }
 
 #[inline]
@@ -2904,6 +3574,7 @@ struct CanopyScratch {
     tau_cell: Vec<f64>,
     empty_bed_key: Vec<(u64, u64)>,
     empty_bed_atten: Vec<f64>,
+    empty_bed_epoch: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -3638,6 +4309,8 @@ struct CachePaddedAtomicUsize(AtomicUsize);
 #[repr(align(64))]
 struct CachePaddedAtomicBool(AtomicBool);
 
+const BARRIER_ABORTED: usize = usize::MAX;
+
 struct SpinBarrier {
     arrived: CachePaddedAtomicUsize,
     sense: CachePaddedAtomicUsize,
@@ -3653,18 +4326,34 @@ impl SpinBarrier {
     }
 
     #[inline]
-    fn wait(&self, n_threads: usize, local_sense: &mut usize) {
+    fn abort(&self) {
+        self.sense.0.store(BARRIER_ABORTED, Ordering::Release);
+    }
+
+    #[must_use]
+    #[inline]
+    fn wait(&self, n_threads: usize, local_sense: &mut usize) -> bool {
         if n_threads <= 1 {
-            return;
+            return self.sense.0.load(Ordering::Acquire) != BARRIER_ABORTED;
         }
         let target = *local_sense ^ 1;
         *local_sense = target;
         if self.arrived.0.fetch_add(1, Ordering::AcqRel) + 1 == n_threads {
             self.arrived.0.store(0, Ordering::Relaxed);
-            self.sense.0.store(target, Ordering::Release);
+            self.sense
+                .0
+                .compare_exchange(target ^ 1, target, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
         } else {
             let mut spins = 0usize;
-            while self.sense.0.load(Ordering::Acquire) != target {
+            loop {
+                let s = self.sense.0.load(Ordering::Acquire);
+                if s == target {
+                    return true;
+                }
+                if s == BARRIER_ABORTED {
+                    return false;
+                }
                 if spins < 128 {
                     core::hint::spin_loop();
                     spins += 1;
@@ -3673,6 +4362,220 @@ impl SpinBarrier {
                 }
             }
         }
+    }
+}
+
+struct EpochAbortGuard<'a, const K: usize> {
+    aborted: &'a AtomicBool,
+    barriers: [&'a SpinBarrier; K],
+    disarmed: bool,
+}
+
+impl<'a, const K: usize> EpochAbortGuard<'a, K> {
+    #[inline]
+    fn new(aborted: &'a AtomicBool, barriers: [&'a SpinBarrier; K]) -> Self {
+        Self {
+            aborted,
+            barriers,
+            disarmed: false,
+        }
+    }
+
+    #[inline]
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl<const K: usize> Drop for EpochAbortGuard<'_, K> {
+    #[cold]
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.aborted.store(true, Ordering::Release);
+            for b in self.barriers {
+                b.abort();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TestPanicSite {
+    Block1Entry,
+    Block2FallbackEntry,
+    Block3XpbdEntry,
+    LegBucketFullBeforeOct,
+}
+
+#[cfg(test)]
+static TEST_INJECT_P1_PANIC_TARGETS: std::sync::Mutex<std::collections::BTreeMap<usize, TestPanicSite>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+static TEST_OBSERVED_DIRTY_TLS_BUCKETS: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+static TEST_BUCKET_PANIC_COUNTS: (AtomicUsize, AtomicUsize, AtomicUsize) =
+    (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+
+#[cfg(test)]
+static TEST_LAST_CLEARED_BUCKET_SUM: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+static TEST_PANICKED_THREAD_REENTERED_CLEAN: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+static TEST_PREFER_PANICKED_WORKER_ADDR: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_TLS_PANICKED_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+struct ScopedTestPanicGuard {
+    life_addr: usize,
+}
+
+#[cfg(test)]
+impl ScopedTestPanicGuard {
+    fn arm(life: &Life, site: TestPanicSite) -> Self {
+        let life_addr = life as *const Life as usize;
+        TEST_INJECT_P1_PANIC_TARGETS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(life_addr, site);
+        Self { life_addr }
+    }
+
+    fn was_consumed(&self) -> bool {
+        !TEST_INJECT_P1_PANIC_TARGETS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&self.life_addr)
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedTestPanicGuard {
+    fn drop(&mut self) {
+        TEST_INJECT_P1_PANIC_TARGETS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.life_addr);
+    }
+}
+
+#[cfg(test)]
+fn take_test_p1_panic(life_addr: usize, site: TestPanicSite) -> bool {
+    let mut map = TEST_INJECT_P1_PANIC_TARGETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if map.get(&life_addr).copied() == Some(site) {
+        map.remove(&life_addr);
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+fn trigger_test_sysv64_panic() -> ! {
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd4::avx2_available() {
+        unsafe {
+            mechanics::Mechanics::test_trigger_sysv64_unwind_panic();
+        }
+    }
+    panic!("injected p1 panic")
+}
+
+const MAX_HOME_WORKERS: usize = 32;
+const STICKY_HOME_BUCKETS: usize = 8;
+const _: () = assert!(
+    STICKY_HOME_BUCKETS >= 1
+        && STICKY_HOME_BUCKETS <= MAX_HOME_WORKERS
+        && STICKY_HOME_BUCKETS.is_power_of_two()
+);
+
+struct EpochStickyScratch {
+    bk_cur: [CachePaddedAtomicUsize; MAX_HOME_WORKERS],
+    bk_hi: [AtomicUsize; MAX_HOME_WORKERS],
+    fl_cur: [CachePaddedAtomicUsize; MAX_HOME_WORKERS],
+    fl_hi: [AtomicUsize; MAX_HOME_WORKERS],
+    p1_cur: [CachePaddedAtomicUsize; MAX_HOME_WORKERS],
+    p1_hi: [AtomicUsize; MAX_HOME_WORKERS],
+    p1_tail_cur: [CachePaddedAtomicUsize; MAX_HOME_WORKERS],
+    p1_tail_hi: [AtomicUsize; MAX_HOME_WORKERS],
+    p2_cur: [CachePaddedAtomicUsize; MAX_HOME_WORKERS],
+    p2_hi: [AtomicUsize; MAX_HOME_WORKERS],
+    p2_tail_cur: [CachePaddedAtomicUsize; MAX_HOME_WORKERS],
+    p2_tail_hi: [AtomicUsize; MAX_HOME_WORKERS],
+}
+
+impl Default for EpochStickyScratch {
+    fn default() -> Self {
+        Self {
+            bk_cur: std::array::from_fn(|_| CachePaddedAtomicUsize(AtomicUsize::new(0))),
+            bk_hi: std::array::from_fn(|_| AtomicUsize::new(0)),
+            fl_cur: std::array::from_fn(|_| CachePaddedAtomicUsize(AtomicUsize::new(0))),
+            fl_hi: std::array::from_fn(|_| AtomicUsize::new(0)),
+            p1_cur: std::array::from_fn(|_| CachePaddedAtomicUsize(AtomicUsize::new(0))),
+            p1_hi: std::array::from_fn(|_| AtomicUsize::new(0)),
+            p1_tail_cur: std::array::from_fn(|_| CachePaddedAtomicUsize(AtomicUsize::new(0))),
+            p1_tail_hi: std::array::from_fn(|_| AtomicUsize::new(0)),
+            p2_cur: std::array::from_fn(|_| CachePaddedAtomicUsize(AtomicUsize::new(0))),
+            p2_hi: std::array::from_fn(|_| AtomicUsize::new(0)),
+            p2_tail_cur: std::array::from_fn(|_| CachePaddedAtomicUsize(AtomicUsize::new(0))),
+            p2_tail_hi: std::array::from_fn(|_| AtomicUsize::new(0)),
+        }
+    }
+}
+
+#[derive(Default)]
+struct EpochStickySlot(Option<Box<EpochStickyScratch>>);
+
+impl Clone for EpochStickySlot {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(None)
+    }
+}
+
+impl core::fmt::Debug for EpochStickySlot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("EpochStickySlot")
+    }
+}
+
+#[derive(Default)]
+struct CachedBkLayout {
+    valid: bool,
+    any_vocal: bool,
+    n_orgs: usize,
+    n_home: usize,
+    last_tick: u64,
+    first_key: (usize, u64),
+    last_key: (usize, u64),
+    org_keys: Vec<(usize, u64)>,
+    phase_runs: [Vec<(u16, u32, u32)>; 4],
+    phase_run_bounds: [[(usize, usize); MAX_HOME_WORKERS]; 4],
+    phase_p1_order: [Vec<P1Task>; 4],
+    phase_p1_heavy_bounds: [[(usize, usize); MAX_HOME_WORKERS]; 4],
+    phase_p1_tail_bounds: [[(usize, usize); MAX_HOME_WORKERS]; 4],
+}
+
+impl Clone for CachedBkLayout {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl core::fmt::Debug for CachedBkLayout {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("CachedBkLayout")
     }
 }
 
@@ -3794,7 +4697,7 @@ struct StageBMergeState<'a> {
 }
 
 impl<'a> StageBMergeState<'a> {
-    unsafe fn run(&mut self, use_quad: bool, track_strokes: bool) {
+    unsafe fn run(&mut self, use_quad: bool, track_strokes: bool) -> usize {
         let p1_slice = if self.n_p1 > 0 {
             std::slice::from_raw_parts_mut(self.p1_out_ptr.add_ptr(0), self.n_p1)
         } else {
@@ -4030,6 +4933,7 @@ impl<'a> StageBMergeState<'a> {
         for idx in 0..self.pel_scalars.len() {
             self.pass2_tasks.push(Pass2Task::PelScalar(idx as u32));
         }
+        self.leg_octs.len() + n_pel_web
     }
 }
 
@@ -4060,6 +4964,14 @@ struct P1WorkerDiag {
     brain_pred_upd: u64,
     brain_pol_upd: u64,
     chunk_ns: Vec<u64>,
+}
+
+#[derive(Clone, Copy)]
+struct SenseSnaps<'a> {
+    opt_snaps: &'a [OpticalSnap],
+    cell_ranges: &'a [(usize, usize)],
+    em_snaps: &'a [EmitterSnap],
+    em_ranges: &'a [(usize, usize)],
 }
 
 #[inline(never)]
@@ -4167,59 +5079,67 @@ fn compute_canopy_light_fields(
     mut org_photons: Option<&mut Vec<f64>>,
     mut flora_photons: Option<&mut Vec<f64>>,
     scratch: &mut CanopyScratch,
+    geom_epoch: Option<u64>,
 ) {
     let kappa = (depletion_radius_m * 14.0).max(1e-9);
     if scratch.tau_cell.len() != CELLS {
         scratch.tau_cell.resize(CELLS, 0.0);
     }
-    if scratch.empty_bed_key.len() != CELLS {
-        scratch.empty_bed_key.resize(CELLS, (u64::MAX, u64::MAX));
-        scratch.empty_bed_atten.resize(CELLS, 1.0);
-    }
-    for c in 0..CELLS {
-        let cell_c = &cells[c];
-        let key = (cell_c.elevation_m.to_bits(), cell_c.sea_level_m.to_bits());
-        if scratch.empty_bed_key[c] != key {
-            scratch.empty_bed_key[c] = key;
-            let d_bed = if cell_c.elevation_m >= cell_c.sea_level_m {
-                0.0
-            } else {
-                (cell_c.sea_level_m - cell_c.elevation_m).max(0.0)
-            };
-            scratch.empty_bed_atten[c] = if d_bed > 0.0 {
-                libm::exp(-K_PAR_DEPTH * d_bed)
-            } else {
-                1.0
-            };
+    let bed_cache_ok = geom_epoch.is_some()
+        && scratch.empty_bed_epoch == geom_epoch
+        && scratch.empty_bed_key.len() == CELLS
+        && scratch.empty_bed_atten.len() == CELLS;
+    if !bed_cache_ok {
+        if scratch.empty_bed_key.len() != CELLS {
+            scratch.empty_bed_key.resize(CELLS, (u64::MAX, u64::MAX));
+            scratch.empty_bed_atten.resize(CELLS, 1.0);
         }
+        for c in 0..CELLS {
+            let cell_c = &cells[c];
+            let key = (cell_c.elevation_m.to_bits(), cell_c.sea_level_m.to_bits());
+            if scratch.empty_bed_key[c] != key {
+                scratch.empty_bed_key[c] = key;
+                let d_bed = if cell_c.elevation_m >= cell_c.sea_level_m {
+                    0.0
+                } else {
+                    (cell_c.sea_level_m - cell_c.elevation_m).max(0.0)
+                };
+                scratch.empty_bed_atten[c] = if d_bed > 0.0 {
+                    libm::exp(-K_PAR_DEPTH * d_bed)
+                } else {
+                    1.0
+                };
+            }
+        }
+        scratch.empty_bed_epoch = geom_epoch;
     }
     let empty_bed_atten_ref = &scratch.empty_bed_atten[..];
     let n_org = organisms.len();
     let n_flora = sessile_flora.len();
-    rayon::join(
-        || {
-            refresh_par_det_gradients_only(
-                cells,
-                cell_labile,
-                wet_grad_w,
-                wet_grad_len,
-                par_col,
-                par_grad,
-                surf_par_grad,
-                det_grad,
-            );
-        },
-        || {
-            if let Some(op) = org_photons.as_deref_mut() {
-                op.resize(n_org, 0.0);
-                op.fill(0.0);
-            }
-            if let Some(fp) = flora_photons.as_deref_mut() {
-                fp.resize(n_flora, 0.0);
-                fp.fill(0.0);
-            }
-        },
+    refresh_par_det_gradients_only(
+        cells,
+        cell_labile,
+        wet_grad_w,
+        wet_grad_len,
+        par_col,
+        par_grad,
+        surf_par_grad,
+        det_grad,
     );
+    let parallel_zero_photons =
+        org_idx_by_cell.is_none() && flora_csr.valid && flora_csr.indices.len() == n_flora;
+    if let Some(op) = org_photons.as_deref_mut() {
+        op.resize(n_org, 0.0);
+        if !parallel_zero_photons {
+            op.fill(0.0);
+        }
+    }
+    if let Some(fp) = flora_photons.as_deref_mut() {
+        fp.resize(n_flora, 0.0);
+        if !parallel_zero_photons {
+            fp.fill(0.0);
+        }
+    }
 
     let par_col_ref = &par_col[..];
     let par_grad_ref = &par_grad[..];
@@ -4334,6 +5254,24 @@ fn compute_canopy_light_fields(
             }
             return;
         }
+        if parallel_zero_photons {
+            if let Some(op) = op_ptr {
+                for i in os..oe {
+                    // SAFETY: `org_cell_ranges` partitions `0..n_org` cleanly across cells.
+                    unsafe {
+                        op.write(i, 0.0);
+                    }
+                }
+            }
+            if let Some(fp) = fp_ptr {
+                for &fi in flora_idxs {
+                    // SAFETY: `flora_csr` partitions `0..n_flora` cleanly across cells.
+                    unsafe {
+                        fp.write(fi as usize, 0.0);
+                    }
+                }
+            }
+        }
         let gp = par_grad_ref[c];
         let p_col_c = par_col_ref[c];
         let f0 = cells[c].par.max(0.0);
@@ -4370,7 +5308,7 @@ fn compute_canopy_light_fields(
         if local_nodes.is_empty() || f0 <= 0.0 {
             *bins_row = [0.0; N_LIGHT_BINS];
             if let Some(rad_row) = rad_row_opt {
-                let f_bed = f0 * if d_bed > 0.0 { libm::exp(-K_PAR_DEPTH * d_bed) } else { 1.0 };
+                let f_bed = f0 * empty_bed_atten_ref[c];
                 *rad_row = [f0 - f_bed, 0.0, f_bed];
             }
             return;
@@ -5096,13 +6034,12 @@ impl Organism {
         (z_max - z_min).max(0.0)
     }
 
-    /// 3D optical light-interception span in meters (max of vertical canopy height and 0.85x
-    /// horizontal footprint), so horizontal bilateral swimmers and upright benthic flora intercept
-    /// downwelling sunlight by true 3D geometry without a vertical-only bias.
-    pub fn optical_span_m(&self) -> f64 {
+    /// Combined single-pass computation of `optical_span_m()` and `canopy_height_m()` with
+    /// identical floating-point operations to the separate accessors.
+    pub fn optical_span_and_canopy_height_m(&self) -> (f64, f64) {
         let n = self.nodes.min(self.graph.nodes.len());
         if n <= 1 {
-            return 0.0;
+            return (0.0, 0.0);
         }
         let (mut x_min, mut x_max) = (f64::INFINITY, f64::NEG_INFINITY);
         let (mut y_min, mut y_max) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -5120,7 +6057,14 @@ impl Organism {
         let dx = (x_max - x_min).max(0.0);
         let dy = (y_max - y_min).max(0.0);
         let xy_span = libm::sqrt(dx * dx + dy * dy);
-        z_span.max(0.85 * xy_span)
+        (z_span.max(0.85 * xy_span), z_span)
+    }
+
+    /// 3D optical light-interception span in meters (max of vertical canopy height and 0.85x
+    /// horizontal footprint), so horizontal bilateral swimmers and upright benthic flora intercept
+    /// downwelling sunlight by true 3D geometry without a vertical-only bias.
+    pub fn optical_span_m(&self) -> f64 {
+        self.optical_span_and_canopy_height_m().0
     }
 
     /// Effective number of light/substrate-exposed somatic nodes (vascularized bodies expose more).
@@ -5233,8 +6177,9 @@ impl Organism {
             .first()
             .map(|n| n.radius_m * SQRT_U8[self.nodes.min(MAX_NODES)])
             .unwrap_or(0.005);
-        self.cached_optical_span_m = self.optical_span_m();
-        self.cached_canopy_height_m = self.canopy_height_m();
+        let (opt_span, canopy_h) = self.optical_span_and_canopy_height_m();
+        self.cached_optical_span_m = opt_span;
+        self.cached_canopy_height_m = canopy_h;
         self.cached_built_lipid = development::built_tissue_volume_fraction(
             &self.graph,
             self.nodes,
@@ -6270,6 +7215,9 @@ pub mod legacy_v3 {
                 scratch_costs: Vec::new(),
                 scratch_p5_pass1: Vec::new(),
                 scratch_p1_order: Vec::new(),
+                scratch_p1_split: Vec::new(),
+                scratch_epoch_sticky: EpochStickySlot::default(),
+                scratch_bk_cache: CachedBkLayout::default(),
                 scratch_p5_leg_all: Vec::new(),
                 scratch_p5_pel_all: Vec::new(),
                 scratch_p5_leg_octs: Vec::new(),
@@ -6314,11 +7262,14 @@ pub mod legacy_v3 {
                 max_nb_elev_m: Vec::new(),
                 scratch_par_bits: Vec::new(),
                 scratch_labile_cache: Vec::new(),
+                labile_patches_clean_tick: None,
+                labile_grad_dirty: true,
                 scratch_sea_bits: Vec::new(),
                 scratch_drift_speed: Vec::new(),
                 scratch_base_uv: Vec::new(),
                 scratch_canopy: CanopyScratch::default(),
                 scratch_uv_canopy: CanopyUvWorkspace::default(),
+                canopy_geom_epoch: 1,
                 scratch_eco_prep: Vec::new(),
                 scratch_uv_bits: Vec::new(),
                 scratch_sort_keys: Vec::new(),
@@ -6341,6 +7292,7 @@ pub mod legacy_v3 {
                 flora_csr: FloraCellCsr::default(),
                 scratch_eco_org_ranges: Vec::new(),
                 scratch_cell_usable: Vec::new(),
+                scratch_cell_usable_temp_bits: Vec::new(),
                 scratch_np_cache_valid: false,
                 scratch_np_disabled_cache: false,
                 canopy_cache_valid: false,
@@ -6651,6 +7603,9 @@ pub mod legacy_v5 {
                 scratch_costs: Vec::new(),
                 scratch_p5_pass1: Vec::new(),
                 scratch_p1_order: Vec::new(),
+                scratch_p1_split: Vec::new(),
+                scratch_epoch_sticky: EpochStickySlot::default(),
+                scratch_bk_cache: CachedBkLayout::default(),
                 scratch_p5_leg_all: Vec::new(),
                 scratch_p5_pel_all: Vec::new(),
                 scratch_p5_leg_octs: Vec::new(),
@@ -6695,11 +7650,14 @@ pub mod legacy_v5 {
                 max_nb_elev_m: Vec::new(),
                 scratch_par_bits: Vec::new(),
                 scratch_labile_cache: Vec::new(),
+                labile_patches_clean_tick: None,
+                labile_grad_dirty: true,
                 scratch_sea_bits: Vec::new(),
                 scratch_drift_speed: Vec::new(),
                 scratch_base_uv: Vec::new(),
                 scratch_canopy: CanopyScratch::default(),
                 scratch_uv_canopy: CanopyUvWorkspace::default(),
+                canopy_geom_epoch: 1,
                 scratch_eco_prep: Vec::new(),
                 scratch_uv_bits: Vec::new(),
                 scratch_sort_keys: Vec::new(),
@@ -6722,6 +7680,7 @@ pub mod legacy_v5 {
                 flora_csr: FloraCellCsr::default(),
                 scratch_eco_org_ranges: Vec::new(),
                 scratch_cell_usable: Vec::new(),
+                scratch_cell_usable_temp_bits: Vec::new(),
                 scratch_np_cache_valid: false,
                 scratch_np_disabled_cache: false,
                 canopy_cache_valid: false,
@@ -6764,6 +7723,33 @@ pub enum SimdMode {
     Avx2,
 }
 
+pub struct DetritusMut<'a> {
+    cell_detritus: &'a mut Vec<i64>,
+    cell_pom: &'a [i64],
+    cell_labile: &'a mut Vec<i64>,
+    cell_labile_patches: &'a mut Vec<[i64; PATCH_COUNT]>,
+    clean_tick: &'a mut Option<u64>,
+    grad_dirty: &'a mut bool,
+}
+
+impl DetritusMut<'_> {
+    #[inline]
+    pub fn add_bed_detritus(&mut self, cell: usize, mass: i64) {
+        if mass > 0 {
+            Life::add_bed_detritus_in_place(
+                self.cell_detritus,
+                self.cell_pom,
+                self.cell_labile,
+                self.cell_labile_patches,
+                cell,
+                mass,
+            );
+            *self.clean_tick = None;
+            *self.grad_dirty = true;
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Life {
     pub seed: u64,
@@ -6778,13 +7764,13 @@ pub struct Life {
     pub spores: Vec<DormantSpore>,
     pub props: PropArena,
     pub acoustic_grid: AcousticFvmGrid,
-    pub cell_detritus: Vec<i64>,
+    cell_detritus: Vec<i64>,
     #[serde(default = "default_zero_cells")]
-    pub cell_pom: Vec<i64>,
+    cell_pom: Vec<i64>,
     #[serde(default = "default_zero_cells")]
-    pub cell_labile: Vec<i64>,
+    cell_labile: Vec<i64>,
     #[serde(default = "default_zero_patch_cells")]
-    pub cell_labile_patches: Vec<[i64; PATCH_COUNT]>,
+    cell_labile_patches: Vec<[i64; PATCH_COUNT]>,
     #[serde(default)]
     pub pending_pelagic_claims: Vec<PelagicClaim>,
     #[serde(default = "default_one_u64")]
@@ -6897,7 +7883,13 @@ pub struct Life {
     #[serde(skip)]
     scratch_p5_pass1: Vec<Phase5Pass1Chunk>,
     #[serde(skip)]
-    scratch_p1_order: Vec<(u32, u32)>,
+    scratch_p1_order: Vec<P1Task>,
+    #[serde(skip)]
+    scratch_p1_split: Vec<u32>,
+    #[serde(skip)]
+    scratch_epoch_sticky: EpochStickySlot,
+    #[serde(skip)]
+    scratch_bk_cache: CachedBkLayout,
     #[serde(skip)]
     scratch_p5_leg_all: Vec<GlobalLeggedJob>,
     #[serde(skip)]
@@ -6989,6 +7981,10 @@ pub struct Life {
     #[serde(skip)]
     scratch_labile_cache: Vec<i64>,
     #[serde(skip)]
+    labile_patches_clean_tick: Option<u64>,
+    #[serde(skip)]
+    labile_grad_dirty: bool,
+    #[serde(skip)]
     scratch_sea_bits: Vec<u64>,
     #[serde(skip)]
     scratch_drift_speed: Vec<f64>,
@@ -6998,6 +7994,8 @@ pub struct Life {
     scratch_canopy: CanopyScratch,
     #[serde(skip)]
     scratch_uv_canopy: CanopyUvWorkspace,
+    #[serde(skip)]
+    canopy_geom_epoch: u64,
     #[serde(skip)]
     scratch_eco_prep: Vec<EcoPrep>,
     #[serde(skip)]
@@ -7042,6 +8040,8 @@ pub struct Life {
     scratch_eco_org_ranges: Vec<(usize, usize)>,
     #[serde(skip)]
     scratch_cell_usable: Vec<f64>,
+    #[serde(skip)]
+    scratch_cell_usable_temp_bits: Vec<u64>,
     #[serde(skip)]
     scratch_np_cache_valid: bool,
     #[serde(skip)]
@@ -7097,6 +8097,7 @@ pub struct Life {
     pub profile_p1_diag: Pass1Diag,
     #[serde(skip)]
     pub disable_xpbd_epoch_fuse: bool,
+    #[allow(dead_code)]
     #[serde(skip)]
     has_land_hint: Option<bool>,
     /// Cumulative spontaneous ocean-to-land colonization events & emergent-land births.
@@ -7947,6 +8948,9 @@ impl Life {
             scratch_costs: Vec::new(),
             scratch_p5_pass1: Vec::new(),
             scratch_p1_order: Vec::new(),
+            scratch_p1_split: Vec::new(),
+            scratch_epoch_sticky: EpochStickySlot::default(),
+            scratch_bk_cache: CachedBkLayout::default(),
             scratch_p5_leg_all: Vec::new(),
             scratch_p5_pel_all: Vec::new(),
             scratch_p5_leg_octs: Vec::new(),
@@ -7991,11 +8995,14 @@ impl Life {
             max_nb_elev_m: Vec::new(),
             scratch_par_bits: Vec::new(),
             scratch_labile_cache: Vec::new(),
+            labile_patches_clean_tick: None,
+            labile_grad_dirty: true,
             scratch_sea_bits: Vec::new(),
             scratch_drift_speed: Vec::new(),
             scratch_base_uv: Vec::new(),
             scratch_canopy: CanopyScratch::default(),
             scratch_uv_canopy: CanopyUvWorkspace::default(),
+            canopy_geom_epoch: 1,
             scratch_eco_prep: Vec::new(),
             scratch_uv_bits: Vec::new(),
             scratch_sort_keys: Vec::new(),
@@ -8018,6 +9025,7 @@ impl Life {
             flora_csr: FloraCellCsr::default(),
             scratch_eco_org_ranges: Vec::new(),
             scratch_cell_usable: Vec::new(),
+            scratch_cell_usable_temp_bits: Vec::new(),
             scratch_np_cache_valid: false,
             scratch_np_disabled_cache: false,
             canopy_cache_valid: false,
@@ -8225,15 +9233,30 @@ impl Life {
         }
     }
 
+    #[inline]
+    pub fn invalidate_labile_patches(&mut self) {
+        self.labile_patches_clean_tick = None;
+        self.labile_grad_dirty = true;
+    }
+
+    #[inline]
+    pub fn mark_labile_grad_dirty(&mut self) {
+        self.labile_grad_dirty = true;
+    }
+
     pub fn ensure_labile_patches(&mut self) {
+        let mut changed = false;
         if self.cell_detritus.len() != CELLS {
             self.cell_detritus.resize(CELLS, 0);
+            changed = true;
         }
         if self.cell_pom.len() != CELLS {
             self.cell_pom.resize(CELLS, 0);
+            changed = true;
         }
         if self.cell_labile.len() != CELLS {
             self.cell_labile.resize(CELLS, 0);
+            changed = true;
         }
         if self.cell_labile_patches.len() != CELLS {
             self.cell_labile_patches.resize(CELLS, [0; PATCH_COUNT]);
@@ -8246,9 +9269,11 @@ impl Life {
                     bed,
                 );
             }
+            self.labile_grad_dirty = true;
             return;
         }
         for c in 0..CELLS {
+            let before = self.cell_labile[c];
             let bed = (self.cell_detritus[c] - self.cell_pom[c]).max(0);
             Self::clamp_labile_and_patches_in_place(
                 &mut self.cell_labile,
@@ -8256,7 +9281,90 @@ impl Life {
                 c,
                 bed,
             );
+            if self.cell_labile[c] != before {
+                changed = true;
+            }
         }
+        if changed {
+            self.labile_grad_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub fn cell_detritus(&self) -> &[i64] {
+        &self.cell_detritus
+    }
+
+    #[inline]
+    pub fn cell_pom(&self) -> &[i64] {
+        &self.cell_pom
+    }
+
+    #[inline]
+    pub fn cell_labile(&self) -> &[i64] {
+        &self.cell_labile
+    }
+
+    #[inline]
+    pub fn cell_labile_patches(&self) -> &[[i64; PATCH_COUNT]] {
+        &self.cell_labile_patches
+    }
+
+    #[inline]
+    pub fn cell_detritus_mut(&mut self) -> &mut Vec<i64> {
+        self.invalidate_labile_patches();
+        &mut self.cell_detritus
+    }
+
+    #[inline]
+    pub fn cell_pom_mut(&mut self) -> &mut Vec<i64> {
+        self.invalidate_labile_patches();
+        &mut self.cell_pom
+    }
+
+    #[inline]
+    pub fn cell_labile_mut(&mut self) -> &mut Vec<i64> {
+        self.invalidate_labile_patches();
+        &mut self.cell_labile
+    }
+
+    #[inline]
+    pub fn cell_labile_patches_mut(&mut self) -> &mut Vec<[i64; PATCH_COUNT]> {
+        self.invalidate_labile_patches();
+        &mut self.cell_labile_patches
+    }
+
+    #[inline]
+    pub fn split_organisms_and_detritus_mut(&mut self) -> (&mut Vec<Organism>, DetritusMut<'_>) {
+        (
+            &mut self.organisms,
+            DetritusMut {
+                cell_detritus: &mut self.cell_detritus,
+                cell_pom: &self.cell_pom,
+                cell_labile: &mut self.cell_labile,
+                cell_labile_patches: &mut self.cell_labile_patches,
+                clean_tick: &mut self.labile_patches_clean_tick,
+                grad_dirty: &mut self.labile_grad_dirty,
+            },
+        )
+    }
+
+    #[inline]
+    pub fn split_organisms_detritus_and_spent_mut(
+        &mut self,
+    ) -> (&mut Vec<Organism>, DetritusMut<'_>, &mut i128) {
+        (
+            &mut self.organisms,
+            DetritusMut {
+                cell_detritus: &mut self.cell_detritus,
+                cell_pom: &self.cell_pom,
+                cell_labile: &mut self.cell_labile,
+                cell_labile_patches: &mut self.cell_labile_patches,
+                clean_tick: &mut self.labile_patches_clean_tick,
+                grad_dirty: &mut self.labile_grad_dirty,
+            },
+            &mut self.spent_uj,
+        )
     }
 
     pub fn set_cell_labile_at(&mut self, cell: usize, val: i64) {
@@ -8270,6 +9378,7 @@ impl Life {
             c,
             bed,
         );
+        self.invalidate_labile_patches();
     }
 
     /// Homogenize exposed `4x4` labile patches in `cell` evenly (`vmax - vmin <= 1`),
@@ -8284,6 +9393,7 @@ impl Life {
             c,
             bed,
         );
+        self.invalidate_labile_patches();
     }
 
     pub fn set_patch_labile_at(&mut self, cell: usize, patch: usize, val: i64) {
@@ -8300,6 +9410,7 @@ impl Life {
         let max_here = PATCH_CAP.min((bed - other).max(0));
         self.cell_labile_patches[c][p] = val.clamp(0, max_here);
         self.cell_labile[c] = self.cell_labile_patches[c].iter().sum();
+        self.invalidate_labile_patches();
     }
 
     pub fn zero_cell_labile(&mut self) {
@@ -8313,6 +9424,7 @@ impl Life {
         } else {
             self.cell_labile_patches.fill([0; PATCH_COUNT]);
         }
+        self.invalidate_labile_patches();
     }
 
     pub fn zero_cell_labile_at(&mut self, cell: usize) {
@@ -8320,6 +9432,7 @@ impl Life {
         let c = cell % CELLS;
         self.cell_labile[c] = 0;
         self.cell_labile_patches[c] = [0; PATCH_COUNT];
+        self.invalidate_labile_patches();
     }
 
     #[inline]
@@ -8381,7 +9494,7 @@ impl Life {
     /// Split-borrow-friendly helper to add `mass` micro-mols directly to benthic bed detritus
     /// and top up the exposed labile sediment subset up to `LABILE_CAP_UMOL`.
     #[inline]
-    pub fn add_bed_detritus_in_place(
+    pub(crate) fn add_bed_detritus_in_place(
         cell_detritus: &mut Vec<i64>,
         cell_pom: &[i64],
         cell_labile: &mut Vec<i64>,
@@ -8421,6 +9534,7 @@ impl Life {
             cell,
             mass,
         );
+        self.labile_grad_dirty = true;
     }
 
     /// Conservatively add `mass` micro-mols of newly released `Pool::Detritus::Organic` mass
@@ -8442,6 +9556,7 @@ impl Life {
             mass,
             Some(xy),
         );
+        self.labile_grad_dirty = true;
     }
 
     /// Conservatively subtract `mass` micro-mols from benthic bed detritus in `cell` and keep
@@ -8461,6 +9576,7 @@ impl Life {
             c,
             bed,
         );
+        self.labile_grad_dirty = true;
     }
 
     /// Exact binary64 weighted arithmetic mean `sum(m_i * x_i) / sum(m_i)` over positive integer
@@ -8902,6 +10018,7 @@ impl Life {
             return;
         }
         self.ensure_labile_patches();
+        self.labile_grad_dirty = true;
         let c = cell % CELLS;
         self.cell_detritus[c] += mass;
         let r_new = aggregate_radius_m(mass);
@@ -9136,6 +10253,7 @@ impl Life {
             return;
         }
         self.ensure_labile_patches();
+        self.labile_grad_dirty = true;
         let mut k = 0usize;
         let n = self.aggregates.len();
         let mut changed = false;
@@ -10012,6 +11130,9 @@ impl Life {
             });
             k += 1;
         }
+        if !agg_updates.is_empty() {
+            self.labile_grad_dirty = true;
+        }
         if !agg_updates.is_empty() && !self.pending_pelagic_claims.is_empty() {
             agg_updates.sort_unstable_by_key(|&(aid, orig_c, ..)| (aid, orig_c));
             for claim in &mut self.pending_pelagic_claims {
@@ -10057,6 +11178,11 @@ impl Life {
         });
     }
 
+    #[inline]
+    pub fn invalidate_bk_layout(&mut self) {
+        self.scratch_bk_cache.valid = false;
+    }
+
     /// Canonical `(cell, id)` sort using lightweight 24-byte index keys and in-place
     /// cycle permutation (avoids large stack frames and redundant full-struct moves).
     fn sort_organisms_canonical(&mut self) -> bool {
@@ -10068,22 +11194,35 @@ impl Life {
     }
 
     fn sort_organisms_canonical_unchecked(&mut self) {
-        let n = self.organisms.len();
-        let mut keys = std::mem::take(&mut self.scratch_sort_keys);
+        self.scratch_bk_cache.valid = false;
+        Self::sort_organisms_canonical_slices(
+            &mut self.organisms,
+            &mut self.scratch_sort_keys,
+            &mut self.scratch_sort_buf,
+        );
+    }
+
+    fn sort_organisms_canonical_slices(
+        organisms: &mut Vec<Organism>,
+        scratch_sort_keys: &mut Vec<(usize, u64, usize)>,
+        scratch_sort_buf: &mut Vec<Organism>,
+    ) {
+        let n = organisms.len();
+        let mut keys = std::mem::take(scratch_sort_keys);
         keys.clear();
         keys.reserve(n);
-        for (i, o) in self.organisms.iter().enumerate() {
+        for (i, o) in organisms.iter().enumerate() {
             keys.push((o.cell, o.id, i));
         }
         keys.sort_unstable_by_key(|&(c, id, _)| (c, id));
         assert_eq!(keys.len(), n);
         let Some(lo) = (0..n).find(|&i| keys[i].2 != i) else {
-            self.scratch_sort_keys = keys;
+            *scratch_sort_keys = keys;
             return;
         };
         let hi = (lo..n).rfind(|&i| keys[i].2 != i).unwrap_or(lo);
         if hi - lo + 1 < 128 {
-            let ptr = self.organisms.as_mut_ptr();
+            let ptr = organisms.as_mut_ptr();
             for i in lo..=hi {
                 if keys[i].2 == i {
                     continue;
@@ -10106,11 +11245,11 @@ impl Life {
                 }
             }
         } else {
-            let mut buf = std::mem::take(&mut self.scratch_sort_buf);
+            let mut buf = std::mem::take(scratch_sort_buf);
             buf.clear();
             buf.reserve(n);
             assert!(buf.capacity() >= n);
-            let src_ptr = SyncConstOrgPtr(self.organisms.as_ptr());
+            let src_ptr = SyncConstOrgPtr(organisms.as_ptr());
             let dst_ptr = SyncOrgPtr(buf.as_mut_ptr());
             keys.par_chunks(64).enumerate().for_each(|(ci, kchunk)| {
                 let base = ci * 64;
@@ -10130,14 +11269,14 @@ impl Life {
             // SAFETY: Every destination index `0..n` in `buf` has been initialized once;
             // logical length of the old buffer is zeroed without dropping moved elements.
             unsafe {
-                self.organisms.set_len(0);
+                organisms.set_len(0);
                 buf.set_len(n);
             }
-            std::mem::swap(&mut self.organisms, &mut buf);
+            std::mem::swap(organisms, &mut buf);
             debug_assert!(buf.is_empty());
-            self.scratch_sort_buf = buf;
+            *scratch_sort_buf = buf;
         }
-        self.scratch_sort_keys = keys;
+        *scratch_sort_keys = keys;
     }
 
     /// Compute shielded, depth/canopy/dust-attenuated 3D UV exposure in `[0, 1]` for every
@@ -10211,14 +11350,18 @@ impl Life {
             return out;
         }
 
-        ensure_wet_grad_stencil(
+        if ensure_wet_grad_stencil(
             cells,
             &mut self.wet_grad_mask,
             &mut self.scratch_elev_bits,
             &mut self.wet_grad_w,
             &mut self.wet_grad_len,
             &mut self.max_nb_elev_m,
-        );
+        ) {
+            self.canopy_geom_epoch = self.canopy_geom_epoch.wrapping_add(1);
+            self.scratch_par_bits.clear();
+            self.scratch_uv_bits.clear();
+        }
 
         let mut need_cells: Vec<usize> = Vec::with_capacity(need_indices.len());
         for &idx in need_indices {
@@ -10436,6 +11579,7 @@ impl Life {
             None,
             None,
             &mut canopy,
+            None,
         );
         self.scratch_canopy = canopy;
         for (k, &idx) in need_indices.iter().enumerate() {
@@ -10518,14 +11662,18 @@ impl Life {
             return out;
         }
 
-        ensure_wet_grad_stencil(
+        if ensure_wet_grad_stencil(
             cells,
             &mut self.wet_grad_mask,
             &mut self.scratch_elev_bits,
             &mut self.wet_grad_w,
             &mut self.wet_grad_len,
             &mut self.max_nb_elev_m,
-        );
+        ) {
+            self.canopy_geom_epoch = self.canopy_geom_epoch.wrapping_add(1);
+            self.scratch_par_bits.clear();
+            self.scratch_uv_bits.clear();
+        }
         let mut org_cell_ranges = vec![(0usize, 0usize); CELLS];
         let (sorted_orgs, _) = try_build_cell_org_ranges(&self.organisms, &mut org_cell_ranges);
         let mut org_indices = Vec::new();
@@ -10577,6 +11725,7 @@ impl Life {
             None,
             None,
             &mut canopy,
+            None,
         );
         self.scratch_canopy = canopy;
         {
@@ -10826,6 +11975,7 @@ impl Life {
             o.refresh_biomech_cache();
         }
         self.organisms.sort_unstable_by_key(|o| (o.cell, o.id));
+        self.invalidate_bk_layout();
         for f in self.sessile_flora.as_mut_sway_slice() {
             f.anchor_pos[2] = cells[usize::from(f.cell) % CELLS].elevation_m;
         }
@@ -10862,6 +12012,7 @@ impl Life {
         self.organisms.push(o);
         self.organisms.sort_unstable_by_key(|x| (x.cell, x.id));
         self.has_land_hint = None;
+        self.invalidate_bk_layout();
         Ok(id)
     }
 
@@ -10971,6 +12122,8 @@ impl Life {
         }
         self.next_id = next;
         self.has_land_hint = None;
+        self.orgs_sorted_hint = false;
+        self.invalidate_bk_layout();
         Ok(founders)
     }
 
@@ -11019,20 +12172,34 @@ impl Life {
         self.gross_fixed += n as u64;
         self.organisms.push(o);
         self.has_land_hint = None;
+        self.orgs_sorted_hint = false;
+        self.invalidate_bk_layout();
         Ok(id)
     }
 
     pub fn terrestrial_cell(&self) -> Option<usize> {
-        if self.has_land_hint == Some(false) {
-            debug_assert!(
-                !self.organisms.iter().any(|o| o.land.is_some()),
-                "has_land_hint stale false"
-            );
-            return None;
-        }
         self.organisms
             .iter()
             .find_map(|o| o.land.as_ref().map(|s| s.cell))
+    }
+
+    #[doc(hidden)]
+    pub fn debug_par_grad_hash(&self) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &[gx, gy] in &self.scratch_par_grad {
+            h ^= gx.to_bits();
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            h ^= gy.to_bits();
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    #[doc(hidden)]
+    pub fn debug_land_temp_k(&self) -> Option<f64> {
+        self.organisms
+            .iter()
+            .find_map(|o| o.land.as_ref().map(|_| o.brain.last_sense.temperature_k))
     }
 
     pub fn set_terrestrial_weather(
@@ -11087,6 +12254,9 @@ impl Life {
         for o in &self.organisms {
             if o.biomass < 0 {
                 return Err("organism negative biomass");
+            }
+            if o.atp_uj < 0 {
+                return Err("organism negative atp");
             }
             if o.body_water_umol < 0 {
                 return Err("organism negative body water");
@@ -11435,6 +12605,8 @@ impl Life {
         env_unchanged: bool,
     ) {
         assert_eq!(cells.len(), CELLS, "EnvCell slice must match 2,562 geodesic cells");
+        #[cfg(test)]
+        let life_addr = self as *const Self as usize;
         self.canopy_cache_valid = false;
         if self.track_stroke_telemetry || !self.last_step_paid_strokes.is_empty() {
             self.last_step_paid_strokes.clear();
@@ -11463,7 +12635,28 @@ impl Life {
         let seed = self.seed;
         {
             let _span = tracing::trace_span!("bookkeeping").entered();
-            self.ensure_labile_patches();
+            let labile_fast_clean = tick > 0
+                && env_unchanged
+                && self.labile_patches_clean_tick == Some(tick - 1)
+                && self.cell_detritus.len() == CELLS
+                && self.cell_pom.len() == CELLS
+                && self.cell_labile.len() == CELLS
+                && self.cell_labile_patches.len() == CELLS;
+            if !labile_fast_clean {
+                self.ensure_labile_patches();
+                self.labile_grad_dirty = true;
+            } else {
+                debug_assert!((0..CELLS).all(|c| {
+                    let bed = (self.cell_detritus[c] - self.cell_pom[c]).max(0);
+                    let sum: i64 = self.cell_labile_patches[c].iter().sum();
+                    self.cell_labile[c] == sum
+                        && sum >= 0
+                        && sum <= bed.min(LABILE_CAP_UMOL)
+                        && self.cell_labile_patches[c]
+                            .iter()
+                            .all(|&p| (0..=PATCH_CAP).contains(&p))
+                }));
+            }
             if self.cell_chem_deltas.len() != CELLS {
                 self.cell_chem_deltas.resize(CELLS, [0; 4]);
                 self.cell_chem_deltas_clean = true;
@@ -11525,8 +12718,14 @@ impl Life {
                 && !grad_cache_dirty
                 && !np_dirty
             {
-                if self.cell_labile != self.scratch_labile_cache {
-                    grad_cache_dirty = true;
+                if self.labile_grad_dirty {
+                    if self.cell_labile != self.scratch_labile_cache {
+                        grad_cache_dirty = true;
+                    } else {
+                        self.labile_grad_dirty = false;
+                    }
+                } else {
+                    debug_assert_eq!(self.cell_labile, self.scratch_labile_cache);
                 }
             } else if !stencil_dirty || !u_shear_dirty || !grad_cache_dirty || !np_dirty {
                 for c in 0..CELLS {
@@ -11576,6 +12775,9 @@ impl Life {
             };
             u_shear_dirty |= stencil_rebuilt;
             grad_cache_dirty |= stencil_rebuilt;
+            if stencil_rebuilt || sea_dirty {
+                self.canopy_geom_epoch = self.canopy_geom_epoch.wrapping_add(1);
+            }
             if u_shear_dirty {
                 update_cell_u_shear(sg, cells, &mut self.cell_u_shear);
                 self.scratch_uv_bits.resize(CELLS, (0, 0));
@@ -11608,6 +12810,7 @@ impl Life {
                     self.scratch_labile_cache[c] = self.cell_labile[c];
                     self.scratch_sea_bits[c] = cells[c].sea_level_m.to_bits();
                 }
+                self.labile_grad_dirty = false;
             }
             np_dirty |= stencil_rebuilt || u_shear_dirty || sea_dirty;
             if np_dirty {
@@ -11679,14 +12882,34 @@ impl Life {
             }
             self.scratch_drift_speed_valid = true;
         }
-        let overlap_flora_prep = fuse_vab_xpbd
+        let bk_pm_span = tracing::trace_span!("bk_phase1_merge");
+        let n_orgs_bk = self.organisms.len();
+        let n_bk_chunks = n_orgs_bk.div_ceil(PAR_CHUNK_BK);
+        let was_sorted_hint = self.orgs_sorted_hint;
+        let fuse_bk_epoch = fuse_vab_xpbd
+            && fuse_xpbd_epoch
+            && n_orgs_bk > 0
+            && span_disabled(&bk_span)
+            && span_disabled(&bk_p1_span)
+            && span_disabled(&bk_pm_span);
+        let overlap_flora_prep = !fuse_bk_epoch
+            && fuse_vab_xpbd
             && fuse_xpbd_epoch
             && has_flora
-            && !self.organisms.is_empty()
+            && n_orgs_bk > 0
             && span_disabled(&bk_span)
             && span_disabled(&bk_p1_span);
         let mut prepped_sway: Option<HotSwaySlice> = None;
-        {
+        let mut p1_chunks = std::mem::take(&mut self.scratch_p1_chunks);
+        let mut p1_em = std::mem::take(&mut self.scratch_p1_em);
+        let mut dirty_opt_cells = std::mem::take(&mut self.scratch_dirty_opt_cells);
+        let mut dirty_em_cells = std::mem::take(&mut self.scratch_dirty_em_cells);
+        let mut p1_order = std::mem::take(&mut self.scratch_p1_order);
+        let mut p1_split_slots = std::mem::take(&mut self.scratch_p1_split);
+        let mut epoch_sticky_slot = std::mem::take(&mut self.scratch_epoch_sticky);
+        let mut bk_cache = std::mem::take(&mut self.scratch_bk_cache);
+        if !fuse_bk_epoch {
+            bk_cache.valid = false;
             let _span = bk_span.entered();
             let n_orgs = self.organisms.len();
             if !self.orgs_sorted_hint && n_orgs > 1 {
@@ -11694,33 +12917,12 @@ impl Life {
                 self.sort_organisms_canonical();
             }
             opt_snaps.resize(n_orgs, OpticalSnap::default());
-            let n_bk_chunks = n_orgs.div_ceil(PAR_CHUNK_BK);
-            let mut p1_chunks = std::mem::take(&mut self.scratch_p1_chunks);
             if p1_chunks.len() < n_bk_chunks {
                 p1_chunks.resize_with(n_bk_chunks, P1ChunkSummary::default);
             }
-            let mut p1_em = std::mem::take(&mut self.scratch_p1_em);
             if p1_em.len() < n_bk_chunks {
                 p1_em.resize_with(n_bk_chunks, Vec::new);
             }
-            let write_opt_snap = |o: &Organism| -> OpticalSnap {
-                let r_est = o.opt_r_est_fast();
-                let e_str = (o.force.abs() + o.expr.neural * 0.2) * 1e-4;
-                let dipole = if e_str == 0.0 {
-                    [0.0, 0.0, 0.0]
-                } else {
-                    let (sh, ch) = o.heading_sincos_fast();
-                    [e_str * ch, e_str * sh, 0.0]
-                };
-                OpticalSnap {
-                    id: o.id,
-                    pos: o.position,
-                    radius_m: r_est,
-                    reflectance: o.reflectance,
-                    dipole,
-                    biolum_rgb: o.biolum_rgb,
-                }
-            };
             let is_sorted_par = {
                 let _bk_p1 = bk_p1_span.entered();
                 if n_orgs == 0 {
@@ -11759,141 +12961,29 @@ impl Life {
                             let oschunk = unsafe { std::slice::from_raw_parts_mut(opt_ptr.add(base), n_loc) };
                             let sum_out = unsafe { &mut *chunks_ptr.add(ci) };
                             let em_chunk = unsafe { &mut *em_ptr.add(ci) };
-                            em_chunk.clear();
-                            sum_out.interior_runs.clear();
-                            let first_key = (ochunk[0].cell, ochunk[0].id);
-                            let mut prev = first_key;
-                            let mut sorted = true;
-                            let mut vis_mask = [0u64; 4];
-                            let mut brn_mask = [0u64; 4];
-                            let mut p1_weights = [0u32; 2];
-                            let mut opt_snap_orgs = 0u32;
-                            let mut single_cell = true;
-                            let mut first_cell = 0u16;
-                            let mut first_end = 0u16;
-                            let mut first_has_viewer = false;
-                            let mut run_start = 0usize;
-                            let mut run_cell = (if ochunk[0].cell < CELLS {
-                                ochunk[0].cell
-                            } else {
-                                ochunk[0].cell % CELLS
-                            }) as u16;
-                            let mut run_has_viewer = false;
-                            for off in 0..n_loc {
-                                if off + 4 < n_loc {
-                                    let nx4 = &ochunk[off + 4];
-                                    let p0 = (nx4 as *const Organism) as *const u8;
-                                    simd2::prefetch_t0(p0);
-                                    simd2::prefetch_t0(unsafe { p0.add(64) });
-                                }
-                                let o = &ochunk[off];
-                                let key = (o.cell, o.id);
-                                if off > 0 {
-                                    if key < prev {
-                                        sorted = false;
-                                    }
-                                    prev = key;
-                                }
-                                let cell_u16 = (if o.cell < CELLS {
-                                    o.cell
-                                } else {
-                                    o.cell % CELLS
-                                }) as u16;
-                                if off > 0 && cell_u16 != run_cell {
-                                    if run_start == 0 {
-                                        single_cell = false;
-                                        first_cell = run_cell;
-                                        first_end = off as u16;
-                                        first_has_viewer = run_has_viewer;
-                                    } else if run_has_viewer && off - run_start >= 2 {
-                                        for k in run_start..off {
-                                            oschunk[k] = write_opt_snap(&ochunk[k]);
-                                        }
-                                        if diag_p1 {
-                                            opt_snap_orgs += (off - run_start) as u32;
-                                        }
-                                        sum_out.interior_runs.push((
-                                            run_cell,
-                                            (base + run_start) as u32,
-                                            (base + off) as u32,
-                                        ));
-                                    }
-                                    run_start = off;
-                                    run_cell = cell_u16;
-                                    run_has_viewer = false;
-                                }
-                                let mut w_p1 = if o.nodes > 1
-                                    && !o.sessile_anchored
-                                    && o.expr.muscle > 0.02
-                                    && o.modal_sway.is_none()
-                                {
-                                    let nn = o.nodes.min(16) as u32;
-                                    if nn >= 7 { nn * nn * 2 } else { nn * nn }
-                                } else {
-                                    16
-                                };
-                                if o.land.is_none() && (o.id.wrapping_add(tick)) % 4 == 0 {
-                                    if !fuse_vab_xpbd {
-                                        let w = off >> 6;
-                                        let bit = 1u64 << (off & 63);
-                                        vis_mask[w] |= bit;
-                                        if o.expr.neural > 1e-4 && o.atp_uj > 0 {
-                                            brn_mask[w] |= bit;
-                                        }
-                                    } else {
-                                        w_p1 += if o.expr.neural > 1e-4 && o.atp_uj > 0 { 90 } else { 42 };
-                                    }
-                                    run_has_viewer = true;
-                                }
-                                p1_weights[off >> 6] += w_p1;
-                                if o.vocal_power_w > 0.0 {
-                                    em_chunk.push(EmitterSnap {
-                                        id: o.id,
-                                        cell: usize::from(cell_u16),
-                                        pos: o.position,
-                                        band_power_w: [o.vocal_power_w * 0.125; 8],
-                                    });
-                                }
-                            }
-                            let (last_cell, last_start, last_has_viewer) = if n_loc > 0 {
-                                if single_cell {
-                                    first_cell = run_cell;
-                                    first_end = n_loc as u16;
-                                    first_has_viewer = run_has_viewer;
-                                    (0, 0, false)
-                                } else {
-                                    (run_cell, run_start as u16, run_has_viewer)
-                                }
-                            } else {
-                                (0, 0, false)
-                            };
-                            sum_out.sorted = sorted;
-                            sum_out.first_key = first_key;
-                            sum_out.last_key = prev;
-                            sum_out.len = n_loc as u16;
-                            sum_out.p1_weights = p1_weights;
-                            sum_out.opt_snap_orgs = opt_snap_orgs;
-                            sum_out.vis_mask = vis_mask;
-                            sum_out.brn_mask = brn_mask;
-                            sum_out.single_cell = single_cell;
-                            sum_out.first_cell = first_cell;
-                            sum_out.first_end = first_end;
-                            sum_out.first_has_viewer = first_has_viewer;
-                            sum_out.last_cell = last_cell;
-                            sum_out.last_start = last_start;
-                            sum_out.last_has_viewer = last_has_viewer;
+                            bk_scan_chunk(
+                                ci,
+                                ochunk,
+                                oschunk,
+                                sum_out,
+                                em_chunk,
+                                tick,
+                                diag_p1,
+                                fuse_vab_xpbd,
+                                true,
+                            );
                         }
                     });
-                let mut all_sorted = true;
-                for k in 0..n_bk_chunks {
-                    if !p1_chunks[k].sorted
-                        || (k + 1 < n_bk_chunks && p1_chunks[k].last_key > p1_chunks[k + 1].first_key)
-                    {
-                        all_sorted = false;
-                        break;
+                    let mut all_sorted = true;
+                    for k in 0..n_bk_chunks {
+                        if !p1_chunks[k].sorted
+                            || (k + 1 < n_bk_chunks && p1_chunks[k].last_key > p1_chunks[k + 1].first_key)
+                        {
+                            all_sorted = false;
+                            break;
+                        }
                     }
-                }
-                all_sorted
+                    all_sorted
                 }
             };
             if !is_sorted_par {
@@ -11908,271 +12998,65 @@ impl Life {
                     .zip(p1_em[..n_bk_chunks].par_iter_mut())
                     .enumerate()
                     .for_each(|(ci, (((ochunk, oschunk), sum_out), em_chunk))| {
-                        em_chunk.clear();
-                        sum_out.interior_runs.clear();
-                        let n_loc = ochunk.len();
-                        let mut vis_mask = [0u64; 4];
-                        let mut brn_mask = [0u64; 4];
-                        let mut p1_weights = [0u32; 2];
-                        let mut opt_snap_orgs = 0u32;
-                        let mut single_cell = true;
-                        let mut first_cell = 0u16;
-                        let mut first_end = 0u16;
-                        let mut first_has_viewer = false;
-                        let mut run_start = 0usize;
-                        let mut run_cell = if n_loc > 0 {
-                            (if ochunk[0].cell < CELLS {
-                                ochunk[0].cell
-                            } else {
-                                ochunk[0].cell % CELLS
-                            }) as u16
-                        } else {
-                            0
-                        };
-                        let mut run_has_viewer = false;
-                        let base = ci * PAR_CHUNK_BK;
-                        for (off, o) in ochunk.iter().enumerate() {
-                            let cell_u16 = (if o.cell < CELLS {
-                                o.cell
-                            } else {
-                                o.cell % CELLS
-                            }) as u16;
-                            if off > 0 && cell_u16 != run_cell {
-                                if run_start == 0 {
-                                    single_cell = false;
-                                    first_cell = run_cell;
-                                    first_end = off as u16;
-                                    first_has_viewer = run_has_viewer;
-                                } else if run_has_viewer && off - run_start >= 2 {
-                                    for k in run_start..off {
-                                        oschunk[k] = write_opt_snap(&ochunk[k]);
-                                    }
-                                    if diag_p1 {
-                                        opt_snap_orgs += (off - run_start) as u32;
-                                    }
-                                    sum_out.interior_runs.push((
-                                        run_cell,
-                                        (base + run_start) as u32,
-                                        (base + off) as u32,
-                                    ));
-                                }
-                                run_start = off;
-                                run_cell = cell_u16;
-                                run_has_viewer = false;
-                            }
-                            let mut w_p1 = if o.nodes > 1
-                                && !o.sessile_anchored
-                                && o.expr.muscle > 0.02
-                                && o.modal_sway.is_none()
-                            {
-                                let nn = o.nodes.min(16) as u32;
-                                if nn >= 7 { nn * nn * 2 } else { nn * nn }
-                            } else {
-                                16
-                            };
-                            if o.land.is_none() && (o.id.wrapping_add(tick)) % 4 == 0 {
-                                if !fuse_vab_xpbd {
-                                    let w = off >> 6;
-                                    let bit = 1u64 << (off & 63);
-                                    vis_mask[w] |= bit;
-                                    if o.expr.neural > 1e-4 && o.atp_uj > 0 {
-                                        brn_mask[w] |= bit;
-                                    }
-                                } else {
-                                    w_p1 += if o.expr.neural > 1e-4 && o.atp_uj > 0 { 90 } else { 42 };
-                                }
-                                run_has_viewer = true;
-                            }
-                            p1_weights[off >> 6] += w_p1;
-                            if o.vocal_power_w > 0.0 {
-                                em_chunk.push(EmitterSnap {
-                                    id: o.id,
-                                    cell: usize::from(cell_u16),
-                                    pos: o.position,
-                                    band_power_w: [o.vocal_power_w * 0.125; 8],
-                                });
-                            }
-                        }
-                        let (last_cell, last_start, last_has_viewer) = if n_loc > 0 {
-                            if single_cell {
-                                first_cell = run_cell;
-                                first_end = n_loc as u16;
-                                first_has_viewer = run_has_viewer;
-                                (0, 0, false)
-                            } else {
-                                (run_cell, run_start as u16, run_has_viewer)
-                            }
-                        } else {
-                            (0, 0, false)
-                        };
-                        sum_out.len = n_loc as u16;
-                        sum_out.p1_weights = p1_weights;
-                        sum_out.opt_snap_orgs = opt_snap_orgs;
-                        sum_out.vis_mask = vis_mask;
-                        sum_out.brn_mask = brn_mask;
-                        sum_out.single_cell = single_cell;
-                        sum_out.first_cell = first_cell;
-                        sum_out.first_end = first_end;
-                        sum_out.first_has_viewer = first_has_viewer;
-                        sum_out.last_cell = last_cell;
-                        sum_out.last_start = last_start;
-                        sum_out.last_has_viewer = last_has_viewer;
+                        bk_scan_chunk(
+                            ci,
+                            ochunk,
+                            oschunk,
+                            sum_out,
+                            em_chunk,
+                            tick,
+                            diag_p1,
+                            fuse_vab_xpbd,
+                            false,
+                        );
                     });
             }
             self.orgs_sorted_hint = true;
-            let mut dirty_opt_cells = std::mem::take(&mut self.scratch_dirty_opt_cells);
-            if cell_ranges.len() != CELLS {
-                cell_ranges.resize(CELLS, (0usize, 0usize));
-                dirty_opt_cells.clear();
-            } else {
-                for &dc in &dirty_opt_cells {
-                    cell_ranges[usize::from(dc)] = (0usize, 0usize);
-                }
-                dirty_opt_cells.clear();
-            }
-            {
-            let _bk_pm = tracing::trace_span!("bk_phase1_merge").entered();
-            em_snaps.clear();
-            active_vision.clear();
-            active_brains.clear();
-            let mut open: Option<(u16, usize, usize, bool)> = None;
-            let mut diag_bk_opt_snaps = 0u64;
-            for ci in 0..n_bk_chunks {
-                let s = &p1_chunks[ci];
-                let base = ci * PAR_CHUNK_BK;
-                if diag_p1 {
-                    diag_bk_opt_snaps += u64::from(s.opt_snap_orgs);
-                }
-                if !fuse_vab_xpbd {
-                    for w in 0..4usize {
-                        let mut vm = s.vis_mask[w];
-                        let w_base = base + (w << 6);
-                        while vm != 0 {
-                            let off = vm.trailing_zeros() as usize;
-                            active_vision.push((w_base + off) as u32);
-                            vm &= vm - 1;
-                        }
-                        let mut bm = s.brn_mask[w];
-                        while bm != 0 {
-                            let off = bm.trailing_zeros() as usize;
-                            active_brains.push((w_base + off) as u32);
-                            bm &= bm - 1;
-                        }
-                    }
-                }
-                em_snaps.extend_from_slice(&p1_em[ci]);
-                let slen = usize::from(s.len);
-                if slen == 0 {
-                    continue;
-                }
-                let f_end = base + usize::from(s.first_end);
-                match open {
-                    Some((oc, os, _, ohv)) if oc == s.first_cell => {
-                        open = Some((oc, os, f_end, ohv || s.first_has_viewer));
-                    }
-                    Some((oc, os, oe, ohv)) => {
-                        if ohv && oe - os >= 2 {
-                            for k in os..oe {
-                                opt_snaps[k] = write_opt_snap(&self.organisms[k]);
-                            }
-                            if diag_p1 {
-                                diag_bk_opt_snaps += (oe - os) as u64;
-                            }
-                            cell_ranges[usize::from(oc)] = (os, oe);
-                            dirty_opt_cells.push(oc);
-                        }
-                        open = Some((s.first_cell, base, f_end, s.first_has_viewer));
-                    }
-                    None => {
-                        open = Some((s.first_cell, base, f_end, s.first_has_viewer));
-                    }
-                }
-                if !s.single_cell {
-                    if let Some((oc, os, oe, ohv)) = open.take() {
-                        if ohv && oe - os >= 2 {
-                            for k in os..oe {
-                                opt_snaps[k] = write_opt_snap(&self.organisms[k]);
-                            }
-                            if diag_p1 {
-                                diag_bk_opt_snaps += (oe - os) as u64;
-                            }
-                            cell_ranges[usize::from(oc)] = (os, oe);
-                            dirty_opt_cells.push(oc);
-                        }
-                    }
-                    for &(ic, istart, iend) in &s.interior_runs {
-                        cell_ranges[usize::from(ic)] = (istart as usize, iend as usize);
-                        dirty_opt_cells.push(ic);
-                    }
-                    open = Some((
-                        s.last_cell,
-                        base + usize::from(s.last_start),
-                        base + slen,
-                        s.last_has_viewer,
-                    ));
-                }
-            }
-            if let Some((oc, os, oe, ohv)) = open {
-                if ohv && oe - os >= 2 {
-                    for k in os..oe {
-                        opt_snaps[k] = write_opt_snap(&self.organisms[k]);
-                    }
-                    if diag_p1 {
-                        diag_bk_opt_snaps += (oe - os) as u64;
-                    }
-                    cell_ranges[usize::from(oc)] = (os, oe);
-                    dirty_opt_cells.push(oc);
-                }
-            }
+            let _bk_pm = bk_pm_span.entered();
+            let (diag_bk_opt_snaps, _) = run_bk_merge(
+                tick,
+                n_orgs,
+                n_bk_chunks,
+                diag_p1,
+                fuse_vab_xpbd,
+                &self.organisms,
+                &mut opt_snaps,
+                &mut cell_ranges,
+                &mut dirty_opt_cells,
+                &mut em_snaps,
+                &mut em_ranges,
+                &mut dirty_em_cells,
+                &mut active_vision,
+                &mut active_brains,
+                &p1_chunks,
+                &p1_em,
+                &mut p1_order,
+                &mut p1_split_slots,
+                None,
+            );
             if diag_p1 {
                 self.profile_p1_diag.bk_opt_snap_orgs += diag_bk_opt_snaps;
             }
-            let n_p1 = n_orgs.div_ceil(PAR_CHUNK_XPBD);
-            let mut p1_order = std::mem::take(&mut self.scratch_p1_order);
-            p1_order.clear();
-            if n_p1 > 0 {
-                p1_order.reserve(n_p1);
-                for ci in 0..n_bk_chunks {
-                    let s = &p1_chunks[ci];
-                    let c0 = (ci * 2) as u32;
-                    p1_order.push((s.p1_weights[0], c0));
-                    let c1 = c0 + 1;
-                    if (c1 as usize) < n_p1 {
-                        p1_order.push((s.p1_weights[1], c1));
-                    }
-                }
-                debug_assert_eq!(p1_order.len(), n_p1);
-                p1_order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        } else {
+            if !self.orgs_sorted_hint && n_orgs_bk > 1 {
+                self.sort_organisms_canonical();
             }
-            self.scratch_p1_order = p1_order;
-            self.scratch_p1_em = p1_em;
-            self.scratch_p1_chunks = p1_chunks;
-            self.scratch_dirty_opt_cells = dirty_opt_cells;
-            // Emitters inherit the `(cell, id)` order, so per-cell emitter ranges are contiguous.
-            let mut dirty_em_cells = std::mem::take(&mut self.scratch_dirty_em_cells);
+            opt_snaps.resize(n_orgs_bk, OpticalSnap::default());
+            if p1_chunks.len() < n_bk_chunks {
+                p1_chunks.resize_with(n_bk_chunks, P1ChunkSummary::default);
+            }
+            if p1_em.len() < n_bk_chunks {
+                p1_em.resize_with(n_bk_chunks, Vec::new);
+            }
+            if cell_ranges.len() != CELLS {
+                cell_ranges.resize(CELLS, (0usize, 0usize));
+                dirty_opt_cells.clear();
+            }
             if em_ranges.len() != CELLS {
                 em_ranges.resize(CELLS, (0usize, 0usize));
                 dirty_em_cells.clear();
-            } else {
-                for &dc in &dirty_em_cells {
-                    em_ranges[usize::from(dc)] = (0usize, 0usize);
-                }
-                dirty_em_cells.clear();
             }
-            if !em_snaps.is_empty() {
-                let mut k = 0usize;
-                while k < em_snaps.len() {
-                    let c = em_snaps[k].cell;
-                    let start = k;
-                    while k < em_snaps.len() && em_snaps[k].cell == c {
-                        k += 1;
-                    }
-                    em_ranges[c] = (start, k);
-                    dirty_em_cells.push(c as u16);
-                }
-            }
-            self.scratch_dirty_em_cells = dirty_em_cells;
-            }
+            self.orgs_sorted_hint = true;
         }
 
         let effective_simd = if self.disable_pelagic_pairing {
@@ -12211,6 +13095,7 @@ impl Life {
         let any_land: bool;
         let any_zero_bio: bool;
         let any_crossed: bool;
+        let any_vocal_written = AtomicBool::new(false);
         let mut costs = std::mem::take(&mut self.scratch_costs);
         {
             let labile_ref = &self.cell_labile;
@@ -12235,19 +13120,23 @@ impl Life {
             let rot_tbl_x4 = brain::rot_table_x4();
             let use_avx2_p4 = brain::use_avx2_brain_mode(effective_simd);
 
-            let eval_org_vision = |o: &mut Organism| -> BodyFrame {
+            let eval_org_vision = |o: &mut Organism,
+                                   opt_snaps_slice: &[OpticalSnap],
+                                   cell_ranges_slice: &[(usize, usize)]|
+             -> BodyFrame {
                 o.refresh_heading_sincos();
                 let c = o.cell % CELLS;
                 let env = &cells[c];
                 o.mechanics.ensure_cache_if_cosserat(&o.graph, o.nodes);
                 let frame = o.body_frame();
-                let (start, end) = cell_ranges[c];
+                let (start, end) = cell_ranges_slice[c];
 
                 // Local ambient depth-resolved 3D irradiance & UV (+ local N/P multiplier) inside the cell.
                 let depth_p2 = (env.sea_level_m - o.position[2]).max(0.0);
                 let np_prof_c = np_prof_ref[c];
+                let det_stock = labile_ref[c].max(0);
                 #[cfg(target_arch = "x86_64")]
-                let (raw_par, raw_uv, par_atten, underwater_par, local_np_3d) = if use_avx2_p2
+                let (raw_par, raw_uv, par_atten, underwater_par, local_np_3d, det_exp_opt) = if use_avx2_p2
                     && env.elevation_m < env.sea_level_m
                     && depth_p2 > 0.0
                 {
@@ -12266,8 +13155,14 @@ impl Life {
                     } else {
                         0.0
                     };
+                    let need_det_exp = det_stock > 0 && !(o.position[2] >= env.sea_level_m);
+                    let k_det = if need_det_exp {
+                        -(o.position[2] - env.elevation_m).max(0.0) / 0.25
+                    } else {
+                        0.0
+                    };
                     // SAFETY: `use_avx2_p2` verified AVX2 availability.
-                    let (pa_att, uv_att, np_exp) = unsafe { exp3_x4_avx2(k_par, k_uv, k_np) };
+                    let (pa_att, uv_att, np_exp, det_exp) = unsafe { exp4_x4_avx2(k_par, k_uv, k_np, k_det) };
                     let l_np = if env.local_np_norm <= 0.0 || env.local_np_umol <= 0 {
                         0.0
                     } else if !need_np_exp {
@@ -12276,7 +13171,14 @@ impl Life {
                         let mult = (1.0 + np_prof_c.s_amp * (np_prof_c.mean_exp - np_exp)).max(0.0);
                         env.local_np_norm * mult
                     };
-                    (p_xy * pa_att, surf_uv * uv_att, pa_att, true, l_np)
+                    (
+                        p_xy * pa_att,
+                        surf_uv * uv_att,
+                        pa_att,
+                        true,
+                        l_np,
+                        if need_det_exp { Some(det_exp) } else { None },
+                    )
                 } else {
                     let (rp, ru, pa_att, uw) = local_irradiance_and_uv_with_atten_3d_canopy_bins(
                         c,
@@ -12288,10 +13190,10 @@ impl Life {
                         tau_grad_ref,
                         Some(tau_bins_ref),
                     );
-                    (rp, ru, pa_att, uw, effective_local_np_3d_prof(env, o.position[2], np_prof_c))
+                    (rp, ru, pa_att, uw, effective_local_np_3d_prof(env, o.position[2], np_prof_c), None)
                 };
                 #[cfg(not(target_arch = "x86_64"))]
-                let (raw_par, raw_uv, par_atten, underwater_par, local_np_3d) = {
+                let (raw_par, raw_uv, par_atten, underwater_par, local_np_3d, det_exp_opt) = {
                     let (rp, ru, pa_att, uw) = local_irradiance_and_uv_with_atten_3d_canopy_bins(
                         c,
                         o.position,
@@ -12302,7 +13204,7 @@ impl Life {
                         tau_grad_ref,
                         Some(tau_bins_ref),
                     );
-                    (rp, ru, pa_att, uw, effective_local_np_3d_prof(env, o.position[2], np_prof_c))
+                    (rp, ru, pa_att, uw, effective_local_np_3d_prof(env, o.position[2], np_prof_c), None)
                 };
                 let amb_par = raw_par.clamp(0.0, 2.0);
                 let amb_uv = raw_uv.clamp(0.0, 2.0);
@@ -12317,7 +13219,7 @@ impl Life {
                     [core::mem::MaybeUninit::uninit(); 4];
                 let mut n_tgt = 0usize;
                 let mut e_field = [0.0; 3];
-                for snap in &opt_snaps[start..end] {
+                for snap in &opt_snaps_slice[start..end] {
                     if snap.id == o.id {
                         continue;
                     }
@@ -12390,26 +13292,8 @@ impl Life {
                 let fz = o.position[2] + eye_span * frame.forward[2];
                 let par_c0 = par_col_ref[c];
                 let par_gp = par_grad_ref[c];
-                let sample_eye_par = |sx: f64, sy: f64, sz: f64| -> f64 {
-                    let raw = if sz.to_bits() == o.position[2].to_bits() {
-                        let p_xy = (par_c0 + par_gp[0] * sx + par_gp[1] * sy).max(0.0);
-                        if underwater_par {
-                            p_xy * par_atten
-                        } else {
-                            p_xy
-                        }
-                    } else {
-                        local_irradiance_3d_canopy_bins(
-                            c,
-                            [sx, sy, sz],
-                            cells,
-                            par_col_ref,
-                            par_grad_ref,
-                            tau_col_ref,
-                            tau_grad_ref,
-                            Some(tau_bins_ref),
-                        )
-                    };
+                let z_bits_org = o.position[2].to_bits();
+                let eye_occ = |raw: f64, sx: f64, sy: f64| -> f64 {
                     if occ_slice.is_empty() {
                         return raw;
                     }
@@ -12422,15 +13306,107 @@ impl Life {
                     }
                     raw
                 };
-                let par_l = sample_eye_par(lx, ly, lz);
-                let par_r = sample_eye_par(rx, ry, rz);
-                let par_f = sample_eye_par(fx, fy, fz);
-                let det_stock = labile_ref[c].max(0);
+                #[cfg(target_arch = "x86_64")]
+                let (par_l, par_r, par_f) = if use_avx2_p2
+                    && env.elevation_m < env.sea_level_m
+                    && (lz.to_bits() != z_bits_org
+                        || rz.to_bits() != z_bits_org
+                        || fz.to_bits() != z_bits_org)
+                {
+                    let eye_prep = |sx: f64, sy: f64, sz: f64| -> (f64, bool, f64) {
+                        let p_xy = (par_c0 + par_gp[0] * sx + par_gp[1] * sy).max(0.0);
+                        if sz.to_bits() == z_bits_org {
+                            let raw = if underwater_par { p_xy * par_atten } else { p_xy };
+                            (raw, false, 0.0)
+                        } else {
+                            let depth = (env.sea_level_m - sz).max(0.0);
+                            if depth <= 0.0 {
+                                (p_xy, false, 0.0)
+                            } else {
+                                let tau_above = canopy_tau_above(c, depth, env, tau_col_ref, Some(tau_bins_ref));
+                                (p_xy, true, -(K_PAR_DEPTH * depth + tau_above))
+                            }
+                        }
+                    };
+                    let (pl_b, ml, kl) = eye_prep(lx, ly, lz);
+                    let (pr_b, mr, kr) = eye_prep(rx, ry, rz);
+                    let (pf_b, mf, kf) = eye_prep(fx, fy, fz);
+                    let (el, er, ef) = if ml || mr || mf {
+                        unsafe { exp3_x4_avx2(kl, kr, kf) }
+                    } else {
+                        (1.0, 1.0, 1.0)
+                    };
+                    (
+                        eye_occ(if ml { pl_b * el } else { pl_b }, lx, ly),
+                        eye_occ(if mr { pr_b * er } else { pr_b }, rx, ry),
+                        eye_occ(if mf { pf_b * ef } else { pf_b }, fx, fy),
+                    )
+                } else {
+                    let sample_eye_par = |sx: f64, sy: f64, sz: f64| -> f64 {
+                        let raw = if sz.to_bits() == z_bits_org {
+                            let p_xy = (par_c0 + par_gp[0] * sx + par_gp[1] * sy).max(0.0);
+                            if underwater_par {
+                                p_xy * par_atten
+                            } else {
+                                p_xy
+                            }
+                        } else {
+                            local_irradiance_3d_canopy_bins(
+                                c,
+                                [sx, sy, sz],
+                                cells,
+                                par_col_ref,
+                                par_grad_ref,
+                                tau_col_ref,
+                                tau_grad_ref,
+                                Some(tau_bins_ref),
+                            )
+                        };
+                        eye_occ(raw, sx, sy)
+                    };
+                    (
+                        sample_eye_par(lx, ly, lz),
+                        sample_eye_par(rx, ry, rz),
+                        sample_eye_par(fx, fy, fz),
+                    )
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let (par_l, par_r, par_f) = {
+                    let sample_eye_par = |sx: f64, sy: f64, sz: f64| -> f64 {
+                        let raw = if sz.to_bits() == z_bits_org {
+                            let p_xy = (par_c0 + par_gp[0] * sx + par_gp[1] * sy).max(0.0);
+                            if underwater_par {
+                                p_xy * par_atten
+                            } else {
+                                p_xy
+                            }
+                        } else {
+                            local_irradiance_3d_canopy_bins(
+                                c,
+                                [sx, sy, sz],
+                                cells,
+                                par_col_ref,
+                                par_grad_ref,
+                                tau_col_ref,
+                                tau_grad_ref,
+                                Some(tau_bins_ref),
+                            )
+                        };
+                        eye_occ(raw, sx, sy)
+                    };
+                    (
+                        sample_eye_par(lx, ly, lz),
+                        sample_eye_par(rx, ry, rz),
+                        sample_eye_par(fx, fy, fz),
+                    )
+                };
                 let on_land_p2 = env.elevation_m >= env.sea_level_m;
                 let v_det = if det_stock <= 0 {
                     0.0
                 } else if on_land_p2 {
                     1.0
+                } else if let Some(de) = det_exp_opt {
+                    de
                 } else {
                     detritus_bed_plume_wet(
                         o.position[2],
@@ -12572,7 +13548,11 @@ impl Life {
                 frame
             };
 
-            let eval_org_acoustics = |o: &mut Organism, frame: &BodyFrame, grid_ref: &[[f64; 8]]| {
+            let eval_org_acoustics = |o: &mut Organism,
+                                      frame: &BodyFrame,
+                                      grid_ref: &[[f64; 8]],
+                                      em_snaps_slice: &[EmitterSnap],
+                                      em_ranges_slice: &[(usize, usize)]| {
                 if o.expr.neural <= 0.02 {
                     return;
                 }
@@ -12582,8 +13562,8 @@ impl Life {
                     band_power_w: [0.0; 8],
                 }; 4];
                 let mut n_em = 0usize;
-                let (em_start, em_end) = em_ranges[c];
-                for em in &em_snaps[em_start..em_end] {
+                let (em_start, em_end) = em_ranges_slice[c];
+                for em in &em_snaps_slice[em_start..em_end] {
                     if em.id != o.id && n_em < 4 {
                         local_em[n_em] = AcousticEmitter {
                             pos: em.pos,
@@ -12605,10 +13585,16 @@ impl Life {
                 );
                 // Add far-field waveguide background pressure from 2D FVM grid.
                 for b in 0..8 {
-                    let bg_i = acoustic_intensity(grid_ref[c][b], 1.0, 10.0, 0.0, 0.0);
-                    let bg_p = libm::sqrt((1.5e6 * bg_i).max(0.0));
-                    lr[0][b] += bg_p;
-                    lr[1][b] += bg_p;
+                    let p_band = grid_ref[c][b];
+                    if p_band > 0.0 {
+                        let bg_i = acoustic_intensity(p_band, 1.0, 10.0, 0.0, 0.0);
+                        let bg_p = sqrt_nonneg_exact((1.5e6 * bg_i).max(0.0));
+                        lr[0][b] += bg_p;
+                        lr[1][b] += bg_p;
+                    } else {
+                        lr[0][b] += 0.0;
+                        lr[1][b] += 0.0;
+                    }
                 }
                 o.brain.last_sense.sound_lr = lr;
                 o.brain.last_sense.sound_itd = itd;
@@ -12642,8 +13628,12 @@ impl Life {
             };
 
             let n_orgs_p2 = self.organisms.len();
-            let has_em_snaps = !em_snaps.is_empty();
             if !fuse_vab_xpbd {
+            let has_em_snaps = !em_snaps.is_empty();
+            let opt_snaps_ref = &opt_snaps[..];
+            let cell_ranges_ref = &cell_ranges[..];
+            let em_snaps_ref = &em_snaps[..];
+            let em_ranges_ref = &em_ranges[..];
             if fuse_vab {
                 let _span = vision_span.entered();
                 if !active_vision.is_empty() {
@@ -12679,9 +13669,9 @@ impl Life {
                                 // SAFETY: `active_vision` contains unique, strictly ascending indices `< n_orgs_p2`.
                                 let o = unsafe { org_ptr.get_mut(org_idx) };
                                 let run_brain = o.expr.neural > 1e-4 && o.atp_uj > 0;
-                                let frame = eval_org_vision(o);
+                                let frame = eval_org_vision(o, opt_snaps_ref, cell_ranges_ref);
                                 if has_em_snaps {
-                                    eval_org_acoustics(o, &frame, grid_ref);
+                                    eval_org_acoustics(o, &frame, grid_ref, em_snaps_ref, em_ranges_ref);
                                 }
                                 if run_brain {
                                     chunk_spent += eval_org_brain(o);
@@ -12724,14 +13714,14 @@ impl Life {
                                 }
                                 // SAFETY: `active_vision` contains unique, strictly ascending indices `< n_orgs_p2`.
                                 let o = unsafe { org_ptr.get_mut(org_idx) };
-                                let _ = eval_org_vision(o);
+                                let _ = eval_org_vision(o, opt_snaps_ref, cell_ranges_ref);
                             }
                         });
                     }
                 }
                 {
                     let _span = acoustics_span.entered();
-                    if !em_snaps.is_empty() && !active_vision.is_empty() {
+                    if has_em_snaps && !active_vision.is_empty() {
                         let grid_ref = &self.acoustic_grid.energy;
                         let org_ptr_p3 = SyncOrgPtr(self.organisms.as_mut_ptr());
                         active_vision.par_chunks(PAR_CHUNK_VISION).for_each(|idx_chunk| {
@@ -12746,7 +13736,7 @@ impl Life {
                                 }
                                 o.mechanics.ensure_cache_if_cosserat(&o.graph, o.nodes);
                                 let frame = o.body_frame();
-                                eval_org_acoustics(o, &frame, grid_ref);
+                                eval_org_acoustics(o, &frame, grid_ref, em_snaps_ref, em_ranges_ref);
                             }
                         });
                     }
@@ -12808,11 +13798,11 @@ impl Life {
         {
             let _span = xpbd_span.entered();
             let track_strokes = self.track_stroke_telemetry;
-            let n_p1 = self.organisms.len().div_ceil(PAR_CHUNK_XPBD);
+            let n_p1_base = self.organisms.len().div_ceil(PAR_CHUNK_XPBD);
+            let n_p1_max = n_p1_base + n_p1_base.min(16);
             let mut pass1_out = std::mem::take(&mut self.scratch_p5_pass1);
-            let p1_order = std::mem::take(&mut self.scratch_p1_order);
-            if pass1_out.len() < n_p1 {
-                pass1_out.resize_with(n_p1, Phase5Pass1Chunk::default);
+            if pass1_out.len() < n_p1_max {
+                pass1_out.resize_with(n_p1_max, Phase5Pass1Chunk::default);
             }
             struct Phase5TlsScratch {
                 quad: Box<mechanics::QuadAvx2Scratch>,
@@ -12855,6 +13845,8 @@ impl Life {
             pel_buckets.clear();
 
             let organisms = &mut self.organisms;
+            let sort_keys = &mut self.scratch_sort_keys;
+            let sort_buf = &mut self.scratch_sort_buf;
             let sessile_flora = &mut self.sessile_flora;
             let agg_segs_ref = &self.scratch_agg_segs;
             let agg_seg_ranges_ref = &self.scratch_agg_seg_ranges;
@@ -13237,6 +14229,9 @@ impl Life {
                                     let p_w = 0.002 * o.action_vec[3].abs();
                                     if debit_vocal_atp(p_w, DT, 0.08, &mut o.atp_uj, &mut spent_local).is_some() {
                                         o.vocal_power_w = p_w;
+                                        if p_w > 0.0 {
+                                            any_vocal_written.store(true, Ordering::Relaxed);
+                                        }
                                     } else {
                                         o.vocal_power_w = 0.0;
                                     }
@@ -14023,30 +15018,21 @@ impl Life {
                     };
 
             // Single-epoch XPBD + ModalFlora hot sway (`fuse_xpbd_epoch`) or separate traced spans.
-            let sway_slice = if let Some(sl) = prepped_sway {
+            let mut sway_slot = if let Some(sl) = prepped_sway {
                 sl
-            } else if has_flora {
+            } else if !fuse_bk_epoch && has_flora {
                 sessile_flora.prepare_hot_sway(&base_uv, surge, DT)
             } else {
                 HotSwaySlice::default()
             };
-            let sway_ref = &sway_slice;
-            let sway_len = sway_ref.len;
-            let n_flora = if has_flora {
-                sway_len.div_ceil(PAR_CHUNK_FLORA)
-            } else {
-                0
-            };
             let n_orgs_p1 = organisms.len();
-            let org_ptr_p1 = SyncOrgPtr(organisms.as_mut_ptr());
             let p1_out_ptr = SyncP1OutPtr(pass1_out.as_mut_ptr());
-            let p1_order_ref = &p1_order[..];
 
-            let step_flora_chunk = |f_i: usize| {
-                let sway = *sway_ref;
+            let step_flora_chunk = |sway: HotSwaySlice, f_i: usize| {
+                let sway_len = sway.len;
                 let f_base = f_i * PAR_CHUNK_FLORA;
                 let f_len = (sway_len - f_base).min(PAR_CHUNK_FLORA);
-                // SAFETY: `f_base < sway_len` and each unique `f_i` claims a disjoint chunk.
+                // SAFETY: `sway` is initialized before worker dispatch and each `f_i` claims a disjoint chunk.
                 let (hot_c, meta_c, items_c, coeffs_s) = unsafe {
                     (
                         std::slice::from_raw_parts_mut(sway.hot_ptr.add(f_base), f_len),
@@ -14105,22 +15091,61 @@ impl Life {
                 }
             };
 
-            let run_p1_chunk = |chunk_i: usize,
+            let run_p1_chunk = |org_base: SyncOrgPtr,
+                                snaps: SenseSnaps<'_>,
+                                task: P1Task,
                                 tls: &mut Phase5TlsScratch,
                                 local_diag: &mut Option<P1WorkerDiag>| {
                 let t_ch0 = if diag_p1 { Some(std::time::Instant::now()) } else { None };
+                #[cfg(test)]
+                {
+                    let pan_here = TEST_TLS_PANICKED_HERE.with(|f| f.replace(false));
+                    if !tls.local_leg_buckets.is_empty() || !tls.local_pel_buckets.is_empty() {
+                        TEST_OBSERVED_DIRTY_TLS_BUCKETS.store(true, Ordering::Release);
+                    } else if pan_here {
+                        TEST_PANICKED_THREAD_REENTERED_CLEAN.fetch_add(1, Ordering::Release);
+                    }
+                }
+                debug_assert!(tls.local_leg_buckets.is_empty() && tls.local_pel_buckets.is_empty());
+                if !tls.local_leg_buckets.is_empty() {
+                    tls.local_leg_buckets.clear();
+                }
+                if !tls.local_pel_buckets.is_empty() {
+                    tls.local_pel_buckets.clear();
+                }
+                struct ClearBucketsGuard<'a> {
+                    leg: &'a mut Vec<LegEmitBucket>,
+                    pel: &'a mut Vec<PelEmitBucket>,
+                }
+                impl Drop for ClearBucketsGuard<'_> {
+                    #[inline]
+                    fn drop(&mut self) {
+                        if !self.leg.is_empty() || !self.pel.is_empty() {
+                            #[cfg(test)]
+                            TEST_LAST_CLEARED_BUCKET_SUM
+                                .store(self.leg.len() + self.pel.len(), Ordering::Release);
+                            self.leg.clear();
+                            self.pel.clear();
+                        }
+                    }
+                }
                 let start_rel = &mut *tls.start_rel;
                 let quad_scratch = &mut *tls.quad;
-                let local_leg_buckets = &mut tls.local_leg_buckets;
-                let local_pel_buckets = &mut tls.local_pel_buckets;
-                let base_org_idx = chunk_i * PAR_CHUNK_XPBD;
-                let n_chunk = (n_orgs_p1 - base_org_idx).min(PAR_CHUNK_XPBD);
-                // SAFETY: `p1_order` holds each unique chunk index in `0..n_p1` exactly once,
-                // so both `[base_org_idx..base_org_idx+n_chunk]` and `pass1_out[chunk_i]` are disjoint.
-                let org_chunk = unsafe {
-                    std::slice::from_raw_parts_mut(org_ptr_p1.add_ptr(base_org_idx), n_chunk)
+                let buckets_guard = ClearBucketsGuard {
+                    leg: &mut tls.local_leg_buckets,
+                    pel: &mut tls.local_pel_buckets,
                 };
-                let chunk_out = unsafe { &mut *p1_out_ptr.add_ptr(chunk_i) };
+                let local_leg_buckets = &mut *buckets_guard.leg;
+                let local_pel_buckets = &mut *buckets_guard.pel;
+                let base_org_idx = task.start as usize;
+                let n_chunk = usize::from(task.len);
+                let slot_idx = task.slot as usize;
+                // SAFETY: `p1_order` holds non-overlapping organism ranges and unique ascending
+                // `slot` indices in `0..n_p1_actual`.
+                let org_chunk = unsafe {
+                    std::slice::from_raw_parts_mut(org_base.add_ptr(base_org_idx), n_chunk)
+                };
+                let chunk_out = unsafe { &mut *p1_out_ptr.add_ptr(slot_idx) };
                 chunk_out.spent_uj = 0;
                 chunk_out.guard_deltas = [0; 3];
                 chunk_out.has_land = false;
@@ -14141,7 +15166,6 @@ impl Life {
                 let mut has_land = false;
                 let mut has_zero_bio = false;
                 let mut has_crossed = false;
-                debug_assert!(local_leg_buckets.is_empty() && local_pel_buckets.is_empty());
                 let (bf0, gf0, hc0, dc0, oct0, lon0, lof0, hm0, hcp0, hcg0) = if prof_xpbd {
                     let (hc, dc) = quad_scratch.cold_hit_counts();
                     let (hcp, hcg) = quad_scratch.hc_breakdown();
@@ -14166,6 +15190,105 @@ impl Life {
                     ([0; 3], [0; 9])
                 };
                 let chunk_ptr = org_chunk.as_mut_ptr();
+                if fuse_vab_xpbd {
+                    let mut vis_idxs = [0u8; PAR_CHUNK_XPBD];
+                    let mut n_vis = 0usize;
+                    for idx in 0..n_chunk {
+                        // SAFETY: `idx < n_chunk` and no `&mut Organism` overlaps here.
+                        let o = unsafe { &*chunk_ptr.add(idx) };
+                        if o.land.is_none() && (o.id.wrapping_add(tick)) % 4 == 0 {
+                            vis_idxs[n_vis] = idx as u8;
+                            n_vis += 1;
+                        }
+                    }
+                    let has_em_snaps = !snaps.em_snaps.is_empty();
+                    let grid_opt = grid_ref.map(|v| &**v);
+                    for vi in 0..n_vis {
+                        #[cfg(target_arch = "x86_64")]
+                        if vi + 2 < n_vis {
+                            unsafe {
+                                let nx = &*chunk_ptr.add(usize::from(vis_idxs[vi + 2]));
+                                core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
+                                    (nx as *const Organism) as *const i8,
+                                );
+                                core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
+                                    (&nx.brain.last_sense as *const LocalSensoryInput) as *const i8,
+                                );
+                                if nx.expr.neural > 1e-4 && nx.atp_uj > 0 {
+                                    core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
+                                        (&nx.brain.forebrain as *const brain::PredictiveForebrain) as *const i8,
+                                    );
+                                    for r in [0usize, 4, 8, 12] {
+                                        core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
+                                            nx.brain.forebrain.w_pred[r].as_ptr() as *const i8,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        // SAFETY: `vis_idxs[vi] < n_chunk`, disjoint from all other iterations.
+                        let o = unsafe { &mut *chunk_ptr.add(usize::from(vis_idxs[vi])) };
+                        let (sp, b_ran, b_h, b_pr, b_po) = run_fused_org_sensing(
+                            o,
+                            has_em_snaps,
+                            grid_opt,
+                            &|org| eval_org_vision(org, snaps.opt_snaps, snaps.cell_ranges),
+                            &|org, frame, grid| eval_org_acoustics(org, frame, grid, snaps.em_snaps, snaps.em_ranges),
+                            &eval_org_brain,
+                        );
+                        chunk_spent += sp;
+                        if let Some(ref mut d) = local_diag {
+                            if b_ran {
+                                d.brain_calls += 1;
+                                if b_h { d.brain_horiz_gt0 += 1; }
+                                if b_pr { d.brain_pred_upd += 1; }
+                                if b_po { d.brain_pol_upd += 1; }
+                            }
+                        }
+                    }
+                }
+                let mut cpg_sin = [0.0f64; PAR_CHUNK_XPBD];
+                let mut cpg_cos = [0.0f64; PAR_CHUNK_XPBD];
+                let mut cpg_d = [0.0f64; PAR_CHUNK_XPBD];
+                let mut cpg_mg = [0.0f64; PAR_CHUNK_XPBD];
+                let mut cpg_nrec = [0.0f64; PAR_CHUNK_XPBD];
+                let mut cpg_ready = 0u64;
+                let mut n_cpg = 0usize;
+                #[cfg(target_arch = "x86_64")]
+                if use_quad {
+                    let mut cpg_ph = [0.0f64; PAR_CHUNK_XPBD];
+                    for idx in 0..n_chunk {
+                        // SAFETY: `idx < n_chunk`, disjoint sequential scan.
+                        let o = unsafe { &mut *chunk_ptr.add(idx) };
+                        if o.land.is_none()
+                            && o.nodes > 1
+                            && o.expr.muscle > 0.02
+                            && !o.sessile_anchored
+                            && o.modal_sway.is_none()
+                        {
+                            let (neural_rec, muscle_gain) = o.ensure_expr_cache();
+                            let drive = o.action_vec[0] * neural_rec;
+                            let (ph, d) = o.cpg.begin_intero_phase(drive, DT);
+                            cpg_ph[n_cpg] = ph;
+                            cpg_d[n_cpg] = d;
+                            cpg_mg[n_cpg] = muscle_gain;
+                            cpg_nrec[n_cpg] = neural_rec;
+                            cpg_ready |= 1u64 << idx;
+                            n_cpg += 1;
+                        }
+                    }
+                    if n_cpg > 0 {
+                        // SAFETY: `use_quad` verified AVX2 availability.
+                        unsafe {
+                            crate::simd4_math::batch_sincos_0_tau_avx2(
+                                &cpg_ph[..n_cpg],
+                                &mut cpg_sin[..n_cpg],
+                                &mut cpg_cos[..n_cpg],
+                            );
+                        }
+                    }
+                }
+                let mut cpg_k = 0usize;
                 for idx in 0..n_chunk {
                     #[cfg(target_arch = "x86_64")]
                     if idx + 4 < n_chunk {
@@ -14173,19 +15296,6 @@ impl Life {
                             let nx4 = &*chunk_ptr.add(idx + 4);
                             let p0 = (nx4 as *const Organism) as *const u8;
                             core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(p0 as *const i8);
-                            if fuse_vab_xpbd && nx4.land.is_none() && (nx4.id.wrapping_add(tick)) % 4 == 0 {
-                                core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
-                                    (&nx4.brain.last_sense as *const LocalSensoryInput) as *const i8,
-                                );
-                                if nx4.expr.neural > 1e-4 && nx4.atp_uj > 0 {
-                                    core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
-                                        (&nx4.brain.forebrain as *const brain::PredictiveForebrain) as *const i8,
-                                    );
-                                    core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
-                                        nx4.brain.forebrain.w_pred[0].as_ptr() as *const i8,
-                                    );
-                                }
-                            }
                             if nx4.nodes > 1 && !nx4.sessile_anchored && nx4.expr.muscle > 0.02 {
                                 core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
                                     (&nx4.mechanics as *const _) as *const i8,
@@ -14202,25 +15312,6 @@ impl Life {
                     let emit: Option<LocalPass1Emit> = 'org: {
                         // SAFETY: `idx < n_chunk`, and no other live reference into `org_chunk` exists here.
                         let o = unsafe { &mut *chunk_ptr.add(idx) };
-                        if fuse_vab_xpbd && o.land.is_none() && (o.id.wrapping_add(tick)) % 4 == 0 {
-                            let (sp, b_ran, b_h, b_pr, b_po) = run_fused_org_sensing(
-                                o,
-                                has_em_snaps,
-                                grid_ref.map(|v| &**v),
-                                &eval_org_vision,
-                                &eval_org_acoustics,
-                                &eval_org_brain,
-                            );
-                            chunk_spent += sp;
-                            if let Some(ref mut d) = local_diag {
-                                if b_ran {
-                                    d.brain_calls += 1;
-                                    if b_h { d.brain_horiz_gt0 += 1; }
-                                    if b_pr { d.brain_pred_upd += 1; }
-                                    if b_po { d.brain_pol_upd += 1; }
-                                }
-                            }
-                        }
                                                 if o.biomass <= 0 {
                                                     has_zero_bio = true;
                                                 }
@@ -14275,10 +15366,25 @@ impl Life {
 
                             if o.nodes > 1 && o.expr.muscle > 0.02 && !rooted {
                                 let t_cpg0 = if prof_xpbd { Some(std::time::Instant::now()) } else { None };
-                                let (neural_rec, muscle_gain) = o.ensure_expr_cache();
-                                let drive = o.action_vec[0] * neural_rec;
-                                let turn = o.action_vec[1] * neural_rec;
-                                o.cpg.step_intero(drive, turn, 0.0, DT);
+                                let (_neural_rec, muscle_gain) = if (cpg_ready & (1u64 << idx)) != 0 {
+                                    let nr = cpg_nrec[cpg_k];
+                                    let mg = cpg_mg[cpg_k];
+                                    let turn = o.action_vec[1] * nr;
+                                    o.cpg.finish_intero_with_sincos(
+                                        cpg_d[cpg_k],
+                                        turn,
+                                        cpg_sin[cpg_k],
+                                        cpg_cos[cpg_k],
+                                    );
+                                    cpg_k += 1;
+                                    (nr, mg)
+                                } else {
+                                    let (nr, mg) = o.ensure_expr_cache();
+                                    let drive = o.action_vec[0] * nr;
+                                    let turn = o.action_vec[1] * nr;
+                                    o.cpg.step_intero(drive, turn, 0.0, DT);
+                                    (nr, mg)
+                                };
                                 let n_act = o.nodes.min(o.graph.nodes.len()).min(MAX_NODES);
                                 let funded = compute_funded_actuation_with_turn(
                                     o.cpg.amplitude,
@@ -15251,6 +16357,26 @@ impl Life {
                                                                 } else {
                                                                     None
                                                                 };
+                                                                #[cfg(test)]
+                                                                if take_test_p1_panic(
+                                                                    life_addr,
+                                                                    TestPanicSite::LegBucketFullBeforeOct,
+                                                                ) {
+                                                                    TEST_BUCKET_PANIC_COUNTS
+                                                                        .0
+                                                                        .store(1, Ordering::Release);
+                                                                    TEST_BUCKET_PANIC_COUNTS.1.store(
+                                                                        usize::from(b.count),
+                                                                        Ordering::Release,
+                                                                    );
+                                                                    TEST_BUCKET_PANIC_COUNTS.2.store(
+                                                                        local_pel_buckets.len(),
+                                                                        Ordering::Release,
+                                                                    );
+                                                                    TEST_TLS_PANICKED_HERE
+                                                                        .with(|f| f.set(true));
+                                                                    trigger_test_sysv64_panic();
+                                                                }
                                                                 let tc0 = if prof_xpbd { Some(std::time::Instant::now()) } else { None };
                                                                 has_crossed |= run_legged_oct(
                                                                     orgs8,
@@ -15374,6 +16500,7 @@ impl Life {
                                                 }
                                             }
                                         }
+                                        debug_assert_eq!(cpg_k, n_cpg);
                                         for b in local_leg_buckets.drain(..) {
                                             if b.count > 0 {
                                                 chunk_out.leg_jobs.extend_from_slice(&b.jobs[..usize::from(b.count)]);
@@ -15416,8 +16543,8 @@ impl Life {
             };
 
             let n_orgs_p5 = n_orgs_p1;
-            let org_ptr_p5 = org_ptr_p1;
-            let run_p2_task = |ti: usize,
+            let run_p2_task = |org_base: SyncOrgPtr,
+                               ti: usize,
                                ms: &StageBMergeState<'_>,
                                tls: &mut Phase5TlsScratch,
                                acc: &mut Pass2WorkerAcc,
@@ -15443,14 +16570,14 @@ impl Life {
                         );
                         let orgs8 = unsafe {
                             [
-                                org_ptr_p5.get_mut(oct[0].org_idx as usize),
-                                org_ptr_p5.get_mut(oct[1].org_idx as usize),
-                                org_ptr_p5.get_mut(oct[2].org_idx as usize),
-                                org_ptr_p5.get_mut(oct[3].org_idx as usize),
-                                org_ptr_p5.get_mut(oct[4].org_idx as usize),
-                                org_ptr_p5.get_mut(oct[5].org_idx as usize),
-                                org_ptr_p5.get_mut(oct[6].org_idx as usize),
-                                org_ptr_p5.get_mut(oct[7].org_idx as usize),
+                                org_base.get_mut(oct[0].org_idx as usize),
+                                org_base.get_mut(oct[1].org_idx as usize),
+                                org_base.get_mut(oct[2].org_idx as usize),
+                                org_base.get_mut(oct[3].org_idx as usize),
+                                org_base.get_mut(oct[4].org_idx as usize),
+                                org_base.get_mut(oct[5].org_idx as usize),
+                                org_base.get_mut(oct[6].org_idx as usize),
+                                org_base.get_mut(oct[7].org_idx as usize),
                             ]
                         };
                         acc.crossed |= run_legged_oct(orgs8, oct, start_rel, quad_scratch, dg, chunk_spent, prof_arg);
@@ -15465,10 +16592,10 @@ impl Life {
                         );
                         let (o0, o1, o2, o3) = unsafe {
                             (
-                                org_ptr_p5.get_mut(q[0].org_idx as usize),
-                                org_ptr_p5.get_mut(q[1].org_idx as usize),
-                                org_ptr_p5.get_mut(q[2].org_idx as usize),
-                                org_ptr_p5.get_mut(q[3].org_idx as usize),
+                                org_base.get_mut(q[0].org_idx as usize),
+                                org_base.get_mut(q[1].org_idx as usize),
+                                org_base.get_mut(q[2].org_idx as usize),
+                                org_base.get_mut(q[3].org_idx as usize),
                             )
                         };
                         acc.crossed |= run_pelagic_quad([o0, o1, o2, o3], q, start_rel, quad_scratch, dg, chunk_spent, prof_arg);
@@ -15481,8 +16608,8 @@ impl Life {
                                 debug_assert!(arr[0].org_idx < arr[1].org_idx && (arr[1].org_idx as usize) < n_orgs_p5);
                                 let (o0, o1) = unsafe {
                                     (
-                                        org_ptr_p5.get_mut(arr[0].org_idx as usize),
-                                        org_ptr_p5.get_mut(arr[1].org_idx as usize),
+                                        org_base.get_mut(arr[0].org_idx as usize),
+                                        org_base.get_mut(arr[1].org_idx as usize),
                                     )
                                 };
                                 acc.crossed |= run_legged_batch(&mut [o0, o1], &arr[..2], start_rel, quad_scratch, dg, chunk_spent, prof_arg);
@@ -15491,9 +16618,9 @@ impl Life {
                                 debug_assert!(arr[0].org_idx < arr[1].org_idx && arr[1].org_idx < arr[2].org_idx && (arr[2].org_idx as usize) < n_orgs_p5);
                                 let (o0, o1, o2) = unsafe {
                                     (
-                                        org_ptr_p5.get_mut(arr[0].org_idx as usize),
-                                        org_ptr_p5.get_mut(arr[1].org_idx as usize),
-                                        org_ptr_p5.get_mut(arr[2].org_idx as usize),
+                                        org_base.get_mut(arr[0].org_idx as usize),
+                                        org_base.get_mut(arr[1].org_idx as usize),
+                                        org_base.get_mut(arr[2].org_idx as usize),
                                     )
                                 };
                                 acc.crossed |= run_legged_batch(&mut [o0, o1, o2], &arr[..3], start_rel, quad_scratch, dg, chunk_spent, prof_arg);
@@ -15507,10 +16634,10 @@ impl Life {
                                 );
                                 let (o0, o1, o2, o3) = unsafe {
                                     (
-                                        org_ptr_p5.get_mut(arr[0].org_idx as usize),
-                                        org_ptr_p5.get_mut(arr[1].org_idx as usize),
-                                        org_ptr_p5.get_mut(arr[2].org_idx as usize),
-                                        org_ptr_p5.get_mut(arr[3].org_idx as usize),
+                                        org_base.get_mut(arr[0].org_idx as usize),
+                                        org_base.get_mut(arr[1].org_idx as usize),
+                                        org_base.get_mut(arr[2].org_idx as usize),
+                                        org_base.get_mut(arr[3].org_idx as usize),
                                     )
                                 };
                                 acc.crossed |= run_legged_batch(&mut [o0, o1, o2, o3], &arr[..4], start_rel, quad_scratch, dg, chunk_spent, prof_arg);
@@ -15523,8 +16650,8 @@ impl Life {
                         debug_assert!(p[0].org_idx < p[1].org_idx && (p[1].org_idx as usize) < n_orgs_p5);
                         let (o0, o1) = unsafe {
                             (
-                                org_ptr_p5.get_mut(p[0].org_idx as usize),
-                                org_ptr_p5.get_mut(p[1].org_idx as usize),
+                                org_base.get_mut(p[0].org_idx as usize),
+                                org_base.get_mut(p[1].org_idx as usize),
                             )
                         };
                         acc.crossed |= run_pelagic_pair(o0, o1, &p[0], &p[1], start_rel, dg, chunk_spent, prof_arg);
@@ -15532,7 +16659,7 @@ impl Life {
                     Pass2Task::LegScalar(i) => {
                         let a = ms.leg_scalars[i as usize];
                         debug_assert!((a.org_idx as usize) < n_orgs_p5);
-                        let oa = unsafe { org_ptr_p5.get_mut(a.org_idx as usize) };
+                        let oa = unsafe { org_base.get_mut(a.org_idx as usize) };
                         let ca = oa.step_old_cell;
                         acc.crossed |= run_scalar_legged(
                             oa, ca, &cells[ca], a.phase, a.amp, 0.78, 9.81,
@@ -15542,7 +16669,7 @@ impl Life {
                     Pass2Task::PelScalar(i) => {
                         let a = ms.pel_scalars[i as usize];
                         debug_assert!((a.org_idx as usize) < n_orgs_p5);
-                        let oa = unsafe { org_ptr_p5.get_mut(a.org_idx as usize) };
+                        let oa = unsafe { org_base.get_mut(a.org_idx as usize) };
                         let ca = oa.step_old_cell;
                         acc.crossed |= run_scalar_nonlegged(
                             oa, ca, &cells[ca], a.act, a.turn, a.flow, 1.5,
@@ -15552,9 +16679,14 @@ impl Life {
                 }
             };
 
-            let total_items = n_p1 + n_flora;
+            let n_p1_pre = if fuse_bk_epoch { n_p1_max } else { p1_order.len() };
+            let n_flora_pre = if !fuse_bk_epoch && has_flora {
+                sway_slot.len.div_ceil(PAR_CHUNK_FLORA)
+            } else {
+                0
+            };
             let p1_diag_mutex: Option<std::sync::Mutex<Vec<(usize, P1WorkerDiag)>>> =
-                if diag_p1 && total_items > 0 {
+                if diag_p1 && (n_p1_pre + n_flora_pre > 0 || fuse_bk_epoch) {
                     Some(std::sync::Mutex::new(Vec::new()))
                 } else {
                     None
@@ -15565,11 +16697,14 @@ impl Life {
             let mut run_flora_ns = 0u64;
             let mut merge_sort_ns = 0u64;
             let mut pass2_total_ns = 0u64;
+            let mut stage_a_base_ns = 0u64;
+            let mut diag_bk_opt_fused = 0u64;
+            let n_p1_final: usize;
 
             let (local_any_land, local_any_zero_bio, mut local_any_crossed_p2) = {
                 let mut merge_state = StageBMergeState {
                     p1_out_ptr,
-                    n_p1,
+                    n_p1: if fuse_bk_epoch { 0 } else { p1_order.len() },
                     paid_strokes: paid_strokes_ref,
                     leg_all: &mut leg_all,
                     pel_all: &mut pel_all,
@@ -15590,8 +16725,923 @@ impl Life {
                     any_crossed: false,
                 };
 
-                if fuse_xpbd_epoch {
+                if fuse_bk_epoch {
+                    let n_home = STICKY_HOME_BUCKETS;
+                    let cur_ph = ((4 - (tick & 3)) & 3) as usize;
+                    let use_cached_bk = env_unchanged
+                        && was_sorted_hint
+                        && bk_cache.valid
+                        && !bk_cache.any_vocal
+                        && bk_cache.n_orgs == n_orgs_p1
+                        && bk_cache.org_keys.len() == n_orgs_p1
+                        && bk_cache.n_home == n_home
+                        && bk_cache.last_tick.wrapping_add(1) == tick
+                        && n_orgs_p1 > 0
+                        && (organisms[0].cell, organisms[0].id) == bk_cache.first_key
+                        && (organisms[n_orgs_p1 - 1].cell, organisms[n_orgs_p1 - 1].id)
+                            == bk_cache.last_key;
+                    #[cfg(debug_assertions)]
+                    if use_cached_bk {
+                        let orgs_ref = &organisms[..n_orgs_p1];
+                        let keys_ok = orgs_ref.iter().enumerate().all(|(k, o)| {
+                            (o.cell, o.id) == bk_cache.org_keys[k]
+                                && o.land.is_none()
+                                && !(o.vocal_power_w > 0.0)
+                        });
+                        if keys_ok {
+                            debug_assert!(
+                                orgs_ref.windows(2).all(|w| (w[0].cell, w[0].id) <= (w[1].cell, w[1].id)),
+                                "cached bk layout saw unsorted organisms"
+                            );
+                            debug_assert!(em_snaps.is_empty() && dirty_em_cells.is_empty());
+                            let mut expected_runs: Vec<(u16, u32, u32)> = Vec::new();
+                            let mut k = 0usize;
+                            while k < n_orgs_p1 {
+                                let c = (orgs_ref[k].cell % CELLS) as u16;
+                                let start = k;
+                                let mut has_v = false;
+                                while k < n_orgs_p1 && ((orgs_ref[k].cell % CELLS) as u16) == c {
+                                    if (orgs_ref[k].id.wrapping_add(tick)) % 4 == 0 {
+                                        has_v = true;
+                                    }
+                                    k += 1;
+                                }
+                                if has_v && k - start >= 2 {
+                                    expected_runs.push((c, start as u32, k as u32));
+                                }
+                            }
+                            debug_assert_eq!(expected_runs, bk_cache.phase_runs[cur_ph]);
+                        }
+                    }
+                    let steal_victim = |home: usize, d: usize| -> usize {
+                        if n_home.is_power_of_two() {
+                            home ^ d
+                        } else {
+                            (home + d) % n_home
+                        }
+                    };
+                    let claim_sticky = |cur: &[CachePaddedAtomicUsize; MAX_HOME_WORKERS],
+                                        hi: &[AtomicUsize; MAX_HOME_WORKERS],
+                                        w_id: usize|
+                     -> Option<usize> {
+                        let home = w_id % n_home;
+                        for d in 0..n_home {
+                            let v = if d == 0 { home } else { steal_victim(home, d) };
+                            let h = hi[v].load(Ordering::Relaxed);
+                            if cur[v].0.load(Ordering::Relaxed) < h {
+                                let idx = cur[v].0.fetch_add(1, Ordering::Relaxed);
+                                if idx < h {
+                                    return Some(idx);
+                                }
+                            }
+                        }
+                        None
+                    };
+                    let n_flora_init = if has_flora && !base_uv.is_empty() {
+                        sessile_flora.len().div_ceil(PAR_CHUNK_FLORA)
+                    } else {
+                        0
+                    };
+                    let sticky: &EpochStickyScratch = epoch_sticky_slot
+                        .0
+                        .get_or_insert_with(|| Box::new(EpochStickyScratch::default()));
+                    for w in 0..n_home {
+                        sticky.bk_cur[w].0.store((w * n_bk_chunks) / n_home, Ordering::Relaxed);
+                        sticky.bk_hi[w].store(((w + 1) * n_bk_chunks) / n_home, Ordering::Relaxed);
+                        let (fs, fe) = if n_home <= 1 {
+                            (0, if w == 0 { n_flora_init } else { 0 })
+                        } else if w == 0 {
+                            (0, 0)
+                        } else {
+                            (
+                                ((w - 1) * n_flora_init) / (n_home - 1),
+                                (w * n_flora_init) / (n_home - 1),
+                            )
+                        };
+                        sticky.fl_cur[w].0.store(fs, Ordering::Relaxed);
+                        sticky.fl_hi[w].store(fe, Ordering::Relaxed);
+                        sticky.p1_cur[w].0.store(0, Ordering::Relaxed);
+                        sticky.p1_hi[w].store(0, Ordering::Relaxed);
+                        sticky.p1_tail_cur[w].0.store(0, Ordering::Relaxed);
+                        sticky.p1_tail_hi[w].store(0, Ordering::Relaxed);
+                        sticky.p2_cur[w].0.store(0, Ordering::Relaxed);
+                        sticky.p2_hi[w].store(0, Ordering::Relaxed);
+                        sticky.p2_tail_cur[w].0.store(0, Ordering::Relaxed);
+                        sticky.p2_tail_hi[w].store(0, Ordering::Relaxed);
+                    }
+                    if use_cached_bk {
+                        for w in 0..n_home {
+                            let rb = bk_cache.phase_run_bounds[cur_ph][w];
+                            sticky.bk_cur[w].0.store(rb.0, Ordering::Relaxed);
+                            sticky.bk_hi[w].store(rb.1, Ordering::Relaxed);
+                            let hb = bk_cache.phase_p1_heavy_bounds[cur_ph][w];
+                            sticky.p1_cur[w].0.store(hb.0, Ordering::Relaxed);
+                            sticky.p1_hi[w].store(hb.1, Ordering::Relaxed);
+                            let tb = bk_cache.phase_p1_tail_bounds[cur_ph][w];
+                            sticky.p1_tail_cur[w].0.store(tb.0, Ordering::Relaxed);
+                            sticky.p1_tail_hi[w].store(tb.1, Ordering::Relaxed);
+                        }
+                        p1_order.clear();
+                        p1_order.extend_from_slice(&bk_cache.phase_p1_order[cur_ph]);
+                        merge_state.n_p1 = p1_order.len();
+                    }
+                    // Derive every raw pointer for this broadcast strictly AFTER all setup reads/writes.
+                    let org_ptr_p1 = SyncOrgPtr(organisms.as_mut_ptr());
+                    let org_const_ptr_bk = SyncConstOrgPtr(org_ptr_p1.0 as *const Organism);
+                    let bk_cache_ptr = SyncMutPtr(core::ptr::addr_of_mut!(bk_cache));
+                    let flora_claimed = AtomicBool::new(!has_flora);
+                    let bk_merge_done = CachePaddedAtomicBool(AtomicBool::new(false));
+                    let bk_sorted_ok = CachePaddedAtomicBool(AtomicBool::new(true));
+                    let diag_bk_opt_atomic = AtomicU64::new(0);
+                    let stage_a_t0_ns = AtomicU64::new(u64::MAX);
+                    let barrier0 = SpinBarrier::new();
+                    let barrier0b = SpinBarrier::new();
+                    let p1_active = CachePaddedAtomicUsize(AtomicUsize::new(0));
+                    let merge_done = CachePaddedAtomicBool(AtomicBool::new(false));
+                    let barrier1 = SpinBarrier::new();
+                    let barrier2 = SpinBarrier::new();
+                    let epoch_aborted = CachePaddedAtomicBool(AtomicBool::new(false));
+                    let flora_ptr = SyncMutPtr(core::ptr::addr_of_mut!(*sessile_flora));
+                    let sway_slot_ptr = SyncMutPtr(core::ptr::addr_of_mut!(sway_slot));
+                    let p1_chunks_ptr = SyncMutPtr(p1_chunks.as_mut_ptr());
+                    let p1_em_ptr = SyncMutPtr(p1_em.as_mut_ptr());
+                    let opt_raw_ptr = SyncMutPtr(opt_snaps.as_mut_ptr());
+                    let cell_ranges_vec_ptr = SyncMutPtr(core::ptr::addr_of_mut!(cell_ranges));
+                    let em_snaps_vec_ptr = SyncMutPtr(core::ptr::addr_of_mut!(em_snaps));
+                    let em_ranges_vec_ptr = SyncMutPtr(core::ptr::addr_of_mut!(em_ranges));
+                    let p1_order_vec_ptr = SyncMutPtr(core::ptr::addr_of_mut!(p1_order));
+                    let dirty_opt_vec_ptr = SyncMutPtr(core::ptr::addr_of_mut!(dirty_opt_cells));
+                    let dirty_em_vec_ptr = SyncMutPtr(core::ptr::addr_of_mut!(dirty_em_cells));
+                    let active_vis_vec_ptr = SyncMutPtr(core::ptr::addr_of_mut!(active_vision));
+                    let active_brn_vec_ptr = SyncMutPtr(core::ptr::addr_of_mut!(active_brains));
+                    let split_slots_vec_ptr = SyncMutPtr(core::ptr::addr_of_mut!(p1_split_slots));
+                    let merge_ptr = SyncMutPtr(core::ptr::addr_of_mut!(merge_state));
+                    let base_uv_ref: &[[f64; 2]] = &base_uv;
+                    let t_epoch0 = if diag_p1 { Some(std::time::Instant::now()) } else { None };
+
+                    rayon::broadcast(|ctx| {
+                        let w_id = ctx.index();
+                        let n_threads = ctx.num_threads().max(1);
+                        let mut abort_guard = EpochAbortGuard::new(
+                            &epoch_aborted.0,
+                            [&barrier0, &barrier0b, &barrier1, &barrier2],
+                        );
+                        let mut sense0 = 0usize;
+                        let mut sense0b = 0usize;
+                        let mut sense1 = 0usize;
+                        let mut sense2 = 0usize;
+                        let mut local_diag = if diag_p1 {
+                            let mut d = P1WorkerDiag::default();
+                            d.chunk_ns.reserve(16);
+                            if let Some(te) = t_epoch0 {
+                                d.entry_rel_ns = te.elapsed().as_nanos() as u64;
+                            }
+                            Some(d)
+                        } else {
+                            None
+                        };
+
+                        // Stage 0: flora prep (first worker) + sticky CCX-local bookkeeping scan.
+                        if use_cached_bk {
+                            if w_id == 0 {
+                                // SAFETY: `cell_ranges` / `dirty_opt_cells` are exclusively accessed by `w_id == 0`
+                                // prior to `barrier0`; Stage A reads them strictly after `barrier0`.
+                                let cr = unsafe { &mut *cell_ranges_vec_ptr.as_ptr() };
+                                let dc_vec = unsafe { &mut *dirty_opt_vec_ptr.as_ptr() };
+                                for &dc in dc_vec.iter() {
+                                    cr[usize::from(dc)] = (0usize, 0usize);
+                                }
+                                dc_vec.clear();
+                                let cached_runs =
+                                    unsafe { &(*bk_cache_ptr.as_ptr()).phase_runs[cur_ph] };
+                                for &(c, os, oe) in cached_runs {
+                                    cr[usize::from(c)] = (os as usize, oe as usize);
+                                    dc_vec.push(c);
+                                }
+                            }
+                            if !flora_claimed.swap(true, Ordering::AcqRel) {
+                                let sl = unsafe {
+                                    (&mut *flora_ptr.as_ptr()).prepare_hot_sway(base_uv_ref, surge, DT)
+                                };
+                                unsafe {
+                                    *sway_slot_ptr.as_ptr() = sl;
+                                }
+                            }
+                            let cached_runs =
+                                unsafe { &(*bk_cache_ptr.as_ptr()).phase_runs[cur_ph] };
+                            let mut local_opt = 0u64;
+                            while let Some(ri) = claim_sticky(&sticky.bk_cur, &sticky.bk_hi, w_id) {
+                                let (_, os, oe) = cached_runs[ri];
+                                let os_u = os as usize;
+                                let len_u = (oe - os) as usize;
+                                // SAFETY: each `ri` in `cached_runs` owns a strictly disjoint `[os..oe)` cell run.
+                                let orgs_run = unsafe {
+                                    std::slice::from_raw_parts(org_const_ptr_bk.add_ptr(os_u), len_u)
+                                };
+                                let opt_run = unsafe {
+                                    std::slice::from_raw_parts_mut(opt_raw_ptr.add(os_u), len_u)
+                                };
+                                for k in 0..len_u {
+                                    opt_run[k] = build_opt_snap(&orgs_run[k]);
+                                }
+                                if diag_p1 {
+                                    local_opt += len_u as u64;
+                                }
+                            }
+                            if diag_p1 && local_opt > 0 {
+                                diag_bk_opt_atomic.fetch_add(local_opt, Ordering::Relaxed);
+                            }
+                            let vs = (w_id * n_orgs_p1) / n_threads;
+                            let ve = ((w_id + 1) * n_orgs_p1) / n_threads;
+                            if vs < ve {
+                                // SAFETY: `cached_keys` has length `n_orgs_p1`, `orgs_v` covers disjoint
+                                // worker slice `[vs..ve)`, and organisms are read-only until after `barrier0`.
+                                let cached_keys = unsafe { &(*bk_cache_ptr.as_ptr()).org_keys };
+                                let orgs_v = unsafe {
+                                    std::slice::from_raw_parts(org_const_ptr_bk.add_ptr(vs), ve - vs)
+                                };
+                                for k in 0..(ve - vs) {
+                                    let o = &orgs_v[k];
+                                    if (o.cell, o.id) != cached_keys[vs + k]
+                                        || o.land.is_some()
+                                        || o.vocal_power_w > 0.0
+                                    {
+                                        bk_sorted_ok.0.store(false, Ordering::Release);
+                                        break;
+                                    }
+                                }
+                            }
+                            if !barrier0.wait(n_threads, &mut sense0) {
+                                return;
+                            }
+                        } else {
+                            if !flora_claimed.swap(true, Ordering::AcqRel) {
+                                let sl = unsafe {
+                                    (&mut *flora_ptr.as_ptr()).prepare_hot_sway(base_uv_ref, surge, DT)
+                                };
+                                unsafe {
+                                    *sway_slot_ptr.as_ptr() = sl;
+                                }
+                            }
+                            while let Some(ci) = claim_sticky(&sticky.bk_cur, &sticky.bk_hi, w_id) {
+                                let base = ci * PAR_CHUNK_BK;
+                                let n_loc = (n_orgs_p1 - base).min(PAR_CHUNK_BK);
+                                let ochunk = unsafe {
+                                    std::slice::from_raw_parts(org_const_ptr_bk.add_ptr(base), n_loc)
+                                };
+                                let oschunk = unsafe {
+                                    std::slice::from_raw_parts_mut(opt_raw_ptr.add(base), n_loc)
+                                };
+                                let sum_out = unsafe { &mut *p1_chunks_ptr.add(ci) };
+                                let em_chunk = unsafe { &mut *p1_em_ptr.add(ci) };
+                                bk_scan_chunk(
+                                    ci,
+                                    ochunk,
+                                    oschunk,
+                                    sum_out,
+                                    em_chunk,
+                                    tick,
+                                    diag_p1,
+                                    fuse_vab_xpbd,
+                                    true,
+                                );
+                            }
+                            if !barrier0.wait(n_threads, &mut sense0) {
+                                return;
+                            }
+
+                            // Stage 0b: w_id 0 merges bk metadata and scatters sticky P1 buckets while peers step sticky flora chunks.
+                            if w_id == 0 {
+                                // SAFETY: `barrier0` ended all Stage 0 writes to `p1_chunks`/`p1_em`;
+                                // `chunks_ref` and `em_ref` use element pointers (no `&mut Vec` alias).
+                                let chunks_ref = unsafe {
+                                    std::slice::from_raw_parts(
+                                        p1_chunks_ptr.as_ptr() as *const P1ChunkSummary,
+                                        n_bk_chunks,
+                                    )
+                                };
+                                let em_ref = unsafe {
+                                    std::slice::from_raw_parts(
+                                        p1_em_ptr.as_ptr() as *const Vec<EmitterSnap>,
+                                        n_bk_chunks,
+                                    )
+                                };
+                                let mut all_sorted = true;
+                                for k in 0..n_bk_chunks {
+                                    if !chunks_ref[k].sorted
+                                        || (k + 1 < n_bk_chunks
+                                            && chunks_ref[k].last_key > chunks_ref[k + 1].first_key)
+                                    {
+                                        all_sorted = false;
+                                        break;
+                                    }
+                                }
+                                if all_sorted {
+                                    let (diag_opt, p1_heavy_len) = unsafe {
+                                        run_bk_merge(
+                                            tick,
+                                            n_orgs_p1,
+                                            n_bk_chunks,
+                                            diag_p1,
+                                            fuse_vab_xpbd,
+                                            std::slice::from_raw_parts(
+                                                org_const_ptr_bk.add_ptr(0),
+                                                n_orgs_p1,
+                                            ),
+                                            std::slice::from_raw_parts_mut(
+                                                opt_raw_ptr.add(0),
+                                                n_orgs_p1,
+                                            ),
+                                            &mut *cell_ranges_vec_ptr.as_ptr(),
+                                            &mut *dirty_opt_vec_ptr.as_ptr(),
+                                            &mut *em_snaps_vec_ptr.as_ptr(),
+                                            &mut *em_ranges_vec_ptr.as_ptr(),
+                                            &mut *dirty_em_vec_ptr.as_ptr(),
+                                            &mut *active_vis_vec_ptr.as_ptr(),
+                                            &mut *active_brn_vec_ptr.as_ptr(),
+                                            chunks_ref,
+                                            em_ref,
+                                            &mut *p1_order_vec_ptr.as_ptr(),
+                                            &mut *split_slots_vec_ptr.as_ptr(),
+                                            Some((&mut *bk_cache_ptr.as_ptr(), n_home)),
+                                        )
+                                    };
+                                    let p1_vec = unsafe { &mut *p1_order_vec_ptr.as_ptr() };
+                                    let n_p1_act = p1_vec.len();
+                                    let cache_ref = unsafe { &*bk_cache_ptr.as_ptr() };
+                                    if cache_ref.valid {
+                                        for w in 0..n_home {
+                                            sticky.p1_cur[w].0.store(
+                                                cache_ref.phase_p1_heavy_bounds[cur_ph][w].0,
+                                                Ordering::Relaxed,
+                                            );
+                                            sticky.p1_hi[w].store(
+                                                cache_ref.phase_p1_heavy_bounds[cur_ph][w].1,
+                                                Ordering::Relaxed,
+                                            );
+                                            sticky.p1_tail_cur[w].0.store(
+                                                cache_ref.phase_p1_tail_bounds[cur_ph][w].0,
+                                                Ordering::Relaxed,
+                                            );
+                                            sticky.p1_tail_hi[w].store(
+                                                cache_ref.phase_p1_tail_bounds[cur_ph][w].1,
+                                                Ordering::Relaxed,
+                                            );
+                                        }
+                                    } else if n_p1_act > 0 {
+                                        let hb = scatter_p1_tier_bounds(
+                                            &mut p1_vec[..p1_heavy_len],
+                                            0,
+                                            n_orgs_p1,
+                                            n_home,
+                                        );
+                                        let tb = scatter_p1_tier_bounds(
+                                            &mut p1_vec[p1_heavy_len..n_p1_act],
+                                            p1_heavy_len,
+                                            n_orgs_p1,
+                                            n_home,
+                                        );
+                                        for w in 0..n_home {
+                                            sticky.p1_cur[w].0.store(hb[w].0, Ordering::Relaxed);
+                                            sticky.p1_hi[w].store(hb[w].1, Ordering::Relaxed);
+                                            sticky.p1_tail_cur[w].0.store(tb[w].0, Ordering::Relaxed);
+                                            sticky.p1_tail_hi[w].store(tb[w].1, Ordering::Relaxed);
+                                        }
+                                    }
+                                    unsafe {
+                                        (&mut *merge_ptr.as_ptr()).n_p1 = n_p1_act;
+                                    }
+                                    diag_bk_opt_atomic.store(diag_opt, Ordering::Relaxed);
+                                    bk_sorted_ok.0.store(true, Ordering::Release);
+                                } else {
+                                    unsafe {
+                                        (*bk_cache_ptr.as_ptr()).valid = false;
+                                    }
+                                    bk_sorted_ok.0.store(false, Ordering::Release);
+                                }
+                                bk_merge_done.0.store(true, Ordering::Release);
+                            } else {
+                                let sway_stage0 = unsafe { *sway_slot_ptr.as_ptr() };
+                                while !bk_merge_done.0.load(Ordering::Acquire)
+                                    && !epoch_aborted.0.load(Ordering::Relaxed)
+                                {
+                                    let Some(f_i) = claim_sticky(&sticky.fl_cur, &sticky.fl_hi, w_id) else {
+                                        break;
+                                    };
+                                    let t_fl0 = if diag_p1 { Some(std::time::Instant::now()) } else { None };
+                                    step_flora_chunk(sway_stage0, f_i);
+                                    if let (Some(ref mut d), Some(tf)) = (&mut local_diag, t_fl0) {
+                                        d.flora_ns += tf.elapsed().as_nanos() as u64;
+                                    }
+                                }
+                            }
+                            if !barrier0b.wait(n_threads, &mut sense0b) {
+                                return;
+                            }
+                        }
+
+                        debug_assert_eq!(
+                            if has_flora && !base_uv.is_empty() {
+                                unsafe { (*sway_slot_ptr.as_ptr()).len.div_ceil(PAR_CHUNK_FLORA) }
+                            } else {
+                                0
+                            },
+                            n_flora_init
+                        );
+
+                        if !bk_sorted_ok.0.load(Ordering::Acquire) {
+                            abort_guard.disarm();
+                            return;
+                        }
+                        if let Some(te) = t_epoch0 {
+                            stage_a_t0_ns
+                                .fetch_min(te.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        }
+                        let sway_val = unsafe { *sway_slot_ptr.as_ptr() };
+                        let p1_order_ref = unsafe { &*p1_order_vec_ptr.as_ptr() };
+                        let snaps = SenseSnaps {
+                            opt_snaps: unsafe {
+                                std::slice::from_raw_parts(
+                                    opt_raw_ptr.as_ptr() as *const OpticalSnap,
+                                    n_orgs_p1,
+                                )
+                            },
+                            cell_ranges: unsafe { &*cell_ranges_vec_ptr.as_ptr() },
+                            em_snaps: unsafe { &*em_snaps_vec_ptr.as_ptr() },
+                            em_ranges: unsafe { &*em_ranges_vec_ptr.as_ptr() },
+                        };
+                        let mut acc = Pass2WorkerAcc::default();
+
+                        let completed = QUAD_AVX2_SCRATCH.with(|cell| -> bool {
+                            let mut qs_guard = cell.borrow_mut();
+                            let tls = qs_guard.get_or_insert_with(|| Phase5TlsScratch {
+                                quad: mechanics::QuadAvx2Scratch::new_boxed(),
+                                start_rel: Box::new(StartRelChunkScratch::default()),
+                                local_leg_buckets: Vec::with_capacity(16),
+                                local_pel_buckets: Vec::with_capacity(16),
+                            });
+                            tls.quad.set_prof_enabled(false);
+
+                            let mut marked_active = false;
+                            let mut heavy_done = false;
+                            #[cfg(test)]
+                            {
+                                let prefer_panicked = TEST_PREFER_PANICKED_WORKER_ADDR
+                                    .load(Ordering::Acquire)
+                                    == life_addr
+                                    && !TEST_TLS_PANICKED_HERE.with(|f| f.get())
+                                    && TEST_PANICKED_THREAD_REENTERED_CLEAN.load(Ordering::Acquire)
+                                        == 0;
+                                if prefer_panicked {
+                                    std::thread::sleep(std::time::Duration::from_millis(2));
+                                }
+                            }
+                            while let Some(item) = if !heavy_done {
+                                if let Some(i) = claim_sticky(&sticky.p1_cur, &sticky.p1_hi, w_id) {
+                                    Some(i)
+                                } else {
+                                    heavy_done = true;
+                                    claim_sticky(&sticky.p1_tail_cur, &sticky.p1_tail_hi, w_id)
+                                }
+                            } else {
+                                claim_sticky(&sticky.p1_tail_cur, &sticky.p1_tail_hi, w_id)
+                            } {
+                                if !marked_active {
+                                    p1_active.0.fetch_add(1, Ordering::Relaxed);
+                                    if let (Some(ref mut d), Some(te)) = (&mut local_diag, t_epoch0) {
+                                        d.first_claim_rel_ns = te.elapsed().as_nanos() as u64;
+                                    }
+                                    marked_active = true;
+                                }
+                                let task = p1_order_ref[item];
+                                #[cfg(test)]
+                                if take_test_p1_panic(life_addr, TestPanicSite::Block1Entry) {
+                                    trigger_test_sysv64_panic();
+                                }
+                                run_p1_chunk(org_ptr_p1, snaps, task, tls, &mut local_diag);
+                                if let Some(ref mut d) = local_diag {
+                                    d.last_chunk_rank = item as u32;
+                                    d.last_chunk_id = task.slot;
+                                    d.last_chunk_ns = d.chunk_ns.last().copied().unwrap_or(0);
+                                }
+                            }
+                            if marked_active {
+                                if let (Some(ref mut d), Some(te)) = (&mut local_diag, t_epoch0) {
+                                    d.p1_end_rel_ns = te.elapsed().as_nanos() as u64;
+                                }
+                                p1_active.0.fetch_sub(1, Ordering::Release);
+                            }
+                            while p1_active.0.load(Ordering::Acquire) > 0
+                                && !epoch_aborted.0.load(Ordering::Relaxed)
+                            {
+                                let Some(f_i) = claim_sticky(&sticky.fl_cur, &sticky.fl_hi, w_id) else {
+                                    break;
+                                };
+                                let t_fl0 = if diag_p1 { Some(std::time::Instant::now()) } else { None };
+                                step_flora_chunk(sway_val, f_i);
+                                if let (Some(ref mut d), Some(tf)) = (&mut local_diag, t_fl0) {
+                                    d.flora_ns += tf.elapsed().as_nanos() as u64;
+                                }
+                            }
+
+                            let t_b1 = if diag_p1 { Some(std::time::Instant::now()) } else { None };
+                            if !barrier1.wait(n_threads, &mut sense1) {
+                                return false;
+                            }
+                            if let (Some(ref mut d), Some(tb)) = (&mut local_diag, t_b1) {
+                                d.b1_wait_ns = tb.elapsed().as_nanos() as u64;
+                            }
+
+                            if w_id == 0 {
+                                let ms_mut = unsafe { &mut *merge_ptr.as_ptr() };
+                                let p2_heavy_len = unsafe { ms_mut.run(use_quad, track_strokes) };
+                                let n_p2 = ms_mut.pass2_tasks.len();
+                                if n_p2 > 0 {
+                                    let StageBMergeState {
+                                        leg_octs,
+                                        pel_quads,
+                                        leg_batches,
+                                        pel_pairs,
+                                        leg_scalars,
+                                        pel_scalars,
+                                        pass2_tasks,
+                                        ..
+                                    } = ms_mut;
+                                    let home_of_p2 = |task: Pass2Task| -> usize {
+                                        let org_idx = match task {
+                                            Pass2Task::LegOct(i) => leg_octs[i as usize][4].org_idx,
+                                            Pass2Task::PelQuad(i) => pel_quads[i as usize][2].org_idx,
+                                            Pass2Task::LegBatch(i) => {
+                                                let (cnt, arr) = leg_batches[i as usize];
+                                                arr[(usize::from(cnt) / 2).min(3)].org_idx
+                                            }
+                                            Pass2Task::PelPair(i) => pel_pairs[i as usize][0].org_idx,
+                                            Pass2Task::LegScalar(i) => leg_scalars[i as usize].org_idx,
+                                            Pass2Task::PelScalar(i) => pel_scalars[i as usize].org_idx,
+                                        };
+                                        if n_orgs_p1 > 0 {
+                                            (((org_idx as usize) * n_home) / n_orgs_p1).min(n_home - 1)
+                                        } else {
+                                            0
+                                        }
+                                    };
+                                    let scatter_p2_tier = |slice: &mut [Pass2Task],
+                                                           base_off: usize,
+                                                           cur: &[CachePaddedAtomicUsize; MAX_HOME_WORKERS],
+                                                           hi: &[AtomicUsize; MAX_HOME_WORKERS]| {
+                                        if slice.is_empty() {
+                                            return;
+                                        }
+                                        let mut counts = [0usize; MAX_HOME_WORKERS];
+                                        for &t in slice.iter() {
+                                            counts[home_of_p2(t)] += 1;
+                                        }
+                                        let mut offs = [0usize; MAX_HOME_WORKERS];
+                                        let mut acc_off = 0usize;
+                                        for w in 0..n_home {
+                                            offs[w] = acc_off;
+                                            cur[w].0.store(base_off + acc_off, Ordering::Relaxed);
+                                            acc_off += counts[w];
+                                            hi[w].store(base_off + acc_off, Ordering::Relaxed);
+                                        }
+                                        debug_assert_eq!(acc_off, slice.len());
+                                        if slice.len() <= 256 {
+                                            let mut tmp = [Pass2Task::LegScalar(0); 256];
+                                            for &t in slice.iter() {
+                                                let hw = home_of_p2(t);
+                                                tmp[offs[hw]] = t;
+                                                offs[hw] += 1;
+                                            }
+                                            slice.copy_from_slice(&tmp[..slice.len()]);
+                                        } else {
+                                            let mut tmp = vec![Pass2Task::LegScalar(0); slice.len()];
+                                            for &t in slice.iter() {
+                                                let hw = home_of_p2(t);
+                                                tmp[offs[hw]] = t;
+                                                offs[hw] += 1;
+                                            }
+                                            slice.copy_from_slice(&tmp[..slice.len()]);
+                                        }
+                                    };
+                                    scatter_p2_tier(
+                                        &mut pass2_tasks[..p2_heavy_len],
+                                        0,
+                                        &sticky.p2_cur,
+                                        &sticky.p2_hi,
+                                    );
+                                    scatter_p2_tier(
+                                        &mut pass2_tasks[p2_heavy_len..n_p2],
+                                        p2_heavy_len,
+                                        &sticky.p2_tail_cur,
+                                        &sticky.p2_tail_hi,
+                                    );
+                                }
+                                merge_done.0.store(true, Ordering::Release);
+                            } else {
+                                while !merge_done.0.load(Ordering::Acquire)
+                                    && !epoch_aborted.0.load(Ordering::Relaxed)
+                                {
+                                    let Some(f_i) = claim_sticky(&sticky.fl_cur, &sticky.fl_hi, w_id) else {
+                                        break;
+                                    };
+                                    let t_fl0 = if diag_p1 { Some(std::time::Instant::now()) } else { None };
+                                    step_flora_chunk(sway_val, f_i);
+                                    if let (Some(ref mut d), Some(tf)) = (&mut local_diag, t_fl0) {
+                                        d.flora_ns += tf.elapsed().as_nanos() as u64;
+                                    }
+                                }
+                            }
+
+                            let t_b2 = if diag_p1 { Some(std::time::Instant::now()) } else { None };
+                            if !barrier2.wait(n_threads, &mut sense2) {
+                                return false;
+                            }
+                            if let (Some(ref mut d), Some(tb)) = (&mut local_diag, t_b2) {
+                                d.b2_wait_ns = tb.elapsed().as_nanos() as u64;
+                            }
+
+                            let ms_ref = unsafe { &*merge_ptr.as_ptr() };
+                            let t_p2w = if diag_p1 && !ms_ref.pass2_tasks.is_empty() {
+                                Some(std::time::Instant::now())
+                            } else {
+                                None
+                            };
+                            let mut p2_heavy_done = false;
+                            let mut p2_ran = false;
+                            while let Some(ti) = if !p2_heavy_done {
+                                if let Some(i) = claim_sticky(&sticky.p2_cur, &sticky.p2_hi, w_id) {
+                                    Some(i)
+                                } else {
+                                    p2_heavy_done = true;
+                                    claim_sticky(&sticky.p2_tail_cur, &sticky.p2_tail_hi, w_id)
+                                }
+                            } else {
+                                claim_sticky(&sticky.p2_tail_cur, &sticky.p2_tail_hi, w_id)
+                            } {
+                                p2_ran = true;
+                                run_p2_task(org_ptr_p1, ti, ms_ref, tls, &mut acc, None);
+                            }
+                            if p2_ran {
+                                if let Some(tw) = t_p2w {
+                                    acc.worker_ns = tw.elapsed().as_nanos() as u64;
+                                }
+                            }
+                            while let Some(f_i) = claim_sticky(&sticky.fl_cur, &sticky.fl_hi, w_id) {
+                                let t_fl0 = if diag_p1 { Some(std::time::Instant::now()) } else { None };
+                                step_flora_chunk(sway_val, f_i);
+                                if let (Some(ref mut d), Some(tf)) = (&mut local_diag, t_fl0) {
+                                    d.flora_ns += tf.elapsed().as_nanos() as u64;
+                                }
+                            }
+                            true
+                        });
+
+                        if !completed || epoch_aborted.0.load(Ordering::Acquire) {
+                            return;
+                        }
+                        p2_slots.write(w_id, acc);
+                        if let (Some(d), Some(ref mx)) = (local_diag, &p1_diag_mutex) {
+                            mx.lock().unwrap().push((w_id, d));
+                        }
+                        abort_guard.disarm();
+                    });
+
+                    if bk_sorted_ok.0.load(Ordering::Acquire) {
+                        diag_bk_opt_fused = diag_bk_opt_atomic.load(Ordering::Relaxed);
+                        let raw_base = stage_a_t0_ns.load(Ordering::Relaxed);
+                        stage_a_base_ns = if raw_base == u64::MAX { 0 } else { raw_base };
+                        n_p1_final = merge_state.n_p1;
+                    } else {
+                        Self::sort_organisms_canonical_slices(organisms, sort_keys, sort_buf);
+                        organisms
+                            .par_chunks(PAR_CHUNK_BK)
+                            .zip(opt_snaps.par_chunks_mut(PAR_CHUNK_BK))
+                            .zip(p1_chunks[..n_bk_chunks].par_iter_mut())
+                            .zip(p1_em[..n_bk_chunks].par_iter_mut())
+                            .enumerate()
+                            .for_each(|(ci, (((ochunk, oschunk), sum_out), em_chunk))| {
+                                bk_scan_chunk(
+                                    ci,
+                                    ochunk,
+                                    oschunk,
+                                    sum_out,
+                                    em_chunk,
+                                    tick,
+                                    diag_p1,
+                                    fuse_vab_xpbd,
+                                    false,
+                                );
+                            });
+                        diag_bk_opt_fused = run_bk_merge(
+                            tick,
+                            n_orgs_p1,
+                            n_bk_chunks,
+                            diag_p1,
+                            fuse_vab_xpbd,
+                            organisms,
+                            &mut opt_snaps,
+                            &mut cell_ranges,
+                            &mut dirty_opt_cells,
+                            &mut em_snaps,
+                            &mut em_ranges,
+                            &mut dirty_em_cells,
+                            &mut active_vision,
+                            &mut active_brains,
+                            &p1_chunks,
+                            &p1_em,
+                            &mut p1_order,
+                            &mut p1_split_slots,
+                            Some((&mut bk_cache, n_home)),
+                        )
+                        .0;
+                        let n_p1_act = p1_order.len();
+                        merge_state.n_p1 = n_p1_act;
+                        n_p1_final = n_p1_act;
+                        let next_p1_fb = CachePaddedAtomicUsize(AtomicUsize::new(0));
+                        let next_p2 = CachePaddedAtomicUsize(AtomicUsize::new(0));
+                        let org_ptr_fb = SyncOrgPtr(organisms.as_mut_ptr());
+                        let sway_fb = sway_slot;
+                        let snaps_fb = SenseSnaps {
+                            opt_snaps: &opt_snaps[..],
+                            cell_ranges: &cell_ranges[..],
+                            em_snaps: &em_snaps[..],
+                            em_ranges: &em_ranges[..],
+                        };
+                        let merge_ptr_fb =
+                            SyncMutPtr(core::ptr::addr_of_mut!(merge_state));
+                        let p1_order_ref_fb = &p1_order[..];
+                        let epoch_aborted_fb = CachePaddedAtomicBool(AtomicBool::new(false));
+                        let barrier1_fb = SpinBarrier::new();
+                        let barrier2_fb = SpinBarrier::new();
+                        let t_fb0 = if diag_p1 { Some(std::time::Instant::now()) } else { None };
+                        rayon::broadcast(|ctx| {
+                            let w_id = ctx.index();
+                            let n_threads = ctx.num_threads().max(1);
+                            let mut abort_guard = EpochAbortGuard::new(
+                                &epoch_aborted_fb.0,
+                                [&barrier1_fb, &barrier2_fb],
+                            );
+                            let mut sense1 = 0usize;
+                            let mut sense2 = 0usize;
+                            let mut local_diag = if diag_p1 {
+                                let mut d = P1WorkerDiag::default();
+                                d.chunk_ns.reserve(16);
+                                if let Some(te) = t_fb0 {
+                                    d.entry_rel_ns = te.elapsed().as_nanos() as u64;
+                                }
+                                Some(d)
+                            } else {
+                                None
+                            };
+                            let mut acc = Pass2WorkerAcc::default();
+
+                            let completed = QUAD_AVX2_SCRATCH.with(|cell| -> bool {
+                                let mut qs_guard = cell.borrow_mut();
+                                let tls = qs_guard.get_or_insert_with(|| Phase5TlsScratch {
+                                    quad: mechanics::QuadAvx2Scratch::new_boxed(),
+                                    start_rel: Box::new(StartRelChunkScratch::default()),
+                                    local_leg_buckets: Vec::with_capacity(16),
+                                    local_pel_buckets: Vec::with_capacity(16),
+                                });
+                                tls.quad.set_prof_enabled(false);
+
+                                let mut marked_active = false;
+                                loop {
+                                    let item = next_p1_fb.0.fetch_add(1, Ordering::Relaxed);
+                                    if item >= n_p1_act {
+                                        break;
+                                    }
+                                    if !marked_active {
+                                        p1_active.0.fetch_add(1, Ordering::Relaxed);
+                                        if let (Some(ref mut d), Some(te)) = (&mut local_diag, t_fb0) {
+                                            d.first_claim_rel_ns = te.elapsed().as_nanos() as u64;
+                                        }
+                                        marked_active = true;
+                                    }
+                                    let task = p1_order_ref_fb[item];
+                                    #[cfg(test)]
+                                    if take_test_p1_panic(
+                                        life_addr,
+                                        TestPanicSite::Block2FallbackEntry,
+                                    ) {
+                                        trigger_test_sysv64_panic();
+                                    }
+                                    run_p1_chunk(org_ptr_fb, snaps_fb, task, tls, &mut local_diag);
+                                    if let Some(ref mut d) = local_diag {
+                                        d.last_chunk_rank = item as u32;
+                                        d.last_chunk_id = task.slot;
+                                        d.last_chunk_ns = d.chunk_ns.last().copied().unwrap_or(0);
+                                    }
+                                }
+                                if marked_active {
+                                    if let (Some(ref mut d), Some(te)) = (&mut local_diag, t_fb0) {
+                                        d.p1_end_rel_ns = te.elapsed().as_nanos() as u64;
+                                    }
+                                    p1_active.0.fetch_sub(1, Ordering::Release);
+                                }
+                                while p1_active.0.load(Ordering::Acquire) > 0
+                                    && !epoch_aborted_fb.0.load(Ordering::Relaxed)
+                                {
+                                    let Some(f_i) = claim_sticky(&sticky.fl_cur, &sticky.fl_hi, w_id) else {
+                                        break;
+                                    };
+                                    let t_fl0 = if diag_p1 { Some(std::time::Instant::now()) } else { None };
+                                    step_flora_chunk(sway_fb, f_i);
+                                    if let (Some(ref mut d), Some(tf)) = (&mut local_diag, t_fl0) {
+                                        d.flora_ns += tf.elapsed().as_nanos() as u64;
+                                    }
+                                }
+
+                                let t_b1 = if diag_p1 { Some(std::time::Instant::now()) } else { None };
+                                if !barrier1_fb.wait(n_threads, &mut sense1) {
+                                    return false;
+                                }
+                                if let (Some(ref mut d), Some(tb)) = (&mut local_diag, t_b1) {
+                                    d.b1_wait_ns = tb.elapsed().as_nanos() as u64;
+                                }
+
+                                if w_id == 0 {
+                                    unsafe {
+                                        (&mut *merge_ptr_fb.as_ptr()).run(use_quad, track_strokes);
+                                    }
+                                    merge_done.0.store(true, Ordering::Release);
+                                } else {
+                                    while !merge_done.0.load(Ordering::Acquire)
+                                        && !epoch_aborted_fb.0.load(Ordering::Relaxed)
+                                    {
+                                        let Some(f_i) = claim_sticky(&sticky.fl_cur, &sticky.fl_hi, w_id) else {
+                                            break;
+                                        };
+                                        let t_fl0 = if diag_p1 { Some(std::time::Instant::now()) } else { None };
+                                        step_flora_chunk(sway_fb, f_i);
+                                        if let (Some(ref mut d), Some(tf)) = (&mut local_diag, t_fl0) {
+                                            d.flora_ns += tf.elapsed().as_nanos() as u64;
+                                        }
+                                    }
+                                }
+
+                                let t_b2 = if diag_p1 { Some(std::time::Instant::now()) } else { None };
+                                if !barrier2_fb.wait(n_threads, &mut sense2) {
+                                    return false;
+                                }
+                                if let (Some(ref mut d), Some(tb)) = (&mut local_diag, t_b2) {
+                                    d.b2_wait_ns = tb.elapsed().as_nanos() as u64;
+                                }
+
+                                let ms_ref = unsafe { &*merge_ptr_fb.as_ptr() };
+                                let n_p2 = ms_ref.pass2_tasks.len();
+                                if next_p2.0.load(Ordering::Relaxed) < n_p2 {
+                                    let t_p2w = if diag_p1 { Some(std::time::Instant::now()) } else { None };
+                                    loop {
+                                        let ti = next_p2.0.fetch_add(1, Ordering::Relaxed);
+                                        if ti >= n_p2 {
+                                            break;
+                                        }
+                                        run_p2_task(org_ptr_fb, ti, ms_ref, tls, &mut acc, None);
+                                    }
+                                    if let Some(tw) = t_p2w {
+                                        acc.worker_ns = tw.elapsed().as_nanos() as u64;
+                                    }
+                                }
+                                while let Some(f_i) = claim_sticky(&sticky.fl_cur, &sticky.fl_hi, w_id) {
+                                    let t_fl0 = if diag_p1 { Some(std::time::Instant::now()) } else { None };
+                                    step_flora_chunk(sway_fb, f_i);
+                                    if let (Some(ref mut d), Some(tf)) = (&mut local_diag, t_fl0) {
+                                        d.flora_ns += tf.elapsed().as_nanos() as u64;
+                                    }
+                                }
+                                true
+                            });
+
+                            if !completed || epoch_aborted_fb.0.load(Ordering::Acquire) {
+                                return;
+                            }
+                            p2_slots.write(w_id, acc);
+                            if let (Some(d), Some(ref mx)) = (local_diag, &p1_diag_mutex) {
+                                mx.lock().unwrap().push((w_id, d));
+                            }
+                            abort_guard.disarm();
+                        });
+                    }
+                } else if fuse_xpbd_epoch {
+                    let n_p1 = p1_order.len();
+                    n_p1_final = n_p1;
+                    let n_flora = if has_flora {
+                        sway_slot.len.div_ceil(PAR_CHUNK_FLORA)
+                    } else {
+                        0
+                    };
+                    let total_items = n_p1 + n_flora;
                     if total_items > 0 {
+                        let org_ptr_p1 = SyncOrgPtr(organisms.as_mut_ptr());
+                        let sway_val = sway_slot;
+                        let snaps = SenseSnaps {
+                            opt_snaps: &opt_snaps[..],
+                            cell_ranges: &cell_ranges[..],
+                            em_snaps: &em_snaps[..],
+                            em_ranges: &em_ranges[..],
+                        };
+                        let p1_order_ref = &p1_order[..];
                         let next_p1 = CachePaddedAtomicUsize(AtomicUsize::new(0));
                         let p1_active = CachePaddedAtomicUsize(AtomicUsize::new(0));
                         let next_flora = CachePaddedAtomicUsize(AtomicUsize::new(0));
@@ -15599,12 +17649,15 @@ impl Life {
                         let merge_done = CachePaddedAtomicBool(AtomicBool::new(false));
                         let barrier1 = SpinBarrier::new();
                         let barrier2 = SpinBarrier::new();
-                        let merge_ptr = SyncMutPtr(&mut merge_state as *mut StageBMergeState<'_>);
+                        let epoch_aborted = CachePaddedAtomicBool(AtomicBool::new(false));
+                        let merge_ptr = SyncMutPtr(core::ptr::addr_of_mut!(merge_state));
                         let t_epoch0 = if diag_p1 { Some(std::time::Instant::now()) } else { None };
 
                         rayon::broadcast(|ctx| {
                             let w_id = ctx.index();
                             let n_threads = ctx.num_threads().max(1);
+                            let mut abort_guard =
+                                EpochAbortGuard::new(&epoch_aborted.0, [&barrier1, &barrier2]);
                             let mut sense1 = 0usize;
                             let mut sense2 = 0usize;
                             let mut local_diag = if diag_p1 {
@@ -15619,7 +17672,7 @@ impl Life {
                             };
                             let mut acc = Pass2WorkerAcc::default();
 
-                            QUAD_AVX2_SCRATCH.with(|cell| {
+                            let completed = QUAD_AVX2_SCRATCH.with(|cell| -> bool {
                                 let mut qs_guard = cell.borrow_mut();
                                 let tls = qs_guard.get_or_insert_with(|| Phase5TlsScratch {
                                     quad: mechanics::QuadAvx2Scratch::new_boxed(),
@@ -15643,11 +17696,15 @@ impl Life {
                                         }
                                         marked_active = true;
                                     }
-                                    let chunk_i = p1_order_ref[item].1 as usize;
-                                    run_p1_chunk(chunk_i, tls, &mut local_diag);
+                                    let task = p1_order_ref[item];
+                                    #[cfg(test)]
+                                    if take_test_p1_panic(life_addr, TestPanicSite::Block3XpbdEntry) {
+                                        trigger_test_sysv64_panic();
+                                    }
+                                    run_p1_chunk(org_ptr_p1, snaps, task, tls, &mut local_diag);
                                     if let Some(ref mut d) = local_diag {
                                         d.last_chunk_rank = item as u32;
-                                        d.last_chunk_id = chunk_i as u32;
+                                        d.last_chunk_id = task.slot;
                                         d.last_chunk_ns = d.chunk_ns.last().copied().unwrap_or(0);
                                     }
                                 }
@@ -15659,20 +17716,23 @@ impl Life {
                                 }
                                 while p1_active.0.load(Ordering::Acquire) > 0
                                     && next_flora.0.load(Ordering::Relaxed) < n_flora
+                                    && !epoch_aborted.0.load(Ordering::Relaxed)
                                 {
                                     let f_i = next_flora.0.fetch_add(1, Ordering::Relaxed);
                                     if f_i >= n_flora {
                                         break;
                                     }
                                     let t_fl0 = if diag_p1 { Some(std::time::Instant::now()) } else { None };
-                                    step_flora_chunk(f_i);
+                                    step_flora_chunk(sway_val, f_i);
                                     if let (Some(ref mut d), Some(tf)) = (&mut local_diag, t_fl0) {
                                         d.flora_ns += tf.elapsed().as_nanos() as u64;
                                     }
                                 }
 
                                 let t_b1 = if diag_p1 { Some(std::time::Instant::now()) } else { None };
-                                barrier1.wait(n_threads, &mut sense1);
+                                if !barrier1.wait(n_threads, &mut sense1) {
+                                    return false;
+                                }
                                 if let (Some(ref mut d), Some(tb)) = (&mut local_diag, t_b1) {
                                     d.b1_wait_ns = tb.elapsed().as_nanos() as u64;
                                 }
@@ -15686,7 +17746,9 @@ impl Life {
                                     }
                                     merge_done.0.store(true, Ordering::Release);
                                 } else {
-                                    while !merge_done.0.load(Ordering::Acquire) {
+                                    while !merge_done.0.load(Ordering::Acquire)
+                                        && !epoch_aborted.0.load(Ordering::Relaxed)
+                                    {
                                         if next_flora.0.load(Ordering::Relaxed) >= n_flora {
                                             break;
                                         }
@@ -15695,7 +17757,7 @@ impl Life {
                                             break;
                                         }
                                         let t_fl0 = if diag_p1 { Some(std::time::Instant::now()) } else { None };
-                                        step_flora_chunk(f_i);
+                                        step_flora_chunk(sway_val, f_i);
                                         if let (Some(ref mut d), Some(tf)) = (&mut local_diag, t_fl0) {
                                             d.flora_ns += tf.elapsed().as_nanos() as u64;
                                         }
@@ -15703,7 +17765,9 @@ impl Life {
                                 }
 
                                 let t_b2 = if diag_p1 { Some(std::time::Instant::now()) } else { None };
-                                barrier2.wait(n_threads, &mut sense2);
+                                if !barrier2.wait(n_threads, &mut sense2) {
+                                    return false;
+                                }
                                 if let (Some(ref mut d), Some(tb)) = (&mut local_diag, t_b2) {
                                     d.b2_wait_ns = tb.elapsed().as_nanos() as u64;
                                 }
@@ -15719,7 +17783,7 @@ impl Life {
                                         if ti >= n_p2 {
                                             break;
                                         }
-                                        run_p2_task(ti, ms_ref, tls, &mut acc, None);
+                                        run_p2_task(org_ptr_p1, ti, ms_ref, tls, &mut acc, None);
                                     }
                                     if let Some(tw) = t_p2w {
                                         acc.worker_ns = tw.elapsed().as_nanos() as u64;
@@ -15731,20 +17795,42 @@ impl Life {
                                         break;
                                     }
                                     let t_fl0 = if diag_p1 { Some(std::time::Instant::now()) } else { None };
-                                    step_flora_chunk(f_i);
+                                    step_flora_chunk(sway_val, f_i);
                                     if let (Some(ref mut d), Some(tf)) = (&mut local_diag, t_fl0) {
                                         d.flora_ns += tf.elapsed().as_nanos() as u64;
                                     }
                                 }
+                                true
                             });
 
+                            if !completed || epoch_aborted.0.load(Ordering::Acquire) {
+                                return;
+                            }
                             p2_slots.write(w_id, acc);
                             if let (Some(d), Some(ref mx)) = (local_diag, &p1_diag_mutex) {
                                 mx.lock().unwrap().push((w_id, d));
                             }
+                            abort_guard.disarm();
                         });
                     }
                 } else {
+                    let n_p1 = p1_order.len();
+                    n_p1_final = n_p1;
+                    let n_flora = if has_flora {
+                        sway_slot.len.div_ceil(PAR_CHUNK_FLORA)
+                    } else {
+                        0
+                    };
+                    let total_items = n_p1 + n_flora;
+                    let org_ptr_p1 = SyncOrgPtr(organisms.as_mut_ptr());
+                    let sway_val = sway_slot;
+                    let snaps = SenseSnaps {
+                        opt_snaps: &opt_snaps[..],
+                        cell_ranges: &cell_ranges[..],
+                        em_snaps: &em_snaps[..],
+                        em_ranges: &em_ranges[..],
+                    };
+                    let p1_order_ref = &p1_order[..];
                     let next_item = AtomicUsize::new(0);
                     let flora_ns_acc = AtomicU64::new(0);
                     p1_total_ns = {
@@ -15785,8 +17871,7 @@ impl Life {
                                         }
                                         if item < n_p1 {
                                             ran_p1 = true;
-                                            let chunk_i = p1_order_ref[item].1 as usize;
-                                            run_p1_chunk(chunk_i, tls, &mut local_diag);
+                                            run_p1_chunk(org_ptr_p1, snaps, p1_order_ref[item], tls, &mut local_diag);
                                         } else {
                                             if ran_p1 && !recorded_p1_end {
                                                 if let (Some(ref mut d), Some(te)) = (&mut local_diag, t_epoch0) {
@@ -15796,7 +17881,7 @@ impl Life {
                                             }
                                             let t_fl0 = if prof_xpbd || diag_p1 { Some(std::time::Instant::now()) } else { None };
                                             let f_i = item - n_p1;
-                                            step_flora_chunk(f_i);
+                                            step_flora_chunk(sway_val, f_i);
                                             if let Some(tf) = t_fl0 {
                                                 let dt_ns = tf.elapsed().as_nanos() as u64;
                                                 if prof_xpbd {
@@ -15899,7 +17984,7 @@ impl Life {
                                         if ti >= n_p2 {
                                             break;
                                         }
-                                        run_p2_task(ti, ms_ref, tls, &mut acc, local_p2_prof.as_mut());
+                                        run_p2_task(org_ptr_p1, ti, ms_ref, tls, &mut acc, local_p2_prof.as_mut());
                                     }
                                     if let Some(ref mut lp) = local_p2_prof {
                                         accumulate_quad_prof(
@@ -16165,6 +18250,12 @@ impl Life {
             any_crossed = local_any_crossed_p2;
             self.scratch_p5_pass1 = pass1_out;
             self.scratch_p1_order = p1_order;
+            self.scratch_p1_split = p1_split_slots;
+            self.scratch_epoch_sticky = epoch_sticky_slot;
+            self.scratch_p1_chunks = p1_chunks;
+            self.scratch_p1_em = p1_em;
+            self.scratch_dirty_opt_cells = dirty_opt_cells;
+            self.scratch_dirty_em_cells = dirty_em_cells;
             self.scratch_p5_leg_all = leg_all;
             self.scratch_p5_pel_all = pel_all;
             self.scratch_p5_leg_octs = leg_octs;
@@ -16182,7 +18273,7 @@ impl Life {
             self.scratch_base_uv = base_uv;
             if prof_xpbd {
                 let mut tick_prof = XpbdBreakdown::default();
-                for p1 in &self.scratch_p5_pass1[..n_p1] {
+                for p1 in &self.scratch_p5_pass1[..n_p1_final] {
                     tick_prof.add_from(&p1.xpbd_prof);
                 }
                 tick_prof.add_from(&p2_prof_acc);
@@ -16195,6 +18286,9 @@ impl Life {
             }
             if diag_p1 {
                 self.profile_p1_diag.ticks += 1;
+                if fuse_bk_epoch {
+                    self.profile_p1_diag.bk_opt_snap_orgs += diag_bk_opt_fused;
+                }
                 if fuse_vab_xpbd {
                     self.profile_p1_diag.fuse_vab_xpbd_ticks += 1;
                 }
@@ -16223,26 +18317,28 @@ impl Life {
                             self.profile_p1_diag.p1_flora_worker_ns[w_i] += wd.flora_ns;
                         }
                         if wd.p1_end_rel_ns > 0 {
+                            let fc_rel = wd.first_claim_rel_ns.saturating_sub(stage_a_base_ns);
+                            let end_rel = wd.p1_end_rel_ns.saturating_sub(stage_a_base_ns);
                             sum_entry += wd.entry_rel_ns;
                             if wd.entry_rel_ns > max_entry {
                                 max_entry = wd.entry_rel_ns;
                             }
-                            sum_fc += wd.first_claim_rel_ns;
-                            if wd.first_claim_rel_ns > max_fc {
-                                max_fc = wd.first_claim_rel_ns;
+                            sum_fc += fc_rel;
+                            if fc_rel > max_fc {
+                                max_fc = fc_rel;
                             }
                             sum_busy += wd.p1_ns;
                             if wd.p1_ns > max_busy {
                                 max_busy = wd.p1_ns;
                             }
-                            if wd.p1_end_rel_ns > max_p1_end {
-                                max_p1_end = wd.p1_end_rel_ns;
+                            if end_rel > max_p1_end {
+                                max_p1_end = end_rel;
                                 finisher_entry = wd.entry_rel_ns;
                                 finisher_busy = wd.p1_ns;
                                 finisher_rank = u64::from(wd.last_chunk_rank);
                                 finisher_last_chunk_ns = wd.last_chunk_ns;
                             }
-                            sum_p1_end += wd.p1_end_rel_ns;
+                            sum_p1_end += end_rel;
                             active_p1_cnt += 1;
                         }
                         sum_b1 += wd.b1_wait_ns;
@@ -16305,10 +18401,21 @@ impl Life {
             if any_land {
                 for o in &mut self.organisms {
                     let Some(state) = &mut o.land else { continue };
+                    let old_bio = o.biomass;
                     let (cause, spent, oxidized) =
                         state.step(&mut o.biomass, &mut o.atp_uj, &o.expr, ledger);
+                    if oxidized > 0 && old_bio > 0 {
+                        let source = (o.autotrophic_stock / old_bio as f64).clamp(0.0, 1.0)
+                            * oxidized as f64;
+                        o.autotrophic_stock =
+                            (o.autotrophic_stock - source).clamp(0.0, o.biomass.max(0) as f64);
+                        self.autotrophic_respired += source;
+                    } else {
+                        o.autotrophic_stock =
+                            o.autotrophic_stock.clamp(0.0, o.biomass.max(0) as f64);
+                    }
+                    o.oxidized += oxidized as u64;
                     self.respired += oxidized as u64;
-                    self.autotrophic_respired += oxidized as f64;
                     self.spent_uj += spent as i128;
                     self.respiratory_heat_uj += land::heat(oxidized);
                     o.position[0] = state.displacement_m;
@@ -16376,6 +18483,7 @@ impl Life {
                             o.cell % CELLS,
                             o.biomass,
                         );
+                        self.labile_grad_dirty = true;
                         self.pending_death_origins.insert(o.id, dead_origin);
                         Self::push_death_in_place(
                             &mut self.recent_deaths,
@@ -16406,12 +18514,26 @@ impl Life {
                 self.organisms.retain(|o| o.biomass > 0);
             }
 
+            if any_land
+                || any_zero_bio
+                || land_dead
+                || any_crossed
+                || any_vocal_written.load(Ordering::Relaxed)
+                || tick % 8 == 0
+            {
+                bk_cache.valid = false;
+            } else {
+                bk_cache.last_tick = tick;
+            }
+            self.scratch_bk_cache = bk_cache;
+
             if tick % 8 == 0 {
-                self.ecology_step_env_inner(tick, ledger, cells, !any_crossed);
+                self.ecology_step_env_inner(tick, ledger, cells, !any_crossed, env_unchanged);
                 self.orgs_sorted_hint = true;
             } else if any_crossed {
                 self.orgs_sorted_hint = false;
             }
+            self.labile_patches_clean_tick = Some(tick);
         }
     }
 
@@ -16441,13 +18563,31 @@ impl Life {
         &mut self,
     ) -> Vec<(DeathRecord, Option<([f64; 3], f64)>)> {
         let recs = std::mem::take(&mut self.pending_deaths);
-        let mut origins = std::mem::take(&mut self.pending_death_origins);
+        let origins = &mut self.pending_death_origins;
         recs.into_iter()
             .map(|r| {
                 let orig = origins.remove(&r.id);
                 (r, orig)
             })
             .collect()
+    }
+
+    pub fn restore_pending_deaths_with_origins(
+        &mut self,
+        items: Vec<(DeathRecord, Option<([f64; 3], f64)>)>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let tail = std::mem::take(&mut self.pending_deaths);
+        self.pending_deaths.reserve(items.len() + tail.len());
+        for (rec, origin_opt) in items {
+            if let Some(orig) = origin_opt {
+                self.pending_death_origins.insert(rec.id, orig);
+            }
+            self.pending_deaths.push(rec);
+        }
+        self.pending_deaths.extend(tail);
     }
 
     pub fn record_display_death(&mut self, rec: DeathRecord) {
@@ -16467,7 +18607,7 @@ impl Life {
     #[cfg(test)]
     fn ecology_step_env(&mut self, tick: u64, ledger: &mut Ledger, cells: &[EnvCell]) {
         self.ensure_labile_patches();
-        self.ecology_step_env_inner(tick, ledger, cells, false);
+        self.ecology_step_env_inner(tick, ledger, cells, false, false);
     }
 
     fn ecology_step_env_inner(
@@ -16476,6 +18616,7 @@ impl Life {
         ledger: &mut Ledger,
         cells: &[EnvCell],
         already_sorted: bool,
+        _env_unchanged: bool,
     ) {
         {
             let _span = tracing::trace_span!("bookkeeping").entered();
@@ -17025,7 +19166,7 @@ impl Life {
         let mut tau_col = std::mem::take(&mut self.scratch_tau_col);
         let mut tau_grad = std::mem::take(&mut self.scratch_tau_grad);
         let mut det_grad = std::mem::take(&mut self.scratch_det_grad);
-        ensure_wet_grad_stencil(
+        let eco_stencil_rebuilt = ensure_wet_grad_stencil(
             cells,
             &mut self.wet_grad_mask,
             &mut self.scratch_elev_bits,
@@ -17033,6 +19174,15 @@ impl Life {
             &mut self.wet_grad_len,
             &mut self.max_nb_elev_m,
         );
+        let eco_sea_changed = !_env_unchanged
+            && (self.scratch_sea_bits.len() != CELLS
+                || (0..CELLS).any(|c| cells[c].sea_level_m.to_bits() != self.scratch_sea_bits[c]));
+        if eco_stencil_rebuilt {
+            self.scratch_uv_bits.clear();
+        }
+        if eco_stencil_rebuilt || eco_sea_changed {
+            self.canopy_geom_epoch = self.canopy_geom_epoch.wrapping_add(1);
+        }
         let mut col_tau_bins = std::mem::take(&mut self.scratch_col_tau_bins);
         let mut cell_transmittance = std::mem::take(&mut self.cell_transmittance);
         let mut col_rad_balance = std::mem::take(&mut self.scratch_col_rad_balance);
@@ -17064,6 +19214,7 @@ impl Life {
                 Some(&mut org_photons),
                 Some(&mut flora_photons),
                 &mut canopy_scratch,
+                Some(self.canopy_geom_epoch),
             );
         }
         self.scratch_eco_org_ranges = eco_org_ranges;
@@ -17715,27 +19866,32 @@ impl Life {
 
         let n_orgs_p6 = self.organisms.len();
         let mut cell_usable = std::mem::take(&mut self.scratch_cell_usable);
-        cell_usable.resize(CELLS, 0.0);
+        let usable_temp_bits = &mut self.scratch_cell_usable_temp_bits;
+        if cell_usable.len() != CELLS || usable_temp_bits.len() != CELLS {
+            cell_usable.resize(CELLS, 0.0);
+            usable_temp_bits.clear();
+            usable_temp_bits.resize(CELLS, u64::MAX);
+        }
         {
             let eco_ranges_ref = &self.scratch_eco_org_ranges;
-            cell_usable.par_chunks_mut(64).enumerate().for_each(|(ci, dst_c)| {
-                let base = ci * 64;
-                for (off, dst) in dst_c.iter_mut().enumerate() {
-                    let c = base + off;
-                    let (os, oe) = eco_ranges_ref[c];
-                    if os >= oe {
-                        continue;
-                    }
-                    let env = &cells[c];
-                    let temp = if env.is_vent {
-                        env.vent_temp_k
-                    } else {
-                        env.temperature_k
-                    };
-                    let dt_k = (temp - 291.0) / 23.0;
-                    *dst = libm::exp(-(dt_k * dt_k)).clamp(0.0, 1.0);
+            for c in 0..CELLS {
+                let (os, oe) = eco_ranges_ref[c];
+                if os >= oe {
+                    continue;
                 }
-            });
+                let env = &cells[c];
+                let temp = if env.is_vent {
+                    env.vent_temp_k
+                } else {
+                    env.temperature_k
+                };
+                let tb = temp.to_bits();
+                if !temp.is_finite() || usable_temp_bits[c] != tb {
+                    let dt_k = (temp - 291.0) / 23.0;
+                    cell_usable[c] = libm::exp(-(dt_k * dt_k)).clamp(0.0, 1.0);
+                    usable_temp_bits[c] = tb;
+                }
+            }
         }
         let mut eco_prep = std::mem::take(&mut self.scratch_eco_prep);
         eco_prep.resize(n_orgs_p6, EcoPrep::default());
@@ -20250,13 +22406,16 @@ impl Life {
                             let c = o.cell % CELLS;
                             let env = cells[c];
                             o.nodes += 1;
-                            if !o.mechanics.pos.is_empty() {
+                            let pre_len = o.mechanics.pos.len();
+                            if pre_len > 0 {
                                 o.sync_mechanics_on_terrain(
                                     local_water_current_3d(&env, o.position[2]),
                                     env.elevation_m >= env.sea_level_m,
                                 );
                             }
-                            o.refresh_biomech_cache();
+                            if pre_len == 0 || o.mechanics.pos.len() == pre_len {
+                                o.refresh_biomech_cache();
+                            }
                             o.atp_uj -= SYNTHESIS_COST_UJ;
                             spent += SYNTHESIS_COST_UJ;
                             grown += 1;
@@ -21032,6 +23191,7 @@ impl Life {
         self.scratch_tau_grad = tau_grad;
         self.scratch_det_grad = det_grad;
         self.canopy_cache_valid = !canopy_dirty_after_rad;
+        self.labile_grad_dirty = true;
         self.npp_last_interval =
             (self.gross_fixed - before) as f64 - (self.autotrophic_respired - resp_before);
         self.gross_photo_last_interval = self.photo_carbon - photo_before;
@@ -22465,7 +24625,7 @@ mod competition_tests {
             org.action_vec[0] = drive;
             org.fluid_slip_ms = 0.035;
             life.organisms.push(org);
-            life.ecology_step_env_inner(8, &mut led, &env, true);
+            life.ecology_step_env_inner(8, &mut led, &env, true, false);
             (life.photo_carbon as f64 + life.organisms[0].fix_residue[0]).to_bits()
         };
         assert_eq!(run_fixed_slip_motor(0.0, 0.0), run_fixed_slip_motor(0.85, 0.85));
@@ -23898,7 +26058,7 @@ mod competition_tests {
 
             life.organisms.push(pred);
             life.organisms.push(prey);
-            life.ecology_step_env_inner(8, &mut led, &env, false);
+            life.ecology_step_env_inner(8, &mut led, &env, false, false);
             (
                 life.pred_contacts,
                 life.pred_bites,
@@ -28356,7 +30516,7 @@ mod competition_tests {
                 org.fluid_slip_ms = fluid_slip;
                 life.organisms.push(org);
             }
-            life.ecology_step_env_inner(8, &mut led, &env, true);
+            life.ecology_step_env_inner(8, &mut led, &env, true, false);
             (
                 life.photo_carbon,
                 life.organisms[0].fixed,
@@ -37195,7 +39355,8 @@ mod competition_tests {
                         std::slice::from_raw_parts(sway.coeffs_ptr, sway.coeffs_len),
                     )
                 };
-                if simd4::avx2_available() {
+                #[cfg(target_arch = "x86_64")]
+                let ran_hot_avx2 = if simd4::avx2_available() {
                     unsafe {
                         simd4::step_modal_flora_hot_chunk_avx2(
                             hot_c,
@@ -37207,7 +39368,13 @@ mod competition_tests {
                             dt,
                         );
                     }
+                    true
                 } else {
+                    false
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let ran_hot_avx2 = false;
+                if !ran_hot_avx2 {
                     simd4::step_modal_flora_hot_chunk_scalar(
                         hot_c,
                         meta_c,
@@ -37259,5 +39426,1132 @@ mod competition_tests {
         ref_items[0].anchor_pos[2] -= 0.01;
         assert!(!fv_scalar.sway_dirty);
         assert_eq!(ser_raw_bytes(&fv_scalar), ser_raw_bytes(&ref_items));
+    }
+
+    #[test]
+    fn cached_bk_layout_bit_exact_with_uncached_multi_tick() {
+        let sg = geo_sphere();
+        let mut led_fast = inventory();
+        let mut life_fast = Life::new(620, &mut led_fast);
+        life_fast.mutations_enabled = false;
+        let ob: i64 = life_fast.organisms.iter().map(|o| o.biomass).sum();
+        if ob > 0 {
+            led_fast
+                .transfer(Pool::Living, Pool::Detritus, Species::Organic, ob)
+                .unwrap();
+        }
+        life_fast.organisms.clear();
+        let mut env = sphere::default_env_cells(0.0, 291.0);
+        for e in &mut env {
+            e.par = 0.8;
+            e.current_uv = [0.02, -0.01];
+        }
+        let c0 = sg.default_shelf_cells[0];
+        let c1 = sg.default_shelf_cells[1];
+        let c2 = sg.default_shelf_cells[2];
+        let g = eight_form_fixtures()[1].1.clone();
+        // Mix multi-org cells across all 4 `(id + tick) % 4` viewer phases, plus a singleton cell.
+        let setups = [
+            (c0, 4u64, [0.0, 0.0, -2.0]),
+            (c0, 5u64, [0.08, 0.0, -2.0]),
+            (c0, 6u64, [0.0, 0.08, -2.0]),
+            (c0, 7u64, [0.08, 0.08, -2.0]),
+            (c1, 8u64, [0.0, 0.0, -2.0]),
+            (c1, 10u64, [0.12, 0.0, -2.0]),
+            (c2, 11u64, [0.0, 0.0, -2.0]),
+        ];
+        for (cell, id, pos) in setups {
+            let m = Reaction::Photosynthesis.react(&mut led_fast, 80).unwrap();
+            let mut o = Organism::born(id, 0, 0, 0, 1, g.clone(), cell, pos, m, 250_000);
+            o.nodes = 6.min(o.graph.nodes.len());
+            o.mechanics = Mechanics::from_graph(&o.graph, pos);
+            o.expr.neural = if id == 10 { 0.06 } else { 0.0 };
+            o.brain.w_reflex = [[0.0; brain::N_AFF]; brain::N_ACT];
+            o.brain.w_act = [[0.0; brain::N_LAT]; brain::N_ACT];
+            o.action_vec = [0.65, 0.05, 0.0, 0.0];
+            life_fast.organisms.push(o);
+        }
+        life_fast.next_id = 100;
+
+        let mut life_slow = life_fast.clone();
+        let mut led_slow = led_fast.clone();
+        life_slow.disable_xpbd_epoch_fuse = true;
+
+        for t in 1u64..=20 {
+            if t == 6 {
+                for l in [&mut life_fast, &mut life_slow] {
+                    if let Some(o10) = l.organisms.iter_mut().find(|o| o.id == 10) {
+                        o10.brain.w_reflex[3][0] = 2.0; // triggers `(10 + 6) % 16 == 0` vocalization via `u_aff[0] = 1.0`
+                    }
+                }
+            }
+            if t == 9 {
+                for l in [&mut life_fast, &mut life_slow] {
+                    if let Some(o10) = l.organisms.iter_mut().find(|o| o.id == 10) {
+                        o10.brain.w_reflex[3][0] = 0.0;
+                        o10.action_vec[3] = 0.0;
+                        o10.vocal_power_w = 0.0;
+                    }
+                }
+            }
+            if t == 12 {
+                // Force cell crossing mid-window so Crossing invalidates cache cleanly.
+                life_fast.organisms[0].position[0] = 3.5;
+                life_slow.organisms[0].position[0] = 3.5;
+            }
+            life_fast.tick_with_env_hint(t, &mut led_fast, &env, true);
+            life_slow.tick_with_env_hint(t, &mut led_slow, &env, true);
+
+            if matches!(t, 1..=5 | 9..=11 | 13..=15 | 17..=20) {
+                assert!(life_fast.scratch_bk_cache.valid, "tick {t}: bk cache should be valid");
+            }
+            if t == 6 {
+                let v10 = life_fast
+                    .organisms
+                    .iter()
+                    .find(|o| o.id == 10)
+                    .map_or(0.0, |o| o.vocal_power_w);
+                assert!(v10 > 0.0, "expected organism 10 to vocalize on tick 6");
+                assert!(!life_fast.scratch_bk_cache.valid, "vocal write must invalidate bk cache");
+            }
+            if t == 7 || t == 8 || t == 12 || t == 16 {
+                assert!(!life_fast.scratch_bk_cache.valid, "tick {t}: bk cache must be invalidated");
+            }
+
+            assert_eq!(life_fast.organisms.len(), life_slow.organisms.len(), "tick {t}");
+            for (a, b) in life_fast.organisms.iter().zip(life_slow.organisms.iter()) {
+                assert_eq!(a.id, b.id, "tick {t}");
+                assert_eq!(a.cell, b.cell, "tick {t}");
+                assert_eq!(a.atp_uj, b.atp_uj, "tick {t}");
+                assert_eq!(a.vocal_power_w.to_bits(), b.vocal_power_w.to_bits(), "tick {t}");
+                for d in 0..3 {
+                    assert_eq!(a.position[d].to_bits(), b.position[d].to_bits(), "tick {t} pos[{d}]");
+                }
+                assert_eq!(
+                    a.brain.last_sense.eye_hexels,
+                    b.brain.last_sense.eye_hexels,
+                    "tick {t} eye_hexels"
+                );
+            }
+            assert_eq!(led_fast.totals(), led_slow.totals(), "tick {t} ledger");
+        }
+    }
+
+    #[test]
+    fn labile_patches_fast_clean_bit_exact() {
+        let mut led_fast = inventory();
+        let mut life_fast = Life::new(9021, &mut led_fast);
+        life_fast.organisms.clear();
+        let sg = geo_sphere();
+        let c0 = sg.default_shelf_cells[0];
+        let mut env = vec![EnvCell::default(); CELLS];
+        for c in 0..CELLS {
+            env[c].elevation_m = -4.0;
+            env[c].sea_level_m = 0.0;
+            env[c].par = 1.0;
+            env[c].temperature_k = 291.0;
+            env[c].local_o2_umol = 1_000_000 / CELLS as i64;
+            env[c].local_co2_umol = 1_000_000 / CELLS as i64;
+            env[c].local_h2s_umol = 1_000_000 / CELLS as i64;
+            env[c].local_np_umol = 1_000_000 / CELLS as i64;
+        }
+        let g = eight_form_fixtures()[1].1.clone();
+        for k in 0..4u64 {
+            let m = Reaction::Photosynthesis.react(&mut led_fast, 60).unwrap();
+            let mut o = Organism::born(k + 1, 0, 0, 0, 1, g.clone(), c0, [0.05 * k as f64, 0.0, -3.5], m, 120_000);
+            o.nodes = 5.min(o.graph.nodes.len());
+            o.mechanics = Mechanics::from_graph(&o.graph, o.position);
+            life_fast.organisms.push(o);
+        }
+        life_fast.next_id = 100;
+
+        let mut life_slow = life_fast.clone();
+        let mut led_slow = led_fast.clone();
+
+        for t in 1u64..=20 {
+            if t == 5 {
+                let d0 = Reaction::Photosynthesis.react(&mut led_fast, 40).unwrap();
+                ledger_transfer_detritus_for_test(&mut led_fast, d0);
+                life_fast.deposit_bed_detritus(c0, d0);
+                let d1 = Reaction::Photosynthesis.react(&mut led_slow, 40).unwrap();
+                ledger_transfer_detritus_for_test(&mut led_slow, d1);
+                life_slow.deposit_bed_detritus(c0, d1);
+            }
+            if t == 11 {
+                life_fast.set_cell_labile_at(c0, 12);
+                life_slow.set_cell_labile_at(c0, 12);
+            }
+            if t == 14 {
+                life_fast.zero_cell_labile_at(c0);
+                life_slow.zero_cell_labile_at(c0);
+            }
+            if t == 17 {
+                life_fast.invalidate_labile_patches();
+            }
+
+            life_fast.tick_with_env_hint(t, &mut led_fast, &env, true);
+            life_slow.tick_with_env_hint(t, &mut led_slow, &env, false);
+
+            for c in 0..CELLS {
+                let bed = (life_fast.cell_detritus[c] - life_fast.cell_pom[c]).max(0);
+                let psum: i64 = life_fast.cell_labile_patches[c].iter().sum();
+                assert_eq!(life_fast.cell_labile[c], psum, "tick {t} cell {c} sum");
+                assert!(psum >= 0 && psum <= bed.min(LABILE_CAP_UMOL), "tick {t} cell {c} bounds");
+                assert!(
+                    life_fast.cell_labile_patches[c].iter().all(|&p| (0..=PATCH_CAP).contains(&p)),
+                    "tick {t} cell {c} patch cap"
+                );
+            }
+            assert_eq!(life_fast.cell_detritus, life_slow.cell_detritus, "tick {t} detritus");
+            assert_eq!(life_fast.cell_pom, life_slow.cell_pom, "tick {t} pom");
+            assert_eq!(life_fast.cell_labile, life_slow.cell_labile, "tick {t} labile");
+            assert_eq!(life_fast.cell_labile_patches, life_slow.cell_labile_patches, "tick {t} patches");
+            assert_eq!(life_fast.scratch_det_grad, life_slow.scratch_det_grad, "tick {t} det_grad");
+            assert_eq!(life_fast.organisms.len(), life_slow.organisms.len(), "tick {t} len");
+            for (a, b) in life_fast.organisms.iter().zip(life_slow.organisms.iter()) {
+                assert_eq!(a.id, b.id, "tick {t}");
+                assert_eq!(a.atp_uj, b.atp_uj, "tick {t}");
+                assert_eq!(a.biomass, b.biomass, "tick {t}");
+                for d in 0..3 {
+                    assert_eq!(a.position[d].to_bits(), b.position[d].to_bits(), "tick {t} pos[{d}]");
+                }
+            }
+            assert_eq!(led_fast.totals(), led_slow.totals(), "tick {t} ledger");
+        }
+    }
+
+    fn ledger_transfer_detritus_for_test(ledger: &mut Ledger, amt: i64) {
+        if amt > 0 {
+            ledger
+                .transfer(Pool::Living, Pool::Detritus, Species::Organic, amt)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn fused_fallback_wide_swap_uses_post_sort_pointer_across_threads() {
+        let g = eight_form_fixtures()[0].1.clone();
+        let make_world = |swap_wide: bool| {
+            let mut led = inventory();
+            let mut life = Life::new(20261209, &mut led);
+            life.mutations_enabled = false;
+            life.organisms.clear();
+            let mut env = vec![EnvCell::default(); CELLS];
+            for c in 0..CELLS {
+                env[c].elevation_m = -4.0;
+                env[c].sea_level_m = 0.0;
+                env[c].par = 1.0;
+                env[c].temperature_k = 291.0;
+                env[c].local_o2_umol = 1_000_000 / CELLS as i64;
+                env[c].local_co2_umol = 1_000_000 / CELLS as i64;
+                env[c].local_h2s_umol = 1_000_000 / CELLS as i64;
+                env[c].local_np_umol = 1_000_000 / CELLS as i64;
+            }
+            for k in 0..260usize {
+                let c = 10 + (k / 8);
+                let m = Reaction::Photosynthesis.react(&mut led, 60).unwrap();
+                let mut o = Organism::born(
+                    (k + 1) as u64,
+                    0,
+                    0,
+                    0,
+                    1,
+                    g.clone(),
+                    c,
+                    [0.05 * (k % 8) as f64, 0.0, -3.5],
+                    m,
+                    120_000,
+                );
+                o.nodes = 5.min(o.graph.nodes.len());
+                o.mechanics = Mechanics::from_graph(&o.graph, o.position);
+                life.organisms.push(o);
+            }
+            life.next_id = 500;
+            // Tick 1 warms orgs_sorted_hint = true and CachedBkLayout.
+            life.tick_with_env_hint(1, &mut led, &env, true);
+            assert!(life.orgs_sorted_hint);
+            assert!(life.scratch_bk_cache.valid);
+            // Force wide permutation (> 127 apart) so sort_organisms_canonical_slices swaps Vec buffers.
+            if swap_wide {
+                life.organisms.swap(0, 200);
+            }
+            (life, led, env)
+        };
+
+        let (mut life_ref, mut led_ref, env_ref) = make_world(false);
+        let pool1 = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .stack_size(8 * 1024 * 1024)
+            .build()
+            .unwrap();
+        pool1.install(|| life_ref.tick_with_env_hint(2, &mut led_ref, &env_ref, false));
+
+        for nt in [1usize, 4, 8, 16] {
+            let (mut life_sw, mut led_sw, env_sw) = make_world(true);
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(nt)
+                .stack_size(8 * 1024 * 1024)
+                .build()
+                .unwrap();
+            pool.install(|| life_sw.tick_with_env_hint(2, &mut led_sw, &env_sw, false));
+            assert!(
+                life_sw
+                    .organisms
+                    .windows(2)
+                    .all(|w| (w[0].cell, w[0].id) <= (w[1].cell, w[1].id)),
+                "thread count {nt} left unsorted organisms"
+            );
+            assert_eq!(life_sw.organisms.len(), life_ref.organisms.len());
+            for (a, b) in life_sw.organisms.iter().zip(life_ref.organisms.iter()) {
+                assert_eq!(a.id, b.id, "nt {nt}");
+                assert_eq!(a.cell, b.cell, "nt {nt}");
+                assert_eq!(a.atp_uj, b.atp_uj, "nt {nt} id {}", a.id);
+                for d in 0..3 {
+                    assert_eq!(a.position[d].to_bits(), b.position[d].to_bits(), "nt {nt} id {}", a.id);
+                }
+            }
+            assert_eq!(led_sw.totals(), led_ref.totals(), "nt {nt} ledger");
+        }
+    }
+
+    #[test]
+    fn cached_bk_detects_interior_vocal_and_cell_mutations() {
+        let mut led = inventory();
+        let mut life = Life::new(20261209, &mut led);
+        life.mutations_enabled = false;
+        life.organisms.clear();
+        let mut env = vec![EnvCell::default(); CELLS];
+        for c in 0..CELLS {
+            env[c].elevation_m = -4.0;
+            env[c].sea_level_m = 0.0;
+            env[c].par = 1.0;
+            env[c].temperature_k = 291.0;
+            env[c].local_o2_umol = 1_000_000 / CELLS as i64;
+            env[c].local_co2_umol = 1_000_000 / CELLS as i64;
+            env[c].local_h2s_umol = 1_000_000 / CELLS as i64;
+            env[c].local_np_umol = 1_000_000 / CELLS as i64;
+        }
+        let g = eight_form_fixtures()[1].1.clone();
+        for k in 0..24usize {
+            let c = if k < 8 { 10 } else if k < 16 { 11 } else { 12 };
+            let m = Reaction::Photosynthesis.react(&mut led, 60).unwrap();
+            let mut o = Organism::born(
+                (k + 1) as u64,
+                0,
+                0,
+                0,
+                1,
+                g.clone(),
+                c,
+                [0.05 * (k % 8) as f64, 0.0, -3.5],
+                m,
+                120_000,
+            );
+            o.nodes = 5.min(o.graph.nodes.len());
+            o.mechanics = Mechanics::from_graph(&o.graph, o.position);
+            life.organisms.push(o);
+        }
+        life.next_id = 100;
+        for t in 1..=3u64 {
+            life.tick_with_env_hint(t, &mut led, &env, true);
+        }
+        assert!(life.scratch_bk_cache.valid);
+
+        // (a) Interior organism emits acoustic power while endpoints remain unchanged.
+        let mut life_v_ref = life.clone();
+        let mut led_v_ref = led.clone();
+        let mut led_v_cached = led.clone();
+        let mut life_v_base = life;
+        life_v_base.organisms[10].vocal_power_w = 1.0;
+        life_v_ref.organisms[10].vocal_power_w = 1.0;
+        life_v_ref.invalidate_bk_layout();
+        life_v_base.tick_with_env_hint(4, &mut led_v_cached, &env, true);
+        life_v_ref.tick_with_env_hint(4, &mut led_v_ref, &env, false);
+        let mut any_heard = false;
+        for (a, b) in life_v_base.organisms.iter().zip(life_v_ref.organisms.iter()) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.atp_uj, b.atp_uj);
+            for lr in 0..2 {
+                for d in 0..8 {
+                    if a.brain.last_sense.sound_lr[lr][d] > 0.0 {
+                        any_heard = true;
+                    }
+                    assert_eq!(
+                        a.brain.last_sense.sound_lr[lr][d].to_bits(),
+                        b.brain.last_sense.sound_lr[lr][d].to_bits(),
+                        "vocal acoustics mismatch id {} lr {lr} band {d}",
+                        a.id
+                    );
+                }
+            }
+        }
+        assert!(any_heard, "expected cell-11 listener to detect interior vocal emitter");
+        assert_eq!(led_v_cached.totals(), led_v_ref.totals());
+
+        // (b) Interior organism moves from cell 10 to cell 11 while preserving order & endpoints.
+        for t in 5..=6u64 {
+            life_v_ref.tick_with_env_hint(t, &mut led_v_ref, &env, true);
+        }
+        life_v_ref.organisms[10].vocal_power_w = 0.0;
+        life_v_ref.tick_with_env_hint(7, &mut led_v_ref, &env, true);
+        assert!(life_v_ref.scratch_bk_cache.valid);
+        let mut life_c_ref = life_v_ref.clone();
+        let mut led_c_ref = led_v_ref.clone();
+        // Index 7 is the last organism in cell 10; moving it to cell 11 keeps canonical sort intact!
+        assert_eq!(life_v_ref.organisms[7].cell, 10);
+        assert_eq!(life_v_ref.organisms[8].cell, 11);
+        life_v_ref.organisms[7].cell = 11;
+        life_c_ref.organisms[7].cell = 11;
+        life_c_ref.invalidate_bk_layout();
+        life_v_ref.tick_with_env_hint(8, &mut led_v_ref, &env, true);
+        life_c_ref.tick_with_env_hint(8, &mut led_c_ref, &env, false);
+        for (a, b) in life_v_ref.organisms.iter().zip(life_c_ref.organisms.iter()) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.cell, b.cell);
+            assert_eq!(a.atp_uj, b.atp_uj);
+            for d in 0..3 {
+                assert_eq!(a.position[d].to_bits(), b.position[d].to_bits());
+            }
+        }
+        assert_eq!(led_v_ref.totals(), led_c_ref.totals());
+    }
+
+    #[test]
+    fn labile_detritus_public_apis_and_ensure_invalidate_gradients() {
+        let mut led_fast = inventory();
+        let mut life_fast = Life::new(20261209, &mut led_fast);
+        life_fast.mutations_enabled = false;
+        life_fast.organisms.clear();
+        let c0 = 100usize;
+        let c1 = 101usize;
+        let mut env = vec![EnvCell::default(); CELLS];
+        for c in 0..CELLS {
+            env[c].elevation_m = -4.0;
+            env[c].sea_level_m = 0.0;
+            env[c].par = 1.0;
+            env[c].temperature_k = 291.0;
+            env[c].local_o2_umol = 1_000_000 / CELLS as i64;
+            env[c].local_co2_umol = 1_000_000 / CELLS as i64;
+            env[c].local_h2s_umol = 1_000_000 / CELLS as i64;
+            env[c].local_np_umol = 1_000_000 / CELLS as i64;
+        }
+        let d_a = Reaction::Photosynthesis.react(&mut led_fast, 80).unwrap();
+        ledger_transfer_detritus_for_test(&mut led_fast, d_a);
+        life_fast.deposit_bed_detritus(c0, d_a);
+        let d_b = Reaction::Photosynthesis.react(&mut led_fast, 80).unwrap();
+        ledger_transfer_detritus_for_test(&mut led_fast, d_b);
+        life_fast.deposit_bed_detritus(c1, d_b);
+        let mut life_slow = life_fast.clone();
+        let mut led_slow = led_fast.clone();
+
+        for t in 1..=16u64 {
+            life_fast.tick_with_env_hint(t, &mut led_fast, &env, true);
+            life_slow.tick_with_env_hint(t, &mut led_slow, &env, false);
+        }
+        // Lower cell_detritus at t=16 cleanly and verify t=17..=24 re-normalizes & updates det_grad.
+        let cut = life_fast.cell_detritus()[c0] - 5;
+        if cut > 0 {
+            life_fast.cell_detritus_mut()[c0] -= cut;
+            life_slow.cell_detritus_mut()[c0] -= cut;
+            led_fast.transfer(Pool::Detritus, Pool::Living, Species::Organic, cut).unwrap();
+            led_slow.transfer(Pool::Detritus, Pool::Living, Species::Organic, cut).unwrap();
+        }
+        for t in 17..=24u64 {
+            life_fast.tick_with_env_hint(t, &mut led_fast, &env, true);
+            life_slow.tick_with_env_hint(t, &mut led_slow, &env, false);
+            assert!(life_fast.cell_labile()[c0] <= life_fast.bed_detritus(c0));
+            assert_eq!(life_fast.cell_labile(), life_slow.cell_labile());
+            assert_eq!(life_fast.scratch_det_grad, life_slow.scratch_det_grad);
+        }
+
+        // Increase interior cell_labile + cell_labile_patches within capacity & assert immediate det_grad update.
+        life_fast.cell_labile_patches_mut()[c1][0] += 4;
+        life_fast.cell_labile_mut()[c1] += 4;
+        life_slow.cell_labile_patches_mut()[c1][0] += 4;
+        life_slow.cell_labile_mut()[c1] += 4;
+        life_fast.tick_with_env_hint(25, &mut led_fast, &env, true);
+        life_slow.tick_with_env_hint(25, &mut led_slow, &env, false);
+        assert_eq!(life_fast.scratch_det_grad, life_slow.scratch_det_grad);
+
+        // ensure_labile_patches sets labile_grad_dirty when clamping changes cell_labile.
+        life_fast.labile_grad_dirty = false;
+        life_fast.cell_detritus[c1] = 0;
+        life_fast.ensure_labile_patches();
+        assert!(life_fast.labile_grad_dirty);
+        assert_eq!(life_fast.cell_labile()[c1], 0);
+    }
+
+    #[test]
+    fn canopy_empty_bed_cache_tracks_intermediate_geometry_epoch() {
+        let mut led_fast = inventory();
+        let mut life_fast = Life::new(20261209, &mut led_fast);
+        life_fast.mutations_enabled = false;
+        life_fast.organisms.clear();
+        let mut env = vec![EnvCell::default(); CELLS];
+        for c in 0..CELLS {
+            env[c].elevation_m = -4.0;
+            env[c].sea_level_m = 0.0;
+            env[c].par = 1.0;
+            env[c].temperature_k = 291.0;
+            env[c].local_o2_umol = 1_000_000 / CELLS as i64;
+            env[c].local_co2_umol = 1_000_000 / CELLS as i64;
+            env[c].local_h2s_umol = 1_000_000 / CELLS as i64;
+            env[c].local_np_umol = 1_000_000 / CELLS as i64;
+        }
+        let mut life_slow = life_fast.clone();
+        let mut led_slow = led_fast.clone();
+
+        for t in 1..=8u64 {
+            life_fast.tick_with_env_hint(t, &mut led_fast, &env, t == 1);
+            life_slow.tick_with_env_hint(t, &mut led_slow, &env, false);
+        }
+        let c_mid = CELLS / 2;
+        assert!(c_mid > 0 && c_mid + 1 < CELLS);
+        let old_atten = life_fast.scratch_canopy.empty_bed_atten[c_mid];
+
+        // Mutate interior submerged cell on tick 9 (env_unchanged = false), then hold constant through tick 16.
+        env[c_mid].elevation_m = -12.0;
+        life_fast.tick_with_env_hint(9, &mut led_fast, &env, false);
+        life_slow.tick_with_env_hint(9, &mut led_slow, &env, false);
+        for t in 10..=16u64 {
+            life_fast.tick_with_env_hint(t, &mut led_fast, &env, true);
+            life_slow.tick_with_env_hint(t, &mut led_slow, &env, false);
+        }
+        assert_ne!(
+            life_fast.scratch_canopy.empty_bed_atten[c_mid].to_bits(),
+            old_atten.to_bits()
+        );
+        assert_eq!(
+            life_fast.scratch_canopy.empty_bed_atten[c_mid].to_bits(),
+            life_slow.scratch_canopy.empty_bed_atten[c_mid].to_bits()
+        );
+        assert_eq!(
+            life_fast.scratch_par_col[c_mid].to_bits(),
+            life_slow.scratch_par_col[c_mid].to_bits()
+        );
+    }
+
+    #[test]
+    fn build_p1_order_from_weights_handles_over_u16_max_slots() {
+        let n_chunks = 65_540usize;
+        let n_orgs = n_chunks * PAR_CHUNK_XPBD;
+        let weights = vec![100u32; n_chunks];
+        let mut order: Vec<P1Task> = Vec::new();
+        let mut splits: Vec<u32> = Vec::new();
+        let heavy_len = build_p1_order_from_weights(n_orgs, &weights, &mut order, &mut splits);
+        assert!(order.len() > usize::from(u16::MAX));
+        assert!(heavy_len > 0 && heavy_len < order.len());
+        let mut seen = vec![false; order.len()];
+        for task in &order {
+            let s = task.slot as usize;
+            assert!(s < order.len(), "slot {s} out of bounds {}", order.len());
+            assert!(!seen[s], "duplicate slot {s}");
+            seen[s] = true;
+        }
+        assert!(seen.into_iter().all(|v| v));
+    }
+
+    #[test]
+    fn indexed_host_uv_after_elevation_change_advances_canopy_epoch() {
+        let mut led_ref = inventory();
+        let mut life_ref = Life::new(20261210, &mut led_ref);
+        life_ref.mutations_enabled = false;
+        if life_ref.organisms.len() > 1 {
+            let drained: Vec<_> = life_ref.organisms.drain(1..).collect();
+            for o in drained {
+                if o.biomass > 0 {
+                    led_ref
+                        .transfer(Pool::Living, Pool::Detritus, Species::Organic, o.biomass)
+                        .unwrap();
+                    life_ref.deposit_bed_detritus(o.cell % CELLS, o.biomass);
+                }
+            }
+        }
+        let mut env = vec![EnvCell::default(); CELLS];
+        for c in 0..CELLS {
+            env[c].elevation_m = -4.0;
+            env[c].sea_level_m = 0.0;
+            env[c].par = 1.0;
+            env[c].temperature_k = 291.0;
+            env[c].local_o2_umol = 1_000_000 / CELLS as i64;
+            env[c].local_co2_umol = 1_000_000 / CELLS as i64;
+            env[c].local_h2s_umol = 1_000_000 / CELLS as i64;
+            env[c].local_np_umol = 1_000_000 / CELLS as i64;
+        }
+        for t in 1..=8u64 {
+            life_ref.tick_with_env_hint(t, &mut led_ref, &env, false);
+        }
+        let c_mid = CELLS / 2;
+        assert!(!life_ref.organisms.is_empty());
+        life_ref.organisms[0].cell = c_mid;
+        life_ref.organisms[0].land = None;
+        life_ref.sort_organisms_canonical();
+        let mut life_uv = life_ref.clone();
+        let mut led_uv = led_ref.clone();
+
+        let old_atten = life_uv.scratch_canopy.empty_bed_atten[c_mid];
+        let epoch_before = life_uv.canopy_geom_epoch;
+
+        // Mutate elevation ONLY (sea_level_m unchanged, cell remains submerged) and query indexed host UV.
+        env[c_mid].elevation_m = -14.0;
+        let uv_vals = life_uv.compute_host_uv_exposures_indices(&env, &[0]);
+        assert_eq!(uv_vals.len(), 1);
+        assert_ne!(life_uv.canopy_geom_epoch, epoch_before);
+
+        // Next ecology step on both must see updated canopy attenuation and par gradients identically.
+        for t in 9..=16u64 {
+            life_uv.tick_with_env_hint(t, &mut led_uv, &env, false);
+            life_ref.tick_with_env_hint(t, &mut led_ref, &env, false);
+        }
+        assert_ne!(
+            life_uv.scratch_canopy.empty_bed_atten[c_mid].to_bits(),
+            old_atten.to_bits()
+        );
+        assert_eq!(
+            life_uv.scratch_canopy.empty_bed_atten[c_mid].to_bits(),
+            life_ref.scratch_canopy.empty_bed_atten[c_mid].to_bits()
+        );
+        assert_eq!(life_uv.scratch_par_grad, life_ref.scratch_par_grad);
+        assert_eq!(life_uv.cell_transmittance, life_ref.cell_transmittance);
+    }
+
+    #[test]
+    fn fused_epoch_unwinds_through_sysv64_helper_without_barrier_deadlock() {
+        struct ResetTestHooks;
+        impl Drop for ResetTestHooks {
+            fn drop(&mut self) {
+                TEST_INJECT_P1_PANIC_TARGETS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                TEST_OBSERVED_DIRTY_TLS_BUCKETS.store(false, Ordering::Release);
+            }
+        }
+        let _reset = ResetTestHooks;
+
+        fn extract_panic_msg(err: &(dyn std::any::Any + Send)) -> String {
+            if let Some(s) = err.downcast_ref::<&'static str>() {
+                (*s).to_string()
+            } else if let Some(s) = err.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                String::new()
+            }
+        }
+
+        fn assert_expected_p1_panic(
+            res: Result<(), Box<dyn std::any::Any + Send>>,
+            label: &str,
+        ) {
+            let err = res
+                .err()
+                .unwrap_or_else(|| panic!("{label}: expected injected P1 panic"));
+            let msg = extract_panic_msg(&*err);
+            #[cfg(target_arch = "x86_64")]
+            let expected_sub = if crate::simd4::avx2_available() {
+                "a_anc != b_anc"
+            } else {
+                "injected p1 panic"
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let expected_sub = "injected p1 panic";
+            assert!(
+                msg.contains(expected_sub),
+                "{label}: unexpected panic payload {msg:?} (expected substring {expected_sub:?})"
+            );
+        }
+
+        struct BookkeepingOnlySub;
+        impl tracing::Subscriber for BookkeepingOnlySub {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                metadata.name() == "bookkeeping"
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+            fn event(&self, _event: &tracing::Event<'_>) {}
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(4)
+                    .stack_size(8 * 1024 * 1024)
+                    .build()
+                    .unwrap();
+
+                // Part A: deterministic 3/4 barrier arrival before worker 0 unwinds through `sysv64-unwind`,
+                // plus verifying both `wait(1)` and 4th-arriver `wait(4)` observe sticky `BARRIER_ABORTED`.
+                let barrier1 = SpinBarrier::new();
+                let aborted = CachePaddedAtomicBool(AtomicBool::new(false));
+                let peer_waits = [
+                    AtomicUsize::new(9),
+                    AtomicUsize::new(9),
+                    AtomicUsize::new(9),
+                    AtomicUsize::new(9),
+                ];
+                let res_a = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    pool.broadcast(|ctx| {
+                        let w_id = ctx.index();
+                        let n_threads = ctx.num_threads();
+                        assert_eq!(n_threads, 4);
+                        let mut guard = EpochAbortGuard::new(&aborted.0, [&barrier1]);
+                        let mut sense1 = 0usize;
+                        if w_id == 0 {
+                            while barrier1.arrived.0.load(Ordering::Acquire) < 3 {
+                                core::hint::spin_loop();
+                            }
+                            trigger_test_sysv64_panic();
+                        } else {
+                            let ok = barrier1.wait(n_threads, &mut sense1);
+                            peer_waits[w_id].store(usize::from(ok), Ordering::Release);
+                        }
+                        guard.disarm();
+                    });
+                }));
+                assert_expected_p1_panic(res_a, "Part A");
+                assert!(aborted.0.load(Ordering::Acquire));
+                assert_eq!(barrier1.sense.0.load(Ordering::Acquire), BARRIER_ABORTED);
+                for w in 1..4 {
+                    assert_eq!(peer_waits[w].load(Ordering::Acquire), 0, "peer {w} must see false");
+                }
+                let mut sense_extra = 0usize;
+                assert!(!barrier1.wait(1, &mut sense_extra));
+                assert_eq!(barrier1.sense.0.load(Ordering::Acquire), BARRIER_ABORTED);
+                let mut sense_extra_4 = 0usize;
+                assert!(!barrier1.wait(4, &mut sense_extra_4));
+                assert_eq!(barrier1.sense.0.load(Ordering::Acquire), BARRIER_ABORTED);
+
+                // Part A2: a disarmed `EpochAbortGuard` dropped inside an active outer unwind must NOT abort.
+                let barrier_outer = SpinBarrier::new();
+                let aborted_outer = CachePaddedAtomicBool(AtomicBool::new(false));
+                let outer_drop_ran = AtomicBool::new(false);
+                struct OuterUnwindCheck<'a> {
+                    aborted: &'a AtomicBool,
+                    barrier: &'a SpinBarrier,
+                    ran: &'a AtomicBool,
+                }
+                impl Drop for OuterUnwindCheck<'_> {
+                    fn drop(&mut self) {
+                        assert!(std::thread::panicking(), "expected active outer unwind");
+                        let mut inner_guard = EpochAbortGuard::new(self.aborted, [self.barrier]);
+                        inner_guard.disarm();
+                        drop(inner_guard);
+                        assert!(
+                            !self.aborted.load(Ordering::Acquire),
+                            "disarmed EpochAbortGuard must not set aborted during outer unwind"
+                        );
+                        assert_eq!(
+                            self.barrier.sense.0.load(Ordering::Acquire),
+                            0,
+                            "disarmed EpochAbortGuard must not abort barrier during outer unwind"
+                        );
+                        self.ran.store(true, Ordering::Release);
+                    }
+                }
+                let res_a2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _check = OuterUnwindCheck {
+                        aborted: &aborted_outer.0,
+                        barrier: &barrier_outer,
+                        ran: &outer_drop_ran,
+                    };
+                    panic!("outer unwind");
+                }));
+                assert!(res_a2.is_err());
+                assert!(outer_drop_ran.load(Ordering::Acquire));
+                assert!(!aborted_outer.0.load(Ordering::Acquire));
+                assert_eq!(barrier_outer.sense.0.load(Ordering::Acquire), 0);
+
+                // Build shared aquatic test world (64 bilateral swimmers across shelf cells).
+                let sg = geo_sphere();
+                let mut env = vec![EnvCell::default(); CELLS];
+                for c in 0..CELLS {
+                    env[c].elevation_m = -4.0;
+                    env[c].sea_level_m = 0.0;
+                    env[c].par = 1.0;
+                    env[c].temperature_k = 291.0;
+                    env[c].local_o2_umol = 1_000_000 / CELLS as i64;
+                    env[c].local_co2_umol = 1_000_000 / CELLS as i64;
+                    env[c].local_h2s_umol = 1_000_000 / CELLS as i64;
+                    env[c].local_np_umol = 1_000_000 / CELLS as i64;
+                }
+                let mut led_boom = inventory();
+                let mut life_boom = Life::new(20261210, &mut led_boom);
+                life_boom.mutations_enabled = false;
+                life_boom.organisms.clear();
+                let g = eight_form_fixtures()[1].1.clone();
+                for k in 0..64usize {
+                    let c = sg.default_shelf_cells[k % sg.default_shelf_cells.len()];
+                    let m = Reaction::Photosynthesis.react(&mut led_boom, 60).unwrap();
+                    let mut o = Organism::born(
+                        (k + 1) as u64,
+                        0,
+                        0,
+                        0,
+                        1,
+                        g.clone(),
+                        c,
+                        [0.05 * (k % 8) as f64, 0.0, -3.5],
+                        m,
+                        120_000,
+                    );
+                    o.nodes = 5.min(o.graph.nodes.len());
+                    o.mechanics = Mechanics::from_graph(&o.graph, o.position);
+                    life_boom.organisms.push(o);
+                }
+                life_boom.next_id = 1000;
+                pool.install(|| {
+                    life_boom.tick_with_env_hint(1, &mut led_boom, &env, true);
+                });
+                assert!(life_boom.orgs_sorted_hint);
+                assert!(life_boom.scratch_bk_cache.valid);
+
+                let mut life_after = life_boom.clone();
+                let mut led_after = led_boom.clone();
+                let mut life_other = life_boom.clone();
+                let mut led_other = led_boom.clone();
+                let mut life_b3 = life_boom.clone();
+                let mut led_b3 = led_boom.clone();
+                let mut life_b3_rec = life_boom.clone();
+                let mut led_b3_rec = led_boom.clone();
+
+                // Part B1: full fused Block 1 Life tick unwinding through `sysv64-unwind` + instance scoping + clean reuse.
+                let guard_other = ScopedTestPanicGuard::arm(&life_other, TestPanicSite::Block1Entry);
+                {
+                    let guard_b1 = ScopedTestPanicGuard::arm(&life_boom, TestPanicSite::Block1Entry);
+                    let res_b1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        pool.install(|| {
+                            life_boom.tick_with_env_hint(2, &mut led_boom, &env, true);
+                        });
+                    }));
+                    assert_expected_p1_panic(res_b1, "Part B1 (Block 1)");
+                    assert!(
+                        guard_b1.was_consumed(),
+                        "Part B1 must trigger P1 panic hook inside Block 1"
+                    );
+                }
+                assert!(
+                    !guard_other.was_consumed(),
+                    "instance-scoped panic arm on life_other must NOT be consumed by life_boom"
+                );
+                pool.install(|| {
+                    life_after.tick_with_env_hint(2, &mut led_after, &env, true);
+                });
+                assert!(
+                    !guard_other.was_consumed(),
+                    "instance-scoped panic arm on life_other must NOT trigger on life_after"
+                );
+                drop(guard_other);
+                // Confirm armed life_other still ticks cleanly after guard drops.
+                pool.install(|| {
+                    life_other.tick_with_env_hint(2, &mut led_other, &env, true);
+                });
+                assert_eq!(life_after.organisms.len(), 64);
+                assert_eq!(life_other.organisms.len(), 64);
+
+                // Part B2: Block 2 unsorted fallback (`use_cached_bk == true` + broken interior order -> `!bk_sorted_ok`).
+                // Note `CachedBkLayout::clone()` resets `valid = false`, so warm `life_b2` in-place via tick 1 first.
+                let mut led_b2 = inventory();
+                let mut life_b2 = Life::new(20261213, &mut led_b2);
+                life_b2.mutations_enabled = false;
+                life_b2.organisms.clear();
+                for k in 0..64usize {
+                    let c = sg.default_shelf_cells[k % sg.default_shelf_cells.len()];
+                    let m = Reaction::Photosynthesis.react(&mut led_b2, 60).unwrap();
+                    let mut o = Organism::born(
+                        (k + 1) as u64,
+                        0,
+                        0,
+                        0,
+                        1,
+                        g.clone(),
+                        c,
+                        [0.05 * (k % 8) as f64, 0.0, -3.5],
+                        m,
+                        120_000,
+                    );
+                    o.nodes = 5.min(o.graph.nodes.len());
+                    o.mechanics = Mechanics::from_graph(&o.graph, o.position);
+                    life_b2.organisms.push(o);
+                }
+                life_b2.next_id = 1000;
+                let mut life_b2_rec = life_b2.clone();
+                let mut led_b2_rec = led_b2.clone();
+                pool.install(|| {
+                    life_b2.tick_with_env_hint(1, &mut led_b2, &env, true);
+                });
+                assert!(life_b2.orgs_sorted_hint && life_b2.scratch_bk_cache.valid);
+                assert_ne!(
+                    (life_b2.organisms[1].cell, life_b2.organisms[1].id),
+                    (life_b2.organisms[2].cell, life_b2.organisms[2].id)
+                );
+                life_b2.organisms.swap(1, 2);
+                // Intentionally leave `orgs_sorted_hint = true` and endpoints `(0, n-1)` intact so
+                // `use_cached_bk == true`, Block 1's cached scan trips `!bk_sorted_ok`, and execution enters Block 2!
+                {
+                    let guard_b2 =
+                        ScopedTestPanicGuard::arm(&life_b2, TestPanicSite::Block2FallbackEntry);
+                    let res_b2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        pool.install(|| {
+                            life_b2.tick_with_env_hint(2, &mut led_b2, &env, true);
+                        });
+                    }));
+                    assert_expected_p1_panic(res_b2, "Part B2 (Block 2 fallback)");
+                    assert!(
+                        guard_b2.was_consumed(),
+                        "Part B2 must reach Block 2 unsorted fallback P1 panic hook"
+                    );
+                }
+                pool.install(|| {
+                    life_b2_rec.tick_with_env_hint(1, &mut led_b2_rec, &env, true);
+                    life_b2_rec.tick_with_env_hint(2, &mut led_b2_rec, &env, true);
+                });
+                assert_eq!(life_b2_rec.organisms.len(), 64);
+
+                // Part B3: Block 3 (`fuse_bk_epoch == false && fuse_xpbd_epoch == true`) via "bookkeeping"-only subscriber.
+                thread_local! {
+                    static B3_SUB_GUARD: std::cell::RefCell<Option<tracing::subscriber::DefaultGuard>> =
+                        const { std::cell::RefCell::new(None) };
+                }
+                let pool_b3 = rayon::ThreadPoolBuilder::new()
+                    .num_threads(4)
+                    .stack_size(8 * 1024 * 1024)
+                    .start_handler(|_| {
+                        let g = tracing::subscriber::set_default(BookkeepingOnlySub);
+                        B3_SUB_GUARD.with(|cell| {
+                            *cell.borrow_mut() = Some(g);
+                        });
+                    })
+                    .exit_handler(|_| {
+                        B3_SUB_GUARD.with(|cell| {
+                            cell.borrow_mut().take();
+                        });
+                    })
+                    .build()
+                    .unwrap();
+                {
+                    let guard_b3 =
+                        ScopedTestPanicGuard::arm(&life_b3, TestPanicSite::Block3XpbdEntry);
+                    let res_b3 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        tracing::subscriber::with_default(BookkeepingOnlySub, || {
+                            pool_b3.install(|| {
+                                life_b3.tick_with_env_hint(2, &mut led_b3, &env, true);
+                            });
+                        });
+                    }));
+                    assert_expected_p1_panic(res_b3, "Part B3 (Block 3 fuse_xpbd_epoch)");
+                    assert!(
+                        guard_b3.was_consumed(),
+                        "Part B3 must reach Block 3 (`fuse_xpbd_epoch`) P1 panic hook"
+                    );
+                }
+                tracing::subscriber::with_default(BookkeepingOnlySub, || {
+                    pool_b3.install(|| {
+                        life_b3_rec.tick_with_env_hint(2, &mut led_b3_rec, &env, true);
+                    });
+                });
+                assert_eq!(life_b3_rec.organisms.len(), 64);
+
+                // Part C: mid-`run_p1_chunk` populated-bucket unwind (`local_pel_buckets >= 1` AND `b.count == 8`
+                // on `local_leg_buckets`) cleared cleanly by `ClearBucketsGuard` on both 1T and 4T pools,
+                // then immediately reusing the exact same pool for a tiny 2-organism world without OOB/dirty TLS.
+                #[cfg(target_arch = "x86_64")]
+                if crate::simd4::avx2_available() {
+                    let mut env_c = env.clone();
+                    env_c[0].elevation_m = -4.0;
+                    env_c[0].sea_level_m = 0.0;
+                    env_c[1].elevation_m = 2.0;
+                    env_c[1].sea_level_m = 0.0;
+
+                    let mut led_c_base = inventory();
+                    let mut life_c_base = Life::new(20261211, &mut led_c_base);
+                    life_c_base.mutations_enabled = false;
+                    life_c_base.organisms.clear();
+                    let fixtures = eight_form_fixtures();
+                    let g_pel = fixtures[1].1.clone();
+                    let g_leg = fixtures[5].1.clone();
+                    for k in 0..2usize {
+                        let m = Reaction::Photosynthesis.react(&mut led_c_base, 60).unwrap();
+                        let mut o = Organism::born(
+                            (k + 1) as u64,
+                            0,
+                            0,
+                            0,
+                            1,
+                            g_pel.clone(),
+                            0,
+                            [0.05 * k as f64, 0.0, -3.5],
+                            m,
+                            120_000,
+                        );
+                        o.nodes = 5.min(o.graph.nodes.len());
+                        o.mechanics = Mechanics::from_graph(&o.graph, o.position);
+                        assert!(
+                            o.mechanics
+                                .single_medium_pair_keys_prefloored(
+                                    &o.graph, o.nodes, -4.0, 0.0, 0.0, 9.81, None
+                                )
+                                .is_some(),
+                            "Part C pelagic seed must qualify for PelEmitBucket"
+                        );
+                        life_c_base.organisms.push(o);
+                    }
+                    for k in 0..16usize {
+                        let m = Reaction::Photosynthesis.react(&mut led_c_base, 60).unwrap();
+                        let mut o = Organism::born(
+                            (10 + k) as u64,
+                            0,
+                            0,
+                            0,
+                            1,
+                            g_leg.clone(),
+                            1,
+                            [0.05 * (k % 8) as f64, 0.0, 2.008],
+                            m,
+                            120_000,
+                        );
+                        o.nodes = 6.min(o.graph.nodes.len());
+                        let mut mech = Mechanics::default();
+                        mech.swim_pitched = rest_body_axis(&o.graph, o.nodes)[2].abs() > 0.5;
+                        for _ in 0..o.nodes {
+                            mech.append_with_yaw(&o.graph, [0.0; 3], 0.0);
+                        }
+                        mech.align_legged_upright(&o.graph, 0.1);
+                        mech.translate([0.05 * (k % 8) as f64, 0.0, 2.008]);
+                        o.mechanics = mech;
+                        o.position = o.mechanics.center();
+                        assert!(
+                            o.mechanics
+                                .legged_dispatch_info(&o.graph, o.nodes)
+                                .is_some_and(|opt| opt.is_some()),
+                            "Part C legged seed must qualify for LegEmitBucket"
+                        );
+                        life_c_base.organisms.push(o);
+                    }
+                    life_c_base.next_id = 1000;
+
+                    let mut led_small_base = inventory();
+                    let mut life_small_base = Life::new(20261212, &mut led_small_base);
+                    life_small_base.mutations_enabled = false;
+                    life_small_base.organisms.clear();
+                    for k in 0..2usize {
+                        let m = Reaction::Photosynthesis.react(&mut led_small_base, 20).unwrap();
+                        let mut o = Organism::born(
+                            (k + 1) as u64,
+                            0,
+                            0,
+                            0,
+                            1,
+                            g_pel.clone(),
+                            0,
+                            [0.05 * k as f64, 0.0, -3.5],
+                            m,
+                            120_000,
+                        );
+                        o.nodes = 5.min(o.graph.nodes.len());
+                        o.mechanics = Mechanics::from_graph(&o.graph, o.position);
+                        life_small_base.organisms.push(o);
+                    }
+                    life_small_base.next_id = 100;
+
+                    for nt in [1usize, 4usize] {
+                        let p_c = rayon::ThreadPoolBuilder::new()
+                            .num_threads(nt)
+                            .stack_size(8 * 1024 * 1024)
+                            .build()
+                            .unwrap();
+                        TEST_OBSERVED_DIRTY_TLS_BUCKETS.store(false, Ordering::Release);
+                        TEST_LAST_CLEARED_BUCKET_SUM.store(0, Ordering::Release);
+                        TEST_PANICKED_THREAD_REENTERED_CLEAN.store(0, Ordering::Release);
+                        TEST_BUCKET_PANIC_COUNTS.0.store(0, Ordering::Release);
+                        TEST_BUCKET_PANIC_COUNTS.1.store(0, Ordering::Release);
+                        TEST_BUCKET_PANIC_COUNTS.2.store(0, Ordering::Release);
+
+                        let mut lb = life_c_base.clone();
+                        let mut ld = led_c_base.clone();
+                        {
+                            let guard_c = ScopedTestPanicGuard::arm(
+                                &lb,
+                                TestPanicSite::LegBucketFullBeforeOct,
+                            );
+                            let res_c = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                p_c.install(|| {
+                                    lb.tick_with_env_hint(1, &mut ld, &env_c, false);
+                                });
+                            }));
+                            assert_expected_p1_panic(res_c, &format!("Part C (nt={nt})"));
+                            assert!(
+                                guard_c.was_consumed(),
+                                "Part C (nt={nt}) must hit LegBucketFullBeforeOct"
+                            );
+                        }
+                        assert_eq!(TEST_BUCKET_PANIC_COUNTS.0.load(Ordering::Acquire), 1);
+                        assert_eq!(TEST_BUCKET_PANIC_COUNTS.1.load(Ordering::Acquire), 8);
+                        assert!(
+                            TEST_BUCKET_PANIC_COUNTS.2.load(Ordering::Acquire) >= 1,
+                            "Part C (nt={nt}) must have populated local_pel_buckets before leg oct unwind"
+                        );
+                        assert!(
+                            TEST_LAST_CLEARED_BUCKET_SUM.load(Ordering::Acquire) >= 2,
+                            "Part C (nt={nt}) ClearBucketsGuard::drop must clear non-empty leg+pel buckets on unwind"
+                        );
+
+                        let mut small_l = life_small_base.clone();
+                        let mut small_d = led_small_base.clone();
+                        TEST_PREFER_PANICKED_WORKER_ADDR.store(
+                            (&small_l as *const Life) as usize,
+                            Ordering::Release,
+                        );
+                        p_c.install(|| {
+                            for ts in 1..=16u64 {
+                                small_l.tick_with_env_hint(ts, &mut small_d, &env_c, ts > 1);
+                                if ts >= 2
+                                    && TEST_PANICKED_THREAD_REENTERED_CLEAN.load(Ordering::Acquire)
+                                        >= 1
+                                {
+                                    break;
+                                }
+                            }
+                        });
+                        TEST_PREFER_PANICKED_WORKER_ADDR.store(0, Ordering::Release);
+                        assert!(
+                            !TEST_OBSERVED_DIRTY_TLS_BUCKETS.load(Ordering::Acquire),
+                            "Part C (nt={nt}) observed dirty TLS buckets after unwind"
+                        );
+                        assert_eq!(
+                            TEST_PANICKED_THREAD_REENTERED_CLEAN.load(Ordering::Acquire),
+                            1,
+                            "Part C (nt={nt}) must prove panicked worker re-entered run_p1_chunk with empty buckets"
+                        );
+                        assert!(
+                            small_l.organisms.len() >= 2,
+                            "Part C (nt={nt}) 2-org recovery world unexpectedly lost organisms ({})",
+                            small_l.organisms.len()
+                        );
+                    }
+                }
+            })
+            .unwrap();
+
+        std::thread::spawn(move || {
+            let r = h.join();
+            let _ = tx.send(r);
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(20)) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => std::panic::resume_unwind(e),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("fused_epoch_unwinds_through_sysv64_helper_without_barrier_deadlock timed out (barrier deadlock)");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("watchdog channel disconnected unexpectedly");
+            }
+        }
     }
 }

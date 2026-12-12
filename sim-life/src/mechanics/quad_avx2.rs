@@ -105,6 +105,80 @@ fn cayley_scale_x4(w_len2: F64x4, one: F64x4, half: F64x4, eps30: F64x4) -> F64x
     }
 }
 
+macro_rules! montgomery_batch_inv_x4_dual_inline {
+    ($cap:expr, $vals_a:expr, $vals_b:expr) => {{
+        let vals_a: &mut [F64x4] = $vals_a;
+        let vals_b: &mut [F64x4] = $vals_b;
+        let k = vals_a.len().min(vals_b.len()).min($cap);
+        if k == 1 {
+            let one = F64x4::splat(1.0);
+            vals_a[0] = one.vdiv(vals_a[0]);
+            vals_b[0] = one.vdiv(vals_b[0]);
+        } else if k > 1 {
+            let vals_a = &mut vals_a[..k];
+            let vals_b = &mut vals_b[..k];
+            let one = F64x4::splat(1.0);
+            let mut pref_a = [one; $cap];
+            let mut pref_b = [one; $cap];
+            for i in 1..k {
+                pref_a[i] = pref_a[i - 1].vmul(vals_a[i - 1]);
+                pref_b[i] = pref_b[i - 1].vmul(vals_b[i - 1]);
+            }
+            let prod_a = pref_a[k - 1].vmul(vals_a[k - 1]);
+            let prod_b = pref_b[k - 1].vmul(vals_b[k - 1]);
+            let lo150 = F64x4::splat(1.0e-150);
+            let hi150 = F64x4::splat(1.0e150);
+            let ok_ma = prod_a
+                .vis_finite()
+                .vand(prod_a.vgt(lo150))
+                .vand(prod_a.vlt(hi150))
+                .movemask();
+            let ok_mb = prod_b
+                .vis_finite()
+                .vand(prod_b.vgt(lo150))
+                .vand(prod_b.vlt(hi150))
+                .movemask();
+            if ok_ma == 15 && ok_mb == 15 {
+                let mut suf_a = one.vdiv(prod_a);
+                let mut suf_b = one.vdiv(prod_b);
+                for i in (1..k).rev() {
+                    let va = vals_a[i];
+                    let vb = vals_b[i];
+                    vals_a[i] = pref_a[i].vmul(suf_a);
+                    vals_b[i] = pref_b[i].vmul(suf_b);
+                    suf_a = suf_a.vmul(va);
+                    suf_b = suf_b.vmul(vb);
+                }
+                vals_a[0] = suf_a;
+                vals_b[0] = suf_b;
+            } else {
+                if ok_ma == 15 {
+                    let mut suf_a = one.vdiv(prod_a);
+                    for i in (1..k).rev() {
+                        let va = vals_a[i];
+                        vals_a[i] = pref_a[i].vmul(suf_a);
+                        suf_a = suf_a.vmul(va);
+                    }
+                    vals_a[0] = suf_a;
+                } else {
+                    Self::montgomery_batch_inv_x4_inplace_cold(&mut vals_a[..k], ok_ma);
+                }
+                if ok_mb == 15 {
+                    let mut suf_b = one.vdiv(prod_b);
+                    for i in (1..k).rev() {
+                        let vb = vals_b[i];
+                        vals_b[i] = pref_b[i].vmul(suf_b);
+                        suf_b = suf_b.vmul(vb);
+                    }
+                    vals_b[0] = suf_b;
+                } else {
+                    Self::montgomery_batch_inv_x4_inplace_cold(&mut vals_b[..k], ok_mb);
+                }
+            }
+        }
+    }};
+}
+
 #[cold]
 #[inline(never)]
 #[target_feature(enable = "avx2")]
@@ -114,11 +188,12 @@ fn extract_so3_fallback_cold_x4(
     raw_sy_v: F64x4,
     early_mask: i32,
     r_mats_v: Option<&[[F64x4; 3]; 3]>,
-) -> [Mat3; 4] {
+    out: &mut core::mem::MaybeUninit<[Mat3; 4]>,
+) {
     let a_m = extract_mat_lanes_x4(cov_v);
     let cy_a = raw_cy_v.to_array();
     let sy_a = raw_sy_v.to_array();
-    if let Some(rm) = r_mats_v {
+    out.write(if let Some(rm) = r_mats_v {
         let init_mats = extract_mat_lanes_x4(rm);
         std::array::from_fn(|k| {
             if (early_mask & (1 << k)) != 0 {
@@ -129,7 +204,8 @@ fn extract_so3_fallback_cold_x4(
         })
     } else {
         std::array::from_fn(|k| extract_so3_rotation(&a_m[k], cy_a[k], sy_a[k]))
-    }
+    });
+    unsafe { crate::simd4::vzeroupper_after_ptr_win64(out.as_ptr()) };
 }
 
 #[inline(never)]
@@ -138,7 +214,8 @@ fn extract_so3_rotation_x4(
     cov_v: &[[F64x4; 3]; 3],
     raw_cy_v: F64x4,
     raw_sy_v: F64x4,
-) -> [Mat3; 4] {
+    out: &mut core::mem::MaybeUninit<[Mat3; 4]>,
+) {
     let zero = F64x4::splat(0.0);
     let one = F64x4::splat(1.0);
     let half = F64x4::splat(0.5);
@@ -161,7 +238,9 @@ fn extract_so3_rotation_x4(
         .vand(t0.vadd(t2).vge(zero))
         .vand(t0.vadd(t1).vge(zero));
     if b0_ok.movemask() != 15 {
-        return extract_so3_fallback_cold_x4(cov_v, raw_cy_v, raw_sy_v, 0, None);
+        extract_so3_fallback_cold_x4(cov_v, raw_cy_v, raw_sy_v, 0, None, out);
+        unsafe { crate::simd4::vzeroupper_after_ptr_win64(out.as_ptr()) };
+        return;
     }
     let tr_best = t0.vadd(t1).vadd(t2);
     let r0 = [cy, sy, zero];
@@ -191,9 +270,12 @@ fn extract_so3_rotation_x4(
     let early0 = w0_len2.vlt(tol12).movemask();
     if early0 != 0 {
         if early0 == 15 {
-            return extract_mat_lanes_x4(&r_init);
+            out.write(extract_mat_lanes_x4(&r_init));
+        } else {
+            extract_so3_fallback_cold_x4(cov_v, raw_cy_v, raw_sy_v, early0, Some(&r_init), out);
         }
-        return extract_so3_fallback_cold_x4(cov_v, raw_cy_v, raw_sy_v, early0, Some(&r_init));
+        unsafe { crate::simd4::vzeroupper_after_ptr_win64(out.as_ptr()) };
+        return;
     }
 
     let half_c = half.vmul(one.vadd(cy)).vmax(zero).vsqrt();
@@ -260,9 +342,12 @@ fn extract_so3_rotation_x4(
         let early = w_len2.vlt(tol12).movemask();
         if early != 0 {
             if early == 15 {
-                return extract_mat_lanes_x4(&r);
+                out.write(extract_mat_lanes_x4(&r));
+            } else {
+                extract_so3_fallback_cold_x4(cov_v, raw_cy_v, raw_sy_v, early, Some(&r), out);
             }
-            return extract_so3_fallback_cold_x4(cov_v, raw_cy_v, raw_sy_v, early, Some(&r));
+            unsafe { crate::simd4::vzeroupper_after_ptr_win64(out.as_ptr()) };
+            return;
         }
         let scale = cayley_scale_x4(w_len2, one, half, eps30);
         let (dx, dy, dz) = (omega[0].vmul(scale), omega[1].vmul(scale), omega[2].vmul(scale));
@@ -282,7 +367,8 @@ fn extract_so3_rotation_x4(
         qz = nz.vmul(inv);
     }
     let r = quat_to_mat_x4(qw, qx, qy, qz);
-    extract_mat_lanes_x4(&r)
+    out.write(extract_mat_lanes_x4(&r));
+    unsafe { crate::simd4::vzeroupper_after_ptr_win64(out.as_ptr()) };
 }
 
 #[cold]
@@ -639,13 +725,57 @@ pub(crate) struct LeggedQuadScratch {
     pub(crate) prof_sw_contact_ns: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub(super) struct WebProfCounters {
+    pub(super) tan_ns: u64,
+    pub(super) mass_ns: u64,
+    pub(super) aero_ns: u64,
+    pub(super) rft_ns: u64,
+    pub(super) sgs_edge_ns: u64,
+    pub(super) sgs_hgs_ns: u64,
+    pub(super) sgs_hjac_ns: u64,
+    pub(super) sgs_strut_ns: u64,
+    pub(super) fin_ns: u64,
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(not(test), allow(dead_code))]
+fn alloc_zeroed_pelagic_scratch() -> Box<PelagicQuadScratch> {
+    let layout = std::alloc::Layout::new::<PelagicQuadScratch>();
+    // SAFETY: Every field in `PelagicQuadScratch` is zero-valid POD (`F64x4`, `u64`, `u8`).
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut PelagicQuadScratch };
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    unsafe { Box::from_raw(ptr) }
+}
+
+#[cold]
+#[inline(never)]
+#[cfg_attr(not(test), allow(dead_code))]
+fn alloc_zeroed_web_scratch() -> Box<WebQuadScratch> {
+    let layout = std::alloc::Layout::new::<WebQuadScratch>();
+    // SAFETY: All numeric/bool fields are zero-valid POD; `prof_t_mark` is written `None`.
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut WebQuadScratch };
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    unsafe {
+        core::ptr::write(&raw mut (*ptr).prof_t_mark, None);
+        Box::from_raw(ptr)
+    }
+}
+
 #[derive(Clone, Debug)]
 #[repr(C, align(32))]
 pub(crate) struct QuadAvx2Scratch {
-    pub(super) pelagic: PelagicQuadScratch,
-    pub(super) web: WebQuadScratch,
     pub(super) proto3: super::proto3_simd::Proto3QuadScratch,
     pub(super) legged_pair: [LeggedQuadScratch; 2],
+    pub(super) pelagic_cold: Option<Box<PelagicQuadScratch>>,
+    pub(super) web_cold: Option<Box<WebQuadScratch>>,
+    pub(super) web_prof: WebProfCounters,
     pub(crate) breach_fallback_lanes: u64,
     pub(crate) general_fallback_lanes: u64,
     pub(crate) proto3_quad_hits: u64,
@@ -659,43 +789,67 @@ pub(crate) struct QuadAvx2Scratch {
 
 impl Default for QuadAvx2Scratch {
     fn default() -> Self {
-        // SAFETY: All numeric fields are zero-valid POD (`F64x4`, primitives); `Option<Arc<LeggedCache>>`
-        // slots are initialized to `None` before assuming initialization.
+        // SAFETY: All numeric fields are zero-valid POD (`F64x4`, primitives); `Option` fields are
+        // explicitly written `None` before assuming initialization.
         unsafe {
             let mut uninit = core::mem::MaybeUninit::<Self>::zeroed();
             let ptr = uninit.as_mut_ptr();
             core::ptr::write(&raw mut (*ptr).legged_pair[0].last_same_lc, None);
             core::ptr::write(&raw mut (*ptr).legged_pair[1].last_same_lc, None);
-            core::ptr::write(&raw mut (*ptr).web.prof_t_mark, None);
+            core::ptr::write(&raw mut (*ptr).pelagic_cold, None);
+            core::ptr::write(&raw mut (*ptr).web_cold, None);
             uninit.assume_init()
         }
     }
 }
 
 impl QuadAvx2Scratch {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn pelagic_mut(&mut self) -> &mut PelagicQuadScratch {
+        self.pelagic_cold.get_or_insert_with(alloc_zeroed_pelagic_scratch)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn web_mut(&mut self) -> &mut WebQuadScratch {
+        let prof_en = self.prof_enabled;
+        let w = self.web_cold.get_or_insert_with(alloc_zeroed_web_scratch);
+        w.prof_enabled = prof_en;
+        w
+    }
+
     #[inline(always)]
     pub(crate) fn set_prof_enabled(&mut self, en: bool) {
         self.prof_enabled = en;
         self.legged_pair[0].prof_enabled = en;
-        self.web.prof_enabled = en;
+        if let Some(w) = self.web_cold.as_deref_mut() {
+            w.prof_enabled = en;
+        }
     }
 
     #[inline(always)]
     pub(crate) fn cold_hit_counts(&self) -> (u64, u64) {
-        (
-            self.pelagic.pos.hinge_cold_hits + self.web.pos.hinge_cold_hits,
-            self.pelagic.pos.dist_cold_hits + self.web.pos.dist_cold_hits,
-        )
+        let (ph, pd) = self
+            .pelagic_cold
+            .as_deref()
+            .map_or((0, 0), |p| (p.pos.hinge_cold_hits, p.pos.dist_cold_hits));
+        let (wh, wd) = self
+            .web_cold
+            .as_deref()
+            .map_or((0, 0), |w| (w.pos.hinge_cold_hits, w.pos.dist_cold_hits));
+        (ph + wh, pd + wd)
     }
 
     #[inline(always)]
     pub(crate) fn hc_breakdown(&self) -> ([u64; 6], [u64; 6]) {
-        let p = &self.pelagic.pos;
-        let w = &self.web.pos;
-        (
-            [p.hc_uv, p.hc_planar, p.hc_3d_col, p.hc_3d_fast, p.hc_u3d, p.hc_pm_mix],
-            [w.hc_uv, w.hc_planar, w.hc_3d_col, w.hc_3d_fast, w.hc_3d_oop, w.hc_pm_mix],
-        )
+        let pel = self.pelagic_cold.as_deref().map_or([0; 6], |p| {
+            let p = &p.pos;
+            [p.hc_uv, p.hc_planar, p.hc_3d_col, p.hc_3d_fast, p.hc_u3d, p.hc_pm_mix]
+        });
+        let web = self.web_cold.as_deref().map_or([0; 6], |w| {
+            let w = &w.pos;
+            [w.hc_uv, w.hc_planar, w.hc_3d_col, w.hc_3d_fast, w.hc_3d_oop, w.hc_pm_mix]
+        });
+        (pel, web)
     }
 
     #[inline(always)]
@@ -719,16 +873,18 @@ impl QuadAvx2Scratch {
 
     #[inline(always)]
     pub(crate) fn web_sub_ns(&self) -> [u64; 9] {
+        let wp = &self.web_prof;
+        let wc = self.web_cold.as_deref();
         [
-            self.web.prof_web_tan_ns,
-            self.web.prof_web_mass_ns,
-            self.web.prof_web_aero_ns,
-            self.web.prof_web_rft_ns,
-            self.web.prof_web_sgs_edge_ns,
-            self.web.prof_web_sgs_hgs_ns,
-            self.web.prof_web_sgs_hjac_ns,
-            self.web.prof_web_sgs_strut_ns,
-            self.web.prof_web_fin_ns,
+            wp.tan_ns + wc.map_or(0, |w| w.prof_web_tan_ns),
+            wp.mass_ns + wc.map_or(0, |w| w.prof_web_mass_ns),
+            wp.aero_ns + wc.map_or(0, |w| w.prof_web_aero_ns),
+            wp.rft_ns + wc.map_or(0, |w| w.prof_web_rft_ns),
+            wp.sgs_edge_ns + wc.map_or(0, |w| w.prof_web_sgs_edge_ns),
+            wp.sgs_hgs_ns + wc.map_or(0, |w| w.prof_web_sgs_hgs_ns),
+            wp.sgs_hjac_ns + wc.map_or(0, |w| w.prof_web_sgs_hjac_ns),
+            wp.sgs_strut_ns + wc.map_or(0, |w| w.prof_web_sgs_strut_ns),
+            wp.fin_ns + wc.map_or(0, |w| w.prof_web_fin_ns),
         ]
     }
 
@@ -737,17 +893,18 @@ impl QuadAvx2Scratch {
     pub(crate) fn new_boxed() -> Box<Self> {
         let layout = std::alloc::Layout::new::<Self>();
         // SAFETY: All numeric fields in `QuadAvx2Scratch` are zero-valid POD (`F64x4`, primitives),
-        // and the two `Option<Arc<LeggedCache>>` fields are explicitly written `None` before `Box::from_raw`.
+        // and the `Option` fields are explicitly written `None` before `Box::from_raw`.
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut Self };
         if ptr.is_null() {
             std::alloc::handle_alloc_error(layout);
         }
         // SAFETY: `ptr` came from `alloc_zeroed(layout)` with proper size and alignment, and
-        // `last_same_lc` is written `None` via raw pointer writes without creating uninit references.
+        // `Option` fields are written `None` via raw pointer writes without creating uninit references.
         unsafe {
             core::ptr::write(&raw mut (*ptr).legged_pair[0].last_same_lc, None);
             core::ptr::write(&raw mut (*ptr).legged_pair[1].last_same_lc, None);
-            core::ptr::write(&raw mut (*ptr).web.prof_t_mark, None);
+            core::ptr::write(&raw mut (*ptr).pelagic_cold, None);
+            core::ptr::write(&raw mut (*ptr).web_cold, None);
             Box::from_raw(ptr)
         }
     }
@@ -4114,7 +4271,8 @@ impl Mechanics {
         *lcn3 = last_normals[3];
         *lb3 = const_buoy3;
 
-        let out = Self::finish_quad_epilogue_x4(
+        let mut out = core::mem::MaybeUninit::uninit();
+        Self::finish_quad_epilogue_x4(
             n,
             any_hydro_any,
             rest_3d,
@@ -4130,8 +4288,9 @@ impl Mechanics {
             [c_mut0, c_mut1, c_mut2, c_mut3],
             [cached_rot0, cached_rot1, cached_rot2, cached_rot3],
             &rest_fwds,
+            &mut out,
         );
-        (out, 0)
+        (unsafe { out.assume_init() }, 0)
     }
 
     #[inline]
@@ -4155,7 +4314,8 @@ impl Mechanics {
         v_from: [F64x4; 3],
         v_to: [F64x4; 3],
         vec: [F64x4; 3],
-    ) -> [F64x4; 3] {
+        out: &mut [F64x4; 3],
+    ) {
         let vf_a = [v_from[0].to_array(), v_from[1].to_array(), v_from[2].to_array()];
         let vt_a = [v_to[0].to_array(), v_to[1].to_array(), v_to[2].to_array()];
         let vc_a = [vec[0].to_array(), vec[1].to_array(), vec[2].to_array()];
@@ -4172,11 +4332,12 @@ impl Mechanics {
             oy[lane] = r[1];
             oz[lane] = r[2];
         }
-        [
+        *out = [
             F64x4::new(ox[0], ox[1], ox[2], ox[3]),
             F64x4::new(oy[0], oy[1], oy[2], oy[3]),
             F64x4::new(oz[0], oz[1], oz[2], oz[3]),
-        ]
+        ];
+        crate::simd4::vzeroupper_after_ptr_win64(out.as_ptr());
     }
 
     #[inline]
@@ -4195,7 +4356,9 @@ impl Mechanics {
         let s2 = dot3_x4(k, k);
         let deg = s2.vlt(eps18).vor(one.vadd(c).vle(eps12));
         if deg.movemask() != 0 {
-            return Self::rotate_vec_to_vec_cold_x4(v_from, v_to, vec);
+            let mut out = [one; 3];
+            Self::rotate_vec_to_vec_cold_x4(v_from, v_to, vec, &mut out);
+            return out;
         }
         let inv_1pc = one.vdiv(one.vadd(c));
         let kxv = cross3_x4(k, vec);
@@ -4275,6 +4438,7 @@ impl Mechanics {
                 s.st.qz[ni] = rq[2];
             }
         }
+        crate::simd4::vzeroupper_after_ptr_win64(s as *const LeggedQuadScratch);
     }
 
     #[cold]
@@ -4284,6 +4448,7 @@ impl Mechanics {
         const COLD_CAP: usize = 3 * MAX_NON_ANC;
         let k = vals.len().min(COLD_CAP).min(out.len());
         if k == 0 {
+            crate::simd4::vzeroupper_before_ret_win64();
             return;
         }
         let one = F64x4::splat(1.0);
@@ -4291,6 +4456,7 @@ impl Mechanics {
             for i in 0..k {
                 out[i] = one.vdiv(vals[i]);
             }
+            crate::simd4::vzeroupper_after_ptr_win64(out.as_ptr());
             return;
         }
         let mut tmp_in = [[0.0f64; 4]; COLD_CAP];
@@ -4320,6 +4486,7 @@ impl Mechanics {
         for i in 0..k {
             out[i] = F64x4::new(tmp_out[i][0], tmp_out[i][1], tmp_out[i][2], tmp_out[i][3]);
         }
+        crate::simd4::vzeroupper_after_ptr_win64(out.as_ptr());
     }
 
     #[cold]
@@ -4371,75 +4538,6 @@ impl Mechanics {
         }
     }
 
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    unsafe fn montgomery_batch_inv_x4_dual_inplace<const CAP: usize>(
-        vals_a: &mut [F64x4],
-        vals_b: &mut [F64x4],
-    ) {
-        let k = vals_a.len().min(vals_b.len()).min(CAP);
-        if k == 0 {
-            return;
-        }
-        let vals_a = &mut vals_a[..k];
-        let vals_b = &mut vals_b[..k];
-        let one = F64x4::splat(1.0);
-        if k == 1 {
-            vals_a[0] = one.vdiv(vals_a[0]);
-            vals_b[0] = one.vdiv(vals_b[0]);
-            return;
-        }
-        let mut pref_a = [one; CAP];
-        let mut pref_b = [one; CAP];
-        for i in 1..k {
-            pref_a[i] = pref_a[i - 1].vmul(vals_a[i - 1]);
-            pref_b[i] = pref_b[i - 1].vmul(vals_b[i - 1]);
-        }
-        let prod_a = pref_a[k - 1].vmul(vals_a[k - 1]);
-        let prod_b = pref_b[k - 1].vmul(vals_b[k - 1]);
-        let lo150 = F64x4::splat(1.0e-150);
-        let hi150 = F64x4::splat(1.0e150);
-        let ok_ma = prod_a.vis_finite().vand(prod_a.vgt(lo150)).vand(prod_a.vlt(hi150)).movemask();
-        let ok_mb = prod_b.vis_finite().vand(prod_b.vgt(lo150)).vand(prod_b.vlt(hi150)).movemask();
-        if ok_ma == 15 && ok_mb == 15 {
-            let mut suf_a = one.vdiv(prod_a);
-            let mut suf_b = one.vdiv(prod_b);
-            for i in (1..k).rev() {
-                let va = vals_a[i];
-                let vb = vals_b[i];
-                vals_a[i] = pref_a[i].vmul(suf_a);
-                vals_b[i] = pref_b[i].vmul(suf_b);
-                suf_a = suf_a.vmul(va);
-                suf_b = suf_b.vmul(vb);
-            }
-            vals_a[0] = suf_a;
-            vals_b[0] = suf_b;
-        } else {
-            if ok_ma == 15 {
-                let mut suf_a = one.vdiv(prod_a);
-                for i in (1..k).rev() {
-                    let va = vals_a[i];
-                    vals_a[i] = pref_a[i].vmul(suf_a);
-                    suf_a = suf_a.vmul(va);
-                }
-                vals_a[0] = suf_a;
-            } else {
-                Self::montgomery_batch_inv_x4_inplace_cold(&mut vals_a[..k], ok_ma);
-            }
-            if ok_mb == 15 {
-                let mut suf_b = one.vdiv(prod_b);
-                for i in (1..k).rev() {
-                    let vb = vals_b[i];
-                    vals_b[i] = pref_b[i].vmul(suf_b);
-                    suf_b = suf_b.vmul(vb);
-                }
-                vals_b[0] = suf_b;
-            } else {
-                Self::montgomery_batch_inv_x4_inplace_cold(&mut vals_b[..k], ok_mb);
-            }
-        }
-    }
-
     #[cold]
     #[inline(never)]
     #[target_feature(enable = "avx2")]
@@ -4459,7 +4557,9 @@ impl Mechanics {
         ch1: &LegChainMeta,
         ch2: &LegChainMeta,
         ch3: &LegChainMeta,
-    ) -> ([F64x4; 3], F64x4) {
+        out_d: &mut [F64x4; 3],
+        out_r: &mut F64x4,
+    ) {
         let e0 = if SAME_LC {
             [F64x4::splat(ch0.e0[0]), F64x4::splat(ch0.e0[1]), F64x4::splat(ch0.e0[2])]
         } else {
@@ -4478,10 +4578,9 @@ impl Mechanics {
             F64x4::vselect(m_le12, qf_le12[1], F64x4::vselect(m_gtmax, qf_max[1], F64x4::vselect(m_ltmin, qf_min[1], qf[1]))),
             F64x4::vselect(m_le12, qf_le12[2], F64x4::vselect(m_gtmax, qf_max[2], F64x4::vselect(m_ltmin, qf_min[2], qf[2]))),
         ];
-        (
-            sub3_x4(qf_cl, qh),
-            F64x4::vselect(m_le12, r_min, F64x4::vselect(m_gtmax, r_max, F64x4::vselect(m_ltmin, r_min, r))),
-        )
+        *out_d = sub3_x4(qf_cl, qh);
+        *out_r = F64x4::vselect(m_le12, r_min, F64x4::vselect(m_gtmax, r_max, F64x4::vselect(m_ltmin, r_min, r)));
+        crate::simd4::vzeroupper_after_ptr_win64(out_d.as_ptr());
     }
 
     #[inline(never)]
@@ -4647,8 +4746,9 @@ impl Mechanics {
                 let m_gtmax = r.vgt(r_max);
                 let m_ltmin = r.vlt(r_min);
                 if m_le12.vor(m_gtmax).vor(m_ltmin).movemask() != 0 {
-                    (d, r) = Self::clamp_legged_ik_target_cold_x4::<SAME_LC>(
+                    Self::clamp_legged_ik_target_cold_x4::<SAME_LC>(
                         m_le12, m_gtmax, m_ltmin, one, qh, qf, d, r, r_min, r_max, ch0, ch1, ch2, ch3,
+                        &mut d, &mut r,
                     );
                 }
                 r_in[c_arr] = r;
@@ -4831,7 +4931,7 @@ impl Mechanics {
                 s.st.qz[f_idx] = F64x4::vselect(m12, qf_gt[2], qf_le[2]);
             }
         }
-        deg_any
+        crate::simd4::vzeroupper_after_ptr_with_win64(s as *const LeggedQuadScratch, deg_any)
     }
 
     #[cold]
@@ -5039,6 +5139,7 @@ impl Mechanics {
             s.st.qy[f_idx] = F64x4::vselect(m12, qf_gt[1], qf_le[1]);
             s.st.qz[f_idx] = F64x4::vselect(m12, qf_gt[2], qf_le[2]);
         }
+        crate::simd4::vzeroupper_after_ptr_win64(s as *const LeggedQuadScratch);
     }
 
     #[cold]
@@ -5243,30 +5344,42 @@ impl Mechanics {
                 ];
             }
         }
+        crate::simd4::vzeroupper_after_ptr_win64(s as *const LeggedQuadScratch);
     }
 
+    #[cold]
     #[inline(never)]
-    #[target_feature(enable = "avx2")]
     pub(super) unsafe fn transpose_legged_ik_from_scalar_x4(
         m_non_anc: usize,
         s: &mut LeggedQuadScratch,
     ) {
         let m_non_anc = m_non_anc.min(MAX_NON_ANC);
         for k in 0..3 {
-            s.jac.anc_len[k] = F64x4::new(
-                s.ik.q_anc_len[0][k],
-                s.ik.q_anc_len[1][k],
-                s.ik.q_anc_len[2][k],
-                s.ik.q_anc_len[3][k],
+            core::ptr::write(
+                (&mut s.jac.anc_len[k].0 as *mut std::arch::x86_64::__m256d).cast::<[f64; 4]>(),
+                [
+                    s.ik.q_anc_len[0][k],
+                    s.ik.q_anc_len[1][k],
+                    s.ik.q_anc_len[2][k],
+                    s.ik.q_anc_len[3][k],
+                ],
             );
         }
         let qt = &s.ik.q_node_tgt;
         for idx in 0..m_non_anc {
-            s.jac.na_tgt[idx] = [
-                F64x4::new(qt[0][idx][0], qt[1][idx][0], qt[2][idx][0], qt[3][idx][0]),
-                F64x4::new(qt[0][idx][1], qt[1][idx][1], qt[2][idx][1], qt[3][idx][1]),
-                F64x4::new(qt[0][idx][2], qt[1][idx][2], qt[2][idx][2], qt[3][idx][2]),
-            ];
+            let [d0, d1, d2] = &mut s.jac.na_tgt[idx];
+            core::ptr::write(
+                (&mut d0.0 as *mut std::arch::x86_64::__m256d).cast::<[f64; 4]>(),
+                [qt[0][idx][0], qt[1][idx][0], qt[2][idx][0], qt[3][idx][0]],
+            );
+            core::ptr::write(
+                (&mut d1.0 as *mut std::arch::x86_64::__m256d).cast::<[f64; 4]>(),
+                [qt[0][idx][1], qt[1][idx][1], qt[2][idx][1], qt[3][idx][1]],
+            );
+            core::ptr::write(
+                (&mut d2.0 as *mut std::arch::x86_64::__m256d).cast::<[f64; 4]>(),
+                [qt[0][idx][2], qt[1][idx][2], qt[2][idx][2], qt[3][idx][2]],
+            );
         }
     }
 
@@ -5525,232 +5638,158 @@ impl Mechanics {
                 }
             }
         }
+        crate::simd4::vzeroupper_after_ptr_win64(st as *const LeggedDynBuf);
     }
 
+    /// Non-ancestral NA quaternion sweeps on an aligned organism pair (`x8` registers).
+    ///
+    /// # Safety
+    /// Caller must ensure `s_a` and `s_b` are distinct, valid, aligned pointers,
+    /// `a_anc`, `b_anc`, `c_anc`, and `na_node[idx]` are `< INLINE_NODES`, and `M_NA <= MAX_NON_ANC`;
+    /// `sysv64-unwind` preserves Rust unwinding semantics on `panic = "unwind"`.
     #[inline(never)]
     #[target_feature(enable = "avx2")]
-    unsafe fn step_legged_na_sweep_x8<const M_NA: usize>(
+    #[allow(improper_ctypes_definitions)]
+    unsafe extern "sysv64-unwind" fn step_legged_na_sweep_x8<const M_NA: usize>(
         a_anc: usize,
         b_anc: usize,
         c_anc: usize,
-        h_v: F64x4,
-        pair: &mut [LeggedQuadScratch; 2],
+        h: f64,
+        s_a: *mut LeggedQuadScratch,
+        s_b: *mut LeggedQuadScratch,
     ) {
         let a_anc = a_anc & 7;
         let b_anc = b_anc & 7;
         let c_anc = c_anc & 7;
-        let [s_a, s_b] = pair;
+        let h_v = F64x4::splat(h);
+        let s_a = &mut *s_a;
+        let s_b = &mut *s_b;
         let jac_a = &s_a.jac;
         let jac_b = &s_b.jac;
         let st_a = &mut s_a.st;
         let st_b = &mut s_b.st;
 
+        macro_rules! na_row12_dl {
+            ($st:expr, $jac:expr, $r:expr, $i:expr, $idx:expr, $col:expr, $g_i:ident, $other_anc:expr) => {{
+                let va = [$st.vx[a_anc], $st.vy[a_anc], $st.vz[a_anc]];
+                let vi = [$st.vx[$i], $st.vy[$i], $st.vz[$i]];
+                let vo = [$st.vx[$other_anc], $st.vy[$other_anc], $st.vz[$other_anc]];
+                let jv = dot3_x4($jac.$g_i, sub3_x4(vi, va))
+                    .vadd(dot3_x4($r.dl, sub3_x4(vo, va)));
+                let old_l = $st.na_lam[$idx][$col];
+                let dl = $r.c[$col]
+                    .vadd(h_v.vmul(jv))
+                    .vadd($r.sref[$col].vmul(old_l))
+                    .vmul($r.nid[$col]);
+                $st.na_lam[$idx][$col] = old_l.vadd(dl);
+                dl
+            }};
+        }
+
+        macro_rules! na_row12_upd {
+            ($st:expr, $jac:expr, $r:expr, $i:expr, $g_i:ident, $g_s:ident, $other_anc:expr, $dl:expr) => {{
+                let si = $jac.im_ih_arr[$i].vmul($dl);
+                $st.vx[$i] = $st.vx[$i].vadd($jac.$g_i[0].vmul(si));
+                $st.vy[$i] = $st.vy[$i].vadd($jac.$g_i[1].vmul(si));
+                $st.vz[$i] = $st.vz[$i].vadd($jac.$g_i[2].vmul(si));
+                let so = $jac.im_ih_arr[$other_anc].vmul($dl);
+                $st.vx[$other_anc] = $st.vx[$other_anc].vadd($r.dl[0].vmul(so));
+                $st.vy[$other_anc] = $st.vy[$other_anc].vadd($r.dl[1].vmul(so));
+                $st.vz[$other_anc] = $st.vz[$other_anc].vadd($r.dl[2].vmul(so));
+                let sa = $jac.im_ih_arr[a_anc].vmul($dl);
+                $st.vx[a_anc] = $st.vx[a_anc].vsub($r.$g_s[0].vmul(sa));
+                $st.vy[a_anc] = $st.vy[a_anc].vsub($r.$g_s[1].vmul(sa));
+                $st.vz[a_anc] = $st.vz[a_anc].vsub($r.$g_s[2].vmul(sa));
+            }};
+        }
+
+        macro_rules! na_row3_dl {
+            ($st:expr, $jac:expr, $r:expr, $i:expr, $idx:expr) => {{
+                let va = [$st.vx[a_anc], $st.vy[a_anc], $st.vz[a_anc]];
+                let vi = [$st.vx[$i], $st.vy[$i], $st.vz[$i]];
+                let vb = [$st.vx[b_anc], $st.vy[b_anc], $st.vz[b_anc]];
+                let vc = [$st.vx[c_anc], $st.vy[c_anc], $st.vz[c_anc]];
+                let jv = dot3_x4($jac.g3i, sub3_x4(vi, va))
+                    .vadd(dot3_x4($r.vxd, sub3_x4(vb, va)))
+                    .vadd(dot3_x4($r.dxu, sub3_x4(vc, va)));
+                let old_l = $st.na_lam[$idx][2];
+                let dl = $r.c[2]
+                    .vadd(h_v.vmul(jv))
+                    .vadd($r.sref[2].vmul(old_l))
+                    .vmul($r.nid[2]);
+                $st.na_lam[$idx][2] = old_l.vadd(dl);
+                dl
+            }};
+        }
+
+        macro_rules! na_row3_upd {
+            ($st:expr, $jac:expr, $r:expr, $i:expr, $dl:expr) => {{
+                let si = $jac.im_ih_arr[$i].vmul($dl);
+                $st.vx[$i] = $st.vx[$i].vadd($jac.g3i[0].vmul(si));
+                $st.vy[$i] = $st.vy[$i].vadd($jac.g3i[1].vmul(si));
+                $st.vz[$i] = $st.vz[$i].vadd($jac.g3i[2].vmul(si));
+                let sb = $jac.im_ih_arr[b_anc].vmul($dl);
+                $st.vx[b_anc] = $st.vx[b_anc].vadd($r.vxd[0].vmul(sb));
+                $st.vy[b_anc] = $st.vy[b_anc].vadd($r.vxd[1].vmul(sb));
+                $st.vz[b_anc] = $st.vz[b_anc].vadd($r.vxd[2].vmul(sb));
+                let sc = $jac.im_ih_arr[c_anc].vmul($dl);
+                $st.vx[c_anc] = $st.vx[c_anc].vadd($r.dxu[0].vmul(sc));
+                $st.vy[c_anc] = $st.vy[c_anc].vadd($r.dxu[1].vmul(sc));
+                $st.vz[c_anc] = $st.vz[c_anc].vadd($r.dxu[2].vmul(sc));
+                let sa = $jac.im_ih_arr[a_anc].vmul($dl);
+                $st.vx[a_anc] = $st.vx[a_anc].vsub($r.g3s[0].vmul(sa));
+                $st.vy[a_anc] = $st.vy[a_anc].vsub($r.g3s[1].vmul(sa));
+                $st.vz[a_anc] = $st.vz[a_anc].vsub($r.g3s[2].vmul(sa));
+            }};
+        }
+
         for idx in 0..core::hint::black_box(M_NA).min(MAX_NON_ANC) {
-            let ia = usize::from(jac_a.na_node[idx]) & 7;
-            let ib = usize::from(jac_b.na_node[idx]) & 7;
+            let i = usize::from(jac_a.na_node[idx]) & 7;
+            let ra = &jac_a.na[idx];
+            let rb = &jac_b.na[idx];
 
             // Row 1: d . u / L
-            {
-                let jac_a = core::hint::black_box(jac_a);
-                let jac_b = core::hint::black_box(jac_b);
-                let ra = core::hint::black_box(&jac_a.na[idx]);
-                let rb = core::hint::black_box(&jac_b.na[idx]);
-                let (jv_a, jv_b) = {
-                    let va_a = [st_a.vx[a_anc], st_a.vy[a_anc], st_a.vz[a_anc]];
-                    let vi_a = [st_a.vx[ia], st_a.vy[ia], st_a.vz[ia]];
-                    let vb_a = [st_a.vx[b_anc], st_a.vy[b_anc], st_a.vz[b_anc]];
-                    let va_b = [st_b.vx[a_anc], st_b.vy[a_anc], st_b.vz[a_anc]];
-                    let vi_b = [st_b.vx[ib], st_b.vy[ib], st_b.vz[ib]];
-                    let vb_b = [st_b.vx[b_anc], st_b.vy[b_anc], st_b.vz[b_anc]];
-                    (
-                        dot3_x4(jac_a.g1i, sub3_x4(vi_a, va_a))
-                            .vadd(dot3_x4(ra.dl, sub3_x4(vb_a, va_a))),
-                        dot3_x4(jac_b.g1i, sub3_x4(vi_b, va_b))
-                            .vadd(dot3_x4(rb.dl, sub3_x4(vb_b, va_b))),
-                    )
-                };
-                let old_la = st_a.na_lam[idx][0];
-                let old_lb = st_b.na_lam[idx][0];
-                let dl_a = ra.c[0]
-                    .vadd(h_v.vmul(jv_a))
-                    .vadd(ra.sref[0].vmul(old_la))
-                    .vmul(ra.nid[0]);
-                let dl_b = rb.c[0]
-                    .vadd(h_v.vmul(jv_b))
-                    .vadd(rb.sref[0].vmul(old_lb))
-                    .vmul(rb.nid[0]);
-                st_a.na_lam[idx][0] = old_la.vadd(dl_a);
-                st_b.na_lam[idx][0] = old_lb.vadd(dl_b);
-                let si_a = jac_a.im_ih_arr[ia].vmul(dl_a);
-                let sb_a = jac_a.im_ih_arr[b_anc].vmul(dl_a);
-                let sa_a = jac_a.im_ih_arr[a_anc].vmul(dl_a);
-                st_a.vx[ia] = st_a.vx[ia].vadd(jac_a.g1i[0].vmul(si_a));
-                st_a.vy[ia] = st_a.vy[ia].vadd(jac_a.g1i[1].vmul(si_a));
-                st_a.vz[ia] = st_a.vz[ia].vadd(jac_a.g1i[2].vmul(si_a));
-                st_a.vx[b_anc] = st_a.vx[b_anc].vadd(ra.dl[0].vmul(sb_a));
-                st_a.vy[b_anc] = st_a.vy[b_anc].vadd(ra.dl[1].vmul(sb_a));
-                st_a.vz[b_anc] = st_a.vz[b_anc].vadd(ra.dl[2].vmul(sb_a));
-                st_a.vx[a_anc] = st_a.vx[a_anc].vsub(ra.g1s[0].vmul(sa_a));
-                st_a.vy[a_anc] = st_a.vy[a_anc].vsub(ra.g1s[1].vmul(sa_a));
-                st_a.vz[a_anc] = st_a.vz[a_anc].vsub(ra.g1s[2].vmul(sa_a));
-                let si_b = jac_b.im_ih_arr[ib].vmul(dl_b);
-                let sb_b = jac_b.im_ih_arr[b_anc].vmul(dl_b);
-                let sa_b = jac_b.im_ih_arr[a_anc].vmul(dl_b);
-                st_b.vx[ib] = st_b.vx[ib].vadd(jac_b.g1i[0].vmul(si_b));
-                st_b.vy[ib] = st_b.vy[ib].vadd(jac_b.g1i[1].vmul(si_b));
-                st_b.vz[ib] = st_b.vz[ib].vadd(jac_b.g1i[2].vmul(si_b));
-                st_b.vx[b_anc] = st_b.vx[b_anc].vadd(rb.dl[0].vmul(sb_b));
-                st_b.vy[b_anc] = st_b.vy[b_anc].vadd(rb.dl[1].vmul(sb_b));
-                st_b.vz[b_anc] = st_b.vz[b_anc].vadd(rb.dl[2].vmul(sb_b));
-                st_b.vx[a_anc] = st_b.vx[a_anc].vsub(rb.g1s[0].vmul(sa_b));
-                st_b.vy[a_anc] = st_b.vy[a_anc].vsub(rb.g1s[1].vmul(sa_b));
-                st_b.vz[a_anc] = st_b.vz[a_anc].vsub(rb.g1s[2].vmul(sa_b));
-            }
+            let dl1_a = na_row12_dl!(st_a, jac_a, ra, i, idx, 0, g1i, b_anc);
+            let dl1_b = na_row12_dl!(st_b, jac_b, rb, i, idx, 0, g1i, b_anc);
+            na_row12_upd!(st_a, jac_a, ra, i, g1i, g1s, b_anc, dl1_a);
+            na_row12_upd!(st_b, jac_b, rb, i, g1i, g1s, b_anc, dl1_b);
 
             // Row 2: d . v / L
-            {
-                let jac_a = core::hint::black_box(jac_a);
-                let jac_b = core::hint::black_box(jac_b);
-                let ra = core::hint::black_box(&jac_a.na[idx]);
-                let rb = core::hint::black_box(&jac_b.na[idx]);
-                let (jv_a, jv_b) = {
-                    let va_a = [st_a.vx[a_anc], st_a.vy[a_anc], st_a.vz[a_anc]];
-                    let vi_a = [st_a.vx[ia], st_a.vy[ia], st_a.vz[ia]];
-                    let vc_a = [st_a.vx[c_anc], st_a.vy[c_anc], st_a.vz[c_anc]];
-                    let va_b = [st_b.vx[a_anc], st_b.vy[a_anc], st_b.vz[a_anc]];
-                    let vi_b = [st_b.vx[ib], st_b.vy[ib], st_b.vz[ib]];
-                    let vc_b = [st_b.vx[c_anc], st_b.vy[c_anc], st_b.vz[c_anc]];
-                    (
-                        dot3_x4(jac_a.g2i, sub3_x4(vi_a, va_a))
-                            .vadd(dot3_x4(ra.dl, sub3_x4(vc_a, va_a))),
-                        dot3_x4(jac_b.g2i, sub3_x4(vi_b, va_b))
-                            .vadd(dot3_x4(rb.dl, sub3_x4(vc_b, va_b))),
-                    )
-                };
-                let old_la = st_a.na_lam[idx][1];
-                let old_lb = st_b.na_lam[idx][1];
-                let dl_a = ra.c[1]
-                    .vadd(h_v.vmul(jv_a))
-                    .vadd(ra.sref[1].vmul(old_la))
-                    .vmul(ra.nid[1]);
-                let dl_b = rb.c[1]
-                    .vadd(h_v.vmul(jv_b))
-                    .vadd(rb.sref[1].vmul(old_lb))
-                    .vmul(rb.nid[1]);
-                st_a.na_lam[idx][1] = old_la.vadd(dl_a);
-                st_b.na_lam[idx][1] = old_lb.vadd(dl_b);
-                let si_a = jac_a.im_ih_arr[ia].vmul(dl_a);
-                let sc_a = jac_a.im_ih_arr[c_anc].vmul(dl_a);
-                let sa_a = jac_a.im_ih_arr[a_anc].vmul(dl_a);
-                st_a.vx[ia] = st_a.vx[ia].vadd(jac_a.g2i[0].vmul(si_a));
-                st_a.vy[ia] = st_a.vy[ia].vadd(jac_a.g2i[1].vmul(si_a));
-                st_a.vz[ia] = st_a.vz[ia].vadd(jac_a.g2i[2].vmul(si_a));
-                st_a.vx[c_anc] = st_a.vx[c_anc].vadd(ra.dl[0].vmul(sc_a));
-                st_a.vy[c_anc] = st_a.vy[c_anc].vadd(ra.dl[1].vmul(sc_a));
-                st_a.vz[c_anc] = st_a.vz[c_anc].vadd(ra.dl[2].vmul(sc_a));
-                st_a.vx[a_anc] = st_a.vx[a_anc].vsub(ra.g2s[0].vmul(sa_a));
-                st_a.vy[a_anc] = st_a.vy[a_anc].vsub(ra.g2s[1].vmul(sa_a));
-                st_a.vz[a_anc] = st_a.vz[a_anc].vsub(ra.g2s[2].vmul(sa_a));
-                let si_b = jac_b.im_ih_arr[ib].vmul(dl_b);
-                let sc_b = jac_b.im_ih_arr[c_anc].vmul(dl_b);
-                let sa_b = jac_b.im_ih_arr[a_anc].vmul(dl_b);
-                st_b.vx[ib] = st_b.vx[ib].vadd(jac_b.g2i[0].vmul(si_b));
-                st_b.vy[ib] = st_b.vy[ib].vadd(jac_b.g2i[1].vmul(si_b));
-                st_b.vz[ib] = st_b.vz[ib].vadd(jac_b.g2i[2].vmul(si_b));
-                st_b.vx[c_anc] = st_b.vx[c_anc].vadd(rb.dl[0].vmul(sc_b));
-                st_b.vy[c_anc] = st_b.vy[c_anc].vadd(rb.dl[1].vmul(sc_b));
-                st_b.vz[c_anc] = st_b.vz[c_anc].vadd(rb.dl[2].vmul(sc_b));
-                st_b.vx[a_anc] = st_b.vx[a_anc].vsub(rb.g2s[0].vmul(sa_b));
-                st_b.vy[a_anc] = st_b.vy[a_anc].vsub(rb.g2s[1].vmul(sa_b));
-                st_b.vz[a_anc] = st_b.vz[a_anc].vsub(rb.g2s[2].vmul(sa_b));
-            }
+            let dl2_a = na_row12_dl!(st_a, jac_a, ra, i, idx, 1, g2i, c_anc);
+            let dl2_b = na_row12_dl!(st_b, jac_b, rb, i, idx, 1, g2i, c_anc);
+            na_row12_upd!(st_a, jac_a, ra, i, g2i, g2s, c_anc, dl2_a);
+            na_row12_upd!(st_b, jac_b, rb, i, g2i, g2s, c_anc, dl2_b);
 
             // Row 3: d . (u x v) / L^2
-            {
-                let jac_a = core::hint::black_box(jac_a);
-                let jac_b = core::hint::black_box(jac_b);
-                let ra = core::hint::black_box(&jac_a.na[idx]);
-                let rb = core::hint::black_box(&jac_b.na[idx]);
-                let (jv_a, jv_b) = {
-                    let va_a = [st_a.vx[a_anc], st_a.vy[a_anc], st_a.vz[a_anc]];
-                    let vi_a = [st_a.vx[ia], st_a.vy[ia], st_a.vz[ia]];
-                    let vb_a = [st_a.vx[b_anc], st_a.vy[b_anc], st_a.vz[b_anc]];
-                    let vc_a = [st_a.vx[c_anc], st_a.vy[c_anc], st_a.vz[c_anc]];
-                    let va_b = [st_b.vx[a_anc], st_b.vy[a_anc], st_b.vz[a_anc]];
-                    let vi_b = [st_b.vx[ib], st_b.vy[ib], st_b.vz[ib]];
-                    let vb_b = [st_b.vx[b_anc], st_b.vy[b_anc], st_b.vz[b_anc]];
-                    let vc_b = [st_b.vx[c_anc], st_b.vy[c_anc], st_b.vz[c_anc]];
-                    (
-                        dot3_x4(jac_a.g3i, sub3_x4(vi_a, va_a))
-                            .vadd(dot3_x4(ra.vxd, sub3_x4(vb_a, va_a)))
-                            .vadd(dot3_x4(ra.dxu, sub3_x4(vc_a, va_a))),
-                        dot3_x4(jac_b.g3i, sub3_x4(vi_b, va_b))
-                            .vadd(dot3_x4(rb.vxd, sub3_x4(vb_b, va_b)))
-                            .vadd(dot3_x4(rb.dxu, sub3_x4(vc_b, va_b))),
-                    )
-                };
-                let old_la = st_a.na_lam[idx][2];
-                let old_lb = st_b.na_lam[idx][2];
-                let dl_a = ra.c[2]
-                    .vadd(h_v.vmul(jv_a))
-                    .vadd(ra.sref[2].vmul(old_la))
-                    .vmul(ra.nid[2]);
-                let dl_b = rb.c[2]
-                    .vadd(h_v.vmul(jv_b))
-                    .vadd(rb.sref[2].vmul(old_lb))
-                    .vmul(rb.nid[2]);
-                st_a.na_lam[idx][2] = old_la.vadd(dl_a);
-                st_b.na_lam[idx][2] = old_lb.vadd(dl_b);
-                let si_a = jac_a.im_ih_arr[ia].vmul(dl_a);
-                let sb_a = jac_a.im_ih_arr[b_anc].vmul(dl_a);
-                let sc_a = jac_a.im_ih_arr[c_anc].vmul(dl_a);
-                let sa_a = jac_a.im_ih_arr[a_anc].vmul(dl_a);
-                st_a.vx[ia] = st_a.vx[ia].vadd(jac_a.g3i[0].vmul(si_a));
-                st_a.vy[ia] = st_a.vy[ia].vadd(jac_a.g3i[1].vmul(si_a));
-                st_a.vz[ia] = st_a.vz[ia].vadd(jac_a.g3i[2].vmul(si_a));
-                st_a.vx[b_anc] = st_a.vx[b_anc].vadd(ra.vxd[0].vmul(sb_a));
-                st_a.vy[b_anc] = st_a.vy[b_anc].vadd(ra.vxd[1].vmul(sb_a));
-                st_a.vz[b_anc] = st_a.vz[b_anc].vadd(ra.vxd[2].vmul(sb_a));
-                st_a.vx[c_anc] = st_a.vx[c_anc].vadd(ra.dxu[0].vmul(sc_a));
-                st_a.vy[c_anc] = st_a.vy[c_anc].vadd(ra.dxu[1].vmul(sc_a));
-                st_a.vz[c_anc] = st_a.vz[c_anc].vadd(ra.dxu[2].vmul(sc_a));
-                st_a.vx[a_anc] = st_a.vx[a_anc].vsub(ra.g3s[0].vmul(sa_a));
-                st_a.vy[a_anc] = st_a.vy[a_anc].vsub(ra.g3s[1].vmul(sa_a));
-                st_a.vz[a_anc] = st_a.vz[a_anc].vsub(ra.g3s[2].vmul(sa_a));
-                let si_b = jac_b.im_ih_arr[ib].vmul(dl_b);
-                let sb_b = jac_b.im_ih_arr[b_anc].vmul(dl_b);
-                let sc_b = jac_b.im_ih_arr[c_anc].vmul(dl_b);
-                let sa_b = jac_b.im_ih_arr[a_anc].vmul(dl_b);
-                st_b.vx[ib] = st_b.vx[ib].vadd(jac_b.g3i[0].vmul(si_b));
-                st_b.vy[ib] = st_b.vy[ib].vadd(jac_b.g3i[1].vmul(si_b));
-                st_b.vz[ib] = st_b.vz[ib].vadd(jac_b.g3i[2].vmul(si_b));
-                st_b.vx[b_anc] = st_b.vx[b_anc].vadd(rb.vxd[0].vmul(sb_b));
-                st_b.vy[b_anc] = st_b.vy[b_anc].vadd(rb.vxd[1].vmul(sb_b));
-                st_b.vz[b_anc] = st_b.vz[b_anc].vadd(rb.vxd[2].vmul(sb_b));
-                st_b.vx[c_anc] = st_b.vx[c_anc].vadd(rb.dxu[0].vmul(sc_b));
-                st_b.vy[c_anc] = st_b.vy[c_anc].vadd(rb.dxu[1].vmul(sc_b));
-                st_b.vz[c_anc] = st_b.vz[c_anc].vadd(rb.dxu[2].vmul(sc_b));
-                st_b.vx[a_anc] = st_b.vx[a_anc].vsub(rb.g3s[0].vmul(sa_b));
-                st_b.vy[a_anc] = st_b.vy[a_anc].vsub(rb.g3s[1].vmul(sa_b));
-                st_b.vz[a_anc] = st_b.vz[a_anc].vsub(rb.g3s[2].vmul(sa_b));
-            }
+            let dl3_a = na_row3_dl!(st_a, jac_a, ra, i, idx);
+            let dl3_b = na_row3_dl!(st_b, jac_b, rb, i, idx);
+            na_row3_upd!(st_a, jac_a, ra, i, dl3_a);
+            na_row3_upd!(st_b, jac_b, rb, i, dl3_b);
         }
+        crate::simd4::vzeroupper_after_ptr_win64(s_b as *const LeggedQuadScratch);
     }
 
+    /// Legged ground contact + friction sweeps on an aligned organism pair (`x8` registers).
+    ///
+    /// # Safety
+    /// Caller must ensure `s_a`, `s_b`, and `masks` are mutually disjoint, valid, aligned
+    /// pointers and `N <= INLINE_NODES`; `sysv64-unwind` preserves Rust unwinding on `panic = "unwind"`.
     #[inline(never)]
     #[target_feature(enable = "avx2")]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn step_legged_contacts_sweep_x8<const N: usize, const ALL_MU_POS: bool>(
-        any_mu_a: bool,
-        any_mu_b: bool,
-        h_v: F64x4,
-        cn_active_a: &mut u8,
-        ct_active_a: &mut u8,
-        cn_active_b: &mut u8,
-        ct_active_b: &mut u8,
-        pair: &mut [LeggedQuadScratch; 2],
+    #[allow(improper_ctypes_definitions)]
+    unsafe extern "sysv64-unwind" fn step_legged_contacts_sweep_x8<const N: usize, const ALL_MU_POS: bool>(
+        any_mu_flags: u8,
+        h: f64,
+        masks: *mut [u8; 4],
+        s_a: *mut LeggedQuadScratch,
+        s_b: *mut LeggedQuadScratch,
     ) {
-        let [s_a, s_b] = pair;
+        let any_mu_a = (any_mu_flags & 1) != 0;
+        let any_mu_b = (any_mu_flags & 2) != 0;
+        let h_v = F64x4::splat(h);
+        let masks_ref = &mut *masks;
+        let s_a = &mut *s_a;
+        let s_b = &mut *s_b;
         let jac_a = &s_a.jac;
         let jac_b = &s_b.jac;
         let st_a = &mut s_a.st;
@@ -5762,13 +5801,20 @@ impl Mechanics {
         let zero = F64x4::splat(0.0);
         let one = F64x4::splat(1.0);
         let eps60 = F64x4::splat(1e-60);
-        let mut cna = *cn_active_a;
-        let mut cta = *ct_active_a;
-        let mut cnb = *cn_active_b;
-        let mut ctb = *ct_active_b;
-
+        let [mut cna, mut cta, mut cnb, mut ctb] = *masks_ref;
         macro_rules! contact_friction_one {
-            ($i:expr, $bit:expr, $new_ln:expr, $in_contact:expr, $in_c_m:expr, $mu_v:expr, $mu_pos:expr, $ct_mask:expr, $jac:expr, $st:expr) => {{
+            (
+                $i:expr,
+                $bit:expr,
+                $new_ln:expr,
+                $in_contact:expr,
+                $in_c_m:expr,
+                $mu_v:expr,
+                $mu_pos:expr,
+                $ct_mask:ident,
+                $jac:expr,
+                $st:expr
+            ) => {{
                 if $in_c_m == 15 {
                     let orig_vx = $st.vx[$i];
                     let orig_vy = $st.vy[$i];
@@ -5797,12 +5843,12 @@ impl Mechanics {
                     $st.contact_lam_ctx[$i] = tx_c;
                     $st.contact_lam_cty[$i] = ty_c;
                     if tx_c.vne(zero).vor(ty_c.vne(zero)).movemask() != 0 {
-                        *$ct_mask |= $bit;
+                        $ct_mask |= $bit;
                     } else {
-                        *$ct_mask &= !$bit;
+                        $ct_mask &= !$bit;
                     }
-                } else if $in_c_m != 0 || (*$ct_mask & $bit) != 0 {
-                    let has_ct = if (*$ct_mask & $bit) != 0 {
+                } else if $in_c_m != 0 || ($ct_mask & $bit) != 0 {
+                    let has_ct = if ($ct_mask & $bit) != 0 {
                         $st.contact_lam_ctx[$i]
                             .vne(zero)
                             .vor($st.contact_lam_cty[$i].vne(zero))
@@ -5848,12 +5894,12 @@ impl Mechanics {
                         $st.contact_lam_ctx[$i] = ltx_new;
                         $st.contact_lam_cty[$i] = lty_new;
                         if ltx_new.vne(zero).vor(lty_new.vne(zero)).movemask() != 0 {
-                            *$ct_mask |= $bit;
+                            $ct_mask |= $bit;
                         } else {
-                            *$ct_mask &= !$bit;
+                            $ct_mask &= !$bit;
                         }
                     } else {
-                        *$ct_mask &= !$bit;
+                        $ct_mask &= !$bit;
                     }
                 }
             }};
@@ -5861,8 +5907,10 @@ impl Mechanics {
 
         for i in 0..core::hint::black_box(N).min(INLINE_NODES) {
             let bit = 1u8 << (i & 7);
-            let gi_a = jac_a.contact_g0[i].vadd(h_v.vmul(st_a.vz[i]));
-            let gi_b = jac_b.contact_g0[i].vadd(h_v.vmul(st_b.vz[i]));
+            let vza = st_a.vz[i];
+            let vzb = st_b.vz[i];
+            let gi_a = jac_a.contact_g0[i].vadd(h_v.vmul(vza));
+            let gi_b = jac_b.contact_g0[i].vadd(h_v.vmul(vzb));
             if ((cna | cta | cnb | ctb) & bit) == 0
                 && gi_a.vgt(zero).vand(gi_b.vgt(zero)).movemask() == 15
             {
@@ -5881,15 +5929,15 @@ impl Mechanics {
             if dln_m_a != 0 {
                 let chosen = if dln_m_a == 15 {
                     st_a.contact_lam_cn[i] = new_ln_a;
-                    st_a.vz[i] = st_a.vz[i].vadd(jac_a.im_ih_arr[i].vmul(dln_a));
+                    st_a.vz[i] = vza.vadd(jac_a.im_ih_arr[i].vmul(dln_a));
                     new_ln_a
                 } else {
                     let c = F64x4::vselect(dln_nz_a, new_ln_a, old_ln_a);
                     st_a.contact_lam_cn[i] = c;
                     st_a.vz[i] = F64x4::vselect(
                         dln_nz_a,
-                        st_a.vz[i].vadd(jac_a.im_ih_arr[i].vmul(dln_a)),
-                        st_a.vz[i],
+                        vza.vadd(jac_a.im_ih_arr[i].vmul(dln_a)),
+                        vza,
                     );
                     c
                 };
@@ -5902,15 +5950,15 @@ impl Mechanics {
             if dln_m_b != 0 {
                 let chosen = if dln_m_b == 15 {
                     st_b.contact_lam_cn[i] = new_ln_b;
-                    st_b.vz[i] = st_b.vz[i].vadd(jac_b.im_ih_arr[i].vmul(dln_b));
+                    st_b.vz[i] = vzb.vadd(jac_b.im_ih_arr[i].vmul(dln_b));
                     new_ln_b
                 } else {
                     let c = F64x4::vselect(dln_nz_b, new_ln_b, old_ln_b);
                     st_b.contact_lam_cn[i] = c;
                     st_b.vz[i] = F64x4::vselect(
                         dln_nz_b,
-                        st_b.vz[i].vadd(jac_b.im_ih_arr[i].vmul(dln_b)),
-                        st_b.vz[i],
+                        vzb.vadd(jac_b.im_ih_arr[i].vmul(dln_b)),
+                        vzb,
                     );
                     c
                 };
@@ -5928,109 +5976,50 @@ impl Mechanics {
             let act_b = dln_m_b != 0 || ((cnb | ctb) & bit) != 0;
             let need_mu_a = if ALL_MU_POS { act_a } else { any_mu_a && act_a };
             let need_mu_b = if ALL_MU_POS { act_b } else { any_mu_b && act_b };
-            if need_mu_a && need_mu_b {
+            if need_mu_a {
                 let in_c_a = if ALL_MU_POS { new_ln_a.vgt(zero) } else { new_ln_a.vgt(zero).vand(mu_pos_a) };
-                let in_c_b = if ALL_MU_POS { new_ln_b.vgt(zero) } else { new_ln_b.vgt(zero).vand(mu_pos_b) };
                 let in_cm_a = in_c_a.movemask();
+                contact_friction_one!(i, bit, new_ln_a, in_c_a, in_cm_a, mu_v_a, mu_pos_a, cta, jac_a, st_a);
+            }
+            if need_mu_b {
+                let in_c_b = if ALL_MU_POS { new_ln_b.vgt(zero) } else { new_ln_b.vgt(zero).vand(mu_pos_b) };
                 let in_cm_b = in_c_b.movemask();
-                if in_cm_a == 15 && in_cm_b == 15 {
-                    let ovx_a = st_a.vx[i];
-                    let ovy_a = st_a.vy[i];
-                    let olx_a = st_a.contact_lam_ctx[i];
-                    let oly_a = st_a.contact_lam_cty[i];
-                    let mh_a = jac_a.contact_mh[i];
-                    let tx0_a = olx_a.vsub(mh_a.vmul(ovx_a));
-                    let ty0_a = oly_a.vsub(mh_a.vmul(ovy_a));
-                    let lim_a = mu_v_a.vmul(new_ln_a);
-                    let tn2_a = tx0_a.vmul(tx0_a).vadd(ty0_a.vmul(ty0_a));
-                    let slip_a = tn2_a.vgt(lim_a.vmul(lim_a)).vand(tn2_a.vgt(eps60));
-
-                    let ovx_b = st_b.vx[i];
-                    let ovy_b = st_b.vy[i];
-                    let olx_b = st_b.contact_lam_ctx[i];
-                    let oly_b = st_b.contact_lam_cty[i];
-                    let mh_b = jac_b.contact_mh[i];
-                    let tx0_b = olx_b.vsub(mh_b.vmul(ovx_b));
-                    let ty0_b = oly_b.vsub(mh_b.vmul(ovy_b));
-                    let lim_b = mu_v_b.vmul(new_ln_b);
-                    let tn2_b = tx0_b.vmul(tx0_b).vadd(ty0_b.vmul(ty0_b));
-                    let slip_b = tn2_b.vgt(lim_b.vmul(lim_b)).vand(tn2_b.vgt(eps60));
-
-                    let sm_a = slip_a.movemask();
-                    let sm_b = slip_b.movemask();
-                    let (txc_a, tyc_a, txc_b, tyc_b) = if sm_a != 0 && sm_b != 0 {
-                        let rn_a = F64x4::vselect(slip_a, tn2_a, one).vsqrt();
-                        let rn_b = F64x4::vselect(slip_b, tn2_b, one).vsqrt();
-                        let s_sl_a = lim_a.vdiv(rn_a);
-                        let s_sl_b = lim_b.vdiv(rn_b);
-                        (
-                            F64x4::vselect(slip_a, tx0_a.vmul(s_sl_a), tx0_a),
-                            F64x4::vselect(slip_a, ty0_a.vmul(s_sl_a), ty0_a),
-                            F64x4::vselect(slip_b, tx0_b.vmul(s_sl_b), tx0_b),
-                            F64x4::vselect(slip_b, ty0_b.vmul(s_sl_b), ty0_b),
-                        )
-                    } else {
-                        let (ta, ua) = if sm_a != 0 {
-                            let s = lim_a.vdiv(F64x4::vselect(slip_a, tn2_a, one).vsqrt());
-                            (F64x4::vselect(slip_a, tx0_a.vmul(s), tx0_a), F64x4::vselect(slip_a, ty0_a.vmul(s), ty0_a))
-                        } else {
-                            (tx0_a, ty0_a)
-                        };
-                        let (tb, ub) = if sm_b != 0 {
-                            let s = lim_b.vdiv(F64x4::vselect(slip_b, tn2_b, one).vsqrt());
-                            (F64x4::vselect(slip_b, tx0_b.vmul(s), tx0_b), F64x4::vselect(slip_b, ty0_b.vmul(s), ty0_b))
-                        } else {
-                            (tx0_b, ty0_b)
-                        };
-                        (ta, ua, tb, ub)
-                    };
-                    let sc_a = jac_a.im_ih_arr[i];
-                    let sc_b = jac_b.im_ih_arr[i];
-                    st_a.vx[i] = ovx_a.vadd(sc_a.vmul(txc_a.vsub(olx_a)));
-                    st_a.vy[i] = ovy_a.vadd(sc_a.vmul(tyc_a.vsub(oly_a)));
-                    st_a.contact_lam_ctx[i] = txc_a;
-                    st_a.contact_lam_cty[i] = tyc_a;
-                    st_b.vx[i] = ovx_b.vadd(sc_b.vmul(txc_b.vsub(olx_b)));
-                    st_b.vy[i] = ovy_b.vadd(sc_b.vmul(tyc_b.vsub(oly_b)));
-                    st_b.contact_lam_ctx[i] = txc_b;
-                    st_b.contact_lam_cty[i] = tyc_b;
-                    if txc_a.vne(zero).vor(tyc_a.vne(zero)).movemask() != 0 {
-                        cta |= bit;
-                    } else {
-                        cta &= !bit;
-                    }
-                    if txc_b.vne(zero).vor(tyc_b.vne(zero)).movemask() != 0 {
-                        ctb |= bit;
-                    } else {
-                        ctb &= !bit;
-                    }
-                } else {
-                    contact_friction_one!(i, bit, new_ln_a, in_c_a, in_cm_a, mu_v_a, mu_pos_a, &mut cta, jac_a, st_a);
-                    contact_friction_one!(i, bit, new_ln_b, in_c_b, in_cm_b, mu_v_b, mu_pos_b, &mut ctb, jac_b, st_b);
-                }
-            } else {
-                if need_mu_a {
-                    let in_c_a = if ALL_MU_POS { new_ln_a.vgt(zero) } else { new_ln_a.vgt(zero).vand(mu_pos_a) };
-                    let in_cm_a = in_c_a.movemask();
-                    contact_friction_one!(i, bit, new_ln_a, in_c_a, in_cm_a, mu_v_a, mu_pos_a, &mut cta, jac_a, st_a);
-                }
-                if need_mu_b {
-                    let in_c_b = if ALL_MU_POS { new_ln_b.vgt(zero) } else { new_ln_b.vgt(zero).vand(mu_pos_b) };
-                    let in_cm_b = in_c_b.movemask();
-                    contact_friction_one!(i, bit, new_ln_b, in_c_b, in_cm_b, mu_v_b, mu_pos_b, &mut ctb, jac_b, st_b);
-                }
+                contact_friction_one!(i, bit, new_ln_b, in_c_b, in_cm_b, mu_v_b, mu_pos_b, ctb, jac_b, st_b);
             }
         }
-        *cn_active_a = cna;
-        *ct_active_a = cta;
-        *cn_active_b = cnb;
-        *ct_active_b = ctb;
+        *masks_ref = [cna, cta, cnb, ctb];
+        crate::simd4::vzeroupper_after_ptr_win64(masks_ref as *const [u8; 4]);
     }
 
+    #[cold]
     #[inline(never)]
     #[target_feature(enable = "avx2")]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn step_legged_sweeps_x8_const<
+    #[allow(improper_ctypes_definitions)]
+    unsafe extern "sysv64-unwind" fn step_legged_contacts_sweep_x8_mixed<const N: usize>(
+        any_mu_flags: u8,
+        h: f64,
+        masks: *mut [u8; 4],
+        s_a: *mut LeggedQuadScratch,
+        s_b: *mut LeggedQuadScratch,
+    ) {
+        Self::step_legged_contacts_sweep_x8::<N, false>(
+            any_mu_flags,
+            h,
+            masks,
+            s_a,
+            s_b,
+        );
+    }
+
+    /// Coupled edge, anchor, NA, and contact XPBD sweeps on an aligned organism pair (`x8` registers).
+    ///
+    /// # Safety
+    /// Internal `#[cfg(target_arch = "x86_64")]` Rust-only helper invoked solely from
+    /// `step_legged_3d_oct_impl_avx2`; `sysv64-unwind` preserves Rust unwinding on `panic = "unwind"`.
+    #[inline(never)]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
+    unsafe extern "sysv64-unwind" fn step_legged_sweeps_x8_const<
         const N: usize,
         const N_EDGES: usize,
         const M_NA: usize,
@@ -6044,7 +6033,8 @@ impl Mechanics {
         any_mu_b: bool,
         h: f64,
         pair: &mut [LeggedQuadScratch; 2],
-    ) -> (F64x4, F64x4) {
+        out_ns: &mut (F64x4, F64x4),
+    ) {
         assert!(N <= INLINE_NODES && N_EDGES <= INLINE_NODES && M_NA <= MAX_NON_ANC);
         let h_v = F64x4::splat(h);
         let a_anc = a_anc & 7;
@@ -6054,10 +6044,15 @@ impl Mechanics {
         for idx in 0..M_NA {
             let ni_a = usize::from(pair[0].jac.na_node[idx]) & 7;
             let ni_b = usize::from(pair[1].jac.na_node[idx]) & 7;
+            assert!(ni_a == ni_b);
             assert!(ni_a != a_anc && ni_a != b_anc && ni_a != c_anc);
             assert!(ni_b != a_anc && ni_b != b_anc && ni_b != c_anc);
         }
         for k in 0..N_EDGES {
+            assert!(
+                pair[0].jac.edge_child[k] == pair[1].jac.edge_child[k]
+                    && pair[0].jac.edge_parent[k] == pair[1].jac.edge_parent[k]
+            );
             assert!(
                 usize::from(pair[0].jac.edge_child[k]) & 7
                     != usize::from(pair[0].jac.edge_parent[k]) & 7
@@ -6066,10 +6061,8 @@ impl Mechanics {
         let zero = F64x4::splat(0.0);
         let all_mu_pos =
             pair[0].jac.mu_pos_mask.vand(pair[1].jac.mu_pos_mask).movemask() == 15;
-        let mut cn_active_a: u8 = 0;
-        let mut ct_active_a: u8 = 0;
-        let mut cn_active_b: u8 = 0;
-        let mut ct_active_b: u8 = 0;
+        let any_mu_flags = u8::from(any_mu_a) | (u8::from(any_mu_b) << 1);
+        let mut c_masks = [0u8; 4];
         let mut sw_ea_ns = 0u64;
         let mut sw_na_ns = 0u64;
         let mut sw_ct_ns = 0u64;
@@ -6086,99 +6079,98 @@ impl Mechanics {
                 for k in 0..N_EDGES {
                     let i = usize::from(jac_a.edge_child[k]) & 7;
                     let pi = usize::from(jac_a.edge_parent[k]) & 7;
+                    debug_assert!(
+                        jac_a.edge_child[k] == jac_b.edge_child[k]
+                            && jac_a.edge_parent[k] == jac_b.edge_parent[k]
+                    );
+                    debug_assert_ne!(i, pi);
 
-                    let ed_a = jac_a.edge_dir[k];
-                    let dv_a = [
-                        st_a.vx[i].vsub(st_a.vx[pi]),
-                        st_a.vy[i].vsub(st_a.vy[pi]),
-                        st_a.vz[i].vsub(st_a.vz[pi]),
-                    ];
-                    let ed_b = jac_b.edge_dir[k];
-                    let dv_b = [
-                        st_b.vx[i].vsub(st_b.vx[pi]),
-                        st_b.vy[i].vsub(st_b.vy[pi]),
-                        st_b.vz[i].vsub(st_b.vz[pi]),
-                    ];
-                    let jv_a = dot3_x4(ed_a, dv_a);
-                    let jv_b = dot3_x4(ed_b, dv_b);
-
-                    let old_la = st_a.edge_lam[k];
-                    let dl_a = jac_a.edge_c[k]
-                        .vadd(h_v.vmul(jv_a))
-                        .vadd(jac_a.edge_sref[k].vmul(old_la))
-                        .vmul(jac_a.edge_neg_inv_den[k]);
-                    st_a.edge_lam[k] = old_la.vadd(dl_a);
-                    let sci_a = jac_a.im_ih_arr[i].vmul(dl_a);
-                    let scp_a = jac_a.im_ih_arr[pi].vmul(dl_a);
-                    st_a.vx[i] = st_a.vx[i].vadd(ed_a[0].vmul(sci_a));
-                    st_a.vy[i] = st_a.vy[i].vadd(ed_a[1].vmul(sci_a));
-                    st_a.vz[i] = st_a.vz[i].vadd(ed_a[2].vmul(sci_a));
-                    st_a.vx[pi] = st_a.vx[pi].vsub(ed_a[0].vmul(scp_a));
-                    st_a.vy[pi] = st_a.vy[pi].vsub(ed_a[1].vmul(scp_a));
-                    st_a.vz[pi] = st_a.vz[pi].vsub(ed_a[2].vmul(scp_a));
-
-                    let old_lb = st_b.edge_lam[k];
-                    let dl_b = jac_b.edge_c[k]
-                        .vadd(h_v.vmul(jv_b))
-                        .vadd(jac_b.edge_sref[k].vmul(old_lb))
-                        .vmul(jac_b.edge_neg_inv_den[k]);
-                    st_b.edge_lam[k] = old_lb.vadd(dl_b);
-                    let sci_b = jac_b.im_ih_arr[i].vmul(dl_b);
-                    let scp_b = jac_b.im_ih_arr[pi].vmul(dl_b);
-                    st_b.vx[i] = st_b.vx[i].vadd(ed_b[0].vmul(sci_b));
-                    st_b.vy[i] = st_b.vy[i].vadd(ed_b[1].vmul(sci_b));
-                    st_b.vz[i] = st_b.vz[i].vadd(ed_b[2].vmul(sci_b));
-                    st_b.vx[pi] = st_b.vx[pi].vsub(ed_b[0].vmul(scp_b));
-                    st_b.vy[pi] = st_b.vy[pi].vsub(ed_b[1].vmul(scp_b));
-                    st_b.vz[pi] = st_b.vz[pi].vsub(ed_b[2].vmul(scp_b));
+                    macro_rules! edge_dl {
+                        ($jac:expr, $st:expr) => {{
+                            let ed = $jac.edge_dir[k];
+                            let vxi = $st.vx[i];
+                            let vyi = $st.vy[i];
+                            let vzi = $st.vz[i];
+                            let vxp = $st.vx[pi];
+                            let vyp = $st.vy[pi];
+                            let vzp = $st.vz[pi];
+                            let dv = [vxi.vsub(vxp), vyi.vsub(vyp), vzi.vsub(vzp)];
+                            let jv = dot3_x4(ed, dv);
+                            let old_l = $st.edge_lam[k];
+                            $jac.edge_c[k]
+                                .vadd(h_v.vmul(jv))
+                                .vadd($jac.edge_sref[k].vmul(old_l))
+                                .vmul($jac.edge_neg_inv_den[k])
+                        }};
+                    }
+                    macro_rules! edge_upd {
+                        ($jac:expr, $st:expr, $dl:expr) => {{
+                            let ed = $jac.edge_dir[k];
+                            let old_l = $st.edge_lam[k];
+                            let vxi = $st.vx[i];
+                            let vyi = $st.vy[i];
+                            let vzi = $st.vz[i];
+                            let vxp = $st.vx[pi];
+                            let vyp = $st.vy[pi];
+                            let vzp = $st.vz[pi];
+                            let dl = $dl;
+                            $st.edge_lam[k] = old_l.vadd(dl);
+                            let sci = $jac.im_ih_arr[i].vmul(dl);
+                            let scp = $jac.im_ih_arr[pi].vmul(dl);
+                            $st.vx[i] = vxi.vadd(ed[0].vmul(sci));
+                            $st.vy[i] = vyi.vadd(ed[1].vmul(sci));
+                            $st.vz[i] = vzi.vadd(ed[2].vmul(sci));
+                            $st.vx[pi] = vxp.vsub(ed[0].vmul(scp));
+                            $st.vy[pi] = vyp.vsub(ed[1].vmul(scp));
+                            $st.vz[pi] = vzp.vsub(ed[2].vmul(scp));
+                        }};
+                    }
+                    let dl_a = edge_dl!(jac_a, st_a);
+                    let dl_b = edge_dl!(jac_b, st_b);
+                    edge_upd!(jac_a, st_a, dl_a);
+                    edge_upd!(jac_b, st_b, dl_b);
                 }
 
                 macro_rules! anc_step_x8 {
                     ($idx_a:expr, $ia:expr, $ib:expr) => {{
-                        let ad_a = jac_a.anc_dir[$idx_a];
-                        let dv_a = [
-                            st_a.vx[$ib].vsub(st_a.vx[$ia]),
-                            st_a.vy[$ib].vsub(st_a.vy[$ia]),
-                            st_a.vz[$ib].vsub(st_a.vz[$ia]),
-                        ];
-                        let ad_b = jac_b.anc_dir[$idx_a];
-                        let dv_b = [
-                            st_b.vx[$ib].vsub(st_b.vx[$ia]),
-                            st_b.vy[$ib].vsub(st_b.vy[$ia]),
-                            st_b.vz[$ib].vsub(st_b.vz[$ia]),
-                        ];
-                        let jv_a = dot3_x4(ad_a, dv_a);
-                        let jv_b = dot3_x4(ad_b, dv_b);
-
-                        let old_la = st_a.anc_lam[$idx_a];
-                        let dl_a = jac_a.anc_c[$idx_a]
-                            .vadd(h_v.vmul(jv_a))
-                            .vadd(jac_a.anc_sref[$idx_a].vmul(old_la))
-                            .vmul(jac_a.anc_neg_inv_den[$idx_a]);
-                        st_a.anc_lam[$idx_a] = old_la.vadd(dl_a);
-                        let scb_a = jac_a.im_ih_arr[$ib].vmul(dl_a);
-                        let sca_a = jac_a.im_ih_arr[$ia].vmul(dl_a);
-                        st_a.vx[$ib] = st_a.vx[$ib].vadd(ad_a[0].vmul(scb_a));
-                        st_a.vy[$ib] = st_a.vy[$ib].vadd(ad_a[1].vmul(scb_a));
-                        st_a.vz[$ib] = st_a.vz[$ib].vadd(ad_a[2].vmul(scb_a));
-                        st_a.vx[$ia] = st_a.vx[$ia].vsub(ad_a[0].vmul(sca_a));
-                        st_a.vy[$ia] = st_a.vy[$ia].vsub(ad_a[1].vmul(sca_a));
-                        st_a.vz[$ia] = st_a.vz[$ia].vsub(ad_a[2].vmul(sca_a));
-
-                        let old_lb = st_b.anc_lam[$idx_a];
-                        let dl_b = jac_b.anc_c[$idx_a]
-                            .vadd(h_v.vmul(jv_b))
-                            .vadd(jac_b.anc_sref[$idx_a].vmul(old_lb))
-                            .vmul(jac_b.anc_neg_inv_den[$idx_a]);
-                        st_b.anc_lam[$idx_a] = old_lb.vadd(dl_b);
-                        let scb_b = jac_b.im_ih_arr[$ib].vmul(dl_b);
-                        let sca_b = jac_b.im_ih_arr[$ia].vmul(dl_b);
-                        st_b.vx[$ib] = st_b.vx[$ib].vadd(ad_b[0].vmul(scb_b));
-                        st_b.vy[$ib] = st_b.vy[$ib].vadd(ad_b[1].vmul(scb_b));
-                        st_b.vz[$ib] = st_b.vz[$ib].vadd(ad_b[2].vmul(scb_b));
-                        st_b.vx[$ia] = st_b.vx[$ia].vsub(ad_b[0].vmul(sca_b));
-                        st_b.vy[$ia] = st_b.vy[$ia].vsub(ad_b[1].vmul(sca_b));
-                        st_b.vz[$ia] = st_b.vz[$ia].vsub(ad_b[2].vmul(sca_b));
+                        macro_rules! anc_dl {
+                            ($jac:expr, $st:expr) => {{
+                                let ad = $jac.anc_dir[$idx_a];
+                                let va = [$st.vx[$ia], $st.vy[$ia], $st.vz[$ia]];
+                                let vb = [$st.vx[$ib], $st.vy[$ib], $st.vz[$ib]];
+                                let jv = dot3_x4(
+                                    ad,
+                                    [vb[0].vsub(va[0]), vb[1].vsub(va[1]), vb[2].vsub(va[2])],
+                                );
+                                let old_l = $st.anc_lam[$idx_a];
+                                $jac.anc_c[$idx_a]
+                                    .vadd(h_v.vmul(jv))
+                                    .vadd($jac.anc_sref[$idx_a].vmul(old_l))
+                                    .vmul($jac.anc_neg_inv_den[$idx_a])
+                            }};
+                        }
+                        macro_rules! anc_upd {
+                            ($jac:expr, $st:expr, $dl:expr) => {{
+                                let ad = $jac.anc_dir[$idx_a];
+                                let old_l = $st.anc_lam[$idx_a];
+                                let va = [$st.vx[$ia], $st.vy[$ia], $st.vz[$ia]];
+                                let vb = [$st.vx[$ib], $st.vy[$ib], $st.vz[$ib]];
+                                let dl = $dl;
+                                $st.anc_lam[$idx_a] = old_l.vadd(dl);
+                                let scb = $jac.im_ih_arr[$ib].vmul(dl);
+                                let sca = $jac.im_ih_arr[$ia].vmul(dl);
+                                $st.vx[$ib] = vb[0].vadd(ad[0].vmul(scb));
+                                $st.vy[$ib] = vb[1].vadd(ad[1].vmul(scb));
+                                $st.vz[$ib] = vb[2].vadd(ad[2].vmul(scb));
+                                $st.vx[$ia] = va[0].vsub(ad[0].vmul(sca));
+                                $st.vy[$ia] = va[1].vsub(ad[1].vmul(sca));
+                                $st.vz[$ia] = va[2].vsub(ad[2].vmul(sca));
+                            }};
+                        }
+                        let dl_a = anc_dl!(jac_a, st_a);
+                        let dl_b = anc_dl!(jac_b, st_b);
+                        anc_upd!(jac_a, st_a, dl_a);
+                        anc_upd!(jac_b, st_b, dl_b);
                     }};
                 }
                 anc_step_x8!(0, a_anc, b_anc);
@@ -6193,7 +6185,16 @@ impl Mechanics {
             } else {
                 None
             };
-            Self::step_legged_na_sweep_x8::<M_NA>(a_anc, b_anc, c_anc, h_v, pair);
+            {
+                let [s_a, s_b] = pair;
+                let s_a_ptr: *mut LeggedQuadScratch = s_a;
+                let s_b_ptr: *mut LeggedQuadScratch = s_b;
+                // SAFETY: `s_a_ptr` and `s_b_ptr` are distinct elements of `pair`, all ancestor/NA indices
+                // are validated above and masked `& 7`, and `M_NA <= MAX_NON_ANC`.
+                Self::step_legged_na_sweep_x8::<M_NA>(
+                    a_anc, b_anc, c_anc, h, s_a_ptr, s_b_ptr,
+                );
+            }
             let t2 = if let Some(s1) = t1 {
                 let now = std::time::Instant::now();
                 sw_na_ns += now.saturating_duration_since(s1).as_nanos() as u64;
@@ -6201,28 +6202,26 @@ impl Mechanics {
             } else {
                 None
             };
-            if all_mu_pos {
-                Self::step_legged_contacts_sweep_x8::<N, true>(
-                    true,
-                    true,
-                    h_v,
-                    &mut cn_active_a,
-                    &mut ct_active_a,
-                    &mut cn_active_b,
-                    &mut ct_active_b,
-                    pair,
-                );
-            } else {
-                Self::step_legged_contacts_sweep_x8::<N, false>(
-                    any_mu_a,
-                    any_mu_b,
-                    h_v,
-                    &mut cn_active_a,
-                    &mut ct_active_a,
-                    &mut cn_active_b,
-                    &mut ct_active_b,
-                    pair,
-                );
+            {
+                let [s_a, s_b] = pair;
+                let s_a_ptr: *mut LeggedQuadScratch = s_a;
+                let s_b_ptr: *mut LeggedQuadScratch = s_b;
+                let masks_ptr = core::ptr::addr_of_mut!(c_masks);
+                if all_mu_pos {
+                    // SAFETY: `s_a_ptr`, `s_b_ptr`, and stack `masks_ptr` are disjoint aligned pointers
+                    // and `N <= INLINE_NODES` is asserted above.
+                    Self::step_legged_contacts_sweep_x8::<N, true>(
+                        3, h, masks_ptr, s_a_ptr, s_b_ptr,
+                    );
+                } else {
+                    Self::step_legged_contacts_sweep_x8_mixed::<N>(
+                        any_mu_flags,
+                        h,
+                        masks_ptr,
+                        s_a_ptr,
+                        s_b_ptr,
+                    );
+                }
             }
             if let Some(s2) = t2 {
                 sw_ct_ns += s2.elapsed().as_nanos() as u64;
@@ -6241,7 +6240,8 @@ impl Mechanics {
             ns_a = ns_a.vadd(s_a.st.contact_lam_cn[i]);
             ns_b = ns_b.vadd(s_b.st.contact_lam_cn[i]);
         }
-        (ns_a, ns_b)
+        *out_ns = (ns_a, ns_b);
+        crate::simd4::vzeroupper_after_ptr_win64(out_ns as *const (F64x4, F64x4));
     }
 
     #[inline(never)]
@@ -6261,7 +6261,8 @@ impl Mechanics {
         mu_pos_mask: F64x4,
         jac: &LeggedJacBuf,
         st: &mut LeggedDynBuf,
-    ) -> F64x4 {
+        out_ns: &mut F64x4,
+    ) {
         assert!(N <= INLINE_NODES && N_EDGES <= INLINE_NODES && M_NA <= MAX_NON_ANC);
         let a_anc = a_anc & 7;
         let b_anc = b_anc & 7;
@@ -6377,15 +6378,9 @@ impl Mechanics {
         for i in 0..N {
             normal_sum = normal_sum.vadd(st.contact_lam_cn[i]);
         }
-        normal_sum
+        *out_ns = normal_sum;
+        crate::simd4::vzeroupper_after_ptr_win64(out_ns as *const F64x4);
     }
-
-
-
-
-
-
-
 
     #[inline(never)]
     #[target_feature(enable = "avx2")]
@@ -6406,7 +6401,8 @@ impl Mechanics {
         mu_pos_mask: F64x4,
         jac: &LeggedJacBuf,
         st: &mut LeggedDynBuf,
-    ) -> F64x4 {
+        out_ns: &mut F64x4,
+    ) {
         let n = n.min(INLINE_NODES);
         let n_edges = n_edges.min(INLINE_NODES);
         let m_non_anc = m_non_anc.min(MAX_NON_ANC);
@@ -6693,7 +6689,8 @@ impl Mechanics {
         for i in 0..n {
             normal_sum = normal_sum.vadd(st.contact_lam_cn[i]);
         }
-        normal_sum
+        *out_ns = normal_sum;
+        unsafe { crate::simd4::vzeroupper_after_ptr_win64(out_ns as *const F64x4) };
     }
 
     #[inline(never)]
@@ -6918,6 +6915,7 @@ impl Mechanics {
                 d_buf[3 * idx + 2].vneg(),
             ];
         }
+        crate::simd4::vzeroupper_after_ptr_win64(jac as *const LeggedJacBuf);
     }
 
     #[inline(never)]
@@ -7007,11 +7005,13 @@ impl Mechanics {
             d_buf[3 * idx + 2] = d2;
             st.na_lam[idx] = [zero; 3];
         }
+        crate::simd4::vzeroupper_after_ptr_win64(d_buf.as_ptr());
     }
 
     #[inline(never)]
     #[target_feature(enable = "avx2")]
-    unsafe fn build_legged_na_jac_x8<const M_NA: usize, const D_CAP: usize>(
+    #[allow(improper_ctypes_definitions)]
+    unsafe extern "sysv64-unwind" fn build_legged_na_jac_x8<const M_NA: usize, const D_CAP: usize>(
         a_anc: usize,
         b_anc: usize,
         c_anc: usize,
@@ -7026,9 +7026,10 @@ impl Mechanics {
         Self::fill_legged_na_jac_buf_x4::<M_NA, { 3 * MAX_NON_ANC }>(
             a_anc, b_anc, c_anc, &mut s_b.jac, &mut s_b.st, &mut s_b.na_d_buf,
         );
-        Self::montgomery_batch_inv_x4_dual_inplace::<D_CAP>(
+        montgomery_batch_inv_x4_dual_inline!(
+            D_CAP,
             &mut s_a.na_d_buf[..3 * m_na],
-            &mut s_b.na_d_buf[..3 * m_na],
+            &mut s_b.na_d_buf[..3 * m_na]
         );
         for idx in 0..m_na {
             s_a.jac.na[idx].nid = [
@@ -7042,6 +7043,7 @@ impl Mechanics {
                 s_b.na_d_buf[3 * idx + 2].vneg(),
             ];
         }
+        crate::simd4::vzeroupper_after_ptr_win64(pair as *const [LeggedQuadScratch; 2]);
     }
 
     #[inline(never)]
@@ -7055,7 +7057,8 @@ impl Mechanics {
         ms: &[(&Self, f64, f64, f64, f64, f64)],
         lcs: [&LeggedCache; 4],
         s: &mut LeggedQuadScratch,
-    ) -> (usize, [(f64, f64, f64, f64); 4]) {
+        out: &mut core::mem::MaybeUninit<(usize, [(f64, f64, f64, f64); 4])>,
+    ) {
         let k_len = ms.len();
         let zero = F64x4::splat(0.0);
         let one = F64x4::splat(1.0);
@@ -7303,7 +7306,8 @@ impl Mechanics {
             s.jac.bz_v = zero;
             [(0.0, 0.0, 0.0, 0.0); 4]
         };
-        (n_edges, pre_coms)
+        out.write((n_edges, pre_coms));
+        crate::simd4::vzeroupper_after_ptr_win64(out.as_ptr());
     }
 
     #[inline(never)]
@@ -7319,7 +7323,8 @@ impl Mechanics {
         compute_bounds: bool,
         lanes: &mut [(&mut Self, &Graph, f64, f64, f64, f64, f64)],
         s: &LeggedQuadScratch,
-    ) -> (i32, i32, [[f64; 3]; 4], [f64; 4], [f64; 4], (i32, [f64; 4], [f64; 4])) {
+        out: &mut core::mem::MaybeUninit<(i32, i32, [[f64; 3]; 4], [f64; 4], [f64; 4], (i32, [f64; 4], [f64; 4]))>,
+    ) {
         let k_len = lanes.len();
         let zero = F64x4::splat(0.0);
         let one = F64x4::splat(1.0);
@@ -7330,17 +7335,19 @@ impl Mechanics {
         let st = &s.st;
 
         let final_normal_v = final_normal_sum.vmul(inv_h_v).vmul(inv_h_v);
-        let mut finite_v = final_normal_v.vis_finite();
+        let mut nonfin = final_normal_v.vnonfin_sign();
         for i in 0..n {
-            finite_v = finite_v
-                .vand(st.px[i].vis_finite())
-                .vand(st.py[i].vis_finite())
-                .vand(st.pz[i].vis_finite())
-                .vand(st.vx[i].vis_finite())
-                .vand(st.vy[i].vis_finite())
-                .vand(st.vz[i].vis_finite());
+            let (px, py, pz) = (st.px[i], st.py[i], st.pz[i]);
+            let (vx, vy, vz) = (st.vx[i], st.vy[i], st.vz[i]);
+            nonfin = nonfin
+                .vor(px.vnonfin_sign())
+                .vor(py.vnonfin_sign())
+                .vor(pz.vnonfin_sign())
+                .vor(vx.vnonfin_sign())
+                .vor(vy.vnonfin_sign())
+                .vor(vz.vnonfin_sign());
         }
-        let finite_mask = finite_v.movemask();
+        let finite_mask = nonfin.movemask() ^ 15;
         let final_normal_arr = final_normal_v.to_array();
         if finite_mask == 15 && k_len == 4 {
             let (r0, rest1) = lanes.split_at_mut(1);
@@ -7417,31 +7424,17 @@ impl Mechanics {
             let bx_v = jac.bx_v;
             let by_v = jac.by_v;
             let bz_v = jac.bz_v;
-            let dx = F64x4::vselect(
-                m_ax.vis_finite().vand(bx_v.vis_finite()),
-                m_ax.vmul(inv_mt).vsub(bx_v),
-                zero,
-            );
-            let dy = F64x4::vselect(
-                m_ay.vis_finite().vand(by_v.vis_finite()),
-                m_ay.vmul(inv_mt).vsub(by_v),
-                zero,
-            );
-            let dz = F64x4::vselect(
-                m_az.vis_finite().vand(bz_v.vis_finite()),
-                m_az.vmul(inv_mt).vsub(bz_v),
-                zero,
-            );
-            let dx = F64x4::vselect(dx.vis_finite(), dx, zero);
-            let dy = F64x4::vselect(dy.vis_finite(), dy, zero);
-            let dz = F64x4::vselect(dz.vis_finite(), dz, zero);
+            let dx0 = m_ax.vmul(inv_mt).vsub(bx_v);
+            let dy0 = m_ay.vmul(inv_mt).vsub(by_v);
+            let dz0 = m_az.vmul(inv_mt).vsub(bz_v);
+            let dx = F64x4::vselect(dx0.vnonfin_sign(), zero, dx0);
+            let dy = F64x4::vselect(dy0.vnonfin_sign(), zero, dy0);
+            let dz = F64x4::vselect(dz0.vnonfin_sign(), zero, dz0);
             let dxa = dx.to_array();
             let dya = dy.to_array();
             let dza = dz.to_array();
-            let b_ok = jac.rm_fin
-                .vand(z_lo_v.vis_finite())
-                .vand(z_hi_v.vis_finite())
-                .movemask();
+            let z_nonfin = z_lo_v.vnonfin_sign().vor(z_hi_v.vnonfin_sign());
+            let b_ok = z_nonfin.vandnot(jac.rm_fin).movemask();
             (
                 b_ok,
                 [
@@ -7490,7 +7483,8 @@ impl Mechanics {
                 }
             }
         }
-        (finite_mask, bounds_ok_mask, deltas, z_los, z_his, (ok_h, wf0_a, wf1_a))
+        out.write((finite_mask, bounds_ok_mask, deltas, z_los, z_his, (ok_h, wf0_a, wf1_a)));
+        crate::simd4::vzeroupper_after_ptr_win64(out.as_ptr());
     }
 
     #[inline(never)]
@@ -7507,7 +7501,8 @@ impl Mechanics {
         compute_bounds: bool,
         lanes: &mut [(&mut Self, &Graph, f64, f64, f64, f64, f64)],
         s: &mut LeggedQuadScratch,
-    ) -> (i32, i32, [[f64; 3]; 4], [f64; 4], [f64; 4], (i32, [f64; 4], [f64; 4])) {
+        out: &mut core::mem::MaybeUninit<(i32, i32, [[f64; 3]; 4], [f64; 4], [f64; 4], (i32, [f64; 4], [f64; 4]))>,
+    ) {
         let k_len = lanes.len();
         assert!(
             (5..=INLINE_NODES).contains(&n)
@@ -7568,7 +7563,7 @@ impl Mechanics {
                 st,
             );
 
-            final_normal_sum = match (n, n_edges, m_non_anc, sweeps) {
+            match (n, n_edges, m_non_anc, sweeps) {
                 (5, 4, 2, 4) => Self::step_legged_sweeps_x4_const::<5, 4, 2, 4>(
                     a_anc,
                     b_anc,
@@ -7579,6 +7574,7 @@ impl Mechanics {
                     mu_pos_mask,
                     jac,
                     st,
+                    &mut final_normal_sum,
                 ),
                 (6, 5, 3, 4) => Self::step_legged_sweeps_x4_const::<6, 5, 3, 4>(
                     a_anc,
@@ -7590,6 +7586,7 @@ impl Mechanics {
                     mu_pos_mask,
                     jac,
                     st,
+                    &mut final_normal_sum,
                 ),
                 (7, 6, 4, 8) => Self::step_legged_sweeps_x4_const::<7, 6, 4, 8>(
                     a_anc,
@@ -7601,6 +7598,7 @@ impl Mechanics {
                     mu_pos_mask,
                     jac,
                     st,
+                    &mut final_normal_sum,
                 ),
                 (8, 7, 5, 8) => Self::step_legged_sweeps_x4_const::<8, 7, 5, 8>(
                     a_anc,
@@ -7612,6 +7610,7 @@ impl Mechanics {
                     mu_pos_mask,
                     jac,
                     st,
+                    &mut final_normal_sum,
                 ),
                 _ => Self::step_legged_sweeps_x4(
                     sweeps,
@@ -7629,8 +7628,9 @@ impl Mechanics {
                     mu_pos_mask,
                     jac,
                     st,
+                    &mut final_normal_sum,
                 ),
-            };
+            }
 
             for i in 0..n {
                 st.px[i] = st.px[i].vadd(h_v.vmul(st.vx[i]));
@@ -7650,7 +7650,9 @@ impl Mechanics {
             compute_bounds,
             lanes,
             s,
-        )
+            out,
+        );
+        crate::simd4::vzeroupper_after_ptr_win64(out.as_ptr());
     }
 
     #[inline(never)]
@@ -7795,9 +7797,10 @@ impl Mechanics {
                 }
             }
             let total_inv = (N_EDGES + n_um).min(INV_CAP);
-            Self::montgomery_batch_inv_x4_dual_inplace::<INV_CAP>(
+            montgomery_batch_inv_x4_dual_inline!(
+                INV_CAP,
                 &mut s_a.na_d_buf[..total_inv],
-                &mut s_b.na_d_buf[..total_inv],
+                &mut s_b.na_d_buf[..total_inv]
             );
             for ek in 0..N_EDGES {
                 let mask_a = edge_mask_a[ek];
@@ -7870,7 +7873,8 @@ impl Mechanics {
         compute_bounds_b: bool,
         lanes: &mut [(&mut Self, &Graph, f64, f64, f64, f64, f64); 8],
         pair: &mut [LeggedQuadScratch; 2],
-    ) -> [(i32, i32, [[f64; 3]; 4], [f64; 4], [f64; 4], (i32, [f64; 4], [f64; 4])); 2] {
+        out: &mut [core::mem::MaybeUninit<(i32, i32, [[f64; 3]; 4], [f64; 4], [f64; 4], (i32, [f64; 4], [f64; 4]))>; 2],
+    ) {
         assert!(a_anc < N && b_anc < N && c_anc < N && N <= INLINE_NODES && N_EDGES < INLINE_NODES && M_NA <= MAX_NON_ANC);
         let a_anc = a_anc & 7;
         let b_anc = b_anc & 7;
@@ -7924,8 +7928,7 @@ impl Mechanics {
         let prof_en = pair[0].prof_enabled;
         let any_mu_a = pair[0].jac.any_mu;
         let any_mu_b = pair[1].jac.any_mu;
-        let mut final_ns_a = zero;
-        let mut final_ns_b = zero;
+        let mut final_ns_pair = (zero, zero);
         if prof_en {
             let mut jac_ns = 0u64;
             let mut sweeps_ns = 0u64;
@@ -7936,8 +7939,8 @@ impl Mechanics {
                 );
                 jac_ns += tj0.elapsed().as_nanos() as u64;
                 let ts0 = std::time::Instant::now();
-                (final_ns_a, final_ns_b) = Self::step_legged_sweeps_x8_const::<N, N_EDGES, M_NA, SWEEPS, true>(
-                    a_anc, b_anc, c_anc, any_mu_a, any_mu_b, h, pair,
+                Self::step_legged_sweeps_x8_const::<N, N_EDGES, M_NA, SWEEPS, true>(
+                    a_anc, b_anc, c_anc, any_mu_a, any_mu_b, h, pair, &mut final_ns_pair,
                 );
                 let [s_a, s_b] = pair;
                 let st_a = &mut s_a.st;
@@ -7962,8 +7965,8 @@ impl Mechanics {
                 Self::build_legged_substep_jacobians_x8::<N, N_EDGES, M_NA, INV_CAP, D_CAP>(
                     a_anc, b_anc, c_anc, anc_ia, anc_ib, pair,
                 );
-                (final_ns_a, final_ns_b) = Self::step_legged_sweeps_x8_const::<N, N_EDGES, M_NA, SWEEPS, false>(
-                    a_anc, b_anc, c_anc, any_mu_a, any_mu_b, h, pair,
+                Self::step_legged_sweeps_x8_const::<N, N_EDGES, M_NA, SWEEPS, false>(
+                    a_anc, b_anc, c_anc, any_mu_a, any_mu_b, h, pair, &mut final_ns_pair,
                 );
                 let [s_a, s_b] = pair;
                 let st_a = &mut s_a.st;
@@ -7983,9 +7986,11 @@ impl Mechanics {
         }
 
         let tf0 = if prof_en { Some(std::time::Instant::now()) } else { None };
+        let (final_ns_a, final_ns_b) = final_ns_pair;
         let (lanes_a, lanes_b) = lanes.split_at_mut(4);
         let [s_a, s_b] = pair;
-        let res_a = Self::finish_legged_quad_outputs_x4(
+        let (out_a, out_b) = out.split_at_mut(1);
+        Self::finish_legged_quad_outputs_x4(
             N,
             a_anc,
             b_anc,
@@ -7995,8 +8000,9 @@ impl Mechanics {
             compute_bounds_a,
             lanes_a,
             s_a,
+            &mut out_a[0],
         );
-        let res_b = Self::finish_legged_quad_outputs_x4(
+        Self::finish_legged_quad_outputs_x4(
             N,
             a_anc,
             b_anc,
@@ -8006,11 +8012,12 @@ impl Mechanics {
             compute_bounds_b,
             lanes_b,
             s_b,
+            &mut out_b[0],
         );
         if let Some(t0) = tf0 {
             pair[0].prof_finish_ns += t0.elapsed().as_nanos() as u64;
         }
-        [res_a, res_b]
+        crate::simd4::vzeroupper_after_ptr_win64(out.as_ptr());
     }
 
     #[inline(never)]
@@ -8383,7 +8390,7 @@ impl Mechanics {
     #[inline(never)]
     #[target_feature(enable = "avx2")]
     #[allow(clippy::too_many_arguments)]
-    fn finish_quad_epilogue_x4(
+    pub(super) fn finish_quad_epilogue_x4(
         n: usize,
         any_hydro_any: bool,
         rest_3d: bool,
@@ -8399,7 +8406,8 @@ impl Mechanics {
         c_muts: [&mut MechanicsCache; 4],
         cached_rots: [&mut Option<Box<Mat3>>; 4],
         rest_fwds: &[f64; 4],
-    ) -> [([f64; 3], Option<f64>, f64, f64, f64); 4] {
+        out_res: &mut core::mem::MaybeUninit<[([f64; 3], Option<f64>, f64, f64, f64); 4]>,
+    ) {
         let zero = F64x4::splat(0.0);
         let one = F64x4::splat(1.0);
         assert!(
@@ -8602,7 +8610,9 @@ impl Mechanics {
             let cy_a = cy_v.to_array();
             let sy_a = sy_v.to_array();
             let rots = if has_3d_z.iter().all(|&b| b) {
-                extract_so3_rotation_x4(&cov_v, cy_v, sy_v)
+                let mut rots = core::mem::MaybeUninit::uninit();
+                extract_so3_rotation_x4(&cov_v, cy_v, sy_v, &mut rots);
+                unsafe { rots.assume_init() }
             } else if !has_3d_z.iter().any(|&b| b) {
                 std::array::from_fn(|k| {
                     [[cy_a[k], -sy_a[k], 0.0], [sy_a[k], cy_a[k], 0.0], [0.0, 0.0, 1.0]]
@@ -8611,21 +8621,42 @@ impl Mechanics {
                 Self::extract_so3_mixed_cold_x4(&cov_v, cy_a, sy_a, has_3d_z)
             };
             let mut out_y = [None; 4];
+            let mut use_fw = [false; 4];
+            let mut at_y = [0.0f64; 4];
+            let mut at_x = [0.0f64; 4];
             for k in 0..4 {
                 c_muts[k].last_cy = cy_a[k];
                 c_muts[k].last_sy = sy_a[k];
                 c_muts[k].last_rot = rots[k];
                 Self::set_cached_rot_opt(cached_rots[k], rots[k]);
-                let y = if has_3d_z[k] {
+                if has_3d_z[k] {
                     let [cf, sf] = c_muts[k].geom.rest_fwd_cs;
                     let fw = mat3_mul_vec(&rots[k], [cf, sf, 0.0]);
                     if fw[0] * fw[0] + fw[1] * fw[1] > 1e-8 {
-                        libm::atan2(fw[1], fw[0]) - rest_fwds[k]
+                        use_fw[k] = true;
+                        at_y[k] = fw[1];
+                        at_x[k] = fw[0];
                     } else {
-                        libm::atan2(ss_arr[k], sc_arr[k])
+                        at_y[k] = ss_arr[k];
+                        at_x[k] = sc_arr[k];
                     }
                 } else {
-                    libm::atan2(ss_arr[k], sc_arr[k])
+                    at_y[k] = ss_arr[k];
+                    at_x[k] = sc_arr[k];
+                }
+            }
+            let angles = unsafe {
+                crate::simd4_math::atan2_x4_exact(
+                    F64x4::load_unaligned(&at_y),
+                    F64x4::load_unaligned(&at_x),
+                )
+            }
+            .to_array();
+            for k in 0..4 {
+                let y = if use_fw[k] {
+                    angles[k] - rest_fwds[k]
+                } else {
+                    angles[k]
                 };
                 c_muts[k].last_yaw = Some(y);
                 c_muts[k].yaw_valid = true;
@@ -8645,12 +8676,13 @@ impl Mechanics {
                 *rest_fwds,
             )
         };
-        [
+        out_res.write([
             ([dcm_x[0], dcm_y[0], dcm_z[0]], yaws[0], rest_fwds[0], zlo[0], zhi[0]),
             ([dcm_x[1], dcm_y[1], dcm_z[1]], yaws[1], rest_fwds[1], zlo[1], zhi[1]),
             ([dcm_x[2], dcm_y[2], dcm_z[2]], yaws[2], rest_fwds[2], zlo[2], zhi[2]),
             ([dcm_x[3], dcm_y[3], dcm_z[3]], yaws[3], rest_fwds[3], zlo[3], zhi[3]),
-        ]
+        ]);
+        unsafe { crate::simd4::vzeroupper_after_ptr_win64(out_res.as_ptr()) };
     }
 
     #[inline]
@@ -11435,12 +11467,14 @@ impl Mechanics {
         *lcn3 = last_normals[3];
         *lb3 = const_buoys[3];
 
-        let out = Self::finish_quad_epilogue_x4(
+        let mut out = core::mem::MaybeUninit::uninit();
+        Self::finish_quad_epilogue_x4(
             n, any_hydro_any, rest_3d, &s.pos.px, &s.pos.py, &s.pos.pz, &s.mi_v,
             [rad0, rad1, rad2, rad3], bx_v, by_v, bz_v, inv_mt_v,
             [c_mut0, c_mut1, c_mut2, c_mut3], [cached_rot0, cached_rot1, cached_rot2, cached_rot3], &rest_fwds,
+            &mut out,
         );
-        (out, 0)
+        (unsafe { out.assume_init() }, 0)
     }
 
     /// 0-ULP 4-wide AVX2 general solver for dry-land/aerial and submerged webbed (`n_webs > 0`) bodies,
@@ -11701,15 +11735,15 @@ impl Mechanics {
         let tol12 = F64x4::splat(1e-12);
         let half_inv_hv = F64x4::splat(0.5 * inv_h);
 
-        let mut all_pz_fin = zero.vge(zero);
+        let mut pz_nonfin = zero;
         let mut any_pen = zero;
         for i in 0..n {
             let pzi = s.pos.pz[i];
             let zf = s.z_floor_v[i];
-            all_pz_fin = all_pz_fin.vand(pzi.vis_finite());
-            any_pen = any_pen.vor(zf.vis_finite().vand(pzi.vlt(zf)));
+            pz_nonfin = pz_nonfin.vor(pzi.vnonfin_sign());
+            any_pen = any_pen.vor(zf.vnonfin_sign().vandnot(pzi.vlt(zf)));
         }
-        let m_pen = all_pz_fin.vand(any_pen).movemask();
+        let m_pen = pz_nonfin.vandnot(any_pen).movemask();
         if m_pen != 0 {
             let _ = Self::exact_rigid_floor_lift_x4_cold(n, m_pen, &mut s.pos.pz, &s.z_floor_v);
         }
@@ -11935,11 +11969,29 @@ impl Mechanics {
         env3: &StepEnv,
         use_air: bool,
     ) -> [([f64; 3], Option<f64>, f64, f64, f64); 4] {
-        let mut scratch = QuadAvx2Scratch::new_boxed();
+        let mut scratch = alloc_zeroed_pelagic_scratch();
         Self::step_3d_pelagic_quad_impl_avx2_checked::<ECAP, WCAP, NCAP, HAS_WEBS, HINGE_MODE>(
             m0, m1, m2, m3, n, cpg_sc0, cpg_sc1, cpg_sc2, cpg_sc3, turn0, turn1, turn2, turn3,
-            env0, env1, env2, env3, use_air, false, &mut scratch.pelagic,
+            env0, env1, env2, env3, use_air, false, &mut scratch,
         )
         .0
+    }
+
+    #[cfg(test)]
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn test_trigger_sysv64_unwind_panic() -> ! {
+        let mut scratch = QuadAvx2Scratch::new_boxed();
+        let mut ns_pair = (F64x4::splat(0.0), F64x4::splat(0.0));
+        Self::step_legged_sweeps_x8_const::<5, 4, 2, 4, false>(
+            0,
+            0,
+            1,
+            false,
+            false,
+            1.0 / 32.0,
+            &mut scratch.legged_pair,
+            &mut ns_pair,
+        );
+        unreachable!("duplicate anchor assertion must panic")
     }
 }

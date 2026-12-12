@@ -91,8 +91,14 @@ impl ParticleField {
     }
 
     #[inline]
+    pub fn cell_mass_i128(&self, cell: usize) -> i128 {
+        self.cells[cell].iter().map(|s| i128::from(s.mass_umol)).sum()
+    }
+
+    #[inline]
     pub fn cell_mass(&self, cell: usize) -> i64 {
-        self.cells[cell].iter().map(|s| s.mass_umol).sum()
+        self.cell_mass_i128(cell)
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
 
     /// Returns `true` iff `cell` contains at least one extracellular particle slot.
@@ -121,13 +127,19 @@ impl ParticleField {
         self.total_mass
     }
 
-    /// Recomputes exact total mass across every cell slot from scratch.
-    pub fn recompute_total_mass(&self) -> i64 {
+    /// Recomputes exact `i128` total mass across every cell slot from scratch.
+    pub fn recompute_total_mass_i128(&self) -> i128 {
         self.cells
             .iter()
             .flat_map(|row| row.iter())
-            .map(|s| s.mass_umol)
+            .map(|s| i128::from(s.mass_umol))
             .sum()
+    }
+
+    /// Recomputes exact total mass across every cell slot from scratch (clamped to `i64`).
+    pub fn recompute_total_mass(&self) -> i64 {
+        self.recompute_total_mass_i128()
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
 
     /// Zeros all active cell particle slots (`total_mass = 0`) while preserving cumulative
@@ -168,19 +180,26 @@ impl ParticleField {
         if mass_umol < 0 || strain_id == 0 || cell >= self.cells.len() {
             return Err("invalid particle deposit");
         }
+        if let Some(a) = arena.as_deref() {
+            if a.get(strain_id).is_none() {
+                return Err("unknown strain id");
+            }
+        }
 
         let slots = &mut self.cells[cell];
 
         // Case A: Strain already occupies a slot in this cell.
         if let Some(slot) = slots.iter_mut().find(|s| s.strain_id == strain_id) {
-            slot.mass_umol = slot
+            let next_slot = slot
                 .mass_umol
                 .checked_add(mass_umol)
                 .ok_or("particle slot overflow")?;
-            self.total_mass = self
+            let next_total = self
                 .total_mass
                 .checked_add(mass_umol)
                 .ok_or("particle field mass overflow")?;
+            slot.mass_umol = next_slot;
+            self.total_mass = next_total;
             if let Some(a) = arena.as_deref_mut() {
                 a.add_field_mass(strain_id, mass_umol);
             }
@@ -190,14 +209,15 @@ impl ParticleField {
 
         // Case B: An empty slot is available.
         if let Some(slot) = slots.iter_mut().find(|s| s.strain_id == 0) {
+            let next_total = self
+                .total_mass
+                .checked_add(mass_umol)
+                .ok_or("particle field mass overflow")?;
             *slot = CellParticleSlot {
                 strain_id,
                 mass_umol,
             };
-            self.total_mass = self
-                .total_mass
-                .checked_add(mass_umol)
-                .ok_or("particle field mass overflow")?;
+            self.total_mass = next_total;
             if let Some(a) = arena.as_deref_mut() {
                 a.add_field_mass(strain_id, mass_umol);
             }
@@ -219,16 +239,19 @@ impl ParticleField {
 
         if mass_umol > slots[min_idx].mass_umol {
             let evicted = slots[min_idx];
-            ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, evicted.mass_umol)?;
-            self.total_mass = self
+            let next_total = self
                 .total_mass
                 .checked_sub(evicted.mass_umol)
                 .ok_or("particle total underflow")?
                 .checked_add(mass_umol)
                 .ok_or("particle total overflow")?;
-            self.total_overflow_detritus = self
+            let next_ov = self
                 .total_overflow_detritus
-                .saturating_add(evicted.mass_umol);
+                .checked_add(evicted.mass_umol)
+                .ok_or("overflow detritus counter overflow")?;
+            ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, evicted.mass_umol)?;
+            self.total_mass = next_total;
+            self.total_overflow_detritus = next_ov;
             if let Some(a) = arena.as_deref_mut() {
                 a.add_field_mass(evicted.strain_id, -evicted.mass_umol);
                 a.add_field_mass(strain_id, mass_umol);
@@ -240,8 +263,12 @@ impl ParticleField {
             Self::sort_cell_slots(slots);
             Ok(evicted.mass_umol)
         } else {
+            let next_ov = self
+                .total_overflow_detritus
+                .checked_add(mass_umol)
+                .ok_or("overflow detritus counter overflow")?;
             ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, mass_umol)?;
-            self.total_overflow_detritus = self.total_overflow_detritus.saturating_add(mass_umol);
+            self.total_overflow_detritus = next_ov;
             Ok(mass_umol)
         }
     }
@@ -257,14 +284,24 @@ impl ParticleField {
         ledger: &mut Ledger,
         arena: Option<&mut StrainArena>,
     ) -> Result<i64, &'static str> {
+        if from_pool == Pool::Particles {
+            return Err("cannot fund particle deposit from Pool::Particles");
+        }
         if mass_umol == 0 {
             return Ok(0);
         }
         if mass_umol < 0 || strain_id == 0 || cell >= self.cells.len() {
             return Err("invalid deposit_from_pool");
         }
+        let ledger_backup = ledger.clone();
         ledger.transfer(from_pool, Pool::Particles, Species::Organic, mass_umol)?;
-        self.deposit_particles(cell, strain_id, mass_umol, ledger, arena)
+        match self.deposit_particles(cell, strain_id, mass_umol, ledger, arena) {
+            Ok(evicted) => Ok(evicted),
+            Err(e) => {
+                *ledger = ledger_backup;
+                Err(e)
+            }
+        }
     }
 
     /// Withdraws up to `max_mass` of `strain_id` from `cell` while keeping it inside
@@ -336,6 +373,11 @@ impl ParticleField {
         if neighbors.len() < n {
             return Err("neighbor table smaller than particle field");
         }
+        if let Some(cd) = cell_detritus_deltas.as_deref() {
+            if cd.len() < n {
+                return Err("cell detritus slice smaller than particle field");
+            }
+        }
         if self.total_mass == 0 {
             return Ok((0, 0));
         }
@@ -406,41 +448,78 @@ impl ParticleField {
             return Ok((0, 0));
         }
 
-        // Phase 1: Withdraw all outflows cleanly; record exact withdrawn amounts as inflows.
-        let mut inflows: Vec<(usize, u32, i64)> = Vec::with_capacity(transfers.len());
-        let mut transported = 0i64;
-        for (from, to, sid, f) in transfers {
-            let taken = self.withdraw_particles(from, sid, f, arena.as_deref_mut());
-            if taken > 0 {
-                inflows.push((to, sid, taken));
-                transported += taken;
-            }
-        }
+        let cells_backup = self.cells.clone();
+        let total_mass_backup = self.total_mass;
+        let total_ov_backup = self.total_overflow_detritus;
+        let ledger_backup = ledger.clone();
+        let arena_backup = arena.as_deref().cloned();
+        let cd_backup = cell_detritus_deltas.as_deref().map(|s| s.to_vec());
 
-        // Phase 2: Sort & coalesce inflows by `(cell, strain_id)` for deterministic deposition.
-        inflows.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let mut overflow = 0i64;
-        let mut idx = 0usize;
-        while idx < inflows.len() {
-            let (cell, sid, mut sum_mass) = inflows[idx];
-            idx += 1;
-            while idx < inflows.len() && inflows[idx].0 == cell && inflows[idx].1 == sid {
-                sum_mass += inflows[idx].2;
-                idx += 1;
+        let res: Result<(i64, i64), &'static str> = (|| {
+            // Phase 1: Withdraw all outflows cleanly; record exact withdrawn amounts as inflows.
+            let mut inflows: Vec<(usize, u32, i64)> = Vec::with_capacity(transfers.len());
+            let mut transported = 0i64;
+            for (from, to, sid, f) in transfers {
+                let taken = self.withdraw_particles(from, sid, f, arena.as_deref_mut());
+                if taken > 0 {
+                    inflows.push((to, sid, taken));
+                    transported = transported
+                        .checked_add(taken)
+                        .ok_or("particle transport total overflow")?;
+                }
             }
-            let ov = self.deposit_particles(cell, sid, sum_mass, ledger, arena.as_deref_mut())?;
-            if ov > 0 {
-                overflow += ov;
-                if let Some(cd) = cell_detritus_deltas.as_deref_mut() {
-                    if let Some(slot) = cd.get_mut(cell) {
-                        *slot += ov;
+
+            // Phase 2: Sort & coalesce inflows by `(cell, strain_id)` for deterministic deposition.
+            inflows.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            let mut overflow = 0i64;
+            let mut idx = 0usize;
+            while idx < inflows.len() {
+                let (cell, sid, mut sum_mass) = inflows[idx];
+                idx += 1;
+                while idx < inflows.len() && inflows[idx].0 == cell && inflows[idx].1 == sid {
+                    sum_mass = sum_mass
+                        .checked_add(inflows[idx].2)
+                        .ok_or("particle inflow mass overflow")?;
+                    idx += 1;
+                }
+                let ov = self.deposit_particles(cell, sid, sum_mass, ledger, arena.as_deref_mut())?;
+                if ov > 0 {
+                    overflow = overflow
+                        .checked_add(ov)
+                        .ok_or("particle transport overflow sum")?;
+                    if let Some(cd) = cell_detritus_deltas.as_deref_mut() {
+                        cd[cell] = cd[cell]
+                            .checked_add(ov)
+                            .ok_or("cell detritus delta overflow")?;
                     }
                 }
             }
-        }
+            let _next_transported = self
+                .total_transported
+                .checked_add(transported)
+                .ok_or("particle transport counter overflow")?;
+            Ok((transported, overflow))
+        })();
 
-        self.total_transported = self.total_transported.saturating_add(transported);
-        Ok((transported, overflow))
+        match res {
+            Ok((transported, overflow)) => {
+                self.total_transported += transported;
+                Ok((transported, overflow))
+            }
+            Err(e) => {
+                self.cells = cells_backup;
+                self.total_mass = total_mass_backup;
+                self.total_overflow_detritus = total_ov_backup;
+                *ledger = ledger_backup;
+                if let (Some(a), Some(ab)) = (arena.as_deref_mut(), arena_backup) {
+                    *a = ab;
+                }
+                if let (Some(cd), Some(cdb)) = (cell_detritus_deltas.as_deref_mut(), cd_backup) {
+                    cd.copy_from_slice(&cdb);
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Applies physical UV inactivation and thermal denaturation across all active cells,
@@ -466,12 +545,19 @@ impl ParticleField {
         mut arena: Option<&mut StrainArena>,
         mut cell_detritus_deltas: Option<&mut [i64]>,
     ) -> Result<i64, &'static str> {
+        let n = self.cells.len();
+        if let Some(cd) = cell_detritus_deltas.as_deref() {
+            if cd.len() < n {
+                return Err("cell detritus slice smaller than particle field");
+            }
+        }
         if self.total_mass == 0 {
             return Ok(0);
         }
-        let n = self.cells.len();
         let default_env = CellParticleEnv::default();
-        let mut total_decayed = 0i64;
+        let mut total_decayed: i128 = 0;
+        let mut pending: Vec<(usize, usize, u32, i64)> = Vec::new();
+        let mut cell_totals: Vec<(usize, i64)> = Vec::new();
 
         for cell in 0..n {
             if self.cells[cell][0].mass_umol == 0 {
@@ -494,10 +580,9 @@ impl ParticleField {
             let r_temp = 0.0004 * (libm::exp(0.06 * dt_hot) - 1.0);
             let frac = (r_base + r_uv + r_temp).clamp(0.0, 0.50);
 
-            let slots = &mut self.cells[cell];
-            let mut modified = false;
+            let slots = &self.cells[cell];
             let mut cell_decayed = 0i64;
-            for slot in slots.iter_mut() {
+            for (slot_idx, slot) in slots.iter().enumerate() {
                 if slot.strain_id == 0 || slot.mass_umol <= 0 {
                     continue;
                 }
@@ -518,37 +603,58 @@ impl ParticleField {
                 };
                 let dec = (whole + extra).min(slot.mass_umol);
                 if dec > 0 {
-                    let sid = slot.strain_id;
-                    slot.mass_umol -= dec;
-                    if slot.mass_umol == 0 {
-                        slot.strain_id = 0;
-                    }
-                    total_decayed += dec;
-                    cell_decayed += dec;
-                    if let Some(a) = arena.as_deref_mut() {
-                        a.add_field_mass(sid, -dec);
-                    }
-                    modified = true;
+                    pending.push((cell, slot_idx, slot.strain_id, dec));
+                    cell_decayed = cell_decayed
+                        .checked_add(dec)
+                        .ok_or("cell particle decay overflow")?;
+                    total_decayed += i128::from(dec);
                 }
             }
             if cell_decayed > 0 {
-                if let Some(cd) = cell_detritus_deltas.as_deref_mut() {
-                    if let Some(slot) = cd.get_mut(cell) {
-                        *slot += cell_decayed;
-                    }
+                if let Some(cd) = cell_detritus_deltas.as_deref() {
+                    let _ = cd[cell]
+                        .checked_add(cell_decayed)
+                        .ok_or("cell detritus delta overflow")?;
                 }
-            }
-            if modified {
-                Self::sort_cell_slots(slots);
+                cell_totals.push((cell, cell_decayed));
             }
         }
 
         if total_decayed > 0 {
-            ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, total_decayed)?;
-            self.total_mass -= total_decayed;
-            self.total_decayed_detritus = self.total_decayed_detritus.saturating_add(total_decayed);
+            let total_i64 =
+                i64::try_from(total_decayed).map_err(|_| "particle decay overflow")?;
+            let next_total = self
+                .total_mass
+                .checked_sub(total_i64)
+                .ok_or("particle total underflow")?;
+            let next_decayed = self
+                .total_decayed_detritus
+                .checked_add(total_i64)
+                .ok_or("decayed detritus counter overflow")?;
+            ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, total_i64)?;
+            for (cell, slot_idx, sid, dec) in pending {
+                let slot = &mut self.cells[cell][slot_idx];
+                slot.mass_umol -= dec;
+                if slot.mass_umol == 0 {
+                    slot.strain_id = 0;
+                }
+                if let Some(a) = arena.as_deref_mut() {
+                    a.add_field_mass(sid, -dec);
+                }
+            }
+            if let Some(cd) = cell_detritus_deltas.as_deref_mut() {
+                for &(cell, cell_decayed) in &cell_totals {
+                    cd[cell] += cell_decayed;
+                }
+            }
+            for &(cell, _) in &cell_totals {
+                Self::sort_cell_slots(&mut self.cells[cell]);
+            }
+            self.total_mass = next_total;
+            self.total_decayed_detritus = next_decayed;
+            return Ok(total_i64);
         }
-        Ok(total_decayed)
+        Ok(0)
     }
 
     /// Validates internal slot integrity (non-negative mass, sentinel consistency, no duplicates).
@@ -562,6 +668,12 @@ impl ParticleField {
                 if (s.strain_id == 0) != (s.mass_umol == 0) {
                     return Err("particle slot sentinel mismatch");
                 }
+                if i > 0
+                    && (slots[i - 1].mass_umol, slots[i - 1].strain_id)
+                        < (s.mass_umol, s.strain_id)
+                {
+                    return Err("unsorted particle cell slots");
+                }
                 if s.strain_id != 0 {
                     for other in &slots[(i + 1)..MAX_CELL_STRAINS] {
                         if other.strain_id == s.strain_id {
@@ -571,7 +683,7 @@ impl ParticleField {
                 }
             }
         }
-        if self.recompute_total_mass() != self.total_mass {
+        if self.total_mass < 0 || self.recompute_total_mass_i128() != i128::from(self.total_mass) {
             return Err("particle field cached mass mismatch");
         }
         Ok(())
@@ -580,7 +692,8 @@ impl ParticleField {
     /// Standalone audit when no hosts hold intracellular/microbiome particle mass.
     pub fn audit_standalone(&self, ledger: &Ledger) -> Result<(), &'static str> {
         self.audit_slots()?;
-        if self.total_mass != ledger.amount(Pool::Particles, Species::Organic) {
+        let expected = ledger.amount(Pool::Particles, Species::Organic);
+        if expected < 0 || self.recompute_total_mass_i128() != i128::from(expected) {
             return Err("particle field ledger partition mismatch");
         }
         Ok(())

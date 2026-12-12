@@ -169,9 +169,12 @@ pub struct StrainArena {
     pub total_spawned: u64,
     pub total_pruned: u64,
     /// Non-serialized exact cache: `Some(false)` proves a full `prune_coalescent` ran at capacity
-    /// and no strain has since transitioned `extant -> extinct` or been inserted.
+    /// and no strain has since transitioned `extant -> extinct` or been inserted; guarded against
+    /// external `get_mut` / `pub strains` structural or extant-state mutations by `clean_prune_snapshot`.
     #[serde(skip)]
     has_unpruned_extinct: Option<bool>,
+    #[serde(skip)]
+    clean_prune_snapshot: Option<Vec<(u32, u32, bool)>>,
 }
 
 impl PartialEq for StrainArena {
@@ -191,6 +194,33 @@ impl Default for StrainArena {
 }
 
 impl StrainArena {
+    #[inline]
+    fn matches_clean_prune_snapshot(&self) -> bool {
+        let Some(snap) = self.clean_prune_snapshot.as_deref() else {
+            return false;
+        };
+        snap.len() == self.strains.len()
+            && self
+                .strains
+                .iter()
+                .zip(snap.iter())
+                .all(|((&id, s), &(sid, sp, sext))| {
+                    id == sid && s.parent_id == sp && s.is_extant() == sext
+                })
+    }
+
+    /// Returns `Some(false)` iff `prune_coalescent` ran at capacity and `strains` still matches
+    /// the recorded `(id, parent_id, is_extant())` topology snapshot.
+    #[doc(hidden)]
+    #[inline]
+    pub fn has_unpruned_extinct_cached(&self) -> Option<bool> {
+        if self.has_unpruned_extinct == Some(false) && !self.matches_clean_prune_snapshot() {
+            None
+        } else {
+            self.has_unpruned_extinct
+        }
+    }
+
     /// Creates an empty arena (`strain_id == 0` is reserved as empty-slot sentinel).
     pub fn new() -> Self {
         Self {
@@ -200,6 +230,7 @@ impl StrainArena {
             total_spawned: 0,
             total_pruned: 0,
             has_unpruned_extinct: Some(true),
+            clean_prune_snapshot: None,
         }
     }
 
@@ -217,7 +248,10 @@ impl StrainArena {
         if id == 0 {
             None
         } else {
-            self.strains.get_mut(&id)
+            let entry = self.strains.get_mut(&id)?;
+            self.has_unpruned_extinct = None;
+            self.clean_prune_snapshot = None;
+            Some(entry)
         }
     }
 
@@ -225,6 +259,7 @@ impl StrainArena {
     pub fn clear_extant(&mut self) {
         self.strains.clear();
         self.has_unpruned_extinct = Some(true);
+        self.clean_prune_snapshot = None;
     }
 
     /// Total number of nodes currently stored in the arena (extant + coalescent MRCAs).
@@ -260,15 +295,46 @@ impl StrainArena {
     }
 
     /// Ensures there is room for at least one new strain under `STRAIN_CAP`, pruning if needed.
-    fn ensure_capacity(&mut self, tick: u64) -> bool {
+    fn ensure_capacity(&mut self, tick: u64) -> Result<bool, &'static str> {
         if self.strains.len() < STRAIN_CAP {
-            return true;
+            return Ok(true);
         }
-        if self.has_unpruned_extinct == Some(false) {
-            return false;
+        if self.has_unpruned_extinct == Some(false) && self.matches_clean_prune_snapshot() {
+            return Ok(false);
         }
-        self.prune_coalescent(tick);
-        self.strains.len() < STRAIN_CAP
+        self.try_prune_coalescent(tick)?;
+        Ok(self.strains.len() < STRAIN_CAP)
+    }
+
+    /// Inserts a newly excised root strain (`parent_id == 0`), enforcing `STRAIN_CAP`.
+    ///
+    /// Returns:
+    /// - `Ok(Some(id))` if inserted;
+    /// - `Ok(None)` if the arena is legitimately saturated with unprunable strains/IDs;
+    /// - `Err(...)` if `total_spawned` or `total_pruned` would overflow `u64::MAX`.
+    pub fn try_insert_excised(
+        &mut self,
+        tick: u64,
+        key: u64,
+        neutral_seq: u64,
+        cargo: [Option<GeneLocus>; 2],
+    ) -> Result<Option<u32>, &'static str> {
+        let next_spawned = self
+            .total_spawned
+            .checked_add(1)
+            .ok_or("strain spawn counter overflow")?;
+        if !self.ensure_capacity(tick)? {
+            return Ok(None);
+        }
+        let Some(id) = self.alloc_id() else {
+            return Ok(None);
+        };
+        let strain = MobileStrain::new_excised(id, tick, key, neutral_seq, cargo);
+        self.strains.insert(id, strain);
+        self.total_spawned = next_spawned;
+        self.has_unpruned_extinct = Some(true);
+        self.clean_prune_snapshot = None;
+        Ok(Some(id))
     }
 
     /// Inserts a newly excised root strain (`parent_id == 0`), enforcing `STRAIN_CAP`.
@@ -279,19 +345,21 @@ impl StrainArena {
         neutral_seq: u64,
         cargo: [Option<GeneLocus>; 2],
     ) -> Option<u32> {
-        if !self.ensure_capacity(tick) {
-            return None;
-        }
-        let id = self.alloc_id()?;
-        let strain = MobileStrain::new_excised(id, tick, key, neutral_seq, cargo);
-        self.strains.insert(id, strain);
-        self.total_spawned += 1;
-        Some(id)
+        self.try_insert_excised(tick, key, neutral_seq, cargo)
+            .ok()
+            .flatten()
     }
 
     /// Inserts a caller-configured `MobileStrain` (assigning a fresh ID if `strain.id == 0`).
     pub fn insert_custom(&mut self, mut strain: MobileStrain) -> Result<u32, &'static str> {
-        if !self.ensure_capacity(strain.born_tick) {
+        if strain.id != 0 && self.strains.contains_key(&strain.id) {
+            return Err("duplicate strain id");
+        }
+        let next_spawned = self
+            .total_spawned
+            .checked_add(1)
+            .ok_or("strain spawn counter overflow")?;
+        if !self.ensure_capacity(strain.born_tick)? {
             return Err("strain arena at capacity");
         }
         let id = if strain.id == 0 {
@@ -310,22 +378,16 @@ impl StrainArena {
         strain.active_hosts = 0;
         strain.field_mass = 0;
         self.strains.insert(id, strain);
-        self.total_spawned += 1;
+        self.total_spawned = next_spawned;
+        self.has_unpruned_extinct = Some(true);
+        self.clean_prune_snapshot = None;
         Ok(id)
     }
 
-    /// Stochastically mutates a parent strain during replication/shedding/burst.
-    ///
-    /// Mutates the 64-bit `key` and 64-bit `neutral_seq` with the exact same per-bit
-    /// mutation rate (`parent.mut_rate / 64.0`), recording exact cumulative
-    /// `key_substitutions` and `neutral_substitutions` along lineage history, and
-    /// packages a host `GeneLocus` into `cargo` with probability `package_prob` when
-    /// `payload_enabled` is `true`.
-    ///
-    /// Returns the daughter `strain_id` if a mutant was spawned, or `parent_id` if unchanged
-    /// or if the arena is saturated with extant strains.
+    /// Fallible variant of [`Self::mutate_daughter`] that propagates counter/prune overflow errors
+    /// (`total_spawned` or `total_pruned`) rather than silently falling back to `parent_id`.
     #[allow(clippy::too_many_arguments)]
-    pub fn mutate_daughter(
+    pub fn try_mutate_daughter(
         &mut self,
         seed: u64,
         tick: u64,
@@ -335,9 +397,9 @@ impl StrainArena {
         payload_enabled: bool,
         package_prob: f64,
         sub_salt: u64,
-    ) -> u32 {
+    ) -> Result<u32, &'static str> {
         let Some(parent) = self.strains.get(&parent_id).cloned() else {
-            return parent_id;
+            return Ok(parent_id);
         };
 
         let p_bit = if !parent.mut_rate.is_finite() || parent.mut_rate <= 0.0 {
@@ -374,14 +436,18 @@ impl StrainArena {
         }
 
         if k_key == 0 && k_neu == 0 && !packaged_new {
-            return parent_id;
+            return Ok(parent_id);
         }
 
-        if !self.ensure_capacity(tick) {
-            return parent_id;
+        let next_spawned = self
+            .total_spawned
+            .checked_add(1)
+            .ok_or("strain spawn counter overflow")?;
+        if !self.ensure_capacity(tick)? {
+            return Ok(parent_id);
         }
         let Some(new_id) = self.alloc_id() else {
-            return parent_id;
+            return Ok(parent_id);
         };
 
         let new_key = flip_k_bits(
@@ -429,8 +495,45 @@ impl StrainArena {
             neutral_substitutions: parent.neutral_substitutions.saturating_add(k_neu),
         };
         self.strains.insert(new_id, daughter);
-        self.total_spawned += 1;
-        new_id
+        self.total_spawned = next_spawned;
+        self.has_unpruned_extinct = Some(true);
+        self.clean_prune_snapshot = None;
+        Ok(new_id)
+    }
+
+    /// Stochastically mutates a parent strain during replication/shedding/burst.
+    ///
+    /// Mutates the 64-bit `key` and 64-bit `neutral_seq` with the exact same per-bit
+    /// mutation rate (`parent.mut_rate / 64.0`), recording exact cumulative
+    /// `key_substitutions` and `neutral_substitutions` along lineage history, and
+    /// packages a host `GeneLocus` into `cargo` with probability `package_prob` when
+    /// `payload_enabled` is `true`.
+    ///
+    /// Returns the daughter `strain_id` if a mutant was spawned, or `parent_id` if unchanged
+    /// or if the arena is saturated with extant strains.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mutate_daughter(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        host_id: u64,
+        parent_id: u32,
+        host_genome: &Genome,
+        payload_enabled: bool,
+        package_prob: f64,
+        sub_salt: u64,
+    ) -> u32 {
+        self.try_mutate_daughter(
+            seed,
+            tick,
+            host_id,
+            parent_id,
+            host_genome,
+            payload_enabled,
+            package_prob,
+            sub_salt,
+        )
+        .unwrap_or(parent_id)
     }
 
     /// Adjusts the tracked `field_mass` for a strain.
@@ -439,7 +542,11 @@ impl StrainArena {
         if let Some(s) = self.strains.get_mut(&id) {
             let was_extant = s.is_extant();
             s.field_mass = s.field_mass.saturating_add(delta).max(0);
-            if was_extant && !s.is_extant() {
+            let now_extant = s.is_extant();
+            if was_extant != now_extant {
+                self.clean_prune_snapshot = None;
+            }
+            if was_extant && !now_extant {
                 self.has_unpruned_extinct = Some(true);
             }
         }
@@ -448,7 +555,11 @@ impl StrainArena {
     #[inline]
     pub fn inc_active_hosts(&mut self, id: u32) {
         if let Some(s) = self.strains.get_mut(&id) {
+            let was_extant = s.is_extant();
             s.active_hosts = s.active_hosts.saturating_add(1);
+            if !was_extant && s.is_extant() {
+                self.clean_prune_snapshot = None;
+            }
         }
     }
 
@@ -457,7 +568,11 @@ impl StrainArena {
         if let Some(s) = self.strains.get_mut(&id) {
             let was_extant = s.is_extant();
             s.active_hosts = s.active_hosts.saturating_sub(1);
-            if was_extant && !s.is_extant() {
+            let now_extant = s.is_extant();
+            if was_extant != now_extant {
+                self.clean_prune_snapshot = None;
+            }
+            if was_extant && !now_extant {
                 self.has_unpruned_extinct = Some(true);
             }
         }
@@ -470,13 +585,20 @@ impl StrainArena {
     /// - When occupancy remains high (`> STRAIN_CAP / 2`), also splices and archives
     ///   non-branching extinct interior chain nodes (`1` live-descendant branch) so the
     ///   coalescent tree stays strictly bounded (`<= 2 * extant - 1`).
-    pub fn prune_coalescent(&mut self, tick: u64) -> usize {
+    ///
+    /// Fails atomically before mutating `self` if `total_pruned + pruned` would overflow `u64::MAX`.
+    pub fn try_prune_coalescent(&mut self, tick: u64) -> Result<usize, &'static str> {
         let n = self.strains.len();
         if n == 0 {
-            return 0;
+            self.has_unpruned_extinct = Some(true);
+            self.clean_prune_snapshot = None;
+            return Ok(0);
         }
-        if n >= STRAIN_CAP && self.has_unpruned_extinct == Some(false) {
-            return 0;
+        if n >= STRAIN_CAP
+            && self.has_unpruned_extinct == Some(false)
+            && self.matches_clean_prune_snapshot()
+        {
+            return Ok(0);
         }
 
         // Flat ascending-ID vectors (exact BTreeMap iteration order, zero per-node map allocs).
@@ -541,6 +663,30 @@ impl StrainArena {
             }
         }
 
+        // Precompute exact Phase 1 + Phase 2 counts and validate `total_pruned` before mutating.
+        let phase1_count = (0..n).filter(|&i| !extant[i] && !has_live[i]).count();
+        let after_phase1 = n - phase1_count;
+        let (is_linear, any_linear, phase2_count) = if after_phase1 > STRAIN_CAP / 2 {
+            let mut lin = vec![false; n];
+            let mut any_lin = false;
+            let mut p2_cnt = 0usize;
+            for i in 0..n {
+                if !extant[i] && live_branches[i] == 1 {
+                    lin[i] = true;
+                    any_lin = true;
+                    p2_cnt += 1;
+                }
+            }
+            (lin, any_lin, p2_cnt)
+        } else {
+            (Vec::new(), false, 0)
+        };
+        let total_to_prune = phase1_count + phase2_count;
+        let next_total_pruned = self
+            .total_pruned
+            .checked_add(total_to_prune as u64)
+            .ok_or("strain prune counter overflow")?;
+
         // Phase 1: Remove all extinct leaf / dead-subtree nodes in ascending ID order.
         let mut pruned = 0usize;
         for i in 0..n {
@@ -554,54 +700,61 @@ impl StrainArena {
 
         // Phase 2: If still above half capacity, splice out non-branching extinct chain nodes
         // (`!is_extant && live_branches == 1`) while keeping all extant + branching MRCAs (`>= 2`).
-        if self.strains.len() > STRAIN_CAP / 2 {
-            let mut is_linear = vec![false; n];
-            let mut any_linear = false;
-            for i in 0..n {
-                if !extant[i] && live_branches[i] == 1 {
-                    is_linear[i] = true;
-                    any_linear = true;
+        if after_phase1 > STRAIN_CAP / 2 && any_linear {
+            let resolve = |start_id: u32| -> u32 {
+                let mut cur_id = start_id;
+                let mut steps = 0usize;
+                while let Ok(ci) = ids.binary_search(&cur_id) {
+                    if !is_linear[ci] {
+                        break;
+                    }
+                    let next_id = parent_ids[ci];
+                    if next_id == cur_id || steps > n {
+                        return 0;
+                    }
+                    cur_id = next_id;
+                    steps += 1;
+                }
+                cur_id
+            };
+            for s in self.strains.values_mut() {
+                if let Ok(pi) = ids.binary_search(&s.parent_id) {
+                    if is_linear[pi] {
+                        s.parent_id = resolve(s.parent_id);
+                    }
                 }
             }
-
-            if any_linear {
-                let resolve = |start_id: u32| -> u32 {
-                    let mut cur_id = start_id;
-                    let mut steps = 0usize;
-                    while let Ok(ci) = ids.binary_search(&cur_id) {
-                        if !is_linear[ci] {
-                            break;
-                        }
-                        let next_id = parent_ids[ci];
-                        if next_id == cur_id || steps > n {
-                            return 0;
-                        }
-                        cur_id = next_id;
-                        steps += 1;
-                    }
-                    cur_id
-                };
-                for s in self.strains.values_mut() {
-                    if let Ok(pi) = ids.binary_search(&s.parent_id) {
-                        if is_linear[pi] {
-                            s.parent_id = resolve(s.parent_id);
-                        }
-                    }
-                }
-                for i in 0..n {
-                    if is_linear[i] {
-                        if let Some(s) = self.strains.remove(&ids[i]) {
-                            self.push_archive(s, tick);
-                            pruned += 1;
-                        }
+            for i in 0..n {
+                if is_linear[i] {
+                    if let Some(s) = self.strains.remove(&ids[i]) {
+                        self.push_archive(s, tick);
+                        pruned += 1;
                     }
                 }
             }
         }
 
-        self.total_pruned += pruned as u64;
-        self.has_unpruned_extinct = Some(self.strains.len() < STRAIN_CAP);
-        pruned
+        debug_assert_eq!(pruned, total_to_prune);
+        self.total_pruned = next_total_pruned;
+        if self.strains.len() < STRAIN_CAP {
+            self.has_unpruned_extinct = Some(true);
+            self.clean_prune_snapshot = None;
+        } else {
+            self.has_unpruned_extinct = Some(false);
+            self.clean_prune_snapshot = Some(
+                self.strains
+                    .iter()
+                    .map(|(&id, s)| (id, s.parent_id, s.is_extant()))
+                    .collect(),
+            );
+        }
+        Ok(pruned)
+    }
+
+    /// Infallible wrapper over [`Self::try_prune_coalescent`], returning `0` with no state mutation
+    /// if `total_pruned` would overflow.
+    pub fn prune_coalescent(&mut self, tick: u64) -> usize {
+        self.try_prune_coalescent(tick).unwrap_or(0)
     }
 
     fn push_archive(&mut self, s: MobileStrain, archived_tick: u64) {

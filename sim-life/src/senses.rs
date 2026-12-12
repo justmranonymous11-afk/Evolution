@@ -264,7 +264,8 @@ unsafe fn finish_hexels_shot_noise_16_avx2_inner(
     raw_i: &[f64; 16],
     shot_noise_scale: f64,
     base: u64,
-) -> [f32; 16] {
+    hexels: &mut core::mem::MaybeUninit<[f32; 16]>,
+) {
     use crate::simd4::F64x4;
     use std::arch::x86_64::{_mm_storeu_ps, _mm256_cvtpd_ps, _mm256_loadu_pd};
 
@@ -276,8 +277,7 @@ unsafe fn finish_hexels_shot_noise_16_avx2_inner(
     let inv_53 = F64x4::splat(1.0 / 9007199254740992.0);
     let u1_lo = F64x4::splat(1e-12);
     let u1_hi = F64x4::splat(1.0 - 1e-12);
-    let mut hexels = [0.0f32; 16];
-    let hp = hexels.as_mut_ptr();
+    let hp = hexels.as_mut_ptr() as *mut f32;
     for grp in 0..4usize {
         let h_base = grp * 4;
         let inten_v = F64x4(_mm256_loadu_pd(raw_i.as_ptr().add(h_base)));
@@ -311,7 +311,7 @@ unsafe fn finish_hexels_shot_noise_16_avx2_inner(
         };
         _mm_storeu_ps(hp.add(h_base), _mm256_cvtpd_ps(final_i.0));
     }
-    hexels
+    crate::simd4::vzeroupper_after_ptr_win64(hp);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -326,7 +326,11 @@ fn finish_hexels_shot_noise_avx2(
     if shot_noise_scale > 0.0 && raw_i.iter().any(|&v| v > 0.0) {
         let base = draw_base(seed, tick, salt);
         // SAFETY: caller verified AVX2 availability.
-        return unsafe { finish_hexels_shot_noise_16_avx2_inner(raw_i, shot_noise_scale, base) };
+        let mut hexels = core::mem::MaybeUninit::uninit();
+        unsafe {
+            finish_hexels_shot_noise_16_avx2_inner(raw_i, shot_noise_scale, base, &mut hexels);
+            return hexels.assume_init();
+        }
     }
     let mut hexels = [0.0f32; 16];
     for h in 0..16usize {
@@ -385,6 +389,7 @@ unsafe fn exp_hit_attenuations_avx2(
             best_t_all[h2] = ex[2];
         }
     }
+    crate::simd4::vzeroupper_after_ptr_win64(best_t_all.as_ptr());
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -400,7 +405,9 @@ unsafe fn render_compound_eye_4hex_avx2(
     occluders: &[TerrainOccluder],
     local_axes: &[[f64; 3]; 16],
     axes_x4: Option<&[[[f64; 4]; 3]; 4]>,
-) -> ([f64; 16], [f64; 5]) {
+    hexels: &mut core::mem::MaybeUninit<[f64; 16]>,
+    bands: &mut core::mem::MaybeUninit<[f64; 5]>,
+) {
     use crate::simd4::F64x4;
 
     let fwd = frame.forward;
@@ -473,9 +480,9 @@ unsafe fn render_compound_eye_4hex_avx2(
     let ad3 = amb_default[3];
     let ad4 = amb_default[4];
     if n_occ == 0 && n_tgt == 0 {
-        let base_intensity = (((((0.0 + ad0) + ad1) + ad2) + ad3) + ad4) / 5.0;
-        let hexels = [base_intensity; 16];
-        let mut bands = [0.0f64; 5];
+        let base_intensity = (((((-0.0 + ad0) + ad1) + ad2) + ad3) + ad4) / 5.0;
+        hexels.write([base_intensity; 16]);
+        let bands = bands.write([0.0f64; 5]);
         let d0 = ad0 / 16.0;
         let d1 = ad1 / 16.0;
         let d2 = ad2 / 16.0;
@@ -488,7 +495,8 @@ unsafe fn render_compound_eye_4hex_avx2(
             bands[3] += d3;
             bands[4] += d4;
         }
-        return (hexels, bands);
+        crate::simd4::vzeroupper_after_ptr_win64(hexels.as_ptr());
+        return;
     }
 
     let zero = F64x4::splat(0.0);
@@ -572,16 +580,19 @@ unsafe fn render_compound_eye_4hex_avx2(
         #[cold]
         #[inline(never)]
         #[target_feature(enable = "avx2")]
-        unsafe fn inv_n_4_cold_avx2(safe_n: [F64x4; 4]) -> [F64x4; 4] {
+        unsafe fn inv_n_4_cold_avx2(safe_n: [F64x4; 4], out: &mut [F64x4; 4]) {
             let one = F64x4::splat(1.0);
-            [
+            *out = [
                 one.vdiv(safe_n[0]),
                 one.vdiv(safe_n[1]),
                 one.vdiv(safe_n[2]),
                 one.vdiv(safe_n[3]),
-            ]
+            ];
+            crate::simd4::vzeroupper_after_ptr_win64(out.as_ptr());
         }
-        unsafe { inv_n_4_cold_avx2(safe_n_arr) }
+        let mut out = [one; 4];
+        unsafe { inv_n_4_cold_avx2(safe_n_arr, &mut out) };
+        out
     };
 
     for grp in 0..4usize {
@@ -659,9 +670,9 @@ unsafe fn render_compound_eye_4hex_avx2(
     }
 
     if !any_hit {
-        let base_intensity = (((((0.0 + ad0) + ad1) + ad2) + ad3) + ad4) / 5.0;
-        let hexels = [base_intensity; 16];
-        let mut bands = [0.0f64; 5];
+        let base_intensity = (((((-0.0 + ad0) + ad1) + ad2) + ad3) + ad4) / 5.0;
+        hexels.write([base_intensity; 16]);
+        let bands = bands.write([0.0f64; 5]);
         let d0 = ad0 / 16.0;
         let d1 = ad1 / 16.0;
         let d2 = ad2 / 16.0;
@@ -674,7 +685,8 @@ unsafe fn render_compound_eye_4hex_avx2(
             bands[3] += d3;
             bands[4] += d4;
         }
-        return (hexels, bands);
+        crate::simd4::vzeroupper_after_ptr_win64(hexels.as_ptr());
+        return;
     }
 
     let amb0 = ambient[0];
@@ -682,14 +694,14 @@ unsafe fn render_compound_eye_4hex_avx2(
     let amb2 = ambient[2];
     let amb3 = ambient[3];
     let amb4 = ambient[4];
-    let miss_hex = (((((0.0 + ad0) + ad1) + ad2) + ad3) + ad4) / 5.0;
+    let miss_hex = (((((-0.0 + ad0) + ad1) + ad2) + ad3) + ad4) / 5.0;
     let miss_b0 = ad0 / 16.0;
     let miss_b1 = ad1 / 16.0;
     let miss_b2 = ad2 / 16.0;
     let miss_b3 = ad3 / 16.0;
     let miss_b4 = ad4 / 16.0;
-    let mut hexels = [0.0f64; 16];
-    let mut bands = [0.0f64; 5];
+    let bands = bands.write([0.0f64; 5]);
+    let hp = hexels.as_mut_ptr() as *mut f64;
     let mut hit_idx = [0u8; 16];
     let mut n_hit = 0usize;
     for h in 0..16usize {
@@ -708,7 +720,7 @@ unsafe fn render_compound_eye_4hex_avx2(
         let wt = win_tgt_all[h];
         let wo = win_occ_all[h];
         if wt < 0 && wo < 0 {
-            hexels[h] = miss_hex;
+            *hp.add(h) = miss_hex;
             bands[0] += miss_b0;
             bands[1] += miss_b1;
             bands[2] += miss_b2;
@@ -738,15 +750,15 @@ unsafe fn render_compound_eye_4hex_avx2(
         } else {
             (ad0, ad1, ad2, ad3, ad4)
         };
-        let s = ((((0.0 + r0) + r1) + r2) + r3) + r4;
-        hexels[h] = s / 5.0;
+        let s = ((((-0.0 + r0) + r1) + r2) + r3) + r4;
+        *hp.add(h) = s / 5.0;
         bands[0] += r0 / 16.0;
         bands[1] += r1 / 16.0;
         bands[2] += r2 / 16.0;
         bands[3] += r3 / 16.0;
         bands[4] += r4 / 16.0;
     }
-    (hexels, bands)
+    crate::simd4::vzeroupper_after_ptr_win64(hexels.as_ptr());
 }
 
 /// Evaluate occluded 16-hexel compound eye + 5-band photoreceptor flux.
@@ -916,7 +928,11 @@ pub(crate) fn render_compound_eye_fast(
                 let raw_i = [base_intensity; 16];
                 let base = draw_base(seed, tick, salt);
                 // SAFETY: `use_avx2` verified AVX2 availability.
-                unsafe { finish_hexels_shot_noise_16_avx2_inner(&raw_i, shot_noise_scale, base) }
+                let mut h_out = core::mem::MaybeUninit::uninit();
+                unsafe {
+                    finish_hexels_shot_noise_16_avx2_inner(&raw_i, shot_noise_scale, base, &mut h_out);
+                    h_out.assume_init()
+                }
             } else {
                 let mut h_out = [base_intensity as f32; 16];
                 let scale = shot_noise_scale * libm::sqrt(base_intensity);
@@ -955,6 +971,8 @@ pub(crate) fn render_compound_eye_fast(
     #[cfg(target_arch = "x86_64")]
     if enable_simd && use_avx2 && occluders.len() <= 8 && targets.len() <= 8 {
         // SAFETY: caller verified `use_avx2` via `crate::simd4::avx2_available()`.
+        let mut raw_i = core::mem::MaybeUninit::uninit();
+        let mut bands = core::mem::MaybeUninit::uninit();
         let (raw_i, bands) = unsafe {
             render_compound_eye_4hex_avx2(
                 frame,
@@ -965,7 +983,10 @@ pub(crate) fn render_compound_eye_fast(
                 occluders,
                 local_axes,
                 local_axes_x4,
-            )
+                &mut raw_i,
+                &mut bands,
+            );
+            (raw_i.assume_init(), bands.assume_init())
         };
         return (
             finish_hexels_shot_noise_avx2(&raw_i, shot_noise_scale, seed, tick, salt),
@@ -1135,12 +1156,23 @@ pub fn acoustic_intensity(
     absorption: f64,
     obstruction_db: f64,
 ) -> f64 {
+    let p = power.max(0.0);
+    let a = absorption.max(0.0);
+    let d = obstruction_db.max(0.0);
     let r = r.max(1e-4);
     let h = depth.max(1e-4);
+    if p == 0.0 && a.is_finite() && d.is_finite() && r.is_finite() && h.is_finite() {
+        return p;
+    }
     let area = 4.0 * std::f64::consts::PI * r * r.min(h);
-    (power.max(0.0) / area)
-        * libm::exp(-absorption.max(0.0) * r)
-        * libm::pow(10.0, -obstruction_db.max(0.0) / 10.0)
+    let mut out = p / area;
+    if a != 0.0 || !r.is_finite() {
+        out *= libm::exp(-a * r);
+    }
+    if d != 0.0 {
+        out *= libm::pow(10.0, -d / 10.0);
+    }
+    out
 }
 
 pub fn pressure_pa(power: f64, r: f64, depth: f64, loss_db: f64) -> f64 {
@@ -1846,5 +1878,91 @@ mod tests {
         for b in 0..5 {
             assert_eq!(b_sc_b[b].to_bits(), b_av_b[b].to_bits(), "behind band[{b}] mismatch");
         }
+    }
+
+    #[test]
+    fn compound_eye_signed_zero_scalar_vs_avx2_parity() {
+        let frame = BodyFrame::default();
+        let neg_zero_amb = [-0.0f64; 5];
+        let behind_small = [OpticalTarget {
+            pos: [
+                frame.origin[0] - 5.0 * frame.forward[0],
+                frame.origin[1] - 5.0 * frame.forward[1],
+                frame.origin[2] - 5.0 * frame.forward[2],
+            ],
+            radius_m: 0.1,
+            reflectance: [0.5; 5],
+            biolum: [0.0; 5],
+        }];
+        let (h_sc_cull, b_sc_cull) = render_compound_eye_mode(
+            &frame, neg_zero_amb, 0.15, &behind_small, &[], 0.0, 42, 17, 99, crate::SimdMode::Scalar,
+        );
+        let (h_av_cull, b_av_cull) = render_compound_eye_mode(
+            &frame, neg_zero_amb, 0.15, &behind_small, &[], 0.0, 42, 17, 99, crate::SimdMode::Avx2,
+        );
+        for i in 0..16 {
+            assert_eq!(h_sc_cull[i].to_bits(), (-0.0f32).to_bits());
+            assert_eq!(h_sc_cull[i].to_bits(), h_av_cull[i].to_bits(), "cull hexel[{i}]");
+        }
+        for b in 0..5 {
+            assert_eq!(b_sc_cull[b].to_bits(), b_av_cull[b].to_bits(), "cull band[{b}]");
+        }
+
+        // Empty lists with `-0.0` ambient.
+        let (h_sc_e, b_sc_e) = render_compound_eye_mode(
+            &frame, neg_zero_amb, 0.15, &[], &[], 0.0, 42, 17, 99, crate::SimdMode::Scalar,
+        );
+        let (h_av_e, b_av_e) = render_compound_eye_mode(
+            &frame, neg_zero_amb, 0.15, &[], &[], 0.0, 42, 17, 99, crate::SimdMode::Avx2,
+        );
+        for i in 0..16 {
+            assert_eq!(h_sc_e[i].to_bits(), h_av_e[i].to_bits(), "empty -0 hexel[{i}]");
+        }
+        for b in 0..5 {
+            assert_eq!(b_sc_e[b].to_bits(), b_av_e[b].to_bits(), "empty -0 band[{b}]");
+        }
+
+        // In-FOV target + occluder producing `-0.0` radiance on hit rays and `-0.0` on miss rays.
+        let zero_tgt = [OpticalTarget {
+            pos: [
+                frame.origin[0] + 2.0 * frame.forward[0],
+                frame.origin[1] + 2.0 * frame.forward[1],
+                frame.origin[2] + 2.0 * frame.forward[2],
+            ],
+            radius_m: 0.4,
+            reflectance: [0.5; 5],
+            biolum: [-0.0; 5],
+        }];
+        let zero_occ = [TerrainOccluder {
+            pos: [
+                frame.origin[0] + 3.0 * frame.forward[0] + 1.0 * frame.right[0],
+                frame.origin[1] + 3.0 * frame.forward[1] + 1.0 * frame.right[1],
+                frame.origin[2] + 3.0 * frame.forward[2] + 1.0 * frame.right[2],
+            ],
+            radius_m: 0.4,
+            albedo: [0.5; 5],
+        }];
+        let (h_sc_h, b_sc_h) = render_compound_eye_mode(
+            &frame, neg_zero_amb, 0.15, &zero_tgt, &zero_occ, 0.0, 42, 17, 99, crate::SimdMode::Scalar,
+        );
+        let (h_av_h, b_av_h) = render_compound_eye_mode(
+            &frame, neg_zero_amb, 0.15, &zero_tgt, &zero_occ, 0.0, 42, 17, 99, crate::SimdMode::Avx2,
+        );
+        for i in 0..16 {
+            assert_eq!(h_sc_h[i].to_bits(), h_av_h[i].to_bits(), "hit -0 hexel[{i}]");
+        }
+        for b in 0..5 {
+            assert_eq!(b_sc_h[b].to_bits(), b_av_h[b].to_bits(), "hit -0 band[{b}]");
+        }
+    }
+
+    #[test]
+    fn acoustic_intensity_preserves_signed_zero_sign_bit() {
+        let p_neg = (-0.0_f64).max(0.0);
+        let denom = 4.0 * std::f64::consts::PI * 1.0 * 1.0;
+        let expected_neg = p_neg / denom;
+        let got_neg = acoustic_intensity(-0.0, 1.0, 5.0, 0.0, 0.0);
+        assert_eq!(got_neg.to_bits(), expected_neg.to_bits());
+        assert_eq!(acoustic_intensity(0.0, 1.0, 5.0, 0.0, 0.0).to_bits(), 0.0_f64.to_bits());
     }
 }

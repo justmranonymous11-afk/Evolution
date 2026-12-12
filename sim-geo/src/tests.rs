@@ -716,3 +716,207 @@ fn custom_physics_star_vents_and_radiation() {
     assert_eq!(post_l5_vents, 0);
     assert_eq!(l_novent.totals(), initial_atoms);
 }
+
+#[test]
+fn is_geom_settled_rejects_sub_picometer_ramp_until_ice_delay() {
+    let mut g = Geo::new(2026);
+    g.previous_sea = 1.0;
+    g.sea = SeaSolution {
+        base_um: 1_000_000,
+        residual_umol: 1,
+        wetted_umol_per_um: 2_199_023,
+    };
+    g.sea_commit = 0;
+    assert_eq!(g.sea_level_m(7).to_bits(), g.sea_level_m(8).to_bits());
+    assert_ne!(g.sea.metres().to_bits(), g.previous_sea.to_bits());
+    assert!(!g.is_geom_settled(0));
+    assert!(!g.is_geom_settled(7));
+    assert!(!g.is_geom_settled(ICE_DELAY - 1));
+    assert!(g.is_geom_settled(ICE_DELAY));
+}
+
+#[test]
+fn record_fossil_wraps_cleanly_at_u64_max() {
+    let mut g = Geo::new(2026);
+    g.fossil_draws = u64::MAX - 499;
+    let fossil = protocol::FossilSummary {
+        tick: 100,
+        genome_hash: [0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0x00, 0x01],
+        nodes: 4,
+        symmetry: 2,
+        mineral_q: 255,
+        soft_body_preserved: true,
+        phenotype: [0.0; 6],
+    };
+    let mut preserved = false;
+    for t_off in 0..32u64 {
+        g.fossil_draws = u64::MAX - 499;
+        let mut f = fossil.clone();
+        f.tick = 100 + t_off;
+        if g.record_fossil(0, f, 100.0, 0.0) {
+            preserved = true;
+            assert_eq!(g.fossil_draws, u64::MAX - 497);
+            break;
+        }
+        assert_eq!(g.fossil_draws, u64::MAX - 498);
+    }
+    assert!(preserved, "expected at least one draw to preserve fossil");
+    g.fossil_draws = u64::MAX;
+    let _ = g.record_fossil(0, fossil, 0.0, 1.0);
+    assert!(g.fossil_draws <= 1);
+}
+
+#[test]
+fn lip_released_co2_overflow_rolls_back_atomically() {
+    use protocol::chemistry::{Pool, Species, POOLS, SPECIES};
+
+    let q: i64 = 1i64 << 59;
+    let mut stock = [[0i64; SPECIES]; POOLS];
+    stock[Pool::Ocean as usize][Species::Co2 as usize] = 10 * q;
+    stock[Pool::Mantle as usize][Species::Co2 as usize] = q;
+    let mut book = Ledger::from_stock(stock).unwrap();
+    let initial_totals = book.totals();
+
+    let mut ev = events::Events::default();
+    for k in 0..15u64 {
+        let start = k * (events::LIP_WINDOW + 10) + 1;
+        ev.add_lip(start, 0);
+        ev.material(start + events::LIP_WINDOW, &mut book).unwrap();
+        assert_eq!(ev.released_co2, (k as i64 + 1) * q);
+        book.transfer(Pool::Air, Pool::Mantle, Species::Co2, q)
+            .unwrap();
+    }
+
+    let start_15 = 15 * (events::LIP_WINDOW + 10) + 1;
+    ev.add_lip(start_15, 0);
+    let ev_before = bincode::serialize(&ev).unwrap();
+    let book_before = bincode::serialize(&book).unwrap();
+
+    let err = ev
+        .material(start_15 + events::LIP_WINDOW, &mut book)
+        .unwrap_err();
+    assert_eq!(err, "events released_co2 overflow");
+    assert_eq!(bincode::serialize(&ev).unwrap(), ev_before);
+    assert_eq!(bincode::serialize(&book).unwrap(), book_before);
+    assert_eq!(book.totals(), initial_totals);
+}
+
+#[test]
+fn distribute_ir_max_usize_cursor_advances_without_overflow() {
+    let mut ev = events::Events::default();
+    let n_cells = ev.cell_ir_umol.len();
+    assert!(n_cells > 1);
+    ev.ir_cursor = usize::MAX;
+    let idx0 = usize::MAX % n_cells;
+    let per_cell_1 = ev.distribute_ir(1).unwrap();
+    assert_eq!(per_cell_1.iter().map(|&v| i64::from(v)).sum::<i64>(), 1);
+    assert_eq!(per_cell_1[idx0], 1);
+    assert_eq!(ev.cell_ir_umol[idx0], 1);
+    assert_eq!(ev.ir_cursor, (idx0 + 131) % n_cells);
+
+    let per_cell_2 = ev.distribute_ir(7).unwrap();
+    assert_eq!(per_cell_2.iter().map(|&v| i64::from(v)).sum::<i64>(), 7);
+    assert_eq!(ev.cell_ir_umol.iter().sum::<i64>(), 8);
+    assert!(ev.ir_cursor < n_cells);
+}
+
+#[test]
+fn events_multi_event_and_ir_so2_overflow_roll_back_atomically() {
+    use protocol::chemistry::{Pool, Species, POOLS, SPECIES};
+
+    // Multi-event same-tick rollback: first active LIP transfers CO2 cleanly,
+    // second active LIP overflows `released_co2` -> full atomic rollback of both `ev` and `book`.
+    let mut stock = [[0i64; SPECIES]; POOLS];
+    stock[Pool::Ocean as usize][Species::Co2 as usize] = 10_000;
+    stock[Pool::Mantle as usize][Species::Co2 as usize] = 5_000;
+    let mut book = Ledger::from_stock(stock).unwrap();
+    let initial_totals = book.totals();
+    let mut ev = events::Events::default();
+    ev.released_co2 = i64::MAX - 1_500;
+    ev.add_lip(1, 0);
+    ev.add_lip(1, 1);
+
+    // Pre-check: a single-LIP clone with the same headroom completes LIP #0 cleanly (+1_000 CO2).
+    let mut ev_one = ev.clone();
+    ev_one.active.truncate(1);
+    let mut book_one = book.clone();
+    ev_one
+        .material(1 + events::LIP_WINDOW, &mut book_one)
+        .unwrap();
+    assert_eq!(ev_one.released_co2, i64::MAX - 500);
+    assert_eq!(book_one.amount(Pool::Mantle, Species::Co2), 4_000);
+
+    let ev_before = bincode::serialize(&ev).unwrap();
+    let book_before = bincode::serialize(&book).unwrap();
+    let err = ev
+        .material(1 + events::LIP_WINDOW, &mut book)
+        .unwrap_err();
+    assert_eq!(err, "events released_co2 overflow");
+    assert_eq!(bincode::serialize(&ev).unwrap(), ev_before);
+    assert_eq!(bincode::serialize(&book).unwrap(), book_before);
+    assert_eq!(book.totals(), initial_totals);
+
+    // SO2 overflow rollback.
+    let mut stock_s = [[0i64; SPECIES]; POOLS];
+    stock_s[Pool::Mantle as usize][Species::So2 as usize] = 1_000_000;
+    let mut book_s = Ledger::from_stock(stock_s).unwrap();
+    let mut ev_s = events::Events::default();
+    ev_s.released_so2 = i64::MAX - 10;
+    ev_s.add_lip(1, 0);
+    let ev_s_before = bincode::serialize(&ev_s).unwrap();
+    let book_s_before = bincode::serialize(&book_s).unwrap();
+    assert_eq!(
+        ev_s.material(1 + events::LIP_WINDOW, &mut book_s)
+            .unwrap_err(),
+        "events released_so2 overflow"
+    );
+    assert_eq!(bincode::serialize(&ev_s).unwrap(), ev_s_before);
+    assert_eq!(bincode::serialize(&book_s).unwrap(), book_s_before);
+
+    // Impact injected_ir overflow rollback.
+    let mut stock_i = [[0i64; SPECIES]; POOLS];
+    stock_i[Pool::Space as usize][Species::Ir as usize] = 100_000;
+    let mut book_i = Ledger::from_stock(stock_i).unwrap();
+    let mut ev_i = events::Events::default();
+    ev_i.injected_ir = i64::MAX - 10;
+    ev_i.add_impact(1, 0, 0.25, 12_000.0, std::f64::consts::FRAC_PI_4);
+    let ev_i_before = bincode::serialize(&ev_i).unwrap();
+    let book_i_before = bincode::serialize(&book_i).unwrap();
+    assert_eq!(
+        ev_i.material(1 + events::IMPACT_WINDOW, &mut book_i)
+            .unwrap_err(),
+        "events injected_ir overflow"
+    );
+    assert_eq!(bincode::serialize(&ev_i).unwrap(), ev_i_before);
+    assert_eq!(bincode::serialize(&book_i).unwrap(), book_i_before);
+
+    // Impact deposited_ir overflow rollback.
+    let mut stock_d = [[0i64; SPECIES]; POOLS];
+    stock_d[Pool::Air as usize][Species::Ir as usize] = 100_000;
+    let mut book_d = Ledger::from_stock(stock_d).unwrap();
+    let mut ev_d = events::Events::default();
+    ev_d.deposited_ir = i64::MAX - 10;
+    ev_d.add_impact(1, 0, 0.25, 12_000.0, std::f64::consts::FRAC_PI_4);
+    ev_d.active[0].ir_injected = ev_d.active[0].ir_target;
+    let ev_d_before = bincode::serialize(&ev_d).unwrap();
+    let book_d_before = bincode::serialize(&book_d).unwrap();
+    assert_eq!(
+        ev_d.material(1 + events::IMPACT_WINDOW + 1_000_000, &mut book_d)
+            .unwrap_err(),
+        "events deposited_ir overflow"
+    );
+    assert_eq!(bincode::serialize(&ev_d).unwrap(), ev_d_before);
+    assert_eq!(bincode::serialize(&book_d).unwrap(), book_d_before);
+
+    // distribute_ir cell_ir_umol and i32 truncation overflow rollback.
+    let mut ev_c = events::Events::default();
+    ev_c.cell_ir_umol[0] = i64::MAX;
+    let ev_c_before = bincode::serialize(&ev_c).unwrap();
+    assert_eq!(ev_c.distribute_ir(100_000).unwrap_err(), "cell_ir_umol overflow");
+    assert_eq!(bincode::serialize(&ev_c).unwrap(), ev_c_before);
+    assert_eq!(
+        ev_c.distribute_ir(i64::MAX).unwrap_err(),
+        "ir per_cell i32 overflow"
+    );
+    assert_eq!(bincode::serialize(&ev_c).unwrap(), ev_c_before);
+}

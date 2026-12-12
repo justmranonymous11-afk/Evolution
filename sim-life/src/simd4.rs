@@ -1,21 +1,89 @@
 //! Runtime-dispatched bit-exact 4-wide `f64` AVX2 wrapper (`F64x4`, strictly NO FMA).
 //! Every vector method uses `v`-prefixed identifiers to stay compatible with `static_audit.py`.
 
+#[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
-use std::sync::OnceLock;
 
 /// Cached runtime detection of AVX2 ISA support (never uses FMA).
 #[inline(always)]
 pub(crate) fn avx2_available() -> bool {
-    static DETECTED: OnceLock<bool> = OnceLock::new();
-    *DETECTED.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::sync::OnceLock;
+        static DETECTED: OnceLock<bool> = OnceLock::new();
+        *DETECTED.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Emit `vzeroupper` before the Windows x64 SEH epilogue so LLVM does not insert
+/// `vzeroupper` after `pop` and before `ret` (which breaks `RtlVirtualUnwind` epilogue matching).
+#[inline]
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn exit_vzeroupper_win64<T>(val: T) -> T {
+    let val = core::hint::black_box(val);
+    core::arch::x86_64::_mm256_zeroupper();
+    val
+}
+
+#[inline(always)]
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+pub(crate) unsafe fn exit_vzeroupper_win64<T>(val: T) -> T {
+    val
+}
+
+#[inline]
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn vzeroupper_before_ret_win64() {
+    core::arch::x86_64::_mm256_zeroupper();
+}
+
+#[inline(always)]
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+pub(crate) unsafe fn vzeroupper_before_ret_win64() {}
+
+/// Pin preceding memory writes through `ptr` before emitting `vzeroupper`.
+#[inline]
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn vzeroupper_after_ptr_win64<T: ?Sized>(ptr: *const T) {
+    core::hint::black_box(ptr);
+    core::arch::x86_64::_mm256_zeroupper();
+}
+
+#[inline(always)]
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+pub(crate) unsafe fn vzeroupper_after_ptr_win64<T: ?Sized>(_ptr: *const T) {}
+
+/// Pin preceding writes through `ptr` and small scalar return value `val` before `vzeroupper`.
+#[inline]
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn vzeroupper_after_ptr_with_win64<P: ?Sized, T>(ptr: *const P, val: T) -> T {
+    core::hint::black_box(ptr);
+    let val = core::hint::black_box(val);
+    core::arch::x86_64::_mm256_zeroupper();
+    val
+}
+
+#[inline(always)]
+#[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+pub(crate) unsafe fn vzeroupper_after_ptr_with_win64<P: ?Sized, T>(_ptr: *const P, val: T) -> T {
+    val
 }
 
 /// 4-wide packed `f64` AVX2 register (`lanes 0..=3`).
+#[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
 pub(crate) struct F64x4(pub(crate) __m256d);
 
+#[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 impl F64x4 {
     #[inline]
@@ -208,9 +276,25 @@ impl F64x4 {
     pub(crate) fn vis_finite(self) -> Self {
         self.vabs().vlt(Self::splat(f64::INFINITY))
     }
+
+    /// Returns a mask vector whose bit 63 in each 64-bit lane is `1` iff that lane is
+    /// non-finite (`±Inf`, `qNaN`, or `sNaN`), and `0` for all finite lanes (`±0.0`,
+    /// subnormals, and normals). Uses pure integer AVX2 ops so MXCSR exception status
+    /// flags are never modified for any of the `2^64` IEEE-754 bit patterns.
+    /// Lower bits (0..62) are unspecified; consume via `movemask`, `vselect`, or bitwise
+    /// ops feeding bit-63 consumers.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn vnonfin_sign(self) -> Self {
+        let abs_mask = _mm256_set1_epi64x(0x7FFF_FFFF_FFFF_FFFFu64 as i64);
+        let bias = _mm256_set1_epi64x(0x0010_0000_0000_0000u64 as i64);
+        let a = _mm256_and_si256(_mm256_castpd_si256(self.0), abs_mask);
+        Self(_mm256_castsi256_pd(_mm256_add_epi64(a, bias)))
+    }
 }
 
 /// 4-wide `fast_atan_01` preserving exact polynomial coefficients and Horner evaluation order.
+#[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
 #[allow(dead_code)]
@@ -226,7 +310,7 @@ pub(crate) fn fast_atan_01_x4(t: F64x4) -> F64x4 {
 
 /// 4-wide no-FMA AVX2 chunk stepper for `ModalFlora`, caching shared `Arc<ModalCoeffs>` in YMM registers
 /// while preserving 0-ULP IEEE-754 identity with `ModalFlora::step`.
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn step_modal_flora_chunk_avx2(
@@ -238,6 +322,7 @@ pub(crate) unsafe fn step_modal_flora_chunk_avx2(
     let n_cells = base_uv.len();
     let len = chunk.len();
     if n_cells == 0 || len == 0 {
+        vzeroupper_after_ptr_win64(chunk.as_ptr());
         return;
     }
     let dt_bits = dt.to_bits();
@@ -324,6 +409,14 @@ pub(crate) struct FloraCoeffsFlat {
     pub cached_inv_denom: [f64; 4],
 }
 
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn step_modal_flora_cold_item(item: &mut crate::modal::ModalFlora, flow: [f64; 3], dt: f64) {
+    item.step(flow, dt);
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn step_modal_flora_hot_chunk_avx2(
     hot_chunk: &mut [FloraSwayState],
@@ -358,7 +451,7 @@ pub(crate) unsafe fn step_modal_flora_hot_chunk_avx2(
         let flow = [uv[0] * surge, uv[1] * surge, 0.0];
         let cidx = m.coeffs_idx;
         if cidx == u16::MAX {
-            items_chunk[i].step(flow, dt);
+            step_modal_flora_cold_item(&mut items_chunk[i], flow, dt);
             continue;
         }
         let st = &mut hot_chunk[i];
@@ -385,6 +478,7 @@ pub(crate) unsafe fn step_modal_flora_hot_chunk_avx2(
         qd_new.store_unaligned(&mut st.q_dot);
         q_new.store_unaligned(&mut st.q);
     }
+    vzeroupper_after_ptr_win64(hot_chunk.as_ptr());
 }
 
 pub(crate) fn step_modal_flora_hot_chunk_scalar(
@@ -431,7 +525,7 @@ pub(crate) fn step_modal_flora_hot_chunk_scalar(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
 
@@ -686,5 +780,72 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(all(test, target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2")]
+    #[allow(deprecated)]
+    unsafe fn check_vnonfin_sign_avx2() {
+        let saved = _mm_getcsr();
+        _mm_setcsr(saved & !0x3F);
+
+        let zero = F64x4::splat(0.0);
+        let cases: [([f64; 4], i32); 4] = [
+            ([0.0, -0.0, 1.0, -1.0], 0b0000),
+            (
+                [f64::MIN_POSITIVE, f64::MIN_POSITIVE / 2.0, f64::MAX, -f64::MAX],
+                0b0000,
+            ),
+            (
+                [
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NAN,
+                    f64::from_bits(0x7FF0_0000_0000_0001),
+                ],
+                0b1111,
+            ),
+            (
+                [
+                    f64::from_bits(0x7FEF_FFFF_FFFF_FFFF),
+                    f64::from_bits(0xFFEF_FFFF_FFFF_FFFF),
+                    f64::from_bits(0xFFF0_0000_0000_0000),
+                    f64::from_bits(0xFFFF_FFFF_FFFF_FFFF),
+                ],
+                0b1100,
+            ),
+        ];
+        for &(vals, exp_mask) in &cases {
+            let v = F64x4::load_unaligned(&vals);
+            let nonfin = v.vnonfin_sign();
+            assert_eq!(nonfin.movemask(), exp_mask);
+            assert_eq!(_mm_getcsr() & 0x3F, 0);
+            let sel = F64x4::vselect(nonfin, zero, v).to_array();
+            for lane in 0..4 {
+                let expected_bits = if vals[lane].is_finite() {
+                    vals[lane].to_bits()
+                } else {
+                    0.0f64.to_bits()
+                };
+                assert_eq!(sel[lane].to_bits(), expected_bits);
+            }
+        }
+        assert_eq!(
+            F64x4::vselect(F64x4::splat(-0.0).vnonfin_sign(), zero, F64x4::splat(-0.0))
+                .to_array()[0]
+                .to_bits(),
+            (-0.0f64).to_bits()
+        );
+
+        _mm_setcsr(saved);
+    }
+
+    #[cfg(all(test, target_arch = "x86_64"))]
+    #[test]
+    fn vnonfin_sign_exact_and_mxcsr_clean() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        unsafe { check_vnonfin_sign_avx2() };
     }
 }

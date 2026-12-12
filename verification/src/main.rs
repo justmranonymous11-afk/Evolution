@@ -657,12 +657,7 @@ fn run_viral_2c_inner(
                             let persistence_ticks = summary.max_continuous_ticks;
                             let final_prev = fork.live_viral_prevalence();
                             let omega = fork.patho.arena.omega_summary();
-                            let mut lineage_subs = Vec::new();
-                            for st in fork.patho.arena.extant_strains() {
-                                if st.key_substitutions + st.neutral_substitutions > 0 {
-                                    lineage_subs.push([st.key_substitutions, st.neutral_substitutions]);
-                                }
-                            }
+                            let lineage_subs = collect_lineage_subs(&fork.patho.arena);
                             let ckpt = if immune_on {
                                 Some(checkpoints::write(
                                     qa,
@@ -1438,10 +1433,10 @@ fn main() -> Result<()> {
                     vals[idx]
                 }
             };
-            let cell_pom_total: i64 = w.life.cell_pom.iter().sum();
-            let det_total: i64 = w.life.cell_detritus.iter().sum();
+            let cell_pom_total: i64 = w.life.cell_pom().iter().sum();
+            let det_total: i64 = w.life.cell_detritus().iter().sum();
             let bed_det_total = (det_total - cell_pom_total).max(0);
-            let cell_labile_total: i64 = w.life.cell_labile.iter().sum();
+            let cell_labile_total: i64 = w.life.cell_labile().iter().sum();
             let detritus_budget = json!({
                 "bed_detritus_total": bed_det_total,
                 "cell_labile_total": cell_labile_total,
@@ -1463,8 +1458,8 @@ fn main() -> Result<()> {
             let mut wet_h2s = Vec::new();
             for c in 0..CELLS {
                 if w.geo.elevation_m(c, w.tick) < sea {
-                    wet_o2.push(w.ocean_chem.o2[c]);
-                    wet_h2s.push(w.ocean_chem.h2s[c]);
+                    wet_o2.push(w.ocean_chem.o2()[c]);
+                    wet_h2s.push(w.ocean_chem.h2s()[c]);
                 }
             }
             wet_o2.sort_unstable();
@@ -1907,10 +1902,10 @@ fn main() -> Result<()> {
                                             vals[((vals.len() - 1) as f64 * q).round() as usize]
                                         }
                                     };
-                                    let cell_pom_total: i64 = w.life.cell_pom.iter().sum();
-                                    let det_total: i64 = w.life.cell_detritus.iter().sum();
+                                    let cell_pom_total: i64 = w.life.cell_pom().iter().sum();
+                                    let det_total: i64 = w.life.cell_detritus().iter().sum();
                                     let bed_det_total = (det_total - cell_pom_total).max(0);
-                                    let cell_labile_total: i64 = w.life.cell_labile.iter().sum();
+                                    let cell_labile_total: i64 = w.life.cell_labile().iter().sum();
                                     let detritus_budget = json!({
                                         "bed_detritus_total": bed_det_total,
                                         "cell_labile_total": cell_labile_total,
@@ -3995,8 +3990,8 @@ fn diagnose_live_ecology(w0: &World, ticks: u64) -> Value {
                                     let fi = founder_idx_ref[&o.id];
                                     alive_before.insert(o.id, fi);
                                     let c = o.cell % CELLS;
-                                    let det = w.life.cell_detritus[c] as f64;
-                                    let o2 = w.ocean_chem.o2[c] as f64;
+                                    let det = w.life.cell_detritus()[c] as f64;
+                                    let o2 = w.ocean_chem.o2()[c] as f64;
                                     f_alive_ticks[fi] += 1;
                                     f_det_sum[fi] += det;
                                     f_o2_sum[fi] += o2;
@@ -5421,17 +5416,17 @@ fn dissect_step1q_opts(w0: &World, exp4_only: bool, include_vf: bool) -> Value {
                 }
             }
             for p_dep in [p_a, p_b] {
-                let cur = w.life.cell_labile_patches[cc][p_dep];
+                let cur = w.life.cell_labile_patches()[cc][p_dep];
                 w.life.set_patch_labile_at(cc, p_dep, cur.min(4));
             }
             for p_other in 0..sim_life::PATCH_COUNT {
                 if p_other != p_a && p_other != p_b {
-                    let pv = w.life.cell_labile_patches[cc][p_other];
+                    let pv = w.life.cell_labile_patches()[cc][p_other];
                     rich_min_init = rich_min_init.min(pv);
                     rich_max_init = rich_max_init.max(pv);
                 }
             }
-            let s_target = w.life.cell_labile_patches[cc].iter().sum::<i64>();
+            let s_target = w.life.cell_labile_patches()[cc].iter().sum::<i64>();
             if uniform {
                 w.life.set_cell_labile_at(cc, s_target);
             }
@@ -5524,7 +5519,7 @@ fn dissect_step1q_opts(w0: &World, exp4_only: bool, include_vf: bool) -> Value {
                             if !first_rich_tick.contains_key(&o.id) {
                                 let op = sim_life::Life::bed_patch_idx(o.position[0], o.position[1]);
                                 let in_new_patch = oc != sc || (op != pa && op != pb);
-                                if in_new_patch && w.life.cell_labile_patches[oc][op] >= 15 {
+                                if in_new_patch && w.life.cell_labile_patches()[oc][op] >= 15 {
                                     first_rich_tick.insert(o.id, step_k);
                                 }
                             }
@@ -5564,7 +5559,7 @@ fn dissect_step1q_opts(w0: &World, exp4_only: bool, include_vf: bool) -> Value {
                     death_biomass_sum += dr.biomass;
                     death_surplus_sum += dr.biomass - 2 * i64::from(dr.fossil.nodes);
                     let dc = dr.cell % CELLS;
-                    let cell_o2 = w.ocean_chem.o2[dc];
+                    let cell_o2 = w.ocean_chem.o2()[dc];
                     min_death_cell_o2 = min_death_cell_o2.min(cell_o2);
                     if cell_o2 <= 0 {
                         n_died_o2_zero += 1;
@@ -5879,10 +5874,10 @@ fn dissect_step1q_opts(w0: &World, exp4_only: bool, include_vf: bool) -> Value {
             }
         }
         let agg_sum: i64 = w_iso.life.aggregates.iter().map(|a| a.mass_umol).sum();
-        let pom_sum: i64 = w_iso.life.cell_pom.iter().sum();
+        let pom_sum: i64 = w_iso.life.cell_pom().iter().sum();
         assert_eq!(agg_sum, pom_sum, "iso aggregate sum must match cell_pom before clear");
         w_iso.life.aggregates.clear();
-        w_iso.life.cell_pom.fill(0);
+        w_iso.life.cell_pom_mut().fill(0);
         w_iso.life.pending_pelagic_claims.clear();
         clear_all_patho_for_isolated_probe(&mut w_iso);
         let _ = iso_host_cells;
@@ -5983,7 +5978,7 @@ fn dissect_step1q_opts(w0: &World, exp4_only: bool, include_vf: bool) -> Value {
                 let val = if depleted_half { 4i64 } else { sim_life::PATCH_CAP };
                 for ix in 0..4usize {
                     w.life.set_patch_labile_at(top_cc, iy * 4 + ix, val);
-                    assert_eq!(w.life.cell_labile_patches[top_cc][iy * 4 + ix], val);
+                    assert_eq!(w.life.cell_labile_patches()[top_cc][iy * 4 + ix], val);
                 }
             }
             let mut clade_ids = std::collections::BTreeSet::<u64>::new();
@@ -6028,7 +6023,7 @@ fn dissect_step1q_opts(w0: &World, exp4_only: bool, include_vf: bool) -> Value {
                                 last_y = o.position[1];
                                 if fp_tick.is_none() && o.position[1] * task.y_sign < 0.0 {
                                     let op = sim_life::Life::bed_patch_idx(o.position[0], o.position[1]);
-                                    if w.life.cell_labile_patches[top_cc][op] >= 15 {
+                                    if w.life.cell_labile_patches()[top_cc][op] >= 15 {
                                         fp_tick = Some(step_k);
                                         founder_ing_before_cross = prev_founder_ing;
                                     }
@@ -6445,9 +6440,50 @@ fn validate_dissect_report(out: &Value) -> Vec<String> {
     errs
 }
 
+fn collect_lineage_subs(arena: &sim_patho::strain::StrainArena) -> Vec<[u32; 2]> {
+    let mut lineage_subs = Vec::new();
+    for st in arena.extant_strains() {
+        if st.key_substitutions > 0 || st.neutral_substitutions > 0 {
+            lineage_subs.push([st.key_substitutions, st.neutral_substitutions]);
+        }
+    }
+    lineage_subs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gate2c_lineage_subs_handles_u32_max_plus_one() {
+        let mut arena = sim_patho::strain::StrainArena::new();
+
+        let mut s1 =
+            sim_patho::strain::MobileStrain::new_excised(0, 100, 0x1111, 0x2222, [None, None]);
+        s1.key_substitutions = u32::MAX;
+        s1.neutral_substitutions = 1;
+        let id1 = arena.insert_custom(s1).unwrap();
+        arena.get_mut(id1).unwrap().active_hosts = 1;
+
+        let s2 =
+            sim_patho::strain::MobileStrain::new_excised(0, 100, 0x3333, 0x4444, [None, None]);
+        let id2 = arena.insert_custom(s2).unwrap();
+        arena.get_mut(id2).unwrap().active_hosts = 1;
+
+        let mut s3 =
+            sim_patho::strain::MobileStrain::new_excised(0, 100, 0x5555, 0x6666, [None, None]);
+        s3.neutral_substitutions = u32::MAX;
+        let id3 = arena.insert_custom(s3).unwrap();
+        arena.get_mut(id3).unwrap().field_mass = 1;
+
+        let subs = collect_lineage_subs(&arena);
+        assert_eq!(subs, vec![[u32::MAX, 1], [0, u32::MAX]]);
+
+        let omega = arena.omega_summary();
+        assert_eq!(omega.extant_count, 3);
+        assert_eq!(omega.total_key_subs, u64::from(u32::MAX));
+        assert_eq!(omega.total_neutral_subs, u64::from(u32::MAX) + 1);
+    }
 
     fn make_stage1_swimmer(
         template: &sim_life::Organism,

@@ -128,6 +128,10 @@ impl Job {
         }
         job
     }
+    pub fn peek_finish(&self) -> Result<Output, &'static str> {
+        let result = self.cache.get_or_init(|| self.input.solve(false));
+        result.clone()
+    }
     pub fn finish(self) -> Result<Output, &'static str> {
         let result = self.cache.get_or_init(|| self.input.solve(false));
         result.clone()

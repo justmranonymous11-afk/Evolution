@@ -31,6 +31,16 @@ use std::sync::Arc;
 pub const STRIDE: u64 = DAY * 8;
 pub const PLATE_DELAY: u64 = jobs::PLATE_DELAY;
 
+fn next_geo_rev() -> u64 {
+    static NEXT_GEO_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    loop {
+        let v = NEXT_GEO_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if v != 0 {
+            return v;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Site {
     pub elevation_m: f64,
@@ -82,14 +92,14 @@ pub struct Geo {
     previous_bed: Vec<i32>,
     bed_commit: u64,
     pub temps: [f64; BANDS],
-    pub cell_temp: Vec<f64>,
+    cell_temp: Vec<f64>,
     pub ice: [i64; BANDS],
-    pub cell_ice: Vec<i64>,
+    cell_ice: Vec<i64>,
     rain: [i64; BANDS],
-    pub cell_precip: Vec<i64>,
-    pub cell_rh: Vec<f64>,
-    pub vapor_cell: Vec<i64>,
-    pub flow: Vec<i64>,
+    cell_precip: Vec<i64>,
+    cell_rh: Vec<f64>,
+    vapor_cell: Vec<i64>,
+    flow: Vec<i64>,
     sea: SeaSolution,
     previous_sea: f64,
     sea_commit: u64,
@@ -107,8 +117,12 @@ pub struct Geo {
     weather_pair: f64,
     #[serde(default)]
     l2_phase: u64,
-    #[serde(skip)]
+    #[serde(skip, default = "next_geo_rev")]
     elev_rev: u64,
+    #[serde(skip, default = "next_geo_rev")]
+    env_rev: u64,
+    #[serde(skip)]
+    l2_content_key: Option<(u64, u64)>,
     #[serde(default)]
     l2_rain: Vec<f64>,
     #[serde(default)]
@@ -254,7 +268,9 @@ impl Geo {
             pending_ir_strata: Vec::new(),
             weather_pair: 0.0,
             l2_phase: 0,
-            elev_rev: 0,
+            elev_rev: next_geo_rev(),
+            env_rev: next_geo_rev(),
+            l2_content_key: None,
             l2_rain: vec![0.0; CELLS],
             l2_wind_u: vec![0.0; CELLS],
             l2_wind_v: vec![0.0; CELLS],
@@ -457,7 +473,9 @@ impl Geo {
         if cell < self.previous_bed.len() {
             self.previous_bed[cell] = self.previous_bed[cell].saturating_add(delta_um);
         }
-        self.elev_rev = self.elev_rev.wrapping_add(1);
+        let r = next_geo_rev();
+        self.elev_rev = r;
+        self.env_rev = r;
     }
 
     pub fn site(&self, i: usize, tick: u64) -> Option<Site> {
@@ -497,6 +515,7 @@ impl Geo {
     pub fn set_vegetation_root_index(&mut self, root_index: f64) {
         if root_index.is_finite() {
             self.vegetation_root_index = root_index.clamp(0.0, 2.0);
+            self.env_rev = next_geo_rev();
         }
     }
 
@@ -515,6 +534,7 @@ impl Geo {
         if radiation_scale.is_finite() {
             self.radiation_scale = radiation_scale.clamp(0.0, 20.0);
         }
+        self.env_rev = next_geo_rev();
         self.sync_vent_flux_if_changed();
     }
 
@@ -544,7 +564,9 @@ impl Geo {
                 false,
             );
             self.surface = Arc::new(Surface::new(crust));
-            self.elev_rev = self.elev_rev.wrapping_add(1);
+            let r = next_geo_rev();
+            self.elev_rev = r;
+            self.env_rev = r;
         }
     }
 
@@ -552,7 +574,18 @@ impl Geo {
         let mut crust = self.surface.crust.clone();
         crust.vent_flux_scale = self.vent_flux_scale;
         self.surface = Arc::new(Surface::new(crust));
-        self.elev_rev = self.elev_rev.wrapping_add(1);
+        let r = next_geo_rev();
+        self.elev_rev = r;
+        self.env_rev = r;
+    }
+
+    #[doc(hidden)]
+    pub fn add_ice_for_test(&mut self, band: usize, cell: usize, delta_umol: i64) {
+        if band < BANDS && cell < CELLS {
+            self.ice[band] += delta_umol;
+            self.cell_ice[cell] += delta_umol;
+            self.env_rev = next_geo_rev();
+        }
     }
 
     pub fn drill_core(&self, cell: usize) -> Vec<StratumLayer> {
@@ -600,16 +633,21 @@ impl Geo {
         let p_soft = 0.70 * anoxia * anoxia * (br / (br + 0.5));
         let p_preserve = p_hard.max(p_soft);
 
-        let u = (draw(self.seed, fossil.tick, cell as u64, 500 + self.fossil_draws) >> 11) as f64
+        let u = (draw(self.seed, fossil.tick, cell as u64, 500u64.wrapping_add(self.fossil_draws))
+            >> 11) as f64
             / (1u64 << 53) as f64;
-        self.fossil_draws += 1;
+        self.fossil_draws = self.fossil_draws.wrapping_add(1);
         if u > p_preserve {
             return false;
         }
-        let u_soft =
-            (draw(self.seed, fossil.tick, cell as u64, 500 + self.fossil_draws) >> 11) as f64
-                / (1u64 << 53) as f64;
-        self.fossil_draws += 1;
+        let u_soft = (draw(
+            self.seed,
+            fossil.tick,
+            cell as u64,
+            500u64.wrapping_add(self.fossil_draws),
+        ) >> 11) as f64
+            / (1u64 << 53) as f64;
+        self.fossil_draws = self.fossil_draws.wrapping_add(1);
         fossil.soft_body_preserved = fossil.soft_body_preserved && (u_soft <= p_soft);
         let d13 = if anoxia > 0.5 { -250 } else { -120 };
         Arc::make_mut(&mut self.surface)
@@ -764,6 +802,7 @@ impl Geo {
 
     fn refresh_l2(&mut self, phase: u64) {
         self.l2_phase = phase;
+        self.env_rev = next_geo_rev();
         self.weather_pair = (draw(self.seed, phase, 0, 14) >> 11) as f64 / (1u64 << 53) as f64 - 0.5;
         if !self.weather_enabled {
             return;
@@ -821,6 +860,7 @@ impl Geo {
         self.l2_rain[last] = -tail_r / w_last;
         self.l2_wind_u[last] = -tail_u / w_last;
         self.l2_wind_v[last] = -tail_v / w_last;
+        self.l2_content_key = Some((self.seed, phase));
     }
 
     fn sync_vapor_with_ledger(&mut self, l: &Ledger) {
@@ -857,6 +897,7 @@ impl Geo {
     }
 
     fn climate(&mut self, t: u64, l: &mut Ledger) -> Result<(), &'static str> {
+        self.env_rev = next_geo_rev();
         let m = mesh();
         let solar = self.solar_factor * 1361.0
             / (1.0 + 0.4 * (1.0 - (3.5e9 + self.stellar_years as f64) / 4.57e9));
@@ -1118,6 +1159,11 @@ impl Geo {
     }
 
     fn step(&mut self, t: u64, l: &mut Ledger, parallel: bool) -> Result<(), &'static str> {
+        for job in &self.jobs {
+            if job.commit == t {
+                job.peek_finish()?;
+            }
+        }
         self.last_tick = t;
         self.sync_vent_flux_if_changed();
         let m = mesh();
@@ -1141,14 +1187,20 @@ impl Geo {
                         }
                         self.surface = s;
                         self.bed_commit = t;
-                        self.elev_rev = self.elev_rev.wrapping_add(1);
+                        let r = next_geo_rev();
+                        self.elev_rev = r;
+                        self.env_rev = r;
                         self.sync_vent_flux_if_changed();
                     }
-                    Output::Routing(q) => self.flow = q,
+                    Output::Routing(q) => {
+                        self.flow = q;
+                        self.env_rev = next_geo_rev();
+                    }
                     Output::Cryo(s, delta) => {
                         self.previous_sea = self.sea_level_m(t);
                         self.sea = s;
                         self.sea_commit = t;
+                        self.env_rev = next_geo_rev();
                         // Debit available frozen-input ice first across bands and proportionally across band cells.
                         let demand: i64 = delta.iter().filter(|&&v| v < 0).map(|&v| -v).sum();
                         if demand > 0 {
@@ -1330,7 +1382,9 @@ impl Geo {
             if !strata_updates.is_empty() {
                 let surf = Arc::make_mut(&mut self.surface);
                 surf.crust.deposit_cell_strata_batch(&strata_updates);
-                self.elev_rev = self.elev_rev.wrapping_add(1);
+                let r = next_geo_rev();
+                self.elev_rev = r;
+                self.env_rev = r;
             }
 
             self.flush_ir_strata(t);
@@ -1395,7 +1449,9 @@ impl Geo {
                 self.pending_ir_strata.resize(CELLS, 0);
             }
             for (dst, &src) in self.pending_ir_strata.iter_mut().zip(&cell_ir) {
-                *dst += src;
+                *dst = dst
+                    .checked_add(src)
+                    .ok_or("pending_ir_strata overflow")?;
             }
         }
         if !craters.is_empty() {
@@ -1404,7 +1460,9 @@ impl Geo {
                 surf.crust.excavate_crater(*site, *diam, t);
             }
             self.surface = Arc::new(Surface::new(surf.crust.clone()));
-            self.elev_rev = self.elev_rev.wrapping_add(1);
+            let r = next_geo_rev();
+            self.elev_rev = r;
+            self.env_rev = r;
             if self.pending_l5() {
                 for (site, diam) in craters {
                     self.post_l5_edits.push(SurfaceEdit::Crater {
@@ -1424,8 +1482,8 @@ impl Geo {
             let mut ash_cells = Vec::new();
             for ev in &self.events.active {
                 if ev.kind == events::EventKind::Lip
-                    && t > ev.start_tick
-                    && t <= ev.start_tick + events::LIP_WINDOW
+                    && t.checked_sub(ev.start_tick)
+                        .is_some_and(|age| age > 0 && age <= events::LIP_WINDOW)
                 {
                     ash_cells.push(usize::from(ev.site));
                 }
@@ -1451,7 +1509,9 @@ impl Geo {
                 }
                 let surf = Arc::make_mut(&mut self.surface);
                 surf.crust.deposit_cell_strata_batch(&ash_updates);
-                self.elev_rev = self.elev_rev.wrapping_add(1);
+                let r = next_geo_rev();
+                self.elev_rev = r;
+                self.env_rev = r;
             }
         }
 
@@ -1473,8 +1533,61 @@ impl Geo {
         self.elev_rev
     }
 
+    pub fn env_rev(&self) -> u64 {
+        self.env_rev
+    }
+
+    pub fn l2_content_key(&self) -> Option<(u64, u64)> {
+        self.l2_content_key
+    }
+
     pub fn bed_interp_settled(&self, tick: u64) -> bool {
-        tick.saturating_sub(self.bed_commit) >= PLATE_DELAY
+        self.previous_bed.is_empty() || tick.saturating_sub(self.bed_commit) >= PLATE_DELAY
+    }
+
+    pub fn is_geom_settled(&self, prev_tick: u64) -> bool {
+        let target_sea = self.sea.metres();
+        let sea_ok = prev_tick.saturating_sub(self.sea_commit) >= ICE_DELAY
+            || (target_sea.is_finite()
+                && target_sea.to_bits() == self.previous_sea.to_bits()
+                && target_sea.to_bits() != (-0.0_f64).to_bits());
+        let bed_ok = self.previous_bed.is_empty()
+            || prev_tick.saturating_sub(self.bed_commit) >= PLATE_DELAY;
+        sea_ok && bed_ok
+    }
+
+    #[inline]
+    pub fn cell_temp(&self) -> &[f64] {
+        &self.cell_temp
+    }
+
+    #[inline]
+    pub fn cell_ice(&self) -> &[i64] {
+        &self.cell_ice
+    }
+
+    #[inline]
+    pub fn cell_precip(&self) -> &[i64] {
+        &self.cell_precip
+    }
+
+    #[inline]
+    pub fn cell_rh(&self) -> &[f64] {
+        &self.cell_rh
+    }
+
+    #[inline]
+    pub fn vapor_cell(&self) -> &[i64] {
+        &self.vapor_cell
+    }
+
+    #[inline]
+    pub fn flow(&self) -> &[i64] {
+        &self.flow
+    }
+
+    pub fn has_pending_commit(&self, tick: u64) -> bool {
+        self.jobs.iter().any(|j| j.commit == tick)
     }
 
     pub fn pending_jobs_len(&self) -> usize {
@@ -1494,15 +1607,42 @@ impl Geo {
         if t == 0 {
             return Ok(());
         }
+        let has_due_job = self.jobs.iter().any(|j| j.commit == t);
+        if has_due_job {
+            for job in &self.jobs {
+                if job.commit == t {
+                    job.peek_finish()?;
+                }
+            }
+        }
+        let has_events = self.events.has_live_work(t);
+        let has_step = t % DAY == 0 || has_due_job;
+        if !has_events && !has_step {
+            self.last_tick = t;
+            if self.weather_enabled && t % 64 == 0 {
+                on_l2(self);
+            }
+            return Ok(());
+        }
+        let geo_backup = self.clone();
+        let ledger_backup = l.clone();
         self.last_tick = t;
-        if self.events.has_live_work(t) {
-            self.process_events_tick(t, l)?;
+        if has_events {
+            if let Err(e) = self.process_events_tick(t, l) {
+                *self = geo_backup;
+                *l = ledger_backup;
+                return Err(e);
+            }
+        }
+        if has_step {
+            if let Err(e) = self.step(t, l, true) {
+                *self = geo_backup;
+                *l = ledger_backup;
+                return Err(e);
+            }
         }
         if self.weather_enabled && t % 64 == 0 {
             on_l2(self);
-        }
-        if t % DAY == 0 || self.jobs.iter().any(|j| j.commit == t) {
-            self.step(t, l, true)?;
         }
         Ok(())
     }
@@ -1521,6 +1661,28 @@ impl Geo {
         if end < start {
             return Err("time reversed");
         }
+        if end == start {
+            self.last_tick = end;
+            return Ok(());
+        }
+        let geo_backup = self.clone();
+        let ledger_backup = l.clone();
+        match self.planet_only_inner(l, start, end) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                *self = geo_backup;
+                *l = ledger_backup;
+                Err(e)
+            }
+        }
+    }
+
+    fn planet_only_inner(
+        &mut self,
+        l: &mut Ledger,
+        start: u64,
+        end: u64,
+    ) -> Result<(), &'static str> {
         let mut t = start;
         while t < end {
             if self.events.has_live_work(t + 1) {
@@ -1528,9 +1690,14 @@ impl Geo {
                 self.tick(t, l)?;
                 continue;
             }
-            let next_day = (t / DAY + 1) * DAY;
-            let commit = self.jobs.iter().map(|j| j.commit).min().unwrap_or(u64::MAX);
-            let next = next_day.min(commit);
+            let next_day = (t / DAY).checked_add(1).and_then(|d| d.checked_mul(DAY));
+            let commit = self.jobs.iter().map(|j| j.commit).min();
+            let next = match (next_day, commit) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => break,
+            };
             if next > end {
                 break;
             }
@@ -1576,6 +1743,7 @@ impl Geo {
         g.l2_rain.fill(0.0);
         g.l2_wind_u.fill(0.0);
         g.l2_wind_v.fill(0.0);
+        g.l2_content_key = None;
         bincode::serialize(&g).map_err(|_| "geophysical encoding")
     }
     pub fn land_assembly(&self, t: u64) -> f64 {

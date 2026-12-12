@@ -19,9 +19,13 @@ use protocol::{
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sim_geo::{mesh::{mesh, CELLS}, Geo};
-use sim_life::{development::outer_mineral_mass_fraction_active, EnvCell, Life, PATCH_CAP};
+use sim_life::{
+    development::{outer_mineral_mass_fraction_active, Expression},
+    DeathRecord, EnvCell, LifecycleStageEvent, Life, PATCH_CAP,
+};
 use sim_patho::{
-    CellParticleEnv, HostContext, HostFastClass, HostNodeSample, PathoWorld, EXCISE_MASS_UMOL,
+    CellParticleEnv, CellParticleSlot, HostContext, HostFastClass, HostNodeSample, HostPathoState,
+    PathoWorld, StrainArena, EXCISE_MASS_UMOL, MAX_CELL_STRAINS,
 };
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -104,6 +108,56 @@ pub struct ViralPrevalenceSnapshot {
     pub live_prevalence: f64,
 }
 
+#[inline]
+fn geo_array_hashes(geo: &Geo) -> (u64, u64) {
+    let mut t_h = 0x9E37_79B9_7F4A_7C15_u64;
+    for &t in &geo.temps {
+        t_h = t_h.rotate_left(7) ^ t.to_bits().wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    }
+    let mut i_h = 0xD1B5_4A32_D192_ED03_u64;
+    for &ice in &geo.ice {
+        i_h = i_h.rotate_left(11) ^ (ice as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    }
+    (t_h, i_h)
+}
+
+#[inline]
+fn ledger_env_snapshot(ledger: &Ledger) -> [i64; 6] {
+    [
+        ledger.amount(Pool::Air, Species::O2),
+        ledger.amount(Pool::Ocean, Species::Water),
+        ledger.amount(Pool::Ocean, Species::Co2),
+        ledger.amount(Pool::Ocean, Species::Cao),
+        ledger.amount(Pool::Ocean, Species::Acid),
+        ledger.amount(Pool::Soil, Species::Np),
+    ]
+}
+
+#[inline]
+fn field_amounts_hash(amounts: &[i64]) -> u64 {
+    let mut h0 = 0x9E37_79B9_7F4A_7C15_u64 ^ (amounts.len() as u64);
+    let mut h1 = 0xD1B5_4A32_D192_ED03_u64;
+    let mut i = 0usize;
+    while i + 1 < amounts.len() {
+        h0 = h0
+            .rotate_left(9)
+            .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ (amounts[i] as u64);
+        h1 = h1
+            .rotate_left(13)
+            .wrapping_mul(0x94D0_49BB_1331_11EB)
+            ^ (amounts[i + 1] as u64);
+        i += 2;
+    }
+    if i < amounts.len() {
+        h0 = h0
+            .rotate_left(9)
+            .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ (amounts[i] as u64);
+    }
+    h0 ^ h1.rotate_left(17)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct World {
     pub tick: u64,
@@ -127,17 +181,63 @@ pub struct World {
     pub last_registered_host_id: u64,
     /// Ephemeral cell-level local thermal perturbation (K) decaying back to 0 K naturally.
     #[serde(default)]
-    pub local_thermal_offset_k: Vec<f64>,
+    local_thermal_offset_k: Vec<f64>,
     #[serde(skip)]
     env_buf: Vec<EnvCell>,
+    #[serde(skip)]
+    env_full_tick: Option<u64>,
+    #[serde(skip)]
+    env_full_chem_rev: Option<u64>,
+    #[serde(skip)]
+    env_full_ledger_env: Option<[i64; 6]>,
+    #[serde(skip)]
+    env_full_field_hash: Option<u64>,
+    #[serde(skip)]
+    env_patho_air_o2: Option<i64>,
+    #[serde(skip)]
+    env_full_elev_rev: u64,
+    #[serde(skip)]
+    env_full_env_rev: u64,
+    #[serde(skip)]
+    env_full_t_star_bits: u64,
+    #[serde(skip)]
+    env_full_solar_factor_bits: u64,
+    #[serde(skip)]
+    env_full_rad_scale_bits: u64,
+    #[serde(skip)]
+    env_full_seed: u64,
+    #[serde(skip)]
+    env_full_geo_accel: u32,
+    #[serde(skip)]
+    env_full_temps_hash: u64,
+    #[serde(skip)]
+    env_full_ice_hash: u64,
+    #[serde(skip)]
+    env_full_l2_key: Option<(u64, u64)>,
+    #[serde(skip)]
+    env_full_sea_bits: u64,
+    #[serde(skip)]
+    env_full_par_bits: u64,
+    #[serde(skip)]
+    env_full_mu_bits: u64,
+    #[serde(skip)]
+    env_full_weather_enabled: bool,
+    #[serde(skip)]
+    env_full_vent_scale_bits: u64,
+    #[serde(skip)]
+    env_chem_only_hits: u64,
+    #[serde(skip)]
+    env_full_hits: u64,
     #[serde(skip)]
     patho_env_buf: Vec<CellParticleEnv>,
     #[serde(skip)]
     patho_env_valid: bool,
     #[serde(skip)]
+    life_env_dirty: bool,
+    #[serde(skip)]
     par_depth_cache: Vec<f64>,
     /// Latched on mid-tick invariant violation so a failed step cannot be retried to double-commit work.
-    #[serde(skip)]
+    #[serde(default)]
     pub faulted: bool,
     /// Optional diagnostic logger for clade-level viral excision, diversion, salvage, damage & ATP.
     #[serde(skip)]
@@ -151,6 +251,21 @@ pub struct World {
     pub patho_host_updates_run: u64,
     #[serde(skip)]
     pub patho_field_updates_run: u64,
+}
+
+struct PreparedLethalDeath {
+    idx: usize,
+    c: usize,
+    bio: i64,
+    water: i64,
+    atp: i64,
+    org_pos: [f64; 3],
+    org_rho: f64,
+    fossil: protocol::FossilSummary,
+    stage_ev: Option<LifecycleStageEvent>,
+    rec: DeathRecord,
+    host_det: i64,
+    ov_det: i64,
 }
 
 impl World {
@@ -259,8 +374,31 @@ impl World {
             last_registered_host_id: max_id,
             local_thermal_offset_k: vec![0.0; CELLS],
             env_buf: Vec::new(),
+            env_full_tick: None,
+            env_full_chem_rev: None,
+            env_full_ledger_env: None,
+            env_full_field_hash: None,
+            env_patho_air_o2: None,
+            env_full_elev_rev: 0,
+            env_full_env_rev: 0,
+            env_full_t_star_bits: 0,
+            env_full_solar_factor_bits: 0,
+            env_full_rad_scale_bits: 0,
+            env_full_seed: 0,
+            env_full_geo_accel: 0,
+            env_full_temps_hash: 0,
+            env_full_ice_hash: 0,
+            env_full_l2_key: None,
+            env_full_sea_bits: 0,
+            env_full_par_bits: 0,
+            env_full_mu_bits: 0,
+            env_full_weather_enabled: false,
+            env_full_vent_scale_bits: 0,
+            env_chem_only_hits: 0,
+            env_full_hits: 0,
             patho_env_buf: Vec::new(),
             patho_env_valid: false,
+            life_env_dirty: false,
             par_depth_cache: Vec::new(),
             faulted: false,
             patho_clade_log: None,
@@ -324,8 +462,31 @@ impl World {
             last_registered_host_id: max_id,
             local_thermal_offset_k: vec![0.0; CELLS],
             env_buf: Vec::new(),
+            env_full_tick: None,
+            env_full_chem_rev: None,
+            env_full_ledger_env: None,
+            env_full_field_hash: None,
+            env_patho_air_o2: None,
+            env_full_elev_rev: 0,
+            env_full_env_rev: 0,
+            env_full_t_star_bits: 0,
+            env_full_solar_factor_bits: 0,
+            env_full_rad_scale_bits: 0,
+            env_full_seed: 0,
+            env_full_geo_accel: 0,
+            env_full_temps_hash: 0,
+            env_full_ice_hash: 0,
+            env_full_l2_key: None,
+            env_full_sea_bits: 0,
+            env_full_par_bits: 0,
+            env_full_mu_bits: 0,
+            env_full_weather_enabled: false,
+            env_full_vent_scale_bits: 0,
+            env_chem_only_hits: 0,
+            env_full_hits: 0,
             patho_env_buf: Vec::new(),
             patho_env_valid: false,
+            life_env_dirty: false,
             par_depth_cache: Vec::new(),
             faulted: false,
             patho_clade_log: None,
@@ -383,6 +544,8 @@ impl World {
     }
 
     fn refresh_env(&mut self, t: u64) {
+        self.env_full_hits += 1;
+        self.life_env_dirty = true;
         let m = mesh();
         if self.env_buf.len() != CELLS {
             self.env_buf.resize(CELLS, EnvCell::default());
@@ -395,6 +558,7 @@ impl World {
         }
         let sea = self.geo.sea_level_m(t);
         let par_global = self.geo.par(t).max(0.0);
+        let cur_air_o2 = self.ledger.amount(Pool::Air, Species::O2);
         let uv_global = self.geo.uv_transmittance(&self.ledger);
         let uv_ozone_stellar = self.geo.uv_ozone_stellar_factor(&self.ledger);
         let omega_global = self.geo.ocean_omega(&self.ledger);
@@ -467,10 +631,10 @@ impl World {
                 local_np_norm,
                 ocean_omega: local_omega,
                 water_viscosity_pas: water_mu,
-                local_o2_umol: ocean_chem.o2[i],
-                local_co2_umol: ocean_chem.co2[i],
-                local_h2s_umol: ocean_chem.h2s[i],
-                local_np_umol: ocean_chem.np[i],
+                local_o2_umol: ocean_chem.o2()[i],
+                local_co2_umol: ocean_chem.co2()[i],
+                local_h2s_umol: ocean_chem.h2s()[i],
+                local_np_umol: ocean_chem.np()[i],
                 local_o2_norm,
                 local_h2s_norm,
             };
@@ -478,7 +642,8 @@ impl World {
         };
         let need_patho_env = t % PATHO_FIELD_CADENCE_TICKS == 0
             || !self.patho_env_valid
-            || self.patho_env_buf.len() != CELLS;
+            || self.patho_env_buf.len() != CELLS
+            || self.env_patho_air_o2 != Some(cur_air_o2);
         if need_patho_env {
             self.env_buf
                 .par_chunks_mut(64)
@@ -500,6 +665,7 @@ impl World {
                     }
                 });
             self.patho_env_valid = true;
+            self.env_patho_air_o2 = Some(cur_air_o2);
         } else {
             self.env_buf
                 .par_chunks_mut(64)
@@ -511,37 +677,240 @@ impl World {
                     }
                 });
         }
+        let (temps_hash, ice_hash) = geo_array_hashes(&self.geo);
+        self.env_full_tick = Some(t);
+        self.env_full_elev_rev = self.geo.elev_rev();
+        self.env_full_env_rev = self.geo.env_rev();
+        self.env_full_t_star_bits = self.geo.t_star_k.to_bits();
+        self.env_full_solar_factor_bits = self.geo.solar_factor.to_bits();
+        self.env_full_rad_scale_bits = self.geo.radiation_scale.to_bits();
+        self.env_full_seed = self.geo.seed;
+        self.env_full_geo_accel = self.geo.geo_accel;
+        self.env_full_temps_hash = temps_hash;
+        self.env_full_ice_hash = ice_hash;
+        self.env_full_l2_key = self.geo.l2_content_key();
+        self.env_full_sea_bits = sea.to_bits();
+        self.env_full_par_bits = par_global.to_bits();
+        self.env_full_mu_bits = water_mu.to_bits();
+        self.env_full_weather_enabled = self.geo.weather_enabled;
+        self.env_full_vent_scale_bits = self.geo.vent_flux_scale.to_bits();
+        let chem_rev = self.ocean_chem.ensure_rev();
+        self.ocean_chem.clear_external_mut();
+        self.env_full_chem_rev = Some(chem_rev);
+        self.env_full_ledger_env = Some(ledger_env_snapshot(&self.ledger));
+        self.env_full_field_hash = Some(field_amounts_hash(&self.field.amounts));
+    }
+
+    fn refresh_env_chem_only(&mut self, t: u64, count_hit: bool) {
+        if count_hit {
+            self.env_chem_only_hits += 1;
+        }
+        let cur_air_o2 = self.ledger.amount(Pool::Air, Species::O2);
+        let uv_ozone_stellar = self.geo.uv_ozone_stellar_factor(&self.ledger);
+        let omega_global = self.geo.ocean_omega(&self.ledger);
+        let soil_np_total = self.ledger.amount(Pool::Soil, Species::Np).max(1) as f64;
+        let (global_vol, mean_o2_conc, mean_h2s_conc, mean_np_conc) =
+            self.ocean_chem.global_conc_refs(&self.geo, t);
+        let global_co2 = self.ledger.amount(Pool::Ocean, Species::Co2).max(1) as f64;
+        let mean_co2_conc = if global_vol > 1e-9 {
+            global_co2 / global_vol
+        } else {
+            1.0
+        };
+        let need_patho_env = t % PATHO_FIELD_CADENCE_TICKS == 0
+            || !self.patho_env_valid
+            || self.patho_env_buf.len() != CELLS
+            || self.env_patho_air_o2 != Some(cur_air_o2);
+        let field_amounts = &self.field.amounts;
+        let ocean_chem = &self.ocean_chem;
+        if need_patho_env {
+            let uv_global = self.geo.uv_transmittance(&self.ledger);
+            if self.patho_env_buf.len() != CELLS {
+                self.patho_env_buf.resize(CELLS, CellParticleEnv::default());
+            }
+            self.env_buf
+                .par_chunks_mut(64)
+                .zip(self.patho_env_buf.par_chunks_mut(64))
+                .enumerate()
+                .for_each(|(ci, (env_chunk, patho_chunk))| {
+                    let base = ci * 64;
+                    for off in 0..env_chunk.len() {
+                        let i = base + off;
+                        let cell = &mut env_chunk[off];
+                        let field_bonus = (field_amounts[i] as f64 / soil_np_total) * 16.0;
+                        let (local_o2_norm, local_h2s_norm, chem_np_norm, local_omega) = ocean_chem
+                            .cell_metrics_precomputed_elev(
+                                i,
+                                cell.elevation_m,
+                                cell.sea_level_m,
+                                omega_global,
+                                mean_co2_conc,
+                                mean_o2_conc,
+                                mean_h2s_conc,
+                                mean_np_conc,
+                            );
+                        cell.uv_transmittance = uv_ozone_stellar;
+                        cell.local_np_norm = (chem_np_norm + field_bonus).clamp(0.2, 2.5);
+                        cell.ocean_omega = local_omega;
+                        cell.local_o2_umol = ocean_chem.o2()[i];
+                        cell.local_co2_umol = ocean_chem.co2()[i];
+                        cell.local_h2s_umol = ocean_chem.h2s()[i];
+                        cell.local_np_umol = ocean_chem.np()[i];
+                        cell.local_o2_norm = local_o2_norm;
+                        cell.local_h2s_norm = local_h2s_norm;
+
+                        let uv_depth = (cell.sea_level_m - cell.elevation_m).max(0.0);
+                        let uv_atten = libm::exp(-0.15 * uv_depth);
+                        let cur = cell.current_uv;
+                        patho_chunk[off] = CellParticleEnv {
+                            uv_transmittance: uv_global * uv_atten,
+                            temperature_k: cell.temperature_k,
+                            flow_speed_ms: libm::sqrt(cur[0] * cur[0] + cur[1] * cur[1]),
+                        };
+                    }
+                });
+            self.patho_env_valid = true;
+            self.env_patho_air_o2 = Some(cur_air_o2);
+        } else {
+            self.env_buf
+                .par_chunks_mut(64)
+                .enumerate()
+                .for_each(|(ci, env_chunk)| {
+                    let base = ci * 64;
+                    for (off, cell) in env_chunk.iter_mut().enumerate() {
+                        let i = base + off;
+                        let field_bonus = (field_amounts[i] as f64 / soil_np_total) * 16.0;
+                        let (local_o2_norm, local_h2s_norm, chem_np_norm, local_omega) = ocean_chem
+                            .cell_metrics_precomputed_elev(
+                                i,
+                                cell.elevation_m,
+                                cell.sea_level_m,
+                                omega_global,
+                                mean_co2_conc,
+                                mean_o2_conc,
+                                mean_h2s_conc,
+                                mean_np_conc,
+                            );
+                        cell.uv_transmittance = uv_ozone_stellar;
+                        cell.local_np_norm = (chem_np_norm + field_bonus).clamp(0.2, 2.5);
+                        cell.ocean_omega = local_omega;
+                        cell.local_o2_umol = ocean_chem.o2()[i];
+                        cell.local_co2_umol = ocean_chem.co2()[i];
+                        cell.local_h2s_umol = ocean_chem.h2s()[i];
+                        cell.local_np_umol = ocean_chem.np()[i];
+                        cell.local_o2_norm = local_o2_norm;
+                        cell.local_h2s_norm = local_h2s_norm;
+                    }
+                });
+        }
+        let chem_rev = self.ocean_chem.ensure_rev();
+        self.env_full_chem_rev = Some(chem_rev);
+        self.env_full_ledger_env = Some(ledger_env_snapshot(&self.ledger));
+        self.env_full_field_hash = Some(field_amounts_hash(&self.field.amounts));
     }
 
     fn process_new_deaths(&mut self) -> Result<(), &'static str> {
-        let new_records = self.life.drain_pending_deaths_with_origins();
-        if self.life.deaths < self.processed_deaths
-            || (self.life.deaths - self.processed_deaths) as usize != new_records.len()
-        {
+        let Some(expected_new) = self.life.deaths.checked_sub(self.processed_deaths) else {
+            return Err("pending death queue mismatch");
+        };
+        if usize::try_from(expected_new).ok() != Some(self.life.pending_deaths.len()) {
             return Err("pending death queue mismatch");
         }
-        self.processed_deaths = self.life.deaths;
-        if new_records.is_empty() {
+        if self.life.pending_deaths.is_empty() {
             return Ok(());
         }
+        let new_records = self.life.drain_pending_deaths_with_origins();
 
+        // Phase 1: Execute all fallible pathology splits and missing-origin checks before
+        // committing any `life` detritus, `geo` fossils, `last_step_deaths`, or `processed_deaths`.
+        let orig_ledger = self.ledger.clone();
+        let orig_lysis = self.patho.total_deaths_lysis;
+        let orig_auto = self.patho.total_deaths_autoimmune;
+        let orig_missing = self.patho_missing_death_origins;
+        let orig_field_scalars = (
+            self.patho.field.total_mass,
+            self.patho.field.total_overflow_detritus,
+            self.patho.field.total_decayed_detritus,
+            self.patho.field.total_transported,
+        );
+        let mut host_undo: Vec<(u64, HostPathoState)> = Vec::new();
+        let mut field_cell_undo: Vec<(usize, [CellParticleSlot; MAX_CELL_STRAINS])> = Vec::new();
+        let mut arena_backup: Option<StrainArena> = None;
+        let mut split_results: Vec<(i64, i64)> = Vec::with_capacity(new_records.len());
+        let mut running_missing = orig_missing;
+        let mut phase1_err: Option<&'static str> = None;
+
+        for (rec, origin_opt) in &new_records {
+            if let Some(h) = self.patho.hosts.get(&rec.id) {
+                if h.is_infected() {
+                    if arena_backup.is_none() {
+                        arena_backup = Some(self.patho.arena.clone());
+                    }
+                    if rec.cell < self.patho.field.num_cells() {
+                        field_cell_undo.push((rec.cell, self.patho.field.cells[rec.cell]));
+                    }
+                }
+                host_undo.push((rec.id, h.clone()));
+            }
+            match self
+                .patho
+                .on_host_death_split(rec.id, rec.cell, rec.cause, &mut self.ledger)
+            {
+                Ok((host_det, ov_det)) => {
+                    if host_det > 0 && origin_opt.is_none() {
+                        match running_missing.checked_add(1) {
+                            Some(v) => running_missing = v,
+                            None => {
+                                phase1_err = Some("missing death origin counter overflow");
+                                break;
+                            }
+                        }
+                    }
+                    split_results.push((host_det, ov_det));
+                }
+                Err(e) => {
+                    phase1_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        if let Some(e) = phase1_err {
+            for (c, slots) in field_cell_undo.into_iter().rev() {
+                self.patho.field.cells[c] = slots;
+            }
+            self.patho.field.total_mass = orig_field_scalars.0;
+            self.patho.field.total_overflow_detritus = orig_field_scalars.1;
+            self.patho.field.total_decayed_detritus = orig_field_scalars.2;
+            self.patho.field.total_transported = orig_field_scalars.3;
+            if let Some(a) = arena_backup {
+                self.patho.arena = a;
+            }
+            for (hid, prev_h) in host_undo.into_iter().rev() {
+                self.patho.hosts.insert(hid, prev_h);
+            }
+            self.patho.total_deaths_lysis = orig_lysis;
+            self.patho.total_deaths_autoimmune = orig_auto;
+            self.ledger = orig_ledger;
+            self.patho_missing_death_origins = orig_missing;
+            self.life.restore_pending_deaths_with_origins(new_records);
+            return Err(e);
+        }
+
+        // Phase 2: Infallible commit across `life`, `geo`, and counters.
+        self.patho_missing_death_origins = running_missing;
         let o2_norm =
             (self.ledger.amount(Pool::Ocean, Species::O2).max(0) as f64 / 500_000.0).clamp(0.0, 1.0);
-        for (rec, origin_opt) in new_records {
+        for ((rec, origin_opt), (host_det, ov_det)) in
+            new_records.into_iter().zip(split_results.into_iter())
+        {
             let death_c = rec.cell % CELLS;
-            let (host_det, ov_det) = self.patho.on_host_death_split(
-                rec.id,
-                rec.cell,
-                rec.cause,
-                &mut self.ledger,
-            )?;
             if host_det > 0 {
                 if let Some((pos, rho)) = origin_opt {
                     let env = self.env_buf.get(death_c).copied().unwrap_or_default();
                     self.life
                         .deposit_detritus_at(death_c, pos, host_det, rho, &env);
                 } else {
-                    self.patho_missing_death_origins += 1;
                     self.life.deposit_bed_detritus(death_c, host_det);
                 }
             }
@@ -568,32 +937,79 @@ impl World {
             self.geo
                 .record_fossil(rec.cell, rec.fossil.clone(), burial_rate, local_o2);
             self.last_step_deaths.push(rec);
+            self.processed_deaths += 1;
         }
         Ok(())
     }
 
     fn register_newborns_and_excise(&mut self, t: u64) -> Result<(), &'static str> {
+        let mut newborn_indices: Vec<usize> = Vec::new();
+        for (idx, org) in self.life.organisms.iter().enumerate() {
+            if org.id > self.last_registered_host_id {
+                newborn_indices.push(idx);
+            }
+        }
+        if newborn_indices.is_empty() {
+            return Ok(());
+        }
         let mut max_seen = self.last_registered_host_id;
         let p_escape = 1.5e-4;
-        for org in &mut self.life.organisms {
-            if org.id <= self.last_registered_host_id {
-                continue;
+
+        let orig_total_excisions = self.patho.total_excisions;
+        let orig_field_scalars = (
+            self.patho.field.total_mass,
+            self.patho.field.total_overflow_detritus,
+            self.patho.field.total_decayed_detritus,
+            self.patho.field.total_transported,
+        );
+        let mut host_undo: Vec<(u64, Option<HostPathoState>)> =
+            Vec::with_capacity(newborn_indices.len());
+        let mut org_undo: Vec<(usize, i64, f64)> = Vec::new();
+        let mut field_cell_undo: Vec<(usize, [CellParticleSlot; MAX_CELL_STRAINS])> = Vec::new();
+        let mut arena_backup: Option<StrainArena> = None;
+        let mut ledger_backup: Option<Ledger> = None;
+        let mut det_deposits: Vec<(usize, i64)> = Vec::new();
+        let mut clade_excised: Vec<(u64, i64)> = Vec::new();
+        let mut loop_err: Option<&'static str> = None;
+
+        for &idx in &newborn_indices {
+            let org_id = self.life.organisms[idx].id;
+            if org_id > max_seen {
+                max_seen = org_id;
             }
-            if org.id > max_seen {
-                max_seen = org.id;
+            let parent = (self.life.organisms[idx].parent > 0)
+                .then_some(self.life.organisms[idx].parent);
+            host_undo.push((org_id, self.patho.hosts.get(&org_id).cloned()));
+            if let Some(pid) = parent {
+                if let Some(ps) = self.patho.hosts.get(&pid) {
+                    host_undo.push((pid, Some(ps.clone())));
+                }
             }
-            let parent = (org.parent > 0).then_some(org.parent);
-            self.patho.register_offspring(org.id, parent, self.seed, t);
-            let structural = org.structural_biomass();
+            self.patho.register_offspring(org_id, parent, self.seed, t);
+
+            let structural = self.life.organisms[idx].structural_biomass();
             let excise_floor = structural.saturating_add(2).max(sim_patho::MIN_HOST_BIOMASS);
+            let bio_now = self.life.organisms[idx].biomass;
             if self.patho.excision_enabled
-                && org.land.is_none()
-                && org.biomass > 20
-                && org.biomass.saturating_sub(EXCISE_MASS_UMOL) >= excise_floor
+                && self.life.organisms[idx].land.is_none()
+                && bio_now > 20
+                && bio_now.saturating_sub(EXCISE_MASS_UMOL) >= excise_floor
+                && PathoWorld::would_excise(self.seed, t, org_id, p_escape)
             {
-                let c = org.cell % CELLS;
-                let bio_before = org.biomass;
-                let (_, ov) = self.patho.excise_from_host_spatial_with_floor(
+                let c = self.life.organisms[idx].cell % CELLS;
+                if arena_backup.is_none() {
+                    arena_backup = Some(self.patho.arena.clone());
+                }
+                if ledger_backup.is_none() {
+                    ledger_backup = Some(self.ledger.clone());
+                }
+                if c < self.patho.field.cells.len() {
+                    field_cell_undo.push((c, self.patho.field.cells[c]));
+                }
+                let auto_now = self.life.organisms[idx].autotrophic_stock();
+                org_undo.push((idx, bio_now, auto_now));
+                let org = &mut self.life.organisms[idx];
+                match self.patho.excise_from_host_spatial_with_floor(
                     self.seed,
                     t,
                     org.id,
@@ -603,305 +1019,890 @@ impl World {
                     p_escape,
                     structural,
                     &mut self.ledger,
-                )?;
-                let excised = bio_before - org.biomass;
-                if excised > 0 {
-                    org.debit_autotrophic_on_external_loss(bio_before, excised);
-                    if let Some(ref mut log) = self.patho_clade_log {
-                        log.entry(org.id).or_default().excised_umol += excised;
+                ) {
+                    Ok((_, ov)) => {
+                        let excised = bio_now - org.biomass;
+                        if excised > 0 {
+                            org.debit_autotrophic_on_external_loss(bio_now, excised);
+                            clade_excised.push((org_id, excised));
+                        }
+                        if ov > 0 {
+                            det_deposits.push((c, ov));
+                        }
+                    }
+                    Err(e) => {
+                        loop_err = Some(e);
+                        break;
                     }
                 }
-                if ov > 0 {
-                    sim_life::Life::add_bed_detritus_in_place(
-                        &mut self.life.cell_detritus,
-                        &self.life.cell_pom,
-                        &mut self.life.cell_labile,
-                        &mut self.life.cell_labile_patches,
-                        c,
-                        ov,
-                    );
+            }
+        }
+
+        let mut staged_excised: BTreeMap<u64, HostPathoCladeStats> = BTreeMap::new();
+        if loop_err.is_none() && !clade_excised.is_empty() {
+            if let Some(ref log) = self.patho_clade_log {
+                for &(hid, exc) in &clade_excised {
+                    let entry = staged_excised
+                        .entry(hid)
+                        .or_insert_with(|| log.get(&hid).copied().unwrap_or_default());
+                    match entry.excised_umol.checked_add(exc) {
+                        Some(v) => entry.excised_umol = v,
+                        None => {
+                            loop_err = Some("patho clade excision counter overflow");
+                            break;
+                        }
+                    }
                 }
+            }
+        }
+
+        if let Some(e) = loop_err {
+            for (idx, bio, auto) in org_undo.into_iter().rev() {
+                let org = &mut self.life.organisms[idx];
+                org.biomass = bio;
+                *org.autotrophic_stock_mut() = auto;
+            }
+            for (c, slots) in field_cell_undo.into_iter().rev() {
+                self.patho.field.cells[c] = slots;
+            }
+            self.patho.field.total_mass = orig_field_scalars.0;
+            self.patho.field.total_overflow_detritus = orig_field_scalars.1;
+            self.patho.field.total_decayed_detritus = orig_field_scalars.2;
+            self.patho.field.total_transported = orig_field_scalars.3;
+            if let Some(a) = arena_backup {
+                self.patho.arena = a;
+            }
+            self.patho.total_excisions = orig_total_excisions;
+            for (hid, prev_h) in host_undo.into_iter().rev() {
+                match prev_h {
+                    Some(h) => {
+                        self.patho.hosts.insert(hid, h);
+                    }
+                    None => {
+                        self.patho.hosts.remove(&hid);
+                    }
+                }
+            }
+            if let Some(l) = ledger_backup {
+                self.ledger = l;
+            }
+            return Err(e);
+        }
+
+        for (c, ov) in det_deposits {
+            self.life.deposit_bed_detritus(c, ov);
+        }
+        if let Some(ref mut log) = self.patho_clade_log {
+            for (hid, entry) in staged_excised {
+                log.insert(hid, entry);
             }
         }
         self.last_registered_host_id = max_seen;
         Ok(())
     }
 
+    #[allow(clippy::type_complexity)]
+    fn stage_patho_clade_log_updates(
+        log_opt: &Option<BTreeMap<u64, HostPathoCladeStats>>,
+        clean_log: &[(u64, i64)],
+        slow_log: &[(u64, i64, i64, i64, i64, i64, i64, i64, i64, f64, f64)],
+    ) -> Result<BTreeMap<u64, HostPathoCladeStats>, &'static str> {
+        let Some(ref log) = log_opt else {
+            return Ok(BTreeMap::new());
+        };
+        let mut staged: BTreeMap<u64, HostPathoCladeStats> = BTreeMap::new();
+        for &(hid, debit_uj) in clean_log {
+            let entry = staged
+                .entry(hid)
+                .or_insert_with(|| log.get(&hid).copied().unwrap_or_default());
+            entry.immune_atp_uj = entry
+                .immune_atp_uj
+                .checked_add(debit_uj)
+                .ok_or("patho clade log counter overflow")?;
+            entry.atp_uj = entry
+                .atp_uj
+                .checked_add(debit_uj)
+                .ok_or("patho clade log counter overflow")?;
+        }
+        for &(
+            host_id,
+            hijacked_umol,
+            cleared_umol,
+            salvaged_umol,
+            autoimmune_loss_umol,
+            rupture_loss_umol,
+            rep_uj,
+            imm_uj,
+            debit_uj,
+            lysis_damage,
+            autoimmune_damage,
+        ) in slow_log
+        {
+            let entry = staged
+                .entry(host_id)
+                .or_insert_with(|| log.get(&host_id).copied().unwrap_or_default());
+            entry.hijacked_umol = entry
+                .hijacked_umol
+                .checked_add(hijacked_umol)
+                .ok_or("patho clade log counter overflow")?;
+            entry.cleared_umol = entry
+                .cleared_umol
+                .checked_add(cleared_umol)
+                .ok_or("patho clade log counter overflow")?;
+            entry.salvaged_umol = entry
+                .salvaged_umol
+                .checked_add(salvaged_umol)
+                .ok_or("patho clade log counter overflow")?;
+            entry.autoimmune_loss_umol = entry
+                .autoimmune_loss_umol
+                .checked_add(autoimmune_loss_umol)
+                .ok_or("patho clade log counter overflow")?;
+            entry.rupture_loss_umol = entry
+                .rupture_loss_umol
+                .checked_add(rupture_loss_umol)
+                .ok_or("patho clade log counter overflow")?;
+            entry.replication_atp_uj = entry
+                .replication_atp_uj
+                .checked_add(rep_uj)
+                .ok_or("patho clade log counter overflow")?;
+            entry.immune_atp_uj = entry
+                .immune_atp_uj
+                .checked_add(imm_uj)
+                .ok_or("patho clade log counter overflow")?;
+            entry.atp_uj = entry
+                .atp_uj
+                .checked_add(debit_uj)
+                .ok_or("patho clade log counter overflow")?;
+            entry.lysis_damage += lysis_damage;
+            entry.autoimmune_damage += autoimmune_damage;
+        }
+        Ok(staged)
+    }
+
     fn step_patho_hosts(&mut self, t: u64) -> Result<(), &'static str> {
-        self.patho_host_updates_run += 1;
+        if self.patho.field.num_cells() != CELLS {
+            return Err("particle field length mismatch");
+        }
         let need_uv = self.patho.has_any_viral_mass();
-        let (slow_hosts, uv_values): (Vec<(usize, bool)>, Vec<f64>) =
-            if self.patho_clade_log.is_none() {
-                let patho_ref = &self.patho;
-                let orgs = &mut self.life.organisms;
-                const HOST_PAR_CHUNK: usize = 256;
-                let n_chunks = orgs.len().div_ceil(HOST_PAR_CHUNK);
-                let mut chunk_res: Vec<(i128, Vec<(usize, bool)>)> =
-                    (0..n_chunks).map(|_| (0i128, Vec::new())).collect();
-                orgs.par_chunks_mut(HOST_PAR_CHUNK)
-                    .zip(chunk_res.par_iter_mut())
-                    .enumerate()
-                    .for_each(|(ci, (chunk, (local_spent_uj, slow_vec)))| {
-                        let base = ci * HOST_PAR_CHUNK;
-                        for (off, org) in chunk.iter_mut().enumerate() {
-                            if org.land.is_some() || org.biomass <= 0 {
-                                continue;
-                            }
-                            match patho_ref.fast_classify_host(org.id, org.cell % CELLS) {
-                                HostFastClass::CleanIdle { base_atp } => {
-                                    if base_atp > 0.0 {
-                                        let atp_before = org.atp_uj as f64 * 1e-3;
-                                        let spent = base_atp.min(atp_before.max(0.0));
-                                        let atp_f = (atp_before - spent).max(0.0);
-                                        let spent_f = (atp_before - atp_f).max(0.0);
-                                        let debit_uj = (libm::round(spent_f * 1000.0) as i64)
-                                            .min(org.atp_uj);
-                                        if debit_uj > 0 {
-                                            org.atp_uj -= debit_uj;
-                                            *local_spent_uj += i128::from(debit_uj);
+        let record_clade_log = self.patho_clade_log.is_some();
+
+        let (chunk_debits, merged_clean_log, mut pending_spent_uj, slow_hosts, uv_values) = {
+            let patho_ref = &self.patho;
+            let orgs = &mut self.life.organisms;
+            const HOST_PAR_CHUNK: usize = 256;
+            let n_chunks = orgs.len().div_ceil(HOST_PAR_CHUNK);
+            let mut chunk_res: Vec<(i128, Vec<(usize, i64)>, Vec<(usize, bool, bool)>, Vec<(u64, i64)>, bool)> =
+                (0..n_chunks)
+                    .map(|_| (0i128, Vec::new(), Vec::new(), Vec::new(), false))
+                    .collect();
+            orgs.par_chunks_mut(HOST_PAR_CHUNK)
+                .zip(chunk_res.par_iter_mut())
+                .enumerate()
+                .for_each(|(ci, (chunk, (local_spent_uj, clean_deb, slow_vec, clean_log, local_invalid_stock)))| {
+                    let base = ci * HOST_PAR_CHUNK;
+                    let chunk_len = chunk.len();
+                    for (off, org) in chunk.iter_mut().enumerate() {
+                        if org.land.is_some() || org.biomass <= 0 {
+                            continue;
+                        }
+                        if org.atp_uj < 0 {
+                            *local_invalid_stock = true;
+                            continue;
+                        }
+                        match patho_ref.fast_classify_host(org.id, org.cell % CELLS) {
+                            HostFastClass::CleanIdle { base_atp } => {
+                                let mut logged_uj = 0i64;
+                                if base_atp.is_finite() && base_atp > 0.0 {
+                                    let debit_uj =
+                                        (libm::round(base_atp * 1000.0) as i64).clamp(0, org.atp_uj);
+                                    if debit_uj > 0 {
+                                        org.atp_uj -= debit_uj;
+                                        *local_spent_uj += i128::from(debit_uj);
+                                        logged_uj = debit_uj;
+                                        if clean_deb.is_empty() {
+                                            clean_deb.reserve(chunk_len - off);
                                         }
+                                        clean_deb.push((base + off, debit_uj));
                                     }
                                 }
-                                HostFastClass::Slow { needs_uv } => {
-                                    slow_vec.push((base + off, needs_uv));
+                                if record_clade_log {
+                                    clean_log.push((org.id, logged_uj));
                                 }
                             }
-                        }
-                    });
-                let mut total_spent_uj = 0i128;
-                let mut slow = Vec::new();
-                let mut uv_indices = Vec::new();
-                for (c_spent, c_slow) in chunk_res {
-                    total_spent_uj += c_spent;
-                    for (idx, needs_uv) in c_slow {
-                        slow.push((idx, needs_uv));
-                        if need_uv && needs_uv {
-                            uv_indices.push(idx);
+                            HostFastClass::Slow { needs_uv } => {
+                                let cell_had_particles = patho_ref.field.cell_has_particles(org.cell % CELLS);
+                                slow_vec.push((base + off, needs_uv, cell_had_particles));
+                            }
                         }
                     }
+                });
+
+            let mut total_spent_uj = 0i128;
+            let mut spent_overflow = false;
+            let mut invalid_stock = false;
+            let mut chunk_debits: Vec<Vec<(usize, i64)>> = Vec::with_capacity(n_chunks);
+            let mut slow = Vec::new();
+            let mut uv_indices = Vec::new();
+            let mut merged_clean_log = Vec::new();
+            for (c_spent, c_deb, c_slow, c_clean, c_invalid) in chunk_res {
+                chunk_debits.push(c_deb);
+                if c_invalid {
+                    invalid_stock = true;
                 }
-                self.life.spent_uj += total_spent_uj;
-                let uvs = if !uv_indices.is_empty() {
-                    self.life
-                        .compute_host_uv_exposures_indices(&self.env_buf, &uv_indices)
-                } else {
-                    Vec::new()
+                if spent_overflow || invalid_stock {
+                    continue;
+                }
+                let Some(next_total) = total_spent_uj.checked_add(c_spent) else {
+                    spent_overflow = true;
+                    continue;
                 };
-                (slow, uvs)
-            } else {
-                let mut slow = Vec::with_capacity(self.life.organisms.len());
-                let mut uv_indices = Vec::new();
-                for (idx, org) in self.life.organisms.iter().enumerate() {
-                    if org.land.is_some() || org.biomass <= 0 {
-                        continue;
-                    }
-                    let needs_uv = need_uv && self.patho.host_needs_uv(org.id, org.cell % CELLS);
-                    slow.push((idx, needs_uv));
-                    if needs_uv {
+                total_spent_uj = next_total;
+                for (idx, needs_uv, allow_exposure) in c_slow {
+                    slow.push((idx, needs_uv, allow_exposure));
+                    if need_uv && needs_uv {
                         uv_indices.push(idx);
                     }
                 }
-                let uvs = if !uv_indices.is_empty() {
-                    self.life
-                        .compute_host_uv_exposures_indices(&self.env_buf, &uv_indices)
-                } else {
-                    Vec::new()
-                };
-                (slow, uvs)
+                if record_clade_log {
+                    merged_clean_log.extend(c_clean);
+                }
+            }
+            if invalid_stock {
+                for c_deb in chunk_debits {
+                    for (idx, d) in c_deb {
+                        self.life.organisms[idx].atp_uj += d;
+                    }
+                }
+                return Err("organism negative atp");
+            }
+            let pending = if spent_overflow {
+                None
+            } else {
+                self.life.spent_uj.checked_add(total_spent_uj)
             };
+            let Some(pending_spent_uj) = pending else {
+                for c_deb in chunk_debits {
+                    for (idx, d) in c_deb {
+                        self.life.organisms[idx].atp_uj += d;
+                    }
+                }
+                return Err("energy counter overflow");
+            };
+            if slow.is_empty() {
+                let staged_log = Self::stage_patho_clade_log_updates(
+                    &self.patho_clade_log,
+                    &merged_clean_log,
+                    &[],
+                );
+                let next_runs = self
+                    .patho_host_updates_run
+                    .checked_add(1)
+                    .ok_or("patho host update counter overflow");
+                match (staged_log, next_runs) {
+                    (Ok(staged), Ok(nr)) => {
+                        self.life.spent_uj = pending_spent_uj;
+                        if let Some(ref mut log) = self.patho_clade_log {
+                            for (hid, entry) in staged {
+                                log.insert(hid, entry);
+                            }
+                        }
+                        self.patho_host_updates_run = nr;
+                        return Ok(());
+                    }
+                    (Err(e), _) | (_, Err(e)) => {
+                        for c_deb in chunk_debits {
+                            for (idx, d) in c_deb {
+                                self.life.organisms[idx].atp_uj += d;
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            let uvs = if !uv_indices.is_empty() {
+                self.life
+                    .compute_host_uv_exposures_indices(&self.env_buf, &uv_indices)
+            } else {
+                Vec::new()
+            };
+            (chunk_debits, merged_clean_log, pending_spent_uj, slow, uvs)
+        };
+
+        // O(slow_hosts) reverse undo log: avoids whole-world `Life`/`Patho`/`Geo` cloning while
+        // keeping `step_patho_hosts` strictly all-or-nothing across host steps and lethal exits.
+        let ledger_backup = self.ledger.clone();
+        let field_scalars_backup = (
+            self.patho.field.total_mass,
+            self.patho.field.total_overflow_detritus,
+            self.patho.field.total_decayed_detritus,
+            self.patho.field.total_transported,
+        );
+        let patho_counters_backup = (
+            self.patho.total_transductions,
+            self.patho.total_clearances,
+            self.patho.total_bursts,
+            self.patho.total_deaths_lysis,
+            self.patho.total_deaths_autoimmune,
+        );
+        let mut arena_backup: Option<StrainArena> = None;
+        let mut field_cell_undo: Vec<(usize, [CellParticleSlot; MAX_CELL_STRAINS])> =
+            Vec::with_capacity(slow_hosts.len());
+        let mut host_state_undo: Vec<(u64, Option<HostPathoState>)> =
+            Vec::with_capacity(slow_hosts.len());
+        let mut org_undo: Vec<(usize, i64, f64, i64, f64, Option<Genome>)> =
+            Vec::with_capacity(slow_hosts.len());
+        let mut expr_undo: Vec<(usize, Expression, bool)> = Vec::new();
+        let mut overflow_deposits: Vec<(usize, i64)> = Vec::new();
+        let mut slow_log_entries: Vec<(u64, i64, i64, i64, i64, i64, i64, i64, i64, f64, f64)> =
+            Vec::new();
         let mut lethal_deaths: Vec<(usize, DeathCause)> = Vec::new();
         let mut host_deposits: Vec<(usize, [f64; 3], i64, f64)> = Vec::new();
         let mut uv_cursor = 0usize;
-        for (idx, has_uv) in slow_hosts {
-            let uv_trans = if has_uv && need_uv {
-                let v = uv_values.get(uv_cursor).copied().unwrap_or(0.0);
-                uv_cursor += 1;
-                v as f32
-            } else {
-                0.0
-            };
-            let org = &mut self.life.organisms[idx];
-            let c = org.cell % CELLS;
-            let env = self.env_buf[c];
-            let temp = if env.is_vent {
-                env.vent_temp_k
-            } else {
-                env.temperature_k
-            };
-            let thermal_stress = ((temp - 291.0).abs() / 30.0).clamp(0.0, 1.0);
-            let reserve_stress = (1.0 - (org.biomass as f64 / 24.0)).clamp(0.0, 1.0);
-            let stress = (0.5 * thermal_stress + 0.5 * reserve_stress + 0.3 * org.damage)
-                .clamp(0.0, 1.0) as f32;
+        let mut loop_err: Option<&'static str> = None;
+        {
+            let orgs = &mut self.life.organisms;
+            for (idx, has_uv, allow_exposure) in slow_hosts {
+                let uv_trans = if has_uv && need_uv {
+                    let v = uv_values.get(uv_cursor).copied().unwrap_or(0.0);
+                    uv_cursor += 1;
+                    v as f32
+                } else {
+                    0.0
+                };
+                let org = &mut orgs[idx];
+                if org.atp_uj < 0 {
+                    loop_err = Some("organism negative atp");
+                    break;
+                }
+                let c = org.cell % CELLS;
+                let env = self.env_buf[c];
+                let temp = if env.is_vent {
+                    env.vent_temp_k
+                } else {
+                    env.temperature_k
+                };
+                let thermal_stress = ((temp - 291.0).abs() / 30.0).clamp(0.0, 1.0);
+                let reserve_stress = (1.0 - (org.biomass as f64 / 24.0)).clamp(0.0, 1.0);
+                let stress = (0.5 * thermal_stress + 0.5 * reserve_stress + 0.3 * org.damage)
+                    .clamp(0.0, 1.0) as f32;
 
-            let host_id = org.id;
-            let structural_biomass = org.structural_biomass();
-            let atp_before = org.atp_uj as f64 * 1e-3;
-            let mut atp_f = atp_before;
-            let (org_biomass, org_auto, org_genome) = org.patho_split_mut();
-            let mut ctx = HostContext {
-                host_id,
-                cell: c,
-                genome: org_genome,
-                biomass: org_biomass,
-                min_structural_biomass: structural_biomass,
-                atp: &mut atp_f,
-                stress,
-                uv_transmittance: uv_trans,
-            };
-            let outcome = self.patho.step_host_with_source_options(
-                self.seed,
-                t,
-                &mut ctx,
-                Some(org_auto),
-                false,
-                &mut self.ledger,
-            )?;
-            if outcome.detritus_delta > 0 {
-                debug_assert_eq!(
-                    outcome.host_detritus_umol + outcome.field_overflow_umol,
-                    outcome.detritus_delta
-                );
-                if outcome.host_detritus_umol > 0 {
-                    host_deposits.push((
-                        c,
-                        org.position,
-                        outcome.host_detritus_umol,
-                        org.carcass_density_kg_m3(),
+                let host_id = org.id;
+                let structural_biomass = org.structural_biomass();
+                let atp_before = org.atp_uj as f64 * 1e-3;
+                let mut atp_f = atp_before;
+
+                let prev_host = self.patho.hosts.get(&host_id).cloned();
+                let prev_host_infected = prev_host.as_ref().is_some_and(|h| h.is_infected());
+                let cell_has_particles = self.patho.field.cell_has_particles(c);
+                if arena_backup.is_none() && (cell_has_particles || prev_host_infected) {
+                    arena_backup = Some(self.patho.arena.clone());
+                }
+                let prev_genome = (self.patho.payload_enabled
+                    && (cell_has_particles || prev_host_infected))
+                    .then(|| (*org.genome).clone());
+
+                field_cell_undo.push((c, self.patho.field.cells[c]));
+                host_state_undo.push((host_id, prev_host));
+                org_undo.push((
+                    idx,
+                    org.biomass,
+                    org.autotrophic_stock(),
+                    org.atp_uj,
+                    org.damage,
+                    prev_genome,
+                ));
+
+                let atp_uj_snap = org.atp_uj;
+                let (org_biomass, org_auto, org_genome) = org.patho_split_mut();
+                let mut ctx = HostContext {
+                    host_id,
+                    cell: c,
+                    genome: org_genome,
+                    biomass: org_biomass,
+                    min_structural_biomass: structural_biomass,
+                    atp: &mut atp_f,
+                    stress,
+                    uv_transmittance: uv_trans,
+                };
+                let outcome = match self.patho.step_host_with_source_options_exact_uj_with_exposure(
+                    self.seed,
+                    t,
+                    &mut ctx,
+                    Some(org_auto),
+                    false,
+                    atp_uj_snap,
+                    allow_exposure,
+                    &mut self.ledger,
+                ) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        loop_err = Some(e);
+                        break;
+                    }
+                };
+                if outcome.detritus_delta > 0 {
+                    debug_assert_eq!(
+                        outcome
+                            .host_detritus_umol
+                            .checked_add(outcome.field_overflow_umol),
+                        Some(outcome.detritus_delta)
+                    );
+                    if outcome.host_detritus_umol > 0 {
+                        host_deposits.push((
+                            c,
+                            org.position,
+                            outcome.host_detritus_umol,
+                            org.carcass_density_kg_m3(),
+                        ));
+                    }
+                    if outcome.field_overflow_umol > 0 {
+                        overflow_deposits.push((c, outcome.field_overflow_umol));
+                    }
+                }
+
+                // Conserve exact integer ATP accounting between `sim-patho` and `sim-life`.
+                let debit_uj = outcome.atp_cost_uj.clamp(0, org.atp_uj);
+                if debit_uj > 0 {
+                    let Some(next_spent_uj) = pending_spent_uj.checked_add(i128::from(debit_uj))
+                    else {
+                        loop_err = Some("energy counter overflow");
+                        break;
+                    };
+                    org.atp_uj -= debit_uj;
+                    pending_spent_uj = next_spent_uj;
+                }
+                let rep_uj = outcome.replication_atp_cost_uj.clamp(0, debit_uj);
+                let imm_uj = debit_uj - rep_uj;
+                if record_clade_log {
+                    slow_log_entries.push((
+                        host_id,
+                        outcome.hijacked_umol,
+                        outcome.cleared_umol,
+                        outcome.salvaged_umol,
+                        outcome.autoimmune_loss_umol,
+                        outcome.rupture_loss_umol,
+                        rep_uj,
+                        imm_uj,
+                        debit_uj,
+                        outcome.lysis_damage,
+                        outcome.autoimmune_damage,
                     ));
                 }
-                if outcome.field_overflow_umol > 0 {
-                    sim_life::Life::add_bed_detritus_in_place(
-                        &mut self.life.cell_detritus,
-                        &self.life.cell_pom,
-                        &mut self.life.cell_labile,
-                        &mut self.life.cell_labile_patches,
-                        c,
-                        outcome.field_overflow_umol,
-                    );
+                if outcome.lysis_damage > 0.0 || outcome.autoimmune_damage > 0.0 {
+                    org.damage = (org.damage
+                        + 0.08 * (outcome.lysis_damage + outcome.autoimmune_damage))
+                        .clamp(0.0, 1.0);
                 }
-            }
-
-            // Conserve exact integer ATP accounting between `sim-patho` and `sim-life`.
-            let spent_f = (atp_before - atp_f).max(0.0);
-            let debit_uj = (libm::round(spent_f * 1000.0) as i64).min(org.atp_uj);
-            if debit_uj > 0 {
-                org.atp_uj -= debit_uj;
-                self.life.spent_uj += i128::from(debit_uj);
-            }
-            let rep_uj = (libm::round(outcome.replication_atp_cost * 1000.0) as i64).clamp(0, debit_uj);
-            let imm_uj = debit_uj - rep_uj;
-            if let Some(ref mut log) = self.patho_clade_log {
-                let entry = log.entry(host_id).or_default();
-                entry.hijacked_umol += outcome.hijacked_umol;
-                entry.cleared_umol += outcome.cleared_umol;
-                entry.salvaged_umol += outcome.salvaged_umol;
-                entry.autoimmune_loss_umol += outcome.autoimmune_loss_umol;
-                entry.rupture_loss_umol += outcome.rupture_loss_umol;
-                entry.replication_atp_uj += rep_uj;
-                entry.immune_atp_uj += imm_uj;
-                entry.atp_uj += debit_uj;
-                entry.lysis_damage += outcome.lysis_damage;
-                entry.autoimmune_damage += outcome.autoimmune_damage;
-            }
-            if outcome.lysis_damage > 0.0 || outcome.autoimmune_damage > 0.0 {
-                org.damage = (org.damage + 0.08 * (outcome.lysis_damage + outcome.autoimmune_damage))
-                    .clamp(0.0, 1.0);
-            }
-            if outcome.transductions > 0 {
-                // Re-express somatic traits if horizontal gene cargo spliced into `genome.loci`.
-                org.expr = sim_life::development::express(&org.genome);
-                org.graph_matches_genome = false;
-                org.refresh_biomech_cache();
-            }
-            if let Some(cause) = outcome.lethal_cause {
-                lethal_deaths.push((idx, cause));
+                if outcome.transductions > 0 {
+                    expr_undo.push((idx, org.expr.clone(), org.graph_matches_genome));
+                    // Re-express somatic traits if horizontal gene cargo spliced into `genome.loci`.
+                    org.expr = sim_life::development::express(&org.genome);
+                    org.graph_matches_genome = false;
+                    org.refresh_biomech_cache();
+                }
+                if let Some(cause) = outcome.lethal_cause {
+                    lethal_deaths.push((idx, cause));
+                }
             }
         }
 
+        let prep_res = if loop_err.is_none() && !lethal_deaths.is_empty() {
+            Some(self.prepare_lethal_patho_deaths(
+                t,
+                lethal_deaths,
+                pending_spent_uj,
+                &mut arena_backup,
+                &mut field_cell_undo,
+                &mut host_state_undo,
+            ))
+        } else {
+            None
+        };
+        let mut fatal_err = match (&loop_err, &prep_res) {
+            (Some(e), _) => Some(*e),
+            (None, Some(Err(e))) => Some(*e),
+            _ => None,
+        };
+        let mut staged_log_res: Option<BTreeMap<u64, HostPathoCladeStats>> = None;
+        let mut next_runs_val: Option<u64> = None;
+        if fatal_err.is_none() {
+            match (
+                Self::stage_patho_clade_log_updates(
+                    &self.patho_clade_log,
+                    &merged_clean_log,
+                    &slow_log_entries,
+                ),
+                self.patho_host_updates_run
+                    .checked_add(1)
+                    .ok_or("patho host update counter overflow"),
+            ) {
+                (Ok(staged), Ok(nr)) => {
+                    staged_log_res = Some(staged);
+                    next_runs_val = Some(nr);
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    fatal_err = Some(e);
+                }
+            }
+        }
+        if let Some(e) = fatal_err {
+            for c_deb in chunk_debits {
+                for (idx, d) in c_deb {
+                    self.life.organisms[idx].atp_uj += d;
+                }
+            }
+            for (idx, bio, auto, atp, dmg, prev_genome) in org_undo.into_iter().rev() {
+                let org = &mut self.life.organisms[idx];
+                org.biomass = bio;
+                *org.autotrophic_stock_mut() = auto;
+                org.atp_uj = atp;
+                org.damage = dmg;
+                if let Some(g) = prev_genome {
+                    *org.genome = g;
+                }
+            }
+            for (idx, prev_expr, prev_gm) in expr_undo.into_iter().rev() {
+                let org = &mut self.life.organisms[idx];
+                org.expr = prev_expr;
+                org.graph_matches_genome = prev_gm;
+                org.refresh_biomech_cache();
+            }
+            for (hid, prev_host) in host_state_undo.into_iter().rev() {
+                match prev_host {
+                    Some(h) => {
+                        self.patho.hosts.insert(hid, h);
+                    }
+                    None => {
+                        self.patho.hosts.remove(&hid);
+                    }
+                }
+            }
+            for (c, slots) in field_cell_undo.into_iter().rev() {
+                self.patho.field.cells[c] = slots;
+            }
+            self.patho.field.total_mass = field_scalars_backup.0;
+            self.patho.field.total_overflow_detritus = field_scalars_backup.1;
+            self.patho.field.total_decayed_detritus = field_scalars_backup.2;
+            self.patho.field.total_transported = field_scalars_backup.3;
+            if let Some(a) = arena_backup {
+                self.patho.arena = a;
+            }
+            self.patho.total_transductions = patho_counters_backup.0;
+            self.patho.total_clearances = patho_counters_backup.1;
+            self.patho.total_bursts = patho_counters_backup.2;
+            self.patho.total_deaths_lysis = patho_counters_backup.3;
+            self.patho.total_deaths_autoimmune = patho_counters_backup.4;
+            self.ledger = ledger_backup;
+            return Err(e);
+        }
+
+        // Infallible commit phase.
+        if !overflow_deposits.is_empty() {
+            let (_, mut det, _) = self.life.split_organisms_detritus_and_spent_mut();
+            for (c, ov) in overflow_deposits {
+                det.add_bed_detritus(c, ov);
+            }
+        }
         for (c, org_pos, h_umol, org_rho) in host_deposits {
             let env = self.env_buf.get(c).copied().unwrap_or_default();
             self.life
                 .deposit_detritus_at(c, org_pos, h_umol, org_rho, &env);
         }
-
-        if !lethal_deaths.is_empty() {
-            let track_stage = self.life.track_ecology_ledger;
-            let o2_norm = (self.ledger.amount(Pool::Ocean, Species::O2).max(0) as f64 / 500_000.0)
-                .clamp(0.0, 1.0);
-            for (idx, cause) in lethal_deaths {
-                let (c, id, bio, water, atp, org_pos, org_rho, fossil, min_f, fixed, ingested, oxidized, fermented, stage_ev) = {
-                    let org = &mut self.life.organisms[idx];
-                    let stage_ev = track_stage.then(|| sim_life::capture_lifecycle_stage_event(org));
-                    let c = org.cell % CELLS;
-                    let id = org.id;
-                    let bio = org.biomass;
-                    let water = org.body_water_umol;
-                    let atp = org.atp_uj;
-                    let pos = org.position;
-                    let rho = org.carcass_density_kg_m3();
-                    let fossil = org.fossil_summary(t, false);
-                    let min_f = outer_mineral_mass_fraction_active(&org.graph, org.nodes);
-                    let fixed = org.fixed;
-                    let ingested = org.ingested;
-                    let oxidized = org.oxidized;
-                    let fermented = org.fermented;
-                    org.body_water_umol = 0;
-                    org.atp_uj = 0;
-                    org.biomass = 0;
-                    (c, id, bio, water, atp, pos, rho, fossil, min_f, fixed, ingested, oxidized, fermented, stage_ev)
-                };
-                if let Some(ev) = stage_ev {
-                    self.life.last_step_patho_death_stages.push(ev);
-                }
-                if bio > 0 {
-                    self.ledger
-                        .transfer(Pool::Living, Pool::Detritus, Species::Organic, bio)?;
-                    let env = self.env_buf.get(c).copied().unwrap_or_default();
-                    self.life
-                        .deposit_detritus_at(c, org_pos, bio, org_rho, &env);
-                }
-                if water > 0 {
-                    self.ledger
-                        .transfer(Pool::Living, Pool::Fresh, Species::Water, water)?;
-                }
-                self.life.spent_uj += i128::from(atp);
-                let rec = sim_life::DeathRecord {
-                    tick: t,
-                    id,
-                    cell: c,
-                    cause,
-                    biomass: bio,
-                    mineral_fraction: min_f,
-                    fossil: fossil.clone(),
-                    fixed,
-                    ingested,
-                    oxidized,
-                    fermented,
-                };
-                self.last_step_deaths.push(rec.clone());
-                self.life.record_display_death(rec);
-                self.life.deaths += 1;
-                self.processed_deaths += 1;
-                let (host_det, ov_det) =
-                    self.patho
-                        .on_host_death_split(id, c, cause, &mut self.ledger)?;
-                if host_det > 0 {
-                    let env = self.env_buf.get(c).copied().unwrap_or_default();
-                    self.life
-                        .deposit_detritus_at(c, org_pos, host_det, org_rho, &env);
-                }
-                if ov_det > 0 {
-                    self.life.deposit_bed_detritus(c, ov_det);
-                }
-                self.geo.record_fossil(c, fossil, 0.9, o2_norm);
+        let mut final_spent_uj = pending_spent_uj;
+        if let Some(Ok((prepared_lethals, o2_norm, final_deaths, final_proc, lethal_spent_uj))) =
+            prep_res
+        {
+            final_spent_uj = lethal_spent_uj;
+            let mut finalized_indices: Vec<usize> = Vec::with_capacity(prepared_lethals.len());
+            for item in prepared_lethals {
+                let idx = item.idx;
+                self.commit_prepared_lethal_death(item, o2_norm);
+                finalized_indices.push(idx);
             }
-            self.life.organisms.retain(|o| o.biomass > 0);
+            self.life.deaths = final_deaths;
+            self.processed_deaths = final_proc;
+            self.retain_finalized_lethal_indices(&mut finalized_indices);
         }
+        self.life.spent_uj = final_spent_uj;
+        if let (Some(ref mut log), Some(staged)) = (&mut self.patho_clade_log, staged_log_res) {
+            for (hid, entry) in staged {
+                log.insert(hid, entry);
+            }
+        }
+        self.patho_host_updates_run = next_runs_val.expect("validated before commit");
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    fn snapshot_lethal_death_candidate(
+        &self,
+        t: u64,
+        idx: usize,
+        cause: DeathCause,
+        cur_deaths: u64,
+        cur_proc: u64,
+        cur_spent_uj: i128,
+    ) -> Result<
+        (
+            u64,
+            PreparedLethalDeath,
+            [(Pool, Species, i64); 4],
+            usize,
+            u64,
+            u64,
+            i128,
+        ),
+        &'static str,
+    > {
+        let track_stage = self.life.track_ecology_ledger;
+        let org = &self.life.organisms[idx];
+        let stage_ev = track_stage.then(|| sim_life::capture_lifecycle_stage_event(org));
+        let c = org.cell % CELLS;
+        let id = org.id;
+        let bio = org.biomass;
+        let water = org.body_water_umol;
+        let atp = org.atp_uj;
+        let org_pos = org.position;
+        let org_rho = org.carcass_density_kg_m3();
+        let fossil = org.fossil_summary(t, false);
+        let min_f = outer_mineral_mass_fraction_active(&org.graph, org.nodes);
+        let fixed = org.fixed;
+        let ingested = org.ingested;
+        let oxidized = org.oxidized;
+        let fermented = org.fermented;
+        if bio < 0 || water < 0 || atp < 0 {
+            return Err("invalid organism stock");
+        }
+        let next_deaths = cur_deaths.checked_add(1).ok_or("death counter overflow")?;
+        let next_proc = cur_proc
+            .checked_add(1)
+            .ok_or("processed death counter overflow")?;
+        let next_spent = if atp > 0 {
+            cur_spent_uj
+                .checked_add(i128::from(atp))
+                .ok_or("energy counter overflow")?
+        } else {
+            cur_spent_uj
+        };
+        let mut changes = [(Pool::Living, Species::Organic, 0i64); 4];
+        let mut n_changes = 0usize;
+        if bio > 0 {
+            changes[n_changes] = (Pool::Living, Species::Organic, -bio);
+            changes[n_changes + 1] = (Pool::Detritus, Species::Organic, bio);
+            n_changes += 2;
+        }
+        if water > 0 {
+            changes[n_changes] = (Pool::Living, Species::Water, -water);
+            changes[n_changes + 1] = (Pool::Fresh, Species::Water, water);
+            n_changes += 2;
+        }
+        let rec = DeathRecord {
+            tick: t,
+            id,
+            cell: c,
+            cause,
+            biomass: bio,
+            mineral_fraction: min_f,
+            fossil: fossil.clone(),
+            fixed,
+            ingested,
+            oxidized,
+            fermented,
+        };
+        let item = PreparedLethalDeath {
+            idx,
+            c,
+            bio,
+            water,
+            atp,
+            org_pos,
+            org_rho,
+            fossil,
+            stage_ev,
+            rec,
+            host_det: 0,
+            ov_det: 0,
+        };
+        Ok((id, item, changes, n_changes, next_deaths, next_proc, next_spent))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn commit_prepared_lethal_death(&mut self, item: PreparedLethalDeath, o2_norm: f64) {
+        if item.bio > 0 {
+            self.life.organisms[item.idx].biomass = 0;
+            let env = self.env_buf.get(item.c).copied().unwrap_or_default();
+            self.life.deposit_detritus_at(
+                item.c,
+                item.org_pos,
+                item.bio,
+                item.org_rho,
+                &env,
+            );
+        }
+        if item.water > 0 {
+            self.life.organisms[item.idx].body_water_umol = 0;
+        }
+        if item.atp > 0 {
+            self.life.organisms[item.idx].atp_uj = 0;
+        }
+        if let Some(ev) = item.stage_ev {
+            self.life.last_step_patho_death_stages.push(ev);
+        }
+        self.last_step_deaths.push(item.rec.clone());
+        self.life.record_display_death(item.rec);
+        if item.host_det > 0 {
+            let env = self.env_buf.get(item.c).copied().unwrap_or_default();
+            self.life.deposit_detritus_at(
+                item.c,
+                item.org_pos,
+                item.host_det,
+                item.org_rho,
+                &env,
+            );
+        }
+        if item.ov_det > 0 {
+            self.life.deposit_bed_detritus(item.c, item.ov_det);
+        }
+        self.geo.record_fossil(item.c, item.fossil, 0.9, o2_norm);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn retain_finalized_lethal_indices(&mut self, finalized_indices: &mut Vec<usize>) {
+        finalized_indices.sort_unstable();
+        let mut org_idx = 0usize;
+        self.life.organisms.retain(|_| {
+            let cur = org_idx;
+            org_idx += 1;
+            finalized_indices.binary_search(&cur).is_err()
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prepare_lethal_patho_deaths(
+        &mut self,
+        t: u64,
+        lethal_deaths: Vec<(usize, DeathCause)>,
+        mut pending_spent_uj: i128,
+        arena_backup: &mut Option<StrainArena>,
+        field_cell_undo: &mut Vec<(usize, [CellParticleSlot; MAX_CELL_STRAINS])>,
+        host_state_undo: &mut Vec<(u64, Option<HostPathoState>)>,
+    ) -> Result<(Vec<PreparedLethalDeath>, f64, u64, u64, i128), &'static str> {
+        let o2_norm = (self.ledger.amount(Pool::Ocean, Species::O2).max(0) as f64 / 500_000.0)
+            .clamp(0.0, 1.0);
+        let mut cur_deaths = self.life.deaths;
+        let mut cur_proc = self.processed_deaths;
+        let mut finalized_indices: Vec<usize> = Vec::new();
+        let mut prepared: Vec<PreparedLethalDeath> = Vec::with_capacity(lethal_deaths.len());
+        for (idx, cause) in lethal_deaths {
+            if finalized_indices.contains(&idx) {
+                continue;
+            }
+            let (id, mut item, changes, n_changes, next_deaths, next_proc, next_spent) = self
+                .snapshot_lethal_death_candidate(
+                    t,
+                    idx,
+                    cause,
+                    cur_deaths,
+                    cur_proc,
+                    pending_spent_uj,
+                )?;
+            cur_deaths = next_deaths;
+            cur_proc = next_proc;
+            pending_spent_uj = next_spent;
+            if n_changes > 0 {
+                self.ledger.post(&changes[..n_changes])?;
+            }
+            arena_backup.get_or_insert_with(|| self.patho.arena.clone());
+            field_cell_undo.push((item.c, self.patho.field.cells[item.c]));
+            host_state_undo.push((id, self.patho.hosts.get(&id).cloned()));
+            let (host_det, ov_det) =
+                self.patho
+                    .on_host_death_split(id, item.c, cause, &mut self.ledger)?;
+            item.host_det = host_det;
+            item.ov_det = ov_det;
+            finalized_indices.push(idx);
+            prepared.push(item);
+        }
+        Ok((prepared, o2_norm, cur_deaths, cur_proc, pending_spent_uj))
+    }
+
+    /// Test helper preserving per-record rollback + continue-on-error semantics for direct unit tests;
+    /// production `step_patho_hosts` commits lethal deaths all-or-nothing via `prepare_lethal_patho_deaths`.
+    #[cfg(test)]
+    #[cold]
+    #[inline(never)]
+    fn finalize_lethal_patho_deaths(
+        &mut self,
+        t: u64,
+        lethal_deaths: Vec<(usize, DeathCause)>,
+    ) -> Option<&'static str> {
+        let mut lethal_err: Option<&'static str> = None;
+        let o2_norm = (self.ledger.amount(Pool::Ocean, Species::O2).max(0) as f64 / 500_000.0)
+            .clamp(0.0, 1.0);
+        let mut finalized_indices: Vec<usize> = Vec::new();
+        for (idx, cause) in lethal_deaths {
+            if finalized_indices.contains(&idx) {
+                continue;
+            }
+            let (id, mut item, changes, n_changes, next_deaths, next_proc, next_spent) =
+                match self.snapshot_lethal_death_candidate(
+                    t,
+                    idx,
+                    cause,
+                    self.life.deaths,
+                    self.processed_deaths,
+                    self.life.spent_uj,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        lethal_err.get_or_insert(e);
+                        continue;
+                    }
+                };
+            let ledger_backup = self.ledger.clone();
+            if n_changes > 0 {
+                if let Err(e) = self.ledger.post(&changes[..n_changes]) {
+                    self.ledger = ledger_backup;
+                    lethal_err.get_or_insert(e);
+                    continue;
+                }
+            }
+            let (host_det, ov_det) =
+                match self
+                    .patho
+                    .on_host_death_split(id, item.c, cause, &mut self.ledger)
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.ledger = ledger_backup;
+                        lethal_err.get_or_insert(e);
+                        continue;
+                    }
+                };
+            item.host_det = host_det;
+            item.ov_det = ov_det;
+            self.life.spent_uj = next_spent;
+            self.life.deaths = next_deaths;
+            self.processed_deaths = next_proc;
+            self.commit_prepared_lethal_death(item, o2_norm);
+            finalized_indices.push(idx);
+        }
+        self.retain_finalized_lethal_indices(&mut finalized_indices);
+        lethal_err
+    }
+
     fn step_patho_field(&mut self, t: u64, diffusivity: f64) -> Result<(), &'static str> {
-        self.patho_field_updates_run += 1;
+        if self.patho.field.num_cells() != CELLS {
+            return Err("particle field length mismatch");
+        }
+        let next_updates = self
+            .patho_field_updates_run
+            .checked_add(1)
+            .ok_or("patho field update counter overflow")?;
         if self.patho.field.total_mass() > 0
             || self.patho.arena.active_count() >= (protocol::STRAIN_CAP * 7) / 8
         {
@@ -935,9 +1936,10 @@ impl World {
                     ((vel[0] * d[0] + vel[1] * d[1] + vel[2] * d[2]) / len).clamp(-0.5, 0.5)
                 },
                 &mut self.ledger,
-                &mut self.life.cell_detritus,
+                self.life.cell_detritus_mut(),
             )?;
         }
+        self.patho_field_updates_run = next_updates;
         Ok(())
     }
 
@@ -950,15 +1952,33 @@ impl World {
         let sea = self.geo.sea_level_m(self.tick);
         let geo_ref = &self.geo;
         let t_now = self.tick;
+        let patho_ref = &self.patho;
         let can_seed_host = |o: &sim_life::Organism| -> bool {
             let floor = o
                 .structural_biomass()
                 .saturating_add(2)
                 .max(sim_patho::MIN_HOST_BIOMASS);
-            o.land.is_none()
+            if !(o.land.is_none()
                 && geo_ref.elevation_m(o.cell % CELLS, t_now) < sea
                 && o.biomass >= 20
-                && o.biomass.saturating_sub(EXCISE_MASS_UMOL * 2) >= floor
+                && o.biomass.saturating_sub(EXCISE_MASS_UMOL * 2) >= floor)
+            {
+                return false;
+            }
+            let c = o.cell % CELLS;
+            let cell_accepts = patho_ref
+                .field
+                .cell_slots(c)
+                .iter()
+                .any(|s| s.strain_id == 0 || s.mass_umol < EXCISE_MASS_UMOL * 2);
+            let host_has_free_slot = match patho_ref.hosts.get(&o.id) {
+                None => true,
+                Some(h) => h.infections.iter().any(|s| s.is_none()),
+            };
+            let host_accepts_inoc = host_has_free_slot
+                && o.biomass.saturating_sub(EXCISE_MASS_UMOL * 2) >= 12
+                && o.biomass.saturating_sub(EXCISE_MASS_UMOL * 2 + 4) >= floor;
+            cell_accepts || host_accepts_inoc
         };
         let mut cell_counts = vec![0usize; CELLS];
         for o in &self.life.organisms {
@@ -997,60 +2017,155 @@ impl World {
                 chosen_indices.push(idx);
             }
         }
+        let patho_backup = self.patho.clone();
+        let ledger_backup = self.ledger.clone();
+        let org_backups: Vec<(usize, i64, f64)> = chosen_indices
+            .iter()
+            .map(|&idx| {
+                (
+                    idx,
+                    self.life.organisms[idx].biomass,
+                    self.life.organisms[idx].autotrophic_stock(),
+                )
+            })
+            .collect();
+        let mut det_deposits: Vec<(usize, i64)> = Vec::new();
+        let mut clade_excised: Vec<(u64, i64)> = Vec::new();
+        let mut loop_err: Option<&'static str> = None;
+
         for (k, idx) in chosen_indices.into_iter().enumerate() {
-            let (host_id, excised_total) = {
-                let org = &mut self.life.organisms[idx];
-                let c = org.cell % CELLS;
+            let (host_id, c, structural, bio_before, inoc_floor) = {
+                let org = &self.life.organisms[idx];
                 let structural = org.structural_biomass();
-                let bio_before = org.biomass;
-                let (maybe_sid, ov) = self.patho.seed_excision_from_host_spatial_with_floor(
-                    self.seed,
-                    self.tick.wrapping_add(k as u64 + 1),
+                (
                     org.id,
-                    c,
-                    &org.genome,
-                    &mut org.biomass,
-                    EXCISE_MASS_UMOL * 2,
+                    org.cell % CELLS,
                     structural,
-                    &mut self.ledger,
-                )?;
-                let mut total_lost = (bio_before - org.biomass).max(0);
-                if total_lost > 0 {
-                    org.debit_autotrophic_on_external_loss(bio_before, total_lost);
-                }
-                if ov > 0 {
-                    sim_life::Life::add_bed_detritus_in_place(
-                        &mut self.life.cell_detritus,
-                        &self.life.cell_pom,
-                        &mut self.life.cell_labile,
-                        &mut self.life.cell_labile_patches,
-                        c,
-                        ov,
-                    );
-                }
-                if let Some(sid) = maybe_sid {
-                    // Excision occurs intracellularly: also establish an active 4-umol infection in the host if affordable.
-                    let inoc_floor = structural.saturating_add(2).max(sim_patho::MIN_HOST_BIOMASS);
-                    if org.biomass >= 12 && org.biomass.saturating_sub(4) >= inoc_floor {
-                        let bio_pre_inoc = org.biomass;
-                        if self
-                            .patho
-                            .inoculate_host(org.id, sid, 4, false, Pool::Living, &mut self.ledger)
-                            .is_ok()
+                    org.biomass,
+                    structural.saturating_add(2).max(sim_patho::MIN_HOST_BIOMASS),
+                )
+            };
+            let cell_accepts = self
+                .patho
+                .field
+                .cell_slots(c)
+                .iter()
+                .any(|s| s.strain_id == 0 || s.mass_umol < EXCISE_MASS_UMOL * 2);
+            let host_has_free_slot = match self.patho.hosts.get(&host_id) {
+                None => true,
+                Some(h) => h.infections.iter().any(|o| o.is_none()),
+            };
+            let host_accepts_inoc = host_has_free_slot
+                && bio_before.saturating_sub(EXCISE_MASS_UMOL * 2) >= 12
+                && bio_before.saturating_sub(EXCISE_MASS_UMOL * 2 + 4) >= inoc_floor;
+            if !cell_accepts && !host_accepts_inoc {
+                continue;
+            }
+            let org = &mut self.life.organisms[idx];
+            match self.patho.seed_excision_from_host_spatial_with_floor(
+                self.seed,
+                self.tick.wrapping_add(k as u64 + 1),
+                host_id,
+                c,
+                &org.genome,
+                &mut org.biomass,
+                EXCISE_MASS_UMOL * 2,
+                structural,
+                &mut self.ledger,
+            ) {
+                Ok((maybe_sid, ov)) => {
+                    let mut total_lost = (bio_before - org.biomass).max(0);
+                    if total_lost > 0 {
+                        org.debit_autotrophic_on_external_loss(bio_before, total_lost);
+                    }
+                    if ov > 0 {
+                        det_deposits.push((c, ov));
+                    }
+                    if let Some(sid) = maybe_sid {
+                        // Excision occurs intracellularly: also establish an active 4-umol infection
+                        // in the host when a free infection slot exists and biomass is affordable.
+                        let mut inoculated = false;
+                        if host_has_free_slot
+                            && org.biomass >= 12
+                            && org.biomass.saturating_sub(4) >= inoc_floor
                         {
-                            org.biomass -= 4;
-                            org.debit_autotrophic_on_external_loss(bio_pre_inoc, 4);
-                            total_lost += 4;
+                            let bio_pre_inoc = org.biomass;
+                            match self.patho.inoculate_host(
+                                host_id,
+                                sid,
+                                4,
+                                false,
+                                Pool::Living,
+                                &mut self.ledger,
+                            ) {
+                                Ok(()) => {
+                                    org.biomass -= 4;
+                                    org.debit_autotrophic_on_external_loss(bio_pre_inoc, 4);
+                                    total_lost += 4;
+                                    inoculated = true;
+                                }
+                                Err(e) => {
+                                    loop_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        let in_field = self
+                            .patho
+                            .field
+                            .cell_slots(c)
+                            .iter()
+                            .any(|s| s.strain_id == sid && s.mass_umol > 0);
+                        if inoculated || in_field {
+                            created.push(sid);
                         }
                     }
-                    created.push(sid);
+                    if total_lost > 0 {
+                        clade_excised.push((host_id, total_lost));
+                    }
                 }
-                (org.id, total_lost)
-            };
-            if excised_total > 0 {
-                if let Some(ref mut log) = self.patho_clade_log {
-                    log.entry(host_id).or_default().excised_umol += excised_total;
+                Err(e) => {
+                    loop_err = Some(e);
+                    break;
                 }
+            }
+        }
+
+        let mut staged_excised: BTreeMap<u64, HostPathoCladeStats> = BTreeMap::new();
+        if loop_err.is_none() && !clade_excised.is_empty() {
+            if let Some(ref log) = self.patho_clade_log {
+                for &(hid, exc) in &clade_excised {
+                    let entry = staged_excised
+                        .entry(hid)
+                        .or_insert_with(|| log.get(&hid).copied().unwrap_or_default());
+                    match entry.excised_umol.checked_add(exc) {
+                        Some(v) => entry.excised_umol = v,
+                        None => {
+                            loop_err = Some("patho clade excision counter overflow");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(e) = loop_err {
+            self.patho = patho_backup;
+            self.ledger = ledger_backup;
+            for (idx, bio, auto) in org_backups {
+                let org = &mut self.life.organisms[idx];
+                org.biomass = bio;
+                *org.autotrophic_stock_mut() = auto;
+            }
+            return Err(e);
+        }
+
+        for (c, ov) in det_deposits {
+            self.life.deposit_bed_detritus(c, ov);
+        }
+        if let Some(ref mut log) = self.patho_clade_log {
+            for (hid, entry) in staged_excised {
+                log.insert(hid, entry);
             }
         }
         Ok(created)
@@ -1082,6 +2197,7 @@ impl World {
                 }
             }
         }
+        self.life.invalidate_bk_layout();
         self.ocean_chem
             .reconcile_with_ledger(&self.geo, self.tick, &self.ledger);
         Ok(founders)
@@ -1125,12 +2241,34 @@ impl World {
                 if self.local_thermal_offset_k.len() != CELLS {
                     self.local_thermal_offset_k.resize(CELLS, 0.0);
                 }
-                self.local_thermal_offset_k[cell] =
-                    (self.local_thermal_offset_k[cell] + 2.5 * mag).clamp(-10.0, 12.0);
+                let cur = self.local_thermal_offset_k[cell];
+                let base = if cur.is_finite() { cur } else { 0.0 };
+                self.local_thermal_offset_k[cell] = (base + 2.5 * mag).clamp(-10.0, 12.0);
+                self.patho_env_valid = false;
                 self.refresh_env(self.tick);
+                self.refresh_land_weather(self.tick);
             }
         }
         Ok(())
+    }
+
+    #[inline]
+    pub fn local_thermal_offset_k(&self) -> &[f64] {
+        &self.local_thermal_offset_k
+    }
+
+    pub fn set_local_thermal_offset_k(&mut self, cell: usize, val: f64) {
+        if !val.is_finite() {
+            return;
+        }
+        if self.local_thermal_offset_k.len() != CELLS {
+            self.local_thermal_offset_k.resize(CELLS, 0.0);
+        }
+        if cell < CELLS {
+            self.local_thermal_offset_k[cell] = val;
+        }
+        self.env_full_tick = None;
+        self.patho_env_valid = false;
     }
 
     pub fn step(&mut self) -> Result<(), &'static str> {
@@ -1139,20 +2277,27 @@ impl World {
         }
         let t = self.tick.checked_add(1).ok_or("tick overflow")?;
         self.last_step_deaths.clear();
+        let geo_pending_commit = self.geo.has_pending_commit(t);
+        let geo_live_before = self.geo.events.has_live_work(t);
         {
             let _span = tracing::trace_span!("planet").entered();
-            self.geo.tick_split_l2(t, &mut self.ledger, |g| {
+            if let Err(e) = self.geo.tick_split_l2(t, &mut self.ledger, |g| {
                 let _l2 = tracing::trace_span!("l2_weather").entered();
                 g.refresh_l2_now(t);
-            })?;
+            }) {
+                self.faulted = true;
+                return Err(e);
+            }
             self.ocean_chem.reconcile_with_ledger(&self.geo, t, &self.ledger);
         }
         // Exponentially relax any user thermal probe offset back to ambient climate.
-        let env_refreshed = {
+        let (env_geom_changed, need_land_weather) = {
             let _span = tracing::trace_span!("bookkeeping").entered();
+            let mut thermal_changed = false;
             if t % 8 == 0 && self.local_thermal_offset_k.len() == CELLS {
                 for v in &mut self.local_thermal_offset_k {
                     if *v != 0.0 {
+                        thermal_changed = true;
                         *v *= 0.96;
                         if v.abs() < 1e-4 {
                             *v = 0.0;
@@ -1160,23 +2305,163 @@ impl World {
                     }
                 }
             }
-            let refreshed = self.env_buf.len() != CELLS
-                || t % 8 == 1
-                || t % 8 == 0
-                || self.geo.events.has_live_work(t);
-            if refreshed {
-                let _bk_ref = tracing::trace_span!("bk_refresh_env").entered();
-                self.refresh_env(t);
+            let geo_live_event = geo_live_before || self.geo.events.has_live_work(t);
+            let l2_or_day_tick = (self.geo.weather_enabled && t % 64 == 0) || t % protocol::DAY == 0;
+            if thermal_changed || geo_pending_commit || geo_live_event || l2_or_day_tick {
+                self.env_full_tick = None;
             }
-            refreshed
+            let par_bits = self.geo.par(t).max(0.0).to_bits();
+            let mu_bits = self
+                .custom_physics
+                .water_viscosity_pas
+                .clamp(2.0e-4, 2.0e-2)
+                .to_bits();
+            let sea_bits = self.geo.sea_level_m(t).to_bits();
+            let weather_enabled = self.geo.weather_enabled;
+            let vent_scale_bits = self.geo.vent_flux_scale.to_bits();
+            let t_star_bits = self.geo.t_star_k.to_bits();
+            let solar_factor_bits = self.geo.solar_factor.to_bits();
+            let rad_scale_bits = self.geo.radiation_scale.to_bits();
+            let (temps_hash, ice_hash) = geo_array_hashes(&self.geo);
+            let cur_l2_key = self.geo.l2_content_key();
+            let geom_ramping =
+                !self.geo.is_geom_settled(t) || !self.geo.is_geom_settled(t.saturating_sub(1));
+            let geo_diverged = self.geo.elev_rev() != self.env_full_elev_rev
+                || self.geo.env_rev() != self.env_full_env_rev
+                || (weather_enabled && cur_l2_key != self.env_full_l2_key)
+                || weather_enabled != self.env_full_weather_enabled
+                || vent_scale_bits != self.env_full_vent_scale_bits
+                || t_star_bits != self.env_full_t_star_bits
+                || solar_factor_bits != self.env_full_solar_factor_bits
+                || rad_scale_bits != self.env_full_rad_scale_bits
+                || (!geo_live_event && par_bits != self.env_full_par_bits)
+                || (!geo_live_event
+                    && !geo_pending_commit
+                    && !geom_ramping
+                    && sea_bits != self.env_full_sea_bits)
+                || mu_bits != self.env_full_mu_bits
+                || self.geo.seed != self.env_full_seed
+                || self.geo.geo_accel != self.env_full_geo_accel
+                || temps_hash != self.env_full_temps_hash
+                || ice_hash != self.env_full_ice_hash;
+            let cur_chem_rev = self.ocean_chem.rev();
+            let chem_diverged =
+                cur_chem_rev == 0 || self.env_full_chem_rev != Some(cur_chem_rev);
+            let chem_ext = self.ocean_chem.has_external_mut();
+            let cur_ledger_env = ledger_env_snapshot(&self.ledger);
+            let cur_field_hash = field_amounts_hash(&self.field.amounts);
+            let prev_patho_env_valid = self.patho_env_valid;
+            let patho_air_o2_changed = self.env_patho_air_o2 != Some(cur_ledger_env[0]);
+            if patho_air_o2_changed {
+                self.patho_env_valid = false;
+            }
+            let ledger_env_changed = self.env_full_ledger_env != Some(cur_ledger_env);
+            let field_hash_changed = self.env_full_field_hash != Some(cur_field_hash);
+            let settled_common = self.env_buf.len() == CELLS
+                && prev_patho_env_valid
+                && self.patho_env_buf.len() == CELLS
+                && self.ocean_chem.is_initialized()
+                && !chem_ext
+                && !geo_live_event
+                && !geo_pending_commit
+                && !geom_ramping
+                && self.geo.elev_rev() == self.env_full_elev_rev
+                && self.geo.env_rev() == self.env_full_env_rev
+                && (!weather_enabled || (cur_l2_key.is_some() && cur_l2_key == self.env_full_l2_key))
+                && sea_bits == self.env_full_sea_bits
+                && par_bits == self.env_full_par_bits
+                && mu_bits == self.env_full_mu_bits
+                && weather_enabled == self.env_full_weather_enabled
+                && vent_scale_bits == self.env_full_vent_scale_bits
+                && t_star_bits == self.env_full_t_star_bits
+                && solar_factor_bits == self.env_full_solar_factor_bits
+                && rad_scale_bits == self.env_full_rad_scale_bits
+                && self.geo.seed == self.env_full_seed
+                && self.geo.geo_accel == self.env_full_geo_accel
+                && temps_hash == self.env_full_temps_hash
+                && ice_hash == self.env_full_ice_hash;
+            let chem_only_ok = settled_common
+                && t > 0
+                && t % 8 == 1
+                && t % 64 != 0
+                && t % protocol::DAY != 0
+                && self.geo.is_geom_settled(t - 1)
+                && self.env_full_tick == Some(t - 1);
+            let chem_only_t8_ok = settled_common
+                && !thermal_changed
+                && !chem_diverged
+                && !ledger_env_changed
+                && !field_hash_changed
+                && t > 0
+                && t % 8 == 0
+                && t % 64 != 0
+                && t % protocol::DAY != 0
+                && self.env_full_tick.is_some_and(|prev_full| {
+                    t / 64 == prev_full / 64
+                        && t / protocol::DAY == prev_full / protocol::DAY
+                        && self.geo.is_geom_settled(prev_full)
+                })
+                && self.geo.is_geom_settled(t - 1);
+            if chem_only_ok {
+                let _bk_ref = tracing::trace_span!("bk_refresh_env").entered();
+                self.refresh_env_chem_only(t, true);
+                (false, false)
+            } else if chem_only_t8_ok {
+                let _bk_ref = tracing::trace_span!("bk_refresh_env").entered();
+                self.refresh_env_chem_only(t, false);
+                self.env_full_tick = Some(t);
+                (false, true)
+            } else {
+                let patho_invalidated = !self.patho_env_valid || self.patho_env_buf.len() != CELLS;
+                let refreshed = self.env_buf.len() != CELLS
+                    || patho_invalidated
+                    || t % 8 == 1
+                    || t % 8 == 0
+                    || geo_live_event
+                    || geo_diverged
+                    || geom_ramping
+                    || chem_diverged
+                    || chem_ext
+                    || ledger_env_changed
+                    || field_hash_changed;
+                if refreshed {
+                    if geo_diverged
+                        || thermal_changed
+                        || geom_ramping
+                        || chem_ext
+                        || geo_live_event
+                        || patho_air_o2_changed
+                    {
+                        self.patho_env_valid = false;
+                    }
+                    let _bk_ref = tracing::trace_span!("bk_refresh_env").entered();
+                    self.refresh_env(t);
+                }
+                (
+                    refreshed,
+                    t % 8 == 0
+                        || geo_diverged
+                        || thermal_changed
+                        || patho_invalidated
+                        || geom_ramping
+                        || chem_diverged
+                        || chem_ext,
+                )
+            }
         };
         {
             let _span = tracing::trace_span!("organisms").entered();
-            if t % 8 == 0 {
+            let land_cell = self.life.terrestrial_cell();
+            if need_land_weather || land_cell.is_some() {
                 let _bk = tracing::trace_span!("bookkeeping").entered();
-                self.refresh_land_weather(t);
+                if let Some(cell) = land_cell {
+                    self.refresh_land_weather_at(t, cell);
+                }
             }
-            self.life.tick_with_env_hint(t, &mut self.ledger, &self.env_buf, !env_refreshed);
+            let life_env_unchanged = !env_geom_changed && !self.life_env_dirty;
+            self.life
+                .tick_with_env_hint(t, &mut self.ledger, &self.env_buf, life_env_unchanged);
+            self.life_env_dirty = false;
             if t % 8 == 0 {
                 let _l1 = tracing::trace_span!("l1_flux").entered();
                 if let Err(e) = self.ocean_chem.try_apply_bio_deltas(&self.life.cell_chem_deltas) {
@@ -1247,15 +2532,21 @@ impl World {
 
     pub fn refresh_land_weather(&mut self, t: u64) {
         if let Some(cell) = self.life.terrestrial_cell() {
-            if let Some(site) = self.geo.site(cell, t) {
-                let area = mesh().weight[cell] as f64 / 55_508.0;
-                self.life.set_terrestrial_weather(
-                    site.precipitation_umol_day,
-                    site.runoff_umol_day,
-                    area,
-                    site.temperature_k,
-                );
-            }
+            self.refresh_land_weather_at(t, cell);
+        }
+    }
+
+    fn refresh_land_weather_at(&mut self, t: u64, cell: usize) {
+        if let Some(site) = self.geo.site(cell, t) {
+            let area = mesh().weight[cell] as f64 / 55_508.0;
+            let t_off = self.local_thermal_offset_k.get(cell).copied().unwrap_or(0.0);
+            let temp_k = (site.temperature_k + t_off).clamp(245.0, 360.0);
+            self.life.set_terrestrial_weather(
+                site.precipitation_umol_day,
+                site.runoff_umol_day,
+                area,
+                temp_k,
+            );
         }
     }
 
@@ -1293,11 +2584,45 @@ impl World {
     }
 
     pub fn audit(&self) -> Result<(), &'static str> {
+        if self.faulted {
+            return Err("world halted after prior failed step");
+        }
         self.frame.validate()?;
         self.clocks.validate()?;
         self.custom_physics.validate()?;
+        if self.local_thermal_offset_k.iter().any(|v| !v.is_finite()) {
+            return Err("non-finite local thermal offset");
+        }
         if self.ledger.totals() != self.initial {
             return Err("atomic drift");
+        }
+        let ice_ledger = i128::from(self.ledger.amount(Pool::Ice, Species::Water));
+        if self.geo.ice.iter().any(|&v| v < 0)
+            || self.geo.ice.iter().map(|&v| i128::from(v)).sum::<i128>() != ice_ledger
+        {
+            return Err("band ice partition");
+        }
+        let cell_ice = self.geo.cell_ice();
+        if cell_ice.len() != CELLS || self.geo.ice.len() != sim_geo::mesh::BANDS {
+            return Err("cell ice partition");
+        }
+        let m_grid = mesh();
+        let mut band_cell_sums = [0i128; sim_geo::mesh::BANDS];
+        let mut cell_ice_sum = 0i128;
+        for c in 0..CELLS {
+            let v = cell_ice[c];
+            let b = m_grid.band[c];
+            if v < 0 || b >= sim_geo::mesh::BANDS {
+                return Err("cell ice partition");
+            }
+            let vi = i128::from(v);
+            band_cell_sums[b] += vi;
+            cell_ice_sum += vi;
+        }
+        if cell_ice_sum != ice_ledger
+            || (0..sim_geo::mesh::BANDS).any(|b| band_cell_sums[b] != i128::from(self.geo.ice[b]))
+        {
+            return Err("cell ice partition");
         }
         for pool in [
             Pool::Air,
@@ -1359,27 +2684,27 @@ impl World {
                 return Err("detritus unexpected species");
             }
         }
-        if self.life.cell_detritus.len() != CELLS
-            || self.life.cell_pom.len() != CELLS
-            || self.life.cell_labile.len() != CELLS
-            || self.life.cell_labile_patches.len() != CELLS
-            || self.life.cell_detritus.iter().any(|&v| v < 0)
-            || self.life.cell_pom.iter().any(|&v| v < 0)
-            || self.life.cell_labile.iter().any(|&v| v < 0)
+        if self.life.cell_detritus().len() != CELLS
+            || self.life.cell_pom().len() != CELLS
+            || self.life.cell_labile().len() != CELLS
+            || self.life.cell_labile_patches().len() != CELLS
+            || self.life.cell_detritus().iter().any(|&v| v < 0)
+            || self.life.cell_pom().iter().any(|&v| v < 0)
+            || self.life.cell_labile().iter().any(|&v| v < 0)
             || (0..CELLS).any(|c| {
-                self.life.cell_labile_patches[c]
+                self.life.cell_labile_patches()[c]
                     .iter()
                     .any(|&v| v < 0 || v > PATCH_CAP)
-                    || self.life.cell_labile_patches[c].iter().sum::<i64>()
-                        != self.life.cell_labile[c]
+                    || self.life.cell_labile_patches()[c].iter().sum::<i64>()
+                        != self.life.cell_labile()[c]
             })
-            || (0..CELLS).any(|c| self.life.cell_pom[c] > self.life.cell_detritus[c])
+            || (0..CELLS).any(|c| self.life.cell_pom()[c] > self.life.cell_detritus()[c])
             || (0..CELLS).any(|c| {
-                self.life.cell_labile[c] > self.life.cell_detritus[c] - self.life.cell_pom[c]
+                self.life.cell_labile()[c] > self.life.cell_detritus()[c] - self.life.cell_pom()[c]
             })
             || self
                 .life
-                .cell_detritus
+                .cell_detritus()
                 .iter()
                 .map(|&v| i128::from(v))
                 .sum::<i128>()
@@ -1402,7 +2727,7 @@ impl World {
         if agg_ids.windows(2).any(|w| w[0] == w[1]) {
             return Err("duplicate pom aggregate id");
         }
-        if (0..CELLS).any(|c| agg_pom[c] != i128::from(self.life.cell_pom[c])) {
+        if (0..CELLS).any(|c| agg_pom[c] != i128::from(self.life.cell_pom()[c])) {
             return Err("spatial pom partition");
         }
         let mut props_org = 0i128;
@@ -1434,6 +2759,9 @@ impl World {
             if sp != Species::Organic && self.ledger.amount(Pool::Particles, sp) != 0 {
                 return Err("particles unexpected species");
             }
+        }
+        if self.patho.field.num_cells() != CELLS {
+            return Err("particle field length mismatch");
         }
         self.patho.audit(&self.ledger)?;
         Ok(())
@@ -1741,8 +3069,31 @@ pub mod legacy_v3 {
                 last_registered_host_id: self.last_registered_host_id,
                 local_thermal_offset_k: self.local_thermal_offset_k,
                 env_buf: Vec::new(),
+                env_full_tick: None,
+                env_full_chem_rev: None,
+                env_full_ledger_env: None,
+                env_full_field_hash: None,
+                env_patho_air_o2: None,
+                env_full_elev_rev: 0,
+                env_full_env_rev: 0,
+                env_full_t_star_bits: 0,
+                env_full_solar_factor_bits: 0,
+                env_full_rad_scale_bits: 0,
+                env_full_seed: 0,
+                env_full_geo_accel: 0,
+                env_full_temps_hash: 0,
+                env_full_ice_hash: 0,
+                env_full_l2_key: None,
+                env_full_sea_bits: 0,
+                env_full_par_bits: 0,
+                env_full_mu_bits: 0,
+                env_full_weather_enabled: false,
+                env_full_vent_scale_bits: 0,
+                env_chem_only_hits: 0,
+                env_full_hits: 0,
                 patho_env_buf: Vec::new(),
                 patho_env_valid: false,
+                life_env_dirty: false,
                 par_depth_cache: Vec::new(),
                 faulted: false,
                 patho_clade_log: None,
@@ -1823,8 +3174,31 @@ pub mod legacy_v4 {
                 last_registered_host_id: self.last_registered_host_id,
                 local_thermal_offset_k: self.local_thermal_offset_k,
                 env_buf: Vec::new(),
+                env_full_tick: None,
+                env_full_chem_rev: None,
+                env_full_ledger_env: None,
+                env_full_field_hash: None,
+                env_patho_air_o2: None,
+                env_full_elev_rev: 0,
+                env_full_env_rev: 0,
+                env_full_t_star_bits: 0,
+                env_full_solar_factor_bits: 0,
+                env_full_rad_scale_bits: 0,
+                env_full_seed: 0,
+                env_full_geo_accel: 0,
+                env_full_temps_hash: 0,
+                env_full_ice_hash: 0,
+                env_full_l2_key: None,
+                env_full_sea_bits: 0,
+                env_full_par_bits: 0,
+                env_full_mu_bits: 0,
+                env_full_weather_enabled: false,
+                env_full_vent_scale_bits: 0,
+                env_chem_only_hits: 0,
+                env_full_hits: 0,
                 patho_env_buf: Vec::new(),
                 patho_env_valid: false,
+                life_env_dirty: false,
                 par_depth_cache: Vec::new(),
                 faulted: false,
                 patho_clade_log: None,
@@ -1905,8 +3279,31 @@ pub mod legacy_v5 {
                 last_registered_host_id: self.last_registered_host_id,
                 local_thermal_offset_k: self.local_thermal_offset_k,
                 env_buf: Vec::new(),
+                env_full_tick: None,
+                env_full_chem_rev: None,
+                env_full_ledger_env: None,
+                env_full_field_hash: None,
+                env_patho_air_o2: None,
+                env_full_elev_rev: 0,
+                env_full_env_rev: 0,
+                env_full_t_star_bits: 0,
+                env_full_solar_factor_bits: 0,
+                env_full_rad_scale_bits: 0,
+                env_full_seed: 0,
+                env_full_geo_accel: 0,
+                env_full_temps_hash: 0,
+                env_full_ice_hash: 0,
+                env_full_l2_key: None,
+                env_full_sea_bits: 0,
+                env_full_par_bits: 0,
+                env_full_mu_bits: 0,
+                env_full_weather_enabled: false,
+                env_full_vent_scale_bits: 0,
+                env_chem_only_hits: 0,
+                env_full_hits: 0,
                 patho_env_buf: Vec::new(),
                 patho_env_valid: false,
+                life_env_dirty: false,
                 par_depth_cache: Vec::new(),
                 faulted: false,
                 patho_clade_log: None,
@@ -1915,6 +3312,110 @@ pub mod legacy_v5 {
                 patho_host_updates_run: 0,
                 patho_field_updates_run: 0,
             };
+            (world, notes)
+        }
+    }
+}
+
+/// Binary-compatible bincode layout for format v6 checkpoints prior to M3C-2c
+/// (`World` without the serialized `faulted` latch field).
+pub mod legacy_v6 {
+    use super::*;
+
+    #[derive(Clone, Serialize, Deserialize)]
+    pub struct WorldV6 {
+        pub tick: u64,
+        pub seed: u64,
+        pub frame: SimilarityFrame,
+        pub clocks: TimeScales,
+        pub custom_physics: CustomPhysics,
+        pub ledger: Ledger,
+        pub initial: [i128; 8],
+        pub field: flux::Field,
+        pub ocean_chem: ocean_chem::OceanChem,
+        pub geo: Geo,
+        pub life: Life,
+        pub patho: PathoWorld,
+        pub processed_deaths: u64,
+        pub last_registered_host_id: u64,
+        pub local_thermal_offset_k: Vec<f64>,
+    }
+
+    impl WorldV6 {
+        pub fn from_world(w: &World) -> Self {
+            Self {
+                tick: w.tick,
+                seed: w.seed,
+                frame: w.frame,
+                clocks: w.clocks,
+                custom_physics: w.custom_physics,
+                ledger: w.ledger.clone(),
+                initial: w.initial,
+                field: w.field.clone(),
+                ocean_chem: w.ocean_chem.clone(),
+                geo: w.geo.clone(),
+                life: w.life.clone(),
+                patho: w.patho.clone(),
+                processed_deaths: w.processed_deaths,
+                last_registered_host_id: w.last_registered_host_id,
+                local_thermal_offset_k: w.local_thermal_offset_k.clone(),
+            }
+        }
+
+        pub fn into_world_with_provenance(self) -> (World, Vec<String>) {
+            let world = World {
+                tick: self.tick,
+                seed: self.seed,
+                frame: self.frame,
+                clocks: self.clocks,
+                custom_physics: self.custom_physics,
+                ledger: self.ledger,
+                initial: self.initial,
+                field: self.field,
+                ocean_chem: self.ocean_chem,
+                geo: self.geo,
+                life: self.life,
+                patho: self.patho,
+                processed_deaths: self.processed_deaths,
+                last_registered_host_id: self.last_registered_host_id,
+                local_thermal_offset_k: self.local_thermal_offset_k,
+                env_buf: Vec::new(),
+                env_full_tick: None,
+                env_full_chem_rev: None,
+                env_full_ledger_env: None,
+                env_full_field_hash: None,
+                env_patho_air_o2: None,
+                env_full_elev_rev: 0,
+                env_full_env_rev: 0,
+                env_full_t_star_bits: 0,
+                env_full_solar_factor_bits: 0,
+                env_full_rad_scale_bits: 0,
+                env_full_seed: 0,
+                env_full_geo_accel: 0,
+                env_full_temps_hash: 0,
+                env_full_ice_hash: 0,
+                env_full_l2_key: None,
+                env_full_sea_bits: 0,
+                env_full_par_bits: 0,
+                env_full_mu_bits: 0,
+                env_full_weather_enabled: false,
+                env_full_vent_scale_bits: 0,
+                env_chem_only_hits: 0,
+                env_full_hits: 0,
+                patho_env_buf: Vec::new(),
+                patho_env_valid: false,
+                life_env_dirty: false,
+                par_depth_cache: Vec::new(),
+                faulted: false,
+                patho_clade_log: None,
+                last_step_deaths: Vec::new(),
+                patho_missing_death_origins: 0,
+                patho_host_updates_run: 0,
+                patho_field_updates_run: 0,
+            };
+            let notes = vec![
+                "upgraded GNSC v6 checkpoint: initialized faulted latch to false".to_string(),
+            ];
             (world, notes)
         }
     }
@@ -2093,9 +3594,10 @@ mod tests {
         w_seg.life.spores.clear();
         w_seg.life.aggregates.clear();
         w_seg.life.pending_pelagic_claims.clear();
-        w_seg.life.cell_pom.fill(0);
-        w_seg.life.cell_pom[c_wet] = 1536;
-        w_seg.life.cell_detritus[c_wet] = w_seg.life.cell_detritus[c_wet].max(1536);
+        w_seg.life.cell_pom_mut().fill(0);
+        w_seg.life.cell_pom_mut()[c_wet] = 1536;
+        let cur_det = w_seg.life.cell_detritus()[c_wet];
+        w_seg.life.cell_detritus_mut()[c_wet] = cur_det.max(1536);
         w_seg.life.aggregates.push(sim_life::SinkingAggregate {
             id: 50,
             cell: c_wet,
@@ -2206,7 +3708,7 @@ mod tests {
         // Check exact `sum(cell_detritus) == Pool::Detritus` and full `World::audit()` across tick 64 sync and assay transfer.
         for _ in 0..72 {
             w.step().unwrap();
-            let sum_local: i64 = w.life.cell_detritus.iter().sum();
+            let sum_local: i64 = w.life.cell_detritus().iter().sum();
             let global_det = w.ledger.amount(Pool::Detritus, Species::Organic);
             assert_eq!(
                 sum_local, global_det,
@@ -2214,17 +3716,17 @@ mod tests {
                 w.tick, sum_local, global_det
             );
             w.audit().unwrap();
-            let sum_pom: i64 = w.life.cell_pom.iter().sum();
+            let sum_pom: i64 = w.life.cell_pom().iter().sum();
             let agg_sum: i64 = w.life.aggregates.iter().map(|a| a.mass_umol).sum();
             assert_eq!(sum_pom, agg_sum);
-            assert!((0..CELLS).all(|c| w.life.cell_pom[c] <= w.life.cell_detritus[c]));
+            assert!((0..CELLS).all(|c| w.life.cell_pom()[c] <= w.life.cell_detritus()[c]));
             assert!((0..CELLS).all(|c| {
-                0 <= w.life.cell_labile[c]
-                    && w.life.cell_labile[c] <= w.life.cell_detritus[c] - w.life.cell_pom[c]
+                0 <= w.life.cell_labile()[c]
+                    && w.life.cell_labile()[c] <= w.life.cell_detritus()[c] - w.life.cell_pom()[c]
             }));
             if w.tick == 220 && w.life.organisms.len() >= 1 {
                 let target_cell = w.life.organisms[0].cell % CELLS;
-                let bed_before_pulse: i64 = w.life.cell_detritus.iter().enumerate().map(|(c, _)| w.life.bed_detritus(c)).sum();
+                let bed_before_pulse: i64 = (0..CELLS).map(|c| w.life.bed_detritus(c)).sum();
                 let env_c = w.env_buf.get(target_cell).copied().unwrap_or_default();
                 if env_c.elevation_m + 1.0 < env_c.sea_level_m {
                     // Suspend living mass into pelagic `SinkingAggregate`: NutrientPulse must preserve exact POM vs bed partition.
@@ -2253,7 +3755,7 @@ mod tests {
                         }
                         assert_eq!(w_ref.hash().unwrap(), w_reload.hash().unwrap());
                         assert_eq!(w_ref.life.aggregates, w_reload.life.aggregates);
-                        assert_eq!(w_ref.life.cell_pom, w_reload.life.cell_pom);
+                        assert_eq!(w_ref.life.cell_pom(), w_reload.life.cell_pom());
                     }
                 }
             }
@@ -2286,9 +3788,9 @@ mod tests {
             .find(|&c| probe.life.cell_chem_deltas[c] != [0; 4])
             .expect("active bio delta on tick 8");
         let alt_c = (0..CELLS).find(|&c| c != src_c).unwrap();
-        let o2_before = bad_w.ocean_chem.o2[src_c];
-        bad_w.ocean_chem.o2[alt_c] += o2_before + 1_000_000_000;
-        bad_w.ocean_chem.o2[src_c] = -1_000_000_000;
+        let o2_before = bad_w.ocean_chem.o2()[src_c];
+        bad_w.ocean_chem.o2_mut()[alt_c] += o2_before + 1_000_000_000;
+        bad_w.ocean_chem.o2_mut()[src_c] = -1_000_000_000;
         assert!(bad_w.step().is_err());
         assert!(bad_w.faulted);
         assert!(bad_w.step().is_err());
@@ -2396,8 +3898,8 @@ mod tests {
 
         // Verify World::audit rejects per-patch ceiling violations cleanly.
         let mut bad = live.clone();
-        bad.life.cell_labile_patches[c_shelf][0] = PATCH_CAP + 1;
-        bad.life.cell_labile[c_shelf] = PATCH_CAP + 1;
+        bad.life.cell_labile_patches_mut()[c_shelf][0] = PATCH_CAP + 1;
+        bad.life.cell_labile_mut()[c_shelf] = PATCH_CAP + 1;
         assert!(bad.audit().is_err());
 
         let bytes = bincode::serialize(&live).unwrap();
@@ -2406,8 +3908,8 @@ mod tests {
         let mut r16: World = bincode::deserialize(&bytes).unwrap();
         live.advance(136).unwrap(); // crosses tick = 128 24-edge lateral diffusion event
         assert!(live.audit().is_ok());
-        assert!(live.life.cell_labile_patches[c_shelf][1] >= 1);
-        assert!(live.life.cell_labile_patches[c_shelf][4] >= 1);
+        assert!(live.life.cell_labile_patches()[c_shelf][1] >= 1);
+        assert!(live.life.cell_labile_patches()[c_shelf][4] >= 1);
         let h_live = live.hash().unwrap();
         for (nt, w) in [(1usize, &mut r1), (4usize, &mut r4), (16usize, &mut r16)] {
             let pool = sim_life::rayon::ThreadPoolBuilder::new()
@@ -2625,7 +4127,7 @@ mod tests {
                 w.life.deposit_bed_detritus(deep_cell, o.biomass);
             }
         }
-        assert!(w.life.aggregates.is_empty() && w.life.cell_pom[deep_cell] == 0);
+        assert!(w.life.aggregates.is_empty() && w.life.cell_pom()[deep_cell] == 0);
 
         let z_mid = elev + 1.5;
         assert!(z_mid + 0.25 < sea && z_mid - elev > 0.5);
@@ -2656,7 +4158,7 @@ mod tests {
             .unwrap();
         w.patho_clade_log = Some(BTreeMap::new());
         assert_eq!(w.audit(), Ok(()));
-        assert_eq!(w.life.cell_pom[deep_cell], 0);
+        assert_eq!(w.life.cell_pom()[deep_cell], 0);
 
         let mut bursted = false;
         for _ in 0..16 {
@@ -2679,9 +4181,9 @@ mod tests {
             "host should survive non-lethal burst so only rupture_loss_umol enters aggregates"
         );
         assert!(
-            w.life.cell_pom[deep_cell] >= stats.rupture_loss_umol,
+            w.life.cell_pom()[deep_cell] >= stats.rupture_loss_umol,
             "pelagic burst must route rupture_loss_umol via 3D deposit_detritus_at (pom={}, rupture={})",
-            w.life.cell_pom[deep_cell],
+            w.life.cell_pom()[deep_cell],
             stats.rupture_loss_umol
         );
         assert!(
@@ -2782,7 +4284,7 @@ mod tests {
         w_a.patho_clade_log = Some(BTreeMap::new());
         w_a.last_registered_host_id = fid_burst;
         let bed_before = w_a.life.bed_detritus(deep_a);
-        assert_eq!(w_a.life.cell_pom[deep_a], 0);
+        assert_eq!(w_a.life.cell_pom()[deep_a], 0);
         let mut bursted = false;
         for _ in 0..16 {
             if let Some(o) = w_a.life.organisms.iter_mut().find(|o| o.id == fid_burst) {
@@ -2799,7 +4301,7 @@ mod tests {
         assert!(bursted, "expected 9th-strain burst within 16 ticks");
         let rupt = w_a.patho_clade_log.as_ref().unwrap().get(&fid_burst).unwrap().rupture_loss_umol;
         assert!(rupt > 0 && rupt < 12);
-        assert_eq!(w_a.life.cell_pom[deep_a], rupt);
+        assert_eq!(w_a.life.cell_pom()[deep_a], rupt);
         assert!(w_a.life.bed_detritus(deep_a) >= bed_before + 12);
         assert_eq!(w_a.audit(), Ok(()));
 
@@ -2848,7 +4350,7 @@ mod tests {
             }
         }
         assert!(cleared_deb > 0, "expected clearance debris > 0 within 256 ticks");
-        assert_eq!(w_b.life.cell_pom[deep_b], cleared_deb);
+        assert_eq!(w_b.life.cell_pom()[deep_b], cleared_deb);
         let remin_delta_clr = (w_b.life.bed_remineralized - remin_before_clr) as i64;
         assert_eq!(w_b.life.bed_detritus(deep_b) + remin_delta_clr, bed_before_clr);
         assert_eq!(w_b.audit(), Ok(()));
@@ -2900,7 +4402,7 @@ mod tests {
             }
         }
         assert!(died, "expected pelagic queued senescence death within 32 ticks");
-        assert_eq!(w_c.life.cell_pom[deep_c], last_bio + 10);
+        assert_eq!(w_c.life.cell_pom()[deep_c], last_bio + 10);
         let remin_delta_die = (w_c.life.bed_remineralized - remin_before_die) as i64;
         assert_eq!(w_c.life.bed_detritus(deep_c) + remin_delta_die, bed_before_die);
         assert_eq!(w_c.audit(), Ok(()));
@@ -2978,13 +4480,13 @@ mod tests {
         assert_eq!(ov, 0);
         wf.patho_env_buf[cell_f].uv_transmittance = 1.0;
         wf.life.zero_cell_labile_at(cell_f);
-        let det_before: i64 = wf.life.cell_detritus.iter().sum();
-        let lab_before: i64 = wf.life.cell_labile.iter().sum();
+        let det_before: i64 = wf.life.cell_detritus().iter().sum();
+        let lab_before: i64 = wf.life.cell_labile().iter().sum();
         let p_before = wf.patho.field.total_mass();
         wf.step_patho_field(16, 0.06).unwrap();
         let p_after = wf.patho.field.total_mass();
-        let det_after: i64 = wf.life.cell_detritus.iter().sum();
-        let lab_after: i64 = wf.life.cell_labile.iter().sum();
+        let det_after: i64 = wf.life.cell_detritus().iter().sum();
+        let lab_after: i64 = wf.life.cell_labile().iter().sum();
         let decayed = p_before - p_after;
         assert!(decayed > 0, "expected field decay > 0 from {m_dep} umol");
         assert_eq!(det_after - det_before, decayed);
@@ -3406,10 +4908,10 @@ mod tests {
             .ledger
             .transfer(Pool::Living, Pool::Detritus, Species::Organic, 48)
             .unwrap();
-        w_dup.life.cell_detritus[0] += 24;
-        w_dup.life.cell_pom[0] += 24;
-        w_dup.life.cell_detritus[1] += 24;
-        w_dup.life.cell_pom[1] += 24;
+        w_dup.life.cell_detritus_mut()[0] += 24;
+        w_dup.life.cell_pom_mut()[0] += 24;
+        w_dup.life.cell_detritus_mut()[1] += 24;
+        w_dup.life.cell_pom_mut()[1] += 24;
         w_dup.life.aggregates.push(sim_life::SinkingAggregate {
             id: 777,
             cell: 0,
@@ -3782,7 +5284,7 @@ mod tests {
         w.patho.excision_enabled = false;
         let sea = w.geo.sea_level_m(w.tick);
         let c_shelf = (0..CELLS)
-            .find(|&c| w.geo.elevation_m(c, w.tick) < sea - 1.5 && w.ocean_chem.o2[c] >= 50)
+            .find(|&c| w.geo.elevation_m(c, w.tick) < sea - 1.5 && w.ocean_chem.o2()[c] >= 50)
             .expect("oxygenated shelf cell");
         let elev = w.geo.elevation_m(c_shelf, w.tick);
         let added = crate::reactions::Reaction::Photosynthesis
@@ -3889,7 +5391,7 @@ mod tests {
         w0.advance(32).unwrap();
         let sea = w0.geo.sea_level_m(w0.tick);
         let shelf_cells: Vec<usize> = (0..CELLS)
-            .filter(|&c| w0.geo.elevation_m(c, w0.tick) < sea - 1.5 && w0.ocean_chem.o2[c] >= 50)
+            .filter(|&c| w0.geo.elevation_m(c, w0.tick) < sea - 1.5 && w0.ocean_chem.o2()[c] >= 50)
             .collect();
         assert!(shelf_cells.len() >= 3, "expected >=3 oxygenated shelf cells");
         let c_low = shelf_cells[0];
@@ -4562,5 +6064,6927 @@ mod tests {
                 assert_eq!(wf.audit(), Ok(()));
             },
         );
+    }
+
+    #[test]
+    fn refresh_env_chem_only_is_bit_identical_to_full_refresh_env() {
+        let mut w_fast = World::new_saturated_benchmark(CANONICAL_SEED, 256, 256).unwrap();
+        let mut w_full = w_fast.clone();
+        w_full.env_full_tick = None;
+        for _ in 0..16 {
+            w_fast.step().unwrap();
+            let next_t = w_full.tick + 1;
+            w_full.env_full_tick = None;
+            w_full.step().unwrap();
+            assert_eq!(w_fast.tick, next_t);
+            assert_eq!(w_fast.env_buf.len(), CELLS);
+            assert_eq!(w_full.env_buf.len(), CELLS);
+            for c in 0..CELLS {
+                let a = &w_fast.env_buf[c];
+                let b = &w_full.env_buf[c];
+                assert_eq!(a.elevation_m.to_bits(), b.elevation_m.to_bits(), "cell {c} elev");
+                assert_eq!(a.sea_level_m.to_bits(), b.sea_level_m.to_bits(), "cell {c} sea");
+                assert_eq!(a.temperature_k.to_bits(), b.temperature_k.to_bits(), "cell {c} temp");
+                assert_eq!(a.vent_temp_k.to_bits(), b.vent_temp_k.to_bits(), "cell {c} vtemp");
+                assert_eq!(a.par.to_bits(), b.par.to_bits(), "cell {c} par");
+                assert_eq!(a.uv_transmittance.to_bits(), b.uv_transmittance.to_bits(), "cell {c} uv");
+                assert_eq!(a.current_uv[0].to_bits(), b.current_uv[0].to_bits(), "cell {c} cu0");
+                assert_eq!(a.current_uv[1].to_bits(), b.current_uv[1].to_bits(), "cell {c} cu1");
+                assert_eq!(a.rain_umol_day, b.rain_umol_day, "cell {c} rain");
+                assert_eq!(a.runoff_umol_day, b.runoff_umol_day, "cell {c} runoff");
+                assert_eq!(a.is_vent, b.is_vent, "cell {c} vent");
+                assert_eq!(a.local_np_norm.to_bits(), b.local_np_norm.to_bits(), "cell {c} npn");
+                assert_eq!(a.ocean_omega.to_bits(), b.ocean_omega.to_bits(), "cell {c} omega");
+                assert_eq!(a.water_viscosity_pas.to_bits(), b.water_viscosity_pas.to_bits(), "cell {c} mu");
+                assert_eq!(a.local_o2_umol, b.local_o2_umol, "cell {c} o2u");
+                assert_eq!(a.local_co2_umol, b.local_co2_umol, "cell {c} co2u");
+                assert_eq!(a.local_h2s_umol, b.local_h2s_umol, "cell {c} h2su");
+                assert_eq!(a.local_np_umol, b.local_np_umol, "cell {c} npu");
+                assert_eq!(a.local_o2_norm.to_bits(), b.local_o2_norm.to_bits(), "cell {c} o2n");
+                assert_eq!(a.local_h2s_norm.to_bits(), b.local_h2s_norm.to_bits(), "cell {c} h2sn");
+                let pa = &w_fast.patho_env_buf[c];
+                let pb = &w_full.patho_env_buf[c];
+                assert_eq!(
+                    pa.uv_transmittance.to_bits(),
+                    pb.uv_transmittance.to_bits(),
+                    "cell {c} patho uv"
+                );
+                assert_eq!(
+                    pa.temperature_k.to_bits(),
+                    pb.temperature_k.to_bits(),
+                    "cell {c} patho temp"
+                );
+                assert_eq!(
+                    pa.flow_speed_ms.to_bits(),
+                    pb.flow_speed_ms.to_bits(),
+                    "cell {c} patho flow"
+                );
+            }
+            assert_eq!(w_fast.hash().unwrap(), w_full.hash().unwrap());
+        }
+        assert_eq!(w_fast.env_chem_only_hits, 2);
+    }
+
+    #[test]
+    fn refresh_env_chem_only_tracks_thermal_weather_routing_commit_and_cryo_ramp() {
+        let assert_world_env_parity = |wa: &World, wb: &World, label: &str| {
+            assert_eq!(wa.env_buf.len(), CELLS);
+            assert_eq!(wb.env_buf.len(), CELLS);
+            for c in 0..CELLS {
+                let a = &wa.env_buf[c];
+                let b = &wb.env_buf[c];
+                assert_eq!(a.sea_level_m.to_bits(), b.sea_level_m.to_bits(), "{label} cell {c} sea");
+                assert_eq!(a.temperature_k.to_bits(), b.temperature_k.to_bits(), "{label} cell {c} temp");
+                assert_eq!(a.vent_temp_k.to_bits(), b.vent_temp_k.to_bits(), "{label} cell {c} vtemp");
+                assert_eq!(a.rain_umol_day, b.rain_umol_day, "{label} cell {c} rain");
+                assert_eq!(a.runoff_umol_day, b.runoff_umol_day, "{label} cell {c} runoff");
+                assert_eq!(
+                    wa.patho_env_buf[c].uv_transmittance.to_bits(),
+                    wb.patho_env_buf[c].uv_transmittance.to_bits(),
+                    "{label} cell {c} patho uv"
+                );
+            }
+            assert_eq!(wa.hash().unwrap(), wb.hash().unwrap(), "{label} hash mismatch");
+        };
+
+        // 1. Settle through tick 9, then mutate thermal offset and weather_enabled via settled path.
+        let mut w_fast = World::new(CANONICAL_SEED).unwrap();
+        w_fast.life.mutations_enabled = false;
+        w_fast.advance(8).unwrap();
+        w_fast.set_local_thermal_offset_k(CELLS / 2, 3.0);
+        let mut w_full = w_fast.clone();
+        for k in 9..=18 {
+            w_fast.step().unwrap();
+            w_full.env_full_tick = None;
+            w_full.step().unwrap();
+            assert_world_env_parity(&w_fast, &w_full, &format!("thermal tick {k}"));
+        }
+
+        // Call refresh_l2_now on a settled non-64 tick while weather_enabled == true.
+        assert!(w_fast.geo.weather_enabled);
+        w_fast.geo.refresh_l2_now(999_999);
+        w_full.geo.refresh_l2_now(999_999);
+        for k in 19..=26 {
+            w_fast.step().unwrap();
+            w_full.env_full_tick = None;
+            w_full.step().unwrap();
+            assert_world_env_parity(&w_fast, &w_full, &format!("refresh_l2_now tick {k}"));
+        }
+
+        // Toggle weather_enabled on a non-64 settled tick and step across ticks 27..=34.
+        w_fast.geo.weather_enabled = !w_fast.geo.weather_enabled;
+        w_full.geo.weather_enabled = w_fast.geo.weather_enabled;
+        for k in 27..=34 {
+            w_fast.step().unwrap();
+            w_full.env_full_tick = None;
+            w_full.step().unwrap();
+            assert_world_env_parity(&w_fast, &w_full, &format!("weather toggle tick {k}"));
+        }
+
+        // 2. Step an empty-organism world across real Geo L3 routing (STRIDE + ROUTE_DELAY) and Cryo
+        // commit (STRIDE + ICE_DELAY) with weather_enabled = false so has_pending_commit capture is tested live.
+        let mut wc_fast = World::new(77).unwrap();
+        let drained: Vec<_> = wc_fast.life.organisms.drain(..).collect();
+        for o in drained {
+            if o.biomass > 0 {
+                wc_fast
+                    .ledger
+                    .transfer(Pool::Living, Pool::Detritus, Species::Organic, o.biomass)
+                    .unwrap();
+                wc_fast.life.deposit_bed_detritus(o.cell % CELLS, o.biomass);
+            }
+        }
+        wc_fast.geo.weather_enabled = false;
+        let base_t = 8 * protocol::DAY;
+        wc_fast.tick = base_t - 2;
+        wc_fast.geo.last_tick = wc_fast.tick;
+        wc_fast.env_full_tick = None;
+        let mut wc_full = wc_fast.clone();
+
+        // Cross STRIDE (launches Routing commit +2048, Cryo commit +8192), step through both commits + 32 ticks.
+        for step_i in 0..(8192 + 32) {
+            wc_fast.step().unwrap();
+            wc_full.env_full_tick = None;
+            wc_full.step().unwrap();
+            if wc_fast.tick % 8 <= 1 {
+                assert_world_env_parity(&wc_fast, &wc_full, &format!("routing+cryo step {step_i}"));
+            }
+        }
+
+        // Now cell_precip is populated after DAY L3 climate: enable weather and advance until geometry is
+        // genuinely settled and chem-only hits are firing at t % 64 == 16.
+        wc_fast.geo.weather_enabled = true;
+        wc_full.geo.weather_enabled = true;
+        let hits0 = wc_fast.env_chem_only_hits;
+        let mut reached_settled = false;
+        for step_i in 0..8400 {
+            wc_fast.step().unwrap();
+            wc_full.env_full_tick = None;
+            wc_full.step().unwrap();
+            if wc_fast.tick % 8 <= 1 {
+                assert_world_env_parity(&wc_fast, &wc_full, &format!("pre_l2_settle {step_i}"));
+            }
+            if wc_fast.tick % 64 == 16
+                && (wc_fast.tick + 1) % protocol::DAY != 0
+                && wc_fast.env_full_tick == Some(wc_fast.tick)
+                && wc_fast.geo.is_geom_settled(wc_fast.tick)
+                && wc_fast.env_chem_only_hits > hits0
+            {
+                reached_settled = true;
+                break;
+            }
+        }
+        assert!(reached_settled, "world never reached settled chem-only cadence after Cryo commit");
+
+        // 3a. Direct refresh_l2_now on a settled non-64 tick must bypass chem-only shortcut and update rain.
+        let rain_before_l2: Vec<i64> = wc_fast.env_buf.iter().map(|e| e.rain_umol_day).collect();
+        let hits_pre = wc_fast.env_chem_only_hits;
+        wc_fast.geo.refresh_l2_now(999_999);
+        wc_full.geo.refresh_l2_now(999_999);
+        wc_fast.step().unwrap();
+        wc_full.env_full_tick = None;
+        wc_full.step().unwrap();
+        assert_eq!(wc_fast.tick % 64, 17);
+        assert_eq!(
+            wc_fast.env_chem_only_hits, hits_pre,
+            "refresh_l2_now must force full refresh rather than chem-only hit"
+        );
+        assert_world_env_parity(&wc_fast, &wc_full, "post_day_settled_refresh_l2_now");
+        assert!(
+            wc_fast
+                .env_buf
+                .iter()
+                .zip(rain_before_l2.iter())
+                .any(|(e, &r0)| e.rain_umol_day != r0),
+            "refresh_l2_now must measurably update rain_umol_day across settled refresh"
+        );
+
+        // 3b. Swapping Geo clones refreshed ONCE with DIFFERENT phases must never collide on L2 cache key.
+        let mut geo_a = wc_fast.geo.clone();
+        let mut geo_b = wc_fast.geo.clone();
+        geo_a.refresh_l2_now(777_777);
+        geo_b.refresh_l2_now(888_888);
+        wc_fast.geo = geo_a.clone();
+        wc_full.geo = geo_a;
+        for _ in 0..7 {
+            wc_fast.step().unwrap();
+            wc_full.env_full_tick = None;
+            wc_full.step().unwrap();
+            assert_world_env_parity(&wc_fast, &wc_full, "pre_swap_l2_a");
+        }
+        assert_eq!(wc_fast.tick % 64, 24);
+        assert_eq!(wc_fast.env_full_tick, Some(wc_fast.tick));
+        assert!(wc_fast.geo.is_geom_settled(wc_fast.tick));
+        geo_b.last_tick = wc_fast.geo.last_tick;
+        let rain_before_swap: Vec<i64> = wc_fast.env_buf.iter().map(|e| e.rain_umol_day).collect();
+        let hits_before_swap = wc_fast.env_chem_only_hits;
+        wc_fast.geo = geo_b.clone();
+        wc_full.geo = geo_b;
+        wc_fast.step().unwrap();
+        wc_full.env_full_tick = None;
+        wc_full.step().unwrap();
+        assert_eq!(wc_fast.tick % 64, 25);
+        assert_eq!(
+            wc_fast.env_chem_only_hits, hits_before_swap,
+            "swapped same-count different-phase Geo clone must force full refresh"
+        );
+        assert_world_env_parity(&wc_fast, &wc_full, "post_swap_different_phase_l2");
+        assert!(
+            wc_fast
+                .env_buf
+                .iter()
+                .zip(rain_before_swap.iter())
+                .any(|(e, &r0)| e.rain_umol_day != r0),
+            "swapped different-phase Geo clone must measurably update rain_umol_day"
+        );
+
+        // 3c. Swapping two cloned Geo instances with identical edit counts (`elev_rev` bumped once each)
+        //     but distinct cell elevations must still invalidate `World::env_buf`.
+        let elev_cell = 0usize;
+        let mut geo_e1 = wc_fast.geo.clone();
+        let mut geo_e2 = wc_fast.geo.clone();
+        geo_e1.shift_cell_elevation_um_for_test(elev_cell, 500_000);
+        geo_e2.shift_cell_elevation_um_for_test(elev_cell, -500_000);
+        assert_ne!(geo_e1.elev_rev(), geo_e2.elev_rev());
+        wc_fast.geo = geo_e1.clone();
+        wc_full.geo = geo_e1;
+        while !wc_fast.geo.is_geom_settled(wc_fast.tick)
+            || wc_fast.env_full_tick != Some(wc_fast.tick)
+            || (wc_fast.tick + 1) % 8 != 1
+            || (wc_fast.tick + 1) % 64 == 0
+            || (wc_fast.tick + 1) % protocol::DAY == 0
+        {
+            wc_fast.step().unwrap();
+            wc_full.env_full_tick = None;
+            wc_full.step().unwrap();
+        }
+        assert_world_env_parity(&wc_fast, &wc_full, "pre_swap_same_count_elev");
+        let elev_e1 = wc_fast.geo.elevation_m(elev_cell, wc_fast.tick + 1);
+        geo_e2.last_tick = wc_fast.geo.last_tick;
+        let elev_e2 = geo_e2.elevation_m(elev_cell, wc_fast.tick + 1);
+        assert!((elev_e1 - elev_e2).abs() > 0.5);
+        let hits_before_elev_swap = wc_fast.env_chem_only_hits;
+        wc_fast.geo = geo_e2.clone();
+        wc_full.geo = geo_e2;
+        wc_fast.step().unwrap();
+        wc_full.env_full_tick = None;
+        wc_full.step().unwrap();
+        assert_eq!(wc_fast.tick % 8, 1);
+        assert_eq!(
+            wc_fast.env_chem_only_hits, hits_before_elev_swap,
+            "swapped same-count different-elevation Geo clone must force full refresh"
+        );
+        assert_world_env_parity(&wc_fast, &wc_full, "post_swap_same_count_diff_elev");
+        assert!(
+            (wc_fast.env_buf[elev_cell].elevation_m - elev_e2).abs() < 1e-6,
+            "env_buf must reflect second clone's elevation ({elev_e2}) rather than first ({elev_e1})"
+        );
+
+        // 3d. Swapping two cloned Geo instances that diverge across an ordinary DAY boundary
+        //     (different atmospheric CO2 updating `cell_temp`, with identical `elev_rev`,
+        //     `l2_content_key`, `sea_level_m`, and `par`) must invalidate `World::env_buf` &
+        //     `patho_env_buf` on DAY + 1, and direct `pub temps` edits must also invalidate.
+        while wc_fast.tick % protocol::DAY != protocol::DAY - 1 {
+            wc_fast.step().unwrap();
+            wc_full.env_full_tick = None;
+            wc_full.step().unwrap();
+        }
+        assert_world_env_parity(&wc_fast, &wc_full, "pre_3d_day_boundary");
+        let mut w_co2_warm = wc_fast.clone();
+        w_co2_warm.env_full_tick = None;
+        let mantle_co2 = w_co2_warm.ledger.amount(Pool::Mantle, Species::Co2);
+        let boost = (mantle_co2 / 2).max(1_000_000_000_000).min(mantle_co2);
+        w_co2_warm
+            .ledger
+            .transfer(Pool::Mantle, Pool::Air, Species::Co2, boost)
+            .unwrap();
+        wc_fast.step().unwrap();
+        wc_full.env_full_tick = None;
+        wc_full.step().unwrap();
+        w_co2_warm.step().unwrap();
+        assert_eq!(wc_fast.tick % protocol::DAY, 0);
+        assert_eq!(wc_fast.tick, w_co2_warm.tick);
+        let day_t = wc_fast.tick;
+        assert!(wc_fast.geo.is_geom_settled(day_t));
+        assert!(w_co2_warm.geo.is_geom_settled(day_t));
+        assert_eq!(wc_fast.geo.elev_rev(), w_co2_warm.geo.elev_rev());
+        assert_ne!(wc_fast.geo.env_rev(), w_co2_warm.geo.env_rev());
+        assert_eq!(wc_fast.geo.l2_content_key(), w_co2_warm.geo.l2_content_key());
+        assert_eq!(
+            wc_fast.geo.sea_level_m(day_t + 1).to_bits(),
+            w_co2_warm.geo.sea_level_m(day_t + 1).to_bits()
+        );
+        assert_eq!(
+            wc_fast.geo.par(day_t + 1).to_bits(),
+            w_co2_warm.geo.par(day_t + 1).to_bits()
+        );
+        let t1 = wc_fast.geo.cell_temperature_k(0);
+        let t2 = w_co2_warm.geo.cell_temperature_k(0);
+        assert!(
+            (t2 - t1).abs() > 1.0e-4,
+            "divergent atmospheric CO2 across DAY must measurably diverge cell_temp ({t1} vs {t2})"
+        );
+        let geo_c1 = wc_fast.geo.clone();
+        let geo_c2 = w_co2_warm.geo.clone();
+        let hits_before_3d = wc_fast.env_chem_only_hits;
+        wc_fast.geo = geo_c2.clone();
+        wc_full.geo = geo_c2.clone();
+        wc_fast.step().unwrap();
+        wc_full.env_full_tick = None;
+        wc_full.step().unwrap();
+        assert_eq!(wc_fast.tick % 8, 1);
+        assert_eq!(
+            wc_fast.env_chem_only_hits, hits_before_3d,
+            "swapped CO2-diverged Geo clone across DAY boundary must force full refresh"
+        );
+        assert_world_env_parity(&wc_fast, &wc_full, "post_3d_co2_climate_swap");
+        assert!(
+            (wc_fast.env_buf[0].temperature_k - t2).abs() < 1e-6,
+            "env_buf[0].temperature_k ({}) must match swapped clone ({t2})",
+            wc_fast.env_buf[0].temperature_k
+        );
+
+        // Advance to DAY + PATHO_FIELD_CADENCE_TICKS (next patho field cadence tick `t % 16 == 0`)
+        // and confirm `patho_env_buf` also reflects the swapped climate temperature cleanly.
+        while wc_fast.tick < day_t + PATHO_FIELD_CADENCE_TICKS {
+            wc_fast.step().unwrap();
+            wc_full.env_full_tick = None;
+            wc_full.step().unwrap();
+        }
+        assert_eq!(wc_fast.tick % PATHO_FIELD_CADENCE_TICKS, 0);
+        assert_world_env_parity(&wc_fast, &wc_full, "post_3d_day_plus_patho_cadence");
+        assert!(
+            (wc_fast.patho_env_buf[0].temperature_k - t2).abs() < 1e-6,
+            "patho_env_buf[0].temperature_k ({}) must match swapped clone ({t2}) at DAY + {}",
+            wc_fast.patho_env_buf[0].temperature_k,
+            PATHO_FIELD_CADENCE_TICKS
+        );
+
+        // Also test off-cadence Geo clone swaps across DAY + 2..=7 (where env_buf is populated
+        // and no live event is active): the very first swapped tick must refresh both env_buf
+        // and patho_env_buf immediately instead of serving stale cached temperatures.
+        while wc_fast.tick % 8 != 1 {
+            wc_fast.step().unwrap();
+            wc_full.env_full_tick = None;
+            wc_full.step().unwrap();
+        }
+        assert!(!wc_fast.geo.events.has_live_work(wc_fast.tick + 1));
+        assert_eq!(wc_fast.env_buf.len(), CELLS);
+        wc_fast.geo = geo_c1.clone();
+        wc_full.geo = geo_c1.clone();
+        wc_fast.step().unwrap();
+        wc_full.env_full_tick = None;
+        wc_full.step().unwrap();
+        assert_eq!(wc_fast.tick % 8, 2);
+        assert!(
+            (wc_fast.env_buf[0].temperature_k - t1).abs() < 1e-6,
+            "off-cadence t%8==2 env_buf[0].temperature_k ({}) must match swapped clone c1 ({t1})",
+            wc_fast.env_buf[0].temperature_k
+        );
+        assert!(
+            (wc_fast.patho_env_buf[0].temperature_k - t1).abs() < 1e-6,
+            "off-cadence t%8==2 patho_env_buf[0].temperature_k ({}) must match swapped clone c1 ({t1})",
+            wc_fast.patho_env_buf[0].temperature_k
+        );
+        assert_world_env_parity(&wc_fast, &wc_full, "post_3d_offcadence_t2_swap_to_c1");
+
+        while wc_fast.tick % 8 != 4 {
+            wc_fast.step().unwrap();
+            wc_full.env_full_tick = None;
+            wc_full.step().unwrap();
+        }
+        assert!(!wc_fast.geo.events.has_live_work(wc_fast.tick + 1));
+        wc_fast.geo = geo_c2.clone();
+        wc_full.geo = geo_c2.clone();
+        for expected_mod in 5..=7 {
+            wc_fast.step().unwrap();
+            wc_full.env_full_tick = None;
+            wc_full.step().unwrap();
+            assert_eq!(wc_fast.tick % 8, expected_mod);
+            assert!(
+                (wc_fast.env_buf[0].temperature_k - t2).abs() < 1e-6,
+                "off-cadence t%8=={expected_mod} env_buf[0] ({}) must match swapped clone c2 ({t2})",
+                wc_fast.env_buf[0].temperature_k
+            );
+            assert!(
+                (wc_fast.patho_env_buf[0].temperature_k - t2).abs() < 1e-6,
+                "off-cadence t%8=={expected_mod} patho_env_buf[0] ({}) must match swapped clone c2 ({t2})",
+                wc_fast.patho_env_buf[0].temperature_k
+            );
+            assert_world_env_parity(&wc_fast, &wc_full, "post_3d_offcadence_t5_7_swap_to_c2");
+        }
+
+        // Low-luminosity fork regression (`world-server` multiplies `geo.solar_factor` directly):
+        // an off-cadence `t % 8 == 2` step after cloning and scaling `solar_factor *= 0.75` must
+        // refresh `env_buf.par` immediately instead of holding stale parent PAR through tick 7.
+        while wc_fast.tick % 8 != 1 {
+            wc_fast.step().unwrap();
+            wc_full.env_full_tick = None;
+            wc_full.step().unwrap();
+        }
+        assert!(!wc_fast.geo.events.has_live_work(wc_fast.tick + 1));
+        assert!(wc_fast.geo.is_geom_settled(wc_fast.tick + 1));
+        let pre_par = wc_fast.env_buf[0].par;
+        let mut geo_low_lum = wc_fast.geo.clone();
+        geo_low_lum.solar_factor *= 0.75;
+        wc_fast.geo = geo_low_lum.clone();
+        wc_full.geo = geo_low_lum;
+        wc_fast.step().unwrap();
+        wc_full.env_full_tick = None;
+        wc_full.step().unwrap();
+        assert_eq!(wc_fast.tick % 8, 2);
+        assert!(
+            (wc_fast.env_buf[0].par - pre_par * 0.75).abs() < 1e-6,
+            "off-cadence t%8==2 env_buf[0].par ({}) must match 0.75x solar_factor ({})",
+            wc_fast.env_buf[0].par,
+            pre_par * 0.75
+        );
+        assert!(wc_fast.env_buf[0].par < pre_par * 0.8);
+        assert_world_env_parity(&wc_fast, &wc_full, "post_3d_offcadence_t2_solar_factor_fork");
+
+        // 3d(a). Off-cadence `t % 8 == 2` `set_local_thermal_offset_k` warm-vs-deserialized
+        // parity + immediate `ThermalPulse` invalidation of `patho_env_buf`.
+        while wc_fast.tick % 8 != 1
+            || wc_fast.geo.events.has_live_work(wc_fast.tick + 1)
+            || !wc_fast.geo.is_geom_settled(wc_fast.tick + 1)
+            || (wc_fast.tick + 1) % 64 == 0
+            || (wc_fast.tick + 1) % protocol::DAY == 0
+        {
+            wc_fast.step().unwrap();
+            wc_full.env_full_tick = None;
+            wc_full.step().unwrap();
+        }
+        {
+            let probe_cell = (0..CELLS)
+                .find(|&c| wc_fast.env_buf[c].temperature_k > 250.0 && wc_fast.env_buf[c].temperature_k < 340.0)
+                .unwrap_or(0);
+            let mut wc_warm = wc_fast.clone();
+            let pre_temp = wc_warm.env_buf[probe_cell].temperature_k;
+            let base_off = wc_warm.local_thermal_offset_k()[probe_cell];
+            let new_off = (base_off + 2.0).clamp(-10.0, 12.0);
+            let applied_delta = new_off - base_off;
+            assert!(applied_delta.abs() > 0.5);
+            wc_warm.set_local_thermal_offset_k(probe_cell, new_off);
+            assert!(
+                !wc_warm.patho_env_valid && wc_warm.env_full_tick.is_none(),
+                "set_local_thermal_offset_k must invalidate both env_full_tick and patho_env_valid"
+            );
+            let warm_bytes = bincode::serialize(&wc_warm).unwrap();
+            let mut wc_deser: World = bincode::deserialize(&warm_bytes).unwrap();
+            wc_warm.step().unwrap();
+            wc_deser.step().unwrap();
+            assert_eq!(wc_warm.tick % 8, 2);
+            let expected_temp = (pre_temp + applied_delta).clamp(245.0, 360.0);
+            assert!(
+                (wc_warm.env_buf[probe_cell].temperature_k - expected_temp).abs() < 1e-6,
+                "warm off-cadence t%8==2 env_buf temp {} vs expected {expected_temp}",
+                wc_warm.env_buf[probe_cell].temperature_k
+            );
+            assert!(
+                (wc_warm.patho_env_buf[probe_cell].temperature_k - expected_temp).abs() < 1e-6,
+                "warm off-cadence t%8==2 patho_env_buf temp {} vs expected {expected_temp}",
+                wc_warm.patho_env_buf[probe_cell].temperature_k
+            );
+            for c in 0..CELLS {
+                assert_eq!(
+                    wc_warm.patho_env_buf[c].temperature_k.to_bits(),
+                    wc_deser.patho_env_buf[c].temperature_k.to_bits(),
+                    "off-cadence t%8==2 patho_env_buf mismatch at cell {c}"
+                );
+            }
+            assert_world_env_parity(&wc_warm, &wc_deser, "post_3d_offcadence_t2_thermal_offset_deser");
+            assert_eq!(wc_warm.hash().unwrap(), wc_deser.hash().unwrap());
+
+            assert_ne!(wc_warm.tick % PATHO_FIELD_CADENCE_TICKS, 0);
+            let tp_pre = wc_warm.patho_env_buf[probe_cell].temperature_k;
+            wc_warm
+                .apply_physical_probe(probe_cell, PhysicalProbeKind::ThermalPulse, 0.4)
+                .unwrap();
+            assert!(wc_warm.patho_env_valid);
+            let tp_expected = (tp_pre + 1.0).clamp(245.0, 360.0);
+            assert!(
+                (wc_warm.patho_env_buf[probe_cell].temperature_k - tp_expected).abs() < 1e-6,
+                "ThermalPulse off-cadence must immediately update patho_env_buf ({} vs {tp_expected})",
+                wc_warm.patho_env_buf[probe_cell].temperature_k
+            );
+            assert!(
+                (wc_warm.env_buf[probe_cell].temperature_k - tp_expected).abs() < 1e-6,
+                "ThermalPulse off-cadence must immediately update env_buf ({} vs {tp_expected})",
+                wc_warm.env_buf[probe_cell].temperature_k
+            );
+        }
+
+        // 3d(b). Non-drained live terrestrial organism `t % 8 == 2` `geo_diverged` parity.
+        {
+            let mut w_terr_fast = wc_fast.clone();
+            let mut g_c1_sync = geo_c1.clone();
+            g_c1_sync.last_tick = w_terr_fast.tick;
+            w_terr_fast.geo = g_c1_sync;
+            let land_cell = (0..CELLS)
+                .max_by(|&a, &b| {
+                    w_terr_fast
+                        .geo
+                        .elevation_m(a, w_terr_fast.tick)
+                        .total_cmp(&w_terr_fast.geo.elevation_m(b, w_terr_fast.tick))
+                })
+                .unwrap_or(0);
+            if w_terr_fast.life.terrestrial_cell().is_none() {
+                if w_terr_fast.life.individual_count() >= protocol::FREE_CAP {
+                    w_terr_fast.life.organisms.truncate(64);
+                }
+                let terr_t = w_terr_fast.tick;
+                w_terr_fast
+                    .life
+                    .install_terrestrial_fixture(&mut w_terr_fast.ledger, terr_t, land_cell)
+                    .unwrap();
+            }
+            w_terr_fast.step().unwrap();
+            while w_terr_fast.tick % 8 != 1
+                || w_terr_fast.env_full_tick.is_none()
+                || w_terr_fast.geo.events.has_live_work(w_terr_fast.tick + 1)
+                || !w_terr_fast.geo.is_geom_settled(w_terr_fast.tick + 1)
+                || (w_terr_fast.tick + 1) % 64 == 0
+                || (w_terr_fast.tick + 1) % protocol::DAY == 0
+            {
+                w_terr_fast.step().unwrap();
+            }
+            assert!(w_terr_fast.life.terrestrial_cell().is_some());
+            assert!(!w_terr_fast.life.organisms.is_empty());
+            let t_prev_cell0 = w_terr_fast.env_buf[0].temperature_k;
+            assert!((t_prev_cell0 - t1).abs() < 1e-6);
+            let mut w_terr_full = w_terr_fast.clone();
+            let mut g_c2_sync = geo_c2.clone();
+            g_c2_sync.last_tick = w_terr_fast.tick;
+            w_terr_fast.geo = g_c2_sync.clone();
+            w_terr_full.geo = g_c2_sync;
+            w_terr_full.env_full_tick = None;
+            w_terr_fast.step().unwrap();
+            w_terr_full.step().unwrap();
+            assert_eq!(w_terr_fast.tick % 8, 2);
+            assert!(w_terr_fast.life.terrestrial_cell().is_some());
+            assert!(!w_terr_fast.life.organisms.is_empty());
+            let t_swapped_cell0 = w_terr_fast.geo.cell_temperature_k(0);
+            assert!((t_swapped_cell0 - t_prev_cell0).abs() > 1.0e-4);
+            assert!(
+                (w_terr_fast.env_buf[0].temperature_k - t_swapped_cell0).abs() < 1e-6,
+                "terrestrial t%8==2 env_buf[0] {} vs {t_swapped_cell0}",
+                w_terr_fast.env_buf[0].temperature_k
+            );
+            assert!(
+                (w_terr_fast.patho_env_buf[0].temperature_k - t_swapped_cell0).abs() < 1e-6,
+                "terrestrial t%8==2 patho_env_buf[0] {} vs {t_swapped_cell0}",
+                w_terr_fast.patho_env_buf[0].temperature_k
+            );
+            assert_world_env_parity(&w_terr_fast, &w_terr_full, "post_3d_terr_t2_geo_diverged");
+            assert_eq!(w_terr_fast.hash().unwrap(), w_terr_full.hash().unwrap());
+        }
+
+        // 3d(c). Settled `t % 8 == 0` `env_full_hits` invariance when unchanged,
+        // followed by `geo.temps[0]` edit incrementing `env_full_hits` by 1 and shifting temp by +0.25 K.
+        while (wc_fast.tick + 1) % 8 != 0
+            || (wc_fast.tick + 1) % 64 == 0
+            || (wc_fast.tick + 1) % protocol::DAY == 0
+            || !wc_fast.geo.is_geom_settled(wc_fast.tick + 1)
+            || !wc_fast.env_full_tick.is_some_and(|p| {
+                (wc_fast.tick + 1) / 64 == p / 64
+                    && (wc_fast.tick + 1) / protocol::DAY == p / protocol::DAY
+                    && wc_fast.geo.is_geom_settled(p)
+            })
+        {
+            wc_fast.step().unwrap();
+            wc_full.env_full_tick = None;
+            wc_full.step().unwrap();
+        }
+        let full_before_settled = wc_fast.env_full_hits;
+        let chem_before_settled = wc_fast.env_chem_only_hits;
+        wc_fast.step().unwrap();
+        wc_full.env_full_tick = None;
+        wc_full.step().unwrap();
+        assert_eq!(wc_fast.tick % 8, 0);
+        assert_eq!(
+            wc_fast.env_full_hits, full_before_settled,
+            "settled t%8==0 must not trigger refresh_env"
+        );
+        assert_eq!(
+            wc_fast.env_chem_only_hits, chem_before_settled,
+            "settled t%8==0 uses count_hit=false"
+        );
+        assert_world_env_parity(&wc_fast, &wc_full, "post_3d_settled_t8_unchanged");
+
+        while (wc_fast.tick + 1) % 8 != 0
+            || (wc_fast.tick + 1) % 64 == 0
+            || (wc_fast.tick + 1) % protocol::DAY == 0
+            || !wc_fast.geo.is_geom_settled(wc_fast.tick + 1)
+            || !wc_fast.env_full_tick.is_some_and(|p| {
+                (wc_fast.tick + 1) / 64 == p / 64
+                    && (wc_fast.tick + 1) / protocol::DAY == p / protocol::DAY
+                    && wc_fast.geo.is_geom_settled(p)
+            })
+        {
+            wc_fast.step().unwrap();
+            wc_full.env_full_tick = None;
+            wc_full.step().unwrap();
+        }
+        let band_mean_before = wc_fast.geo.temperature_k();
+        let temp_before_pub = wc_fast.env_buf[0].temperature_k;
+        let full_before_pub = wc_fast.env_full_hits;
+        let hits_before_pub_t = wc_fast.env_chem_only_hits;
+        wc_fast.geo.temps[0] += 0.25;
+        wc_full.geo.temps[0] += 0.25;
+        wc_fast.step().unwrap();
+        wc_full.env_full_tick = None;
+        wc_full.step().unwrap();
+        assert_eq!(wc_fast.tick % 8, 0);
+        assert_eq!(
+            wc_fast.env_chem_only_hits, hits_before_pub_t,
+            "direct pub Geo::temps mutation must bypass chem_only_t8_ok"
+        );
+        assert_eq!(
+            wc_fast.env_full_hits,
+            full_before_pub + 1,
+            "direct pub Geo::temps mutation must increment env_full_hits by 1"
+        );
+        assert!(wc_fast.geo.temperature_k() > band_mean_before);
+        // `Geo::cell_temp` is private and only projected from band `Geo::temps` on L3 `DAY` ticks;
+        // `geo_array_hashes` still invalidates the cache mid-day (`env_full_hits == full_before_pub + 1`).
+        assert_eq!(wc_fast.env_buf[0].temperature_k.to_bits(), temp_before_pub.to_bits());
+        assert_world_env_parity(&wc_fast, &wc_full, "post_3d_pub_temps_edit");
+    }
+
+    #[test]
+    fn finalize_lethal_patho_deaths_is_atomic_on_water_failure_and_continues() {
+        let mut w = World::new(CANONICAL_SEED).unwrap();
+        assert!(w.life.organisms.len() >= 4);
+        w.life.organisms.truncate(4);
+        let ids: Vec<u64> = w.life.organisms.iter().map(|o| o.id).collect();
+        let specs = [(120i64, 500i64, 1_000i64), (80, 50, 500), (0, 400, 700), (90, 60, 300)];
+        for (o, (bio, wat, atp)) in w.life.organisms.iter_mut().zip(specs) {
+            o.biomass = bio;
+            o.body_water_umol = wat;
+            o.atp_uj = atp;
+            *o.autotrophic_stock_mut() = 0.0;
+        }
+        let target_org = 120 + 80 + 0 + 90;
+        let cur_liv_org = w.ledger.amount(Pool::Living, Species::Organic);
+        assert!(cur_liv_org >= target_org);
+        if cur_liv_org > target_org {
+            w.ledger
+                .transfer(
+                    Pool::Living,
+                    Pool::Detritus,
+                    Species::Organic,
+                    cur_liv_org - target_org,
+                )
+                .unwrap();
+        }
+        let cur_liv_wat = w.ledger.amount(Pool::Living, Species::Water);
+        if cur_liv_wat > 50 {
+            w.ledger
+                .transfer(Pool::Living, Pool::Fresh, Species::Water, cur_liv_wat - 50)
+                .unwrap();
+        } else if cur_liv_wat < 50 {
+            w.ledger
+                .transfer(Pool::Ocean, Pool::Living, Species::Water, 50 - cur_liv_wat)
+                .unwrap();
+        }
+
+        let totals_before = w.ledger.totals();
+        let sum_bio_before: i128 = w.life.organisms.iter().map(|o| i128::from(o.biomass)).sum();
+        let sum_wat_before: i128 = w
+            .life
+            .organisms
+            .iter()
+            .map(|o| i128::from(o.body_water_umol))
+            .sum();
+        let sum_atp_before: i128 = w.life.organisms.iter().map(|o| i128::from(o.atp_uj)).sum();
+        let bio_gap_before = sum_bio_before - i128::from(w.ledger.amount(Pool::Living, Species::Organic));
+        let water_gap_before = sum_wat_before - i128::from(w.ledger.amount(Pool::Living, Species::Water));
+        let energy_before = sum_atp_before + w.life.spent_uj;
+        let det_before = w.ledger.amount(Pool::Detritus, Species::Organic);
+        let fresh_before = w.ledger.amount(Pool::Fresh, Species::Water);
+        let spent_before = w.life.spent_uj;
+        let deaths_before = w.life.deaths;
+        let cell_id1 = w.life.organisms[1].cell % CELLS;
+        let cell_det_before = w.life.cell_detritus().to_vec();
+        let cell_det_sum_before: i128 = cell_det_before.iter().map(|&v| i128::from(v)).sum();
+
+        let err = w.finalize_lethal_patho_deaths(
+            w.tick,
+            vec![
+                (0, DeathCause::ViralLysis),
+                (1, DeathCause::Autoimmune),
+                (2, DeathCause::ViralLysis),
+            ],
+        );
+        assert_eq!(err, Some("stock out of range"));
+
+        assert_eq!(w.ledger.totals(), totals_before);
+        let find_org = |id: u64| {
+            w.life
+                .organisms
+                .iter()
+                .find(|o| o.id == id)
+                .map(|o| (o.biomass, o.body_water_umol, o.atp_uj))
+        };
+        assert_eq!(find_org(ids[0]), Some((120, 500, 1_000)));
+        assert_eq!(find_org(ids[1]), None);
+        assert_eq!(find_org(ids[2]), Some((0, 400, 700)));
+        assert_eq!(find_org(ids[3]), Some((90, 60, 300)));
+
+        assert_eq!(w.life.deaths, deaths_before + 1);
+        assert_eq!(w.last_step_deaths.len(), 1);
+        assert_eq!(w.last_step_deaths[0].id, ids[1]);
+        assert_eq!(w.ledger.amount(Pool::Detritus, Species::Organic) - det_before, 80);
+        assert_eq!(w.ledger.amount(Pool::Fresh, Species::Water) - fresh_before, 50);
+        assert_eq!(w.life.spent_uj - spent_before, 500);
+        assert_eq!(
+            w.life
+                .cell_detritus()
+                .iter()
+                .map(|&v| i128::from(v))
+                .sum::<i128>()
+                - cell_det_sum_before,
+            80
+        );
+        assert_eq!(
+            w.life.cell_detritus()[cell_id1] - cell_det_before[cell_id1],
+            80
+        );
+        for c in 0..CELLS {
+            if c != cell_id1 {
+                assert_eq!(w.life.cell_detritus()[c], cell_det_before[c]);
+            }
+        }
+
+        let sum_bio_after: i128 = w.life.organisms.iter().map(|o| i128::from(o.biomass)).sum();
+        let sum_wat_after: i128 = w
+            .life
+            .organisms
+            .iter()
+            .map(|o| i128::from(o.body_water_umol))
+            .sum();
+        let sum_atp_after: i128 = w.life.organisms.iter().map(|o| i128::from(o.atp_uj)).sum();
+        assert_eq!(
+            sum_bio_after - i128::from(w.ledger.amount(Pool::Living, Species::Organic)),
+            bio_gap_before
+        );
+        assert_eq!(
+            sum_wat_after - i128::from(w.ledger.amount(Pool::Living, Species::Water)),
+            water_gap_before
+        );
+        assert_eq!(sum_atp_after + w.life.spent_uj, energy_before);
+
+        // Wave 26 Astra #2: `on_host_death_split` failure rolls back that failing host's death
+        // atomically while continuing to finalize later valid deaths.
+        let mut w2 = World::new(CANONICAL_SEED).unwrap();
+        w2.life.organisms.truncate(2);
+        let id_a = w2.life.organisms[0].id;
+        let id_b = w2.life.organisms[1].id;
+        w2.life.organisms[0].biomass = 100;
+        *w2.life.organisms[0].autotrophic_stock_mut() = 0.0;
+        w2.life.organisms[0].atp_uj = 250;
+        w2.life.organisms[1].biomass = 60;
+        *w2.life.organisms[1].autotrophic_stock_mut() = 0.0;
+        w2.life.organisms[1].atp_uj = 150;
+        let cur2 = w2.ledger.amount(Pool::Living, Species::Organic);
+        if cur2 > 160 {
+            w2.ledger
+                .transfer(Pool::Living, Pool::Detritus, Species::Organic, cur2 - 160)
+                .unwrap();
+        }
+        let sids = w2.seed_viral_strains(1).unwrap();
+        assert_eq!(sids.len(), 1);
+        let part_all = w2.ledger.amount(Pool::Particles, Species::Organic);
+        assert!(part_all > 0);
+        w2.ledger
+            .transfer(Pool::Particles, Pool::Detritus, Species::Organic, part_all)
+            .unwrap();
+        let has_mass = |id| {
+            w2.patho.hosts.get(&id).is_some_and(|h| {
+                h.infections.iter().any(|s| s.is_some()) || h.microbiome_mass_i128() > 0
+            })
+        };
+        let a_has = has_mass(id_a);
+        let b_has = has_mass(id_b);
+        assert_ne!(
+            a_has, b_has,
+            "expected exactly one host with viral/microbiome mass"
+        );
+        let (inf_idx, clean_idx, infected_id, clean_id) = if a_has {
+            (0usize, 1usize, id_a, id_b)
+        } else {
+            (1usize, 0usize, id_b, id_a)
+        };
+        let inf_org = &w2.life.organisms[inf_idx];
+        let inf_snap = (inf_org.biomass, inf_org.body_water_umol, inf_org.atp_uj);
+        let clean_org = &w2.life.organisms[clean_idx];
+        let clean_snap = (
+            clean_org.biomass,
+            clean_org.body_water_umol,
+            clean_org.atp_uj,
+        );
+        let clean_cell = clean_org.cell % CELLS;
+        let hosts2_snap = w2.patho.hosts.clone();
+        let field2_snap = w2.patho.field.clone();
+        let live2_before = w2.ledger.amount(Pool::Living, Species::Organic);
+        let det2_before = w2.ledger.amount(Pool::Detritus, Species::Organic);
+        let part2_before = w2.ledger.amount(Pool::Particles, Species::Organic);
+        let cell_det2_before = w2.life.cell_detritus().to_vec();
+        let spent2_before = w2.life.spent_uj;
+        let deaths2_before = (w2.life.deaths, w2.processed_deaths, w2.last_step_deaths.len());
+        let order = vec![
+            (inf_idx, DeathCause::Autoimmune),
+            (clean_idx, DeathCause::Autoimmune),
+        ];
+        let err2 = w2.finalize_lethal_patho_deaths(w2.tick, order);
+        assert_eq!(err2, Some("invalid transfer"));
+        assert_eq!(w2.life.organisms.len(), 1);
+        let rem = &w2.life.organisms[0];
+        assert_eq!(rem.id, infected_id);
+        assert_eq!((rem.biomass, rem.body_water_umol, rem.atp_uj), inf_snap);
+        let mut expected_hosts2 = hosts2_snap;
+        expected_hosts2.remove(&clean_id);
+        assert_eq!(w2.patho.hosts, expected_hosts2);
+        assert_eq!(w2.patho.field, field2_snap);
+        assert_eq!(
+            live2_before - w2.ledger.amount(Pool::Living, Species::Organic),
+            clean_snap.0
+        );
+        assert_eq!(
+            w2.ledger.amount(Pool::Detritus, Species::Organic) - det2_before,
+            clean_snap.0
+        );
+        assert_eq!(
+            w2.ledger.amount(Pool::Particles, Species::Organic),
+            part2_before
+        );
+        for c in 0..CELLS {
+            let expected = cell_det2_before[c] + if c == clean_cell { clean_snap.0 } else { 0 };
+            assert_eq!(w2.life.cell_detritus()[c], expected);
+        }
+        assert_eq!(w2.last_step_deaths.len(), deaths2_before.2 + 1);
+        assert_eq!(w2.last_step_deaths.last().unwrap().id, clean_id);
+        assert_eq!(w2.life.deaths, deaths2_before.0 + 1);
+        assert_eq!(w2.processed_deaths, deaths2_before.1 + 1);
+        assert_eq!(w2.life.spent_uj - spent2_before, i128::from(clean_snap.2));
+    }
+
+    #[test]
+    fn on_host_death_split_is_atomic_on_partial_failure() {
+        // Case 1: first `Particles -> Detritus` debit (`decay = 30`) fits inside `Pool::Particles = 45`,
+        // second debit (`microbiome = 20`) fails with `invalid transfer` -> full rollback & zero orphan credit.
+        let mut w = World::new(CANONICAL_SEED).unwrap();
+        assert!(!w.life.organisms.is_empty());
+        w.life.organisms.truncate(1);
+        let host_id = w.life.organisms[0].id;
+        let cell = 0usize;
+        w.life.organisms[0].cell = cell;
+        w.life.organisms[0].biomass = 100;
+        *w.life.organisms[0].autotrophic_stock_mut() = 0.0;
+        w.life.organisms[0].body_water_umol = 0;
+        w.life.organisms[0].atp_uj = 250;
+        let cur_live = w.ledger.amount(Pool::Living, Species::Organic);
+        if cur_live > 100 {
+            w.ledger
+                .transfer(Pool::Living, Pool::Detritus, Species::Organic, cur_live - 100)
+                .unwrap();
+        }
+        let sid = w
+            .patho
+            .arena
+            .insert_excised(w.tick, 0xAAAA_BBBB_CCCC_DDDD, 0x1111_2222_3333_4444, [None, None])
+            .unwrap();
+        let mut hstate = sim_patho::HostPathoState::default();
+        hstate.infections[0] = Some(sim_patho::ActiveInfection {
+            strain_id: sid,
+            load_umol: 40,
+            latent: false,
+            age_ticks: 1,
+        });
+        hstate.microbiome[0] = (1, 20);
+        w.patho.hosts.insert(host_id, hstate);
+        w.patho.arena.inc_active_hosts(sid);
+
+        // Fill arena to STRAIN_CAP with active strains and run coalescent pruning so
+        // `has_unpruned_extinct` becomes `Some(false)`, verifying rollback does not
+        // prematurely flip it back to `Some(true)`.
+        let mut fill_idx = 0u64;
+        while let Some(dummy_sid) = w.patho.arena.insert_excised(
+            w.tick,
+            0xBEEF_0000_0000_0000u64.wrapping_add(fill_idx),
+            0xCAFE_0000_0000_0000u64.wrapping_add(fill_idx),
+            [None, None],
+        ) {
+            w.patho.arena.inc_active_hosts(dummy_sid);
+            fill_idx += 1;
+        }
+        w.patho.arena.prune_coalescent(w.tick);
+        assert_eq!(w.patho.arena.active_count(), protocol::STRAIN_CAP);
+        assert_eq!(w.patho.arena.has_unpruned_extinct_cached(), Some(false));
+
+        // Deliberately fund Pool::Particles at 45 against 60 (40 + 20) host stock to exercise
+        // mid-cleanup debit failure in `on_host_death_split`.
+        let p_cur = w.ledger.amount(Pool::Particles, Species::Organic);
+        if p_cur < 45 {
+            w.ledger
+                .transfer(Pool::Detritus, Pool::Particles, Species::Organic, 45 - p_cur)
+                .unwrap();
+        } else if p_cur > 45 {
+            w.ledger
+                .transfer(Pool::Particles, Pool::Detritus, Species::Organic, p_cur - 45)
+                .unwrap();
+        }
+
+        let ledger_snap = w.ledger.clone();
+        let hosts_snap = w.patho.hosts.clone();
+        let field_snap = w.patho.field.clone();
+        let arena_snap = w.patho.arena.clone();
+        let arena_unpruned_snap = w.patho.arena.has_unpruned_extinct_cached();
+        assert_eq!(arena_unpruned_snap, Some(false));
+        let lysis_snap = w.patho.total_deaths_lysis;
+        let auto_snap = w.patho.total_deaths_autoimmune;
+
+        let direct_err =
+            w.patho
+                .on_host_death_split(host_id, cell, DeathCause::Autoimmune, &mut w.ledger);
+        assert_eq!(direct_err, Err("invalid transfer"));
+        assert_eq!(w.ledger, ledger_snap);
+        assert_eq!(w.patho.hosts, hosts_snap);
+        assert_eq!(w.patho.field, field_snap);
+        assert_eq!(w.patho.arena, arena_snap);
+        assert_eq!(
+            w.patho.arena.has_unpruned_extinct_cached(),
+            arena_unpruned_snap
+        );
+        assert_eq!(w.patho.total_deaths_lysis, lysis_snap);
+        assert_eq!(w.patho.total_deaths_autoimmune, auto_snap);
+
+        let cell_det_before: Vec<i64> = (0..CELLS)
+            .map(|c| w.life.cell_detritus().get(c).copied().unwrap_or(0))
+            .collect();
+        let deaths_before = (
+            w.life.deaths,
+            w.processed_deaths,
+            w.last_step_deaths.len(),
+            w.life.spent_uj,
+        );
+        let fin_err = w.finalize_lethal_patho_deaths(w.tick, vec![(0, DeathCause::Autoimmune)]);
+        assert_eq!(fin_err, Some("invalid transfer"));
+        assert_eq!(
+            w.ledger, ledger_snap,
+            "failed on_host_death_split must roll back Living, Detritus, and Particles atomically"
+        );
+        for c in 0..CELLS {
+            assert_eq!(
+                w.life.cell_detritus().get(c).copied().unwrap_or(0),
+                cell_det_before[c],
+                "cell {c} detritus changed on atomic rollback"
+            );
+        }
+        assert_eq!(w.life.organisms.len(), 1);
+        assert_eq!(w.life.organisms[0].id, host_id);
+        assert_eq!(
+            (
+                w.life.organisms[0].biomass,
+                w.life.organisms[0].body_water_umol,
+                w.life.organisms[0].atp_uj,
+            ),
+            (100, 0, 250)
+        );
+        assert_eq!(
+            (
+                w.life.deaths,
+                w.processed_deaths,
+                w.last_step_deaths.len(),
+                w.life.spent_uj,
+            ),
+            deaths_before
+        );
+        assert_eq!(w.patho.hosts, hosts_snap);
+        assert_eq!(w.patho.field, field_snap);
+        assert_eq!(w.patho.arena, arena_snap);
+        assert_eq!(
+            w.patho.arena.has_unpruned_extinct_cached(),
+            arena_unpruned_snap
+        );
+        assert_eq!(w.patho.total_deaths_lysis, lysis_snap);
+        assert_eq!(w.patho.total_deaths_autoimmune, auto_snap);
+
+        // Case 2: Case-C eviction debit (`10` umol) fits in `Pool::Particles = 15`,
+        // followed by failing `decay` debit (`60` umol) -> complete rollback of cell slots & arena.
+        let mut w3 = World::new(CANONICAL_SEED).unwrap();
+        let live3 = w3.ledger.amount(Pool::Living, Species::Organic);
+        assert!(live3 >= 200);
+        w3.ledger
+            .transfer(Pool::Living, Pool::Detritus, Species::Organic, 200)
+            .unwrap();
+        let mut sids = Vec::with_capacity(sim_patho::MAX_CELL_STRAINS + 1);
+        for k in 0..=sim_patho::MAX_CELL_STRAINS {
+            let s = w3
+                .patho
+                .arena
+                .insert_excised(
+                    w3.tick,
+                    0x1000_u64.wrapping_add(k as u64),
+                    0x2000_u64.wrapping_add(k as u64),
+                    [None, None],
+                )
+                .unwrap();
+            sids.push(s);
+        }
+        for &s in &sids[..sim_patho::MAX_CELL_STRAINS] {
+            w3.patho
+                .field
+                .deposit_from_pool(
+                    Pool::Detritus,
+                    0,
+                    s,
+                    10,
+                    &mut w3.ledger,
+                    Some(&mut w3.patho.arena),
+                )
+                .unwrap();
+        }
+        let s_host = sids[sim_patho::MAX_CELL_STRAINS];
+        let mut h3 = sim_patho::HostPathoState::default();
+        h3.infections[0] = Some(sim_patho::ActiveInfection {
+            strain_id: s_host,
+            load_umol: 80,
+            latent: false,
+            age_ticks: 1,
+        });
+        w3.patho.hosts.insert(999_001, h3);
+        w3.patho.arena.inc_active_hosts(s_host);
+        let p3 = w3.ledger.amount(Pool::Particles, Species::Organic);
+        assert!(p3 >= 15);
+        if p3 > 15 {
+            w3.ledger
+                .transfer(Pool::Particles, Pool::Detritus, Species::Organic, p3 - 15)
+                .unwrap();
+        }
+
+        let led3_snap = w3.ledger.clone();
+        let hosts3_snap = w3.patho.hosts.clone();
+        let field3_snap = w3.patho.field.clone();
+        let arena3_snap = w3.patho.arena.clone();
+        let arena3_unpruned_snap = w3.patho.arena.has_unpruned_extinct_cached();
+        let res3 = w3
+            .patho
+            .on_host_death_split(999_001, 0, DeathCause::Autoimmune, &mut w3.ledger);
+        assert_eq!(res3, Err("invalid transfer"));
+        assert_eq!(w3.ledger, led3_snap);
+        assert_eq!(w3.patho.hosts, hosts3_snap);
+        assert_eq!(w3.patho.field, field3_snap);
+        assert_eq!(w3.patho.arena, arena3_snap);
+        assert_eq!(
+            w3.patho.arena.has_unpruned_extinct_cached(),
+            arena3_unpruned_snap
+        );
+        assert_eq!(w3.patho.total_deaths_lysis, 0);
+        assert_eq!(w3.patho.total_deaths_autoimmune, 0);
+
+        // Cases 3-6: malformed host data (dangling strain_id, non-positive load, overflowing or
+        // negative microbiome) and u64::MAX death-counter overflow must reject before mutating state.
+        let setup_single_host_case = |particles_target: i64| {
+            let mut wc = World::new(CANONICAL_SEED).unwrap();
+            let cur_p = wc.ledger.amount(Pool::Particles, Species::Organic);
+            if cur_p < particles_target {
+                let live_avail = wc.ledger.amount(Pool::Living, Species::Organic);
+                let move_live = (particles_target - cur_p).min(live_avail);
+                if move_live > 0 {
+                    wc.ledger
+                        .transfer(Pool::Living, Pool::Particles, Species::Organic, move_live)
+                        .unwrap();
+                }
+                let rem = particles_target - wc.ledger.amount(Pool::Particles, Species::Organic);
+                if rem > 0 {
+                    wc.ledger
+                        .transfer(Pool::Detritus, Pool::Particles, Species::Organic, rem)
+                        .unwrap();
+                }
+            } else if cur_p > particles_target {
+                wc.ledger
+                    .transfer(
+                        Pool::Particles,
+                        Pool::Detritus,
+                        Species::Organic,
+                        cur_p - particles_target,
+                    )
+                    .unwrap();
+            }
+            let sid = wc
+                .patho
+                .arena
+                .insert_excised(
+                    wc.tick,
+                    0xAAAA_5555_0001_0002,
+                    0x1111_2222_3333_4444,
+                    [None, None],
+                )
+                .unwrap();
+            (wc, sid)
+        };
+
+        // Case 3: dangling nonzero strain_id absent from arena.
+        {
+            let (mut wc, _sid) = setup_single_host_case(25);
+            let mut h = sim_patho::HostPathoState::default();
+            h.infections[0] = Some(sim_patho::ActiveInfection {
+                strain_id: 987_654,
+                load_umol: 25,
+                latent: false,
+                age_ticks: 1,
+            });
+            wc.patho.hosts.insert(888_003, h);
+            let led_s = wc.ledger.clone();
+            let h_s = wc.patho.hosts.clone();
+            let f_s = wc.patho.field.clone();
+            let a_s = wc.patho.arena.clone();
+            let u_s = wc.patho.arena.has_unpruned_extinct_cached();
+            assert_eq!(
+                wc.patho
+                    .on_host_death_split(888_003, 0, DeathCause::ViralLysis, &mut wc.ledger),
+                Err("dangling host strain_id not in arena")
+            );
+            assert_eq!(wc.ledger, led_s);
+            assert_eq!(wc.patho.hosts, h_s);
+            assert_eq!(wc.patho.field, f_s);
+            assert_eq!(wc.patho.arena, a_s);
+            assert_eq!(wc.patho.arena.has_unpruned_extinct_cached(), u_s);
+            assert_eq!(wc.patho.total_deaths_lysis, 0);
+            assert_eq!(
+                wc.patho.audit(&wc.ledger),
+                Err("dangling host strain_id not in arena")
+            );
+            wc.patho.hosts.remove(&888_003);
+            wc.ledger
+                .transfer(Pool::Particles, Pool::Detritus, Species::Organic, 25)
+                .unwrap();
+            assert_eq!(wc.patho.audit(&wc.ledger), Ok(()));
+        }
+
+        // Case 4: negative/non-positive infection load (100 and -10 with 90 particles).
+        {
+            let (mut wc, sid) = setup_single_host_case(90);
+            let mut h = sim_patho::HostPathoState::default();
+            h.infections[0] = Some(sim_patho::ActiveInfection {
+                strain_id: sid,
+                load_umol: 100,
+                latent: false,
+                age_ticks: 1,
+            });
+            h.infections[1] = Some(sim_patho::ActiveInfection {
+                strain_id: sid,
+                load_umol: -10,
+                latent: false,
+                age_ticks: 1,
+            });
+            wc.patho.hosts.insert(888_004, h);
+            wc.patho.arena.inc_active_hosts(sid);
+            wc.patho.arena.inc_active_hosts(sid);
+            let led_s = wc.ledger.clone();
+            let h_s = wc.patho.hosts.clone();
+            let f_s = wc.patho.field.clone();
+            let a_s = wc.patho.arena.clone();
+            let u_s = wc.patho.arena.has_unpruned_extinct_cached();
+            assert_eq!(
+                wc.patho
+                    .on_host_death_split(888_004, 0, DeathCause::Autoimmune, &mut wc.ledger),
+                Err("non-positive active infection load")
+            );
+            assert_eq!(wc.ledger, led_s);
+            assert_eq!(wc.patho.hosts, h_s);
+            assert_eq!(wc.patho.field, f_s);
+            assert_eq!(wc.patho.arena, a_s);
+            assert_eq!(wc.patho.arena.has_unpruned_extinct_cached(), u_s);
+            assert_eq!(wc.patho.total_deaths_autoimmune, 0);
+        }
+
+        // Case 5: overflowing microbiome `[i64::MAX, 1, 0, 0]` and negative slot `[10, -1, 0, 0]`.
+        {
+            let (mut wc, _sid) = setup_single_host_case(50);
+            let mut h = sim_patho::HostPathoState::default();
+            h.microbiome = [(1, i64::MAX), (2, 1), (0, 0), (0, 0)];
+            wc.patho.hosts.insert(888_005, h);
+            let led_s = wc.ledger.clone();
+            let h_s = wc.patho.hosts.clone();
+            let f_s = wc.patho.field.clone();
+            let a_s = wc.patho.arena.clone();
+            let u_s = wc.patho.arena.has_unpruned_extinct_cached();
+            assert_eq!(
+                wc.patho
+                    .on_host_death_split(888_005, 0, DeathCause::Autoimmune, &mut wc.ledger),
+                Err("microbiome mass overflow")
+            );
+            assert_eq!(wc.ledger, led_s);
+            assert_eq!(wc.patho.hosts, h_s);
+            assert_eq!(wc.patho.field, f_s);
+            assert_eq!(wc.patho.arena, a_s);
+            assert_eq!(wc.patho.arena.has_unpruned_extinct_cached(), u_s);
+
+            let mut h_neg = sim_patho::HostPathoState::default();
+            h_neg.microbiome = [(1, 10), (2, -1), (0, 0), (0, 0)];
+            wc.patho.hosts.insert(888_006, h_neg);
+            let h_s2 = wc.patho.hosts.clone();
+            assert_eq!(
+                wc.patho
+                    .on_host_death_split(888_006, 0, DeathCause::Autoimmune, &mut wc.ledger),
+                Err("negative host microbiome mass")
+            );
+            assert_eq!(wc.ledger, led_s);
+            assert_eq!(wc.patho.hosts, h_s2);
+            assert_eq!(wc.patho.field, f_s);
+            assert_eq!(wc.patho.arena, a_s);
+            assert_eq!(wc.patho.arena.has_unpruned_extinct_cached(), u_s);
+        }
+
+        // Case 6: `u64::MAX` death-counter overflow on present & absent host paths.
+        {
+            let (mut wc, sid) = setup_single_host_case(100);
+            wc.patho.total_deaths_autoimmune = u64::MAX;
+            wc.patho.total_deaths_lysis = u64::MAX;
+            let mut h = sim_patho::HostPathoState::default();
+            h.infections[0] = Some(sim_patho::ActiveInfection {
+                strain_id: sid,
+                load_umol: 20,
+                latent: false,
+                age_ticks: 1,
+            });
+            wc.patho.hosts.insert(888_007, h);
+            wc.patho.arena.inc_active_hosts(sid);
+            let led_s = wc.ledger.clone();
+            let h_s = wc.patho.hosts.clone();
+            let f_s = wc.patho.field.clone();
+            let a_s = wc.patho.arena.clone();
+            let u_s = wc.patho.arena.has_unpruned_extinct_cached();
+            assert_eq!(
+                wc.patho
+                    .on_host_death_split(888_007, 0, DeathCause::Autoimmune, &mut wc.ledger),
+                Err("autoimmune death counter overflow")
+            );
+            assert_eq!(
+                wc.patho
+                    .on_host_death_split(999_999, 0, DeathCause::ViralLysis, &mut wc.ledger),
+                Err("lysis death counter overflow")
+            );
+            assert_eq!(wc.ledger, led_s);
+            assert_eq!(wc.patho.hosts, h_s);
+            assert_eq!(wc.patho.field, f_s);
+            assert_eq!(wc.patho.arena, a_s);
+            assert_eq!(wc.patho.arena.has_unpruned_extinct_cached(), u_s);
+            assert_eq!(wc.patho.total_deaths_autoimmune, u64::MAX);
+            assert_eq!(wc.patho.total_deaths_lysis, u64::MAX);
+        }
+    }
+
+    #[test]
+    fn wave21_off_cadence_ramp_thermal_audit_and_due_job_safety() {
+        let assert_full_env_cells_and_hash = |wa: &World, wb: &World, check_patho: bool, label: &str| {
+            assert_eq!(wa.env_buf.len(), CELLS, "{label} wa env len");
+            assert_eq!(wb.env_buf.len(), CELLS, "{label} wb env len");
+            for c in 0..CELLS {
+                let a = &wa.env_buf[c];
+                let b = &wb.env_buf[c];
+                assert_eq!(a.elevation_m.to_bits(), b.elevation_m.to_bits(), "{label} cell {c} elev");
+                assert_eq!(a.sea_level_m.to_bits(), b.sea_level_m.to_bits(), "{label} cell {c} sea");
+                assert_eq!(a.temperature_k.to_bits(), b.temperature_k.to_bits(), "{label} cell {c} temp");
+                assert_eq!(a.vent_temp_k.to_bits(), b.vent_temp_k.to_bits(), "{label} cell {c} vtemp");
+                assert_eq!(a.par.to_bits(), b.par.to_bits(), "{label} cell {c} par");
+                assert_eq!(a.uv_transmittance.to_bits(), b.uv_transmittance.to_bits(), "{label} cell {c} uv");
+                assert_eq!(a.current_uv[0].to_bits(), b.current_uv[0].to_bits(), "{label} cell {c} cu0");
+                assert_eq!(a.current_uv[1].to_bits(), b.current_uv[1].to_bits(), "{label} cell {c} cu1");
+                assert_eq!(a.rain_umol_day, b.rain_umol_day, "{label} cell {c} rain");
+                assert_eq!(a.runoff_umol_day, b.runoff_umol_day, "{label} cell {c} runoff");
+                assert_eq!(a.is_vent, b.is_vent, "{label} cell {c} vent");
+                assert_eq!(a.local_np_norm.to_bits(), b.local_np_norm.to_bits(), "{label} cell {c} npn");
+                assert_eq!(a.ocean_omega.to_bits(), b.ocean_omega.to_bits(), "{label} cell {c} omega");
+                assert_eq!(a.water_viscosity_pas.to_bits(), b.water_viscosity_pas.to_bits(), "{label} cell {c} mu");
+                assert_eq!(a.local_o2_umol, b.local_o2_umol, "{label} cell {c} o2u");
+                assert_eq!(a.local_co2_umol, b.local_co2_umol, "{label} cell {c} co2u");
+                assert_eq!(a.local_h2s_umol, b.local_h2s_umol, "{label} cell {c} h2su");
+                assert_eq!(a.local_np_umol, b.local_np_umol, "{label} cell {c} npu");
+                assert_eq!(a.local_o2_norm.to_bits(), b.local_o2_norm.to_bits(), "{label} cell {c} o2n");
+                assert_eq!(a.local_h2s_norm.to_bits(), b.local_h2s_norm.to_bits(), "{label} cell {c} h2sn");
+                if check_patho {
+                    let pa = &wa.patho_env_buf[c];
+                    let pb = &wb.patho_env_buf[c];
+                    assert_eq!(
+                        pa.uv_transmittance.to_bits(),
+                        pb.uv_transmittance.to_bits(),
+                        "{label} cell {c} patho uv"
+                    );
+                    assert_eq!(
+                        pa.temperature_k.to_bits(),
+                        pb.temperature_k.to_bits(),
+                        "{label} cell {c} patho temp"
+                    );
+                    assert_eq!(
+                        pa.flow_speed_ms.to_bits(),
+                        pb.flow_speed_ms.to_bits(),
+                        "{label} cell {c} patho flow"
+                    );
+                }
+            }
+            assert_eq!(wa.hash().unwrap(), wb.hash().unwrap(), "{label} world hash");
+        };
+
+        // 1. Mid-Cryo-ramp off-cadence `t % 8 == 2` warm vs deserialized parity.
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            w.tick = sim_geo::STRIDE - 1;
+            w.geo.last_tick = w.tick;
+            w.env_full_tick = None;
+            w.step().unwrap(); // launches Routing + Cryo at t = STRIDE
+            let cryo_commit = w
+                .geo
+                .pending_commits()
+                .into_iter()
+                .map(|(_, c)| c)
+                .max()
+                .expect("Cryo commit scheduled");
+            w.tick = cryo_commit - 1;
+            w.geo.last_tick = w.tick;
+            w.step().unwrap(); // commits Cryo (`sea_commit = cryo_commit`), t % 8 == 0
+            assert_eq!(w.tick % 8, 0);
+            w.step().unwrap(); // t % 8 == 1 during Cryo ramp
+            let warm_bytes = bincode::serialize(&w).unwrap();
+            let mut w_deser: World = bincode::deserialize(&warm_bytes).unwrap();
+            w.step().unwrap(); // t % 8 == 2 while Cryo ramp active
+            w_deser.step().unwrap();
+            assert_eq!(w.tick % 8, 2);
+            assert!(!w.geo.is_geom_settled(w.tick));
+            assert_full_env_cells_and_hash(&w, &w_deser, true, "mid_cryo_ramp_t2_warm_vs_deser");
+        }
+
+        // 2. Settled off-cadence `t % 8 == 2` warm vs genuine `bincode::deserialize` parity.
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            w.advance(8).unwrap(); // t = 8, settled
+            w.step().unwrap(); // t = 9 (`t % 8 == 1`)
+            assert!(w.geo.is_geom_settled(w.tick));
+            let warm_bytes = bincode::serialize(&w).unwrap();
+            let mut w_deser: World = bincode::deserialize(&warm_bytes).unwrap();
+            w.step().unwrap(); // t = 10 (`t % 8 == 2`)
+            w_deser.step().unwrap();
+            assert_eq!(w.tick % 8, 2);
+            assert_full_env_cells_and_hash(&w, &w_deser, false, "settled_t10_warm_vs_deser");
+        }
+
+        // 3. `set_local_thermal_offset_k` rejects NaN/inf + propagates offset into terrestrial weather
+        //    + composed `solar_factor` + `ThermalPulse` updates `Life`'s gradient before `t % 8 == 2`.
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            let land_c = (0..CELLS)
+                .find(|&c| w.geo.elevation_m(c, 0) > w.geo.sea_level_m(0) + 0.5)
+                .unwrap_or(0);
+            w.ledger
+                .transfer(Pool::Ocean, Pool::Fresh, Species::Water, 1_000_000)
+                .unwrap();
+            w.life.install_terrestrial_fixture(&mut w.ledger, w.tick, land_c).unwrap();
+            w.advance(9).unwrap(); // t = 9, warm & settled (`t % 8 == 1`)
+            w.set_local_thermal_offset_k(0, f64::NAN);
+            w.set_local_thermal_offset_k(1, f64::INFINITY);
+            assert_eq!(w.audit(), Ok(()));
+            assert_eq!(w.local_thermal_offset_k()[0], 0.0);
+            assert_eq!(w.local_thermal_offset_k()[1], 0.0);
+
+            // Composed edit on warm settled world: mutate `solar_factor`, then apply `ThermalPulse`
+            // on terrestrial cell before quiet `t % 8 == 2`.
+            let par_grad_before = w.life.debug_par_grad_hash();
+            w.geo.solar_factor = 0.55;
+            w.apply_physical_probe(land_c, PhysicalProbeKind::ThermalPulse, 2.0)
+                .unwrap();
+            let snap = bincode::serialize(&w).unwrap();
+            let mut w_deser: World = bincode::deserialize(&snap).unwrap();
+            w.step().unwrap(); // t = 10 (`t % 8 == 2`)
+            w_deser.step().unwrap();
+            let par_grad_after = w.life.debug_par_grad_hash();
+            assert_ne!(
+                par_grad_after, par_grad_before,
+                "composed solar_factor + ThermalPulse must genuinely recompute Life par_grad on next step"
+            );
+            assert_eq!(
+                par_grad_after,
+                w_deser.life.debug_par_grad_hash(),
+                "composed solar_factor + ThermalPulse must refresh Life par_grad identically to cold restore"
+            );
+            let warm_land_t = w.life.debug_land_temp_k().expect("terrestrial organism brain temp");
+            let deser_land_t = w_deser.life.debug_land_temp_k().expect("deser terrestrial temp");
+            assert_eq!(
+                warm_land_t.to_bits(),
+                deser_land_t.to_bits(),
+                "terrestrial brain temperature must match cold deserialized env"
+            );
+            assert_eq!(
+                warm_land_t.to_bits(),
+                w.env_buf[land_c].temperature_k.to_bits(),
+                "terrestrial brain temperature must match ThermalPulse env_buf exactly"
+            );
+        }
+
+        // 4. `World::audit()` rejects inconsistent `geo.ice` or `geo.cell_ice`.
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            w.geo.ice[0] += 1;
+            assert_eq!(w.audit(), Err("band ice partition"));
+        }
+
+        // 5. Due failing `Geo` job preserves pending job, latches `faulted`, and survives `bincode` round-trip.
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            let pools = [
+                Pool::Air,
+                Pool::Ocean,
+                Pool::Fresh,
+                Pool::Ice,
+                Pool::Soil,
+                Pool::Sediment,
+                Pool::Crust,
+                Pool::Mantle,
+                Pool::Living,
+                Pool::Detritus,
+                Pool::Props,
+                Pool::Particles,
+                Pool::Space,
+            ];
+            let mut st = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            for p in pools {
+                for sp in protocol::chemistry::ALL {
+                    st[p as usize][sp as usize] = w.ledger.amount(p, sp);
+                }
+            }
+            let per_band: i64 = 500_000_000_000_000_000;
+            let total_ice_add: i64 = per_band * 6;
+            st[Pool::Ice as usize][Species::Water as usize] += total_ice_add;
+            w.ledger = Ledger::from_stock(st).unwrap();
+            w.initial = w.ledger.totals();
+            for b in (0..sim_geo::mesh::BANDS).step_by(2) {
+                let b_cells: Vec<usize> = (0..CELLS).filter(|&c| mesh().band[c] == b).collect();
+                let last_c = *b_cells.last().unwrap();
+                let b_w: i128 = b_cells.iter().map(|&c| i128::from(mesh().weight[c])).sum();
+                let mut rem = per_band;
+                for &c in &b_cells {
+                    let share = if c == last_c {
+                        rem
+                    } else {
+                        ((i128::from(per_band) * i128::from(mesh().weight[c])) / b_w) as i64
+                    };
+                    w.geo.add_ice_for_test(b, c, share);
+                    rem -= share;
+                }
+            }
+            assert_eq!(w.audit(), Ok(()));
+
+            w.tick = sim_geo::STRIDE - 1;
+            w.geo.last_tick = w.tick;
+            w.step().unwrap(); // launches Cryo job at t = STRIDE
+            let cryo_commit = w
+                .geo
+                .pending_commits()
+                .into_iter()
+                .map(|(_, c)| c)
+                .max()
+                .expect("Cryo commit scheduled");
+            assert!(w.geo.pending_commits().iter().any(|&(_l, c)| c == cryo_commit));
+
+            // First check direct Geo does NOT drop the failing due job.
+            let mut g_only = w.geo.clone();
+            let mut l_only = w.ledger.clone();
+            assert_eq!(
+                g_only.tick_split_l2(cryo_commit, &mut l_only, |_| {}),
+                Err("ice CFL requires over 64 substeps")
+            );
+            assert!(
+                g_only.pending_commits().iter().any(|&(_l, c)| c == cryo_commit),
+                "failing due job must remain queued inside Geo on error"
+            );
+
+            // Now step World to due commit tick: returns error, preserves tick & pending job, latches `faulted`,
+            // and persists `faulted == true` across `bincode` serialization.
+            w.tick = cryo_commit - 1;
+            w.geo.last_tick = w.tick;
+            assert_eq!(w.step(), Err("ice CFL requires over 64 substeps"));
+            assert_eq!(w.tick, cryo_commit - 1);
+            assert!(w.faulted);
+            assert!(w.geo.pending_commits().iter().any(|&(_l, c)| c == cryo_commit));
+            assert_eq!(w.step(), Err("world halted after prior failed step"));
+            assert_eq!(w.audit(), Err("world halted after prior failed step"));
+
+            let encoded = bincode::serialize(&w).unwrap();
+            let mut decoded: World = bincode::deserialize(&encoded).unwrap();
+            assert!(decoded.faulted);
+            assert_eq!(decoded.step(), Err("world halted after prior failed step"));
+            assert_eq!(decoded.audit(), Err("world halted after prior failed step"));
+        }
+    }
+
+    #[test]
+    fn wave23_due_job_atomicity_interband_ice_audit_and_ocean_chem_rev_parity() {
+        // 1. Direct `Geo::tick_split_l2` and `Geo::tick` leave clock, events, weather, jobs, and ledger
+        //    bit-identical when a due job fails alongside coincident live event work and `t % 64 == 0`.
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            let pools = [
+                Pool::Air,
+                Pool::Ocean,
+                Pool::Fresh,
+                Pool::Ice,
+                Pool::Soil,
+                Pool::Sediment,
+                Pool::Crust,
+                Pool::Mantle,
+                Pool::Living,
+                Pool::Detritus,
+                Pool::Props,
+                Pool::Particles,
+                Pool::Space,
+            ];
+            let mut st = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            for p in pools {
+                for sp in protocol::chemistry::ALL {
+                    st[p as usize][sp as usize] = w.ledger.amount(p, sp);
+                }
+            }
+            let per_band: i64 = 500_000_000_000_000_000;
+            st[Pool::Ice as usize][Species::Water as usize] += per_band * 6;
+            w.ledger = Ledger::from_stock(st).unwrap();
+            w.initial = w.ledger.totals();
+            for b in (0..sim_geo::mesh::BANDS).step_by(2) {
+                let b_cells: Vec<usize> = (0..CELLS).filter(|&c| mesh().band[c] == b).collect();
+                let last_c = *b_cells.last().unwrap();
+                let b_w: i128 = b_cells.iter().map(|&c| i128::from(mesh().weight[c])).sum();
+                let mut rem = per_band;
+                for &c in &b_cells {
+                    let share = if c == last_c {
+                        rem
+                    } else {
+                        ((i128::from(per_band) * i128::from(mesh().weight[c])) / b_w) as i64
+                    };
+                    w.geo.add_ice_for_test(b, c, share);
+                    rem -= share;
+                }
+            }
+            assert_eq!(w.audit(), Ok(()));
+
+            w.tick = sim_geo::STRIDE - 1;
+            w.geo.last_tick = w.tick;
+            w.step().unwrap();
+            let cryo_commit = w
+                .geo
+                .pending_commits()
+                .into_iter()
+                .map(|(_, c)| c)
+                .max()
+                .expect("Cryo commit scheduled");
+            assert_eq!(cryo_commit % 64, 0);
+
+            // Inject active event spanning `cryo_commit` + ensure weather enabled.
+            w.geo.events.add_lip(cryo_commit - 128, 12);
+            w.geo.weather_enabled = true;
+            assert!(w.geo.events.has_live_work(cryo_commit));
+
+            let mut g_only = w.geo.clone();
+            let mut l_only = w.ledger.clone();
+            let geo_before = bincode::serialize(&g_only).unwrap();
+            let led_before = bincode::serialize(&l_only).unwrap();
+            let last_tick_before = g_only.last_tick;
+            let elev_rev_before = g_only.elev_rev();
+            let env_rev_before = g_only.env_rev();
+            let l2_key_before = g_only.l2_content_key();
+            let jobs_len_before = g_only.pending_jobs_len();
+
+            let mut l2_called = false;
+            assert_eq!(
+                g_only.tick_split_l2(cryo_commit, &mut l_only, |_| {
+                    l2_called = true;
+                }),
+                Err("ice CFL requires over 64 substeps")
+            );
+            assert!(!l2_called, "on_l2 must not fire before due-job preflight");
+            assert_eq!(g_only.last_tick, last_tick_before);
+            assert_eq!(g_only.elev_rev(), elev_rev_before);
+            assert_eq!(g_only.env_rev(), env_rev_before);
+            assert_eq!(g_only.l2_content_key(), l2_key_before);
+            assert_eq!(g_only.pending_jobs_len(), jobs_len_before);
+            assert_eq!(bincode::serialize(&g_only).unwrap(), geo_before);
+            assert_eq!(bincode::serialize(&l_only).unwrap(), led_before);
+
+            assert_eq!(
+                g_only.tick(cryo_commit, &mut l_only),
+                Err("ice CFL requires over 64 substeps")
+            );
+            assert_eq!(bincode::serialize(&g_only).unwrap(), geo_before);
+            assert_eq!(bincode::serialize(&l_only).unwrap(), led_before);
+        }
+
+        // 2. Per-band cell ice audit catches zero-sum cross-band transfer while globals match.
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            let pools = [
+                Pool::Air,
+                Pool::Ocean,
+                Pool::Fresh,
+                Pool::Ice,
+                Pool::Soil,
+                Pool::Sediment,
+                Pool::Crust,
+                Pool::Mantle,
+                Pool::Living,
+                Pool::Detritus,
+                Pool::Props,
+                Pool::Particles,
+                Pool::Space,
+            ];
+            let mut st = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            for p in pools {
+                for sp in protocol::chemistry::ALL {
+                    st[p as usize][sp as usize] = w.ledger.amount(p, sp);
+                }
+            }
+            st[Pool::Ice as usize][Species::Water as usize] += 1_000;
+            w.ledger = Ledger::from_stock(st).unwrap();
+            w.initial = w.ledger.totals();
+            let c0 = (0..CELLS).find(|&c| mesh().band[c] == 0).unwrap();
+            w.geo.add_ice_for_test(0, c0, 1_000);
+            assert_eq!(w.audit(), Ok(()));
+
+            // Zero-sum inter-band move leaving global `geo.ice` and `cell_ice` sums valid.
+            w.geo.ice[0] -= 1;
+            w.geo.ice[1] += 1;
+            let ice_ledger = i128::from(w.ledger.amount(Pool::Ice, Species::Water));
+            assert_eq!(
+                w.geo.ice.iter().map(|&v| i128::from(v)).sum::<i128>(),
+                ice_ledger
+            );
+            assert_eq!(
+                w.geo.cell_ice().iter().map(|&v| i128::from(v)).sum::<i128>(),
+                ice_ledger
+            );
+            assert_eq!(w.audit(), Err("cell ice partition"));
+        }
+
+        // 3. Conserved `ocean_chem` `*_mut()` edit on warm settled `World` keeps warm vs restored
+        //    `env_buf` and world hash bit-identical across off-cadence `t % 8 == 2`, `1`, and `0`.
+        for (species_idx, settle_ticks, extra_steps) in [
+            (0usize, 9u64, 1u64),  // o2_mut at t=9 -> step to t=10 (`t % 8 == 2`)
+            (1usize, 9u64, 1u64),  // co2_mut at t=9 -> step to t=10
+            (2usize, 9u64, 1u64),  // h2s_mut at t=9 -> step to t=10
+            (3usize, 9u64, 1u64),  // np_mut at t=9 -> step to t=10
+            (0usize, 8u64, 2u64),  // o2_mut at t=8 -> step through t=9 (`t % 8 == 1`) & t=10
+            (0usize, 15u64, 3u64), // o2_mut at t=15 -> step through t=16 (`t % 8 == 0`), 17, 18
+        ] {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            w.advance(settle_ticks).unwrap();
+            let sea = w.geo.sea_level_m(w.tick);
+            let wet: Vec<usize> = (0..CELLS)
+                .filter(|&c| {
+                    w.geo.elevation_m(c, w.tick) < sea - 1.0 && match species_idx {
+                        0 => w.ocean_chem.o2()[c] > 100,
+                        1 => w.ocean_chem.co2()[c] > 100,
+                        2 => w.ocean_chem.h2s()[c] > 10,
+                        _ => w.ocean_chem.np()[c] > 100,
+                    }
+                })
+                .collect();
+            let c0 = wet[0];
+            let c1 = wet[wet.len() - 1];
+            assert_ne!(c0, c1);
+            let delta = match species_idx {
+                0 => (w.ocean_chem.o2()[c0] / 2).max(1),
+                1 => (w.ocean_chem.co2()[c0] / 2).max(1),
+                2 => (w.ocean_chem.h2s()[c0] / 2).max(1),
+                _ => (w.ocean_chem.np()[c0] / 2).max(1),
+            };
+            match species_idx {
+                0 => {
+                    let s = w.ocean_chem.o2_mut();
+                    s[c0] -= delta;
+                    s[c1] += delta;
+                }
+                1 => {
+                    let s = w.ocean_chem.co2_mut();
+                    s[c0] -= delta;
+                    s[c1] += delta;
+                }
+                2 => {
+                    let s = w.ocean_chem.h2s_mut();
+                    s[c0] -= delta;
+                    s[c1] += delta;
+                }
+                _ => {
+                    let s = w.ocean_chem.np_mut();
+                    s[c0] -= delta;
+                    s[c1] += delta;
+                }
+            }
+            assert_eq!(w.audit(), Ok(()));
+
+            let snap = bincode::serialize(&w).unwrap();
+            let mut w_deser: World = bincode::deserialize(&snap).unwrap();
+            for _ in 0..extra_steps {
+                w.step().unwrap();
+                w_deser.step().unwrap();
+                for c in [c0, c1] {
+                    let a = &w.env_buf[c];
+                    let b = &w_deser.env_buf[c];
+                    assert_eq!(a.local_o2_umol, b.local_o2_umol);
+                    assert_eq!(a.local_co2_umol, b.local_co2_umol);
+                    assert_eq!(a.local_h2s_umol, b.local_h2s_umol);
+                    assert_eq!(a.local_np_umol, b.local_np_umol);
+                    assert_eq!(a.local_o2_norm.to_bits(), b.local_o2_norm.to_bits());
+                    assert_eq!(a.local_h2s_norm.to_bits(), b.local_h2s_norm.to_bits());
+                    assert_eq!(a.local_np_norm.to_bits(), b.local_np_norm.to_bits());
+                    assert_eq!(a.ocean_omega.to_bits(), b.ocean_omega.to_bits());
+                }
+                assert_eq!(w.hash().unwrap(), w_deser.hash().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn wave24_ledger_field_env_parity_and_l2_callback_last_tick() {
+        // 1. Exhaustive Ledger::transfer + field.amounts warm-vs-deserialized parity
+        //    including atmospheric O2 UV transmittance across ticks 9->10, 8->9, 15->16.
+        for &(warm_ticks, extra_steps, case_kind) in &[
+            (9u64, 1usize, 0u8), // Air O2 -> Mantle (Astra #1 exact counterexample at t%8==2)
+            (8, 1, 0),           // Air O2 -> Mantle at t%8==1
+            (15, 1, 0),          // Air O2 -> Mantle at t%8==0
+            (9, 1, 1),           // Ocean Cao -> Mantle (carbonate ocean_omega)
+            (9, 1, 2),           // Soil Np -> Ocean (soil_np_total scaling)
+            (9, 1, 3),           // Conserved swap across field.amounts[0..CELLS]
+        ] {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            for _ in 0..warm_ticks {
+                w.step().unwrap();
+            }
+            let mut baseline = w.clone();
+            baseline.step().unwrap();
+            let base_uv = baseline.env_buf[0].uv_transmittance;
+            let base_patho_uv = baseline.patho_env_buf[0].uv_transmittance;
+            let base_omega = baseline.env_buf[0].ocean_omega;
+            let mut check_cell = 0usize;
+            let pre_full_hits = w.env_full_hits;
+            let pre_chem_hits = w.env_chem_only_hits;
+
+            match case_kind {
+                0 => {
+                    let air_o2 = w.ledger.amount(Pool::Air, Species::O2);
+                    assert!(air_o2 > 0);
+                    w.ledger
+                        .transfer(Pool::Air, Pool::Mantle, Species::O2, air_o2)
+                        .unwrap();
+                }
+                1 => {
+                    let cao = w.ledger.amount(Pool::Ocean, Species::Cao) / 2;
+                    assert!(cao > 0);
+                    w.ledger
+                        .transfer(Pool::Ocean, Pool::Mantle, Species::Cao, cao)
+                        .unwrap();
+                }
+                2 => {
+                    let soil_np = (w.ledger.amount(Pool::Soil, Species::Np) / 2).max(1);
+                    w.ledger
+                        .transfer(Pool::Soil, Pool::Mantle, Species::Np, soil_np)
+                        .unwrap();
+                    let mut rem = soil_np;
+                    for v in &mut w.field.amounts {
+                        if rem == 0 {
+                            break;
+                        }
+                        let take = (*v).min(rem);
+                        *v -= take;
+                        rem -= take;
+                    }
+                    assert_eq!(rem, 0);
+                    let src = (0..CELLS).max_by_key(|&c| w.field.amounts[c]).unwrap();
+                    let dst = (0..CELLS)
+                        .find(|&c| c != src && baseline.env_buf[c].local_np_norm < 2.0)
+                        .unwrap();
+                    let take = (w.field.amounts[src] / 40).max(1);
+                    assert!(w.field.amounts[src] >= take && take > 0);
+                    w.field.amounts[src] -= take;
+                    w.field.amounts[dst] += take;
+                    check_cell = dst;
+                }
+                _ => {
+                    let src = (0..CELLS).max_by_key(|&c| w.field.amounts[c]).unwrap();
+                    let dst = (0..CELLS)
+                        .find(|&c| c != src && baseline.env_buf[c].local_np_norm < 2.0)
+                        .unwrap();
+                    let take = (w.field.amounts[src] / 40).max(1);
+                    assert!(w.field.amounts[src] >= take && take > 0);
+                    w.field.amounts[src] -= take;
+                    w.field.amounts[dst] += take;
+                    check_cell = dst;
+                }
+            }
+            assert_eq!(w.audit(), Ok(()));
+
+            let snap = bincode::serialize(&w).unwrap();
+            let mut w_deser: World = bincode::deserialize(&snap).unwrap();
+            for _ in 0..extra_steps {
+                w.step().unwrap();
+                w_deser.step().unwrap();
+                if warm_ticks == 8 && case_kind == 0 {
+                    assert!(w.env_chem_only_hits > pre_chem_hits);
+                } else {
+                    assert!(w.env_full_hits > pre_full_hits);
+                }
+                match case_kind {
+                    0 => {
+                        assert_ne!(
+                            w.env_buf[0].uv_transmittance.to_bits(),
+                            base_uv.to_bits(),
+                            "Air::O2 transfer must update warm env_buf UV transmittance"
+                        );
+                        assert_ne!(
+                            w.patho_env_buf[0].uv_transmittance.to_bits(),
+                            base_patho_uv.to_bits(),
+                            "Air::O2 transfer must update warm patho_env_buf UV transmittance"
+                        );
+                    }
+                    1 => {
+                        assert_ne!(w.env_buf[0].ocean_omega.to_bits(), base_omega.to_bits());
+                    }
+                    2 | 3 => {
+                        assert_ne!(
+                            w.env_buf[check_cell].local_np_norm.to_bits(),
+                            baseline.env_buf[check_cell].local_np_norm.to_bits()
+                        );
+                    }
+                    _ => {}
+                }
+                for c in 0..CELLS {
+                    let a = &w.env_buf[c];
+                    let b = &w_deser.env_buf[c];
+                    assert_eq!(a.uv_transmittance.to_bits(), b.uv_transmittance.to_bits());
+                    assert_eq!(a.ocean_omega.to_bits(), b.ocean_omega.to_bits());
+                    assert_eq!(a.local_np_norm.to_bits(), b.local_np_norm.to_bits());
+                    assert_eq!(
+                        w.patho_env_buf[c].uv_transmittance.to_bits(),
+                        w_deser.patho_env_buf[c].uv_transmittance.to_bits()
+                    );
+                }
+                assert_eq!(w.hash().unwrap(), w_deser.hash().unwrap());
+            }
+        }
+
+        // 2. Geo::tick_split_l2 successful weather callback sees self.last_tick == t (64),
+        //    preserving both failure atomicity (Wave 23) and successful callback semantics (Wave 24).
+        let mut g = Geo::new(CANONICAL_SEED);
+        let stock = sim_geo::recommended_initial_stocks(&g);
+        let mut l = Ledger::from_stock(stock).unwrap();
+        g.weather_enabled = true;
+        for t in 1..64u64 {
+            g.tick(t, &mut l).unwrap();
+        }
+        let mut g_ref = g.clone();
+        let mut l_ref = l.clone();
+        g_ref.tick(64, &mut l_ref).unwrap();
+
+        let mut observed_tick = 0u64;
+        let mut observed_orbital = Vec::new();
+        let mut l2_phase_inside = 0u64;
+        g.tick_split_l2(64, &mut l, |geo_cb| {
+            observed_tick = geo_cb.last_tick;
+            geo_cb.refresh_l2_now(geo_cb.last_tick);
+            observed_orbital = geo_cb.orbital_cells(0, CELLS, &[0.0; CELLS]);
+            l2_phase_inside = geo_cb.l2_phase();
+        })
+        .unwrap();
+        assert_eq!(observed_tick, 64);
+        assert_eq!(l2_phase_inside, 64);
+        assert_eq!(g.last_tick, 64);
+        assert_eq!(g.l2_phase(), 64);
+        let post_orbital = g_ref.orbital_cells(0, CELLS, &[0.0; CELLS]);
+        assert_eq!(observed_orbital.len(), CELLS);
+        assert_eq!(observed_orbital, post_orbital);
+    }
+
+    #[test]
+    fn wave25_patho_i128_audit_patho_uv_and_geo_rollback() {
+        // 1. Astra #1 + siblings: i128 PathoWorld conservation audit rejects 2^64 wrapping sums.
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            assert_eq!(w.audit(), Ok(()));
+            let sid = w
+                .patho
+                .arena
+                .insert_excised(w.tick, 0xAAAA_5555_0001_0002, 0x1111_2222_3333_4444, [None, None])
+                .unwrap();
+
+            // 1a. Microbiome slots summing to 2^64 (wraps to 0 in i64)
+            let mut h_micro = sim_patho::HostPathoState::default();
+            h_micro.microbiome = [(1, i64::MAX), (2, i64::MAX), (3, 2), (0, 0)];
+            w.patho.hosts.insert(999_001, h_micro);
+            assert_eq!(
+                w.patho.audit(&w.ledger),
+                Err("patho Pool::Particles partition mismatch")
+            );
+            assert_eq!(w.audit(), Err("patho Pool::Particles partition mismatch"));
+            w.patho.hosts.remove(&999_001);
+            assert_eq!(w.audit(), Ok(()));
+
+            // 1b. Intracellular infection loads summing to 2^64
+            let mut h_intra = sim_patho::HostPathoState::default();
+            h_intra.infections[0] = Some(sim_patho::ActiveInfection {
+                strain_id: sid,
+                load_umol: i64::MAX,
+                latent: false,
+                age_ticks: 0,
+            });
+            h_intra.infections[1] = Some(sim_patho::ActiveInfection {
+                strain_id: sid,
+                load_umol: i64::MAX,
+                latent: false,
+                age_ticks: 0,
+            });
+            h_intra.infections[2] = Some(sim_patho::ActiveInfection {
+                strain_id: sid,
+                load_umol: 2,
+                latent: false,
+                age_ticks: 0,
+            });
+            w.patho.hosts.insert(999_002, h_intra);
+            assert_eq!(
+                w.patho.audit(&w.ledger),
+                Err("patho Pool::Particles partition mismatch")
+            );
+            assert_eq!(w.audit(), Err("patho Pool::Particles partition mismatch"));
+            w.patho.hosts.remove(&999_002);
+            assert_eq!(w.audit(), Ok(()));
+
+            // 1c. Extracellular field slots across 3 cells summing to 2^64 with total_mass = 0
+            w.patho.field.cells[0][0].strain_id = sid;
+            w.patho.field.cells[0][0].mass_umol = i64::MAX;
+            w.patho.field.cells[1][0].strain_id = sid;
+            w.patho.field.cells[1][0].mass_umol = i64::MAX;
+            w.patho.field.cells[2][0].strain_id = sid;
+            w.patho.field.cells[2][0].mass_umol = 2;
+            assert_eq!(
+                w.patho.field.audit_standalone(&w.ledger),
+                Err("particle field cached mass mismatch")
+            );
+            assert_eq!(
+                w.patho.audit(&w.ledger),
+                Err("particle field cached mass mismatch")
+            );
+            for c in 0..3 {
+                w.patho.field.cells[c][0] = Default::default();
+            }
+            assert_eq!(w.audit(), Ok(()));
+        }
+
+        // 2. Sol #1: off-cadence active LIP consumes Air::O2 inside Geo::tick_split_l2;
+        //    warm patho_env_buf must match deserialized+stepped and freshly refreshed copies.
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            for _ in 0..9 {
+                w.step().unwrap();
+            }
+            w.geo.trigger_lip(9);
+            let air_o2_pre = w.ledger.amount(Pool::Air, Species::O2);
+            let snap_pre10 = bincode::serialize(&w).unwrap();
+            let mut w_deser: World = bincode::deserialize(&snap_pre10).unwrap();
+
+            w.step().unwrap(); // t = 10 (10 % 16 != 0)
+            w_deser.step().unwrap();
+            let air_o2_post = w.ledger.amount(Pool::Air, Species::O2);
+            assert!(air_o2_post < air_o2_pre, "LIP must consume Air::O2 at tick 10");
+
+            let snap_post = bincode::serialize(&w).unwrap();
+            let mut w_fresh: World = bincode::deserialize(&snap_post).unwrap();
+            w_fresh.refresh_env(w.tick);
+
+            for c in 0..CELLS {
+                let a = &w.patho_env_buf[c];
+                let b = &w_deser.patho_env_buf[c];
+                let f = &w_fresh.patho_env_buf[c];
+                assert_eq!(a.uv_transmittance.to_bits(), b.uv_transmittance.to_bits());
+                assert_eq!(a.temperature_k.to_bits(), b.temperature_k.to_bits());
+                assert_eq!(a.flow_speed_ms.to_bits(), b.flow_speed_ms.to_bits());
+                assert_eq!(a.uv_transmittance.to_bits(), f.uv_transmittance.to_bits());
+            }
+            assert_eq!(w.hash().unwrap(), w_deser.hash().unwrap());
+        }
+
+        // 3. Astra #2: Air::O2 -> Mantle -> ThermalPulse -> Mantle -> Air::O2 off-cadence parity.
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            for _ in 0..9 {
+                w.step().unwrap();
+            }
+            let orig_o2 = w.ledger.amount(Pool::Air, Species::O2);
+            assert!(orig_o2 > 100);
+            w.ledger
+                .transfer(Pool::Air, Pool::Mantle, Species::O2, orig_o2)
+                .unwrap();
+            w.apply_physical_probe(0, PhysicalProbeKind::ThermalPulse, 1.0)
+                .unwrap();
+            let depth0 = (w.env_buf[0].sea_level_m - w.env_buf[0].elevation_m).max(0.0);
+            let exp_no_o2_uv = w.geo.uv_transmittance(&w.ledger) * libm::exp(-0.15 * depth0);
+            assert!(
+                (w.patho_env_buf[0].uv_transmittance - exp_no_o2_uv).abs() < 1e-12,
+                "expected no-O2 UV {} got {}",
+                exp_no_o2_uv,
+                w.patho_env_buf[0].uv_transmittance
+            );
+            w.ledger
+                .transfer(Pool::Mantle, Pool::Air, Species::O2, orig_o2)
+                .unwrap();
+            assert_eq!(w.audit(), Ok(()));
+
+            let snap = bincode::serialize(&w).unwrap();
+            let mut w_deser: World = bincode::deserialize(&snap).unwrap();
+            w.step().unwrap(); // t = 10 (off-cadence)
+            w_deser.step().unwrap();
+            let exp_restored_uv = w.geo.uv_transmittance(&w.ledger) * libm::exp(-0.15 * depth0);
+            assert!(
+                (w.patho_env_buf[0].uv_transmittance - exp_restored_uv).abs() < 1e-12,
+                "warm patho_env_buf UV {} != expected restored UV {}",
+                w.patho_env_buf[0].uv_transmittance,
+                exp_restored_uv
+            );
+            assert!(
+                w.patho_env_buf[0].uv_transmittance < exp_no_o2_uv * 0.9,
+                "warm patho_env_buf kept depleted-O2 UV after restoring O2: {} vs {}",
+                w.patho_env_buf[0].uv_transmittance,
+                exp_no_o2_uv
+            );
+            let mut w_fresh: World = bincode::deserialize(&bincode::serialize(&w).unwrap()).unwrap();
+            w_fresh.refresh_env(w.tick);
+            for c in 0..CELLS {
+                let a = &w.patho_env_buf[c];
+                let b = &w_deser.patho_env_buf[c];
+                let f = &w_fresh.patho_env_buf[c];
+                assert_eq!(a.uv_transmittance.to_bits(), b.uv_transmittance.to_bits());
+                assert_eq!(a.temperature_k.to_bits(), b.temperature_k.to_bits());
+                assert_eq!(a.flow_speed_ms.to_bits(), b.flow_speed_ms.to_bits());
+                assert_eq!(a.uv_transmittance.to_bits(), f.uv_transmittance.to_bits());
+            }
+            assert_eq!(w.hash().unwrap(), w_deser.hash().unwrap());
+        }
+
+        // 4. Sol #2: Geo::tick_split_l2(YEAR, ...) rolls back L2/jobs/last_tick on step overflow.
+        {
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Air as usize][Species::Co2 as usize] = i64::MAX;
+            stock[Pool::Mantle as usize][Species::Co2 as usize] = 12;
+            let mut l = Ledger::from_stock(stock).unwrap();
+            let mut g = Geo::new(CANONICAL_SEED);
+            g.weather_enabled = true;
+            let g_bytes_pre = bincode::serialize(&g).unwrap();
+            let l_bytes_pre = bincode::serialize(&l).unwrap();
+            let tick_pre = g.last_tick;
+            let phase_pre = g.l2_phase();
+            let jobs_pre = g.pending_jobs_len();
+
+            let err = g
+                .tick_split_l2(protocol::YEAR, &mut l, |geo_cb| {
+                    geo_cb.refresh_l2_now(geo_cb.last_tick);
+                })
+                .unwrap_err();
+            assert_eq!(err, "overflow");
+            assert_eq!(g.last_tick, tick_pre);
+            assert_eq!(g.l2_phase(), phase_pre);
+            assert_eq!(g.pending_jobs_len(), jobs_pre);
+            assert_eq!(bincode::serialize(&g).unwrap(), g_bytes_pre);
+            assert_eq!(bincode::serialize(&l).unwrap(), l_bytes_pre);
+        }
+
+        // 5. Astra #3: LIP volcanic CO2 succeeds before Air::So2 = i64::MAX overflow;
+        //    tick_split_l2 rolls back both Geo (events + L2) and Ledger bit-for-bit.
+        {
+            let mut g = Geo::new(CANONICAL_SEED);
+            let mut stock = sim_geo::recommended_initial_stocks(&g);
+            stock[Pool::Air as usize][Species::So2 as usize] = i64::MAX;
+            let mut l = Ledger::from_stock(stock).unwrap();
+            g.weather_enabled = true;
+            g.trigger_lip(8);
+            let g_bytes_pre = bincode::serialize(&g).unwrap();
+            let l_bytes_pre = bincode::serialize(&l).unwrap();
+
+            let err = g
+                .tick_split_l2(64, &mut l, |geo_cb| {
+                    geo_cb.refresh_l2_now(geo_cb.last_tick);
+                })
+                .unwrap_err();
+            assert_eq!(err, "overflow");
+            assert_eq!(bincode::serialize(&g).unwrap(), g_bytes_pre);
+            assert_eq!(bincode::serialize(&l).unwrap(), l_bytes_pre);
+        }
+    }
+
+    #[test]
+    fn wave26_astra_w25_remediations() {
+        // 1. Astra #1: Installing a terrestrial fixture after settled tick 8 must advance identically
+        //    on warm t%8==1 chem-only steps and checkpoint-restored cold copies.
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            w.life.mutations_enabled = false;
+            w.advance(8).unwrap();
+            assert_eq!(w.env_full_tick, Some(8));
+            let land_cell = (0..CELLS)
+                .max_by(|&a, &b| {
+                    w.geo
+                        .elevation_m(a, w.tick)
+                        .total_cmp(&w.geo.elevation_m(b, w.tick))
+                })
+                .unwrap_or(0);
+            if w.life.individual_count() >= protocol::FREE_CAP {
+                w.life.organisms.truncate(64);
+            }
+            let cur_t = w.tick;
+            w.ledger
+                .transfer(Pool::Ocean, Pool::Fresh, Species::Water, 1_000_000)
+                .unwrap();
+            w.life
+                .install_terrestrial_fixture(&mut w.ledger, cur_t, land_cell)
+                .unwrap();
+            w.ocean_chem
+                .reconcile_with_ledger(&w.geo, w.tick, &w.ledger);
+            assert!(w.life.terrestrial_cell().is_some());
+            assert_eq!(w.audit(), Ok(()));
+
+            let mut w_cold: World = bincode::deserialize(&bincode::serialize(&w).unwrap()).unwrap();
+            w.step().unwrap();
+            w_cold.step().unwrap();
+            assert!(w.env_chem_only_hits > 0);
+            assert_eq!(w.env_buf.len(), CELLS);
+            for c in 0..CELLS {
+                let a = &w.env_buf[c];
+                let b = &w_cold.env_buf[c];
+                assert_eq!(a.temperature_k.to_bits(), b.temperature_k.to_bits());
+                assert_eq!(a.rain_umol_day, b.rain_umol_day);
+                assert_eq!(a.runoff_umol_day, b.runoff_umol_day);
+                assert_eq!(
+                    w.patho_env_buf[c].uv_transmittance.to_bits(),
+                    w_cold.patho_env_buf[c].uv_transmittance.to_bits()
+                );
+            }
+            let lw = w
+                .life
+                .organisms
+                .iter()
+                .rev()
+                .find_map(|o| o.land.as_ref())
+                .unwrap();
+            let lc = w_cold
+                .life
+                .organisms
+                .iter()
+                .rev()
+                .find_map(|o| o.land.as_ref())
+                .unwrap();
+            assert_eq!(lw.cell_area_m2.to_bits(), lc.cell_area_m2.to_bits());
+            assert_eq!(lw.temperature_k.to_bits(), lc.temperature_k.to_bits());
+            assert_eq!(lw.relative_humidity.to_bits(), lc.relative_humidity.to_bits());
+            assert_eq!(bincode::serialize(&w).unwrap(), bincode::serialize(&w_cold).unwrap());
+            assert_eq!(w.hash().unwrap(), w_cold.hash().unwrap());
+        }
+
+        // 2. Astra #2: Failed on_host_death_split inside finalize_lethal_patho_deaths AND live
+        //    World::step()/step_patho_hosts leaves organism intact, stocks untouched, and patho host retained.
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            w.life.mutations_enabled = false;
+            w.advance(16).unwrap();
+            let sea = w.geo.sea_level_m(w.tick);
+            let c_shelf = (0..CELLS)
+                .filter(|&c| w.geo.site(c, w.tick).unwrap().elevation_m < sea - 0.5)
+                .max_by_key(|&c| w.life.bed_detritus(c))
+                .expect("wet shelf cell");
+            if w.life.bed_detritus(c_shelf) < 48 {
+                let need = 48 - w.life.bed_detritus(c_shelf);
+                let mut moved = 0i64;
+                for o in &mut w.life.organisms {
+                    let avail = (o.biomass - 16).max(0);
+                    let take = avail.min(need - moved);
+                    if take > 0 {
+                        let old_bio = o.biomass;
+                        o.biomass -= take;
+                        o.debit_autotrophic_on_external_loss(old_bio, take);
+                        moved += take;
+                    }
+                    if moved >= need {
+                        break;
+                    }
+                }
+                w.ledger
+                    .transfer(Pool::Living, Pool::Detritus, Species::Organic, moved)
+                    .unwrap();
+                w.life.deposit_bed_detritus(c_shelf, moved);
+            }
+            let elev = w.geo.elevation_m(c_shelf, w.tick);
+            let mut g5 = sim_life::development::anguilliform_swimmer_fixture();
+            g5.loci.retain(|l| l.innovation < 2);
+            g5.loci[0].weights = [-24000, -24000, 28000, 20000, 12000, 8000, 1800, -4500];
+            g5.loci[1].weights[4] = -6000;
+            let fid = w
+                .life
+                .inject_detrital_founder(
+                    &mut w.ledger,
+                    w.tick,
+                    c_shelf,
+                    [0.0, 0.0, elev + 0.02],
+                    g5.clone(),
+                    5,
+                    20,
+                )
+                .unwrap();
+            w.last_registered_host_id = fid;
+            let excess = if let Some(o) = w.life.organisms.iter_mut().find(|o| o.id == fid) {
+                let excess = o.biomass - 12;
+                let old_bio = o.biomass;
+                o.biomass -= excess;
+                o.debit_autotrophic_on_external_loss(old_bio, excess);
+                o.atp_uj = 2_000_000;
+                o.brain.w_reflex = [[0.0; sim_life::brain::N_AFF]; sim_life::brain::N_ACT];
+                o.brain.w_act = [[0.0; sim_life::brain::N_LAT]; sim_life::brain::N_ACT];
+                excess
+            } else {
+                0
+            };
+            if excess > 0 {
+                w.ledger
+                    .transfer(Pool::Living, Pool::Detritus, Species::Organic, excess)
+                    .unwrap();
+                w.life.deposit_bed_detritus(c_shelf, excess);
+            }
+            let mut s_burst =
+                sim_patho::MobileStrain::new_excised(0, 0, !g5.surface_tags[0], 0, [None, None]);
+            s_burst.hijack_rate = 0.20;
+            s_burst.burst_threshold = 20;
+            s_burst.latency_prob = 0.0;
+            let sid = w.patho.arena.insert_custom(s_burst).unwrap();
+            w.patho
+                .inoculate_host(fid, sid, 20, false, Pool::Detritus, &mut w.ledger)
+                .unwrap();
+            w.life.debit_bed_detritus(c_shelf, 20);
+            w.life.set_cell_labile_at(c_shelf, 0);
+            w.patho.total_deaths_lysis = u64::MAX;
+
+            // 2a. Direct finalize_lethal_patho_deaths rollback check.
+            let idx = w.life.organisms.iter().position(|o| o.id == fid).unwrap();
+            let pre_direct_org = (
+                w.life.organisms[idx].biomass,
+                w.life.organisms[idx].body_water_umol,
+                w.life.organisms[idx].atp_uj,
+            );
+            let pre_direct_ledger = bincode::serialize(&w.ledger).unwrap();
+            let pre_direct_deaths = (w.life.deaths, w.processed_deaths, w.last_step_deaths.len());
+            let err_direct = w.finalize_lethal_patho_deaths(w.tick, vec![(idx, DeathCause::ViralLysis)]);
+            assert_eq!(err_direct, Some("lysis death counter overflow"));
+            let idx_after = w.life.organisms.iter().position(|o| o.id == fid).unwrap();
+            assert_eq!(
+                (
+                    w.life.organisms[idx_after].biomass,
+                    w.life.organisms[idx_after].body_water_umol,
+                    w.life.organisms[idx_after].atp_uj,
+                ),
+                pre_direct_org
+            );
+            assert_eq!(bincode::serialize(&w.ledger).unwrap(), pre_direct_ledger);
+            assert_eq!(
+                (w.life.deaths, w.processed_deaths, w.last_step_deaths.len()),
+                pre_direct_deaths
+            );
+            assert!(w.patho.hosts.contains_key(&fid));
+            assert_eq!(w.audit(), Ok(()));
+
+            // 2b. Full step_patho_hosts path triggering real ViralLysis hit against u64::MAX.
+            let mut hit_err = None;
+            let mut pre_host_snap = (0i64, 0i64, 0i64);
+            let mut pre_death_snap = (0u64, 0u64, 0usize);
+            for _ in 0..16 {
+                if let Some(o) = w.life.organisms.iter_mut().find(|o| o.id == fid) {
+                    o.atp_uj = o.atp_uj.max(2_000_000);
+                    pre_host_snap = (o.biomass, o.body_water_umol, o.atp_uj);
+                }
+                pre_death_snap = (w.life.deaths, w.processed_deaths, w.last_step_deaths.len());
+                if let Err(e) = w.step() {
+                    hit_err = Some(e);
+                    break;
+                }
+            }
+            assert_eq!(hit_err, Some("lysis death counter overflow"));
+            assert!(w.faulted);
+            let survived = w.life.organisms.iter().find(|o| o.id == fid).unwrap();
+            assert!(survived.biomass > 0 && survived.biomass <= pre_host_snap.0);
+            assert_eq!(survived.body_water_umol, pre_host_snap.1);
+            assert!(survived.atp_uj > 0);
+            assert!(pre_host_snap.2 > 0);
+            assert!(!w.last_step_deaths.iter().any(|d| d.id == fid));
+            assert_eq!(
+                (w.life.deaths, w.processed_deaths, w.last_step_deaths.len()),
+                pre_death_snap
+            );
+            assert!(w.patho.hosts.get(&fid).is_some_and(|h| h.is_infected()));
+            w.faulted = false;
+            assert_eq!(w.audit(), Ok(()));
+        }
+
+        // 3. Astra #3: Geo::planet_only rolls back on event-free YEAR - 1 -> YEAR step overflow.
+        {
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Air as usize][Species::Co2 as usize] = i64::MAX;
+            stock[Pool::Mantle as usize][Species::Co2 as usize] = 12;
+            let mut l = Ledger::from_stock(stock).unwrap();
+            let mut g = Geo::new(CANONICAL_SEED);
+            g.weather_enabled = true;
+            for step_t in 1..protocol::YEAR {
+                if step_t == protocol::YEAR - 1 {
+                    g.planet_only(&mut l, 0, step_t).unwrap();
+                    break;
+                }
+            }
+            let g_bytes_pre = bincode::serialize(&g).unwrap();
+            let l_bytes_pre = bincode::serialize(&l).unwrap();
+            let err = g
+                .planet_only(&mut l, protocol::YEAR - 1, protocol::YEAR)
+                .unwrap_err();
+            assert_eq!(err, "overflow");
+            assert_eq!(bincode::serialize(&g).unwrap(), g_bytes_pre);
+            assert_eq!(bincode::serialize(&l).unwrap(), l_bytes_pre);
+        }
+
+        // 4. Astra #4: ParticleField::decay_spatial & deposit_from_pool commit atomically on error.
+        {
+            let mut pw = PathoWorld::new(8);
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Detritus as usize][Species::Organic as usize] = i64::MAX - 500;
+            let mut ledger = Ledger::from_stock(stock).unwrap();
+            let mut strain =
+                sim_patho::MobileStrain::new_excised(0, 0, !0xAA55u64, 0, [None, None]);
+            strain.field_mass = 0;
+            let sid = pw.arena.insert_custom(strain).unwrap();
+            pw.field
+                .deposit_from_pool(
+                    Pool::Detritus,
+                    0,
+                    sid,
+                    5_000,
+                    &mut ledger,
+                    Some(&mut pw.arena),
+                )
+                .unwrap();
+            let mut stock_max = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock_max[Pool::Particles as usize][Species::Organic as usize] = 5_000;
+            stock_max[Pool::Detritus as usize][Species::Organic as usize] = i64::MAX;
+            let mut ledger_max = Ledger::from_stock(stock_max).unwrap();
+            let mut deltas = vec![0i64; 8];
+            let env = vec![sim_patho::CellParticleEnv {
+                uv_transmittance: 1.0,
+                temperature_k: 340.0,
+                flow_speed_ms: 0.0,
+            }; 8];
+            let pre_slot = pw.field.cells[0][0];
+            let pre_arena_mass = pw.arena.get(sid).unwrap().field_mass;
+            let pre_total = pw.field.total_mass();
+            let err = pw
+                .field
+                .decay_spatial(
+                    CANONICAL_SEED,
+                    16,
+                    &env,
+                    &mut ledger_max,
+                    Some(&mut pw.arena),
+                    Some(&mut deltas),
+                )
+                .unwrap_err();
+            assert_eq!(err, "overflow");
+            assert_eq!(pw.field.cells[0][0], pre_slot);
+            assert_eq!(pw.arena.get(sid).unwrap().field_mass, pre_arena_mass);
+            assert_eq!(pw.field.total_mass(), pre_total);
+            assert_eq!(deltas, vec![0i64; 8]);
+            assert_eq!(ledger_max.amount(Pool::Particles, Species::Organic), 5_000);
+            assert_eq!(ledger_max.amount(Pool::Detritus, Species::Organic), i64::MAX);
+            assert_eq!(pw.audit(&ledger_max), Ok(()));
+
+            // Sibling check: deposit_from_pool rolls back ledger & leaves slots untouched on Case A & Case B overflow.
+            let mut ov_stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            ov_stock[Pool::Particles as usize][Species::Organic as usize] = 200;
+            ov_stock[Pool::Detritus as usize][Species::Organic as usize] = 100;
+            let mut ov_ledger = Ledger::from_stock(ov_stock).unwrap();
+            let mut ov_field = sim_patho::ParticleField::new(4);
+            ov_field.cells[0][0] = sim_patho::CellParticleSlot {
+                strain_id: 1,
+                mass_umol: i64::MAX - 10,
+            };
+            ov_field.total_mass = i64::MAX - 10;
+            let pre_ov_ledger = bincode::serialize(&ov_ledger).unwrap();
+            let err_case_a = ov_field
+                .deposit_from_pool(Pool::Detritus, 0, 1, 20, &mut ov_ledger, None)
+                .unwrap_err();
+            assert_eq!(err_case_a, "particle slot overflow");
+            assert_eq!(ov_field.cells[0][0].mass_umol, i64::MAX - 10);
+            assert_eq!(bincode::serialize(&ov_ledger).unwrap(), pre_ov_ledger);
+
+            let err_case_b = ov_field
+                .deposit_from_pool(Pool::Detritus, 1, 2, 20, &mut ov_ledger, None)
+                .unwrap_err();
+            assert_eq!(err_case_b, "particle field mass overflow");
+            assert_eq!(ov_field.cells[1][0].strain_id, 0);
+            assert_eq!(ov_field.total_mass, i64::MAX - 10);
+            assert_eq!(bincode::serialize(&ov_ledger).unwrap(), pre_ov_ledger);
+        }
+
+        // 5. Astra #5: Re-registering an existing child_id must not debit parent microbiome.
+        {
+            let mut pw = PathoWorld::new(4);
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Detritus as usize][Species::Organic as usize] = 100;
+            let mut ledger = Ledger::from_stock(stock).unwrap();
+            pw.register_offspring(10, None, CANONICAL_SEED, 0);
+            pw.colonize_microbiome(10, 1, 8, Pool::Detritus, &mut ledger)
+                .unwrap();
+            pw.register_offspring(20, Some(10), CANONICAL_SEED, 1);
+            assert_eq!(pw.hosts.get(&10).unwrap().microbiome_mass_i128(), 6);
+            assert_eq!(pw.hosts.get(&20).unwrap().microbiome_mass_i128(), 2);
+            // Re-register existing child 20 with parent 10: must be a no-op with zero loss.
+            pw.register_offspring(20, Some(10), CANONICAL_SEED, 2);
+            assert_eq!(pw.hosts.get(&10).unwrap().microbiome_mass_i128(), 6);
+            assert_eq!(pw.hosts.get(&20).unwrap().microbiome_mass_i128(), 2);
+            assert_eq!(pw.audit(&ledger), Ok(()));
+        }
+
+        // 6. Astra #6: Sparse [0, funded, 0, ...] and unsorted slots rejected by audit_slots/audit.
+        {
+            let mut pw = PathoWorld::new(4);
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Particles as usize][Species::Organic as usize] = 100;
+            let ledger = Ledger::from_stock(stock).unwrap();
+            pw.field.cells[0][1] = sim_patho::CellParticleSlot {
+                strain_id: 1,
+                mass_umol: 100,
+            };
+            pw.field.total_mass = 100;
+            assert_eq!(pw.field.audit_slots(), Err("unsorted particle cell slots"));
+            assert_eq!(pw.audit(&ledger), Err("unsorted particle cell slots"));
+
+            pw.field.cells[0][0] = sim_patho::CellParticleSlot {
+                strain_id: 2,
+                mass_umol: 40,
+            };
+            pw.field.cells[0][1] = sim_patho::CellParticleSlot {
+                strain_id: 1,
+                mass_umol: 60,
+            };
+            assert_eq!(pw.field.audit_slots(), Err("unsorted particle cell slots"));
+        }
+    }
+
+    #[test]
+    fn wave29_triple_precheck_remediations() {
+        // 1. Astra #1: `patho_clade_log` (`#[serde(skip)]`) must never diverge warm vs restored
+        //    worlds when host 1 bursts into a cell sharing a CleanIdle neighbor.
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            w.life.mutations_enabled = false;
+            w.advance(16).unwrap();
+            let sea = w.geo.sea_level_m(w.tick);
+            let c_shelf = (0..CELLS)
+                .filter(|&c| w.geo.site(c, w.tick).unwrap().elevation_m < sea - 0.5)
+                .max_by_key(|&c| w.life.bed_detritus(c))
+                .expect("wet shelf cell");
+            if w.life.bed_detritus(c_shelf) < 80 {
+                let need = 80 - w.life.bed_detritus(c_shelf);
+                let mut moved = 0i64;
+                for o in &mut w.life.organisms {
+                    let avail = (o.biomass - 16).max(0);
+                    let take = avail.min(need - moved);
+                    if take > 0 {
+                        let old_bio = o.biomass;
+                        o.biomass -= take;
+                        o.debit_autotrophic_on_external_loss(old_bio, take);
+                        moved += take;
+                    }
+                    if moved >= need {
+                        break;
+                    }
+                }
+                w.ledger
+                    .transfer(Pool::Living, Pool::Detritus, Species::Organic, moved)
+                    .unwrap();
+                w.life.deposit_bed_detritus(c_shelf, moved);
+            }
+            let elev = w.geo.elevation_m(c_shelf, w.tick);
+            let g_fit = sim_life::development::anguilliform_swimmer_fixture();
+            let id_burst = w
+                .life
+                .inject_detrital_founder(
+                    &mut w.ledger,
+                    w.tick,
+                    c_shelf,
+                    [0.0, 0.0, elev + 0.02],
+                    g_fit.clone(),
+                    5,
+                    20,
+                )
+                .unwrap();
+            let id_clean = w
+                .life
+                .inject_detrital_founder(
+                    &mut w.ledger,
+                    w.tick,
+                    c_shelf,
+                    [0.0, 0.0, elev + 0.02],
+                    g_fit.clone(),
+                    5,
+                    20,
+                )
+                .unwrap();
+            w.last_registered_host_id = id_clean;
+            let mut s_burst =
+                sim_patho::MobileStrain::new_excised(0, 0, !g_fit.surface_tags[0], 0, [None, None]);
+            s_burst.hijack_rate = 0.25;
+            s_burst.burst_threshold = 20;
+            s_burst.latency_prob = 0.0;
+            let sid = w.patho.arena.insert_custom(s_burst).unwrap();
+            w.patho
+                .inoculate_host(id_burst, sid, 20, false, Pool::Detritus, &mut w.ledger)
+                .unwrap();
+            w.life.debit_bed_detritus(c_shelf, 20);
+            w.patho.register_offspring(id_clean, None, CANONICAL_SEED, w.tick);
+            for o in &mut w.life.organisms {
+                if o.id == id_burst || o.id == id_clean {
+                    o.atp_uj = o.atp_uj.max(2_000_000);
+                }
+            }
+
+            let mut w_log: World = bincode::deserialize(&bincode::serialize(&w).unwrap()).unwrap();
+            w_log.patho_clade_log = Some(BTreeMap::new());
+            for _ in 0..32 {
+                w.step().unwrap();
+                w_log.step().unwrap();
+                assert_eq!(w.hash().unwrap(), w_log.hash().unwrap());
+                if w_log.patho.total_bursts > 0 {
+                    break;
+                }
+            }
+            assert!(w_log.patho.total_bursts > 0);
+            assert_eq!(w.hash().unwrap(), w_log.hash().unwrap());
+        }
+
+        // 2. Astra #2: Direct `step_patho_hosts` failure on live ViralLysis restores ALL mutated
+        //    world slices byte-for-bit and preserves `w.audit() == Ok(())`.
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            w.life.mutations_enabled = false;
+            w.advance(16).unwrap();
+            let sea = w.geo.sea_level_m(w.tick);
+            let c_shelf = (0..CELLS)
+                .filter(|&c| w.geo.site(c, w.tick).unwrap().elevation_m < sea - 0.5)
+                .max_by_key(|&c| w.life.bed_detritus(c))
+                .expect("wet shelf cell");
+            if w.life.bed_detritus(c_shelf) < 40 {
+                let need = 40 - w.life.bed_detritus(c_shelf);
+                let mut moved = 0i64;
+                for o in &mut w.life.organisms {
+                    let avail = (o.biomass - 16).max(0);
+                    let take = avail.min(need - moved);
+                    if take > 0 {
+                        let old_bio = o.biomass;
+                        o.biomass -= take;
+                        o.debit_autotrophic_on_external_loss(old_bio, take);
+                        moved += take;
+                    }
+                    if moved >= need {
+                        break;
+                    }
+                }
+                w.ledger
+                    .transfer(Pool::Living, Pool::Detritus, Species::Organic, moved)
+                    .unwrap();
+                w.life.deposit_bed_detritus(c_shelf, moved);
+            }
+            let elev = w.geo.elevation_m(c_shelf, w.tick);
+            let g_fit = sim_life::development::anguilliform_swimmer_fixture();
+            let fid = w
+                .life
+                .inject_detrital_founder(
+                    &mut w.ledger,
+                    w.tick,
+                    c_shelf,
+                    [0.0, 0.0, elev + 0.02],
+                    g_fit.clone(),
+                    5,
+                    20,
+                )
+                .unwrap();
+            w.last_registered_host_id = fid;
+            let mut s_burst =
+                sim_patho::MobileStrain::new_excised(0, 0, !g_fit.surface_tags[0], 0, [None, None]);
+            s_burst.hijack_rate = 0.25;
+            s_burst.burst_threshold = 20;
+            s_burst.latency_prob = 0.0;
+            let sid = w.patho.arena.insert_custom(s_burst).unwrap();
+            w.patho
+                .inoculate_host(fid, sid, 20, false, Pool::Detritus, &mut w.ledger)
+                .unwrap();
+            w.life.debit_bed_detritus(c_shelf, 20);
+            if let Some(o) = w.life.organisms.iter_mut().find(|o| o.id == fid) {
+                o.atp_uj = o.atp_uj.max(2_000_000);
+                o.damage = 0.8;
+            }
+            w.patho.total_deaths_lysis = u64::MAX;
+            let snap_life = bincode::serialize(&w.life).unwrap();
+            let snap_patho = bincode::serialize(&w.patho).unwrap();
+            let snap_ledger = bincode::serialize(&w.ledger).unwrap();
+            let snap_geo = bincode::serialize(&w.geo).unwrap();
+            let snap_proc = w.processed_deaths;
+            let snap_last = bincode::serialize(&w.last_step_deaths).unwrap();
+            let snap_runs = w.patho_host_updates_run;
+
+            let err = w.step_patho_hosts(w.tick + PATHO_HOST_CADENCE_TICKS).unwrap_err();
+            assert_eq!(err, "lysis death counter overflow");
+            assert_eq!(bincode::serialize(&w.life).unwrap(), snap_life);
+            assert_eq!(bincode::serialize(&w.patho).unwrap(), snap_patho);
+            assert_eq!(bincode::serialize(&w.ledger).unwrap(), snap_ledger);
+            assert_eq!(bincode::serialize(&w.geo).unwrap(), snap_geo);
+            assert_eq!(w.processed_deaths, snap_proc);
+            assert_eq!(bincode::serialize(&w.last_step_deaths).unwrap(), snap_last);
+            assert_eq!(w.patho_host_updates_run, snap_runs);
+            assert_eq!(w.audit(), Ok(()));
+        }
+
+        // 3 & 4. Astra #3 & #4: `finalize_lethal_patho_deaths` preserves terrestrial bystander with
+        //        `land.water_umol > 0` even when its other stocks are 0, and rejects `spent_uj`
+        //        overflow prior to mutating ledger/patho/organism stocks.
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            w.life.mutations_enabled = false;
+            let cur_t = w.tick;
+            let land_cell = (0..CELLS)
+                .max_by(|&a, &b| {
+                    w.geo
+                        .elevation_m(a, cur_t)
+                        .total_cmp(&w.geo.elevation_m(b, cur_t))
+                })
+                .unwrap_or(0);
+            w.ledger
+                .transfer(Pool::Ocean, Pool::Fresh, Species::Water, 1_000_000)
+                .unwrap();
+            let tid = w
+                .life
+                .install_terrestrial_fixture(&mut w.ledger, cur_t, land_cell)
+                .unwrap();
+            let tid_idx = w.life.organisms.iter().position(|o| o.id == tid).unwrap();
+            let (t_bio, t_wat) = {
+                let o = &mut w.life.organisms[tid_idx];
+                let b = o.biomass;
+                let bw = o.body_water_umol;
+                o.biomass = 0;
+                *o.autotrophic_stock_mut() = 0.0;
+                o.body_water_umol = 0;
+                o.atp_uj = 0;
+                (b, bw)
+            };
+            if t_bio > 0 {
+                w.ledger
+                    .transfer(Pool::Living, Pool::Detritus, Species::Organic, t_bio)
+                    .unwrap();
+                w.life.deposit_bed_detritus(land_cell, t_bio);
+            }
+            if t_wat > 0 {
+                w.ledger
+                    .transfer(Pool::Living, Pool::Fresh, Species::Water, t_wat)
+                    .unwrap();
+            }
+            w.ocean_chem.reconcile_with_ledger(&w.geo, w.tick, &w.ledger);
+            assert!(
+                w.life.organisms[tid_idx]
+                    .land
+                    .as_ref()
+                    .is_some_and(|l| l.water_umol > 0)
+            );
+            assert_eq!(w.audit(), Ok(()));
+
+            let target_idx = w.life.organisms.iter().position(|o| o.id != tid).unwrap();
+            let target_id = w.life.organisms[target_idx].id;
+
+            // Check spent_uj overflow rollback first (Astra #4).
+            let orig_spent = w.life.spent_uj;
+            w.life.spent_uj = i128::MAX;
+            w.life.organisms[target_idx].atp_uj = w.life.organisms[target_idx].atp_uj.max(1);
+            let pre_l = bincode::serialize(&w.ledger).unwrap();
+            let err_atp = w.finalize_lethal_patho_deaths(
+                w.tick,
+                vec![(target_idx, DeathCause::ViralLysis)],
+            );
+            assert_eq!(err_atp, Some("energy counter overflow"));
+            assert_eq!(w.life.spent_uj, i128::MAX);
+            assert_eq!(bincode::serialize(&w.ledger).unwrap(), pre_l);
+            assert!(w.life.organisms.iter().any(|o| o.id == tid));
+            assert!(w.life.organisms.iter().any(|o| o.id == target_id));
+            w.life.spent_uj = orig_spent;
+            assert_eq!(w.audit(), Ok(()));
+
+            // Succeeding finalization on `target` must still preserve terrestrial bystander `tid` (Astra #3).
+            let target_idx2 = w.life.organisms.iter().position(|o| o.id == target_id).unwrap();
+            assert_eq!(
+                w.finalize_lethal_patho_deaths(
+                    w.tick,
+                    vec![(target_idx2, DeathCause::Autoimmune)],
+                ),
+                None
+            );
+            assert!(w.life.organisms.iter().any(|o| o.id == tid));
+            assert!(!w.life.organisms.iter().any(|o| o.id == target_id));
+            assert_eq!(w.audit(), Ok(()));
+        }
+
+        // 5. Astra #5 / Sol #4: `process_new_deaths` restores queued un-processed deaths in order on error.
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            let fossil = w.life.organisms[0].fossil_summary(w.tick, false);
+            let sids = w.seed_viral_strains(1).unwrap();
+            assert!(!sids.is_empty());
+            let mut host_ids: Vec<u64> = w.patho.hosts.keys().copied().collect();
+            host_ids.sort_unstable();
+            let fail_id = *host_ids.first().unwrap();
+            let second_id = fail_id + 10_000;
+            let mk_rec = |id: u64, tick: u64| sim_life::DeathRecord {
+                tick,
+                id,
+                cell: 0,
+                cause: DeathCause::Predation,
+                biomass: 0,
+                mineral_fraction: 0.0,
+                fossil: fossil.clone(),
+                fixed: 0,
+                ingested: 0,
+                oxidized: 0,
+                fermented: 0,
+            };
+
+            // 5a. Failure on first death preserves both in order without bumping `processed_deaths`.
+            let part_all = w.ledger.amount(Pool::Particles, Species::Organic);
+            w.ledger
+                .transfer(Pool::Particles, Pool::Detritus, Species::Organic, part_all)
+                .unwrap();
+            w.life.pending_deaths = vec![mk_rec(fail_id, w.tick), mk_rec(second_id, w.tick)];
+            w.life.deaths = w.processed_deaths + 2;
+            let pre_proc = w.processed_deaths;
+            let err_first = w.process_new_deaths().unwrap_err();
+            assert_eq!(err_first, "invalid transfer");
+            assert_eq!(w.processed_deaths, pre_proc);
+            assert_eq!(w.life.pending_deaths.len(), 2);
+            assert_eq!(w.life.pending_deaths[0].id, fail_id);
+            assert_eq!(w.life.pending_deaths[1].id, second_id);
+
+            // 5b. Strengthened in Wave 33 (Sol W32 #1): clean first death followed by failing
+            // second death rolls back the entire batch atomically and retains both [second_id, fail_id] in order.
+            w.life.pending_deaths = vec![mk_rec(second_id, w.tick), mk_rec(fail_id, w.tick)];
+            let pre_patho = w.patho.clone();
+            let pre_ledger = w.ledger.clone();
+            let pre_last_deaths = w.last_step_deaths.len();
+            let pre_det = w.life.cell_detritus()[0];
+            let pre_core = w.geo.drill_core(0);
+            let err_second = w.process_new_deaths().unwrap_err();
+            assert_eq!(err_second, "invalid transfer");
+            assert_eq!(w.processed_deaths, pre_proc);
+            assert_eq!(w.life.pending_deaths.len(), 2);
+            assert_eq!(w.life.pending_deaths[0].id, second_id);
+            assert_eq!(w.life.pending_deaths[1].id, fail_id);
+            assert_eq!(w.patho, pre_patho);
+            assert_eq!(w.ledger, pre_ledger);
+            assert_eq!(w.last_step_deaths.len(), pre_last_deaths);
+            assert_eq!(w.life.cell_detritus()[0], pre_det);
+            assert_eq!(w.geo.drill_core(0), pre_core);
+        }
+
+        // 6. Astra #6 / Sol #1 / Carbon #3: `ParticleField::transport_spatial` rolls back on eviction overflow.
+        {
+            let mut arena = sim_patho::StrainArena::new();
+            let mut field = sim_patho::ParticleField::new(2);
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Particles as usize][Species::Organic as usize] = 18;
+            stock[Pool::Detritus as usize][Species::Organic as usize] = i64::MAX;
+            let mut ledger = Ledger::from_stock(stock).unwrap();
+            for s in 1..=8u32 {
+                let mut ms = sim_patho::MobileStrain::new_excised(0, 0, s as u64, 0, [None, None]);
+                ms.field_mass = 0;
+                let sid = arena.insert_custom(ms).unwrap();
+                assert_eq!(sid, s);
+                field.deposit_particles(1, sid, 1, &mut ledger, Some(&mut arena)).unwrap();
+            }
+            let mut ms9 = sim_patho::MobileStrain::new_excised(0, 0, 99, 0, [None, None]);
+            ms9.field_mass = 0;
+            let sid9 = arena.insert_custom(ms9).unwrap();
+            field.deposit_particles(0, sid9, 10, &mut ledger, Some(&mut arena)).unwrap();
+
+            let neighbors = vec![vec![1], vec![0]];
+            let mut deltas = vec![0i64; 2];
+            let pre_cells = field.cells.clone();
+            let pre_total = field.total_mass;
+            let pre_ov = field.total_overflow_detritus;
+            let pre_arena = arena.clone();
+            let pre_ledger = ledger.clone();
+            let err = field
+                .transport_spatial(
+                    &neighbors,
+                    0.35,
+                    |_, _| 0.0,
+                    &mut ledger,
+                    Some(&mut arena),
+                    Some(&mut deltas),
+                )
+                .unwrap_err();
+            assert_eq!(err, "overflow");
+            assert_eq!(field.cells, pre_cells);
+            assert_eq!(field.total_mass, pre_total);
+            assert_eq!(field.total_overflow_detritus, pre_ov);
+            assert_eq!(arena, pre_arena);
+            assert_eq!(ledger, pre_ledger);
+            assert_eq!(deltas, vec![0i64; 2]);
+            assert_eq!(field.audit_standalone(&ledger), Ok(()));
+        }
+
+        // 7 & 8. Astra #7/#8, Sol #2/#3, Carbon #1/#2: reject `Pool::Particles` self-transfers, guard
+        //        `colonize_microbiome` overflow & absent host insertion, and roll back failed excision.
+        {
+            let mut pw = PathoWorld::new(4);
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Particles as usize][Species::Organic as usize] = 10;
+            stock[Pool::Living as usize][Species::Organic as usize] = 100;
+            stock[Pool::Detritus as usize][Species::Organic as usize] = 100;
+            let mut ledger = Ledger::from_stock(stock).unwrap();
+            let sid = pw
+                .arena
+                .insert_excised(0, 0x1234_5678, 0, [None, None])
+                .unwrap();
+            pw.field
+                .deposit_particles(0, sid, 10, &mut ledger, Some(&mut pw.arena))
+                .unwrap();
+
+            assert_eq!(
+                pw.field.deposit_from_pool(
+                    Pool::Particles,
+                    1,
+                    sid,
+                    1,
+                    &mut ledger,
+                    Some(&mut pw.arena),
+                ),
+                Err("cannot fund particle deposit from Pool::Particles")
+            );
+            assert_eq!(
+                pw.colonize_microbiome(700, 1, 1, Pool::Particles, &mut ledger),
+                Err("cannot fund microbiome from Pool::Particles")
+            );
+            assert_eq!(
+                pw.inoculate_host(700, sid, 1, false, Pool::Particles, &mut ledger),
+                Err("cannot fund inoculation from Pool::Particles")
+            );
+            assert!(!pw.hosts.contains_key(&700));
+
+            // Microbiome overflow on existing host before transfer.
+            pw.colonize_microbiome(701, 1, 5, Pool::Detritus, &mut ledger).unwrap();
+            pw.hosts.get_mut(&701).unwrap().microbiome[0] = (1, i64::MAX - 5);
+            let pre_l_det = ledger.amount(Pool::Detritus, Species::Organic);
+            assert_eq!(
+                pw.colonize_microbiome(701, 1, 10, Pool::Detritus, &mut ledger),
+                Err("microbiome overflow")
+            );
+            assert_eq!(ledger.amount(Pool::Detritus, Species::Organic), pre_l_det);
+            assert_eq!(pw.hosts.get(&701).unwrap().microbiome[0], (1, i64::MAX - 5));
+
+            // Unfunded colonization/inoculation must not register absent hosts.
+            ledger
+                .transfer(Pool::Detritus, Pool::Crust, Species::Organic, ledger.amount(Pool::Detritus, Species::Organic))
+                .unwrap();
+            assert_eq!(
+                pw.colonize_microbiome(702, 1, 5, Pool::Detritus, &mut ledger),
+                Err("invalid transfer")
+            );
+            assert_eq!(
+                pw.inoculate_host(703, sid, 5, false, Pool::Detritus, &mut ledger),
+                Err("invalid transfer")
+            );
+            assert!(!pw.hosts.contains_key(&702));
+            assert!(!pw.hosts.contains_key(&703));
+
+            // Failed excision rolls back `arena`, `ledger`, and `host_biomass` (unfunded AND Case C).
+            let g_fit = sim_life::development::anguilliform_swimmer_fixture();
+            let mut host_bio = 50i64;
+            let empty_living = ledger.amount(Pool::Living, Species::Organic);
+            ledger
+                .transfer(Pool::Living, Pool::Crust, Species::Organic, empty_living)
+                .unwrap();
+            let snap_arena = pw.arena.clone();
+            let snap_led = ledger.clone();
+            assert_eq!(
+                pw.seed_excision_from_host_spatial(
+                    CANONICAL_SEED,
+                    1,
+                    800,
+                    0,
+                    &g_fit,
+                    &mut host_bio,
+                    EXCISE_MASS_UMOL,
+                    &mut ledger,
+                ),
+                Err("invalid transfer")
+            );
+            assert_eq!(pw.arena, snap_arena);
+            assert_eq!(ledger, snap_led);
+            assert_eq!(host_bio, 50);
+
+            let mut pw_full = PathoWorld::new(2);
+            let mut full_stock =
+                [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            full_stock[Pool::Living as usize][Species::Organic as usize] = 50;
+            full_stock[Pool::Particles as usize][Species::Organic as usize] = 8;
+            full_stock[Pool::Detritus as usize][Species::Organic as usize] = i64::MAX;
+            let mut full_led = Ledger::from_stock(full_stock).unwrap();
+            for s in 1..=8u64 {
+                let id_s = pw_full.arena.insert_excised(0, s, 0, [None, None]).unwrap();
+                pw_full
+                    .field
+                    .deposit_particles(0, id_s, 1, &mut full_led, Some(&mut pw_full.arena))
+                    .unwrap();
+            }
+            let snap_a2 = pw_full.arena.clone();
+            let snap_f2 = pw_full.field.clone();
+            let snap_l2 = full_led.clone();
+            assert_eq!(
+                pw_full.seed_excision_from_host_spatial(
+                    CANONICAL_SEED,
+                    1,
+                    801,
+                    0,
+                    &g_fit,
+                    &mut host_bio,
+                    4,
+                    &mut full_led,
+                ),
+                Err("overflow")
+            );
+            assert_eq!(pw_full.arena, snap_a2);
+            assert_eq!(pw_full.field, snap_f2);
+            assert_eq!(full_led, snap_l2);
+            assert_eq!(host_bio, 50);
+            assert_eq!(pw_full.audit(&full_led), Ok(()));
+        }
+
+        // 9. Carbon #4: `step_host_with_source_options` rolls back burst rupture & clearance debris overflow.
+        {
+            let g_fit = sim_life::development::anguilliform_swimmer_fixture();
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Living as usize][Species::Organic as usize] = 30;
+            stock[Pool::Particles as usize][Species::Organic as usize] = 20;
+            stock[Pool::Detritus as usize][Species::Organic as usize] = i64::MAX;
+            let mut ledger = Ledger::from_stock(stock).unwrap();
+            let mut pw = PathoWorld::new(4);
+            let mut strain =
+                sim_patho::MobileStrain::new_excised(0, 0, !g_fit.surface_tags[0], 0, [None, None]);
+            strain.burst_threshold = 20;
+            strain.hijack_rate = 0.0;
+            strain.latency_prob = 0.0;
+            let sid = pw.arena.insert_custom(strain).unwrap();
+            let mut hs = sim_patho::HostPathoState::default();
+            hs.infections[0] = Some(sim_patho::ActiveInfection {
+                strain_id: sid,
+                load_umol: 20,
+                latent: false,
+                age_ticks: 10,
+            });
+            pw.hosts.insert(901, hs);
+            pw.arena.inc_active_hosts(sid);
+
+            let snap_pw = pw.clone();
+            let snap_led = ledger.clone();
+            let mut genome = g_fit.clone();
+            let mut bio = 30i64;
+            let mut atp = 100.0f64;
+            let mut ctx = HostContext {
+                host_id: 901,
+                cell: 0,
+                genome: &mut genome,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.2,
+                uv_transmittance: 0.1,
+            };
+            let err_burst = pw
+                .step_host_with_source_options(CANONICAL_SEED, 1, &mut ctx, None, false, &mut ledger)
+                .unwrap_err();
+            assert_eq!(err_burst, "overflow");
+            assert_eq!(pw, snap_pw);
+            assert_eq!(ledger, snap_led);
+            assert_eq!(bio, 30);
+            assert_eq!(atp.to_bits(), 100.0f64.to_bits());
+            assert_eq!(pw.audit(&ledger), Ok(()));
+
+            // Clearance debris transfer failure rolls back `Particles -> Living` recycle & `host_state`.
+            let mut pw_c = PathoWorld::new(4);
+            let mut sc = sim_patho::MobileStrain::new_excised(0, 0, !g_fit.surface_tags[0], 0, [None, None]);
+            sc.burst_threshold = 100;
+            sc.hijack_rate = 0.0;
+            sc.latency_prob = 0.0;
+            let sid_c = pw_c.arena.insert_custom(sc).unwrap();
+            let mut hs_c = sim_patho::HostPathoState::default();
+            hs_c.infections[0] = Some(sim_patho::ActiveInfection {
+                strain_id: sid_c,
+                load_umol: 10,
+                latent: false,
+                age_ticks: 28,
+            });
+            pw_c.hosts.insert(902, hs_c);
+            pw_c.arena.inc_active_hosts(sid_c);
+            let mut stock_c = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock_c[Pool::Living as usize][Species::Organic as usize] = 30;
+            stock_c[Pool::Particles as usize][Species::Organic as usize] = 10;
+            stock_c[Pool::Detritus as usize][Species::Organic as usize] = i64::MAX;
+            let mut led_c = Ledger::from_stock(stock_c).unwrap();
+            let snap_pw_c = pw_c.clone();
+            let snap_led_c = led_c.clone();
+            let mut ctx_c = HostContext {
+                host_id: 902,
+                cell: 0,
+                genome: &mut genome,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.2,
+                uv_transmittance: 0.1,
+            };
+            let err_clr = pw_c
+                .step_host_with_source_options(
+                    CANONICAL_SEED,
+                    1,
+                    &mut ctx_c,
+                    None,
+                    false,
+                    &mut led_c,
+                )
+                .unwrap_err();
+            assert_eq!(err_clr, "overflow");
+            assert_eq!(pw_c, snap_pw_c);
+            assert_eq!(led_c, snap_led_c);
+            assert_eq!(bio, 30);
+            assert_eq!(atp.to_bits(), 100.0f64.to_bits());
+            assert_eq!(pw_c.audit(&led_c), Ok(()));
+        }
+
+        // 10. Astra #9 & #10: grid length check in `World::audit`, microbiome sentinel/dup check in
+        //     `PathoWorld::audit`, and short `cell_detritus_deltas` rejection in `transport_spatial`/`decay_spatial`.
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            w.patho.field.cells.push([sim_patho::CellParticleSlot::default(); 8]);
+            assert_eq!(w.audit(), Err("particle field length mismatch"));
+            assert_eq!(
+                w.step_patho_hosts(w.tick + PATHO_HOST_CADENCE_TICKS),
+                Err("particle field length mismatch")
+            );
+            assert_eq!(
+                w.step_patho_field(w.tick + PATHO_FIELD_CADENCE_TICKS, PATHO_FIELD_DIFFUSIVITY),
+                Err("particle field length mismatch")
+            );
+            w.patho.field.cells.pop();
+            assert_eq!(w.audit(), Ok(()));
+
+            let mut pw = PathoWorld::new(4);
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Particles as usize][Species::Organic as usize] = 1;
+            let ledger1 = Ledger::from_stock(stock).unwrap();
+            let mut hs0 = sim_patho::HostPathoState::default();
+            hs0.microbiome[0] = (0, 1);
+            pw.hosts.insert(1, hs0);
+            assert_eq!(pw.audit(&ledger1), Err("host microbiome slot sentinel mismatch"));
+
+            pw.hosts.get_mut(&1).unwrap().microbiome[0] = (2, 0);
+            let ledger0 = Ledger::default();
+            assert_eq!(pw.audit(&ledger0), Err("host microbiome slot sentinel mismatch"));
+
+            pw.hosts.get_mut(&1).unwrap().microbiome = [(2, 2), (2, 3), (0, 0), (0, 0)];
+            let mut stock5 = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock5[Pool::Particles as usize][Species::Organic as usize] = 5;
+            let mut ledger5 = Ledger::from_stock(stock5).unwrap();
+            assert_eq!(pw.audit(&ledger5), Err("duplicate host microbiome guild"));
+
+            let mut empty_deltas: Vec<i64> = Vec::new();
+            let neighbors = vec![vec![1], vec![0], vec![], vec![]];
+            let env = vec![sim_patho::CellParticleEnv::default(); 4];
+            assert_eq!(
+                pw.field.transport_spatial(
+                    &neighbors,
+                    0.1,
+                    |_, _| 0.0,
+                    &mut ledger5,
+                    None,
+                    Some(&mut empty_deltas),
+                ),
+                Err("cell detritus slice smaller than particle field")
+            );
+            assert_eq!(
+                pw.field.decay_spatial(
+                    CANONICAL_SEED,
+                    1,
+                    &env,
+                    &mut ledger5,
+                    None,
+                    Some(&mut empty_deltas),
+                ),
+                Err("cell detritus slice smaller than particle field")
+            );
+        }
+
+        // 11 & 12. Astra #11 & #12 / Sol #5: `Events::material`, `Geo::planet_only` multi-day +
+        //          `u64::MAX` bounds, and `Geo::tick_split_l2` post-step `on_l2` ordering.
+        {
+            let mut g = Geo::new(CANONICAL_SEED);
+            let mut stock = sim_geo::recommended_initial_stocks(&g);
+            stock[Pool::Air as usize][Species::So2 as usize] = i64::MAX;
+            let mut l = Ledger::from_stock(stock).unwrap();
+            g.trigger_lip(8);
+            let ev_pre = bincode::serialize(&g.events).unwrap();
+            let l_pre = bincode::serialize(&l).unwrap();
+            assert_eq!(g.events.material(64, &mut l), Err("overflow"));
+            assert_eq!(bincode::serialize(&g.events).unwrap(), ev_pre);
+            assert_eq!(bincode::serialize(&l).unwrap(), l_pre);
+
+            // Multi-day planet_only rollback (`YEAR - DAY - 1 -> YEAR` fails at `YEAR`).
+            let mut g_multi = Geo::new(CANONICAL_SEED);
+            g_multi.weather_enabled = true;
+            let mut stock_m = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock_m[Pool::Air as usize][Species::Co2 as usize] = i64::MAX;
+            stock_m[Pool::Mantle as usize][Species::Co2 as usize] = 12;
+            let mut l_m = Ledger::from_stock(stock_m).unwrap();
+            let start_t = protocol::YEAR - protocol::DAY - 1;
+            g_multi.planet_only(&mut l_m, 0, start_t).unwrap();
+            let gm_pre = bincode::serialize(&g_multi).unwrap();
+            let lm_pre = bincode::serialize(&l_m).unwrap();
+            assert_eq!(
+                g_multi.planet_only(&mut l_m, start_t, protocol::YEAR),
+                Err("overflow")
+            );
+            assert_eq!(bincode::serialize(&g_multi).unwrap(), gm_pre);
+            assert_eq!(bincode::serialize(&l_m).unwrap(), lm_pre);
+
+            // Event-free `(u64::MAX - 2, u64::MAX]` succeeds without wrapping `next_day`.
+            let mut g_max = Geo::new(CANONICAL_SEED);
+            let mut l_max = Ledger::from_stock(sim_geo::recommended_initial_stocks(&g_max)).unwrap();
+            assert_eq!(g_max.planet_only(&mut l_max, u64::MAX - 2, u64::MAX), Ok(()));
+            assert_eq!(g_max.last_tick, u64::MAX);
+
+            // `tick_split_l2` must NOT invoke `on_l2` when `step(YEAR, ...)` fails.
+            let mut g_cb = Geo::new(CANONICAL_SEED);
+            g_cb.weather_enabled = true;
+            let mut stock_cb = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock_cb[Pool::Air as usize][Species::Co2 as usize] = i64::MAX;
+            stock_cb[Pool::Mantle as usize][Species::Co2 as usize] = 12;
+            let mut l_cb = Ledger::from_stock(stock_cb).unwrap();
+            let mut cb_called = false;
+            assert_eq!(
+                g_cb.tick_split_l2(protocol::YEAR, &mut l_cb, |_| {
+                    cb_called = true;
+                }),
+                Err("overflow")
+            );
+            assert!(!cb_called);
+        }
+
+        // 13. Sol #7: Direct public attachment `organisms[0].land = Some(...)` after marine tick 8
+        //     must refresh identically on warm and cold deserialized worlds.
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            w.life.mutations_enabled = false;
+            w.advance(8).unwrap();
+            assert!(w.life.terrestrial_cell().is_none());
+            let land_cell = (0..CELLS)
+                .max_by(|&a, &b| {
+                    w.geo
+                        .elevation_m(a, w.tick)
+                        .total_cmp(&w.geo.elevation_m(b, w.tick))
+                })
+                .unwrap_or(0);
+
+            let mut donor = World::new(CANONICAL_SEED).unwrap();
+            donor
+                .ledger
+                .transfer(Pool::Ocean, Pool::Fresh, Species::Water, 1_000_000)
+                .unwrap();
+            let d_id = donor
+                .life
+                .install_terrestrial_fixture(&mut donor.ledger, donor.tick, land_cell)
+                .unwrap();
+            let d_org = donor.life.organisms.into_iter().find(|o| o.id == d_id).unwrap();
+            let land_box = d_org.land.unwrap();
+            let water_need = land_box.water_umol;
+            w.ledger
+                .transfer(Pool::Ocean, Pool::Living, Species::Water, water_need)
+                .unwrap();
+            w.ocean_chem.reconcile_with_ledger(&w.geo, w.tick, &w.ledger);
+            w.life.organisms[0].cell = land_cell;
+            w.life.organisms[0].land = Some(land_box);
+            assert_eq!(w.life.terrestrial_cell(), Some(land_cell));
+            assert_eq!(w.audit(), Ok(()));
+
+            let mut w_cold: World = bincode::deserialize(&bincode::serialize(&w).unwrap()).unwrap();
+            w.step().unwrap();
+            w_cold.step().unwrap();
+            assert_eq!(w.hash().unwrap(), w_cold.hash().unwrap());
+        }
+
+        // 14. Sol #8: Valid-baseline (`Particles = 60`, `Detritus = i64::MAX - 45`)
+        //     `on_host_death_split` failure rolls back completely with `w.audit() == Ok(())` before/after.
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            w.life.organisms.truncate(1);
+            let host_id = w.life.organisms[0].id;
+            w.life.organisms[0].biomass = 100;
+            *w.life.organisms[0].autotrophic_stock_mut() = 0.0;
+            w.life.organisms[0].body_water_umol = 0;
+            w.life.organisms[0].atp_uj = 250;
+            let cur_live = w.ledger.amount(Pool::Living, Species::Organic);
+            if cur_live > 100 {
+                w.ledger
+                    .transfer(Pool::Living, Pool::Detritus, Species::Organic, cur_live - 100)
+                    .unwrap();
+            }
+            let sid = w
+                .patho
+                .arena
+                .insert_excised(w.tick, 0x1111_AAAA_2222_BBBB, 0, [None, None])
+                .unwrap();
+            let mut hs = sim_patho::HostPathoState::default();
+            hs.infections[0] = Some(sim_patho::ActiveInfection {
+                strain_id: sid,
+                load_umol: 40,
+                latent: false,
+                age_ticks: 1,
+            });
+            hs.microbiome[0] = (1, 20);
+            w.patho.hosts.insert(host_id, hs);
+            w.patho.arena.inc_active_hosts(sid);
+
+            let mut stock_exact =
+                [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock_exact[Pool::Living as usize][Species::Organic as usize] = 100;
+            stock_exact[Pool::Particles as usize][Species::Organic as usize] = 60;
+            stock_exact[Pool::Detritus as usize][Species::Organic as usize] = i64::MAX - 45;
+            let mut exact_led = Ledger::from_stock(stock_exact).unwrap();
+            let snap_h = w.patho.hosts.clone();
+            let snap_f = w.patho.field.clone();
+            let snap_a = w.patho.arena.clone();
+            let snap_l = exact_led.clone();
+            assert_eq!(w.patho.audit(&exact_led), Ok(()));
+            assert_eq!(
+                w.patho.on_host_death_split(host_id, 0, DeathCause::Autoimmune, &mut exact_led),
+                Err("overflow")
+            );
+            assert_eq!(exact_led, snap_l);
+            assert_eq!(w.patho.hosts, snap_h);
+            assert_eq!(w.patho.field, snap_f);
+            assert_eq!(w.patho.arena, snap_a);
+            assert_eq!(w.patho.audit(&exact_led), Ok(()));
+        }
+    }
+
+    #[test]
+    fn wave30_patho_undo_rollback_and_land_weather_span() {
+        // 1. Multi-host `step_patho_hosts` Phase A + Phase B rollback on 2nd slow host `spent_uj` overflow
+        //    (clean debit + first slow host step + clade log + arena/genome/field/ledger restore).
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            w.life.organisms.truncate(3);
+            let id0 = w.life.organisms[0].id;
+            let id1 = w.life.organisms[1].id;
+            let id2 = w.life.organisms[2].id;
+            for (ci, org) in w.life.organisms.iter_mut().enumerate() {
+                org.cell = ci;
+                org.body_water_umol = 0;
+                org.damage = 0.0;
+            }
+            w.life.organisms[0].atp_uj = 10_000;
+            w.life.organisms[1].atp_uj = 100;
+            w.life.organisms[2].atp_uj = 10_000;
+            w.patho.set_payload_enabled(true);
+
+            // Seed free particles in cell 1 and active + cargo-bearing infection on id1 from truncated
+            // excess `Pool::Living` mass, then move remaining excess to `Pool::Detritus` (`w.audit()` clean).
+            let sid = w
+                .patho
+                .arena
+                .insert_excised(w.tick, 0xAAAA_BBBB_CCCC_DDDD, 0, [None, None])
+                .unwrap();
+            let mut cargo = w.life.organisms[1].genome.loci[0].clone();
+            cargo.innovation = 9_001;
+            w.patho.arena.strains.get_mut(&sid).unwrap().cargo = [Some(cargo), None];
+            w.patho
+                .inoculate_host(id1, sid, 8, false, Pool::Living, &mut w.ledger)
+                .unwrap();
+            w.patho
+                .field
+                .deposit_from_pool(
+                    Pool::Living,
+                    1,
+                    sid,
+                    4,
+                    &mut w.ledger,
+                    Some(&mut w.patho.arena),
+                )
+                .unwrap();
+            let rem_live = w.ledger.amount(Pool::Living, Species::Organic)
+                - (w.life.organic_total_i128() as i64);
+            assert!(rem_live >= 0);
+            if rem_live > 0 {
+                w.ledger
+                    .transfer(Pool::Living, Pool::Detritus, Species::Organic, rem_live)
+                    .unwrap();
+                w.life.deposit_bed_detritus(0, rem_live);
+            }
+            assert!(matches!(
+                w.patho.fast_classify_host(id0, 0),
+                HostFastClass::CleanIdle { base_atp } if base_atp > 0.0
+            ));
+
+            // Give id2 4 autoimmune memory slots matching !self_tag (`~730 uJ > 200 uJ` headroom left)
+            // so `id0` (`10 uJ`) and `id1` (`<= 100 uJ`) both commit cleanly in Phase A/B and `id2` overflows.
+            {
+                let h2 = w.patho.ensure_host(id2);
+                let anti = w.life.organisms[2].genome.self_tag ^ 0xFFFF_FFFF_FFFF_FFFF;
+                h2.memory = [anti, anti, anti, anti, 0, 0, 0, 0];
+                h2.memory_strength = [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+            }
+            w.patho_clade_log = Some(BTreeMap::new());
+            w.life.spent_uj = i128::MAX - 200;
+
+            assert_eq!(w.audit(), Ok(()));
+            let snap_orgs: Vec<_> = w
+                .life
+                .organisms
+                .iter()
+                .map(|o| {
+                    (
+                        o.id,
+                        o.biomass,
+                        o.autotrophic_stock().to_bits(),
+                        o.atp_uj,
+                        o.damage.to_bits(),
+                        (*o.genome).clone(),
+                        o.expr.clone(),
+                        o.graph_matches_genome,
+                    )
+                })
+                .collect();
+            let snap_spent = w.life.spent_uj;
+            let snap_deaths = w.life.deaths;
+            let snap_det = w.life.cell_detritus()[0..4].to_vec();
+            let snap_patho = w.patho.clone();
+            let snap_ledger = w.ledger.clone();
+            let snap_proc = w.processed_deaths;
+            let snap_last = bincode::serialize(&w.last_step_deaths).unwrap();
+            let snap_log = w.patho_clade_log.clone();
+            let snap_runs = w.patho_host_updates_run;
+
+            assert_eq!(
+                w.step_patho_hosts(w.tick + PATHO_HOST_CADENCE_TICKS),
+                Err("energy counter overflow")
+            );
+            assert!(snap_orgs[0].3 == 10_000 && w.patho.hosts.contains_key(&id0));
+            let post_orgs: Vec<_> = w
+                .life
+                .organisms
+                .iter()
+                .map(|o| {
+                    (
+                        o.id,
+                        o.biomass,
+                        o.autotrophic_stock().to_bits(),
+                        o.atp_uj,
+                        o.damage.to_bits(),
+                        (*o.genome).clone(),
+                        o.expr.clone(),
+                        o.graph_matches_genome,
+                    )
+                })
+                .collect();
+            assert_eq!(post_orgs, snap_orgs);
+            assert_eq!(w.life.spent_uj, snap_spent);
+            assert_eq!(w.life.deaths, snap_deaths);
+            assert_eq!(w.life.cell_detritus()[0..4], snap_det[..]);
+            assert_eq!(w.patho, snap_patho);
+            assert_eq!(w.ledger, snap_ledger);
+            assert_eq!(w.processed_deaths, snap_proc);
+            assert_eq!(bincode::serialize(&w.last_step_deaths).unwrap(), snap_last);
+            assert_eq!(w.patho_clade_log, snap_log);
+            assert_eq!(w.patho_host_updates_run, snap_runs);
+            assert_eq!(w.audit(), Ok(()));
+        }
+
+        // 2. Stage-1 lethal-death failure on 2nd lethal host AFTER 1st lethal host ran
+        //    `ledger.post` + `on_host_death_split`: full reverse undo + `w.audit() == Ok(())`.
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            w.life.organisms.truncate(3);
+            let id1 = w.life.organisms[1].id;
+            let id2 = w.life.organisms[2].id;
+            w.life.organisms[0].cell = 0;
+            w.life.organisms[0].atp_uj = 5_000;
+            w.life.organisms[0].body_water_umol = 0;
+            w.life.organisms[1].cell = 1;
+            w.life.organisms[1].biomass = 4;
+            let a1 = w.life.organisms[1].autotrophic_stock().min(4.0);
+            *w.life.organisms[1].autotrophic_stock_mut() = a1;
+            w.life.organisms[1].body_water_umol = 0;
+            w.life.organisms[1].atp_uj = 0;
+            w.life.organisms[2].cell = 2;
+            w.life.organisms[2].biomass = 4;
+            let a2 = w.life.organisms[2].autotrophic_stock().min(4.0);
+            *w.life.organisms[2].autotrophic_stock_mut() = a2;
+            w.life.organisms[2].body_water_umol = 0;
+            w.life.organisms[2].atp_uj = 500;
+
+            let sid = w
+                .patho
+                .arena
+                .insert_excised(w.tick, 0x1234_5678_9ABC_DEF0, 0, [None, None])
+                .unwrap();
+            {
+                let st = w.patho.arena.strains.get_mut(&sid).unwrap();
+                st.burst_threshold = 4;
+                st.hijack_rate = 0.0;
+            }
+            w.patho
+                .inoculate_host(id1, sid, 4, false, Pool::Living, &mut w.ledger)
+                .unwrap();
+            w.patho
+                .inoculate_host(id2, sid, 4, false, Pool::Living, &mut w.ledger)
+                .unwrap();
+            let rem_live = w.ledger.amount(Pool::Living, Species::Organic)
+                - (w.life.organic_total_i128() as i64);
+            assert!(rem_live >= 0);
+            if rem_live > 0 {
+                w.ledger
+                    .transfer(Pool::Living, Pool::Detritus, Species::Organic, rem_live)
+                    .unwrap();
+                w.life.deposit_bed_detritus(0, rem_live);
+            }
+            w.life.spent_uj = i128::MAX - 250;
+
+            assert_eq!(w.audit(), Ok(()));
+            let snap_orgs: Vec<_> = w
+                .life
+                .organisms
+                .iter()
+                .map(|o| (o.id, o.biomass, o.atp_uj, o.damage.to_bits()))
+                .collect();
+            let snap_spent = w.life.spent_uj;
+            let snap_deaths = w.life.deaths;
+            let snap_det = w.life.cell_detritus()[0..4].to_vec();
+            let snap_patho = w.patho.clone();
+            let snap_ledger = w.ledger.clone();
+            let snap_proc = w.processed_deaths;
+            let snap_last = bincode::serialize(&w.last_step_deaths).unwrap();
+            let snap_runs = w.patho_host_updates_run;
+
+            assert_eq!(
+                w.step_patho_hosts(w.tick + PATHO_HOST_CADENCE_TICKS),
+                Err("energy counter overflow")
+            );
+            let post_orgs: Vec<_> = w
+                .life
+                .organisms
+                .iter()
+                .map(|o| (o.id, o.biomass, o.atp_uj, o.damage.to_bits()))
+                .collect();
+            assert_eq!(post_orgs, snap_orgs);
+            assert_eq!(w.life.spent_uj, snap_spent);
+            assert_eq!(w.life.deaths, snap_deaths);
+            assert_eq!(w.life.cell_detritus()[0..4], snap_det[..]);
+            assert_eq!(w.patho, snap_patho);
+            assert_eq!(w.ledger, snap_ledger);
+            assert_eq!(w.processed_deaths, snap_proc);
+            assert_eq!(bincode::serialize(&w.last_step_deaths).unwrap(), snap_last);
+            assert_eq!(w.patho_host_updates_run, snap_runs);
+            assert_eq!(w.audit(), Ok(()));
+        }
+
+        // 3. Non-mutating burst (`else` branch in `sim-patho/src/host.rs`) with `mut_rate = 0.0`
+        //    rolls back `arena` (`dec_active_hosts` / `inc_field_mass`) completely on rupture overflow.
+        {
+            let mut pw = PathoWorld::new(4);
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Living as usize][Species::Organic as usize] = 40;
+            stock[Pool::Detritus as usize][Species::Organic as usize] = i64::MAX;
+            let mut led = Ledger::from_stock(stock).unwrap();
+            let sid = pw
+                .arena
+                .insert_excised(1, 0x0F0F_0F0F_0F0F_0F0F, 0, [None, None])
+                .unwrap();
+            {
+                let st = pw.arena.strains.get_mut(&sid).unwrap();
+                st.mut_rate = 0.0;
+                st.hijack_rate = 0.0;
+                st.burst_threshold = 4;
+            }
+            pw.inoculate_host(10, sid, 8, false, Pool::Living, &mut led)
+                .unwrap();
+            let snap_pw = pw.clone();
+            let snap_led = led.clone();
+            let mut genome = Genome::default();
+            let mut bio = 32;
+            let mut atp = 50.0;
+            let mut ctx = HostContext {
+                host_id: 10,
+                cell: 1,
+                genome: &mut genome,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            assert_eq!(
+                pw.step_host_with_source_options(CANONICAL_SEED, 8, &mut ctx, None, false, &mut led),
+                Err("overflow")
+            );
+            assert_eq!(pw, snap_pw);
+            assert_eq!(led, snap_led);
+            assert_eq!(bio, 32);
+            assert_eq!(atp.to_bits(), 50.0f64.to_bits());
+            assert_eq!(pw.audit(&led), Ok(()));
+        }
+    }
+
+    #[test]
+    fn wave31_astra_w30_remediations() {
+        // 1. Disabled immune memory classifies identically to zero-memory host and never alters same-tick exposure.
+        {
+            let build = |with_mem: bool| -> World {
+                let mut w = World::new(CANONICAL_SEED).unwrap();
+                w.life.organisms.truncate(2);
+                w.life.organisms[0].cell = 0;
+                w.life.organisms[0].biomass = 40;
+                *w.life.organisms[0].autotrophic_stock_mut() =
+                    w.life.organisms[0].autotrophic_stock().min(40.0);
+                w.life.organisms[0].atp_uj = 50_000;
+                w.life.organisms[1].cell = 0;
+                w.life.organisms[1].biomass = 40;
+                *w.life.organisms[1].autotrophic_stock_mut() =
+                    w.life.organisms[1].autotrophic_stock().min(40.0);
+                w.life.organisms[1].atp_uj = 50_000;
+                let id0 = w.life.organisms[0].id;
+                let id1 = w.life.organisms[1].id;
+                w.last_registered_host_id = id0.max(id1);
+
+                let sid = w
+                    .patho
+                    .arena
+                    .insert_excised(w.tick, 0xAAAA_BBBB_CCCC_DDDD, 0, [None, None])
+                    .unwrap();
+                {
+                    let st = w.patho.arena.strains.get_mut(&sid).unwrap();
+                    st.burst_threshold = 4;
+                    st.hijack_rate = 0.0;
+                    st.latency_prob = 0.0;
+                }
+                w.patho
+                    .inoculate_host(id0, sid, 4, false, Pool::Living, &mut w.ledger)
+                    .unwrap();
+                let rem_live = w.ledger.amount(Pool::Living, Species::Organic)
+                    - (w.life.organic_total_i128() as i64);
+                if rem_live > 0 {
+                    w.ledger
+                        .transfer(Pool::Living, Pool::Detritus, Species::Organic, rem_live)
+                        .unwrap();
+                    w.life.deposit_bed_detritus(0, rem_live);
+                }
+
+                w.patho.set_immune_enabled(false);
+                {
+                    let h1 = w.patho.ensure_host(id1);
+                    h1.immune_enabled = true;
+                    if with_mem {
+                        h1.memory[0] = !w.life.organisms[1].genome.self_tag;
+                        h1.memory_strength[0] = 0.9;
+                    }
+                }
+                w
+            };
+
+            let mut w_zero = build(false);
+            let mut w_mem = build(true);
+            let id1 = w_mem.life.organisms[1].id;
+            assert!(matches!(
+                w_mem.patho.fast_classify_host(id1, 1),
+                HostFastClass::CleanIdle { base_atp } if base_atp == 0.0
+            ));
+            assert!(matches!(
+                w_zero.patho.fast_classify_host(id1, 0),
+                HostFastClass::CleanIdle { base_atp } if base_atp == 0.0
+            ));
+            assert!(matches!(
+                w_mem.patho.fast_classify_host(id1, 0),
+                HostFastClass::CleanIdle { base_atp } if base_atp == 0.0
+            ));
+            w_zero
+                .step_patho_hosts(w_zero.tick + PATHO_HOST_CADENCE_TICKS)
+                .unwrap();
+            w_mem
+                .step_patho_hosts(w_mem.tick + PATHO_HOST_CADENCE_TICKS)
+                .unwrap();
+            assert!(!w_zero.patho.hosts[&id1].is_infected());
+            assert!(!w_mem.patho.hosts[&id1].is_infected());
+            assert_eq!(
+                w_zero.patho.hosts[&id1].infections,
+                w_mem.patho.hosts[&id1].infections
+            );
+            // Also verify per-host `immune_enabled = false` with global immunity on.
+            w_mem.patho.set_immune_enabled(true);
+            w_mem.patho.ensure_host(id1).immune_enabled = false;
+            assert!(matches!(
+                w_mem.patho.fast_classify_host(id1, 1),
+                HostFastClass::CleanIdle { base_atp } if base_atp == 0.0
+            ));
+        }
+
+        // 2. Negative ATP fails audit; Phase A checks all eligible marine hosts and rolls back cleanly (Phase B also holds a defensive guard).
+        {
+            for make_slow in [false, true] {
+                let mut w = World::new(CANONICAL_SEED).unwrap();
+                let ids: Vec<u64> = w.life.organisms.iter().map(|o| o.id).collect();
+                for id in ids {
+                    w.patho.ensure_host(id);
+                }
+                assert!(w.life.organisms.len() >= 2);
+                assert!(w.life.organisms[0].land.is_none() && w.life.organisms[0].biomass > 0);
+                assert!(w.life.organisms[1].land.is_none() && w.life.organisms[1].biomass > 0);
+                w.life.organisms[0].cell = 0;
+                w.life.organisms[0].atp_uj = 10_000;
+                w.life.organisms[1].cell = 1;
+                let id1 = w.life.organisms[1].id;
+                if make_slow {
+                    let sid = w
+                        .patho
+                        .arena
+                        .insert_excised(w.tick, 0x1111_2222_3333_4444, 0, [None, None])
+                        .unwrap();
+                    let donor_idx = (2..w.life.organisms.len())
+                        .find(|&i| w.life.organisms[i].biomass >= w.life.organisms[i].structural_biomass() + 4)
+                        .expect("expected donor organism with >= 4 surplus biomass");
+                    w.life.organisms[donor_idx].biomass -= 4;
+                    let max_a = w.life.organisms[donor_idx].biomass as f64;
+                    let cur_a = w.life.organisms[donor_idx].autotrophic_stock();
+                    *w.life.organisms[donor_idx].autotrophic_stock_mut() = cur_a.min(max_a);
+                    w.patho
+                        .inoculate_host(id1, sid, 4, false, Pool::Living, &mut w.ledger)
+                        .unwrap();
+                }
+                w.life.organisms[1].atp_uj = -1;
+                assert_eq!(w.audit(), Err("organism negative atp"));
+                let snap_atp0 = w.life.organisms[0].atp_uj;
+                let snap_spent = w.life.spent_uj;
+                let snap_runs = w.patho_host_updates_run;
+                assert_eq!(
+                    w.step_patho_hosts(w.tick + PATHO_HOST_CADENCE_TICKS),
+                    Err("organism negative atp")
+                );
+                assert_eq!(w.life.organisms[0].atp_uj, snap_atp0);
+                assert_eq!(w.life.organisms[1].atp_uj, -1);
+                assert_eq!(w.life.spent_uj, snap_spent);
+                assert_eq!(w.patho_host_updates_run, snap_runs);
+            }
+        }
+
+        // 3. step_field_advected_spatial forces real slot-8 transport eviction mutating cell_detritus_deltas and rolls everything back if decay_spatial fails.
+        {
+            let mut pw = PathoWorld::new(4);
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Detritus as usize][Species::Organic as usize] = 1_000_000;
+            stock[Pool::Particles as usize][Species::Organic as usize] = 10_800;
+            let mut led = Ledger::from_stock(stock).unwrap();
+            let fill_count = sim_patho::MAX_CELL_STRAINS;
+            for k in 0..fill_count {
+                let sid = pw
+                    .arena
+                    .insert_excised(1, 0xDEAD_BEEF_1234_5678 + k as u64, 0, [None, None])
+                    .unwrap();
+                pw.field
+                    .deposit_particles(1, sid, 100, &mut led, Some(&mut pw.arena))
+                    .unwrap();
+            }
+            let sid_adv = pw
+                .arena
+                .insert_excised(1, 0xCAFE_BABE_1234_5678, 0, [None, None])
+                .unwrap();
+            pw.field
+                .deposit_particles(0, sid_adv, 10_000, &mut led, Some(&mut pw.arena))
+                .unwrap();
+            let neighbors = vec![vec![1], vec![0], vec![], vec![]];
+            let env = vec![
+                sim_patho::CellParticleEnv {
+                    uv_transmittance: 1.0,
+                    temperature_k: 340.0,
+                    flow_speed_ms: 0.1,
+                };
+                4
+            ];
+
+            // Probe exact transport eviction delta first so transport succeeds and fills Detritus to i64::MAX before decay overflows.
+            let mut shadow_pw = pw.clone();
+            let mut shadow_led = led.clone();
+            let mut shadow_deltas = vec![5i64; 4];
+            let (_tr, evict_ov) = shadow_pw
+                .field
+                .transport_spatial(
+                    &neighbors,
+                    0.1,
+                    |_, _| 0.0,
+                    &mut shadow_led,
+                    Some(&mut shadow_pw.arena),
+                    Some(&mut shadow_deltas),
+                )
+                .unwrap();
+            assert!(evict_ov > 0 && shadow_deltas != vec![5i64; 4]);
+
+            let mut max_stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            let all_pools = [
+                Pool::Air,
+                Pool::Ocean,
+                Pool::Fresh,
+                Pool::Ice,
+                Pool::Soil,
+                Pool::Sediment,
+                Pool::Crust,
+                Pool::Mantle,
+                Pool::Living,
+                Pool::Detritus,
+                Pool::Props,
+                Pool::Particles,
+                Pool::Space,
+            ];
+            for p in all_pools {
+                for s in protocol::chemistry::ALL {
+                    max_stock[p as usize][s as usize] = led.amount(p, s);
+                }
+            }
+            max_stock[Pool::Detritus as usize][Species::Organic as usize] = i64::MAX - evict_ov;
+            let mut led = Ledger::from_stock(max_stock).unwrap();
+            let snap_pw = pw.clone();
+            let snap_led = led.clone();
+            let mut deltas = vec![5i64; 4];
+            let res = pw.step_field_advected_spatial(
+                CANONICAL_SEED,
+                16,
+                &neighbors,
+                &env,
+                0.1,
+                |_, _| 0.0,
+                &mut led,
+                &mut deltas,
+            );
+            assert_eq!(res, Err("overflow"));
+            assert_eq!(pw, snap_pw);
+            assert_eq!(led, snap_led);
+            assert_eq!(deltas, vec![5i64; 4]);
+            assert_eq!(pw.audit(&led), Ok(()));
+        }
+
+        // 4. StrainArena invalidates & bypasses stale prune cache across get_mut and direct strains mutation.
+        {
+            let mut arena = sim_patho::StrainArena::new();
+            let s1 = sim_patho::MobileStrain::new_excised(1, 0, 0x101, 0, [None, None]);
+            arena.insert_custom(s1).unwrap();
+            let mut s2 = sim_patho::MobileStrain::new_excised(2, 0, 0x102, 0, [None, None]);
+            s2.parent_id = 1;
+            arena.insert_custom(s2).unwrap();
+            arena.inc_active_hosts(2);
+            let mut s3 = sim_patho::MobileStrain::new_excised(3, 0, 0x103, 0, [None, None]);
+            s3.parent_id = 1;
+            arena.insert_custom(s3).unwrap();
+            arena.inc_active_hosts(3);
+            for k in 4..=(protocol::STRAIN_CAP as u32) {
+                let s = sim_patho::MobileStrain::new_excised(k, 0, u64::from(k) * 0x9E37, 0, [None, None]);
+                arena.insert_custom(s).unwrap();
+                arena.inc_active_hosts(k);
+            }
+            assert_eq!(arena.prune_coalescent(10), 0);
+            assert_eq!(arena.has_unpruned_extinct_cached(), Some(false));
+
+            let mut warm_getmut = arena.clone();
+            let mut warm_direct = arena.clone();
+            let mut restored: sim_patho::StrainArena =
+                bincode::deserialize(&bincode::serialize(&arena).unwrap()).unwrap();
+
+            warm_getmut.get_mut(3).unwrap().parent_id = 0;
+            assert_eq!(warm_getmut.has_unpruned_extinct_cached(), None);
+            assert_eq!(warm_getmut.prune_coalescent(20), 1);
+
+            warm_direct.strains.get_mut(&3).unwrap().parent_id = 0;
+            restored.strains.get_mut(&3).unwrap().parent_id = 0;
+            assert_eq!(warm_direct.has_unpruned_extinct_cached(), None);
+            assert_eq!(warm_direct.prune_coalescent(20), 1);
+            assert_eq!(restored.prune_coalescent(20), 1);
+            assert_eq!(warm_direct, restored);
+        }
+
+        // 5. Patho log/counter overflows preflight or roll back completely.
+        {
+            for test_slow in [false, true] {
+                let mut w = World::new(CANONICAL_SEED).unwrap();
+                let ids: Vec<u64> = w.life.organisms.iter().map(|o| o.id).collect();
+                for id in ids {
+                    w.patho.ensure_host(id);
+                }
+                w.life.organisms[0].cell = 0;
+                w.life.organisms[0].atp_uj = 10_000;
+                let id0 = w.life.organisms[0].id;
+                if test_slow {
+                    let sid = w
+                        .patho
+                        .arena
+                        .insert_excised(w.tick, 0x5555_6666_7777_8888, 0, [None, None])
+                        .unwrap();
+                    let donor_idx = (1..w.life.organisms.len())
+                        .find(|&i| w.life.organisms[i].biomass >= w.life.organisms[i].structural_biomass() + 4)
+                        .expect("expected donor organism");
+                    w.life.organisms[donor_idx].biomass -= 4;
+                    let max_a = w.life.organisms[donor_idx].biomass as f64;
+                    let cur_a = w.life.organisms[donor_idx].autotrophic_stock();
+                    *w.life.organisms[donor_idx].autotrophic_stock_mut() = cur_a.min(max_a);
+                    w.patho
+                        .inoculate_host(id0, sid, 4, false, Pool::Living, &mut w.ledger)
+                        .unwrap();
+                }
+                let mut log_map = BTreeMap::new();
+                log_map.insert(
+                    id0,
+                    HostPathoCladeStats {
+                        immune_atp_uj: i64::MAX,
+                        atp_uj: i64::MAX,
+                        ..Default::default()
+                    },
+                );
+                w.patho_clade_log = Some(log_map);
+                let snap_atp = w.life.organisms[0].atp_uj;
+                let snap_spent = w.life.spent_uj;
+                let snap_patho = w.patho.clone();
+                let snap_ledger = w.ledger.clone();
+                let snap_log = w.patho_clade_log.clone();
+                let snap_runs = w.patho_host_updates_run;
+                assert_eq!(
+                    w.step_patho_hosts(w.tick + PATHO_HOST_CADENCE_TICKS),
+                    Err("patho clade log counter overflow")
+                );
+                assert_eq!(w.life.organisms[0].atp_uj, snap_atp);
+                assert_eq!(w.life.spent_uj, snap_spent);
+                assert_eq!(w.patho, snap_patho);
+                assert_eq!(w.ledger, snap_ledger);
+                assert_eq!(w.patho_clade_log, snap_log);
+                assert_eq!(w.patho_host_updates_run, snap_runs);
+            }
+
+            // total_bursts & total_excisions overflow rollback
+            let mut pw = PathoWorld::new(4);
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Living as usize][Species::Organic as usize] = 100;
+            let mut led = Ledger::from_stock(stock).unwrap();
+            let sid = pw
+                .arena
+                .insert_excised(1, 0xABCD_1234_5678_90EF, 0, [None, None])
+                .unwrap();
+            {
+                let st = pw.arena.strains.get_mut(&sid).unwrap();
+                st.burst_threshold = 4;
+                st.hijack_rate = 0.0;
+            }
+            pw.inoculate_host(77, sid, 8, false, Pool::Living, &mut led)
+                .unwrap();
+            pw.total_bursts = u64::MAX;
+            let snap_pw = pw.clone();
+            let snap_led = led.clone();
+            let mut gen = Genome::default();
+            let mut bio = 50;
+            let mut atp = 50.0;
+            let mut ctx = HostContext {
+                host_id: 77,
+                cell: 0,
+                genome: &mut gen,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            assert_eq!(
+                pw.step_host_with_source_options(CANONICAL_SEED, 2, &mut ctx, None, false, &mut led),
+                Err("patho stats counter overflow")
+            );
+            assert_eq!(pw, snap_pw);
+            assert_eq!(led, snap_led);
+            assert_eq!(*ctx.biomass, 50);
+            assert_eq!(ctx.atp.to_bits(), 50.0f64.to_bits());
+
+            let mut ext_state = pw.hosts[&77].clone();
+            assert_eq!(
+                pw.step_host_external(CANONICAL_SEED, 2, &mut ext_state, &mut ctx, &mut led),
+                Err("patho stats counter overflow")
+            );
+            assert_eq!(pw, snap_pw);
+            assert_eq!(led, snap_led);
+            assert_eq!(ext_state, pw.hosts[&77]);
+            assert_eq!(bio, 50);
+            assert_eq!(atp.to_bits(), 50.0f64.to_bits());
+
+            pw.total_bursts = 0;
+            pw.total_excisions = u64::MAX;
+            let snap_pw2 = pw.clone();
+            assert_eq!(
+                pw.seed_excision_from_host_spatial(
+                    CANONICAL_SEED,
+                    3,
+                    77,
+                    0,
+                    &gen,
+                    &mut bio,
+                    4,
+                    &mut led,
+                ),
+                Err("excision counter overflow")
+            );
+            assert_eq!(pw, snap_pw2);
+            assert_eq!(led, snap_led);
+            assert_eq!(bio, 50);
+        }
+
+        // 6. Unknown strain deposit, overflow_detritus checked_add, and duplicate custom strain at cap.
+        {
+            let mut pw = PathoWorld::new(4);
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Detritus as usize][Species::Organic as usize] = 1_000;
+            let mut led = Ledger::from_stock(stock).unwrap();
+            let snap_led = led.clone();
+            let snap_pw = pw.clone();
+            assert_eq!(
+                pw.field.deposit_from_pool(
+                    Pool::Detritus,
+                    0,
+                    999_999,
+                    10,
+                    &mut led,
+                    Some(&mut pw.arena),
+                ),
+                Err("unknown strain id")
+            );
+            assert_eq!(led, snap_led);
+            assert_eq!(pw, snap_pw);
+
+            for k in 1..=(sim_patho::MAX_CELL_STRAINS + 1) {
+                let sid = pw
+                    .arena
+                    .insert_excised(1, (k as u64) * 0x1010_2020_3030_4040, 0, [None, None])
+                    .unwrap();
+                if k <= sim_patho::MAX_CELL_STRAINS {
+                    pw.field
+                        .deposit_from_pool(
+                            Pool::Detritus,
+                            0,
+                            sid,
+                            (k as i64) * 10,
+                            &mut led,
+                            Some(&mut pw.arena),
+                        )
+                        .unwrap();
+                } else {
+                    pw.field.total_overflow_detritus = i64::MAX;
+                    let s_led = led.clone();
+                    let s_pw = pw.clone();
+                    // Both > min (20) and <= min (5) branches reject before ledger transfer.
+                    assert_eq!(
+                        pw.field.deposit_from_pool(
+                            Pool::Detritus,
+                            0,
+                            sid,
+                            20,
+                            &mut led,
+                            Some(&mut pw.arena),
+                        ),
+                        Err("overflow detritus counter overflow")
+                    );
+                    assert_eq!(
+                        pw.field.deposit_from_pool(
+                            Pool::Detritus,
+                            0,
+                            sid,
+                            5,
+                            &mut led,
+                            Some(&mut pw.arena),
+                        ),
+                        Err("overflow detritus counter overflow")
+                    );
+                    assert_eq!(led, s_led);
+                    assert_eq!(pw, s_pw);
+                }
+            }
+
+            let mut cap_arena = sim_patho::StrainArena::new();
+            let live1 = sim_patho::MobileStrain::new_excised(1, 0, 0x777, 0, [None, None]);
+            cap_arena.insert_custom(live1).unwrap();
+            cap_arena.inc_active_hosts(1);
+            let leaf2 = sim_patho::MobileStrain::new_excised(2, 0, 0x888, 0, [None, None]);
+            cap_arena.insert_custom(leaf2).unwrap(); // extinct prunable leaf
+            for k in 3..=(protocol::STRAIN_CAP as u32) {
+                let s = sim_patho::MobileStrain::new_excised(k, 0, u64::from(k) * 0x11, 0, [None, None]);
+                cap_arena.insert_custom(s).unwrap();
+                cap_arena.inc_active_hosts(k);
+            }
+            let dup = sim_patho::MobileStrain::new_excised(1, 10, 0x999, 0, [None, None]);
+            assert_eq!(cap_arena.insert_custom(dup), Err("duplicate strain id"));
+            assert_eq!(cap_arena.total_pruned, 0);
+            assert!(cap_arena.get(2).is_some());
+        }
+
+        // 7. Large stock arithmetic: 2^62 burst split and 2^60 ATP clean/slow maintenance debit.
+        {
+            let mut pw = PathoWorld::new(4);
+            let burst_val = 1i64 << 62;
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Detritus as usize][Species::Organic as usize] = burst_val;
+            stock[Pool::Living as usize][Species::Organic as usize] = burst_val / 2;
+            let mut led = Ledger::from_stock(stock).unwrap();
+            let sid = pw
+                .arena
+                .insert_excised(1, 0x1234_ABCD_0000_0001, 0, [None, None])
+                .unwrap();
+            {
+                let st = pw.arena.strains.get_mut(&sid).unwrap();
+                st.mut_rate = 1.20;
+                st.hijack_rate = 0.0;
+                st.burst_threshold = 4;
+            }
+            pw.inoculate_host(11, sid, burst_val, false, Pool::Detritus, &mut led)
+                .unwrap();
+            let mut gen = Genome::default();
+            let mut bio = burst_val / 2;
+            let mut atp = 100.0;
+            let mut ctx = HostContext {
+                host_id: 11,
+                cell: 0,
+                genome: &mut gen,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = pw
+                .step_host_with_source_options(CANONICAL_SEED, 42, &mut ctx, None, false, &mut led)
+                .unwrap();
+            assert_eq!(out.bursts, 1);
+            assert_eq!(pw.audit(&led), Ok(()));
+            let daughter = pw
+                .arena
+                .extant_strains()
+                .find(|s| s.id != sid)
+                .unwrap();
+            assert_eq!(daughter.field_mass, 1_383_505_805_528_216_371);
+
+            // Clean & Slow host maintenance debit at atp_uj = 2^60 (base_atp = 0.01 -> 10 uJ).
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            let ids: Vec<u64> = w.life.organisms.iter().map(|o| o.id).collect();
+            for id in ids {
+                w.patho.ensure_host(id);
+            }
+            let huge_atp = 1i64 << 60;
+            w.life.organisms[0].cell = 0;
+            w.life.organisms[0].atp_uj = huge_atp;
+            w.life.organisms[1].cell = 1;
+            w.life.organisms[1].atp_uj = huge_atp;
+            let id1 = w.life.organisms[1].id;
+            let sid_lat = w
+                .patho
+                .arena
+                .insert_excised(w.tick, 0xAAAA_0000_1111_2222, 0, [None, None])
+                .unwrap();
+            {
+                let st = w.patho.arena.strains.get_mut(&sid_lat).unwrap();
+                st.stress_excision_threshold = 2.0;
+            }
+            let donor_idx = (2..w.life.organisms.len())
+                .find(|&i| w.life.organisms[i].biomass >= w.life.organisms[i].structural_biomass() + 4)
+                .expect("expected donor organism");
+            w.life.organisms[donor_idx].biomass -= 4;
+            let max_a = w.life.organisms[donor_idx].biomass as f64;
+            let cur_a = w.life.organisms[donor_idx].autotrophic_stock();
+            *w.life.organisms[donor_idx].autotrophic_stock_mut() = cur_a.min(max_a);
+            w.patho
+                .inoculate_host(id1, sid_lat, 4, true, Pool::Living, &mut w.ledger)
+                .unwrap();
+            w.step_patho_hosts(w.tick + PATHO_HOST_CADENCE_TICKS)
+                .unwrap();
+            assert_eq!(w.life.organisms[0].atp_uj, huge_atp - 10);
+            assert_eq!(w.life.organisms[1].atp_uj, huge_atp - 10);
+        }
+
+        // 8. process_new_deaths mismatch preserves pending_death_origins without losing removed origin.
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            let (deep_c, z_c) = test_prep_deep_world(&mut w);
+            let g5 = sim_life::development::anguilliform_swimmer_fixture();
+            let mut st = sim_patho::MobileStrain::new_excised(0, 0, 0xCAFE_0000_5555_6666, 0, [None, None]);
+            st.hijack_rate = 0.0;
+            st.burst_threshold = 200;
+            st.latency_prob = 1.0;
+            st.stress_excision_threshold = 2.0;
+            let sid = w.patho.arena.insert_custom(st).unwrap();
+            let fid = w
+                .life
+                .inject_detrital_founder(&mut w.ledger, w.tick, deep_c, [0.1, 0.1, z_c], g5, 5, 24)
+                .unwrap();
+            w.life.debit_bed_detritus(deep_c, 10);
+            w.patho
+                .inoculate_host(fid, sid, 10, true, Pool::Detritus, &mut w.ledger)
+                .unwrap();
+            w.last_registered_host_id = fid;
+
+            w.refresh_env(1);
+            let mut popped = None;
+            for step_i in 1u64..=32 {
+                if let Some(o) = w.life.organisms.iter_mut().find(|o| o.id == fid) {
+                    o.oxidized = o.oxidized.max(400);
+                    o.atp_uj = o.atp_uj.max(2_000_000);
+                    o.position[2] = z_c;
+                    o.mechanics.translate([0.0, 0.0, z_c - o.mechanics.center()[2]]);
+                }
+                w.life.tick_with_env_hint(step_i, &mut w.ledger, &w.env_buf, false);
+                w.ocean_chem.try_apply_bio_deltas(&w.life.cell_chem_deltas).unwrap();
+                if let Some(idx) = w.life.pending_deaths.iter().position(|r| r.id == fid) {
+                    popped = Some(w.life.pending_deaths.remove(idx));
+                    break;
+                }
+                w.process_new_deaths().unwrap();
+            }
+            let removed_rec = popped.expect("expected fid death in pending_deaths");
+            assert_eq!(w.process_new_deaths(), Err("pending death queue mismatch"));
+            let pom_before = w.life.cell_pom()[deep_c];
+            w.life.pending_deaths.push(removed_rec);
+            w.process_new_deaths().unwrap();
+            assert_eq!(w.patho_missing_death_origins, 0);
+            assert_eq!(w.life.cell_pom()[deep_c], pom_before + 10);
+            assert!(
+                w.life
+                    .aggregates
+                    .iter()
+                    .any(|a| a.cell == deep_c && (a.pos[2] - z_c).abs() < 0.25 && a.mass_umol >= 10),
+                "expected pelagic POM aggregate at mid-water death depth"
+            );
+            assert_eq!(w.audit(), Ok(()));
+        }
+
+        // 9. Active LIP near u64::MAX day boundary deposits volcanic ash and activates spatial fields without overflow.
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            let last_day = u64::MAX - (u64::MAX % protocol::DAY);
+            w.geo.events.add_lip(last_day - 1, 0);
+            let mut led = w.ledger.clone();
+            w.geo.tick(last_day, &mut led).unwrap();
+            let has_ash = sim_geo::mesh::mesh().neighbors[0].iter().any(|&nbr| {
+                w.geo
+                    .drill_core(nbr)
+                    .iter()
+                    .any(|lay| lay.lithology == protocol::Lithology::VolcanicAsh && lay.deposited_tick == last_day)
+            });
+            assert!(has_ash, "expected volcanic ash deposition at last representable day");
+
+            w.geo.events.add_lip(u64::MAX, 0);
+            let temps = w.geo.cell_temp().to_vec();
+            let bed_um = vec![0i32; CELLS];
+            w.geo.events.update_spatial_fields(0, &bed_um, 0.0, &temps);
+            assert_eq!(w.geo.events.lava_flux[0], 0.0);
+            w.geo.events.update_spatial_fields(u64::MAX, &bed_um, 0.0, &temps);
+            assert!(w.geo.events.lava_flux[0] >= 4.0);
+        }
+    }
+
+    #[test]
+    fn wave32_astra_w31_remediations() {
+        // 1. Atomic prune counter overflow guard & field-step rollback when capacity pruning overflows.
+        {
+            let mut arena = sim_patho::StrainArena::new();
+            let leaf = sim_patho::MobileStrain::new_excised(1, 0, 0x101, 0, [None, None]);
+            arena.insert_custom(leaf).unwrap();
+            for k in 2..=(protocol::STRAIN_CAP as u32) {
+                let s = sim_patho::MobileStrain::new_excised(k, 0, u64::from(k) * 0x101, 0, [None, None]);
+                arena.insert_custom(s).unwrap();
+                arena.inc_active_hosts(k);
+            }
+            arena.total_pruned = u64::MAX;
+            let snap = arena.clone();
+            assert_eq!(arena.try_prune_coalescent(10), Err("strain prune counter overflow"));
+            assert_eq!(arena, snap);
+            assert_eq!(arena.prune_coalescent(10), 0);
+            assert_eq!(arena, snap);
+
+            // With 0 prunable strains at total_pruned == u64::MAX, Ok(0) succeeds cleanly.
+            arena.inc_active_hosts(1);
+            assert_eq!(arena.try_prune_coalescent(10), Ok(0));
+
+            // Nonzero field mass step rolls back field, arena, ledger, and deltas when try_prune_coalescent overflows.
+            let mut pw = PathoWorld::new(4);
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Detritus as usize][Species::Organic as usize] = 50_000;
+            stock[Pool::Particles as usize][Species::Organic as usize] = 10_000;
+            let mut led = Ledger::from_stock(stock).unwrap();
+            let leaf_sid = pw.arena.insert_excised(1, 0x5555_0001, 0, [None, None]).unwrap();
+            let ext_sid = pw.arena.insert_excised(1, 0x5555_0002, 0, [None, None]).unwrap();
+            pw.field
+                .deposit_particles(0, ext_sid, 10_000, &mut led, Some(&mut pw.arena))
+                .unwrap();
+            let target_count = (protocol::STRAIN_CAP * 7) / 8 + 1;
+            let mut k = 3u64;
+            while pw.arena.active_count() < target_count {
+                let sid = pw.arena.insert_excised(1, 0x9900_0000 + k, 0, [None, None]).unwrap();
+                pw.arena.inc_active_hosts(sid);
+                k += 1;
+            }
+            assert!(pw.arena.get(leaf_sid).is_some());
+            pw.arena.total_pruned = u64::MAX;
+            let snap_pw = pw.clone();
+            let snap_led = led.clone();
+            let neighbors = vec![vec![1], vec![0], vec![], vec![]];
+            let env = vec![sim_patho::CellParticleEnv::default(); 4];
+            let mut deltas = vec![7i64; 4];
+            assert_eq!(
+                pw.step_field_advected_spatial(
+                    CANONICAL_SEED,
+                    20,
+                    &neighbors,
+                    &env,
+                    0.1,
+                    |_, _| 0.0,
+                    &mut led,
+                    &mut deltas,
+                ),
+                Err("strain prune counter overflow")
+            );
+            assert_eq!(pw, snap_pw);
+            assert_eq!(led, snap_led);
+            assert_eq!(deltas, vec![7i64; 4]);
+        }
+
+        // 2. Host updates counter, missing death origin counter, newborn/seeded excision logs, and step_patho_field counter atomicity.
+        {
+            // (a) patho_host_updates_run == u64::MAX rolls back host step completely.
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            let ids: Vec<u64> = w.life.organisms.iter().map(|o| o.id).collect();
+            for id in ids {
+                w.patho.ensure_host(id);
+            }
+            w.life.organisms[0].atp_uj = 10_000;
+            let id1 = w.life.organisms[1].id;
+            let sid = w
+                .patho
+                .arena
+                .insert_excised(w.tick, 0x3333_4444_5555_6666, 0, [None, None])
+                .unwrap();
+            let donor = (2..w.life.organisms.len())
+                .find(|&i| w.life.organisms[i].biomass >= w.life.organisms[i].structural_biomass() + 4)
+                .expect("donor");
+            w.life.organisms[donor].biomass -= 4;
+            let max_a = w.life.organisms[donor].biomass as f64;
+            *w.life.organisms[donor].autotrophic_stock_mut() =
+                w.life.organisms[donor].autotrophic_stock().min(max_a);
+            w.patho
+                .inoculate_host(id1, sid, 4, false, Pool::Living, &mut w.ledger)
+                .unwrap();
+            w.patho_host_updates_run = u64::MAX;
+            let snap_patho = w.patho.clone();
+            let snap_led = w.ledger.clone();
+            let snap_spent = w.life.spent_uj;
+            let snap_atp0 = w.life.organisms[0].atp_uj;
+            assert_eq!(
+                w.step_patho_hosts(w.tick + PATHO_HOST_CADENCE_TICKS),
+                Err("patho host update counter overflow")
+            );
+            assert_eq!(w.patho, snap_patho);
+            assert_eq!(w.ledger, snap_led);
+            assert_eq!(w.life.spent_uj, snap_spent);
+            assert_eq!(w.life.organisms[0].atp_uj, snap_atp0);
+            assert_eq!(w.patho_host_updates_run, u64::MAX);
+
+            // (b) patho_missing_death_origins == u64::MAX restores pathology, ledger, pending_deaths, and origins.
+            let mut wd = World::new(CANONICAL_SEED).unwrap();
+            let (deep_c, z_c) = test_prep_deep_world(&mut wd);
+            let g5 = sim_life::development::anguilliform_swimmer_fixture();
+            let mut st = sim_patho::MobileStrain::new_excised(0, 0, 0x7777_8888_9999_0000, 0, [None, None]);
+            st.hijack_rate = 0.0;
+            st.burst_threshold = 200;
+            st.latency_prob = 1.0;
+            st.stress_excision_threshold = 2.0;
+            let sid_d = wd.patho.arena.insert_custom(st).unwrap();
+            let fid = wd
+                .life
+                .inject_detrital_founder(&mut wd.ledger, wd.tick, deep_c, [0.1, 0.1, z_c], g5, 5, 24)
+                .unwrap();
+            wd.life.debit_bed_detritus(deep_c, 10);
+            wd.patho
+                .inoculate_host(fid, sid_d, 10, true, Pool::Detritus, &mut wd.ledger)
+                .unwrap();
+            wd.last_registered_host_id = fid;
+            wd.refresh_env(1);
+            for step_i in 1u64..=32 {
+                if let Some(o) = wd.life.organisms.iter_mut().find(|o| o.id == fid) {
+                    o.oxidized = o.oxidized.max(400);
+                    o.atp_uj = o.atp_uj.max(2_000_000);
+                    o.position[2] = z_c;
+                    o.mechanics.translate([0.0, 0.0, z_c - o.mechanics.center()[2]]);
+                }
+                wd.life.tick_with_env_hint(step_i, &mut wd.ledger, &wd.env_buf, false);
+                wd.ocean_chem.try_apply_bio_deltas(&wd.life.cell_chem_deltas).unwrap();
+                if wd.life.pending_deaths.iter().any(|r| r.id == fid) {
+                    break;
+                }
+                wd.process_new_deaths().unwrap();
+            }
+            let drained_wd = wd.life.drain_pending_deaths_with_origins();
+            assert!(drained_wd.iter().any(|(r, orig)| r.id == fid && orig.is_some()));
+            wd.life.restore_pending_deaths_with_origins(
+                drained_wd
+                    .into_iter()
+                    .map(|(r, orig)| {
+                        let keep = r.id != fid;
+                        (r, if keep { orig } else { None })
+                    })
+                    .collect(),
+            );
+            wd.patho_missing_death_origins = u64::MAX;
+            let snap_wd_patho = wd.patho.clone();
+            let snap_wd_led = wd.ledger.clone();
+            let snap_wd_pd_ids: Vec<(u64, usize, u64, i64)> = wd
+                .life
+                .pending_deaths
+                .iter()
+                .map(|r| (r.id, r.cell, r.tick, r.biomass))
+                .collect();
+            let snap_wd_proc = wd.processed_deaths;
+            assert_eq!(
+                wd.process_new_deaths(),
+                Err("missing death origin counter overflow")
+            );
+            assert_eq!(wd.patho, snap_wd_patho);
+            assert_eq!(wd.ledger, snap_wd_led);
+            let after_wd_pd_ids: Vec<(u64, usize, u64, i64)> = wd
+                .life
+                .pending_deaths
+                .iter()
+                .map(|r| (r.id, r.cell, r.tick, r.biomass))
+                .collect();
+            assert_eq!(after_wd_pd_ids, snap_wd_pd_ids);
+            assert_eq!(wd.processed_deaths, snap_wd_proc);
+            assert_eq!(wd.patho_missing_death_origins, u64::MAX);
+            wd.patho_missing_death_origins = 0;
+            wd.process_new_deaths().unwrap();
+            assert_eq!(wd.patho_missing_death_origins, 1);
+            assert_eq!(wd.audit(), Ok(()));
+
+            // (c) register_newborns_and_excise & seed_viral_strains reject excised_umol overflow upfront without mutating state.
+            let mut wr = World::new(CANONICAL_SEED).unwrap();
+            wr.patho.excision_enabled = true;
+            let nb_idx = wr
+                .life
+                .organisms
+                .iter()
+                .position(|o| {
+                    o.land.is_none()
+                        && o.biomass > 20
+                        && o.biomass.saturating_sub(sim_patho::EXCISE_MASS_UMOL)
+                            >= o.structural_biomass().saturating_add(2).max(sim_patho::MIN_HOST_BIOMASS)
+                })
+                .expect("eligible organism");
+            let nb_id = wr.life.organisms[nb_idx].id;
+            wr.last_registered_host_id = nb_id.saturating_sub(1);
+            wr.patho_clade_log = Some(BTreeMap::from([(
+                nb_id,
+                HostPathoCladeStats {
+                    excised_umol: i64::MAX,
+                    ..Default::default()
+                },
+            )]));
+            let snap_r_led = wr.ledger.clone();
+            let snap_r_bio = wr.life.organisms[nb_idx].biomass;
+            let snap_r_patho = wr.patho.clone();
+            let snap_r_last = wr.last_registered_host_id;
+            let t_exc = (wr.tick + 1..wr.tick + 200_000)
+                .find(|&t| sim_patho::PathoWorld::would_excise(wr.seed, t, nb_id, 1.5e-4))
+                .expect("excision tick for newborn");
+            assert_eq!(
+                wr.register_newborns_and_excise(t_exc),
+                Err("patho clade excision counter overflow")
+            );
+            assert_eq!(wr.ledger, snap_r_led);
+            assert_eq!(wr.life.organisms[nb_idx].biomass, snap_r_bio);
+            assert_eq!(wr.patho, snap_r_patho);
+            assert_eq!(wr.last_registered_host_id, snap_r_last);
+
+            wr.last_registered_host_id = wr.life.organisms.iter().map(|o| o.id).max().unwrap_or(0);
+            let sea = wr.geo.sea_level_m(wr.tick);
+            let can_seed = |o: &sim_life::Organism| -> bool {
+                let floor = o
+                    .structural_biomass()
+                    .saturating_add(2)
+                    .max(sim_patho::MIN_HOST_BIOMASS);
+                o.land.is_none()
+                    && wr.geo.elevation_m(o.cell % CELLS, wr.tick) < sea
+                    && o.biomass >= 20
+                    && o.biomass.saturating_sub(sim_patho::EXCISE_MASS_UMOL * 2) >= floor
+            };
+            let mut seed_counts = vec![0usize; CELLS];
+            for o in &wr.life.organisms {
+                if can_seed(o) {
+                    seed_counts[o.cell % CELLS] += 1;
+                }
+            }
+            let top_idx = (0..wr.life.organisms.len())
+                .filter(|&i| can_seed(&wr.life.organisms[i]))
+                .max_by_key(|&i| (seed_counts[wr.life.organisms[i].cell % CELLS], std::cmp::Reverse(i)))
+                .expect("top candidate");
+            let top_id = wr.life.organisms[top_idx].id;
+            wr.patho_clade_log = Some(BTreeMap::from([(
+                top_id,
+                HostPathoCladeStats {
+                    excised_umol: i64::MAX,
+                    ..Default::default()
+                },
+            )]));
+            let snap_s_led = wr.ledger.clone();
+            let snap_s_bio = wr.life.organisms[top_idx].biomass;
+            let snap_s_patho = wr.patho.clone();
+            assert_eq!(
+                wr.seed_viral_strains(1),
+                Err("patho clade excision counter overflow")
+            );
+            assert_eq!(wr.ledger, snap_s_led);
+            assert_eq!(wr.life.organisms[top_idx].biomass, snap_s_bio);
+            assert_eq!(wr.patho, snap_s_patho);
+
+            // (d) step_patho_field with patho_field_updates_run == u64::MAX rejects cleanly without modifying field/ledger.
+            let mut wf = World::new(CANONICAL_SEED).unwrap();
+            let f_sid = wf
+                .patho
+                .arena
+                .insert_excised(1, 0xAAAA_BBBB_CCCC_DDDD, 0, [None, None])
+                .unwrap();
+            wf.ledger
+                .transfer(Pool::Ocean, Pool::Detritus, Species::Organic, 0)
+                .unwrap();
+            let donor_f = (0..wf.life.organisms.len())
+                .find(|&i| wf.life.organisms[i].biomass >= wf.life.organisms[i].structural_biomass() + 10)
+                .unwrap();
+            wf.life.organisms[donor_f].biomass -= 10;
+            let max_af = wf.life.organisms[donor_f].biomass as f64;
+            *wf.life.organisms[donor_f].autotrophic_stock_mut() =
+                wf.life.organisms[donor_f].autotrophic_stock().min(max_af);
+            wf.patho
+                .field
+                .deposit_from_pool(
+                    Pool::Living,
+                    0,
+                    f_sid,
+                    10,
+                    &mut wf.ledger,
+                    Some(&mut wf.patho.arena),
+                )
+                .unwrap();
+            wf.patho_field_updates_run = u64::MAX;
+            let snap_wf_patho = wf.patho.clone();
+            let snap_wf_led = wf.ledger.clone();
+            assert_eq!(
+                wf.step_patho_field(wf.tick + PATHO_FIELD_CADENCE_TICKS, 0.1),
+                Err("patho field update counter overflow")
+            );
+            assert_eq!(wf.patho, snap_wf_patho);
+            assert_eq!(wf.ledger, snap_wf_led);
+            assert_eq!(wf.patho_field_updates_run, u64::MAX);
+        }
+
+        // 3. Combined maintenance (10 uJ) + large replication (250 * 2^50 uJ) exact accounting without f64 ULP cancellation.
+        {
+            let rep_bio = 1i64 << 50;
+            let load_umol = 1i64 << 50;
+            let bio_floor = 4i64;
+            let atp_uj_start = 1i64 << 60;
+            let mut pw = PathoWorld::new(4);
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Living as usize][Species::Organic as usize] = rep_bio + bio_floor + load_umol;
+            stock[Pool::Detritus as usize][Species::Organic as usize] = 1_000_000_000_000;
+            let mut led = Ledger::from_stock(stock).unwrap();
+            let sid = pw
+                .arena
+                .insert_excised(1, 0xDEAD_C0DE_1111_2222, 0, [None, None])
+                .unwrap();
+            {
+                let st = pw.arena.strains.get_mut(&sid).unwrap();
+                st.mut_rate = 0.0;
+                st.hijack_rate = 0.5;
+                st.burst_threshold = i64::MAX;
+                st.latency_prob = 0.0;
+            }
+            pw.inoculate_host(5, sid, load_umol, false, Pool::Living, &mut led)
+                .unwrap();
+            let mut gen = Genome::default();
+            let mut bio = rep_bio + bio_floor;
+            let mut atp = (atp_uj_start as f64) * 1e-3;
+            let mut ctx = HostContext {
+                host_id: 5,
+                cell: 0,
+                genome: &mut gen,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = pw
+                .step_host_with_source_options_exact_uj(
+                    CANONICAL_SEED,
+                    10,
+                    &mut ctx,
+                    None,
+                    false,
+                    atp_uj_start,
+                    &mut led,
+                )
+                .unwrap();
+            assert_eq!(out.hijacked_umol, rep_bio);
+            assert_eq!(out.replication_atp_cost_uj, 281_474_976_710_656_000);
+            assert_eq!(out.immune_atp_cost_uj, 281_474_976_710_666);
+            assert_eq!(out.atp_cost_uj, 281_756_451_687_366_666);
+
+            // Matching bursting fixture (burst_threshold = 2^51 skips Section 3d primary induction):
+            // verifies exact 2-term sum (250 * 2^50 + 10 = 281_474_976_710_656_010 uJ).
+            let mut pw_b = PathoWorld::new(4);
+            let mut stock_b = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock_b[Pool::Living as usize][Species::Organic as usize] = rep_bio + bio_floor + load_umol;
+            stock_b[Pool::Detritus as usize][Species::Organic as usize] = 1_000_000_000_000;
+            let mut led_b = Ledger::from_stock(stock_b).unwrap();
+            let sid_b = pw_b
+                .arena
+                .insert_excised(1, 0xDEAD_C0DE_1111_3333, 0, [None, None])
+                .unwrap();
+            {
+                let st = pw_b.arena.strains.get_mut(&sid_b).unwrap();
+                st.mut_rate = 0.0;
+                st.hijack_rate = 0.5;
+                st.burst_threshold = 1i64 << 51;
+                st.latency_prob = 0.0;
+            }
+            pw_b.inoculate_host(6, sid_b, load_umol, false, Pool::Living, &mut led_b)
+                .unwrap();
+            let mut gen_b = Genome::default();
+            let mut bio_b = rep_bio + bio_floor;
+            let mut atp_b = (atp_uj_start as f64) * 1e-3;
+            let mut ctx_b = HostContext {
+                host_id: 6,
+                cell: 0,
+                genome: &mut gen_b,
+                biomass: &mut bio_b,
+                min_structural_biomass: 2,
+                atp: &mut atp_b,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out_b = pw_b
+                .step_host_with_source_options_exact_uj(
+                    CANONICAL_SEED,
+                    10,
+                    &mut ctx_b,
+                    None,
+                    false,
+                    atp_uj_start,
+                    &mut led_b,
+                )
+                .unwrap();
+            assert_eq!(out_b.hijacked_umol, rep_bio);
+            assert_eq!(out_b.bursts, 1);
+            assert_eq!(out_b.replication_atp_cost_uj, 281_474_976_710_656_000);
+            assert_eq!(out_b.immune_atp_cost_uj, 10);
+            assert_eq!(out_b.atp_cost_uj, 281_474_976_710_656_010);
+
+            // End-to-end inside World::step_patho_hosts with clade logging enabled.
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            let all_ids: Vec<u64> = w.life.organisms.iter().map(|o| o.id).collect();
+            for id in all_ids {
+                w.patho.ensure_host(id);
+            }
+            let h_id = w.life.organisms[0].id;
+            w.life.organisms[0].cell = 0;
+            let h_floor = w.life.organisms[0]
+                .structural_biomass()
+                .saturating_add(2)
+                .max(sim_patho::MIN_HOST_BIOMASS);
+            let need_bio = (h_floor + rep_bio) - w.life.organisms[0].biomass;
+            let mut w_stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            let all_pools = [
+                Pool::Air,
+                Pool::Ocean,
+                Pool::Fresh,
+                Pool::Ice,
+                Pool::Soil,
+                Pool::Sediment,
+                Pool::Crust,
+                Pool::Mantle,
+                Pool::Living,
+                Pool::Detritus,
+                Pool::Props,
+                Pool::Particles,
+                Pool::Space,
+            ];
+            for p in all_pools {
+                for s in protocol::chemistry::ALL {
+                    w_stock[p as usize][s as usize] = w.ledger.amount(p, s);
+                }
+            }
+            w_stock[Pool::Living as usize][Species::Organic as usize] += need_bio + load_umol;
+            w.ledger = Ledger::from_stock(w_stock).unwrap();
+            w.life.organisms[0].biomass = h_floor + rep_bio;
+            w.life.organisms[0].atp_uj = atp_uj_start;
+            let w_sid = w
+                .patho
+                .arena
+                .insert_excised(w.tick, 0xDEAD_C0DE_3333_4444, 0, [None, None])
+                .unwrap();
+            {
+                let st = w.patho.arena.strains.get_mut(&w_sid).unwrap();
+                st.mut_rate = 0.0;
+                st.hijack_rate = 0.5;
+                st.burst_threshold = i64::MAX;
+                st.latency_prob = 0.0;
+            }
+            w.patho
+                .inoculate_host(h_id, w_sid, load_umol, false, Pool::Living, &mut w.ledger)
+                .unwrap();
+            w.patho_clade_log = Some(BTreeMap::new());
+            w.step_patho_hosts(w.tick + PATHO_HOST_CADENCE_TICKS)
+                .unwrap();
+            assert_eq!(
+                w.life.organisms[0].atp_uj,
+                atp_uj_start - 281_756_451_687_366_666
+            );
+            let cl_st = &w.patho_clade_log.as_ref().unwrap()[&h_id];
+            assert_eq!(cl_st.replication_atp_uj, 281_474_976_710_656_000);
+            assert_eq!(cl_st.immune_atp_uj, 281_474_976_710_666);
+            assert_eq!(cl_st.atp_uj, 281_756_451_687_366_666);
+        }
+
+        // 4. stoch_round handles rep_f > 2^63 before biomass/ATP affordability caps without wrap or panic.
+        {
+            let big_avail = 4_611_686_018_427_387_000i64;
+            let big_load = 4_611_686_018_427_387_000i64;
+            let bio_floor = 4i64;
+            let mut pw = PathoWorld::new(4);
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Living as usize][Species::Organic as usize] = big_avail + bio_floor;
+            stock[Pool::Detritus as usize][Species::Organic as usize] = big_load;
+            let mut led = Ledger::from_stock(stock).unwrap();
+            let sid = pw
+                .arena
+                .insert_excised(1, 0xFACE_0001_0002_0003, 0, [None, None])
+                .unwrap();
+            {
+                let st = pw.arena.strains.get_mut(&sid).unwrap();
+                st.mut_rate = 0.0;
+                st.hijack_rate = 0.5;
+                st.burst_threshold = i64::MAX;
+                st.latency_prob = 0.0;
+            }
+            pw.inoculate_host(12, sid, big_load, false, Pool::Detritus, &mut led)
+                .unwrap();
+            let mut gen = Genome::default();
+            let mut bio = big_avail + bio_floor;
+            let mut atp = (i64::MAX / 2) as f64;
+            let mut ctx = HostContext {
+                host_id: 12,
+                cell: 0,
+                genome: &mut gen,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = pw
+                .step_host_with_source_options(CANONICAL_SEED, 7, &mut ctx, None, false, &mut led)
+                .unwrap();
+            assert_eq!(out.hijacked_umol, big_avail);
+            assert!(out.atp_cost_uj > 0);
+            assert_eq!(pw.audit(&led), Ok(()));
+
+            // Also verify ATP affordability cap when rep_f > 2^63 and exact ATP cap < avail_biomass.
+            let mut pw2 = PathoWorld::new(4);
+            let mut stock2 = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock2[Pool::Living as usize][Species::Organic as usize] = big_avail + bio_floor;
+            stock2[Pool::Detritus as usize][Species::Organic as usize] = big_load;
+            let mut led2 = Ledger::from_stock(stock2).unwrap();
+            let sid2 = pw2
+                .arena
+                .insert_excised(1, 0xFACE_0004_0005_0006, 0, [None, None])
+                .unwrap();
+            {
+                let st = pw2.arena.strains.get_mut(&sid2).unwrap();
+                st.mut_rate = 0.0;
+                st.hijack_rate = 0.5;
+                st.burst_threshold = i64::MAX;
+                st.latency_prob = 0.0;
+            }
+            pw2.inoculate_host(13, sid2, big_load, false, Pool::Detritus, &mut led2)
+                .unwrap();
+            let mut gen2 = Genome::default();
+            let mut bio2 = big_avail + bio_floor;
+            let atp_uj_cap = 250_000_010i64;
+            let mut atp2 = (atp_uj_cap as f64) * 1e-3;
+            let mut ctx2 = HostContext {
+                host_id: 13,
+                cell: 0,
+                genome: &mut gen2,
+                biomass: &mut bio2,
+                min_structural_biomass: 2,
+                atp: &mut atp2,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out2 = pw2
+                .step_host_with_source_options_exact_uj(
+                    CANONICAL_SEED,
+                    7,
+                    &mut ctx2,
+                    None,
+                    false,
+                    atp_uj_cap,
+                    &mut led2,
+                )
+                .unwrap();
+            assert_eq!(out2.hijacked_umol, 1_000_000);
+            assert_eq!(out2.immune_atp_cost_uj, 10);
+            assert_eq!(out2.replication_atp_cost_uj, 250_000_000);
+            assert_eq!(out2.atp_cost_uj, 250_000_010);
+            assert_eq!(pw2.audit(&led2), Ok(()));
+        }
+    }
+
+    #[test]
+    fn wave33_astra_sol_w32_remediations() {
+        // 1. Multi-item batch atomicity in process_new_deaths, register_newborns_and_excise, and seed_viral_strains.
+        {
+            // (a) process_new_deaths 2-record rollback on record 1 failure (`missing death origin counter overflow` and `lysis death counter overflow`).
+            let build_two_dying = || -> (World, u64, u64, usize) {
+                let mut wd = World::new(CANONICAL_SEED).unwrap();
+                let (deep_c, z_c) = test_prep_deep_world(&mut wd);
+                let g5 = sim_life::development::anguilliform_swimmer_fixture();
+                let mut st = sim_patho::MobileStrain::new_excised(
+                    0,
+                    0,
+                    0x7777_8888_9999_0001,
+                    0,
+                    [None, None],
+                );
+                st.hijack_rate = 0.0;
+                st.burst_threshold = 200;
+                st.latency_prob = 1.0;
+                st.stress_excision_threshold = 2.0;
+                let sid_d = wd.patho.arena.insert_custom(st).unwrap();
+                let fid0 = wd
+                    .life
+                    .inject_detrital_founder(&mut wd.ledger, wd.tick, deep_c, [0.1, 0.1, z_c], g5.clone(), 5, 24)
+                    .unwrap();
+                let fid1 = wd
+                    .life
+                    .inject_detrital_founder(&mut wd.ledger, wd.tick, deep_c, [0.2, 0.2, z_c], g5, 5, 24)
+                    .unwrap();
+                wd.life.debit_bed_detritus(deep_c, 20);
+                wd.patho
+                    .inoculate_host(fid0, sid_d, 10, true, Pool::Detritus, &mut wd.ledger)
+                    .unwrap();
+                wd.patho
+                    .inoculate_host(fid1, sid_d, 10, true, Pool::Detritus, &mut wd.ledger)
+                    .unwrap();
+                wd.last_registered_host_id = fid0.max(fid1);
+                wd.refresh_env(1);
+                for step_i in 1u64..=64 {
+                    for fid in [fid0, fid1] {
+                        if let Some(o) = wd.life.organisms.iter_mut().find(|o| o.id == fid) {
+                            o.oxidized = o.oxidized.max(400);
+                            o.atp_uj = o.atp_uj.max(2_000_000);
+                            o.position[2] = z_c;
+                            o.mechanics.translate([0.0, 0.0, z_c - o.mechanics.center()[2]]);
+                        }
+                    }
+                    wd.life.tick_with_env_hint(step_i, &mut wd.ledger, &wd.env_buf, false);
+                    wd.ocean_chem.try_apply_bio_deltas(&wd.life.cell_chem_deltas).unwrap();
+                    let has0 = wd.life.pending_deaths.iter().any(|r| r.id == fid0);
+                    let has1 = wd.life.pending_deaths.iter().any(|r| r.id == fid1);
+                    if has0 && has1 {
+                        break;
+                    }
+                    if !has0 && !has1 {
+                        wd.process_new_deaths().unwrap();
+                    }
+                }
+                let drained = wd.life.drain_pending_deaths_with_origins();
+                assert!(drained.iter().any(|(r, o)| r.id == fid0 && o.is_some()));
+                assert!(drained.iter().any(|(r, o)| r.id == fid1 && o.is_some()));
+                wd.life.restore_pending_deaths_with_origins(drained);
+                (wd, fid0, fid1, deep_c)
+            };
+
+            let (mut wd_m, _fid0_b, _fid1_b, deep_c) = {
+                let (mut w2, f0, f1, dc) = build_two_dying();
+                let d2 = w2.life.drain_pending_deaths_with_origins();
+                let mut f0_first: Vec<_> = d2
+                    .into_iter()
+                    .map(|(r, o)| {
+                        let o2 = if r.id == f1 { None } else { o };
+                        (r, o2)
+                    })
+                    .collect();
+                f0_first.sort_by_key(|(r, _)| if r.id == f0 { 0u8 } else { 1u8 });
+                w2.life.restore_pending_deaths_with_origins(f0_first);
+                (w2, f0, f1, dc)
+            };
+            wd_m.patho_missing_death_origins = u64::MAX;
+            let snap_m_patho = wd_m.patho.clone();
+            let snap_m_led = wd_m.ledger.clone();
+            let snap_m_det = wd_m.life.cell_detritus()[deep_c];
+            let snap_m_pom = wd_m.life.cell_pom()[deep_c];
+            let snap_m_core = wd_m.geo.drill_core(deep_c);
+            let snap_m_last = wd_m.last_step_deaths.len();
+            let snap_m_proc = wd_m.processed_deaths;
+            assert_eq!(
+                wd_m.process_new_deaths(),
+                Err("missing death origin counter overflow")
+            );
+            assert_eq!(wd_m.patho, snap_m_patho);
+            assert_eq!(wd_m.ledger, snap_m_led);
+            assert_eq!(wd_m.life.cell_detritus()[deep_c], snap_m_det);
+            assert_eq!(wd_m.life.cell_pom()[deep_c], snap_m_pom);
+            assert_eq!(wd_m.geo.drill_core(deep_c), snap_m_core);
+            assert_eq!(wd_m.last_step_deaths.len(), snap_m_last);
+            assert_eq!(wd_m.processed_deaths, snap_m_proc);
+            assert_eq!(wd_m.patho_missing_death_origins, u64::MAX);
+            assert_eq!(wd_m.life.pending_deaths.len(), 2);
+            wd_m.patho_missing_death_origins = 0;
+            wd_m.process_new_deaths().unwrap();
+            assert_eq!(wd_m.patho_missing_death_origins, 1);
+            assert_eq!(wd_m.audit(), Ok(()));
+
+            let (mut wd_l, fl0, fl1, deep_cl) = build_two_dying();
+            let d_l = wd_l.life.drain_pending_deaths_with_origins();
+            let mut l_recs: Vec<_> = d_l
+                .into_iter()
+                .map(|(mut r, orig)| {
+                    if r.id == fl1 {
+                        r.cause = DeathCause::ViralLysis;
+                    }
+                    (r, orig)
+                })
+                .collect();
+            l_recs.sort_by_key(|(r, _)| if r.id == fl0 { 0u8 } else { 1u8 });
+            wd_l.life.restore_pending_deaths_with_origins(l_recs);
+            wd_l.patho.total_deaths_lysis = u64::MAX;
+            let snap_l_patho = wd_l.patho.clone();
+            let snap_l_led = wd_l.ledger.clone();
+            let snap_l_det = wd_l.life.cell_detritus()[deep_cl];
+            let snap_l_pom = wd_l.life.cell_pom()[deep_cl];
+            let snap_l_core = wd_l.geo.drill_core(deep_cl);
+            let snap_l_last = wd_l.last_step_deaths.len();
+            let snap_l_proc = wd_l.processed_deaths;
+            assert_eq!(
+                wd_l.process_new_deaths(),
+                Err("lysis death counter overflow")
+            );
+            assert_eq!(wd_l.patho, snap_l_patho);
+            assert_eq!(wd_l.ledger, snap_l_led);
+            assert_eq!(wd_l.life.cell_detritus()[deep_cl], snap_l_det);
+            assert_eq!(wd_l.life.cell_pom()[deep_cl], snap_l_pom);
+            assert_eq!(wd_l.geo.drill_core(deep_cl), snap_l_core);
+            assert_eq!(wd_l.last_step_deaths.len(), snap_l_last);
+            assert_eq!(wd_l.processed_deaths, snap_l_proc);
+            assert_eq!(wd_l.life.pending_deaths.len(), 2);
+            wd_l.patho.total_deaths_lysis = 0;
+            wd_l.process_new_deaths().unwrap();
+            assert_eq!(wd_l.patho.total_deaths_lysis, 1);
+            assert_eq!(wd_l.audit(), Ok(()));
+
+            // (b) register_newborns_and_excise 2-newborn batch where child 0 inherits microbiome + excises (u64::MAX - 1 -> u64::MAX)
+            // and child 1 hits `excision counter overflow`, forcing full batch rollback.
+            let mut wr = World::new(CANONICAL_SEED).unwrap();
+            wr.patho.excision_enabled = true;
+            let parent_idx = 0usize;
+            let parent_id = wr.life.organisms[parent_idx].id;
+            let max_existing = wr.life.organisms.iter().map(|o| o.id).max().unwrap_or(0);
+            wr.last_registered_host_id = max_existing;
+            let t_probe = (1u64..100_000)
+                .find(|&cand_t| {
+                    sim_patho::PathoWorld::would_excise(
+                        wr.seed,
+                        cand_t,
+                        max_existing + 1,
+                        1.5e-4,
+                    )
+                })
+                .expect("deterministic would_excise tick for child 0");
+            let id_child0 = max_existing + 1;
+            let id_child1 = ((id_child0 + 1)..(id_child0 + 100_000))
+                .find(|&cand_id| {
+                    sim_patho::PathoWorld::would_excise(wr.seed, t_probe, cand_id, 1.5e-4)
+                })
+                .expect("deterministic would_excise id for child 1");
+            let mut child0 = wr.life.organisms[parent_idx].clone();
+            child0.id = id_child0;
+            child0.parent = parent_id;
+            child0.land = None;
+            child0.biomass = 40;
+            *child0.autotrophic_stock_mut() = 20.0;
+            let mut child1 = child0.clone();
+            child1.id = id_child1;
+            let need_live = child0.biomass + child1.biomass;
+            let mut wr_stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            for p in [
+                Pool::Air,
+                Pool::Ocean,
+                Pool::Fresh,
+                Pool::Ice,
+                Pool::Soil,
+                Pool::Sediment,
+                Pool::Crust,
+                Pool::Mantle,
+                Pool::Living,
+                Pool::Detritus,
+                Pool::Props,
+                Pool::Particles,
+                Pool::Space,
+            ] {
+                for s in protocol::chemistry::ALL {
+                    wr_stock[p as usize][s as usize] = wr.ledger.amount(p, s);
+                }
+            }
+            wr_stock[Pool::Living as usize][Species::Organic as usize] += need_live;
+            wr_stock[Pool::Detritus as usize][Species::Organic as usize] += 16;
+            wr.ledger = Ledger::from_stock(wr_stock).unwrap();
+            wr.patho
+                .colonize_microbiome(parent_id, 7, 16, Pool::Detritus, &mut wr.ledger)
+                .unwrap();
+            let snap_parent_micro = wr.patho.hosts[&parent_id].microbiome;
+            wr.life.organisms.push(child0);
+            wr.life.organisms.push(child1);
+            wr.patho.total_excisions = u64::MAX - 1;
+            let idx_c0 = wr.life.organisms.len() - 2;
+            let idx_c1 = wr.life.organisms.len() - 1;
+
+            let snap_r_patho = wr.patho.clone();
+            let snap_r_led = wr.ledger.clone();
+            let snap_r_det = wr.life.cell_detritus().to_vec();
+            let snap_r_last = wr.last_registered_host_id;
+            let snap_c0_bio = wr.life.organisms[idx_c0].biomass;
+            let snap_c0_auto = wr.life.organisms[idx_c0].autotrophic_stock();
+            let snap_c1_bio = wr.life.organisms[idx_c1].biomass;
+            let snap_c1_auto = wr.life.organisms[idx_c1].autotrophic_stock();
+            assert_eq!(
+                wr.register_newborns_and_excise(t_probe),
+                Err("excision counter overflow")
+            );
+            assert_eq!(wr.patho, snap_r_patho);
+            assert_eq!(wr.patho.hosts[&parent_id].microbiome, snap_parent_micro);
+            assert_eq!(wr.ledger, snap_r_led);
+            assert_eq!(wr.life.cell_detritus(), snap_r_det.as_slice());
+            assert_eq!(wr.last_registered_host_id, snap_r_last);
+            assert_eq!(wr.life.organisms[idx_c0].biomass, snap_c0_bio);
+            assert_eq!(wr.life.organisms[idx_c0].autotrophic_stock(), snap_c0_auto);
+            assert_eq!(wr.life.organisms[idx_c1].biomass, snap_c1_bio);
+            assert_eq!(wr.life.organisms[idx_c1].autotrophic_stock(), snap_c1_auto);
+            assert!(!wr.patho.hosts.contains_key(&id_child0));
+            assert!(!wr.patho.hosts.contains_key(&id_child1));
+
+            // (c) seed_viral_strains(2) with 2 funded candidates and total_excisions == u64::MAX - 1
+            // must roll back candidate 0 completely when candidate 1 hits `excision counter overflow`.
+            let mut ws = World::new(CANONICAL_SEED).unwrap();
+            ws.last_registered_host_id = ws.life.organisms.iter().map(|o| o.id).max().unwrap_or(0);
+            ws.patho.total_excisions = u64::MAX - 1;
+            ws.patho_clade_log = Some(BTreeMap::new());
+            let snap_s_patho = ws.patho.clone();
+            let snap_s_led = ws.ledger.clone();
+            let snap_s_bios: Vec<(u64, i64, f64)> = ws
+                .life
+                .organisms
+                .iter()
+                .map(|o| (o.id, o.biomass, o.autotrophic_stock()))
+                .collect();
+            let snap_s_det = ws.life.cell_detritus().to_vec();
+            let snap_s_log = ws.patho_clade_log.clone();
+            assert_eq!(ws.seed_viral_strains(2), Err("excision counter overflow"));
+            assert_eq!(ws.patho, snap_s_patho);
+            assert_eq!(ws.ledger, snap_s_led);
+            assert_eq!(
+                ws.life
+                    .organisms
+                    .iter()
+                    .map(|o| (o.id, o.biomass, o.autotrophic_stock()))
+                    .collect::<Vec<_>>(),
+                snap_s_bios
+            );
+            assert_eq!(ws.life.cell_detritus(), snap_s_det.as_slice());
+            assert_eq!(ws.patho_clade_log, snap_s_log);
+            assert_eq!(ws.audit(), Ok(()));
+        }
+
+        // 2. Prune counter overflow error propagation across try_insert_excised, seed_excision, try_mutate_daughter, and host burst/shed.
+        {
+            let make_full_with_one_prunable = || -> (PathoWorld, Ledger, u32, u32) {
+                let mut pw = PathoWorld::new(4);
+                let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+                stock[Pool::Living as usize][Species::Organic as usize] = 1_000;
+                stock[Pool::Detritus as usize][Species::Organic as usize] = 1_000;
+                let led = Ledger::from_stock(stock).unwrap();
+                let leaf_sid = pw
+                    .arena
+                    .insert_excised(1, 0xAAAA_0000_0000_0001, 0, [None, None])
+                    .unwrap();
+                let mut mut_st = sim_patho::MobileStrain::new_excised(
+                    0,
+                    1,
+                    0xAAAA_0000_0000_0002,
+                    0,
+                    [None, None],
+                );
+                mut_st.mut_rate = 1.20;
+                mut_st.hijack_rate = 0.0;
+                mut_st.burst_threshold = 4;
+                mut_st.latency_prob = 0.0;
+                let parent_sid = pw.arena.insert_custom(mut_st).unwrap();
+                pw.arena.inc_active_hosts(parent_sid);
+                for k in 3..=(protocol::STRAIN_CAP as u32) {
+                    let s = sim_patho::MobileStrain::new_excised(
+                        k,
+                        1,
+                        u64::from(k) * 0x10101,
+                        0,
+                        [None, None],
+                    );
+                    let id = pw.arena.insert_custom(s).unwrap();
+                    pw.arena.inc_active_hosts(id);
+                }
+                assert_eq!(pw.arena.active_count(), protocol::STRAIN_CAP);
+                (pw, led, leaf_sid, parent_sid)
+            };
+
+            let (mut pw, mut led, leaf_sid, parent_sid) = make_full_with_one_prunable();
+            pw.arena.total_pruned = u64::MAX;
+            let gen = Genome::default();
+
+            let snap_arena = pw.arena.clone();
+            assert_eq!(
+                pw.arena.try_insert_excised(20, 0xBBBB_CCCC_DDDD_EEEE, 0, [None, None]),
+                Err("strain prune counter overflow")
+            );
+            assert_eq!(pw.arena, snap_arena);
+
+            let mut bio = 50i64;
+            let snap_pw = pw.clone();
+            let snap_led = led.clone();
+            assert_eq!(
+                pw.seed_excision_from_host_spatial_with_floor(
+                    CANONICAL_SEED,
+                    20,
+                    7,
+                    0,
+                    &gen,
+                    &mut bio,
+                    4,
+                    2,
+                    &mut led,
+                ),
+                Err("strain prune counter overflow")
+            );
+            assert_eq!(pw, snap_pw);
+            assert_eq!(led, snap_led);
+            assert_eq!(bio, 50);
+
+            let mut_tick = (1u64..128)
+                .find(|&tk| {
+                    let mut a_chk = pw.arena.clone();
+                    a_chk.total_pruned = 0;
+                    a_chk
+                        .try_mutate_daughter(
+                            CANONICAL_SEED,
+                            tk,
+                            7,
+                            parent_sid,
+                            &gen,
+                            false,
+                            0.0,
+                            0x3000,
+                        )
+                        .unwrap()
+                        != parent_sid
+                })
+                .expect("mutating tick for full arena check");
+            assert_eq!(
+                pw.arena.try_mutate_daughter(
+                    CANONICAL_SEED,
+                    mut_tick,
+                    7,
+                    parent_sid,
+                    &gen,
+                    false,
+                    0.0,
+                    0x3000,
+                ),
+                Err("strain prune counter overflow")
+            );
+            assert_eq!(pw.arena, snap_arena);
+
+            // Burst inside host step returns `Err("strain prune counter overflow")` with full rollback.
+            let (mut pw_burst, mut led_burst, _leaf_b, parent_b) = make_full_with_one_prunable();
+            pw_burst
+                .inoculate_host(7, parent_b, 8, false, Pool::Living, &mut led_burst)
+                .unwrap();
+            pw_burst.arena.total_pruned = u64::MAX;
+            let snap_pw_b = pw_burst.clone();
+            let snap_led_b = led_burst.clone();
+            let mut bio_b = 50i64;
+            let mut atp_b = 50.0f64;
+            let mut ctx_b = HostContext {
+                host_id: 7,
+                cell: 0,
+                genome: &mut gen.clone(),
+                biomass: &mut bio_b,
+                min_structural_biomass: 2,
+                atp: &mut atp_b,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            assert_eq!(
+                pw_burst.step_host_with_source_options_exact_uj(
+                    CANONICAL_SEED,
+                    mut_tick,
+                    &mut ctx_b,
+                    None,
+                    false,
+                    50_000,
+                    &mut led_burst,
+                ),
+                Err("strain prune counter overflow")
+            );
+            assert_eq!(pw_burst, snap_pw_b);
+            assert_eq!(led_burst, snap_led_b);
+            assert_eq!(bio_b, 50);
+            assert_eq!(atp_b.to_bits(), 50.0f64.to_bits());
+
+            // Shed inside host step propagates `Err("strain prune counter overflow")` with full rollback.
+            let (mut pw_shed, mut led_shed, _leaf_s, parent_s) = make_full_with_one_prunable();
+            pw_shed.arena.strains.get_mut(&parent_s).unwrap().burst_threshold = 400;
+            pw_shed
+                .inoculate_host(9, parent_s, 20, false, Pool::Living, &mut led_shed)
+                .unwrap();
+            let shed_mut_tick = (1u64..1024)
+                .find(|&tk| {
+                    let mut p_probe = pw_shed.clone();
+                    let mut l_probe = led_shed.clone();
+                    let mut b_p = 50i64;
+                    let mut a_p = 50.0f64;
+                    let mut g_p = gen.clone();
+                    let mut c_p = HostContext {
+                        host_id: 9,
+                        cell: 0,
+                        genome: &mut g_p,
+                        biomass: &mut b_p,
+                        min_structural_biomass: 2,
+                        atp: &mut a_p,
+                        stress: 0.0,
+                        uv_transmittance: 0.0,
+                    };
+                    p_probe
+                        .step_host_with_source_options_exact_uj(
+                            CANONICAL_SEED,
+                            tk,
+                            &mut c_p,
+                            None,
+                            false,
+                            50_000,
+                            &mut l_probe,
+                        )
+                        .unwrap();
+                    p_probe.arena.total_pruned > 0
+                })
+                .expect("tick where host shed invokes mutation");
+            pw_shed.arena.total_pruned = u64::MAX;
+            let snap_pw_s = pw_shed.clone();
+            let snap_led_s = led_shed.clone();
+            let mut bio_s = 50i64;
+            let mut atp_s = 50.0f64;
+            let mut ctx_s = HostContext {
+                host_id: 9,
+                cell: 0,
+                genome: &mut gen.clone(),
+                biomass: &mut bio_s,
+                min_structural_biomass: 2,
+                atp: &mut atp_s,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            assert_eq!(
+                pw_shed.step_host_with_source_options_exact_uj(
+                    CANONICAL_SEED,
+                    shed_mut_tick,
+                    &mut ctx_s,
+                    None,
+                    false,
+                    50_000,
+                    &mut led_shed,
+                ),
+                Err("strain prune counter overflow")
+            );
+            assert_eq!(pw_shed, snap_pw_s);
+            assert_eq!(led_shed, snap_led_s);
+            assert_eq!(bio_s, 50);
+            assert_eq!(atp_s.to_bits(), 50.0f64.to_bits());
+
+            // All-extant saturated arena at total_pruned == u64::MAX still returns Ok(None)/Ok(parent_id).
+            pw.arena.inc_active_hosts(leaf_sid);
+            assert_eq!(
+                pw.arena.try_insert_excised(20, 0xBBBB_CCCC_DDDD_EEEE, 0, [None, None]),
+                Ok(None)
+            );
+            assert_eq!(
+                pw.seed_excision_from_host_spatial_with_floor(
+                    CANONICAL_SEED,
+                    20,
+                    7,
+                    0,
+                    &gen,
+                    &mut bio,
+                    4,
+                    2,
+                    &mut led,
+                ),
+                Ok((None, 0))
+            );
+            assert_eq!(
+                pw.arena.try_mutate_daughter(
+                    CANONICAL_SEED,
+                    mut_tick,
+                    7,
+                    parent_sid,
+                    &gen,
+                    false,
+                    0.0,
+                    0x3000,
+                ),
+                Ok(parent_sid)
+            );
+        }
+
+        // 3. Exact-uJ residual 1 uJ spending in Section 3d & public float-stock floor (< 0.25 ATP funds 0 hijack).
+        {
+            let rep_bio = 1i64 << 50;
+            let load_umol = 1i64 << 50;
+            let bio_floor = 4i64;
+            let atp_uj_start = 281_474_976_710_656_011i64; // 10 (maint) + 250 * 2^50 (rep) + 1 uJ residual
+            let mut pw = PathoWorld::new(4);
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Living as usize][Species::Organic as usize] = rep_bio + bio_floor + load_umol;
+            stock[Pool::Detritus as usize][Species::Organic as usize] = 1_000_000_000_000;
+            let mut led = Ledger::from_stock(stock).unwrap();
+            let sid = pw
+                .arena
+                .insert_excised(1, 0xDEAD_C0DE_7777_8888, 0, [None, None])
+                .unwrap();
+            {
+                let st = pw.arena.strains.get_mut(&sid).unwrap();
+                st.mut_rate = 0.0;
+                st.hijack_rate = 0.5;
+                st.burst_threshold = i64::MAX;
+                st.latency_prob = 0.0;
+            }
+            pw.inoculate_host(5, sid, load_umol, false, Pool::Living, &mut led)
+                .unwrap();
+            let mut gen = Genome::default();
+            let mut bio = rep_bio + bio_floor;
+            let mut atp = (atp_uj_start as f64) * 1e-3;
+            let mut ctx = HostContext {
+                host_id: 5,
+                cell: 0,
+                genome: &mut gen,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = pw
+                .step_host_with_source_options_exact_uj(
+                    CANONICAL_SEED,
+                    10,
+                    &mut ctx,
+                    None,
+                    false,
+                    atp_uj_start,
+                    &mut led,
+                )
+                .unwrap();
+            assert_eq!(out.hijacked_umol, rep_bio);
+            assert_eq!(out.replication_atp_cost_uj, 281_474_976_710_656_000);
+            assert_eq!(out.immune_atp_cost_uj, 11);
+            assert_eq!(out.atp_cost_uj, atp_uj_start);
+            assert_eq!(atp, 0.0);
+
+            // End-to-end World::step_patho_hosts drains the remaining 1 uJ cleanly (`org.atp_uj == 0`).
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            let all_ids: Vec<u64> = w.life.organisms.iter().map(|o| o.id).collect();
+            for id in all_ids {
+                w.patho.ensure_host(id);
+            }
+            let h_id = w.life.organisms[0].id;
+            w.life.organisms[0].cell = 0;
+            let h_floor = w.life.organisms[0]
+                .structural_biomass()
+                .saturating_add(2)
+                .max(sim_patho::MIN_HOST_BIOMASS);
+            let need_bio = (h_floor + rep_bio) - w.life.organisms[0].biomass;
+            let mut w_stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            for p in [
+                Pool::Air,
+                Pool::Ocean,
+                Pool::Fresh,
+                Pool::Ice,
+                Pool::Soil,
+                Pool::Sediment,
+                Pool::Crust,
+                Pool::Mantle,
+                Pool::Living,
+                Pool::Detritus,
+                Pool::Props,
+                Pool::Particles,
+                Pool::Space,
+            ] {
+                for s in protocol::chemistry::ALL {
+                    w_stock[p as usize][s as usize] = w.ledger.amount(p, s);
+                }
+            }
+            w_stock[Pool::Living as usize][Species::Organic as usize] += need_bio + load_umol;
+            w.ledger = Ledger::from_stock(w_stock).unwrap();
+            w.life.organisms[0].biomass = h_floor + rep_bio;
+            w.life.organisms[0].atp_uj = atp_uj_start;
+            let w_sid = w
+                .patho
+                .arena
+                .insert_excised(w.tick, 0xDEAD_C0DE_9999_0000, 0, [None, None])
+                .unwrap();
+            {
+                let st = w.patho.arena.strains.get_mut(&w_sid).unwrap();
+                st.mut_rate = 0.0;
+                st.hijack_rate = 0.5;
+                st.burst_threshold = i64::MAX;
+                st.latency_prob = 0.0;
+            }
+            w.patho
+                .inoculate_host(h_id, w_sid, load_umol, false, Pool::Living, &mut w.ledger)
+                .unwrap();
+            w.patho_clade_log = Some(BTreeMap::new());
+            w.step_patho_hosts(w.tick + PATHO_HOST_CADENCE_TICKS)
+                .unwrap();
+            assert_eq!(w.life.organisms[0].atp_uj, 0);
+            let cl_st = &w.patho_clade_log.as_ref().unwrap()[&h_id];
+            assert_eq!(cl_st.replication_atp_uj, 281_474_976_710_656_000);
+            assert_eq!(cl_st.immune_atp_uj, 11);
+            assert_eq!(cl_st.atp_uj, atp_uj_start);
+
+            // Public float-stock path: 0.249755859375 ATP (< 0.25) funds 0 hijack units; 0.25 funds 1 unit.
+            let mut pw_f = PathoWorld::new(4);
+            pw_f.set_immune_enabled(false);
+            let mut stock_f = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock_f[Pool::Living as usize][Species::Organic as usize] = 100;
+            stock_f[Pool::Detritus as usize][Species::Organic as usize] = 100;
+            let mut led_f = Ledger::from_stock(stock_f).unwrap();
+            let sid_f = pw_f
+                .arena
+                .insert_excised(1, 0xFACE_AAAA_0000_0001, 0, [None, None])
+                .unwrap();
+            {
+                let st = pw_f.arena.strains.get_mut(&sid_f).unwrap();
+                st.mut_rate = 0.0;
+                st.hijack_rate = 0.5;
+                st.burst_threshold = i64::MAX;
+                st.latency_prob = 0.0;
+            }
+            pw_f.inoculate_host(42, sid_f, 100, false, Pool::Detritus, &mut led_f)
+                .unwrap();
+            let mut gen_f = Genome::default();
+            let mut bio_f = 100i64;
+            let mut atp_low = 0.249755859375f64;
+            let mut ctx_low = HostContext {
+                host_id: 42,
+                cell: 0,
+                genome: &mut gen_f,
+                biomass: &mut bio_f,
+                min_structural_biomass: 2,
+                atp: &mut atp_low,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out_low = pw_f
+                .step_host_with_source(CANONICAL_SEED, 1, &mut ctx_low, None, &mut led_f)
+                .unwrap();
+            assert_eq!(out_low.hijacked_umol, 0);
+            assert_eq!(out_low.replication_atp_cost, 0.0);
+            assert_eq!(out_low.replication_atp_cost_uj, 0);
+            assert_eq!(atp_low.to_bits(), 0.249755859375f64.to_bits());
+
+            let mut atp_ok = 0.25f64;
+            let mut ctx_ok = HostContext {
+                host_id: 42,
+                cell: 0,
+                genome: &mut gen_f,
+                biomass: &mut bio_f,
+                min_structural_biomass: 2,
+                atp: &mut atp_ok,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out_ok = pw_f
+                .step_host_with_source(CANONICAL_SEED, 2, &mut ctx_ok, None, &mut led_f)
+                .unwrap();
+            assert_eq!(out_ok.hijacked_umol, 1);
+            assert_eq!(out_ok.replication_atp_cost, 0.25);
+            assert_eq!(out_ok.replication_atp_cost_uj, 250);
+            assert_eq!(atp_ok, 0.0);
+        }
+    }
+
+    #[test]
+    fn wave34_astra_sol_w33_remediations() {
+        // W34-1a: seed_viral_strains(2) with Pool::Particles::Organic at i64::MAX - 20 rolls back
+        // candidate 0 completely when candidate 1 overflows in `inoculate_host`.
+        {
+            let mut ws = World::new(CANONICAL_SEED).unwrap();
+            ws.last_registered_host_id = ws.life.organisms.iter().map(|o| o.id).max().unwrap_or(0);
+            ws.patho_clade_log = Some(BTreeMap::new());
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            for p in [
+                Pool::Air,
+                Pool::Ocean,
+                Pool::Fresh,
+                Pool::Ice,
+                Pool::Soil,
+                Pool::Sediment,
+                Pool::Crust,
+                Pool::Mantle,
+                Pool::Living,
+                Pool::Detritus,
+                Pool::Props,
+                Pool::Particles,
+                Pool::Space,
+            ] {
+                for s in protocol::chemistry::ALL {
+                    stock[p as usize][s as usize] = ws.ledger.amount(p, s);
+                }
+            }
+            let cur_part = stock[Pool::Particles as usize][Species::Organic as usize];
+            let target_part = i64::MAX - 20;
+            let delta = target_part - cur_part;
+            assert!(delta > 0);
+            stock[Pool::Space as usize][Species::Organic as usize] += delta;
+            ws.ledger = Ledger::from_stock(stock).unwrap();
+            ws.initial = ws.ledger.totals();
+            let occupied_cells: Vec<usize> = ws
+                .life
+                .organisms
+                .iter()
+                .map(|o| o.cell % CELLS)
+                .collect();
+            let c_bg = (0..CELLS)
+                .find(|c| !occupied_cells.contains(c))
+                .expect("empty background cell");
+            let sid_bg = ws
+                .patho
+                .arena
+                .insert_excised(ws.tick, 0xAAAA_BBBB_0000_0001, 0, [None, None])
+                .unwrap();
+            ws.patho
+                .field
+                .deposit_from_pool(
+                    Pool::Space,
+                    c_bg,
+                    sid_bg,
+                    delta,
+                    &mut ws.ledger,
+                    Some(&mut ws.patho.arena),
+                )
+                .unwrap();
+            assert_eq!(ws.ledger.amount(Pool::Particles, Species::Organic), target_part);
+
+            let snap_patho = ws.patho.clone();
+            let snap_led = ws.ledger.clone();
+            let snap_bios: Vec<(u64, i64, f64)> = ws
+                .life
+                .organisms
+                .iter()
+                .map(|o| (o.id, o.biomass, o.autotrophic_stock()))
+                .collect();
+            let snap_det = ws.life.cell_detritus().to_vec();
+            let snap_log = ws.patho_clade_log.clone();
+
+            assert_eq!(ws.seed_viral_strains(2), Err("overflow"));
+            assert_eq!(ws.patho, snap_patho);
+            assert_eq!(ws.ledger, snap_led);
+            assert_eq!(
+                ws.life
+                    .organisms
+                    .iter()
+                    .map(|o| (o.id, o.biomass, o.autotrophic_stock()))
+                    .collect::<Vec<_>>(),
+                snap_bios
+            );
+            assert_eq!(ws.life.cell_detritus(), snap_det.as_slice());
+            assert_eq!(ws.patho_clade_log, snap_log);
+            assert_eq!(ws.audit(), Ok(()));
+        }
+
+        // W34-1b: When the chosen candidate host has all MAX_HOST_INFECTIONS (4) infection slots occupied,
+        // seed_viral_strains(1) skips optional intracellular 4-umol inoculation cleanly and charges EXCISE_MASS_UMOL * 2 = 8.
+        {
+            let mut wf = World::new(CANONICAL_SEED).unwrap();
+            wf.last_registered_host_id = wf.life.organisms.iter().map(|o| o.id).max().unwrap_or(0);
+            let sea = wf.geo.sea_level_m(wf.tick);
+            let can_seed = |o: &sim_life::Organism| -> bool {
+                let floor = o
+                    .structural_biomass()
+                    .saturating_add(2)
+                    .max(sim_patho::MIN_HOST_BIOMASS);
+                o.land.is_none()
+                    && wf.geo.elevation_m(o.cell % CELLS, wf.tick) < sea
+                    && o.biomass >= 20
+                    && o.biomass.saturating_sub(sim_patho::EXCISE_MASS_UMOL * 2) >= floor
+            };
+            let mut counts = vec![0usize; CELLS];
+            for o in &wf.life.organisms {
+                if can_seed(o) {
+                    counts[o.cell % CELLS] += 1;
+                }
+            }
+            let top_idx = (0..wf.life.organisms.len())
+                .filter(|&i| can_seed(&wf.life.organisms[i]))
+                .max_by_key(|&i| (counts[wf.life.organisms[i].cell % CELLS], std::cmp::Reverse(i)))
+                .expect("top candidate");
+            let top_id = wf.life.organisms[top_idx].id;
+            let full_sids: Vec<u32> = (0..sim_patho::MAX_HOST_INFECTIONS)
+                .map(|slot| {
+                    wf.patho
+                        .arena
+                        .insert_excised(wf.tick, 0x1111_0001u64 + slot as u64, 0, [None, None])
+                        .unwrap()
+                })
+                .collect();
+            let mut st_full = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            for p in [
+                Pool::Air,
+                Pool::Ocean,
+                Pool::Fresh,
+                Pool::Ice,
+                Pool::Soil,
+                Pool::Sediment,
+                Pool::Crust,
+                Pool::Mantle,
+                Pool::Living,
+                Pool::Detritus,
+                Pool::Props,
+                Pool::Particles,
+                Pool::Space,
+            ] {
+                for s in protocol::chemistry::ALL {
+                    st_full[p as usize][s as usize] = wf.ledger.amount(p, s);
+                }
+            }
+            st_full[Pool::Space as usize][Species::Organic as usize] +=
+                4 * (sim_patho::MAX_HOST_INFECTIONS as i64);
+            wf.ledger = Ledger::from_stock(st_full).unwrap();
+            wf.initial = wf.ledger.totals();
+            for sid in full_sids {
+                wf.patho
+                    .inoculate_host(top_id, sid, 4, true, Pool::Space, &mut wf.ledger)
+                    .unwrap();
+            }
+            wf.patho_clade_log = Some(BTreeMap::from([(
+                top_id,
+                HostPathoCladeStats {
+                    excised_umol: i64::MAX - (sim_patho::EXCISE_MASS_UMOL * 2),
+                    ..Default::default()
+                },
+            )]));
+            let bio_before = wf.life.organisms[top_idx].biomass;
+            let seeded = wf.seed_viral_strains(1).unwrap();
+            assert_eq!(seeded.len(), 1);
+            assert_eq!(bio_before - wf.life.organisms[top_idx].biomass, sim_patho::EXCISE_MASS_UMOL * 2);
+            assert_eq!(wf.patho_clade_log.as_ref().unwrap()[&top_id].excised_umol, i64::MAX);
+            assert_eq!(wf.audit(), Ok(()));
+        }
+
+        // W34-2: register_newborns_and_excise succeeds cleanly on a non-excising tick even when excised_umol == i64::MAX.
+        {
+            let mut wr = World::new(CANONICAL_SEED).unwrap();
+            wr.patho.excision_enabled = true;
+            let nb_idx = wr
+                .life
+                .organisms
+                .iter()
+                .position(|o| {
+                    o.land.is_none()
+                        && o.biomass > 20
+                        && o.biomass.saturating_sub(sim_patho::EXCISE_MASS_UMOL)
+                            >= o.structural_biomass().saturating_add(2).max(sim_patho::MIN_HOST_BIOMASS)
+                })
+                .expect("eligible organism");
+            let nb_id = wr.life.organisms[nb_idx].id;
+            wr.last_registered_host_id = nb_id.saturating_sub(1);
+            wr.patho_clade_log = Some(BTreeMap::from([(
+                nb_id,
+                HostPathoCladeStats {
+                    excised_umol: i64::MAX,
+                    ..Default::default()
+                },
+            )]));
+            let t_skip = (wr.tick + 1..wr.tick + 20_000)
+                .find(|&t| !sim_patho::PathoWorld::would_excise(wr.seed, t, nb_id, 1.5e-4))
+                .expect("non-excising tick");
+            assert_eq!(wr.register_newborns_and_excise(t_skip), Ok(()));
+            assert!(wr.last_registered_host_id >= nb_id);
+            assert_eq!(wr.patho_clade_log.as_ref().unwrap()[&nb_id].excised_umol, i64::MAX);
+            assert_eq!(wr.audit(), Ok(()));
+        }
+
+        // W34-3: Geo::record_fossil & World::process_new_deaths commit fossils cleanly across u64 draw space.
+        {
+            let mut wp = World::new(CANONICAL_SEED).unwrap();
+            let mut sample_fossil = wp.life.organisms[0].fossil_summary(wp.tick, true);
+            sample_fossil.mineral_q = 255;
+            let _ = wp.geo.record_fossil(0, sample_fossil.clone(), 100.0, 0.0);
+
+            let dead_rec = sim_life::DeathRecord {
+                tick: wp.tick,
+                id: 99_999_999,
+                cell: 0,
+                cause: DeathCause::Senescence,
+                biomass: 0,
+                mineral_fraction: 1.0,
+                fossil: sample_fossil,
+                fixed: 0,
+                ingested: 0,
+                oxidized: 0,
+                fermented: 0,
+            };
+            wp.life.deaths += 1;
+            wp.life.restore_pending_deaths_with_origins(vec![(dead_rec, None)]);
+            assert_eq!(wp.process_new_deaths(), Ok(()));
+            assert_eq!(wp.audit(), Ok(()));
+        }
+
+        // W34-4a: Public float-stock fractional maintenance (0.2529296875 ATP, inv=0.125 -> 0.2504296875)
+        // funds 1 hijack unit (`250 uJ`) instead of losing 1 uJ to initial floor truncation.
+        {
+            let mut pw = PathoWorld::new(4);
+            pw.set_immune_enabled(true);
+            pw.ensure_host(77).immune_investment = 0.125;
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Living as usize][Species::Organic as usize] = 100;
+            stock[Pool::Detritus as usize][Species::Organic as usize] = 100;
+            let mut led = Ledger::from_stock(stock).unwrap();
+            let sid = pw
+                .arena
+                .insert_excised(1, 0xFACE_BBBB_0000_0002, 0, [None, None])
+                .unwrap();
+            {
+                let st = pw.arena.strains.get_mut(&sid).unwrap();
+                st.mut_rate = 0.0;
+                st.hijack_rate = 0.5;
+                st.burst_threshold = i64::MAX;
+                st.latency_prob = 0.0;
+            }
+            pw.inoculate_host(77, sid, 100, false, Pool::Detritus, &mut led)
+                .unwrap();
+            let mut gen = Genome::default();
+            let mut bio = 100i64;
+            let mut atp = 0.2529296875f64;
+            let mut ctx = HostContext {
+                host_id: 77,
+                cell: 0,
+                genome: &mut gen,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = pw
+                .step_host_with_source(CANONICAL_SEED, 3, &mut ctx, None, &mut led)
+                .unwrap();
+            assert_eq!(out.hijacked_umol, 1);
+            assert_eq!(out.replication_atp_cost, 0.25);
+            assert_eq!(out.replication_atp_cost_uj, 250);
+            assert_eq!(out.atp_cost_uj, 252);
+            let pre_3d = 0.2529296875f64 - 0.02 * 0.125 - 0.25;
+            let prim_req = 0.25 * (0.03 * (1.0 / 30.0) * 0.125 * (pre_3d / 5.0)) * 101.0;
+            assert!((atp - (pre_3d - prim_req)).abs() < 1e-15, "atp={atp:?}");
+        }
+
+        // W34-4b: exact_rem_atp at rem_int == 2^52 uJ with 0.5 uJ fractional maintenance debit
+        // produces 4_503_599_627_370.495 ATP instead of rounding up to .496.
+        {
+            let mut pw = PathoWorld::new(4);
+            pw.set_immune_enabled(true);
+            pw.ensure_host(88).immune_investment = 0.125;
+            let stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            let mut led = Ledger::from_stock(stock).unwrap();
+            let mut gen = Genome::default();
+            let mut bio = 100i64;
+            let atp_uj_start: i64 = (1i64 << 52) + 2;
+            let mut atp = (atp_uj_start as f64) / 1000.0;
+            let mut ctx = HostContext {
+                host_id: 88,
+                cell: 0,
+                genome: &mut gen,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = pw
+                .step_host_with_source_options_exact_uj(
+                    CANONICAL_SEED,
+                    1,
+                    &mut ctx,
+                    None,
+                    false,
+                    atp_uj_start,
+                    &mut led,
+                )
+                .unwrap();
+            assert_eq!(
+                atp.to_bits(),
+                4_503_599_627_370.495f64.to_bits(),
+                "got atp={atp:?}"
+            );
+            assert_ne!(atp.to_bits(), 4_503_599_627_370.496f64.to_bits());
+            assert_eq!(out.immune_atp_cost_uj, 3);
+            assert_eq!(out.atp_cost_uj, 3);
+        }
+    }
+
+    #[test]
+    fn wave35_astra63_remediations() {
+        // W35-1a: Astra Case A — float-stock atp=0.2628125, inv=0.640625 leaves exact 0.25 ATP
+        // after maintenance (20.0 * 0.640625 = 12.8125 uJ), funding 1 hijack unit (250 uJ).
+        {
+            let mut pw = PathoWorld::new(4);
+            pw.set_immune_enabled(true);
+            pw.ensure_host(701).immune_investment = 0.640625;
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Living as usize][Species::Organic as usize] = 100;
+            stock[Pool::Detritus as usize][Species::Organic as usize] = 100;
+            let mut led = Ledger::from_stock(stock).unwrap();
+            let sid = pw
+                .arena
+                .insert_excised(1, 0xFACE_CCCC_0000_0001, 0, [None, None])
+                .unwrap();
+            {
+                let st = pw.arena.strains.get_mut(&sid).unwrap();
+                st.mut_rate = 0.0;
+                st.hijack_rate = 0.5;
+                st.burst_threshold = i64::MAX;
+                st.latency_prob = 0.0;
+            }
+            pw.inoculate_host(701, sid, 100, false, Pool::Detritus, &mut led)
+                .unwrap();
+            let mut gen = Genome::default();
+            let mut bio = 100i64;
+            let mut atp = 0.2628125f64;
+            let mut ctx = HostContext {
+                host_id: 701,
+                cell: 0,
+                genome: &mut gen,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = pw
+                .step_host_with_source(CANONICAL_SEED, 3, &mut ctx, None, &mut led)
+                .unwrap();
+            assert_eq!(out.hijacked_umol, 1, "expected 1 hijack unit for Case A");
+            assert_eq!(out.replication_atp_cost_uj, 250);
+            assert_eq!(out.replication_atp_cost, 0.25);
+        }
+
+        // W35-1b: Astra Case B — exact_atp_uj=555, inv=0.625, two self-reactive memory slots
+        // [0.5625, 0.9375] (12.5 + 109.6875 + 182.8125 = 305.0 uJ -> exact 250 uJ left -> 1 hijack).
+        {
+            let mut pw = PathoWorld::new(4);
+            pw.set_immune_enabled(true);
+            let h = pw.ensure_host(702);
+            h.immune_investment = 0.625;
+            let mut gen = Genome::default();
+            h.memory[0] = !gen.self_tag;
+            h.memory_strength[0] = 0.5625;
+            h.memory[1] = !gen.self_tag;
+            h.memory_strength[1] = 0.9375;
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Living as usize][Species::Organic as usize] = 100;
+            stock[Pool::Detritus as usize][Species::Organic as usize] = 100;
+            let mut led = Ledger::from_stock(stock).unwrap();
+            let sid = pw
+                .arena
+                .insert_excised(1, 0xFACE_CCCC_0000_0002, 0, [None, None])
+                .unwrap();
+            {
+                let st = pw.arena.strains.get_mut(&sid).unwrap();
+                st.mut_rate = 0.0;
+                st.hijack_rate = 0.5;
+                st.burst_threshold = i64::MAX;
+                st.latency_prob = 0.0;
+            }
+            pw.inoculate_host(702, sid, 100, false, Pool::Detritus, &mut led)
+                .unwrap();
+            let mut bio = 100i64;
+            let mut atp = 0.555f64;
+            let mut ctx = HostContext {
+                host_id: 702,
+                cell: 0,
+                genome: &mut gen,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = pw
+                .step_host_with_source_options_exact_uj(
+                    CANONICAL_SEED,
+                    3,
+                    &mut ctx,
+                    None,
+                    false,
+                    555,
+                    &mut led,
+                )
+                .unwrap();
+            assert_eq!(out.hijacked_umol, 1, "expected 1 hijack unit for Case B");
+            assert_eq!(out.replication_atp_cost_uj, 250);
+            assert_eq!(out.immune_atp_cost_uj, 305);
+            assert_eq!(out.atp_cost_uj, 555);
+        }
+
+        // W35-1c: 24-bit f32 complement strengths (1 - 2^-24, 2^-24) at inv=0.5, exact_atp_uj=440
+        // sum to 10 + 180 = 190.0 uJ via two_sum without catastrophic cancellation -> 250 uJ left.
+        {
+            let mut pw = PathoWorld::new(4);
+            pw.set_immune_enabled(true);
+            let h = pw.ensure_host(703);
+            h.immune_investment = 0.5;
+            let mut gen = Genome::default();
+            let eps = f32::from_bits(0x3380_0000); // 2^-24
+            h.memory[0] = !gen.self_tag;
+            h.memory_strength[0] = 1.0f32 - eps;
+            h.memory[1] = !gen.self_tag;
+            h.memory_strength[1] = eps;
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Living as usize][Species::Organic as usize] = 100;
+            stock[Pool::Detritus as usize][Species::Organic as usize] = 100;
+            let mut led = Ledger::from_stock(stock).unwrap();
+            let sid = pw
+                .arena
+                .insert_excised(1, 0xFACE_CCCC_0000_0003, 0, [None, None])
+                .unwrap();
+            {
+                let st = pw.arena.strains.get_mut(&sid).unwrap();
+                st.mut_rate = 0.0;
+                st.hijack_rate = 0.5;
+                st.burst_threshold = i64::MAX;
+                st.latency_prob = 0.0;
+            }
+            pw.inoculate_host(703, sid, 100, false, Pool::Detritus, &mut led)
+                .unwrap();
+            let mut bio = 100i64;
+            let mut atp = 0.440f64;
+            let mut ctx = HostContext {
+                host_id: 703,
+                cell: 0,
+                genome: &mut gen,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = pw
+                .step_host_with_source_options_exact_uj(
+                    CANONICAL_SEED,
+                    3,
+                    &mut ctx,
+                    None,
+                    false,
+                    440,
+                    &mut led,
+                )
+                .unwrap();
+            assert_eq!(out.hijacked_umol, 1, "expected 1 hijack unit for W35-1c");
+            assert_eq!(out.replication_atp_cost_uj, 250);
+            assert_eq!(out.immune_atp_cost_uj, 190);
+            assert_eq!(out.atp_cost_uj, 440);
+        }
+
+        // W35-2a: When every candidate marine host has all MAX_HOST_INFECTIONS (4) slots occupied
+        // AND its cell already holds 8 strains each >= 8 umol, seed_viral_strains must NOT excise
+        // an immediately extinct strain or return an extinct strain ID.
+        {
+            let mut ws = World::new(CANONICAL_SEED).unwrap();
+            ws.last_registered_host_id = ws.life.organisms.iter().map(|o| o.id).max().unwrap_or(0);
+            let sea = ws.geo.sea_level_m(ws.tick);
+            let c_marine = (0..CELLS)
+                .find(|&c| ws.geo.elevation_m(c, ws.tick) < sea)
+                .expect("marine cell");
+            for o in &mut ws.life.organisms {
+                o.cell = c_marine;
+                o.land = None;
+                o.position[2] = ws.geo.elevation_m(c_marine, ws.tick) + 0.5;
+            }
+            let host_ids: Vec<u64> = ws.life.organisms.iter().map(|o| o.id).collect();
+            let max_c = sim_patho::field::MAX_CELL_STRAINS;
+            let mut sids_pool = Vec::new();
+            for s_idx in 0..(sim_patho::MAX_HOST_INFECTIONS + max_c) {
+                sids_pool.push(
+                    ws.patho
+                        .arena
+                        .insert_excised(ws.tick, 0x7700_0001u64 + s_idx as u64, 0, [None, None])
+                        .unwrap(),
+                );
+            }
+            let extra_space =
+                (host_ids.len() as i64) * 4 * (sim_patho::MAX_HOST_INFECTIONS as i64)
+                    + (max_c as i64) * 10;
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            for p in [
+                Pool::Air,
+                Pool::Ocean,
+                Pool::Fresh,
+                Pool::Ice,
+                Pool::Soil,
+                Pool::Sediment,
+                Pool::Crust,
+                Pool::Mantle,
+                Pool::Living,
+                Pool::Detritus,
+                Pool::Props,
+                Pool::Particles,
+                Pool::Space,
+            ] {
+                for s in protocol::chemistry::ALL {
+                    stock[p as usize][s as usize] = ws.ledger.amount(p, s);
+                }
+            }
+            stock[Pool::Space as usize][Species::Organic as usize] += extra_space;
+            ws.ledger = Ledger::from_stock(stock).unwrap();
+            ws.initial = ws.ledger.totals();
+            for &hid in &host_ids {
+                for slot in 0..sim_patho::MAX_HOST_INFECTIONS {
+                    ws.patho
+                        .inoculate_host(hid, sids_pool[slot], 4, true, Pool::Space, &mut ws.ledger)
+                        .unwrap();
+                }
+            }
+            for k in 0..max_c {
+                ws.patho
+                    .field
+                    .deposit_from_pool(
+                        Pool::Space,
+                        c_marine,
+                        sids_pool[sim_patho::MAX_HOST_INFECTIONS + k],
+                        10,
+                        &mut ws.ledger,
+                        Some(&mut ws.patho.arena),
+                    )
+                    .unwrap();
+            }
+            let exc_before = ws.patho.total_excisions;
+            let bios_before: Vec<i64> = ws.life.organisms.iter().map(|o| o.biomass).collect();
+            let created = ws.seed_viral_strains(2).unwrap();
+            assert!(created.is_empty(), "created={created:?}");
+            assert_eq!(ws.patho.total_excisions, exc_before);
+            assert_eq!(
+                ws.life.organisms.iter().map(|o| o.biomass).collect::<Vec<_>>(),
+                bios_before
+            );
+            assert_eq!(ws.audit(), Ok(()));
+        }
+
+        // W35-2b: When the densest cell's hosts are fully saturated (4 host slots + 8 cell slots >= 8 umol)
+        // while an unsaturated marine host remains in another cell, seed_viral_strains skips the
+        // saturated cell cleanly and returns a genuinely extant strain ID.
+        {
+            let mut ws = World::new(CANONICAL_SEED).unwrap();
+            ws.last_registered_host_id = ws.life.organisms.iter().map(|o| o.id).max().unwrap_or(0);
+            let sea = ws.geo.sea_level_m(ws.tick);
+            let marine_cells: Vec<usize> = (0..CELLS)
+                .filter(|&c| ws.geo.elevation_m(c, ws.tick) < sea)
+                .take(2)
+                .collect();
+            assert_eq!(marine_cells.len(), 2);
+            let c_sat = marine_cells[0];
+            let c_free = marine_cells[1];
+            for o in &mut ws.life.organisms {
+                o.cell = c_sat;
+                o.land = None;
+                o.position[2] = ws.geo.elevation_m(c_sat, ws.tick) + 0.5;
+            }
+            let last_idx = ws.life.organisms.len() - 1;
+            ws.life.organisms[last_idx].cell = c_free;
+            ws.life.organisms[last_idx].position[2] = ws.geo.elevation_m(c_free, ws.tick) + 0.5;
+
+            let max_c = sim_patho::field::MAX_CELL_STRAINS;
+            let sat_ids: Vec<u64> = ws.life.organisms[..last_idx].iter().map(|o| o.id).collect();
+            let mut sids_pool = Vec::new();
+            for s_idx in 0..(sim_patho::MAX_HOST_INFECTIONS + max_c) {
+                sids_pool.push(
+                    ws.patho
+                        .arena
+                        .insert_excised(ws.tick, 0x8800_0001u64 + s_idx as u64, 0, [None, None])
+                        .unwrap(),
+                );
+            }
+            let extra_space =
+                (sat_ids.len() as i64) * 4 * (sim_patho::MAX_HOST_INFECTIONS as i64)
+                    + (max_c as i64) * 10;
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            for p in [
+                Pool::Air,
+                Pool::Ocean,
+                Pool::Fresh,
+                Pool::Ice,
+                Pool::Soil,
+                Pool::Sediment,
+                Pool::Crust,
+                Pool::Mantle,
+                Pool::Living,
+                Pool::Detritus,
+                Pool::Props,
+                Pool::Particles,
+                Pool::Space,
+            ] {
+                for s in protocol::chemistry::ALL {
+                    stock[p as usize][s as usize] = ws.ledger.amount(p, s);
+                }
+            }
+            stock[Pool::Space as usize][Species::Organic as usize] += extra_space;
+            ws.ledger = Ledger::from_stock(stock).unwrap();
+            ws.initial = ws.ledger.totals();
+            for &hid in &sat_ids {
+                for slot in 0..sim_patho::MAX_HOST_INFECTIONS {
+                    ws.patho
+                        .inoculate_host(hid, sids_pool[slot], 4, true, Pool::Space, &mut ws.ledger)
+                        .unwrap();
+                }
+            }
+            for k in 0..max_c {
+                ws.patho
+                    .field
+                    .deposit_from_pool(
+                        Pool::Space,
+                        c_sat,
+                        sids_pool[sim_patho::MAX_HOST_INFECTIONS + k],
+                        10,
+                        &mut ws.ledger,
+                        Some(&mut ws.patho.arena),
+                    )
+                    .unwrap();
+            }
+
+            let created = ws.seed_viral_strains(1).unwrap();
+            assert_eq!(created.len(), 1);
+            let st = ws.patho.arena.get(created[0]).expect("extant strain");
+            assert!(st.is_extant(), "strain must have live field or host mass");
+            assert_eq!(ws.audit(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn wave36_astra63_remediations() {
+        // W36-1a: Astra float-stock slot-order invariance — atp=0.375, inv=1.0, self-reactive
+        // strengths [0.0625, 0.375] and [0.375, 0.0625] both spend 20 + 15 + 90 = 125 uJ and leave
+        // exact 250 uJ (0.25 ATP) to fund 1 hijack unit regardless of sequential slot order.
+        for (idx, order) in [[0.0625f32, 0.375f32], [0.375f32, 0.0625f32]].iter().enumerate() {
+            let mut pw = PathoWorld::new(4);
+            pw.set_immune_enabled(true);
+            let hid = 800 + idx as u64;
+            let mut gen = Genome::default();
+            {
+                let h = pw.ensure_host(hid);
+                h.immune_investment = 1.0;
+                h.memory[0] = !gen.self_tag;
+                h.memory_strength[0] = order[0];
+                h.memory[1] = !gen.self_tag;
+                h.memory_strength[1] = order[1];
+            }
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Living as usize][Species::Organic as usize] = 100;
+            stock[Pool::Detritus as usize][Species::Organic as usize] = 100;
+            let mut led = Ledger::from_stock(stock).unwrap();
+            let sid = pw
+                .arena
+                .insert_excised(1, 0xFACE_DDDD_0000_0001 + idx as u64, 0, [None, None])
+                .unwrap();
+            {
+                let st = pw.arena.strains.get_mut(&sid).unwrap();
+                st.mut_rate = 0.0;
+                st.hijack_rate = 0.5;
+                st.burst_threshold = i64::MAX;
+                st.latency_prob = 0.0;
+            }
+            pw.inoculate_host(hid, sid, 100, false, Pool::Detritus, &mut led)
+                .unwrap();
+            let mut bio = 100i64;
+            let mut atp = 0.375f64;
+            let mut ctx = HostContext {
+                host_id: hid,
+                cell: 0,
+                genome: &mut gen,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = pw
+                .step_host_with_source(CANONICAL_SEED, 3, &mut ctx, None, &mut led)
+                .unwrap();
+            assert_eq!(out.hijacked_umol, 1, "order={order:?}");
+            assert_eq!(out.replication_atp_cost_uj, 250, "order={order:?}");
+            assert_eq!(out.immune_atp_cost_uj, 125, "order={order:?}");
+            assert_eq!(out.atp_cost_uj, 375, "order={order:?}");
+            assert_eq!(atp, 0.0, "order={order:?}");
+        }
+
+        // W36-1b: Astra exact & float-stock primary immunity exactness — 271 uJ, inv=0.75, no memory,
+        // biomass at hijack_floor=4; slot 0 (age 24->25, load 25) debits exact 6 uJ primary immunity
+        // (15 + 6 = 21 uJ) and salvages >=1 biomass, leaving exact 250 uJ so slot 1 hijacks 1 unit.
+        for use_exact in [true, false] {
+            let mut pw = PathoWorld::new(4);
+            pw.set_immune_enabled(true);
+            let hid = if use_exact { 810 } else { 811 };
+            pw.ensure_host(hid).immune_investment = 0.75;
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Living as usize][Species::Organic as usize] = 10;
+            stock[Pool::Detritus as usize][Species::Organic as usize] = 200;
+            let mut led = Ledger::from_stock(stock).unwrap();
+            let sid0 = pw
+                .arena
+                .insert_excised(1, 0xFACE_DDDD_0000_0010, 0, [None, None])
+                .unwrap();
+            {
+                let st = pw.arena.strains.get_mut(&sid0).unwrap();
+                st.mut_rate = 0.0;
+                st.hijack_rate = 0.0;
+                st.burst_threshold = i64::MAX;
+                st.latency_prob = 0.0;
+            }
+            let sid1 = pw
+                .arena
+                .insert_excised(1, 0xFACE_DDDD_0000_0011, 0, [None, None])
+                .unwrap();
+            {
+                let st = pw.arena.strains.get_mut(&sid1).unwrap();
+                st.mut_rate = 0.0;
+                st.hijack_rate = 0.5;
+                st.burst_threshold = i64::MAX;
+                st.latency_prob = 0.0;
+            }
+            pw.inoculate_host(hid, sid0, 25, false, Pool::Detritus, &mut led)
+                .unwrap();
+            pw.inoculate_host(hid, sid1, 100, false, Pool::Detritus, &mut led)
+                .unwrap();
+            pw.hosts
+                .get_mut(&hid)
+                .unwrap()
+                .infections[0]
+                .as_mut()
+                .unwrap()
+                .age_ticks = 24;
+
+            let mut gen = Genome::default();
+            let mut bio = 4i64;
+            let mut atp = 0.271f64;
+            let mut ctx = HostContext {
+                host_id: hid,
+                cell: 0,
+                genome: &mut gen,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = if use_exact {
+                pw.step_host_with_source_options_exact_uj(
+                    CANONICAL_SEED,
+                    3,
+                    &mut ctx,
+                    None,
+                    false,
+                    271,
+                    &mut led,
+                )
+                .unwrap()
+            } else {
+                pw.step_host_with_source(CANONICAL_SEED, 3, &mut ctx, None, &mut led)
+                    .unwrap()
+            };
+            assert_eq!(out.hijacked_umol, 1, "use_exact={use_exact}");
+            assert_eq!(out.replication_atp_cost_uj, 250, "use_exact={use_exact}");
+            assert_eq!(out.immune_atp_cost_uj, 21, "use_exact={use_exact}");
+            assert_eq!(out.atp_cost_uj, 271, "use_exact={use_exact}");
+            if use_exact {
+                assert_eq!(atp, 0.0, "use_exact={use_exact}");
+            } else {
+                let expected = (21.0 / ((1u64 << 50) as f64))
+                    * (1.0 - 3.0 / 128.0)
+                    * (1.0 - 303.0 / 80_000.0)
+                    / 1000.0;
+                assert!(
+                    (atp - expected).abs() < 1e-22,
+                    "use_exact={use_exact} atp={atp:?} expected={expected:?}"
+                );
+            }
+        }
+
+        // W36-1c: Exact clonal recall expenditure (5020 uJ, inv=1.0 -> 5000 uJ rem -> atp_avail=1.0;
+        // exact match strength=0.5, load=10 -> 450 + 595 = 1045 uJ -> exact 3955 uJ remaining).
+        {
+            let mut pw = PathoWorld::new(4);
+            pw.set_immune_enabled(true);
+            let hid = 820;
+            let mut gen = Genome::default();
+            gen.self_tag = 0;
+            let strain_key = 0x5555_AAAA_5555_AAAAu64;
+            {
+                let h = pw.ensure_host(hid);
+                h.immune_investment = 1.0;
+                h.memory[0] = !strain_key;
+                // Section 1 applies `* 0.99995f32` decay right before Section 3d clonal recall;
+                // `0x3F00_01A4` decays cleanly to exact `0.5f32`.
+                h.memory_strength[0] = f32::from_bits(0x3F00_01A4);
+            }
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Living as usize][Species::Organic as usize] = 100;
+            stock[Pool::Detritus as usize][Species::Organic as usize] = 100;
+            let mut led = Ledger::from_stock(stock).unwrap();
+            let sid = pw
+                .arena
+                .insert_excised(1, strain_key, 0, [None, None])
+                .unwrap();
+            {
+                let st = pw.arena.strains.get_mut(&sid).unwrap();
+                st.mut_rate = 0.0;
+                st.hijack_rate = 0.0;
+                st.burst_threshold = i64::MAX;
+                st.latency_prob = 0.0;
+            }
+            pw.inoculate_host(hid, sid, 10, false, Pool::Detritus, &mut led)
+                .unwrap();
+            let mut bio = 100i64;
+            let mut atp = 5.020f64;
+            let mut ctx = HostContext {
+                host_id: hid,
+                cell: 0,
+                genome: &mut gen,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = pw
+                .step_host_with_source_options_exact_uj(
+                    CANONICAL_SEED,
+                    3,
+                    &mut ctx,
+                    None,
+                    false,
+                    5020,
+                    &mut led,
+                )
+                .unwrap();
+            assert_eq!(out.hijacked_umol, 0);
+            assert_eq!(out.immune_atp_cost_uj, 1065);
+            assert_eq!(out.atp_cost_uj, 1065);
+            assert_eq!(atp, 3.955);
+        }
+    }
+
+    #[test]
+    fn wave37_astra63_remediations() {
+        // W37-1a: Astra primary immunity slot-order & exact rational invariance — 1300 uJ, inv=1.0,
+        // age 24->25, zero hijacking on slots 0..2, loads [32, 175, 175] vs [175, 175, 32].
+        // Exact expenditure is 20 + 530 = 550 uJ, leaving exact 750 uJ so slot 3 funds 3 hijack units.
+        for (idx, loads) in [[32i64, 175, 175], [175i64, 175, 32]].iter().enumerate() {
+            let mut pw = PathoWorld::new(4);
+            pw.set_immune_enabled(true);
+            let hid = 900 + idx as u64;
+            pw.ensure_host(hid).immune_investment = 1.0;
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Living as usize][Species::Organic as usize] = 100;
+            stock[Pool::Detritus as usize][Species::Organic as usize] = 1000;
+            let mut led = Ledger::from_stock(stock).unwrap();
+            let mut sids = [0u32; 4];
+            for k in 0..4 {
+                let sid = pw
+                    .arena
+                    .insert_excised(
+                        1,
+                        0xFACE_EEEE_0000_0010u64 + ((idx * 10 + k) as u64),
+                        0,
+                        [None, None],
+                    )
+                    .unwrap();
+                {
+                    let st = pw.arena.strains.get_mut(&sid).unwrap();
+                    st.mut_rate = 0.0;
+                    st.hijack_rate = if k == 3 { 0.5 } else { 0.0 };
+                    st.burst_threshold = i64::MAX;
+                    st.latency_prob = 0.0;
+                }
+                sids[k] = sid;
+            }
+            for k in 0..3 {
+                pw.inoculate_host(hid, sids[k], loads[k], false, Pool::Detritus, &mut led)
+                    .unwrap();
+                pw.hosts
+                    .get_mut(&hid)
+                    .unwrap()
+                    .infections[k]
+                    .as_mut()
+                    .unwrap()
+                    .age_ticks = 24;
+            }
+            pw.inoculate_host(hid, sids[3], 100, false, Pool::Detritus, &mut led)
+                .unwrap();
+
+            let mut gen = Genome::default();
+            let mut bio = 100i64;
+            let mut atp = 1.3f64;
+            let mut ctx = HostContext {
+                host_id: hid,
+                cell: 0,
+                genome: &mut gen,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = pw
+                .step_host_with_source_options_exact_uj(
+                    CANONICAL_SEED,
+                    3,
+                    &mut ctx,
+                    None,
+                    false,
+                    1300,
+                    &mut led,
+                )
+                .unwrap();
+            assert_eq!(out.hijacked_umol, 3, "loads={loads:?}");
+            assert_eq!(out.replication_atp_cost_uj, 750, "loads={loads:?}");
+            assert_eq!(out.immune_atp_cost_uj, 550, "loads={loads:?}");
+            assert_eq!(out.atp_cost_uj, 1300, "loads={loads:?}");
+            assert_eq!(atp, 0.0, "loads={loads:?}");
+        }
+
+        // W37-1b: Astra integer debit invariance — 500 uJ, inv=1.0, age 24->25, loads [8, 50] vs [50, 8].
+        // Both orders sum to exact 54 + 1/2 uJ -> identical integer debit 55 uJ (not 54 vs 55).
+        for (idx, loads) in [[8i64, 50], [50i64, 8]].iter().enumerate() {
+            let mut pw = PathoWorld::new(4);
+            pw.set_immune_enabled(true);
+            let hid = 910 + idx as u64;
+            pw.ensure_host(hid).immune_investment = 1.0;
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Living as usize][Species::Organic as usize] = 4;
+            stock[Pool::Detritus as usize][Species::Organic as usize] = 200;
+            let mut led = Ledger::from_stock(stock).unwrap();
+            for (k, &ld) in loads.iter().enumerate() {
+                let sid = pw
+                    .arena
+                    .insert_excised(
+                        1,
+                        0xFACE_EEEE_0000_0100u64 + ((idx * 10 + k) as u64),
+                        0,
+                        [None, None],
+                    )
+                    .unwrap();
+                {
+                    let st = pw.arena.strains.get_mut(&sid).unwrap();
+                    st.mut_rate = 0.0;
+                    st.hijack_rate = 0.0;
+                    st.burst_threshold = i64::MAX;
+                    st.latency_prob = 0.0;
+                }
+                pw.inoculate_host(hid, sid, ld, false, Pool::Detritus, &mut led)
+                    .unwrap();
+                pw.hosts
+                    .get_mut(&hid)
+                    .unwrap()
+                    .infections[k]
+                    .as_mut()
+                    .unwrap()
+                    .age_ticks = 24;
+            }
+            let mut gen = Genome::default();
+            let mut bio = 4i64;
+            let mut atp = 0.5f64;
+            let mut ctx = HostContext {
+                host_id: hid,
+                cell: 0,
+                genome: &mut gen,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = pw
+                .step_host_with_source_options_exact_uj(
+                    CANONICAL_SEED,
+                    3,
+                    &mut ctx,
+                    None,
+                    false,
+                    500,
+                    &mut led,
+                )
+                .unwrap();
+            assert_eq!(out.immune_atp_cost_uj, 55, "loads={loads:?}");
+            assert_eq!(out.atp_cost_uj, 55, "loads={loads:?}");
+            assert_eq!(atp, 0.4455, "loads={loads:?}");
+        }
+
+        // W37-2: Zero-expenditure huge float ATP conservation — inv=0.0 preserves exact bits of
+        // 1_160_000_000_000_005.25f64 (zero ATP creation!), and inv=1.0 never exceeds initial ATP.
+        for inv in [0.0f32, 1.0f32] {
+            let mut pw = PathoWorld::new(4);
+            pw.set_immune_enabled(true);
+            let hid = if inv == 0.0 { 920 } else { 921 };
+            pw.ensure_host(hid).immune_investment = inv;
+            let stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            let mut led = Ledger::from_stock(stock).unwrap();
+            let mut gen = Genome::default();
+            let mut bio = 50i64;
+            let start_atp = 1_160_000_000_000_005.25f64;
+            let mut atp = start_atp;
+            let mut ctx = HostContext {
+                host_id: hid,
+                cell: 0,
+                genome: &mut gen,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = pw
+                .step_host_with_source(CANONICAL_SEED, 3, &mut ctx, None, &mut led)
+                .unwrap();
+            if inv == 0.0 {
+                assert_eq!(out.atp_cost_uj, 0);
+                assert_eq!(atp.to_bits(), start_atp.to_bits(), "got atp={atp:?}");
+            } else {
+                assert!(atp <= start_atp, "atp={atp:?} > start_atp={start_atp:?}");
+                assert_eq!(out.immune_atp_cost_uj, 20);
+            }
+        }
+
+        // W37-3: Gate 2C twin invariance under same-tick burst into an initially empty cell when
+        // co-located host 1 holds unrelated memory (`immune_on` vs `immune_off` must match on tick 1
+        // and expose identically on tick 2).
+        {
+            let build = |immune_on: bool| -> World {
+                let mut w = World::new(CANONICAL_SEED).unwrap();
+                w.life.organisms.truncate(2);
+                for o in &mut w.life.organisms {
+                    o.cell = 0;
+                    o.land = None;
+                    o.biomass = 40;
+                    *o.autotrophic_stock_mut() = o.autotrophic_stock().min(40.0);
+                    o.atp_uj = 50_000;
+                }
+                {
+                    let o1 = &mut w.life.organisms[1];
+                    let g1 = &mut *o1.genome;
+                    g1.self_tag = 0;
+                    g1.surface_tags = [
+                        0x5555_AAAA_5555_AAAA,
+                        0x3333_CCCC_3333_CCCC,
+                        0x00FF_00FF_00FF_00FF,
+                    ];
+                }
+                let id0 = w.life.organisms[0].id;
+                let id1 = w.life.organisms[1].id;
+                w.last_registered_host_id = id0.max(id1);
+
+                // Perfect binding key against host 1 (`!surface_tags[0]`), burst_threshold=64 so
+                // burst occurs on tick 1 into initially empty cell 0.
+                let burst_key = !0x5555_AAAA_5555_AAAAu64;
+                let mut st =
+                    sim_patho::MobileStrain::new_excised(0, 0, burst_key, 0, [None, None]);
+                st.hijack_rate = 0.0;
+                st.burst_threshold = 64;
+                st.latency_prob = 0.0;
+                let sid = w.patho.arena.insert_custom(st).unwrap();
+                w.patho
+                    .inoculate_host(id0, sid, 64, false, Pool::Living, &mut w.ledger)
+                    .unwrap();
+                let rem_live = w.ledger.amount(Pool::Living, Species::Organic)
+                    - (w.life.organic_total_i128() as i64);
+                if rem_live > 0 {
+                    w.ledger
+                        .transfer(Pool::Living, Pool::Detritus, Species::Organic, rem_live)
+                        .unwrap();
+                    w.life.deposit_bed_detritus(0, rem_live);
+                }
+
+                w.patho.set_immune_enabled(immune_on);
+                {
+                    let h1 = w.patho.ensure_host(id1);
+                    h1.immune_enabled = true;
+                    // Unrelated memory pattern (32 bits from !self_tag=u64::MAX, 32 bits from !burst_key).
+                    h1.memory[0] = 0x0F0F_0F0F_0F0F_0F0Fu64;
+                    h1.memory_strength[0] = 0.9;
+                }
+                w
+            };
+
+            let mut w_on = build(true);
+            let mut w_off = build(false);
+            let id1 = w_on.life.organisms[1].id;
+            let t1 = w_on.tick + PATHO_HOST_CADENCE_TICKS;
+            w_on.step_patho_hosts(t1).unwrap();
+            w_off.step_patho_hosts(t1).unwrap();
+
+            assert!(!w_on.patho.hosts[&id1].is_infected(), "same-tick burst exposed immune_on");
+            assert!(!w_off.patho.hosts[&id1].is_infected(), "same-tick burst exposed immune_off");
+            assert_eq!(w_on.patho.hosts[&id1].infections, w_off.patho.hosts[&id1].infections);
+
+            // Advance field+host cadences until both twins experience cell 0 particles cleanly.
+            let mut t_cur = t1;
+            for _ in 0..8 {
+                t_cur += PATHO_HOST_CADENCE_TICKS;
+                w_on.step_patho_hosts(t_cur).unwrap();
+                w_off.step_patho_hosts(t_cur).unwrap();
+                assert_eq!(
+                    w_on.patho.hosts[&id1].is_infected(),
+                    w_off.patho.hosts[&id1].is_infected(),
+                    "t_cur={t_cur}"
+                );
+                if w_on.patho.hosts[&id1].is_infected() {
+                    break;
+                }
+            }
+            assert!(w_on.patho.hosts[&id1].is_infected(), "expected delayed exposure across both twins");
+            assert_eq!(w_on.patho.hosts[&id1].infections, w_off.patho.hosts[&id1].infections);
+            assert_eq!(w_on.audit(), Ok(()));
+            assert_eq!(w_off.audit(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn wave38_astra63_remediations() {
+        // W38-1: Arbitrary-precision DecDyadic immune accounting eliminates u128 overflow fallback
+        // and slot-order sensitivity even with tiny self-reactive memory strength 2^-125 / 2^-149.
+        for strength in [f32::from_bits(0x0100_0000), f32::from_bits(1)] {
+            let mut results_2slot = Vec::new();
+            for (idx, loads) in [[8i64, 50], [50i64, 8]].iter().enumerate() {
+                let mut pw = PathoWorld::new(4);
+                pw.set_immune_enabled(true);
+                let hid = 950 + idx as u64 + if strength.to_bits() == 1 { 10 } else { 0 };
+                let mut gen = Genome::default();
+                {
+                    let h = pw.ensure_host(hid);
+                    h.immune_investment = 1.0;
+                    h.memory[0] = !gen.self_tag;
+                    h.memory_strength[0] = strength;
+                }
+                let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+                stock[Pool::Living as usize][Species::Organic as usize] = 100;
+                stock[Pool::Detritus as usize][Species::Organic as usize] = 400;
+                let mut led = Ledger::from_stock(stock).unwrap();
+                for (k, &ld) in loads.iter().enumerate() {
+                    let sid = pw
+                        .arena
+                        .insert_excised(
+                            1,
+                            0xFACE_AAAA_0000_0001u64 + ((idx * 10 + k) as u64),
+                            0,
+                            [None, None],
+                        )
+                        .unwrap();
+                    {
+                        let st = pw.arena.strains.get_mut(&sid).unwrap();
+                        st.mut_rate = 0.0;
+                        st.hijack_rate = 0.0;
+                        st.burst_threshold = i64::MAX;
+                        st.latency_prob = 0.0;
+                    }
+                    pw.inoculate_host(hid, sid, ld, false, Pool::Detritus, &mut led)
+                        .unwrap();
+                    pw.hosts
+                        .get_mut(&hid)
+                        .unwrap()
+                        .infections[k]
+                        .as_mut()
+                        .unwrap()
+                        .age_ticks = 24;
+                }
+                let mut bio = 100i64;
+                let mut atp = 0.5f64;
+                let mut ctx = HostContext {
+                    host_id: hid,
+                    cell: 0,
+                    genome: &mut gen,
+                    biomass: &mut bio,
+                    min_structural_biomass: 2,
+                    atp: &mut atp,
+                    stress: 0.0,
+                    uv_transmittance: 0.0,
+                };
+                let out = pw
+                    .step_host_with_source(CANONICAL_SEED, 3, &mut ctx, None, &mut led)
+                    .unwrap();
+                assert_eq!(out.immune_atp_cost_uj, 55, "strength={strength:?} loads={loads:?}");
+                assert_eq!(out.atp_cost_uj, 55, "strength={strength:?} loads={loads:?}");
+                assert_eq!(atp, 0.4455, "strength={strength:?} loads={loads:?}");
+                results_2slot.push((out.atp_cost.to_bits(), out.immune_atp_cost.to_bits()));
+            }
+            assert_eq!(results_2slot[0], results_2slot[1], "strength={strength:?}");
+        }
+
+        // W38-2: Zero arithmetic overflow across chained primary immunity debits ([6, 7, 50] & 4-slot
+        // [6, 7, 50, 99], inv=0.7f32, initial age_ticks=0 -> 1, 500 uJ) + bit-identical slot symmetry.
+        let mut results_3slot = Vec::new();
+        for (idx, loads) in [[6i64, 7, 50], [50i64, 7, 6]].iter().enumerate() {
+            let mut pw = PathoWorld::new(4);
+            pw.set_immune_enabled(true);
+            let hid = 980 + idx as u64;
+            pw.ensure_host(hid).immune_investment = 0.7f32;
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Living as usize][Species::Organic as usize] = 4;
+            stock[Pool::Detritus as usize][Species::Organic as usize] = 400;
+            let mut led = Ledger::from_stock(stock).unwrap();
+            for (k, &ld) in loads.iter().enumerate() {
+                let sid = pw
+                    .arena
+                    .insert_excised(
+                        1,
+                        0xFACE_BBBB_0000_0001u64 + ((idx * 10 + k) as u64),
+                        0,
+                        [None, None],
+                    )
+                    .unwrap();
+                {
+                    let st = pw.arena.strains.get_mut(&sid).unwrap();
+                    st.mut_rate = 0.0;
+                    st.hijack_rate = 0.0;
+                    st.burst_threshold = i64::MAX;
+                    st.latency_prob = 0.0;
+                }
+                pw.inoculate_host(hid, sid, ld, false, Pool::Detritus, &mut led)
+                    .unwrap();
+            }
+            let mut gen = Genome::default();
+            let mut bio = 4i64;
+            let mut atp = 0.5f64;
+            let mut ctx = HostContext {
+                host_id: hid,
+                cell: 0,
+                genome: &mut gen,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = pw
+                .step_host_with_source_options_exact_uj(
+                    CANONICAL_SEED,
+                    3,
+                    &mut ctx,
+                    None,
+                    false,
+                    500,
+                    &mut led,
+                )
+                .unwrap();
+            results_3slot.push((
+                out.atp_cost_uj,
+                out.immune_atp_cost_uj,
+                out.replication_atp_cost_uj,
+                atp.to_bits(),
+                out.atp_cost.to_bits(),
+                out.immune_atp_cost.to_bits(),
+                out.replication_atp_cost.to_bits(),
+            ));
+        }
+        assert_eq!(results_3slot[0], results_3slot[1]);
+        assert_eq!(results_3slot[0].4, 0x3f8e_dda8_9cae_83cc);
+        assert_eq!(results_3slot[0].5, 0x3f8e_dda8_9cae_83cc);
+
+        {
+            let mut pw = PathoWorld::new(4);
+            pw.set_immune_enabled(true);
+            let hid = 985;
+            pw.ensure_host(hid).immune_investment = 0.7f32;
+            let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            stock[Pool::Living as usize][Species::Organic as usize] = 4;
+            stock[Pool::Detritus as usize][Species::Organic as usize] = 500;
+            let mut led = Ledger::from_stock(stock).unwrap();
+            for (k, &ld) in [6i64, 7, 50, 99].iter().enumerate() {
+                let sid = pw
+                    .arena
+                    .insert_excised(1, 0xFACE_CCCC_0000_0001u64 + (k as u64), 0, [None, None])
+                    .unwrap();
+                {
+                    let st = pw.arena.strains.get_mut(&sid).unwrap();
+                    st.mut_rate = 0.0;
+                    st.hijack_rate = 0.0;
+                    st.burst_threshold = i64::MAX;
+                    st.latency_prob = 0.0;
+                }
+                pw.inoculate_host(hid, sid, ld, false, Pool::Detritus, &mut led)
+                    .unwrap();
+            }
+            let mut gen = Genome::default();
+            let mut bio = 4i64;
+            let mut atp = 0.5f64;
+            let mut ctx = HostContext {
+                host_id: hid,
+                cell: 0,
+                genome: &mut gen,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = pw
+                .step_host_with_source_options_exact_uj(
+                    CANONICAL_SEED,
+                    3,
+                    &mut ctx,
+                    None,
+                    false,
+                    500,
+                    &mut led,
+                )
+                .unwrap();
+            assert!(out.atp_cost_uj >= 14);
+        }
+
+        // W38-3: Single exact IEEE-754 RNE conversion eliminates double-rounding ATP loss at > 2^53.
+        for (idx, (start_atp, inv, expected_uj, expected_atp)) in [
+            (9_007_199_254_740_994.0f64, 1.0f32, 20i64, 9_007_199_254_740_994.0f64),
+            (1_160_000_000_000_005.25f64, f32::from_bits(1), 0i64, 1_160_000_000_000_005.25f64),
+            (f64::MAX, 1.0f32, 20i64, f64::MAX),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut pw = PathoWorld::new(4);
+            pw.set_immune_enabled(true);
+            let hid = 990 + idx as u64;
+            pw.ensure_host(hid).immune_investment = *inv;
+            let stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            let mut led = Ledger::from_stock(stock).unwrap();
+            let mut gen = Genome::default();
+            let mut bio = 50i64;
+            let mut atp = *start_atp;
+            let mut ctx = HostContext {
+                host_id: hid,
+                cell: 0,
+                genome: &mut gen,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = pw
+                .step_host_with_source(CANONICAL_SEED, 3, &mut ctx, None, &mut led)
+                .unwrap();
+            assert_eq!(out.atp_cost_uj, *expected_uj, "idx={idx}");
+            assert_eq!(atp.to_bits(), expected_atp.to_bits(), "idx={idx} got={atp:?}");
+        }
+
+        // W39-1: Zero-balance `-0.0` bit preservation on zero-paid immune debit (`exact_atp_uj` Some(0) and None).
+        for (idx, exact_arg) in [Some(0i64), None].iter().enumerate() {
+            let mut pw = PathoWorld::new(4);
+            pw.set_immune_enabled(true);
+            let hid = 995 + idx as u64;
+            pw.ensure_host(hid).immune_investment = 1.0f32;
+            let stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            let mut led = Ledger::from_stock(stock).unwrap();
+            let mut gen = Genome::default();
+            let mut bio = 50i64;
+            let mut atp = -0.0f64;
+            let mut ctx = HostContext {
+                host_id: hid,
+                cell: 0,
+                genome: &mut gen,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = match exact_arg {
+                Some(u) => pw
+                    .step_host_with_source_options_exact_uj(
+                        CANONICAL_SEED,
+                        3,
+                        &mut ctx,
+                        None,
+                        false,
+                        *u,
+                        &mut led,
+                    )
+                    .unwrap(),
+                None => pw
+                    .step_host_with_source(CANONICAL_SEED, 3, &mut ctx, None, &mut led)
+                    .unwrap(),
+            };
+            assert_eq!(out.atp_cost_uj, 0, "exact_arg={exact_arg:?}");
+            assert_eq!(out.atp_cost, 0.0, "exact_arg={exact_arg:?}");
+            assert_eq!(atp.to_bits(), (-0.0f64).to_bits(), "exact_arg={exact_arg:?}");
+        }
+
+        // W40-1: CleanIdle fast-path base_atp is bit-identical to slow step_host single-step RNE.
+        for (idx, inv) in [0.7f32, 0.0f32, 1.0f32, 0.125f32, f32::NAN, f32::INFINITY]
+            .iter()
+            .enumerate()
+        {
+            let mut pw = PathoWorld::new(4);
+            pw.set_immune_enabled(true);
+            let hid = 1010 + idx as u64;
+            {
+                let h = pw.ensure_host(hid);
+                h.immune_enabled = true;
+                h.immune_investment = *inv;
+            }
+            let sim_patho::HostFastClass::CleanIdle { base_atp } = pw.fast_classify_host(hid, 0)
+            else {
+                panic!("expected CleanIdle for inv={inv:?}");
+            };
+            let stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+            let mut led = Ledger::from_stock(stock).unwrap();
+            let mut gen = Genome::default();
+            let mut bio = 50i64;
+            let mut atp = 10.0f64;
+            let mut ctx = HostContext {
+                host_id: hid,
+                cell: 0,
+                genome: &mut gen,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = pw
+                .step_host_with_source_options_exact_uj(
+                    CANONICAL_SEED,
+                    3,
+                    &mut ctx,
+                    None,
+                    false,
+                    10_000,
+                    &mut led,
+                )
+                .unwrap();
+            assert_eq!(
+                base_atp.to_bits(),
+                out.atp_cost.to_bits(),
+                "inv={inv:?} fast={:#x} slow={:#x}",
+                base_atp.to_bits(),
+                out.atp_cost.to_bits()
+            );
+            assert_eq!(
+                base_atp.to_bits(),
+                out.immune_atp_cost.to_bits(),
+                "inv={inv:?}"
+            );
+            if *inv == 0.7f32 {
+                assert_eq!(base_atp.to_bits(), 0x3f8c_ac08_28f5_c28f);
+                assert_eq!(out.atp_cost_uj, 14);
+            }
+        }
     }
 }

@@ -27,9 +27,11 @@ pub use field::{
 pub use host::{
     expressed_trait_vector, splice_cargo_into_genome, step_host_state,
     step_host_state_with_source, step_host_state_with_source_mode,
-    step_host_state_with_source_mode_opt, ActiveInfection, HostContext, HostPathoState,
-    HostStepOutcome, EXCISE_MASS_UMOL, LETHAL_BIOMASS_THRESHOLD, MAX_HOST_INFECTIONS,
-    MEMORY_SLOTS, MICROBIOME_SLOTS, MIN_HOST_BIOMASS, P_SPLICE_CLEAR, P_SPLICE_ENTRY,
+    step_host_state_with_source_mode_opt, step_host_state_with_source_mode_opt_exact_uj,
+    step_host_state_with_source_mode_opt_exact_uj_with_exposure,
+    ActiveInfection, HostContext, HostPathoState, HostStepOutcome, EXCISE_MASS_UMOL,
+    LETHAL_BIOMASS_THRESHOLD, MAX_HOST_INFECTIONS, MEMORY_SLOTS, MICROBIOME_SLOTS,
+    MIN_HOST_BIOMASS, P_SPLICE_CLEAR, P_SPLICE_ENTRY,
 };
 pub use microscopy::{
     build_microscopy_packet, packet_probe_totals, probe_fluorescence, HostNodeSample,
@@ -144,29 +146,33 @@ impl PathoWorld {
         seed: u64,
         tick: u64,
     ) -> &mut HostPathoState {
-        let mut child_inv = 0.5f32;
-        let mut inherited_microbiome = [(0u16, 0i64); MICROBIOME_SLOTS];
+        if !self.hosts.contains_key(&child_id) {
+            let mut child_inv = 0.5f32;
+            let mut inherited_microbiome = [(0u16, 0i64); MICROBIOME_SLOTS];
 
-        if let Some(pid) = parent_id {
-            if let Some(parent) = self.hosts.get_mut(&pid) {
-                let jitter =
-                    (strain::draw_f64(seed, tick, child_id, 0xB101) - 0.5) * 0.08;
-                child_inv = (parent.immune_investment + jitter as f32).clamp(0.05, 1.0);
-                // Vertical microbiome seeding: split 25% of slots >= 4 umol from parent -> child.
-                for i in 0..MICROBIOME_SLOTS {
-                    let (gid, mass) = parent.microbiome[i];
-                    if gid != 0 && mass >= 4 {
-                        let share = mass / 4;
-                        parent.microbiome[i].1 -= share;
-                        inherited_microbiome[i] = (gid, share);
+            if let Some(pid) = parent_id {
+                if let Some(parent) = self.hosts.get_mut(&pid) {
+                    let jitter =
+                        (strain::draw_f64(seed, tick, child_id, 0xB101) - 0.5) * 0.08;
+                    child_inv = (parent.immune_investment + jitter as f32).clamp(0.05, 1.0);
+                    // Vertical microbiome seeding: split 25% of slots >= 4 umol from parent -> child.
+                    for i in 0..MICROBIOME_SLOTS {
+                        let (gid, mass) = parent.microbiome[i];
+                        if gid != 0 && mass >= 4 {
+                            let share = mass / 4;
+                            parent.microbiome[i].1 -= share;
+                            inherited_microbiome[i] = (gid, share);
+                        }
                     }
                 }
             }
-        }
 
-        let mut state = HostPathoState::new(child_inv, self.immune_enabled, self.payload_enabled);
-        state.microbiome = inherited_microbiome;
-        self.hosts.entry(child_id).or_insert(state)
+            let mut state =
+                HostPathoState::new(child_inv, self.immune_enabled, self.payload_enabled);
+            state.microbiome = inherited_microbiome;
+            self.hosts.insert(child_id, state);
+        }
+        self.hosts.get_mut(&child_id).expect("host registered")
     }
 
     /// Colonizes a host's commensal microbiome with `mass_umol` transferred from `from_pool`
@@ -179,28 +185,53 @@ impl PathoWorld {
         from_pool: Pool,
         ledger: &mut Ledger,
     ) -> Result<(), &'static str> {
+        if from_pool == Pool::Particles {
+            return Err("cannot fund microbiome from Pool::Particles");
+        }
         if mass_umol == 0 {
             return Ok(());
         }
         if mass_umol < 0 || guild_id == 0 {
             return Err("invalid microbiome colonization");
         }
+        if let Some(existing) = self.hosts.get(&host_id) {
+            let mut matched = false;
+            let mut has_empty = false;
+            for &(g, m) in &existing.microbiome {
+                if m < 0 || (g == 0) != (m == 0) {
+                    return Err("corrupt microbiome slot");
+                }
+                if g == guild_id {
+                    m.checked_add(mass_umol).ok_or("microbiome overflow")?;
+                    matched = true;
+                } else if g == 0 && m == 0 {
+                    has_empty = true;
+                }
+            }
+            if !matched && !has_empty {
+                return Err("host microbiome slots full");
+            }
+        }
+        let ledger_backup = ledger.clone();
+        ledger.transfer(from_pool, Pool::Particles, Species::Organic, mass_umol)?;
+        let inserted = !self.hosts.contains_key(&host_id);
         let immune_on = self.immune_enabled;
         let payload_on = self.payload_enabled;
-        let host = self
-            .hosts
-            .entry(host_id)
-            .or_insert_with(|| HostPathoState::new(0.5, immune_on, payload_on));
-        // Validate slot availability before transferring ledger mass.
-        let can_fit = host
-            .microbiome
-            .iter()
-            .any(|&(g, m)| g == guild_id || g == 0 || m == 0);
-        if !can_fit {
-            return Err("host microbiome slots full");
+        let res = {
+            let host = self
+                .hosts
+                .entry(host_id)
+                .or_insert_with(|| HostPathoState::new(0.5, immune_on, payload_on));
+            host.add_microbiome_mass(guild_id, mass_umol)
+        };
+        if let Err(e) = res {
+            *ledger = ledger_backup;
+            if inserted {
+                self.hosts.remove(&host_id);
+            }
+            return Err(e);
         }
-        ledger.transfer(from_pool, Pool::Particles, Species::Organic, mass_umol)?;
-        host.add_microbiome_mass(guild_id, mass_umol)
+        Ok(())
     }
 
     /// Rare stochastic de novo mobile-element excision during host replication.
@@ -295,6 +326,15 @@ impl PathoWorld {
         )
     }
 
+    /// Deterministic stochastic draw predicate matching [`Self::excise_from_host_spatial_with_floor`]
+    /// so callers can check if an excision attempt will fire before taking ledger/arena rollbacks.
+    #[inline]
+    pub fn would_excise(seed: u64, tick: u64, host_id: u64, p_escape: f64) -> bool {
+        p_escape.is_finite()
+            && p_escape > 0.0
+            && strain::draw_f64(seed, tick, host_id, 0xE1C1) < p_escape
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn excise_from_host_spatial_inner(
         &mut self,
@@ -309,11 +349,7 @@ impl PathoWorld {
         require_full_packet: bool,
         ledger: &mut Ledger,
     ) -> Result<(Option<u32>, i64), &'static str> {
-        if p_escape <= 0.0 || !p_escape.is_finite() {
-            return Ok((None, 0));
-        }
-        let u = strain::draw_f64(seed, tick, host_id, 0xE1C1);
-        if u >= p_escape {
+        if !Self::would_excise(seed, tick, host_id, p_escape) {
             return Ok((None, 0));
         }
         self.seed_excision_from_host_spatial_inner(
@@ -456,16 +492,39 @@ impl PathoWorld {
             cargo[0] = Some(host_genome.loci[idx].clone());
         }
 
-        let Some(strain_id) = self.arena.insert_excised(tick, key, neutral_seq, cargo) else {
-            return Ok((None, 0));
+        let next_excisions = self
+            .total_excisions
+            .checked_add(1)
+            .ok_or("excision counter overflow")?;
+
+        let arena_backup = self.arena.clone();
+        let ledger_backup = ledger.clone();
+        let bio_backup = *host_biomass;
+
+        let strain_id = match self.arena.try_insert_excised(tick, key, neutral_seq, cargo) {
+            Ok(Some(id)) => id,
+            Ok(None) => return Ok((None, 0)),
+            Err(e) => {
+                self.arena = arena_backup;
+                return Err(e);
+            }
         };
 
-        ledger.transfer(Pool::Living, Pool::Particles, Species::Organic, mass)?;
-        *host_biomass -= mass;
-        let overflow = self
-            .field
-            .deposit_particles(cell, strain_id, mass, ledger, Some(&mut self.arena))?;
-        self.total_excisions += 1;
+        let overflow = match (|| -> Result<i64, &'static str> {
+            ledger.transfer(Pool::Living, Pool::Particles, Species::Organic, mass)?;
+            *host_biomass -= mass;
+            self.field
+                .deposit_particles(cell, strain_id, mass, ledger, Some(&mut self.arena))
+        })() {
+            Ok(ov) => ov,
+            Err(e) => {
+                self.arena = arena_backup;
+                *ledger = ledger_backup;
+                *host_biomass = bio_backup;
+                return Err(e);
+            }
+        };
+        self.total_excisions = next_excisions;
         Ok((Some(strain_id), overflow))
     }
 
@@ -481,22 +540,32 @@ impl PathoWorld {
         from_pool: Pool,
         ledger: &mut Ledger,
     ) -> Result<(), &'static str> {
+        if from_pool == Pool::Particles {
+            return Err("cannot fund inoculation from Pool::Particles");
+        }
         if load_umol <= 0 || self.arena.get(strain_id).is_none() {
             return Err("invalid inoculation parameters");
         }
+        if let Some(existing) = self.hosts.get(&host_id) {
+            if existing.has_strain(strain_id) {
+                return Err("host already infected with strain");
+            }
+            if !existing.infections.iter().any(|o| o.is_none()) {
+                return Err("host infection slots full");
+            }
+        }
+        ledger.transfer(from_pool, Pool::Particles, Species::Organic, load_umol)?;
         let immune_on = self.immune_enabled;
         let payload_on = self.payload_enabled;
         let host = self
             .hosts
             .entry(host_id)
             .or_insert_with(|| HostPathoState::new(0.5, immune_on, payload_on));
-        if host.has_strain(strain_id) {
-            return Err("host already infected with strain");
-        }
-        let Some(slot) = host.infections.iter_mut().find(|o| o.is_none()) else {
-            return Err("host infection slots full");
-        };
-        ledger.transfer(from_pool, Pool::Particles, Species::Organic, load_umol)?;
+        let slot = host
+            .infections
+            .iter_mut()
+            .find(|o| o.is_none())
+            .expect("verified free infection slot");
         *slot = Some(ActiveInfection {
             strain_id,
             load_umol,
@@ -542,31 +611,162 @@ impl PathoWorld {
         compute_catalytic: bool,
         ledger: &mut Ledger,
     ) -> Result<HostStepOutcome, &'static str> {
-        let immune_on = self.immune_enabled;
-        let payload_on = self.payload_enabled;
-        let host_state = self
-            .hosts
-            .entry(host.host_id)
-            .or_insert_with(|| HostPathoState::new(0.5, immune_on, payload_on));
-
-        let outcome = step_host_state_with_source_mode_opt(
+        self.step_host_with_source_options_internal(
             seed,
             tick,
-            host_state,
             host,
             autotrophic_stock,
-            &mut self.arena,
-            &mut self.field,
-            ledger,
-            immune_on,
-            payload_on,
-            self.legacy_truncating_salvage,
             compute_catalytic,
-        )?;
+            None,
+            true,
+            ledger,
+        )
+    }
 
-        self.total_transductions += u64::from(outcome.transductions);
-        self.total_clearances += u64::from(outcome.clearances);
-        self.total_bursts += u64::from(outcome.bursts);
+    /// Exact-microjoule variant of [`Self::step_host_with_source_options`] avoiding `f64` ULP
+    /// absorption when `host_atp_uj` is near `2^60` µJ.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_host_with_source_options_exact_uj(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        host: &mut HostContext<'_>,
+        autotrophic_stock: Option<&mut f64>,
+        compute_catalytic: bool,
+        host_atp_uj: i64,
+        ledger: &mut Ledger,
+    ) -> Result<HostStepOutcome, &'static str> {
+        self.step_host_with_source_options_internal(
+            seed,
+            tick,
+            host,
+            autotrophic_stock,
+            compute_catalytic,
+            Some(host_atp_uj),
+            true,
+            ledger,
+        )
+    }
+
+    /// Exact-microjoule variant with explicit same-tick exposure gating so fast/slow host
+    /// classification cannot alter intra-tick burst exposure timing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_host_with_source_options_exact_uj_with_exposure(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        host: &mut HostContext<'_>,
+        autotrophic_stock: Option<&mut f64>,
+        compute_catalytic: bool,
+        host_atp_uj: i64,
+        allow_exposure: bool,
+        ledger: &mut Ledger,
+    ) -> Result<HostStepOutcome, &'static str> {
+        self.step_host_with_source_options_internal(
+            seed,
+            tick,
+            host,
+            autotrophic_stock,
+            compute_catalytic,
+            Some(host_atp_uj),
+            allow_exposure,
+            ledger,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_host_with_source_options_internal(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        host: &mut HostContext<'_>,
+        mut autotrophic_stock: Option<&mut f64>,
+        compute_catalytic: bool,
+        exact_atp_uj: Option<i64>,
+        allow_exposure: bool,
+        ledger: &mut Ledger,
+    ) -> Result<HostStepOutcome, &'static str> {
+        const COUNTER_GUARD: u64 = u64::MAX - (u32::MAX as u64);
+        let counter_near_limit = self.total_transductions > COUNTER_GUARD
+            || self.total_clearances > COUNTER_GUARD
+            || self.total_bursts > COUNTER_GUARD;
+        let state_backup = counter_near_limit.then(|| {
+            (
+                self.arena.clone(),
+                self.field.clone(),
+                ledger.clone(),
+                *host.biomass,
+                *host.atp,
+                autotrophic_stock.as_deref().copied(),
+                host.genome.clone(),
+            )
+        });
+
+        let immune_on = self.immune_enabled;
+        let payload_on = self.payload_enabled;
+        let mut host_state = self
+            .hosts
+            .get(&host.host_id)
+            .cloned()
+            .unwrap_or_else(|| HostPathoState::new(0.5, immune_on, payload_on));
+
+        let outcome = match exact_atp_uj {
+            Some(uj) => step_host_state_with_source_mode_opt_exact_uj_with_exposure(
+                seed,
+                tick,
+                &mut host_state,
+                host,
+                autotrophic_stock.as_deref_mut(),
+                uj,
+                &mut self.arena,
+                &mut self.field,
+                ledger,
+                immune_on,
+                payload_on,
+                self.legacy_truncating_salvage,
+                compute_catalytic,
+                allow_exposure,
+            )?,
+            None => step_host_state_with_source_mode_opt(
+                seed,
+                tick,
+                &mut host_state,
+                host,
+                autotrophic_stock.as_deref_mut(),
+                &mut self.arena,
+                &mut self.field,
+                ledger,
+                immune_on,
+                payload_on,
+                self.legacy_truncating_salvage,
+                compute_catalytic,
+            )?,
+        };
+
+        let next_tr = self
+            .total_transductions
+            .checked_add(u64::from(outcome.transductions));
+        let next_cl = self.total_clearances.checked_add(u64::from(outcome.clearances));
+        let next_bu = self.total_bursts.checked_add(u64::from(outcome.bursts));
+        let (Some(next_tr), Some(next_cl), Some(next_bu)) = (next_tr, next_cl, next_bu) else {
+            if let Some((a_b, f_b, l_b, bio_b, atp_b, auto_b, gen_b)) = state_backup {
+                self.arena = a_b;
+                self.field = f_b;
+                *ledger = l_b;
+                *host.biomass = bio_b;
+                *host.atp = atp_b;
+                if let (Some(dst), Some(v)) = (autotrophic_stock, auto_b) {
+                    *dst = v;
+                }
+                *host.genome = gen_b;
+            }
+            return Err("patho stats counter overflow");
+        };
+
+        self.hosts.insert(host.host_id, host_state);
+        self.total_transductions = next_tr;
+        self.total_clearances = next_cl;
+        self.total_bursts = next_bu;
         Ok(outcome)
     }
 
@@ -582,9 +782,10 @@ impl PathoWorld {
     ///
     /// Returns [`HostFastClass::CleanIdle`] only when the cell is free of extracellular
     /// viral particles, the host is already registered in `self.hosts`, carries no active/latent
-    /// infections, holds zero adaptive immune memory slots, and has zero commensal microbiome
-    /// mass, guaranteeing `step_host_with_source_options(..., compute_catalytic = false)` reduces
-    /// bit-identically to baseline immune maintenance ATP expenditure (`0.02 * inv`).
+    /// infections, holds zero active adaptive immune memory slots (when immunity is enabled),
+    /// and has zero commensal microbiome mass, guaranteeing
+    /// `step_host_with_source_options(..., compute_catalytic = false)` reduces bit-identically
+    /// to baseline immune maintenance ATP expenditure (`0.02 * inv` when active, else `0.0`).
     #[inline]
     pub fn fast_classify_host(&self, host_id: u64, cell: usize) -> HostFastClass {
         if cell >= self.field.num_cells() {
@@ -599,11 +800,12 @@ impl PathoWorld {
         if h.is_infected() {
             return HostFastClass::Slow { needs_uv: true };
         }
-        if h.has_any_memory() || h.microbiome_mass() > 0 {
+        let immune_active = self.immune_enabled && h.immune_enabled;
+        if (immune_active && h.has_any_memory()) || h.microbiome_mass() > 0 {
             return HostFastClass::Slow { needs_uv: false };
         }
-        let base_atp = if self.immune_enabled && h.immune_enabled {
-            0.02 * (h.immune_investment as f64).clamp(0.0, 1.0)
+        let base_atp = if immune_active {
+            host::baseline_immune_atp_f64_rne(h.immune_investment)
         } else {
             0.0
         };
@@ -619,6 +821,22 @@ impl PathoWorld {
         host: &mut HostContext<'_>,
         ledger: &mut Ledger,
     ) -> Result<HostStepOutcome, &'static str> {
+        const COUNTER_GUARD: u64 = u64::MAX - (u32::MAX as u64);
+        let counter_near_limit = self.total_transductions > COUNTER_GUARD
+            || self.total_clearances > COUNTER_GUARD
+            || self.total_bursts > COUNTER_GUARD;
+        let state_backup = counter_near_limit.then(|| {
+            (
+                self.arena.clone(),
+                self.field.clone(),
+                ledger.clone(),
+                host_state.clone(),
+                *host.biomass,
+                *host.atp,
+                host.genome.clone(),
+            )
+        });
+
         let outcome = step_host_state_with_source_mode(
             seed,
             tick,
@@ -632,9 +850,28 @@ impl PathoWorld {
             self.payload_enabled,
             self.legacy_truncating_salvage,
         )?;
-        self.total_transductions += u64::from(outcome.transductions);
-        self.total_clearances += u64::from(outcome.clearances);
-        self.total_bursts += u64::from(outcome.bursts);
+
+        let next_tr = self
+            .total_transductions
+            .checked_add(u64::from(outcome.transductions));
+        let next_cl = self.total_clearances.checked_add(u64::from(outcome.clearances));
+        let next_bu = self.total_bursts.checked_add(u64::from(outcome.bursts));
+        let (Some(next_tr), Some(next_cl), Some(next_bu)) = (next_tr, next_cl, next_bu) else {
+            if let Some((a_b, f_b, l_b, hs_b, bio_b, atp_b, gen_b)) = state_backup {
+                self.arena = a_b;
+                self.field = f_b;
+                *ledger = l_b;
+                *host_state = hs_b;
+                *host.biomass = bio_b;
+                *host.atp = atp_b;
+                *host.genome = gen_b;
+            }
+            return Err("patho stats counter overflow");
+        };
+
+        self.total_transductions = next_tr;
+        self.total_clearances = next_cl;
+        self.total_bursts = next_bu;
         Ok(outcome)
     }
 
@@ -648,60 +885,182 @@ impl PathoWorld {
         cause: DeathCause,
         ledger: &mut Ledger,
     ) -> Result<(i64, i64), &'static str> {
-        if cause == DeathCause::ViralLysis {
-            self.total_deaths_lysis += 1;
-        } else if cause == DeathCause::Autoimmune {
-            self.total_deaths_autoimmune += 1;
-        }
-        let Some(state) = self.hosts.remove(&host_id) else {
+        let next_lysis = if cause == DeathCause::ViralLysis {
+            Some(
+                self.total_deaths_lysis
+                    .checked_add(1)
+                    .ok_or("lysis death counter overflow")?,
+            )
+        } else {
+            None
+        };
+        let next_auto = if cause == DeathCause::Autoimmune {
+            Some(
+                self.total_deaths_autoimmune
+                    .checked_add(1)
+                    .ok_or("autoimmune death counter overflow")?,
+            )
+        } else {
+            None
+        };
+
+        let cell_valid = cell < self.field.num_cells();
+        let Some(state_ref) = self.hosts.get(&host_id) else {
+            if let Some(v) = next_lysis {
+                self.total_deaths_lysis = v;
+            }
+            if let Some(v) = next_auto {
+                self.total_deaths_autoimmune = v;
+            }
             return Ok((0, 0));
         };
-        let mut host_origin_umol = 0i64;
-        let mut field_overflow_umol = 0i64;
-        let cell_valid = cell < self.field.num_cells();
 
-        for inf in state.infections.into_iter().flatten() {
-            self.arena.dec_active_hosts(inf.strain_id);
-            if inf.load_umol <= 0 {
-                continue;
+        enum ArenaRef<'a> {
+            ReadOnly(&'a strain::StrainArena),
+            ReadWrite(&'a mut strain::StrainArena),
+        }
+        impl ArenaRef<'_> {
+            #[inline]
+            fn contains_strain(&self, strain_id: u32) -> bool {
+                match self {
+                    ArenaRef::ReadOnly(a) => a.strains.contains_key(&strain_id),
+                    ArenaRef::ReadWrite(a) => a.strains.contains_key(&strain_id),
+                }
             }
-            if cell_valid && cause == DeathCause::ViralLysis {
-                field_overflow_umol += self.field.deposit_particles(
-                    cell,
-                    inf.strain_id,
-                    inf.load_umol,
-                    ledger,
-                    Some(&mut self.arena),
-                )?;
-            } else if cell_valid && !inf.latent {
-                let release = inf.load_umol / 4;
-                let decay = inf.load_umol - release;
-                if release > 0 {
-                    field_overflow_umol += self.field.deposit_particles(
-                        cell,
+            #[inline]
+            fn as_mut(&mut self) -> Option<&mut strain::StrainArena> {
+                match self {
+                    ArenaRef::ReadOnly(_) => None,
+                    ArenaRef::ReadWrite(a) => Some(*a),
+                }
+            }
+        }
+
+        let run_ops = |state: &HostPathoState,
+                       target_cell: usize,
+                       field: &mut ParticleField,
+                       ledger: &mut Ledger,
+                       mut arena: ArenaRef<'_>|
+         -> Result<(i64, i64), &'static str> {
+            let mut host_origin_umol = 0i64;
+            let mut field_overflow_umol = 0i64;
+            for inf in state.infections.iter().flatten() {
+                if inf.load_umol <= 0 {
+                    return Err("non-positive active infection load");
+                }
+                if inf.strain_id == 0 || !arena.contains_strain(inf.strain_id) {
+                    return Err("dangling host strain_id not in arena");
+                }
+                if let Some(a) = arena.as_mut() {
+                    a.dec_active_hosts(inf.strain_id);
+                }
+                if cell_valid && cause == DeathCause::ViralLysis {
+                    let ov = field.deposit_particles(
+                        target_cell,
                         inf.strain_id,
-                        release,
+                        inf.load_umol,
                         ledger,
-                        Some(&mut self.arena),
+                        arena.as_mut(),
                     )?;
+                    field_overflow_umol = field_overflow_umol
+                        .checked_add(ov)
+                        .ok_or("death overflow sum")?;
+                } else if cell_valid && !inf.latent {
+                    let release = inf.load_umol / 4;
+                    let decay = inf.load_umol - release;
+                    if release > 0 {
+                        let ov = field.deposit_particles(
+                            target_cell,
+                            inf.strain_id,
+                            release,
+                            ledger,
+                            arena.as_mut(),
+                        )?;
+                        field_overflow_umol = field_overflow_umol
+                            .checked_add(ov)
+                            .ok_or("death overflow sum")?;
+                    }
+                    if decay > 0 {
+                        ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, decay)?;
+                        host_origin_umol = host_origin_umol
+                            .checked_add(decay)
+                            .ok_or("death detritus sum")?;
+                    }
+                } else {
+                    ledger.transfer(
+                        Pool::Particles,
+                        Pool::Detritus,
+                        Species::Organic,
+                        inf.load_umol,
+                    )?;
+                    host_origin_umol = host_origin_umol
+                        .checked_add(inf.load_umol)
+                        .ok_or("death detritus sum")?;
                 }
-                if decay > 0 {
-                    ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, decay)?;
-                    host_origin_umol += decay;
-                }
-            } else {
-                ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, inf.load_umol)?;
-                host_origin_umol += inf.load_umol;
             }
-        }
 
-        let micro_mass = state.microbiome_mass();
-        if micro_mass > 0 {
-            ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, micro_mass)?;
-            host_origin_umol += micro_mass;
-        }
+            let mut micro_mass = 0i64;
+            for &(_, m) in &state.microbiome {
+                if m < 0 {
+                    return Err("negative host microbiome mass");
+                }
+                micro_mass = micro_mass
+                    .checked_add(m)
+                    .ok_or("microbiome mass overflow")?;
+            }
+            if micro_mass > 0 {
+                ledger.transfer(
+                    Pool::Particles,
+                    Pool::Detritus,
+                    Species::Organic,
+                    micro_mass,
+                )?;
+                host_origin_umol = host_origin_umol
+                    .checked_add(micro_mass)
+                    .ok_or("death detritus sum")?;
+            }
 
-        Ok((host_origin_umol, field_overflow_umol))
+            Ok((host_origin_umol, field_overflow_umol))
+        };
+
+        // Preflight the full death accounting on an isolated 1-cell scratch field & cloned ledger so
+        // partial failures cannot leave `hosts`, `arena`, `field`, `total_deaths_*`, or `ledger` mutated.
+        let mut sim_field = ParticleField {
+            cells: if cell_valid {
+                vec![self.field.cells[cell]]
+            } else {
+                Vec::new()
+            },
+            total_mass: self.field.total_mass,
+            total_overflow_detritus: self.field.total_overflow_detritus,
+            total_decayed_detritus: self.field.total_decayed_detritus,
+            total_transported: self.field.total_transported,
+        };
+        let mut sim_ledger = ledger.clone();
+        let _expected = run_ops(
+            state_ref,
+            0,
+            &mut sim_field,
+            &mut sim_ledger,
+            ArenaRef::ReadOnly(&self.arena),
+        )?;
+
+        let state = self.hosts.remove(&host_id).expect("host checked present");
+        let actual = run_ops(
+            &state,
+            cell,
+            &mut self.field,
+            ledger,
+            ArenaRef::ReadWrite(&mut self.arena),
+        )?;
+        if let Some(v) = next_lysis {
+            self.total_deaths_lysis = v;
+        }
+        if let Some(v) = next_auto {
+            self.total_deaths_autoimmune = v;
+        }
+        debug_assert_eq!(actual, _expected);
+        Ok(actual)
     }
 
     /// Cleans up all intracellular infection loads and microbiome mass when a host dies.
@@ -806,24 +1165,95 @@ impl PathoWorld {
     where
         F: Fn(usize, usize) -> f64,
     {
-        let (transported_umol, overflow_to_detritus_umol) = self.field.transport_spatial(
+        if self.field.total_mass() == 0 {
+            // Fast path when field has zero mass: delegate validation to sub-calls with no clones.
+            let (transported_umol, overflow_to_detritus_umol) = self.field.transport_spatial(
+                neighbors,
+                diffusivity,
+                advect_bias,
+                ledger,
+                Some(&mut self.arena),
+                cell_detritus_deltas.as_deref_mut(),
+            )?;
+            let decayed_to_detritus_umol = self.field.decay_spatial(
+                seed,
+                tick,
+                cell_env,
+                ledger,
+                Some(&mut self.arena),
+                cell_detritus_deltas,
+            )?;
+            let pruned_strains = if self.arena.active_count() >= (STRAIN_CAP * 7) / 8 {
+                self.arena.try_prune_coalescent(tick)?
+            } else {
+                0
+            };
+            return Ok(FieldStepStats {
+                transported_umol,
+                overflow_to_detritus_umol,
+                decayed_to_detritus_umol,
+                pruned_strains,
+            });
+        }
+
+        let field_backup = self.field.clone();
+        let arena_backup = self.arena.clone();
+        let ledger_backup = ledger.clone();
+        let deltas_backup: Option<Vec<i64>> = cell_detritus_deltas.as_deref().map(|s| s.to_vec());
+
+        let (transported_umol, overflow_to_detritus_umol) = match self.field.transport_spatial(
             neighbors,
             diffusivity,
             advect_bias,
             ledger,
             Some(&mut self.arena),
             cell_detritus_deltas.as_deref_mut(),
-        )?;
-        let decayed_to_detritus_umol = self.field.decay_spatial(
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                self.field = field_backup;
+                self.arena = arena_backup;
+                *ledger = ledger_backup;
+                if let (Some(dst), Some(src)) = (cell_detritus_deltas.as_deref_mut(), deltas_backup.as_deref()) {
+                    dst.copy_from_slice(src);
+                }
+                return Err(e);
+            }
+        };
+        let decayed_to_detritus_umol = match self.field.decay_spatial(
             seed,
             tick,
             cell_env,
             ledger,
             Some(&mut self.arena),
-            cell_detritus_deltas,
-        )?;
+            cell_detritus_deltas.as_deref_mut(),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                self.field = field_backup;
+                self.arena = arena_backup;
+                *ledger = ledger_backup;
+                if let (Some(dst), Some(src)) = (cell_detritus_deltas.as_deref_mut(), deltas_backup.as_deref()) {
+                    dst.copy_from_slice(src);
+                }
+                return Err(e);
+            }
+        };
         let pruned_strains = if self.arena.active_count() >= (STRAIN_CAP * 7) / 8 {
-            self.arena.prune_coalescent(tick)
+            match self.arena.try_prune_coalescent(tick) {
+                Ok(n) => n,
+                Err(e) => {
+                    self.field = field_backup;
+                    self.arena = arena_backup;
+                    *ledger = ledger_backup;
+                    if let (Some(dst), Some(src)) =
+                        (cell_detritus_deltas.as_deref_mut(), deltas_backup.as_deref())
+                    {
+                        dst.copy_from_slice(src);
+                    }
+                    return Err(e);
+                }
+            }
         } else {
             0
         };
@@ -840,24 +1270,47 @@ impl PathoWorld {
         self.arena.prune_coalescent(tick)
     }
 
+    /// Fallible atomic coalescent pruning pass returning `Err` if `total_pruned` would overflow.
+    pub fn try_prune_coalescent(&mut self, tick: u64) -> Result<usize, &'static str> {
+        self.arena.try_prune_coalescent(tick)
+    }
+
     /// Drains archived extinct strains for SQLite persistence.
     pub fn drain_archived_strains(&mut self) -> Vec<ArchivedStrain> {
         self.arena.drain_archived()
     }
 
+    /// Exact `i128` total intracellular particle mass across all registered hosts.
+    pub fn intracellular_total_i128(&self) -> i128 {
+        self.hosts.values().map(|h| h.intracellular_mass_i128()).sum()
+    }
+
     /// Total intracellular particle mass across all registered hosts.
     pub fn intracellular_total(&self) -> i64 {
-        self.hosts.values().map(|h| h.intracellular_mass()).sum()
+        self.intracellular_total_i128()
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    }
+
+    /// Exact `i128` total commensal microbiome mass across all registered hosts.
+    pub fn microbiome_total_i128(&self) -> i128 {
+        self.hosts.values().map(|h| h.microbiome_mass_i128()).sum()
     }
 
     /// Total commensal microbiome mass across all registered hosts.
     pub fn microbiome_total(&self) -> i64 {
-        self.hosts.values().map(|h| h.microbiome_mass()).sum()
+        self.microbiome_total_i128()
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    }
+
+    /// Exact `i128` strictly viral extracellular + intracellular mass (excludes commensal microbiomes).
+    pub fn viral_mass_total_i128(&self) -> i128 {
+        self.field.recompute_total_mass_i128() + self.intracellular_total_i128()
     }
 
     /// Strictly viral extracellular + intracellular mass (excludes commensal microbiomes).
     pub fn viral_mass_total(&self) -> i64 {
-        self.field.total_mass() + self.intracellular_total()
+        self.viral_mass_total_i128()
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
 
     /// True iff any extracellular viral particle or active/latent intracellular infection exists
@@ -869,7 +1322,8 @@ impl PathoWorld {
     /// True iff any extracellular viral particle or non-zero intracellular viral load exists,
     /// short-circuiting immediately when `field.total_mass() > 0`.
     pub fn has_any_viral_mass(&self) -> bool {
-        self.field.total_mass() > 0 || self.hosts.values().any(|h| h.intracellular_mass() > 0)
+        self.field.total_mass() > 0
+            || self.hosts.values().any(|h| h.intracellular_mass_i128() > 0)
     }
 
     /// Count of organism IDs in `ids` currently carrying at least one active or latent viral infection.
@@ -885,10 +1339,20 @@ impl PathoWorld {
         self.arena.extant_count()
     }
 
-    /// Exact total `Pool::Particles` (`Species::Organic`) mass owned by `PathoWorld`.
+    /// Exact `i128` total `Pool::Particles` (`Species::Organic`) mass owned by `PathoWorld`.
+    pub fn particle_total_i128(&self) -> i128 {
+        self.field.recompute_total_mass_i128()
+            + self.intracellular_total_i128()
+            + self.microbiome_total_i128()
+    }
+
+    /// Total `Pool::Particles` (`Species::Organic`) mass owned by `PathoWorld` (clamped `i64`).
     /// Must equal `ledger.amount(Pool::Particles, Species::Organic)` at every step.
     pub fn particle_total(&self) -> i64 {
-        self.field.total_mass() + self.intracellular_total() + self.microbiome_total()
+        (i128::from(self.field.total_mass())
+            + self.intracellular_total_i128()
+            + self.microbiome_total_i128())
+        .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
 
     /// Count of registered hosts currently carrying at least one active or latent infection.
@@ -928,7 +1392,7 @@ impl PathoWorld {
     }
 
     /// Strict conservation and structural integrity audit:
-    /// 1. `self.particle_total() == ledger.amount(Pool::Particles, Species::Organic)`
+    /// 1. `self.particle_total_i128() == i128::from(ledger.amount(Pool::Particles, Species::Organic))`
     /// 2. `self.arena.active_count() <= STRAIN_CAP`
     /// 3. Field slot invariants & per-strain `field_mass` + `active_hosts` exact agreement.
     pub fn audit(&self, ledger: &Ledger) -> Result<(), &'static str> {
@@ -938,33 +1402,69 @@ impl PathoWorld {
         self.field.audit_slots()?;
 
         let expected_particles = ledger.amount(Pool::Particles, Species::Organic);
-        if self.particle_total() != expected_particles {
-            return Err("patho Pool::Particles partition mismatch");
+        if expected_particles < 0 {
+            return Err("negative ledger particles");
         }
 
-        // Cross-check per-strain field_mass and active_hosts counts against live state.
-        let mut field_by_strain: BTreeMap<u32, i64> = BTreeMap::new();
+        // Cross-check exact i128 particle totals and per-strain counts directly over raw slots.
+        let mut field_total = 0i128;
+        let mut field_by_strain: BTreeMap<u32, i128> = BTreeMap::new();
         for slots in &self.field.cells {
             for s in slots {
                 if s.strain_id != 0 {
-                    *field_by_strain.entry(s.strain_id).or_insert(0) += s.mass_umol;
+                    let mass = i128::from(s.mass_umol);
+                    field_total += mass;
+                    *field_by_strain.entry(s.strain_id).or_insert(0) += mass;
                 }
             }
         }
-        let mut hosts_by_strain: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut intra_total = 0i128;
+        let mut micro_total = 0i128;
+        let mut hosts_by_strain: BTreeMap<u32, u64> = BTreeMap::new();
         for h in self.hosts.values() {
             if h.clearance_salvage_rem > 1 {
                 return Err("invalid host clearance_salvage_rem");
             }
             for inf in h.infections.iter().flatten() {
+                if inf.strain_id == 0 {
+                    return Err("zero strain_id in active infection");
+                }
                 if inf.load_umol <= 0 {
                     return Err("non-positive active infection load");
                 }
+                intra_total += i128::from(inf.load_umol);
                 *hosts_by_strain.entry(inf.strain_id).or_insert(0) += 1;
             }
-            for &(_, m) in &h.microbiome {
+            for (mi, &(g, m)) in h.microbiome.iter().enumerate() {
                 if m < 0 {
                     return Err("negative host microbiome mass");
+                }
+                if (g == 0) != (m == 0) {
+                    return Err("host microbiome slot sentinel mismatch");
+                }
+                if g != 0 && h.microbiome[mi + 1..].iter().any(|&(og, _)| og == g) {
+                    return Err("duplicate host microbiome guild");
+                }
+                micro_total += i128::from(m);
+            }
+        }
+        if field_total != i128::from(self.field.total_mass())
+            || field_total + intra_total + micro_total != i128::from(expected_particles)
+        {
+            return Err("patho Pool::Particles partition mismatch");
+        }
+
+        for h in self.hosts.values() {
+            for (si, slot) in h.infections.iter().enumerate() {
+                let Some(inf) = slot else {
+                    continue;
+                };
+                if h.infections[si + 1..]
+                    .iter()
+                    .flatten()
+                    .any(|o| o.strain_id == inf.strain_id)
+                {
+                    return Err("duplicate active infection strain");
                 }
             }
         }
@@ -972,10 +1472,10 @@ impl PathoWorld {
         for (&sid, strain) in &self.arena.strains {
             let f_mass = *field_by_strain.get(&sid).unwrap_or(&0);
             let h_cnt = *hosts_by_strain.get(&sid).unwrap_or(&0);
-            if strain.field_mass != f_mass {
+            if i128::from(strain.field_mass) != f_mass {
                 return Err("strain field_mass drift");
             }
-            if strain.active_hosts != h_cnt {
+            if u64::from(strain.active_hosts) != h_cnt {
                 return Err("strain active_hosts drift");
             }
         }
@@ -997,7 +1497,8 @@ impl PathoWorld {
     /// while preserving registered hosts, adaptive immune memory, commensal microbiomes, and basal immune upkeep,
     /// and disabling subsequent de novo viral excision (`excision_enabled = false`).
     pub fn sequester_viruses_only(&mut self, ledger: &mut Ledger) -> Result<i64, &'static str> {
-        let virus_mass = self.viral_mass_total();
+        let virus_mass =
+            i64::try_from(self.viral_mass_total_i128()).map_err(|_| "viral mass overflow")?;
         if virus_mass > 0 {
             ledger.transfer(Pool::Particles, Pool::Crust, Species::Organic, virus_mass)?;
         }

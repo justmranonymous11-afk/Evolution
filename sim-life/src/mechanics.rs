@@ -15,18 +15,53 @@ mod proto3_simd;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use quad_avx2::QuadAvx2Scratch;
 #[cfg(not(target_arch = "x86_64"))]
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct QuadAvx2Scratch {
+    pub(crate) breach_fallback_lanes: u64,
+    pub(crate) general_fallback_lanes: u64,
     pub(crate) proto3_quad_hits: u64,
     pub(crate) proto3_quad_fallbacks: u64,
+    pub(crate) hinge_mode_quads: [u64; 4],
+    pub(crate) leg_oct_n_counts: [u64; 4],
+    pub(crate) leg_oct_fallback_quads: u64,
 }
 
 #[cfg(not(target_arch = "x86_64"))]
+#[allow(dead_code)]
 impl QuadAvx2Scratch {
     #[cold]
     #[inline(never)]
     pub(crate) fn new_boxed() -> Box<Self> {
         Box::new(Self::default())
+    }
+
+    #[inline]
+    pub(crate) fn set_prof_enabled(&mut self, _en: bool) {}
+
+    #[inline]
+    pub(crate) fn cold_hit_counts(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
+    #[inline]
+    pub(crate) fn hc_breakdown(&self) -> ([u64; 6], [u64; 6]) {
+        ([0; 6], [0; 6])
+    }
+
+    #[inline]
+    pub(crate) fn leg_oct_sub_ns(&self) -> [u64; 4] {
+        [0; 4]
+    }
+
+    #[inline]
+    pub(crate) fn leg_oct_sw_sub_ns(&self) -> [u64; 3] {
+        [0; 3]
+    }
+
+    #[inline]
+    pub(crate) fn web_sub_ns(&self) -> [u64; 9] {
+        [0; 9]
     }
 }
 
@@ -6673,7 +6708,140 @@ impl Mechanics {
         self.mass.iter().sum()
     }
 
+    /// Certified 0-ULP center-of-mass using FMA-free double-double arithmetic and a Ziv
+    /// rounding-tie guard, falling back to [`Self::center_exact_superacc`] on underflow,
+    /// overflow, cancellation, or half-ULP ties.
+    #[inline]
     pub fn center(&self) -> [f64; 3] {
+        self.center_fast_dd()
+            .unwrap_or_else(|| self.center_exact_superacc())
+    }
+
+    #[inline]
+    fn center_fast_dd(&self) -> Option<[f64; 3]> {
+        #[inline(always)]
+        fn two_sum_dd(a: f64, b: f64) -> (f64, f64) {
+            let s = a + b;
+            let bb = s - a;
+            let e = (a - (s - bb)) + (b - bb);
+            (s, e)
+        }
+
+        #[inline(always)]
+        fn two_prod_dekker(a: f64, b: f64) -> (f64, f64) {
+            const SPLIT: f64 = 134_217_729.0; // 2^27 + 1 (exact, FMA-free)
+            let p = a * b;
+            let ca = SPLIT * a;
+            let a_hi = ca - (ca - a);
+            let a_lo = a - a_hi;
+            let cb = SPLIT * b;
+            let b_hi = cb - (cb - b);
+            let b_lo = b - b_hi;
+            let e = (((a_hi * b_hi - p) + a_hi * b_lo) + a_lo * b_hi) + a_lo * b_lo;
+            (p, e)
+        }
+
+        #[inline(always)]
+        fn dd_add_dd(xh: f64, xl: f64, yh: f64, yl: f64) -> (f64, f64) {
+            let (sh, sl) = two_sum_dd(xh, yh);
+            let (th, tl) = two_sum_dd(xl, yl);
+            let c = sl + th;
+            let (vh, vl) = two_sum_dd(sh, c);
+            let w = tl + vl;
+            two_sum_dd(vh, w)
+        }
+
+        const ERR_SCALE: f64 = f64::from_bits(0x3b10_0000_0000_0000); // 2^-78
+        const RL_SCALE: f64 = f64::from_bits(0x3cd0_0000_0000_0000); // 2^-50
+
+        let n = self.mass.len();
+        if n == 0 || n > 64 || self.pos.len() != n {
+            return None;
+        }
+        let mut dh = 0.0f64;
+        let mut dl = 0.0f64;
+        for i in 0..n {
+            let m = self.mass[i];
+            if !m.is_finite() || m <= 1e-18 || m > 1e100 {
+                return None;
+            }
+            (dh, dl) = dd_add_dd(dh, dl, m, 0.0);
+        }
+        if !dh.is_finite() || !dl.is_finite() || dh <= 1e-18 || dh > 1e103 {
+            return None;
+        }
+
+        let mut out = [0.0f64; 3];
+        for d in 0..3 {
+            let mut nh = 0.0f64;
+            let mut nl = 0.0f64;
+            let mut abs_sum = 0.0f64;
+            let mut all_zero = true;
+            let mut all_neg_zero = true;
+            for i in 0..n {
+                let p = self.pos[i][d];
+                if !p.is_finite() {
+                    return None;
+                }
+                if p == 0.0 {
+                    if p.to_bits() != (-0.0f64).to_bits() {
+                        all_neg_zero = false;
+                    }
+                    continue;
+                }
+                all_zero = false;
+                all_neg_zero = false;
+                let ap = p.abs();
+                if ap < 1e-100 || ap > 1e100 {
+                    return None;
+                }
+                let (ph, pl) = two_prod_dekker(self.mass[i], p);
+                (nh, nl) = dd_add_dd(nh, nl, ph, pl);
+                abs_sum += ph.abs();
+            }
+            if all_zero {
+                out[d] = if all_neg_zero { -0.0 } else { 0.0 };
+                continue;
+            }
+            if (nh == 0.0 && nl == 0.0)
+                || !nh.is_finite()
+                || !nl.is_finite()
+                || !abs_sum.is_finite()
+                || abs_sum <= 0.0
+            {
+                return None;
+            }
+            let q1 = nh / dh;
+            let aq1 = q1.abs();
+            if !q1.is_finite() || aq1 < 1e-100 || aq1 > 1e100 {
+                return None;
+            }
+            let (t1h, t1l) = two_prod_dekker(q1, dh);
+            let r1 = nh - t1h;
+            let r = ((r1 - t1l) + nl) - q1 * dl;
+            let q2 = r / dh;
+            if !q2.is_finite() {
+                return None;
+            }
+            let (rh, rl) = two_sum_dd(q1, q2);
+            let eps = (abs_sum / dh) * ERR_SCALE + rl.abs() * RL_SCALE;
+            if !eps.is_finite() || eps <= 0.0 {
+                return None;
+            }
+            let lo = rh + (rl - eps);
+            let hi = rh + (rl + eps);
+            if lo.to_bits() == hi.to_bits() && lo.is_finite() && lo.abs() >= 1e-100 {
+                out[d] = lo;
+            } else {
+                return None;
+            }
+        }
+        Some(out)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn center_exact_superacc(&self) -> [f64; 3] {
         #[inline]
         fn f64_to_mant_exp(x: f64) -> (bool, u64, i32) {
             let bits = x.to_bits();
@@ -9245,12 +9413,18 @@ impl Mechanics {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn alloc_cached_rot_cold(slot: &mut Option<Box<Mat3>>, rot: Mat3) {
+        *slot = Some(Box::new(rot));
+    }
+
     #[inline(always)]
     pub(crate) fn set_cached_rot_opt(slot: &mut Option<Box<Mat3>>, rot: Mat3) {
         if let Some(b) = slot.as_deref_mut() {
             *b = rot;
         } else {
-            *slot = Some(Box::new(rot));
+            Self::alloc_cached_rot_cold(slot, rot);
         }
     }
 
@@ -14868,6 +15042,63 @@ impl Mechanics {
             || self.radii.len() < n
         {
             return None;
+        }
+        let key = CacheKey {
+            n: n as u8,
+            swim_pitched: self.swim_pitched,
+            revision: g.revision,
+            nodes_len: g.nodes.len().min(u16::MAX as usize) as u16,
+            edges_len: g.edges.len().min(u16::MAX as usize) as u16,
+            webs_len: g.webs.len().min(u16::MAX as usize) as u16,
+        };
+        if self.cache.is_some() && self.dispatch_fast.key == key {
+            let df = self.dispatch_fast;
+            if (df.pel_flags & 4) == 0 {
+                return None;
+            }
+            let z_min = sea_level_m - 1e-9;
+            let mut near_floor = false;
+            if (df.pel_flags & 1) != 0 {
+                let sl_fin = sea_level_m.is_finite();
+                for i in 0..n {
+                    let r_i = self.radii[i];
+                    let pz = self.pos[i][2];
+                    if !(r_i.is_finite()
+                        && r_i > 1e-12
+                        && pz.is_finite()
+                        && (!sl_fin || ((sea_level_m - pz) <= -r_i && (pz - r_i) > sea_level_m)))
+                    {
+                        return None;
+                    }
+                    if pz <= ground_z_m + r_i + 1e-6 {
+                        near_floor = true;
+                    }
+                }
+                let nf_bit = if near_floor { PAIR_KEY_NEAR_FLOOR_BIT } else { 0 };
+                return Some((df.pair_key_base | (1u32 << 31) | nf_bit, df.topo_sig));
+            }
+            if (df.pel_flags & 2) == 0 && (df.pel_flags & 8) != 0 {
+                let c = self.cache.as_deref()?;
+                let mut any_floor_pen = false;
+                for i in 0..n {
+                    let r_i = c.geom.r0_inline[i];
+                    let pz = self.pos[i][2];
+                    if !(pz - r_i >= z_min) {
+                        return None;
+                    }
+                    if pz < ground_z_m + r_i {
+                        any_floor_pen = true;
+                    }
+                    if pz <= ground_z_m + r_i + 1e-6 {
+                        near_floor = true;
+                    }
+                }
+                if any_floor_pen && !self.post_floor_lift_within_limit(n, ground_z_m, None) {
+                    return None;
+                }
+                let nf_bit = if near_floor { PAIR_KEY_NEAR_FLOOR_BIT } else { 0 };
+                return Some((df.pair_key_base | (1u32 << 31) | nf_bit, df.topo_sig));
+            }
         }
         self.ensure_cache(g, n);
         let c = self.cache.as_deref()?;
@@ -21862,7 +22093,8 @@ impl Mechanics {
             Self::prepare_legged_ik_scalar_fallback_cold(ms, lcs, n0, m_non_anc, leg_s);
         }
 
-        let (n_edges, mut pre_coms) = unsafe {
+        let mut prep_out = core::mem::MaybeUninit::uninit();
+        unsafe {
             if same_lc {
                 Self::load_legged_quad_inputs_x4::<true>(
                     n0,
@@ -21872,7 +22104,8 @@ impl Mechanics {
                     ms,
                     lcs,
                     leg_s,
-                )
+                    &mut prep_out,
+                );
             } else {
                 Self::load_legged_quad_inputs_x4::<false>(
                     n0,
@@ -21882,9 +22115,11 @@ impl Mechanics {
                     ms,
                     lcs,
                     leg_s,
-                )
+                    &mut prep_out,
+                );
             }
-        };
+        }
+        let (n_edges, mut pre_coms) = unsafe { prep_out.assume_init() };
         if same_lc && ik_simd_ok {
             if !prev_hit {
                 leg_s.last_same_lc = Some(std::sync::Arc::clone(lc0_arc));
@@ -22131,7 +22366,8 @@ impl Mechanics {
             );
 
             let sweeps = if n0 <= 6 { 4usize } else { 8usize };
-            let res = unsafe {
+            let mut res = core::mem::MaybeUninit::uninit();
+            unsafe {
                 Self::step_legged_3d_quad_impl_avx2(
                     sweeps,
                     n0,
@@ -22143,8 +22379,10 @@ impl Mechanics {
                     exact_bounds,
                     lanes,
                     leg_s,
-                )
-            };
+                    &mut res,
+                );
+            }
+            let res = unsafe { res.assume_init() };
 
             Self::commit_legged_quad_outputs(n0, exact_bounds, &pre_coms, res, lanes, out);
             return;
@@ -22328,9 +22566,6 @@ impl Mechanics {
         scratch: &mut QuadAvx2Scratch,
         use_avx2: bool,
     ) {
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = (scratch, use_avx2);
-
         #[cfg(target_arch = "x86_64")]
         if use_avx2 {
             let prof_en = scratch.prof_enabled;
@@ -22366,7 +22601,11 @@ impl Mechanics {
                 return;
             };
 
-            let [res_a, res_b] = match (n0, n_edges_a, n_edges_b, m_non_anc) {
+            let mut oct_out = [
+                core::mem::MaybeUninit::uninit(),
+                core::mem::MaybeUninit::uninit(),
+            ];
+            match (n0, n_edges_a, n_edges_b, m_non_anc) {
                 (5, 4, 4, 2) => {
                     if prof_en {
                         scratch.leg_oct_n_counts[0] += 1;
@@ -22380,7 +22619,8 @@ impl Mechanics {
                             exact_bounds_b,
                             lanes,
                             &mut scratch.legged_pair,
-                        )
+                            &mut oct_out,
+                        );
                     }
                 }
                 (6, 5, 5, 3) => {
@@ -22396,7 +22636,8 @@ impl Mechanics {
                             exact_bounds_b,
                             lanes,
                             &mut scratch.legged_pair,
-                        )
+                            &mut oct_out,
+                        );
                     }
                 }
                 (7, 6, 6, 4) => {
@@ -22412,7 +22653,8 @@ impl Mechanics {
                             exact_bounds_b,
                             lanes,
                             &mut scratch.legged_pair,
-                        )
+                            &mut oct_out,
+                        );
                     }
                 }
                 (8, 7, 7, 5) => {
@@ -22428,7 +22670,8 @@ impl Mechanics {
                             exact_bounds_b,
                             lanes,
                             &mut scratch.legged_pair,
-                        )
+                            &mut oct_out,
+                        );
                     }
                 }
                 _ => {
@@ -22438,18 +22681,24 @@ impl Mechanics {
                     let sweeps = if n0 <= 6 { 4 } else { 8 };
                     let (lanes_a, lanes_b) = lanes.split_at_mut(4);
                     let [s_a, s_b] = &mut scratch.legged_pair;
-                    let ra = unsafe {
+                    let [out_a, out_b] = &mut oct_out;
+                    unsafe {
                         Self::step_legged_3d_quad_impl_avx2(
                             sweeps, n0, n_edges_a, a_anc, b_anc, c_anc, m_non_anc, exact_bounds_a, lanes_a, s_a,
-                        )
-                    };
-                    let rb = unsafe {
+                            out_a,
+                        );
+                    }
+                    unsafe {
                         Self::step_legged_3d_quad_impl_avx2(
                             sweeps, n0, n_edges_b, a_anc, b_anc, c_anc, m_non_anc, exact_bounds_b, lanes_b, s_b,
-                        )
-                    };
-                    [ra, rb]
+                            out_b,
+                        );
+                    }
                 }
+            }
+            let [res_a, res_b] = unsafe {
+                let [a, b] = oct_out;
+                [a.assume_init(), b.assume_init()]
             };
 
             let tf0 = if prof_en { Some(std::time::Instant::now()) } else { None };
@@ -31060,11 +31309,210 @@ mod tests {
             }
         }
         assert!(os[2].substep_nonfinite_recoveries > 0 && os[6].substep_nonfinite_recoveries > 0);
+        #[cfg(target_arch = "x86_64")]
+        let use_oct_prof_asserts = use_avx2;
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_oct_prof_asserts = false;
 
-        // Fallback parity checks: n != 6 (7-node) and mixed-topology 6-node oct call.
+        let make_legged_tree = |base: &Graph, target_n: usize| -> Graph {
+            assert!((5..=8).contains(&target_n));
+            let parents: [Option<u8>; 8] = [
+                None,
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(6),
+            ];
+            let rests: [[f64; 3]; 8] = [
+                [0.0, 0.0, 0.0],
+                [0.18, 0.0, 0.0],
+                [-0.04, 0.14, -0.09],
+                [-0.04, -0.14, -0.09],
+                [0.22, 0.14, -0.09],
+                [0.22, -0.14, -0.09],
+                [0.36, 0.0, 0.0],
+                [0.40, 0.14, -0.09],
+            ];
+            let m_dv: [f64; 8] = [0.0, 0.0, 0.6, -0.6, 0.6, -0.6, 0.0, 0.6];
+            let mut nodes = Vec::with_capacity(target_n);
+            let mut edges = Vec::with_capacity(target_n - 1);
+            for i in 0..target_n {
+                let mut nd = base.nodes[i.min(base.nodes.len() - 1)];
+                nd.parent = parents[i];
+                nd.rest = rests[i];
+                nd.morphogen[1] = m_dv[i];
+                nd.level = if i == 0 {
+                    0
+                } else if parents[i] == Some(0) {
+                    1
+                } else {
+                    2
+                };
+                nd.axis = if let Some(p) = parents[i] {
+                    norm3_or(sub3(rests[i], rests[usize::from(p)]), [1.0, 0.0, 0.0])
+                } else {
+                    [1.0, 0.0, 0.0]
+                };
+                nodes.push(nd);
+                if let Some(p) = parents[i] {
+                    edges.push([p, i as u8]);
+                }
+            }
+            Graph {
+                nodes,
+                edges,
+                webs: Vec::new(),
+                revision: 0,
+            }
+        };
+
+        for prof_mode in [false, true] {
+            scratch.set_prof_enabled(prof_mode);
+            for target_n in [5usize, 6, 7, 8] {
+                let g_n = make_legged_tree(&g5, target_n);
+                for (mu_tag, mus) in [
+                    ("mixed_mu", [0.78, 0.0, 0.78, 0.78, 0.0, 0.78, 0.78, 0.65]),
+                    ("all_mu_pos", [0.78; 8]),
+                ] {
+                    let init_n: [Mechanics; 8] = [
+                        make_legged(&g_n, target_n, [0.0, 0.0, 2.008], 0.1),
+                        make_legged(&g_n, target_n, [0.1, -0.05, 2.04], 0.8),
+                        make_legged(&g_n, target_n, [-0.12, 0.07, 2.004], 1.7),
+                        make_legged(&g_n, target_n, [0.04, 0.11, 1.996], -0.5),
+                        make_legged(&g_n, target_n, [0.22, -0.14, 2.006], 2.4),
+                        make_legged(&g_n, target_n, [-0.18, 0.02, 2.02], -1.2),
+                        make_legged(&g_n, target_n, [0.07, 0.19, 2.002], 0.6),
+                        make_legged(&g_n, target_n, [-0.05, -0.21, 2.015], -2.3),
+                    ];
+                    let mut ss_n = init_n.clone();
+                    let mut os_n = init_n;
+                    let counts_before = scratch.leg_oct_n_counts;
+                    let fb_before = scratch.leg_oct_fallback_quads;
+                    let ticks = 4usize;
+                    for tick in 0..ticks {
+                        let mut rs_n = Vec::with_capacity(8);
+                        let mut ph = [0.0f64; 8];
+                        for l in 0..8 {
+                            ph[l] = phases0[l] + 0.19 * tick as f64;
+                            rs_n.push(ss_n[l].step_legged_3d_bounds(
+                                &g_n,
+                                ph[l],
+                                amps[l],
+                                mus[l],
+                                9.81,
+                                gzs[l],
+                            ));
+                        }
+                        let mut ro_n = [([0.0; 3], None, 0.0, 0.0, 0.0); 8];
+                        let [o0, o1, o2, o3, o4, o5, o6, o7] = &mut os_n;
+                        let mut lanes = [
+                            (o0, &g_n, ph[0], amps[0], mus[0], 9.81, gzs[0]),
+                            (o1, &g_n, ph[1], amps[1], mus[1], 9.81, gzs[1]),
+                            (o2, &g_n, ph[2], amps[2], mus[2], 9.81, gzs[2]),
+                            (o3, &g_n, ph[3], amps[3], mus[3], 9.81, gzs[3]),
+                            (o4, &g_n, ph[4], amps[4], mus[4], 9.81, gzs[4]),
+                            (o5, &g_n, ph[5], amps[5], mus[5], 9.81, gzs[5]),
+                            (o6, &g_n, ph[6], amps[6], mus[6], 9.81, gzs[6]),
+                            (o7, &g_n, ph[7], amps[7], mus[7], 9.81, gzs[7]),
+                        ];
+                        Mechanics::step_legged_3d_oct_bounds_prevalidated_with_scratch_mode(
+                            &mut lanes,
+                            &mut ro_n,
+                            &mut scratch,
+                            use_avx2,
+                        );
+                        for l in 0..8 {
+                            for d in 0..3 {
+                                assert_eq!(
+                                    ro_n[l].0[d].to_bits(),
+                                    rs_n[l].0[d].to_bits(),
+                                    "oct prof={prof_mode} n={target_n} {mu_tag} t={tick} l={l} d={d}"
+                                );
+                            }
+                            assert_eq!(ro_n[l].1.map(f64::to_bits), rs_n[l].1.map(f64::to_bits));
+                            assert_eq!(ro_n[l].2.to_bits(), rs_n[l].2.to_bits());
+                            assert_eq!(ro_n[l].3.to_bits(), rs_n[l].3.to_bits());
+                            assert_eq!(ro_n[l].4.to_bits(), rs_n[l].4.to_bits());
+                            assert_eq!(
+                                os_n[l].last_contact_normal_n.to_bits(),
+                                ss_n[l].last_contact_normal_n.to_bits(),
+                                "oct prof={prof_mode} n={target_n} {mu_tag} t={tick} l={l} normal"
+                            );
+                            assert_eq!(
+                                os_n[l].substep_nonfinite_recoveries,
+                                ss_n[l].substep_nonfinite_recoveries
+                            );
+                            for k in 0..target_n {
+                                for d in 0..3 {
+                                    assert_eq!(
+                                        os_n[l].pos[k][d].to_bits(),
+                                        ss_n[l].pos[k][d].to_bits(),
+                                        "oct prof={prof_mode} n={target_n} {mu_tag} t={tick} l={l} pos[{k}][{d}]"
+                                    );
+                                    assert_eq!(
+                                        os_n[l].velocity[k][d].to_bits(),
+                                        ss_n[l].velocity[k][d].to_bits(),
+                                        "oct prof={prof_mode} n={target_n} {mu_tag} t={tick} l={l} vel[{k}][{d}]"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if mu_tag == "all_mu_pos" {
+                        assert!(
+                            os_n.iter().any(|m| m.last_contact_normal_n > 0.0),
+                            "oct prof={prof_mode} n={target_n} {mu_tag} must exercise active ground friction contact"
+                        );
+                    }
+                    if use_oct_prof_asserts && prof_mode {
+                        assert_eq!(
+                            scratch.leg_oct_n_counts[target_n - 5],
+                            counts_before[target_n - 5] + ticks as u64,
+                            "expected oct specialization hit counter for prof={prof_mode} n={target_n} ({mu_tag})"
+                        );
+                        assert_eq!(
+                            scratch.leg_oct_fallback_quads, fb_before,
+                            "unexpected oct fallback for homogeneous prof={prof_mode} n={target_n} ({mu_tag})"
+                        );
+                    } else if use_oct_prof_asserts {
+                        assert_eq!(
+                            scratch.leg_oct_n_counts, counts_before,
+                            "prof=false must not increment leg_oct_n_counts"
+                        );
+                        assert_eq!(
+                            scratch.leg_oct_fallback_quads, fb_before,
+                            "prof=false must not increment leg_oct_fallback_quads"
+                        );
+                    }
+                }
+            }
+        }
+        scratch.set_prof_enabled(true);
+
+        // Fallback parity checks: n=7 partial trunk prefix of g5, g5/g4 mixed_topo, and same-len mixed_topo.
+        let g_tree6 = make_legged_tree(&g5, 6);
+        let mut g_tree6_alt = g_tree6.clone();
+        g_tree6_alt.nodes[5].parent = Some(0);
+        g_tree6_alt.edges[4] = [0, 5];
         for (mixed_tag, gs) in [
             ("n7", [&g5, &g5, &g5, &g5, &g5, &g5, &g5, &g5]),
             ("mixed_topo", [&g5, &g5, &g5, &g5, &g4, &g4, &g4, &g4]),
+            (
+                "mixed_same_len_6",
+                [
+                    &g_tree6,
+                    &g_tree6,
+                    &g_tree6,
+                    &g_tree6,
+                    &g_tree6_alt,
+                    &g_tree6_alt,
+                    &g_tree6_alt,
+                    &g_tree6_alt,
+                ],
+            ),
         ] {
             let n_nodes = if mixed_tag == "n7" { 7 } else { 6 };
             let mut ss_fb = [
@@ -31085,6 +31533,8 @@ mod tests {
                 ));
             }
             let mut ro_fb = [([0.0; 3], None, 0.0, 0.0, 0.0); 8];
+            let counts_before = scratch.leg_oct_n_counts;
+            let fb_before = scratch.leg_oct_fallback_quads;
             let [o0, o1, o2, o3, o4, o5, o6, o7] = &mut os_fb;
             let mut lanes = [
                 (o0, gs[0], phases0[0], amps[0], mus[0], 9.81, gzs[0]),
@@ -31102,6 +31552,14 @@ mod tests {
                 &mut scratch,
                 use_avx2,
             );
+            if use_oct_prof_asserts && mixed_tag == "mixed_same_len_6" {
+                assert_eq!(
+                    scratch.leg_oct_fallback_quads,
+                    fb_before + 1,
+                    "{mixed_tag} must enter mixed fallback before octet sweeps"
+                );
+                assert_eq!(scratch.leg_oct_n_counts, counts_before, "{mixed_tag}");
+            }
             for l in 0..8 {
                 for d in 0..3 {
                     assert_eq!(ro_fb[l].0[d].to_bits(), rs_fb[l].0[d].to_bits(), "{mixed_tag} l={l} d={d}");
@@ -31110,6 +31568,16 @@ mod tests {
                 assert_eq!(ro_fb[l].2.to_bits(), rs_fb[l].2.to_bits());
                 assert_eq!(ro_fb[l].3.to_bits(), rs_fb[l].3.to_bits());
                 assert_eq!(ro_fb[l].4.to_bits(), rs_fb[l].4.to_bits());
+                assert_eq!(
+                    os_fb[l].last_contact_normal_n.to_bits(),
+                    ss_fb[l].last_contact_normal_n.to_bits(),
+                    "{mixed_tag} l={l} normal"
+                );
+                assert_eq!(
+                    os_fb[l].substep_nonfinite_recoveries,
+                    ss_fb[l].substep_nonfinite_recoveries,
+                    "{mixed_tag} l={l} nan_rec"
+                );
                 for k in 0..n_nodes {
                     for d in 0..3 {
                         assert_eq!(os_fb[l].pos[k][d].to_bits(), ss_fb[l].pos[k][d].to_bits());
@@ -34454,7 +34922,7 @@ mod tests {
                     Mechanics::step_3d_pelagic_quad_impl_avx2_checked::<0, 0, INLINE_NODES, false, 0>(
                         &mut q0_chk, &mut q1_chk, &mut q2_chk, &mut q3_chk, 2,
                         &cpg_k, &cpg_k, &cpg_k, &cpg_k, 0.0, 0.0, 0.0, 0.0,
-                        &env_k0, &env_k0, &env_k0, &env_k0, false, true, &mut scratch_k.pelagic,
+                        &env_k0, &env_k0, &env_k0, &env_k0, false, true, scratch_k.pelagic_mut(),
                     )
                 };
                 assert_eq!(q_mask & 15, 15, "Case K AVX2 missed post-hydro breach");
@@ -34564,7 +35032,7 @@ mod tests {
                     Mechanics::step_3d_pelagic_quad_impl_avx2_checked::<0, 0, INLINE_NODES, false, 0>(
                         &mut q0_chk, &mut q1_chk, &mut q2_chk, &mut q3_chk, 2,
                         &cpg, &cpg, &cpg, &cpg, 0.0, 0.0, 0.0, 0.0,
-                        &env_l0, &env_l0, &env_l0, &env_l0, false, true, &mut scratch_l.pelagic,
+                        &env_l0, &env_l0, &env_l0, &env_l0, false, true, scratch_l.pelagic_mut(),
                     )
                 };
                 assert_eq!(q_mask & 15, 15);
@@ -37443,5 +37911,220 @@ mod tests {
             }
             let _ = qfb_r;
         }
+    }
+
+    #[test]
+    fn center_fast_dd_zero_ulp_vs_superacc() {
+        assert_eq!(
+            f64::from_bits(0x3b10_0000_0000_0000).to_bits(),
+            libm::ldexp(1.0, -78).to_bits()
+        );
+        assert_eq!(
+            f64::from_bits(0x3cd0_0000_0000_0000).to_bits(),
+            libm::ldexp(1.0, -50).to_bits()
+        );
+
+        let mut rng_s: u64 = 0x9e37_79b9_7f4a_7c15;
+        fn next_u64(state: &mut u64) -> u64 {
+            *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        fn next_unit(state: &mut u64) -> f64 {
+            (next_u64(state) >> 11) as f64 / 9007199254740992.0
+        }
+
+        let mut realistic_total = 0usize;
+        let mut realistic_fast_hits = 0usize;
+        for case_i in 0..100_000usize {
+            let n = (next_u64(&mut rng_s) as usize % 64) + 1;
+            let mut m = Mechanics::default();
+            let reg = case_i % 10;
+            for node_i in 0..n {
+                let (mass, pos) = match reg {
+                    // Normal realistic organism bodies ([-20, 20], mass in [1e-7, 1e-2]).
+                    0..=5 => {
+                        let mm = 1e-7 * libm::exp(next_unit(&mut rng_s) * 11.5);
+                        let p = [
+                            (next_unit(&mut rng_s) - 0.5) * 40.0,
+                            (next_unit(&mut rng_s) - 0.5) * 40.0,
+                            (next_unit(&mut rng_s) - 0.5) * 40.0,
+                        ];
+                        (mm, p)
+                    }
+                    // Near-cancellation: 1e8 + delta - 1e8 across nodes.
+                    6 => {
+                        let mm = 0.001 + 0.01 * next_unit(&mut rng_s);
+                        let sgn = if (node_i & 1) == 0 { 1.0 } else { -1.0 };
+                        let p = [
+                            sgn * 1.0e8 + (next_unit(&mut rng_s) - 0.5) * 1e-3,
+                            (next_unit(&mut rng_s) - 0.5) * 1e-12,
+                            0.0,
+                        ];
+                        (mm, p)
+                    }
+                    // Near-half-ULP ties & adjacent representable midpoints.
+                    7 => {
+                        let mm = if node_i == 0 {
+                            1.0 + (next_u64(&mut rng_s) % 3) as f64
+                                * f64::from_bits(0x3cb0_0000_0000_0000)
+                        } else {
+                            1.0
+                        };
+                        let x_even = 1.0_f64;
+                        let x_odd = f64::from_bits(x_even.to_bits() + 1);
+                        let p = [
+                            if (node_i & 1) == 0 { x_even } else { x_odd },
+                            if (next_u64(&mut rng_s) & 1) == 0 {
+                                -0.0
+                            } else {
+                                0.0
+                            },
+                            (next_unit(&mut rng_s) - 0.5) * 2.0,
+                        ];
+                        (mm, p)
+                    }
+                    // Wide dynamic ranges + tiny/large mixed magnitudes.
+                    8 => {
+                        let exp_m = ((next_u64(&mut rng_s) % 35) as i32) - 17;
+                        let mm = (0.5 + next_unit(&mut rng_s)) * libm::pow(10.0, exp_m as f64);
+                        let exp_p = ((next_u64(&mut rng_s) % 180) as i32) - 90;
+                        let sgn = if (next_u64(&mut rng_s) & 1) == 0 { 1.0 } else { -1.0 };
+                        let p = [
+                            sgn * (0.5 + next_unit(&mut rng_s)) * libm::pow(10.0, exp_p as f64),
+                            if (node_i & 1) == 0 { 1.0e45 } else { -1.0e-45 },
+                            (next_unit(&mut rng_s) - 0.5) * 1e-5,
+                        ];
+                        (mm, p)
+                    }
+                    // Adversarial edge mix: <= 1e-18 masses, subnormals, -0.0, Inf/NaN.
+                    _ => {
+                        let sub = f64::from_bits(next_u64(&mut rng_s) & 0x000f_ffff_ffff_ffff);
+                        let kind = next_u64(&mut rng_s) % 6;
+                        let mm = match kind {
+                            0 => 1e-20,
+                            1 => sub.abs(),
+                            2 => 1e120,
+                            3 => 0.0,
+                            _ => 0.01 + next_unit(&mut rng_s),
+                        };
+                        let p = match next_u64(&mut rng_s) % 5 {
+                            0 => [-0.0, -0.0, -0.0],
+                            1 => [sub, -sub, 0.0],
+                            2 => [1e120, -1e120, 1.0],
+                            3 => [f64::INFINITY, f64::NEG_INFINITY, f64::NAN],
+                            _ => [(next_unit(&mut rng_s) - 0.5) * 2.0; 3],
+                        };
+                        (mm, p)
+                    }
+                };
+                m.mass.push(mass);
+                m.pos.push(pos);
+            }
+            // Also inject mismatched length on a tiny fraction of adversarial cases.
+            if reg == 9 && (next_u64(&mut rng_s) % 31 == 0) {
+                m.pos.pop();
+            }
+            let got = m.center();
+            let exact = m.center_exact_superacc();
+            for d in 0..3 {
+                assert_eq!(
+                    got[d].to_bits(),
+                    exact[d].to_bits(),
+                    "case {case_i} (reg {reg}, n {n}) axis {d}: got {:?} ({:#x}) != exact {:?} ({:#x})",
+                    got[d],
+                    got[d].to_bits(),
+                    exact[d],
+                    exact[d].to_bits(),
+                );
+            }
+            if reg <= 5 {
+                realistic_total += 1;
+                if let Some(fast) = m.center_fast_dd() {
+                    realistic_fast_hits += 1;
+                    for d in 0..3 {
+                        assert_eq!(fast[d].to_bits(), exact[d].to_bits());
+                    }
+                }
+            }
+        }
+        // Explicitly test pure -0.0 vs mixed -0.0/+0.0, exact midpoint ties, nearby weights, and n=64.
+        let x0 = 1.0_f64;
+        let x1 = f64::from_bits(x0.to_bits() + 1);
+        let x2 = f64::from_bits(x1.to_bits() + 1);
+        let m64_masses = vec![1.0_f64; 64];
+        let mut m64_pos = Vec::with_capacity(64);
+        for k in 0..64usize {
+            m64_pos.push([if k < 32 { x0 } else { x1 }, k as f64 * 0.01, -0.0]);
+        }
+        assert_eq!(x0.to_bits() & 1, 0);
+        assert_eq!(x1.to_bits() & 1, 1);
+        assert_eq!(x2.to_bits() & 1, 0);
+
+        for &(masses, positions) in &[
+            (&[][..], &[][..]),
+            (&[0.0][..], &[[1.0, 2.0, 3.0]][..]),
+            (&[1.0, 2.0][..], &[[-0.0, -0.0, -0.0], [-0.0, -0.0, -0.0]][..]),
+            (&[1.0, 2.0][..], &[[-0.0, 0.0, -0.0], [0.0, -0.0, -0.0]][..]),
+            (&[1e-22, 2e-22][..], &[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]][..]),
+            // Exact midpoint tie-to-even from even/odd pair -> x0
+            (&[1.0, 1.0][..], &[[x0, 0.0, 0.0], [x1, 0.0, 0.0]][..]),
+            // Exact midpoint tie-to-even from odd/even pair -> x2
+            (&[1.0, 1.0][..], &[[x1, 0.0, 0.0], [x2, 0.0, 0.0]][..]),
+            // Nearby unequal weights breaking both ties in both directions
+            (&[1.0 + f64::EPSILON, 1.0][..], &[[x0, 0.0, 0.0], [x1, 0.0, 0.0]][..]),
+            (&[1.0, 1.0 + f64::EPSILON][..], &[[x0, 0.0, 0.0], [x1, 0.0, 0.0]][..]),
+            (&[1.0 + f64::EPSILON, 1.0][..], &[[x1, 0.0, 0.0], [x2, 0.0, 0.0]][..]),
+            (&[1.0, 1.0 + f64::EPSILON][..], &[[x1, 0.0, 0.0], [x2, 0.0, 0.0]][..]),
+            // Full MAX_NODES = 64 exact midpoint
+            (&m64_masses[..], &m64_pos[..]),
+        ] {
+            let mut m = Mechanics::default();
+            m.mass.extend_from_slice(masses);
+            m.pos.extend_from_slice(positions);
+            let got = m.center();
+            let exact = m.center_exact_superacc();
+            for d in 0..3 {
+                assert_eq!(got[d].to_bits(), exact[d].to_bits(), "edge axis {d}");
+            }
+        }
+        assert!(
+            realistic_fast_hits * 1000 >= realistic_total * 999,
+            "expected >99.9% fast-path hit rate on realistic bodies, got {realistic_fast_hits}/{realistic_total}"
+        );
+    }
+
+    #[test]
+    fn warm_dry_dispatch_matches_cold_after_public_radius_edit() {
+        let mut g = crate::development::develop(
+            &crate::development::anguilliform_swimmer_fixture(),
+            1.0,
+            0.0,
+        );
+        g.webs.clear();
+        for node in &mut g.nodes {
+            node.radius_m = 0.01;
+            node.tissue[crate::development::tissue::HYDRO] = 0.0;
+        }
+        g.revision = g.revision.wrapping_add(1);
+        let n = g.nodes.len().min(INLINE_NODES);
+        assert!(n >= 2);
+        let mut m_warm = Mechanics::from_graph(&g, [0.0, 0.0, 0.02]);
+        for i in 0..n {
+            m_warm.pos[i][2] = 0.02;
+        }
+        let cold_base = m_warm.single_medium_pair_keys(&g, n, 0.0, 0.0, 0.8, 9.81);
+        assert!(cold_base.is_some());
+        assert_eq!(m_warm.dispatch_fast.pel_flags & (1 | 2 | 8), 8);
+        // Edit public radius without clearing cache so warm path would see stale live radius if buggy.
+        m_warm.radii[0] = 0.03;
+        let warm_after_edit = m_warm.single_medium_pair_keys(&g, n, 0.0, 0.0, 0.8, 9.81);
+        let mut m_cold = m_warm.clone();
+        m_cold.cache = None;
+        let cold_after_edit = m_cold.single_medium_pair_keys(&g, n, 0.0, 0.0, 0.8, 9.81);
+        assert_eq!(warm_after_edit, cold_after_edit);
+        assert_eq!(warm_after_edit, cold_base);
     }
 }
