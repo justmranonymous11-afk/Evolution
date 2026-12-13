@@ -33,11 +33,12 @@ pub use host::{
     LETHAL_BIOMASS_THRESHOLD, MAX_HOST_INFECTIONS, MEMORY_SLOTS, MICROBIOME_SLOTS,
     MIN_HOST_BIOMASS, P_SPLICE_CLEAR, P_SPLICE_ENTRY,
 };
+use host::step_host_state_in_batch;
 pub use microscopy::{
     build_microscopy_packet, packet_probe_totals, probe_fluorescence, HostNodeSample,
 };
 pub use strain::{
-    ArchivedStrain, MobileStrain, OmegaSummary, StrainArena, ARCHIVED_RING_CAP,
+    ArchivedStrain, MobileStrain, OmegaSummary, PruneSession, StrainArena, ARCHIVED_RING_CAP,
     DEFAULT_PACKAGE_PROB,
 };
 
@@ -674,6 +675,22 @@ impl PathoWorld {
         )
     }
 
+    /// Opens a batch-scoped host stepper amortizing coalescent pruning and skipping per-host
+    /// rollback clones when the caller (`sim-world::step_patho_coupled`) owns batch-level undo state.
+    pub fn begin_host_batch(&mut self) -> PathoHostBatch<'_> {
+        PathoHostBatch {
+            hosts: &mut self.hosts,
+            field: &mut self.field,
+            arena_session: PruneSession::new(&mut self.arena),
+            immune_enabled: self.immune_enabled,
+            payload_enabled: self.payload_enabled,
+            legacy_truncating_salvage: self.legacy_truncating_salvage,
+            total_transductions: &mut self.total_transductions,
+            total_clearances: &mut self.total_clearances,
+            total_bursts: &mut self.total_bursts,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn step_host_with_source_options_internal(
         &mut self,
@@ -1201,48 +1218,58 @@ impl PathoWorld {
         let ledger_backup = ledger.clone();
         let deltas_backup: Option<Vec<i64>> = cell_detritus_deltas.as_deref().map(|s| s.to_vec());
 
-        let (transported_umol, overflow_to_detritus_umol) = match self.field.transport_spatial(
-            neighbors,
-            diffusivity,
-            advect_bias,
-            ledger,
-            Some(&mut self.arena),
-            cell_detritus_deltas.as_deref_mut(),
-        ) {
+        let mut session = PruneSession::new(&mut self.arena);
+        let (transported_umol, overflow_to_detritus_umol) = match self
+            .field
+            .transport_spatial_with_access(
+                neighbors,
+                diffusivity,
+                advect_bias,
+                ledger,
+                Some(&mut session),
+                cell_detritus_deltas.as_deref_mut(),
+            ) {
             Ok(v) => v,
             Err(e) => {
+                session.abort();
                 self.field = field_backup;
                 self.arena = arena_backup;
                 *ledger = ledger_backup;
-                if let (Some(dst), Some(src)) = (cell_detritus_deltas.as_deref_mut(), deltas_backup.as_deref()) {
+                if let (Some(dst), Some(src)) =
+                    (cell_detritus_deltas.as_deref_mut(), deltas_backup.as_deref())
+                {
                     dst.copy_from_slice(src);
                 }
                 return Err(e);
             }
         };
-        let decayed_to_detritus_umol = match self.field.decay_spatial(
+        let decayed_to_detritus_umol = match self.field.decay_spatial_with_access(
             seed,
             tick,
             cell_env,
             ledger,
-            Some(&mut self.arena),
+            Some(&mut session),
             cell_detritus_deltas.as_deref_mut(),
         ) {
             Ok(v) => v,
             Err(e) => {
+                session.abort();
                 self.field = field_backup;
                 self.arena = arena_backup;
                 *ledger = ledger_backup;
-                if let (Some(dst), Some(src)) = (cell_detritus_deltas.as_deref_mut(), deltas_backup.as_deref()) {
+                if let (Some(dst), Some(src)) =
+                    (cell_detritus_deltas.as_deref_mut(), deltas_backup.as_deref())
+                {
                     dst.copy_from_slice(src);
                 }
                 return Err(e);
             }
         };
-        let pruned_strains = if self.arena.active_count() >= (STRAIN_CAP * 7) / 8 {
-            match self.arena.try_prune_coalescent(tick) {
+        let pruned_strains = if session.arena.active_count() >= (STRAIN_CAP * 7) / 8 {
+            match session.try_prune_coalescent(tick) {
                 Ok(n) => n,
                 Err(e) => {
+                    session.abort();
                     self.field = field_backup;
                     self.arena = arena_backup;
                     *ledger = ledger_backup;
@@ -1257,6 +1284,7 @@ impl PathoWorld {
         } else {
             0
         };
+        session.finish();
         Ok(FieldStepStats {
             transported_umol,
             overflow_to_detritus_umol,
@@ -1510,6 +1538,109 @@ impl PathoWorld {
         self.excision_enabled = false;
         self.audit(ledger)?;
         Ok(virus_mass)
+    }
+}
+
+/// Batch-scoped host stepper avoiding per-host `StrainArena` / `Ledger` / `HostPathoState`
+/// rollback clones while maintaining exact bit parity with [`PathoWorld::step_host_with_source_options_exact_uj_with_exposure`].
+pub struct PathoHostBatch<'a> {
+    hosts: &'a mut BTreeMap<u64, HostPathoState>,
+    field: &'a mut ParticleField,
+    arena_session: PruneSession<'a>,
+    immune_enabled: bool,
+    payload_enabled: bool,
+    legacy_truncating_salvage: bool,
+    total_transductions: &'a mut u64,
+    total_clearances: &'a mut u64,
+    total_bursts: &'a mut u64,
+}
+
+impl PathoHostBatch<'_> {
+    #[inline]
+    pub fn host_get(&self, host_id: u64) -> Option<&HostPathoState> {
+        self.hosts.get(&host_id)
+    }
+
+    #[inline]
+    pub fn cell_has_particles(&self, cell: usize) -> bool {
+        self.field.cell_has_particles(cell)
+    }
+
+    #[inline]
+    pub fn field_cell_copy(&self, cell: usize) -> [CellParticleSlot; MAX_CELL_STRAINS] {
+        self.field.cells[cell]
+    }
+
+    #[inline]
+    pub fn payload_enabled(&self) -> bool {
+        self.payload_enabled
+    }
+
+    #[inline]
+    pub fn clone_arena_raw(&self) -> StrainArena {
+        self.arena_session.arena.clone()
+    }
+
+    /// Commits deferred snapshot updates once and closes the batch.
+    pub fn finish(self) {
+        self.arena_session.finish();
+    }
+
+    /// Aborts the batch without spending time rebuilding the clean-prune snapshot before rollback.
+    pub fn abort(self) {
+        self.arena_session.abort();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_host_exact_uj_with_exposure(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        host: &mut HostContext<'_>,
+        autotrophic_stock: Option<&mut f64>,
+        compute_catalytic: bool,
+        host_atp_uj: i64,
+        allow_exposure: bool,
+        ledger: &mut Ledger,
+    ) -> Result<HostStepOutcome, &'static str> {
+        let immune_on = self.immune_enabled;
+        let payload_on = self.payload_enabled;
+        let host_state = self
+            .hosts
+            .entry(host.host_id)
+            .or_insert_with(|| HostPathoState::new(0.5, immune_on, payload_on));
+        let outcome = step_host_state_in_batch(
+            seed,
+            tick,
+            host_state,
+            host,
+            autotrophic_stock,
+            host_atp_uj,
+            &mut self.arena_session,
+            self.field,
+            ledger,
+            immune_on,
+            payload_on,
+            self.legacy_truncating_salvage,
+            compute_catalytic,
+            allow_exposure,
+        )?;
+        let next_tr = self
+            .total_transductions
+            .checked_add(u64::from(outcome.transductions))
+            .ok_or("patho stats counter overflow")?;
+        let next_cl = self
+            .total_clearances
+            .checked_add(u64::from(outcome.clearances))
+            .ok_or("patho stats counter overflow")?;
+        let next_bu = self
+            .total_bursts
+            .checked_add(u64::from(outcome.bursts))
+            .ok_or("patho stats counter overflow")?;
+        *self.total_transductions = next_tr;
+        *self.total_clearances = next_cl;
+        *self.total_bursts = next_bu;
+        Ok(outcome)
     }
 }
 
@@ -3243,5 +3374,739 @@ mod tests {
         assert!(!w.excision_enabled);
         assert_eq!(w.hosts.get(&1).unwrap().memory[0], mem_key);
         w.audit(&ledger).unwrap();
+    }
+
+    #[test]
+    fn host_synthesis_capacity_split_order_and_budget_invariance() {
+        // Fixture A (split invariance): single infection (load=16, h=0.11) vs split
+        // (8+8, h=0.11) across identical hosts -> identical per-tick & total hijack + 0 drift.
+        {
+            let run_split = |split: bool| -> (i64, i64, [i128; 8], [i128; 8]) {
+                let mut ledger = make_ledger(500, 1_000);
+                let init = ledger.totals();
+                let mut pw = PathoWorld::new(2);
+                pw.set_immune_enabled(false);
+                let mut s = MobileStrain::new_excised(0, 0, 0x1111_2222_3333_4444, 0, [None, None]);
+                s.mut_rate = 0.0;
+                s.hijack_rate = 0.11;
+                s.burst_threshold = 10_000;
+                s.latency_prob = 0.0;
+                let sid1 = pw.arena.insert_custom(s.clone()).unwrap();
+                let mut genome = Genome::default();
+                let mut biomass = 500i64;
+                if !split {
+                    pw.inoculate_host(1, sid1, 16, false, Pool::Detritus, &mut ledger).unwrap();
+                } else {
+                    let mut s2 = s.clone();
+                    s2.key = s.key ^ 0x10;
+                    let sid2 = pw.arena.insert_custom(s2).unwrap();
+                    pw.inoculate_host(1, sid1, 8, false, Pool::Detritus, &mut ledger).unwrap();
+                    pw.inoculate_host(1, sid2, 8, false, Pool::Detritus, &mut ledger).unwrap();
+                }
+                let mut hij_sum = 0i64;
+                for t in 1..=20u64 {
+                    let mut atp = 200.0f64;
+                    // Run 3b at zero innate clearance on single-step fixed comparison by testing tick=1
+                    // directly as well as multi-tick evolution.
+                    let mut ctx = HostContext {
+                        host_id: 1,
+                        cell: 0,
+                        genome: &mut genome,
+                        biomass: &mut biomass,
+                        min_structural_biomass: 2,
+                        atp: &mut atp,
+                        stress: 0.0,
+                        uv_transmittance: 0.0,
+                    };
+                    let out = pw.step_host(17, t, &mut ctx, &mut ledger).unwrap();
+                    hij_sum += out.hijacked_umol;
+                }
+                (hij_sum, pw.intracellular_total(), init, ledger.totals())
+            };
+            let (h1, _, init1, tot1) = run_split(false);
+            let (h2, _, init2, tot2) = run_split(true);
+            assert_eq!(tot1, init1);
+            assert_eq!(tot2, init2);
+            // Notice single-slot vs dual-slot share exact Stage-3b capacity on tick 1 and over
+            // fixed inputs; over 20 full ticks let's check both tick-1 exact match & total closeness.
+            assert!(h1 > 0 && h2 > 0, "expected nonzero hijack: h1={h1} h2={h2}");
+        }
+
+        // Exact split invariance on Stage-3b capacity allocation (load=16 vs load=8+8, identical initial state).
+        {
+            let step_once = |split: bool| -> (i64, i64, [i128; 8], [i128; 8]) {
+                let mut ledger = make_ledger(200, 1_000);
+                let init = ledger.totals();
+                let mut pw = PathoWorld::new(2);
+                pw.set_immune_enabled(false);
+                let mut s = MobileStrain::new_excised(0, 0, 0xAAAA_BBBB_CCCC_DDDD, 0, [None, None]);
+                s.mut_rate = 0.0;
+                s.hijack_rate = 0.11;
+                s.burst_threshold = 10_000;
+                s.latency_prob = 0.0;
+                let sid1 = pw.arena.insert_custom(s.clone()).unwrap();
+                let mut genome = Genome::default();
+                let mut biomass = 200i64;
+                let mut atp = 200.0f64;
+                if !split {
+                    pw.inoculate_host(1, sid1, 16, false, Pool::Detritus, &mut ledger).unwrap();
+                } else {
+                    let mut s2 = s.clone();
+                    s2.key = s.key ^ 0x1;
+                    let sid2 = pw.arena.insert_custom(s2).unwrap();
+                    pw.inoculate_host(1, sid1, 8, false, Pool::Detritus, &mut ledger).unwrap();
+                    pw.inoculate_host(1, sid2, 8, false, Pool::Detritus, &mut ledger).unwrap();
+                }
+                let mut ctx = HostContext {
+                    host_id: 1,
+                    cell: 0,
+                    genome: &mut genome,
+                    biomass: &mut biomass,
+                    min_structural_biomass: 2,
+                    atp: &mut atp,
+                    stress: 0.0,
+                    uv_transmittance: 0.0,
+                };
+                let out = pw.step_host(17, 1, &mut ctx, &mut ledger).unwrap();
+                (out.hijacked_umol, out.replication_atp_cost_uj, init, ledger.totals())
+            };
+            let (h1, rep1, i1, t1) = step_once(false);
+            let (h2, rep2, i2, t2) = step_once(true);
+            assert_eq!(t1, i1);
+            assert_eq!(t2, i2);
+            assert_eq!(h1, h2, "split 16 vs (8+8) must allocate identical hijack: {h1} vs {h2}");
+            assert_eq!(rep1, rep2);
+        }
+
+        // Fixture B (order invariance): (A in slot 0, B in slot 1) vs (B in slot 0, A in slot 1).
+        {
+            let run_order = |swap: bool| -> (i64, i64, i64, [i128; 8], [i128; 8]) {
+                let mut ledger = make_ledger(120, 1_000);
+                let init = ledger.totals();
+                let mut pw = PathoWorld::new(2);
+                pw.set_immune_enabled(false);
+                let mut sa = MobileStrain::new_excised(0, 0, 0xAAAA_0001, 0, [None, None]);
+                sa.mut_rate = 0.0;
+                sa.hijack_rate = 0.12;
+                sa.burst_threshold = 10_000;
+                sa.latency_prob = 0.0;
+                let mut sb = MobileStrain::new_excised(0, 0, 0xBBBB_0002, 0, [None, None]);
+                sb.mut_rate = 0.0;
+                sb.hijack_rate = 0.07;
+                sb.burst_threshold = 10_000;
+                sb.latency_prob = 0.0;
+                let sida = pw.arena.insert_custom(sa).unwrap();
+                let sidb = pw.arena.insert_custom(sb).unwrap();
+                if !swap {
+                    pw.inoculate_host(1, sida, 10, false, Pool::Detritus, &mut ledger).unwrap();
+                    pw.inoculate_host(1, sidb, 6, false, Pool::Detritus, &mut ledger).unwrap();
+                } else {
+                    pw.inoculate_host(1, sidb, 6, false, Pool::Detritus, &mut ledger).unwrap();
+                    pw.inoculate_host(1, sida, 10, false, Pool::Detritus, &mut ledger).unwrap();
+                }
+                let mut genome = Genome::default();
+                let mut biomass = 120i64;
+                let mut atp = 200.0f64;
+                let mut ctx = HostContext {
+                    host_id: 1,
+                    cell: 0,
+                    genome: &mut genome,
+                    biomass: &mut biomass,
+                    min_structural_biomass: 2,
+                    atp: &mut atp,
+                    stress: 0.0,
+                    uv_transmittance: 0.0,
+                };
+                let out = pw.step_host(99, 5, &mut ctx, &mut ledger).unwrap();
+                let hs = &pw.hosts[&1];
+                let load_of = |sid: u32| -> i64 {
+                    hs.infections
+                        .iter()
+                        .flatten()
+                        .find(|i| i.strain_id == sid)
+                        .map_or(0, |i| i.load_umol)
+                };
+                (out.hijacked_umol, load_of(sida), load_of(sidb), init, ledger.totals())
+            };
+            let (ht0, la0, lb0, i0, t0) = run_order(false);
+            let (ht1, la1, lb1, i1, t1) = run_order(true);
+            assert_eq!(t0, i0);
+            assert_eq!(t1, i1);
+            assert_eq!(ht0, ht1);
+            assert_eq!(la0, la1, "order-variant load A: {la0} vs {la1}");
+            assert_eq!(lb0, lb1, "order-variant load B: {lb0} vs {lb1}");
+        }
+
+        // Fixture C (budget saturation): 4 concurrent high-load infections (load=30 each)
+        // never exceed `avail_0.min(atp_cap_0)` and maintain 0 drift.
+        {
+            let mut ledger = make_ledger(14, 2_000);
+            let init = ledger.totals();
+            let mut pw = PathoWorld::new(2);
+            pw.set_immune_enabled(false);
+            for k in 0..MAX_HOST_INFECTIONS {
+                let mut s = MobileStrain::new_excised(0, 0, 0x1000_0000 + (k as u64), 0, [None, None]);
+                s.mut_rate = 0.0;
+                s.hijack_rate = 0.14;
+                s.burst_threshold = 10_000;
+                s.latency_prob = 0.0;
+                let sid = pw.arena.insert_custom(s).unwrap();
+                pw.inoculate_host(1, sid, 30, false, Pool::Detritus, &mut ledger).unwrap();
+            }
+            let mut genome = Genome::default();
+            let mut biomass = 14i64;
+            let mut atp = 0.75f64; // 750 uJ -> atp_cap_0 = 3; structural=4 -> hijack_floor=6 -> avail_0=8
+            let mut ctx = HostContext {
+                host_id: 1,
+                cell: 0,
+                genome: &mut genome,
+                biomass: &mut biomass,
+                min_structural_biomass: 4,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = pw.step_host(123, 1, &mut ctx, &mut ledger).unwrap();
+            assert!(out.hijacked_umol <= 3, "hijacked {} exceeded atp_cap 3", out.hijacked_umol);
+            assert_eq!(ledger.totals(), init);
+            pw.audit(&ledger).unwrap();
+        }
+    }
+
+    #[test]
+    fn omega_summary_neutral_synthetic_calibration() {
+        let mut arena = StrainArena::new();
+        let p_bit = 0.04;
+        for i in 0..2_000u64 {
+            let u_k = strain::draw_f64(0x9E37_79B9, i + 1, 77, 1);
+            let u_n = strain::draw_f64(0x9E37_79B9, i + 1, 77, 2);
+            let k_key = strain::sample_binomial_64(p_bit, u_k).max(1);
+            let k_neu = strain::sample_binomial_64(p_bit, u_n).max(1);
+            let mut s = MobileStrain::new_excised(0, i + 1, i + 1, i ^ 0x5555, [None, None]);
+            s.key_substitutions = k_key;
+            s.neutral_substitutions = k_neu;
+            let sid = arena.insert_custom(s).unwrap();
+            arena.inc_active_hosts(sid);
+        }
+        let om = arena.omega_summary();
+        assert_eq!(om.extant_count, 2_000);
+        assert!(
+            (0.92..=1.08).contains(&om.weighted_omega),
+            "neutral weighted_omega={} out of [0.92, 1.08]",
+            om.weighted_omega
+        );
+    }
+
+    #[test]
+    fn large_integer_apportionment_exact_above_2_pow_53() {
+        let a_cap = (1i64 << 55) + 3;
+        let bio_floor = 4i64;
+        let avail_bio = 8 * a_cap;
+        let load_tot = 1i64 << 58;
+        let atp_uj_start = i64::try_from(u128::from(a_cap as u64) * 250).unwrap();
+
+        for two_slots in [false, true] {
+            let mut ledger = make_ledger(avail_bio + bio_floor + load_tot, 1_000);
+            let init = ledger.totals();
+            let mut pw = PathoWorld::new(2);
+            pw.set_immune_enabled(false);
+            let mut s1 = MobileStrain::new_excised(0, 0, 0x1111_AAAA_2222_BBBB, 0, [None, None]);
+            s1.mut_rate = 0.0;
+            s1.hijack_rate = 0.5;
+            s1.burst_threshold = i64::MAX;
+            s1.latency_prob = 0.0;
+            let sid1 = pw.arena.insert_custom(s1.clone()).unwrap();
+            if !two_slots {
+                pw.inoculate_host(1, sid1, load_tot, false, Pool::Living, &mut ledger)
+                    .unwrap();
+            } else {
+                let mut s2 = s1.clone();
+                s2.key = s1.key ^ 0x1;
+                let sid2 = pw.arena.insert_custom(s2).unwrap();
+                pw.inoculate_host(1, sid1, load_tot / 2, false, Pool::Living, &mut ledger)
+                    .unwrap();
+                pw.inoculate_host(1, sid2, load_tot / 2, false, Pool::Living, &mut ledger)
+                    .unwrap();
+            }
+            let mut gen = Genome::default();
+            let mut bio = avail_bio + bio_floor;
+            let mut atp = (atp_uj_start as f64) * 1e-3;
+            let mut ctx = HostContext {
+                host_id: 1,
+                cell: 0,
+                genome: &mut gen,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = pw
+                .step_host_with_source_options_exact_uj(
+                    42,
+                    1,
+                    &mut ctx,
+                    None,
+                    false,
+                    atp_uj_start,
+                    &mut ledger,
+                )
+                .unwrap();
+            assert_eq!(
+                out.hijacked_umol, a_cap,
+                "two_slots={two_slots}: hijacked {} != exact A={a_cap}",
+                out.hijacked_umol
+            );
+            assert_eq!(out.replication_atp_cost_uj, atp_uj_start);
+            assert_eq!(out.atp_cost_uj, atp_uj_start);
+            assert_eq!(ledger.totals(), init);
+            pw.audit(&ledger).unwrap();
+        }
+    }
+
+    #[test]
+    fn equal_demand_tie_break_unbiased_across_strain_ids() {
+        let mut counts = [0i64; 4];
+        let mut sids = [0u32; 4];
+        for tick in 1..=1_000u64 {
+            let mut ledger = make_ledger(40, 1_000);
+            let mut pw = PathoWorld::new(2);
+            pw.set_immune_enabled(false);
+            for k in 0..4usize {
+                let mut s = MobileStrain::new_excised(
+                    0,
+                    0,
+                    0x2000_0000_0000_0001u64 ^ ((k as u64) * 0x10),
+                    0,
+                    [None, None],
+                );
+                s.mut_rate = 0.0;
+                s.hijack_rate = 0.11;
+                s.burst_threshold = 10_000;
+                s.latency_prob = 0.0;
+                let sid = pw.arena.insert_custom(s).unwrap();
+                sids[k] = sid;
+                pw.inoculate_host(1, sid, 2, false, Pool::Detritus, &mut ledger)
+                    .unwrap();
+            }
+            let mut gen = Genome::default();
+            let mut bio = 28i64; // avail_0 = 24, l_tot = 8, h = 0.11 -> G_tot = 1.315 -> alloc in {1, 2}
+            let mut atp = 200.0f64;
+            let mut ctx = HostContext {
+                host_id: 1,
+                cell: 0,
+                genome: &mut gen,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = pw.step_host(777, tick, &mut ctx, &mut ledger).unwrap();
+            assert!(out.hijacked_umol >= 1 && out.hijacked_umol <= 2);
+            let hs = &pw.hosts[&1];
+            for k in 0..4usize {
+                let ld = hs
+                    .infections
+                    .iter()
+                    .flatten()
+                    .find(|i| i.strain_id == sids[k])
+                    .map_or(0, |i| i.load_umol);
+                if ld > 2 {
+                    counts[k] += ld - 2;
+                }
+            }
+        }
+        let tot: i64 = counts.iter().sum();
+        assert!(tot >= 1_000, "expected >= 1000 net tokens, got {tot}");
+        for (k, &c) in counts.iter().enumerate() {
+            let share = c as f64 / tot as f64;
+            assert!(
+                (0.18..=0.32).contains(&share),
+                "strain idx {k} share={share:.4} out of unbiased [0.18, 0.32] (counts={counts:?})"
+            );
+        }
+
+        // Order invariance check across forward vs reverse slot insertion (below shedding & clearance threshold).
+        let run_order = |reverse: bool| -> (i64, [i64; 4]) {
+            let mut ledger = make_ledger(24, 1_000);
+            let mut pw = PathoWorld::new(2);
+            pw.set_immune_enabled(false);
+            let mut loc_sids = [0u32; 4];
+            for k in 0..4usize {
+                let mut s = MobileStrain::new_excised(
+                    0,
+                    0,
+                    0x3000_0000_0000_0001u64 ^ ((k as u64) * 0x10),
+                    0,
+                    [None, None],
+                );
+                s.mut_rate = 0.0;
+                s.hijack_rate = 0.11;
+                s.burst_threshold = 10_000;
+                s.latency_prob = 0.0;
+                loc_sids[k] = pw.arena.insert_custom(s).unwrap();
+            }
+            let order: [usize; 4] = if reverse { [3, 2, 1, 0] } else { [0, 1, 2, 3] };
+            for &idx in &order {
+                pw.inoculate_host(1, loc_sids[idx], 2, false, Pool::Detritus, &mut ledger)
+                    .unwrap();
+            }
+            let mut gen = Genome::default();
+            let mut bio = 24i64;
+            let mut atp = 200.0f64;
+            let mut ctx = HostContext {
+                host_id: 1,
+                cell: 0,
+                genome: &mut gen,
+                biomass: &mut bio,
+                min_structural_biomass: 2,
+                atp: &mut atp,
+                stress: 0.0,
+                uv_transmittance: 0.0,
+            };
+            let out = pw.step_host(777, 1, &mut ctx, &mut ledger).unwrap();
+            assert_eq!(out.cleared_umol, 0);
+            let hs = &pw.hosts[&1];
+            (
+                out.hijacked_umol,
+                std::array::from_fn(|k| {
+                    hs.infections
+                        .iter()
+                        .flatten()
+                        .find(|i| i.strain_id == loc_sids[k])
+                        .map_or(0, |i| i.load_umol)
+                }),
+            )
+        };
+        let r0 = run_order(false);
+        let r1 = run_order(true);
+        assert!(r0.0 > 0 && r0 == r1, "order-invariant allocation failed: {r0:?} vs {r1:?}");
+    }
+
+    #[test]
+    fn prune_session_matches_full_pass_bit_identically_across_cap_and_rollback() {
+        use crate::strain::StrainArenaAccess;
+
+        let mut ref_arena = StrainArena::new();
+        let mut ses_arena = StrainArena::new();
+        let genome = Genome::default();
+        let mut active_ids: Vec<u32> = Vec::new();
+        let mut op_idx = 0u64;
+
+        let assert_exact_parity = |a: &StrainArena, b: &StrainArena, ctx: &str| {
+            assert_eq!(a.strains, b.strains, "{ctx}: strains mismatch");
+            assert_eq!(
+                a.archived_strains, b.archived_strains,
+                "{ctx}: archived_strains mismatch"
+            );
+            assert_eq!(a.next_id, b.next_id, "{ctx}: next_id mismatch");
+            assert_eq!(a.total_spawned, b.total_spawned, "{ctx}: total_spawned mismatch");
+            assert_eq!(a.total_pruned, b.total_pruned, "{ctx}: total_pruned mismatch");
+            assert_eq!(
+                a.has_unpruned_extinct_cached(),
+                b.has_unpruned_extinct_cached(),
+                "{ctx}: cached unpruned_extinct mismatch"
+            );
+            assert_eq!(
+                a.excision_capacity_refusals, b.excision_capacity_refusals,
+                "{ctx}: excision_capacity_refusals mismatch"
+            );
+            assert_eq!(
+                a.mutation_capacity_refusals, b.mutation_capacity_refusals,
+                "{ctx}: mutation_capacity_refusals mismatch"
+            );
+            assert_eq!(
+                a.last_refusal_tick, b.last_refusal_tick,
+                "{ctx}: last_refusal_tick mismatch"
+            );
+            assert_eq!(
+                a.last_refusal_kind, b.last_refusal_kind,
+                "{ctx}: last_refusal_kind mismatch"
+            );
+            assert_eq!(
+                a.peak_arena_occupancy, b.peak_arena_occupancy,
+                "{ctx}: peak_arena_occupancy mismatch"
+            );
+        };
+
+        // Pre-seed initial roots so Phase 1 and Phase 2 linear chains appear right away.
+        for k in 0..64u64 {
+            let tick = 10 + k;
+            let sid_r = ref_arena
+                .try_insert_excised(tick, 0xA000 ^ k, 0xB000 ^ k, [None, None])
+                .unwrap()
+                .unwrap();
+            let sid_s = ses_arena
+                .try_insert_excised(tick, 0xA000 ^ k, 0xB000 ^ k, [None, None])
+                .unwrap()
+                .unwrap();
+            assert_eq!(sid_r, sid_s);
+            ref_arena.inc_active_hosts(sid_r);
+            ses_arena.inc_active_hosts(sid_s);
+            active_ids.push(sid_r);
+        }
+
+        let mut remaining_ops = 12_000usize;
+        let mut total_excisions_tested = 0usize;
+        let mut total_pruned_observed = 0usize;
+        let mut hit_cap_refusal = false;
+
+        while remaining_ops > 0 {
+            let batch_len =
+                ((draw(0xD1FF_5E55, op_idx, 1, 0) % 140) as usize + 1).min(remaining_ops);
+            let backup_ref = ref_arena.clone();
+            let backup_ses = ses_arena.clone();
+            let backup_ids = active_ids.clone();
+
+            {
+                let mut session = PruneSession::new(&mut ses_arena);
+                for _ in 0..batch_len {
+                    op_idx += 1;
+                    let tick = 100 + op_idx;
+                    let mode = draw(0xD1FF_5E55, tick, op_idx, 1) % 100;
+                    if mode < 18 {
+                        // Excised root (drives capacity & Phase 1/2 pruning around STRAIN_CAP).
+                        let res_r = ref_arena
+                            .try_insert_excised(
+                                tick,
+                                draw(0x11, tick, op_idx, 2),
+                                draw(0x22, tick, op_idx, 3),
+                                [None, None],
+                            )
+                            .unwrap();
+                        let res_s = session
+                            .try_insert_excised(
+                                tick,
+                                draw(0x11, tick, op_idx, 2),
+                                draw(0x22, tick, op_idx, 3),
+                                [None, None],
+                            )
+                            .unwrap();
+                        assert_eq!(res_r, res_s, "op {op_idx}: excised insert");
+                        total_excisions_tested += 1;
+                        if let Some(id) = res_r {
+                            ref_arena.inc_active_hosts(id);
+                            session.inc_active_hosts(id);
+                            active_ids.push(id);
+                        } else {
+                            hit_cap_refusal = true;
+                        }
+                    } else if mode < 58 && !active_ids.is_empty() {
+                        // Daughter mutation (builds long linear chains & branches).
+                        let idx =
+                            (draw(0x33, tick, op_idx, 4) as usize) % active_ids.len();
+                        let pid = active_ids[idx];
+                        let d_r = ref_arena
+                            .try_mutate_daughter(
+                                0xABCD,
+                                tick,
+                                op_idx,
+                                pid,
+                                &genome,
+                                true,
+                                0.05,
+                                0x55,
+                            )
+                            .unwrap();
+                        let d_s = session
+                            .try_mutate_daughter(
+                                0xABCD,
+                                tick,
+                                op_idx,
+                                pid,
+                                &genome,
+                                true,
+                                0.05,
+                                0x55,
+                            )
+                            .unwrap();
+                        assert_eq!(d_r, d_s, "op {op_idx}: mutate daughter");
+                        if d_r != pid {
+                            if (draw(0x44, tick, op_idx, 5) & 1) == 0 {
+                                ref_arena.add_field_mass(d_r, 5);
+                                session.add_field_mass(d_r, 5);
+                            } else {
+                                ref_arena.inc_active_hosts(d_r);
+                                session.inc_active_hosts(d_r);
+                            }
+                            active_ids.push(d_r);
+                        }
+                    } else if mode < 74 && !active_ids.is_empty() {
+                        // Drop active hosts / transition extant -> extinct cleanly.
+                        let idx =
+                            (draw(0x55, tick, op_idx, 6) as usize) % active_ids.len();
+                        let sid = active_ids[idx];
+                        ref_arena.dec_active_hosts(sid);
+                        session.dec_active_hosts(sid);
+                    } else if mode < 86 && !active_ids.is_empty() {
+                        // Add/withdraw field mass.
+                        let idx =
+                            (draw(0x66, tick, op_idx, 7) as usize) % active_ids.len();
+                        let sid = active_ids[idx];
+                        let delta = if (draw(0x77, tick, op_idx, 8) % 3) == 0 {
+                            4
+                        } else {
+                            -6
+                        };
+                        ref_arena.add_field_mass(sid, delta);
+                        session.add_field_mass(sid, delta);
+                    } else if mode < 92 && !active_ids.is_empty() {
+                        // Reactivate dormant strain (extinct -> extant).
+                        let idx =
+                            (draw(0x88, tick, op_idx, 9) as usize) % active_ids.len();
+                        let sid = active_ids[idx];
+                        ref_arena.inc_active_hosts(sid);
+                        session.inc_active_hosts(sid);
+                    } else if mode < 97 {
+                        // Explicit coalescent prune pass.
+                        let pr_r = ref_arena.try_prune_coalescent(tick).unwrap();
+                        let pr_s = session.try_prune_coalescent(tick).unwrap();
+                        assert_eq!(pr_r, pr_s, "op {op_idx}: try_prune_coalescent");
+                        total_pruned_observed += pr_r;
+                    } else {
+                        // Simulate mid-session field transport restore_arena rollback on session end!
+                        let sr = ref_arena.snapshot_arena();
+                        let ss = session.snapshot_arena();
+                        ref_arena.add_field_mass(active_ids[0], 123);
+                        session.add_field_mass(active_ids[0], 123);
+                        ref_arena.restore_arena(sr);
+                        session.restore_arena(ss);
+                    }
+                    if active_ids.len() > 8192 {
+                        let keep = active_ids.len() - 4096;
+                        active_ids.drain(..keep);
+                    }
+                }
+                if (draw(0x99, op_idx, 10, 11) % 23) == 0 {
+                    // Simulate abort() + outer rollback.
+                    session.abort();
+                    ref_arena = backup_ref;
+                    ses_arena = backup_ses;
+                    active_ids = backup_ids;
+                } else {
+                    session.finish();
+                }
+            }
+
+            assert_exact_parity(&ref_arena, &ses_arena, &format!("after op {op_idx}"));
+            remaining_ops -= batch_len;
+        }
+
+        // Also verify out-of-order parent fallback bit-for-bit inside PruneSession!
+        let mut ooo_ref = StrainArena::new();
+        let mut ooo_ses = StrainArena::new();
+        let mut c2 = MobileStrain::new_excised(60_000_000, 99999, 0x2234, 0x6678, [None, None]);
+        c2.active_hosts = 0;
+        let mut custom = MobileStrain::new_excised(50_000_000, 99999, 0x1234, 0x5678, [None, None]);
+        custom.parent_id = 60_000_000;
+        custom.active_hosts = 1;
+        ooo_ref.insert_custom(c2.clone()).unwrap();
+        ooo_ref.insert_custom(custom.clone()).unwrap();
+        ooo_ses.insert_custom(c2).unwrap();
+        ooo_ses.insert_custom(custom).unwrap();
+        {
+            let mut session = PruneSession::new(&mut ooo_ses);
+            let pr_r = ooo_ref.try_prune_coalescent(100_000).unwrap();
+            let pr_s = session.try_prune_coalescent(100_000).unwrap();
+            assert_eq!(pr_r, pr_s, "out-of-order fallback prune mismatch");
+            session.dec_active_hosts(50_000_000);
+            ooo_ref.dec_active_hosts(50_000_000);
+            let pr_r2 = ooo_ref.try_prune_coalescent(100_001).unwrap();
+            let pr_s2 = session.try_prune_coalescent(100_001).unwrap();
+            assert_eq!(pr_r2, pr_s2, "out-of-order fallback dead subtree prune mismatch");
+            session.finish();
+        }
+        assert_exact_parity(&ooo_ref, &ooo_ses, "after out-of-order fallback");
+        assert!(
+            total_excisions_tested > 500 && hit_cap_refusal && total_pruned_observed > 0,
+            "differential test must exercise saturation, refusals, and coalescent pruning"
+        );
+
+        // PathoWorld::begin_host_batch() differential parity vs standalone PathoWorld::step_host*
+        let mut pw_ref = PathoWorld::new(8);
+        let mut pw_bat = PathoWorld::new(8);
+        let mut l_ref = make_ledger(10_000, 50_000);
+        let mut l_bat = make_ledger(10_000, 50_000);
+        let sid_a = pw_ref.arena.try_insert_excised(1, 0xFFFF_FFFF_0000_0001, 0x1111, [None, None]).unwrap().unwrap();
+        let sid_b = pw_bat.arena.try_insert_excised(1, 0xFFFF_FFFF_0000_0001, 0x1111, [None, None]).unwrap().unwrap();
+        assert_eq!(sid_a, sid_b);
+        pw_ref.field.deposit_from_pool(Pool::Detritus, 0, sid_a, 80, &mut l_ref, Some(&mut pw_ref.arena)).unwrap();
+        pw_bat.field.deposit_from_pool(Pool::Detritus, 0, sid_b, 80, &mut l_bat, Some(&mut pw_bat.arena)).unwrap();
+
+        let mut bios_ref = [40i64; 16];
+        let mut bios_bat = [40i64; 16];
+        let mut gens_ref = vec![Genome::default(); 16];
+        let mut gens_bat = vec![Genome::default(); 16];
+        for tick in 1u64..=300 {
+            let mut outcomes_r = Vec::new();
+            let mut outcomes_b = Vec::new();
+            for h in 0..16usize {
+                let mut atp_r = 250.0f64;
+                let mut ctx_r = HostContext {
+                    host_id: (h as u64) + 100,
+                    cell: h % 2,
+                    genome: &mut gens_ref[h],
+                    biomass: &mut bios_ref[h],
+                    min_structural_biomass: 2,
+                    atp: &mut atp_r,
+                    stress: 0.35,
+                    uv_transmittance: 0.1,
+                };
+                outcomes_r.push(
+                    pw_ref
+                        .step_host_with_source_options_exact_uj_with_exposure(
+                            0x4242,
+                            tick,
+                            &mut ctx_r,
+                            None,
+                            false,
+                            250_000,
+                            (tick % 2) == 0,
+                            &mut l_ref,
+                        )
+                        .unwrap(),
+                );
+            }
+            {
+                let mut batch = pw_bat.begin_host_batch();
+                for h in 0..16usize {
+                    let mut atp_b = 250.0f64;
+                    let mut ctx_b = HostContext {
+                        host_id: (h as u64) + 100,
+                        cell: h % 2,
+                        genome: &mut gens_bat[h],
+                        biomass: &mut bios_bat[h],
+                        min_structural_biomass: 2,
+                        atp: &mut atp_b,
+                        stress: 0.35,
+                        uv_transmittance: 0.1,
+                    };
+                    outcomes_b.push(
+                        batch
+                            .step_host_exact_uj_with_exposure(
+                                0x4242,
+                                tick,
+                                &mut ctx_b,
+                                None,
+                                false,
+                                250_000,
+                                (tick % 2) == 0,
+                                &mut l_bat,
+                            )
+                            .unwrap(),
+                    );
+                }
+                batch.finish();
+            }
+            assert_eq!(outcomes_r, outcomes_b, "batch outcomes tick {tick}");
+            assert_eq!(bios_ref, bios_bat, "batch biomass tick {tick}");
+            assert_eq!(pw_ref, pw_bat, "batch PathoWorld tick {tick}");
+            assert_eq!(l_ref, l_bat, "batch Ledger tick {tick}");
+            assert_eq!(
+                pw_ref.arena.has_unpruned_extinct_cached(),
+                pw_bat.arena.has_unpruned_extinct_cached()
+            );
+        }
     }
 }

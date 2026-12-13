@@ -1,7 +1,7 @@
 //! Conserved per-cell top-`K_v = 8` free-particle field (`Pool::Particles`, `Species::Organic`)
 //! with antisymmetric `i64` integer neighbor fluxes (`F_ij = -F_ji`) and UV/thermal decay.
 
-use crate::strain::{draw_f64, StrainArena};
+use crate::strain::{draw_f64, StrainArena, StrainArenaAccess};
 use protocol::chemistry::{Ledger, Pool, Species};
 use serde::{Deserialize, Serialize};
 
@@ -172,7 +172,18 @@ impl ParticleField {
         strain_id: u32,
         mass_umol: i64,
         ledger: &mut Ledger,
-        mut arena: Option<&mut StrainArena>,
+        arena: Option<&mut StrainArena>,
+    ) -> Result<i64, &'static str> {
+        self.deposit_particles_with_access(cell, strain_id, mass_umol, ledger, arena)
+    }
+
+    pub(crate) fn deposit_particles_with_access<A: StrainArenaAccess>(
+        &mut self,
+        cell: usize,
+        strain_id: u32,
+        mass_umol: i64,
+        ledger: &mut Ledger,
+        mut arena: Option<&mut A>,
     ) -> Result<i64, &'static str> {
         if mass_umol == 0 {
             return Ok(0);
@@ -201,7 +212,7 @@ impl ParticleField {
             slot.mass_umol = next_slot;
             self.total_mass = next_total;
             if let Some(a) = arena.as_deref_mut() {
-                a.add_field_mass(strain_id, mass_umol);
+                a.access_add_field_mass(strain_id, mass_umol);
             }
             Self::sort_cell_slots(slots);
             return Ok(0);
@@ -219,7 +230,7 @@ impl ParticleField {
             };
             self.total_mass = next_total;
             if let Some(a) = arena.as_deref_mut() {
-                a.add_field_mass(strain_id, mass_umol);
+                a.access_add_field_mass(strain_id, mass_umol);
             }
             Self::sort_cell_slots(slots);
             return Ok(0);
@@ -253,8 +264,8 @@ impl ParticleField {
             self.total_mass = next_total;
             self.total_overflow_detritus = next_ov;
             if let Some(a) = arena.as_deref_mut() {
-                a.add_field_mass(evicted.strain_id, -evicted.mass_umol);
-                a.add_field_mass(strain_id, mass_umol);
+                a.access_add_field_mass(evicted.strain_id, -evicted.mass_umol);
+                a.access_add_field_mass(strain_id, mass_umol);
             }
             slots[min_idx] = CellParticleSlot {
                 strain_id,
@@ -311,7 +322,17 @@ impl ParticleField {
         cell: usize,
         strain_id: u32,
         max_mass: i64,
-        mut arena: Option<&mut StrainArena>,
+        arena: Option<&mut StrainArena>,
+    ) -> i64 {
+        self.withdraw_particles_with_access(cell, strain_id, max_mass, arena)
+    }
+
+    pub(crate) fn withdraw_particles_with_access<A: StrainArenaAccess>(
+        &mut self,
+        cell: usize,
+        strain_id: u32,
+        max_mass: i64,
+        mut arena: Option<&mut A>,
     ) -> i64 {
         if max_mass <= 0 || strain_id == 0 || cell >= self.cells.len() {
             return 0;
@@ -331,7 +352,7 @@ impl ParticleField {
         if taken > 0 {
             self.total_mass -= taken;
             if let Some(a) = arena.as_deref_mut() {
-                a.add_field_mass(strain_id, -taken);
+                a.access_add_field_mass(strain_id, -taken);
             }
             Self::sort_cell_slots(slots);
         }
@@ -363,7 +384,29 @@ impl ParticleField {
         diffusivity: f64,
         advect_bias: F,
         ledger: &mut Ledger,
-        mut arena: Option<&mut StrainArena>,
+        arena: Option<&mut StrainArena>,
+        cell_detritus_deltas: Option<&mut [i64]>,
+    ) -> Result<(i64, i64), &'static str>
+    where
+        F: Fn(usize, usize) -> f64,
+    {
+        self.transport_spatial_with_access(
+            neighbors,
+            diffusivity,
+            advect_bias,
+            ledger,
+            arena,
+            cell_detritus_deltas,
+        )
+    }
+
+    pub(crate) fn transport_spatial_with_access<F, A: StrainArenaAccess>(
+        &mut self,
+        neighbors: &[Vec<usize>],
+        diffusivity: f64,
+        advect_bias: F,
+        ledger: &mut Ledger,
+        mut arena: Option<&mut A>,
         mut cell_detritus_deltas: Option<&mut [i64]>,
     ) -> Result<(i64, i64), &'static str>
     where
@@ -452,7 +495,7 @@ impl ParticleField {
         let total_mass_backup = self.total_mass;
         let total_ov_backup = self.total_overflow_detritus;
         let ledger_backup = ledger.clone();
-        let arena_backup = arena.as_deref().cloned();
+        let arena_backup = arena.as_deref().map(|a| a.snapshot_arena());
         let cd_backup = cell_detritus_deltas.as_deref().map(|s| s.to_vec());
 
         let res: Result<(i64, i64), &'static str> = (|| {
@@ -460,7 +503,7 @@ impl ParticleField {
             let mut inflows: Vec<(usize, u32, i64)> = Vec::with_capacity(transfers.len());
             let mut transported = 0i64;
             for (from, to, sid, f) in transfers {
-                let taken = self.withdraw_particles(from, sid, f, arena.as_deref_mut());
+                let taken = self.withdraw_particles_with_access(from, sid, f, arena.as_deref_mut());
                 if taken > 0 {
                     inflows.push((to, sid, taken));
                     transported = transported
@@ -482,7 +525,13 @@ impl ParticleField {
                         .ok_or("particle inflow mass overflow")?;
                     idx += 1;
                 }
-                let ov = self.deposit_particles(cell, sid, sum_mass, ledger, arena.as_deref_mut())?;
+                let ov = self.deposit_particles_with_access(
+                    cell,
+                    sid,
+                    sum_mass,
+                    ledger,
+                    arena.as_deref_mut(),
+                )?;
                 if ov > 0 {
                     overflow = overflow
                         .checked_add(ov)
@@ -512,7 +561,7 @@ impl ParticleField {
                 self.total_overflow_detritus = total_ov_backup;
                 *ledger = ledger_backup;
                 if let (Some(a), Some(ab)) = (arena.as_deref_mut(), arena_backup) {
-                    *a = ab;
+                    a.restore_arena(ab);
                 }
                 if let (Some(cd), Some(cdb)) = (cell_detritus_deltas.as_deref_mut(), cd_backup) {
                     cd.copy_from_slice(&cdb);
@@ -542,7 +591,26 @@ impl ParticleField {
         tick: u64,
         cell_env: &[CellParticleEnv],
         ledger: &mut Ledger,
-        mut arena: Option<&mut StrainArena>,
+        arena: Option<&mut StrainArena>,
+        cell_detritus_deltas: Option<&mut [i64]>,
+    ) -> Result<i64, &'static str> {
+        self.decay_spatial_with_access(
+            seed,
+            tick,
+            cell_env,
+            ledger,
+            arena,
+            cell_detritus_deltas,
+        )
+    }
+
+    pub(crate) fn decay_spatial_with_access<A: StrainArenaAccess>(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        cell_env: &[CellParticleEnv],
+        ledger: &mut Ledger,
+        mut arena: Option<&mut A>,
         mut cell_detritus_deltas: Option<&mut [i64]>,
     ) -> Result<i64, &'static str> {
         let n = self.cells.len();
@@ -639,7 +707,7 @@ impl ParticleField {
                     slot.strain_id = 0;
                 }
                 if let Some(a) = arena.as_deref_mut() {
-                    a.add_field_mass(sid, -dec);
+                    a.access_add_field_mass(sid, -dec);
                 }
             }
             if let Some(cd) = cell_detritus_deltas.as_deref_mut() {
@@ -697,5 +765,64 @@ impl ParticleField {
             return Err("particle field ledger partition mismatch");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol::chemistry::{POOLS, SPECIES};
+
+    #[test]
+    fn decay_spatial_exact_ledger_closure_and_uv_thermal_monotonicity() {
+        let mut stock = [[0i64; SPECIES]; POOLS];
+        stock[Pool::Detritus as usize][Species::Organic as usize] = 1_000_000;
+        let mut led = Ledger::from_stock(stock).unwrap();
+        let totals0 = led.totals();
+        let mut pf = ParticleField::new(4);
+        pf.deposit_from_pool(Pool::Detritus, 0, 1, 20_000, &mut led, None)
+            .unwrap();
+        pf.deposit_from_pool(Pool::Detritus, 1, 1, 20_000, &mut led, None)
+            .unwrap();
+        pf.deposit_from_pool(Pool::Detritus, 2, 1, 20_000, &mut led, None)
+            .unwrap();
+        let env = [
+            CellParticleEnv {
+                uv_transmittance: 0.0,
+                temperature_k: 288.0,
+                ..CellParticleEnv::default()
+            },
+            CellParticleEnv {
+                uv_transmittance: 1.0,
+                temperature_k: 288.0,
+                ..CellParticleEnv::default()
+            },
+            CellParticleEnv {
+                uv_transmittance: 0.0,
+                temperature_k: 330.0,
+                ..CellParticleEnv::default()
+            },
+            CellParticleEnv::default(),
+        ];
+        let p_before = led.amount(Pool::Particles, Species::Organic);
+        let d_before = led.amount(Pool::Detritus, Species::Organic);
+        let mut deltas = vec![0i64; 4];
+        let mut decayed_total = 0i64;
+        for step in 1..=8u64 {
+            decayed_total += pf
+                .decay_spatial(42, step * 16, &env, &mut led, None, Some(&mut deltas))
+                .unwrap();
+        }
+        let p_after = led.amount(Pool::Particles, Species::Organic);
+        let d_after = led.amount(Pool::Detritus, Species::Organic);
+        assert_eq!(led.totals(), totals0, "8-invariant drift");
+        assert_eq!(p_before - p_after, decayed_total);
+        assert_eq!(d_after - d_before, decayed_total);
+        assert_eq!(deltas.iter().sum::<i64>(), decayed_total);
+        assert!(decayed_total > 0);
+        // Both UV exposure (cell 1) and high temperature (cell 2) must decay faster than cold dark cell 0.
+        assert!(deltas[1] > deltas[0], "UV decay must exceed dark baseline: {deltas:?}");
+        assert!(deltas[2] > deltas[0], "Thermal decay must exceed cold baseline: {deltas:?}");
+        pf.audit_standalone(&led).unwrap();
     }
 }

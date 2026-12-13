@@ -3105,12 +3105,21 @@ fn solve_equal_stiffness_winkler_unilateral(
 /// (whereas `r_c / 4` is the conservative affine elastic kern). Returns `0.0` when unseated,
 /// drooping, actively rebounding, non-finite, net-buoyant, or statically tipping (`dm > M_rim`).
 fn root_bed_normal_reaction_n_shifted(o: &Organism, env: &EnvCell, dz_seat: f64) -> f64 {
+    let Some(root_geom) = organism_root_and_lowest_geometry(o) else {
+        return 0.0;
+    };
+    root_bed_normal_reaction_n_shifted_with_geom(o, env, dz_seat, root_geom)
+}
+
+fn root_bed_normal_reaction_n_shifted_with_geom(
+    o: &Organism,
+    env: &EnvCell,
+    dz_seat: f64,
+    (z_root_raw, r_root_geom, z_lowest_raw): (f64, f64, f64),
+) -> f64 {
     if !env.elevation_m.is_finite() || !env.sea_level_m.is_finite() || !dz_seat.is_finite() {
         return 0.0;
     }
-    let Some((_, _, z_lowest_raw)) = organism_root_and_lowest_geometry(o) else {
-        return 0.0;
-    };
     let elev = env.elevation_m;
     let wet = elev < env.sea_level_m;
     let dz_eff = if dz_seat != 0.0 {
@@ -3194,9 +3203,7 @@ fn root_bed_normal_reaction_n_shifted(o: &Organism, env: &EnvCell, dz_seat: f64)
         if !o.last_vz_ms.is_finite() || (!o.sessile_anchored && o.last_vz_ms > 1.0e-9) {
             return 0.0;
         }
-        let Some((z_root_raw, r_root, _)) = organism_root_and_lowest_geometry(o) else {
-            return 0.0;
-        };
+        let r_root = r_root_geom;
         if o.nodes > 1 && o.graph.nodes.len() > 1 {
             let n_b = o.nodes.min(o.graph.nodes.len()).min(MAX_NODES);
             let cy = libm::cos(o.heading_rad);
@@ -3359,10 +3366,37 @@ pub fn root_bed_normal_reaction_n(o: &Organism, env: &EnvCell) -> f64 {
     root_bed_normal_reaction_n_shifted(o, env, 0.0)
 }
 
+#[inline]
+fn wet_holdfast_adhesion_coeff(o: &Organism) -> Option<f64> {
+    let root_adh_tissue = o
+        .graph
+        .nodes
+        .first()
+        .map_or(0.0, |nd| nd.tissue[development::tissue::ADH]);
+    let a = o.expr.adhesion.min(root_adh_tissue).clamp(0.0, 1.0);
+    if !a.is_finite() || a <= 0.0 {
+        None
+    } else {
+        Some(a)
+    }
+}
+
 fn holdfast_hertz_formation_area_m2_shifted(
     o: &Organism,
     env: &EnvCell,
     dz_seat: f64,
+) -> Option<f64> {
+    let a = wet_holdfast_adhesion_coeff(o)?;
+    let root_geom = organism_root_and_lowest_geometry(o)?;
+    holdfast_hertz_formation_area_m2_shifted_with_geom(o, env, dz_seat, a, root_geom)
+}
+
+fn holdfast_hertz_formation_area_m2_shifted_with_geom(
+    o: &Organism,
+    env: &EnvCell,
+    dz_seat: f64,
+    _a: f64,
+    root_geom: (f64, f64, f64),
 ) -> Option<f64> {
     if o.land.is_some()
         || !env.elevation_m.is_finite()
@@ -3372,20 +3406,11 @@ fn holdfast_hertz_formation_area_m2_shifted(
     {
         return None;
     }
-    let root_adh_tissue = o
-        .graph
-        .nodes
-        .first()
-        .map_or(0.0, |nd| nd.tissue[development::tissue::ADH]);
-    let a = o.expr.adhesion.min(root_adh_tissue).clamp(0.0, 1.0);
-    if !a.is_finite() || a <= 0.0 {
-        return None;
-    }
-    let (_, r_root, _) = organism_root_and_lowest_geometry(o)?;
+    let r_root = root_geom.1;
     if !r_root.is_finite() || r_root <= 0.0 {
         return None;
     }
-    let n_bed = root_bed_normal_reaction_n_shifted(o, env, dz_seat);
+    let n_bed = root_bed_normal_reaction_n_shifted_with_geom(o, env, dz_seat, root_geom);
     if !n_bed.is_finite() || n_bed <= 0.0 {
         return None;
     }
@@ -3415,6 +3440,17 @@ pub fn holdfast_wet_load_ratio_for_area(
     env: &EnvCell,
     a_b: f64,
 ) -> Option<(f64, f64)> {
+    let a = wet_holdfast_adhesion_coeff(o)?;
+    let (_, r_root, _) = organism_root_and_lowest_geometry(o)?;
+    holdfast_wet_load_ratio_for_area_with_geom(o, env, a_b, a, r_root)
+}
+
+fn holdfast_wet_load_terms_with_geom(
+    o: &Organism,
+    env: &EnvCell,
+    a: f64,
+    r_root: f64,
+) -> Option<(f64, f64, f64, f64)> {
     if o.land.is_some()
         || !env.elevation_m.is_finite()
         || !env.sea_level_m.is_finite()
@@ -3422,28 +3458,7 @@ pub fn holdfast_wet_load_ratio_for_area(
     {
         return None;
     }
-    if !a_b.is_finite() || a_b <= 0.0 {
-        return None;
-    }
-    let root_adh_tissue = o
-        .graph
-        .nodes
-        .first()
-        .map_or(0.0, |nd| nd.tissue[development::tissue::ADH]);
-    let a = o.expr.adhesion.min(root_adh_tissue).clamp(0.0, 1.0);
-    if !a.is_finite() || a <= 0.0 {
-        return None;
-    }
-    let (_, r_root, _) = organism_root_and_lowest_geometry(o)?;
-    if !r_root.is_finite() || r_root <= 0.0 {
-        return None;
-    }
-    let rc = sqrt_nonneg_exact(a_b / std::f64::consts::PI);
-    if !rc.is_finite() || rc <= 0.0 {
-        return None;
-    }
-    let f_max = HOLDFAST_TAU_STAR_PA * a * a_b;
-    if !f_max.is_finite() || f_max <= 0.0 {
+    if !r_root.is_finite() || r_root <= 0.0 || !a.is_finite() || a <= 0.0 {
         return None;
     }
     let canopy_h = o.canopy_height_m().max(0.0);
@@ -3479,6 +3494,29 @@ pub fn holdfast_wet_load_ratio_for_area(
         0.0
     };
     let l_act = (0.5 * o.optical_span_m().max(0.0)).max(r_root);
+    Some((f_hydro, f_act, h_cp, l_act))
+}
+
+#[inline]
+fn holdfast_wet_load_ratio_from_terms(
+    a: f64,
+    a_b: f64,
+    f_hydro: f64,
+    f_act: f64,
+    h_cp: f64,
+    l_act: f64,
+) -> Option<(f64, f64)> {
+    if !a_b.is_finite() || a_b <= 0.0 {
+        return None;
+    }
+    let rc = sqrt_nonneg_exact(a_b / std::f64::consts::PI);
+    if !rc.is_finite() || rc <= 0.0 {
+        return None;
+    }
+    let f_max = HOLDFAST_TAU_STAR_PA * a * a_b;
+    if !f_max.is_finite() || f_max <= 0.0 {
+        return None;
+    }
     let f_moment = (f_hydro * h_cp + f_act * l_act) / (0.5 * rc);
     let ratio = (f_hydro + f_act + f_moment) / f_max;
     if ratio.is_finite() {
@@ -3486,6 +3524,17 @@ pub fn holdfast_wet_load_ratio_for_area(
     } else {
         None
     }
+}
+
+fn holdfast_wet_load_ratio_for_area_with_geom(
+    o: &Organism,
+    env: &EnvCell,
+    a_b: f64,
+    a: f64,
+    r_root: f64,
+) -> Option<(f64, f64)> {
+    let (f_hydro, f_act, h_cp, l_act) = holdfast_wet_load_terms_with_geom(o, env, a, r_root)?;
+    holdfast_wet_load_ratio_from_terms(a, a_b, f_hydro, f_act, h_cp, l_act)
 }
 
 /// Evaluates Part C2 wet benthic holdfast Hertz contact capacity `(F_max_N, load_ratio)`:
@@ -4128,13 +4177,30 @@ fn step_emerged_1node_vertical_cold(
         let a = 9.81 * (rho_eff - rho_body) / rho_body;
         let k_lin = (9.0 * mu_eff) / (2.0 * rho_body * r_eff * r_eff);
         let k_quad = (3.0 * rho_eff * 0.44) / (8.0 * rho_body * r_eff);
-        for _ in 0..N_SUB {
-            vz = (vz + a * h) / (1.0 + (k_lin + k_quad * vz.abs()) * h);
-            z += vz * h;
-            if z <= z_bed {
-                z = z_bed;
-                if vz < 0.0 {
-                    vz = 0.0;
+        if z <= z_bed
+            && vz <= 0.0
+            && a <= 0.0
+            && z.is_finite()
+            && vz.is_finite()
+            && z_bed.is_finite()
+            && a.is_finite()
+            && k_lin.is_finite()
+            && k_quad.is_finite()
+            && k_lin >= 0.0
+            && k_quad >= 0.0
+            && (k_lin + k_quad * (-vz)) < 1.0e100
+        {
+            z = z_bed;
+            vz = 0.0;
+        } else {
+            for _ in 0..N_SUB {
+                vz = (vz + a * h) / (1.0 + (k_lin + k_quad * vz.abs()) * h);
+                z += vz * h;
+                if z <= z_bed {
+                    z = z_bed;
+                    if vz < 0.0 {
+                        vz = 0.0;
+                    }
                 }
             }
         }
@@ -4163,7 +4229,13 @@ fn step_emerged_1node_vertical_cold(
             node_bed_clearance_le_1um(z, r_bed, env.elevation_m) == Some(true)
         };
         if bed_grounded {
-            let f_bed = sub_frac_at(z_bed);
+            let f_bed = if const_sub {
+                1.0
+            } else if const_dry {
+                0.0
+            } else {
+                sub_frac_at(z_bed)
+            };
             let rho_bed = 1025.0 * f_bed + rho_air * (1.0 - f_bed);
             if density > rho_bed {
                 contact_weight_n(rho_bed)
@@ -15347,14 +15419,23 @@ impl Life {
                             0.0
                         };
                         let (active_speed, v_act_opt) = if o.force > 1e-6 {
-                            let v_act = [
-                                delta[0] / DT - amb_flow[0],
-                                delta[1] / DT - amb_flow[1],
-                            ];
-                            (
-                                sqrt_nonneg_exact(v_act[0] * v_act[0] + v_act[1] * v_act[1]),
-                                Some(v_act),
-                            )
+                            if delta[0].is_finite() && delta[1].is_finite() {
+                                let sp = if submerged_cell && slip_z == 0.0 {
+                                    o.fluid_slip_ms
+                                } else {
+                                    sqrt_nonneg_exact(slip_x * slip_x + slip_y * slip_y)
+                                };
+                                (sp, Some([slip_x, slip_y]))
+                            } else {
+                                let v_act = [
+                                    delta[0] / DT - amb_flow[0],
+                                    delta[1] / DT - amb_flow[1],
+                                ];
+                                (
+                                    sqrt_nonneg_exact(v_act[0] * v_act[0] + v_act[1] * v_act[1]),
+                                    Some(v_act),
+                                )
+                            }
                         } else {
                             (0.0, None)
                         };
@@ -15447,34 +15528,96 @@ impl Life {
                         let mut dry_contact_known: Option<bool> = dry_contact_hint;
                         if !o.sessile_anchored && cur_elev_fin && !cur_env.sea_level_m.is_nan() {
                             if on_wet_cell {
-                                let wet_latch = if let Some((z_root, r_root, z_lowest_bot)) =
-                                    organism_root_and_lowest_geometry(o)
-                                {
-                                    let root_clr = exact_bed_clearance_m(
-                                        z_root,
-                                        r_root,
-                                        cur_env.elevation_m,
-                                    );
-                                    let dz_bed = cur_env.elevation_m - z_lowest_bot;
-                                    if root_clr.is_finite()
-                                        && root_clr <= 1.0e-6
-                                        && dz_bed.is_finite()
-                                        && node_bed_clearance_le_1um(
-                                            z_root + dz_bed,
-                                            r_root,
-                                            cur_env.elevation_m,
-                                        ) == Some(true)
-                                    {
-                                        holdfast_hertz_formation_area_m2_shifted(
-                                            o, cur_env, dz_bed,
-                                        )
-                                        .filter(|&a_b| {
-                                            holdfast_wet_load_ratio_for_area(o, cur_env, a_b)
-                                                .is_some_and(|(f_max, ratio)| {
-                                                    f_max > 0.0 && ratio <= 1.0
-                                                })
+                                let can_try_wet_latch = o.land.is_none()
+                                    && !(o.expr.adhesion <= 0.0)
+                                    && !(!o.mechanics.pos.is_empty()
+                                        && o.nodes > 1
+                                        && o.expr.muscle > 0.02
+                                        && !(o.mechanics.last_contact_normal_n.is_finite()
+                                            && o.mechanics.last_contact_normal_n > 0.0))
+                                    && !(o.mechanics.pos.is_empty()
+                                        && (!o.last_vz_ms.is_finite() || o.last_vz_ms > 1.0e-9));
+                                let wet_latch = if can_try_wet_latch {
+                                    let root_not_on_bed = if !o.mechanics.pos.is_empty() {
+                                        o.mechanics.pos.len() == o.mechanics.radii.len()
+                                            && node_bed_clearance_le_1um(
+                                                o.mechanics.pos[0][2],
+                                                o.mechanics.radii[0],
+                                                cur_env.elevation_m,
+                                            ) == Some(false)
+                                    } else if o.nodes <= 1 {
+                                        o.graph.nodes.first().is_some_and(|n0| {
+                                            n0.radius_m.is_finite()
+                                                && n0.radius_m > 0.0
+                                                && node_bed_clearance_le_1um(
+                                                    o.position[2],
+                                                    n0.radius_m,
+                                                    cur_env.elevation_m,
+                                                ) == Some(false)
                                         })
-                                        .map(|a_b| (a_b, dz_bed, r_root))
+                                    } else {
+                                        false
+                                    };
+                                    if root_not_on_bed {
+                                        None
+                                    } else if let Some(a) = wet_holdfast_adhesion_coeff(o) {
+                                        if let Some(root_geom @ (z_root, r_root, z_lowest_bot)) =
+                                            organism_root_and_lowest_geometry(o)
+                                        {
+                                            let root_clr = exact_bed_clearance_m(
+                                                z_root,
+                                                r_root,
+                                                cur_env.elevation_m,
+                                            );
+                                            let dz_bed = cur_env.elevation_m - z_lowest_bot;
+                                            if root_clr.is_finite()
+                                                && root_clr <= 1.0e-6
+                                                && dz_bed.is_finite()
+                                                && node_bed_clearance_le_1um(
+                                                    z_root + dz_bed,
+                                                    r_root,
+                                                    cur_env.elevation_m,
+                                                ) == Some(true)
+                                            {
+                                                if let Some((f_hydro, f_act, h_cp, l_act)) =
+                                                    holdfast_wet_load_terms_with_geom(
+                                                        o, cur_env, a, r_root,
+                                                    )
+                                                {
+                                                    let a_b_max =
+                                                        std::f64::consts::PI * r_root * r_root;
+                                                    let impossible =
+                                                        holdfast_wet_load_ratio_from_terms(
+                                                            a, a_b_max, f_hydro, f_act, h_cp, l_act,
+                                                        )
+                                                        .is_some_and(|(f_max_max, ratio_min)| {
+                                                            f_max_max > 0.0 && ratio_min > 1.0001
+                                                        });
+                                                    if impossible {
+                                                        None
+                                                    } else {
+                                                        holdfast_hertz_formation_area_m2_shifted_with_geom(
+                                                            o, cur_env, dz_bed, a, root_geom,
+                                                        )
+                                                        .filter(|&a_b| {
+                                                            holdfast_wet_load_ratio_from_terms(
+                                                                a, a_b, f_hydro, f_act, h_cp, l_act,
+                                                            )
+                                                            .is_some_and(|(f_max, ratio)| {
+                                                                f_max > 0.0 && ratio <= 1.0
+                                                            })
+                                                        })
+                                                        .map(|a_b| (a_b, dz_bed, r_root))
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
                                     } else {
                                         None
                                     }
@@ -16706,9 +16849,18 @@ impl Life {
                                 core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
                                     (&nx4.mechanics as *const _) as *const i8,
                                 );
+                                core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
+                                    (&nx4.graph as *const development::Graph) as *const i8,
+                                );
+                                nx4.mechanics.prefetch_dispatch_t0();
                                 if !nx4.mechanics.pos.is_empty() {
                                     core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
                                         nx4.mechanics.pos.as_ptr() as *const i8,
+                                    );
+                                }
+                                if !nx4.mechanics.radii.is_empty() {
+                                    core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
+                                        nx4.mechanics.radii.as_ptr() as *const i8,
                                     );
                                 }
                                 nx4.mechanics.prefetch_cache_t0();
@@ -17129,18 +17281,23 @@ impl Life {
                                 o.active_speed_ms = 0.0;
                                 let old = o.position;
                                 let r_p = o.root_r_p_fast();
-                                let (r_bed, r_top) =
+                                let ((r_bed, r_top), art_geom_fast_ok, max_abs_pos) =
                                     if o.mechanics.pos.is_empty() || !old[2].is_finite() {
-                                        (r_p, r_p)
+                                        ((r_p, r_p), false, old[2].abs())
                                     } else {
                                         let n_m = o.mechanics.pos.len().min(o.mechanics.radii.len());
                                         let mut rb = f64::NEG_INFINITY;
                                         let mut rt = f64::NEG_INFINITY;
+                                        let mut max_abs = old[2].abs();
                                         let mut any_valid = false;
+                                        let mut all_r_pos = n_m > 0;
                                         for k in 0..n_m {
                                             let rk = o.mechanics.radii[k];
                                             let zk = o.mechanics.pos[k][2];
                                             if rk.is_finite() && rk >= 0.0 && zk.is_finite() {
+                                                if rk <= 0.0 {
+                                                    all_r_pos = false;
+                                                }
                                                 let db = old[2] - (zk - rk);
                                                 if db > rb {
                                                     rb = db;
@@ -17149,13 +17306,23 @@ impl Life {
                                                 if dt > rt {
                                                     rt = dt;
                                                 }
+                                                let node_abs = zk.abs() + rk;
+                                                if node_abs > max_abs {
+                                                    max_abs = node_abs;
+                                                }
                                                 any_valid = true;
+                                            } else {
+                                                all_r_pos = false;
                                             }
                                         }
                                         if any_valid && rb > 0.0 && rt > 0.0 {
-                                            (rb, rt)
+                                            (
+                                                (rb, rt),
+                                                all_r_pos && rb.is_finite() && rt.is_finite() && max_abs < 1.0e290,
+                                                max_abs,
+                                            )
                                         } else {
-                                            (r_p, r_p)
+                                            ((r_p, r_p), false, old[2].abs())
                                         }
                                     };
                                 let fully_sub = env.elevation_m < env.sea_level_m
@@ -17194,7 +17361,11 @@ impl Life {
                                 } else {
                                     0.0
                                 };
-                                let loc_u = local_water_current_3d(env, o.position[2]);
+                                let loc_u = if submerged_cell {
+                                    [drift_u * flow_fac, drift_v * flow_fac, 0.0]
+                                } else {
+                                    [0.0; 3]
+                                };
                                 let (dx_d, dy_d) = if f_sub == 1.0 {
                                     (loc_u[0] * DT, loc_u[1] * DT)
                                 } else if f_sub > 0.0 {
@@ -17243,6 +17414,80 @@ impl Life {
                                             o.contact_force = 0.0;
                                         }
                                     } else if env.elevation_m.is_finite() {
+                                        let z_bed = env.elevation_m + r_bed;
+                                        let fast_settled_multi = !o.mechanics.pos.is_empty()
+                                            && art_geom_fast_ok
+                                            && env.sea_level_m.is_finite()
+                                            && z_bed.is_finite()
+                                            && old[2] <= z_bed
+                                            && old[2].abs() < 1.0e200
+                                            && z_bed.abs() < 1.0e200
+                                            && density.is_finite()
+                                            && density >= 1025.0
+                                            && density < 1.0e300
+                                            && env.water_viscosity_pas.is_finite()
+                                            && r_eq.is_finite()
+                                            && {
+                                                let n_m = o.mechanics.pos.len().min(o.mechanics.radii.len());
+                                                let n_v = n_m.min(o.mechanics.velocity.len());
+                                                let all_vz_zero = o.mechanics.velocity[..n_v]
+                                                    .iter()
+                                                    .all(|v| v[2] == 0.0);
+                                                if !all_vz_zero {
+                                                    false
+                                                } else {
+                                                    let m_scale = env
+                                                        .sea_level_m
+                                                        .abs()
+                                                        .max(old[2].abs())
+                                                        .max(z_bed.abs())
+                                                        .max(max_abs_pos);
+                                                    let tol = 64.0 * f64::EPSILON * m_scale + 1.0e-12;
+                                                    let r_eff = r_eq.max(1.0e-4);
+                                                    let mu_eff = env.water_viscosity_pas.max(1.0e-4);
+                                                    let k_lin = (9.0 * mu_eff) / (2.0 * density * r_eff * r_eff);
+                                                    if m_scale < 1.0e290
+                                                        && (env.sea_level_m - (z_bed + r_top)) > tol
+                                                        && k_lin.is_finite()
+                                                        && k_lin >= 0.0
+                                                        && k_lin < 1.0e100
+                                                    {
+                                                        let mut v_tot_check = 0.0f64;
+                                                        for k in 0..n_m {
+                                                            let rk = o.mechanics.radii[k];
+                                                            let r0 = o
+                                                                .graph
+                                                                .nodes
+                                                                .get(k)
+                                                                .map(|nd| nd.radius_m)
+                                                                .filter(|r| r.is_finite() && *r > 0.0)
+                                                                .unwrap_or(rk);
+                                                            v_tot_check += r0 * r0 * r0;
+                                                        }
+                                                        v_tot_check > 0.0 && v_tot_check.is_finite()
+                                                    } else {
+                                                        false
+                                                    }
+                                                }
+                                            };
+                                        if fast_settled_multi {
+                                            o.position[2] = z_bed;
+                                            o.contact_force = if density > 1025.0 {
+                                                contact_weight_n(1025.0)
+                                            } else {
+                                                0.0
+                                            };
+                                            if o.mechanics.velocity.len() < o.mechanics.pos.len() {
+                                                o.mechanics
+                                                    .velocity
+                                                    .resize(o.mechanics.pos.len(), [0.0; 3]);
+                                            }
+                                            for v in &mut o.mechanics.velocity {
+                                                if (v[0].to_bits() | v[1].to_bits() | v[2].to_bits()) != 0 {
+                                                    *v = [0.0; 3];
+                                                }
+                                            }
+                                        } else {
                                         let vz0 = if o.mechanics.pos.is_empty() {
                                             o.mechanics
                                                 .velocity
@@ -17262,26 +17507,31 @@ impl Life {
                                         } else if !o.mechanics.velocity.is_empty() {
                                             let n_v =
                                                 o.mechanics.pos.len().min(o.mechanics.velocity.len());
-                                            let mut m_sum = 0.0f64;
-                                            let mut pz_sum = 0.0f64;
-                                            for k in 0..n_v {
-                                                let vk = o.mechanics.velocity[k][2];
-                                                if vk.is_finite() {
-                                                    let mk = o
-                                                        .mechanics
-                                                        .mass
-                                                        .get(k)
-                                                        .copied()
-                                                        .filter(|m| m.is_finite() && *m > 0.0)
-                                                        .unwrap_or(1.0);
-                                                    m_sum += mk;
-                                                    pz_sum += mk * vk;
-                                                }
-                                            }
-                                            if m_sum > 0.0 {
-                                                pz_sum / m_sum
-                                            } else {
+                                            let vel_s = &o.mechanics.velocity[..n_v];
+                                            if vel_s.iter().all(|v| v[2] == 0.0) {
                                                 0.0
+                                            } else {
+                                                let mut m_sum = 0.0f64;
+                                                let mut pz_sum = 0.0f64;
+                                                for k in 0..n_v {
+                                                    let vk = vel_s[k][2];
+                                                    if vk.is_finite() {
+                                                        let mk = o
+                                                            .mechanics
+                                                            .mass
+                                                            .get(k)
+                                                            .copied()
+                                                            .filter(|m| m.is_finite() && *m > 0.0)
+                                                            .unwrap_or(1.0);
+                                                        m_sum += mk;
+                                                        pz_sum += mk * vk;
+                                                    }
+                                                }
+                                                if m_sum > 0.0 {
+                                                    pz_sum / m_sum
+                                                } else {
+                                                    0.0
+                                                }
                                             }
                                         } else {
                                             0.0
@@ -17339,9 +17589,12 @@ impl Life {
                                                 }
                                             } else {
                                                 for v in &mut o.mechanics.velocity {
-                                                    *v = [0.0; 3];
+                                                    if (v[0].to_bits() | v[1].to_bits() | v[2].to_bits()) != 0 {
+                                                        *v = [0.0; 3];
+                                                    }
                                                 }
                                             }
+                                        }
                                         }
                                     } else {
                                         o.contact_force = 0.0;
@@ -17486,18 +17739,25 @@ impl Life {
                                         (dx_d / DT, dy_d / DT, vz_post)
                                     };
                                     o.step_vel_ms = [vx_d, vy_d, vz_d];
-                                    let slip_flow = local_water_current_3d(&cells[o.cell], o.position[2]);
+                                    let slip_flow = if !o.step_crossed
+                                        && o.position[2].to_bits() == old[2].to_bits()
+                                    {
+                                        loc_u
+                                    } else {
+                                        local_water_current_3d(&cells[o.cell], o.position[2])
+                                    };
                                     let sx = vx_d - slip_flow[0];
                                     let sy = vy_d - slip_flow[1];
                                     let sz = vz_d - slip_flow[2];
                                     o.fluid_slip_ms =
                                         sqrt_nonneg_exact(sx * sx + sy * sy + sz * sz);
                                     if !o.mechanics.pos.is_empty() {
-                                        o.mechanics.translate([
-                                            o.position[0] - old[0],
-                                            o.position[1] - old[1],
-                                            o.position[2] - old[2],
-                                        ]);
+                                        let dx_t = o.position[0] - old[0];
+                                        let dy_t = o.position[1] - old[1];
+                                        let dz_t = o.position[2] - old[2];
+                                        if dx_t != 0.0 || dy_t != 0.0 || dz_t != 0.0 {
+                                            o.mechanics.translate([dx_t, dy_t, dz_t]);
+                                        }
                                         if passive_d_angle.abs() > 1e-12 {
                                             o.mechanics.rotate_about_center_z(passive_d_angle);
                                         }
@@ -17732,11 +17992,12 @@ impl Life {
                                     o.step_vel_ms = [0.0, 0.0, vz_d];
                                     o.fluid_slip_ms = 0.0;
                                     if !o.mechanics.pos.is_empty() {
-                                        o.mechanics.translate([
-                                            o.position[0] - old[0],
-                                            o.position[1] - old[1],
-                                            o.position[2] - old[2],
-                                        ]);
+                                        let dx_t = o.position[0] - old[0];
+                                        let dy_t = o.position[1] - old[1];
+                                        let dz_t = o.position[2] - old[2];
+                                        if dx_t != 0.0 || dy_t != 0.0 || dz_t != 0.0 {
+                                            o.mechanics.translate([dx_t, dy_t, dz_t]);
+                                        }
                                         if passive_d_angle.abs() > 1e-12 {
                                             o.mechanics.rotate_about_center_z(passive_d_angle);
                                         }

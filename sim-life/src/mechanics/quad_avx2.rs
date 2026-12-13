@@ -210,7 +210,8 @@ fn extract_so3_fallback_cold_x4(
 
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-fn extract_so3_rotation_x4(
+#[allow(improper_ctypes_definitions)]
+extern "sysv64-unwind" fn extract_so3_rotation_x4(
     cov_v: &[[F64x4; 3]; 3],
     raw_cy_v: F64x4,
     raw_sy_v: F64x4,
@@ -4958,7 +4959,8 @@ impl Mechanics {
 
     #[inline(never)]
     #[target_feature(enable = "avx2")]
-    unsafe fn prepare_legged_ik_chains_plen2_x4<const SAME_LC: bool, const CHAIN_CAP: usize>(
+    #[allow(improper_ctypes_definitions)]
+    unsafe extern "sysv64-unwind" fn prepare_legged_ik_chains_plen2_x4<const SAME_LC: bool, const CHAIN_CAP: usize>(
         n: usize,
         n_chains: usize,
         lcs: [&LeggedCache; 4],
@@ -5170,8 +5172,8 @@ impl Mechanics {
 
     #[inline(never)]
     #[target_feature(enable = "avx2")]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn prepare_legged_ik_targets_x4<const SAME_LC: bool>(
+    #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
+    pub(super) unsafe extern "sysv64-unwind" fn prepare_legged_ik_targets_x4<const SAME_LC: bool>(
         n: usize,
         a_anc: usize,
         b_anc: usize,
@@ -5911,63 +5913,73 @@ impl Mechanics {
             let vzb = st_b.vz[i];
             let gi_a = jac_a.contact_g0[i].vadd(h_v.vmul(vza));
             let gi_b = jac_b.contact_g0[i].vadd(h_v.vmul(vzb));
-            if ((cna | cta | cnb | ctb) & bit) == 0
-                && gi_a.vgt(zero).vand(gi_b.vgt(zero)).movemask() == 15
-            {
+            let skip_a = ((cna | cta) & bit) == 0 && gi_a.vgt(zero).movemask() == 15;
+            let skip_b = ((cnb | ctb) & bit) == 0 && gi_b.vgt(zero).movemask() == 15;
+            if skip_a && skip_b {
                 continue;
             }
-            let old_ln_a = st_a.contact_lam_cn[i];
-            let old_ln_b = st_b.contact_lam_cn[i];
-            let new_ln_a = old_ln_a.vsub(gi_a.vmul(jac_a.contact_m[i])).vmax(zero);
-            let new_ln_b = old_ln_b.vsub(gi_b.vmul(jac_b.contact_m[i])).vmax(zero);
-            let dln_a = new_ln_a.vsub(old_ln_a);
-            let dln_b = new_ln_b.vsub(old_ln_b);
-            let dln_nz_a = dln_a.vne(zero);
-            let dln_nz_b = dln_b.vne(zero);
-            let dln_m_a = dln_nz_a.movemask();
-            let dln_m_b = dln_nz_b.movemask();
-            if dln_m_a != 0 {
-                let chosen = if dln_m_a == 15 {
-                    st_a.contact_lam_cn[i] = new_ln_a;
-                    st_a.vz[i] = vza.vadd(jac_a.im_ih_arr[i].vmul(dln_a));
-                    new_ln_a
-                } else {
-                    let c = F64x4::vselect(dln_nz_a, new_ln_a, old_ln_a);
-                    st_a.contact_lam_cn[i] = c;
-                    st_a.vz[i] = F64x4::vselect(
-                        dln_nz_a,
-                        vza.vadd(jac_a.im_ih_arr[i].vmul(dln_a)),
-                        vza,
-                    );
-                    c
-                };
-                if chosen.vgt(zero).movemask() != 0 {
-                    cna |= bit;
-                } else {
-                    cna &= !bit;
+            let (new_ln_a, dln_m_a) = if !skip_a {
+                let old_ln_a = st_a.contact_lam_cn[i];
+                let new_ln_a = old_ln_a.vsub(gi_a.vmul(jac_a.contact_m[i])).vmax(zero);
+                let dln_a = new_ln_a.vsub(old_ln_a);
+                let dln_nz_a = dln_a.vne(zero);
+                let dln_m_a = dln_nz_a.movemask();
+                if dln_m_a != 0 {
+                    let chosen = if dln_m_a == 15 {
+                        st_a.contact_lam_cn[i] = new_ln_a;
+                        st_a.vz[i] = vza.vadd(jac_a.im_ih_arr[i].vmul(dln_a));
+                        new_ln_a
+                    } else {
+                        let c = F64x4::vselect(dln_nz_a, new_ln_a, old_ln_a);
+                        st_a.contact_lam_cn[i] = c;
+                        st_a.vz[i] = F64x4::vselect(
+                            dln_nz_a,
+                            vza.vadd(jac_a.im_ih_arr[i].vmul(dln_a)),
+                            vza,
+                        );
+                        c
+                    };
+                    if chosen.vgt(zero).movemask() != 0 {
+                        cna |= bit;
+                    } else {
+                        cna &= !bit;
+                    }
                 }
-            }
-            if dln_m_b != 0 {
-                let chosen = if dln_m_b == 15 {
-                    st_b.contact_lam_cn[i] = new_ln_b;
-                    st_b.vz[i] = vzb.vadd(jac_b.im_ih_arr[i].vmul(dln_b));
-                    new_ln_b
-                } else {
-                    let c = F64x4::vselect(dln_nz_b, new_ln_b, old_ln_b);
-                    st_b.contact_lam_cn[i] = c;
-                    st_b.vz[i] = F64x4::vselect(
-                        dln_nz_b,
-                        vzb.vadd(jac_b.im_ih_arr[i].vmul(dln_b)),
-                        vzb,
-                    );
-                    c
-                };
-                if chosen.vgt(zero).movemask() != 0 {
-                    cnb |= bit;
-                } else {
-                    cnb &= !bit;
+                (new_ln_a, dln_m_a)
+            } else {
+                (zero, 0)
+            };
+            let (new_ln_b, dln_m_b) = if !skip_b {
+                let old_ln_b = st_b.contact_lam_cn[i];
+                let new_ln_b = old_ln_b.vsub(gi_b.vmul(jac_b.contact_m[i])).vmax(zero);
+                let dln_b = new_ln_b.vsub(old_ln_b);
+                let dln_nz_b = dln_b.vne(zero);
+                let dln_m_b = dln_nz_b.movemask();
+                if dln_m_b != 0 {
+                    let chosen = if dln_m_b == 15 {
+                        st_b.contact_lam_cn[i] = new_ln_b;
+                        st_b.vz[i] = vzb.vadd(jac_b.im_ih_arr[i].vmul(dln_b));
+                        new_ln_b
+                    } else {
+                        let c = F64x4::vselect(dln_nz_b, new_ln_b, old_ln_b);
+                        st_b.contact_lam_cn[i] = c;
+                        st_b.vz[i] = F64x4::vselect(
+                            dln_nz_b,
+                            vzb.vadd(jac_b.im_ih_arr[i].vmul(dln_b)),
+                            vzb,
+                        );
+                        c
+                    };
+                    if chosen.vgt(zero).movemask() != 0 {
+                        cnb |= bit;
+                    } else {
+                        cnb &= !bit;
+                    }
                 }
-            }
+                (new_ln_b, dln_m_b)
+            } else {
+                (zero, 0)
+            };
 
             if (dln_m_a | dln_m_b) == 0 && ((cna | cta | cnb | ctb) & bit) == 0 {
                 continue;
@@ -6920,7 +6932,8 @@ impl Mechanics {
 
     #[inline(never)]
     #[target_feature(enable = "avx2")]
-    unsafe fn fill_legged_na_jac_buf_x4<const M_NA: usize, const D_CAP: usize>(
+    #[allow(improper_ctypes_definitions)]
+    unsafe extern "sysv64-unwind" fn fill_legged_na_jac_buf_x4<const M_NA: usize, const D_CAP: usize>(
         a_anc: usize,
         b_anc: usize,
         c_anc: usize,
@@ -6969,35 +6982,32 @@ impl Mechanics {
             let d0 = {
                 let g1s = add3_x4(g1i, dl);
                 row.g1s = g1s;
-                let g1a = [g1s[0].vneg(), g1s[1].vneg(), g1s[2].vneg()];
                 let c0 = dot3_x4(d, u).vmul(inv_l).vsub(tgt[0]);
                 row.c[0] = c0;
                 im_i.vmul(g1i2)
                     .vadd(im_b.vmul(dl2))
-                    .vadd(im_a.vmul(dot3_x4(g1a, g1a)))
+                    .vadd(im_a.vmul(dot3_x4(g1s, g1s)))
                     .vadd(row.sref[0])
             };
             let d1 = {
                 let g2s = add3_x4(g2i, dl);
                 row.g2s = g2s;
-                let g2a = [g2s[0].vneg(), g2s[1].vneg(), g2s[2].vneg()];
                 let c1 = dot3_x4(d, v).vmul(inv_l).vsub(tgt[1]);
                 row.c[1] = c1;
                 im_i.vmul(g2i2)
                     .vadd(im_c.vmul(dl2))
-                    .vadd(im_a.vmul(dot3_x4(g2a, g2a)))
+                    .vadd(im_a.vmul(dot3_x4(g2s, g2s)))
                     .vadd(row.sref[1])
             };
             let d2 = {
                 let g3s = add3_x4(add3_x4(g3i, vxd), dxu);
                 row.g3s = g3s;
-                let g3a = [g3s[0].vneg(), g3s[1].vneg(), g3s[2].vneg()];
                 let c2 = dot3_x4(d, uxv).vmul(inv_l2).vsub(tgt[2]);
                 row.c[2] = c2;
                 im_i.vmul(g3i2)
                     .vadd(im_b.vmul(dot3_x4(vxd, vxd)))
                     .vadd(im_c.vmul(dot3_x4(dxu, dxu)))
-                    .vadd(im_a.vmul(dot3_x4(g3a, g3a)))
+                    .vadd(im_a.vmul(dot3_x4(g3s, g3s)))
                     .vadd(row.sref[2])
             };
             d_buf[3 * idx] = d0;
@@ -7048,8 +7058,8 @@ impl Mechanics {
 
     #[inline(never)]
     #[target_feature(enable = "avx2")]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn load_legged_quad_inputs_x4<const SAME_LC: bool>(
+    #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
+    pub(super) unsafe extern "sysv64-unwind" fn load_legged_quad_inputs_x4<const SAME_LC: bool>(
         n: usize,
         m_non_anc: usize,
         compute_bounds: bool,
@@ -7312,8 +7322,8 @@ impl Mechanics {
 
     #[inline(never)]
     #[target_feature(enable = "avx2")]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn finish_legged_quad_outputs_x4(
+    #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
+    unsafe extern "sysv64-unwind" fn finish_legged_quad_outputs_x4(
         n: usize,
         a_anc: usize,
         b_anc: usize,
@@ -7657,7 +7667,8 @@ impl Mechanics {
 
     #[inline(never)]
     #[target_feature(enable = "avx2")]
-    unsafe fn build_legged_substep_jacobians_x8<
+    #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
+    unsafe extern "sysv64-unwind" fn build_legged_substep_jacobians_x8<
         const N: usize,
         const N_EDGES: usize,
         const M_NA: usize,
@@ -7853,12 +7864,13 @@ impl Mechanics {
         }
 
         Self::build_legged_na_jac_x8::<M_NA, D_CAP>(a_anc, b_anc, c_anc, pair);
+        crate::simd4::vzeroupper_after_ptr_win64(pair as *const [LeggedQuadScratch; 2]);
     }
 
     #[inline(never)]
     #[target_feature(enable = "avx2")]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn step_legged_3d_oct_impl_avx2<
+    #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
+    pub(super) unsafe extern "sysv64-unwind" fn step_legged_3d_oct_impl_avx2<
         const N: usize,
         const N_EDGES: usize,
         const M_NA: usize,
@@ -8389,8 +8401,8 @@ impl Mechanics {
 
     #[inline(never)]
     #[target_feature(enable = "avx2")]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn finish_quad_epilogue_x4(
+    #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
+    pub(super) extern "sysv64-unwind" fn finish_quad_epilogue_x4(
         n: usize,
         any_hydro_any: bool,
         rest_3d: bool,

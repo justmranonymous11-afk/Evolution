@@ -6,7 +6,9 @@ use crate::affinity::{
     memory_affinity, DEFAULT_CATALYTIC_OPTIMA,
 };
 use crate::field::ParticleField;
-use crate::strain::{draw_f64, flip_k_bits, StrainArena, DEFAULT_PACKAGE_PROB};
+use crate::strain::{
+    draw_f64, flip_k_bits, StrainArena, StrainArenaAccess, DEFAULT_PACKAGE_PROB,
+};
 use protocol::chemistry::{Ledger, Pool, Species};
 use protocol::{draw, DeathCause, GeneLocus, Genome};
 use serde::{Deserialize, Serialize};
@@ -1426,6 +1428,46 @@ pub fn step_host_state_with_source_mode_opt_exact_uj_with_exposure(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn step_host_state_in_batch<A: StrainArenaAccess>(
+    seed: u64,
+    tick: u64,
+    host_state: &mut HostPathoState,
+    host: &mut HostContext<'_>,
+    autotrophic_stock: Option<&mut f64>,
+    exact_atp_uj: i64,
+    arena: &mut A,
+    field: &mut ParticleField,
+    ledger: &mut Ledger,
+    global_immune_enabled: bool,
+    global_payload_enabled: bool,
+    legacy_truncating_salvage: bool,
+    compute_catalytic: bool,
+    allow_exposure: bool,
+) -> Result<HostStepOutcome, &'static str> {
+    if host.cell >= field.num_cells() {
+        return Err("host cell out of range");
+    }
+    step_host_state_inner(
+        seed,
+        tick,
+        host_state,
+        host,
+        autotrophic_stock,
+        Some(exact_atp_uj),
+        arena,
+        field,
+        ledger,
+        global_immune_enabled,
+        global_payload_enabled,
+        legacy_truncating_salvage,
+        compute_catalytic,
+        allow_exposure,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn step_host_state_with_source_mode_opt_internal(
     seed: u64,
     tick: u64,
@@ -1476,8 +1518,8 @@ fn step_host_state_with_source_mode_opt_internal(
         legacy_truncating_salvage,
         compute_catalytic,
         allow_exposure,
-        &mut arena_snap,
-        &mut genome_snap,
+        Some(&mut arena_snap),
+        Some(&mut genome_snap),
     ) {
         Ok(outcome) => Ok(outcome),
         Err(e) => {
@@ -1504,15 +1546,28 @@ fn step_host_state_with_source_mode_opt_internal(
     }
 }
 
+/// Sigmoidal squared-Hill intracellular hijack demand coefficient (`<= 0.40`, half-saturation `h = 0.11`),
+/// bounding diversion in small/nutrient-poor hosts while preserving rich-host completion bursts.
+#[inline]
+pub fn hijack_demand_coeff(h_rate: f64) -> f64 {
+    let h = if h_rate.is_finite() {
+        h_rate.clamp(0.0, 0.5)
+    } else {
+        0.0
+    };
+    let h2 = h * h;
+    (0.40 * h2) / (h2 + 0.11 * 0.11)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn step_host_state_inner(
+fn step_host_state_inner<A: StrainArenaAccess>(
     seed: u64,
     tick: u64,
     host_state: &mut HostPathoState,
     host: &mut HostContext<'_>,
     mut autotrophic_stock: Option<&mut f64>,
     exact_atp_uj: Option<i64>,
-    arena: &mut StrainArena,
+    arena: &mut A,
     field: &mut ParticleField,
     ledger: &mut Ledger,
     global_immune_enabled: bool,
@@ -1520,8 +1575,8 @@ fn step_host_state_inner(
     legacy_truncating_salvage: bool,
     compute_catalytic: bool,
     allow_exposure: bool,
-    arena_snap: &mut Option<StrainArena>,
-    genome_snap: &mut Option<Genome>,
+    mut arena_snap: Option<&mut Option<StrainArena>>,
+    mut genome_snap: Option<&mut Option<Genome>>,
 ) -> Result<HostStepOutcome, &'static str> {
     if host.cell >= field.num_cells() {
         return Err("host cell out of range");
@@ -1659,11 +1714,17 @@ fn step_host_state_inner(
             );
             if u_exp < p_inf {
                 let desired_entry = (slot.mass_umol / 8).clamp(1, 3);
-                if arena_snap.is_none() {
-                    *arena_snap = Some(arena.clone());
+                if let Some(snap) = arena_snap.as_deref_mut() {
+                    if snap.is_none() {
+                        *snap = Some(arena.snapshot_arena());
+                    }
                 }
-                let entry_umol =
-                    field.withdraw_particles(host.cell, slot.strain_id, desired_entry, Some(arena));
+                let entry_umol = field.withdraw_particles_with_access(
+                    host.cell,
+                    slot.strain_id,
+                    desired_entry,
+                    Some(arena),
+                );
                 if entry_umol > 0 {
                     let u_lat = draw_f64(
                         seed,
@@ -1680,7 +1741,7 @@ fn step_host_state_inner(
                             latent,
                             age_ticks: 0,
                         });
-                        arena.inc_active_hosts(slot.strain_id);
+                        arena.access_inc_active_hosts(slot.strain_id);
                         outcome.new_infections += 1;
 
                         if payload_on
@@ -1692,8 +1753,10 @@ fn step_host_state_inner(
                                 0x1800u64.wrapping_add(u64::from(slot.strain_id)),
                             ) < P_SPLICE_ENTRY
                         {
-                            if genome_snap.is_none() {
-                                *genome_snap = Some(host.genome.clone());
+                            if let Some(gsnap) = genome_snap.as_deref_mut() {
+                                if gsnap.is_none() {
+                                    *gsnap = Some(host.genome.clone());
+                                }
                             }
                             let spliced = splice_cargo_into_genome(host.genome, &strain.cargo);
                             outcome.transductions += spliced;
@@ -1704,7 +1767,7 @@ fn step_host_state_inner(
                         }
                     } else {
                         // Should never happen due to count check, but return safely to field.
-                        field.deposit_particles(
+                        field.deposit_particles_with_access(
                             host.cell,
                             slot.strain_id,
                             entry_umol,
@@ -1717,9 +1780,18 @@ fn step_host_state_inner(
         }
     }
 
-    // 3. Step each intracellular infection (latency -> hijacking -> burst -> clearance -> shedding).
+    // 3. Step all intracellular infections in two passes:
+    //    Pass 1 (3a): missing-strain cleanup, stress-excision from latency, and age advance.
+    //    3b: order-invariant, slot-split-invariant shared host biosynthesis allocation.
+    //    Pass 2 (3c-3e): burst/lysis, innate + adaptive clearance, and chronic shedding.
     if host_state.is_infected() {
         let eff_stress = host.stress.max(host.uv_transmittance * 0.9);
+        let mut active_strains: [Option<crate::strain::MobileStrain>; MAX_HOST_INFECTIONS] =
+            [const { None }; MAX_HOST_INFECTIONS];
+        let mut demand_slots: [(u32, usize, f64, i64); MAX_HOST_INFECTIONS] =
+            [(0, 0, 0.0, 0); MAX_HOST_INFECTIONS];
+        let mut demand_len = 0usize;
+
         for slot_idx in 0..MAX_HOST_INFECTIONS {
             let Some(mut inf) = host_state.infections[slot_idx] else {
                 continue;
@@ -1755,55 +1827,131 @@ fn step_host_state_inner(
             }
 
             inf.age_ticks = inf.age_ticks.saturating_add(1);
-
-            // 3b. Active intracellular hijacking (`Pool::Living` -> `Pool::Particles`).
-            let avail_biomass = (*host.biomass - hijack_floor).max(0);
-            if avail_biomass > 0 && inf.load_umol > 0 {
-                let avail_f = avail_biomass as f64;
-                let load_f = inf.load_umol as f64;
-                let resource_factor = avail_f / (avail_f + 0.25 * load_f);
-                let cur_atp_3b = atp_ledger.rem_atp_f64();
-                let atp_factor = 0.6 + 0.4 * ((cur_atp_3b / 10.0).clamp(0.0, 1.0));
-                let h_rate = (strain.hijack_rate as f64).clamp(0.0, 0.5);
-                let virulence_mult = 2.2 + 12.0 * (h_rate - 0.055).max(0.0);
-                let rep_f = load_f * h_rate * virulence_mult * resource_factor * atp_factor;
-                let u_rep = draw_f64(
-                    seed,
-                    tick,
-                    host.host_id,
-                    0x2000u64.wrapping_add((slot_idx as u64) * 17),
-                );
-                let atp_affordable = atp_ledger.rem_floor_div_250_i64();
-                let hijack = stoch_round(rep_f, u_rep)
-                    .min(avail_biomass)
-                    .min(atp_affordable);
-                if hijack > 0 {
-                    ledger.transfer(Pool::Living, Pool::Particles, Species::Organic, hijack)?;
-                    debit_host_biomass(host.biomass, &mut autotrophic_stock, hijack);
-                    inf.load_umol = inf
-                        .load_umol
-                        .checked_add(hijack)
-                        .ok_or("host pathology mass counter overflow")?;
-                    outcome.hijacked_umol = outcome
-                        .hijacked_umol
-                        .checked_add(hijack)
-                        .ok_or("host pathology mass counter overflow")?;
-
-                    let rep_uj = u128::from(hijack as u64) * 250;
-                    let actual_rep = atp_ledger.debit(&DecDyadic::from_u128(rep_uj));
-                    rep_spent_dec = rep_spent_dec.add(&actual_rep);
-                    rep_whole_uj += i128::try_from(rep_uj).unwrap_or(i128::MAX);
-                    atp_ledger.write_host_atp(host.atp);
+            host_state.infections[slot_idx] = Some(inf);
+            if inf.load_umol > 0 {
+                let d_s =
+                    (inf.load_umol as f64) * hijack_demand_coeff(f64::from(strain.hijack_rate));
+                if d_s > 0.0 {
+                    demand_slots[demand_len] = (inf.strain_id, slot_idx, d_s, inf.load_umol);
+                    demand_len += 1;
                 }
             }
+            active_strains[slot_idx] = Some(strain);
+        }
+
+        // 3b. Order-invariant, slot-split-invariant shared host biosynthesis allocation (`Pool::Living` -> `Pool::Particles`).
+        if demand_len > 0 {
+            let avail_0 = (*host.biomass - hijack_floor).max(0);
+            let atp_cap_0 = atp_ledger.rem_floor_div_250_i64();
+            if avail_0 > 0 && atp_cap_0 > 0 {
+                let d_slice = &mut demand_slots[..demand_len];
+                d_slice.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let mut l_tot = 0.0f64;
+                let mut d_tot = 0.0f64;
+                for &(_, _, d_s, ld) in d_slice.iter() {
+                    l_tot += ld as f64;
+                    d_tot += d_s;
+                }
+                if d_tot > 0.0 {
+                    let atp_factor_0 =
+                        0.6 + 0.4 * ((atp_ledger.rem_atp_f64() / 10.0).clamp(0.0, 1.0));
+                    let host_sat = (avail_0 as f64) / ((avail_0 as f64) + 0.65 * l_tot);
+                    let raw_tot = d_tot * host_sat * atp_factor_0;
+                    let u_tot = draw_f64(seed, tick, host.host_id, 0x2000u64);
+                    let cap_tot = avail_0.min(atp_cap_0);
+                    let alloc_tot = stoch_round(raw_tot, u_tot).min(cap_tot);
+                    if alloc_tot > 0 {
+                        let mut alloc_by_slot = [0i64; MAX_HOST_INFECTIONS];
+                        if demand_len == 1 {
+                            alloc_by_slot[d_slice[0].1] = alloc_tot;
+                        } else {
+                            let alloc_u = u128::from(alloc_tot as u64);
+                            let scale_w = (1u64 << 52) as f64;
+                            let mut weights = [1u128; MAX_HOST_INFECTIONS];
+                            let mut w_sum = 0u128;
+                            for (idx_d, &(_, _, d_s, _)) in d_slice.iter().enumerate() {
+                                let w_k = libm::round((d_s / d_tot) * scale_w).max(1.0) as u128;
+                                weights[idx_d] = w_k;
+                                w_sum += w_k;
+                            }
+                            let mut rem_list = [(0u128, 0u64, 0u32, 0usize); MAX_HOST_INFECTIONS];
+                            let mut sum_floor = 0i64;
+                            for (idx_d, &(sid, sidx, _, _)) in d_slice.iter().enumerate() {
+                                let num = alloc_u * weights[idx_d];
+                                let fl = (num / w_sum) as i64;
+                                let rem = num % w_sum;
+                                let tie = draw(seed, tick, host.host_id, 0x2400u64 ^ u64::from(sid));
+                                alloc_by_slot[sidx] = fl;
+                                sum_floor += fl;
+                                rem_list[idx_d] = (rem, tie, sid, sidx);
+                            }
+                            rem_list[..demand_len].sort_unstable_by(|a, b| {
+                                b.0.cmp(&a.0)
+                                    .then_with(|| b.1.cmp(&a.1))
+                                    .then_with(|| b.2.cmp(&a.2))
+                                    .then_with(|| b.3.cmp(&a.3))
+                            });
+                            let mut rem_units = alloc_tot - sum_floor;
+                            let mut r_idx = 0usize;
+                            while rem_units > 0 && r_idx < demand_len {
+                                let sidx = rem_list[r_idx].3;
+                                alloc_by_slot[sidx] += 1;
+                                rem_units -= 1;
+                                r_idx += 1;
+                            }
+                            debug_assert_eq!(alloc_by_slot.iter().sum::<i64>(), alloc_tot);
+                        }
+                        for &(_, sidx, _, _) in d_slice.iter() {
+                            let hijack = alloc_by_slot[sidx];
+                            if hijack > 0 {
+                                let mut inf = host_state.infections[sidx]
+                                    .expect("active infection must exist in slot");
+                                ledger.transfer(
+                                    Pool::Living,
+                                    Pool::Particles,
+                                    Species::Organic,
+                                    hijack,
+                                )?;
+                                debit_host_biomass(host.biomass, &mut autotrophic_stock, hijack);
+                                inf.load_umol = inf
+                                    .load_umol
+                                    .checked_add(hijack)
+                                    .ok_or("host pathology mass counter overflow")?;
+                                host_state.infections[sidx] = Some(inf);
+                                outcome.hijacked_umol = outcome
+                                    .hijacked_umol
+                                    .checked_add(hijack)
+                                    .ok_or("host pathology mass counter overflow")?;
+
+                                let rep_uj = u128::from(hijack as u64) * 250;
+                                let actual_rep = atp_ledger.debit(&DecDyadic::from_u128(rep_uj));
+                                rep_spent_dec = rep_spent_dec.add(&actual_rep);
+                                rep_whole_uj += i128::try_from(rep_uj).unwrap_or(i128::MAX);
+                                atp_ledger.write_host_atp(host.atp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for slot_idx in 0..MAX_HOST_INFECTIONS {
+            let Some(strain) = active_strains[slot_idx].take() else {
+                continue;
+            };
+            let Some(mut inf) = host_state.infections[slot_idx] else {
+                continue;
+            };
 
             // 3c. Burst / Tissue Lysis when intracellular load reaches `burst_threshold`.
             if inf.load_umol >= strain.burst_threshold.max(1) {
-                if arena_snap.is_none() {
-                    *arena_snap = Some(arena.clone());
+                if let Some(snap) = arena_snap.as_deref_mut() {
+                    if snap.is_none() {
+                        *snap = Some(arena.snapshot_arena());
+                    }
                 }
                 let burst_umol = inf.load_umol;
-                let daughter_id = arena.try_mutate_daughter(
+                let daughter_id = arena.access_mutate_daughter(
                     seed,
                     tick,
                     host.host_id,
@@ -1816,14 +1964,14 @@ fn step_host_state_inner(
                 if daughter_id != inf.strain_id && burst_umol >= 4 {
                     let mut_share = ((i128::from(burst_umol) * 3) / 10).max(1) as i64;
                     let parent_share = burst_umol - mut_share;
-                    let ov_p = field.deposit_particles(
+                    let ov_p = field.deposit_particles_with_access(
                         host.cell,
                         inf.strain_id,
                         parent_share,
                         ledger,
                         Some(arena),
                     )?;
-                    let ov_d = field.deposit_particles(
+                    let ov_d = field.deposit_particles_with_access(
                         host.cell,
                         daughter_id,
                         mut_share,
@@ -1842,7 +1990,7 @@ fn step_host_state_inner(
                         .checked_add(ov_sum)
                         .ok_or("detritus delta sum overflow")?;
                 } else {
-                    let ov = field.deposit_particles(
+                    let ov = field.deposit_particles_with_access(
                         host.cell,
                         inf.strain_id,
                         burst_umol,
@@ -1894,15 +2042,15 @@ fn step_host_state_inner(
                     host_state.imprint_memory(seed, tick, host.host_id, strain.key);
                 }
 
-                arena.dec_active_hosts(inf.strain_id);
+                arena.access_dec_active_hosts(inf.strain_id);
                 host_state.infections[slot_idx] = None;
                 continue;
             }
 
             // 3d. Innate + Adaptive Immune Clearance (`Pool::Particles` -> `Living` salvage + `Detritus`).
             let innate_ramp = ((inf.age_ticks as f64) / 28.0).min(1.0);
-            let innate_rate = 0.015 + 0.115 * innate_ramp;
-            let innate_floor = 0.12 * innate_ramp;
+            let innate_rate = 0.012 + 0.048 * innate_ramp;
+            let innate_floor = 0.050 * innate_ramp;
 
             let mut adaptive_rate = 0.0f64;
             let mut adaptive_floor = 0.0f64;
@@ -2005,8 +2153,10 @@ fn step_host_state_inner(
                         0x2C00u64.wrapping_add((slot_idx as u64) * 23),
                     ) < P_SPLICE_CLEAR
                 {
-                    if genome_snap.is_none() {
-                        *genome_snap = Some(host.genome.clone());
+                    if let Some(gsnap) = genome_snap.as_deref_mut() {
+                        if gsnap.is_none() {
+                            *gsnap = Some(host.genome.clone());
+                        }
                     }
                     let spliced = splice_cargo_into_genome(host.genome, &strain.cargo);
                     outcome.transductions += spliced;
@@ -2020,17 +2170,19 @@ fn step_host_state_inner(
                     .checked_add(1)
                     .ok_or("host clearance counter overflow")?;
                 outcome.clearances += 1;
-                if arena_snap.is_none() {
-                    *arena_snap = Some(arena.clone());
+                if let Some(snap) = arena_snap.as_deref_mut() {
+                    if snap.is_none() {
+                        *snap = Some(arena.snapshot_arena());
+                    }
                 }
-                arena.dec_active_hosts(inf.strain_id);
+                arena.access_dec_active_hosts(inf.strain_id);
                 host_state.infections[slot_idx] = None;
                 continue;
             }
 
             // 3e. Chronic shedding into local cell `ParticleField` (`Pool::Particles` conserved).
             if inf.load_umol >= 3 {
-                let shed_f = 0.06 * (inf.load_umol as f64);
+                let shed_f = 0.030 * (inf.load_umol as f64);
                 let u_shed = draw_f64(
                     seed,
                     tick,
@@ -2039,8 +2191,10 @@ fn step_host_state_inner(
                 );
                 let shed = stoch_round(shed_f, u_shed).min(inf.load_umol - 1);
                 if shed > 0 {
-                    if arena_snap.is_none() {
-                        *arena_snap = Some(arena.clone());
+                    if let Some(snap) = arena_snap.as_deref_mut() {
+                        if snap.is_none() {
+                            *snap = Some(arena.snapshot_arena());
+                        }
                     }
                     let u_mut = draw_f64(
                         seed,
@@ -2049,7 +2203,7 @@ fn step_host_state_inner(
                         0x3C00u64.wrapping_add((slot_idx as u64) * 31),
                     );
                     let out_strain_id = if u_mut < 0.25 {
-                        arena.try_mutate_daughter(
+                        arena.access_mutate_daughter(
                             seed,
                             tick,
                             host.host_id,
@@ -2063,8 +2217,13 @@ fn step_host_state_inner(
                         inf.strain_id
                     };
                     inf.load_umol -= shed;
-                    let ov =
-                        field.deposit_particles(host.cell, out_strain_id, shed, ledger, Some(arena))?;
+                    let ov = field.deposit_particles_with_access(
+                        host.cell,
+                        out_strain_id,
+                        shed,
+                        ledger,
+                        Some(arena),
+                    )?;
                     outcome.field_overflow_umol = outcome
                         .field_overflow_umol
                         .checked_add(ov)

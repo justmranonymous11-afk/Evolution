@@ -1115,7 +1115,8 @@ macro_rules! define_proto3_backend {
 
             $(#[$tf_attr])*
             #[inline(never)]
-            fn resolve_substep_tangents(
+            #[allow(improper_ctypes_definitions)]
+            extern $abi fn resolve_substep_tangents(
                 n: usize,
                 hot0: &[HotNode],
                 colds: &[&[ColdNode]; $lanes],
@@ -1444,7 +1445,8 @@ macro_rules! define_proto3_backend {
 
             $(#[$tf_attr])*
             #[inline(never)]
-            fn eval_projected_plane_hinge_v(
+            #[allow(improper_ctypes_definitions)]
+            extern $abi fn eval_projected_plane_hinge_v(
                 u: [$vec_ty; 3],
                 v: [$vec_ty; 3],
                 u2: $vec_ty,
@@ -1536,7 +1538,8 @@ macro_rules! define_proto3_backend {
 
             $(#[$tf_attr])*
             #[inline(never)]
-            fn eval_unsigned3d_hinge_v(
+            #[allow(improper_ctypes_definitions)]
+            extern $abi fn eval_unsigned3d_hinge_v(
                 u: [$vec_ty; 3],
                 v: [$vec_ty; 3],
                 target: $vec_ty,
@@ -1634,8 +1637,8 @@ macro_rules! define_proto3_backend {
 
             $(#[$tf_attr])*
             #[inline(never)]
-            #[allow(clippy::too_many_arguments)]
-            fn eval_hd_pair_and_push<const HAS_WEBS: bool>(
+            #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
+            extern $abi fn eval_hd_pair_and_push<const HAS_WEBS: bool>(
                 idx: usize,
                 a: usize,
                 b: usize,
@@ -2565,7 +2568,8 @@ macro_rules! define_proto3_backend {
 
             $(#[$tf_attr])*
             #[inline(never)]
-            fn web_mass_substep_v(
+            #[allow(improper_ctypes_definitions)]
+            extern $abi fn web_mass_substep_v(
                 n: usize,
                 n_webs: usize,
                 rho_tri_pos_mask: i32,
@@ -2680,8 +2684,8 @@ macro_rules! define_proto3_backend {
 
             $(#[$tf_attr])*
             #[inline(never)]
-            #[allow(clippy::too_many_arguments)]
-            fn web_aero_substep_v(
+            #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
+            extern $abi fn web_aero_substep_v(
                 n: usize,
                 n_webs: usize,
                 rho_tri_pos_mask: i32,
@@ -2834,8 +2838,8 @@ macro_rules! define_proto3_backend {
 
             $(#[$tf_attr])*
             #[inline(never)]
-            #[allow(clippy::too_many_arguments)]
-            fn web_drag_predict_v(
+            #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
+            extern $abi fn web_drag_predict_v(
                 n: usize,
                 has_gravity: bool,
                 hv: $vec_ty,
@@ -3713,8 +3717,8 @@ macro_rules! define_proto3_backend {
 
             $(#[$tf_attr])*
             #[inline(never)]
-            #[allow(clippy::too_many_arguments)]
-            fn apply_planar_substep(
+            #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
+            extern $abi fn apply_planar_substep(
                 n: usize,
                 n_h: usize,
                 has_cg_opt: bool,
@@ -3789,8 +3793,8 @@ macro_rules! define_proto3_backend {
 
             $(#[$tf_attr])*
             #[inline(never)]
-            #[allow(clippy::too_many_arguments)]
-            fn run_substep_sweeps<const HAS_WEBS: bool, const PROF: bool>(
+            #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
+            extern $abi fn run_substep_sweeps<const HAS_WEBS: bool, const PROF: bool>(
                 n: usize,
                 n_gs_e: usize,
                 n_jac_e: usize,
@@ -4083,8 +4087,8 @@ macro_rules! define_proto3_backend {
 
             $(#[$tf_attr])*
             #[inline(never)]
-            #[allow(clippy::too_many_arguments)]
-            fn step_batch_spec<const HAS_WEBS: bool, const USE_PLANAR: bool, const PROF: bool>(
+            #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
+            extern $abi fn step_batch_spec<const HAS_WEBS: bool, const USE_PLANAR: bool, const PROF: bool>(
                 info: &PrecheckedBatch,
                 ms: &mut [&mut Mechanics; $lanes],
                 _gs: &[&Graph; $lanes],
@@ -4265,21 +4269,20 @@ macro_rules! define_proto3_backend {
                         }
                     }
 
-                    let mut near_floor_mask = 0i32;
+                    let saved_edge_cache_mask = w.edge_cache_mask;
+                    let mut near_floor_v = zero.vgt(zero);
                     for i in 0..n {
                         w.old_px[i] = w.px[i];
                         w.old_py[i] = w.py[i];
                         w.old_pz[i] = w.pz[i];
-                        if gz_fin {
+                        if has_bounds && gz_fin {
                             let zf = w.z_floor[i];
-                            let m = zf
-                                .vis_finite()
-                                .vand(w.old_pz[i].vle(zf.vadd(tol1e6)))
-                                .movemask();
-                            near_floor_mask |= m;
+                            near_floor_v = near_floor_v
+                                .vor(zf.vis_finite().vand(w.old_pz[i].vle(zf.vadd(tol1e6))));
                         }
                     }
-                    if near_floor_mask != 0 && near_floor_mask != $all_mask {
+                    let near_floor_mask = near_floor_v.movemask();
+                    if USE_PLANAR && near_floor_mask != 0 && near_floor_mask != $all_mask {
                         return unsafe { $exit_vzu(Err(BatchFail::General)) };
                     }
 
@@ -4344,26 +4347,34 @@ macro_rules! define_proto3_backend {
                         }
                     }
 
+                    let mut sub_gnd_v = near_floor_v;
                     let mut sub_gnd_mask = near_floor_mask;
-                    if sub_gnd_mask == 0 && gz_fin {
+                    if has_bounds && gz_fin && sub_gnd_mask != $all_mask {
+                        let mut pred_gnd_v = zero.vgt(zero);
                         for i in 0..n {
                             let zf = w.z_floor[i];
-                            let m = zf
-                                .vis_finite()
-                                .vand(w.old_pz[i].vadd(w.dpf_z[i]).vlt(zf))
-                                .movemask();
-                            sub_gnd_mask |= m;
+                            pred_gnd_v = pred_gnd_v
+                                .vor(zf.vis_finite().vand(w.old_pz[i].vadd(w.dpf_z[i]).vlt(zf)));
                         }
-                        if sub_gnd_mask != 0 && sub_gnd_mask != $all_mask {
-                            return unsafe { $exit_vzu(Err(BatchFail::General)) };
-                        }
+                        sub_gnd_v = sub_gnd_v.vor(pred_gnd_v);
+                        sub_gnd_mask = sub_gnd_v.movemask();
                     }
-                    let sub_grounded = sub_gnd_mask == $all_mask;
-                    if sub_grounded && USE_PLANAR && info.has_cg_opt {
+                    if USE_PLANAR
+                        && ((sub_gnd_mask != 0 && sub_gnd_mask != $all_mask)
+                            || (sub_gnd_mask != 0 && info.has_cg_opt))
+                    {
                         return unsafe { $exit_vzu(Err(BatchFail::General)) };
                     }
+                    let mut dpf_raw_x = [zero; INLINE_NODES];
+                    let mut dpf_raw_y = [zero; INLINE_NODES];
+                    let mut dpf_raw_z = [zero; INLINE_NODES];
+                    if USE_PLANAR && sub_gnd_mask == 0 && !info.has_cg_opt && has_bounds && gz_fin {
+                        dpf_raw_x[..n].copy_from_slice(&w.dpf_x[..n]);
+                        dpf_raw_y[..n].copy_from_slice(&w.dpf_y[..n]);
+                        dpf_raw_z[..n].copy_from_slice(&w.dpf_z[..n]);
+                    }
 
-                    let plane_n = if !sub_grounded && USE_PLANAR {
+                    let plane_n = if sub_gnd_mask == 0 && USE_PLANAR {
                         let mut pn_out = core::mem::MaybeUninit::uninit();
                         if let Err(err) = apply_planar_substep(
                             n,
@@ -4387,10 +4398,15 @@ macro_rules! define_proto3_backend {
                         [zero, zero, one]
                     };
 
-                    if sub_grounded {
+                    loop {
+                    let any_sub_gnd = sub_gnd_mask != 0;
+                    let sub_grounded_all = sub_gnd_mask == $all_mask;
+                    if any_sub_gnd {
                         for i in 0..n {
                             let zf = w.z_floor[i];
-                            let ok = zf.vis_finite().vand(w.old_pz[i].vis_finite());
+                            let ok = sub_gnd_v
+                                .vand(zf.vis_finite())
+                                .vand(w.old_pz[i].vis_finite());
                             w.c0_n[i] = <$vec_ty>::vselect(
                                 ok,
                                 w.old_pz[i].vsub(zf).vmax(zero),
@@ -4484,7 +4500,7 @@ macro_rules! define_proto3_backend {
                         let wj = w.h_wj[idx];
                         let is_jac = has_jacobi_hinges && w.h_src_is_jac[idx];
 
-                        let (mut uv_opt, in_plane) = if !sub_grounded
+                        let (mut uv_opt, in_plane) = if !sub_grounded_all
                             && USE_PLANAR
                             && !hg0.unsigned_3d
                             && !w.h_well_sup[idx]
@@ -4713,7 +4729,7 @@ macro_rules! define_proto3_backend {
                         w.dpx[i] = w.dpf_x[i];
                         w.dpy[i] = w.dpf_y[i];
                         w.dpz[i] = w.dpf_z[i];
-                        if sub_grounded {
+                        if any_sub_gnd {
                             w.lam_n[i] = zero;
                             w.lam_tx[i] = zero;
                             w.lam_ty[i] = zero;
@@ -4741,7 +4757,7 @@ macro_rules! define_proto3_backend {
                         has_jacobi_struts,
                         has_row5,
                         has_struts,
-                        sub_grounded,
+                        any_sub_gnd,
                         setup.all_mu_zero,
                         len_comp_v,
                         &setup.ground_mu_arr,
@@ -4753,7 +4769,7 @@ macro_rules! define_proto3_backend {
                         t_sub = Some(std::time::Instant::now());
                     }
 
-                    if sub_grounded {
+                    if any_sub_gnd {
                         if setup.all_mu_zero {
                             project_contact_mu0_v::<HAS_WEBS>(n, w);
                         } else {
@@ -4771,29 +4787,48 @@ macro_rules! define_proto3_backend {
                         w.px[i] = w.old_px[i].vadd(w.dpx[i]);
                         w.py[i] = w.old_py[i].vadd(w.dpy[i]);
                         w.pz[i] = w.old_pz[i].vadd(w.dpz[i]);
-                        if sub_grounded {
+                        if any_sub_gnd {
                             sub_fn = sub_fn.vadd(w.lam_n[i].vmul(inv_h2v));
                         }
                     }
-                    last_normal = sub_fn;
 
-                    let mut fast_mask = 0i32;
-                    let max_d2 = <$vec_ty>::splat(0.00015625);
+                    let mut induced_new_v = zero.vgt(zero);
+                    let check_induced = sub_gnd_mask != $all_mask && has_bounds && gz_fin;
                     for i in 0..n {
                         if w.pz[i].vis_finite().movemask() != $all_mask {
                             return unsafe { $exit_vzu(Err(BatchFail::General)) };
                         }
-                        if !sub_grounded && has_bounds && gz_fin {
+                        if check_induced {
                             let zf = w.z_floor[i];
-                            let induced = zf.vis_finite().vand(
+                            let ind_i = zf.vis_finite().vand(
                                 w.pz[i]
                                     .vlt(zf)
                                     .vor(w.old_pz[i].vis_finite().vand(w.old_pz[i].vlt(zf))),
                             );
-                            if induced.movemask() != 0 {
-                                return unsafe { $exit_vzu(Err(BatchFail::General)) };
-                            }
+                            induced_new_v = induced_new_v.vor(sub_gnd_v.vandnot(ind_i));
                         }
+                    }
+                    let induced_new_mask = induced_new_v.movemask();
+                    if induced_new_mask == 0 {
+                        last_normal = sub_fn;
+                        break;
+                    }
+                    if USE_PLANAR && (info.has_cg_opt || induced_new_mask != $all_mask) {
+                        return unsafe { $exit_vzu(Err(BatchFail::General)) };
+                    }
+                    if USE_PLANAR {
+                        w.dpf_x[..n].copy_from_slice(&dpf_raw_x[..n]);
+                        w.dpf_y[..n].copy_from_slice(&dpf_raw_y[..n]);
+                        w.dpf_z[..n].copy_from_slice(&dpf_raw_z[..n]);
+                    }
+                    w.edge_cache_mask = saved_edge_cache_mask;
+                    sub_gnd_v = sub_gnd_v.vor(induced_new_v);
+                    sub_gnd_mask = sub_gnd_v.movemask();
+                    }
+
+                    let mut fast_mask = 0i32;
+                    let max_d2 = <$vec_ty>::splat(0.00015625);
+                    for i in 0..n {
                         if !HAS_WEBS && info.check_breach {
                             let zc = w.z_ceil[i];
                             let breach = w.pz[i]

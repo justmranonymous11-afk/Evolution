@@ -4,7 +4,7 @@
 
 use protocol::{draw, GeneLocus, Genome, STRAIN_CAP};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Maximum retained archived extinct strains in the in-memory ring buffer before oldest drop.
 pub const ARCHIVED_RING_CAP: usize = 16_384;
@@ -175,6 +175,16 @@ pub struct StrainArena {
     has_unpruned_extinct: Option<bool>,
     #[serde(skip)]
     clean_prune_snapshot: Option<Vec<(u32, u32, bool)>>,
+    #[serde(skip)]
+    pub excision_capacity_refusals: u64,
+    #[serde(skip)]
+    pub mutation_capacity_refusals: u64,
+    #[serde(skip)]
+    pub last_refusal_tick: u64,
+    #[serde(skip)]
+    pub last_refusal_kind: u8,
+    #[serde(skip)]
+    pub peak_arena_occupancy: usize,
 }
 
 impl PartialEq for StrainArena {
@@ -231,7 +241,46 @@ impl StrainArena {
             total_pruned: 0,
             has_unpruned_extinct: Some(true),
             clean_prune_snapshot: None,
+            excision_capacity_refusals: 0,
+            mutation_capacity_refusals: 0,
+            last_refusal_tick: 0,
+            last_refusal_kind: 0,
+            peak_arena_occupancy: 0,
         }
+    }
+
+    /// Total capacity/ID exhaustion refusals across excision and daughter mutation.
+    #[inline]
+    pub fn total_capacity_refusals(&self) -> u64 {
+        self.excision_capacity_refusals
+            .saturating_add(self.mutation_capacity_refusals)
+    }
+
+    #[inline]
+    fn record_capacity_refusal(&mut self, tick: u64, kind: u8) {
+        self.peak_arena_occupancy = self.peak_arena_occupancy.max(self.strains.len());
+        match kind {
+            1 => {
+                self.excision_capacity_refusals =
+                    self.excision_capacity_refusals.saturating_add(1);
+            }
+            2 => {
+                self.mutation_capacity_refusals =
+                    self.mutation_capacity_refusals.saturating_add(1);
+            }
+            _ => {}
+        }
+        self.last_refusal_tick = tick;
+        self.last_refusal_kind = kind;
+    }
+
+    /// Resets transient capacity-refusal telemetry counters for a new measurement window.
+    pub fn reset_refusal_telemetry(&mut self) {
+        self.excision_capacity_refusals = 0;
+        self.mutation_capacity_refusals = 0;
+        self.last_refusal_tick = 0;
+        self.last_refusal_kind = 0;
+        self.peak_arena_occupancy = self.strains.len();
     }
 
     #[inline]
@@ -324,13 +373,16 @@ impl StrainArena {
             .checked_add(1)
             .ok_or("strain spawn counter overflow")?;
         if !self.ensure_capacity(tick)? {
+            self.record_capacity_refusal(tick, 1);
             return Ok(None);
         }
         let Some(id) = self.alloc_id() else {
+            self.record_capacity_refusal(tick, 1);
             return Ok(None);
         };
         let strain = MobileStrain::new_excised(id, tick, key, neutral_seq, cargo);
         self.strains.insert(id, strain);
+        self.peak_arena_occupancy = self.peak_arena_occupancy.max(self.strains.len());
         self.total_spawned = next_spawned;
         self.has_unpruned_extinct = Some(true);
         self.clean_prune_snapshot = None;
@@ -378,17 +430,16 @@ impl StrainArena {
         strain.active_hosts = 0;
         strain.field_mass = 0;
         self.strains.insert(id, strain);
+        self.peak_arena_occupancy = self.peak_arena_occupancy.max(self.strains.len());
         self.total_spawned = next_spawned;
         self.has_unpruned_extinct = Some(true);
         self.clean_prune_snapshot = None;
         Ok(id)
     }
 
-    /// Fallible variant of [`Self::mutate_daughter`] that propagates counter/prune overflow errors
-    /// (`total_spawned` or `total_pruned`) rather than silently falling back to `parent_id`.
     #[allow(clippy::too_many_arguments)]
-    pub fn try_mutate_daughter(
-        &mut self,
+    fn prepare_mutation_outcome(
+        &self,
         seed: u64,
         tick: u64,
         host_id: u64,
@@ -397,10 +448,8 @@ impl StrainArena {
         payload_enabled: bool,
         package_prob: f64,
         sub_salt: u64,
-    ) -> Result<u32, &'static str> {
-        let Some(parent) = self.strains.get(&parent_id).cloned() else {
-            return Ok(parent_id);
-        };
+    ) -> Option<(MobileStrain, u32, u32, [Option<GeneLocus>; 2])> {
+        let parent = self.strains.get(&parent_id)?.clone();
 
         let p_bit = if !parent.mut_rate.is_finite() || parent.mut_rate <= 0.0 {
             0.0
@@ -436,20 +485,23 @@ impl StrainArena {
         }
 
         if k_key == 0 && k_neu == 0 && !packaged_new {
-            return Ok(parent_id);
+            return None;
         }
+        Some((parent, k_key, k_neu, cargo))
+    }
 
-        let next_spawned = self
-            .total_spawned
-            .checked_add(1)
-            .ok_or("strain spawn counter overflow")?;
-        if !self.ensure_capacity(tick)? {
-            return Ok(parent_id);
-        }
-        let Some(new_id) = self.alloc_id() else {
-            return Ok(parent_id);
-        };
-
+    #[allow(clippy::too_many_arguments)]
+    fn build_daughter_strain(
+        seed: u64,
+        tick: u64,
+        host_id: u64,
+        new_id: u32,
+        parent: &MobileStrain,
+        k_key: u32,
+        k_neu: u32,
+        cargo: [Option<GeneLocus>; 2],
+        sub_salt: u64,
+    ) -> MobileStrain {
         let new_key = flip_k_bits(
             parent.key,
             k_key,
@@ -470,14 +522,14 @@ impl StrainArena {
         // Small bounded heritable perturbations to life-history parameters.
         let jitter = |s: u64| (draw_f64(seed, tick, host_id, sub_salt.wrapping_add(s)) - 0.5) * 2.0;
         let mut_rate = (parent.mut_rate + (jitter(10) * 0.025) as f32).clamp(0.02, 1.20);
-        let hijack_rate = (parent.hijack_rate + (jitter(11) * 0.006) as f32).clamp(0.01, 0.25);
+        let hijack_rate = (parent.hijack_rate + (jitter(11) * 0.006) as f32).clamp(0.04, 0.14);
         let burst_delta = libm::round(jitter(12) * 3.0) as i64;
         let burst_threshold = parent.burst_threshold.saturating_add(burst_delta).clamp(12, 400);
         let latency_prob = (parent.latency_prob + (jitter(13) * 0.015) as f32).clamp(0.0, 0.85);
         let stress_excision_threshold =
             (parent.stress_excision_threshold + (jitter(14) * 0.02) as f32).clamp(0.15, 0.95);
 
-        let daughter = MobileStrain {
+        MobileStrain {
             id: new_id,
             parent_id: parent.id,
             born_tick: tick,
@@ -493,8 +545,62 @@ impl StrainArena {
             field_mass: 0,
             key_substitutions: parent.key_substitutions.saturating_add(k_key),
             neutral_substitutions: parent.neutral_substitutions.saturating_add(k_neu),
+        }
+    }
+
+    /// Fallible variant of [`Self::mutate_daughter`] that propagates counter/prune overflow errors
+    /// (`total_spawned` or `total_pruned`) rather than silently falling back to `parent_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_mutate_daughter(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        host_id: u64,
+        parent_id: u32,
+        host_genome: &Genome,
+        payload_enabled: bool,
+        package_prob: f64,
+        sub_salt: u64,
+    ) -> Result<u32, &'static str> {
+        let Some((parent, k_key, k_neu, cargo)) = self.prepare_mutation_outcome(
+            seed,
+            tick,
+            host_id,
+            parent_id,
+            host_genome,
+            payload_enabled,
+            package_prob,
+            sub_salt,
+        ) else {
+            return Ok(parent_id);
         };
+
+        let next_spawned = self
+            .total_spawned
+            .checked_add(1)
+            .ok_or("strain spawn counter overflow")?;
+        if !self.ensure_capacity(tick)? {
+            self.record_capacity_refusal(tick, 2);
+            return Ok(parent_id);
+        }
+        let Some(new_id) = self.alloc_id() else {
+            self.record_capacity_refusal(tick, 2);
+            return Ok(parent_id);
+        };
+
+        let daughter = Self::build_daughter_strain(
+            seed,
+            tick,
+            host_id,
+            new_id,
+            &parent,
+            k_key,
+            k_neu,
+            cargo,
+            sub_salt,
+        );
         self.strains.insert(new_id, daughter);
+        self.peak_arena_occupancy = self.peak_arena_occupancy.max(self.strains.len());
         self.total_spawned = next_spawned;
         self.has_unpruned_extinct = Some(true);
         self.clean_prune_snapshot = None;
@@ -701,27 +807,33 @@ impl StrainArena {
         // Phase 2: If still above half capacity, splice out non-branching extinct chain nodes
         // (`!is_extant && live_branches == 1`) while keeping all extant + branching MRCAs (`>= 2`).
         if after_phase1 > STRAIN_CAP / 2 && any_linear {
-            let resolve = |start_id: u32| -> u32 {
-                let mut cur_id = start_id;
+            let resolve = |start_pi: usize| -> u32 {
+                let mut ci = start_pi;
                 let mut steps = 0usize;
-                while let Ok(ci) = ids.binary_search(&cur_id) {
+                loop {
                     if !is_linear[ci] {
-                        break;
+                        return ids[ci];
                     }
                     let next_id = parent_ids[ci];
-                    if next_id == cur_id || steps > n {
+                    if next_id == ids[ci] || steps > n {
                         return 0;
                     }
-                    cur_id = next_id;
+                    let next_pi = p_idx[ci];
+                    if next_pi == usize::MAX {
+                        return next_id;
+                    }
+                    ci = next_pi;
                     steps += 1;
                 }
-                cur_id
             };
-            for s in self.strains.values_mut() {
-                if let Ok(pi) = ids.binary_search(&s.parent_id) {
-                    if is_linear[pi] {
-                        s.parent_id = resolve(s.parent_id);
-                    }
+            let mut cursor = 0usize;
+            for (&id, s) in &mut self.strains {
+                while ids[cursor] < id {
+                    cursor += 1;
+                }
+                let pi = p_idx[cursor];
+                if pi != usize::MAX && is_linear[pi] {
+                    s.parent_id = resolve(pi);
                 }
             }
             for i in 0..n {
@@ -818,5 +930,713 @@ impl StrainArena {
             weighted_omega,
             lineage_omegas,
         }
+    }
+}
+
+/// Unified internal access interface implemented by [`StrainArena`] and [`PruneSession`]
+/// so `field.rs` and `host.rs` execute bit-identically on either standalone or session-cached arenas.
+pub(crate) trait StrainArenaAccess {
+    fn arena(&self) -> &StrainArena;
+
+    #[inline]
+    fn get(&self, id: u32) -> Option<&MobileStrain> {
+        self.arena().get(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn access_mutate_daughter(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        host_id: u64,
+        parent_id: u32,
+        host_genome: &Genome,
+        payload_enabled: bool,
+        package_prob: f64,
+        sub_salt: u64,
+    ) -> Result<u32, &'static str>;
+
+    fn access_add_field_mass(&mut self, id: u32, delta: i64);
+    fn access_inc_active_hosts(&mut self, id: u32);
+    fn access_dec_active_hosts(&mut self, id: u32);
+    fn snapshot_arena(&self) -> StrainArena;
+    fn restore_arena(&mut self, snap: StrainArena);
+}
+
+impl StrainArenaAccess for StrainArena {
+    #[inline]
+    fn arena(&self) -> &StrainArena {
+        self
+    }
+
+    #[inline]
+    fn access_mutate_daughter(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        host_id: u64,
+        parent_id: u32,
+        host_genome: &Genome,
+        payload_enabled: bool,
+        package_prob: f64,
+        sub_salt: u64,
+    ) -> Result<u32, &'static str> {
+        StrainArena::try_mutate_daughter(
+            self,
+            seed,
+            tick,
+            host_id,
+            parent_id,
+            host_genome,
+            payload_enabled,
+            package_prob,
+            sub_salt,
+        )
+    }
+
+    #[inline]
+    fn access_add_field_mass(&mut self, id: u32, delta: i64) {
+        StrainArena::add_field_mass(self, id, delta);
+    }
+
+    #[inline]
+    fn access_inc_active_hosts(&mut self, id: u32) {
+        StrainArena::inc_active_hosts(self, id);
+    }
+
+    #[inline]
+    fn access_dec_active_hosts(&mut self, id: u32) {
+        StrainArena::dec_active_hosts(self, id);
+    }
+
+    #[inline]
+    fn snapshot_arena(&self) -> StrainArena {
+        self.clone()
+    }
+
+    #[inline]
+    fn restore_arena(&mut self, snap: StrainArena) {
+        *self = snap;
+    }
+}
+
+#[derive(Clone, Debug)]
+struct NodeMeta {
+    parent: Option<u32>,
+    extant: bool,
+    live_branches: u32,
+    children: BTreeSet<u32>,
+}
+
+/// Incremental deterministic coalescent-tree index (`BTreeMap`/`BTreeSet` only, zero recursion).
+#[derive(Clone, Debug)]
+struct ForestIndex {
+    nodes: BTreeMap<u32, NodeMeta>,
+    phase1_candidates: BTreeSet<u32>,
+    phase2_linear_candidates: BTreeSet<u32>,
+    out_of_order: bool,
+}
+
+impl ForestIndex {
+    fn build(strains: &BTreeMap<u32, MobileStrain>) -> Self {
+        let mut nodes: BTreeMap<u32, NodeMeta> = BTreeMap::new();
+        for (&id, s) in strains {
+            let p = s.parent_id;
+            let parent = if p != 0 && strains.contains_key(&p) {
+                if p >= id {
+                    return Self {
+                        nodes: BTreeMap::new(),
+                        phase1_candidates: BTreeSet::new(),
+                        phase2_linear_candidates: BTreeSet::new(),
+                        out_of_order: true,
+                    };
+                }
+                Some(p)
+            } else {
+                None
+            };
+            nodes.insert(
+                id,
+                NodeMeta {
+                    parent,
+                    extant: s.is_extant(),
+                    live_branches: 0,
+                    children: BTreeSet::new(),
+                },
+            );
+            if let Some(pid) = parent {
+                if let Some(pnode) = nodes.get_mut(&pid) {
+                    pnode.children.insert(id);
+                }
+            }
+        }
+
+        let keys: Vec<u32> = nodes.keys().copied().collect();
+        let mut phase1_candidates = BTreeSet::new();
+        let mut phase2_linear_candidates = BTreeSet::new();
+        for &id in keys.iter().rev() {
+            let (extant, live_branches, parent) = {
+                let n = &nodes[&id];
+                (n.extant, n.live_branches, n.parent)
+            };
+            if !extant && live_branches == 0 {
+                phase1_candidates.insert(id);
+            } else if !extant && live_branches == 1 {
+                phase2_linear_candidates.insert(id);
+            }
+            if extant || live_branches > 0 {
+                if let Some(pid) = parent {
+                    if let Some(pnode) = nodes.get_mut(&pid) {
+                        pnode.live_branches += 1;
+                    }
+                }
+            }
+        }
+
+        Self {
+            nodes,
+            phase1_candidates,
+            phase2_linear_candidates,
+            out_of_order: false,
+        }
+    }
+
+    #[inline]
+    fn update_candidate_sets(&mut self, id: u32) {
+        let Some(n) = self.nodes.get(&id) else {
+            self.phase1_candidates.remove(&id);
+            self.phase2_linear_candidates.remove(&id);
+            return;
+        };
+        if !n.extant && n.live_branches == 0 {
+            self.phase1_candidates.insert(id);
+            self.phase2_linear_candidates.remove(&id);
+        } else if !n.extant && n.live_branches == 1 {
+            self.phase1_candidates.remove(&id);
+            self.phase2_linear_candidates.insert(id);
+        } else {
+            self.phase1_candidates.remove(&id);
+            self.phase2_linear_candidates.remove(&id);
+        }
+    }
+
+    fn propagate_ancestor_live_delta(&mut self, start_parent: Option<u32>, became_live: bool) {
+        let max_steps = self.nodes.len();
+        let mut cur_parent = start_parent;
+        let mut cur_became_live = became_live;
+        let mut steps = 0usize;
+        while let Some(pid) = cur_parent {
+            if steps > max_steps {
+                self.out_of_order = true;
+                return;
+            }
+            steps += 1;
+            let Some(pnode) = self.nodes.get_mut(&pid) else {
+                break;
+            };
+            let old_hl = pnode.extant || pnode.live_branches > 0;
+            if cur_became_live {
+                pnode.live_branches += 1;
+            } else {
+                pnode.live_branches = pnode.live_branches.saturating_sub(1);
+            }
+            let new_hl = pnode.extant || pnode.live_branches > 0;
+            cur_parent = pnode.parent;
+            self.update_candidate_sets(pid);
+            if old_hl == new_hl {
+                break;
+            }
+            cur_became_live = new_hl;
+        }
+    }
+
+    fn on_extant_changed(&mut self, id: u32, new_extant: bool) {
+        if self.out_of_order {
+            return;
+        }
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        if node.extant == new_extant {
+            return;
+        }
+        let old_hl = node.extant || node.live_branches > 0;
+        node.extant = new_extant;
+        let new_hl = node.extant || node.live_branches > 0;
+        let parent = node.parent;
+        self.update_candidate_sets(id);
+        if old_hl != new_hl {
+            self.propagate_ancestor_live_delta(parent, new_hl);
+        }
+    }
+
+    fn on_insert(&mut self, id: u32, raw_parent_id: u32, extant: bool) {
+        if self.out_of_order {
+            return;
+        }
+        let parent = if raw_parent_id != 0 && self.nodes.contains_key(&raw_parent_id) {
+            if raw_parent_id >= id {
+                self.out_of_order = true;
+                return;
+            }
+            Some(raw_parent_id)
+        } else {
+            None
+        };
+        self.nodes.insert(
+            id,
+            NodeMeta {
+                parent,
+                extant,
+                live_branches: 0,
+                children: BTreeSet::new(),
+            },
+        );
+        if let Some(pid) = parent {
+            if let Some(pnode) = self.nodes.get_mut(&pid) {
+                pnode.children.insert(id);
+            }
+        }
+        self.update_candidate_sets(id);
+        if extant {
+            self.propagate_ancestor_live_delta(parent, true);
+        }
+    }
+}
+
+/// Batch-scoped coalescent session amortizing [`StrainArena`] pruning and snapshot updates
+/// across thousands of host/field updates while staying bit-identical to standalone calls.
+pub struct PruneSession<'a> {
+    pub(crate) arena: &'a mut StrainArena,
+    forest: Option<ForestIndex>,
+    snapshot_verified: bool,
+    clean_at_cap: bool,
+    dirty_state: bool,
+    unpruned_extinct_possible: Option<bool>,
+    aborted: bool,
+}
+
+impl<'a> PruneSession<'a> {
+    /// Opens an incremental coalescent-pruning session over `arena`.
+    pub fn new(arena: &'a mut StrainArena) -> Self {
+        let initial_extinct = arena.has_unpruned_extinct_cached();
+        Self {
+            arena,
+            forest: None,
+            snapshot_verified: false,
+            clean_at_cap: false,
+            dirty_state: false,
+            unpruned_extinct_possible: initial_extinct,
+            aborted: false,
+        }
+    }
+
+    /// Commits any deferred clean-prune snapshot state once and closes the session.
+    pub fn finish(mut self) {
+        self.sync_clean_snapshot();
+        self.aborted = true;
+    }
+
+    /// Ends the session without spending time rebuilding the clean-prune snapshot
+    /// (intended immediately before an outer batch rollback restores `arena`).
+    pub fn abort(mut self) {
+        self.aborted = true;
+    }
+
+    #[inline]
+    fn check_clean_at_cap(&mut self) -> bool {
+        if !self.snapshot_verified {
+            self.clean_at_cap = self.arena.has_unpruned_extinct == Some(false)
+                && self.arena.matches_clean_prune_snapshot();
+            self.snapshot_verified = true;
+        }
+        self.clean_at_cap
+    }
+
+    #[inline]
+    fn ensure_capacity(&mut self, tick: u64) -> Result<bool, &'static str> {
+        if self.arena.strains.len() < STRAIN_CAP {
+            return Ok(true);
+        }
+        if self.check_clean_at_cap() {
+            return Ok(false);
+        }
+        self.try_prune_coalescent(tick)?;
+        Ok(self.arena.strains.len() < STRAIN_CAP)
+    }
+
+    #[inline]
+    fn mark_extant_transition(&mut self, id: u32, was_extant: bool, now_extant: bool) {
+        if was_extant == now_extant {
+            return;
+        }
+        self.dirty_state = true;
+        self.clean_at_cap = false;
+        self.snapshot_verified = true;
+        if was_extant && !now_extant {
+            self.unpruned_extinct_possible = Some(true);
+        } else if self.unpruned_extinct_possible != Some(true) {
+            self.unpruned_extinct_possible = None;
+        }
+        if let Some(f) = self.forest.as_mut() {
+            f.on_extant_changed(id, now_extant);
+        }
+    }
+
+    #[inline]
+    fn mark_insert(&mut self, id: u32, raw_parent_id: u32) {
+        self.dirty_state = true;
+        self.clean_at_cap = false;
+        self.snapshot_verified = true;
+        self.unpruned_extinct_possible = Some(true);
+        if let Some(f) = self.forest.as_mut() {
+            f.on_insert(id, raw_parent_id, false);
+        }
+    }
+
+    fn sync_clean_snapshot(&mut self) {
+        if !self.dirty_state {
+            return;
+        }
+        if self.arena.strains.len() < STRAIN_CAP {
+            self.arena.has_unpruned_extinct = Some(true);
+            self.arena.clean_prune_snapshot = None;
+        } else if self.clean_at_cap {
+            self.arena.has_unpruned_extinct = Some(false);
+            self.arena.clean_prune_snapshot = Some(
+                self.arena
+                    .strains
+                    .iter()
+                    .map(|(&id, s)| (id, s.parent_id, s.is_extant()))
+                    .collect(),
+            );
+        } else {
+            self.arena.has_unpruned_extinct = self.unpruned_extinct_possible;
+            self.arena.clean_prune_snapshot = None;
+        }
+        self.dirty_state = false;
+    }
+
+    /// Runs bounded incremental coalescent pruning over the active `ForestIndex`.
+    pub fn try_prune_coalescent(&mut self, tick: u64) -> Result<usize, &'static str> {
+        let n = self.arena.strains.len();
+        if n == 0 {
+            self.arena.has_unpruned_extinct = Some(true);
+            self.arena.clean_prune_snapshot = None;
+            self.forest = None;
+            self.clean_at_cap = false;
+            self.snapshot_verified = true;
+            self.dirty_state = false;
+            self.unpruned_extinct_possible = Some(true);
+            return Ok(0);
+        }
+        if n >= STRAIN_CAP && self.check_clean_at_cap() {
+            return Ok(0);
+        }
+
+        if self.forest.is_none() {
+            self.forest = Some(ForestIndex::build(&self.arena.strains));
+        }
+        if self.forest.as_ref().is_some_and(|f| f.out_of_order) {
+            let pruned = self.arena.try_prune_coalescent(tick)?;
+            self.clean_at_cap = self.arena.strains.len() >= STRAIN_CAP;
+            self.snapshot_verified = true;
+            self.dirty_state = false;
+            self.unpruned_extinct_possible = if self.clean_at_cap {
+                Some(false)
+            } else {
+                Some(true)
+            };
+            return Ok(pruned);
+        }
+
+        let forest = self.forest.as_mut().expect("forest built");
+        let phase1_count = forest.phase1_candidates.len();
+        let after_phase1 = n - phase1_count;
+        let do_phase2 =
+            after_phase1 > STRAIN_CAP / 2 && !forest.phase2_linear_candidates.is_empty();
+        let phase2_count = if do_phase2 {
+            forest.phase2_linear_candidates.len()
+        } else {
+            0
+        };
+        let total_to_prune = phase1_count + phase2_count;
+        let next_total_pruned = self
+            .arena
+            .total_pruned
+            .checked_add(total_to_prune as u64)
+            .ok_or("strain prune counter overflow")?;
+
+        let mut pruned = 0usize;
+        if phase1_count > 0 {
+            let p1_ids = std::mem::take(&mut forest.phase1_candidates);
+            for id in p1_ids {
+                if let Some(meta) = forest.nodes.remove(&id) {
+                    if let Some(pid) = meta.parent {
+                        if let Some(pnode) = forest.nodes.get_mut(&pid) {
+                            pnode.children.remove(&id);
+                        }
+                    }
+                }
+                if let Some(s) = self.arena.strains.remove(&id) {
+                    self.arena.push_archive(s, tick);
+                    pruned += 1;
+                }
+            }
+        }
+
+        if do_phase2 {
+            let frozen_linear = std::mem::take(&mut forest.phase2_linear_candidates);
+            let mut resolved_map: BTreeMap<u32, u32> = BTreeMap::new();
+            for &lid in &frozen_linear {
+                let orig_parent = self.arena.strains[&lid].parent_id;
+                let resolved_anc = resolved_map
+                    .get(&orig_parent)
+                    .copied()
+                    .unwrap_or(orig_parent);
+                resolved_map.insert(lid, resolved_anc);
+            }
+            for &lid in &frozen_linear {
+                let new_parent_id = resolved_map[&lid];
+                let children = forest.nodes[&lid].children.clone();
+                let new_parent_in_arena = new_parent_id != 0
+                    && forest.nodes.contains_key(&new_parent_id)
+                    && !frozen_linear.contains(&new_parent_id);
+                for cid in children {
+                    if let Some(cs) = self.arena.strains.get_mut(&cid) {
+                        cs.parent_id = new_parent_id;
+                    }
+                    if !frozen_linear.contains(&cid) {
+                        if let Some(cmeta) = forest.nodes.get_mut(&cid) {
+                            cmeta.parent = if new_parent_in_arena {
+                                Some(new_parent_id)
+                            } else {
+                                None
+                            };
+                        }
+                        if new_parent_in_arena {
+                            if let Some(pmeta) = forest.nodes.get_mut(&new_parent_id) {
+                                pmeta.children.insert(cid);
+                            }
+                        }
+                    }
+                }
+            }
+            for lid in frozen_linear {
+                if let Some(meta) = forest.nodes.remove(&lid) {
+                    if let Some(pid) = meta.parent {
+                        if let Some(pnode) = forest.nodes.get_mut(&pid) {
+                            pnode.children.remove(&lid);
+                        }
+                    }
+                }
+                if let Some(s) = self.arena.strains.remove(&lid) {
+                    self.arena.push_archive(s, tick);
+                    pruned += 1;
+                }
+            }
+        }
+
+        debug_assert_eq!(pruned, total_to_prune);
+        self.arena.total_pruned = next_total_pruned;
+        if self.arena.strains.len() < STRAIN_CAP {
+            self.clean_at_cap = false;
+            self.unpruned_extinct_possible = Some(true);
+        } else {
+            self.clean_at_cap = true;
+            self.unpruned_extinct_possible = Some(false);
+        }
+        self.snapshot_verified = true;
+        self.dirty_state = true;
+        Ok(pruned)
+    }
+
+    pub fn try_insert_excised(
+        &mut self,
+        tick: u64,
+        key: u64,
+        neutral_seq: u64,
+        cargo: [Option<GeneLocus>; 2],
+    ) -> Result<Option<u32>, &'static str> {
+        let next_spawned = self
+            .arena
+            .total_spawned
+            .checked_add(1)
+            .ok_or("strain spawn counter overflow")?;
+        if !self.ensure_capacity(tick)? {
+            self.arena.record_capacity_refusal(tick, 1);
+            return Ok(None);
+        }
+        let Some(id) = self.arena.alloc_id() else {
+            self.arena.record_capacity_refusal(tick, 1);
+            return Ok(None);
+        };
+        let strain = MobileStrain::new_excised(id, tick, key, neutral_seq, cargo);
+        self.arena.strains.insert(id, strain);
+        self.arena.peak_arena_occupancy = self
+            .arena
+            .peak_arena_occupancy
+            .max(self.arena.strains.len());
+        self.arena.total_spawned = next_spawned;
+        self.mark_insert(id, 0);
+        Ok(Some(id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_mutate_daughter(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        host_id: u64,
+        parent_id: u32,
+        host_genome: &Genome,
+        payload_enabled: bool,
+        package_prob: f64,
+        sub_salt: u64,
+    ) -> Result<u32, &'static str> {
+        let Some((parent, k_key, k_neu, cargo)) = self.arena.prepare_mutation_outcome(
+            seed,
+            tick,
+            host_id,
+            parent_id,
+            host_genome,
+            payload_enabled,
+            package_prob,
+            sub_salt,
+        ) else {
+            return Ok(parent_id);
+        };
+        let next_spawned = self
+            .arena
+            .total_spawned
+            .checked_add(1)
+            .ok_or("strain spawn counter overflow")?;
+        if !self.ensure_capacity(tick)? {
+            self.arena.record_capacity_refusal(tick, 2);
+            return Ok(parent_id);
+        }
+        let Some(new_id) = self.arena.alloc_id() else {
+            self.arena.record_capacity_refusal(tick, 2);
+            return Ok(parent_id);
+        };
+        let daughter = StrainArena::build_daughter_strain(
+            seed,
+            tick,
+            host_id,
+            new_id,
+            &parent,
+            k_key,
+            k_neu,
+            cargo,
+            sub_salt,
+        );
+        self.arena.strains.insert(new_id, daughter);
+        self.arena.peak_arena_occupancy = self
+            .arena
+            .peak_arena_occupancy
+            .max(self.arena.strains.len());
+        self.arena.total_spawned = next_spawned;
+        self.mark_insert(new_id, parent.id);
+        Ok(new_id)
+    }
+
+    #[inline]
+    pub fn add_field_mass(&mut self, id: u32, delta: i64) {
+        if let Some(s) = self.arena.strains.get_mut(&id) {
+            let was_extant = s.is_extant();
+            s.field_mass = s.field_mass.saturating_add(delta).max(0);
+            let now_extant = s.is_extant();
+            self.mark_extant_transition(id, was_extant, now_extant);
+        }
+    }
+
+    #[inline]
+    pub fn inc_active_hosts(&mut self, id: u32) {
+        if let Some(s) = self.arena.strains.get_mut(&id) {
+            let was_extant = s.is_extant();
+            s.active_hosts = s.active_hosts.saturating_add(1);
+            let now_extant = s.is_extant();
+            self.mark_extant_transition(id, was_extant, now_extant);
+        }
+    }
+
+    #[inline]
+    pub fn dec_active_hosts(&mut self, id: u32) {
+        if let Some(s) = self.arena.strains.get_mut(&id) {
+            let was_extant = s.is_extant();
+            s.active_hosts = s.active_hosts.saturating_sub(1);
+            let now_extant = s.is_extant();
+            self.mark_extant_transition(id, was_extant, now_extant);
+        }
+    }
+}
+
+impl Drop for PruneSession<'_> {
+    fn drop(&mut self) {
+        if !self.aborted {
+            self.sync_clean_snapshot();
+        }
+    }
+}
+
+impl StrainArenaAccess for PruneSession<'_> {
+    #[inline]
+    fn arena(&self) -> &StrainArena {
+        self.arena
+    }
+
+    #[inline]
+    fn access_mutate_daughter(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        host_id: u64,
+        parent_id: u32,
+        host_genome: &Genome,
+        payload_enabled: bool,
+        package_prob: f64,
+        sub_salt: u64,
+    ) -> Result<u32, &'static str> {
+        PruneSession::try_mutate_daughter(
+            self,
+            seed,
+            tick,
+            host_id,
+            parent_id,
+            host_genome,
+            payload_enabled,
+            package_prob,
+            sub_salt,
+        )
+    }
+
+    #[inline]
+    fn access_add_field_mass(&mut self, id: u32, delta: i64) {
+        PruneSession::add_field_mass(self, id, delta);
+    }
+
+    #[inline]
+    fn access_inc_active_hosts(&mut self, id: u32) {
+        PruneSession::inc_active_hosts(self, id);
+    }
+
+    #[inline]
+    fn access_dec_active_hosts(&mut self, id: u32) {
+        PruneSession::dec_active_hosts(self, id);
+    }
+
+    #[inline]
+    fn snapshot_arena(&self) -> StrainArena {
+        self.arena.clone()
+    }
+
+    #[inline]
+    fn restore_arena(&mut self, snap: StrainArena) {
+        *self.arena = snap;
+        self.forest = None;
+        self.snapshot_verified = false;
+        self.clean_at_cap = false;
+        self.dirty_state = false;
+        self.unpruned_extinct_possible = self.arena.has_unpruned_extinct_cached();
     }
 }

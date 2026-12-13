@@ -1773,6 +1773,479 @@ fn intern_legged_cache(lc: LeggedCache) -> std::sync::Arc<LeggedCache> {
     arc
 }
 
+#[inline(always)]
+fn mix_build_u64(h0: &mut u64, h1: &mut u64, x: u64) {
+    mix_u64_step(h0, x);
+    *h1 = h1.rotate_left(19) ^ h0.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+}
+
+const MECH_BUILD_MAX_INLINE_EDGES: usize = crate::development::MAX_EDGES;
+const MECH_BUILD_L1_SLOTS: usize = 64;
+const MECH_BUILD_L2_SHARDS: usize = 64;
+const MECH_BUILD_L2_SLOTS: usize = 16;
+const LEGGED_BUILD_L1_SLOTS: usize = 64;
+const LEGGED_BUILD_L2_SHARDS: usize = 64;
+const LEGGED_BUILD_L2_SLOTS: usize = 16;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MechBuildNodeKey {
+    parent: Option<u8>,
+    level: u8,
+    hydro: bool,
+    rest: [u64; 3],
+    axis: [u64; 3],
+    radius_bits: u64,
+    m_dv_bits: u64,
+    mass_bits: u64,
+    length_bits: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MechBuildKeyInline {
+    n: u8,
+    swim_pitched: bool,
+    n_edges: u8,
+    n_webs: u8,
+    rest_fwd_bits: u64,
+    nodes: [MechBuildNodeKey; INLINE_NODES],
+    edges: [[u8; 2]; MECH_BUILD_MAX_INLINE_EDGES],
+    webs: [[u8; 3]; INLINE_WEBS],
+}
+
+impl MechBuildKeyInline {
+    fn from_inputs(
+        m: &Mechanics,
+        g: &Graph,
+        n: usize,
+        swim_pitched: bool,
+        rest_fwd: f64,
+    ) -> Option<(Self, u64, u64)> {
+        if n == 0
+            || n > INLINE_NODES
+            || g.nodes.len() < n
+            || m.mass.len() < n
+            || m.lengths.len() < n
+        {
+            return None;
+        }
+        let mut key = Self {
+            n: n as u8,
+            swim_pitched,
+            n_edges: 0,
+            n_webs: 0,
+            rest_fwd_bits: rest_fwd.to_bits(),
+            nodes: [MechBuildNodeKey::default(); INLINE_NODES],
+            edges: [[0; 2]; MECH_BUILD_MAX_INLINE_EDGES],
+            webs: [[0; 3]; INLINE_WEBS],
+        };
+        let mut h0 = 0x243f_6a88_85a3_08d3u64;
+        let mut h1 = 0x1319_8a2e_0370_7344u64;
+        mix_build_u64(&mut h0, &mut h1, (n as u64) | (u64::from(swim_pitched) << 8));
+        mix_build_u64(&mut h0, &mut h1, key.rest_fwd_bits);
+        for i in 0..n {
+            let gn = &g.nodes[i];
+            let hydro = i > 0 && gn.tissue[tissue::HYDRO] > 0.20 && gn.mineral < 0.08;
+            let nk = MechBuildNodeKey {
+                parent: gn.parent,
+                level: gn.level,
+                hydro,
+                rest: [gn.rest[0].to_bits(), gn.rest[1].to_bits(), gn.rest[2].to_bits()],
+                axis: [gn.axis[0].to_bits(), gn.axis[1].to_bits(), gn.axis[2].to_bits()],
+                radius_bits: gn.radius_m.to_bits(),
+                m_dv_bits: gn.morphogen[1].to_bits(),
+                mass_bits: m.mass[i].to_bits(),
+                length_bits: m.lengths[i].to_bits(),
+            };
+            key.nodes[i] = nk;
+            let p_enc = nk.parent.map_or(255u64, u64::from);
+            mix_build_u64(
+                &mut h0,
+                &mut h1,
+                p_enc | (u64::from(nk.level) << 8) | (u64::from(hydro) << 16),
+            );
+            mix_build_u64(&mut h0, &mut h1, nk.rest[0]);
+            mix_build_u64(&mut h0, &mut h1, nk.rest[1]);
+            mix_build_u64(&mut h0, &mut h1, nk.rest[2]);
+            mix_build_u64(&mut h0, &mut h1, nk.axis[0]);
+            mix_build_u64(&mut h0, &mut h1, nk.axis[1]);
+            mix_build_u64(&mut h0, &mut h1, nk.axis[2]);
+            mix_build_u64(&mut h0, &mut h1, nk.radius_bits);
+            mix_build_u64(&mut h0, &mut h1, nk.m_dv_bits);
+            mix_build_u64(&mut h0, &mut h1, nk.mass_bits);
+            mix_build_u64(&mut h0, &mut h1, nk.length_bits);
+        }
+        let mut n_e = 0usize;
+        for &[u, v] in &g.edges {
+            if usize::from(u) < n && usize::from(v) < n {
+                if n_e >= MECH_BUILD_MAX_INLINE_EDGES {
+                    return None;
+                }
+                key.edges[n_e] = [u, v];
+                mix_build_u64(&mut h0, &mut h1, u64::from(u) | (u64::from(v) << 8));
+                n_e += 1;
+            }
+        }
+        key.n_edges = n_e as u8;
+        let mut n_w = 0usize;
+        for &[a, b, c] in &g.webs {
+            if usize::from(a) < n && usize::from(b) < n && usize::from(c) < n {
+                if n_w >= INLINE_WEBS {
+                    return None;
+                }
+                key.webs[n_w] = [a, b, c];
+                mix_build_u64(
+                    &mut h0,
+                    &mut h1,
+                    u64::from(a) | (u64::from(b) << 8) | (u64::from(c) << 16),
+                );
+                n_w += 1;
+            }
+        }
+        key.n_webs = n_w as u8;
+        mix_build_u64(&mut h0, &mut h1, u64::from(key.n_edges) | (u64::from(key.n_webs) << 8));
+        Some((key, h0, h1))
+    }
+}
+
+struct BuiltMechEntry {
+    hash_lo: u64,
+    hash_hi: u64,
+    key: MechBuildKeyInline,
+    geom: std::sync::Arc<MechGeomShared>,
+    nodes: std::sync::Arc<MechFluidNodes>,
+    inv_total_mass: f64,
+    n_hinges: usize,
+    hot_hinges: Vec<HotHinge>,
+}
+
+thread_local! {
+    static MECH_BUILD_L1: std::cell::RefCell<Box<[Option<std::sync::Arc<BuiltMechEntry>>; MECH_BUILD_L1_SLOTS]>> =
+        std::cell::RefCell::new(Box::new(std::array::from_fn(|_| None)));
+}
+
+fn mech_build_l2_shards(
+) -> &'static [std::sync::Mutex<Box<[Option<std::sync::Arc<BuiltMechEntry>>; MECH_BUILD_L2_SLOTS]>>;
+    MECH_BUILD_L2_SHARDS] {
+    static SHARDS: std::sync::OnceLock<
+        Box<[std::sync::Mutex<Box<[Option<std::sync::Arc<BuiltMechEntry>>; MECH_BUILD_L2_SLOTS]>>; MECH_BUILD_L2_SHARDS]>,
+    > = std::sync::OnceLock::new();
+    SHARDS.get_or_init(|| {
+        let v: Vec<_> = (0..MECH_BUILD_L2_SHARDS)
+            .map(|_| std::sync::Mutex::new(Box::new(std::array::from_fn(|_| None))))
+            .collect();
+        v.into_boxed_slice().try_into().ok().unwrap()
+    })
+}
+
+#[inline]
+fn lookup_built_mech(key: &MechBuildKeyInline, h_lo: u64, h_hi: u64) -> Option<std::sync::Arc<BuiltMechEntry>> {
+    let l1_slot = (h_lo as usize) & (MECH_BUILD_L1_SLOTS - 1);
+    if let Some(hit) = MECH_BUILD_L1.with(|cell| {
+        let tbl = cell.borrow();
+        tbl[l1_slot]
+            .as_ref()
+            .filter(|e| e.hash_lo == h_lo && e.hash_hi == h_hi && e.key == *key)
+            .cloned()
+    }) {
+        return Some(hit);
+    }
+    let shard = (h_lo as usize) & (MECH_BUILD_L2_SHARDS - 1);
+    let l2_slot = ((h_lo >> 6) as usize) & (MECH_BUILD_L2_SLOTS - 1);
+    let hit = if let Ok(tbl) = mech_build_l2_shards()[shard].lock() {
+        tbl[l2_slot]
+            .as_ref()
+            .filter(|e| e.hash_lo == h_lo && e.hash_hi == h_hi && e.key == *key)
+            .cloned()
+    } else {
+        None
+    };
+    if let Some(ref entry) = hit {
+        MECH_BUILD_L1.with(|cell| {
+            cell.borrow_mut()[l1_slot] = Some(std::sync::Arc::clone(entry));
+        });
+    }
+    hit
+}
+
+#[cold]
+fn store_built_mech(entry: std::sync::Arc<BuiltMechEntry>) {
+    let h_lo = entry.hash_lo;
+    let l1_slot = (h_lo as usize) & (MECH_BUILD_L1_SLOTS - 1);
+    let shard = (h_lo as usize) & (MECH_BUILD_L2_SHARDS - 1);
+    let l2_slot = ((h_lo >> 6) as usize) & (MECH_BUILD_L2_SLOTS - 1);
+    if let Ok(mut tbl) = mech_build_l2_shards()[shard].lock() {
+        tbl[l2_slot] = Some(std::sync::Arc::clone(&entry));
+    }
+    MECH_BUILD_L1.with(|cell| {
+        cell.borrow_mut()[l1_slot] = Some(entry);
+    });
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LeggedBuildNodeKey {
+    parent: Option<u8>,
+    rest: [u64; 3],
+    m_dv_bits: u64,
+    radius_bits: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LeggedBuildKeyInline {
+    n: u8,
+    pitched: bool,
+    has_active_web: bool,
+    rest_fwd_bits: u64,
+    nodes: [LeggedBuildNodeKey; INLINE_NODES],
+}
+
+impl LeggedBuildKeyInline {
+    fn from_inputs(
+        g: &Graph,
+        n: usize,
+        rest_fwd: f64,
+        pitched: bool,
+    ) -> Option<(Self, u64, u64)> {
+        if n == 0 || n > INLINE_NODES || g.nodes.len() < n {
+            return None;
+        }
+        let has_active_web = has_active_webs(g, n);
+        let mut key = Self {
+            n: n as u8,
+            pitched,
+            has_active_web,
+            rest_fwd_bits: rest_fwd.to_bits(),
+            nodes: [LeggedBuildNodeKey::default(); INLINE_NODES],
+        };
+        let mut h0 = 0x9e37_79b9_7f4a_7c15u64;
+        let mut h1 = 0xbf58_476d_1ce4_e5b9u64;
+        mix_build_u64(
+            &mut h0,
+            &mut h1,
+            (n as u64) | (u64::from(pitched) << 8) | (u64::from(has_active_web) << 9),
+        );
+        mix_build_u64(&mut h0, &mut h1, key.rest_fwd_bits);
+        for i in 0..n {
+            let gn = &g.nodes[i];
+            let nk = LeggedBuildNodeKey {
+                parent: gn.parent,
+                rest: [gn.rest[0].to_bits(), gn.rest[1].to_bits(), gn.rest[2].to_bits()],
+                m_dv_bits: gn.morphogen[1].to_bits(),
+                radius_bits: gn.radius_m.to_bits(),
+            };
+            key.nodes[i] = nk;
+            let p_enc = nk.parent.map_or(255u64, u64::from);
+            mix_build_u64(&mut h0, &mut h1, p_enc);
+            mix_build_u64(&mut h0, &mut h1, nk.rest[0]);
+            mix_build_u64(&mut h0, &mut h1, nk.rest[1]);
+            mix_build_u64(&mut h0, &mut h1, nk.rest[2]);
+            mix_build_u64(&mut h0, &mut h1, nk.m_dv_bits);
+            mix_build_u64(&mut h0, &mut h1, nk.radius_bits);
+        }
+        Some((key, h0, h1))
+    }
+}
+
+struct BuiltLeggedEntry {
+    hash_lo: u64,
+    hash_hi: u64,
+    key: LeggedBuildKeyInline,
+    legged_state: u8,
+    legged_quad_key: u32,
+    legged_quad_sig: u64,
+    legged: std::sync::Arc<LeggedCache>,
+}
+
+thread_local! {
+    static LEGGED_BUILD_L1: std::cell::RefCell<Box<[Option<std::sync::Arc<BuiltLeggedEntry>>; LEGGED_BUILD_L1_SLOTS]>> =
+        std::cell::RefCell::new(Box::new(std::array::from_fn(|_| None)));
+}
+
+fn legged_build_l2_shards(
+) -> &'static [std::sync::Mutex<Box<[Option<std::sync::Arc<BuiltLeggedEntry>>; LEGGED_BUILD_L2_SLOTS]>>;
+    LEGGED_BUILD_L2_SHARDS] {
+    static SHARDS: std::sync::OnceLock<
+        Box<[std::sync::Mutex<Box<[Option<std::sync::Arc<BuiltLeggedEntry>>; LEGGED_BUILD_L2_SLOTS]>>; LEGGED_BUILD_L2_SHARDS]>,
+    > = std::sync::OnceLock::new();
+    SHARDS.get_or_init(|| {
+        let v: Vec<_> = (0..LEGGED_BUILD_L2_SHARDS)
+            .map(|_| std::sync::Mutex::new(Box::new(std::array::from_fn(|_| None))))
+            .collect();
+        v.into_boxed_slice().try_into().ok().unwrap()
+    })
+}
+
+#[inline]
+fn lookup_built_legged(
+    key: &LeggedBuildKeyInline,
+    h_lo: u64,
+    h_hi: u64,
+) -> Option<std::sync::Arc<BuiltLeggedEntry>> {
+    let l1_slot = (h_lo as usize) & (LEGGED_BUILD_L1_SLOTS - 1);
+    if let Some(hit) = LEGGED_BUILD_L1.with(|cell| {
+        let tbl = cell.borrow();
+        tbl[l1_slot]
+            .as_ref()
+            .filter(|e| e.hash_lo == h_lo && e.hash_hi == h_hi && e.key == *key)
+            .cloned()
+    }) {
+        return Some(hit);
+    }
+    let shard = (h_lo as usize) & (LEGGED_BUILD_L2_SHARDS - 1);
+    let l2_slot = ((h_lo >> 6) as usize) & (LEGGED_BUILD_L2_SLOTS - 1);
+    let hit = if let Ok(tbl) = legged_build_l2_shards()[shard].lock() {
+        tbl[l2_slot]
+            .as_ref()
+            .filter(|e| e.hash_lo == h_lo && e.hash_hi == h_hi && e.key == *key)
+            .cloned()
+    } else {
+        None
+    };
+    if let Some(ref entry) = hit {
+        LEGGED_BUILD_L1.with(|cell| {
+            cell.borrow_mut()[l1_slot] = Some(std::sync::Arc::clone(entry));
+        });
+    }
+    hit
+}
+
+#[cold]
+fn store_built_legged(entry: std::sync::Arc<BuiltLeggedEntry>) {
+    let h_lo = entry.hash_lo;
+    let l1_slot = (h_lo as usize) & (LEGGED_BUILD_L1_SLOTS - 1);
+    let shard = (h_lo as usize) & (LEGGED_BUILD_L2_SHARDS - 1);
+    let l2_slot = ((h_lo >> 6) as usize) & (LEGGED_BUILD_L2_SLOTS - 1);
+    if let Ok(mut tbl) = legged_build_l2_shards()[shard].lock() {
+        tbl[l2_slot] = Some(std::sync::Arc::clone(&entry));
+    }
+    LEGGED_BUILD_L1.with(|cell| {
+        cell.borrow_mut()[l1_slot] = Some(entry);
+    });
+}
+
+const LEGGED_MASS_L1_SLOTS: usize = 64;
+const LEGGED_MASS_L2_SHARDS: usize = 64;
+const LEGGED_MASS_L2_SLOTS: usize = 16;
+
+struct BuiltLeggedMassEntry {
+    hash_lo: u64,
+    hash_hi: u64,
+    base_arc: std::sync::Arc<LeggedCache>,
+    n: u8,
+    parents: [u8; INLINE_NODES],
+    mass_bits: [u64; INLINE_NODES],
+    legged: std::sync::Arc<LeggedCache>,
+}
+
+thread_local! {
+    static LEGGED_MASS_L1: std::cell::RefCell<Box<[Option<std::sync::Arc<BuiltLeggedMassEntry>>; LEGGED_MASS_L1_SLOTS]>> =
+        std::cell::RefCell::new(Box::new(std::array::from_fn(|_| None)));
+}
+
+fn legged_mass_l2_shards(
+) -> &'static [std::sync::Mutex<Box<[Option<std::sync::Arc<BuiltLeggedMassEntry>>; LEGGED_MASS_L2_SLOTS]>>;
+    LEGGED_MASS_L2_SHARDS] {
+    static SHARDS: std::sync::OnceLock<
+        Box<[std::sync::Mutex<Box<[Option<std::sync::Arc<BuiltLeggedMassEntry>>; LEGGED_MASS_L2_SLOTS]>>; LEGGED_MASS_L2_SHARDS]>,
+    > = std::sync::OnceLock::new();
+    SHARDS.get_or_init(|| {
+        let v: Vec<_> = (0..LEGGED_MASS_L2_SHARDS)
+            .map(|_| std::sync::Mutex::new(Box::new(std::array::from_fn(|_| None))))
+            .collect();
+        v.into_boxed_slice().try_into().ok().unwrap()
+    })
+}
+
+#[inline]
+fn legged_mass_key_hash(
+    base_arc: &std::sync::Arc<LeggedCache>,
+    n: usize,
+    hot_nodes: &[HotNode],
+    mass: &[f64],
+) -> ([u8; INLINE_NODES], [u64; INLINE_NODES], u64, u64) {
+    let mut parents = [0u8; INLINE_NODES];
+    let mut mass_bits = [0u64; INLINE_NODES];
+    let mut h0 = 0x510e_527f_ade6_82d1u64;
+    let mut h1 = 0x9b05_688c_2b3e_6c1fu64;
+    let base_ptr = std::sync::Arc::as_ptr(base_arc) as usize as u64;
+    mix_build_u64(&mut h0, &mut h1, base_ptr);
+    mix_build_u64(&mut h0, &mut h1, n as u64);
+    for i in 0..n {
+        let p = hot_nodes[i].parent;
+        let mb = mass[i].to_bits();
+        parents[i] = p;
+        mass_bits[i] = mb;
+        mix_build_u64(&mut h0, &mut h1, u64::from(p));
+        mix_build_u64(&mut h0, &mut h1, mb);
+    }
+    (parents, mass_bits, h0, h1)
+}
+
+#[inline]
+fn lookup_legged_mass(
+    base_arc: &std::sync::Arc<LeggedCache>,
+    n: usize,
+    parents: &[u8; INLINE_NODES],
+    mass_bits: &[u64; INLINE_NODES],
+    h_lo: u64,
+    h_hi: u64,
+) -> Option<std::sync::Arc<LeggedCache>> {
+    let l1_slot = (h_lo as usize) & (LEGGED_MASS_L1_SLOTS - 1);
+    if let Some(hit) = LEGGED_MASS_L1.with(|cell| {
+        let tbl = cell.borrow();
+        tbl[l1_slot]
+            .as_ref()
+            .filter(|e| {
+                e.hash_lo == h_lo
+                    && e.hash_hi == h_hi
+                    && usize::from(e.n) == n
+                    && std::sync::Arc::ptr_eq(&e.base_arc, base_arc)
+                    && e.parents[..n] == parents[..n]
+                    && e.mass_bits[..n] == mass_bits[..n]
+            })
+            .map(|e| std::sync::Arc::clone(&e.legged))
+    }) {
+        return Some(hit);
+    }
+    let shard = (h_lo as usize) & (LEGGED_MASS_L2_SHARDS - 1);
+    let l2_slot = ((h_lo >> 6) as usize) & (LEGGED_MASS_L2_SLOTS - 1);
+    let hit = if let Ok(tbl) = legged_mass_l2_shards()[shard].lock() {
+        tbl[l2_slot]
+            .as_ref()
+            .filter(|e| {
+                e.hash_lo == h_lo
+                    && e.hash_hi == h_hi
+                    && usize::from(e.n) == n
+                    && std::sync::Arc::ptr_eq(&e.base_arc, base_arc)
+                    && e.parents[..n] == parents[..n]
+                    && e.mass_bits[..n] == mass_bits[..n]
+            })
+            .cloned()
+    } else {
+        None
+    };
+    if let Some(ref entry) = hit {
+        LEGGED_MASS_L1.with(|cell| {
+            cell.borrow_mut()[l1_slot] = Some(std::sync::Arc::clone(entry));
+        });
+        return Some(std::sync::Arc::clone(&entry.legged));
+    }
+    None
+}
+
+#[cold]
+fn store_legged_mass(entry: std::sync::Arc<BuiltLeggedMassEntry>) {
+    let h_lo = entry.hash_lo;
+    let l1_slot = (h_lo as usize) & (LEGGED_MASS_L1_SLOTS - 1);
+    let shard = (h_lo as usize) & (LEGGED_MASS_L2_SHARDS - 1);
+    let l2_slot = ((h_lo >> 6) as usize) & (LEGGED_MASS_L2_SLOTS - 1);
+    if let Ok(mut tbl) = legged_mass_l2_shards()[shard].lock() {
+        tbl[l2_slot] = Some(std::sync::Arc::clone(&entry));
+    }
+    LEGGED_MASS_L1.with(|cell| {
+        cell.borrow_mut()[l1_slot] = Some(entry);
+    });
+}
+
 fn empty_mech_geom_arc() -> std::sync::Arc<MechGeomShared> {
     static EMPTY: std::sync::OnceLock<std::sync::Arc<MechGeomShared>> = std::sync::OnceLock::new();
     std::sync::Arc::clone(EMPTY.get_or_init(|| std::sync::Arc::new(MechGeomShared::default())))
@@ -7618,17 +8091,52 @@ impl Mechanics {
     #[inline]
     fn populate_legged_cache(cache: &mut MechanicsCache, g: &Graph, n: usize, pitched: bool) {
         if cache.legged.is_none() {
+            let bkey_opt = LeggedBuildKeyInline::from_inputs(g, n, cache.geom.rest_fwd, pitched);
+            if let Some((ref bkey, h_lo, h_hi)) = bkey_opt {
+                if let Some(hit) = lookup_built_legged(bkey, h_lo, h_hi) {
+                    cache.legged_quad_key = hit.legged_quad_key;
+                    cache.legged_quad_sig = hit.legged_quad_sig;
+                    cache.legged_state = hit.legged_state;
+                    cache.legged = Some(std::sync::Arc::clone(&hit.legged));
+                    return;
+                }
+            }
             let lc = Self::build_legged_cache(g, n, cache.geom.rest_fwd, pitched);
-            cache.legged_quad_key = lc.quad_key;
-            cache.legged_quad_sig = lc.quad_sig;
-            cache.legged_state = if !lc.active_gait {
+            let legged_quad_key = lc.quad_key;
+            let legged_quad_sig = lc.quad_sig;
+            let legged_state = if !lc.active_gait {
                 1
             } else if lc.quad_key != u32::MAX && usize::from(lc.m_non_anc) <= MAX_NON_ANC {
                 3
             } else {
                 2
             };
-            cache.legged = Some(intern_legged_cache(lc));
+            let arc = intern_legged_cache(lc);
+            cache.legged_quad_key = legged_quad_key;
+            cache.legged_quad_sig = legged_quad_sig;
+            cache.legged_state = legged_state;
+            cache.legged = Some(std::sync::Arc::clone(&arc));
+            if let Some((bkey, h_lo, h_hi)) = bkey_opt {
+                store_built_legged(std::sync::Arc::new(BuiltLeggedEntry {
+                    hash_lo: h_lo,
+                    hash_hi: h_hi,
+                    key: bkey,
+                    legged_state,
+                    legged_quad_key,
+                    legged_quad_sig,
+                    legged: arc,
+                }));
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub(crate) fn prefetch_dispatch_t0(&self) {
+        unsafe {
+            core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(
+                (&self.dispatch_fast as *const DispatchFastCache) as *const i8,
+            );
         }
     }
 
@@ -7643,10 +8151,16 @@ impl Mechanics {
             && n <= INLINE_NODES
             && self.radii.len() >= n_cl
             && (0..n_cl).all(|i| self.radii[i].to_bits() == c.geom.r0_inline[i].to_bits());
+        let hot = c.hot_nodes_slice();
+        let hydro_nonhydro_eq_r0 = c.geom.any_hydro
+            && n <= INLINE_NODES
+            && self.radii.len() >= n_cl
+            && (0..n_cl).all(|i| hot[i].is_hydro || self.radii[i].to_bits() == c.geom.r0_inline[i].to_bits());
         let pel_flags = u8::from(c.geom.n_webs > 0)
             | (u8::from(c.geom.any_hydro) << 1)
             | (u8::from(c.geom.pair_key_base != u32::MAX) << 2)
-            | (u8::from(radii_eq_r0) << 3);
+            | (u8::from(radii_eq_r0) << 3)
+            | (u8::from(hydro_nonhydro_eq_r0) << 4);
         self.dispatch_fast = DispatchFastCache {
             key: c.key,
             legged_state: c.legged_state,
@@ -7662,8 +8176,29 @@ impl Mechanics {
     fn ensure_legged_cache(&mut self, g: &Graph, n: usize) {
         let pitched = self.swim_pitched;
         self.ensure_cache(g, n);
+        let mass_slice = if self.mass.len() >= n {
+            Some(&self.mass[..n])
+        } else {
+            None
+        };
         if let Some(cache) = self.cache.as_deref_mut() {
             Self::populate_legged_cache(cache, g, n, pitched);
+            if let Some(mass) = mass_slice {
+                let need_mass = cache.legged.as_deref().is_some_and(|lc| {
+                    lc.active_gait
+                        && if lc.inline_valid && usize::from(lc.n_cached) == n {
+                            (0..n).any(|i| lc.cached_mass_bits_inline[i] != mass[i].to_bits())
+                        } else if n <= INLINE_NODES && usize::from(lc.m_non_anc) <= MAX_NON_ANC {
+                            true
+                        } else {
+                            lc.cached_mass_bits.len() != n
+                                || (0..n).any(|i| lc.cached_mass_bits[i] != mass[i].to_bits())
+                        }
+                });
+                if need_mass {
+                    Self::refresh_legged_mass_cold(cache, mass, n);
+                }
+            }
         }
         self.sync_dispatch_fast();
     }
@@ -7848,6 +8383,34 @@ impl Mechanics {
     fn rebuild_cache(&mut self, g: &Graph, n: usize, key: CacheKey) {
         let rest_fwd = self.rest_forward_angle(g);
         let swim_pitched = self.swim_pitched;
+        let build_key_opt = MechBuildKeyInline::from_inputs(self, g, n, swim_pitched, rest_fwd);
+        if let Some((ref bkey, h_lo, h_hi)) = build_key_opt {
+            if let Some(hit) = lookup_built_mech(bkey, h_lo, h_hi) {
+                let c: &mut MechanicsCache = self
+                    .cache
+                    .get_or_insert_with(|| Box::new(MechanicsCache::default()))
+                    .as_mut();
+                c.key = key;
+                c.n = n;
+                c.n_hinges = hit.n_hinges;
+                c.yaw_valid = false;
+                c.last_yaw = None;
+                c.last_cy = 1.0;
+                c.last_sy = 0.0;
+                c.last_rot = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+                c.legged_quad_key = u32::MAX;
+                c.legged_quad_sig = 0;
+                c.legged_state = 0;
+                c.legged = None;
+                c.inv_total_mass = hit.inv_total_mass;
+                c.geom = std::sync::Arc::clone(&hit.geom);
+                c.nodes = std::sync::Arc::clone(&hit.nodes);
+                c.hot_hinges.clear();
+                c.hot_hinges.extend_from_slice(&hit.hot_hinges);
+                self.sync_dispatch_fast();
+                return;
+            }
+        }
         let c: &mut MechanicsCache = self
             .cache
             .get_or_insert_with(|| Box::new(MechanicsCache::default()))
@@ -8540,6 +9103,18 @@ impl Mechanics {
             Err(a) => (*a).clone(),
         };
         c.nodes = intern_mech_fluid(nodes_owned);
+        if let Some((bkey, h_lo, h_hi)) = build_key_opt {
+            store_built_mech(std::sync::Arc::new(BuiltMechEntry {
+                hash_lo: h_lo,
+                hash_hi: h_hi,
+                key: bkey,
+                geom: std::sync::Arc::clone(&c.geom),
+                nodes: std::sync::Arc::clone(&c.nodes),
+                inv_total_mass: c.inv_total_mass,
+                n_hinges: c.n_hinges,
+                hot_hinges: c.hot_hinges.clone(),
+            }));
+        }
         self.sync_dispatch_fast();
     }
 
@@ -15221,6 +15796,11 @@ impl Mechanics {
                             debug_assert_eq!(res, self.pelagic_pair_keys(g, n, ground_z_m, sea_level_m));
                             return res;
                         }
+                        if (df.pel_flags & 16) != 0 && all_sub_valid {
+                            let res = Some((df.pair_key_base | nf_bit, df.topo_sig));
+                            debug_assert_eq!(res, self.pelagic_pair_keys(g, n, ground_z_m, sea_level_m));
+                            return res;
+                        }
                     }
                 }
             }
@@ -21515,6 +22095,39 @@ impl Mechanics {
         let Some(arc) = cache.legged.take() else {
             return;
         };
+        let m_non_anc = usize::from(arc.m_non_anc);
+        if n <= INLINE_NODES && m_non_anc <= MAX_NON_ANC && mass.len() >= n {
+            let nd = &*cache.nodes;
+            let hot_nodes = if nd.n <= INLINE_NODES {
+                &nd.hot_nodes_inline[..nd.n]
+            } else {
+                &nd.hot_nodes_overflow
+            };
+            if hot_nodes.len() >= n {
+                let (parents, mass_bits, h_lo, h_hi) =
+                    legged_mass_key_hash(&arc, n, hot_nodes, mass);
+                if let Some(hit) =
+                    lookup_legged_mass(&arc, n, &parents, &mass_bits, h_lo, h_hi)
+                {
+                    cache.legged = Some(hit);
+                    return;
+                }
+                let mut lc = (*arc).clone();
+                Self::refresh_legged_mass_cache(&mut lc, hot_nodes, mass, n);
+                let built = std::sync::Arc::new(lc);
+                store_legged_mass(std::sync::Arc::new(BuiltLeggedMassEntry {
+                    hash_lo: h_lo,
+                    hash_hi: h_hi,
+                    base_arc: arc,
+                    n: n as u8,
+                    parents,
+                    mass_bits,
+                    legged: std::sync::Arc::clone(&built),
+                }));
+                cache.legged = Some(built);
+                return;
+            }
+        }
         let mut lc = std::sync::Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone());
         {
             let nd = &*cache.nodes;
@@ -38126,5 +38739,332 @@ mod tests {
         let cold_after_edit = m_cold.single_medium_pair_keys(&g, n, 0.0, 0.0, 0.8, 9.81);
         assert_eq!(warm_after_edit, cold_after_edit);
         assert_eq!(warm_after_edit, cold_base);
+    }
+
+    #[test]
+    fn fb_induced_floor_mixed_lanes_0ulp() {
+        let mut saw_avx2_mixed_no_web = false;
+        let mut saw_avx2_mixed_web = false;
+        for webbed in [false, true] {
+            for &ground_mu in &[0.0f64, 0.6] {
+                for n in 2usize..=8 {
+                    if webbed && n < 3 {
+                        continue;
+                    }
+                    let mut g = make_m3c2b_3d_graph(n);
+                    if webbed {
+                        g.webs.push([0, 1, 2]);
+                    }
+                    let mut env = fluid_env(1025.0, 1.0e-3, [0.0, 0.0, 0.0]);
+                    if !webbed && ground_mu > 0.0 {
+                        // `!HAS_WEBS` non-zero Coulomb ground friction runs via aerial/land lane (`gz >= sea`).
+                        env.air = MediumProps::air(1.225);
+                        env.sea_level_m = -5.0;
+                    } else {
+                        env.sea_level_m = 5.0;
+                    }
+                    env.ground_z_m = -2.0;
+                    env.ground_mu = ground_mu;
+                    env.gravity_ms2 = 9.81;
+
+                    // Mix 4 distinct bed states in one quad (`!USE_PLANAR`, `n = 2..8`):
+                    //   lane 0: near_floor (`old_pz <= z_floor + 1e-6`, touching bed)
+                    //   lane 1: free-swimming/flying well above bed (`z = -1.5`)
+                    //   lane 2: predicted-grounded (`old_pz = z_floor + 3e-5` with `vz = -0.15 m/s`)
+                    //   lane 3: substep-induced bed crossing (lowest node starts above `z_floor`
+                    //           with upward `dpf_z`, while node 1 compresses toward it so XPBD pushes
+                    //           the lowest node below `z_floor` inside substep 0 -> in-SIMD retry!)
+                    let ms = std::array::from_fn(|l| {
+                        let base_z = match l {
+                            0 => -1.981,
+                            1 => -1.500,
+                            2 => -1.9808,
+                            _ => -1.980,
+                        };
+                        let mut m = make_m3c2b_body(&g, n, [0.0, 0.0, base_z], 0.17 * (l as f64));
+                        let mut min_bot = f64::INFINITY;
+                        let mut min_idx = 0usize;
+                        for i in 0..n {
+                            let bot = m.pos[i][2] - m.radii[i];
+                            if bot < min_bot {
+                                min_bot = bot;
+                                min_idx = i;
+                            }
+                        }
+                        match l {
+                            0 => {
+                                // Shift so lowest node sits 0.2 um above ground -> `near_floor = true`.
+                                let dz = (-2.0 + 2.0e-7) - min_bot;
+                                for i in 0..n {
+                                    m.pos[i][2] += dz;
+                                }
+                            }
+                            2 => {
+                                // 30 um above ground (`!near_floor`), downward velocity crosses in prediction.
+                                let dz = (-2.0 + 3.0e-5) - min_bot;
+                                for i in 0..n {
+                                    m.pos[i][2] += dz;
+                                }
+                                m.set_velocity_all([0.04, -0.02, -0.15]);
+                            }
+                            3 => {
+                                // Lowest node sits 15 um above ground (`>= gz + r`, `!near_floor`) with
+                                // small upward velocity so `old_pz + dpf_z >= z_floor`, while moving a
+                                // higher neighbor closer along z compresses the edge and pushes `min_idx` down.
+                                let dz = (-2.0 + 1.5e-5) - min_bot;
+                                for i in 0..n {
+                                    m.pos[i][2] += dz;
+                                }
+                                let other = if min_idx == 0 { 1 } else { 0 };
+                                m.pos[other][2] -= 0.004 * (m.pos[other][2] - m.pos[min_idx][2]).signum().max(0.0);
+                                if m.pos[other][2] - m.radii[other] < -2.0 + 1.0e-5 {
+                                    m.pos[other][2] = -2.0 + m.radii[other] + 2.0e-5;
+                                }
+                                m.set_velocity_all([0.0, 0.0, 0.05]);
+                            }
+                            _ => {
+                                m.set_velocity_all([0.05, 0.0, 0.0]);
+                            }
+                        }
+                        m
+                    });
+
+                    let cpgs = [[0.45, -0.35, 0.25, -0.15, 0.1, 0.0, 0.0, 0.0]; 4];
+                    let scales = [0.7, 0.5, 0.65, 0.55];
+                    let turns = [0.1, -0.1, 0.05, -0.05];
+                    let label = format!("fb_mixed_gnd_n{}_w{}_mu{}", n, webbed as u8, ground_mu);
+                    let sum = assert_proto3_pair_and_quad_0ulp_detailed(
+                        &label,
+                        [&g, &g, &g, &g],
+                        ms,
+                        [&env, &env, &env, &env],
+                        cpgs,
+                        scales,
+                        turns,
+                        4,
+                        true,
+                    );
+                    assert!(
+                        sum.p_hits > 0,
+                        "{label}: expected nonzero SSE2 pair hits on mixed-ground batch"
+                    );
+                    #[cfg(target_arch = "x86_64")]
+                    if crate::simd4::avx2_available() {
+                        assert!(
+                            sum.q_hits > 0,
+                            "{label}: expected nonzero AVX2 quad hits on mixed-ground batch"
+                        );
+                        assert_eq!(
+                            sum.t0_general_lanes, 0,
+                            "{label}: tick-0 mixed grounded/induced lanes must stay in AVX2 with 0 general fallbacks"
+                        );
+                        assert_eq!(
+                            sum.q_general_fb, 0,
+                            "{label}: expected 0 general fallbacks across all 4 ticks on mixed-ground batch"
+                        );
+                        if webbed {
+                            saw_avx2_mixed_web = true;
+                        } else {
+                            saw_avx2_mixed_no_web = true;
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if crate::simd4::avx2_available() {
+            assert!(
+                saw_avx2_mixed_no_web && saw_avx2_mixed_web,
+                "must exercise both non-webbed and webbed AVX2 mixed-ground/induced paths"
+            );
+        }
+    }
+
+    #[test]
+    fn mech_and_legged_build_memo_bit_exact() {
+        let mut g_leg = make_m3c2b_3d_graph(8);
+        g_leg.nodes[0].morphogen[1] = 0.0;
+        g_leg.nodes[1].morphogen[1] = 0.0;
+        g_leg.nodes[2].morphogen[1] = 0.0;
+        for (idx, mv) in [0.4, -0.4, 0.4, -0.4, 0.4].iter().enumerate() {
+            let ni = 3 + idx;
+            g_leg.nodes[ni].parent = Some((idx % 3) as u8);
+            g_leg.nodes[ni].morphogen[1] = *mv;
+        }
+        let g_pel = crate::development::develop(
+            &crate::development::anguilliform_swimmer_fixture(),
+            1.0,
+            0.0,
+        );
+        for &n in &[6usize, 7, 8] {
+            for (label, g_base) in [("legged", &g_leg), ("pelagic", &g_pel)] {
+                let n_use = n.min(g_base.nodes.len());
+                if n_use < 5 && label == "legged" {
+                    continue;
+                }
+                let mut m1 = Mechanics::from_graph(g_base, [0.0, 0.0, 0.0]);
+                m1.cache = None;
+                let k_before = CacheKey {
+                    n: n_use as u8,
+                    swim_pitched: m1.swim_pitched,
+                    revision: g_base.revision,
+                    nodes_len: g_base.nodes.len().min(u16::MAX as usize) as u16,
+                    edges_len: g_base.edges.len().min(u16::MAX as usize) as u16,
+                    webs_len: g_base.webs.len().min(u16::MAX as usize) as u16,
+                };
+                m1.rebuild_cache(g_base, n_use, k_before);
+                let _ = m1.legged_dispatch_info(g_base, n_use);
+
+                let mut m2 = Mechanics::from_graph(g_base, [0.0, 0.0, 0.0]);
+                m2.cache = None;
+                m2.rebuild_cache(g_base, n_use, k_before);
+                let _ = m2.legged_dispatch_info(g_base, n_use);
+
+                let c1 = m1.cache.as_deref().unwrap();
+                let c2 = m2.cache.as_deref().unwrap();
+                assert_eq!(c1.n_hinges, c2.n_hinges, "{label} n={n_use}");
+                assert_eq!(c1.inv_total_mass.to_bits(), c2.inv_total_mass.to_bits(), "{label} n={n_use}");
+                assert_eq!(c1.geom.topo_sig_128, c2.geom.topo_sig_128, "{label} n={n_use}");
+                assert_eq!(c1.geom.pair_key_base, c2.geom.pair_key_base, "{label} n={n_use}");
+                assert_eq!(c1.hot_hinges.len(), c2.hot_hinges.len(), "{label} n={n_use}");
+                for (h1, h2) in c1.hot_hinges.iter().zip(c2.hot_hinges.iter()) {
+                    assert_eq!(h1.target.to_bits(), h2.target.to_bits());
+                    assert_eq!(h1.jacobi_w.to_bits(), h2.jacobi_w.to_bits());
+                    assert_eq!((h1.a, h1.b, h1.c, h1.unsigned_3d), (h2.a, h2.b, h2.c, h2.unsigned_3d));
+                }
+                assert_eq!(c1.legged_state, c2.legged_state, "{label} n={n_use}");
+                assert_eq!(c1.legged_quad_key, c2.legged_quad_key, "{label} n={n_use}");
+                assert_eq!(c1.legged_quad_sig, c2.legged_quad_sig, "{label} n={n_use}");
+                match (&c1.legged, &c2.legged) {
+                    (Some(l1), Some(l2)) => assert!(legged_cache_eq_bits(l1, l2)),
+                    (None, None) => {}
+                    _ => panic!("{label} n={n_use} legged presence mismatch"),
+                }
+            }
+        }
+        // Verify 1-bit mutation in mass / lengths / morphogen[1] / edges / webs causes miss & updates output.
+        let mut g_mut = g_pel.clone();
+        let n_p = g_mut.nodes.len().min(INLINE_NODES);
+        let mut m_ref = Mechanics::from_graph(&g_mut, [0.0; 3]);
+        m_ref.ensure_cache(&g_mut, n_p);
+        let mass_orig = m_ref.mass[0];
+
+        let mut m_mass = Mechanics::from_graph(&g_mut, [0.0; 3]);
+        m_mass.mass[0] = mass_orig * 1.5;
+        m_mass.ensure_cache(&g_mut, n_p);
+        assert_ne!(
+            m_ref.cache.as_deref().unwrap().inv_total_mass.to_bits(),
+            m_mass.cache.as_deref().unwrap().inv_total_mass.to_bits()
+        );
+
+        let mut m_len = Mechanics::from_graph(&g_mut, [0.0; 3]);
+        m_len.lengths[1] *= 1.5;
+        m_len.ensure_cache(&g_mut, n_p);
+        assert_ne!(
+            m_ref.cache.as_deref().unwrap().cold_nodes_slice()[1].rest_len.to_bits(),
+            m_len.cache.as_deref().unwrap().cold_nodes_slice()[1].rest_len.to_bits()
+        );
+
+        let mut g_mdv = g_leg.clone();
+        g_mdv.revision += 1;
+        g_mdv.nodes[3].morphogen[1] = 0.05;
+        let mut m_mdv = Mechanics::from_graph(&g_mdv, [0.0; 3]);
+        let mut m_leg_ref = Mechanics::from_graph(&g_leg, [0.0; 3]);
+        let d_ref = m_leg_ref.legged_dispatch_info(&g_leg, 8);
+        let d_mut = m_mdv.legged_dispatch_info(&g_mdv, 8);
+        assert_ne!(d_ref, d_mut);
+
+        g_mut.edges.push([0, (n_p - 1) as u8]);
+        g_mut.revision += 1;
+        let mut m_edge = Mechanics::from_graph(&g_mut, [0.0; 3]);
+        m_edge.ensure_cache(&g_mut, n_p);
+        assert_ne!(
+            m_ref.cache.as_deref().unwrap().geom.topo_sig_128,
+            m_edge.cache.as_deref().unwrap().geom.topo_sig_128
+        );
+
+        g_mut.webs.push([0, 1, 2]);
+        g_mut.revision += 2;
+        let mut m_web = Mechanics::from_graph(&g_mut, [0.0; 3]);
+        m_web.ensure_cache(&g_mut, n_p);
+        assert_ne!(
+            m_edge.cache.as_deref().unwrap().geom.topo_sig_128,
+            m_web.cache.as_deref().unwrap().geom.topo_sig_128
+        );
+    }
+
+    #[test]
+    fn legged_mass_memo_bit_exact() {
+        let mut g_leg = make_m3c2b_3d_graph(8);
+        g_leg.nodes[0].morphogen[1] = 0.0;
+        g_leg.nodes[1].morphogen[1] = 0.0;
+        g_leg.nodes[2].morphogen[1] = 0.0;
+        for (idx, mv) in [0.4, -0.4, 0.4, -0.4, 0.4].iter().enumerate() {
+            let ni = 3 + idx;
+            g_leg.nodes[ni].parent = Some((idx % 3) as u8);
+            g_leg.nodes[ni].morphogen[1] = *mv;
+        }
+        let n = 8usize.min(g_leg.nodes.len());
+        assert!(n >= 5);
+        let mut m1 = Mechanics::from_graph(&g_leg, [0.0; 3]);
+        let mut m2 = Mechanics::from_graph(&g_leg, [0.0; 3]);
+        m1.ensure_legged_ready(&g_leg, n);
+        m2.ensure_legged_ready(&g_leg, n);
+
+        let l1 = m1.cache.as_deref().unwrap().legged.as_ref().unwrap();
+        let l2 = m2.cache.as_deref().unwrap().legged.as_ref().unwrap();
+        assert!(l1.active_gait && l1.inline_valid);
+        assert!(std::sync::Arc::ptr_eq(l1, l2));
+        for i in 0..n {
+            assert_eq!(l1.node_consts_inline[i].inv_m.to_bits(), l2.node_consts_inline[i].inv_m.to_bits());
+            assert_eq!(l1.node_consts_inline[i].m_eff.to_bits(), l2.node_consts_inline[i].m_eff.to_bits());
+            assert_eq!(l1.node_consts_inline[i].im_ih.to_bits(), l2.node_consts_inline[i].im_ih.to_bits());
+            assert_eq!(l1.node_consts_inline[i].mh.to_bits(), l2.node_consts_inline[i].mh.to_bits());
+            assert_eq!(l1.node_consts_inline[i].sref_edge.to_bits(), l2.node_consts_inline[i].sref_edge.to_bits());
+            assert_eq!(l1.node_consts_inline[i].edge_inv_den.to_bits(), l2.node_consts_inline[i].edge_inv_den.to_bits());
+        }
+        for k in 0..3 {
+            assert_eq!(l1.sref_anc[k].to_bits(), l2.sref_anc[k].to_bits());
+            assert_eq!(l1.anc_inv_den[k].to_bits(), l2.anc_inv_den[k].to_bits());
+        }
+        let m_non_anc = usize::from(l1.m_non_anc);
+        for idx in 0..m_non_anc {
+            for d in 0..3 {
+                assert_eq!(
+                    l1.sref_node_inline[idx][d].to_bits(),
+                    l2.sref_node_inline[idx][d].to_bits()
+                );
+            }
+        }
+
+        // Mutate node 1 mass on m2 and compare against a fresh unmemoized refresh_legged_mass_cache.
+        m2.mass[1] *= 1.25;
+        let expected_bits = m2.mass[1].to_bits();
+        let mut lc_ref = (**m1.cache.as_deref().unwrap().legged.as_ref().unwrap()).clone();
+        let hot_ref = m2.cache.as_deref().unwrap().hot_nodes_slice().to_vec();
+        let mass_ref = m2.mass[..n].to_vec();
+        Mechanics::refresh_legged_mass_cache(&mut lc_ref, &hot_ref, &mass_ref, n);
+
+        m2.ensure_legged_ready(&g_leg, n);
+        let l2_mut = m2.cache.as_deref().unwrap().legged.as_ref().unwrap();
+        assert_eq!(l2_mut.cached_mass_bits_inline[1], expected_bits);
+        assert_eq!(
+            l2_mut.node_consts_inline[1].inv_m.to_bits(),
+            lc_ref.node_consts_inline[1].inv_m.to_bits()
+        );
+        for i in 0..n {
+            assert_eq!(
+                l2_mut.node_consts_inline[i].edge_inv_den.to_bits(),
+                lc_ref.node_consts_inline[i].edge_inv_den.to_bits()
+            );
+        }
+        for idx in 0..m_non_anc {
+            for d in 0..3 {
+                assert_eq!(
+                    l2_mut.sref_node_inline[idx][d].to_bits(),
+                    lc_ref.sref_node_inline[idx][d].to_bits()
+                );
+            }
+        }
     }
 }

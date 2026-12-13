@@ -1361,6 +1361,7 @@ impl World {
         let mut loop_err: Option<&'static str> = None;
         {
             let orgs = &mut self.life.organisms;
+            let mut batch = self.patho.begin_host_batch();
             for (idx, has_uv, allow_exposure) in slow_hosts {
                 let uv_trans = if has_uv && need_uv {
                     let v = uv_values.get(uv_cursor).copied().unwrap_or(0.0);
@@ -1391,17 +1392,17 @@ impl World {
                 let atp_before = org.atp_uj as f64 * 1e-3;
                 let mut atp_f = atp_before;
 
-                let prev_host = self.patho.hosts.get(&host_id).cloned();
+                let prev_host = batch.host_get(host_id).cloned();
                 let prev_host_infected = prev_host.as_ref().is_some_and(|h| h.is_infected());
-                let cell_has_particles = self.patho.field.cell_has_particles(c);
+                let cell_has_particles = batch.cell_has_particles(c);
                 if arena_backup.is_none() && (cell_has_particles || prev_host_infected) {
-                    arena_backup = Some(self.patho.arena.clone());
+                    arena_backup = Some(batch.clone_arena_raw());
                 }
-                let prev_genome = (self.patho.payload_enabled
+                let prev_genome = (batch.payload_enabled()
                     && (cell_has_particles || prev_host_infected))
                     .then(|| (*org.genome).clone());
 
-                field_cell_undo.push((c, self.patho.field.cells[c]));
+                field_cell_undo.push((c, batch.field_cell_copy(c)));
                 host_state_undo.push((host_id, prev_host));
                 org_undo.push((
                     idx,
@@ -1424,7 +1425,7 @@ impl World {
                     stress,
                     uv_transmittance: uv_trans,
                 };
-                let outcome = match self.patho.step_host_with_source_options_exact_uj_with_exposure(
+                let outcome = match batch.step_host_exact_uj_with_exposure(
                     self.seed,
                     t,
                     &mut ctx,
@@ -1503,6 +1504,11 @@ impl World {
                 if let Some(cause) = outcome.lethal_cause {
                     lethal_deaths.push((idx, cause));
                 }
+            }
+            if loop_err.is_some() {
+                batch.abort();
+            } else {
+                batch.finish();
             }
         }
 
@@ -4515,7 +4521,8 @@ mod tests {
         let bed_before_clr = w_b.life.bed_detritus(deep_b);
         let remin_before_clr = w_b.life.bed_remineralized;
         let mut cleared_deb = 0i64;
-        for _ in 0..256 {
+        let max_ticks = 32 * PATHO_HOST_CADENCE_TICKS;
+        for _ in 0..max_ticks {
             if let Some(o) = w_b.life.organisms.iter_mut().find(|o| o.id == fid_clr) {
                 o.atp_uj = o.atp_uj.max(2_000_000);
                 o.position[2] = z_b;
@@ -4528,7 +4535,10 @@ mod tests {
                 break;
             }
         }
-        assert!(cleared_deb > 0, "expected clearance debris > 0 within 256 ticks");
+        assert!(
+            cleared_deb > 0,
+            "expected clearance debris > 0 within {max_ticks} ticks"
+        );
         assert_eq!(w_b.life.cell_pom()[deep_b], cleared_deb);
         let remin_delta_clr = (w_b.life.bed_remineralized - remin_before_clr) as i64;
         assert_eq!(w_b.life.bed_detritus(deep_b) + remin_delta_clr, bed_before_clr);

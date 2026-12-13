@@ -1110,13 +1110,14 @@ impl PredictiveForebrain {
     }
 
     #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
     #[target_feature(enable = "avx2")]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn observe_full_split_eta_avx2(
+    #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
+    unsafe extern "sysv64-unwind" fn observe_full_split_eta_avx2(
         &mut self,
         s_in: &LocalSensoryInput,
         s_t: &[f64; N_SENS],
-        previous_action: [f64; N_ACT],
+        previous_action: &[f64; N_ACT],
         pred_eta: f64,
         policy_eta: f64,
         neuromod_gain: f64,
@@ -1135,7 +1136,7 @@ impl PredictiveForebrain {
         }
 
         // 1. Prior latent prediction & sensory prediction (written straight to `self.z_hat`).
-        self.predict_latent_avx2(&previous_action, rot_tbl_x4);
+        self.predict_latent_avx2(previous_action, rot_tbl_x4);
         let s_hat_v = self.predict_sensory_avx2(&self.z_hat);
 
         // 2. Prediction error `eps_t = s_t - s_hat_t` (SIMD sub + direct stores into self, zero stack copy).
@@ -1414,7 +1415,7 @@ impl PredictiveForebrain {
                 self.observe_full_split_eta_avx2(
                     s_in,
                     &s_t,
-                    previous_action,
+                    &previous_action,
                     pred_eta,
                     policy_eta,
                     neuromod_gain,

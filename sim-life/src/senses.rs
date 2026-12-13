@@ -258,9 +258,9 @@ fn normal_noise(seed: u64, tick: u64, id: u64, sub: u64) -> f64 {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[inline(never)]
+#[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn finish_hexels_shot_noise_16_avx2_inner(
+unsafe fn finish_hexels_shot_noise_16_avx2_body(
     raw_i: &[f64; 16],
     shot_noise_scale: f64,
     base: u64,
@@ -311,36 +311,23 @@ unsafe fn finish_hexels_shot_noise_16_avx2_inner(
         };
         _mm_storeu_ps(hp.add(h_base), _mm256_cvtpd_ps(final_i.0));
     }
-    crate::simd4::vzeroupper_after_ptr_win64(hp);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn finish_hexels_shot_noise_avx2(
-    raw_i: &[f64; 16],
-    shot_noise_scale: f64,
-    seed: u64,
-    tick: u64,
-    salt: u64,
-) -> [f32; 16] {
-    if shot_noise_scale > 0.0 && raw_i.iter().any(|&v| v > 0.0) {
-        let base = draw_base(seed, tick, salt);
-        // SAFETY: caller verified AVX2 availability.
-        let mut hexels = core::mem::MaybeUninit::uninit();
-        unsafe {
-            finish_hexels_shot_noise_16_avx2_inner(raw_i, shot_noise_scale, base, &mut hexels);
-            return hexels.assume_init();
-        }
-    }
-    let mut hexels = [0.0f32; 16];
-    for h in 0..16usize {
-        hexels[h] = raw_i[h] as f32;
-    }
-    hexels
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
+#[target_feature(enable = "avx2")]
+unsafe fn finish_hexels_shot_noise_16_avx2_inner(
+    raw_i: &[f64; 16],
+    shot_noise_scale: f64,
+    base: u64,
+    hexels: &mut core::mem::MaybeUninit<[f32; 16]>,
+) {
+    finish_hexels_shot_noise_16_avx2_body(raw_i, shot_noise_scale, base, hexels);
+    crate::simd4::vzeroupper_after_ptr_win64(hexels.as_ptr());
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn exp_hit_attenuations_avx2(
     hit_idx: &[u8; 16],
@@ -389,23 +376,26 @@ unsafe fn exp_hit_attenuations_avx2(
             best_t_all[h2] = ex[2];
         }
     }
-    crate::simd4::vzeroupper_after_ptr_win64(best_t_all.as_ptr());
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn render_compound_eye_4hex_avx2(
+#[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
+unsafe extern "sysv64-unwind" fn render_compound_eye_4hex_avx2(
     frame: &BodyFrame,
-    ambient: [f64; 5],
-    amb_default: [f64; 5],
+    ambient: &[f64; 5],
+    amb_default: &[f64; 5],
     attenuation_per_m: f64,
     targets: &[OpticalTarget],
     occluders: &[TerrainOccluder],
     local_axes: &[[f64; 3]; 16],
     axes_x4: Option<&[[[f64; 4]; 3]; 4]>,
-    hexels: &mut core::mem::MaybeUninit<[f64; 16]>,
+    shot_noise_scale: f64,
+    seed: u64,
+    tick: u64,
+    salt: u64,
+    hexels_out: &mut core::mem::MaybeUninit<[f32; 16]>,
     bands: &mut core::mem::MaybeUninit<[f64; 5]>,
 ) {
     use crate::simd4::F64x4;
@@ -481,7 +471,13 @@ unsafe fn render_compound_eye_4hex_avx2(
     let ad4 = amb_default[4];
     if n_occ == 0 && n_tgt == 0 {
         let base_intensity = (((((-0.0 + ad0) + ad1) + ad2) + ad3) + ad4) / 5.0;
-        hexels.write([base_intensity; 16]);
+        if shot_noise_scale > 0.0 && base_intensity > 0.0 {
+            let raw_i = [base_intensity; 16];
+            let base = draw_base(seed, tick, salt);
+            finish_hexels_shot_noise_16_avx2_body(&raw_i, shot_noise_scale, base, hexels_out);
+        } else {
+            hexels_out.write([base_intensity as f32; 16]);
+        }
         let bands = bands.write([0.0f64; 5]);
         let d0 = ad0 / 16.0;
         let d1 = ad1 / 16.0;
@@ -495,7 +491,7 @@ unsafe fn render_compound_eye_4hex_avx2(
             bands[3] += d3;
             bands[4] += d4;
         }
-        crate::simd4::vzeroupper_after_ptr_win64(hexels.as_ptr());
+        crate::simd4::vzeroupper_after_ptr_win64(hexels_out.as_ptr());
         return;
     }
 
@@ -671,7 +667,13 @@ unsafe fn render_compound_eye_4hex_avx2(
 
     if !any_hit {
         let base_intensity = (((((-0.0 + ad0) + ad1) + ad2) + ad3) + ad4) / 5.0;
-        hexels.write([base_intensity; 16]);
+        if shot_noise_scale > 0.0 && base_intensity > 0.0 {
+            let raw_i = [base_intensity; 16];
+            let base = draw_base(seed, tick, salt);
+            finish_hexels_shot_noise_16_avx2_body(&raw_i, shot_noise_scale, base, hexels_out);
+        } else {
+            hexels_out.write([base_intensity as f32; 16]);
+        }
         let bands = bands.write([0.0f64; 5]);
         let d0 = ad0 / 16.0;
         let d1 = ad1 / 16.0;
@@ -685,7 +687,7 @@ unsafe fn render_compound_eye_4hex_avx2(
             bands[3] += d3;
             bands[4] += d4;
         }
-        crate::simd4::vzeroupper_after_ptr_win64(hexels.as_ptr());
+        crate::simd4::vzeroupper_after_ptr_win64(hexels_out.as_ptr());
         return;
     }
 
@@ -701,7 +703,7 @@ unsafe fn render_compound_eye_4hex_avx2(
     let miss_b3 = ad3 / 16.0;
     let miss_b4 = ad4 / 16.0;
     let bands = bands.write([0.0f64; 5]);
-    let hp = hexels.as_mut_ptr() as *mut f64;
+    let mut raw_i = [0.0f64; 16];
     let mut hit_idx = [0u8; 16];
     let mut n_hit = 0usize;
     for h in 0..16usize {
@@ -720,7 +722,7 @@ unsafe fn render_compound_eye_4hex_avx2(
         let wt = win_tgt_all[h];
         let wo = win_occ_all[h];
         if wt < 0 && wo < 0 {
-            *hp.add(h) = miss_hex;
+            raw_i[h] = miss_hex;
             bands[0] += miss_b0;
             bands[1] += miss_b1;
             bands[2] += miss_b2;
@@ -751,14 +753,24 @@ unsafe fn render_compound_eye_4hex_avx2(
             (ad0, ad1, ad2, ad3, ad4)
         };
         let s = ((((-0.0 + r0) + r1) + r2) + r3) + r4;
-        *hp.add(h) = s / 5.0;
+        raw_i[h] = s / 5.0;
         bands[0] += r0 / 16.0;
         bands[1] += r1 / 16.0;
         bands[2] += r2 / 16.0;
         bands[3] += r3 / 16.0;
         bands[4] += r4 / 16.0;
     }
-    crate::simd4::vzeroupper_after_ptr_win64(hexels.as_ptr());
+    if shot_noise_scale > 0.0 && raw_i.iter().any(|&v| v > 0.0) {
+        let base = draw_base(seed, tick, salt);
+        finish_hexels_shot_noise_16_avx2_body(&raw_i, shot_noise_scale, base, hexels_out);
+    } else {
+        let mut h_arr = [0.0f32; 16];
+        for h in 0..16usize {
+            h_arr[h] = raw_i[h] as f32;
+        }
+        hexels_out.write(h_arr);
+    }
+    crate::simd4::vzeroupper_after_ptr_win64(hexels_out.as_ptr());
 }
 
 /// Evaluate occluded 16-hexel compound eye + 5-band photoreceptor flux.
@@ -971,27 +983,27 @@ pub(crate) fn render_compound_eye_fast(
     #[cfg(target_arch = "x86_64")]
     if enable_simd && use_avx2 && occluders.len() <= 8 && targets.len() <= 8 {
         // SAFETY: caller verified `use_avx2` via `crate::simd4::avx2_available()`.
-        let mut raw_i = core::mem::MaybeUninit::uninit();
+        let mut hexels = core::mem::MaybeUninit::uninit();
         let mut bands = core::mem::MaybeUninit::uninit();
-        let (raw_i, bands) = unsafe {
+        unsafe {
             render_compound_eye_4hex_avx2(
                 frame,
-                ambient,
-                amb_default,
+                &ambient,
+                &amb_default,
                 attenuation_per_m,
                 targets,
                 occluders,
                 local_axes,
                 local_axes_x4,
-                &mut raw_i,
+                shot_noise_scale,
+                seed,
+                tick,
+                salt,
+                &mut hexels,
                 &mut bands,
             );
-            (raw_i.assume_init(), bands.assume_init())
-        };
-        return (
-            finish_hexels_shot_noise_avx2(&raw_i, shot_noise_scale, seed, tick, salt),
-            bands,
-        );
+            return (hexels.assume_init(), bands.assume_init());
+        }
     }
 
     if enable_simd && occluders.len() <= 8 && targets.len() <= 8 {

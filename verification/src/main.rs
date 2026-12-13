@@ -118,6 +118,19 @@ enum Mode {
         #[arg(long)]
         ckpt_dir: PathBuf,
     },
+    /// Run Slice B pre-pilot empirical bundle: 1-founder turnover, 7-arm exp4 on 20261126 & 20261130,
+    /// fresh independent 0 -> 40k rehearsal + checkpoint, and 60k Gate 2C twins from that fresh checkpoint.
+    Step1Prepilot {
+        #[arg(long)]
+        ckpt_dir: PathBuf,
+        #[arg(long, default_value_t = 20261199)]
+        rehearsal_seed: u64,
+    },
+    /// Capture bit-exact baseline/post-opt Blake3 hashes for saturated 64t + 512t checkpoint replay.
+    Step0Check {
+        #[arg(long)]
+        ckpt: PathBuf,
+    },
 }
 
 fn sim<T>(r: Result<T, &'static str>) -> Result<T> {
@@ -753,6 +766,7 @@ fn run_viral_2c_inner_ext(
                             val_map.insert("total_bursts".to_string(), json!(fork.patho.total_bursts));
                             val_map.insert("total_deaths_lysis".to_string(), json!(fork.patho.total_deaths_lysis));
                             val_map.insert("total_deaths_autoimmune".to_string(), json!(fork.patho.total_deaths_autoimmune));
+                            val_map.insert("arena_capacity_audit".to_string(), arena_capacity_audit(&fork.patho.arena));
                             val_map.insert("omega_summary".to_string(), json!(omega));
                             val_map.insert("lineage_substitutions".to_string(), json!(lineage_subs));
                             val_map.insert("atomic_drift".to_string(), json!(drift(&fork)));
@@ -809,6 +823,7 @@ fn run_viral_2c_inner_ext(
         "on_field_updates": on_field_updates,
         "off_host_updates": off_host_updates,
         "off_field_updates": off_field_updates,
+        "base_arena_capacity_audit": arena_capacity_audit(&seed_template.patho.arena),
         "immune_on": results["immune_on"],
         "immune_off": results["immune_off"]
     });
@@ -2084,7 +2099,7 @@ fn main() -> Result<()> {
                                         "func_het_p50": pct_h(&h_wet_func_het, 0.50),
                                         "func_het_p90": pct_h(&h_wet_func_het, 0.90),
                                     });
-                                    let seed_json = json!({
+                                    let mut seed_json = json!({
                                         "seed": sd,
                                         "ticks": w.tick,
                                         "ablation_audit": ablation_audit,
@@ -2160,6 +2175,12 @@ fn main() -> Result<()> {
                                         "d5b_funnel": d5b_funnel,
                                         "d5b_tissue_stratified": d5b_tissue_stratified,
                                     });
+                                    if let Some(obj) = seed_json.as_object_mut() {
+                                        obj.insert(
+                                            "arena_capacity_audit".to_string(),
+                                            arena_capacity_audit(&w.patho.arena),
+                                        );
+                                    }
                                     if let Some(dir) = save_ckpt_ref {
                                         fs::write(
                                             dir.join(format!("pilot_{sd}_{ticks}.json")),
@@ -2304,6 +2325,7 @@ fn main() -> Result<()> {
                 "total_clearances": w.patho.total_clearances,
                 "total_transductions": w.patho.total_transductions,
                 "omega_summary": w.patho.arena.omega_summary(),
+                "arena_capacity_audit": arena_capacity_audit(&w.patho.arena),
             });
             let qa = args.out.join("qa_checkpoints");
             fs::create_dir_all(&qa)?;
@@ -2336,6 +2358,11 @@ fn main() -> Result<()> {
         Mode::Step1Probe { ckpt_dir } => run_step1_probe(&ckpt_dir, &args.out),
         Mode::PartBcProbe { ckpt_dir } => run_part_bc_probe(&ckpt_dir, &args.out),
         Mode::Step1P3Probe { ckpt_dir } => run_step1_p3_probe(&ckpt_dir, &args.out),
+        Mode::Step1Prepilot {
+            ckpt_dir,
+            rehearsal_seed,
+        } => run_step1_prepilot(&ckpt_dir, rehearsal_seed, &args.out),
+        Mode::Step0Check { ckpt } => run_step0_check(&ckpt, &args.out),
     }
 }
 
@@ -2656,7 +2683,22 @@ struct D5bLineageTrack {
     reproduced_after_stroke: bool,
     saw_cap_denied_stage3: bool,
     saw_cap_denied_stroke: bool,
+    had_weight_driven_stroke: bool,
     last_seen_tick: u64,
+}
+
+fn arena_capacity_audit(arena: &sim_patho::StrainArena) -> Value {
+    json!({
+        "active_strains": arena.active_count(),
+        "extant_strains": arena.extant_count(),
+        "strain_cap": protocol::STRAIN_CAP,
+        "peak_arena_occupancy": arena.peak_arena_occupancy,
+        "excision_capacity_refusals": arena.excision_capacity_refusals,
+        "mutation_capacity_refusals": arena.mutation_capacity_refusals,
+        "total_capacity_refusals": arena.total_capacity_refusals(),
+        "last_refusal_tick": arena.last_refusal_tick,
+        "last_refusal_kind": arena.last_refusal_kind,
+    })
 }
 
 #[inline]
@@ -2918,6 +2960,7 @@ struct D5bFunnelTracker {
     stage4_count: usize,
     any_paid_stroke_count: usize,
     any_paid_stroke_non_stage3_count: usize,
+    rollout_only_paid_stroke_orgs: usize,
     missing_s3_brain_obs: usize,
     paid_stroke_events_total: u64,
     paid_stroke_uj_total: i64,
@@ -2941,6 +2984,7 @@ struct D5bFunnelTracker {
     org_loci_len: BTreeMap<u64, usize>,
     snapshotted_s3_ids: std::collections::BTreeSet<u64>,
     duplications_observed_s2: u64,
+    true_duplications_s2: u64,
     duplications_observed_s3: u64,
     stage3_entry_snapshots: Vec<Value>,
     pred_gate_total_samples: u64,
@@ -2999,6 +3043,7 @@ impl D5bFunnelTracker {
             reproduced_after_stroke: false,
             saw_cap_denied_stage3: false,
             saw_cap_denied_stroke: false,
+            had_weight_driven_stroke: false,
             last_seen_tick: tick,
         }
     }
@@ -3032,6 +3077,7 @@ impl D5bFunnelTracker {
             stage4_count: 0,
             any_paid_stroke_count: 0,
             any_paid_stroke_non_stage3_count: 0,
+            rollout_only_paid_stroke_orgs: 0,
             missing_s3_brain_obs: 0,
             paid_stroke_events_total: 0,
             paid_stroke_uj_total: 0,
@@ -3055,6 +3101,7 @@ impl D5bFunnelTracker {
             org_loci_len,
             snapshotted_s3_ids: std::collections::BTreeSet::new(),
             duplications_observed_s2: 0,
+            true_duplications_s2: 0,
             duplications_observed_s3: 0,
             stage3_entry_snapshots: Vec::new(),
             pred_gate_total_samples: 0,
@@ -3077,6 +3124,9 @@ impl D5bFunnelTracker {
     ) {
         if !tr.born_post_t0 {
             return;
+        }
+        if tr.paid_strokes_count > 0 && !tr.had_weight_driven_stroke {
+            self.rollout_only_paid_stroke_orgs += 1;
         }
         if tr.first_any_stroke_tick.is_some() && tr.stage4_stroke_tick.is_none() {
             self.any_paid_stroke_non_stage3_count += 1;
@@ -3230,6 +3280,7 @@ impl D5bFunnelTracker {
             if let Some(tr) = self.active.get_mut(&ev.org_id) {
                 tr.paid_strokes_count += 1;
                 tr.total_paid_stroke_uj += ev.paid_uj;
+                tr.had_weight_driven_stroke |= ev.l_drive || ev.l_turn;
                 if tr.born_post_t0 {
                     self.post_t0_paid_stroke_events += 1;
                     self.post_t0_paid_stroke_uj += ev.paid_uj;
@@ -3437,6 +3488,14 @@ impl D5bFunnelTracker {
                     if pa_s2 || pb_s2 {
                         self.duplications_observed_s2 += 1;
                     }
+                    let max_pl = match (pa_loci, pb_loci) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (Some(a), None) if pb == 0 => Some(a),
+                        _ => None,
+                    };
+                    if max_pl.is_some_and(|mpl| child_loci > mpl) && (pa_s2 || pb_s2) {
+                        self.true_duplications_s2 += 1;
+                    }
                     let pa_was_s3 = pa != 0
                         && (pa_s3
                             || self
@@ -3620,7 +3679,7 @@ impl D5bFunnelTracker {
             self.live_ever_split.total() + self.missing_s3_brain_obs,
             self.stage3_count
         );
-        json!({
+        let mut out = json!({
             "births_post_t0": self.births_post_t0,
             "same_tick_newborn_deaths": self.same_tick_newborn_deaths,
             "unmatched_deaths": self.unmatched_deaths,
@@ -3669,7 +3728,34 @@ impl D5bFunnelTracker {
                 "action2_gt_0": self.pred_gate_action2_gt_0,
                 "bite_eligible": self.pred_gate_bite_eligible,
             },
-        })
+        });
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert(
+                "any_post_t0_paid_stroke_orgs".to_string(),
+                json!(self.any_paid_stroke_count),
+            );
+            obj.insert(
+                "any_post_t0_paid_stroke_events".to_string(),
+                json!(self.post_t0_paid_stroke_events),
+            );
+            obj.insert(
+                "any_post_t0_paid_stroke_uj".to_string(),
+                json!(self.post_t0_paid_stroke_uj),
+            );
+            obj.insert(
+                "any_post_t0_paid_records_count".to_string(),
+                json!(self.stage4_paid_records.len()),
+            );
+            obj.insert(
+                "rollout_only_paid_stroke_orgs".to_string(),
+                json!(self.rollout_only_paid_stroke_orgs),
+            );
+            obj.insert(
+                "true_duplications_s2".to_string(),
+                json!(self.true_duplications_s2),
+            );
+        }
+        out
     }
 }
 
@@ -3846,6 +3932,11 @@ fn aggregate_d5b_across_seeds(seed_reports: &[Value]) -> Value {
             "stage4_paid_stroke_positive": agg_path(&["d5b_funnel", "stage4_paid_stroke_positive"]),
             "any_paid_stroke_count": agg_path(&["d5b_funnel", "any_paid_stroke_count"]),
             "any_paid_stroke_non_stage3_count": agg_path(&["d5b_funnel", "any_paid_stroke_non_stage3_count"]),
+            "any_post_t0_paid_stroke_orgs": agg_path(&["d5b_funnel", "any_post_t0_paid_stroke_orgs"]),
+            "any_post_t0_paid_stroke_events": agg_path(&["d5b_funnel", "any_post_t0_paid_stroke_events"]),
+            "any_post_t0_paid_stroke_uj": agg_path(&["d5b_funnel", "any_post_t0_paid_stroke_uj"]),
+            "rollout_only_paid_stroke_orgs": agg_path(&["d5b_funnel", "rollout_only_paid_stroke_orgs"]),
+            "true_duplications_s2": agg_path(&["d5b_funnel", "true_duplications_s2"]),
             "paid_stroke_events_total": agg_path(&["d5b_funnel", "paid_stroke_events_total"]),
             "paid_stroke_uj_total": agg_path(&["d5b_funnel", "paid_stroke_uj_total"]),
             "post_t0_paid_stroke_events": agg_path(&["d5b_funnel", "post_t0_paid_stroke_events"]),
@@ -9030,6 +9121,1071 @@ fn run_step1_p3_probe(ckpt_dir: &Path, out: &Path) -> Result<()> {
     });
     save(out, "part_c1_stage2_offspring_and_12k.json", &part_c1_report)?;
     println!("step1-p3-probe saved to {}", out.display());
+    Ok(())
+}
+
+fn run_step1_prepilot(ckpt_dir: &Path, rehearsal_seed: u64, out: &Path) -> Result<()> {
+    use std::collections::BTreeSet;
+
+    fs::create_dir_all(out)?;
+    eprintln!("[step1-prepilot] Starting Probe 1: one_founder_turnover (seed=20261198)");
+
+    // =========================================================================
+    // Probe 1: Single-founder clonal turnover under R2-fl050 (excision disabled)
+    // =========================================================================
+    let probe1_report = {
+        let mut w = sim(World::new(20261198))?;
+        w.patho.excision_enabled = false;
+        for _ in 0..16_000u64 {
+            sim(w.step())?;
+        }
+        ensure!(
+            w.patho.field.total_mass() == 0,
+            "Probe 1: expected 0 extracellular field mass after 16k with excision disabled"
+        );
+        ensure!(
+            w.patho.viral_mass_total() == 0 && w.patho.arena.strains.is_empty(),
+            "Probe 1: expected 0 viral strains/mass after 16k with excision disabled"
+        );
+        let mut cell_counts = BTreeMap::<usize, usize>::new();
+        for o in &w.life.organisms {
+            *cell_counts.entry(o.cell % CELLS).or_default() += 1;
+        }
+        let rank_key = |o: &sim_life::Organism| -> (usize, i64, std::cmp::Reverse<u64>) {
+            (
+                cell_counts.get(&(o.cell % CELLS)).copied().unwrap_or(0),
+                o.biomass,
+                std::cmp::Reverse(o.id),
+            )
+        };
+        let founder_idx = w
+            .life
+            .organisms
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| {
+                o.land.is_none()
+                    && o.biomass >= 30
+                    && o.biomass.saturating_sub(o.structural_biomass()) >= 20
+            })
+            .max_by_key(|(_, o)| rank_key(o))
+            .or_else(|| {
+                w.life
+                    .organisms
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, o)| o.biomass >= 30)
+                    .max_by_key(|(_, o)| rank_key(o))
+            })
+            .or_else(|| {
+                w.life
+                    .organisms
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, o)| rank_key(o))
+            })
+            .map(|(i, _)| i)
+            .ok_or_else(|| anyhow::anyhow!("Probe 1: no live organisms at tick 16000"))?;
+        let (founder_host_id, founder_cell, founder_biomass, founder_struct, founder_avail, founder_tag) = {
+            let o = &w.life.organisms[founder_idx];
+            let sb = o.structural_biomass();
+            (
+                o.id,
+                o.cell % CELLS,
+                o.biomass,
+                sb,
+                o.biomass.saturating_sub(sb),
+                o.genome.surface_tags[0],
+            )
+        };
+        let founder_cell_pop = cell_counts.get(&founder_cell).copied().unwrap_or(0);
+        let mut strain = sim_patho::strain::MobileStrain::new_excised(
+            0,
+            w.tick,
+            !founder_tag,
+            0x1234_5678_9ABC_DEF0,
+            [None, None],
+        );
+        strain.hijack_rate = 0.11;
+        strain.burst_threshold = 20;
+        strain.latency_prob = 0.0;
+        strain.mut_rate = 0.65;
+        let founder_sid = w
+            .patho
+            .arena
+            .insert_custom(strain)
+            .map_err(anyhow::Error::msg)?;
+        let fund_cell = if w.life.bed_detritus(founder_cell) >= 3 {
+            founder_cell
+        } else {
+            (0..CELLS)
+                .max_by_key(|&c| w.life.bed_detritus(c))
+                .expect("at least one cell")
+        };
+        ensure!(
+            w.life.bed_detritus(fund_cell) >= 3,
+            "Probe 1: insufficient bed_detritus ({}) to inoculate 3 umol",
+            w.life.bed_detritus(fund_cell)
+        );
+        w.life.debit_bed_detritus(fund_cell, 3);
+        w.patho
+            .inoculate_host(
+                founder_host_id,
+                founder_sid,
+                3,
+                false,
+                Pool::Detritus,
+                &mut w.ledger,
+            )
+            .map_err(anyhow::Error::msg)?;
+        ensure!(
+            w.patho.field.total_mass() == 0,
+            "Probe 1: expected field_mass == 0 right after intracellular inoculation"
+        );
+        ensure!(
+            w.patho.viral_mass_total() == 3,
+            "Probe 1: expected viral_mass_total == 3 right after inoculation"
+        );
+        sim(w.audit())?;
+
+        let mut first_field_mass_tick: Option<u64> = None;
+        let mut first_burst_tick: Option<u64> = None;
+        let mut first_secondary_host_tick: Option<u64> = None;
+        let mut secondary_hosts_ever: BTreeSet<u64> = BTreeSet::new();
+        let mut peak_infected_hosts = w.live_viral_prevalence().live_infected;
+        let mut peak_field_mass_umol = w.patho.field.total_mass();
+        let mut peak_viral_mass_umol = w.patho.viral_mass_total();
+        let mut peak_active_strains = w.patho.extant_viral_strain_count();
+        let mut series = Vec::new();
+
+        for step_k in 1..=12_000u64 {
+            sim(w.step())?;
+            let f_mass = w.patho.field.total_mass();
+            let v_mass = w.patho.viral_mass_total();
+            if first_field_mass_tick.is_none() && f_mass > 0 {
+                first_field_mass_tick = Some(w.tick);
+            }
+            if first_burst_tick.is_none() && w.patho.total_bursts > 0 {
+                first_burst_tick = Some(w.tick);
+            }
+            for (&hid, h) in &w.patho.hosts {
+                if hid != founder_host_id && h.infections.iter().any(|s| s.is_some()) {
+                    secondary_hosts_ever.insert(hid);
+                    if first_secondary_host_tick.is_none() {
+                        first_secondary_host_tick = Some(w.tick);
+                    }
+                }
+            }
+            peak_field_mass_umol = peak_field_mass_umol.max(f_mass);
+            peak_viral_mass_umol = peak_viral_mass_umol.max(v_mass);
+            if step_k % 32 == 0 || step_k == 12_000 {
+                let prev = w.live_viral_prevalence();
+                peak_infected_hosts = peak_infected_hosts.max(prev.live_infected);
+                peak_active_strains = peak_active_strains.max(w.patho.extant_viral_strain_count());
+            }
+            if step_k % 1_000 == 0 {
+                let prev = w.live_viral_prevalence();
+                series.push(json!({
+                    "step": step_k,
+                    "tick": w.tick,
+                    "population": prev.live_population,
+                    "infected_hosts": prev.live_infected,
+                    "secondary_hosts_ever": secondary_hosts_ever.len(),
+                    "field_mass_umol": f_mass,
+                    "viral_mass_umol": v_mass,
+                    "active_strains": w.patho.extant_viral_strain_count(),
+                    "total_bursts": w.patho.total_bursts,
+                    "total_clearances": w.patho.total_clearances,
+                    "total_deaths_lysis": w.patho.total_deaths_lysis,
+                }));
+            }
+        }
+        sim(w.audit())?;
+        let final_prev = w.live_viral_prevalence();
+        let secondary_before_first_burst = first_secondary_host_tick
+            .is_some_and(|st| first_burst_tick.is_none_or(|bt| st < bt));
+        json!({
+            "seed": 20261198,
+            "warmup_ticks": 16000,
+            "run_ticks": 12000,
+            "founder_host_id": founder_host_id,
+            "founder_cell": founder_cell,
+            "funded_cell": fund_cell,
+            "founder_cell_pop": founder_cell_pop,
+            "founder_biomass_umol": founder_biomass,
+            "founder_structural_biomass_umol": founder_struct,
+            "founder_avail_biomass_umol": founder_avail,
+            "founder_sid": founder_sid,
+            "first_field_mass_tick": first_field_mass_tick,
+            "first_burst_tick": first_burst_tick,
+            "first_secondary_host_tick": first_secondary_host_tick,
+            "secondary_before_first_burst": secondary_before_first_burst,
+            "distinct_secondary_hosts_ever": secondary_hosts_ever.len(),
+            "total_excisions": w.patho.total_excisions,
+            "total_bursts": w.patho.total_bursts,
+            "total_clearances": w.patho.total_clearances,
+            "total_transductions": w.patho.total_transductions,
+            "total_deaths_lysis": w.patho.total_deaths_lysis,
+            "peak_infected_hosts": peak_infected_hosts,
+            "peak_field_mass_umol": peak_field_mass_umol,
+            "peak_viral_mass_umol": peak_viral_mass_umol,
+            "peak_active_strains": peak_active_strains,
+            "final_population": final_prev.live_population,
+            "final_infected_hosts": final_prev.live_infected,
+            "final_dormant_infected_spores": final_prev.dormant_infected,
+            "final_field_mass_umol": w.patho.field.total_mass(),
+            "final_viral_mass_umol": w.patho.viral_mass_total(),
+            "final_active_strains": w.patho.extant_viral_strain_count(),
+            "founder_host_alive_at_end": w.life.organisms.iter().any(|o| o.id == founder_host_id),
+            "arena_capacity_audit": arena_capacity_audit(&w.patho.arena),
+            "zero_drift": w.ledger.totals() == w.initial,
+            "atomic_drift": drift(&w),
+            "series": series,
+        })
+    };
+    save(out, "one_founder_turnover.json", &probe1_report)?;
+    eprintln!(
+        "[step1-prepilot] Probe 1 saved: sec_hosts={} bursts={} first_burst={:?} final_inf={}",
+        probe1_report["distinct_secondary_hosts_ever"],
+        probe1_report["total_bursts"],
+        probe1_report["first_burst_tick"],
+        probe1_report["final_infected_hosts"]
+    );
+
+    // =========================================================================
+    // Probe 2: Equilibrated 7-arm exp4 + virus-free crossover on 20261126 & 20261130
+    // =========================================================================
+    eprintln!("[step1-prepilot] Starting Probe 2: exp4_r2 on 20261126 & 20261130");
+    let load_and_eq = |sd: u64| -> Result<(Value, Value, Value)> {
+        let p = ckpt_dir.join(format!("pilot_{sd}_40000.gnsz"));
+        let bytes = fs::read(&p).with_context(|| format!("read {}", p.display()))?;
+        let u = unpack_with_provenance(&bytes)?;
+        let w_orig = u.world;
+        ensure!(w_orig.ledger.totals() == w_orig.initial, "seed {sd}: nonzero ledger drift on unpack");
+        let p0 = w_orig.live_viral_prevalence();
+        let mut w_eq = w_orig.clone();
+        for _ in 1..=2_000u64 {
+            sim(w_eq.step())?;
+        }
+        sim(w_eq.audit())?;
+        ensure!(w_eq.ledger.totals() == w_eq.initial, "seed {sd}: nonzero ledger drift after 2k eq");
+        let p1 = w_eq.live_viral_prevalence();
+        let eq_meta = json!({
+            "seed": sd,
+            "pre_eq_tick": w_orig.tick,
+            "pre_eq_population": p0.live_population,
+            "pre_eq_prevalence": p0.live_prevalence,
+            "pre_eq_infected": p0.live_infected,
+            "pre_eq_field_mass_umol": w_orig.patho.field.total_mass(),
+            "pre_eq_viral_mass_umol": w_orig.patho.viral_mass_total(),
+            "post_eq_tick": w_eq.tick,
+            "post_eq_population": p1.live_population,
+            "post_eq_prevalence": p1.live_prevalence,
+            "post_eq_infected": p1.live_infected,
+            "post_eq_active_strains": w_eq.patho.extant_viral_strain_count(),
+            "post_eq_field_mass_umol": w_eq.patho.field.total_mass(),
+            "post_eq_viral_mass_umol": w_eq.patho.viral_mass_total(),
+            "zero_drift": w_eq.ledger.totals() == w_eq.initial,
+            "atomic_drift": drift(&w_eq),
+        });
+        let raw = dissect_step1q_probe(&w_eq, true, true, None, 4_000, false);
+        let arm_keys = [
+            "motor_off_uniform",
+            "motor_on_uniform",
+            "motor_on_blind_uniform",
+            "motor_off_patchy",
+            "motor_on_intact_patchy",
+            "motor_on_blind_patchy",
+            "motor_on_reversed_patchy",
+        ];
+        let summarize_suite = |suite: &Value| -> Value {
+            let mut m = serde_json::Map::new();
+            let mut extinct_arms = Vec::<String>::new();
+            for &k in &arm_keys {
+                let a = &suite[k];
+                let alive = a["clade_alive"].as_i64().unwrap_or(0);
+                if alive == 0 {
+                    extinct_arms.push(k.to_string());
+                }
+                let viral_lysis_deaths = a["death_causes"]
+                    .get("ViralLysis")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                m.insert(
+                    k.to_string(),
+                    json!({
+                        "seeded": a["seeded"],
+                        "clade_alive": alive,
+                        "clade_living_founders": a["clade_living_founders"],
+                        "clade_living_descendants": a["clade_living_descendants"],
+                        "descendants_ever": a["descendants_ever"],
+                        "total_ingested_clade": a["total_ingested_clade"],
+                        "organic_budget_residual": a["organic_budget_residual"],
+                        "end_live_prevalence": a["end_live_prevalence"],
+                        "death_causes": a["death_causes"],
+                        "viral_lysis_deaths": viral_lysis_deaths,
+                        "clade_viral_hijacked_umol": a["clade_viral_hijacked_umol"],
+                        "clade_viral_replication_atp_uj": a["clade_viral_replication_atp_uj"],
+                        "clade_viral_cleared_umol": a["clade_viral_cleared_umol"],
+                        "clade_viral_salvaged_umol": a["clade_viral_salvaged_umol"],
+                        "clade_immune_atp_uj": a["clade_immune_atp_uj"],
+                        "clade_total_patho_atp_uj": a["clade_total_patho_atp_uj"],
+                    }),
+                );
+            }
+            m.insert("extinct_arms".to_string(), json!(extinct_arms));
+            m.insert("uniform_motor_on_minus_off".to_string(), suite["uniform_motor_on_minus_off"].clone());
+            m.insert("patchy_motor_on_minus_off".to_string(), suite["patchy_motor_on_minus_off"].clone());
+            m.insert("patchy_minus_uniform_motor_effect".to_string(), suite["patchy_minus_uniform_motor_effect"].clone());
+            m.insert("patchy_intact_minus_blind".to_string(), suite["patchy_intact_minus_blind"].clone());
+            m.insert("uniform_intact_minus_blind".to_string(), suite["uniform_intact_minus_blind"].clone());
+            m.insert("patch_specific_taxis_did".to_string(), suite["patch_specific_taxis_did"].clone());
+            m.insert("patchy_intact_minus_reversed".to_string(), suite["patchy_intact_minus_reversed"].clone());
+            Value::Object(m)
+        };
+        let summary = json!({
+            "endemic": summarize_suite(&raw["exp4_within_body_crossover"]),
+            "virus_free": summarize_suite(&raw["exp4_virus_free_crossover"]),
+        });
+        Ok((eq_meta, summary, raw))
+    };
+    let (eq26_meta, sum26, exp4_raw_26) = load_and_eq(20261126)?;
+    eprintln!("[step1-prepilot] Probe 2 seed 20261126 done");
+    let (eq30_meta, sum30, exp4_raw_30) = load_and_eq(20261130)?;
+    eprintln!("[step1-prepilot] Probe 2 seed 20261130 done");
+    let exp4_report = json!({
+        "ckpt_dir": ckpt_dir.display().to_string(),
+        "equilibration_2k": {
+            "seed_20261126": eq26_meta,
+            "seed_20261130": eq30_meta,
+        },
+        "exp4_summary": {
+            "seed_20261126": sum26,
+            "seed_20261130": sum30,
+        },
+        "exp4_raw_20261126": exp4_raw_26,
+        "exp4_raw_20261130": exp4_raw_30,
+    });
+    save(out, "exp4_r2.json", &exp4_report)?;
+    eprintln!("[step1-prepilot] exp4_r2.json saved");
+
+    // =========================================================================
+    // Probe 3: Fresh independent 0 -> 40k rehearsal on `rehearsal_seed`
+    // =========================================================================
+    eprintln!("[step1-prepilot] Starting Probe 3: fresh 0 -> 40k rehearsal (seed={rehearsal_seed})");
+    #[derive(Clone, Default)]
+    struct FounderTrack {
+        excised_tick: u64,
+        strains_created: u64,
+        ever_had_field_mass: bool,
+        first_host_entry_tick: Option<u64>,
+        ever_hosts: BTreeSet<u64>,
+        peak_live_hosts: usize,
+    }
+    let resolve_founder_iterative = |arena: &sim_patho::strain::StrainArena, sid: u32| -> u32 {
+        let mut cur = sid;
+        let mut visited = BTreeSet::new();
+        while let Some(st) = arena.get(cur) {
+            if st.parent_id == 0 || !visited.insert(cur) || arena.get(st.parent_id).is_none() {
+                break;
+            }
+            cur = st.parent_id;
+        }
+        cur
+    };
+
+    let mut w_fresh = sim(World::new(rehearsal_seed))?;
+    w_fresh.patho.excision_enabled = true;
+    w_fresh.life.track_stroke_telemetry = true;
+    w_fresh.life.track_ecology_ledger = true;
+    w_fresh.patho_clade_log = Some(BTreeMap::new());
+
+    let mut funnel = D5bFunnelTracker::new(&w_fresh);
+    let mut strain_to_founder: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut founder_stats: BTreeMap<u32, FounderTrack> = BTreeMap::new();
+    let mut eligible_newborns: u64 = 0;
+
+    let mut max_unanchored_modal_seen = 0usize;
+    let mut max_anchored_modal_seen = 0usize;
+    let mut max_total_anchored_seen = 0usize;
+    let mut peak_abs_mode_q = 0.0f64;
+    let mut peak_tip_disp_m = 0.0f64;
+    let mut q_minmax: BTreeMap<u64, ([f64; 4], [f64; 4])> = BTreeMap::new();
+
+    for _step_k in 1..=40_000u64 {
+        sim(w_fresh.step())?;
+        let t_now = w_fresh.tick;
+        eligible_newborns += w_fresh.life.last_step_births.len() as u64;
+        funnel.observe_tick(&w_fresh, t_now);
+
+        for (&sid, s) in &w_fresh.patho.arena.strains {
+            let founder = if let Some(&f) = strain_to_founder.get(&sid) {
+                f
+            } else {
+                let f = if s.parent_id == 0 {
+                    sid
+                } else {
+                    strain_to_founder
+                        .get(&s.parent_id)
+                        .copied()
+                        .unwrap_or_else(|| resolve_founder_iterative(&w_fresh.patho.arena, s.parent_id))
+                };
+                strain_to_founder.insert(sid, f);
+                let ft = founder_stats.entry(f).or_insert_with(|| FounderTrack {
+                    excised_tick: s.born_tick,
+                    ..FounderTrack::default()
+                });
+                ft.strains_created += 1;
+                if sid == f {
+                    ft.excised_tick = s.born_tick;
+                }
+                f
+            };
+            if s.field_mass > 0 {
+                if let Some(ft) = founder_stats.get_mut(&founder) {
+                    ft.ever_had_field_mass = true;
+                }
+            }
+        }
+        let mut live_by_founder: BTreeMap<u32, BTreeSet<u64>> = BTreeMap::new();
+        for (&hid, h) in &w_fresh.patho.hosts {
+            for slot in h.infections.iter().flatten() {
+                let founder = strain_to_founder
+                    .get(&slot.strain_id)
+                    .copied()
+                    .unwrap_or_else(|| resolve_founder_iterative(&w_fresh.patho.arena, slot.strain_id));
+                live_by_founder.entry(founder).or_default().insert(hid);
+                let ft = founder_stats.entry(founder).or_default();
+                if ft.first_host_entry_tick.is_none() {
+                    ft.first_host_entry_tick = Some(t_now);
+                }
+                ft.ever_hosts.insert(hid);
+            }
+        }
+        for (founder, hset) in &live_by_founder {
+            if let Some(ft) = founder_stats.get_mut(founder) {
+                ft.peak_live_hosts = ft.peak_live_hosts.max(hset.len());
+            }
+        }
+
+        let mut unanch_mod = 0usize;
+        let mut anch_mod = 0usize;
+        let mut anch_tot = 0usize;
+        for o in &w_fresh.life.organisms {
+            if o.sessile_anchored {
+                anch_tot += 1;
+                if let Some(ref flora) = o.modal_sway {
+                    anch_mod += 1;
+                    let entry = q_minmax
+                        .entry(o.id)
+                        .or_insert(([f64::INFINITY; 4], [f64::NEG_INFINITY; 4]));
+                    for (k, &qm) in flora.q.iter().enumerate() {
+                        if qm.is_finite() {
+                            peak_abs_mode_q = peak_abs_mode_q.max(qm.abs());
+                            entry.0[k] = entry.0[k].min(qm);
+                            entry.1[k] = entry.1[k].max(qm);
+                        }
+                    }
+                    let td = flora.node_displacement(flora.tip_index());
+                    let tmag = libm::sqrt(td[0] * td[0] + td[1] * td[1] + td[2] * td[2]);
+                    if tmag.is_finite() {
+                        peak_tip_disp_m = peak_tip_disp_m.max(tmag);
+                    }
+                }
+            } else if o.modal_sway.is_some() {
+                unanch_mod += 1;
+            }
+        }
+        max_unanchored_modal_seen = max_unanchored_modal_seen.max(unanch_mod);
+        max_anchored_modal_seen = max_anchored_modal_seen.max(anch_mod);
+        max_total_anchored_seen = max_total_anchored_seen.max(anch_tot);
+    }
+
+    sim(w_fresh.audit())?;
+    ensure!(
+        max_unanchored_modal_seen == 0,
+        "Probe 3: unanchored modal_sway detected ({max_unanchored_modal_seen})"
+    );
+    ensure!(
+        w_fresh.ledger.totals() == w_fresh.initial,
+        "Probe 3: non-zero atomic drift at tick 40000"
+    );
+
+    let funnel_json = funnel.finalize(&w_fresh, 40_000);
+    w_fresh.patho_clade_log = None;
+    w_fresh.life.track_stroke_telemetry = false;
+    w_fresh.life.track_ecology_ledger = false;
+
+    let mut extant_founders_at_40k = BTreeSet::new();
+    for st in w_fresh.patho.arena.extant_strains() {
+        let f = strain_to_founder
+            .get(&st.id)
+            .copied()
+            .unwrap_or_else(|| resolve_founder_iterative(&w_fresh.patho.arena, st.id));
+        extant_founders_at_40k.insert(f);
+    }
+    let founders_ever_field_mass = founder_stats.values().filter(|f| f.ever_had_field_mass).count();
+    let founders_with_host_entry = founder_stats.values().filter(|f| f.first_host_entry_tick.is_some()).count();
+    let founders_with_ge2_hosts = founder_stats.values().filter(|f| f.ever_hosts.len() >= 2).count();
+    let mut top_founders_vec: Vec<(u32, &FounderTrack)> = founder_stats.iter().map(|(&id, f)| (id, f)).collect();
+    top_founders_vec.sort_by(|a, b| b.1.ever_hosts.len().cmp(&a.1.ever_hosts.len()).then_with(|| a.0.cmp(&b.0)));
+    let top_founders_json: Vec<Value> = top_founders_vec
+        .into_iter()
+        .take(10)
+        .map(|(fid, ft)| {
+            json!({
+                "founder_sid": fid,
+                "excised_tick": ft.excised_tick,
+                "strains_created": ft.strains_created,
+                "ever_had_field_mass": ft.ever_had_field_mass,
+                "first_host_entry_tick": ft.first_host_entry_tick,
+                "ever_hosts": ft.ever_hosts.len(),
+                "peak_live_hosts": ft.peak_live_hosts,
+                "extant_at_40k": extant_founders_at_40k.contains(&fid),
+            })
+        })
+        .collect();
+
+    let mut basal_all_zero = true;
+    for vent in [false, true] {
+        let b = sim_life::brain::PredictiveForebrain::from_genome(&sim_life::development::basal(vent));
+        if b.w_act.iter().flatten().any(|&x| x != 0.0)
+            || b.w_reflex.iter().flatten().any(|&x| x != 0.0)
+            || b.w_val.iter().any(|&x| x != 0.0)
+        {
+            basal_all_zero = false;
+        }
+    }
+    let mut mirror_bias_max = 0.0f64;
+    for side in [-1.0f64, 1.0] {
+        let mut b = sim_life::brain::PredictiveForebrain::from_genome(&sim_life::development::basal(false));
+        let mut s = protocol::LocalSensoryInput::default();
+        for h_i in 0..16 {
+            s.eye_hexels[h_i] = if (h_i % 4 < 2) ^ (side > 0.0) { 0.9 } else { 0.1 };
+        }
+        s.reserves = 0.5;
+        b.observe_full(&s, [0.0; 4], 0.04, 0.2, 0, sim_life::mechanics::DT);
+        mirror_bias_max = mirror_bias_max.max(b.action_vec()[1].abs());
+    }
+
+    let (cohort_tier, cohort_idx) = sim_life::select_taxis_cohort_indices(&w_fresh.life.organisms);
+    let (diag_b1, _) = sim_life::taxis_assay_cohort_opts(
+        &w_fresh.life.organisms,
+        cohort_tier,
+        &cohort_idx,
+        w_fresh.seed,
+        1.0,
+        0.05,
+        1.0,
+        1.0,
+        sim_life::TaxisTransferMode::CleanTransfer,
+    );
+    let (diag_raw, _) = sim_life::taxis_assay_cohort_opts(
+        &w_fresh.life.organisms,
+        cohort_tier,
+        &cohort_idx,
+        w_fresh.seed,
+        1.0,
+        0.05,
+        1.0,
+        1.0,
+        sim_life::TaxisTransferMode::RawLive,
+    );
+    let (diag_reset, _) = sim_life::taxis_assay_cohort_opts(
+        &w_fresh.life.organisms,
+        cohort_tier,
+        &cohort_idx,
+        w_fresh.seed,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        sim_life::TaxisTransferMode::GenomeReset,
+    );
+    let ablation_audit = cohort_ablation_audit(&w_fresh.life.organisms, w_fresh.seed);
+    let anchor_adhesion_end = anchor_adhesion_census_json(&w_fresh.life.organisms, &w_fresh);
+    let prev_40k = w_fresh.live_viral_prevalence();
+    let stage2_mus008_count = w_fresh
+        .life
+        .organisms
+        .iter()
+        .filter(|o| !o.sessile_anchored && o.nodes >= 3 && o.expr.muscle >= 0.08)
+        .count();
+    let stage2_nodes3_unanchored = w_fresh
+        .life
+        .organisms
+        .iter()
+        .filter(|o| !o.sessile_anchored && o.nodes >= 3)
+        .count();
+    let stage3_count = w_fresh
+        .life
+        .organisms
+        .iter()
+        .filter(|o| is_stage3_state(o.nodes, o.sessile_anchored, o.expr.muscle, o.expr.neural))
+        .count();
+    let neural_gt002_count = w_fresh
+        .life
+        .organisms
+        .iter()
+        .filter(|o| o.expr.neural > 0.02)
+        .count();
+    let neural_gt005_count = w_fresh
+        .life
+        .organisms
+        .iter()
+        .filter(|o| o.expr.neural > 0.05)
+        .count();
+    let mut peak_to_peak_mode_q = 0.0f64;
+    for (qmin, qmax) in q_minmax.values() {
+        for k in 0..4 {
+            if qmin[k].is_finite() && qmax[k].is_finite() && qmax[k] >= qmin[k] {
+                peak_to_peak_mode_q = peak_to_peak_mode_q.max(qmax[k] - qmin[k]);
+            }
+        }
+    }
+
+    let ckpt_path = out.join(format!("rehearsal_{rehearsal_seed}_40k.gnsz"));
+    let (ckpt_hash, ckpt_bytes) = pack(&w_fresh)?;
+    fs::write(&ckpt_path, ckpt_bytes)?;
+
+    let fresh_report = json!({
+        "seed": rehearsal_seed,
+        "tick": w_fresh.tick,
+        "checkpoint": ckpt_path.display().to_string(),
+        "checkpoint_hash": ckpt_hash,
+        "population": prev_40k.live_population,
+        "live_infected": prev_40k.live_infected,
+        "dormant_infected": prev_40k.dormant_infected,
+        "live_prevalence": prev_40k.live_prevalence,
+        "extant_viral_strains": w_fresh.patho.extant_viral_strain_count(),
+        "field_mass_umol": w_fresh.patho.field.total_mass(),
+        "viral_mass_umol": w_fresh.patho.viral_mass_total(),
+        "particle_umol": w_fresh.patho.particle_total(),
+        "total_excisions": w_fresh.patho.total_excisions,
+        "total_bursts": w_fresh.patho.total_bursts,
+        "total_clearances": w_fresh.patho.total_clearances,
+        "total_transductions": w_fresh.patho.total_transductions,
+        "total_deaths_lysis": w_fresh.patho.total_deaths_lysis,
+        "pred_bites": w_fresh.life.pred_bites,
+        "predation_deaths": w_fresh.life.predation_deaths,
+        "stage2_count": stage2_mus008_count,
+        "stage2_nodes3_unanchored": stage2_nodes3_unanchored,
+        "stage3_count": stage3_count,
+        "neural_active_count": neural_gt002_count,
+        "neural_gt005_count": neural_gt005_count,
+        "basal_all_zero": basal_all_zero,
+        "mirror_bias_max": mirror_bias_max,
+        "top32": {
+            "tier": cohort_tier,
+            "cohort_len": cohort_idx.len(),
+            "v_ratio": diag_b1.v_ratio,
+            "taxis_gain": diag_b1.taxis_gain,
+            "dx_real": diag_b1.dx_real,
+            "dx_shuf": diag_b1.dx_shuf,
+        },
+        "raw_live_top32": {
+            "v_ratio": diag_raw.v_ratio,
+            "taxis_gain": diag_raw.taxis_gain,
+            "dx_real": diag_raw.dx_real,
+            "dx_shuf": diag_raw.dx_shuf,
+        },
+        "reset_heritable_top32": {
+            "v_ratio": diag_reset.v_ratio,
+            "taxis_gain": diag_reset.taxis_gain,
+            "dx_real": diag_reset.dx_real,
+            "dx_shuf": diag_reset.dx_shuf,
+        },
+        "ablation_audit": ablation_audit,
+        "modal_sway": {
+            "max_unanchored_modal_seen": max_unanchored_modal_seen,
+            "max_anchored_modal_seen": max_anchored_modal_seen,
+            "max_total_anchored_seen": max_total_anchored_seen,
+            "peak_abs_mode_q": peak_abs_mode_q,
+            "peak_to_peak_mode_q": peak_to_peak_mode_q,
+            "peak_tip_disp_m": peak_tip_disp_m,
+            "modal_flora_tracked_ids": q_minmax.len(),
+        },
+        "anchor_adhesion_end": anchor_adhesion_end,
+        "founder_turnover": {
+            "total_excisions": w_fresh.patho.total_excisions,
+            "eligible_newborns": eligible_newborns,
+            "founders_tracked": founder_stats.len(),
+            "founders_ever_field_mass": founders_ever_field_mass,
+            "founders_with_host_entry": founders_with_host_entry,
+            "founders_with_ge2_hosts": founders_with_ge2_hosts,
+            "founders_extant_at_40k": extant_founders_at_40k.len(),
+            "top_founders": top_founders_json,
+        },
+        "funnel": funnel_json,
+        "arena_capacity_audit": arena_capacity_audit(&w_fresh.patho.arena),
+        "zero_drift": w_fresh.ledger.totals() == w_fresh.initial,
+        "atomic_drift": drift(&w_fresh),
+    });
+    save(out, &format!("fresh_40k_{rehearsal_seed}.json"), &fresh_report)?;
+    eprintln!(
+        "[step1-prepilot] Probe 3 saved: pop={} inf={} s2={} s4_recs={} v_ratio={:.3} taxis_gain={:.4}",
+        fresh_report["population"],
+        fresh_report["live_infected"],
+        fresh_report["stage2_count"],
+        fresh_report["funnel"]["stage4_paid_records_count"],
+        diag_b1.v_ratio,
+        diag_b1.taxis_gain
+    );
+
+    // =========================================================================
+    // Probe 4: 60k Gate 2C twins directly from fresh rehearsal checkpoint
+    // =========================================================================
+    eprintln!("[step1-prepilot] Starting Probe 4: 60k Gate 2C twins from rehearsal_{rehearsal_seed}_40k");
+    let contract = verification::GateContract::load_frozen().map_err(anyhow::Error::msg)?;
+    let viral_ticks = contract.get_u64("gate2.c", "ticks").map_err(anyhow::Error::msg)?;
+    let trigger_prev = contract
+        .get_f64("gate2.c", "natural_prevalence_trigger")
+        .map_err(anyhow::Error::msg)?;
+
+    let init_prev = w_fresh.live_viral_prevalence();
+    let nat_prev = init_prev.live_prevalence;
+    let mut seed_template = w_fresh;
+    let mut seeded_strains = Vec::new();
+    let seeded_by_excision = nat_prev < trigger_prev;
+    if seeded_by_excision {
+        seeded_strains = sim(seed_template.seed_viral_strains(3))?;
+        ensure!(
+            !seeded_strains.is_empty(),
+            "Probe 4: Gate 2C seeding triggered (live_prevalence={nat_prev}) but excised 0 strains"
+        );
+    }
+
+    let mut base_s2f = strain_to_founder;
+    for (&sid, s) in &seed_template.patho.arena.strains {
+        if !base_s2f.contains_key(&sid) {
+            let f = if s.parent_id == 0 {
+                sid
+            } else {
+                base_s2f
+                    .get(&s.parent_id)
+                    .copied()
+                    .unwrap_or_else(|| resolve_founder_iterative(&seed_template.patho.arena, s.parent_id))
+            };
+            base_s2f.insert(sid, f);
+        }
+    }
+
+    let mut results = BTreeMap::new();
+    let mut on_host_updates = 0u64;
+    let mut on_field_updates = 0u64;
+    let mut off_host_updates = 0u64;
+    let mut off_field_updates = 0u64;
+
+    let fork_runs: Result<Vec<(&'static str, Value, u64, u64)>> = std::thread::scope(|sc| {
+        let handles: Vec<_> = [("immune_on", true), ("immune_off", false)]
+            .into_iter()
+            .map(|(label, immune_on)| {
+                let mut fork = seed_template.clone();
+                let mut local_s2f = base_s2f.clone();
+                let base_host_updates = fork.patho_host_updates_run;
+                let base_field_updates = fork.patho_field_updates_run;
+                sc.spawn(move || -> Result<(&'static str, Value, u64, u64)> {
+                    let pool = rayon::ThreadPoolBuilder::new()
+                        .num_threads(6)
+                        .stack_size(8 * 1024 * 1024)
+                        .build()?;
+                    pool.install(|| -> Result<(&'static str, Value, u64, u64)> {
+                        fork.patho.set_immune_enabled(immune_on);
+                        let start = fork.tick;
+                        let start_excisions = fork.patho.total_excisions;
+                        let mut tracker = ViralPersistenceTracker::new(
+                            start_excisions,
+                            fork.patho.has_live_virus(),
+                        );
+                        let mut series = Vec::new();
+                        for step in 1..=viral_ticks {
+                            sim(fork.step())?;
+                            for (&sid, s) in &fork.patho.arena.strains {
+                                if !local_s2f.contains_key(&sid) {
+                                    let f = if s.parent_id == 0 {
+                                        sid
+                                    } else {
+                                        local_s2f.get(&s.parent_id).copied().unwrap_or_else(|| {
+                                            resolve_founder_iterative(&fork.patho.arena, s.parent_id)
+                                        })
+                                    };
+                                    local_s2f.insert(sid, f);
+                                }
+                            }
+                            tracker.observe_tick(
+                                step,
+                                fork.patho.has_live_virus(),
+                                fork.patho.total_excisions,
+                            );
+                            if step % 500 == 0 || step == viral_ticks {
+                                let prev_snap = fork.live_viral_prevalence();
+                                let v_mass = fork.patho.viral_mass_total();
+                                let extant_s = fork.patho.extant_viral_strain_count();
+                                tracker.sample_peaks(prev_snap.live_infected, extant_s, v_mass);
+                                if step % 2_000 == 0 || step == viral_ticks {
+                                    series.push(json!({
+                                        "step": step,
+                                        "tick": fork.tick,
+                                        "population": prev_snap.live_population,
+                                        "infected_hosts": prev_snap.live_infected,
+                                        "dormant_infected_spores": prev_snap.dormant_infected,
+                                        "prevalence": prev_snap.live_prevalence,
+                                        "active_strains": extant_s,
+                                        "extant_viral_strains": extant_s,
+                                        "viral_mass_umol": v_mass,
+                                        "particle_umol": fork.patho.particle_total(),
+                                        "total_transductions": fork.patho.total_transductions,
+                                        "total_clearances": fork.patho.total_clearances,
+                                        "total_bursts": fork.patho.total_bursts,
+                                    }));
+                                }
+                            }
+                        }
+                        sim(fork.audit())?;
+                        let summary = tracker.finalize();
+                        let persistence_ticks = summary.max_continuous_ticks;
+                        let final_prev = fork.live_viral_prevalence();
+                        let omega = fork.patho.arena.omega_summary();
+                        let lineage_subs = collect_lineage_subs(&fork.patho.arena);
+                        let zero_denom_tip_count = lineage_subs.iter().filter(|r| r[1] == 0).count();
+                        let unweighted_mean_omega_smoothed = if lineage_subs.is_empty() {
+                            0.0
+                        } else {
+                            lineage_subs
+                                .iter()
+                                .map(|r| (f64::from(r[0]) + 0.5) / (f64::from(r[1]) + 0.5))
+                                .sum::<f64>()
+                                / lineage_subs.len() as f64
+                        };
+                        let mut post_fork_only_strains_count = 0usize;
+                        let mut by_founder: BTreeMap<u32, (usize, usize, u64, u64)> = BTreeMap::new();
+                        for st in fork.patho.arena.extant_strains() {
+                            if st.born_tick > start {
+                                post_fork_only_strains_count += 1;
+                            }
+                            let f = local_s2f
+                                .get(&st.id)
+                                .copied()
+                                .unwrap_or_else(|| resolve_founder_iterative(&fork.patho.arena, st.id));
+                            let entry = by_founder.entry(f).or_insert((0, 0, 0, 0));
+                            entry.0 += 1;
+                            if st.born_tick > start {
+                                entry.1 += 1;
+                            }
+                            entry.2 += u64::from(st.key_substitutions);
+                            entry.3 += u64::from(st.neutral_substitutions);
+                        }
+                        let mut founder_rows: Vec<(u32, usize, usize, u64, u64)> = by_founder
+                            .iter()
+                            .map(|(&f, &(tips, pf_tips, k_s, n_s))| (f, tips, pf_tips, k_s, n_s))
+                            .collect();
+                        founder_rows.sort_by(|a, b| (b.3 + b.4).cmp(&(a.3 + a.4)).then_with(|| a.0.cmp(&b.0)));
+                        let founder_rows_json: Vec<Value> = founder_rows
+                            .into_iter()
+                            .take(16)
+                            .map(|(f, tips, pf_tips, k_s, n_s)| {
+                                json!({
+                                    "founder_sid": f,
+                                    "tips": tips,
+                                    "post_fork_tips": pf_tips,
+                                    "sum_key_subs": k_s,
+                                    "sum_neutral_subs": n_s,
+                                })
+                            })
+                            .collect();
+                        let post_fork_founder_summary = json!({
+                            "extant_founder_count": by_founder.len(),
+                            "post_fork_only_strains_count": post_fork_only_strains_count,
+                            "top_founders_by_subs": founder_rows_json,
+                        });
+                        let ep_json: Vec<[u64; 3]> = summary
+                            .episodes
+                            .iter()
+                            .map(|&(a, b, len)| [a, b, len])
+                            .collect();
+                        let val = json!({
+                            "immune_enabled": immune_on,
+                            "start_tick": start,
+                            "end_tick": fork.tick,
+                            "persistence_ticks": persistence_ticks,
+                            "peak_infected_hosts": summary.peak_infected_hosts,
+                            "peak_active_strains": summary.peak_extant_viral_strains,
+                            "peak_extant_viral_strains": summary.peak_extant_viral_strains,
+                            "peak_viral_mass_umol": summary.peak_viral_mass_umol,
+                            "extinction_transitions": summary.extinction_transitions,
+                            "reappearances": summary.reappearances,
+                            "viral_persistence_gap_count": summary.reappearances,
+                            "viral_persistence_episodes": ep_json,
+                            "new_excisions_during_run": fork.patho.total_excisions.saturating_sub(start_excisions),
+                            "re_excisions_after_gap": summary.re_excisions_after_gap,
+                            "final_population": final_prev.live_population,
+                            "final_infected_hosts": final_prev.live_infected,
+                            "final_live_infected_hosts": final_prev.live_infected,
+                            "final_dormant_infected_spores": final_prev.dormant_infected,
+                            "final_viral_mass_umol": fork.patho.viral_mass_total(),
+                            "final_extant_viral_strains": fork.patho.extant_viral_strain_count(),
+                            "final_microbiome_umol": fork.patho.microbiome_total(),
+                            "final_particle_umol": fork.patho.particle_total(),
+                            "total_excisions": fork.patho.total_excisions,
+                            "total_transductions": fork.patho.total_transductions,
+                            "total_clearances": fork.patho.total_clearances,
+                            "total_bursts": fork.patho.total_bursts,
+                            "total_deaths_lysis": fork.patho.total_deaths_lysis,
+                            "total_deaths_autoimmune": fork.patho.total_deaths_autoimmune,
+                            "omega_summary": omega,
+                            "lineage_substitutions": lineage_subs,
+                            "zero_denom_tip_count": zero_denom_tip_count,
+                            "unweighted_mean_omega_smoothed": unweighted_mean_omega_smoothed,
+                            "post_fork_founder_summary": post_fork_founder_summary,
+                            "arena_capacity_audit": arena_capacity_audit(&fork.patho.arena),
+                            "atomic_drift": drift(&fork),
+                            "hash": sim(fork.hash())?,
+                            "series": series,
+                        });
+                        Ok((
+                            label,
+                            val,
+                            fork.patho_host_updates_run.saturating_sub(base_host_updates),
+                            fork.patho_field_updates_run.saturating_sub(base_field_updates),
+                        ))
+                    })
+                })
+            })
+            .collect();
+        let mut out_v = Vec::with_capacity(handles.len());
+        for h in handles {
+            out_v.push(h.join().map_err(|_| anyhow::anyhow!("viral fork thread panicked"))??);
+        }
+        Ok(out_v)
+    });
+    for (label, val, h_upd, f_upd) in fork_runs? {
+        if label == "immune_on" {
+            on_host_updates = h_upd;
+            on_field_updates = f_upd;
+        } else {
+            off_host_updates = h_upd;
+            off_field_updates = f_upd;
+        }
+        results.insert(label, val);
+    }
+
+    let viral_report = json!({
+        "seed": rehearsal_seed,
+        "ticks": viral_ticks,
+        "host_cadence_ticks": sim_world::PATHO_HOST_CADENCE_TICKS,
+        "hijack_floor_mode": sim_world::PATHO_HIJACK_FLOOR_MODE,
+        "decay_rate_scale_milli": 1000u32,
+        "natural_prevalence_at_200k": nat_prev,
+        "natural_prevalence_at_40k": nat_prev,
+        "initial_live_population": init_prev.live_population,
+        "initial_live_infected_hosts": init_prev.live_infected,
+        "initial_dormant_infected_spores": init_prev.dormant_infected,
+        "seeded_by_de_novo_excision": seeded_by_excision,
+        "seeded_strain_ids": seeded_strains,
+        "on_host_updates": on_host_updates,
+        "on_field_updates": on_field_updates,
+        "off_host_updates": off_host_updates,
+        "off_field_updates": off_field_updates,
+        "base_arena_capacity_audit": arena_capacity_audit(&seed_template.patho.arena),
+        "immune_on": results["immune_on"],
+        "immune_off": results["immune_off"],
+    });
+    save(out, &format!("viral_2c_fresh_{rehearsal_seed}.json"), &viral_report)?;
+    println!("step1-prepilot saved to {}", out.display());
+    Ok(())
+}
+
+fn run_step0_check(ckpt: &Path, out: &Path) -> Result<()> {
+    use std::collections::BTreeSet;
+
+    let mut w_sat = sim(World::new_saturated_benchmark(CANONICAL_SEED, 4096, 16384))?;
+    let _ = sim(w_sat.seed_viral_strains(2))?;
+    sim(w_sat.advance(8))?;
+    let mut w_sat1 = w_sat.clone();
+    let mut w_sat8 = w_sat;
+    let pool1 = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .stack_size(8 * 1024 * 1024)
+        .build()?;
+    let sat_1t_ms = pool1.install(|| -> Result<f64> {
+        let t0 = Instant::now();
+        sim(w_sat1.advance(8 + 64))?;
+        Ok(t0.elapsed().as_secs_f64() * 1000.0)
+    })?;
+    let pool8 = rayon::ThreadPoolBuilder::new()
+        .num_threads(8)
+        .stack_size(8 * 1024 * 1024)
+        .build()?;
+    let sat_8t_ms = pool8.install(|| -> Result<f64> {
+        let t0 = Instant::now();
+        sim(w_sat8.advance(8 + 64))?;
+        Ok(t0.elapsed().as_secs_f64() * 1000.0)
+    })?;
+    sim(w_sat1.audit())?;
+    let h_sat1 = sim(w_sat1.hash())?;
+    let h_sat8 = sim(w_sat8.hash())?;
+    ensure!(h_sat1 == h_sat8, "sat 1t vs 8t hash mismatch: {h_sat1} != {h_sat8}");
+
+    let raw = fs::read(ckpt).with_context(|| format!("read {}", ckpt.display()))?;
+    let u = unpack_with_provenance(&raw)?;
+    let mut w_ck = u.world;
+    let resolve_founder = |arena: &sim_patho::strain::StrainArena, sid: u32| -> u32 {
+        let mut cur = sid;
+        let mut vis = BTreeSet::new();
+        while let Some(st) = arena.get(cur) {
+            if st.parent_id == 0 || !vis.insert(cur) || arena.get(st.parent_id).is_none() {
+                break;
+            }
+            cur = st.parent_id;
+        }
+        cur
+    };
+    let mut s2f = BTreeMap::<u32, u32>::new();
+    for (&sid, _) in &w_ck.patho.arena.strains {
+        s2f.insert(sid, resolve_founder(&w_ck.patho.arena, sid));
+    }
+    let mut step_ns = 0u128;
+    let mut founder_ns = 0u128;
+    pool8.install(|| -> Result<()> {
+        for _ in 0..512u64 {
+            let t0 = Instant::now();
+            sim(w_ck.step())?;
+            step_ns += t0.elapsed().as_nanos();
+            let t1 = Instant::now();
+            for (&sid, s) in &w_ck.patho.arena.strains {
+                if !s2f.contains_key(&sid) {
+                    let f = if s.parent_id == 0 {
+                        sid
+                    } else {
+                        s2f.get(&s.parent_id)
+                            .copied()
+                            .unwrap_or_else(|| resolve_founder(&w_ck.patho.arena, s.parent_id))
+                    };
+                    s2f.insert(sid, f);
+                }
+            }
+            founder_ns += t1.elapsed().as_nanos();
+        }
+        Ok(())
+    })?;
+    sim(w_ck.audit())?;
+    let h_ck = sim(w_ck.hash())?;
+    let doc = json!({
+        "sat_64t_hash_1t": h_sat1,
+        "sat_64t_hash_8t": h_sat8,
+        "sat_64t_1t_ms": sat_1t_ms,
+        "sat_64t_8t_ms": sat_8t_ms,
+        "sat_zero_drift": w_sat1.ledger.totals() == w_sat1.initial,
+        "ckpt_end_tick": w_ck.tick,
+        "ckpt_512t_hash": h_ck,
+        "ckpt_512t_step_ms": step_ns as f64 / 1.0e6,
+        "ckpt_512t_founder_loop_ms": founder_ns as f64 / 1.0e6,
+        "ckpt_zero_drift": w_ck.ledger.totals() == w_ck.initial,
+        "ckpt_active_strains_end": w_ck.patho.arena.active_count(),
+        "ckpt_extant_strains_end": w_ck.patho.extant_viral_strain_count(),
+    });
+    save(out, "step0_check.json", &doc)?;
+    println!("{}", serde_json::to_string_pretty(&doc)?);
     Ok(())
 }
 
