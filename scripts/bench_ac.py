@@ -13,13 +13,14 @@ Exit codes:
   1 - Benchmark execution failed (or child's non-zero exit code), invalid --exe/--out path, or invalid JSON output
   2 - Invalid CLI arguments (argparse validation)
   3 - Battery power detected (ACLineStatus == 0)
-  4 - Host stayed contended or AC/Defender/Utility telemetry unavailable after retries / timeout
+  4 - Host stayed contended or AC/Defender/Utility/BgCPU telemetry unavailable/exceeded after retries / timeout
   5 - Clean host telemetry, but saturation-bench reported passed=false
 """
 from __future__ import annotations
 
 import argparse
 import ctypes
+from datetime import datetime, timezone
 import json
 import math
 import os
@@ -42,6 +43,10 @@ def defender_is_ok(def_pct: float, defender_max_pct: float) -> bool:
 
 def utility_is_ok(util_pct: float, utility_max_pct: float) -> bool:
     return utility_max_pct <= 0.0 or (math.isfinite(util_pct) and 0.0 <= util_pct <= utility_max_pct)
+
+
+def bg_cpu_is_ok(bg_pct: float, bg_max_pct: float) -> bool:
+    return bg_max_pct <= 0.0 or (math.isfinite(bg_pct) and 0.0 <= bg_pct <= bg_max_pct)
 
 
 def perf_is_idle(util_pct: float) -> bool:
@@ -101,73 +106,239 @@ def get_ac_line_status() -> int:
     return 255
 
 
-def sample_host_telemetry() -> tuple[int, float, float, float, float]:
-    """Sample `(ac_line_status, msmpeng_cpu_pct, total_cpu_utility_pct, proc_perf_pct, proc_freq_mhz)` locale-safely.
+_WIN32_INIT = False
+_PDH = None
+_K32 = None
+_FILETIME_CLS = None
+_PDH_VAL_CLS = None
+
+_PDH_FMT_DOUBLE = 0x00000200
+_PDH_VALID_STATUS = {0x00000000, 0x00000001}
+_PDH_NO_INSTANCE_CODES = {0x800007D0, 0x800007D1, 0x800007D5, 0xC0000BB8, 0xC0000BB9}
+
+
+def _utc_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _ensure_win32() -> bool:
+    global _WIN32_INIT, _PDH, _K32, _FILETIME_CLS, _PDH_VAL_CLS
+    if os.name != "nt":
+        return False
+    if _WIN32_INIT:
+        return True
+    from ctypes import wintypes
+
+    class FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    class PDH_FMT_COUNTERVALUE(ctypes.Structure):
+        _fields_ = [("CStatus", wintypes.DWORD), ("doubleValue", ctypes.c_double)]
+
+    k32 = ctypes.windll.kernel32
+    k32.GetCurrentProcess.argtypes = []
+    k32.GetCurrentProcess.restype = wintypes.HANDLE
+    k32.GetSystemTimes.argtypes = [
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+    ]
+    k32.GetSystemTimes.restype = wintypes.BOOL
+    k32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+        ctypes.POINTER(FILETIME),
+    ]
+    k32.GetProcessTimes.restype = wintypes.BOOL
+
+    pdh = ctypes.windll.pdh
+    pdh.PdhOpenQueryW.argtypes = [wintypes.LPCWSTR, ctypes.c_size_t, ctypes.POINTER(wintypes.HANDLE)]
+    pdh.PdhOpenQueryW.restype = wintypes.DWORD
+    pdh.PdhAddEnglishCounterW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPCWSTR,
+        ctypes.c_size_t,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    pdh.PdhAddEnglishCounterW.restype = wintypes.DWORD
+    pdh.PdhCollectQueryData.argtypes = [wintypes.HANDLE]
+    pdh.PdhCollectQueryData.restype = wintypes.DWORD
+    pdh.PdhGetFormattedCounterValue.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(PDH_FMT_COUNTERVALUE),
+    ]
+    pdh.PdhGetFormattedCounterValue.restype = wintypes.DWORD
+    pdh.PdhCloseQuery.argtypes = [wintypes.HANDLE]
+    pdh.PdhCloseQuery.restype = wintypes.DWORD
+
+    _FILETIME_CLS = FILETIME
+    _PDH_VAL_CLS = PDH_FMT_COUNTERVALUE
+    _K32 = k32
+    _PDH = pdh
+    _WIN32_INIT = True
+    return True
+
+
+def _filetime_to_100ns(ft) -> int:
+    return (int(ft.dwHighDateTime) << 32) | int(ft.dwLowDateTime)
+
+
+def read_system_times() -> tuple[int, int, int] | None:
+    if not _ensure_win32():
+        return None
+    idle, kern, user = _FILETIME_CLS(), _FILETIME_CLS(), _FILETIME_CLS()
+    if not _K32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kern), ctypes.byref(user)):
+        return None
+    return _filetime_to_100ns(idle), _filetime_to_100ns(kern), _filetime_to_100ns(user)
+
+
+def read_process_cpu_100ns(handle) -> int:
+    if not _ensure_win32() or handle is None:
+        return -1
+    c_t, e_t, k_t, u_t = _FILETIME_CLS(), _FILETIME_CLS(), _FILETIME_CLS(), _FILETIME_CLS()
+    if not _K32.GetProcessTimes(handle, ctypes.byref(c_t), ctypes.byref(e_t), ctypes.byref(k_t), ctypes.byref(u_t)):
+        return -1
+    return _filetime_to_100ns(k_t) + _filetime_to_100ns(u_t)
+
+
+class _PdhSession:
+    def __init__(self) -> None:
+        from ctypes import wintypes
+
+        self.q = wintypes.HANDLE()
+        rc = _PDH.PdhOpenQueryW(None, 0, ctypes.byref(self.q)) & 0xFFFFFFFF
+        if rc != 0:
+            raise OSError(f"PdhOpenQueryW failed: 0x{rc:08x}")
+        self.util_h, self.util_add = self._add(r"\Processor Information(_Total)\% Processor Utility")
+        self.perf_h, self.perf_add = self._add(r"\Processor Information(_Total)\% Processor Performance")
+        self.freq_h, self.freq_add = self._add(r"\Processor Information(_Total)\Processor Frequency")
+        self.def0_h, self.def0_add = self._add(r"\Process(MsMpEng)\% Processor Time")
+        self.def1_h, self.def1_add = self._add(r"\Process(MsMpEng#1)\% Processor Time")
+
+    def _add(self, path: str) -> tuple[object, int]:
+        from ctypes import wintypes
+
+        h = wintypes.HANDLE()
+        rc = _PDH.PdhAddEnglishCounterW(self.q, path, 0, ctypes.byref(h)) & 0xFFFFFFFF
+        return (h if rc == 0 else None), rc
+
+    def collect(self) -> bool:
+        return (_PDH.PdhCollectQueryData(self.q) & 0xFFFFFFFF) == 0
+
+    def _read_one(self, h, add_rc: int, allow_no_inst: bool = False) -> float:
+        if h is None:
+            if allow_no_inst and add_rc in _PDH_NO_INSTANCE_CODES:
+                return 0.0
+            return -1.0
+        val = _PDH_VAL_CLS()
+        rc = _PDH.PdhGetFormattedCounterValue(h, _PDH_FMT_DOUBLE, None, ctypes.byref(val)) & 0xFFFFFFFF
+        cstatus = val.CStatus & 0xFFFFFFFF
+        if allow_no_inst and (rc in _PDH_NO_INSTANCE_CODES or cstatus in _PDH_NO_INSTANCE_CODES):
+            return 0.0
+        if rc != 0 or cstatus not in _PDH_VALID_STATUS:
+            return -1.0
+        v = float(val.doubleValue)
+        if not math.isfinite(v) or v < 0.0:
+            return -1.0
+        return v
+
+    def read_values(self) -> tuple[float, float, float, float]:
+        d0 = self._read_one(self.def0_h, self.def0_add, allow_no_inst=True)
+        d1 = self._read_one(self.def1_h, self.def1_add, allow_no_inst=True)
+        d = -1.0 if d0 < 0.0 else (d0 if d1 < 0.0 else d0 + d1)
+        u = self._read_one(self.util_h, self.util_add)
+        p = self._read_one(self.perf_h, self.perf_add)
+        f = self._read_one(self.freq_h, self.freq_add)
+        return d, u, p, f
+
+    def close(self) -> None:
+        if getattr(self, "q", None):
+            _PDH.PdhCloseQuery(self.q)
+            self.q = None
+
+
+def sample_host_telemetry(interval_s: float = 1.0) -> tuple[int, float, float, float, float]:
+    """Sample `(ac_line_status, msmpeng_cpu_pct, total_cpu_utility_pct, proc_perf_pct, proc_freq_mhz)` in-process via Win32 PDH.
 
     On non-Windows hosts, returns `(255, 0.0, -1.0, -1.0, -1.0)` because AC status is unmeasured
     (`--allow-battery` governs acceptance), Defender is absent, and Windows performance counters
     are unavailable.
     """
     ac = get_ac_line_status()
-    if os.name != "nt":
+    if not _ensure_win32():
         return ac, 0.0, -1.0, -1.0, -1.0
 
-    ps = (
-        "$inv = [System.Globalization.CultureInfo]::InvariantCulture; "
-        "$u = -1.0; $p = -1.0; $f = -1.0; "
-        "try { $cs = (Get-Counter -Counter @("
-        "'\\Processor Information(_Total)\\% Processor Utility',"
-        "'\\Processor Information(_Total)\\% Processor Performance',"
-        "'\\Processor Information(_Total)\\Processor Frequency') "
-        "-SampleInterval 1 -MaxSamples 1 -ErrorAction Stop).CounterSamples; "
-        "if ($null -ne $cs) { foreach ($c in $cs) { "
-        "if ($null -eq $c -or $null -eq $c.Status -or $c.Status -ne 0 -or $null -eq $c.CookedValue) { continue }; "
-        "$v = [double]$c.CookedValue; "
-        "if ([double]::IsNaN($v) -or [double]::IsInfinity($v) -or $v -lt 0.0) { continue }; "
-        "$path = [string]$c.Path; "
-        "if ($path.EndsWith('% processor utility')) { $u = $v } "
-        "elseif ($path.EndsWith('% processor performance')) { $p = $v } "
-        "elseif ($path.EndsWith('processor frequency')) { $f = $v } } } } catch {}; "
-        "$d = -1.0; "
-        "try { $ds = (Get-Counter '\\Process(MsMpEng*)\\% Processor Time' "
-        "-SampleInterval 1 -MaxSamples 1 -ErrorAction Stop).CounterSamples; "
-        "if ($null -ne $ds -and $ds.Count -gt 0) { $sum = 0.0; $ok = $true; "
-        "foreach ($x in $ds) { "
-        "if ($null -eq $x -or $null -eq $x.Status -or $x.Status -ne 0 -or $null -eq $x.CookedValue) { $ok = $false; break }; "
-        "$v = [double]$x.CookedValue; "
-        "if ([double]::IsNaN($v) -or [double]::IsInfinity($v) -or $v -lt 0.0) { $ok = $false; break }; "
-        "$sum += $v }; "
-        "if ($ok -and -not [double]::IsNaN($sum) -and -not [double]::IsInfinity($sum)) { $d = $sum } } } catch {}; "
-        "Write-Output ([string]::Format($inv, '{0:G17} {1:G17} {2:G17} {3:G17}', $d, $u, $p, $f))"
-    )
+    sess = None
     try:
-        out = subprocess.check_output(
-            ["powershell", "-NoProfile", "-Command", ps],
-            text=True,
-            stderr=subprocess.DEVNULL,
-            timeout=15,
-        ).strip()
-        lines = out.splitlines()
-        if not lines:
+        sess = _PdhSession()
+        if not sess.collect():
             return ac, -1.0, -1.0, -1.0, -1.0
-        parts = lines[-1].split()
-        if len(parts) != 4:
+        time.sleep(max(0.25, interval_s))
+        if not sess.collect():
             return ac, -1.0, -1.0, -1.0, -1.0
-        d = float(parts[0])
-        u = float(parts[1])
-        p = float(parts[2])
-        f = float(parts[3])
-        if not math.isfinite(d) or d < 0.0:
-            d = -1.0
-        if not math.isfinite(u) or u < 0.0:
-            u = -1.0
-        if not math.isfinite(p) or p < 0.0:
-            p = -1.0
-        if not math.isfinite(f) or f < 0.0:
-            f = -1.0
+        d, u, p, f = sess.read_values()
         return ac, d, u, p, f
     except Exception:
         return ac, -1.0, -1.0, -1.0, -1.0
+    finally:
+        if sess is not None:
+            sess.close()
+
+
+def sample_post_telemetry_settled(
+    settle_s: float = 1.0,
+    interval_s: float = 1.0,
+) -> tuple[int, list[dict[str, object]]]:
+    """Capture immediate ACLineStatus, discard `[0, settle_s]` post-exit settling interval, then collect 2 fixed 1s PDH windows."""
+    ac = get_ac_line_status()
+    if not _ensure_win32():
+        return ac, [
+            {"rel_start": 0.0, "rel_end": 0.0, "utc_start": "", "utc_end": "", "def": 0.0, "util": -1.0, "perf": -1.0, "freq": -1.0},
+            {"rel_start": 0.0, "rel_end": 0.0, "utc_start": "", "utc_end": "", "def": 0.0, "util": -1.0, "perf": -1.0, "freq": -1.0},
+        ]
+
+    sess = None
+    try:
+        t_ref = time.monotonic()
+        sess = _PdhSession()
+        if not sess.collect():
+            return ac, []
+        time.sleep(max(0.25, settle_s))
+        if not sess.collect():
+            return ac, []
+        t_prev = time.monotonic() - t_ref
+        u_prev = _utc_iso()
+        windows: list[dict[str, object]] = []
+        for _ in range(2):
+            time.sleep(max(0.25, interval_s))
+            if not sess.collect():
+                return ac, windows
+            t_cur = time.monotonic() - t_ref
+            u_cur = _utc_iso()
+            d, u, p, f = sess.read_values()
+            windows.append(
+                {
+                    "rel_start": t_prev,
+                    "rel_end": t_cur,
+                    "utc_start": u_prev,
+                    "utc_end": u_cur,
+                    "def": d,
+                    "util": u,
+                    "perf": p,
+                    "freq": f,
+                }
+            )
+            t_prev, u_prev = t_cur, u_cur
+        return ac, windows
+    except Exception:
+        return ac, []
+    finally:
+        if sess is not None:
+            sess.close()
 
 
 def wait_for_quiet_ac(
@@ -265,6 +436,12 @@ def main() -> int:
         help="Max total %% Processor Utility considered uncontended (0 = disabled; default 5.0)",
     )
     parser.add_argument(
+        "--bg-cpu-max",
+        type=float,
+        default=5.0,
+        help="Max concurrent background CPU%% during child run via GetSystemTimes/GetProcessTimes (0 = disabled; default 5.0)",
+    )
+    parser.add_argument(
         "--min-perf-pct",
         type=float,
         default=0.0,
@@ -281,6 +458,7 @@ def main() -> int:
         ("--max-wait", args.max_wait),
         ("--defender-max", args.defender_max),
         ("--utility-max", args.utility_max),
+        ("--bg-cpu-max", args.bg_cpu_max),
         ("--min-perf-pct", args.min_perf_pct),
     ):
         if not math.isfinite(val) or val < 0.0:
@@ -364,12 +542,39 @@ def main() -> int:
             dir=str(out_path.parent),
         ) as child_dir:
             tmp_path = Path(child_dir) / "stdout.json"
+            win32_ok = _ensure_win32()
+            cur_proc = _K32.GetCurrentProcess() if win32_ok else None
+            sys0 = read_system_times() if win32_ok else None
+            wrap0 = read_process_cpu_100ns(cur_proc) if win32_ok else -1
+            sys1 = None
+            wrap1 = -1
+            child_cpu = -1
             with tmp_path.open("wb") as fh:
-                proc = subprocess.run(
+                with subprocess.Popen(
                     [str(exe), "--out", str(child_dir), args.mode],
                     cwd=str(ROOT),
                     stdout=fh,
-                )
+                ) as proc:
+                    child_handle = int(proc._handle) if win32_ok and getattr(proc, "_handle", None) is not None else None
+                    child_rc = proc.wait()
+                    if win32_ok:
+                        from ctypes import wintypes
+
+                        sys1 = read_system_times()
+                        wrap1 = read_process_cpu_100ns(cur_proc)
+                        if child_handle is not None:
+                            child_cpu = read_process_cpu_100ns(wintypes.HANDLE(child_handle))
+            if not win32_ok:
+                bg_cpu_pct = 0.0
+            elif sys0 is not None and sys1 is not None and wrap0 >= 0 and wrap1 >= 0 and child_cpu >= 0:
+                d_total = (sys1[1] - sys0[1]) + (sys1[2] - sys0[2])
+                d_busy = d_total - (sys1[0] - sys0[0])
+                d_wrap = max(0, wrap1 - wrap0)
+                d_bg = max(0, d_busy - child_cpu - d_wrap)
+                bg_cpu_pct = (100.0 * d_bg / d_total) if d_total > 0 else -1.0
+            else:
+                bg_cpu_pct = -1.0
+
             child_perf = Path(child_dir) / "performance.json"
             payload_path = (
                 child_perf
@@ -380,17 +585,24 @@ def main() -> int:
                 )
                 else tmp_path
             )
-            post_ac, post_def, post_util, post_perf, post_freq = sample_host_telemetry()
-            post_perf_tag = " (idle)" if perf_is_idle(post_util) else ""
+            post_ac, post_windows = sample_post_telemetry_settled(1.0, 1.0)
+            win_strs = []
+            for wi, w in enumerate(post_windows, 1):
+                tag = " (idle)" if perf_is_idle(float(w["util"])) else ""
+                win_strs.append(
+                    f"W{wi}[+{w['rel_start']:.2f}..{w['rel_end']:.2f}s {w['utc_start']}..{w['utc_end']} "
+                    f"Def={w['def']:.2f}% Util={w['util']:.2f}% Perf={w['perf']:.2f}%{tag} Freq={w['freq']:.0f}MHz]"
+                )
+            if not win_strs:
+                win_strs.append("W[unavailable]")
             print(
                 f"ATTEMPT {attempt}/{total_attempts} POST: "
-                f"rc={proc.returncode} bytes={payload_path.stat().st_size} "
-                f"ACLineStatus={post_ac} MsMpEng={post_def:.2f}% Utility={post_util:.2f}% "
-                f"Perf={post_perf:.2f}%{post_perf_tag} Freq={post_freq:.0f}MHz",
+                f"rc={child_rc} bytes={payload_path.stat().st_size} "
+                f"ACLineStatus={post_ac} BgCPU={bg_cpu_pct:.2f}% {' '.join(win_strs)}",
                 flush=True,
             )
-            if proc.returncode != 0:
-                return proc.returncode
+            if child_rc != 0:
+                return child_rc
             if post_ac == 0 and not allow_battery:
                 print("BATTERY_TRANSITION_DURING_RUN", flush=True)
                 return 3
@@ -403,11 +615,19 @@ def main() -> int:
             print(f"ATTEMPT {attempt}/{total_attempts} SUMMARY: {json.dumps(summary)}", flush=True)
 
             post_ac_ok = ac_is_ok(post_ac, allow_battery)
-            post_def_ok = defender_is_ok(post_def, args.defender_max)
+            post_bg_ok = bg_cpu_is_ok(bg_cpu_pct, args.bg_cpu_max)
             post_util_limit = args.utility_max
-            post_util_ok = utility_is_ok(post_util, post_util_limit)
-            post_perf_ok = perf_is_ok(post_perf, args.min_perf_pct, post_util)
-            if post_ac_ok and post_def_ok and post_util_ok and post_perf_ok:
+            have_two_windows = len(post_windows) == 2
+            post_def_ok = have_two_windows and all(
+                defender_is_ok(float(w["def"]), args.defender_max) for w in post_windows
+            )
+            post_util_ok = have_two_windows and all(
+                utility_is_ok(float(w["util"]), post_util_limit) for w in post_windows
+            )
+            post_perf_ok = have_two_windows and all(
+                perf_is_ok(float(w["perf"]), args.min_perf_pct, float(w["util"])) for w in post_windows
+            )
+            if post_ac_ok and post_bg_ok and post_def_ok and post_util_ok and post_perf_ok:
                 payload_path.replace(out_path)
                 if args.mode == "saturation-bench" and summary.get("passed") is False:
                     print(f"BENCH_GATE_FAILED: wrote {out_path}", flush=True)
@@ -418,21 +638,32 @@ def main() -> int:
             reasons = []
             if not post_ac_ok:
                 reasons.append(f"ACLineStatus=unknown ({post_ac})")
-            if not post_def_ok:
-                if not math.isfinite(post_def) or post_def < 0.0:
-                    reasons.append(f"MsMpEng=unavailable ({post_def})")
+            if not post_bg_ok:
+                if not math.isfinite(bg_cpu_pct) or bg_cpu_pct < 0.0:
+                    reasons.append(f"BgCPU=unavailable ({bg_cpu_pct})")
                 else:
-                    reasons.append(f"MsMpEng={post_def:.6g}% > {args.defender_max:.6g}%")
-            if not post_util_ok:
-                if not math.isfinite(post_util) or post_util < 0.0:
-                    reasons.append(f"Utility=unavailable ({post_util})")
-                else:
-                    reasons.append(f"Utility={post_util:.6g}% > {post_util_limit:.6g}%")
-            if not post_perf_ok:
-                if not math.isfinite(post_perf) or post_perf < 0.0:
-                    reasons.append(f"Perf=unavailable ({post_perf})")
-                else:
-                    reasons.append(f"Perf={post_perf:.6g}% < {args.min_perf_pct:.6g}%")
+                    reasons.append(f"BgCPU={bg_cpu_pct:.6g}% > {args.bg_cpu_max:.6g}%")
+            if not have_two_windows:
+                reasons.append(f"PostWindows={len(post_windows)}/2")
+            else:
+                if not post_def_ok:
+                    post_def_vals = [float(w["def"]) for w in post_windows]
+                    if any((not math.isfinite(v) or v < 0.0) for v in post_def_vals):
+                        reasons.append(f"MsMpEng=unavailable ({post_def_vals})")
+                    else:
+                        reasons.append(f"MsMpEng={max(post_def_vals):.6g}% > {args.defender_max:.6g}%")
+                if not post_util_ok:
+                    post_util_vals = [float(w["util"]) for w in post_windows]
+                    if any((not math.isfinite(v) or v < 0.0) for v in post_util_vals):
+                        reasons.append(f"Utility=unavailable ({post_util_vals})")
+                    else:
+                        reasons.append(f"Utility={max(post_util_vals):.6g}% > {post_util_limit:.6g}%")
+                if not post_perf_ok:
+                    post_perf_vals = [float(w["perf"]) for w in post_windows]
+                    if any((not math.isfinite(v) or v < 0.0) for v in post_perf_vals):
+                        reasons.append(f"Perf=unavailable ({post_perf_vals})")
+                    else:
+                        reasons.append(f"Perf={min(post_perf_vals):.6g}% < {args.min_perf_pct:.6g}%")
             contended_path = save_unique_contended(payload_path, out_path, attempt)
             print(
                 f"POST_CONTENDED ({'; '.join(reasons)}), saved {contended_path}",
