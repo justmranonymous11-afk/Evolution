@@ -9,5 +9,7 @@ libm.workspace = true
 rayon.workspace = true
 tracing.workspace = true
 blake3.workspace = true
+[dev-dependencies]
+bincode.workspace = true
 [features]
 heavy = []

@@ -345,6 +345,135 @@ fn sort_locus_indices_stack(loci: &[GeneLocus]) -> ([usize; 16], usize) {
     (idx, n)
 }
 
+#[inline]
+fn recombine_matched_locus(
+    la: &GeneLocus,
+    lb: &GeneLocus,
+    r_loc: u64,
+    r_recomb: u64,
+    intralocus_ancestral: bool,
+) -> GeneLocus {
+    if !intralocus_ancestral || la.innovation >= 2 {
+        return if r_loc & 1 == 0 {
+            la.clone()
+        } else {
+            lb.clone()
+        };
+    }
+    let weights = std::array::from_fn(|d| {
+        if ((r_recomb >> d) & 1) == 0 {
+            la.weights[d]
+        } else {
+            lb.weights[d]
+        }
+    });
+    let row0_from_a = ((r_recomb >> 8) & 1) == 0;
+    let row1_from_a = ((r_recomb >> 9) & 1) == 0;
+    let neural_cis = [
+        if row0_from_a {
+            la.neural_cis[0]
+        } else {
+            lb.neural_cis[0]
+        },
+        if row1_from_a {
+            la.neural_cis[1]
+        } else {
+            lb.neural_cis[1]
+        },
+    ];
+    let mask0 = if row0_from_a {
+        la.neural_flip_mask & 0x00FF
+    } else {
+        lb.neural_flip_mask & 0x00FF
+    };
+    let mask1 = if row1_from_a {
+        la.neural_flip_mask & 0xFF00
+    } else {
+        lb.neural_flip_mask & 0xFF00
+    };
+    GeneLocus {
+        innovation: la.innovation,
+        weights,
+        neural_cis,
+        neural_flip_mask: mask0 | mask1,
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn merge_recombined_loci<'a, F, G>(
+    na: usize,
+    nb: usize,
+    get_a: F,
+    get_b: G,
+    seed: u64,
+    tick: u64,
+    child: u64,
+    intralocus_ancestral: bool,
+) -> Vec<GeneLocus>
+where
+    F: Fn(usize) -> &'a GeneLocus,
+    G: Fn(usize) -> &'a GeneLocus,
+{
+    let mut loci = Vec::with_capacity(na.max(nb).min(16));
+    let mut sub = 100u64;
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < na && j < nb {
+        let sub_cur = sub;
+        let r = draw(seed, tick, child, sub_cur);
+        sub += 1;
+        let la = get_a(i);
+        let lb = get_b(j);
+        if la.innovation == lb.innovation {
+            if loci.len() < 16 {
+                let r_recomb = if intralocus_ancestral && la.innovation < 2 {
+                    draw(seed, tick, child, 0x4000_0000u64.wrapping_add(sub_cur))
+                } else {
+                    0
+                };
+                loci.push(recombine_matched_locus(
+                    la,
+                    lb,
+                    r,
+                    r_recomb,
+                    intralocus_ancestral,
+                ));
+            }
+            i += 1;
+            j += 1;
+        } else if la.innovation < lb.innovation {
+            if loci.len() < 16 && (la.innovation <= 1 || (r & 1 == 0)) {
+                loci.push(la.clone());
+            }
+            i += 1;
+        } else {
+            if loci.len() < 16 && (lb.innovation <= 1 || (r & 1 == 1)) {
+                loci.push(lb.clone());
+            }
+            j += 1;
+        }
+    }
+    while i < na && loci.len() < 16 {
+        let r = draw(seed, tick, child, sub);
+        sub += 1;
+        let la = get_a(i);
+        if la.innovation <= 1 || (r & 1 == 0) {
+            loci.push(la.clone());
+        }
+        i += 1;
+    }
+    while j < nb && loci.len() < 16 {
+        let r = draw(seed, tick, child, sub);
+        sub += 1;
+        let lb = get_b(j);
+        if lb.innovation <= 1 || (r & 1 == 1) {
+            loci.push(lb.clone());
+        }
+        j += 1;
+    }
+    loci
+}
+
 impl Genome {
     /// NEAT-style homologous genetic distance combining locus alignment,
     /// matched regulatory weight divergence, and GameteBindin tag distance.
@@ -440,103 +569,46 @@ impl Genome {
         0.75 * (disjoint as f64 / denom) + 1.25 * avg_w + 1.5 * gamete_hd + 0.35 * pigment_d
     }
 
-    /// Deterministic homologous chromosomal crossover aligned by innovation ID.
-    pub fn crossover(&self, other: &Self, seed: u64, tick: u64, child: u64) -> Self {
-        let mut loci = Vec::with_capacity(self.loci.len().max(other.loci.len()).min(16));
-        let mut sub = 100u64;
-        if self.loci.len() <= 16 && other.loci.len() <= 16 {
+    /// Deterministic homologous chromosomal crossover aligned by innovation ID, with optional
+    /// fair intralocus assortment across matched ancestral (`innovation < 2`) somatic lanes and
+    /// neural cis rows (+ matching 8-bit flip masks).
+    pub fn crossover_with_options(
+        &self,
+        other: &Self,
+        seed: u64,
+        tick: u64,
+        child: u64,
+        intralocus_ancestral: bool,
+    ) -> Self {
+        let loci = if self.loci.len() <= 16 && other.loci.len() <= 16 {
             let (ia, na) = sort_locus_indices_stack(&self.loci);
             let (ib, nb) = sort_locus_indices_stack(&other.loci);
-            let (mut i, mut j) = (0usize, 0usize);
-            while i < na && j < nb {
-                let r = draw(seed, tick, child, sub);
-                sub += 1;
-                let la = &self.loci[ia[i]];
-                let lb = &other.loci[ib[j]];
-                if la.innovation == lb.innovation {
-                    if r & 1 == 0 {
-                        loci.push(la.clone());
-                    } else {
-                        loci.push(lb.clone());
-                    }
-                    i += 1;
-                    j += 1;
-                } else if la.innovation < lb.innovation {
-                    if loci.len() < 16 && (la.innovation <= 1 || (r & 1 == 0)) {
-                        loci.push(la.clone());
-                    }
-                    i += 1;
-                } else {
-                    if loci.len() < 16 && (lb.innovation <= 1 || (r & 1 == 1)) {
-                        loci.push(lb.clone());
-                    }
-                    j += 1;
-                }
-            }
-            while i < na && loci.len() < 16 {
-                let r = draw(seed, tick, child, sub);
-                sub += 1;
-                let la = &self.loci[ia[i]];
-                if la.innovation <= 1 || (r & 1 == 0) {
-                    loci.push(la.clone());
-                }
-                i += 1;
-            }
-            while j < nb && loci.len() < 16 {
-                let r = draw(seed, tick, child, sub);
-                sub += 1;
-                let lb = &other.loci[ib[j]];
-                if lb.innovation <= 1 || (r & 1 == 1) {
-                    loci.push(lb.clone());
-                }
-                j += 1;
-            }
+            merge_recombined_loci(
+                na,
+                nb,
+                |idx| &self.loci[ia[idx]],
+                |idx| &other.loci[ib[idx]],
+                seed,
+                tick,
+                child,
+                intralocus_ancestral,
+            )
         } else {
             let mut a: Vec<&GeneLocus> = self.loci.iter().collect();
             let mut b: Vec<&GeneLocus> = other.loci.iter().collect();
             a.sort_by_key(|l| l.innovation);
             b.sort_by_key(|l| l.innovation);
-            let (mut i, mut j) = (0usize, 0usize);
-            while i < a.len() && j < b.len() {
-                let r = draw(seed, tick, child, sub);
-                sub += 1;
-                if a[i].innovation == b[j].innovation {
-                    if r & 1 == 0 {
-                        loci.push(a[i].clone());
-                    } else {
-                        loci.push(b[j].clone());
-                    }
-                    i += 1;
-                    j += 1;
-                } else if a[i].innovation < b[j].innovation {
-                    if loci.len() < 16 && (a[i].innovation <= 1 || (r & 1 == 0)) {
-                        loci.push(a[i].clone());
-                    }
-                    i += 1;
-                } else {
-                    if loci.len() < 16 && (b[j].innovation <= 1 || (r & 1 == 1)) {
-                        loci.push(b[j].clone());
-                    }
-                    j += 1;
-                }
-            }
-            while i < a.len() && loci.len() < 16 {
-                let r = draw(seed, tick, child, sub);
-                sub += 1;
-                if a[i].innovation <= 1 || (r & 1 == 0) {
-                    loci.push(a[i].clone());
-                }
-                i += 1;
-            }
-            while j < b.len() && loci.len() < 16 {
-                let r = draw(seed, tick, child, sub);
-                sub += 1;
-                if b[j].innovation <= 1 || (r & 1 == 1) {
-                    loci.push(b[j].clone());
-                }
-                j += 1;
-            }
-        }
+            merge_recombined_loci(
+                a.len(),
+                b.len(),
+                |idx| a[idx],
+                |idx| b[idx],
+                seed,
+                tick,
+                child,
+                intralocus_ancestral,
+            )
+        };
         let r_meta = draw(seed, tick, child, 200);
         let surface_tags = std::array::from_fn(|k| {
             let mask = draw(seed, tick, child, 201 + k as u64);
@@ -575,6 +647,12 @@ impl Genome {
             pigment_nm: pigment_nm.clamp(380, 950),
             plan_horizon: plan_horizon.min(3),
         }
+    }
+
+    /// Deterministic homologous chromosomal crossover aligned by innovation ID with whole-locus
+    /// inheritance enabled by default (`intralocus_ancestral = false`).
+    pub fn crossover(&self, other: &Self, seed: u64, tick: u64, child: u64) -> Self {
+        self.crossover_with_options(other, seed, tick, child, false)
     }
 }
 
@@ -714,5 +792,273 @@ mod tests {
         let c2 = a.crossover(&b, 42, 100, 7);
         assert_eq!(c1, c2);
         assert!(!c1.loci.is_empty());
+    }
+
+    #[test]
+    fn intralocus_recombination_exhaustive_mask_fairness_and_involution() {
+        for inn in [0u32, 1u32] {
+            let la = GeneLocus {
+                innovation: inn,
+                weights: [101, 102, 103, 104, 105, 106, 107, 108],
+                neural_cis: [
+                    [11, 12, 13, 14, 15, 16, 17, 18],
+                    [21, 22, 23, 24, 25, 26, 27, 28],
+                ],
+                neural_flip_mask: 0x1234,
+            };
+            let lb = GeneLocus {
+                innovation: inn,
+                weights: [201, 202, 203, 204, 205, 206, 207, 208],
+                neural_cis: [
+                    [31, 32, 33, 34, 35, 36, 37, 38],
+                    [41, 42, 43, 44, 45, 46, 47, 48],
+                ],
+                neural_flip_mask: 0xABCD,
+            };
+            let mut lane_from_a = [0usize; 8];
+            let mut row_from_a = [0usize; 2];
+            let mut pair_quads = [0usize; 4];
+            for m in 0u64..1024 {
+                let c = recombine_matched_locus(&la, &lb, 0, m, true);
+                assert_eq!(c.innovation, inn);
+                for d in 0..8 {
+                    if c.weights[d] == la.weights[d] {
+                        lane_from_a[d] += 1;
+                    } else {
+                        assert_eq!(c.weights[d], lb.weights[d]);
+                    }
+                }
+                let r0_a = c.neural_cis[0] == la.neural_cis[0];
+                let r1_a = c.neural_cis[1] == la.neural_cis[1];
+                if r0_a {
+                    row_from_a[0] += 1;
+                    assert_eq!(c.neural_flip_mask & 0x00FF, la.neural_flip_mask & 0x00FF);
+                } else {
+                    assert_eq!(c.neural_cis[0], lb.neural_cis[0]);
+                    assert_eq!(c.neural_flip_mask & 0x00FF, lb.neural_flip_mask & 0x00FF);
+                }
+                if r1_a {
+                    row_from_a[1] += 1;
+                    assert_eq!(c.neural_flip_mask & 0xFF00, la.neural_flip_mask & 0xFF00);
+                } else {
+                    assert_eq!(c.neural_cis[1], lb.neural_cis[1]);
+                    assert_eq!(c.neural_flip_mask & 0xFF00, lb.neural_flip_mask & 0xFF00);
+                }
+                let q = usize::from(!r0_a) * 2 + usize::from(!r1_a);
+                pair_quads[q] += 1;
+
+                // Involution under parental swap + complemented mask
+                let c_swap = recombine_matched_locus(&lb, &la, 1, !m, true);
+                assert_eq!(c, c_swap, "involution failed at inn={inn} m={m}");
+
+                // Idempotency
+                assert_eq!(recombine_matched_locus(&la, &la, 0, m, true), la);
+
+                // Legacy disabled mode inherits whole locus from r_loc & 1
+                assert_eq!(recombine_matched_locus(&la, &lb, 0, m, false), la);
+                assert_eq!(recombine_matched_locus(&la, &lb, 1, m, false), lb);
+            }
+            assert_eq!(lane_from_a, [512; 8], "inn={inn} somatic lane fairness");
+            assert_eq!(row_from_a, [512; 2], "inn={inn} cis row fairness");
+            assert_eq!(pair_quads, [256; 4], "inn={inn} row pairing quad fairness");
+        }
+
+        // Duplicated loci (inn >= 2) always inherit whole locus even when intralocus_ancestral=true.
+        let da = GeneLocus {
+            innovation: 16,
+            weights: [1; 8],
+            neural_cis: [[2; 8]; 2],
+            neural_flip_mask: 0x0F0F,
+        };
+        let db = GeneLocus {
+            innovation: 16,
+            weights: [9; 8],
+            neural_cis: [[8; 8]; 2],
+            neural_flip_mask: 0xF0F0,
+        };
+        for m in [0u64, 0x3FF, 0x155, 0x2AA] {
+            assert_eq!(recombine_matched_locus(&da, &db, 0, m, true), da);
+            assert_eq!(recombine_matched_locus(&da, &db, 1, m, true), db);
+        }
+    }
+
+    #[test]
+    fn crossover_complementary_assembly_and_fixed_vectors() {
+        let mut pa = Genome {
+            loci: vec![
+                GeneLocus {
+                    innovation: 0,
+                    weights: [21500, 1400, -900, 4200, -1200, 8600, 3000, -4000],
+                    neural_cis: [[4096, 0, 0, 0, 0, 0, 0, 0], [0; 8]],
+                    neural_flip_mask: 0,
+                },
+                GeneLocus {
+                    innovation: 1,
+                    weights: [0, 0, 0, -3600, -12000, -3000, -4000, -2000],
+                    neural_cis: [[0; 8]; 2],
+                    neural_flip_mask: 0,
+                },
+            ],
+            ..Genome::default()
+        };
+        let mut pb = Genome {
+            loci: vec![
+                GeneLocus {
+                    innovation: 0,
+                    weights: [21500, 1400, -900, -1200, 2300, 8600, 3000, -4000],
+                    neural_cis: [[0; 8], [0, 0, 4096, 0, 0, 0, 0, 0]],
+                    neural_flip_mask: 0,
+                },
+                GeneLocus {
+                    innovation: 1,
+                    weights: [0, 0, 0, -3600, -12000, -3000, -4000, -2000],
+                    neural_cis: [[0; 8]; 2],
+                    neural_flip_mask: 0,
+                },
+            ],
+            ..Genome::default()
+        };
+        assert!(pa.distance(&pb) < 0.30);
+
+        let mut recomb_quad_hits = [0usize; 4];
+        let mut off_hits = 0usize;
+        for cid in 1u64..=4096 {
+            let co_off = pa.crossover_with_options(&pb, 20261126, 5000, cid, false);
+            assert_eq!(pa.crossover(&pb, 20261126, 5000, cid), co_off);
+            let l0_off = &co_off.loci[0];
+            if l0_off.weights[3] == 4200
+                && l0_off.weights[4] == 2300
+                && l0_off.neural_cis[0][0] == 4096
+                && l0_off.neural_cis[1][2] == 4096
+            {
+                off_hits += 1;
+            }
+            let co_on = pa.crossover_with_options(&pb, 20261126, 5000, cid, true);
+            let l0 = &co_on.loci[0];
+            if l0.weights[3] == 4200
+                && l0.weights[4] == 2300
+                && l0.neural_cis[0][0] == 4096
+                && l0.neural_cis[1][2] == 4096
+            {
+                recomb_quad_hits[0] += 1;
+            }
+        }
+        assert_eq!(off_hits, 0, "whole-locus crossover cannot assemble 4-way complementary alleles");
+        assert!(
+            (200..=320).contains(&recomb_quad_hits[0]),
+            "expected ~256/4096 (~1/16) complementary assemblies, got {}",
+            recomb_quad_hits[0]
+        );
+
+        // Check sign-flipped parents achieve identical assembly rate across all 4 sign quadrants.
+        let sign_cases = [
+            (4096i16, 4096i16, 0usize),
+            (4096, -4096, 1),
+            (-4096, 4096, 2),
+            (-4096, -4096, 3),
+        ];
+        for (sd, st, qi) in sign_cases {
+            pa.loci[0].neural_cis[0][0] = sd;
+            pb.loci[0].neural_cis[1][2] = st;
+            let mut cnt = 0usize;
+            for cid in 1u64..=4096 {
+                let co = pa.crossover_with_options(&pb, 20261126, 5000, cid, true);
+                let l0 = &co.loci[0];
+                if l0.weights[3] == 4200
+                    && l0.weights[4] == 2300
+                    && l0.neural_cis[0][0] == sd
+                    && l0.neural_cis[1][2] == st
+                {
+                    cnt += 1;
+                }
+            }
+            recomb_quad_hits[qi] = cnt;
+            assert_eq!(cnt, recomb_quad_hits[0], "quadrant {qi} asymmetry detected");
+        }
+
+        // Deterministic fixed-parent vector regression lock
+        let v1 = pa.crossover_with_options(&pb, 20261126, 5000, 17, true);
+        let v2 = pa.crossover_with_options(&pb, 20261126, 5000, 17, true);
+        assert_eq!(v1, v2);
+        let expected_w0: [i16; 8] = {
+            let r = draw(20261126, 5000, 17, 0x4000_0000 + 100);
+            std::array::from_fn(|d| {
+                if ((r >> d) & 1) == 0 {
+                    pa.loci[0].weights[d]
+                } else {
+                    pb.loci[0].weights[d]
+                }
+            })
+        };
+        assert_eq!(v1.loci[0].weights, expected_w0);
+    }
+
+    #[test]
+    fn crossover_stack_vs_heap_parity_and_cap_16() {
+        let make_locus = |inn: u32, w: i16, c0: i16, c1: i16| GeneLocus {
+            innovation: inn,
+            weights: [w; 8],
+            neural_cis: [[c0; 8], [c1; 8]],
+            neural_flip_mask: 0x00FF,
+        };
+        let a_loci = vec![
+            make_locus(1, 10, 1, 2),
+            make_locus(0, 20, 3, 4),
+            make_locus(25, 30, 5, 6),
+        ];
+        let b_loci = vec![
+            make_locus(30, -30, -5, -6),
+            make_locus(0, -20, -3, -4),
+            make_locus(1, -10, -1, -2),
+        ];
+        let mut a_refs: Vec<&GeneLocus> = a_loci.iter().collect();
+        let mut b_refs: Vec<&GeneLocus> = b_loci.iter().collect();
+        a_refs.sort_by_key(|l| l.innovation);
+        b_refs.sort_by_key(|l| l.innovation);
+        let (ia, na) = sort_locus_indices_stack(&a_loci);
+        let (ib, nb) = sort_locus_indices_stack(&b_loci);
+        let stack_out = merge_recombined_loci(
+            na,
+            nb,
+            |idx| &a_loci[ia[idx]],
+            |idx| &b_loci[ib[idx]],
+            777,
+            42,
+            99,
+            true,
+        );
+        let heap_out = merge_recombined_loci(
+            a_refs.len(),
+            b_refs.len(),
+            |idx| a_refs[idx],
+            |idx| b_refs[idx],
+            777,
+            42,
+            99,
+            true,
+        );
+        assert_eq!(stack_out, heap_out);
+
+        // Parents with >16 loci including 16 disjoint prefixes + trailing matched late innovations
+        let mut ga_big = Genome {
+            loci: (0u32..16).map(|k| make_locus(100 + k * 2, 100, 1, 1)).collect(),
+            ..Genome::default()
+        };
+        ga_big.loci.push(make_locus(500, 200, 2, 2));
+        ga_big.loci.push(make_locus(501, 300, 3, 3));
+        let mut gb_big = Genome {
+            loci: (0u32..16).map(|k| make_locus(101 + k * 2, -100, -1, -1)).collect(),
+            ..Genome::default()
+        };
+        gb_big.loci.push(make_locus(500, -200, -2, -2));
+        gb_big.loci.push(make_locus(501, -300, -3, -3));
+        for cid in 1u64..=64 {
+            let co = ga_big.crossover(&gb_big, 123, 456, cid);
+            assert!(
+                co.loci.len() <= 16,
+                "crossover exceeded 16-locus cap: {}",
+                co.loci.len()
+            );
+        }
     }
 }

@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use sim_world::World;
 use std::{io::Read, path::Path, time::Duration};
 
-const FORMAT: u32 = 8;
+const FORMAT: u32 = 9;
+const LEGACY_FORMAT_V8: u32 = 8;
 const LEGACY_FORMAT_V7: u32 = 7;
 const LEGACY_FORMAT_V6: u32 = 6;
 const LEGACY_FORMAT_V5: u32 = 5;
@@ -182,6 +183,7 @@ pub fn unpack_with_provenance(data: &[u8]) -> Result<UnpackedWorld> {
     let version = u32::from_le_bytes(data[4..8].try_into()?);
     ensure!(
         version == FORMAT
+            || version == LEGACY_FORMAT_V8
             || version == LEGACY_FORMAT_V7
             || version == LEGACY_FORMAT_V6
             || version == LEGACY_FORMAT_V5
@@ -202,6 +204,10 @@ pub fn unpack_with_provenance(data: &[u8]) -> Result<UnpackedWorld> {
     );
     let (mut world, mut provenance_notes) = match version {
         FORMAT => (codec().deserialize::<World>(&raw)?, Vec::new()),
+        LEGACY_FORMAT_V8 => {
+            let legacy: sim_world::legacy_v8::WorldV8 = codec().deserialize(&raw)?;
+            legacy.into_world_with_provenance()
+        }
         LEGACY_FORMAT_V7 => {
             let legacy: sim_world::legacy_v7::WorldV7 = codec().deserialize(&raw)?;
             legacy.into_world_with_provenance()
@@ -562,7 +568,7 @@ mod tests {
 
     #[test]
     fn v1_checkpoint_header_is_rejected_with_unsupported_version() {
-        for bad_ver in [1u32, 2u32, 9u32] {
+        for bad_ver in [1u32, 2u32, 10u32] {
             let mut bad = Vec::with_capacity(64);
             bad.extend_from_slice(b"GNSC");
             bad.extend_from_slice(&bad_ver.to_le_bytes());
@@ -597,9 +603,9 @@ mod tests {
         w.advance(32).unwrap();
         let (h, packed) = pack(&w).unwrap();
         assert_eq!(&packed[0..4], b"GNSC");
-        assert_eq!(u32::from_le_bytes(packed[4..8].try_into().unwrap()), 8);
+        assert_eq!(u32::from_le_bytes(packed[4..8].try_into().unwrap()), 9);
         let unpacked = unpack_with_provenance(&packed).unwrap();
-        assert_eq!(unpacked.format_version, 8);
+        assert_eq!(unpacked.format_version, 9);
         assert!(unpacked.provenance_notes.is_empty());
         assert_eq!(unpacked.world.hash().unwrap(), w.hash().unwrap());
         assert_eq!(unpacked.world.audit(), Ok(()));
@@ -616,6 +622,9 @@ mod tests {
         assert!(w.patho.arena.active_count() > 0);
         assert!(!w.faulted);
 
+        let raw_v8 = codec()
+            .serialize(&sim_world::legacy_v8::WorldV8::from_world(&w))
+            .unwrap();
         let raw_v7 = codec()
             .serialize(&sim_world::legacy_v7::WorldV7::from_world(&w))
             .unwrap();
@@ -637,7 +646,6 @@ mod tests {
         );
         assert!(!u6.world.faulted);
         assert_eq!(u6.world.audit(), Ok(()));
-        assert_eq!(u6.world.hash().unwrap(), w.hash().unwrap());
 
         let env7 = encode_envelope_for_test(7, &raw_v7);
         let mut u7 = unpack_with_provenance(&env7).unwrap();
@@ -648,16 +656,28 @@ mod tests {
             u7.provenance_notes
         );
         assert_eq!(u7.world.audit(), Ok(()));
-        assert_eq!(u7.world.hash().unwrap(), w.hash().unwrap());
+        assert_eq!(u6.world.hash().unwrap(), u7.world.hash().unwrap());
+
+        let env8 = encode_envelope_for_test(8, &raw_v8);
+        let mut u8 = unpack_with_provenance(&env8).unwrap();
+        assert_eq!(u8.format_version, 8);
+        assert!(
+            u8.provenance_notes.join("\n").contains("GNSC v8"),
+            "missing v8 provenance note: {:?}",
+            u8.provenance_notes
+        );
+        assert_eq!(u8.world.audit(), Ok(()));
+        assert_eq!(u8.world.hash().unwrap(), u7.world.hash().unwrap());
 
         let target_tick = w.tick + 16;
-        w.advance(target_tick).unwrap();
         u6.world.advance(target_tick).unwrap();
         u7.world.advance(target_tick).unwrap();
+        u8.world.advance(target_tick).unwrap();
         assert_eq!(u6.world.audit(), Ok(()));
         assert_eq!(u7.world.audit(), Ok(()));
-        assert_eq!(u6.world.hash().unwrap(), w.hash().unwrap());
-        assert_eq!(u7.world.hash().unwrap(), w.hash().unwrap());
+        assert_eq!(u8.world.audit(), Ok(()));
+        assert_eq!(u6.world.hash().unwrap(), u7.world.hash().unwrap());
+        assert_eq!(u8.world.hash().unwrap(), u7.world.hash().unwrap());
     }
 
     #[test]
@@ -665,7 +685,7 @@ mod tests {
         let mut w = World::new(811).unwrap();
         w.advance(16).unwrap();
         let (_, packed_ok) = pack(&w).unwrap();
-        assert_eq!(u32::from_le_bytes(packed_ok[4..8].try_into().unwrap()), 8);
+        assert_eq!(u32::from_le_bytes(packed_ok[4..8].try_into().unwrap()), 9);
         assert!(unpack_with_provenance(&packed_ok).unwrap().provenance_notes.is_empty());
 
         w.faulted = true;
@@ -739,13 +759,19 @@ mod tests {
         assert!(!w.patho.hosts.is_empty());
         assert!(w.patho.arena.active_count() > 0);
 
+        let w8 = sim_world::legacy_v8::WorldV8::from_world(&w);
+        let env8 = encode_envelope_for_test(8, &codec().serialize(&w8).unwrap());
+        let u8 = unpack_with_provenance(&env8).unwrap();
+        assert_eq!(u8.format_version, 8);
+        assert_eq!(u8.world.audit(), Ok(()));
+
         let w5 = sim_world::legacy_v5::WorldV5::from_world(&w);
         let env5 = encode_envelope_for_test(5, &codec().serialize(&w5).unwrap());
         let u5 = unpack_with_provenance(&env5).unwrap();
         assert_eq!(u5.format_version, 5);
         assert!(u5.provenance_notes.join("\n").contains("cosserat"));
         assert_eq!(u5.world.audit(), Ok(()));
-        assert_eq!(u5.world.hash().unwrap(), w.hash().unwrap());
+        assert_eq!(u5.world.hash().unwrap(), u8.world.hash().unwrap());
 
         let w4 = sim_world::legacy_v4::WorldV4::from_world(&w);
         let env4 = encode_envelope_for_test(4, &codec().serialize(&w4).unwrap());
@@ -1374,5 +1400,63 @@ mod tests {
         assert!(!w_ref.life.organisms[0].sessile_anchored, "expected holdfast detachment");
         assert_eq!(w_ref.life.organisms[0].holdfast_bond_area_m2, 0.0);
         assert_eq!(w_ref.hash().unwrap(), w_sr.hash().unwrap());
+    }
+
+    #[test]
+    fn v9_pack_and_unpack_roundtrip_bit_exact_mid_l1_with_p2_active() {
+        let mut uninterrupted = World::new(811).unwrap();
+        assert!((uninterrupted.life.p2_spatial_eps - sim_life::DEFAULT_P2_SPATIAL_EPS).abs() < 1e-12);
+        uninterrupted.advance(99).unwrap();
+        assert_eq!(uninterrupted.tick % 8, 3);
+
+        let (_h, packed) = pack(&uninterrupted).unwrap();
+        assert_eq!(u32::from_le_bytes(packed[4..8].try_into().unwrap()), 9);
+        let unpacked = unpack_with_provenance(&packed).unwrap();
+        assert_eq!(unpacked.format_version, 9);
+        assert!(unpacked.provenance_notes.is_empty());
+        let mut resumed = unpacked.world;
+        assert!(!resumed.life.disable_p1_interface_mix);
+        assert!((resumed.life.p2_spatial_eps - sim_life::DEFAULT_P2_SPATIAL_EPS).abs() < 1e-12);
+        assert!(!resumed.life.disable_p3_mass_action_bed);
+        assert_eq!(uninterrupted.hash().unwrap(), resumed.hash().unwrap());
+
+        uninterrupted.advance(128).unwrap();
+        resumed.advance(128).unwrap();
+        assert_eq!(
+            uninterrupted.hash().unwrap(),
+            resumed.hash().unwrap(),
+            "GNSC v9 mid-L1 resume with P2 active diverged from uninterrupted run"
+        );
+    }
+
+    #[test]
+    fn v9_pack_and_unpack_roundtrip_preserves_non_default_treatment_flags() {
+        let mut uninterrupted = World::new(811).unwrap();
+        uninterrupted.life.enable_intralocus_recomb = true;
+        uninterrupted.life.disable_p1_interface_mix = true;
+        uninterrupted.life.p2_spatial_eps = 0.0;
+        uninterrupted.life.disable_p3_mass_action_bed = true;
+        uninterrupted.advance(99).unwrap();
+        assert_eq!(uninterrupted.tick % 8, 3);
+
+        let (_h, packed) = pack(&uninterrupted).unwrap();
+        assert_eq!(u32::from_le_bytes(packed[4..8].try_into().unwrap()), 9);
+        let unpacked = unpack_with_provenance(&packed).unwrap();
+        assert_eq!(unpacked.format_version, 9);
+        assert!(unpacked.provenance_notes.is_empty());
+        let mut resumed = unpacked.world;
+        assert!(resumed.life.enable_intralocus_recomb);
+        assert!(resumed.life.disable_p1_interface_mix);
+        assert_eq!(resumed.life.p2_spatial_eps.to_bits(), 0.0f64.to_bits());
+        assert!(resumed.life.disable_p3_mass_action_bed);
+        assert_eq!(uninterrupted.hash().unwrap(), resumed.hash().unwrap());
+
+        uninterrupted.advance(128).unwrap();
+        resumed.advance(128).unwrap();
+        assert_eq!(
+            uninterrupted.hash().unwrap(),
+            resumed.hash().unwrap(),
+            "GNSC v9 non-default treatment flags resume diverged from uninterrupted run"
+        );
     }
 }

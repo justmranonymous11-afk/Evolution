@@ -48,7 +48,7 @@ use serde::{Deserialize, Serialize};
 pub use sphere::EnvCell;
 use sphere::{fill_default_env_cells, sphere as geo_sphere, step_to_neighbor, CELLS};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 #[repr(align(64))]
 #[derive(Clone, Debug, Default)]
@@ -58,9 +58,9 @@ struct P1ChunkSummary {
     first_key: (usize, u64),
     last_key: (usize, u64),
     len: u16,
-    p1_weights: [u32; 2],
-    p1_base_weights: [u32; 2],
-    p1_phase_bonus: [[u32; 4]; 2],
+    p1_quarter_weights: [u32; 4],
+    p1_quarter_base: [u32; 4],
+    p1_quarter_phase_bonus: [[u32; 4]; 4],
     opt_snap_orgs: u32,
     vis_mask: [u64; 4],
     brn_mask: [u64; 4],
@@ -113,6 +113,7 @@ fn bk_scan_chunk(
     diag_p1: bool,
     fuse_vab_xpbd: bool,
     check_sorted: bool,
+    mut org_keys_out: Option<&mut [(usize, u64)]>,
 ) {
     em_chunk.clear();
     sum_out.interior_runs.clear();
@@ -121,9 +122,9 @@ fn bk_scan_chunk(
         sum_out.sorted = true;
         sum_out.has_land = false;
         sum_out.len = 0;
-        sum_out.p1_weights = [0; 2];
-        sum_out.p1_base_weights = [0; 2];
-        sum_out.p1_phase_bonus = [[0; 4]; 2];
+        sum_out.p1_quarter_weights = [0; 4];
+        sum_out.p1_quarter_base = [0; 4];
+        sum_out.p1_quarter_phase_bonus = [[0; 4]; 4];
         sum_out.opt_snap_orgs = 0;
         sum_out.vis_mask = [0; 4];
         sum_out.brn_mask = [0; 4];
@@ -144,9 +145,8 @@ fn bk_scan_chunk(
     let mut has_land = false;
     let mut vis_mask = [0u64; 4];
     let mut brn_mask = [0u64; 4];
-    let mut p1_weights = [0u32; 2];
-    let mut p1_base_weights = [0u32; 2];
-    let mut p1_phase_bonus = [[0u32; 4]; 2];
+    let mut p1_quarter_base = [0u32; 4];
+    let mut p1_quarter_phase_bonus = [[0u32; 4]; 4];
     let mut opt_snap_orgs = 0u32;
     let mut single_cell = true;
     let mut first_cell = 0u16;
@@ -168,6 +168,9 @@ fn bk_scan_chunk(
             simd2::prefetch_t0(unsafe { p0.add(64) });
         }
         let o = &ochunk[off];
+        if let Some(ref mut keys) = org_keys_out {
+            keys[off] = (o.cell, o.id);
+        }
         if check_sorted {
             let key = (o.cell, o.id);
             if off > 0 {
@@ -213,33 +216,29 @@ fn bk_scan_chunk(
             && o.expr.muscle > 0.02
         {
             let nn = o.nodes.min(16) as u32;
-            if nn >= 7 { nn * nn * 2 } else { nn * nn }
+            if nn >= 7 || !o.graph.webs.is_empty() { nn * nn * 2 } else { nn * nn }
         } else {
             16
         };
         let half = off >> 6;
-        p1_base_weights[half] += w_base;
-        let mut w_p1 = w_base;
+        let quarter = off >> 5;
+        p1_quarter_base[quarter] += w_base;
         if o.land.is_none() {
             let ph = (o.id & 3) as usize;
             run_phase_mask |= 1u8 << (ph as u8);
-            let bonus = if o.expr.neural > 1e-4 && o.atp_uj > 0 { 90 } else { 42 };
-            p1_phase_bonus[half][ph] += bonus;
-            if ph == viewer_ph {
-                if !fuse_vab_xpbd {
-                    let bit = 1u64 << (off & 63);
-                    vis_mask[half] |= bit;
-                    if o.expr.neural > 1e-4 && o.atp_uj > 0 {
-                        brn_mask[half] |= bit;
-                    }
-                } else {
-                    w_p1 += bonus;
+            let neural_ok = o.expr.neural > 1e-4 && o.atp_uj > 0;
+            let bonus = if neural_ok { 90 } else { 42 };
+            p1_quarter_phase_bonus[quarter][ph] += bonus;
+            if ph == viewer_ph && !fuse_vab_xpbd {
+                let bit = 1u64 << (off & 63);
+                vis_mask[half] |= bit;
+                if neural_ok {
+                    brn_mask[half] |= bit;
                 }
             }
         } else {
             has_land = true;
         }
-        p1_weights[half] += w_p1;
         if o.vocal_power_w > 0.0 {
             em_chunk.push(EmitterSnap {
                 id: o.id,
@@ -264,9 +263,13 @@ fn bk_scan_chunk(
     }
     sum_out.has_land = has_land;
     sum_out.len = n_loc as u16;
-    sum_out.p1_weights = p1_weights;
-    sum_out.p1_base_weights = p1_base_weights;
-    sum_out.p1_phase_bonus = p1_phase_bonus;
+    sum_out.p1_quarter_weights = if fuse_vab_xpbd {
+        std::array::from_fn(|q| p1_quarter_base[q] + p1_quarter_phase_bonus[q][viewer_ph])
+    } else {
+        p1_quarter_base
+    };
+    sum_out.p1_quarter_base = p1_quarter_base;
+    sum_out.p1_quarter_phase_bonus = p1_quarter_phase_bonus;
     sum_out.opt_snap_orgs = opt_snap_orgs;
     sum_out.vis_mask = vis_mask;
     sum_out.brn_mask = brn_mask;
@@ -279,9 +282,10 @@ fn bk_scan_chunk(
     sum_out.last_phase_mask = last_phase_mask;
 }
 
-fn build_p1_order_from_weights(
+fn build_p1_order_from_weights_with_halves(
     n_orgs: usize,
     weights: &[u32],
+    half_weights: Option<&[[u32; 2]]>,
     p1_order: &mut Vec<P1Task>,
     p1_split_slots: &mut Vec<u32>,
 ) -> usize {
@@ -335,8 +339,17 @@ fn build_p1_order_from_weights(
             if next_slot - base_slot == 2 {
                 let h1 = t.len / 2;
                 let h2 = t.len - h1;
-                let w1 = t.weight / 2;
-                let w2 = t.weight - w1;
+                let (w1, w2) = if t.len == PAR_CHUNK_XPBD as u16 {
+                    if let Some(hw) = half_weights {
+                        (hw[ci][0], hw[ci][1])
+                    } else {
+                        let w1 = t.weight / 2;
+                        (w1, t.weight - w1)
+                    }
+                } else {
+                    let w1 = t.weight / 2;
+                    (w1, t.weight - w1)
+                };
                 split_buf[split_len] = P1Task {
                     weight: w1,
                     start: t.start,
@@ -362,6 +375,16 @@ fn build_p1_order_from_weights(
         p1_heavy_len = heavy_len;
     }
     p1_heavy_len
+}
+
+#[allow(dead_code)]
+fn build_p1_order_from_weights(
+    n_orgs: usize,
+    weights: &[u32],
+    p1_order: &mut Vec<P1Task>,
+    p1_split_slots: &mut Vec<u32>,
+) -> usize {
+    build_p1_order_from_weights_with_halves(n_orgs, weights, None, p1_order, p1_split_slots)
 }
 
 fn scatter_p1_tier_bounds(
@@ -434,7 +457,7 @@ fn run_bk_merge(
     p1_em: &[Vec<EmitterSnap>],
     p1_order: &mut Vec<P1Task>,
     p1_split_slots: &mut Vec<u32>,
-    mut build_cache: Option<(&mut CachedBkLayout, usize)>,
+    mut build_cache: Option<(&mut CachedBkLayout, usize, bool)>,
 ) -> (u64, usize) {
     if cell_ranges.len() != CELLS {
         cell_ranges.resize(CELLS, (0usize, 0usize));
@@ -455,7 +478,7 @@ fn run_bk_merge(
         && n_orgs > 0
         && (0..n_bk_chunks).all(|ci| p1_em[ci].is_empty() && !p1_chunks[ci].has_land);
     if can_cache {
-        if let Some((ref mut cache, _)) = build_cache {
+        if let Some((ref mut cache, _, _)) = build_cache {
             for pr in &mut cache.phase_runs {
                 pr.clear();
             }
@@ -509,7 +532,7 @@ fn run_bk_merge(
                         dirty_opt_cells.push(oc);
                     }
                     if can_cache {
-                        if let Some((ref mut cache, _)) = build_cache {
+                        if let Some((ref mut cache, _, _)) = build_cache {
                             for ph in 0..4usize {
                                 if (omask & (1u8 << ph)) != 0 {
                                     cache.phase_runs[ph].push((oc, os as u32, oe as u32));
@@ -538,7 +561,7 @@ fn run_bk_merge(
                         dirty_opt_cells.push(oc);
                     }
                     if can_cache {
-                        if let Some((ref mut cache, _)) = build_cache {
+                        if let Some((ref mut cache, _, _)) = build_cache {
                             for ph in 0..4usize {
                                 if (omask & (1u8 << ph)) != 0 {
                                     cache.phase_runs[ph].push((oc, os as u32, oe as u32));
@@ -554,7 +577,7 @@ fn run_bk_merge(
                     dirty_opt_cells.push(ic);
                 }
                 if can_cache {
-                    if let Some((ref mut cache, _)) = build_cache {
+                    if let Some((ref mut cache, _, _)) = build_cache {
                         for ph in 0..4usize {
                             if (ipm & (1u8 << ph)) != 0 {
                                 cache.phase_runs[ph].push((ic, istart, iend));
@@ -584,7 +607,7 @@ fn run_bk_merge(
                 dirty_opt_cells.push(oc);
             }
             if can_cache {
-                if let Some((ref mut cache, _)) = build_cache {
+                if let Some((ref mut cache, _, _)) = build_cache {
                     for ph in 0..4usize {
                         if (omask & (1u8 << ph)) != 0 {
                             cache.phase_runs[ph].push((oc, os as u32, oe as u32));
@@ -598,9 +621,11 @@ fn run_bk_merge(
     let n_p1_base = n_orgs.div_ceil(PAR_CHUNK_XPBD);
     let mut p1_heavy_len = 0usize;
     if can_cache {
-        let (cache, n_home) = build_cache.unwrap();
+        let (cache, n_home, org_keys_prefilled) = build_cache.unwrap();
         let mut stack_w = [0u32; 256];
+        let mut stack_hw = [[0u32; 2]; 256];
         let mut heap_w = Vec::new();
+        let mut heap_hw = Vec::new();
         for ph in 0..4usize {
             let runs = &cache.phase_runs[ph];
             let mut r_idx = 0usize;
@@ -621,23 +646,36 @@ fn run_bk_merge(
                 }
             }
 
-            let weights_slice: &mut [u32] = if n_p1_base <= 256 {
-                &mut stack_w[..n_p1_base]
+            let (weights_slice, half_weights_slice): (&mut [u32], &mut [[u32; 2]]) = if n_p1_base <= 256 {
+                (&mut stack_w[..n_p1_base], &mut stack_hw[..n_p1_base])
             } else {
                 heap_w.resize(n_p1_base, 0);
-                &mut heap_w[..n_p1_base]
+                heap_hw.resize(n_p1_base, [0; 2]);
+                (&mut heap_w[..n_p1_base], &mut heap_hw[..n_p1_base])
             };
             for ci in 0..n_bk_chunks {
                 let s = &p1_chunks[ci];
                 let c0 = ci * 2;
-                weights_slice[c0] = s.p1_base_weights[0] + s.p1_phase_bonus[0][ph];
+                let wq0 = s.p1_quarter_base[0] + s.p1_quarter_phase_bonus[0][ph];
+                let wq1 = s.p1_quarter_base[1] + s.p1_quarter_phase_bonus[1][ph];
+                weights_slice[c0] = wq0 + wq1;
+                half_weights_slice[c0] = [wq0, wq1];
                 let c1 = c0 + 1;
                 if c1 < n_p1_base {
-                    weights_slice[c1] = s.p1_base_weights[1] + s.p1_phase_bonus[1][ph];
+                    let wq2 = s.p1_quarter_base[2] + s.p1_quarter_phase_bonus[2][ph];
+                    let wq3 = s.p1_quarter_base[3] + s.p1_quarter_phase_bonus[3][ph];
+                    weights_slice[c1] = wq2 + wq3;
+                    half_weights_slice[c1] = [wq2, wq3];
                 }
             }
             let po = &mut cache.phase_p1_order[ph];
-            let hl = build_p1_order_from_weights(n_orgs, weights_slice, po, p1_split_slots);
+            let hl = build_p1_order_from_weights_with_halves(
+                n_orgs,
+                weights_slice,
+                Some(half_weights_slice),
+                po,
+                p1_split_slots,
+            );
             let n_act = po.len();
             cache.phase_p1_heavy_bounds[ph] =
                 scatter_p1_tier_bounds(&mut po[..hl], 0, n_orgs, n_home);
@@ -654,33 +692,48 @@ fn run_bk_merge(
         cache.last_tick = tick;
         cache.first_key = (organisms[0].cell, organisms[0].id);
         cache.last_key = (organisms[n_orgs - 1].cell, organisms[n_orgs - 1].id);
-        cache.org_keys.clear();
-        cache.org_keys.extend(organisms.iter().map(|o| (o.cell, o.id)));
+        if !org_keys_prefilled {
+            cache.org_keys.clear();
+            cache.org_keys.extend(organisms.iter().map(|o| (o.cell, o.id)));
+        } else {
+            debug_assert_eq!(cache.org_keys.len(), n_orgs);
+        }
         cache.any_vocal = false;
         cache.valid = true;
     } else {
-        if let Some((cache, _)) = build_cache {
+        if let Some((cache, _, _)) = build_cache {
             cache.valid = false;
             cache.any_vocal = !em_snaps.is_empty();
         }
         let mut stack_w = [0u32; 256];
+        let mut stack_hw = [[0u32; 2]; 256];
         let mut heap_w = Vec::new();
-        let weights_slice: &mut [u32] = if n_p1_base <= 256 {
-            &mut stack_w[..n_p1_base]
+        let mut heap_hw = Vec::new();
+        let (weights_slice, half_weights_slice): (&mut [u32], &mut [[u32; 2]]) = if n_p1_base <= 256 {
+            (&mut stack_w[..n_p1_base], &mut stack_hw[..n_p1_base])
         } else {
             heap_w.resize(n_p1_base, 0);
-            &mut heap_w[..n_p1_base]
+            heap_hw.resize(n_p1_base, [0; 2]);
+            (&mut heap_w[..n_p1_base], &mut heap_hw[..n_p1_base])
         };
         for ci in 0..n_bk_chunks {
             let s = &p1_chunks[ci];
             let c0 = ci * 2;
-            weights_slice[c0] = s.p1_weights[0];
+            weights_slice[c0] = s.p1_quarter_weights[0] + s.p1_quarter_weights[1];
+            half_weights_slice[c0] = [s.p1_quarter_weights[0], s.p1_quarter_weights[1]];
             let c1 = c0 + 1;
             if c1 < n_p1_base {
-                weights_slice[c1] = s.p1_weights[1];
+                weights_slice[c1] = s.p1_quarter_weights[2] + s.p1_quarter_weights[3];
+                half_weights_slice[c1] = [s.p1_quarter_weights[2], s.p1_quarter_weights[3]];
             }
         }
-        p1_heavy_len = build_p1_order_from_weights(n_orgs, weights_slice, p1_order, p1_split_slots);
+        p1_heavy_len = build_p1_order_from_weights_with_halves(
+            n_orgs,
+            weights_slice,
+            Some(half_weights_slice),
+            p1_order,
+            p1_split_slots,
+        );
     }
 
     if em_ranges.len() != CELLS {
@@ -742,6 +795,8 @@ pub const PATCH_CAP: i64 = LABILE_CAP_UMOL / PATCH_COUNT as i64;
 pub const N_LIGHT_BINS: usize = 32;
 /// Maximum water depth mapped onto the `32`-bin canopy attenuation profile (m).
 pub const DEPTH_BIN_MAX_M: f64 = 24.0;
+/// Default blend fraction `eps` for 4-quadrant horizontally resolved canopy competition.
+pub const DEFAULT_P2_SPATIAL_EPS: f64 = 0.15;
 /// Fractional bioturbation/mixing re-exposure rate of buried sediment into the labile layer per ecology step.
 const REEXPOSE_FRAC_PER_STEP: f64 = 0.0015;
 /// Fractional aerobic microbial benthic remineralization rate per ecology step (`O2`-film bounded).
@@ -763,6 +818,11 @@ pub fn depth_to_light_bin(depth_m: f64) -> usize {
 pub fn light_bin_depth_m(bin: usize) -> f64 {
     let u = (bin.min(N_LIGHT_BINS) as f64) / (N_LIGHT_BINS as f64);
     DEPTH_BIN_MAX_M * u * u
+}
+
+#[inline]
+pub fn is_light_bin0(depth_m: f64) -> bool {
+    depth_to_light_bin(depth_m) == 0
 }
 
 /// Single unified continuous 3D physical irradiance field `I(c, x, y, z)` combining
@@ -918,6 +978,753 @@ unsafe fn exp4_x4_avx2(e0: f64, e1: f64, e2: f64, e3: f64) -> (f64, f64, f64, f6
     (out[0], out[1], out[2], out[3])
 }
 
+#[derive(Clone, Copy, Debug)]
+struct CanopyBinAtten {
+    col_par: f64,
+    col_uv: f64,
+    quad_par: [f64; 4],
+    quad_uv: [f64; 4],
+}
+
+impl Default for CanopyBinAtten {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            col_par: 1.0,
+            col_uv: 1.0,
+            quad_par: [1.0; 4],
+            quad_uv: [1.0; 4],
+        }
+    }
+}
+
+const CANOPY_CELL_GROUP_SHIFT: usize = 5;
+const CANOPY_CELL_GROUP: usize = 1 << CANOPY_CELL_GROUP_SHIFT;
+const CANOPY_CELL_CHUNKS: usize = CELLS.div_ceil(CANOPY_CELL_GROUP);
+
+#[repr(align(64))]
+#[derive(Clone, Copy, Debug)]
+struct CanopyCellMeta {
+    pool_base: u32,
+    first_nz: u8,
+    bin_slot: [u8; N_LIGHT_BINS],
+}
+
+impl Default for CanopyCellMeta {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            pool_base: 0,
+            first_nz: N_LIGHT_BINS as u8,
+            bin_slot: [0; N_LIGHT_BINS],
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct CanopyAttenTable {
+    meta: Vec<CanopyCellMeta>,
+    chunks: Vec<Vec<CanopyBinAtten>>,
+}
+
+impl CanopyAttenTable {
+    #[inline]
+    fn is_ready(&self) -> bool {
+        self.meta.len() == CELLS && self.chunks.len() == CANOPY_CELL_CHUNKS
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.meta.clear();
+        self.chunks.clear();
+    }
+
+    fn ensure_ready(&mut self) {
+        if self.meta.len() != CELLS {
+            self.meta.resize(CELLS, CanopyCellMeta::default());
+        }
+        if self.chunks.len() != CANOPY_CELL_CHUNKS {
+            self.chunks
+                .resize_with(CANOPY_CELL_CHUNKS, || Vec::with_capacity(CANOPY_CELL_GROUP * 2));
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct QuadTauChunk {
+    row_off: Vec<u32>,
+    run_end: Vec<u8>,
+    run_val: Vec<[u64; 4]>,
+}
+
+impl QuadTauChunk {
+    #[inline]
+    fn begin_write(&mut self, n_rows: usize) {
+        self.row_off.clear();
+        self.run_end.clear();
+        self.run_val.clear();
+        if self.row_off.capacity() < n_rows + 1 {
+            self.row_off.reserve(n_rows + 1);
+        }
+        self.row_off.push(0);
+    }
+}
+
+struct QuadRowWriter<'a> {
+    chunk: &'a mut QuadTauChunk,
+    row_start: usize,
+    cur_bin: u8,
+}
+
+impl<'a> QuadRowWriter<'a> {
+    #[inline]
+    fn new(chunk: &'a mut QuadTauChunk) -> Self {
+        let row_start = chunk.run_end.len();
+        Self {
+            chunk,
+            row_start,
+            cur_bin: 0,
+        }
+    }
+
+    #[inline]
+    fn push_bits(&mut self, end_bin_excl: u8, bits: [u64; 4]) {
+        if self.chunk.run_end.len() > self.row_start && self.chunk.run_val.last() == Some(&bits) {
+            if let Some(last_end) = self.chunk.run_end.last_mut() {
+                *last_end = end_bin_excl;
+            }
+        } else {
+            self.chunk.run_end.push(end_bin_excl);
+            self.chunk.run_val.push(bits);
+        }
+    }
+
+    #[inline]
+    fn write_bins(&mut self, start_bin: u8, end_bin_excl: u8, val: [f64; 4]) {
+        if end_bin_excl <= start_bin {
+            return;
+        }
+        let bits = [
+            val[0].to_bits(),
+            val[1].to_bits(),
+            val[2].to_bits(),
+            val[3].to_bits(),
+        ];
+        if self.chunk.run_end.len() == self.row_start {
+            if bits == [0u64; 4] {
+                self.cur_bin = end_bin_excl;
+                return;
+            }
+            if start_bin > 0 {
+                self.push_bits(start_bin, [0u64; 4]);
+            }
+        } else if start_bin > self.cur_bin {
+            self.push_bits(start_bin, [0u64; 4]);
+        }
+        self.push_bits(end_bin_excl, bits);
+        self.cur_bin = end_bin_excl;
+    }
+
+    #[inline]
+    fn finish(mut self) {
+        if self.chunk.run_end.len() > self.row_start && usize::from(self.cur_bin) < N_LIGHT_BINS {
+            self.push_bits(N_LIGHT_BINS as u8, [0u64; 4]);
+        }
+        self.chunk.row_off.push(self.chunk.run_end.len() as u32);
+    }
+}
+
+/// Bit-exact chunked RLE storage for per-cell 4-quadrant optical depth bins (`CELLS * N_LIGHT_BINS`).
+/// Serializes identically to `Vec<[[f64; 4]; N_LIGHT_BINS]>` so GNSC v9 checksums and codecs stay unchanged.
+#[derive(Clone, Debug, Default)]
+struct QuadTauBins {
+    logical_len: usize,
+    chunks: Vec<QuadTauChunk>,
+}
+
+impl QuadTauBins {
+    fn zeros(logical_len: usize) -> Self {
+        let n_chunks = logical_len.div_ceil(CANOPY_CELL_GROUP);
+        let mut chunks = Vec::with_capacity(n_chunks);
+        for gi in 0..n_chunks {
+            let n_rows = (logical_len - gi * CANOPY_CELL_GROUP).min(CANOPY_CELL_GROUP);
+            chunks.push(QuadTauChunk {
+                row_off: vec![0u32; n_rows + 1],
+                run_end: Vec::new(),
+                run_val: Vec::new(),
+            });
+        }
+        Self {
+            logical_len,
+            chunks,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.logical_len
+    }
+
+    #[inline]
+    fn ensure_len(&mut self, logical_len: usize) {
+        if self.logical_len != logical_len
+            || self.chunks.len() != logical_len.div_ceil(CANOPY_CELL_GROUP)
+        {
+            *self = Self::zeros(logical_len);
+        }
+    }
+
+    fn push_row(&mut self, row: &[[f64; 4]; N_LIGHT_BINS]) {
+        if self.logical_len % CANOPY_CELL_GROUP == 0 {
+            let mut row_off = Vec::with_capacity(CANOPY_CELL_GROUP + 1);
+            row_off.push(0);
+            self.chunks.push(QuadTauChunk {
+                row_off,
+                run_end: Vec::new(),
+                run_val: Vec::new(),
+            });
+        }
+        let chunk = self.chunks.last_mut().expect("chunk exists");
+        let mut w = QuadRowWriter::new(chunk);
+        for (b, &val) in row.iter().enumerate() {
+            w.write_bins(b as u8, (b + 1) as u8, val);
+        }
+        w.finish();
+        self.logical_len += 1;
+    }
+
+    #[inline]
+    fn row_runs(&self, c: usize) -> (&[u8], &[[u64; 4]]) {
+        let gi = c >> CANOPY_CELL_GROUP_SHIFT;
+        let li = c & (CANOPY_CELL_GROUP - 1);
+        let chunk = &self.chunks[gi];
+        let s = chunk.row_off[li] as usize;
+        let e = chunk.row_off[li + 1] as usize;
+        (&chunk.run_end[s..e], &chunk.run_val[s..e])
+    }
+
+    #[inline]
+    fn materialize_row(&self, c: usize) -> [[f64; 4]; N_LIGHT_BINS] {
+        let mut out = [[0.0f64; 4]; N_LIGHT_BINS];
+        let (ends, vals) = self.row_runs(c);
+        let mut start = 0usize;
+        for (&end_u8, &bits) in ends.iter().zip(vals.iter()) {
+            let end = usize::from(end_u8).min(N_LIGHT_BINS);
+            if bits != [0u64; 4] {
+                let val = [
+                    f64::from_bits(bits[0]),
+                    f64::from_bits(bits[1]),
+                    f64::from_bits(bits[2]),
+                    f64::from_bits(bits[3]),
+                ];
+                out[start..end].fill(val);
+            }
+            start = end;
+        }
+        out
+    }
+}
+
+impl Serialize for QuadTauBins {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.logical_len))?;
+        for c in 0..self.logical_len {
+            let row = self.materialize_row(c);
+            seq.serialize_element(&row)?;
+        }
+        seq.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for QuadTauBins {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct QuadTauBinsVisitor;
+        impl<'de> serde::de::Visitor<'de> for QuadTauBinsVisitor {
+            type Value = QuadTauBins;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a sequence of 4-quadrant light bin arrays")
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<QuadTauBins, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut out = QuadTauBins::default();
+                if let Some(len) = seq.size_hint() {
+                    out.chunks
+                        .reserve(len.min(CELLS).div_ceil(CANOPY_CELL_GROUP));
+                }
+                while let Some(row) = seq.next_element::<[[f64; 4]; N_LIGHT_BINS]>()? {
+                    out.push_row(&row);
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_seq(QuadTauBinsVisitor)
+    }
+}
+
+/// D4-symmetric bilinear 4-quadrant footprint weights over normalized intra-cell `[-1.5, 1.5]^2`.
+#[inline]
+pub fn canopy_quad_weights(x: f64, y: f64) -> [f64; 4] {
+    let xn = if x.is_finite() {
+        (x / 1.5).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let yn = if y.is_finite() {
+        (y / 1.5).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let xm = 1.0 - xn;
+    let xp = 1.0 + xn;
+    let ym = 1.0 - yn;
+    let yp = 1.0 + yn;
+    [
+        0.25 * xm * ym,
+        0.25 * xp * ym,
+        0.25 * xm * yp,
+        0.25 * xp * yp,
+    ]
+}
+
+#[inline]
+fn canopy_bin_atten_from_taus_scalar(col_tau: f64, quad_taus: [f64; 4]) -> CanopyBinAtten {
+    let ct = col_tau.max(0.0);
+    let qt0 = quad_taus[0].max(0.0);
+    let qt1 = quad_taus[1].max(0.0);
+    let qt2 = quad_taus[2].max(0.0);
+    let qt3 = quad_taus[3].max(0.0);
+    if ct <= 0.0 && qt0 <= 0.0 && qt1 <= 0.0 && qt2 <= 0.0 && qt3 <= 0.0 {
+        return CanopyBinAtten::default();
+    }
+    if qt0 == ct && qt1 == ct && qt2 == ct && qt3 == ct {
+        let (cp, cu) = if ct > 0.0 {
+            (libm::exp(-ct), libm::exp(-1.5 * ct))
+        } else {
+            (1.0, 1.0)
+        };
+        return CanopyBinAtten {
+            col_par: cp,
+            col_uv: cu,
+            quad_par: [cp; 4],
+            quad_uv: [cu; 4],
+        };
+    }
+    CanopyBinAtten {
+        col_par: if ct > 0.0 { libm::exp(-ct) } else { 1.0 },
+        col_uv: if ct > 0.0 { libm::exp(-1.5 * ct) } else { 1.0 },
+        quad_par: [
+            if qt0 > 0.0 { libm::exp(-qt0) } else { 1.0 },
+            if qt1 > 0.0 { libm::exp(-qt1) } else { 1.0 },
+            if qt2 > 0.0 { libm::exp(-qt2) } else { 1.0 },
+            if qt3 > 0.0 { libm::exp(-qt3) } else { 1.0 },
+        ],
+        quad_uv: [
+            if qt0 > 0.0 { libm::exp(-1.5 * qt0) } else { 1.0 },
+            if qt1 > 0.0 { libm::exp(-1.5 * qt1) } else { 1.0 },
+            if qt2 > 0.0 { libm::exp(-1.5 * qt2) } else { 1.0 },
+            if qt3 > 0.0 { libm::exp(-1.5 * qt3) } else { 1.0 },
+        ],
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+unsafe fn canopy_bin_atten_avx2_into(
+    out: &mut core::mem::MaybeUninit<CanopyBinAtten>,
+    ct: f64,
+    qt0: f64,
+    qt1: f64,
+    qt2: f64,
+    qt3: f64,
+) {
+    let qts = [qt0, qt1, qt2, qt3];
+    let mut nz_idx = [0usize; 4];
+    let mut n_nz = 0usize;
+    for q in 0..4usize {
+        if qts[q] > 0.0 {
+            nz_idx[n_nz] = q;
+            n_nz += 1;
+        }
+    }
+    let mut quad_par = [1.0f64; 4];
+    let mut quad_uv = [1.0f64; 4];
+    let (col_par, col_uv) = match n_nz {
+        0 => {
+            if ct > 0.0 {
+                let c_arr = crate::simd4_math::exp_x4_exact(crate::simd4::F64x4::new(
+                    -ct,
+                    -1.5 * ct,
+                    0.0,
+                    0.0,
+                ))
+                .to_array();
+                (c_arr[0], c_arr[1])
+            } else {
+                (1.0, 1.0)
+            }
+        }
+        1 => {
+            let q0 = nz_idx[0];
+            let v0 = qts[q0];
+            let arr = crate::simd4_math::exp_x4_exact(crate::simd4::F64x4::new(
+                -ct,
+                -1.5 * ct,
+                -v0,
+                -1.5 * v0,
+            ))
+            .to_array();
+            quad_par[q0] = arr[2];
+            quad_uv[q0] = arr[3];
+            if ct > 0.0 {
+                (arr[0], arr[1])
+            } else {
+                (1.0, 1.0)
+            }
+        }
+        2 => {
+            let (q0, q1) = (nz_idx[0], nz_idx[1]);
+            let (v0, v1) = (qts[q0], qts[q1]);
+            let a0 = crate::simd4_math::exp_x4_exact(crate::simd4::F64x4::new(
+                -ct,
+                -1.5 * ct,
+                -v0,
+                -1.5 * v0,
+            ))
+            .to_array();
+            let a1 = crate::simd4_math::exp_x4_exact(crate::simd4::F64x4::new(
+                -v1,
+                -1.5 * v1,
+                0.0,
+                0.0,
+            ))
+            .to_array();
+            quad_par[q0] = a0[2];
+            quad_uv[q0] = a0[3];
+            quad_par[q1] = a1[0];
+            quad_uv[q1] = a1[1];
+            if ct > 0.0 {
+                (a0[0], a0[1])
+            } else {
+                (1.0, 1.0)
+            }
+        }
+        3 => {
+            let (q0, q1, q2) = (nz_idx[0], nz_idx[1], nz_idx[2]);
+            let (v0, v1, v2) = (qts[q0], qts[q1], qts[q2]);
+            let a0 = crate::simd4_math::exp_x4_exact(crate::simd4::F64x4::new(
+                -v0,
+                -1.5 * v0,
+                -v1,
+                -1.5 * v1,
+            ))
+            .to_array();
+            let a1 = crate::simd4_math::exp_x4_exact(crate::simd4::F64x4::new(
+                -v2,
+                -1.5 * v2,
+                if ct > 0.0 { -ct } else { 0.0 },
+                if ct > 0.0 { -1.5 * ct } else { 0.0 },
+            ))
+            .to_array();
+            quad_par[q0] = a0[0];
+            quad_uv[q0] = a0[1];
+            quad_par[q1] = a0[2];
+            quad_uv[q1] = a0[3];
+            quad_par[q2] = a1[0];
+            quad_uv[q2] = a1[1];
+            if ct > 0.0 {
+                (a1[2], a1[3])
+            } else {
+                (1.0, 1.0)
+            }
+        }
+        _ => {
+            let p_arr =
+                crate::simd4_math::exp_x4_exact(crate::simd4::F64x4::new(-qt0, -qt1, -qt2, -qt3))
+                    .to_array();
+            let u_arr = crate::simd4_math::exp_x4_exact(crate::simd4::F64x4::new(
+                -1.5 * qt0,
+                -1.5 * qt1,
+                -1.5 * qt2,
+                -1.5 * qt3,
+            ))
+            .to_array();
+            for q in 0..4usize {
+                if qts[q] > 0.0 {
+                    quad_par[q] = p_arr[q];
+                    quad_uv[q] = u_arr[q];
+                }
+            }
+            if ct > 0.0 {
+                let c_arr = crate::simd4_math::exp_x4_exact(crate::simd4::F64x4::new(
+                    -ct,
+                    -1.5 * ct,
+                    0.0,
+                    0.0,
+                ))
+                .to_array();
+                (c_arr[0], c_arr[1])
+            } else {
+                (1.0, 1.0)
+            }
+        }
+    };
+    out.write(CanopyBinAtten {
+        col_par,
+        col_uv,
+        quad_par,
+        quad_uv,
+    });
+    crate::simd4::vzeroupper_after_ptr_win64(out.as_ptr());
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn canopy_bin_atten_from_taus_avx2(
+    col_tau: f64,
+    quad_taus: [f64; 4],
+) -> CanopyBinAtten {
+    let ct = col_tau.max(0.0);
+    let qt0 = quad_taus[0].max(0.0);
+    let qt1 = quad_taus[1].max(0.0);
+    let qt2 = quad_taus[2].max(0.0);
+    let qt3 = quad_taus[3].max(0.0);
+    if ct <= 0.0 && qt0 <= 0.0 && qt1 <= 0.0 && qt2 <= 0.0 && qt3 <= 0.0 {
+        return CanopyBinAtten::default();
+    }
+    if qt0 == ct && qt1 == ct && qt2 == ct && qt3 == ct {
+        let (cp, cu) = if ct > 0.0 {
+            let (p, u, _, _) = exp4_x4_avx2(-ct, -1.5 * ct, 0.0, 0.0);
+            (p, u)
+        } else {
+            (1.0, 1.0)
+        };
+        return CanopyBinAtten {
+            col_par: cp,
+            col_uv: cu,
+            quad_par: [cp; 4],
+            quad_uv: [cu; 4],
+        };
+    }
+    let mut out = core::mem::MaybeUninit::uninit();
+    canopy_bin_atten_avx2_into(&mut out, ct, qt0, qt1, qt2, qt3);
+    out.assume_init()
+}
+
+#[inline]
+fn canopy_bin_atten_from_taus_dispatch(
+    col_tau: f64,
+    quad_taus: [f64; 4],
+    use_avx2: bool,
+) -> CanopyBinAtten {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        // SAFETY: caller verified `simd4::avx2_available()`.
+        return unsafe { canopy_bin_atten_from_taus_avx2(col_tau, quad_taus) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_avx2;
+    canopy_bin_atten_from_taus_scalar(col_tau, quad_taus)
+}
+
+#[inline]
+fn use_avx2_for_simd_mode(mode: SimdMode) -> bool {
+    match mode {
+        SimdMode::Scalar | SimdMode::Sse2 => false,
+        SimdMode::Auto | SimdMode::Avx2 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                crate::simd4::avx2_available()
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                false
+            }
+        }
+    }
+}
+
+fn rebuild_canopy_atten_from_tau(
+    col_tau_bins: &[[f64; N_LIGHT_BINS]],
+    quad_tau_bins: &QuadTauBins,
+    out: &mut CanopyAttenTable,
+    use_avx2: bool,
+) {
+    out.ensure_ready();
+    for ch in &mut out.chunks {
+        ch.clear();
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_avx2;
+    let has_quad = quad_tau_bins.len() == CELLS;
+    for c in 0..CELLS {
+        let ct_row = col_tau_bins.get(c);
+        let qt_runs = if has_quad {
+            Some(quad_tau_bins.row_runs(c))
+        } else {
+            None
+        };
+        let chunk = &mut out.chunks[c >> CANOPY_CELL_GROUP_SHIFT];
+        let cell_base = chunk.len() as u32;
+        let mut prev_ct = 0.0f64;
+        let mut prev_qt = [0.0f64; 4];
+        let mut cur_slot = 0u8;
+        let mut first_nz = N_LIGHT_BINS as u8;
+        let m = &mut out.meta[c];
+        let mut r_idx = 0usize;
+        for b in 0..N_LIGHT_BINS {
+            let ct = ct_row.map(|r| r[b]).unwrap_or(0.0);
+            let qt = if let Some((ends, vals)) = qt_runs {
+                while r_idx < ends.len() && usize::from(ends[r_idx]) <= b {
+                    r_idx += 1;
+                }
+                if r_idx < vals.len() {
+                    let bits = vals[r_idx];
+                    [
+                        f64::from_bits(bits[0]),
+                        f64::from_bits(bits[1]),
+                        f64::from_bits(bits[2]),
+                        f64::from_bits(bits[3]),
+                    ]
+                } else {
+                    [0.0; 4]
+                }
+            } else {
+                [ct; 4]
+            };
+            let any_pos = ct > 0.0 || qt[0] > 0.0 || qt[1] > 0.0 || qt[2] > 0.0 || qt[3] > 0.0;
+            if !any_pos {
+                m.bin_slot[b] = 0;
+                continue;
+            }
+            let qt_bits = [qt[0].to_bits(), qt[1].to_bits(), qt[2].to_bits(), qt[3].to_bits()];
+            let prev_qt_bits = [
+                prev_qt[0].to_bits(),
+                prev_qt[1].to_bits(),
+                prev_qt[2].to_bits(),
+                prev_qt[3].to_bits(),
+            ];
+            if ct.to_bits() != prev_ct.to_bits() || qt_bits != prev_qt_bits || cur_slot == 0 {
+                chunk.push(canopy_bin_atten_from_taus_dispatch(ct, qt, use_avx2));
+                cur_slot += 1;
+                prev_ct = ct;
+                prev_qt = qt;
+            }
+            if first_nz == N_LIGHT_BINS as u8 {
+                first_nz = b as u8;
+            }
+            m.bin_slot[b] = cur_slot;
+        }
+        m.first_nz = first_nz;
+        m.pool_base = if usize::from(first_nz) < N_LIGHT_BINS {
+            cell_base
+        } else {
+            0
+        };
+    }
+}
+
+#[inline]
+fn canopy_bin_atten_lookup(
+    c: usize,
+    depth: f64,
+    atten: &CanopyAttenTable,
+) -> Option<&CanopyBinAtten> {
+    let b = depth_to_light_bin(depth);
+    let m = &atten.meta[c];
+    if b < usize::from(m.first_nz) {
+        return None;
+    }
+    let slot = usize::from(m.bin_slot[b]);
+    if slot == 0 {
+        return None;
+    }
+    Some(&atten.chunks[c >> CANOPY_CELL_GROUP_SHIFT][m.pool_base as usize + slot - 1])
+}
+
+#[inline]
+fn canopy_par_factor_from_bin(a: &CanopyBinAtten, x: f64, y: f64, eps: f64) -> f64 {
+    let w = canopy_quad_weights(x, y);
+    let qp = w[0] * a.quad_par[0]
+        + w[1] * a.quad_par[1]
+        + w[2] * a.quad_par[2]
+        + w[3] * a.quad_par[3];
+    (1.0 - eps) * a.col_par + eps * qp
+}
+
+#[inline]
+fn canopy_uv_factor_from_bin(a: &CanopyBinAtten, x: f64, y: f64, eps: f64) -> f64 {
+    let w = canopy_quad_weights(x, y);
+    let qu =
+        w[0] * a.quad_uv[0] + w[1] * a.quad_uv[1] + w[2] * a.quad_uv[2] + w[3] * a.quad_uv[3];
+    (1.0 - eps) * a.col_uv + eps * qu
+}
+
+#[inline]
+fn canopy_par_uv_factors_from_bin(a: &CanopyBinAtten, x: f64, y: f64, eps: f64) -> (f64, f64) {
+    let w = canopy_quad_weights(x, y);
+    let qp = w[0] * a.quad_par[0]
+        + w[1] * a.quad_par[1]
+        + w[2] * a.quad_par[2]
+        + w[3] * a.quad_par[3];
+    let qu =
+        w[0] * a.quad_uv[0] + w[1] * a.quad_uv[1] + w[2] * a.quad_uv[2] + w[3] * a.quad_uv[3];
+    ((1.0 - eps) * a.col_par + eps * qp, (1.0 - eps) * a.col_uv + eps * qu)
+}
+
+#[inline]
+fn canopy_par_factor_only(
+    c: usize,
+    x: f64,
+    y: f64,
+    depth: f64,
+    atten: &CanopyAttenTable,
+    eps: f64,
+) -> f64 {
+    let Some(a) = canopy_bin_atten_lookup(c, depth, atten) else {
+        return 1.0;
+    };
+    canopy_par_factor_from_bin(a, x, y, eps)
+}
+
+#[inline]
+fn canopy_uv_factor_only(
+    c: usize,
+    x: f64,
+    y: f64,
+    depth: f64,
+    atten: &CanopyAttenTable,
+    eps: f64,
+) -> f64 {
+    let Some(a) = canopy_bin_atten_lookup(c, depth, atten) else {
+        return 1.0;
+    };
+    canopy_uv_factor_from_bin(a, x, y, eps)
+}
+
+#[inline]
+fn canopy_par_uv_factors(
+    c: usize,
+    pos: [f64; 3],
+    depth: f64,
+    atten: &CanopyAttenTable,
+    eps: f64,
+) -> (f64, f64) {
+    let Some(a) = canopy_bin_atten_lookup(c, depth, atten) else {
+        return (1.0, 1.0);
+    };
+    canopy_par_uv_factors_from_bin(a, pos[0], pos[1], eps)
+}
+
 #[inline]
 pub fn local_irradiance_and_uv_with_atten_3d_canopy_bins(
     c: usize,
@@ -944,6 +1751,163 @@ pub fn local_irradiance_and_uv_with_atten_3d_canopy_bins(
         surf_uv * libm::exp(-(K_UV_DEPTH * depth + 1.5 * tau_above)),
         par_atten,
         true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn local_irradiance_3d_canopy_quad(
+    c: usize,
+    pos: [f64; 3],
+    cells: &[EnvCell],
+    surf_par_col: &[f64],
+    surf_par_grad: &[[f64; 2]],
+    tau_col: &[f64],
+    tau_grad: &[[f64; 2]],
+    col_tau_bins: Option<&[[f64; N_LIGHT_BINS]]>,
+    canopy_atten: Option<&CanopyAttenTable>,
+    p2_eps: f64,
+) -> f64 {
+    if p2_eps > 0.0 {
+        if let Some(atten) = canopy_atten.filter(|a| a.is_ready()) {
+            let env = cells[c];
+            let gp = surf_par_grad[c];
+            let p_xy = (surf_par_col[c] + gp[0] * pos[0] + gp[1] * pos[1]).max(0.0);
+            let depth = (env.sea_level_m - pos[2]).max(0.0);
+            if env.elevation_m >= env.sea_level_m || depth <= 0.0 {
+                return p_xy;
+            }
+            let water_par = libm::exp(-K_PAR_DEPTH * depth);
+            let can_par = canopy_par_factor_only(c, pos[0], pos[1], depth, atten, p2_eps);
+            return p_xy * (water_par * can_par);
+        }
+    }
+    local_irradiance_3d_canopy_bins(
+        c,
+        pos,
+        cells,
+        surf_par_col,
+        surf_par_grad,
+        tau_col,
+        tau_grad,
+        col_tau_bins,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn local_uv_3d_canopy_quad(
+    c: usize,
+    pos: [f64; 3],
+    cells: &[EnvCell],
+    surf_par_col: &[f64],
+    surf_par_grad: &[[f64; 2]],
+    tau_col: &[f64],
+    tau_grad: &[[f64; 2]],
+    col_tau_bins: Option<&[[f64; N_LIGHT_BINS]]>,
+    canopy_atten: Option<&CanopyAttenTable>,
+    p2_eps: f64,
+) -> f64 {
+    if p2_eps > 0.0 {
+        if let Some(atten) = canopy_atten.filter(|a| a.is_ready()) {
+            let env = cells[c];
+            let gp = surf_par_grad[c];
+            let p_xy = (surf_par_col[c] + gp[0] * pos[0] + gp[1] * pos[1]).max(0.0);
+            let surf_uv = p_xy * env.uv_transmittance.max(0.0);
+            let depth = (env.sea_level_m - pos[2]).max(0.0);
+            if env.elevation_m >= env.sea_level_m || depth <= 0.0 {
+                return surf_uv;
+            }
+            let water_uv = libm::exp(-K_UV_DEPTH * depth);
+            let can_uv = canopy_uv_factor_only(c, pos[0], pos[1], depth, atten, p2_eps);
+            return surf_uv * (water_uv * can_uv);
+        }
+    }
+    local_uv_3d_canopy_bins(
+        c,
+        pos,
+        cells,
+        surf_par_col,
+        surf_par_grad,
+        tau_col,
+        tau_grad,
+        col_tau_bins,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn local_irradiance_and_uv_3d_canopy_quad(
+    c: usize,
+    pos: [f64; 3],
+    cells: &[EnvCell],
+    surf_par_col: &[f64],
+    surf_par_grad: &[[f64; 2]],
+    tau_col: &[f64],
+    tau_grad: &[[f64; 2]],
+    col_tau_bins: Option<&[[f64; N_LIGHT_BINS]]>,
+    canopy_atten: Option<&CanopyAttenTable>,
+    p2_eps: f64,
+) -> (f64, f64) {
+    let (par, uv, _, _) = local_irradiance_and_uv_with_atten_3d_canopy_quad(
+        c,
+        pos,
+        cells,
+        surf_par_col,
+        surf_par_grad,
+        tau_col,
+        tau_grad,
+        col_tau_bins,
+        canopy_atten,
+        p2_eps,
+    );
+    (par, uv)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn local_irradiance_and_uv_with_atten_3d_canopy_quad(
+    c: usize,
+    pos: [f64; 3],
+    cells: &[EnvCell],
+    surf_par_col: &[f64],
+    surf_par_grad: &[[f64; 2]],
+    tau_col: &[f64],
+    tau_grad: &[[f64; 2]],
+    col_tau_bins: Option<&[[f64; N_LIGHT_BINS]]>,
+    canopy_atten: Option<&CanopyAttenTable>,
+    p2_eps: f64,
+) -> (f64, f64, f64, bool) {
+    if p2_eps > 0.0 {
+        if let Some(atten) = canopy_atten.filter(|a| a.is_ready()) {
+            let env = cells[c];
+            let gp = surf_par_grad[c];
+            let p_xy = (surf_par_col[c] + gp[0] * pos[0] + gp[1] * pos[1]).max(0.0);
+            let surf_uv = p_xy * env.uv_transmittance.max(0.0);
+            let depth = (env.sea_level_m - pos[2]).max(0.0);
+            if env.elevation_m >= env.sea_level_m || depth <= 0.0 {
+                return (p_xy, surf_uv, 1.0, false);
+            }
+            let water_par = libm::exp(-K_PAR_DEPTH * depth);
+            let water_uv = libm::exp(-K_UV_DEPTH * depth);
+            let (can_par, can_uv) = canopy_par_uv_factors(c, pos, depth, atten, p2_eps);
+            return (
+                p_xy * (water_par * can_par),
+                surf_uv * (water_uv * can_uv),
+                water_par,
+                true,
+            );
+        }
+    }
+    local_irradiance_and_uv_with_atten_3d_canopy_bins(
+        c,
+        pos,
+        cells,
+        surf_par_col,
+        surf_par_grad,
+        tau_col,
+        tau_grad,
+        col_tau_bins,
     )
 }
 
@@ -1519,6 +2483,14 @@ fn default_zero_patch_cells() -> Vec<[i64; PATCH_COUNT]> {
 
 fn default_zero_tau_bins() -> Vec<[f64; N_LIGHT_BINS]> {
     vec![[0.0; N_LIGHT_BINS]; CELLS]
+}
+
+fn default_zero_quad_tau_bins() -> QuadTauBins {
+    QuadTauBins::zeros(CELLS)
+}
+
+fn default_p2_spatial_eps() -> f64 {
+    DEFAULT_P2_SPATIAL_EPS
 }
 
 fn default_one_u64() -> u64 {
@@ -4021,6 +4993,26 @@ fn step_emerged_1node_vertical_cold(
     v_buoy: f64,
     wet_cell: bool,
 ) -> (f64, f64, f64, bool) {
+    step_emerged_1node_vertical_cold_with_extents(
+        z0, vz0, r_p, r_bed, r_top, r_eq, art_geom, None, density, env, v_buoy, wet_cell,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_emerged_1node_vertical_cold_with_extents(
+    z0: f64,
+    vz0: f64,
+    r_p: f64,
+    r_bed: f64,
+    r_top: f64,
+    r_eq: f64,
+    art_geom: Option<(f64, &[[f64; 3]], &[f64], &[development::Node])>,
+    precomputed_art_extents: Option<Option<(f64, f64, f64)>>,
+    density: f64,
+    env: &EnvCell,
+    v_buoy: f64,
+    wet_cell: bool,
+) -> (f64, f64, f64, bool) {
     if !env.elevation_m.is_finite() || !z0.is_finite() {
         return (z0, 0.0, 0.0, false);
     }
@@ -4035,7 +5027,13 @@ fn step_emerged_1node_vertical_cold(
     let has_col = wet_cell
         && env.sea_level_m.is_finite()
         && env.elevation_m + r_bed + r_top < env.sea_level_m;
-    let art_extents = if wet_cell && env.sea_level_m.is_finite() {
+    let art_extents = if let Some(pre) = precomputed_art_extents {
+        if wet_cell && env.sea_level_m.is_finite() {
+            pre
+        } else {
+            None
+        }
+    } else if wet_cell && env.sea_level_m.is_finite() {
         art_geom.and_then(|(old_z, pos, radii, graph_nodes)| {
             if !old_z.is_finite() {
                 return None;
@@ -4428,6 +5426,152 @@ pub fn visser_vertical_mix_step(
     visser_vertical_mix_kernel(z, z_min, z_max, k_mid, dkz_dz, dt_mix, r_unit)
 }
 
+/// Wetted volume fraction `f_w(z) in [0, 1]` and exact analytical `df_w/dz` across active
+/// spherical body nodes relative to `sea_level_m` (used to remove the discontinuous jump when a
+/// buoyant floater pokes a fraction of a millimeter across the air-water interface).
+#[inline]
+pub fn body_wetted_volume_fraction_and_deriv(
+    z: f64,
+    node_dz: &[f64],
+    node_r: &[f64],
+    sea_level_m: f64,
+) -> (f64, f64) {
+    if !z.is_finite() {
+        return (0.0, 0.0);
+    }
+    if !sea_level_m.is_finite() {
+        return if sea_level_m.is_infinite() && sea_level_m.is_sign_positive() {
+            (1.0, 0.0)
+        } else {
+            (0.0, 0.0)
+        };
+    }
+    let n = node_dz.len().min(node_r.len());
+    let mut v_tot = 0.0f64;
+    let mut vf_sum = 0.0f64;
+    let mut vdf_sum = 0.0f64;
+    for k in 0..n {
+        let dz_k = node_dz[k];
+        let r = node_r[k];
+        if !dz_k.is_finite() || !r.is_finite() || r <= 0.0 {
+            continue;
+        }
+        let v = r * r * r;
+        let zk = z + dz_k;
+        if zk.is_finite() && r > 1e-12 {
+            let top = zk + r;
+            if top.is_finite() && top < sea_level_m {
+                v_tot += v;
+                vf_sum += v;
+                vdf_sum += 0.0;
+                continue;
+            }
+            let bot = zk - r;
+            if bot.is_finite() && bot > sea_level_m {
+                v_tot += v;
+                vf_sum += 0.0;
+                vdf_sum += 0.0;
+                continue;
+            }
+        }
+        let fk = mechanics::sphere_submerged_fraction(zk, r, sea_level_m);
+        let dfk = if r > 1e-12 && zk.is_finite() {
+            let hs = exact_sum3_finite(sea_level_m, -zk, r);
+            let e_air = exact_sum3_finite(zk, r, -sea_level_m);
+            if hs > 0.0 && e_air > 0.0 {
+                -(3.0 * hs * e_air) / (4.0 * v)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        v_tot += v;
+        vf_sum += v * fk;
+        vdf_sum += v * dfk;
+    }
+    if v_tot <= 0.0 || !v_tot.is_finite() {
+        return (0.0, 0.0);
+    }
+    ((vf_sum / v_tot).clamp(0.0, 1.0), vdf_sum / v_tot)
+}
+
+/// Galilean-invariant Visser (1997) eddy diffusion step with continuous wetted-volume
+/// coupling `K_body(z) = K_water(z) * f_w(z)` across the waterline while preserving exact
+/// calm-water zero mixing (`shear <= 1e-9`) and exact bed-grounded zero mixing (`h0 <= 0`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn visser_vertical_mix_step_interface(
+    z: f64,
+    z_min: f64,
+    z_upper: f64,
+    sea_level_m: f64,
+    shear_speed_ms: f64,
+    dt_mix: f64,
+    r_unit: f64,
+    node_dz: &[f64],
+    node_r: &[f64],
+) -> f64 {
+    if !z.is_finite()
+        || !z_min.is_finite()
+        || !z_upper.is_finite()
+        || !sea_level_m.is_finite()
+        || !shear_speed_ms.is_finite()
+        || z_min > z_upper
+    {
+        return z;
+    }
+    if shear_speed_ms <= 1e-9 || z_upper <= z_min + 1e-9 {
+        return z.clamp(z_min, z_upper);
+    }
+    let h0 = (z - z_min).max(0.0);
+    if h0 <= 0.0 {
+        return z_min.clamp(z_min, z_upper);
+    }
+    if z >= z_upper {
+        return z_upper;
+    }
+    const H_MIX: f64 = 1.8;
+    let k0 = (0.020 * shear_speed_ms).clamp(0.0, 0.004);
+    let d_max = (sea_level_m - z_min).max(0.0);
+    if !d_max.is_finite() {
+        return z.clamp(z_min, z_upper);
+    }
+    let exp0 = if z >= sea_level_m {
+        1.0
+    } else {
+        let d0 = (sea_level_m - z).clamp(0.0, d_max);
+        libm::exp(-d0 / H_MIX)
+    };
+    let k_free0 = k0 * (0.15 + 0.85 * exp0);
+    let dk_free0 = if z >= sea_level_m {
+        0.0
+    } else {
+        (0.85 * k0 / H_MIX) * exp0
+    };
+    let (kw0, dkw_dz) = if h0 >= 0.25 {
+        (k_free0, dk_free0)
+    } else {
+        let f_bbl0 = benthic_bbl_flow_factor(h0);
+        let df_bbl0 = benthic_bbl_flow_factor_deriv(h0);
+        (k_free0 * f_bbl0, dk_free0 * f_bbl0 + k_free0 * df_bbl0)
+    };
+    let (fw0, dfw0) = body_wetted_volume_fraction_and_deriv(z, node_dz, node_r, sea_level_m);
+    if fw0 <= 1e-12 && dfw0.abs() <= 1e-12 {
+        return z.clamp(z_min, z_upper);
+    }
+    let dk_body_dz = dkw_dz * fw0 + kw0 * dfw0;
+    let z_mid = (z + 0.5 * dk_body_dz * dt_mix).clamp(z_min, z_upper);
+    let d_mid = (sea_level_m - z_mid).clamp(0.0, d_max);
+    let mut kw_mid = k0 * (0.15 + 0.85 * libm::exp(-d_mid / H_MIX));
+    let h_mid = (z_mid - z_min).max(0.0);
+    if h_mid < 0.25 {
+        kw_mid *= benthic_bbl_flow_factor(h_mid);
+    }
+    let (fw_mid, _) = body_wetted_volume_fraction_and_deriv(z_mid, node_dz, node_r, sea_level_m);
+    visser_vertical_mix_kernel(z, z_min, z_upper, kw_mid * fw_mid, dk_body_dz, dt_mix, r_unit)
+}
+
 /// Populate per-cell incident surface PAR, optical depth, and exact wet-domain masked 2D
 /// tangent-plane gradients for surface PAR, biological optical depth, and labile benthic detritus.
 #[allow(clippy::too_many_arguments)]
@@ -4511,6 +5655,35 @@ fn refresh_spatial_gradients(
         });
 }
 
+#[inline(always)]
+fn compute_cell_par_det_grad(
+    c: usize,
+    par_col_ref: &[f64],
+    cell_labile: &[i64],
+    wet_grad_w: &[[(usize, f64, f64); 6]],
+    wet_grad_len: &[u8],
+) -> ([f64; 2], [f64; 2]) {
+    let p0 = par_col_ref[c];
+    let d0 = cell_labile.get(c).copied().unwrap_or(0).max(0) as f64;
+    let len = usize::from(wet_grad_len[c]);
+    let row = &wet_grad_w[c];
+    let mut gpe = 0.0;
+    let mut gpn = 0.0;
+    let mut gde = 0.0;
+    let mut gdn = 0.0;
+    for j in 0..len {
+        let (nb, we, wn) = row[j];
+        let dp = par_col_ref[nb] - p0;
+        let dd = cell_labile.get(nb).copied().unwrap_or(0).max(0) as f64 - d0;
+        gpe += we * dp;
+        gpn += wn * dp;
+        gde += we * dd;
+        gdn += wn * dd;
+    }
+    ([gpe, gpn], [gde, gdn])
+}
+
+#[allow(dead_code)]
 fn refresh_par_det_gradients_only(
     cells: &[EnvCell],
     cell_labile: &[i64],
@@ -4545,27 +5718,16 @@ fn refresh_par_det_gradients_only(
         .for_each(|(ci, ((pg_c, spg_c), dg_c))| {
             let base = ci * 64;
             for off in 0..pg_c.len() {
-                let c = base + off;
-                let p0 = par_col_ref[c];
-                let d0 = cell_labile.get(c).copied().unwrap_or(0).max(0) as f64;
-                let len = usize::from(wet_grad_len[c]);
-                let row = &wet_grad_w[c];
-                let mut gpe = 0.0;
-                let mut gpn = 0.0;
-                let mut gde = 0.0;
-                let mut gdn = 0.0;
-                for j in 0..len {
-                    let (nb, we, wn) = row[j];
-                    let dp = par_col_ref[nb] - p0;
-                    let dd = cell_labile.get(nb).copied().unwrap_or(0).max(0) as f64 - d0;
-                    gpe += we * dp;
-                    gpn += wn * dp;
-                    gde += we * dd;
-                    gdn += wn * dd;
-                }
-                pg_c[off] = [gpe, gpn];
-                spg_c[off] = [gpe, gpn];
-                dg_c[off] = [gde, gdn];
+                let (gp, gd) = compute_cell_par_det_grad(
+                    base + off,
+                    par_col_ref,
+                    cell_labile,
+                    wet_grad_w,
+                    wet_grad_len,
+                );
+                pg_c[off] = gp;
+                spg_c[off] = gp;
+                dg_c[off] = gd;
             }
         });
 }
@@ -4616,6 +5778,7 @@ struct PhotoNode {
     sigma: f64,
     w: f64,
     h_j: f64,
+    wq: [f64; 4],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -5161,11 +6324,54 @@ impl FloraCellCsr {
     }
 }
 
+/// Build per-cell `(start, end)` ranges, using an explicit `indices` permutation only when
+/// `organisms` is not sorted by `(o.cell % CELLS)`. Returns `true` if `organisms` is already sorted.
+fn build_org_cell_ranges_with_perm(
+    organisms: &[Organism],
+    ranges: &mut Vec<(usize, usize)>,
+    indices: &mut Vec<u32>,
+) -> bool {
+    let (sorted_orgs, _) = try_build_cell_org_ranges(organisms, ranges);
+    if sorted_orgs {
+        return true;
+    }
+    let mut org_counts = [0usize; CELLS];
+    for o in organisms {
+        org_counts[o.cell % CELLS] += 1;
+    }
+    let mut o_acc = 0usize;
+    for c in 0..CELLS {
+        let cnt = org_counts[c];
+        ranges[c] = (o_acc, o_acc + cnt);
+        o_acc += cnt;
+        org_counts[c] = o_acc - cnt;
+    }
+    indices.resize(organisms.len(), 0);
+    for (oi, o) in organisms.iter().enumerate() {
+        let c = o.cell % CELLS;
+        indices[org_counts[c]] = oi as u32;
+        org_counts[c] += 1;
+    }
+    false
+}
+
 /// Build per-cell `(start, end)` slices for `cell`-sorted organisms, returning `(sorted, any_zero_bio)`.
 fn try_build_cell_org_ranges(
     organisms: &[Organism],
     out: &mut Vec<(usize, usize)>,
 ) -> (bool, bool) {
+    try_build_cell_org_ranges_with_occ(organisms, out, None)
+}
+
+/// Build per-cell `(start, end)` slices and optional ascending occupied cell IDs for sorted organisms.
+fn try_build_cell_org_ranges_with_occ(
+    organisms: &[Organism],
+    out: &mut Vec<(usize, usize)>,
+    mut occ_out: Option<&mut Vec<u16>>,
+) -> (bool, bool) {
+    if let Some(ref mut occ) = occ_out {
+        occ.clear();
+    }
     if out.len() != CELLS {
         out.resize(CELLS, (0, 0));
     } else {
@@ -5179,6 +6385,9 @@ fn try_build_cell_org_ranges(
         while i < n {
             let c = organisms[i].cell % CELLS;
             if c < prev_c {
+                if let Some(ref mut occ) = occ_out {
+                    occ.clear();
+                }
                 return (false, any_zero_bio);
             }
             prev_c = c;
@@ -5190,6 +6399,9 @@ fn try_build_cell_org_ranges(
                 i += 1;
             }
             out[c] = (start, i);
+            if let Some(ref mut occ) = occ_out {
+                occ.push(c as u16);
+            }
         }
         return (true, any_zero_bio);
     }
@@ -5283,6 +6495,9 @@ fn try_build_cell_org_ranges(
                 cur = Some((cc, cs, e));
             } else {
                 out[cc] = (cs, ce);
+                if let Some(ref mut occ) = occ_out {
+                    occ.push(cc as u16);
+                }
                 cur = Some((c, s, e));
             }
         } else {
@@ -5300,6 +6515,9 @@ fn try_build_cell_org_ranges(
     }
     if let Some((cc, cs, ce)) = cur {
         out[cc] = (cs, ce);
+        if let Some(ref mut occ) = occ_out {
+            occ.push(cc as u16);
+        }
     }
     (true, any_zero_bio)
 }
@@ -5427,6 +6645,25 @@ impl SpinBarrier {
                     std::thread::yield_now();
                 }
             }
+        }
+    }
+}
+
+#[inline]
+fn wait_published_or_abort(done: &AtomicBool, aborted: &AtomicBool) -> bool {
+    let mut spins = 0u32;
+    loop {
+        if done.load(Ordering::Acquire) {
+            return true;
+        }
+        if aborted.load(Ordering::Acquire) {
+            return false;
+        }
+        if spins < 256 {
+            std::hint::spin_loop();
+            spins += 1;
+        } else {
+            std::thread::yield_now();
         }
     }
 }
@@ -5616,6 +6853,22 @@ impl core::fmt::Debug for EpochStickySlot {
 }
 
 #[derive(Default)]
+struct DetUniformCache(Vec<AtomicU8>);
+
+impl Clone for DetUniformCache {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl core::fmt::Debug for DetUniformCache {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("DetUniformCache")
+    }
+}
+
+#[derive(Default)]
 struct CachedBkLayout {
     valid: bool,
     any_vocal: bool,
@@ -5755,6 +7008,8 @@ struct StageBMergeState<'a> {
     leg_buckets: &'a mut Vec<LegEmitBucket>,
     pel_buckets: &'a mut Vec<PelEmitBucket>,
     pass2_tasks: &'a mut Vec<Pass2Task>,
+    p2_scatter_homes: &'a mut Vec<u8>,
+    p2_scatter_tmp: &'a mut Vec<Pass2Task>,
     spent_uj: i64,
     guard_deltas: [u64; 3],
     any_land: bool,
@@ -5764,6 +7019,13 @@ struct StageBMergeState<'a> {
 
 impl<'a> StageBMergeState<'a> {
     unsafe fn run(&mut self, use_quad: bool, track_strokes: bool) -> usize {
+        debug_assert!(self.leg_buckets.is_empty() && self.pel_buckets.is_empty());
+        let mut leg_keys = [0u32; 64];
+        let mut leg_sigs = [0u64; 64];
+        let mut pel_keys = [0u32; 64];
+        let mut pel_sigs = [0u64; 64];
+        let mut last_leg_bi = usize::MAX;
+        let mut last_pel_bi = usize::MAX;
         let p1_slice = if self.n_p1 > 0 {
             std::slice::from_raw_parts_mut(self.p1_out_ptr.add_ptr(0), self.n_p1)
         } else {
@@ -5781,11 +7043,25 @@ impl<'a> StageBMergeState<'a> {
                 self.paid_strokes.append(&mut p1.strokes);
             }
             for &job in &p1.leg_jobs {
-                if let Some(b) = self
-                    .leg_buckets
-                    .iter_mut()
-                    .find(|b| b.key == job.key && b.sig == job.sig)
+                let n_lb = self.leg_buckets.len();
+                let found = if last_leg_bi < n_lb
+                    && leg_keys[last_leg_bi] == job.key
+                    && leg_sigs[last_leg_bi] == job.sig
                 {
+                    Some(last_leg_bi)
+                } else {
+                    let mut f = None;
+                    for bi in 0..n_lb {
+                        if leg_keys[bi] == job.key && leg_sigs[bi] == job.sig {
+                            f = Some(bi);
+                            break;
+                        }
+                    }
+                    f
+                };
+                if let Some(bi) = found {
+                    last_leg_bi = bi;
+                    let b = &mut self.leg_buckets[bi];
                     let c = usize::from(b.count);
                     b.jobs[c] = job;
                     b.count = (c + 1) as u8;
@@ -5797,12 +7073,13 @@ impl<'a> StageBMergeState<'a> {
                             .push((4, [b.jobs[0], b.jobs[1], b.jobs[2], b.jobs[3]]));
                         b.count = 0;
                     }
-                } else if self.leg_buckets.len() < 64 {
+                } else if n_lb < 64 {
+                    last_leg_bi = n_lb;
+                    leg_keys[n_lb] = job.key;
+                    leg_sigs[n_lb] = job.sig;
                     let mut jobs = [GlobalLeggedJob::default(); 8];
                     jobs[0] = job;
                     self.leg_buckets.push(LegEmitBucket {
-                        key: job.key,
-                        sig: job.sig,
                         count: 1,
                         jobs,
                     });
@@ -5811,17 +7088,31 @@ impl<'a> StageBMergeState<'a> {
                 }
             }
             for &job in &p1.pel_jobs {
-                if let Some(b) = self
-                    .pel_buckets
-                    .iter_mut()
-                    .find(|b| b.key == job.key && b.sig == job.sig)
+                let n_pb = self.pel_buckets.len();
+                let found = if last_pel_bi < n_pb
+                    && pel_keys[last_pel_bi] == job.key
+                    && pel_sigs[last_pel_bi] == job.sig
                 {
+                    Some(last_pel_bi)
+                } else {
+                    let mut f = None;
+                    for bi in 0..n_pb {
+                        if pel_keys[bi] == job.key && pel_sigs[bi] == job.sig {
+                            f = Some(bi);
+                            break;
+                        }
+                    }
+                    f
+                };
+                if let Some(bi) = found {
+                    last_pel_bi = bi;
+                    let b = &mut self.pel_buckets[bi];
                     let c = usize::from(b.count);
                     b.jobs[c] = job;
                     b.count = (c + 1) as u8;
                     if use_quad {
                         if b.count == 4 {
-                            if (b.key & (1u32 << 8)) != 0 {
+                            if (pel_keys[bi] & (1u32 << 8)) != 0 {
                                 self.pel_quads.push(b.jobs);
                             } else {
                                 self.pel_noweb.push(b.jobs);
@@ -5832,12 +7123,13 @@ impl<'a> StageBMergeState<'a> {
                         self.pel_pairs.push([b.jobs[0], b.jobs[1]]);
                         b.count = 0;
                     }
-                } else if self.pel_buckets.len() < 64 {
+                } else if n_pb < 64 {
+                    last_pel_bi = n_pb;
+                    pel_keys[n_pb] = job.key;
+                    pel_sigs[n_pb] = job.sig;
                     let mut jobs = [GlobalPelagicJob::default(); 4];
                     jobs[0] = job;
                     self.pel_buckets.push(PelEmitBucket {
-                        key: job.key,
-                        sig: job.sig,
                         count: 1,
                         jobs,
                     });
@@ -6081,6 +7373,8 @@ struct CanopyUvWorkspace {
     tau_grad: Vec<[f64; 2]>,
     det_grad: Vec<[f64; 2]>,
     col_tau_bins: Vec<[f64; N_LIGHT_BINS]>,
+    row_clean: Vec<u8>,
+    canopy_atten: CanopyAttenTable,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -6132,6 +7426,7 @@ fn compute_canopy_light_fields(
     wet_grad_w: &[[(usize, f64, f64); 6]],
     wet_grad_len: &[u8],
     depletion_radius_m: f64,
+    p2_spatial_eps: f64,
     cells: &[EnvCell],
     par_col: &mut Vec<f64>,
     par_grad: &mut Vec<[f64; 2]>,
@@ -6140,13 +7435,23 @@ fn compute_canopy_light_fields(
     tau_grad: &mut Vec<[f64; 2]>,
     det_grad: &mut Vec<[f64; 2]>,
     col_tau_bins: &mut Vec<[f64; N_LIGHT_BINS]>,
+    col_quad_tau_bins: Option<&mut QuadTauBins>,
+    row_clean: &mut Vec<u8>,
+    canopy_atten: Option<&mut CanopyAttenTable>,
     mut cell_transmittance: Option<&mut Vec<f64>>,
     mut col_rad_balance: Option<&mut Vec<[f64; 3]>>,
     mut org_photons: Option<&mut Vec<f64>>,
     mut flora_photons: Option<&mut Vec<f64>>,
     scratch: &mut CanopyScratch,
     geom_epoch: Option<u64>,
-) {
+    use_avx2_atten: bool,
+) -> (f64, f64) {
+    let eps = if p2_spatial_eps.is_finite() {
+        p2_spatial_eps.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let use_quad_p2 = eps > 0.0;
     let kappa = (depletion_radius_m * 14.0).max(1e-9);
     if scratch.tau_cell.len() != CELLS {
         scratch.tau_cell.resize(CELLS, 0.0);
@@ -6182,16 +7487,21 @@ fn compute_canopy_light_fields(
     let empty_bed_atten_ref = &scratch.empty_bed_atten[..];
     let n_org = organisms.len();
     let n_flora = sessile_flora.len();
-    refresh_par_det_gradients_only(
-        cells,
-        cell_labile,
-        wet_grad_w,
-        wet_grad_len,
-        par_col,
-        par_grad,
-        surf_par_grad,
-        det_grad,
-    );
+    if par_col.len() != CELLS {
+        par_col.resize(CELLS, 0.0);
+    }
+    if par_grad.len() != CELLS {
+        par_grad.resize(CELLS, [0.0; 2]);
+    }
+    if surf_par_grad.len() != CELLS {
+        surf_par_grad.resize(CELLS, [0.0; 2]);
+    }
+    if det_grad.len() != CELLS {
+        det_grad.resize(CELLS, [0.0; 2]);
+    }
+    for c in 0..CELLS {
+        par_col[c] = cells[c].par.max(0.0);
+    }
     let parallel_zero_photons =
         org_idx_by_cell.is_none() && flora_csr.valid && flora_csr.indices.len() == n_flora;
     if let Some(op) = org_photons.as_deref_mut() {
@@ -6208,9 +7518,16 @@ fn compute_canopy_light_fields(
     }
 
     let par_col_ref = &par_col[..];
-    let par_grad_ref = &par_grad[..];
+    let pg_ptr = SyncMutPtr(par_grad.as_mut_ptr());
+    let spg_ptr = SyncMutPtr(surf_par_grad.as_mut_ptr());
+    let dg_ptr = SyncMutPtr(det_grad.as_mut_ptr());
 
+    let reset_clean = col_tau_bins.len() != CELLS || row_clean.len() != CELLS;
     col_tau_bins.resize(CELLS, [0.0; N_LIGHT_BINS]);
+    if reset_clean {
+        row_clean.resize(CELLS, 0);
+        row_clean.fill(0);
+    }
     if let Some(ref mut rb) = col_rad_balance {
         rb.resize(CELLS, [0.0; 3]);
     }
@@ -6223,12 +7540,80 @@ fn compute_canopy_light_fields(
     let op_ptr: Option<SyncF64Ptr> = org_photons.as_mut().map(|v| SyncF64Ptr(v.as_mut_ptr()));
     let fp_ptr: Option<SyncF64Ptr> = flora_photons.as_mut().map(|v| SyncF64Ptr(v.as_mut_ptr()));
 
-    const CELL_GROUP: usize = 32;
     let need_photons = op_ptr.is_some() || fp_ptr.is_some();
     let need_rad = col_rad_balance.is_some();
     let empty_neg_expm1 = empty_bin_neg_expm1_table();
+    let mut chunk_wet_ph = [(0.0f64, 0.0f64); CANOPY_CELL_CHUNKS];
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_avx2_atten;
 
-    let push_org = |i: usize, c: usize, gp: [f64; 2], f0: f64, d_bed: f64, tau_c: &mut f64, nodes: &mut Vec<PhotoNode>| {
+    #[inline]
+    fn has_q_rem(fq: &[f64; 4]) -> bool {
+        fq[0] > 0.0 || fq[1] > 0.0 || fq[2] > 0.0 || fq[3] > 0.0
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn attenuate_empty_water_bin(
+        bin: usize,
+        d_bed: f64,
+        empty_neg_expm1: &[f64; N_LIGHT_BINS],
+        use_quad_p2: bool,
+        f_rem: &mut f64,
+        water_loss: &mut f64,
+        f_rem_q: &mut [f64; 4],
+        q_uniform: bool,
+        water_res: &mut f64,
+    ) {
+        let b_depth = light_bin_depth_m(bin);
+        if b_depth >= d_bed {
+            return;
+        }
+        let step_w = if bin + 1 < N_LIGHT_BINS && light_bin_depth_m(bin + 1) <= d_bed {
+            empty_neg_expm1[bin]
+        } else {
+            let z_bot = if bin + 1 == N_LIGHT_BINS {
+                d_bed
+            } else {
+                light_bin_depth_m(bin + 1).min(d_bed)
+            };
+            let tau_w = K_PAR_DEPTH * (z_bot - b_depth).max(0.0);
+            if tau_w > 0.0 {
+                -libm::expm1(-tau_w)
+            } else {
+                0.0
+            }
+        };
+        if step_w > 0.0 {
+            if *f_rem > 0.0 {
+                let removed = *f_rem * step_w;
+                *water_loss += removed;
+                *f_rem = (*f_rem - removed).max(0.0);
+            }
+            if use_quad_p2 && has_q_rem(f_rem_q) {
+                if q_uniform {
+                    let fq = f_rem_q[0];
+                    let r_q = fq * step_w;
+                    *water_res += r_q;
+                    *water_res += r_q;
+                    *water_res += r_q;
+                    *water_res += r_q;
+                    let next_fq = (fq - r_q).max(0.0);
+                    *f_rem_q = [next_fq; 4];
+                } else {
+                    for q in 0..4 {
+                        if f_rem_q[q] > 0.0 {
+                            let r_q = f_rem_q[q] * step_w;
+                            *water_res += r_q;
+                            f_rem_q[q] = (f_rem_q[q] - r_q).max(0.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let push_org = |i: usize, gp: [f64; 2], f0: f64, d_bed: f64, sl_c: f64, dry_c: bool, tau_c: &mut f64, nodes: &mut Vec<PhotoNode>| {
         let o = &organisms[i];
         if o.land.is_some() || o.biomass <= 0 {
             return;
@@ -6237,15 +7622,20 @@ fn compute_canopy_light_fields(
         if sigma <= 0.0 {
             return;
         }
-        let layer = if d_bed <= 0.0 && cells[c].elevation_m >= cells[c].sea_level_m {
+        let layer = if d_bed <= 0.0 && dry_c {
             0u8
         } else {
-            depth_to_light_bin((cells[c].sea_level_m - o.position[2]).max(0.0)) as u8
+            depth_to_light_bin((sl_c - o.position[2]).max(0.0)) as u8
         };
         let h_j = if f0 > 1e-12 {
             (f0 + gp[0] * o.position[0] + gp[1] * o.position[1]).max(0.0) / f0
         } else {
             0.0
+        };
+        let wq = if use_quad_p2 {
+            canopy_quad_weights(o.position[0], o.position[1])
+        } else {
+            [0.25; 4]
         };
         *tau_c += sigma;
         nodes.push(PhotoNode {
@@ -6256,10 +7646,11 @@ fn compute_canopy_light_fields(
             sigma,
             w,
             h_j,
+            wq,
         });
     };
 
-    let push_flora = |fi: usize, c: usize, gp: [f64; 2], f0: f64, d_bed: f64, tau_c: &mut f64, nodes: &mut Vec<PhotoNode>| {
+    let push_flora = |fi: usize, gp: [f64; 2], f0: f64, d_bed: f64, sl_c: f64, dry_c: bool, tau_c: &mut f64, nodes: &mut Vec<PhotoNode>| {
         let f = &sessile_flora[fi];
         if f.biomass <= 0 || f.photo_expr <= 0.0 {
             return;
@@ -6270,15 +7661,20 @@ fn compute_canopy_light_fields(
         }
         let w = sigma * (1.0 + 18.0 * f.canopy_height_m.clamp(0.0, 0.08));
         let z_eff = f.anchor_pos[2] + f.canopy_height_m * 0.5;
-        let layer = if d_bed <= 0.0 && cells[c].elevation_m >= cells[c].sea_level_m {
+        let layer = if d_bed <= 0.0 && dry_c {
             0u8
         } else {
-            depth_to_light_bin((cells[c].sea_level_m - z_eff).max(0.0)) as u8
+            depth_to_light_bin((sl_c - z_eff).max(0.0)) as u8
         };
         let h_j = if f0 > 1e-12 {
             (f0 + gp[0] * f.anchor_pos[0] + gp[1] * f.anchor_pos[1]).max(0.0) / f0
         } else {
             0.0
+        };
+        let wq = if use_quad_p2 {
+            canopy_quad_weights(f.anchor_pos[0], f.anchor_pos[1])
+        } else {
+            [0.25; 4]
         };
         *tau_c += sigma;
         nodes.push(PhotoNode {
@@ -6289,15 +7685,21 @@ fn compute_canopy_light_fields(
             sigma,
             w,
             h_j,
+            wq,
         });
     };
 
     let process_cell = |c: usize,
+                        gp: [f64; 2],
                         bins_row: &mut [f64; N_LIGHT_BINS],
+                        mut quad_writer: Option<&mut QuadRowWriter<'_>>,
+                        clean_flag: &mut u8,
                         tau_dst: &mut f64,
                         rad_row_opt: Option<&mut [f64; 3]>,
-                        local_nodes: &mut Vec<PhotoNode>| {
-        local_nodes.clear();
+                        mut meta_opt: Option<&mut CanopyCellMeta>,
+                        mut chunk_pool: Option<&mut Vec<CanopyBinAtten>>,
+                        local_nodes: &mut Vec<PhotoNode>,
+                        wet_ph_acc: &mut (f64, f64)| {
         let (os, oe) = org_cell_ranges[c];
         let flora_idxs = flora_csr.cell_indices(c);
         if os >= oe && flora_idxs.is_empty() {
@@ -6308,7 +7710,22 @@ fn compute_canopy_light_fields(
                     ctp.write(c, 1.0);
                 }
             }
-            *bins_row = [0.0; N_LIGHT_BINS];
+            if *clean_flag == 0 {
+                for b in 0..N_LIGHT_BINS {
+                    if bins_row[b] != 0.0 {
+                        bins_row[b] = 0.0;
+                    }
+                }
+                *clean_flag = 1;
+            }
+            if let Some(m) = meta_opt {
+                if m.first_nz != N_LIGHT_BINS as u8 {
+                    m.first_nz = N_LIGHT_BINS as u8;
+                }
+                if m.pool_base != 0 {
+                    m.pool_base = 0;
+                }
+            }
             if let Some(rad_row) = rad_row_opt {
                 let f0 = cells[c].par.max(0.0);
                 if f0 > 0.0 {
@@ -6338,26 +7755,106 @@ fn compute_canopy_light_fields(
                 }
             }
         }
-        let gp = par_grad_ref[c];
-        let p_col_c = par_col_ref[c];
         let f0 = cells[c].par.max(0.0);
-        let d_bed = if cells[c].elevation_m >= cells[c].sea_level_m {
+        if f0 <= 0.0 {
+            let mut tau_c = 0.0f64;
+            if let Some(o_idxs) = org_idx_by_cell {
+                for &oi in &o_idxs[os..oe] {
+                    let o = &organisms[oi as usize];
+                    if o.land.is_some() || o.biomass <= 0 {
+                        continue;
+                    }
+                    let photo = o.expr.photo.max(0.0);
+                    if photo <= 0.0 {
+                        continue;
+                    }
+                    let sigma = kappa * photo * o.exposed_nodes();
+                    if sigma <= 0.0 {
+                        continue;
+                    }
+                    tau_c += sigma;
+                }
+            } else {
+                for o in &organisms[os..oe] {
+                    if o.land.is_some() || o.biomass <= 0 {
+                        continue;
+                    }
+                    let photo = o.expr.photo.max(0.0);
+                    if photo <= 0.0 {
+                        continue;
+                    }
+                    let sigma = kappa * photo * o.exposed_nodes();
+                    if sigma <= 0.0 {
+                        continue;
+                    }
+                    tau_c += sigma;
+                }
+            }
+            for &fi in flora_idxs {
+                let f = &sessile_flora[fi as usize];
+                if f.biomass <= 0 || f.photo_expr <= 0.0 {
+                    continue;
+                }
+                let sigma = kappa * f.photo_expr.clamp(0.0, 1.0) * f.exposed_nodes;
+                if sigma <= 0.0 {
+                    continue;
+                }
+                tau_c += sigma;
+            }
+            *tau_dst = tau_c;
+            if let Some(ctp) = ct_ptr_opt {
+                let tr = if tau_c > 1e-6 {
+                    ((1.0 - libm::exp(-tau_c)) / tau_c).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                // SAFETY: each cell index `c` is processed exclusively once across the cell loop.
+                unsafe {
+                    ctp.write(c, tr);
+                }
+            }
+            if *clean_flag == 0 {
+                for b in 0..N_LIGHT_BINS {
+                    if bins_row[b] != 0.0 {
+                        bins_row[b] = 0.0;
+                    }
+                }
+                *clean_flag = 1;
+            }
+            if let Some(m) = meta_opt {
+                if m.first_nz != N_LIGHT_BINS as u8 {
+                    m.first_nz = N_LIGHT_BINS as u8;
+                }
+                if m.pool_base != 0 {
+                    m.pool_base = 0;
+                }
+            }
+            if let Some(rad_row) = rad_row_opt {
+                *rad_row = [0.0; 3];
+            }
+            return;
+        }
+        local_nodes.clear();
+        let p_col_c = par_col_ref[c];
+        let sl_c = cells[c].sea_level_m;
+        let dry_c = cells[c].elevation_m >= sl_c;
+        let d_bed = if dry_c {
             0.0
         } else {
-            (cells[c].sea_level_m - cells[c].elevation_m).max(0.0)
+            (sl_c - cells[c].elevation_m).max(0.0)
         };
         let mut tau_c = 0.0f64;
         if let Some(o_idxs) = org_idx_by_cell {
             for &oi in &o_idxs[os..oe] {
-                push_org(oi as usize, c, gp, p_col_c, d_bed, &mut tau_c, local_nodes);
+                push_org(oi as usize, gp, p_col_c, d_bed, sl_c, dry_c, &mut tau_c, local_nodes);
             }
         } else {
             for i in os..oe {
-                push_org(i, c, gp, p_col_c, d_bed, &mut tau_c, local_nodes);
+                push_org(i, gp, p_col_c, d_bed, sl_c, dry_c, &mut tau_c, local_nodes);
             }
         }
         for &fi in flora_idxs {
-            push_flora(fi as usize, c, gp, p_col_c, d_bed, &mut tau_c, local_nodes);
+            push_flora(fi as usize, gp, p_col_c, d_bed, sl_c, dry_c, &mut tau_c, local_nodes);
         }
         *tau_dst = tau_c;
         if let Some(ctp) = ct_ptr_opt {
@@ -6371,8 +7868,23 @@ fn compute_canopy_light_fields(
                 ctp.write(c, tr);
             }
         }
-        if local_nodes.is_empty() || f0 <= 0.0 {
-            *bins_row = [0.0; N_LIGHT_BINS];
+        if local_nodes.is_empty() {
+            if *clean_flag == 0 {
+                for b in 0..N_LIGHT_BINS {
+                    if bins_row[b] != 0.0 {
+                        bins_row[b] = 0.0;
+                    }
+                }
+                *clean_flag = 1;
+            }
+            if let Some(m) = meta_opt {
+                if m.first_nz != N_LIGHT_BINS as u8 {
+                    m.first_nz = N_LIGHT_BINS as u8;
+                }
+                if m.pool_base != 0 {
+                    m.pool_base = 0;
+                }
+            }
             if let Some(rad_row) = rad_row_opt {
                 let f_bed = f0 * empty_bed_atten_ref[c];
                 *rad_row = [f0 - f_bed, 0.0, f_bed];
@@ -6391,42 +7903,138 @@ fn compute_canopy_light_fields(
                     .then_with(|| a.id.cmp(&b.id))
             });
         }
+        let was_clean = *clean_flag != 0;
+        let mut any_nz_written = false;
         let mut f_rem = f0;
         let mut water_loss = 0.0f64;
         let mut bio_abs = 0.0f64;
         let mut cum_tau_b = 0.0f64;
+        let mut f_rem_q = [f0 * 0.25; 4];
+        let mut q_uniform = true;
+        let mut water_res = 0.0f64;
+        let mut bio_res = 0.0f64;
+        let mut cum_tau_q = [0.0f64; 4];
         let mut k = 0usize;
         let len = local_nodes.len();
+        let cell_base = chunk_pool.as_ref().map(|p| p.len() as u32).unwrap_or(0);
+        let mut first_nz = N_LIGHT_BINS as u8;
+        let mut cur_slot = 0u8;
+        let mut atten_dirty = false;
+        let is_wet_cell = cells[c].sea_level_m.is_finite()
+            && cells[c].elevation_m.is_finite()
+            && cells[c].elevation_m < cells[c].sea_level_m;
         for b in 0..N_LIGHT_BINS {
-            bins_row[b] = cum_tau_b;
+            let nz_cum = cum_tau_b > 0.0 || (use_quad_p2 && cum_tau_q != [0.0; 4]);
+            if k == len {
+                if nz_cum {
+                    any_nz_written = true;
+                    bins_row[b..N_LIGHT_BINS].fill(cum_tau_b);
+                    let quad_bin_val = if use_quad_p2 {
+                        cum_tau_q
+                    } else {
+                        [cum_tau_b; 4]
+                    };
+                    if let Some(qw) = quad_writer.as_deref_mut() {
+                        qw.write_bins(b as u8, N_LIGHT_BINS as u8, quad_bin_val);
+                    }
+                    if let (Some(m), Some(cp)) = (meta_opt.as_deref_mut(), chunk_pool.as_deref_mut()) {
+                        if atten_dirty || cur_slot == 0 {
+                            cp.push(canopy_bin_atten_from_taus_dispatch(
+                                cum_tau_b,
+                                quad_bin_val,
+                                use_avx2_atten,
+                            ));
+                            cur_slot += 1;
+                        }
+                        if first_nz == N_LIGHT_BINS as u8 {
+                            first_nz = b as u8;
+                        }
+                        m.bin_slot[b..N_LIGHT_BINS].fill(cur_slot);
+                    }
+                } else if !was_clean {
+                    for br in b..N_LIGHT_BINS {
+                        if bins_row[br] != 0.0 {
+                            bins_row[br] = 0.0;
+                        }
+                    }
+                }
+                if (need_photons || need_rad)
+                    && d_bed > 0.0
+                    && (f_rem > 0.0 || (use_quad_p2 && has_q_rem(&f_rem_q)))
+                {
+                    for br in b..N_LIGHT_BINS {
+                        let b_depth = light_bin_depth_m(br);
+                        if b_depth >= d_bed
+                            || (f_rem <= 0.0 && (!use_quad_p2 || !has_q_rem(&f_rem_q)))
+                        {
+                            break;
+                        }
+                        attenuate_empty_water_bin(
+                            br,
+                            d_bed,
+                            empty_neg_expm1,
+                            use_quad_p2,
+                            &mut f_rem,
+                            &mut water_loss,
+                            &mut f_rem_q,
+                            q_uniform,
+                            &mut water_res,
+                        );
+                    }
+                }
+                break;
+            }
+            if !nz_cum {
+                if !was_clean && bins_row[b] != 0.0 {
+                    bins_row[b] = 0.0;
+                }
+            } else {
+                any_nz_written = true;
+                bins_row[b] = cum_tau_b;
+                let quad_bin_val = if use_quad_p2 {
+                    cum_tau_q
+                } else {
+                    [cum_tau_b; 4]
+                };
+                if let Some(qw) = quad_writer.as_deref_mut() {
+                    qw.write_bins(b as u8, (b + 1) as u8, quad_bin_val);
+                }
+                if let (Some(m), Some(cp)) = (meta_opt.as_deref_mut(), chunk_pool.as_deref_mut()) {
+                    if atten_dirty || cur_slot == 0 {
+                        cp.push(canopy_bin_atten_from_taus_dispatch(
+                            cum_tau_b,
+                            quad_bin_val,
+                            use_avx2_atten,
+                        ));
+                        cur_slot += 1;
+                        atten_dirty = false;
+                    }
+                    if first_nz == N_LIGHT_BINS as u8 {
+                        first_nz = b as u8;
+                    }
+                    m.bin_slot[b] = cur_slot;
+                }
+            }
             let layer_start = k;
             while k < len && usize::from(local_nodes[k].layer) == b {
                 k += 1;
             }
             if layer_start == k {
-                if (need_photons || need_rad) && d_bed > 0.0 && f_rem > 0.0 {
-                    let b_depth = light_bin_depth_m(b);
-                    if b_depth < d_bed {
-                        let removed = if b + 1 < N_LIGHT_BINS && light_bin_depth_m(b + 1) <= d_bed {
-                            f_rem * empty_neg_expm1[b]
-                        } else {
-                            let z_bot = if b + 1 == N_LIGHT_BINS {
-                                d_bed
-                            } else {
-                                light_bin_depth_m(b + 1).min(d_bed)
-                            };
-                            let tau_w = K_PAR_DEPTH * (z_bot - b_depth).max(0.0);
-                            if tau_w > 0.0 {
-                                f_rem * (-libm::expm1(-tau_w))
-                            } else {
-                                0.0
-                            }
-                        };
-                        if removed > 0.0 {
-                            water_loss += removed;
-                            f_rem = (f_rem - removed).max(0.0);
-                        }
-                    }
+                if (need_photons || need_rad)
+                    && d_bed > 0.0
+                    && (f_rem > 0.0 || (use_quad_p2 && has_q_rem(&f_rem_q)))
+                {
+                    attenuate_empty_water_bin(
+                        b,
+                        d_bed,
+                        empty_neg_expm1,
+                        use_quad_p2,
+                        &mut f_rem,
+                        &mut water_loss,
+                        &mut f_rem_q,
+                        q_uniform,
+                        &mut water_res,
+                    );
                 }
                 continue;
             }
@@ -6438,24 +8046,150 @@ fn compute_canopy_light_fields(
             };
             let dz_b = (z_bot - z_top).max(0.0);
             let tau_w = if d_bed > 0.0 { K_PAR_DEPTH * dz_b } else { 0.0 };
-            let mut tau_b = 0.0;
-            let mut wh_sum = 0.0;
+            let mut tau_b = 0.0f64;
+            let mut wh_sum = 0.0f64;
+            let mut tau_bq = [0.0f64; 4];
+            let mut wh_sum_q = [0.0f64; 4];
             for pn in &local_nodes[layer_start..k] {
-                tau_b += pn.sigma * pn.h_j;
+                let sig_h = pn.sigma * pn.h_j;
+                tau_b += sig_h;
+                if use_quad_p2 {
+                    for q in 0..4 {
+                        tau_bq[q] += 4.0 * pn.wq[q] * sig_h;
+                    }
+                }
                 if need_photons || need_rad {
-                    wh_sum += pn.w * pn.h_j;
+                    let wh = pn.w * pn.h_j;
+                    wh_sum += wh;
+                    if use_quad_p2 {
+                        for q in 0..4 {
+                            wh_sum_q[q] += pn.wq[q] * wh;
+                        }
+                    }
                 }
             }
             let tau_tot = tau_w + tau_b;
+            let mut col_scale = 0.0f64;
+            let mut col_b_l = 0.0f64;
+            let mut neg_expm1_tot_cache: Option<(u64, f64)> = None;
             if (need_photons || need_rad) && tau_tot > 0.0 && f_rem > 0.0 {
-                let removed = f_rem * (-libm::expm1(-tau_tot));
+                let neg_expm1 = -libm::expm1(-tau_tot);
+                neg_expm1_tot_cache = Some((tau_tot.to_bits(), neg_expm1));
+                let removed = f_rem * neg_expm1;
                 let w_l = removed * (tau_w / tau_tot);
                 let b_l = removed * (tau_b / tau_tot);
                 water_loss += w_l;
                 bio_abs += b_l;
                 if need_photons && wh_sum > 1e-18 && b_l > 0.0 {
+                    col_b_l = b_l;
+                    if use_quad_p2 {
+                        col_scale = ((1.0 - eps) * (b_l / wh_sum)) / kappa;
+                    }
+                }
+                f_rem = (f_rem - removed).max(0.0);
+            }
+            let mut q_scale = [0.0f64; 4];
+            if use_quad_p2 && (need_photons || need_rad) {
+                let mut step_w_b_cache: Option<f64> = None;
+                let mut prev_q_expm1: Option<(u64, f64)> = None;
+                for q in 0..4 {
+                    if f_rem_q[q] <= 0.0 {
+                        continue;
+                    }
+                    if tau_bq[q] <= 0.0 {
+                        if d_bed > 0.0 {
+                            let step_w_q = *step_w_b_cache.get_or_insert_with(|| {
+                                if b + 1 < N_LIGHT_BINS && light_bin_depth_m(b + 1) <= d_bed {
+                                    empty_neg_expm1[b]
+                                } else if tau_w > 0.0 {
+                                    -libm::expm1(-tau_w)
+                                } else {
+                                    0.0
+                                }
+                            });
+                            if step_w_q > 0.0 {
+                                let removed_q = f_rem_q[q] * step_w_q;
+                                water_res += removed_q;
+                                f_rem_q[q] = (f_rem_q[q] - removed_q).max(0.0);
+                            }
+                        }
+                        continue;
+                    }
+                    let tau_tot_q = tau_w + tau_bq[q];
+                    if tau_tot_q > 0.0 {
+                        let tq_bits = tau_tot_q.to_bits();
+                        let neg_expm1_q = if let Some((_, v_tot)) =
+                            neg_expm1_tot_cache.filter(|&(bt, _)| bt == tq_bits)
+                        {
+                            v_tot
+                        } else if let Some((_, v_prev)) =
+                            prev_q_expm1.filter(|&(bp, _)| bp == tq_bits)
+                        {
+                            v_prev
+                        } else {
+                            let v = -libm::expm1(-tau_tot_q);
+                            prev_q_expm1 = Some((tq_bits, v));
+                            v
+                        };
+                        let removed_q = f_rem_q[q] * neg_expm1_q;
+                        let w_lq = removed_q * (tau_w / tau_tot_q);
+                        let b_lq = removed_q * (tau_bq[q] / tau_tot_q);
+                        water_res += w_lq;
+                        bio_res += b_lq;
+                        if need_photons && wh_sum_q[q] > 1e-18 && b_lq > 0.0 {
+                            q_scale[q] = (eps * (b_lq / wh_sum_q[q])) / kappa;
+                        }
+                        f_rem_q[q] = (f_rem_q[q] - removed_q).max(0.0);
+                    }
+                }
+                q_uniform = f_rem_q[0].to_bits() == f_rem_q[1].to_bits()
+                    && f_rem_q[0].to_bits() == f_rem_q[2].to_bits()
+                    && f_rem_q[0].to_bits() == f_rem_q[3].to_bits();
+            }
+            if need_photons {
+                if !use_quad_p2 {
+                    if wh_sum > 1e-18 && col_b_l > 0.0 {
+                        for pn in &local_nodes[layer_start..k] {
+                            let phot = (col_b_l * (pn.w * pn.h_j) / wh_sum) / kappa;
+                            if phot > 0.0 {
+                                if pn.is_flora == 0 {
+                                    if let Some(op) = op_ptr {
+                                        // SAFETY: each `PhotoNode` with `is_flora == 0` has a
+                                        // unique `src_idx < organisms.len()`.
+                                        unsafe {
+                                            op.write(pn.src_idx as usize, phot);
+                                        }
+                                        if is_wet_cell && phot.is_finite() {
+                                            wet_ph_acc.1 += phot;
+                                            if b == 0 {
+                                                wet_ph_acc.0 += phot;
+                                            }
+                                        }
+                                    }
+                                } else if let Some(fp) = fp_ptr {
+                                    // SAFETY: each `PhotoNode` with `is_flora == 1` has a
+                                    // unique `src_idx < sessile_flora.len()`.
+                                    unsafe {
+                                        fp.write(pn.src_idx as usize, phot);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if col_scale > 0.0
+                    || q_scale[0] > 0.0
+                    || q_scale[1] > 0.0
+                    || q_scale[2] > 0.0
+                    || q_scale[3] > 0.0
+                {
                     for pn in &local_nodes[layer_start..k] {
-                        let phot = (b_l * (pn.w * pn.h_j) / wh_sum) / kappa;
+                        let wh = pn.w * pn.h_j;
+                        let phot = col_scale * wh
+                            + wh
+                                * (q_scale[0] * pn.wq[0]
+                                    + q_scale[1] * pn.wq[1]
+                                    + q_scale[2] * pn.wq[2]
+                                    + q_scale[3] * pn.wq[3]);
                         if phot > 0.0 {
                             if pn.is_flora == 0 {
                                 if let Some(op) = op_ptr {
@@ -6463,6 +8197,12 @@ fn compute_canopy_light_fields(
                                     // unique `src_idx < organisms.len()`.
                                     unsafe {
                                         op.write(pn.src_idx as usize, phot);
+                                    }
+                                    if is_wet_cell && phot.is_finite() {
+                                        wet_ph_acc.1 += phot;
+                                        if b == 0 {
+                                            wet_ph_acc.0 += phot;
+                                        }
                                     }
                                 }
                             } else if let Some(fp) = fp_ptr {
@@ -6475,13 +8215,43 @@ fn compute_canopy_light_fields(
                         }
                     }
                 }
-                f_rem = (f_rem - removed).max(0.0);
             }
+            let prev_cum_b = cum_tau_b;
             cum_tau_b += tau_b;
+            if cum_tau_b.to_bits() != prev_cum_b.to_bits() {
+                atten_dirty = true;
+            }
+            if use_quad_p2 {
+                for q in 0..4 {
+                    let prev_q = cum_tau_q[q];
+                    cum_tau_q[q] += tau_bq[q];
+                    if cum_tau_q[q].to_bits() != prev_q.to_bits() {
+                        atten_dirty = true;
+                    }
+                }
+            }
         }
         debug_assert_eq!(k, len);
+        *clean_flag = if any_nz_written { 0 } else { 1 };
+        if let Some(m) = meta_opt {
+            m.first_nz = first_nz;
+            m.pool_base = if usize::from(first_nz) < N_LIGHT_BINS {
+                cell_base
+            } else {
+                0
+            };
+        }
         if let Some(rad_row) = rad_row_opt {
-            *rad_row = [water_loss, bio_abs, f_rem];
+            if use_quad_p2 {
+                let f_rem_res = f_rem_q[0] + f_rem_q[1] + f_rem_q[2] + f_rem_q[3];
+                *rad_row = [
+                    (1.0 - eps) * water_loss + eps * water_res,
+                    (1.0 - eps) * bio_abs + eps * bio_res,
+                    (1.0 - eps) * f_rem + eps * f_rem_res,
+                ];
+            } else {
+                *rad_row = [water_loss, bio_abs, f_rem];
+            }
         }
     };
 
@@ -6489,54 +8259,263 @@ fn compute_canopy_light_fields(
         static CANOPY_NODES_TLS: std::cell::RefCell<Vec<PhotoNode>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
-    if let Some(rb) = col_rad_balance {
-        col_tau_bins
-            .par_chunks_mut(CELL_GROUP)
-            .zip(scratch.tau_cell.par_chunks_mut(CELL_GROUP))
-            .zip(rb.par_chunks_mut(CELL_GROUP))
-            .enumerate()
-            .for_each(|(gi, ((bins_grp, tau_grp), rad_grp))| {
-                CANOPY_NODES_TLS.with(|cell| {
-                    let mut local_nodes = cell.borrow_mut();
-                    let c_start = gi * CELL_GROUP;
-                    for (local_c, ((bins_row, tau_dst), rad_row)) in bins_grp
-                        .iter_mut()
-                        .zip(tau_grp.iter_mut())
-                        .zip(rad_grp.iter_mut())
-                        .enumerate()
-                    {
-                        process_cell(
-                            c_start + local_c,
-                            bins_row,
-                            tau_dst,
-                            Some(rad_row),
-                            &mut local_nodes,
+    let run_chunk = |gi: usize,
+                     bins_grp: &mut [[f64; N_LIGHT_BINS]],
+                     mut quad_grp: Option<&mut QuadTauChunk>,
+                     clean_grp: &mut [u8],
+                     tau_grp: &mut [f64],
+                     mut rad_grp: Option<&mut [[f64; 3]]>,
+                     mut meta_grp: Option<&mut [CanopyCellMeta]>,
+                     mut pool_grp: Option<&mut Vec<CanopyBinAtten>>,
+                     wet_ph_slot: &mut (f64, f64)| {
+        *wet_ph_slot = (0.0, 0.0);
+        if let Some(qc) = quad_grp.as_deref_mut() {
+            qc.begin_write(bins_grp.len());
+        }
+        if let Some(lp) = pool_grp.as_deref_mut() {
+            lp.clear();
+        }
+        CANOPY_NODES_TLS.with(|cell| {
+            let mut local_nodes = cell.borrow_mut();
+            let c_start = gi * CANOPY_CELL_GROUP;
+            for local_c in 0..bins_grp.len() {
+                let c = c_start + local_c;
+                let (gp, gd) = compute_cell_par_det_grad(
+                    c,
+                    par_col_ref,
+                    cell_labile,
+                    wet_grad_w,
+                    wet_grad_len,
+                );
+                // SAFETY: Each cell index `c` is processed exclusively once across all chunks.
+                unsafe {
+                    *pg_ptr.add(c) = gp;
+                    *spg_ptr.add(c) = gp;
+                    *dg_ptr.add(c) = gd;
+                }
+                let rad_row = rad_grp.as_deref_mut().map(|r| &mut r[local_c]);
+                let meta_row = meta_grp.as_deref_mut().map(|m| &mut m[local_c]);
+                let mut qw = quad_grp.as_deref_mut().map(QuadRowWriter::new);
+                process_cell(
+                    c,
+                    gp,
+                    &mut bins_grp[local_c],
+                    qw.as_mut(),
+                    &mut clean_grp[local_c],
+                    &mut tau_grp[local_c],
+                    rad_row,
+                    meta_row,
+                    pool_grp.as_deref_mut(),
+                    &mut local_nodes,
+                    wet_ph_slot,
+                );
+                if let Some(qw) = qw {
+                    qw.finish();
+                }
+            }
+        });
+    };
+    match (col_quad_tau_bins, col_rad_balance, canopy_atten) {
+        (Some(qtb), Some(rb), Some(table)) => {
+            qtb.ensure_len(CELLS);
+            table.ensure_ready();
+            col_tau_bins
+                .par_chunks_mut(CANOPY_CELL_GROUP)
+                .zip(qtb.chunks.par_iter_mut())
+                .zip(row_clean.par_chunks_mut(CANOPY_CELL_GROUP))
+                .zip(scratch.tau_cell.par_chunks_mut(CANOPY_CELL_GROUP))
+                .zip(rb.par_chunks_mut(CANOPY_CELL_GROUP))
+                .zip(table.meta.par_chunks_mut(CANOPY_CELL_GROUP))
+                .zip(table.chunks.par_iter_mut())
+                .zip(chunk_wet_ph.par_iter_mut())
+                .enumerate()
+                .for_each(
+                    |(gi, (((((((bins_grp, quad_grp), clean_grp), tau_grp), rad_grp), meta_grp), pool_grp), wet_ph_slot))| {
+                        run_chunk(
+                            gi,
+                            bins_grp,
+                            Some(quad_grp),
+                            clean_grp,
+                            tau_grp,
+                            Some(rad_grp),
+                            Some(meta_grp),
+                            Some(pool_grp),
+                            wet_ph_slot,
                         );
-                    }
+                    },
+                );
+        }
+        (Some(qtb), Some(rb), None) => {
+            qtb.ensure_len(CELLS);
+            col_tau_bins
+                .par_chunks_mut(CANOPY_CELL_GROUP)
+                .zip(qtb.chunks.par_iter_mut())
+                .zip(row_clean.par_chunks_mut(CANOPY_CELL_GROUP))
+                .zip(scratch.tau_cell.par_chunks_mut(CANOPY_CELL_GROUP))
+                .zip(rb.par_chunks_mut(CANOPY_CELL_GROUP))
+                .zip(chunk_wet_ph.par_iter_mut())
+                .enumerate()
+                .for_each(|(gi, (((((bins_grp, quad_grp), clean_grp), tau_grp), rad_grp), wet_ph_slot))| {
+                    run_chunk(
+                        gi,
+                        bins_grp,
+                        Some(quad_grp),
+                        clean_grp,
+                        tau_grp,
+                        Some(rad_grp),
+                        None,
+                        None,
+                        wet_ph_slot,
+                    );
                 });
-            });
-    } else {
-        col_tau_bins
-            .par_chunks_mut(CELL_GROUP)
-            .zip(scratch.tau_cell.par_chunks_mut(CELL_GROUP))
-            .enumerate()
-            .for_each(|(gi, (bins_grp, tau_grp))| {
-                CANOPY_NODES_TLS.with(|cell| {
-                    let mut local_nodes = cell.borrow_mut();
-                    let c_start = gi * CELL_GROUP;
-                    for (local_c, (bins_row, tau_dst)) in
-                        bins_grp.iter_mut().zip(tau_grp.iter_mut()).enumerate()
-                    {
-                        process_cell(
-                            c_start + local_c,
-                            bins_row,
-                            tau_dst,
+        }
+        (Some(qtb), None, Some(table)) => {
+            qtb.ensure_len(CELLS);
+            table.ensure_ready();
+            col_tau_bins
+                .par_chunks_mut(CANOPY_CELL_GROUP)
+                .zip(qtb.chunks.par_iter_mut())
+                .zip(row_clean.par_chunks_mut(CANOPY_CELL_GROUP))
+                .zip(scratch.tau_cell.par_chunks_mut(CANOPY_CELL_GROUP))
+                .zip(table.meta.par_chunks_mut(CANOPY_CELL_GROUP))
+                .zip(table.chunks.par_iter_mut())
+                .zip(chunk_wet_ph.par_iter_mut())
+                .enumerate()
+                .for_each(
+                    |(gi, ((((((bins_grp, quad_grp), clean_grp), tau_grp), meta_grp), pool_grp), wet_ph_slot))| {
+                        run_chunk(
+                            gi,
+                            bins_grp,
+                            Some(quad_grp),
+                            clean_grp,
+                            tau_grp,
                             None,
-                            &mut local_nodes,
+                            Some(meta_grp),
+                            Some(pool_grp),
+                            wet_ph_slot,
                         );
-                    }
+                    },
+                );
+        }
+        (Some(qtb), None, None) => {
+            qtb.ensure_len(CELLS);
+            col_tau_bins
+                .par_chunks_mut(CANOPY_CELL_GROUP)
+                .zip(qtb.chunks.par_iter_mut())
+                .zip(row_clean.par_chunks_mut(CANOPY_CELL_GROUP))
+                .zip(scratch.tau_cell.par_chunks_mut(CANOPY_CELL_GROUP))
+                .zip(chunk_wet_ph.par_iter_mut())
+                .enumerate()
+                .for_each(|(gi, ((((bins_grp, quad_grp), clean_grp), tau_grp), wet_ph_slot))| {
+                    run_chunk(
+                        gi,
+                        bins_grp,
+                        Some(quad_grp),
+                        clean_grp,
+                        tau_grp,
+                        None,
+                        None,
+                        None,
+                        wet_ph_slot,
+                    );
                 });
-            });
+        }
+        (None, Some(rb), Some(table)) => {
+            table.ensure_ready();
+            col_tau_bins
+                .par_chunks_mut(CANOPY_CELL_GROUP)
+                .zip(row_clean.par_chunks_mut(CANOPY_CELL_GROUP))
+                .zip(scratch.tau_cell.par_chunks_mut(CANOPY_CELL_GROUP))
+                .zip(rb.par_chunks_mut(CANOPY_CELL_GROUP))
+                .zip(table.meta.par_chunks_mut(CANOPY_CELL_GROUP))
+                .zip(table.chunks.par_iter_mut())
+                .zip(chunk_wet_ph.par_iter_mut())
+                .enumerate()
+                .for_each(
+                    |(gi, ((((((bins_grp, clean_grp), tau_grp), rad_grp), meta_grp), pool_grp), wet_ph_slot))| {
+                        run_chunk(
+                            gi,
+                            bins_grp,
+                            None,
+                            clean_grp,
+                            tau_grp,
+                            Some(rad_grp),
+                            Some(meta_grp),
+                            Some(pool_grp),
+                            wet_ph_slot,
+                        );
+                    },
+                );
+        }
+        (None, Some(rb), None) => {
+            col_tau_bins
+                .par_chunks_mut(CANOPY_CELL_GROUP)
+                .zip(row_clean.par_chunks_mut(CANOPY_CELL_GROUP))
+                .zip(scratch.tau_cell.par_chunks_mut(CANOPY_CELL_GROUP))
+                .zip(rb.par_chunks_mut(CANOPY_CELL_GROUP))
+                .zip(chunk_wet_ph.par_iter_mut())
+                .enumerate()
+                .for_each(|(gi, ((((bins_grp, clean_grp), tau_grp), rad_grp), wet_ph_slot))| {
+                    run_chunk(
+                        gi,
+                        bins_grp,
+                        None,
+                        clean_grp,
+                        tau_grp,
+                        Some(rad_grp),
+                        None,
+                        None,
+                        wet_ph_slot,
+                    );
+                });
+        }
+        (None, None, Some(table)) => {
+            table.ensure_ready();
+            col_tau_bins
+                .par_chunks_mut(CANOPY_CELL_GROUP)
+                .zip(row_clean.par_chunks_mut(CANOPY_CELL_GROUP))
+                .zip(scratch.tau_cell.par_chunks_mut(CANOPY_CELL_GROUP))
+                .zip(table.meta.par_chunks_mut(CANOPY_CELL_GROUP))
+                .zip(table.chunks.par_iter_mut())
+                .zip(chunk_wet_ph.par_iter_mut())
+                .enumerate()
+                .for_each(
+                    |(gi, (((((bins_grp, clean_grp), tau_grp), meta_grp), pool_grp), wet_ph_slot))| {
+                        run_chunk(
+                            gi,
+                            bins_grp,
+                            None,
+                            clean_grp,
+                            tau_grp,
+                            None,
+                            Some(meta_grp),
+                            Some(pool_grp),
+                            wet_ph_slot,
+                        );
+                    },
+                );
+        }
+        (None, None, None) => {
+            col_tau_bins
+                .par_chunks_mut(CANOPY_CELL_GROUP)
+                .zip(row_clean.par_chunks_mut(CANOPY_CELL_GROUP))
+                .zip(scratch.tau_cell.par_chunks_mut(CANOPY_CELL_GROUP))
+                .zip(chunk_wet_ph.par_iter_mut())
+                .enumerate()
+                .for_each(|(gi, (((bins_grp, clean_grp), tau_grp), wet_ph_slot))| {
+                    run_chunk(
+                        gi,
+                        bins_grp,
+                        None,
+                        clean_grp,
+                        tau_grp,
+                        None,
+                        None,
+                        None,
+                        wet_ph_slot,
+                    );
+                });
+        }
     }
 
     refresh_tau_gradient_only(
@@ -6546,6 +8525,15 @@ fn compute_canopy_light_fields(
         tau_col,
         tau_grad,
     );
+    let mut b0_ph = 0.0f64;
+    let mut tot_ph = 0.0f64;
+    if op_ptr.is_some() {
+        for &(b0, tot) in &chunk_wet_ph {
+            b0_ph += b0;
+            tot_ph += tot;
+        }
+    }
+    (b0_ph, tot_ph)
 }
 
 /// Exact IEEE-754 `cbrt(k * k)` lookup table for `k in 0..=MAX_NODES`.
@@ -6971,6 +8959,11 @@ impl Organism {
     #[inline(always)]
     fn sync_mechanics_on_terrain(&mut self, current: [f64; 3], on_dry_land: bool) {
         let target = self.nodes.min(self.graph.nodes.len()).min(MAX_NODES);
+        self.sync_mechanics_on_terrain_n(target, current, on_dry_land);
+    }
+
+    #[inline(always)]
+    fn sync_mechanics_on_terrain_n(&mut self, target: usize, current: [f64; 3], on_dry_land: bool) {
         if target < 2 || self.mechanics.pos.len() == target {
             return;
         }
@@ -7561,6 +9554,37 @@ pub struct BirthLedgerEvent {
     pub parent_a_s3: bool,
     pub parent_b_s2: bool,
     pub parent_b_s3: bool,
+    pub parent_a_multi_unanchored: bool,
+    pub parent_b_multi_unanchored: bool,
+    pub mutated: bool,
+    pub complementary_recomb_opp: bool,
+}
+
+#[inline]
+pub fn ancestral_partial_trait_mask(o: &Organism) -> u8 {
+    let mut mask = 0u8;
+    if o.graph.nodes.len() >= 3 {
+        mask |= 1 << 0;
+    }
+    if o.expr.muscle >= 0.08 {
+        mask |= 1 << 1;
+    }
+    if o.expr.neural > 0.02 {
+        mask |= 1 << 2;
+    }
+    for l in &o.genome.loci {
+        if l.innovation == 0 {
+            if l.neural_cis[0].iter().any(|&v| v != 0) {
+                mask |= 1 << 3;
+            }
+            if l.neural_cis[1].iter().any(|&v| v != 0) {
+                mask |= 1 << 4;
+            }
+        } else if l.innovation == 1 && l.neural_cis[0].iter().any(|&v| v != 0) {
+            mask |= 1 << 5;
+        }
+    }
+    mask
 }
 
 #[inline]
@@ -7586,8 +9610,8 @@ pub struct LifecycleStageEvent {
 
 #[inline]
 pub fn capture_lifecycle_stage_event(o: &Organism) -> LifecycleStageEvent {
-    let s2 = o.nodes >= 3 && !o.sessile_anchored;
-    let s3 = s2 && o.expr.muscle >= 0.08 && o.expr.neural > 0.02;
+    let s2 = o.nodes >= 3 && !o.sessile_anchored && o.expr.muscle >= 0.08;
+    let s3 = s2 && o.expr.neural > 0.02;
     LifecycleStageEvent {
         org_id: o.id,
         s2,
@@ -7838,16 +9862,12 @@ pub struct Pass1Diag {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct LegEmitBucket {
-    key: u32,
-    sig: u64,
     count: u8,
     jobs: [GlobalLeggedJob; 8],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PelEmitBucket {
-    key: u32,
-    sig: u64,
     count: u8,
     jobs: [GlobalPelagicJob; 4],
 }
@@ -7855,6 +9875,8 @@ pub(crate) struct PelEmitBucket {
 #[repr(align(64))]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Phase5Pass1Chunk {
+    base_org_idx: u32,
+    land_mask: u64,
     spent_uj: i64,
     guard_deltas: [u64; 3],
     has_land: bool,
@@ -8312,9 +10334,17 @@ pub mod legacy_v3 {
                 scratch_par_grad: Vec::new(),
                 scratch_surf_par_grad: Vec::new(),
                 scratch_tau_col: self.scratch_tau_col,
+                scratch_col_quad_tau_bins: quad_tau_bins_from_col(&self.scratch_col_tau_bins),
                 scratch_col_tau_bins: self.scratch_col_tau_bins,
+                scratch_canopy_atten: CanopyAttenTable::default(),
+                scratch_canopy_cached_eps_bits: None,
+                scratch_canopy_cached_kappa_bits: None,
+                scratch_canopy_quad_stale: false,
+                scratch_tau_row_clean: Vec::new(),
                 scratch_col_rad_balance: Vec::new(),
                 scratch_org_photons: Vec::new(),
+                last_l1_surface_bin0_photon_share: None,
+                last_l1_photon_tick: None,
                 scratch_flora_photons: Vec::new(),
                 scratch_agg_segs: Vec::new(),
                 scratch_agg_seg_ranges: Vec::new(),
@@ -8351,6 +10381,7 @@ pub mod legacy_v3 {
                 scratch_rem_co2: Vec::new(),
                 scratch_rem_h2s: Vec::new(),
                 scratch_rem_np: Vec::new(),
+                scratch_land_chunks: Vec::new(),
                 scratch_crowd: Vec::new(),
                 scratch_quiescent_flags: Vec::new(),
                 scratch_simple_grow_eligible: Vec::new(),
@@ -8361,6 +10392,11 @@ pub mod legacy_v3 {
                 scratch_mated: Vec::new(),
                 flora_csr: FloraCellCsr::default(),
                 scratch_eco_org_ranges: Vec::new(),
+                scratch_eco_occ_cells: Vec::new(),
+                scratch_eco_ranges_sorted: false,
+                scratch_det_uniform_cache: DetUniformCache::default(),
+                scratch_p2_scatter_homes: Vec::new(),
+                scratch_p2_scatter_tmp: Vec::new(),
                 scratch_cell_usable: Vec::new(),
                 scratch_cell_usable_temp_bits: Vec::new(),
                 scratch_np_cache_valid: false,
@@ -8370,6 +10406,10 @@ pub mod legacy_v3 {
                 cell_chem_deltas_clean: false,
                 cell_chem_deltas: Vec::new(),
                 disable_pelagic_pairing: false,
+                enable_intralocus_recomb: false,
+                disable_p1_interface_mix: false,
+                p2_spatial_eps: DEFAULT_P2_SPATIAL_EPS,
+                disable_p3_mass_action_bed: false,
                 simd_mode: SimdMode::Auto,
                 cell_u_shear: Vec::new(),
                 np_strat_disabled: false,
@@ -8697,9 +10737,17 @@ pub mod legacy_v7 {
                 scratch_par_grad: Vec::new(),
                 scratch_surf_par_grad: Vec::new(),
                 scratch_tau_col: self.scratch_tau_col,
+                scratch_col_quad_tau_bins: quad_tau_bins_from_col(&self.scratch_col_tau_bins),
                 scratch_col_tau_bins: self.scratch_col_tau_bins,
+                scratch_canopy_atten: CanopyAttenTable::default(),
+                scratch_canopy_cached_eps_bits: None,
+                scratch_canopy_cached_kappa_bits: None,
+                scratch_canopy_quad_stale: false,
+                scratch_tau_row_clean: Vec::new(),
                 scratch_col_rad_balance: Vec::new(),
                 scratch_org_photons: Vec::new(),
+                last_l1_surface_bin0_photon_share: None,
+                last_l1_photon_tick: None,
                 scratch_flora_photons: Vec::new(),
                 scratch_agg_segs: Vec::new(),
                 scratch_agg_seg_ranges: Vec::new(),
@@ -8736,6 +10784,7 @@ pub mod legacy_v7 {
                 scratch_rem_co2: Vec::new(),
                 scratch_rem_h2s: Vec::new(),
                 scratch_rem_np: Vec::new(),
+                scratch_land_chunks: Vec::new(),
                 scratch_crowd: Vec::new(),
                 scratch_quiescent_flags: Vec::new(),
                 scratch_simple_grow_eligible: Vec::new(),
@@ -8746,6 +10795,11 @@ pub mod legacy_v7 {
                 scratch_mated: Vec::new(),
                 flora_csr: FloraCellCsr::default(),
                 scratch_eco_org_ranges: Vec::new(),
+                scratch_eco_occ_cells: Vec::new(),
+                scratch_eco_ranges_sorted: false,
+                scratch_det_uniform_cache: DetUniformCache::default(),
+                scratch_p2_scatter_homes: Vec::new(),
+                scratch_p2_scatter_tmp: Vec::new(),
                 scratch_cell_usable: Vec::new(),
                 scratch_cell_usable_temp_bits: Vec::new(),
                 scratch_np_cache_valid: false,
@@ -8755,6 +10809,10 @@ pub mod legacy_v7 {
                 cell_chem_deltas_clean: false,
                 cell_chem_deltas: Vec::new(),
                 disable_pelagic_pairing: false,
+                enable_intralocus_recomb: false,
+                disable_p1_interface_mix: false,
+                p2_spatial_eps: DEFAULT_P2_SPATIAL_EPS,
+                disable_p3_mass_action_bed: false,
                 simd_mode: SimdMode::Auto,
                 cell_u_shear: Vec::new(),
                 np_strat_disabled: false,
@@ -9085,9 +11143,17 @@ pub mod legacy_v5 {
                 scratch_par_grad: Vec::new(),
                 scratch_surf_par_grad: Vec::new(),
                 scratch_tau_col: self.scratch_tau_col,
+                scratch_col_quad_tau_bins: quad_tau_bins_from_col(&self.scratch_col_tau_bins),
                 scratch_col_tau_bins: self.scratch_col_tau_bins,
+                scratch_canopy_atten: CanopyAttenTable::default(),
+                scratch_canopy_cached_eps_bits: None,
+                scratch_canopy_cached_kappa_bits: None,
+                scratch_canopy_quad_stale: false,
+                scratch_tau_row_clean: Vec::new(),
                 scratch_col_rad_balance: Vec::new(),
                 scratch_org_photons: Vec::new(),
+                last_l1_surface_bin0_photon_share: None,
+                last_l1_photon_tick: None,
                 scratch_flora_photons: Vec::new(),
                 scratch_agg_segs: Vec::new(),
                 scratch_agg_seg_ranges: Vec::new(),
@@ -9124,6 +11190,7 @@ pub mod legacy_v5 {
                 scratch_rem_co2: Vec::new(),
                 scratch_rem_h2s: Vec::new(),
                 scratch_rem_np: Vec::new(),
+                scratch_land_chunks: Vec::new(),
                 scratch_crowd: Vec::new(),
                 scratch_quiescent_flags: Vec::new(),
                 scratch_simple_grow_eligible: Vec::new(),
@@ -9134,6 +11201,11 @@ pub mod legacy_v5 {
                 scratch_mated: Vec::new(),
                 flora_csr: FloraCellCsr::default(),
                 scratch_eco_org_ranges: Vec::new(),
+                scratch_eco_occ_cells: Vec::new(),
+                scratch_eco_ranges_sorted: false,
+                scratch_det_uniform_cache: DetUniformCache::default(),
+                scratch_p2_scatter_homes: Vec::new(),
+                scratch_p2_scatter_tmp: Vec::new(),
                 scratch_cell_usable: Vec::new(),
                 scratch_cell_usable_temp_bits: Vec::new(),
                 scratch_np_cache_valid: false,
@@ -9143,6 +11215,10 @@ pub mod legacy_v5 {
                 cell_chem_deltas_clean: false,
                 cell_chem_deltas: Vec::new(),
                 disable_pelagic_pairing: false,
+                enable_intralocus_recomb: false,
+                disable_p1_interface_mix: false,
+                p2_spatial_eps: DEFAULT_P2_SPATIAL_EPS,
+                disable_p3_mass_action_bed: false,
                 simd_mode: SimdMode::Auto,
                 cell_u_shear: Vec::new(),
                 np_strat_disabled: false,
@@ -9169,6 +11245,424 @@ pub mod legacy_v5 {
         }
     }
 }
+fn quad_tau_bins_from_col(col: &[[f64; N_LIGHT_BINS]]) -> QuadTauBins {
+    let mut out = QuadTauBins::default();
+    out.chunks.reserve(col.len().div_ceil(CANOPY_CELL_GROUP));
+    for bins in col {
+        if out.logical_len % CANOPY_CELL_GROUP == 0 {
+            let mut row_off = Vec::with_capacity(CANOPY_CELL_GROUP + 1);
+            row_off.push(0);
+            out.chunks.push(QuadTauChunk {
+                row_off,
+                run_end: Vec::new(),
+                run_val: Vec::new(),
+            });
+        }
+        let chunk = out.chunks.last_mut().expect("chunk exists");
+        let mut w = QuadRowWriter::new(chunk);
+        for (b, &v) in bins.iter().enumerate() {
+            w.write_bins(b as u8, (b + 1) as u8, [v; 4]);
+        }
+        w.finish();
+        out.logical_len += 1;
+    }
+    out
+}
+
+/// Binary-compatible bincode layout for format v8 checkpoints prior to P2 4-quadrant canopy bins.
+pub mod legacy_v8 {
+    use super::*;
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    pub struct LifeV8 {
+        pub seed: u64,
+        pub mutations_enabled: bool,
+        pub mutation_rate: f64,
+        pub photon_ratio: f64,
+        pub detritus_ratio: f64,
+        pub depletion_radius_m: f64,
+        pub compat_threshold: f64,
+        pub organisms: Vec<Organism>,
+        pub sessile_flora: FloraVec,
+        pub spores: Vec<DormantSpore>,
+        pub props: PropArena,
+        pub acoustic_grid: AcousticFvmGrid,
+        pub cell_detritus: Vec<i64>,
+        #[serde(default = "default_zero_cells")]
+        pub cell_pom: Vec<i64>,
+        #[serde(default = "default_zero_cells")]
+        pub cell_labile: Vec<i64>,
+        #[serde(default = "default_zero_patch_cells")]
+        pub cell_labile_patches: Vec<[i64; PATCH_COUNT]>,
+        #[serde(default)]
+        pub pending_pelagic_claims: Vec<PelagicClaim>,
+        #[serde(default = "default_one_u64")]
+        pub next_agg_id: u64,
+        #[serde(default = "default_zero_cells_f64")]
+        pub cell_remin_acc: Vec<f64>,
+        #[serde(default = "default_zero_cells_f64")]
+        pub cell_reexpose_acc: Vec<f64>,
+        #[serde(default)]
+        pub aggregates: Vec<SinkingAggregate>,
+        pub cell_depletion: Vec<f64>,
+        #[serde(default = "default_transmittance")]
+        pub cell_transmittance: Vec<f64>,
+        pub recent_deaths: VecDeque<DeathRecord>,
+        #[serde(default)]
+        pub pending_deaths: Vec<DeathRecord>,
+        pub lineage_log: VecDeque<LineageRecord>,
+        pub mutations: u64,
+        pub births: u64,
+        pub sexual_births: u64,
+        pub deaths: u64,
+        pub predation_deaths: u64,
+        pub gross_fixed: u64,
+        pub respired: u64,
+        pub fermented: u64,
+        pub ingested: u64,
+        #[serde(default)]
+        pub pelagic_detritus_ingested: u64,
+        #[serde(default)]
+        pub bed_detritus_ingested: u64,
+        #[serde(default)]
+        pub prey_ingested: u64,
+        #[serde(default)]
+        pub bed_remineralized: u64,
+        #[serde(default)]
+        pub bed_remin_heat_uj: i128,
+        pub spent_uj: i128,
+        pub respiratory_heat_uj: i128,
+        pub photo_carbon: u64,
+        pub chemo_carbon: u64,
+        pub autotrophic_respired: f64,
+        pub npp_last_interval: f64,
+        pub gross_photo_last_interval: u64,
+        pub abiogenesis_events: u64,
+        pub regeneration_events: u64,
+        #[serde(default)]
+        pub pred_attempts: u64,
+        #[serde(default)]
+        pub pred_contacts: u64,
+        #[serde(default)]
+        pub pred_penetrations: u64,
+        #[serde(default)]
+        pub pred_bites: u64,
+        #[serde(default)]
+        pub pred_contact_bite_power_sum: f64,
+        #[serde(default)]
+        pub pred_contact_thresh_sum: f64,
+        #[serde(default)]
+        pub pred_contact_gut_sum: f64,
+        #[serde(default)]
+        pub pred_contact_neural_sum: f64,
+        #[serde(default)]
+        pub pred_failed_bite_atp_uj: u64,
+        #[serde(default)]
+        pub cap_denied_births: u64,
+        #[serde(default)]
+        pub cap_denied_distinct_ticks: u64,
+        #[serde(default)]
+        pub cap_denied_vacant_slots: u64,
+        #[serde(default)]
+        pub spore_cap_denied: u64,
+        pub next_id: u64,
+        pub next_flora_id: u32,
+        #[serde(default)]
+        pub scratch_tau_col: Vec<f64>,
+        #[serde(default = "default_zero_tau_bins")]
+        pub scratch_col_tau_bins: Vec<[f64; N_LIGHT_BINS]>,
+        #[serde(default)]
+        pub land_colonization_events: u64,
+        #[serde(default)]
+        pub land_births: u64,
+    }
+
+    impl LifeV8 {
+        pub fn from_life(life: &Life) -> Self {
+            Self {
+                seed: life.seed,
+                mutations_enabled: life.mutations_enabled,
+                mutation_rate: life.mutation_rate,
+                photon_ratio: life.photon_ratio,
+                detritus_ratio: life.detritus_ratio,
+                depletion_radius_m: life.depletion_radius_m,
+                compat_threshold: life.compat_threshold,
+                organisms: life.organisms.clone(),
+                sessile_flora: life.sessile_flora.clone(),
+                spores: life.spores.clone(),
+                props: life.props.clone(),
+                acoustic_grid: life.acoustic_grid.clone(),
+                cell_detritus: life.cell_detritus.clone(),
+                cell_pom: life.cell_pom.clone(),
+                cell_labile: life.cell_labile.clone(),
+                cell_labile_patches: life.cell_labile_patches.clone(),
+                pending_pelagic_claims: life.pending_pelagic_claims.clone(),
+                next_agg_id: life.next_agg_id,
+                cell_remin_acc: life.cell_remin_acc.clone(),
+                cell_reexpose_acc: life.cell_reexpose_acc.clone(),
+                aggregates: life.aggregates.clone(),
+                cell_depletion: life.cell_depletion.clone(),
+                cell_transmittance: life.cell_transmittance.clone(),
+                recent_deaths: life.recent_deaths.clone(),
+                pending_deaths: life.pending_deaths.clone(),
+                lineage_log: life.lineage_log.clone(),
+                mutations: life.mutations,
+                births: life.births,
+                sexual_births: life.sexual_births,
+                deaths: life.deaths,
+                predation_deaths: life.predation_deaths,
+                gross_fixed: life.gross_fixed,
+                respired: life.respired,
+                fermented: life.fermented,
+                ingested: life.ingested,
+                pelagic_detritus_ingested: life.pelagic_detritus_ingested,
+                bed_detritus_ingested: life.bed_detritus_ingested,
+                prey_ingested: life.prey_ingested,
+                bed_remineralized: life.bed_remineralized,
+                bed_remin_heat_uj: life.bed_remin_heat_uj,
+                spent_uj: life.spent_uj,
+                respiratory_heat_uj: life.respiratory_heat_uj,
+                photo_carbon: life.photo_carbon,
+                chemo_carbon: life.chemo_carbon,
+                autotrophic_respired: life.autotrophic_respired,
+                npp_last_interval: life.npp_last_interval,
+                gross_photo_last_interval: life.gross_photo_last_interval,
+                abiogenesis_events: life.abiogenesis_events,
+                regeneration_events: life.regeneration_events,
+                pred_attempts: life.pred_attempts,
+                pred_contacts: life.pred_contacts,
+                pred_penetrations: life.pred_penetrations,
+                pred_bites: life.pred_bites,
+                pred_contact_bite_power_sum: life.pred_contact_bite_power_sum,
+                pred_contact_thresh_sum: life.pred_contact_thresh_sum,
+                pred_contact_gut_sum: life.pred_contact_gut_sum,
+                pred_contact_neural_sum: life.pred_contact_neural_sum,
+                pred_failed_bite_atp_uj: life.pred_failed_bite_atp_uj,
+                cap_denied_births: life.cap_denied_births,
+                cap_denied_distinct_ticks: life.cap_denied_distinct_ticks,
+                cap_denied_vacant_slots: life.cap_denied_vacant_slots,
+                spore_cap_denied: life.spore_cap_denied,
+                next_id: life.next_id,
+                next_flora_id: life.next_flora_id,
+                scratch_tau_col: life.scratch_tau_col.clone(),
+                scratch_col_tau_bins: life.scratch_col_tau_bins.clone(),
+                land_colonization_events: life.land_colonization_events,
+                land_births: life.land_births,
+            }
+        }
+
+        pub fn into_life_with_provenance(self) -> (Life, Vec<String>) {
+            let scratch_col_quad_tau_bins = quad_tau_bins_from_col(&self.scratch_col_tau_bins);
+            let life = Life {
+                seed: self.seed,
+                mutations_enabled: self.mutations_enabled,
+                mutation_rate: self.mutation_rate,
+                photon_ratio: self.photon_ratio,
+                detritus_ratio: self.detritus_ratio,
+                depletion_radius_m: self.depletion_radius_m,
+                compat_threshold: self.compat_threshold,
+                organisms: self.organisms,
+                sessile_flora: self.sessile_flora,
+                spores: self.spores,
+                props: self.props,
+                acoustic_grid: self.acoustic_grid,
+                cell_detritus: self.cell_detritus,
+                cell_pom: self.cell_pom,
+                cell_labile: self.cell_labile,
+                cell_labile_patches: self.cell_labile_patches,
+                pending_pelagic_claims: self.pending_pelagic_claims,
+                next_agg_id: self.next_agg_id,
+                cell_remin_acc: self.cell_remin_acc,
+                cell_reexpose_acc: self.cell_reexpose_acc,
+                aggregates: self.aggregates,
+                cell_depletion: self.cell_depletion,
+                cell_transmittance: self.cell_transmittance,
+                recent_deaths: self.recent_deaths,
+                pending_deaths: self.pending_deaths,
+                pending_death_origins: BTreeMap::new(),
+                lineage_log: self.lineage_log,
+                mutations: self.mutations,
+                births: self.births,
+                sexual_births: self.sexual_births,
+                deaths: self.deaths,
+                predation_deaths: self.predation_deaths,
+                gross_fixed: self.gross_fixed,
+                respired: self.respired,
+                fermented: self.fermented,
+                ingested: self.ingested,
+                pelagic_detritus_ingested: self.pelagic_detritus_ingested,
+                bed_detritus_ingested: self.bed_detritus_ingested,
+                prey_ingested: self.prey_ingested,
+                bed_remineralized: self.bed_remineralized,
+                bed_remin_heat_uj: self.bed_remin_heat_uj,
+                spent_uj: self.spent_uj,
+                respiratory_heat_uj: self.respiratory_heat_uj,
+                photo_carbon: self.photo_carbon,
+                chemo_carbon: self.chemo_carbon,
+                autotrophic_respired: self.autotrophic_respired,
+                npp_last_interval: self.npp_last_interval,
+                gross_photo_last_interval: self.gross_photo_last_interval,
+                abiogenesis_events: self.abiogenesis_events,
+                regeneration_events: self.regeneration_events,
+                pred_attempts: self.pred_attempts,
+                pred_contacts: self.pred_contacts,
+                pred_penetrations: self.pred_penetrations,
+                pred_bites: self.pred_bites,
+                pred_contact_bite_power_sum: self.pred_contact_bite_power_sum,
+                pred_contact_thresh_sum: self.pred_contact_thresh_sum,
+                pred_contact_gut_sum: self.pred_contact_gut_sum,
+                pred_contact_neural_sum: self.pred_contact_neural_sum,
+                pred_failed_bite_atp_uj: self.pred_failed_bite_atp_uj,
+                total_substep_guard_entries: 0,
+                total_substep_clamp_count: 0,
+                total_substep_nonfinite_recoveries: 0,
+                cap_denied_births: self.cap_denied_births,
+                cap_denied_distinct_ticks: self.cap_denied_distinct_ticks,
+                cap_denied_vacant_slots: self.cap_denied_vacant_slots,
+                spore_cap_denied: self.spore_cap_denied,
+                next_id: self.next_id,
+                next_flora_id: self.next_flora_id,
+                env_cache: Vec::new(),
+                env_cache_key: (u64::MAX, u64::MAX),
+                scratch_ranges: Vec::new(),
+                scratch_agg_ranges: Vec::new(),
+                scratch_agg_ranges_clean: false,
+                scratch_opt: Vec::new(),
+                scratch_em: Vec::new(),
+                scratch_em_ranges: Vec::new(),
+                scratch_costs: Vec::new(),
+                scratch_p5_pass1: Vec::new(),
+                scratch_p1_order: Vec::new(),
+                scratch_p1_split: Vec::new(),
+                scratch_epoch_sticky: EpochStickySlot::default(),
+                scratch_bk_cache: CachedBkLayout::default(),
+                scratch_p5_leg_all: Vec::new(),
+                scratch_p5_pel_all: Vec::new(),
+                scratch_p5_leg_octs: Vec::new(),
+                scratch_p5_leg_batches: Vec::new(),
+                scratch_p5_pel_quads: Vec::new(),
+                scratch_p5_pel_noweb: Vec::new(),
+                scratch_p5_pel_pairs: Vec::new(),
+                scratch_p5_leg_scalars: Vec::new(),
+                scratch_p5_pel_scalars: Vec::new(),
+                scratch_p5_leg_buckets: Vec::new(),
+                scratch_p5_pel_buckets: Vec::new(),
+                scratch_p5_pass2_tasks: Vec::new(),
+                scratch_p5b_claims: Vec::new(),
+                cell_geomag_world: Vec::new(),
+                scratch_dirty_opt_cells: Vec::new(),
+                scratch_dirty_em_cells: Vec::new(),
+                scratch_p1_em: Vec::new(),
+                scratch_drift_speed_valid: false,
+                scratch_active_vision: Vec::new(),
+                scratch_active_brains: Vec::new(),
+                scratch_par_col: Vec::new(),
+                scratch_par_grad: Vec::new(),
+                scratch_surf_par_grad: Vec::new(),
+                scratch_tau_col: self.scratch_tau_col,
+                scratch_col_tau_bins: self.scratch_col_tau_bins,
+                scratch_col_quad_tau_bins,
+                scratch_canopy_atten: CanopyAttenTable::default(),
+                scratch_canopy_cached_eps_bits: None,
+                scratch_canopy_cached_kappa_bits: None,
+                scratch_canopy_quad_stale: false,
+                scratch_tau_row_clean: Vec::new(),
+                scratch_col_rad_balance: Vec::new(),
+                scratch_org_photons: Vec::new(),
+                last_l1_surface_bin0_photon_share: None,
+                last_l1_photon_tick: None,
+                scratch_flora_photons: Vec::new(),
+                scratch_agg_segs: Vec::new(),
+                scratch_agg_seg_ranges: Vec::new(),
+                scratch_agg_seg_ranges_clean: false,
+                scratch_bed_patch_grants: Vec::new(),
+                scratch_pel_grants: Vec::new(),
+                scratch_patch_reserved: Vec::new(),
+                scratch_dirty_patch_cells: Vec::new(),
+                scratch_tau_grad: Vec::new(),
+                scratch_det_grad: Vec::new(),
+                wet_grad_mask: Vec::new(),
+                scratch_elev_bits: Vec::new(),
+                wet_grad_w: Vec::new(),
+                wet_grad_len: Vec::new(),
+                max_nb_elev_m: Vec::new(),
+                scratch_par_bits: Vec::new(),
+                scratch_labile_cache: Vec::new(),
+                labile_patches_clean_tick: None,
+                labile_grad_dirty: true,
+                scratch_sea_bits: Vec::new(),
+                scratch_drift_speed: Vec::new(),
+                scratch_base_uv: Vec::new(),
+                scratch_canopy: CanopyScratch::default(),
+                scratch_uv_canopy: CanopyUvWorkspace::default(),
+                canopy_geom_epoch: 1,
+                scratch_eco_prep: Vec::new(),
+                scratch_uv_bits: Vec::new(),
+                scratch_sort_keys: Vec::new(),
+                scratch_sort_buf: Vec::new(),
+                scratch_p1_chunks: Vec::new(),
+                scratch_ep_bounds: Vec::new(),
+                scratch_np_prof: Vec::new(),
+                scratch_rem_o2: Vec::new(),
+                scratch_rem_co2: Vec::new(),
+                scratch_rem_h2s: Vec::new(),
+                scratch_rem_np: Vec::new(),
+                scratch_land_chunks: Vec::new(),
+                scratch_crowd: Vec::new(),
+                scratch_quiescent_flags: Vec::new(),
+                scratch_simple_grow_eligible: Vec::new(),
+                scratch_alive_mature_eligible: Vec::new(),
+                scratch_mature_candidates: Vec::new(),
+                scratch_pre_mature: Vec::new(),
+                scratch_cand_ranges: Vec::new(),
+                scratch_mated: Vec::new(),
+                flora_csr: FloraCellCsr::default(),
+                scratch_eco_org_ranges: Vec::new(),
+                scratch_eco_occ_cells: Vec::new(),
+                scratch_eco_ranges_sorted: false,
+                scratch_det_uniform_cache: DetUniformCache::default(),
+                scratch_p2_scatter_homes: Vec::new(),
+                scratch_p2_scatter_tmp: Vec::new(),
+                scratch_cell_usable: Vec::new(),
+                scratch_cell_usable_temp_bits: Vec::new(),
+                scratch_np_cache_valid: false,
+                scratch_np_disabled_cache: false,
+                canopy_cache_valid: false,
+                orgs_sorted_hint: false,
+                cell_chem_deltas_clean: false,
+                cell_chem_deltas: Vec::new(),
+                disable_pelagic_pairing: false,
+                enable_intralocus_recomb: false,
+                disable_p1_interface_mix: false,
+                p2_spatial_eps: DEFAULT_P2_SPATIAL_EPS,
+                disable_p3_mass_action_bed: false,
+                simd_mode: SimdMode::Auto,
+                cell_u_shear: Vec::new(),
+                np_strat_disabled: false,
+                track_stroke_telemetry: false,
+                last_step_paid_strokes: Vec::new(),
+                track_ecology_ledger: false,
+                last_step_external_losses: Vec::new(),
+                last_step_births: Vec::new(),
+                last_step_cap_denied: Vec::new(),
+                last_step_lifecycle_stages: Vec::new(),
+                last_step_patho_death_stages: Vec::new(),
+                profile_xpbd_enabled: false,
+                profile_xpbd: XpbdBreakdown::default(),
+                profile_p1_diag_enabled: false,
+                profile_p1_diag: Pass1Diag::default(),
+                disable_xpbd_epoch_fuse: false,
+                has_land_hint: None,
+                land_colonization_events: self.land_colonization_events,
+                land_births: self.land_births,
+                #[cfg(test)]
+                force_serial_p6_fallback: false,
+            };
+            (life, Vec::new())
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SimdMode {
     #[default]
@@ -9397,10 +11891,26 @@ pub struct Life {
     scratch_tau_col: Vec<f64>,
     #[serde(default = "default_zero_tau_bins")]
     scratch_col_tau_bins: Vec<[f64; N_LIGHT_BINS]>,
+    #[serde(default = "default_zero_quad_tau_bins")]
+    scratch_col_quad_tau_bins: QuadTauBins,
+    #[serde(skip)]
+    scratch_canopy_atten: CanopyAttenTable,
+    #[serde(skip)]
+    scratch_canopy_cached_eps_bits: Option<u64>,
+    #[serde(skip)]
+    scratch_canopy_cached_kappa_bits: Option<u64>,
+    #[serde(skip)]
+    scratch_canopy_quad_stale: bool,
+    #[serde(skip)]
+    scratch_tau_row_clean: Vec<u8>,
     #[serde(skip)]
     pub scratch_col_rad_balance: Vec<[f64; 3]>,
     #[serde(skip)]
     scratch_org_photons: Vec<f64>,
+    #[serde(skip)]
+    last_l1_surface_bin0_photon_share: Option<f64>,
+    #[serde(skip)]
+    last_l1_photon_tick: Option<u64>,
     #[serde(skip)]
     scratch_flora_photons: Vec<f64>,
     #[serde(skip)]
@@ -9474,6 +11984,8 @@ pub struct Life {
     #[serde(skip)]
     scratch_rem_np: Vec<i64>,
     #[serde(skip)]
+    scratch_land_chunks: Vec<(u32, u64)>,
+    #[serde(skip)]
     scratch_crowd: Vec<f64>,
     #[serde(skip)]
     scratch_quiescent_flags: Vec<bool>,
@@ -9493,6 +12005,16 @@ pub struct Life {
     flora_csr: FloraCellCsr,
     #[serde(skip)]
     scratch_eco_org_ranges: Vec<(usize, usize)>,
+    #[serde(skip)]
+    scratch_eco_occ_cells: Vec<u16>,
+    #[serde(skip)]
+    scratch_eco_ranges_sorted: bool,
+    #[serde(skip)]
+    scratch_det_uniform_cache: DetUniformCache,
+    #[serde(skip)]
+    scratch_p2_scatter_homes: Vec<u8>,
+    #[serde(skip)]
+    scratch_p2_scatter_tmp: Vec<Pass2Task>,
     #[serde(skip)]
     scratch_cell_usable: Vec<f64>,
     #[serde(skip)]
@@ -9560,6 +12082,18 @@ pub struct Life {
     pub land_colonization_events: u64,
     #[serde(default)]
     pub land_births: u64,
+    /// Opt-in diagnostic switch to enable homologous ancestral intralocus assortment in crossover.
+    #[serde(default)]
+    pub enable_intralocus_recomb: bool,
+    /// Ablation toggle: when true, revert P1 continuous wetted-volume interface mixing to strict full-submergence gating.
+    #[serde(default)]
+    pub disable_p1_interface_mix: bool,
+    /// Ablation parameter for P2 4-quadrant horizontally resolved canopy competition (`0.15` default; `0.0` = P2 off).
+    #[serde(default = "default_p2_spatial_eps")]
+    pub p2_spatial_eps: f64,
+    /// Ablation toggle: when true, revert P3 benthic mass-action encounter to legacy `detritus_availability`.
+    #[serde(default)]
+    pub disable_p3_mass_action_bed: bool,
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) force_serial_p6_fallback: bool,
@@ -9910,6 +12444,71 @@ pub fn taxis_assay_cohort_split_eta_ext(
     light_scalar_on: bool,
     chem_scalar_on: bool,
 ) -> (TaxisDiagnostics, TaxisCohortTelemetry) {
+    taxis_assay_cohort_split_eta_ext_with_heading_offset(
+        organisms,
+        fallback_tier,
+        indices,
+        seed,
+        grad_amp,
+        pred_eta,
+        policy_eta,
+        light_mult,
+        chem_mult,
+        mode,
+        light_scalar_on,
+        chem_scalar_on,
+        0.0,
+    )
+}
+
+/// Fixed-cohort taxis assay runner supporting explicit initial heading rotation `heading_offset_rad`
+/// across the tested cohort (while keeping `0.0` bit-identical to `taxis_assay_cohort_opts`).
+#[allow(clippy::too_many_arguments)]
+pub fn taxis_assay_cohort_opts_with_heading_offset(
+    organisms: &[Organism],
+    fallback_tier: usize,
+    indices: &[usize],
+    seed: u64,
+    grad_amp: f64,
+    eta: f64,
+    light_mult: f64,
+    chem_mult: f64,
+    mode: TaxisTransferMode,
+    heading_offset_rad: f64,
+) -> (TaxisDiagnostics, TaxisCohortTelemetry) {
+    taxis_assay_cohort_split_eta_ext_with_heading_offset(
+        organisms,
+        fallback_tier,
+        indices,
+        seed,
+        grad_amp,
+        eta,
+        eta,
+        light_mult,
+        chem_mult,
+        mode,
+        true,
+        true,
+        heading_offset_rad,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn taxis_assay_cohort_split_eta_ext_with_heading_offset(
+    organisms: &[Organism],
+    fallback_tier: usize,
+    indices: &[usize],
+    seed: u64,
+    grad_amp: f64,
+    pred_eta: f64,
+    policy_eta: f64,
+    light_mult: f64,
+    chem_mult: f64,
+    mode: TaxisTransferMode,
+    light_scalar_on: bool,
+    chem_scalar_on: bool,
+    heading_offset_rad: f64,
+) -> (TaxisDiagnostics, TaxisCohortTelemetry) {
     const TICKS: usize = 256;
     let motile: Vec<&Organism> = indices.iter().filter_map(|&i| organisms.get(i)).collect();
     if motile.is_empty() {
@@ -9965,7 +12564,12 @@ pub fn taxis_assay_cohort_split_eta_ext(
         let muscle_gain = muscle_capacity(org.expr.muscle);
         let neural_rec = libm::tanh(16.0 * org.expr.neural.max(0.0));
         let pitched = rest_body_axis(&org.graph, n_act)[2].abs() > 0.5;
-        let h_base = std::f64::consts::TAU * (idx as f64 + 0.37) / (n_k as f64);
+        let h_base0 = std::f64::consts::TAU * (idx as f64 + 0.37) / (n_k as f64);
+        let h_base = if heading_offset_rad != 0.0 {
+            h_base0 + heading_offset_rad
+        } else {
+            h_base0
+        };
 
         let run_trial = |shuffled: bool,
                          heading0: f64,
@@ -10431,8 +13035,16 @@ impl Life {
             scratch_surf_par_grad: Vec::new(),
             scratch_tau_col: Vec::new(),
             scratch_col_tau_bins: vec![[0.0; N_LIGHT_BINS]; CELLS],
+            scratch_col_quad_tau_bins: QuadTauBins::zeros(CELLS),
+            scratch_canopy_atten: CanopyAttenTable::default(),
+            scratch_canopy_cached_eps_bits: None,
+            scratch_canopy_cached_kappa_bits: None,
+            scratch_canopy_quad_stale: false,
+            scratch_tau_row_clean: Vec::new(),
             scratch_col_rad_balance: Vec::new(),
             scratch_org_photons: Vec::new(),
+            last_l1_surface_bin0_photon_share: None,
+            last_l1_photon_tick: None,
             scratch_flora_photons: Vec::new(),
             scratch_agg_segs: Vec::new(),
             scratch_agg_seg_ranges: Vec::new(),
@@ -10469,6 +13081,7 @@ impl Life {
             scratch_rem_co2: Vec::new(),
             scratch_rem_h2s: Vec::new(),
             scratch_rem_np: Vec::new(),
+            scratch_land_chunks: Vec::new(),
             scratch_crowd: Vec::new(),
             scratch_quiescent_flags: Vec::new(),
             scratch_simple_grow_eligible: Vec::new(),
@@ -10479,6 +13092,11 @@ impl Life {
             scratch_mated: Vec::new(),
             flora_csr: FloraCellCsr::default(),
             scratch_eco_org_ranges: Vec::new(),
+            scratch_eco_occ_cells: Vec::new(),
+            scratch_eco_ranges_sorted: false,
+            scratch_det_uniform_cache: DetUniformCache::default(),
+            scratch_p2_scatter_homes: Vec::new(),
+            scratch_p2_scatter_tmp: Vec::new(),
             scratch_cell_usable: Vec::new(),
             scratch_cell_usable_temp_bits: Vec::new(),
             scratch_np_cache_valid: false,
@@ -10488,6 +13106,10 @@ impl Life {
             cell_chem_deltas_clean: false,
             cell_chem_deltas: Vec::new(),
             disable_pelagic_pairing: false,
+            enable_intralocus_recomb: false,
+            disable_p1_interface_mix: false,
+            p2_spatial_eps: DEFAULT_P2_SPATIAL_EPS,
+            disable_p3_mass_action_bed: false,
             simd_mode: SimdMode::Auto,
             cell_u_shear: Vec::new(),
             np_strat_disabled: false,
@@ -10748,6 +13370,21 @@ impl Life {
     #[inline]
     pub fn cell_detritus(&self) -> &[i64] {
         &self.cell_detritus
+    }
+
+    #[inline]
+    pub fn org_photons(&self) -> &[f64] {
+        &self.scratch_org_photons
+    }
+
+    #[inline]
+    pub fn last_l1_surface_bin0_photon_share(&self) -> Option<f64> {
+        self.last_l1_surface_bin0_photon_share
+    }
+
+    #[inline]
+    pub fn last_l1_photon_tick(&self) -> Option<u64> {
+        self.last_l1_photon_tick
     }
 
     #[inline]
@@ -12736,6 +15373,33 @@ impl Life {
 
     /// Compute shielded, depth/canopy/dust-attenuated 3D UV exposure in `[0, 1]` for every
     /// extant organism without mutating serialized snapshot buffers (`scratch_tau_col`/`scratch_col_tau_bins`).
+    #[inline]
+    pub fn effective_p2_spatial_eps(&self) -> f64 {
+        if self.p2_spatial_eps.is_finite() {
+            self.p2_spatial_eps.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_P2_SPATIAL_EPS
+        }
+    }
+
+    /// Updates `p2_spatial_eps` safely, clearing stale canopy attenuation and marking quadrant-resolved
+    /// tau storage as stale whenever transitioning from `eps <= 0.0` to `eps > 0.0`.
+    pub fn set_p2_spatial_eps(&mut self, eps: f64) {
+        let next = if eps.is_finite() {
+            eps.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_P2_SPATIAL_EPS
+        };
+        let prev = self.effective_p2_spatial_eps();
+        if prev <= 0.0 && next > 0.0 {
+            self.scratch_canopy_quad_stale = true;
+            self.scratch_col_quad_tau_bins = QuadTauBins::default();
+        }
+        self.p2_spatial_eps = next;
+        self.scratch_canopy_atten.clear();
+        self.canopy_cache_valid = false;
+    }
+
     pub fn compute_host_uv_exposures(&mut self, cells: &[EnvCell]) -> Vec<f64> {
         let mask = vec![true; self.organisms.len()];
         self.compute_host_uv_exposures_filtered(cells, &mask)
@@ -12745,12 +15409,20 @@ impl Life {
     /// `need_mask[idx]` is `false` and reuses cached Phase-6 canopy fields when `canopy_cache_valid`.
     #[inline]
     fn host_uv_cache_usable(&self, cells: &[EnvCell]) -> bool {
+        let p2_eps = self.effective_p2_spatial_eps();
+        let kappa_bits = (self.depletion_radius_m * 14.0).max(1e-9).to_bits();
         self.canopy_cache_valid
+            && self.scratch_canopy_cached_eps_bits == Some(p2_eps.to_bits())
+            && self.scratch_canopy_cached_kappa_bits == Some(kappa_bits)
             && self.scratch_par_col.len() == CELLS
             && self.scratch_par_grad.len() == CELLS
             && self.scratch_tau_col.len() == CELLS
             && self.scratch_tau_grad.len() == CELLS
             && self.scratch_col_tau_bins.len() == CELLS
+            && (p2_eps <= 0.0
+                || (!self.scratch_canopy_quad_stale
+                    && self.scratch_col_quad_tau_bins.len() == CELLS
+                    && self.scratch_canopy_atten.is_ready()))
             && self.scratch_par_bits.len() == CELLS
             && self.scratch_sea_bits.len() == CELLS
             && self.scratch_elev_bits.len() == CELLS
@@ -12774,6 +15446,25 @@ impl Life {
         if need_indices.is_empty() {
             return Vec::new();
         }
+        let p2_eps = self.effective_p2_spatial_eps();
+        let kappa = (self.depletion_radius_m * 14.0).max(1e-9);
+        let cache_params_match = !self.scratch_canopy_quad_stale
+            && self.scratch_canopy_cached_eps_bits == Some(p2_eps.to_bits())
+            && self.scratch_canopy_cached_kappa_bits == Some(kappa.to_bits());
+        if self.canopy_cache_valid
+            && cache_params_match
+            && p2_eps > 0.0
+            && !self.scratch_canopy_atten.is_ready()
+            && self.scratch_col_tau_bins.len() == CELLS
+            && self.scratch_col_quad_tau_bins.len() == CELLS
+        {
+            rebuild_canopy_atten_from_tau(
+                &self.scratch_col_tau_bins,
+                &self.scratch_col_quad_tau_bins,
+                &mut self.scratch_canopy_atten,
+                use_avx2_for_simd_mode(self.simd_mode),
+            );
+        }
         let mut out = vec![0.0; need_indices.len()];
         if self.host_uv_cache_usable(cells) {
             let par_col = &self.scratch_par_col;
@@ -12781,6 +15472,11 @@ impl Life {
             let tau_col = &self.scratch_tau_col;
             let tau_grad = &self.scratch_tau_grad;
             let col_tau_bins = &self.scratch_col_tau_bins;
+            let canopy_atten_opt = if p2_eps > 0.0 && self.scratch_canopy_atten.is_ready() {
+                Some(&self.scratch_canopy_atten)
+            } else {
+                None
+            };
             for (k, &idx) in need_indices.iter().enumerate() {
                 let Some(o) = self.organisms.get(idx) else {
                     continue;
@@ -12789,7 +15485,7 @@ impl Life {
                     continue;
                 }
                 let c = o.cell % CELLS;
-                let uv_loc = local_uv_3d_canopy_bins(
+                let uv_loc = local_uv_3d_canopy_quad(
                     c,
                     o.position,
                     cells,
@@ -12798,6 +15494,8 @@ impl Life {
                     tau_col,
                     tau_grad,
                     Some(col_tau_bins),
+                    canopy_atten_opt,
+                    p2_eps,
                 )
                 .max(0.0);
                 out[k] = effective_uv_with_shield(uv_loc, o).clamp(0.0, 1.0);
@@ -12853,7 +15551,15 @@ impl Life {
             if uv_ws.col_tau_bins.len() != CELLS {
                 uv_ws.col_tau_bins.resize(CELLS, [0.0; N_LIGHT_BINS]);
             }
+            if p2_eps > 0.0 {
+                uv_ws.canopy_atten.ensure_ready();
+                for ch in &mut uv_ws.canopy_atten.chunks {
+                    ch.clear();
+                }
+            }
+            uv_ws.row_clean.clear();
 
+            let use_avx2_uv = use_avx2_for_simd_mode(self.simd_mode);
             let kappa = (self.depletion_radius_m * 14.0).max(1e-9);
             let mut cell_nodes: Vec<PhotoNode> = Vec::with_capacity(64);
             for &c in &need_cells {
@@ -12894,6 +15600,11 @@ impl Life {
                     } else {
                         0.0
                     };
+                    let wq = if p2_eps > 0.0 {
+                        canopy_quad_weights(o.position[0], o.position[1])
+                    } else {
+                        [0.25; 4]
+                    };
                     tau_c += sigma;
                     cell_nodes.push(PhotoNode {
                         layer,
@@ -12903,6 +15614,7 @@ impl Life {
                         sigma,
                         w,
                         h_j,
+                        wq,
                     });
                 }
                 for &fi_u32 in self.flora_csr.cell_indices(c) {
@@ -12927,6 +15639,11 @@ impl Life {
                     } else {
                         0.0
                     };
+                    let wq = if p2_eps > 0.0 {
+                        canopy_quad_weights(f.anchor_pos[0], f.anchor_pos[1])
+                    } else {
+                        [0.25; 4]
+                    };
                     tau_c += sigma;
                     cell_nodes.push(PhotoNode {
                         layer,
@@ -12936,11 +15653,16 @@ impl Life {
                         sigma,
                         w,
                         h_j,
+                        wq,
                     });
                 }
                 uv_ws.tau_col[c] = tau_c;
                 if cell_nodes.is_empty() || p0 <= 0.0 {
                     uv_ws.col_tau_bins[c] = [0.0; N_LIGHT_BINS];
+                    if p2_eps > 0.0 {
+                        uv_ws.canopy_atten.meta[c].first_nz = N_LIGHT_BINS as u8;
+                        uv_ws.canopy_atten.meta[c].pool_base = 0;
+                    }
                     continue;
                 }
                 cell_nodes.sort_unstable_by(|a, b| {
@@ -12950,21 +15672,82 @@ impl Life {
                         .then_with(|| a.id.cmp(&b.id))
                 });
                 let mut cum_tau_b = 0.0f64;
+                let mut cum_tau_q = [0.0f64; 4];
                 let mut k = 0usize;
                 let len_cn = cell_nodes.len();
+                let (mut cell_chunk_opt, cell_base) = if p2_eps > 0.0 {
+                    let ch = &mut uv_ws.canopy_atten.chunks[c >> CANOPY_CELL_GROUP_SHIFT];
+                    let base = ch.len() as u32;
+                    (Some(ch), base)
+                } else {
+                    (None, 0u32)
+                };
+                let mut first_nz = N_LIGHT_BINS as u8;
+                let mut cur_slot = 0u8;
+                let mut atten_dirty = false;
                 for b in 0..N_LIGHT_BINS {
                     uv_ws.col_tau_bins[c][b] = cum_tau_b;
+                    if let Some(cell_chunk) = cell_chunk_opt.as_deref_mut() {
+                        if cum_tau_b > 0.0 || cum_tau_q != [0.0; 4] {
+                            if atten_dirty || cur_slot == 0 {
+                                cell_chunk.push(canopy_bin_atten_from_taus_dispatch(
+                                    cum_tau_b,
+                                    cum_tau_q,
+                                    use_avx2_uv,
+                                ));
+                                cur_slot += 1;
+                                atten_dirty = false;
+                            }
+                            if first_nz == N_LIGHT_BINS as u8 {
+                                first_nz = b as u8;
+                            }
+                            uv_ws.canopy_atten.meta[c].bin_slot[b] = cur_slot;
+                        } else {
+                            uv_ws.canopy_atten.meta[c].bin_slot[b] = 0;
+                        }
+                    }
                     let layer_start = k;
                     while k < len_cn && usize::from(cell_nodes[k].layer) == b {
                         k += 1;
                     }
                     let mut tau_b = 0.0;
+                    let mut tau_bq = [0.0f64; 4];
                     for pn in &cell_nodes[layer_start..k] {
-                        tau_b += pn.sigma * pn.h_j;
+                        let sig_h = pn.sigma * pn.h_j;
+                        tau_b += sig_h;
+                        if p2_eps > 0.0 {
+                            for q in 0..4 {
+                                tau_bq[q] += 4.0 * pn.wq[q] * sig_h;
+                            }
+                        }
                     }
                     cum_tau_b += tau_b;
+                    if tau_b > 0.0 {
+                        atten_dirty = true;
+                    }
+                    if p2_eps > 0.0 {
+                        for q in 0..4 {
+                            cum_tau_q[q] += tau_bq[q];
+                            if tau_bq[q] > 0.0 {
+                                atten_dirty = true;
+                            }
+                        }
+                    }
+                }
+                if p2_eps > 0.0 {
+                    uv_ws.canopy_atten.meta[c].first_nz = first_nz;
+                    uv_ws.canopy_atten.meta[c].pool_base = if usize::from(first_nz) < N_LIGHT_BINS {
+                        cell_base
+                    } else {
+                        0
+                    };
                 }
             }
+            let atten_opt = if p2_eps > 0.0 && uv_ws.canopy_atten.is_ready() {
+                Some(&uv_ws.canopy_atten)
+            } else {
+                None
+            };
             for (k, &idx) in need_indices.iter().enumerate() {
                 let Some(o) = self.organisms.get(idx) else {
                     continue;
@@ -12973,7 +15756,7 @@ impl Life {
                     continue;
                 }
                 let c = o.cell % CELLS;
-                let uv_loc = local_uv_3d_canopy_bins(
+                let uv_loc = local_uv_3d_canopy_quad(
                     c,
                     o.position,
                     cells,
@@ -12982,6 +15765,8 @@ impl Life {
                     &uv_ws.tau_col,
                     &uv_ws.tau_grad,
                     Some(&uv_ws.col_tau_bins),
+                    atten_opt,
+                    p2_eps,
                 )
                 .max(0.0);
                 out[k] = effective_uv_with_shield(uv_loc, o).clamp(0.0, 1.0);
@@ -13011,6 +15796,8 @@ impl Life {
         self.flora_csr.ensure_for(&self.sessile_flora);
         let mut canopy = std::mem::take(&mut self.scratch_canopy);
         let mut uv_ws = std::mem::take(&mut self.scratch_uv_canopy);
+        let mut atten_ws = std::mem::take(&mut uv_ws.canopy_atten);
+        let use_avx2_uv = use_avx2_for_simd_mode(self.simd_mode);
         compute_canopy_light_fields(
             &self.organisms,
             &self.sessile_flora,
@@ -13021,6 +15808,7 @@ impl Life {
             &self.wet_grad_w,
             &self.wet_grad_len,
             self.depletion_radius_m,
+            p2_eps,
             cells,
             &mut uv_ws.par_col,
             &mut uv_ws.par_grad,
@@ -13030,13 +15818,27 @@ impl Life {
             &mut uv_ws.det_grad,
             &mut uv_ws.col_tau_bins,
             None,
+            &mut uv_ws.row_clean,
+            if p2_eps > 0.0 {
+                Some(&mut atten_ws)
+            } else {
+                None
+            },
+            None,
             None,
             None,
             None,
             &mut canopy,
             None,
+            use_avx2_uv,
         );
+        uv_ws.canopy_atten = atten_ws;
         self.scratch_canopy = canopy;
+        let atten_opt = if p2_eps > 0.0 && uv_ws.canopy_atten.is_ready() {
+            Some(&uv_ws.canopy_atten)
+        } else {
+            None
+        };
         for (k, &idx) in need_indices.iter().enumerate() {
             let Some(o) = self.organisms.get(idx) else {
                 continue;
@@ -13045,7 +15847,7 @@ impl Life {
                 continue;
             }
             let c = o.cell % CELLS;
-            let uv_loc = local_uv_3d_canopy_bins(
+            let uv_loc = local_uv_3d_canopy_quad(
                 c,
                 o.position,
                 cells,
@@ -13054,6 +15856,8 @@ impl Life {
                 &uv_ws.tau_col,
                 &uv_ws.tau_grad,
                 Some(&uv_ws.col_tau_bins),
+                atten_opt,
+                p2_eps,
             )
             .max(0.0);
             out[k] = effective_uv_with_shield(uv_loc, o).clamp(0.0, 1.0);
@@ -13076,6 +15880,26 @@ impl Life {
         if !need_mask.iter().take(n_orgs).any(|&b| b) {
             return vec![0.0; n_orgs];
         }
+        let p2_eps = self.effective_p2_spatial_eps();
+        let kappa_uv = (self.depletion_radius_m * 14.0).max(1e-9);
+        let use_avx2_uv = use_avx2_for_simd_mode(self.simd_mode);
+        let cache_params_match = !self.scratch_canopy_quad_stale
+            && self.scratch_canopy_cached_eps_bits == Some(p2_eps.to_bits())
+            && self.scratch_canopy_cached_kappa_bits == Some(kappa_uv.to_bits());
+        if self.canopy_cache_valid
+            && cache_params_match
+            && p2_eps > 0.0
+            && !self.scratch_canopy_atten.is_ready()
+            && self.scratch_col_tau_bins.len() == CELLS
+            && self.scratch_col_quad_tau_bins.len() == CELLS
+        {
+            rebuild_canopy_atten_from_tau(
+                &self.scratch_col_tau_bins,
+                &self.scratch_col_quad_tau_bins,
+                &mut self.scratch_canopy_atten,
+                use_avx2_uv,
+            );
+        }
         let cache_usable = self.host_uv_cache_usable(cells);
 
         let mut out = vec![0.0; n_orgs];
@@ -13085,6 +15909,11 @@ impl Life {
             let tau_col = &self.scratch_tau_col;
             let tau_grad = &self.scratch_tau_grad;
             let col_tau_bins = &self.scratch_col_tau_bins;
+            let atten_opt = if p2_eps > 0.0 && self.scratch_canopy_atten.is_ready() {
+                Some(&self.scratch_canopy_atten)
+            } else {
+                None
+            };
             let orgs = &self.organisms;
             out.par_chunks_mut(PAR_CHUNK)
                 .enumerate()
@@ -13100,7 +15929,7 @@ impl Life {
                             continue;
                         }
                         let c = o.cell % CELLS;
-                        let uv_loc = local_uv_3d_canopy_bins(
+                        let uv_loc = local_uv_3d_canopy_quad(
                             c,
                             o.position,
                             cells,
@@ -13109,6 +15938,8 @@ impl Life {
                             tau_col,
                             tau_grad,
                             Some(col_tau_bins),
+                            atten_opt,
+                            p2_eps,
                         )
                         .max(0.0);
                         *dst = effective_uv_with_shield(uv_loc, o).clamp(0.0, 1.0);
@@ -13130,33 +15961,14 @@ impl Life {
             self.scratch_uv_bits.clear();
         }
         let mut org_cell_ranges = vec![(0usize, 0usize); CELLS];
-        let (sorted_orgs, _) = try_build_cell_org_ranges(&self.organisms, &mut org_cell_ranges);
         let mut org_indices = Vec::new();
-        let org_idx_opt = if sorted_orgs {
-            None
-        } else {
-            let mut org_counts = vec![0usize; CELLS];
-            for o in &self.organisms {
-                org_counts[o.cell % CELLS] += 1;
-            }
-            let mut o_acc = 0usize;
-            for c in 0..CELLS {
-                let cnt = org_counts[c];
-                org_cell_ranges[c] = (o_acc, o_acc + cnt);
-                o_acc += cnt;
-                org_counts[c] = o_acc - cnt;
-            }
-            org_indices.resize(self.organisms.len(), 0);
-            for (oi, o) in self.organisms.iter().enumerate() {
-                let c = o.cell % CELLS;
-                org_indices[org_counts[c]] = oi as u32;
-                org_counts[c] += 1;
-            }
-            Some(&org_indices[..])
-        };
+        let sorted_orgs =
+            build_org_cell_ranges_with_perm(&self.organisms, &mut org_cell_ranges, &mut org_indices);
+        let org_idx_opt = (!sorted_orgs).then_some(&org_indices[..]);
         self.flora_csr.ensure_for(&self.sessile_flora);
         let mut canopy = std::mem::take(&mut self.scratch_canopy);
         let mut uv_ws = std::mem::take(&mut self.scratch_uv_canopy);
+        let mut atten_ws = std::mem::take(&mut uv_ws.canopy_atten);
         compute_canopy_light_fields(
             &self.organisms,
             &self.sessile_flora,
@@ -13167,6 +15979,7 @@ impl Life {
             &self.wet_grad_w,
             &self.wet_grad_len,
             self.depletion_radius_m,
+            p2_eps,
             cells,
             &mut uv_ws.par_col,
             &mut uv_ws.par_grad,
@@ -13176,12 +15989,21 @@ impl Life {
             &mut uv_ws.det_grad,
             &mut uv_ws.col_tau_bins,
             None,
+            &mut uv_ws.row_clean,
+            if p2_eps > 0.0 {
+                Some(&mut atten_ws)
+            } else {
+                None
+            },
+            None,
             None,
             None,
             None,
             &mut canopy,
             None,
+            use_avx2_uv,
         );
+        uv_ws.canopy_atten = atten_ws;
         self.scratch_canopy = canopy;
         {
             let par_col = &uv_ws.par_col;
@@ -13189,6 +16011,11 @@ impl Life {
             let tau_col = &uv_ws.tau_col;
             let tau_grad = &uv_ws.tau_grad;
             let col_tau_bins = &uv_ws.col_tau_bins;
+            let atten_opt = if p2_eps > 0.0 && uv_ws.canopy_atten.is_ready() {
+                Some(&uv_ws.canopy_atten)
+            } else {
+                None
+            };
             let orgs = &self.organisms;
             out.par_chunks_mut(PAR_CHUNK)
                 .enumerate()
@@ -13204,7 +16031,7 @@ impl Life {
                             continue;
                         }
                         let c = o.cell % CELLS;
-                        let uv_loc = local_uv_3d_canopy_bins(
+                        let uv_loc = local_uv_3d_canopy_quad(
                             c,
                             o.position,
                             cells,
@@ -13213,6 +16040,8 @@ impl Life {
                             tau_col,
                             tau_grad,
                             Some(col_tau_bins),
+                            atten_opt,
+                            p2_eps,
                         )
                         .max(0.0);
                         *dst = effective_uv_with_shield(uv_loc, o).clamp(0.0, 1.0);
@@ -13235,10 +16064,12 @@ impl Life {
         tau_col: &[f64],
         tau_grad: &[[f64; 2]],
         col_tau_bins: Option<&[[f64; N_LIGHT_BINS]]>,
+        canopy_atten: Option<&CanopyAttenTable>,
+        p2_eps: f64,
     ) -> bool {
         let sp_c = sp.cell % CELLS;
         let env = cells[sp_c];
-        let sp_par = local_irradiance_3d_canopy_bins(
+        let sp_par = local_irradiance_3d_canopy_quad(
             sp_c,
             sp.position,
             cells,
@@ -13247,6 +16078,8 @@ impl Life {
             tau_col,
             tau_grad,
             col_tau_bins,
+            canopy_atten,
+            p2_eps,
         );
         let temp = if env.is_vent { env.vent_temp_k } else { env.temperature_k };
         tick > sp.encyst_tick + 64
@@ -14434,6 +17267,7 @@ impl Life {
                                 diag_p1,
                                 fuse_vab_xpbd,
                                 true,
+                                None,
                             );
                         }
                     });
@@ -14471,6 +17305,7 @@ impl Life {
                             diag_p1,
                             fuse_vab_xpbd,
                             false,
+                            None,
                         );
                     });
             }
@@ -14556,13 +17391,141 @@ impl Life {
             }
         }
         let any_land: bool;
+        let p5_n_p1_final: usize;
         let any_zero_bio: bool;
         let any_crossed: bool;
         let any_vocal_written = AtomicBool::new(false);
+        let p2_eps = self.effective_p2_spatial_eps();
+        let kappa_p2_bits = (self.depletion_radius_m * 14.0).max(1e-9).to_bits();
+        let use_avx2_atten_p2 = use_avx2_for_simd_mode(self.simd_mode);
+        let eps_was_off_p2 = self
+            .scratch_canopy_cached_eps_bits
+            .is_some_and(|eb| f64::from_bits(eb) <= 0.0);
+        let kappa_changed_p2 = self
+            .scratch_canopy_cached_kappa_bits
+            .is_some_and(|kb| kb != kappa_p2_bits);
+        if p2_eps <= 0.0 {
+            if self.scratch_canopy_atten.is_ready() {
+                self.scratch_canopy_atten.clear();
+            }
+            if kappa_changed_p2 {
+                self.flora_csr.ensure_for(&self.sessile_flora);
+                let mut rebuild_ranges = std::mem::take(&mut self.scratch_eco_org_ranges);
+                let mut org_indices = Vec::new();
+                let sorted_orgs = build_org_cell_ranges_with_perm(
+                    &self.organisms,
+                    &mut rebuild_ranges,
+                    &mut org_indices,
+                );
+                let org_idx_opt = (!sorted_orgs).then_some(&org_indices[..]);
+                let mut canopy_scratch = std::mem::take(&mut self.scratch_canopy);
+                compute_canopy_light_fields(
+                    &self.organisms,
+                    &self.sessile_flora,
+                    &rebuild_ranges,
+                    org_idx_opt,
+                    &self.flora_csr,
+                    &self.cell_labile,
+                    &self.wet_grad_w,
+                    &self.wet_grad_len,
+                    self.depletion_radius_m,
+                    p2_eps,
+                    cells,
+                    &mut par_col,
+                    &mut par_grad,
+                    &mut surf_par_grad,
+                    &mut tau_col,
+                    &mut tau_grad,
+                    &mut det_grad,
+                    &mut self.scratch_col_tau_bins,
+                    Some(&mut self.scratch_col_quad_tau_bins),
+                    &mut self.scratch_tau_row_clean,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &mut canopy_scratch,
+                    Some(self.canopy_geom_epoch),
+                    use_avx2_atten_p2,
+                );
+                self.scratch_canopy = canopy_scratch;
+                self.scratch_eco_org_ranges = rebuild_ranges;
+                self.scratch_canopy_quad_stale = true;
+                self.scratch_canopy_cached_eps_bits = Some(p2_eps.to_bits());
+                self.scratch_canopy_cached_kappa_bits = Some(kappa_p2_bits);
+            }
+        } else if self.scratch_canopy_quad_stale
+            || eps_was_off_p2
+            || kappa_changed_p2
+            || self.scratch_col_quad_tau_bins.len() != CELLS
+        {
+            self.flora_csr.ensure_for(&self.sessile_flora);
+            let mut rebuild_ranges = std::mem::take(&mut self.scratch_eco_org_ranges);
+            let mut org_indices = Vec::new();
+            let sorted_orgs = build_org_cell_ranges_with_perm(
+                &self.organisms,
+                &mut rebuild_ranges,
+                &mut org_indices,
+            );
+            let org_idx_opt = (!sorted_orgs).then_some(&org_indices[..]);
+            let mut canopy_scratch = std::mem::take(&mut self.scratch_canopy);
+            compute_canopy_light_fields(
+                &self.organisms,
+                &self.sessile_flora,
+                &rebuild_ranges,
+                org_idx_opt,
+                &self.flora_csr,
+                &self.cell_labile,
+                &self.wet_grad_w,
+                &self.wet_grad_len,
+                self.depletion_radius_m,
+                p2_eps,
+                cells,
+                &mut par_col,
+                &mut par_grad,
+                &mut surf_par_grad,
+                &mut tau_col,
+                &mut tau_grad,
+                &mut det_grad,
+                &mut self.scratch_col_tau_bins,
+                Some(&mut self.scratch_col_quad_tau_bins),
+                &mut self.scratch_tau_row_clean,
+                Some(&mut self.scratch_canopy_atten),
+                None,
+                None,
+                None,
+                None,
+                &mut canopy_scratch,
+                Some(self.canopy_geom_epoch),
+                use_avx2_atten_p2,
+            );
+            self.scratch_canopy = canopy_scratch;
+            self.scratch_eco_org_ranges = rebuild_ranges;
+            self.scratch_canopy_quad_stale = false;
+            self.scratch_canopy_cached_eps_bits = Some(p2_eps.to_bits());
+            self.scratch_canopy_cached_kappa_bits = Some(kappa_p2_bits);
+        } else if !self.scratch_canopy_atten.is_ready() {
+            rebuild_canopy_atten_from_tau(
+                &self.scratch_col_tau_bins,
+                &self.scratch_col_quad_tau_bins,
+                &mut self.scratch_canopy_atten,
+                use_avx2_atten_p2,
+            );
+        }
         let mut costs = std::mem::take(&mut self.scratch_costs);
+        let mut det_uniform_cache = std::mem::take(&mut self.scratch_det_uniform_cache);
+        if det_uniform_cache.0.len() != CELLS {
+            det_uniform_cache.0 = (0..CELLS).map(|_| AtomicU8::new(2)).collect();
+        } else {
+            for a in det_uniform_cache.0.iter_mut() {
+                *a.get_mut() = 2;
+            }
+        }
         {
             let labile_ref = &self.cell_labile;
             let patches_ref = &self.cell_labile_patches;
+            let det_uniform_ref = &det_uniform_cache.0[..];
             let agg_ref = &self.aggregates;
             let agg_ranges_ref = &self.scratch_agg_ranges;
             let par_col_ref = &par_col;
@@ -14570,6 +17533,12 @@ impl Life {
             let tau_col_ref = &tau_col;
             let tau_grad_ref = &tau_grad;
             let tau_bins_ref = &self.scratch_col_tau_bins;
+            let canopy_atten_opt = if p2_eps > 0.0 && self.scratch_canopy_atten.is_ready() {
+                Some(&self.scratch_canopy_atten)
+            } else {
+                None
+            };
+            let p2_quad_active = p2_eps > 0.0 && canopy_atten_opt.is_some();
             let max_nb_elev_ref = &self.max_nb_elev_m;
             let det_grad_ref = &det_grad;
             let np_prof_ref = &self.scratch_np_prof;
@@ -14579,6 +17548,7 @@ impl Life {
             let local_axes_x4 = senses::hexel_axes_x4_table();
             let enable_simd_p2 = !matches!(effective_simd, SimdMode::Scalar);
             let use_avx2_p2 = use_quad;
+            let vision_tick_mix = senses::draw_tick_mix(seed, tick);
             let rot_tbl = brain::rot_table_ref();
             let rot_tbl_x4 = brain::rot_table_x4();
             let use_avx2_p4 = brain::use_avx2_brain_mode(effective_simd);
@@ -14596,6 +17566,12 @@ impl Life {
 
                 // Local ambient depth-resolved 3D irradiance & UV (+ local N/P multiplier) inside the cell.
                 let depth_p2 = (env.sea_level_m - o.position[2]).max(0.0);
+                let body_atten: Option<&CanopyBinAtten> =
+                    if p2_quad_active && env.elevation_m < env.sea_level_m && depth_p2 > 0.0 {
+                        canopy_atten_opt.and_then(|atten| canopy_bin_atten_lookup(c, depth_p2, atten))
+                    } else {
+                        None
+                    };
                 let np_prof_c = np_prof_ref[c];
                 let det_stock = labile_ref[c].max(0);
                 #[cfg(target_arch = "x86_64")]
@@ -14606,9 +17582,12 @@ impl Life {
                     let gp = par_grad_ref[c];
                     let p_xy = (par_col_ref[c] + gp[0] * o.position[0] + gp[1] * o.position[1]).max(0.0);
                     let surf_uv = p_xy * env.uv_transmittance.max(0.0);
-                    let tau_above = canopy_tau_above(c, depth_p2, env, tau_col_ref, Some(tau_bins_ref));
-                    let k_par = -(K_PAR_DEPTH * depth_p2 + tau_above);
-                    let k_uv = -(K_UV_DEPTH * depth_p2 + 1.5 * tau_above);
+                    let (k_par, k_uv) = if p2_quad_active {
+                        (-(K_PAR_DEPTH * depth_p2), -(K_UV_DEPTH * depth_p2))
+                    } else {
+                        let tau_above = canopy_tau_above(c, depth_p2, env, tau_col_ref, Some(tau_bins_ref));
+                        (-(K_PAR_DEPTH * depth_p2 + tau_above), -(K_UV_DEPTH * depth_p2 + 1.5 * tau_above))
+                    };
                     let need_np_exp = env.local_np_norm > 0.0
                         && env.local_np_umol > 0
                         && np_prof_c.active
@@ -14634,13 +17613,42 @@ impl Life {
                         let mult = (1.0 + np_prof_c.s_amp * (np_prof_c.mean_exp - np_exp)).max(0.0);
                         env.local_np_norm * mult
                     };
+                    let (rp, ru) = if let Some(a) = body_atten {
+                        let (can_par, can_uv) =
+                            canopy_par_uv_factors_from_bin(a, o.position[0], o.position[1], p2_eps);
+                        (p_xy * (pa_att * can_par), surf_uv * (uv_att * can_uv))
+                    } else {
+                        (p_xy * pa_att, surf_uv * uv_att)
+                    };
                     (
-                        p_xy * pa_att,
-                        surf_uv * uv_att,
+                        rp,
+                        ru,
                         pa_att,
                         true,
                         l_np,
                         if need_det_exp { Some(det_exp) } else { None },
+                    )
+                } else if p2_quad_active && env.elevation_m < env.sea_level_m && depth_p2 > 0.0 {
+                    let gp = par_grad_ref[c];
+                    let p_xy =
+                        (par_col_ref[c] + gp[0] * o.position[0] + gp[1] * o.position[1]).max(0.0);
+                    let surf_uv = p_xy * env.uv_transmittance.max(0.0);
+                    let water_par = libm::exp(-K_PAR_DEPTH * depth_p2);
+                    let water_uv = libm::exp(-K_UV_DEPTH * depth_p2);
+                    let (rp, ru) = if let Some(a) = body_atten {
+                        let (can_par, can_uv) =
+                            canopy_par_uv_factors_from_bin(a, o.position[0], o.position[1], p2_eps);
+                        (p_xy * (water_par * can_par), surf_uv * (water_uv * can_uv))
+                    } else {
+                        (p_xy * water_par, surf_uv * water_uv)
+                    };
+                    (
+                        rp,
+                        ru,
+                        water_par,
+                        true,
+                        effective_local_np_3d_prof(env, o.position[2], np_prof_c),
+                        None,
                     )
                 } else {
                     let (rp, ru, pa_att, uw) = local_irradiance_and_uv_with_atten_3d_canopy_bins(
@@ -14656,19 +17664,46 @@ impl Life {
                     (rp, ru, pa_att, uw, effective_local_np_3d_prof(env, o.position[2], np_prof_c), None)
                 };
                 #[cfg(not(target_arch = "x86_64"))]
-                let (raw_par, raw_uv, par_atten, underwater_par, local_np_3d, det_exp_opt) = {
-                    let (rp, ru, pa_att, uw) = local_irradiance_and_uv_with_atten_3d_canopy_bins(
-                        c,
-                        o.position,
-                        cells,
-                        par_col_ref,
-                        par_grad_ref,
-                        tau_col_ref,
-                        tau_grad_ref,
-                        Some(tau_bins_ref),
-                    );
-                    (rp, ru, pa_att, uw, effective_local_np_3d_prof(env, o.position[2], np_prof_c), None)
-                };
+                let (raw_par, raw_uv, par_atten, underwater_par, local_np_3d, det_exp_opt) =
+                    if p2_quad_active && env.elevation_m < env.sea_level_m && depth_p2 > 0.0 {
+                        let gp = par_grad_ref[c];
+                        let p_xy =
+                            (par_col_ref[c] + gp[0] * o.position[0] + gp[1] * o.position[1]).max(0.0);
+                        let surf_uv = p_xy * env.uv_transmittance.max(0.0);
+                        let water_par = libm::exp(-K_PAR_DEPTH * depth_p2);
+                        let water_uv = libm::exp(-K_UV_DEPTH * depth_p2);
+                        let (rp, ru) = if let Some(a) = body_atten {
+                            let (can_par, can_uv) = canopy_par_uv_factors_from_bin(
+                                a,
+                                o.position[0],
+                                o.position[1],
+                                p2_eps,
+                            );
+                            (p_xy * (water_par * can_par), surf_uv * (water_uv * can_uv))
+                        } else {
+                            (p_xy * water_par, surf_uv * water_uv)
+                        };
+                        (
+                            rp,
+                            ru,
+                            water_par,
+                            true,
+                            effective_local_np_3d_prof(env, o.position[2], np_prof_c),
+                            None,
+                        )
+                    } else {
+                        let (rp, ru, pa_att, uw) = local_irradiance_and_uv_with_atten_3d_canopy_bins(
+                            c,
+                            o.position,
+                            cells,
+                            par_col_ref,
+                            par_grad_ref,
+                            tau_col_ref,
+                            tau_grad_ref,
+                            Some(tau_bins_ref),
+                        );
+                        (rp, ru, pa_att, uw, effective_local_np_3d_prof(env, o.position[2], np_prof_c), None)
+                    };
                 let amb_par = raw_par.clamp(0.0, 2.0);
                 let amb_uv = raw_uv.clamp(0.0, 2.0);
                 let ambient = [
@@ -14776,45 +17811,63 @@ impl Life {
                         || rz.to_bits() != z_bits_org
                         || fz.to_bits() != z_bits_org)
                 {
-                    let eye_prep = |sx: f64, sy: f64, sz: f64| -> (f64, bool, f64) {
+                    let eye_prep = |sx: f64, sy: f64, sz: f64| -> (f64, bool, f64, f64) {
                         let p_xy = (par_c0 + par_gp[0] * sx + par_gp[1] * sy).max(0.0);
                         if sz.to_bits() == z_bits_org {
-                            let raw = if underwater_par { p_xy * par_atten } else { p_xy };
-                            (raw, false, 0.0)
+                            let raw = if underwater_par {
+                                if let Some(a) = body_atten {
+                                    let cp = canopy_par_factor_from_bin(a, sx, sy, p2_eps);
+                                    p_xy * (par_atten * cp)
+                                } else {
+                                    p_xy * par_atten
+                                }
+                            } else {
+                                p_xy
+                            };
+                            (raw, false, 0.0, 1.0)
                         } else {
                             let depth = (env.sea_level_m - sz).max(0.0);
                             if depth <= 0.0 {
-                                (p_xy, false, 0.0)
+                                (p_xy, false, 0.0, 1.0)
+                            } else if let Some(atten) = canopy_atten_opt.filter(|_| p2_eps > 0.0) {
+                                let cp = canopy_par_factor_only(c, sx, sy, depth, atten, p2_eps);
+                                (p_xy, true, -(K_PAR_DEPTH * depth), cp)
                             } else {
-                                let tau_above = canopy_tau_above(c, depth, env, tau_col_ref, Some(tau_bins_ref));
-                                (p_xy, true, -(K_PAR_DEPTH * depth + tau_above))
+                                let tau_above =
+                                    canopy_tau_above(c, depth, env, tau_col_ref, Some(tau_bins_ref));
+                                (p_xy, true, -(K_PAR_DEPTH * depth + tau_above), 1.0)
                             }
                         }
                     };
-                    let (pl_b, ml, kl) = eye_prep(lx, ly, lz);
-                    let (pr_b, mr, kr) = eye_prep(rx, ry, rz);
-                    let (pf_b, mf, kf) = eye_prep(fx, fy, fz);
+                    let (pl_b, ml, kl, cl) = eye_prep(lx, ly, lz);
+                    let (pr_b, mr, kr, cr) = eye_prep(rx, ry, rz);
+                    let (pf_b, mf, kf, cf) = eye_prep(fx, fy, fz);
                     let (el, er, ef) = if ml || mr || mf {
                         unsafe { exp3_x4_avx2(kl, kr, kf) }
                     } else {
                         (1.0, 1.0, 1.0)
                     };
                     (
-                        eye_occ(if ml { pl_b * el } else { pl_b }, lx, ly),
-                        eye_occ(if mr { pr_b * er } else { pr_b }, rx, ry),
-                        eye_occ(if mf { pf_b * ef } else { pf_b }, fx, fy),
+                        eye_occ(if ml { pl_b * (el * cl) } else { pl_b }, lx, ly),
+                        eye_occ(if mr { pr_b * (er * cr) } else { pr_b }, rx, ry),
+                        eye_occ(if mf { pf_b * (ef * cf) } else { pf_b }, fx, fy),
                     )
                 } else {
                     let sample_eye_par = |sx: f64, sy: f64, sz: f64| -> f64 {
                         let raw = if sz.to_bits() == z_bits_org {
                             let p_xy = (par_c0 + par_gp[0] * sx + par_gp[1] * sy).max(0.0);
                             if underwater_par {
-                                p_xy * par_atten
+                                if let Some(a) = body_atten {
+                                    let cp = canopy_par_factor_from_bin(a, sx, sy, p2_eps);
+                                    p_xy * (par_atten * cp)
+                                } else {
+                                    p_xy * par_atten
+                                }
                             } else {
                                 p_xy
                             }
                         } else {
-                            local_irradiance_3d_canopy_bins(
+                            local_irradiance_3d_canopy_quad(
                                 c,
                                 [sx, sy, sz],
                                 cells,
@@ -14823,6 +17876,8 @@ impl Life {
                                 tau_col_ref,
                                 tau_grad_ref,
                                 Some(tau_bins_ref),
+                                canopy_atten_opt,
+                                p2_eps,
                             )
                         };
                         eye_occ(raw, sx, sy)
@@ -14839,12 +17894,17 @@ impl Life {
                         let raw = if sz.to_bits() == z_bits_org {
                             let p_xy = (par_c0 + par_gp[0] * sx + par_gp[1] * sy).max(0.0);
                             if underwater_par {
-                                p_xy * par_atten
+                                if let Some(a) = body_atten {
+                                    let cp = canopy_par_factor_from_bin(a, sx, sy, p2_eps);
+                                    p_xy * (par_atten * cp)
+                                } else {
+                                    p_xy * par_atten
+                                }
                             } else {
                                 p_xy
                             }
                         } else {
-                            local_irradiance_3d_canopy_bins(
+                            local_irradiance_3d_canopy_quad(
                                 c,
                                 [sx, sy, sz],
                                 cells,
@@ -14853,6 +17913,8 @@ impl Life {
                                 tau_col_ref,
                                 tau_grad_ref,
                                 Some(tau_bins_ref),
+                                canopy_atten_opt,
+                                p2_eps,
                             )
                         };
                         eye_occ(raw, sx, sy)
@@ -14885,7 +17947,14 @@ impl Life {
                     let dg = det_grad_ref[c];
                     let d0 = det_stock as f64;
                     let pc = &patches_ref[c];
-                    let pc_uniform = detritus_patches_are_uniform(pc);
+                    let cached_u = det_uniform_ref[c].load(Ordering::Relaxed);
+                    let pc_uniform = if cached_u < 2 {
+                        cached_u != 0
+                    } else {
+                        let u = detritus_patches_are_uniform(pc);
+                        det_uniform_ref[c].store(u8::from(u), Ordering::Relaxed);
+                        u
+                    };
                     let a_c = v_det
                         * detritus_availability(sample_local_bed_detritus_with_uniform(
                             pc,
@@ -14920,11 +17989,20 @@ impl Life {
                         let mut p_l = 0.0;
                         let mut p_r = 0.0;
                         const INV_2SIG2: f64 = 1.0 / (2.0 * 0.45 * 0.45);
+                        let mut last_agg_m = 0i64;
+                        let mut last_agg_c = 0.0f64;
                         for agg in &agg_ref[agg_start..agg_end] {
                             if agg.mass_umol <= 0 {
                                 continue;
                             }
-                            let a_agg = pelagic_parcel_concentration(agg.mass_umol as f64);
+                            let a_agg = if agg.mass_umol == last_agg_m {
+                                last_agg_c
+                            } else {
+                                let v = pelagic_parcel_concentration(agg.mass_umol as f64);
+                                last_agg_m = agg.mass_umol;
+                                last_agg_c = v;
+                                v
+                            };
                             let dz = agg.pos[2] - z_o;
                             let dz2 = dz * dz;
                             let dxc = agg.pos[0] - o.position[0];
@@ -14956,15 +18034,14 @@ impl Life {
                     }
                 }
 
-                let (mut hexels, mut bands) = senses::render_compound_eye_fast(
+                let (mut hexels, mut bands) = senses::render_compound_eye_fast_premixed(
                     &frame,
                     ambient,
                     0.15,
                     targets_slice,
                     occ_slice,
                     0.005,
-                    seed,
-                    tick,
+                    vision_tick_mix,
                     o.id,
                     local_axes,
                     Some(local_axes_x4),
@@ -14972,10 +18049,11 @@ impl Life {
                     use_avx2_p2,
                 );
                 // Couple physical 3D water-column irradiance arriving on left vs right ommatidia.
+                let side_l = (0.45 * par_l + 0.15 * par_f) as f32;
+                let side_r = (0.45 * par_r + 0.15 * par_f) as f32;
                 for h_i in 0..16 {
-                    let col = h_i % 4;
-                    let side_par = if col < 2 { par_l } else { par_r };
-                    hexels[h_i] = (hexels[h_i] + (0.45 * side_par + 0.15 * par_f) as f32).clamp(0.0, 2.0);
+                    let side_add = if (h_i & 2) == 0 { side_l } else { side_r };
+                    hexels[h_i] = (hexels[h_i] + side_add).clamp(0.0, 2.0);
                 }
                 bands[0] = (bands[0] + 0.35 * amb_uv).clamp(0.0, 2.0);
                 bands[2] = (bands[2] + 0.35 * amb_par).clamp(0.0, 2.0);
@@ -15267,11 +18345,87 @@ impl Life {
             if pass1_out.len() < n_p1_max {
                 pass1_out.resize_with(n_p1_max, Phase5Pass1Chunk::default);
             }
+            #[derive(Clone)]
+            struct LocalLegBuckets {
+                keys: [u32; 16],
+                sigs: [u64; 16],
+                counts: [u8; 16],
+                len: usize,
+                jobs: [[GlobalLeggedJob; 8]; 16],
+            }
+            impl LocalLegBuckets {
+                #[inline(never)]
+                fn new_boxed() -> Box<Self> {
+                    Box::new(Self {
+                        keys: [0; 16],
+                        sigs: [0; 16],
+                        counts: [0; 16],
+                        len: 0,
+                        jobs: [[GlobalLeggedJob::default(); 8]; 16],
+                    })
+                }
+            }
+            #[derive(Clone)]
+            struct LocalPelBuckets {
+                keys: [u32; 16],
+                sigs: [u64; 16],
+                counts: [u8; 16],
+                len: usize,
+                jobs: [[GlobalPelagicJob; 4]; 16],
+            }
+            impl LocalPelBuckets {
+                #[inline(never)]
+                fn new_boxed() -> Box<Self> {
+                    Box::new(Self {
+                        keys: [0; 16],
+                        sigs: [0; 16],
+                        counts: [0; 16],
+                        len: 0,
+                        jobs: [[GlobalPelagicJob::default(); 4]; 16],
+                    })
+                }
+            }
+            struct CpgChunkScratch {
+                ph: [f64; PAR_CHUNK_XPBD],
+                sin: [f64; PAR_CHUNK_XPBD],
+                cos: [f64; PAR_CHUNK_XPBD],
+                d: [f64; PAR_CHUNK_XPBD],
+                mg: [f64; PAR_CHUNK_XPBD],
+                nrec: [f64; PAR_CHUNK_XPBD],
+            }
+            impl CpgChunkScratch {
+                #[inline(never)]
+                fn new_boxed() -> Box<Self> {
+                    Box::new(Self {
+                        ph: [0.0; PAR_CHUNK_XPBD],
+                        sin: [0.0; PAR_CHUNK_XPBD],
+                        cos: [0.0; PAR_CHUNK_XPBD],
+                        d: [0.0; PAR_CHUNK_XPBD],
+                        mg: [0.0; PAR_CHUNK_XPBD],
+                        nrec: [0.0; PAR_CHUNK_XPBD],
+                    })
+                }
+            }
             struct Phase5TlsScratch {
                 quad: Box<mechanics::QuadAvx2Scratch>,
                 start_rel: Box<StartRelChunkScratch>,
-                local_leg_buckets: Vec<LegEmitBucket>,
-                local_pel_buckets: Vec<PelEmitBucket>,
+                local_leg_buckets: Box<LocalLegBuckets>,
+                local_pel_buckets: Box<LocalPelBuckets>,
+                cpg: Box<CpgChunkScratch>,
+            }
+            impl Phase5TlsScratch {
+                #[inline(never)]
+                fn new(prof: bool) -> Self {
+                    let mut quad = mechanics::QuadAvx2Scratch::new_boxed();
+                    quad.set_prof_enabled(prof);
+                    Self {
+                        quad,
+                        start_rel: Box::new(StartRelChunkScratch::default()),
+                        local_leg_buckets: LocalLegBuckets::new_boxed(),
+                        local_pel_buckets: LocalPelBuckets::new_boxed(),
+                        cpg: CpgChunkScratch::new_boxed(),
+                    }
+                }
             }
             enum LocalPass1Emit {
                 Leg(GlobalLeggedJob),
@@ -15294,6 +18448,8 @@ impl Life {
             let mut leg_buckets = std::mem::take(&mut self.scratch_p5_leg_buckets);
             let mut pel_buckets = std::mem::take(&mut self.scratch_p5_pel_buckets);
             let mut pass2_tasks = std::mem::take(&mut self.scratch_p5_pass2_tasks);
+            let mut p2_scatter_homes = std::mem::take(&mut self.scratch_p2_scatter_homes);
+            let mut p2_scatter_tmp = std::mem::take(&mut self.scratch_p2_scatter_tmp);
             let mut p5b_claims = std::mem::take(&mut self.scratch_p5b_claims);
             leg_all.clear();
             pel_all.clear();
@@ -16650,40 +19806,41 @@ impl Life {
                 #[cfg(test)]
                 {
                     let pan_here = TEST_TLS_PANICKED_HERE.with(|f| f.replace(false));
-                    if !tls.local_leg_buckets.is_empty() || !tls.local_pel_buckets.is_empty() {
+                    if tls.local_leg_buckets.len != 0 || tls.local_pel_buckets.len != 0 {
                         TEST_OBSERVED_DIRTY_TLS_BUCKETS.store(true, Ordering::Release);
                     } else if pan_here {
                         TEST_PANICKED_THREAD_REENTERED_CLEAN.fetch_add(1, Ordering::Release);
                     }
                 }
-                debug_assert!(tls.local_leg_buckets.is_empty() && tls.local_pel_buckets.is_empty());
-                if !tls.local_leg_buckets.is_empty() {
-                    tls.local_leg_buckets.clear();
+                debug_assert!(tls.local_leg_buckets.len == 0 && tls.local_pel_buckets.len == 0);
+                if tls.local_leg_buckets.len != 0 {
+                    tls.local_leg_buckets.len = 0;
                 }
-                if !tls.local_pel_buckets.is_empty() {
-                    tls.local_pel_buckets.clear();
+                if tls.local_pel_buckets.len != 0 {
+                    tls.local_pel_buckets.len = 0;
                 }
                 struct ClearBucketsGuard<'a> {
-                    leg: &'a mut Vec<LegEmitBucket>,
-                    pel: &'a mut Vec<PelEmitBucket>,
+                    leg: &'a mut LocalLegBuckets,
+                    pel: &'a mut LocalPelBuckets,
                 }
                 impl Drop for ClearBucketsGuard<'_> {
                     #[inline]
                     fn drop(&mut self) {
-                        if !self.leg.is_empty() || !self.pel.is_empty() {
+                        if self.leg.len != 0 || self.pel.len != 0 {
                             #[cfg(test)]
                             TEST_LAST_CLEARED_BUCKET_SUM
-                                .store(self.leg.len() + self.pel.len(), Ordering::Release);
-                            self.leg.clear();
-                            self.pel.clear();
+                                .store(self.leg.len + self.pel.len, Ordering::Release);
+                            self.leg.len = 0;
+                            self.pel.len = 0;
                         }
                     }
                 }
                 let start_rel = &mut *tls.start_rel;
                 let quad_scratch = &mut *tls.quad;
+                let cpg_buf = &mut *tls.cpg;
                 let buckets_guard = ClearBucketsGuard {
-                    leg: &mut tls.local_leg_buckets,
-                    pel: &mut tls.local_pel_buckets,
+                    leg: &mut *tls.local_leg_buckets,
+                    pel: &mut *tls.local_pel_buckets,
                 };
                 let local_leg_buckets = &mut *buckets_guard.leg;
                 let local_pel_buckets = &mut *buckets_guard.pel;
@@ -16696,6 +19853,8 @@ impl Life {
                     std::slice::from_raw_parts_mut(org_base.add_ptr(base_org_idx), n_chunk)
                 };
                 let chunk_out = unsafe { &mut *p1_out_ptr.add_ptr(slot_idx) };
+                chunk_out.base_org_idx = base_org_idx as u32;
+                chunk_out.land_mask = 0;
                 chunk_out.spent_uj = 0;
                 chunk_out.guard_deltas = [0; 3];
                 chunk_out.has_land = false;
@@ -16713,7 +19872,7 @@ impl Life {
                 let chunk_prof = &mut chunk_out.xpbd_prof;
                 let mut chunk_spent = 0i64;
                 let mut dg = [0u64; 3];
-                let mut has_land = false;
+                let mut land_mask = 0u64;
                 let mut has_zero_bio = false;
                 let mut has_crossed = false;
                 let (bf0, gf0, hc0, dc0, oct0, lon0, lof0, hm0, hcp0, hcg0) = if prof_xpbd {
@@ -16740,15 +19899,26 @@ impl Life {
                     ([0; 3], [0; 9])
                 };
                 let chunk_ptr = org_chunk.as_mut_ptr();
+                let mut cpg_cand_mask = 0u64;
                 if fuse_vab_xpbd {
                     let mut vis_idxs = [0u8; PAR_CHUNK_XPBD];
                     let mut n_vis = 0usize;
                     for idx in 0..n_chunk {
                         // SAFETY: `idx < n_chunk` and no `&mut Organism` overlaps here.
                         let o = unsafe { &*chunk_ptr.add(idx) };
-                        if o.land.is_none() && (o.id.wrapping_add(tick)) % 4 == 0 {
-                            vis_idxs[n_vis] = idx as u8;
-                            n_vis += 1;
+                        if o.land.is_none() {
+                            if (o.id.wrapping_add(tick)) % 4 == 0 {
+                                vis_idxs[n_vis] = idx as u8;
+                                n_vis += 1;
+                            }
+                            #[cfg(target_arch = "x86_64")]
+                            if use_quad
+                                && o.nodes > 1
+                                && o.expr.muscle > 0.02
+                                && !o.sessile_anchored
+                            {
+                                cpg_cand_mask |= 1u64 << idx;
+                            }
                         }
                     }
                     let has_em_snaps = !snaps.em_snaps.is_empty();
@@ -16797,42 +19967,55 @@ impl Life {
                         }
                     }
                 }
-                let mut cpg_sin = [0.0f64; PAR_CHUNK_XPBD];
-                let mut cpg_cos = [0.0f64; PAR_CHUNK_XPBD];
-                let mut cpg_d = [0.0f64; PAR_CHUNK_XPBD];
-                let mut cpg_mg = [0.0f64; PAR_CHUNK_XPBD];
-                let mut cpg_nrec = [0.0f64; PAR_CHUNK_XPBD];
                 let mut cpg_ready = 0u64;
                 let mut n_cpg = 0usize;
                 #[cfg(target_arch = "x86_64")]
                 if use_quad {
-                    let mut cpg_ph = [0.0f64; PAR_CHUNK_XPBD];
-                    for idx in 0..n_chunk {
-                        // SAFETY: `idx < n_chunk`, disjoint sequential scan.
-                        let o = unsafe { &mut *chunk_ptr.add(idx) };
-                        if o.land.is_none()
-                            && o.nodes > 1
-                            && o.expr.muscle > 0.02
-                            && !o.sessile_anchored
-                        {
+                    if fuse_vab_xpbd {
+                        let mut m = cpg_cand_mask;
+                        while m != 0 {
+                            let idx = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            // SAFETY: `idx < n_chunk`, disjoint ascending index scan.
+                            let o = unsafe { &mut *chunk_ptr.add(idx) };
                             let (neural_rec, muscle_gain) = o.ensure_expr_cache();
                             let drive = o.action_vec[0] * neural_rec;
                             let (ph, d) = o.cpg.begin_intero_phase(drive, DT);
-                            cpg_ph[n_cpg] = ph;
-                            cpg_d[n_cpg] = d;
-                            cpg_mg[n_cpg] = muscle_gain;
-                            cpg_nrec[n_cpg] = neural_rec;
+                            cpg_buf.ph[n_cpg] = ph;
+                            cpg_buf.d[n_cpg] = d;
+                            cpg_buf.mg[n_cpg] = muscle_gain;
+                            cpg_buf.nrec[n_cpg] = neural_rec;
                             cpg_ready |= 1u64 << idx;
                             n_cpg += 1;
+                        }
+                    } else {
+                        for idx in 0..n_chunk {
+                            // SAFETY: `idx < n_chunk`, disjoint sequential scan.
+                            let o = unsafe { &mut *chunk_ptr.add(idx) };
+                            if o.land.is_none()
+                                && o.nodes > 1
+                                && o.expr.muscle > 0.02
+                                && !o.sessile_anchored
+                            {
+                                let (neural_rec, muscle_gain) = o.ensure_expr_cache();
+                                let drive = o.action_vec[0] * neural_rec;
+                                let (ph, d) = o.cpg.begin_intero_phase(drive, DT);
+                                cpg_buf.ph[n_cpg] = ph;
+                                cpg_buf.d[n_cpg] = d;
+                                cpg_buf.mg[n_cpg] = muscle_gain;
+                                cpg_buf.nrec[n_cpg] = neural_rec;
+                                cpg_ready |= 1u64 << idx;
+                                n_cpg += 1;
+                            }
                         }
                     }
                     if n_cpg > 0 {
                         // SAFETY: `use_quad` verified AVX2 availability.
                         unsafe {
                             crate::simd4_math::batch_sincos_0_tau_avx2(
-                                &cpg_ph[..n_cpg],
-                                &mut cpg_sin[..n_cpg],
-                                &mut cpg_cos[..n_cpg],
+                                &cpg_buf.ph[..n_cpg],
+                                &mut cpg_buf.sin[..n_cpg],
+                                &mut cpg_buf.cos[..n_cpg],
                             );
                         }
                     }
@@ -16876,7 +20059,7 @@ impl Life {
                                                 o.fluid_slip_ms = 0.0;
                                                 o.step_vel_ms = [0.0; 3];
                                                 if o.land.is_some() {
-                                                    has_land = true;
+                                                    land_mask |= 1u64 << idx;
                                                     break 'org None;
                                                 }
                                                 o.step_old_cell = o.cell % CELLS;
@@ -16963,14 +20146,14 @@ impl Life {
                             if o.nodes > 1 && o.expr.muscle > 0.02 && !rooted {
                                 let t_cpg0 = if prof_xpbd { Some(std::time::Instant::now()) } else { None };
                                 let (_neural_rec, muscle_gain) = if (cpg_ready & (1u64 << idx)) != 0 {
-                                    let nr = cpg_nrec[cpg_k];
-                                    let mg = cpg_mg[cpg_k];
+                                    let nr = cpg_buf.nrec[cpg_k];
+                                    let mg = cpg_buf.mg[cpg_k];
                                     let turn = o.action_vec[1] * nr;
                                     o.cpg.finish_intero_with_sincos(
-                                        cpg_d[cpg_k],
+                                        cpg_buf.d[cpg_k],
                                         turn,
-                                        cpg_sin[cpg_k],
-                                        cpg_cos[cpg_k],
+                                        cpg_buf.sin[cpg_k],
+                                        cpg_buf.cos[cpg_k],
                                     );
                                     cpg_k += 1;
                                     (nr, mg)
@@ -17027,7 +20210,7 @@ impl Life {
                                     [0.0; 3]
                                 };
                                 let z_pre_sync = o.position[2].to_bits();
-                                o.sync_mechanics_on_terrain(amb_flow, on_dry_land);
+                                o.sync_mechanics_on_terrain_n(n_act, amb_flow, on_dry_land);
                                 let mut wet_scan: Option<(bool, bool)> = None;
                                 if submerged_cell
                                     && env.elevation_m.is_finite()
@@ -17044,11 +20227,12 @@ impl Life {
                                     for k in 0..n_m {
                                         let pz = pos_s[k][2];
                                         let r_k = rad_s[k];
-                                        if pz < elev + r_k {
+                                        let floor_k = elev + r_k;
+                                        if pz < floor_k {
                                             needs_lift = true;
                                             break;
                                         }
-                                        if elev.is_finite() && pz <= elev + r_k + 1e-6 {
+                                        if pz <= floor_k + 1e-6 {
                                             near_floor = true;
                                         }
                                         if !(r_k.is_finite()
@@ -17281,50 +20465,100 @@ impl Life {
                                 o.active_speed_ms = 0.0;
                                 let old = o.position;
                                 let r_p = o.root_r_p_fast();
-                                let ((r_bed, r_top), art_geom_fast_ok, max_abs_pos) =
-                                    if o.mechanics.pos.is_empty() || !old[2].is_finite() {
-                                        ((r_p, r_p), false, old[2].abs())
-                                    } else {
-                                        let n_m = o.mechanics.pos.len().min(o.mechanics.radii.len());
-                                        let mut rb = f64::NEG_INFINITY;
-                                        let mut rt = f64::NEG_INFINITY;
-                                        let mut max_abs = old[2].abs();
-                                        let mut any_valid = false;
-                                        let mut all_r_pos = n_m > 0;
-                                        for k in 0..n_m {
-                                            let rk = o.mechanics.radii[k];
-                                            let zk = o.mechanics.pos[k][2];
-                                            if rk.is_finite() && rk >= 0.0 && zk.is_finite() {
-                                                if rk <= 0.0 {
-                                                    all_r_pos = false;
-                                                }
-                                                let db = old[2] - (zk - rk);
-                                                if db > rb {
-                                                    rb = db;
-                                                }
-                                                let dt = (zk + rk) - old[2];
-                                                if dt > rt {
-                                                    rt = dt;
-                                                }
-                                                let node_abs = zk.abs() + rk;
-                                                if node_abs > max_abs {
-                                                    max_abs = node_abs;
-                                                }
-                                                any_valid = true;
-                                            } else {
-                                                all_r_pos = false;
+                                let track_pos_wet =
+                                    env.elevation_m < env.sea_level_m && env.sea_level_m.is_finite();
+                                let (
+                                    (r_bed, r_top),
+                                    art_geom_fast_ok,
+                                    max_abs_pos,
+                                    precomputed_v_tot_ok,
+                                    precomputed_art_extents,
+                                ) = if o.mechanics.pos.is_empty() || !old[2].is_finite() {
+                                    ((r_p, r_p), false, old[2].abs(), false, None)
+                                } else {
+                                    let n_m = o.mechanics.pos.len().min(o.mechanics.radii.len());
+                                    let mut rb = f64::NEG_INFINITY;
+                                    let mut rt = f64::NEG_INFINITY;
+                                    let mut max_abs = old[2].abs();
+                                    let mut any_valid = false;
+                                    let mut all_r_pos = n_m > 0;
+                                    let mut lo_off = f64::INFINITY;
+                                    let mut hi_off_pos = f64::NEG_INFINITY;
+                                    let mut max_abs_pos_r = old[2].abs();
+                                    let mut v_tot_check = 0.0f64;
+                                    let mut any_pos_valid = false;
+                                    for k in 0..n_m {
+                                        let rk = o.mechanics.radii[k];
+                                        let zk = o.mechanics.pos[k][2];
+                                        if rk.is_finite() && rk >= 0.0 && zk.is_finite() {
+                                            let db = old[2] - (zk - rk);
+                                            if db > rb {
+                                                rb = db;
                                             }
-                                        }
-                                        if any_valid && rb > 0.0 && rt > 0.0 {
-                                            (
-                                                (rb, rt),
-                                                all_r_pos && rb.is_finite() && rt.is_finite() && max_abs < 1.0e290,
-                                                max_abs,
-                                            )
+                                            let dt = (zk + rk) - old[2];
+                                            if dt > rt {
+                                                rt = dt;
+                                            }
+                                            let node_abs = zk.abs() + rk;
+                                            if node_abs > max_abs {
+                                                max_abs = node_abs;
+                                            }
+                                            any_valid = true;
+                                            if rk <= 0.0 {
+                                                all_r_pos = false;
+                                            } else if track_pos_wet {
+                                                let r0 = o
+                                                    .graph
+                                                    .nodes
+                                                    .get(k)
+                                                    .map(|nd| nd.radius_m)
+                                                    .filter(|r| r.is_finite() && *r > 0.0)
+                                                    .unwrap_or(rk);
+                                                v_tot_check += r0 * r0 * r0;
+                                                let off_lo = (zk - rk) - old[2];
+                                                if off_lo < lo_off {
+                                                    lo_off = off_lo;
+                                                }
+                                                if dt > hi_off_pos {
+                                                    hi_off_pos = dt;
+                                                }
+                                                if node_abs > max_abs_pos_r {
+                                                    max_abs_pos_r = node_abs;
+                                                }
+                                                any_pos_valid = true;
+                                            }
                                         } else {
-                                            ((r_p, r_p), false, old[2].abs())
+                                            all_r_pos = false;
                                         }
+                                    }
+                                    let v_tot_ok = any_pos_valid
+                                        && v_tot_check > 0.0
+                                        && v_tot_check.is_finite();
+                                    let art_ext = if track_pos_wet
+                                        && v_tot_ok
+                                        && max_abs_pos_r < 1.0e290
+                                        && lo_off.is_finite()
+                                        && hi_off_pos.is_finite()
+                                    {
+                                        Some((lo_off, hi_off_pos, max_abs_pos_r))
+                                    } else {
+                                        None
                                     };
+                                    if any_valid && rb > 0.0 && rt > 0.0 {
+                                        (
+                                            (rb, rt),
+                                            all_r_pos
+                                                && rb.is_finite()
+                                                && rt.is_finite()
+                                                && max_abs < 1.0e290,
+                                            max_abs,
+                                            v_tot_ok,
+                                            art_ext,
+                                        )
+                                    } else {
+                                        ((r_p, r_p), false, old[2].abs(), v_tot_ok, art_ext)
+                                    }
+                                };
                                 let fully_sub = env.elevation_m < env.sea_level_m
                                     && if o.mechanics.pos.is_empty() {
                                         mechanics::node_fully_submerged(
@@ -17415,6 +20649,7 @@ impl Life {
                                         }
                                     } else if env.elevation_m.is_finite() {
                                         let z_bed = env.elevation_m + r_bed;
+                                        let mut vz_zero_checked: Option<bool> = None;
                                         let fast_settled_multi = !o.mechanics.pos.is_empty()
                                             && art_geom_fast_ok
                                             && env.sea_level_m.is_finite()
@@ -17433,6 +20668,9 @@ impl Life {
                                                 let all_vz_zero = o.mechanics.velocity[..n_v]
                                                     .iter()
                                                     .all(|v| v[2] == 0.0);
+                                                if o.mechanics.radii.len() >= o.mechanics.pos.len() {
+                                                    vz_zero_checked = Some(all_vz_zero);
+                                                }
                                                 if !all_vz_zero {
                                                     false
                                                 } else {
@@ -17452,19 +20690,7 @@ impl Life {
                                                         && k_lin >= 0.0
                                                         && k_lin < 1.0e100
                                                     {
-                                                        let mut v_tot_check = 0.0f64;
-                                                        for k in 0..n_m {
-                                                            let rk = o.mechanics.radii[k];
-                                                            let r0 = o
-                                                                .graph
-                                                                .nodes
-                                                                .get(k)
-                                                                .map(|nd| nd.radius_m)
-                                                                .filter(|r| r.is_finite() && *r > 0.0)
-                                                                .unwrap_or(rk);
-                                                            v_tot_check += r0 * r0 * r0;
-                                                        }
-                                                        v_tot_check > 0.0 && v_tot_check.is_finite()
+                                                        precomputed_v_tot_ok
                                                     } else {
                                                         false
                                                     }
@@ -17508,7 +20734,11 @@ impl Life {
                                             let n_v =
                                                 o.mechanics.pos.len().min(o.mechanics.velocity.len());
                                             let vel_s = &o.mechanics.velocity[..n_v];
-                                            if vel_s.iter().all(|v| v[2] == 0.0) {
+                                            let all_vz_zero = match vz_zero_checked {
+                                                Some(v) => v,
+                                                None => vel_s.iter().all(|v| v[2] == 0.0),
+                                            };
+                                            if all_vz_zero {
                                                 0.0
                                             } else {
                                                 let mut m_sum = 0.0f64;
@@ -17537,7 +20767,7 @@ impl Life {
                                             0.0
                                         };
                                         let (z_new, vz_new, cf_new, keep_vel) =
-                                            step_emerged_1node_vertical_cold(
+                                            step_emerged_1node_vertical_cold_with_extents(
                                                 old[2],
                                                 vz0,
                                                 r_p,
@@ -17553,6 +20783,11 @@ impl Life {
                                                         o.mechanics.radii.as_slice(),
                                                         &o.graph.nodes,
                                                     ))
+                                                },
+                                                if o.mechanics.pos.is_empty() {
+                                                    None
+                                                } else {
+                                                    Some(precomputed_art_extents)
                                                 },
                                                 density,
                                                 env,
@@ -18017,22 +21252,31 @@ impl Life {
                                                 let mut flush_ns = 0u64;
                                                 match em {
                                                     LocalPass1Emit::Leg(job) => {
-                                                        if let Some(b) = local_leg_buckets
-                                                            .iter_mut()
-                                                            .find(|b| b.key == job.key && b.sig == job.sig)
-                                                        {
-                                                            let c = usize::from(b.count);
-                                                            b.jobs[c] = job;
-                                                            b.count = (c + 1) as u8;
-                                                            if b.count == 8 {
-                                                                let l0 = (b.jobs[0].org_idx as usize) - base_org_idx;
-                                                                let l1 = (b.jobs[1].org_idx as usize) - base_org_idx;
-                                                                let l2 = (b.jobs[2].org_idx as usize) - base_org_idx;
-                                                                let l3 = (b.jobs[3].org_idx as usize) - base_org_idx;
-                                                                let l4 = (b.jobs[4].org_idx as usize) - base_org_idx;
-                                                                let l5 = (b.jobs[5].org_idx as usize) - base_org_idx;
-                                                                let l6 = (b.jobs[6].org_idx as usize) - base_org_idx;
-                                                                let l7 = (b.jobs[7].org_idx as usize) - base_org_idx;
+                                                        let n_lb = local_leg_buckets.len;
+                                                        let mut hit_bi = None;
+                                                        for bi in 0..n_lb {
+                                                            if local_leg_buckets.keys[bi] == job.key
+                                                                && local_leg_buckets.sigs[bi] == job.sig
+                                                            {
+                                                                hit_bi = Some(bi);
+                                                                break;
+                                                            }
+                                                        }
+                                                        if let Some(bi) = hit_bi {
+                                                            let c = usize::from(local_leg_buckets.counts[bi]);
+                                                            local_leg_buckets.jobs[bi][c] = job;
+                                                            let next_c = (c + 1) as u8;
+                                                            local_leg_buckets.counts[bi] = next_c;
+                                                            if next_c == 8 {
+                                                                let b_jobs = &local_leg_buckets.jobs[bi];
+                                                                let l0 = (b_jobs[0].org_idx as usize) - base_org_idx;
+                                                                let l1 = (b_jobs[1].org_idx as usize) - base_org_idx;
+                                                                let l2 = (b_jobs[2].org_idx as usize) - base_org_idx;
+                                                                let l3 = (b_jobs[3].org_idx as usize) - base_org_idx;
+                                                                let l4 = (b_jobs[4].org_idx as usize) - base_org_idx;
+                                                                let l5 = (b_jobs[5].org_idx as usize) - base_org_idx;
+                                                                let l6 = (b_jobs[6].org_idx as usize) - base_org_idx;
+                                                                let l7 = (b_jobs[7].org_idx as usize) - base_org_idx;
                                                                 debug_assert!(
                                                                     l0 < l1
                                                                         && l1 < l2
@@ -18071,11 +21315,11 @@ impl Life {
                                                                         .0
                                                                         .store(1, Ordering::Release);
                                                                     TEST_BUCKET_PANIC_COUNTS.1.store(
-                                                                        usize::from(b.count),
+                                                                        usize::from(local_leg_buckets.counts[bi]),
                                                                         Ordering::Release,
                                                                     );
                                                                     TEST_BUCKET_PANIC_COUNTS.2.store(
-                                                                        local_pel_buckets.len(),
+                                                                        local_pel_buckets.len,
                                                                         Ordering::Release,
                                                                     );
                                                                     TEST_TLS_PANICKED_HERE
@@ -18085,7 +21329,7 @@ impl Life {
                                                                 let tc0 = if prof_xpbd { Some(std::time::Instant::now()) } else { None };
                                                                 has_crossed |= run_legged_oct(
                                                                     orgs8,
-                                                                    &b.jobs,
+                                                                    &local_leg_buckets.jobs[bi],
                                                                     start_rel,
                                                                     quad_scratch,
                                                                     &mut dg,
@@ -18095,35 +21339,41 @@ impl Life {
                                                                 if let Some(tc) = tc0 {
                                                                     flush_ns += tc.elapsed().as_nanos() as u64;
                                                                 }
-                                                                b.count = 0;
+                                                                local_leg_buckets.counts[bi] = 0;
                                                             }
-                                                        } else if local_leg_buckets.len() < 16 {
-                                                            let mut jobs = [GlobalLeggedJob::default(); 8];
-                                                            jobs[0] = job;
-                                                            local_leg_buckets.push(LegEmitBucket {
-                                                                key: job.key,
-                                                                sig: job.sig,
-                                                                count: 1,
-                                                                jobs,
-                                                            });
+                                                        } else if n_lb < 16 {
+                                                            local_leg_buckets.keys[n_lb] = job.key;
+                                                            local_leg_buckets.sigs[n_lb] = job.sig;
+                                                            local_leg_buckets.counts[n_lb] = 1;
+                                                            local_leg_buckets.jobs[n_lb][0] = job;
+                                                            local_leg_buckets.len = n_lb + 1;
                                                         } else {
                                                             chunk_out.leg_jobs.push(job);
                                                         }
                                                     }
                                                     LocalPass1Emit::Pel(job) => {
-                                                        if let Some(b) = local_pel_buckets
-                                                            .iter_mut()
-                                                            .find(|b| b.key == job.key && b.sig == job.sig)
-                                                        {
-                                                            let c = usize::from(b.count);
-                                                            b.jobs[c] = job;
-                                                            b.count = (c + 1) as u8;
+                                                        let n_pb = local_pel_buckets.len;
+                                                        let mut hit_bi = None;
+                                                        for bi in 0..n_pb {
+                                                            if local_pel_buckets.keys[bi] == job.key
+                                                                && local_pel_buckets.sigs[bi] == job.sig
+                                                            {
+                                                                hit_bi = Some(bi);
+                                                                break;
+                                                            }
+                                                        }
+                                                        if let Some(bi) = hit_bi {
+                                                            let c = usize::from(local_pel_buckets.counts[bi]);
+                                                            local_pel_buckets.jobs[bi][c] = job;
+                                                            let next_c = (c + 1) as u8;
+                                                            local_pel_buckets.counts[bi] = next_c;
                                                             if use_quad {
-                                                                if b.count == 4 {
-                                                                    let l0 = (b.jobs[0].org_idx as usize) - base_org_idx;
-                                                                    let l1 = (b.jobs[1].org_idx as usize) - base_org_idx;
-                                                                    let l2 = (b.jobs[2].org_idx as usize) - base_org_idx;
-                                                                    let l3 = (b.jobs[3].org_idx as usize) - base_org_idx;
+                                                                if next_c == 4 {
+                                                                    let b_jobs = &local_pel_buckets.jobs[bi];
+                                                                    let l0 = (b_jobs[0].org_idx as usize) - base_org_idx;
+                                                                    let l1 = (b_jobs[1].org_idx as usize) - base_org_idx;
+                                                                    let l2 = (b_jobs[2].org_idx as usize) - base_org_idx;
+                                                                    let l3 = (b_jobs[3].org_idx as usize) - base_org_idx;
                                                                     debug_assert!(l0 < l1 && l1 < l2 && l2 < l3 && l3 < n_chunk);
                                                                     // SAFETY: all 4 local indices are strictly ascending `< n_chunk`
                                                                     // within `org_chunk`, and `o` from `'org` is no longer live.
@@ -18143,7 +21393,7 @@ impl Life {
                                                                     let tc0 = if prof_xpbd { Some(std::time::Instant::now()) } else { None };
                                                                     has_crossed |= run_pelagic_quad(
                                                                         [o0, o1, o2, o3],
-                                                                        &b.jobs,
+                                                                        &local_pel_buckets.jobs[bi],
                                                                         start_rel,
                                                                         quad_scratch,
                                                                         &mut dg,
@@ -18153,11 +21403,14 @@ impl Life {
                                                                     if let Some(tc) = tc0 {
                                                                         flush_ns += tc.elapsed().as_nanos() as u64;
                                                                     }
-                                                                    b.count = 0;
+                                                                    local_pel_buckets.counts[bi] = 0;
                                                                 }
-                                                            } else if b.count == 2 {
-                                                                let p = [b.jobs[0], b.jobs[1]];
-                                                                b.count = 0;
+                                                            } else if next_c == 2 {
+                                                                let p = [
+                                                                    local_pel_buckets.jobs[bi][0],
+                                                                    local_pel_buckets.jobs[bi][1],
+                                                                ];
+                                                                local_pel_buckets.counts[bi] = 0;
                                                                 let l0 = (p[0].org_idx as usize) - base_org_idx;
                                                                 let l1 = (p[1].org_idx as usize) - base_org_idx;
                                                                 debug_assert!(l0 < l1 && l1 < n_chunk);
@@ -18185,15 +21438,12 @@ impl Life {
                                                                     flush_ns += tc.elapsed().as_nanos() as u64;
                                                                 }
                                                             }
-                                                        } else if local_pel_buckets.len() < 16 {
-                                                            let mut jobs = [GlobalPelagicJob::default(); 4];
-                                                            jobs[0] = job;
-                                                            local_pel_buckets.push(PelEmitBucket {
-                                                                key: job.key,
-                                                                sig: job.sig,
-                                                                count: 1,
-                                                                jobs,
-                                                            });
+                                                        } else if n_pb < 16 {
+                                                            local_pel_buckets.keys[n_pb] = job.key;
+                                                            local_pel_buckets.sigs[n_pb] = job.sig;
+                                                            local_pel_buckets.counts[n_pb] = 1;
+                                                            local_pel_buckets.jobs[n_pb][0] = job;
+                                                            local_pel_buckets.len = n_pb + 1;
                                                         } else {
                                                             chunk_out.pel_jobs.push(job);
                                                         }
@@ -18206,16 +21456,20 @@ impl Life {
                                             }
                                         }
                                         debug_assert_eq!(cpg_k, n_cpg);
-                                        for b in local_leg_buckets.drain(..) {
-                                            if b.count > 0 {
-                                                chunk_out.leg_jobs.extend_from_slice(&b.jobs[..usize::from(b.count)]);
+                                        for bi in 0..local_leg_buckets.len {
+                                            let c = usize::from(local_leg_buckets.counts[bi]);
+                                            if c > 0 {
+                                                chunk_out.leg_jobs.extend_from_slice(&local_leg_buckets.jobs[bi][..c]);
                                             }
                                         }
-                                        for b in local_pel_buckets.drain(..) {
-                                            if b.count > 0 {
-                                                chunk_out.pel_jobs.extend_from_slice(&b.jobs[..usize::from(b.count)]);
+                                        local_leg_buckets.len = 0;
+                                        for bi in 0..local_pel_buckets.len {
+                                            let c = usize::from(local_pel_buckets.counts[bi]);
+                                            if c > 0 {
+                                                chunk_out.pel_jobs.extend_from_slice(&local_pel_buckets.jobs[bi][..c]);
                                             }
                                         }
+                                        local_pel_buckets.len = 0;
                 if prof_xpbd {
                     accumulate_quad_prof(
                         chunk_prof,
@@ -18237,7 +21491,8 @@ impl Life {
                 debug_assert_eq!(has_crossed, org_chunk.iter().any(|o| o.step_crossed));
                 chunk_out.spent_uj = chunk_spent;
                 chunk_out.guard_deltas = dg;
-                chunk_out.has_land = has_land;
+                chunk_out.land_mask = land_mask;
+                chunk_out.has_land = land_mask != 0;
                 chunk_out.has_zero_bio = has_zero_bio;
                 chunk_out.has_crossed = has_crossed;
                 if let (Some(ref mut d), Some(tc)) = (local_diag.as_mut(), t_ch0) {
@@ -18423,6 +21678,8 @@ impl Life {
                     leg_buckets: &mut leg_buckets,
                     pel_buckets: &mut pel_buckets,
                     pass2_tasks: &mut pass2_tasks,
+                    p2_scatter_homes: &mut p2_scatter_homes,
+                    p2_scatter_tmp: &mut p2_scatter_tmp,
                     spent_uj: 0,
                     guard_deltas: [0; 3],
                     any_land: false,
@@ -18502,6 +21759,26 @@ impl Life {
                         }
                         None
                     };
+                    let claim_sticky_block = |cur: &[CachePaddedAtomicUsize; MAX_HOME_WORKERS],
+                                              hi: &[AtomicUsize; MAX_HOME_WORKERS],
+                                              w_id: usize,
+                                              home_blk: usize,
+                                              steal_blk: usize|
+                     -> Option<(usize, usize)> {
+                        let home = w_id % n_home;
+                        for d in 0..n_home {
+                            let v = if d == 0 { home } else { steal_victim(home, d) };
+                            let h = hi[v].load(Ordering::Relaxed);
+                            if cur[v].0.load(Ordering::Relaxed) < h {
+                                let blk = if d == 0 { home_blk } else { steal_blk }.max(1);
+                                let idx = cur[v].0.fetch_add(blk, Ordering::Relaxed);
+                                if idx < h {
+                                    return Some((idx, (idx + blk).min(h)));
+                                }
+                            }
+                        }
+                        None
+                    };
                     let n_flora_init = if has_flora && !base_uv.is_empty() {
                         sessile_flora.len().div_ceil(PAR_CHUNK_FLORA)
                     } else {
@@ -18536,9 +21813,6 @@ impl Life {
                     }
                     if use_cached_bk {
                         for w in 0..n_home {
-                            let rb = bk_cache.phase_run_bounds[cur_ph][w];
-                            sticky.bk_cur[w].0.store(rb.0, Ordering::Relaxed);
-                            sticky.bk_hi[w].store(rb.1, Ordering::Relaxed);
                             let hb = bk_cache.phase_p1_heavy_bounds[cur_ph][w];
                             sticky.p1_cur[w].0.store(hb.0, Ordering::Relaxed);
                             sticky.p1_hi[w].store(hb.1, Ordering::Relaxed);
@@ -18550,21 +21824,23 @@ impl Life {
                         p1_order.extend_from_slice(&bk_cache.phase_p1_order[cur_ph]);
                         merge_state.n_p1 = p1_order.len();
                     }
+                    if !use_cached_bk && n_orgs_p1 > 0 {
+                        bk_cache.org_keys.resize(n_orgs_p1, (0, 0));
+                    }
                     // Derive every raw pointer for this broadcast strictly AFTER all setup reads/writes.
                     let org_ptr_p1 = SyncOrgPtr(organisms.as_mut_ptr());
                     let org_const_ptr_bk = SyncConstOrgPtr(org_ptr_p1.0 as *const Organism);
                     let bk_cache_ptr = SyncMutPtr(core::ptr::addr_of_mut!(bk_cache));
+                    let bk_org_keys_ptr = SyncMutPtr(unsafe { (*bk_cache_ptr.as_ptr()).org_keys.as_mut_ptr() });
                     let flora_claimed = AtomicBool::new(!has_flora);
                     let bk_merge_done = CachePaddedAtomicBool(AtomicBool::new(false));
                     let bk_sorted_ok = CachePaddedAtomicBool(AtomicBool::new(true));
                     let diag_bk_opt_atomic = AtomicU64::new(0);
                     let stage_a_t0_ns = AtomicU64::new(u64::MAX);
                     let barrier0 = SpinBarrier::new();
-                    let barrier0b = SpinBarrier::new();
                     let p1_active = CachePaddedAtomicUsize(AtomicUsize::new(0));
                     let merge_done = CachePaddedAtomicBool(AtomicBool::new(false));
                     let barrier1 = SpinBarrier::new();
-                    let barrier2 = SpinBarrier::new();
                     let epoch_aborted = CachePaddedAtomicBool(AtomicBool::new(false));
                     let flora_ptr = SyncMutPtr(core::ptr::addr_of_mut!(*sessile_flora));
                     let sway_slot_ptr = SyncMutPtr(core::ptr::addr_of_mut!(sway_slot));
@@ -18589,12 +21865,10 @@ impl Life {
                         let n_threads = ctx.num_threads().max(1);
                         let mut abort_guard = EpochAbortGuard::new(
                             &epoch_aborted.0,
-                            [&barrier0, &barrier0b, &barrier1, &barrier2],
+                            [&barrier0, &barrier1],
                         );
                         let mut sense0 = 0usize;
-                        let mut sense0b = 0usize;
                         let mut sense1 = 0usize;
-                        let mut sense2 = 0usize;
                         let mut local_diag = if diag_p1 {
                             let mut d = P1WorkerDiag::default();
                             d.chunk_ns.reserve(16);
@@ -18606,7 +21880,7 @@ impl Life {
                             None
                         };
 
-                        // Stage 0: flora prep (first worker) + sticky CCX-local bookkeeping scan.
+                        // Stage 0: flora prep (first non-w0 worker when multi-threaded) + sticky CCX-local bookkeeping scan.
                         if use_cached_bk {
                             if w_id == 0 {
                                 // SAFETY: `cell_ranges` / `dirty_opt_cells` are exclusively accessed by `w_id == 0`
@@ -18624,7 +21898,7 @@ impl Life {
                                     dc_vec.push(c);
                                 }
                             }
-                            if !flora_claimed.swap(true, Ordering::AcqRel) {
+                            if (n_threads == 1 || w_id != 0) && !flora_claimed.swap(true, Ordering::AcqRel) {
                                 let sl = unsafe {
                                     (&mut *flora_ptr.as_ptr()).prepare_hot_sway(base_uv_ref, surge, DT)
                                 };
@@ -18634,47 +21908,54 @@ impl Life {
                             }
                             let cached_runs =
                                 unsafe { &(*bk_cache_ptr.as_ptr()).phase_runs[cur_ph] };
+                            let cached_keys = unsafe { &(*bk_cache_ptr.as_ptr()).org_keys };
                             let mut local_opt = 0u64;
-                            while let Some(ri) = claim_sticky(&sticky.bk_cur, &sticky.bk_hi, w_id) {
-                                let (_, os, oe) = cached_runs[ri];
-                                let os_u = os as usize;
-                                let len_u = (oe - os) as usize;
-                                // SAFETY: each `ri` in `cached_runs` owns a strictly disjoint `[os..oe)` cell run.
-                                let orgs_run = unsafe {
-                                    std::slice::from_raw_parts(org_const_ptr_bk.add_ptr(os_u), len_u)
+                            while let Some(ci) = claim_sticky(&sticky.bk_cur, &sticky.bk_hi, w_id) {
+                                let base = ci * PAR_CHUNK_BK;
+                                let n_loc = (n_orgs_p1 - base).min(PAR_CHUNK_BK);
+                                // SAFETY: `[base..base+n_loc]` is disjoint across dynamic chunk claims
+                                // and organisms are read-only until after `barrier0`.
+                                let orgs_v = unsafe {
+                                    std::slice::from_raw_parts(org_const_ptr_bk.add_ptr(base), n_loc)
                                 };
-                                let opt_run = unsafe {
-                                    std::slice::from_raw_parts_mut(opt_raw_ptr.add(os_u), len_u)
-                                };
-                                for k in 0..len_u {
-                                    opt_run[k] = build_opt_snap(&orgs_run[k]);
+                                let mut chunk_ok = true;
+                                for k in 0..n_loc {
+                                    let o = &orgs_v[k];
+                                    if (o.cell, o.id) != cached_keys[base + k]
+                                        || o.land.is_some()
+                                        || o.vocal_power_w > 0.0
+                                    {
+                                        chunk_ok = false;
+                                        break;
+                                    }
                                 }
-                                if diag_p1 {
-                                    local_opt += len_u as u64;
+                                if !chunk_ok {
+                                    bk_sorted_ok.0.store(false, Ordering::Release);
+                                    break;
+                                }
+                                let opt_v = unsafe {
+                                    std::slice::from_raw_parts_mut(opt_raw_ptr.add(base), n_loc)
+                                };
+                                let end = base + n_loc;
+                                let mut rc = cached_runs.partition_point(|r| (r.2 as usize) <= base);
+                                while let Some(&(_, os_u32, oe_u32)) = cached_runs.get(rc) {
+                                    let os = os_u32 as usize;
+                                    if os >= end {
+                                        break;
+                                    }
+                                    let s = os.max(base);
+                                    let e = (oe_u32 as usize).min(end);
+                                    for idx in s..e {
+                                        opt_v[idx - base] = build_opt_snap(&orgs_v[idx - base]);
+                                    }
+                                    if diag_p1 {
+                                        local_opt += (e - s) as u64;
+                                    }
+                                    rc += 1;
                                 }
                             }
                             if diag_p1 && local_opt > 0 {
                                 diag_bk_opt_atomic.fetch_add(local_opt, Ordering::Relaxed);
-                            }
-                            let vs = (w_id * n_orgs_p1) / n_threads;
-                            let ve = ((w_id + 1) * n_orgs_p1) / n_threads;
-                            if vs < ve {
-                                // SAFETY: `cached_keys` has length `n_orgs_p1`, `orgs_v` covers disjoint
-                                // worker slice `[vs..ve)`, and organisms are read-only until after `barrier0`.
-                                let cached_keys = unsafe { &(*bk_cache_ptr.as_ptr()).org_keys };
-                                let orgs_v = unsafe {
-                                    std::slice::from_raw_parts(org_const_ptr_bk.add_ptr(vs), ve - vs)
-                                };
-                                for k in 0..(ve - vs) {
-                                    let o = &orgs_v[k];
-                                    if (o.cell, o.id) != cached_keys[vs + k]
-                                        || o.land.is_some()
-                                        || o.vocal_power_w > 0.0
-                                    {
-                                        bk_sorted_ok.0.store(false, Ordering::Release);
-                                        break;
-                                    }
-                                }
                             }
                             if !barrier0.wait(n_threads, &mut sense0) {
                                 return;
@@ -18699,6 +21980,9 @@ impl Life {
                                 };
                                 let sum_out = unsafe { &mut *p1_chunks_ptr.add(ci) };
                                 let em_chunk = unsafe { &mut *p1_em_ptr.add(ci) };
+                                let keys_chunk = unsafe {
+                                    std::slice::from_raw_parts_mut(bk_org_keys_ptr.add(base), n_loc)
+                                };
                                 bk_scan_chunk(
                                     ci,
                                     ochunk,
@@ -18709,6 +21993,7 @@ impl Life {
                                     diag_p1,
                                     fuse_vab_xpbd,
                                     true,
+                                    Some(keys_chunk),
                                 );
                             }
                             if !barrier0.wait(n_threads, &mut sense0) {
@@ -18768,7 +22053,7 @@ impl Life {
                                             em_ref,
                                             &mut *p1_order_vec_ptr.as_ptr(),
                                             &mut *split_slots_vec_ptr.as_ptr(),
-                                            Some((&mut *bk_cache_ptr.as_ptr(), n_home)),
+                                            Some((&mut *bk_cache_ptr.as_ptr(), n_home, true)),
                                         )
                                     };
                                     let p1_vec = unsafe { &mut *p1_order_vec_ptr.as_ptr() };
@@ -18828,7 +22113,7 @@ impl Life {
                             } else {
                                 let sway_stage0 = unsafe { *sway_slot_ptr.as_ptr() };
                                 while !bk_merge_done.0.load(Ordering::Acquire)
-                                    && !epoch_aborted.0.load(Ordering::Relaxed)
+                                    && !epoch_aborted.0.load(Ordering::Acquire)
                                 {
                                     let Some(f_i) = claim_sticky(&sticky.fl_cur, &sticky.fl_hi, w_id) else {
                                         break;
@@ -18839,9 +22124,9 @@ impl Life {
                                         d.flora_ns += tf.elapsed().as_nanos() as u64;
                                     }
                                 }
-                            }
-                            if !barrier0b.wait(n_threads, &mut sense0b) {
-                                return;
+                                if !wait_published_or_abort(&bk_merge_done.0, &epoch_aborted.0) {
+                                    return;
+                                }
                             }
                         }
 
@@ -18879,14 +22164,6 @@ impl Life {
 
                         let completed = QUAD_AVX2_SCRATCH.with(|cell| -> bool {
                             let mut qs_guard = cell.borrow_mut();
-                            let tls = qs_guard.get_or_insert_with(|| Phase5TlsScratch {
-                                quad: mechanics::QuadAvx2Scratch::new_boxed(),
-                                start_rel: Box::new(StartRelChunkScratch::default()),
-                                local_leg_buckets: Vec::with_capacity(16),
-                                local_pel_buckets: Vec::with_capacity(16),
-                            });
-                            tls.quad.set_prof_enabled(false);
-
                             let mut marked_active = false;
                             let mut heavy_done = false;
                             #[cfg(test)]
@@ -18923,6 +22200,7 @@ impl Life {
                                 if take_test_p1_panic(life_addr, TestPanicSite::Block1Entry) {
                                     trigger_test_sysv64_panic();
                                 }
+                                let tls = qs_guard.get_or_insert_with(|| Phase5TlsScratch::new(false));
                                 run_p1_chunk(org_ptr_p1, snaps, task, tls, &mut local_diag);
                                 if let Some(ref mut d) = local_diag {
                                     d.last_chunk_rank = item as u32;
@@ -18970,6 +22248,8 @@ impl Life {
                                         leg_scalars,
                                         pel_scalars,
                                         pass2_tasks,
+                                        p2_scatter_homes,
+                                        p2_scatter_tmp,
                                         ..
                                     } = ms_mut;
                                     let home_of_p2 = |task: Pass2Task| -> usize {
@@ -18993,39 +22273,60 @@ impl Life {
                                     let scatter_p2_tier = |slice: &mut [Pass2Task],
                                                            base_off: usize,
                                                            cur: &[CachePaddedAtomicUsize; MAX_HOME_WORKERS],
-                                                           hi: &[AtomicUsize; MAX_HOME_WORKERS]| {
+                                                           hi: &[AtomicUsize; MAX_HOME_WORKERS],
+                                                           homes_buf: &mut Vec<u8>,
+                                                           tmp_buf: &mut Vec<Pass2Task>| {
                                         if slice.is_empty() {
                                             return;
                                         }
                                         let mut counts = [0usize; MAX_HOME_WORKERS];
-                                        for &t in slice.iter() {
-                                            counts[home_of_p2(t)] += 1;
-                                        }
-                                        let mut offs = [0usize; MAX_HOME_WORKERS];
-                                        let mut acc_off = 0usize;
-                                        for w in 0..n_home {
-                                            offs[w] = acc_off;
-                                            cur[w].0.store(base_off + acc_off, Ordering::Relaxed);
-                                            acc_off += counts[w];
-                                            hi[w].store(base_off + acc_off, Ordering::Relaxed);
-                                        }
-                                        debug_assert_eq!(acc_off, slice.len());
                                         if slice.len() <= 256 {
-                                            let mut tmp = [Pass2Task::LegScalar(0); 256];
-                                            for &t in slice.iter() {
+                                            let mut homes = [0u8; 256];
+                                            for (i, &t) in slice.iter().enumerate() {
                                                 let hw = home_of_p2(t);
+                                                homes[i] = hw as u8;
+                                                counts[hw] += 1;
+                                            }
+                                            let mut offs = [0usize; MAX_HOME_WORKERS];
+                                            let mut acc_off = 0usize;
+                                            for w in 0..n_home {
+                                                offs[w] = acc_off;
+                                                cur[w].0.store(base_off + acc_off, Ordering::Relaxed);
+                                                acc_off += counts[w];
+                                                hi[w].store(base_off + acc_off, Ordering::Relaxed);
+                                            }
+                                            debug_assert_eq!(acc_off, slice.len());
+                                            let mut tmp = [Pass2Task::LegScalar(0); 256];
+                                            for (i, &t) in slice.iter().enumerate() {
+                                                let hw = usize::from(homes[i]);
                                                 tmp[offs[hw]] = t;
                                                 offs[hw] += 1;
                                             }
                                             slice.copy_from_slice(&tmp[..slice.len()]);
                                         } else {
-                                            let mut tmp = vec![Pass2Task::LegScalar(0); slice.len()];
+                                            homes_buf.clear();
                                             for &t in slice.iter() {
                                                 let hw = home_of_p2(t);
-                                                tmp[offs[hw]] = t;
+                                                homes_buf.push(hw as u8);
+                                                counts[hw] += 1;
+                                            }
+                                            let mut offs = [0usize; MAX_HOME_WORKERS];
+                                            let mut acc_off = 0usize;
+                                            for w in 0..n_home {
+                                                offs[w] = acc_off;
+                                                cur[w].0.store(base_off + acc_off, Ordering::Relaxed);
+                                                acc_off += counts[w];
+                                                hi[w].store(base_off + acc_off, Ordering::Relaxed);
+                                            }
+                                            debug_assert_eq!(acc_off, slice.len());
+                                            tmp_buf.clear();
+                                            tmp_buf.resize(slice.len(), Pass2Task::LegScalar(0));
+                                            for (i, &t) in slice.iter().enumerate() {
+                                                let hw = usize::from(homes_buf[i]);
+                                                tmp_buf[offs[hw]] = t;
                                                 offs[hw] += 1;
                                             }
-                                            slice.copy_from_slice(&tmp[..slice.len()]);
+                                            slice.copy_from_slice(&tmp_buf[..slice.len()]);
                                         }
                                     };
                                     scatter_p2_tier(
@@ -19033,18 +22334,22 @@ impl Life {
                                         0,
                                         &sticky.p2_cur,
                                         &sticky.p2_hi,
+                                        p2_scatter_homes,
+                                        p2_scatter_tmp,
                                     );
                                     scatter_p2_tier(
                                         &mut pass2_tasks[p2_heavy_len..n_p2],
                                         p2_heavy_len,
                                         &sticky.p2_tail_cur,
                                         &sticky.p2_tail_hi,
+                                        p2_scatter_homes,
+                                        p2_scatter_tmp,
                                     );
                                 }
                                 merge_done.0.store(true, Ordering::Release);
                             } else {
                                 while !merge_done.0.load(Ordering::Acquire)
-                                    && !epoch_aborted.0.load(Ordering::Relaxed)
+                                    && !epoch_aborted.0.load(Ordering::Acquire)
                                 {
                                     let Some(f_i) = claim_sticky(&sticky.fl_cur, &sticky.fl_hi, w_id) else {
                                         break;
@@ -19055,14 +22360,13 @@ impl Life {
                                         d.flora_ns += tf.elapsed().as_nanos() as u64;
                                     }
                                 }
-                            }
-
-                            let t_b2 = if diag_p1 { Some(std::time::Instant::now()) } else { None };
-                            if !barrier2.wait(n_threads, &mut sense2) {
-                                return false;
-                            }
-                            if let (Some(ref mut d), Some(tb)) = (&mut local_diag, t_b2) {
-                                d.b2_wait_ns = tb.elapsed().as_nanos() as u64;
+                                let t_b2 = if diag_p1 { Some(std::time::Instant::now()) } else { None };
+                                if !wait_published_or_abort(&merge_done.0, &epoch_aborted.0) {
+                                    return false;
+                                }
+                                if let (Some(ref mut d), Some(tb)) = (&mut local_diag, t_b2) {
+                                    d.b2_wait_ns = tb.elapsed().as_nanos() as u64;
+                                }
                             }
 
                             let ms_ref = unsafe { &*merge_ptr.as_ptr() };
@@ -19071,20 +22375,20 @@ impl Life {
                             } else {
                                 None
                             };
-                            let mut p2_heavy_done = false;
                             let mut p2_ran = false;
-                            while let Some(ti) = if !p2_heavy_done {
-                                if let Some(i) = claim_sticky(&sticky.p2_cur, &sticky.p2_hi, w_id) {
-                                    Some(i)
-                                } else {
-                                    p2_heavy_done = true;
-                                    claim_sticky(&sticky.p2_tail_cur, &sticky.p2_tail_hi, w_id)
-                                }
-                            } else {
-                                claim_sticky(&sticky.p2_tail_cur, &sticky.p2_tail_hi, w_id)
-                            } {
+                            while let Some(ti) = claim_sticky(&sticky.p2_cur, &sticky.p2_hi, w_id) {
                                 p2_ran = true;
+                                let tls = qs_guard.get_or_insert_with(|| Phase5TlsScratch::new(false));
                                 run_p2_task(org_ptr_p1, ti, ms_ref, tls, &mut acc, None);
+                            }
+                            while let Some((ti_s, ti_e)) =
+                                claim_sticky_block(&sticky.p2_tail_cur, &sticky.p2_tail_hi, w_id, 4, 2)
+                            {
+                                p2_ran = true;
+                                let tls = qs_guard.get_or_insert_with(|| Phase5TlsScratch::new(false));
+                                for ti in ti_s..ti_e {
+                                    run_p2_task(org_ptr_p1, ti, ms_ref, tls, &mut acc, None);
+                                }
                             }
                             if p2_ran {
                                 if let Some(tw) = t_p2w {
@@ -19118,13 +22422,15 @@ impl Life {
                         n_p1_final = merge_state.n_p1;
                     } else {
                         Self::sort_organisms_canonical_slices(organisms, sort_keys, sort_buf);
+                        bk_cache.org_keys.resize(n_orgs_p1, (0, 0));
                         organisms
                             .par_chunks(PAR_CHUNK_BK)
                             .zip(opt_snaps.par_chunks_mut(PAR_CHUNK_BK))
                             .zip(p1_chunks[..n_bk_chunks].par_iter_mut())
                             .zip(p1_em[..n_bk_chunks].par_iter_mut())
+                            .zip(bk_cache.org_keys[..n_orgs_p1].par_chunks_mut(PAR_CHUNK_BK))
                             .enumerate()
-                            .for_each(|(ci, (((ochunk, oschunk), sum_out), em_chunk))| {
+                            .for_each(|(ci, ((((ochunk, oschunk), sum_out), em_chunk), keys_chunk))| {
                                 bk_scan_chunk(
                                     ci,
                                     ochunk,
@@ -19135,6 +22441,7 @@ impl Life {
                                     diag_p1,
                                     fuse_vab_xpbd,
                                     false,
+                                    Some(keys_chunk),
                                 );
                             });
                         diag_bk_opt_fused = run_bk_merge(
@@ -19156,7 +22463,7 @@ impl Life {
                             &p1_em,
                             &mut p1_order,
                             &mut p1_split_slots,
-                            Some((&mut bk_cache, n_home)),
+                            Some((&mut bk_cache, n_home, true)),
                         )
                         .0;
                         let n_p1_act = p1_order.len();
@@ -19202,14 +22509,7 @@ impl Life {
 
                             let completed = QUAD_AVX2_SCRATCH.with(|cell| -> bool {
                                 let mut qs_guard = cell.borrow_mut();
-                                let tls = qs_guard.get_or_insert_with(|| Phase5TlsScratch {
-                                    quad: mechanics::QuadAvx2Scratch::new_boxed(),
-                                    start_rel: Box::new(StartRelChunkScratch::default()),
-                                    local_leg_buckets: Vec::with_capacity(16),
-                                    local_pel_buckets: Vec::with_capacity(16),
-                                });
-                                tls.quad.set_prof_enabled(false);
-
+                                let tls = qs_guard.get_or_insert_with(|| Phase5TlsScratch::new(false));
                                 let mut marked_active = false;
                                 loop {
                                     let item = next_p1_fb.0.fetch_add(1, Ordering::Relaxed);
@@ -19379,13 +22679,7 @@ impl Life {
 
                             let completed = QUAD_AVX2_SCRATCH.with(|cell| -> bool {
                                 let mut qs_guard = cell.borrow_mut();
-                                let tls = qs_guard.get_or_insert_with(|| Phase5TlsScratch {
-                                    quad: mechanics::QuadAvx2Scratch::new_boxed(),
-                                    start_rel: Box::new(StartRelChunkScratch::default()),
-                                    local_leg_buckets: Vec::with_capacity(16),
-                                    local_pel_buckets: Vec::with_capacity(16),
-                                });
-                                tls.quad.set_prof_enabled(false);
+                                let tls = qs_guard.get_or_insert_with(|| Phase5TlsScratch::new(false));
 
                                 // Stage A: Pass 1 strict LPT chunks + 128-flora tail overlap while p1_active > 0.
                                 let mut marked_active = false;
@@ -19562,12 +22856,7 @@ impl Life {
                                 let mut recorded_p1_end = false;
                                 QUAD_AVX2_SCRATCH.with(|cell| {
                                     let mut qs_guard = cell.borrow_mut();
-                                    let tls = qs_guard.get_or_insert_with(|| Phase5TlsScratch {
-                                        quad: mechanics::QuadAvx2Scratch::new_boxed(),
-                                        start_rel: Box::new(StartRelChunkScratch::default()),
-                                        local_leg_buckets: Vec::with_capacity(16),
-                                        local_pel_buckets: Vec::with_capacity(16),
-                                    });
+                                    let tls = qs_guard.get_or_insert_with(|| Phase5TlsScratch::new(prof_xpbd));
                                     tls.quad.set_prof_enabled(prof_xpbd);
                                     loop {
                                         let item = next_item.fetch_add(1, Ordering::Relaxed);
@@ -19653,12 +22942,7 @@ impl Life {
                                 };
                                 QUAD_AVX2_SCRATCH.with(|cell| {
                                     let mut qs_guard = cell.borrow_mut();
-                                    let tls = qs_guard.get_or_insert_with(|| Phase5TlsScratch {
-                                        quad: mechanics::QuadAvx2Scratch::new_boxed(),
-                                        start_rel: Box::new(StartRelChunkScratch::default()),
-                                        local_leg_buckets: Vec::with_capacity(16),
-                                        local_pel_buckets: Vec::with_capacity(16),
-                                    });
+                                    let tls = qs_guard.get_or_insert_with(|| Phase5TlsScratch::new(prof_xpbd));
                                     tls.quad.set_prof_enabled(prof_xpbd);
                                     let (bf0, gf0, hc0, dc0, oct0, lon0, lof0, hm0, hcp0, hcg0) =
                                         if prof_xpbd {
@@ -19950,6 +23234,7 @@ impl Life {
             }
             }
             any_land = local_any_land;
+            p5_n_p1_final = n_p1_final;
             self.has_land_hint = Some(any_land);
             any_zero_bio = local_any_zero_bio;
             any_crossed = local_any_crossed_p2;
@@ -19973,6 +23258,8 @@ impl Life {
             self.scratch_p5_leg_buckets = leg_buckets;
             self.scratch_p5_pel_buckets = pel_buckets;
             self.scratch_p5_pass2_tasks = pass2_tasks;
+            self.scratch_p2_scatter_homes = p2_scatter_homes;
+            self.scratch_p2_scatter_tmp = p2_scatter_tmp;
             self.scratch_p5b_claims = p5b_claims;
             self.scratch_drift_speed = drift_speeds;
             self.scratch_base_uv = base_uv;
@@ -20090,6 +23377,7 @@ impl Life {
         self.scratch_em = em_snaps;
         self.scratch_em_ranges = em_ranges;
         self.scratch_costs = costs;
+        self.scratch_det_uniform_cache = det_uniform_cache;
         self.scratch_active_brains = active_brains;
         self.scratch_par_col = par_col;
         self.scratch_par_grad = par_grad;
@@ -20104,116 +23392,131 @@ impl Life {
             // Step terrestrial fixtures every tick (exact hydration, air respiration, contact gait).
             let mut land_dead = false;
             if any_land {
-                for o in &mut self.organisms {
-                    let Some(state) = &mut o.land else { continue };
-                    let old_bio = o.biomass;
-                    let (cause, spent, oxidized) =
-                        state.step(&mut o.biomass, &mut o.atp_uj, &o.expr, ledger);
-                    if oxidized > 0 && old_bio > 0 {
-                        let source = (o.autotrophic_stock / old_bio as f64).clamp(0.0, 1.0)
-                            * oxidized as f64;
-                        o.autotrophic_stock =
-                            (o.autotrophic_stock - source).clamp(0.0, o.biomass.max(0) as f64);
-                        self.autotrophic_respired += source;
-                    } else {
-                        o.autotrophic_stock =
-                            o.autotrophic_stock.clamp(0.0, o.biomass.max(0) as f64);
-                    }
-                    o.oxidized += oxidized as u64;
-                    self.respired += oxidized as u64;
-                    self.spent_uj += spent as i128;
-                    self.respiratory_heat_uj += land::heat(oxidized);
-                    o.position[0] = state.displacement_m;
-                    o.brain.last_sense.temperature_k = state.temperature_k;
-                    o.brain.last_sense.reserves = o.atp_uj as f64 / RESPIRATORY_YIELD_UJ as f64;
-                    o.strain = (state.gait.separation_m / state.gait.length_m) - 1.0;
-                    // Keep the 3D articulated walking limbs live in `o.mechanics` for rendering/inspection
-                    // without altering `LandState`'s exact analytical water-loss trajectory.
-                    if o.mechanics.pos.len() >= 5 {
-                        let cell_env = &cells[o.cell % CELLS];
-                        let gz = cell_env.elevation_m;
-                        if gz.is_finite() {
-                            let _xpbd = tracing::trace_span!("xpbd").entered();
-                            let amp = (2.0 * o.expr.muscle).min(1.0);
-                            let n_act = o.mechanics.pos.len().min(o.graph.nodes.len()).min(MAX_NODES);
-                            if mechanics::has_active_webs(&o.graph, n_act) {
-                                let land_env = StepEnv {
-                                    water: MediumProps {
-                                        mu: cell_env.water_viscosity_pas.max(0.0),
-                                        ..MediumProps::water()
-                                    },
-                                    air: MediumProps::air(0.6),
-                                    sea_level_m: if cell_env.sea_level_m.is_finite() {
-                                        cell_env.sea_level_m.min(gz - 1.0)
-                                    } else {
-                                        gz - 1.0
-                                    },
-                                    ground_z_m: gz,
-                                    ground_mu: 0.8,
-                                    gravity_ms2: 9.81,
-                                    current: [0.0; 3],
-                                    wind: [0.0; 3],
-                                };
-                                let mut acts = [0.0f64; MAX_NODES];
-                                for k in 0..n_act {
-                                    acts[k] = (amp * libm::sin(state.gait.phase + 0.7 * k as f64))
-                                        .clamp(-1.0, 1.0);
+                let mut land_chunks = std::mem::take(&mut self.scratch_land_chunks);
+                land_chunks.clear();
+                land_chunks.extend(
+                    self.scratch_p5_pass1[..p5_n_p1_final]
+                        .iter()
+                        .filter(|p1| p1.land_mask != 0)
+                        .map(|p1| (p1.base_org_idx, p1.land_mask)),
+                );
+                land_chunks.sort_unstable_by_key(|&(b, _)| b);
+                for &(base, mut mask) in &land_chunks {
+                    while mask != 0 {
+                        let tz = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let o = &mut self.organisms[base as usize + tz];
+                        let Some(state) = &mut o.land else { continue };
+                        let old_bio = o.biomass;
+                        let (cause, spent, oxidized) =
+                            state.step(&mut o.biomass, &mut o.atp_uj, &o.expr, ledger);
+                        if oxidized > 0 && old_bio > 0 {
+                            let source = (o.autotrophic_stock / old_bio as f64).clamp(0.0, 1.0)
+                                * oxidized as f64;
+                            o.autotrophic_stock =
+                                (o.autotrophic_stock - source).clamp(0.0, o.biomass.max(0) as f64);
+                            self.autotrophic_respired += source;
+                        } else {
+                            o.autotrophic_stock =
+                                o.autotrophic_stock.clamp(0.0, o.biomass.max(0) as f64);
+                        }
+                        o.oxidized += oxidized as u64;
+                        self.respired += oxidized as u64;
+                        self.spent_uj += spent as i128;
+                        self.respiratory_heat_uj += land::heat(oxidized);
+                        o.position[0] = state.displacement_m;
+                        o.brain.last_sense.temperature_k = state.temperature_k;
+                        o.brain.last_sense.reserves = o.atp_uj as f64 / RESPIRATORY_YIELD_UJ as f64;
+                        o.strain = (state.gait.separation_m / state.gait.length_m) - 1.0;
+                        // Keep the 3D articulated walking limbs live in `o.mechanics` for rendering/inspection
+                        // without altering `LandState`'s exact analytical water-loss trajectory.
+                        if o.mechanics.pos.len() >= 5 {
+                            let cell_env = &cells[o.cell % CELLS];
+                            let gz = cell_env.elevation_m;
+                            if gz.is_finite() {
+                                let _xpbd = tracing::trace_span!("xpbd").entered();
+                                let amp = (2.0 * o.expr.muscle).min(1.0);
+                                let n_act = o.mechanics.pos.len().min(o.graph.nodes.len()).min(MAX_NODES);
+                                if mechanics::has_active_webs(&o.graph, n_act) {
+                                    let land_env = StepEnv {
+                                        water: MediumProps {
+                                            mu: cell_env.water_viscosity_pas.max(0.0),
+                                            ..MediumProps::water()
+                                        },
+                                        air: MediumProps::air(0.6),
+                                        sea_level_m: if cell_env.sea_level_m.is_finite() {
+                                            cell_env.sea_level_m.min(gz - 1.0)
+                                        } else {
+                                            gz - 1.0
+                                        },
+                                        ground_z_m: gz,
+                                        ground_mu: 0.8,
+                                        gravity_ms2: 9.81,
+                                        current: [0.0; 3],
+                                        wind: [0.0; 3],
+                                    };
+                                    let mut acts = [0.0f64; MAX_NODES];
+                                    for k in 0..n_act {
+                                        acts[k] = (amp * libm::sin(state.gait.phase + 0.7 * k as f64))
+                                            .clamp(-1.0, 1.0);
+                                    }
+                                    o.mechanics
+                                        .step_3d_driven(&o.graph, &acts[..n_act], 0.0, &land_env);
+                                } else {
+                                    o.mechanics
+                                        .step_legged_3d(&o.graph, state.gait.phase, amp, 0.8, 9.81, gz);
                                 }
-                                o.mechanics
-                                    .step_3d_driven(&o.graph, &acts[..n_act], 0.0, &land_env);
-                            } else {
-                                o.mechanics
-                                    .step_legged_3d(&o.graph, state.gait.phase, amp, 0.8, 9.81, gz);
+                                let mc = o.mechanics.center();
+                                o.mechanics.translate([state.displacement_m - mc[0], o.position[1] - mc[1], 0.0]);
+                                o.position[2] = mc[2];
                             }
-                            let mc = o.mechanics.center();
-                            o.mechanics.translate([state.displacement_m - mc[0], o.position[1] - mc[1], 0.0]);
-                            o.position[2] = mc[2];
+                        }
+                        if let Some(cause) = cause {
+                            let land_water = state.water_umol;
+                            state.water_umol = 0;
+                            let dead_origin = (o.position, o.carcass_density_kg_m3());
+                            ledger
+                                .transfer(Pool::Living, Pool::Detritus, Species::Organic, o.biomass)
+                                .expect("land organic partition");
+                            ledger
+                                .transfer(Pool::Living, Pool::Fresh, Species::Water, land_water)
+                                .expect("land water partition");
+                            Self::add_bed_detritus_in_place(
+                                &mut self.cell_detritus,
+                                &self.cell_pom,
+                                &mut self.cell_labile,
+                                &mut self.cell_labile_patches,
+                                o.cell % CELLS,
+                                o.biomass,
+                            );
+                            self.labile_grad_dirty = true;
+                            self.pending_death_origins.insert(o.id, dead_origin);
+                            Self::push_death_in_place(
+                                &mut self.recent_deaths,
+                                &mut self.pending_deaths,
+                                DeathRecord {
+                                    tick,
+                                    id: o.id,
+                                    cell: o.cell,
+                                    cause,
+                                    biomass: o.biomass,
+                                    mineral_fraction: outer_mineral_mass_fraction_active(&o.graph, o.nodes),
+                                    fossil: o.fossil_summary(tick, false),
+                                    fixed: o.fixed,
+                                    ingested: o.ingested,
+                                    oxidized: o.oxidized,
+                                    fermented: o.fermented,
+                                },
+                            );
+                            self.deaths += 1;
+                            self.spent_uj += i128::from(o.atp_uj);
+                            o.atp_uj = 0;
+                            o.biomass = 0;
+                            land_dead = true;
                         }
                     }
-                    if let Some(cause) = cause {
-                        let land_water = state.water_umol;
-                        state.water_umol = 0;
-                        let dead_origin = (o.position, o.carcass_density_kg_m3());
-                        ledger
-                            .transfer(Pool::Living, Pool::Detritus, Species::Organic, o.biomass)
-                            .expect("land organic partition");
-                        ledger
-                            .transfer(Pool::Living, Pool::Fresh, Species::Water, land_water)
-                            .expect("land water partition");
-                        Self::add_bed_detritus_in_place(
-                            &mut self.cell_detritus,
-                            &self.cell_pom,
-                            &mut self.cell_labile,
-                            &mut self.cell_labile_patches,
-                            o.cell % CELLS,
-                            o.biomass,
-                        );
-                        self.labile_grad_dirty = true;
-                        self.pending_death_origins.insert(o.id, dead_origin);
-                        Self::push_death_in_place(
-                            &mut self.recent_deaths,
-                            &mut self.pending_deaths,
-                            DeathRecord {
-                                tick,
-                                id: o.id,
-                                cell: o.cell,
-                                cause,
-                                biomass: o.biomass,
-                                mineral_fraction: outer_mineral_mass_fraction_active(&o.graph, o.nodes),
-                                fossil: o.fossil_summary(tick, false),
-                                fixed: o.fixed,
-                                ingested: o.ingested,
-                                oxidized: o.oxidized,
-                                fermented: o.fermented,
-                            },
-                        );
-                        self.deaths += 1;
-                        self.spent_uj += i128::from(o.atp_uj);
-                        o.atp_uj = 0;
-                        o.biomass = 0;
-                        land_dead = true;
-                    }
                 }
+                self.scratch_land_chunks = land_chunks;
             }
             if any_zero_bio || land_dead {
                 self.organisms.retain(|o| o.biomass > 0);
@@ -20338,6 +23641,7 @@ impl Life {
             }
         }
         let sg = geo_sphere();
+        let p2_eps = self.effective_p2_spatial_eps();
         let l1_mix = tracing::trace_span!("l1_flux").entered();
 
         if self.cell_detritus.len() != CELLS {
@@ -20366,6 +23670,7 @@ impl Life {
             }
             let cell_u_shear = &self.cell_u_shear;
             let seed = self.seed;
+            let disable_p1 = self.disable_p1_interface_mix;
             const DT_MIX: f64 = 8.0 * DT;
             let _l1v = tracing::trace_span!("l1_visser").entered();
             self.organisms.par_chunks_mut(PAR_CHUNK).for_each(|chunk| {
@@ -20388,10 +23693,16 @@ impl Life {
                     if u_shear <= 1e-9 {
                         continue;
                     }
-                    let (z_min, z_max) = if !o.mechanics.pos.is_empty() {
-                        let n_m = o.mechanics.pos.len().min(o.mechanics.radii.len());
-                        let mut lo_off = f64::INFINITY;
-                        let mut hi_off = f64::NEG_INFINITY;
+                    if !o.position[2].is_finite() {
+                        continue;
+                    }
+                    let mut lo_off = f64::INFINITY;
+                    let mut hi_off = f64::NEG_INFINITY;
+                    let mut root_r_p = 0.0f64;
+                    let has_mech_nodes = !o.mechanics.pos.is_empty() && !o.mechanics.radii.is_empty();
+                    let n_nodes: usize;
+                    if has_mech_nodes {
+                        let n_m = o.mechanics.pos.len().min(o.mechanics.radii.len()).min(MAX_NODES);
                         for k in 0..n_m {
                             let rk = o.mechanics.radii[k];
                             let dz_k = o.mechanics.pos[k][2] - o.position[2];
@@ -20402,63 +23713,129 @@ impl Life {
                                 hi_off = dz_k + rk;
                             }
                         }
-                        if !o.position[2].is_finite()
-                            || (0..n_m).any(|k| {
-                                !mechanics::node_fully_submerged(
+                        n_nodes = n_m;
+                    } else {
+                        root_r_p = o.root_r_p_fast();
+                        n_nodes = 1;
+                        lo_off = -root_r_p;
+                        hi_off = root_r_p;
+                    }
+                    let z_min = env_c.elevation_m - lo_off;
+                    let z_sub_max = env_c.sea_level_m - hi_off;
+                    let mut z_new = o.position[2];
+                    if disable_p1 {
+                        let submerged_all = if has_mech_nodes {
+                            let n_m = o.mechanics.pos.len().min(o.mechanics.radii.len());
+                            (0..n_m).all(|k| {
+                                mechanics::node_fully_submerged(
                                     o.mechanics.pos[k][2],
                                     o.mechanics.radii[k],
                                     env_c.sea_level_m,
                                 )
                             })
+                        } else {
+                            mechanics::node_fully_submerged(o.position[2], root_r_p, env_c.sea_level_m)
+                        };
+                        if !submerged_all
+                            || o.position[2] > z_sub_max
+                            || !z_min.is_finite()
+                            || !z_sub_max.is_finite()
+                            || z_sub_max <= z_min + 1e-6
                         {
                             continue;
                         }
-                        (env_c.elevation_m - lo_off, env_c.sea_level_m - hi_off)
-                    } else {
-                        let r_p = o.root_r_p_fast();
-                        if !o.position[2].is_finite()
-                            || !mechanics::node_fully_submerged(
-                                o.position[2],
-                                r_p,
-                                env_c.sea_level_m,
-                            )
-                        {
-                            continue;
-                        }
-                        (env_c.elevation_m + r_p, env_c.sea_level_m - r_p)
-                    };
-                    if o.position[2] > z_max {
-                        continue;
-                    }
-                    if !z_min.is_finite() || !z_max.is_finite() || z_max <= z_min + 1e-6 {
-                        continue;
-                    }
-                    let mut z_new = o.position[2];
-                    if z_new - z_min < 0.30 {
-                        let dt_sub = DT_MIX * 0.25;
-                        for sub_key in [91u64, 92, 93, 94] {
-                            let r_u = unit(draw(seed, tick, o.id, sub_key));
+                        if z_new - z_min < 0.30 {
+                            let dt_sub = DT_MIX * 0.25;
+                            for sub_key in [91u64, 92, 93, 94] {
+                                let r_u = unit(draw(seed, tick, o.id, sub_key));
+                                z_new = visser_vertical_mix_step(
+                                    z_new,
+                                    z_min,
+                                    z_sub_max,
+                                    env_c.sea_level_m,
+                                    u_shear,
+                                    dt_sub,
+                                    r_u,
+                                );
+                            }
+                        } else {
+                            let r_u = unit(draw(seed, tick, o.id, 91));
                             z_new = visser_vertical_mix_step(
                                 z_new,
                                 z_min,
-                                z_max,
+                                z_sub_max,
                                 env_c.sea_level_m,
                                 u_shear,
-                                dt_sub,
+                                DT_MIX,
                                 r_u,
                             );
                         }
                     } else {
-                        let r_u = unit(draw(seed, tick, o.id, 91));
-                        z_new = visser_vertical_mix_step(
-                            z_new,
-                            z_min,
-                            z_max,
-                            env_c.sea_level_m,
-                            u_shear,
-                            DT_MIX,
-                            r_u,
-                        );
+                        let z_upper = env_c.sea_level_m - lo_off;
+                        if !z_min.is_finite()
+                            || !z_sub_max.is_finite()
+                            || !z_upper.is_finite()
+                            || z_upper <= z_min + 1e-6
+                            || o.position[2] >= z_upper
+                            || o.position[2] <= z_min
+                        {
+                            continue;
+                        }
+                        if o.position[2] < z_sub_max - 0.15 && z_sub_max > z_min + 1e-6 {
+                            if z_new - z_min < 0.30 {
+                                let dt_sub = DT_MIX * 0.25;
+                                for sub_key in [91u64, 92, 93, 94] {
+                                    let r_u = unit(draw(seed, tick, o.id, sub_key));
+                                    z_new = visser_vertical_mix_step(
+                                        z_new,
+                                        z_min,
+                                        z_sub_max,
+                                        env_c.sea_level_m,
+                                        u_shear,
+                                        dt_sub,
+                                        r_u,
+                                    );
+                                }
+                            } else {
+                                let r_u = unit(draw(seed, tick, o.id, 91));
+                                z_new = visser_vertical_mix_step(
+                                    z_new,
+                                    z_min,
+                                    z_sub_max,
+                                    env_c.sea_level_m,
+                                    u_shear,
+                                    DT_MIX,
+                                    r_u,
+                                );
+                            }
+                        } else {
+                            let mut node_dz = [0.0f64; MAX_NODES];
+                            let mut node_r = [0.0f64; MAX_NODES];
+                            if has_mech_nodes {
+                                for k in 0..n_nodes {
+                                    node_dz[k] = o.mechanics.pos[k][2] - o.position[2];
+                                    node_r[k] = o.mechanics.radii[k];
+                                }
+                            } else {
+                                node_dz[0] = 0.0;
+                                node_r[0] = root_r_p;
+                            }
+                            let dt_sub = DT_MIX / 16.0;
+                            for sub_k in 0..16u64 {
+                                let r_u = unit(draw(seed, tick, o.id, 91 + sub_k));
+                                z_new = visser_vertical_mix_step_interface(
+                                    z_new,
+                                    z_min,
+                                    z_upper,
+                                    env_c.sea_level_m,
+                                    u_shear,
+                                    dt_sub,
+                                    r_u,
+                                    &node_dz[..n_nodes],
+                                    &node_r[..n_nodes],
+                                );
+                            }
+                        }
                     }
                     let dz = z_new - o.position[2];
                     if z_new.is_finite() && dz.is_finite() && dz.abs() > 1e-12 {
@@ -20476,12 +23853,19 @@ impl Life {
         // `eco_org_ranges` + `flora_csr`, flushing chunk sub-sums cleanly for 0-ULP bit-identity.
         self.flora_csr.ensure_for(&self.sessile_flora);
         let mut eco_org_ranges = std::mem::take(&mut self.scratch_eco_org_ranges);
-        let (orgs_sorted_eco, mut any_zero_bio_eco) =
-            try_build_cell_org_ranges(&self.organisms, &mut eco_org_ranges);
+        let mut eco_occ_cells = std::mem::take(&mut self.scratch_eco_occ_cells);
+        let (orgs_sorted_eco, mut any_zero_bio_eco) = try_build_cell_org_ranges_with_occ(
+            &self.organisms,
+            &mut eco_org_ranges,
+            Some(&mut eco_occ_cells),
+        );
+        self.scratch_eco_ranges_sorted = orgs_sorted_eco;
         debug_assert!(orgs_sorted_eco);
         let mut crowd = std::mem::take(&mut self.scratch_crowd);
         crowd.resize(CELLS, 0.0);
-        let crowd_found_biter = {
+        const PRED_MASK_WORDS: usize = CELLS.div_ceil(64);
+        let mut pred_masks = [0u64; PRED_MASK_WORDS];
+        {
             const CROWD_CHUNKS: usize = 8;
             let n_orgs_c = self.organisms.len();
             let n_flora_c = self.sessile_flora.len();
@@ -20493,20 +23877,22 @@ impl Life {
             let flora_csr_ref = &self.flora_csr;
             crowd
                 .par_chunks_mut(64)
+                .zip(pred_masks.par_iter_mut())
                 .enumerate()
-                .map(|(ci, dst_c)| {
+                .for_each(|(ci, (dst_c, pred_mask_out))| {
                     let base = ci * 64;
-                    let mut local_biter = false;
+                    let mut cell_pred_mask = 0u64;
                     for (off, dst) in dst_c.iter_mut().enumerate() {
                         let c = base + off;
                         let mut sum = 0.0f64;
                         let (os, oe) = eco_ranges_ref[c];
                         if os < oe {
+                            let mut cell_has_biter = false;
                             let mut cur_ch = os / org_cs;
                             let mut ch_sum = 0.0f64;
                             for (idx_off, o) in orgs_ref[os..oe].iter().enumerate() {
-                                if !local_biter && o.is_live_bite_eligible() {
-                                    local_biter = true;
+                                if !cell_has_biter && o.is_live_bite_eligible() {
+                                    cell_has_biter = true;
                                 }
                                 let i = os + idx_off;
                                 let ch = i / org_cs;
@@ -20520,6 +23906,9 @@ impl Life {
                                 }
                             }
                             sum += ch_sum;
+                            if oe - os >= 2 && cell_has_biter {
+                                cell_pred_mask |= 1u64 << off;
+                            }
                         }
                         let f_idxs = flora_csr_ref.cell_indices(c);
                         if !f_idxs.is_empty() {
@@ -20539,10 +23928,9 @@ impl Life {
                         }
                         *dst = sum;
                     }
-                    local_biter
-                })
-                .reduce(|| false, |a, b| a || b)
-        };
+                    *pred_mask_out = cell_pred_mask;
+                });
+        }
         // 3D node-to-node physical contact predation pass (gated by neural bite actuator `action_vec[2]`,
         // mitigated by target-node `mineral` armor, triggering live `V_mem` limb amputation & regrowth!).
         let node_world_pos = |o: &Organism, u: usize| -> [f64; 3] {
@@ -20554,23 +23942,11 @@ impl Life {
             }
         };
         let n_orgs = self.organisms.len();
-        let any_live_biter = if n_orgs >= 2 {
-            if orgs_sorted_eco {
-                crowd_found_biter
-            } else {
-                self.organisms.iter().any(|o| o.is_live_bite_eligible())
-            }
-        } else {
-            false
-        };
-        let mut idx = 0usize;
-        while any_live_biter && idx < n_orgs {
-            let c = self.organisms[idx].cell % CELLS;
-            let start = idx;
-            while idx < n_orgs && self.organisms[idx].cell % CELLS == c {
-                idx += 1;
-            }
-            if idx - start >= 2 {
+        macro_rules! run_pred_cell {
+            ($c:expr, $start:expr, $idx:expr) => {{
+                let c = $c;
+                let start = $start;
+                let idx = $idx;
                 for a in start..idx {
                     if !self.organisms[a].is_live_bite_eligible() {
                         continue;
@@ -20770,6 +24146,32 @@ impl Life {
                         }
                     }
                 }
+            }};
+        }
+        if n_orgs >= 2 {
+            if orgs_sorted_eco {
+                for (wi, &word) in pred_masks.iter().enumerate() {
+                    let mut m = word;
+                    while m != 0 {
+                        let off = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let c = wi * 64 + off;
+                        let (start, idx) = eco_org_ranges[c];
+                        run_pred_cell!(c, start, idx);
+                    }
+                }
+            } else if self.organisms.iter().any(|o| o.is_live_bite_eligible()) {
+                let mut idx = 0usize;
+                while idx < n_orgs {
+                    let c = self.organisms[idx].cell % CELLS;
+                    let start = idx;
+                    while idx < n_orgs && self.organisms[idx].cell % CELLS == c {
+                        idx += 1;
+                    }
+                    if idx - start >= 2 {
+                        run_pred_cell!(c, start, idx);
+                    }
+                }
             }
         }
         let l1_rad = tracing::trace_span!("l1_flux").entered();
@@ -20888,12 +24290,15 @@ impl Life {
             self.canopy_geom_epoch = self.canopy_geom_epoch.wrapping_add(1);
         }
         let mut col_tau_bins = std::mem::take(&mut self.scratch_col_tau_bins);
+        let mut col_quad_tau_bins = std::mem::take(&mut self.scratch_col_quad_tau_bins);
+        let mut tau_row_clean = std::mem::take(&mut self.scratch_tau_row_clean);
+        let mut canopy_atten = std::mem::take(&mut self.scratch_canopy_atten);
         let mut cell_transmittance = std::mem::take(&mut self.cell_transmittance);
         let mut col_rad_balance = std::mem::take(&mut self.scratch_col_rad_balance);
         let mut org_photons = std::mem::take(&mut self.scratch_org_photons);
         let mut flora_photons = std::mem::take(&mut self.scratch_flora_photons);
         let mut canopy_scratch = std::mem::take(&mut self.scratch_canopy);
-        {
+        let (b0_ph, tot_ph) = {
             let _l1c = tracing::trace_span!("l1_canopy").entered();
             compute_canopy_light_fields(
                 &self.organisms,
@@ -20905,6 +24310,7 @@ impl Life {
                 &self.wet_grad_w,
                 &self.wet_grad_len,
                 self.depletion_radius_m,
+                p2_eps,
                 cells,
                 &mut par_col,
                 &mut par_grad,
@@ -20913,15 +24319,24 @@ impl Life {
                 &mut tau_grad,
                 &mut det_grad,
                 &mut col_tau_bins,
+                Some(&mut col_quad_tau_bins),
+                &mut tau_row_clean,
+                if p2_eps > 0.0 {
+                    Some(&mut canopy_atten)
+                } else {
+                    None
+                },
                 Some(&mut cell_transmittance),
                 Some(&mut col_rad_balance),
                 Some(&mut org_photons),
                 Some(&mut flora_photons),
                 &mut canopy_scratch,
                 Some(self.canopy_geom_epoch),
-            );
-        }
+                use_avx2_for_simd_mode(self.simd_mode),
+            )
+        };
         self.scratch_eco_org_ranges = eco_org_ranges;
+        self.scratch_eco_occ_cells = eco_occ_cells;
         self.scratch_par_bits.resize(CELLS, 0);
         self.scratch_labile_cache.resize(CELLS, 0);
         self.scratch_sea_bits.resize(CELLS, 0);
@@ -20930,12 +24345,27 @@ impl Life {
             self.scratch_labile_cache[c] = self.cell_labile[c];
             self.scratch_sea_bits[c] = cells[c].sea_level_m.to_bits();
         }
+        if p2_eps <= 0.0 {
+            canopy_atten.clear();
+            self.scratch_canopy_quad_stale = true;
+        } else {
+            self.scratch_canopy_quad_stale = false;
+        }
+        self.scratch_canopy_cached_eps_bits = Some(p2_eps.to_bits());
+        self.scratch_canopy_cached_kappa_bits =
+            Some(((self.depletion_radius_m * 14.0).max(1e-9)).to_bits());
         self.scratch_canopy = canopy_scratch;
         self.scratch_col_tau_bins = col_tau_bins;
+        self.scratch_col_quad_tau_bins = col_quad_tau_bins;
+        self.scratch_tau_row_clean = tau_row_clean;
+        self.scratch_canopy_atten = canopy_atten;
         self.cell_transmittance = cell_transmittance;
         self.scratch_col_rad_balance = col_rad_balance;
         self.scratch_org_photons = org_photons;
         self.scratch_flora_photons = flora_photons;
+        self.last_l1_surface_bin0_photon_share =
+            Some(if tot_ph > 1e-18 { b0_ph / tot_ph } else { 0.0 });
+        self.last_l1_photon_tick = Some(tick);
         let mut canopy_dirty_after_rad = false;
         drop(l1_rad);
 
@@ -21048,6 +24478,7 @@ impl Life {
             let pel_targets_ref = &pel_targets[..];
             let cell_labile_patches = &self.cell_labile_patches;
             let detritus_ratio = self.detritus_ratio;
+            let disable_p3 = self.disable_p3_mass_action_bed;
             let chunk_holling: Vec<(
                 Vec<(usize, usize, usize, i64)>,
                 Vec<(u64, usize, usize, usize, i64, i64)>,
@@ -21163,29 +24594,49 @@ impl Life {
                             && detritus_ratio > 0.0
                         {
                             let gut_area = cbrt_exact(funded_gut_norm * funded_gut_norm);
-                            let det_eff = (patch_stock as f64) * PATCH_COUNT as f64;
-                            let base_c = 0.65 * end_contact_w;
-                            let avail_eff = detritus_availability(det_eff);
-                            let e_bed = gut_area
-                                * detritus_ratio
-                                * 0.14
-                                * (2.0 * avail_eff)
-                                * base_c;
-                            let ovf = e_bed.is_infinite() && e_bed.is_sign_positive();
-                            let coeff = if ovf {
-                                gut_area * (0.14 * (2.0 * avail_eff) * base_c)
-                            } else {
-                                0.0
-                            };
-                            (
-                                if e_bed.is_finite() && e_bed > 0.0 {
-                                    e_bed
+                            if disable_p3 {
+                                let det_eff = (patch_stock as f64) * PATCH_COUNT as f64;
+                                let base_c = 0.65 * end_contact_w;
+                                let avail_eff = detritus_availability(det_eff);
+                                let e_bed = gut_area
+                                    * detritus_ratio
+                                    * 0.14
+                                    * (2.0 * avail_eff)
+                                    * base_c;
+                                let ovf = e_bed.is_infinite() && e_bed.is_sign_positive();
+                                let coeff = if ovf {
+                                    gut_area * (0.14 * (2.0 * avail_eff) * base_c)
                                 } else {
                                     0.0
-                                },
-                                ovf,
-                                coeff,
-                            )
+                                };
+                                (
+                                    if e_bed.is_finite() && e_bed > 0.0 {
+                                        e_bed
+                                    } else {
+                                        0.0
+                                    },
+                                    ovf,
+                                    coeff,
+                                )
+                            } else {
+                                let alpha = 0.44 * (detritus_ratio / 28.0);
+                                let e_bed = gut_area * alpha * end_contact_w * (patch_stock as f64);
+                                let ovf = e_bed.is_infinite() && e_bed.is_sign_positive();
+                                let coeff = if ovf {
+                                    gut_area * (0.44 / 28.0) * end_contact_w * (patch_stock as f64)
+                                } else {
+                                    0.0
+                                };
+                                (
+                                    if e_bed.is_finite() && e_bed > 0.0 {
+                                        e_bed
+                                    } else {
+                                        0.0
+                                    },
+                                    ovf,
+                                    coeff,
+                                )
+                            }
                         } else {
                             (0.0, false, 0.0)
                         };
@@ -21548,25 +24999,35 @@ impl Life {
         // ecology step so no two organisms can double-spend the same local dissolved molecule.
         let n_cells = cells.len();
         let mut rem_o2 = std::mem::take(&mut self.scratch_rem_o2);
-        rem_o2.clear();
-        rem_o2.reserve(n_cells);
+        if rem_o2.len() != n_cells {
+            rem_o2.resize(n_cells, 0);
+        }
         let mut rem_co2 = std::mem::take(&mut self.scratch_rem_co2);
-        rem_co2.clear();
-        rem_co2.reserve(n_cells);
+        if rem_co2.len() != n_cells {
+            rem_co2.resize(n_cells, 0);
+        }
         let mut rem_h2s = std::mem::take(&mut self.scratch_rem_h2s);
-        rem_h2s.clear();
-        rem_h2s.reserve(n_cells);
+        if rem_h2s.len() != n_cells {
+            rem_h2s.resize(n_cells, 0);
+        }
         let mut rem_np = std::mem::take(&mut self.scratch_rem_np);
-        rem_np.clear();
-        rem_np.reserve(n_cells);
+        if rem_np.len() != n_cells {
+            rem_np.resize(n_cells, 0);
+        }
         let mut sum_rem_o2: i128 = 0;
-        for e in cells {
+        for ((((dst_o2, dst_co2), dst_h2s), dst_np), e) in rem_o2[..n_cells]
+            .iter_mut()
+            .zip(rem_co2[..n_cells].iter_mut())
+            .zip(rem_h2s[..n_cells].iter_mut())
+            .zip(rem_np[..n_cells].iter_mut())
+            .zip(cells.iter())
+        {
             let v = e.local_o2_umol.max(0);
             sum_rem_o2 += i128::from(v);
-            rem_o2.push(v);
-            rem_co2.push(e.local_co2_umol.max(0));
-            rem_h2s.push(e.local_h2s_umol.max(0));
-            rem_np.push(e.local_np_umol.max(0));
+            *dst_o2 = v;
+            *dst_co2 = e.local_co2_umol.max(0);
+            *dst_h2s = e.local_h2s_umol.max(0);
+            *dst_np = e.local_np_umol.max(0);
         }
         if self.cell_chem_deltas.len() != CELLS {
             self.cell_chem_deltas.resize(CELLS, [0; 4]);
@@ -21583,22 +25044,41 @@ impl Life {
         }
         {
             let eco_ranges_ref = &self.scratch_eco_org_ranges;
-            for c in 0..CELLS {
-                let (os, oe) = eco_ranges_ref[c];
-                if os >= oe {
-                    continue;
+            let eco_occ_ref = &self.scratch_eco_occ_cells;
+            if self.scratch_eco_ranges_sorted {
+                for &c_u16 in eco_occ_ref {
+                    let c = usize::from(c_u16);
+                    let env = &cells[c];
+                    let temp = if env.is_vent {
+                        env.vent_temp_k
+                    } else {
+                        env.temperature_k
+                    };
+                    let tb = temp.to_bits();
+                    if !temp.is_finite() || usable_temp_bits[c] != tb {
+                        let dt_k = (temp - 291.0) / 23.0;
+                        cell_usable[c] = libm::exp(-(dt_k * dt_k)).clamp(0.0, 1.0);
+                        usable_temp_bits[c] = tb;
+                    }
                 }
-                let env = &cells[c];
-                let temp = if env.is_vent {
-                    env.vent_temp_k
-                } else {
-                    env.temperature_k
-                };
-                let tb = temp.to_bits();
-                if !temp.is_finite() || usable_temp_bits[c] != tb {
-                    let dt_k = (temp - 291.0) / 23.0;
-                    cell_usable[c] = libm::exp(-(dt_k * dt_k)).clamp(0.0, 1.0);
-                    usable_temp_bits[c] = tb;
+            } else {
+                for c in 0..CELLS {
+                    let (os, oe) = eco_ranges_ref[c];
+                    if os >= oe {
+                        continue;
+                    }
+                    let env = &cells[c];
+                    let temp = if env.is_vent {
+                        env.vent_temp_k
+                    } else {
+                        env.temperature_k
+                    };
+                    let tb = temp.to_bits();
+                    if !temp.is_finite() || usable_temp_bits[c] != tb {
+                        let dt_k = (temp - 291.0) / 23.0;
+                        cell_usable[c] = libm::exp(-(dt_k * dt_k)).clamp(0.0, 1.0);
+                        usable_temp_bits[c] = tb;
+                    }
                 }
             }
         }
@@ -21618,6 +25098,12 @@ impl Life {
             let tau_col_ref = &tau_col[..];
             let tau_grad_ref = &tau_grad[..];
             let tau_bins_ref = &self.scratch_col_tau_bins[..];
+            let canopy_atten_opt = if p2_eps > 0.0 && self.scratch_canopy_atten.is_ready() {
+                Some(&self.scratch_canopy_atten)
+            } else {
+                None
+            };
+            let p2_quad_active = p2_eps > 0.0 && canopy_atten_opt.is_some();
             let org_photons_ref = &self.scratch_org_photons[..];
             let np_prof_ref = &self.scratch_np_prof[..];
             let u_shear_ref = &self.cell_u_shear[..];
@@ -21648,6 +25134,11 @@ impl Life {
                         ..EcoHeadroomBounds::default()
                     };
                     let mut prev_c = 0usize;
+                    let mut cached_c = usize::MAX;
+                    let mut cached_on_land = false;
+                    let mut cached_temp = 0.0f64;
+                    let mut cached_base_shading = 0.0f64;
+                    let mut cached_usable = 0.0f64;
                     for (off, dst) in prep_chunk.iter_mut().enumerate() {
                         let i = base + off;
                         let o = &orgs_ref[i];
@@ -21668,19 +25159,26 @@ impl Life {
                             b.tot_body_water += i128::from(o.body_water_umol);
                         }
                         let env = &cells[c];
-                        let on_land = env.elevation_m >= env.sea_level_m;
-                        let temp = if env.is_vent {
-                            env.vent_temp_k
-                        } else {
-                            env.temperature_k
-                        };
-                        let local_crowd = crowd_ref[c];
-                        let base_shading = 1.0 / (1.0 + local_crowd * dep_r * 14.0);
+                        if c != cached_c {
+                            cached_c = c;
+                            cached_on_land = env.elevation_m >= env.sea_level_m;
+                            cached_temp = if env.is_vent {
+                                env.vent_temp_k
+                            } else {
+                                env.temperature_k
+                            };
+                            let local_crowd = crowd_ref[c];
+                            cached_base_shading = 1.0 / (1.0 + local_crowd * dep_r * 14.0);
+                            cached_usable = cell_usable_ref[c];
+                        }
+                        let on_land = cached_on_land;
+                        let temp = cached_temp;
+                        let base_shading = cached_base_shading;
                         let canopy_h = o.canopy_height_m_fast();
                         let canopy_relief = 1.0 + 18.0 * canopy_h.min(0.08);
                         let shading = (base_shading * canopy_relief).clamp(0.04, 1.0);
                         let exposed_nodes = o.exposed_nodes();
-                        let usable = cell_usable_ref[c];
+                        let usable = cached_usable;
                         #[cfg(target_arch = "x86_64")]
                         let (par_raw, uv_raw, np_3d_fast_opt) = if use_avx2_p6
                             && !on_land
@@ -21692,9 +25190,12 @@ impl Life {
                                 let gp = par_grad_ref[c];
                                 let p_xy = (par_col_ref[c] + gp[0] * o.position[0] + gp[1] * o.position[1]).max(0.0);
                                 let surf_uv = p_xy * env.uv_transmittance.max(0.0);
-                                let tau_above = canopy_tau_above(c, depth_p6, env, tau_col_ref, Some(tau_bins_ref));
-                                let k_par = -(K_PAR_DEPTH * depth_p6 + tau_above);
-                                let k_uv = -(K_UV_DEPTH * depth_p6 + 1.5 * tau_above);
+                                let (k_par, k_uv) = if p2_quad_active {
+                                    (-(K_PAR_DEPTH * depth_p6), -(K_UV_DEPTH * depth_p6))
+                                } else {
+                                    let tau_above = canopy_tau_above(c, depth_p6, env, tau_col_ref, Some(tau_bins_ref));
+                                    (-(K_PAR_DEPTH * depth_p6 + tau_above), -(K_UV_DEPTH * depth_p6 + 1.5 * tau_above))
+                                };
                                 let np_prof_c = np_prof_ref[c];
                                 let need_np_exp = env.local_np_norm > 0.0
                                     && env.local_np_umol > 0
@@ -21715,9 +25216,14 @@ impl Life {
                                     let mult = (1.0 + np_prof_c.s_amp * (np_prof_c.mean_exp - np_exp)).max(0.0);
                                     env.local_np_norm * mult
                                 };
-                                (p_xy * pa_att, surf_uv * uv_att, Some(l_np))
+                                if let Some(atten) = canopy_atten_opt.filter(|_| p2_eps > 0.0) {
+                                    let (can_par, can_uv) = canopy_par_uv_factors(c, o.position, depth_p6, atten, p2_eps);
+                                    (p_xy * (pa_att * can_par), surf_uv * (uv_att * can_uv), Some(l_np))
+                                } else {
+                                    (p_xy * pa_att, surf_uv * uv_att, Some(l_np))
+                                }
                             } else {
-                                let (pr, ur) = local_irradiance_and_uv_3d_canopy_bins(
+                                let (pr, ur) = local_irradiance_and_uv_3d_canopy_quad(
                                     c,
                                     o.position,
                                     cells,
@@ -21726,11 +25232,13 @@ impl Life {
                                     tau_col_ref,
                                     tau_grad_ref,
                                     Some(tau_bins_ref),
+                                    canopy_atten_opt,
+                                    p2_eps,
                                 );
                                 (pr, ur, None)
                             }
                         } else {
-                            let (pr, ur) = local_irradiance_and_uv_3d_canopy_bins(
+                            let (pr, ur) = local_irradiance_and_uv_3d_canopy_quad(
                                 c,
                                 o.position,
                                 cells,
@@ -21739,12 +25247,14 @@ impl Life {
                                 tau_col_ref,
                                 tau_grad_ref,
                                 Some(tau_bins_ref),
+                                canopy_atten_opt,
+                                p2_eps,
                             );
                             (pr, ur, None)
                         };
                         #[cfg(not(target_arch = "x86_64"))]
                         let (par_raw, uv_raw, np_3d_fast_opt): (f64, f64, Option<f64>) = {
-                            let (pr, ur) = local_irradiance_and_uv_3d_canopy_bins(
+                            let (pr, ur) = local_irradiance_and_uv_3d_canopy_quad(
                                 c,
                                 o.position,
                                 cells,
@@ -21753,6 +25263,8 @@ impl Life {
                                 tau_col_ref,
                                 tau_grad_ref,
                                 Some(tau_bins_ref),
+                                canopy_atten_opt,
+                                p2_eps,
                             );
                             (pr, ur, None)
                         };
@@ -23490,7 +27002,13 @@ impl Life {
                         (1.5 - env.ocean_omega).max(0.0)
                     };
                     let fix_eff = (1.0 - 0.35 * acid).clamp(0.2, 1.0);
-                    let (par_raw, uv_raw) = local_irradiance_and_uv_3d_canopy_bins(
+                    let canopy_atten_opt_ser =
+                        if p2_eps > 0.0 && self.scratch_canopy_atten.is_ready() {
+                            Some(&self.scratch_canopy_atten)
+                        } else {
+                            None
+                        };
+                    let (par_raw, uv_raw) = local_irradiance_and_uv_3d_canopy_quad(
                         c,
                         self.organisms[i].position,
                         cells,
@@ -23499,6 +27017,8 @@ impl Life {
                         &tau_col,
                         &tau_grad,
                         Some(&self.scratch_col_tau_bins),
+                        canopy_atten_opt_ser,
+                        p2_eps,
                     );
                     let local_par_3d = par_raw.max(0.0);
                     let local_uv_3d = uv_raw.max(0.0);
@@ -24280,21 +27800,31 @@ impl Life {
         let live_after_deaths = self.organisms.iter().filter(|o| o.biomass > 0).count();
         let total_vacancies = FREE_CAP.saturating_sub(live_after_deaths);
         let mut ready_spores = 0usize;
-        for sp in &self.spores {
-            let sp_c = sp.cell % CELLS;
-            if Self::spore_is_ready(
-                sp,
-                tick,
-                cells,
-                self.labile_detritus(sp_c),
-                self.cell_pom[sp_c],
-                &par_col,
-                &par_grad,
-                &tau_col,
-                &tau_grad,
-                Some(&self.scratch_col_tau_bins),
-            ) {
-                ready_spores += 1;
+        {
+            let canopy_atten_opt_mr =
+                if p2_eps > 0.0 && self.scratch_canopy_atten.is_ready() {
+                    Some(&self.scratch_canopy_atten)
+                } else {
+                    None
+                };
+            for sp in &self.spores {
+                let sp_c = sp.cell % CELLS;
+                if Self::spore_is_ready(
+                    sp,
+                    tick,
+                    cells,
+                    self.labile_detritus(sp_c),
+                    self.cell_pom[sp_c],
+                    &par_col,
+                    &par_grad,
+                    &tau_col,
+                    &tau_grad,
+                    Some(&self.scratch_col_tau_bins),
+                    canopy_atten_opt_mr,
+                    p2_eps,
+                ) {
+                    ready_spores += 1;
+                }
             }
         }
         let birth_cap = if ready_spores == 0 || ready_spores + mature_candidates.len() <= total_vacancies
@@ -24341,6 +27871,10 @@ impl Life {
             parent_a_s3: bool,
             parent_b_s2: bool,
             parent_b_s3: bool,
+            parent_a_multi_unanchored: bool,
+            parent_b_multi_unanchored: bool,
+            mutated: bool,
+            complementary_recomb_opp: bool,
             gen: u32,
             genome: Genome,
             cell: usize,
@@ -24414,18 +27948,29 @@ impl Life {
 
             let id = self.next_id;
             self.next_id += 1;
-            let parent_a_s2 = self.organisms[i].nodes >= 3 && !self.organisms[i].sessile_anchored;
-            let parent_a_s3 = parent_a_s2
-                && self.organisms[i].expr.muscle >= 0.08
-                && self.organisms[i].expr.neural > 0.02;
-            let (parent_b_s2, parent_b_s3) = if let Some(j) = partner {
-                let s2 = self.organisms[j].nodes >= 3 && !self.organisms[j].sessile_anchored;
-                let s3 = s2
-                    && self.organisms[j].expr.muscle >= 0.08
-                    && self.organisms[j].expr.neural > 0.02;
-                (s2, s3)
+            let parent_a_multi_unanchored =
+                self.organisms[i].nodes >= 3 && !self.organisms[i].sessile_anchored;
+            let parent_a_s2 = parent_a_multi_unanchored && self.organisms[i].expr.muscle >= 0.08;
+            let parent_a_s3 = parent_a_s2 && self.organisms[i].expr.neural > 0.02;
+            let (parent_b_multi_unanchored, parent_b_s2, parent_b_s3) = if let Some(j) = partner {
+                let multi = self.organisms[j].nodes >= 3 && !self.organisms[j].sessile_anchored;
+                let s2 = multi && self.organisms[j].expr.muscle >= 0.08;
+                let s3 = s2 && self.organisms[j].expr.neural > 0.02;
+                (multi, s2, s3)
             } else {
-                (false, false)
+                (false, false, false)
+            };
+            let complementary_recomb_opp = if self.track_ecology_ledger {
+                if let Some(j) = partner {
+                    let ma = ancestral_partial_trait_mask(&self.organisms[i]);
+                    let mb = ancestral_partial_trait_mask(&self.organisms[j]);
+                    let u = ma | mb;
+                    u != ma && u != mb
+                } else {
+                    false
+                }
+            } else {
+                false
             };
             let (mut child_genome, parent_b, child_mass, mass_a, mass_b, child_atp, child_auto, gen) =
                 if let Some(j) = partner {
@@ -24462,11 +28007,12 @@ impl Life {
                     self.organisms[j].autotrophic_stock = (self.organisms[j].autotrophic_stock
                         - sj)
                         .clamp(0.0, self.organisms[j].biomass.max(0) as f64);
-                    let cross_g = self.organisms[i].genome.crossover(
+                    let cross_g = self.organisms[i].genome.crossover_with_options(
                         &self.organisms[j].genome,
                         self.seed,
                         tick,
                         id,
+                        self.enable_intralocus_recomb,
                     );
                     self.sexual_births += 1;
                     (
@@ -24509,7 +28055,7 @@ impl Life {
 
             // Physical 3D UV radiation (attenuated by column depth, canopy & cuticle/mineral shield)
             // modestly elevates germline mutation rate when ozone shield is thin.
-            let local_uv_germ = local_uv_3d_canopy_bins(
+            let local_uv_germ = local_uv_3d_canopy_quad(
                 c,
                 self.organisms[i].position,
                 cells,
@@ -24518,6 +28064,12 @@ impl Life {
                 &tau_col,
                 &tau_grad,
                 Some(&self.scratch_col_tau_bins),
+                if p2_eps > 0.0 && self.scratch_canopy_atten.is_ready() {
+                    Some(&self.scratch_canopy_atten)
+                } else {
+                    None
+                },
+                p2_eps,
             );
             let uv_germ_eff = effective_uv_with_shield(local_uv_germ, &self.organisms[i]).min(2.0);
             let eff_mut_rate = (self.mutation_rate * (1.0 + 0.4 * uv_germ_eff)).clamp(0.0, 0.25);
@@ -24597,6 +28149,10 @@ impl Life {
                 parent_a_s3,
                 parent_b_s2,
                 parent_b_s3,
+                parent_a_multi_unanchored,
+                parent_b_multi_unanchored,
+                mutated,
+                complementary_recomb_opp,
                 gen,
                 genome: child_genome,
                 cell: child_cell,
@@ -24676,6 +28232,10 @@ impl Life {
                     parent_a_s3: b.parent_a_s3,
                     parent_b_s2: b.parent_b_s2,
                     parent_b_s3: b.parent_b_s3,
+                    parent_a_multi_unanchored: b.parent_a_multi_unanchored,
+                    parent_b_multi_unanchored: b.parent_b_multi_unanchored,
+                    mutated: b.mutated,
+                    complementary_recomb_opp: b.complementary_recomb_opp,
                 });
             }
             newborns.push(daughter);
@@ -24726,7 +28286,13 @@ impl Life {
                 {
                     continue;
                 }
-                let local_par = local_irradiance_3d_canopy_bins(
+                let canopy_atten_opt_mr =
+                    if p2_eps > 0.0 && self.scratch_canopy_atten.is_ready() {
+                        Some(&self.scratch_canopy_atten)
+                    } else {
+                        None
+                    };
+                let local_par = local_irradiance_3d_canopy_quad(
                     c,
                     o.position,
                     cells,
@@ -24735,6 +28301,8 @@ impl Life {
                     &tau_col,
                     &tau_grad,
                     Some(&self.scratch_col_tau_bins),
+                    canopy_atten_opt_mr,
+                    p2_eps,
                 );
                 if local_par < 0.25 {
                     continue;
@@ -24797,6 +28365,12 @@ impl Life {
                     &tau_col,
                     &tau_grad,
                     Some(&self.scratch_col_tau_bins),
+                    if p2_eps > 0.0 && self.scratch_canopy_atten.is_ready() {
+                        Some(&self.scratch_canopy_atten)
+                    } else {
+                        None
+                    },
+                    p2_eps,
                 );
                 if ready && self.organisms.len() + wakes.len() < FREE_CAP {
                     let mut woke = Organism::born(
@@ -24932,6 +28506,22 @@ impl Life {
             }
         }
         stripped
+    }
+}
+
+/// True when every active body sphere lies completely at or below `sea_level_m` (identical
+/// predicate to legacy full-submergence gating for emergent-floater diagnostics).
+pub fn organism_is_fully_submerged(o: &Organism, sea_level_m: f64) -> bool {
+    if !o.position[2].is_finite() || !sea_level_m.is_finite() {
+        return false;
+    }
+    if !o.mechanics.pos.is_empty() && !o.mechanics.radii.is_empty() {
+        let n_m = o.mechanics.pos.len().min(o.mechanics.radii.len());
+        (0..n_m).all(|k| {
+            mechanics::node_fully_submerged(o.mechanics.pos[k][2], o.mechanics.radii[k], sea_level_m)
+        })
+    } else {
+        mechanics::node_fully_submerged(o.position[2], o.root_r_p_fast(), sea_level_m)
     }
 }
 
@@ -26893,9 +30483,13 @@ mod competition_tests {
             org.expr.photo = 0.0;
             org.expr.gut = 0.70;
             life.organisms.push(org);
-            for t in 1..=224 {
+            for t in 1..=64 {
                 life.tick_with_env(t, &mut led, &env);
             }
+            assert_eq!(
+                life.deaths, 0,
+                "unconfounded feeding window must have zero carcass recycling"
+            );
             life.organisms[0].ingested
         };
         let dry_in = run_litter(true);
@@ -43741,5 +47335,1035 @@ mod competition_tests {
                 "sub-2mm Hertz area must use 0.0015 not 0.002 clamp: got={a_got} exp={a_exp}"
             );
         }
+    }
+
+    #[test]
+    fn p1_waterline_wetted_volume_mixing_is_continuous_and_preserves_calm_and_grounded() {
+        let sg = geo_sphere();
+        let cell = sg.default_shelf_cells[0];
+        let elev = -5.0f64;
+        let sea = 0.0f64;
+        let r_p = 0.005f64;
+
+        // 1. Analytic wetted fraction & C1 derivative check across waterline.
+        let (fw_sub, df_sub) = body_wetted_volume_fraction_and_deriv(-r_p - 1e-4, &[0.0], &[r_p], sea);
+        let (fw_poke, df_poke) = body_wetted_volume_fraction_and_deriv(-r_p + 1e-4, &[0.0], &[r_p], sea);
+        let (fw_half, df_half) = body_wetted_volume_fraction_and_deriv(0.0, &[0.0], &[r_p], sea);
+        let (fw_air, df_air) = body_wetted_volume_fraction_and_deriv(r_p + 1e-4, &[0.0], &[r_p], sea);
+        assert!((fw_sub - 1.0).abs() < 1e-12 && df_sub == 0.0);
+        assert!(fw_poke > 0.999 && fw_poke < 1.0 && df_poke < 0.0);
+        assert!((fw_half - 0.5).abs() < 1e-12 && (df_half - (-0.75 / r_p)).abs() < 1e-9);
+        assert_eq!(fw_air, 0.0);
+        assert_eq!(df_air, 0.0);
+
+        let setup_env = |u: [f64; 2]| -> Vec<EnvCell> {
+            let mut env = sphere::default_env_cells(0.0, 291.0);
+            for c in &mut env {
+                c.elevation_m = elev;
+                c.sea_level_m = sea;
+                c.current_uv = [0.0, 0.0];
+            }
+            env[cell].current_uv = u;
+            env
+        };
+
+        let run_case = |z0: f64, u: [f64; 2], uniform_flow: bool, disable_p1: bool| -> (f64, f64, f64) {
+            let mut env = setup_env(u);
+            if uniform_flow {
+                for &nb in &sg.neighbors[cell] {
+                    env[nb].current_uv = sphere::parallel_transport_geo_uv(cell, nb, u);
+                }
+            }
+            let mut led = inventory();
+            let mut life = Life::new(911, &mut led);
+            life.mutations_enabled = false;
+            life.disable_p1_interface_mix = disable_p1;
+            let ob: i64 = life.organisms.iter().map(|o| o.biomass).sum();
+            if ob > 0 {
+                led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob).unwrap();
+            }
+            life.organisms.clear();
+            let m = Reaction::Photosynthesis.react(&mut led, 40).unwrap();
+            let mut o = Organism::born(1, 0, 0, 0, 1, development::basal(false), cell, [0.0, 0.0, z0], m, 200_000);
+            o.graph.nodes[0].tissue = [0.0; development::TISSUE_COUNT];
+            o.graph.nodes[0].tissue[development::tissue::HYDRO] = 1.0;
+            o.graph.nodes[0].mineral = 0.0;
+            o.expr.photo = 0.0;
+            o.expr.lipid = 0.0;
+            o.refresh_biomech_cache();
+            assert!((o.root_r_p_fast() - r_p).abs() < 1e-12);
+            life.organisms.push(o);
+            life.organisms[0].cell = cell;
+            life.organisms[0].position[0] = 0.0;
+            life.organisms[0].position[1] = 0.0;
+            life.ecology_step_env(8, &mut led, &env);
+            (
+                life.organisms[0].position[2] - z0,
+                life.organisms[0].active_speed_ms,
+                life.organisms[0].bed_disp_acc,
+            )
+        };
+
+        let run_full_ticks = |z0: f64, u: [f64; 2], uniform_flow: bool, disable_p1: bool| -> f64 {
+            let mut env = setup_env(u);
+            if uniform_flow {
+                for &nb in &sg.neighbors[cell] {
+                    env[nb].current_uv = sphere::parallel_transport_geo_uv(cell, nb, u);
+                }
+            }
+            let mut led = inventory();
+            let mut life = Life::new(911, &mut led);
+            life.mutations_enabled = false;
+            life.disable_p1_interface_mix = disable_p1;
+            let ob: i64 = life.organisms.iter().map(|o| o.biomass).sum();
+            if ob > 0 {
+                led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob).unwrap();
+            }
+            life.organisms.clear();
+            let m = Reaction::Photosynthesis.react(&mut led, 40).unwrap();
+            let mut o = Organism::born(1, 0, 0, 0, 1, development::basal(false), cell, [0.0, 0.0, z0], m, 200_000);
+            o.graph.nodes[0].tissue = [0.0; development::TISSUE_COUNT];
+            o.graph.nodes[0].tissue[development::tissue::HYDRO] = 1.0;
+            o.graph.nodes[0].mineral = 0.0;
+            o.expr.photo = 0.0;
+            o.expr.lipid = 0.0;
+            o.refresh_biomech_cache();
+            life.organisms.push(o);
+            for t in 1..=8u64 {
+                life.organisms[0].cell = cell;
+                life.organisms[0].position[0] = 0.0;
+                life.organisms[0].position[1] = 0.0;
+                life.tick_with_env(t, &mut led, &env);
+            }
+            life.organisms[0].position[2] - z0
+        };
+
+        // 2. 0.1 mm waterline poke mixes smoothly with P1 ON (unlike discontinuous 0.0 when P1 OFF).
+        let (dz_sub_on, _, _) = run_case(-r_p - 1e-4, [0.15, 0.0], false, false);
+        let (dz_poke_on, act_sp, bed_d) = run_case(-r_p + 1e-4, [0.15, 0.0], false, false);
+        let (dz_poke_off, _, _) = run_case(-r_p + 1e-4, [0.15, 0.0], false, true);
+        assert_eq!(dz_poke_off, 0.0, "legacy disable_p1 must skip 0.1 mm emerged floater");
+        assert!(dz_sub_on.abs() > 1e-4 && dz_poke_on.abs() > 1e-4, "P1 must continuously mix at 0.1 mm poke: sub={dz_sub_on} poke={dz_poke_on}");
+        assert_eq!(act_sp, 0.0);
+        assert_eq!(bed_d, 0.0);
+        let full_calm = run_full_ticks(-r_p + 1e-4, [0.0, 0.0], false, false);
+        let full_shear_on = run_full_ticks(-r_p + 1e-4, [0.15, 0.0], false, false);
+        let full_shear_off = run_full_ticks(-r_p + 1e-4, [0.15, 0.0], false, true);
+        assert_eq!(full_shear_off, full_calm, "full 8-tick disable_p1 must match calm XPBD with zero Visser kick");
+        assert!((full_shear_on - full_calm).abs() > 1e-4, "full 8-tick P1 must mix waterline organism beyond calm XPBD settling");
+
+        // 3. Calm water, uniform laminar flow, completely airborne, and bed-grounded stay exact 0.0.
+        assert_eq!(run_case(-r_p + 1e-4, [0.0, 0.0], false, false).0, 0.0);
+        assert_eq!(run_case(-r_p + 1e-4, [0.15, -0.08], true, false).0, 0.0);
+        assert_eq!(run_case(r_p + 0.002, [0.15, 0.0], false, false).0, 0.0);
+        assert_eq!(run_case(elev + r_p, [0.15, 0.0], false, false).0, 0.0);
+
+        // 4. Interface well-mixedness quadrature converges monotonically across waterline transition.
+        let run_iface_quad = |dt_sub: f64| -> f64 {
+            const NZ: usize = 320;
+            const NR: usize = 32;
+            const NB: usize = 16;
+            let z_lo = -0.04f64;
+            let z_hi = sea + r_p;
+            let mut bins = [0.0f64; NB];
+            let dz = (z_hi - z_lo) / (NZ as f64);
+            let w = 1.0 / ((NZ * NR) as f64);
+            for iz in 0..NZ {
+                let z0 = z_lo + dz * (iz as f64 + 0.5);
+                for ir in 0..NR {
+                    let ru = (ir as f64 + 0.5) / (NR as f64);
+                    let z1 = visser_vertical_mix_step_interface(
+                        z0,
+                        elev + r_p,
+                        z_hi,
+                        sea,
+                        0.20,
+                        dt_sub,
+                        ru,
+                        &[0.0],
+                        &[r_p],
+                    );
+                    let b = (((z1 - z_lo) / (z_hi - z_lo)) * (NB as f64))
+                        .clamp(0.0, (NB - 1) as f64) as usize;
+                    bins[b] += w;
+                }
+            }
+            let target = 1.0 / (NB as f64);
+            bins.iter().map(|&v| (v - target).abs()).sum()
+        };
+        let l1_coarse = run_iface_quad(0.05);
+        let l1_med = run_iface_quad(0.015625);
+        let l1_fine = run_iface_quad(0.002);
+        assert!(
+            l1_coarse > l1_med && l1_med > l1_fine && l1_fine < 0.05,
+            "interface Visser well-mixed convergence failed: coarse={l1_coarse:.5} med={l1_med:.5} fine={l1_fine:.5}"
+        );
+    }
+
+    #[test]
+    fn p2_four_quadrant_canopy_conserves_photons_scales_linearly_and_couples_eyes_scalar_avx2() {
+        let sg = geo_sphere();
+        let cell = sg.default_shelf_cells[0];
+
+        // D4 weight sanity check.
+        let wc = canopy_quad_weights(0.0, 0.0);
+        assert!(wc.iter().all(|&w| (w - 0.25).abs() < 1e-12));
+        let wsw = canopy_quad_weights(-1.5, -1.5);
+        assert!((wsw[0] - 1.0).abs() < 1e-12 && (wsw[1] + wsw[2] + wsw[3]).abs() < 1e-12);
+
+        let setup_scene = |par_val: f64, probe_pos: [f64; 3], heading: f64, with_deep: bool, simd: SimdMode| -> (f64, [f32; 16], f64, [f64; 3], f64, String) {
+            let mut env = sphere::default_env_cells(par_val, 291.0);
+            for e in &mut env {
+                e.elevation_m = -10.0;
+                e.sea_level_m = 0.0;
+                e.current_uv = [0.0, 0.0];
+                e.par = par_val;
+            }
+            let mut led = inventory();
+            let mut life = Life::new(912, &mut led);
+            life.mutations_enabled = false;
+            life.simd_mode = simd;
+            life.p2_spatial_eps = 0.15;
+            let ob: i64 = life.organisms.iter().map(|o| o.biomass).sum();
+            if ob > 0 {
+                led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob).unwrap();
+            }
+            life.organisms.clear();
+
+            let make_photo = |id: u64, pos: [f64; 3], mass: i64, anchored: bool, led: &mut Ledger| -> Organism {
+                let mut g = development::basal(false);
+                g.loci[0].weights = [24_000, -16_000, -16_000, 0, 0, 0, 0, 0];
+                let m = Reaction::Photosynthesis.react(led, mass).unwrap();
+                let mut o = Organism::born(id, 0, 0, 0, 1, g, cell, pos, m, 250_000);
+                o.heading_rad = heading;
+                o.expr.photo = 0.95;
+                o.expr.chemo = 0.0;
+                o.expr.gut = 0.0;
+                o.expr.lipid = 0.0;
+                o.expr.muscle = 0.0;
+                if anchored {
+                    o.expr.adhesion = 0.70;
+                    o.graph.nodes[0].tissue[development::tissue::ADH] = 0.70;
+                    o.sessile_anchored = true;
+                    o.holdfast_bond_area_m2 = 1.0e-4;
+                }
+                o
+            };
+
+            // Heavy SW canopy bloom in layer 0 (`[-0.95, -0.95, -0.005]`), sub-reproductive mass (`40 < 2*BIRTH_MASS`)
+            // so organism count stays fixed across `t = 8..=12` and radius `1.344 m < cross_r = 1.5 m`.
+            for id in 1..=12u64 {
+                life.organisms.push(make_photo(id, [-0.95, -0.95, -0.005], 40, true, &mut led));
+            }
+            // Probe at depth `-0.5` (`id = 20`, divisible mod 4 on tick 12).
+            let mut probe = make_photo(20, probe_pos, 32, false, &mut led);
+            probe.graph.nodes[0].tissue = [0.0; development::TISSUE_COUNT];
+            probe.graph.nodes[0].tissue[development::tissue::HYDRO] = 0.5;
+            probe.graph.nodes[0].tissue[development::tissue::PHOTO] = 0.5;
+            probe.expr.photo = 0.50;
+            probe.refresh_biomech_cache();
+            life.organisms.push(probe);
+
+            if with_deep {
+                life.organisms.push(make_photo(99, [0.95, 0.95, -5.0], 40, true, &mut led));
+            }
+
+            let mut p_top_t8 = 0.0;
+            let mut bal_t8 = [0.0; 3];
+            let mut p_probe_t8 = 0.0;
+            for t in 8..=12u64 {
+                life.tick_with_env(t, &mut led, &env);
+                if t == 8 {
+                    let top_idx = life.organisms.iter().position(|o| o.id == 1).unwrap();
+                    let pr_idx = life.organisms.iter().position(|o| o.id == 20).unwrap();
+                    assert_eq!(life.organisms.len(), life.scratch_org_photons.len());
+                    p_top_t8 = life.scratch_org_photons[top_idx];
+                    p_probe_t8 = life.scratch_org_photons[pr_idx];
+                    bal_t8 = life.scratch_col_rad_balance[cell];
+                }
+            }
+            let pr = life.organisms.iter().find(|o| o.id == 20).unwrap();
+            assert_eq!(pr.cell, cell);
+            let hex = pr.brain.last_sense.eye_hexels;
+            let band = pr.brain.last_sense.photons[0];
+            let mut hasher = blake3::Hasher::new();
+            for &v in &hex {
+                hasher.update(&v.to_bits().to_le_bytes());
+            }
+            let h_hex = hasher.finalize().to_hex().to_string();
+            (p_probe_t8, hex, band, bal_t8, p_top_t8, h_hex)
+        };
+
+        // 1. Photon conservation, top-down non-retroactivity, and SW shade vs NE sunlit escape.
+        let (p_sw, hex_sw, band_sw, bal_sw, top0, h_sw_avx2) =
+            setup_scene(1.0, [-0.95, -0.95, -0.5], 0.0, false, SimdMode::Avx2);
+        let (p_ne, hex_ne, band_ne, bal_ne, top1, h_ne_avx2) =
+            setup_scene(1.0, [0.95, 0.95, -0.5], 0.0, true, SimdMode::Avx2);
+        assert!((bal_sw[0] + bal_sw[1] + bal_sw[2] - 1.0).abs() < 1e-12);
+        assert!((bal_ne[0] + bal_ne[1] + bal_ne[2] - 1.0).abs() < 1e-12);
+        assert_eq!(top0.to_bits(), top1.to_bits(), "deep bloom must remain non-retroactive under P2");
+        assert!(p_ne > p_sw * 1.05, "swimming out of SW shade to NE must increase absorbed photons: sw={p_sw} ne={p_ne}");
+        assert!(band_ne > band_sw * 1.05, "eye irradiance must track quadrant escape 1:1: sw={band_sw} ne={band_ne}");
+        let mean_sw: f64 = hex_sw.iter().map(|&v| f64::from(v)).sum();
+        let mean_ne: f64 = hex_ne.iter().map(|&v| f64::from(v)).sum();
+        assert!(mean_ne > mean_sw);
+
+        // 2. Exact 2x linearity in incident PAR.
+        let (p_ne2, _, _, bal_ne2, _, _) = setup_scene(2.0, [0.95, 0.95, -0.5], 0.0, true, SimdMode::Avx2);
+        assert!((p_ne2 - 2.0 * p_ne).abs() < 1e-11, "2x PAR linearity violated: 2*p1={} vs p2={}", 2.0 * p_ne, p_ne2);
+        assert!((bal_ne2[1] - 2.0 * bal_ne[1]).abs() < 1e-11);
+
+        // 3. Center swimmer facing North (+Y) sees brighter right (+X, away from SW) than left (-X, toward SW).
+        let (_, hex_mid, _, _, _, _) = setup_scene(
+            1.0,
+            [0.0, -0.5, -0.5],
+            std::f64::consts::FRAC_PI_2,
+            false,
+            SimdMode::Avx2,
+        );
+        let left_hex: f64 = hex_mid[0..16].iter().enumerate().filter(|(k, _)| k % 4 < 2).map(|(_, &v)| f64::from(v)).sum();
+        let right_hex: f64 = hex_mid[0..16].iter().enumerate().filter(|(k, _)| k % 4 >= 2).map(|(_, &v)| f64::from(v)).sum();
+        assert!(right_hex > left_hex, "lateral quadrant shadow must stimulate asymmetric L/R eye hexels: left={left_hex} right={right_hex}");
+
+        // 4. Bit-exact 0-ULP parity across Scalar, Sse2, Avx2.
+        let (p_sw_sc, _, band_sw_sc, _, _, h_sw_sc) =
+            setup_scene(1.0, [-0.95, -0.95, -0.5], 0.0, false, SimdMode::Scalar);
+        let (p_ne_s2, _, band_ne_s2, _, _, h_ne_s2) =
+            setup_scene(1.0, [0.95, 0.95, -0.5], 0.0, true, SimdMode::Sse2);
+        assert_eq!(p_sw.to_bits(), p_sw_sc.to_bits());
+        assert_eq!(band_sw.to_bits(), band_sw_sc.to_bits());
+        assert_eq!(h_sw_avx2, h_sw_sc);
+        assert_eq!(p_ne.to_bits(), p_ne_s2.to_bits());
+        assert_eq!(band_ne.to_bits(), band_ne_s2.to_bits());
+        assert_eq!(h_ne_avx2, h_ne_s2);
+    }
+
+    #[test]
+    fn p3_benthic_mass_action_encounter_preserves_holling_ceiling_and_patch_contrast() {
+        let sg = geo_sphere();
+        let cell = sg.default_shelf_cells[0];
+        let mut env = sphere::default_env_cells(0.0, 291.0);
+        for c in &mut env {
+            c.current_uv = [0.0, 0.0];
+            c.local_o2_umol = 0; // anoxic -> zero oxidative loss during uptake check
+        }
+        let elev = env[cell].elevation_m;
+
+        let run_patch_stock = |stock: i64, disable_p3: bool| -> (f64, u64) {
+            let mut led = inventory();
+            let init0 = led.totals();
+            let mut life = Life::new(913, &mut led);
+            life.mutations_enabled = false;
+            life.disable_p3_mass_action_bed = disable_p3;
+            let ob: i64 = life.organisms.iter().map(|o| o.biomass).sum();
+            if ob > 0 {
+                led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob).unwrap();
+            }
+            life.organisms.clear();
+            life.zero_cell_labile();
+            life.cell_detritus.fill(0);
+            life.cell_pom.fill(0);
+            life.aggregates.clear();
+
+            let det_m = Reaction::Photosynthesis.react(&mut led, PATCH_CAP * 2).unwrap();
+            led.transfer(Pool::Living, Pool::Detritus, Species::Organic, det_m).unwrap();
+            life.deposit_bed_detritus_at(cell, [0.0, 0.0], PATCH_CAP);
+            life.deposit_bed_detritus_at(cell, [1.2, 1.2], PATCH_CAP);
+
+            let m1 = Reaction::Photosynthesis.react(&mut led, BIRTH_MASS).unwrap();
+            let mut o1 = Organism::born(1, 0, 0, 0, 1, development::basal(false), cell, [0.0, 0.0, elev + 0.01], m1, 500_000);
+            o1.expr.photo = 0.0;
+            o1.expr.chemo = 0.0;
+            o1.expr.gut = 0.80;
+            o1.ingest_residue_bed = 0.0;
+            life.organisms.push(o1);
+
+            let patch_i = Life::bed_patch_idx(0.0, 0.0);
+            life.set_patch_labile_at(cell, patch_i, stock);
+            life.tick_with_env(8, &mut led, &env);
+            assert_eq!(led.totals(), init0, "zero elemental drift under P3 benthic uptake");
+            let o_res = &life.organisms[0];
+            assert!(
+                o_res.ingested <= 3,
+                "unified Holling ceiling violated on single interval: {}",
+                o_res.ingested
+            );
+            (o_res.ingested as f64 + o_res.ingest_residue_bed, o_res.ingested)
+        };
+
+        let (i1_on, _) = run_patch_stock(1, false);
+        let (i10_on, _) = run_patch_stock(10, false);
+        let (i60_on, g60_on) = run_patch_stock(PATCH_CAP, false);
+        let (i1_off, _) = run_patch_stock(1, true);
+        let (i10_off, _) = run_patch_stock(10, true);
+
+        let ratio_on = i10_on / i1_on.max(1e-12);
+        let ratio_off = i10_off / i1_off.max(1e-12);
+        assert!(i1_on > 0.25 && i10_on > i1_on && i60_on >= i10_on && i60_on <= 2.8 + 1e-9 && g60_on <= 3);
+        assert!(
+            ratio_on > ratio_off * 1.5,
+            "P3 mass-action encounter must sharpen P=10 vs P=1 gradient without breaking cap: ratio_on={ratio_on:.2} ({i10_on:.3}/{i1_on:.3}) vs ratio_off={ratio_off:.2} ({i10_off:.3}/{i1_off:.3})"
+        );
+    }
+
+    #[test]
+    fn canopy_bin_atten_avx2_matches_scalar_0ulp() {
+        let mut cases: Vec<(f64, [f64; 4])> = vec![
+            (0.0, [0.0, 0.0, 0.0, 0.0]),
+            (-0.0, [-0.0, 0.0, -0.0, 0.0]),
+            (0.0, [1e-12, 0.0, 0.25, 0.0]),
+            (0.5, [0.5, 0.5, 0.5, 0.5]),
+            (1.25, [0.0, 0.3, 1.8, 3.4]),
+            (10.0, [0.0, 12.5, 699.5, 705.0]),
+            (800.0, [800.0, 800.0, 800.0, 800.0]),
+            (720.0, [0.0, 1e-16, 480.0, 800.0]),
+        ];
+        for i in 0..120u64 {
+            let ct = if i % 7 == 0 {
+                0.0
+            } else {
+                unit(draw(4242, i, 1, 0)) * if i % 11 == 0 { 900.0 } else { 8.0 }
+            };
+            let q = if i % 5 == 0 {
+                [ct; 4]
+            } else {
+                [
+                    if i % 3 == 0 { 0.0 } else { unit(draw(4242, i, 2, 1)) * 6.0 },
+                    unit(draw(4242, i, 2, 2)) * 12.0,
+                    if i % 9 == 0 { 750.0 } else { unit(draw(4242, i, 2, 3)) * 1e-9 },
+                    unit(draw(4242, i, 2, 4)) * 50.0,
+                ]
+            };
+            cases.push((ct, q));
+        }
+        #[cfg(target_arch = "x86_64")]
+        if crate::simd4::avx2_available() {
+            for (idx, &(ct, qt)) in cases.iter().enumerate() {
+                let sc = canopy_bin_atten_from_taus_scalar(ct, qt);
+                // SAFETY: `avx2_available()` checked above.
+                let av = unsafe { canopy_bin_atten_from_taus_avx2(ct, qt) };
+                assert_eq!(
+                    sc.col_par.to_bits(),
+                    av.col_par.to_bits(),
+                    "col_par ULP mismatch at case {idx}: ct={ct:?} qt={qt:?}"
+                );
+                assert_eq!(
+                    sc.col_uv.to_bits(),
+                    av.col_uv.to_bits(),
+                    "col_uv ULP mismatch at case {idx}: ct={ct:?} qt={qt:?}"
+                );
+                for q in 0..4 {
+                    assert_eq!(
+                        sc.quad_par[q].to_bits(),
+                        av.quad_par[q].to_bits(),
+                        "quad_par[{q}] ULP mismatch at case {idx}: ct={ct:?} qt={qt:?}"
+                    );
+                    assert_eq!(
+                        sc.quad_uv[q].to_bits(),
+                        av.quad_uv[q].to_bits(),
+                        "quad_uv[{q}] ULP mismatch at case {idx}: ct={ct:?} qt={qt:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quad_tau_bins_bincode_byte_exact_golden() {
+        let make_dense = |len: usize| -> Vec<[[f64; 4]; N_LIGHT_BINS]> {
+            let mut v = vec![[[0.0f64; 4]; N_LIGHT_BINS]; len];
+            if len == 0 {
+                return v;
+            }
+            let nan_a = f64::from_bits(0x7ff8_0000_0000_1234);
+            let nan_b = f64::from_bits(0x7ff8_0000_0000_5678);
+            // Row 0: -0.0 in bin 0 & bin 17 + NaN payloads + infinities
+            v[0][0] = [-0.0, 0.0, -0.0, 0.0];
+            v[0][1] = [nan_a, nan_b, f64::INFINITY, f64::NEG_INFINITY];
+            v[0][17] = [0.0, -0.0, 1.25, -0.0];
+            if len > 5 {
+                // Row 5: single-bin transitions and typical monotonic canopy sequence
+                let mut cur = [0.0; 4];
+                for b in 3..N_LIGHT_BINS {
+                    if b == 3 || b == 7 || b == 12 || b == 29 {
+                        cur = [
+                            cur[0] + 0.1 * (b as f64),
+                            cur[1] + 0.25,
+                            cur[2] + 0.5,
+                            cur[3] + 1.0,
+                        ];
+                    }
+                    v[5][b] = cur;
+                }
+            }
+            if len > 31 {
+                // Boundary row of first 32-cell chunk: alternating nonzero / +0.0 / -0.0
+                for b in 0..N_LIGHT_BINS {
+                    v[31][b] = match b % 4 {
+                        0 => [0.5, 1.0, 1.5, 2.0],
+                        1 => [0.0; 4],
+                        2 => [-0.0, 0.0, -0.0, 0.0],
+                        _ => [nan_b, f64::MAX, f64::MIN_POSITIVE, 0.0],
+                    };
+                }
+            }
+            if len > 32 {
+                // First row of second chunk (also exercises non-multiple len=33): non-zero tail
+                for b in 10..N_LIGHT_BINS {
+                    v[32][b] = [2.0, 3.0, 4.0, 5.0];
+                }
+            }
+            if len == CELLS {
+                // Final partial chunk row
+                for b in 15..20 {
+                    v[CELLS - 1][b] = [0.125, -0.0, 0.375, nan_a];
+                }
+            }
+            v
+        };
+
+        use bincode::Options;
+        let opts = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_little_endian()
+            .reject_trailing_bytes();
+
+        for len in [0usize, 33, CELLS] {
+            let dense = make_dense(len);
+            let dense_bytes = bincode::serialize(&dense).unwrap();
+            let dense_opts_bytes = opts.serialize(&dense).unwrap();
+
+            let mut rle = QuadTauBins::default();
+            for row in &dense {
+                rle.push_row(row);
+            }
+            assert_eq!(rle.len(), len);
+            let rle_bytes = bincode::serialize(&rle).unwrap();
+            assert_eq!(
+                rle_bytes, dense_bytes,
+                "QuadTauBins serialize byte mismatch for len={len}"
+            );
+            assert_eq!(
+                opts.serialize(&rle).unwrap(),
+                dense_opts_bytes,
+                "QuadTauBins DefaultOptions serialize byte mismatch for len={len}"
+            );
+
+            let decoded: QuadTauBins = bincode::deserialize(&dense_bytes).unwrap();
+            assert_eq!(decoded.len(), len);
+            assert_eq!(
+                bincode::serialize(&decoded).unwrap(),
+                dense_bytes,
+                "QuadTauBins re-serialize byte mismatch for len={len}"
+            );
+            let decoded_opts: QuadTauBins = opts.deserialize(&dense_opts_bytes).unwrap();
+            assert_eq!(
+                opts.serialize(&decoded_opts).unwrap(),
+                dense_opts_bytes,
+                "QuadTauBins DefaultOptions re-serialize byte mismatch for len={len}"
+            );
+            for (c, expected_row) in dense.iter().enumerate() {
+                let got_row = decoded.materialize_row(c);
+                let got_opts_row = decoded_opts.materialize_row(c);
+                for b in 0..N_LIGHT_BINS {
+                    for q in 0..4 {
+                        assert_eq!(
+                            got_row[b][q].to_bits(),
+                            expected_row[b][q].to_bits(),
+                            "bit mismatch len={len} c={c} b={b} q={q}"
+                        );
+                        assert_eq!(
+                            got_opts_row[b][q].to_bits(),
+                            expected_row[b][q].to_bits(),
+                            "opts bit mismatch len={len} c={c} b={b} q={q}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compute_host_uv_exposures_indices_handles_p2_eps_zero_uncached() {
+        let mut led = inventory();
+        let mut life = Life::new(717, &mut led);
+        life.p2_spatial_eps = 0.0;
+        life.canopy_cache_valid = false;
+        let env = sphere::default_env_cells(1.0, 291.0);
+        let need: Vec<usize> = (0..life.organisms.len().min(8)).collect();
+        let uv = life.compute_host_uv_exposures_indices(&env, &need);
+        assert_eq!(uv.len(), need.len());
+        assert!(uv.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0));
+    }
+
+    #[test]
+    fn p2_off_photon_scaling_0ulp_matches_legacy() {
+        let mut env = sphere::default_env_cells(1.0, 291.0);
+        for e in &mut env {
+            e.elevation_m = -10.0;
+            e.sea_level_m = 0.0;
+            e.current_uv = [0.0, 0.0];
+        }
+        let mut led = inventory();
+        let mut life = Life::new(818, &mut led);
+        life.mutations_enabled = false;
+        life.p2_spatial_eps = 0.0;
+        let ob: i64 = life.organisms.iter().map(|o| o.biomass).sum();
+        if ob > 0 {
+            led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob)
+                .unwrap();
+        }
+        life.organisms.clear();
+        let c = 10usize;
+        let mut add_org = |id: u64, x: f64, y: f64, mass: i64| {
+            let mut g = development::basal(false);
+            g.loci[0].weights = [24_000, -16_000, -16_000, 0, 0, 0, 0, 0];
+            let m = Reaction::Photosynthesis.react(&mut led, mass).unwrap();
+            let mut o = Organism::born(id, 0, 0, 0, 1, g, c, [x, y, -0.5], m, 250_000);
+            o.expr.photo = 0.90;
+            o.expr.chemo = 0.0;
+            o.expr.gut = 0.0;
+            life.organisms.push(o);
+        };
+        add_org(1, 0.25, -0.25, 32);
+        add_org(2, -0.5, 0.5, 48);
+        add_org(3, 0.0, 0.0, 24);
+        life.sort_organisms_canonical();
+        let mut eco_ranges = vec![(0usize, 0usize); CELLS];
+        try_build_cell_org_ranges(&life.organisms, &mut eco_ranges);
+        life.flora_csr.ensure_for(&life.sessile_flora);
+        let mut par_col = Vec::new();
+        let mut par_grad = Vec::new();
+        let mut surf_par_grad = Vec::new();
+        let mut tau_col = Vec::new();
+        let mut tau_grad = Vec::new();
+        let mut det_grad = Vec::new();
+        let mut col_tau_bins = Vec::new();
+        let mut row_clean = Vec::new();
+        let mut org_photons = Vec::new();
+        let mut flora_photons = Vec::new();
+        let mut canopy = CanopyScratch::default();
+        ensure_wet_grad_stencil(
+            &env,
+            &mut life.wet_grad_mask,
+            &mut life.scratch_elev_bits,
+            &mut life.wet_grad_w,
+            &mut life.wet_grad_len,
+            &mut life.max_nb_elev_m,
+        );
+        compute_canopy_light_fields(
+            &life.organisms,
+            &life.sessile_flora,
+            &eco_ranges,
+            None,
+            &life.flora_csr,
+            &life.cell_labile,
+            &life.wet_grad_w,
+            &life.wet_grad_len,
+            life.depletion_radius_m,
+            0.0,
+            &env,
+            &mut par_col,
+            &mut par_grad,
+            &mut surf_par_grad,
+            &mut tau_col,
+            &mut tau_grad,
+            &mut det_grad,
+            &mut col_tau_bins,
+            None,
+            &mut row_clean,
+            None,
+            None,
+            None,
+            Some(&mut org_photons),
+            Some(&mut flora_photons),
+            &mut canopy,
+            Some(1),
+            true,
+        );
+
+        let kappa = (life.depletion_radius_m * 14.0).max(1e-9);
+        let d_bed = (env[c].sea_level_m - env[c].elevation_m).max(0.0);
+        let f0 = par_col[c];
+        let gp = par_grad[c];
+        let mut tau_b = 0.0;
+        let mut wh_sum = 0.0;
+        let mut whs = Vec::new();
+        for o in &life.organisms {
+            let (sigma, w) = o.photic_cross_section(kappa);
+            let h_j = if f0 > 1e-12 {
+                (f0 + gp[0] * o.position[0] + gp[1] * o.position[1]).max(0.0) / f0
+            } else {
+                0.0
+            };
+            tau_b += sigma * h_j;
+            let wh = w * h_j;
+            wh_sum += wh;
+            whs.push(wh);
+        }
+        let layer = depth_to_light_bin(0.5);
+        let z_top = light_bin_depth_m(layer).min(d_bed);
+        let z_bot = light_bin_depth_m(layer + 1).min(d_bed);
+        let f_rem = empty_bin_neg_expm1_table()
+            .iter()
+            .take(layer)
+            .fold(f0, |acc, &s| (acc - acc * s).max(0.0));
+        let tau_w = K_PAR_DEPTH * (z_bot - z_top).max(0.0);
+        let tau_tot = tau_w + tau_b;
+        let removed = f_rem * (-libm::expm1(-tau_tot));
+        let b_l = removed * (tau_b / tau_tot);
+        for (i, &wh) in whs.iter().enumerate() {
+            let expected = (b_l * wh / wh_sum) / kappa;
+            assert_eq!(
+                org_photons[i].to_bits(),
+                expected.to_bits(),
+                "0-ULP p2_eps=0 photon mismatch at org {i}: got={} exp={}",
+                org_photons[i],
+                expected
+            );
+        }
+        let (b_s, wh_s, ws_s, kap_s) = (0.1f64, 0.1f64, 0.2f64, 0.1f64);
+        assert_ne!(
+            ((b_s / ws_s) / kap_s * wh_s).to_bits(),
+            ((b_s * wh_s / ws_s) / kap_s).to_bits()
+        );
+    }
+
+    #[test]
+    fn p2_empty_bin_residual_quadrant_flux_closes_budget() {
+        let mut env = sphere::default_env_cells(1.0, 291.0);
+        for e in &mut env {
+            e.elevation_m = -20.0;
+            e.sea_level_m = 0.0;
+            e.current_uv = [0.0, 0.0];
+        }
+        let mut led = inventory();
+        let mut life = Life::new(819, &mut led);
+        life.mutations_enabled = false;
+        let ob: i64 = life.organisms.iter().map(|o| o.biomass).sum();
+        if ob > 0 {
+            led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob)
+                .unwrap();
+        }
+        life.organisms.clear();
+        let c = 12usize;
+        for idx in 0..90u64 {
+            let mut g = development::basal(false);
+            g.loci[0].weights = [24_000, -16_000, -16_000, 0, 0, 0, 0, 0];
+            let m = Reaction::Photosynthesis.react(&mut led, 40).unwrap();
+            let pos = match idx % 3 {
+                0 => [-1.5, -1.5, -0.005],
+                1 => [1.5, -1.5, -0.005],
+                _ => [-1.5, 1.5, -0.005],
+            };
+            let mut o = Organism::born(idx + 1, 0, 0, 0, 1, g, c, pos, m, 250_000);
+            o.expr.photo = 1.0;
+            o.expr.chemo = 0.0;
+            o.expr.gut = 0.0;
+            life.organisms.push(o);
+        }
+        life.depletion_radius_m = 1.0;
+        life.sort_organisms_canonical();
+        let mut eco_ranges = vec![(0usize, 0usize); CELLS];
+        try_build_cell_org_ranges(&life.organisms, &mut eco_ranges);
+        life.flora_csr.ensure_for(&life.sessile_flora);
+        let mut par_col = Vec::new();
+        let mut par_grad = Vec::new();
+        let mut surf_par_grad = Vec::new();
+        let mut tau_col = Vec::new();
+        let mut tau_grad = Vec::new();
+        let mut det_grad = Vec::new();
+        let mut col_tau_bins = Vec::new();
+        let mut col_quad = QuadTauBins::zeros(CELLS);
+        let mut row_clean = Vec::new();
+        let mut atten = CanopyAttenTable::default();
+        let mut rad_bal = Vec::new();
+        let mut canopy = CanopyScratch::default();
+        ensure_wet_grad_stencil(
+            &env,
+            &mut life.wet_grad_mask,
+            &mut life.scratch_elev_bits,
+            &mut life.wet_grad_w,
+            &mut life.wet_grad_len,
+            &mut life.max_nb_elev_m,
+        );
+        let eps = 0.5;
+        compute_canopy_light_fields(
+            &life.organisms,
+            &life.sessile_flora,
+            &eco_ranges,
+            None,
+            &life.flora_csr,
+            &life.cell_labile,
+            &life.wet_grad_w,
+            &life.wet_grad_len,
+            life.depletion_radius_m,
+            eps,
+            &env,
+            &mut par_col,
+            &mut par_grad,
+            &mut surf_par_grad,
+            &mut tau_col,
+            &mut tau_grad,
+            &mut det_grad,
+            &mut col_tau_bins,
+            Some(&mut col_quad),
+            &mut row_clean,
+            Some(&mut atten),
+            None,
+            Some(&mut rad_bal),
+            None,
+            None,
+            &mut canopy,
+            Some(1),
+            true,
+        );
+        let rb = rad_bal[c];
+        let tot = rb[0] + rb[1] + rb[2];
+        assert!(
+            (tot - par_col[c]).abs() < 1e-12,
+            "rad balance mismatch: sum={tot} vs par={}",
+            par_col[c]
+        );
+        let exp_q3_bed = 0.25 * par_col[c] * libm::exp(-K_PAR_DEPTH * 20.0);
+        assert!(
+            (rb[2] - eps * exp_q3_bed).abs() < 1e-9,
+            "empty-bin residual quadrant water attenuation failed: bottom={} vs expected {}",
+            rb[2],
+            eps * exp_q3_bed
+        );
+    }
+
+    #[test]
+    fn p2_eps_and_kappa_toggle_invalidates_stale_canopy_and_matches_fresh_rebuild() {
+        let mut env = sphere::default_env_cells(1.0, 291.0);
+        for e in &mut env {
+            e.elevation_m = -10.0;
+            e.sea_level_m = 0.0;
+            e.current_uv = [0.0, 0.0];
+        }
+        let mut led = inventory();
+        let mut life = Life::new(820, &mut led);
+        life.mutations_enabled = false;
+        let ob: i64 = life.organisms.iter().map(|o| o.biomass).sum();
+        if ob > 0 {
+            led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob)
+                .unwrap();
+        }
+        life.organisms.clear();
+        let c = 15usize;
+        for idx in 1..=10u64 {
+            let mut g = development::basal(false);
+            g.loci[0].weights = [24_000, -16_000, -16_000, 0, 0, 0, 0, 0];
+            let m = Reaction::Photosynthesis.react(&mut led, 40).unwrap();
+            let mut o = Organism::born(idx, 0, 0, 0, 1, g, c, [-0.9, -0.9, -0.005], m, 250_000);
+            o.expr.photo = 0.95;
+            o.sessile_anchored = true;
+            life.organisms.push(o);
+        }
+        let mut probe_g = development::basal(false);
+        probe_g.loci[0].weights = [24_000, -16_000, -16_000, 0, 0, 0, 0, 0];
+        let probe_m = Reaction::Photosynthesis.react(&mut led, 32).unwrap();
+        let mut probe =
+            Organism::born(12, 0, 0, 0, 1, probe_g, c, [-0.9, -0.9, -0.5], probe_m, 250_000);
+        probe.expr.photo = 0.6;
+        let probe_id = probe.id;
+        life.organisms.push(probe);
+
+        life.set_p2_spatial_eps(0.0);
+        life.tick_with_env(0, &mut led, &env);
+
+        life.set_p2_spatial_eps(0.15);
+        life.depletion_radius_m = 0.025;
+        let uv_toggled = life.compute_host_uv_exposures(&env);
+        let p_idx = life.organisms.iter().position(|o| o.id == probe_id).unwrap();
+
+        let mut fresh = life.clone();
+        fresh.canopy_cache_valid = false;
+        fresh.scratch_canopy_quad_stale = false;
+        fresh.scratch_canopy_cached_eps_bits = None;
+        fresh.scratch_canopy_cached_kappa_bits = None;
+        let uv_fresh = fresh.compute_host_uv_exposures(&env);
+        assert_eq!(
+            uv_toggled[p_idx].to_bits(),
+            uv_fresh[p_idx].to_bits(),
+            "compute_host_uv_exposures used stale canopy after p2_eps/kappa toggle"
+        );
+
+        life.set_p2_spatial_eps(0.0);
+        life.tick_with_env(2, &mut led, &env);
+        life.set_p2_spatial_eps(0.35);
+        life.depletion_radius_m = 0.04;
+        let mut fresh4 = life.clone();
+        let mut led4 = led.clone();
+        fresh4.scratch_canopy_quad_stale = true;
+        fresh4.scratch_canopy_atten.clear();
+        fresh4.canopy_cache_valid = false;
+        life.tick_with_env(4, &mut led, &env);
+        fresh4.tick_with_env(4, &mut led4, &env);
+        let p_after = life.organisms.iter().position(|o| o.id == probe_id).unwrap();
+        let p_fresh = fresh4.organisms.iter().position(|o| o.id == probe_id).unwrap();
+        assert_eq!(
+            life.organisms[p_after].brain.last_sense.photons,
+            fresh4.organisms[p_fresh].brain.last_sense.photons
+        );
+    }
+
+    #[test]
+    fn p2_off_to_on_zero_tick_checkpoint_roundtrip_rebuilds_quad_vision() {
+        let mut env = sphere::default_env_cells(1.0, 291.0);
+        for e in &mut env {
+            e.elevation_m = -10.0;
+            e.sea_level_m = 0.0;
+            e.current_uv = [0.0, 0.0];
+        }
+        let mut led = inventory();
+        let mut life = Life::new(820, &mut led);
+        life.mutations_enabled = false;
+        let ob: i64 = life.organisms.iter().map(|o| o.biomass).sum();
+        if ob > 0 {
+            led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob)
+                .unwrap();
+        }
+        life.organisms.clear();
+        let c = 15usize;
+        for idx in 1..=10u64 {
+            let mut g = development::basal(false);
+            g.loci[0].weights = [24_000, -16_000, -16_000, 0, 0, 0, 0, 0];
+            let m = Reaction::Photosynthesis.react(&mut led, 40).unwrap();
+            let mut o = Organism::born(idx, 0, 0, 0, 1, g, c, [-0.9, -0.9, -0.005], m, 250_000);
+            o.expr.photo = 0.95;
+            o.sessile_anchored = true;
+            life.organisms.push(o);
+        }
+        let mut probe_g = development::basal(false);
+        probe_g.loci[0].weights = [24_000, -16_000, -16_000, 0, 0, 0, 0, 0];
+        let probe_m = Reaction::Photosynthesis.react(&mut led, 32).unwrap();
+        let mut probe =
+            Organism::born(12, 0, 0, 0, 1, probe_g, c, [-0.9, -0.9, -0.5], probe_m, 250_000);
+        probe.expr.photo = 0.6;
+        let probe_id = probe.id;
+        life.organisms.push(probe);
+
+        life.set_p2_spatial_eps(0.0);
+        life.tick_with_env(0, &mut led, &env);
+
+        let mut stale_sim = life.clone();
+        stale_sim.p2_spatial_eps = 0.35;
+        let stale_bytes = bincode::serialize(&stale_sim).unwrap();
+
+        life.set_p2_spatial_eps(0.35);
+        let bytes = bincode::serialize(&life).unwrap();
+        let mut reloaded: Life = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(reloaded.scratch_col_quad_tau_bins.len(), 0);
+        assert!(!reloaded.scratch_canopy_quad_stale);
+
+        let uv_reloaded = reloaded.compute_host_uv_exposures(&env);
+        let mut fresh: Life = bincode::deserialize(&bytes).unwrap();
+        fresh.scratch_canopy_quad_stale = true;
+        fresh.scratch_canopy_atten.clear();
+        fresh.canopy_cache_valid = false;
+        let uv_fresh = fresh.compute_host_uv_exposures(&env);
+        let p_uv = reloaded
+            .organisms
+            .iter()
+            .position(|o| o.id == probe_id)
+            .unwrap();
+        assert_eq!(uv_reloaded[p_uv].to_bits(), uv_fresh[p_uv].to_bits());
+
+        let mut reloaded_vis: Life = bincode::deserialize(&bytes).unwrap();
+        let mut led_vis = led.clone();
+        let mut fresh_vis: Life = bincode::deserialize(&bytes).unwrap();
+        fresh_vis.scratch_canopy_quad_stale = true;
+        fresh_vis.scratch_canopy_atten.clear();
+        fresh_vis.canopy_cache_valid = false;
+        let mut led_fresh_vis = led.clone();
+        let mut stale_vis: Life = bincode::deserialize(&stale_bytes).unwrap();
+        let mut led_stale_vis = led.clone();
+
+        reloaded_vis.tick_with_env(4, &mut led_vis, &env);
+        fresh_vis.tick_with_env(4, &mut led_fresh_vis, &env);
+        stale_vis.tick_with_env(4, &mut led_stale_vis, &env);
+
+        let p_rel = reloaded_vis
+            .organisms
+            .iter()
+            .position(|o| o.id == probe_id)
+            .unwrap();
+        let p_fre = fresh_vis
+            .organisms
+            .iter()
+            .position(|o| o.id == probe_id)
+            .unwrap();
+        let p_sta = stale_vis
+            .organisms
+            .iter()
+            .position(|o| o.id == probe_id)
+            .unwrap();
+        assert_eq!(
+            reloaded_vis.organisms[p_rel].brain.last_sense.photons,
+            fresh_vis.organisms[p_fre].brain.last_sense.photons
+        );
+        assert_ne!(
+            reloaded_vis.organisms[p_rel].brain.last_sense.photons,
+            stale_vis.organisms[p_sta].brain.last_sense.photons,
+            "fixture must separate true quadrant vision from stale replicated-column tau"
+        );
+    }
+
+    #[test]
+    fn pre_turnover_surface_bin0_photon_share_matches_l1() {
+        let mut led = inventory();
+        let mut life = Life::new(821, &mut led);
+        let env = sphere::default_env_cells(1.0, 291.0);
+        assert_eq!(life.last_l1_surface_bin0_photon_share(), None);
+        life.tick_with_env(0, &mut led, &env);
+        assert_eq!(life.last_l1_photon_tick(), Some(0));
+        let share = life
+            .last_l1_surface_bin0_photon_share()
+            .expect("L1 tick 0 should capture surface_bin0_photon_share");
+        assert!(share.is_finite() && (0.0..=1.0).contains(&share));
+        if life.organisms.len() == life.org_photons().len() {
+            let mut ref_b0 = 0.0f64;
+            let mut ref_tot = 0.0f64;
+            for (o, &ph) in life.organisms.iter().zip(life.org_photons().iter()) {
+                if o.land.is_some() || o.biomass <= 0 || !ph.is_finite() || ph <= 0.0 {
+                    continue;
+                }
+                let env_c = &env[o.cell % CELLS];
+                if env_c.sea_level_m.is_finite()
+                    && env_c.elevation_m.is_finite()
+                    && env_c.elevation_m < env_c.sea_level_m
+                {
+                    ref_tot += ph;
+                    let depth = (env_c.sea_level_m - o.position[2]).max(0.0);
+                    if is_light_bin0(depth) {
+                        ref_b0 += ph;
+                    }
+                }
+            }
+            let ref_share = if ref_tot > 1e-18 { ref_b0 / ref_tot } else { 0.0 };
+            assert!(
+                (share - ref_share).abs() < 1e-12,
+                "tick 0 share mismatch: {share} vs {ref_share}"
+            );
+        }
+        let mut saw_turnover_mismatch = false;
+        for t in 1..=600 {
+            life.tick_with_env(t, &mut led, &env);
+            if t % 8 == 0 && life.organisms.len() != life.org_photons().len() {
+                saw_turnover_mismatch = true;
+                let s_now = life
+                    .last_l1_surface_bin0_photon_share()
+                    .expect("share populated on L1 turnover tick");
+                assert!(s_now.is_finite() && (0.0..=1.0).contains(&s_now));
+                assert_eq!(life.last_l1_photon_tick(), Some(t));
+                break;
+            }
+        }
+        assert!(
+            saw_turnover_mismatch,
+            "expected post-L1 birth/death turnover to change organisms.len() != org_photons().len()"
+        );
     }
 }

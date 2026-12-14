@@ -795,6 +795,7 @@ impl Default for QuadAvx2Scratch {
         unsafe {
             let mut uninit = core::mem::MaybeUninit::<Self>::zeroed();
             let ptr = uninit.as_mut_ptr();
+            core::ptr::write(&raw mut (*ptr).proto3.work.hd_tail, None);
             core::ptr::write(&raw mut (*ptr).legged_pair[0].last_same_lc, None);
             core::ptr::write(&raw mut (*ptr).legged_pair[1].last_same_lc, None);
             core::ptr::write(&raw mut (*ptr).pelagic_cold, None);
@@ -902,6 +903,7 @@ impl QuadAvx2Scratch {
         // SAFETY: `ptr` came from `alloc_zeroed(layout)` with proper size and alignment, and
         // `Option` fields are written `None` via raw pointer writes without creating uninit references.
         unsafe {
+            core::ptr::write(&raw mut (*ptr).proto3.work.hd_tail, None);
             core::ptr::write(&raw mut (*ptr).legged_pair[0].last_same_lc, None);
             core::ptr::write(&raw mut (*ptr).legged_pair[1].last_same_lc, None);
             core::ptr::write(&raw mut (*ptr).pelagic_cold, None);
@@ -5804,104 +5806,176 @@ impl Mechanics {
         let one = F64x4::splat(1.0);
         let eps60 = F64x4::splat(1e-60);
         let [mut cna, mut cta, mut cnb, mut ctb] = *masks_ref;
-        macro_rules! contact_friction_one {
-            (
-                $i:expr,
-                $bit:expr,
-                $new_ln:expr,
-                $in_contact:expr,
-                $in_c_m:expr,
-                $mu_v:expr,
-                $mu_pos:expr,
-                $ct_mask:ident,
-                $jac:expr,
-                $st:expr
-            ) => {{
-                if $in_c_m == 15 {
-                    let orig_vx = $st.vx[$i];
-                    let orig_vy = $st.vy[$i];
-                    let orig_ltx = $st.contact_lam_ctx[$i];
-                    let orig_lty = $st.contact_lam_cty[$i];
-                    let sc = $jac.im_ih_arr[$i];
-                    let mh = $jac.contact_mh[$i];
-                    let tx0 = orig_ltx.vsub(mh.vmul(orig_vx));
-                    let ty0 = orig_lty.vsub(mh.vmul(orig_vy));
-                    let lim = $mu_v.vmul($new_ln);
-                    let tn2 = tx0.vmul(tx0).vadd(ty0.vmul(ty0));
-                    let slip = tn2.vgt(lim.vmul(lim)).vand(tn2.vgt(eps60));
-                    let (tx_c, ty_c) = if slip.movemask() != 0 {
-                        let s = lim.vdiv(F64x4::vselect(slip, tn2, one).vsqrt());
-                        (
-                            F64x4::vselect(slip, tx0.vmul(s), tx0),
-                            F64x4::vselect(slip, ty0.vmul(s), ty0),
-                        )
-                    } else {
-                        (tx0, ty0)
-                    };
-                    let dtx = tx_c.vsub(orig_ltx);
-                    let dty = ty_c.vsub(orig_lty);
-                    $st.vx[$i] = orig_vx.vadd(sc.vmul(dtx));
-                    $st.vy[$i] = orig_vy.vadd(sc.vmul(dty));
-                    $st.contact_lam_ctx[$i] = tx_c;
-                    $st.contact_lam_cty[$i] = ty_c;
-                    if tx_c.vne(zero).vor(ty_c.vne(zero)).movemask() != 0 {
-                        $ct_mask |= $bit;
-                    } else {
-                        $ct_mask &= !$bit;
-                    }
-                } else if $in_c_m != 0 || ($ct_mask & $bit) != 0 {
-                    let has_ct = if ($ct_mask & $bit) != 0 {
-                        $st.contact_lam_ctx[$i]
-                            .vne(zero)
-                            .vor($st.contact_lam_cty[$i].vne(zero))
-                            .vand($mu_pos)
-                    } else {
-                        zero
-                    };
-                    if $in_c_m != 0 || has_ct.movemask() != 0 {
-                        let orig_vx = $st.vx[$i];
-                        let orig_vy = $st.vy[$i];
-                        let orig_ltx = $st.contact_lam_ctx[$i];
-                        let orig_lty = $st.contact_lam_cty[$i];
-                        let sc = $jac.im_ih_arr[$i];
-                        let mh = $jac.contact_mh[$i];
-                        let tx0 = orig_ltx.vsub(mh.vmul(orig_vx));
-                        let ty0 = orig_lty.vsub(mh.vmul(orig_vy));
-                        let lim = $mu_v.vmul($new_ln);
-                        let tn2 = tx0.vmul(tx0).vadd(ty0.vmul(ty0));
-                        let slip = tn2.vgt(lim.vmul(lim)).vand(tn2.vgt(eps60));
-                        let (tx_c, ty_c) = if slip.movemask() != 0 {
-                            let s = lim.vdiv(F64x4::vselect(slip, tn2, one).vsqrt());
-                            (
-                                F64x4::vselect(slip, tx0.vmul(s), tx0),
-                                F64x4::vselect(slip, ty0.vmul(s), ty0),
-                            )
+        macro_rules! contact_node_quad {
+            ($i:expr, $bit:expr, $any_mu:expr, $mu_v:expr, $mu_pos:expr, $cn_mask:ident, $ct_mask:ident, $jac:expr, $st:expr) => {{
+                let vz = $st.vz[$i];
+                let gi = $jac.contact_g0[$i].vadd(h_v.vmul(vz));
+                if (($cn_mask | $ct_mask) & $bit) != 0 || gi.vgt(zero).movemask() != 15 {
+                    let old_ln = $st.contact_lam_cn[$i];
+                    let new_ln = old_ln.vsub(gi.vmul($jac.contact_m[$i])).vmax(zero);
+                    let dln = new_ln.vsub(old_ln);
+                    let dln_nz = dln.vne(zero);
+                    let dln_m = dln_nz.movemask();
+                    if dln_m != 0 {
+                        let chosen = if dln_m == 15 {
+                            $st.contact_lam_cn[$i] = new_ln;
+                            $st.vz[$i] = vz.vadd($jac.im_ih_arr[$i].vmul(dln));
+                            new_ln
                         } else {
-                            (tx0, ty0)
+                            let c = F64x4::vselect(dln_nz, new_ln, old_ln);
+                            $st.contact_lam_cn[$i] = c;
+                            $st.vz[$i] = F64x4::vselect(
+                                dln_nz,
+                                vz.vadd($jac.im_ih_arr[$i].vmul(dln)),
+                                vz,
+                            );
+                            c
                         };
-                        let dtx = tx_c.vsub(orig_ltx);
-                        let dty = ty_c.vsub(orig_lty);
-                        let vx_c = orig_vx.vadd(sc.vmul(dtx));
-                        let vy_c = orig_vy.vadd(sc.vmul(dty));
-                        let vx_r = orig_vx.vsub(sc.vmul(orig_ltx));
-                        let vy_r = orig_vy.vsub(sc.vmul(orig_lty));
-                        let vx_ro = F64x4::vselect(has_ct, vx_r, orig_vx);
-                        let vy_ro = F64x4::vselect(has_ct, vy_r, orig_vy);
-                        let ltx_ro = F64x4::vselect(has_ct, zero, orig_ltx);
-                        let lty_ro = F64x4::vselect(has_ct, zero, orig_lty);
-                        $st.vx[$i] = F64x4::vselect($in_contact, vx_c, vx_ro);
-                        $st.vy[$i] = F64x4::vselect($in_contact, vy_c, vy_ro);
-                        let ltx_new = F64x4::vselect($in_contact, tx_c, ltx_ro);
-                        let lty_new = F64x4::vselect($in_contact, ty_c, lty_ro);
-                        $st.contact_lam_ctx[$i] = ltx_new;
-                        $st.contact_lam_cty[$i] = lty_new;
-                        if ltx_new.vne(zero).vor(lty_new.vne(zero)).movemask() != 0 {
-                            $ct_mask |= $bit;
+                        if chosen.vgt(zero).movemask() != 0 {
+                            $cn_mask |= $bit;
                         } else {
-                            $ct_mask &= !$bit;
+                            $cn_mask &= !$bit;
                         }
-                    } else {
-                        $ct_mask &= !$bit;
+                    }
+                    let act = dln_m != 0 || (($cn_mask | $ct_mask) & $bit) != 0;
+                    let need_mu = if ALL_MU_POS { act } else { $any_mu && act };
+                    if need_mu {
+                        let in_contact = if ALL_MU_POS {
+                            new_ln.vgt(zero)
+                        } else {
+                            new_ln.vgt(zero).vand($mu_pos)
+                        };
+                        let in_c_m = in_contact.movemask();
+                        if in_c_m == 15 {
+                            let orig_vx = $st.vx[$i];
+                            let orig_vy = $st.vy[$i];
+                            let orig_ltx = $st.contact_lam_ctx[$i];
+                            let orig_lty = $st.contact_lam_cty[$i];
+                            let sc = $jac.im_ih_arr[$i];
+                            let mh = $jac.contact_mh[$i];
+                            let tx0 = orig_ltx.vsub(mh.vmul(orig_vx));
+                            let ty0 = orig_lty.vsub(mh.vmul(orig_vy));
+                            let lim = $mu_v.vmul(new_ln);
+                            let tn2 = tx0.vmul(tx0).vadd(ty0.vmul(ty0));
+                            let slip = tn2.vgt(lim.vmul(lim)).vand(tn2.vgt(eps60));
+                            let (tx_c, ty_c) = if slip.movemask() != 0 {
+                                let s = lim.vdiv(F64x4::vselect(slip, tn2, one).vsqrt());
+                                (
+                                    F64x4::vselect(slip, tx0.vmul(s), tx0),
+                                    F64x4::vselect(slip, ty0.vmul(s), ty0),
+                                )
+                            } else {
+                                (tx0, ty0)
+                            };
+                            let dtx = tx_c.vsub(orig_ltx);
+                            let dty = ty_c.vsub(orig_lty);
+                            $st.vx[$i] = orig_vx.vadd(sc.vmul(dtx));
+                            $st.vy[$i] = orig_vy.vadd(sc.vmul(dty));
+                            $st.contact_lam_ctx[$i] = tx_c;
+                            $st.contact_lam_cty[$i] = ty_c;
+                            if tx_c.vne(zero).vor(ty_c.vne(zero)).movemask() != 0 {
+                                $ct_mask |= $bit;
+                            } else {
+                                $ct_mask &= !$bit;
+                            }
+                        } else if in_c_m != 0 || ($ct_mask & $bit) != 0 {
+                            let has_ct = if ($ct_mask & $bit) != 0 {
+                                $st.contact_lam_ctx[$i]
+                                    .vne(zero)
+                                    .vor($st.contact_lam_cty[$i].vne(zero))
+                                    .vand($mu_pos)
+                            } else {
+                                zero
+                            };
+                            let release = in_contact.vandnot(has_ct);
+                            let rel_m = release.movemask();
+                            if in_c_m == 0 {
+                                if rel_m != 0 {
+                                    let orig_vx = $st.vx[$i];
+                                    let orig_vy = $st.vy[$i];
+                                    let orig_ltx = $st.contact_lam_ctx[$i];
+                                    let orig_lty = $st.contact_lam_cty[$i];
+                                    let sc = $jac.im_ih_arr[$i];
+                                    $st.vx[$i] = F64x4::vselect(
+                                        release,
+                                        orig_vx.vsub(sc.vmul(orig_ltx)),
+                                        orig_vx,
+                                    );
+                                    $st.vy[$i] = F64x4::vselect(
+                                        release,
+                                        orig_vy.vsub(sc.vmul(orig_lty)),
+                                        orig_vy,
+                                    );
+                                    let ltx_new = F64x4::vselect(release, zero, orig_ltx);
+                                    let lty_new = F64x4::vselect(release, zero, orig_lty);
+                                    $st.contact_lam_ctx[$i] = ltx_new;
+                                    $st.contact_lam_cty[$i] = lty_new;
+                                    if ALL_MU_POS {
+                                        $ct_mask &= !$bit;
+                                    } else if ltx_new.vne(zero).vor(lty_new.vne(zero)).movemask() != 0 {
+                                        $ct_mask |= $bit;
+                                    } else {
+                                        $ct_mask &= !$bit;
+                                    }
+                                } else {
+                                    $ct_mask &= !$bit;
+                                }
+                            } else {
+                                let orig_vx = $st.vx[$i];
+                                let orig_vy = $st.vy[$i];
+                                let orig_ltx = $st.contact_lam_ctx[$i];
+                                let orig_lty = $st.contact_lam_cty[$i];
+                                let sc = $jac.im_ih_arr[$i];
+                                let mh = $jac.contact_mh[$i];
+                                let tx0 = orig_ltx.vsub(mh.vmul(orig_vx));
+                                let ty0 = orig_lty.vsub(mh.vmul(orig_vy));
+                                let lim = $mu_v.vmul(new_ln);
+                                let tn2 = tx0.vmul(tx0).vadd(ty0.vmul(ty0));
+                                let slip = tn2.vgt(lim.vmul(lim)).vand(tn2.vgt(eps60));
+                                let (tx_c, ty_c) = if slip.movemask() != 0 {
+                                    let s = lim.vdiv(F64x4::vselect(slip, tn2, one).vsqrt());
+                                    (
+                                        F64x4::vselect(slip, tx0.vmul(s), tx0),
+                                        F64x4::vselect(slip, ty0.vmul(s), ty0),
+                                    )
+                                } else {
+                                    (tx0, ty0)
+                                };
+                                let dtx = tx_c.vsub(orig_ltx);
+                                let dty = ty_c.vsub(orig_lty);
+                                let vx_c = orig_vx.vadd(sc.vmul(dtx));
+                                let vy_c = orig_vy.vadd(sc.vmul(dty));
+                                let (vx_ro, vy_ro, ltx_ro, lty_ro) = if rel_m != 0 {
+                                    (
+                                        F64x4::vselect(
+                                            release,
+                                            orig_vx.vsub(sc.vmul(orig_ltx)),
+                                            orig_vx,
+                                        ),
+                                        F64x4::vselect(
+                                            release,
+                                            orig_vy.vsub(sc.vmul(orig_lty)),
+                                            orig_vy,
+                                        ),
+                                        F64x4::vselect(release, zero, orig_ltx),
+                                        F64x4::vselect(release, zero, orig_lty),
+                                    )
+                                } else {
+                                    (orig_vx, orig_vy, orig_ltx, orig_lty)
+                                };
+                                $st.vx[$i] = F64x4::vselect(in_contact, vx_c, vx_ro);
+                                $st.vy[$i] = F64x4::vselect(in_contact, vy_c, vy_ro);
+                                let ltx_new = F64x4::vselect(in_contact, tx_c, ltx_ro);
+                                let lty_new = F64x4::vselect(in_contact, ty_c, lty_ro);
+                                $st.contact_lam_ctx[$i] = ltx_new;
+                                $st.contact_lam_cty[$i] = lty_new;
+                                if ltx_new.vne(zero).vor(lty_new.vne(zero)).movemask() != 0 {
+                                    $ct_mask |= $bit;
+                                } else {
+                                    $ct_mask &= !$bit;
+                                }
+                            }
+                        }
                     }
                 }
             }};
@@ -5909,95 +5983,8 @@ impl Mechanics {
 
         for i in 0..core::hint::black_box(N).min(INLINE_NODES) {
             let bit = 1u8 << (i & 7);
-            let vza = st_a.vz[i];
-            let vzb = st_b.vz[i];
-            let gi_a = jac_a.contact_g0[i].vadd(h_v.vmul(vza));
-            let gi_b = jac_b.contact_g0[i].vadd(h_v.vmul(vzb));
-            let skip_a = ((cna | cta) & bit) == 0 && gi_a.vgt(zero).movemask() == 15;
-            let skip_b = ((cnb | ctb) & bit) == 0 && gi_b.vgt(zero).movemask() == 15;
-            if skip_a && skip_b {
-                continue;
-            }
-            let (new_ln_a, dln_m_a) = if !skip_a {
-                let old_ln_a = st_a.contact_lam_cn[i];
-                let new_ln_a = old_ln_a.vsub(gi_a.vmul(jac_a.contact_m[i])).vmax(zero);
-                let dln_a = new_ln_a.vsub(old_ln_a);
-                let dln_nz_a = dln_a.vne(zero);
-                let dln_m_a = dln_nz_a.movemask();
-                if dln_m_a != 0 {
-                    let chosen = if dln_m_a == 15 {
-                        st_a.contact_lam_cn[i] = new_ln_a;
-                        st_a.vz[i] = vza.vadd(jac_a.im_ih_arr[i].vmul(dln_a));
-                        new_ln_a
-                    } else {
-                        let c = F64x4::vselect(dln_nz_a, new_ln_a, old_ln_a);
-                        st_a.contact_lam_cn[i] = c;
-                        st_a.vz[i] = F64x4::vselect(
-                            dln_nz_a,
-                            vza.vadd(jac_a.im_ih_arr[i].vmul(dln_a)),
-                            vza,
-                        );
-                        c
-                    };
-                    if chosen.vgt(zero).movemask() != 0 {
-                        cna |= bit;
-                    } else {
-                        cna &= !bit;
-                    }
-                }
-                (new_ln_a, dln_m_a)
-            } else {
-                (zero, 0)
-            };
-            let (new_ln_b, dln_m_b) = if !skip_b {
-                let old_ln_b = st_b.contact_lam_cn[i];
-                let new_ln_b = old_ln_b.vsub(gi_b.vmul(jac_b.contact_m[i])).vmax(zero);
-                let dln_b = new_ln_b.vsub(old_ln_b);
-                let dln_nz_b = dln_b.vne(zero);
-                let dln_m_b = dln_nz_b.movemask();
-                if dln_m_b != 0 {
-                    let chosen = if dln_m_b == 15 {
-                        st_b.contact_lam_cn[i] = new_ln_b;
-                        st_b.vz[i] = vzb.vadd(jac_b.im_ih_arr[i].vmul(dln_b));
-                        new_ln_b
-                    } else {
-                        let c = F64x4::vselect(dln_nz_b, new_ln_b, old_ln_b);
-                        st_b.contact_lam_cn[i] = c;
-                        st_b.vz[i] = F64x4::vselect(
-                            dln_nz_b,
-                            vzb.vadd(jac_b.im_ih_arr[i].vmul(dln_b)),
-                            vzb,
-                        );
-                        c
-                    };
-                    if chosen.vgt(zero).movemask() != 0 {
-                        cnb |= bit;
-                    } else {
-                        cnb &= !bit;
-                    }
-                }
-                (new_ln_b, dln_m_b)
-            } else {
-                (zero, 0)
-            };
-
-            if (dln_m_a | dln_m_b) == 0 && ((cna | cta | cnb | ctb) & bit) == 0 {
-                continue;
-            }
-            let act_a = dln_m_a != 0 || ((cna | cta) & bit) != 0;
-            let act_b = dln_m_b != 0 || ((cnb | ctb) & bit) != 0;
-            let need_mu_a = if ALL_MU_POS { act_a } else { any_mu_a && act_a };
-            let need_mu_b = if ALL_MU_POS { act_b } else { any_mu_b && act_b };
-            if need_mu_a {
-                let in_c_a = if ALL_MU_POS { new_ln_a.vgt(zero) } else { new_ln_a.vgt(zero).vand(mu_pos_a) };
-                let in_cm_a = in_c_a.movemask();
-                contact_friction_one!(i, bit, new_ln_a, in_c_a, in_cm_a, mu_v_a, mu_pos_a, cta, jac_a, st_a);
-            }
-            if need_mu_b {
-                let in_c_b = if ALL_MU_POS { new_ln_b.vgt(zero) } else { new_ln_b.vgt(zero).vand(mu_pos_b) };
-                let in_cm_b = in_c_b.movemask();
-                contact_friction_one!(i, bit, new_ln_b, in_c_b, in_cm_b, mu_v_b, mu_pos_b, ctb, jac_b, st_b);
-            }
+            contact_node_quad!(i, bit, any_mu_a, mu_v_a, mu_pos_a, cna, cta, jac_a, st_a);
+            contact_node_quad!(i, bit, any_mu_b, mu_v_b, mu_pos_b, cnb, ctb, jac_b, st_b);
         }
         *masks_ref = [cna, cta, cnb, ctb];
         crate::simd4::vzeroupper_after_ptr_win64(masks_ref as *const [u8; 4]);
@@ -6043,34 +6030,38 @@ impl Mechanics {
         c_anc: usize,
         any_mu_a: bool,
         any_mu_b: bool,
+        compute_ns: bool,
         h: f64,
         pair: &mut [LeggedQuadScratch; 2],
         out_ns: &mut (F64x4, F64x4),
     ) {
         assert!(N <= INLINE_NODES && N_EDGES <= INLINE_NODES && M_NA <= MAX_NON_ANC);
-        let h_v = F64x4::splat(h);
+        let zero = F64x4::splat(0.0);
         let a_anc = a_anc & 7;
         let b_anc = b_anc & 7;
         let c_anc = c_anc & 7;
         assert!(a_anc != b_anc && a_anc != c_anc && b_anc != c_anc);
-        for idx in 0..M_NA {
-            let ni_a = usize::from(pair[0].jac.na_node[idx]) & 7;
-            let ni_b = usize::from(pair[1].jac.na_node[idx]) & 7;
-            assert!(ni_a == ni_b);
-            assert!(ni_a != a_anc && ni_a != b_anc && ni_a != c_anc);
-            assert!(ni_b != a_anc && ni_b != b_anc && ni_b != c_anc);
+        #[cfg(debug_assertions)]
+        {
+            for idx in 0..M_NA {
+                let ni_a = usize::from(pair[0].jac.na_node[idx]) & 7;
+                let ni_b = usize::from(pair[1].jac.na_node[idx]) & 7;
+                debug_assert!(ni_a == ni_b);
+                debug_assert!(ni_a != a_anc && ni_a != b_anc && ni_a != c_anc);
+                debug_assert!(ni_b != a_anc && ni_b != b_anc && ni_b != c_anc);
+            }
+            for k in 0..N_EDGES {
+                debug_assert!(
+                    pair[0].jac.edge_child[k] == pair[1].jac.edge_child[k]
+                        && pair[0].jac.edge_parent[k] == pair[1].jac.edge_parent[k]
+                );
+                debug_assert!(
+                    usize::from(pair[0].jac.edge_child[k]) & 7
+                        != usize::from(pair[0].jac.edge_parent[k]) & 7
+                );
+            }
         }
-        for k in 0..N_EDGES {
-            assert!(
-                pair[0].jac.edge_child[k] == pair[1].jac.edge_child[k]
-                    && pair[0].jac.edge_parent[k] == pair[1].jac.edge_parent[k]
-            );
-            assert!(
-                usize::from(pair[0].jac.edge_child[k]) & 7
-                    != usize::from(pair[0].jac.edge_parent[k]) & 7
-            );
-        }
-        let zero = F64x4::splat(0.0);
+        let h_v = F64x4::splat(h);
         let all_mu_pos =
             pair[0].jac.mu_pos_mask.vand(pair[1].jac.mu_pos_mask).movemask() == 15;
         let any_mu_flags = u8::from(any_mu_a) | (u8::from(any_mu_b) << 1);
@@ -6097,7 +6088,7 @@ impl Mechanics {
                     );
                     debug_assert_ne!(i, pi);
 
-                    macro_rules! edge_dl {
+                    macro_rules! edge_step_half {
                         ($jac:expr, $st:expr) => {{
                             let ed = $jac.edge_dir[k];
                             let vxi = $st.vx[i];
@@ -6109,23 +6100,10 @@ impl Mechanics {
                             let dv = [vxi.vsub(vxp), vyi.vsub(vyp), vzi.vsub(vzp)];
                             let jv = dot3_x4(ed, dv);
                             let old_l = $st.edge_lam[k];
-                            $jac.edge_c[k]
+                            let dl = $jac.edge_c[k]
                                 .vadd(h_v.vmul(jv))
                                 .vadd($jac.edge_sref[k].vmul(old_l))
-                                .vmul($jac.edge_neg_inv_den[k])
-                        }};
-                    }
-                    macro_rules! edge_upd {
-                        ($jac:expr, $st:expr, $dl:expr) => {{
-                            let ed = $jac.edge_dir[k];
-                            let old_l = $st.edge_lam[k];
-                            let vxi = $st.vx[i];
-                            let vyi = $st.vy[i];
-                            let vzi = $st.vz[i];
-                            let vxp = $st.vx[pi];
-                            let vyp = $st.vy[pi];
-                            let vzp = $st.vz[pi];
-                            let dl = $dl;
+                                .vmul($jac.edge_neg_inv_den[k]);
                             $st.edge_lam[k] = old_l.vadd(dl);
                             let sci = $jac.im_ih_arr[i].vmul(dl);
                             let scp = $jac.im_ih_arr[pi].vmul(dl);
@@ -6137,15 +6115,13 @@ impl Mechanics {
                             $st.vz[pi] = vzp.vsub(ed[2].vmul(scp));
                         }};
                     }
-                    let dl_a = edge_dl!(jac_a, st_a);
-                    let dl_b = edge_dl!(jac_b, st_b);
-                    edge_upd!(jac_a, st_a, dl_a);
-                    edge_upd!(jac_b, st_b, dl_b);
+                    edge_step_half!(jac_a, st_a);
+                    edge_step_half!(jac_b, st_b);
                 }
 
                 macro_rules! anc_step_x8 {
                     ($idx_a:expr, $ia:expr, $ib:expr) => {{
-                        macro_rules! anc_dl {
+                        macro_rules! anc_step_half {
                             ($jac:expr, $st:expr) => {{
                                 let ad = $jac.anc_dir[$idx_a];
                                 let va = [$st.vx[$ia], $st.vy[$ia], $st.vz[$ia]];
@@ -6155,19 +6131,10 @@ impl Mechanics {
                                     [vb[0].vsub(va[0]), vb[1].vsub(va[1]), vb[2].vsub(va[2])],
                                 );
                                 let old_l = $st.anc_lam[$idx_a];
-                                $jac.anc_c[$idx_a]
+                                let dl = $jac.anc_c[$idx_a]
                                     .vadd(h_v.vmul(jv))
                                     .vadd($jac.anc_sref[$idx_a].vmul(old_l))
-                                    .vmul($jac.anc_neg_inv_den[$idx_a])
-                            }};
-                        }
-                        macro_rules! anc_upd {
-                            ($jac:expr, $st:expr, $dl:expr) => {{
-                                let ad = $jac.anc_dir[$idx_a];
-                                let old_l = $st.anc_lam[$idx_a];
-                                let va = [$st.vx[$ia], $st.vy[$ia], $st.vz[$ia]];
-                                let vb = [$st.vx[$ib], $st.vy[$ib], $st.vz[$ib]];
-                                let dl = $dl;
+                                    .vmul($jac.anc_neg_inv_den[$idx_a]);
                                 $st.anc_lam[$idx_a] = old_l.vadd(dl);
                                 let scb = $jac.im_ih_arr[$ib].vmul(dl);
                                 let sca = $jac.im_ih_arr[$ia].vmul(dl);
@@ -6179,10 +6146,8 @@ impl Mechanics {
                                 $st.vz[$ia] = va[2].vsub(ad[2].vmul(sca));
                             }};
                         }
-                        let dl_a = anc_dl!(jac_a, st_a);
-                        let dl_b = anc_dl!(jac_b, st_b);
-                        anc_upd!(jac_a, st_a, dl_a);
-                        anc_upd!(jac_b, st_b, dl_b);
+                        anc_step_half!(jac_a, st_a);
+                        anc_step_half!(jac_b, st_b);
                     }};
                 }
                 anc_step_x8!(0, a_anc, b_anc);
@@ -6245,14 +6210,16 @@ impl Mechanics {
             pair[0].prof_sw_na_ns += sw_na_ns;
             pair[0].prof_sw_contact_ns += sw_ct_ns;
         }
-        let [s_a, s_b] = pair;
-        let mut ns_a = zero;
-        let mut ns_b = zero;
-        for i in 0..N {
-            ns_a = ns_a.vadd(s_a.st.contact_lam_cn[i]);
-            ns_b = ns_b.vadd(s_b.st.contact_lam_cn[i]);
+        if compute_ns {
+            let [s_a, s_b] = pair;
+            let mut ns_a = zero;
+            let mut ns_b = zero;
+            for i in 0..N {
+                ns_a = ns_a.vadd(s_a.st.contact_lam_cn[i]);
+                ns_b = ns_b.vadd(s_b.st.contact_lam_cn[i]);
+            }
+            *out_ns = (ns_a, ns_b);
         }
-        *out_ns = (ns_a, ns_b);
         crate::simd4::vzeroupper_after_ptr_win64(out_ns as *const (F64x4, F64x4));
     }
 
@@ -7346,18 +7313,47 @@ impl Mechanics {
 
         let final_normal_v = final_normal_sum.vmul(inv_h_v).vmul(inv_h_v);
         let mut nonfin = final_normal_v.vnonfin_sign();
-        for i in 0..n {
-            let (px, py, pz) = (st.px[i], st.py[i], st.pz[i]);
-            let (vx, vy, vz) = (st.vx[i], st.vy[i], st.vz[i]);
-            nonfin = nonfin
-                .vor(px.vnonfin_sign())
-                .vor(py.vnonfin_sign())
-                .vor(pz.vnonfin_sign())
-                .vor(vx.vnonfin_sign())
-                .vor(vy.vnonfin_sign())
-                .vor(vz.vnonfin_sign());
-        }
-        let finite_mask = nonfin.movemask() ^ 15;
+        let (bounds_accum_opt, finite_mask) = if compute_bounds {
+            let mut m_ax = zero;
+            let mut m_ay = zero;
+            let mut m_az = zero;
+            let mut z_lo_v = F64x4::splat(f64::INFINITY);
+            let mut z_hi_v = F64x4::splat(f64::NEG_INFINITY);
+            for i in 0..n {
+                let (px, py, pz) = (st.px[i], st.py[i], st.pz[i]);
+                let (vx, vy, vz) = (st.vx[i], st.vy[i], st.vz[i]);
+                nonfin = nonfin
+                    .vor(px.vnonfin_sign())
+                    .vor(py.vnonfin_sign())
+                    .vor(pz.vnonfin_sign())
+                    .vor(vx.vnonfin_sign())
+                    .vor(vy.vnonfin_sign())
+                    .vor(vz.vnonfin_sign());
+                let mi = st.mass_v[i];
+                let rk = st.rad_v[i];
+                m_ax = m_ax.vadd(mi.vmul(px));
+                m_ay = m_ay.vadd(mi.vmul(py));
+                m_az = m_az.vadd(mi.vmul(pz));
+                let lo_i = pz.vsub(rk);
+                let hi_i = pz.vadd(rk);
+                z_lo_v = F64x4::vselect(lo_i.vlt(z_lo_v), lo_i, z_lo_v);
+                z_hi_v = F64x4::vselect(hi_i.vgt(z_hi_v), hi_i, z_hi_v);
+            }
+            (Some((m_ax, m_ay, m_az, z_lo_v, z_hi_v)), nonfin.movemask() ^ 15)
+        } else {
+            for i in 0..n {
+                let (px, py, pz) = (st.px[i], st.py[i], st.pz[i]);
+                let (vx, vy, vz) = (st.vx[i], st.vy[i], st.vz[i]);
+                nonfin = nonfin
+                    .vor(px.vnonfin_sign())
+                    .vor(py.vnonfin_sign())
+                    .vor(pz.vnonfin_sign())
+                    .vor(vx.vnonfin_sign())
+                    .vor(vy.vnonfin_sign())
+                    .vor(vz.vnonfin_sign());
+            }
+            (None, nonfin.movemask() ^ 15)
+        };
         let final_normal_arr = final_normal_v.to_array();
         if finite_mask == 15 && k_len == 4 {
             let (r0, rest1) = lanes.split_at_mut(1);
@@ -7413,23 +7409,7 @@ impl Mechanics {
             }
         }
 
-        let (bounds_ok_mask, deltas, z_los, z_his) = if compute_bounds {
-            let mut m_ax = zero;
-            let mut m_ay = zero;
-            let mut m_az = zero;
-            let mut z_lo_v = F64x4::splat(f64::INFINITY);
-            let mut z_hi_v = F64x4::splat(f64::NEG_INFINITY);
-            for i in 0..n {
-                let mi = st.mass_v[i];
-                let rk = st.rad_v[i];
-                m_ax = m_ax.vadd(mi.vmul(st.px[i]));
-                m_ay = m_ay.vadd(mi.vmul(st.py[i]));
-                m_az = m_az.vadd(mi.vmul(st.pz[i]));
-                let lo_i = st.pz[i].vsub(rk);
-                let hi_i = st.pz[i].vadd(rk);
-                z_lo_v = F64x4::vselect(lo_i.vlt(z_lo_v), lo_i, z_lo_v);
-                z_hi_v = F64x4::vselect(hi_i.vgt(z_hi_v), hi_i, z_hi_v);
-            }
+        let (bounds_ok_mask, deltas, z_los, z_his) = if let Some((m_ax, m_ay, m_az, z_lo_v, z_hi_v)) = bounds_accum_opt {
             let inv_mt = jac.inv_mt;
             let bx_v = jac.bx_v;
             let by_v = jac.by_v;
@@ -7900,12 +7880,21 @@ impl Mechanics {
 
         let anc_ia = [a_anc as u8, a_anc as u8, b_anc as u8];
         let anc_ib = [b_anc as u8, c_anc as u8, c_anc as u8];
+        assert!(a_anc != b_anc && a_anc != c_anc && b_anc != c_anc);
         for ek in 0..N_EDGES {
-            debug_assert_eq!(pair[0].jac.edge_parent[ek], pair[1].jac.edge_parent[ek]);
-            debug_assert_eq!(pair[0].jac.edge_child[ek], pair[1].jac.edge_child[ek]);
+            assert_eq!(pair[0].jac.edge_parent[ek], pair[1].jac.edge_parent[ek]);
+            assert_eq!(pair[0].jac.edge_child[ek], pair[1].jac.edge_child[ek]);
+            assert_ne!(
+                usize::from(pair[0].jac.edge_child[ek]) & 7,
+                usize::from(pair[0].jac.edge_parent[ek]) & 7
+            );
         }
         for idx in 0..M_NA {
-            debug_assert_eq!(pair[0].jac.na_node[idx], pair[1].jac.na_node[idx]);
+            let ni_a = usize::from(pair[0].jac.na_node[idx]) & 7;
+            let ni_b = usize::from(pair[1].jac.na_node[idx]) & 7;
+            assert_eq!(pair[0].jac.na_node[idx], pair[1].jac.na_node[idx]);
+            assert_eq!(ni_a, ni_b);
+            assert!(ni_a != a_anc && ni_a != b_anc && ni_a != c_anc);
         }
         for ak in 0..3 {
             debug_assert_eq!(pair[0].jac.anc_matched_ek[ak], pair[1].jac.anc_matched_ek[ak]);
@@ -7944,7 +7933,7 @@ impl Mechanics {
         if prof_en {
             let mut jac_ns = 0u64;
             let mut sweeps_ns = 0u64;
-            for _sub in 0..SUB_N {
+            for sub in 0..SUB_N {
                 let tj0 = std::time::Instant::now();
                 Self::build_legged_substep_jacobians_x8::<N, N_EDGES, M_NA, INV_CAP, D_CAP>(
                     a_anc, b_anc, c_anc, anc_ia, anc_ib, pair,
@@ -7952,7 +7941,7 @@ impl Mechanics {
                 jac_ns += tj0.elapsed().as_nanos() as u64;
                 let ts0 = std::time::Instant::now();
                 Self::step_legged_sweeps_x8_const::<N, N_EDGES, M_NA, SWEEPS, true>(
-                    a_anc, b_anc, c_anc, any_mu_a, any_mu_b, h, pair, &mut final_ns_pair,
+                    a_anc, b_anc, c_anc, any_mu_a, any_mu_b, sub + 1 == SUB_N, h, pair, &mut final_ns_pair,
                 );
                 let [s_a, s_b] = pair;
                 let st_a = &mut s_a.st;
@@ -7973,12 +7962,12 @@ impl Mechanics {
             pair[0].prof_jac_ns += jac_ns;
             pair[0].prof_sweeps_ns += sweeps_ns;
         } else {
-            for _sub in 0..SUB_N {
+            for sub in 0..SUB_N {
                 Self::build_legged_substep_jacobians_x8::<N, N_EDGES, M_NA, INV_CAP, D_CAP>(
                     a_anc, b_anc, c_anc, anc_ia, anc_ib, pair,
                 );
                 Self::step_legged_sweeps_x8_const::<N, N_EDGES, M_NA, SWEEPS, false>(
-                    a_anc, b_anc, c_anc, any_mu_a, any_mu_b, h, pair, &mut final_ns_pair,
+                    a_anc, b_anc, c_anc, any_mu_a, any_mu_b, sub + 1 == SUB_N, h, pair, &mut final_ns_pair,
                 );
                 let [s_a, s_b] = pair;
                 let st_a = &mut s_a.st;
@@ -8431,21 +8420,110 @@ impl Mechanics {
         );
         let (px_s, py_s, pz_s, mi_s) = (&px[..n], &py[..n], &pz[..n], &mi_v[..n]);
         let (rad0, rad1, rad2, rad3) = (&rads[0][..n], &rads[1][..n], &rads[2][..n], &rads[3][..n]);
-        let (any_hydro0, any_hydro1, any_hydro2, any_hydro3) = (
-            c_muts[0].geom.any_hydro,
-            c_muts[1].geom.any_hydro,
-            c_muts[2].geom.any_hydro,
-            c_muts[3].geom.any_hydro,
-        );
         let same_nodes = std::sync::Arc::ptr_eq(&c_muts[0].nodes, &c_muts[1].nodes)
             && std::sync::Arc::ptr_eq(&c_muts[0].nodes, &c_muts[2].nodes)
             && std::sync::Arc::ptr_eq(&c_muts[0].nodes, &c_muts[3].nodes);
+        let same_fast = same_nodes && !any_hydro_any;
         let (mut ax_v, mut ay_v, mut az_v) = (zero, zero, zero);
         let mut zlo_v = F64x4::splat(f64::INFINITY);
         let mut zhi_v = F64x4::splat(f64::NEG_INFINITY);
         let (px_root, py_root, pz_root) = (px[0], py[0], pz[0]);
         let mut has_3d_z = [rest_3d; 4];
-        let (sc_v, ss_v, cov_v) = {
+        let (sc_v, ss_v, cov_v) = if same_fast {
+            let cold0_all = c_muts[0].cold_nodes_slice();
+            assert!(cold0_all.len() >= n);
+            let cold0 = &cold0_all[..n];
+            if rest_3d {
+                let mut sc_v = zero;
+                let mut ss_v = zero;
+                let mut cov_v = [[zero; 3]; 3];
+                for i in 0..n {
+                    let cn0 = &cold0[i];
+                    let r_i_v = F64x4::splat(cn0.r0);
+                    let pxi = px_s[i];
+                    let pyi = py_s[i];
+                    let pzi = pz_s[i];
+                    let zlo_i = pzi.vsub(r_i_v);
+                    let zhi_i = pzi.vadd(r_i_v);
+                    zlo_v = F64x4::vselect(zlo_i.vlt(zlo_v), zlo_i, zlo_v);
+                    zhi_v = F64x4::vselect(zhi_i.vgt(zhi_v), zhi_i, zhi_v);
+                    let dp_x = pxi.vsub(px_root);
+                    let dp_y = pyi.vsub(py_root);
+                    let dp_z = pzi.vsub(pz_root);
+                    let mi = mi_s[i];
+                    ax_v = ax_v.vadd(mi.vmul(pxi));
+                    ay_v = ay_v.vadd(mi.vmul(pyi));
+                    az_v = az_v.vadd(mi.vmul(pzi));
+                    let mrx = F64x4::splat(cn0.m_rest_xyz[0]);
+                    let mry = F64x4::splat(cn0.m_rest_xyz[1]);
+                    let mrz = F64x4::splat(cn0.m_rest_xyz[2]);
+                    let dx_mrx = dp_x.vmul(mrx);
+                    let dy_mry = dp_y.vmul(mry);
+                    let dy_mrx = dp_y.vmul(mrx);
+                    let dx_mry = dp_x.vmul(mry);
+                    sc_v = sc_v.vadd(dx_mrx.vadd(dy_mry));
+                    ss_v = ss_v.vadd(dy_mrx.vsub(dx_mry));
+                    cov_v[0][0] = cov_v[0][0].vadd(dx_mrx);
+                    cov_v[0][1] = cov_v[0][1].vadd(dx_mry);
+                    cov_v[0][2] = cov_v[0][2].vadd(dp_x.vmul(mrz));
+                    cov_v[1][0] = cov_v[1][0].vadd(dy_mrx);
+                    cov_v[1][1] = cov_v[1][1].vadd(dy_mry);
+                    cov_v[1][2] = cov_v[1][2].vadd(dp_y.vmul(mrz));
+                    cov_v[2][0] = cov_v[2][0].vadd(dp_z.vmul(mrx));
+                    cov_v[2][1] = cov_v[2][1].vadd(dp_z.vmul(mry));
+                    cov_v[2][2] = cov_v[2][2].vadd(dp_z.vmul(mrz));
+                }
+                (sc_v, ss_v, cov_v)
+            } else {
+                let (mut a00_v, mut a01_v, mut a10_v, mut a11_v, mut a20_v, mut a21_v) =
+                    (zero, zero, zero, zero, zero, zero);
+                let tol09_z = F64x4::splat(1e-9);
+                let mut z_mask = 0i32;
+                for i in 0..n {
+                    let cn0 = &cold0[i];
+                    let r_i_v = F64x4::splat(cn0.r0);
+                    let pxi = px_s[i];
+                    let pyi = py_s[i];
+                    let pzi = pz_s[i];
+                    let zlo_i = pzi.vsub(r_i_v);
+                    let zhi_i = pzi.vadd(r_i_v);
+                    zlo_v = F64x4::vselect(zlo_i.vlt(zlo_v), zlo_i, zlo_v);
+                    zhi_v = F64x4::vselect(zhi_i.vgt(zhi_v), zhi_i, zhi_v);
+                    let dp_x = pxi.vsub(px_root);
+                    let dp_y = pyi.vsub(py_root);
+                    let dp_z = pzi.vsub(pz_root);
+                    let mi = mi_s[i];
+                    ax_v = ax_v.vadd(mi.vmul(pxi));
+                    ay_v = ay_v.vadd(mi.vmul(pyi));
+                    az_v = az_v.vadd(mi.vmul(pzi));
+                    let mrx = F64x4::splat(cn0.m_rest_xyz[0]);
+                    let mry = F64x4::splat(cn0.m_rest_xyz[1]);
+                    a00_v = a00_v.vadd(dp_x.vmul(mrx));
+                    a01_v = a01_v.vadd(dp_x.vmul(mry));
+                    a10_v = a10_v.vadd(dp_y.vmul(mrx));
+                    a11_v = a11_v.vadd(dp_y.vmul(mry));
+                    a20_v = a20_v.vadd(dp_z.vmul(mrx));
+                    a21_v = a21_v.vadd(dp_z.vmul(mry));
+                    z_mask |= dp_z.vabs().vgt(tol09_z).movemask();
+                }
+                for lane in 0..4 {
+                    if (z_mask & (1 << lane)) != 0 {
+                        has_3d_z[lane] = true;
+                    }
+                }
+                (
+                    a00_v.vadd(a11_v),
+                    a10_v.vsub(a01_v),
+                    [[a00_v, a01_v, zero], [a10_v, a11_v, zero], [a20_v, a21_v, zero]],
+                )
+            }
+        } else {
+            let (any_hydro0, any_hydro1, any_hydro2, any_hydro3) = (
+                c_muts[0].geom.any_hydro,
+                c_muts[1].geom.any_hydro,
+                c_muts[2].geom.any_hydro,
+                c_muts[3].geom.any_hydro,
+            );
             let (hot0_all, cold0_all) = (c_muts[0].hot_nodes_slice(), c_muts[0].cold_nodes_slice());
             let (hot1_all, cold1_all) = (c_muts[1].hot_nodes_slice(), c_muts[1].cold_nodes_slice());
             let (hot2_all, cold2_all) = (c_muts[2].hot_nodes_slice(), c_muts[2].cold_nodes_slice());
@@ -8460,12 +8538,9 @@ impl Mechanics {
             let (hot1, cold1) = (&hot1_all[..n], &cold1_all[..n]);
             let (hot2, cold2) = (&hot2_all[..n], &cold2_all[..n]);
             let (hot3, cold3) = (&hot3_all[..n], &cold3_all[..n]);
-            let same_fast = same_nodes && !any_hydro_any;
             macro_rules! epilogue_r_i {
                 ($i:expr) => {
-                    if same_fast {
-                        F64x4::splat(cold0[$i].r0)
-                    } else if any_hydro_any {
+                    if any_hydro_any {
                         F64x4::new(
                             if any_hydro0 && hot0[$i].is_hydro { rad0[$i] } else { cold0[$i].r0 },
                             if any_hydro1 && hot1[$i].is_hydro { rad1[$i] } else { cold1[$i].r0 },
@@ -8481,60 +8556,42 @@ impl Mechanics {
                 let mut sc_v = zero;
                 let mut ss_v = zero;
                 let mut cov_v = [[zero; 3]; 3];
-                macro_rules! run_rest3d_loop {
-                    () => {
-                        for i in 0..n {
-                            let r_i_v = epilogue_r_i!(i);
-                            let pxi = px_s[i];
-                            let pyi = py_s[i];
-                            let pzi = pz_s[i];
-                            let zlo_i = pzi.vsub(r_i_v);
-                            let zhi_i = pzi.vadd(r_i_v);
-                            zlo_v = F64x4::vselect(zlo_i.vlt(zlo_v), zlo_i, zlo_v);
-                            zhi_v = F64x4::vselect(zhi_i.vgt(zhi_v), zhi_i, zhi_v);
-                            let dp_x = pxi.vsub(px_root);
-                            let dp_y = pyi.vsub(py_root);
-                            let dp_z = pzi.vsub(pz_root);
-                            let mi = mi_s[i];
-                            ax_v = ax_v.vadd(mi.vmul(pxi));
-                            ay_v = ay_v.vadd(mi.vmul(pyi));
-                            az_v = az_v.vadd(mi.vmul(pzi));
-                            let (mrx, mry, mrz) = if same_fast {
-                                let cn0 = &cold0[i];
-                                (
-                                    F64x4::splat(cn0.m_rest_xyz[0]),
-                                    F64x4::splat(cn0.m_rest_xyz[1]),
-                                    F64x4::splat(cn0.m_rest_xyz[2]),
-                                )
-                            } else {
-                                (
-                                    F64x4::new(cold0[i].m_rest_xyz[0], cold1[i].m_rest_xyz[0], cold2[i].m_rest_xyz[0], cold3[i].m_rest_xyz[0]),
-                                    F64x4::new(cold0[i].m_rest_xyz[1], cold1[i].m_rest_xyz[1], cold2[i].m_rest_xyz[1], cold3[i].m_rest_xyz[1]),
-                                    F64x4::new(cold0[i].m_rest_xyz[2], cold1[i].m_rest_xyz[2], cold2[i].m_rest_xyz[2], cold3[i].m_rest_xyz[2]),
-                                )
-                            };
-                            let dx_mrx = dp_x.vmul(mrx);
-                            let dy_mry = dp_y.vmul(mry);
-                            let dy_mrx = dp_y.vmul(mrx);
-                            let dx_mry = dp_x.vmul(mry);
-                            sc_v = sc_v.vadd(dx_mrx.vadd(dy_mry));
-                            ss_v = ss_v.vadd(dy_mrx.vsub(dx_mry));
-                            cov_v[0][0] = cov_v[0][0].vadd(dx_mrx);
-                            cov_v[0][1] = cov_v[0][1].vadd(dx_mry);
-                            cov_v[0][2] = cov_v[0][2].vadd(dp_x.vmul(mrz));
-                            cov_v[1][0] = cov_v[1][0].vadd(dy_mrx);
-                            cov_v[1][1] = cov_v[1][1].vadd(dy_mry);
-                            cov_v[1][2] = cov_v[1][2].vadd(dp_y.vmul(mrz));
-                            cov_v[2][0] = cov_v[2][0].vadd(dp_z.vmul(mrx));
-                            cov_v[2][1] = cov_v[2][1].vadd(dp_z.vmul(mry));
-                            cov_v[2][2] = cov_v[2][2].vadd(dp_z.vmul(mrz));
-                        }
-                    };
-                }
-                if same_fast {
-                    run_rest3d_loop!();
-                } else {
-                    run_rest3d_loop!();
+                for i in 0..n {
+                    let r_i_v = epilogue_r_i!(i);
+                    let pxi = px_s[i];
+                    let pyi = py_s[i];
+                    let pzi = pz_s[i];
+                    let zlo_i = pzi.vsub(r_i_v);
+                    let zhi_i = pzi.vadd(r_i_v);
+                    zlo_v = F64x4::vselect(zlo_i.vlt(zlo_v), zlo_i, zlo_v);
+                    zhi_v = F64x4::vselect(zhi_i.vgt(zhi_v), zhi_i, zhi_v);
+                    let dp_x = pxi.vsub(px_root);
+                    let dp_y = pyi.vsub(py_root);
+                    let dp_z = pzi.vsub(pz_root);
+                    let mi = mi_s[i];
+                    ax_v = ax_v.vadd(mi.vmul(pxi));
+                    ay_v = ay_v.vadd(mi.vmul(pyi));
+                    az_v = az_v.vadd(mi.vmul(pzi));
+                    let (mrx, mry, mrz) = (
+                        F64x4::new(cold0[i].m_rest_xyz[0], cold1[i].m_rest_xyz[0], cold2[i].m_rest_xyz[0], cold3[i].m_rest_xyz[0]),
+                        F64x4::new(cold0[i].m_rest_xyz[1], cold1[i].m_rest_xyz[1], cold2[i].m_rest_xyz[1], cold3[i].m_rest_xyz[1]),
+                        F64x4::new(cold0[i].m_rest_xyz[2], cold1[i].m_rest_xyz[2], cold2[i].m_rest_xyz[2], cold3[i].m_rest_xyz[2]),
+                    );
+                    let dx_mrx = dp_x.vmul(mrx);
+                    let dy_mry = dp_y.vmul(mry);
+                    let dy_mrx = dp_y.vmul(mrx);
+                    let dx_mry = dp_x.vmul(mry);
+                    sc_v = sc_v.vadd(dx_mrx.vadd(dy_mry));
+                    ss_v = ss_v.vadd(dy_mrx.vsub(dx_mry));
+                    cov_v[0][0] = cov_v[0][0].vadd(dx_mrx);
+                    cov_v[0][1] = cov_v[0][1].vadd(dx_mry);
+                    cov_v[0][2] = cov_v[0][2].vadd(dp_x.vmul(mrz));
+                    cov_v[1][0] = cov_v[1][0].vadd(dy_mrx);
+                    cov_v[1][1] = cov_v[1][1].vadd(dy_mry);
+                    cov_v[1][2] = cov_v[1][2].vadd(dp_y.vmul(mrz));
+                    cov_v[2][0] = cov_v[2][0].vadd(dp_z.vmul(mrx));
+                    cov_v[2][1] = cov_v[2][1].vadd(dp_z.vmul(mry));
+                    cov_v[2][2] = cov_v[2][2].vadd(dp_z.vmul(mrz));
                 }
                 (sc_v, ss_v, cov_v)
             } else {
@@ -8542,47 +8599,33 @@ impl Mechanics {
                     (zero, zero, zero, zero, zero, zero);
                 let tol09_z = F64x4::splat(1e-9);
                 let mut z_mask = 0i32;
-                macro_rules! run_2d_loop {
-                    () => {
-                        for i in 0..n {
-                            let r_i_v = epilogue_r_i!(i);
-                            let pxi = px_s[i];
-                            let pyi = py_s[i];
-                            let pzi = pz_s[i];
-                            let zlo_i = pzi.vsub(r_i_v);
-                            let zhi_i = pzi.vadd(r_i_v);
-                            zlo_v = F64x4::vselect(zlo_i.vlt(zlo_v), zlo_i, zlo_v);
-                            zhi_v = F64x4::vselect(zhi_i.vgt(zhi_v), zhi_i, zhi_v);
-                            let dp_x = pxi.vsub(px_root);
-                            let dp_y = pyi.vsub(py_root);
-                            let dp_z = pzi.vsub(pz_root);
-                            let mi = mi_s[i];
-                            ax_v = ax_v.vadd(mi.vmul(pxi));
-                            ay_v = ay_v.vadd(mi.vmul(pyi));
-                            az_v = az_v.vadd(mi.vmul(pzi));
-                            let (mrx, mry) = if same_fast {
-                                let cn0 = &cold0[i];
-                                (F64x4::splat(cn0.m_rest_xyz[0]), F64x4::splat(cn0.m_rest_xyz[1]))
-                            } else {
-                                (
-                                    F64x4::new(cold0[i].m_rest_xyz[0], cold1[i].m_rest_xyz[0], cold2[i].m_rest_xyz[0], cold3[i].m_rest_xyz[0]),
-                                    F64x4::new(cold0[i].m_rest_xyz[1], cold1[i].m_rest_xyz[1], cold2[i].m_rest_xyz[1], cold3[i].m_rest_xyz[1]),
-                                )
-                            };
-                            a00_v = a00_v.vadd(dp_x.vmul(mrx));
-                            a01_v = a01_v.vadd(dp_x.vmul(mry));
-                            a10_v = a10_v.vadd(dp_y.vmul(mrx));
-                            a11_v = a11_v.vadd(dp_y.vmul(mry));
-                            a20_v = a20_v.vadd(dp_z.vmul(mrx));
-                            a21_v = a21_v.vadd(dp_z.vmul(mry));
-                            z_mask |= dp_z.vabs().vgt(tol09_z).movemask();
-                        }
-                    };
-                }
-                if same_fast {
-                    run_2d_loop!();
-                } else {
-                    run_2d_loop!();
+                for i in 0..n {
+                    let r_i_v = epilogue_r_i!(i);
+                    let pxi = px_s[i];
+                    let pyi = py_s[i];
+                    let pzi = pz_s[i];
+                    let zlo_i = pzi.vsub(r_i_v);
+                    let zhi_i = pzi.vadd(r_i_v);
+                    zlo_v = F64x4::vselect(zlo_i.vlt(zlo_v), zlo_i, zlo_v);
+                    zhi_v = F64x4::vselect(zhi_i.vgt(zhi_v), zhi_i, zhi_v);
+                    let dp_x = pxi.vsub(px_root);
+                    let dp_y = pyi.vsub(py_root);
+                    let dp_z = pzi.vsub(pz_root);
+                    let mi = mi_s[i];
+                    ax_v = ax_v.vadd(mi.vmul(pxi));
+                    ay_v = ay_v.vadd(mi.vmul(pyi));
+                    az_v = az_v.vadd(mi.vmul(pzi));
+                    let (mrx, mry) = (
+                        F64x4::new(cold0[i].m_rest_xyz[0], cold1[i].m_rest_xyz[0], cold2[i].m_rest_xyz[0], cold3[i].m_rest_xyz[0]),
+                        F64x4::new(cold0[i].m_rest_xyz[1], cold1[i].m_rest_xyz[1], cold2[i].m_rest_xyz[1], cold3[i].m_rest_xyz[1]),
+                    );
+                    a00_v = a00_v.vadd(dp_x.vmul(mrx));
+                    a01_v = a01_v.vadd(dp_x.vmul(mry));
+                    a10_v = a10_v.vadd(dp_y.vmul(mrx));
+                    a11_v = a11_v.vadd(dp_y.vmul(mry));
+                    a20_v = a20_v.vadd(dp_z.vmul(mrx));
+                    a21_v = a21_v.vadd(dp_z.vmul(mry));
+                    z_mask |= dp_z.vabs().vgt(tol09_z).movemask();
                 }
                 for lane in 0..4 {
                     if (z_mask & (1 << lane)) != 0 {
@@ -11998,6 +12041,7 @@ impl Mechanics {
             0,
             0,
             1,
+            false,
             false,
             false,
             1.0 / 32.0,

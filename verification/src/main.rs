@@ -91,6 +91,16 @@ enum Mode {
         #[arg(long)]
         photon_ratio: Option<f64>,
         #[arg(long)]
+        mutation_rate: Option<f64>,
+        #[arg(long, default_value_t = false)]
+        enable_intralocus_recomb: bool,
+        #[arg(long, default_value_t = false)]
+        disable_p1: bool,
+        #[arg(long)]
+        p2_eps: Option<f64>,
+        #[arg(long, default_value_t = false)]
+        disable_p3: bool,
+        #[arg(long)]
         save_ckpt: Option<PathBuf>,
     },
     /// Run exact standalone 60,000-tick Gate 2C viral coevolution immune twins on a checkpoint.
@@ -130,6 +140,48 @@ enum Mode {
     Step0Check {
         #[arg(long)]
         ckpt: PathBuf,
+    },
+    /// Resume a saved pilot checkpoint deterministically with explicit inheritance/mutation controls and trajectory telemetry.
+    ContinuePilot {
+        #[arg(long)]
+        ckpt: PathBuf,
+        #[arg(long, default_value_t = 80_000)]
+        extra_ticks: u64,
+        #[arg(long, default_value_t = 8_192)]
+        sample_every: u64,
+        #[arg(long)]
+        mutation_rate: Option<f64>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        enable_intralocus_recomb: Option<bool>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        disable_p1: Option<bool>,
+        #[arg(long)]
+        p2_eps: Option<f64>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        disable_p3: Option<bool>,
+        #[arg(long)]
+        save_ckpt: Option<PathBuf>,
     },
 }
 
@@ -1645,6 +1697,11 @@ fn main() -> Result<()> {
             seeds,
             start_seed,
             photon_ratio,
+            mutation_rate,
+            enable_intralocus_recomb,
+            disable_p1,
+            p2_eps,
+            disable_p3,
             save_ckpt,
         } => {
             // 1. Exact symmetry & zero-bias audit (basal founders + mutation sampler + mirrored cues).
@@ -1811,6 +1868,15 @@ fn main() -> Result<()> {
                                     if let Some(pr) = photon_ratio {
                                         w.life.photon_ratio = pr;
                                     }
+                                    if let Some(mr) = mutation_rate {
+                                        w.life.mutation_rate = mr;
+                                    }
+                                    w.life.enable_intralocus_recomb = enable_intralocus_recomb;
+                                    w.life.disable_p1_interface_mix = disable_p1;
+                                    if let Some(eps) = p2_eps {
+                                        w.life.set_p2_spatial_eps(eps);
+                                    }
+                                    w.life.disable_p3_mass_action_bed = disable_p3;
                                     w.life.track_stroke_telemetry = true;
                                     w.life.track_ecology_ledger = true;
                                     w.patho_clade_log = Some(std::collections::BTreeMap::new());
@@ -2170,12 +2236,35 @@ fn main() -> Result<()> {
                                         "cell_pom_total": cell_pom_total,
                                         "bed_detritus_total": bed_det_total,
                                         "detritus_budget": detritus_budget,
-                                        "cap_telemetry": cap_telemetry,
-                                        "checkpoints": checkpoints,
-                                        "d5b_funnel": d5b_funnel,
-                                        "d5b_tissue_stratified": d5b_tissue_stratified,
                                     });
                                     if let Some(obj) = seed_json.as_object_mut() {
+                                        obj.insert(
+                                            "mutation_rate".to_string(),
+                                            json!(w.life.mutation_rate),
+                                        );
+                                        obj.insert(
+                                            "intralocus_recomb".to_string(),
+                                            json!(w.life.enable_intralocus_recomb),
+                                        );
+                                        obj.insert(
+                                            "p1_interface_mix".to_string(),
+                                            json!(!w.life.disable_p1_interface_mix),
+                                        );
+                                        obj.insert(
+                                            "p2_spatial_eps".to_string(),
+                                            json!(w.life.effective_p2_spatial_eps()),
+                                        );
+                                        obj.insert(
+                                            "p3_mass_action_bed".to_string(),
+                                            json!(!w.life.disable_p3_mass_action_bed),
+                                        );
+                                        obj.insert("cap_telemetry".to_string(), cap_telemetry);
+                                        obj.insert("checkpoints".to_string(), json!(checkpoints));
+                                        obj.insert("d5b_funnel".to_string(), json!(d5b_funnel));
+                                        obj.insert(
+                                            "d5b_tissue_stratified".to_string(),
+                                            d5b_tissue_stratified,
+                                        );
                                         obj.insert(
                                             "arena_capacity_audit".to_string(),
                                             arena_capacity_audit(&w.patho.arena),
@@ -2200,7 +2289,21 @@ fn main() -> Result<()> {
                 seed_reports.extend(batch);
             }
             let d5b_aggregate = aggregate_d5b_across_seeds(&seed_reports);
+            let reported_mut_rate = seed_reports
+                .first()
+                .and_then(|s| s["mutation_rate"].as_f64())
+                .unwrap_or_else(|| mutation_rate.unwrap_or(0.05));
             let out = json!({
+                "config": {
+                    "ticks": ticks,
+                    "seeds": seeds,
+                    "start_seed": start_seed,
+                    "mutation_rate": reported_mut_rate,
+                    "intralocus_recomb": enable_intralocus_recomb,
+                    "p1_interface_mix": !disable_p1,
+                    "p2_spatial_eps": p2_eps.unwrap_or(sim_life::DEFAULT_P2_SPATIAL_EPS).clamp(0.0, 1.0),
+                    "p3_mass_action_bed": !disable_p3,
+                },
                 "symmetry_audit": {
                     "basal_all_zero": basal_all_zero,
                     "mirror_bias_max": mirror_bias_max,
@@ -2363,6 +2466,27 @@ fn main() -> Result<()> {
             rehearsal_seed,
         } => run_step1_prepilot(&ckpt_dir, rehearsal_seed, &args.out),
         Mode::Step0Check { ckpt } => run_step0_check(&ckpt, &args.out),
+        Mode::ContinuePilot {
+            ckpt,
+            extra_ticks,
+            sample_every,
+            mutation_rate,
+            enable_intralocus_recomb,
+            disable_p1,
+            p2_eps,
+            disable_p3,
+            save_ckpt,
+        } => run_continue_pilot(
+            &ckpt,
+            extra_ticks,
+            sample_every,
+            mutation_rate,
+            enable_intralocus_recomb,
+            disable_p1,
+            p2_eps,
+            disable_p3,
+            save_ckpt.as_deref(),
+        ),
     }
 }
 
@@ -2951,6 +3075,10 @@ struct D5bFunnelTracker {
     seed: u64,
     active: BTreeMap<u64, D5bLineageTrack>,
     births_post_t0: u64,
+    sexual_births_post_t0: u64,
+    clonal_births_post_t0: u64,
+    mutated_births_post_t0: u64,
+    complementary_recomb_opps: u64,
     same_tick_newborn_deaths: u64,
     unmatched_deaths: u64,
     silent_spore_expiries: u64,
@@ -2981,6 +3109,7 @@ struct D5bFunnelTracker {
     stage4_outcomes: CohortOutcomeAgg,
     stage2_org_ticks: u64,
     distinct_stage2_parents: std::collections::BTreeSet<u64>,
+    distinct_multi_unanchored_parents: std::collections::BTreeSet<u64>,
     org_loci_len: BTreeMap<u64, usize>,
     snapshotted_s3_ids: std::collections::BTreeSet<u64>,
     duplications_observed_s2: u64,
@@ -2991,9 +3120,14 @@ struct D5bFunnelTracker {
     pred_gate_nodes_ge_2: u64,
     pred_gate_neural_gt_0: u64,
     pred_gate_neural_gt_002: u64,
+    pred_gate_neural_gt_1e4: u64,
+    pred_gate_muscle_ge_004: u64,
     pred_gate_muscle_ge_008: u64,
     pred_gate_gut_ge_005: u64,
+    pred_gate_gut_ge_006: u64,
     pred_gate_action2_gt_0: u64,
+    pred_gate_action2_gt_002: u64,
+    pred_gate_atp_ge_8000: u64,
     pred_gate_bite_eligible: u64,
 }
 
@@ -3068,6 +3202,10 @@ impl D5bFunnelTracker {
             seed: w0.seed,
             active,
             births_post_t0: 0,
+            sexual_births_post_t0: 0,
+            clonal_births_post_t0: 0,
+            mutated_births_post_t0: 0,
+            complementary_recomb_opps: 0,
             same_tick_newborn_deaths: 0,
             unmatched_deaths: 0,
             silent_spore_expiries: 0,
@@ -3098,6 +3236,7 @@ impl D5bFunnelTracker {
             stage4_outcomes: CohortOutcomeAgg::default(),
             stage2_org_ticks: 0,
             distinct_stage2_parents: std::collections::BTreeSet::new(),
+            distinct_multi_unanchored_parents: std::collections::BTreeSet::new(),
             org_loci_len,
             snapshotted_s3_ids: std::collections::BTreeSet::new(),
             duplications_observed_s2: 0,
@@ -3108,9 +3247,14 @@ impl D5bFunnelTracker {
             pred_gate_nodes_ge_2: 0,
             pred_gate_neural_gt_0: 0,
             pred_gate_neural_gt_002: 0,
+            pred_gate_neural_gt_1e4: 0,
+            pred_gate_muscle_ge_004: 0,
             pred_gate_muscle_ge_008: 0,
             pred_gate_gut_ge_005: 0,
+            pred_gate_gut_ge_006: 0,
             pred_gate_action2_gt_0: 0,
+            pred_gate_action2_gt_002: 0,
+            pred_gate_atp_ge_8000: 0,
             pred_gate_bite_eligible: 0,
         }
     }
@@ -3340,6 +3484,17 @@ impl D5bFunnelTracker {
         > = BTreeMap::new();
         for ev in &w.life.last_step_births {
             self.births_post_t0 += 1;
+            if ev.parent_b != 0 {
+                self.sexual_births_post_t0 += 1;
+            } else {
+                self.clonal_births_post_t0 += 1;
+            }
+            if ev.mutated {
+                self.mutated_births_post_t0 += 1;
+            }
+            if ev.complementary_recomb_opp {
+                self.complementary_recomb_opps += 1;
+            }
             born_this_tick.insert(ev.child_id);
             let pa_loci = self.org_loci_len.get(&ev.parent_a).copied();
             let pb_loci = if ev.parent_b != 0 {
@@ -3364,6 +3519,12 @@ impl D5bFunnelTracker {
             }
             if pb_was_s2 {
                 self.distinct_stage2_parents.insert(ev.parent_b);
+            }
+            if ev.parent_a != 0 && (ev.parent_a_multi_unanchored || pa_was_s2) {
+                self.distinct_multi_unanchored_parents.insert(ev.parent_a);
+            }
+            if ev.parent_b != 0 && (ev.parent_b_multi_unanchored || pb_was_s2) {
+                self.distinct_multi_unanchored_parents.insert(ev.parent_b);
             }
             birth_parent_loci.insert(
                 ev.child_id,
@@ -3576,14 +3737,29 @@ impl D5bFunnelTracker {
                 if o.expr.neural > 0.02 {
                     self.pred_gate_neural_gt_002 += 1;
                 }
+                if o.expr.neural > 1e-4 {
+                    self.pred_gate_neural_gt_1e4 += 1;
+                }
+                if o.expr.muscle >= 0.04 {
+                    self.pred_gate_muscle_ge_004 += 1;
+                }
                 if o.expr.muscle >= 0.08 {
                     self.pred_gate_muscle_ge_008 += 1;
                 }
                 if o.expr.gut >= 0.05 {
                     self.pred_gate_gut_ge_005 += 1;
                 }
+                if o.expr.gut >= 0.06 {
+                    self.pred_gate_gut_ge_006 += 1;
+                }
                 if o.action_vec[2] > 0.0 {
                     self.pred_gate_action2_gt_0 += 1;
+                }
+                if o.action_vec[2] > 0.02 {
+                    self.pred_gate_action2_gt_002 += 1;
+                }
+                if o.atp_uj >= 8_000 {
+                    self.pred_gate_atp_ge_8000 += 1;
                 }
                 if o.is_live_bite_eligible() {
                     self.pred_gate_bite_eligible += 1;
@@ -3679,6 +3855,28 @@ impl D5bFunnelTracker {
             self.live_ever_split.total() + self.missing_s3_brain_obs,
             self.stage3_count
         );
+        let pred_gate_org_samples = json!({
+            "total_samples": self.pred_gate_total_samples,
+            "nodes_ge_2": self.pred_gate_nodes_ge_2,
+            "neural_gt_0": self.pred_gate_neural_gt_0,
+            "neural_gt_002": self.pred_gate_neural_gt_002,
+            "neural_gt_1e4": self.pred_gate_neural_gt_1e4,
+            "muscle_ge_004": self.pred_gate_muscle_ge_004,
+            "muscle_ge_008": self.pred_gate_muscle_ge_008,
+            "gut_ge_005": self.pred_gate_gut_ge_005,
+            "gut_ge_006": self.pred_gate_gut_ge_006,
+            "action2_gt_0": self.pred_gate_action2_gt_0,
+            "action2_gt_002": self.pred_gate_action2_gt_002,
+            "atp_ge_8000": self.pred_gate_atp_ge_8000,
+            "bite_eligible": self.pred_gate_bite_eligible,
+        });
+        let stage3_weight_splits = json!({
+            "genome_derived": self.genome_split.to_json(),
+            "inherited_bite_s3": self.inherited_bite_s3,
+            "inherited_vocal_s3": self.inherited_vocal_s3,
+            "live_plastic_entry": self.live_entry_split.to_json(),
+            "live_plastic_ever": self.live_ever_split.to_json(),
+        });
         let mut out = json!({
             "births_post_t0": self.births_post_t0,
             "same_tick_newborn_deaths": self.same_tick_newborn_deaths,
@@ -3698,13 +3896,7 @@ impl D5bFunnelTracker {
             "post_t0_paid_stroke_uj": self.post_t0_paid_stroke_uj,
             "stage4_paid_stroke_events": self.stage4_paid_stroke_events,
             "stage4_paid_stroke_uj": self.stage4_paid_stroke_uj,
-            "stage3_weight_splits": {
-                "genome_derived": self.genome_split.to_json(),
-                "inherited_bite_s3": self.inherited_bite_s3,
-                "inherited_vocal_s3": self.inherited_vocal_s3,
-                "live_plastic_entry": self.live_entry_split.to_json(),
-                "live_plastic_ever": self.live_ever_split.to_json(),
-            },
+            "stage3_weight_splits": stage3_weight_splits,
             "stage3_only_records_count": self.stage3_only_records.len(),
             "stage3_only_records": self.stage3_only_records,
             "stage4_paid_records_count": self.stage4_paid_records.len(),
@@ -3718,18 +3910,17 @@ impl D5bFunnelTracker {
             "duplications_observed_s2": self.duplications_observed_s2,
             "duplications_observed_s3": self.duplications_observed_s3,
             "stage3_entry_snapshots": self.stage3_entry_snapshots,
-            "pred_gate_org_samples": {
-                "total_samples": self.pred_gate_total_samples,
-                "nodes_ge_2": self.pred_gate_nodes_ge_2,
-                "neural_gt_0": self.pred_gate_neural_gt_0,
-                "neural_gt_002": self.pred_gate_neural_gt_002,
-                "muscle_ge_008": self.pred_gate_muscle_ge_008,
-                "gut_ge_005": self.pred_gate_gut_ge_005,
-                "action2_gt_0": self.pred_gate_action2_gt_0,
-                "bite_eligible": self.pred_gate_bite_eligible,
-            },
+            "pred_gate_org_samples": pred_gate_org_samples,
         });
         if let Some(obj) = out.as_object_mut() {
+            obj.insert("sexual_births_post_t0".to_string(), json!(self.sexual_births_post_t0));
+            obj.insert("clonal_births_post_t0".to_string(), json!(self.clonal_births_post_t0));
+            obj.insert("mutated_births_post_t0".to_string(), json!(self.mutated_births_post_t0));
+            obj.insert("complementary_recomb_opps".to_string(), json!(self.complementary_recomb_opps));
+            obj.insert(
+                "distinct_multi_unanchored_parents".to_string(),
+                json!(self.distinct_multi_unanchored_parents.len()),
+            );
             obj.insert(
                 "any_post_t0_paid_stroke_orgs".to_string(),
                 json!(self.any_paid_stroke_count),
@@ -3921,35 +4112,45 @@ fn aggregate_d5b_across_seeds(seed_reports: &[Value]) -> Value {
         }
         tissue_agg.insert(st.to_string(), Value::Object(st_map));
     }
+    let mut funnel = serde_json::Map::new();
+    for key in [
+        "births_post_t0",
+        "sexual_births_post_t0",
+        "clonal_births_post_t0",
+        "mutated_births_post_t0",
+        "complementary_recomb_opps",
+        "distinct_stage2_parents",
+        "distinct_multi_unanchored_parents",
+        "same_tick_newborn_deaths",
+        "unmatched_deaths",
+        "stage1_birth_motile_graph3_mus008",
+        "stage2_matured_nodes3_unanchored",
+        "stage3_neuromuscular_neural002",
+        "stage4_paid_stroke_positive",
+        "any_paid_stroke_count",
+        "any_paid_stroke_non_stage3_count",
+        "any_post_t0_paid_stroke_orgs",
+        "any_post_t0_paid_stroke_events",
+        "any_post_t0_paid_stroke_uj",
+        "rollout_only_paid_stroke_orgs",
+        "true_duplications_s2",
+        "paid_stroke_events_total",
+        "paid_stroke_uj_total",
+        "post_t0_paid_stroke_events",
+        "post_t0_paid_stroke_uj",
+        "stage4_paid_stroke_events",
+        "stage4_paid_stroke_uj",
+    ] {
+        funnel.insert(key.to_string(), agg_path(&["d5b_funnel", key]));
+    }
+    funnel.insert("stage3_reproduced".to_string(), agg_path(&["d5b_funnel", "stage3_outcomes", "reproduced_count"]));
+    funnel.insert("stage4_reproduced_after_stroke".to_string(), agg_path(&["d5b_funnel", "stage4_outcomes", "reproduced_after_stroke_count"]));
+    funnel.insert("stage4_censored_40k".to_string(), agg_path(&["d5b_funnel", "stage4_outcomes", "censored_40k"]));
+    funnel.insert("stage4_viral_involved".to_string(), agg_path(&["d5b_funnel", "stage4_outcomes", "viral_burden", "ever_virally_involved_count"]));
+    funnel.insert("stage4_viral_lysis_deaths".to_string(), agg_path(&["d5b_funnel", "stage4_outcomes", "viral_burden", "viral_lysis_deaths"]));
+    funnel.insert("stage4_saw_cap_denied_stroke".to_string(), agg_path(&["d5b_funnel", "stage4_outcomes", "saw_cap_denied_stroke_count"]));
     json!({
-        "funnel": {
-            "births_post_t0": agg_path(&["d5b_funnel", "births_post_t0"]),
-            "same_tick_newborn_deaths": agg_path(&["d5b_funnel", "same_tick_newborn_deaths"]),
-            "unmatched_deaths": agg_path(&["d5b_funnel", "unmatched_deaths"]),
-            "stage1_birth_motile_graph3_mus008": agg_path(&["d5b_funnel", "stage1_birth_motile_graph3_mus008"]),
-            "stage2_matured_nodes3_unanchored": agg_path(&["d5b_funnel", "stage2_matured_nodes3_unanchored"]),
-            "stage3_neuromuscular_neural002": agg_path(&["d5b_funnel", "stage3_neuromuscular_neural002"]),
-            "stage4_paid_stroke_positive": agg_path(&["d5b_funnel", "stage4_paid_stroke_positive"]),
-            "any_paid_stroke_count": agg_path(&["d5b_funnel", "any_paid_stroke_count"]),
-            "any_paid_stroke_non_stage3_count": agg_path(&["d5b_funnel", "any_paid_stroke_non_stage3_count"]),
-            "any_post_t0_paid_stroke_orgs": agg_path(&["d5b_funnel", "any_post_t0_paid_stroke_orgs"]),
-            "any_post_t0_paid_stroke_events": agg_path(&["d5b_funnel", "any_post_t0_paid_stroke_events"]),
-            "any_post_t0_paid_stroke_uj": agg_path(&["d5b_funnel", "any_post_t0_paid_stroke_uj"]),
-            "rollout_only_paid_stroke_orgs": agg_path(&["d5b_funnel", "rollout_only_paid_stroke_orgs"]),
-            "true_duplications_s2": agg_path(&["d5b_funnel", "true_duplications_s2"]),
-            "paid_stroke_events_total": agg_path(&["d5b_funnel", "paid_stroke_events_total"]),
-            "paid_stroke_uj_total": agg_path(&["d5b_funnel", "paid_stroke_uj_total"]),
-            "post_t0_paid_stroke_events": agg_path(&["d5b_funnel", "post_t0_paid_stroke_events"]),
-            "post_t0_paid_stroke_uj": agg_path(&["d5b_funnel", "post_t0_paid_stroke_uj"]),
-            "stage4_paid_stroke_events": agg_path(&["d5b_funnel", "stage4_paid_stroke_events"]),
-            "stage4_paid_stroke_uj": agg_path(&["d5b_funnel", "stage4_paid_stroke_uj"]),
-            "stage3_reproduced": agg_path(&["d5b_funnel", "stage3_outcomes", "reproduced_count"]),
-            "stage4_reproduced_after_stroke": agg_path(&["d5b_funnel", "stage4_outcomes", "reproduced_after_stroke_count"]),
-            "stage4_censored_40k": agg_path(&["d5b_funnel", "stage4_outcomes", "censored_40k"]),
-            "stage4_viral_involved": agg_path(&["d5b_funnel", "stage4_outcomes", "viral_burden", "ever_virally_involved_count"]),
-            "stage4_viral_lysis_deaths": agg_path(&["d5b_funnel", "stage4_outcomes", "viral_burden", "viral_lysis_deaths"]),
-            "stage4_saw_cap_denied_stroke": agg_path(&["d5b_funnel", "stage4_outcomes", "saw_cap_denied_stroke_count"]),
-        },
+        "funnel": Value::Object(funnel),
         "tissue_stratified": Value::Object(tissue_agg),
     })
 }
@@ -8990,7 +9191,7 @@ fn run_step1_p3_probe(ckpt_dir: &Path, out: &Path) -> Result<()> {
                             sim(w.step())?;
                             funnel.observe_tick(&w, w.tick);
                             for ev in &w.life.last_step_births {
-                                if ev.parent_a_s2 || ev.parent_b_s2 {
+                                if ev.parent_a_multi_unanchored || ev.parent_b_multi_unanchored {
                                     births_from_any_nodes3_unanchored += 1;
                                 }
                                 let p_ever = stage2_ever_ids.contains(&ev.parent_a)
@@ -10189,6 +10390,404 @@ fn run_step0_check(ckpt: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
+fn run_continue_pilot(
+    ckpt: &Path,
+    extra_ticks: u64,
+    sample_every: u64,
+    mutation_rate: Option<f64>,
+    enable_intralocus_recomb: Option<bool>,
+    disable_p1: Option<bool>,
+    p2_eps: Option<f64>,
+    disable_p3: Option<bool>,
+    save_ckpt: Option<&Path>,
+) -> Result<()> {
+    ensure!(sample_every > 0, "sample_every must be > 0");
+    let raw_bytes = fs::read(ckpt).with_context(|| format!("read {}", ckpt.display()))?;
+    let unpacked = unpack_with_provenance(&raw_bytes)?;
+    let mut w = unpacked.world;
+    if let Some(recomb) = enable_intralocus_recomb {
+        w.life.enable_intralocus_recomb = recomb;
+    }
+    if let Some(dp1) = disable_p1 {
+        w.life.disable_p1_interface_mix = dp1;
+    }
+    if let Some(eps) = p2_eps {
+        w.life.set_p2_spatial_eps(eps);
+    }
+    if let Some(dp3) = disable_p3 {
+        w.life.disable_p3_mass_action_bed = dp3;
+    }
+    if let Some(mr) = mutation_rate {
+        w.life.mutation_rate = mr;
+    }
+    sim(w.audit())?;
+    let init_drift = drift(&w);
+    ensure!(
+        init_drift.iter().all(|x| x == "0"),
+        "initial checkpoint has non-zero drift: {:?}",
+        init_drift
+    );
+
+    let start_tick = w.tick;
+    let end_tick = start_tick + extra_ticks;
+
+    let sample_state = |w: &World, window_deaths: &BTreeMap<String, u64>| -> Result<Value> {
+        let zero_drift = w.ledger.totals() == w.initial;
+        ensure!(zero_drift, "conservation drift detected at tick {}: {:?}", w.tick, drift(w));
+        let orgs = &w.life.organisms;
+        let metrics = w.life.metrics();
+        let modal_sway = orgs.iter().filter(|o| o.modal_sway.is_some()).count();
+        let live_land = orgs.iter().filter(|o| o.body_water_umol > 0).count();
+        let motile_ge08 = orgs
+            .iter()
+            .filter(|o| o.nodes >= 3 && o.expr.muscle >= 0.08 && !o.sessile_anchored)
+            .count();
+        let neural_gt01 = orgs.iter().filter(|o| o.expr.neural > 0.01).count();
+        let neural_gt05 = orgs.iter().filter(|o| o.expr.neural > 0.05).count();
+        let max_active_speed_ms = orgs.iter().map(|o| o.active_speed_ms).fold(0.0f64, f64::max);
+        let living_biomass: i64 = orgs.iter().map(|o| o.biomass).sum();
+        let spore_biomass: i64 = w.life.spores.iter().map(|s| s.biomass).sum();
+        let cell_pom_total: i64 = w.life.cell_pom().iter().sum();
+        let cell_det_total: i64 = w.life.cell_detritus().iter().sum();
+        let bed_detritus_total = (cell_det_total - cell_pom_total).max(0);
+        let mean_nodes = orgs.iter().map(|o| o.nodes as f64).sum::<f64>() / orgs.len().max(1) as f64;
+        let lipid_floater_n = orgs
+            .iter()
+            .filter(|o| o.expr.mineral < 0.12 && o.expr.lipid > 0.12)
+            .count();
+        let sea_level_now = w.geo.sea_level_m(w.tick);
+        let shallow_lipid_floater_n = orgs
+            .iter()
+            .filter(|o| {
+                if o.land.is_some()
+                    || o.biomass <= 0
+                    || o.expr.mineral >= 0.12
+                    || o.expr.lipid <= 0.12
+                {
+                    return false;
+                }
+                let elev = w.geo.elevation_m(o.cell % sim_geo::mesh::CELLS, w.tick);
+                sea_level_now.is_finite()
+                    && elev.is_finite()
+                    && elev < sea_level_now
+                    && (sea_level_now - o.position[2]).max(0.0) < 0.5
+            })
+            .count();
+        let emergent_floater_n = orgs
+            .iter()
+            .filter(|o| {
+                if o.land.is_some() || o.biomass <= 0 {
+                    return false;
+                }
+                let elev = w.geo.elevation_m(o.cell % sim_geo::mesh::CELLS, w.tick);
+                sea_level_now.is_finite()
+                    && elev.is_finite()
+                    && elev < sea_level_now
+                    && !sim_life::organism_is_fully_submerged(o, sea_level_now)
+            })
+            .count();
+        let surface_bin0_photon_share = w.life.last_l1_surface_bin0_photon_share();
+        let last_l1_photon_tick = w.life.last_l1_photon_tick();
+        let motile_ge08_neural_gt002_n = orgs
+            .iter()
+            .filter(|o| {
+                o.land.is_none()
+                    && o.biomass > 0
+                    && o.nodes >= 3
+                    && !o.sessile_anchored
+                    && o.expr.muscle >= 0.08
+                    && o.expr.neural > 0.02
+            })
+            .count();
+        let viral_prev = w.live_viral_prevalence();
+        let viral_extant_strains = w.patho.extant_viral_strain_count();
+        let viral_cap_refusals = w.patho.arena.total_capacity_refusals();
+        let viral_excision_cap_refusals = w.patho.arena.excision_capacity_refusals;
+        let viral_mutation_cap_refusals = w.patho.arena.mutation_capacity_refusals;
+
+        let (cohort_tier, cohort_idx) = sim_life::select_taxis_cohort_indices(orgs);
+        let cohort_func_hetero_count = cohort_idx
+            .iter()
+            .filter_map(|&i| orgs.get(i))
+            .filter(|o| o.ingested > o.fixed)
+            .count();
+        let cohort_nonzero_turn_count = cohort_idx
+            .iter()
+            .filter_map(|&i| orgs.get(i))
+            .filter(|o| {
+                o.brain.w_reflex[1].iter().any(|&x| x.abs() > 1e-6)
+                    || o.brain.w_act[1].iter().any(|&x| x.abs() > 1e-6)
+            })
+            .count();
+
+        let (canon_diag, _) = sim_life::taxis_assay_cohort_opts(
+            orgs,
+            cohort_tier,
+            &cohort_idx,
+            w.seed,
+            1.0,
+            0.04,
+            1.0,
+            1.0,
+            sim_life::TaxisTransferMode::CleanCadence4,
+        );
+        let canonical_gate2a = json!({
+            "v_ratio": canon_diag.v_ratio,
+            "max_single_v_ratio": canon_diag.max_single_v_ratio,
+            "taxis_gain": canon_diag.taxis_gain,
+            "dx_real": canon_diag.dx_real,
+            "dx_shuf": canon_diag.dx_shuf,
+            "n_tested": canon_diag.n_tested,
+            "n_photo_dom": canon_diag.n_photo_dom,
+            "n_hetero_dom": canon_diag.n_hetero_dom,
+            "cohort_tier": cohort_tier,
+        });
+
+        let mut rot_vr_sum = 0.0f64;
+        let mut rot_g_sum = 0.0f64;
+        let mut rot_min_g = f64::INFINITY;
+        let mut rot_max_g = f64::NEG_INFINITY;
+        let mut rot_pos = 0usize;
+        for k in 0..8usize {
+            let s_k = w.seed.wrapping_add((k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let heading_offset_rad = (k as f64) * std::f64::consts::TAU / 8.0;
+            let (d_k, _) = sim_life::taxis_assay_cohort_opts_with_heading_offset(
+                orgs,
+                cohort_tier,
+                &cohort_idx,
+                s_k,
+                1.0,
+                0.04,
+                1.0,
+                1.0,
+                sim_life::TaxisTransferMode::CleanCadence4,
+                heading_offset_rad,
+            );
+            rot_vr_sum += d_k.v_ratio;
+            rot_g_sum += d_k.taxis_gain;
+            if d_k.taxis_gain < rot_min_g {
+                rot_min_g = d_k.taxis_gain;
+            }
+            if d_k.taxis_gain > rot_max_g {
+                rot_max_g = d_k.taxis_gain;
+            }
+            if d_k.taxis_gain > 0.0 {
+                rot_pos += 1;
+            }
+        }
+        let rotations_8 = json!({
+            "mean_v_ratio": rot_vr_sum / 8.0,
+            "mean_gain": rot_g_sum / 8.0,
+            "min_gain": if rot_min_g.is_finite() { rot_min_g } else { 0.0 },
+            "max_gain": if rot_max_g.is_finite() { rot_max_g } else { 0.0 },
+            "pos_count": rot_pos,
+        });
+
+        let run_pm = |pred_eta: f64, policy_eta: f64| -> Value {
+            let (d, _) = sim_life::taxis_assay_cohort_split_eta(
+                orgs,
+                cohort_tier,
+                &cohort_idx,
+                w.seed,
+                1.0,
+                pred_eta,
+                policy_eta,
+                1.0,
+                1.0,
+                sim_life::TaxisTransferMode::CleanCadence4,
+            );
+            json!({
+                "v_ratio": d.v_ratio,
+                "taxis_gain": d.taxis_gain,
+            })
+        };
+        let pred_motor_2x2 = json!({
+            "p00_m00": run_pm(0.0, 0.0),
+            "p04_m00": run_pm(0.04, 0.0),
+            "p00_m04": run_pm(0.0, 0.04),
+            "p04_m04": run_pm(0.04, 0.04),
+        });
+
+        let (reset_d, _) = sim_life::taxis_assay_cohort_opts(
+            orgs,
+            cohort_tier,
+            &cohort_idx,
+            w.seed,
+            1.0,
+            0.0,
+            1.0,
+            1.0,
+            sim_life::TaxisTransferMode::GenomeReset,
+        );
+        let reset_heritable = json!({
+            "v_ratio": reset_d.v_ratio,
+            "taxis_gain": reset_d.taxis_gain,
+        });
+        let (flat_d, _) = sim_life::taxis_assay_cohort_opts(
+            orgs,
+            cohort_tier,
+            &cohort_idx,
+            w.seed,
+            0.0,
+            0.04,
+            1.0,
+            1.0,
+            sim_life::TaxisTransferMode::CleanCadence4,
+        );
+
+        let mut obj = serde_json::Map::new();
+        obj.insert("tick".to_string(), json!(w.tick));
+        obj.insert("zero_drift".to_string(), json!(zero_drift));
+        obj.insert("mutation_rate".to_string(), json!(w.life.mutation_rate));
+        obj.insert("intralocus_recomb".to_string(), json!(w.life.enable_intralocus_recomb));
+        obj.insert("pop".to_string(), json!(orgs.len()));
+        obj.insert("auto".to_string(), json!(metrics.autotroph_count));
+        obj.insert("hetero".to_string(), json!(metrics.heterotroph_count));
+        obj.insert("clades".to_string(), json!(metrics.isolated_clades));
+        obj.insert("modal_sway".to_string(), json!(modal_sway));
+        obj.insert("predation_deaths".to_string(), json!(w.life.predation_deaths));
+        obj.insert("pred_funnel".to_string(), pred_funnel_json(&w.life));
+        obj.insert("regeneration_events".to_string(), json!(w.life.regeneration_events));
+        obj.insert("land_colonization_events".to_string(), json!(w.life.land_colonization_events));
+        obj.insert("live_land".to_string(), json!(live_land));
+        obj.insert("cap_denied_births".to_string(), json!(w.life.cap_denied_births));
+        obj.insert("spore_cap_denied".to_string(), json!(w.life.spore_cap_denied));
+        obj.insert("max_active_speed_ms".to_string(), json!(max_active_speed_ms));
+        obj.insert("motile_ge08".to_string(), json!(motile_ge08));
+        obj.insert("neural_gt01".to_string(), json!(neural_gt01));
+        obj.insert("neural_gt05".to_string(), json!(neural_gt05));
+        obj.insert("cohort_func_hetero_count".to_string(), json!(cohort_func_hetero_count));
+        obj.insert("cohort_nonzero_turn_count".to_string(), json!(cohort_nonzero_turn_count));
+        obj.insert("canonical_gate2a".to_string(), canonical_gate2a);
+        obj.insert("rotations_8".to_string(), rotations_8);
+        obj.insert("pred_motor_2x2".to_string(), pred_motor_2x2);
+        obj.insert("reset_heritable".to_string(), reset_heritable);
+        obj.insert("flat_field_gain".to_string(), json!(flat_d.taxis_gain));
+        obj.insert("obs".to_string(), obs(w));
+        obj.insert("living_biomass".to_string(), json!(living_biomass));
+        obj.insert("spore_biomass".to_string(), json!(spore_biomass));
+        obj.insert("bed_detritus_total".to_string(), json!(bed_detritus_total));
+        obj.insert("mean_nodes".to_string(), json!(mean_nodes));
+        obj.insert("lipid_floater_n".to_string(), json!(lipid_floater_n));
+        obj.insert(
+            "shallow_lipid_floater_n".to_string(),
+            json!(shallow_lipid_floater_n),
+        );
+        obj.insert("viral_live_prevalence".to_string(), json!(viral_prev.live_prevalence));
+        obj.insert("viral_extant_strains".to_string(), json!(viral_extant_strains));
+        obj.insert("viral_cap_refusals".to_string(), json!(viral_cap_refusals));
+        obj.insert(
+            "viral_excision_cap_refusals".to_string(),
+            json!(viral_excision_cap_refusals),
+        );
+        obj.insert(
+            "viral_mutation_cap_refusals".to_string(),
+            json!(viral_mutation_cap_refusals),
+        );
+        obj.insert("emergent_floater_n".to_string(), json!(emergent_floater_n));
+        obj.insert(
+            "surface_bin0_photon_share".to_string(),
+            json!(surface_bin0_photon_share),
+        );
+        obj.insert(
+            "last_l1_photon_tick".to_string(),
+            json!(last_l1_photon_tick),
+        );
+        obj.insert(
+            "motile_ge08_neural_gt002_n".to_string(),
+            json!(motile_ge08_neural_gt002_n),
+        );
+        obj.insert(
+            "p1_interface_mix".to_string(),
+            json!(!w.life.disable_p1_interface_mix),
+        );
+        obj.insert(
+            "p2_spatial_eps".to_string(),
+            json!(w.life.effective_p2_spatial_eps()),
+        );
+        obj.insert(
+            "p3_mass_action_bed".to_string(),
+            json!(!w.life.disable_p3_mass_action_bed),
+        );
+        obj.insert("window_death_causes".to_string(), json!(window_deaths));
+        Ok(Value::Object(obj))
+    };
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(8)
+        .stack_size(8 * 1024 * 1024)
+        .build()?;
+    let samples = pool.install(|| -> Result<Vec<Value>> {
+        let mut samples = Vec::new();
+        let mut window_deaths: BTreeMap<String, u64> = BTreeMap::new();
+        samples.push(sample_state(&w, &window_deaths)?);
+        for step_idx in 1..=extra_ticks {
+            sim(w.step())?;
+            for d in &w.last_step_deaths {
+                *window_deaths.entry(format!("{:?}", d.cause)).or_insert(0) += 1;
+            }
+            if step_idx % sample_every == 0 || step_idx == extra_ticks {
+                samples.push(sample_state(&w, &window_deaths)?);
+                window_deaths.clear();
+            }
+        }
+        sim(w.audit())?;
+        Ok(samples)
+    })?;
+
+    if let Some(save_path) = save_ckpt {
+        if let Some(parent) = save_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let (_hash, bytes) = pack(&w)?;
+        fs::write(save_path, bytes)?;
+    }
+
+    let mut out_obj = serde_json::Map::new();
+    out_obj.insert("seed".to_string(), json!(w.seed));
+    out_obj.insert("start_tick".to_string(), json!(start_tick));
+    out_obj.insert("end_tick".to_string(), json!(end_tick));
+    out_obj.insert("mutation_rate".to_string(), json!(w.life.mutation_rate));
+    out_obj.insert(
+        "effective_enable_intralocus_recomb".to_string(),
+        json!(w.life.enable_intralocus_recomb),
+    );
+    out_obj.insert(
+        "effective_disable_p1".to_string(),
+        json!(w.life.disable_p1_interface_mix),
+    );
+    out_obj.insert(
+        "effective_p2_eps".to_string(),
+        json!(w.life.effective_p2_spatial_eps()),
+    );
+    out_obj.insert(
+        "effective_disable_p3".to_string(),
+        json!(w.life.disable_p3_mass_action_bed),
+    );
+    out_obj.insert(
+        "intralocus_recomb".to_string(),
+        json!(w.life.enable_intralocus_recomb),
+    );
+    out_obj.insert(
+        "p1_interface_mix".to_string(),
+        json!(!w.life.disable_p1_interface_mix),
+    );
+    out_obj.insert(
+        "p2_spatial_eps".to_string(),
+        json!(w.life.effective_p2_spatial_eps()),
+    );
+    out_obj.insert(
+        "p3_mass_action_bed".to_string(),
+        json!(!w.life.disable_p3_mass_action_bed),
+    );
+    out_obj.insert("samples".to_string(), json!(samples));
+    let out = Value::Object(out_obj);
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10317,6 +10916,7 @@ mod tests {
                 parent_a_s3: false,
                 parent_b_s2: false,
                 parent_b_s3: false,
+                ..Default::default()
             });
         }
         tracker.observe_tick(&w, 1);
@@ -10377,6 +10977,8 @@ mod tests {
             parent_a_s3: true,
             parent_b_s2: false,
             parent_b_s3: false,
+            parent_a_multi_unanchored: true,
+            ..Default::default()
         });
         w.life.last_step_cap_denied.push(102);
 
@@ -10446,6 +11048,8 @@ mod tests {
             parent_a_s3: true,
             parent_b_s2: false,
             parent_b_s3: false,
+            parent_a_multi_unanchored: true,
+            ..Default::default()
         });
 
         // Case (f): committed newborn `109` born in Phase 6b AND dying on its own birth tick 2.
@@ -10460,6 +11064,7 @@ mod tests {
             parent_a_s3: false,
             parent_b_s2: false,
             parent_b_s3: false,
+            ..Default::default()
         });
         w.last_step_deaths.push(sim_life::DeathRecord {
             tick: 2,
@@ -10515,6 +11120,8 @@ mod tests {
             parent_a_s3: false,
             parent_b_s2: false,
             parent_b_s3: false,
+            parent_a_multi_unanchored: true,
+            ..Default::default()
         });
         w.life
             .last_step_patho_death_stages
@@ -10607,6 +11214,46 @@ mod tests {
         assert_eq!(
             out["stage3_weight_splits"]["live_plastic_entry"]["turn_only"].as_u64(),
             Some(2)
+        );
+    }
+
+    #[test]
+    fn b0_checkpoint_resume_preserves_whole_locus_and_matches_uninterrupted() {
+        let mut uninterrupted = World::new(20261130).unwrap();
+        uninterrupted.life.mutation_rate = 0.20;
+        uninterrupted.life.enable_intralocus_recomb = false;
+        uninterrupted.advance(515).unwrap();
+        assert_eq!(uninterrupted.tick % 8, 3);
+
+        let (_h, packed) = pack(&uninterrupted).unwrap();
+        let mut reloaded = unpack_with_provenance(&packed).unwrap().world;
+        assert_eq!(reloaded.life.mutation_rate, 0.20);
+        assert!(!reloaded.life.enable_intralocus_recomb);
+        assert!(!reloaded.life.disable_p1_interface_mix);
+        assert!(
+            (reloaded.life.p2_spatial_eps - sim_life::DEFAULT_P2_SPATIAL_EPS).abs() < 1e-12
+        );
+        assert!(!reloaded.life.disable_p3_mass_action_bed);
+
+        uninterrupted.advance(515 + 253).unwrap();
+        reloaded.advance(515 + 253).unwrap();
+        assert_eq!(
+            uninterrupted.hash().unwrap(),
+            reloaded.hash().unwrap(),
+            "resumed mid-L1 B0 world diverged from uninterrupted run after 253 ticks"
+        );
+
+        let sex_at_768 = uninterrupted.life.sexual_births;
+        uninterrupted.advance(2048).unwrap();
+        reloaded.advance(2048).unwrap();
+        assert!(
+            uninterrupted.life.sexual_births > sex_at_768,
+            "expected sexual births in 768..2048 window to test live crossover parity"
+        );
+        assert_eq!(
+            uninterrupted.hash().unwrap(),
+            reloaded.hash().unwrap(),
+            "resumed B0 world diverged from uninterrupted run across live sexual births"
         );
     }
 
@@ -12270,5 +12917,94 @@ mod tests {
         let out_path = Path::new(r"C:\Users\George\.gemini\antigravity\brain\d983f592-949f-4cbd-a00c-10cf2344e7aa\scratch\m3c2a_audit.json");
         fs::write(out_path, serde_json::to_string_pretty(&audit_out).unwrap()).expect("write m3c2a_audit.json");
         println!("M3C2A_AUDIT_SUMMARY {}", serde_json::to_string_pretty(&audit_out).unwrap());
+    }
+
+    #[test]
+    fn continue_pilot_cli_option_bool_flags_preserve_and_override() {
+        let parse_cp = |extra: &[&str]| {
+            let mut argv = vec!["verification", "continue-pilot", "--ckpt", "dummy.gnsz"];
+            argv.extend_from_slice(extra);
+            Args::try_parse_from(argv).expect("clap parse continue-pilot")
+        };
+
+        assert!(Args::try_parse_from([
+            "verification",
+            "continue-pilot",
+            "--ckpt",
+            "dummy.gnsz",
+            "--disable-p1",
+            "true",
+        ])
+        .is_err());
+
+        let c_omit = parse_cp(&[]);
+        match c_omit.mode {
+            Mode::ContinuePilot {
+                enable_intralocus_recomb,
+                disable_p1,
+                p2_eps,
+                disable_p3,
+                ..
+            } => {
+                assert_eq!(enable_intralocus_recomb, None);
+                assert_eq!(disable_p1, None);
+                assert_eq!(p2_eps, None);
+                assert_eq!(disable_p3, None);
+            }
+            _ => panic!("expected ContinuePilot"),
+        }
+
+        let c_bare = parse_cp(&["--enable-intralocus-recomb", "--disable-p1", "--disable-p3"]);
+        match c_bare.mode {
+            Mode::ContinuePilot {
+                enable_intralocus_recomb,
+                disable_p1,
+                disable_p3,
+                ..
+            } => {
+                assert_eq!(enable_intralocus_recomb, Some(true));
+                assert_eq!(disable_p1, Some(true));
+                assert_eq!(disable_p3, Some(true));
+            }
+            _ => panic!("expected ContinuePilot"),
+        }
+
+        let c_true = parse_cp(&[
+            "--enable-intralocus-recomb=true",
+            "--disable-p1=true",
+            "--disable-p3=true",
+        ]);
+        match c_true.mode {
+            Mode::ContinuePilot {
+                enable_intralocus_recomb,
+                disable_p1,
+                disable_p3,
+                ..
+            } => {
+                assert_eq!(enable_intralocus_recomb, Some(true));
+                assert_eq!(disable_p1, Some(true));
+                assert_eq!(disable_p3, Some(true));
+            }
+            _ => panic!("expected ContinuePilot"),
+        }
+
+        let c_false = parse_cp(&[
+            "--enable-intralocus-recomb=false",
+            "--disable-p1=false",
+            "--disable-p3=false",
+        ]);
+        match c_false.mode {
+            Mode::ContinuePilot {
+                enable_intralocus_recomb,
+                disable_p1,
+                disable_p3,
+                ..
+            } => {
+                assert_eq!(enable_intralocus_recomb, Some(false));
+                assert_eq!(disable_p1, Some(false));
+                assert_eq!(disable_p3, Some(false));
+            }
+            _ => panic!("expected ContinuePilot"),
+        }
     }
 }

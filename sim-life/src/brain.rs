@@ -890,7 +890,21 @@ impl PredictiveForebrain {
         };
         let block_acc = |rb: usize| -> F64x4 {
             let r0 = rb * 4;
-            let s4 = Self::reduce4_x4(row_vec(r0), row_vec(r0 + 1), row_vec(r0 + 2), row_vec(r0 + 3));
+            let a0 = row_vec(r0);
+            let a1 = row_vec(r0 + 1);
+            let h01 = _mm256_add_pd(
+                _mm256_unpacklo_pd(a0.0, a1.0),
+                _mm256_unpackhi_pd(a0.0, a1.0),
+            );
+            let a2 = row_vec(r0 + 2);
+            let a3 = row_vec(r0 + 3);
+            let h23 = _mm256_add_pd(
+                _mm256_unpacklo_pd(a2.0, a3.0),
+                _mm256_unpackhi_pd(a2.0, a3.0),
+            );
+            let lo = _mm256_permute2f128_pd::<0x20>(h01, h23);
+            let hi = _mm256_permute2f128_pd::<0x31>(h01, h23);
+            let s4 = F64x4(_mm256_add_pd(lo, hi));
             F64x4(_mm256_loadu_pd(bs.add(r0))).vadd(s4)
         };
         let accs = [block_acc(0), block_acc(1), block_acc(2), block_acc(3)];
@@ -903,6 +917,10 @@ impl PredictiveForebrain {
     unsafe fn update_w_pred_avx2(&mut self, eff_pred_eta: f64) -> f64 {
         let lo = F64x4::splat(-3.5);
         let hi = F64x4::splat(3.5);
+        let bs_lo = F64x4::splat(-2.5);
+        let bs_hi = F64x4::splat(2.5);
+        let c035 = F64x4::splat(0.35);
+        let eta_v = F64x4::splat(eff_pred_eta);
         let zp = self.z_hat.as_ptr();
         let z0 = F64x4(_mm256_loadu_pd(zp));
         let z1 = F64x4(_mm256_loadu_pd(zp.add(4)));
@@ -913,25 +931,31 @@ impl PredictiveForebrain {
         let z_vecs = [z0, z1, z2, z3, z4, z5];
         let mut dw_sq_e = F64x4::splat(0.0);
         let mut dw_sq_o = F64x4::splat(0.0);
-        for i in 0..N_SENS {
-            let ei = self.eps[i];
-            let step_i = eff_pred_eta * ei;
-            self.b_s[i] = (self.b_s[i] + 0.35 * step_i).clamp(-2.5, 2.5);
-            let step_v = F64x4::splat(step_i);
-            let row = self.w_pred[i].as_mut_ptr();
-            for (blk, &z_v) in z_vecs.iter().enumerate() {
-                let j = blk * 4;
-                let dw = step_v.vmul(z_v);
-                let dw2 = dw.vmul(dw);
-                if (blk & 1) == 0 {
-                    dw_sq_e = dw_sq_e.vadd(dw2);
-                } else {
-                    dw_sq_o = dw_sq_o.vadd(dw2);
+        for blk4 in (0..N_SENS).step_by(4) {
+            let eps_v = F64x4(_mm256_loadu_pd(self.eps.as_ptr().add(blk4)));
+            let step_v4 = eta_v.vmul(eps_v);
+            let bs_old = F64x4(_mm256_loadu_pd(self.b_s.as_ptr().add(blk4)));
+            let bs_next = Self::clamp_x4(bs_old.vadd(c035.vmul(step_v4)), bs_lo, bs_hi);
+            _mm256_storeu_pd(self.b_s.as_mut_ptr().add(blk4), bs_next.0);
+            let step_arr = step_v4.to_array();
+            for sub in 0..4 {
+                let i = blk4 + sub;
+                let step_v = F64x4::splat(step_arr[sub]);
+                let row = self.w_pred[i].as_mut_ptr();
+                for (blk, &z_v) in z_vecs.iter().enumerate() {
+                    let j = blk * 4;
+                    let dw = step_v.vmul(z_v);
+                    let dw2 = dw.vmul(dw);
+                    if (blk & 1) == 0 {
+                        dw_sq_e = dw_sq_e.vadd(dw2);
+                    } else {
+                        dw_sq_o = dw_sq_o.vadd(dw2);
+                    }
+                    let w_old = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(row.add(j))));
+                    let sum = w_old.vadd(dw);
+                    let c_lo = Self::clamp_x4(sum, lo, hi);
+                    _mm_storeu_ps(row.add(j), _mm256_cvtpd_ps(c_lo.0));
                 }
-                let w_old = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(row.add(j))));
-                let sum = w_old.vadd(dw);
-                let c_lo = Self::clamp_x4(sum, lo, hi);
-                _mm_storeu_ps(row.add(j), _mm256_cvtpd_ps(c_lo.0));
             }
         }
         let mut d = [0.0f64; 4];
@@ -1167,20 +1191,29 @@ impl PredictiveForebrain {
         let c035_pm = F64x4::new(0.35, -0.35, 0.35, -0.35);
         let z_lo = F64x4::splat(-1.0);
         let z_hi = F64x4::splat(1.0);
-        let eps_ref = &self.eps;
+        macro_rules! build_s_pat {
+            ($a:expr, $b:expr, $c:expr) => {{
+                // Returns [a[3], b[0], c[1], a[2]] bit-identically without scalar reloads.
+                let a_hi = _mm256_extractf128_pd::<1>($a.0);
+                let b_lo = _mm256_castpd256_pd128($b.0);
+                let c_lo = _mm256_castpd256_pd128($c.0);
+                let lo = _mm_shuffle_pd::<0b01>(a_hi, b_lo);
+                let hi = _mm_shuffle_pd::<0b01>(c_lo, a_hi);
+                F64x4(_mm256_insertf128_pd::<1>(_mm256_castpd128_pd256(lo), hi))
+            }};
+        }
+        let s_pat = [
+            build_s_pat!(ep_arr[0], ep_arr[2], ep_arr[3]),
+            build_s_pat!(ep_arr[1], ep_arr[3], ep_arr[0]),
+            build_s_pat!(ep_arr[2], ep_arr[0], ep_arr[1]),
+            build_s_pat!(ep_arr[3], ep_arr[1], ep_arr[2]),
+        ];
         let zh_ptr = self.z_hat.as_ptr();
         let sz_ptr = self.z.as_mut_ptr();
         let mut args = [F64x4::splat(0.0); N_LAT / 4];
         for blk in 0..(N_LAT / 4) {
-            let k = blk * 4;
-            let p = ep_arr[blk & 3];
-            let s = F64x4::new(
-                eps_ref[(k * 5 + 3) % N_SENS],
-                eps_ref[((k + 1) * 5 + 3) % N_SENS],
-                eps_ref[((k + 2) * 5 + 3) % N_SENS],
-                eps_ref[((k + 3) * 5 + 3) % N_SENS],
-            );
-            args[blk] = c095.vmul(p).vadd(c035_pm.vmul(s));
+            let m = blk & 3;
+            args[blk] = c095.vmul(ep_arr[m]).vadd(c035_pm.vmul(s_pat[m]));
         }
         let encs = Self::fast_tanh_batch6_x4(args);
         for blk in 0..(N_LAT / 4) {
@@ -1199,7 +1232,7 @@ impl PredictiveForebrain {
         self.last_mod_da = m_da * neuromod_gain;
         self.last_mod_ne = m_ne * neuromod_gain;
 
-        // 5. Local delta-rule forward model learning + 3-factor policy update.
+        // 5. Local delta-rule forward model learning + 3-factor policy update (fused with action readout).
         let mod_gate = (neuromod_gain.clamp(0.0, 2.0) * (m_ne.abs() + m_da.abs()).min(1.0)).clamp(0.0, 1.0);
         let eff_pred_eta = pred_eta.clamp(0.0, 0.25) * mod_gate;
         let eff_pol_gate = policy_eta.clamp(0.0, 0.25) * mod_gate;
@@ -1208,40 +1241,6 @@ impl PredictiveForebrain {
         } else {
             0.0
         };
-        let m_policy = m_da * neuromod_gain.clamp(0.0, 2.0);
-        if eff_pol_gate > 0.0 && m_policy != 0.0 {
-            let eta_c = policy_eta.clamp(0.0, 0.25);
-            let decay_act = 1.0 - (0.002 * m_policy.abs() * eta_c).min(0.004);
-            let decay_ref = 1.0 - (0.001 * m_policy.abs() * eta_c).min(0.002);
-            let c_act = F64x4::splat(0.04 * eta_c * m_policy);
-            let c_ref = F64x4::splat(0.10 * eta_c * m_policy);
-            let d_act = F64x4::splat(decay_act);
-            let d_ref = F64x4::splat(decay_ref);
-            let dw_lo_a = F64x4::splat(-0.02);
-            let dw_hi_a = F64x4::splat(0.02);
-            let w_lo_a = F64x4::splat(-2.0);
-            let w_hi_a = F64x4::splat(2.0);
-            let dw_lo_r = F64x4::splat(-0.03);
-            let dw_hi_r = F64x4::splat(0.03);
-            let w_lo_r = F64x4::splat(-2.5);
-            let w_hi_r = F64x4::splat(2.5);
-            for a in 0..N_ACT {
-                for j in (0..N_LAT).step_by(4) {
-                    let el = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(self.elig_act[a].as_ptr().add(j))));
-                    let dw = Self::clamp_x4(c_act.vmul(el), dw_lo_a, dw_hi_a);
-                    let w_old = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(self.w_act[a].as_ptr().add(j))));
-                    let w_next = Self::clamp_x4(w_old.vmul(d_act).vadd(dw), w_lo_a, w_hi_a);
-                    _mm_storeu_ps(self.w_act[a].as_mut_ptr().add(j), _mm256_cvtpd_ps(w_next.0));
-                }
-                for k in (0..N_AFF).step_by(4) {
-                    let el = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(self.elig_reflex[a].as_ptr().add(k))));
-                    let dw = Self::clamp_x4(c_ref.vmul(el), dw_lo_r, dw_hi_r);
-                    let w_old = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(self.w_reflex[a].as_ptr().add(k))));
-                    let w_next = Self::clamp_x4(w_old.vmul(d_ref).vadd(dw), w_lo_r, w_hi_r);
-                    _mm_storeu_ps(self.w_reflex[a].as_mut_ptr().add(k), _mm256_cvtpd_ps(w_next.0));
-                }
-            }
-        }
         self.last_weight_delta_norm = avx_sqrt_nonneg(dw_sq);
 
         // 6. Action selection.
@@ -1272,19 +1271,78 @@ impl PredictiveForebrain {
             F64x4(_mm256_loadu_pd(up)),
             F64x4(_mm256_loadu_pd(up.add(4))),
         ];
-        let row_act = |a: usize| -> F64x4 {
-            let wa = self.w_act[a].as_ptr();
-            let wr = self.w_reflex[a].as_ptr();
-            let mut sum = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa))).vmul(z_vecs[0]);
-            sum = sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa.add(4)))).vmul(z_vecs[1]));
-            sum = sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa.add(8)))).vmul(z_vecs[2]));
-            sum = sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa.add(12)))).vmul(z_vecs[3]));
-            sum = sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa.add(16)))).vmul(z_vecs[4]));
-            sum = sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa.add(20)))).vmul(z_vecs[5]));
-            sum = sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wr))).vmul(u_vecs[0]));
-            sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wr.add(4)))).vmul(u_vecs[1]))
-        };
-        let acc = Self::reduce4_x4(row_act(0), row_act(1), row_act(2), row_act(3));
+        let m_policy = m_da * neuromod_gain.clamp(0.0, 2.0);
+        let mut row_sums = [F64x4::splat(0.0); N_ACT];
+        if eff_pol_gate > 0.0 && m_policy != 0.0 {
+            let eta_c = policy_eta.clamp(0.0, 0.25);
+            let decay_act = 1.0 - (0.002 * m_policy.abs() * eta_c).min(0.004);
+            let decay_ref = 1.0 - (0.001 * m_policy.abs() * eta_c).min(0.002);
+            let c_act = F64x4::splat(0.04 * eta_c * m_policy);
+            let c_ref = F64x4::splat(0.10 * eta_c * m_policy);
+            let d_act = F64x4::splat(decay_act);
+            let d_ref = F64x4::splat(decay_ref);
+            let dw_lo_a = F64x4::splat(-0.02);
+            let dw_hi_a = F64x4::splat(0.02);
+            let w_lo_a = F64x4::splat(-2.0);
+            let w_hi_a = F64x4::splat(2.0);
+            let dw_lo_r = F64x4::splat(-0.03);
+            let dw_hi_r = F64x4::splat(0.03);
+            let w_lo_r = F64x4::splat(-2.5);
+            let w_hi_r = F64x4::splat(2.5);
+            for a in 0..N_ACT {
+                let wa = self.w_act[a].as_mut_ptr();
+                let ea = self.elig_act[a].as_ptr();
+                let el0 = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(ea)));
+                let dw0 = Self::clamp_x4(c_act.vmul(el0), dw_lo_a, dw_hi_a);
+                let w_old0 = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa)));
+                let w_next0 = Self::clamp_x4(w_old0.vmul(d_act).vadd(dw0), w_lo_a, w_hi_a);
+                let w_f32_0 = _mm256_cvtpd_ps(w_next0.0);
+                _mm_storeu_ps(wa, w_f32_0);
+                let mut sum = F64x4(_mm256_cvtps_pd(w_f32_0)).vmul(z_vecs[0]);
+
+                for blk in 1..6usize {
+                    let j = blk * 4;
+                    let el = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(ea.add(j))));
+                    let dw = Self::clamp_x4(c_act.vmul(el), dw_lo_a, dw_hi_a);
+                    let w_old = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa.add(j))));
+                    let w_next = Self::clamp_x4(w_old.vmul(d_act).vadd(dw), w_lo_a, w_hi_a);
+                    let w_f32 = _mm256_cvtpd_ps(w_next.0);
+                    _mm_storeu_ps(wa.add(j), w_f32);
+                    sum = sum.vadd(F64x4(_mm256_cvtps_pd(w_f32)).vmul(z_vecs[blk]));
+                }
+
+                let wr = self.w_reflex[a].as_mut_ptr();
+                let er = self.elig_reflex[a].as_ptr();
+                for blk in 0..2usize {
+                    let k = blk * 4;
+                    let el = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(er.add(k))));
+                    let dw = Self::clamp_x4(c_ref.vmul(el), dw_lo_r, dw_hi_r);
+                    let w_old = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wr.add(k))));
+                    let w_next = Self::clamp_x4(w_old.vmul(d_ref).vadd(dw), w_lo_r, w_hi_r);
+                    let w_f32 = _mm256_cvtpd_ps(w_next.0);
+                    _mm_storeu_ps(wr.add(k), w_f32);
+                    sum = sum.vadd(F64x4(_mm256_cvtps_pd(w_f32)).vmul(u_vecs[blk]));
+                }
+                row_sums[a] = sum;
+            }
+        } else {
+            let row_act = |a: usize| -> F64x4 {
+                let wa = self.w_act[a].as_ptr();
+                let wr = self.w_reflex[a].as_ptr();
+                let mut sum = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa))).vmul(z_vecs[0]);
+                sum = sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa.add(4)))).vmul(z_vecs[1]));
+                sum = sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa.add(8)))).vmul(z_vecs[2]));
+                sum = sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa.add(12)))).vmul(z_vecs[3]));
+                sum = sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa.add(16)))).vmul(z_vecs[4]));
+                sum = sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa.add(20)))).vmul(z_vecs[5]));
+                sum = sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wr))).vmul(u_vecs[0]));
+                sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wr.add(4)))).vmul(u_vecs[1]))
+            };
+            for a in 0..N_ACT {
+                row_sums[a] = row_act(a);
+            }
+        }
+        let acc = Self::reduce4_x4(row_sums[0], row_sums[1], row_sums[2], row_sums[3]);
         let mut chosen = Self::fast_tanh_x4(acc).to_array();
 
         if plan_horizon > 0 && eps_norm < 0.30 {

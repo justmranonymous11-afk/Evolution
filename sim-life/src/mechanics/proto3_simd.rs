@@ -127,6 +127,27 @@ struct Proto3HingeRow5<V: Copy> {
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C, align(32))]
+pub(super) struct Proto3HdPlanarTail<V: Copy, const LANES: usize> {
+    h_rows5: [Proto3HingeRow5<V>; 2 * MAX_PAIR_HINGES],
+    h_nact: [[V; 3]; MAX_PAIR_HINGES],
+    hd_dstar: [[V; 3]; MAX_PAIR_HINGES],
+    hd_tin: [[V; 3]; MAX_PAIR_HINGES],
+    hd_t2: [[V; 3]; MAX_PAIR_HINGES],
+}
+
+fn alloc_zeroed_hd_tail<V: Copy, const LANES: usize>() -> Box<Proto3HdPlanarTail<V, LANES>> {
+    let layout = std::alloc::Layout::new::<Proto3HdPlanarTail<V, LANES>>();
+    debug_assert!(layout.size() > 0);
+    // SAFETY: `Proto3HdPlanarTail` consists strictly of zero-valid POD (`V`, primitives, fixed arrays).
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut Proto3HdPlanarTail<V, LANES> };
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    unsafe { Box::from_raw(ptr) }
+}
+
+#[derive(Clone, Debug)]
+#[repr(C, align(32))]
 pub(super) struct Proto3Work<V: Copy, const LANES: usize> {
     // 1. Hot 16-pass inner sweep block (first in cache; < 16 KiB active on Zen 2 L1D).
     dpx: [V; INLINE_NODES],
@@ -162,8 +183,8 @@ pub(super) struct Proto3Work<V: Copy, const LANES: usize> {
     mi: [V; INLINE_NODES],
     m_par: [V; INLINE_NODES],
     m_perp: [V; INLINE_NODES],
-    c_par: [V; INLINE_NODES],
-    c_perp: [V; INLINE_NODES],
+    h_c_par: [V; INLINE_NODES],
+    h_c_perp: [V; INLINE_NODES],
     half_q_par: [V; INLINE_NODES],
     half_q_perp: [V; INLINE_NODES],
     m_par_ib: [V; INLINE_NODES],
@@ -214,7 +235,8 @@ pub(super) struct Proto3Work<V: Copy, const LANES: usize> {
     meff: [[V; 6]; INLINE_NODES],
     alpha_node: [V; INLINE_NODES],
     diff_node: [V; INLINE_NODES],
-    half_rho_area: [V; INLINE_NODES],
+    hra_cd_par: [V; INLINE_NODES],
+    hra_cd_perp: [V; INLINE_NODES],
     ext_fx: [V; INLINE_NODES],
     ext_fy: [V; INLINE_NODES],
     ext_fz: [V; INLINE_NODES],
@@ -228,12 +250,17 @@ pub(super) struct Proto3Work<V: Copy, const LANES: usize> {
     web_c: [u8; INLINE_WEBS],
     web_active: [bool; INLINE_WEBS],
 
-    // 5. Cold HD / planar tail (untouched for unsigned_3d hinges).
-    h_rows5: [Proto3HingeRow5<V>; 2 * MAX_PAIR_HINGES],
-    h_nact: [[V; 3]; MAX_PAIR_HINGES],
-    hd_dstar: [[V; 3]; MAX_PAIR_HINGES],
-    hd_tin: [[V; 3]; MAX_PAIR_HINGES],
-    hd_t2: [[V; 3]; MAX_PAIR_HINGES],
+    // 5. Cold HD / planar tail (lazily allocated; untouched for unsigned_3d hinges).
+    pub(super) hd_tail: Option<Box<Proto3HdPlanarTail<V, LANES>>>,
+}
+
+impl<V: Copy, const LANES: usize> Proto3Work<V, LANES> {
+    #[cold]
+    #[inline(never)]
+    fn ensure_hd_tail(&mut self) -> &mut Proto3HdPlanarTail<V, LANES> {
+        self.hd_tail
+            .get_or_insert_with(alloc_zeroed_hd_tail::<V, LANES>)
+    }
 }
 
 impl<V: Copy + Default, const LANES: usize> Default for Proto3Work<V, LANES> {
@@ -271,8 +298,8 @@ impl<V: Copy + Default, const LANES: usize> Default for Proto3Work<V, LANES> {
             mi: [V::default(); INLINE_NODES],
             m_par: [V::default(); INLINE_NODES],
             m_perp: [V::default(); INLINE_NODES],
-            c_par: [V::default(); INLINE_NODES],
-            c_perp: [V::default(); INLINE_NODES],
+            h_c_par: [V::default(); INLINE_NODES],
+            h_c_perp: [V::default(); INLINE_NODES],
             half_q_par: [V::default(); INLINE_NODES],
             half_q_perp: [V::default(); INLINE_NODES],
             m_par_ib: [V::default(); INLINE_NODES],
@@ -321,7 +348,8 @@ impl<V: Copy + Default, const LANES: usize> Default for Proto3Work<V, LANES> {
             meff: [[V::default(); 6]; INLINE_NODES],
             alpha_node: [V::default(); INLINE_NODES],
             diff_node: [V::default(); INLINE_NODES],
-            half_rho_area: [V::default(); INLINE_NODES],
+            hra_cd_par: [V::default(); INLINE_NODES],
+            hra_cd_perp: [V::default(); INLINE_NODES],
             ext_fx: [V::default(); INLINE_NODES],
             ext_fy: [V::default(); INLINE_NODES],
             ext_fz: [V::default(); INLINE_NODES],
@@ -335,11 +363,7 @@ impl<V: Copy + Default, const LANES: usize> Default for Proto3Work<V, LANES> {
             web_c: [0; INLINE_WEBS],
             web_active: [false; INLINE_WEBS],
 
-            h_rows5: [Proto3HingeRow5::default(); 2 * MAX_PAIR_HINGES],
-            h_nact: [[V::default(); 3]; MAX_PAIR_HINGES],
-            hd_dstar: [[V::default(); 3]; MAX_PAIR_HINGES],
-            hd_tin: [[V::default(); 3]; MAX_PAIR_HINGES],
-            hd_t2: [[V::default(); 3]; MAX_PAIR_HINGES],
+            hd_tail: None,
         }
     }
 }
@@ -559,13 +583,20 @@ fn prevalidate_batch<const LANES: usize>(
                     return None;
                 }
                 if !dw {
-                    let is_s = node_fully_submerged(pz, r_i, sea)
-                        && sphere_submerged_fraction(pz, r_i, sea) >= 1.0;
-                    let is_a = (!sea.is_finite() && sea.is_sign_negative())
-                        || (sea.is_finite()
-                            && !node_fully_submerged(pz, r_i, sea)
-                            && (sea - pz) <= -r_i
-                            && sphere_submerged_fraction(pz, r_i, sea) <= 0.0);
+                    let top = pz + r_i;
+                    let (is_s, is_a) =
+                        if sea.is_finite() && r_i > 1e-12 && top.is_finite() && top < sea {
+                            (true, false)
+                        } else {
+                            let is_s = node_fully_submerged(pz, r_i, sea)
+                                && sphere_submerged_fraction(pz, r_i, sea) >= 1.0;
+                            let is_a = (!sea.is_finite() && sea.is_sign_negative())
+                                || (sea.is_finite()
+                                    && !node_fully_submerged(pz, r_i, sea)
+                                    && (sea - pz) <= -r_i
+                                    && sphere_submerged_fraction(pz, r_i, sea) <= 0.0);
+                            (is_s, is_a)
+                        };
                     sub_all &= is_s;
                     air_all &= is_a;
                 }
@@ -799,23 +830,37 @@ fn finish_non_hydro_avx2<const USE_PLANAR: bool>(
     ms: &mut [&mut Mechanics; 4],
     out_res: &mut [([f64; 3], Option<f64>, f64, f64, f64); 4],
 ) {
-    for i in 0..n {
-        let xs = w.px[i].to_array();
-        let ys = w.py[i].to_array();
-        let zs = w.pz[i].to_array();
-        let vxs = w.vx[i].to_array();
-        let vys = w.vy[i].to_array();
-        let vzs = w.vz[i].to_array();
-        for l in 0..4 {
-            ms[l].pos[i] = [xs[l], ys[l], zs[l]];
-            ms[l].velocity[i] = [vxs[l], vys[l], vzs[l]];
+    let [m0, m1, m2, m3] = ms;
+    m0.last_contact_normal_n = ln_arr[0];
+    m0.last_buoyancy_n = if has_gravity { const_buoy_arr[0] } else { 0.0 };
+    m1.last_contact_normal_n = ln_arr[1];
+    m1.last_buoyancy_n = if has_gravity { const_buoy_arr[1] } else { 0.0 };
+    m2.last_contact_normal_n = ln_arr[2];
+    m2.last_buoyancy_n = if has_gravity { const_buoy_arr[2] } else { 0.0 };
+    m3.last_contact_normal_n = ln_arr[3];
+    m3.last_buoyancy_n = if has_gravity { const_buoy_arr[3] } else { 0.0 };
+    {
+        let (p0, v0) = (&mut m0.pos[..n], &mut m0.velocity[..n]);
+        let (p1, v1) = (&mut m1.pos[..n], &mut m1.velocity[..n]);
+        let (p2, v2) = (&mut m2.pos[..n], &mut m2.velocity[..n]);
+        let (p3, v3) = (&mut m3.pos[..n], &mut m3.velocity[..n]);
+        for i in 0..n {
+            let xs = w.px[i].to_array();
+            let ys = w.py[i].to_array();
+            let zs = w.pz[i].to_array();
+            let vxs = w.vx[i].to_array();
+            let vys = w.vy[i].to_array();
+            let vzs = w.vz[i].to_array();
+            p0[i] = [xs[0], ys[0], zs[0]];
+            p1[i] = [xs[1], ys[1], zs[1]];
+            p2[i] = [xs[2], ys[2], zs[2]];
+            p3[i] = [xs[3], ys[3], zs[3]];
+            v0[i] = [vxs[0], vys[0], vzs[0]];
+            v1[i] = [vxs[1], vys[1], vzs[1]];
+            v2[i] = [vxs[2], vys[2], vzs[2]];
+            v3[i] = [vxs[3], vys[3], vzs[3]];
         }
     }
-    for l in 0..4 {
-        ms[l].last_contact_normal_n = ln_arr[l];
-        ms[l].last_buoyancy_n = if has_gravity { const_buoy_arr[l] } else { 0.0 };
-    }
-    let [m0, m1, m2, m3] = ms;
     let Mechanics {
         cache: c0,
         cached_rot: cr0,
@@ -1134,10 +1179,29 @@ macro_rules! define_proto3_backend {
                 let mut acc_x = [zero; INLINE_NODES];
                 let mut acc_y = [zero; INLINE_NODES];
                 let mut acc_z = [zero; INLINE_NODES];
-                let mut edx = [zero; INLINE_NODES];
-                let mut edy = [zero; INLINE_NODES];
-                let mut edz = [zero; INLINE_NODES];
                 let mut t_deg = [0u8; INLINE_NODES];
+                macro_rules! commit_edge_len {
+                    ($ei:expr, $epi:expr, $edx:expr, $el:expr, $einv:expr) => {{
+                        let ex = $edx[0].vmul($einv);
+                        let ey = $edx[1].vmul($einv);
+                        let ez = $edx[2].vmul($einv);
+                        w.edge_l[$ei] = $el;
+                        w.edge_inv_l[$ei] = $einv;
+                        w.edge_ex[$ei] = ex;
+                        w.edge_ey[$ei] = ey;
+                        w.edge_ez[$ei] = ez;
+                        w.edge_cache_mask |= 1u8 << $ei;
+                        acc_x[$ei] = acc_x[$ei].vadd(ex);
+                        acc_y[$ei] = acc_y[$ei].vadd(ey);
+                        acc_z[$ei] = acc_z[$ei].vadd(ez);
+                        t_deg[$ei] += 1;
+                        acc_x[$epi] = acc_x[$epi].vadd(ex);
+                        acc_y[$epi] = acc_y[$epi].vadd(ey);
+                        acc_z[$epi] = acc_z[$epi].vadd(ez);
+                        t_deg[$epi] += 1;
+                    }};
+                }
+                let mut staged: Option<(usize, usize, [$vec_ty; 3], $vec_ty)> = None;
                 for i in 1..n {
                     let p = hot0[i].parent;
                     if p == 255 {
@@ -1157,28 +1221,21 @@ macro_rules! define_proto3_backend {
                     if mask != $all_mask {
                         return unsafe { $exit_vzu(false) };
                     }
-                    let l = len2.vsqrt();
-                    let inv_l = one.vdiv(l);
-                    let ex = dx[0].vmul(inv_l);
-                    let ey = dx[1].vmul(inv_l);
-                    let ez = dx[2].vmul(inv_l);
-                    w.edge_l[i] = l;
-                    w.edge_inv_l[i] = inv_l;
-                    w.edge_ex[i] = ex;
-                    w.edge_ey[i] = ey;
-                    w.edge_ez[i] = ez;
-                    w.edge_cache_mask |= 1u8 << i;
-                    edx[i] = ex;
-                    edy[i] = ey;
-                    edz[i] = ez;
-                    acc_x[i] = acc_x[i].vadd(ex);
-                    acc_y[i] = acc_y[i].vadd(ey);
-                    acc_z[i] = acc_z[i].vadd(ez);
-                    t_deg[i] += 1;
-                    acc_x[pi] = acc_x[pi].vadd(ex);
-                    acc_y[pi] = acc_y[pi].vadd(ey);
-                    acc_z[pi] = acc_z[pi].vadd(ez);
-                    t_deg[pi] += 1;
+                    if let Some((i0, pi0, dx0, len2_0)) = staged.take() {
+                        let l0 = len2_0.vsqrt();
+                        let l1 = len2.vsqrt();
+                        let inv_l0 = one.vdiv(l0);
+                        let inv_l1 = one.vdiv(l1);
+                        commit_edge_len!(i0, pi0, dx0, l0, inv_l0);
+                        commit_edge_len!(i, pi, dx, l1, inv_l1);
+                    } else {
+                        staged = Some((i, pi, dx, len2));
+                    }
+                }
+                if let Some((i0, pi0, dx0, len2_0)) = staged {
+                    let l0 = len2_0.vsqrt();
+                    let inv_l0 = one.vdiv(l0);
+                    commit_edge_len!(i0, pi0, dx0, l0, inv_l0);
                 }
                 for i in 0..n {
                     match t_deg[i] {
@@ -1212,12 +1269,15 @@ macro_rules! define_proto3_backend {
                             } else {
                                 let mut rr = [zero; 3];
                                 pack_rot_axis(i, colds, br_refs, &mut rr);
-                                if hot0[i].parent != 255 {
-                                    let ed2 = dot3_v([edx[i], edy[i], edz[i]], [edx[i], edy[i], edz[i]]);
+                                if hot0[i].parent != 255 && (w.edge_cache_mask & (1u8 << i)) != 0 {
+                                    let ex = w.edge_ex[i];
+                                    let ey = w.edge_ey[i];
+                                    let ez = w.edge_ez[i];
+                                    let ed2 = dot3_v([ex, ey, ez], [ex, ey, ez]);
                                     let ed_ok = ed2.vgt(half);
-                                    let fb_x = <$vec_ty>::vselect(ed_ok, edx[i], rr[0]);
-                                    let fb_y = <$vec_ty>::vselect(ed_ok, edy[i], rr[1]);
-                                    let fb_z = <$vec_ty>::vselect(ed_ok, edz[i], rr[2]);
+                                    let fb_x = <$vec_ty>::vselect(ed_ok, ex, rr[0]);
+                                    let fb_y = <$vec_ty>::vselect(ed_ok, ey, rr[1]);
+                                    let fb_z = <$vec_ty>::vselect(ed_ok, ez, rr[2]);
                                     w.tx[i] = <$vec_ty>::vselect(norm_ok, norm_x, fb_x);
                                     w.ty[i] = <$vec_ty>::vselect(norm_ok, norm_y, fb_y);
                                     w.tz[i] = <$vec_ty>::vselect(norm_ok, norm_z, fb_z);
@@ -1674,7 +1734,8 @@ macro_rules! define_proto3_backend {
                 );
                 let (a, b, c) = (a & 7, b & 7, c & 7);
                 let (d1, d2) = (usize::from(hf0.d1) & 7, usize::from(hf0.d2) & 7);
-                assert!(idx < w.hd_dstar.len());
+                let _ = w.ensure_hd_tail();
+                assert!(idx < MAX_PAIR_HINGES);
                 let u = [
                     w.old_px[a].vsub(w.old_px[b]),
                     w.old_py[a].vsub(w.old_py[b]),
@@ -1742,7 +1803,7 @@ macro_rules! define_proto3_backend {
                 let p1 = dot3_v(p, e1);
                 let p1_div_p2 = p1.vmul(inv_p2);
 
-                let ds_loc = w.hd_dstar[idx];
+                let ds_loc = w.hd_tail.as_deref().unwrap().hd_dstar[idx];
                 let dstar = [
                     ds_loc[0].vmul(e1[0]).vadd(ds_loc[1].vmul(e2[0])).vadd(ds_loc[2].vmul(e3[0])),
                     ds_loc[0].vmul(e1[1]).vadd(ds_loc[1].vmul(e2[1])).vadd(ds_loc[2].vmul(e3[1])),
@@ -1763,11 +1824,11 @@ macro_rules! define_proto3_backend {
 
                 let s1 = *n_lh5;
                 let s2 = s1 + 1;
-                assert!(s2 < w.h_rows5.len());
+                assert!(s2 < 2 * MAX_PAIR_HINGES);
                 let len = usize::from(hf0.dedup_len).min(5);
 
                 let (c1, inv_d1, lam_cap1, cap1_m, inv1_act) = {
-                    let tin_loc = w.hd_tin[idx];
+                    let tin_loc = w.hd_tail.as_deref().unwrap().hd_tin[idx];
                     let tin = [
                         tin_loc[0].vmul(e1[0]).vadd(tin_loc[1].vmul(e2[0])).vadd(tin_loc[2].vmul(e3[0])),
                         tin_loc[0].vmul(e1[1]).vadd(tin_loc[1].vmul(e2[1])).vadd(tin_loc[2].vmul(e3[1])),
@@ -1793,7 +1854,7 @@ macro_rules! define_proto3_backend {
                         let ni = usize::from(hf0.dedup_idx[k]) & 7;
                         let gk1 = [g1x[k], g1y[k], g1z[k]];
                         let wk1 = weff_apply::<HAS_WEBS>(w, ni, gk1);
-                        w.h_rows5[s1].gw[k] = [gk1[0], gk1[1], gk1[2], wk1[0], wk1[1], wk1[2]];
+                        w.hd_tail.as_deref_mut().unwrap().h_rows5[s1].gw[k] = [gk1[0], gk1[1], gk1[2], wk1[0], wk1[1], wk1[2]];
                         d1_sum = d1_sum.vadd(dot3_v(gk1, wk1));
                         let wn2_1 = dot3_v(wk1, wk1);
                         mw2_1 = <$vec_ty>::vselect(wn2_1.vgt(mw2_1), wn2_1, mw2_1);
@@ -1814,7 +1875,7 @@ macro_rules! define_proto3_backend {
                 };
 
                 let (c2, inv_d2, lam_cap2, cap2_m, inv2_act) = {
-                    let t2_loc = w.hd_t2[idx];
+                    let t2_loc = w.hd_tail.as_deref().unwrap().hd_t2[idx];
                     let t2 = [
                         t2_loc[0].vmul(e1[0]).vadd(t2_loc[1].vmul(e2[0])).vadd(t2_loc[2].vmul(e3[0])),
                         t2_loc[0].vmul(e1[1]).vadd(t2_loc[1].vmul(e2[1])).vadd(t2_loc[2].vmul(e3[1])),
@@ -1840,7 +1901,7 @@ macro_rules! define_proto3_backend {
                         let ni = usize::from(hf0.dedup_idx[k]) & 7;
                         let gk2 = [g2x[k], g2y[k], g2z[k]];
                         let wk2 = weff_apply::<HAS_WEBS>(w, ni, gk2);
-                        w.h_rows5[s2].gw[k] = [gk2[0], gk2[1], gk2[2], wk2[0], wk2[1], wk2[2]];
+                        w.hd_tail.as_deref_mut().unwrap().h_rows5[s2].gw[k] = [gk2[0], gk2[1], gk2[2], wk2[0], wk2[1], wk2[2]];
                         d2_sum = d2_sum.vadd(dot3_v(gk2, wk2));
                         let wn2_2 = dot3_v(wk2, wk2);
                         mw2_2 = <$vec_ty>::vselect(wn2_2.vgt(mw2_2), wn2_2, mw2_2);
@@ -1867,24 +1928,25 @@ macro_rules! define_proto3_backend {
                 if emit_mask != $all_mask {
                     return unsafe { $exit_vzu(false) };
                 }
-                w.h_rows5[s1].c0 = c1;
-                w.h_rows5[s1].inv_d = inv_d1;
-                w.h_rows5[s1].comp = comp;
-                w.h_rows5[s1].lam_cap = lam_cap1;
-                w.h_rows5[s1].lam = zero;
-                w.h_rows5[s1].nodes = hf0.dedup_idx;
-                w.h_rows5[s1].len = hf0.dedup_len;
-                w.h_rows5[s1].has_cap = cap1_m != 0;
-                w.h_rows5[s1].all_active = inv1_act.movemask() == $all_mask;
-                w.h_rows5[s2].c0 = c2;
-                w.h_rows5[s2].inv_d = inv_d2;
-                w.h_rows5[s2].comp = comp;
-                w.h_rows5[s2].lam_cap = lam_cap2;
-                w.h_rows5[s2].lam = zero;
-                w.h_rows5[s2].nodes = hf0.dedup_idx;
-                w.h_rows5[s2].len = hf0.dedup_len;
-                w.h_rows5[s2].has_cap = cap2_m != 0;
-                w.h_rows5[s2].all_active = inv2_act.movemask() == $all_mask;
+                let hr5 = &mut w.hd_tail.as_deref_mut().unwrap().h_rows5;
+                hr5[s1].c0 = c1;
+                hr5[s1].inv_d = inv_d1;
+                hr5[s1].comp = comp;
+                hr5[s1].lam_cap = lam_cap1;
+                hr5[s1].lam = zero;
+                hr5[s1].nodes = hf0.dedup_idx;
+                hr5[s1].len = hf0.dedup_len;
+                hr5[s1].has_cap = cap1_m != 0;
+                hr5[s1].all_active = inv1_act.movemask() == $all_mask;
+                hr5[s2].c0 = c2;
+                hr5[s2].inv_d = inv_d2;
+                hr5[s2].comp = comp;
+                hr5[s2].lam_cap = lam_cap2;
+                hr5[s2].lam = zero;
+                hr5[s2].nodes = hf0.dedup_idx;
+                hr5[s2].len = hf0.dedup_len;
+                hr5[s2].has_cap = cap2_m != 0;
+                hr5[s2].all_active = inv2_act.movemask() == $all_mask;
                 *n_lh5 = s2 + 1;
                 let op1 = 0x80u8 | (s1 as u8);
                 let op2 = 0x80u8 | (s2 as u8);
@@ -2031,20 +2093,28 @@ macro_rules! define_proto3_backend {
                         let n0 = usize::from(r.nodes[0]) & 7;
                         let n1 = usize::from(r.nodes[1]) & 7;
                         let n2 = usize::from(r.nodes[2]) & 7;
-                        let dx0 = $w.dpx[n0];
-                        let dy0 = $w.dpy[n0];
-                        let dz0 = $w.dpz[n0];
-                        let dx1 = $w.dpx[n1];
-                        let dy1 = $w.dpy[n1];
-                        let dz1 = $w.dpz[n1];
-                        let dx2 = $w.dpx[n2];
-                        let dy2 = $w.dpy[n2];
-                        let dz2 = $w.dpz[n2];
-
-                        let mut c = r.c0;
-                        c = c.vadd(dot3_v([r.gx[0], r.gy[0], r.gz[0]], [dx0, dy0, dz0]));
-                        c = c.vadd(dot3_v([r.gx[1], r.gy[1], r.gz[1]], [dx1, dy1, dz1]));
-                        c = c.vadd(dot3_v([r.gx[2], r.gy[2], r.gz[2]], [dx2, dy2, dz2]));
+                        let (c, dx0, dy0, dz0, dx1, dy1, dz1, dx2, dy2, dz2) = if $do_jac {
+                            let mut c = r.c0;
+                            c = c.vadd(dot3_v([r.gx[0], r.gy[0], r.gz[0]], [$w.dpx[n0], $w.dpy[n0], $w.dpz[n0]]));
+                            c = c.vadd(dot3_v([r.gx[1], r.gy[1], r.gz[1]], [$w.dpx[n1], $w.dpy[n1], $w.dpz[n1]]));
+                            c = c.vadd(dot3_v([r.gx[2], r.gy[2], r.gz[2]], [$w.dpx[n2], $w.dpy[n2], $w.dpz[n2]]));
+                            (c, zero, zero, zero, zero, zero, zero, zero, zero, zero)
+                        } else {
+                            let dx0 = $w.dpx[n0];
+                            let dy0 = $w.dpy[n0];
+                            let dz0 = $w.dpz[n0];
+                            let dx1 = $w.dpx[n1];
+                            let dy1 = $w.dpy[n1];
+                            let dz1 = $w.dpz[n1];
+                            let dx2 = $w.dpx[n2];
+                            let dy2 = $w.dpy[n2];
+                            let dz2 = $w.dpz[n2];
+                            let mut c = r.c0;
+                            c = c.vadd(dot3_v([r.gx[0], r.gy[0], r.gz[0]], [dx0, dy0, dz0]));
+                            c = c.vadd(dot3_v([r.gx[1], r.gy[1], r.gz[1]], [dx1, dy1, dz1]));
+                            c = c.vadd(dot3_v([r.gx[2], r.gy[2], r.gz[2]], [dx2, dy2, dz2]));
+                            (c, dx0, dy0, dz0, dx1, dy1, dz1, dx2, dy2, dz2)
+                        };
 
                         let lam0 = r.lam;
                         let raw = c.vneg().vsub(r.comp.vmul(lam0)).vmul(inv_d);
@@ -2121,7 +2191,7 @@ macro_rules! define_proto3_backend {
                 ($idx:expr, $do_jac:expr, $w:expr) => {
                     'row: {
                         let zero = <$vec_ty>::splat(0.0);
-                        let r = &mut $w.h_rows5[$idx];
+                        let r = &mut $w.hd_tail.as_deref_mut().unwrap().h_rows5[$idx];
                         let inv_d = r.inv_d;
                         let active_inv = if r.all_active {
                             zero.veq(zero)
@@ -2857,8 +2927,10 @@ macro_rules! define_proto3_backend {
                 let tol30 = <$vec_ty>::splat(1e-30);
                 let mut safe_dets = [one; INLINE_NODES];
                 let mut any_cov = false;
+                let mut all_cov = true;
                 for j in 0..n {
                     if !w.has_web_node[j] {
+                        all_cov = false;
                         continue;
                     }
                     any_cov = true;
@@ -2886,8 +2958,8 @@ macro_rules! define_proto3_backend {
                     let me_x = m[0].vmul(rx).vadd(m[1].vmul(ry)).vadd(m[2].vmul(rz));
                     let me_y = m[1].vmul(rx).vadd(m[3].vmul(ry)).vadd(m[4].vmul(rz));
                     let me_z = m[2].vmul(rx).vadd(m[4].vmul(ry)).vadd(m[5].vmul(rz));
-                    let hcp = hv.vmul(w.c_par[j]);
-                    let hcq = hv.vmul(w.c_perp[j]);
+                    let hcp = w.h_c_par[j];
+                    let hcq = w.h_c_perp[j];
                     w.dpf_x[j] = me_x.vsub(hcp.vmul(vpx).vadd(hcq.vmul(ppx))).vadd(hfx);
                     w.dpf_y[j] = me_y.vsub(hcp.vmul(vpy).vadd(hcq.vmul(ppy))).vadd(hfy);
                     w.dpf_z[j] = me_z.vsub(hcp.vmul(vpz).vadd(hcq.vmul(ppz))).vadd(hfz);
@@ -2901,9 +2973,8 @@ macro_rules! define_proto3_backend {
                     } else {
                         zero
                     };
-                    let hra = w.half_rho_area[j];
-                    let hq_par = hv.vmul(hra.vmul(<$vec_ty>::splat(CD_PAR)).vmul(sp_par));
-                    let hq_perp = hv.vmul(hra.vmul(<$vec_ty>::splat(CD_PERP)).vmul(sp_perp));
+                    let hq_par = hv.vmul(w.hra_cd_par[j].vmul(sp_par));
+                    let hq_perp = hv.vmul(w.hra_cd_perp[j].vmul(sp_perp));
                     let md_diff = hq_par.vsub(hq_perp);
                     let ms0 = md_diff.vmul(tx);
                     let ms1 = md_diff.vmul(ty);
@@ -2934,6 +3005,28 @@ macro_rules! define_proto3_backend {
                 if any_cov {
                     montgomery_inv_slice(&safe_dets[..n], &mut invs[..n]);
                 }
+                if all_cov {
+                    for j in 0..n {
+                        let inv = invs[j];
+                        let [c00, c01, c02, c11, c12, c22] = w.weff_mat[j];
+                        let w00 = c00.vmul(inv);
+                        let w01 = c01.vmul(inv);
+                        let w02 = c02.vmul(inv);
+                        let w11 = c11.vmul(inv);
+                        let w12 = c12.vmul(inv);
+                        let w22 = c22.vmul(inv);
+                        w.weff_mat[j] = [w00, w01, w02, w11, w12, w22];
+                        let r0 = w.dpf_x[j];
+                        let r1 = w.dpf_y[j];
+                        let r2 = w.dpf_z[j];
+                        let vnx = w00.vmul(r0).vadd(w01.vmul(r1)).vadd(w02.vmul(r2));
+                        let vny = w01.vmul(r0).vadd(w11.vmul(r1)).vadd(w12.vmul(r2));
+                        let vnz = w02.vmul(r0).vadd(w12.vmul(r1)).vadd(w22.vmul(r2));
+                        w.dpf_x[j] = hv.vmul(flow_vx.vadd(vnx));
+                        w.dpf_y[j] = hv.vmul(flow_vy.vadd(vny));
+                        w.dpf_z[j] = hv.vmul(flow_vz.vadd(vnz));
+                    }
+                } else {
                 for j in 0..n {
                     if w.has_web_node[j] {
                         let inv = invs[j];
@@ -2998,6 +3091,7 @@ macro_rules! define_proto3_backend {
                             .vmul(flow_vz.vadd(s_par.vmul(vpz)).vadd(s_perp.vmul(ppz)))
                             .vadd(h2v.vmul(wf[2]));
                     }
+                }
                 }
                 unsafe { $vzu_ptr_with(w as *const _, Ok(())) }
             }
@@ -3340,8 +3434,6 @@ macro_rules! define_proto3_backend {
                         let c_perp_i = <$vec_ty>::splat(cn.c_perp);
                         let cyl_i = <$vec_ty>::splat(cn.cyl_added);
                         let area_i = <$vec_ty>::splat(cn.area);
-                        w.c_par[i] = c_par_i;
-                        w.c_perp[i] = c_perp_i;
                         let m_par_i = mi_i;
                         let m_perp_i = mi_i.vadd(cyl_i);
                         w.m_par[i] = m_par_i;
@@ -3484,8 +3576,6 @@ macro_rules! define_proto3_backend {
                         let c_perp_i = $pack_fn(cq_arr_i);
                         let cyl_i = $pack_fn(ca_arr_i);
                         let area_i = $pack_fn(ar_arr_i);
-                        w.c_par[i] = c_par_i;
-                        w.c_perp[i] = c_perp_i;
                         let m_par_i = mi_i;
                         let m_perp_i = mi_i.vadd(cyl_i);
                         w.m_par[i] = m_par_i;
@@ -3495,10 +3585,14 @@ macro_rules! define_proto3_backend {
                         }
 
                         if HAS_WEBS {
-                            let alpha = m_perp_i.vadd(hv.vmul(c_perp_i));
-                            let beta = m_par_i.vadd(hv.vmul(c_par_i));
+                            let h_c_perp = hv.vmul(c_perp_i);
+                            let h_c_par = hv.vmul(c_par_i);
+                            let alpha = m_perp_i.vadd(h_c_perp);
+                            let beta = m_par_i.vadd(h_c_par);
                             w.alpha_node[i] = alpha;
                             w.diff_node[i] = beta.vsub(alpha);
+                            w.h_c_par[i] = h_c_par;
+                            w.h_c_perp[i] = h_c_perp;
                             let inv_b_w = one.vdiv(beta.vmax(tol18));
                             let inv_a_w = one.vdiv(alpha.vmax(tol18));
                             w.inv_a[i] = inv_a_w;
@@ -3507,7 +3601,9 @@ macro_rules! define_proto3_backend {
                             w.m_perp_ia[i] = m_perp_i.vmul(inv_a_w);
                             w.half_q_par[i] = <$vec_ty>::splat(0.5 * CD_PAR).vmul(rho_v).vmul(area_i);
                             w.half_q_perp[i] = <$vec_ty>::splat(0.5 * CD_PERP).vmul(rho_v).vmul(area_i);
-                            w.half_rho_area[i] = half_rho_v.vmul(area_i);
+                            let hra = half_rho_v.vmul(area_i);
+                            w.hra_cd_par[i] = hra.vmul(<$vec_ty>::splat(CD_PAR));
+                            w.hra_cd_perp[i] = hra.vmul(<$vec_ty>::splat(CD_PERP));
                         } else {
                             let inv_b_w = one.vdiv(m_par_i.vadd(hv.vmul(c_par_i)).vmax(tol18));
                             let inv_a_w = one.vdiv(m_perp_i.vadd(hv.vmul(c_perp_i)).vmax(tol18));
@@ -3645,41 +3741,43 @@ macro_rules! define_proto3_backend {
                         one
                     };
 
-                    if USE_PLANAR && !hg0.unsigned_3d {
-                        w.h_nact[idx] = [
-                            $pack_fn(std::array::from_fn(|l| hh_slices[l][idx].n_active[0])),
-                            $pack_fn(std::array::from_fn(|l| hh_slices[l][idx].n_active[1])),
-                            $pack_fn(std::array::from_fn(|l| hh_slices[l][idx].n_active[2])),
-                        ];
-                    }
-
                     let need_basis =
                         !hg0.unsigned_3d && (well_sup || (USE_PLANAR && hf_slices[0][idx].valid));
-                    if need_basis {
-                        let mut ds_x = [0.0f64; $lanes];
-                        let mut ds_y = [0.0f64; $lanes];
-                        let mut ds_z = [0.0f64; $lanes];
-                        let mut ti_x = [0.0f64; $lanes];
-                        let mut ti_y = [0.0f64; $lanes];
-                        let mut ti_z = [0.0f64; $lanes];
-                        let mut t2_x = [0.0f64; $lanes];
-                        let mut t2_y = [0.0f64; $lanes];
-                        let mut t2_z = [0.0f64; $lanes];
-                        for l in 0..$lanes {
-                            let b = compute_hd_target_basis(&hf_slices[l][idx], hh_slices[l][idx].target);
-                            ds_x[l] = b.dstar_loc[0];
-                            ds_y[l] = b.dstar_loc[1];
-                            ds_z[l] = b.dstar_loc[2];
-                            ti_x[l] = b.tin_loc[0];
-                            ti_y[l] = b.tin_loc[1];
-                            ti_z[l] = b.tin_loc[2];
-                            t2_x[l] = b.t2_loc[0];
-                            t2_y[l] = b.t2_loc[1];
-                            t2_z[l] = b.t2_loc[2];
+                    if (USE_PLANAR && !hg0.unsigned_3d) || need_basis {
+                        let hd = w.ensure_hd_tail();
+                        if USE_PLANAR && !hg0.unsigned_3d {
+                            hd.h_nact[idx] = [
+                                $pack_fn(std::array::from_fn(|l| hh_slices[l][idx].n_active[0])),
+                                $pack_fn(std::array::from_fn(|l| hh_slices[l][idx].n_active[1])),
+                                $pack_fn(std::array::from_fn(|l| hh_slices[l][idx].n_active[2])),
+                            ];
                         }
-                        w.hd_dstar[idx] = [$pack_fn(ds_x), $pack_fn(ds_y), $pack_fn(ds_z)];
-                        w.hd_tin[idx] = [$pack_fn(ti_x), $pack_fn(ti_y), $pack_fn(ti_z)];
-                        w.hd_t2[idx] = [$pack_fn(t2_x), $pack_fn(t2_y), $pack_fn(t2_z)];
+                        if need_basis {
+                            let mut ds_x = [0.0f64; $lanes];
+                            let mut ds_y = [0.0f64; $lanes];
+                            let mut ds_z = [0.0f64; $lanes];
+                            let mut ti_x = [0.0f64; $lanes];
+                            let mut ti_y = [0.0f64; $lanes];
+                            let mut ti_z = [0.0f64; $lanes];
+                            let mut t2_x = [0.0f64; $lanes];
+                            let mut t2_y = [0.0f64; $lanes];
+                            let mut t2_z = [0.0f64; $lanes];
+                            for l in 0..$lanes {
+                                let b = compute_hd_target_basis(&hf_slices[l][idx], hh_slices[l][idx].target);
+                                ds_x[l] = b.dstar_loc[0];
+                                ds_y[l] = b.dstar_loc[1];
+                                ds_z[l] = b.dstar_loc[2];
+                                ti_x[l] = b.tin_loc[0];
+                                ti_y[l] = b.tin_loc[1];
+                                ti_z[l] = b.tin_loc[2];
+                                t2_x[l] = b.t2_loc[0];
+                                t2_y[l] = b.t2_loc[1];
+                                t2_z[l] = b.t2_loc[2];
+                            }
+                            hd.hd_dstar[idx] = [$pack_fn(ds_x), $pack_fn(ds_y), $pack_fn(ds_z)];
+                            hd.hd_tin[idx] = [$pack_fn(ti_x), $pack_fn(ti_y), $pack_fn(ti_z)];
+                            hd.hd_t2[idx] = [$pack_fn(t2_x), $pack_fn(t2_y), $pack_fn(t2_z)];
+                        }
                     }
                 }
 
@@ -4565,7 +4663,7 @@ macro_rules! define_proto3_backend {
                                 {
                                     false
                                 } else {
-                                    let flip = dot3_v(w.h_nact[idx], plane_n).vlt(zero);
+                                    let flip = dot3_v(w.hd_tail.as_deref().unwrap().h_nact[idx], plane_n).vlt(zero);
                                     let n_use = [
                                         <$vec_ty>::vselect(flip, plane_n[0].vneg(), plane_n[0]),
                                         <$vec_ty>::vselect(flip, plane_n[1].vneg(), plane_n[1]),
@@ -4783,33 +4881,64 @@ macro_rules! define_proto3_backend {
                     }
 
                     let mut sub_fn = zero;
+                    let mut induced_new_v = zero.vgt(zero);
+                    let check_induced = sub_gnd_mask != $all_mask && has_bounds && gz_fin;
+                    let check_breach_here = !HAS_WEBS && info.check_breach;
+                    let mut breach_any = false;
+                    let mut all_ok_v = zero.vle(zero);
+                    let max_d2 = <$vec_ty>::splat(0.00015625);
                     for i in 0..n {
-                        w.px[i] = w.old_px[i].vadd(w.dpx[i]);
-                        w.py[i] = w.old_py[i].vadd(w.dpy[i]);
-                        w.pz[i] = w.old_pz[i].vadd(w.dpz[i]);
+                        let old_pxi = w.old_px[i];
+                        let old_pyi = w.old_py[i];
+                        let old_pzi = w.old_pz[i];
+                        let pxi = old_pxi.vadd(w.dpx[i]);
+                        let pyi = old_pyi.vadd(w.dpy[i]);
+                        let pzi = old_pzi.vadd(w.dpz[i]);
+                        w.px[i] = pxi;
+                        w.py[i] = pyi;
+                        w.pz[i] = pzi;
                         if any_sub_gnd {
                             sub_fn = sub_fn.vadd(w.lam_n[i].vmul(inv_h2v));
                         }
-                    }
-
-                    let mut induced_new_v = zero.vgt(zero);
-                    let check_induced = sub_gnd_mask != $all_mask && has_bounds && gz_fin;
-                    for i in 0..n {
-                        if w.pz[i].vis_finite().movemask() != $all_mask {
+                        if pzi.vis_finite().movemask() != $all_mask {
                             return unsafe { $exit_vzu(Err(BatchFail::General)) };
                         }
                         if check_induced {
                             let zf = w.z_floor[i];
                             let ind_i = zf.vis_finite().vand(
-                                w.pz[i]
-                                    .vlt(zf)
-                                    .vor(w.old_pz[i].vis_finite().vand(w.old_pz[i].vlt(zf))),
+                                pzi.vlt(zf)
+                                    .vor(old_pzi.vis_finite().vand(old_pzi.vlt(zf))),
                             );
                             induced_new_v = induced_new_v.vor(sub_gnd_v.vandnot(ind_i));
                         }
+                        if check_breach_here {
+                            let zc = w.z_ceil[i];
+                            let breach = pzi
+                                .vgt(zc)
+                                .vor(old_pzi.vis_finite().vand(old_pzi.vgt(zc)))
+                                .vor(setup.sl_v.vsub(pzi).vlt(w.r_v[i]))
+                                .vor(pzi.vadd(w.r_v[i]).vgt(setup.sl_v));
+                            if breach.movemask() != 0 {
+                                breach_any = true;
+                            }
+                        }
+                        let dx = pxi.vsub(old_pxi);
+                        let dy = pyi.vsub(old_pyi);
+                        let dz = pzi.vsub(old_pzi);
+                        let d2 = dot3_v([dx, dy, dz], [dx, dy, dz]);
+                        all_ok_v = all_ok_v.vand(d2.vle(max_d2));
+                        w.vx[i] = dx.vmul(inv_hv);
+                        w.vy[i] = dy.vmul(inv_hv);
+                        w.vz[i] = dz.vmul(inv_hv);
                     }
                     let induced_new_mask = induced_new_v.movemask();
                     if induced_new_mask == 0 {
+                        if breach_any {
+                            return unsafe { $exit_vzu(Err(BatchFail::Breach)) };
+                        }
+                        if all_ok_v.movemask() != $all_mask {
+                            return unsafe { $exit_vzu(Err(BatchFail::General)) };
+                        }
                         last_normal = sub_fn;
                         break;
                     }
@@ -4826,32 +4955,6 @@ macro_rules! define_proto3_backend {
                     sub_gnd_mask = sub_gnd_v.movemask();
                     }
 
-                    let mut fast_mask = 0i32;
-                    let max_d2 = <$vec_ty>::splat(0.00015625);
-                    for i in 0..n {
-                        if !HAS_WEBS && info.check_breach {
-                            let zc = w.z_ceil[i];
-                            let breach = w.pz[i]
-                                .vgt(zc)
-                                .vor(w.old_pz[i].vis_finite().vand(w.old_pz[i].vgt(zc)))
-                                .vor(setup.sl_v.vsub(w.pz[i]).vlt(w.r_v[i]))
-                                .vor(w.pz[i].vadd(w.r_v[i]).vgt(setup.sl_v));
-                            if breach.movemask() != 0 {
-                                return unsafe { $exit_vzu(Err(BatchFail::Breach)) };
-                            }
-                        }
-                        let dx = w.px[i].vsub(w.old_px[i]);
-                        let dy = w.py[i].vsub(w.old_py[i]);
-                        let dz = w.pz[i].vsub(w.old_pz[i]);
-                        let d2 = dot3_v([dx, dy, dz], [dx, dy, dz]);
-                        fast_mask |= d2.vle(max_d2).movemask() ^ $all_mask;
-                        w.vx[i] = dx.vmul(inv_hv);
-                        w.vy[i] = dy.vmul(inv_hv);
-                        w.vz[i] = dz.vmul(inv_hv);
-                    }
-                    if fast_mask != 0 {
-                        return unsafe { $exit_vzu(Err(BatchFail::General)) };
-                    }
                     if let (Some(ts), Some(ref mut po)) = (t_sub, prof_out.as_deref_mut()) {
                         po[8] += ts.elapsed().as_nanos() as u64;
                     }
@@ -4914,12 +5017,15 @@ fn alloc_zeroed_pair_scratch() -> Box<Proto3Scratch<F64x2, 2>> {
     let layout = std::alloc::Layout::new::<Proto3Scratch<F64x2, 2>>();
     debug_assert!(layout.size() > 0);
     // SAFETY: `Proto3Scratch<F64x2, 2>` consists strictly of zero-valid POD (`F64x2`, primitives,
-    // `bool` where `false` == 0, and fixed arrays thereof).
+    // `bool` where `false` == 0, and fixed arrays thereof), and `hd_tail` is explicitly written `None`.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut Proto3Scratch<F64x2, 2> };
     if ptr.is_null() {
         std::alloc::handle_alloc_error(layout);
     }
-    unsafe { Box::from_raw(ptr) }
+    unsafe {
+        core::ptr::write(&raw mut (*ptr).work.hd_tail, None);
+        Box::from_raw(ptr)
+    }
 }
 
 thread_local! {
