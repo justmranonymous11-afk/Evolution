@@ -3586,6 +3586,21 @@ fn prelift_wet_mechanics_floor_cold(o: &mut Organism, floor_z: f64) -> bool {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn push_pred_start_pos_cold(
+    o: &Organism,
+    n_act: usize,
+    cells: &[EnvCell],
+    dst: &mut Vec<[f64; 3]>,
+) {
+    let mut start_buf = [[0.0f64; 3]; MAX_NODES];
+    let c_org = o.cell % CELLS;
+    let on_dry = cells[c_org].elevation_m >= cells[c_org].sea_level_m;
+    let got = o.aligned_active_node_positions(n_act, on_dry, &mut start_buf);
+    dst.extend_from_slice(&start_buf[..got]);
+}
+
 #[inline(never)]
 fn destination_bed_contact_force_n(
     o: &Organism,
@@ -9531,13 +9546,13 @@ impl Organism {
     /// Canonical live active bite eligibility predicate shared between ecology and verification telemetry.
     #[inline]
     pub fn is_live_bite_eligible(&self) -> bool {
-        self.land.is_none()
-            && self.biomass > 0
+        self.action_vec[2] > 0.02
+            && self.expr.neural > 1e-4
             && self.expr.gut >= 0.06
             && self.expr.muscle >= 0.04
-            && self.expr.neural > 1e-4
-            && self.action_vec[2] > 0.02
+            && self.biomass > 0
             && self.atp_uj >= BITE_ATP_COST_UJ
+            && self.land.is_none()
     }
 
     /// Snapshot copy of the local sensory packet synchronized with live inline `contact_force` & `strain`.
@@ -10860,6 +10875,29 @@ pub(crate) struct PelEmitBucket {
     jobs: [GlobalPelagicJob; 4],
 }
 
+#[derive(Clone, Copy, Debug)]
+struct CapturedLegNode {
+    p0: [f64; 3],
+    p1: [f64; 3],
+    r: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CapturedPredLeg {
+    cell: usize,
+    org_id: u64,
+    leg_kind: u8,
+    eligible: bool,
+    prey_ok: bool,
+    t0: f64,
+    t1: f64,
+    bite_cmd: f64,
+    hull_center: [f64; 3],
+    hull_r: f64,
+    node_off: u32,
+    node_len: u16,
+}
+
 #[repr(align(64))]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Phase5Pass1Chunk {
@@ -10875,6 +10913,7 @@ pub(crate) struct Phase5Pass1Chunk {
     pel_jobs: Vec<GlobalPelagicJob>,
     pred_start_entries: Vec<(u64, u32, u32)>,
     pred_start_pos: Vec<[f64; 3]>,
+    biter_cand_idxs: Vec<u32>,
     xpbd_prof: XpbdBreakdown,
 }
 
@@ -11562,6 +11601,13 @@ pub mod legacy_v3 {
                 scratch_pred_start_off: Vec::new(),
                 scratch_pred_start_pos: Vec::new(),
                 scratch_pred_p1_chunks: 0,
+                scratch_pred_p1_map: Vec::new(),
+                scratch_pred_leg_nodes: Vec::new(),
+                scratch_pred_legs: Vec::new(),
+                scratch_pred_cell_ranges: Vec::new(),
+                scratch_pred_new_contacts: Vec::new(),
+                scratch_pred_merged: Vec::new(),
+                scratch_pred_cand_idxs: Vec::new(),
                 scratch_mixed_excess: Vec::new(),
                 scratch_canopy_cached_opt_bits: None,
                 scratch_canopy_f2_dtau: Vec::new(),
@@ -11991,6 +12037,13 @@ pub mod legacy_v7 {
                 scratch_pred_start_off: Vec::new(),
                 scratch_pred_start_pos: Vec::new(),
                 scratch_pred_p1_chunks: 0,
+                scratch_pred_p1_map: Vec::new(),
+                scratch_pred_leg_nodes: Vec::new(),
+                scratch_pred_legs: Vec::new(),
+                scratch_pred_cell_ranges: Vec::new(),
+                scratch_pred_new_contacts: Vec::new(),
+                scratch_pred_merged: Vec::new(),
+                scratch_pred_cand_idxs: Vec::new(),
                 scratch_mixed_excess: Vec::new(),
                 scratch_canopy_cached_opt_bits: None,
                 scratch_canopy_f2_dtau: Vec::new(),
@@ -12423,6 +12476,13 @@ pub mod legacy_v5 {
                 scratch_pred_start_off: Vec::new(),
                 scratch_pred_start_pos: Vec::new(),
                 scratch_pred_p1_chunks: 0,
+                scratch_pred_p1_map: Vec::new(),
+                scratch_pred_leg_nodes: Vec::new(),
+                scratch_pred_legs: Vec::new(),
+                scratch_pred_cell_ranges: Vec::new(),
+                scratch_pred_new_contacts: Vec::new(),
+                scratch_pred_merged: Vec::new(),
+                scratch_pred_cand_idxs: Vec::new(),
                 scratch_mixed_excess: Vec::new(),
                 scratch_canopy_cached_opt_bits: None,
                 scratch_canopy_f2_dtau: Vec::new(),
@@ -12874,6 +12934,13 @@ pub mod legacy_v8 {
                 scratch_pred_start_off: Vec::new(),
                 scratch_pred_start_pos: Vec::new(),
                 scratch_pred_p1_chunks: 0,
+                scratch_pred_p1_map: Vec::new(),
+                scratch_pred_leg_nodes: Vec::new(),
+                scratch_pred_legs: Vec::new(),
+                scratch_pred_cell_ranges: Vec::new(),
+                scratch_pred_new_contacts: Vec::new(),
+                scratch_pred_merged: Vec::new(),
+                scratch_pred_cand_idxs: Vec::new(),
                 scratch_mixed_excess: Vec::new(),
                 scratch_canopy_cached_opt_bits: None,
                 scratch_canopy_f2_dtau: Vec::new(),
@@ -13279,6 +13346,13 @@ pub mod legacy_v9 {
                 scratch_pred_start_off: Vec::new(),
                 scratch_pred_start_pos: Vec::new(),
                 scratch_pred_p1_chunks: 0,
+                scratch_pred_p1_map: Vec::new(),
+                scratch_pred_leg_nodes: Vec::new(),
+                scratch_pred_legs: Vec::new(),
+                scratch_pred_cell_ranges: Vec::new(),
+                scratch_pred_new_contacts: Vec::new(),
+                scratch_pred_merged: Vec::new(),
+                scratch_pred_cand_idxs: Vec::new(),
                 scratch_mixed_excess: Vec::new(),
                 scratch_canopy_cached_opt_bits: None,
                 scratch_canopy_f2_dtau: Vec::new(),
@@ -13771,6 +13845,20 @@ pub struct Life {
     scratch_pred_start_pos: Vec<[f64; 3]>,
     #[serde(skip)]
     scratch_pred_p1_chunks: usize,
+    #[serde(skip)]
+    scratch_pred_p1_map: Vec<(u32, u32)>,
+    #[serde(skip)]
+    scratch_pred_leg_nodes: Vec<CapturedLegNode>,
+    #[serde(skip)]
+    scratch_pred_legs: Vec<CapturedPredLeg>,
+    #[serde(skip)]
+    scratch_pred_cell_ranges: Vec<(usize, usize)>,
+    #[serde(skip)]
+    scratch_pred_new_contacts: Vec<PendingPredContact>,
+    #[serde(skip)]
+    scratch_pred_merged: Vec<PendingPredContact>,
+    #[serde(skip)]
+    scratch_pred_cand_idxs: Vec<u32>,
     #[serde(skip)]
     scratch_mixed_excess: Vec<i64>,
     #[serde(default)]
@@ -14847,6 +14935,13 @@ impl Life {
             scratch_pred_start_off: Vec::new(),
             scratch_pred_start_pos: Vec::new(),
             scratch_pred_p1_chunks: 0,
+            scratch_pred_p1_map: Vec::new(),
+            scratch_pred_leg_nodes: Vec::new(),
+            scratch_pred_legs: Vec::new(),
+            scratch_pred_cell_ranges: Vec::new(),
+            scratch_pred_new_contacts: Vec::new(),
+            scratch_pred_merged: Vec::new(),
+            scratch_pred_cand_idxs: Vec::new(),
             scratch_mixed_excess: Vec::new(),
             scratch_canopy_cached_opt_bits: None,
             scratch_canopy_f2_dtau: Vec::new(),
@@ -21866,6 +21961,7 @@ impl Life {
                 if use_swept_pred {
                     chunk_out.pred_start_entries.clear();
                     chunk_out.pred_start_pos.clear();
+                    chunk_out.biter_cand_idxs.clear();
                 }
                 if track_strokes {
                     chunk_out.strokes.clear();
@@ -22060,19 +22156,31 @@ impl Life {
                         let o = unsafe { &mut *chunk_ptr.add(idx) };
                                                 let (pred_start_off, pred_start_n) = if use_swept_pred {
                                                     let off = chunk_out.pred_start_pos.len();
-                                                    if o.land.is_none()
-                                                        && o.biomass > 0
-                                                        && !o.graph.nodes.is_empty()
+                                                    let may_bite = o.is_live_bite_eligible()
+                                                        && !o.graph.nodes.is_empty();
+                                                    if may_bite {
+                                                        chunk_out
+                                                            .biter_cand_idxs
+                                                            .push((base_org_idx + idx) as u32);
+                                                    }
+                                                    if may_bite
+                                                        || (o.land.is_none()
+                                                            && o.biomass > NODE_MASS
+                                                            && !o.graph.nodes.is_empty())
                                                     {
                                                         let n_act = o.nodes.min(o.graph.nodes.len()).max(1).min(MAX_NODES);
                                                         if n_act <= o.mechanics.pos.len() {
                                                             chunk_out.pred_start_pos.extend_from_slice(&o.mechanics.pos[..n_act]);
+                                                        } else if n_act == 1 && o.nodes <= 1 && o.mechanics.pos.is_empty() {
+                                                            // 1-node empty-mechanics organisms never modify positions in Pass 1 before
+                                                            // `step_p0`, so `o.step_p0` holds their exact start position.
                                                         } else {
-                                                            let mut start_buf = [[0.0f64; 3]; MAX_NODES];
-                                                            let c_org = o.cell % CELLS;
-                                                            let on_dry = cells[c_org].elevation_m >= cells[c_org].sea_level_m;
-                                                            let got = o.aligned_active_node_positions(n_act, on_dry, &mut start_buf);
-                                                            chunk_out.pred_start_pos.extend_from_slice(&start_buf[..got]);
+                                                            push_pred_start_pos_cold(
+                                                                o,
+                                                                n_act,
+                                                                cells,
+                                                                &mut chunk_out.pred_start_pos,
+                                                            );
                                                         }
                                                     }
                                                     let end = chunk_out.pred_start_pos.len();
@@ -26030,517 +26138,777 @@ impl Life {
         }
     }
 
-    fn capture_tick_swept_pred_contacts(&mut self, tick: u64) {
-        let mut cell_counts = [0u16; CELLS];
-        let mut cell_has_biter = [0u64; CELLS.div_ceil(64)];
-        for o in &self.organisms {
-            if o.land.is_none() && o.biomass > 0 && !o.graph.nodes.is_empty() {
-                let dst_c = o.cell % CELLS;
-                let elig = o.is_live_bite_eligible();
-                cell_counts[dst_c] = cell_counts[dst_c].saturating_add(1);
-                if elig {
-                    cell_has_biter[dst_c >> 6] |= 1u64 << (dst_c & 63);
-                }
-                if o.step_crossed {
-                    let src_c = o.step_old_cell % CELLS;
-                    if src_c != dst_c {
-                        cell_counts[src_c] = cell_counts[src_c].saturating_add(1);
-                    }
-                    if elig {
-                        cell_has_biter[src_c >> 6] |= 1u64 << (src_c & 63);
-                    }
+    #[allow(clippy::too_many_arguments)]
+    fn push_captured_pred_leg(
+        legs: &mut Vec<CapturedPredLeg>,
+        leg_nodes: &mut Vec<CapturedLegNode>,
+        cell: usize,
+        org_id: u64,
+        leg_kind: u8,
+        eligible: bool,
+        prey_ok: bool,
+        t0: f64,
+        t1: f64,
+        bite_cmd: f64,
+        off: usize,
+    ) {
+        let slice = &leg_nodes[off..];
+        let mut mn = [f64::INFINITY; 3];
+        let mut mx = [f64::NEG_INFINITY; 3];
+        for nd in slice {
+            for p in [nd.p0, nd.p1] {
+                for ax in 0..3 {
+                    mn[ax] = mn[ax].min(p[ax] - nd.r);
+                    mx[ax] = mx[ax].max(p[ax] + nd.r);
                 }
             }
         }
-        let mut cell_active = [0u64; CELLS.div_ceil(64)];
-        let mut any_active = false;
-        for (wi, &w) in cell_has_biter.iter().enumerate() {
-            let mut m = w;
-            let mut active_w = 0u64;
-            while m != 0 {
-                let off = m.trailing_zeros() as usize;
-                m &= m - 1;
-                let c = wi * 64 + off;
-                if c < CELLS && cell_counts[c] >= 2 {
-                    active_w |= 1u64 << off;
-                    any_active = true;
-                }
-            }
-            cell_active[wi] = active_w;
-        }
-        let win_start = Self::swept_window_start_tick(tick);
-        if !any_active {
-            self.pending_pred_contacts
-                .retain(|pc| pc.contact_tick >= win_start && pc.contact_tick <= tick);
-            self.swept_pred_captured_tick = Some(tick);
+        let center = [
+            0.5 * (mn[0] + mx[0]),
+            0.5 * (mn[1] + mx[1]),
+            0.5 * (mn[2] + mx[2]),
+        ];
+        let hx = 0.5 * (mx[0] - mn[0]);
+        let hy = 0.5 * (mx[1] - mn[1]);
+        let hz = 0.5 * (mx[2] - mn[2]);
+        let hull_r = sqrt_nonneg_exact(hx * hx + hy * hy + hz * hz);
+        legs.push(CapturedPredLeg {
+            cell,
+            org_id,
+            leg_kind,
+            eligible,
+            prey_ok,
+            t0,
+            t1,
+            bite_cmd,
+            hull_center: center,
+            hull_r,
+            node_off: off as u32,
+            node_len: slice.len().min(u16::MAX as usize) as u16,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capture_pred_legs_for_org(
+        i: usize,
+        o: &Organism,
+        cell_active: &[u64],
+        p1_map: &[(u32, u32)],
+        p1_cur: &mut usize,
+        p5_pass1: &[Phase5Pass1Chunk],
+        scratch_pred_start_off: &[(usize, usize)],
+        scratch_pred_start_pos: &[[f64; 3]],
+        legs: &mut Vec<CapturedPredLeg>,
+        leg_nodes: &mut Vec<CapturedLegNode>,
+    ) {
+        if o.land.is_some() || o.biomass <= 0 || o.graph.nodes.is_empty() {
             return;
         }
-
-        let mut p1_map: Vec<(u32, u32)> = Vec::new();
-        if self.scratch_pred_p1_chunks > 0 {
-            let n_p1 = self.scratch_pred_p1_chunks.min(self.scratch_p5_pass1.len());
-            p1_map.reserve(n_p1);
-            for slot in 0..n_p1 {
-                p1_map.push((self.scratch_p5_pass1[slot].base_org_idx, slot as u32));
-            }
-            p1_map.sort_unstable_by_key(|&(base, _)| base);
+        let prey_ok = o.biomass > NODE_MASS;
+        let elig = o.is_live_bite_eligible();
+        if !elig && !prey_ok {
+            return;
         }
-
-        #[derive(Clone, Copy)]
-        struct CapturedLegNode {
-            p0: [f64; 3],
-            p1: [f64; 3],
-            r: f64,
+        let dst_c = o.cell % CELLS;
+        let dst_act = ((cell_active[dst_c >> 6] >> (dst_c & 63)) & 1) != 0;
+        let src_c = if o.step_crossed {
+            o.step_old_cell % CELLS
+        } else {
+            dst_c
+        };
+        let src_act = o.step_crossed && ((cell_active[src_c >> 6] >> (src_c & 63)) & 1) != 0;
+        if !dst_act && !src_act {
+            return;
         }
-        #[derive(Clone, Copy)]
-        struct CapturedPredLeg {
-            cell: usize,
-            org_id: u64,
-            org_idx: usize,
-            leg_kind: u8,
-            eligible: bool,
-            t0: f64,
-            t1: f64,
-            hull_center: [f64; 3],
-            hull_r: f64,
-            node_off: u32,
-            node_len: u16,
-        }
+        let bite_cmd = if elig { o.action_vec[2].max(0.0) } else { 0.0 };
+        let n_act = o.nodes.min(o.graph.nodes.len()).max(1).min(MAX_NODES);
 
-        let mut leg_nodes: Vec<CapturedLegNode> = Vec::new();
-        let mut legs: Vec<CapturedPredLeg> = Vec::new();
-        let push_leg = |legs: &mut Vec<CapturedPredLeg>,
-                        leg_nodes: &mut Vec<CapturedLegNode>,
-                        cell: usize,
-                        org_id: u64,
-                        org_idx: usize,
-                        leg_kind: u8,
-                        eligible: bool,
-                        t0: f64,
-                        t1: f64,
-                        off: usize| {
-            let slice = &leg_nodes[off..];
-            let mut mn = [f64::INFINITY; 3];
-            let mut mx = [f64::NEG_INFINITY; 3];
-            for nd in slice {
-                for p in [nd.p0, nd.p1] {
-                    for ax in 0..3 {
-                        mn[ax] = mn[ax].min(p[ax] - nd.r);
-                        mx[ax] = mx[ax].max(p[ax] + nd.r);
-                    }
-                }
-            }
-            let center = [
-                0.5 * (mn[0] + mx[0]),
-                0.5 * (mn[1] + mx[1]),
-                0.5 * (mn[2] + mx[2]),
-            ];
-            let hx = 0.5 * (mx[0] - mn[0]);
-            let hy = 0.5 * (mx[1] - mn[1]);
-            let hz = 0.5 * (mx[2] - mn[2]);
-            let hull_r = sqrt_nonneg_exact(hx * hx + hy * hy + hz * hz);
-            legs.push(CapturedPredLeg {
-                cell,
-                org_id,
-                org_idx,
-                leg_kind,
-                eligible,
-                t0,
-                t1,
-                hull_center: center,
-                hull_r,
-                node_off: off as u32,
-                node_len: slice.len().min(u16::MAX as usize) as u16,
-            });
+        let mut end_buf: [[f64; 3]; MAX_NODES];
+        let p1_one: [[f64; 3]; 1];
+        let p1_slice: &[[f64; 3]] = if n_act <= o.mechanics.pos.len() {
+            &o.mechanics.pos[..n_act]
+        } else if n_act == 1 && o.mechanics.pos.is_empty() {
+            p1_one = [o.position];
+            &p1_one
+        } else {
+            end_buf = [[0.0f64; 3]; MAX_NODES];
+            let got = o.aligned_active_node_positions(n_act, false, &mut end_buf);
+            &end_buf[..got]
         };
 
-        for (i, o) in self.organisms.iter().enumerate() {
-            if o.land.is_some() || o.biomass <= 0 || o.graph.nodes.is_empty() {
-                continue;
+        let mut start_buf: [[f64; 3]; MAX_NODES];
+        let p0_one: [[f64; 3]; 1];
+        let has_mech = !o.mechanics.pos.is_empty();
+        let has_rot_frame = has_mech || n_act >= 2;
+        let d_angle = if o.step_crossed && has_rot_frame {
+            crate::sphere::transport_tangent_frame(src_c, dst_c).2
+        } else {
+            0.0
+        };
+        let src_heading = if o.step_crossed && d_angle.abs() > 1e-12 {
+            (o.heading_rad - d_angle).rem_euclid(std::f64::consts::TAU)
+        } else {
+            o.heading_rad
+        };
+
+        let mut p1_entry_hit: Option<(&[[f64; 3]], f64)> = None;
+        if !p1_map.is_empty() {
+            while *p1_cur + 1 < p1_map.len() && p1_map[*p1_cur + 1].0 <= i as u32 {
+                *p1_cur += 1;
             }
-            let dst_c = o.cell % CELLS;
-            let dst_act = ((cell_active[dst_c >> 6] >> (dst_c & 63)) & 1) != 0;
-            let src_c = if o.step_crossed {
-                o.step_old_cell % CELLS
-            } else {
-                dst_c
-            };
-            let src_act = o.step_crossed && ((cell_active[src_c >> 6] >> (src_c & 63)) & 1) != 0;
-            if !dst_act && !src_act {
-                continue;
-            }
-            let elig = o.is_live_bite_eligible();
-            let n_act = o.nodes.min(o.graph.nodes.len()).max(1).min(MAX_NODES);
-            let mut end_buf = [[0.0f64; 3]; MAX_NODES];
-            let p1_slice: &[[f64; 3]] = if n_act <= o.mechanics.pos.len() {
-                &o.mechanics.pos[..n_act]
-            } else {
-                let got = o.aligned_active_node_positions(n_act, false, &mut end_buf);
-                &end_buf[..got]
-            };
-            let mut start_buf = [[0.0f64; 3]; MAX_NODES];
-            let has_mech = !o.mechanics.pos.is_empty();
-            let has_rot_frame = has_mech || n_act >= 2;
-            let d_angle = if o.step_crossed && has_rot_frame {
-                crate::sphere::transport_tangent_frame(src_c, dst_c).2
-            } else {
-                0.0
-            };
-            let src_heading = if o.step_crossed && d_angle.abs() > 1e-12 {
-                (o.heading_rad - d_angle).rem_euclid(std::f64::consts::TAU)
-            } else {
-                o.heading_rad
-            };
-            let (p0_slice, p0_ref_z): (&[[f64; 3]], f64) = if !p1_map.is_empty() {
-                let pos = p1_map.partition_point(|&(base, _)| base <= i as u32);
-                if pos > 0 {
-                    let slot = p1_map[pos - 1].1 as usize;
-                    let ch = &self.scratch_p5_pass1[slot];
-                    let local = i - ch.base_org_idx as usize;
-                    if let Some(&(eid, off, end)) = ch.pred_start_entries.get(local) {
-                        if eid == o.id && (off as usize) + n_act <= (end as usize) {
-                            (&ch.pred_start_pos[off as usize..off as usize + n_act], o.step_solve_z0)
-                        } else {
-                            let got = o.aligned_active_node_positions_cold(n_act, o.step_p0, src_heading, false, &mut start_buf);
-                            (&start_buf[..got], o.step_p0[2])
-                        }
-                    } else {
-                        let got = o.aligned_active_node_positions_cold(n_act, o.step_p0, src_heading, false, &mut start_buf);
-                        (&start_buf[..got], o.step_p0[2])
+            if p1_map[*p1_cur].0 <= i as u32 {
+                let slot = p1_map[*p1_cur].1 as usize;
+                let ch = &p5_pass1[slot];
+                let local = i - ch.base_org_idx as usize;
+                if let Some(&(eid, off, end)) = ch.pred_start_entries.get(local) {
+                    if eid == o.id && (off as usize) + n_act <= (end as usize) {
+                        p1_entry_hit = Some((
+                            &ch.pred_start_pos[off as usize..off as usize + n_act],
+                            o.step_solve_z0,
+                        ));
                     }
-                } else {
-                    let got = o.aligned_active_node_positions_cold(n_act, o.step_p0, src_heading, false, &mut start_buf);
-                    (&start_buf[..got], o.step_p0[2])
                 }
-            } else if let Some(&(off, end)) = self.scratch_pred_start_off.get(i) {
-                if off + n_act <= end {
-                    (&self.scratch_pred_start_pos[off..off + n_act], o.step_solve_z0)
-                } else {
-                    let got = o.aligned_active_node_positions_cold(n_act, o.step_p0, src_heading, false, &mut start_buf);
-                    (&start_buf[..got], o.step_p0[2])
-                }
+            }
+        }
+        let (p0_slice, p0_ref_z): (&[[f64; 3]], f64) = if let Some(hit) = p1_entry_hit {
+            hit
+        } else if p1_map.is_empty() {
+            if let Some(&(off, _end)) = scratch_pred_start_off
+                .get(i)
+                .filter(|&&(off, end)| off + n_act <= end)
+            {
+                (&scratch_pred_start_pos[off..off + n_act], o.step_solve_z0)
+            } else if n_act == 1 && o.mechanics.pos.is_empty() {
+                p0_one = [o.step_p0];
+                (&p0_one, o.step_p0[2])
             } else {
-                let got = o.aligned_active_node_positions_cold(n_act, o.step_p0, src_heading, false, &mut start_buf);
+                start_buf = [[0.0f64; 3]; MAX_NODES];
+                let got = o.aligned_active_node_positions_cold(
+                    n_act,
+                    o.step_p0,
+                    src_heading,
+                    false,
+                    &mut start_buf,
+                );
                 (&start_buf[..got], o.step_p0[2])
+            }
+        } else if n_act == 1 && o.mechanics.pos.is_empty() {
+            p0_one = [o.step_p0];
+            (&p0_one, o.step_p0[2])
+        } else {
+            start_buf = [[0.0f64; 3]; MAX_NODES];
+            let got = o.aligned_active_node_positions_cold(
+                n_act,
+                o.step_p0,
+                src_heading,
+                false,
+                &mut start_buf,
+            );
+            (&start_buf[..got], o.step_p0[2])
+        };
+
+        if !o.step_crossed {
+            let off = leg_nodes.len();
+            for u in 0..n_act {
+                leg_nodes.push(CapturedLegNode {
+                    p0: p0_slice[u],
+                    p1: p1_slice[u],
+                    r: o.graph.nodes[u].radius_m,
+                });
+            }
+            Self::push_captured_pred_leg(
+                legs,
+                leg_nodes,
+                dst_c,
+                o.id,
+                0,
+                elig,
+                prey_ok,
+                0.0,
+                1.0,
+                bite_cmd,
+                off,
+            );
+        } else {
+            let t_cross = o.step_t_cross.clamp(0.0, 1.0);
+            let (sd, cd) = if has_rot_frame && d_angle.abs() > 1e-12 {
+                (libm::sin(d_angle), libm::cos(d_angle))
+            } else {
+                (0.0, 1.0)
             };
-            if !o.step_crossed {
+            if src_act {
                 let off = leg_nodes.len();
                 for u in 0..n_act {
+                    let pa0 = p0_slice[u];
+                    let pa1 = p1_slice[u];
+                    let r0_src = [
+                        pa0[0] - o.step_p0[0],
+                        pa0[1] - o.step_p0[1],
+                        pa0[2] - p0_ref_z,
+                    ];
+                    let r1_dst = [
+                        pa1[0] - o.position[0],
+                        pa1[1] - o.position[1],
+                        pa1[2] - o.position[2],
+                    ];
+                    let r1_src = if has_rot_frame && d_angle.abs() > 1e-12 {
+                        [
+                            r1_dst[0] * cd + r1_dst[1] * sd,
+                            -r1_dst[0] * sd + r1_dst[1] * cd,
+                            r1_dst[2],
+                        ]
+                    } else {
+                        r1_dst
+                    };
+                    let p_exit = if t_cross == 0.0 {
+                        pa0
+                    } else {
+                        [
+                            o.step_exit_p[0] + r0_src[0] + t_cross * (r1_src[0] - r0_src[0]),
+                            o.step_exit_p[1] + r0_src[1] + t_cross * (r1_src[1] - r0_src[1]),
+                            o.step_exit_p[2] + r0_src[2] + t_cross * (r1_src[2] - r0_src[2]),
+                        ]
+                    };
                     leg_nodes.push(CapturedLegNode {
-                        p0: p0_slice[u],
-                        p1: p1_slice[u],
+                        p0: pa0,
+                        p1: p_exit,
                         r: o.graph.nodes[u].radius_m,
                     });
                 }
-                push_leg(&mut legs, &mut leg_nodes, dst_c, o.id, i, 0, elig, 0.0, 1.0, off);
-            } else {
-                let t_cross = o.step_t_cross.clamp(0.0, 1.0);
-                let (sd, cd) = if has_rot_frame && d_angle.abs() > 1e-12 {
-                    (libm::sin(d_angle), libm::cos(d_angle))
+                Self::push_captured_pred_leg(
+                    legs,
+                    leg_nodes,
+                    src_c,
+                    o.id,
+                    0,
+                    elig,
+                    prey_ok,
+                    0.0,
+                    t_cross,
+                    bite_cmd,
+                    off,
+                );
+            }
+            if dst_act {
+                let off = leg_nodes.len();
+                for u in 0..n_act {
+                    let pa0 = p0_slice[u];
+                    let pa1 = p1_slice[u];
+                    let r0_src = [
+                        pa0[0] - o.step_p0[0],
+                        pa0[1] - o.step_p0[1],
+                        pa0[2] - p0_ref_z,
+                    ];
+                    let r1_dst = [
+                        pa1[0] - o.position[0],
+                        pa1[1] - o.position[1],
+                        pa1[2] - o.position[2],
+                    ];
+                    let r0_dst = if has_rot_frame && d_angle.abs() > 1e-12 {
+                        [
+                            r0_src[0] * cd - r0_src[1] * sd,
+                            r0_src[0] * sd + r0_src[1] * cd,
+                            r0_src[2],
+                        ]
+                    } else {
+                        r0_src
+                    };
+                    let p_entry = if t_cross == 1.0 {
+                        pa1
+                    } else {
+                        [
+                            o.step_entry_p[0] + r0_dst[0] + t_cross * (r1_dst[0] - r0_dst[0]),
+                            o.step_entry_p[1] + r0_dst[1] + t_cross * (r1_dst[1] - r0_dst[1]),
+                            o.step_entry_p[2] + r0_dst[2] + t_cross * (r1_dst[2] - r0_dst[2]),
+                        ]
+                    };
+                    leg_nodes.push(CapturedLegNode {
+                        p0: p_entry,
+                        p1: pa1,
+                        r: o.graph.nodes[u].radius_m,
+                    });
+                }
+                Self::push_captured_pred_leg(
+                    legs,
+                    leg_nodes,
+                    dst_c,
+                    o.id,
+                    1,
+                    elig,
+                    prey_ok,
+                    t_cross,
+                    1.0,
+                    bite_cmd,
+                    off,
+                );
+            }
+        }
+    }
+
+    fn capture_tick_swept_pred_contacts(&mut self, tick: u64) {
+        const PRED_CELL_WORDS: usize = CELLS.div_ceil(64);
+        const PAR_CHUNK_CAND: usize = 64;
+        // Stage 1: Thin biter presence scan (Pass 1 sparse biter list when available).
+        let mut cell_has_biter = [0u64; PRED_CELL_WORDS];
+        let mut any_biter = false;
+        let mut record_biter = |o: &Organism| {
+            if o.is_live_bite_eligible() && !o.graph.nodes.is_empty() {
+                let dst_c = o.cell % CELLS;
+                cell_has_biter[dst_c >> 6] |= 1u64 << (dst_c & 63);
+                if o.step_crossed {
+                    let src_c = o.step_old_cell % CELLS;
+                    cell_has_biter[src_c >> 6] |= 1u64 << (src_c & 63);
+                }
+                any_biter = true;
+            }
+        };
+        if self.scratch_pred_p1_chunks > 0 {
+            let n_p1 = self.scratch_pred_p1_chunks.min(self.scratch_p5_pass1.len());
+            for ch in &self.scratch_p5_pass1[..n_p1] {
+                for &org_idx in &ch.biter_cand_idxs {
+                    record_biter(&self.organisms[org_idx as usize]);
+                }
+            }
+        } else {
+            for o in &self.organisms {
+                record_biter(o);
+            }
+        }
+        let win_start = Self::swept_window_start_tick(tick);
+        if !any_biter {
+            if !self.pending_pred_contacts.is_empty() {
+                self.pending_pred_contacts
+                    .retain(|pc| pc.contact_tick >= win_start && pc.contact_tick <= tick);
+            }
+            self.swept_pred_captured_tick = Some(tick);
+            return;
+        }
+
+        let mut cand_idxs = std::mem::take(&mut self.scratch_pred_cand_idxs);
+        let mut p1_map = std::mem::take(&mut self.scratch_pred_p1_map);
+        let mut leg_nodes = std::mem::take(&mut self.scratch_pred_leg_nodes);
+        let mut legs = std::mem::take(&mut self.scratch_pred_legs);
+        let mut cell_ranges = std::mem::take(&mut self.scratch_pred_cell_ranges);
+        let mut new_contacts = std::mem::take(&mut self.scratch_pred_new_contacts);
+        let mut merged = std::mem::take(&mut self.scratch_pred_merged);
+        cand_idxs.clear();
+        p1_map.clear();
+        leg_nodes.clear();
+        legs.clear();
+        cell_ranges.clear();
+        new_contacts.clear();
+        merged.clear();
+
+        'capture: {
+            // Stage 2: Exact prey + non-prey biter counts strictly within biter-occupied cells.
+            let mut cell_prey_counts = [0u16; CELLS];
+            let mut cell_nonprey_biter_counts = [0u16; CELLS];
+            let hit_org = |o: &Organism,
+                           biter_mask: &[u64; PRED_CELL_WORDS]|
+             -> Option<(u16, Option<u16>, bool)> {
+                let dst_c = o.cell % CELLS;
+                let dst_b = ((biter_mask[dst_c >> 6] >> (dst_c & 63)) & 1) != 0;
+                let src_c = if o.step_crossed {
+                    o.step_old_cell % CELLS
                 } else {
-                    (0.0, 1.0)
+                    dst_c
                 };
-                if src_act {
-                    let off = leg_nodes.len();
-                    for u in 0..n_act {
-                        let pa0 = p0_slice[u];
-                        let pa1 = p1_slice[u];
-                        let r0_src = [
-                            pa0[0] - o.step_p0[0],
-                            pa0[1] - o.step_p0[1],
-                            pa0[2] - p0_ref_z,
-                        ];
-                        let r1_dst = [
-                            pa1[0] - o.position[0],
-                            pa1[1] - o.position[1],
-                            pa1[2] - o.position[2],
-                        ];
-                        let r1_src = if has_rot_frame && d_angle.abs() > 1e-12 {
-                            [
-                                r1_dst[0] * cd + r1_dst[1] * sd,
-                                -r1_dst[0] * sd + r1_dst[1] * cd,
-                                r1_dst[2],
-                            ]
-                        } else {
-                            r1_dst
-                        };
-                        let p_exit = if t_cross == 0.0 {
-                            pa0
-                        } else {
-                            [
-                                o.step_exit_p[0] + r0_src[0] + t_cross * (r1_src[0] - r0_src[0]),
-                                o.step_exit_p[1] + r0_src[1] + t_cross * (r1_src[1] - r0_src[1]),
-                                o.step_exit_p[2] + r0_src[2] + t_cross * (r1_src[2] - r0_src[2]),
-                            ]
-                        };
-                        leg_nodes.push(CapturedLegNode {
-                            p0: pa0,
-                            p1: p_exit,
-                            r: o.graph.nodes[u].radius_m,
-                        });
-                    }
-                    push_leg(
-                        &mut legs,
-                        &mut leg_nodes,
-                        src_c,
-                        o.id,
-                        i,
-                        0,
-                        elig,
-                        0.0,
-                        t_cross,
-                        off,
-                    );
+                let src_b =
+                    o.step_crossed && ((biter_mask[src_c >> 6] >> (src_c & 63)) & 1) != 0;
+                if !dst_b && !src_b {
+                    return None;
                 }
-                if dst_act {
-                    let off = leg_nodes.len();
-                    for u in 0..n_act {
-                        let pa0 = p0_slice[u];
-                        let pa1 = p1_slice[u];
-                        let r0_src = [
-                            pa0[0] - o.step_p0[0],
-                            pa0[1] - o.step_p0[1],
-                            pa0[2] - p0_ref_z,
-                        ];
-                        let r1_dst = [
-                            pa1[0] - o.position[0],
-                            pa1[1] - o.position[1],
-                            pa1[2] - o.position[2],
-                        ];
-                        let r0_dst = if has_rot_frame && d_angle.abs() > 1e-12 {
-                            [
-                                r0_src[0] * cd - r0_src[1] * sd,
-                                r0_src[0] * sd + r0_src[1] * cd,
-                                r0_src[2],
-                            ]
-                        } else {
-                            r0_src
-                        };
-                        let p_entry = if t_cross == 1.0 {
-                            pa1
-                        } else {
-                            [
-                                o.step_entry_p[0] + r0_dst[0] + t_cross * (r1_dst[0] - r0_dst[0]),
-                                o.step_entry_p[1] + r0_dst[1] + t_cross * (r1_dst[1] - r0_dst[1]),
-                                o.step_entry_p[2] + r0_dst[2] + t_cross * (r1_dst[2] - r0_dst[2]),
-                            ]
-                        };
-                        leg_nodes.push(CapturedLegNode {
-                            p0: p_entry,
-                            p1: pa1,
-                            r: o.graph.nodes[u].radius_m,
-                        });
-                    }
-                    push_leg(
-                        &mut legs,
-                        &mut leg_nodes,
-                        dst_c,
-                        o.id,
-                        i,
-                        1,
-                        elig,
-                        t_cross,
-                        1.0,
-                        off,
-                    );
+                if o.land.is_some() || o.biomass <= 0 || o.graph.nodes.is_empty() {
+                    return None;
                 }
-            }
-        }
-
-        if legs.is_empty() {
-            self.pending_pred_contacts
-                .retain(|pc| pc.contact_tick >= win_start && pc.contact_tick <= tick);
-            self.swept_pred_captured_tick = Some(tick);
-            return;
-        }
-        legs.sort_unstable_by(|a, b| {
-            a.cell
-                .cmp(&b.cell)
-                .then_with(|| a.org_id.cmp(&b.org_id))
-                .then_with(|| a.leg_kind.cmp(&b.leg_kind))
-        });
-
-        let mut cell_ranges: Vec<(usize, usize)> = Vec::new();
-        let mut cursor = 0usize;
-        while cursor < legs.len() {
-            let c = legs[cursor].cell;
-            let start = cursor;
-            while cursor < legs.len() && legs[cursor].cell == c {
-                cursor += 1;
-            }
-            if cursor - start >= 2 {
-                cell_ranges.push((start, cursor));
-            }
-        }
-        if cell_ranges.is_empty() {
-            self.pending_pred_contacts
-                .retain(|pc| pc.contact_tick >= win_start && pc.contact_tick <= tick);
-            self.swept_pred_captured_tick = Some(tick);
-            return;
-        }
-
-        let orgs_ref = &self.organisms;
-        let legs_ref = &legs;
-        let leg_nodes_ref = &leg_nodes;
-        let chunk_contacts: Vec<Vec<PendingPredContact>> = cell_ranges
-            .par_chunks(4)
-            .map(|ranges_chunk| {
-                let mut out: Vec<PendingPredContact> = Vec::new();
-                for &(start, end) in ranges_chunk {
-                    let c = legs_ref[start].cell;
-                    for a_idx in start..end {
-                        let al = &legs_ref[a_idx];
-                        if !al.eligible {
-                            continue;
+                let prey_ok = o.biomass > NODE_MASS;
+                let elig = o.is_live_bite_eligible();
+                if !elig && !prey_ok {
+                    return None;
+                }
+                let c0 = if dst_b { dst_c } else { src_c };
+                let c1 = if dst_b && src_b && src_c != dst_c {
+                    Some(src_c as u16)
+                } else {
+                    None
+                };
+                Some((c0 as u16, c1, prey_ok))
+            };
+            if self.organisms.len() < 512 {
+                for (i, o) in self.organisms.iter().enumerate() {
+                    let Some((c0, c1_opt, prey_ok)) = hit_org(o, &cell_has_biter) else {
+                        continue;
+                    };
+                    if prey_ok {
+                        cell_prey_counts[c0 as usize] =
+                            cell_prey_counts[c0 as usize].saturating_add(1);
+                        if let Some(c1) = c1_opt {
+                            cell_prey_counts[c1 as usize] =
+                                cell_prey_counts[c1 as usize].saturating_add(1);
                         }
-                        let oa = &orgs_ref[al.org_idx];
-                        let n_a = usize::from(al.node_len);
-                        let off_a = al.node_off as usize;
-                        let mut best: Option<(f64, u64, usize, usize, PendingPredContact)> = None;
-                        for b_idx in start..end {
-                            let bl = &legs_ref[b_idx];
-                            if bl.org_id == al.org_id {
+                    } else {
+                        cell_nonprey_biter_counts[c0 as usize] =
+                            cell_nonprey_biter_counts[c0 as usize].saturating_add(1);
+                        if let Some(c1) = c1_opt {
+                            cell_nonprey_biter_counts[c1 as usize] =
+                                cell_nonprey_biter_counts[c1 as usize].saturating_add(1);
+                        }
+                    }
+                    cand_idxs.push(i as u32);
+                }
+            } else {
+                let biter_mask_ref = &cell_has_biter;
+                let chunk_hits: Vec<(Vec<(u16, bool)>, Vec<u32>)> = self
+                    .organisms
+                    .par_chunks(PAR_CHUNK_CAND)
+                    .enumerate()
+                    .map(|(chunk_idx, org_chunk)| {
+                        let base = chunk_idx * PAR_CHUNK_CAND;
+                        let mut cell_deltas: Vec<(u16, bool)> = Vec::new();
+                        let mut idxs: Vec<u32> = Vec::new();
+                        for (off, o) in org_chunk.iter().enumerate() {
+                            if let Some((c0, c1_opt, prey_ok)) = hit_org(o, biter_mask_ref) {
+                                cell_deltas.push((c0, prey_ok));
+                                if let Some(c1) = c1_opt {
+                                    cell_deltas.push((c1, prey_ok));
+                                }
+                                idxs.push((base + off) as u32);
+                            }
+                        }
+                        (cell_deltas, idxs)
+                    })
+                    .collect();
+                for (cell_deltas, mut idxs) in chunk_hits {
+                    for (c_u16, prey_ok) in cell_deltas {
+                        let c = c_u16 as usize;
+                        if prey_ok {
+                            cell_prey_counts[c] = cell_prey_counts[c].saturating_add(1);
+                        } else {
+                            cell_nonprey_biter_counts[c] =
+                                cell_nonprey_biter_counts[c].saturating_add(1);
+                        }
+                    }
+                    if !idxs.is_empty() {
+                        cand_idxs.append(&mut idxs);
+                    }
+                }
+            }
+            let mut cell_active = [0u64; PRED_CELL_WORDS];
+            let mut any_active = false;
+            for (wi, &w) in cell_has_biter.iter().enumerate() {
+                let mut m = w;
+                let mut active_w = 0u64;
+                while m != 0 {
+                    let off = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let c = wi * 64 + off;
+                    if c < CELLS
+                        && cell_prey_counts[c] >= 1
+                        && cell_prey_counts[c].saturating_add(cell_nonprey_biter_counts[c]) >= 2
+                    {
+                        active_w |= 1u64 << off;
+                        any_active = true;
+                    }
+                }
+                cell_active[wi] = active_w;
+            }
+            if !any_active {
+                if !self.pending_pred_contacts.is_empty() {
+                    self.pending_pred_contacts
+                        .retain(|pc| pc.contact_tick >= win_start && pc.contact_tick <= tick);
+                }
+                break 'capture;
+            }
+
+            // Stage 3: Build legs strictly for organisms in `cand_idxs`.
+            if self.scratch_pred_p1_chunks > 0 {
+                let n_p1 = self.scratch_pred_p1_chunks.min(self.scratch_p5_pass1.len());
+                p1_map.reserve(n_p1);
+                for slot in 0..n_p1 {
+                    p1_map.push((self.scratch_p5_pass1[slot].base_org_idx, slot as u32));
+                }
+                p1_map.sort_unstable_by_key(|&(base, _)| base);
+            }
+
+            if cand_idxs.len() < 256 {
+                let mut p1_cur = 0usize;
+                for &org_idx_u32 in &cand_idxs {
+                    let i = org_idx_u32 as usize;
+                    let o = &self.organisms[i];
+                    Self::capture_pred_legs_for_org(
+                        i,
+                        o,
+                        &cell_active,
+                        &p1_map,
+                        &mut p1_cur,
+                        &self.scratch_p5_pass1,
+                        &self.scratch_pred_start_off,
+                        &self.scratch_pred_start_pos,
+                        &mut legs,
+                        &mut leg_nodes,
+                    );
+                }
+            } else {
+                let orgs_ref = &self.organisms;
+                let p1_map_ref = &p1_map;
+                let p5_pass1_ref = &self.scratch_p5_pass1;
+                let start_off_ref = &self.scratch_pred_start_off;
+                let start_pos_ref = &self.scratch_pred_start_pos;
+                let active_ref = &cell_active;
+                let chunk_built: Vec<(Vec<CapturedPredLeg>, Vec<CapturedLegNode>)> = cand_idxs
+                    .par_chunks(PAR_CHUNK_CAND)
+                    .map(|idx_chunk| {
+                        let first_i = idx_chunk[0];
+                        let mut p1_cur = if p1_map_ref.is_empty() {
+                            0
+                        } else {
+                            p1_map_ref
+                                .partition_point(|&(base, _)| base <= first_i)
+                                .saturating_sub(1)
+                        };
+                        let mut loc_legs: Vec<CapturedPredLeg> = Vec::new();
+                        let mut loc_nodes: Vec<CapturedLegNode> = Vec::new();
+                        for &org_idx_u32 in idx_chunk {
+                            let i = org_idx_u32 as usize;
+                            Self::capture_pred_legs_for_org(
+                                i,
+                                &orgs_ref[i],
+                                active_ref,
+                                p1_map_ref,
+                                &mut p1_cur,
+                                p5_pass1_ref,
+                                start_off_ref,
+                                start_pos_ref,
+                                &mut loc_legs,
+                                &mut loc_nodes,
+                            );
+                        }
+                        (loc_legs, loc_nodes)
+                    })
+                    .collect();
+                for (loc_legs, mut loc_nodes) in chunk_built {
+                    if loc_legs.is_empty() {
+                        continue;
+                    }
+                    let node_base = leg_nodes.len() as u32;
+                    leg_nodes.append(&mut loc_nodes);
+                    for mut l in loc_legs {
+                        l.node_off += node_base;
+                        legs.push(l);
+                    }
+                }
+            }
+
+            if legs.is_empty() {
+                self.pending_pred_contacts
+                    .retain(|pc| pc.contact_tick >= win_start && pc.contact_tick <= tick);
+                break 'capture;
+            }
+            legs.sort_unstable_by(|a, b| {
+                a.cell
+                    .cmp(&b.cell)
+                    .then_with(|| a.org_id.cmp(&b.org_id))
+                    .then_with(|| a.leg_kind.cmp(&b.leg_kind))
+            });
+
+            let mut cursor = 0usize;
+            while cursor < legs.len() {
+                let c = legs[cursor].cell;
+                let start = cursor;
+                while cursor < legs.len() && legs[cursor].cell == c {
+                    cursor += 1;
+                }
+                if cursor - start >= 2 {
+                    cell_ranges.push((start, cursor));
+                }
+            }
+            if cell_ranges.is_empty() {
+                self.pending_pred_contacts
+                    .retain(|pc| pc.contact_tick >= win_start && pc.contact_tick <= tick);
+                break 'capture;
+            }
+
+            let eval_cell_ranges =
+                |ranges_chunk: &[(usize, usize)],
+                 legs_ref: &[CapturedPredLeg],
+                 leg_nodes_ref: &[CapturedLegNode],
+                 out: &mut Vec<PendingPredContact>| {
+                    for &(start, end) in ranges_chunk {
+                        let c = legs_ref[start].cell;
+                        for a_idx in start..end {
+                            let al = &legs_ref[a_idx];
+                            if !al.eligible {
                                 continue;
                             }
-                            let ob = &orgs_ref[bl.org_idx];
-                            if ob.land.is_some() || ob.biomass <= NODE_MASS || ob.graph.nodes.is_empty()
-                            {
-                                continue;
-                            }
-                            let rx = bl.hull_center[0] - al.hull_center[0];
-                            let ry = bl.hull_center[1] - al.hull_center[1];
-                            let rz = bl.hull_center[2] - al.hull_center[2];
-                            let r_hull = al.hull_r + bl.hull_r + 1e-9;
-                            if rx * rx + ry * ry + rz * rz > r_hull * r_hull {
-                                continue;
-                            }
-                            let n_b = usize::from(bl.node_len);
-                            let off_b = bl.node_off as usize;
-                            for u in 0..n_a {
-                                let na = leg_nodes_ref[off_a + u];
-                                for v in 0..n_b {
-                                    let nb = leg_nodes_ref[off_b + v];
-                                    if let Some((s_hit, v_close, sep)) =
-                                        Self::swept_segment_sphere_contact(
-                                            na.p0, na.p1, al.t0, al.t1, na.r, nb.p0, nb.p1, bl.t0,
-                                            bl.t1, nb.r, DT,
-                                        )
-                                    {
-                                        let is_better = match &best {
-                                            None => true,
-                                            Some((bs, bid, bv, bu, _)) => s_hit
-                                                .total_cmp(bs)
-                                                .then_with(|| bl.org_id.cmp(bid))
-                                                .then_with(|| v.cmp(bv))
-                                                .then_with(|| u.cmp(bu))
-                                                == std::cmp::Ordering::Less,
-                                        };
-                                        if is_better {
-                                            let r_denom = (na.r + nb.r).max(1e-12);
-                                            let cand = PendingPredContact {
-                                                contact_tick: tick,
-                                                s_tick: s_hit,
-                                                attacker_id: al.org_id,
-                                                prey_id: bl.org_id,
-                                                attacker_node: u.min(u16::MAX as usize) as u16,
-                                                prey_node: v.min(u16::MAX as usize) as u16,
-                                                ra: na.r,
-                                                rb: nb.r,
-                                                pa0: na.p0,
-                                                pa1: na.p1,
-                                                ta0: al.t0,
-                                                ta1: al.t1,
-                                                pb0: nb.p0,
-                                                pb1: nb.p1,
-                                                tb0: bl.t0,
-                                                tb1: bl.t1,
-                                                v_close_ms: v_close,
-                                                min_sep_at_contact_m: sep,
-                                                norm_sep_at_contact: sep / r_denom,
-                                                bite_cmd: oa.action_vec[2].max(0.0),
-                                                contact_cell: c as u32,
+                            let n_a = usize::from(al.node_len);
+                            let off_a = al.node_off as usize;
+                            let mut best: Option<(f64, u64, usize, usize, PendingPredContact)> =
+                                None;
+                            for b_idx in start..end {
+                                let bl = &legs_ref[b_idx];
+                                if !bl.prey_ok || bl.org_id == al.org_id {
+                                    continue;
+                                }
+                                let rx = bl.hull_center[0] - al.hull_center[0];
+                                let ry = bl.hull_center[1] - al.hull_center[1];
+                                let rz = bl.hull_center[2] - al.hull_center[2];
+                                let r_hull = al.hull_r + bl.hull_r + 1e-9;
+                                if rx * rx + ry * ry + rz * rz > r_hull * r_hull {
+                                    continue;
+                                }
+                                let n_b = usize::from(bl.node_len);
+                                let off_b = bl.node_off as usize;
+                                for u in 0..n_a {
+                                    let na = leg_nodes_ref[off_a + u];
+                                    for v in 0..n_b {
+                                        let nb = leg_nodes_ref[off_b + v];
+                                        if let Some((s_hit, v_close, sep)) =
+                                            Self::swept_segment_sphere_contact(
+                                                na.p0, na.p1, al.t0, al.t1, na.r, nb.p0, nb.p1,
+                                                bl.t0, bl.t1, nb.r, DT,
+                                            )
+                                        {
+                                            let is_better = match &best {
+                                                None => true,
+                                                Some((bs, bid, bv, bu, _)) => s_hit
+                                                    .total_cmp(bs)
+                                                    .then_with(|| bl.org_id.cmp(bid))
+                                                    .then_with(|| v.cmp(bv))
+                                                    .then_with(|| u.cmp(bu))
+                                                    == std::cmp::Ordering::Less,
                                             };
-                                            best = Some((s_hit, bl.org_id, v, u, cand));
+                                            if is_better {
+                                                let r_denom = (na.r + nb.r).max(1e-12);
+                                                let cand = PendingPredContact {
+                                                    contact_tick: tick,
+                                                    s_tick: s_hit,
+                                                    attacker_id: al.org_id,
+                                                    prey_id: bl.org_id,
+                                                    attacker_node: u.min(u16::MAX as usize) as u16,
+                                                    prey_node: v.min(u16::MAX as usize) as u16,
+                                                    ra: na.r,
+                                                    rb: nb.r,
+                                                    pa0: na.p0,
+                                                    pa1: na.p1,
+                                                    ta0: al.t0,
+                                                    ta1: al.t1,
+                                                    pb0: nb.p0,
+                                                    pb1: nb.p1,
+                                                    tb0: bl.t0,
+                                                    tb1: bl.t1,
+                                                    v_close_ms: v_close,
+                                                    min_sep_at_contact_m: sep,
+                                                    norm_sep_at_contact: sep / r_denom,
+                                                    bite_cmd: al.bite_cmd,
+                                                    contact_cell: c as u32,
+                                                };
+                                                best = Some((s_hit, bl.org_id, v, u, cand));
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        if let Some((_, _, _, _, pc)) = best {
-                            out.push(pc);
+                            if let Some((_, _, _, _, pc)) = best {
+                                out.push(pc);
+                            }
                         }
                     }
-                }
-                out
-            })
-            .collect();
+                };
 
-        let mut new_contacts: Vec<PendingPredContact> = Vec::new();
-        for mut v in chunk_contacts {
-            new_contacts.append(&mut v);
-        }
-        if !new_contacts.is_empty() {
-            new_contacts.sort_unstable_by(|a, b| {
-                a.attacker_id
-                    .cmp(&b.attacker_id)
-                    .then_with(|| a.contact_tick.cmp(&b.contact_tick))
-                    .then_with(|| a.s_tick.total_cmp(&b.s_tick))
-                    .then_with(|| a.prey_id.cmp(&b.prey_id))
-                    .then_with(|| a.prey_node.cmp(&b.prey_node))
-                    .then_with(|| a.attacker_node.cmp(&b.attacker_node))
-            });
-            new_contacts.dedup_by(|later, earlier| later.attacker_id == earlier.attacker_id);
-            let win_start = Self::swept_window_start_tick(tick);
-            let old = std::mem::take(&mut self.pending_pred_contacts);
-            let mut merged = Vec::with_capacity(old.len() + new_contacts.len());
-            let (mut i, mut j) = (0usize, 0usize);
-            while i < old.len() && j < new_contacts.len() {
-                if old[i].contact_tick < win_start || old[i].contact_tick > tick {
-                    i += 1;
-                    continue;
+            let legs_ref = &legs;
+            let leg_nodes_ref = &leg_nodes;
+            if cell_ranges.len() < 16 {
+                eval_cell_ranges(&cell_ranges, legs_ref, leg_nodes_ref, &mut new_contacts);
+            } else {
+                let chunk_contacts: Vec<Vec<PendingPredContact>> = cell_ranges
+                    .par_chunks(8)
+                    .map(|ranges_chunk| {
+                        let mut out: Vec<PendingPredContact> = Vec::new();
+                        eval_cell_ranges(ranges_chunk, legs_ref, leg_nodes_ref, &mut out);
+                        out
+                    })
+                    .collect();
+                for mut v in chunk_contacts {
+                    new_contacts.append(&mut v);
                 }
-                match old[i].attacker_id.cmp(&new_contacts[j].attacker_id) {
-                    std::cmp::Ordering::Less => {
+            }
+
+            if !new_contacts.is_empty() {
+                new_contacts.sort_unstable_by(|a, b| {
+                    a.attacker_id
+                        .cmp(&b.attacker_id)
+                        .then_with(|| a.contact_tick.cmp(&b.contact_tick))
+                        .then_with(|| a.s_tick.total_cmp(&b.s_tick))
+                        .then_with(|| a.prey_id.cmp(&b.prey_id))
+                        .then_with(|| a.prey_node.cmp(&b.prey_node))
+                        .then_with(|| a.attacker_node.cmp(&b.attacker_node))
+                });
+                new_contacts.dedup_by(|later, earlier| later.attacker_id == earlier.attacker_id);
+                let old = &self.pending_pred_contacts;
+                merged.reserve(old.len() + new_contacts.len());
+                let (mut i, mut j) = (0usize, 0usize);
+                while i < old.len() && j < new_contacts.len() {
+                    if old[i].contact_tick < win_start || old[i].contact_tick > tick {
+                        i += 1;
+                        continue;
+                    }
+                    match old[i].attacker_id.cmp(&new_contacts[j].attacker_id) {
+                        std::cmp::Ordering::Less => {
+                            merged.push(old[i]);
+                            i += 1;
+                        }
+                        std::cmp::Ordering::Greater => {
+                            merged.push(new_contacts[j]);
+                            j += 1;
+                        }
+                        std::cmp::Ordering::Equal => {
+                            let a = old[i];
+                            let b = new_contacts[j];
+                            let choose_a = a
+                                .contact_tick
+                                .cmp(&b.contact_tick)
+                                .then_with(|| a.s_tick.total_cmp(&b.s_tick))
+                                .then_with(|| a.prey_id.cmp(&b.prey_id))
+                                .then_with(|| a.prey_node.cmp(&b.prey_node))
+                                .then_with(|| a.attacker_node.cmp(&b.attacker_node))
+                                != std::cmp::Ordering::Greater;
+                            merged.push(if choose_a { a } else { b });
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+                while i < old.len() {
+                    if old[i].contact_tick >= win_start && old[i].contact_tick <= tick {
                         merged.push(old[i]);
-                        i += 1;
                     }
-                    std::cmp::Ordering::Greater => {
-                        merged.push(new_contacts[j]);
-                        j += 1;
-                    }
-                    std::cmp::Ordering::Equal => {
-                        let a = old[i];
-                        let b = new_contacts[j];
-                        let choose_a = a
-                            .contact_tick
-                            .cmp(&b.contact_tick)
-                            .then_with(|| a.s_tick.total_cmp(&b.s_tick))
-                            .then_with(|| a.prey_id.cmp(&b.prey_id))
-                            .then_with(|| a.prey_node.cmp(&b.prey_node))
-                            .then_with(|| a.attacker_node.cmp(&b.attacker_node))
-                            != std::cmp::Ordering::Greater;
-                        merged.push(if choose_a { a } else { b });
-                        i += 1;
-                        j += 1;
-                    }
+                    i += 1;
                 }
-            }
-            while i < old.len() {
-                if old[i].contact_tick >= win_start && old[i].contact_tick <= tick {
-                    merged.push(old[i]);
+                while j < new_contacts.len() {
+                    merged.push(new_contacts[j]);
+                    j += 1;
                 }
-                i += 1;
+                std::mem::swap(&mut self.pending_pred_contacts, &mut merged);
+            } else {
+                self.pending_pred_contacts
+                    .retain(|pc| pc.contact_tick >= win_start && pc.contact_tick <= tick);
             }
-            while j < new_contacts.len() {
-                merged.push(new_contacts[j]);
-                j += 1;
-            }
-            self.pending_pred_contacts = merged;
-        } else {
-            let win_start = Self::swept_window_start_tick(tick);
-            self.pending_pred_contacts
-                .retain(|pc| pc.contact_tick >= win_start && pc.contact_tick <= tick);
         }
+
+        cand_idxs.clear();
+        p1_map.clear();
+        leg_nodes.clear();
+        legs.clear();
+        cell_ranges.clear();
+        new_contacts.clear();
+        merged.clear();
+        self.scratch_pred_cand_idxs = cand_idxs;
+        self.scratch_pred_p1_map = p1_map;
+        self.scratch_pred_leg_nodes = leg_nodes;
+        self.scratch_pred_legs = legs;
+        self.scratch_pred_cell_ranges = cell_ranges;
+        self.scratch_pred_new_contacts = new_contacts;
+        self.scratch_pred_merged = merged;
         self.swept_pred_captured_tick = Some(tick);
     }
 
@@ -26808,6 +27176,28 @@ impl Life {
             return false;
         }
         if captured_now {
+            if pending.is_empty() {
+                let mut idx = 0usize;
+                while idx < n_orgs {
+                    let c = self.organisms[idx].cell % CELLS;
+                    let mut wet_live = 0usize;
+                    let mut cell_attempts = 0u64;
+                    while idx < n_orgs && self.organisms[idx].cell % CELLS == c {
+                        let o = &self.organisms[idx];
+                        if o.land.is_none() && o.biomass > 0 {
+                            wet_live += 1;
+                        }
+                        if o.is_live_bite_eligible() {
+                            cell_attempts += 1;
+                        }
+                        idx += 1;
+                    }
+                    if wet_live >= 2 && cell_attempts > 0 {
+                        self.pred_attempts = self.pred_attempts.saturating_add(cell_attempts);
+                    }
+                }
+                return false;
+            }
             let mut id_to_idx: Vec<(u64, usize)> =
                 self.organisms.iter().enumerate().map(|(i, o)| (o.id, i)).collect();
             id_to_idx.sort_unstable_by_key(|&(id, _)| id);
