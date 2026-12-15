@@ -1317,6 +1317,11 @@ mod tests {
                 ingested: o.ingested,
                 oxidized: o.oxidized,
                 fermented: o.fermented,
+                second_parent: o.second_parent,
+                damage: o.damage,
+                senescence_load_ppm: o.senescence_load_ppm(),
+                senescence_rem: o.senescence_rem(),
+                last_senescence_tick: w.tick,
             });
         }
         w.last_registered_host_id = w.life.organisms.iter().map(|o| o.id).max().unwrap_or(0);

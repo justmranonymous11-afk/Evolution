@@ -1288,7 +1288,17 @@ impl World {
                 }
                 return Err("energy counter overflow");
             };
-            if slow.is_empty() {
+            let any_chunk_terminal_senescent = self.life.use_age_expenditure_senescence
+                && chunk_debits.iter().any(|c_deb| {
+                    c_deb.iter().any(|&(idx, d)| {
+                        let o = &self.life.organisms[idx];
+                        o.biomass > 0
+                            && o.senescence_s()
+                                .saturating_add(1_000_000u128.saturating_mul(d.max(0) as u128))
+                                >= sim_life::SENESCENCE_S_MAX
+                    })
+                });
+            if slow.is_empty() && !any_chunk_terminal_senescent {
                 let staged_log = Self::stage_patho_clade_log_updates(
                     &self.patho_clade_log,
                     &merged_clean_log,
@@ -1300,6 +1310,13 @@ impl World {
                     .ok_or("patho host update counter overflow");
                 match (staged_log, next_runs) {
                     (Ok(staged), Ok(nr)) => {
+                        if self.life.use_age_expenditure_senescence {
+                            for c_deb in &chunk_debits {
+                                for &(idx, d) in c_deb {
+                                    self.life.organisms[idx].charge_senescence_expenditure(d);
+                                }
+                            }
+                        }
                         self.life.spent_uj = pending_spent_uj;
                         if let Some(ref mut log) = self.patho_clade_log {
                             for (hid, entry) in staged {
@@ -1355,6 +1372,7 @@ impl World {
         let mut overflow_deposits: Vec<(usize, i64)> = Vec::new();
         let mut slow_log_entries: Vec<(u64, i64, i64, i64, i64, i64, i64, i64, i64, f64, f64)> =
             Vec::new();
+        let mut slow_atp_debits: Vec<(usize, i64)> = Vec::new();
         let mut lethal_deaths: Vec<(usize, DeathCause)> = Vec::new();
         let mut host_deposits: Vec<(usize, [f64; 3], i64, f64)> = Vec::new();
         let mut uv_cursor = 0usize;
@@ -1471,6 +1489,7 @@ impl World {
                     };
                     org.atp_uj -= debit_uj;
                     pending_spent_uj = next_spent_uj;
+                    slow_atp_debits.push((idx, debit_uj));
                 }
                 let rep_uj = outcome.replication_atp_cost_uj.clamp(0, debit_uj);
                 let imm_uj = debit_uj - rep_uj;
@@ -1509,6 +1528,39 @@ impl World {
                 batch.abort();
             } else {
                 batch.finish();
+            }
+        }
+
+        if loop_err.is_none() && self.life.use_age_expenditure_senescence {
+            let mut total_deb_by_idx: BTreeMap<usize, i64> = BTreeMap::new();
+            for c_deb in &chunk_debits {
+                for &(idx, d) in c_deb {
+                    if d > 0 {
+                        let entry = total_deb_by_idx.entry(idx).or_insert(0);
+                        *entry = entry.saturating_add(d);
+                    }
+                }
+            }
+            for &(idx, d) in &slow_atp_debits {
+                if d > 0 {
+                    let entry = total_deb_by_idx.entry(idx).or_insert(0);
+                    *entry = entry.saturating_add(d);
+                }
+            }
+            let already_lethal: std::collections::BTreeSet<usize> =
+                lethal_deaths.iter().map(|&(idx, _)| idx).collect();
+            for (idx, tot_d) in total_deb_by_idx {
+                if !already_lethal.contains(&idx) && self.life.organisms[idx].biomass > 0 {
+                    let projected = self.life.organisms[idx]
+                        .senescence_s()
+                        .saturating_add(1_000_000u128.saturating_mul(tot_d as u128));
+                    if projected >= sim_life::SENESCENCE_S_MAX {
+                        lethal_deaths.push((idx, DeathCause::Senescence));
+                    }
+                }
+            }
+            if !lethal_deaths.is_empty() {
+                lethal_deaths.sort_unstable_by_key(|&(idx, _)| idx);
             }
         }
 
@@ -1603,6 +1655,16 @@ impl World {
         }
 
         // Infallible commit phase.
+        if self.life.use_age_expenditure_senescence {
+            for c_deb in &chunk_debits {
+                for &(idx, d) in c_deb {
+                    self.life.organisms[idx].charge_senescence_expenditure(d);
+                }
+            }
+            for &(idx, d) in &slow_atp_debits {
+                self.life.organisms[idx].charge_senescence_expenditure(d);
+            }
+        }
         if !overflow_deposits.is_empty() {
             let (_, mut det, _) = self.life.split_organisms_detritus_and_spent_mut();
             for (c, ov) in overflow_deposits {
@@ -2775,12 +2837,184 @@ impl World {
             return Err("particle field length mismatch");
         }
         self.patho.audit(&self.ledger)?;
+        for o in &self.life.organisms {
+            if !o.sessile_anchored && o.modal_sway.is_some() {
+                return Err("unanchored organism carries modal_sway");
+            }
+            if u64::from(o.senescence_rem()) >= sim_life::SENESCENCE_ATP_NORM_UJ {
+                return Err("organism senescence remainder out of range");
+            }
+            if o.senescence_load_ppm() > sim_life::SENESCENCE_D_MAX {
+                return Err("organism senescence load exceeds D_MAX");
+            }
+            if o.last_senescence_tick() > self.tick {
+                return Err("organism last_senescence_tick exceeds world tick");
+            }
+        }
+        for sp in &self.life.spores {
+            if u64::from(sp.senescence_rem) >= sim_life::SENESCENCE_ATP_NORM_UJ {
+                return Err("spore senescence remainder out of range");
+            }
+            if sp.senescence_load_ppm > sim_life::SENESCENCE_D_MAX {
+                return Err("spore senescence load exceeds D_MAX");
+            }
+            if sp.last_senescence_tick > self.tick {
+                return Err("spore last_senescence_tick exceeds world tick");
+            }
+        }
+        let check_rem_slice = |v: &[u32]| -> bool {
+            (v.is_empty() || v.len() == CELLS) && v.iter().all(|&x| x < 10_000)
+        };
+        if !check_rem_slice(&self.life.cell_mobilize_rem) {
+            return Err("cell mobilize rem invalid");
+        }
+        if !check_rem_slice(&self.life.cell_remin_surf_rem) {
+            return Err("cell remin surf rem invalid");
+        }
+        if !check_rem_slice(&self.life.cell_remin_buried_rem) {
+            return Err("cell remin buried rem invalid");
+        }
+        if !self.life.use_swept_contact_predation {
+            if !self.life.pending_pred_contacts.is_empty() {
+                return Err("pending pred contacts present while swept predation disabled");
+            }
+        } else if self.tick % 8 == 0 {
+            if !self.life.pending_pred_contacts.is_empty() {
+                return Err("pending pred contacts non-empty at ecology boundary");
+            }
+        } else {
+            let win_start = sim_life::Life::swept_window_start_tick(self.tick);
+            let mut prev_attacker: Option<u64> = None;
+            for pc in &self.life.pending_pred_contacts {
+                if prev_attacker.is_some_and(|p| p >= pc.attacker_id) {
+                    return Err("pending pred contacts unsorted or duplicate attacker");
+                }
+                prev_attacker = Some(pc.attacker_id);
+                if usize::from(pc.attacker_node) >= sim_life::development::MAX_NODES
+                    || usize::from(pc.prey_node) >= sim_life::development::MAX_NODES
+                {
+                    return Err("pending pred contact invalid node index");
+                }
+                if pc.contact_tick < win_start || pc.contact_tick > self.tick {
+                    return Err("pending pred contact outside current window");
+                }
+                if !pc.s_tick.is_finite() || !(0.0..=1.0).contains(&pc.s_tick) {
+                    return Err("pending pred contact invalid s_tick");
+                }
+                if pc.attacker_id == 0 || pc.prey_id == 0 || pc.attacker_id == pc.prey_id {
+                    return Err("pending pred contact invalid participant id");
+                }
+                if usize::try_from(pc.contact_cell).ok().is_none_or(|c| c >= CELLS) {
+                    return Err("pending pred contact invalid cell");
+                }
+                if !pc.ra.is_finite() || pc.ra <= 0.0 || !pc.rb.is_finite() || pc.rb <= 0.0 {
+                    return Err("pending pred contact invalid radii");
+                }
+                if !pc.pa0.iter().chain(&pc.pa1).chain(&pc.pb0).chain(&pc.pb1).all(|v| v.is_finite()) {
+                    return Err("pending pred contact non-finite coordinates");
+                }
+                if !pc.ta0.is_finite()
+                    || !pc.ta1.is_finite()
+                    || pc.ta0 < 0.0
+                    || pc.ta0 > pc.ta1
+                    || pc.ta1 > 1.0
+                    || !pc.tb0.is_finite()
+                    || !pc.tb1.is_finite()
+                    || pc.tb0 < 0.0
+                    || pc.tb0 > pc.tb1
+                    || pc.tb1 > 1.0
+                {
+                    return Err("pending pred contact invalid time sub-interval");
+                }
+                let t_lo = pc.ta0.max(pc.tb0);
+                let t_hi = pc.ta1.min(pc.tb1);
+                if t_lo > t_hi {
+                    return Err("pending pred contact disjoint time intervals");
+                }
+                if pc.s_tick < t_lo || pc.s_tick > t_hi {
+                    return Err("pending pred contact s_tick outside overlap");
+                }
+                if (pc.ta0 == pc.ta1 && pc.pa0 != pc.pa1)
+                    || (pc.tb0 == pc.tb1 && pc.pb0 != pc.pb1)
+                {
+                    return Err("pending pred contact zero-duration leg displacement");
+                }
+                if !pc.v_close_ms.is_finite()
+                    || pc.v_close_ms < 0.0
+                    || !pc.min_sep_at_contact_m.is_finite()
+                    || !pc.norm_sep_at_contact.is_finite()
+                {
+                    return Err("pending pred contact non-finite kinematics");
+                }
+                let Some((exp_s, exp_vc, exp_sep)) =
+                    sim_life::Life::recompute_pending_pred_contact(pc)
+                else {
+                    return Err("pending pred contact non-touching geometry");
+                };
+                if !exp_s.is_finite()
+                    || !exp_vc.is_finite()
+                    || !exp_sep.is_finite()
+                    || exp_sep > 1e-9
+                {
+                    return Err("pending pred contact non-touching geometry");
+                }
+                if (pc.s_tick - exp_s).abs() > 1e-9 {
+                    return Err("pending pred contact s_tick mismatch");
+                }
+                if (pc.v_close_ms - exp_vc).abs() > 1e-6 * (1.0 + exp_vc.abs()) {
+                    return Err("pending pred contact v_close_ms mismatch");
+                }
+                if pc.min_sep_at_contact_m > 1e-9
+                    || (pc.min_sep_at_contact_m - exp_sep).abs() > 1e-9
+                {
+                    return Err("pending pred contact sep mismatch");
+                }
+                let exp_norm = exp_sep / (pc.ra + pc.rb).max(1e-12);
+                if !exp_norm.is_finite()
+                    || (pc.norm_sep_at_contact - exp_norm).abs()
+                        > 1e-6 * (1.0 + exp_norm.abs())
+                {
+                    return Err("pending pred contact norm_sep mismatch");
+                }
+                if !pc.bite_cmd.is_finite() || pc.bite_cmd <= 0.02 {
+                    return Err("pending pred contact invalid bite_cmd");
+                }
+            }
+        }
+        if !self.life.enable_f2_same_layer_par {
+            if !self.life.scratch_canopy_f2_dtau.is_empty() {
+                return Err("f2 canopy dtau present while f2 disabled");
+            }
+        } else {
+            let mut prev_cb: Option<(u16, u8)> = None;
+            for &(c, b, dtau, q_dtau) in &self.life.scratch_canopy_f2_dtau {
+                if usize::from(c) >= CELLS || usize::from(b) >= sim_life::N_LIGHT_BINS {
+                    return Err("f2 canopy dtau index out of bounds");
+                }
+                if prev_cb.is_some_and(|p| p >= (c, b)) {
+                    return Err("f2 canopy dtau unsorted or duplicate entry");
+                }
+                prev_cb = Some((c, b));
+                if !dtau.is_finite()
+                    || dtau < 0.0
+                    || q_dtau.iter().any(|&v| !v.is_finite() || v < 0.0)
+                {
+                    return Err("f2 canopy dtau invalid value");
+                }
+            }
+        }
         Ok(())
     }
 
     pub fn hash(&self) -> Result<String, &'static str> {
         let b = bincode::serialize(self).map_err(|_| "state serialization")?;
         Ok(blake3::hash(&b).to_hex().to_string())
+    }
+
+    /// Read-only view of the active 2,562-cell environmental buffer populated by `step()`.
+    #[inline]
+    pub fn env_buf(&self) -> &[EnvCell] {
+        &self.env_buf
     }
 
     /// Backward-compatible GNS2 v1 scalar telemetry frame samples.
@@ -3148,6 +3382,7 @@ pub mod legacy_v3 {
                     "upgraded GNSC v3 checkpoint: backfilled {bf} wet holdfast plaque(s), retained {ret} legacy anchor(s)"
                 ));
             }
+            world.life.align_legacy_senescence_tick(self.tick);
             (world, notes)
         }
     }
@@ -3259,6 +3494,7 @@ pub mod legacy_v4 {
                     "upgraded GNSC v4 checkpoint: backfilled {bf} wet holdfast plaque(s), retained {ret} legacy anchor(s)"
                 ));
             }
+            world.life.align_legacy_senescence_tick(self.tick);
             (world, notes)
         }
     }
@@ -3370,6 +3606,7 @@ pub mod legacy_v5 {
                     "upgraded GNSC v5 checkpoint: backfilled {bf} wet holdfast plaque(s), retained {ret} legacy anchor(s)"
                 ));
             }
+            world.life.align_legacy_senescence_tick(self.tick);
             (world, notes)
         }
     }
@@ -3482,6 +3719,7 @@ pub mod legacy_v6 {
                     "upgraded GNSC v6 checkpoint: backfilled {bf} wet holdfast plaque(s), retained {ret} legacy anchor(s)"
                 ));
             }
+            world.life.align_legacy_senescence_tick(self.tick);
             (world, notes)
         }
     }
@@ -3590,6 +3828,7 @@ pub mod legacy_v7 {
             notes.push(format!(
                 "upgraded GNSC v7 checkpoint: backfilled {bf} wet holdfast plaque(s), retained {ret} legacy anchor(s)"
             ));
+            world.life.align_legacy_senescence_tick(self.tick);
             (world, notes)
         }
     }
@@ -3643,7 +3882,7 @@ pub mod legacy_v8 {
 
         pub fn into_world_with_provenance(self) -> (World, Vec<String>) {
             let (life, mut notes) = self.life.into_life_with_provenance();
-            let world = World {
+            let mut world = World {
                 tick: self.tick,
                 seed: self.seed,
                 frame: self.frame,
@@ -3693,8 +3932,116 @@ pub mod legacy_v8 {
                 patho_host_updates_run: 0,
                 patho_field_updates_run: 0,
             };
+            world.life.align_legacy_senescence_tick(self.tick);
             notes.push(
                 "upgraded GNSC v8 snapshot to v9: initialized 4-quadrant canopy optical bins from column bins".to_string(),
+            );
+            (world, notes)
+        }
+    }
+}
+
+/// Binary-compatible bincode layout for format v9 checkpoints prior to GNSC v10 persisted optical/physics flags.
+pub mod legacy_v9 {
+    use super::*;
+
+    #[derive(Clone, Serialize, Deserialize)]
+    pub struct WorldV9 {
+        pub tick: u64,
+        pub seed: u64,
+        pub frame: SimilarityFrame,
+        pub clocks: TimeScales,
+        pub custom_physics: CustomPhysics,
+        pub ledger: Ledger,
+        pub initial: [i128; 8],
+        pub field: flux::Field,
+        pub ocean_chem: ocean_chem::OceanChem,
+        pub geo: Geo,
+        pub life: sim_life::legacy_v9::LifeV9,
+        pub patho: PathoWorld,
+        pub processed_deaths: u64,
+        pub last_registered_host_id: u64,
+        pub local_thermal_offset_k: Vec<f64>,
+        pub faulted: bool,
+    }
+
+    impl WorldV9 {
+        pub fn from_world(w: &World) -> Self {
+            Self {
+                tick: w.tick,
+                seed: w.seed,
+                frame: w.frame,
+                clocks: w.clocks,
+                custom_physics: w.custom_physics,
+                ledger: w.ledger.clone(),
+                initial: w.initial,
+                field: w.field.clone(),
+                ocean_chem: w.ocean_chem.clone(),
+                geo: w.geo.clone(),
+                life: sim_life::legacy_v9::LifeV9::from_life(&w.life),
+                patho: w.patho.clone(),
+                processed_deaths: w.processed_deaths,
+                last_registered_host_id: w.last_registered_host_id,
+                local_thermal_offset_k: w.local_thermal_offset_k.clone(),
+                faulted: w.faulted,
+            }
+        }
+
+        pub fn into_world_with_provenance(self) -> (World, Vec<String>) {
+            let (life, mut notes) = self.life.into_life_with_provenance();
+            let mut world = World {
+                tick: self.tick,
+                seed: self.seed,
+                frame: self.frame,
+                clocks: self.clocks,
+                custom_physics: self.custom_physics,
+                ledger: self.ledger,
+                initial: self.initial,
+                field: self.field,
+                ocean_chem: self.ocean_chem,
+                geo: self.geo,
+                life,
+                patho: self.patho,
+                processed_deaths: self.processed_deaths,
+                last_registered_host_id: self.last_registered_host_id,
+                local_thermal_offset_k: self.local_thermal_offset_k,
+                env_buf: Vec::new(),
+                env_full_tick: None,
+                env_full_chem_rev: None,
+                env_full_ledger_env: None,
+                env_full_field_hash: None,
+                env_patho_air_o2: None,
+                env_full_elev_rev: 0,
+                env_full_env_rev: 0,
+                env_full_t_star_bits: 0,
+                env_full_solar_factor_bits: 0,
+                env_full_rad_scale_bits: 0,
+                env_full_seed: 0,
+                env_full_geo_accel: 0,
+                env_full_temps_hash: 0,
+                env_full_ice_hash: 0,
+                env_full_l2_key: None,
+                env_full_sea_bits: 0,
+                env_full_par_bits: 0,
+                env_full_mu_bits: 0,
+                env_full_weather_enabled: false,
+                env_full_vent_scale_bits: 0,
+                env_chem_only_hits: 0,
+                env_full_hits: 0,
+                patho_env_buf: Vec::new(),
+                patho_env_valid: false,
+                life_env_dirty: false,
+                par_depth_cache: Vec::new(),
+                faulted: self.faulted,
+                patho_clade_log: None,
+                last_step_deaths: Vec::new(),
+                patho_missing_death_origins: 0,
+                patho_host_updates_run: 0,
+                patho_field_updates_run: 0,
+            };
+            world.life.align_legacy_senescence_tick(self.tick);
+            notes.push(
+                "upgraded GNSC v9 snapshot to v10: initialized persisted optical/predation/birth mode flags to false".to_string(),
             );
             (world, notes)
         }
@@ -5157,6 +5504,11 @@ mod tests {
             ingested: 0,
             oxidized: 0,
             fermented: 0,
+            second_parent: 0,
+            damage: 0.0,
+            senescence_load_ppm: 0,
+            senescence_rem: 0,
+            last_senescence_tick: 0,
         });
         w_sp.life.organisms[0].biomass += 1;
         assert_eq!(
@@ -5244,6 +5596,11 @@ mod tests {
                 ingested: 0,
                 oxidized: 0,
                 fermented: 0,
+                second_parent: 0,
+                damage: 0.0,
+                senescence_load_ppm: 0,
+                senescence_rem: 0,
+                last_senescence_tick: 0,
             });
         }
         assert_eq!(w_ovf.audit(), Err("living organic partition"));
@@ -5326,12 +5683,367 @@ mod tests {
             .unwrap();
         assert_eq!(w_liv_co2.audit(), Err("living unexpected species"));
 
-        let mut w_part_water = base;
+        let mut w_part_water = base.clone();
         w_part_water
             .ledger
             .transfer(Pool::Ocean, Pool::Particles, Species::Water, 1)
             .unwrap();
         assert_eq!(w_part_water.audit(), Err("particles unexpected species"));
+
+        // 10. Stage-C out-of-range senescence & fractional sediment carries fail audit.
+        let mut w_org_rem = base.clone();
+        w_org_rem.life.organisms[0].set_senescence_rem(sim_life::SENESCENCE_ATP_NORM_UJ as u16);
+        assert_eq!(
+            w_org_rem.audit(),
+            Err("organism senescence remainder out of range")
+        );
+
+        let mut w_org_load = base.clone();
+        w_org_load.life.organisms[0].set_senescence_load_ppm(sim_life::SENESCENCE_D_MAX + 1);
+        assert_eq!(
+            w_org_load.audit(),
+            Err("organism senescence load exceeds D_MAX")
+        );
+
+        let mut w_sp_rem = base.clone();
+        let sp0 = sim_life::DormantSpore {
+            id: 999_001,
+            parent: 0,
+            orig_birth_tick: 0,
+            generation: 1,
+            cell: org_cell as usize,
+            position: [0.0, 0.0, -2.0],
+            genome: w_sp_rem.life.organisms[0].genome.as_ref().clone(),
+            biomass: 0,
+            autotrophic_stock: 0.0,
+            encyst_tick: 0,
+            fixed: 0,
+            ingested: 0,
+            oxidized: 0,
+            fermented: 0,
+            second_parent: 0,
+            damage: 0.0,
+            senescence_load_ppm: 0,
+            senescence_rem: sim_life::SENESCENCE_ATP_NORM_UJ as u16,
+            last_senescence_tick: 0,
+        };
+        w_sp_rem.life.spores.push(sp0);
+        assert_eq!(
+            w_sp_rem.audit(),
+            Err("spore senescence remainder out of range")
+        );
+
+        let mut w_sp_load = base.clone();
+        let mut sp1 = sim_life::DormantSpore {
+            id: 999_002,
+            parent: 0,
+            orig_birth_tick: 0,
+            generation: 1,
+            cell: org_cell as usize,
+            position: [0.0, 0.0, -2.0],
+            genome: w_sp_load.life.organisms[0].genome.as_ref().clone(),
+            biomass: 0,
+            autotrophic_stock: 0.0,
+            encyst_tick: 0,
+            fixed: 0,
+            ingested: 0,
+            oxidized: 0,
+            fermented: 0,
+            second_parent: 0,
+            damage: 0.0,
+            senescence_load_ppm: sim_life::SENESCENCE_D_MAX + 1,
+            senescence_rem: 0,
+            last_senescence_tick: 0,
+        };
+        w_sp_load.life.spores.push(sp1.clone());
+        assert_eq!(
+            w_sp_load.audit(),
+            Err("spore senescence load exceeds D_MAX")
+        );
+        sp1.senescence_load_ppm = sim_life::SENESCENCE_D_MAX;
+
+        let mut w_mob_val = base.clone();
+        w_mob_val.life.cell_mobilize_rem[0] = 10_000;
+        assert_eq!(w_mob_val.audit(), Err("cell mobilize rem invalid"));
+
+        let mut w_mob_len = base.clone();
+        w_mob_len.life.cell_mobilize_rem.push(0);
+        assert_eq!(w_mob_len.audit(), Err("cell mobilize rem invalid"));
+
+        let mut w_surf_val = base.clone();
+        w_surf_val.life.cell_remin_surf_rem[0] = 10_000;
+        assert_eq!(w_surf_val.audit(), Err("cell remin surf rem invalid"));
+
+        let mut w_buried_val = base.clone();
+        w_buried_val.life.cell_remin_buried_rem[0] = 10_000;
+        assert_eq!(w_buried_val.audit(), Err("cell remin buried rem invalid"));
+
+        // 11. Wave-1.5 modal ownership, future last_senescence_tick, pending_pred_contacts, and F2 dtau invariants.
+        let mut w_modal = base.clone();
+        w_modal.life.organisms[0].sessile_anchored = false;
+        w_modal.life.organisms[0].modal_sway = Some(Box::new(sim_life::modal::ModalFlora::from_graph(
+            1,
+            w_modal.life.organisms[0].cell as u16,
+            w_modal.life.organisms[0].position,
+            &w_modal.life.organisms[0].graph,
+            1.0e3,
+            0,
+        )));
+        assert_eq!(w_modal.audit(), Err("unanchored organism carries modal_sway"));
+
+        let mut w_fut_org = base.clone();
+        let next_t = w_fut_org.tick + 1;
+        w_fut_org.life.organisms[0].set_last_senescence_tick(next_t);
+        assert_eq!(
+            w_fut_org.audit(),
+            Err("organism last_senescence_tick exceeds world tick")
+        );
+
+        let mut w_fut_sp = base.clone();
+        let mut sp_fut = sp1.clone();
+        sp_fut.last_senescence_tick = w_fut_sp.tick + 1;
+        w_fut_sp.life.spores.push(sp_fut);
+        assert_eq!(
+            w_fut_sp.audit(),
+            Err("spore last_senescence_tick exceeds world tick")
+        );
+
+        let mk_pc = |contact_tick: u64, attacker_id: u64| sim_life::PendingPredContact {
+            contact_tick,
+            s_tick: 0.0,
+            attacker_id,
+            prey_id: attacker_id + 1000,
+            attacker_node: 0,
+            prey_node: 0,
+            ra: 0.005,
+            rb: 0.005,
+            pa0: [0.0, 0.0, -2.0],
+            pa1: [0.0, 0.0, -2.0],
+            ta0: 0.0,
+            ta1: 1.0,
+            pb0: [0.0, 0.0, -2.0],
+            pb1: [0.0, 0.0, -2.0],
+            tb0: 0.0,
+            tb1: 1.0,
+            v_close_ms: 0.0,
+            min_sep_at_contact_m: -0.01,
+            norm_sep_at_contact: -1.0,
+            bite_cmd: 0.9,
+            contact_cell: 0,
+        };
+        let mut w_pc_off = base.clone();
+        w_pc_off.tick = 11;
+        w_pc_off.life.organisms.iter_mut().for_each(|o| o.set_last_senescence_tick(11));
+        w_pc_off.life.use_swept_contact_predation = false;
+        w_pc_off.life.pending_pred_contacts.push(mk_pc(10, 1));
+        assert_eq!(
+            w_pc_off.audit(),
+            Err("pending pred contacts present while swept predation disabled")
+        );
+
+        let mut w_pc_bdry = base.clone();
+        w_pc_bdry.tick = 8;
+        w_pc_bdry.life.use_swept_contact_predation = true;
+        w_pc_bdry.life.pending_pred_contacts.push(mk_pc(7, 1));
+        assert_eq!(
+            w_pc_bdry.audit(),
+            Err("pending pred contacts non-empty at ecology boundary")
+        );
+
+        let mut w_pc_stale = base.clone();
+        w_pc_stale.tick = 11;
+        w_pc_stale.life.use_swept_contact_predation = true;
+        w_pc_stale.life.pending_pred_contacts.push(mk_pc(7, 1));
+        assert_eq!(
+            w_pc_stale.audit(),
+            Err("pending pred contact outside current window")
+        );
+
+        let mut w_pc_dup = base.clone();
+        w_pc_dup.tick = 11;
+        w_pc_dup.life.use_swept_contact_predation = true;
+        w_pc_dup.life.pending_pred_contacts.push(mk_pc(10, 5));
+        w_pc_dup.life.pending_pred_contacts.push(mk_pc(10, 5));
+        assert_eq!(
+            w_pc_dup.audit(),
+            Err("pending pred contacts unsorted or duplicate attacker")
+        );
+
+        let mut w_pc_node = base.clone();
+        w_pc_node.tick = 11;
+        w_pc_node.life.use_swept_contact_predation = true;
+        let mut pc_node = mk_pc(10, 5);
+        pc_node.attacker_node = 32;
+        w_pc_node.life.pending_pred_contacts.push(pc_node);
+        assert_eq!(w_pc_node.audit(), Err("pending pred contact invalid node index"));
+
+        let mut w_pc_disjoint = base.clone();
+        w_pc_disjoint.tick = 11;
+        w_pc_disjoint.life.use_swept_contact_predation = true;
+        let mut pc_disj = mk_pc(10, 5);
+        pc_disj.ta0 = 0.0;
+        pc_disj.ta1 = 0.25;
+        pc_disj.tb0 = 0.75;
+        pc_disj.tb1 = 1.0;
+        pc_disj.s_tick = 0.5;
+        w_pc_disjoint.life.pending_pred_contacts.push(pc_disj);
+        assert_eq!(
+            w_pc_disjoint.audit(),
+            Err("pending pred contact disjoint time intervals")
+        );
+
+        let mut w_pc_oob_s = base.clone();
+        w_pc_oob_s.tick = 11;
+        w_pc_oob_s.life.use_swept_contact_predation = true;
+        let mut pc_oob = mk_pc(10, 5);
+        pc_oob.ta0 = 0.5;
+        pc_oob.ta1 = 1.0;
+        pc_oob.tb0 = 0.5;
+        pc_oob.tb1 = 1.0;
+        pc_oob.s_tick = 0.1;
+        w_pc_oob_s.life.pending_pred_contacts.push(pc_oob);
+        assert_eq!(w_pc_oob_s.audit(), Err("pending pred contact s_tick outside overlap"));
+
+        let mut w_pc_sep = base.clone();
+        w_pc_sep.tick = 11;
+        w_pc_sep.life.use_swept_contact_predation = true;
+        let mut pc_sep = mk_pc(10, 5);
+        pc_sep.pb0 = [0.5, 0.0, -2.0];
+        pc_sep.pb1 = [0.5, 0.0, -2.0];
+        w_pc_sep.life.pending_pred_contacts.push(pc_sep);
+        assert_eq!(
+            w_pc_sep.audit(),
+            Err("pending pred contact non-touching geometry")
+        );
+
+        // 1. Astra short-crossing leg counterexample: physical sep +2.490 mm at s_tick=4.99e-7.
+        let mut w_pc_short = base.clone();
+        w_pc_short.tick = 11;
+        w_pc_short.life.use_swept_contact_predation = true;
+        let mut pc_short = mk_pc(10, 5);
+        pc_short.ta0 = 0.0;
+        pc_short.ta1 = 5e-7;
+        pc_short.pa0 = [0.0, 0.0, -2.0];
+        pc_short.pa1 = [0.005, 0.0, -2.0];
+        pc_short.tb0 = 4.99e-7;
+        pc_short.tb1 = 1.0;
+        pc_short.pb0 = [-0.0075, 0.0, -2.0];
+        pc_short.pb1 = [-0.0075, 0.0, -2.0];
+        pc_short.s_tick = 4.99e-7;
+        w_pc_short.life.pending_pred_contacts.push(pc_short);
+        assert_eq!(
+            w_pc_short.audit(),
+            Err("pending pred contact non-touching geometry")
+        );
+
+        // 2. Sol overflow midpoint counterexamples (`7.5e307` and opposite-sign `1e308`).
+        let mut w_pc_ovf1 = base.clone();
+        w_pc_ovf1.tick = 11;
+        w_pc_ovf1.life.use_swept_contact_predation = true;
+        let mut pc_ovf1 = mk_pc(10, 5);
+        pc_ovf1.pa0 = [7.5e307, 0.0, 0.0];
+        pc_ovf1.pa1 = [7.5e307, 0.0, 0.0];
+        pc_ovf1.pb0 = [-7.5e307, 0.0, 0.0];
+        pc_ovf1.pb1 = [-7.5e307, 0.0, 0.0];
+        w_pc_ovf1.life.pending_pred_contacts.push(pc_ovf1);
+        assert_eq!(
+            w_pc_ovf1.audit(),
+            Err("pending pred contact non-touching geometry")
+        );
+
+        let mut w_pc_ovf2 = base.clone();
+        w_pc_ovf2.tick = 11;
+        w_pc_ovf2.life.use_swept_contact_predation = true;
+        let mut pc_ovf2 = mk_pc(10, 5);
+        pc_ovf2.pa0 = [-1.0e308, 0.0, 0.0];
+        pc_ovf2.pa1 = [1.0e308, 0.0, 0.0];
+        pc_ovf2.pb0 = [0.0, 0.0, 0.0];
+        pc_ovf2.pb1 = [0.0, 0.0, 0.0];
+        pc_ovf2.s_tick = 0.5;
+        w_pc_ovf2.life.pending_pred_contacts.push(pc_ovf2);
+        assert_eq!(
+            w_pc_ovf2.audit(),
+            Err("pending pred contact non-touching geometry")
+        );
+
+        // 3. Sol tiny disjoint interval gap (`0.5` vs `0.5000000000005`).
+        let mut w_pc_gap = base.clone();
+        w_pc_gap.tick = 11;
+        w_pc_gap.life.use_swept_contact_predation = true;
+        let mut pc_gap = mk_pc(10, 5);
+        pc_gap.ta0 = 0.0;
+        pc_gap.ta1 = 0.5;
+        pc_gap.tb0 = 0.500_000_000_000_5;
+        pc_gap.tb1 = 1.0;
+        pc_gap.s_tick = 0.5;
+        w_pc_gap.life.pending_pred_contacts.push(pc_gap);
+        assert_eq!(
+            w_pc_gap.audit(),
+            Err("pending pred contact disjoint time intervals")
+        );
+
+        // 4. Astra fabricated closing velocity on stationary coincident spheres.
+        let mut w_pc_vc = base.clone();
+        w_pc_vc.tick = 11;
+        w_pc_vc.life.use_swept_contact_predation = true;
+        let mut pc_vc = mk_pc(10, 5);
+        pc_vc.v_close_ms = 0.02;
+        w_pc_vc.life.pending_pred_contacts.push(pc_vc);
+        assert_eq!(
+            w_pc_vc.audit(),
+            Err("pending pred contact v_close_ms mismatch")
+        );
+
+        // 5. Fabricated `s_tick` on already-touching stationary spheres.
+        let mut w_pc_st = base.clone();
+        w_pc_st.tick = 11;
+        w_pc_st.life.use_swept_contact_predation = true;
+        let mut pc_st = mk_pc(10, 5);
+        pc_st.s_tick = 0.5;
+        w_pc_st.life.pending_pred_contacts.push(pc_st);
+        assert_eq!(
+            w_pc_st.audit(),
+            Err("pending pred contact s_tick mismatch")
+        );
+
+        // 6. Zero-duration leg with non-zero displacement.
+        let mut w_pc_zd = base.clone();
+        w_pc_zd.tick = 11;
+        w_pc_zd.life.use_swept_contact_predation = true;
+        let mut pc_zd = mk_pc(10, 5);
+        pc_zd.ta0 = 0.5;
+        pc_zd.ta1 = 0.5;
+        pc_zd.pa0 = [0.0, 0.0, -2.0];
+        pc_zd.pa1 = [0.01, 0.0, -2.0];
+        pc_zd.s_tick = 0.5;
+        w_pc_zd.life.pending_pred_contacts.push(pc_zd);
+        assert_eq!(
+            w_pc_zd.audit(),
+            Err("pending pred contact zero-duration leg displacement")
+        );
+
+        // 7. Genuine moving swept contact passes audit identically to producer geometry.
+        let mut w_pc_ok = base.clone();
+        w_pc_ok.tick = 11;
+        w_pc_ok.life.use_swept_contact_predation = true;
+        let mut pc_ok = mk_pc(10, 5);
+        pc_ok.pa0 = [0.0, 0.0, -2.0];
+        pc_ok.pa1 = [0.02, 0.0, -2.0];
+        pc_ok.pb0 = [0.015, 0.0, -2.0];
+        pc_ok.pb1 = [0.015, 0.0, -2.0];
+        let (exp_s, exp_vc, exp_sep) =
+            sim_life::Life::recompute_pending_pred_contact(&pc_ok).unwrap();
+        pc_ok.s_tick = exp_s;
+        pc_ok.v_close_ms = exp_vc;
+        pc_ok.min_sep_at_contact_m = exp_sep;
+        pc_ok.norm_sep_at_contact = exp_sep / (pc_ok.ra + pc_ok.rb);
+        w_pc_ok.life.pending_pred_contacts.push(pc_ok);
+        assert_eq!(w_pc_ok.audit(), Ok(()));
+
+        let mut w_f2_off = base;
+        w_f2_off.life.enable_f2_same_layer_par = false;
+        w_f2_off.life.scratch_canopy_f2_dtau.push((0, 0, 0.1, [0.1; 4]));
+        assert_eq!(w_f2_off.audit(), Err("f2 canopy dtau present while f2 disabled"));
     }
 
     #[test]
@@ -5658,6 +6370,11 @@ mod tests {
                 ingested: o.ingested,
                 oxidized: o.oxidized,
                 fermented: o.fermented,
+                second_parent: o.second_parent,
+                damage: o.damage,
+                senescence_load_ppm: o.senescence_load_ppm(),
+                senescence_rem: o.senescence_rem(),
+                last_senescence_tick: w.tick,
             });
         }
         w.last_registered_host_id = w.life.organisms.iter().map(|o| o.id).max().unwrap_or(0);
@@ -10518,6 +11235,7 @@ mod tests {
                     o.position[2] = z_c;
                     o.mechanics.translate([0.0, 0.0, z_c - o.mechanics.center()[2]]);
                 }
+                w.tick = step_i;
                 w.life.tick_with_env_hint(step_i, &mut w.ledger, &w.env_buf, false);
                 w.ocean_chem.try_apply_bio_deltas(&w.life.cell_chem_deltas).unwrap();
                 if let Some(idx) = w.life.pending_deaths.iter().position(|r| r.id == fid) {
@@ -10701,6 +11419,7 @@ mod tests {
                     o.position[2] = z_c;
                     o.mechanics.translate([0.0, 0.0, z_c - o.mechanics.center()[2]]);
                 }
+                wd.tick = step_i;
                 wd.life.tick_with_env_hint(step_i, &mut wd.ledger, &wd.env_buf, false);
                 wd.ocean_chem.try_apply_bio_deltas(&wd.life.cell_chem_deltas).unwrap();
                 if wd.life.pending_deaths.iter().any(|r| r.id == fid) {
@@ -11188,6 +11907,7 @@ mod tests {
                             o.mechanics.translate([0.0, 0.0, z_c - o.mechanics.center()[2]]);
                         }
                     }
+                    wd.tick = step_i;
                     wd.life.tick_with_env_hint(step_i, &mut wd.ledger, &wd.env_buf, false);
                     wd.ocean_chem.try_apply_bio_deltas(&wd.life.cell_chem_deltas).unwrap();
                     let has0 = wd.life.pending_deaths.iter().any(|r| r.id == fid0);
@@ -13385,5 +14105,297 @@ mod tests {
                 assert_eq!(out.atp_cost_uj, 14);
             }
         }
+    }
+
+    #[test]
+    fn stage_c_patho_senescence_commit_vs_rollback_and_spore_cleanup() {
+        // 1. Rollback in `step_patho_hosts` must NOT accrue `senescence_load_ppm` / `senescence_rem`.
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            w.life.use_age_expenditure_senescence = true;
+            w.life.organisms.truncate(3);
+            let id0 = w.life.organisms[0].id;
+            let id1 = w.life.organisms[1].id;
+            let id2 = w.life.organisms[2].id;
+            for (ci, org) in w.life.organisms.iter_mut().enumerate() {
+                org.cell = ci;
+                org.body_water_umol = 0;
+                org.damage = 0.0;
+                org.set_senescence_load_ppm(100);
+                org.set_senescence_rem(7);
+            }
+            w.life.organisms[0].atp_uj = 10_000;
+            w.life.organisms[1].atp_uj = 100;
+            w.life.organisms[2].atp_uj = 10_000;
+            w.patho.set_payload_enabled(true);
+            let sid = w
+                .patho
+                .arena
+                .insert_excised(w.tick, 0xAAAA_BBBB_CCCC_DDDD, 0, [None, None])
+                .unwrap();
+            w.patho
+                .inoculate_host(id1, sid, 8, false, Pool::Living, &mut w.ledger)
+                .unwrap();
+            let rem_live = w.ledger.amount(Pool::Living, Species::Organic)
+                - (w.life.organic_total_i128() as i64);
+            if rem_live > 0 {
+                w.ledger
+                    .transfer(Pool::Living, Pool::Detritus, Species::Organic, rem_live)
+                    .unwrap();
+                w.life.deposit_bed_detritus(0, rem_live);
+            }
+            {
+                let h2 = w.patho.ensure_host(id2);
+                let anti = w.life.organisms[2].genome.self_tag ^ 0xFFFF_FFFF_FFFF_FFFF;
+                h2.memory = [anti, anti, anti, anti, 0, 0, 0, 0];
+                h2.memory_strength = [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+            }
+            let _ = id0;
+            w.life.spent_uj = i128::MAX - 200;
+            assert_eq!(
+                w.step_patho_hosts(w.tick + PATHO_HOST_CADENCE_TICKS),
+                Err("energy counter overflow")
+            );
+            for org in &w.life.organisms {
+                assert_eq!(org.senescence_load_ppm(), 100, "rollback leaked senescence_load_ppm");
+                assert_eq!(org.senescence_rem(), 7, "rollback leaked senescence_rem");
+            }
+            assert_eq!(w.audit(), Ok(()));
+        }
+
+        // 2. Both fast-path (`slow.is_empty()`) and slow-path commits charge exact `1_000_000 * spent_uj`.
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            w.life.use_age_expenditure_senescence = true;
+            w.life.organisms.truncate(1);
+            let id0 = w.life.organisms[0].id;
+            w.life.organisms[0].atp_uj = 10_000;
+            w.life.organisms[0].set_senescence_load_ppm(0);
+            w.life.organisms[0].set_senescence_rem(0);
+            w.patho.set_immune_enabled(true);
+            w.patho.ensure_host(id0).immune_investment = 0.7f32;
+            let rem_live = w.ledger.amount(Pool::Living, Species::Organic)
+                - (w.life.organic_total_i128() as i64);
+            if rem_live > 0 {
+                w.ledger
+                    .transfer(Pool::Living, Pool::Detritus, Species::Organic, rem_live)
+                    .unwrap();
+                w.life.deposit_bed_detritus(0, rem_live);
+            }
+            assert!(matches!(
+                w.patho.fast_classify_host(id0, 0),
+                sim_patho::HostFastClass::CleanIdle { .. }
+            ));
+            let spent0 = w.life.spent_uj;
+            w.step_patho_hosts(w.tick + PATHO_HOST_CADENCE_TICKS).unwrap();
+            let fast_spent = (w.life.spent_uj - spent0) as u128;
+            assert!(fast_spent > 0);
+            assert_eq!(
+                w.life.organisms[0].senescence_s(),
+                1_000_000u128 * fast_spent,
+                "fast-path pathogen ATP must accrue exact senescence"
+            );
+
+            // Slow path commit
+            let sid = w
+                .patho
+                .arena
+                .insert_excised(w.tick, 0xFACE_0000_0000_0001, 0, [None, None])
+                .unwrap();
+            w.patho
+                .inoculate_host(id0, sid, 8, false, Pool::Detritus, &mut w.ledger)
+                .unwrap();
+            w.life.debit_bed_detritus(0, 8);
+            let sen_before_slow = w.life.organisms[0].senescence_s();
+            let spent_before_slow = w.life.spent_uj;
+            w.step_patho_hosts(w.tick + 2 * PATHO_HOST_CADENCE_TICKS).unwrap();
+            let slow_spent = (w.life.spent_uj - spent_before_slow) as u128;
+            assert!(slow_spent > 0);
+            assert_eq!(
+                w.life.organisms[0].senescence_s() - sen_before_slow,
+                1_000_000u128 * slow_spent,
+                "slow-path pathogen ATP must accrue exact senescence"
+            );
+            assert_eq!(w.audit(), Ok(()));
+        }
+
+        // 3. Dormant spore senescence expiry inside `World::step()` cleans `patho.hosts` & audits clean.
+        {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            w.life.use_age_expenditure_senescence = true;
+            w.life.organisms.truncate(1);
+            let spore_id = 9_999_001u64;
+            let sp_bio = 20i64;
+            let sp = sim_life::DormantSpore {
+                id: spore_id,
+                parent: 0,
+                orig_birth_tick: 0,
+                generation: 1,
+                cell: 0,
+                position: [0.0, 0.0, -2.0],
+                genome: w.life.organisms[0].genome.as_ref().clone(),
+                biomass: sp_bio,
+                autotrophic_stock: sp_bio as f64,
+                encyst_tick: 0,
+                fixed: 0,
+                ingested: 0,
+                oxidized: 0,
+                fermented: 0,
+                second_parent: 0,
+                damage: 0.0,
+                senescence_load_ppm: sim_life::SENESCENCE_D_MAX - 1,
+                senescence_rem: (sim_life::SENESCENCE_ATP_NORM_UJ as u16) - 1,
+                last_senescence_tick: 0,
+            };
+            w.life.spores.push(sp);
+            let live_target = w.life.organic_total_i128() as i64;
+            let rem_live = w.ledger.amount(Pool::Living, Species::Organic) - live_target;
+            assert!(rem_live >= 0);
+            if rem_live > 0 {
+                w.ledger
+                    .transfer(Pool::Living, Pool::Detritus, Species::Organic, rem_live)
+                    .unwrap();
+                w.life.deposit_bed_detritus(0, rem_live);
+            }
+            let sid = w
+                .patho
+                .arena
+                .insert_excised(0, 0x1111_2222_3333_4444, 0, [None, None])
+                .unwrap();
+            w.patho
+                .inoculate_host(spore_id, sid, 4, false, Pool::Detritus, &mut w.ledger)
+                .unwrap();
+            w.life.debit_bed_detritus(0, 4);
+            assert!(w.patho.hosts.contains_key(&spore_id));
+            w.advance(8).unwrap();
+            assert!(
+                !w.patho.hosts.contains_key(&spore_id),
+                "expired spore must be pruned from patho.hosts"
+            );
+            assert!(w
+                .last_step_deaths
+                .iter()
+                .any(|d| d.id == spore_id && d.cause == protocol::DeathCause::Senescence));
+            assert_eq!(w.audit(), Ok(()));
+        }
+
+        // 4. Terminal senescence lethal death via BOTH fast path (`slow.is_empty()`) and slow path.
+        for use_slow_path in [false, true] {
+            let mut w = World::new(CANONICAL_SEED).unwrap();
+            w.life.use_age_expenditure_senescence = true;
+            w.life.organisms.truncate(1);
+            let id0 = w.life.organisms[0].id;
+            w.life.organisms[0].atp_uj = 10_000;
+            w.life.organisms[0].set_senescence_load_ppm(0);
+            w.life.organisms[0].set_senescence_rem(0);
+            // Put organism 0 within 5 uJ of SENESCENCE_S_MAX (`CleanIdle` 0.7 inv charges 14 uJ > 5 uJ).
+            w.life.organisms[0]
+                .add_senescence_s(sim_life::SENESCENCE_S_MAX - 5_000_000);
+            assert!(!w.life.organisms[0].is_senescent());
+            w.patho.set_immune_enabled(true);
+            w.patho.ensure_host(id0).immune_investment = 0.7f32;
+            let rem_live = w.ledger.amount(Pool::Living, Species::Organic)
+                - (w.life.organic_total_i128() as i64);
+            if rem_live > 0 {
+                w.ledger
+                    .transfer(Pool::Living, Pool::Detritus, Species::Organic, rem_live)
+                    .unwrap();
+                w.life.deposit_bed_detritus(0, rem_live);
+            }
+            if use_slow_path {
+                w.patho.set_payload_enabled(true);
+                let sid = w
+                    .patho
+                    .arena
+                    .insert_excised(w.tick, 0x2222_3333_4444_5555, 0, [None, None])
+                    .unwrap();
+                w.patho
+                    .inoculate_host(id0, sid, 8, false, Pool::Detritus, &mut w.ledger)
+                    .unwrap();
+                w.life.debit_bed_detritus(0, 8);
+            }
+            let init0 = w.ledger.totals();
+            w.step_patho_hosts(w.tick + PATHO_HOST_CADENCE_TICKS)
+                .expect("terminal patho senescence commit must succeed");
+            assert!(
+                w.life.organisms.iter().all(|o| o.id != id0),
+                "organism {id0} must be killed on terminal senescence (use_slow_path={use_slow_path})"
+            );
+            assert!(
+                !w.patho.hosts.contains_key(&id0),
+                "killed host {id0} must be removed from patho.hosts"
+            );
+            assert!(
+                w.last_step_deaths
+                    .iter()
+                    .any(|d| d.id == id0 && d.cause == DeathCause::Senescence),
+                "expected DeathCause::Senescence death record for host {id0}"
+            );
+            assert_eq!(w.ledger.totals(), init0);
+            assert_eq!(w.audit(), Ok(()));
+        }
+    }
+
+    #[test]
+    #[ignore = "8T matched flag-cost comparison benchmark for Wave-1 release validation"]
+    fn wave1_flag_cost_8t_bench() {
+        use std::time::Instant;
+        // Advance canonical World(830) to a multi-thousand-organism warmed state, then benchmark
+        // 64 ticks at 8 Rayon threads across baseline / swept-only / all-four-Stage-C modes.
+        let mut base = World::new(830).unwrap();
+        base.advance(8_192).unwrap();
+        assert_eq!(base.audit(), Ok(()));
+        let org_cnt = base.life.organisms.len();
+
+        let run_case = |label: &str,
+                        swept: bool,
+                        non_int_birth: bool,
+                        sen: bool,
+                        sed: bool|
+         -> (f64, String) {
+            let mut w = base.clone();
+            w.life.set_predation_birth_modes(swept, non_int_birth);
+            w.life.set_stage_c_modes(sen, sed);
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(8)
+                .build()
+                .expect("build 8T pool");
+            let mut warm_end = w.tick + 16;
+            pool.install(|| w.advance(warm_end).unwrap());
+            let mut best_ms_per_tick = f64::INFINITY;
+            let mut h_end = String::new();
+            for _rep in 0..3 {
+                let mut wr = w.clone();
+                let target = wr.tick + 64;
+                let t0 = Instant::now();
+                pool.install(|| wr.advance(target).unwrap());
+                let dt_ms = t0.elapsed().as_secs_f64() * 1000.0 / 64.0;
+                if dt_ms < best_ms_per_tick {
+                    best_ms_per_tick = dt_ms;
+                }
+                assert_eq!(wr.audit(), Ok(()));
+                assert_eq!(wr.ledger.totals(), wr.initial);
+                h_end = wr.hash().unwrap();
+                warm_end = target;
+            }
+            let _ = warm_end;
+            println!(
+                "WAVE1_FLAG_BENCH|label={label}|orgs={org_cnt}|best_ms_per_tick={best_ms_per_tick:.4}|hash={h_end}"
+            );
+            (best_ms_per_tick, h_end)
+        };
+
+        let (base_ms, _) = run_case("all_off", false, false, false, false);
+        let (swept_ms, _) = run_case("swept_only", true, false, false, false);
+        let (all4_ms, _) = run_case("stage_c_all4", true, true, true, true);
+        let swept_delta = swept_ms - base_ms;
+        let all4_delta = all4_ms - base_ms;
+        println!(
+            "WAVE1_FLAG_BENCH_SUMMARY|orgs={org_cnt}|all_off={base_ms:.4}|swept_only={swept_ms:.4}|stage_c_all4={all4_ms:.4}|swept_delta={swept_delta:.4}|all4_delta={all4_delta:.4}"
+        );
+        assert!(
+            swept_delta <= 0.15,
+            "swept_contact_predation 8T overhead exceeded 0.15 ms/tick: {swept_delta:.4} ms/tick"
+        );
     }
 }

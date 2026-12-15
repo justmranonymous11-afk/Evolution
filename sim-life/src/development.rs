@@ -314,18 +314,46 @@ pub fn express(g: &Genome) -> Expression {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MutationKind {
+    #[default]
+    None,
+    SomaticPoint,
+    NeuralCis,
+    LocusDuplication,
+    LocusPruning,
+    SurfaceMotif,
+    PigmentOrHorizon,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct MutationStats {
+    pub births_checked: u64,
+    pub proposals_mutated: u64,
+    pub somatic_point: u64,
+    pub neural_cis: u64,
+    pub locus_duplication: u64,
+    pub locus_pruning: u64,
+    pub surface_motif: u64,
+    pub other: u64,
+    pub uv_mult_sum: f64,
+    #[serde(default)]
+    pub genome_changed: u64,
+}
+
 /// Mutate regulatory weights, duplicate/delete NEAT loci, and evolve surface tags,
-/// self-MHC, pigment peak wavelength, and predictive planning horizon.
-pub fn mutate(g: &mut Genome, seed: u64, tick: u64, child: u64, rate: f64) -> bool {
+/// self-MHC, pigment peak wavelength, and predictive planning horizon, returning the
+/// realized mutation category (separating true locus duplication/pruning from boundary fallbacks).
+pub fn mutate_detailed(g: &mut Genome, seed: u64, tick: u64, child: u64, rate: f64) -> MutationKind {
     if g.loci.is_empty()
         || (draw(seed, tick, child, 1) >> 11) as f64 * (1.0 / 9007199254740992.0) >= rate
     {
-        return false;
+        return MutationKind::None;
     }
     let r = draw(seed, tick, child, 2);
     let r2 = draw(seed, tick, child, 3);
     let kind = (r2 & 0xFF) as u8;
-    match kind {
+    let realized = match kind {
         0..=104 => {
             // Somatic point + coupled cis-regulatory shift.
             let lane = ((r >> 24) as usize) % 8;
@@ -335,6 +363,7 @@ pub fn mutate(g: &mut Genome, seed: u64, tick: u64, child: u64, rate: f64) -> bo
             w[lane] = w[lane].saturating_add(q as i16);
             let second = (lane + 1 + (((r >> 12) as usize) % 7)) % 8;
             w[second] = w[second].saturating_add((q / 4) as i16);
+            MutationKind::SomaticPoint
         }
         105..=149 => {
             // Independent neural cis-regulatory shift on duplicated NEAT loci (or somatic fallback
@@ -367,6 +396,7 @@ pub fn mutate(g: &mut Genome, seed: u64, tick: u64, child: u64, rate: f64) -> bo
                         + sign * mag)
                         .clamp(-32_767, 32_767) as i16;
                 }
+                MutationKind::NeuralCis
             } else if g.loci.len() == 2
                 && g.loci[0].innovation == 0
                 && g.loci[1].innovation == 1
@@ -385,6 +415,7 @@ pub fn mutate(g: &mut Genome, seed: u64, tick: u64, child: u64, rate: f64) -> bo
                     g.loci[which].neural_cis[slot][lane] =
                         (cur + sign * mag).clamp(-32_767, 32_767) as i16;
                 }
+                MutationKind::NeuralCis
             } else {
                 let lane = ((r >> 24) as usize) % 8;
                 let which = (r as usize) % g.loci.len();
@@ -393,6 +424,7 @@ pub fn mutate(g: &mut Genome, seed: u64, tick: u64, child: u64, rate: f64) -> bo
                 w[lane] = w[lane].saturating_add(q as i16);
                 let second = (lane + 1 + (((r >> 12) as usize) % 7)) % 8;
                 w[second] = w[second].saturating_add((q / 4) as i16);
+                MutationKind::SomaticPoint
             }
         }
         150..=184 => {
@@ -437,11 +469,13 @@ pub fn mutate(g: &mut Genome, seed: u64, tick: u64, child: u64, rate: f64) -> bo
                     dup.weights[lane2] = dup.weights[lane2].saturating_add(q2 as i16);
                 }
                 g.loci.push(dup);
+                MutationKind::LocusDuplication
             } else {
                 let which = (r as usize) % g.loci.len();
                 let lane = ((r >> 24) as usize) % 8;
                 let q = ((r >> 40) as i16 as i32) / 3;
                 g.loci[which].weights[lane] = g.loci[which].weights[lane].saturating_add(q as i16);
+                MutationKind::SomaticPoint
             }
         }
         185..=204 => {
@@ -449,11 +483,13 @@ pub fn mutate(g: &mut Genome, seed: u64, tick: u64, child: u64, rate: f64) -> bo
             if g.loci.len() > 2 {
                 let idx = 2 + ((r as usize) % (g.loci.len() - 2));
                 g.loci.remove(idx);
+                MutationKind::LocusPruning
             } else {
                 let which = (r as usize) % g.loci.len();
                 let lane = ((r >> 24) as usize) % 8;
                 let q = ((r >> 40) as i16 as i32) / 3;
                 g.loci[which].weights[lane] = g.loci[which].weights[lane].saturating_add(q as i16);
+                MutationKind::SomaticPoint
             }
         }
         205..=227 => {
@@ -467,18 +503,21 @@ pub fn mutate(g: &mut Genome, seed: u64, tick: u64, child: u64, rate: f64) -> bo
             } else {
                 g.self_tag ^= mask;
             }
+            MutationKind::SurfaceMotif
         }
         228..=243 => {
             // Centered bounded pigment absorption peak shift in [380, 950] nm (+/- 35 nm).
             let delta = (((r2 >> 16) as u32) % 71) as i32 - 35;
             g.pigment_nm = (i32::from(g.pigment_nm) + delta).clamp(380, 950) as u16;
+            MutationKind::PigmentOrHorizon
         }
         _ => {
             // Predictive planning horizon mutation in [0, 3].
             let step = if (r2 >> 24) & 1 == 0 { 1i16 } else { -1i16 };
             g.plan_horizon = (i16::from(g.plan_horizon) + step).clamp(0, 3) as u8;
+            MutationKind::PigmentOrHorizon
         }
-    }
+    };
     // Realistic diversifying drift of reproductive recognition protein `GameteBindin` (`surface_tags[2]`):
     // single-residue drift (~14%) plus rare repeat-domain exon-shuffle (~1.2%, Swanson & Vacquier 2002).
     if kind < 36 {
@@ -491,7 +530,31 @@ pub fn mutate(g: &mut Genome, seed: u64, tick: u64, child: u64, rate: f64) -> bo
         }
         g.surface_tags[2] ^= mask;
     }
-    true
+    realized
+}
+
+/// Mutate regulatory weights/loci/tags while reporting both realized `MutationKind` and
+/// whether any encoded genome field actually changed (distinguishing clamps and zero-delta proposals).
+pub fn mutate_detailed_checked(
+    g: &mut Genome,
+    seed: u64,
+    tick: u64,
+    child: u64,
+    rate: f64,
+) -> (MutationKind, bool) {
+    let before = g.clone();
+    let kind = mutate_detailed(g, seed, tick, child, rate);
+    if kind == MutationKind::None {
+        return (kind, false);
+    }
+    let changed = *g != before;
+    (kind, changed)
+}
+
+/// Mutate regulatory weights, duplicate/delete NEAT loci, and evolve surface tags,
+/// self-MHC, pigment peak wavelength, and predictive planning horizon.
+pub fn mutate(g: &mut Genome, seed: u64, tick: u64, child: u64, rate: f64) -> bool {
+    mutate_detailed(g, seed, tick, child, rate) != MutationKind::None
 }
 
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -938,6 +1001,32 @@ pub fn develop(g: &Genome, light: f64, stress: f64) -> Graph {
 }
 
 impl Graph {
+    /// Compute `(removed_total, removed_built)` for `sever_edge_with_map(child_node_idx)`
+    /// iteratively without mutating `self`.
+    pub fn preview_sever_counts(&self, child_node_idx: usize, built_before: usize) -> (usize, usize) {
+        let n = self.nodes.len();
+        if child_node_idx == 0 || child_node_idx >= n || self.nodes[child_node_idx].parent.is_none() {
+            return (0, 0);
+        }
+        let mut remove = vec![false; n];
+        let mut stack = vec![child_node_idx];
+        while let Some(curr) = stack.pop() {
+            if remove[curr] {
+                continue;
+            }
+            remove[curr] = true;
+            for idx in 0..n {
+                if !remove[idx] && self.nodes[idx].parent == Some(curr as u8) {
+                    stack.push(idx);
+                }
+            }
+        }
+        let removed_total = remove.iter().filter(|&&r| r).count();
+        let b = built_before.min(n);
+        let removed_built = remove[..b].iter().filter(|&&r| r).count();
+        (removed_total, removed_built)
+    }
+
     /// Levin bioelectric wound operator: sever `child_node_idx` and its entire distal subtree
     /// iteratively (zero recursion), depolarizing the parent stump `V_mem -> +1.0`.
     /// Returns `(removed_count, remap)` mapping old node indices onto surviving indices.
@@ -2600,5 +2689,217 @@ mod tests {
             (frac - 0.5).abs() < 0.03,
             "3-locus cis sign fraction biased: pos={pos_count} neg={neg_count} frac={frac}"
         );
+    }
+
+    #[test]
+    fn mutate_detailed_checked_golden_vectors_and_no_op_clamps() {
+        let hash_genome = |g: &Genome| -> String {
+            blake3::hash(&bincode::serialize(g).expect("serialize genome"))
+                .to_hex()
+                .to_string()
+        };
+
+        let mut g3 = basal(false);
+        g3.loci.push(GeneLocus {
+            innovation: 16,
+            weights: [120, -240, 360, -480, 600, -720, 840, -960],
+            neural_cis: [[0; 8]; 2],
+            neural_flip_mask: 0,
+        });
+        let g2 = basal(false);
+        let mut g16 = g3.clone();
+        while g16.loci.len() < 16 {
+            let mut l = g3.loci[2].clone();
+            l.innovation = 16 + g16.loci.len() as u32;
+            g16.loci.push(l);
+        }
+        let mut g_max = g3.clone();
+        for l in &mut g_max.loci {
+            l.weights = [i16::MAX; 8];
+        }
+        let mut g_cis_pos = g3.clone();
+        for l in &mut g_cis_pos.loci {
+            l.neural_cis = [[32_767; 8]; 2];
+        }
+
+        // Exact immutable golden vectors extracted from pre-cleanup baseline `fcd29af`.
+        let cases: &[(&str, &Genome, u64, u64, u64, f64, MutationKind, bool, usize, &str)] = &[
+            (
+                "gnone",
+                &g2,
+                20261126,
+                1,
+                7,
+                0.0,
+                MutationKind::None,
+                false,
+                2,
+                "8a79429e5bdc61b4da9fd25c00c771fb7337f6c23c32b99d542db90c0bd216e4",
+            ),
+            (
+                "g3_slot0_somatic",
+                &g3,
+                20261126,
+                5,
+                7,
+                1.0,
+                MutationKind::SomaticPoint,
+                true,
+                3,
+                "3d3928aa8614fdd4637ffa18e2d04a0ec9d2fd4be3be22cd3b36e7c1539d75bb",
+            ),
+            (
+                "g3_slot1_neural_cis",
+                &g3,
+                20261126,
+                1,
+                7,
+                1.0,
+                MutationKind::NeuralCis,
+                true,
+                3,
+                "2337d95b86ae3444f53b1f4385ee0540b89506244abb5d13358fcef163ef56bd",
+            ),
+            (
+                "g3_slot2_locus_dup",
+                &g3,
+                20261126,
+                2,
+                7,
+                1.0,
+                MutationKind::LocusDuplication,
+                true,
+                4,
+                "3bfe0b2399b2e154b877ab2305a76cd881844b1f23ef7fb75767ab296f633907",
+            ),
+            (
+                "g3_slot3_locus_prune",
+                &g3,
+                20261126,
+                6,
+                7,
+                1.0,
+                MutationKind::LocusPruning,
+                true,
+                2,
+                "8a79429e5bdc61b4da9fd25c00c771fb7337f6c23c32b99d542db90c0bd216e4",
+            ),
+            (
+                "g3_slot4_surface_motif",
+                &g3,
+                20261126,
+                3,
+                7,
+                1.0,
+                MutationKind::SurfaceMotif,
+                true,
+                3,
+                "204b8a5b9d5f8cbe5a26fc8b633e861e34759d0a67b96a7e7cd7318ab4e25d42",
+            ),
+            (
+                "g3_pigment",
+                &g3,
+                20261126,
+                9,
+                7,
+                1.0,
+                MutationKind::PigmentOrHorizon,
+                true,
+                3,
+                "303276741823b6f761f0905acb14b0389e9bfc3924e4b7f3b6164fcab2cce296",
+            ),
+            (
+                "g3_slot5_horizon",
+                &g3,
+                20261126,
+                50,
+                7,
+                1.0,
+                MutationKind::PigmentOrHorizon,
+                true,
+                3,
+                "fc652810f45472d0709c7565d5f218d694c6fe8253d0fe3598dc980179f2de88",
+            ),
+            (
+                "g2_basal_cis",
+                &g2,
+                20261126,
+                1,
+                7,
+                1.0,
+                MutationKind::NeuralCis,
+                true,
+                2,
+                "c903a4725b7b9693edcf9ff93c538b8bb09c0ee2f4a3046887ae32f85f202337",
+            ),
+            (
+                "gcis_noop_clamp",
+                &g_cis_pos,
+                20261126,
+                1,
+                7,
+                1.0,
+                MutationKind::NeuralCis,
+                false,
+                3,
+                "7511398f792dce8b723a815c38fb8cf5f79d3853a5d4cbe58bd11fddb5ae59fd",
+            ),
+            (
+                "g16_dup_fallback",
+                &g16,
+                20261126,
+                2,
+                7,
+                1.0,
+                MutationKind::SomaticPoint,
+                true,
+                16,
+                "2d9b07e0ace5cee85abb9b8141409d2907924615e958854ea962f92dd52f7d5f",
+            ),
+            (
+                "g2_prune_fallback",
+                &g2,
+                20261126,
+                6,
+                7,
+                1.0,
+                MutationKind::SomaticPoint,
+                true,
+                2,
+                "d727fe24870a7da14f7a3ff902a42fa4d5f294f205e5523ff31c77ceb9712f37",
+            ),
+            (
+                "gmax_somatic_noop_clamp",
+                &g_max,
+                20261126,
+                23,
+                7,
+                1.0,
+                MutationKind::SomaticPoint,
+                false,
+                3,
+                "a2aed31be59180613d165f2195e49badb1bceb94560c989c7f9ccb2cb6701b95",
+            ),
+        ];
+
+        for &(label, base, seed, tick, child, rate, exp_kind, exp_changed, exp_len, exp_hash) in cases {
+            let mut g_checked = base.clone();
+            let got = mutate_detailed_checked(&mut g_checked, seed, tick, child, rate);
+            assert_eq!(got, (exp_kind, exp_changed), "{label} outcome mismatch");
+            assert_eq!(g_checked.loci.len(), exp_len, "{label} loci.len mismatch");
+            assert_eq!(hash_genome(&g_checked), exp_hash, "{label} golden hash mismatch");
+
+            let mut g_plain = base.clone();
+            let mutated = mutate(&mut g_plain, seed, tick, child, rate);
+            assert_eq!(
+                mutated,
+                exp_kind != MutationKind::None,
+                "{label} mutate() bool mismatch"
+            );
+            assert_eq!(
+                g_plain, g_checked,
+                "{label} mutate() vs mutate_detailed_checked() state mismatch"
+            );
+        }
     }
 }

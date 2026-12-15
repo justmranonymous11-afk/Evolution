@@ -16,6 +16,7 @@
     "banned_hashmap_in_sim",
     "banned_thread_count_dep",
     "banned_magic_propulsion",
+    "banned_direct_propulsion",
     "banned_std_transcendental",
     "banned_geo_mortality_shortcut",
     "banned_direct_sea_write",

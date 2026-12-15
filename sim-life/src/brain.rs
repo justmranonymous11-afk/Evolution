@@ -2037,6 +2037,13 @@ pub struct BrainAndSense {
     pub forebrain: PredictiveForebrain,
     #[serde(default)]
     pub last_sense: LocalSensoryInput,
+    /// Offloaded cold/Stage-C senescence accumulators (wire-persisted via `OrganismWire*`).
+    #[serde(skip)]
+    pub senescence_load_ppm: u64,
+    #[serde(skip)]
+    pub last_senescence_tick: u64,
+    #[serde(skip)]
+    pub senescence_rem: u16,
 }
 
 impl BrainAndSense {
@@ -2045,6 +2052,9 @@ impl BrainAndSense {
         Self {
             forebrain: PredictiveForebrain::from_genome(g),
             last_sense: LocalSensoryInput::default(),
+            senescence_load_ppm: 0,
+            last_senescence_tick: 0,
+            senescence_rem: 0,
         }
     }
 }

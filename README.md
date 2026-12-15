@@ -1,6 +1,7 @@
 # Genesis Engine v2 | Phase A
 
 This Rust workspace contains a headless planetary model, individual-based ecology, a persistent HTTP/WebSocket server and the evidence used to assess Gates 1–3. The original Phase A contract remains open. The gate matrix records failed and unverified criteria alongside passing measurements.
+For live engineering and five-gate certification progress since the initial Phase A baseline, see [docs/PROGRESS_STATUS.md](docs/PROGRESS_STATUS.md).
 
 ## Run the server
 

@@ -209,12 +209,24 @@ impl LandState {
         }
         n
     }
+    #[allow(dead_code)]
     pub(crate) fn step(
         &mut self,
         biomass: &mut i64,
         atp: &mut i64,
         e: &Expression,
         l: &mut Ledger,
+    ) -> (Option<DeathCause>, i64, i64) {
+        self.step_with_options(biomass, atp, e, l, false)
+    }
+
+    pub(crate) fn step_with_options(
+        &mut self,
+        biomass: &mut i64,
+        atp: &mut i64,
+        e: &Expression,
+        l: &mut Ledger,
+        disable_actuators: bool,
     ) -> (Option<DeathCause>, i64, i64) {
         self.age_ticks += 1;
         let exposure = self.surface_area_m2 * 0.25 / self.cell_area_m2;
@@ -289,6 +301,9 @@ impl LandState {
             );
         }
         *atp -= basal;
+        if disable_actuators {
+            return (None, basal, oxidized);
+        }
         let mass = self.water_umol as f64 * KG_PER_WATER_UMOL + *biomass as f64 * 30e-9;
         let mut trial = self.gait.clone();
         let cost = trial.step((2. * e.muscle).min(1.), mass, 0.8, 9.81);
