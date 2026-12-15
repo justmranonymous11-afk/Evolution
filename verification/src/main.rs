@@ -274,6 +274,10 @@ enum Mode {
         causal_fork: bool,
         #[arg(long)]
         save_mid_ckpt: Option<PathBuf>,
+        #[arg(long = "save-ckpt-at")]
+        save_ckpt_at: Vec<String>,
+        #[arg(long)]
+        observe_ids: Option<String>,
         #[arg(long)]
         save_ckpt: Option<PathBuf>,
     },
@@ -2728,6 +2732,8 @@ fn main() -> Result<()> {
             focal_cohort,
             causal_fork,
             save_mid_ckpt,
+            save_ckpt_at,
+            observe_ids,
             save_ckpt,
         } => run_continue_pilot(
             &ckpt,
@@ -2750,6 +2756,8 @@ fn main() -> Result<()> {
             focal_cohort.as_deref(),
             causal_fork,
             save_mid_ckpt.as_deref(),
+            &save_ckpt_at,
+            observe_ids.as_deref(),
             save_ckpt.as_deref(),
         ),
         Mode::Forensics64k {
@@ -11480,12 +11488,224 @@ fn run_1step_matched_probe(w_cur: &World, offset: u64, active_focal: &CausalCoho
     }))
 }
 
+const REPRO_BASE_MASS: i64 = 48;
+
+#[inline]
+fn repro_mass_req(nodes: usize) -> i64 {
+    REPRO_BASE_MASS + sim_life::NODE_MASS * (nodes as i64 - 1).max(0)
+}
+
+#[inline]
+fn is_tier1_eligible(o: &sim_life::Organism) -> bool {
+    o.biomass > 0
+        && o.land.is_none()
+        && !o.sessile_anchored
+        && o.nodes >= 3
+        && o.expr.muscle >= 0.08
+        && o.expr.neural > 0.02
+        && (o.action_vec[0].abs() > 1e-4
+            || o.brain.w_reflex[0].iter().any(|w| w.abs() > 1e-4)
+            || o.brain.w_act[0].iter().any(|w| w.abs() > 1e-4))
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct WakeEpisode {
+    org_id: u64,
+    is_founder: bool,
+    episode_index: u32,
+    wake_tick: u64,
+    encyst_tick_before_wake: u64,
+    cell_at_wake: usize,
+    biomass_at_wake: i64,
+    max_biomass_after_wake: i64,
+    nodes_at_wake: usize,
+    max_nodes_after_wake: usize,
+    min_repro_mass_at_wake: i64,
+    reached_repro_mass: bool,
+    temp_k: f64,
+    wake_par_3d: f64,
+    cell_surface_par: f64,
+    local_h2s_norm: f64,
+    labile_c: i64,
+    pom_c: i64,
+    trigger_par_ready: bool,
+    trigger_h2s_ready: bool,
+    trigger_labile_ready: bool,
+    trigger_pom_ready: bool,
+    trophic_matched_at_wake: bool,
+    expr_photo: f64,
+    expr_chemo: f64,
+    expr_gut: f64,
+    expr_muscle: f64,
+    expr_neural: f64,
+    active_ticks: u64,
+    fixed_at_wake: u64,
+    ingested_at_wake: u64,
+    post_wake_fixed_delta: u64,
+    post_wake_ingested_delta: u64,
+    post_wake_paid_strokes: u64,
+    post_wake_paid_uj: i64,
+    post_wake_cap_denials: u64,
+    post_wake_births: u64,
+    end_tick: u64,
+    end_fate: String,
+}
+
+#[derive(Default)]
+struct WakeLedger {
+    episodes: Vec<WakeEpisode>,
+    open_episodes: BTreeMap<u64, usize>,
+    episode_counts: BTreeMap<u64, u32>,
+}
+
+impl WakeLedger {
+    fn to_json(&self) -> Value {
+        let mut unique_ids = BTreeSet::new();
+        let mut par_ready = 0u64;
+        let mut h2s_ready = 0u64;
+        let mut labile_ready = 0u64;
+        let mut pom_ready = 0u64;
+        let mut par_only = 0u64;
+        let mut h2s_only = 0u64;
+        let mut det_only = 0u64;
+        let mut multi = 0u64;
+        let mut none_matched_post_step = 0u64;
+        let mut trophic_matched_n = 0u64;
+        let mut trophic_mismatched_n = 0u64;
+        let mut reached_repro_n = 0u64;
+        let mut fixed_gain_n = 0u64;
+        let mut ingested_gain_n = 0u64;
+        let mut paid_strokes_ep_n = 0u64;
+        let mut total_active_ticks = 0u64;
+        let mut total_paid_strokes = 0u64;
+        let mut total_paid_uj = 0i64;
+        let mut total_cap_denials = 0u64;
+        let mut total_births = 0u64;
+        let mut wake_biomasses: Vec<i64> = Vec::with_capacity(self.episodes.len());
+        let mut max_biomass_at_wake = 0i64;
+        let mut max_biomass_after_wake = 0i64;
+        let mut fate_counts: BTreeMap<String, u64> = BTreeMap::new();
+
+        for ep in &self.episodes {
+            unique_ids.insert(ep.org_id);
+            if ep.trigger_par_ready {
+                par_ready += 1;
+            }
+            if ep.trigger_h2s_ready {
+                h2s_ready += 1;
+            }
+            if ep.trigger_labile_ready {
+                labile_ready += 1;
+            }
+            if ep.trigger_pom_ready {
+                pom_ready += 1;
+            }
+            let det_ready = ep.trigger_labile_ready || ep.trigger_pom_ready;
+            let k_ready = usize::from(ep.trigger_par_ready)
+                + usize::from(ep.trigger_h2s_ready)
+                + usize::from(det_ready);
+            match k_ready {
+                0 => none_matched_post_step += 1,
+                1 => {
+                    if ep.trigger_par_ready {
+                        par_only += 1;
+                    } else if ep.trigger_h2s_ready {
+                        h2s_only += 1;
+                    } else {
+                        det_only += 1;
+                    }
+                }
+                _ => multi += 1,
+            }
+            if ep.trophic_matched_at_wake {
+                trophic_matched_n += 1;
+            } else {
+                trophic_mismatched_n += 1;
+            }
+            if ep.reached_repro_mass {
+                reached_repro_n += 1;
+            }
+            if ep.post_wake_fixed_delta > 0 {
+                fixed_gain_n += 1;
+            }
+            if ep.post_wake_ingested_delta > 0 {
+                ingested_gain_n += 1;
+            }
+            if ep.post_wake_paid_strokes > 0 {
+                paid_strokes_ep_n += 1;
+            }
+            total_active_ticks += ep.active_ticks;
+            total_paid_strokes += ep.post_wake_paid_strokes;
+            total_paid_uj += ep.post_wake_paid_uj;
+            total_cap_denials += ep.post_wake_cap_denials;
+            total_births += ep.post_wake_births;
+            wake_biomasses.push(ep.biomass_at_wake);
+            max_biomass_at_wake = max_biomass_at_wake.max(ep.biomass_at_wake);
+            max_biomass_after_wake = max_biomass_after_wake.max(ep.max_biomass_after_wake);
+            *fate_counts.entry(ep.end_fate.clone()).or_insert(0) += 1;
+        }
+        wake_biomasses.sort_unstable();
+        let median_biomass_at_wake = if wake_biomasses.is_empty() {
+            None
+        } else {
+            let n = wake_biomasses.len();
+            if n % 2 == 1 {
+                Some(wake_biomasses[n / 2] as f64)
+            } else {
+                Some(0.5 * (wake_biomasses[n / 2 - 1] + wake_biomasses[n / 2]) as f64)
+            }
+        };
+        const MAX_EP_OUT: usize = 2048;
+        let truncated = self.episodes.len() > MAX_EP_OUT;
+        let ep_slice = if truncated {
+            &self.episodes[..MAX_EP_OUT]
+        } else {
+            &self.episodes[..]
+        };
+        json!({
+            "summary": {
+                "total_episodes": self.episodes.len(),
+                "unique_woken_ids": unique_ids.len(),
+                "trigger_counts": {
+                    "par_ready": par_ready,
+                    "h2s_ready": h2s_ready,
+                    "labile_ready": labile_ready,
+                    "pom_ready": pom_ready,
+                    "par_only": par_only,
+                    "h2s_only": h2s_only,
+                    "det_only": det_only,
+                    "multi": multi,
+                    "none_matched_post_step": none_matched_post_step,
+                    "trophic_matched_at_wake": trophic_matched_n,
+                    "trophic_mismatched_at_wake": trophic_mismatched_n,
+                },
+                "median_biomass_at_wake": median_biomass_at_wake,
+                "max_biomass_at_wake": if self.episodes.is_empty() { Value::Null } else { json!(max_biomass_at_wake) },
+                "max_biomass_after_wake": if self.episodes.is_empty() { Value::Null } else { json!(max_biomass_after_wake) },
+                "episodes_reaching_repro_mass": reached_repro_n,
+                "episodes_with_fixed_gain": fixed_gain_n,
+                "episodes_with_ingested_gain": ingested_gain_n,
+                "episodes_with_paid_strokes": paid_strokes_ep_n,
+                "total_post_wake_active_ticks": total_active_ticks,
+                "total_post_wake_paid_strokes": total_paid_strokes,
+                "total_post_wake_paid_uj": total_paid_uj,
+                "total_post_wake_cap_denials": total_cap_denials,
+                "total_post_wake_births": total_births,
+                "fate_counts": fate_counts,
+            },
+            "episodes_truncated": truncated,
+            "episodes": ep_slice,
+        })
+    }
+}
+
 struct CausalCohortAccum {
     founders: BTreeSet<u64>,
     lineage: LineageTracker,
     descendant_ids: BTreeSet<u64>,
     lineage_ids: BTreeSet<u64>,
     ancestry_frac: BTreeMap<u64, f64>,
+    founder_contrib: BTreeMap<u64, BTreeMap<u64, f64>>,
     mixed_parent_descendants: BTreeSet<u64>,
     mixed_parent_descendants_born: u64,
     sorted_lineage_ids: Vec<u64>,
@@ -11497,6 +11717,8 @@ struct CausalCohortAccum {
     founder_paid_uj: i64,
     desc_paid_strokes: u64,
     desc_paid_uj: i64,
+    ever_paid_stroke_ids: BTreeSet<u64>,
+    post_wake_paid_stroke_ids: BTreeSet<u64>,
     founder_deaths_by_cause: BTreeMap<String, u64>,
     desc_deaths_by_cause: BTreeMap<String, u64>,
     founder_assim_delta: i64,
@@ -11525,8 +11747,9 @@ struct CausalCohortAccum {
     woken_ids: BTreeSet<u64>,
     woken_subsequent_parents: BTreeSet<u64>,
     woken_subsequent_births: u64,
+    wake_ledger: WakeLedger,
     pre_pos: Vec<(u64, usize, [f64; 3])>,
-    pre_spore_focal_ids: Vec<u64>,
+    pre_spore_focal: Vec<(u64, u64)>,
 }
 
 impl CausalCohortAccum {
@@ -11534,13 +11757,24 @@ impl CausalCohortAccum {
         let lineage = LineageTracker::new(w0, &founders);
         let mut last_assim = BTreeMap::new();
         let mut ancestry_frac = BTreeMap::new();
+        let mut founder_contrib = BTreeMap::new();
         for &fid in &founders {
             ancestry_frac.insert(fid, 1.0);
+            let mut m = BTreeMap::new();
+            m.insert(fid, 1.0);
+            founder_contrib.insert(fid, m);
         }
         let sorted_lineage_ids: Vec<u64> = founders.iter().copied().collect();
         for o in &w0.life.organisms {
             if founders.contains(&o.id) {
                 last_assim.insert(o.id, (o.fixed + o.ingested) as i64);
+            }
+        }
+        for sp in &w0.life.spores {
+            if founders.contains(&sp.id) {
+                last_assim
+                    .entry(sp.id)
+                    .or_insert((sp.fixed + sp.ingested) as i64);
             }
         }
         Self {
@@ -11549,6 +11783,7 @@ impl CausalCohortAccum {
             lineage,
             descendant_ids: BTreeSet::new(),
             ancestry_frac,
+            founder_contrib,
             mixed_parent_descendants: BTreeSet::new(),
             mixed_parent_descendants_born: 0,
             sorted_lineage_ids,
@@ -11560,6 +11795,8 @@ impl CausalCohortAccum {
             founder_paid_uj: 0,
             desc_paid_strokes: 0,
             desc_paid_uj: 0,
+            ever_paid_stroke_ids: BTreeSet::new(),
+            post_wake_paid_stroke_ids: BTreeSet::new(),
             founder_deaths_by_cause: BTreeMap::new(),
             desc_deaths_by_cause: BTreeMap::new(),
             founder_assim_delta: 0,
@@ -11588,8 +11825,9 @@ impl CausalCohortAccum {
             woken_ids: BTreeSet::new(),
             woken_subsequent_parents: BTreeSet::new(),
             woken_subsequent_births: 0,
+            wake_ledger: WakeLedger::default(),
             pre_pos: Vec::new(),
-            pre_spore_focal_ids: Vec::new(),
+            pre_spore_focal: Vec::new(),
         }
     }
 
@@ -11618,22 +11856,95 @@ impl CausalCohortAccum {
             }
         }
         self.pre_pos.sort_unstable_by_key(|x| x.0);
-        self.pre_spore_focal_ids.clear();
+        self.pre_spore_focal.clear();
         for sp in &w.life.spores {
             if self.lineage_ids.contains(&sp.id) {
-                self.pre_spore_focal_ids.push(sp.id);
+                self.pre_spore_focal.push((sp.id, sp.encyst_tick));
             }
         }
-        self.pre_spore_focal_ids.sort_unstable();
+        self.pre_spore_focal.sort_unstable_by_key(|x| x.0);
     }
 
     fn observe_post_step(&mut self, w: &World) {
-        let check_wakes = !self.pre_spore_focal_ids.is_empty();
-        if check_wakes {
-            for o in &w.life.organisms {
-                if o.biomass > 0 && self.pre_spore_focal_ids.binary_search(&o.id).is_ok() {
+        let env_buf = w.env_buf();
+        let mut newly_woken_this_tick: BTreeSet<u64> = BTreeSet::new();
+        if !self.pre_spore_focal.is_empty() {
+            for (org_idx, o) in w.life.organisms.iter().enumerate() {
+                if o.biomass <= 0 {
+                    continue;
+                }
+                if let Ok(sp_idx) = self.pre_spore_focal.binary_search_by_key(&o.id, |x| x.0) {
+                    let encyst_tick_before_wake = self.pre_spore_focal[sp_idx].1;
                     self.successful_wakes += 1;
                     self.woken_ids.insert(o.id);
+                    newly_woken_this_tick.insert(o.id);
+                    let ep_num = {
+                        let c = self.wake_ledger.episode_counts.entry(o.id).or_insert(0);
+                        *c += 1;
+                        *c
+                    };
+                    let c = o.cell % CELLS;
+                    let env = env_buf[c];
+                    let temp_k = if env.is_vent {
+                        env.vent_temp_k
+                    } else {
+                        env.temperature_k
+                    };
+                    let wake_par_3d = w.life.organism_local_par_3d(org_idx, env_buf);
+                    let labile_c = w.life.labile_detritus(c);
+                    let pom_c = w.life.cell_pom().get(c).copied().unwrap_or(0);
+                    let trigger_par_ready = wake_par_3d >= 0.30;
+                    let trigger_h2s_ready = env.local_h2s_norm >= 0.15;
+                    let trigger_labile_ready = labile_c >= 20;
+                    let trigger_pom_ready = pom_c >= 20;
+                    let trophic_matched_at_wake = (trigger_par_ready && o.expr.photo > 0.05)
+                        || (trigger_h2s_ready && o.expr.chemo > 0.05)
+                        || ((trigger_labile_ready || trigger_pom_ready) && o.expr.gut > 0.05);
+                    let min_req = repro_mass_req(o.nodes);
+                    let ep = WakeEpisode {
+                        org_id: o.id,
+                        is_founder: self.founders.contains(&o.id),
+                        episode_index: ep_num,
+                        wake_tick: w.tick,
+                        encyst_tick_before_wake,
+                        cell_at_wake: c,
+                        biomass_at_wake: o.biomass,
+                        max_biomass_after_wake: o.biomass,
+                        nodes_at_wake: o.nodes,
+                        max_nodes_after_wake: o.nodes,
+                        min_repro_mass_at_wake: min_req,
+                        reached_repro_mass: o.biomass >= min_req,
+                        temp_k,
+                        wake_par_3d,
+                        cell_surface_par: env.par,
+                        local_h2s_norm: env.local_h2s_norm,
+                        labile_c,
+                        pom_c,
+                        trigger_par_ready,
+                        trigger_h2s_ready,
+                        trigger_labile_ready,
+                        trigger_pom_ready,
+                        trophic_matched_at_wake,
+                        expr_photo: o.expr.photo,
+                        expr_chemo: o.expr.chemo,
+                        expr_gut: o.expr.gut,
+                        expr_muscle: o.expr.muscle,
+                        expr_neural: o.expr.neural,
+                        active_ticks: 0,
+                        fixed_at_wake: o.fixed,
+                        ingested_at_wake: o.ingested,
+                        post_wake_fixed_delta: 0,
+                        post_wake_ingested_delta: 0,
+                        post_wake_paid_strokes: 0,
+                        post_wake_paid_uj: 0,
+                        post_wake_cap_denials: 0,
+                        post_wake_births: 0,
+                        end_tick: w.tick,
+                        end_fate: "Active".to_string(),
+                    };
+                    let idx_ep = self.wake_ledger.episodes.len();
+                    self.wake_ledger.episodes.push(ep);
+                    self.wake_ledger.open_episodes.insert(o.id, idx_ep);
                 }
             }
         }
@@ -11646,7 +11957,8 @@ impl CausalCohortAccum {
             };
             let child_frac = if ev.parent_b != 0 { 0.5 * (fa + fb) } else { fa };
             let mut has_woken_parent = false;
-            for p in [ev.parent_a, ev.parent_b] {
+            let mut seen_p = [0u64; 2];
+            for (slot, &p) in [ev.parent_a, ev.parent_b].iter().enumerate() {
                 if p != 0 && self.lineage_ids.contains(&p) {
                     self.unique_reproductive_parents.insert(p);
                     if self.founders.contains(&p) {
@@ -11658,6 +11970,14 @@ impl CausalCohortAccum {
                         self.woken_subsequent_parents.insert(p);
                         has_woken_parent = true;
                     }
+                    if !newly_woken_this_tick.contains(&p)
+                        && (slot == 0 || p != seen_p[0])
+                    {
+                        if let Some(&ep_idx) = self.wake_ledger.open_episodes.get(&p) {
+                            self.wake_ledger.episodes[ep_idx].post_wake_births += 1;
+                        }
+                    }
+                    seen_p[slot] = p;
                 }
             }
             if has_woken_parent {
@@ -11667,6 +11987,21 @@ impl CausalCohortAccum {
             if born_in || child_frac > 0.0 {
                 let stored_frac = if child_frac > 0.0 { child_frac } else { 1.0 };
                 self.ancestry_frac.insert(ev.child_id, stored_frac);
+                let mut child_map: BTreeMap<u64, f64> = BTreeMap::new();
+                let w_parent = if ev.parent_b != 0 { 0.5 } else { 1.0 };
+                for p in [ev.parent_a, ev.parent_b] {
+                    if p != 0 {
+                        if let Some(pm) = self.founder_contrib.get(&p) {
+                            for (&fid, &fval) in pm {
+                                *child_map.entry(fid).or_insert(0.0) += w_parent * fval;
+                            }
+                        }
+                    }
+                }
+                child_map.retain(|_, v| *v > 1.0e-15);
+                if !child_map.is_empty() {
+                    self.founder_contrib.insert(ev.child_id, child_map);
+                }
                 let is_mixed = ev.parent_b != 0
                     && ((fa > 0.0) != (fb > 0.0) || (stored_frac > 0.0 && stored_frac < 1.0 - 1.0e-12));
                 if self.descendant_ids.insert(ev.child_id) {
@@ -11686,29 +12021,56 @@ impl CausalCohortAccum {
             if self.lineage_ids.contains(&cid) {
                 self.unique_cap_denied_candidates.insert(cid);
                 self.total_cap_denied_events += 1;
+                if !newly_woken_this_tick.contains(&cid) {
+                    if let Some(&ep_idx) = self.wake_ledger.open_episodes.get(&cid) {
+                        self.wake_ledger.episodes[ep_idx].post_wake_cap_denials += 1;
+                    }
+                }
             }
         }
         for ev in &w.life.last_step_paid_strokes {
             if ev.paid_uj <= 0 {
                 continue;
             }
-            if self.founders.contains(&ev.org_id) {
+            let in_f = self.founders.contains(&ev.org_id);
+            let in_d = !in_f && self.descendant_ids.contains(&ev.org_id);
+            if in_f {
                 self.founder_paid_strokes += 1;
                 self.founder_paid_uj += ev.paid_uj;
-            } else if self.descendant_ids.contains(&ev.org_id) {
+            } else if in_d {
                 self.desc_paid_strokes += 1;
                 self.desc_paid_uj += ev.paid_uj;
+            }
+            if in_f || in_d {
+                self.ever_paid_stroke_ids.insert(ev.org_id);
+                if self.woken_ids.contains(&ev.org_id) && !newly_woken_this_tick.contains(&ev.org_id)
+                {
+                    self.post_wake_paid_stroke_ids.insert(ev.org_id);
+                }
+                if !newly_woken_this_tick.contains(&ev.org_id) {
+                    if let Some(&ep_idx) = self.wake_ledger.open_episodes.get(&ev.org_id) {
+                        let ep = &mut self.wake_ledger.episodes[ep_idx];
+                        ep.post_wake_paid_strokes += 1;
+                        ep.post_wake_paid_uj += ev.paid_uj;
+                    }
+                }
             }
         }
         for d in &w.last_step_deaths {
             let cause_s = format!("{:?}", d.cause);
             if self.founders.contains(&d.id) {
-                *self.founder_deaths_by_cause.entry(cause_s).or_insert(0) += 1;
+                *self.founder_deaths_by_cause.entry(cause_s.clone()).or_insert(0) += 1;
             } else if self.descendant_ids.contains(&d.id) {
-                *self.desc_deaths_by_cause.entry(cause_s).or_insert(0) += 1;
+                *self.desc_deaths_by_cause.entry(cause_s.clone()).or_insert(0) += 1;
+            }
+            if !newly_woken_this_tick.contains(&d.id) {
+                if let Some(ep_idx) = self.wake_ledger.open_episodes.remove(&d.id) {
+                    let ep = &mut self.wake_ledger.episodes[ep_idx];
+                    ep.end_tick = w.tick;
+                    ep.end_fate = format!("Dead({cause_s})");
+                }
             }
         }
-        let env_buf = w.env_buf();
         let par_grad = w.life.last_par_grad();
         let det_grad = w.life.last_det_grad();
         let dt = sim_life::mechanics::DT;
@@ -11720,6 +12082,22 @@ impl CausalCohortAccum {
             let is_d = !is_f && self.descendant_ids.contains(&o.id);
             if !is_f && !is_d {
                 continue;
+            }
+            if !newly_woken_this_tick.contains(&o.id) {
+                if let Some(&ep_idx) = self.wake_ledger.open_episodes.get(&o.id) {
+                    let ep = &mut self.wake_ledger.episodes[ep_idx];
+                    if w.tick > ep.wake_tick {
+                        ep.active_ticks += 1;
+                    }
+                    ep.max_biomass_after_wake = ep.max_biomass_after_wake.max(o.biomass);
+                    ep.max_nodes_after_wake = ep.max_nodes_after_wake.max(o.nodes);
+                    if o.biomass >= repro_mass_req(o.nodes) {
+                        ep.reached_repro_mass = true;
+                    }
+                    ep.post_wake_fixed_delta = o.fixed.saturating_sub(ep.fixed_at_wake);
+                    ep.post_wake_ingested_delta = o.ingested.saturating_sub(ep.ingested_at_wake);
+                    ep.end_tick = w.tick;
+                }
             }
             let assim_now = (o.fixed + o.ingested) as i64;
             let da = match self.last_assim.insert(o.id, assim_now) {
@@ -11771,6 +12149,17 @@ impl CausalCohortAccum {
                 }
             }
         }
+        for sp in &w.life.spores {
+            if !newly_woken_this_tick.contains(&sp.id) {
+                if let Some(ep_idx) = self.wake_ledger.open_episodes.remove(&sp.id) {
+                    let ep = &mut self.wake_ledger.episodes[ep_idx];
+                    ep.post_wake_fixed_delta = sp.fixed.saturating_sub(ep.fixed_at_wake);
+                    ep.post_wake_ingested_delta = sp.ingested.saturating_sub(ep.ingested_at_wake);
+                    ep.end_tick = w.tick;
+                    ep.end_fate = "ReEncysted".to_string();
+                }
+            }
+        }
     }
 
     fn snapshot_json(&self, w: &World, initial_cohort_tier: Option<usize>) -> Value {
@@ -11778,33 +12167,152 @@ impl CausalCohortAccum {
         let mut living_descendants = 0usize;
         let mut living_desc_ancestry_sum = 0.0f64;
         let mut living_mixed_parent_descendants = 0usize;
+        let mut living_founders_tier1_eligible = 0usize;
+        let mut living_descendants_tier1_eligible = 0usize;
+        let mut living_descendants_ever_paid_stroke = 0usize;
+        let mut living_descendants_paid_stroke_post_wake = 0usize;
+        let mut living_descendants_active_paying_reproductive = 0usize;
+        let mut living_desc_founder_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut living_desc_founder_ancestry: BTreeMap<String, f64> = BTreeMap::new();
+        let mut living_desc_refs: Vec<&sim_life::Organism> = Vec::new();
+        let mut living_founder_refs: Vec<&sim_life::Organism> = Vec::new();
+
         for o in &w.life.organisms {
             if o.biomass <= 0 {
                 continue;
             }
             if self.founders.contains(&o.id) {
                 living_founders += 1;
+                if is_tier1_eligible(o) {
+                    living_founders_tier1_eligible += 1;
+                }
+                living_founder_refs.push(o);
             } else if self.descendant_ids.contains(&o.id) {
                 living_descendants += 1;
                 living_desc_ancestry_sum += self.ancestry_frac.get(&o.id).copied().unwrap_or(1.0);
                 if self.mixed_parent_descendants.contains(&o.id) {
                     living_mixed_parent_descendants += 1;
                 }
+                if is_tier1_eligible(o) {
+                    living_descendants_tier1_eligible += 1;
+                }
+                let paid_ever = self.ever_paid_stroke_ids.contains(&o.id);
+                if paid_ever {
+                    living_descendants_ever_paid_stroke += 1;
+                    if self.unique_desc_parents.contains(&o.id) {
+                        living_descendants_active_paying_reproductive += 1;
+                    }
+                }
+                if self.post_wake_paid_stroke_ids.contains(&o.id) {
+                    living_descendants_paid_stroke_post_wake += 1;
+                }
+                if let Some(fmap) = self.founder_contrib.get(&o.id) {
+                    for (&fid, &fv) in fmap {
+                        if fv > 0.0 {
+                            let fk = fid.to_string();
+                            *living_desc_founder_counts.entry(fk.clone()).or_insert(0) += 1;
+                            *living_desc_founder_ancestry.entry(fk).or_insert(0.0) += fv;
+                        }
+                    }
+                }
+                living_desc_refs.push(o);
             }
         }
+        living_desc_refs.sort_unstable_by_key(|o| o.id);
+        let living_descendants_detail: Vec<Value> = living_desc_refs
+            .iter()
+            .take(64)
+            .map(|o| {
+                let fcontrib: BTreeMap<String, f64> = self
+                    .founder_contrib
+                    .get(&o.id)
+                    .map(|m| m.iter().map(|(&k, &v)| (k.to_string(), v)).collect())
+                    .unwrap_or_default();
+                json!({
+                    "id": o.id,
+                    "is_founder": false,
+                    "cell": o.cell % CELLS,
+                    "birth_tick": o.birth_tick,
+                    "nodes": o.nodes,
+                    "biomass": o.biomass,
+                    "muscle": o.expr.muscle,
+                    "neural": o.expr.neural,
+                    "photo": o.expr.photo,
+                    "chemo": o.expr.chemo,
+                    "gut": o.expr.gut,
+                    "active_speed_ms": o.active_speed_ms,
+                    "ancestry_frac": self.ancestry_frac.get(&o.id).copied().unwrap_or(1.0),
+                    "tier1_eligible": is_tier1_eligible(o),
+                    "ever_paid_stroke": self.ever_paid_stroke_ids.contains(&o.id),
+                    "woken": self.woken_ids.contains(&o.id),
+                    "post_wake_paid_stroke": self.post_wake_paid_stroke_ids.contains(&o.id),
+                    "is_reproductive_parent": self.unique_desc_parents.contains(&o.id),
+                    "founder_contrib": fcontrib,
+                })
+            })
+            .collect();
+
         let mut dormant_founders = 0usize;
         let mut dormant_descendants = 0usize;
         let mut dormant_desc_ancestry_sum = 0.0f64;
+        let mut dormant_desc_founder_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut dormant_desc_founder_ancestry: BTreeMap<String, f64> = BTreeMap::new();
+        let mut dormant_refs: Vec<(bool, &sim_life::DormantSpore)> = Vec::new();
         for sp in &w.life.spores {
             if self.founders.contains(&sp.id) {
                 dormant_founders += 1;
+                dormant_refs.push((true, sp));
             } else if self.descendant_ids.contains(&sp.id) {
                 dormant_descendants += 1;
                 dormant_desc_ancestry_sum += self.ancestry_frac.get(&sp.id).copied().unwrap_or(1.0);
+                if let Some(fmap) = self.founder_contrib.get(&sp.id) {
+                    for (&fid, &fv) in fmap {
+                        if fv > 0.0 {
+                            let fk = fid.to_string();
+                            *dormant_desc_founder_counts.entry(fk.clone()).or_insert(0) += 1;
+                            *dormant_desc_founder_ancestry.entry(fk).or_insert(0.0) += fv;
+                        }
+                    }
+                }
+                dormant_refs.push((false, sp));
             }
         }
+        let dormant_members_detail: Vec<Value> = if self.founders.len() <= 8 || dormant_refs.len() <= 32 {
+            dormant_refs.sort_unstable_by_key(|(_, sp)| sp.id);
+            let env_buf = w.env_buf();
+            dormant_refs
+                .iter()
+                .take(32)
+                .map(|(is_f, sp)| {
+                    let c = sp.cell % CELLS;
+                    let env = env_buf[c];
+                    let temp_k = if env.is_vent {
+                        env.vent_temp_k
+                    } else {
+                        env.temperature_k
+                    };
+                    json!({
+                        "id": sp.id,
+                        "is_founder": is_f,
+                        "cell": c,
+                        "biomass": sp.biomass,
+                        "encyst_tick": sp.encyst_tick,
+                        "senescence_load_ppm": sp.senescence_load_ppm,
+                        "ancestry_frac": self.ancestry_frac.get(&sp.id).copied().unwrap_or(1.0),
+                        "cell_labile": w.life.labile_detritus(c),
+                        "cell_pom": w.life.cell_pom().get(c).copied().unwrap_or(0),
+                        "cell_surface_par": env.par,
+                        "local_h2s_norm": env.local_h2s_norm,
+                        "temp_k": temp_k,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let fc = self.founders.len();
         let fc_f = fc as f64;
+        let founder_ids: Vec<u64> = self.founders.iter().copied().collect();
         let dt = sim_life::mechanics::DT;
         let f_speed = if self.founder_same_cell_steps > 0 {
             self.founder_horiz_flow_rel_disp_m / (self.founder_same_cell_steps as f64 * dt)
@@ -11821,13 +12329,53 @@ impl CausalCohortAccum {
         if let Some(tier) = initial_cohort_tier {
             m.insert("initial_cohort_tier".to_string(), json!(tier));
         }
+        m.insert("founder_ids".to_string(), json!(founder_ids));
         m.insert("founder_count".to_string(), json!(fc));
         m.insert("living_founders".to_string(), json!(living_founders));
+        m.insert("living_founders_tier1_eligible".to_string(), json!(living_founders_tier1_eligible));
         m.insert("dormant_founders".to_string(), json!(dormant_founders));
         m.insert("unique_descendants_born".to_string(), json!(self.descendant_ids.len()));
         m.insert("descendant_births".to_string(), json!(self.descendant_births));
         m.insert("living_descendants".to_string(), json!(living_descendants));
+        m.insert("living_descendants_tier1_eligible".to_string(), json!(living_descendants_tier1_eligible));
+        m.insert("living_descendants_ever_paid_stroke".to_string(), json!(living_descendants_ever_paid_stroke));
+        m.insert("living_descendants_paid_stroke_post_wake".to_string(), json!(living_descendants_paid_stroke_post_wake));
+        m.insert("living_descendants_active_paying_reproductive".to_string(), json!(living_descendants_active_paying_reproductive));
         m.insert("dormant_descendants".to_string(), json!(dormant_descendants));
+        m.insert("living_desc_founder_counts".to_string(), json!(living_desc_founder_counts));
+        m.insert("living_desc_founder_ancestry".to_string(), json!(living_desc_founder_ancestry));
+        m.insert("dormant_desc_founder_counts".to_string(), json!(dormant_desc_founder_counts));
+        m.insert("dormant_desc_founder_ancestry".to_string(), json!(dormant_desc_founder_ancestry));
+        m.insert("living_descendants_detail".to_string(), json!(living_descendants_detail));
+        if self.founders.len() <= 8 {
+            living_founder_refs.sort_unstable_by_key(|o| o.id);
+            let fdetail: Vec<Value> = living_founder_refs
+                .iter()
+                .map(|o| {
+                    json!({
+                        "id": o.id,
+                        "cell": o.cell % CELLS,
+                        "nodes": o.nodes,
+                        "biomass": o.biomass,
+                        "muscle": o.expr.muscle,
+                        "neural": o.expr.neural,
+                        "photo": o.expr.photo,
+                        "chemo": o.expr.chemo,
+                        "gut": o.expr.gut,
+                        "active_speed_ms": o.active_speed_ms,
+                        "tier1_eligible": is_tier1_eligible(o),
+                        "ever_paid_stroke": self.ever_paid_stroke_ids.contains(&o.id),
+                        "woken": self.woken_ids.contains(&o.id),
+                        "post_wake_paid_stroke": self.post_wake_paid_stroke_ids.contains(&o.id),
+                        "is_reproductive_parent": self.unique_founder_parents.contains(&o.id),
+                    })
+                })
+                .collect();
+            m.insert("living_founders_detail".to_string(), json!(fdetail));
+        }
+        if !dormant_members_detail.is_empty() {
+            m.insert("dormant_members_detail".to_string(), json!(dormant_members_detail));
+        }
         m.insert(
             "living_descendants_per_founder".to_string(),
             if fc > 0 { json!(living_descendants as f64 / fc_f) } else { Value::Null },
@@ -11958,6 +12506,263 @@ impl CausalCohortAccum {
     }
 }
 
+fn parse_save_ckpt_at(specs: &[String], extra_ticks: u64) -> Result<BTreeMap<u64, PathBuf>> {
+    let mut map = BTreeMap::new();
+    for raw in specs {
+        let Some((off_s, path_s)) = raw.split_once('=') else {
+            anyhow::bail!("invalid --save-ckpt-at `{raw}` (expected OFFSET=PATH)");
+        };
+        let off: u64 = off_s
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid offset in --save-ckpt-at `{raw}`"))?;
+        ensure!(
+            off > 0 && off <= extra_ticks,
+            "--save-ckpt-at offset {off} out of range 1..={extra_ticks}"
+        );
+        let p = PathBuf::from(path_s.trim());
+        ensure!(
+            !p.as_os_str().is_empty(),
+            "empty path in --save-ckpt-at `{raw}`"
+        );
+        ensure!(
+            !map.contains_key(&off),
+            "duplicate --save-ckpt-at offset {off}"
+        );
+        map.insert(off, p);
+    }
+    Ok(map)
+}
+
+fn parse_observe_ids(spec: Option<&str>) -> Result<BTreeSet<u64>> {
+    let Some(s) = spec else {
+        return Ok(BTreeSet::new());
+    };
+    let trimmed = s.trim();
+    ensure!(!trimmed.is_empty(), "--observe-ids must not be empty");
+    let mut set = BTreeSet::new();
+    for tok in trimmed.split(',') {
+        let t = tok.trim();
+        ensure!(!t.is_empty(), "empty token in --observe-ids `{s}`");
+        let id: u64 = t
+            .parse()
+            .with_context(|| format!("invalid organism id `{t}` in --observe-ids `{s}`"))?;
+        ensure!(id > 0, "--observe-ids contains invalid id 0");
+        set.insert(id);
+    }
+    Ok(set)
+}
+
+fn clean_world_hash(
+    w: &mut World,
+    prev_stroke_tel: bool,
+    prev_eco_ledger: bool,
+) -> Result<String> {
+    let cur_da = w.life.disable_actuator_strokes_diag;
+    let cur_mask = std::mem::replace(
+        &mut w.life.actuator_mask_diag,
+        sim_life::ActuatorMaskDiag::AllOn,
+    );
+    w.life.track_stroke_telemetry = prev_stroke_tel;
+    w.life.track_ecology_ledger = prev_eco_ledger;
+    w.life.disable_actuator_strokes_diag = false;
+    let h = sim(w.hash());
+    w.life.track_stroke_telemetry = true;
+    w.life.track_ecology_ledger = true;
+    w.life.disable_actuator_strokes_diag = cur_da;
+    w.life.actuator_mask_diag = cur_mask;
+    h
+}
+
+fn save_clean_ckpt(
+    w: &mut World,
+    path: &Path,
+    prev_stroke_tel: bool,
+    prev_eco_ledger: bool,
+) -> Result<String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let cur_da = w.life.disable_actuator_strokes_diag;
+    let cur_mask = std::mem::replace(
+        &mut w.life.actuator_mask_diag,
+        sim_life::ActuatorMaskDiag::AllOn,
+    );
+    w.life.track_stroke_telemetry = prev_stroke_tel;
+    w.life.track_ecology_ledger = prev_eco_ledger;
+    w.life.disable_actuator_strokes_diag = false;
+    let packed = pack(w);
+    w.life.track_stroke_telemetry = true;
+    w.life.track_ecology_ledger = true;
+    w.life.disable_actuator_strokes_diag = cur_da;
+    w.life.actuator_mask_diag = cur_mask;
+    let (hash, bytes) = packed?;
+    fs::write(path, bytes)?;
+    Ok(hash)
+}
+
+fn assay_fixed_family(w: &World, obs_acc: &CausalCohortAccum) -> Value {
+    let orgs = &w.life.organisms;
+    let mut obs_idx: Vec<usize> = orgs
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| o.biomass > 0 && obs_acc.lineage_ids.contains(&o.id))
+        .map(|(i, _)| i)
+        .collect();
+    obs_idx.sort_unstable_by_key(|&i| (std::cmp::Reverse(orgs[i].nodes), orgs[i].id));
+    let active_count = obs_idx.len();
+    let tier1_eligible_count = obs_idx
+        .iter()
+        .filter(|&&i| is_tier1_eligible(&orgs[i]))
+        .count();
+    if active_count == 0 {
+        return json!({
+            "tick": w.tick,
+            "active_count": 0,
+            "tier1_eligible_count": 0,
+            "assayed": false,
+        });
+    }
+    obs_idx.truncate(32);
+    let (cc4_d, _) = sim_life::taxis_assay_cohort_opts(
+        orgs,
+        1,
+        &obs_idx,
+        w.seed,
+        1.0,
+        0.04,
+        1.0,
+        1.0,
+        sim_life::TaxisTransferMode::CleanCadence4,
+    );
+    let (rc4_d, _) = sim_life::taxis_assay_cohort_opts(
+        orgs,
+        1,
+        &obs_idx,
+        w.seed,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        sim_life::TaxisTransferMode::GenomeResetCadence4,
+    );
+    let (flat_d, _) = sim_life::taxis_assay_cohort_opts(
+        orgs,
+        1,
+        &obs_idx,
+        w.seed,
+        0.0,
+        0.04,
+        1.0,
+        1.0,
+        sim_life::TaxisTransferMode::CleanCadence4,
+    );
+    let run_rot8 = |eta: f64, mode: sim_life::TaxisTransferMode| -> Value {
+        let mut vr_sum = 0.0f64;
+        let mut g_sum = 0.0f64;
+        let mut min_g = f64::INFINITY;
+        let mut max_g = f64::NEG_INFINITY;
+        let mut pos_n = 0usize;
+        for k in 0..8usize {
+            let s_k = w
+                .seed
+                .wrapping_add((k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let h_off = (k as f64) * std::f64::consts::TAU / 8.0;
+            let (dk, _) = sim_life::taxis_assay_cohort_opts_with_heading_offset(
+                orgs, 1, &obs_idx, s_k, 1.0, eta, 1.0, 1.0, mode, h_off,
+            );
+            vr_sum += dk.v_ratio;
+            g_sum += dk.taxis_gain;
+            if dk.taxis_gain < min_g {
+                min_g = dk.taxis_gain;
+            }
+            if dk.taxis_gain > max_g {
+                max_g = dk.taxis_gain;
+            }
+            if dk.taxis_gain > 0.0 {
+                pos_n += 1;
+            }
+        }
+        json!({
+            "mean_v_ratio": vr_sum / 8.0,
+            "mean_gain": g_sum / 8.0,
+            "min_gain": if min_g.is_finite() { min_g } else { 0.0 },
+            "max_gain": if max_g.is_finite() { max_g } else { 0.0 },
+            "pos_count": pos_n,
+        })
+    };
+    let mut per_organism: Vec<Value> = Vec::with_capacity(obs_idx.len());
+    for &idx in &obs_idx {
+        let o = &orgs[idx];
+        let single = [idx];
+        let (occ4, _) = sim_life::taxis_assay_cohort_opts(
+            orgs,
+            1,
+            &single,
+            w.seed,
+            1.0,
+            0.04,
+            1.0,
+            1.0,
+            sim_life::TaxisTransferMode::CleanCadence4,
+        );
+        let (orc4, _) = sim_life::taxis_assay_cohort_opts(
+            orgs,
+            1,
+            &single,
+            w.seed,
+            1.0,
+            0.0,
+            1.0,
+            1.0,
+            sim_life::TaxisTransferMode::GenomeResetCadence4,
+        );
+        per_organism.push(json!({
+            "id": o.id,
+            "is_founder": obs_acc.founders.contains(&o.id),
+            "cell": o.cell % CELLS,
+            "nodes": o.nodes,
+            "biomass": o.biomass,
+            "muscle": o.expr.muscle,
+            "neural": o.expr.neural,
+            "tier1_eligible": is_tier1_eligible(o),
+            "cc4_v_ratio": occ4.v_ratio,
+            "cc4_gain": occ4.taxis_gain,
+            "rc4_v_ratio": orc4.v_ratio,
+            "rc4_gain": orc4.taxis_gain,
+        }));
+    }
+    json!({
+        "tick": w.tick,
+        "active_count": active_count,
+        "assayed": true,
+        "assayed_count": obs_idx.len(),
+        "tier1_eligible_count": tier1_eligible_count,
+        "clean_cadence4": {
+            "v_ratio": cc4_d.v_ratio,
+            "max_single_v_ratio": cc4_d.max_single_v_ratio,
+            "taxis_gain": cc4_d.taxis_gain,
+            "dx_real": cc4_d.dx_real,
+            "dx_shuf": cc4_d.dx_shuf,
+            "n_tested": cc4_d.n_tested,
+        },
+        "reset_cadence4": {
+            "v_ratio": rc4_d.v_ratio,
+            "max_single_v_ratio": rc4_d.max_single_v_ratio,
+            "taxis_gain": rc4_d.taxis_gain,
+            "dx_real": rc4_d.dx_real,
+            "dx_shuf": rc4_d.dx_shuf,
+            "n_tested": rc4_d.n_tested,
+        },
+        "rotations_8_cc4": run_rot8(0.04, sim_life::TaxisTransferMode::CleanCadence4),
+        "rotations_8_rc4": run_rot8(0.0, sim_life::TaxisTransferMode::GenomeResetCadence4),
+        "flat_field_gain": flat_d.taxis_gain,
+        "per_organism": per_organism,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_continue_pilot(
     ckpt: &Path,
@@ -11980,9 +12785,13 @@ fn run_continue_pilot(
     focal_cohort: Option<&str>,
     causal_fork: bool,
     save_mid_ckpt: Option<&Path>,
+    save_ckpt_at: &[String],
+    observe_ids: Option<&str>,
     save_ckpt: Option<&Path>,
 ) -> Result<()> {
     ensure!(sample_every > 0, "sample_every must be > 0");
+    let save_ckpt_map = parse_save_ckpt_at(save_ckpt_at, extra_ticks)?;
+    let obs_id_set = parse_observe_ids(observe_ids)?;
     let eff_actuator_mode = if let Some(am) = actuator_mode {
         let parsed = FocalActuatorMode::parse(am)?;
         if disable_actuators == Some(true) && parsed != FocalActuatorMode::AllOff {
@@ -12057,6 +12866,8 @@ fn run_continue_pilot(
         init_drift
     );
     let start_blake3_hash = sim(w.hash())?;
+    let start_substep_clamp_count = w.life.total_substep_clamp_count;
+    let start_substep_nonfinite_recoveries = w.life.total_substep_nonfinite_recoveries;
     let prev_stroke_tel = w.life.track_stroke_telemetry;
     let prev_eco_ledger = w.life.track_ecology_ledger;
     w.life.track_stroke_telemetry = true;
@@ -12441,7 +13252,81 @@ fn run_continue_pilot(
         );
         obj.insert("mut_stats".to_string(), mut_stats_json(&w.life.mut_stats));
         obj.insert("window_death_causes".to_string(), json!(window_deaths));
+        obj.insert(
+            "substep_clamp_count".to_string(),
+            json!(w.life.total_substep_clamp_count),
+        );
+        obj.insert(
+            "substep_nonfinite_recoveries".to_string(),
+            json!(w.life.total_substep_nonfinite_recoveries),
+        );
         Ok(Value::Object(obj))
+    };
+
+    let observed_family_initial = if !obs_id_set.is_empty() {
+        let mut init_active = Vec::new();
+        let mut init_dormant = Vec::new();
+        let mut init_details = Vec::new();
+        let env_buf = w.env_buf();
+        for o in &w.life.organisms {
+            if o.biomass > 0 && obs_id_set.contains(&o.id) {
+                init_active.push(o.id);
+                let c = o.cell % CELLS;
+                init_details.push(json!({
+                    "id": o.id,
+                    "state": "active",
+                    "cell": c,
+                    "nodes": o.nodes,
+                    "biomass": o.biomass,
+                    "senescence_load_ppm": o.senescence_load_ppm(),
+                    "cell_labile": w.life.labile_detritus(c),
+                    "cell_pom": w.life.cell_pom().get(c).copied().unwrap_or(0),
+                    "cell_surface_par": env_buf[c].par,
+                    "local_h2s_norm": env_buf[c].local_h2s_norm,
+                }));
+            }
+        }
+        for sp in &w.life.spores {
+            if obs_id_set.contains(&sp.id) {
+                init_dormant.push(sp.id);
+                let c = sp.cell % CELLS;
+                let env = env_buf[c];
+                init_details.push(json!({
+                    "id": sp.id,
+                    "state": "dormant",
+                    "cell": c,
+                    "biomass": sp.biomass,
+                    "encyst_tick": sp.encyst_tick,
+                    "senescence_load_ppm": sp.senescence_load_ppm,
+                    "cell_labile": w.life.labile_detritus(c),
+                    "cell_pom": w.life.cell_pom().get(c).copied().unwrap_or(0),
+                    "cell_surface_par": env.par,
+                    "local_h2s_norm": env.local_h2s_norm,
+                    "temp_k": if env.is_vent { env.vent_temp_k } else { env.temperature_k },
+                }));
+            }
+        }
+        init_active.sort_unstable();
+        init_dormant.sort_unstable();
+        let init_missing: Vec<u64> = obs_id_set
+            .iter()
+            .copied()
+            .filter(|id| !init_active.contains(id) && !init_dormant.contains(id))
+            .collect();
+        Some(json!({
+            "ids": obs_id_set.iter().copied().collect::<Vec<u64>>(),
+            "initial_active_ids": init_active,
+            "initial_dormant_ids": init_dormant,
+            "initial_missing_ids": init_missing,
+            "initial_members": init_details,
+        }))
+    } else {
+        None
+    };
+    let mut observed_family = if !obs_id_set.is_empty() {
+        Some(CausalCohortAccum::new(&w, obs_id_set.clone()))
+    } else {
+        None
     };
 
     let (assay_tier0, assay_founders, swimmer_founders) = if causal_fork {
@@ -12484,6 +13369,12 @@ fn run_continue_pilot(
         world_diag,
         causal_fork_trace,
         matched_1step_probes,
+        intermediate_hashes,
+        observed_family_trace,
+        observed_family_assays,
+        causal_assay,
+        causal_swimmer,
+        observed_family,
     ) = pool.install(
         || -> Result<(
             Vec<Value>,
@@ -12494,6 +13385,12 @@ fn run_continue_pilot(
             WorldDiagObserver,
             Vec<Value>,
             Vec<Value>,
+            BTreeMap<String, String>,
+            Vec<Value>,
+            Vec<Value>,
+            Option<CausalCohortAccum>,
+            Option<CausalCohortAccum>,
+            Option<CausalCohortAccum>,
         )> {
             let mut samples = Vec::new();
             let mut window_deaths: BTreeMap<String, u64> = BTreeMap::new();
@@ -12504,6 +13401,9 @@ fn run_continue_pilot(
             let mut world_diag = WorldDiagObserver::default();
             let mut causal_trace = Vec::new();
             let mut matched_1step_probes = Vec::new();
+            let mut intermediate_hashes: BTreeMap<String, String> = BTreeMap::new();
+            let mut observed_family_trace = Vec::new();
+            let mut observed_family_assays = Vec::new();
             let push_causal_snap = |trace: &mut Vec<Value>,
                                     offset: u64,
                                     w_cur: &World,
@@ -12524,6 +13424,20 @@ fn run_continue_pilot(
                     }));
                 }
             };
+            let push_obs_snap = |trace: &mut Vec<Value>,
+                                 offset: u64,
+                                 w_cur: &World,
+                                 obs_acc: &Option<CausalCohortAccum>| {
+                if let Some(oa) = obs_acc.as_ref() {
+                    trace.push(json!({
+                        "offset": offset,
+                        "tick": w_cur.tick,
+                        "zero_drift": w_cur.ledger.totals() == w_cur.initial,
+                        "pop": w_cur.life.organisms.len(),
+                        "family": oa.snapshot_json(w_cur, None),
+                    }));
+                }
+            };
             samples.push(sample_state(&w, &window_deaths, cum_senescence_deaths)?);
             if causal_fork {
                 push_causal_snap(
@@ -12536,7 +13450,12 @@ fn run_continue_pilot(
                     &causal_swimmer,
                 );
             }
-            const CAUSAL_OFFSETS: [u64; 8] = [1, 8, 256, 1024, 2048, 4096, 6144, 8192];
+            if let Some(obs) = observed_family.as_ref() {
+                push_obs_snap(&mut observed_family_trace, 0, &w, &observed_family);
+                observed_family_assays.push(assay_fixed_family(&w, obs));
+            }
+            const CAUSAL_OFFSETS: [u64; 10] = [1, 8, 256, 1024, 2048, 4096, 6144, 8192, 12288, 16384];
+            const HASH_OFFSETS: [u64; 3] = [4096, 8192, 12288];
             const PROBE_OFFSETS: [u64; 4] = [0, 8, 256, 1024];
             for step_idx in 1..=extra_ticks {
                 if causal_fork && PROBE_OFFSETS.contains(&(step_idx - 1)) {
@@ -12603,6 +13522,9 @@ fn run_continue_pilot(
                 if let Some(cs) = causal_swimmer.as_mut() {
                     cs.observe_pre_step(&w);
                 }
+                if let Some(obs) = observed_family.as_mut() {
+                    obs.observe_pre_step(&w);
+                }
                 sim(w.step())?;
                 hazards.observe_post_step(&w);
                 let active_post_ref = if eff_focal_cohort == "assay" {
@@ -12623,13 +13545,18 @@ fn run_continue_pilot(
                 if let Some(cs) = causal_swimmer.as_mut() {
                     cs.observe_post_step(&w);
                 }
+                if let Some(obs) = observed_family.as_mut() {
+                    obs.observe_post_step(&w);
+                }
                 for d in &w.last_step_deaths {
                     if matches!(d.cause, protocol::DeathCause::Senescence) {
                         cum_senescence_deaths += 1;
                     }
                     *window_deaths.entry(format!("{:?}", d.cause)).or_insert(0) += 1;
                 }
-                if causal_fork && (CAUSAL_OFFSETS.contains(&step_idx) || step_idx == extra_ticks) {
+                let at_causal_offset = CAUSAL_OFFSETS.contains(&step_idx) || step_idx == extra_ticks;
+                let at_sample_offset = step_idx % sample_every == 0 || step_idx == extra_ticks;
+                if causal_fork && at_causal_offset {
                     push_causal_snap(
                         &mut causal_trace,
                         step_idx,
@@ -12640,32 +13567,27 @@ fn run_continue_pilot(
                         &causal_swimmer,
                     );
                 }
+                if observed_family.is_some() && (at_causal_offset || at_sample_offset) {
+                    push_obs_snap(&mut observed_family_trace, step_idx, &w, &observed_family);
+                }
+                if HASH_OFFSETS.contains(&step_idx) && step_idx < extra_ticks {
+                    let h_mid = clean_world_hash(&mut w, prev_stroke_tel, prev_eco_ledger)?;
+                    intermediate_hashes.insert(step_idx.to_string(), h_mid);
+                }
                 if step_idx == 4096 {
                     if let Some(mid_path) = save_mid_ckpt {
-                        if let Some(parent) = mid_path.parent() {
-                            if !parent.as_os_str().is_empty() {
-                                fs::create_dir_all(parent)?;
-                            }
-                        }
-                        let cur_da = w.life.disable_actuator_strokes_diag;
-                        let cur_mask = std::mem::replace(
-                            &mut w.life.actuator_mask_diag,
-                            sim_life::ActuatorMaskDiag::AllOn,
-                        );
-                        w.life.track_stroke_telemetry = prev_stroke_tel;
-                        w.life.track_ecology_ledger = prev_eco_ledger;
-                        w.life.disable_actuator_strokes_diag = false;
-                        let (_hash, bytes) = pack(&w)?;
-                        fs::write(mid_path, bytes)?;
-                        w.life.track_stroke_telemetry = true;
-                        w.life.track_ecology_ledger = true;
-                        w.life.disable_actuator_strokes_diag = cur_da;
-                        w.life.actuator_mask_diag = cur_mask;
+                        let _ = save_clean_ckpt(&mut w, mid_path, prev_stroke_tel, prev_eco_ledger)?;
                     }
                 }
-                if step_idx % sample_every == 0 || step_idx == extra_ticks {
+                if let Some(ckpt_path) = save_ckpt_map.get(&step_idx) {
+                    let _ = save_clean_ckpt(&mut w, ckpt_path, prev_stroke_tel, prev_eco_ledger)?;
+                }
+                if at_sample_offset {
                     samples.push(sample_state(&w, &window_deaths, cum_senescence_deaths)?);
                     window_deaths.clear();
+                    if let Some(obs) = observed_family.as_ref() {
+                        observed_family_assays.push(assay_fixed_family(&w, obs));
+                    }
                 }
             }
             sim(w.audit())?;
@@ -12678,6 +13600,12 @@ fn run_continue_pilot(
                 world_diag,
                 causal_trace,
                 matched_1step_probes,
+                intermediate_hashes,
+                observed_family_trace,
+                observed_family_assays,
+                causal_assay,
+                causal_swimmer,
+                observed_family,
             ))
         },
     )?;
@@ -12687,6 +13615,8 @@ fn run_continue_pilot(
     w.life.disable_actuator_strokes_diag = false;
     w.life.actuator_mask_diag = sim_life::ActuatorMaskDiag::AllOn;
     let end_blake3_hash = sim(w.hash())?;
+    let end_substep_clamp_count = w.life.total_substep_clamp_count;
+    let end_substep_nonfinite_recoveries = w.life.total_substep_nonfinite_recoveries;
 
     if let Some(save_path) = save_ckpt {
         if let Some(parent) = save_path.parent() {
@@ -12787,9 +13717,53 @@ fn run_continue_pilot(
     out_obj.insert("senescence_deaths".to_string(), json!(cum_senescence_deaths));
     out_obj.insert("node_bucket_hazards".to_string(), hazards.to_json());
     out_obj.insert("stage_c1c_world_diag".to_string(), world_diag.to_json(&w));
+    out_obj.insert("intermediate_hashes".to_string(), json!(intermediate_hashes));
+    out_obj.insert(
+        "start_substep_clamp_count".to_string(),
+        json!(start_substep_clamp_count),
+    );
+    out_obj.insert(
+        "end_substep_clamp_count".to_string(),
+        json!(end_substep_clamp_count),
+    );
+    out_obj.insert(
+        "delta_substep_clamp_count".to_string(),
+        json!(end_substep_clamp_count.saturating_sub(start_substep_clamp_count)),
+    );
+    out_obj.insert(
+        "start_substep_nonfinite_recoveries".to_string(),
+        json!(start_substep_nonfinite_recoveries),
+    );
+    out_obj.insert(
+        "end_substep_nonfinite_recoveries".to_string(),
+        json!(end_substep_nonfinite_recoveries),
+    );
+    out_obj.insert(
+        "delta_substep_nonfinite_recoveries".to_string(),
+        json!(end_substep_nonfinite_recoveries.saturating_sub(start_substep_nonfinite_recoveries)),
+    );
     if causal_fork {
         out_obj.insert("causal_fork_trace".to_string(), json!(causal_fork_trace));
         out_obj.insert("matched_1step_probes".to_string(), json!(matched_1step_probes));
+        let active_focal_final = if eff_focal_cohort == "assay" {
+            causal_assay.as_ref()
+        } else {
+            causal_swimmer.as_ref()
+        };
+        if let Some(af) = active_focal_final {
+            out_obj.insert("focal_wake_ledger".to_string(), af.wake_ledger.to_json());
+        }
+    }
+    if let Some(obs_init) = observed_family_initial {
+        out_obj.insert("observed_family_initial".to_string(), obs_init);
+        out_obj.insert("observed_family_trace".to_string(), json!(observed_family_trace));
+        if let Some(obs_acc) = observed_family.as_ref() {
+            out_obj.insert(
+                "observed_family_wake_ledger".to_string(),
+                obs_acc.wake_ledger.to_json(),
+            );
+        }
+        out_obj.insert("observed_family_assays".to_string(), json!(observed_family_assays));
     }
     out_obj.insert("mut_stats".to_string(), mut_stats_json(&w.life.mut_stats));
     out_obj.insert("samples".to_string(), json!(samples));
@@ -17004,5 +17978,213 @@ mod tests {
         assert_eq!(hj["buckets"]["3..5"]["post_t0_born_senescence_count"].as_u64(), Some(1));
         assert_eq!(hj["buckets"]["3..5"]["mean_lifetime_active_ticks_post_t0_born"].as_f64(), Some(1.0));
         assert_eq!(hj["buckets"]["3..5"]["mean_lifetime_dormant_ticks_post_t0_born"].as_f64(), Some(1.0));
+    }
+
+    #[test]
+    fn stage_c1c_persistence_observers_wake_ledger_and_fixed_ids() {
+        let parsed = Args::try_parse_from([
+            "verification",
+            "continue-pilot",
+            "--ckpt",
+            "dummy.gnsz",
+            "--extra-ticks",
+            "16384",
+            "--save-ckpt-at",
+            "12288=C:\\tmp\\ckpt_52288.gnsz",
+            "--save-ckpt-at",
+            "16384=C:\\tmp\\ckpt_56384.gnsz",
+            "--observe-ids",
+            "78372,84733,84799",
+        ])
+        .expect("parse stage-c1c persistence CLI flags");
+        match parsed.mode {
+            Mode::ContinuePilot {
+                extra_ticks,
+                save_ckpt_at,
+                observe_ids,
+                ..
+            } => {
+                let m = parse_save_ckpt_at(&save_ckpt_at, extra_ticks).expect("save_ckpt_at map");
+                assert_eq!(m.get(&12288).map(|p| p.as_path()), Some(Path::new("C:\\tmp\\ckpt_52288.gnsz")));
+                assert_eq!(m.get(&16384).map(|p| p.as_path()), Some(Path::new("C:\\tmp\\ckpt_56384.gnsz")));
+                let ids = parse_observe_ids(observe_ids.as_deref()).expect("observe_ids set");
+                assert_eq!(ids, BTreeSet::from([78372u64, 84733, 84799]));
+            }
+            _ => panic!("expected ContinuePilot"),
+        }
+        assert!(parse_save_ckpt_at(&["0=bad.gnsz".to_string()], 16384).is_err());
+        assert!(parse_save_ckpt_at(&["missing_eq.gnsz".to_string()], 16384).is_err());
+        assert!(parse_save_ckpt_at(&["12288=a.gnsz".to_string(), "12288=b.gnsz".to_string()], 16384).is_err());
+        assert!(parse_observe_ids(Some("78372,abc")).is_err());
+        assert!(parse_observe_ids(Some("")).is_err());
+
+        let mut w = World::new(CANONICAL_SEED).expect("world");
+        let cell = w.life.organisms[0].cell % CELLS;
+        let g = sim_life::development::anguilliform_swimmer_fixture();
+        let tmpl = w.life.organisms[0].clone();
+        w.life.organisms.clear();
+        w.life.spores.clear();
+
+        // Active founder 2001 (tier-1 eligible) + dormant founder 2002 (pre-existing fixed=10, ingested=5).
+        let graph = sim_life::development::develop(&g, 0.25, 0.0);
+        let mut o_f1 = tmpl.clone();
+        o_f1.id = 2001;
+        o_f1.cell = cell;
+        o_f1.nodes = 5.min(graph.nodes.len());
+        o_f1.graph = graph.clone();
+        o_f1.genome = Box::new(g.clone());
+        o_f1.expr.muscle = 0.65;
+        o_f1.expr.neural = 0.55;
+        o_f1.expr.photo = 0.40;
+        o_f1.action_vec = [0.8, 0.0, 0.0, 0.0];
+        o_f1.biomass = 80;
+        o_f1.fixed = 40;
+        o_f1.ingested = 12;
+        assert!(is_tier1_eligible(&o_f1));
+
+        let mut o_f2_proto = o_f1.clone();
+        o_f2_proto.id = 2002;
+        o_f2_proto.nodes = 4.min(graph.nodes.len());
+        o_f2_proto.biomass = 56;
+        o_f2_proto.fixed = 10;
+        o_f2_proto.ingested = 5;
+        o_f2_proto.expr.photo = 0.0;
+        o_f2_proto.expr.gut = 0.25;
+        o_f2_proto.expr.muscle = 0.05; // not tier-1 after wake
+        assert!(!is_tier1_eligible(&o_f2_proto));
+
+        w.life.organisms.push(o_f1.clone());
+        w.life.spores.push(sim_life::DormantSpore {
+            id: 2002,
+            parent: 0,
+            orig_birth_tick: 5,
+            generation: 1,
+            cell,
+            position: o_f2_proto.position,
+            genome: (*o_f2_proto.genome).clone(),
+            biomass: 56,
+            autotrophic_stock: 0.0,
+            encyst_tick: 100,
+            fixed: 10,
+            ingested: 5,
+            oxidized: 0,
+            fermented: 0,
+            second_parent: 0,
+            damage: 0.0,
+            senescence_load_ppm: 0,
+            senescence_rem: 0,
+            last_senescence_tick: 100,
+        });
+
+        let hash_before_assay = w.hash().expect("hash before assay");
+        let founders = BTreeSet::from([2001u64, 2002]);
+        let mut acc = CausalCohortAccum::new(&w, founders);
+        assert_eq!(acc.last_assim.get(&2002).copied(), Some(15));
+        let fixed_a0 = assay_fixed_family(&w, &acc);
+        assert_eq!(fixed_a0["assayed"].as_bool(), Some(true));
+        assert_eq!(fixed_a0["active_count"].as_u64(), Some(1));
+        assert_eq!(fixed_a0["tier1_eligible_count"].as_u64(), Some(1));
+        assert_eq!(w.hash().expect("hash after assay"), hash_before_assay);
+
+        // Set high labile detritus so trigger_labile_ready & trophic_matched_at_wake (gut=0.25) hold on wake.
+        w.life.cell_detritus_mut()[cell] = 100;
+        w.life.cell_labile_mut()[cell] = 45;
+
+        // Tick 200: 2002 wakes from spore bank.
+        w.tick = 200;
+        acc.observe_pre_step(&w);
+        w.life.spores.clear();
+        w.life.organisms.push(o_f2_proto.clone());
+        acc.observe_post_step(&w);
+        assert_eq!(acc.wake_ledger.episodes.len(), 1);
+        assert_eq!(acc.wake_ledger.episodes[0].wake_tick, 200);
+        assert_eq!(acc.wake_ledger.episodes[0].encyst_tick_before_wake, 100);
+        assert!(acc.wake_ledger.episodes[0].trigger_labile_ready);
+        assert!(acc.wake_ledger.episodes[0].trophic_matched_at_wake);
+        assert!(acc.wake_ledger.episodes[0].reached_repro_mass);
+        assert_eq!(acc.wake_ledger.episodes[0].active_ticks, 0);
+
+        // Tick 201: 2002 pays a stroke, gains biomass & ingested, and produces mixed child 2003 with 2001.
+        w.tick = 201;
+        acc.observe_pre_step(&w);
+        w.life.organisms[1].biomass = 64;
+        w.life.organisms[1].ingested = 14;
+        w.life.last_step_paid_strokes.push(sim_life::PaidStrokeEvent {
+            org_id: 2002,
+            paid_uj: 500,
+            nodes: o_f2_proto.nodes as u8,
+            anchored: false,
+            muscle_ge_008: false,
+            neural_gt_002: true,
+            l_drive: true,
+            l_turn: false,
+        });
+        w.life.last_step_births.push(sim_life::BirthLedgerEvent {
+            child_id: 2003,
+            parent_a: 2001,
+            parent_b: 2002,
+            mass_a: 12,
+            mass_b: 12,
+            child_stage1: true,
+            ..Default::default()
+        });
+        let mut o_child = o_f1.clone();
+        o_child.id = 2003;
+        o_child.parent = 2001;
+        o_child.second_parent = 2002;
+        o_child.birth_tick = 201;
+        w.life.organisms.push(o_child);
+        acc.observe_post_step(&w);
+        w.life.last_step_paid_strokes.clear();
+        w.life.last_step_births.clear();
+
+        let snap = acc.snapshot_json(&w, None);
+        assert_eq!(snap["living_founders_tier1_eligible"].as_u64(), Some(1));
+        assert_eq!(snap["living_descendants_tier1_eligible"].as_u64(), Some(1));
+        assert_eq!(snap["living_desc_founder_counts"]["2001"].as_u64(), Some(1));
+        assert_eq!(snap["living_desc_founder_counts"]["2002"].as_u64(), Some(1));
+        assert_eq!(snap["living_desc_founder_ancestry"]["2001"].as_f64(), Some(0.5));
+        assert_eq!(snap["living_desc_founder_ancestry"]["2002"].as_f64(), Some(0.5));
+
+        let wl_mid = acc.wake_ledger.to_json();
+        assert_eq!(wl_mid["summary"]["total_episodes"].as_u64(), Some(1));
+        assert_eq!(wl_mid["summary"]["total_post_wake_active_ticks"].as_u64(), Some(1));
+        assert_eq!(wl_mid["summary"]["total_post_wake_paid_strokes"].as_u64(), Some(1));
+        assert_eq!(wl_mid["summary"]["total_post_wake_births"].as_u64(), Some(1));
+        assert_eq!(wl_mid["episodes"][0]["post_wake_ingested_delta"].as_u64(), Some(9));
+        assert_eq!(wl_mid["episodes"][0]["end_fate"].as_str(), Some("Active"));
+
+        // Tick 202: 2002 re-encysts -> closes episode with ReEncysted.
+        w.tick = 202;
+        acc.observe_pre_step(&w);
+        w.life.organisms.retain(|o| o.id != 2002);
+        w.life.spores.push(sim_life::DormantSpore {
+            id: 2002,
+            parent: 0,
+            orig_birth_tick: 5,
+            generation: 1,
+            cell,
+            position: o_f2_proto.position,
+            genome: (*o_f2_proto.genome).clone(),
+            biomass: 64,
+            autotrophic_stock: 0.0,
+            encyst_tick: 202,
+            fixed: 10,
+            ingested: 14,
+            oxidized: 0,
+            fermented: 0,
+            second_parent: 0,
+            damage: 0.0,
+            senescence_load_ppm: 0,
+            senescence_rem: 0,
+            last_senescence_tick: 202,
+        });
+        acc.observe_post_step(&w);
+        let wl_end = acc.wake_ledger.to_json();
+        assert_eq!(wl_end["episodes"][0]["end_fate"].as_str(), Some("ReEncysted"));
+        assert_eq!(wl_end["episodes"][0]["end_tick"].as_u64(), Some(202));
+        let fixed_a1 = assay_fixed_family(&w, &acc);
+        assert_eq!(fixed_a1["active_count"].as_u64(), Some(2));
+        assert_eq!(fixed_a1["tier1_eligible_count"].as_u64(), Some(2));
     }
 }
