@@ -18,7 +18,7 @@ use sim_geo::{
 };
 use sim_world::{World, CANONICAL_SEED};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     time::Instant,
@@ -257,6 +257,17 @@ enum Mode {
             value_parser = clap::value_parser!(bool)
         )]
         use_stock_dependent_sediment: Option<bool>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        disable_actuators: Option<bool>,
+        #[arg(long, default_value_t = false)]
+        causal_fork: bool,
         #[arg(long)]
         save_ckpt: Option<PathBuf>,
     },
@@ -2028,10 +2039,13 @@ fn main() -> Result<()> {
                                     w.life.track_ecology_ledger = true;
                                     w.patho_clade_log = Some(std::collections::BTreeMap::new());
                                     let mut funnel = D5bFunnelTracker::new(&w);
+                                    let mut hazards = NodeBucketHazardObserver::default();
                                     let mut checkpoints = Vec::new();
                                     let mut senescence_deaths = 0u64;
                                     for t in 1..=ticks {
+                                        hazards.observe_pre_step(&w);
                                         sim(w.step())?;
+                                        hazards.observe_post_step(&w);
                                         senescence_deaths += w
                                             .last_step_deaths
                                             .iter()
@@ -2417,6 +2431,10 @@ fn main() -> Result<()> {
                                             json!(senescence_deaths),
                                         );
                                         obj.insert(
+                                            "node_bucket_hazards".to_string(),
+                                            hazards.to_json(),
+                                        );
+                                        obj.insert(
                                             "mutation_rate".to_string(),
                                             json!(w.life.mutation_rate),
                                         );
@@ -2699,6 +2717,8 @@ fn main() -> Result<()> {
             use_non_interpenetrating_birth,
             use_age_expenditure_senescence,
             use_stock_dependent_sediment,
+            disable_actuators,
+            causal_fork,
             save_ckpt,
         } => run_continue_pilot(
             &ckpt,
@@ -2716,6 +2736,8 @@ fn main() -> Result<()> {
             use_non_interpenetrating_birth,
             use_age_expenditure_senescence,
             use_stock_dependent_sediment,
+            disable_actuators,
+            causal_fork,
             save_ckpt.as_deref(),
         ),
         Mode::Forensics64k {
@@ -3070,6 +3092,7 @@ struct D5bLineageTrack {
     saw_cap_denied_stroke: bool,
     saw_cap_denied_any_stroke: bool,
     had_weight_driven_stroke: bool,
+    had_drive_weight_stroke: bool,
     last_seen_tick: u64,
 }
 
@@ -3379,6 +3402,7 @@ struct D5bFunnelTracker {
     any_paid_stroke_count: usize,
     any_paid_stroke_non_stage3_count: usize,
     rollout_only_paid_stroke_orgs: usize,
+    paid_without_drive_weight_orgs: usize,
     missing_s3_brain_obs: usize,
     paid_stroke_events_total: u64,
     paid_stroke_uj_total: i64,
@@ -3484,6 +3508,7 @@ impl D5bFunnelTracker {
             saw_cap_denied_stroke: false,
             saw_cap_denied_any_stroke: false,
             had_weight_driven_stroke: false,
+            had_drive_weight_stroke: false,
             last_seen_tick: tick,
         }
     }
@@ -3522,6 +3547,7 @@ impl D5bFunnelTracker {
             any_paid_stroke_count: 0,
             any_paid_stroke_non_stage3_count: 0,
             rollout_only_paid_stroke_orgs: 0,
+            paid_without_drive_weight_orgs: 0,
             missing_s3_brain_obs: 0,
             paid_stroke_events_total: 0,
             paid_stroke_uj_total: 0,
@@ -3581,6 +3607,9 @@ impl D5bFunnelTracker {
         }
         if tr.paid_strokes_count > 0 && !tr.had_weight_driven_stroke {
             self.rollout_only_paid_stroke_orgs += 1;
+        }
+        if tr.paid_strokes_count > 0 && !tr.had_drive_weight_stroke {
+            self.paid_without_drive_weight_orgs += 1;
         }
         if tr.first_any_stroke_tick.is_some() && tr.stage4_stroke_tick.is_none() {
             self.any_paid_stroke_non_stage3_count += 1;
@@ -3802,6 +3831,7 @@ impl D5bFunnelTracker {
                 tr.expressed_drive_ever_any |= ev.l_drive;
                 tr.expressed_turn_ever_any |= ev.l_turn;
                 tr.had_weight_driven_stroke |= ev.l_drive || ev.l_turn;
+                tr.had_drive_weight_stroke |= ev.l_drive;
                 if tr.born_post_t0 {
                     self.post_t0_paid_stroke_events += 1;
                     self.post_t0_paid_stroke_uj += ev.paid_uj;
@@ -4310,6 +4340,24 @@ impl D5bFunnelTracker {
             "pred_gate_org_samples": pred_gate_org_samples,
         });
         if let Some(obj) = out.as_object_mut() {
+            obj.insert("strict_stage4_records_cap".to_string(), json!(256usize));
+            obj.insert(
+                "strict_stage4_records_truncated".to_string(),
+                json!(self.strict_stage4_records.len() < self.stage4_count),
+            );
+            obj.insert(
+                "strict_stage4_records_omitted".to_string(),
+                json!(self.stage4_count.saturating_sub(self.strict_stage4_records.len())),
+            );
+            obj.insert("any_paid_records_cap".to_string(), json!(256usize));
+            obj.insert(
+                "any_paid_records_truncated".to_string(),
+                json!(self.any_paid_records.len() < self.any_paid_stroke_count),
+            );
+            obj.insert(
+                "any_paid_records_omitted".to_string(),
+                json!(self.any_paid_stroke_count.saturating_sub(self.any_paid_records.len())),
+            );
             obj.insert("sexual_births_post_t0".to_string(), json!(self.sexual_births_post_t0));
             obj.insert("clonal_births_post_t0".to_string(), json!(self.clonal_births_post_t0));
             obj.insert("mutated_births_post_t0".to_string(), json!(self.mutated_births_post_t0));
@@ -4337,6 +4385,10 @@ impl D5bFunnelTracker {
             obj.insert(
                 "rollout_only_paid_stroke_orgs".to_string(),
                 json!(self.rollout_only_paid_stroke_orgs),
+            );
+            obj.insert(
+                "paid_without_drive_weight_orgs".to_string(),
+                json!(self.paid_without_drive_weight_orgs),
             );
             obj.insert(
                 "true_duplications_s2".to_string(),
@@ -4530,6 +4582,7 @@ fn aggregate_d5b_across_seeds(seed_reports: &[Value]) -> Value {
         "any_post_t0_paid_stroke_events",
         "any_post_t0_paid_stroke_uj",
         "rollout_only_paid_stroke_orgs",
+        "paid_without_drive_weight_orgs",
         "true_duplications_s2",
         "paid_stroke_events_total",
         "paid_stroke_uj_total",
@@ -10860,6 +10913,385 @@ fn run_step0_check(ckpt: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
+#[inline]
+fn hazard_node_bucket_idx(nodes: usize) -> usize {
+    match nodes {
+        0 | 1 => 0,
+        2 => 1,
+        3..=5 => 2,
+        _ => 3,
+    }
+}
+
+/// Read-only four-bin (`1`, `2`, `3..5`, `6+`) active-organism vs dormant-spore exposure & death observer.
+#[derive(Default)]
+struct NodeBucketHazardObserver {
+    org_ticks: [u64; 4],
+    total_deaths: [u64; 4],
+    senescence_deaths: [u64; 4],
+    senescence_age_sum: [u64; 4],
+    deaths_by_cause: [BTreeMap<String, u64>; 4],
+    dormant_spore_ticks: u64,
+    dormant_deaths_total: u64,
+    dormant_senescence_deaths: u64,
+    dormant_deaths_by_cause: BTreeMap<String, u64>,
+    unattributed_deaths: u64,
+    unattributed_deaths_by_cause: BTreeMap<String, u64>,
+    pre_org_meta: Vec<(u64, u8, u64)>,
+    pre_spore_ids: Vec<u64>,
+    born_this_step: Vec<u64>,
+}
+
+impl NodeBucketHazardObserver {
+    fn observe_pre_step(&mut self, w: &World) {
+        self.pre_org_meta.clear();
+        for o in &w.life.organisms {
+            if o.biomass > 0 {
+                let b = hazard_node_bucket_idx(o.nodes);
+                self.org_ticks[b] += 1;
+                self.pre_org_meta.push((o.id, b as u8, o.birth_tick));
+            }
+        }
+        self.pre_spore_ids.clear();
+        for sp in &w.life.spores {
+            self.dormant_spore_ticks += 1;
+            self.pre_spore_ids.push(sp.id);
+        }
+    }
+
+    fn observe_post_step(&mut self, w: &World) {
+        if w.last_step_deaths.is_empty() {
+            return;
+        }
+        self.pre_org_meta.sort_unstable_by_key(|x| x.0);
+        self.pre_spore_ids.sort_unstable();
+        self.born_this_step.clear();
+        for ev in &w.life.last_step_births {
+            self.born_this_step.push(ev.child_id);
+        }
+        self.born_this_step.sort_unstable();
+        for d in &w.last_step_deaths {
+            let cause_s = format!("{:?}", d.cause);
+            if let Ok(pos) = self.pre_org_meta.binary_search_by_key(&d.id, |x| x.0) {
+                let (_id, b_u8, bt) = self.pre_org_meta[pos];
+                let b = usize::from(b_u8);
+                self.total_deaths[b] += 1;
+                *self.deaths_by_cause[b].entry(cause_s).or_insert(0) += 1;
+                if matches!(d.cause, protocol::DeathCause::Senescence) {
+                    self.senescence_deaths[b] += 1;
+                    self.senescence_age_sum[b] += d.tick.saturating_sub(bt);
+                }
+            } else if self.born_this_step.binary_search(&d.id).is_ok() {
+                self.total_deaths[0] += 1;
+                *self.deaths_by_cause[0].entry(cause_s).or_insert(0) += 1;
+                if matches!(d.cause, protocol::DeathCause::Senescence) {
+                    self.senescence_deaths[0] += 1;
+                }
+            } else if self.pre_spore_ids.binary_search(&d.id).is_ok() {
+                self.dormant_deaths_total += 1;
+                *self.dormant_deaths_by_cause.entry(cause_s).or_insert(0) += 1;
+                if matches!(d.cause, protocol::DeathCause::Senescence) {
+                    self.dormant_senescence_deaths += 1;
+                }
+            } else {
+                self.unattributed_deaths += 1;
+                *self.unattributed_deaths_by_cause.entry(cause_s).or_insert(0) += 1;
+            }
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        const BUCKET_NAMES: [&str; 4] = ["1", "2", "3..5", "6+"];
+        let mut buckets = serde_json::Map::new();
+        for b in 0..4 {
+            let ot = self.org_ticks[b];
+            let td = self.total_deaths[b];
+            let sc = self.senescence_deaths[b];
+            let haz_all = if ot > 0 {
+                json!(td as f64 * 10_000.0 / ot as f64)
+            } else {
+                Value::Null
+            };
+            let haz_sen = if ot > 0 {
+                json!(sc as f64 * 10_000.0 / ot as f64)
+            } else {
+                Value::Null
+            };
+            let mean_age = if sc > 0 {
+                json!(self.senescence_age_sum[b] as f64 / sc as f64)
+            } else {
+                Value::Null
+            };
+            buckets.insert(
+                BUCKET_NAMES[b].to_string(),
+                json!({
+                    "org_ticks": ot,
+                    "total_deaths": td,
+                    "hazard_per_10k_org_ticks": haz_all,
+                    "senescence_deaths": sc,
+                    "senescence_hazard_per_10k_org_ticks": haz_sen,
+                    "mean_age_at_senescence_ticks": mean_age,
+                    "deaths_by_cause": self.deaths_by_cause[b],
+                }),
+            );
+        }
+        let spore_haz = if self.dormant_spore_ticks > 0 {
+            json!(self.dormant_deaths_total as f64 * 10_000.0 / self.dormant_spore_ticks as f64)
+        } else {
+            Value::Null
+        };
+        json!({
+            "buckets": Value::Object(buckets),
+            "dormant_spores": {
+                "spore_ticks": self.dormant_spore_ticks,
+                "total_deaths": self.dormant_deaths_total,
+                "hazard_per_10k_spore_ticks": spore_haz,
+                "senescence_deaths": self.dormant_senescence_deaths,
+                "deaths_by_cause": self.dormant_deaths_by_cause,
+            },
+            "unattributed_deaths": self.unattributed_deaths,
+            "unattributed_deaths_by_cause": self.unattributed_deaths_by_cause,
+        })
+    }
+}
+
+struct CausalCohortAccum {
+    founders: BTreeSet<u64>,
+    lineage: LineageTracker,
+    descendant_ids: BTreeSet<u64>,
+    descendant_births: u64,
+    founder_paid_strokes: u64,
+    founder_paid_uj: i64,
+    desc_paid_strokes: u64,
+    desc_paid_uj: i64,
+    founder_deaths_by_cause: BTreeMap<String, u64>,
+    desc_deaths_by_cause: BTreeMap<String, u64>,
+    founder_assim_delta: i64,
+    desc_assim_delta: i64,
+    last_assim: BTreeMap<u64, i64>,
+    founder_horiz_flow_rel_disp_m: f64,
+    founder_total_flow_rel_disp_m: f64,
+    founder_same_cell_steps: u64,
+    founder_cell_crossings: u64,
+    desc_horiz_flow_rel_disp_m: f64,
+    desc_total_flow_rel_disp_m: f64,
+    desc_same_cell_steps: u64,
+    desc_cell_crossings: u64,
+    pre_pos: Vec<(u64, usize, [f64; 3])>,
+}
+
+impl CausalCohortAccum {
+    fn new(w0: &World, founders: BTreeSet<u64>) -> Self {
+        let lineage = LineageTracker::new(w0, &founders);
+        let mut last_assim = BTreeMap::new();
+        for o in &w0.life.organisms {
+            if founders.contains(&o.id) {
+                last_assim.insert(o.id, (o.fixed + o.ingested) as i64);
+            }
+        }
+        Self {
+            founders,
+            lineage,
+            descendant_ids: BTreeSet::new(),
+            descendant_births: 0,
+            founder_paid_strokes: 0,
+            founder_paid_uj: 0,
+            desc_paid_strokes: 0,
+            desc_paid_uj: 0,
+            founder_deaths_by_cause: BTreeMap::new(),
+            desc_deaths_by_cause: BTreeMap::new(),
+            founder_assim_delta: 0,
+            desc_assim_delta: 0,
+            last_assim,
+            founder_horiz_flow_rel_disp_m: 0.0,
+            founder_total_flow_rel_disp_m: 0.0,
+            founder_same_cell_steps: 0,
+            founder_cell_crossings: 0,
+            desc_horiz_flow_rel_disp_m: 0.0,
+            desc_total_flow_rel_disp_m: 0.0,
+            desc_same_cell_steps: 0,
+            desc_cell_crossings: 0,
+            pre_pos: Vec::new(),
+        }
+    }
+
+    fn observe_pre_step(&mut self, w: &World) {
+        self.pre_pos.clear();
+        for o in &w.life.organisms {
+            if o.biomass > 0 && (self.founders.contains(&o.id) || self.descendant_ids.contains(&o.id)) {
+                self.pre_pos.push((o.id, o.cell % CELLS, o.position));
+            }
+        }
+        self.pre_pos.sort_unstable_by_key(|x| x.0);
+    }
+
+    fn observe_post_step(&mut self, w: &World) {
+        for ev in &w.life.last_step_births {
+            if self.lineage.on_birth(ev.child_id, ev.parent_a, ev.parent_b) {
+                if self.descendant_ids.insert(ev.child_id) {
+                    self.last_assim.insert(ev.child_id, 0);
+                }
+                self.descendant_births += 1;
+            }
+        }
+        self.lineage.observe_post_step_abiogenesis(w);
+        for ev in &w.life.last_step_paid_strokes {
+            if ev.paid_uj <= 0 {
+                continue;
+            }
+            if self.founders.contains(&ev.org_id) {
+                self.founder_paid_strokes += 1;
+                self.founder_paid_uj += ev.paid_uj;
+            } else if self.descendant_ids.contains(&ev.org_id) {
+                self.desc_paid_strokes += 1;
+                self.desc_paid_uj += ev.paid_uj;
+            }
+        }
+        for d in &w.last_step_deaths {
+            let cause_s = format!("{:?}", d.cause);
+            if self.founders.contains(&d.id) {
+                *self.founder_deaths_by_cause.entry(cause_s).or_insert(0) += 1;
+            } else if self.descendant_ids.contains(&d.id) {
+                *self.desc_deaths_by_cause.entry(cause_s).or_insert(0) += 1;
+            }
+        }
+        let env_buf = w.env_buf();
+        let dt = sim_life::mechanics::DT;
+        for o in &w.life.organisms {
+            if o.biomass <= 0 {
+                continue;
+            }
+            let is_f = self.founders.contains(&o.id);
+            let is_d = !is_f && self.descendant_ids.contains(&o.id);
+            if !is_f && !is_d {
+                continue;
+            }
+            let assim_now = (o.fixed + o.ingested) as i64;
+            let da = match self.last_assim.insert(o.id, assim_now) {
+                Some(prev) => assim_now - prev,
+                None => {
+                    if is_f {
+                        0
+                    } else {
+                        assim_now
+                    }
+                }
+            };
+            if is_f {
+                self.founder_assim_delta += da;
+            } else {
+                self.desc_assim_delta += da;
+            }
+            if let Ok(pos) = self.pre_pos.binary_search_by_key(&o.id, |x| x.0) {
+                let (_id, c0, p0) = self.pre_pos[pos];
+                let c1 = o.cell % CELLS;
+                if c1 == c0 {
+                    let u = env_buf[c0].current_uv;
+                    let dx = (o.position[0] - p0[0]) - u[0] * dt;
+                    let dy = (o.position[1] - p0[1]) - u[1] * dt;
+                    let dz = o.position[2] - p0[2];
+                    let h_disp = (dx * dx + dy * dy).sqrt();
+                    let t_disp = (dx * dx + dy * dy + dz * dz).sqrt();
+                    if is_f {
+                        self.founder_horiz_flow_rel_disp_m += h_disp;
+                        self.founder_total_flow_rel_disp_m += t_disp;
+                        self.founder_same_cell_steps += 1;
+                    } else {
+                        self.desc_horiz_flow_rel_disp_m += h_disp;
+                        self.desc_total_flow_rel_disp_m += t_disp;
+                        self.desc_same_cell_steps += 1;
+                    }
+                } else if is_f {
+                    self.founder_cell_crossings += 1;
+                } else {
+                    self.desc_cell_crossings += 1;
+                }
+            }
+        }
+    }
+
+    fn snapshot_json(&self, w: &World, initial_cohort_tier: Option<usize>) -> Value {
+        let mut living_founders = 0usize;
+        let mut living_descendants = 0usize;
+        for o in &w.life.organisms {
+            if o.biomass <= 0 {
+                continue;
+            }
+            if self.founders.contains(&o.id) {
+                living_founders += 1;
+            } else if self.descendant_ids.contains(&o.id) {
+                living_descendants += 1;
+            }
+        }
+        let mut dormant_founders = 0usize;
+        let mut dormant_descendants = 0usize;
+        for sp in &w.life.spores {
+            if self.founders.contains(&sp.id) {
+                dormant_founders += 1;
+            } else if self.descendant_ids.contains(&sp.id) {
+                dormant_descendants += 1;
+            }
+        }
+        let fc = self.founders.len();
+        let fc_f = fc as f64;
+        let dt = sim_life::mechanics::DT;
+        let f_speed = if self.founder_same_cell_steps > 0 {
+            self.founder_horiz_flow_rel_disp_m / (self.founder_same_cell_steps as f64 * dt)
+        } else {
+            0.0
+        };
+        let d_speed = if self.desc_same_cell_steps > 0 {
+            self.desc_horiz_flow_rel_disp_m / (self.desc_same_cell_steps as f64 * dt)
+        } else {
+            0.0
+        };
+        let mut m = serde_json::Map::new();
+        if let Some(tier) = initial_cohort_tier {
+            m.insert("initial_cohort_tier".to_string(), json!(tier));
+        }
+        m.insert("founder_count".to_string(), json!(fc));
+        m.insert("living_founders".to_string(), json!(living_founders));
+        m.insert("dormant_founders".to_string(), json!(dormant_founders));
+        m.insert("unique_descendants_born".to_string(), json!(self.descendant_ids.len()));
+        m.insert("descendant_births".to_string(), json!(self.descendant_births));
+        m.insert("living_descendants".to_string(), json!(living_descendants));
+        m.insert("dormant_descendants".to_string(), json!(dormant_descendants));
+        m.insert(
+            "living_descendants_per_founder".to_string(),
+            if fc > 0 { json!(living_descendants as f64 / fc_f) } else { Value::Null },
+        );
+        m.insert(
+            "living_total_per_founder".to_string(),
+            if fc > 0 {
+                json!((living_founders + living_descendants) as f64 / fc_f)
+            } else {
+                Value::Null
+            },
+        );
+        m.insert(
+            "dormant_descendants_per_founder".to_string(),
+            if fc > 0 { json!(dormant_descendants as f64 / fc_f) } else { Value::Null },
+        );
+        m.insert("founder_paid_strokes".to_string(), json!(self.founder_paid_strokes));
+        m.insert("founder_paid_uj".to_string(), json!(self.founder_paid_uj));
+        m.insert("desc_paid_strokes".to_string(), json!(self.desc_paid_strokes));
+        m.insert("desc_paid_uj".to_string(), json!(self.desc_paid_uj));
+        m.insert("founder_assim_delta".to_string(), json!(self.founder_assim_delta));
+        m.insert("desc_assim_delta".to_string(), json!(self.desc_assim_delta));
+        m.insert("founder_horiz_flow_rel_disp_m".to_string(), json!(self.founder_horiz_flow_rel_disp_m));
+        m.insert("founder_mean_horiz_flow_rel_speed_ms".to_string(), json!(f_speed));
+        m.insert("founder_total_flow_rel_disp_m".to_string(), json!(self.founder_total_flow_rel_disp_m));
+        m.insert("founder_cell_crossings".to_string(), json!(self.founder_cell_crossings));
+        m.insert("desc_horiz_flow_rel_disp_m".to_string(), json!(self.desc_horiz_flow_rel_disp_m));
+        m.insert("desc_mean_horiz_flow_rel_speed_ms".to_string(), json!(d_speed));
+        m.insert("desc_total_flow_rel_disp_m".to_string(), json!(self.desc_total_flow_rel_disp_m));
+        m.insert("desc_cell_crossings".to_string(), json!(self.desc_cell_crossings));
+        m.insert("founder_deaths_by_cause".to_string(), json!(self.founder_deaths_by_cause));
+        m.insert("desc_deaths_by_cause".to_string(), json!(self.desc_deaths_by_cause));
+        Value::Object(m)
+    }
+}
+
 fn run_continue_pilot(
     ckpt: &Path,
     extra_ticks: u64,
@@ -10876,6 +11308,8 @@ fn run_continue_pilot(
     use_non_interpenetrating_birth: Option<bool>,
     use_age_expenditure_senescence: Option<bool>,
     use_stock_dependent_sediment: Option<bool>,
+    disable_actuators: Option<bool>,
+    causal_fork: bool,
     save_ckpt: Option<&Path>,
 ) -> Result<()> {
     ensure!(sample_every > 0, "sample_every must be > 0");
@@ -10907,6 +11341,8 @@ fn run_continue_pilot(
     let eff_stock_sed =
         use_stock_dependent_sediment.unwrap_or(w.life.use_stock_dependent_sediment);
     w.life.set_stage_c_modes(eff_senescence, eff_stock_sed);
+    let eff_disable_actuators = disable_actuators.unwrap_or(false);
+    w.life.disable_actuator_strokes_diag = eff_disable_actuators;
     w.life.track_mutation_stats = true;
     if let Some(mr) = mutation_rate {
         w.life.mutation_rate = mr;
@@ -10918,6 +11354,11 @@ fn run_continue_pilot(
         "initial checkpoint has non-zero drift: {:?}",
         init_drift
     );
+    let start_blake3_hash = sim(w.hash())?;
+    let prev_stroke_tel = w.life.track_stroke_telemetry;
+    let prev_eco_ledger = w.life.track_ecology_ledger;
+    w.life.track_stroke_telemetry = true;
+    w.life.track_ecology_ledger = true;
 
     let start_tick = w.tick;
     let end_tick = start_tick + extra_ticks;
@@ -11299,22 +11740,123 @@ fn run_continue_pilot(
         Ok(Value::Object(obj))
     };
 
+    let (assay_tier0, assay_founders, swimmer_founders) = if causal_fork {
+        let orgs0 = &w.life.organisms;
+        let (tier0, idx0) = sim_life::select_taxis_cohort_indices(orgs0);
+        let assay_f: BTreeSet<u64> = idx0
+            .iter()
+            .filter_map(|&i| orgs0.get(i).filter(|o| o.biomass > 0).map(|o| o.id))
+            .collect();
+        let swimmer_f: BTreeSet<u64> = orgs0
+            .iter()
+            .filter(|o| o.biomass > 0 && o.active_speed_ms > 0.002)
+            .map(|o| o.id)
+            .collect();
+        (tier0, assay_f, swimmer_f)
+    } else {
+        (0usize, BTreeSet::new(), BTreeSet::new())
+    };
+    let mut causal_assay = if causal_fork {
+        Some(CausalCohortAccum::new(&w, assay_founders))
+    } else {
+        None
+    };
+    let mut causal_swimmer = if causal_fork {
+        Some(CausalCohortAccum::new(&w, swimmer_founders))
+    } else {
+        None
+    };
+
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(8)
         .stack_size(8 * 1024 * 1024)
         .build()?;
-    let (samples, cum_senescence_deaths) = pool.install(|| -> Result<(Vec<Value>, u64)> {
+    let (
+        samples,
+        cum_senescence_deaths,
+        world_paid_strokes_total,
+        world_paid_stroke_uj_total,
+        hazards,
+        causal_fork_trace,
+    ) = pool.install(|| -> Result<(Vec<Value>, u64, u64, i64, NodeBucketHazardObserver, Vec<Value>)> {
         let mut samples = Vec::new();
         let mut window_deaths: BTreeMap<String, u64> = BTreeMap::new();
         let mut cum_senescence_deaths = 0u64;
+        let mut world_paid_strokes_total = 0u64;
+        let mut world_paid_stroke_uj_total = 0i64;
+        let mut hazards = NodeBucketHazardObserver::default();
+        let mut causal_trace = Vec::new();
+        let push_causal_snap = |trace: &mut Vec<Value>,
+                                offset: u64,
+                                w_cur: &World,
+                                strokes_tot: u64,
+                                uj_tot: i64,
+                                c_a: &Option<CausalCohortAccum>,
+                                c_s: &Option<CausalCohortAccum>| {
+            if let (Some(ca), Some(cs)) = (c_a.as_ref(), c_s.as_ref()) {
+                trace.push(json!({
+                    "offset": offset,
+                    "tick": w_cur.tick,
+                    "zero_drift": w_cur.ledger.totals() == w_cur.initial,
+                    "pop": w_cur.life.organisms.len(),
+                    "world_paid_strokes_total": strokes_tot,
+                    "world_paid_stroke_uj_total": uj_tot,
+                    "assay": ca.snapshot_json(w_cur, Some(assay_tier0)),
+                    "swimmer": cs.snapshot_json(w_cur, None),
+                }));
+            }
+        };
         samples.push(sample_state(&w, &window_deaths, cum_senescence_deaths)?);
+        if causal_fork {
+            push_causal_snap(
+                &mut causal_trace,
+                0,
+                &w,
+                world_paid_strokes_total,
+                world_paid_stroke_uj_total,
+                &causal_assay,
+                &causal_swimmer,
+            );
+        }
+        const CAUSAL_OFFSETS: [u64; 6] = [1, 8, 256, 1024, 4096, 8192];
         for step_idx in 1..=extra_ticks {
+            hazards.observe_pre_step(&w);
+            if let Some(ca) = causal_assay.as_mut() {
+                ca.observe_pre_step(&w);
+            }
+            if let Some(cs) = causal_swimmer.as_mut() {
+                cs.observe_pre_step(&w);
+            }
             sim(w.step())?;
+            hazards.observe_post_step(&w);
+            for ev in &w.life.last_step_paid_strokes {
+                if ev.paid_uj > 0 {
+                    world_paid_strokes_total += 1;
+                    world_paid_stroke_uj_total += ev.paid_uj;
+                }
+            }
+            if let Some(ca) = causal_assay.as_mut() {
+                ca.observe_post_step(&w);
+            }
+            if let Some(cs) = causal_swimmer.as_mut() {
+                cs.observe_post_step(&w);
+            }
             for d in &w.last_step_deaths {
                 if matches!(d.cause, protocol::DeathCause::Senescence) {
                     cum_senescence_deaths += 1;
                 }
                 *window_deaths.entry(format!("{:?}", d.cause)).or_insert(0) += 1;
+            }
+            if causal_fork && (CAUSAL_OFFSETS.contains(&step_idx) || step_idx == extra_ticks) {
+                push_causal_snap(
+                    &mut causal_trace,
+                    step_idx,
+                    &w,
+                    world_paid_strokes_total,
+                    world_paid_stroke_uj_total,
+                    &causal_assay,
+                    &causal_swimmer,
+                );
             }
             if step_idx % sample_every == 0 || step_idx == extra_ticks {
                 samples.push(sample_state(&w, &window_deaths, cum_senescence_deaths)?);
@@ -11322,8 +11864,19 @@ fn run_continue_pilot(
             }
         }
         sim(w.audit())?;
-        Ok((samples, cum_senescence_deaths))
+        Ok((
+            samples,
+            cum_senescence_deaths,
+            world_paid_strokes_total,
+            world_paid_stroke_uj_total,
+            hazards,
+            causal_trace,
+        ))
     })?;
+
+    w.life.track_stroke_telemetry = prev_stroke_tel;
+    w.life.track_ecology_ledger = prev_eco_ledger;
+    let end_blake3_hash = sim(w.hash())?;
 
     if let Some(save_path) = save_ckpt {
         if let Some(parent) = save_path.parent() {
@@ -11339,6 +11892,11 @@ fn run_continue_pilot(
     out_obj.insert("seed".to_string(), json!(w.seed));
     out_obj.insert("start_tick".to_string(), json!(start_tick));
     out_obj.insert("end_tick".to_string(), json!(end_tick));
+    out_obj.insert("start_blake3_hash".to_string(), json!(start_blake3_hash));
+    out_obj.insert("end_blake3_hash".to_string(), json!(end_blake3_hash));
+    out_obj.insert("effective_disable_actuators".to_string(), json!(eff_disable_actuators));
+    out_obj.insert("world_paid_strokes_total".to_string(), json!(world_paid_strokes_total));
+    out_obj.insert("world_paid_stroke_uj_total".to_string(), json!(world_paid_stroke_uj_total));
     out_obj.insert("mutation_rate".to_string(), json!(w.life.mutation_rate));
     out_obj.insert(
         "effective_enable_intralocus_recomb".to_string(),
@@ -11409,6 +11967,10 @@ fn run_continue_pilot(
     out_obj.insert("buried_detritus_total".to_string(), json!(buried_detritus_final));
     out_obj.insert("birth_placement_denied".to_string(), json!(w.life.birth_placement_denied));
     out_obj.insert("senescence_deaths".to_string(), json!(cum_senescence_deaths));
+    out_obj.insert("node_bucket_hazards".to_string(), hazards.to_json());
+    if causal_fork {
+        out_obj.insert("causal_fork_trace".to_string(), json!(causal_fork_trace));
+    }
     out_obj.insert("mut_stats".to_string(), mut_stats_json(&w.life.mut_stats));
     out_obj.insert("samples".to_string(), json!(samples));
     let out = Value::Object(out_obj);
@@ -15229,9 +15791,227 @@ mod tests {
             out["any_paid_outcomes"]["reproduced_after_stroke_count"].as_u64(),
             Some(1)
         );
+        assert_eq!(out["any_paid_outcomes"]["saw_cap_denied_stroke_count"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn stage_c1b_observers_attribute_hazards_and_disclosure() {
+        let args_omit = Args::try_parse_from(["verification", "continue-pilot", "--ckpt", "dummy.gnsz"])
+            .expect("omit disable-actuators");
+        match args_omit.mode {
+            Mode::ContinuePilot {
+                disable_actuators,
+                causal_fork,
+                ..
+            } => {
+                assert_eq!(disable_actuators, None);
+                assert!(!causal_fork);
+            }
+            _ => panic!("expected ContinuePilot"),
+        }
+        for (argv, exp_da, exp_cf) in [
+            (
+                vec!["verification", "continue-pilot", "--ckpt", "dummy.gnsz", "--disable-actuators"],
+                Some(true),
+                false,
+            ),
+            (
+                vec![
+                    "verification",
+                    "continue-pilot",
+                    "--ckpt",
+                    "dummy.gnsz",
+                    "--disable-actuators=true",
+                    "--causal-fork",
+                ],
+                Some(true),
+                true,
+            ),
+            (
+                vec![
+                    "verification",
+                    "continue-pilot",
+                    "--ckpt",
+                    "dummy.gnsz",
+                    "--disable-actuators=false",
+                ],
+                Some(false),
+                false,
+            ),
+        ] {
+            let parsed = Args::try_parse_from(argv).expect("parse continue-pilot actuator flags");
+            match parsed.mode {
+                Mode::ContinuePilot {
+                    disable_actuators,
+                    causal_fork,
+                    ..
+                } => {
+                    assert_eq!(disable_actuators, exp_da);
+                    assert_eq!(causal_fork, exp_cf);
+                }
+                _ => panic!("expected ContinuePilot"),
+            }
+        }
+
+        let mut w = World::new(CANONICAL_SEED).expect("world");
+        let template = w.life.organisms[0].clone();
+        let cell = template.cell;
+        let mut org_6p = template.clone();
+        org_6p.id = 9001;
+        org_6p.nodes = 6;
+        org_6p.birth_tick = 10;
+        org_6p.biomass = 200;
+        w.life.organisms = vec![org_6p];
+        w.life.spores.push(sim_life::DormantSpore {
+            id: 9002,
+            parent: 9001,
+            orig_birth_tick: 5,
+            generation: 2,
+            cell,
+            position: template.position,
+            genome: (*template.genome).clone(),
+            biomass: 40,
+            autotrophic_stock: 0.0,
+            encyst_tick: 15,
+            fixed: 0,
+            ingested: 0,
+            oxidized: 0,
+            fermented: 0,
+            second_parent: 0,
+            damage: 0.0,
+            senescence_load_ppm: 0,
+            senescence_rem: 0,
+            last_senescence_tick: 15,
+        });
+
+        let mut haz = NodeBucketHazardObserver::default();
+        haz.observe_pre_step(&w);
+        w.last_step_deaths.clear();
+        w.life.last_step_births.clear();
+        w.life.last_step_births.push(sim_life::BirthLedgerEvent {
+            child_id: 9003,
+            parent_a: 9001,
+            parent_b: 0,
+            mass_a: 16,
+            mass_b: 0,
+            child_stage1: true,
+            ..Default::default()
+        });
+        w.last_step_deaths.push(sim_life::DeathRecord {
+            tick: 110,
+            id: 9001,
+            cell,
+            cause: protocol::DeathCause::Senescence,
+            biomass: 200,
+            mineral_fraction: 0.0,
+            fossil: template.fossil_summary(110, false),
+            fixed: 10,
+            ingested: 0,
+            oxidized: 0,
+            fermented: 0,
+        });
+        w.last_step_deaths.push(sim_life::DeathRecord {
+            tick: 110,
+            id: 9002,
+            cell,
+            cause: protocol::DeathCause::Senescence,
+            biomass: 40,
+            mineral_fraction: 0.0,
+            fossil: template.fossil_summary(110, false),
+            fixed: 0,
+            ingested: 0,
+            oxidized: 0,
+            fermented: 0,
+        });
+        w.last_step_deaths.push(sim_life::DeathRecord {
+            tick: 110,
+            id: 9003,
+            cell,
+            cause: protocol::DeathCause::AtpStarvation,
+            biomass: 16,
+            mineral_fraction: 0.0,
+            fossil: template.fossil_summary(110, false),
+            fixed: 0,
+            ingested: 0,
+            oxidized: 0,
+            fermented: 0,
+        });
+        w.last_step_deaths.push(sim_life::DeathRecord {
+            tick: 110,
+            id: 99999,
+            cell,
+            cause: protocol::DeathCause::Thermal,
+            biomass: 10,
+            mineral_fraction: 0.0,
+            fossil: template.fossil_summary(110, false),
+            fixed: 0,
+            ingested: 0,
+            oxidized: 0,
+            fermented: 0,
+        });
+        haz.observe_post_step(&w);
+        let hj = haz.to_json();
+        assert_eq!(hj["buckets"]["6+"]["org_ticks"].as_u64(), Some(1));
+        assert_eq!(hj["buckets"]["6+"]["senescence_deaths"].as_u64(), Some(1));
         assert_eq!(
-            out["any_paid_outcomes"]["saw_cap_denied_stroke_count"].as_u64(),
+            hj["buckets"]["6+"]["mean_age_at_senescence_ticks"].as_f64(),
+            Some(100.0)
+        );
+        assert!(hj["buckets"]["2"]["hazard_per_10k_org_ticks"].is_null());
+        assert!(hj["buckets"]["3..5"]["hazard_per_10k_org_ticks"].is_null());
+        assert_eq!(hj["buckets"]["1"]["total_deaths"].as_u64(), Some(1));
+        assert_eq!(
+            hj["buckets"]["1"]["deaths_by_cause"]["AtpStarvation"].as_u64(),
             Some(1)
         );
+        assert!(hj["buckets"]["1"]["hazard_per_10k_org_ticks"].is_null());
+        assert_eq!(hj["dormant_spores"]["spore_ticks"].as_u64(), Some(1));
+        assert_eq!(hj["dormant_spores"]["total_deaths"].as_u64(), Some(1));
+        assert_eq!(hj["dormant_spores"]["senescence_deaths"].as_u64(), Some(1));
+        assert_eq!(hj["unattributed_deaths"].as_u64(), Some(1));
+
+        // Turn-weight-only paid stroke still increments paid_without_drive_weight_orgs while
+        // leaving rollout_only_paid_stroke_orgs at 0, and truncation flags are disclosed.
+        let mut w_trk = World::new(CANONICAL_SEED).expect("world");
+        w_trk.life.organisms.truncate(1);
+        w_trk.life.organisms[0].id = 501;
+        let t_org = w_trk.life.organisms[0].clone();
+        let mut trk = D5bFunnelTracker::new(&w_trk);
+        w_trk.life.last_step_births.push(sim_life::BirthLedgerEvent {
+            child_id: 502,
+            parent_a: 501,
+            parent_b: 0,
+            mass_a: 16,
+            mass_b: 0,
+            child_stage1: true,
+            ..Default::default()
+        });
+        let mut c502 = t_org.clone();
+        c502.id = 502;
+        c502.parent = 501;
+        c502.nodes = 3;
+        w_trk.life.organisms.push(c502);
+        trk.observe_tick(&w_trk, 1);
+        w_trk.life.last_step_births.clear();
+        w_trk.life.last_step_paid_strokes.push(sim_life::PaidStrokeEvent {
+            org_id: 502,
+            paid_uj: 50,
+            nodes: 3,
+            anchored: false,
+            muscle_ge_008: true,
+            neural_gt_002: true,
+            l_drive: false,
+            l_turn: true,
+        });
+        trk.observe_tick(&w_trk, 2);
+        let f_out = trk.finalize(&w_trk, 2);
+        assert_eq!(f_out["rollout_only_paid_stroke_orgs"].as_u64(), Some(0));
+        assert_eq!(f_out["paid_without_drive_weight_orgs"].as_u64(), Some(1));
+        assert_eq!(f_out["strict_stage4_records_cap"].as_u64(), Some(256));
+        assert_eq!(f_out["strict_stage4_records_truncated"].as_bool(), Some(false));
+        assert_eq!(f_out["strict_stage4_records_omitted"].as_u64(), Some(0));
+        assert_eq!(f_out["any_paid_records_cap"].as_u64(), Some(256));
+        assert_eq!(f_out["any_paid_records_truncated"].as_bool(), Some(false));
+        assert_eq!(f_out["any_paid_records_omitted"].as_u64(), Some(0));
     }
 }
