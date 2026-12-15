@@ -11884,13 +11884,17 @@ impl CausalCohortAccum {
                         *c
                     };
                     let c = o.cell % CELLS;
-                    let env = env_buf[c];
+                    let env = env_buf.get(c).copied().unwrap_or_default();
                     let temp_k = if env.is_vent {
                         env.vent_temp_k
                     } else {
                         env.temperature_k
                     };
-                    let wake_par_3d = w.life.organism_local_par_3d(org_idx, env_buf);
+                    let wake_par_3d = if env_buf.len() == CELLS {
+                        w.life.organism_local_par_3d(org_idx, env_buf)
+                    } else {
+                        0.0
+                    };
                     let labile_c = w.life.labile_detritus(c);
                     let pom_c = w.life.cell_pom().get(c).copied().unwrap_or(0);
                     let trigger_par_ready = wake_par_3d >= 0.30;
@@ -12119,7 +12123,11 @@ impl CausalCohortAccum {
                 let (_id, c0, p0) = self.pre_pos[pos];
                 let c1 = o.cell % CELLS;
                 if c1 == c0 {
-                    let flow = sim_life::local_water_current_3d(&env_buf[c0], p0[2]);
+                    let flow = if let Some(ec) = env_buf.get(c0) {
+                        sim_life::local_water_current_3d(ec, p0[2])
+                    } else {
+                        [0.0; 3]
+                    };
                     let dx = (o.position[0] - p0[0]) - flow[0] * dt;
                     let dy = (o.position[1] - p0[1]) - flow[1] * dt;
                     let dz = o.position[2] - p0[2];
@@ -12285,12 +12293,14 @@ impl CausalCohortAccum {
                 .take(32)
                 .map(|(is_f, sp)| {
                     let c = sp.cell % CELLS;
-                    let env = env_buf[c];
-                    let temp_k = if env.is_vent {
-                        env.vent_temp_k
-                    } else {
-                        env.temperature_k
-                    };
+                    let env_opt = env_buf.get(c).copied();
+                    let temp_k = env_opt.map(|env| {
+                        if env.is_vent {
+                            env.vent_temp_k
+                        } else {
+                            env.temperature_k
+                        }
+                    });
                     json!({
                         "id": sp.id,
                         "is_founder": is_f,
@@ -12301,8 +12311,8 @@ impl CausalCohortAccum {
                         "ancestry_frac": self.ancestry_frac.get(&sp.id).copied().unwrap_or(1.0),
                         "cell_labile": w.life.labile_detritus(c),
                         "cell_pom": w.life.cell_pom().get(c).copied().unwrap_or(0),
-                        "cell_surface_par": env.par,
-                        "local_h2s_norm": env.local_h2s_norm,
+                        "cell_surface_par": env_opt.map(|e| e.par),
+                        "local_h2s_norm": env_opt.map(|e| e.local_h2s_norm),
                         "temp_k": temp_k,
                     })
                 })
@@ -13272,6 +13282,7 @@ fn run_continue_pilot(
             if o.biomass > 0 && obs_id_set.contains(&o.id) {
                 init_active.push(o.id);
                 let c = o.cell % CELLS;
+                let env_opt = env_buf.get(c).copied();
                 init_details.push(json!({
                     "id": o.id,
                     "state": "active",
@@ -13281,8 +13292,8 @@ fn run_continue_pilot(
                     "senescence_load_ppm": o.senescence_load_ppm(),
                     "cell_labile": w.life.labile_detritus(c),
                     "cell_pom": w.life.cell_pom().get(c).copied().unwrap_or(0),
-                    "cell_surface_par": env_buf[c].par,
-                    "local_h2s_norm": env_buf[c].local_h2s_norm,
+                    "cell_surface_par": env_opt.map(|e| e.par),
+                    "local_h2s_norm": env_opt.map(|e| e.local_h2s_norm),
                 }));
             }
         }
@@ -13290,7 +13301,7 @@ fn run_continue_pilot(
             if obs_id_set.contains(&sp.id) {
                 init_dormant.push(sp.id);
                 let c = sp.cell % CELLS;
-                let env = env_buf[c];
+                let env_opt = env_buf.get(c).copied();
                 init_details.push(json!({
                     "id": sp.id,
                     "state": "dormant",
@@ -13300,9 +13311,9 @@ fn run_continue_pilot(
                     "senescence_load_ppm": sp.senescence_load_ppm,
                     "cell_labile": w.life.labile_detritus(c),
                     "cell_pom": w.life.cell_pom().get(c).copied().unwrap_or(0),
-                    "cell_surface_par": env.par,
-                    "local_h2s_norm": env.local_h2s_norm,
-                    "temp_k": if env.is_vent { env.vent_temp_k } else { env.temperature_k },
+                    "cell_surface_par": env_opt.map(|e| e.par),
+                    "local_h2s_norm": env_opt.map(|e| e.local_h2s_norm),
+                    "temp_k": env_opt.map(|env| if env.is_vent { env.vent_temp_k } else { env.temperature_k }),
                 }));
             }
         }
@@ -18186,5 +18197,15 @@ mod tests {
         let fixed_a1 = assay_fixed_family(&w, &acc);
         assert_eq!(fixed_a1["active_count"].as_u64(), Some(2));
         assert_eq!(fixed_a1["tier1_eligible_count"].as_u64(), Some(2));
+
+        // Verify freshly unpacked World (with empty #[serde(skip)] env_buf) never panics on snapshot_json.
+        let w_clean = World::new(CANONICAL_SEED).expect("clean world");
+        let (_h_pk, pk_bytes) = pack(&w_clean).expect("pack");
+        let mut w_unpacked = unpack_with_provenance(&pk_bytes).expect("unpack").world;
+        assert!(w_unpacked.env_buf().is_empty());
+        w_unpacked.life.spores.push(w.life.spores[0].clone());
+        let snap_unpacked = acc.snapshot_json(&w_unpacked, None);
+        assert_eq!(snap_unpacked["dormant_founders"].as_u64(), Some(1));
+        assert_eq!(snap_unpacked["dormant_members_detail"].as_array().map(|v| v.len()), Some(1));
     }
 }
