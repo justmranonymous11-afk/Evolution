@@ -11616,6 +11616,9 @@ pub mod legacy_v3 {
                 last_step_bite_events: Vec::new(),
                 last_step_birth_placements: Vec::new(),
                 disable_actuator_strokes_diag: false,
+                actuator_mask_diag: ActuatorMaskDiag::AllOn,
+                death_overlap_diag: DeathOverlapDiag::default(),
+                modal_conv_diag: ModalConversionDiag::default(),
                 track_mutation_stats: false,
                 mut_stats: MutationStats::default(),
                 has_land_hint: None,
@@ -12052,6 +12055,9 @@ pub mod legacy_v7 {
                 last_step_bite_events: Vec::new(),
                 last_step_birth_placements: Vec::new(),
                 disable_actuator_strokes_diag: false,
+                actuator_mask_diag: ActuatorMaskDiag::AllOn,
+                death_overlap_diag: DeathOverlapDiag::default(),
+                modal_conv_diag: ModalConversionDiag::default(),
                 track_mutation_stats: false,
                 mut_stats: MutationStats::default(),
                 has_land_hint: None,
@@ -12491,6 +12497,9 @@ pub mod legacy_v5 {
                 last_step_bite_events: Vec::new(),
                 last_step_birth_placements: Vec::new(),
                 disable_actuator_strokes_diag: false,
+                actuator_mask_diag: ActuatorMaskDiag::AllOn,
+                death_overlap_diag: DeathOverlapDiag::default(),
+                modal_conv_diag: ModalConversionDiag::default(),
                 track_mutation_stats: false,
                 mut_stats: MutationStats::default(),
                 has_land_hint: None,
@@ -12949,6 +12958,9 @@ pub mod legacy_v8 {
                 last_step_bite_events: Vec::new(),
                 last_step_birth_placements: Vec::new(),
                 disable_actuator_strokes_diag: false,
+                actuator_mask_diag: ActuatorMaskDiag::AllOn,
+                death_overlap_diag: DeathOverlapDiag::default(),
+                modal_conv_diag: ModalConversionDiag::default(),
                 track_mutation_stats: false,
                 mut_stats: MutationStats::default(),
                 has_land_hint: None,
@@ -13361,6 +13373,9 @@ pub mod legacy_v9 {
                 last_step_bite_events: Vec::new(),
                 last_step_birth_placements: Vec::new(),
                 disable_actuator_strokes_diag: false,
+                actuator_mask_diag: ActuatorMaskDiag::AllOn,
+                death_overlap_diag: DeathOverlapDiag::default(),
+                modal_conv_diag: ModalConversionDiag::default(),
                 track_mutation_stats: false,
                 mut_stats: MutationStats::default(),
                 has_land_hint: None,
@@ -13408,6 +13423,69 @@ impl DetritusMut<'_> {
             *self.grad_dirty = true;
         }
     }
+}
+
+/// Diagnostic-only (`#[serde(skip)]`) actuator suppression mask for Stage-C1c targeted forks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ActuatorMaskDiag {
+    #[default]
+    AllOn,
+    AllOff,
+    SuppressListed(Vec<u64>),
+    AllowOnlyListed(Vec<u64>),
+}
+
+impl ActuatorMaskDiag {
+    #[inline]
+    pub fn new_suppress_listed(mut ids: Vec<u64>) -> Self {
+        ids.sort_unstable();
+        ids.dedup();
+        Self::SuppressListed(ids)
+    }
+
+    #[inline]
+    pub fn new_allow_only_listed(mut ids: Vec<u64>) -> Self {
+        ids.sort_unstable();
+        ids.dedup();
+        Self::AllowOnlyListed(ids)
+    }
+
+    #[inline]
+    pub fn is_suppressed(&self, org_id: u64) -> bool {
+        match self {
+            Self::AllOn => false,
+            Self::AllOff => true,
+            Self::SuppressListed(ids) => ids.binary_search(&org_id).is_ok(),
+            Self::AllowOnlyListed(ids) => ids.binary_search(&org_id).is_err(),
+        }
+    }
+}
+
+/// Read-only concurrent senescence / ATP-starvation eligibility counters (gated on `track_ecology_ledger`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DeathOverlapDiag {
+    pub sen_only_deaths: u64,
+    pub atp_only_deaths: u64,
+    pub concurrent_sen_and_atp_deaths: u64,
+    pub concurrent_sen_and_atp_would_encyst: u64,
+    pub encysted_while_senescent: u64,
+    pub encysted_non_senescent: u64,
+}
+
+/// Read-only benthic modal conversion / rejection counters (gated on `track_ecology_ledger`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ModalConversionDiag {
+    pub modal_created: u64,
+    pub modal_lost: u64,
+    pub anchored_cand_checks: u64,
+    pub rej_active_cap: u64,
+    pub rej_nodes_lt_3: u64,
+    pub rej_muscle_ge_0025: u64,
+    pub rej_photo_lt_035: u64,
+    pub rej_z_gt_015: u64,
+    pub rej_u2_lt_4e4: u64,
+    pub rej_par_lt_025: u64,
+    pub rej_re_seat_lost: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -13875,6 +13953,12 @@ pub struct Life {
     pub last_step_birth_placements: Vec<BirthPlacementEvent>,
     #[serde(skip)]
     pub disable_actuator_strokes_diag: bool,
+    #[serde(skip)]
+    pub actuator_mask_diag: ActuatorMaskDiag,
+    #[serde(skip)]
+    pub death_overlap_diag: DeathOverlapDiag,
+    #[serde(skip)]
+    pub modal_conv_diag: ModalConversionDiag,
     #[serde(skip)]
     pub track_mutation_stats: bool,
     #[serde(skip)]
@@ -14950,6 +15034,9 @@ impl Life {
             last_step_bite_events: Vec::new(),
             last_step_birth_placements: Vec::new(),
             disable_actuator_strokes_diag: false,
+            actuator_mask_diag: ActuatorMaskDiag::AllOn,
+            death_overlap_diag: DeathOverlapDiag::default(),
+            modal_conv_diag: ModalConversionDiag::default(),
             track_mutation_stats: false,
             mut_stats: MutationStats::default(),
             has_land_hint: None,
@@ -15247,6 +15334,16 @@ impl Life {
     #[inline]
     pub fn last_l1_photon_tick(&self) -> Option<u64> {
         self.last_l1_photon_tick
+    }
+
+    #[inline]
+    pub fn last_par_grad(&self) -> &[[f64; 2]] {
+        &self.scratch_par_grad
+    }
+
+    #[inline]
+    pub fn last_det_grad(&self) -> &[[f64; 2]] {
+        &self.scratch_det_grad
     }
 
     #[inline]
@@ -20428,6 +20525,7 @@ impl Life {
             let _span = xpbd_span.entered();
             let track_strokes = self.track_stroke_telemetry;
             let disable_actuators = self.disable_actuator_strokes_diag;
+            let actuator_mask = &self.actuator_mask_diag;
             let n_p1_base = self.organisms.len().div_ceil(PAR_CHUNK_XPBD);
             let n_p1_max = n_p1_base + n_p1_base.min(16);
             let mut pass1_out = std::mem::take(&mut self.scratch_p5_pass1);
@@ -22305,7 +22403,7 @@ impl Life {
                                     (nr, mg)
                                 };
                                 let n_act = o.nodes.min(o.graph.nodes.len()).min(MAX_NODES);
-                                let funded = if disable_actuators {
+                                let funded = if disable_actuators || actuator_mask.is_suppressed(o.id) {
                                     FundedActuation::zero()
                                 } else {
                                     compute_funded_actuation_with_turn(
@@ -25593,6 +25691,8 @@ impl Life {
                         let tz = mask.trailing_zeros() as usize;
                         mask &= mask - 1;
                         let o = &mut self.organisms[base as usize + tz];
+                        let org_suppressed = self.disable_actuator_strokes_diag
+                            || self.actuator_mask_diag.is_suppressed(o.id);
                         let old_bio = o.biomass;
                         let (mut cause, spent, oxidized, state_disp, state_temp, strain_val, gait_phase) = {
                             let Some(state) = &mut o.land else { continue };
@@ -25601,7 +25701,7 @@ impl Life {
                                 &mut o.atp_uj,
                                 &o.expr,
                                 ledger,
-                                self.disable_actuator_strokes_diag,
+                                org_suppressed,
                             );
                             (
                                 c,
@@ -25645,7 +25745,7 @@ impl Life {
                             let gz = cell_env.elevation_m;
                             if gz.is_finite() {
                                 let _xpbd = tracing::trace_span!("xpbd").entered();
-                                let amp = if self.disable_actuator_strokes_diag {
+                                let amp = if org_suppressed {
                                     0.0
                                 } else {
                                     (2.0 * o.expr.muscle).min(1.0)
@@ -30103,6 +30203,8 @@ impl Life {
                 org_idx: usize,
                 kind: OrgTailKind,
                 local_par_3d: f64,
+                sen_elig: bool,
+                atp_fail: bool,
             }
             #[derive(Default)]
             struct OrgSliceOut {
@@ -30492,6 +30594,13 @@ impl Life {
                         o.accrue_active_senescence_to(tick, SENESCENCE_ACTIVE_TICK_S);
                     }
 
+                    let sen_elig = if use_senescence_par {
+                        o.is_senescent()
+                    } else {
+                        o.oxidized + o.fermented > 320
+                    };
+                    let atp_fail = paid < maintenance;
+
                     let cause = if on_land && desiccated {
                         Some(DeathCause::Desiccation)
                     } else if prep.temp < 252.0 || prep.temp > 345.0 {
@@ -30515,6 +30624,8 @@ impl Life {
                             org_idx: i,
                             kind: OrgTailKind::Death(c_ev),
                             local_par_3d: prep.local_par_3d,
+                            sen_elig,
+                            atp_fail,
                         });
                         continue;
                     }
@@ -30535,6 +30646,8 @@ impl Life {
                                 org_idx: i,
                                 kind: OrgTailKind::Stump,
                                 local_par_3d: prep.local_par_3d,
+                                sen_elig: false,
+                                atp_fail: false,
                             });
                         } else if o.nodes < o.graph.nodes.len()
                             && o.biomass > NODE_MASS * (o.nodes as i64 + 1) + 4
@@ -30824,6 +30937,13 @@ impl Life {
                         o_ref.accrue_active_senescence_to(tick, SENESCENCE_ACTIVE_TICK_S);
                     }
 
+                    let sen_elig = if self.use_age_expenditure_senescence {
+                        self.organisms[i].is_senescent()
+                    } else {
+                        self.organisms[i].oxidized + self.organisms[i].fermented > 320
+                    };
+                    let atp_fail = paid < maintenance;
+
                     let cause = if desiccated {
                         Some(DeathCause::Desiccation)
                     } else if prep.temp < 252.0 || prep.temp > 345.0 {
@@ -30849,6 +30969,8 @@ impl Life {
                             org_idx: i,
                             kind: OrgTailKind::Death(c_ev),
                             local_par_3d: prep.local_par_3d,
+                            sen_elig,
+                            atp_fail,
                         });
                         continue;
                     }
@@ -30868,6 +30990,8 @@ impl Life {
                                 org_idx: i,
                                 kind: OrgTailKind::Stump,
                                 local_par_3d: prep.local_par_3d,
+                                sen_elig: false,
+                                atp_fail: false,
                             });
                         } else if self.organisms[i].nodes < self.organisms[i].graph.nodes.len()
                             && self.organisms[i].biomass
@@ -30955,15 +31079,22 @@ impl Life {
                 };
                 match ev.kind {
                     OrgTailKind::Death(mut cause_resolved) => {
+                        let dark_non_photo_specialist = (self.organisms[i].expr.gut > 0.02
+                            || self.organisms[i].expr.chemo > 0.02)
+                            && self.organisms[i].expr.photo < 0.05;
+                        let would_encyst = !on_land
+                            && (temp < 274.0 || (ev.local_par_3d < 0.15 && !dark_non_photo_specialist))
+                            && self.organisms[i].biomass >= 10
+                            && self.spores.len() + new_spores.len() < SPORE_CAP;
                         if matches!(cause_resolved, DeathCause::AtpStarvation) && !on_land {
-                            let dark_non_photo_specialist = (self.organisms[i].expr.gut > 0.02
-                                || self.organisms[i].expr.chemo > 0.02)
-                                && self.organisms[i].expr.photo < 0.05;
-                            let can_encyst = (temp < 274.0
-                                || (ev.local_par_3d < 0.15 && !dark_non_photo_specialist))
-                                && self.organisms[i].biomass >= 10
-                                && self.spores.len() + new_spores.len() < SPORE_CAP;
-                            if can_encyst {
+                            if would_encyst {
+                                if self.track_ecology_ledger {
+                                    if ev.sen_elig {
+                                        self.death_overlap_diag.encysted_while_senescent += 1;
+                                    } else {
+                                        self.death_overlap_diag.encysted_non_senescent += 1;
+                                    }
+                                }
                                 let o = &mut self.organisms[i];
                                 if o.body_water_umol > 0 {
                                     let w = o.body_water_umol;
@@ -31004,6 +31135,18 @@ impl Life {
                                 continue;
                             }
                             cause_resolved = DeathCause::AtpStarvation;
+                        }
+                        if self.track_ecology_ledger {
+                            if ev.sen_elig && ev.atp_fail {
+                                self.death_overlap_diag.concurrent_sen_and_atp_deaths += 1;
+                                if would_encyst {
+                                    self.death_overlap_diag.concurrent_sen_and_atp_would_encyst += 1;
+                                }
+                            } else if ev.sen_elig {
+                                self.death_overlap_diag.sen_only_deaths += 1;
+                            } else if ev.atp_fail {
+                                self.death_overlap_diag.atp_only_deaths += 1;
+                            }
                         }
                         let dead_pos = self.organisms[i].position;
                         let dead_rho = self.organisms[i].carcass_density_kg_m3();
@@ -31861,6 +32004,19 @@ impl Life {
                 }
 
                 // Physical death & dormant spore encystment checks.
+                let sen_elig = if self.use_age_expenditure_senescence {
+                    self.organisms[i].is_senescent()
+                } else {
+                    self.organisms[i].oxidized + self.organisms[i].fermented > 320
+                };
+                let atp_fail = paid < maintenance;
+                let dark_non_photo_specialist = (self.organisms[i].expr.gut > 0.02
+                    || self.organisms[i].expr.chemo > 0.02)
+                    && self.organisms[i].expr.photo < 0.05;
+                let would_encyst = !on_land
+                    && (temp < 274.0 || (local_par_3d < 0.15 && !dark_non_photo_specialist))
+                    && self.organisms[i].biomass >= 10
+                    && self.spores.len() + new_spores.len() < SPORE_CAP;
                 let cause = if on_land && desiccated {
                     Some(DeathCause::Desiccation)
                 } else if temp < 252.0 || temp > 345.0 {
@@ -31874,17 +32030,14 @@ impl Life {
                     {
                         Some(DeathCause::Hypoxia)
                     } else {
-                        // Starving/cold/dark phototroph or undifferentiated basal cell with reserve mass
-                        // can encyst into a dormant spore; dark-habitat heterotrophs (`gut > 0.02`) and
-                        // obligate chemotrophs (`chemo > 0.02`) without photosynthesis only encyst when freezing.
-                        let dark_non_photo_specialist = (self.organisms[i].expr.gut > 0.02
-                            || self.organisms[i].expr.chemo > 0.02)
-                            && self.organisms[i].expr.photo < 0.05;
-                        let can_encyst = !on_land
-                            && (temp < 274.0 || (local_par_3d < 0.15 && !dark_non_photo_specialist))
-                            && self.organisms[i].biomass >= 10
-                            && self.spores.len() + new_spores.len() < SPORE_CAP;
-                        if can_encyst {
+                        if would_encyst {
+                            if self.track_ecology_ledger {
+                                if sen_elig {
+                                    self.death_overlap_diag.encysted_while_senescent += 1;
+                                } else {
+                                    self.death_overlap_diag.encysted_non_senescent += 1;
+                                }
+                            }
                             let o = &mut self.organisms[i];
                             if o.body_water_umol > 0 {
                                 let w = o.body_water_umol;
@@ -31935,6 +32088,18 @@ impl Life {
                 };
 
                 if let Some(cause) = cause {
+                    if self.track_ecology_ledger {
+                        if sen_elig && atp_fail {
+                            self.death_overlap_diag.concurrent_sen_and_atp_deaths += 1;
+                            if would_encyst {
+                                self.death_overlap_diag.concurrent_sen_and_atp_would_encyst += 1;
+                            }
+                        } else if sen_elig {
+                            self.death_overlap_diag.sen_only_deaths += 1;
+                        } else if atp_fail {
+                            self.death_overlap_diag.atp_only_deaths += 1;
+                        }
+                    }
                     let dead_pos = self.organisms[i].position;
                     let dead_rho = self.organisms[i].carcass_density_kg_m3();
                     let bio = self.organisms[i].biomass;
@@ -33443,6 +33608,8 @@ impl Life {
                 .iter()
                 .filter(|o| o.modal_sway.is_some())
                 .count();
+            let track_eco = self.track_ecology_ledger;
+            let mut mdiag = ModalConversionDiag::default();
             for o in &mut self.organisms {
                 let c = o.cell % CELLS;
                 let env = cells[c];
@@ -33454,25 +33621,59 @@ impl Life {
                     {
                         o.modal_sway = None;
                         active_sway = active_sway.saturating_sub(1);
+                        if track_eco {
+                            mdiag.modal_lost += 1;
+                        }
                     }
                     continue;
                 }
+                if !(o.sessile_anchored
+                    && o.land.is_none()
+                    && o.biomass > 0
+                    && env.elevation_m.is_finite()
+                    && env.sea_level_m.is_finite()
+                    && env.elevation_m < env.sea_level_m)
+                {
+                    continue;
+                }
+                if track_eco {
+                    mdiag.anchored_cand_checks += 1;
+                }
                 if active_sway >= 256 {
+                    if track_eco {
+                        mdiag.rej_active_cap += 1;
+                    }
+                    continue;
+                }
+                if o.nodes < 3 {
+                    if track_eco {
+                        mdiag.rej_nodes_lt_3 += 1;
+                    }
+                    continue;
+                }
+                if o.expr.muscle >= 0.025 {
+                    if track_eco {
+                        mdiag.rej_muscle_ge_0025 += 1;
+                    }
+                    continue;
+                }
+                if o.expr.photo < 0.35 {
+                    if track_eco {
+                        mdiag.rej_photo_lt_035 += 1;
+                    }
+                    continue;
+                }
+                if (o.position[2] - env.elevation_m) > 0.15 {
+                    if track_eco {
+                        mdiag.rej_z_gt_015 += 1;
+                    }
                     continue;
                 }
                 let u2 = env.current_uv[0] * env.current_uv[0] + env.current_uv[1] * env.current_uv[1];
-                if o.land.is_some()
-                    || o.biomass <= 0
-                    || o.nodes < 3
-                    || o.expr.muscle >= 0.025
-                    || o.expr.photo < 0.35
-                    || !o.sessile_anchored
-                    || (o.position[2] - env.elevation_m) > 0.15
-                    || !env.elevation_m.is_finite()
-                    || !env.sea_level_m.is_finite()
-                    || env.elevation_m >= env.sea_level_m
-                    || u2 < 4.0e-4
-                {
+                if u2 < 4.0e-4 {
+                    if track_eco {
+                        mdiag.rej_u2_lt_4e4 += 1;
+                    }
                     continue;
                 }
                 let canopy_atten_opt_mr =
@@ -33494,10 +33695,16 @@ impl Life {
                     p2_eps,
                 );
                 if local_par < 0.25 {
+                    if track_eco {
+                        mdiag.rej_par_lt_025 += 1;
+                    }
                     continue;
                 }
                 enforce_anchored_bed_seating(o, &env, false);
                 if !o.sessile_anchored {
+                    if track_eco {
+                        mdiag.rej_re_seat_lost += 1;
+                    }
                     continue;
                 }
                 let _l2 = tracing::trace_span!("l2_modal_dev").entered();
@@ -33509,8 +33716,24 @@ impl Life {
                 flora.photo_expr = o.expr.photo.clamp(0.25, 1.0);
                 flora.cuticle = o.expr.cuticle;
                 o.modal_sway = Some(Box::new(flora));
+                if track_eco {
+                    mdiag.modal_created += 1;
+                }
                 canopy_dirty_after_rad = true;
                 active_sway += 1;
+            }
+            if track_eco {
+                self.modal_conv_diag.modal_created += mdiag.modal_created;
+                self.modal_conv_diag.modal_lost += mdiag.modal_lost;
+                self.modal_conv_diag.anchored_cand_checks += mdiag.anchored_cand_checks;
+                self.modal_conv_diag.rej_active_cap += mdiag.rej_active_cap;
+                self.modal_conv_diag.rej_nodes_lt_3 += mdiag.rej_nodes_lt_3;
+                self.modal_conv_diag.rej_muscle_ge_0025 += mdiag.rej_muscle_ge_0025;
+                self.modal_conv_diag.rej_photo_lt_035 += mdiag.rej_photo_lt_035;
+                self.modal_conv_diag.rej_z_gt_015 += mdiag.rej_z_gt_015;
+                self.modal_conv_diag.rej_u2_lt_4e4 += mdiag.rej_u2_lt_4e4;
+                self.modal_conv_diag.rej_par_lt_025 += mdiag.rej_par_lt_025;
+                self.modal_conv_diag.rej_re_seat_lost += mdiag.rej_re_seat_lost;
             }
         }
         drop(_mr);
@@ -57882,5 +58105,81 @@ mod competition_tests {
             "expected legacy bite event in non-zero cell {cell}"
         );
         assert_eq!(life.last_step_bite_events[0].contact_cell, cell);
+    }
+
+    #[test]
+    fn stage_c1c_actuator_mask_diag_targeted_suppression_and_serde_skip() {
+        let sg = geo_sphere();
+        let cell = sg.default_shelf_cells[0];
+        let mut env = sphere::default_env_cells(0.0, 291.0);
+        for e in &mut env {
+            e.elevation_m = -10.0;
+            e.sea_level_m = 0.0;
+            e.temperature_k = 291.0;
+        }
+        let mut led = inventory();
+        let mut base = Life::new(874, &mut led);
+        base.mutations_enabled = false;
+        let ob: i64 = base.organisms.iter().map(|o| o.biomass).sum();
+        if ob > 0 {
+            led.transfer(Pool::Living, Pool::Detritus, Species::Organic, ob)
+                .unwrap();
+        }
+        base.organisms.clear();
+
+        let g = development::anguilliform_swimmer_fixture();
+        for (id, x) in [(101u64, 0.0f64), (202u64, 1.5f64)] {
+            let bio = Reaction::Photosynthesis.react(&mut led, 96).unwrap();
+            let mut o = Organism::born(id, 0, 0, 0, 1, g.clone(), cell, [x, 0.0, -3.0], bio, 2_000_000);
+            o.nodes = 5.min(o.graph.nodes.len());
+            o.expr.muscle = 0.7;
+            o.expr.neural = 0.7;
+            o.action_vec = [0.95, 0.1, 0.0, 0.0];
+            o.cpg.amplitude = 0.9;
+            o.mechanics = Mechanics::default();
+            o.refresh_biomech_cache();
+            base.organisms.push(o);
+        }
+        base.sort_organisms_canonical();
+        base.track_stroke_telemetry = true;
+
+        // SuppressListed([101]): 101 pays 0 strokes, 202 pays >0 strokes.
+        let mut l_sup = base.clone();
+        let mut led_sup = led.clone();
+        l_sup.actuator_mask_diag = ActuatorMaskDiag::new_suppress_listed(vec![101]);
+        l_sup.tick_with_env(1, &mut led_sup, &env);
+        assert!(
+            !l_sup.last_step_paid_strokes.iter().any(|s| s.org_id == 101 && s.paid_uj > 0),
+            "SuppressListed must suppress org 101 strokes"
+        );
+        assert!(
+            l_sup.last_step_paid_strokes.iter().any(|s| s.org_id == 202 && s.paid_uj > 0),
+            "SuppressListed must leave org 202 strokes funded"
+        );
+
+        // AllowOnlyListed([101]): 101 pays >0 strokes, 202 pays 0 strokes.
+        let mut l_allow = base.clone();
+        let mut led_allow = led.clone();
+        l_allow.actuator_mask_diag = ActuatorMaskDiag::new_allow_only_listed(vec![101]);
+        l_allow.tick_with_env(1, &mut led_allow, &env);
+        assert!(
+            l_allow.last_step_paid_strokes.iter().any(|s| s.org_id == 101 && s.paid_uj > 0),
+            "AllowOnlyListed must fund listed org 101 strokes"
+        );
+        assert!(
+            !l_allow.last_step_paid_strokes.iter().any(|s| s.org_id == 202 && s.paid_uj > 0),
+            "AllowOnlyListed must suppress unlisted org 202 strokes"
+        );
+
+        // #[serde(skip)] invariance: serialized bincode bytes of `base` are identical regardless of diag mask/counters.
+        let b_clean = bincode::serialize(&base).unwrap();
+        let mut base_dirty = base.clone();
+        base_dirty.actuator_mask_diag = ActuatorMaskDiag::new_suppress_listed(vec![101, 202]);
+        base_dirty.death_overlap_diag.sen_only_deaths = 42;
+        base_dirty.modal_conv_diag.modal_created = 7;
+        let b_dirty = bincode::serialize(&base_dirty).unwrap();
+        assert_eq!(b_clean, b_dirty, "diag fields must be #[serde(skip)]");
+        let rt: Life = bincode::deserialize(&b_dirty).unwrap();
+        assert_eq!(rt.actuator_mask_diag, ActuatorMaskDiag::AllOn);
     }
 }
