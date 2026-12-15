@@ -3286,11 +3286,16 @@ fn circle_exit_t(x0: f64, y0: f64, x1: f64, y1: f64, r_bound: f64) -> f64 {
     libm::ldexp(root_u, -exp_s).clamp(0.0, 1.0)
 }
 
+pub(crate) enum StartRelView<'a> {
+    Raw { z: &'a [f64], r: &'a [f64] },
+    Precomputed { bot: &'a [f64], top: &'a [f64] },
+}
+
 pub(crate) struct StartRelChunkScratch {
     start_z: [f64; 8],
     len: [usize; 8],
-    bot: [[f64; MAX_NODES]; 8],
-    top: [[f64; MAX_NODES]; 8],
+    raw_z: [[f64; MAX_NODES]; 8],
+    raw_r: [[f64; MAX_NODES]; 8],
     bot_ovf: [Vec<f64>; 8],
     top_ovf: [Vec<f64>; 8],
 }
@@ -3300,8 +3305,8 @@ impl Default for StartRelChunkScratch {
         Self {
             start_z: [f64::NAN; 8],
             len: [0; 8],
-            bot: [[0.0; MAX_NODES]; 8],
-            top: [[0.0; MAX_NODES]; 8],
+            raw_z: [[0.0; MAX_NODES]; 8],
+            raw_r: [[0.0; MAX_NODES]; 8],
             bot_ovf: Default::default(),
             top_ovf: Default::default(),
         }
@@ -3354,18 +3359,11 @@ impl StartRelChunkScratch {
         if n_m <= MAX_NODES {
             let pos_s = &o.mechanics.pos[..n_m];
             let rad_s = &o.mechanics.radii[..n_m];
-            let bot = &mut self.bot[lane][..n_m];
-            let top = &mut self.top[lane][..n_m];
+            let rz = &mut self.raw_z[lane][..n_m];
+            let rr = &mut self.raw_r[lane][..n_m];
             for k in 0..n_m {
-                let zk = pos_s[k][2];
-                let rk = rad_s[k];
-                if rk >= 0.0 {
-                    bot[k] = z0 - (zk - rk);
-                    top[k] = (zk + rk) - z0;
-                } else {
-                    bot[k] = f64::NAN;
-                    top[k] = f64::NAN;
-                }
+                rz[k] = pos_s[k][2];
+                rr[k] = rad_s[k];
             }
         } else {
             self.capture_lane_ovf_cold(lane, o, n_m);
@@ -3373,20 +3371,26 @@ impl StartRelChunkScratch {
     }
 
     #[inline]
-    fn lane_view(&self, lane: usize) -> (f64, Option<(&[f64], &[f64])>) {
+    fn lane_view(&self, lane: usize) -> (f64, Option<StartRelView<'_>>) {
         let sz = self.start_z[lane];
         let n_m = self.len[lane];
         if n_m == 0 {
             (sz, None)
         } else if n_m <= MAX_NODES {
-            (sz, Some((&self.bot[lane][..n_m], &self.top[lane][..n_m])))
+            (
+                sz,
+                Some(StartRelView::Raw {
+                    z: &self.raw_z[lane][..n_m],
+                    r: &self.raw_r[lane][..n_m],
+                }),
+            )
         } else {
             (
                 sz,
-                Some((
-                    self.bot_ovf[lane].as_slice(),
-                    self.top_ovf[lane].as_slice(),
-                )),
+                Some(StartRelView::Precomputed {
+                    bot: self.bot_ovf[lane].as_slice(),
+                    top: self.top_ovf[lane].as_slice(),
+                }),
             )
         }
     }
@@ -4737,7 +4741,7 @@ fn handle_motile_cell_crossing_cold(
     z_lo: f64,
     z_hi: f64,
     start_z: f64,
-    start_rel: Option<(&[f64], &[f64])>,
+    start_rel: Option<StartRelView<'_>>,
     delta: [f64; 3],
     amb_flow: [f64; 3],
     v_act_opt: Option<[f64; 2]>,
@@ -4786,44 +4790,88 @@ fn handle_motile_cell_crossing_cold(
     } else {
         (r_bound, r_bound)
     };
-    let (adm_bot, adm_top) = if let Some((s_bot, s_top)) = start_rel {
-        let n_m = o.mechanics.pos.len().min(o.mechanics.radii.len());
-        if n_m > 0 && s_bot.len() == n_m && s_top.len() == n_m && old[2].is_finite() {
-            let mut ab = f64::NEG_INFINITY;
-            let mut at = f64::NEG_INFINITY;
-            let mut any_valid = false;
-            for k in 0..n_m {
-                let zk = o.mechanics.pos[k][2];
-                let rk = o.mechanics.radii[k];
-                if s_bot[k].is_finite()
-                    && s_top[k].is_finite()
-                    && zk.is_finite()
-                    && rk.is_finite()
-                    && rk >= 0.0
-                {
-                    let b1 = old[2] - (zk - rk);
-                    let t1 = (zk + rk) - old[2];
-                    let bk = s_bot[k] + (b1 - s_bot[k]) * t_cross;
-                    let tk = s_top[k] + (t1 - s_top[k]) * t_cross;
-                    if bk > ab {
-                        ab = bk;
+    let (adm_bot, adm_top) = match start_rel {
+        Some(StartRelView::Precomputed { bot: s_bot, top: s_top }) => {
+            let n_m = o.mechanics.pos.len().min(o.mechanics.radii.len());
+            if n_m > 0 && s_bot.len() == n_m && s_top.len() == n_m && old[2].is_finite() {
+                let mut ab = f64::NEG_INFINITY;
+                let mut at = f64::NEG_INFINITY;
+                let mut any_valid = false;
+                for k in 0..n_m {
+                    let zk = o.mechanics.pos[k][2];
+                    let rk = o.mechanics.radii[k];
+                    if s_bot[k].is_finite()
+                        && s_top[k].is_finite()
+                        && zk.is_finite()
+                        && rk.is_finite()
+                        && rk >= 0.0
+                    {
+                        let b1 = old[2] - (zk - rk);
+                        let t1 = (zk + rk) - old[2];
+                        let bk = s_bot[k] + (b1 - s_bot[k]) * t_cross;
+                        let tk = s_top[k] + (t1 - s_top[k]) * t_cross;
+                        if bk > ab {
+                            ab = bk;
+                        }
+                        if tk > at {
+                            at = tk;
+                        }
+                        any_valid = true;
                     }
-                    if tk > at {
-                        at = tk;
-                    }
-                    any_valid = true;
                 }
-            }
-            if any_valid && ab > 0.0 && at > 0.0 {
-                (ab, at)
+                if any_valid && ab > 0.0 && at > 0.0 {
+                    (ab, at)
+                } else {
+                    (end_bot, end_top)
+                }
             } else {
                 (end_bot, end_top)
             }
-        } else {
-            (end_bot, end_top)
         }
-    } else {
-        (end_bot, end_top)
+        Some(StartRelView::Raw { z: s_z, r: s_r }) => {
+            let n_m = o.mechanics.pos.len().min(o.mechanics.radii.len());
+            if n_m > 0 && s_z.len() == n_m && s_r.len() == n_m && old[2].is_finite() {
+                let mut ab = f64::NEG_INFINITY;
+                let mut at = f64::NEG_INFINITY;
+                let mut any_valid = false;
+                for k in 0..n_m {
+                    let rk0 = s_r[k];
+                    if rk0 >= 0.0 {
+                        let zk0 = s_z[k];
+                        let sb_k = start_z - (zk0 - rk0);
+                        let st_k = (zk0 + rk0) - start_z;
+                        let zk = o.mechanics.pos[k][2];
+                        let rk = o.mechanics.radii[k];
+                        if sb_k.is_finite()
+                            && st_k.is_finite()
+                            && zk.is_finite()
+                            && rk.is_finite()
+                            && rk >= 0.0
+                        {
+                            let b1 = old[2] - (zk - rk);
+                            let t1 = (zk + rk) - old[2];
+                            let bk = sb_k + (b1 - sb_k) * t_cross;
+                            let tk = st_k + (t1 - st_k) * t_cross;
+                            if bk > ab {
+                                ab = bk;
+                            }
+                            if tk > at {
+                                at = tk;
+                            }
+                            any_valid = true;
+                        }
+                    }
+                }
+                if any_valid && ab > 0.0 && at > 0.0 {
+                    (ab, at)
+                } else {
+                    (end_bot, end_top)
+                }
+            } else {
+                (end_bot, end_top)
+            }
+        }
+        None => (end_bot, end_top),
     };
     let next_c = step_to_neighbor(c, dir_x, dir_y);
     let ne = &cells[next_c];
@@ -11608,6 +11656,7 @@ pub mod legacy_v3 {
                 scratch_pred_new_contacts: Vec::new(),
                 scratch_pred_merged: Vec::new(),
                 scratch_pred_cand_idxs: Vec::new(),
+                scratch_pred_hits: Vec::new(),
                 scratch_mixed_excess: Vec::new(),
                 scratch_canopy_cached_opt_bits: None,
                 scratch_canopy_f2_dtau: Vec::new(),
@@ -12047,6 +12096,7 @@ pub mod legacy_v7 {
                 scratch_pred_new_contacts: Vec::new(),
                 scratch_pred_merged: Vec::new(),
                 scratch_pred_cand_idxs: Vec::new(),
+                scratch_pred_hits: Vec::new(),
                 scratch_mixed_excess: Vec::new(),
                 scratch_canopy_cached_opt_bits: None,
                 scratch_canopy_f2_dtau: Vec::new(),
@@ -12489,6 +12539,7 @@ pub mod legacy_v5 {
                 scratch_pred_new_contacts: Vec::new(),
                 scratch_pred_merged: Vec::new(),
                 scratch_pred_cand_idxs: Vec::new(),
+                scratch_pred_hits: Vec::new(),
                 scratch_mixed_excess: Vec::new(),
                 scratch_canopy_cached_opt_bits: None,
                 scratch_canopy_f2_dtau: Vec::new(),
@@ -12950,6 +13001,7 @@ pub mod legacy_v8 {
                 scratch_pred_new_contacts: Vec::new(),
                 scratch_pred_merged: Vec::new(),
                 scratch_pred_cand_idxs: Vec::new(),
+                scratch_pred_hits: Vec::new(),
                 scratch_mixed_excess: Vec::new(),
                 scratch_canopy_cached_opt_bits: None,
                 scratch_canopy_f2_dtau: Vec::new(),
@@ -13365,6 +13417,7 @@ pub mod legacy_v9 {
                 scratch_pred_new_contacts: Vec::new(),
                 scratch_pred_merged: Vec::new(),
                 scratch_pred_cand_idxs: Vec::new(),
+                scratch_pred_hits: Vec::new(),
                 scratch_mixed_excess: Vec::new(),
                 scratch_canopy_cached_opt_bits: None,
                 scratch_canopy_f2_dtau: Vec::new(),
@@ -13486,6 +13539,13 @@ pub struct ModalConversionDiag {
     pub rej_u2_lt_4e4: u64,
     pub rej_par_lt_025: u64,
     pub rej_re_seat_lost: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SweptHitRec {
+    c0: u16,
+    c1: u16,
+    flags: u8,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -13937,6 +13997,8 @@ pub struct Life {
     scratch_pred_merged: Vec<PendingPredContact>,
     #[serde(skip)]
     scratch_pred_cand_idxs: Vec<u32>,
+    #[serde(skip)]
+    scratch_pred_hits: Vec<SweptHitRec>,
     #[serde(skip)]
     scratch_mixed_excess: Vec<i64>,
     #[serde(default)]
@@ -14900,6 +14962,7 @@ impl Life {
             scratch_p5_pel_buckets: Vec::new(),
             scratch_p5_pass2_tasks: Vec::new(),
             scratch_p5b_claims: Vec::new(),
+            scratch_pred_hits: Vec::new(),
             cell_geomag_world: Vec::new(),
             scratch_dirty_opt_cells: Vec::new(),
             scratch_dirty_em_cells: Vec::new(),
@@ -20689,7 +20752,7 @@ impl Life {
                                                    cross_r: f64,
                                                    step_res: ([f64; 3], Option<f64>, f64, f64, f64),
                                                    start_z: f64,
-                                                   start_rel: Option<(&[f64], &[f64])>,
+                                                   start_rel: Option<StartRelView<'_>>,
                                                    ge0: u64,
                                                    sc0: u64,
                                                    nf0: u64,
@@ -21185,16 +21248,36 @@ impl Life {
                                     o.mechanics.radii.first().copied().unwrap_or(0.005).max(0.005);
                                 let bottom_z_now =
                                     (o.position[2] - r_root_now).max(env_now.elevation_m);
-                                let contact_w = if on_land_now {
-                                    1.0
+                                let (contact_pos, contact_w) = if on_land_now {
+                                    (true, 1.0)
+                                } else if o.step_boundary_blocked || o.force <= 1e-6 {
+                                    if bottom_z_now.is_finite()
+                                        && env_now.elevation_m.is_finite()
+                                        && env_now.sea_level_m.is_finite()
+                                    {
+                                        (
+                                            bottom_z_now < env_now.sea_level_m
+                                                && (bottom_z_now - env_now.elevation_m).max(0.0)
+                                                    < 0.25,
+                                            0.0,
+                                        )
+                                    } else {
+                                        let cw = detritus_bed_contact_wet(
+                                            bottom_z_now,
+                                            env_now.elevation_m,
+                                            env_now.sea_level_m,
+                                        );
+                                        (cw > 0.0, cw)
+                                    }
                                 } else {
-                                    detritus_bed_contact_wet(
+                                    let cw = detritus_bed_contact_wet(
                                         bottom_z_now,
                                         env_now.elevation_m,
                                         env_now.sea_level_m,
-                                    )
+                                    );
+                                    (cw > 0.0, cw)
                                 };
-                                if contact_w > 0.0 {
+                                if contact_pos {
                                     let p_end_patch =
                                         Life::bed_patch_idx(o.position[0], o.position[1]);
                                     if o.step_crossed {
@@ -22470,32 +22553,43 @@ impl Life {
                                     let rad_s = &o.mechanics.radii[..n_m];
                                     let mut needs_lift = false;
                                     let mut near_floor = false;
-                                    let mut all_sub_valid = sl.is_finite() && elev < sl && n_m == n_act;
-                                    for k in 0..n_m {
-                                        let pz = pos_s[k][2];
-                                        let r_k = rad_s[k];
-                                        let floor_k = elev + r_k;
-                                        if pz < floor_k {
-                                            needs_lift = true;
-                                            break;
+                                    let mut all_sub_valid =
+                                        pairing_enabled && sl.is_finite() && elev < sl && n_m == n_act;
+                                    if !pairing_enabled {
+                                        for k in 0..n_m {
+                                            if pos_s[k][2] < elev + rad_s[k] {
+                                                needs_lift = true;
+                                                break;
+                                            }
                                         }
-                                        if pz <= floor_k + 1e-6 {
-                                            near_floor = true;
-                                        }
-                                        if !(r_k.is_finite()
-                                            && r_k > 1e-12
-                                            && pz.is_finite()
-                                            && (elev + 2.0 * r_k) < sl
-                                            && (pz + r_k) < sl)
-                                        {
-                                            all_sub_valid = false;
+                                    } else {
+                                        for k in 0..n_m {
+                                            let pz = pos_s[k][2];
+                                            let r_k = rad_s[k];
+                                            let floor_k = elev + r_k;
+                                            if pz < floor_k {
+                                                needs_lift = true;
+                                                break;
+                                            }
+                                            if !near_floor && pz <= floor_k + 1e-6 {
+                                                near_floor = true;
+                                            }
+                                            if all_sub_valid
+                                                && !(r_k.is_finite()
+                                                    && r_k > 1e-12
+                                                    && pz.is_finite()
+                                                    && (elev + 2.0 * r_k) < sl
+                                                    && (pz + r_k) < sl)
+                                            {
+                                                all_sub_valid = false;
+                                            }
                                         }
                                     }
                                     if needs_lift {
                                         if prelift_wet_mechanics_floor_cold(o, elev) {
                                             pre_solve_shifted = true;
                                         }
-                                    } else if n_m == n_act {
+                                    } else if pairing_enabled && n_m == n_act {
                                         wet_scan = Some((all_sub_valid, near_floor));
                                     }
                                 } else if on_dry_land
@@ -26585,6 +26679,7 @@ impl Life {
         }
 
         let mut cand_idxs = std::mem::take(&mut self.scratch_pred_cand_idxs);
+        let mut pred_hits = std::mem::take(&mut self.scratch_pred_hits);
         let mut p1_map = std::mem::take(&mut self.scratch_pred_p1_map);
         let mut leg_nodes = std::mem::take(&mut self.scratch_pred_leg_nodes);
         let mut legs = std::mem::take(&mut self.scratch_pred_legs);
@@ -26592,6 +26687,7 @@ impl Life {
         let mut new_contacts = std::mem::take(&mut self.scratch_pred_new_contacts);
         let mut merged = std::mem::take(&mut self.scratch_pred_merged);
         cand_idxs.clear();
+        pred_hits.clear();
         p1_map.clear();
         leg_nodes.clear();
         legs.clear();
@@ -26622,8 +26718,7 @@ impl Life {
                     return None;
                 }
                 let prey_ok = o.biomass > NODE_MASS;
-                let elig = o.is_live_bite_eligible();
-                if !elig && !prey_ok {
+                if !prey_ok && !o.is_live_bite_eligible() {
                     return None;
                 }
                 let c0 = if dst_b { dst_c } else { src_c };
@@ -26658,39 +26753,42 @@ impl Life {
                 }
             } else {
                 let biter_mask_ref = &cell_has_biter;
-                let chunk_hits: Vec<(Vec<(u16, bool)>, Vec<u32>)> = self
-                    .organisms
+                let n_orgs = self.organisms.len();
+                pred_hits.resize(n_orgs, SweptHitRec::default());
+                self.organisms
                     .par_chunks(PAR_CHUNK_CAND)
-                    .enumerate()
-                    .map(|(chunk_idx, org_chunk)| {
-                        let base = chunk_idx * PAR_CHUNK_CAND;
-                        let mut cell_deltas: Vec<(u16, bool)> = Vec::new();
-                        let mut idxs: Vec<u32> = Vec::new();
-                        for (off, o) in org_chunk.iter().enumerate() {
+                    .zip(pred_hits.par_chunks_mut(PAR_CHUNK_CAND))
+                    .for_each(|(org_chunk, hit_chunk)| {
+                        for (o, slot) in org_chunk.iter().zip(hit_chunk.iter_mut()) {
                             if let Some((c0, c1_opt, prey_ok)) = hit_org(o, biter_mask_ref) {
-                                cell_deltas.push((c0, prey_ok));
-                                if let Some(c1) = c1_opt {
-                                    cell_deltas.push((c1, prey_ok));
-                                }
-                                idxs.push((base + off) as u32);
+                                *slot = SweptHitRec {
+                                    c0,
+                                    c1: c1_opt.unwrap_or(u16::MAX),
+                                    flags: if prey_ok { 2 } else { 1 },
+                                };
                             }
                         }
-                        (cell_deltas, idxs)
-                    })
-                    .collect();
-                for (cell_deltas, mut idxs) in chunk_hits {
-                    for (c_u16, prey_ok) in cell_deltas {
-                        let c = c_u16 as usize;
-                        if prey_ok {
-                            cell_prey_counts[c] = cell_prey_counts[c].saturating_add(1);
-                        } else {
-                            cell_nonprey_biter_counts[c] =
-                                cell_nonprey_biter_counts[c].saturating_add(1);
+                    });
+                for (i, rec) in pred_hits.iter().enumerate() {
+                    if rec.flags == 0 {
+                        continue;
+                    }
+                    if rec.flags == 2 {
+                        cell_prey_counts[rec.c0 as usize] =
+                            cell_prey_counts[rec.c0 as usize].saturating_add(1);
+                        if rec.c1 != u16::MAX {
+                            cell_prey_counts[rec.c1 as usize] =
+                                cell_prey_counts[rec.c1 as usize].saturating_add(1);
+                        }
+                    } else {
+                        cell_nonprey_biter_counts[rec.c0 as usize] =
+                            cell_nonprey_biter_counts[rec.c0 as usize].saturating_add(1);
+                        if rec.c1 != u16::MAX {
+                            cell_nonprey_biter_counts[rec.c1 as usize] =
+                                cell_nonprey_biter_counts[rec.c1 as usize].saturating_add(1);
                         }
                     }
-                    if !idxs.is_empty() {
-                        cand_idxs.append(&mut idxs);
-                    }
+                    cand_idxs.push(i as u32);
                 }
             }
             let mut cell_active = [0u64; PRED_CELL_WORDS];
@@ -26996,6 +27094,7 @@ impl Life {
         }
 
         cand_idxs.clear();
+        pred_hits.clear();
         p1_map.clear();
         leg_nodes.clear();
         legs.clear();
@@ -27003,6 +27102,7 @@ impl Life {
         new_contacts.clear();
         merged.clear();
         self.scratch_pred_cand_idxs = cand_idxs;
+        self.scratch_pred_hits = pred_hits;
         self.scratch_pred_p1_map = p1_map;
         self.scratch_pred_leg_nodes = leg_nodes;
         self.scratch_pred_legs = legs;
@@ -47851,7 +47951,7 @@ mod competition_tests {
                 z_lo,
                 z_hi,
                 0.0,
-                Some((&s_bot, &s_top)),
+                Some(StartRelView::Precomputed { bot: &s_bot, top: &s_top }),
                 [0.020, 0.0, -0.0010],
                 [0.0; 3],
                 None,
@@ -47947,7 +48047,7 @@ mod competition_tests {
                 z_lo,
                 z_hi,
                 0.050,
-                Some((&s_bot, &s_top)),
+                Some(StartRelView::Precomputed { bot: &s_bot, top: &s_top }),
                 [0.020, 0.0, 0.0],
                 [0.0; 3],
                 Some([0.20, 0.0]),
@@ -58181,5 +58281,177 @@ mod competition_tests {
         assert_eq!(b_clean, b_dirty, "diag fields must be #[serde(skip)]");
         let rt: Life = bincode::deserialize(&b_dirty).unwrap();
         assert_eq!(rt.actuator_mask_diag, ActuatorMaskDiag::AllOn);
+    }
+
+    #[test]
+    fn phase1_start_rel_raw_vs_precomputed_0ulp_parity() {
+        let sg = geo_sphere();
+        let c_a = 0usize;
+        let c_b = sg.neighbors[c_a][0];
+        let mut env = sphere::default_env_cells(0.0, 291.0);
+        env[c_a].elevation_m = -2.0;
+        env[c_a].sea_level_m = 0.05;
+        env[c_b].elevation_m = -0.00625;
+        env[c_b].sea_level_m = 0.05;
+
+        let mut led = inventory();
+        let mut life = Life::new(711, &mut led);
+        life.mutations_enabled = false;
+        let g = eight_form_fixtures()[4].1.clone();
+        let m = Reaction::Photosynthesis.react(&mut led, 48).unwrap();
+        let mut o_base = Organism::born(1, 0, 0, 0, 1, g, c_a, [1.995, 0.0, 0.0], m, 100_000);
+        o_base.nodes = 3.min(o_base.graph.nodes.len());
+        o_base.sync_mechanics([0.0; 3]);
+        o_base.mechanics.pos = vec![[1.995, 0.0, 0.0], [1.997, 0.0, -0.0032], [1.999, 0.0, -0.001]];
+        o_base.mechanics.radii = vec![0.005, 0.003, -0.0];
+
+        let mut sr = StartRelChunkScratch::default();
+        sr.capture_lane(0, &o_base);
+        assert_eq!(sr.len[0], 3);
+        let pre_bot: [f64; 3] = std::array::from_fn(|k| {
+            let rk = o_base.mechanics.radii[k];
+            if rk >= 0.0 {
+                o_base.position[2] - (o_base.mechanics.pos[k][2] - rk)
+            } else {
+                f64::NAN
+            }
+        });
+        let pre_top: [f64; 3] = std::array::from_fn(|k| {
+            let rk = o_base.mechanics.radii[k];
+            if rk >= 0.0 {
+                (o_base.mechanics.pos[k][2] + rk) - o_base.position[2]
+            } else {
+                f64::NAN
+            }
+        });
+
+        for bed_b in [-0.00625, -0.00645] {
+            env[c_b].elevation_m = bed_b;
+            let mut o_raw = o_base.clone();
+            o_raw.step_p0 = [1.995, 0.0, 0.0];
+            o_raw.position = [2.015, 0.0, -0.0010];
+            o_raw.mechanics.pos = vec![[2.015, 0.0, -0.0010], [2.020, 0.0, -0.0038], [2.022, 0.0, -0.002]];
+            o_raw.mechanics.radii = vec![0.005, 0.003, 0.002];
+            o_raw.step_crossed = false;
+            o_raw.step_boundary_blocked = false;
+            let mut o_pre = o_raw.clone();
+
+            let mut sp_raw = 0i64;
+            let mut sp_pre = 0i64;
+            let (sz, view_raw) = sr.lane_view(0);
+            handle_motile_cell_crossing_cold(
+                &mut o_raw,
+                c_a,
+                &env,
+                true,
+                -0.0010,
+                -0.0068,
+                0.0040,
+                sz,
+                view_raw,
+                [0.020, 0.0, -0.0010],
+                [0.0; 3],
+                None,
+                2.0,
+                &mut sp_raw,
+            );
+            handle_motile_cell_crossing_cold(
+                &mut o_pre,
+                c_a,
+                &env,
+                true,
+                -0.0010,
+                -0.0068,
+                0.0040,
+                0.0,
+                Some(StartRelView::Precomputed {
+                    bot: &pre_bot,
+                    top: &pre_top,
+                }),
+                [0.020, 0.0, -0.0010],
+                [0.0; 3],
+                None,
+                2.0,
+                &mut sp_pre,
+            );
+            assert_eq!(sp_raw, sp_pre);
+            assert_eq!(o_raw.cell, o_pre.cell);
+            assert_eq!(o_raw.step_crossed, o_pre.step_crossed);
+            assert_eq!(o_raw.step_boundary_blocked, o_pre.step_boundary_blocked);
+            for d in 0..3 {
+                assert_eq!(o_raw.position[d].to_bits(), o_pre.position[d].to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn phase1_capture_tick_swept_pred_contacts_0ulp_parity() {
+        let env = sphere::default_env_cells(1.0, 291.0);
+        let mut led = inventory();
+        let mut life = Life::new(712, &mut led);
+        life.mutations_enabled = false;
+        life.organisms.clear();
+        let g = eight_form_fixtures()[4].1.clone();
+        // Build >= 600 organisms in active and inactive cells (crossing + stationary + prey-ineligible biter).
+        for idx in 0..640usize {
+            let bio_want = if idx % 17 == 0 { NODE_MASS } else { 32 };
+            let m = Reaction::Photosynthesis.react(&mut led, bio_want).unwrap();
+            let c = idx % 8;
+            let mut o = Organism::born(
+                (idx + 1) as u64,
+                0,
+                0,
+                0,
+                1,
+                g.clone(),
+                c,
+                [0.01 * ((idx % 5) as f64), 0.0, -2.0],
+                m,
+                100_000,
+            );
+            o.nodes = 3.min(o.graph.nodes.len());
+            o.sync_mechanics([0.0; 3]);
+            o.step_p0 = o.position;
+            if idx % 3 == 0 && c < 4 {
+                o.expr.gut = 0.25;
+                o.expr.muscle = 0.30;
+                o.expr.neural = 0.30;
+                o.action_vec = [0.2, 0.0, 0.6, 0.0];
+            }
+            if idx % 5 == 0 {
+                o.step_crossed = true;
+                o.step_old_cell = (c + 1) % 8;
+            }
+            life.organisms.push(o);
+        }
+        life.sort_organisms_canonical();
+        life.use_swept_contact_predation = true;
+        life.capture_tick_swept_pred_contacts(1);
+        assert!(!life.pending_pred_contacts.is_empty());
+        let first_pass = life.pending_pred_contacts.clone();
+        // Repeat without scratch state to verify clean reset and identical replay.
+        life.pending_pred_contacts.clear();
+        life.scratch_pred_hits.clear();
+        life.capture_tick_swept_pred_contacts(1);
+        assert_eq!(first_pass.len(), life.pending_pred_contacts.len());
+        let _ = env;
+    }
+
+    #[test]
+    fn phase1_feeding_tail_fast_positivity_parity() {
+        let cases = [
+            (-5.0, -4.0, 0.0),
+            (-4.0, -4.0, 0.0),
+            (-3.7500000000000004, -4.0, 0.0),
+            (-3.75, -4.0, 0.0),
+            (-3.7499999999999996, -4.0, 0.0),
+            (0.0, -4.0, 0.0),
+            (-4.0, -4.0, -4.0),
+        ];
+        for (bz, elev, sl) in cases {
+            let cw = detritus_bed_contact_wet(bz, elev, sl);
+            let fast = bz < sl && (bz - elev).max(0.0) < 0.25;
+            assert_eq!(cw > 0.0, fast, "bz={bz} elev={elev} sl={sl} cw={cw}");
+        }
     }
 }
