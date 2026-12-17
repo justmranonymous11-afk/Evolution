@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use sim_world::World;
 use std::{io::Read, path::Path, time::Duration};
 
-const FORMAT: u32 = 12;
+const FORMAT: u32 = 13;
+const LEGACY_FORMAT_V12: u32 = 12;
 const LEGACY_FORMAT_V11: u32 = 11;
 const LEGACY_FORMAT_V9: u32 = 9;
 const LEGACY_FORMAT_V8: u32 = 8;
@@ -185,6 +186,7 @@ pub fn unpack_with_provenance(data: &[u8]) -> Result<UnpackedWorld> {
     let version = u32::from_le_bytes(data[4..8].try_into()?);
     ensure!(
         version == FORMAT
+            || version == LEGACY_FORMAT_V12
             || version == LEGACY_FORMAT_V11
             || version == LEGACY_FORMAT_V9
             || version == LEGACY_FORMAT_V8
@@ -208,6 +210,10 @@ pub fn unpack_with_provenance(data: &[u8]) -> Result<UnpackedWorld> {
     );
     let (mut world, mut provenance_notes) = match version {
         FORMAT => (codec().deserialize::<World>(&raw)?, Vec::new()),
+        LEGACY_FORMAT_V12 => {
+            let legacy: sim_world::legacy_v12::WorldV12 = codec().deserialize(&raw)?;
+            legacy.into_world_with_provenance()
+        }
         LEGACY_FORMAT_V11 => {
             let legacy: sim_world::legacy_v11::WorldV11 = codec().deserialize(&raw)?;
             legacy.into_world_with_provenance()
@@ -582,7 +588,7 @@ mod tests {
 
     #[test]
     fn v1_checkpoint_header_is_rejected_with_unsupported_version() {
-        for bad_ver in [1u32, 2u32, 10u32, 13u32] {
+        for bad_ver in [1u32, 2u32, 10u32, 14u32] {
             let mut bad = Vec::with_capacity(64);
             bad.extend_from_slice(b"GNSC");
             bad.extend_from_slice(&bad_ver.to_le_bytes());
@@ -1181,16 +1187,25 @@ mod tests {
         assert_eq!(&encoded_v11[..36], &expected_prefix[..]);
         assert_eq!(&encoded_v11[encoded_v11.len() - 29..], &expected_v11_tail[..]);
 
-        let encoded = bincode::serialize(&org).unwrap();
-        assert_eq!(&encoded[..36], &expected_prefix[..]);
+        org.set_stroke_prepaid_uj(0.375);
         let mut expected_v12_tail = Vec::with_capacity(46);
         expected_v12_tail.extend_from_slice(&expected_v11_tail);
         expected_v12_tail.extend_from_slice(&org.dismantled_struct_c.to_le_bytes());
         expected_v12_tail.push(1u8);
         expected_v12_tail.extend_from_slice(&org.ingest_residue_unified.to_le_bytes());
-        assert_eq!(&encoded[encoded.len() - 46..], &expected_v12_tail[..]);
+        let encoded_v12 = bincode::serialize(&sim_life::OrganismV12::from_organism(&org)).unwrap();
+        assert_eq!(&encoded_v12[..36], &expected_prefix[..]);
+        assert_eq!(&encoded_v12[encoded_v12.len() - 46..], &expected_v12_tail[..]);
+
+        let encoded = bincode::serialize(&org).unwrap();
+        assert_eq!(&encoded[..36], &expected_prefix[..]);
+        let mut expected_v13_tail = Vec::with_capacity(54);
+        expected_v13_tail.extend_from_slice(&expected_v12_tail);
+        expected_v13_tail.extend_from_slice(&org.stroke_prepaid_uj().to_le_bytes());
+        assert_eq!(&encoded[encoded.len() - 54..], &expected_v13_tail[..]);
 
         let decoded: sim_life::Organism = bincode::deserialize(&encoded).unwrap();
+        assert_eq!(decoded.stroke_prepaid_uj().to_bits(), 0.375f64.to_bits());
         assert_eq!(decoded.id, org.id);
         assert_eq!(decoded.parent, org.parent);
         assert_eq!(decoded.second_parent, org.second_parent);
@@ -1539,9 +1554,11 @@ mod tests {
         w.life.set_predation_birth_modes(true, true);
         w.life.set_stage_c_modes(true, true);
         w.life.set_v21_biophysical_modes(true, true);
+        w.life.set_prepaid_stroke_escrow(true);
         w.advance(99).unwrap();
         let org0_id = w.life.organisms[0].id;
         w.life.organisms[0].ingest_residue_unified = 0.375;
+        w.life.organisms[0].set_stroke_prepaid_uj(0.25);
         w.life.pending_bed_contacts.push(sim_life::BedContactClaim {
             org_id: org0_id,
             cell: w.life.organisms[0].cell as u16,
@@ -1549,12 +1566,12 @@ mod tests {
             exposure: 0.42,
         });
 
-        let (_h, packed_v12) = pack(&w).unwrap();
-        assert_eq!(u32::from_le_bytes(packed_v12[4..8].try_into().unwrap()), 12);
-        let unpacked_v12 = unpack_with_provenance(&packed_v12).unwrap();
-        assert_eq!(unpacked_v12.format_version, 12);
-        assert!(unpacked_v12.provenance_notes.is_empty());
-        let mut w_resumed = unpacked_v12.world;
+        let (_h, packed_v13) = pack(&w).unwrap();
+        assert_eq!(u32::from_le_bytes(packed_v13[4..8].try_into().unwrap()), 13);
+        let unpacked_v13 = unpack_with_provenance(&packed_v13).unwrap();
+        assert_eq!(unpacked_v13.format_version, 13);
+        assert!(unpacked_v13.provenance_notes.is_empty());
+        let mut w_resumed = unpacked_v13.world;
         assert!(w_resumed.life.disable_optical_relief);
         assert!(!w_resumed.life.use_projected_area_optical);
         assert!(w_resumed.life.enable_f2_same_layer_par);
@@ -1564,10 +1581,15 @@ mod tests {
         assert!(w_resumed.life.use_stock_dependent_sediment);
         assert!(w_resumed.life.use_unified_feeding_kernel);
         assert!(w_resumed.life.use_energetic_germination);
+        assert!(w_resumed.life.use_prepaid_stroke_escrow);
         assert_eq!(w_resumed.life.pending_bed_contacts.len(), 1);
         assert_eq!(
             w_resumed.life.organisms[0].ingest_residue_unified.to_bits(),
             0.375f64.to_bits()
+        );
+        assert_eq!(
+            w_resumed.life.organisms[0].stroke_prepaid_uj().to_bits(),
+            0.25f64.to_bits()
         );
         assert_eq!(w_resumed.audit(), Ok(()));
         assert_eq!(w_resumed.hash().unwrap(), w.hash().unwrap());
@@ -1577,8 +1599,26 @@ mod tests {
         w_resumed.advance(128).unwrap();
         assert_eq!(w_ref.hash().unwrap(), w_resumed.hash().unwrap());
 
+        // Legacy GNSC v12 frame packed from WorldV12 must unpack cleanly, add provenance note,
+        // preserve unified feeding / energetic germination / bed contacts, initialize prepaid escrow
+        // flag and balances to false/0.0, and maintain zero atomic drift.
+        let raw_v12 = codec()
+            .serialize(&sim_world::legacy_v12::WorldV12::from_world(&w))
+            .unwrap();
+        let env12 = encode_envelope_for_test(LEGACY_FORMAT_V12, &raw_v12);
+        let unpacked_v12 = unpack_with_provenance(&env12).unwrap();
+        assert_eq!(unpacked_v12.format_version, 12);
+        assert!(unpacked_v12.provenance_notes.join("\n").contains("GNSC v12"));
+        let w12 = unpacked_v12.world;
+        assert!(w12.life.use_unified_feeding_kernel);
+        assert!(w12.life.use_energetic_germination);
+        assert!(!w12.life.use_prepaid_stroke_escrow);
+        assert_eq!(w12.life.organisms[0].stroke_prepaid_uj(), 0.0);
+        assert_eq!(w12.life.pending_bed_contacts.len(), 1);
+        assert_eq!(w12.audit(), Ok(()));
+
         // Legacy GNSC v11 frame packed from WorldV11 must unpack cleanly, add provenance note,
-        // initialize v12 unified feeding & energetic germination flags to false, and maintain zero atomic drift.
+        // initialize v12/v13 flags to false, and maintain zero atomic drift.
         let mut w_v11_src = World::new(830).unwrap();
         w_v11_src.life.apply_legacy_v9_defaults();
         w_v11_src.life.set_optical_modes(true, false, true);
@@ -1597,14 +1637,15 @@ mod tests {
         assert!(w11.life.use_swept_contact_predation);
         assert!(!w11.life.use_unified_feeding_kernel);
         assert!(!w11.life.use_energetic_germination);
+        assert!(!w11.life.use_prepaid_stroke_escrow);
         assert_eq!(w11.audit(), Ok(()));
 
         // Version 10 header must be explicitly rejected (no silent decoding against ambiguous pre-cleanup v10).
-        let mut env10 = packed_v12.clone();
+        let mut env10 = packed_v13.clone();
         env10[4..8].copy_from_slice(&10u32.to_le_bytes());
         assert!(
             unpack_with_provenance(&env10).is_err(),
-            "ambiguous version 10 checkpoint must be rejected after FORMAT bump to 12"
+            "ambiguous version 10 checkpoint must be rejected after FORMAT bump to 13"
         );
 
         // Legacy GNSC v9 frame packed from WorldV9 must unpack cleanly, add provenance note,
@@ -1629,6 +1670,7 @@ mod tests {
         assert!(!w9.life.use_stock_dependent_sediment);
         assert!(!w9.life.use_unified_feeding_kernel);
         assert!(!w9.life.use_energetic_germination);
+        assert!(!w9.life.use_prepaid_stroke_escrow);
         assert_eq!(w9.audit(), Ok(()));
     }
 

@@ -4775,6 +4775,118 @@ pub mod legacy_v11 {
     }
 }
 
+pub mod legacy_v12 {
+    use super::*;
+
+#[derive(Clone, Serialize, Deserialize)]
+    pub struct WorldV12 {
+        pub tick: u64,
+        pub seed: u64,
+        pub frame: SimilarityFrame,
+        pub clocks: TimeScales,
+        pub custom_physics: CustomPhysics,
+        pub ledger: Ledger,
+        pub initial: [i128; 8],
+        pub field: flux::Field,
+        pub ocean_chem: ocean_chem::OceanChem,
+        pub geo: Geo,
+        pub life: sim_life::legacy_v12::LifeV12,
+        pub patho: PathoWorld,
+        pub processed_deaths: u64,
+        pub last_registered_host_id: u64,
+        pub local_thermal_offset_k: Vec<f64>,
+        pub faulted: bool,
+    }
+
+    impl WorldV12 {
+        pub fn from_world(w: &World) -> Self {
+            Self {
+                tick: w.tick,
+                seed: w.seed,
+                frame: w.frame,
+                clocks: w.clocks,
+                custom_physics: w.custom_physics,
+                ledger: w.ledger.clone(),
+                initial: w.initial,
+                field: w.field.clone(),
+                ocean_chem: w.ocean_chem.clone(),
+                geo: w.geo.clone(),
+                life: sim_life::legacy_v12::LifeV12::from_life(&w.life),
+                patho: w.patho.clone(),
+                processed_deaths: w.processed_deaths,
+                last_registered_host_id: w.last_registered_host_id,
+                local_thermal_offset_k: w.local_thermal_offset_k.clone(),
+                faulted: w.faulted,
+            }
+        }
+
+        pub fn into_world_with_provenance(self) -> (World, Vec<String>) {
+            let (life, mut notes) = self.life.into_life_with_provenance();
+            let world = World {
+                tick: self.tick,
+                seed: self.seed,
+                frame: self.frame,
+                clocks: self.clocks,
+                custom_physics: self.custom_physics,
+                ledger: self.ledger,
+                initial: self.initial,
+                field: self.field,
+                ocean_chem: self.ocean_chem,
+                geo: self.geo,
+                life,
+                patho: self.patho,
+                processed_deaths: self.processed_deaths,
+                last_registered_host_id: self.last_registered_host_id,
+                local_thermal_offset_k: self.local_thermal_offset_k,
+                env_buf: Vec::new(),
+                env_full_tick: None,
+                env_full_chem_rev: None,
+                env_full_ledger_env: None,
+                env_full_field_hash: None,
+                env_patho_air_o2: None,
+                env_full_elev_rev: 0,
+                env_full_env_rev: 0,
+                env_full_t_star_bits: 0,
+                env_full_solar_factor_bits: 0,
+                env_full_rad_scale_bits: 0,
+                env_full_seed: 0,
+                env_full_geo_accel: 0,
+                env_snap_cache: EnvSnapCache::default(),
+                env_full_l2_key: None,
+                env_full_sea_bits: 0,
+                env_full_par_bits: 0,
+                env_full_mu_bits: 0,
+                env_full_weather_enabled: false,
+                env_full_vent_scale_bits: 0,
+                env_chem_only_hits: 0,
+                env_full_hits: 0,
+                patho_env_buf: Vec::new(),
+                patho_env_valid: false,
+                life_env_dirty: false,
+                par_depth_cache: Vec::new(),
+                faulted: self.faulted,
+                patho_clade_log: None,
+                last_step_deaths: Vec::new(),
+                patho_missing_death_origins: 0,
+                patho_host_updates_run: 0,
+                patho_field_updates_run: 0,
+                world_stage_diag: None,
+                patho_geom_cache_key: None,
+                patho_geom_cache: Vec::new(),
+                scratch_patho_host_chunks: Vec::new(),
+                scratch_patho_term_sen: Vec::new(),
+                scratch_patho_slow: Vec::new(),
+                scratch_patho_uv_indices: Vec::new(),
+                scratch_patho_clean_log: Vec::new(),
+            };
+            notes.push(
+                "upgraded GNSC v12 snapshot to v13: initialized prepaid stroke escrow flag and balances to false/0.0".to_string(),
+            );
+            (world, notes)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

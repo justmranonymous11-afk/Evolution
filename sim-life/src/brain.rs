@@ -2376,6 +2376,9 @@ pub struct BrainAndSense {
     pub last_senescence_tick: u64,
     #[serde(skip)]
     pub senescence_rem: u16,
+    /// Candidate v2.1 conserved sub-1 uJ prepaid stroke work escrow (`< 1.0 uJ`, never refunded/borrowed).
+    #[serde(skip)]
+    pub stroke_prepaid_uj: f64,
 }
 
 impl BrainAndSense {
@@ -2387,6 +2390,7 @@ impl BrainAndSense {
             senescence_load_ppm: 0,
             last_senescence_tick: 0,
             senescence_rem: 0,
+            stroke_prepaid_uj: 0.0,
         }
     }
 }

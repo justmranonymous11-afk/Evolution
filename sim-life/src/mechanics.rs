@@ -8091,6 +8091,135 @@ impl Mechanics {
         }
     }
 
+    /// Read-only mechanical diagnostic returning `(p_drag_uj_per_tick, mean_node_rel_speed_ms, com_rel_speed_ms)`
+    /// computed from post-step node velocities `self.velocity`, fluid tangents, and `ColdNode` RFT/drag coefficients.
+    pub fn diag_fluid_power_and_node_rel_speed(
+        &mut self,
+        g: &Graph,
+        env: &StepEnv,
+    ) -> (f64, f64, f64) {
+        let n = self.pos.len().min(self.velocity.len()).min(g.nodes.len()).min(MAX_NODES);
+        if n == 0 {
+            return (0.0, 0.0, 0.0);
+        }
+        self.ensure_cache(g, n);
+        let rho = env.water.rho.max(0.0);
+        let mu = env.water.mu.max(0.0);
+        let flow = env.current;
+        let body_rot = self
+            .cached_rot
+            .as_deref()
+            .copied()
+            .unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        let cache = self.cache.as_deref().unwrap();
+        let hot = cache.hot_nodes_slice();
+        let cold = cache.cold_nodes_slice();
+        let mut tangents = [[1.0, 0.0, 0.0]; MAX_NODES];
+        resolve_substep_tangents_scalar(
+            n,
+            hot,
+            cold,
+            &body_rot,
+            &self.pos[..n],
+            &mut tangents[..n],
+        );
+        let mut p_drag_w = 0.0f64;
+        let mut node_rel_sum = 0.0f64;
+        let mut com_rel_num = [0.0f64; 3];
+        let mut mass_sum = 0.0f64;
+        for i in 0..n {
+            let hn = &hot[i];
+            let cn = &cold[i];
+            let (c_par, area) = if hn.is_hydro && i < self.radii.len() {
+                let (cp, _, ar) = hydro_rft(cn, self.radii[i], rho, mu);
+                (cp, ar)
+            } else {
+                (mu * cn.c_par_per_mu, cn.area)
+            };
+            let c_perp = 2.0 * c_par;
+            let rel = sub3(self.velocity[i], flow);
+            let sp = libm::sqrt(dot3(rel, rel));
+            node_rel_sum += sp;
+            let mi = hn.mi.max(1e-18);
+            com_rel_num[0] += mi * rel[0];
+            com_rel_num[1] += mi * rel[1];
+            com_rel_num[2] += mi * rel[2];
+            mass_sum += mi;
+            let t = tangents[i];
+            let v_par_s = dot3(rel, t);
+            let sp_par = v_par_s.abs();
+            let v_perp = [
+                rel[0] - v_par_s * t[0],
+                rel[1] - v_par_s * t[1],
+                rel[2] - v_par_s * t[2],
+            ];
+            let sp_perp = libm::sqrt(dot3(v_perp, v_perp));
+            let p_visc = c_par * (sp_par * sp_par) + c_perp * (sp_perp * sp_perp);
+            let p_quad = 0.5
+                * rho
+                * area
+                * (CD_PAR * (sp_par * sp_par * sp_par) + CD_PERP * (sp_perp * sp_perp * sp_perp));
+            p_drag_w += p_visc + p_quad;
+        }
+        let inv_h = (N_SUB as f64) / DT;
+        for &[ia, ib, ic] in &g.webs {
+            let (a, b, c) = (usize::from(ia), usize::from(ib), usize::from(ic));
+            if a >= n || b >= n || c >= n {
+                continue;
+            }
+            let ab = sub3(self.pos[b], self.pos[a]);
+            let ac = sub3(self.pos[c], self.pos[a]);
+            let cr = cross3(ab, ac);
+            let area2_sq = dot3(cr, cr);
+            if !(area2_sq > 1e-32) {
+                continue;
+            }
+            let area2 = libm::sqrt(area2_sq);
+            let inv_a2 = 1.0 / area2;
+            let area = 0.5 * area2;
+            let normal = [cr[0] * inv_a2, cr[1] * inv_a2, cr[2] * inv_a2];
+            let v_rel = [
+                (self.velocity[a][0] + self.velocity[b][0] + self.velocity[c][0]) * (1.0 / 3.0)
+                    - flow[0],
+                (self.velocity[a][1] + self.velocity[b][1] + self.velocity[c][1]) * (1.0 / 3.0)
+                    - flow[1],
+                (self.velocity[a][2] + self.velocity[b][2] + self.velocity[c][2]) * (1.0 / 3.0)
+                    - flow[2],
+            ];
+            let speed2 = dot3(v_rel, v_rel);
+            if speed2 > 1e-18 {
+                let speed = libm::sqrt(speed2);
+                let inv_sp = 1.0 / speed;
+                let v_hat = [v_rel[0] * inv_sp, v_rel[1] * inv_sp, v_rel[2] * inv_sp];
+                let sin_a = dot3(v_hat, normal).clamp(-1.0, 1.0);
+                let k_v = 1.8 * sin_a * sin_a - 0.08;
+                let k_n = -3.2 * sin_a;
+                let q_dyn = 0.5 * rho * speed2 * area;
+                let f_tot = [
+                    q_dyn * (k_v * v_hat[0] + k_n * normal[0]),
+                    q_dyn * (k_v * v_hat[1] + k_n * normal[1]),
+                    q_dyn * (k_v * v_hat[2] + k_n * normal[2]),
+                ];
+                let f_mag_cap = (hot[a].mi + hot[b].mi + hot[c].mi) * speed * (0.5 * inv_h);
+                let f_norm2 = dot3(f_tot, f_tot);
+                let scale = if f_norm2 > f_mag_cap * f_mag_cap && f_norm2 > 1e-24 {
+                    f_mag_cap / libm::sqrt(f_norm2)
+                } else {
+                    1.0
+                };
+                p_drag_w += (-dot3(f_tot, v_rel) * scale).max(0.0);
+            }
+        }
+        let p_drag_uj_per_tick = p_drag_w * 1.0e6 * DT;
+        let mean_node_rel_speed_ms = node_rel_sum / (n as f64);
+        let inv_m = if mass_sum > 0.0 { 1.0 / mass_sum } else { 0.0 };
+        let cx = com_rel_num[0] * inv_m;
+        let cy = com_rel_num[1] * inv_m;
+        let cz = com_rel_num[2] * inv_m;
+        let com_rel_speed_ms = libm::sqrt(cx * cx + cy * cy + cz * cz);
+        (p_drag_uj_per_tick, mean_node_rel_speed_ms, com_rel_speed_ms)
+    }
+
     #[inline]
     fn populate_legged_cache(cache: &mut MechanicsCache, g: &Graph, n: usize, pitched: bool) {
         if cache.legged.is_none() {
