@@ -346,7 +346,7 @@ fn sort_locus_indices_stack(loci: &[GeneLocus]) -> ([usize; 16], usize) {
 }
 
 #[inline]
-fn recombine_matched_locus(
+pub fn recombine_matched_locus(
     la: &GeneLocus,
     lb: &GeneLocus,
     r_loc: u64,

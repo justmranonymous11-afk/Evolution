@@ -416,7 +416,7 @@ fn step_modal_flora_cold_item(item: &mut crate::modal::ModalFlora, flow: [f64; 3
     item.step(flow, dt);
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn step_modal_flora_hot_chunk_avx2(
     hot_chunk: &mut [FloraSwayState],
@@ -481,6 +481,7 @@ pub(crate) unsafe fn step_modal_flora_hot_chunk_avx2(
     vzeroupper_after_ptr_win64(hot_chunk.as_ptr());
 }
 
+#[cfg(test)]
 pub(crate) fn step_modal_flora_hot_chunk_scalar(
     hot_chunk: &mut [FloraSwayState],
     meta_chunk: &[FloraSwayMeta],
@@ -522,6 +523,217 @@ pub(crate) fn step_modal_flora_hot_chunk_scalar(
             st.q_dot[mode_i] = qd_new;
             st.q[mode_i] += dt * qd_new;
         }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn step_modal_flora_hot_chunk_avx2_prescaled_inner<const ALL_HOT: bool>(
+    hot_chunk: &mut [FloraSwayState],
+    meta_chunk: &[FloraSwayMeta],
+    items_chunk: &mut [crate::modal::ModalFlora],
+    coeffs: &[FloraCoeffsFlat],
+    hot_flow: &[[f64; 2]],
+    base_uv: &[[f64; 2]],
+    surge: f64,
+    dt: f64,
+) {
+    let n_cells = hot_flow.len().min(base_uv.len());
+    let len = if ALL_HOT {
+        hot_chunk.len().min(meta_chunk.len())
+    } else {
+        hot_chunk
+            .len()
+            .min(meta_chunk.len())
+            .min(items_chunk.len())
+    };
+    if n_cells == 0 || len == 0 {
+        return;
+    }
+    let hv = F64x4::splat(dt);
+    let zero = F64x4::splat(0.0);
+    let mut cached_cidx = u16::MAX;
+    let mut fp_x = zero;
+    let mut fp_y = zero;
+    let mut fp_z = zero;
+    let mut w2 = zero;
+    let mut inv_d = zero;
+
+    for i in 0..len {
+        let m = meta_chunk[i];
+        let ci = usize::from(m.cell);
+        let c_idx = if ci < n_cells { ci } else { ci % n_cells };
+        let cidx = m.coeffs_idx;
+        if !ALL_HOT && cidx == u16::MAX {
+            let uv = base_uv[c_idx];
+            step_modal_flora_cold_item(
+                &mut items_chunk[i],
+                [uv[0] * surge, uv[1] * surge, 0.0],
+                dt,
+            );
+            continue;
+        }
+        debug_assert_ne!(cidx, u16::MAX);
+        let f2 = hot_flow[c_idx];
+        let st = &mut hot_chunk[i];
+        if f2[0] == 0.0 && f2[1] == 0.0 && st.q == [0.0; 4] && st.q_dot == [0.0; 4] {
+            continue;
+        }
+        if cidx != cached_cidx {
+            let c = &coeffs[usize::from(cidx)];
+            cached_cidx = cidx;
+            fp_x = F64x4::load_unaligned(&c.flow_proj_x);
+            fp_y = F64x4::load_unaligned(&c.flow_proj_y);
+            fp_z = F64x4::load_unaligned(&c.flow_proj_z);
+            w2 = F64x4::load_unaligned(&c.cached_w2);
+            inv_d = F64x4::load_unaligned(&c.cached_inv_denom);
+        }
+        let fx = F64x4::splat(f2[0]);
+        let fy = F64x4::splat(f2[1]);
+        let fz = zero;
+        let f_mod = fp_x.vmul(fx).vadd(fp_y.vmul(fy)).vadd(fp_z.vmul(fz));
+        let qv = F64x4::load_unaligned(&st.q);
+        let qdv = F64x4::load_unaligned(&st.q_dot);
+        let qd_new = qdv.vadd(hv.vmul(f_mod.vsub(w2.vmul(qv)))).vmul(inv_d);
+        let q_new = qv.vadd(hv.vmul(qd_new));
+        qd_new.store_unaligned(&mut st.q_dot);
+        q_new.store_unaligned(&mut st.q);
+    }
+    vzeroupper_after_ptr_win64(hot_chunk.as_ptr());
+}
+
+/// Steps a modal-flora sway tile using pre-scaled per-cell flows and an all-hot fast path.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn step_modal_flora_hot_chunk_avx2_prescaled(
+    hot_chunk: &mut [FloraSwayState],
+    meta_chunk: &[FloraSwayMeta],
+    items_chunk: &mut [crate::modal::ModalFlora],
+    coeffs: &[FloraCoeffsFlat],
+    hot_flow: &[[f64; 2]],
+    base_uv: &[[f64; 2]],
+    surge: f64,
+    all_hot: bool,
+    dt: f64,
+) {
+    if all_hot {
+        step_modal_flora_hot_chunk_avx2_prescaled_inner::<true>(
+            hot_chunk,
+            meta_chunk,
+            items_chunk,
+            coeffs,
+            hot_flow,
+            base_uv,
+            surge,
+            dt,
+        );
+    } else {
+        step_modal_flora_hot_chunk_avx2_prescaled_inner::<false>(
+            hot_chunk,
+            meta_chunk,
+            items_chunk,
+            coeffs,
+            hot_flow,
+            base_uv,
+            surge,
+            dt,
+        );
+    }
+}
+
+fn step_modal_flora_hot_chunk_scalar_prescaled_inner<const ALL_HOT: bool>(
+    hot_chunk: &mut [FloraSwayState],
+    meta_chunk: &[FloraSwayMeta],
+    items_chunk: &mut [crate::modal::ModalFlora],
+    coeffs: &[FloraCoeffsFlat],
+    hot_flow: &[[f64; 2]],
+    base_uv: &[[f64; 2]],
+    surge: f64,
+    dt: f64,
+    cold_step: fn(&mut crate::modal::ModalFlora, [f64; 3], f64),
+) {
+    let n_cells = hot_flow.len().min(base_uv.len());
+    let len = if ALL_HOT {
+        hot_chunk.len().min(meta_chunk.len())
+    } else {
+        hot_chunk
+            .len()
+            .min(meta_chunk.len())
+            .min(items_chunk.len())
+    };
+    if n_cells == 0 || len == 0 {
+        return;
+    }
+    for i in 0..len {
+        let m = meta_chunk[i];
+        let ci = usize::from(m.cell);
+        let c_idx = if ci < n_cells { ci } else { ci % n_cells };
+        let cidx = m.coeffs_idx;
+        if !ALL_HOT && cidx == u16::MAX {
+            let uv = base_uv[c_idx];
+            cold_step(
+                &mut items_chunk[i],
+                [uv[0] * surge, uv[1] * surge, 0.0],
+                dt,
+            );
+            continue;
+        }
+        debug_assert_ne!(cidx, u16::MAX);
+        let f2 = hot_flow[c_idx];
+        let flow = [f2[0], f2[1], 0.0];
+        let st = &mut hot_chunk[i];
+        if f2[0] == 0.0 && f2[1] == 0.0 && st.q == [0.0; 4] && st.q_dot == [0.0; 4] {
+            continue;
+        }
+        let c = &coeffs[usize::from(cidx)];
+        for mode_i in 0..4 {
+            let f_m = (c.flow_proj_x[mode_i] * flow[0] + c.flow_proj_y[mode_i] * flow[1])
+                + c.flow_proj_z[mode_i] * flow[2];
+            let qd_new = (st.q_dot[mode_i] + dt * (f_m - c.cached_w2[mode_i] * st.q[mode_i]))
+                * c.cached_inv_denom[mode_i];
+            st.q_dot[mode_i] = qd_new;
+            st.q[mode_i] += dt * qd_new;
+        }
+    }
+}
+
+/// Scalar counterpart to `step_modal_flora_hot_chunk_avx2_prescaled`.
+pub(crate) fn step_modal_flora_hot_chunk_scalar_prescaled(
+    hot_chunk: &mut [FloraSwayState],
+    meta_chunk: &[FloraSwayMeta],
+    items_chunk: &mut [crate::modal::ModalFlora],
+    coeffs: &[FloraCoeffsFlat],
+    hot_flow: &[[f64; 2]],
+    base_uv: &[[f64; 2]],
+    surge: f64,
+    all_hot: bool,
+    dt: f64,
+    cold_step: fn(&mut crate::modal::ModalFlora, [f64; 3], f64),
+) {
+    if all_hot {
+        step_modal_flora_hot_chunk_scalar_prescaled_inner::<true>(
+            hot_chunk,
+            meta_chunk,
+            items_chunk,
+            coeffs,
+            hot_flow,
+            base_uv,
+            surge,
+            dt,
+            cold_step,
+        );
+    } else {
+        step_modal_flora_hot_chunk_scalar_prescaled_inner::<false>(
+            hot_chunk,
+            meta_chunk,
+            items_chunk,
+            coeffs,
+            hot_flow,
+            base_uv,
+            surge,
+            dt,
+            cold_step,
+        );
     }
 }
 

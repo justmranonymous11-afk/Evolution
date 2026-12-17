@@ -49,6 +49,8 @@ enum Mode {
     ConvergeLegged,
     #[command(name = "diag-n8")]
     DiagN8,
+    #[command(name = "diag-fused")]
+    DiagFused,
     Mutations,
     Audit,
     #[command(long_flag = "calibrate-ecology")]
@@ -92,28 +94,116 @@ enum Mode {
         photon_ratio: Option<f64>,
         #[arg(long)]
         mutation_rate: Option<f64>,
-        #[arg(long, default_value_t = false)]
-        enable_intralocus_recomb: bool,
-        #[arg(long, default_value_t = false)]
-        disable_p1: bool,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        enable_intralocus_recomb: Option<bool>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        disable_p1: Option<bool>,
         #[arg(long)]
         p2_eps: Option<f64>,
-        #[arg(long, default_value_t = false)]
-        disable_p3: bool,
-        #[arg(long, default_value_t = false)]
-        disable_optical_relief: bool,
-        #[arg(long, default_value_t = false)]
-        use_projected_area_optical: bool,
-        #[arg(long, default_value_t = false)]
-        enable_f2_same_layer_par: bool,
-        #[arg(long, default_value_t = false)]
-        use_swept_contact_predation: bool,
-        #[arg(long, default_value_t = false)]
-        use_non_interpenetrating_birth: bool,
-        #[arg(long, default_value_t = false)]
-        use_age_expenditure_senescence: bool,
-        #[arg(long, default_value_t = false)]
-        use_stock_dependent_sediment: bool,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        disable_p3: Option<bool>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        disable_optical_relief: Option<bool>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        use_projected_area_optical: Option<bool>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        enable_f2_same_layer_par: Option<bool>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        use_swept_contact_predation: Option<bool>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        use_non_interpenetrating_birth: Option<bool>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        use_age_expenditure_senescence: Option<bool>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        use_stock_dependent_sediment: Option<bool>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        use_unified_feeding_kernel: Option<bool>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        use_energetic_germination: Option<bool>,
         #[arg(long)]
         save_ckpt: Option<PathBuf>,
     },
@@ -257,6 +347,24 @@ enum Mode {
             value_parser = clap::value_parser!(bool)
         )]
         use_stock_dependent_sediment: Option<bool>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        use_unified_feeding_kernel: Option<bool>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        use_energetic_germination: Option<bool>,
         #[arg(
             long,
             action = clap::ArgAction::Set,
@@ -1424,12 +1532,12 @@ fn evolution(out: &Path) -> Result<()> {
 fn mechanisms(out: &Path) -> Result<()> {
     let mut hashes = vec![];
     let mut snapshots = vec![];
-    for n in [1usize, 4, 16] {
+    let run_for_threads = |n: usize| -> Result<(String, String)> {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(n)
             .stack_size(8 * 1024 * 1024)
             .build()?;
-        let pair = pool.install(|| -> Result<(String, String)> {
+        pool.install(|| -> Result<(String, String)> {
             let mut w = new()?;
             sim(w.advance(5000))?;
             let mut g = w.geo.clone();
@@ -1444,17 +1552,29 @@ fn mechanisms(out: &Path) -> Result<()> {
                     .to_hex()
                     .to_string(),
             ))
-        })?;
+        })
+    };
+    for n in [1usize, 4, 16] {
+        let pair = run_for_threads(n)?;
         hashes.push(pair.0);
         snapshots.push(pair.1);
     }
+    let (hash_8t, snap_8t) = run_for_threads(8usize)?;
     ensure!(
-        hashes.windows(2).all(|p| p[0] == p[1]) && snapshots.windows(2).all(|p| p[0] == p[1]),
+        hashes.windows(2).all(|p| p[0] == p[1])
+            && snapshots.windows(2).all(|p| p[0] == p[1])
+            && hash_8t == hashes[0]
+            && snap_8t == snapshots[0],
         "thread-count divergence"
     );
 
+    // Full observer + telemetry tracking ON vs OFF parity over 5,000 ticks.
     let mut a = new()?;
     let mut b = a.clone();
+    b.life.track_stroke_telemetry = true;
+    b.life.track_ecology_ledger = true;
+    b.life.track_predation_events = true;
+    b.life.track_mutation_stats = true;
     for i in 1..=5000 {
         sim(a.step())?;
         sim(b.step())?;
@@ -1472,7 +1592,187 @@ fn mechanisms(out: &Path) -> Result<()> {
             std::hint::black_box(observer(&b, 128.0));
         }
     }
-    ensure!(sim(a.hash())? == sim(b.hash())?, "observer divergence");
+    let h_obs_a = sim(a.hash())?;
+    let h_obs_b = sim(b.hash())?;
+    ensure!(h_obs_a == h_obs_b, "observer/telemetry divergence");
+
+    // Serial vs parallel Phase-6 fallback parity on Candidate v2.1 dense benchmark.
+    let mut w_p6_par = sim(World::new_saturated_benchmark(CANONICAL_SEED, 256, 256))?;
+    let mut w_p6_ser = w_p6_par.clone();
+    w_p6_par.life.set_force_serial_p6_fallback(false);
+    w_p6_ser.life.set_force_serial_p6_fallback(true);
+    sim(w_p6_par.advance(64))?;
+    sim(w_p6_ser.advance(64))?;
+    ensure!(
+        w_p6_par.life.p6_parallel_orgloop_ticks >= 7
+            && w_p6_par.life.p6_parallel_orgloop_ticks + w_p6_par.life.p6_serial_orgloop_ticks == 8,
+        "w_p6_par did not exercise parallel Phase-6 orgloop as expected (par={}, ser={})",
+        w_p6_par.life.p6_parallel_orgloop_ticks,
+        w_p6_par.life.p6_serial_orgloop_ticks
+    );
+    ensure!(
+        w_p6_ser.life.p6_serial_orgloop_ticks == 8 && w_p6_ser.life.p6_parallel_orgloop_ticks == 0,
+        "w_p6_ser did not force serial Phase-6 orgloop exclusively (par={}, ser={})",
+        w_p6_ser.life.p6_parallel_orgloop_ticks,
+        w_p6_ser.life.p6_serial_orgloop_ticks
+    );
+    let h_p6_par = sim(w_p6_par.hash())?;
+    let h_p6_ser = sim(w_p6_ser.hash())?;
+    ensure!(
+        h_p6_par == h_p6_ser,
+        "serial vs parallel Phase-6 fallback divergence"
+    );
+
+    // SIMD dispatch parity (`Scalar` == `Sse2` == `Avx2`) on Candidate v2.1 benchmark.
+    let w_simd_base = sim(World::new_saturated_benchmark(CANONICAL_SEED, 256, 256))?;
+    let pool_1t = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .stack_size(8 * 1024 * 1024)
+        .build()?;
+    let simd_hashes: Vec<String> = pool_1t.install(|| -> Result<Vec<String>> {
+        let mut out_h = Vec::with_capacity(3);
+        for mode in [
+            sim_life::SimdMode::Scalar,
+            sim_life::SimdMode::Sse2,
+            sim_life::SimdMode::Avx2,
+        ] {
+            let mut wm = w_simd_base.clone();
+            wm.life.simd_mode = mode;
+            sim(wm.advance(32))?;
+            out_h.push(sim(wm.hash())?);
+        }
+        Ok(out_h)
+    })?;
+    ensure!(
+        simd_hashes.windows(2).all(|p| p[0] == p[1]),
+        "SIMD Scalar/Sse2/Avx2 divergence: {simd_hashes:?}"
+    );
+
+    // Mid-window v12 pack/unpack save-restore parity across active mid-window claims and partial carries.
+    let mut w_mid = sim(World::new_saturated_benchmark(CANONICAL_SEED, 256, 256))?;
+    {
+        let food = sim(sim_life::reactions::Reaction::Photosynthesis.react(&mut w_mid.ledger, 800))?;
+        w_mid
+            .ledger
+            .transfer(Pool::Living, Pool::Detritus, Species::Organic, food)
+            .map_err(anyhow::Error::msg)?;
+        let c_hot = w_mid
+            .life
+            .organisms
+            .first()
+            .map(|o| o.cell % CELLS)
+            .unwrap_or(0);
+        w_mid.life.deposit_bed_detritus(c_hot, food);
+        w_mid.ocean_chem = sim_world::ocean_chem::OceanChem::new(&w_mid.geo, &w_mid.ledger);
+    }
+    sim(w_mid.advance(13))?;
+    ensure!(
+        w_mid.tick % 8 != 0
+            && (!w_mid.life.pending_bed_contacts.is_empty()
+                || !w_mid.life.pending_pelagic_claims.is_empty()
+                || !w_mid.life.pending_pred_contacts.is_empty()
+                || w_mid.life.organisms.iter().any(|o| o.fix_residue0() > 0.0)),
+        "expected live mid-window claims/carries at tick {}",
+        w_mid.tick
+    );
+    let (_h_mid, packed_mid) = pack(&w_mid)?;
+    let mut w_mid_restored = unpack(&packed_mid)?;
+    sim(w_mid.advance(19))?;
+    sim(w_mid_restored.advance(19))?;
+    let h_mid_unint = sim(w_mid.hash())?;
+    let h_mid_rest = sim(w_mid_restored.hash())?;
+    ensure!(
+        h_mid_unint == h_mid_rest,
+        "mid-window v12 pack/unpack divergence across L1 boundary"
+    );
+    ensure!(
+        drift(&w_mid).iter().all(|d| d == "0"),
+        "mid-window pack/unpack drift: {:?}",
+        drift(&w_mid)
+    );
+
+    // Separate crowded >= 1,000-cyst germination/dormancy stress test under Candidate v2.1 defaults.
+    let mut w_cyst = new()?;
+    let wet_cells: Vec<(usize, f64)> = (0..CELLS)
+        .filter_map(|c| {
+            let elev = w_cyst.geo.elevation_m(c, w_cyst.tick);
+            let sea = w_cyst.geo.sea_level_m(w_cyst.tick);
+            if elev.is_finite() && sea.is_finite() && elev < sea - 0.2 {
+                Some((c, elev))
+            } else {
+                None
+            }
+        })
+        .collect();
+    ensure!(!wet_cells.is_empty(), "no wet cells for cyst stress test");
+    let mut g_phot = sim_life::development::basal(false);
+    g_phot.loci[0].weights = [21_500, 1_400, -900, -1_200, -1_200, 8_600, -3_200, -4_000];
+    let g_chemo = sim_life::development::basal(true);
+    let mut g_graz = sim_life::development::anguilliform_swimmer_fixture();
+    g_graz.loci[0].weights = [-20_000, -20_000, 30_000, -12_000, -12_000, 6_000, 26_000, -4_500];
+    let target_cysts = 1_200usize;
+    let base_sp_id = 9_999_000u64;
+    for k in 0..target_cysts {
+        let (wc, elev) = wet_cells[k % wet_cells.len()];
+        let m_sp = sim(sim_life::reactions::Reaction::Photosynthesis.react(&mut w_cyst.ledger, 16))?;
+        let gx = ((k % 7) as f64 - 3.0) * 0.18;
+        let gy = (((k / 7) % 7) as f64 - 3.0) * 0.18;
+        let genome = match k % 3 {
+            0 => g_phot.clone(),
+            1 => g_chemo.clone(),
+            _ => g_graz.clone(),
+        };
+        let sp_id = base_sp_id + k as u64;
+        w_cyst.life.spores.push(sim_life::DormantSpore {
+            id: sp_id,
+            parent: 1,
+            orig_birth_tick: 1,
+            generation: 2,
+            cell: wc,
+            position: [gx, gy, elev + 0.01],
+            genome,
+            biomass: m_sp,
+            autotrophic_stock: m_sp as f64,
+            encyst_tick: 0,
+            fixed: 4,
+            ingested: if k % 3 == 2 { 5 } else { 0 },
+            oxidized: 2,
+            fermented: 0,
+            second_parent: 0,
+            damage: 0.0,
+            senescence_load_ppm: 0,
+            senescence_rem: 0,
+            last_senescence_tick: 0,
+            dismantled_struct_c: if k % 3 == 2 { 6 } else { 0 },
+        });
+        w_cyst.patho.ensure_host(sp_id);
+    }
+    w_cyst.ocean_chem = sim_world::ocean_chem::OceanChem::new(&w_cyst.geo, &w_cyst.ledger);
+    sim(w_cyst.audit())?;
+    let t_cyst0 = Instant::now();
+    sim(w_cyst.advance(128))?;
+    let cyst_elapsed_ms = t_cyst0.elapsed().as_millis();
+    let cyst_drift = drift(&w_cyst);
+    ensure!(
+        cyst_drift.iter().all(|d| d == "0"),
+        "crowded cyst stress atomic drift: {cyst_drift:?}"
+    );
+    sim(w_cyst.audit())?;
+    ensure!(
+        w_cyst.patho_missing_death_origins == 0,
+        "crowded cyst stress missing death origins: {}",
+        w_cyst.patho_missing_death_origins
+    );
+    ensure!(
+        w_cyst.life.total_substep_clamp_count == 0,
+        "crowded cyst stress substep clamps: {}",
+        w_cyst.life.total_substep_clamp_count
+    );
+    ensure!(
+        w_cyst.life.total_substep_nonfinite_recoveries == 0,
+        "crowded cyst stress nonfinite recoveries: {}",
+        w_cyst.life.total_substep_nonfinite_recoveries
+    );
 
     let mut coarse = vec![];
     for enabled in [false, true] {
@@ -1504,8 +1804,26 @@ fn mechanisms(out: &Path) -> Result<()> {
             "threads": [1, 4, 16],
             "state_5000": hashes,
             "async_plate_commit": snapshots,
+            "state_5000_8t": hash_8t,
+            "async_plate_commit_8t": snap_8t,
             "coarse_10_years": coarse,
-            "observer_5000": sim(b.hash())?,
+            "observer_5000": h_obs_b,
+            "observer_telemetry_parity": h_obs_a == h_obs_b,
+            "serial_p6_fallback_parity": h_p6_par == h_p6_ser,
+            "simd_parity_scalar_sse2_avx2": simd_hashes,
+            "mid_window_pack_unpack_parity": h_mid_unint == h_mid_rest,
+            "cyst_stress": {
+                "initial_cysts": target_cysts,
+                "remaining_cysts": w_cyst.life.spores.len(),
+                "population": w_cyst.life.individual_count(),
+                "elapsed_ms": cyst_elapsed_ms as u64,
+                "rejected_attempts": w_cyst.life.spore_wake_rejected_attempts,
+                "rejected_distinct": w_cyst.life.spore_wake_rejected_distinct,
+                "atomic_drift": cyst_drift,
+                "substep_clamp_count": w_cyst.life.total_substep_clamp_count,
+                "substep_nonfinite_recoveries": w_cyst.life.total_substep_nonfinite_recoveries,
+                "missing_death_origins": w_cyst.patho_missing_death_origins
+            },
             "atomic_drift": drift(&a),
             "checkpoint_corruption_rejected": true,
             "orbital_samples_at_5000": a.samples(Channel::Orbital, 0, 8).len(),
@@ -1536,13 +1854,202 @@ fn audit(out: &Path) -> Result<()> {
     Ok(())
 }
 
+fn run_diag_fused(out_path: Option<&Path>) -> Result<()> {
+    const N_TICKS: u64 = 64;
+    const PINNED_HASH: &str = "f75f866c2e93a7f31a1ca29116bc6f47eb26d0fca80d20987b9002e838bae5ea";
+
+    let mut w = sim(World::new_saturated_benchmark(CANONICAL_SEED, 4096, 16384))?;
+    let _ = sim(w.seed_viral_strains(2))?;
+    sim(w.advance(8))?;
+    sim(w.audit())?;
+
+    let mut w_raw = w.clone();
+    let mut w_diag = w;
+    w_diag.world_stage_diag = Some(Box::default());
+    w_diag.life.fused_stage_diag = Some(Box::default());
+
+    let pool8 = rayon::ThreadPoolBuilder::new()
+        .num_threads(8)
+        .stack_size(8 * 1024 * 1024)
+        .build()?;
+
+    let raw_ns = pool8.install(|| -> Result<u128> {
+        let t0 = Instant::now();
+        sim(w_raw.advance(8 + N_TICKS))?;
+        Ok(t0.elapsed().as_nanos())
+    })?;
+    let diag_ns = pool8.install(|| -> Result<u128> {
+        let t0 = Instant::now();
+        sim(w_diag.advance(8 + N_TICKS))?;
+        Ok(t0.elapsed().as_nanos())
+    })?;
+
+    ensure!(w_raw.tick == 8 + N_TICKS && w_diag.tick == 8 + N_TICKS, "unexpected final tick");
+    sim(w_raw.audit())?;
+    sim(w_diag.audit())?;
+    let raw_hash = sim(w_raw.hash())?;
+    let diag_hash = sim(w_diag.hash())?;
+    ensure!(
+        raw_hash == diag_hash,
+        "diag-fused hash mismatch: raw={raw_hash} diag={diag_hash}"
+    );
+    ensure!(
+        raw_hash == PINNED_HASH,
+        "diag-fused pinned hash mismatch: got {raw_hash} expected {PINNED_HASH}"
+    );
+
+    let ws = w_diag
+        .world_stage_diag
+        .take()
+        .context("missing world_stage_diag")?;
+    let ls = w_diag
+        .life
+        .fused_stage_diag
+        .take()
+        .context("missing fused_stage_diag")?;
+    ensure!(ws.ticks == N_TICKS && ls.ticks == N_TICKS, "tick count mismatch");
+
+    let ms = |ns: u64| ns as f64 / 1.0e6 / (N_TICKS as f64);
+    let raw_ms_per_tick = raw_ns as f64 / 1.0e6 / (N_TICKS as f64);
+    let diag_ms_per_tick = diag_ns as f64 / 1.0e6 / (N_TICKS as f64);
+
+    let ws_sum_ns = ws.pre_life_geo_ns
+        + ws.pre_life_hashes_ns
+        + ws.pre_life_refresh_env_ns
+        + ws.pre_life_other_ns
+        + ws.life_tick_ns
+        + ws.post_ocean_bio_ns
+        + ws.post_deaths_ns
+        + ws.post_patho_excise_ns
+        + ws.post_l1_field_ns
+        + ws.post_l1_ocean_fvm_ns
+        + ws.post_patho_hosts_ns
+        + ws.post_patho_field_ns
+        + ws.post_weathering_ns;
+
+    let ls_sum_ns = ls.pre_broadcast_ns
+        + ls.stage0_wall_ns
+        + ls.stage_a_p1_wall_ns
+        + ls.stage_b_wall_ns
+        + ls.stage_c_p2_wall_ns
+        + ls.post_p5b_scatter_ns
+        + ls.post_p5b_crossed_ns
+        + ls.post_p5b_merge_ns
+        + ls.post_bc_overhead_ns
+        + ls.swept_pred_capture_ns
+        + ls.phase6_l1_visser_ns
+        + ls.phase6_l1_canopy_ns
+        + ls.phase6_meta_holling_ns
+        + ls.phase6_meta_eco_prep_ns
+        + ls.phase6_meta_org_slice_ns
+        + ls.phase6_l2_dev_ns
+        + ls.phase6_meta_repro_ns
+        + ls.phase6_other_ns;
+
+    let bcast_sum_ns = ls.stage0_wall_ns
+        + ls.stage_a_p1_wall_ns
+        + ls.stage_b_wall_ns
+        + ls.stage_c_p2_wall_ns;
+
+    let sizes = sim_life::struct_sizes_bytes();
+    let bns = sim_life::brain_and_sense_size_bytes();
+
+    let doc = json!({
+        "ticks": N_TICKS,
+        "threads": 8,
+        "raw_ms_per_tick": raw_ms_per_tick,
+        "diag_ms_per_tick": diag_ms_per_tick,
+        "raw_tps": if raw_ms_per_tick > 0.0 { 1000.0 / raw_ms_per_tick } else { 0.0 },
+        "raw_hash": raw_hash,
+        "diag_hash": diag_hash,
+        "hashes_match": raw_hash == diag_hash && raw_hash == PINNED_HASH,
+        "zero_drift": true,
+        "struct_sizes_bytes": {
+            "organism": sizes[0],
+            "mechanics_cache": sizes[1],
+            "predictive_forebrain": sizes[2],
+            "local_sensory_input": sizes[3],
+            "global_legged_job": sizes[4],
+            "global_pelagic_job": sizes[5],
+            "brain_and_sense": bns,
+        },
+        "world_stages_ms": {
+            "total_step": ms(ws.total_step_ns),
+            "pre_life_geo": ms(ws.pre_life_geo_ns),
+            "pre_life_hashes": ms(ws.pre_life_hashes_ns),
+            "pre_life_refresh_env": ms(ws.pre_life_refresh_env_ns),
+            "pre_life_other": ms(ws.pre_life_other_ns),
+            "life_tick": ms(ws.life_tick_ns),
+            "post_ocean_bio": ms(ws.post_ocean_bio_ns),
+            "post_deaths": ms(ws.post_deaths_ns),
+            "post_patho_excise": ms(ws.post_patho_excise_ns),
+            "post_l1_field": ms(ws.post_l1_field_ns),
+            "post_l1_ocean_fvm": ms(ws.post_l1_ocean_fvm_ns),
+            "post_patho_hosts": ms(ws.post_patho_hosts_ns),
+            "post_patho_field": ms(ws.post_patho_field_ns),
+            "post_weathering": ms(ws.post_weathering_ns),
+        },
+        "world_accounted_ms_per_tick": ms(ws_sum_ns),
+        "world_unaccounted_ms_per_tick": ms(ws.total_step_ns) - ms(ws_sum_ns),
+        "life_stages_ms": {
+            "total_life": ms(ls.total_life_ns),
+            "pre_broadcast": ms(ls.pre_broadcast_ns),
+            "stage0_wall": ms(ls.stage0_wall_ns),
+            "stage0_w0_merge": ms(ls.stage0_w0_merge_ns),
+            "stage_a_p1_wall": ms(ls.stage_a_p1_wall_ns),
+            "stage_b_wall": ms(ls.stage_b_wall_ns),
+            "stage_b_merge": ms(ls.stage_b_merge_ns),
+            "stage_c_p2_wall": ms(ls.stage_c_p2_wall_ns),
+            "post_p2_flora_drain": ms(ls.post_p2_flora_drain_ns),
+            "fused_bcast_total": ms(bcast_sum_ns),
+            "post_p5b_scatter": ms(ls.post_p5b_scatter_ns),
+            "post_p5b_crossed": ms(ls.post_p5b_crossed_ns),
+            "post_p5b_merge": ms(ls.post_p5b_merge_ns),
+            "post_bc_overhead": ms(ls.post_bc_overhead_ns),
+            "swept_pred_capture": ms(ls.swept_pred_capture_ns),
+            "phase6_l1_visser": ms(ls.phase6_l1_visser_ns),
+            "phase6_l1_canopy": ms(ls.phase6_l1_canopy_ns),
+            "phase6_meta_holling": ms(ls.phase6_meta_holling_ns),
+            "phase6_meta_eco_prep": ms(ls.phase6_meta_eco_prep_ns),
+            "phase6_meta_org_slice": ms(ls.phase6_meta_org_slice_ns),
+            "phase6_l2_dev": ms(ls.phase6_l2_dev_ns),
+            "phase6_meta_repro": ms(ls.phase6_meta_repro_ns),
+            "phase6_other": ms(ls.phase6_other_ns),
+        },
+        "life_accounted_ms_per_tick": ms(ls_sum_ns),
+        "life_unaccounted_ms_per_tick": ms(ls.total_life_ns) - ms(ls_sum_ns),
+        "counters": {
+            "stage0_cache_hits": ls.stage0_cache_hits,
+            "stage0_cache_misses": ls.stage0_cache_misses,
+            "p5b_crossed_orgs": ls.p5b_crossed_orgs,
+            "swept_fast_skip_ticks": ls.swept_fast_skip_ticks,
+            "swept_sparse_ticks": ls.swept_sparse_ticks,
+            "swept_par_ticks": ls.swept_par_ticks,
+        },
+    });
+
+    let serialized = serde_json::to_string_pretty(&doc)?;
+    if let Some(p) = out_path {
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(p, &serialized)?;
+    }
+    println!("{serialized}");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     ensure!(
         verification::validate_gate_contract(),
         "frozen threshold digest mismatch"
     );
-    fs::create_dir_all(&args.out)?;
+    if !matches!(args.mode, Mode::DiagFused) {
+        fs::create_dir_all(&args.out)?;
+    }
     match args.mode {
         Mode::Evolution => evolution(&args.out),
         Mode::CalibrateEcology => calibrate(&args.out).map(|_| ()),
@@ -1580,6 +2087,14 @@ fn main() -> Result<()> {
             let res = bench::run_diag_n8()?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
+        }
+        Mode::DiagFused => {
+            let out_opt = if args.out == Path::new("artifacts") {
+                None
+            } else {
+                Some(args.out.as_path())
+            };
+            run_diag_fused(out_opt)
         }
         Mode::Mutations => mutation_harness::run(Some(&args.out)),
         Mode::Replicates => replicates(&args.out),
@@ -1856,6 +2371,8 @@ fn main() -> Result<()> {
             use_non_interpenetrating_birth,
             use_age_expenditure_senescence,
             use_stock_dependent_sediment,
+            use_unified_feeding_kernel,
+            use_energetic_germination,
             save_ckpt,
         } => {
             // 1. Exact symmetry & zero-bias audit (basal founders + mutation sampler + mirrored cues).
@@ -2025,25 +2542,40 @@ fn main() -> Result<()> {
                                     if let Some(mr) = mutation_rate {
                                         w.life.mutation_rate = mr;
                                     }
-                                    w.life.enable_intralocus_recomb = enable_intralocus_recomb;
-                                    w.life.disable_p1_interface_mix = disable_p1;
+                                    if let Some(v) = enable_intralocus_recomb {
+                                        w.life.enable_intralocus_recomb = v;
+                                    }
+                                    if let Some(v) = disable_p1 {
+                                        w.life.disable_p1_interface_mix = v;
+                                    }
                                     if let Some(eps) = p2_eps {
                                         w.life.set_p2_spatial_eps(eps);
                                     }
-                                    w.life.disable_p3_mass_action_bed = disable_p3;
-                                    w.life.set_optical_modes(
-                                        disable_optical_relief,
-                                        use_projected_area_optical,
-                                        enable_f2_same_layer_par,
-                                    );
-                                    w.life.set_predation_birth_modes(
-                                        use_swept_contact_predation,
-                                        use_non_interpenetrating_birth,
-                                    );
-                                    w.life.set_stage_c_modes(
-                                        use_age_expenditure_senescence,
-                                        use_stock_dependent_sediment,
-                                    );
+                                    if let Some(v) = disable_p3 {
+                                        w.life.disable_p3_mass_action_bed = v;
+                                    }
+                                    let eff_d_rel =
+                                        disable_optical_relief.unwrap_or(w.life.disable_optical_relief);
+                                    let eff_proj_a = use_projected_area_optical
+                                        .unwrap_or(w.life.use_projected_area_optical);
+                                    let eff_f2_par = enable_f2_same_layer_par
+                                        .unwrap_or(w.life.enable_f2_same_layer_par);
+                                    w.life.set_optical_modes(eff_d_rel, eff_proj_a, eff_f2_par);
+                                    let eff_swept = use_swept_contact_predation
+                                        .unwrap_or(w.life.use_swept_contact_predation);
+                                    let eff_non_interp = use_non_interpenetrating_birth
+                                        .unwrap_or(w.life.use_non_interpenetrating_birth);
+                                    w.life.set_predation_birth_modes(eff_swept, eff_non_interp);
+                                    let eff_sen = use_age_expenditure_senescence
+                                        .unwrap_or(w.life.use_age_expenditure_senescence);
+                                    let eff_sed = use_stock_dependent_sediment
+                                        .unwrap_or(w.life.use_stock_dependent_sediment);
+                                    w.life.set_stage_c_modes(eff_sen, eff_sed);
+                                    let eff_ufk = use_unified_feeding_kernel
+                                        .unwrap_or(w.life.use_unified_feeding_kernel);
+                                    let eff_germ = use_energetic_germination
+                                        .unwrap_or(w.life.use_energetic_germination);
+                                    w.life.set_v21_biophysical_modes(eff_ufk, eff_germ);
                                     w.life.track_mutation_stats = true;
                                     w.life.track_stroke_telemetry = true;
                                     w.life.track_ecology_ledger = true;
@@ -2493,6 +3025,14 @@ fn main() -> Result<()> {
                                             json!(w.life.use_stock_dependent_sediment),
                                         );
                                         obj.insert(
+                                            "use_unified_feeding_kernel".to_string(),
+                                            json!(w.life.use_unified_feeding_kernel),
+                                        );
+                                        obj.insert(
+                                            "use_energetic_germination".to_string(),
+                                            json!(w.life.use_energetic_germination),
+                                        );
+                                        obj.insert(
                                             "mut_stats".to_string(),
                                             mut_stats_json(&w.life.mut_stats),
                                         );
@@ -2537,17 +3077,19 @@ fn main() -> Result<()> {
                     "seeds": seeds,
                     "start_seed": start_seed,
                     "mutation_rate": reported_mut_rate,
-                    "intralocus_recomb": enable_intralocus_recomb,
-                    "p1_interface_mix": !disable_p1,
+                    "intralocus_recomb": seed_reports.first().and_then(|s| s["intralocus_recomb"].as_bool()).unwrap_or(enable_intralocus_recomb.unwrap_or(true)),
+                    "p1_interface_mix": seed_reports.first().and_then(|s| s["p1_interface_mix"].as_bool()).unwrap_or(!disable_p1.unwrap_or(false)),
                     "p2_spatial_eps": p2_eps.unwrap_or(sim_life::DEFAULT_P2_SPATIAL_EPS).clamp(0.0, 1.0),
-                    "p3_mass_action_bed": !disable_p3,
-                    "disable_optical_relief": disable_optical_relief,
-                    "use_projected_area_optical": use_projected_area_optical,
-                    "enable_f2_same_layer_par": enable_f2_same_layer_par,
-                    "use_swept_contact_predation": use_swept_contact_predation,
-                    "use_non_interpenetrating_birth": use_non_interpenetrating_birth,
-                    "use_age_expenditure_senescence": use_age_expenditure_senescence,
-                    "use_stock_dependent_sediment": use_stock_dependent_sediment,
+                    "p3_mass_action_bed": seed_reports.first().and_then(|s| s["p3_mass_action_bed"].as_bool()).unwrap_or(!disable_p3.unwrap_or(false)),
+                    "disable_optical_relief": seed_reports.first().and_then(|s| s["disable_optical_relief"].as_bool()).unwrap_or(disable_optical_relief.unwrap_or(false)),
+                    "use_projected_area_optical": seed_reports.first().and_then(|s| s["use_projected_area_optical"].as_bool()).unwrap_or(use_projected_area_optical.unwrap_or(false)),
+                    "enable_f2_same_layer_par": seed_reports.first().and_then(|s| s["enable_f2_same_layer_par"].as_bool()).unwrap_or(enable_f2_same_layer_par.unwrap_or(false)),
+                    "use_swept_contact_predation": seed_reports.first().and_then(|s| s["use_swept_contact_predation"].as_bool()).unwrap_or(use_swept_contact_predation.unwrap_or(true)),
+                    "use_non_interpenetrating_birth": seed_reports.first().and_then(|s| s["use_non_interpenetrating_birth"].as_bool()).unwrap_or(use_non_interpenetrating_birth.unwrap_or(true)),
+                    "use_age_expenditure_senescence": seed_reports.first().and_then(|s| s["use_age_expenditure_senescence"].as_bool()).unwrap_or(use_age_expenditure_senescence.unwrap_or(true)),
+                    "use_stock_dependent_sediment": seed_reports.first().and_then(|s| s["use_stock_dependent_sediment"].as_bool()).unwrap_or(use_stock_dependent_sediment.unwrap_or(true)),
+                    "use_unified_feeding_kernel": seed_reports.first().and_then(|s| s["use_unified_feeding_kernel"].as_bool()).unwrap_or(use_unified_feeding_kernel.unwrap_or(true)),
+                    "use_energetic_germination": seed_reports.first().and_then(|s| s["use_energetic_germination"].as_bool()).unwrap_or(use_energetic_germination.unwrap_or(true)),
                 },
                 "symmetry_audit": {
                     "basal_all_zero": basal_all_zero,
@@ -2727,6 +3269,8 @@ fn main() -> Result<()> {
             use_non_interpenetrating_birth,
             use_age_expenditure_senescence,
             use_stock_dependent_sediment,
+            use_unified_feeding_kernel,
+            use_energetic_germination,
             disable_actuators,
             actuator_mode,
             focal_cohort,
@@ -2751,6 +3295,8 @@ fn main() -> Result<()> {
             use_non_interpenetrating_birth,
             use_age_expenditure_senescence,
             use_stock_dependent_sediment,
+            use_unified_feeding_kernel,
+            use_energetic_germination,
             disable_actuators,
             actuator_mode.as_deref(),
             focal_cohort.as_deref(),
@@ -10784,7 +11330,7 @@ fn run_step1_prepilot(ckpt_dir: &Path, rehearsal_seed: u64, out: &Path) -> Resul
 fn run_step0_check(ckpt: &Path, out: &Path) -> Result<()> {
     use std::collections::BTreeSet;
 
-    let mut w_sat = sim(World::new_saturated_benchmark(CANONICAL_SEED, 4096, 16384))?;
+    let mut w_sat = sim(World::new_saturated_benchmark_legacy(CANONICAL_SEED, 4096, 16384))?;
     let _ = sim(w_sat.seed_viral_strains(2))?;
     sim(w_sat.advance(8))?;
     let mut w_sat1 = w_sat.clone();
@@ -10910,6 +11456,26 @@ fn run_step0_check(ckpt: &Path, out: &Path) -> Result<()> {
         h_ck_pre_p0_4 == "97ee83f405c1e192917fd4d35f17f6139c215027199a5c0f06d5e2376005c272",
         "ckpt 512t pre-P0-4 equivalence hash mismatch: {h_ck_pre_p0_4}"
     );
+    let mut w_cand = sim(World::new_saturated_benchmark(CANONICAL_SEED, 4096, 16384))?;
+    let _ = sim(w_cand.seed_viral_strains(2))?;
+    sim(w_cand.advance(8))?;
+    let mut w_cand1 = w_cand.clone();
+    let mut w_cand8 = w_cand;
+    let sat_cand_1t_ms = pool1.install(|| -> Result<f64> {
+        let t0 = Instant::now();
+        sim(w_cand1.advance(8 + 64))?;
+        Ok(t0.elapsed().as_secs_f64() * 1000.0)
+    })?;
+    let sat_cand_8t_ms = pool8.install(|| -> Result<f64> {
+        let t0 = Instant::now();
+        sim(w_cand8.advance(8 + 64))?;
+        Ok(t0.elapsed().as_secs_f64() * 1000.0)
+    })?;
+    sim(w_cand1.audit())?;
+    let h_cand1 = sim(w_cand1.hash())?;
+    let h_cand8 = sim(w_cand8.hash())?;
+    ensure!(h_cand1 == h_cand8, "candidate sat 1t vs 8t hash mismatch: {h_cand1} != {h_cand8}");
+
     let doc = json!({
         "sat_64t_hash_1t": h_sat1,
         "sat_64t_hash_8t": h_sat8,
@@ -10917,6 +11483,11 @@ fn run_step0_check(ckpt: &Path, out: &Path) -> Result<()> {
         "sat_64t_1t_ms": sat_1t_ms,
         "sat_64t_8t_ms": sat_8t_ms,
         "sat_zero_drift": w_sat1.ledger.totals() == w_sat1.initial,
+        "sat_cand_64t_hash_1t": h_cand1,
+        "sat_cand_64t_hash_8t": h_cand8,
+        "sat_cand_64t_1t_ms": sat_cand_1t_ms,
+        "sat_cand_64t_8t_ms": sat_cand_8t_ms,
+        "sat_cand_zero_drift": w_cand1.ledger.totals() == w_cand1.initial,
         "ckpt_end_tick": w_ck.tick,
         "ckpt_512t_hash": h_ck,
         "ckpt_512t_legacy_v9_hash": h_ck_v9,
@@ -12790,6 +13361,8 @@ fn run_continue_pilot(
     use_non_interpenetrating_birth: Option<bool>,
     use_age_expenditure_senescence: Option<bool>,
     use_stock_dependent_sediment: Option<bool>,
+    use_unified_feeding_kernel: Option<bool>,
+    use_energetic_germination: Option<bool>,
     disable_actuators: Option<bool>,
     actuator_mode: Option<&str>,
     focal_cohort: Option<&str>,
@@ -12858,6 +13431,12 @@ fn run_continue_pilot(
     let eff_stock_sed =
         use_stock_dependent_sediment.unwrap_or(w.life.use_stock_dependent_sediment);
     w.life.set_stage_c_modes(eff_senescence, eff_stock_sed);
+    let eff_unified_feed =
+        use_unified_feeding_kernel.unwrap_or(w.life.use_unified_feeding_kernel);
+    let eff_energetic_germ =
+        use_energetic_germination.unwrap_or(w.life.use_energetic_germination);
+    w.life
+        .set_v21_biophysical_modes(eff_unified_feed, eff_energetic_germ);
     let eff_disable_actuators = matches!(eff_actuator_mode, FocalActuatorMode::AllOff);
     w.life.disable_actuator_strokes_diag = eff_disable_actuators;
     w.life.actuator_mask_diag = match eff_actuator_mode {
@@ -13721,6 +14300,14 @@ fn run_continue_pilot(
     out_obj.insert(
         "use_stock_dependent_sediment".to_string(),
         json!(w.life.use_stock_dependent_sediment),
+    );
+    out_obj.insert(
+        "use_unified_feeding_kernel".to_string(),
+        json!(w.life.use_unified_feeding_kernel),
+    );
+    out_obj.insert(
+        "use_energetic_germination".to_string(),
+        json!(w.life.use_energetic_germination),
     );
     out_obj.insert("cell_labile_total".to_string(), json!(cell_labile_final));
     out_obj.insert("buried_detritus_total".to_string(), json!(buried_detritus_final));
@@ -17344,21 +17931,81 @@ mod tests {
             _ => panic!("expected ContinuePilot"),
         }
 
-        let pt = Args::try_parse_from([
+        let pt = Args::try_parse_from(["verification", "pilot-taxis"])
+            .expect("clap parse default pilot-taxis flags");
+        match pt.mode {
+            Mode::PilotTaxis {
+                enable_intralocus_recomb,
+                disable_p1,
+                disable_p3,
+                disable_optical_relief,
+                use_projected_area_optical,
+                enable_f2_same_layer_par,
+                use_swept_contact_predation,
+                use_non_interpenetrating_birth,
+                use_age_expenditure_senescence,
+                use_stock_dependent_sediment,
+                use_unified_feeding_kernel,
+                use_energetic_germination,
+                ..
+            } => {
+                assert_eq!(enable_intralocus_recomb, None);
+                assert_eq!(disable_p1, None);
+                assert_eq!(disable_p3, None);
+                assert_eq!(disable_optical_relief, None);
+                assert_eq!(use_projected_area_optical, None);
+                assert_eq!(enable_f2_same_layer_par, None);
+                assert_eq!(use_swept_contact_predation, None);
+                assert_eq!(use_non_interpenetrating_birth, None);
+                assert_eq!(use_age_expenditure_senescence, None);
+                assert_eq!(use_stock_dependent_sediment, None);
+                assert_eq!(use_unified_feeding_kernel, None);
+                assert_eq!(use_energetic_germination, None);
+            }
+            _ => panic!("expected PilotTaxis"),
+        }
+        let pt_on = Args::try_parse_from([
             "verification",
             "pilot-taxis",
             "--use-age-expenditure-senescence",
             "--use-stock-dependent-sediment",
+            "--use-unified-feeding-kernel",
+            "--use-energetic-germination",
         ])
-        .expect("clap parse pilot-taxis Stage-C flags");
-        match pt.mode {
+        .expect("clap parse pilot-taxis true flags");
+        match pt_on.mode {
             Mode::PilotTaxis {
                 use_age_expenditure_senescence,
                 use_stock_dependent_sediment,
+                use_unified_feeding_kernel,
+                use_energetic_germination,
                 ..
             } => {
-                assert!(use_age_expenditure_senescence);
-                assert!(use_stock_dependent_sediment);
+                assert_eq!(use_age_expenditure_senescence, Some(true));
+                assert_eq!(use_stock_dependent_sediment, Some(true));
+                assert_eq!(use_unified_feeding_kernel, Some(true));
+                assert_eq!(use_energetic_germination, Some(true));
+            }
+            _ => panic!("expected PilotTaxis"),
+        }
+        let pt_off = Args::try_parse_from([
+            "verification",
+            "pilot-taxis",
+            "--enable-intralocus-recomb=false",
+            "--use-unified-feeding-kernel=false",
+            "--use-energetic-germination=false",
+        ])
+        .expect("clap parse pilot-taxis false flags");
+        match pt_off.mode {
+            Mode::PilotTaxis {
+                enable_intralocus_recomb,
+                use_unified_feeding_kernel,
+                use_energetic_germination,
+                ..
+            } => {
+                assert_eq!(enable_intralocus_recomb, Some(false));
+                assert_eq!(use_unified_feeding_kernel, Some(false));
+                assert_eq!(use_energetic_germination, Some(false));
             }
             _ => panic!("expected PilotTaxis"),
         }
@@ -17406,6 +18053,7 @@ mod tests {
             senescence_load_ppm: 0,
             senescence_rem: 0,
             last_senescence_tick: 0,
+            dismantled_struct_c: 0,
         };
         sp.id = 50;
         sp.parent = 10;
@@ -17722,6 +18370,7 @@ mod tests {
             senescence_load_ppm: 0,
             senescence_rem: 0,
             last_senescence_tick: 15,
+            dismantled_struct_c: 0,
         });
 
         let mut haz = NodeBucketHazardObserver::default();
@@ -17966,6 +18615,7 @@ mod tests {
             senescence_load_ppm: 0,
             senescence_rem: 0,
             last_senescence_tick: 1,
+            dismantled_struct_c: 0,
         });
         haz.observe_pre_step(&w);
         w.life.organisms.push(c_sp);
@@ -18085,6 +18735,7 @@ mod tests {
             senescence_load_ppm: 0,
             senescence_rem: 0,
             last_senescence_tick: 100,
+            dismantled_struct_c: 0,
         });
 
         let hash_before_assay = w.hash().expect("hash before assay");
@@ -18189,6 +18840,7 @@ mod tests {
             senescence_load_ppm: 0,
             senescence_rem: 0,
             last_senescence_tick: 202,
+            dismantled_struct_c: 0,
         });
         acc.observe_post_step(&w);
         let wl_end = acc.wake_ledger.to_json();

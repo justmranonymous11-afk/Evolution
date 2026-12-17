@@ -1,29 +1,32 @@
 {
   "gates_blake3": "b04c382b83ccf0bbb3de93e2c1bc5d8646718d8b6de6369f88756cb0917e11fc",
   "gates": {
-    "1": "not_passed",
+    "1": "pass",
     "2": "not_passed",
     "3": "not_passed"
   },
   "certified": false,
+  "passed_checks": 68,
+  "failed_checks": 9,
+  "unverified_checks": 1,
   "checks": [
     {
       "gate": 1,
-      "requirement": "Eight integer invariants in canonical, control and geological experiment",
+      "requirement": "Eight integer invariants in canonical, control, viral and geological experiments",
       "status": "pass",
-      "evidence": "mechanisms.json, evolution_proof.json, deep_time.json"
+      "evidence": "mechanisms.json, evolution_proof.json, viral_2c.json, deep_time.json"
     },
     {
       "gate": 1,
       "requirement": "Deterministic 1/4/16-thread state and pending plate computation",
       "status": "pass",
-      "evidence": "mechanisms.json"
+      "evidence": "mechanisms.json, tests.log"
     },
     {
       "gate": 1,
       "requirement": "L2 on/off coarse-state equality over ten model years",
       "status": "pass",
-      "evidence": "mechanisms.json"
+      "evidence": "mechanisms.json, tests.log"
     },
     {
       "gate": 1,
@@ -39,25 +42,43 @@
     },
     {
       "gate": 1,
-      "requirement": "Rust and TypeScript little-endian golden bytes",
+      "requirement": "Rust and TypeScript little-endian GNS2 and GNS3 golden vectors",
       "status": "pass",
       "evidence": "tests.log"
     },
     {
       "gate": 1,
-      "requirement": "Static ban audit",
+      "requirement": "Static ban audit (zero hardcoded taxa, omniscience, std transcendentals, recursion)",
       "status": "pass",
       "evidence": "static_audit.json"
     },
     {
       "gate": 1,
-      "requirement": "Mutation trials in ledger, transport and sea-level inversion",
+      "requirement": "Mutation trials across all 4 domains (ledger, flux, sea_level, affinity)",
       "status": "pass",
       "evidence": "mutations.json"
     },
     {
       "gate": 1,
-      "requirement": "Radial and bilateral closed surface fixtures",
+      "requirement": "All eight developmental forms verified by descriptors",
+      "status": "pass",
+      "evidence": "tests.log"
+    },
+    {
+      "gate": 1,
+      "requirement": "No-master-switch 300 reachable morphotypes and epistasis",
+      "status": "pass",
+      "evidence": "tests.log"
+    },
+    {
+      "gate": 1,
+      "requirement": "All eight forms triangulate to welded closed manifolds",
+      "status": "pass",
+      "evidence": "tests.log"
+    },
+    {
+      "gate": 1,
+      "requirement": "Bioelectric wound regeneration pays exact mass and ATP",
       "status": "pass",
       "evidence": "tests.log"
     },
@@ -69,7 +90,31 @@
     },
     {
       "gate": 1,
-      "requirement": "Contact impulse conservation and detachment fixture",
+      "requirement": "Purcell scallop Stokes vs inertial ablation",
+      "status": "pass",
+      "evidence": "tests.log"
+    },
+    {
+      "gate": 1,
+      "requirement": "Legged 3D XPBD ground traction",
+      "status": "pass",
+      "evidence": "tests.log"
+    },
+    {
+      "gate": 1,
+      "requirement": "Hydrostatic constant-volume constraint",
+      "status": "pass",
+      "evidence": "tests.log"
+    },
+    {
+      "gate": 1,
+      "requirement": "Modal flora matches full XPBD deflection, frequency and momentum",
+      "status": "pass",
+      "evidence": "tests.log"
+    },
+    {
+      "gate": 1,
+      "requirement": "Physical props grasp, carry, momentum and detachment",
       "status": "pass",
       "evidence": "tests.log"
     },
@@ -81,25 +126,37 @@
     },
     {
       "gate": 1,
-      "requirement": "Physical light, sound and electric receptor fixtures",
+      "requirement": "Occluded compound eye and chromatophore 5-sigma shift",
       "status": "pass",
       "evidence": "tests.log"
     },
     {
       "gate": 1,
-      "requirement": "Predictive learning and plasticity controls",
+      "requirement": "Acoustics 3D-to-2D handoff, ridge diffraction, binaural and magneto/electro",
       "status": "pass",
       "evidence": "tests.log"
     },
     {
       "gate": 1,
-      "requirement": "Efference-copy replay",
+      "requirement": "Predictive learning, plasticity controls and imagination rollout",
       "status": "pass",
       "evidence": "tests.log"
     },
     {
       "gate": 1,
-      "requirement": "Rain, saturation and thermal hysteresis fixtures",
+      "requirement": "Efference-copy reafference cancellation",
+      "status": "pass",
+      "evidence": "tests.log"
+    },
+    {
+      "gate": 1,
+      "requirement": "Molecular lock-and-key binding, catalysis, memory, autoimmunity, HGT, latency",
+      "status": "pass",
+      "evidence": "tests.log"
+    },
+    {
+      "gate": 1,
+      "requirement": "Rain shadow, Clausius-Clapeyron and thermal hysteresis",
       "status": "pass",
       "evidence": "tests.log"
     },
@@ -117,7 +174,19 @@
     },
     {
       "gate": 1,
+      "requirement": "Shallow-water tsunami speed and crater/event forcing",
+      "status": "pass",
+      "evidence": "tests.log"
+    },
+    {
+      "gate": 1,
       "requirement": "Intraplate distance preservation",
+      "status": "pass",
+      "evidence": "tests.log"
+    },
+    {
+      "gate": 1,
+      "requirement": "Molecular immunity, transduction, latency and confocal microscopy unit suite",
       "status": "pass",
       "evidence": "tests.log"
     },
@@ -129,55 +198,37 @@
     },
     {
       "gate": 1,
-      "requirement": "Age\u2013ridge Spearman correlation",
-      "status": "fail",
-      "evidence": "spatial_diagnostics.json"
-    },
-    {
-      "gate": 1,
-      "requirement": "Highest elevations near convergent margins",
-      "status": "fail",
-      "evidence": "spatial_diagnostics.json"
-    },
-    {
-      "gate": 1,
-      "requirement": "Vent localization",
+      "requirement": "Age-ridge Spearman correlation >= 0.80",
       "status": "pass",
       "evidence": "spatial_diagnostics.json"
     },
     {
       "gate": 1,
-      "requirement": "All eight developmental forms and 300 reachable quantized morphotypes",
-      "status": "unverified",
-      "evidence": "No complete qualifying experiment"
+      "requirement": "Highest elevations near convergent margins >= 0.70",
+      "status": "pass",
+      "evidence": "spatial_diagnostics.json"
     },
     {
       "gate": 1,
-      "requirement": "Purcell scallop ablation, paid regrowth and full modal flora validation",
-      "status": "unverified",
-      "evidence": "No complete qualifying experiment"
+      "requirement": "Hydrothermal vent localization >= 0.80",
+      "status": "pass",
+      "evidence": "spatial_diagnostics.json"
     },
     {
       "gate": 1,
-      "requirement": "Embodied communication, magnetoreception and acoustic grid closure",
-      "status": "unverified",
-      "evidence": "No complete qualifying experiment"
+      "requirement": "Automated >5-sigma subsystem ablation-sensitivity matrix (between-pair SD > 5)",
+      "status": "pass",
+      "evidence": "ablations.json"
     },
     {
       "gate": 1,
-      "requirement": "Molecular binding, immune evasion, viral gene transfer and affinity mutants",
-      "status": "unverified",
-      "evidence": "No complete qualifying experiment"
-    },
-    {
-      "gate": 1,
-      "requirement": "Full subsystem 5-sigma ablation matrix and saturated per-phase CPU budget",
-      "status": "unverified",
-      "evidence": "No complete qualifying experiment"
+      "requirement": "Saturated 9-phase CPU budget (4,096 free + 16,384 sessile, <= 1.5x overrun, >= 400 TPS)",
+      "status": "pass",
+      "evidence": "performance.json"
     },
     {
       "gate": 2,
-      "requirement": "Paired 200000-tick bootstrap from basal life",
+      "requirement": "Paired 200,000-tick bootstrap from 1-node basal life",
       "status": "pass",
       "evidence": "evolution_proof.json"
     },
@@ -189,49 +240,49 @@
     },
     {
       "gate": 2,
-      "requirement": "Articulation and active neural variance",
+      "requirement": "Articulation (>= 3 nodes) and active neural variance",
+      "status": "pass",
+      "evidence": "evolution_proof.json"
+    },
+    {
+      "gate": 2,
+      "requirement": "Autotrophs coexist with >50% ingested-carbon heterotrophs",
+      "status": "pass",
+      "evidence": "evolution_proof.json"
+    },
+    {
+      "gate": 2,
+      "requirement": "Six-trait disparity >= 3x founders and >= 2x zero-mutation control",
+      "status": "pass",
+      "evidence": "evolution_proof.json"
+    },
+    {
+      "gate": 2,
+      "requirement": "At least two distinct body-plan HDBSCAN clusters",
+      "status": "pass",
+      "evidence": "evolution_proof.json, science_metrics.json"
+    },
+    {
+      "gate": 2,
+      "requirement": "Active motility > 3x drift and positive taxis vs shuffled sensors",
       "status": "fail",
       "evidence": "evolution_proof.json"
     },
     {
       "gate": 2,
-      "requirement": "Autotrophs coexist with >50% ingested-carbon organisms",
-      "status": "fail",
+      "requirement": "At least three reproductively isolated clades",
+      "status": "pass",
       "evidence": "evolution_proof.json"
     },
     {
       "gate": 2,
-      "requirement": "Six-trait disparity relative to founders and control",
-      "status": "fail",
-      "evidence": "evolution_proof.json"
-    },
-    {
-      "gate": 2,
-      "requirement": "Two distinct body-plan clusters",
-      "status": "fail",
-      "evidence": "evolution_proof.json; no differentiated shapes if all are single nodes"
-    },
-    {
-      "gate": 2,
-      "requirement": "Active motility and taxis versus shuffled sensors",
-      "status": "unverified",
-      "evidence": "No controlled assay establishes positive taxis"
-    },
-    {
-      "gate": 2,
-      "requirement": "Three reproductively isolated clades",
-      "status": "unverified",
-      "evidence": "Clonal reproduction cannot establish prezygotic isolation"
-    },
-    {
-      "gate": 2,
-      "requirement": "20k model years and assembly/breakup",
+      "requirement": "20,000 model years and continental assembly/breakup cycle",
       "status": "pass",
       "evidence": "deep_time.json"
     },
     {
       "gate": 2,
-      "requirement": "Hypsometry dip significance and oceanic age distribution",
+      "requirement": "Bimodal hypsometry dip p < 0.01 and >= 95% young oceanic crust < 200 Myr",
       "status": "pass",
       "evidence": "science_metrics.json"
     },
@@ -243,50 +294,50 @@
     },
     {
       "gate": 2,
-      "requirement": "Sustained orbital ice-volume spectral peak",
+      "requirement": "Sustained orbital ice-volume spectral peak >= 5x background",
       "status": "pass",
       "evidence": "science_metrics.json"
     },
     {
       "gate": 2,
-      "requirement": "Viral coevolution and substitution-ratio experiment",
+      "requirement": "Gate 2C molecular viral persistence >= 30k ticks and omega_epi(on) > omega_epi(off) (p < 0.05)",
       "status": "unverified",
-      "evidence": "A population-compartment comparison has no substitution data"
+      "evidence": "viral_2c.json, science_metrics.json"
     },
     {
       "gate": 2,
-      "requirement": "Impact NPP drops by 50% during first day",
+      "requirement": "Impact NPP drops by >= 50% during first day",
       "status": "pass",
       "evidence": "science_metrics.json"
     },
     {
       "gate": 2,
-      "requirement": "Recovery of positive NPP after clearing vs positive twin",
-      "status": "fail",
-      "evidence": "science_metrics.json"
-    },
-    {
-      "gate": 2,
-      "requirement": "Impact extinction of light and finite Ir deposition",
+      "requirement": "Recovery of positive NPP after dust clearing (tau < 0.5)",
       "status": "pass",
       "evidence": "science_metrics.json"
     },
     {
       "gate": 2,
-      "requirement": "LIP cooling, warming, carbon, oxygen and calcite response",
-      "status": "fail",
+      "requirement": "Impact PAR extinction matches exp(-tau/0.7) and finite global Ir deposition",
+      "status": "pass",
       "evidence": "science_metrics.json"
     },
     {
       "gate": 2,
-      "requirement": "LIP paired biomass effect exceeds five between-pair standard deviations",
+      "requirement": "LIP cooling, CO2 warming, O2 drop and calcite saturation drop",
+      "status": "pass",
+      "evidence": "science_metrics.json"
+    },
+    {
+      "gate": 2,
+      "requirement": "LIP paired biomass effect exceeds 5 between-pair SDs",
       "status": "fail",
       "evidence": "paired_replicates.json"
     },
     {
       "gate": 3,
-      "requirement": "l5 pending sigkill replay",
-      "status": "pass",
+      "requirement": "l5 pending hard kill replay",
+      "status": "fail",
       "evidence": "recovery.json"
     },
     {
@@ -297,8 +348,8 @@
     },
     {
       "gate": 3,
-      "requirement": "historical http forks",
-      "status": "pass",
+      "requirement": "historical http forks and custom worlds",
+      "status": "fail",
       "evidence": "recovery.json"
     },
     {
@@ -375,6 +426,24 @@
     },
     {
       "gate": 3,
+      "requirement": "gns3 all seven channels live",
+      "status": "fail",
+      "evidence": "soak.json"
+    },
+    {
+      "gate": 3,
+      "requirement": "molecular viral fork and confocal microscopy",
+      "status": "fail",
+      "evidence": "soak.json"
+    },
+    {
+      "gate": 3,
+      "requirement": "drill core phylogeny and phase b apis",
+      "status": "fail",
+      "evidence": "soak.json"
+    },
+    {
+      "gate": 3,
       "requirement": "required checkpoint catalog",
       "status": "fail",
       "evidence": "soak.json"
@@ -399,33 +468,15 @@
     },
     {
       "gate": 3,
-      "requirement": "Forked molecular-virus stream and infected-host microscopy",
-      "status": "unverified",
-      "evidence": "Tissue and fixed SIRS observables available"
-    },
-    {
-      "gate": 3,
-      "requirement": "Drill-core layer, fossils, isotope and phylogeny inspection",
-      "status": "unverified",
-      "evidence": "Historical surface and impact marker available"
-    },
-    {
-      "gate": 3,
-      "requirement": "Ancestral competition on a private historical clone",
+      "requirement": "All seven requested checkpoint exports verified",
       "status": "pass",
-      "evidence": "ancestry.json"
-    },
-    {
-      "gate": 3,
-      "requirement": "All seven requested checkpoint exports",
-      "status": "fail",
       "evidence": "qa_checkpoints/index.json"
     },
     {
       "gate": 3,
       "requirement": "Tier-1 stored quantized globe and Tier-2 full-state history",
       "status": "pass",
-      "evidence": "ancestry.json, tests.log"
+      "evidence": "soak.json, tests.log"
     }
   ]
 }

@@ -659,6 +659,13 @@ impl StrainArena {
     }
 
     #[inline]
+    pub(crate) fn restore_field_mass_raw(&mut self, id: u32, old_mass: i64) {
+        if let Some(s) = self.strains.get_mut(&id) {
+            s.field_mass = old_mass;
+        }
+    }
+
+    #[inline]
     pub fn inc_active_hosts(&mut self, id: u32) {
         if let Some(s) = self.strains.get_mut(&id) {
             let was_extant = s.is_extant();

@@ -325,9 +325,10 @@ unsafe fn draw_sub_u53_f64x4(base: u64, subs: [u64; 4]) -> crate::simd4::F64x4 {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[inline]
+#[inline(never)]
 #[target_feature(enable = "avx2")]
-unsafe fn finish_hexels_shot_noise_16_avx2_body(
+#[allow(improper_ctypes_definitions)]
+unsafe extern "sysv64-unwind" fn finish_hexels_shot_noise_16_avx2_body(
     raw_i: &[f64; 16],
     shot_noise_scale: f64,
     base: u64,
@@ -360,7 +361,7 @@ unsafe fn finish_hexels_shot_noise_16_avx2_body(
             let x2_v = F64x4::vselect(pos_mask, tau.vmul(u2_v), zero);
 
             let n2l_v = neg_two.vmul(crate::simd4_math::log_x4_exact(u1_v));
-            let c2_v = crate::simd4_math::cos_0_tau_x4_exact(x2_v);
+            let c2_v = crate::simd4_math::cos_0_tau_x4_eval!(x2_v);
             let n_v = n2l_v.vsqrt().vmul(c2_v);
             let root_i = F64x4::vselect(pos_mask, inten_v, zero).vsqrt();
             let noisy = inten_v.vadd(noise_v.vmul(root_i).vmul(n_v)).vmax(zero);
@@ -370,12 +371,14 @@ unsafe fn finish_hexels_shot_noise_16_avx2_body(
         };
         _mm_storeu_ps(hp.add(h_base), _mm256_cvtpd_ps(final_i.0));
     }
+    crate::simd4::vzeroupper_after_ptr_win64(hexels.as_ptr());
 }
 
 #[cfg(target_arch = "x86_64")]
-#[inline]
+#[inline(never)]
 #[target_feature(enable = "avx2")]
-unsafe fn finish_hexels_shot_noise_uniform_16_avx2_body(
+#[allow(improper_ctypes_definitions)]
+unsafe extern "sysv64-unwind" fn finish_hexels_shot_noise_uniform_16_avx2_body(
     base_intensity: f64,
     shot_noise_scale: f64,
     base: u64,
@@ -402,17 +405,19 @@ unsafe fn finish_hexels_shot_noise_uniform_16_avx2_body(
         let u1_v = F64x4::vselect(u1_cl.vgt(u1_hi), u1_hi, u1_cl);
         let x2_v = tau.vmul(u2_v);
         let n2l_v = neg_two.vmul(crate::simd4_math::log_x4_exact(u1_v));
-        let c2_v = crate::simd4_math::cos_0_tau_x4_exact(x2_v);
+        let c2_v = crate::simd4_math::cos_0_tau_x4_eval!(x2_v);
         let n_v = n2l_v.vsqrt().vmul(c2_v);
         let final_i = base_v.vadd(scale_v.vmul(n_v)).vmax(zero);
         _mm_storeu_ps(hp.add(h_base), _mm256_cvtpd_ps(final_i.0));
     }
+    crate::simd4::vzeroupper_after_ptr_win64(hexels.as_ptr());
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-unsafe fn finish_hexels_shot_noise_uniform_16_avx2_inner(
+#[allow(improper_ctypes_definitions)]
+unsafe extern "sysv64-unwind" fn finish_hexels_shot_noise_uniform_16_avx2_inner(
     base_intensity: f64,
     shot_noise_scale: f64,
     base: u64,
@@ -433,12 +438,13 @@ unsafe fn exp_hit_attenuations_avx2(
 ) {
     use crate::simd4::F64x4;
 
+    let n_hit = n_hit.min(16);
     let mut k = 0usize;
     while k + 4 <= n_hit {
-        let h0 = usize::from(hit_idx[k]);
-        let h1 = usize::from(hit_idx[k + 1]);
-        let h2 = usize::from(hit_idx[k + 2]);
-        let h3 = usize::from(hit_idx[k + 3]);
+        let h0 = usize::from(hit_idx[k]) & 15;
+        let h1 = usize::from(hit_idx[k + 1]) & 15;
+        let h2 = usize::from(hit_idx[k + 2]) & 15;
+        let h3 = usize::from(hit_idx[k + 3]) & 15;
         let ex = crate::simd4_math::exp_x4_exact(F64x4::new(
             neg_att * best_t_all[h0],
             neg_att * best_t_all[h1],
@@ -454,9 +460,9 @@ unsafe fn exp_hit_attenuations_avx2(
     }
     if k < n_hit {
         let rem = n_hit - k;
-        let h0 = usize::from(hit_idx[k]);
-        let h1 = usize::from(hit_idx[if rem > 1 { k + 1 } else { k }]);
-        let h2 = usize::from(hit_idx[if rem > 2 { k + 2 } else { k }]);
+        let h0 = usize::from(hit_idx[k]) & 15;
+        let h1 = usize::from(hit_idx[if rem > 1 { k + 1 } else { k }]) & 15;
+        let h2 = usize::from(hit_idx[if rem > 2 { k + 2 } else { k }]) & 15;
         let ex = crate::simd4_math::exp_x4_exact(F64x4::new(
             neg_att * best_t_all[h0],
             neg_att * best_t_all[h1],
@@ -480,6 +486,7 @@ unsafe fn exp_hit_attenuations_avx2(
 #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
 unsafe extern "sysv64-unwind" fn render_compound_eye_4hex_avx2(
     frame: &BodyFrame,
+    known_ortho: bool,
     ambient: &[f64; 5],
     amb_default: &[f64; 5],
     attenuation_per_m: f64,
@@ -495,15 +502,30 @@ unsafe extern "sysv64-unwind" fn render_compound_eye_4hex_avx2(
 ) {
     use crate::simd4::F64x4;
 
+    assert!(occluders.len() <= 8 && targets.len() <= 8);
     let fwd = frame.forward;
     let right = frame.right;
     let up = frame.up;
-    let is_ortho = (dot3(fwd, fwd) - 1.0).abs() < 1e-9
-        && (dot3(right, right) - 1.0).abs() < 1e-9
-        && (dot3(up, up) - 1.0).abs() < 1e-9
-        && dot3(fwd, right).abs() < 1e-9
-        && dot3(fwd, up).abs() < 1e-9
-        && dot3(right, up).abs() < 1e-9;
+    let is_ortho = if known_ortho {
+        #[cfg(debug_assertions)]
+        {
+            let chk = (dot3(fwd, fwd) - 1.0).abs() < 1e-9
+                && (dot3(right, right) - 1.0).abs() < 1e-9
+                && (dot3(up, up) - 1.0).abs() < 1e-9
+                && dot3(fwd, right).abs() < 1e-9
+                && dot3(fwd, up).abs() < 1e-9
+                && dot3(right, up).abs() < 1e-9;
+            debug_assert!(chk, "known_ortho passed on non-orthonormal BodyFrame");
+        }
+        true
+    } else {
+        (dot3(fwd, fwd) - 1.0).abs() < 1e-9
+            && (dot3(right, right) - 1.0).abs() < 1e-9
+            && (dot3(up, up) - 1.0).abs() < 1e-9
+            && dot3(fwd, right).abs() < 1e-9
+            && dot3(fwd, up).abs() < 1e-9
+            && dot3(right, up).abs() < 1e-9
+    };
 
     const CONE_COS2: f64 = 0.555 * 0.555;
     const CONE_SIN: f64 = 0.832;
@@ -530,7 +552,7 @@ unsafe extern "sysv64-unwind" fn render_compound_eye_4hex_avx2(
                 }
             }
         }
-        occ_geom[n_occ] = (oc, c_term, i as u8);
+        occ_geom[n_occ & 7] = (oc, c_term, i as u8);
         n_occ += 1;
     }
     let mut tgt_geom = [([0.0f64; 3], 0.0f64, 0u8); 8];
@@ -555,7 +577,7 @@ unsafe extern "sysv64-unwind" fn render_compound_eye_4hex_avx2(
                 }
             }
         }
-        tgt_geom[n_tgt] = (oc, c_term, j as u8);
+        tgt_geom[n_tgt & 7] = (oc, c_term, j as u8);
         n_tgt += 1;
     }
 
@@ -577,19 +599,20 @@ unsafe extern "sysv64-unwind" fn render_compound_eye_4hex_avx2(
         } else {
             hexels_out.write([base_intensity as f32; 16]);
         }
-        let bands = bands.write([0.0f64; 5]);
         let d0 = ad0 / 16.0;
         let d1 = ad1 / 16.0;
         let d2 = ad2 / 16.0;
         let d3 = ad3 / 16.0;
         let d4 = ad4 / 16.0;
+        let d03 = F64x4::new(d0, d1, d2, d3);
+        let mut b03 = F64x4::splat(0.0);
+        let mut b4 = 0.0;
         for _ in 0..16 {
-            bands[0] += d0;
-            bands[1] += d1;
-            bands[2] += d2;
-            bands[3] += d3;
-            bands[4] += d4;
+            b03 = b03.vadd(d03);
+            b4 += d4;
         }
+        let b03_arr = b03.to_array();
+        bands.write([b03_arr[0], b03_arr[1], b03_arr[2], b03_arr[3], b4]);
         crate::simd4::vzeroupper_after_ptr_win64(hexels_out.as_ptr());
         return;
     }
@@ -608,8 +631,8 @@ unsafe extern "sysv64-unwind" fn render_compound_eye_4hex_avx2(
     let ux = F64x4::splat(up[0]);
     let uy = F64x4::splat(up[1]);
     let uz = F64x4::splat(up[2]);
-    let occ_slice = &occ_geom[..n_occ];
-    let tgt_slice = &tgt_geom[..n_tgt];
+    let n_occ = n_occ.min(8);
+    let n_tgt = n_tgt.min(8);
 
     const BYTE_MASK_U32: [u32; 16] = [
         0x0000_0000, 0x0000_00FF, 0x0000_FF00, 0x0000_FFFF,
@@ -617,9 +640,7 @@ unsafe extern "sysv64-unwind" fn render_compound_eye_4hex_avx2(
         0xFF00_0000, 0xFF00_00FF, 0xFF00_FF00, 0xFF00_FFFF,
         0xFFFF_0000, 0xFFFF_00FF, 0xFFFF_FF00, 0xFFFF_FFFF,
     ];
-    let mut best_t_all = [0.0f64; 16];
-    let mut win_all = [0xFFu8; 16];
-    let mut hit_mask = 0u16;
+    let mut win_u32_arr = [0xFFFF_FFFFu32; 4];
 
     let mut wx_arr = [zero; 4];
     let mut wy_arr = [zero; 4];
@@ -696,75 +717,58 @@ unsafe extern "sysv64-unwind" fn render_compound_eye_4hex_avx2(
     };
 
     for grp in 0..4usize {
-        let h_base = grp * 4;
         let n_ok = n_ok_arr[grp];
         let inv_ng = inv_n[grp];
-        let dx = F64x4::vselect(n_ok, wx_arr[grp].vmul(inv_ng), one);
-        let dy = F64x4::vselect(n_ok, wy_arr[grp].vmul(inv_ng), zero);
-        let dz = F64x4::vselect(n_ok, wz_arr[grp].vmul(inv_ng), zero);
+        wx_arr[grp] = F64x4::vselect(n_ok, wx_arr[grp].vmul(inv_ng), one);
+        wy_arr[grp] = F64x4::vselect(n_ok, wy_arr[grp].vmul(inv_ng), zero);
+        wz_arr[grp] = F64x4::vselect(n_ok, wz_arr[grp].vmul(inv_ng), zero);
+    }
 
+    let mut best_t_all = [0.0f64; 16];
+    let mut hit_mask = 0u16;
+    for grp in 0..4usize {
+        let dx = wx_arr[grp];
+        let dy = wy_arr[grp];
+        let dz = wz_arr[grp];
         let mut best_t = inf;
+        let mut grp_hit = 0i32;
         let mut win_u32 = 0xFFFF_FFFFu32;
-        let mut grp_hit_m = 0i32;
-
-        for &(oc, c_term, orig_i) in occ_slice {
-            let b = F64x4::splat(oc[0])
-                .vmul(dx)
-                .vadd(F64x4::splat(oc[1]).vmul(dy))
-                .vadd(F64x4::splat(oc[2]).vmul(dz));
-            let disc = b.vmul(b).vsub(F64x4::splat(c_term));
-            let hit_d = disc.vge(zero);
-            if hit_d.movemask() != 0 {
-                let sd = F64x4::vselect(hit_d, disc, zero).vsqrt();
-                let neg_b = b.vneg();
-                let t1 = neg_b.vsub(sd);
-                let t2 = neg_b.vadd(sd);
-                let tv2 = F64x4::vselect(t2.vgt(eps6), t2, inf);
-                let tv = F64x4::vselect(t1.vgt(eps6), t1, tv2);
-                let better = hit_d.vand(tv.vlt(best_t));
-                let bm = better.movemask();
-                if bm != 0 {
-                    grp_hit_m |= bm;
-                    best_t = F64x4::vselect(better, tv, best_t);
-                    debug_assert!(orig_i < 127);
-                    let m = BYTE_MASK_U32[bm as usize];
-                    let v = u32::from(orig_i).wrapping_mul(0x0101_0101u32);
-                    win_u32 = (win_u32 & !m) | (v & m);
+        macro_rules! trace_spheres_grp {
+            ($slice:expr, $hi_bit:expr) => {
+                for &(oc, c_term, orig_idx) in $slice {
+                    let ocx = F64x4::splat(oc[0]);
+                    let ocy = F64x4::splat(oc[1]);
+                    let ocz = F64x4::splat(oc[2]);
+                    let c_v = F64x4::splat(c_term);
+                    debug_assert!(orig_idx < 127);
+                    let v = u32::from(orig_idx | $hi_bit).wrapping_mul(0x0101_0101u32);
+                    let b = ocx.vmul(dx).vadd(ocy.vmul(dy)).vadd(ocz.vmul(dz));
+                    let disc = b.vmul(b).vsub(c_v);
+                    let hit_d = disc.vge(zero);
+                    if hit_d.movemask() != 0 {
+                        let sd = F64x4::vselect(hit_d, disc, zero).vsqrt();
+                        let neg_b = b.vneg();
+                        let t1 = neg_b.vsub(sd);
+                        let t2 = neg_b.vadd(sd);
+                        let tv2 = F64x4::vselect(t2.vgt(eps6), t2, inf);
+                        let tv = F64x4::vselect(t1.vgt(eps6), t1, tv2);
+                        let better = hit_d.vand(tv.vlt(best_t));
+                        let bm = better.movemask();
+                        if bm != 0 {
+                            grp_hit |= bm;
+                            best_t = F64x4::vselect(better, tv, best_t);
+                            let m = BYTE_MASK_U32[(bm as usize) & 15];
+                            win_u32 = (win_u32 & !m) | (v & m);
+                        }
+                    }
                 }
-            }
+            };
         }
-        for &(oc, c_term, orig_j) in tgt_slice {
-            let b = F64x4::splat(oc[0])
-                .vmul(dx)
-                .vadd(F64x4::splat(oc[1]).vmul(dy))
-                .vadd(F64x4::splat(oc[2]).vmul(dz));
-            let disc = b.vmul(b).vsub(F64x4::splat(c_term));
-            let hit_d = disc.vge(zero);
-            if hit_d.movemask() != 0 {
-                let sd = F64x4::vselect(hit_d, disc, zero).vsqrt();
-                let neg_b = b.vneg();
-                let t1 = neg_b.vsub(sd);
-                let t2 = neg_b.vadd(sd);
-                let tv2 = F64x4::vselect(t2.vgt(eps6), t2, inf);
-                let tv = F64x4::vselect(t1.vgt(eps6), t1, tv2);
-                let better = hit_d.vand(tv.vlt(best_t));
-                let bm = better.movemask();
-                if bm != 0 {
-                    grp_hit_m |= bm;
-                    best_t = F64x4::vselect(better, tv, best_t);
-                    debug_assert!(orig_j < 127);
-                    let m = BYTE_MASK_U32[bm as usize];
-                    let v = u32::from(orig_j | 0x80).wrapping_mul(0x0101_0101u32);
-                    win_u32 = (win_u32 & !m) | (v & m);
-                }
-            }
-        }
-
-        if grp_hit_m != 0 {
-            hit_mask |= (grp_hit_m as u16) << h_base;
-        }
-        std::arch::x86_64::_mm256_storeu_pd(best_t_all.as_mut_ptr().add(h_base), best_t.0);
-        win_all[h_base..h_base + 4].copy_from_slice(&win_u32.to_le_bytes());
+        trace_spheres_grp!(&occ_geom[..n_occ], 0u8);
+        trace_spheres_grp!(&tgt_geom[..n_tgt], 0x80u8);
+        std::arch::x86_64::_mm256_storeu_pd(best_t_all.as_mut_ptr().add(grp * 4), best_t.0);
+        win_u32_arr[grp] = win_u32;
+        hit_mask |= ((grp_hit as u16) & 15) << (grp * 4);
     }
 
     if hit_mask == 0 {
@@ -780,23 +784,34 @@ unsafe extern "sysv64-unwind" fn render_compound_eye_4hex_avx2(
         } else {
             hexels_out.write([base_intensity as f32; 16]);
         }
-        let bands = bands.write([0.0f64; 5]);
         let d0 = ad0 / 16.0;
         let d1 = ad1 / 16.0;
         let d2 = ad2 / 16.0;
         let d3 = ad3 / 16.0;
         let d4 = ad4 / 16.0;
+        let d03 = F64x4::new(d0, d1, d2, d3);
+        let mut b03 = zero;
+        let mut b4 = 0.0;
         for _ in 0..16 {
-            bands[0] += d0;
-            bands[1] += d1;
-            bands[2] += d2;
-            bands[3] += d3;
-            bands[4] += d4;
+            b03 = b03.vadd(d03);
+            b4 += d4;
         }
+        let b03_arr = b03.to_array();
+        bands.write([b03_arr[0], b03_arr[1], b03_arr[2], b03_arr[3], b4]);
         crate::simd4::vzeroupper_after_ptr_win64(hexels_out.as_ptr());
         return;
     }
 
+    let w0 = win_u32_arr[0].to_le_bytes();
+    let w1 = win_u32_arr[1].to_le_bytes();
+    let w2 = win_u32_arr[2].to_le_bytes();
+    let w3 = win_u32_arr[3].to_le_bytes();
+    let win_all = [
+        w0[0], w0[1], w0[2], w0[3],
+        w1[0], w1[1], w1[2], w1[3],
+        w2[0], w2[1], w2[2], w2[3],
+        w3[0], w3[1], w3[2], w3[3],
+    ];
     let amb0 = ambient[0];
     let amb1 = ambient[1];
     let amb2 = ambient[2];
@@ -815,16 +830,11 @@ unsafe extern "sysv64-unwind" fn render_compound_eye_4hex_avx2(
     let mut rem_hits = hit_mask;
     while rem_hits != 0 {
         let h = rem_hits.trailing_zeros() as u8;
-        hit_idx[n_hit] = h;
+        hit_idx[n_hit & 15] = h;
         n_hit += 1;
         rem_hits &= rem_hits - 1;
     }
-    if n_hit == 1 {
-        let h = usize::from(hit_idx[0]);
-        best_t_all[h] = libm::exp(-attenuation_per_m * best_t_all[h]);
-    } else if n_hit >= 2 {
-        exp_hit_attenuations_avx2(&hit_idx, n_hit, -attenuation_per_m, &mut best_t_all);
-    }
+    exp_hit_attenuations_avx2(&hit_idx, n_hit, -attenuation_per_m, &mut best_t_all);
     for h in 0..16usize {
         let code = win_all[h];
         if code == 0xFF {
@@ -838,7 +848,9 @@ unsafe extern "sysv64-unwind" fn render_compound_eye_4hex_avx2(
         }
         let att = best_t_all[h];
         let (r0, r1, r2, r3, r4) = if (code & 0x80) != 0 {
-            let tgt = &targets[(code & 0x7F) as usize];
+            let Some(tgt) = targets.get((code & 0x7F) as usize) else {
+                continue;
+            };
             (
                 (amb0 * tgt.reflectance[0] + tgt.biolum[0]) * att,
                 (amb1 * tgt.reflectance[1] + tgt.biolum[1]) * att,
@@ -847,7 +859,9 @@ unsafe extern "sysv64-unwind" fn render_compound_eye_4hex_avx2(
                 (amb4 * tgt.reflectance[4] + tgt.biolum[4]) * att,
             )
         } else {
-            let occ = &occluders[code as usize];
+            let Some(occ) = occluders.get(code as usize) else {
+                continue;
+            };
             (
                 amb0 * occ.albedo[0] * att,
                 amb1 * occ.albedo[1] * att,
@@ -1031,6 +1045,7 @@ pub(crate) fn render_compound_eye_fast(
 ) -> ([f32; 16], [f64; 5]) {
     render_compound_eye_fast_premixed(
         frame,
+        false,
         ambient,
         attenuation_per_m,
         targets,
@@ -1049,6 +1064,7 @@ pub(crate) fn render_compound_eye_fast(
 #[inline]
 pub(crate) fn render_compound_eye_fast_premixed(
     frame: &BodyFrame,
+    known_ortho: bool,
     ambient: [f64; 5],
     attenuation_per_m: f64,
     targets: &[OpticalTarget],
@@ -1128,6 +1144,7 @@ pub(crate) fn render_compound_eye_fast_premixed(
         unsafe {
             render_compound_eye_4hex_avx2(
                 frame,
+                known_ortho,
                 &ambient,
                 &amb_default,
                 attenuation_per_m,
@@ -2153,5 +2170,180 @@ mod tests {
         let got_neg = acoustic_intensity(-0.0, 1.0, 5.0, 0.0, 0.0);
         assert_eq!(got_neg.to_bits(), expected_neg.to_bits());
         assert_eq!(acoustic_intensity(0.0, 1.0, 5.0, 0.0, 0.0).to_bits(), 0.0_f64.to_bits());
+    }
+
+    #[test]
+    fn senses_all_miss_and_packed_spheres_0ulp_parity() {
+        let ortho_frames = [
+            BodyFrame::default(),
+            BodyFrame {
+                origin: [1.25, -2.5, 0.75],
+                forward: [2.0 / 7.0, 3.0 / 7.0, 6.0 / 7.0],
+                right: [6.0 / 7.0, 2.0 / 7.0, -3.0 / 7.0],
+                up: [-3.0 / 7.0, 6.0 / 7.0, -2.0 / 7.0],
+            },
+        ];
+        let yaw = 0.73f64;
+        let cy = libm::cos(yaw);
+        let sy = libm::sin(yaw);
+        let pitch = -0.31f64;
+        let cp = libm::cos(pitch);
+        let sp = libm::sin(pitch);
+        let trig_frame = BodyFrame {
+            origin: [-0.4, 3.1, -1.2],
+            forward: [cy * cp, sy * cp, sp],
+            right: [-sy, cy, 0.0],
+            up: [-cy * sp, -sy * sp, cp],
+        };
+        let skewed_frame = BodyFrame {
+            origin: [0.5, -0.5, 0.25],
+            forward: [1.3, 0.4, -0.2],
+            right: [-0.1, 0.9, 0.3],
+            up: [0.05, -0.2, 1.4],
+        };
+
+        let all_behind_targets = vec![
+            OpticalTarget {
+                pos: [
+                    ortho_frames[1].origin[0] - 5.0 * ortho_frames[1].forward[0],
+                    ortho_frames[1].origin[1] - 5.0 * ortho_frames[1].forward[1],
+                    ortho_frames[1].origin[2] - 5.0 * ortho_frames[1].forward[2],
+                ],
+                radius_m: 0.4,
+                reflectance: [0.7, 0.3, 0.2, 0.8, 0.1],
+                biolum: [0.0, 0.5, 0.1, 0.0, 0.2],
+            },
+            OpticalTarget {
+                pos: [100.0, 100.0, 100.0],
+                radius_m: 0.1,
+                reflectance: [0.2, 0.4, 0.6, 0.8, 0.5],
+                biolum: [0.1; 5],
+            },
+        ];
+        let all_behind_occ = vec![TerrainOccluder {
+            pos: [
+                ortho_frames[1].origin[0] - 3.0 * ortho_frames[1].forward[0],
+                ortho_frames[1].origin[1] - 3.0 * ortho_frames[1].forward[1],
+                ortho_frames[1].origin[2] - 3.0 * ortho_frames[1].forward[2],
+            ],
+            radius_m: 0.5,
+            albedo: [0.2, 0.25, 0.3, 0.15, 0.1],
+        }];
+
+        let multi_targets = vec![
+            OpticalTarget {
+                pos: [
+                    ortho_frames[1].origin[0] + 2.2 * ortho_frames[1].forward[0] + 0.3 * ortho_frames[1].right[0],
+                    ortho_frames[1].origin[1] + 2.2 * ortho_frames[1].forward[1] + 0.3 * ortho_frames[1].right[1],
+                    ortho_frames[1].origin[2] + 2.2 * ortho_frames[1].forward[2] + 0.3 * ortho_frames[1].right[2],
+                ],
+                radius_m: 0.45,
+                reflectance: [0.8, 0.5, 0.2, 0.9, 0.3],
+                biolum: [0.05, 0.15, 0.35, 0.0, 0.1],
+            },
+            OpticalTarget {
+                pos: [
+                    ortho_frames[1].origin[0] + 3.5 * ortho_frames[1].forward[0] - 0.9 * ortho_frames[1].right[0] + 0.4 * ortho_frames[1].up[0],
+                    ortho_frames[1].origin[1] + 3.5 * ortho_frames[1].forward[1] - 0.9 * ortho_frames[1].right[1] + 0.4 * ortho_frames[1].up[1],
+                    ortho_frames[1].origin[2] + 3.5 * ortho_frames[1].forward[2] - 0.9 * ortho_frames[1].right[2] + 0.4 * ortho_frames[1].up[2],
+                ],
+                radius_m: 0.65,
+                reflectance: [0.3, 0.7, 0.8, 0.2, 0.6],
+                biolum: [0.0, 0.0, 0.2, 0.4, 0.0],
+            },
+            OpticalTarget {
+                pos: [
+                    ortho_frames[1].origin[0] + 1.4 * ortho_frames[1].forward[0],
+                    ortho_frames[1].origin[1] + 1.4 * ortho_frames[1].forward[1],
+                    ortho_frames[1].origin[2] + 1.4 * ortho_frames[1].forward[2],
+                ],
+                radius_m: 0.2,
+                reflectance: [0.1, 0.9, 0.4, 0.3, 0.7],
+                biolum: [0.2, 0.0, 0.0, 0.1, 0.3],
+            },
+        ];
+        let multi_occ = vec![
+            TerrainOccluder {
+                pos: [
+                    ortho_frames[1].origin[0] + 1.8 * ortho_frames[1].forward[0] + 0.25 * ortho_frames[1].right[0],
+                    ortho_frames[1].origin[1] + 1.8 * ortho_frames[1].forward[1] + 0.25 * ortho_frames[1].right[1],
+                    ortho_frames[1].origin[2] + 1.8 * ortho_frames[1].forward[2] + 0.25 * ortho_frames[1].right[2],
+                ],
+                radius_m: 0.35,
+                albedo: [0.35, 0.28, 0.22, 0.18, 0.12],
+            },
+            TerrainOccluder {
+                pos: [
+                    ortho_frames[1].origin[0] + 4.0 * ortho_frames[1].forward[0] + 1.1 * ortho_frames[1].right[0],
+                    ortho_frames[1].origin[1] + 4.0 * ortho_frames[1].forward[1] + 1.1 * ortho_frames[1].right[1],
+                    ortho_frames[1].origin[2] + 4.0 * ortho_frames[1].forward[2] + 1.1 * ortho_frames[1].right[2],
+                ],
+                radius_m: 0.7,
+                albedo: [0.4, 0.3, 0.2, 0.1, 0.05],
+            },
+        ];
+
+        let ambient = [0.64, 0.52, 0.38, 0.85, 0.19];
+        let seed = 0x5EED_C0DE_0011_2233u64;
+        let tick = 17_409u64;
+        let salt = 42u64;
+        let tick_mix = draw_tick_mix(seed, tick);
+        let axes = hexel_axes_table();
+        let axes_x4 = Some(hexel_axes_x4_table());
+
+        let scenarios: [(&str, &BodyFrame, bool, &[OpticalTarget], &[TerrainOccluder], f64); 8] = [
+            ("empty_no_noise", &ortho_frames[0], true, &[], &[], 0.0),
+            ("empty_noise", &ortho_frames[1], true, &[], &[], 0.18),
+            ("all_miss_no_noise", &ortho_frames[1], true, &all_behind_targets, &all_behind_occ, 0.0),
+            ("all_miss_noise", &ortho_frames[1], false, &all_behind_targets, &all_behind_occ, 0.14),
+            ("multi_ortho_true", &ortho_frames[1], true, &multi_targets, &multi_occ, 0.12),
+            ("multi_ortho_false", &ortho_frames[1], false, &multi_targets, &multi_occ, 0.12),
+            ("multi_trig_ortho", &trig_frame, false, &multi_targets, &multi_occ, 0.09),
+            ("multi_skewed_false", &skewed_frame, false, &multi_targets, &multi_occ, 0.11),
+        ];
+
+        for (name, frame, known_ortho, tgts, occs, shot) in scenarios {
+            let (exp_h, exp_b) = render_compound_eye_mode(
+                frame,
+                ambient,
+                0.15,
+                tgts,
+                occs,
+                shot,
+                seed,
+                tick,
+                salt,
+                crate::SimdMode::Scalar,
+            );
+            let (got_h, got_b) = render_compound_eye_fast_premixed(
+                frame,
+                known_ortho,
+                ambient,
+                0.15,
+                tgts,
+                occs,
+                shot,
+                tick_mix,
+                salt,
+                axes,
+                axes_x4,
+                true,
+                true,
+            );
+            for i in 0..16 {
+                assert_eq!(
+                    got_h[i].to_bits(),
+                    exp_h[i].to_bits(),
+                    "hexel[{i}] 0-ULP mismatch in scenario {name}"
+                );
+            }
+            for b in 0..5 {
+                assert_eq!(
+                    got_b[b].to_bits(),
+                    exp_b[b].to_bits(),
+                    "band[{b}] 0-ULP mismatch in scenario {name}"
+                );
+            }
+        }
     }
 }

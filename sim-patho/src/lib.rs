@@ -24,6 +24,7 @@ pub use field::{
     CellParticleEnv, CellParticleSlot, FieldStepStats, ParticleField, DEFAULT_CELLS,
     MAX_CELL_STRAINS,
 };
+use field::FieldUndoLog;
 pub use host::{
     expressed_trait_vector, splice_cargo_into_genome, step_host_state,
     step_host_state_with_source, step_host_state_with_source_mode,
@@ -1136,6 +1137,7 @@ impl PathoWorld {
             advect_bias,
             ledger,
             None,
+            false,
         )
     }
 
@@ -1164,6 +1166,38 @@ impl PathoWorld {
             advect_bias,
             ledger,
             Some(cell_detritus_deltas),
+            false,
+        )
+    }
+
+    /// Spatial-detritus variant for callers whose neighbor table is guaranteed symmetric (e.g.
+    /// the geodesic icosphere mesh), enabling sparse active-cell edge iteration when occupied
+    /// cell density is low while remaining bit-identical to the dense scan.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_field_advected_spatial_symmetric<F>(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        neighbors: &[Vec<usize>],
+        cell_env: &[CellParticleEnv],
+        diffusivity: f64,
+        advect_bias: F,
+        ledger: &mut Ledger,
+        cell_detritus_deltas: &mut [i64],
+    ) -> Result<FieldStepStats, &'static str>
+    where
+        F: Fn(usize, usize) -> f64,
+    {
+        self.step_field_advected_inner(
+            seed,
+            tick,
+            neighbors,
+            cell_env,
+            diffusivity,
+            advect_bias,
+            ledger,
+            Some(cell_detritus_deltas),
+            true,
         )
     }
 
@@ -1178,6 +1212,7 @@ impl PathoWorld {
         advect_bias: F,
         ledger: &mut Ledger,
         mut cell_detritus_deltas: Option<&mut [i64]>,
+        sym_neighbors: bool,
     ) -> Result<FieldStepStats, &'static str>
     where
         F: Fn(usize, usize) -> f64,
@@ -1213,55 +1248,53 @@ impl PathoWorld {
             });
         }
 
-        let field_backup = self.field.clone();
-        let arena_backup = self.arena.clone();
+        let mut undo = FieldUndoLog::begin(&self.field);
+        let mut arena_masses: Vec<(u32, i64)> = Vec::new();
         let ledger_backup = ledger.clone();
-        let deltas_backup: Option<Vec<i64>> = cell_detritus_deltas.as_deref().map(|s| s.to_vec());
 
         let mut session = PruneSession::new(&mut self.arena);
         let (transported_umol, overflow_to_detritus_umol) = match self
             .field
-            .transport_spatial_with_access(
+            .transport_spatial_with_undo(
                 neighbors,
                 diffusivity,
                 advect_bias,
                 ledger,
                 Some(&mut session),
                 cell_detritus_deltas.as_deref_mut(),
+                &mut undo,
+                Some(&mut arena_masses),
+                sym_neighbors,
             ) {
             Ok(v) => v,
             Err(e) => {
                 session.abort();
-                self.field = field_backup;
-                self.arena = arena_backup;
-                *ledger = ledger_backup;
-                if let (Some(dst), Some(src)) =
-                    (cell_detritus_deltas.as_deref_mut(), deltas_backup.as_deref())
-                {
-                    dst.copy_from_slice(src);
+                undo.rollback(&mut self.field, cell_detritus_deltas);
+                for &(sid, prev_m) in arena_masses.iter().rev() {
+                    self.arena.restore_field_mass_raw(sid, prev_m);
                 }
+                *ledger = ledger_backup;
                 return Err(e);
             }
         };
-        let decayed_to_detritus_umol = match self.field.decay_spatial_with_access(
+        let decayed_to_detritus_umol = match self.field.decay_spatial_with_undo(
             seed,
             tick,
             cell_env,
             ledger,
             Some(&mut session),
             cell_detritus_deltas.as_deref_mut(),
+            Some(&mut undo),
+            Some(&mut arena_masses),
         ) {
             Ok(v) => v,
             Err(e) => {
                 session.abort();
-                self.field = field_backup;
-                self.arena = arena_backup;
-                *ledger = ledger_backup;
-                if let (Some(dst), Some(src)) =
-                    (cell_detritus_deltas.as_deref_mut(), deltas_backup.as_deref())
-                {
-                    dst.copy_from_slice(src);
+                undo.rollback(&mut self.field, cell_detritus_deltas);
+                for &(sid, prev_m) in arena_masses.iter().rev() {
+                    self.arena.restore_field_mass_raw(sid, prev_m);
                 }
+                *ledger = ledger_backup;
                 return Err(e);
             }
         };
@@ -1270,14 +1303,11 @@ impl PathoWorld {
                 Ok(n) => n,
                 Err(e) => {
                     session.abort();
-                    self.field = field_backup;
-                    self.arena = arena_backup;
-                    *ledger = ledger_backup;
-                    if let (Some(dst), Some(src)) =
-                        (cell_detritus_deltas.as_deref_mut(), deltas_backup.as_deref())
-                    {
-                        dst.copy_from_slice(src);
+                    undo.rollback(&mut self.field, cell_detritus_deltas);
+                    for &(sid, prev_m) in arena_masses.iter().rev() {
+                        self.arena.restore_field_mass_raw(sid, prev_m);
                     }
+                    *ledger = ledger_backup;
                     return Err(e);
                 }
             }
@@ -4108,5 +4138,108 @@ mod tests {
                 pw_bat.arena.has_unpruned_extinct_cached()
             );
         }
+    }
+
+    #[test]
+    fn sparse_field_step_parity_and_undo_log_atomic_rollback() {
+        let n = 64usize;
+        let neighbors = ring_neighbors(n);
+        let cell_env = vec![
+            CellParticleEnv {
+                uv_transmittance: 0.4,
+                temperature_k: 295.0,
+                flow_speed_ms: 0.25,
+            };
+            n
+        ];
+
+        let mut pw_dense = PathoWorld::new(n);
+        let mut pw_sym = PathoWorld::new(n);
+        let mut led_dense = make_ledger(10_000, 100_000);
+        let mut led_sym = led_dense.clone();
+
+        let sid_d = pw_dense
+            .arena
+            .try_insert_excised(1, 0x1234, 0x5678, [None, None])
+            .unwrap()
+            .unwrap();
+        let sid_s = pw_sym
+            .arena
+            .try_insert_excised(1, 0x1234, 0x5678, [None, None])
+            .unwrap()
+            .unwrap();
+        pw_dense
+            .field
+            .deposit_from_pool(Pool::Detritus, 0, sid_d, 500, &mut led_dense, Some(&mut pw_dense.arena))
+            .unwrap();
+        pw_sym
+            .field
+            .deposit_from_pool(Pool::Detritus, 0, sid_s, 500, &mut led_sym, Some(&mut pw_sym.arena))
+            .unwrap();
+
+        let mut det_dense = vec![0i64; n];
+        let mut det_sym = vec![0i64; n];
+        for step in 1..=20u64 {
+            let st_d = pw_dense
+                .step_field_advected_spatial(
+                    99,
+                    step * 16,
+                    &neighbors,
+                    &cell_env,
+                    0.15,
+                    |i, j| if (i + 1) % n == j { 0.05 } else { -0.05 },
+                    &mut led_dense,
+                    &mut det_dense,
+                )
+                .unwrap();
+            let st_s = pw_sym
+                .step_field_advected_spatial_symmetric(
+                    99,
+                    step * 16,
+                    &neighbors,
+                    &cell_env,
+                    0.15,
+                    |i, j| if (i + 1) % n == j { 0.05 } else { -0.05 },
+                    &mut led_sym,
+                    &mut det_sym,
+                )
+                .unwrap();
+            assert_eq!(st_d, st_s);
+            assert_eq!(pw_dense, pw_sym);
+            assert_eq!(led_dense, led_sym);
+            assert_eq!(det_dense, det_sym);
+        }
+
+        // Rollback when `try_prune_coalescent` overflows AFTER transport and decay succeeded.
+        for k in 0..(STRAIN_CAP * 7) / 8 {
+            let sid = pw_sym
+                .arena
+                .try_insert_excised(1000 + k as u64, 0xABCD ^ (k as u64), 0, [None, None])
+                .unwrap()
+                .unwrap();
+            if k % 2 == 0 {
+                pw_sym.arena.inc_active_hosts(sid);
+            }
+        }
+        pw_sym.arena.total_pruned = u64::MAX;
+        let pw_snap = pw_sym.clone();
+        let led_snap = led_sym.clone();
+        let det_snap = det_sym.clone();
+        let err = pw_sym
+            .step_field_advected_spatial_symmetric(
+                99,
+                9999,
+                &neighbors,
+                &cell_env,
+                0.15,
+                |i, j| if (i + 1) % n == j { 0.05 } else { -0.05 },
+                &mut led_sym,
+                &mut det_sym,
+            )
+            .expect_err("expected prune counter overflow error");
+        assert!(err.contains("overflow"), "unexpected err: {err}");
+        assert_eq!(pw_sym, pw_snap, "PathoWorld must roll back bit-identically");
+        assert_eq!(led_sym, led_snap, "Ledger must roll back bit-identically");
+        assert_eq!(det_sym, det_snap, "detritus deltas must roll back bit-identically");
     }
 }

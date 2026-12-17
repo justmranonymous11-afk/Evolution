@@ -5,6 +5,14 @@ use core::arch::x86_64::*;
 
 use crate::simd4::F64x4;
 
+#[cold]
+#[inline(never)]
+fn log_x4_fallback_cold(xs: [f64; 4], out: &mut [f64; 4]) {
+    for lane in 0..4usize {
+        out[lane] = libm::log(xs[lane]);
+    }
+}
+
 /// Bit-exact 4-wide `libm::log` in AVX2 (`x: F64x4`).
 #[inline]
 #[target_feature(enable = "avx2")]
@@ -14,13 +22,9 @@ pub(crate) unsafe fn log_x4_exact(x: F64x4) -> F64x4 {
     let one = F64x4::splat(1.0);
     let fast_ok = x.vge(min_norm).vand(x.vlt(inf)).vand(x.vne(one));
     if fast_ok.movemask() != 15 {
-        let a = x.to_array();
-        return F64x4::new(
-            libm::log(a[0]),
-            libm::log(a[1]),
-            libm::log(a[2]),
-            libm::log(a[3]),
-        );
+        let mut out = [0.0f64; 4];
+        log_x4_fallback_cold(x.to_array(), &mut out);
+        return F64x4::load_unaligned(&out);
     }
 
     let ui = _mm256_castpd_si256(x.0);
@@ -64,107 +68,139 @@ pub(crate) unsafe fn log_x4_exact(x: F64x4) -> F64x4 {
         .vadd(dk.vmul(ln2_hi))
 }
 
+#[cold]
+#[inline(never)]
+pub(crate) fn cos_x4_fallback_cold(xs: [f64; 4], bad_m: i32, out: &mut [f64; 4]) {
+    for lane in 0..4usize {
+        if (bad_m & (1 << lane)) != 0 {
+            out[lane] = libm::cos(xs[lane]);
+        }
+    }
+}
+
 /// Bit-exact 4-wide `libm::cos` over `[0, 9*pi/4]` (covers `[0, TAU]` in Box-Muller) in AVX2.
+macro_rules! cos_0_tau_x4_eval {
+    ($x:expr) => {{
+        #[allow(unused_imports)]
+        use core::arch::x86_64::*;
+        #[allow(unused_imports)]
+        use crate::simd4::F64x4;
+
+        let x: F64x4 = $x;
+        let lo_bound = F64x4::splat(f64::from_bits(0x3e46_a09e_0000_0000));
+        let hi_bound = F64x4::splat(f64::from_bits(0x401c_463b_ffff_ffff));
+        let ui = _mm256_castpd_si256(x.0);
+        let hi = _mm256_srli_epi64::<32>(ui);
+        let c0 = _mm256_cmpeq_epi64(hi, _mm256_set1_epi64x(0x3ff9_21fb));
+        let c1 = _mm256_cmpeq_epi64(hi, _mm256_set1_epi64x(0x4009_21fb));
+        let c2 = _mm256_cmpeq_epi64(hi, _mm256_set1_epi64x(0x4012_d97c));
+        let c3 = _mm256_cmpeq_epi64(hi, _mm256_set1_epi64x(0x4019_21fb));
+        let canc_v = F64x4(_mm256_castsi256_pd(_mm256_or_si256(
+            _mm256_or_si256(c0, c1),
+            _mm256_or_si256(c2, c3),
+        )));
+        let dom_ok = x.vge(lo_bound).vand(x.vle(hi_bound));
+        let fast_ok = F64x4(_mm256_andnot_pd(canc_v.0, dom_ok.0));
+        let bad_m = (!fast_ok.movemask()) & 15;
+        if bad_m == 15 {
+            let mut out = [0.0f64; 4];
+            crate::simd4_math::cos_x4_fallback_cold(x.to_array(), 15, &mut out);
+            F64x4::load_unaligned(&out)
+        } else {
+            let xv = if bad_m != 0 {
+                F64x4::vselect(fast_ok, x, F64x4::splat(0.5))
+            } else {
+                x
+            };
+
+            let m1 = xv.vgt(F64x4::splat(f64::from_bits(0x3fe9_21fb_ffff_ffff)));
+            let m2 = xv.vgt(F64x4::splat(f64::from_bits(0x4002_d97c_ffff_ffff)));
+            let m3 = xv.vgt(F64x4::splat(f64::from_bits(0x400f_6a7a_ffff_ffff)));
+            let m4 = xv.vgt(F64x4::splat(f64::from_bits(0x4015_fdbc_ffff_ffff)));
+
+            let zero = F64x4::splat(0.0);
+            let one = F64x4::splat(1.0);
+            let half = F64x4::splat(0.5);
+            let pio2_1 = F64x4::splat(1.57079632673412561417e+00);
+            let pio2_1t = F64x4::splat(6.07710050650619224932e-11);
+
+            let fn_v = F64x4::vselect(m1, one, zero)
+                .vadd(F64x4::vselect(m2, one, zero))
+                .vadd(F64x4::vselect(m3, one, zero))
+                .vadd(F64x4::vselect(m4, one, zero));
+            let k_p1 = fn_v.vmul(pio2_1);
+            let k_p1t = fn_v.vmul(pio2_1t);
+            let z = xv.vsub(k_p1);
+            let y0 = z.vsub(k_p1t);
+            let y1 = z.vsub(y0).vsub(k_p1t);
+
+            let zz = y0.vmul(y0);
+            let ww = zz.vmul(zz);
+
+            let kc1 = F64x4::splat(4.16666666666666019037e-02);
+            let kc2 = F64x4::splat(-1.38888888888741095749e-03);
+            let kc3 = F64x4::splat(2.48015872894767294178e-05);
+            let kc4 = F64x4::splat(-2.75573143513906633035e-07);
+            let kc5 = F64x4::splat(2.08757232129817482790e-09);
+            let kc6 = F64x4::splat(-1.13596475577881948265e-11);
+            let rc = zz
+                .vmul(kc1.vadd(zz.vmul(kc2.vadd(zz.vmul(kc3)))))
+                .vadd(ww.vmul(ww).vmul(kc4.vadd(zz.vmul(kc5.vadd(zz.vmul(kc6))))));
+            let hz = half.vmul(zz);
+            let wc = one.vsub(hz);
+            let cv = wc.vadd(one.vsub(wc).vsub(hz).vadd(zz.vmul(rc).vsub(y0.vmul(y1))));
+
+            let ks1 = F64x4::splat(-1.66666666666666324348e-01);
+            let ks2 = F64x4::splat(8.33333333332248946124e-03);
+            let ks3 = F64x4::splat(-1.98412698298579493134e-04);
+            let ks4 = F64x4::splat(2.75573137070700676789e-06);
+            let ks5 = F64x4::splat(-2.50507602534068634195e-08);
+            let ks6 = F64x4::splat(1.58969099521155010221e-10);
+            let rs = ks2
+                .vadd(zz.vmul(ks3.vadd(zz.vmul(ks4))))
+                .vadd(zz.vmul(ww).vmul(ks5.vadd(zz.vmul(ks6))));
+            let vv = zz.vmul(y0);
+            let sv = y0.vsub(
+                zz.vmul(half.vmul(y1).vsub(vv.vmul(rs)))
+                    .vsub(y1)
+                    .vsub(vv.vmul(ks1)),
+            );
+
+            let use_sin = m1.vxor(m2).vor(m3.vxor(m4));
+            let neg_mask = m1.vxor(m3);
+            let mag = F64x4::vselect(use_sin, sv, cv);
+            let mut res = F64x4::vselect(neg_mask, mag.vneg(), mag);
+
+            if bad_m != 0 {
+                let mut out = res.to_array();
+                crate::simd4_math::cos_x4_fallback_cold(x.to_array(), bad_m, &mut out);
+                res = F64x4::load_unaligned(&out);
+            }
+            res
+        }
+    }};
+}
+pub(crate) use cos_0_tau_x4_eval;
+
+/// Bit-exact 4-wide `libm::cos` over `[0, 9*pi/4]` (covers `[0, TAU]` in Box-Muller) in AVX2.
+#[cfg(test)]
 #[inline]
 #[target_feature(enable = "avx2")]
 pub(crate) unsafe fn cos_0_tau_x4_exact(x: F64x4) -> F64x4 {
-    let lo_bound = F64x4::splat(f64::from_bits(0x3e46_a09e_0000_0000));
-    let hi_bound = F64x4::splat(f64::from_bits(0x401c_463b_ffff_ffff));
-    let ui = _mm256_castpd_si256(x.0);
-    let hi = _mm256_srli_epi64::<32>(ui);
-    let c0 = _mm256_cmpeq_epi64(hi, _mm256_set1_epi64x(0x3ff9_21fb));
-    let c1 = _mm256_cmpeq_epi64(hi, _mm256_set1_epi64x(0x4009_21fb));
-    let c2 = _mm256_cmpeq_epi64(hi, _mm256_set1_epi64x(0x4012_d97c));
-    let c3 = _mm256_cmpeq_epi64(hi, _mm256_set1_epi64x(0x4019_21fb));
-    let canc_v = F64x4(_mm256_castsi256_pd(_mm256_or_si256(
-        _mm256_or_si256(c0, c1),
-        _mm256_or_si256(c2, c3),
-    )));
-    let dom_ok = x.vge(lo_bound).vand(x.vle(hi_bound));
-    let fast_ok = F64x4(_mm256_andnot_pd(canc_v.0, dom_ok.0));
-    let bad_m = (!fast_ok.movemask()) & 15;
-    let xv = if bad_m != 0 {
-        if bad_m == 15 {
-            let a = x.to_array();
-            return F64x4::new(
-                libm::cos(a[0]),
-                libm::cos(a[1]),
-                libm::cos(a[2]),
-                libm::cos(a[3]),
-            );
-        }
-        F64x4::vselect(fast_ok, x, F64x4::splat(0.5))
-    } else {
-        x
-    };
+    cos_0_tau_x4_eval!(x)
+}
 
-    let m1 = xv.vgt(F64x4::splat(f64::from_bits(0x3fe9_21fb_ffff_ffff)));
-    let m2 = xv.vgt(F64x4::splat(f64::from_bits(0x4002_d97c_ffff_ffff)));
-    let m3 = xv.vgt(F64x4::splat(f64::from_bits(0x400f_6a7a_ffff_ffff)));
-    let m4 = xv.vgt(F64x4::splat(f64::from_bits(0x4015_fdbc_ffff_ffff)));
-
-    let zero = F64x4::splat(0.0);
-    let one = F64x4::splat(1.0);
-    let half = F64x4::splat(0.5);
-    let pio2_1 = F64x4::splat(1.57079632673412561417e+00);
-    let pio2_1t = F64x4::splat(6.07710050650619224932e-11);
-
-    let fn_v = F64x4::vselect(m1, one, zero)
-        .vadd(F64x4::vselect(m2, one, zero))
-        .vadd(F64x4::vselect(m3, one, zero))
-        .vadd(F64x4::vselect(m4, one, zero));
-    let k_p1 = fn_v.vmul(pio2_1);
-    let k_p1t = fn_v.vmul(pio2_1t);
-    let z = xv.vsub(k_p1);
-    let y0 = z.vsub(k_p1t);
-    let y1 = z.vsub(y0).vsub(k_p1t);
-
-    let zz = y0.vmul(y0);
-    let ww = zz.vmul(zz);
-
-    let kc1 = F64x4::splat(4.16666666666666019037e-02);
-    let kc2 = F64x4::splat(-1.38888888888741095749e-03);
-    let kc3 = F64x4::splat(2.48015872894767294178e-05);
-    let kc4 = F64x4::splat(-2.75573143513906633035e-07);
-    let kc5 = F64x4::splat(2.08757232129817482790e-09);
-    let kc6 = F64x4::splat(-1.13596475577881948265e-11);
-    let rc = zz
-        .vmul(kc1.vadd(zz.vmul(kc2.vadd(zz.vmul(kc3)))))
-        .vadd(ww.vmul(ww).vmul(kc4.vadd(zz.vmul(kc5.vadd(zz.vmul(kc6))))));
-    let hz = half.vmul(zz);
-    let wc = one.vsub(hz);
-    let cv = wc.vadd(one.vsub(wc).vsub(hz).vadd(zz.vmul(rc).vsub(y0.vmul(y1))));
-
-    let ks1 = F64x4::splat(-1.66666666666666324348e-01);
-    let ks2 = F64x4::splat(8.33333333332248946124e-03);
-    let ks3 = F64x4::splat(-1.98412698298579493134e-04);
-    let ks4 = F64x4::splat(2.75573137070700676789e-06);
-    let ks5 = F64x4::splat(-2.50507602534068634195e-08);
-    let ks6 = F64x4::splat(1.58969099521155010221e-10);
-    let rs = ks2
-        .vadd(zz.vmul(ks3.vadd(zz.vmul(ks4))))
-        .vadd(zz.vmul(ww).vmul(ks5.vadd(zz.vmul(ks6))));
-    let vv = zz.vmul(y0);
-    let sv = y0.vsub(
-        zz.vmul(half.vmul(y1).vsub(vv.vmul(rs)))
-            .vsub(y1)
-            .vsub(vv.vmul(ks1)),
-    );
-
-    let use_sin = m1.vxor(m2).vor(m3.vxor(m4));
-    let neg_mask = m1.vxor(m3);
-    let mag = F64x4::vselect(use_sin, sv, cv);
-    let mut res = F64x4::vselect(neg_mask, mag.vneg(), mag);
-
-    if bad_m != 0 {
-        let xs = x.to_array();
+/// Bit-exact 4-wide `libm::cos` over `|x| in [0, 9*pi/4]` (signed symmetric) in AVX2 (`x: F64x4`).
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn cos_sym_x4_exact(x: F64x4) -> F64x4 {
+    let ax = x.vabs();
+    let res = cos_0_tau_x4_eval!(ax);
+    let fin_m = x.vis_finite().movemask();
+    if fin_m != 15 {
         let mut out = res.to_array();
-        for lane in 0..4usize {
-            if (bad_m & (1 << lane)) != 0 {
-                out[lane] = libm::cos(xs[lane]);
-            }
-        }
-        res = F64x4::load_unaligned(&out);
+        cos_x4_fallback_cold(x.to_array(), (!fin_m) & 15, &mut out);
+        return F64x4::load_unaligned(&out);
     }
     res
 }
@@ -341,6 +377,177 @@ pub(crate) unsafe fn batch_sincos_0_tau_avx2(
     crate::simd4::vzeroupper_after_ptr_win64(cos_out.as_ptr());
 }
 
+/// Bit-exact 4-wide `(libm::sin(x), libm::cos(x))` for signed `x` with `|x| in [0, 9*pi/4]` in AVX2.
+/// Falls back per bad lane using the ORIGINAL signed `x` (`±0.0`, subnormals, `|x|` out of range,
+/// cancellation bands, `±Inf`, `NaN`) so `libm::sincos` parity is 0-ULP bit-exact.
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn sincos_sym_x4_exact(x: F64x4) -> (F64x4, F64x4) {
+    let ax = x.vabs();
+    let lo_bound = F64x4::splat(f64::from_bits(0x3e46_a09e_0000_0000));
+    let hi_bound = F64x4::splat(f64::from_bits(0x401c_463b_ffff_ffff));
+    let ui = _mm256_castpd_si256(ax.0);
+    let hi = _mm256_srli_epi64::<32>(ui);
+    let c0 = _mm256_cmpeq_epi64(hi, _mm256_set1_epi64x(0x3ff9_21fb));
+    let c1 = _mm256_cmpeq_epi64(hi, _mm256_set1_epi64x(0x4009_21fb));
+    let c2 = _mm256_cmpeq_epi64(hi, _mm256_set1_epi64x(0x4012_d97c));
+    let c3 = _mm256_cmpeq_epi64(hi, _mm256_set1_epi64x(0x4019_21fb));
+    let canc_v = F64x4(_mm256_castsi256_pd(_mm256_or_si256(
+        _mm256_or_si256(c0, c1),
+        _mm256_or_si256(c2, c3),
+    )));
+    let dom_ok = ax.vge(lo_bound).vand(ax.vle(hi_bound));
+    let fast_ok = F64x4(_mm256_andnot_pd(canc_v.0, dom_ok.0));
+    let bad_m = (!fast_ok.movemask()) & 15;
+    if bad_m == 15 {
+        let mut sout = [0.0f64; 4];
+        let mut cout = [0.0f64; 4];
+        sincos_x4_fallback_cold(x.to_array(), 15, &mut sout, &mut cout);
+        return (F64x4::load_unaligned(&sout), F64x4::load_unaligned(&cout));
+    }
+    let xv = if bad_m != 0 {
+        F64x4::vselect(fast_ok, ax, F64x4::splat(0.5))
+    } else {
+        ax
+    };
+
+    let m1 = xv.vgt(F64x4::splat(f64::from_bits(0x3fe9_21fb_ffff_ffff)));
+    let m2 = xv.vgt(F64x4::splat(f64::from_bits(0x4002_d97c_ffff_ffff)));
+    let m3 = xv.vgt(F64x4::splat(f64::from_bits(0x400f_6a7a_ffff_ffff)));
+    let m4 = xv.vgt(F64x4::splat(f64::from_bits(0x4015_fdbc_ffff_ffff)));
+
+    let zero = F64x4::splat(0.0);
+    let one = F64x4::splat(1.0);
+    let half = F64x4::splat(0.5);
+    let pio2_1 = F64x4::splat(1.57079632673412561417e+00);
+    let pio2_1t = F64x4::splat(6.07710050650619224932e-11);
+
+    let fn_v = F64x4::vselect(m1, one, zero)
+        .vadd(F64x4::vselect(m2, one, zero))
+        .vadd(F64x4::vselect(m3, one, zero))
+        .vadd(F64x4::vselect(m4, one, zero));
+    let k_p1 = fn_v.vmul(pio2_1);
+    let k_p1t = fn_v.vmul(pio2_1t);
+    let z = xv.vsub(k_p1);
+    let y0 = z.vsub(k_p1t);
+    let y1 = z.vsub(y0).vsub(k_p1t);
+
+    let zz = y0.vmul(y0);
+    let ww = zz.vmul(zz);
+
+    let kc1 = F64x4::splat(4.16666666666666019037e-02);
+    let kc2 = F64x4::splat(-1.38888888888741095749e-03);
+    let kc3 = F64x4::splat(2.48015872894767294178e-05);
+    let kc4 = F64x4::splat(-2.75573143513906633035e-07);
+    let kc5 = F64x4::splat(2.08757232129817482790e-09);
+    let kc6 = F64x4::splat(-1.13596475577881948265e-11);
+    let rc = zz
+        .vmul(kc1.vadd(zz.vmul(kc2.vadd(zz.vmul(kc3)))))
+        .vadd(ww.vmul(ww).vmul(kc4.vadd(zz.vmul(kc5.vadd(zz.vmul(kc6))))));
+    let hz = half.vmul(zz);
+    let wc = one.vsub(hz);
+    let cv = wc.vadd(one.vsub(wc).vsub(hz).vadd(zz.vmul(rc).vsub(y0.vmul(y1))));
+
+    let ks1 = F64x4::splat(-1.66666666666666324348e-01);
+    let ks2 = F64x4::splat(8.33333333332248946124e-03);
+    let ks3 = F64x4::splat(-1.98412698298579493134e-04);
+    let ks4 = F64x4::splat(2.75573137070700676789e-06);
+    let ks5 = F64x4::splat(-2.50507602534068634195e-08);
+    let ks6 = F64x4::splat(1.58969099521155010221e-10);
+    let rs = ks2
+        .vadd(zz.vmul(ks3.vadd(zz.vmul(ks4))))
+        .vadd(zz.vmul(ww).vmul(ks5.vadd(zz.vmul(ks6))));
+    let vv = zz.vmul(y0);
+    let sv = y0.vsub(
+        zz.vmul(half.vmul(y1).vsub(vv.vmul(rs)))
+            .vsub(y1)
+            .vsub(vv.vmul(ks1)),
+    );
+    let sv_k0 = y0.vadd(vv.vmul(ks1.vadd(zz.vmul(rs))));
+
+    let odd_k = m1.vxor(m2).vor(m3.vxor(m4));
+    let cos_neg = m1.vxor(m3);
+    let sin_neg = m2.vxor(m4);
+    let cos_mag = F64x4::vselect(odd_k, sv, cv);
+    let sv_use = F64x4::vselect(m1, sv, sv_k0);
+    let sin_mag = F64x4::vselect(odd_k, cv, sv_use);
+    let mut cos_res = F64x4::vselect(cos_neg, cos_mag.vneg(), cos_mag);
+    let sin_abs = F64x4::vselect(sin_neg, sin_mag.vneg(), sin_mag);
+    let sign_x = _mm256_and_pd(x.0, _mm256_set1_pd(-0.0));
+    let mut sin_res = F64x4(_mm256_xor_pd(sin_abs.0, sign_x));
+
+    if bad_m != 0 {
+        let mut sout = sin_res.to_array();
+        let mut cout = cos_res.to_array();
+        sincos_x4_fallback_cold(x.to_array(), bad_m, &mut sout, &mut cout);
+        sin_res = F64x4::load_unaligned(&sout);
+        cos_res = F64x4::load_unaligned(&cout);
+    }
+    (sin_res, cos_res)
+}
+
+/// Compute bit-exact `(libm::sin(x), libm::cos(x))` across signed `angles` inside a single AVX2 call.
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn batch_sincos_sym_avx2(
+    angles: &[f64],
+    sin_out: &mut [f64],
+    cos_out: &mut [f64],
+) {
+    let n = angles.len().min(sin_out.len()).min(cos_out.len());
+    let mut k = 0usize;
+    while k + 4 <= n {
+        // SAFETY: `k + 4 <= n` and caller verified AVX2 availability.
+        unsafe {
+            let p_arr = &*(angles.as_ptr().add(k) as *const [f64; 4]);
+            let pv = F64x4::load_unaligned(p_arr);
+            let (sg, cg) = sincos_sym_x4_exact(pv);
+            sg.store_unaligned(&mut *(sin_out.as_mut_ptr().add(k) as *mut [f64; 4]));
+            cg.store_unaligned(&mut *(cos_out.as_mut_ptr().add(k) as *mut [f64; 4]));
+        }
+        k += 4;
+    }
+    while k < n {
+        let (s, c) = libm::sincos(angles[k]);
+        sin_out[k] = s;
+        cos_out[k] = c;
+        k += 1;
+    }
+    crate::simd4::vzeroupper_after_ptr_win64(cos_out.as_ptr());
+}
+
+/// Compute bit-exact `libm::exp(x)` across `xs` inside a single AVX2 call.
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn batch_exp_x4_avx2(xs: &[f64], out: &mut [f64]) {
+    let n = xs.len().min(out.len());
+    let mut k = 0usize;
+    while k + 4 <= n {
+        // SAFETY: `k + 4 <= n` and caller verified AVX2 availability.
+        unsafe {
+            let x_arr = &*(xs.as_ptr().add(k) as *const [f64; 4]);
+            let ev = exp_x4_exact(F64x4::load_unaligned(x_arr));
+            ev.store_unaligned(&mut *(out.as_mut_ptr().add(k) as *mut [f64; 4]));
+        }
+        k += 4;
+    }
+    while k < n {
+        out[k] = libm::exp(xs[k]);
+        k += 1;
+    }
+    crate::simd4::vzeroupper_after_ptr_win64(out.as_ptr());
+}
+
+#[cold]
+#[inline(never)]
+fn exp_x4_fallback_cold(xs: [f64; 4], bad_m: i32, out: &mut [f64; 4]) {
+    for lane in 0..4usize {
+        if (bad_m & (1 << lane)) != 0 {
+            out[lane] = libm::exp(xs[lane]);
+        }
+    }
+}
+
 /// Bit-exact 4-wide `libm::exp` in AVX2 (`x: F64x4`).
 #[inline]
 #[target_feature(enable = "avx2")]
@@ -351,13 +558,9 @@ pub(crate) unsafe fn exp_x4_exact(x: F64x4) -> F64x4 {
     let bad_m = (!dom_ok.movemask()) & 15;
     let xv = if bad_m != 0 {
         if bad_m == 15 {
-            let a = x.to_array();
-            return F64x4::new(
-                libm::exp(a[0]),
-                libm::exp(a[1]),
-                libm::exp(a[2]),
-                libm::exp(a[3]),
-            );
+            let mut out = [0.0f64; 4];
+            exp_x4_fallback_cold(x.to_array(), 15, &mut out);
+            return F64x4::load_unaligned(&out);
         }
         F64x4::vselect(dom_ok, x, F64x4::splat(0.0))
     } else {
@@ -410,18 +613,36 @@ pub(crate) unsafe fn exp_x4_exact(x: F64x4) -> F64x4 {
     let mut res = F64x4::vselect(is_tiny, one.vadd(xv), scaled);
 
     if bad_m != 0 {
-        let xs = x.to_array();
         let mut out = res.to_array();
-        for lane in 0..4usize {
-            if (bad_m & (1 << lane)) != 0 {
-                out[lane] = libm::exp(xs[lane]);
-            }
-        }
+        exp_x4_fallback_cold(x.to_array(), bad_m, &mut out);
         res = F64x4::load_unaligned(&out);
     }
     res
 }
 
+/// Bit-exact 7-lane `libm::exp` in AVX2 (`a` = 4 lanes, `b` = up to 4 lanes) into caller buffers
+/// with a single `vzeroupper` at exit (0-ULP identical to separate `exp4` + `exp3`).
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+unsafe fn exp7_x4_avx2_into(
+    out_a: &mut core::mem::MaybeUninit<[f64; 4]>,
+    out_b: &mut core::mem::MaybeUninit<[f64; 4]>,
+    a: [f64; 4],
+    b: [f64; 4],
+) {
+    out_a.write(exp_x4_exact(F64x4::load_unaligned(&a)).to_array());
+    out_b.write(exp_x4_exact(F64x4::load_unaligned(&b)).to_array());
+    crate::simd4::vzeroupper_after_ptr_win64(out_b.as_ptr());
+}
+
+/// Bit-exact 7/8-lane `libm::exp` in AVX2 with a single `vzeroupper` transition.
+#[inline]
+pub(crate) unsafe fn exp7_x4_avx2(a: [f64; 4], b: [f64; 4]) -> ([f64; 4], [f64; 4]) {
+    let mut oa = core::mem::MaybeUninit::uninit();
+    let mut ob = core::mem::MaybeUninit::uninit();
+    exp7_x4_avx2_into(&mut oa, &mut ob, a, b);
+    (oa.assume_init(), ob.assume_init())
+}
 #[cold]
 #[inline(never)]
 #[target_feature(enable = "avx2")]
@@ -1101,6 +1322,113 @@ mod tests {
                         xs[l]
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn avx2_sincos_and_cos_sym_x4_0ulp_parity_one_million() {
+        if !crate::simd4::avx2_available() {
+            return;
+        }
+        let mut rng = 0x59a3_71e2_84c0_d6b1u64;
+        for step in 0..250_000usize {
+            let vals = [
+                20.0 * unit_53(&mut rng) - 10.0,
+                20.0 * unit_53(&mut rng) - 10.0,
+                20.0 * unit_53(&mut rng) - 10.0,
+                20.0 * unit_53(&mut rng) - 10.0,
+            ];
+            let (sa, ca, cc) = unsafe {
+                let v = F64x4::load_unaligned(&vals);
+                let (sg, cg) = sincos_sym_x4_exact(v);
+                let cx = cos_sym_x4_exact(v);
+                (sg.to_array(), cg.to_array(), cx.to_array())
+            };
+            for l in 0..4 {
+                let (es, ec) = libm::sincos(vals[l]);
+                assert_eq!(sa[l].to_bits(), es.to_bits(), "sym sin mismatch at step={step} lane={l} x={:?}", vals[l]);
+                assert_eq!(ca[l].to_bits(), ec.to_bits(), "sym cos mismatch at step={step} lane={l} x={:?}", vals[l]);
+                assert_eq!(cc[l].to_bits(), libm::cos(vals[l]).to_bits(), "cos_sym mismatch at step={step} lane={l} x={:?}", vals[l]);
+            }
+        }
+        let mut edges = vec![
+            0.0, -0.0, 1e-308, -1e-308, f64::MIN_POSITIVE * 0.5, -f64::MIN_POSITIVE * 0.5,
+            f64::from_bits(0x3e46_a09e_0000_0000), f64::from_bits(0xbe46_a09e_0000_0000),
+            -core::f64::consts::FRAC_PI_4, core::f64::consts::FRAC_PI_4,
+            -core::f64::consts::FRAC_PI_2, core::f64::consts::FRAC_PI_2,
+            -core::f64::consts::PI, core::f64::consts::PI,
+            -3.0 * core::f64::consts::FRAC_PI_2, 3.0 * core::f64::consts::FRAC_PI_2,
+            -core::f64::consts::TAU, core::f64::consts::TAU,
+            -10.0, 10.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, f64::from_bits(0xfff8_0000_0000_0001),
+        ];
+        for mid in [
+            core::f64::consts::FRAC_PI_2,
+            core::f64::consts::PI,
+            3.0 * core::f64::consts::FRAC_PI_2,
+            core::f64::consts::TAU,
+        ] {
+            let mb = mid.to_bits() as i64;
+            for delta in -8i64..=8 {
+                let pos = f64::from_bits((mb + delta) as u64);
+                edges.push(pos);
+                edges.push(-pos);
+            }
+        }
+        for chunk in edges.chunks(4) {
+            let mut vals = [-0.5f64; 4];
+            vals[..chunk.len()].copy_from_slice(chunk);
+            let (sa, ca, cc) = unsafe {
+                let v = F64x4::load_unaligned(&vals);
+                let (sg, cg) = sincos_sym_x4_exact(v);
+                let cx = cos_sym_x4_exact(v);
+                (sg.to_array(), cg.to_array(), cx.to_array())
+            };
+            for l in 0..4 {
+                let (es, ec) = libm::sincos(vals[l]);
+                let ec2 = libm::cos(vals[l]);
+                if es.is_nan() {
+                    assert!(sa[l].is_nan());
+                } else {
+                    assert_eq!(sa[l].to_bits(), es.to_bits(), "sym sin edge x={:?}", vals[l]);
+                }
+                if ec.is_nan() {
+                    assert!(ca[l].is_nan());
+                } else {
+                    assert_eq!(ca[l].to_bits(), ec.to_bits(), "sym cos edge x={:?}", vals[l]);
+                }
+                if ec2.is_nan() {
+                    assert!(cc[l].is_nan());
+                } else {
+                    assert_eq!(cc[l].to_bits(), ec2.to_bits(), "cos_sym edge x={:?}", vals[l]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn avx2_exp7_x4_0ulp_parity() {
+        if !crate::simd4::avx2_available() {
+            return;
+        }
+        let mut rng = 0xa4b7_190e_3f2c_8d51u64;
+        for step in 0..50_000usize {
+            let a = [
+                16.0 * unit_53(&mut rng) - 12.0,
+                16.0 * unit_53(&mut rng) - 12.0,
+                16.0 * unit_53(&mut rng) - 12.0,
+                16.0 * unit_53(&mut rng) - 12.0,
+            ];
+            let b = [
+                16.0 * unit_53(&mut rng) - 12.0,
+                16.0 * unit_53(&mut rng) - 12.0,
+                16.0 * unit_53(&mut rng) - 12.0,
+                0.0,
+            ];
+            let (ra, rb) = unsafe { exp7_x4_avx2(a, b) };
+            for l in 0..4 {
+                assert_eq!(ra[l].to_bits(), libm::exp(a[l]).to_bits(), "exp7 a step={step} l={l}");
+                assert_eq!(rb[l].to_bits(), libm::exp(b[l]).to_bits(), "exp7 b step={step} l={l}");
             }
         }
     }

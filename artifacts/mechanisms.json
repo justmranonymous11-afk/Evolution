@@ -1,9 +1,10 @@
 {
   "async_plate_commit": [
-    "69e95fad95c908cfa7a65034e40506ef11f52085c97b67d97e8a63e03da61838",
-    "69e95fad95c908cfa7a65034e40506ef11f52085c97b67d97e8a63e03da61838",
-    "69e95fad95c908cfa7a65034e40506ef11f52085c97b67d97e8a63e03da61838"
+    "b9facebe497282e11b7da0b945deeb4102aa16e67ee0cc3872460225f09f1eb8",
+    "b9facebe497282e11b7da0b945deeb4102aa16e67ee0cc3872460225f09f1eb8",
+    "b9facebe497282e11b7da0b945deeb4102aa16e67ee0cc3872460225f09f1eb8"
   ],
+  "async_plate_commit_8t": "b9facebe497282e11b7da0b945deeb4102aa16e67ee0cc3872460225f09f1eb8",
   "atomic_drift": [
     "0",
     "0",
@@ -19,8 +20,37 @@
     "99212676070b62a25babd58470b4175c4ce30bc3faca2a57919702b1adb6cf3c",
     "99212676070b62a25babd58470b4175c4ce30bc3faca2a57919702b1adb6cf3c"
   ],
-  "observer_5000": "7e0f3bef42b040701e25b5f34e2453ab54a93ca6cb399822c8c8b1286e6fcd4c",
+  "cyst_stress": {
+    "atomic_drift": [
+      "0",
+      "0",
+      "0",
+      "0",
+      "0",
+      "0",
+      "0",
+      "0"
+    ],
+    "elapsed_ms": 53,
+    "initial_cysts": 1200,
+    "missing_death_origins": 0,
+    "population": 352,
+    "rejected_attempts": 13808,
+    "rejected_distinct": 863,
+    "remaining_cysts": 863,
+    "substep_clamp_count": 0,
+    "substep_nonfinite_recoveries": 0
+  },
+  "mid_window_pack_unpack_parity": true,
+  "observer_5000": "966778d4a339d156a2845e881f25659df1fe89fd732073d3cfa5022223491f4b",
+  "observer_telemetry_parity": true,
   "orbital_samples_at_5000": 8,
+  "serial_p6_fallback_parity": true,
+  "simd_parity_scalar_sse2_avx2": [
+    "306413617a382362a457c1395975a7ee14b6f875acc37cab8af53c65328dcebb",
+    "306413617a382362a457c1395975a7ee14b6f875acc37cab8af53c65328dcebb",
+    "306413617a382362a457c1395975a7ee14b6f875acc37cab8af53c65328dcebb"
+  ],
   "spatial_diagnostics": {
     "age_ridge_spearman_rho": 0.985665737320811,
     "age_ridge_threshold": 0.8,
@@ -41,10 +71,11 @@
     "vent_cells_within_one_edge_of_rift": 114
   },
   "state_5000": [
-    "7e0f3bef42b040701e25b5f34e2453ab54a93ca6cb399822c8c8b1286e6fcd4c",
-    "7e0f3bef42b040701e25b5f34e2453ab54a93ca6cb399822c8c8b1286e6fcd4c",
-    "7e0f3bef42b040701e25b5f34e2453ab54a93ca6cb399822c8c8b1286e6fcd4c"
+    "966778d4a339d156a2845e881f25659df1fe89fd732073d3cfa5022223491f4b",
+    "966778d4a339d156a2845e881f25659df1fe89fd732073d3cfa5022223491f4b",
+    "966778d4a339d156a2845e881f25659df1fe89fd732073d3cfa5022223491f4b"
   ],
+  "state_5000_8t": "966778d4a339d156a2845e881f25659df1fe89fd732073d3cfa5022223491f4b",
   "threads": [
     1,
     4,

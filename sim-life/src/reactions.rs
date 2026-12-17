@@ -100,6 +100,21 @@ impl Reaction {
         }
     }
 
+    pub fn max_extent(self, ledger: &Ledger, requested: i64) -> i64 {
+        if requested <= 0 {
+            return 0;
+        }
+        self.terms().iter().fold(requested, |n, &(p, s, q)| {
+            if q < 0 {
+                n.min(ledger.amount(p, s) / -q)
+            } else if q > 0 {
+                n.min((i64::MAX - ledger.amount(p, s)).max(0) / q)
+            } else {
+                n
+            }
+        })
+    }
+
     pub fn react(self, ledger: &mut Ledger, requested: i64) -> Result<i64, &'static str> {
         if requested < 0 {
             return Err("negative extent");

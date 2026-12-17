@@ -106,6 +106,40 @@ fn ocean_faces() -> &'static Vec<OceanFace> {
     })
 }
 
+#[derive(Clone, Copy)]
+struct CellIncidentFaces {
+    entries: [(u16, i8); 6],
+    len: u8,
+}
+
+fn ocean_cell_faces() -> &'static Vec<CellIncidentFaces> {
+    static CF: OnceLock<Vec<CellIncidentFaces>> = OnceLock::new();
+    CF.get_or_init(|| {
+        let faces = ocean_faces();
+        let mut out = vec![
+            CellIncidentFaces {
+                entries: [(0, 0); 6],
+                len: 0,
+            };
+            CELLS
+        ];
+        for (idx, f) in faces.iter().enumerate() {
+            let fi = idx as u16;
+            let ci = usize::from(f.i);
+            let li = usize::from(out[ci].len);
+            assert!(li < 6, "cell {ci} degree exceeds 6");
+            out[ci].entries[li] = (fi, -1);
+            out[ci].len = (li + 1) as u8;
+            let cj = usize::from(f.j);
+            let lj = usize::from(out[cj].len);
+            assert!(lj < 6, "cell {cj} degree exceeds 6");
+            out[cj].entries[lj] = (fi, 1);
+            out[cj].len = (lj + 1) as u8;
+        }
+        out
+    })
+}
+
 /// Exact integer-conserved distribution of signed `delta` across `arr` according to `weights`.
 /// Preserves `arr[i] >= 0` for all `i` and `sum(arr_after) == sum(arr_before) + delta` exactly.
 fn distribute_weighted(arr: &mut [i64], delta: i64, weights: &[f64]) {
@@ -235,6 +269,7 @@ pub struct OceanChem {
     np: Vec<i64>,
     /// Reusable zero-allocation FVM delta workspace (never serialized).
     #[serde(skip)]
+    #[allow(dead_code)]
     scratch_delta: Vec<[i64; CHEM_SPECIES]>,
     #[serde(skip)]
     scratch_vol: Vec<f64>,
@@ -244,6 +279,8 @@ pub struct OceanChem {
     scratch_uv: Vec<[f64; 2]>,
     #[serde(skip)]
     scratch_face_flux: Vec<[i64; CHEM_SPECIES]>,
+    #[serde(skip)]
+    scratch_face_geom: Vec<(f64, f64)>,
     #[serde(skip)]
     topo_flow_cache_key: Option<(u64, u64, u64, u64)>,
     #[serde(skip)]
@@ -271,6 +308,7 @@ impl OceanChem {
             scratch_inv_vol: Vec::new(),
             scratch_uv: Vec::new(),
             scratch_face_flux: Vec::new(),
+            scratch_face_geom: Vec::new(),
             topo_flow_cache_key: None,
             cached_vol_sum: 0.0,
             cached_totals: None,
@@ -566,6 +604,7 @@ impl OceanChem {
             return;
         }
         let m = mesh();
+        let faces = ocean_faces();
         let sea = geo.sea_level_m(tick);
         let cache_key = geo
             .bed_interp_settled(tick)
@@ -574,7 +613,8 @@ impl OceanChem {
             && self.topo_flow_cache_key == cache_key
             && self.scratch_vol.len() == CELLS
             && self.scratch_inv_vol.len() == CELLS
-            && self.scratch_uv.len() == CELLS;
+            && self.scratch_uv.len() == CELLS
+            && self.scratch_face_geom.len() == faces.len();
         if !cache_hit {
             if self.scratch_vol.len() != CELLS {
                 self.scratch_vol.resize(CELLS, 0.0);
@@ -584,6 +624,9 @@ impl OceanChem {
             }
             if self.scratch_uv.len() != CELLS {
                 self.scratch_uv.resize(CELLS, [0.0; 2]);
+            }
+            if self.scratch_face_geom.len() != faces.len() {
+                self.scratch_face_geom.resize(faces.len(), (0.0, 0.0));
             }
             self.scratch_vol
                 .par_chunks_mut(64)
@@ -610,24 +653,42 @@ impl OceanChem {
             for &v in &self.scratch_vol {
                 vol_sum += v;
             }
+            let vol_ref = &self.scratch_vol;
+            let uv_ref = &self.scratch_uv;
+            self.scratch_face_geom
+                .par_chunks_mut(128)
+                .enumerate()
+                .for_each(|(ci, geom_chunk)| {
+                    let base = ci * 128;
+                    for off in 0..geom_chunk.len() {
+                        let f = &faces[base + off];
+                        let i = usize::from(f.i);
+                        let j = usize::from(f.j);
+                        let vi = vol_ref[i];
+                        let vj = vol_ref[j];
+                        if vi <= 1e-9 || vj <= 1e-9 {
+                            geom_chunk[off] = (0.0, 0.0);
+                        } else {
+                            let ui = uv_ref[i];
+                            let uj = uv_ref[j];
+                            let u_face = 0.5
+                                * ((ui[0] * f.dir_i[0] + ui[1] * f.dir_i[1])
+                                    + (uj[0] * f.dir_j[0] + uj[1] * f.dir_j[1]));
+                            let a_ij = (u_face * ADV_SCALE).clamp(-ADV_MAX, ADV_MAX);
+                            let v_min = vi.min(vj);
+                            geom_chunk[off] = (a_ij, v_min);
+                        }
+                    }
+                });
             self.cached_vol_sum = vol_sum;
             self.topo_flow_cache_key = cache_key;
         }
-        if self.scratch_delta.len() != CELLS {
-            self.scratch_delta.resize(CELLS, [0; CHEM_SPECIES]);
-        } else {
-            for d in &mut self.scratch_delta {
-                *d = [0; CHEM_SPECIES];
-            }
-        }
 
-        let faces = ocean_faces();
         if self.scratch_face_flux.len() != faces.len() {
             self.scratch_face_flux.resize(faces.len(), [0; CHEM_SPECIES]);
         }
-        let vol = &self.scratch_vol;
         let inv_vol = &self.scratch_inv_vol;
-        let uv = &self.scratch_uv;
+        let face_geom = &self.scratch_face_geom;
         let o2 = &self.o2;
         let co2 = &self.co2;
         let h2s = &self.h2s;
@@ -638,23 +699,15 @@ impl OceanChem {
             .for_each(|(ci, out_chunk)| {
                 let base = ci * 128;
                 for off in 0..out_chunk.len() {
-                    let f = &faces[base + off];
-                    let i = usize::from(f.i);
-                    let j = usize::from(f.j);
-                    let vi = vol[i];
-                    let vj = vol[j];
-                    if vi <= 1e-9 || vj <= 1e-9 {
+                    let (a_ij, v_min) = face_geom[base + off];
+                    if v_min <= 0.0 {
                         // Dry/continental boundary: zero ocean flux across land!
                         out_chunk[off] = [0; CHEM_SPECIES];
                         continue;
                     }
-                    let ui = uv[i];
-                    let uj = uv[j];
-                    let u_face = 0.5
-                        * ((ui[0] * f.dir_i[0] + ui[1] * f.dir_i[1])
-                            + (uj[0] * f.dir_j[0] + uj[1] * f.dir_j[1]));
-                    let a_ij = (u_face * ADV_SCALE).clamp(-ADV_MAX, ADV_MAX);
-                    let v_min = vi.min(vj);
+                    let f = &faces[base + off];
+                    let i = usize::from(f.i);
+                    let j = usize::from(f.j);
                     let inv_vi = inv_vol[i];
                     let inv_vj = inv_vol[j];
 
@@ -687,29 +740,39 @@ impl OceanChem {
                 }
             });
 
-        let deltas = &mut self.scratch_delta;
-        for (idx, f) in faces.iter().enumerate() {
-            let fl = self.scratch_face_flux[idx];
-            if fl == [0; CHEM_SPECIES] {
-                continue;
-            }
-            let i = usize::from(f.i);
-            let j = usize::from(f.j);
-            for k in 0..CHEM_SPECIES {
-                deltas[i][k] -= fl[k];
-                deltas[j][k] += fl[k];
-            }
-        }
-
-        for c in 0..CELLS {
-            let d = deltas[c];
-            if d != [0; CHEM_SPECIES] {
-                self.o2[c] += d[IDX_O2];
-                self.co2[c] += d[IDX_CO2];
-                self.h2s[c] += d[IDX_H2S];
-                self.np[c] += d[IDX_NP];
-            }
-        }
+        let cell_faces = ocean_cell_faces();
+        let face_flux = &self.scratch_face_flux;
+        self.o2
+            .par_chunks_mut(64)
+            .zip(self.co2.par_chunks_mut(64))
+            .zip(self.h2s.par_chunks_mut(64))
+            .zip(self.np.par_chunks_mut(64))
+            .enumerate()
+            .for_each(|(ci, (((o2_c, co2_c), h2s_c), np_c))| {
+                let base = ci * 64;
+                for off in 0..o2_c.len() {
+                    let c = base + off;
+                    let cf = &cell_faces[c];
+                    let mut d0 = 0i64;
+                    let mut d1 = 0i64;
+                    let mut d2 = 0i64;
+                    let mut d3 = 0i64;
+                    for &(f_idx, sign) in &cf.entries[..usize::from(cf.len)] {
+                        let fl = face_flux[usize::from(f_idx)];
+                        let s = i64::from(sign);
+                        d0 += s * fl[IDX_O2];
+                        d1 += s * fl[IDX_CO2];
+                        d2 += s * fl[IDX_H2S];
+                        d3 += s * fl[IDX_NP];
+                    }
+                    if (d0 | d1 | d2 | d3) != 0 {
+                        o2_c[off] += d0;
+                        co2_c[off] += d1;
+                        h2s_c[off] += d2;
+                        np_c[off] += d3;
+                    }
+                }
+            });
         self.rev = next_chem_rev();
         debug_assert!(self.cached_totals.is_none_or(|ct| ct == self.totals()));
     }
@@ -1048,5 +1111,108 @@ mod tests {
         }
         chem.reconcile_with_ledger(&geo, 0, &ledger);
         chem.audit(&ledger).unwrap();
+    }
+
+    #[test]
+    fn ocean_chem_parallel_gather_matches_serial_scatter() {
+        let geo = Geo::new(20261126);
+        let stock = recommended_initial_stocks(&geo);
+        let ledger = Ledger::from_stock(stock).unwrap();
+        let mut chem_gather = OceanChem::new(&geo, &ledger);
+        // Inject spatial asymmetry across cells before stepping.
+        let sea = geo.sea_level_m(0);
+        for c in 0..CELLS {
+            if geo.elevation_m(c, 0) < sea {
+                chem_gather.h2s[c] += ((c * 13) % 17) as i64;
+                chem_gather.np[c] += ((c * 7) % 11) as i64;
+            }
+        }
+        chem_gather.cached_totals = None;
+        let mut chem_scatter = chem_gather.clone();
+
+        for step in 1..=8u64 {
+            let tick = step * 8;
+            chem_gather.step_fvm(&geo, tick);
+
+            // Reference serial scatter on `chem_scatter` using exact same `scratch_face_flux`.
+            let sea_s = geo.sea_level_m(tick);
+            let m = mesh();
+            let faces = ocean_faces();
+            let mut vol = vec![0.0f64; CELLS];
+            let mut inv_vol = vec![0.0f64; CELLS];
+            let mut uv = vec![[0.0f64; 2]; CELLS];
+            for i in 0..CELLS {
+                let depth = (sea_s - geo.elevation_m(i, tick)).max(0.0);
+                let v = depth * (m.weight[i] as f64 * 1e-6);
+                vol[i] = v;
+                if v > 1e-9 {
+                    inv_vol[i] = 1.0 / v;
+                    uv[i] = geo.ocean_current_uv(i);
+                }
+            }
+            let mut deltas = vec![[0i64; CHEM_SPECIES]; CELLS];
+            for f in faces {
+                let i = usize::from(f.i);
+                let j = usize::from(f.j);
+                let vi = vol[i];
+                let vj = vol[j];
+                if vi <= 1e-9 || vj <= 1e-9 {
+                    continue;
+                }
+                let ui = uv[i];
+                let uj = uv[j];
+                let u_face = 0.5
+                    * ((ui[0] * f.dir_i[0] + ui[1] * f.dir_i[1])
+                        + (uj[0] * f.dir_j[0] + uj[1] * f.dir_j[1]));
+                let a_ij = (u_face * ADV_SCALE).clamp(-ADV_MAX, ADV_MAX);
+                let v_min = vi.min(vj);
+                let inv_vi = inv_vol[i];
+                let inv_vj = inv_vol[j];
+                let pairs = [
+                    chem_scatter.o2[i],
+                    chem_scatter.co2[i],
+                    chem_scatter.h2s[i],
+                    chem_scatter.np[i],
+                ];
+                let pairs_j = [
+                    chem_scatter.o2[j],
+                    chem_scatter.co2[j],
+                    chem_scatter.h2s[j],
+                    chem_scatter.np[j],
+                ];
+                for k in 0..CHEM_SPECIES {
+                    let ai = pairs[k];
+                    let aj = pairs_j[k];
+                    let ci_conc = ai as f64 * inv_vi;
+                    let cj_conc = aj as f64 * inv_vj;
+                    let f_diff = DIFF_COEFF * (ci_conc - cj_conc) * v_min;
+                    let f_adv = if a_ij >= 0.0 {
+                        a_ij * ci_conc * v_min
+                    } else {
+                        a_ij * cj_conc * v_min
+                    };
+                    let raw = (f_diff + f_adv) as i64;
+                    let fl = if raw > 0 {
+                        raw.min(ai / 8)
+                    } else if raw < 0 {
+                        -((-raw).min(aj / 8))
+                    } else {
+                        0
+                    };
+                    deltas[i][k] -= fl;
+                    deltas[j][k] += fl;
+                }
+            }
+            for c in 0..CELLS {
+                chem_scatter.o2[c] += deltas[c][IDX_O2];
+                chem_scatter.co2[c] += deltas[c][IDX_CO2];
+                chem_scatter.h2s[c] += deltas[c][IDX_H2S];
+                chem_scatter.np[c] += deltas[c][IDX_NP];
+            }
+            assert_eq!(chem_gather.o2, chem_scatter.o2);
+            assert_eq!(chem_gather.co2, chem_scatter.co2);
+            assert_eq!(chem_gather.h2s, chem_scatter.h2s);
+            assert_eq!(chem_gather.np, chem_scatter.np);
+        }
     }
 }

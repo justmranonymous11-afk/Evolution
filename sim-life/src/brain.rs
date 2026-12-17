@@ -10,7 +10,7 @@
 //!   M(t)    = w_DA * Delta_R_intero + w_NE * ||eps_t||
 //!   Delta W_pred = eta_eff * eps_t * z_hat_t^T
 use protocol::{Genome, LocalSensoryInput};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 #[cfg(target_arch = "x86_64")]
 use crate::simd4::{avx2_available, F64x4};
 #[cfg(target_arch = "x86_64")]
@@ -236,10 +236,71 @@ impl SegmentCpg {
     }
 }
 
+#[derive(Clone, Debug)]
+struct CustomLatentParams {
+    w_eff: [[f32; N_ACT]; N_LAT],
+    b_z: [f64; N_LAT],
+    rot_theta: [f64; N_LAT / 2],
+}
+
+const fn default_w_eff() -> [[f32; N_ACT]; N_LAT] {
+    let mut w_eff = [[0.0f32; N_ACT]; N_LAT];
+    let mut a = 0;
+    while a < N_ACT {
+        w_eff[16 + 2 * a][a] = 1.15;
+        w_eff[16 + 2 * a + 1][a] = -0.85;
+        w_eff[2 * a][a] = 0.25;
+        a += 1;
+    }
+    w_eff
+}
+
+const fn default_rot_theta() -> [f64; N_LAT / 2] {
+    let mut rot_theta = [0.0; N_LAT / 2];
+    let mut b = 0;
+    while b < N_LAT / 2 {
+        let period = 6.0 + (b as f64) * 5.2;
+        rot_theta[b] = std::f64::consts::TAU / period;
+        b += 1;
+    }
+    rot_theta
+}
+
+static DEFAULT_W_EFF: [[f32; N_ACT]; N_LAT] = default_w_eff();
+static DEFAULT_B_Z: [f64; N_LAT] = [0.0; N_LAT];
+static DEFAULT_ROT_THETA: [f64; N_LAT / 2] = default_rot_theta();
+
+fn make_custom_latent(
+    w_eff: [[f32; N_ACT]; N_LAT],
+    b_z: [f64; N_LAT],
+    rot_theta: [f64; N_LAT / 2],
+) -> Option<Box<CustomLatentParams>> {
+    let eq_eff = w_eff.iter().zip(DEFAULT_W_EFF.iter()).all(|(r, d)| {
+        r.iter().zip(d.iter()).all(|(x, y)| x.to_bits() == y.to_bits())
+    });
+    let eq_bz = b_z
+        .iter()
+        .zip(DEFAULT_B_Z.iter())
+        .all(|(x, y)| x.to_bits() == y.to_bits());
+    let eq_rot = rot_theta
+        .iter()
+        .zip(DEFAULT_ROT_THETA.iter())
+        .all(|(x, y)| x.to_bits() == y.to_bits());
+    if eq_eff && eq_bz && eq_rot {
+        None
+    } else {
+        Some(Box::new(CustomLatentParams {
+            w_eff,
+            b_z,
+            rot_theta,
+        }))
+    }
+}
+
 /// 24-Latent Predictive Forebrain Controller.
 /// Implements exact local predictive coding, 3-factor neuromodulated plasticity,
 /// efference-copy reafference cancellation, and sandboxed open-loop `plan_horizon` rollout.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct PredictiveForebrain {
     /// Last emitted 4-channel motor/signaling action `[thrust/osc, turn, grip/bite, vocal/chroma]`.
     action_vec: [f64; N_ACT],
@@ -249,20 +310,16 @@ pub struct PredictiveForebrain {
     pub error: f64,
     pub state: f64,
     /// Strictly local passive RC temporal trace of filtered bilateral retinal contrast (zero sign bias).
-    #[serde(default)]
     pub optomotor_int: f64,
     /// Evolvable, 3-factor-plastic local sensorimotor reflex matrix `W_reflex` (`4 x 8`) acting on
     /// `[1.0, 1-reserves, lr_light, optomotor_rc, lr_sound, chem, contact-damage, strain]`.
     /// Identically `0.0` at Tick-0 basal founders; evolves strictly from NEAT loci + DA plasticity.
-    #[serde(default)]
     pub w_reflex: [[f32; N_AFF]; N_ACT],
     /// Eligibility trace for 3-factor dopamine plasticity on `w_reflex`.
-    #[serde(default)]
     pub elig_reflex: [[f32; N_AFF]; N_ACT],
     /// Evolvable external sensory cue valuation weights `[light, chem, contact-damage]` used during
     /// open-loop imagination rollout alongside basal internal ATP homeostasis (`s_sim[14]`).
     /// Identically `[0.0; 3]` in `Default` and at Tick-0 basal founders.
-    #[serde(default)]
     pub w_val: [f64; 3],
     /// Current 24-dimensional latent state `z_t in [-1, 1]^24`.
     pub z: [f64; N_LAT],
@@ -278,15 +335,11 @@ pub struct PredictiveForebrain {
     pub w_pred: [[f32; N_LAT]; N_SENS],
     /// Sensory prediction bias `b_s`.
     pub b_s: [f64; N_SENS],
-    /// Efference-copy projection weights `W_eff` (`24 x 4`).
-    pub w_eff: [[f32; N_ACT]; N_LAT],
-    /// Latent bias `b_z`.
-    pub b_z: [f64; N_LAT],
     /// 3-factor motor policy readout `W_act` (`4 x 24`) with eligibility trace `elig_act`.
     pub w_act: [[f32; N_LAT]; N_ACT],
     pub elig_act: [[f32; N_LAT]; N_ACT],
-    /// Rotation angles for structured orthogonal block-rotation transition matrix `W_trans`.
-    pub rot_theta: [f64; N_LAT / 2],
+    /// Rare out-of-line override when `w_eff`, `b_z`, or `rot_theta` differ from fixed constants.
+    custom_latent: Option<Box<CustomLatentParams>>,
     /// Latent recurrence decay / encoding mixing rate `gamma_z`.
     pub gamma_z: f64,
     /// Neuromodulation weights `(w_DA, w_NE)`.
@@ -300,22 +353,148 @@ pub struct PredictiveForebrain {
     pub last_weight_delta_norm: f64,
 }
 
+#[derive(Serialize)]
+#[serde(rename = "PredictiveForebrain")]
+struct PredictiveForebrainSerdeRef<'a> {
+    action_vec: &'a [f64; N_ACT],
+    action: f64,
+    predicted: f64,
+    error: f64,
+    state: f64,
+    optomotor_int: f64,
+    w_reflex: &'a [[f32; N_AFF]; N_ACT],
+    elig_reflex: &'a [[f32; N_AFF]; N_ACT],
+    w_val: &'a [f64; 3],
+    z: &'a [f64; N_LAT],
+    z_hat: &'a [f64; N_LAT],
+    s_last: &'a [f64; N_SENS],
+    s_hat: &'a [f64; N_SENS],
+    eps: &'a [f64; N_SENS],
+    w_pred: &'a [[f32; N_LAT]; N_SENS],
+    b_s: &'a [f64; N_SENS],
+    w_eff: &'a [[f32; N_ACT]; N_LAT],
+    b_z: &'a [f64; N_LAT],
+    w_act: &'a [[f32; N_LAT]; N_ACT],
+    elig_act: &'a [[f32; N_LAT]; N_ACT],
+    rot_theta: &'a [f64; N_LAT / 2],
+    gamma_z: f64,
+    w_da: f64,
+    w_ne: f64,
+    prev_intero: f64,
+    last_mod_da: f64,
+    last_mod_ne: f64,
+    last_weight_delta_norm: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename = "PredictiveForebrain")]
+struct PredictiveForebrainSerdeOwned {
+    action_vec: [f64; N_ACT],
+    action: f64,
+    predicted: f64,
+    error: f64,
+    state: f64,
+    #[serde(default)]
+    optomotor_int: f64,
+    #[serde(default)]
+    w_reflex: [[f32; N_AFF]; N_ACT],
+    #[serde(default)]
+    elig_reflex: [[f32; N_AFF]; N_ACT],
+    #[serde(default)]
+    w_val: [f64; 3],
+    z: [f64; N_LAT],
+    z_hat: [f64; N_LAT],
+    s_last: [f64; N_SENS],
+    s_hat: [f64; N_SENS],
+    eps: [f64; N_SENS],
+    w_pred: [[f32; N_LAT]; N_SENS],
+    b_s: [f64; N_SENS],
+    w_eff: [[f32; N_ACT]; N_LAT],
+    b_z: [f64; N_LAT],
+    w_act: [[f32; N_LAT]; N_ACT],
+    elig_act: [[f32; N_LAT]; N_ACT],
+    rot_theta: [f64; N_LAT / 2],
+    gamma_z: f64,
+    w_da: f64,
+    w_ne: f64,
+    prev_intero: f64,
+    last_mod_da: f64,
+    last_mod_ne: f64,
+    last_weight_delta_norm: f64,
+}
+
+impl Serialize for PredictiveForebrain {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        PredictiveForebrainSerdeRef {
+            action_vec: &self.action_vec,
+            action: self.action,
+            predicted: self.predicted,
+            error: self.error,
+            state: self.state,
+            optomotor_int: self.optomotor_int,
+            w_reflex: &self.w_reflex,
+            elig_reflex: &self.elig_reflex,
+            w_val: &self.w_val,
+            z: &self.z,
+            z_hat: &self.z_hat,
+            s_last: &self.s_last,
+            s_hat: &self.s_hat,
+            eps: &self.eps,
+            w_pred: &self.w_pred,
+            b_s: &self.b_s,
+            w_eff: self.w_eff(),
+            b_z: self.b_z(),
+            w_act: &self.w_act,
+            elig_act: &self.elig_act,
+            rot_theta: self.rot_theta(),
+            gamma_z: self.gamma_z,
+            w_da: self.w_da,
+            w_ne: self.w_ne,
+            prev_intero: self.prev_intero,
+            last_mod_da: self.last_mod_da,
+            last_mod_ne: self.last_mod_ne,
+            last_weight_delta_norm: self.last_weight_delta_norm,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PredictiveForebrain {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = PredictiveForebrainSerdeOwned::deserialize(deserializer)?;
+        Ok(Self {
+            action_vec: s.action_vec,
+            action: s.action,
+            predicted: s.predicted,
+            error: s.error,
+            state: s.state,
+            optomotor_int: s.optomotor_int,
+            w_reflex: s.w_reflex,
+            elig_reflex: s.elig_reflex,
+            w_val: s.w_val,
+            z: s.z,
+            z_hat: s.z_hat,
+            s_last: s.s_last,
+            s_hat: s.s_hat,
+            eps: s.eps,
+            w_pred: s.w_pred,
+            b_s: s.b_s,
+            w_act: s.w_act,
+            elig_act: s.elig_act,
+            custom_latent: make_custom_latent(s.w_eff, s.b_z, s.rot_theta),
+            gamma_z: s.gamma_z,
+            w_da: s.w_da,
+            w_ne: s.w_ne,
+            prev_intero: s.prev_intero,
+            last_mod_da: s.last_mod_da,
+            last_mod_ne: s.last_mod_ne,
+            last_weight_delta_norm: s.last_weight_delta_norm,
+        })
+    }
+}
+
 impl Default for PredictiveForebrain {
     fn default() -> Self {
-        // Multi-frequency orthogonal 2x2 rotation blocks spanning periods ~6..120 ticks.
-        let mut rot_theta = [0.0; N_LAT / 2];
-        for b in 0..(N_LAT / 2) {
-            let period = 6.0 + (b as f64) * 5.2;
-            rot_theta[b] = std::f64::consts::TAU / period;
-        }
-        // Efference-copy matrix `W_eff`: cleanly projects 4 motor channels into latent dims 16..24
-        // (and weakly into 0..16) so self-caused sensory motion is cancelled via W_eff * a_{t-1}.
-        let mut w_eff = [[0.0f32; N_ACT]; N_LAT];
-        for a in 0..N_ACT {
-            w_eff[16 + 2 * a][a] = 1.15;
-            w_eff[16 + 2 * a + 1][a] = -0.85;
-            w_eff[2 * a][a] = 0.25;
-        }
         // Zero initial latent-to-motor readout (eliminates any built-in scototactic or turn bias;
         // basal Tick-0 founders start completely blank and evolve motor circuits via NEAT loci + DA).
         let w_act = [[0.0f32; N_LAT]; N_ACT];
@@ -327,11 +506,9 @@ impl Default for PredictiveForebrain {
             eps: [0.0; N_SENS],
             w_pred: [[0.0; N_LAT]; N_SENS],
             b_s: [0.0; N_SENS],
-            w_eff,
-            b_z: [0.0; N_LAT],
             w_act,
             elig_act: [[0.0; N_LAT]; N_ACT],
-            rot_theta,
+            custom_latent: None,
             gamma_z: 0.32,
             w_da: 0.65,
             w_ne: 1.0,
@@ -349,6 +526,53 @@ impl Default for PredictiveForebrain {
             elig_reflex: [[0.0; N_AFF]; N_ACT],
             w_val: [0.0; 3],
         }
+    }
+}
+
+impl PredictiveForebrain {
+    #[inline]
+    pub fn w_eff(&self) -> &[[f32; N_ACT]; N_LAT] {
+        match &self.custom_latent {
+            Some(c) => &c.w_eff,
+            None => &DEFAULT_W_EFF,
+        }
+    }
+
+    #[inline]
+    pub fn w_eff_mut(&mut self) -> &mut [[f32; N_ACT]; N_LAT] {
+        &mut self.ensure_custom_latent().w_eff
+    }
+
+    #[inline]
+    pub fn b_z(&self) -> &[f64; N_LAT] {
+        match &self.custom_latent {
+            Some(c) => &c.b_z,
+            None => &DEFAULT_B_Z,
+        }
+    }
+
+    #[inline]
+    pub fn b_z_mut(&mut self) -> &mut [f64; N_LAT] {
+        &mut self.ensure_custom_latent().b_z
+    }
+
+    #[inline]
+    pub fn rot_theta(&self) -> &[f64; N_LAT / 2] {
+        match &self.custom_latent {
+            Some(c) => &c.rot_theta,
+            None => &DEFAULT_ROT_THETA,
+        }
+    }
+
+    #[inline]
+    fn ensure_custom_latent(&mut self) -> &mut CustomLatentParams {
+        self.custom_latent.get_or_insert_with(|| {
+            Box::new(CustomLatentParams {
+                w_eff: DEFAULT_W_EFF,
+                b_z: DEFAULT_B_Z,
+                rot_theta: DEFAULT_ROT_THETA,
+            })
+        })
     }
 }
 
@@ -585,17 +809,19 @@ impl PredictiveForebrain {
     fn predict_latent(&self, z_prev: &[f64; N_LAT], a_prev: &[f64; N_ACT]) -> [f64; N_LAT] {
         let mut out = [0.0; N_LAT];
         let tbl = rot_table();
+        let bz = self.b_z();
+        let weff = self.w_eff();
         for blk in 0..(N_LAT / 2) {
             let i0 = 2 * blk;
             let i1 = i0 + 1;
             let (c, s) = tbl[blk];
-            let mut v0 = c * z_prev[i0] - s * z_prev[i1] + self.b_z[i0];
-            let mut v1 = s * z_prev[i0] + c * z_prev[i1] + self.b_z[i1];
+            let mut v0 = c * z_prev[i0] - s * z_prev[i1] + bz[i0];
+            let mut v1 = s * z_prev[i0] + c * z_prev[i1] + bz[i1];
             let prev_blk = (blk + (N_LAT / 2) - 1) % (N_LAT / 2);
             v0 += 0.08 * z_prev[2 * prev_blk];
             v1 += 0.08 * z_prev[2 * prev_blk + 1];
-            let e0 = &self.w_eff[i0];
-            let e1 = &self.w_eff[i1];
+            let e0 = &weff[i0];
+            let e1 = &weff[i1];
             for a in 0..N_ACT {
                 v0 += f64::from(e0[a]) * a_prev[a];
                 v1 += f64::from(e1[a]) * a_prev[a];
@@ -635,17 +861,19 @@ impl PredictiveForebrain {
     fn predict_latent_batched(&self, z_prev: &[f64; N_LAT], a_prev: &[f64; N_ACT]) -> [f64; N_LAT] {
         let mut vs = [0.0; N_LAT];
         let tbl = rot_table();
+        let bz = self.b_z();
+        let weff = self.w_eff();
         for blk in 0..(N_LAT / 2) {
             let i0 = 2 * blk;
             let i1 = i0 + 1;
             let (c, s) = tbl[blk];
-            let mut v0 = c * z_prev[i0] - s * z_prev[i1] + self.b_z[i0];
-            let mut v1 = s * z_prev[i0] + c * z_prev[i1] + self.b_z[i1];
+            let mut v0 = c * z_prev[i0] - s * z_prev[i1] + bz[i0];
+            let mut v1 = s * z_prev[i0] + c * z_prev[i1] + bz[i1];
             let prev_blk = (blk + (N_LAT / 2) - 1) % (N_LAT / 2);
             v0 += 0.08 * z_prev[2 * prev_blk];
             v1 += 0.08 * z_prev[2 * prev_blk + 1];
-            let e0 = &self.w_eff[i0];
-            let e1 = &self.w_eff[i1];
+            let e0 = &weff[i0];
+            let e1 = &weff[i1];
             v0 += (f64::from(e0[0]) * a_prev[0] + f64::from(e0[1]) * a_prev[1])
                 + (f64::from(e0[2]) * a_prev[2] + f64::from(e0[3]) * a_prev[3]);
             v1 += (f64::from(e1[0]) * a_prev[0] + f64::from(e1[1]) * a_prev[1])
@@ -771,6 +999,7 @@ impl PredictiveForebrain {
     }
 
     #[cfg(target_arch = "x86_64")]
+    #[allow(dead_code)]
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn fast_tanh_batch6_x4(xs: [F64x4; 6]) -> [F64x4; 6] {
@@ -782,8 +1011,7 @@ impl PredictiveForebrain {
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     unsafe fn clamp_x4(v: F64x4, lo: F64x4, hi: F64x4) -> F64x4 {
-        let c_hi = F64x4::vselect(v.vgt(hi), hi, v);
-        F64x4::vselect(c_hi.vlt(lo), lo, c_hi)
+        F64x4(_mm256_max_pd(lo.0, _mm256_min_pd(hi.0, v.0)))
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -828,37 +1056,82 @@ impl PredictiveForebrain {
             F64x4(_mm256_loadu_pd(zp.add(16))),
             F64x4(_mm256_loadu_pd(zp.add(20))),
         ];
-        let bzp = self.b_z.as_ptr();
         let op = self.z_hat.as_mut_ptr();
-        let pair_val = |pair: usize| -> F64x4 {
-            let i0 = 4 * pair;
-            let z = z_arr[pair];
-            let z_swap = F64x4(_mm256_permute_pd(z.0, 0b0101));
-            let cos_v = F64x4(_mm256_loadu_pd(r4[pair].0.as_ptr()));
-            let sin_v = F64x4(_mm256_loadu_pd(r4[pair].1.as_ptr()));
-            let bz_v = F64x4(_mm256_loadu_pd(bzp.add(i0)));
-            let prev_z = if pair == 0 {
-                F64x4(_mm256_permute2f128_pd(z_arr[(N_LAT / 4) - 1].0, z.0, 0x21))
-            } else {
-                F64x4(_mm256_permute2f128_pd(z_arr[pair - 1].0, z.0, 0x21))
+        let use_sparse = self.custom_latent.is_none() && a_vec.vnonfin_sign().movemask() == 0;
+        let (tvs0, tvs1) = if use_sparse {
+            let zero = F64x4::splat(0.0);
+            let a_0011 = F64x4(_mm256_permute4x64_pd::<0x50>(a_vec.0));
+            let a_2233 = F64x4(_mm256_permute4x64_pd::<0xFA>(a_vec.0));
+            let w_pair01 = F64x4::new(0.25_f32 as f64, 0.0, 0.25_f32 as f64, 0.0);
+            let w_pair45 = F64x4::new(
+                1.15_f32 as f64,
+                -0.85_f32 as f64,
+                1.15_f32 as f64,
+                -0.85_f32 as f64,
+            );
+            let pair_base = |pair: usize| -> F64x4 {
+                let z = z_arr[pair];
+                let z_swap = F64x4(_mm256_permute_pd(z.0, 0b0101));
+                let cos_v = F64x4(_mm256_loadu_pd(r4[pair].0.as_ptr()));
+                let sin_v = F64x4(_mm256_loadu_pd(r4[pair].1.as_ptr()));
+                let prev_z = if pair == 0 {
+                    F64x4(_mm256_permute2f128_pd(z_arr[(N_LAT / 4) - 1].0, z.0, 0x21))
+                } else {
+                    F64x4(_mm256_permute2f128_pd(z_arr[pair - 1].0, z.0, 0x21))
+                };
+                // Keep `.vadd(zero)` at `b_z` position so `-0.0` cancels to `+0.0`
+                // identically to dense `DEFAULT_B_Z`, preserving 0-ULP IEEE-754 identity.
+                cos_v
+                    .vmul(z)
+                    .vadd(sin_v.vmul(z_swap))
+                    .vadd(zero)
+                    .vadd(c08.vmul(prev_z))
             };
-            let e0 = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(self.w_eff[i0].as_ptr()))).vmul(a_vec);
-            let e1 = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(self.w_eff[i0 + 1].as_ptr()))).vmul(a_vec);
-            let e2 = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(self.w_eff[i0 + 2].as_ptr()))).vmul(a_vec);
-            let e3 = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(self.w_eff[i0 + 3].as_ptr()))).vmul(a_vec);
-            let eff_v = Self::reduce4_x4(e0, e1, e2, e3);
-            cos_v
-                .vmul(z)
-                .vadd(sin_v.vmul(z_swap))
-                .vadd(bz_v)
-                .vadd(c08.vmul(prev_z))
-                .vadd(eff_v)
+            let p0 = pair_base(0).vadd(w_pair01.vmul(a_0011));
+            let p1 = pair_base(1).vadd(w_pair01.vmul(a_2233));
+            let p2 = pair_base(2);
+            let p3 = pair_base(3);
+            let p4 = pair_base(4).vadd(w_pair45.vmul(a_0011));
+            let p5 = pair_base(5).vadd(w_pair45.vmul(a_2233));
+            (
+                Self::fast_tanh_batch3_x4(p0, p1, p2),
+                Self::fast_tanh_batch3_x4(p3, p4, p5),
+            )
+        } else {
+            let weff = self.w_eff();
+            let bzp = self.b_z().as_ptr();
+            let pair_val = |pair: usize| -> F64x4 {
+                let i0 = 4 * pair;
+                let z = z_arr[pair];
+                let z_swap = F64x4(_mm256_permute_pd(z.0, 0b0101));
+                let cos_v = F64x4(_mm256_loadu_pd(r4[pair].0.as_ptr()));
+                let sin_v = F64x4(_mm256_loadu_pd(r4[pair].1.as_ptr()));
+                let bz_v = F64x4(_mm256_loadu_pd(bzp.add(i0)));
+                let prev_z = if pair == 0 {
+                    F64x4(_mm256_permute2f128_pd(z_arr[(N_LAT / 4) - 1].0, z.0, 0x21))
+                } else {
+                    F64x4(_mm256_permute2f128_pd(z_arr[pair - 1].0, z.0, 0x21))
+                };
+                let e0 = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(weff[i0].as_ptr()))).vmul(a_vec);
+                let e1 = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(weff[i0 + 1].as_ptr()))).vmul(a_vec);
+                let e2 = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(weff[i0 + 2].as_ptr()))).vmul(a_vec);
+                let e3 = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(weff[i0 + 3].as_ptr()))).vmul(a_vec);
+                let eff_v = Self::reduce4_x4(e0, e1, e2, e3);
+                cos_v
+                    .vmul(z)
+                    .vadd(sin_v.vmul(z_swap))
+                    .vadd(bz_v)
+                    .vadd(c08.vmul(prev_z))
+                    .vadd(eff_v)
+            };
+            (
+                Self::fast_tanh_batch3_x4(pair_val(0), pair_val(1), pair_val(2)),
+                Self::fast_tanh_batch3_x4(pair_val(3), pair_val(4), pair_val(5)),
+            )
         };
-        let tvs0 = Self::fast_tanh_batch3_x4(pair_val(0), pair_val(1), pair_val(2));
         _mm256_storeu_pd(op, tvs0[0].0);
         _mm256_storeu_pd(op.add(4), tvs0[1].0);
         _mm256_storeu_pd(op.add(8), tvs0[2].0);
-        let tvs1 = Self::fast_tanh_batch3_x4(pair_val(3), pair_val(4), pair_val(5));
         _mm256_storeu_pd(op.add(12), tvs1[0].0);
         _mm256_storeu_pd(op.add(16), tvs1[1].0);
         _mm256_storeu_pd(op.add(20), tvs1[2].0);
@@ -915,12 +1188,23 @@ impl PredictiveForebrain {
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn update_w_pred_avx2(&mut self, eff_pred_eta: f64) -> f64 {
+        let mut steps = [0.0f64; N_SENS];
+        {
+            let bs_lo = F64x4::splat(-2.5);
+            let bs_hi = F64x4::splat(2.5);
+            let c035 = F64x4::splat(0.35);
+            let eta_v = F64x4::splat(eff_pred_eta);
+            for blk4 in (0..N_SENS).step_by(4) {
+                let eps_v = F64x4(_mm256_loadu_pd(self.eps.as_ptr().add(blk4)));
+                let step_v4 = eta_v.vmul(eps_v);
+                _mm256_storeu_pd(steps.as_mut_ptr().add(blk4), step_v4.0);
+                let bs_old = F64x4(_mm256_loadu_pd(self.b_s.as_ptr().add(blk4)));
+                let bs_next = Self::clamp_x4(bs_old.vadd(c035.vmul(step_v4)), bs_lo, bs_hi);
+                _mm256_storeu_pd(self.b_s.as_mut_ptr().add(blk4), bs_next.0);
+            }
+        }
         let lo = F64x4::splat(-3.5);
         let hi = F64x4::splat(3.5);
-        let bs_lo = F64x4::splat(-2.5);
-        let bs_hi = F64x4::splat(2.5);
-        let c035 = F64x4::splat(0.35);
-        let eta_v = F64x4::splat(eff_pred_eta);
         let zp = self.z_hat.as_ptr();
         let z0 = F64x4(_mm256_loadu_pd(zp));
         let z1 = F64x4(_mm256_loadu_pd(zp.add(4)));
@@ -928,35 +1212,26 @@ impl PredictiveForebrain {
         let z3 = F64x4(_mm256_loadu_pd(zp.add(12)));
         let z4 = F64x4(_mm256_loadu_pd(zp.add(16)));
         let z5 = F64x4(_mm256_loadu_pd(zp.add(20)));
-        let z_vecs = [z0, z1, z2, z3, z4, z5];
         let mut dw_sq_e = F64x4::splat(0.0);
         let mut dw_sq_o = F64x4::splat(0.0);
-        for blk4 in (0..N_SENS).step_by(4) {
-            let eps_v = F64x4(_mm256_loadu_pd(self.eps.as_ptr().add(blk4)));
-            let step_v4 = eta_v.vmul(eps_v);
-            let bs_old = F64x4(_mm256_loadu_pd(self.b_s.as_ptr().add(blk4)));
-            let bs_next = Self::clamp_x4(bs_old.vadd(c035.vmul(step_v4)), bs_lo, bs_hi);
-            _mm256_storeu_pd(self.b_s.as_mut_ptr().add(blk4), bs_next.0);
-            let step_arr = step_v4.to_array();
-            for sub in 0..4 {
-                let i = blk4 + sub;
-                let step_v = F64x4::splat(step_arr[sub]);
-                let row = self.w_pred[i].as_mut_ptr();
-                for (blk, &z_v) in z_vecs.iter().enumerate() {
-                    let j = blk * 4;
-                    let dw = step_v.vmul(z_v);
-                    let dw2 = dw.vmul(dw);
-                    if (blk & 1) == 0 {
-                        dw_sq_e = dw_sq_e.vadd(dw2);
-                    } else {
-                        dw_sq_o = dw_sq_o.vadd(dw2);
-                    }
-                    let w_old = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(row.add(j))));
-                    let sum = w_old.vadd(dw);
-                    let c_lo = Self::clamp_x4(sum, lo, hi);
-                    _mm_storeu_ps(row.add(j), _mm256_cvtpd_ps(c_lo.0));
-                }
+        for i in 0..N_SENS {
+            let step_v = F64x4(_mm256_broadcast_sd(&*steps.as_ptr().add(i)));
+            let row = self.w_pred[i].as_mut_ptr();
+            macro_rules! upd_pred_blk {
+                ($off:expr, $zv:expr, $acc:expr) => {{
+                    let dw = step_v.vmul($zv);
+                    $acc = $acc.vadd(dw.vmul(dw));
+                    let w_old = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(row.add($off))));
+                    let c_lo = Self::clamp_x4(w_old.vadd(dw), lo, hi);
+                    _mm_storeu_ps(row.add($off), _mm256_cvtpd_ps(c_lo.0));
+                }};
             }
+            upd_pred_blk!(0, z0, dw_sq_e);
+            upd_pred_blk!(4, z1, dw_sq_o);
+            upd_pred_blk!(8, z2, dw_sq_e);
+            upd_pred_blk!(12, z3, dw_sq_o);
+            upd_pred_blk!(16, z4, dw_sq_e);
+            upd_pred_blk!(20, z5, dw_sq_o);
         }
         let mut d = [0.0f64; 4];
         _mm256_storeu_pd(d.as_mut_ptr(), dw_sq_e.vadd(dw_sq_o).0);
@@ -985,6 +1260,8 @@ impl PredictiveForebrain {
         let wv0 = F64x4::splat(self.w_val[0]);
         let wv1 = F64x4::splat(self.w_val[1]);
         let wv2 = F64x4::splat(self.w_val[2]);
+        let bz = self.b_z();
+        let weff = self.w_eff();
         let mut val = F64x4::splat(0.0);
         for step in 0..k_steps {
             let disc = F64x4::splat(ROLLOUT_DISCOUNT[step]);
@@ -999,15 +1276,15 @@ impl PredictiveForebrain {
                 let mut v0 = cv
                     .vmul(z_sim[i0])
                     .vsub(sv.vmul(z_sim[i1]))
-                    .vadd(F64x4::splat(self.b_z[i0]));
+                    .vadd(F64x4::splat(bz[i0]));
                 let mut v1 = sv
                     .vmul(z_sim[i0])
                     .vadd(cv.vmul(z_sim[i1]))
-                    .vadd(F64x4::splat(self.b_z[i1]));
+                    .vadd(F64x4::splat(bz[i1]));
                 v0 = v0.vadd(c08.vmul(z_sim[2 * prev_blk]));
                 v1 = v1.vadd(c08.vmul(z_sim[2 * prev_blk + 1]));
-                let e0 = &self.w_eff[i0];
-                let e1 = &self.w_eff[i1];
+                let e0 = &weff[i0];
+                let e1 = &weff[i1];
                 for a in 0..N_ACT {
                     v0 = v0.vadd(F64x4::splat(f64::from(e0[a])).vmul(a_vec[a]));
                     v1 = v1.vadd(F64x4::splat(f64::from(e1[a])).vmul(a_vec[a]));
@@ -1134,6 +1411,34 @@ impl PredictiveForebrain {
     }
 
     #[cfg(target_arch = "x86_64")]
+    #[cold]
+    #[inline(never)]
+    fn refine_action_plan_horizon_cold(
+        &self,
+        chosen: &mut [f64; N_ACT],
+        plan_horizon: u8,
+        rot_tbl: &[(f64, f64); N_LAT / 2],
+    ) -> bool {
+        let c0 = *chosen;
+        let candidates = [
+            c0,
+            [c0[0].max(0.5), (c0[1] + 0.35).clamp(-1.0, 1.0), c0[2], c0[3]],
+            [c0[0].max(0.5), (c0[1] - 0.35).clamp(-1.0, 1.0), c0[2], c0[3]],
+            [-0.5, c0[1], c0[2], c0[3]],
+        ];
+        let (best_act, best_val, val_0) =
+            self.imagine_rollout_scored_mode_tbl(&candidates, plan_horizon, true, rot_tbl);
+        if best_val > val_0 + 0.03 {
+            for a in 0..N_ACT {
+                chosen[a] = 0.5 * c0[a] + 0.5 * best_act[a];
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
     #[inline(never)]
     #[target_feature(enable = "avx2")]
     #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
@@ -1202,26 +1507,32 @@ impl PredictiveForebrain {
                 F64x4(_mm256_insertf128_pd::<1>(_mm256_castpd128_pd256(lo), hi))
             }};
         }
-        let s_pat = [
-            build_s_pat!(ep_arr[0], ep_arr[2], ep_arr[3]),
-            build_s_pat!(ep_arr[1], ep_arr[3], ep_arr[0]),
-            build_s_pat!(ep_arr[2], ep_arr[0], ep_arr[1]),
-            build_s_pat!(ep_arr[3], ep_arr[1], ep_arr[2]),
-        ];
-        let zh_ptr = self.z_hat.as_ptr();
         let sz_ptr = self.z.as_mut_ptr();
-        let mut args = [F64x4::splat(0.0); N_LAT / 4];
-        for blk in 0..(N_LAT / 4) {
-            let m = blk & 3;
-            args[blk] = c095.vmul(ep_arr[m]).vadd(c035_pm.vmul(s_pat[m]));
+        let zh_ptr = self.z_hat.as_ptr();
+        let sp0 = build_s_pat!(ep_arr[0], ep_arr[2], ep_arr[3]);
+        let sp1 = build_s_pat!(ep_arr[1], ep_arr[3], ep_arr[0]);
+        let sp2 = build_s_pat!(ep_arr[2], ep_arr[0], ep_arr[1]);
+        let sp3 = build_s_pat!(ep_arr[3], ep_arr[1], ep_arr[2]);
+        let a0 = c095.vmul(ep_arr[0]).vadd(c035_pm.vmul(sp0));
+        let a1 = c095.vmul(ep_arr[1]).vadd(c035_pm.vmul(sp1));
+        let a2 = c095.vmul(ep_arr[2]).vadd(c035_pm.vmul(sp2));
+        let [e0, e1, e2] = Self::fast_tanh_batch3_x4(a0, a1, a2);
+        macro_rules! store_z_blk {
+            ($off:expr, $enc:expr) => {{
+                let zh4 = F64x4(_mm256_loadu_pd(zh_ptr.add($off)));
+                let z_next =
+                    Self::clamp_x4(one_minus_gz.vmul(zh4).vadd(gz_v.vmul($enc)), z_lo, z_hi);
+                _mm256_storeu_pd(sz_ptr.add($off), z_next.0);
+            }};
         }
-        let encs = Self::fast_tanh_batch6_x4(args);
-        for blk in 0..(N_LAT / 4) {
-            let k = blk * 4;
-            let zh4 = F64x4(_mm256_loadu_pd(zh_ptr.add(k)));
-            let z_next = Self::clamp_x4(one_minus_gz.vmul(zh4).vadd(gz_v.vmul(encs[blk])), z_lo, z_hi);
-            _mm256_storeu_pd(sz_ptr.add(k), z_next.0);
-        }
+        store_z_blk!(0, e0);
+        store_z_blk!(4, e1);
+        store_z_blk!(8, e2);
+        let a3 = c095.vmul(ep_arr[3]).vadd(c035_pm.vmul(sp3));
+        let [e3, e4, e5] = Self::fast_tanh_batch3_x4(a3, a0, a1);
+        store_z_blk!(12, e3);
+        store_z_blk!(16, e4);
+        store_z_blk!(20, e5);
 
         // 4. 3-Factor Neuromodulation.
         let r_intero = s_in.reserves.clamp(0.0, 1.0) - s_in.damage.clamp(0.0, 1.0);
@@ -1257,129 +1568,152 @@ impl PredictiveForebrain {
             s_t[15],
             s_t[13],
         ];
-        let zp = self.z.as_ptr();
-        let z_vecs = [
-            F64x4(_mm256_loadu_pd(zp)),
-            F64x4(_mm256_loadu_pd(zp.add(4))),
-            F64x4(_mm256_loadu_pd(zp.add(8))),
-            F64x4(_mm256_loadu_pd(zp.add(12))),
-            F64x4(_mm256_loadu_pd(zp.add(16))),
-            F64x4(_mm256_loadu_pd(zp.add(20))),
-        ];
-        let up = u_aff.as_ptr();
-        let u_vecs = [
-            F64x4(_mm256_loadu_pd(up)),
-            F64x4(_mm256_loadu_pd(up.add(4))),
-        ];
-        let m_policy = m_da * neuromod_gain.clamp(0.0, 2.0);
-        let mut row_sums = [F64x4::splat(0.0); N_ACT];
-        if eff_pol_gate > 0.0 && m_policy != 0.0 {
-            let eta_c = policy_eta.clamp(0.0, 0.25);
-            let decay_act = 1.0 - (0.002 * m_policy.abs() * eta_c).min(0.004);
-            let decay_ref = 1.0 - (0.001 * m_policy.abs() * eta_c).min(0.002);
-            let c_act = F64x4::splat(0.04 * eta_c * m_policy);
-            let c_ref = F64x4::splat(0.10 * eta_c * m_policy);
-            let d_act = F64x4::splat(decay_act);
-            let d_ref = F64x4::splat(decay_ref);
-            let dw_lo_a = F64x4::splat(-0.02);
-            let dw_hi_a = F64x4::splat(0.02);
-            let w_lo_a = F64x4::splat(-2.0);
-            let w_hi_a = F64x4::splat(2.0);
-            let dw_lo_r = F64x4::splat(-0.03);
-            let dw_hi_r = F64x4::splat(0.03);
-            let w_lo_r = F64x4::splat(-2.5);
-            let w_hi_r = F64x4::splat(2.5);
-            for a in 0..N_ACT {
-                let wa = self.w_act[a].as_mut_ptr();
-                let ea = self.elig_act[a].as_ptr();
-                let el0 = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(ea)));
-                let dw0 = Self::clamp_x4(c_act.vmul(el0), dw_lo_a, dw_hi_a);
-                let w_old0 = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa)));
-                let w_next0 = Self::clamp_x4(w_old0.vmul(d_act).vadd(dw0), w_lo_a, w_hi_a);
-                let w_f32_0 = _mm256_cvtpd_ps(w_next0.0);
-                _mm_storeu_ps(wa, w_f32_0);
-                let mut sum = F64x4(_mm256_cvtps_pd(w_f32_0)).vmul(z_vecs[0]);
-
-                for blk in 1..6usize {
-                    let j = blk * 4;
-                    let el = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(ea.add(j))));
-                    let dw = Self::clamp_x4(c_act.vmul(el), dw_lo_a, dw_hi_a);
-                    let w_old = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa.add(j))));
-                    let w_next = Self::clamp_x4(w_old.vmul(d_act).vadd(dw), w_lo_a, w_hi_a);
-                    let w_f32 = _mm256_cvtpd_ps(w_next.0);
-                    _mm_storeu_ps(wa.add(j), w_f32);
-                    sum = sum.vadd(F64x4(_mm256_cvtps_pd(w_f32)).vmul(z_vecs[blk]));
+        let mut chosen_v = {
+            let zp = self.z.as_ptr();
+            let z0 = F64x4(_mm256_loadu_pd(zp));
+            let z1 = F64x4(_mm256_loadu_pd(zp.add(4)));
+            let z2 = F64x4(_mm256_loadu_pd(zp.add(8)));
+            let z3 = F64x4(_mm256_loadu_pd(zp.add(12)));
+            let z4 = F64x4(_mm256_loadu_pd(zp.add(16)));
+            let z5 = F64x4(_mm256_loadu_pd(zp.add(20)));
+            let m_policy = m_da * neuromod_gain.clamp(0.0, 2.0);
+            let mut row_sums = [F64x4::splat(0.0); N_ACT];
+            if eff_pol_gate > 0.0 && m_policy != 0.0 {
+                let eta_c = policy_eta.clamp(0.0, 0.25);
+                {
+                    let decay_act = 1.0 - (0.002 * m_policy.abs() * eta_c).min(0.004);
+                    let c_act = F64x4::splat(0.04 * eta_c * m_policy);
+                    let d_act = F64x4::splat(decay_act);
+                    let dw_lo_a = F64x4::splat(-0.02);
+                    let dw_hi_a = F64x4::splat(0.02);
+                    let w_lo_a = F64x4::splat(-2.0);
+                    let w_hi_a = F64x4::splat(2.0);
+                    for a in 0..N_ACT {
+                        let wa = self.w_act[a].as_mut_ptr();
+                        let ea = self.elig_act[a].as_ptr();
+                        macro_rules! pol_act_blk {
+                            ($off:expr, $zv:expr) => {{
+                                let el = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(ea.add($off))));
+                                let dw = Self::clamp_x4(c_act.vmul(el), dw_lo_a, dw_hi_a);
+                                let w_old = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa.add($off))));
+                                let w_next = Self::clamp_x4(w_old.vmul(d_act).vadd(dw), w_lo_a, w_hi_a);
+                                let w_f32 = _mm256_cvtpd_ps(w_next.0);
+                                _mm_storeu_ps(wa.add($off), w_f32);
+                                F64x4(_mm256_cvtps_pd(w_f32)).vmul($zv)
+                            }};
+                        }
+                        let mut sum = pol_act_blk!(0, z0);
+                        sum = sum.vadd(pol_act_blk!(4, z1));
+                        sum = sum.vadd(pol_act_blk!(8, z2));
+                        sum = sum.vadd(pol_act_blk!(12, z3));
+                        sum = sum.vadd(pol_act_blk!(16, z4));
+                        sum = sum.vadd(pol_act_blk!(20, z5));
+                        row_sums[a] = sum;
+                    }
                 }
-
-                let wr = self.w_reflex[a].as_mut_ptr();
-                let er = self.elig_reflex[a].as_ptr();
-                for blk in 0..2usize {
-                    let k = blk * 4;
-                    let el = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(er.add(k))));
-                    let dw = Self::clamp_x4(c_ref.vmul(el), dw_lo_r, dw_hi_r);
-                    let w_old = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wr.add(k))));
-                    let w_next = Self::clamp_x4(w_old.vmul(d_ref).vadd(dw), w_lo_r, w_hi_r);
-                    let w_f32 = _mm256_cvtpd_ps(w_next.0);
-                    _mm_storeu_ps(wr.add(k), w_f32);
-                    sum = sum.vadd(F64x4(_mm256_cvtps_pd(w_f32)).vmul(u_vecs[blk]));
+                {
+                    let up = u_aff.as_ptr();
+                    let u0 = F64x4(_mm256_loadu_pd(up));
+                    let u1 = F64x4(_mm256_loadu_pd(up.add(4)));
+                    let decay_ref = 1.0 - (0.001 * m_policy.abs() * eta_c).min(0.002);
+                    let c_ref = F64x4::splat(0.10 * eta_c * m_policy);
+                    let d_ref = F64x4::splat(decay_ref);
+                    let dw_lo_r = F64x4::splat(-0.03);
+                    let dw_hi_r = F64x4::splat(0.03);
+                    let w_lo_r = F64x4::splat(-2.5);
+                    let w_hi_r = F64x4::splat(2.5);
+                    for a in 0..N_ACT {
+                        let wr = self.w_reflex[a].as_mut_ptr();
+                        let er = self.elig_reflex[a].as_ptr();
+                        macro_rules! pol_ref_blk {
+                            ($off:expr, $uv:expr) => {{
+                                let el = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(er.add($off))));
+                                let dw = Self::clamp_x4(c_ref.vmul(el), dw_lo_r, dw_hi_r);
+                                let w_old = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wr.add($off))));
+                                let w_next = Self::clamp_x4(w_old.vmul(d_ref).vadd(dw), w_lo_r, w_hi_r);
+                                let w_f32 = _mm256_cvtpd_ps(w_next.0);
+                                _mm_storeu_ps(wr.add($off), w_f32);
+                                F64x4(_mm256_cvtps_pd(w_f32)).vmul($uv)
+                            }};
+                        }
+                        let ref0 = pol_ref_blk!(0, u0);
+                        let ref1 = pol_ref_blk!(4, u1);
+                        row_sums[a] = row_sums[a].vadd(ref0).vadd(ref1);
+                    }
                 }
-                row_sums[a] = sum;
-            }
-        } else {
-            let row_act = |a: usize| -> F64x4 {
-                let wa = self.w_act[a].as_ptr();
-                let wr = self.w_reflex[a].as_ptr();
-                let mut sum = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa))).vmul(z_vecs[0]);
-                sum = sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa.add(4)))).vmul(z_vecs[1]));
-                sum = sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa.add(8)))).vmul(z_vecs[2]));
-                sum = sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa.add(12)))).vmul(z_vecs[3]));
-                sum = sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa.add(16)))).vmul(z_vecs[4]));
-                sum = sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa.add(20)))).vmul(z_vecs[5]));
-                sum = sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wr))).vmul(u_vecs[0]));
-                sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wr.add(4)))).vmul(u_vecs[1]))
-            };
-            for a in 0..N_ACT {
-                row_sums[a] = row_act(a);
-            }
-        }
-        let acc = Self::reduce4_x4(row_sums[0], row_sums[1], row_sums[2], row_sums[3]);
-        let mut chosen = Self::fast_tanh_x4(acc).to_array();
-
-        if plan_horizon > 0 && eps_norm < 0.30 {
-            let candidates = [
-                chosen,
-                [chosen[0].max(0.5), (chosen[1] + 0.35).clamp(-1.0, 1.0), chosen[2], chosen[3]],
-                [chosen[0].max(0.5), (chosen[1] - 0.35).clamp(-1.0, 1.0), chosen[2], chosen[3]],
-                [-0.5, chosen[1], chosen[2], chosen[3]],
-            ];
-            let (best_act, best_val, val_0) =
-                self.imagine_rollout_scored_mode_tbl(&candidates, plan_horizon, true, rot_tbl);
-            if best_val > val_0 + 0.03 {
+            } else {
+                let up = u_aff.as_ptr();
+                let u0 = F64x4(_mm256_loadu_pd(up));
+                let u1 = F64x4(_mm256_loadu_pd(up.add(4)));
+                let row_act = |a: usize| -> F64x4 {
+                    let wa = self.w_act[a].as_ptr();
+                    let wr = self.w_reflex[a].as_ptr();
+                    let mut sum = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa))).vmul(z0);
+                    sum = sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa.add(4)))).vmul(z1));
+                    sum = sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa.add(8)))).vmul(z2));
+                    sum = sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa.add(12)))).vmul(z3));
+                    sum = sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa.add(16)))).vmul(z4));
+                    sum = sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wa.add(20)))).vmul(z5));
+                    sum = sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wr))).vmul(u0));
+                    sum.vadd(F64x4(_mm256_cvtps_pd(_mm_loadu_ps(wr.add(4)))).vmul(u1))
+                };
                 for a in 0..N_ACT {
-                    chosen[a] = 0.5 * chosen[a] + 0.5 * best_act[a];
+                    row_sums[a] = row_act(a);
                 }
             }
+            let acc = Self::reduce4_x4(row_sums[0], row_sums[1], row_sums[2], row_sums[3]);
+            Self::fast_tanh_x4(acc)
+        };
+        let mut chosen = chosen_v.to_array();
+
+        if plan_horizon > 0 && eps_norm < 0.30
+            && self.refine_action_plan_horizon_cold(&mut chosen, plan_horizon, rot_tbl)
+        {
+            chosen_v = F64x4(_mm256_loadu_pd(chosen.as_ptr()));
         }
 
+        let ca_arr = [
+            F64x4(_mm256_permute4x64_pd::<0x00>(chosen_v.0)),
+            F64x4(_mm256_permute4x64_pd::<0x55>(chosen_v.0)),
+            F64x4(_mm256_permute4x64_pd::<0xAA>(chosen_v.0)),
+            F64x4(_mm256_permute4x64_pd::<0xFF>(chosen_v.0)),
+        ];
         let d094 = F64x4::splat(0.94);
         let e_lo = F64x4::splat(-2.5);
         let e_hi = F64x4::splat(2.5);
-        for a in 0..N_ACT {
-            let ca = F64x4::splat(chosen[a]);
+        let zp = self.z.as_ptr();
+        let z0 = F64x4(_mm256_loadu_pd(zp));
+        let z1 = F64x4(_mm256_loadu_pd(zp.add(4)));
+        let z2 = F64x4(_mm256_loadu_pd(zp.add(8)));
+        let z3 = F64x4(_mm256_loadu_pd(zp.add(12)));
+        let z4 = F64x4(_mm256_loadu_pd(zp.add(16)));
+        let z5 = F64x4(_mm256_loadu_pd(zp.add(20)));
+        let up = u_aff.as_ptr();
+        let u0 = F64x4(_mm256_loadu_pd(up));
+        let u1 = F64x4(_mm256_loadu_pd(up.add(4)));
+        for (a, &ca) in ca_arr.iter().enumerate() {
             let ea = self.elig_act[a].as_mut_ptr();
-            for (blk, &zv) in z_vecs.iter().enumerate() {
-                let j = blk * 4;
-                let el = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(ea.add(j))));
-                let e_next = Self::clamp_x4(d094.vmul(el).vadd(ca.vmul(zv)), e_lo, e_hi);
-                _mm_storeu_ps(ea.add(j), _mm256_cvtpd_ps(e_next.0));
+            macro_rules! upd_elig_act {
+                ($off:expr, $zv:expr) => {{
+                    let el = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(ea.add($off))));
+                    let e_next = Self::clamp_x4(d094.vmul(el).vadd(ca.vmul($zv)), e_lo, e_hi);
+                    _mm_storeu_ps(ea.add($off), _mm256_cvtpd_ps(e_next.0));
+                }};
             }
+            upd_elig_act!(0, z0);
+            upd_elig_act!(4, z1);
+            upd_elig_act!(8, z2);
+            upd_elig_act!(12, z3);
+            upd_elig_act!(16, z4);
+            upd_elig_act!(20, z5);
+
             let er = self.elig_reflex[a].as_mut_ptr();
-            for (blk, &uv) in u_vecs.iter().enumerate() {
-                let k = blk * 4;
-                let el = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(er.add(k))));
-                let e_next = Self::clamp_x4(d094.vmul(el).vadd(ca.vmul(uv)), e_lo, e_hi);
-                _mm_storeu_ps(er.add(k), _mm256_cvtpd_ps(e_next.0));
-            }
+            let el_r0 = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(er)));
+            let en_r0 = Self::clamp_x4(d094.vmul(el_r0).vadd(ca.vmul(u0)), e_lo, e_hi);
+            _mm_storeu_ps(er, _mm256_cvtpd_ps(en_r0.0));
+            let el_r1 = F64x4(_mm256_cvtps_pd(_mm_loadu_ps(er.add(4))));
+            let en_r1 = Self::clamp_x4(d094.vmul(el_r1).vadd(ca.vmul(u1)), e_lo, e_hi);
+            _mm_storeu_ps(er.add(4), _mm256_cvtpd_ps(en_r1.0));
         }
 
         self.action_vec = chosen;
@@ -1906,11 +2240,11 @@ impl PredictiveForebrain {
             eps: &self.eps,
             w_pred: &self.w_pred,
             b_s: &self.b_s,
-            w_eff: &self.w_eff,
-            b_z: &self.b_z,
+            w_eff: self.w_eff(),
+            b_z: self.b_z(),
             w_act: &self.w_act,
             elig_act: &self.elig_act,
-            rot_theta: &self.rot_theta,
+            rot_theta: self.rot_theta(),
             gamma_z: self.gamma_z,
             w_da: self.w_da,
             w_ne: self.w_ne,
@@ -2014,11 +2348,9 @@ impl PredictiveForebrainWireOwned {
             eps: self.eps,
             w_pred: self.w_pred,
             b_s: self.b_s,
-            w_eff: self.w_eff,
-            b_z: self.b_z,
             w_act: self.w_act,
             elig_act: self.elig_act,
-            rot_theta: self.rot_theta,
+            custom_latent: make_custom_latent(self.w_eff, self.b_z, self.rot_theta),
             gamma_z: self.gamma_z,
             w_da: self.w_da,
             w_ne: self.w_ne,
@@ -2534,9 +2866,12 @@ mod tests {
         // At `t = +0.35`: `z18 = +0.382`, `3.5*0.382 - 1.4 = -0.063` -> `tanh(-0.063) = -0.063`; `-3.5*0.382 - 1.4 = -2.737` -> `tanh(-2.737) = -0.992` => sum = `-1.055`!
         // Same at `t = -0.35` (`z18 = -0.382`) => exact symmetric sum = `-1.055` > `-1.771`!!
         let mut brain = PredictiveForebrain::default();
-        brain.w_eff[18][1] = 1.15;
-        brain.w_eff[19][1] = 0.0;
-        brain.w_eff[2][1] = 0.0;
+        {
+            let we = brain.w_eff_mut();
+            we[18][1] = 1.15;
+            we[19][1] = 0.0;
+            we[2][1] = 0.0;
+        }
         brain.w_pred[14][18] = 3.5;
         brain.w_pred[0][18] = -3.5;
         brain.b_s[14] = -1.4;
@@ -2777,5 +3112,293 @@ mod tests {
         bm_r.observe_full_mode(&s_r, [0.0; 4], 0.0, 0.9, 0, 0.03125, crate::SimdMode::Scalar);
         assert!(bm_l.action_vec[1].abs() > 0.05);
         assert!((bm_l.action_vec[1] + bm_r.action_vec[1]).abs() < 1e-12);
+    }
+
+    #[test]
+    fn brain_observe_full_split_eta_avx2_0ulp_parity() {
+        let mut g = crate::development::basal(false);
+        g.loci.push(protocol::GeneLocus {
+            innovation: 19,
+            weights: [18_000, -12_000, 21_000, -9_000, 15_000, 7_500, -14_000, 11_000],
+            neural_cis: [[1, -2, 3, -4, 5, -6, 7, -8], [2, -3, 4, -5, 6, -7, 8, -9]],
+            neural_flip_mask: 0x05,
+        });
+        g.loci.push(protocol::GeneLocus {
+            innovation: 27,
+            weights: [-9_500, 14_200, -7_100, 16_800, -4_300, 11_900, 8_400, -15_600],
+            neural_cis: [[1200, -900, 1400, -600, 800, -1100, 500, -1300], [-700, 1500, -300, 950, -1250, 450, 1050, -850]],
+            neural_flip_mask: 0x0A,
+        });
+
+        for horizon in [0u8, 2u8, 3u8] {
+            g.plan_horizon = horizon;
+            let mut b_base = PredictiveForebrain::from_genome(&g);
+            for a in 0..N_ACT {
+                for j in 0..N_LAT {
+                    b_base.w_act[a][j] = ((a * 7 + j * 3) as f32 - 40.0) * 0.012;
+                    b_base.elig_act[a][j] = ((a * 5 + j) as f32 - 12.0) * 0.008;
+                }
+            }
+            for i in 0..N_SENS {
+                for j in 0..N_LAT {
+                    b_base.w_pred[i][j] = ((i * 11 + j * 5) as f32 - 140.0) * 0.003;
+                }
+            }
+            b_base.w_val = [0.25, -0.18, 0.32];
+
+            let mut b_scalar = b_base.clone();
+            let mut b_avx2 = b_base;
+            let mut s_in = LocalSensoryInput::default();
+            for tick in 0..24u64 {
+                let t = tick as f64 * 0.21;
+                s_in.photons = [
+                    0.45 + 0.25 * libm::sin(t),
+                    0.72 + 0.18 * libm::cos(t * 1.1),
+                    0.65 - 0.1 * libm::sin(t * 0.5),
+                    0.51,
+                    0.23 + 0.09 * libm::cos(t),
+                ];
+                for (h, px) in s_in.eye_hexels.iter_mut().enumerate() {
+                    *px = (0.35 + 0.2 * libm::sin(t + (h as f64) * 0.27)) as f32;
+                }
+                for band in 0..8 {
+                    s_in.sound_lr[0][band] = 0.03 + 0.015 * libm::cos(t + band as f64 * 0.4);
+                    s_in.sound_lr[1][band] = 0.025 + 0.012 * libm::sin(t * 0.8 + band as f64);
+                }
+                s_in.sound_itd = 0.00015 * libm::sin(t * 1.7);
+                s_in.chemicals = [
+                    0.25 + 0.08 * libm::sin(t),
+                    0.42 - 0.11 * libm::cos(t),
+                    0.18 * libm::cos(t * 0.6),
+                    0.07,
+                ];
+                // Alternate reserves and damage so delta_r flips between positive and negative.
+                s_in.reserves = if tick % 2 == 0 {
+                    (0.68 + 0.12 * libm::sin(t)).clamp(0.0, 1.0)
+                } else {
+                    (0.32 - 0.08 * libm::cos(t)).clamp(0.0, 1.0)
+                };
+                s_in.damage = if tick % 3 == 1 { 0.14 } else { 0.02 };
+                s_in.contact_force = 0.15 * ((tick % 4) as f64);
+                s_in.strain = 0.08 * libm::sin(t * 1.3);
+
+                let p_sc = b_scalar.action_vec;
+                let p_av = b_avx2.action_vec;
+                let gain = if tick % 5 == 0 { 0.0 } else { 1.35 };
+                b_scalar.observe_full_split_eta_mode(
+                    &s_in,
+                    p_sc,
+                    0.06,
+                    0.09,
+                    gain,
+                    horizon,
+                    0.03125,
+                    crate::SimdMode::Scalar,
+                );
+                b_avx2.observe_full_split_eta_mode(
+                    &s_in,
+                    p_av,
+                    0.06,
+                    0.09,
+                    gain,
+                    horizon,
+                    0.03125,
+                    crate::SimdMode::Avx2,
+                );
+
+                for i in 0..N_LAT {
+                    assert_eq!(b_scalar.z[i].to_bits(), b_avx2.z[i].to_bits(), "h={horizon} z[{i}] tick {tick}");
+                    assert_eq!(b_scalar.z_hat[i].to_bits(), b_avx2.z_hat[i].to_bits(), "h={horizon} z_hat[{i}] tick {tick}");
+                }
+                for i in 0..N_SENS {
+                    assert_eq!(b_scalar.s_last[i].to_bits(), b_avx2.s_last[i].to_bits(), "h={horizon} s_last[{i}] tick {tick}");
+                    assert_eq!(b_scalar.s_hat[i].to_bits(), b_avx2.s_hat[i].to_bits(), "h={horizon} s_hat[{i}] tick {tick}");
+                    assert_eq!(b_scalar.eps[i].to_bits(), b_avx2.eps[i].to_bits(), "h={horizon} eps[{i}] tick {tick}");
+                    assert_eq!(b_scalar.b_s[i].to_bits(), b_avx2.b_s[i].to_bits(), "h={horizon} b_s[{i}] tick {tick}");
+                    for j in 0..N_LAT {
+                        assert_eq!(b_scalar.w_pred[i][j].to_bits(), b_avx2.w_pred[i][j].to_bits(), "h={horizon} w_pred[{i}][{j}] tick {tick}");
+                    }
+                }
+                for a in 0..N_ACT {
+                    assert_eq!(b_scalar.action_vec[a].to_bits(), b_avx2.action_vec[a].to_bits(), "h={horizon} action_vec[{a}] tick {tick}");
+                    for j in 0..N_LAT {
+                        assert_eq!(b_scalar.w_act[a][j].to_bits(), b_avx2.w_act[a][j].to_bits(), "h={horizon} w_act[{a}][{j}] tick {tick}");
+                        assert_eq!(b_scalar.elig_act[a][j].to_bits(), b_avx2.elig_act[a][j].to_bits(), "h={horizon} elig_act[{a}][{j}] tick {tick}");
+                    }
+                    for k in 0..N_AFF {
+                        assert_eq!(b_scalar.w_reflex[a][k].to_bits(), b_avx2.w_reflex[a][k].to_bits());
+                        assert_eq!(b_scalar.elig_reflex[a][k].to_bits(), b_avx2.elig_reflex[a][k].to_bits());
+                    }
+                }
+                assert_eq!(b_scalar.last_mod_da.to_bits(), b_avx2.last_mod_da.to_bits());
+                assert_eq!(b_scalar.last_mod_ne.to_bits(), b_avx2.last_mod_ne.to_bits());
+                assert_eq!(b_scalar.last_weight_delta_norm.to_bits(), b_avx2.last_weight_delta_norm.to_bits());
+                assert_eq!(b_scalar.predicted.to_bits(), b_avx2.predicted.to_bits());
+                assert_eq!(b_scalar.error.to_bits(), b_avx2.error.to_bits());
+                assert_eq!(b_scalar.state.to_bits(), b_avx2.state.to_bits());
+                assert_eq!(b_scalar.action.to_bits(), b_avx2.action.to_bits());
+                assert_eq!(b_scalar.prev_intero.to_bits(), b_avx2.prev_intero.to_bits());
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn clamp_x4_matches_vselect_and_scalar_bit_exact() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        #[target_feature(enable = "avx2")]
+        unsafe fn check_batch(vals: [f64; 4], lo_s: f64, hi_s: f64) {
+            let v = F64x4(_mm256_loadu_pd(vals.as_ptr()));
+            let lo = F64x4::splat(lo_s);
+            let hi = F64x4::splat(hi_s);
+            let got = PredictiveForebrain::clamp_x4(v, lo, hi).to_array();
+            let c_hi = F64x4::vselect(v.vgt(hi), hi, v);
+            let exp_vsel = F64x4::vselect(c_hi.vlt(lo), lo, c_hi).to_array();
+            for i in 0..4 {
+                assert_eq!(
+                    got[i].to_bits(),
+                    exp_vsel[i].to_bits(),
+                    "vselect mismatch at lane {i} val={:?} lo={lo_s} hi={hi_s}",
+                    vals[i]
+                );
+                let exp_sc = vals[i].clamp(lo_s, hi_s);
+                if vals[i].is_nan() {
+                    assert!(got[i].is_nan());
+                } else {
+                    assert_eq!(
+                        got[i].to_bits(),
+                        exp_sc.to_bits(),
+                        "scalar clamp mismatch at lane {i} val={:?} lo={lo_s} hi={hi_s}",
+                        vals[i]
+                    );
+                }
+            }
+        }
+        unsafe {
+            check_batch([f64::NEG_INFINITY, -10.0, -3.5, -0.0], -3.5, 3.5);
+            check_batch([0.0, 3.5, 10.0, f64::INFINITY], -3.5, 3.5);
+            check_batch([f64::NAN, -2.5, -0.0, 2.5], -2.5, 2.5);
+            check_batch([-0.02, 0.0, 0.02, f64::NAN], -0.02, 0.02);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn predict_latent_avx2_sparse_matches_scalar_and_fallback_bit_exact() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let tbl4 = rot_table_x4();
+
+        let check_case = |label: &str, brain: &PredictiveForebrain, a_prev: [f64; N_ACT]| {
+            let expected = brain.predict_latent_batched(&brain.z, &a_prev);
+            let mut b_avx2 = brain.clone();
+            unsafe {
+                b_avx2.predict_latent_avx2(&a_prev, tbl4);
+            }
+            for j in 0..N_LAT {
+                if expected[j].is_nan() {
+                    assert!(
+                        b_avx2.z_hat[j].is_nan(),
+                        "{label}: dim {j} expected NaN got {}",
+                        b_avx2.z_hat[j]
+                    );
+                } else {
+                    assert_eq!(
+                        b_avx2.z_hat[j].to_bits(),
+                        expected[j].to_bits(),
+                        "{label}: dim {j} bit mismatch avx2={} ({:#018x}) scalar={} ({:#018x})",
+                        b_avx2.z_hat[j],
+                        b_avx2.z_hat[j].to_bits(),
+                        expected[j],
+                        expected[j].to_bits()
+                    );
+                }
+            }
+        };
+
+        let mut base = PredictiveForebrain::default();
+        check_case(
+            "neg_zero_all",
+            &PredictiveForebrain {
+                z: [-0.0; N_LAT],
+                ..base.clone()
+            },
+            [-0.0; N_ACT],
+        );
+        check_case("pos_zero_all", &base, [0.0; N_ACT]);
+        check_case(
+            "neg_one_a_neg_zero_z",
+            &PredictiveForebrain {
+                z: [-0.0; N_LAT],
+                ..base.clone()
+            },
+            [-1.0; N_ACT],
+        );
+
+        for j in 0..N_LAT {
+            base.z[j] = ((j as f64) - 11.5) * 0.07;
+        }
+        check_case("mixed_finite", &base, [0.73, -0.41, 0.19, -0.95]);
+        check_case("inf_fallback", &base, [1.0, f64::INFINITY, 0.0, 0.0]);
+        check_case("nan_fallback", &base, [f64::NAN, 0.5, -0.5, 0.0]);
+
+        let mut custom = base.clone();
+        custom.w_eff_mut()[11][2] = 0.625;
+        custom.b_z_mut()[5] = -0.17;
+        assert!(custom.custom_latent.is_some());
+        check_case("custom_latent_fallback", &custom, [0.73, -0.41, 0.19, -0.95]);
+    }
+
+    #[test]
+    fn predictive_forebrain_serde_roundtrip_preserves_custom_and_default_latent() {
+        assert!(
+            std::mem::size_of::<PredictiveForebrain>() < 4096,
+            "unexpected PredictiveForebrain size {}",
+            std::mem::size_of::<PredictiveForebrain>()
+        );
+        let b_def = PredictiveForebrain::default();
+        assert!(b_def.custom_latent.is_none());
+        let bytes_def = bincode::serialize(&b_def).expect("serialize default");
+        let b_def_back: PredictiveForebrain =
+            bincode::deserialize(&bytes_def).expect("deserialize default");
+        assert!(b_def_back.custom_latent.is_none());
+        for i in 0..N_LAT {
+            assert_eq!(b_def_back.b_z()[i].to_bits(), b_def.b_z()[i].to_bits());
+            for a in 0..N_ACT {
+                assert_eq!(
+                    b_def_back.w_eff()[i][a].to_bits(),
+                    b_def.w_eff()[i][a].to_bits()
+                );
+            }
+        }
+        for b in 0..(N_LAT / 2) {
+            assert_eq!(
+                b_def_back.rot_theta()[b].to_bits(),
+                b_def.rot_theta()[b].to_bits()
+            );
+        }
+
+        let cpg = SegmentCpg::default();
+        let av = [0.1, -0.2, 0.3, -0.4];
+        let wire_bytes =
+            bincode::serialize(&b_def.as_wire_ref(&cpg, &av)).expect("serialize wire");
+        let wire_back: PredictiveForebrainWireOwned =
+            bincode::deserialize(&wire_bytes).expect("deserialize wire");
+        let (_, fb_wire) = wire_back.into_parts();
+        assert!(fb_wire.custom_latent.is_none());
+
+        let mut b_cust = b_def.clone();
+        b_cust.b_z_mut()[0] = -0.0;
+        b_cust.w_eff_mut()[10][3] = -0.42;
+        assert!(b_cust.custom_latent.is_some());
+        let bytes_cust = bincode::serialize(&b_cust).expect("serialize custom");
+        let b_cust_back: PredictiveForebrain =
+            bincode::deserialize(&bytes_cust).expect("deserialize custom");
+        assert!(b_cust_back.custom_latent.is_some());
+        assert_eq!(b_cust_back.b_z()[0].to_bits(), (-0.0f64).to_bits());
+        assert_eq!(b_cust_back.w_eff()[10][3].to_bits(), (-0.42f32).to_bits());
     }
 }

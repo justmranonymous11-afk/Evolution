@@ -108,17 +108,79 @@ pub struct ViralPrevalenceSnapshot {
     pub live_prevalence: f64,
 }
 
+#[cfg(test)]
 #[inline]
-fn geo_array_hashes(geo: &Geo) -> (u64, u64) {
-    let mut t_h = 0x9E37_79B9_7F4A_7C15_u64;
-    for &t in &geo.temps {
-        t_h = t_h.rotate_left(7) ^ t.to_bits().wrapping_mul(0xBF58_476D_1CE4_E5B9);
+fn hash_f64_slice_b3(vals: &[f64]) -> [u8; 32] {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `f64` has no padding bytes and `u8` has alignment 1;
+        // on little-endian targets this yields exact little-endian IEEE-754 bytes.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), core::mem::size_of_val(vals))
+        };
+        *blake3::hash(bytes).as_bytes()
     }
-    let mut i_h = 0xD1B5_4A32_D192_ED03_u64;
-    for &ice in &geo.ice {
-        i_h = i_h.rotate_left(11) ^ (ice as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut h = blake3::Hasher::new();
+        for &v in vals {
+            h.update(&v.to_bits().to_le_bytes());
+        }
+        *h.finalize().as_bytes()
     }
-    (t_h, i_h)
+}
+
+#[inline]
+fn hash_i64_slice_b3(vals: &[i64]) -> [u8; 32] {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `i64` has no padding bytes and `u8` has alignment 1;
+        // on little-endian targets this yields exact little-endian two's-complement bytes.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), core::mem::size_of_val(vals))
+        };
+        *blake3::hash(bytes).as_bytes()
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut h = blake3::Hasher::new();
+        for &v in vals {
+            h.update(&v.to_le_bytes());
+        }
+        *h.finalize().as_bytes()
+    }
+}
+
+#[derive(Clone, Default)]
+struct EnvSnapCache {
+    temps_bits: Vec<u64>,
+    ice_snap: Vec<i64>,
+    field_surface: Vec<i64>,
+    geo_valid: bool,
+    field_valid: bool,
+}
+
+#[inline]
+fn temps_match_bits(temps: &[f64], snap: &[u64]) -> bool {
+    temps.len() == snap.len()
+        && temps
+            .iter()
+            .zip(snap.iter())
+            .all(|(a, &b)| a.to_bits() == b)
+}
+
+#[inline]
+fn snapshot_temps_bits(temps: &[f64], dst: &mut Vec<u64>) {
+    dst.clear();
+    dst.reserve(temps.len());
+    for &v in temps {
+        dst.push(v.to_bits());
+    }
+}
+
+#[inline]
+fn surface_slice(amounts: &[i64]) -> &[i64] {
+    &amounts[..amounts.len().min(CELLS)]
 }
 
 #[inline]
@@ -134,28 +196,30 @@ fn ledger_env_snapshot(ledger: &Ledger) -> [i64; 6] {
 }
 
 #[inline]
-fn field_amounts_hash(amounts: &[i64]) -> u64 {
-    let mut h0 = 0x9E37_79B9_7F4A_7C15_u64 ^ (amounts.len() as u64);
-    let mut h1 = 0xD1B5_4A32_D192_ED03_u64;
-    let mut i = 0usize;
-    while i + 1 < amounts.len() {
-        h0 = h0
-            .rotate_left(9)
-            .wrapping_mul(0xBF58_476D_1CE4_E5B9)
-            ^ (amounts[i] as u64);
-        h1 = h1
-            .rotate_left(13)
-            .wrapping_mul(0x94D0_49BB_1331_11EB)
-            ^ (amounts[i + 1] as u64);
-        i += 2;
-    }
-    if i < amounts.len() {
-        h0 = h0
-            .rotate_left(9)
-            .wrapping_mul(0xBF58_476D_1CE4_E5B9)
-            ^ (amounts[i] as u64);
-    }
-    h0 ^ h1.rotate_left(17)
+fn field_amounts_hash(amounts: &[i64]) -> [u8; 32] {
+    // `env_buf` and `patho_env_buf` read strictly surface stratum `0..CELLS`.
+    let surface = &amounts[..amounts.len().min(CELLS)];
+    hash_i64_slice_b3(surface)
+}
+
+#[inline]
+fn geo_land_weather_params(
+    geo: &Geo,
+    local_thermal_offset_k: &[f64],
+    t: u64,
+    cell: usize,
+) -> Option<(i64, i64, f64, f64)> {
+    geo.site(cell, t).map(|site| {
+        let area = mesh().weight[cell] as f64 / 55_508.0;
+        let t_off = local_thermal_offset_k.get(cell).copied().unwrap_or(0.0);
+        let temp_k = (site.temperature_k + t_off).clamp(245.0, 360.0);
+        (
+            site.precipitation_umol_day,
+            site.runoff_umol_day,
+            area,
+            temp_k,
+        )
+    })
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -191,7 +255,7 @@ pub struct World {
     #[serde(skip)]
     env_full_ledger_env: Option<[i64; 6]>,
     #[serde(skip)]
-    env_full_field_hash: Option<u64>,
+    env_full_field_hash: Option<[u8; 32]>,
     #[serde(skip)]
     env_patho_air_o2: Option<i64>,
     #[serde(skip)]
@@ -209,9 +273,7 @@ pub struct World {
     #[serde(skip)]
     env_full_geo_accel: u32,
     #[serde(skip)]
-    env_full_temps_hash: u64,
-    #[serde(skip)]
-    env_full_ice_hash: u64,
+    env_snap_cache: EnvSnapCache,
     #[serde(skip)]
     env_full_l2_key: Option<(u64, u64)>,
     #[serde(skip)]
@@ -251,6 +313,49 @@ pub struct World {
     pub patho_host_updates_run: u64,
     #[serde(skip)]
     pub patho_field_updates_run: u64,
+    #[serde(skip)]
+    pub world_stage_diag: Option<Box<WorldStageDiag>>,
+    #[serde(skip)]
+    patho_geom_cache_key: Option<(u64, u64, u64, bool, Option<(u64, u64)>)>,
+    #[serde(skip)]
+    patho_geom_cache: Vec<(f64, f64)>,
+    #[serde(skip)]
+    scratch_patho_host_chunks: Vec<(
+        i128,
+        Vec<(usize, i64, u64, u16)>,
+        Vec<usize>,
+        Vec<(usize, bool, bool)>,
+        Vec<(u64, i64)>,
+        bool,
+    )>,
+    #[serde(skip)]
+    scratch_patho_term_sen: Vec<usize>,
+    #[serde(skip)]
+    scratch_patho_slow: Vec<(usize, bool, bool)>,
+    #[serde(skip)]
+    scratch_patho_uv_indices: Vec<usize>,
+    #[serde(skip)]
+    scratch_patho_clean_log: Vec<(u64, i64)>,
+}
+
+/// Opt-in zero-overhead (when `None`) micro-timing breakdown of `World::step`.
+#[derive(Clone, Debug, Default)]
+pub struct WorldStageDiag {
+    pub ticks: u64,
+    pub pre_life_geo_ns: u64,
+    pub pre_life_hashes_ns: u64,
+    pub pre_life_refresh_env_ns: u64,
+    pub pre_life_other_ns: u64,
+    pub life_tick_ns: u64,
+    pub post_ocean_bio_ns: u64,
+    pub post_deaths_ns: u64,
+    pub post_patho_excise_ns: u64,
+    pub post_l1_field_ns: u64,
+    pub post_l1_ocean_fvm_ns: u64,
+    pub post_patho_hosts_ns: u64,
+    pub post_patho_field_ns: u64,
+    pub post_weathering_ns: u64,
+    pub total_step_ns: u64,
 }
 
 struct PreparedLethalDeath {
@@ -386,8 +491,7 @@ impl World {
             env_full_rad_scale_bits: 0,
             env_full_seed: 0,
             env_full_geo_accel: 0,
-            env_full_temps_hash: 0,
-            env_full_ice_hash: 0,
+            env_snap_cache: EnvSnapCache::default(),
             env_full_l2_key: None,
             env_full_sea_bits: 0,
             env_full_par_bits: 0,
@@ -406,13 +510,39 @@ impl World {
             patho_missing_death_origins: 0,
             patho_host_updates_run: 0,
             patho_field_updates_run: 0,
+            world_stage_diag: None,
+            patho_geom_cache_key: None,
+            patho_geom_cache: Vec::new(),
+            scratch_patho_host_chunks: Vec::new(),
+            scratch_patho_term_sen: Vec::new(),
+            scratch_patho_slow: Vec::new(),
+            scratch_patho_uv_indices: Vec::new(),
+            scratch_patho_clean_log: Vec::new(),
         };
         world.refresh_env(0);
         world.audit()?;
         Ok(world)
     }
 
-    /// Construct a saturated benchmark world directly inside `Life` + `Geo` + `PathoWorld`
+    /// Construct a legacy-v9 baseline saturated benchmark world directly inside `Life` + `Geo` + `PathoWorld`
+    /// (preserves historical `step0-check` pinned v9 baseline alongside the Candidate v2.1 benchmark).
+    pub fn new_saturated_benchmark_legacy(
+        seed: u64,
+        free_count: usize,
+        sessile_count: usize,
+    ) -> Result<Self, &'static str> {
+        let mut world = Self::new_saturated_benchmark(seed, free_count, sessile_count)?;
+        world.life.apply_legacy_v9_defaults();
+        for o in &mut world.life.organisms {
+            o.unactivated_settling = false;
+        }
+        world.env_full_tick = None;
+        world.refresh_env(0);
+        world.audit()?;
+        Ok(world)
+    }
+
+    /// Reconstruct a saturated benchmark world directly inside `Life` + `Geo` + `PathoWorld`
     /// without constructing and overwriting redundant initial organisms in the `Ledger`.
     pub fn new_saturated_benchmark(
         seed: u64,
@@ -474,8 +604,7 @@ impl World {
             env_full_rad_scale_bits: 0,
             env_full_seed: 0,
             env_full_geo_accel: 0,
-            env_full_temps_hash: 0,
-            env_full_ice_hash: 0,
+            env_snap_cache: EnvSnapCache::default(),
             env_full_l2_key: None,
             env_full_sea_bits: 0,
             env_full_par_bits: 0,
@@ -494,6 +623,14 @@ impl World {
             patho_missing_death_origins: 0,
             patho_host_updates_run: 0,
             patho_field_updates_run: 0,
+            world_stage_diag: None,
+            patho_geom_cache_key: None,
+            patho_geom_cache: Vec::new(),
+            scratch_patho_host_chunks: Vec::new(),
+            scratch_patho_term_sen: Vec::new(),
+            scratch_patho_slow: Vec::new(),
+            scratch_patho_uv_indices: Vec::new(),
+            scratch_patho_clean_log: Vec::new(),
         };
         world.refresh_env(0);
         world.life.align_benchmark_habitat_from_env(&world.env_buf);
@@ -543,7 +680,16 @@ impl World {
         (shelves, vents)
     }
 
+    #[inline]
+    fn current_field_amounts_hash(&self) -> [u8; 32] {
+        field_amounts_hash(&self.field.amounts)
+    }
+
     fn refresh_env(&mut self, t: u64) {
+        self.refresh_env_with_hash(t, None);
+    }
+
+    fn refresh_env_with_hash(&mut self, t: u64, pre_field_hash: Option<[u8; 32]>) {
         self.env_full_hits += 1;
         self.life_env_dirty = true;
         let m = mesh();
@@ -640,33 +786,79 @@ impl World {
             };
             (cell, temp_k, cur)
         };
+        let pg_key = (
+            geo.elev_rev(),
+            sea.to_bits(),
+            geo.env_rev(),
+            geo.weather_enabled,
+            if geo.weather_enabled {
+                geo.l2_content_key()
+            } else {
+                None
+            },
+        );
         let need_patho_env = t % PATHO_FIELD_CADENCE_TICKS == 0
             || !self.patho_env_valid
             || self.patho_env_buf.len() != CELLS
             || self.env_patho_air_o2 != Some(cur_air_o2);
         if need_patho_env {
-            self.env_buf
-                .par_chunks_mut(64)
-                .zip(self.patho_env_buf.par_chunks_mut(64))
-                .enumerate()
-                .for_each(|(ci, (env_chunk, patho_chunk))| {
-                    let base = ci * 64;
-                    for off in 0..env_chunk.len() {
-                        let i = base + off;
-                        let (cell, temp_k, cur) = build_env(i);
-                        let uv_depth = (sea - cell.elevation_m).max(0.0);
-                        let uv_atten = libm::exp(-0.15 * uv_depth);
-                        env_chunk[off] = cell;
-                        patho_chunk[off] = CellParticleEnv {
-                            uv_transmittance: uv_global * uv_atten,
-                            temperature_k: temp_k,
-                            flow_speed_ms: libm::sqrt(cur[0] * cur[0] + cur[1] * cur[1]),
-                        };
-                    }
-                });
+            let pg_hit = self.patho_geom_cache_key == Some(pg_key)
+                && self.patho_geom_cache.len() == CELLS;
+            if pg_hit {
+                let pg_ref = &self.patho_geom_cache;
+                self.env_buf
+                    .par_chunks_mut(64)
+                    .zip(self.patho_env_buf.par_chunks_mut(64))
+                    .zip(pg_ref.par_chunks(64))
+                    .enumerate()
+                    .for_each(|(ci, ((env_chunk, patho_chunk), pg_chunk))| {
+                        let base = ci * 64;
+                        for off in 0..env_chunk.len() {
+                            let i = base + off;
+                            let (cell, temp_k, _) = build_env(i);
+                            let (uv_atten, flow_speed_ms) = pg_chunk[off];
+                            env_chunk[off] = cell;
+                            patho_chunk[off] = CellParticleEnv {
+                                uv_transmittance: uv_global * uv_atten,
+                                temperature_k: temp_k,
+                                flow_speed_ms,
+                            };
+                        }
+                    });
+            } else {
+                if self.patho_geom_cache.len() != CELLS {
+                    self.patho_geom_cache.resize(CELLS, (0.0, 0.0));
+                }
+                self.env_buf
+                    .par_chunks_mut(64)
+                    .zip(self.patho_env_buf.par_chunks_mut(64))
+                    .zip(self.patho_geom_cache.par_chunks_mut(64))
+                    .enumerate()
+                    .for_each(|(ci, ((env_chunk, patho_chunk), pg_chunk))| {
+                        let base = ci * 64;
+                        for off in 0..env_chunk.len() {
+                            let i = base + off;
+                            let (cell, temp_k, cur) = build_env(i);
+                            let uv_depth = (sea - cell.elevation_m).max(0.0);
+                            let uv_atten = libm::exp(-0.15 * uv_depth);
+                            let flow_speed_ms = libm::sqrt(cur[0] * cur[0] + cur[1] * cur[1]);
+                            env_chunk[off] = cell;
+                            patho_chunk[off] = CellParticleEnv {
+                                uv_transmittance: uv_global * uv_atten,
+                                temperature_k: temp_k,
+                                flow_speed_ms,
+                            };
+                            pg_chunk[off] = (uv_atten, flow_speed_ms);
+                        }
+                    });
+                self.patho_geom_cache_key = Some(pg_key);
+            }
             self.patho_env_valid = true;
             self.env_patho_air_o2 = Some(cur_air_o2);
         } else {
+            if self.patho_geom_cache_key != Some(pg_key) {
+                self.patho_geom_cache_key = None;
+            }
             self.env_buf
                 .par_chunks_mut(64)
                 .enumerate()
@@ -677,7 +869,12 @@ impl World {
                     }
                 });
         }
-        let (temps_hash, ice_hash) = geo_array_hashes(&self.geo);
+        snapshot_temps_bits(&self.geo.temps, &mut self.env_snap_cache.temps_bits);
+        self.env_snap_cache.ice_snap.clear();
+        self.env_snap_cache
+            .ice_snap
+            .extend_from_slice(&self.geo.ice);
+        self.env_snap_cache.geo_valid = true;
         self.env_full_tick = Some(t);
         self.env_full_elev_rev = self.geo.elev_rev();
         self.env_full_env_rev = self.geo.env_rev();
@@ -686,8 +883,6 @@ impl World {
         self.env_full_rad_scale_bits = self.geo.radiation_scale.to_bits();
         self.env_full_seed = self.geo.seed;
         self.env_full_geo_accel = self.geo.geo_accel;
-        self.env_full_temps_hash = temps_hash;
-        self.env_full_ice_hash = ice_hash;
         self.env_full_l2_key = self.geo.l2_content_key();
         self.env_full_sea_bits = sea.to_bits();
         self.env_full_par_bits = par_global.to_bits();
@@ -698,10 +893,35 @@ impl World {
         self.ocean_chem.clear_external_mut();
         self.env_full_chem_rev = Some(chem_rev);
         self.env_full_ledger_env = Some(ledger_env_snapshot(&self.ledger));
-        self.env_full_field_hash = Some(field_amounts_hash(&self.field.amounts));
+        let surface = surface_slice(&self.field.amounts);
+        if !self.env_snap_cache.field_valid
+            || self.env_snap_cache.field_surface.as_slice() != surface
+            || self.env_full_field_hash.is_none()
+        {
+            self.env_snap_cache.field_surface.clear();
+            self.env_snap_cache
+                .field_surface
+                .extend_from_slice(surface);
+            self.env_snap_cache.field_valid = true;
+            self.env_full_field_hash = Some(
+                pre_field_hash.unwrap_or_else(|| self.current_field_amounts_hash()),
+            );
+        } else if let Some(fh) = pre_field_hash {
+            self.env_full_field_hash = Some(fh);
+        }
     }
 
+    #[allow(dead_code)]
     fn refresh_env_chem_only(&mut self, t: u64, count_hit: bool) {
+        self.refresh_env_chem_only_with_hash(t, count_hit, None);
+    }
+
+    fn refresh_env_chem_only_with_hash(
+        &mut self,
+        t: u64,
+        count_hit: bool,
+        pre_field_hash: Option<[u8; 32]>,
+    ) {
         if count_hit {
             self.env_chem_only_hits += 1;
         }
@@ -728,47 +948,111 @@ impl World {
             if self.patho_env_buf.len() != CELLS {
                 self.patho_env_buf.resize(CELLS, CellParticleEnv::default());
             }
-            self.env_buf
-                .par_chunks_mut(64)
-                .zip(self.patho_env_buf.par_chunks_mut(64))
-                .enumerate()
-                .for_each(|(ci, (env_chunk, patho_chunk))| {
-                    let base = ci * 64;
-                    for off in 0..env_chunk.len() {
-                        let i = base + off;
-                        let cell = &mut env_chunk[off];
-                        let field_bonus = (field_amounts[i] as f64 / soil_np_total) * 16.0;
-                        let (local_o2_norm, local_h2s_norm, chem_np_norm, local_omega) = ocean_chem
-                            .cell_metrics_precomputed_elev(
-                                i,
-                                cell.elevation_m,
-                                cell.sea_level_m,
-                                omega_global,
-                                mean_co2_conc,
-                                mean_o2_conc,
-                                mean_h2s_conc,
-                                mean_np_conc,
-                            );
-                        cell.uv_transmittance = uv_ozone_stellar;
-                        cell.local_np_norm = (chem_np_norm + field_bonus).clamp(0.2, 2.5);
-                        cell.ocean_omega = local_omega;
-                        cell.local_o2_umol = ocean_chem.o2()[i];
-                        cell.local_co2_umol = ocean_chem.co2()[i];
-                        cell.local_h2s_umol = ocean_chem.h2s()[i];
-                        cell.local_np_umol = ocean_chem.np()[i];
-                        cell.local_o2_norm = local_o2_norm;
-                        cell.local_h2s_norm = local_h2s_norm;
+            let pg_key = (
+                self.geo.elev_rev(),
+                self.geo.sea_level_m(t).to_bits(),
+                self.geo.env_rev(),
+                self.geo.weather_enabled,
+                if self.geo.weather_enabled {
+                    self.geo.l2_content_key()
+                } else {
+                    None
+                },
+            );
+            let pg_hit = self.patho_geom_cache_key == Some(pg_key)
+                && self.patho_geom_cache.len() == CELLS;
+            if pg_hit {
+                let pg_ref = &self.patho_geom_cache;
+                self.env_buf
+                    .par_chunks_mut(64)
+                    .zip(self.patho_env_buf.par_chunks_mut(64))
+                    .zip(pg_ref.par_chunks(64))
+                    .enumerate()
+                    .for_each(|(ci, ((env_chunk, patho_chunk), pg_chunk))| {
+                        let base = ci * 64;
+                        for off in 0..env_chunk.len() {
+                            let i = base + off;
+                            let cell = &mut env_chunk[off];
+                            let field_bonus = (field_amounts[i] as f64 / soil_np_total) * 16.0;
+                            let (local_o2_norm, local_h2s_norm, chem_np_norm, local_omega) =
+                                ocean_chem.cell_metrics_precomputed_elev(
+                                    i,
+                                    cell.elevation_m,
+                                    cell.sea_level_m,
+                                    omega_global,
+                                    mean_co2_conc,
+                                    mean_o2_conc,
+                                    mean_h2s_conc,
+                                    mean_np_conc,
+                                );
+                            cell.uv_transmittance = uv_ozone_stellar;
+                            cell.local_np_norm = (chem_np_norm + field_bonus).clamp(0.2, 2.5);
+                            cell.ocean_omega = local_omega;
+                            cell.local_o2_umol = ocean_chem.o2()[i];
+                            cell.local_co2_umol = ocean_chem.co2()[i];
+                            cell.local_h2s_umol = ocean_chem.h2s()[i];
+                            cell.local_np_umol = ocean_chem.np()[i];
+                            cell.local_o2_norm = local_o2_norm;
+                            cell.local_h2s_norm = local_h2s_norm;
 
-                        let uv_depth = (cell.sea_level_m - cell.elevation_m).max(0.0);
-                        let uv_atten = libm::exp(-0.15 * uv_depth);
-                        let cur = cell.current_uv;
-                        patho_chunk[off] = CellParticleEnv {
-                            uv_transmittance: uv_global * uv_atten,
-                            temperature_k: cell.temperature_k,
-                            flow_speed_ms: libm::sqrt(cur[0] * cur[0] + cur[1] * cur[1]),
-                        };
-                    }
-                });
+                            let (uv_atten, flow_speed_ms) = pg_chunk[off];
+                            patho_chunk[off] = CellParticleEnv {
+                                uv_transmittance: uv_global * uv_atten,
+                                temperature_k: cell.temperature_k,
+                                flow_speed_ms,
+                            };
+                        }
+                    });
+            } else {
+                if self.patho_geom_cache.len() != CELLS {
+                    self.patho_geom_cache.resize(CELLS, (0.0, 0.0));
+                }
+                self.env_buf
+                    .par_chunks_mut(64)
+                    .zip(self.patho_env_buf.par_chunks_mut(64))
+                    .zip(self.patho_geom_cache.par_chunks_mut(64))
+                    .enumerate()
+                    .for_each(|(ci, ((env_chunk, patho_chunk), pg_chunk))| {
+                        let base = ci * 64;
+                        for off in 0..env_chunk.len() {
+                            let i = base + off;
+                            let cell = &mut env_chunk[off];
+                            let field_bonus = (field_amounts[i] as f64 / soil_np_total) * 16.0;
+                            let (local_o2_norm, local_h2s_norm, chem_np_norm, local_omega) =
+                                ocean_chem.cell_metrics_precomputed_elev(
+                                    i,
+                                    cell.elevation_m,
+                                    cell.sea_level_m,
+                                    omega_global,
+                                    mean_co2_conc,
+                                    mean_o2_conc,
+                                    mean_h2s_conc,
+                                    mean_np_conc,
+                                );
+                            cell.uv_transmittance = uv_ozone_stellar;
+                            cell.local_np_norm = (chem_np_norm + field_bonus).clamp(0.2, 2.5);
+                            cell.ocean_omega = local_omega;
+                            cell.local_o2_umol = ocean_chem.o2()[i];
+                            cell.local_co2_umol = ocean_chem.co2()[i];
+                            cell.local_h2s_umol = ocean_chem.h2s()[i];
+                            cell.local_np_umol = ocean_chem.np()[i];
+                            cell.local_o2_norm = local_o2_norm;
+                            cell.local_h2s_norm = local_h2s_norm;
+
+                            let uv_depth = (cell.sea_level_m - cell.elevation_m).max(0.0);
+                            let uv_atten = libm::exp(-0.15 * uv_depth);
+                            let cur = cell.current_uv;
+                            let flow_speed_ms = libm::sqrt(cur[0] * cur[0] + cur[1] * cur[1]);
+                            patho_chunk[off] = CellParticleEnv {
+                                uv_transmittance: uv_global * uv_atten,
+                                temperature_k: cell.temperature_k,
+                                flow_speed_ms,
+                            };
+                            pg_chunk[off] = (uv_atten, flow_speed_ms);
+                        }
+                    });
+                self.patho_geom_cache_key = Some(pg_key);
+            }
             self.patho_env_valid = true;
             self.env_patho_air_o2 = Some(cur_air_o2);
         } else {
@@ -806,7 +1090,22 @@ impl World {
         let chem_rev = self.ocean_chem.ensure_rev();
         self.env_full_chem_rev = Some(chem_rev);
         self.env_full_ledger_env = Some(ledger_env_snapshot(&self.ledger));
-        self.env_full_field_hash = Some(field_amounts_hash(&self.field.amounts));
+        let surface = surface_slice(&self.field.amounts);
+        if !self.env_snap_cache.field_valid
+            || self.env_snap_cache.field_surface.as_slice() != surface
+            || self.env_full_field_hash.is_none()
+        {
+            self.env_snap_cache.field_surface.clear();
+            self.env_snap_cache
+                .field_surface
+                .extend_from_slice(surface);
+            self.env_snap_cache.field_valid = true;
+            self.env_full_field_hash = Some(
+                pre_field_hash.unwrap_or_else(|| self.current_field_amounts_hash()),
+            );
+        } else if let Some(fh) = pre_field_hash {
+            self.env_full_field_hash = Some(fh);
+        }
     }
 
     fn process_new_deaths(&mut self) -> Result<(), &'static str> {
@@ -964,7 +1263,7 @@ impl World {
         );
         let mut host_undo: Vec<(u64, Option<HostPathoState>)> =
             Vec::with_capacity(newborn_indices.len());
-        let mut org_undo: Vec<(usize, i64, f64)> = Vec::new();
+        let mut org_undo: Vec<(usize, i64, f64, i64, bool)> = Vec::new();
         let mut field_cell_undo: Vec<(usize, [CellParticleSlot; MAX_CELL_STRAINS])> = Vec::new();
         let mut arena_backup: Option<StrainArena> = None;
         let mut ledger_backup: Option<Ledger> = None;
@@ -1007,7 +1306,10 @@ impl World {
                     field_cell_undo.push((c, self.patho.field.cells[c]));
                 }
                 let auto_now = self.life.organisms[idx].autotrophic_stock();
-                org_undo.push((idx, bio_now, auto_now));
+                let l_now = self.life.organisms[idx].dismantled_struct_c;
+                let unact_now = self.life.organisms[idx].unactivated_settling;
+                let use_eg = self.life.use_energetic_germination;
+                org_undo.push((idx, bio_now, auto_now, l_now, unact_now));
                 let org = &mut self.life.organisms[idx];
                 match self.patho.excise_from_host_spatial_with_floor(
                     self.seed,
@@ -1024,6 +1326,10 @@ impl World {
                         let excised = bio_now - org.biomass;
                         if excised > 0 {
                             org.debit_autotrophic_on_external_loss(bio_now, excised);
+                            org.debit_dismantled_struct_on_loss(excised);
+                            if use_eg {
+                                org.unactivated_settling = false;
+                            }
                             clade_excised.push((org_id, excised));
                         }
                         if ov > 0 {
@@ -1057,10 +1363,12 @@ impl World {
         }
 
         if let Some(e) = loop_err {
-            for (idx, bio, auto) in org_undo.into_iter().rev() {
+            for (idx, bio, auto, l_prev, unact_prev) in org_undo.into_iter().rev() {
                 let org = &mut self.life.organisms[idx];
                 org.biomass = bio;
                 *org.autotrophic_stock_mut() = auto;
+                org.dismantled_struct_c = l_prev;
+                org.unactivated_settling = unact_prev;
             }
             for (c, slots) in field_cell_undo.into_iter().rev() {
                 self.patho.field.cells[c] = slots;
@@ -1180,25 +1488,71 @@ impl World {
     }
 
     fn step_patho_hosts(&mut self, t: u64) -> Result<(), &'static str> {
+        let mut chunk_res = std::mem::take(&mut self.scratch_patho_host_chunks);
+        let mut chunk_term_sen = std::mem::take(&mut self.scratch_patho_term_sen);
+        let mut slow_hosts = std::mem::take(&mut self.scratch_patho_slow);
+        let mut uv_indices = std::mem::take(&mut self.scratch_patho_uv_indices);
+        let mut merged_clean_log = std::mem::take(&mut self.scratch_patho_clean_log);
+        let res = self.step_patho_hosts_with_scratch(
+            t,
+            &mut chunk_res,
+            &mut chunk_term_sen,
+            &mut slow_hosts,
+            &mut uv_indices,
+            &mut merged_clean_log,
+        );
+        self.scratch_patho_host_chunks = chunk_res;
+        self.scratch_patho_term_sen = chunk_term_sen;
+        self.scratch_patho_slow = slow_hosts;
+        self.scratch_patho_uv_indices = uv_indices;
+        self.scratch_patho_clean_log = merged_clean_log;
+        res
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn step_patho_hosts_with_scratch(
+        &mut self,
+        t: u64,
+        chunk_res: &mut Vec<(
+            i128,
+            Vec<(usize, i64, u64, u16)>,
+            Vec<usize>,
+            Vec<(usize, bool, bool)>,
+            Vec<(u64, i64)>,
+            bool,
+        )>,
+        chunk_term_sen: &mut Vec<usize>,
+        slow_hosts: &mut Vec<(usize, bool, bool)>,
+        uv_indices: &mut Vec<usize>,
+        merged_clean_log: &mut Vec<(u64, i64)>,
+    ) -> Result<(), &'static str> {
         if self.patho.field.num_cells() != CELLS {
             return Err("particle field length mismatch");
         }
         let need_uv = self.patho.has_any_viral_mass();
         let record_clade_log = self.patho_clade_log.is_some();
+        const HOST_PAR_CHUNK: usize = 256;
 
-        let (chunk_debits, merged_clean_log, mut pending_spent_uj, slow_hosts, uv_values) = {
+        let (n_chunks, pending_spent_uj, uv_values) = {
             let patho_ref = &self.patho;
+            let use_sen = self.life.use_age_expenditure_senescence;
             let orgs = &mut self.life.organisms;
-            const HOST_PAR_CHUNK: usize = 256;
             let n_chunks = orgs.len().div_ceil(HOST_PAR_CHUNK);
-            let mut chunk_res: Vec<(i128, Vec<(usize, i64)>, Vec<(usize, bool, bool)>, Vec<(u64, i64)>, bool)> =
-                (0..n_chunks)
-                    .map(|_| (0i128, Vec::new(), Vec::new(), Vec::new(), false))
-                    .collect();
+            if chunk_res.len() < n_chunks {
+                chunk_res.resize_with(n_chunks, || {
+                    (0i128, Vec::new(), Vec::new(), Vec::new(), Vec::new(), false)
+                });
+            }
             orgs.par_chunks_mut(HOST_PAR_CHUNK)
-                .zip(chunk_res.par_iter_mut())
+                .zip(chunk_res[..n_chunks].par_iter_mut())
                 .enumerate()
-                .for_each(|(ci, (chunk, (local_spent_uj, clean_deb, slow_vec, clean_log, local_invalid_stock)))| {
+                .for_each(|(ci, (chunk, (local_spent_uj, clean_deb, local_term_sen, slow_vec, clean_log, local_invalid_stock)))| {
+                    *local_spent_uj = 0;
+                    clean_deb.clear();
+                    local_term_sen.clear();
+                    slow_vec.clear();
+                    clean_log.clear();
+                    *local_invalid_stock = false;
                     let base = ci * HOST_PAR_CHUNK;
                     let chunk_len = chunk.len();
                     for (off, org) in chunk.iter_mut().enumerate() {
@@ -1222,7 +1576,18 @@ impl World {
                                         if clean_deb.is_empty() {
                                             clean_deb.reserve(chunk_len - off);
                                         }
-                                        clean_deb.push((base + off, debit_uj));
+                                        let idx = base + off;
+                                        let (prev_ppm, prev_rem) = if use_sen {
+                                            let prev = org.senescence_state();
+                                            org.charge_senescence_expenditure(debit_uj);
+                                            if org.is_senescent() {
+                                                local_term_sen.push(idx);
+                                            }
+                                            prev
+                                        } else {
+                                            (0, 0)
+                                        };
+                                        clean_deb.push((idx, debit_uj, prev_ppm, prev_rem));
                                     }
                                 }
                                 if record_clade_log {
@@ -1240,37 +1605,43 @@ impl World {
             let mut total_spent_uj = 0i128;
             let mut spent_overflow = false;
             let mut invalid_stock = false;
-            let mut chunk_debits: Vec<Vec<(usize, i64)>> = Vec::with_capacity(n_chunks);
-            let mut slow = Vec::new();
-            let mut uv_indices = Vec::new();
-            let mut merged_clean_log = Vec::new();
-            for (c_spent, c_deb, c_slow, c_clean, c_invalid) in chunk_res {
-                chunk_debits.push(c_deb);
-                if c_invalid {
+            chunk_term_sen.clear();
+            slow_hosts.clear();
+            uv_indices.clear();
+            merged_clean_log.clear();
+            for (c_spent, _, c_term_sen, c_slow, c_clean, c_invalid) in &chunk_res[..n_chunks] {
+                if *c_invalid {
                     invalid_stock = true;
                 }
                 if spent_overflow || invalid_stock {
                     continue;
                 }
-                let Some(next_total) = total_spent_uj.checked_add(c_spent) else {
+                let Some(next_total) = total_spent_uj.checked_add(*c_spent) else {
                     spent_overflow = true;
                     continue;
                 };
                 total_spent_uj = next_total;
-                for (idx, needs_uv, allow_exposure) in c_slow {
-                    slow.push((idx, needs_uv, allow_exposure));
+                if !c_term_sen.is_empty() {
+                    chunk_term_sen.extend_from_slice(c_term_sen);
+                }
+                for &(idx, needs_uv, allow_exposure) in c_slow {
+                    slow_hosts.push((idx, needs_uv, allow_exposure));
                     if need_uv && needs_uv {
                         uv_indices.push(idx);
                     }
                 }
-                if record_clade_log {
-                    merged_clean_log.extend(c_clean);
+                if record_clade_log && !c_clean.is_empty() {
+                    merged_clean_log.extend_from_slice(c_clean);
                 }
             }
             if invalid_stock {
-                for c_deb in chunk_debits {
-                    for (idx, d) in c_deb {
-                        self.life.organisms[idx].atp_uj += d;
+                for slot in &chunk_res[..n_chunks] {
+                    for &(idx, d, prev_ppm, prev_rem) in &slot.1 {
+                        let org = &mut self.life.organisms[idx];
+                        org.atp_uj += d;
+                        if use_sen {
+                            org.restore_senescence_state(prev_ppm, prev_rem);
+                        }
                     }
                 }
                 return Err("organism negative atp");
@@ -1281,27 +1652,22 @@ impl World {
                 self.life.spent_uj.checked_add(total_spent_uj)
             };
             let Some(pending_spent_uj) = pending else {
-                for c_deb in chunk_debits {
-                    for (idx, d) in c_deb {
-                        self.life.organisms[idx].atp_uj += d;
+                for slot in &chunk_res[..n_chunks] {
+                    for &(idx, d, prev_ppm, prev_rem) in &slot.1 {
+                        let org = &mut self.life.organisms[idx];
+                        org.atp_uj += d;
+                        if use_sen {
+                            org.restore_senescence_state(prev_ppm, prev_rem);
+                        }
                     }
                 }
                 return Err("energy counter overflow");
             };
-            let any_chunk_terminal_senescent = self.life.use_age_expenditure_senescence
-                && chunk_debits.iter().any(|c_deb| {
-                    c_deb.iter().any(|&(idx, d)| {
-                        let o = &self.life.organisms[idx];
-                        o.biomass > 0
-                            && o.senescence_s()
-                                .saturating_add(1_000_000u128.saturating_mul(d.max(0) as u128))
-                                >= sim_life::SENESCENCE_S_MAX
-                    })
-                });
-            if slow.is_empty() && !any_chunk_terminal_senescent {
+            let any_chunk_terminal_senescent = use_sen && !chunk_term_sen.is_empty();
+            if slow_hosts.is_empty() && !any_chunk_terminal_senescent {
                 let staged_log = Self::stage_patho_clade_log_updates(
                     &self.patho_clade_log,
-                    &merged_clean_log,
+                    merged_clean_log,
                     &[],
                 );
                 let next_runs = self
@@ -1310,13 +1676,6 @@ impl World {
                     .ok_or("patho host update counter overflow");
                 match (staged_log, next_runs) {
                     (Ok(staged), Ok(nr)) => {
-                        if self.life.use_age_expenditure_senescence {
-                            for c_deb in &chunk_debits {
-                                for &(idx, d) in c_deb {
-                                    self.life.organisms[idx].charge_senescence_expenditure(d);
-                                }
-                            }
-                        }
                         self.life.spent_uj = pending_spent_uj;
                         if let Some(ref mut log) = self.patho_clade_log {
                             for (hid, entry) in staged {
@@ -1327,9 +1686,13 @@ impl World {
                         return Ok(());
                     }
                     (Err(e), _) | (_, Err(e)) => {
-                        for c_deb in chunk_debits {
-                            for (idx, d) in c_deb {
-                                self.life.organisms[idx].atp_uj += d;
+                        for slot in &chunk_res[..n_chunks] {
+                            for &(idx, d, prev_ppm, prev_rem) in &slot.1 {
+                                let org = &mut self.life.organisms[idx];
+                                org.atp_uj += d;
+                                if use_sen {
+                                    org.restore_senescence_state(prev_ppm, prev_rem);
+                                }
                             }
                         }
                         return Err(e);
@@ -1338,12 +1701,13 @@ impl World {
             }
             let uvs = if !uv_indices.is_empty() {
                 self.life
-                    .compute_host_uv_exposures_indices(&self.env_buf, &uv_indices)
+                    .compute_host_uv_exposures_indices(&self.env_buf, uv_indices)
             } else {
                 Vec::new()
             };
-            (chunk_debits, merged_clean_log, pending_spent_uj, slow, uvs)
+            (n_chunks, pending_spent_uj, uvs)
         };
+        let mut pending_spent_uj = pending_spent_uj;
 
         // O(slow_hosts) reverse undo log: avoids whole-world `Life`/`Patho`/`Geo` cloning while
         // keeping `step_patho_hosts` strictly all-or-nothing across host steps and lethal exits.
@@ -1366,13 +1730,14 @@ impl World {
             Vec::with_capacity(slow_hosts.len());
         let mut host_state_undo: Vec<(u64, Option<HostPathoState>)> =
             Vec::with_capacity(slow_hosts.len());
-        let mut org_undo: Vec<(usize, i64, f64, i64, f64, Option<Genome>)> =
+        let mut org_undo: Vec<(usize, i64, f64, i64, i64, f64, Option<Genome>)> =
             Vec::with_capacity(slow_hosts.len());
         let mut expr_undo: Vec<(usize, Expression, bool)> = Vec::new();
         let mut overflow_deposits: Vec<(usize, i64)> = Vec::new();
         let mut slow_log_entries: Vec<(u64, i64, i64, i64, i64, i64, i64, i64, i64, f64, f64)> =
             Vec::new();
         let mut slow_atp_debits: Vec<(usize, i64)> = Vec::new();
+        let mut slow_activated: Vec<usize> = Vec::new();
         let mut lethal_deaths: Vec<(usize, DeathCause)> = Vec::new();
         let mut host_deposits: Vec<(usize, [f64; 3], i64, f64)> = Vec::new();
         let mut uv_cursor = 0usize;
@@ -1380,7 +1745,7 @@ impl World {
         {
             let orgs = &mut self.life.organisms;
             let mut batch = self.patho.begin_host_batch();
-            for (idx, has_uv, allow_exposure) in slow_hosts {
+            for &(idx, has_uv, allow_exposure) in slow_hosts.iter() {
                 let uv_trans = if has_uv && need_uv {
                     let v = uv_values.get(uv_cursor).copied().unwrap_or(0.0);
                     uv_cursor += 1;
@@ -1426,11 +1791,13 @@ impl World {
                     idx,
                     org.biomass,
                     org.autotrophic_stock(),
+                    org.dismantled_struct_c,
                     org.atp_uj,
                     org.damage,
                     prev_genome,
                 ));
 
+                let bio_before = org.biomass;
                 let atp_uj_snap = org.atp_uj;
                 let (org_biomass, org_auto, org_genome) = org.patho_split_mut();
                 let mut ctx = HostContext {
@@ -1459,6 +1826,15 @@ impl World {
                         break;
                     }
                 };
+                let patho_loss = outcome
+                    .hijacked_umol
+                    .saturating_add(outcome.autoimmune_loss_umol)
+                    .saturating_add(outcome.rupture_loss_umol)
+                    .max(bio_before - org.biomass)
+                    .max(0);
+                if patho_loss > 0 {
+                    org.debit_dismantled_struct_on_loss(patho_loss);
+                }
                 if outcome.detritus_delta > 0 {
                     debug_assert_eq!(
                         outcome
@@ -1520,6 +1896,15 @@ impl World {
                     org.graph_matches_genome = false;
                     org.refresh_biomech_cache();
                 }
+                if debit_uj > 0
+                    || patho_loss > 0
+                    || outcome.salvaged_umol > 0
+                    || outcome.lysis_damage > 0.0
+                    || outcome.autoimmune_damage > 0.0
+                    || outcome.transductions > 0
+                {
+                    slow_activated.push(idx);
+                }
                 if let Some(cause) = outcome.lethal_cause {
                     lethal_deaths.push((idx, cause));
                 }
@@ -1531,31 +1916,33 @@ impl World {
             }
         }
 
-        if loop_err.is_none() && self.life.use_age_expenditure_senescence {
-            let mut total_deb_by_idx: BTreeMap<usize, i64> = BTreeMap::new();
-            for c_deb in &chunk_debits {
-                for &(idx, d) in c_deb {
+        if loop_err.is_none()
+            && self.life.use_age_expenditure_senescence
+            && (!chunk_term_sen.is_empty() || !slow_atp_debits.is_empty())
+        {
+            let already_lethal: std::collections::BTreeSet<usize> =
+                lethal_deaths.iter().map(|&(idx, _)| idx).collect();
+            for &idx in chunk_term_sen.iter() {
+                if !already_lethal.contains(&idx) && self.life.organisms[idx].biomass > 0 {
+                    lethal_deaths.push((idx, DeathCause::Senescence));
+                }
+            }
+            if !slow_atp_debits.is_empty() {
+                let mut slow_deb_by_idx: BTreeMap<usize, i64> = BTreeMap::new();
+                for &(idx, d) in &slow_atp_debits {
                     if d > 0 {
-                        let entry = total_deb_by_idx.entry(idx).or_insert(0);
+                        let entry = slow_deb_by_idx.entry(idx).or_insert(0);
                         *entry = entry.saturating_add(d);
                     }
                 }
-            }
-            for &(idx, d) in &slow_atp_debits {
-                if d > 0 {
-                    let entry = total_deb_by_idx.entry(idx).or_insert(0);
-                    *entry = entry.saturating_add(d);
-                }
-            }
-            let already_lethal: std::collections::BTreeSet<usize> =
-                lethal_deaths.iter().map(|&(idx, _)| idx).collect();
-            for (idx, tot_d) in total_deb_by_idx {
-                if !already_lethal.contains(&idx) && self.life.organisms[idx].biomass > 0 {
-                    let projected = self.life.organisms[idx]
-                        .senescence_s()
-                        .saturating_add(1_000_000u128.saturating_mul(tot_d as u128));
-                    if projected >= sim_life::SENESCENCE_S_MAX {
-                        lethal_deaths.push((idx, DeathCause::Senescence));
+                for (idx, tot_d) in slow_deb_by_idx {
+                    if !already_lethal.contains(&idx) && self.life.organisms[idx].biomass > 0 {
+                        let projected = self.life.organisms[idx]
+                            .senescence_s()
+                            .saturating_add(1_000_000u128.saturating_mul(tot_d as u128));
+                        if projected >= sim_life::SENESCENCE_S_MAX {
+                            lethal_deaths.push((idx, DeathCause::Senescence));
+                        }
                     }
                 }
             }
@@ -1604,15 +1991,21 @@ impl World {
             }
         }
         if let Some(e) = fatal_err {
-            for c_deb in chunk_debits {
-                for (idx, d) in c_deb {
-                    self.life.organisms[idx].atp_uj += d;
+            let rollback_sen = self.life.use_age_expenditure_senescence;
+            for slot in &chunk_res[..n_chunks] {
+                for &(idx, d, prev_ppm, prev_rem) in &slot.1 {
+                    let org = &mut self.life.organisms[idx];
+                    org.atp_uj += d;
+                    if rollback_sen {
+                        org.restore_senescence_state(prev_ppm, prev_rem);
+                    }
                 }
             }
-            for (idx, bio, auto, atp, dmg, prev_genome) in org_undo.into_iter().rev() {
+            for (idx, bio, auto, l_prev, atp, dmg, prev_genome) in org_undo.into_iter().rev() {
                 let org = &mut self.life.organisms[idx];
                 org.biomass = bio;
                 *org.autotrophic_stock_mut() = auto;
+                org.dismantled_struct_c = l_prev;
                 org.atp_uj = atp;
                 org.damage = dmg;
                 if let Some(g) = prev_genome {
@@ -1655,12 +2048,27 @@ impl World {
         }
 
         // Infallible commit phase.
-        if self.life.use_age_expenditure_senescence {
-            for c_deb in &chunk_debits {
-                for &(idx, d) in c_deb {
-                    self.life.organisms[idx].charge_senescence_expenditure(d);
-                }
+        let use_sen = self.life.use_age_expenditure_senescence;
+        let use_germ = self.life.use_energetic_germination;
+        if use_germ {
+            self.life
+                .organisms
+                .par_chunks_mut(HOST_PAR_CHUNK)
+                .zip(chunk_res[..n_chunks].par_iter())
+                .enumerate()
+                .for_each(|(ci, (chunk, slot))| {
+                    let base = ci * HOST_PAR_CHUNK;
+                    for &(idx, d, _, _) in &slot.1 {
+                        if d > 0 {
+                            chunk[idx - base].unactivated_settling = false;
+                        }
+                    }
+                });
+            for &idx in &slow_activated {
+                self.life.organisms[idx].unactivated_settling = false;
             }
+        }
+        if use_sen {
             for &(idx, d) in &slow_atp_debits {
                 self.life.organisms[idx].charge_senescence_expenditure(d);
             }
@@ -1800,6 +2208,7 @@ impl World {
     fn commit_prepared_lethal_death(&mut self, item: PreparedLethalDeath, o2_norm: f64) {
         if item.bio > 0 {
             self.life.organisms[item.idx].biomass = 0;
+            self.life.organisms[item.idx].dismantled_struct_c = 0;
             let env = self.env_buf.get(item.c).copied().unwrap_or_default();
             self.life.deposit_detritus_at(
                 item.c,
@@ -1977,7 +2386,7 @@ impl World {
             let m = mesh();
             let geo_ref = &self.geo;
             let adv_geom = advect_edge_geom();
-            self.patho.step_field_advected_spatial(
+            self.patho.step_field_advected_spatial_symmetric(
                 self.seed,
                 t,
                 &m.neighbors,
@@ -2087,13 +2496,15 @@ impl World {
         }
         let patho_backup = self.patho.clone();
         let ledger_backup = self.ledger.clone();
-        let org_backups: Vec<(usize, i64, f64)> = chosen_indices
+        let org_backups: Vec<(usize, i64, f64, i64, bool)> = chosen_indices
             .iter()
             .map(|&idx| {
                 (
                     idx,
                     self.life.organisms[idx].biomass,
                     self.life.organisms[idx].autotrophic_stock(),
+                    self.life.organisms[idx].dismantled_struct_c,
+                    self.life.organisms[idx].unactivated_settling,
                 )
             })
             .collect();
@@ -2129,6 +2540,7 @@ impl World {
             if !cell_accepts && !host_accepts_inoc {
                 continue;
             }
+            let use_eg = self.life.use_energetic_germination;
             let org = &mut self.life.organisms[idx];
             match self.patho.seed_excision_from_host_spatial_with_floor(
                 self.seed,
@@ -2145,6 +2557,7 @@ impl World {
                     let mut total_lost = (bio_before - org.biomass).max(0);
                     if total_lost > 0 {
                         org.debit_autotrophic_on_external_loss(bio_before, total_lost);
+                        org.debit_dismantled_struct_on_loss(total_lost);
                     }
                     if ov > 0 {
                         det_deposits.push((c, ov));
@@ -2169,6 +2582,7 @@ impl World {
                                 Ok(()) => {
                                     org.biomass -= 4;
                                     org.debit_autotrophic_on_external_loss(bio_pre_inoc, 4);
+                                    org.debit_dismantled_struct_on_loss(4);
                                     total_lost += 4;
                                     inoculated = true;
                                 }
@@ -2189,6 +2603,9 @@ impl World {
                         }
                     }
                     if total_lost > 0 {
+                        if use_eg {
+                            org.unactivated_settling = false;
+                        }
                         clade_excised.push((host_id, total_lost));
                     }
                 }
@@ -2220,10 +2637,12 @@ impl World {
         if let Some(e) = loop_err {
             self.patho = patho_backup;
             self.ledger = ledger_backup;
-            for (idx, bio, auto) in org_backups {
+            for (idx, bio, auto, l_prev, unact_prev) in org_backups {
                 let org = &mut self.life.organisms[idx];
                 org.biomass = bio;
                 *org.autotrophic_stock_mut() = auto;
+                org.dismantled_struct_c = l_prev;
+                org.unactivated_settling = unact_prev;
             }
             return Err(e);
         }
@@ -2348,21 +2767,46 @@ impl World {
         if self.faulted {
             return Err("world halted after prior failed step");
         }
-        let t = self.tick.checked_add(1).ok_or("tick overflow")?;
+        let mut ws_diag = self.world_stage_diag.take();
+        let t_step0 = if ws_diag.is_some() {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        let t = self.tick.checked_add(1).ok_or_else(|| {
+            self.world_stage_diag = ws_diag.take();
+            "tick overflow"
+        })?;
         self.last_step_deaths.clear();
         let geo_pending_commit = self.geo.has_pending_commit(t);
         let geo_live_before = self.geo.events.has_live_work(t);
         {
+            let t_geo0 = if ws_diag.is_some() {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             let _span = tracing::trace_span!("planet").entered();
             if let Err(e) = self.geo.tick_split_l2(t, &mut self.ledger, |g| {
                 let _l2 = tracing::trace_span!("l2_weather").entered();
                 g.refresh_l2_now(t);
             }) {
                 self.faulted = true;
+                self.world_stage_diag = ws_diag;
                 return Err(e);
             }
             self.ocean_chem.reconcile_with_ledger(&self.geo, t, &self.ledger);
+            if let (Some(ref mut d), Some(tg)) = (&mut ws_diag, t_geo0) {
+                d.pre_life_geo_ns += tg.elapsed().as_nanos() as u64;
+            }
         }
+        let t_after_geo = if ws_diag.is_some() {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        let mut ws_hashes_ns = 0u64;
+        let mut ws_refresh_ns = 0u64;
         // Exponentially relax any user thermal probe offset back to ambient climate.
         let (env_geom_changed, need_land_weather) = {
             let _span = tracing::trace_span!("bookkeeping").entered();
@@ -2394,8 +2838,16 @@ impl World {
             let vent_scale_bits = self.geo.vent_flux_scale.to_bits();
             let t_star_bits = self.geo.t_star_k.to_bits();
             let solar_factor_bits = self.geo.solar_factor.to_bits();
+            let t_hash0 = if ws_diag.is_some() {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             let rad_scale_bits = self.geo.radiation_scale.to_bits();
-            let (temps_hash, ice_hash) = geo_array_hashes(&self.geo);
+            let temps_match = self.env_snap_cache.geo_valid
+                && temps_match_bits(&self.geo.temps, &self.env_snap_cache.temps_bits);
+            let ice_match = self.env_snap_cache.geo_valid
+                && self.env_snap_cache.ice_snap.as_slice() == self.geo.ice.as_slice();
             let cur_l2_key = self.geo.l2_content_key();
             let geom_ramping =
                 !self.geo.is_geom_settled(t) || !self.geo.is_geom_settled(t.saturating_sub(1));
@@ -2415,21 +2867,25 @@ impl World {
                 || mu_bits != self.env_full_mu_bits
                 || self.geo.seed != self.env_full_seed
                 || self.geo.geo_accel != self.env_full_geo_accel
-                || temps_hash != self.env_full_temps_hash
-                || ice_hash != self.env_full_ice_hash;
+                || !temps_match
+                || !ice_match;
             let cur_chem_rev = self.ocean_chem.rev();
             let chem_diverged =
                 cur_chem_rev == 0 || self.env_full_chem_rev != Some(cur_chem_rev);
             let chem_ext = self.ocean_chem.has_external_mut();
             let cur_ledger_env = ledger_env_snapshot(&self.ledger);
-            let cur_field_hash = field_amounts_hash(&self.field.amounts);
+            let field_changed = !self.env_snap_cache.field_valid
+                || self.env_snap_cache.field_surface.as_slice()
+                    != surface_slice(&self.field.amounts);
+            if let Some(th) = t_hash0 {
+                ws_hashes_ns = th.elapsed().as_nanos() as u64;
+            }
             let prev_patho_env_valid = self.patho_env_valid;
             let patho_air_o2_changed = self.env_patho_air_o2 != Some(cur_ledger_env[0]);
             if patho_air_o2_changed {
                 self.patho_env_valid = false;
             }
             let ledger_env_changed = self.env_full_ledger_env != Some(cur_ledger_env);
-            let field_hash_changed = self.env_full_field_hash != Some(cur_field_hash);
             let settled_common = self.env_buf.len() == CELLS
                 && prev_patho_env_valid
                 && self.patho_env_buf.len() == CELLS
@@ -2451,8 +2907,8 @@ impl World {
                 && rad_scale_bits == self.env_full_rad_scale_bits
                 && self.geo.seed == self.env_full_seed
                 && self.geo.geo_accel == self.env_full_geo_accel
-                && temps_hash == self.env_full_temps_hash
-                && ice_hash == self.env_full_ice_hash;
+                && temps_match
+                && ice_match;
             let chem_only_ok = settled_common
                 && t > 0
                 && t % 8 == 1
@@ -2464,7 +2920,7 @@ impl World {
                 && !thermal_changed
                 && !chem_diverged
                 && !ledger_env_changed
-                && !field_hash_changed
+                && !field_changed
                 && t > 0
                 && t % 8 == 0
                 && t % 64 != 0
@@ -2477,11 +2933,27 @@ impl World {
                 && self.geo.is_geom_settled(t - 1);
             if chem_only_ok {
                 let _bk_ref = tracing::trace_span!("bk_refresh_env").entered();
-                self.refresh_env_chem_only(t, true);
+                let t_ref0 = if ws_diag.is_some() {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
+                self.refresh_env_chem_only_with_hash(t, true, None);
+                if let Some(tr) = t_ref0 {
+                    ws_refresh_ns = tr.elapsed().as_nanos() as u64;
+                }
                 (false, false)
             } else if chem_only_t8_ok {
                 let _bk_ref = tracing::trace_span!("bk_refresh_env").entered();
-                self.refresh_env_chem_only(t, false);
+                let t_ref0 = if ws_diag.is_some() {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
+                self.refresh_env_chem_only_with_hash(t, false, None);
+                if let Some(tr) = t_ref0 {
+                    ws_refresh_ns = tr.elapsed().as_nanos() as u64;
+                }
                 self.env_full_tick = Some(t);
                 (false, true)
             } else {
@@ -2496,7 +2968,7 @@ impl World {
                     || chem_diverged
                     || chem_ext
                     || ledger_env_changed
-                    || field_hash_changed;
+                    || field_changed;
                 if refreshed {
                     if geo_diverged
                         || thermal_changed
@@ -2508,7 +2980,15 @@ impl World {
                         self.patho_env_valid = false;
                     }
                     let _bk_ref = tracing::trace_span!("bk_refresh_env").entered();
-                    self.refresh_env(t);
+                    let t_ref0 = if ws_diag.is_some() {
+                        Some(std::time::Instant::now())
+                    } else {
+                        None
+                    };
+                    self.refresh_env_with_hash(t, None);
+                    if let Some(tr) = t_ref0 {
+                        ws_refresh_ns = tr.elapsed().as_nanos() as u64;
+                    }
                 }
                 (
                     refreshed,
@@ -2524,64 +3004,155 @@ impl World {
         };
         {
             let _span = tracing::trace_span!("organisms").entered();
-            let land_cell = self.life.terrestrial_cell();
-            if need_land_weather || land_cell.is_some() {
+            if need_land_weather {
                 let _bk = tracing::trace_span!("bookkeeping").entered();
-                if let Some(cell) = land_cell {
-                    self.refresh_land_weather_at(t, cell);
-                }
             }
             let life_env_unchanged = !env_geom_changed && !self.life_env_dirty;
-            self.life
-                .tick_with_env_hint(t, &mut self.ledger, &self.env_buf, life_env_unchanged);
+            if let (Some(ref mut d), Some(ta)) = (&mut ws_diag, t_after_geo) {
+                let pre_tot = ta.elapsed().as_nanos() as u64;
+                d.pre_life_hashes_ns += ws_hashes_ns;
+                d.pre_life_refresh_env_ns += ws_refresh_ns;
+                d.pre_life_other_ns += pre_tot.saturating_sub(ws_hashes_ns + ws_refresh_ns);
+            }
+            let t_life0 = if ws_diag.is_some() {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+            let geo_ref = &self.geo;
+            let thermal_off_ref = &self.local_thermal_offset_k;
+            self.life.tick_with_env_hint_and_land_weather(
+                t,
+                &mut self.ledger,
+                &self.env_buf,
+                life_env_unchanged,
+                |cell| geo_land_weather_params(geo_ref, thermal_off_ref, t, cell),
+            );
+            if let (Some(ref mut d), Some(tl)) = (&mut ws_diag, t_life0) {
+                d.life_tick_ns += tl.elapsed().as_nanos() as u64;
+            }
             self.life_env_dirty = false;
             if t % 8 == 0 {
                 let _l1 = tracing::trace_span!("l1_flux").entered();
+                let t_bio0 = if ws_diag.is_some() {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
                 if let Err(e) = self.ocean_chem.try_apply_bio_deltas(&self.life.cell_chem_deltas) {
                     self.faulted = true;
+                    self.world_stage_diag = ws_diag;
                     return Err(e);
+                }
+                if let (Some(ref mut d), Some(tb)) = (&mut ws_diag, t_bio0) {
+                    d.post_ocean_bio_ns += tb.elapsed().as_nanos() as u64;
                 }
             }
             {
                 let _bk = tracing::trace_span!("bookkeeping").entered();
+                let t_dth0 = if ws_diag.is_some() {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
                 if let Err(e) = self.process_new_deaths() {
                     self.faulted = true;
+                    self.world_stage_diag = ws_diag;
                     return Err(e);
+                }
+                if let (Some(ref mut d), Some(td)) = (&mut ws_diag, t_dth0) {
+                    d.post_deaths_ns += td.elapsed().as_nanos() as u64;
                 }
             }
             if t % 8 == 0 {
                 let _exc = tracing::trace_span!("patho_excise").entered();
+                let t_exc0 = if ws_diag.is_some() {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
                 if let Err(e) = self.register_newborns_and_excise(t) {
                     self.faulted = true;
+                    self.world_stage_diag = ws_diag;
                     return Err(e);
+                }
+                if let (Some(ref mut d), Some(te)) = (&mut ws_diag, t_exc0) {
+                    d.post_patho_excise_ns += te.elapsed().as_nanos() as u64;
                 }
             }
         }
         if t % 8 == 0 {
             let _span = tracing::trace_span!("l1_flux").entered();
+            let t_fld0 = if ws_diag.is_some() {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             self.field.step();
+            if let (Some(ref mut d), Some(tf)) = (&mut ws_diag, t_fld0) {
+                d.post_l1_field_ns += tf.elapsed().as_nanos() as u64;
+            }
             {
                 let _fvm = tracing::trace_span!("l1_ocean_fvm").entered();
+                let t_fvm0 = if ws_diag.is_some() {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
                 self.ocean_chem.step_fvm(&self.geo, t);
+                if let (Some(ref mut d), Some(tv)) = (&mut ws_diag, t_fvm0) {
+                    d.post_l1_ocean_fvm_ns += tv.elapsed().as_nanos() as u64;
+                }
             }
         }
         if t % self.effective_patho_host_cadence() == 0 {
             let _span = tracing::trace_span!("patho_hosts").entered();
+            let t_ph0 = if ws_diag.is_some() {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             if let Err(e) = self.step_patho_hosts(t) {
                 self.faulted = true;
+                self.world_stage_diag = ws_diag;
                 return Err(e);
+            }
+            if let (Some(ref mut d), Some(tp)) = (&mut ws_diag, t_ph0) {
+                d.post_patho_hosts_ns += tp.elapsed().as_nanos() as u64;
             }
         }
         if t % PATHO_FIELD_CADENCE_TICKS == 0 {
             let _span = tracing::trace_span!("patho_field").entered();
+            let t_pf0 = if ws_diag.is_some() {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             if let Err(e) = self.step_patho_field(t, PATHO_FIELD_DIFFUSIVITY) {
                 self.faulted = true;
+                self.world_stage_diag = ws_diag;
                 return Err(e);
+            }
+            if let (Some(ref mut d), Some(tpf)) = (&mut ws_diag, t_pf0) {
+                d.post_patho_field_ns += tpf.elapsed().as_nanos() as u64;
             }
         }
         if t % 1024 == 0 {
+            let t_wth0 = if ws_diag.is_some() {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
             self.update_biotic_weathering_root_index();
+            if let (Some(ref mut d), Some(tw)) = (&mut ws_diag, t_wth0) {
+                d.post_weathering_ns += tw.elapsed().as_nanos() as u64;
+            }
         }
+        if let (Some(ref mut d), Some(ts)) = (&mut ws_diag, t_step0) {
+            d.ticks += 1;
+            d.total_step_ns += ts.elapsed().as_nanos() as u64;
+        }
+        self.world_stage_diag = ws_diag;
         self.tick = t;
         Ok(())
     }
@@ -2610,16 +3181,11 @@ impl World {
     }
 
     fn refresh_land_weather_at(&mut self, t: u64, cell: usize) {
-        if let Some(site) = self.geo.site(cell, t) {
-            let area = mesh().weight[cell] as f64 / 55_508.0;
-            let t_off = self.local_thermal_offset_k.get(cell).copied().unwrap_or(0.0);
-            let temp_k = (site.temperature_k + t_off).clamp(245.0, 360.0);
-            self.life.set_terrestrial_weather(
-                site.precipitation_umol_day,
-                site.runoff_umol_day,
-                area,
-                temp_k,
-            );
+        if let Some((rain, runoff, area, temp_k)) =
+            geo_land_weather_params(&self.geo, &self.local_thermal_offset_k, t, cell)
+        {
+            self.life
+                .set_terrestrial_weather(rain, runoff, area, temp_k);
         }
     }
 
@@ -3282,7 +3848,7 @@ pub fn backfill_legacy_holdfasts(w: &mut World) -> (usize, usize) {
 pub mod legacy_v3 {
     use super::*;
 
-    #[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
     pub struct WorldV3 {
         pub tick: u64,
         pub seed: u64,
@@ -3355,8 +3921,7 @@ pub mod legacy_v3 {
                 env_full_rad_scale_bits: 0,
                 env_full_seed: 0,
                 env_full_geo_accel: 0,
-                env_full_temps_hash: 0,
-                env_full_ice_hash: 0,
+                env_snap_cache: EnvSnapCache::default(),
                 env_full_l2_key: None,
                 env_full_sea_bits: 0,
                 env_full_par_bits: 0,
@@ -3375,6 +3940,14 @@ pub mod legacy_v3 {
                 patho_missing_death_origins: 0,
                 patho_host_updates_run: 0,
                 patho_field_updates_run: 0,
+            world_stage_diag: None,
+                patho_geom_cache_key: None,
+                patho_geom_cache: Vec::new(),
+                scratch_patho_host_chunks: Vec::new(),
+                scratch_patho_term_sen: Vec::new(),
+                scratch_patho_slow: Vec::new(),
+                scratch_patho_uv_indices: Vec::new(),
+                scratch_patho_clean_log: Vec::new(),
             };
             let (bf, ret) = crate::backfill_legacy_holdfasts(&mut world);
             if bf > 0 || ret > 0 {
@@ -3394,7 +3967,7 @@ pub mod legacy_v3 {
 pub mod legacy_v4 {
     use super::*;
 
-    #[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
     pub struct WorldV4 {
         pub tick: u64,
         pub seed: u64,
@@ -3467,8 +4040,7 @@ pub mod legacy_v4 {
                 env_full_rad_scale_bits: 0,
                 env_full_seed: 0,
                 env_full_geo_accel: 0,
-                env_full_temps_hash: 0,
-                env_full_ice_hash: 0,
+                env_snap_cache: EnvSnapCache::default(),
                 env_full_l2_key: None,
                 env_full_sea_bits: 0,
                 env_full_par_bits: 0,
@@ -3487,6 +4059,14 @@ pub mod legacy_v4 {
                 patho_missing_death_origins: 0,
                 patho_host_updates_run: 0,
                 patho_field_updates_run: 0,
+            world_stage_diag: None,
+                patho_geom_cache_key: None,
+                patho_geom_cache: Vec::new(),
+                scratch_patho_host_chunks: Vec::new(),
+                scratch_patho_term_sen: Vec::new(),
+                scratch_patho_slow: Vec::new(),
+                scratch_patho_uv_indices: Vec::new(),
+                scratch_patho_clean_log: Vec::new(),
             };
             let (bf, ret) = crate::backfill_legacy_holdfasts(&mut world);
             if bf > 0 || ret > 0 {
@@ -3505,7 +4085,7 @@ pub mod legacy_v4 {
 pub mod legacy_v5 {
     use super::*;
 
-    #[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
     pub struct WorldV5 {
         pub tick: u64,
         pub seed: u64,
@@ -3579,8 +4159,7 @@ pub mod legacy_v5 {
                 env_full_rad_scale_bits: 0,
                 env_full_seed: 0,
                 env_full_geo_accel: 0,
-                env_full_temps_hash: 0,
-                env_full_ice_hash: 0,
+                env_snap_cache: EnvSnapCache::default(),
                 env_full_l2_key: None,
                 env_full_sea_bits: 0,
                 env_full_par_bits: 0,
@@ -3599,6 +4178,14 @@ pub mod legacy_v5 {
                 patho_missing_death_origins: 0,
                 patho_host_updates_run: 0,
                 patho_field_updates_run: 0,
+            world_stage_diag: None,
+                patho_geom_cache_key: None,
+                patho_geom_cache: Vec::new(),
+                scratch_patho_host_chunks: Vec::new(),
+                scratch_patho_term_sen: Vec::new(),
+                scratch_patho_slow: Vec::new(),
+                scratch_patho_uv_indices: Vec::new(),
+                scratch_patho_clean_log: Vec::new(),
             };
             let (bf, ret) = crate::backfill_legacy_holdfasts(&mut world);
             if bf > 0 || ret > 0 {
@@ -3617,7 +4204,7 @@ pub mod legacy_v5 {
 pub mod legacy_v6 {
     use super::*;
 
-    #[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
     pub struct WorldV6 {
         pub tick: u64,
         pub seed: u64,
@@ -3688,8 +4275,7 @@ pub mod legacy_v6 {
                 env_full_rad_scale_bits: 0,
                 env_full_seed: 0,
                 env_full_geo_accel: 0,
-                env_full_temps_hash: 0,
-                env_full_ice_hash: 0,
+                env_snap_cache: EnvSnapCache::default(),
                 env_full_l2_key: None,
                 env_full_sea_bits: 0,
                 env_full_par_bits: 0,
@@ -3708,6 +4294,14 @@ pub mod legacy_v6 {
                 patho_missing_death_origins: 0,
                 patho_host_updates_run: 0,
                 patho_field_updates_run: 0,
+            world_stage_diag: None,
+                patho_geom_cache_key: None,
+                patho_geom_cache: Vec::new(),
+                scratch_patho_host_chunks: Vec::new(),
+                scratch_patho_term_sen: Vec::new(),
+                scratch_patho_slow: Vec::new(),
+                scratch_patho_uv_indices: Vec::new(),
+                scratch_patho_clean_log: Vec::new(),
             };
             let mut notes = vec![
                 "upgraded GNSC v6 checkpoint: initialized faulted latch to false".to_string(),
@@ -3730,7 +4324,7 @@ pub mod legacy_v6 {
 pub mod legacy_v7 {
     use super::*;
 
-    #[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
     pub struct WorldV7 {
         pub tick: u64,
         pub seed: u64,
@@ -3803,8 +4397,7 @@ pub mod legacy_v7 {
                 env_full_rad_scale_bits: 0,
                 env_full_seed: 0,
                 env_full_geo_accel: 0,
-                env_full_temps_hash: 0,
-                env_full_ice_hash: 0,
+                env_snap_cache: EnvSnapCache::default(),
                 env_full_l2_key: None,
                 env_full_sea_bits: 0,
                 env_full_par_bits: 0,
@@ -3823,6 +4416,14 @@ pub mod legacy_v7 {
                 patho_missing_death_origins: 0,
                 patho_host_updates_run: 0,
                 patho_field_updates_run: 0,
+            world_stage_diag: None,
+                patho_geom_cache_key: None,
+                patho_geom_cache: Vec::new(),
+                scratch_patho_host_chunks: Vec::new(),
+                scratch_patho_term_sen: Vec::new(),
+                scratch_patho_slow: Vec::new(),
+                scratch_patho_uv_indices: Vec::new(),
+                scratch_patho_clean_log: Vec::new(),
             };
             let (bf, ret) = crate::backfill_legacy_holdfasts(&mut world);
             notes.push(format!(
@@ -3838,7 +4439,7 @@ pub mod legacy_v7 {
 pub mod legacy_v8 {
     use super::*;
 
-    #[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
     pub struct WorldV8 {
         pub tick: u64,
         pub seed: u64,
@@ -3911,8 +4512,7 @@ pub mod legacy_v8 {
                 env_full_rad_scale_bits: 0,
                 env_full_seed: 0,
                 env_full_geo_accel: 0,
-                env_full_temps_hash: 0,
-                env_full_ice_hash: 0,
+                env_snap_cache: EnvSnapCache::default(),
                 env_full_l2_key: None,
                 env_full_sea_bits: 0,
                 env_full_par_bits: 0,
@@ -3931,6 +4531,14 @@ pub mod legacy_v8 {
                 patho_missing_death_origins: 0,
                 patho_host_updates_run: 0,
                 patho_field_updates_run: 0,
+            world_stage_diag: None,
+                patho_geom_cache_key: None,
+                patho_geom_cache: Vec::new(),
+                scratch_patho_host_chunks: Vec::new(),
+                scratch_patho_term_sen: Vec::new(),
+                scratch_patho_slow: Vec::new(),
+                scratch_patho_uv_indices: Vec::new(),
+                scratch_patho_clean_log: Vec::new(),
             };
             world.life.align_legacy_senescence_tick(self.tick);
             notes.push(
@@ -3945,7 +4553,7 @@ pub mod legacy_v8 {
 pub mod legacy_v9 {
     use super::*;
 
-    #[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
     pub struct WorldV9 {
         pub tick: u64,
         pub seed: u64,
@@ -4018,8 +4626,7 @@ pub mod legacy_v9 {
                 env_full_rad_scale_bits: 0,
                 env_full_seed: 0,
                 env_full_geo_accel: 0,
-                env_full_temps_hash: 0,
-                env_full_ice_hash: 0,
+                env_snap_cache: EnvSnapCache::default(),
                 env_full_l2_key: None,
                 env_full_sea_bits: 0,
                 env_full_par_bits: 0,
@@ -4038,10 +4645,130 @@ pub mod legacy_v9 {
                 patho_missing_death_origins: 0,
                 patho_host_updates_run: 0,
                 patho_field_updates_run: 0,
+            world_stage_diag: None,
+                patho_geom_cache_key: None,
+                patho_geom_cache: Vec::new(),
+                scratch_patho_host_chunks: Vec::new(),
+                scratch_patho_term_sen: Vec::new(),
+                scratch_patho_slow: Vec::new(),
+                scratch_patho_uv_indices: Vec::new(),
+                scratch_patho_clean_log: Vec::new(),
             };
             world.life.align_legacy_senescence_tick(self.tick);
             notes.push(
                 "upgraded GNSC v9 snapshot to v10: initialized persisted optical/predation/birth mode flags to false".to_string(),
+            );
+            (world, notes)
+        }
+    }
+}
+
+pub mod legacy_v11 {
+    use super::*;
+
+#[derive(Clone, Serialize, Deserialize)]
+    pub struct WorldV11 {
+        pub tick: u64,
+        pub seed: u64,
+        pub frame: SimilarityFrame,
+        pub clocks: TimeScales,
+        pub custom_physics: CustomPhysics,
+        pub ledger: Ledger,
+        pub initial: [i128; 8],
+        pub field: flux::Field,
+        pub ocean_chem: ocean_chem::OceanChem,
+        pub geo: Geo,
+        pub life: sim_life::legacy_v11::LifeV11,
+        pub patho: PathoWorld,
+        pub processed_deaths: u64,
+        pub last_registered_host_id: u64,
+        pub local_thermal_offset_k: Vec<f64>,
+        pub faulted: bool,
+    }
+
+    impl WorldV11 {
+        pub fn from_world(w: &World) -> Self {
+            Self {
+                tick: w.tick,
+                seed: w.seed,
+                frame: w.frame,
+                clocks: w.clocks,
+                custom_physics: w.custom_physics,
+                ledger: w.ledger.clone(),
+                initial: w.initial,
+                field: w.field.clone(),
+                ocean_chem: w.ocean_chem.clone(),
+                geo: w.geo.clone(),
+                life: sim_life::legacy_v11::LifeV11::from_life(&w.life),
+                patho: w.patho.clone(),
+                processed_deaths: w.processed_deaths,
+                last_registered_host_id: w.last_registered_host_id,
+                local_thermal_offset_k: w.local_thermal_offset_k.clone(),
+                faulted: w.faulted,
+            }
+        }
+
+        pub fn into_world_with_provenance(self) -> (World, Vec<String>) {
+            let (life, mut notes) = self.life.into_life_with_provenance();
+            let world = World {
+                tick: self.tick,
+                seed: self.seed,
+                frame: self.frame,
+                clocks: self.clocks,
+                custom_physics: self.custom_physics,
+                ledger: self.ledger,
+                initial: self.initial,
+                field: self.field,
+                ocean_chem: self.ocean_chem,
+                geo: self.geo,
+                life,
+                patho: self.patho,
+                processed_deaths: self.processed_deaths,
+                last_registered_host_id: self.last_registered_host_id,
+                local_thermal_offset_k: self.local_thermal_offset_k,
+                env_buf: Vec::new(),
+                env_full_tick: None,
+                env_full_chem_rev: None,
+                env_full_ledger_env: None,
+                env_full_field_hash: None,
+                env_patho_air_o2: None,
+                env_full_elev_rev: 0,
+                env_full_env_rev: 0,
+                env_full_t_star_bits: 0,
+                env_full_solar_factor_bits: 0,
+                env_full_rad_scale_bits: 0,
+                env_full_seed: 0,
+                env_full_geo_accel: 0,
+                env_snap_cache: EnvSnapCache::default(),
+                env_full_l2_key: None,
+                env_full_sea_bits: 0,
+                env_full_par_bits: 0,
+                env_full_mu_bits: 0,
+                env_full_weather_enabled: false,
+                env_full_vent_scale_bits: 0,
+                env_chem_only_hits: 0,
+                env_full_hits: 0,
+                patho_env_buf: Vec::new(),
+                patho_env_valid: false,
+                life_env_dirty: false,
+                par_depth_cache: Vec::new(),
+                faulted: self.faulted,
+                patho_clade_log: None,
+                last_step_deaths: Vec::new(),
+                patho_missing_death_origins: 0,
+                patho_host_updates_run: 0,
+                patho_field_updates_run: 0,
+            world_stage_diag: None,
+                patho_geom_cache_key: None,
+                patho_geom_cache: Vec::new(),
+                scratch_patho_host_chunks: Vec::new(),
+                scratch_patho_term_sen: Vec::new(),
+                scratch_patho_slow: Vec::new(),
+                scratch_patho_uv_indices: Vec::new(),
+                scratch_patho_clean_log: Vec::new(),
+            };
+            notes.push(
+                "upgraded GNSC v11 snapshot to v12: initialized unified feeding kernel and energetic germination flags to false".to_string(),
             );
             (world, notes)
         }
@@ -5032,6 +5759,7 @@ mod tests {
         for _ in 0..32 {
             if let Some(o) = w_c.life.organisms.iter_mut().find(|o| o.id == fid_lat) {
                 o.oxidized = o.oxidized.max(400);
+                o.set_senescence_load_ppm(sim_life::SENESCENCE_D_MAX);
                 last_bio = o.biomass;
                 o.atp_uj = o.atp_uj.max(2_000_000);
                 o.position[2] = z_c;
@@ -5077,6 +5805,7 @@ mod tests {
         for _ in 0..32 {
             if let Some(o) = w.life.organisms.iter_mut().find(|o| o.id == fid) {
                 o.oxidized = o.oxidized.max(400);
+                o.set_senescence_load_ppm(sim_life::SENESCENCE_D_MAX);
                 o.atp_uj = o.atp_uj.max(2_000_000);
                 o.position[2] = z_c;
                 o.mechanics.translate([0.0, 0.0, z_c - o.mechanics.center()[2]]);
@@ -5509,6 +6238,7 @@ mod tests {
             senescence_load_ppm: 0,
             senescence_rem: 0,
             last_senescence_tick: 0,
+            dismantled_struct_c: 0,
         });
         w_sp.life.organisms[0].biomass += 1;
         assert_eq!(
@@ -5601,6 +6331,7 @@ mod tests {
                 senescence_load_ppm: 0,
                 senescence_rem: 0,
                 last_senescence_tick: 0,
+                dismantled_struct_c: 0,
             });
         }
         assert_eq!(w_ovf.audit(), Err("living organic partition"));
@@ -5726,6 +6457,7 @@ mod tests {
             senescence_load_ppm: 0,
             senescence_rem: sim_life::SENESCENCE_ATP_NORM_UJ as u16,
             last_senescence_tick: 0,
+            dismantled_struct_c: 0,
         };
         w_sp_rem.life.spores.push(sp0);
         assert_eq!(
@@ -5754,6 +6486,7 @@ mod tests {
             senescence_load_ppm: sim_life::SENESCENCE_D_MAX + 1,
             senescence_rem: 0,
             last_senescence_tick: 0,
+            dismantled_struct_c: 0,
         };
         w_sp_load.life.spores.push(sp1.clone());
         assert_eq!(
@@ -6375,6 +7108,7 @@ mod tests {
                 senescence_load_ppm: o.senescence_load_ppm(),
                 senescence_rem: o.senescence_rem(),
                 last_senescence_tick: w.tick,
+                dismantled_struct_c: 0,
             });
         }
         w.last_registered_host_id = w.life.organisms.iter().map(|o| o.id).max().unwrap_or(0);
@@ -9392,7 +10126,10 @@ mod tests {
                 pre_death_snap
             );
             assert!(w.patho.hosts.get(&fid).is_some_and(|h| h.is_infected()));
+            // `life.tick_with_env_hint(t)` already ran at `t = w.tick + 1` before `step_patho_hosts(t)`
+            // rolled back and halted the world; align `w.tick` to `t` when manually un-faulting to audit.
             w.faulted = false;
+            w.tick += 1;
             assert_eq!(w.audit(), Ok(()));
         }
 
@@ -11231,6 +11968,7 @@ mod tests {
             for step_i in 1u64..=32 {
                 if let Some(o) = w.life.organisms.iter_mut().find(|o| o.id == fid) {
                     o.oxidized = o.oxidized.max(400);
+                    o.set_senescence_load_ppm(sim_life::SENESCENCE_D_MAX);
                     o.atp_uj = o.atp_uj.max(2_000_000);
                     o.position[2] = z_c;
                     o.mechanics.translate([0.0, 0.0, z_c - o.mechanics.center()[2]]);
@@ -11415,6 +12153,7 @@ mod tests {
             for step_i in 1u64..=32 {
                 if let Some(o) = wd.life.organisms.iter_mut().find(|o| o.id == fid) {
                     o.oxidized = o.oxidized.max(400);
+                    o.set_senescence_load_ppm(sim_life::SENESCENCE_D_MAX);
                     o.atp_uj = o.atp_uj.max(2_000_000);
                     o.position[2] = z_c;
                     o.mechanics.translate([0.0, 0.0, z_c - o.mechanics.center()[2]]);
@@ -11697,6 +12436,9 @@ mod tests {
 
             // End-to-end inside World::step_patho_hosts with clade logging enabled.
             let mut w = World::new(CANONICAL_SEED).unwrap();
+            // Synthetic >1e17 uJ single-step ATP-precision test: disable expenditure senescence
+            // so the host survives to verify exact integer `atp_uj` subtraction.
+            w.life.use_age_expenditure_senescence = false;
             let all_ids: Vec<u64> = w.life.organisms.iter().map(|o| o.id).collect();
             for id in all_ids {
                 w.patho.ensure_host(id);
@@ -11902,6 +12644,7 @@ mod tests {
                     for fid in [fid0, fid1] {
                         if let Some(o) = wd.life.organisms.iter_mut().find(|o| o.id == fid) {
                             o.oxidized = o.oxidized.max(400);
+                            o.set_senescence_load_ppm(sim_life::SENESCENCE_D_MAX);
                             o.atp_uj = o.atp_uj.max(2_000_000);
                             o.position[2] = z_c;
                             o.mechanics.translate([0.0, 0.0, z_c - o.mechanics.center()[2]]);
@@ -14246,6 +14989,7 @@ mod tests {
                 senescence_load_ppm: sim_life::SENESCENCE_D_MAX - 1,
                 senescence_rem: (sim_life::SENESCENCE_ATP_NORM_UJ as u16) - 1,
                 last_senescence_tick: 0,
+                dismantled_struct_c: 0,
             };
             w.life.spores.push(sp);
             let live_target = w.life.organic_total_i128() as i64;
@@ -14396,6 +15140,157 @@ mod tests {
         assert!(
             swept_delta <= 0.15,
             "swept_contact_predation 8T overhead exceeded 0.15 ms/tick: {swept_delta:.4} ms/tick"
+        );
+    }
+
+    #[test]
+    fn blake3_slice_hash_sensitivity_and_mass_preserving_collision_resistance() {
+        let mut f_vals: Vec<f64> = (0..137usize).map(|i| (i as f64) * 0.375 + 1.25).collect();
+        let f_base = hash_f64_slice_b3(&f_vals);
+        for &idx in &[0usize, 15, 63, 136] {
+            for bit in [0u32, 31, 52, 63] {
+                let saved = f_vals[idx];
+                f_vals[idx] = f64::from_bits(saved.to_bits() ^ (1u64 << bit));
+                assert_ne!(
+                    hash_f64_slice_b3(&f_vals),
+                    f_base,
+                    "f64 1-bit flip collision at idx={idx}, bit={bit}"
+                );
+                f_vals[idx] = saved;
+            }
+        }
+
+        let mut i_vals: Vec<i64> = (0..137i64).map(|i| i.wrapping_mul(1_000_003) - 55).collect();
+        let i_base = hash_i64_slice_b3(&i_vals);
+        for &idx in &[0usize, 15, 63, 136] {
+            for bit in [0u32, 31, 32, 63] {
+                i_vals[idx] ^= 1i64 << bit;
+                assert_ne!(
+                    hash_i64_slice_b3(&i_vals),
+                    i_base,
+                    "i64 1-bit flip collision at idx={idx}, bit={bit}"
+                );
+                i_vals[idx] ^= 1i64 << bit;
+            }
+        }
+
+        let mut w = World::new(831).unwrap();
+        w.advance(8).unwrap();
+        let hits0 = w.env_full_hits;
+        let last_band = w.geo.temps.len() - 1;
+        w.geo.temps[last_band] = f64::from_bits(w.geo.temps[last_band].to_bits() ^ 1);
+        w.step().unwrap();
+        assert_eq!(
+            w.env_full_hits,
+            hits0 + 1,
+            "geo.temps 1-bit flip must invalidate env_buf"
+        );
+
+        w.advance(16).unwrap();
+        let hits1 = w.env_full_hits;
+        w.geo.ice[last_band] ^= 1i64 << 62;
+        w.step().unwrap();
+        assert_eq!(
+            w.env_full_hits,
+            hits1 + 1,
+            "geo.ice 1-bit flip must invalidate env_buf"
+        );
+
+        let mid_idx = CELLS / 2;
+        let f_before = w.env_full_field_hash.unwrap();
+        w.field.amounts[mid_idx] ^= 1i64 << 33;
+        assert_ne!(
+            w.current_field_amounts_hash(),
+            f_before,
+            "surface field.amounts 1-bit flip must alter 256-bit BLAKE3 digest"
+        );
+
+        // Sol 6.2 algebraic mass-preserving collision probe: previously collided on custom 128-bit AVX2 hash.
+        let mut w_col = World::new(831).unwrap();
+        w_col.advance(8).unwrap();
+        w_col.field.amounts.fill(0);
+        for (i, a) in [(0, 10i64), (12, 874_169_335_133_996_805), (16, 1000), (28, 32_720_329_104)] {
+            w_col.field.amounts[i] = a;
+        }
+        let pool_names = [
+            Pool::Air,
+            Pool::Ocean,
+            Pool::Fresh,
+            Pool::Ice,
+            Pool::Soil,
+            Pool::Sediment,
+            Pool::Crust,
+            Pool::Mantle,
+            Pool::Living,
+            Pool::Detritus,
+            Pool::Props,
+            Pool::Particles,
+            Pool::Space,
+        ];
+        let mut stock = [[0i64; protocol::chemistry::SPECIES]; protocol::chemistry::POOLS];
+        for p in pool_names {
+            for s in protocol::chemistry::ALL {
+                stock[p as usize][s as usize] = w_col.ledger.amount(p, s);
+            }
+        }
+        stock[Pool::Soil as usize][Species::Np as usize] = 874_169_367_854_326_919;
+        w_col.ledger = Ledger::from_stock(stock).unwrap();
+        w_col.step().unwrap();
+        let hash_a = w_col.current_field_amounts_hash();
+
+        let mut colliding = w_col.clone();
+        for (i, b) in [(0, 11i64), (12, 874_169_335_133_996_804), (16, 32_720_329_104), (28, 1000)] {
+            colliding.field.amounts[i] = b;
+        }
+        let hash_b = colliding.current_field_amounts_hash();
+        assert_ne!(
+            hash_a, hash_b,
+            "mass-preserving surface field permutation must not collide under BLAKE3"
+        );
+
+        let mut refetched = colliding.clone();
+        refetched.geo.temps[0] = f64::from_bits(refetched.geo.temps[0].to_bits() ^ 1);
+        colliding.step().unwrap();
+        refetched.step().unwrap();
+        assert_eq!(colliding.env_full_hits, refetched.env_full_hits);
+        assert_eq!(colliding.env_buf()[16].local_np_norm, refetched.env_buf()[16].local_np_norm);
+        assert_eq!(colliding.env_buf()[28].local_np_norm, refetched.env_buf()[28].local_np_norm);
+        assert_eq!(colliding.field.mass(), refetched.field.mass());
+
+        // Opt-18d snapshot invalidation edge cases: signed zero, shortened slice, deep-only isolation.
+        let mut w_neg0 = World::new(831).unwrap();
+        w_neg0.advance(8).unwrap();
+        w_neg0.geo.temps[0] = 0.0;
+        w_neg0.step().unwrap();
+        let full_before_neg0 = w_neg0.env_full_hits;
+        w_neg0.geo.temps[0] = -0.0;
+        w_neg0.step().unwrap();
+        assert_eq!(
+            w_neg0.env_full_hits,
+            full_before_neg0 + 1,
+            "signed-zero flip in geo.temps must invalidate env_buf"
+        );
+
+        let mut w_deep = World::new(831).unwrap();
+        w_deep.advance(9).unwrap();
+        assert_eq!(w_deep.tick, 9);
+        assert!(w_deep.field.amounts.len() > CELLS);
+        let full_before_deep = w_deep.env_full_hits;
+        w_deep.field.amounts[CELLS] ^= 1i64 << 20;
+        w_deep.step().unwrap();
+        assert_eq!(
+            w_deep.env_full_hits,
+            full_before_deep,
+            "deep-only field.amounts edit must not spuriously invalidate surface cache"
+        );
+
+        let mut w_trunc = World::new(831).unwrap();
+        w_trunc.advance(9).unwrap();
+        w_trunc.field.amounts.truncate(CELLS - 1);
+        assert_ne!(
+            w_trunc.env_snap_cache.field_surface.as_slice(),
+            surface_slice(&w_trunc.field.amounts),
+            "shortened surface field.amounts slice must mismatch snapshot"
         );
     }
 }

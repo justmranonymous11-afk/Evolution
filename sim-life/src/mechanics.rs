@@ -13,6 +13,9 @@ mod quad_avx2;
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 mod proto3_simd;
 #[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
+mod legged_oct_avx2;
+#[cfg(target_arch = "x86_64")]
 pub(crate) use quad_avx2::QuadAvx2Scratch;
 #[cfg(not(target_arch = "x86_64"))]
 #[allow(dead_code)]
@@ -1780,10 +1783,10 @@ fn mix_build_u64(h0: &mut u64, h1: &mut u64, x: u64) {
 }
 
 const MECH_BUILD_MAX_INLINE_EDGES: usize = crate::development::MAX_EDGES;
-const MECH_BUILD_L1_SLOTS: usize = 64;
+const MECH_BUILD_L1_SLOTS: usize = 128;
 const MECH_BUILD_L2_SHARDS: usize = 64;
 const MECH_BUILD_L2_SLOTS: usize = 16;
-const LEGGED_BUILD_L1_SLOTS: usize = 64;
+const LEGGED_BUILD_L1_SLOTS: usize = 128;
 const LEGGED_BUILD_L2_SHARDS: usize = 64;
 const LEGGED_BUILD_L2_SLOTS: usize = 16;
 
@@ -8175,7 +8178,7 @@ impl Mechanics {
 
     fn ensure_legged_cache(&mut self, g: &Graph, n: usize) {
         let pitched = self.swim_pitched;
-        self.ensure_cache(g, n);
+        self.ensure_cache_nosync(g, n);
         let mass_slice = if self.mass.len() >= n {
             Some(&self.mass[..n])
         } else {
@@ -8359,6 +8362,16 @@ impl Mechanics {
     /// cache misses call outlined `#[cold] #[inline(never)] rebuild_cache`.
     #[inline(always)]
     fn ensure_cache(&mut self, g: &Graph, n: usize) {
+        self.ensure_cache_inner(g, n, true);
+    }
+
+    #[inline(always)]
+    fn ensure_cache_nosync(&mut self, g: &Graph, n: usize) {
+        self.ensure_cache_inner(g, n, false);
+    }
+
+    #[inline(always)]
+    fn ensure_cache_inner(&mut self, g: &Graph, n: usize, sync_dispatch: bool) {
         if n == 0 {
             return;
         }
@@ -8375,12 +8388,19 @@ impl Mechanics {
                 return;
             }
         }
-        self.rebuild_cache(g, n, key);
+        self.rebuild_cache_inner(g, n, key, sync_dispatch);
     }
 
     #[cold]
     #[inline(never)]
+    #[allow(dead_code)]
     fn rebuild_cache(&mut self, g: &Graph, n: usize, key: CacheKey) {
+        self.rebuild_cache_inner(g, n, key, true);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rebuild_cache_inner(&mut self, g: &Graph, n: usize, key: CacheKey, sync_dispatch: bool) {
         let rest_fwd = self.rest_forward_angle(g);
         let swim_pitched = self.swim_pitched;
         let build_key_opt = MechBuildKeyInline::from_inputs(self, g, n, swim_pitched, rest_fwd);
@@ -8407,7 +8427,9 @@ impl Mechanics {
                 c.nodes = std::sync::Arc::clone(&hit.nodes);
                 c.hot_hinges.clear();
                 c.hot_hinges.extend_from_slice(&hit.hot_hinges);
-                self.sync_dispatch_fast();
+                if sync_dispatch {
+                    self.sync_dispatch_fast();
+                }
                 return;
             }
         }
@@ -9115,7 +9137,9 @@ impl Mechanics {
                 hot_hinges: c.hot_hinges.clone(),
             }));
         }
-        self.sync_dispatch_fast();
+        if sync_dispatch {
+            self.sync_dispatch_fast();
+        }
     }
 
     /// 1-pass O(n) Procrustes `(cos(yaw), sin(yaw))` from cached `m_rest_xyz[0..2]` (zero `Graph` reads,
@@ -15787,6 +15811,10 @@ impl Mechanics {
                             debug_assert_eq!(res, self.pelagic_pair_keys(g, n, ground_z_m, sea_level_m));
                             return res;
                         }
+                        if (df.pel_flags & 2) == 0 && !(ground_z_m + 2.0 * df.max_r0 < sea_level_m) {
+                            debug_assert_eq!(None, self.pelagic_pair_keys(g, n, ground_z_m, sea_level_m));
+                            return None;
+                        }
                         if (df.pel_flags & 2) == 0
                             && (df.pel_flags & 8) != 0
                             && all_sub_valid
@@ -22144,7 +22172,7 @@ impl Mechanics {
     #[inline]
     fn ensure_legged_ready(&mut self, g: &Graph, n: usize) {
         let pitched = self.swim_pitched;
-        self.ensure_cache(g, n);
+        self.ensure_cache_nosync(g, n);
         let mass = &self.mass[..n];
         let cache = self.cache.as_deref_mut().unwrap();
         Self::populate_legged_cache(cache, g, n, pitched);
@@ -22588,6 +22616,7 @@ impl Mechanics {
         b_anc: usize,
         c_anc: usize,
         m_non_anc: usize,
+        exact_bounds_opt: Option<bool>,
         ms: &[(&Self, f64, f64, f64, f64, f64)],
         c0: &MechanicsCache,
         lcs_arcs: [&std::sync::Arc<LeggedCache>; 4],
@@ -22638,10 +22667,13 @@ impl Mechanics {
             }
         }
 
-        let mut exact_bounds = true;
+        let mut exact_bounds = exact_bounds_opt.unwrap_or(true);
+        let check_bounds = exact_bounds_opt.is_none();
         for k in 0..k_len {
             let (m, _, _, mu, gravity, ground_z_m) = ms[k];
-            exact_bounds &= m.pos.len() == n0 && m.mass.len() == n0 && m.radii.len() >= n0;
+            if check_bounds {
+                exact_bounds &= m.pos.len() == n0 && m.mass.len() == n0 && m.radii.len() >= n0;
+            }
             leg_s.ik.ground_z_m[k] = ground_z_m;
             leg_s.ik.mu[k] = mu;
             leg_s.ik.grav_h[k] = gravity * h;
@@ -22792,11 +22824,34 @@ impl Mechanics {
             b_anc,
             c_anc,
             m_non_anc,
+            None,
             &ms_buf[..k_len],
             c0,
             [lc0_arc, lc1_arc, lc2_arc, lc3_arc],
             leg_s,
         )
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    #[target_feature(enable = "avx2")]
+    unsafe fn atan2_headings_x8_avx2_into(ys: &[f64; 8], xs: &[f64; 8], out: &mut [f64; 8]) {
+        use crate::simd4::F64x4;
+        let zero = F64x4::splat(0.0);
+        let tau = F64x4::splat(std::f64::consts::TAU);
+        // SAFETY: Caller verified AVX2 availability and fixed `[f64; 8]` spans.
+        let y0 = F64x4::load_unaligned(unsafe { &*(ys.as_ptr() as *const [f64; 4]) });
+        let x0 = F64x4::load_unaligned(unsafe { &*(xs.as_ptr() as *const [f64; 4]) });
+        let r0 = unsafe { crate::simd4_math::atan2_x4_exact(y0, x0) };
+        let h0 = F64x4::vselect(r0.vlt(zero), r0.vadd(tau), r0);
+        h0.store_unaligned(unsafe { &mut *(out.as_mut_ptr() as *mut [f64; 4]) });
+
+        let y1 = F64x4::load_unaligned(unsafe { &*(ys.as_ptr().add(4) as *const [f64; 4]) });
+        let x1 = F64x4::load_unaligned(unsafe { &*(xs.as_ptr().add(4) as *const [f64; 4]) });
+        let r1 = unsafe { crate::simd4_math::atan2_x4_exact(y1, x1) };
+        let h1 = F64x4::vselect(r1.vlt(zero), r1.vadd(tau), r1);
+        h1.store_unaligned(unsafe { &mut *(out.as_mut_ptr().add(4) as *mut [f64; 4]) });
+        unsafe { crate::simd4::vzeroupper_after_ptr_win64(out.as_ptr()) };
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -22856,6 +22911,81 @@ impl Mechanics {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    #[target_feature(enable = "avx2")]
+    unsafe fn eq_inline_mass_bits_avx2_into(
+        out: &mut core::mem::MaybeUninit<bool>,
+        cached: &[u64; INLINE_NODES],
+        mass: &[f64],
+        n0: usize,
+    ) {
+        use core::arch::x86_64::*;
+        debug_assert!((5..=INLINE_NODES).contains(&n0) && mass.len() >= n0);
+        let tail = n0 - 4;
+        let cp = cached.as_ptr();
+        let mp = mass.as_ptr();
+        let c0 = _mm256_loadu_si256(cp as *const __m256i);
+        let m0 = _mm256_loadu_si256(mp as *const __m256i);
+        let c1 = _mm256_loadu_si256(cp.add(tail) as *const __m256i);
+        let m1 = _mm256_loadu_si256(mp.add(tail) as *const __m256i);
+        let diff = _mm256_or_si256(_mm256_xor_si256(c0, m0), _mm256_xor_si256(c1, m1));
+        out.write(_mm256_testz_si256(diff, diff) != 0);
+        crate::simd4::vzeroupper_after_ptr_win64(out.as_ptr());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    unsafe fn eq_inline_mass_bits_avx2(
+        cached: &[u64; INLINE_NODES],
+        mass: &[f64],
+        n0: usize,
+    ) -> bool {
+        let mut out = core::mem::MaybeUninit::uninit();
+        Self::eq_inline_mass_bits_avx2_into(&mut out, cached, mass, n0);
+        out.assume_init()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    #[target_feature(enable = "avx2")]
+    unsafe fn eq_8lanes_inline_mass_bits_avx2_into(
+        out: &mut core::mem::MaybeUninit<bool>,
+        cached_ptrs: [*const u64; 8],
+        mass_ptrs: [*const f64; 8],
+        n0: usize,
+    ) {
+        use core::arch::x86_64::*;
+        debug_assert!((5..=INLINE_NODES).contains(&n0));
+        let tail = n0 - 4;
+        let mut diff_all = _mm256_setzero_si256();
+        for k in 0..8usize {
+            let cp = cached_ptrs[k];
+            let mp = mass_ptrs[k];
+            let c0 = _mm256_loadu_si256(cp as *const __m256i);
+            let m0 = _mm256_loadu_si256(mp as *const __m256i);
+            let c1 = _mm256_loadu_si256(cp.add(tail) as *const __m256i);
+            let m1 = _mm256_loadu_si256(mp.add(tail) as *const __m256i);
+            let d0 = _mm256_xor_si256(c0, m0);
+            let d1 = _mm256_xor_si256(c1, m1);
+            diff_all = _mm256_or_si256(diff_all, _mm256_or_si256(d0, d1));
+        }
+        out.write(_mm256_testz_si256(diff_all, diff_all) != 0);
+        crate::simd4::vzeroupper_after_ptr_win64(out.as_ptr());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    unsafe fn eq_8lanes_inline_mass_bits_avx2(
+        cached_ptrs: [*const u64; 8],
+        mass_ptrs: [*const f64; 8],
+        n0: usize,
+    ) -> bool {
+        let mut out = core::mem::MaybeUninit::uninit();
+        Self::eq_8lanes_inline_mass_bits_avx2_into(&mut out, cached_ptrs, mass_ptrs, n0);
+        out.assume_init()
+    }
+
     pub(crate) fn step_legged_3d_batch_bounds_prevalidated_with_scratch_mode(
         lanes: &mut [(&mut Self, &Graph, f64, f64, f64, f64, f64)],
         out: &mut [([f64; 3], Option<f64>, f64, f64, f64)],
@@ -22904,14 +23034,7 @@ impl Mechanics {
                         .and_then(|c| c.legged.as_deref())
                         .is_some_and(|lc| {
                             if lc.inline_valid && usize::from(lc.n_cached) == n0 {
-                                let mut same = true;
-                                for i in 0..n0 {
-                                    if lc.cached_mass_bits_inline[i] != m.mass[i].to_bits() {
-                                        same = false;
-                                        break;
-                                    }
-                                }
-                                same
+                                unsafe { Self::eq_inline_mass_bits_avx2(&lc.cached_mass_bits_inline, &m.mass, n0) }
                             } else {
                                 lc.cached_mass_bits.len() == n0
                                     && (0..n0).all(|i| lc.cached_mass_bits[i] == m.mass[i].to_bits())
@@ -23005,6 +23128,33 @@ impl Mechanics {
     }
 
     #[cfg(target_arch = "x86_64")]
+    #[cold]
+    #[inline(never)]
+    fn unpack_legged_pre_coms_cold(
+        exact_bounds: bool,
+        pc_opt: &Option<[(f64, f64, f64, f64); 4]>,
+        s: &quad_avx2::LeggedQuadScratch,
+    ) -> [(f64, f64, f64, f64); 4] {
+        if let Some(pc) = pc_opt {
+            return *pc;
+        }
+        let _ = exact_bounds;
+        // SAFETY: `F64x4` wraps `__m256d` (`#[repr(transparent)]`, 4× `f64` little-endian layout).
+        unsafe {
+            let imt = *(&s.jac.inv_mt as *const crate::simd4::F64x4).cast::<[f64; 4]>();
+            let bx = *(&s.jac.bx_v as *const crate::simd4::F64x4).cast::<[f64; 4]>();
+            let by = *(&s.jac.by_v as *const crate::simd4::F64x4).cast::<[f64; 4]>();
+            let bz = *(&s.jac.bz_v as *const crate::simd4::F64x4).cast::<[f64; 4]>();
+            [
+                (imt[0], bx[0], by[0], bz[0]),
+                (imt[1], bx[1], by[1], bz[1]),
+                (imt[2], bx[2], by[2], bz[2]),
+                (imt[3], bx[3], by[3], bz[3]),
+            ]
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
     #[inline]
     fn try_prepare_legged_oct_fast(
         lanes: &[(&mut Self, &Graph, f64, f64, f64, f64, f64); 8],
@@ -23018,10 +23168,10 @@ impl Mechanics {
             usize,
             bool,
             usize,
-            [(f64, f64, f64, f64); 4],
+            Option<[(f64, f64, f64, f64); 4]>,
             bool,
             usize,
-            [(f64, f64, f64, f64); 4],
+            Option<[(f64, f64, f64, f64); 4]>,
         ),
         bool,
     > {
@@ -23037,6 +23187,12 @@ impl Mechanics {
         let mut m_non_anc = 0usize;
         let mut cs_opt: [Option<&MechanicsCache>; 8] = [None; 8];
         let mut lcs_opt: [Option<&std::sync::Arc<LeggedCache>>; 8] = [None; 8];
+        let mut cached_ptrs: [*const u64; 8] = [core::ptr::null(); 8];
+        let mut mass_ptrs: [*const f64; 8] = [core::ptr::null(); 8];
+        let mut all_inline = true;
+        let mut topo_ok = true;
+        let mut eb_a = true;
+        let mut eb_b = true;
         for (k, (m, g, _, _, _, _, _)) in lanes.iter().enumerate() {
             let nk = m.pos.len().min(g.nodes.len()).min(MAX_NODES);
             if nk != n0
@@ -23047,6 +23203,12 @@ impl Mechanics {
                 || m.mass.len() < n0
             {
                 return Err(false);
+            }
+            let exact_k = m.pos.len() == n0 && m.mass.len() == n0;
+            if k < 4 {
+                eb_a &= exact_k;
+            } else {
+                eb_b &= exact_k;
             }
             let Some(c) = m.cache.as_deref() else {
                 return Err(true);
@@ -23068,53 +23230,220 @@ impl Mechanics {
                 return Err(true);
             };
             let lc = lc_arc.as_ref();
-            let mass_ok = if lc.inline_valid && usize::from(lc.n_cached) == n0 {
-                let mut same = true;
-                for i in 0..n0 {
-                    if lc.cached_mass_bits_inline[i] != m.mass[i].to_bits() {
-                        same = false;
-                        break;
-                    }
-                }
-                same
-            } else {
-                lc.cached_mass_bits.len() == n0
-                    && (0..n0).all(|i| lc.cached_mass_bits[i] == m.mass[i].to_bits())
-            };
-            if !mass_ok {
-                return Err(true);
-            }
-            if !lc.active_gait || !lc.inline_valid || lc.quad_key == u32::MAX {
-                return Err(false);
-            }
-            if k == 0 {
-                m_non_anc = usize::from(lc.m_non_anc);
-                if m_non_anc != n0 - 3 || m_non_anc > MAX_NON_ANC || m_non_anc == 0 {
-                    return Err(false);
-                }
-                qk0 = lc.quad_key;
-                qs0 = lc.quad_sig;
-                a_anc = usize::from(lc.a_anc) & 7;
-                b_anc = usize::from(lc.b_anc) & 7;
-                c_anc = usize::from(lc.c_anc) & 7;
-            } else if lc.quad_key != qk0 || lc.quad_sig != qs0 {
-                return Err(false);
-            }
+            let inl = lc.inline_valid && usize::from(lc.n_cached) == n0;
+            all_inline &= inl;
+            cached_ptrs[k] = lc.cached_mass_bits_inline.as_ptr();
+            mass_ptrs[k] = m.mass.as_ptr();
             cs_opt[k] = Some(c);
             lcs_opt[k] = Some(lc_arc);
+            if topo_ok {
+                if !lc.active_gait || !lc.inline_valid || lc.quad_key == u32::MAX {
+                    topo_ok = false;
+                } else if k == 0 {
+                    m_non_anc = usize::from(lc.m_non_anc);
+                    if m_non_anc != n0 - 3 || m_non_anc > MAX_NON_ANC || m_non_anc == 0 {
+                        topo_ok = false;
+                    } else {
+                        qk0 = lc.quad_key;
+                        qs0 = lc.quad_sig;
+                        a_anc = usize::from(lc.a_anc) & 7;
+                        b_anc = usize::from(lc.b_anc) & 7;
+                        c_anc = usize::from(lc.c_anc) & 7;
+                    }
+                } else if lc.quad_key != qk0 || lc.quad_sig != qs0 {
+                    topo_ok = false;
+                }
+            }
         }
-        let c0_a = cs_opt[0].unwrap();
-        let c0_b = cs_opt[4].unwrap();
-        let lc0 = lcs_opt[0].unwrap();
-        let lc1 = lcs_opt[1].unwrap();
-        let lc2 = lcs_opt[2].unwrap();
-        let lc3 = lcs_opt[3].unwrap();
-        let lc4 = lcs_opt[4].unwrap();
-        let lc5 = lcs_opt[5].unwrap();
-        let lc6 = lcs_opt[6].unwrap();
-        let lc7 = lcs_opt[7].unwrap();
         const SUB_N: usize = 4;
         let h = DT / (SUB_N as f64);
+        let c0_a = cs_opt[0].unwrap();
+        let c0_b = cs_opt[4].unwrap();
+        let lc0_arc = lcs_opt[0].unwrap();
+        let lc1_arc = lcs_opt[1].unwrap();
+        let lc2_arc = lcs_opt[2].unwrap();
+        let lc3_arc = lcs_opt[3].unwrap();
+        let lc4_arc = lcs_opt[4].unwrap();
+        let lc5_arc = lcs_opt[5].unwrap();
+        let lc6_arc = lcs_opt[6].unwrap();
+        let lc7_arc = lcs_opt[7].unwrap();
+        let lc0 = lc0_arc.as_ref();
+        let lc1 = lc1_arc.as_ref();
+        let lc2 = lc2_arc.as_ref();
+        let lc3 = lc3_arc.as_ref();
+        let lc4 = lc4_arc.as_ref();
+        let lc5 = lc5_arc.as_ref();
+        let lc6 = lc6_arc.as_ref();
+        let lc7 = lc7_arc.as_ref();
+
+        let n_chains_a = lc0.chains.len();
+        let can_fused_oct = all_inline
+            && topo_ok
+            && eb_a
+            && eb_b
+            && (1..=4).contains(&n_chains_a)
+            && !lc0.any_multi_seg_chain
+            && !lc4.any_multi_seg_chain
+            && lc0.ik_sig[0] != u64::MAX
+            && lc4.ik_sig[0] != u64::MAX
+            && lc1.ik_sig == lc0.ik_sig
+            && lc2.ik_sig == lc0.ik_sig
+            && lc3.ik_sig == lc0.ik_sig
+            && lc5.ik_sig == lc4.ik_sig
+            && lc6.ik_sig == lc4.ik_sig
+            && lc7.ik_sig == lc4.ik_sig
+            && lc1.chains.len() == n_chains_a
+            && lc2.chains.len() == n_chains_a
+            && lc3.chains.len() == n_chains_a
+            && lc4.chains.len() == n_chains_a
+            && lc5.chains.len() == n_chains_a
+            && lc6.chains.len() == n_chains_a
+            && lc7.chains.len() == n_chains_a;
+
+        if can_fused_oct {
+            let same_lc_a = std::sync::Arc::ptr_eq(lc0_arc, lc1_arc)
+                && std::sync::Arc::ptr_eq(lc0_arc, lc2_arc)
+                && std::sync::Arc::ptr_eq(lc0_arc, lc3_arc);
+            let same_lc_b = std::sync::Arc::ptr_eq(lc4_arc, lc5_arc)
+                && std::sync::Arc::ptr_eq(lc4_arc, lc6_arc)
+                && std::sync::Arc::ptr_eq(lc4_arc, lc7_arc);
+            let [s_a, s_b] = &mut scratch.legged_pair;
+            let prev_hit_a = same_lc_a
+                && s_a.last_same_lc_n == n0
+                && s_a.last_same_lc_klen == 4
+                && s_a.last_same_lc.as_ref().is_some_and(|p| std::sync::Arc::ptr_eq(p, lc0_arc));
+            let prev_hit_b = same_lc_b
+                && s_b.last_same_lc_n == n0
+                && s_b.last_same_lc_klen == 4
+                && s_b.last_same_lc.as_ref().is_some_and(|p| std::sync::Arc::ptr_eq(p, lc4_arc));
+            let hot0_a = c0_a.hot_nodes_slice();
+            let hot0_b = c0_b.hot_nodes_slice();
+            let lcs_arr = [lc0, lc1, lc2, lc3, lc4, lc5, lc6, lc7];
+            let mut status = core::mem::MaybeUninit::uninit();
+            unsafe {
+                match (same_lc_a, same_lc_b) {
+                    (true, true) => legged_oct_avx2::prepare_legged_oct_x8_opt_avx2::<true, true>(
+                        n0,
+                        m_non_anc,
+                        a_anc,
+                        b_anc,
+                        c_anc,
+                        h,
+                        prev_hit_a,
+                        prev_hit_b,
+                        hot0_a,
+                        hot0_b,
+                        lcs_arr,
+                        lanes,
+                        &mut scratch.legged_pair,
+                        &mut status,
+                    ),
+                    (true, false) => legged_oct_avx2::prepare_legged_oct_x8_opt_avx2::<true, false>(
+                        n0,
+                        m_non_anc,
+                        a_anc,
+                        b_anc,
+                        c_anc,
+                        h,
+                        prev_hit_a,
+                        prev_hit_b,
+                        hot0_a,
+                        hot0_b,
+                        lcs_arr,
+                        lanes,
+                        &mut scratch.legged_pair,
+                        &mut status,
+                    ),
+                    (false, true) => legged_oct_avx2::prepare_legged_oct_x8_opt_avx2::<false, true>(
+                        n0,
+                        m_non_anc,
+                        a_anc,
+                        b_anc,
+                        c_anc,
+                        h,
+                        prev_hit_a,
+                        prev_hit_b,
+                        hot0_a,
+                        hot0_b,
+                        lcs_arr,
+                        lanes,
+                        &mut scratch.legged_pair,
+                        &mut status,
+                    ),
+                    (false, false) => legged_oct_avx2::prepare_legged_oct_x8_opt_avx2::<false, false>(
+                        n0,
+                        m_non_anc,
+                        a_anc,
+                        b_anc,
+                        c_anc,
+                        h,
+                        prev_hit_a,
+                        prev_hit_b,
+                        hot0_a,
+                        hot0_b,
+                        lcs_arr,
+                        lanes,
+                        &mut scratch.legged_pair,
+                        &mut status,
+                    ),
+                }
+            }
+            match unsafe { status.assume_init() } {
+                legged_oct_avx2::OctPrepStatus::Ok(ne_a, ne_b) => {
+                    let [s_a, s_b] = &mut scratch.legged_pair;
+                    if same_lc_a {
+                        if !prev_hit_a {
+                            s_a.last_same_lc = Some(std::sync::Arc::clone(lc0_arc));
+                            s_a.last_same_lc_n = n0;
+                            s_a.last_same_lc_nedges = ne_a;
+                            s_a.last_same_lc_klen = 4;
+                        }
+                    } else {
+                        s_a.last_same_lc = None;
+                        s_a.last_same_lc_n = 0;
+                        s_a.last_same_lc_nedges = 0;
+                        s_a.last_same_lc_klen = 0;
+                    }
+                    if same_lc_b {
+                        if !prev_hit_b {
+                            s_b.last_same_lc = Some(std::sync::Arc::clone(lc4_arc));
+                            s_b.last_same_lc_n = n0;
+                            s_b.last_same_lc_nedges = ne_b;
+                            s_b.last_same_lc_klen = 4;
+                        }
+                    } else {
+                        s_b.last_same_lc = None;
+                        s_b.last_same_lc_n = 0;
+                        s_b.last_same_lc_nedges = 0;
+                        s_b.last_same_lc_klen = 0;
+                    }
+                    return Ok((n0, m_non_anc, a_anc, b_anc, c_anc, true, ne_a, None, true, ne_b, None));
+                }
+                legged_oct_avx2::OctPrepStatus::MassMismatch => return Err(true),
+                legged_oct_avx2::OctPrepStatus::Fallback => {}
+            }
+        }
+
+        let mass_ok = if all_inline {
+            unsafe { Self::eq_8lanes_inline_mass_bits_avx2(cached_ptrs, mass_ptrs, n0) }
+        } else {
+            lcs_opt.iter().enumerate().all(|(k, lc_opt)| {
+                let lc = lc_opt.unwrap().as_ref();
+                let m = &lanes[k].0;
+                if lc.inline_valid && usize::from(lc.n_cached) == n0 {
+                    unsafe { Self::eq_inline_mass_bits_avx2(&lc.cached_mass_bits_inline, &m.mass, n0) }
+                } else {
+                    lc.cached_mass_bits.len() == n0
+                        && (0..n0).all(|i| lc.cached_mass_bits[i] == m.mass[i].to_bits())
+                }
+            })
+        };
+        if !mass_ok {
+            return Err(true);
+        }
+        if !topo_ok {
+            return Err(false);
+        }
         let ms_a = [
             (&*lanes[0].0, lanes[0].2, lanes[0].3, lanes[0].4, lanes[0].5, lanes[0].6),
             (&*lanes[1].0, lanes[1].2, lanes[1].3, lanes[1].4, lanes[1].5, lanes[1].6),
@@ -23129,12 +23458,44 @@ impl Mechanics {
         ];
         let [s_a, s_b] = &mut scratch.legged_pair;
         let (eb_a, ne_a, pc_a) = Self::prepare_legged_quad_half_avx2_with_lcs(
-            n0, h, a_anc, b_anc, c_anc, m_non_anc, &ms_a, c0_a, [lc0, lc1, lc2, lc3], s_a,
+            n0,
+            h,
+            a_anc,
+            b_anc,
+            c_anc,
+            m_non_anc,
+            Some(eb_a),
+            &ms_a,
+            c0_a,
+            [lc0_arc, lc1_arc, lc2_arc, lc3_arc],
+            s_a,
         );
         let (eb_b, ne_b, pc_b) = Self::prepare_legged_quad_half_avx2_with_lcs(
-            n0, h, a_anc, b_anc, c_anc, m_non_anc, &ms_b, c0_b, [lc4, lc5, lc6, lc7], s_b,
+            n0,
+            h,
+            a_anc,
+            b_anc,
+            c_anc,
+            m_non_anc,
+            Some(eb_b),
+            &ms_b,
+            c0_b,
+            [lc4_arc, lc5_arc, lc6_arc, lc7_arc],
+            s_b,
         );
-        Ok((n0, m_non_anc, a_anc, b_anc, c_anc, eb_a, ne_a, pc_a, eb_b, ne_b, pc_b))
+        Ok((
+            n0,
+            m_non_anc,
+            a_anc,
+            b_anc,
+            c_anc,
+            eb_a,
+            ne_a,
+            if eb_a { None } else { Some(pc_a) },
+            eb_b,
+            ne_b,
+            if eb_b { None } else { Some(pc_b) },
+        ))
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -23199,7 +23560,7 @@ impl Mechanics {
             if let Some(t0) = tp0 {
                 scratch.leg_oct_prep_ik_ns += t0.elapsed().as_nanos() as u64;
             }
-            let Some((n0, m_non_anc, a_anc, b_anc, c_anc, exact_bounds_a, n_edges_a, pre_coms_a, exact_bounds_b, n_edges_b, pre_coms_b)) = prep else {
+            let Some((n0, m_non_anc, a_anc, b_anc, c_anc, exact_bounds_a, n_edges_a, pc_a_opt, exact_bounds_b, n_edges_b, pc_b_opt)) = prep else {
                 if prof_en {
                     scratch.leg_oct_fallback_quads += 1;
                 }
@@ -23214,7 +23575,7 @@ impl Mechanics {
                 return;
             };
 
-            let mut oct_out = [
+            let mut oct_out: [core::mem::MaybeUninit<legged_oct_avx2::QuadOctOut>; 2] = [
                 core::mem::MaybeUninit::uninit(),
                 core::mem::MaybeUninit::uninit(),
             ];
@@ -23224,7 +23585,7 @@ impl Mechanics {
                         scratch.leg_oct_n_counts[0] += 1;
                     }
                     unsafe {
-                        Self::step_legged_3d_oct_impl_avx2::<5, 4, 2, 4, 7, 6>(
+                        legged_oct_avx2::step_legged_3d_oct_opt_avx2::<5, 4, 2, 4, 7, 6>(
                             a_anc,
                             b_anc,
                             c_anc,
@@ -23241,7 +23602,7 @@ impl Mechanics {
                         scratch.leg_oct_n_counts[1] += 1;
                     }
                     unsafe {
-                        Self::step_legged_3d_oct_impl_avx2::<6, 5, 3, 4, 8, 9>(
+                        legged_oct_avx2::step_legged_3d_oct_opt_avx2::<6, 5, 3, 4, 8, 9>(
                             a_anc,
                             b_anc,
                             c_anc,
@@ -23258,7 +23619,7 @@ impl Mechanics {
                         scratch.leg_oct_n_counts[2] += 1;
                     }
                     unsafe {
-                        Self::step_legged_3d_oct_impl_avx2::<7, 6, 4, 8, 9, 12>(
+                        legged_oct_avx2::step_legged_3d_oct_opt_avx2::<7, 6, 4, 8, 9, 12>(
                             a_anc,
                             b_anc,
                             c_anc,
@@ -23275,7 +23636,7 @@ impl Mechanics {
                         scratch.leg_oct_n_counts[3] += 1;
                     }
                     unsafe {
-                        Self::step_legged_3d_oct_impl_avx2::<8, 7, 5, 8, 10, 15>(
+                        legged_oct_avx2::step_legged_3d_oct_opt_avx2::<8, 7, 5, 8, 10, 15>(
                             a_anc,
                             b_anc,
                             c_anc,
@@ -23294,18 +23655,21 @@ impl Mechanics {
                     let sweeps = if n0 <= 6 { 4 } else { 8 };
                     let (lanes_a, lanes_b) = lanes.split_at_mut(4);
                     let [s_a, s_b] = &mut scratch.legged_pair;
-                    let [out_a, out_b] = &mut oct_out;
+                    let mut raw_a = core::mem::MaybeUninit::uninit();
+                    let mut raw_b = core::mem::MaybeUninit::uninit();
                     unsafe {
                         Self::step_legged_3d_quad_impl_avx2(
                             sweeps, n0, n_edges_a, a_anc, b_anc, c_anc, m_non_anc, exact_bounds_a, lanes_a, s_a,
-                            out_a,
+                            &mut raw_a,
                         );
-                    }
-                    unsafe {
                         Self::step_legged_3d_quad_impl_avx2(
                             sweeps, n0, n_edges_b, a_anc, b_anc, c_anc, m_non_anc, exact_bounds_b, lanes_b, s_b,
-                            out_b,
+                            &mut raw_b,
                         );
+                        let ra = raw_a.assume_init();
+                        let rb = raw_b.assume_init();
+                        oct_out[0].write((ra.0, ra.1, ra.2, ra.3, ra.4, ra.5, None));
+                        oct_out[1].write((rb.0, rb.1, rb.2, rb.3, rb.4, rb.5, None));
                     }
                 }
             }
@@ -23315,10 +23679,179 @@ impl Mechanics {
             };
 
             let tf0 = if prof_en { Some(std::time::Instant::now()) } else { None };
-            let (lanes_a, lanes_b) = lanes.split_at_mut(4);
-            let (out_a, out_b) = out.split_at_mut(4);
-            Self::commit_legged_quad_outputs(n0, exact_bounds_a, &pre_coms_a, res_a, lanes_a, out_a);
-            Self::commit_legged_quad_outputs(n0, exact_bounds_b, &pre_coms_b, res_b, lanes_b, out_b);
+            #[inline]
+            fn commit_quad_with_hs(
+                hs: [f64; 4],
+                deltas: &[[f64; 3]; 4],
+                z_los: &[f64; 4],
+                z_his: &[f64; 4],
+                lanes_q: &mut [(&mut Mechanics, &Graph, f64, f64, f64, f64, f64)],
+                out_q: &mut [([f64; 3], Option<f64>, f64, f64, f64)],
+            ) {
+                for (k, (m, g, _, _, _, _, _)) in lanes_q.iter_mut().enumerate() {
+                    m.clear_cached_yaw_rot();
+                    let hv = hs[k];
+                    out_q[k] = if hv.is_finite() {
+                        (deltas[k], Some(hv), 0.0, z_los[k], z_his[k])
+                    } else {
+                        let f = m.cached_rest_forward_angle(g);
+                        (
+                            deltas[k],
+                            m.planar_yaw(g).filter(|y| y.is_finite()),
+                            if f.is_finite() { f } else { 0.0 },
+                            z_los[k],
+                            z_his[k],
+                        )
+                    };
+                }
+            }
+            if exact_bounds_a && res_a.0 == 15 && res_a.1 == 15 && res_a.6.is_some() {
+                let (lanes_a, lanes_b) = lanes.split_at_mut(4);
+                let (out_a, out_b) = out.split_at_mut(4);
+                commit_quad_with_hs(
+                    res_a.6.unwrap(),
+                    &res_a.2,
+                    &res_a.3,
+                    &res_a.4,
+                    lanes_a,
+                    out_a,
+                );
+                if exact_bounds_b && res_b.0 == 15 && res_b.1 == 15 {
+                    if let Some(hs_b) = res_b.6 {
+                        commit_quad_with_hs(hs_b, &res_b.2, &res_b.3, &res_b.4, lanes_b, out_b);
+                    } else {
+                        let pc_b = Self::unpack_legged_pre_coms_cold(
+                            exact_bounds_b,
+                            &pc_b_opt,
+                            &scratch.legged_pair[1],
+                        );
+                        let rb6 = (res_b.0, res_b.1, res_b.2, res_b.3, res_b.4, res_b.5);
+                        Self::commit_legged_quad_outputs(
+                            n0,
+                            exact_bounds_b,
+                            &pc_b,
+                            rb6,
+                            lanes_b,
+                            out_b,
+                        );
+                    }
+                } else {
+                    let pc_b = Self::unpack_legged_pre_coms_cold(
+                        exact_bounds_b,
+                        &pc_b_opt,
+                        &scratch.legged_pair[1],
+                    );
+                    let rb6 = (res_b.0, res_b.1, res_b.2, res_b.3, res_b.4, res_b.5);
+                    Self::commit_legged_quad_outputs(
+                        n0,
+                        exact_bounds_b,
+                        &pc_b,
+                        rb6,
+                        lanes_b,
+                        out_b,
+                    );
+                }
+            } else if exact_bounds_a
+                && exact_bounds_b
+                && res_a.0 == 15
+                && res_b.0 == 15
+                && res_a.1 == 15
+                && res_b.1 == 15
+                && res_a.5.0 == 15
+                && res_b.5.0 == 15
+            {
+                let ys = [
+                    res_a.5.2[0],
+                    res_a.5.2[1],
+                    res_a.5.2[2],
+                    res_a.5.2[3],
+                    res_b.5.2[0],
+                    res_b.5.2[1],
+                    res_b.5.2[2],
+                    res_b.5.2[3],
+                ];
+                let xs = [
+                    res_a.5.1[0],
+                    res_a.5.1[1],
+                    res_a.5.1[2],
+                    res_a.5.1[3],
+                    res_b.5.1[0],
+                    res_b.5.1[1],
+                    res_b.5.1[2],
+                    res_b.5.1[3],
+                ];
+                let mut hs = [0.0f64; 8];
+                // SAFETY: `use_avx2` verified AVX2 availability in the caller.
+                unsafe {
+                    Self::atan2_headings_x8_avx2_into(&ys, &xs, &mut hs);
+                }
+                for (k, (m, g, _, _, _, _, _)) in lanes.iter_mut().enumerate() {
+                    m.clear_cached_yaw_rot();
+                    let (delta, z_lo, z_hi) = if k < 4 {
+                        (res_a.2[k], res_a.3[k], res_a.4[k])
+                    } else {
+                        (res_b.2[k - 4], res_b.3[k - 4], res_b.4[k - 4])
+                    };
+                    let hv = hs[k];
+                    out[k] = if hv.is_finite() {
+                        (delta, Some(hv), 0.0, z_lo, z_hi)
+                    } else {
+                        let f = m.cached_rest_forward_angle(g);
+                        (
+                            delta,
+                            m.planar_yaw(g).filter(|y| y.is_finite()),
+                            if f.is_finite() { f } else { 0.0 },
+                            z_lo,
+                            z_hi,
+                        )
+                    };
+                }
+            } else {
+                let (lanes_a, lanes_b) = lanes.split_at_mut(4);
+                let (out_a, out_b) = out.split_at_mut(4);
+                let pc_a = Self::unpack_legged_pre_coms_cold(
+                    exact_bounds_a,
+                    &pc_a_opt,
+                    &scratch.legged_pair[0],
+                );
+                let ra6 = (res_a.0, res_a.1, res_a.2, res_a.3, res_a.4, res_a.5);
+                Self::commit_legged_quad_outputs(n0, exact_bounds_a, &pc_a, ra6, lanes_a, out_a);
+                if exact_bounds_b && res_b.0 == 15 && res_b.1 == 15 {
+                    if let Some(hs_b) = res_b.6 {
+                        commit_quad_with_hs(hs_b, &res_b.2, &res_b.3, &res_b.4, lanes_b, out_b);
+                    } else {
+                        let pc_b = Self::unpack_legged_pre_coms_cold(
+                            exact_bounds_b,
+                            &pc_b_opt,
+                            &scratch.legged_pair[1],
+                        );
+                        let rb6 = (res_b.0, res_b.1, res_b.2, res_b.3, res_b.4, res_b.5);
+                        Self::commit_legged_quad_outputs(
+                            n0,
+                            exact_bounds_b,
+                            &pc_b,
+                            rb6,
+                            lanes_b,
+                            out_b,
+                        );
+                    }
+                } else {
+                    let pc_b = Self::unpack_legged_pre_coms_cold(
+                        exact_bounds_b,
+                        &pc_b_opt,
+                        &scratch.legged_pair[1],
+                    );
+                    let rb6 = (res_b.0, res_b.1, res_b.2, res_b.3, res_b.4, res_b.5);
+                    Self::commit_legged_quad_outputs(
+                        n0,
+                        exact_bounds_b,
+                        &pc_b,
+                        rb6,
+                        lanes_b,
+                        out_b,
+                    );
+                }
+            }
             if let Some(t0) = tf0 {
                 scratch.legged_pair[0].prof_finish_ns += t0.elapsed().as_nanos() as u64;
             }
@@ -39064,6 +39597,307 @@ mod tests {
                     l2_mut.sref_node_inline[idx][d].to_bits(),
                     lc_ref.sref_node_inline[idx][d].to_bits()
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn leg_oct_inline_mass_bits_avx2_0ulp_parity() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !std::is_x86_feature_detected!("avx2") {
+                return;
+            }
+            for n0 in 5..=INLINE_NODES {
+                let mass = [1.0f64, 2.5, -0.0, 4.25, 0.125, 9.5, 3.75, 16.0];
+                let mut cached = [0u64; INLINE_NODES];
+                for i in 0..n0 {
+                    cached[i] = mass[i].to_bits();
+                }
+                for i in n0..INLINE_NODES {
+                    cached[i] = 0xDEAD_BEEF_CAFE_0000u64 ^ (i as u64 + 1);
+                }
+                assert!(
+                    unsafe { Mechanics::eq_inline_mass_bits_avx2(&cached, &mass[..n0], n0) },
+                    "exact prefix match with arbitrary trailing bits failed for n0={n0}"
+                );
+
+                for idx in 0..n0 {
+                    for bit in 0..64u32 {
+                        let mut c_flip = cached;
+                        c_flip[idx] ^= 1u64 << bit;
+                        assert!(
+                            !unsafe { Mechanics::eq_inline_mass_bits_avx2(&c_flip, &mass[..n0], n0) },
+                            "single-bit flip missed at n0={n0} idx={idx} bit={bit}"
+                        );
+                    }
+                    let mut m_signed_zero = mass;
+                    let mut c_signed_zero = cached;
+                    m_signed_zero[idx] = 0.0_f64;
+                    c_signed_zero[idx] = (-0.0_f64).to_bits();
+                    assert!(
+                        !unsafe {
+                            Mechanics::eq_inline_mass_bits_avx2(
+                                &c_signed_zero,
+                                &m_signed_zero[..n0],
+                                n0,
+                            )
+                        },
+                        "-0.0 vs +0.0 sign-bit mismatch not detected at n0={n0} idx={idx}"
+                    );
+
+                    let nan_a = f64::from_bits(0x7ff8_0000_0000_0001u64);
+                    let nan_b = f64::from_bits(0x7ff8_0000_0000_0002u64);
+                    let mut m_nan = mass;
+                    let mut c_nan = cached;
+                    m_nan[idx] = nan_a;
+                    c_nan[idx] = nan_a.to_bits();
+                    assert!(
+                        unsafe { Mechanics::eq_inline_mass_bits_avx2(&c_nan, &m_nan[..n0], n0) },
+                        "identical NaN payload bits must compare equal at n0={n0} idx={idx}"
+                    );
+                    c_nan[idx] = nan_b.to_bits();
+                    assert!(
+                        !unsafe { Mechanics::eq_inline_mass_bits_avx2(&c_nan, &m_nan[..n0], n0) },
+                        "distinct NaN payload bits must compare unequal at n0={n0} idx={idx}"
+                    );
+                }
+
+                let mut mass_lanes = [[0.0f64; INLINE_NODES]; 8];
+                let mut cached_lanes = [[0u64; INLINE_NODES]; 8];
+                for lane in 0..8usize {
+                    for i in 0..n0 {
+                        mass_lanes[lane][i] =
+                            1.0 + (lane as f64) * 0.25 + (i as f64) * 0.0625;
+                        cached_lanes[lane][i] = mass_lanes[lane][i].to_bits();
+                    }
+                    for i in n0..INLINE_NODES {
+                        cached_lanes[lane][i] = 0x1234_5678_9ABC_0000u64 ^ ((lane as u64) << 8) ^ (i as u64);
+                        mass_lanes[lane][i] = -999.0 - (lane as f64);
+                    }
+                }
+                let cached_ptrs: [*const u64; 8] = core::array::from_fn(|k| cached_lanes[k].as_ptr());
+                let mass_ptrs: [*const f64; 8] = core::array::from_fn(|k| mass_lanes[k].as_ptr());
+                assert!(
+                    unsafe { Mechanics::eq_8lanes_inline_mass_bits_avx2(cached_ptrs, mass_ptrs, n0) },
+                    "8-lane batch match with distinct trailing bits failed for n0={n0}"
+                );
+
+                for bad_lane in 0..8usize {
+                    for bad_idx in 0..n0 {
+                        let orig = cached_lanes[bad_lane][bad_idx];
+                        cached_lanes[bad_lane][bad_idx] = orig ^ (1u64 << ((bad_lane + bad_idx) % 64));
+                        let cached_ptrs: [*const u64; 8] = core::array::from_fn(|k| cached_lanes[k].as_ptr());
+                        let mass_ptrs: [*const f64; 8] = core::array::from_fn(|k| mass_lanes[k].as_ptr());
+                        assert!(
+                            !unsafe {
+                                Mechanics::eq_8lanes_inline_mass_bits_avx2(
+                                    cached_ptrs,
+                                    mass_ptrs,
+                                    n0,
+                                )
+                            },
+                            "8-lane mismatch missed for n0={n0} lane={bad_lane} idx={bad_idx}"
+                        );
+                        cached_lanes[bad_lane][bad_idx] = orig;
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn legged_oct_opt_0ulp_parity_with_quad_avx2() {
+        if !crate::simd4::avx2_available() {
+            return;
+        }
+        let fixtures = eight_form_fixtures();
+        let base_g = develop(&fixtures[5].1, 1.0, 0.0);
+        let make_legged = |g: &Graph, n: usize, pos: [f64; 3], yaw: f64| -> Mechanics {
+            let mut m = Mechanics::default();
+            m.swim_pitched = rest_body_axis(g, n)[2].abs() > 0.5;
+            for _ in 0..n {
+                m.append_with_yaw(g, [0.0; 3], 0.0);
+            }
+            m.align_legged_upright(g, yaw);
+            m.translate(pos);
+            m
+        };
+        let make_legged_tree = |base: &Graph, target_n: usize| -> Graph {
+            let parents: [Option<u8>; 8] = [
+                None,
+                Some(0),
+                Some(0),
+                Some(0),
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(6),
+            ];
+            let rests: [[f64; 3]; 8] = [
+                [0.0, 0.0, 0.0],
+                [0.18, 0.0, 0.0],
+                [-0.04, 0.14, -0.09],
+                [-0.04, -0.14, -0.09],
+                [0.22, 0.14, -0.09],
+                [0.22, -0.14, -0.09],
+                [0.36, 0.0, 0.0],
+                [0.40, 0.14, -0.09],
+            ];
+            let m_dv: [f64; 8] = [0.0, 0.0, 0.6, -0.6, 0.6, -0.6, 0.0, 0.6];
+            let mut nodes = Vec::with_capacity(target_n);
+            let mut edges = Vec::with_capacity(target_n - 1);
+            for i in 0..target_n {
+                let mut nd = base.nodes[i.min(base.nodes.len() - 1)];
+                nd.parent = parents[i];
+                nd.rest = rests[i];
+                nd.morphogen[1] = m_dv[i];
+                nd.level = if i == 0 {
+                    0
+                } else if parents[i] == Some(0) {
+                    1
+                } else {
+                    2
+                };
+                nd.axis = if let Some(p) = parents[i] {
+                    norm3_or(sub3(rests[i], rests[usize::from(p)]), [1.0, 0.0, 0.0])
+                } else {
+                    [1.0, 0.0, 0.0]
+                };
+                nodes.push(nd);
+                if let Some(p) = parents[i] {
+                    edges.push([p, i as u8]);
+                }
+            }
+            Graph {
+                nodes,
+                edges,
+                webs: Vec::new(),
+                revision: 0,
+            }
+        };
+
+        let phases0 = [0.1, 1.0, 2.1, 3.0, 0.6, 1.9, 2.7, 4.1];
+        let amps = [0.85, 0.65, 0.90, 0.50, 0.78, 0.88, 0.70, 0.95];
+        let gzs = [2.0; 8];
+        let mu_cases: [(&str, [f64; 8]); 3] = [
+            ("zero_mu", [0.0; 8]),
+            ("all_mu_pos", [0.78; 8]),
+            ("mixed_mu", [0.0, 0.78, 0.0, 0.5, 0.78, 0.0, 0.3, 0.78]),
+        ];
+
+        for target_n in [5usize, 6, 7, 8] {
+            let g_n = make_legged_tree(&base_g, target_n);
+            for (mu_tag, mus) in mu_cases {
+                let mut init_ref: [Mechanics; 8] = [
+                    make_legged(&g_n, target_n, [0.0, 0.0, 2.008], 0.1),
+                    make_legged(&g_n, target_n, [0.1, -0.05, 2.12], 0.8),
+                    make_legged(&g_n, target_n, [-0.12, 0.07, 2.004], 1.7),
+                    make_legged(&g_n, target_n, [0.04, 0.11, 1.996], -0.5),
+                    make_legged(&g_n, target_n, [0.22, -0.14, 2.006], 2.4),
+                    make_legged(&g_n, target_n, [-0.18, 0.02, 2.02], -1.2),
+                    make_legged(&g_n, target_n, [0.07, 0.19, 1.994], 0.6),
+                    make_legged(&g_n, target_n, [-0.05, -0.21, 2.015], -2.3),
+                ];
+                if mu_tag == "mixed_mu" {
+                    init_ref[2].pos[2][0] = f64::NAN;
+                }
+                for m in &mut init_ref {
+                    m.ensure_legged_ready(&g_n, target_n);
+                }
+                let mut init_opt = init_ref.clone();
+                let mut scratch_ref = QuadAvx2Scratch::new_boxed();
+                let mut scratch_opt = QuadAvx2Scratch::new_boxed();
+                scratch_ref.set_prof_enabled(true);
+                scratch_opt.set_prof_enabled(true);
+
+                for tick in 0..4usize {
+                    let ph: [f64; 8] = std::array::from_fn(|l| phases0[l] + 0.19 * tick as f64);
+
+                    let mut out_ref = [([0.0; 3], None, 0.0, 0.0, 0.0); 8];
+                    let [r0, r1, r2, r3, r4, r5, r6, r7] = &mut init_ref;
+                    let mut lanes_ref = [
+                        (r0, &g_n, ph[0], amps[0], mus[0], 9.81, gzs[0]),
+                        (r1, &g_n, ph[1], amps[1], mus[1], 9.81, gzs[1]),
+                        (r2, &g_n, ph[2], amps[2], mus[2], 9.81, gzs[2]),
+                        (r3, &g_n, ph[3], amps[3], mus[3], 9.81, gzs[3]),
+                        (r4, &g_n, ph[4], amps[4], mus[4], 9.81, gzs[4]),
+                        (r5, &g_n, ph[5], amps[5], mus[5], 9.81, gzs[5]),
+                        (r6, &g_n, ph[6], amps[6], mus[6], 9.81, gzs[6]),
+                        (r7, &g_n, ph[7], amps[7], mus[7], 9.81, gzs[7]),
+                    ];
+                    let (n0, m_na, a_anc, b_anc, c_anc, eb_a, ne_a, pc_a, eb_b, ne_b, pc_b) =
+                        Mechanics::try_prepare_legged_oct_fast(&lanes_ref, &mut scratch_ref)
+                            .expect("oct ref prep");
+                    let mut raw_ref = [
+                        core::mem::MaybeUninit::uninit(),
+                        core::mem::MaybeUninit::uninit(),
+                    ];
+                    unsafe {
+                        match (n0, ne_a, ne_b, m_na) {
+                            (5, 4, 4, 2) => Mechanics::step_legged_3d_oct_impl_avx2::<5, 4, 2, 4, 7, 6>(
+                                a_anc, b_anc, c_anc, eb_a, eb_b, &mut lanes_ref, &mut scratch_ref.legged_pair, &mut raw_ref,
+                            ),
+                            (6, 5, 5, 3) => Mechanics::step_legged_3d_oct_impl_avx2::<6, 5, 3, 4, 8, 9>(
+                                a_anc, b_anc, c_anc, eb_a, eb_b, &mut lanes_ref, &mut scratch_ref.legged_pair, &mut raw_ref,
+                            ),
+                            (7, 6, 6, 4) => Mechanics::step_legged_3d_oct_impl_avx2::<7, 6, 4, 8, 9, 12>(
+                                a_anc, b_anc, c_anc, eb_a, eb_b, &mut lanes_ref, &mut scratch_ref.legged_pair, &mut raw_ref,
+                            ),
+                            (8, 7, 7, 5) => Mechanics::step_legged_3d_oct_impl_avx2::<8, 7, 5, 8, 10, 15>(
+                                a_anc, b_anc, c_anc, eb_a, eb_b, &mut lanes_ref, &mut scratch_ref.legged_pair, &mut raw_ref,
+                            ),
+                            _ => unreachable!(),
+                        }
+                    }
+                    let [rr_a, rr_b] = unsafe {
+                        let [a, b] = raw_ref;
+                        [a.assume_init(), b.assume_init()]
+                    };
+                    let (la_r, lb_r) = lanes_ref.split_at_mut(4);
+                    let (oa_r, ob_r) = out_ref.split_at_mut(4);
+                    let pc_a_arr = Mechanics::unpack_legged_pre_coms_cold(eb_a, &pc_a, &scratch_ref.legged_pair[0]);
+                    let pc_b_arr = Mechanics::unpack_legged_pre_coms_cold(eb_b, &pc_b, &scratch_ref.legged_pair[1]);
+                    Mechanics::commit_legged_quad_outputs(n0, eb_a, &pc_a_arr, rr_a, la_r, oa_r);
+                    Mechanics::commit_legged_quad_outputs(n0, eb_b, &pc_b_arr, rr_b, lb_r, ob_r);
+
+                    let mut out_opt = [([0.0; 3], None, 0.0, 0.0, 0.0); 8];
+                    let [o0, o1, o2, o3, o4, o5, o6, o7] = &mut init_opt;
+                    let mut lanes_opt = [
+                        (o0, &g_n, ph[0], amps[0], mus[0], 9.81, gzs[0]),
+                        (o1, &g_n, ph[1], amps[1], mus[1], 9.81, gzs[1]),
+                        (o2, &g_n, ph[2], amps[2], mus[2], 9.81, gzs[2]),
+                        (o3, &g_n, ph[3], amps[3], mus[3], 9.81, gzs[3]),
+                        (o4, &g_n, ph[4], amps[4], mus[4], 9.81, gzs[4]),
+                        (o5, &g_n, ph[5], amps[5], mus[5], 9.81, gzs[5]),
+                        (o6, &g_n, ph[6], amps[6], mus[6], 9.81, gzs[6]),
+                        (o7, &g_n, ph[7], amps[7], mus[7], 9.81, gzs[7]),
+                    ];
+                    Mechanics::step_legged_3d_oct_bounds_prevalidated_with_scratch_mode(
+                        &mut lanes_opt,
+                        &mut out_opt,
+                        &mut scratch_opt,
+                        true,
+                    );
+
+                    for l in 0..8 {
+                        for d in 0..3 {
+                            assert_eq!(out_opt[l].0[d].to_bits(), out_ref[l].0[d].to_bits(), "n={target_n} {mu_tag} t={tick} l={l} delta[{d}]");
+                        }
+                        assert_eq!(out_opt[l].1.map(f64::to_bits), out_ref[l].1.map(f64::to_bits), "n={target_n} {mu_tag} t={tick} l={l} heading");
+                        assert_eq!(out_opt[l].2.to_bits(), out_ref[l].2.to_bits(), "n={target_n} {mu_tag} t={tick} l={l} fwd");
+                        assert_eq!(out_opt[l].3.to_bits(), out_ref[l].3.to_bits(), "n={target_n} {mu_tag} t={tick} l={l} z_lo");
+                        assert_eq!(out_opt[l].4.to_bits(), out_ref[l].4.to_bits(), "n={target_n} {mu_tag} t={tick} l={l} z_hi");
+                        assert_eq!(init_opt[l].last_contact_normal_n.to_bits(), init_ref[l].last_contact_normal_n.to_bits(), "n={target_n} {mu_tag} t={tick} l={l} normal");
+                        for k in 0..target_n {
+                            for d in 0..3 {
+                                assert_eq!(init_opt[l].pos[k][d].to_bits(), init_ref[l].pos[k][d].to_bits(), "n={target_n} {mu_tag} t={tick} l={l} pos[{k}][{d}]");
+                                assert_eq!(init_opt[l].velocity[k][d].to_bits(), init_ref[l].velocity[k][d].to_bits(), "n={target_n} {mu_tag} t={tick} l={l} vel[{k}][{d}]");
+                            }
+                        }
+                    }
+                }
             }
         }
     }

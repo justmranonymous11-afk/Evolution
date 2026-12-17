@@ -48,6 +48,45 @@ pub struct FieldStepStats {
     pub pruned_strains: usize,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FieldUndoLog {
+    cells: Vec<(usize, [CellParticleSlot; MAX_CELL_STRAINS])>,
+    cd: Vec<(usize, i64)>,
+    total_mass: i64,
+    total_overflow_detritus: i64,
+    total_decayed_detritus: i64,
+    total_transported: i64,
+}
+
+impl FieldUndoLog {
+    #[inline]
+    pub(crate) fn begin(field: &ParticleField) -> Self {
+        Self {
+            cells: Vec::new(),
+            cd: Vec::new(),
+            total_mass: field.total_mass,
+            total_overflow_detritus: field.total_overflow_detritus,
+            total_decayed_detritus: field.total_decayed_detritus,
+            total_transported: field.total_transported,
+        }
+    }
+
+    pub(crate) fn rollback(&self, field: &mut ParticleField, mut cd_out: Option<&mut [i64]>) {
+        for &(cell, slots) in self.cells.iter().rev() {
+            field.cells[cell] = slots;
+        }
+        if let Some(cd) = cd_out.as_deref_mut() {
+            for &(cell, prev) in self.cd.iter().rev() {
+                cd[cell] = prev;
+            }
+        }
+        field.total_mass = self.total_mass;
+        field.total_overflow_detritus = self.total_overflow_detritus;
+        field.total_decayed_detritus = self.total_decayed_detritus;
+        field.total_transported = self.total_transported;
+    }
+}
+
 /// Conserved spatial free-particle field across all geodesic cells.
 ///
 /// Every micromole stored in `cells` is accounted for in `Pool::Particles` (`Species::Organic`).
@@ -183,7 +222,21 @@ impl ParticleField {
         strain_id: u32,
         mass_umol: i64,
         ledger: &mut Ledger,
+        arena: Option<&mut A>,
+    ) -> Result<i64, &'static str> {
+        self.deposit_particles_with_undo(cell, strain_id, mass_umol, ledger, arena, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn deposit_particles_with_undo<A: StrainArenaAccess>(
+        &mut self,
+        cell: usize,
+        strain_id: u32,
+        mass_umol: i64,
+        ledger: &mut Ledger,
         mut arena: Option<&mut A>,
+        mut undo: Option<&mut FieldUndoLog>,
+        mut arena_masses: Option<&mut Vec<(u32, i64)>>,
     ) -> Result<i64, &'static str> {
         if mass_umol == 0 {
             return Ok(0);
@@ -200,8 +253,8 @@ impl ParticleField {
         let slots = &mut self.cells[cell];
 
         // Case A: Strain already occupies a slot in this cell.
-        if let Some(slot) = slots.iter_mut().find(|s| s.strain_id == strain_id) {
-            let next_slot = slot
+        if let Some(pos) = slots.iter().position(|s| s.strain_id == strain_id) {
+            let next_slot = slots[pos]
                 .mass_umol
                 .checked_add(mass_umol)
                 .ok_or("particle slot overflow")?;
@@ -209,9 +262,15 @@ impl ParticleField {
                 .total_mass
                 .checked_add(mass_umol)
                 .ok_or("particle field mass overflow")?;
-            slot.mass_umol = next_slot;
+            if let Some(u) = undo.as_deref_mut() {
+                u.cells.push((cell, *slots));
+            }
+            slots[pos].mass_umol = next_slot;
             self.total_mass = next_total;
             if let Some(a) = arena.as_deref_mut() {
+                if let (Some(am), Some(s)) = (arena_masses.as_deref_mut(), a.get(strain_id)) {
+                    am.push((strain_id, s.field_mass));
+                }
                 a.access_add_field_mass(strain_id, mass_umol);
             }
             Self::sort_cell_slots(slots);
@@ -219,17 +278,23 @@ impl ParticleField {
         }
 
         // Case B: An empty slot is available.
-        if let Some(slot) = slots.iter_mut().find(|s| s.strain_id == 0) {
+        if let Some(pos) = slots.iter().position(|s| s.strain_id == 0) {
             let next_total = self
                 .total_mass
                 .checked_add(mass_umol)
                 .ok_or("particle field mass overflow")?;
-            *slot = CellParticleSlot {
+            if let Some(u) = undo.as_deref_mut() {
+                u.cells.push((cell, *slots));
+            }
+            slots[pos] = CellParticleSlot {
                 strain_id,
                 mass_umol,
             };
             self.total_mass = next_total;
             if let Some(a) = arena.as_deref_mut() {
+                if let (Some(am), Some(s)) = (arena_masses.as_deref_mut(), a.get(strain_id)) {
+                    am.push((strain_id, s.field_mass));
+                }
                 a.access_add_field_mass(strain_id, mass_umol);
             }
             Self::sort_cell_slots(slots);
@@ -261,9 +326,20 @@ impl ParticleField {
                 .checked_add(evicted.mass_umol)
                 .ok_or("overflow detritus counter overflow")?;
             ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, evicted.mass_umol)?;
+            if let Some(u) = undo.as_deref_mut() {
+                u.cells.push((cell, *slots));
+            }
             self.total_mass = next_total;
             self.total_overflow_detritus = next_ov;
             if let Some(a) = arena.as_deref_mut() {
+                if let Some(am) = arena_masses.as_deref_mut() {
+                    if let Some(s_ev) = a.get(evicted.strain_id) {
+                        am.push((evicted.strain_id, s_ev.field_mass));
+                    }
+                    if let Some(s_in) = a.get(strain_id) {
+                        am.push((strain_id, s_in.field_mass));
+                    }
+                }
                 a.access_add_field_mass(evicted.strain_id, -evicted.mass_umol);
                 a.access_add_field_mass(strain_id, mass_umol);
             }
@@ -332,26 +408,43 @@ impl ParticleField {
         cell: usize,
         strain_id: u32,
         max_mass: i64,
+        arena: Option<&mut A>,
+    ) -> i64 {
+        self.withdraw_particles_with_undo(cell, strain_id, max_mass, arena, None, None)
+    }
+
+    fn withdraw_particles_with_undo<A: StrainArenaAccess>(
+        &mut self,
+        cell: usize,
+        strain_id: u32,
+        max_mass: i64,
         mut arena: Option<&mut A>,
+        mut undo: Option<&mut FieldUndoLog>,
+        mut arena_masses: Option<&mut Vec<(u32, i64)>>,
     ) -> i64 {
         if max_mass <= 0 || strain_id == 0 || cell >= self.cells.len() {
             return 0;
         }
         let slots = &mut self.cells[cell];
         let mut taken = 0i64;
-        for slot in slots.iter_mut() {
-            if slot.strain_id == strain_id {
-                taken = max_mass.min(slot.mass_umol);
-                slot.mass_umol -= taken;
-                if slot.mass_umol == 0 {
-                    slot.strain_id = 0;
+        if let Some(pos) = slots.iter().position(|s| s.strain_id == strain_id) {
+            taken = max_mass.min(slots[pos].mass_umol);
+            if taken > 0 {
+                if let Some(u) = undo.as_deref_mut() {
+                    u.cells.push((cell, *slots));
                 }
-                break;
+                slots[pos].mass_umol -= taken;
+                if slots[pos].mass_umol == 0 {
+                    slots[pos].strain_id = 0;
+                }
             }
         }
         if taken > 0 {
             self.total_mass -= taken;
             if let Some(a) = arena.as_deref_mut() {
+                if let (Some(am), Some(s)) = (arena_masses.as_deref_mut(), a.get(strain_id)) {
+                    am.push((strain_id, s.field_mass));
+                }
                 a.access_add_field_mass(strain_id, -taken);
             }
             Self::sort_cell_slots(slots);
@@ -412,6 +505,48 @@ impl ParticleField {
     where
         F: Fn(usize, usize) -> f64,
     {
+        let mut undo = FieldUndoLog::begin(self);
+        let ledger_backup = ledger.clone();
+        let arena_backup = arena.as_deref().map(|a| a.snapshot_arena());
+        match self.transport_spatial_with_undo(
+            neighbors,
+            diffusivity,
+            advect_bias,
+            ledger,
+            arena.as_deref_mut(),
+            cell_detritus_deltas.as_deref_mut(),
+            &mut undo,
+            None,
+            false,
+        ) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                undo.rollback(self, cell_detritus_deltas);
+                *ledger = ledger_backup;
+                if let (Some(a), Some(ab)) = (arena, arena_backup) {
+                    a.restore_arena(ab);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn transport_spatial_with_undo<F, A: StrainArenaAccess>(
+        &mut self,
+        neighbors: &[Vec<usize>],
+        diffusivity: f64,
+        advect_bias: F,
+        ledger: &mut Ledger,
+        mut arena: Option<&mut A>,
+        mut cell_detritus_deltas: Option<&mut [i64]>,
+        undo: &mut FieldUndoLog,
+        mut arena_masses: Option<&mut Vec<(u32, i64)>>,
+        sym_neighbors: bool,
+    ) -> Result<(i64, i64), &'static str>
+    where
+        F: Fn(usize, usize) -> f64,
+    {
         let n = self.cells.len();
         if neighbors.len() < n {
             return Err("neighbor table smaller than particle field");
@@ -427,62 +562,115 @@ impl ParticleField {
 
         // Phase 0: Compute antisymmetric edge transfers `(from, to, strain_id, flux)` on `i < j`.
         let mut transfers: Vec<(usize, usize, u32, i64)> = Vec::new();
-        for i in 0..n {
-            let i_empty = self.cells[i][0].mass_umol == 0;
-            for &j in &neighbors[i] {
-                if j >= n || i >= j {
-                    continue;
+        let mut eval_edge = |i: usize, j: usize| {
+            // Collect unique active strain IDs present in either endpoint (at most 16).
+            let mut union_ids = [0u32; MAX_CELL_STRAINS * 2];
+            let mut ulen = 0usize;
+            for s in &self.cells[i] {
+                if s.strain_id != 0 {
+                    union_ids[ulen] = s.strain_id;
+                    ulen += 1;
                 }
-                if i_empty && self.cells[j][0].mass_umol == 0 {
-                    continue;
+            }
+            for s in &self.cells[j] {
+                if s.strain_id != 0 && !union_ids[..ulen].contains(&s.strain_id) {
+                    union_ids[ulen] = s.strain_id;
+                    ulen += 1;
                 }
+            }
+            union_ids[..ulen].sort_unstable();
 
-                // Collect unique active strain IDs present in either endpoint (at most 16).
-                let mut union_ids = [0u32; MAX_CELL_STRAINS * 2];
-                let mut ulen = 0usize;
-                for s in &self.cells[i] {
-                    if s.strain_id != 0 {
-                        union_ids[ulen] = s.strain_id;
-                        ulen += 1;
-                    }
-                }
-                for s in &self.cells[j] {
-                    if s.strain_id != 0 && !union_ids[..ulen].contains(&s.strain_id) {
-                        union_ids[ulen] = s.strain_id;
-                        ulen += 1;
-                    }
-                }
-                union_ids[..ulen].sort_unstable();
+            let max_deg = neighbors[i].len().max(neighbors[j].len()).max(1) as f64;
+            let rate = if diffusivity.is_finite() {
+                diffusivity.clamp(0.0, 0.35 / max_deg)
+            } else {
+                0.0
+            };
+            let raw_bias = advect_bias(i, j);
+            let bias = if raw_bias.is_finite() {
+                raw_bias.clamp(-0.10 / max_deg, 0.10 / max_deg)
+            } else {
+                0.0
+            };
 
-                let max_deg = neighbors[i].len().max(neighbors[j].len()).max(1) as f64;
-                let rate = if diffusivity.is_finite() {
-                    diffusivity.clamp(0.0, 0.35 / max_deg)
+            for &sid in &union_ids[..ulen] {
+                let m_i = self.strain_mass_in_cell(i, sid);
+                let m_j = self.strain_mass_in_cell(j, sid);
+                let diff_f = rate * (m_i as f64 - m_j as f64);
+                let adv_f = if bias >= 0.0 {
+                    bias * (m_i as f64)
                 } else {
-                    0.0
+                    bias * (m_j as f64)
                 };
-                let raw_bias = advect_bias(i, j);
-                let bias = if raw_bias.is_finite() {
-                    raw_bias.clamp(-0.10 / max_deg, 0.10 / max_deg)
-                } else {
-                    0.0
-                };
+                // `trunc(-x) == -trunc(x)` guarantees exact antisymmetry F_ij = -F_ji.
+                let f_ij = libm::trunc(diff_f + adv_f) as i64;
+                if f_ij > 0 {
+                    transfers.push((i, j, sid, f_ij));
+                } else if f_ij < 0 {
+                    transfers.push((j, i, sid, -f_ij));
+                }
+            }
+        };
 
-                for &sid in &union_ids[..ulen] {
-                    let m_i = self.strain_mass_in_cell(i, sid);
-                    let m_j = self.strain_mass_in_cell(j, sid);
-                    let diff_f = rate * (m_i as f64 - m_j as f64);
-                    let adv_f = if bias >= 0.0 {
-                        bias * (m_i as f64)
-                    } else {
-                        bias * (m_j as f64)
-                    };
-                    // `trunc(-x) == -trunc(x)` guarantees exact antisymmetry F_ij = -F_ji.
-                    let f_ij = libm::trunc(diff_f + adv_f) as i64;
-                    if f_ij > 0 {
-                        transfers.push((i, j, sid, f_ij));
-                    } else if f_ij < 0 {
-                        transfers.push((j, i, sid, -f_ij));
+        let mut active_cells: Vec<usize> = Vec::new();
+        if sym_neighbors {
+            for (c, slots) in self.cells.iter().enumerate() {
+                if slots[0].mass_umol != 0 {
+                    active_cells.push(c);
+                }
+            }
+        }
+        if sym_neighbors && active_cells.len().saturating_mul(16) < n {
+            let mut cand_edges: Vec<(u32, u32, u32)> = Vec::new();
+            for &c in &active_cells {
+                for (k, &nbr) in neighbors[c].iter().enumerate() {
+                    if nbr >= n {
+                        continue;
                     }
+                    if c < nbr {
+                        cand_edges.push((c as u32, k as u32, nbr as u32));
+                    } else if nbr < c && self.cells[nbr][0].mass_umol == 0 {
+                        for (pos, &rn) in neighbors[nbr].iter().enumerate() {
+                            if rn == c {
+                                cand_edges.push((nbr as u32, pos as u32, c as u32));
+                            }
+                        }
+                    }
+                }
+            }
+            cand_edges.sort_unstable();
+            cand_edges.dedup();
+            #[cfg(debug_assertions)]
+            {
+                let mut dense_edges: Vec<(u32, u32, u32)> = Vec::new();
+                for i in 0..n {
+                    let i_empty = self.cells[i][0].mass_umol == 0;
+                    for (k, &j) in neighbors[i].iter().enumerate() {
+                        if j >= n || i >= j {
+                            continue;
+                        }
+                        if i_empty && self.cells[j][0].mass_umol == 0 {
+                            continue;
+                        }
+                        dense_edges.push((i as u32, k as u32, j as u32));
+                    }
+                }
+                debug_assert_eq!(cand_edges, dense_edges);
+            }
+            for &(u, _, v) in &cand_edges {
+                eval_edge(u as usize, v as usize);
+            }
+        } else {
+            for i in 0..n {
+                let i_empty = self.cells[i][0].mass_umol == 0;
+                for &j in &neighbors[i] {
+                    if j >= n || i >= j {
+                        continue;
+                    }
+                    if i_empty && self.cells[j][0].mass_umol == 0 {
+                        continue;
+                    }
+                    eval_edge(i, j);
                 }
             }
         }
@@ -491,84 +679,67 @@ impl ParticleField {
             return Ok((0, 0));
         }
 
-        let cells_backup = self.cells.clone();
-        let total_mass_backup = self.total_mass;
-        let total_ov_backup = self.total_overflow_detritus;
-        let ledger_backup = ledger.clone();
-        let arena_backup = arena.as_deref().map(|a| a.snapshot_arena());
-        let cd_backup = cell_detritus_deltas.as_deref().map(|s| s.to_vec());
-
-        let res: Result<(i64, i64), &'static str> = (|| {
-            // Phase 1: Withdraw all outflows cleanly; record exact withdrawn amounts as inflows.
-            let mut inflows: Vec<(usize, u32, i64)> = Vec::with_capacity(transfers.len());
-            let mut transported = 0i64;
-            for (from, to, sid, f) in transfers {
-                let taken = self.withdraw_particles_with_access(from, sid, f, arena.as_deref_mut());
-                if taken > 0 {
-                    inflows.push((to, sid, taken));
-                    transported = transported
-                        .checked_add(taken)
-                        .ok_or("particle transport total overflow")?;
-                }
-            }
-
-            // Phase 2: Sort & coalesce inflows by `(cell, strain_id)` for deterministic deposition.
-            inflows.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            let mut overflow = 0i64;
-            let mut idx = 0usize;
-            while idx < inflows.len() {
-                let (cell, sid, mut sum_mass) = inflows[idx];
-                idx += 1;
-                while idx < inflows.len() && inflows[idx].0 == cell && inflows[idx].1 == sid {
-                    sum_mass = sum_mass
-                        .checked_add(inflows[idx].2)
-                        .ok_or("particle inflow mass overflow")?;
-                    idx += 1;
-                }
-                let ov = self.deposit_particles_with_access(
-                    cell,
-                    sid,
-                    sum_mass,
-                    ledger,
-                    arena.as_deref_mut(),
-                )?;
-                if ov > 0 {
-                    overflow = overflow
-                        .checked_add(ov)
-                        .ok_or("particle transport overflow sum")?;
-                    if let Some(cd) = cell_detritus_deltas.as_deref_mut() {
-                        cd[cell] = cd[cell]
-                            .checked_add(ov)
-                            .ok_or("cell detritus delta overflow")?;
-                    }
-                }
-            }
-            let _next_transported = self
-                .total_transported
-                .checked_add(transported)
-                .ok_or("particle transport counter overflow")?;
-            Ok((transported, overflow))
-        })();
-
-        match res {
-            Ok((transported, overflow)) => {
-                self.total_transported += transported;
-                Ok((transported, overflow))
-            }
-            Err(e) => {
-                self.cells = cells_backup;
-                self.total_mass = total_mass_backup;
-                self.total_overflow_detritus = total_ov_backup;
-                *ledger = ledger_backup;
-                if let (Some(a), Some(ab)) = (arena.as_deref_mut(), arena_backup) {
-                    a.restore_arena(ab);
-                }
-                if let (Some(cd), Some(cdb)) = (cell_detritus_deltas.as_deref_mut(), cd_backup) {
-                    cd.copy_from_slice(&cdb);
-                }
-                Err(e)
+        // Phase 1: Withdraw all outflows cleanly; record exact withdrawn amounts as inflows.
+        let mut inflows: Vec<(usize, u32, i64)> = Vec::with_capacity(transfers.len());
+        let mut transported = 0i64;
+        for (from, to, sid, f) in transfers {
+            let taken = self.withdraw_particles_with_undo(
+                from,
+                sid,
+                f,
+                arena.as_deref_mut(),
+                Some(undo),
+                arena_masses.as_deref_mut(),
+            );
+            if taken > 0 {
+                inflows.push((to, sid, taken));
+                transported = transported
+                    .checked_add(taken)
+                    .ok_or("particle transport total overflow")?;
             }
         }
+
+        // Phase 2: Sort & coalesce inflows by `(cell, strain_id)` for deterministic deposition.
+        inflows.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut overflow = 0i64;
+        let mut idx = 0usize;
+        while idx < inflows.len() {
+            let (cell, sid, mut sum_mass) = inflows[idx];
+            idx += 1;
+            while idx < inflows.len() && inflows[idx].0 == cell && inflows[idx].1 == sid {
+                sum_mass = sum_mass
+                    .checked_add(inflows[idx].2)
+                    .ok_or("particle inflow mass overflow")?;
+                idx += 1;
+            }
+            let ov = self.deposit_particles_with_undo(
+                cell,
+                sid,
+                sum_mass,
+                ledger,
+                arena.as_deref_mut(),
+                Some(undo),
+                arena_masses.as_deref_mut(),
+            )?;
+            if ov > 0 {
+                overflow = overflow
+                    .checked_add(ov)
+                    .ok_or("particle transport overflow sum")?;
+                if let Some(cd) = cell_detritus_deltas.as_deref_mut() {
+                    let next_cd = cd[cell]
+                        .checked_add(ov)
+                        .ok_or("cell detritus delta overflow")?;
+                    undo.cd.push((cell, cd[cell]));
+                    cd[cell] = next_cd;
+                }
+            }
+        }
+        let next_transported = self
+            .total_transported
+            .checked_add(transported)
+            .ok_or("particle transport counter overflow")?;
+        self.total_transported = next_transported;
+        Ok((transported, overflow))
     }
 
     /// Applies physical UV inactivation and thermal denaturation across all active cells,
@@ -610,8 +781,23 @@ impl ParticleField {
         tick: u64,
         cell_env: &[CellParticleEnv],
         ledger: &mut Ledger,
+        arena: Option<&mut A>,
+        cell_detritus_deltas: Option<&mut [i64]>,
+    ) -> Result<i64, &'static str> {
+        self.decay_spatial_with_undo(seed, tick, cell_env, ledger, arena, cell_detritus_deltas, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decay_spatial_with_undo<A: StrainArenaAccess>(
+        &mut self,
+        seed: u64,
+        tick: u64,
+        cell_env: &[CellParticleEnv],
+        ledger: &mut Ledger,
         mut arena: Option<&mut A>,
         mut cell_detritus_deltas: Option<&mut [i64]>,
+        mut undo: Option<&mut FieldUndoLog>,
+        mut arena_masses: Option<&mut Vec<(u32, i64)>>,
     ) -> Result<i64, &'static str> {
         let n = self.cells.len();
         if let Some(cd) = cell_detritus_deltas.as_deref() {
@@ -700,6 +886,16 @@ impl ParticleField {
                 .checked_add(total_i64)
                 .ok_or("decayed detritus counter overflow")?;
             ledger.transfer(Pool::Particles, Pool::Detritus, Species::Organic, total_i64)?;
+            if let Some(u) = undo.as_deref_mut() {
+                for &(cell, _) in &cell_totals {
+                    u.cells.push((cell, self.cells[cell]));
+                }
+                if let Some(cd) = cell_detritus_deltas.as_deref() {
+                    for &(cell, _) in &cell_totals {
+                        u.cd.push((cell, cd[cell]));
+                    }
+                }
+            }
             for (cell, slot_idx, sid, dec) in pending {
                 let slot = &mut self.cells[cell][slot_idx];
                 slot.mass_umol -= dec;
@@ -707,6 +903,9 @@ impl ParticleField {
                     slot.strain_id = 0;
                 }
                 if let Some(a) = arena.as_deref_mut() {
+                    if let (Some(am), Some(s)) = (arena_masses.as_deref_mut(), a.get(sid)) {
+                        am.push((sid, s.field_mass));
+                    }
                     a.access_add_field_mass(sid, -dec);
                 }
             }

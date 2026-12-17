@@ -1322,6 +1322,7 @@ mod tests {
                 senescence_load_ppm: o.senescence_load_ppm(),
                 senescence_rem: o.senescence_rem(),
                 last_senescence_tick: w.tick,
+                dismantled_struct_c: 0,
             });
         }
         w.last_registered_host_id = w.life.organisms.iter().map(|o| o.id).max().unwrap_or(0);
