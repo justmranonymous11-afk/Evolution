@@ -4242,4 +4242,92 @@ mod tests {
         assert_eq!(led_sym, led_snap, "Ledger must roll back bit-identically");
         assert_eq!(det_sym, det_snap, "detritus deltas must roll back bit-identically");
     }
+
+    #[test]
+    fn p05_capacity_refusal_breakdown_and_reset_telemetry() {
+        let mut arena = StrainArena::new();
+        let host_g = protocol::Genome::default();
+
+        let r = arena
+            .try_insert_excised(1, 0x1111, 0x2222, [None, None])
+            .unwrap()
+            .expect("root excised strain");
+        let c_host = arena
+            .try_mutate_daughter(9, 2, 2, r, &host_g, false, 0.0, 1)
+            .unwrap();
+        arena.inc_active_hosts(c_host);
+
+        let c_field = arena
+            .try_mutate_daughter(9, 3, 3, r, &host_g, false, 0.0, 2)
+            .unwrap();
+        arena.add_field_mass(c_field, 10);
+
+        let c_both = arena
+            .try_mutate_daughter(9, 4, 4, r, &host_g, false, 0.0, 3)
+            .unwrap();
+        arena.inc_active_hosts(c_both);
+        arena.add_field_mass(c_both, 10);
+
+        let c_rem = arena
+            .try_insert_excised(5, 0x3333, 0x4444, [None, None])
+            .unwrap()
+            .expect("removable leaf strain");
+
+        let b0 = arena.occupancy_breakdown();
+        assert_eq!(b0.resident, 5);
+        assert_eq!(b0.extant, 3);
+        assert_eq!(b0.extant_host_only, 1);
+        assert_eq!(b0.extant_field_only, 1);
+        assert_eq!(b0.extant_both, 1);
+        assert_eq!(b0.mrca_extinct, 1);
+        assert_eq!(b0.removable_extinct, 1);
+
+        // Turn c_rem extant and fill to STRAIN_CAP with non-prunable extant strains.
+        arena.add_field_mass(c_rem, 5);
+        while arena.active_count() < STRAIN_CAP {
+            let k = arena.active_count() as u64;
+            let sid = arena
+                .try_insert_excised(100 + k, 0x5555 ^ k, 0x6666 ^ k, [None, None])
+                .unwrap()
+                .expect("capacity before STRAIN_CAP");
+            if k % 2 == 0 {
+                arena.inc_active_hosts(sid);
+            } else {
+                arena.add_field_mass(sid, 1);
+            }
+        }
+        let b_full = arena.occupancy_breakdown();
+        assert_eq!(b_full.resident, STRAIN_CAP);
+        assert_eq!(b_full.removable_extinct, 0);
+        assert_eq!(b_full.mrca_extinct, 1);
+
+        assert_eq!(arena.try_insert_excised(777, 0xAAAA, 0xBBBB, [None, None]).unwrap(), None);
+        assert_eq!(arena.first_refusal_tick, Some(777));
+        assert_eq!(arena.last_refusal_tick, 777);
+        assert_eq!(arena.total_capacity_refusals(), 1);
+
+        assert_eq!(arena.try_insert_excised(888, 0xCCCC, 0xDDDD, [None, None]).unwrap(), None);
+        assert_eq!(arena.first_refusal_tick, Some(777), "first_refusal_tick must preserve initial refusal");
+        assert_eq!(arena.last_refusal_tick, 888);
+        assert_eq!(arena.total_capacity_refusals(), 2);
+        assert_eq!(arena.last_refusal_resident, b_full.resident);
+        assert_eq!(arena.last_refusal_extant, b_full.extant);
+        assert_eq!(arena.last_refusal_extant_host_only, b_full.extant_host_only);
+        assert_eq!(arena.last_refusal_extant_field_only, b_full.extant_field_only);
+        assert_eq!(arena.last_refusal_extant_both, b_full.extant_both);
+        assert_eq!(arena.last_refusal_mrca_extinct, b_full.mrca_extinct);
+        assert_eq!(arena.last_refusal_removable_extinct, b_full.removable_extinct);
+
+        arena.reset_refusal_telemetry();
+        assert_eq!(arena.first_refusal_tick, None);
+        assert_eq!(arena.last_refusal_tick, 0);
+        assert_eq!(arena.total_capacity_refusals(), 0);
+        assert_eq!(arena.last_refusal_resident, 0);
+        assert_eq!(arena.last_refusal_extant, 0);
+        assert_eq!(arena.last_refusal_extant_host_only, 0);
+        assert_eq!(arena.last_refusal_extant_field_only, 0);
+        assert_eq!(arena.last_refusal_extant_both, 0);
+        assert_eq!(arena.last_refusal_mrca_extinct, 0);
+        assert_eq!(arena.last_refusal_removable_extinct, 0);
+    }
 }

@@ -78,6 +78,10 @@ pub const CD_PAR: f64 = 0.08;
 pub const CD_PERP: f64 = 2.0;
 /// Hinge XPBD compliance (rad/N·m equivalent); small = stiff musculoskeletal joint.
 const HINGE_COMPLIANCE: f64 = 1.0e-6;
+/// Hydrostatic/structural edge axial XPBD compliance (m/N equivalent).
+const HYDRO_LEN_COMPLIANCE: f64 = 1.0e-7;
+/// Coupled cross-strut XPBD compliance (m/N equivalent).
+const STRUT_COMPLIANCE: f64 = 5.0e-6;
 /// Upper bound on hinge triplets: `(MAX_NODES - 1)` chain triplets + `(MAX_NODES - 2)` hub pairs.
 const MAX_HINGES: usize = 2 * MAX_NODES;
 
@@ -712,6 +716,61 @@ pub struct GroundedStepAudit {
     pub coss_antipode_chord_rows: u64,
     pub coss_none_events: u64,
     pub hd_fallback_dropped_zero_inv_d: u64,
+    pub param_work_pos_j: f64,
+    pub param_work_net_j: f64,
+    pub substep_work_pos_j: f64,
+    pub substep_work_net_j: f64,
+    pub nonfinite_work_events: u64,
+}
+
+/// Parametric target work & energetic budget enforcement outcome returned by
+/// `Mechanics::prepare_and_audit_cpg_targets`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TargetBudgetAudit {
+    pub clamped: bool,
+    pub work_pos_j: f64,
+    pub work_net_j: f64,
+    pub nonfinite: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PersistentWorkSnapshot {
+    prev_hinge_u_j: [f64; MAX_HINGES],
+    prev_hydro_u_j: [f64; MAX_NODES],
+    prev_twist_u_j: Vec<f64>,
+    prev_strut_u_j: Vec<f64>,
+}
+
+#[derive(Clone, Debug)]
+struct ActuatorEnergyState {
+    cache_key: CacheKey,
+    prev_hinge_target: [f64; MAX_HINGES],
+    prev_hydro_target: [f64; MAX_NODES],
+    has_precomputed_targets: bool,
+    use_precomputed_hydro: bool,
+    precomputed_hydro_target: [f64; MAX_NODES],
+    prev_hinge_u_j: [f64; MAX_HINGES],
+    prev_hydro_u_j: [f64; MAX_NODES],
+    prev_twist_u_j: Vec<f64>,
+    prev_strut_u_j: Vec<f64>,
+}
+
+impl ActuatorEnergyState {
+    fn snapshot_work(&self) -> PersistentWorkSnapshot {
+        PersistentWorkSnapshot {
+            prev_hinge_u_j: self.prev_hinge_u_j,
+            prev_hydro_u_j: self.prev_hydro_u_j,
+            prev_twist_u_j: self.prev_twist_u_j.clone(),
+            prev_strut_u_j: self.prev_strut_u_j.clone(),
+        }
+    }
+
+    fn restore_work(&mut self, snap: PersistentWorkSnapshot) {
+        self.prev_hinge_u_j = snap.prev_hinge_u_j;
+        self.prev_hydro_u_j = snap.prev_hydro_u_j;
+        self.prev_twist_u_j = snap.prev_twist_u_j;
+        self.prev_strut_u_j = snap.prev_strut_u_j;
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -778,6 +837,7 @@ struct LinPair {
     wv: [f64; 3],
     inv_d: f64,
     is_jac: bool,
+    src_idx: u16,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -796,6 +856,7 @@ struct LinHinge3 {
     inv_d: f64,
     lam_cap: f64,
     is_jac: bool,
+    src_idx: u16,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -838,23 +899,26 @@ enum LinHingeOp {
     H5Pair {
         len: u8,
         nodes: [u8; 5],
-        comp: f64,
         is_jac: bool,
+        src_idx: u8,
+        comp: f64,
         row1: LinRow5,
         row2: LinRow5,
     },
     H5Single {
         len: u8,
         nodes: [u8; 5],
-        comp: f64,
         is_jac: bool,
+        src_idx: u8,
+        comp: f64,
         row: LinRow5,
     },
     H5Triplet {
         len: u8,
         nodes: [u8; 5],
-        comp: f64,
         is_jac: bool,
+        src_idx: u8,
+        comp: f64,
         rows: [LinRow5; 3],
     },
     CosseratPair {
@@ -862,6 +926,7 @@ enum LinHingeOp {
         e_idx: usize,
         comp: f64,
         is_jac: bool,
+        src_idx: u8,
         row1: LinCosseratRow,
         row2: LinCosseratRow,
     },
@@ -870,6 +935,7 @@ enum LinHingeOp {
         e_idx: usize,
         comp: f64,
         is_jac: bool,
+        src_idx: u8,
         rows: [LinCosseratRow; 3],
     },
     CosseratTwist {
@@ -878,6 +944,7 @@ enum LinHingeOp {
         e_out: usize,
         comp: f64,
         is_jac: bool,
+        src_idx: u8,
         row: LinTwistRow,
     },
 }
@@ -3323,6 +3390,468 @@ fn compute_cosserat_target_basis(hr: &CosseratHingeRest, target: f64) -> HdTarge
     compute_target_basis_loc(hr.vh_loc, hr.nb_loc, hr.phi_rest, target)
 }
 
+#[derive(Clone, Copy, Debug)]
+enum HingePotentialEval {
+    Value(f64),
+    Singular,
+    NonFinite,
+}
+
+#[inline(always)]
+fn hot_node_inv_m(hot_nodes: &[HotNode], idx: usize) -> f64 {
+    1.0 / hot_nodes[idx].mi.max(1e-18)
+}
+
+#[inline(always)]
+fn xpbd_row_energy_j(c: f64, alpha: f64, w: f64) -> f64 {
+    const H: f64 = DT / (N_SUB as f64);
+    const H2: f64 = H * H;
+    let denom = alpha + H2 * w;
+    if denom > 0.0 && denom.is_finite() && c.is_finite() {
+        0.5 * (c * c) / denom
+    } else {
+        f64::NAN
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_hinge_potential_j(
+    pos: &[[f64; 3]],
+    hot_nodes: &[HotNode],
+    hh: &HotHinge,
+    hm: &HingeMeta,
+    hf: &HdFrame,
+    coss_geom: Option<&CosseratGeom>,
+    coss_state: Option<&CosseratState>,
+    idx: usize,
+    use_planar_motor: bool,
+    plane_n: [f64; 3],
+    body_rot: &Mat3,
+    target: f64,
+) -> HingePotentialEval {
+    if !target.is_finite() {
+        return HingePotentialEval::NonFinite;
+    }
+    let (a, b, c) = (usize::from(hh.a), usize::from(hh.b), usize::from(hh.c));
+    if a >= pos.len()
+        || b >= pos.len()
+        || c >= pos.len()
+        || a >= hot_nodes.len()
+        || b >= hot_nodes.len()
+        || c >= hot_nodes.len()
+    {
+        return HingePotentialEval::Singular;
+    }
+    let pa = pos[a];
+    let pb = pos[b];
+    let pc = pos[c];
+    if !(pa[0].is_finite()
+        && pa[1].is_finite()
+        && pa[2].is_finite()
+        && pb[0].is_finite()
+        && pb[1].is_finite()
+        && pb[2].is_finite()
+        && pc[0].is_finite()
+        && pc[1].is_finite()
+        && pc[2].is_finite())
+    {
+        return HingePotentialEval::NonFinite;
+    }
+    let alpha_h = if hh.is_root_ring {
+        4.0 * HINGE_COMPLIANCE
+    } else {
+        HINGE_COMPLIANCE
+    };
+    let u = sub3(pa, pb);
+    let v = sub3(pc, pb);
+    let u2 = dot3(u, u);
+    let v2 = dot3(v, v);
+    let in_plane = if use_planar_motor
+        && !hh.unsigned_3d
+        && coss_state.is_none()
+        && !hf.well_supported()
+    {
+        u2 >= 1e-24 && v2 >= 1e-24 && is_hinge_in_plane(u, v, u2, v2, plane_n)
+    } else {
+        false
+    };
+    let n_active = if hh.unsigned_3d {
+        hh.n_active
+    } else {
+        mat3_mul_vec(body_rot, hm.n_ref)
+    };
+    let eval_hd = |hd: &HdFrame| -> Option<HingePotentialEval> {
+        let (d1, d2) = (usize::from(hd.d1), usize::from(hd.d2));
+        if d1 >= pos.len() || d2 >= pos.len() {
+            return Some(HingePotentialEval::Singular);
+        }
+        let pd1 = pos[d1];
+        let pd2 = pos[d2];
+        if !(pd1[0].is_finite()
+            && pd1[1].is_finite()
+            && pd1[2].is_finite()
+            && pd2[0].is_finite()
+            && pd2[1].is_finite()
+            && pd2[2].is_finite())
+        {
+            return Some(HingePotentialEval::NonFinite);
+        }
+        let len = usize::from(hf.dedup_len).min(5);
+        for &ni in &hf.dedup_idx[..len] {
+            if usize::from(ni) >= hot_nodes.len() {
+                return Some(HingePotentialEval::Singular);
+            }
+        }
+        let row5_w = |g: &[[f64; 3]; 5]| -> f64 {
+            let mut w = 0.0;
+            for k in 0..len {
+                let ni = usize::from(hf.dedup_idx[k]);
+                w += hot_node_inv_m(hot_nodes, ni) * dot3(g[k], g[k]);
+            }
+            w
+        };
+        let basis = compute_hd_target_basis(hd, target);
+        match eval_hd_hinge_op(pos, a, b, c, hd, &basis) {
+            HdHingeEval::Pair { c1, g1, c2, g2 } => {
+                let pot = xpbd_row_energy_j(c1, alpha_h, row5_w(&g1))
+                    + xpbd_row_energy_j(c2, alpha_h, row5_w(&g2));
+                Some(if pot.is_finite() {
+                    HingePotentialEval::Value(pot)
+                } else {
+                    HingePotentialEval::NonFinite
+                })
+            }
+            HdHingeEval::AntipodeChord { c: cc, g } => {
+                let pot = xpbd_row_energy_j(cc[0], alpha_h, row5_w(&g[0]))
+                    + xpbd_row_energy_j(cc[1], alpha_h, row5_w(&g[1]))
+                    + xpbd_row_energy_j(cc[2], alpha_h, row5_w(&g[2]));
+                Some(if pot.is_finite() {
+                    HingePotentialEval::Value(pot)
+                } else {
+                    HingePotentialEval::NonFinite
+                })
+            }
+            HdHingeEval::BlendedSingle { c: cs, g } => {
+                let pot = xpbd_row_energy_j(cs, alpha_h, row5_w(&g));
+                Some(if pot.is_finite() {
+                    HingePotentialEval::Value(pot)
+                } else {
+                    HingePotentialEval::NonFinite
+                })
+            }
+            HdHingeEval::Zero { guarded: true } => {
+                if u2 >= 1e-24 && v2 >= 1e-24 && u2.is_finite() && v2.is_finite() {
+                    Some(HingePotentialEval::Value(0.0))
+                } else {
+                    Some(HingePotentialEval::Singular)
+                }
+            }
+            HdHingeEval::Zero { guarded: false } => None,
+        }
+    };
+
+    if !hh.unsigned_3d && (!use_planar_motor || !in_plane) {
+        if hf.well_supported() {
+            if let Some(res) = eval_hd(hf) {
+                return res;
+            }
+        } else if let (Some(cg), Some(cs)) = (coss_geom, coss_state) {
+            let e_raw = cg.hinge_in_edge[idx];
+            if e_raw != u8::MAX {
+                let ei = usize::from(e_raw);
+                if ei < cs.edges.len() && ei < cg.edges.len() {
+                    let st = &cs.edges[ei];
+                    let em = &cg.edges[ei];
+                    let (ea, eb) = (usize::from(em.a), usize::from(em.b));
+                    if ea < pos.len() && eb < pos.len() {
+                        let ot = norm3_hd_or(sub3(pos[eb], pos[ea]), st.prev_t);
+                        let od = parallel_transport_perp(st.prev_t, ot, st.d);
+                        let basis = compute_cosserat_target_basis(&cg.hinge_rest[idx], target);
+                        let inv_i = if em.i_par.is_finite() && em.i_par > 1e-30 {
+                            1.0 / em.i_par
+                        } else {
+                            0.0
+                        };
+                        let row3_coss_w = |g: &[[f64; 3]; 3], gp: f64| -> f64 {
+                            hot_node_inv_m(hot_nodes, a) * dot3(g[0], g[0])
+                                + hot_node_inv_m(hot_nodes, b) * dot3(g[1], g[1])
+                                + hot_node_inv_m(hot_nodes, c) * dot3(g[2], g[2])
+                                + inv_i * gp * gp
+                        };
+                        match eval_cosserat_hinge_op(pos, a, b, c, od, &basis) {
+                            CosseratHingeEval::Pair {
+                                c1,
+                                g1,
+                                gp1,
+                                c2,
+                                g2,
+                                gp2,
+                            } => {
+                                let pot = xpbd_row_energy_j(c1, alpha_h, row3_coss_w(&g1, gp1))
+                                    + xpbd_row_energy_j(c2, alpha_h, row3_coss_w(&g2, gp2));
+                                return if pot.is_finite() {
+                                    HingePotentialEval::Value(pot)
+                                } else {
+                                    HingePotentialEval::NonFinite
+                                };
+                            }
+                            CosseratHingeEval::AntipodeChord { c: cc, g, gp } => {
+                                let pot = xpbd_row_energy_j(cc[0], alpha_h, row3_coss_w(&g[0], gp[0]))
+                                    + xpbd_row_energy_j(cc[1], alpha_h, row3_coss_w(&g[1], gp[1]))
+                                    + xpbd_row_energy_j(cc[2], alpha_h, row3_coss_w(&g[2], gp[2]));
+                                return if pot.is_finite() {
+                                    HingePotentialEval::Value(pot)
+                                } else {
+                                    HingePotentialEval::NonFinite
+                                };
+                            }
+                            CosseratHingeEval::None => {}
+                        }
+                    }
+                }
+            } else if hf.valid {
+                if let Some(res) = eval_hd(hf) {
+                    return res;
+                }
+            }
+        } else if hf.valid {
+            if let Some(res) = eval_hd(hf) {
+                return res;
+            }
+        }
+    }
+
+    let eval_3node = if use_planar_motor && !hh.unsigned_3d && in_plane {
+        if u2 >= 1e-24 && v2 >= 1e-24 && u2 * v2 >= 1e-48 {
+            let n_use = if dot3(n_active, plane_n) < 0.0 {
+                [-plane_n[0], -plane_n[1], -plane_n[2]]
+            } else {
+                plane_n
+            };
+            projected_plane_hinge_grad(u, v, u2, v2, n_use, target)
+        } else {
+            None
+        }
+    } else {
+        let tgt = if hh.unsigned_3d { target } else { target.abs() };
+        let n_fb = if hh.unsigned_3d { n_active } else { hm.n_ref };
+        hinge_gradients_mode_rot(pa, pb, pc, n_fb, Some(body_rot), tgt, true)
+    };
+    if let Some((err0, [ga, gb, gc])) = eval_3node {
+        let w = hot_node_inv_m(hot_nodes, a) * dot3(ga, ga)
+            + hot_node_inv_m(hot_nodes, b) * dot3(gb, gb)
+            + hot_node_inv_m(hot_nodes, c) * dot3(gc, gc);
+        let pot = xpbd_row_energy_j(err0, alpha_h, w);
+        if pot.is_finite() {
+            HingePotentialEval::Value(pot)
+        } else {
+            HingePotentialEval::NonFinite
+        }
+    } else {
+        HingePotentialEval::Singular
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_parametric_step_work(
+    pos: &[[f64; 3]],
+    hot_nodes: &[HotNode],
+    hot_hinges: &[HotHinge],
+    hinge_meta: &[HingeMeta],
+    hd_frames: &[HdFrame],
+    cross_struts: &[CrossStrut],
+    coss_geom: Option<&CosseratGeom>,
+    coss_state: Option<&CosseratState>,
+    use_planar_motor: bool,
+    any_hydro: bool,
+    plane_n: [f64; 3],
+    body_rot: &Mat3,
+    prev_hinges: &[f64],
+    cand_hinges: &[f64],
+    prev_hydro: &[f64],
+    cand_hydro: &[f64],
+) -> (f64, f64, bool, bool) {
+    let mut work_pos = 0.0f64;
+    let mut work_net = 0.0f64;
+    let nh = hot_hinges.len();
+    for idx in 0..nh {
+        let p_t = prev_hinges[idx];
+        let c_t = cand_hinges[idx];
+        if c_t.to_bits() == p_t.to_bits() {
+            continue;
+        }
+        let hh = &hot_hinges[idx];
+        let hm = &hinge_meta[idx];
+        let hf = &hd_frames[idx];
+        let u_old = match eval_hinge_potential_j(
+            pos,
+            hot_nodes,
+            hh,
+            hm,
+            hf,
+            coss_geom,
+            coss_state,
+            idx,
+            use_planar_motor,
+            plane_n,
+            body_rot,
+            p_t,
+        ) {
+            HingePotentialEval::Value(u) => u,
+            HingePotentialEval::Singular => return (f64::INFINITY, f64::NAN, true, false),
+            HingePotentialEval::NonFinite => return (f64::INFINITY, f64::NAN, true, true),
+        };
+        let u_new = match eval_hinge_potential_j(
+            pos,
+            hot_nodes,
+            hh,
+            hm,
+            hf,
+            coss_geom,
+            coss_state,
+            idx,
+            use_planar_motor,
+            plane_n,
+            body_rot,
+            c_t,
+        ) {
+            HingePotentialEval::Value(u) => u,
+            HingePotentialEval::Singular => return (f64::INFINITY, f64::NAN, true, false),
+            HingePotentialEval::NonFinite => return (f64::INFINITY, f64::NAN, true, true),
+        };
+        let du = u_new - u_old;
+        if !du.is_finite() {
+            return (f64::INFINITY, f64::NAN, true, true);
+        }
+        work_net += du;
+        if du > 0.0 {
+            work_pos += du;
+        }
+    }
+    let n = pos.len().min(hot_nodes.len());
+    if any_hydro {
+        for i in 1..n {
+            if !hot_nodes[i].is_hydro {
+                continue;
+            }
+            let p = hot_nodes[i].parent;
+            if p == 255 {
+                continue;
+            }
+            let pi = usize::from(p);
+            if pi >= n {
+                continue;
+            }
+            let l_old = prev_hydro[i];
+            let l_new = cand_hydro[i];
+            if l_new.to_bits() == l_old.to_bits() {
+                continue;
+            }
+            if !l_old.is_finite() || !l_new.is_finite() {
+                return (f64::INFINITY, f64::NAN, true, true);
+            }
+            let dx = sub3(pos[i], pos[pi]);
+            let l2 = dot3(dx, dx);
+            if !l2.is_finite() {
+                return (f64::INFINITY, f64::NAN, true, true);
+            }
+            if !(l2 >= 1e-30) {
+                return (f64::INFINITY, f64::NAN, true, false);
+            }
+            let cur_l = libm::sqrt(l2);
+            let c_old = cur_l - l_old;
+            let c_new = cur_l - l_new;
+            let w_e = hot_node_inv_m(hot_nodes, pi) + hot_node_inv_m(hot_nodes, i);
+            let du = xpbd_row_energy_j(c_new, HYDRO_LEN_COMPLIANCE, w_e)
+                - xpbd_row_energy_j(c_old, HYDRO_LEN_COMPLIANCE, w_e);
+            if !du.is_finite() {
+                return (f64::INFINITY, f64::NAN, true, true);
+            }
+            work_net += du;
+            if du > 0.0 {
+                work_pos += du;
+            }
+        }
+    }
+    for cs in cross_struts {
+        if cs.coupled_hinge < 0 {
+            continue;
+        }
+        let h_idx = cs.coupled_hinge as usize;
+        if h_idx >= nh {
+            continue;
+        }
+        let ui = usize::from(cs.u);
+        let vi = usize::from(cs.v);
+        if ui >= n || vi >= n {
+            continue;
+        }
+        let s_old = resolve_coupled_strut_length(
+            cs,
+            prev_hydro[ui],
+            prev_hydro[vi],
+            prev_hinges[h_idx],
+            hinge_meta[h_idx].phi_rest,
+            any_hydro,
+        );
+        let s_new = resolve_coupled_strut_length(
+            cs,
+            cand_hydro[ui],
+            cand_hydro[vi],
+            cand_hinges[h_idx],
+            hinge_meta[h_idx].phi_rest,
+            any_hydro,
+        );
+        if s_new.to_bits() == s_old.to_bits() {
+            continue;
+        }
+        if !s_old.is_finite() || !s_new.is_finite() {
+            return (f64::INFINITY, f64::NAN, true, true);
+        }
+        let dx = sub3(pos[vi], pos[ui]);
+        let l2 = dot3(dx, dx);
+        if !l2.is_finite() {
+            return (f64::INFINITY, f64::NAN, true, true);
+        }
+        if !(l2 >= 1e-30) {
+            return (f64::INFINITY, f64::NAN, true, false);
+        }
+        let cur_l = libm::sqrt(l2);
+        let c_old = cur_l - s_old;
+        let c_new = cur_l - s_new;
+        let w_s = hot_node_inv_m(hot_nodes, ui) + hot_node_inv_m(hot_nodes, vi);
+        let du = xpbd_row_energy_j(c_new, STRUT_COMPLIANCE, w_s)
+            - xpbd_row_energy_j(c_old, STRUT_COMPLIANCE, w_s);
+        if !du.is_finite() {
+            return (f64::INFINITY, f64::NAN, true, true);
+        }
+        work_net += du;
+        if du > 0.0 {
+            work_pos += du;
+        }
+    }
+    if !(work_pos.is_finite() && work_net.is_finite()) {
+        return (f64::INFINITY, f64::NAN, true, true);
+    }
+    (work_pos, work_net, false, false)
+}
+
+#[inline(always)]
+fn resolve_coupled_strut_length(
+    cs: &CrossStrut,
+    lu: f64,
+    lv: f64,
+    target_a: f64,
+    phi_rest: f64,
+    any_hydro: bool,
+) -> f64 {
+    if !any_hydro && (target_a.abs() - phi_rest.abs()).abs() <= 1e-12 {
+        return cs.rest_l;
+    }
+    let cos_a = libm::cos(target_a);
+    libm::sqrt((lu * lu + lv * lv + 2.0 * lu * lv * cos_a).max(0.01 * cs.rest_l * cs.rest_l))
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug)]
 enum CosseratHingeEval {
@@ -4827,6 +5356,7 @@ fn calibrate_intrinsic_axes(g: &Graph, n: usize, swim_pitched: bool, cache: &mut
             substep_nonfinite_recoveries: 0,
             hd_runtime_fallbacks: 0,
             cache: Some(Box::new(probe_cache.clone())),
+            actuator_energy: None,
             dispatch_fast: DispatchFastCache::default(),
         };
         if probe_cache.geom.needs_cosserat_3d {
@@ -6305,6 +6835,9 @@ pub struct Mechanics {
     /// `Organism` stays compact and 1-node/static bodies allocate zero cache memory).
     #[serde(skip)]
     cache: Option<Box<MechanicsCache>>,
+    /// Out-of-line parametric actuator target & persistent substep elastic-energy state.
+    #[serde(skip)]
+    actuator_energy: Option<Box<ActuatorEnergyState>>,
     /// Inline dispatch metadata mirror for zero-pointer-chase Phase-5 prep.
     #[serde(skip)]
     dispatch_fast: DispatchFastCache,
@@ -7008,11 +7541,13 @@ impl Mechanics {
     #[inline]
     pub fn invalidate_cache(&mut self) {
         self.cache = None;
+        self.actuator_energy = None;
     }
 
     /// Preserve surviving 3D node positions/velocities/masses across `Graph::sever_edge_with_map`
     /// without resetting the articulated body back to planar default. Returns surviving active node count.
     pub fn remap_survivors(&mut self, remap: &[Option<u8>]) -> usize {
+        self.actuator_energy = None;
         if self.pos.is_empty() {
             self.cache = None;
             self.cached_rot = None;
@@ -10298,6 +10833,31 @@ impl Mechanics {
     }
 
     #[inline(always)]
+    fn compute_hinge_target_only(
+        hh: &HotHinge,
+        hm: &HingeMeta,
+        act: f64,
+        steer_lat: f64,
+        bend_turn: f64,
+        b85: f64,
+        b35: f64,
+    ) -> f64 {
+        let act_steered = (act * (1.0 - steer_lat * hm.lat_arm)).clamp(-1.45, 1.45);
+        let yaw_align = hm.yaw_align;
+        if hh.unsigned_3d {
+            let steer_term = if hh.is_root_ring {
+                b35 * hm.lat_arm
+            } else {
+                b85 * yaw_align + b35 * hm.lat_arm
+            };
+            (hm.p0 + hm.bend_gain * act_steered.clamp(-1.0, 1.0) + steer_term).clamp(hm.lo, hm.hi)
+        } else {
+            (hm.phi_rest + hm.bend_gain * act_steered + bend_turn * yaw_align)
+                .clamp(-std::f64::consts::PI + 0.30, std::f64::consts::PI - 0.30)
+        }
+    }
+
+    #[inline(always)]
     fn update_hinge_entry(
         hh: &mut HotHinge,
         hm: &HingeMeta,
@@ -10313,20 +10873,45 @@ impl Mechanics {
         }
         // Zero-braking symmetric differential steering (constant mean thrust across L/R limbs)
         // combined with body-yaw-aligned curvature `bend_turn * nr[2]` (`dot(R*nr, R*z) == nr[2]`).
-        let act_steered = (act * (1.0 - steer_lat * hm.lat_arm)).clamp(-1.45, 1.45);
-        let yaw_align = hm.yaw_align;
-        if hh.unsigned_3d {
-            let steer_term = if hh.is_root_ring {
-                b35 * hm.lat_arm
+        hh.target = Self::compute_hinge_target_only(hh, hm, act, steer_lat, bend_turn, b85, b35);
+    }
+
+    #[inline]
+    fn init_actuator_energy_for_cache(c: &MechanicsCache) -> Box<ActuatorEnergyState> {
+        let nh = c.n_hinges.min(MAX_HINGES);
+        let n = c.n.min(MAX_NODES);
+        let hot = c.hot_hinges_slice();
+        let meta = c.hinge_meta_slice();
+        let cold = c.cold_nodes_slice();
+        let mut prev_hinge_target = [0.0f64; MAX_HINGES];
+        for idx in 0..nh {
+            prev_hinge_target[idx] = if hot[idx].unsigned_3d {
+                meta[idx].p0
             } else {
-                b85 * yaw_align + b35 * hm.lat_arm
+                meta[idx].phi_rest
             };
-            hh.target = (hm.p0 + hm.bend_gain * act_steered.clamp(-1.0, 1.0) + steer_term)
-                .clamp(hm.lo, hm.hi);
-        } else {
-            hh.target = (hm.phi_rest + hm.bend_gain * act_steered + bend_turn * yaw_align)
-                .clamp(-std::f64::consts::PI + 0.30, std::f64::consts::PI - 0.30);
         }
+        let mut prev_hydro_target = [0.0f64; MAX_NODES];
+        for i in 0..n {
+            prev_hydro_target[i] = cold[i].rest_len;
+        }
+        let n_tw = c
+            .geom
+            .cosserat_geom
+            .as_deref()
+            .map_or(0, |cg| cg.twist_pairs.len());
+        Box::new(ActuatorEnergyState {
+            cache_key: c.key,
+            prev_hinge_target,
+            prev_hydro_target,
+            has_precomputed_targets: false,
+            use_precomputed_hydro: false,
+            precomputed_hydro_target: prev_hydro_target,
+            prev_hinge_u_j: [0.0; MAX_HINGES],
+            prev_hydro_u_j: [0.0; MAX_NODES],
+            prev_twist_u_j: vec![0.0; n_tw],
+            prev_strut_u_j: vec![0.0; c.geom.n_struts],
+        })
     }
 
     /// Update live world-frame hinge normals and angular targets in-place on `self.cache`.
@@ -10350,7 +10935,9 @@ impl Mechanics {
         let bend_turn = turn * c.geom.curv_scale;
         let b85 = 0.85 * bend_turn;
         let b35 = 0.35 * bend_turn;
-        let (hot, meta) = c.hot_hinges_and_meta_mut();
+        let nh = c.n_hinges;
+        let hot = &mut c.hot_hinges[..nh];
+        let meta = c.geom.hinge_meta_slice();
         for (hh, hm) in hot.iter_mut().zip(meta.iter()) {
             let act = node_actuation
                 .get(usize::from(hh.b))
@@ -10383,10 +10970,281 @@ impl Mechanics {
         let bend_turn = turn * c.geom.curv_scale;
         let b85 = 0.85 * bend_turn;
         let b35 = 0.35 * bend_turn;
-        let (hot, meta) = c.hot_hinges_and_meta_mut();
+        let nh = c.n_hinges;
+        let hot = &mut c.hot_hinges[..nh];
+        let meta = c.geom.hinge_meta_slice();
         for (hh, hm) in hot.iter_mut().zip(meta.iter()) {
             let act = scaled_cpg[usize::from(hh.b_cpg_slot)].clamp(-1.0, 1.0);
             Self::update_hinge_entry(hh, hm, act, &rot, steer_lat, bend_turn, b85, b35);
+        }
+    }
+
+    /// Compute exact parametric actuator target energy shift at the start-of-tick geometry
+    /// `pos` and, if `enforce_budget` is true, scale target progression by `gamma in [0, 1]`
+    /// via deterministic 16-step bisection so positive parametric work never exceeds `budget_j`.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_and_audit_cpg_targets(
+        &mut self,
+        g: &Graph,
+        n_act: usize,
+        cpg_outputs: &[f64; 8],
+        scale: f64,
+        turn_bias: f64,
+        budget_j: f64,
+        enforce_budget: bool,
+    ) -> TargetBudgetAudit {
+        let n = self.pos.len().min(g.nodes.len()).min(n_act).min(MAX_NODES);
+        if n == 0 {
+            return TargetBudgetAudit::default();
+        }
+        self.ensure_cache(g, n);
+        let scaled_cpg: [f64; 8] = std::array::from_fn(|k| cpg_outputs[k] * scale);
+        let (yaw_valid, last_rot) = match self.cache.as_deref() {
+            Some(c) => (c.yaw_valid, c.last_rot),
+            None => return TargetBudgetAudit::default(),
+        };
+        let rot = if yaw_valid {
+            last_rot
+        } else {
+            self.ensure_initial_rot_cold(n)
+        };
+        let Self {
+            pos,
+            cosserat,
+            cache,
+            actuator_energy,
+            ..
+        } = self;
+        let c = cache.as_deref_mut().unwrap();
+        let state = actuator_energy.get_or_insert_with(|| Self::init_actuator_energy_for_cache(c));
+        if state.cache_key != c.key {
+            *state = Self::init_actuator_energy_for_cache(c);
+        }
+        state.has_precomputed_targets = false;
+        state.use_precomputed_hydro = false;
+
+        let nh = c.n_hinges.min(MAX_HINGES);
+        let any_hydro = c.geom.any_hydro;
+        let mut des_hinges = state.prev_hinge_target;
+        let mut des_hydro = state.prev_hydro_target;
+        let mut any_changed = false;
+
+        if nh > 0 {
+            let turn = (turn_bias * c.geom.turn_sign).clamp(-0.75, 0.75);
+            let turn_norm = (turn / (BEND_GAIN * 0.65)).clamp(-1.0, 1.0);
+            let steer_lat = 0.65 * turn_norm;
+            let bend_turn = turn * c.geom.curv_scale;
+            let b85 = 0.85 * bend_turn;
+            let b35 = 0.35 * bend_turn;
+            let meta = c.geom.hinge_meta_slice();
+            for (idx, (hh, hm)) in c.hot_hinges[..nh].iter_mut().zip(meta.iter()).enumerate() {
+                if !hh.unsigned_3d {
+                    hh.n_active = mat3_mul_vec(&rot, hm.n_ref);
+                }
+                let act = scaled_cpg[usize::from(hh.b_cpg_slot)].clamp(-1.0, 1.0);
+                let tgt = Self::compute_hinge_target_only(
+                    hh, hm, act, steer_lat, bend_turn, b85, b35,
+                );
+                des_hinges[idx] = tgt;
+                if tgt.to_bits() != state.prev_hinge_target[idx].to_bits() {
+                    any_changed = true;
+                }
+            }
+        }
+        if any_hydro {
+            let hot_nodes = c.hot_nodes_slice();
+            let cold_nodes = c.cold_nodes_slice();
+            for i in 0..n {
+                if hot_nodes[i].is_hydro {
+                    let p = hot_nodes[i].parent;
+                    let pi = usize::from(p);
+                    if p != 255 && pi < n {
+                        let act = scaled_cpg[usize::from(hot_nodes[i].cpg_slot)].clamp(-1.0, 1.0);
+                        let cn = &cold_nodes[i];
+                        let des = cn.rest_len * (1.0 + cn.level_sign * 0.12 * act);
+                        des_hydro[i] = des;
+                        if des.to_bits() != state.prev_hydro_target[i].to_bits() {
+                            any_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !any_changed {
+            for idx in 0..nh {
+                c.hot_hinges[idx].target = state.prev_hinge_target[idx];
+            }
+            if any_hydro {
+                state.precomputed_hydro_target[..n].copy_from_slice(&state.prev_hydro_target[..n]);
+                state.use_precomputed_hydro = true;
+            }
+            state.has_precomputed_targets = true;
+            return TargetBudgetAudit::default();
+        }
+
+        if let Some(cg) = c.geom.cosserat_geom.as_deref() {
+            if cosserat.is_none()
+                && (c.geom.needs_cosserat_3d
+                    || any_cosserat_hinge_off_plane(
+                        &pos[..n],
+                        n,
+                        c.hot_nodes_slice(),
+                        c.inv_total_mass,
+                        &c.hot_hinges[..nh],
+                        c.hd_frames_slice(),
+                        &rot,
+                    ))
+            {
+                ensure_cosserat_state_with(cosserat, cg, &pos[..n], &rot);
+            }
+        }
+        let use_planar_motor = !c.geom.has_3d_rest;
+        let coss_state = cosserat.as_deref();
+        let plane_n = if nh > 0 && use_planar_motor && coss_state.is_none() {
+            let mut tmp_pos = [[0.0f64; 3]; MAX_NODES];
+            tmp_pos[..n].copy_from_slice(&pos[..n]);
+            Self::project_planar_body_momentum_neutral(
+                &mut tmp_pos[..n],
+                c.hot_nodes_slice(),
+                n,
+                c.inv_total_mass,
+                &rot,
+            )
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+
+        let hot_nodes = c.hot_nodes_slice();
+        let hinge_meta = c.geom.hinge_meta_slice();
+        let hd_frames = c.geom.hd_frames_slice();
+        let cross_struts = c.geom.struts_slice();
+        let coss_geom = c.geom.cosserat_geom.as_deref();
+        let (w_pos_full, w_net_full, bad_full, nan_full) = eval_parametric_step_work(
+            &pos[..n],
+            hot_nodes,
+            &c.hot_hinges[..nh],
+            hinge_meta,
+            hd_frames,
+            cross_struts,
+            coss_geom,
+            coss_state,
+            use_planar_motor,
+            any_hydro,
+            plane_n,
+            &rot,
+            &state.prev_hinge_target[..nh],
+            &des_hinges[..nh],
+            &state.prev_hydro_target[..n],
+            &des_hydro[..n],
+        );
+
+        if !enforce_budget {
+            state.prev_hinge_target[..nh].copy_from_slice(&des_hinges[..nh]);
+            state.prev_hydro_target[..n].copy_from_slice(&des_hydro[..n]);
+            for idx in 0..nh {
+                c.hot_hinges[idx].target = des_hinges[idx];
+            }
+            state.has_precomputed_targets = true;
+            return TargetBudgetAudit {
+                clamped: false,
+                work_pos_j: w_pos_full,
+                work_net_j: w_net_full,
+                nonfinite: nan_full,
+            };
+        }
+
+        let cap = if budget_j.is_finite() && budget_j > 0.0 {
+            budget_j
+        } else {
+            0.0
+        };
+        if !bad_full && w_pos_full <= cap {
+            state.prev_hinge_target[..nh].copy_from_slice(&des_hinges[..nh]);
+            state.prev_hydro_target[..n].copy_from_slice(&des_hydro[..n]);
+            for idx in 0..nh {
+                c.hot_hinges[idx].target = des_hinges[idx];
+            }
+            state.has_precomputed_targets = true;
+            return TargetBudgetAudit {
+                clamped: false,
+                work_pos_j: w_pos_full,
+                work_net_j: w_net_full,
+                nonfinite: false,
+            };
+        }
+
+        let mut best_hinges = state.prev_hinge_target;
+        let mut best_hydro = state.prev_hydro_target;
+        let mut best_wp = 0.0f64;
+        let mut best_wn = 0.0f64;
+        let mut any_nan = nan_full;
+        if cap > 0.0 {
+            let mut lo = 0.0f64;
+            let mut hi = 1.0f64;
+            let mut cand_hinges = state.prev_hinge_target;
+            let mut cand_hydro = state.prev_hydro_target;
+            for _ in 0..16 {
+                let mid = 0.5 * (lo + hi);
+                for idx in 0..nh {
+                    let prev_t = state.prev_hinge_target[idx];
+                    cand_hinges[idx] = prev_t + mid * (des_hinges[idx] - prev_t);
+                }
+                if any_hydro {
+                    for i in 0..n {
+                        let prev_l = state.prev_hydro_target[i];
+                        cand_hydro[i] = prev_l + mid * (des_hydro[i] - prev_l);
+                    }
+                }
+                let (wp, wn, bad, nan_m) = eval_parametric_step_work(
+                    &pos[..n],
+                    hot_nodes,
+                    &c.hot_hinges[..nh],
+                    hinge_meta,
+                    hd_frames,
+                    cross_struts,
+                    coss_geom,
+                    coss_state,
+                    use_planar_motor,
+                    any_hydro,
+                    plane_n,
+                    &rot,
+                    &state.prev_hinge_target[..nh],
+                    &cand_hinges[..nh],
+                    &state.prev_hydro_target[..n],
+                    &cand_hydro[..n],
+                );
+                any_nan |= nan_m;
+                if !bad && wp <= cap {
+                    lo = mid;
+                    best_wp = wp;
+                    best_wn = wn;
+                    best_hinges[..nh].copy_from_slice(&cand_hinges[..nh]);
+                    if any_hydro {
+                        best_hydro[..n].copy_from_slice(&cand_hydro[..n]);
+                    }
+                } else {
+                    hi = mid;
+                }
+            }
+        }
+        for idx in 0..nh {
+            c.hot_hinges[idx].target = best_hinges[idx];
+        }
+        state.prev_hinge_target[..nh].copy_from_slice(&best_hinges[..nh]);
+        if any_hydro {
+            state.prev_hydro_target[..n].copy_from_slice(&best_hydro[..n]);
+            state.precomputed_hydro_target[..n].copy_from_slice(&best_hydro[..n]);
+            state.use_precomputed_hydro = true;
+        }
+        state.has_precomputed_targets = true;
+        TargetBudgetAudit {
+            clamped: true,
+            work_pos_j: best_wp,
+            work_net_j: best_wn,
+            nonfinite: any_nan,
         }
     }
 
@@ -10626,13 +11484,45 @@ impl Mechanics {
         turn_bias: f64,
         env: &StepEnv,
     ) -> ([f64; 3], Option<f64>, f64, f64, f64) {
+        self.step_3d_driven_cpg_bounds_budget(g, cpg_outputs, scale, turn_bias, env, None)
+    }
+
+    /// Energetically budgeted CPG-driven 3D XPBD step returning `(com_delta, yaw, rest_fwd, z_lo, z_hi)`.
+    /// When `budget_opts == Some((budget_j, enforce_budget))`, prepares and audits parametric actuator
+    /// targets against `budget_j` (consuming any targets already prepared in Pass 1).
+    pub fn step_3d_driven_cpg_bounds_budget(
+        &mut self,
+        g: &Graph,
+        cpg_outputs: &[f64; 8],
+        scale: f64,
+        turn_bias: f64,
+        env: &StepEnv,
+        budget_opts: Option<(f64, bool)>,
+    ) -> ([f64; 3], Option<f64>, f64, f64, f64) {
         let n = self.pos.len().min(g.nodes.len()).min(MAX_NODES);
         if n == 0 {
             return ([0.0, 0.0, 0.0], None, 0.0, f64::INFINITY, f64::NEG_INFINITY);
         }
         self.ensure_cache(g, n);
         let scaled_cpg: [f64; 8] = std::array::from_fn(|k| cpg_outputs[k] * scale);
-        self.step_3d_driven_delta_cached_core(n, Some(&scaled_cpg), &[], turn_bias, env)
+        let pre_tba = self.prepare_or_consume_cpg_targets(
+            g,
+            n,
+            cpg_outputs,
+            scale,
+            turn_bias,
+            budget_opts,
+        );
+        self.step_3d_driven_delta_cached_core_opts(
+            n,
+            Some(&scaled_cpg),
+            &[],
+            turn_bias,
+            env,
+            2,
+            None,
+            pre_tba,
+        )
     }
 
     /// Zero-`Graph`-chase CPG-driven 3D XPBD step for the hot Phase-5 loop: expands per-node
@@ -10649,6 +11539,60 @@ impl Mechanics {
         let (delta, yaw, fwd, _, _) =
             self.step_3d_driven_cpg_bounds(g, cpg_outputs, scale, turn_bias, env);
         (delta, yaw, fwd)
+    }
+
+    /// Audited 3D CPG XPBD step returning `(com_delta_xyz, post_step_planar_yaw, rest_forward_angle, param_work_pos_j, param_work_net_j)`.
+    pub fn step_3d_driven_cpg_with_work_audit(
+        &mut self,
+        g: &Graph,
+        cpg_outputs: &[f64; 8],
+        scale: f64,
+        turn_bias: f64,
+        env: &StepEnv,
+    ) -> ([f64; 3], Option<f64>, f64, f64, f64) {
+        let (delta, yaw, fwd, aud) = self.step_3d_driven_cpg_with_work_audit_budget(
+            g,
+            cpg_outputs,
+            scale,
+            turn_bias,
+            env,
+            None,
+            false,
+        );
+        (delta, yaw, fwd, aud.param_work_pos_j, aud.param_work_net_j)
+    }
+
+    /// Full audited 3D CPG XPBD step returning `(com_delta_xyz, post_step_planar_yaw, rest_forward_angle, GroundedStepAudit)`
+    /// with parametric actuator closure + persistent stable-ID substep work audit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_3d_driven_cpg_with_work_audit_budget(
+        &mut self,
+        g: &Graph,
+        cpg_outputs: &[f64; 8],
+        scale: f64,
+        turn_bias: f64,
+        env: &StepEnv,
+        budget_j: Option<f64>,
+        enforce_budget: bool,
+    ) -> ([f64; 3], Option<f64>, f64, GroundedStepAudit) {
+        let mut aud = GroundedStepAudit::default();
+        let budget_opts = if enforce_budget {
+            Some((budget_j.unwrap_or(0.0), true))
+        } else {
+            Some((budget_j.unwrap_or(f64::INFINITY), false))
+        };
+        let (delta, yaw, fwd, _, _) = self.step_3d_driven_proto3_with_opts_budget(
+            g,
+            cpg_outputs,
+            scale,
+            turn_bias,
+            env,
+            2,
+            N_SUB,
+            Some(&mut aud),
+            budget_opts,
+        );
+        (delta, yaw, fwd, aud)
     }
 
     /// Full 3D XPBD step returning `(com_delta_xyz, post_step_planar_yaw, rest_forward_angle)`
@@ -10688,7 +11632,43 @@ impl Mechanics {
             env,
             2,
             None,
+            None,
         )
+    }
+
+    #[inline(always)]
+    fn prepare_or_consume_cpg_targets(
+        &mut self,
+        g: &Graph,
+        n: usize,
+        cpg_outputs: &[f64; 8],
+        scale: f64,
+        turn_bias: f64,
+        budget_opts: Option<(f64, bool)>,
+    ) -> Option<bool> {
+        if let Some(state) = self.actuator_energy.as_deref_mut() {
+            if state.has_precomputed_targets {
+                state.has_precomputed_targets = false;
+                return Some(true);
+            }
+        }
+        if let Some((budget_j, enforce_budget)) = budget_opts {
+            let tba = self.prepare_and_audit_cpg_targets(
+                g,
+                n,
+                cpg_outputs,
+                scale,
+                turn_bias,
+                budget_j,
+                enforce_budget,
+            );
+            if let Some(state) = self.actuator_energy.as_deref_mut() {
+                state.has_precomputed_targets = false;
+            }
+            let _ = tba.clamped;
+            return Some(true);
+        }
+        None
     }
 
     #[doc(hidden)]
@@ -10703,7 +11683,7 @@ impl Mechanics {
         k_sweeps: usize,
         audit: Option<&mut GroundedStepAudit>,
     ) -> ([f64; 3], Option<f64>, f64, f64, f64) {
-        self.step_3d_driven_proto3_with_opts(
+        self.step_3d_driven_proto3_with_opts_budget(
             g,
             cpg_outputs,
             scale,
@@ -10712,6 +11692,7 @@ impl Mechanics {
             k_sweeps,
             N_SUB,
             audit,
+            None,
         )
     }
 
@@ -10728,12 +11709,74 @@ impl Mechanics {
         n_sub: usize,
         audit: Option<&mut GroundedStepAudit>,
     ) -> ([f64; 3], Option<f64>, f64, f64, f64) {
+        self.step_3d_driven_proto3_with_opts_budget(
+            g,
+            cpg_outputs,
+            scale,
+            turn_bias,
+            env,
+            k_sweeps,
+            n_sub,
+            audit,
+            None,
+        )
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_3d_driven_proto3_with_opts_budget(
+        &mut self,
+        g: &Graph,
+        cpg_outputs: &[f64; 8],
+        scale: f64,
+        turn_bias: f64,
+        env: &StepEnv,
+        k_sweeps: usize,
+        n_sub: usize,
+        mut audit: Option<&mut GroundedStepAudit>,
+        budget_opts: Option<(f64, bool)>,
+    ) -> ([f64; 3], Option<f64>, f64, f64, f64) {
         let n = self.pos.len().min(g.nodes.len()).min(MAX_NODES);
         if n == 0 {
             return ([0.0, 0.0, 0.0], None, 0.0, f64::INFINITY, f64::NEG_INFINITY);
         }
         self.ensure_cache(g, n);
         let scaled_cpg: [f64; 8] = std::array::from_fn(|k| cpg_outputs[k] * scale);
+        let skip_update = if let Some((budget_j, enforce_budget)) = budget_opts {
+            if self
+                .actuator_energy
+                .as_deref()
+                .is_some_and(|s| s.has_precomputed_targets)
+            {
+                let state = self.actuator_energy.as_deref_mut().unwrap();
+                state.has_precomputed_targets = false;
+                Some(true)
+            } else {
+                let tba = self.prepare_and_audit_cpg_targets(
+                    g,
+                    n,
+                    cpg_outputs,
+                    scale,
+                    turn_bias,
+                    budget_j,
+                    enforce_budget,
+                );
+                if let Some(aud) = audit.as_deref_mut() {
+                    aud.param_work_pos_j += tba.work_pos_j;
+                    aud.param_work_net_j += tba.work_net_j;
+                    if tba.nonfinite {
+                        aud.nonfinite_work_events += 1;
+                    }
+                }
+                if let Some(state) = self.actuator_energy.as_deref_mut() {
+                    state.has_precomputed_targets = false;
+                }
+                let _ = tba.clamped;
+                Some(true)
+            }
+        } else {
+            self.prepare_or_consume_cpg_targets(g, n, cpg_outputs, scale, turn_bias, None)
+        };
         if n_sub.max(1) == N_SUB {
             self.step_3d_driven_delta_cached_core_opts(
                 n,
@@ -10743,6 +11786,7 @@ impl Mechanics {
                 env,
                 k_sweeps.max(1),
                 audit,
+                skip_update,
             )
         } else {
             self.step_3d_driven_general_with_opts(
@@ -10754,6 +11798,7 @@ impl Mechanics {
                 k_sweeps.max(1),
                 n_sub.max(1),
                 audit,
+                skip_update.unwrap_or(false),
             )
         }
     }
@@ -10770,6 +11815,7 @@ impl Mechanics {
         k_grounded: usize,
         n_sub: usize,
         audit: Option<&mut GroundedStepAudit>,
+        targets_precomputed: bool,
     ) -> ([f64; 3], Option<f64>, f64, f64, f64) {
         let (inv_mt, bx, by, bz, has_webs, rest_fwd) = {
             let cache = self.cache.as_deref().unwrap();
@@ -10785,26 +11831,49 @@ impl Mechanics {
             (cache.inv_total_mass, bx, by, bz, cache.geom.n_webs > 0, cache.geom.rest_fwd)
         };
         if let Some(scaled_cpg) = scaled_cpg_opt {
-            self.update_hinges_cpg(n, scaled_cpg, turn_bias);
+            if !targets_precomputed {
+                self.update_hinges_cpg(n, scaled_cpg, turn_bias);
+            }
             let mut acts = [0.0f64; MAX_NODES];
             let nodes = self.cache.as_deref().unwrap().hot_nodes_slice();
             for i in 0..n {
                 acts[i] = scaled_cpg[usize::from(nodes[i].cpg_slot)];
             }
             let webs_any = has_webs && (env.water.rho > 0.0 || env.air.rho > 0.0);
-            self.dispatch_general_opts(n, webs_any, &acts[..n], env, k_grounded, n_sub, audit);
+            self.dispatch_general_opts(
+                n,
+                webs_any,
+                &acts[..n],
+                env,
+                k_grounded,
+                n_sub,
+                audit,
+            );
         } else {
             self.update_hinges(n, node_actuation, turn_bias);
             let webs_any = has_webs && (env.water.rho > 0.0 || env.air.rho > 0.0);
-            self.dispatch_general_opts(n, webs_any, node_actuation, env, k_grounded, n_sub, audit);
+            self.dispatch_general_opts(
+                n,
+                webs_any,
+                node_actuation,
+                env,
+                k_grounded,
+                n_sub,
+                audit,
+            );
         }
         let Self {
             cache,
             cached_rot,
             pos,
             radii,
+            actuator_energy,
             ..
         } = self;
+        if let Some(state) = actuator_energy.as_deref_mut() {
+            state.use_precomputed_hydro = false;
+            state.has_precomputed_targets = false;
+        }
         Self::finish_post_step_scalar(
             cache.as_deref_mut().unwrap(),
             cached_rot,
@@ -10829,6 +11898,7 @@ impl Mechanics {
         env: &StepEnv,
         k_grounded: usize,
         mut audit: Option<&mut GroundedStepAudit>,
+        targets_precomputed: Option<bool>,
     ) -> ([f64; 3], Option<f64>, f64, f64, f64) {
         let (inv_mt, bx, by, bz, has_webs, any_hydro, rest_fwd, all_submerged, all_aerial) = {
             let cache = self.cache.as_deref().unwrap();
@@ -10900,7 +11970,9 @@ impl Mechanics {
             )
         };
         if let Some(scaled_cpg) = scaled_cpg_opt {
-            self.update_hinges_cpg(n, scaled_cpg, turn_bias);
+            if !targets_precomputed.unwrap_or(false) {
+                self.update_hinges_cpg(n, scaled_cpg, turn_bias);
+            }
         } else {
             self.update_hinges(n, node_actuation, turn_bias);
         }
@@ -10966,7 +12038,15 @@ impl Mechanics {
                 for i in 0..n {
                     acts[i] = scaled_cpg[usize::from(nodes[i].cpg_slot)];
                 }
-                self.dispatch_general_opts(n, webs_any_medium, &acts[..n], env, k_grounded, N_SUB, audit);
+                self.dispatch_general_opts(
+                    n,
+                    webs_any_medium,
+                    &acts[..n],
+                    env,
+                    k_grounded,
+                    N_SUB,
+                    audit,
+                );
             } else {
                 self.dispatch_general_opts(
                     n,
@@ -10987,8 +12067,13 @@ impl Mechanics {
             cached_rot,
             pos,
             radii,
+            actuator_energy,
             ..
         } = self;
+        if let Some(state) = actuator_energy.as_deref_mut() {
+            state.use_precomputed_hydro = false;
+            state.has_precomputed_targets = false;
+        }
         Self::finish_post_step_scalar(
             cache.as_deref_mut().unwrap(),
             cached_rot,
@@ -13490,6 +14575,7 @@ impl Mechanics {
                     nodes,
                     comp,
                     is_jac,
+                    src_idx: _,
                     row1,
                     row2,
                 } => {
@@ -13546,6 +14632,7 @@ impl Mechanics {
                     nodes,
                     comp,
                     is_jac,
+                    src_idx: _,
                     row,
                 } => {
                     if *is_jac != do_jac {
@@ -13567,6 +14654,7 @@ impl Mechanics {
                     nodes,
                     comp,
                     is_jac,
+                    src_idx: _,
                     rows,
                 } => {
                     if *is_jac != do_jac {
@@ -13588,6 +14676,7 @@ impl Mechanics {
                     e_idx,
                     comp,
                     is_jac,
+                    src_idx: _,
                     row1,
                     row2,
                 } => {
@@ -13651,6 +14740,7 @@ impl Mechanics {
                     e_idx,
                     comp,
                     is_jac,
+                    src_idx: _,
                     rows,
                 } => {
                     if *is_jac != do_jac {
@@ -13672,6 +14762,7 @@ impl Mechanics {
                     e_out,
                     comp,
                     is_jac,
+                    src_idx: _,
                     row,
                 } => {
                     if *is_jac != do_jac {
@@ -13707,6 +14798,7 @@ impl Mechanics {
         comp: f64,
         wj: f64,
         is_jac: bool,
+        src_idx: u8,
         weff: &[NodeWeff],
         lin_hinges: &mut [LinHingeOp],
         n_lh: &mut usize,
@@ -13724,6 +14816,7 @@ impl Mechanics {
                         nodes: hf.dedup_idx,
                         comp,
                         is_jac,
+                        src_idx,
                         row1,
                         row2,
                     };
@@ -13745,6 +14838,7 @@ impl Mechanics {
                         nodes: hf.dedup_idx,
                         comp,
                         is_jac,
+                        src_idx,
                         rows: [r0, r1, r2],
                     };
                     *n_lh += 1;
@@ -13768,6 +14862,7 @@ impl Mechanics {
                         nodes: hf.dedup_idx,
                         comp,
                         is_jac,
+                        src_idx,
                         row,
                     };
                     *n_lh += 1;
@@ -13834,7 +14929,7 @@ impl Mechanics {
         weff: &[NodeWeff],
         f_ext: &[[f64; 3]],
         pos: &mut [[f64; 3]],
-        mut audit: Option<&mut GroundedStepAudit>,
+        mut work_aud: Option<(&mut GroundedStepAudit, Option<&mut ActuatorEnergyState>)>,
     ) -> f64 {
         let mut c0_n = [f64::INFINITY; CAP];
         if WITH_CONTACT {
@@ -13900,6 +14995,7 @@ impl Mechanics {
                 wv,
                 inv_d: wj / den,
                 is_jac,
+                src_idx: i as u16,
             };
             n_le += 1;
         }
@@ -13951,11 +15047,12 @@ impl Mechanics {
                         comp,
                         wj,
                         is_jac,
+                        idx as u8,
                         weff,
                         &mut lin_hinges,
                         &mut n_lh,
                         hd_fallbacks,
-                        audit.as_deref_mut(),
+                        work_aud.as_mut().map(|(a, _)| &mut **a),
                     );
                 } else if let Some((cg, cws)) = coss.as_ref() {
                     let e_raw = cg.hinge_in_edge[idx];
@@ -14005,6 +15102,7 @@ impl Mechanics {
                                         e_idx: ei,
                                         comp,
                                         is_jac,
+                                        src_idx: idx as u8,
                                         row1,
                                         row2,
                                     };
@@ -14026,11 +15124,12 @@ impl Mechanics {
                                         e_idx: ei,
                                         comp,
                                         is_jac,
+                                        src_idx: idx as u8,
                                         rows: [r0, r1, r2],
                                     };
                                     n_lh += 1;
                                 }
-                                if let Some(aud) = audit.as_deref_mut() {
+                                if let Some((aud, _)) = work_aud.as_mut() {
                                     aud.coss_antipode_chord_events += 1;
                                     aud.coss_antipode_chord_rows += n_rows;
                                     if n_rows == 0 {
@@ -14041,7 +15140,7 @@ impl Mechanics {
                             }
                             CosseratHingeEval::None => {
                                 *hd_fallbacks += 1;
-                                if let Some(aud) = audit.as_deref_mut() {
+                                if let Some((aud, _)) = work_aud.as_mut() {
                                     aud.coss_none_events += 1;
                                 }
                             }
@@ -14064,11 +15163,12 @@ impl Mechanics {
                             comp,
                             wj,
                             is_jac,
+                            idx as u8,
                             weff,
                             &mut lin_hinges,
                             &mut n_lh,
                             hd_fallbacks,
-                            audit.as_deref_mut(),
+                            work_aud.as_mut().map(|(a, _)| &mut **a),
                         );
                     }
                 } else if hf.valid {
@@ -14089,11 +15189,12 @@ impl Mechanics {
                         comp,
                         wj,
                         is_jac,
+                        idx as u8,
                         weff,
                         &mut lin_hinges,
                         &mut n_lh,
                         hd_fallbacks,
-                        audit.as_deref_mut(),
+                        work_aud.as_mut().map(|(a, _)| &mut **a),
                     );
                 }
             }
@@ -14157,6 +15258,7 @@ impl Mechanics {
                             inv_d: wj / den,
                             lam_cap,
                             is_jac,
+                            src_idx: idx as u16,
                         });
                         n_lh += 1;
                     }
@@ -14165,7 +15267,7 @@ impl Mechanics {
         }
         if let Some((cg, cws)) = coss.as_ref() {
             let twist_comp = 1.5 * hinge_comp;
-            for tp in &cg.twist_pairs {
+            for (tp_idx, tp) in cg.twist_pairs.iter().enumerate() {
                 if n_lh >= HCAP {
                     break;
                 }
@@ -14204,6 +15306,7 @@ impl Mechanics {
                             e_out,
                             comp: twist_comp,
                             is_jac,
+                            src_idx: tp_idx.min(usize::from(u8::MAX)) as u8,
                             row,
                         };
                         n_lh += 1;
@@ -14255,6 +15358,7 @@ impl Mechanics {
                 wv,
                 inv_d: wj / den,
                 is_jac,
+                src_idx: s_idx.min(usize::from(u16::MAX)) as u16,
             };
             if lin_struts_ovf.is_empty() && n_ls < CAP {
                 lin_struts[n_ls] = entry;
@@ -14544,7 +15648,7 @@ impl Mechanics {
 
         let empty_t: &[[f64; 3]] = &[];
         let old_t_ref = coss.as_ref().map_or(empty_t, |(_, cws)| &cws.old_t[..]);
-        if let Some(aud) = audit.as_deref_mut() {
+        if let Some((aud, ref mut ws_opt)) = work_aud {
             if WITH_CONTACT {
                 aud.grounded_substeps += 1;
                 aud.last_contact_normal_n = sub_fn;
@@ -14597,8 +15701,38 @@ impl Mechanics {
                     }
                 }
             }
+            let empty_psi: &[f64] = &[];
+            let psi_acc_ref = coss.as_ref().map_or(empty_psi, |(_, cws)| &cws.psi_acc[..]);
+            if any_hydro {
+                for e in 0..n_le {
+                    let le = &lin_edges[e];
+                    if hot_nodes[le.v].is_hydro {
+                        let w_e = (lam_e[e] * inv_h2)
+                            * (dot3(le.g, dp[le.v]) - dot3(le.g, dp[le.u]));
+                        let u_s = 0.5 * le.comp * inv_h2 * (lam_e[e] * lam_e[e]);
+                        let prev_u = if let Some(ws) = ws_opt.as_mut() {
+                            let pu = ws.prev_hydro_u_j[le.v];
+                            if u_s.is_finite() {
+                                ws.prev_hydro_u_j[le.v] = u_s;
+                            }
+                            pu
+                        } else {
+                            0.0
+                        };
+                        let dw = w_e + (u_s - prev_u);
+                        if dw.is_finite() {
+                            aud.substep_work_net_j += dw;
+                            if dw > 0.0 {
+                                aud.substep_work_pos_j += dw;
+                            }
+                        } else {
+                            aud.nonfinite_work_events += 1;
+                        }
+                    }
+                }
+            }
             for idx in 0..n_lh {
-                let tau_imp = match &lin_hinges[idx] {
+                let (tau_imp, w_op, comp_op, lam_sq, is_twist, src_idx) = match &lin_hinges[idx] {
                     LinHingeOp::H3(hg) => {
                         let l = lam_h1[idx] * inv_h;
                         let t_sum = [
@@ -14606,15 +15740,26 @@ impl Mechanics {
                             cross3(sub3(old_pos[hg.b], cm), hg.gb),
                             cross3(sub3(old_pos[hg.c], cm), hg.gc),
                         ];
-                        [
-                            l * (t_sum[0][0] + t_sum[1][0] + t_sum[2][0]),
-                            l * (t_sum[0][1] + t_sum[1][1] + t_sum[2][1]),
-                            l * (t_sum[0][2] + t_sum[1][2] + t_sum[2][2]),
-                        ]
+                        let w = (lam_h1[idx] * inv_h2)
+                            * (dot3(hg.ga, dp[hg.a]) + dot3(hg.gb, dp[hg.b]) + dot3(hg.gc, dp[hg.c]));
+                        (
+                            [
+                                l * (t_sum[0][0] + t_sum[1][0] + t_sum[2][0]),
+                                l * (t_sum[0][1] + t_sum[1][1] + t_sum[2][1]),
+                                l * (t_sum[0][2] + t_sum[1][2] + t_sum[2][2]),
+                            ],
+                            w,
+                            hg.comp,
+                            lam_h1[idx] * lam_h1[idx],
+                            false,
+                            usize::from(hg.src_idx),
+                        )
                     }
                     LinHingeOp::H5Pair {
                         len,
                         nodes,
+                        comp,
+                        src_idx,
                         row1,
                         row2,
                         ..
@@ -14622,36 +15767,64 @@ impl Mechanics {
                         let mut sum = [0.0f64; 3];
                         let l1 = lam_h1[idx] * inv_h;
                         let l2 = lam_h2[idx] * inv_h;
+                        let (mut d1, mut d2) = (0.0f64, 0.0f64);
                         for k in 0..usize::from(*len) {
-                            let ri = sub3(old_pos[usize::from(nodes[k])], cm);
+                            let ni = usize::from(nodes[k]);
+                            let ri = sub3(old_pos[ni], cm);
                             let t1 = cross3(ri, row1.g[k]);
                             let t2 = cross3(ri, row2.g[k]);
                             sum[0] += l1 * t1[0] + l2 * t2[0];
                             sum[1] += l1 * t1[1] + l2 * t2[1];
                             sum[2] += l1 * t1[2] + l2 * t2[2];
+                            let dpk = dp[ni];
+                            d1 += dot3(row1.g[k], dpk);
+                            d2 += dot3(row2.g[k], dpk);
                         }
-                        sum
+                        let w = (lam_h1[idx] * inv_h2) * d1 + (lam_h2[idx] * inv_h2) * d2;
+                        (
+                            sum,
+                            w,
+                            *comp,
+                            lam_h1[idx] * lam_h1[idx] + lam_h2[idx] * lam_h2[idx],
+                            false,
+                            usize::from(*src_idx),
+                        )
                     }
                     LinHingeOp::H5Single {
                         len,
                         nodes,
+                        comp,
+                        src_idx,
                         row,
                         ..
                     } => {
                         let mut sum = [0.0f64; 3];
                         let l1 = lam_h1[idx] * inv_h;
+                        let mut d1 = 0.0f64;
                         for k in 0..usize::from(*len) {
-                            let ri = sub3(old_pos[usize::from(nodes[k])], cm);
+                            let ni = usize::from(nodes[k]);
+                            let ri = sub3(old_pos[ni], cm);
                             let t1 = cross3(ri, row.g[k]);
                             sum[0] += l1 * t1[0];
                             sum[1] += l1 * t1[1];
                             sum[2] += l1 * t1[2];
+                            d1 += dot3(row.g[k], dp[ni]);
                         }
-                        sum
+                        let w = (lam_h1[idx] * inv_h2) * d1;
+                        (
+                            sum,
+                            w,
+                            *comp,
+                            lam_h1[idx] * lam_h1[idx],
+                            false,
+                            usize::from(*src_idx),
+                        )
                     }
                     LinHingeOp::H5Triplet {
                         len,
                         nodes,
+                        comp,
+                        src_idx,
                         rows,
                         ..
                     } => {
@@ -14659,20 +15832,40 @@ impl Mechanics {
                         let l0 = lam_h1[idx] * inv_h;
                         let l1 = lam_h2[idx] * inv_h;
                         let l2 = lam_h3[idx] * inv_h;
+                        let (mut d0, mut d1, mut d2) = (0.0f64, 0.0f64, 0.0f64);
                         for k in 0..usize::from(*len) {
-                            let ri = sub3(old_pos[usize::from(nodes[k])], cm);
+                            let ni = usize::from(nodes[k]);
+                            let ri = sub3(old_pos[ni], cm);
                             let t0 = cross3(ri, rows[0].g[k]);
                             let t1 = cross3(ri, rows[1].g[k]);
                             let t2 = cross3(ri, rows[2].g[k]);
                             sum[0] += l0 * t0[0] + l1 * t1[0] + l2 * t2[0];
                             sum[1] += l0 * t0[1] + l1 * t1[1] + l2 * t2[1];
                             sum[2] += l0 * t0[2] + l1 * t1[2] + l2 * t2[2];
+                            let dpk = dp[ni];
+                            d0 += dot3(rows[0].g[k], dpk);
+                            d1 += dot3(rows[1].g[k], dpk);
+                            d2 += dot3(rows[2].g[k], dpk);
                         }
-                        sum
+                        let w = (lam_h1[idx] * inv_h2) * d0
+                            + (lam_h2[idx] * inv_h2) * d1
+                            + (lam_h3[idx] * inv_h2) * d2;
+                        (
+                            sum,
+                            w,
+                            *comp,
+                            lam_h1[idx] * lam_h1[idx]
+                                + lam_h2[idx] * lam_h2[idx]
+                                + lam_h3[idx] * lam_h3[idx],
+                            false,
+                            usize::from(*src_idx),
+                        )
                     }
                     LinHingeOp::CosseratPair {
                         nodes,
                         e_idx,
+                        comp,
+                        src_idx,
                         row1,
                         row2,
                         ..
@@ -14680,20 +15873,38 @@ impl Mechanics {
                         let mut sum = [0.0f64; 3];
                         let l1 = lam_h1[idx] * inv_h;
                         let l2 = lam_h2[idx] * inv_h;
+                        let (mut d1, mut d2) = (0.0f64, 0.0f64);
                         for k in 0..3 {
-                            let ri = sub3(old_pos[nodes[k]], cm);
+                            let ni = nodes[k];
+                            let ri = sub3(old_pos[ni], cm);
                             let t1 = cross3(ri, row1.g[k]);
                             let t2 = cross3(ri, row2.g[k]);
                             sum[0] += l1 * t1[0] + l2 * t2[0];
                             sum[1] += l1 * t1[1] + l2 * t2[1];
                             sum[2] += l1 * t1[2] + l2 * t2[2];
+                            let dpk = dp[ni];
+                            d1 += dot3(row1.g[k], dpk);
+                            d2 += dot3(row2.g[k], dpk);
                         }
+                        let psi = psi_acc_ref.get(*e_idx).copied().unwrap_or(0.0);
+                        d1 += row1.gp * psi;
+                        d2 += row2.gp * psi;
+                        let w = (lam_h1[idx] * inv_h2) * d1 + (lam_h2[idx] * inv_h2) * d2;
                         let ts = scale3(old_t_ref[*e_idx], l1 * row1.gp + l2 * row2.gp);
-                        [sum[0] + ts[0], sum[1] + ts[1], sum[2] + ts[2]]
+                        (
+                            [sum[0] + ts[0], sum[1] + ts[1], sum[2] + ts[2]],
+                            w,
+                            *comp,
+                            lam_h1[idx] * lam_h1[idx] + lam_h2[idx] * lam_h2[idx],
+                            false,
+                            usize::from(*src_idx),
+                        )
                     }
                     LinHingeOp::CosseratTriplet {
                         nodes,
                         e_idx,
+                        comp,
+                        src_idx,
                         rows,
                         ..
                     } => {
@@ -14701,42 +15912,112 @@ impl Mechanics {
                         let l0 = lam_h1[idx] * inv_h;
                         let l1 = lam_h2[idx] * inv_h;
                         let l2 = lam_h3[idx] * inv_h;
+                        let (mut d0, mut d1, mut d2) = (0.0f64, 0.0f64, 0.0f64);
                         for k in 0..3 {
-                            let ri = sub3(old_pos[nodes[k]], cm);
+                            let ni = nodes[k];
+                            let ri = sub3(old_pos[ni], cm);
                             let t0 = cross3(ri, rows[0].g[k]);
                             let t1 = cross3(ri, rows[1].g[k]);
                             let t2 = cross3(ri, rows[2].g[k]);
                             sum[0] += l0 * t0[0] + l1 * t1[0] + l2 * t2[0];
                             sum[1] += l0 * t0[1] + l1 * t1[1] + l2 * t2[1];
                             sum[2] += l0 * t0[2] + l1 * t1[2] + l2 * t2[2];
+                            let dpk = dp[ni];
+                            d0 += dot3(rows[0].g[k], dpk);
+                            d1 += dot3(rows[1].g[k], dpk);
+                            d2 += dot3(rows[2].g[k], dpk);
                         }
+                        let psi = psi_acc_ref.get(*e_idx).copied().unwrap_or(0.0);
+                        d0 += rows[0].gp * psi;
+                        d1 += rows[1].gp * psi;
+                        d2 += rows[2].gp * psi;
+                        let w = (lam_h1[idx] * inv_h2) * d0
+                            + (lam_h2[idx] * inv_h2) * d1
+                            + (lam_h3[idx] * inv_h2) * d2;
                         let ts = scale3(
                             old_t_ref[*e_idx],
                             l0 * rows[0].gp + l1 * rows[1].gp + l2 * rows[2].gp,
                         );
-                        [sum[0] + ts[0], sum[1] + ts[1], sum[2] + ts[2]]
+                        (
+                            [sum[0] + ts[0], sum[1] + ts[1], sum[2] + ts[2]],
+                            w,
+                            *comp,
+                            lam_h1[idx] * lam_h1[idx]
+                                + lam_h2[idx] * lam_h2[idx]
+                                + lam_h3[idx] * lam_h3[idx],
+                            false,
+                            usize::from(*src_idx),
+                        )
                     }
                     LinHingeOp::CosseratTwist {
                         nodes,
                         e_in,
                         e_out,
+                        comp,
+                        src_idx,
                         row,
                         ..
                     } => {
                         let mut sum = [0.0f64; 3];
                         let l1 = lam_h1[idx] * inv_h;
+                        let mut d1 = 0.0f64;
                         for k in 0..3 {
-                            let ri = sub3(old_pos[nodes[k]], cm);
+                            let ni = nodes[k];
+                            let ri = sub3(old_pos[ni], cm);
                             let t1 = cross3(ri, row.g[k]);
                             sum[0] += l1 * t1[0];
                             sum[1] += l1 * t1[1];
                             sum[2] += l1 * t1[2];
+                            d1 += dot3(row.g[k], dp[ni]);
                         }
+                        let p1 = psi_acc_ref.get(*e_in).copied().unwrap_or(0.0);
+                        let p2 = psi_acc_ref.get(*e_out).copied().unwrap_or(0.0);
+                        d1 += row.gp1 * p1 + row.gp2 * p2;
+                        let w = (lam_h1[idx] * inv_h2) * d1;
                         let ts1 = scale3(old_t_ref[*e_in], l1 * row.gp1);
                         let ts2 = scale3(old_t_ref[*e_out], l1 * row.gp2);
-                        [sum[0] + ts1[0] + ts2[0], sum[1] + ts1[1] + ts2[1], sum[2] + ts1[2] + ts2[2]]
+                        (
+                            [sum[0] + ts1[0] + ts2[0], sum[1] + ts1[1] + ts2[1], sum[2] + ts1[2] + ts2[2]],
+                            w,
+                            *comp,
+                            lam_h1[idx] * lam_h1[idx],
+                            true,
+                            usize::from(*src_idx),
+                        )
                     }
                 };
+                let u_s = 0.5 * comp_op * inv_h2 * lam_sq;
+                let prev_u = if let Some(ws) = ws_opt.as_mut() {
+                    if is_twist {
+                        if src_idx >= ws.prev_twist_u_j.len() {
+                            ws.prev_twist_u_j.resize(src_idx + 1, 0.0);
+                        }
+                        let pu = ws.prev_twist_u_j[src_idx];
+                        if u_s.is_finite() {
+                            ws.prev_twist_u_j[src_idx] = u_s;
+                        }
+                        pu
+                    } else if src_idx < ws.prev_hinge_u_j.len() {
+                        let pu = ws.prev_hinge_u_j[src_idx];
+                        if u_s.is_finite() {
+                            ws.prev_hinge_u_j[src_idx] = u_s;
+                        }
+                        pu
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                let dw = w_op + (u_s - prev_u);
+                if dw.is_finite() {
+                    aud.substep_work_net_j += dw;
+                    if dw > 0.0 {
+                        aud.substep_work_pos_j += dw;
+                    }
+                } else {
+                    aud.nonfinite_work_events += 1;
+                }
                 aud.total_hinge_torque_com[0] += tau_imp[0];
                 aud.total_hinge_torque_com[1] += tau_imp[1];
                 aud.total_hinge_torque_com[2] += tau_imp[2];
@@ -14752,6 +16033,47 @@ impl Mechanics {
                 ];
                 aud.max_hinge_torque_perp =
                     select_max(aud.max_hinge_torque_perp, libm::sqrt(dot3(perp, perp)));
+            }
+            if n_ls_tot > 0 {
+                let (ls_sl, lam_ls_sl): (&[LinPair], &[f64]) = if lin_struts_ovf.is_empty() {
+                    (&lin_struts[..n_ls], &lam_s[..n_ls])
+                } else {
+                    (&lin_struts_ovf[..], &lam_s_ovf[..])
+                };
+                for s_i in 0..n_ls_tot {
+                    let ls = &ls_sl[s_i];
+                    let raw_idx = usize::from(ls.src_idx);
+                    if !cross_struts
+                        .get(raw_idx)
+                        .is_some_and(|cs| cs.coupled_hinge >= 0)
+                    {
+                        continue;
+                    }
+                    let lam = lam_ls_sl[s_i];
+                    let w_s = (lam * inv_h2) * (dot3(ls.g, dp[ls.v]) - dot3(ls.g, dp[ls.u]));
+                    let u_s = 0.5 * ls.comp * inv_h2 * (lam * lam);
+                    let prev_u = if let Some(ws) = ws_opt.as_mut() {
+                        if raw_idx >= ws.prev_strut_u_j.len() {
+                            ws.prev_strut_u_j.resize(raw_idx + 1, 0.0);
+                        }
+                        let pu = ws.prev_strut_u_j[raw_idx];
+                        if u_s.is_finite() {
+                            ws.prev_strut_u_j[raw_idx] = u_s;
+                        }
+                        pu
+                    } else {
+                        0.0
+                    };
+                    let dw = w_s + (u_s - prev_u);
+                    if dw.is_finite() {
+                        aud.substep_work_net_j += dw;
+                        if dw > 0.0 {
+                            aud.substep_work_pos_j += dw;
+                        }
+                    } else {
+                        aud.nonfinite_work_events += 1;
+                    }
+                }
             }
         }
 
@@ -14786,6 +16108,7 @@ impl Mechanics {
             radii: radii_vec,
             cache,
             cosserat,
+            actuator_energy,
             substep_guard_entries,
             substep_clamp_count,
             substep_nonfinite_recoveries,
@@ -14802,9 +16125,9 @@ impl Mechanics {
         let h = DT / N_SUB as f64;
         let inv_h = 1.0 / h;
         let inv_h2 = inv_h * inv_h;
-        let len_comp = 1e-7 * inv_h2;
+        let len_comp = HYDRO_LEN_COMPLIANCE * inv_h2;
         let hinge_comp = HINGE_COMPLIANCE * inv_h2;
-        let strut_comp = 5e-6 * inv_h2;
+        let strut_comp = STRUT_COMPLIANCE * inv_h2;
         let (rho, mu, flow) = if use_air {
             (env.air.rho, env.air.mu, env.wind)
         } else {
@@ -14824,6 +16147,13 @@ impl Mechanics {
             Self::refresh_pelagic_fluid_rft_cold(cache_mut, radii, n, fkey, rho, mu, h);
         }
         let c_ref: &MechanicsCache = &*cache_mut;
+        if audit.is_some()
+            && actuator_energy
+                .as_deref()
+                .is_none_or(|s| s.cache_key != c_ref.key)
+        {
+            *actuator_energy = Some(Self::init_actuator_energy_for_cache(c_ref));
+        }
         let body_rot = c_ref.last_rot;
         let use_planar_motor = !c_ref.geom.has_3d_rest;
         let has_hub_edges = c_ref.geom.has_hub_edges;
@@ -14847,14 +16177,18 @@ impl Mechanics {
         }
 
         if any_hydro {
-            for i in 0..n {
-                let cn = &cold_nodes[i];
-                target_len[i] = if hot_nodes[i].is_hydro {
-                    let act = node_actuation.get(i).copied().unwrap_or(0.0).clamp(-1.0, 1.0);
-                    cn.rest_len * (1.0 + cn.level_sign * 0.12 * act)
-                } else {
-                    cn.rest_len
-                };
+            if let Some(state) = actuator_energy.as_deref().filter(|s| s.use_precomputed_hydro) {
+                target_len[..n].copy_from_slice(&state.precomputed_hydro_target[..n]);
+            } else {
+                for i in 0..n {
+                    let cn = &cold_nodes[i];
+                    target_len[i] = if hot_nodes[i].is_hydro {
+                        let act = node_actuation.get(i).copied().unwrap_or(0.0).clamp(-1.0, 1.0);
+                        cn.rest_len * (1.0 + cn.level_sign * 0.12 * act)
+                    } else {
+                        cn.rest_len
+                    };
+                }
             }
         } else {
             for i in 0..n {
@@ -14883,7 +16217,7 @@ impl Mechanics {
         let mut init_pos = [[0.0f64; 3]; CAP];
         let mut init_vel = [[0.0f64; 3]; CAP];
         let mut init_rad = [0.0f64; CAP];
-        let (init_ge, init_sc, init_nf, init_hd_fb, init_audit, init_coss) = if check_breach {
+        let (init_ge, init_sc, init_nf, init_hd_fb, mut init_audit, init_coss) = if check_breach {
             init_pos[..n].copy_from_slice(pos);
             init_vel[..n].copy_from_slice(vel);
             init_rad[..n].copy_from_slice(radii);
@@ -14892,7 +16226,9 @@ impl Mechanics {
                 *substep_clamp_count,
                 *substep_nonfinite_recoveries,
                 *hd_runtime_fallbacks,
-                audit.as_deref().copied(),
+                audit
+                    .as_deref()
+                    .map(|a| Box::new((*a, actuator_energy.as_deref().map(|s| s.snapshot_work())))),
                 cosserat.clone(),
             )
         } else {
@@ -14998,8 +16334,11 @@ impl Mechanics {
                     *substep_nonfinite_recoveries = init_nf;
                     *hd_runtime_fallbacks = init_hd_fb;
                     *cosserat = init_coss;
-                    if let (Some(dst), Some(src)) = (audit.as_deref_mut(), init_audit) {
-                        *dst = src;
+                    if let (Some(dst), Some(src)) = (audit.as_deref_mut(), init_audit.take()) {
+                        *dst = src.0;
+                        if let (Some(ws), Some(ws_snap)) = (actuator_energy.as_deref_mut(), src.1) {
+                            ws.restore_work(ws_snap);
+                        }
                     }
                     return false;
                 }
@@ -15230,10 +16569,16 @@ impl Mechanics {
             }
 
             // 3. Common-configuration `Proto 3` substep solver (`old_pos`).
-            let mut sub_audit_snap = None;
+            let mut sub_audit_snap: Option<Box<(GroundedStepAudit, Option<PersistentWorkSnapshot>)>> =
+                None;
             let mut sub_hd_fb_snap = 0u64;
             if !sub_grounded {
-                sub_audit_snap = audit.as_deref().copied();
+                if let Some(a) = audit.as_deref() {
+                    sub_audit_snap = Some(Box::new((
+                        *a,
+                        actuator_energy.as_deref().map(|s| s.snapshot_work()),
+                    )));
+                }
                 sub_hd_fb_snap = *hd_runtime_fallbacks;
             }
             loop {
@@ -15287,7 +16632,7 @@ impl Mechanics {
                         &weff_arr[..n],
                         &f_ext_audit[..n],
                         pos,
-                        audit.as_deref_mut(),
+                        audit.as_deref_mut().map(|a| (a, actuator_energy.as_deref_mut())),
                     );
                     break;
                 }
@@ -15325,7 +16670,7 @@ impl Mechanics {
                     &weff_arr[..n],
                     &f_ext_audit[..n],
                     pos,
-                    audit.as_deref_mut(),
+                    audit.as_deref_mut().map(|a| (a, actuator_energy.as_deref_mut())),
                 );
                 if !(has_bounds
                     && env.ground_z_m.is_finite()
@@ -15333,8 +16678,11 @@ impl Mechanics {
                 {
                     break;
                 }
-                if let (Some(dst), Some(src)) = (audit.as_deref_mut(), sub_audit_snap) {
-                    *dst = src;
+                if let (Some(dst), Some(src)) = (audit.as_deref_mut(), sub_audit_snap.take()) {
+                    *dst = src.0;
+                    if let (Some(ws), Some(ws_snap)) = (actuator_energy.as_deref_mut(), src.1) {
+                        ws.restore_work(ws_snap);
+                    }
                 }
                 *hd_runtime_fallbacks = sub_hd_fb_snap;
                 if projected_planar_dp {
@@ -15405,8 +16753,13 @@ impl Mechanics {
                             *substep_nonfinite_recoveries = init_nf;
                             *hd_runtime_fallbacks = init_hd_fb;
                             *cosserat = init_coss;
-                            if let (Some(dst), Some(src)) = (audit.as_deref_mut(), init_audit) {
-                                *dst = src;
+                            if let (Some(dst), Some(src)) = (audit.as_deref_mut(), init_audit.take()) {
+                                *dst = src.0;
+                                if let (Some(ws), Some(ws_snap)) =
+                                    (actuator_energy.as_deref_mut(), src.1)
+                                {
+                                    ws.restore_work(ws_snap);
+                                }
                             }
                             return false;
                         }
@@ -15462,8 +16815,11 @@ impl Mechanics {
                     *substep_nonfinite_recoveries = init_nf;
                     *hd_runtime_fallbacks = init_hd_fb;
                     *cosserat = init_coss;
-                    if let (Some(dst), Some(src)) = (audit.as_deref_mut(), init_audit) {
-                        *dst = src;
+                    if let (Some(dst), Some(src)) = (audit.as_deref_mut(), init_audit.take()) {
+                        *dst = src.0;
+                        if let (Some(ws), Some(ws_snap)) = (actuator_energy.as_deref_mut(), src.1) {
+                            ws.restore_work(ws_snap);
+                        }
                     }
                     return false;
                 }
@@ -15499,8 +16855,13 @@ impl Mechanics {
                         *substep_nonfinite_recoveries = init_nf;
                         *hd_runtime_fallbacks = init_hd_fb;
                         *cosserat = init_coss;
-                        if let (Some(dst), Some(src)) = (audit.as_deref_mut(), init_audit) {
-                            *dst = src;
+                        if let (Some(dst), Some(src)) = (audit.as_deref_mut(), init_audit.take()) {
+                            *dst = src.0;
+                            if let (Some(ws), Some(ws_snap)) =
+                                (actuator_energy.as_deref_mut(), src.1)
+                            {
+                                ws.restore_work(ws_snap);
+                            }
                         }
                         return false;
                     }
@@ -15565,8 +16926,11 @@ impl Mechanics {
                 *substep_nonfinite_recoveries = init_nf;
                 *hd_runtime_fallbacks = init_hd_fb;
                 *cosserat = init_coss;
-                if let (Some(dst), Some(src)) = (audit.as_deref_mut(), init_audit) {
-                    *dst = src;
+                if let (Some(dst), Some(src)) = (audit.as_deref_mut(), init_audit.take()) {
+                    *dst = src.0;
+                    if let (Some(ws), Some(ws_snap)) = (actuator_energy.as_deref_mut(), src.1) {
+                        ws.restore_work(ws_snap);
+                    }
                 }
                 return false;
             }
@@ -16290,6 +17654,12 @@ impl Mechanics {
         if let Some(res) = proto3_simd::try_step_pelagic_proto3_pair_sse2(
             m0, m1, g0, g1, cpg0, scale0, turn0, env0, cpg1, scale1, turn1, env1,
         ) {
+            for m in [&mut *m0, &mut *m1] {
+                if let Some(state) = m.actuator_energy.as_deref_mut() {
+                    state.has_precomputed_targets = false;
+                    state.use_precomputed_hydro = false;
+                }
+            }
             return res;
         }
         (
@@ -16424,6 +17794,12 @@ impl Mechanics {
                 )
             } {
                 Ok(res) => {
+                    for m in [&mut *m0, &mut *m1, &mut *m2, &mut *m3] {
+                        if let Some(state) = m.actuator_energy.as_deref_mut() {
+                            state.has_precomputed_targets = false;
+                            state.use_precomputed_hydro = false;
+                        }
+                    }
                     scratch.proto3_quad_hits += 1;
                     return res;
                 }
@@ -20372,9 +21748,9 @@ impl Mechanics {
         let h = DT / (n_sub as f64);
         let inv_h = 1.0 / h;
         let inv_h2 = inv_h * inv_h;
-        let len_comp = 1e-7 * inv_h2;
+        let len_comp = HYDRO_LEN_COMPLIANCE * inv_h2;
         let hinge_comp = HINGE_COMPLIANCE * inv_h2;
-        let strut_comp = 5e-6 * inv_h2;
+        let strut_comp = STRUT_COMPLIANCE * inv_h2;
         let ground_mu = if env.ground_mu.is_finite() {
             env.ground_mu.max(0.0)
         } else {
@@ -20419,6 +21795,7 @@ impl Mechanics {
             radii: radii_vec,
             cache: cache_slot,
             cosserat,
+            actuator_energy,
             substep_guard_entries,
             substep_clamp_count,
             substep_nonfinite_recoveries,
@@ -20432,18 +21809,35 @@ impl Mechanics {
 
         let (any_hydro, n_cached_struts) = {
             let cache = cache_slot.as_deref().unwrap();
-            let any_hydro = cache.geom.any_hydro;
+            if audit.is_some()
+                && actuator_energy
+                    .as_deref()
+                    .is_none_or(|s| s.cache_key != cache.key)
             {
-                let hot_nodes = cache.hot_nodes_slice();
+                *actuator_energy = Some(Self::init_actuator_energy_for_cache(cache));
+            }
+            let any_hydro = cache.geom.any_hydro;
+            if any_hydro {
+                if let Some(state) = actuator_energy.as_deref().filter(|s| s.use_precomputed_hydro)
+                {
+                    target_len[..n].copy_from_slice(&state.precomputed_hydro_target[..n]);
+                } else {
+                    let hot_nodes = cache.hot_nodes_slice();
+                    let cold_nodes = cache.cold_nodes_slice();
+                    for i in 0..n {
+                        let cn = &cold_nodes[i];
+                        target_len[i] = if hot_nodes[i].is_hydro {
+                            let act = node_actuation.get(i).copied().unwrap_or(0.0).clamp(-1.0, 1.0);
+                            cn.rest_len * (1.0 + cn.level_sign * 0.12 * act)
+                        } else {
+                            cn.rest_len
+                        };
+                    }
+                }
+            } else {
                 let cold_nodes = cache.cold_nodes_slice();
                 for i in 0..n {
-                    let cn = &cold_nodes[i];
-                    target_len[i] = if any_hydro && hot_nodes[i].is_hydro {
-                        let act = node_actuation.get(i).copied().unwrap_or(0.0).clamp(-1.0, 1.0);
-                        cn.rest_len * (1.0 + cn.level_sign * 0.12 * act)
-                    } else {
-                        cn.rest_len
-                    };
+                    target_len[i] = cold_nodes[i].rest_len;
                 }
             }
             let n_cached_struts = if cache.geom.n_struts > 0 {
@@ -21098,10 +22492,16 @@ impl Mechanics {
             }
 
             // 5. Common-configuration `Proto 3` substep solver (`old_pos`).
-            let mut sub_audit_snap = None;
+            let mut sub_audit_snap: Option<Box<(GroundedStepAudit, Option<PersistentWorkSnapshot>)>> =
+                None;
             let mut sub_hd_fb_snap = 0u64;
             if !sub_grounded {
-                sub_audit_snap = audit.as_deref().copied();
+                if let Some(a) = audit.as_deref() {
+                    sub_audit_snap = Some(Box::new((
+                        *a,
+                        actuator_energy.as_deref().map(|s| s.snapshot_work()),
+                    )));
+                }
                 sub_hd_fb_snap = hd_fb_local;
             }
             loop {
@@ -21155,7 +22555,7 @@ impl Mechanics {
                         &weff_arr[..n],
                         &f_ext_audit[..n],
                         &mut pos[..n],
-                        audit.as_deref_mut(),
+                        audit.as_deref_mut().map(|a| (a, actuator_energy.as_deref_mut())),
                     );
                     break;
                 }
@@ -21193,15 +22593,18 @@ impl Mechanics {
                     &weff_arr[..n],
                     &f_ext_audit[..n],
                     &mut pos[..n],
-                    audit.as_deref_mut(),
+                    audit.as_deref_mut().map(|a| (a, actuator_energy.as_deref_mut())),
                 );
                 if !(env.ground_z_m.is_finite()
                     && substep_induced_floor_contact(n, &pos[..n], &old_pos[..n], &z_floor_arr[..n]))
                 {
                     break;
                 }
-                if let (Some(dst), Some(src)) = (audit.as_deref_mut(), sub_audit_snap) {
-                    *dst = src;
+                if let (Some(dst), Some(src)) = (audit.as_deref_mut(), sub_audit_snap.take()) {
+                    *dst = src.0;
+                    if let (Some(ws), Some(ws_snap)) = (actuator_energy.as_deref_mut(), src.1) {
+                        ws.restore_work(ws_snap);
+                    }
                 }
                 hd_fb_local = sub_hd_fb_snap;
                 if projected_planar_dp {
@@ -40029,5 +41432,96 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn p03_persistent_substep_work_tracks_sign_reversals_and_cross_struts() {
+        let mut tis = [0.0; TISSUE_COUNT];
+        tis[tissue::MUSCLE] = 0.6;
+        tis[tissue::STRUCTURE] = 0.4;
+        let mut g_strut = chain_graph(3);
+        for nd in &mut g_strut.nodes {
+            nd.tissue = tis;
+        }
+        g_strut.nodes[0].parent = None;
+        g_strut.nodes[0].rest = [0.0, 0.0, 0.0];
+        g_strut.nodes[1].parent = Some(0);
+        g_strut.nodes[1].rest = [0.015, 0.008, 0.0];
+        g_strut.nodes[2].parent = Some(0);
+        g_strut.nodes[2].rest = [0.015, -0.008, 0.0];
+        g_strut.edges = vec![[0, 1], [0, 2], [1, 2]];
+
+        let mut g_no_strut = g_strut.clone();
+        g_no_strut.edges = vec![[0, 1], [0, 2]];
+
+        let mut m_strut = Mechanics::from_graph(&g_strut, [0.0; 3]);
+        m_strut.ensure_cache(&g_strut, 3);
+        assert!(
+            m_strut
+                .cache
+                .as_deref()
+                .unwrap()
+                .struts_slice()
+                .iter()
+                .any(|s| s.coupled_hinge >= 0),
+            "triangle fixture must build a hinge-coupled CrossStrut"
+        );
+        let mut m_no_strut = Mechanics::from_graph(&g_no_strut, [0.0; 3]);
+        m_no_strut.ensure_cache(&g_no_strut, 3);
+        assert!(
+            m_no_strut.cache.as_deref().unwrap().struts_slice().is_empty(),
+            "open twin fixture must have no CrossStrut"
+        );
+
+        let env = fluid_env(1000.0, 1e-3, [0.0; 3]);
+        let budget = 5.0e-4;
+        let run_seq = |m: &mut Mechanics, g: &Graph| -> (f64, f64) {
+            let mut sum_pos = 0.0;
+            let mut sum_net = 0.0;
+            for tick in 0..32usize {
+                let (cpg, turn_bias) = if tick < 16 {
+                    ([0.8; 8], 0.35)
+                } else {
+                    ([-0.8; 8], -0.35)
+                };
+                let (_, _, _, aud) = m.step_3d_driven_cpg_with_work_audit_budget(
+                    g,
+                    &cpg,
+                    1.0,
+                    turn_bias,
+                    &env,
+                    Some(budget),
+                    true,
+                );
+                assert_eq!(aud.nonfinite_work_events, 0, "tick {tick} emitted non-finite work");
+                assert!(
+                    aud.param_work_pos_j <= budget * (1.0 + 1e-9) + 1e-12,
+                    "tick {tick} exceeded budget: {} > {budget}",
+                    aud.param_work_pos_j
+                );
+                assert!(aud.substep_work_pos_j >= 0.0 && aud.substep_work_pos_j.is_finite());
+                assert!(
+                    aud.substep_work_pos_j >= aud.substep_work_net_j - 1e-15,
+                    "tick {tick} substep pos < net: {} vs {}",
+                    aud.substep_work_pos_j,
+                    aud.substep_work_net_j
+                );
+                sum_pos += aud.substep_work_pos_j;
+                sum_net += aud.substep_work_net_j;
+            }
+            (sum_pos, sum_net)
+        };
+
+        let (sub_pos_strut, sub_net_strut) = run_seq(&mut m_strut, &g_strut);
+        let (sub_pos_open, _) = run_seq(&mut m_no_strut, &g_no_strut);
+        assert!(sub_pos_strut > 0.0, "coupled strut fixture must accumulate positive work");
+        assert!(
+            sub_pos_strut > sub_net_strut + 1e-12,
+            "sign reversal must separate positive work ({sub_pos_strut}) from signed net work ({sub_net_strut})"
+        );
+        assert!(
+            (sub_pos_strut - sub_pos_open).abs() > 1e-12,
+            "coupled CrossStrut must measurably contribute budgeted work: strut={sub_pos_strut}, open={sub_pos_open}"
+        );
     }
 }

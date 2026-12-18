@@ -218,6 +218,51 @@ enum Mode {
             value_parser = clap::value_parser!(bool)
         )]
         use_prepaid_stroke_escrow: Option<bool>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        use_settled_interoception: Option<bool>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        disable_sh_linear_slip: Option<bool>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        use_physical_modal_admission: Option<bool>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        disable_fixed_rollout_candidates: Option<bool>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        use_funded_target_slew: Option<bool>,
         #[arg(long)]
         save_ckpt: Option<PathBuf>,
     },
@@ -388,6 +433,51 @@ enum Mode {
             value_parser = clap::value_parser!(bool)
         )]
         use_prepaid_stroke_escrow: Option<bool>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        use_settled_interoception: Option<bool>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        disable_sh_linear_slip: Option<bool>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        use_physical_modal_admission: Option<bool>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        disable_fixed_rollout_candidates: Option<bool>,
+        #[arg(
+            long,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true",
+            require_equals = true,
+            value_parser = clap::value_parser!(bool)
+        )]
+        use_funded_target_slew: Option<bool>,
         #[arg(
             long,
             action = clap::ArgAction::Set,
@@ -2504,6 +2594,8 @@ fn main() -> Result<()> {
                 "spore_cap_denied": w.life.spore_cap_denied,
                 "detritus_budget": detritus_budget,
                 "cap_telemetry": cap_telemetry,
+                "arena_capacity_audit": arena_capacity_audit(&w.patho.arena),
+                "r2_audit": r2_world_audit_json(&w),
                 "top_motile_sample": top_sample,
             });
             println!("{}", serde_json::to_string_pretty(&out)?);
@@ -2516,7 +2608,14 @@ fn main() -> Result<()> {
                 "seed": w.seed,
                 "organisms": w.life.organisms.len(),
                 "population_audit": population_genetic_audit(&w.life.organisms, w.seed),
-                "ablation_audit": cohort_ablation_audit(&w.life.organisms, w.seed),
+                "ablation_audit": cohort_ablation_audit(
+                    &w.life.organisms,
+                    w.seed,
+                    w.life.use_prepaid_stroke_escrow,
+                    w.life.disable_fixed_rollout_candidates,
+                    w.life.use_funded_target_slew,
+                ),
+                "arena_capacity_audit": arena_capacity_audit(&w.patho.arena),
             });
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
@@ -2547,6 +2646,11 @@ fn main() -> Result<()> {
             use_unified_feeding_kernel,
             use_energetic_germination,
             use_prepaid_stroke_escrow,
+            use_settled_interoception,
+            disable_sh_linear_slip,
+            use_physical_modal_admission,
+            disable_fixed_rollout_candidates,
+            use_funded_target_slew,
             save_ckpt,
         } => {
             // 1. Exact symmetry & zero-bias audit (basal founders + mutation sampler + mirrored cues).
@@ -2753,6 +2857,23 @@ fn main() -> Result<()> {
                                     let eff_prepaid = use_prepaid_stroke_escrow
                                         .unwrap_or(w.life.use_prepaid_stroke_escrow);
                                     w.life.set_prepaid_stroke_escrow(eff_prepaid);
+                                    let eff_settled_intero = use_settled_interoception
+                                        .unwrap_or(w.life.use_settled_interoception);
+                                    let eff_disable_sh_slip = disable_sh_linear_slip
+                                        .unwrap_or(w.life.disable_sh_linear_slip);
+                                    let eff_phys_modal = use_physical_modal_admission
+                                        .unwrap_or(w.life.use_physical_modal_admission);
+                                    let eff_disable_rollout = disable_fixed_rollout_candidates
+                                        .unwrap_or(w.life.disable_fixed_rollout_candidates);
+                                    let eff_funded_slew = use_funded_target_slew
+                                        .unwrap_or(w.life.use_funded_target_slew);
+                                    w.life.set_r2_modes(
+                                        eff_settled_intero,
+                                        eff_disable_sh_slip,
+                                        eff_phys_modal,
+                                        eff_disable_rollout,
+                                        eff_funded_slew,
+                                    );
                                     w.life.track_mutation_stats = true;
                                     w.life.track_stroke_telemetry = true;
                                     w.life.track_ecology_ledger = true;
@@ -2813,58 +2934,60 @@ fn main() -> Result<()> {
                                     w.patho_clade_log = None;
                                     // Fixed-cohort taxis assays (B1 clean transfer vs raw vs eta=0 vs cadence-4 vs w_act1 swap vs genome reset).
                                     let prepaid = w.life.use_prepaid_stroke_escrow;
+                                    let disable_rollout = w.life.disable_fixed_rollout_candidates;
+                                    let funded_slew = w.life.use_funded_target_slew;
                                     let (cohort_tier, cohort_idx) = sim_life::select_taxis_cohort_indices(&w.life.organisms);
-                                    let (diag, tel_b1) = sim_life::taxis_assay_cohort_opts_with_prepaid(
-                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.05, 1.0, 1.0,
-                                        sim_life::TaxisTransferMode::CleanTransfer, prepaid,
+                                    let (diag, tel_b1) = sim_life::taxis_assay_cohort_full_r2(
+                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.05, 0.05, 1.0, 1.0,
+                                        sim_life::TaxisTransferMode::CleanTransfer, true, true, 0.0, prepaid, disable_rollout, funded_slew,
                                     );
-                                    let (diag_raw, tel_raw) = sim_life::taxis_assay_cohort_opts_with_prepaid(
-                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.05, 1.0, 1.0,
-                                        sim_life::TaxisTransferMode::RawLive, prepaid,
+                                    let (diag_raw, tel_raw) = sim_life::taxis_assay_cohort_full_r2(
+                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.05, 0.05, 1.0, 1.0,
+                                        sim_life::TaxisTransferMode::RawLive, true, true, 0.0, prepaid, disable_rollout, funded_slew,
                                     );
-                                    let (diag_b1_eta0, _) = sim_life::taxis_assay_cohort_opts_with_prepaid(
-                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.0, 1.0, 1.0,
-                                        sim_life::TaxisTransferMode::CleanTransfer, prepaid,
+                                    let (diag_b1_eta0, _) = sim_life::taxis_assay_cohort_full_r2(
+                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.0, 0.0, 1.0, 1.0,
+                                        sim_life::TaxisTransferMode::CleanTransfer, true, true, 0.0, prepaid, disable_rollout, funded_slew,
                                     );
-                                    let (diag_cadence4, _) = sim_life::taxis_assay_cohort_opts_with_prepaid(
-                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.04, 1.0, 1.0,
-                                        sim_life::TaxisTransferMode::CleanCadence4, prepaid,
+                                    let (diag_cadence4, _) = sim_life::taxis_assay_cohort_full_r2(
+                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.04, 0.04, 1.0, 1.0,
+                                        sim_life::TaxisTransferMode::CleanCadence4, true, true, 0.0, prepaid, disable_rollout, funded_slew,
                                     );
-                                    let (diag_swap_wact1, _) = sim_life::taxis_assay_cohort_opts_with_prepaid(
-                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.0, 1.0, 1.0,
-                                        sim_life::TaxisTransferMode::CleanSwapWact1Genome, prepaid,
+                                    let (diag_swap_wact1, _) = sim_life::taxis_assay_cohort_full_r2(
+                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.0, 0.0, 1.0, 1.0,
+                                        sim_life::TaxisTransferMode::CleanSwapWact1Genome, true, true, 0.0, prepaid, disable_rollout, funded_slew,
                                     );
-                                    let (diag_reset, _) = sim_life::taxis_assay_cohort_opts_with_prepaid(
-                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.0, 1.0, 1.0,
-                                        sim_life::TaxisTransferMode::GenomeReset, prepaid,
+                                    let (diag_reset, _) = sim_life::taxis_assay_cohort_full_r2(
+                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.0, 0.0, 1.0, 1.0,
+                                        sim_life::TaxisTransferMode::GenomeReset, true, true, 0.0, prepaid, disable_rollout, funded_slew,
                                     );
-                                    let (diag_reset_cad4, _) = sim_life::taxis_assay_cohort_opts_with_prepaid(
-                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.0, 1.0, 1.0,
-                                        sim_life::TaxisTransferMode::GenomeResetCadence4, prepaid,
+                                    let (diag_reset_cad4, _) = sim_life::taxis_assay_cohort_full_r2(
+                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.0, 0.0, 1.0, 1.0,
+                                        sim_life::TaxisTransferMode::GenomeResetCadence4, true, true, 0.0, prepaid, disable_rollout, funded_slew,
                                     );
-                                    let (diag_light, _) = sim_life::taxis_assay_cohort_opts_with_prepaid(
-                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.04, 1.0, 0.0,
-                                        sim_life::TaxisTransferMode::CleanCadence4, prepaid,
-                                    );
-                                    let (diag_chem, _) = sim_life::taxis_assay_cohort_opts_with_prepaid(
-                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.04, 0.0, 1.0,
-                                        sim_life::TaxisTransferMode::CleanCadence4, prepaid,
-                                    );
-                                    let (diag_full_light, _) = sim_life::taxis_assay_cohort_split_eta_ext_with_prepaid(
+                                    let (diag_light, _) = sim_life::taxis_assay_cohort_full_r2(
                                         &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.04, 0.04, 1.0, 0.0,
-                                        sim_life::TaxisTransferMode::CleanCadence4, true, false, prepaid,
+                                        sim_life::TaxisTransferMode::CleanCadence4, true, true, 0.0, prepaid, disable_rollout, funded_slew,
                                     );
-                                    let (diag_full_chem, _) = sim_life::taxis_assay_cohort_split_eta_ext_with_prepaid(
+                                    let (diag_chem, _) = sim_life::taxis_assay_cohort_full_r2(
                                         &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.04, 0.04, 0.0, 1.0,
-                                        sim_life::TaxisTransferMode::CleanCadence4, false, true, prepaid,
+                                        sim_life::TaxisTransferMode::CleanCadence4, true, true, 0.0, prepaid, disable_rollout, funded_slew,
                                     );
-                                    let (diag_opp, _) = sim_life::taxis_assay_cohort_opts_with_prepaid(
-                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.04, 1.0, -1.0,
-                                        sim_life::TaxisTransferMode::CleanCadence4, prepaid,
+                                    let (diag_full_light, _) = sim_life::taxis_assay_cohort_full_r2(
+                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.04, 0.04, 1.0, 0.0,
+                                        sim_life::TaxisTransferMode::CleanCadence4, true, false, 0.0, prepaid, disable_rollout, funded_slew,
                                     );
-                                    let (flat_check, _) = sim_life::taxis_assay_cohort_opts_with_prepaid(
-                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 0.0, 0.04, 1.0, 1.0,
-                                        sim_life::TaxisTransferMode::CleanCadence4, prepaid,
+                                    let (diag_full_chem, _) = sim_life::taxis_assay_cohort_full_r2(
+                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.04, 0.04, 0.0, 1.0,
+                                        sim_life::TaxisTransferMode::CleanCadence4, false, true, 0.0, prepaid, disable_rollout, funded_slew,
+                                    );
+                                    let (diag_opp, _) = sim_life::taxis_assay_cohort_full_r2(
+                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.04, 0.04, 1.0, -1.0,
+                                        sim_life::TaxisTransferMode::CleanCadence4, true, true, 0.0, prepaid, disable_rollout, funded_slew,
+                                    );
+                                    let (flat_check, _) = sim_life::taxis_assay_cohort_full_r2(
+                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 0.0, 0.04, 0.04, 1.0, 1.0,
+                                        sim_life::TaxisTransferMode::CleanCadence4, true, true, 0.0, prepaid, disable_rollout, funded_slew,
                                     );
                                     let neu_sub: Vec<_> = w
                                         .life
@@ -2873,7 +2996,21 @@ fn main() -> Result<()> {
                                         .filter(|o| o.expr.neural > 0.05)
                                         .cloned()
                                         .collect();
-                                    let diag_neu = sim_life::taxis_assay_detailed_with_prepaid(&neu_sub, w.seed, prepaid);
+                                    let (neu_tier, neu_idx) = sim_life::select_taxis_cohort_indices(&neu_sub);
+                                    let (diag_neu, _) = sim_life::taxis_assay_cohort_opts_r2(
+                                        &neu_sub,
+                                        neu_tier,
+                                        &neu_idx,
+                                        w.seed,
+                                        1.0,
+                                        0.04,
+                                        1.0,
+                                        1.0,
+                                        sim_life::TaxisTransferMode::CleanCadence4,
+                                        prepaid,
+                                        disable_rollout,
+                                        funded_slew,
+                                    );
                                     // Joint phenotype & predation eligibility census + evolved duplicated-locus channel distribution.
                                     let orgs_now = &w.life.organisms;
                                     let motile_and_neu05 = orgs_now.iter().filter(|o| o.land.is_none() && !o.sessile_anchored && o.nodes >= 3 && o.expr.muscle >= 0.08 && o.expr.neural > 0.05).count();
@@ -3029,8 +3166,13 @@ fn main() -> Result<()> {
                                         })
                                         .collect();
                                     let zero_drift = drift(&w).iter().all(|x| x == "0");
-                                    let ablation_audit =
-                                        cohort_ablation_audit(&w.life.organisms, w.seed);
+                                    let ablation_audit = cohort_ablation_audit(
+                                        &w.life.organisms,
+                                        w.seed,
+                                        w.life.use_prepaid_stroke_escrow,
+                                        w.life.disable_fixed_rollout_candidates,
+                                        w.life.use_funded_target_slew,
+                                    );
                                     if let Some(dir) = save_ckpt_ref {
                                         let (_hash, bytes) = pack(&w)?;
                                         fs::write(
@@ -3217,6 +3359,30 @@ fn main() -> Result<()> {
                                             json!(w.life.use_prepaid_stroke_escrow),
                                         );
                                         obj.insert(
+                                            "use_settled_interoception".to_string(),
+                                            json!(w.life.use_settled_interoception),
+                                        );
+                                        obj.insert(
+                                            "disable_sh_linear_slip".to_string(),
+                                            json!(w.life.disable_sh_linear_slip),
+                                        );
+                                        obj.insert(
+                                            "use_physical_modal_admission".to_string(),
+                                            json!(w.life.use_physical_modal_admission),
+                                        );
+                                        obj.insert(
+                                            "disable_fixed_rollout_candidates".to_string(),
+                                            json!(w.life.disable_fixed_rollout_candidates),
+                                        );
+                                        obj.insert(
+                                            "use_funded_target_slew".to_string(),
+                                            json!(w.life.use_funded_target_slew),
+                                        );
+                                        obj.insert(
+                                            "r2_audit".to_string(),
+                                            r2_world_audit_json(&w),
+                                        );
+                                        obj.insert(
                                             "mut_stats".to_string(),
                                             mut_stats_json(&w.life.mut_stats),
                                         );
@@ -3275,6 +3441,11 @@ fn main() -> Result<()> {
                     "use_unified_feeding_kernel": seed_reports.first().and_then(|s| s["use_unified_feeding_kernel"].as_bool()).unwrap_or(use_unified_feeding_kernel.unwrap_or(true)),
                     "use_energetic_germination": seed_reports.first().and_then(|s| s["use_energetic_germination"].as_bool()).unwrap_or(use_energetic_germination.unwrap_or(true)),
                     "use_prepaid_stroke_escrow": seed_reports.first().and_then(|s| s["use_prepaid_stroke_escrow"].as_bool()).unwrap_or(use_prepaid_stroke_escrow.unwrap_or(true)),
+                    "use_settled_interoception": seed_reports.first().and_then(|s| s["use_settled_interoception"].as_bool()).unwrap_or(use_settled_interoception.unwrap_or(false)),
+                    "disable_sh_linear_slip": seed_reports.first().and_then(|s| s["disable_sh_linear_slip"].as_bool()).unwrap_or(disable_sh_linear_slip.unwrap_or(false)),
+                    "use_physical_modal_admission": seed_reports.first().and_then(|s| s["use_physical_modal_admission"].as_bool()).unwrap_or(use_physical_modal_admission.unwrap_or(false)),
+                    "disable_fixed_rollout_candidates": seed_reports.first().and_then(|s| s["disable_fixed_rollout_candidates"].as_bool()).unwrap_or(disable_fixed_rollout_candidates.unwrap_or(false)),
+                    "use_funded_target_slew": seed_reports.first().and_then(|s| s["use_funded_target_slew"].as_bool()).unwrap_or(use_funded_target_slew.unwrap_or(false)),
                 },
                 "symmetry_audit": {
                     "basal_all_zero": basal_all_zero,
@@ -3457,6 +3628,11 @@ fn main() -> Result<()> {
             use_unified_feeding_kernel,
             use_energetic_germination,
             use_prepaid_stroke_escrow,
+            use_settled_interoception,
+            disable_sh_linear_slip,
+            use_physical_modal_admission,
+            disable_fixed_rollout_candidates,
+            use_funded_target_slew,
             disable_actuators,
             actuator_mode,
             focal_cohort,
@@ -3484,6 +3660,11 @@ fn main() -> Result<()> {
             use_unified_feeding_kernel,
             use_energetic_germination,
             use_prepaid_stroke_escrow,
+            use_settled_interoception,
+            disable_sh_linear_slip,
+            use_physical_modal_admission,
+            disable_fixed_rollout_candidates,
+            use_funded_target_slew,
             disable_actuators,
             actuator_mode.as_deref(),
             focal_cohort.as_deref(),
@@ -3817,8 +3998,10 @@ struct D5bLineageTrack {
     total_paid_stroke_uj: i64,
     stage4_paid_strokes_count: u64,
     stage4_total_paid_stroke_uj: i64,
-    stage4_micro_1uj_strokes: u64,
-    stage4_macro_gt5uj_strokes: u64,
+    stage4_eq_1uj_strokes: u64,
+    stage4_le_2uj_strokes: u64,
+    stage4_3_to_5uj_strokes: u64,
+    stage4_gt5uj_strokes: u64,
     g_drive_entry: bool,
     g_turn_entry: bool,
     g_bite_entry: bool,
@@ -3831,8 +4014,10 @@ struct D5bLineageTrack {
     any_paid_l_turn_ever: bool,
     expressed_drive_ever_any: bool,
     expressed_turn_ever_any: bool,
-    micro_1uj_strokes: u64,
-    macro_gt5uj_strokes: u64,
+    eq_1uj_strokes: u64,
+    le_2uj_strokes: u64,
+    b3_to_5uj_strokes: u64,
+    gt5uj_strokes: u64,
     ever_encysted: bool,
     in_spore_now: bool,
     reawakened: bool,
@@ -3850,6 +4035,7 @@ struct D5bLineageTrack {
 }
 
 fn arena_capacity_audit(arena: &sim_patho::StrainArena) -> Value {
+    let occ = arena.occupancy_breakdown();
     json!({
         "active_strains": arena.active_count(),
         "extant_strains": arena.extant_count(),
@@ -3858,8 +4044,318 @@ fn arena_capacity_audit(arena: &sim_patho::StrainArena) -> Value {
         "excision_capacity_refusals": arena.excision_capacity_refusals,
         "mutation_capacity_refusals": arena.mutation_capacity_refusals,
         "total_capacity_refusals": arena.total_capacity_refusals(),
+        "first_refusal_tick": arena.first_refusal_tick,
         "last_refusal_tick": arena.last_refusal_tick,
         "last_refusal_kind": arena.last_refusal_kind,
+        "last_refusal_context": {
+            "resident": arena.last_refusal_resident,
+            "extant": arena.last_refusal_extant,
+            "extant_host_only": arena.last_refusal_extant_host_only,
+            "extant_field_only": arena.last_refusal_extant_field_only,
+            "extant_both": arena.last_refusal_extant_both,
+            "mrca_extinct": arena.last_refusal_mrca_extinct,
+            "removable_extinct": arena.last_refusal_removable_extinct,
+        },
+        "occupancy_breakdown": occ,
+    })
+}
+
+fn r2_world_audit_json(w: &World) -> Value {
+    let orgs = &w.life.organisms;
+    let strict_idx = sim_life::select_taxis_cohort_strict(orgs);
+    let (_fallback_tier, fallback_idx) = sim_life::select_taxis_cohort_indices(orgs);
+    let strict_json = if strict_idx.is_empty() {
+        json!({
+            "available": false,
+            "n_strict": 0usize,
+            "v_ratio": Value::Null,
+            "max_single_v_ratio": Value::Null,
+            "taxis_gain": Value::Null,
+            "dx_real": Value::Null,
+            "dx_shuf": Value::Null,
+            "n_tested": 0usize,
+            "n_photo_dom": 0usize,
+            "n_hetero_dom": 0usize,
+            "telemetry": Value::Null,
+        })
+    } else {
+        let (strict_diag, strict_tel) = sim_life::taxis_assay_cohort_opts_r2(
+            orgs,
+            1,
+            &strict_idx,
+            w.seed,
+            1.0,
+            0.04,
+            1.0,
+            1.0,
+            sim_life::TaxisTransferMode::CleanCadence4,
+            w.life.use_prepaid_stroke_escrow,
+            w.life.disable_fixed_rollout_candidates,
+            w.life.use_funded_target_slew,
+        );
+        json!({
+            "available": true,
+            "n_strict": strict_idx.len(),
+            "v_ratio": strict_diag.v_ratio,
+            "max_single_v_ratio": strict_diag.max_single_v_ratio,
+            "taxis_gain": strict_diag.taxis_gain,
+            "dx_real": strict_diag.dx_real,
+            "dx_shuf": strict_diag.dx_shuf,
+            "n_tested": strict_diag.n_tested,
+            "n_photo_dom": strict_diag.n_photo_dom,
+            "n_hetero_dom": strict_diag.n_hetero_dom,
+            "telemetry": strict_tel,
+        })
+    };
+    let used_fallback = strict_idx.is_empty();
+    let causal_idx: &[usize] = if used_fallback { &fallback_idx } else { &strict_idx };
+    let cohort_weights: Vec<Value> = causal_idx
+        .iter()
+        .take(8)
+        .filter_map(|&idx| orgs.get(idx))
+        .map(|o| {
+            let mut w_act_l2 = [0.0f64; sim_life::brain::N_ACT];
+            let mut w_act_l1 = [0.0f64; sim_life::brain::N_ACT];
+            for r in 0..sim_life::brain::N_ACT {
+                w_act_l2[r] = o.brain.w_act[r]
+                    .iter()
+                    .map(|&v| f64::from(v) * f64::from(v))
+                    .sum::<f64>()
+                    .sqrt();
+                w_act_l1[r] = o.brain.w_act[r]
+                    .iter()
+                    .map(|&v| f64::from(v).abs())
+                    .sum::<f64>();
+            }
+            json!({
+                "id": o.id,
+                "nodes": o.nodes,
+                "expr": {
+                    "photo": o.expr.photo,
+                    "chemo": o.expr.chemo,
+                    "gut": o.expr.gut,
+                    "muscle": o.expr.muscle,
+                    "neural": o.expr.neural,
+                    "lipid": o.expr.lipid,
+                    "mineral": o.expr.mineral,
+                    "vasc": o.expr.vasc,
+                },
+                "w_reflex": o.brain.w_reflex,
+                "w_act_row_l2": w_act_l2,
+                "w_act_row_l1": w_act_l1,
+            })
+        })
+        .collect();
+    let (causal_report, causal_flat) = if causal_idx.is_empty() {
+        (Value::Null, Value::Null)
+    } else {
+        (
+            json!(sim_life::physical_causal_propulsion_assay(
+                orgs,
+                causal_idx,
+                w.seed,
+                1.0,
+                w.life.use_prepaid_stroke_escrow,
+                w.life.disable_fixed_rollout_candidates,
+                w.life.use_settled_interoception,
+                w.life.use_funded_target_slew,
+            )),
+            json!(sim_life::physical_causal_propulsion_assay(
+                orgs,
+                causal_idx,
+                w.seed,
+                0.0,
+                w.life.use_prepaid_stroke_escrow,
+                w.life.disable_fixed_rollout_candidates,
+                w.life.use_settled_interoception,
+                w.life.use_funded_target_slew,
+            )),
+        )
+    };
+    let mut active_sway_count = 0usize;
+    let mut built_node_mismatch_count = 0usize;
+    let mut built_nodes_lt_count = 0usize;
+    let mut built_nodes_eq_count = 0usize;
+    let mut built_nodes_gt_count = 0usize;
+    let mut geom_sig_mismatch_count = 0usize;
+    let mut disp_gt_1e4_count = 0usize;
+    let mut disp_gt_1e3_count = 0usize;
+    let mut disp_le_1e6_count = 0usize;
+    let mut live_disps: Vec<f64> = Vec::new();
+    let mut live_disp_sum = 0.0f64;
+    for o in orgs {
+        if let Some(flora) = o.modal_sway.as_deref() {
+            active_sway_count += 1;
+            let bn = flora.built_node_count();
+            if bn < o.nodes {
+                built_nodes_lt_count += 1;
+                built_node_mismatch_count += 1;
+            } else if bn == o.nodes {
+                built_nodes_eq_count += 1;
+            } else {
+                built_nodes_gt_count += 1;
+                built_node_mismatch_count += 1;
+            }
+            if flora.geom_sig()
+                != sim_life::modal::modal_geom_sig(&o.graph, o.nodes, o.live_density_kg_m3())
+            {
+                geom_sig_mismatch_count += 1;
+            }
+            let d = flora.max_tip_displacement_m();
+            if d.is_finite() {
+                live_disps.push(d);
+                live_disp_sum += d;
+                if d > 1e-4 {
+                    disp_gt_1e4_count += 1;
+                }
+                if d > 1e-3 {
+                    disp_gt_1e3_count += 1;
+                }
+                if d <= 1e-6 {
+                    disp_le_1e6_count += 1;
+                }
+            }
+        }
+    }
+    live_disps.sort_by(|a, b| a.total_cmp(b));
+    let modal_probe = orgs
+        .iter()
+        .find(|o| o.modal_sway.is_some())
+        .map(|so| {
+            let flora = so.modal_sway.as_deref().unwrap();
+            let mut calm = flora.clone();
+            calm.q = [0.0; 4];
+            calm.q_dot = [0.0; 4];
+            let mut driven = flora.clone();
+            driven.q = [0.0; 4];
+            driven.q_dot = [0.0; 4];
+            for _ in 0..256 {
+                calm.step([0.0; 3], sim_life::mechanics::DT);
+                driven.step([0.15, 0.0, 0.0], sim_life::mechanics::DT);
+            }
+            json!({
+                "sample_org_id": so.id,
+                "sample_org_nodes": so.nodes,
+                "sample_flora_built_nodes": flora.built_node_count(),
+                "calm_max_tip_disp_m": calm.max_tip_displacement_m(),
+                "calm_total_energy_j": calm.total_modal_energy_j(),
+                "driven_max_tip_disp_m": driven.max_tip_displacement_m(),
+                "driven_total_energy_j": driven.total_modal_energy_j(),
+            })
+        });
+    let stroke_counters = if w.life.stroke_work_audit_active {
+        json!({
+            "work_audit_available": true,
+            "cmd_ticks": w.life.stroke_cmd_ticks,
+            "funded_ticks": w.life.stroke_funded_ticks,
+            "fresh_paid_ticks": w.life.stroke_fresh_paid_ticks,
+            "fresh_paid_uj": w.life.stroke_fresh_paid_uj,
+            "escrow_only_ticks": w.life.stroke_escrow_only_ticks,
+            "work_audited_ticks": w.life.stroke_work_audited_ticks,
+            "work_funded_audited_ticks": w.life.stroke_work_funded_audited_ticks,
+            "work_peel_only_ticks": w.life.stroke_work_peel_only_ticks,
+            "work_unaudited_ticks": w.life.stroke_work_unaudited_ticks,
+            "work_nonfinite_ticks": w.life.stroke_work_nonfinite_ticks,
+            "work_zero_budget_ticks": w.life.stroke_work_zero_budget_ticks,
+            "work_debited_j_sum": w.life.stroke_work_debited_j_sum,
+            "work_pos_j_sum": w.life.stroke_work_pos_j_sum,
+            "work_max_excess_j": w.life.stroke_work_max_excess_j,
+            "work_closure_violations": w.life.stroke_work_closure_violations,
+        })
+    } else {
+        json!({
+            "work_audit_available": false,
+            "cmd_ticks": w.life.stroke_cmd_ticks,
+            "funded_ticks": w.life.stroke_funded_ticks,
+            "fresh_paid_ticks": w.life.stroke_fresh_paid_ticks,
+            "fresh_paid_uj": w.life.stroke_fresh_paid_uj,
+            "escrow_only_ticks": w.life.stroke_escrow_only_ticks,
+            "work_audited_ticks": Value::Null,
+            "work_funded_audited_ticks": Value::Null,
+            "work_peel_only_ticks": Value::Null,
+            "work_unaudited_ticks": Value::Null,
+            "work_nonfinite_ticks": Value::Null,
+            "work_zero_budget_ticks": Value::Null,
+            "work_debited_j_sum": Value::Null,
+            "work_pos_j_sum": Value::Null,
+            "work_max_excess_j": Value::Null,
+            "work_closure_violations": Value::Null,
+        })
+    };
+    let disp_pct = |p: f64| -> Value {
+        if live_disps.is_empty() {
+            Value::Null
+        } else {
+            let idx = ((live_disps.len() - 1) as f64 * p).round() as usize;
+            json!(live_disps[idx.min(live_disps.len() - 1)])
+        }
+    };
+    let live_hosts_infected = orgs
+        .iter()
+        .filter(|o| w.patho.hosts.get(&o.id).is_some_and(|h| h.is_infected()))
+        .count();
+    let mut arena_json = arena_capacity_audit(&w.patho.arena);
+    if let Some(obj) = arena_json.as_object_mut() {
+        obj.insert(
+            "endpoint_world_counts".to_string(),
+            json!({
+                "live_hosts_infected": live_hosts_infected,
+                "dormant_spores_total": w.life.spores.len(),
+            }),
+        );
+    }
+    json!({
+        "r2_flags": {
+            "use_prepaid_stroke_escrow": w.life.use_prepaid_stroke_escrow,
+            "use_settled_interoception": w.life.use_settled_interoception,
+            "disable_sh_linear_slip": w.life.disable_sh_linear_slip,
+            "use_physical_modal_admission": w.life.use_physical_modal_admission,
+            "disable_fixed_rollout_candidates": w.life.disable_fixed_rollout_candidates,
+            "use_funded_target_slew": w.life.use_funded_target_slew,
+        },
+        "strict_tier1_cohort": strict_json,
+        "cohort_weights": {
+            "used_fallback": used_fallback,
+            "organisms": cohort_weights,
+        },
+        "physical_causal_assay": {
+            "available": !causal_idx.is_empty(),
+            "strict_n": strict_idx.len(),
+            "assay_n": causal_idx.len(),
+            "used_fallback": used_fallback,
+            "report": causal_report,
+        },
+        "physical_causal_flat_null": {
+            "available": !causal_idx.is_empty(),
+            "strict_n": strict_idx.len(),
+            "assay_n": causal_idx.len(),
+            "used_fallback": used_fallback,
+            "report": causal_flat,
+        },
+        "stroke_counters": stroke_counters,
+        "modal_sway_audit": {
+            "active_count": active_sway_count,
+            "rej_active_cap": w.life.modal_conv_diag.rej_active_cap,
+            "built_node_mismatch_count": built_node_mismatch_count,
+            "built_nodes_lt_count": built_nodes_lt_count,
+            "built_nodes_eq_count": built_nodes_eq_count,
+            "built_nodes_gt_count": built_nodes_gt_count,
+            "geom_sig_mismatch_count": geom_sig_mismatch_count,
+            "disp_gt_1e4_count": disp_gt_1e4_count,
+            "disp_gt_1e3_count": disp_gt_1e3_count,
+            "disp_le_1e6_count": disp_le_1e6_count,
+            "live_disp_min_m": disp_pct(0.0),
+            "live_disp_p50_m": disp_pct(0.50),
+            "live_disp_p90_m": disp_pct(0.90),
+            "live_disp_max_m": disp_pct(1.0),
+            "live_disp_mean_m": if live_disps.is_empty() {
+                Value::Null
+            } else {
+                json!(live_disp_sum / (live_disps.len() as f64))
+            },
+            "sample_256t_probe": modal_probe,
+        },
+        "arena_capacity_audit": arena_json,
     })
 }
 
@@ -4153,7 +4649,8 @@ struct D5bFunnelTracker {
     stage3_count: usize,
     stage4_count: usize,
     any_paid_stroke_count: usize,
-    any_paid_stroke_non_stage3_count: usize,
+    any_paid_stroke_non_stage4_count: usize,
+    any_paid_stroke_never_stage3_count: usize,
     rollout_only_paid_stroke_orgs: usize,
     paid_without_drive_weight_orgs: usize,
     missing_s3_brain_obs: usize,
@@ -4163,8 +4660,10 @@ struct D5bFunnelTracker {
     post_t0_paid_stroke_uj: i64,
     stage4_paid_stroke_events: u64,
     stage4_paid_stroke_uj: i64,
-    micro_1uj_stroke_events: u64,
-    macro_gt5uj_stroke_events: u64,
+    eq_1uj_stroke_events: u64,
+    le_2uj_stroke_events: u64,
+    b3_to_5uj_stroke_events: u64,
+    gt5uj_stroke_events: u64,
     genome_split: SplitMatrixCounts,
     live_entry_split: SplitMatrixCounts,
     live_ever_split: SplitMatrixCounts,
@@ -4233,8 +4732,10 @@ impl D5bFunnelTracker {
             total_paid_stroke_uj: 0,
             stage4_paid_strokes_count: 0,
             stage4_total_paid_stroke_uj: 0,
-            stage4_micro_1uj_strokes: 0,
-            stage4_macro_gt5uj_strokes: 0,
+            stage4_eq_1uj_strokes: 0,
+            stage4_le_2uj_strokes: 0,
+            stage4_3_to_5uj_strokes: 0,
+            stage4_gt5uj_strokes: 0,
             g_drive_entry: false,
             g_turn_entry: false,
             g_bite_entry: false,
@@ -4247,8 +4748,10 @@ impl D5bFunnelTracker {
             any_paid_l_turn_ever: false,
             expressed_drive_ever_any: false,
             expressed_turn_ever_any: false,
-            micro_1uj_strokes: 0,
-            macro_gt5uj_strokes: 0,
+            eq_1uj_strokes: 0,
+            le_2uj_strokes: 0,
+            b3_to_5uj_strokes: 0,
+            gt5uj_strokes: 0,
             ever_encysted: false,
             in_spore_now: false,
             reawakened: false,
@@ -4298,7 +4801,8 @@ impl D5bFunnelTracker {
             stage3_count: 0,
             stage4_count: 0,
             any_paid_stroke_count: 0,
-            any_paid_stroke_non_stage3_count: 0,
+            any_paid_stroke_non_stage4_count: 0,
+            any_paid_stroke_never_stage3_count: 0,
             rollout_only_paid_stroke_orgs: 0,
             paid_without_drive_weight_orgs: 0,
             missing_s3_brain_obs: 0,
@@ -4308,8 +4812,10 @@ impl D5bFunnelTracker {
             post_t0_paid_stroke_uj: 0,
             stage4_paid_stroke_events: 0,
             stage4_paid_stroke_uj: 0,
-            micro_1uj_stroke_events: 0,
-            macro_gt5uj_stroke_events: 0,
+            eq_1uj_stroke_events: 0,
+            le_2uj_stroke_events: 0,
+            b3_to_5uj_stroke_events: 0,
+            gt5uj_stroke_events: 0,
             genome_split: SplitMatrixCounts::default(),
             live_entry_split: SplitMatrixCounts::default(),
             live_ever_split: SplitMatrixCounts::default(),
@@ -4365,7 +4871,10 @@ impl D5bFunnelTracker {
             self.paid_without_drive_weight_orgs += 1;
         }
         if tr.first_any_stroke_tick.is_some() && tr.stage4_stroke_tick.is_none() {
-            self.any_paid_stroke_non_stage3_count += 1;
+            self.any_paid_stroke_non_stage4_count += 1;
+            if tr.stage3_neuro_tick.is_none() {
+                self.any_paid_stroke_never_stage3_count += 1;
+            }
         }
         if tr.stage3_neuro_tick.is_some() || tr.paid_strokes_count > 0 {
             let rec = || {
@@ -4392,12 +4901,16 @@ impl D5bFunnelTracker {
                     "any_paid_l_drive_ever": tr.any_paid_l_drive_ever,
                     "any_paid_l_turn_ever": tr.any_paid_l_turn_ever,
                     "paid_strokes": tr.paid_strokes_count,
-                    "micro_1uj_strokes": tr.micro_1uj_strokes,
-                    "macro_gt5uj_strokes": tr.macro_gt5uj_strokes,
+                    "eq_1uj_strokes": tr.eq_1uj_strokes,
+                    "le_2uj_strokes": tr.le_2uj_strokes,
+                    "3_to_5uj_strokes": tr.b3_to_5uj_strokes,
+                    "gt5uj_strokes": tr.gt5uj_strokes,
                     "paid_uj": tr.total_paid_stroke_uj,
                     "stage4_paid_strokes": tr.stage4_paid_strokes_count,
-                    "stage4_micro_1uj_strokes": tr.stage4_micro_1uj_strokes,
-                    "stage4_macro_gt5uj_strokes": tr.stage4_macro_gt5uj_strokes,
+                    "stage4_eq_1uj_strokes": tr.stage4_eq_1uj_strokes,
+                    "stage4_le_2uj_strokes": tr.stage4_le_2uj_strokes,
+                    "stage4_3_to_5uj_strokes": tr.stage4_3_to_5uj_strokes,
+                    "stage4_gt5uj_strokes": tr.stage4_gt5uj_strokes,
                     "stage4_paid_uj": tr.stage4_total_paid_stroke_uj,
                     "reproduced_after_stage4_stroke": tr.reproduced_after_stroke,
                     "reproduced_after_any_stroke": tr.reproduced_after_any_stroke,
@@ -4566,18 +5079,28 @@ impl D5bFunnelTracker {
             }
             self.paid_stroke_events_total += 1;
             self.paid_stroke_uj_total += ev.paid_uj;
-            if ev.paid_uj <= 2 {
-                self.micro_1uj_stroke_events += 1;
-            } else if ev.paid_uj > 5 {
-                self.macro_gt5uj_stroke_events += 1;
+            if ev.paid_uj == 1 {
+                self.eq_1uj_stroke_events += 1;
+                self.le_2uj_stroke_events += 1;
+            } else if ev.paid_uj <= 2 {
+                self.le_2uj_stroke_events += 1;
+            } else if ev.paid_uj <= 5 {
+                self.b3_to_5uj_stroke_events += 1;
+            } else {
+                self.gt5uj_stroke_events += 1;
             }
             if let Some(tr) = self.active.get_mut(&ev.org_id) {
                 tr.paid_strokes_count += 1;
                 tr.total_paid_stroke_uj += ev.paid_uj;
-                if ev.paid_uj <= 2 {
-                    tr.micro_1uj_strokes += 1;
-                } else if ev.paid_uj > 5 {
-                    tr.macro_gt5uj_strokes += 1;
+                if ev.paid_uj == 1 {
+                    tr.eq_1uj_strokes += 1;
+                    tr.le_2uj_strokes += 1;
+                } else if ev.paid_uj <= 2 {
+                    tr.le_2uj_strokes += 1;
+                } else if ev.paid_uj <= 5 {
+                    tr.b3_to_5uj_strokes += 1;
+                } else {
+                    tr.gt5uj_strokes += 1;
                 }
                 tr.any_paid_l_drive_ever |= ev.l_drive;
                 tr.any_paid_l_turn_ever |= ev.l_turn;
@@ -4610,10 +5133,15 @@ impl D5bFunnelTracker {
                             self.stage4_paid_stroke_uj += ev.paid_uj;
                             tr.stage4_paid_strokes_count += 1;
                             tr.stage4_total_paid_stroke_uj += ev.paid_uj;
-                            if ev.paid_uj <= 2 {
-                                tr.stage4_micro_1uj_strokes += 1;
-                            } else if ev.paid_uj > 5 {
-                                tr.stage4_macro_gt5uj_strokes += 1;
+                            if ev.paid_uj == 1 {
+                                tr.stage4_eq_1uj_strokes += 1;
+                                tr.stage4_le_2uj_strokes += 1;
+                            } else if ev.paid_uj <= 2 {
+                                tr.stage4_le_2uj_strokes += 1;
+                            } else if ev.paid_uj <= 5 {
+                                tr.stage4_3_to_5uj_strokes += 1;
+                            } else {
+                                tr.stage4_gt5uj_strokes += 1;
                             }
                             if tr.stage4_stroke_tick.is_none() {
                                 tr.stage4_stroke_tick = Some(t);
@@ -5013,7 +5541,7 @@ impl D5bFunnelTracker {
         assert_eq!(self.stage4_outcomes.count, self.stage4_count);
         assert_eq!(self.any_paid_outcomes.count, self.any_paid_stroke_count);
         assert_eq!(
-            self.stage4_count + self.any_paid_stroke_non_stage3_count,
+            self.stage4_count + self.any_paid_stroke_non_stage4_count,
             self.any_paid_stroke_count
         );
         assert_eq!(
@@ -5061,7 +5589,6 @@ impl D5bFunnelTracker {
             "stage3_neuromuscular_neural002": self.stage3_count,
             "stage4_paid_stroke_positive": self.stage4_count,
             "any_paid_stroke_count": self.any_paid_stroke_count,
-            "any_paid_stroke_non_stage3_count": self.any_paid_stroke_non_stage3_count,
             "missing_s3_brain_obs": self.missing_s3_brain_obs,
             "paid_stroke_events_total": self.paid_stroke_events_total,
             "paid_stroke_uj_total": self.paid_stroke_uj_total,
@@ -5069,8 +5596,6 @@ impl D5bFunnelTracker {
             "post_t0_paid_stroke_uj": self.post_t0_paid_stroke_uj,
             "stage4_paid_stroke_events": self.stage4_paid_stroke_events,
             "stage4_paid_stroke_uj": self.stage4_paid_stroke_uj,
-            "micro_1uj_stroke_events": self.micro_1uj_stroke_events,
-            "macro_gt5uj_stroke_events": self.macro_gt5uj_stroke_events,
             "stage3_weight_splits": stage3_weight_splits,
             "stage3_only_records_count": self.stage3_only_records.len(),
             "stage3_only_records": self.stage3_only_records,
@@ -5093,6 +5618,18 @@ impl D5bFunnelTracker {
             "pred_gate_org_samples": pred_gate_org_samples,
         });
         if let Some(obj) = out.as_object_mut() {
+            obj.insert(
+                "any_paid_stroke_non_stage4_count".to_string(),
+                json!(self.any_paid_stroke_non_stage4_count),
+            );
+            obj.insert(
+                "any_paid_stroke_never_stage3_count".to_string(),
+                json!(self.any_paid_stroke_never_stage3_count),
+            );
+            obj.insert("eq_1uj_stroke_events".to_string(), json!(self.eq_1uj_stroke_events));
+            obj.insert("le_2uj_stroke_events".to_string(), json!(self.le_2uj_stroke_events));
+            obj.insert("3_to_5uj_stroke_events".to_string(), json!(self.b3_to_5uj_stroke_events));
+            obj.insert("gt5uj_stroke_events".to_string(), json!(self.gt5uj_stroke_events));
             obj.insert("strict_stage4_records_cap".to_string(), json!(256usize));
             obj.insert(
                 "strict_stage4_records_truncated".to_string(),
@@ -5330,7 +5867,8 @@ fn aggregate_d5b_across_seeds(seed_reports: &[Value]) -> Value {
         "stage3_neuromuscular_neural002",
         "stage4_paid_stroke_positive",
         "any_paid_stroke_count",
-        "any_paid_stroke_non_stage3_count",
+        "any_paid_stroke_non_stage4_count",
+        "any_paid_stroke_never_stage3_count",
         "any_post_t0_paid_stroke_orgs",
         "any_post_t0_paid_stroke_events",
         "any_post_t0_paid_stroke_uj",
@@ -5343,8 +5881,10 @@ fn aggregate_d5b_across_seeds(seed_reports: &[Value]) -> Value {
         "post_t0_paid_stroke_uj",
         "stage4_paid_stroke_events",
         "stage4_paid_stroke_uj",
-        "micro_1uj_stroke_events",
-        "macro_gt5uj_stroke_events",
+        "eq_1uj_stroke_events",
+        "le_2uj_stroke_events",
+        "3_to_5uj_stroke_events",
+        "gt5uj_stroke_events",
     ] {
         funnel.insert(key.to_string(), agg_path(&["d5b_funnel", key]));
     }
@@ -5360,8 +5900,26 @@ fn aggregate_d5b_across_seeds(seed_reports: &[Value]) -> Value {
     })
 }
 
-fn cohort_ablation_audit(organisms: &[sim_life::Organism], seed: u64) -> Value {
+fn cohort_ablation_audit(
+    organisms: &[sim_life::Organism],
+    seed: u64,
+    use_prepaid_escrow: bool,
+    disable_fixed_rollout: bool,
+    use_funded_target_slew: bool,
+) -> Value {
     let (tier, idx) = sim_life::select_taxis_cohort_indices(organisms);
+    if idx.is_empty() {
+        return json!({
+            "available": false,
+            "tier": tier,
+            "cohort_len": 0usize,
+            "flags": {
+                "use_prepaid_stroke_escrow": use_prepaid_escrow,
+                "disable_fixed_rollout_candidates": disable_fixed_rollout,
+                "use_funded_target_slew": use_funded_target_slew,
+            },
+        });
+    }
     let eval_arm = |orgs: &[sim_life::Organism], eta: f64, mode: sim_life::TaxisTransferMode| {
         let mut arms = serde_json::Map::new();
         for (name, l_m, c_m) in [
@@ -5370,8 +5928,20 @@ fn cohort_ablation_audit(organisms: &[sim_life::Organism], seed: u64) -> Value {
             ("chem_only", 0.0, 1.0),
             ("opposed", 1.0, -1.0),
         ] {
-            let (d, t) =
-                sim_life::taxis_assay_cohort_opts(orgs, tier, &idx, seed, 1.0, eta, l_m, c_m, mode);
+            let (d, t) = sim_life::taxis_assay_cohort_opts_r2(
+                orgs,
+                tier,
+                &idx,
+                seed,
+                1.0,
+                eta,
+                l_m,
+                c_m,
+                mode,
+                use_prepaid_escrow,
+                disable_fixed_rollout,
+                use_funded_target_slew,
+            );
             arms.insert(
                 name.to_string(),
                 json!({
@@ -5439,7 +6009,7 @@ fn cohort_ablation_audit(organisms: &[sim_life::Organism], seed: u64) -> Value {
     for &i in &idx {
         add_back[i].brain.w_reflex[1][1] = organisms[i].brain.w_reflex[1][1];
     }
-    let (d_intact_eta0, _) = sim_life::taxis_assay_cohort_opts(
+    let (d_intact_eta0, _) = sim_life::taxis_assay_cohort_opts_r2(
         organisms,
         tier,
         &idx,
@@ -5449,8 +6019,11 @@ fn cohort_ablation_audit(organisms: &[sim_life::Organism], seed: u64) -> Value {
         1.0,
         1.0,
         sim_life::TaxisTransferMode::CleanTransfer,
+        use_prepaid_escrow,
+        disable_fixed_rollout,
+        use_funded_target_slew,
     );
-    let (d_addback_eta0, _) = sim_life::taxis_assay_cohort_opts(
+    let (d_addback_eta0, _) = sim_life::taxis_assay_cohort_opts_r2(
         &add_back,
         tier,
         &idx,
@@ -5460,6 +6033,9 @@ fn cohort_ablation_audit(organisms: &[sim_life::Organism], seed: u64) -> Value {
         1.0,
         1.0,
         sim_life::TaxisTransferMode::CleanTransfer,
+        use_prepaid_escrow,
+        disable_fixed_rollout,
+        use_funded_target_slew,
     );
     let cohort_weights: Vec<Value> = idx
         .iter()
@@ -5491,8 +6067,14 @@ fn cohort_ablation_audit(organisms: &[sim_life::Organism], seed: u64) -> Value {
         })
         .collect();
     json!({
+        "available": true,
         "tier": tier,
         "cohort_len": idx.len(),
+        "flags": {
+            "use_prepaid_stroke_escrow": use_prepaid_escrow,
+            "disable_fixed_rollout_candidates": disable_fixed_rollout,
+            "use_funded_target_slew": use_funded_target_slew,
+        },
         "add_back_bit_identical": d_intact_eta0.taxis_gain.to_bits() == d_addback_eta0.taxis_gain.to_bits()
             && d_intact_eta0.v_ratio.to_bits() == d_addback_eta0.v_ratio.to_bits(),
         "intact_eta0": eval_arm(organisms, 0.0, sim_life::TaxisTransferMode::CleanTransfer),
@@ -11140,7 +11722,7 @@ fn run_step1_prepilot(ckpt_dir: &Path, rehearsal_seed: u64, out: &Path) -> Resul
     }
 
     let (cohort_tier, cohort_idx) = sim_life::select_taxis_cohort_indices(&w_fresh.life.organisms);
-    let (diag_b1, _) = sim_life::taxis_assay_cohort_opts(
+    let (diag_b1, _) = sim_life::taxis_assay_cohort_opts_r2(
         &w_fresh.life.organisms,
         cohort_tier,
         &cohort_idx,
@@ -11150,8 +11732,11 @@ fn run_step1_prepilot(ckpt_dir: &Path, rehearsal_seed: u64, out: &Path) -> Resul
         1.0,
         1.0,
         sim_life::TaxisTransferMode::CleanTransfer,
+        w_fresh.life.use_prepaid_stroke_escrow,
+        w_fresh.life.disable_fixed_rollout_candidates,
+        w_fresh.life.use_funded_target_slew,
     );
-    let (diag_raw, _) = sim_life::taxis_assay_cohort_opts(
+    let (diag_raw, _) = sim_life::taxis_assay_cohort_opts_r2(
         &w_fresh.life.organisms,
         cohort_tier,
         &cohort_idx,
@@ -11161,8 +11746,11 @@ fn run_step1_prepilot(ckpt_dir: &Path, rehearsal_seed: u64, out: &Path) -> Resul
         1.0,
         1.0,
         sim_life::TaxisTransferMode::RawLive,
+        w_fresh.life.use_prepaid_stroke_escrow,
+        w_fresh.life.disable_fixed_rollout_candidates,
+        w_fresh.life.use_funded_target_slew,
     );
-    let (diag_reset, _) = sim_life::taxis_assay_cohort_opts(
+    let (diag_reset, _) = sim_life::taxis_assay_cohort_opts_r2(
         &w_fresh.life.organisms,
         cohort_tier,
         &cohort_idx,
@@ -11172,8 +11760,17 @@ fn run_step1_prepilot(ckpt_dir: &Path, rehearsal_seed: u64, out: &Path) -> Resul
         1.0,
         1.0,
         sim_life::TaxisTransferMode::GenomeReset,
+        w_fresh.life.use_prepaid_stroke_escrow,
+        w_fresh.life.disable_fixed_rollout_candidates,
+        w_fresh.life.use_funded_target_slew,
     );
-    let ablation_audit = cohort_ablation_audit(&w_fresh.life.organisms, w_fresh.seed);
+    let ablation_audit = cohort_ablation_audit(
+        &w_fresh.life.organisms,
+        w_fresh.seed,
+        w_fresh.life.use_prepaid_stroke_escrow,
+        w_fresh.life.disable_fixed_rollout_candidates,
+        w_fresh.life.use_funded_target_slew,
+    );
     let anchor_adhesion_end = anchor_adhesion_census_json(&w_fresh.life.organisms, &w_fresh);
     let prev_40k = w_fresh.live_viral_prevalence();
     let stage2_mus008_count = w_fresh
@@ -13829,6 +14426,11 @@ fn run_continue_pilot(
     use_unified_feeding_kernel: Option<bool>,
     use_energetic_germination: Option<bool>,
     use_prepaid_stroke_escrow: Option<bool>,
+    use_settled_interoception: Option<bool>,
+    disable_sh_linear_slip: Option<bool>,
+    use_physical_modal_admission: Option<bool>,
+    disable_fixed_rollout_candidates: Option<bool>,
+    use_funded_target_slew: Option<bool>,
     disable_actuators: Option<bool>,
     actuator_mode: Option<&str>,
     focal_cohort: Option<&str>,
@@ -13906,6 +14508,22 @@ fn run_continue_pilot(
     let eff_prepaid_escrow =
         use_prepaid_stroke_escrow.unwrap_or(w.life.use_prepaid_stroke_escrow);
     w.life.set_prepaid_stroke_escrow(eff_prepaid_escrow);
+    let eff_settled_intero =
+        use_settled_interoception.unwrap_or(w.life.use_settled_interoception);
+    let eff_disable_sh_slip =
+        disable_sh_linear_slip.unwrap_or(w.life.disable_sh_linear_slip);
+    let eff_phys_modal =
+        use_physical_modal_admission.unwrap_or(w.life.use_physical_modal_admission);
+    let eff_disable_rollout =
+        disable_fixed_rollout_candidates.unwrap_or(w.life.disable_fixed_rollout_candidates);
+    let eff_funded_slew = use_funded_target_slew.unwrap_or(w.life.use_funded_target_slew);
+    w.life.set_r2_modes(
+        eff_settled_intero,
+        eff_disable_sh_slip,
+        eff_phys_modal,
+        eff_disable_rollout,
+        eff_funded_slew,
+    );
     let eff_disable_actuators = matches!(eff_actuator_mode, FocalActuatorMode::AllOff);
     w.life.disable_actuator_strokes_diag = eff_disable_actuators;
     w.life.actuator_mask_diag = match eff_actuator_mode {
@@ -13934,6 +14552,13 @@ fn run_continue_pilot(
     w.life.modal_conv_diag = Default::default();
     w.life.pred_sweep_diag = Default::default();
     w.life.holdfast_diag = Default::default();
+    w.life.stroke_cmd_ticks = 0;
+    w.life.stroke_funded_ticks = 0;
+    w.life.stroke_fresh_paid_ticks = 0;
+    w.life.stroke_fresh_paid_uj = 0;
+    w.life.stroke_escrow_only_ticks = 0;
+    w.life.stroke_work_pos_j_sum = 0.0;
+    w.life.stroke_work_closure_violations = 0;
 
     let start_tick = w.tick;
     let end_tick = start_tick + extra_ticks;
@@ -14032,16 +14657,23 @@ fn run_continue_pilot(
             })
             .count();
 
-        let (canon_diag, _) = sim_life::taxis_assay_cohort_opts(
+        let (canon_diag, _) = sim_life::taxis_assay_cohort_full_r2(
             orgs,
             cohort_tier,
             &cohort_idx,
             w.seed,
             1.0,
             0.04,
+            0.04,
             1.0,
             1.0,
             sim_life::TaxisTransferMode::CleanCadence4,
+            true,
+            true,
+            0.0,
+            w.life.use_prepaid_stroke_escrow,
+            w.life.disable_fixed_rollout_candidates,
+            w.life.use_funded_target_slew,
         );
         let canonical_gate2a = json!({
             "v_ratio": canon_diag.v_ratio,
@@ -14063,17 +14695,23 @@ fn run_continue_pilot(
         for k in 0..8usize {
             let s_k = w.seed.wrapping_add((k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let heading_offset_rad = (k as f64) * std::f64::consts::TAU / 8.0;
-            let (d_k, _) = sim_life::taxis_assay_cohort_opts_with_heading_offset(
+            let (d_k, _) = sim_life::taxis_assay_cohort_full_r2(
                 orgs,
                 cohort_tier,
                 &cohort_idx,
                 s_k,
                 1.0,
                 0.04,
+                0.04,
                 1.0,
                 1.0,
                 sim_life::TaxisTransferMode::CleanCadence4,
+                true,
+                true,
                 heading_offset_rad,
+                w.life.use_prepaid_stroke_escrow,
+                w.life.disable_fixed_rollout_candidates,
+                w.life.use_funded_target_slew,
             );
             rot_vr_sum += d_k.v_ratio;
             rot_g_sum += d_k.taxis_gain;
@@ -14103,17 +14741,23 @@ fn run_continue_pilot(
         for k in 0..8usize {
             let s_k = w.seed.wrapping_add((k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let heading_offset_rad = (k as f64) * std::f64::consts::TAU / 8.0;
-            let (d_k, _) = sim_life::taxis_assay_cohort_opts_with_heading_offset(
+            let (d_k, _) = sim_life::taxis_assay_cohort_full_r2(
                 orgs,
                 cohort_tier,
                 &cohort_idx,
                 s_k,
                 1.0,
                 0.0,
+                0.0,
                 1.0,
                 1.0,
                 sim_life::TaxisTransferMode::GenomeResetCadence4,
+                true,
+                true,
                 heading_offset_rad,
+                w.life.use_prepaid_stroke_escrow,
+                w.life.disable_fixed_rollout_candidates,
+                w.life.use_funded_target_slew,
             );
             rot_rc_vr_sum += d_k.v_ratio;
             rot_rc_g_sum += d_k.taxis_gain;
@@ -14136,7 +14780,7 @@ fn run_continue_pilot(
         });
 
         let run_pm = |pred_eta: f64, policy_eta: f64| -> Value {
-            let (d, _) = sim_life::taxis_assay_cohort_split_eta(
+            let (d, _) = sim_life::taxis_assay_cohort_full_r2(
                 orgs,
                 cohort_tier,
                 &cohort_idx,
@@ -14147,6 +14791,12 @@ fn run_continue_pilot(
                 1.0,
                 1.0,
                 sim_life::TaxisTransferMode::CleanCadence4,
+                true,
+                true,
+                0.0,
+                w.life.use_prepaid_stroke_escrow,
+                w.life.disable_fixed_rollout_candidates,
+                w.life.use_funded_target_slew,
             );
             json!({
                 "v_ratio": d.v_ratio,
@@ -14160,46 +14810,67 @@ fn run_continue_pilot(
             "p04_m04": run_pm(0.04, 0.04),
         });
 
-        let (reset_d, _) = sim_life::taxis_assay_cohort_opts(
+        let (reset_d, _) = sim_life::taxis_assay_cohort_full_r2(
             orgs,
             cohort_tier,
             &cohort_idx,
             w.seed,
             1.0,
             0.0,
+            0.0,
             1.0,
             1.0,
             sim_life::TaxisTransferMode::GenomeReset,
+            true,
+            true,
+            0.0,
+            w.life.use_prepaid_stroke_escrow,
+            w.life.disable_fixed_rollout_candidates,
+            w.life.use_funded_target_slew,
         );
         let reset_heritable = json!({
             "v_ratio": reset_d.v_ratio,
             "taxis_gain": reset_d.taxis_gain,
         });
-        let (reset_cad4_d, _) = sim_life::taxis_assay_cohort_opts(
+        let (reset_cad4_d, _) = sim_life::taxis_assay_cohort_full_r2(
             orgs,
             cohort_tier,
             &cohort_idx,
             w.seed,
             1.0,
             0.0,
+            0.0,
             1.0,
             1.0,
             sim_life::TaxisTransferMode::GenomeResetCadence4,
+            true,
+            true,
+            0.0,
+            w.life.use_prepaid_stroke_escrow,
+            w.life.disable_fixed_rollout_candidates,
+            w.life.use_funded_target_slew,
         );
         let reset_heritable_cad4 = json!({
             "v_ratio": reset_cad4_d.v_ratio,
             "taxis_gain": reset_cad4_d.taxis_gain,
         });
-        let (flat_d, _) = sim_life::taxis_assay_cohort_opts(
+        let (flat_d, _) = sim_life::taxis_assay_cohort_full_r2(
             orgs,
             cohort_tier,
             &cohort_idx,
             w.seed,
             0.0,
             0.04,
+            0.04,
             1.0,
             1.0,
             sim_life::TaxisTransferMode::CleanCadence4,
+            true,
+            true,
+            0.0,
+            w.life.use_prepaid_stroke_escrow,
+            w.life.disable_fixed_rollout_candidates,
+            w.life.use_funded_target_slew,
         );
 
         let mut obj = serde_json::Map::new();
@@ -14839,6 +15510,31 @@ fn run_continue_pilot(
         out_obj.insert("observed_family_assays".to_string(), json!(observed_family_assays));
     }
     out_obj.insert("mut_stats".to_string(), mut_stats_json(&w.life.mut_stats));
+    out_obj.insert(
+        "use_settled_interoception".to_string(),
+        json!(w.life.use_settled_interoception),
+    );
+    out_obj.insert(
+        "disable_sh_linear_slip".to_string(),
+        json!(w.life.disable_sh_linear_slip),
+    );
+    out_obj.insert(
+        "use_physical_modal_admission".to_string(),
+        json!(w.life.use_physical_modal_admission),
+    );
+    out_obj.insert(
+        "disable_fixed_rollout_candidates".to_string(),
+        json!(w.life.disable_fixed_rollout_candidates),
+    );
+    out_obj.insert(
+        "use_funded_target_slew".to_string(),
+        json!(w.life.use_funded_target_slew),
+    );
+    out_obj.insert(
+        "arena_capacity_audit".to_string(),
+        arena_capacity_audit(&w.patho.arena),
+    );
+    out_obj.insert("r2_audit".to_string(), r2_world_audit_json(&w));
     out_obj.insert("samples".to_string(), json!(samples));
     let out = Value::Object(out_obj);
     println!("{}", serde_json::to_string_pretty(&out)?);
@@ -14924,7 +15620,7 @@ fn run_forensics_64k(
             .filter_map(|&i| orgs.get(i))
             .filter(|o| o.ingested > o.fixed)
             .count();
-        let (canon_d, _) = sim_life::taxis_assay_cohort_opts(
+        let (canon_d, _) = sim_life::taxis_assay_cohort_opts_r2(
             orgs,
             cohort_tier,
             &cohort_idx,
@@ -14934,8 +15630,11 @@ fn run_forensics_64k(
             1.0,
             1.0,
             sim_life::TaxisTransferMode::CleanCadence4,
+            w.life.use_prepaid_stroke_escrow,
+            w.life.disable_fixed_rollout_candidates,
+            w.life.use_funded_target_slew,
         );
-        let (rc4_d, _) = sim_life::taxis_assay_cohort_opts(
+        let (rc4_d, _) = sim_life::taxis_assay_cohort_opts_r2(
             orgs,
             cohort_tier,
             &cohort_idx,
@@ -14945,8 +15644,11 @@ fn run_forensics_64k(
             1.0,
             1.0,
             sim_life::TaxisTransferMode::GenomeResetCadence4,
+            w.life.use_prepaid_stroke_escrow,
+            w.life.disable_fixed_rollout_candidates,
+            w.life.use_funded_target_slew,
         );
-        let (rleg_d, _) = sim_life::taxis_assay_cohort_opts(
+        let (rleg_d, _) = sim_life::taxis_assay_cohort_opts_r2(
             orgs,
             cohort_tier,
             &cohort_idx,
@@ -14956,6 +15658,9 @@ fn run_forensics_64k(
             1.0,
             1.0,
             sim_life::TaxisTransferMode::GenomeReset,
+            w.life.use_prepaid_stroke_escrow,
+            w.life.disable_fixed_rollout_candidates,
+            w.life.use_funded_target_slew,
         );
         Ok(json!({
             "tick": w.tick,
@@ -15103,7 +15808,13 @@ fn run_forensics_64k(
                     fs::write(save_path, bytes)?;
                 }
                 let orgs = &w.life.organisms;
-                peak_ablation = cohort_ablation_audit(orgs, w.seed);
+                peak_ablation = cohort_ablation_audit(
+                    orgs,
+                    w.seed,
+                    w.life.use_prepaid_stroke_escrow,
+                    w.life.disable_fixed_rollout_candidates,
+                    w.life.use_funded_target_slew,
+                );
                 let (_tier, cohort_idx) = sim_life::select_taxis_cohort_indices(orgs);
                 for &idx in &cohort_idx {
                     if let Some(o) = orgs.get(idx) {
@@ -16476,7 +17187,9 @@ mod tests {
         assert_eq!(out["stage2_matured_nodes3_unanchored"].as_u64(), Some(11));
         assert_eq!(out["stage3_neuromuscular_neural002"].as_u64(), Some(11));
         assert_eq!(out["stage4_paid_stroke_positive"].as_u64(), Some(3));
-        assert_eq!(out["any_paid_stroke_non_stage3_count"].as_u64(), Some(2));
+        assert_eq!(out["any_paid_stroke_non_stage4_count"].as_u64(), Some(2));
+        // Both 103 (matured at end of tick 2) and 104 (matured on tick 1 before anchoring) reached Stage 3.
+        assert_eq!(out["any_paid_stroke_never_stage3_count"].as_u64(), Some(0));
         assert_eq!(out["any_paid_stroke_count"].as_u64(), Some(5));
         assert_eq!(out["missing_s3_brain_obs"].as_u64(), Some(0));
         assert_eq!(out["paid_stroke_events_total"].as_u64(), Some(5));
@@ -18269,6 +18982,11 @@ mod tests {
                 use_non_interpenetrating_birth,
                 use_age_expenditure_senescence,
                 use_stock_dependent_sediment,
+                use_settled_interoception,
+                disable_sh_linear_slip,
+                use_physical_modal_admission,
+                disable_fixed_rollout_candidates,
+                use_funded_target_slew,
                 ..
             } => {
                 assert_eq!(enable_intralocus_recomb, None);
@@ -18282,6 +19000,11 @@ mod tests {
                 assert_eq!(use_non_interpenetrating_birth, None);
                 assert_eq!(use_age_expenditure_senescence, None);
                 assert_eq!(use_stock_dependent_sediment, None);
+                assert_eq!(use_settled_interoception, None);
+                assert_eq!(disable_sh_linear_slip, None);
+                assert_eq!(use_physical_modal_admission, None);
+                assert_eq!(disable_fixed_rollout_candidates, None);
+                assert_eq!(use_funded_target_slew, None);
             }
             _ => panic!("expected ContinuePilot"),
         }
@@ -18297,6 +19020,11 @@ mod tests {
             "--use-non-interpenetrating-birth",
             "--use-age-expenditure-senescence",
             "--use-stock-dependent-sediment",
+            "--use-settled-interoception",
+            "--disable-sh-linear-slip",
+            "--use-physical-modal-admission",
+            "--disable-fixed-rollout-candidates",
+            "--use-funded-target-slew",
         ]);
         match c_bare.mode {
             Mode::ContinuePilot {
@@ -18310,6 +19038,11 @@ mod tests {
                 use_non_interpenetrating_birth,
                 use_age_expenditure_senescence,
                 use_stock_dependent_sediment,
+                use_settled_interoception,
+                disable_sh_linear_slip,
+                use_physical_modal_admission,
+                disable_fixed_rollout_candidates,
+                use_funded_target_slew,
                 ..
             } => {
                 assert_eq!(enable_intralocus_recomb, Some(true));
@@ -18322,6 +19055,11 @@ mod tests {
                 assert_eq!(use_non_interpenetrating_birth, Some(true));
                 assert_eq!(use_age_expenditure_senescence, Some(true));
                 assert_eq!(use_stock_dependent_sediment, Some(true));
+                assert_eq!(use_settled_interoception, Some(true));
+                assert_eq!(disable_sh_linear_slip, Some(true));
+                assert_eq!(use_physical_modal_admission, Some(true));
+                assert_eq!(disable_fixed_rollout_candidates, Some(true));
+                assert_eq!(use_funded_target_slew, Some(true));
             }
             _ => panic!("expected ContinuePilot"),
         }
@@ -18337,6 +19075,11 @@ mod tests {
             "--use-non-interpenetrating-birth=true",
             "--use-age-expenditure-senescence=true",
             "--use-stock-dependent-sediment=true",
+            "--use-settled-interoception=true",
+            "--disable-sh-linear-slip=true",
+            "--use-physical-modal-admission=true",
+            "--disable-fixed-rollout-candidates=true",
+            "--use-funded-target-slew=true",
         ]);
         match c_true.mode {
             Mode::ContinuePilot {
@@ -18350,6 +19093,11 @@ mod tests {
                 use_non_interpenetrating_birth,
                 use_age_expenditure_senescence,
                 use_stock_dependent_sediment,
+                use_settled_interoception,
+                disable_sh_linear_slip,
+                use_physical_modal_admission,
+                disable_fixed_rollout_candidates,
+                use_funded_target_slew,
                 ..
             } => {
                 assert_eq!(enable_intralocus_recomb, Some(true));
@@ -18362,6 +19110,11 @@ mod tests {
                 assert_eq!(use_non_interpenetrating_birth, Some(true));
                 assert_eq!(use_age_expenditure_senescence, Some(true));
                 assert_eq!(use_stock_dependent_sediment, Some(true));
+                assert_eq!(use_settled_interoception, Some(true));
+                assert_eq!(disable_sh_linear_slip, Some(true));
+                assert_eq!(use_physical_modal_admission, Some(true));
+                assert_eq!(disable_fixed_rollout_candidates, Some(true));
+                assert_eq!(use_funded_target_slew, Some(true));
             }
             _ => panic!("expected ContinuePilot"),
         }
@@ -18377,6 +19130,11 @@ mod tests {
             "--use-non-interpenetrating-birth=false",
             "--use-age-expenditure-senescence=false",
             "--use-stock-dependent-sediment=false",
+            "--use-settled-interoception=false",
+            "--disable-sh-linear-slip=false",
+            "--use-physical-modal-admission=false",
+            "--disable-fixed-rollout-candidates=false",
+            "--use-funded-target-slew=false",
         ]);
         match c_false.mode {
             Mode::ContinuePilot {
@@ -18390,6 +19148,11 @@ mod tests {
                 use_non_interpenetrating_birth,
                 use_age_expenditure_senescence,
                 use_stock_dependent_sediment,
+                use_settled_interoception,
+                disable_sh_linear_slip,
+                use_physical_modal_admission,
+                disable_fixed_rollout_candidates,
+                use_funded_target_slew,
                 ..
             } => {
                 assert_eq!(enable_intralocus_recomb, Some(false));
@@ -18402,6 +19165,11 @@ mod tests {
                 assert_eq!(use_non_interpenetrating_birth, Some(false));
                 assert_eq!(use_age_expenditure_senescence, Some(false));
                 assert_eq!(use_stock_dependent_sediment, Some(false));
+                assert_eq!(use_settled_interoception, Some(false));
+                assert_eq!(disable_sh_linear_slip, Some(false));
+                assert_eq!(use_physical_modal_admission, Some(false));
+                assert_eq!(disable_fixed_rollout_candidates, Some(false));
+                assert_eq!(use_funded_target_slew, Some(false));
             }
             _ => panic!("expected ContinuePilot"),
         }
@@ -18423,6 +19191,11 @@ mod tests {
                 use_unified_feeding_kernel,
                 use_energetic_germination,
                 use_prepaid_stroke_escrow,
+                use_settled_interoception,
+                disable_sh_linear_slip,
+                use_physical_modal_admission,
+                disable_fixed_rollout_candidates,
+                use_funded_target_slew,
                 ..
             } => {
                 assert_eq!(enable_intralocus_recomb, None);
@@ -18438,6 +19211,11 @@ mod tests {
                 assert_eq!(use_unified_feeding_kernel, None);
                 assert_eq!(use_energetic_germination, None);
                 assert_eq!(use_prepaid_stroke_escrow, None);
+                assert_eq!(use_settled_interoception, None);
+                assert_eq!(disable_sh_linear_slip, None);
+                assert_eq!(use_physical_modal_admission, None);
+                assert_eq!(disable_fixed_rollout_candidates, None);
+                assert_eq!(use_funded_target_slew, None);
             }
             _ => panic!("expected PilotTaxis"),
         }
@@ -18449,6 +19227,11 @@ mod tests {
             "--use-unified-feeding-kernel",
             "--use-energetic-germination",
             "--use-prepaid-stroke-escrow",
+            "--use-settled-interoception",
+            "--disable-sh-linear-slip",
+            "--use-physical-modal-admission",
+            "--disable-fixed-rollout-candidates",
+            "--use-funded-target-slew",
         ])
         .expect("clap parse pilot-taxis true flags");
         match pt_on.mode {
@@ -18458,6 +19241,11 @@ mod tests {
                 use_unified_feeding_kernel,
                 use_energetic_germination,
                 use_prepaid_stroke_escrow,
+                use_settled_interoception,
+                disable_sh_linear_slip,
+                use_physical_modal_admission,
+                disable_fixed_rollout_candidates,
+                use_funded_target_slew,
                 ..
             } => {
                 assert_eq!(use_age_expenditure_senescence, Some(true));
@@ -18465,6 +19253,11 @@ mod tests {
                 assert_eq!(use_unified_feeding_kernel, Some(true));
                 assert_eq!(use_energetic_germination, Some(true));
                 assert_eq!(use_prepaid_stroke_escrow, Some(true));
+                assert_eq!(use_settled_interoception, Some(true));
+                assert_eq!(disable_sh_linear_slip, Some(true));
+                assert_eq!(use_physical_modal_admission, Some(true));
+                assert_eq!(disable_fixed_rollout_candidates, Some(true));
+                assert_eq!(use_funded_target_slew, Some(true));
             }
             _ => panic!("expected PilotTaxis"),
         }
@@ -18475,6 +19268,11 @@ mod tests {
             "--use-unified-feeding-kernel=false",
             "--use-energetic-germination=false",
             "--use-prepaid-stroke-escrow=false",
+            "--use-settled-interoception=false",
+            "--disable-sh-linear-slip=false",
+            "--use-physical-modal-admission=false",
+            "--disable-fixed-rollout-candidates=false",
+            "--use-funded-target-slew=false",
         ])
         .expect("clap parse pilot-taxis false flags");
         match pt_off.mode {
@@ -18483,12 +19281,22 @@ mod tests {
                 use_unified_feeding_kernel,
                 use_energetic_germination,
                 use_prepaid_stroke_escrow,
+                use_settled_interoception,
+                disable_sh_linear_slip,
+                use_physical_modal_admission,
+                disable_fixed_rollout_candidates,
+                use_funded_target_slew,
                 ..
             } => {
                 assert_eq!(enable_intralocus_recomb, Some(false));
                 assert_eq!(use_unified_feeding_kernel, Some(false));
                 assert_eq!(use_energetic_germination, Some(false));
                 assert_eq!(use_prepaid_stroke_escrow, Some(false));
+                assert_eq!(use_settled_interoception, Some(false));
+                assert_eq!(disable_sh_linear_slip, Some(false));
+                assert_eq!(use_physical_modal_admission, Some(false));
+                assert_eq!(disable_fixed_rollout_candidates, Some(false));
+                assert_eq!(use_funded_target_slew, Some(false));
             }
             _ => panic!("expected PilotTaxis"),
         }
@@ -19342,5 +20150,100 @@ mod tests {
         let snap_unpacked = acc.snapshot_json(&w_unpacked, None);
         assert_eq!(snap_unpacked["dormant_founders"].as_u64(), Some(1));
         assert_eq!(snap_unpacked["dormant_members_detail"].as_array().map(|v| v.len()), Some(1));
+    }
+
+    #[test]
+    fn p04_p07_r2_audit_null_semantics_and_d5b_four_bin_histogram() {
+        let mut w = World::new(20261224).expect("world");
+        let audit = r2_world_audit_json(&w);
+        assert_eq!(audit["stroke_counters"]["work_audit_available"], json!(false));
+        for key in [
+            "work_audited_ticks",
+            "work_funded_audited_ticks",
+            "work_peel_only_ticks",
+            "work_unaudited_ticks",
+            "work_nonfinite_ticks",
+            "work_zero_budget_ticks",
+            "work_debited_j_sum",
+            "work_pos_j_sum",
+            "work_max_excess_j",
+            "work_closure_violations",
+        ] {
+            assert!(
+                audit["stroke_counters"][key].is_null(),
+                "stroke_counters.{key} must be null when work_audit_available == false"
+            );
+        }
+        assert_eq!(audit["strict_tier1_cohort"]["available"], json!(false));
+        for key in ["v_ratio", "taxis_gain", "telemetry"] {
+            assert!(
+                audit["strict_tier1_cohort"][key].is_null(),
+                "strict_tier1_cohort.{key} must be null when unavailable"
+            );
+        }
+
+        w.life.organisms.clear();
+        let audit_empty = r2_world_audit_json(&w);
+        assert_eq!(audit_empty["physical_causal_assay"]["available"], json!(false));
+        assert!(audit_empty["physical_causal_assay"]["report"].is_null());
+        assert_eq!(audit_empty["physical_causal_flat_null"]["available"], json!(false));
+        assert!(audit_empty["physical_causal_flat_null"]["report"].is_null());
+        let ab_empty = cohort_ablation_audit(&[], w.seed, false, false, false);
+        assert_eq!(ab_empty["available"], json!(false));
+
+        // P0.7: 4-bin stroke histogram and Stage3-earlier vs never-Stage3 distinction.
+        let mut w0 = World::new(825).expect("world");
+        let template = w0.life.organisms[0].clone();
+        w0.life.organisms.clear();
+        w0.life.spores.clear();
+        let mut tracker = D5bFunnelTracker::new(&w0);
+        let cell = 10usize;
+
+        let mut wf = w0.clone();
+        let oa = make_stage1_swimmer(&template, 301, 1, 1, cell);
+        let mut ob = make_stage1_swimmer(&template, 302, 1, 1, cell);
+        ob.nodes = 2;
+        wf.life.organisms = vec![oa.clone(), ob.clone()];
+        for cid in [301u64, 302u64] {
+            wf.life.last_step_births.push(sim_life::BirthLedgerEvent {
+                child_id: cid,
+                parent_a: 1,
+                parent_b: 0,
+                mass_a: 32,
+                mass_b: 0,
+                child_stage1: true,
+                ..Default::default()
+            });
+        }
+        tracker.observe_tick(&wf, 1);
+
+        wf.life.last_step_births.clear();
+        wf.life.last_step_paid_strokes.clear();
+        for &(org_id, paid_uj, anchored, nodes) in &[
+            (301u64, 1i64, true, 3u8),
+            (301u64, 2i64, true, 3u8),
+            (302u64, 3i64, false, 2u8),
+            (302u64, 5i64, false, 2u8),
+            (302u64, 6i64, false, 2u8),
+        ] {
+            wf.life.last_step_paid_strokes.push(sim_life::PaidStrokeEvent {
+                org_id,
+                paid_uj,
+                nodes,
+                anchored,
+                muscle_ge_008: true,
+                neural_gt_002: true,
+                l_drive: true,
+                l_turn: false,
+            });
+        }
+        tracker.observe_tick(&wf, 2);
+        let out = tracker.finalize(&wf, 2);
+        assert_eq!(out["eq_1uj_stroke_events"].as_u64(), Some(1));
+        assert_eq!(out["le_2uj_stroke_events"].as_u64(), Some(2));
+        assert_eq!(out["3_to_5uj_stroke_events"].as_u64(), Some(2));
+        assert_eq!(out["gt5uj_stroke_events"].as_u64(), Some(1));
+        assert_eq!(out["any_paid_stroke_non_stage4_count"].as_u64(), Some(2));
+        assert_eq!(out["any_paid_stroke_never_stage3_count"].as_u64(), Some(1));
     }
 }

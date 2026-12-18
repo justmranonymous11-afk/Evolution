@@ -56,6 +56,57 @@ pub struct ModalDetail {
     pub promote_threshold_ns: f64,
 }
 
+#[inline]
+fn splitmix64_mix(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn hash_flora_spec(
+    mut h: u64,
+    idx: usize,
+    parent: usize,
+    rest_local: [f64; 3],
+    radius_m: f64,
+    mass_kg: f64,
+) -> u64 {
+    h = splitmix64_mix(h ^ (parent as u64) ^ ((idx as u64) << 32));
+    for &c in &rest_local {
+        h = splitmix64_mix(h ^ c.to_bits());
+    }
+    h = splitmix64_mix(h ^ radius_m.to_bits());
+    splitmix64_mix(h ^ mass_kg.to_bits())
+}
+
+/// Deterministic structural geometry + density signature of a graph's expressed `1..built_nodes`,
+/// matching the exact free-node physical quantities stored in [`FloraNodeSpec`].
+pub fn modal_geom_sig(graph: &Graph, built_nodes: usize, density_kg_m3: f64) -> u64 {
+    let built = built_nodes.min(graph.nodes.len());
+    if built < 2 {
+        return 1;
+    }
+    let rho_tissue = if density_kg_m3.is_finite() {
+        density_kg_m3.max(100.0)
+    } else {
+        100.0
+    };
+    let root_rest = graph.nodes.first().map(|n| n.rest).unwrap_or([0.0; 3]);
+    let mut h = splitmix64_mix(built as u64);
+    for idx in 1..built {
+        let node = &graph.nodes[idx];
+        let parent = usize::from(node.parent.unwrap_or(0));
+        let rest_local = sub3(node.rest, root_rest);
+        let r = node.radius_m.max(1e-4);
+        let vol = (4.0 / 3.0) * std::f64::consts::PI * r * r * r;
+        let mass_kg = (rho_tissue * vol).max(1e-9);
+        h = hash_flora_spec(h, idx, parent, rest_local, r, mass_kg);
+    }
+    if h == 0 { 1 } else { h }
+}
+
 fn default_exposed_nodes() -> f64 {
     1.0
 }
@@ -204,20 +255,134 @@ impl ModalFlora {
         young_modulus_pa: f64,
         biomass: i64,
     ) -> Self {
-        let nf = graph.nodes.len().saturating_sub(1);
+        if let Some(m) = Self::from_graph_built(
+            id,
+            cell,
+            anchor_pos,
+            graph,
+            graph.nodes.len(),
+            1050.0,
+            young_modulus_pa,
+            biomass,
+            false,
+        ) {
+            return m;
+        }
+        Self::empty_stub(id, cell, anchor_pos, graph, biomass)
+    }
+
+    #[cold]
+    fn empty_stub(
+        id: u32,
+        cell: u16,
+        anchor_pos: [f64; 3],
+        graph: &Graph,
+        biomass: i64,
+    ) -> Self {
+        let dt_default = crate::mechanics::DT;
+        let omega = [10.0; MODES];
+        let zeta = [0.2; MODES];
+        let mut cached_w2 = [0.0; MODES];
+        let mut cached_c = [0.0; MODES];
+        let mut cached_inv_denom = [0.0; MODES];
+        for m in 0..MODES {
+            let w = omega[m];
+            let w2 = w * w;
+            let c_m = 2.0 * zeta[m] * w;
+            cached_w2[m] = w2;
+            cached_c[m] = c_m;
+            cached_inv_denom[m] = 1.0 / (1.0 + dt_default * c_m + dt_default * dt_default * w2);
+        }
+        let root_photo = graph
+            .nodes
+            .first()
+            .map(|n| n.tissue[crate::development::tissue::PHOTO])
+            .unwrap_or(0.5);
+        Self {
+            cell,
+            pigment_nm: 660,
+            id,
+            detail: Some(Box::new(ModalDetail {
+                omega,
+                zeta,
+                modes: std::array::from_fn(|_| Vec::new()),
+                free_nodes: Vec::new(),
+                promoted: None,
+                promote_threshold_ns: 1e-6,
+            })),
+            coeffs: ModalCoeffsRef(Arc::new(ModalCoeffs {
+                flow_proj_x: [0.0; MODES],
+                flow_proj_y: [0.0; MODES],
+                flow_proj_z: [0.0; MODES],
+                cached_w2,
+                cached_c,
+                cached_inv_denom,
+                cached_dt_bits: dt_default.to_bits(),
+            })),
+            q: [0.0; MODES],
+            q_dot: [0.0; MODES],
+            last_flow: [0.0; 3],
+            anchor_pos,
+            biomass,
+            atp_uj: 0,
+            photo_expr: root_photo,
+            cuticle: 0.2,
+            exposed_nodes: 1.0,
+            canopy_height_m: 0.0,
+        }
+    }
+
+    /// Construct a modal-reduced flora using strictly the expressed `1..built_nodes` somatic graph
+    /// (`node 0` fixed anchor), physical tissue `density_kg_m3`, and optional node-height benthic
+    /// boundary layer weighting (`use_node_bbl`). Returns `None` if fewer than 2 expressed nodes
+    /// exist, topology references an unbuilt parent, inputs are non-positive, or the eigenproblem is ill-posed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_graph_built(
+        id: u32,
+        cell: u16,
+        anchor_pos: [f64; 3],
+        graph: &Graph,
+        built_nodes: usize,
+        density_kg_m3: f64,
+        young_modulus_pa: f64,
+        biomass: i64,
+        use_node_bbl: bool,
+    ) -> Option<Self> {
+        let built = built_nodes.min(graph.nodes.len());
+        if built < 2 || !density_kg_m3.is_finite() || density_kg_m3 <= 0.0
+            || !young_modulus_pa.is_finite() || young_modulus_pa <= 0.0
+        {
+            return None;
+        }
+        let rho_tissue = density_kg_m3.max(100.0);
+        let nf = built - 1;
         let mut free_nodes = Vec::with_capacity(nf);
         let root_rest = graph.nodes.first().map(|n| n.rest).unwrap_or([0.0; 3]);
+        let mut z_lowest_rel = f64::INFINITY;
+        for idx in 0..built {
+            let node = &graph.nodes[idx];
+            let zb = (node.rest[2] - root_rest[2]) - node.radius_m.max(1e-4);
+            if zb < z_lowest_rel {
+                z_lowest_rel = zb;
+            }
+        }
+        if !z_lowest_rel.is_finite() {
+            z_lowest_rel = 0.0;
+        }
 
-        for idx in 1..graph.nodes.len() {
+        for idx in 1..built {
             let node = &graph.nodes[idx];
             let parent = usize::from(node.parent.unwrap_or(0));
+            if parent >= built || parent == idx {
+                return None;
+            }
             let p_rest = graph.nodes[parent].rest;
             let delta = sub3(node.rest, p_rest);
             let length_m = libm::sqrt(dot3(delta, delta)).max(1e-4);
             let axis = [delta[0] / length_m, delta[1] / length_m, delta[2] / length_m];
             let r = node.radius_m.max(1e-4);
             let vol = (4.0 / 3.0) * std::f64::consts::PI * r * r * r;
-            let mass_kg = (1050.0 * vol).max(1e-9);
+            let mass_kg = (rho_tissue * vol).max(1e-9);
             let i_area = 0.25 * std::f64::consts::PI * r * r * r * r;
             let k_bend = (3.0 * young_modulus_pa * i_area / (length_m * length_m * length_m)).max(1e-5);
             let k_axial = (k_bend * 4.0).max(1e-4);
@@ -284,6 +449,10 @@ impl ModalFlora {
         let (vals, vecs) = jacobi_eigen_sym(&k_tilde, d);
         let mut order: Vec<usize> = (0..d).collect();
         order.sort_by(|&i, &j| vals[i].total_cmp(&vals[j]));
+        let lam0 = order.first().map(|&c| vals[c]).unwrap_or(0.0);
+        if !lam0.is_finite() || lam0 <= 0.0 {
+            return None;
+        }
 
         let mut omega = [0.0; MODES];
         let mut zeta = [0.18; MODES];
@@ -293,6 +462,9 @@ impl ModalFlora {
         for m in 0..MODES {
             if m < order.len() {
                 let col = order[m];
+                if !vals[col].is_finite() {
+                    return None;
+                }
                 let lam = vals[col].max(1e-6);
                 omega[m] = libm::sqrt(lam);
                 // Modal Rayleigh damping matching per-node viscous damping `c_i / (2 m_i omega_m)`.
@@ -306,8 +478,14 @@ impl ModalFlora {
                     modes[m][fi] = phi;
                     let c_i = free_nodes[fi].drag_coeff;
                     num_c += c_i * dot3(phi, phi);
+                    let bbl_w = if use_node_bbl {
+                        let h_fi = (free_nodes[fi].rest_local[2] - z_lowest_rel).max(0.0);
+                        crate::benthic_bbl_flow_factor(h_fi)
+                    } else {
+                        1.0
+                    };
                     for k in 0..3 {
-                        flow_proj[m][k] += c_i * phi[k];
+                        flow_proj[m][k] += bbl_w * c_i * phi[k];
                     }
                 }
                 zeta[m] = (num_c / (2.0 * omega[m])).clamp(0.01, 1.5);
@@ -363,7 +541,7 @@ impl ModalFlora {
             cached_inv_denom,
             cached_dt_bits: dt_default.to_bits(),
         }));
-        Self {
+        Some(Self {
             cell,
             pigment_nm: 660,
             id,
@@ -386,7 +564,7 @@ impl ModalFlora {
             cuticle: 0.2,
             exposed_nodes,
             canopy_height_m,
-        }
+        })
     }
 
     /// Lightweight benchmark/ecology sessile flora sharing precomputed modal basis (`K = 4`)
@@ -730,6 +908,148 @@ impl ModalFlora {
                     .map(|(i, _)| i)
             })
             .unwrap_or(0)
+    }
+
+    /// Number of represented nodes in this modal flora (`1 + free_nodes.len()`).
+    pub fn built_node_count(&self) -> usize {
+        self.detail.as_ref().map_or(1, |d| d.free_nodes.len() + 1)
+    }
+
+    /// Structural geometry/density signature derived from stored modal node specs.
+    pub fn geom_sig(&self) -> u64 {
+        let Some(d) = self.detail.as_deref() else {
+            return 0;
+        };
+        let built = d.free_nodes.len() + 1;
+        if built < 2 {
+            return 1;
+        }
+        let mut h = splitmix64_mix(built as u64);
+        for (fi, spec) in d.free_nodes.iter().enumerate() {
+            h = hash_flora_spec(
+                h,
+                fi + 1,
+                spec.parent,
+                spec.rest_local,
+                spec.radius_m,
+                spec.mass_kg,
+            );
+        }
+        if h == 0 { 1 } else { h }
+    }
+
+    /// Compute instantaneous total mechanical energy (handles both modal and temporarily promoted state).
+    pub fn total_mechanical_energy_j(&self) -> f64 {
+        if let Some(d) = &self.detail {
+            if let Some(p) = &d.promoted {
+                let mut ke = 0.0;
+                let mut pe = 0.0;
+                for (fi, spec) in d.free_nodes.iter().enumerate() {
+                    let v = p.vel.get(fi).copied().unwrap_or([0.0; 3]);
+                    ke += 0.5 * spec.mass_kg * dot3(v, v);
+                    let u_cur = p.disp.get(fi).copied().unwrap_or([0.0; 3]);
+                    let u_par_node = if spec.parent == 0 {
+                        [0.0; 3]
+                    } else {
+                        p.disp.get(spec.parent - 1).copied().unwrap_or([0.0; 3])
+                    };
+                    let du = sub3(u_cur, u_par_node);
+                    let s = dot3(du, spec.axis);
+                    let du_par_sq = s * s;
+                    let du_perp_sq = (dot3(du, du) - du_par_sq).max(0.0);
+                    pe += 0.5 * (spec.k_axial * du_par_sq + spec.k_bend * du_perp_sq);
+                }
+                return ke + pe;
+            }
+        }
+        self.total_modal_energy_j()
+    }
+
+    /// Project modal coordinates and velocities from `old` into this rebuilt modal basis,
+    /// clamping energy monotonically so basis rebuilds never inject synthetic swing energy.
+    pub fn project_state_from(&mut self, old: &ModalFlora) {
+        self.last_flow = old.last_flow;
+        self.q = [0.0; MODES];
+        self.q_dot = [0.0; MODES];
+        let e_old = old.total_mechanical_energy_j().max(0.0);
+        let n_old = old
+            .detail
+            .as_ref()
+            .map_or(0, |d| d.free_nodes.len());
+        let Some(nd) = self.detail.as_deref_mut() else {
+            return;
+        };
+        if n_old == 0 || nd.free_nodes.is_empty() {
+            return;
+        }
+        let n_overlap = nd.free_nodes.len().min(n_old);
+        for fi in 0..n_overlap {
+            let u_fi = old.node_displacement(fi);
+            let v_fi = old.node_velocity(fi);
+            let m_i = nd.free_nodes[fi].mass_kg;
+            if !m_i.is_finite() {
+                continue;
+            }
+            for m in 0..MODES {
+                if let Some(&phi) = nd.modes[m].get(fi) {
+                    let dq = m_i * dot3(phi, u_fi);
+                    let dqd = m_i * dot3(phi, v_fi);
+                    if dq.is_finite() {
+                        self.q[m] += dq;
+                    }
+                    if dqd.is_finite() {
+                        self.q_dot[m] += dqd;
+                    }
+                }
+            }
+        }
+        if !self.q.iter().all(|v| v.is_finite()) || !self.q_dot.iter().all(|v| v.is_finite()) {
+            self.q = [0.0; MODES];
+            self.q_dot = [0.0; MODES];
+            return;
+        }
+        let e_new = self.total_modal_energy_j();
+        if e_old.is_finite() && e_new.is_finite() && e_new > e_old && e_new > 0.0 {
+            let scale = libm::sqrt(e_old / e_new);
+            for m in 0..MODES {
+                self.q[m] *= scale;
+                self.q_dot[m] *= scale;
+            }
+            if self.total_modal_energy_j() > e_old {
+                let trim = 1.0 - 1e-12;
+                for m in 0..MODES {
+                    self.q[m] *= trim;
+                    self.q_dot[m] *= trim;
+                }
+            }
+        }
+    }
+
+    /// Maximum instantaneous Euclidean displacement magnitude across all free nodes (in meters).
+    pub fn max_tip_displacement_m(&self) -> f64 {
+        let Some(d) = &self.detail else {
+            return 0.0;
+        };
+        let mut max_sq = 0.0f64;
+        for fi in 0..d.free_nodes.len() {
+            let u = self.node_displacement(fi);
+            let sq = dot3(u, u);
+            if sq > max_sq {
+                max_sq = sq;
+            }
+        }
+        libm::sqrt(max_sq)
+    }
+
+    /// Instantaneous total mechanical energy (kinetic + modal elastic potential) in Joules.
+    pub fn total_modal_energy_j(&self) -> f64 {
+        let mut e = 0.0;
+        for m in 0..MODES {
+            e += 0.5
+                * (self.q_dot[m] * self.q_dot[m]
+                    + self.coeffs.0.cached_w2[m] * self.q[m] * self.q[m]);
+        }
+        e
     }
 }
 

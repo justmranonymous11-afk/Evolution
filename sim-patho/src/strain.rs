@@ -160,6 +160,126 @@ pub struct OmegaSummary {
     pub lineage_omegas: Vec<f64>,
 }
 
+/// Live vs coalescent MRCA vs prunable-extinct occupancy snapshot for `StrainArena`.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StrainOccupancyBreakdown {
+    pub resident: usize,
+    pub extant: usize,
+    pub extant_host_only: usize,
+    pub extant_field_only: usize,
+    pub extant_both: usize,
+    pub mrca_extinct: usize,
+    pub removable_extinct: usize,
+}
+
+struct CoalescentTopo {
+    ids: Vec<u32>,
+    parent_ids: Vec<u32>,
+    extant: Vec<bool>,
+    p_idx: Vec<usize>,
+    has_live: Vec<bool>,
+    live_branches: Vec<u32>,
+    extant_host_only: usize,
+    extant_field_only: usize,
+    extant_both: usize,
+    phase1_count: usize,
+    phase2_count: usize,
+}
+
+impl CoalescentTopo {
+    fn from_strains(strains: &BTreeMap<u32, MobileStrain>) -> Self {
+        let n = strains.len();
+        let mut ids = Vec::with_capacity(n);
+        let mut parent_ids = Vec::with_capacity(n);
+        let mut extant = Vec::with_capacity(n);
+        let mut extant_host_only = 0usize;
+        let mut extant_field_only = 0usize;
+        let mut extant_both = 0usize;
+        for (&id, s) in strains {
+            ids.push(id);
+            parent_ids.push(s.parent_id);
+            let has_host = s.active_hosts > 0;
+            let has_field = s.field_mass > 0;
+            extant.push(has_host || has_field);
+            match (has_host, has_field) {
+                (true, true) => extant_both += 1,
+                (true, false) => extant_host_only += 1,
+                (false, true) => extant_field_only += 1,
+                (false, false) => {}
+            }
+        }
+        let mut p_idx = vec![usize::MAX; n];
+        let mut out_of_order = false;
+        for i in 0..n {
+            let p = parent_ids[i];
+            if p != 0 && p != ids[i] {
+                if let Ok(pi) = ids.binary_search(&p) {
+                    p_idx[i] = pi;
+                    if pi > i {
+                        out_of_order = true;
+                    }
+                }
+            }
+        }
+        let mut has_live = extant.clone();
+        let mut live_branches = vec![0u32; n];
+        let mut counted = vec![false; n];
+        for i in (0..n).rev() {
+            if has_live[i] && !counted[i] {
+                counted[i] = true;
+                let pi = p_idx[i];
+                if pi != usize::MAX {
+                    live_branches[pi] += 1;
+                    has_live[pi] = true;
+                }
+            }
+        }
+        if out_of_order {
+            loop {
+                let mut changed = false;
+                for i in 0..n {
+                    if has_live[i] && !counted[i] {
+                        counted[i] = true;
+                        let pi = p_idx[i];
+                        if pi != usize::MAX {
+                            live_branches[pi] += 1;
+                            if !has_live[pi] {
+                                has_live[pi] = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        let phase1_count = (0..n).filter(|&i| !extant[i] && !has_live[i]).count();
+        let after_phase1 = n - phase1_count;
+        let phase2_count = if after_phase1 > STRAIN_CAP / 2 {
+            (0..n)
+                .filter(|&i| !extant[i] && live_branches[i] == 1)
+                .count()
+        } else {
+            0
+        };
+        Self {
+            ids,
+            parent_ids,
+            extant,
+            p_idx,
+            has_live,
+            live_branches,
+            extant_host_only,
+            extant_field_only,
+            extant_both,
+            phase1_count,
+            phase2_count,
+        }
+    }
+}
+
 /// Bounded phylogenetic arena holding active mobile strains and coalescent MRCAs (`<= STRAIN_CAP`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StrainArena {
@@ -180,9 +300,25 @@ pub struct StrainArena {
     #[serde(skip)]
     pub mutation_capacity_refusals: u64,
     #[serde(skip)]
+    pub first_refusal_tick: Option<u64>,
+    #[serde(skip)]
     pub last_refusal_tick: u64,
     #[serde(skip)]
     pub last_refusal_kind: u8,
+    #[serde(skip)]
+    pub last_refusal_resident: usize,
+    #[serde(skip)]
+    pub last_refusal_extant: usize,
+    #[serde(skip)]
+    pub last_refusal_extant_host_only: usize,
+    #[serde(skip)]
+    pub last_refusal_extant_field_only: usize,
+    #[serde(skip)]
+    pub last_refusal_extant_both: usize,
+    #[serde(skip)]
+    pub last_refusal_mrca_extinct: usize,
+    #[serde(skip)]
+    pub last_refusal_removable_extinct: usize,
     #[serde(skip)]
     pub peak_arena_occupancy: usize,
 }
@@ -243,9 +379,38 @@ impl StrainArena {
             clean_prune_snapshot: None,
             excision_capacity_refusals: 0,
             mutation_capacity_refusals: 0,
+            first_refusal_tick: None,
             last_refusal_tick: 0,
             last_refusal_kind: 0,
+            last_refusal_resident: 0,
+            last_refusal_extant: 0,
+            last_refusal_extant_host_only: 0,
+            last_refusal_extant_field_only: 0,
+            last_refusal_extant_both: 0,
+            last_refusal_mrca_extinct: 0,
+            last_refusal_removable_extinct: 0,
             peak_arena_occupancy: 0,
+        }
+    }
+
+    /// Computes live/MRCA/removable occupancy counts across all resident strains.
+    pub fn occupancy_breakdown(&self) -> StrainOccupancyBreakdown {
+        let n = self.strains.len();
+        if n == 0 {
+            return StrainOccupancyBreakdown::default();
+        }
+        let topo = CoalescentTopo::from_strains(&self.strains);
+        let extant = topo.extant_host_only + topo.extant_field_only + topo.extant_both;
+        let removable_extinct = topo.phase1_count + topo.phase2_count;
+        let extinct_tot = n.saturating_sub(extant);
+        StrainOccupancyBreakdown {
+            resident: n,
+            extant,
+            extant_host_only: topo.extant_host_only,
+            extant_field_only: topo.extant_field_only,
+            extant_both: topo.extant_both,
+            mrca_extinct: extinct_tot.saturating_sub(removable_extinct),
+            removable_extinct,
         }
     }
 
@@ -259,6 +424,9 @@ impl StrainArena {
     #[inline]
     fn record_capacity_refusal(&mut self, tick: u64, kind: u8) {
         self.peak_arena_occupancy = self.peak_arena_occupancy.max(self.strains.len());
+        if self.first_refusal_tick.is_none() {
+            self.first_refusal_tick = Some(tick);
+        }
         match kind {
             1 => {
                 self.excision_capacity_refusals =
@@ -272,14 +440,30 @@ impl StrainArena {
         }
         self.last_refusal_tick = tick;
         self.last_refusal_kind = kind;
+        let occ = self.occupancy_breakdown();
+        self.last_refusal_resident = occ.resident;
+        self.last_refusal_extant = occ.extant;
+        self.last_refusal_extant_host_only = occ.extant_host_only;
+        self.last_refusal_extant_field_only = occ.extant_field_only;
+        self.last_refusal_extant_both = occ.extant_both;
+        self.last_refusal_mrca_extinct = occ.mrca_extinct;
+        self.last_refusal_removable_extinct = occ.removable_extinct;
     }
 
     /// Resets transient capacity-refusal telemetry counters for a new measurement window.
     pub fn reset_refusal_telemetry(&mut self) {
         self.excision_capacity_refusals = 0;
         self.mutation_capacity_refusals = 0;
+        self.first_refusal_tick = None;
         self.last_refusal_tick = 0;
         self.last_refusal_kind = 0;
+        self.last_refusal_resident = 0;
+        self.last_refusal_extant = 0;
+        self.last_refusal_extant_host_only = 0;
+        self.last_refusal_extant_field_only = 0;
+        self.last_refusal_extant_both = 0;
+        self.last_refusal_mrca_extinct = 0;
+        self.last_refusal_removable_extinct = 0;
         self.peak_arena_occupancy = self.strains.len();
     }
 
@@ -714,70 +898,14 @@ impl StrainArena {
             return Ok(0);
         }
 
-        // Flat ascending-ID vectors (exact BTreeMap iteration order, zero per-node map allocs).
-        let mut ids = Vec::with_capacity(n);
-        let mut parent_ids = Vec::with_capacity(n);
-        let mut extant = Vec::with_capacity(n);
-        for (&id, s) in &self.strains {
-            ids.push(id);
-            parent_ids.push(s.parent_id);
-            extant.push(s.is_extant());
-        }
-
-        let mut p_idx = vec![usize::MAX; n];
-        let mut out_of_order = false;
-        for i in 0..n {
-            let p = parent_ids[i];
-            if p != 0 && p != ids[i] {
-                if let Ok(pi) = ids.binary_search(&p) {
-                    p_idx[i] = pi;
-                    if pi > i {
-                        out_of_order = true;
-                    }
-                }
-            }
-        }
-
-        let mut has_live = extant.clone();
-        let mut live_branches = vec![0u32; n];
-        let mut counted = vec![false; n];
-
-        // Fast single reverse pass when all parent_id < id (the 99.99% normal case);
-        // fall back to flat convergence loop only if custom IDs were inserted out of order.
-        for i in (0..n).rev() {
-            if has_live[i] && !counted[i] {
-                counted[i] = true;
-                let pi = p_idx[i];
-                if pi != usize::MAX {
-                    live_branches[pi] += 1;
-                    has_live[pi] = true;
-                }
-            }
-        }
-        if out_of_order {
-            loop {
-                let mut changed = false;
-                for i in 0..n {
-                    if has_live[i] && !counted[i] {
-                        counted[i] = true;
-                        let pi = p_idx[i];
-                        if pi != usize::MAX {
-                            live_branches[pi] += 1;
-                            if !has_live[pi] {
-                                has_live[pi] = true;
-                                changed = true;
-                            }
-                        }
-                    }
-                }
-                if !changed {
-                    break;
-                }
-            }
-        }
-
-        // Precompute exact Phase 1 + Phase 2 counts and validate `total_pruned` before mutating.
-        let phase1_count = (0..n).filter(|&i| !extant[i] && !has_live[i]).count();
+        let topo = CoalescentTopo::from_strains(&self.strains);
+        let ids = topo.ids;
+        let parent_ids = topo.parent_ids;
+        let extant = topo.extant;
+        let p_idx = topo.p_idx;
+        let has_live = topo.has_live;
+        let live_branches = topo.live_branches;
+        let phase1_count = topo.phase1_count;
         let after_phase1 = n - phase1_count;
         let (is_linear, any_linear, phase2_count) = if after_phase1 > STRAIN_CAP / 2 {
             let mut lin = vec![false; n];

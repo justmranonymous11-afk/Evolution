@@ -1532,7 +1532,6 @@ impl OrganismWireOwned {
             senescence_load_ppm,
             last_senescence_tick,
             senescence_rem,
-            stroke_prepaid_uj: clean_prepaid,
         });
         Organism {
             cell,
@@ -1564,6 +1563,7 @@ impl OrganismWireOwned {
             action_vec,
             contact_force,
             strain,
+            stroke_prepaid_uj: clean_prepaid,
             brain,
             mechanics,
             graph,
