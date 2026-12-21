@@ -39,13 +39,15 @@ pub use microscopy::{
     build_microscopy_packet, packet_probe_totals, probe_fluorescence, HostNodeSample,
 };
 pub use strain::{
-    ArchivedStrain, MobileStrain, OmegaSummary, PruneSession, StrainArena, ARCHIVED_RING_CAP,
-    DEFAULT_PACKAGE_PROB,
+    ArchivedStrain, MobileStrain, OmegaSummary, PruneSession, StrainArena, StrainArenaPolicy,
+    StrainOccupancyBreakdown, StrainRefusalTelemetry, ARCHIVED_RING_CAP, DEFAULT_PACKAGE_PROB,
 };
 
 use protocol::chemistry::{Ledger, Pool, Species};
 use protocol::wire::MicroscopyPacket;
-use protocol::{draw, DeathCause, Genome, STRAIN_CAP};
+use protocol::{draw, DeathCause, Genome};
+#[cfg(test)]
+use protocol::STRAIN_CAP;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -67,14 +69,13 @@ pub enum HostFastClass {
 
 /// Authoritative serializable world state for mobile replicators, free particle fields,
 /// per-host adaptive immunity, and commensal microbiomes.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PathoWorld {
     pub arena: StrainArena,
     pub field: ParticleField,
     pub hosts: BTreeMap<u64, HostPathoState>,
     pub immune_enabled: bool,
     pub payload_enabled: bool,
-    #[serde(default = "default_true")]
     pub excision_enabled: bool,
     pub total_excisions: u64,
     pub total_transductions: u64,
@@ -83,8 +84,98 @@ pub struct PathoWorld {
     pub total_deaths_lysis: u64,
     pub total_deaths_autoimmune: u64,
     /// Ablation flag: when `true`, selects pre-D5 truncating `cleared / 2` salvage.
-    #[serde(skip)]
     pub legacy_truncating_salvage: bool,
+}
+
+#[derive(Serialize)]
+struct PathoWorldWireRef<'a> {
+    arena: &'a StrainArena,
+    field: &'a ParticleField,
+    hosts: &'a BTreeMap<u64, HostPathoState>,
+    immune_enabled: bool,
+    payload_enabled: bool,
+    excision_enabled: bool,
+    total_excisions: u64,
+    total_transductions: u64,
+    total_clearances: u64,
+    total_bursts: u64,
+    total_deaths_lysis: u64,
+    total_deaths_autoimmune: u64,
+    refusal_telemetry: Option<StrainRefusalTelemetry>,
+    arena_policy: StrainArenaPolicy,
+}
+
+#[derive(Deserialize)]
+struct PathoWorldWireOwned {
+    arena: StrainArena,
+    field: ParticleField,
+    hosts: BTreeMap<u64, HostPathoState>,
+    immune_enabled: bool,
+    payload_enabled: bool,
+    #[serde(default = "default_true")]
+    excision_enabled: bool,
+    total_excisions: u64,
+    total_transductions: u64,
+    total_clearances: u64,
+    total_bursts: u64,
+    total_deaths_lysis: u64,
+    total_deaths_autoimmune: u64,
+    refusal_telemetry: Option<StrainRefusalTelemetry>,
+    #[serde(default)]
+    arena_policy: StrainArenaPolicy,
+}
+
+impl Serialize for PathoWorld {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        PathoWorldWireRef {
+            arena: &self.arena,
+            field: &self.field,
+            hosts: &self.hosts,
+            immune_enabled: self.immune_enabled,
+            payload_enabled: self.payload_enabled,
+            excision_enabled: self.excision_enabled,
+            total_excisions: self.total_excisions,
+            total_transductions: self.total_transductions,
+            total_clearances: self.total_clearances,
+            total_bursts: self.total_bursts,
+            total_deaths_lysis: self.total_deaths_lysis,
+            total_deaths_autoimmune: self.total_deaths_autoimmune,
+            refusal_telemetry: self.arena.refusal_telemetry_snapshot(),
+            arena_policy: self.arena.policy_snapshot(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PathoWorld {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let mut w = PathoWorldWireOwned::deserialize(deserializer)?;
+        w.arena
+            .restore_policy(w.arena_policy)
+            .map_err(serde::de::Error::custom)?;
+        w.arena.restore_refusal_telemetry(w.refusal_telemetry);
+        Ok(Self {
+            arena: w.arena,
+            field: w.field,
+            hosts: w.hosts,
+            immune_enabled: w.immune_enabled,
+            payload_enabled: w.payload_enabled,
+            excision_enabled: w.excision_enabled,
+            total_excisions: w.total_excisions,
+            total_transductions: w.total_transductions,
+            total_clearances: w.total_clearances,
+            total_bursts: w.total_bursts,
+            total_deaths_lysis: w.total_deaths_lysis,
+            total_deaths_autoimmune: w.total_deaths_autoimmune,
+            legacy_truncating_salvage: false,
+        })
+    }
 }
 
 impl Default for PathoWorld {
@@ -505,7 +596,10 @@ impl PathoWorld {
 
         let strain_id = match self.arena.try_insert_excised(tick, key, neutral_seq, cargo) {
             Ok(Some(id)) => id,
-            Ok(None) => return Ok((None, 0)),
+            Ok(None) => {
+                self.arena.record_refused_mass(mass.max(0) as u64);
+                return Ok((None, 0));
+            }
             Err(e) => {
                 self.arena = arena_backup;
                 return Err(e);
@@ -941,8 +1035,8 @@ impl PathoWorld {
             #[inline]
             fn contains_strain(&self, strain_id: u32) -> bool {
                 match self {
-                    ArenaRef::ReadOnly(a) => a.strains.contains_key(&strain_id),
-                    ArenaRef::ReadWrite(a) => a.strains.contains_key(&strain_id),
+                    ArenaRef::ReadOnly(a) => a.strains().contains_key(&strain_id),
+                    ArenaRef::ReadWrite(a) => a.strains().contains_key(&strain_id),
                 }
             }
             #[inline]
@@ -1235,7 +1329,8 @@ impl PathoWorld {
                 Some(&mut self.arena),
                 cell_detritus_deltas,
             )?;
-            let pruned_strains = if self.arena.active_count() >= (STRAIN_CAP * 7) / 8 {
+            let pruned_strains = if self.arena.active_count() >= (self.arena.effective_cap() * 7) / 8
+            {
                 self.arena.try_prune_coalescent(tick)?
             } else {
                 0
@@ -1298,8 +1393,9 @@ impl PathoWorld {
                 return Err(e);
             }
         };
-        let pruned_strains = if session.arena.active_count() >= (STRAIN_CAP * 7) / 8 {
-            match session.try_prune_coalescent(tick) {
+        let pruned_strains =
+            if session.arena.active_count() >= (session.arena.effective_cap() * 7) / 8 {
+                match session.try_prune_coalescent(tick) {
                 Ok(n) => n,
                 Err(e) => {
                     session.abort();
@@ -1454,7 +1550,7 @@ impl PathoWorld {
     /// 2. `self.arena.active_count() <= STRAIN_CAP`
     /// 3. Field slot invariants & per-strain `field_mass` + `active_hosts` exact agreement.
     pub fn audit(&self, ledger: &Ledger) -> Result<(), &'static str> {
-        if self.arena.active_count() > STRAIN_CAP {
+        if self.arena.active_count() > self.arena.effective_cap() {
             return Err("strain arena exceeded STRAIN_CAP");
         }
         self.field.audit_slots()?;
@@ -1527,7 +1623,7 @@ impl PathoWorld {
             }
         }
 
-        for (&sid, strain) in &self.arena.strains {
+        for (&sid, strain) in self.arena.strains() {
             let f_mass = *field_by_strain.get(&sid).unwrap_or(&0);
             let h_cnt = *hosts_by_strain.get(&sid).unwrap_or(&0);
             if i128::from(strain.field_mass) != f_mass {
@@ -1538,12 +1634,12 @@ impl PathoWorld {
             }
         }
         for &sid in field_by_strain.keys() {
-            if !self.arena.strains.contains_key(&sid) {
+            if !self.arena.strains().contains_key(&sid) {
                 return Err("dangling field strain_id not in arena");
             }
         }
         for &sid in hosts_by_strain.keys() {
-            if !self.arena.strains.contains_key(&sid) {
+            if !self.arena.strains().contains_key(&sid) {
                 return Err("dangling host strain_id not in arena");
             }
         }
@@ -1760,8 +1856,10 @@ pub mod legacy_v4 {
         }
 
         pub fn into_patho_with_provenance(self) -> (PathoWorld, Vec<String>) {
+            let mut arena = self.arena;
+            arena.restore_refusal_telemetry(None);
             let pw = PathoWorld {
-                arena: self.arena,
+                arena,
                 field: self.field,
                 hosts: self
                     .hosts
@@ -1781,7 +1879,72 @@ pub mod legacy_v4 {
             };
             let notes = vec![
                 "legacy v3/v4 checkpoint: HostPathoState.clearance_salvage_rem initialized to 0 and PathoWorld.excision_enabled initialized to true".to_string(),
+                "pre-v15 viral refusal telemetry unavailable".to_string(),
             ];
+            (pw, notes)
+        }
+    }
+}
+
+/// Frozen bincode wire layout for `PathoWorld` across GNSC formats v5 through v14
+/// prior to GNSC v15 `refusal_telemetry` persistence.
+pub mod legacy_v14 {
+    use super::*;
+
+    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+    pub struct PathoWorldV14 {
+        pub arena: StrainArena,
+        pub field: ParticleField,
+        pub hosts: BTreeMap<u64, HostPathoState>,
+        pub immune_enabled: bool,
+        pub payload_enabled: bool,
+        #[serde(default = "default_true")]
+        pub excision_enabled: bool,
+        pub total_excisions: u64,
+        pub total_transductions: u64,
+        pub total_clearances: u64,
+        pub total_bursts: u64,
+        pub total_deaths_lysis: u64,
+        pub total_deaths_autoimmune: u64,
+    }
+
+    impl PathoWorldV14 {
+        pub fn from_patho(p: &PathoWorld) -> Self {
+            Self {
+                arena: p.arena.clone(),
+                field: p.field.clone(),
+                hosts: p.hosts.clone(),
+                immune_enabled: p.immune_enabled,
+                payload_enabled: p.payload_enabled,
+                excision_enabled: p.excision_enabled,
+                total_excisions: p.total_excisions,
+                total_transductions: p.total_transductions,
+                total_clearances: p.total_clearances,
+                total_bursts: p.total_bursts,
+                total_deaths_lysis: p.total_deaths_lysis,
+                total_deaths_autoimmune: p.total_deaths_autoimmune,
+            }
+        }
+
+        pub fn into_patho_with_provenance(self) -> (PathoWorld, Vec<String>) {
+            let mut arena = self.arena;
+            arena.restore_refusal_telemetry(None);
+            let pw = PathoWorld {
+                arena,
+                field: self.field,
+                hosts: self.hosts,
+                immune_enabled: self.immune_enabled,
+                payload_enabled: self.payload_enabled,
+                excision_enabled: self.excision_enabled,
+                total_excisions: self.total_excisions,
+                total_transductions: self.total_transductions,
+                total_clearances: self.total_clearances,
+                total_bursts: self.total_bursts,
+                total_deaths_lysis: self.total_deaths_lysis,
+                total_deaths_autoimmune: self.total_deaths_autoimmune,
+                legacy_truncating_salvage: false,
+            };
+            let notes = vec!["pre-v15 viral refusal telemetry unavailable".to_string()];
             (pw, notes)
         }
     }
@@ -3825,7 +3988,7 @@ mod tests {
         let mut op_idx = 0u64;
 
         let assert_exact_parity = |a: &StrainArena, b: &StrainArena, ctx: &str| {
-            assert_eq!(a.strains, b.strains, "{ctx}: strains mismatch");
+            assert_eq!(a.strains(), b.strains(), "{ctx}: strains mismatch");
             assert_eq!(
                 a.archived_strains, b.archived_strains,
                 "{ctx}: archived_strains mismatch"
@@ -3853,6 +4016,34 @@ mod tests {
             assert_eq!(
                 a.last_refusal_kind, b.last_refusal_kind,
                 "{ctx}: last_refusal_kind mismatch"
+            );
+            assert_eq!(
+                a.last_refusal_linear_extinct_retained, b.last_refusal_linear_extinct_retained,
+                "{ctx}: last_refusal_linear_extinct_retained mismatch"
+            );
+            assert_eq!(
+                a.accepted_changed_daughters, b.accepted_changed_daughters,
+                "{ctx}: accepted_changed_daughters mismatch"
+            );
+            assert_eq!(
+                a.refused_changed_daughters, b.refused_changed_daughters,
+                "{ctx}: refused_changed_daughters mismatch"
+            );
+            assert_eq!(
+                a.unchanged_mutation_draws, b.unchanged_mutation_draws,
+                "{ctx}: unchanged_mutation_draws mismatch"
+            );
+            assert_eq!(
+                a.saturated_ticks, b.saturated_ticks,
+                "{ctx}: saturated_ticks mismatch"
+            );
+            assert_eq!(
+                a.affected_mass_umol, b.affected_mass_umol,
+                "{ctx}: affected_mass_umol mismatch"
+            );
+            assert_eq!(
+                a.window_start_tick, b.window_start_tick,
+                "{ctx}: window_start_tick mismatch"
             );
             assert_eq!(
                 a.peak_arena_occupancy, b.peak_arena_occupancy,
@@ -4329,5 +4520,162 @@ mod tests {
         assert_eq!(arena.last_refusal_extant_both, 0);
         assert_eq!(arena.last_refusal_mrca_extinct, 0);
         assert_eq!(arena.last_refusal_removable_extinct, 0);
+    }
+
+    #[test]
+    fn strain_arena_o1_category_oracle_and_get_mut_invalidation() {
+        let mut arena = StrainArena::new();
+        let host_g = protocol::Genome::default();
+
+        // Root MRCA (r) -> extinct linear chain (m_lin -> c_both), plus c_host and c_field, plus removable leaf.
+        let r = arena
+            .try_insert_excised(1, 0x1111, 0x2222, [None, None])
+            .unwrap()
+            .expect("root");
+        let mut s_host = strain::MobileStrain::new_excised(0, 2, 0x1112, 0x2223, [None, None]);
+        s_host.parent_id = r;
+        let c_host = arena.insert_custom(s_host).unwrap();
+        arena.inc_active_hosts(c_host);
+        let mut s_field = strain::MobileStrain::new_excised(0, 3, 0x1113, 0x2224, [None, None]);
+        s_field.parent_id = r;
+        let c_field = arena.insert_custom(s_field).unwrap();
+        arena.add_field_mass(c_field, 10);
+        let mut s_lin = strain::MobileStrain::new_excised(0, 4, 0x1114, 0x2225, [None, None]);
+        s_lin.parent_id = r;
+        let m_lin = arena.insert_custom(s_lin).unwrap();
+        let mut s_both = strain::MobileStrain::new_excised(0, 5, 0x1115, 0x2226, [None, None]);
+        s_both.parent_id = m_lin;
+        let c_both = arena.insert_custom(s_both).unwrap();
+        arena.inc_active_hosts(c_both);
+        arena.add_field_mass(c_both, 10);
+        let leaf_rem = arena
+            .try_insert_excised(6, 0x3333, 0x4444, [None, None])
+            .unwrap()
+            .expect("removable leaf");
+
+        let b0 = arena.occupancy_breakdown();
+        assert_eq!(b0.resident, 6);
+        assert_eq!(b0.extant, 3);
+        assert_eq!(b0.extant_host_only, 1);
+        assert_eq!(b0.extant_field_only, 1);
+        assert_eq!(b0.extant_both, 1);
+        assert_eq!(b0.mrca_extinct, 1);
+        assert_eq!(b0.linear_extinct_retained, 1);
+        assert_eq!(b0.removable_extinct, 1);
+        assert_eq!(
+            b0.extant + b0.mrca_extinct + b0.linear_extinct_retained + b0.removable_extinct,
+            b0.resident
+        );
+
+        arena.add_field_mass(leaf_rem, 5);
+        while arena.active_count() < STRAIN_CAP {
+            let k = arena.active_count() as u64;
+            let sid = arena
+                .try_insert_excised(100 + k, 0x5555 ^ k, 0x6666 ^ k, [None, None])
+                .unwrap()
+                .expect("room below cap");
+            if k % 3 == 0 {
+                arena.inc_active_hosts(sid);
+            } else if k % 3 == 1 {
+                arena.add_field_mass(sid, 2);
+            } else {
+                arena.inc_active_hosts(sid);
+                arena.add_field_mass(sid, 2);
+            }
+        }
+        // Trigger clean-prune once at capacity (`m_lin` spliced out in Phase 2, replaced cleanly to STRAIN_CAP).
+        assert_eq!(arena.try_prune_coalescent(200).unwrap(), 1);
+        let fill_last = arena
+            .try_insert_excised(201, 0x7777, 0x8888, [None, None])
+            .unwrap()
+            .expect("one slot after splicing m_lin");
+        arena.inc_active_hosts(fill_last);
+        assert_eq!(arena.active_count(), STRAIN_CAP);
+
+        // Clone to test PruneSession vs standalone parity identically under saturated refusals + draws.
+        let mut ref_a = arena.clone();
+        ref_a.reset_refusal_telemetry_at(300);
+        let mut ses_a = arena.clone();
+        ses_a.reset_refusal_telemetry_at(300);
+
+        let mut mut_g = host_g.clone();
+        if mut_g.loci.is_empty() {
+            mut_g.loci.push(protocol::GeneLocus {
+                innovation: 901,
+                weights: [100; 8],
+                neural_cis: [[0; 8]; 2],
+                neural_flip_mask: 0,
+            });
+        } else {
+            mut_g.loci[0].weights[0] ^= 0x10;
+        }
+        let run_seq = |arm: &mut dyn strain::StrainArenaAccess| {
+            // Two unchanged/refused draws at tick 301 + excision refusal + mass debit.
+            assert_eq!(arm.access_mutate_daughter(99, 301, 10, c_host, &mut_g, false, 0.0, 1).unwrap(), c_host);
+            assert_eq!(arm.access_mutate_daughter(99, 301, 11, c_host, &mut_g, false, 0.0, 2).unwrap(), c_host);
+            arm.access_record_refused_mass(42);
+            // Flip extant categories inside saturated arena (host_only -> both, field_only -> host_only).
+            arm.access_add_field_mass(c_host, 5);
+            arm.access_inc_active_hosts(c_field);
+            arm.access_add_field_mass(c_field, -10);
+            assert_eq!(arm.access_mutate_daughter(99, 302, 12, c_both, &mut_g, true, 1.0, 3).unwrap(), c_both);
+            arm.access_record_refused_mass(17);
+        };
+
+        assert_eq!(
+            ref_a.try_insert_excised(300, 0x9999, 0xAAAA, [None, None]).unwrap(),
+            None
+        );
+        run_seq(&mut ref_a);
+        {
+            let mut session = PruneSession::new(&mut ses_a);
+            assert_eq!(
+                session.try_insert_excised(300, 0x9999, 0xAAAA, [None, None]).unwrap(),
+                None
+            );
+            run_seq(&mut session);
+            session.finish();
+        }
+
+        let occ_oracle = ref_a.occupancy_breakdown();
+        assert_eq!(occ_oracle.linear_extinct_retained, 0);
+        assert_eq!(occ_oracle.removable_extinct, 0);
+        assert_eq!(ref_a.last_refusal_resident, occ_oracle.resident);
+        assert_eq!(ref_a.last_refusal_extant, occ_oracle.extant);
+        assert_eq!(ref_a.last_refusal_extant_host_only, occ_oracle.extant_host_only);
+        assert_eq!(ref_a.last_refusal_extant_field_only, occ_oracle.extant_field_only);
+        assert_eq!(ref_a.last_refusal_extant_both, occ_oracle.extant_both);
+        assert_eq!(ref_a.last_refusal_mrca_extinct, occ_oracle.mrca_extinct);
+        assert_eq!(ref_a.last_refusal_linear_extinct_retained, 0);
+        assert_eq!(ref_a.last_refusal_removable_extinct, 0);
+
+        // Compare full telemetry between standalone and PruneSession identically.
+        assert_eq!(ref_a.excision_capacity_refusals, ses_a.excision_capacity_refusals);
+        assert_eq!(ref_a.strains(), ses_a.strains());
+        assert_eq!(ref_a.affected_mass_umol, ses_a.affected_mass_umol);
+        assert_eq!(ref_a.accepted_changed_daughters, ses_a.accepted_changed_daughters);
+        assert_eq!(ref_a.refused_changed_daughters, ses_a.refused_changed_daughters);
+        assert_eq!(ref_a.unchanged_mutation_draws, ses_a.unchanged_mutation_draws);
+
+        // Mutate a strain via get_mut (invalidating O(1) cache) and confirm fallback matches oracle!
+        if let Some(s) = ref_a.get_mut(fill_last) {
+            s.active_hosts = 0;
+            s.field_mass = 0;
+        }
+        let reinserted = ref_a
+            .try_insert_excised(400, 0xBBBB, 0xCCCC, [None, None])
+            .unwrap()
+            .expect("pruning extinct fill_last frees one slot");
+        ref_a.inc_active_hosts(reinserted);
+        assert_eq!(ref_a.try_insert_excised(402, 0xEFEF, 0x1010, [None, None]).unwrap(), None);
+        let post_oracle = ref_a.occupancy_breakdown();
+        assert_eq!(ref_a.last_refusal_resident, post_oracle.resident);
+        assert_eq!(ref_a.last_refusal_extant, post_oracle.extant);
+        assert_eq!(ref_a.last_refusal_extant_host_only, post_oracle.extant_host_only);
+        assert_eq!(ref_a.last_refusal_extant_field_only, post_oracle.extant_field_only);
+        assert_eq!(ref_a.last_refusal_extant_both, post_oracle.extant_both);
+        assert_eq!(ref_a.last_refusal_mrca_extinct, post_oracle.mrca_extinct);
+        assert_eq!(ref_a.last_refusal_linear_extinct_retained, post_oracle.linear_extinct_retained);
+        assert_eq!(ref_a.last_refusal_removable_extinct, post_oracle.removable_extinct);
     }
 }

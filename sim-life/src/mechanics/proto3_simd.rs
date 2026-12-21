@@ -478,6 +478,12 @@ impl<V: Copy + Default, const LANES: usize> Default for Proto3BatchSetup<V, LANE
 pub(super) struct Proto3Scratch<V: Copy, const LANES: usize> {
     pub(super) work: Proto3Work<V, LANES>,
     pub(super) setup: Proto3BatchSetup<V, LANES>,
+    pub(super) audited_hits: u64,
+    pub(super) audited_budget_fallbacks: u64,
+    pub(super) audited_other_fallbacks: u64,
+    pub(super) audited_leg_oct_hits: u64,
+    pub(super) audited_leg_oct_budget_fallbacks: u64,
+    pub(super) audited_leg_oct_other_fallbacks: u64,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -488,6 +494,65 @@ pub(super) type Proto3QuadScratch = Proto3Scratch<F64x4, 4>;
 pub(super) enum BatchFail {
     Breach,
     General,
+    BudgetExceed,
+}
+
+#[derive(Clone, Debug)]
+struct Proto3AuditBuf<const LANES: usize> {
+    cand_hinge_target: [[f64; MAX_PAIR_HINGES]; LANES],
+    cand_hydro_target: [[f64; INLINE_NODES]; LANES],
+    budget_j: [f64; LANES],
+    clamped: [bool; LANES],
+    nonfinite: [bool; LANES],
+    any_changed_mask: u8,
+    act_work_pos_j: [f64; LANES],
+    act_work_net_j: [f64; LANES],
+    substep_work_pos_j: [f64; LANES],
+    substep_work_net_j: [f64; LANES],
+    run_hydro_u_j: [[f64; INLINE_NODES]; LANES],
+    run_hinge_u_j: [[f64; MAX_PAIR_HINGES]; LANES],
+    run_strut_u_j: [[f64; INLINE_STRUTS]; LANES],
+    h3_src: [u8; MAX_PAIR_HINGES],
+    h5_pair_src: [u8; MAX_PAIR_HINGES],
+    gs_s_src: [u8; INLINE_STRUTS],
+    jac_s_src: [u8; INLINE_STRUTS],
+}
+
+fn alloc_zeroed_audit_buf<const LANES: usize>() -> Box<Proto3AuditBuf<LANES>> {
+    let layout = std::alloc::Layout::new::<Proto3AuditBuf<LANES>>();
+    // SAFETY: `Proto3AuditBuf<LANES>` contains strictly zero-valid POD primitives and fixed arrays.
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut Proto3AuditBuf<LANES> };
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    unsafe { Box::from_raw(ptr) }
+}
+
+#[cold]
+#[inline(never)]
+fn ensure_and_reconcile_actuator_energy_cold(m: &mut Mechanics, enforce_budget: bool) {
+    let Mechanics {
+        cache,
+        actuator_energy,
+        ..
+    } = m;
+    let c_ref = cache.as_deref().unwrap();
+    if let Some(st) = actuator_energy.as_deref_mut() {
+        Mechanics::reconcile_state_with_cache(c_ref, st, enforce_budget);
+    } else {
+        *actuator_energy = Some(Mechanics::init_actuator_energy_for_cache(
+            c_ref,
+            enforce_budget,
+        ));
+    }
+}
+
+thread_local! {
+    static PROTO3_PAIR_AUDIT: std::cell::RefCell<Box<Proto3AuditBuf<2>>> =
+        std::cell::RefCell::new(alloc_zeroed_audit_buf::<2>());
+    #[cfg(target_arch = "x86_64")]
+    static PROTO3_QUAD_AUDIT: std::cell::RefCell<Box<Proto3AuditBuf<4>>> =
+        std::cell::RefCell::new(alloc_zeroed_audit_buf::<4>());
 }
 
 #[derive(Clone, Copy)]
@@ -3710,7 +3775,7 @@ macro_rules! define_proto3_backend {
             #[inline(never)]
             $(#[$tf_attr])*
             #[allow(clippy::too_many_arguments)]
-            fn step_batch_spec_prof<const USE_PLANAR: bool>(
+            fn step_batch_spec_prof<const USE_PLANAR: bool, const AUDIT: bool>(
                 info: &PrecheckedBatch,
                 ms: &mut [&mut Mechanics; $lanes],
                 gs: &[&Graph; $lanes],
@@ -3718,11 +3783,15 @@ macro_rules! define_proto3_backend {
                 scales: &[f64; $lanes],
                 turns: &[f64; $lanes],
                 envs: &[&StepEnv; $lanes],
+                budgets: &[f64; $lanes],
+                enforce_budget: bool,
                 scratch: &mut Proto3Scratch<$vec_ty, $lanes>,
                 prof_out: &mut [u64; 9],
                 out_res: &mut [([f64; 3], Option<f64>, f64, f64, f64); $lanes],
+                audit_buf: Option<&mut Proto3AuditBuf<$lanes>>,
+                ledgers_out: Option<&mut [LaneWorkLedger; $lanes]>,
             ) -> Result<(), BatchFail> {
-                step_batch_spec::<true, USE_PLANAR, true>(
+                step_batch_spec::<true, USE_PLANAR, true, AUDIT>(
                     info,
                     ms,
                     gs,
@@ -3730,9 +3799,13 @@ macro_rules! define_proto3_backend {
                     scales,
                     turns,
                     envs,
+                    budgets,
+                    enforce_budget,
                     scratch,
                     Some(prof_out),
                     out_res,
+                    audit_buf,
+                    ledgers_out,
                 )
             }
 
@@ -3751,24 +3824,144 @@ macro_rules! define_proto3_backend {
                 prof_out: Option<&mut [u64; 9]>,
                 out_res: &mut [([f64; 3], Option<f64>, f64, f64, f64); $lanes],
             ) -> Result<(), BatchFail> {
+                let zero_budgets = [0.0f64; $lanes];
                 match (info.has_webs, info.use_planar_motor, prof_out) {
-                    (false, false, _) => step_batch_spec::<false, false, false>(
-                        info, ms, gs, cpgs, scales, turns, envs, scratch, None, out_res,
+                    (false, false, _) => step_batch_spec::<false, false, false, false>(
+                        info, ms, gs, cpgs, scales, turns, envs, &zero_budgets, false, scratch, None, out_res, None, None,
                     ),
-                    (false, true, _) => step_batch_spec::<false, true, false>(
-                        info, ms, gs, cpgs, scales, turns, envs, scratch, None, out_res,
+                    (false, true, _) => step_batch_spec::<false, true, false, false>(
+                        info, ms, gs, cpgs, scales, turns, envs, &zero_budgets, false, scratch, None, out_res, None, None,
                     ),
-                    (true, false, None) => step_batch_spec::<true, false, false>(
-                        info, ms, gs, cpgs, scales, turns, envs, scratch, None, out_res,
+                    (true, false, None) => step_batch_spec::<true, false, false, false>(
+                        info, ms, gs, cpgs, scales, turns, envs, &zero_budgets, false, scratch, None, out_res, None, None,
                     ),
-                    (true, true, None) => step_batch_spec::<true, true, false>(
-                        info, ms, gs, cpgs, scales, turns, envs, scratch, None, out_res,
+                    (true, true, None) => step_batch_spec::<true, true, false, false>(
+                        info, ms, gs, cpgs, scales, turns, envs, &zero_budgets, false, scratch, None, out_res, None, None,
                     ),
-                    (true, false, Some(po)) => step_batch_spec_prof::<false>(
-                        info, ms, gs, cpgs, scales, turns, envs, scratch, po, out_res,
+                    (true, false, Some(po)) => step_batch_spec_prof::<false, false>(
+                        info, ms, gs, cpgs, scales, turns, envs, &zero_budgets, false, scratch, po, out_res, None, None,
                     ),
-                    (true, true, Some(po)) => step_batch_spec_prof::<true>(
-                        info, ms, gs, cpgs, scales, turns, envs, scratch, po, out_res,
+                    (true, true, Some(po)) => step_batch_spec_prof::<true, false>(
+                        info, ms, gs, cpgs, scales, turns, envs, &zero_budgets, false, scratch, po, out_res, None, None,
+                    ),
+                }
+            }
+
+            $(#[$tf_attr])*
+            #[inline]
+            #[allow(clippy::too_many_arguments)]
+            pub(super) fn step_batch_inner_audited(
+                info: &PrecheckedBatch,
+                ms: &mut [&mut Mechanics; $lanes],
+                gs: &[&Graph; $lanes],
+                cpgs: &[&[f64; 8]; $lanes],
+                scales: &[f64; $lanes],
+                turns: &[f64; $lanes],
+                envs: &[&StepEnv; $lanes],
+                budgets: &[f64; $lanes],
+                enforce_budget: bool,
+                scratch: &mut Proto3Scratch<$vec_ty, $lanes>,
+                prof_out: Option<&mut [u64; 9]>,
+                out_res: &mut [([f64; 3], Option<f64>, f64, f64, f64); $lanes],
+                audit_buf: &mut Proto3AuditBuf<$lanes>,
+                ledgers_out: &mut [LaneWorkLedger; $lanes],
+            ) -> Result<(), BatchFail> {
+                match (info.has_webs, info.use_planar_motor, prof_out) {
+                    (false, false, _) => step_batch_spec::<false, false, false, true>(
+                        info,
+                        ms,
+                        gs,
+                        cpgs,
+                        scales,
+                        turns,
+                        envs,
+                        budgets,
+                        enforce_budget,
+                        scratch,
+                        None,
+                        out_res,
+                        Some(audit_buf),
+                        Some(ledgers_out),
+                    ),
+                    (false, true, _) => step_batch_spec::<false, true, false, true>(
+                        info,
+                        ms,
+                        gs,
+                        cpgs,
+                        scales,
+                        turns,
+                        envs,
+                        budgets,
+                        enforce_budget,
+                        scratch,
+                        None,
+                        out_res,
+                        Some(audit_buf),
+                        Some(ledgers_out),
+                    ),
+                    (true, false, None) => step_batch_spec::<true, false, false, true>(
+                        info,
+                        ms,
+                        gs,
+                        cpgs,
+                        scales,
+                        turns,
+                        envs,
+                        budgets,
+                        enforce_budget,
+                        scratch,
+                        None,
+                        out_res,
+                        Some(audit_buf),
+                        Some(ledgers_out),
+                    ),
+                    (true, true, None) => step_batch_spec::<true, true, false, true>(
+                        info,
+                        ms,
+                        gs,
+                        cpgs,
+                        scales,
+                        turns,
+                        envs,
+                        budgets,
+                        enforce_budget,
+                        scratch,
+                        None,
+                        out_res,
+                        Some(audit_buf),
+                        Some(ledgers_out),
+                    ),
+                    (true, false, Some(po)) => step_batch_spec_prof::<false, true>(
+                        info,
+                        ms,
+                        gs,
+                        cpgs,
+                        scales,
+                        turns,
+                        envs,
+                        budgets,
+                        enforce_budget,
+                        scratch,
+                        po,
+                        out_res,
+                        Some(audit_buf),
+                        Some(ledgers_out),
+                    ),
+                    (true, true, Some(po)) => step_batch_spec_prof::<true, true>(
+                        info,
+                        ms,
+                        gs,
+                        cpgs,
+                        scales,
+                        turns,
+                        envs,
+                        budgets,
+                        enforce_budget,
+                        scratch,
+                        po,
+                        out_res,
+                        Some(audit_buf),
+                        Some(ledgers_out),
                     ),
                 }
             }
@@ -3777,7 +3970,7 @@ macro_rules! define_proto3_backend {
             #[inline(never)]
             $(#[$tf_attr])*
             #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
-            extern $abi fn pack_hetero_nodes_cold<const HAS_WEBS: bool>(
+            extern $abi fn pack_hetero_nodes_cold<const HAS_WEBS: bool, const AUDIT: bool>(
                 n: usize,
                 has_gravity: bool,
                 use_air: bool,
@@ -3794,6 +3987,7 @@ macro_rules! define_proto3_backend {
                 gz_arr: &[f64; $lanes],
                 g_eff_arr: &[f64; $lanes],
                 scaled_cpgs: &[[f64; 8]; $lanes],
+                aud_hydro_targets: Option<&[[f64; INLINE_NODES]; $lanes]>,
                 w: &mut Proto3Work<$vec_ty, $lanes>,
                 out_com: &mut [$vec_ty; 3],
                 out_const_buoy: &mut [f64; $lanes],
@@ -3830,14 +4024,25 @@ macro_rules! define_proto3_backend {
                     bz_v = bz_v.vadd(mi_i.vmul(pzi));
 
                     let mut tl_a = [0.0f64; $lanes];
-                    for l in 0..$lanes {
-                        let cn = &colds[l][i];
-                        tl_a[l] = if any_hydro && hots[l][i].is_hydro {
-                            let act = scaled_cpgs[l][usize::from(hots[l][i].cpg_slot)].clamp(-1.0, 1.0);
-                            cn.rest_len * (1.0 + cn.level_sign * 0.12 * act)
-                        } else {
-                            cn.rest_len
-                        };
+                    if AUDIT {
+                        let cht = aud_hydro_targets.unwrap();
+                        for l in 0..$lanes {
+                            tl_a[l] = if any_hydro && hots[l][i].is_hydro {
+                                cht[l][i]
+                            } else {
+                                colds[l][i].rest_len
+                            };
+                        }
+                    } else {
+                        for l in 0..$lanes {
+                            let cn = &colds[l][i];
+                            tl_a[l] = if any_hydro && hots[l][i].is_hydro {
+                                let act = scaled_cpgs[l][usize::from(hots[l][i].cpg_slot)].clamp(-1.0, 1.0);
+                                cn.rest_len * (1.0 + cn.level_sign * 0.12 * act)
+                            } else {
+                                cn.rest_len
+                            };
+                        }
                     }
                     w.t_len[i] = $pack_fn(tl_a);
 
@@ -3958,7 +4163,7 @@ macro_rules! define_proto3_backend {
             #[allow(improper_ctypes_definitions)]
             extern $abi fn pack_hd_target_basis_cold(
                 idx: usize,
-                hh_slices: &[&[HotHinge]; $lanes],
+                targets: &[f64; $lanes],
                 hf_slices: &[&[HdFrame]; $lanes],
                 hd: &mut Proto3HdPlanarTail<$vec_ty, $lanes>,
             ) {
@@ -3972,10 +4177,7 @@ macro_rules! define_proto3_backend {
                 let mut t2_y = [0.0f64; $lanes];
                 let mut t2_z = [0.0f64; $lanes];
                 for l in 0..$lanes {
-                    let b = compute_hd_target_basis(
-                        &hf_slices[l][idx],
-                        hh_slices[l][idx].target,
-                    );
+                    let b = compute_hd_target_basis(&hf_slices[l][idx], targets[l]);
                     ds_x[l] = b.dstar_loc[0];
                     ds_y[l] = b.dstar_loc[1];
                     ds_z[l] = b.dstar_loc[2];
@@ -4005,6 +4207,7 @@ macro_rules! define_proto3_backend {
                 c_refs: &[&MechanicsCache; $lanes],
                 hh_slices: &[&[HotHinge]; $lanes],
                 hm_slices: &[&[HingeMeta]; $lanes],
+                aud_hinge_targets: Option<&[[f64; MAX_PAIR_HINGES]; $lanes]>,
                 w: &mut Proto3Work<$vec_ty, $lanes>,
             ) {
                 let n = n.min(INLINE_NODES);
@@ -4033,14 +4236,31 @@ macro_rules! define_proto3_backend {
                     let mut wj_a = [1.0f64; $lanes];
                     for l in 0..$lanes {
                         let cs = &c_refs[l].struts_slice()[s_idx];
-                        let (tl, comp) = resolve_strut_target(
-                            cs,
-                            &tlen_lanes[l][..n],
-                            hh_slices[l],
-                            hm_slices[l],
-                            strut_comp,
-                            any_hydro,
-                        );
+                        let (tl, comp) = if let Some(cht) = aud_hinge_targets {
+                            if cs.coupled_hinge >= 0 {
+                                let h_idx = cs.coupled_hinge as usize;
+                                let tl_s = resolve_coupled_strut_length(
+                                    cs,
+                                    tlen_lanes[l][usize::from(cs.u)],
+                                    tlen_lanes[l][usize::from(cs.v)],
+                                    cht[l][h_idx],
+                                    hm_slices[l][h_idx].phi_rest,
+                                    any_hydro,
+                                );
+                                (tl_s, strut_comp)
+                            } else {
+                                (cs.rest_l, 4.0 * strut_comp)
+                            }
+                        } else {
+                            resolve_strut_target(
+                                cs,
+                                &tlen_lanes[l][..n],
+                                hh_slices[l],
+                                hm_slices[l],
+                                strut_comp,
+                                any_hydro,
+                            )
+                        };
                         tl_a[l] = tl;
                         sc_a[l] = comp;
                         if tl.is_finite() && tl > 1e-12 {
@@ -4063,15 +4283,18 @@ macro_rules! define_proto3_backend {
             $(#[$tf_attr])*
             #[inline(never)]
             #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
-            extern $abi fn pack_batch_setup<const HAS_WEBS: bool, const USE_PLANAR: bool>(
+            extern $abi fn pack_batch_setup<const HAS_WEBS: bool, const USE_PLANAR: bool, const AUDIT: bool>(
                 info: &PrecheckedBatch,
                 ms: &mut [&mut Mechanics; $lanes],
                 cpgs: &[&[f64; 8]; $lanes],
                 scales: &[f64; $lanes],
                 turns: &[f64; $lanes],
                 envs: &[&StepEnv; $lanes],
+                budgets: &[f64; $lanes],
+                enforce_budget: bool,
                 w: &mut Proto3Work<$vec_ty, $lanes>,
                 out: &mut Proto3BatchSetup<$vec_ty, $lanes>,
+                mut aud_opt: Option<&mut Proto3AuditBuf<$lanes>>,
             ) -> Result<(), BatchFail> {
                 assert!(
                     info.n <= INLINE_NODES
@@ -4119,6 +4342,141 @@ macro_rules! define_proto3_backend {
                 let hinge_comp = HINGE_COMPLIANCE * inv_h2;
                 let strut_comp = 5e-6 * inv_h2;
 
+                let mut scaled_cpgs = [[0.0f64; 8]; $lanes];
+                for lane in 0..$lanes {
+                    for k in 0..8 {
+                        scaled_cpgs[lane][k] = cpgs[lane][k] * scales[lane];
+                    }
+                }
+
+                // Initialize `yaw_valid`, reconcile `ActuatorEnergyState`, and compute targets
+                // directly into `Proto3AuditBuf` when `AUDIT == true`.
+                if AUDIT {
+                    let aud = aud_opt.as_deref_mut().unwrap();
+                    aud.any_changed_mask = 0;
+                    for lane in 0..$lanes {
+                        if !ms[lane].cache.as_deref().unwrap().yaw_valid {
+                            let _ = ms[lane].ensure_initial_rot_cold(n);
+                        }
+                        let need_cold = {
+                            let m = &mut *ms[lane];
+                            let cl = m.cache.as_deref().unwrap();
+                            match m.actuator_energy.as_deref_mut() {
+                                Some(st)
+                                    if st.cache_key == cl.key
+                                        && st.struct_sig == cl.actuator_struct_sig
+                                        && st.pending_remapped_hinges.is_none() =>
+                                {
+                                    st.canonical_physics |= enforce_budget;
+                                    false
+                                }
+                                _ => true,
+                            }
+                        };
+                        if need_cold {
+                            ensure_and_reconcile_actuator_energy_cold(ms[lane], enforce_budget);
+                        }
+                        let cl = ms[lane].cache.as_deref().unwrap();
+                        let st = ms[lane].actuator_energy.as_deref().unwrap();
+                        let sc = &scaled_cpgs[lane];
+                        let mut any_changed = false;
+                        if n_h > 0 {
+                            let turn = (turns[lane] * cl.geom.turn_sign).clamp(-0.75, 0.75);
+                            let turn_norm = (turn / (BEND_GAIN * 0.65)).clamp(-1.0, 1.0);
+                            let steer_lat = 0.65 * turn_norm;
+                            let bend_turn = turn * cl.geom.curv_scale;
+                            let b85 = 0.85 * bend_turn;
+                            let b35 = 0.35 * bend_turn;
+                            let hot = cl.hot_hinges_slice();
+                            let meta = cl.geom.hinge_meta_slice();
+                            let cand_h = &mut aud.cand_hinge_target[lane];
+                            let prev_h = &st.prev_hinge_target;
+                            for idx in 0..n_h {
+                                let hh = &hot[idx];
+                                let hm = &meta[idx];
+                                let act = sc[usize::from(hh.b_cpg_slot)].clamp(-1.0, 1.0);
+                                let tgt = Mechanics::compute_hinge_target_only(
+                                    hh, hm, act, steer_lat, bend_turn, b85, b35,
+                                );
+                                if tgt.to_bits() != prev_h[idx].to_bits() {
+                                    any_changed = true;
+                                }
+                                cand_h[idx] = tgt;
+                            }
+                        }
+                        if any_hydro {
+                            let hot_n = cl.hot_nodes_slice();
+                            let cold_n = cl.cold_nodes_slice();
+                            let cand_hy = &mut aud.cand_hydro_target[lane];
+                            let prev_hy = &st.prev_hydro_target;
+                            for i in 0..n {
+                                let prev = prev_hy[i];
+                                let hn = &hot_n[i];
+                                if hn.is_hydro {
+                                    let p = hn.parent;
+                                    let pi = usize::from(p);
+                                    if p != 255 && pi < n {
+                                        let act = sc[usize::from(hn.cpg_slot)].clamp(-1.0, 1.0);
+                                        let cn = &cold_n[i];
+                                        let des = cn.rest_len * (1.0 + cn.level_sign * 0.12 * act);
+                                        if des.to_bits() != prev.to_bits() {
+                                            any_changed = true;
+                                        }
+                                        cand_hy[i] = des;
+                                    } else {
+                                        cand_hy[i] = prev;
+                                    }
+                                } else {
+                                    cand_hy[i] = prev;
+                                }
+                            }
+                        }
+                        let b_raw = budgets[lane];
+                        let cap = if b_raw.is_finite() && b_raw > 0.0 {
+                            b_raw
+                        } else {
+                            0.0
+                        };
+                        let zero_hold = enforce_budget && cap <= 0.0;
+                        if zero_hold && any_changed {
+                            if n_h > 0 {
+                                aud.cand_hinge_target[lane][..n_h]
+                                    .copy_from_slice(&st.prev_hinge_target[..n_h]);
+                            }
+                            if any_hydro {
+                                aud.cand_hydro_target[lane][..n]
+                                    .copy_from_slice(&st.prev_hydro_target[..n]);
+                            }
+                        }
+                        if any_changed && !zero_hold {
+                            aud.any_changed_mask |= 1u8 << lane;
+                        }
+                        aud.budget_j[lane] = cap;
+                        aud.clamped[lane] = any_changed && zero_hold;
+                        aud.nonfinite[lane] = false;
+                        aud.act_work_pos_j[lane] = 0.0;
+                        aud.act_work_net_j[lane] = 0.0;
+                        aud.substep_work_pos_j[lane] = 0.0;
+                        aud.substep_work_net_j[lane] = 0.0;
+                        if any_hydro {
+                            aud.run_hydro_u_j[lane][..n]
+                                .copy_from_slice(&st.prev_hydro_u_j[..n]);
+                        }
+                        if n_h > 0 {
+                            aud.run_hinge_u_j[lane][..n_h]
+                                .copy_from_slice(&st.prev_hinge_u_j[..n_h]);
+                        }
+                        if n_struts > 0 {
+                            let ns = st.prev_strut_u_j.len().min(n_struts);
+                            aud.run_strut_u_j[lane][..ns]
+                                .copy_from_slice(&st.prev_strut_u_j[..ns]);
+                            if ns < n_struts {
+                                aud.run_strut_u_j[lane][ns..n_struts].fill(0.0);
+                            }
+                        }
+                    }
+                }
+
                 // Reject initial surface breach BEFORE mutating any fluid cache.
                 if !HAS_WEBS && check_breach {
                     for lane in 0..$lanes {
@@ -4141,7 +4499,6 @@ macro_rules! define_proto3_backend {
                     }
                 }
 
-                let mut scaled_cpgs = [[0.0f64; 8]; $lanes];
                 let mut rho_arr = [0.0f64; $lanes];
                 let mut mu_arr = [0.0f64; $lanes];
                 let mut g_eff_arr = [0.0f64; $lanes];
@@ -4156,9 +4513,6 @@ macro_rules! define_proto3_backend {
                     let mut ground_mu_arr = [0.0f64; $lanes];
 
                     for lane in 0..$lanes {
-                        for k in 0..8 {
-                            scaled_cpgs[lane][k] = cpgs[lane][k] * scales[lane];
-                        }
                         let env = envs[lane];
                         let (rho, mu, flow) = if use_air {
                             (env.air.rho, env.air.mu, env.wind)
@@ -4206,8 +4560,10 @@ macro_rules! define_proto3_backend {
                         rest_fwds[lane] = cl.geom.rest_fwd;
                     }
 
-                    for lane in 0..$lanes {
-                        ms[lane].update_hinges_cpg(n, &scaled_cpgs[lane], turns[lane]);
+                    if !AUDIT {
+                        for lane in 0..$lanes {
+                            ms[lane].update_hinges_cpg(n, &scaled_cpgs[lane], turns[lane]);
+                        }
                     }
                     if info.has_cg_opt {
                         for lane in 0..$lanes {
@@ -4420,13 +4776,18 @@ macro_rules! define_proto3_backend {
                                 bz_v = bz_v.vadd(mi_i.vmul(pzi));
 
                                 w.t_len[i] = if any_hydro && hn0.is_hydro {
-                                    let slot = usize::from(hn0.cpg_slot);
-                                    let sign = cn0.level_sign;
-                                    let rl = cn0.rest_len;
-                                    $pack_fn(std::array::from_fn(|l| {
-                                        let act = scaled_cpgs[l][slot].clamp(-1.0, 1.0);
-                                        rl * (1.0 + sign * 0.12 * act)
-                                    }))
+                                    if AUDIT {
+                                        let ch = &aud_opt.as_deref().unwrap().cand_hydro_target;
+                                        $pack_fn(std::array::from_fn(|l| ch[l][i]))
+                                    } else {
+                                        let slot = usize::from(hn0.cpg_slot);
+                                        let sign = cn0.level_sign;
+                                        let rl = cn0.rest_len;
+                                        $pack_fn(std::array::from_fn(|l| {
+                                            let act = scaled_cpgs[l][slot].clamp(-1.0, 1.0);
+                                            rl * (1.0 + sign * 0.12 * act)
+                                        }))
+                                    }
                                 } else {
                                     <$vec_ty>::splat(cn0.rest_len)
                                 };
@@ -4560,7 +4921,7 @@ macro_rules! define_proto3_backend {
                         }
                     } else {
                         let mut out_com = [bx_v; 3];
-                        pack_hetero_nodes_cold::<HAS_WEBS>(
+                        pack_hetero_nodes_cold::<HAS_WEBS, AUDIT>(
                             n,
                             has_gravity,
                             use_air,
@@ -4577,6 +4938,7 @@ macro_rules! define_proto3_backend {
                             &gz_arr,
                             &g_eff_arr,
                             &scaled_cpgs,
+                            aud_opt.as_deref().map(|a| &a.cand_hydro_target),
                             w,
                             &mut out_com,
                             &mut const_buoy_arr,
@@ -4691,7 +5053,12 @@ macro_rules! define_proto3_backend {
                             hinge_comp
                         };
                         w.h_src_comp[idx] = <$vec_ty>::splat(comp_s);
-                        w.h_target[idx] = $pack_fn(std::array::from_fn(|l| hh_slices[l][idx].target));
+                        w.h_target[idx] = if AUDIT {
+                            let cht = &aud_opt.as_deref().unwrap().cand_hinge_target;
+                            $pack_fn(std::array::from_fn(|l| cht[l][idx]))
+                        } else {
+                            $pack_fn(std::array::from_fn(|l| hh_slices[l][idx].target))
+                        };
                         w.h_wj[idx] = if is_jac {
                             $pack_fn(std::array::from_fn(|l| hh_slices[l][idx].jacobi_w))
                         } else {
@@ -4704,11 +5071,22 @@ macro_rules! define_proto3_backend {
                             let h_tgt_idx = w.h_target[idx];
                             let hd = w.ensure_hd_tail();
                             if USE_PLANAR && !hg0.unsigned_3d {
-                                hd.h_nact[idx] = [
-                                    $pack_fn(std::array::from_fn(|l| hh_slices[l][idx].n_active[0])),
-                                    $pack_fn(std::array::from_fn(|l| hh_slices[l][idx].n_active[1])),
-                                    $pack_fn(std::array::from_fn(|l| hh_slices[l][idx].n_active[2])),
-                                ];
+                                if AUDIT {
+                                    let na_arr: [[f64; 3]; $lanes] = std::array::from_fn(|l| {
+                                        mat3_mul_vec(&c_refs[l].last_rot, hm_slices[l][idx].n_ref)
+                                    });
+                                    hd.h_nact[idx] = [
+                                        $pack_fn(std::array::from_fn(|l| na_arr[l][0])),
+                                        $pack_fn(std::array::from_fn(|l| na_arr[l][1])),
+                                        $pack_fn(std::array::from_fn(|l| na_arr[l][2])),
+                                    ];
+                                } else {
+                                    hd.h_nact[idx] = [
+                                        $pack_fn(std::array::from_fn(|l| hh_slices[l][idx].n_active[0])),
+                                        $pack_fn(std::array::from_fn(|l| hh_slices[l][idx].n_active[1])),
+                                        $pack_fn(std::array::from_fn(|l| hh_slices[l][idx].n_active[2])),
+                                    ];
+                                }
                             }
                             if need_basis {
                                 let (vh_x, vh_y, vh_z, nb_x, nb_y, nb_z, phi_rest_v) = if all_same_geom {
@@ -4787,7 +5165,8 @@ macro_rules! define_proto3_backend {
                                     hd.hd_tin[idx] = tin_loc;
                                     hd.hd_t2[idx] = t2_loc;
                                 } else {
-                                    pack_hd_target_basis_cold(idx, &hh_slices, &hf_slices, hd);
+                                    let tgt_arr = h_tgt_idx.to_array();
+                                    pack_hd_target_basis_cold(idx, &tgt_arr, &hf_slices, hd);
                                 }
                             }
                         }
@@ -4875,6 +5254,7 @@ macro_rules! define_proto3_backend {
                             &c_refs,
                             &hh_slices,
                             &hm_slices,
+                            aud_opt.as_deref().map(|a| &a.cand_hinge_target),
                             w,
                         );
                     }
@@ -5271,7 +5651,7 @@ macro_rules! define_proto3_backend {
             $(#[$tf_attr])*
             #[inline(never)]
             #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
-            extern $abi fn build_substep_constraints<const HAS_WEBS: bool, const USE_PLANAR: bool>(
+            extern $abi fn build_substep_constraints<const HAS_WEBS: bool, const USE_PLANAR: bool, const AUDIT: bool>(
                 n: usize,
                 n_h: usize,
                 n_struts: usize,
@@ -5287,7 +5667,8 @@ macro_rules! define_proto3_backend {
                 hh0: &[HotHinge],
                 hf0_slice: &[HdFrame],
                 w: &mut Proto3Work<$vec_ty, $lanes>,
-                counts_out: &mut [usize; 7],
+                counts_out: &mut [usize; 9],
+                mut aud_opt: Option<&mut Proto3AuditBuf<$lanes>>,
             ) -> Result<(), BatchFail> {
                 assert!(
                     n <= INLINE_NODES
@@ -5426,6 +5807,7 @@ macro_rules! define_proto3_backend {
                     if !hg0.unsigned_3d && (!USE_PLANAR || !in_plane) {
                         let hf0 = &hf0_slice[idx];
                         if w.h_well_sup[idx] || hf0.valid {
+                            let prev_n_lh5 = n_lh5;
                             if !eval_hd_pair_and_push_v::<HAS_WEBS>(
                                 idx,
                                 a,
@@ -5441,6 +5823,10 @@ macro_rules! define_proto3_backend {
                                 &mut jac_h_len,
                             ) {
                                 return unsafe { $exit_vzu(Err(BatchFail::General)) };
+                            }
+                            if AUDIT && n_lh5 > prev_n_lh5 {
+                                aud_opt.as_deref_mut().unwrap().h5_pair_src[prev_n_lh5 / 2] =
+                                    idx as u8;
                             }
                             used_hd = true;
                         }
@@ -5530,6 +5916,9 @@ macro_rules! define_proto3_backend {
                         let inv_d = wj.vdiv(den);
                         let all_active = inv_d.vgt(zero).movemask() == $all_mask;
                         let hr_idx = n_lh3.min(MAX_PAIR_HINGES - 1);
+                        if AUDIT {
+                            aud_opt.as_deref_mut().unwrap().h3_src[hr_idx] = idx as u8;
+                        }
                         let hr = &mut w.h_rows3[hr_idx];
                         hr.c0 = err0;
                         hr.inv_d = inv_d;
@@ -5594,10 +5983,16 @@ macro_rules! define_proto3_backend {
                         }
                         let st = if has_jacobi_struts && w.s_src_is_jac[s_idx] {
                             let slot = n_jac_s.min(INLINE_STRUTS - 1);
+                            if AUDIT {
+                                aud_opt.as_deref_mut().unwrap().jac_s_src[slot] = s_idx as u8;
+                            }
                             n_jac_s += 1;
                             &mut w.jac_struts[slot]
                         } else {
                             let slot = n_gs_s.min(INLINE_STRUTS - 1);
+                            if AUDIT {
+                                aud_opt.as_deref_mut().unwrap().gs_s_src[slot] = s_idx as u8;
+                            }
                             n_gs_s += 1;
                             &mut w.gs_struts[slot]
                         };
@@ -5643,6 +6038,8 @@ macro_rules! define_proto3_backend {
                     gs_h_ops_len,
                     jac_h_len,
                     usize::from(n_lh5 > 0),
+                    n_lh3,
+                    n_lh5,
                 ];
                 unsafe { $vzu_ptr_with(counts_out.as_ptr(), Ok(())) }
             }
@@ -5650,7 +6047,731 @@ macro_rules! define_proto3_backend {
             $(#[$tf_attr])*
             #[inline(never)]
             #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
-            extern $abi fn step_batch_spec<const HAS_WEBS: bool, const USE_PLANAR: bool, const PROF: bool>(
+            unsafe fn audit_substep0_act_work<const USE_PLANAR: bool>(
+                n: usize,
+                any_hydro: bool,
+                sub_gnd_mask: i32,
+                plane_n: [$vec_ty; 3],
+                n_gs_e: usize,
+                n_jac_e: usize,
+                n_gs_s: usize,
+                n_jac_s: usize,
+                n_lh3: usize,
+                n_lh5: usize,
+                inv_h2: f64,
+                w: &Proto3Work<$vec_ty, $lanes>,
+                hots: &[&[HotNode]; $lanes],
+                hh_slices: &[&[HotHinge]; $lanes],
+                hf_slices: &[&[HdFrame]; $lanes],
+                c_refs: &[&MechanicsCache; $lanes],
+                st_refs: &[&ActuatorEnergyState; $lanes],
+                aud: &mut Proto3AuditBuf<$lanes>,
+            ) {
+                let (pnx, pny, pnz) = if n_lh3 > 0 {
+                    (
+                        plane_n[0].to_array(),
+                        plane_n[1].to_array(),
+                        plane_n[2].to_array(),
+                    )
+                } else {
+                    ([0.0; $lanes], [0.0; $lanes], [0.0; $lanes])
+                };
+                for l in 0..$lanes {
+                    if (aud.any_changed_mask & (1u8 << l)) == 0 {
+                        continue;
+                    }
+                    let pn_l = [pnx[l], pny[l], pnz[l]];
+                    let with_contact = (sub_gnd_mask & (1 << l)) != 0;
+                    let mut old_p = [[0.0f64; 3]; INLINE_NODES];
+                    let mut old_p_loaded = false;
+                    let st_l = st_refs[l];
+
+                    if any_hydro {
+                        for e in w.gs_edges[..n_gs_e]
+                            .iter()
+                            .chain(w.jac_edges[..n_jac_e].iter())
+                        {
+                            let vi = usize::from(e.v);
+                            if hots[l][vi].is_hydro {
+                                let f1 = e.lam.to_array()[l] * inv_h2;
+                                let dca = st_l.prev_hydro_target[vi] - aud.cand_hydro_target[l][vi];
+                                let wact = -f1 * dca;
+                                aud.act_work_net_j[l] += wact;
+                                if dca != 0.0 && wact > 0.0 {
+                                    aud.act_work_pos_j[l] += wact;
+                                }
+                                if !f1.is_finite() {
+                                    aud.nonfinite[l] = true;
+                                }
+                            }
+                        }
+                    }
+
+                    if n_lh3 > 0 {
+                        let hm_l = c_refs[l].hinge_meta_slice();
+                        for hr_idx in 0..n_lh3 {
+                            let idx = usize::from(aud.h3_src[hr_idx]);
+                            let r = &w.h_rows3[hr_idx];
+                            let f1 = r.lam.to_array()[l] * inv_h2;
+                            if !f1.is_finite() {
+                                aud.nonfinite[l] = true;
+                            }
+                            let prev_t = st_l.prev_hinge_target[idx];
+                            let cand_t = aud.cand_hinge_target[l][idx];
+                            if cand_t.to_bits() == prev_t.to_bits() {
+                                aud.act_work_net_j[l] += -f1 * 0.0;
+                                continue;
+                            }
+                            if !old_p_loaded {
+                                for i in 0..n {
+                                    old_p[i] = [
+                                        w.old_px[i].to_array()[l],
+                                        w.old_py[i].to_array()[l],
+                                        w.old_pz[i].to_array()[l],
+                                    ];
+                                }
+                                old_p_loaded = true;
+                            }
+                            let [a, b, c] = [
+                                usize::from(r.nodes[0]),
+                                usize::from(r.nodes[1]),
+                                usize::from(r.nodes[2]),
+                            ];
+                            let hh = &hh_slices[l][idx];
+                            let in_plane = !with_contact
+                                && USE_PLANAR
+                                && !hh.unsigned_3d
+                                && !hf_slices[l][idx].well_supported();
+                            let n_active = if in_plane {
+                                let hd = w.hd_tail.as_deref().unwrap();
+                                [
+                                    hd.h_nact[idx][0].to_array()[l],
+                                    hd.h_nact[idx][1].to_array()[l],
+                                    hd.h_nact[idx][2].to_array()[l],
+                                ]
+                            } else {
+                                mat3_mul_vec(&c_refs[l].last_rot, hm_l[idx].n_ref)
+                            };
+                            let dca = compute_h3_dca_scalar(
+                                a,
+                                b,
+                                c,
+                                r.c0.to_array()[l],
+                                hh.unsigned_3d,
+                                n_active,
+                                in_plane,
+                                pn_l,
+                                &old_p[..n],
+                                prev_t,
+                                cand_t,
+                            );
+                            let wact = -f1 * dca;
+                            aud.act_work_net_j[l] += wact;
+                            if dca != 0.0 && wact > 0.0 {
+                                aud.act_work_pos_j[l] += wact;
+                            }
+                        }
+                    }
+
+                    if n_lh5 > 0 {
+                        let hr5 = &w.hd_tail.as_deref().unwrap().h_rows5;
+                        for pk in 0..(n_lh5 / 2) {
+                            let s1 = 2 * pk;
+                            let s2 = s1 + 1;
+                            let idx = usize::from(aud.h5_pair_src[pk]);
+                            let r1 = &hr5[s1];
+                            let r2 = &hr5[s2];
+                            let f1_0 = r1.lam.to_array()[l] * inv_h2;
+                            let f1_1 = r2.lam.to_array()[l] * inv_h2;
+                            if !f1_0.is_finite() || !f1_1.is_finite() {
+                                aud.nonfinite[l] = true;
+                            }
+                            let prev_t = st_l.prev_hinge_target[idx];
+                            let cand_t = aud.cand_hinge_target[l][idx];
+                            if cand_t.to_bits() == prev_t.to_bits() {
+                                aud.act_work_net_j[l] += (-f1_0 * 0.0) + (-f1_1 * 0.0);
+                                continue;
+                            }
+                            if !old_p_loaded {
+                                for i in 0..n {
+                                    old_p[i] = [
+                                        w.old_px[i].to_array()[l],
+                                        w.old_py[i].to_array()[l],
+                                        w.old_pz[i].to_array()[l],
+                                    ];
+                                }
+                                old_p_loaded = true;
+                            }
+                            let hh = &hh_slices[l][idx];
+                            let dca = compute_h5_pair_dca_scalar(
+                                r1.c0.to_array()[l],
+                                r2.c0.to_array()[l],
+                                usize::from(hh.a),
+                                usize::from(hh.b),
+                                usize::from(hh.c),
+                                &hf_slices[l][idx],
+                                &old_p[..n],
+                                prev_t,
+                                cand_t,
+                            );
+                            let wact = (-f1_0 * dca[0]) + (-f1_1 * dca[1]);
+                            aud.act_work_net_j[l] += wact;
+                            if (dca[0] != 0.0 || dca[1] != 0.0) && wact > 0.0 {
+                                aud.act_work_pos_j[l] += wact;
+                            }
+                        }
+                    }
+
+                    if n_gs_s + n_jac_s > 0 {
+                        let cross_struts = c_refs[l].struts_slice();
+                        let hinge_meta = c_refs[l].hinge_meta_slice();
+                        let n_h_l = c_refs[l].n_hinges.min(MAX_HINGES);
+                        for (st, src_idx) in w.gs_struts[..n_gs_s]
+                            .iter()
+                            .zip(aud.gs_s_src[..n_gs_s].iter())
+                            .chain(w.jac_struts[..n_jac_s].iter().zip(aud.jac_s_src[..n_jac_s].iter()))
+                        {
+                            let s_idx = usize::from(*src_idx);
+                            let Some(cs) = cross_struts.get(s_idx) else {
+                                continue;
+                            };
+                            if cs.coupled_hinge < 0 {
+                                continue;
+                            }
+                            let f1 = st.lam.to_array()[l] * inv_h2;
+                            if !f1.is_finite() {
+                                aud.nonfinite[l] = true;
+                            }
+                            let h_idx = cs.coupled_hinge as usize;
+                            let c_ui = usize::from(cs.u);
+                            let c_vi = usize::from(cs.v);
+                            let dca = if h_idx < n_h_l && c_ui < n && c_vi < n {
+                                let prev_u = st_l.prev_hydro_target[c_ui];
+                                let prev_v = st_l.prev_hydro_target[c_vi];
+                                let cand_u = if any_hydro {
+                                    aud.cand_hydro_target[l][c_ui]
+                                } else {
+                                    prev_u
+                                };
+                                let cand_v = if any_hydro {
+                                    aud.cand_hydro_target[l][c_vi]
+                                } else {
+                                    prev_v
+                                };
+                                let s_prev = resolve_coupled_strut_length(
+                                    cs,
+                                    prev_u,
+                                    prev_v,
+                                    st_l.prev_hinge_target[h_idx],
+                                    hinge_meta[h_idx].phi_rest,
+                                    any_hydro,
+                                );
+                                let s_cand = resolve_coupled_strut_length(
+                                    cs,
+                                    cand_u,
+                                    cand_v,
+                                    aud.cand_hinge_target[l][h_idx],
+                                    hinge_meta[h_idx].phi_rest,
+                                    any_hydro,
+                                );
+                                s_prev - s_cand
+                            } else {
+                                0.0
+                            };
+                            let wact = -f1 * dca;
+                            aud.act_work_net_j[l] += wact;
+                            if dca != 0.0 && wact > 0.0 {
+                                aud.act_work_pos_j[l] += wact;
+                            }
+                        }
+                    }
+                }
+            }
+
+            $(#[$tf_attr])*
+            #[inline(never)]
+            #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
+            unsafe fn audit_substep_work_all(
+                n: usize,
+                n_h: usize,
+                n_struts: usize,
+                any_hydro: bool,
+                n_gs_e: usize,
+                n_jac_e: usize,
+                n_gs_s: usize,
+                n_jac_s: usize,
+                n_lh3: usize,
+                n_lh5: usize,
+                h2: f64,
+                inv_h2: f64,
+                len_comp: f64,
+                w: &Proto3Work<$vec_ty, $lanes>,
+                hots: &[&[HotNode]; $lanes],
+                c_refs: &[&MechanicsCache; $lanes],
+                aud: &mut Proto3AuditBuf<$lanes>,
+            ) {
+                let hr5_opt = if n_lh5 > 0 {
+                    Some(&w.hd_tail.as_deref().unwrap().h_rows5[..])
+                } else {
+                    None
+                };
+                let n5 = n_lh5 / 2;
+                let alpha_edge = len_comp * h2;
+                for l in 0..$lanes {
+                    let mut dp = [[0.0f64; 3]; INLINE_NODES];
+                    for i in 0..n {
+                        dp[i] = [
+                            w.dpx[i].to_array()[l],
+                            w.dpy[i].to_array()[l],
+                            w.dpz[i].to_array()[l],
+                        ];
+                    }
+
+                    if any_hydro {
+                        let mut visited_hydro = [false; INLINE_NODES];
+                        let hots_l = hots[l];
+                        let mut g_i = 0usize;
+                        let mut j_i = 0usize;
+                        while g_i < n_gs_e || j_i < n_jac_e {
+                            let take_gs = if g_i < n_gs_e && j_i < n_jac_e {
+                                w.gs_edges[g_i].v <= w.jac_edges[j_i].v
+                            } else {
+                                g_i < n_gs_e
+                            };
+                            let e = if take_gs {
+                                let row = &w.gs_edges[g_i];
+                                g_i += 1;
+                                row
+                            } else {
+                                let row = &w.jac_edges[j_i];
+                                j_i += 1;
+                                row
+                            };
+                            let vi = usize::from(e.v);
+                            let ui = usize::from(e.u);
+                            if vi < n && ui < n && hots_l[vi].is_hydro {
+                                visited_hydro[vi] = true;
+                                let rel_d = [
+                                    dp[vi][0] - dp[ui][0],
+                                    dp[vi][1] - dp[ui][1],
+                                    dp[vi][2] - dp[ui][2],
+                                ];
+                                let g = [
+                                    e.gx.to_array()[l],
+                                    e.gy.to_array()[l],
+                                    e.gz.to_array()[l],
+                                ];
+                                let d_par =
+                                    g[0] * rel_d[0] + g[1] * rel_d[1] + g[2] * rel_d[2];
+                                let f1 = e.lam.to_array()[l] * inv_h2;
+                                let u1 = 0.0 + 0.5 * alpha_edge * f1 * f1;
+                                let w_e = 0.0 + f1 * d_par;
+                                let prev_u = aud.run_hydro_u_j[l][vi];
+                                if u1.is_finite() {
+                                    aud.run_hydro_u_j[l][vi] = u1;
+                                }
+                                let dw = w_e + (u1 - prev_u);
+                                if dw.is_finite() {
+                                    aud.substep_work_net_j[l] += dw;
+                                    if dw > 0.0 {
+                                        aud.substep_work_pos_j[l] += dw;
+                                    }
+                                } else {
+                                    aud.nonfinite[l] = true;
+                                }
+                            }
+                        }
+                        for i in 0..n {
+                            if !visited_hydro[i] {
+                                aud.run_hydro_u_j[l][i] = 0.0;
+                            }
+                        }
+                    }
+
+                    if n_lh3 > 0 || n5 > 0 {
+                        let mut visited_hinge = [false; MAX_PAIR_HINGES];
+                        let mut i3 = 0usize;
+                        let mut i5 = 0usize;
+                        while i3 < n_lh3 || i5 < n5 {
+                            let take_h3 = if i3 < n_lh3 && i5 < n5 {
+                                aud.h3_src[i3] <= aud.h5_pair_src[i5]
+                            } else {
+                                i3 < n_lh3
+                            };
+                            let (idx, w_op, u1) = if take_h3 {
+                                let idx = usize::from(aud.h3_src[i3]);
+                                let r = &w.h_rows3[i3];
+                                i3 += 1;
+                                let [a, b, c] = [
+                                    usize::from(r.nodes[0]),
+                                    usize::from(r.nodes[1]),
+                                    usize::from(r.nodes[2]),
+                                ];
+                                let d0 = (r.gx[0].to_array()[l] * dp[a][0]
+                                    + r.gy[0].to_array()[l] * dp[a][1]
+                                    + r.gz[0].to_array()[l] * dp[a][2])
+                                    + (r.gx[1].to_array()[l] * dp[b][0]
+                                        + r.gy[1].to_array()[l] * dp[b][1]
+                                        + r.gz[1].to_array()[l] * dp[b][2])
+                                    + (r.gx[2].to_array()[l] * dp[c][0]
+                                        + r.gy[2].to_array()[l] * dp[c][1]
+                                        + r.gz[2].to_array()[l] * dp[c][2]);
+                                let f1 = r.lam.to_array()[l] * inv_h2;
+                                let alpha = r.comp.to_array()[l] * h2;
+                                let u1 = ((0.0 + 0.5 * alpha * f1 * f1) + 0.0) + 0.0;
+                                let w_op = ((0.0 + f1 * d0) + 0.0) + 0.0;
+                                (idx, w_op, u1)
+                            } else {
+                                let idx = usize::from(aud.h5_pair_src[i5]);
+                                let hr5 = hr5_opt.unwrap();
+                                let r1 = &hr5[2 * i5];
+                                let r2 = &hr5[2 * i5 + 1];
+                                i5 += 1;
+                                let len = usize::from(r1.len).min(5);
+                                let (mut d1, mut d2) = (0.0f64, 0.0f64);
+                                for k in 0..len {
+                                    let ni = usize::from(r1.nodes[k]);
+                                    if ni < n {
+                                        let dpk = dp[ni];
+                                        d1 += r1.gw[k][0].to_array()[l] * dpk[0]
+                                            + r1.gw[k][1].to_array()[l] * dpk[1]
+                                            + r1.gw[k][2].to_array()[l] * dpk[2];
+                                        d2 += r2.gw[k][0].to_array()[l] * dpk[0]
+                                            + r2.gw[k][1].to_array()[l] * dpk[1]
+                                            + r2.gw[k][2].to_array()[l] * dpk[2];
+                                    }
+                                }
+                                let f1_0 = r1.lam.to_array()[l] * inv_h2;
+                                let f1_1 = r2.lam.to_array()[l] * inv_h2;
+                                let alpha = r1.comp.to_array()[l] * h2;
+                                let u1 = ((0.0 + 0.5 * alpha * f1_0 * f1_0)
+                                    + 0.5 * alpha * f1_1 * f1_1)
+                                    + 0.0;
+                                let w_op = ((0.0 + f1_0 * d1) + f1_1 * d2) + 0.0;
+                                (idx, w_op, u1)
+                            };
+                            if idx < n_h {
+                                visited_hinge[idx] = true;
+                                let prev_u = aud.run_hinge_u_j[l][idx];
+                                if u1.is_finite() {
+                                    aud.run_hinge_u_j[l][idx] = u1;
+                                }
+                                let dw = w_op + (u1 - prev_u);
+                                if dw.is_finite() {
+                                    aud.substep_work_net_j[l] += dw;
+                                    if dw > 0.0 {
+                                        aud.substep_work_pos_j[l] += dw;
+                                    }
+                                } else {
+                                    aud.nonfinite[l] = true;
+                                }
+                            }
+                        }
+                        for idx in 0..n_h {
+                            if !visited_hinge[idx] {
+                                aud.run_hinge_u_j[l][idx] = 0.0;
+                            }
+                        }
+                    }
+
+                    if n_struts > 0 {
+                        let cross_struts = c_refs[l].struts_slice();
+                        let mut visited_strut = [false; INLINE_STRUTS];
+                        let mut g_i = 0usize;
+                        let mut j_i = 0usize;
+                        while g_i < n_gs_s || j_i < n_jac_s {
+                            let take_gs = if g_i < n_gs_s && j_i < n_jac_s {
+                                aud.gs_s_src[g_i] <= aud.jac_s_src[j_i]
+                            } else {
+                                g_i < n_gs_s
+                            };
+                            let (st_row, s_idx) = if take_gs {
+                                let row = &w.gs_struts[g_i];
+                                let si = usize::from(aud.gs_s_src[g_i]);
+                                g_i += 1;
+                                (row, si)
+                            } else {
+                                let row = &w.jac_struts[j_i];
+                                let si = usize::from(aud.jac_s_src[j_i]);
+                                j_i += 1;
+                                (row, si)
+                            };
+                            if s_idx >= n_struts {
+                                continue;
+                            }
+                            visited_strut[s_idx] = true;
+                            let ui = usize::from(st_row.u);
+                            let vi = usize::from(st_row.v);
+                            let f1 = st_row.lam.to_array()[l] * inv_h2;
+                            let alpha = st_row.comp.to_array()[l] * h2;
+                            let u1 = 0.0 + 0.5 * alpha * f1 * f1;
+                            let prev_u = aud.run_strut_u_j[l][s_idx];
+                            if u1.is_finite() {
+                                aud.run_strut_u_j[l][s_idx] = u1;
+                            }
+                            let is_coupled = cross_struts
+                                .get(s_idx)
+                                .is_some_and(|cs| cs.coupled_hinge >= 0);
+                            if is_coupled && ui < n && vi < n {
+                                let rel_d = [
+                                    dp[vi][0] - dp[ui][0],
+                                    dp[vi][1] - dp[ui][1],
+                                    dp[vi][2] - dp[ui][2],
+                                ];
+                                let g = [
+                                    st_row.gx.to_array()[l],
+                                    st_row.gy.to_array()[l],
+                                    st_row.gz.to_array()[l],
+                                ];
+                                let d_par =
+                                    g[0] * rel_d[0] + g[1] * rel_d[1] + g[2] * rel_d[2];
+                                let w_s = 0.0 + f1 * d_par;
+                                let dw = w_s + (u1 - prev_u);
+                                if dw.is_finite() {
+                                    aud.substep_work_net_j[l] += dw;
+                                    if dw > 0.0 {
+                                        aud.substep_work_pos_j[l] += dw;
+                                    }
+                                } else {
+                                    aud.nonfinite[l] = true;
+                                }
+                            }
+                        }
+                        for s_idx in 0..n_struts {
+                            if !visited_strut[s_idx] {
+                                aud.run_strut_u_j[l][s_idx] = 0.0;
+                            }
+                        }
+                    }
+                }
+            }
+
+            #[cold]
+            #[inline(never)]
+            $(#[$tf_attr])*
+            #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
+            unsafe fn mark_nonfinite_final_substep_forces_cold(
+                n_struts: usize,
+                n_gs_e: usize,
+                n_jac_e: usize,
+                n_gs_s: usize,
+                n_jac_s: usize,
+                n_lh3: usize,
+                n_lh5: usize,
+                h2: f64,
+                inv_h2: f64,
+                w: &Proto3Work<$vec_ty, $lanes>,
+                _ms: &[&mut Mechanics; $lanes],
+                aud: &mut Proto3AuditBuf<$lanes>,
+            ) {
+                for l in 0..$lanes {
+                    for e in w.gs_edges[..n_gs_e]
+                        .iter()
+                        .chain(w.jac_edges[..n_jac_e].iter())
+                    {
+                        let f1 = e.lam.to_array()[l] * inv_h2;
+                        let u1 = 0.5 * HYDRO_LEN_COMPLIANCE * f1 * f1;
+                        if !f1.is_finite() || !u1.is_finite() {
+                            aud.nonfinite[l] = true;
+                        }
+                    }
+                    for r in &w.h_rows3[..n_lh3] {
+                        let f1 = r.lam.to_array()[l] * inv_h2;
+                        let alpha = r.comp.to_array()[l] * h2;
+                        let u1 = 0.5 * alpha * f1 * f1;
+                        if !f1.is_finite() || !u1.is_finite() {
+                            aud.nonfinite[l] = true;
+                        }
+                    }
+                    if n_lh5 > 0 {
+                        let hr5 = &w.hd_tail.as_deref().unwrap().h_rows5;
+                        for pk in 0..(n_lh5 / 2) {
+                            let s1 = 2 * pk;
+                            let s2 = s1 + 1;
+                            let r1 = &hr5[s1];
+                            let r2 = &hr5[s2];
+                            let f1_0 = r1.lam.to_array()[l] * inv_h2;
+                            let f1_1 = r2.lam.to_array()[l] * inv_h2;
+                            let alpha = r1.comp.to_array()[l] * h2;
+                            let u1 = 0.5 * alpha * f1_0 * f1_0 + 0.5 * alpha * f1_1 * f1_1;
+                            if !f1_0.is_finite() || !f1_1.is_finite() || !u1.is_finite() {
+                                aud.nonfinite[l] = true;
+                            }
+                        }
+                    }
+                    if n_struts > 0 && n_gs_s + n_jac_s > 0 {
+                        for (st, src_idx) in w.gs_struts[..n_gs_s]
+                            .iter()
+                            .zip(aud.gs_s_src[..n_gs_s].iter())
+                            .chain(w.jac_struts[..n_jac_s].iter().zip(aud.jac_s_src[..n_jac_s].iter()))
+                        {
+                            let s_idx = usize::from(*src_idx);
+                            if s_idx >= n_struts {
+                                continue;
+                            }
+                            let f1 = st.lam.to_array()[l] * inv_h2;
+                            let alpha = st.comp.to_array()[l] * h2;
+                            let u1 = 0.5 * alpha * f1 * f1;
+                            if !f1.is_finite() || !u1.is_finite() {
+                                aud.nonfinite[l] = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            $(#[$tf_attr])*
+            #[inline(never)]
+            #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
+            unsafe fn commit_final_substep_forces_direct(
+                n: usize,
+                n_h: usize,
+                n_struts: usize,
+                any_hydro: bool,
+                n_gs_e: usize,
+                n_jac_e: usize,
+                n_gs_s: usize,
+                n_jac_s: usize,
+                n_lh3: usize,
+                n_lh5: usize,
+                h2: f64,
+                inv_h2: f64,
+                w: &Proto3Work<$vec_ty, $lanes>,
+                aud: &Proto3AuditBuf<$lanes>,
+                ms: &mut [&mut Mechanics; $lanes],
+                l_out: &mut [LaneWorkLedger; $lanes],
+            ) {
+                for l in 0..$lanes {
+                    ms[l].apply_candidate_hinge_targets(n, &aud.cand_hinge_target[l][..n_h]);
+                    let Mechanics {
+                        cache,
+                        actuator_energy,
+                        ..
+                    } = &mut *ms[l];
+                    let cl = cache.as_deref().unwrap();
+                    let hots_l = cl.hot_nodes_slice();
+                    let st = actuator_energy.as_deref_mut().unwrap();
+
+                    st.prev_hinge_target[..n_h].copy_from_slice(&aud.cand_hinge_target[l][..n_h]);
+                    if any_hydro {
+                        st.prev_hydro_target[..n].copy_from_slice(&aud.cand_hydro_target[l][..n]);
+                        st.prev_hydro_f[..n].fill(0.0);
+                        st.prev_hydro_u_j[..n].fill(0.0);
+                    }
+                    st.prev_edge_f[..n].fill(0.0);
+                    st.prev_edge_u_j[..n].fill(0.0);
+                    st.prev_hinge_f[..n_h].fill([0.0; 3]);
+                    st.prev_hinge_u_j[..n_h].fill(0.0);
+
+                    for e in w.gs_edges[..n_gs_e]
+                        .iter()
+                        .chain(w.jac_edges[..n_jac_e].iter())
+                    {
+                        let vi = usize::from(e.v);
+                        let f1 = e.lam.to_array()[l] * inv_h2;
+                        let u1 = 0.5 * HYDRO_LEN_COMPLIANCE * f1 * f1;
+                        if any_hydro && hots_l[vi].is_hydro {
+                            if f1.is_finite() {
+                                st.prev_hydro_f[vi] = f1;
+                            }
+                            if u1.is_finite() {
+                                st.prev_hydro_u_j[vi] = u1;
+                            }
+                        } else {
+                            if f1.is_finite() {
+                                st.prev_edge_f[vi] = f1;
+                            }
+                            if u1.is_finite() {
+                                st.prev_edge_u_j[vi] = u1;
+                            }
+                        }
+                    }
+
+                    for hr_idx in 0..n_lh3 {
+                        let idx = usize::from(aud.h3_src[hr_idx]);
+                        let r = &w.h_rows3[hr_idx];
+                        let f1 = r.lam.to_array()[l] * inv_h2;
+                        let alpha = r.comp.to_array()[l] * h2;
+                        let u1 = 0.5 * alpha * f1 * f1;
+                        if f1.is_finite() {
+                            st.prev_hinge_f[idx] = [f1, 0.0, 0.0];
+                        }
+                        if u1.is_finite() {
+                            st.prev_hinge_u_j[idx] = u1;
+                        }
+                    }
+
+                    if n_lh5 > 0 {
+                        let hr5 = &w.hd_tail.as_deref().unwrap().h_rows5;
+                        for pk in 0..(n_lh5 / 2) {
+                            let s1 = 2 * pk;
+                            let s2 = s1 + 1;
+                            let idx = usize::from(aud.h5_pair_src[pk]);
+                            let r1 = &hr5[s1];
+                            let r2 = &hr5[s2];
+                            let f1_0 = r1.lam.to_array()[l] * inv_h2;
+                            let f1_1 = r2.lam.to_array()[l] * inv_h2;
+                            let alpha = r1.comp.to_array()[l] * h2;
+                            let u1 = 0.5 * alpha * f1_0 * f1_0 + 0.5 * alpha * f1_1 * f1_1;
+                            if f1_0.is_finite() && f1_1.is_finite() {
+                                st.prev_hinge_f[idx] = [f1_0, f1_1, 0.0];
+                            }
+                            if u1.is_finite() {
+                                st.prev_hinge_u_j[idx] = u1;
+                            }
+                        }
+                    }
+
+                    if n_struts > 0 {
+                        let ns_f = st.prev_strut_f.len().min(n_struts);
+                        st.prev_strut_f[..ns_f].fill(0.0);
+                        let ns_u = st.prev_strut_u_j.len().min(n_struts);
+                        st.prev_strut_u_j[..ns_u].fill(0.0);
+                        if n_gs_s + n_jac_s > 0 {
+                            for (st_row, src_idx) in w.gs_struts[..n_gs_s]
+                                .iter()
+                                .zip(aud.gs_s_src[..n_gs_s].iter())
+                                .chain(w.jac_struts[..n_jac_s].iter().zip(aud.jac_s_src[..n_jac_s].iter()))
+                            {
+                                let s_idx = usize::from(*src_idx);
+                                if s_idx >= n_struts {
+                                    continue;
+                                }
+                                let f1 = st_row.lam.to_array()[l] * inv_h2;
+                                let alpha = st_row.comp.to_array()[l] * h2;
+                                let u1 = 0.5 * alpha * f1 * f1;
+                                if f1.is_finite() && s_idx < ns_f {
+                                    st.prev_strut_f[s_idx] = f1;
+                                }
+                                if u1.is_finite() && s_idx < ns_u {
+                                    st.prev_strut_u_j[s_idx] = u1;
+                                }
+                            }
+                        }
+                    }
+
+                    st.n_active = n.min(usize::from(u8::MAX)) as u8;
+                    st.nh_active = n_h.min(usize::from(u8::MAX)) as u8;
+                    st.pending_valid = false;
+                    l_out[l] = LaneWorkLedger {
+                        audited: true,
+                        clamped: aud.clamped[l],
+                        retried: false,
+                        is_legged: false,
+                        act_work_pos_j: aud.act_work_pos_j[l],
+                        act_work_net_j: aud.act_work_net_j[l],
+                        substep_work_pos_j: aud.substep_work_pos_j[l],
+                        substep_work_net_j: aud.substep_work_net_j[l],
+                        budget_j: aud.budget_j[l],
+                        nonfinite: aud.nonfinite[l],
+                    };
+                }
+            }
+
+            $(#[$tf_attr])*
+            #[inline(never)]
+            #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
+            extern $abi fn step_batch_spec<const HAS_WEBS: bool, const USE_PLANAR: bool, const PROF: bool, const AUDIT: bool>(
                 info: &PrecheckedBatch,
                 ms: &mut [&mut Mechanics; $lanes],
                 _gs: &[&Graph; $lanes],
@@ -5658,9 +6779,13 @@ macro_rules! define_proto3_backend {
                 scales: &[f64; $lanes],
                 turns: &[f64; $lanes],
                 envs: &[&StepEnv; $lanes],
+                budgets: &[f64; $lanes],
+                enforce_budget: bool,
                 scratch: &mut Proto3Scratch<$vec_ty, $lanes>,
                 mut prof_out: Option<&mut [u64; 9]>,
                 out_res: &mut [([f64; 3], Option<f64>, f64, f64, f64); $lanes],
+                mut audit_buf: Option<&mut Proto3AuditBuf<$lanes>>,
+                ledgers_out: Option<&mut [LaneWorkLedger; $lanes]>,
             ) -> Result<(), BatchFail> {
                 let t_setup0 = if PROF && HAS_WEBS {
                     Some(std::time::Instant::now())
@@ -5668,9 +6793,19 @@ macro_rules! define_proto3_backend {
                     None
                 };
 
-                let Proto3Scratch { work: w, setup } = scratch;
-                if let Err(err) = pack_batch_setup::<HAS_WEBS, USE_PLANAR>(
-                    info, ms, cpgs, scales, turns, envs, w, setup,
+                let Proto3Scratch { work: w, setup, .. } = scratch;
+                if let Err(err) = pack_batch_setup::<HAS_WEBS, USE_PLANAR, AUDIT>(
+                    info,
+                    ms,
+                    cpgs,
+                    scales,
+                    turns,
+                    envs,
+                    budgets,
+                    enforce_budget,
+                    w,
+                    setup,
+                    audit_buf.as_deref_mut(),
                 ) {
                     return unsafe { $exit_vzu(Err(err)) };
                 }
@@ -5718,10 +6853,15 @@ macro_rules! define_proto3_backend {
                     std::array::from_fn(|l| c_refs[l].hd_frames_slice());
                 let br_refs: [&Mat3; $lanes] =
                     std::array::from_fn(|l| &c_refs[l].last_rot);
+                let st_refs: Option<[&ActuatorEnergyState; $lanes]> = if AUDIT {
+                    Some(std::array::from_fn(|l| ms[l].actuator_energy.as_deref().unwrap()))
+                } else {
+                    None
+                };
 
                 let tol1e6 = <$vec_ty>::splat(1e-6);
                 let mut last_normal = zero;
-                let mut c_counts = [0usize; 7];
+                let mut c_counts = [0usize; 9];
                 for sub in 0..N_SUB {
                     let mut t_sub = if PROF && HAS_WEBS {
                         Some(std::time::Instant::now())
@@ -6010,7 +7150,7 @@ macro_rules! define_proto3_backend {
                         }
                     }
 
-                    if let Err(err) = build_substep_constraints::<HAS_WEBS, USE_PLANAR>(
+                    if let Err(err) = build_substep_constraints::<HAS_WEBS, USE_PLANAR, AUDIT>(
                         n,
                         n_h,
                         n_struts,
@@ -6027,6 +7167,7 @@ macro_rules! define_proto3_backend {
                         hf_slices[0],
                         w,
                         &mut c_counts,
+                        audit_buf.as_deref_mut(),
                     ) {
                         return unsafe { $exit_vzu(Err(err)) };
                     }
@@ -6142,6 +7283,55 @@ macro_rules! define_proto3_backend {
                         if all_ok_v.movemask() != $all_mask {
                             return unsafe { $exit_vzu(Err(BatchFail::General)) };
                         }
+                        if AUDIT {
+                            if let (Some(aud), Some(sts)) = (audit_buf.as_deref_mut(), st_refs.as_ref()) {
+                                if sub == 0 && aud.any_changed_mask != 0 {
+                                    unsafe {
+                                        audit_substep0_act_work::<USE_PLANAR>(
+                                            n,
+                                            any_hydro,
+                                            sub_gnd_mask,
+                                            plane_n,
+                                            c_counts[0],
+                                            c_counts[1],
+                                            c_counts[2],
+                                            c_counts[3],
+                                            c_counts[7],
+                                            c_counts[8],
+                                            inv_h2,
+                                            w,
+                                            &hots,
+                                            &hh_slices,
+                                            &hf_slices,
+                                            &c_refs,
+                                            sts,
+                                            aud,
+                                        );
+                                    }
+                                }
+                                unsafe {
+                                    audit_substep_work_all(
+                                        n,
+                                        n_h,
+                                        n_struts,
+                                        any_hydro,
+                                        c_counts[0],
+                                        c_counts[1],
+                                        c_counts[2],
+                                        c_counts[3],
+                                        c_counts[7],
+                                        c_counts[8],
+                                        h * h,
+                                        inv_h2,
+                                        len_comp,
+                                        w,
+                                        &hots,
+                                        &c_refs,
+                                        aud,
+                                    );
+                                }
+                            }
+                        }
                         last_normal = sub_fn;
                         break;
                     }
@@ -6156,6 +7346,63 @@ macro_rules! define_proto3_backend {
 
                     if let (Some(ts), Some(ref mut po)) = (t_sub, prof_out.as_deref_mut()) {
                         po[8] += ts.elapsed().as_nanos() as u64;
+                    }
+                }
+
+                if AUDIT {
+                    if let Some(ref mut aud) = audit_buf {
+                        let mut lam_ok = zero.veq(zero);
+                        let lam_bound = <$vec_ty>::splat(1.0e140);
+                        for e in w.gs_edges[..c_counts[0]]
+                            .iter()
+                            .chain(w.jac_edges[..c_counts[1]].iter())
+                        {
+                            lam_ok = lam_ok.vand(e.lam.vabs().vlt(lam_bound));
+                        }
+                        for hr in &w.h_rows3[..c_counts[7]] {
+                            lam_ok = lam_ok.vand(hr.lam.vabs().vlt(lam_bound));
+                        }
+                        if c_counts[8] > 0 {
+                            let hr5 = &w.hd_tail.as_deref().unwrap().h_rows5[..c_counts[8]];
+                            for r in hr5 {
+                                lam_ok = lam_ok.vand(r.lam.vabs().vlt(lam_bound));
+                            }
+                        }
+                        for st_row in w.gs_struts[..c_counts[2]]
+                            .iter()
+                            .chain(w.jac_struts[..c_counts[3]].iter())
+                        {
+                            lam_ok = lam_ok.vand(st_row.lam.vabs().vlt(lam_bound));
+                        }
+                        if lam_ok.movemask() != $all_mask {
+                            unsafe {
+                                mark_nonfinite_final_substep_forces_cold(
+                                    n_struts,
+                                    c_counts[0],
+                                    c_counts[1],
+                                    c_counts[2],
+                                    c_counts[3],
+                                    c_counts[7],
+                                    c_counts[8],
+                                    h * h,
+                                    inv_h2,
+                                    w,
+                                    ms,
+                                    aud,
+                                );
+                            }
+                        }
+                        for l in 0..$lanes {
+                            let aw = aud.act_work_pos_j[l];
+                            let nf = aud.nonfinite[l]
+                                || !aw.is_finite()
+                                || !aud.act_work_net_j[l].is_finite()
+                                || !aud.substep_work_pos_j[l].is_finite()
+                                || !aud.substep_work_net_j[l].is_finite();
+                            if nf || (enforce_budget && aw > aud.budget_j[l]) {
+                                return unsafe { $exit_vzu(Err(BatchFail::BudgetExceed)) };
+                            }
+                        }
                     }
                 }
 
@@ -6226,6 +7473,30 @@ macro_rules! define_proto3_backend {
                 };
                 if let (Some(tf), Some(ref mut po)) = (t_fin0, prof_out) {
                     po[8] += tf.elapsed().as_nanos() as u64;
+                }
+                if AUDIT && res.is_ok() {
+                    if let (Some(aud), Some(l_out)) = (audit_buf, ledgers_out) {
+                        unsafe {
+                            commit_final_substep_forces_direct(
+                                n,
+                                n_h,
+                                n_struts,
+                                any_hydro,
+                                c_counts[0],
+                                c_counts[1],
+                                c_counts[2],
+                                c_counts[3],
+                                c_counts[7],
+                                c_counts[8],
+                                h * h,
+                                inv_h2,
+                                w,
+                                aud,
+                                ms,
+                                l_out,
+                            );
+                        }
+                    }
                 }
                 unsafe { $vzu_ptr_with(out_res.as_ptr(), res) }
             }
@@ -6365,6 +7636,144 @@ pub(super) unsafe fn try_step_pelagic_proto3_quad_avx2(
         scratch.hinge_mode_quads[info.hm_bucket] += 1;
     }
     res.map(|()| out)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn try_step_pelagic_proto3_quad_avx2_audited(
+    m0: &mut Mechanics,
+    m1: &mut Mechanics,
+    m2: &mut Mechanics,
+    m3: &mut Mechanics,
+    g0: &Graph,
+    g1: &Graph,
+    g2: &Graph,
+    g3: &Graph,
+    cpg0: &[f64; 8],
+    scale0: f64,
+    turn0: f64,
+    env0: &StepEnv,
+    cpg1: &[f64; 8],
+    scale1: f64,
+    turn1: f64,
+    env1: &StepEnv,
+    cpg2: &[f64; 8],
+    scale2: f64,
+    turn2: f64,
+    env2: &StepEnv,
+    cpg3: &[f64; 8],
+    scale3: f64,
+    turn3: f64,
+    env3: &StepEnv,
+    budgets: &[f64; 4],
+    enforce_budget: bool,
+    scratch: &mut QuadAvx2Scratch,
+) -> Result<([([f64; 3], Option<f64>, f64, f64, f64); 4], [LaneWorkLedger; 4]), BatchFail> {
+    let mut ms = [m0, m1, m2, m3];
+    let gs = [g0, g1, g2, g3];
+    let envs = [env0, env1, env2, env3];
+    let info = prevalidate_batch(&mut ms, &gs, &envs).ok_or(BatchFail::General)?;
+    let cpgs = [cpg0, cpg1, cpg2, cpg3];
+    let scales = [scale0, scale1, scale2, scale3];
+    let turns = [turn0, turn1, turn2, turn3];
+    let mut wp_buf = [0u64; 9];
+    let prof_arg = if scratch.prof_enabled && info.has_webs {
+        Some(&mut wp_buf)
+    } else {
+        None
+    };
+    let mut out = [([0.0; 3], None, 0.0, 0.0, 0.0); 4];
+    let mut ledgers = [LaneWorkLedger::default(); 4];
+    let res = PROTO3_QUAD_AUDIT.with(|cell| {
+        let mut aud = cell.borrow_mut();
+        unsafe {
+            avx2_backend::step_batch_inner_audited(
+                &info,
+                &mut ms,
+                &gs,
+                &cpgs,
+                &scales,
+                &turns,
+                &envs,
+                budgets,
+                enforce_budget,
+                &mut scratch.proto3,
+                prof_arg,
+                &mut out,
+                &mut aud,
+                &mut ledgers,
+            )
+        }
+    });
+    if scratch.prof_enabled && info.has_webs {
+        scratch.web_prof.tan_ns += wp_buf[0];
+        scratch.web_prof.mass_ns += wp_buf[1];
+        scratch.web_prof.aero_ns += wp_buf[2];
+        scratch.web_prof.rft_ns += wp_buf[3];
+        scratch.web_prof.sgs_edge_ns += wp_buf[4];
+        scratch.web_prof.sgs_hgs_ns += wp_buf[5];
+        scratch.web_prof.sgs_hjac_ns += wp_buf[6];
+        scratch.web_prof.sgs_strut_ns += wp_buf[7];
+        scratch.web_prof.fin_ns += wp_buf[8];
+    }
+    if res.is_ok() {
+        scratch.hinge_mode_quads[info.hm_bucket] += 1;
+    }
+    res.map(|()| (out, ledgers))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_step_pelagic_proto3_pair_sse2_audited(
+    m0: &mut Mechanics,
+    m1: &mut Mechanics,
+    g0: &Graph,
+    g1: &Graph,
+    cpg0: &[f64; 8],
+    scale0: f64,
+    turn0: f64,
+    env0: &StepEnv,
+    cpg1: &[f64; 8],
+    scale1: f64,
+    turn1: f64,
+    env1: &StepEnv,
+    budgets: &[f64; 2],
+    enforce_budget: bool,
+) -> Result<(
+    (([f64; 3], Option<f64>, f64, f64, f64), ([f64; 3], Option<f64>, f64, f64, f64)),
+    [LaneWorkLedger; 2],
+), BatchFail> {
+    let mut ms = [m0, m1];
+    let gs = [g0, g1];
+    let envs = [env0, env1];
+    let info = prevalidate_batch(&mut ms, &gs, &envs).ok_or(BatchFail::General)?;
+    let cpgs = [cpg0, cpg1];
+    let scales = [scale0, scale1];
+    let turns = [turn0, turn1];
+    let mut out = [([0.0; 3], None, 0.0, 0.0, 0.0); 2];
+    let mut ledgers = [LaneWorkLedger::default(); 2];
+    let res = PROTO3_PAIR_AUDIT.with(|aud_cell| {
+        let mut aud = aud_cell.borrow_mut();
+        PROTO3_PAIR_SCRATCH.with(|cell| {
+            let mut work = cell.borrow_mut();
+            sse2_backend::step_batch_inner_audited(
+                &info,
+                &mut ms,
+                &gs,
+                &cpgs,
+                &scales,
+                &turns,
+                &envs,
+                budgets,
+                enforce_budget,
+                &mut work,
+                None,
+                &mut out,
+                &mut aud,
+                &mut ledgers,
+            )
+        })
+    });
+    res.map(|()| ((out[0], out[1]), ledgers))
 }
 
 #[allow(clippy::too_many_arguments)]

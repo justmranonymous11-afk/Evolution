@@ -228,6 +228,19 @@ impl LandState {
         l: &mut Ledger,
         disable_actuators: bool,
     ) -> (Option<DeathCause>, i64, i64) {
+        let (cause, spent, oxidized, _) =
+            self.step_with_options_gait_paid(biomass, atp, e, l, disable_actuators);
+        (cause, spent, oxidized)
+    }
+
+    pub(crate) fn step_with_options_gait_paid(
+        &mut self,
+        biomass: &mut i64,
+        atp: &mut i64,
+        e: &Expression,
+        l: &mut Ledger,
+        disable_actuators: bool,
+    ) -> (Option<DeathCause>, i64, i64, i64) {
         self.age_ticks += 1;
         let exposure = self.surface_area_m2 * 0.25 / self.cell_area_m2;
         self.rain_fraction += self.precipitation_umol_day as f64 * exposure / DAY as f64;
@@ -254,7 +267,7 @@ impl LandState {
         self.water_umol -= evaporated;
         self.expired_water_umol += evaporated;
         if self.water_umol < BODY_WATER_CAP / 2 {
-            return (Some(DeathCause::Desiccation), 0, 0);
+            return (Some(DeathCause::Desiccation), 0, 0, 0);
         }
 
         // Diffusive access is humidity-limited on exposed lamellae. Internal
@@ -298,11 +311,12 @@ impl LandState {
                 }),
                 0,
                 oxidized,
+                0,
             );
         }
         *atp -= basal;
         if disable_actuators {
-            return (None, basal, oxidized);
+            return (None, basal, oxidized, 0);
         }
         let mass = self.water_umol as f64 * KG_PER_WATER_UMOL + *biomass as f64 * 30e-9;
         let mut trial = self.gait.clone();
@@ -313,9 +327,9 @@ impl LandState {
             self.displacement_m = self.gait.center_m;
             self.contact_steps += 1;
             self.muscle_cost_uj += cost;
-            return (None, basal + cost, oxidized);
+            return (None, basal + cost, oxidized, cost);
         }
-        (None, basal, oxidized)
+        (None, basal, oxidized, 0)
     }
 }
 pub(crate) fn heat(n: i64) -> i128 {

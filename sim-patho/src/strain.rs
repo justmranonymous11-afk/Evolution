@@ -169,7 +169,46 @@ pub struct StrainOccupancyBreakdown {
     pub extant_field_only: usize,
     pub extant_both: usize,
     pub mrca_extinct: usize,
+    pub linear_extinct_retained: usize,
     pub removable_extinct: usize,
+}
+
+/// Serialized arena diagnostic capacity & pruning policy (`GNSC v15`).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StrainArenaPolicy {
+    pub diagnostic_cap_override: usize,
+    pub diagnostic_phase2_threshold_override: usize,
+}
+
+/// Lossless v15+ viral arena capacity-refusal & mutation-draw telemetry (`GNSC v15`).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StrainRefusalTelemetry {
+    pub window_start_tick: u64,
+    pub excision_capacity_refusals: u64,
+    pub mutation_capacity_refusals: u64,
+    pub accepted_changed_daughters: u64,
+    pub refused_changed_daughters: u64,
+    pub unchanged_mutation_draws: u64,
+    pub first_refusal_tick: Option<u64>,
+    pub last_refusal_tick: u64,
+    pub saturated_ticks: u64,
+    pub affected_mass_umol: u64,
+    pub last_refusal_kind: u8,
+    pub last_refusal_resident: usize,
+    pub last_refusal_extant: usize,
+    pub last_refusal_extant_host_only: usize,
+    pub last_refusal_extant_field_only: usize,
+    pub last_refusal_extant_both: usize,
+    pub last_refusal_mrca_extinct: usize,
+    pub last_refusal_linear_extinct_retained: usize,
+    pub last_refusal_removable_extinct: usize,
+    pub peak_arena_occupancy: usize,
+}
+
+enum MutationPrep {
+    MissingParent,
+    Unchanged,
+    Mutated(MobileStrain, u32, u32, [Option<GeneLocus>; 2]),
 }
 
 struct CoalescentTopo {
@@ -183,11 +222,12 @@ struct CoalescentTopo {
     extant_field_only: usize,
     extant_both: usize,
     phase1_count: usize,
+    linear_extinct_count: usize,
     phase2_count: usize,
 }
 
 impl CoalescentTopo {
-    fn from_strains(strains: &BTreeMap<u32, MobileStrain>) -> Self {
+    fn from_strains(strains: &BTreeMap<u32, MobileStrain>, phase2_thresh: usize) -> Self {
         let n = strains.len();
         let mut ids = Vec::with_capacity(n);
         let mut parent_ids = Vec::with_capacity(n);
@@ -257,10 +297,11 @@ impl CoalescentTopo {
         }
         let phase1_count = (0..n).filter(|&i| !extant[i] && !has_live[i]).count();
         let after_phase1 = n - phase1_count;
-        let phase2_count = if after_phase1 > STRAIN_CAP / 2 {
-            (0..n)
-                .filter(|&i| !extant[i] && live_branches[i] == 1)
-                .count()
+        let linear_extinct_count = (0..n)
+            .filter(|&i| !extant[i] && live_branches[i] == 1)
+            .count();
+        let phase2_count = if after_phase1 > phase2_thresh {
+            linear_extinct_count
         } else {
             0
         };
@@ -275,6 +316,7 @@ impl CoalescentTopo {
             extant_field_only,
             extant_both,
             phase1_count,
+            linear_extinct_count,
             phase2_count,
         }
     }
@@ -283,7 +325,7 @@ impl CoalescentTopo {
 /// Bounded phylogenetic arena holding active mobile strains and coalescent MRCAs (`<= STRAIN_CAP`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StrainArena {
-    pub strains: BTreeMap<u32, MobileStrain>,
+    strains: BTreeMap<u32, MobileStrain>,
     pub archived_strains: VecDeque<ArchivedStrain>,
     pub next_id: u32,
     pub total_spawned: u64,
@@ -296,13 +338,25 @@ pub struct StrainArena {
     #[serde(skip)]
     clean_prune_snapshot: Option<Vec<(u32, u32, bool)>>,
     #[serde(skip)]
+    pub window_start_tick: u64,
+    #[serde(skip)]
     pub excision_capacity_refusals: u64,
     #[serde(skip)]
     pub mutation_capacity_refusals: u64,
     #[serde(skip)]
+    pub accepted_changed_daughters: u64,
+    #[serde(skip)]
+    pub refused_changed_daughters: u64,
+    #[serde(skip)]
+    pub unchanged_mutation_draws: u64,
+    #[serde(skip)]
     pub first_refusal_tick: Option<u64>,
     #[serde(skip)]
     pub last_refusal_tick: u64,
+    #[serde(skip)]
+    pub saturated_ticks: u64,
+    #[serde(skip)]
+    pub affected_mass_umol: u64,
     #[serde(skip)]
     pub last_refusal_kind: u8,
     #[serde(skip)]
@@ -318,9 +372,35 @@ pub struct StrainArena {
     #[serde(skip)]
     pub last_refusal_mrca_extinct: usize,
     #[serde(skip)]
+    pub last_refusal_linear_extinct_retained: usize,
+    #[serde(skip)]
     pub last_refusal_removable_extinct: usize,
     #[serde(skip)]
     pub peak_arena_occupancy: usize,
+    #[serde(skip)]
+    telemetry_available: bool,
+    #[serde(skip)]
+    cached_host_only: usize,
+    #[serde(skip)]
+    cached_field_only: usize,
+    #[serde(skip)]
+    cached_both: usize,
+    #[serde(skip)]
+    category_counts_valid: bool,
+    #[serde(skip)]
+    clean_prune_clean: bool,
+    #[serde(skip)]
+    clean_prune_len: usize,
+    #[serde(skip)]
+    clean_prune_policy: StrainArenaPolicy,
+    #[serde(skip)]
+    cached_linear_extinct_retained: usize,
+    #[serde(skip)]
+    cached_linear_valid: bool,
+    #[serde(skip)]
+    diagnostic_cap_override: usize,
+    #[serde(skip)]
+    diagnostic_phase2_threshold_override: usize,
 }
 
 impl PartialEq for StrainArena {
@@ -342,6 +422,9 @@ impl Default for StrainArena {
 impl StrainArena {
     #[inline]
     fn matches_clean_prune_snapshot(&self) -> bool {
+        if self.clean_prune_policy != self.policy_snapshot() {
+            return false;
+        }
         let Some(snap) = self.clean_prune_snapshot.as_deref() else {
             return false;
         };
@@ -377,10 +460,16 @@ impl StrainArena {
             total_pruned: 0,
             has_unpruned_extinct: Some(true),
             clean_prune_snapshot: None,
+            window_start_tick: 0,
             excision_capacity_refusals: 0,
             mutation_capacity_refusals: 0,
+            accepted_changed_daughters: 0,
+            refused_changed_daughters: 0,
+            unchanged_mutation_draws: 0,
             first_refusal_tick: None,
             last_refusal_tick: 0,
+            saturated_ticks: 0,
+            affected_mass_umol: 0,
             last_refusal_kind: 0,
             last_refusal_resident: 0,
             last_refusal_extant: 0,
@@ -388,8 +477,156 @@ impl StrainArena {
             last_refusal_extant_field_only: 0,
             last_refusal_extant_both: 0,
             last_refusal_mrca_extinct: 0,
+            last_refusal_linear_extinct_retained: 0,
             last_refusal_removable_extinct: 0,
             peak_arena_occupancy: 0,
+            telemetry_available: true,
+            cached_host_only: 0,
+            cached_field_only: 0,
+            cached_both: 0,
+            category_counts_valid: true,
+            clean_prune_clean: false,
+            clean_prune_len: 0,
+            clean_prune_policy: StrainArenaPolicy::default(),
+            cached_linear_extinct_retained: 0,
+            cached_linear_valid: false,
+            diagnostic_cap_override: 0,
+            diagnostic_phase2_threshold_override: 0,
+        }
+    }
+
+    #[inline]
+    pub fn effective_cap(&self) -> usize {
+        if self.diagnostic_cap_override > 0 {
+            self.diagnostic_cap_override
+        } else {
+            STRAIN_CAP
+        }
+    }
+
+    #[inline]
+    pub fn effective_phase2_threshold(&self) -> usize {
+        if self.diagnostic_phase2_threshold_override > 0 {
+            self.diagnostic_phase2_threshold_override
+        } else {
+            STRAIN_CAP / 2
+        }
+    }
+
+    #[inline]
+    fn clear_clean_prune_shortcut(&mut self) {
+        self.clean_prune_clean = false;
+        self.clean_prune_len = 0;
+        self.clean_prune_policy = StrainArenaPolicy::default();
+        self.cached_linear_extinct_retained = 0;
+        self.cached_linear_valid = false;
+    }
+
+    #[inline]
+    fn invalidate_clean_prune_cache(&mut self) {
+        self.has_unpruned_extinct = None;
+        self.clean_prune_snapshot = None;
+        self.clear_clean_prune_shortcut();
+    }
+
+    pub fn validate_policy(
+        policy: StrainArenaPolicy,
+        current_len: usize,
+    ) -> Result<(), &'static str> {
+        if policy.diagnostic_cap_override > 0
+            && !(64..=1_048_576).contains(&policy.diagnostic_cap_override)
+        {
+            return Err("invalid diagnostic_cap_override in StrainArenaPolicy");
+        }
+        let eff_cap = if policy.diagnostic_cap_override > 0 {
+            policy.diagnostic_cap_override
+        } else {
+            STRAIN_CAP
+        };
+        if policy.diagnostic_phase2_threshold_override > eff_cap {
+            return Err(
+                "diagnostic_phase2_threshold_override exceeds effective_cap in StrainArenaPolicy",
+            );
+        }
+        if current_len > eff_cap {
+            return Err("strain arena occupancy exceeds restored effective_cap");
+        }
+        Ok(())
+    }
+
+    pub fn try_set_diagnostic_cap_overrides(
+        &mut self,
+        cap: usize,
+        phase2_thresh: usize,
+    ) -> Result<(), &'static str> {
+        let policy = StrainArenaPolicy {
+            diagnostic_cap_override: cap,
+            diagnostic_phase2_threshold_override: phase2_thresh,
+        };
+        Self::validate_policy(policy, self.strains.len())?;
+        self.diagnostic_cap_override = cap;
+        self.diagnostic_phase2_threshold_override = phase2_thresh;
+        self.invalidate_clean_prune_cache();
+        self.category_counts_valid = false;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn policy_snapshot(&self) -> StrainArenaPolicy {
+        StrainArenaPolicy {
+            diagnostic_cap_override: self.diagnostic_cap_override,
+            diagnostic_phase2_threshold_override: self.diagnostic_phase2_threshold_override,
+        }
+    }
+
+    pub fn restore_policy(&mut self, policy: StrainArenaPolicy) -> Result<(), &'static str> {
+        self.try_set_diagnostic_cap_overrides(
+            policy.diagnostic_cap_override,
+            policy.diagnostic_phase2_threshold_override,
+        )
+    }
+
+    #[inline]
+    fn refresh_category_counts(&mut self) {
+        let mut h_only = 0usize;
+        let mut f_only = 0usize;
+        let mut both = 0usize;
+        for s in self.strains.values() {
+            match (s.active_hosts > 0, s.field_mass > 0) {
+                (true, true) => both += 1,
+                (true, false) => h_only += 1,
+                (false, true) => f_only += 1,
+                (false, false) => {}
+            }
+        }
+        self.cached_host_only = h_only;
+        self.cached_field_only = f_only;
+        self.cached_both = both;
+        self.category_counts_valid = true;
+    }
+
+    #[inline]
+    fn adjust_extant_category(
+        &mut self,
+        was_host: bool,
+        was_field: bool,
+        now_host: bool,
+        now_field: bool,
+    ) {
+        if !self.category_counts_valid || (was_host == now_host && was_field == now_field) {
+            return;
+        }
+        match (was_host, was_field) {
+            (true, true) => self.cached_both = self.cached_both.saturating_sub(1),
+            (true, false) => self.cached_host_only = self.cached_host_only.saturating_sub(1),
+            (false, true) => self.cached_field_only = self.cached_field_only.saturating_sub(1),
+            (false, false) => {}
+        }
+        match (now_host, now_field) {
+            (true, true) => self.cached_both += 1,
+            (true, false) => self.cached_host_only += 1,
+            (false, true) => self.cached_field_only += 1,
+            (false, false) => {}
         }
     }
 
@@ -399,9 +636,14 @@ impl StrainArena {
         if n == 0 {
             return StrainOccupancyBreakdown::default();
         }
-        let topo = CoalescentTopo::from_strains(&self.strains);
+        let topo = CoalescentTopo::from_strains(&self.strains, self.effective_phase2_threshold());
         let extant = topo.extant_host_only + topo.extant_field_only + topo.extant_both;
         let removable_extinct = topo.phase1_count + topo.phase2_count;
+        let linear_extinct_retained = if topo.phase2_count == 0 {
+            topo.linear_extinct_count
+        } else {
+            0
+        };
         let extinct_tot = n.saturating_sub(extant);
         StrainOccupancyBreakdown {
             resident: n,
@@ -409,7 +651,10 @@ impl StrainArena {
             extant_host_only: topo.extant_host_only,
             extant_field_only: topo.extant_field_only,
             extant_both: topo.extant_both,
-            mrca_extinct: extinct_tot.saturating_sub(removable_extinct),
+            mrca_extinct: extinct_tot
+                .saturating_sub(removable_extinct)
+                .saturating_sub(linear_extinct_retained),
+            linear_extinct_retained,
             removable_extinct,
         }
     }
@@ -422,8 +667,99 @@ impl StrainArena {
     }
 
     #[inline]
-    fn record_capacity_refusal(&mut self, tick: u64, kind: u8) {
+    pub fn telemetry_available(&self) -> bool {
+        self.telemetry_available
+    }
+
+    pub fn refusal_telemetry_snapshot(&self) -> Option<StrainRefusalTelemetry> {
+        if !self.telemetry_available {
+            return None;
+        }
+        Some(StrainRefusalTelemetry {
+            window_start_tick: self.window_start_tick,
+            excision_capacity_refusals: self.excision_capacity_refusals,
+            mutation_capacity_refusals: self.mutation_capacity_refusals,
+            accepted_changed_daughters: self.accepted_changed_daughters,
+            refused_changed_daughters: self.refused_changed_daughters,
+            unchanged_mutation_draws: self.unchanged_mutation_draws,
+            first_refusal_tick: self.first_refusal_tick,
+            last_refusal_tick: self.last_refusal_tick,
+            saturated_ticks: self.saturated_ticks,
+            affected_mass_umol: self.affected_mass_umol,
+            last_refusal_kind: self.last_refusal_kind,
+            last_refusal_resident: self.last_refusal_resident,
+            last_refusal_extant: self.last_refusal_extant,
+            last_refusal_extant_host_only: self.last_refusal_extant_host_only,
+            last_refusal_extant_field_only: self.last_refusal_extant_field_only,
+            last_refusal_extant_both: self.last_refusal_extant_both,
+            last_refusal_mrca_extinct: self.last_refusal_mrca_extinct,
+            last_refusal_linear_extinct_retained: self.last_refusal_linear_extinct_retained,
+            last_refusal_removable_extinct: self.last_refusal_removable_extinct,
+            peak_arena_occupancy: self.peak_arena_occupancy,
+        })
+    }
+
+    pub fn restore_refusal_telemetry(&mut self, tel: Option<StrainRefusalTelemetry>) {
+        self.refresh_category_counts();
+        self.clear_clean_prune_shortcut();
+        if let Some(t) = tel {
+            self.telemetry_available = true;
+            self.window_start_tick = t.window_start_tick;
+            self.excision_capacity_refusals = t.excision_capacity_refusals;
+            self.mutation_capacity_refusals = t.mutation_capacity_refusals;
+            self.accepted_changed_daughters = t.accepted_changed_daughters;
+            self.refused_changed_daughters = t.refused_changed_daughters;
+            self.unchanged_mutation_draws = t.unchanged_mutation_draws;
+            self.first_refusal_tick = t.first_refusal_tick;
+            self.last_refusal_tick = t.last_refusal_tick;
+            self.saturated_ticks = t.saturated_ticks;
+            self.affected_mass_umol = t.affected_mass_umol;
+            self.last_refusal_kind = t.last_refusal_kind;
+            self.last_refusal_resident = t.last_refusal_resident;
+            self.last_refusal_extant = t.last_refusal_extant;
+            self.last_refusal_extant_host_only = t.last_refusal_extant_host_only;
+            self.last_refusal_extant_field_only = t.last_refusal_extant_field_only;
+            self.last_refusal_extant_both = t.last_refusal_extant_both;
+            self.last_refusal_mrca_extinct = t.last_refusal_mrca_extinct;
+            self.last_refusal_linear_extinct_retained = t.last_refusal_linear_extinct_retained;
+            self.last_refusal_removable_extinct = t.last_refusal_removable_extinct;
+            self.peak_arena_occupancy = t.peak_arena_occupancy.max(self.strains.len());
+        } else {
+            self.telemetry_available = false;
+            self.window_start_tick = 0;
+            self.excision_capacity_refusals = 0;
+            self.mutation_capacity_refusals = 0;
+            self.accepted_changed_daughters = 0;
+            self.refused_changed_daughters = 0;
+            self.unchanged_mutation_draws = 0;
+            self.first_refusal_tick = None;
+            self.last_refusal_tick = 0;
+            self.saturated_ticks = 0;
+            self.affected_mass_umol = 0;
+            self.last_refusal_kind = 0;
+            self.last_refusal_resident = 0;
+            self.last_refusal_extant = 0;
+            self.last_refusal_extant_host_only = 0;
+            self.last_refusal_extant_field_only = 0;
+            self.last_refusal_extant_both = 0;
+            self.last_refusal_mrca_extinct = 0;
+            self.last_refusal_linear_extinct_retained = 0;
+            self.last_refusal_removable_extinct = 0;
+            self.peak_arena_occupancy = 0;
+        }
+    }
+
+    #[inline]
+    pub fn record_refused_mass(&mut self, mass_umol: u64) {
+        self.affected_mass_umol = self.affected_mass_umol.saturating_add(mass_umol);
+    }
+
+    #[inline]
+    fn record_capacity_refusal(&mut self, tick: u64, kind: u8, clean_at_cap_fast: bool) {
         self.peak_arena_occupancy = self.peak_arena_occupancy.max(self.strains.len());
+        if self.first_refusal_tick.is_none() || self.last_refusal_tick != tick {
+            self.saturated_ticks = self.saturated_ticks.saturating_add(1);
+        }
         if self.first_refusal_tick.is_none() {
             self.first_refusal_tick = Some(tick);
         }
@@ -435,27 +771,76 @@ impl StrainArena {
             2 => {
                 self.mutation_capacity_refusals =
                     self.mutation_capacity_refusals.saturating_add(1);
+                self.refused_changed_daughters =
+                    self.refused_changed_daughters.saturating_add(1);
             }
             _ => {}
         }
         self.last_refusal_tick = tick;
         self.last_refusal_kind = kind;
-        let occ = self.occupancy_breakdown();
+        let cur_policy = self.policy_snapshot();
+        let occ = if clean_at_cap_fast
+            && self.category_counts_valid
+            && self.clean_prune_clean
+            && self.cached_linear_valid
+            && self.clean_prune_policy == cur_policy
+            && self.strains.len() >= self.effective_cap()
+        {
+            let resident = self.strains.len();
+            let extant_host_only = self.cached_host_only;
+            let extant_field_only = self.cached_field_only;
+            let extant_both = self.cached_both;
+            let extant = extant_host_only + extant_field_only + extant_both;
+            let linear_extinct_retained = self.cached_linear_extinct_retained;
+            let mrca_extinct = resident
+                .saturating_sub(extant)
+                .saturating_sub(linear_extinct_retained);
+            StrainOccupancyBreakdown {
+                resident,
+                extant,
+                extant_host_only,
+                extant_field_only,
+                extant_both,
+                mrca_extinct,
+                linear_extinct_retained,
+                removable_extinct: 0,
+            }
+        } else {
+            let b = self.occupancy_breakdown();
+            self.cached_host_only = b.extant_host_only;
+            self.cached_field_only = b.extant_field_only;
+            self.cached_both = b.extant_both;
+            self.category_counts_valid = true;
+            if b.removable_extinct == 0 && b.resident >= self.effective_cap() {
+                self.cached_linear_extinct_retained = b.linear_extinct_retained;
+                self.cached_linear_valid = true;
+                self.clean_prune_policy = cur_policy;
+            }
+            b
+        };
         self.last_refusal_resident = occ.resident;
         self.last_refusal_extant = occ.extant;
         self.last_refusal_extant_host_only = occ.extant_host_only;
         self.last_refusal_extant_field_only = occ.extant_field_only;
         self.last_refusal_extant_both = occ.extant_both;
         self.last_refusal_mrca_extinct = occ.mrca_extinct;
+        self.last_refusal_linear_extinct_retained = occ.linear_extinct_retained;
         self.last_refusal_removable_extinct = occ.removable_extinct;
     }
 
-    /// Resets transient capacity-refusal telemetry counters for a new measurement window.
-    pub fn reset_refusal_telemetry(&mut self) {
+    /// Resets transient capacity-refusal telemetry counters for a new measurement window at `tick`.
+    pub fn reset_refusal_telemetry_at(&mut self, tick: u64) {
+        self.telemetry_available = true;
+        self.window_start_tick = tick;
         self.excision_capacity_refusals = 0;
         self.mutation_capacity_refusals = 0;
+        self.accepted_changed_daughters = 0;
+        self.refused_changed_daughters = 0;
+        self.unchanged_mutation_draws = 0;
         self.first_refusal_tick = None;
         self.last_refusal_tick = 0;
+        self.saturated_ticks = 0;
+        self.affected_mass_umol = 0;
         self.last_refusal_kind = 0;
         self.last_refusal_resident = 0;
         self.last_refusal_extant = 0;
@@ -463,8 +848,26 @@ impl StrainArena {
         self.last_refusal_extant_field_only = 0;
         self.last_refusal_extant_both = 0;
         self.last_refusal_mrca_extinct = 0;
+        self.last_refusal_linear_extinct_retained = 0;
         self.last_refusal_removable_extinct = 0;
         self.peak_arena_occupancy = self.strains.len();
+    }
+
+    /// Resets transient capacity-refusal telemetry counters for a new measurement window.
+    pub fn reset_refusal_telemetry(&mut self) {
+        self.reset_refusal_telemetry_at(0);
+    }
+
+    #[inline]
+    pub fn strains(&self) -> &BTreeMap<u32, MobileStrain> {
+        &self.strains
+    }
+
+    #[inline]
+    pub fn strains_mut_invalidate(&mut self) -> &mut BTreeMap<u32, MobileStrain> {
+        self.invalidate_clean_prune_cache();
+        self.category_counts_valid = false;
+        &mut self.strains
     }
 
     #[inline]
@@ -478,21 +881,24 @@ impl StrainArena {
 
     #[inline]
     pub fn get_mut(&mut self, id: u32) -> Option<&mut MobileStrain> {
-        if id == 0 {
+        if id == 0 || !self.strains.contains_key(&id) {
             None
         } else {
-            let entry = self.strains.get_mut(&id)?;
-            self.has_unpruned_extinct = None;
-            self.clean_prune_snapshot = None;
-            Some(entry)
+            self.invalidate_clean_prune_cache();
+            self.category_counts_valid = false;
+            self.strains.get_mut(&id)
         }
     }
 
     /// Removes all active/extinct strains from the live arena map (used by virus-free controls).
     pub fn clear_extant(&mut self) {
         self.strains.clear();
+        self.invalidate_clean_prune_cache();
         self.has_unpruned_extinct = Some(true);
-        self.clean_prune_snapshot = None;
+        self.cached_host_only = 0;
+        self.cached_field_only = 0;
+        self.cached_both = 0;
+        self.category_counts_valid = true;
     }
 
     /// Total number of nodes currently stored in the arena (extant + coalescent MRCAs).
@@ -513,8 +919,9 @@ impl StrainArena {
 
     /// Allocates the next non-zero strain identifier.
     fn alloc_id(&mut self) -> Option<u32> {
+        let cap = self.effective_cap();
         let mut candidate = self.next_id.max(1);
-        for _ in 0..=(STRAIN_CAP + 2) {
+        for _ in 0..=(cap + 2) {
             if candidate != 0 && !self.strains.contains_key(&candidate) {
                 self.next_id = candidate.wrapping_add(1).max(1);
                 return Some(candidate);
@@ -529,14 +936,27 @@ impl StrainArena {
 
     /// Ensures there is room for at least one new strain under `STRAIN_CAP`, pruning if needed.
     fn ensure_capacity(&mut self, tick: u64) -> Result<bool, &'static str> {
-        if self.strains.len() < STRAIN_CAP {
+        let cap = self.effective_cap();
+        let len = self.strains.len();
+        if len < cap {
             return Ok(true);
         }
+        let cur_policy = self.policy_snapshot();
+        if self.has_unpruned_extinct == Some(false)
+            && self.clean_prune_clean
+            && self.clean_prune_len == len
+            && self.clean_prune_policy == cur_policy
+        {
+            return Ok(false);
+        }
         if self.has_unpruned_extinct == Some(false) && self.matches_clean_prune_snapshot() {
+            self.clean_prune_clean = true;
+            self.clean_prune_len = len;
+            self.clean_prune_policy = cur_policy;
             return Ok(false);
         }
         self.try_prune_coalescent(tick)?;
-        Ok(self.strains.len() < STRAIN_CAP)
+        Ok(self.strains.len() < cap)
     }
 
     /// Inserts a newly excised root strain (`parent_id == 0`), enforcing `STRAIN_CAP`.
@@ -557,19 +977,19 @@ impl StrainArena {
             .checked_add(1)
             .ok_or("strain spawn counter overflow")?;
         if !self.ensure_capacity(tick)? {
-            self.record_capacity_refusal(tick, 1);
+            self.record_capacity_refusal(tick, 1, true);
             return Ok(None);
         }
         let Some(id) = self.alloc_id() else {
-            self.record_capacity_refusal(tick, 1);
+            self.record_capacity_refusal(tick, 1, false);
             return Ok(None);
         };
         let strain = MobileStrain::new_excised(id, tick, key, neutral_seq, cargo);
         self.strains.insert(id, strain);
         self.peak_arena_occupancy = self.peak_arena_occupancy.max(self.strains.len());
         self.total_spawned = next_spawned;
+        self.invalidate_clean_prune_cache();
         self.has_unpruned_extinct = Some(true);
-        self.clean_prune_snapshot = None;
         Ok(Some(id))
     }
 
@@ -616,8 +1036,8 @@ impl StrainArena {
         self.strains.insert(id, strain);
         self.peak_arena_occupancy = self.peak_arena_occupancy.max(self.strains.len());
         self.total_spawned = next_spawned;
+        self.invalidate_clean_prune_cache();
         self.has_unpruned_extinct = Some(true);
-        self.clean_prune_snapshot = None;
         Ok(id)
     }
 
@@ -632,8 +1052,10 @@ impl StrainArena {
         payload_enabled: bool,
         package_prob: f64,
         sub_salt: u64,
-    ) -> Option<(MobileStrain, u32, u32, [Option<GeneLocus>; 2])> {
-        let parent = self.strains.get(&parent_id)?.clone();
+    ) -> MutationPrep {
+        let Some(parent) = self.strains.get(&parent_id).cloned() else {
+            return MutationPrep::MissingParent;
+        };
 
         let p_bit = if !parent.mut_rate.is_finite() || parent.mut_rate <= 0.0 {
             0.0
@@ -669,9 +1091,9 @@ impl StrainArena {
         }
 
         if k_key == 0 && k_neu == 0 && !packaged_new {
-            return None;
+            return MutationPrep::Unchanged;
         }
-        Some((parent, k_key, k_neu, cargo))
+        MutationPrep::Mutated(parent, k_key, k_neu, cargo)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -746,7 +1168,7 @@ impl StrainArena {
         package_prob: f64,
         sub_salt: u64,
     ) -> Result<u32, &'static str> {
-        let Some((parent, k_key, k_neu, cargo)) = self.prepare_mutation_outcome(
+        let (parent, k_key, k_neu, cargo) = match self.prepare_mutation_outcome(
             seed,
             tick,
             host_id,
@@ -755,8 +1177,13 @@ impl StrainArena {
             payload_enabled,
             package_prob,
             sub_salt,
-        ) else {
-            return Ok(parent_id);
+        ) {
+            MutationPrep::MissingParent => return Ok(parent_id),
+            MutationPrep::Unchanged => {
+                self.unchanged_mutation_draws = self.unchanged_mutation_draws.saturating_add(1);
+                return Ok(parent_id);
+            }
+            MutationPrep::Mutated(parent, k_key, k_neu, cargo) => (parent, k_key, k_neu, cargo),
         };
 
         let next_spawned = self
@@ -764,11 +1191,11 @@ impl StrainArena {
             .checked_add(1)
             .ok_or("strain spawn counter overflow")?;
         if !self.ensure_capacity(tick)? {
-            self.record_capacity_refusal(tick, 2);
+            self.record_capacity_refusal(tick, 2, true);
             return Ok(parent_id);
         }
         let Some(new_id) = self.alloc_id() else {
-            self.record_capacity_refusal(tick, 2);
+            self.record_capacity_refusal(tick, 2, false);
             return Ok(parent_id);
         };
 
@@ -786,8 +1213,9 @@ impl StrainArena {
         self.strains.insert(new_id, daughter);
         self.peak_arena_occupancy = self.peak_arena_occupancy.max(self.strains.len());
         self.total_spawned = next_spawned;
+        self.accepted_changed_daughters = self.accepted_changed_daughters.saturating_add(1);
+        self.invalidate_clean_prune_cache();
         self.has_unpruned_extinct = Some(true);
-        self.clean_prune_snapshot = None;
         Ok(new_id)
     }
 
@@ -830,11 +1258,16 @@ impl StrainArena {
     #[inline]
     pub fn add_field_mass(&mut self, id: u32, delta: i64) {
         if let Some(s) = self.strains.get_mut(&id) {
-            let was_extant = s.is_extant();
+            let was_host = s.active_hosts > 0;
+            let was_field = s.field_mass > 0;
+            let was_extant = was_host || was_field;
             s.field_mass = s.field_mass.saturating_add(delta).max(0);
-            let now_extant = s.is_extant();
+            let now_field = s.field_mass > 0;
+            let now_extant = was_host || now_field;
+            self.adjust_extant_category(was_host, was_field, was_host, now_field);
             if was_extant != now_extant {
                 self.clean_prune_snapshot = None;
+                self.clear_clean_prune_shortcut();
             }
             if was_extant && !now_extant {
                 self.has_unpruned_extinct = Some(true);
@@ -845,17 +1278,32 @@ impl StrainArena {
     #[inline]
     pub(crate) fn restore_field_mass_raw(&mut self, id: u32, old_mass: i64) {
         if let Some(s) = self.strains.get_mut(&id) {
+            let was_host = s.active_hosts > 0;
+            let was_field = s.field_mass > 0;
+            let was_extant = was_host || was_field;
             s.field_mass = old_mass;
+            let now_field = s.field_mass > 0;
+            let now_extant = was_host || now_field;
+            self.adjust_extant_category(was_host, was_field, was_host, now_field);
+            if was_extant != now_extant {
+                self.invalidate_clean_prune_cache();
+            }
         }
     }
 
     #[inline]
     pub fn inc_active_hosts(&mut self, id: u32) {
         if let Some(s) = self.strains.get_mut(&id) {
-            let was_extant = s.is_extant();
+            let was_host = s.active_hosts > 0;
+            let was_field = s.field_mass > 0;
+            let was_extant = was_host || was_field;
             s.active_hosts = s.active_hosts.saturating_add(1);
-            if !was_extant && s.is_extant() {
+            let now_host = s.active_hosts > 0;
+            let now_extant = now_host || was_field;
+            self.adjust_extant_category(was_host, was_field, now_host, was_field);
+            if !was_extant && now_extant {
                 self.clean_prune_snapshot = None;
+                self.clear_clean_prune_shortcut();
             }
         }
     }
@@ -863,11 +1311,16 @@ impl StrainArena {
     #[inline]
     pub fn dec_active_hosts(&mut self, id: u32) {
         if let Some(s) = self.strains.get_mut(&id) {
-            let was_extant = s.is_extant();
+            let was_host = s.active_hosts > 0;
+            let was_field = s.field_mass > 0;
+            let was_extant = was_host || was_field;
             s.active_hosts = s.active_hosts.saturating_sub(1);
-            let now_extant = s.is_extant();
+            let now_host = s.active_hosts > 0;
+            let now_extant = now_host || was_field;
+            self.adjust_extant_category(was_host, was_field, now_host, was_field);
             if was_extant != now_extant {
                 self.clean_prune_snapshot = None;
+                self.clear_clean_prune_shortcut();
             }
             if was_extant && !now_extant {
                 self.has_unpruned_extinct = Some(true);
@@ -887,18 +1340,32 @@ impl StrainArena {
     pub fn try_prune_coalescent(&mut self, tick: u64) -> Result<usize, &'static str> {
         let n = self.strains.len();
         if n == 0 {
+            self.invalidate_clean_prune_cache();
             self.has_unpruned_extinct = Some(true);
-            self.clean_prune_snapshot = None;
+            self.cached_host_only = 0;
+            self.cached_field_only = 0;
+            self.cached_both = 0;
+            self.category_counts_valid = true;
             return Ok(0);
         }
-        if n >= STRAIN_CAP
-            && self.has_unpruned_extinct == Some(false)
-            && self.matches_clean_prune_snapshot()
-        {
-            return Ok(0);
+        let cap = self.effective_cap();
+        let phase2_thresh = self.effective_phase2_threshold();
+        let cur_policy = self.policy_snapshot();
+        if n >= cap && self.has_unpruned_extinct == Some(false) {
+            if self.matches_clean_prune_snapshot() {
+                self.clean_prune_clean = true;
+                self.clean_prune_len = n;
+                self.clean_prune_policy = cur_policy;
+                return Ok(0);
+            }
+            self.clear_clean_prune_shortcut();
         }
 
-        let topo = CoalescentTopo::from_strains(&self.strains);
+        let topo = CoalescentTopo::from_strains(&self.strains, phase2_thresh);
+        self.cached_host_only = topo.extant_host_only;
+        self.cached_field_only = topo.extant_field_only;
+        self.cached_both = topo.extant_both;
+        self.category_counts_valid = true;
         let ids = topo.ids;
         let parent_ids = topo.parent_ids;
         let extant = topo.extant;
@@ -907,7 +1374,7 @@ impl StrainArena {
         let live_branches = topo.live_branches;
         let phase1_count = topo.phase1_count;
         let after_phase1 = n - phase1_count;
-        let (is_linear, any_linear, phase2_count) = if after_phase1 > STRAIN_CAP / 2 {
+        let (is_linear, any_linear, phase2_count) = if after_phase1 > phase2_thresh {
             let mut lin = vec![false; n];
             let mut any_lin = false;
             let mut p2_cnt = 0usize;
@@ -941,7 +1408,7 @@ impl StrainArena {
 
         // Phase 2: If still above half capacity, splice out non-branching extinct chain nodes
         // (`!is_extant && live_branches == 1`) while keeping all extant + branching MRCAs (`>= 2`).
-        if after_phase1 > STRAIN_CAP / 2 && any_linear {
+        if after_phase1 > phase2_thresh && any_linear {
             let resolve = |start_pi: usize| -> u32 {
                 let mut ci = start_pi;
                 let mut steps = 0usize;
@@ -983,11 +1450,22 @@ impl StrainArena {
 
         debug_assert_eq!(pruned, total_to_prune);
         self.total_pruned = next_total_pruned;
-        if self.strains.len() < STRAIN_CAP {
+        if self.strains.len() < cap {
             self.has_unpruned_extinct = Some(true);
             self.clean_prune_snapshot = None;
+            self.clear_clean_prune_shortcut();
         } else {
+            let linear_retained = if after_phase1 > phase2_thresh {
+                0
+            } else {
+                (0..n).filter(|&i| !extant[i] && live_branches[i] == 1).count()
+            };
             self.has_unpruned_extinct = Some(false);
+            self.clean_prune_clean = true;
+            self.clean_prune_len = self.strains.len();
+            self.clean_prune_policy = cur_policy;
+            self.cached_linear_extinct_retained = linear_retained;
+            self.cached_linear_valid = true;
             self.clean_prune_snapshot = Some(
                 self.strains
                     .iter()
@@ -1094,6 +1572,7 @@ pub(crate) trait StrainArenaAccess {
     fn access_add_field_mass(&mut self, id: u32, delta: i64);
     fn access_inc_active_hosts(&mut self, id: u32);
     fn access_dec_active_hosts(&mut self, id: u32);
+    fn access_record_refused_mass(&mut self, mass_umol: u64);
     fn snapshot_arena(&self) -> StrainArena;
     fn restore_arena(&mut self, snap: StrainArena);
 }
@@ -1142,6 +1621,11 @@ impl StrainArenaAccess for StrainArena {
     #[inline]
     fn access_dec_active_hosts(&mut self, id: u32) {
         StrainArena::dec_active_hosts(self, id);
+    }
+
+    #[inline]
+    fn access_record_refused_mass(&mut self, mass_umol: u64) {
+        StrainArena::record_refused_mass(self, mass_umol);
     }
 
     #[inline]
@@ -1366,6 +1850,11 @@ impl<'a> PruneSession<'a> {
         }
     }
 
+    #[inline]
+    pub fn arena_ref(&self) -> &StrainArena {
+        self.arena
+    }
+
     /// Commits any deferred clean-prune snapshot state once and closes the session.
     pub fn finish(mut self) {
         self.sync_clean_snapshot();
@@ -1380,24 +1869,37 @@ impl<'a> PruneSession<'a> {
 
     #[inline]
     fn check_clean_at_cap(&mut self) -> bool {
+        let cur_policy = self.arena.policy_snapshot();
         if !self.snapshot_verified {
+            let len = self.arena.strains.len();
             self.clean_at_cap = self.arena.has_unpruned_extinct == Some(false)
                 && self.arena.matches_clean_prune_snapshot();
+            if self.clean_at_cap {
+                self.arena.clean_prune_clean = true;
+                self.arena.clean_prune_len = len;
+                self.arena.clean_prune_policy = cur_policy;
+            } else {
+                self.arena.clear_clean_prune_shortcut();
+            }
             self.snapshot_verified = true;
+        } else if self.clean_at_cap && self.arena.clean_prune_policy != cur_policy {
+            self.clean_at_cap = false;
+            self.arena.clear_clean_prune_shortcut();
         }
         self.clean_at_cap
     }
 
     #[inline]
     fn ensure_capacity(&mut self, tick: u64) -> Result<bool, &'static str> {
-        if self.arena.strains.len() < STRAIN_CAP {
+        let cap = self.arena.effective_cap();
+        if self.arena.strains.len() < cap {
             return Ok(true);
         }
         if self.check_clean_at_cap() {
             return Ok(false);
         }
         self.try_prune_coalescent(tick)?;
-        Ok(self.arena.strains.len() < STRAIN_CAP)
+        Ok(self.arena.strains.len() < cap)
     }
 
     #[inline]
@@ -1407,6 +1909,7 @@ impl<'a> PruneSession<'a> {
         }
         self.dirty_state = true;
         self.clean_at_cap = false;
+        self.arena.clear_clean_prune_shortcut();
         self.snapshot_verified = true;
         if was_extant && !now_extant {
             self.unpruned_extinct_possible = Some(true);
@@ -1422,6 +1925,7 @@ impl<'a> PruneSession<'a> {
     fn mark_insert(&mut self, id: u32, raw_parent_id: u32) {
         self.dirty_state = true;
         self.clean_at_cap = false;
+        self.arena.clear_clean_prune_shortcut();
         self.snapshot_verified = true;
         self.unpruned_extinct_possible = Some(true);
         if let Some(f) = self.forest.as_mut() {
@@ -1433,11 +1937,23 @@ impl<'a> PruneSession<'a> {
         if !self.dirty_state {
             return;
         }
-        if self.arena.strains.len() < STRAIN_CAP {
+        let cap = self.arena.effective_cap();
+        let cur_policy = self.arena.policy_snapshot();
+        if self.arena.strains.len() < cap {
             self.arena.has_unpruned_extinct = Some(true);
             self.arena.clean_prune_snapshot = None;
+            self.arena.clear_clean_prune_shortcut();
         } else if self.clean_at_cap {
             self.arena.has_unpruned_extinct = Some(false);
+            self.arena.clean_prune_clean = true;
+            self.arena.clean_prune_len = self.arena.strains.len();
+            self.arena.clean_prune_policy = cur_policy;
+            if let Some(ref f) = self.forest {
+                if !f.out_of_order {
+                    self.arena.cached_linear_extinct_retained = f.phase2_linear_candidates.len();
+                    self.arena.cached_linear_valid = true;
+                }
+            }
             self.arena.clean_prune_snapshot = Some(
                 self.arena
                     .strains
@@ -1448,6 +1964,7 @@ impl<'a> PruneSession<'a> {
         } else {
             self.arena.has_unpruned_extinct = self.unpruned_extinct_possible;
             self.arena.clean_prune_snapshot = None;
+            self.arena.clear_clean_prune_shortcut();
         }
         self.dirty_state = false;
     }
@@ -1456,8 +1973,12 @@ impl<'a> PruneSession<'a> {
     pub fn try_prune_coalescent(&mut self, tick: u64) -> Result<usize, &'static str> {
         let n = self.arena.strains.len();
         if n == 0 {
+            self.arena.invalidate_clean_prune_cache();
             self.arena.has_unpruned_extinct = Some(true);
-            self.arena.clean_prune_snapshot = None;
+            self.arena.cached_host_only = 0;
+            self.arena.cached_field_only = 0;
+            self.arena.cached_both = 0;
+            self.arena.category_counts_valid = true;
             self.forest = None;
             self.clean_at_cap = false;
             self.snapshot_verified = true;
@@ -1465,16 +1986,24 @@ impl<'a> PruneSession<'a> {
             self.unpruned_extinct_possible = Some(true);
             return Ok(0);
         }
-        if n >= STRAIN_CAP && self.check_clean_at_cap() {
+        let cap = self.arena.effective_cap();
+        let phase2_thresh = self.arena.effective_phase2_threshold();
+        if n >= cap && self.check_clean_at_cap() {
             return Ok(0);
         }
 
         if self.forest.is_none() {
             self.forest = Some(ForestIndex::build(&self.arena.strains));
         }
+        if !self.arena.category_counts_valid {
+            self.arena.refresh_category_counts();
+        }
         if self.forest.as_ref().is_some_and(|f| f.out_of_order) {
             let pruned = self.arena.try_prune_coalescent(tick)?;
-            self.clean_at_cap = self.arena.strains.len() >= STRAIN_CAP;
+            self.clean_at_cap = self.arena.strains.len() >= cap;
+            if !self.clean_at_cap {
+                self.arena.clear_clean_prune_shortcut();
+            }
             self.snapshot_verified = true;
             self.dirty_state = false;
             self.unpruned_extinct_possible = if self.clean_at_cap {
@@ -1489,7 +2018,7 @@ impl<'a> PruneSession<'a> {
         let phase1_count = forest.phase1_candidates.len();
         let after_phase1 = n - phase1_count;
         let do_phase2 =
-            after_phase1 > STRAIN_CAP / 2 && !forest.phase2_linear_candidates.is_empty();
+            after_phase1 > phase2_thresh && !forest.phase2_linear_candidates.is_empty();
         let phase2_count = if do_phase2 {
             forest.phase2_linear_candidates.len()
         } else {
@@ -1574,11 +2103,17 @@ impl<'a> PruneSession<'a> {
 
         debug_assert_eq!(pruned, total_to_prune);
         self.arena.total_pruned = next_total_pruned;
-        if self.arena.strains.len() < STRAIN_CAP {
+        if self.arena.strains.len() < cap {
             self.clean_at_cap = false;
+            self.arena.clear_clean_prune_shortcut();
             self.unpruned_extinct_possible = Some(true);
         } else {
             self.clean_at_cap = true;
+            self.arena.clean_prune_clean = true;
+            self.arena.clean_prune_len = self.arena.strains.len();
+            self.arena.clean_prune_policy = self.arena.policy_snapshot();
+            self.arena.cached_linear_extinct_retained = forest.phase2_linear_candidates.len();
+            self.arena.cached_linear_valid = true;
             self.unpruned_extinct_possible = Some(false);
         }
         self.snapshot_verified = true;
@@ -1599,11 +2134,11 @@ impl<'a> PruneSession<'a> {
             .checked_add(1)
             .ok_or("strain spawn counter overflow")?;
         if !self.ensure_capacity(tick)? {
-            self.arena.record_capacity_refusal(tick, 1);
+            self.arena.record_capacity_refusal(tick, 1, true);
             return Ok(None);
         }
         let Some(id) = self.arena.alloc_id() else {
-            self.arena.record_capacity_refusal(tick, 1);
+            self.arena.record_capacity_refusal(tick, 1, false);
             return Ok(None);
         };
         let strain = MobileStrain::new_excised(id, tick, key, neutral_seq, cargo);
@@ -1629,7 +2164,7 @@ impl<'a> PruneSession<'a> {
         package_prob: f64,
         sub_salt: u64,
     ) -> Result<u32, &'static str> {
-        let Some((parent, k_key, k_neu, cargo)) = self.arena.prepare_mutation_outcome(
+        let (parent, k_key, k_neu, cargo) = match self.arena.prepare_mutation_outcome(
             seed,
             tick,
             host_id,
@@ -1638,8 +2173,14 @@ impl<'a> PruneSession<'a> {
             payload_enabled,
             package_prob,
             sub_salt,
-        ) else {
-            return Ok(parent_id);
+        ) {
+            MutationPrep::MissingParent => return Ok(parent_id),
+            MutationPrep::Unchanged => {
+                self.arena.unchanged_mutation_draws =
+                    self.arena.unchanged_mutation_draws.saturating_add(1);
+                return Ok(parent_id);
+            }
+            MutationPrep::Mutated(parent, k_key, k_neu, cargo) => (parent, k_key, k_neu, cargo),
         };
         let next_spawned = self
             .arena
@@ -1647,11 +2188,11 @@ impl<'a> PruneSession<'a> {
             .checked_add(1)
             .ok_or("strain spawn counter overflow")?;
         if !self.ensure_capacity(tick)? {
-            self.arena.record_capacity_refusal(tick, 2);
+            self.arena.record_capacity_refusal(tick, 2, true);
             return Ok(parent_id);
         }
         let Some(new_id) = self.arena.alloc_id() else {
-            self.arena.record_capacity_refusal(tick, 2);
+            self.arena.record_capacity_refusal(tick, 2, false);
             return Ok(parent_id);
         };
         let daughter = StrainArena::build_daughter_strain(
@@ -1671,6 +2212,8 @@ impl<'a> PruneSession<'a> {
             .peak_arena_occupancy
             .max(self.arena.strains.len());
         self.arena.total_spawned = next_spawned;
+        self.arena.accepted_changed_daughters =
+            self.arena.accepted_changed_daughters.saturating_add(1);
         self.mark_insert(new_id, parent.id);
         Ok(new_id)
     }
@@ -1678,9 +2221,14 @@ impl<'a> PruneSession<'a> {
     #[inline]
     pub fn add_field_mass(&mut self, id: u32, delta: i64) {
         if let Some(s) = self.arena.strains.get_mut(&id) {
-            let was_extant = s.is_extant();
+            let was_host = s.active_hosts > 0;
+            let was_field = s.field_mass > 0;
+            let was_extant = was_host || was_field;
             s.field_mass = s.field_mass.saturating_add(delta).max(0);
-            let now_extant = s.is_extant();
+            let now_field = s.field_mass > 0;
+            let now_extant = was_host || now_field;
+            self.arena
+                .adjust_extant_category(was_host, was_field, was_host, now_field);
             self.mark_extant_transition(id, was_extant, now_extant);
         }
     }
@@ -1688,9 +2236,14 @@ impl<'a> PruneSession<'a> {
     #[inline]
     pub fn inc_active_hosts(&mut self, id: u32) {
         if let Some(s) = self.arena.strains.get_mut(&id) {
-            let was_extant = s.is_extant();
+            let was_host = s.active_hosts > 0;
+            let was_field = s.field_mass > 0;
+            let was_extant = was_host || was_field;
             s.active_hosts = s.active_hosts.saturating_add(1);
-            let now_extant = s.is_extant();
+            let now_host = s.active_hosts > 0;
+            let now_extant = now_host || was_field;
+            self.arena
+                .adjust_extant_category(was_host, was_field, now_host, was_field);
             self.mark_extant_transition(id, was_extant, now_extant);
         }
     }
@@ -1698,9 +2251,14 @@ impl<'a> PruneSession<'a> {
     #[inline]
     pub fn dec_active_hosts(&mut self, id: u32) {
         if let Some(s) = self.arena.strains.get_mut(&id) {
-            let was_extant = s.is_extant();
+            let was_host = s.active_hosts > 0;
+            let was_field = s.field_mass > 0;
+            let was_extant = was_host || was_field;
             s.active_hosts = s.active_hosts.saturating_sub(1);
-            let now_extant = s.is_extant();
+            let now_host = s.active_hosts > 0;
+            let now_extant = now_host || was_field;
+            self.arena
+                .adjust_extant_category(was_host, was_field, now_host, was_field);
             self.mark_extant_transition(id, was_extant, now_extant);
         }
     }
@@ -1761,6 +2319,11 @@ impl StrainArenaAccess for PruneSession<'_> {
     }
 
     #[inline]
+    fn access_record_refused_mass(&mut self, mass_umol: u64) {
+        self.arena.record_refused_mass(mass_umol);
+    }
+
+    #[inline]
     fn snapshot_arena(&self) -> StrainArena {
         self.arena.clone()
     }
@@ -1773,5 +2336,109 @@ impl StrainArenaAccess for PruneSession<'_> {
         self.clean_at_cap = false;
         self.dirty_state = false;
         self.unpruned_extinct_possible = self.arena.has_unpruned_extinct_cached();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_validation_and_64_64_to_64_63_linear_refusal_cache_parity() {
+        let mut bad = StrainArena::new();
+        assert!(bad.try_set_diagnostic_cap_overrides(63, 0).is_err());
+        assert!(bad.try_set_diagnostic_cap_overrides(64, 65).is_err());
+        assert!(bad.try_set_diagnostic_cap_overrides(64, 64).is_ok());
+        assert_eq!(bad.effective_cap(), 64);
+        assert_eq!(bad.effective_phase2_threshold(), 64);
+
+        let build_filled_arena = || -> StrainArena {
+            let mut a = StrainArena::new();
+            a.try_set_diagnostic_cap_overrides(64, 64).unwrap();
+            let g = Genome::default();
+            // Strain 1: extinct linear ancestor with 1 extant child (strain 2).
+            let s1 = a.try_insert_excised(1, 0x1001, 0x2001, [None, None]).unwrap().unwrap();
+            a.inc_active_hosts(s1);
+            let s2 = a
+                .try_mutate_daughter(9, 2, 1, s1, &g, false, 0.0, 1)
+                .unwrap();
+            if s2 == s1 {
+                let mut custom = MobileStrain::new_excised(0, 2, 0x1002, 0x2002, [None, None]);
+                custom.parent_id = s1;
+                let s2_id = a.insert_custom(custom).unwrap();
+                a.inc_active_hosts(s2_id);
+            } else {
+                a.inc_active_hosts(s2);
+            }
+            a.dec_active_hosts(s1);
+            for k in 2..64usize {
+                let id = a
+                    .try_insert_excised(3 + k as u64, 0x3000 + k as u64, 0x4000 + k as u64, [None, None])
+                    .unwrap()
+                    .unwrap();
+                a.inc_active_hosts(id);
+            }
+            assert_eq!(a.active_count(), 64);
+            let occ = a.occupancy_breakdown();
+            assert_eq!(occ.extant, 63);
+            assert_eq!(occ.linear_extinct_retained, 1);
+            assert_eq!(occ.mrca_extinct, 0);
+            assert_eq!(occ.removable_extinct, 0);
+            a
+        };
+
+        // 1) Direct StrainArena at 64/64 -> refusal reports linear=1, mrca=0 -> then 64/63 admits #65.
+        let mut a = build_filled_arena();
+        assert_eq!(a.try_insert_excised(100, 0x9001, 0xA001, [None, None]).unwrap(), None);
+        assert_eq!(a.last_refusal_linear_extinct_retained, 1);
+        assert_eq!(a.last_refusal_mrca_extinct, 0);
+        // Repeat refusal hits clean-at-cap O(1) path and must report identical breakdown.
+        assert_eq!(a.try_insert_excised(101, 0x9002, 0xA002, [None, None]).unwrap(), None);
+        assert_eq!(a.last_refusal_linear_extinct_retained, 1);
+        assert_eq!(a.last_refusal_mrca_extinct, 0);
+
+        let mut cold_copy = a.clone();
+        cold_copy
+            .restore_policy(StrainArenaPolicy {
+                diagnostic_cap_override: 64,
+                diagnostic_phase2_threshold_override: 63,
+            })
+            .unwrap();
+        a.try_set_diagnostic_cap_overrides(64, 63).unwrap();
+
+        let id_warm = a
+            .try_insert_excised(102, 0x9003, 0xA003, [None, None])
+            .unwrap()
+            .expect("lowering phase2 threshold from 64 to 63 must splice linear ancestor");
+        let id_cold = cold_copy
+            .try_insert_excised(102, 0x9003, 0xA003, [None, None])
+            .unwrap()
+            .expect("restored 64/63 copy must admit new strain");
+        assert_eq!(id_warm, 65);
+        assert_eq!(id_warm, id_cold);
+        assert_eq!(a.strains(), cold_copy.strains());
+
+        // 2) Same exact scenario through PruneSession!
+        let mut b = build_filled_arena();
+        {
+            let mut ses = PruneSession::new(&mut b);
+            assert_eq!(ses.try_insert_excised(100, 0x9001, 0xA001, [None, None]).unwrap(), None);
+            assert_eq!(ses.try_insert_excised(101, 0x9002, 0xA002, [None, None]).unwrap(), None);
+            ses.finish();
+        }
+        assert_eq!(b.last_refusal_linear_extinct_retained, 1);
+        assert_eq!(b.last_refusal_mrca_extinct, 0);
+        b.try_set_diagnostic_cap_overrides(64, 63).unwrap();
+        let id_ses = {
+            let mut ses = PruneSession::new(&mut b);
+            let id = ses
+                .try_insert_excised(102, 0x9003, 0xA003, [None, None])
+                .unwrap()
+                .expect("PruneSession after 64->63 threshold change must splice linear ancestor");
+            ses.finish();
+            id
+        };
+        assert_eq!(id_ses, 65);
+        assert_eq!(b.strains(), cold_copy.strains());
     }
 }

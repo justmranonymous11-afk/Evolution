@@ -1951,6 +1951,7 @@ fn step_host_state_inner<A: StrainArenaAccess>(
                     }
                 }
                 let burst_umol = inf.load_umol;
+                let prev_mut_ref = arena.arena().mutation_capacity_refusals;
                 let daughter_id = arena.access_mutate_daughter(
                     seed,
                     tick,
@@ -1961,6 +1962,10 @@ fn step_host_state_inner<A: StrainArenaAccess>(
                     DEFAULT_PACKAGE_PROB,
                     0x3000u64.wrapping_add((slot_idx as u64) * 512),
                 )?;
+                if arena.arena().mutation_capacity_refusals > prev_mut_ref && burst_umol >= 4 {
+                    let refused_share = ((i128::from(burst_umol) * 3) / 10).max(1) as u64;
+                    arena.access_record_refused_mass(refused_share);
+                }
                 if daughter_id != inf.strain_id && burst_umol >= 4 {
                     let mut_share = ((i128::from(burst_umol) * 3) / 10).max(1) as i64;
                     let parent_share = burst_umol - mut_share;
@@ -2203,7 +2208,8 @@ fn step_host_state_inner<A: StrainArenaAccess>(
                         0x3C00u64.wrapping_add((slot_idx as u64) * 31),
                     );
                     let out_strain_id = if u_mut < 0.25 {
-                        arena.access_mutate_daughter(
+                        let prev_mut_ref = arena.arena().mutation_capacity_refusals;
+                        let daughter_id = arena.access_mutate_daughter(
                             seed,
                             tick,
                             host.host_id,
@@ -2212,7 +2218,11 @@ fn step_host_state_inner<A: StrainArenaAccess>(
                             payload_on,
                             DEFAULT_PACKAGE_PROB,
                             0x4000u64.wrapping_add((slot_idx as u64) * 512),
-                        )?
+                        )?;
+                        if arena.arena().mutation_capacity_refusals > prev_mut_ref {
+                            arena.access_record_refused_mass(shed.max(0) as u64);
+                        }
+                        daughter_id
                     } else {
                         inf.strain_id
                     };

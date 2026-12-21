@@ -1,5 +1,6 @@
 mod ablations;
 mod bench;
+mod bench_r2b;
 mod mutation_harness;
 
 use anyhow::{ensure, Context, Result};
@@ -43,6 +44,12 @@ enum Mode {
     Mechanisms,
     Ablations,
     SaturationBench,
+    #[command(name = "saturation-bench-r2b")]
+    SaturationBenchR2b,
+    #[command(name = "profile-r2b")]
+    ProfileR2b,
+    #[command(name = "viral-refusal-bench")]
+    ViralRefusalBench,
     #[command(name = "profile-8t")]
     Profile8t,
     #[command(name = "converge-legged")]
@@ -265,6 +272,10 @@ enum Mode {
         use_funded_target_slew: Option<bool>,
         #[arg(long)]
         save_ckpt: Option<PathBuf>,
+        #[arg(long)]
+        diagnostic_strain_cap: Option<usize>,
+        #[arg(long)]
+        diagnostic_phase2_threshold: Option<usize>,
     },
     /// Run exact standalone 60,000-tick Gate 2C viral coevolution immune twins on a checkpoint.
     ViralFork {
@@ -1027,7 +1038,7 @@ fn run_viral_2c_inner(
 
 fn clamp_patho_hijack_rates(w: &mut World, cap: f64) {
     let cap_f32 = cap as f32;
-    for strain in w.patho.arena.strains.values_mut() {
+    for strain in w.patho.arena.strains_mut_invalidate().values_mut() {
         if strain.hijack_rate > cap_f32 {
             strain.hijack_rate = cap_f32;
         }
@@ -1186,7 +1197,7 @@ fn run_viral_2c_inner_ext(
                             val_map.insert("total_bursts".to_string(), json!(fork.patho.total_bursts));
                             val_map.insert("total_deaths_lysis".to_string(), json!(fork.patho.total_deaths_lysis));
                             val_map.insert("total_deaths_autoimmune".to_string(), json!(fork.patho.total_deaths_autoimmune));
-                            val_map.insert("arena_capacity_audit".to_string(), arena_capacity_audit(&fork.patho.arena));
+                            val_map.insert("arena_capacity_audit".to_string(), arena_capacity_audit(&fork));
                             val_map.insert("omega_summary".to_string(), json!(omega));
                             val_map.insert("lineage_substitutions".to_string(), json!(lineage_subs));
                             val_map.insert("atomic_drift".to_string(), json!(drift(&fork)));
@@ -1243,7 +1254,7 @@ fn run_viral_2c_inner_ext(
         "on_field_updates": on_field_updates,
         "off_host_updates": off_host_updates,
         "off_field_updates": off_field_updates,
-        "base_arena_capacity_audit": arena_capacity_audit(&seed_template.patho.arena),
+        "base_arena_capacity_audit": arena_capacity_audit(&seed_template),
         "immune_on": results["immune_on"],
         "immune_off": results["immune_off"]
     });
@@ -2173,11 +2184,15 @@ fn run_diag_swim(ckpt: &Path, out_path: Option<&Path>) -> Result<()> {
     let mut cohort_rows: Vec<sim_life::SwimDiagRow> = Vec::new();
     for &idx in &cohort_idx {
         if let Some(o) = w.life.organisms.get(idx) {
-            cohort_rows.extend(sim_life::diag_swim_probe(
+            cohort_rows.extend(sim_life::diag_swim_probe_r2(
                 &format!("cohort_{}", o.id),
                 o,
                 &AMPS,
                 w.seed,
+                w.life.use_prepaid_stroke_escrow,
+                w.life.disable_fixed_rollout_candidates,
+                w.life.use_settled_interoception,
+                w.life.use_funded_target_slew,
             ));
         }
     }
@@ -2185,11 +2200,15 @@ fn run_diag_swim(ckpt: &Path, out_path: Option<&Path>) -> Result<()> {
     let mut canonical_rows: Vec<sim_life::SwimDiagRow> = Vec::new();
     for n in [3usize, 5, 8] {
         let c_org = sim_life::canonical_anguilliform_swimmer(n);
-        canonical_rows.extend(sim_life::diag_swim_probe(
+        canonical_rows.extend(sim_life::diag_swim_probe_r2(
             &format!("canonical_anguilliform_{n}"),
             &c_org,
             &AMPS,
             w.seed,
+            w.life.use_prepaid_stroke_escrow,
+            w.life.disable_fixed_rollout_candidates,
+            w.life.use_settled_interoception,
+            w.life.use_funded_target_slew,
         ));
     }
 
@@ -2223,6 +2242,7 @@ fn run_diag_swim(ckpt: &Path, out_path: Option<&Path>) -> Result<()> {
                 })
                 .collect();
             let v_ratios: Vec<f64> = sub.iter().map(|r| r.v_ratio).collect();
+            let net_v_ratios: Vec<f64> = sub.iter().map(|r| r.net_disp_v_ratio).collect();
             let disp_1t: Vec<f64> = sub.iter().map(|r| r.disp_1t_m).collect();
             let disp_256t: Vec<f64> = sub.iter().map(|r| r.disp_256t_m).collect();
             let funded_amp: Vec<f64> = sub.iter().map(|r| r.funded_amp_mean).collect();
@@ -2251,6 +2271,7 @@ fn run_diag_swim(ckpt: &Path, out_path: Option<&Path>) -> Result<()> {
                 json!({
                     "n": sub.len(),
                     "median_v_ratio": median_val(&v_ratios),
+                    "median_net_disp_v_ratio": median_val(&net_v_ratios),
                     "max_v_ratio": max_v,
                     "median_disp_1t_m": median_val(&disp_1t),
                     "mean_disp_1t_m": mean_d1,
@@ -2325,6 +2346,24 @@ fn main() -> Result<()> {
         Mode::SaturationBench => {
             let res = bench::run_saturation_bench()?;
             save(&args.out, "performance.json", &res)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Mode::SaturationBenchR2b => {
+            let res = bench_r2b::run_saturation_bench_r2b()?;
+            save(&args.out, "performance.json", &res)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Mode::ProfileR2b => {
+            let res = bench_r2b::run_profile_r2b()?;
+            save(&args.out, "profile_r2b.json", &res)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Mode::ViralRefusalBench => {
+            let res = bench_r2b::run_viral_refusal_bench()?;
+            save(&args.out, "viral_refusal_bench.json", &res)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
@@ -2527,9 +2566,9 @@ fn main() -> Result<()> {
                 "cell": o.cell,
                 "z": o.position[2],
             })).collect();
-            let (v_ratio, taxis_gain) = sim_life::taxis_assay(orgs, w.seed);
+            let taxis_suite = evaluate_world_taxis_suite(&w);
             let aa_census = anchor_adhesion_census_json(orgs, &w);
-            let out = json!({
+            let mut out = json!({
                 "checkpoint_format_version": unpacked.format_version,
                 "checkpoint_provenance_notes": unpacked.provenance_notes,
                 "zero_drift": w.ledger.totals() == w.initial,
@@ -2555,49 +2594,66 @@ fn main() -> Result<()> {
                 "mean_act0_abs": sum_act0_abs / n.max(1) as f64,
                 "mean_active_speed_ms": sum_speed / n.max(1) as f64,
                 "max_active_speed_ms": max_speed,
-                "taxis_assay": { "v_ratio": v_ratio, "taxis_gain": taxis_gain },
-                "buoyancy_depth_frac": {
-                    "lipid_n": lip_n,
-                    "lipid_mean_depth_frac": if lip_n > 0 { lip_z_sum / lip_n as f64 } else { -1.0 },
-                    "mineral_n": min_n,
-                    "mineral_mean_depth_frac": if min_n > 0 { min_z_sum / min_n as f64 } else { -1.0 },
+                "taxis_assay": {
+                    "v_ratio": taxis_suite.cadence4.v_ratio,
+                    "taxis_gain": taxis_suite.cadence4.taxis_gain,
+                    "top32_v_ratio": taxis_suite.top32.v_ratio,
+                    "top32_taxis_gain": taxis_suite.top32.taxis_gain,
                 },
-                "ocean_chem_wet": {
-                    "wet_cells": wet_o2.len(),
-                    "o2_min": wet_o2.first().copied().unwrap_or(0),
-                    "o2_med": wet_o2.get(wet_o2.len()/2).copied().unwrap_or(0),
-                    "o2_max": wet_o2.last().copied().unwrap_or(0),
-                    "h2s_min": wet_h2s.first().copied().unwrap_or(0),
-                    "h2s_med": wet_h2s.get(wet_h2s.len()/2).copied().unwrap_or(0),
-                    "h2s_max": wet_h2s.last().copied().unwrap_or(0),
-                },
-                "wet_h_above_bed": {
-                    "all_n": h_wet_all.len(),
-                    "all_p10": pct_h(&h_wet_all, 0.10),
-                    "all_p50": pct_h(&h_wet_all, 0.50),
-                    "all_p90": pct_h(&h_wet_all, 0.90),
-                    "het_n": h_wet_het.len(),
-                    "het_p10": pct_h(&h_wet_het, 0.10),
-                    "het_p50": pct_h(&h_wet_het, 0.50),
-                    "het_p90": pct_h(&h_wet_het, 0.90),
-                    "func_het_n": h_wet_func_het.len(),
-                    "func_het_p10": pct_h(&h_wet_func_het, 0.10),
-                    "func_het_p50": pct_h(&h_wet_func_het, 0.50),
-                    "func_het_p90": pct_h(&h_wet_func_het, 0.90),
-                },
-                "bed_detritus_ingested": w.life.bed_detritus_ingested,
-                "pelagic_detritus_ingested": w.life.pelagic_detritus_ingested,
-                "aggregates_count": w.life.aggregates.len(),
-                "cell_pom_total": cell_pom_total,
-                "bed_detritus_total": bed_det_total,
-                "cap_denied_births": w.life.cap_denied_births,
-                "spore_cap_denied": w.life.spore_cap_denied,
-                "detritus_budget": detritus_budget,
-                "cap_telemetry": cap_telemetry,
-                "arena_capacity_audit": arena_capacity_audit(&w.patho.arena),
-                "r2_audit": r2_world_audit_json(&w),
-                "top_motile_sample": top_sample,
+                "taxis_suite": taxis_suite.to_inspect_json(),
             });
+            if let Some(m) = out.as_object_mut() {
+                m.insert(
+                    "buoyancy_depth_frac".to_string(),
+                    json!({
+                        "lipid_n": lip_n,
+                        "lipid_mean_depth_frac": if lip_n > 0 { lip_z_sum / lip_n as f64 } else { -1.0 },
+                        "mineral_n": min_n,
+                        "mineral_mean_depth_frac": if min_n > 0 { min_z_sum / min_n as f64 } else { -1.0 },
+                    }),
+                );
+                m.insert(
+                    "ocean_chem_wet".to_string(),
+                    json!({
+                        "wet_cells": wet_o2.len(),
+                        "o2_min": wet_o2.first().copied().unwrap_or(0),
+                        "o2_med": wet_o2.get(wet_o2.len()/2).copied().unwrap_or(0),
+                        "o2_max": wet_o2.last().copied().unwrap_or(0),
+                        "h2s_min": wet_h2s.first().copied().unwrap_or(0),
+                        "h2s_med": wet_h2s.get(wet_h2s.len()/2).copied().unwrap_or(0),
+                        "h2s_max": wet_h2s.last().copied().unwrap_or(0),
+                    }),
+                );
+                m.insert(
+                    "wet_h_above_bed".to_string(),
+                    json!({
+                        "all_n": h_wet_all.len(),
+                        "all_p10": pct_h(&h_wet_all, 0.10),
+                        "all_p50": pct_h(&h_wet_all, 0.50),
+                        "all_p90": pct_h(&h_wet_all, 0.90),
+                        "het_n": h_wet_het.len(),
+                        "het_p10": pct_h(&h_wet_het, 0.10),
+                        "het_p50": pct_h(&h_wet_het, 0.50),
+                        "het_p90": pct_h(&h_wet_het, 0.90),
+                        "func_het_n": h_wet_func_het.len(),
+                        "func_het_p10": pct_h(&h_wet_func_het, 0.10),
+                        "func_het_p50": pct_h(&h_wet_func_het, 0.50),
+                        "func_het_p90": pct_h(&h_wet_func_het, 0.90),
+                    }),
+                );
+                m.insert("bed_detritus_ingested".to_string(), json!(w.life.bed_detritus_ingested));
+                m.insert("pelagic_detritus_ingested".to_string(), json!(w.life.pelagic_detritus_ingested));
+                m.insert("aggregates_count".to_string(), json!(w.life.aggregates.len()));
+                m.insert("cell_pom_total".to_string(), json!(cell_pom_total));
+                m.insert("bed_detritus_total".to_string(), json!(bed_det_total));
+                m.insert("cap_denied_births".to_string(), json!(w.life.cap_denied_births));
+                m.insert("spore_cap_denied".to_string(), json!(w.life.spore_cap_denied));
+                m.insert("detritus_budget".to_string(), json!(detritus_budget));
+                m.insert("cap_telemetry".to_string(), json!(cap_telemetry));
+                m.insert("arena_capacity_audit".to_string(), json!(arena_capacity_audit(&w)));
+                m.insert("r2_audit".to_string(), json!(r2_world_audit_json(&w)));
+                m.insert("top_motile_sample".to_string(), json!(top_sample));
+            }
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
@@ -2614,8 +2670,9 @@ fn main() -> Result<()> {
                     w.life.use_prepaid_stroke_escrow,
                     w.life.disable_fixed_rollout_candidates,
                     w.life.use_funded_target_slew,
+                    w.life.use_settled_interoception,
                 ),
-                "arena_capacity_audit": arena_capacity_audit(&w.patho.arena),
+                "arena_capacity_audit": arena_capacity_audit(&w),
             });
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
@@ -2652,6 +2709,8 @@ fn main() -> Result<()> {
             disable_fixed_rollout_candidates,
             use_funded_target_slew,
             save_ckpt,
+            diagnostic_strain_cap,
+            diagnostic_phase2_threshold,
         } => {
             // 1. Exact symmetry & zero-bias audit (basal founders + mutation sampler + mirrored cues).
             let mut basal_all_zero = true;
@@ -2878,6 +2937,14 @@ fn main() -> Result<()> {
                                     w.life.track_stroke_telemetry = true;
                                     w.life.track_ecology_ledger = true;
                                     w.patho_clade_log = Some(std::collections::BTreeMap::new());
+                                    if diagnostic_strain_cap.is_some()
+                                        || diagnostic_phase2_threshold.is_some()
+                                    {
+                                        sim(w.patho.arena.try_set_diagnostic_cap_overrides(
+                                            diagnostic_strain_cap.unwrap_or(0),
+                                            diagnostic_phase2_threshold.unwrap_or(0),
+                                        ))?;
+                                    }
                                     let mut funnel = D5bFunnelTracker::new(&w);
                                     let mut hazards = NodeBucketHazardObserver::default();
                                     let mut checkpoints = Vec::new();
@@ -2932,85 +2999,10 @@ fn main() -> Result<()> {
                                     w.life.track_stroke_telemetry = false;
                                     w.life.track_ecology_ledger = false;
                                     w.patho_clade_log = None;
-                                    // Fixed-cohort taxis assays (B1 clean transfer vs raw vs eta=0 vs cadence-4 vs w_act1 swap vs genome reset).
-                                    let prepaid = w.life.use_prepaid_stroke_escrow;
-                                    let disable_rollout = w.life.disable_fixed_rollout_candidates;
-                                    let funded_slew = w.life.use_funded_target_slew;
-                                    let (cohort_tier, cohort_idx) = sim_life::select_taxis_cohort_indices(&w.life.organisms);
-                                    let (diag, tel_b1) = sim_life::taxis_assay_cohort_full_r2(
-                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.05, 0.05, 1.0, 1.0,
-                                        sim_life::TaxisTransferMode::CleanTransfer, true, true, 0.0, prepaid, disable_rollout, funded_slew,
-                                    );
-                                    let (diag_raw, tel_raw) = sim_life::taxis_assay_cohort_full_r2(
-                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.05, 0.05, 1.0, 1.0,
-                                        sim_life::TaxisTransferMode::RawLive, true, true, 0.0, prepaid, disable_rollout, funded_slew,
-                                    );
-                                    let (diag_b1_eta0, _) = sim_life::taxis_assay_cohort_full_r2(
-                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.0, 0.0, 1.0, 1.0,
-                                        sim_life::TaxisTransferMode::CleanTransfer, true, true, 0.0, prepaid, disable_rollout, funded_slew,
-                                    );
-                                    let (diag_cadence4, _) = sim_life::taxis_assay_cohort_full_r2(
-                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.04, 0.04, 1.0, 1.0,
-                                        sim_life::TaxisTransferMode::CleanCadence4, true, true, 0.0, prepaid, disable_rollout, funded_slew,
-                                    );
-                                    let (diag_swap_wact1, _) = sim_life::taxis_assay_cohort_full_r2(
-                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.0, 0.0, 1.0, 1.0,
-                                        sim_life::TaxisTransferMode::CleanSwapWact1Genome, true, true, 0.0, prepaid, disable_rollout, funded_slew,
-                                    );
-                                    let (diag_reset, _) = sim_life::taxis_assay_cohort_full_r2(
-                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.0, 0.0, 1.0, 1.0,
-                                        sim_life::TaxisTransferMode::GenomeReset, true, true, 0.0, prepaid, disable_rollout, funded_slew,
-                                    );
-                                    let (diag_reset_cad4, _) = sim_life::taxis_assay_cohort_full_r2(
-                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.0, 0.0, 1.0, 1.0,
-                                        sim_life::TaxisTransferMode::GenomeResetCadence4, true, true, 0.0, prepaid, disable_rollout, funded_slew,
-                                    );
-                                    let (diag_light, _) = sim_life::taxis_assay_cohort_full_r2(
-                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.04, 0.04, 1.0, 0.0,
-                                        sim_life::TaxisTransferMode::CleanCadence4, true, true, 0.0, prepaid, disable_rollout, funded_slew,
-                                    );
-                                    let (diag_chem, _) = sim_life::taxis_assay_cohort_full_r2(
-                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.04, 0.04, 0.0, 1.0,
-                                        sim_life::TaxisTransferMode::CleanCadence4, true, true, 0.0, prepaid, disable_rollout, funded_slew,
-                                    );
-                                    let (diag_full_light, _) = sim_life::taxis_assay_cohort_full_r2(
-                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.04, 0.04, 1.0, 0.0,
-                                        sim_life::TaxisTransferMode::CleanCadence4, true, false, 0.0, prepaid, disable_rollout, funded_slew,
-                                    );
-                                    let (diag_full_chem, _) = sim_life::taxis_assay_cohort_full_r2(
-                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.04, 0.04, 0.0, 1.0,
-                                        sim_life::TaxisTransferMode::CleanCadence4, false, true, 0.0, prepaid, disable_rollout, funded_slew,
-                                    );
-                                    let (diag_opp, _) = sim_life::taxis_assay_cohort_full_r2(
-                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 1.0, 0.04, 0.04, 1.0, -1.0,
-                                        sim_life::TaxisTransferMode::CleanCadence4, true, true, 0.0, prepaid, disable_rollout, funded_slew,
-                                    );
-                                    let (flat_check, _) = sim_life::taxis_assay_cohort_full_r2(
-                                        &w.life.organisms, cohort_tier, &cohort_idx, w.seed, 0.0, 0.04, 0.04, 1.0, 1.0,
-                                        sim_life::TaxisTransferMode::CleanCadence4, true, true, 0.0, prepaid, disable_rollout, funded_slew,
-                                    );
-                                    let neu_sub: Vec<_> = w
-                                        .life
-                                        .organisms
-                                        .iter()
-                                        .filter(|o| o.expr.neural > 0.05)
-                                        .cloned()
-                                        .collect();
-                                    let (neu_tier, neu_idx) = sim_life::select_taxis_cohort_indices(&neu_sub);
-                                    let (diag_neu, _) = sim_life::taxis_assay_cohort_opts_r2(
-                                        &neu_sub,
-                                        neu_tier,
-                                        &neu_idx,
-                                        w.seed,
-                                        1.0,
-                                        0.04,
-                                        1.0,
-                                        1.0,
-                                        sim_life::TaxisTransferMode::CleanCadence4,
-                                        prepaid,
-                                        disable_rollout,
-                                        funded_slew,
-                                    );
+                                    // Fixed-cohort taxis assays evaluated through shared WorldTaxisSuite (identical to inspect-world).
+                                    let taxis_suite = evaluate_world_taxis_suite(&w);
+                                    let _cohort_tier = taxis_suite.cohort_tier;
+                                    let _cohort_idx = &taxis_suite.cohort_idx;
                                     // Joint phenotype & predation eligibility census + evolved duplicated-locus channel distribution.
                                     let orgs_now = &w.life.organisms;
                                     let motile_and_neu05 = orgs_now.iter().filter(|o| o.land.is_none() && !o.sessile_anchored && o.nodes >= 3 && o.expr.muscle >= 0.08 && o.expr.neural > 0.05).count();
@@ -3165,14 +3157,17 @@ fn main() -> Result<()> {
                                             })
                                         })
                                         .collect();
-                                    let zero_drift = drift(&w).iter().all(|x| x == "0");
-                                    let ablation_audit = cohort_ablation_audit(
-                                        &w.life.organisms,
-                                        w.seed,
-                                        w.life.use_prepaid_stroke_escrow,
-                                        w.life.disable_fixed_rollout_candidates,
-                                        w.life.use_funded_target_slew,
-                                    );
+                                    let elemental_deltas = drift(&w);
+                                    let elemental_zero_drift = elemental_deltas.iter().all(|x| x == "0");
+                                    let cons_audit = w.conservation_audit();
+                                    let zero_drift = elemental_zero_drift
+                                        && cons_audit.world_audit_ok
+                                        && cons_audit.living_water_delta_umol == 0
+                                        && cons_audit.living_organic_delta_umol == 0
+                                        && cons_audit.particle_partition_delta_umol == 0
+                                        && cons_audit.orphan_infected_hosts == 0
+                                        && cons_audit.duplicate_host_owners == 0;
+                                    let ablation_audit = taxis_suite.ablations.clone();
                                     if let Some(dir) = save_ckpt_ref {
                                         let (_hash, bytes) = pack(&w)?;
                                         fs::write(
@@ -3205,17 +3200,18 @@ fn main() -> Result<()> {
                                     let mut seed_json = json!({
                                         "seed": sd,
                                         "ticks": w.tick,
+                                        "taxis_suite": taxis_suite.to_inspect_json(),
                                         "ablation_audit": ablation_audit,
                                         "zero_drift": zero_drift,
-                                        "flat_field_gain": flat_check.taxis_gain,
+                                        "flat_field_gain": taxis_suite.flat_check.taxis_gain,
                                         "substep_guard_entries": w.life.total_substep_guard_entries,
                 "substep_clamp_activations": w.life.total_substep_clamp_count,
                 "substep_nonfinite_recoveries": w.life.total_substep_nonfinite_recoveries,
                 "extant_substep_guard_entries": guard_entries,
                 "extant_substep_clamp_activations": clamp_activations,
                 "extant_substep_nonfinite_recoveries": nonfinite_rec,
-                "cohort_telemetry": tel_b1,
-                "raw_transfer_telemetry": tel_raw,
+                "cohort_telemetry": taxis_suite.tel_b1,
+                "raw_transfer_telemetry": taxis_suite.tel_raw,
                 "joint_census": {
                     "births_total": metrics_now.births,
                     "deaths_total": metrics_now.deaths,
@@ -3242,26 +3238,18 @@ fn main() -> Result<()> {
                     "pred_eligible_joint": pred_joint_ready,
                     "evolved_mod16_act": evolved_mod16_act,
                 },
-                "cues": {
-                    "light_only": { "v_ratio": diag_light.v_ratio, "dx_real": diag_light.dx_real, "dx_shuf": diag_light.dx_shuf, "taxis_gain": diag_light.taxis_gain },
-                    "chem_only": { "v_ratio": diag_chem.v_ratio, "dx_real": diag_chem.dx_real, "dx_shuf": diag_chem.dx_shuf, "taxis_gain": diag_chem.taxis_gain },
-                    "dir_light_only": { "v_ratio": diag_light.v_ratio, "dx_real": diag_light.dx_real, "dx_shuf": diag_light.dx_shuf, "taxis_gain": diag_light.taxis_gain },
-                    "dir_chem_only": { "v_ratio": diag_chem.v_ratio, "dx_real": diag_chem.dx_real, "dx_shuf": diag_chem.dx_shuf, "taxis_gain": diag_chem.taxis_gain },
-                    "full_light_only": { "v_ratio": diag_full_light.v_ratio, "dx_real": diag_full_light.dx_real, "dx_shuf": diag_full_light.dx_shuf, "taxis_gain": diag_full_light.taxis_gain },
-                    "full_chem_only": { "v_ratio": diag_full_chem.v_ratio, "dx_real": diag_full_chem.dx_real, "dx_shuf": diag_full_chem.dx_shuf, "taxis_gain": diag_full_chem.taxis_gain },
-                    "opposed": { "v_ratio": diag_opp.v_ratio, "dx_real": diag_opp.dx_real, "dx_shuf": diag_opp.dx_shuf, "taxis_gain": diag_opp.taxis_gain }
-                },
+                "cues": taxis_suite.cues_json(),
                                         "pred_funnel": pred_funnel_json(&w.life),
                                         "holdfast_diag": w.life.holdfast_diag,
                                         "modal_conv_diag": w.life.modal_conv_diag,
-                                        "top32": diag,
-                                        "raw_live_top32": { "v_ratio": diag_raw.v_ratio, "taxis_gain": diag_raw.taxis_gain, "dx_real": diag_raw.dx_real, "dx_shuf": diag_raw.dx_shuf },
-                                        "b1_eta0_top32": { "v_ratio": diag_b1_eta0.v_ratio, "taxis_gain": diag_b1_eta0.taxis_gain, "dx_real": diag_b1_eta0.dx_real, "dx_shuf": diag_b1_eta0.dx_shuf },
-                                        "b1_cadence4_top32": { "v_ratio": diag_cadence4.v_ratio, "taxis_gain": diag_cadence4.taxis_gain, "dx_real": diag_cadence4.dx_real, "dx_shuf": diag_cadence4.dx_shuf },
-                                        "swap_wact1_eta0_top32": { "v_ratio": diag_swap_wact1.v_ratio, "taxis_gain": diag_swap_wact1.taxis_gain, "dx_real": diag_swap_wact1.dx_real, "dx_shuf": diag_swap_wact1.dx_shuf },
-                                        "neural_gt05_sub": { "count": neu_sub.len(), "v_ratio": diag_neu.v_ratio, "taxis_gain": diag_neu.taxis_gain, "dx_real": diag_neu.dx_real, "dx_shuf": diag_neu.dx_shuf },
-                                        "reset_heritable_top32": { "v_ratio": diag_reset.v_ratio, "taxis_gain": diag_reset.taxis_gain, "dx_real": diag_reset.dx_real, "dx_shuf": diag_reset.dx_shuf },
-                                        "reset_heritable_cad4_top32": { "v_ratio": diag_reset_cad4.v_ratio, "taxis_gain": diag_reset_cad4.taxis_gain, "dx_real": diag_reset_cad4.dx_real, "dx_shuf": diag_reset_cad4.dx_shuf },
+                                        "top32": taxis_suite.top32,
+                                        "raw_live_top32": { "v_ratio": taxis_suite.raw_live_top32.v_ratio, "taxis_gain": taxis_suite.raw_live_top32.taxis_gain, "dx_real": taxis_suite.raw_live_top32.dx_real, "dx_shuf": taxis_suite.raw_live_top32.dx_shuf },
+                                        "b1_eta0_top32": { "v_ratio": taxis_suite.b1_eta0_top32.v_ratio, "taxis_gain": taxis_suite.b1_eta0_top32.taxis_gain, "dx_real": taxis_suite.b1_eta0_top32.dx_real, "dx_shuf": taxis_suite.b1_eta0_top32.dx_shuf },
+                                        "b1_cadence4_top32": { "v_ratio": taxis_suite.cadence4.v_ratio, "taxis_gain": taxis_suite.cadence4.taxis_gain, "dx_real": taxis_suite.cadence4.dx_real, "dx_shuf": taxis_suite.cadence4.dx_shuf },
+                                        "swap_wact1_eta0_top32": { "v_ratio": taxis_suite.swap_wact1_eta0_top32.v_ratio, "taxis_gain": taxis_suite.swap_wact1_eta0_top32.taxis_gain, "dx_real": taxis_suite.swap_wact1_eta0_top32.dx_real, "dx_shuf": taxis_suite.swap_wact1_eta0_top32.dx_shuf },
+                                        "neural_gt05_sub": { "count": taxis_suite.neural_gt05_count, "v_ratio": taxis_suite.diag_neu.v_ratio, "taxis_gain": taxis_suite.diag_neu.taxis_gain, "dx_real": taxis_suite.diag_neu.dx_real, "dx_shuf": taxis_suite.diag_neu.dx_shuf },
+                                        "reset_heritable_top32": { "v_ratio": taxis_suite.reset_heritable_top32.v_ratio, "taxis_gain": taxis_suite.reset_heritable_top32.taxis_gain, "dx_real": taxis_suite.reset_heritable_top32.dx_real, "dx_shuf": taxis_suite.reset_heritable_top32.dx_shuf },
+                                        "reset_heritable_cad4_top32": { "v_ratio": taxis_suite.reset_heritable_cad4_top32.v_ratio, "taxis_gain": taxis_suite.reset_heritable_cad4_top32.taxis_gain, "dx_real": taxis_suite.reset_heritable_cad4_top32.dx_real, "dx_shuf": taxis_suite.reset_heritable_cad4_top32.dx_shuf },
                                         "sample_orgs": sample_orgs,
                                         "hetero": w.life.metrics().heterotroph_count,
                                         "auto": w.life.metrics().autotroph_count,
@@ -3278,6 +3266,29 @@ fn main() -> Result<()> {
                                         "detritus_budget": detritus_budget,
                                     });
                                     if let Some(obj) = seed_json.as_object_mut() {
+                                        obj.insert(
+                                            "conservation_audit".to_string(),
+                                            json!({
+                                                "elemental_deltas_umol": {
+                                                    "C": elemental_deltas[0],
+                                                    "H2": elemental_deltas[1],
+                                                    "O": elemental_deltas[2],
+                                                    "S": elemental_deltas[3],
+                                                    "Fe": elemental_deltas[4],
+                                                    "NP": elemental_deltas[5],
+                                                    "Ca": elemental_deltas[6],
+                                                    "Ir": elemental_deltas[7],
+                                                },
+                                                "elemental_zero_drift": elemental_zero_drift,
+                                                "living_water_delta_umol": cons_audit.living_water_delta_umol,
+                                                "living_organic_delta_umol": cons_audit.living_organic_delta_umol,
+                                                "particle_partition_delta_umol": cons_audit.particle_partition_delta_umol,
+                                                "orphan_infected_hosts": cons_audit.orphan_infected_hosts,
+                                                "duplicate_host_owners": cons_audit.duplicate_host_owners,
+                                                "world_audit_ok": cons_audit.world_audit_ok,
+                                                "world_audit_err": cons_audit.world_audit_err,
+                                            }),
+                                        );
                                         obj.insert(
                                             "cell_labile_total".to_string(),
                                             json!(cell_labile_total),
@@ -3395,7 +3406,7 @@ fn main() -> Result<()> {
                                         );
                                         obj.insert(
                                             "arena_capacity_audit".to_string(),
-                                            arena_capacity_audit(&w.patho.arena),
+                                            arena_capacity_audit(&w),
                                         );
                                     }
                                     if let Some(dir) = save_ckpt_ref {
@@ -3571,7 +3582,7 @@ fn main() -> Result<()> {
                 "total_clearances": w.patho.total_clearances,
                 "total_transductions": w.patho.total_transductions,
                 "omega_summary": w.patho.arena.omega_summary(),
-                "arena_capacity_audit": arena_capacity_audit(&w.patho.arena),
+                "arena_capacity_audit": arena_capacity_audit(&w),
             });
             let qa = args.out.join("qa_checkpoints");
             fs::create_dir_all(&qa)?;
@@ -3999,7 +4010,7 @@ struct D5bLineageTrack {
     stage4_paid_strokes_count: u64,
     stage4_total_paid_stroke_uj: i64,
     stage4_eq_1uj_strokes: u64,
-    stage4_le_2uj_strokes: u64,
+    stage4_eq_2uj_strokes: u64,
     stage4_3_to_5uj_strokes: u64,
     stage4_gt5uj_strokes: u64,
     g_drive_entry: bool,
@@ -4015,7 +4026,7 @@ struct D5bLineageTrack {
     expressed_drive_ever_any: bool,
     expressed_turn_ever_any: bool,
     eq_1uj_strokes: u64,
-    le_2uj_strokes: u64,
+    eq_2uj_strokes: u64,
     b3_to_5uj_strokes: u64,
     gt5uj_strokes: u64,
     ever_encysted: bool,
@@ -4034,37 +4045,134 @@ struct D5bLineageTrack {
     last_seen_tick: u64,
 }
 
-fn arena_capacity_audit(arena: &sim_patho::StrainArena) -> Value {
+fn arena_capacity_audit(w: &World) -> Value {
+    let arena = &w.patho.arena;
     let occ = arena.occupancy_breakdown();
-    json!({
-        "active_strains": arena.active_count(),
-        "extant_strains": arena.extant_count(),
-        "strain_cap": protocol::STRAIN_CAP,
-        "peak_arena_occupancy": arena.peak_arena_occupancy,
-        "excision_capacity_refusals": arena.excision_capacity_refusals,
-        "mutation_capacity_refusals": arena.mutation_capacity_refusals,
-        "total_capacity_refusals": arena.total_capacity_refusals(),
-        "first_refusal_tick": arena.first_refusal_tick,
-        "last_refusal_tick": arena.last_refusal_tick,
-        "last_refusal_kind": arena.last_refusal_kind,
-        "last_refusal_context": {
-            "resident": arena.last_refusal_resident,
-            "extant": arena.last_refusal_extant,
-            "extant_host_only": arena.last_refusal_extant_host_only,
-            "extant_field_only": arena.last_refusal_extant_field_only,
-            "extant_both": arena.last_refusal_extant_both,
-            "mrca_extinct": arena.last_refusal_mrca_extinct,
-            "removable_extinct": arena.last_refusal_removable_extinct,
-        },
-        "occupancy_breakdown": occ,
-    })
+    let carriers = w.viral_carrier_breakdown();
+    let avail = arena.telemetry_available();
+    if avail {
+        json!({
+            "telemetry_available": true,
+            "window_start_tick": arena.window_start_tick,
+            "active_strains": arena.active_count(),
+            "extant_strains": arena.extant_count(),
+            "strain_cap": arena.effective_cap(),
+            "phase2_prune_threshold": arena.effective_phase2_threshold(),
+            "peak_arena_occupancy": arena.peak_arena_occupancy,
+            "excision_capacity_refusals": arena.excision_capacity_refusals,
+            "mutation_capacity_refusals": arena.mutation_capacity_refusals,
+            "total_capacity_refusals": arena.total_capacity_refusals(),
+            "accepted_changed_daughters": arena.accepted_changed_daughters,
+            "refused_changed_daughters": arena.refused_changed_daughters,
+            "unchanged_mutation_draws": arena.unchanged_mutation_draws,
+            "first_refusal_tick": arena.first_refusal_tick,
+            "last_refusal_tick": arena.last_refusal_tick,
+            "saturated_ticks": arena.saturated_ticks,
+            "affected_mass_umol": arena.affected_mass_umol,
+            "last_refusal_kind": arena.last_refusal_kind,
+            "last_refusal_context": {
+                "resident": arena.last_refusal_resident,
+                "extant": arena.last_refusal_extant,
+                "extant_host_only": arena.last_refusal_extant_host_only,
+                "extant_field_only": arena.last_refusal_extant_field_only,
+                "extant_both": arena.last_refusal_extant_both,
+                "mrca_extinct": arena.last_refusal_mrca_extinct,
+                "linear_extinct_retained": arena.last_refusal_linear_extinct_retained,
+                "removable_extinct": arena.last_refusal_removable_extinct,
+            },
+            "occupancy_breakdown": occ,
+            "carrier_breakdown": carriers,
+        })
+    } else {
+        json!({
+            "telemetry_available": false,
+            "window_start_tick": Value::Null,
+            "active_strains": arena.active_count(),
+            "extant_strains": arena.extant_count(),
+            "strain_cap": arena.effective_cap(),
+            "phase2_prune_threshold": arena.effective_phase2_threshold(),
+            "peak_arena_occupancy": Value::Null,
+            "excision_capacity_refusals": Value::Null,
+            "mutation_capacity_refusals": Value::Null,
+            "total_capacity_refusals": Value::Null,
+            "accepted_changed_daughters": Value::Null,
+            "refused_changed_daughters": Value::Null,
+            "unchanged_mutation_draws": Value::Null,
+            "first_refusal_tick": Value::Null,
+            "last_refusal_tick": Value::Null,
+            "saturated_ticks": Value::Null,
+            "affected_mass_umol": Value::Null,
+            "last_refusal_kind": Value::Null,
+            "last_refusal_context": Value::Null,
+            "occupancy_breakdown": occ,
+            "carrier_breakdown": carriers,
+        })
+    }
 }
 
-fn r2_world_audit_json(w: &World) -> Value {
-    let orgs = &w.life.organisms;
-    let strict_idx = sim_life::select_taxis_cohort_strict(orgs);
-    let (_fallback_tier, fallback_idx) = sim_life::select_taxis_cohort_indices(orgs);
-    let strict_json = if strict_idx.is_empty() {
+#[derive(Clone)]
+struct WorldTaxisSuite {
+    cohort_tier: usize,
+    cohort_idx: Vec<usize>,
+    cohort_ids: Vec<u64>,
+    effective_flags: Value,
+    top32: sim_life::TaxisDiagnostics,
+    tel_b1: sim_life::TaxisCohortTelemetry,
+    raw_live_top32: sim_life::TaxisDiagnostics,
+    tel_raw: sim_life::TaxisCohortTelemetry,
+    b1_eta0_top32: sim_life::TaxisDiagnostics,
+    cadence4: sim_life::TaxisDiagnostics,
+    swap_wact1_eta0_top32: sim_life::TaxisDiagnostics,
+    reset_heritable_top32: sim_life::TaxisDiagnostics,
+    reset_heritable_cad4_top32: sim_life::TaxisDiagnostics,
+    diag_light: sim_life::TaxisDiagnostics,
+    diag_chem: sim_life::TaxisDiagnostics,
+    diag_full_light: sim_life::TaxisDiagnostics,
+    diag_full_chem: sim_life::TaxisDiagnostics,
+    diag_opp: sim_life::TaxisDiagnostics,
+    flat_check: sim_life::TaxisDiagnostics,
+    neural_gt05_count: usize,
+    diag_neu: sim_life::TaxisDiagnostics,
+    strict_tier1: Value,
+    ablations: Value,
+}
+
+impl WorldTaxisSuite {
+    fn cues_json(&self) -> Value {
+        json!({
+            "light_only": { "v_ratio": self.diag_light.v_ratio, "dx_real": self.diag_light.dx_real, "dx_shuf": self.diag_light.dx_shuf, "taxis_gain": self.diag_light.taxis_gain },
+            "chem_only": { "v_ratio": self.diag_chem.v_ratio, "dx_real": self.diag_chem.dx_real, "dx_shuf": self.diag_chem.dx_shuf, "taxis_gain": self.diag_chem.taxis_gain },
+            "dir_light_only": { "v_ratio": self.diag_light.v_ratio, "dx_real": self.diag_light.dx_real, "dx_shuf": self.diag_light.dx_shuf, "taxis_gain": self.diag_light.taxis_gain },
+            "dir_chem_only": { "v_ratio": self.diag_chem.v_ratio, "dx_real": self.diag_chem.dx_real, "dx_shuf": self.diag_chem.dx_shuf, "taxis_gain": self.diag_chem.taxis_gain },
+            "full_light_only": { "v_ratio": self.diag_full_light.v_ratio, "dx_real": self.diag_full_light.dx_real, "dx_shuf": self.diag_full_light.dx_shuf, "taxis_gain": self.diag_full_light.taxis_gain },
+            "full_chem_only": { "v_ratio": self.diag_full_chem.v_ratio, "dx_real": self.diag_full_chem.dx_real, "dx_shuf": self.diag_full_chem.dx_shuf, "taxis_gain": self.diag_full_chem.taxis_gain },
+            "opposed": { "v_ratio": self.diag_opp.v_ratio, "dx_real": self.diag_opp.dx_real, "dx_shuf": self.diag_opp.dx_shuf, "taxis_gain": self.diag_opp.taxis_gain },
+        })
+    }
+
+    fn to_inspect_json(&self) -> Value {
+        json!({
+            "cohort_tier": self.cohort_tier,
+            "cohort_ids": self.cohort_ids,
+            "effective_flags": self.effective_flags,
+            "top32": self.top32,
+            "raw_live_top32": { "v_ratio": self.raw_live_top32.v_ratio, "taxis_gain": self.raw_live_top32.taxis_gain, "dx_real": self.raw_live_top32.dx_real, "dx_shuf": self.raw_live_top32.dx_shuf },
+            "b1_eta0_top32": { "v_ratio": self.b1_eta0_top32.v_ratio, "taxis_gain": self.b1_eta0_top32.taxis_gain, "dx_real": self.b1_eta0_top32.dx_real, "dx_shuf": self.b1_eta0_top32.dx_shuf },
+            "cadence4": { "v_ratio": self.cadence4.v_ratio, "taxis_gain": self.cadence4.taxis_gain, "dx_real": self.cadence4.dx_real, "dx_shuf": self.cadence4.dx_shuf },
+            "swap_wact1_eta0_top32": { "v_ratio": self.swap_wact1_eta0_top32.v_ratio, "taxis_gain": self.swap_wact1_eta0_top32.taxis_gain, "dx_real": self.swap_wact1_eta0_top32.dx_real, "dx_shuf": self.swap_wact1_eta0_top32.dx_shuf },
+            "reset_heritable_top32": { "v_ratio": self.reset_heritable_top32.v_ratio, "taxis_gain": self.reset_heritable_top32.taxis_gain, "dx_real": self.reset_heritable_top32.dx_real, "dx_shuf": self.reset_heritable_top32.dx_shuf },
+            "reset_heritable_cad4_top32": { "v_ratio": self.reset_heritable_cad4_top32.v_ratio, "taxis_gain": self.reset_heritable_cad4_top32.taxis_gain, "dx_real": self.reset_heritable_cad4_top32.dx_real, "dx_shuf": self.reset_heritable_cad4_top32.dx_shuf },
+            "strict_tier1": self.strict_tier1,
+            "cues": self.cues_json(),
+            "flat_field_gain": self.flat_check.taxis_gain,
+            "neural_gt05_sub": { "count": self.neural_gt05_count, "v_ratio": self.diag_neu.v_ratio, "taxis_gain": self.diag_neu.taxis_gain, "dx_real": self.diag_neu.dx_real, "dx_shuf": self.diag_neu.dx_shuf },
+            "ablations": self.ablations,
+        })
+    }
+}
+
+fn evaluate_strict_tier1_json(w: &World, strict_idx: &[usize]) -> Value {
+    if strict_idx.is_empty() {
         json!({
             "available": false,
             "n_strict": 0usize,
@@ -4080,9 +4188,9 @@ fn r2_world_audit_json(w: &World) -> Value {
         })
     } else {
         let (strict_diag, strict_tel) = sim_life::taxis_assay_cohort_opts_r2(
-            orgs,
+            &w.life.organisms,
             1,
-            &strict_idx,
+            strict_idx,
             w.seed,
             1.0,
             0.04,
@@ -4092,6 +4200,7 @@ fn r2_world_audit_json(w: &World) -> Value {
             w.life.use_prepaid_stroke_escrow,
             w.life.disable_fixed_rollout_candidates,
             w.life.use_funded_target_slew,
+            w.life.use_settled_interoception,
         );
         json!({
             "available": true,
@@ -4106,7 +4215,149 @@ fn r2_world_audit_json(w: &World) -> Value {
             "n_hetero_dom": strict_diag.n_hetero_dom,
             "telemetry": strict_tel,
         })
-    };
+    }
+}
+
+fn evaluate_world_taxis_suite(w: &World) -> WorldTaxisSuite {
+    let orgs = &w.life.organisms;
+    let prepaid = w.life.use_prepaid_stroke_escrow;
+    let disable_rollout = w.life.disable_fixed_rollout_candidates;
+    let funded_slew = w.life.use_funded_target_slew;
+    let settled_intero = w.life.use_settled_interoception;
+    let effective_flags = json!({
+        "mutation_rate": w.life.mutation_rate,
+        "enable_intralocus_recomb": w.life.enable_intralocus_recomb,
+        "p2_spatial_eps": w.life.effective_p2_spatial_eps(),
+        "disable_optical_relief": w.life.disable_optical_relief,
+        "use_projected_area_optical": w.life.use_projected_area_optical,
+        "enable_f2_same_layer_par": w.life.enable_f2_same_layer_par,
+        "use_swept_contact_predation": w.life.use_swept_contact_predation,
+        "use_non_interpenetrating_birth": w.life.use_non_interpenetrating_birth,
+        "use_age_expenditure_senescence": w.life.use_age_expenditure_senescence,
+        "use_stock_dependent_sediment": w.life.use_stock_dependent_sediment,
+        "use_unified_feeding_kernel": w.life.use_unified_feeding_kernel,
+        "use_energetic_germination": w.life.use_energetic_germination,
+        "use_prepaid_stroke_escrow": prepaid,
+        "use_settled_interoception": settled_intero,
+        "disable_sh_linear_slip": w.life.disable_sh_linear_slip,
+        "use_physical_modal_admission": w.life.use_physical_modal_admission,
+        "disable_fixed_rollout_candidates": disable_rollout,
+        "use_funded_target_slew": funded_slew,
+    });
+    let (cohort_tier, cohort_idx) = sim_life::select_taxis_cohort_indices(orgs);
+    let cohort_ids: Vec<u64> = cohort_idx
+        .iter()
+        .filter_map(|&i| orgs.get(i).map(|o| o.id))
+        .collect();
+    let (top32, tel_b1) = sim_life::taxis_assay_cohort_full_r2(
+        orgs, cohort_tier, &cohort_idx, w.seed, 1.0, 0.05, 0.05, 1.0, 1.0,
+        sim_life::TaxisTransferMode::CleanTransfer, true, true, 0.0,
+        prepaid, disable_rollout, funded_slew, settled_intero,
+    );
+    let (raw_live_top32, tel_raw) = sim_life::taxis_assay_cohort_full_r2(
+        orgs, cohort_tier, &cohort_idx, w.seed, 1.0, 0.05, 0.05, 1.0, 1.0,
+        sim_life::TaxisTransferMode::RawLive, true, true, 0.0,
+        prepaid, disable_rollout, funded_slew, settled_intero,
+    );
+    let (b1_eta0_top32, _) = sim_life::taxis_assay_cohort_full_r2(
+        orgs, cohort_tier, &cohort_idx, w.seed, 1.0, 0.0, 0.0, 1.0, 1.0,
+        sim_life::TaxisTransferMode::CleanTransfer, true, true, 0.0,
+        prepaid, disable_rollout, funded_slew, settled_intero,
+    );
+    let (cadence4, _) = sim_life::taxis_assay_cohort_full_r2(
+        orgs, cohort_tier, &cohort_idx, w.seed, 1.0, 0.04, 0.04, 1.0, 1.0,
+        sim_life::TaxisTransferMode::CleanCadence4, true, true, 0.0,
+        prepaid, disable_rollout, funded_slew, settled_intero,
+    );
+    let (swap_wact1_eta0_top32, _) = sim_life::taxis_assay_cohort_full_r2(
+        orgs, cohort_tier, &cohort_idx, w.seed, 1.0, 0.0, 0.0, 1.0, 1.0,
+        sim_life::TaxisTransferMode::CleanSwapWact1Genome, true, true, 0.0,
+        prepaid, disable_rollout, funded_slew, settled_intero,
+    );
+    let (reset_heritable_top32, _) = sim_life::taxis_assay_cohort_full_r2(
+        orgs, cohort_tier, &cohort_idx, w.seed, 1.0, 0.0, 0.0, 1.0, 1.0,
+        sim_life::TaxisTransferMode::GenomeReset, true, true, 0.0,
+        prepaid, disable_rollout, funded_slew, settled_intero,
+    );
+    let (reset_heritable_cad4_top32, _) = sim_life::taxis_assay_cohort_full_r2(
+        orgs, cohort_tier, &cohort_idx, w.seed, 1.0, 0.0, 0.0, 1.0, 1.0,
+        sim_life::TaxisTransferMode::GenomeResetCadence4, true, true, 0.0,
+        prepaid, disable_rollout, funded_slew, settled_intero,
+    );
+    let (diag_light, _) = sim_life::taxis_assay_cohort_full_r2(
+        orgs, cohort_tier, &cohort_idx, w.seed, 1.0, 0.04, 0.04, 1.0, 0.0,
+        sim_life::TaxisTransferMode::CleanCadence4, true, true, 0.0,
+        prepaid, disable_rollout, funded_slew, settled_intero,
+    );
+    let (diag_chem, _) = sim_life::taxis_assay_cohort_full_r2(
+        orgs, cohort_tier, &cohort_idx, w.seed, 1.0, 0.04, 0.04, 0.0, 1.0,
+        sim_life::TaxisTransferMode::CleanCadence4, true, true, 0.0,
+        prepaid, disable_rollout, funded_slew, settled_intero,
+    );
+    let (diag_full_light, _) = sim_life::taxis_assay_cohort_full_r2(
+        orgs, cohort_tier, &cohort_idx, w.seed, 1.0, 0.04, 0.04, 1.0, 0.0,
+        sim_life::TaxisTransferMode::CleanCadence4, true, false, 0.0,
+        prepaid, disable_rollout, funded_slew, settled_intero,
+    );
+    let (diag_full_chem, _) = sim_life::taxis_assay_cohort_full_r2(
+        orgs, cohort_tier, &cohort_idx, w.seed, 1.0, 0.04, 0.04, 0.0, 1.0,
+        sim_life::TaxisTransferMode::CleanCadence4, false, true, 0.0,
+        prepaid, disable_rollout, funded_slew, settled_intero,
+    );
+    let (diag_opp, _) = sim_life::taxis_assay_cohort_full_r2(
+        orgs, cohort_tier, &cohort_idx, w.seed, 1.0, 0.04, 0.04, 1.0, -1.0,
+        sim_life::TaxisTransferMode::CleanCadence4, true, true, 0.0,
+        prepaid, disable_rollout, funded_slew, settled_intero,
+    );
+    let (flat_check, _) = sim_life::taxis_assay_cohort_full_r2(
+        orgs, cohort_tier, &cohort_idx, w.seed, 0.0, 0.04, 0.04, 1.0, 1.0,
+        sim_life::TaxisTransferMode::CleanCadence4, true, true, 0.0,
+        prepaid, disable_rollout, funded_slew, settled_intero,
+    );
+    let neu_sub: Vec<_> = orgs.iter().filter(|o| o.expr.neural > 0.05).cloned().collect();
+    let (neu_tier, neu_idx) = sim_life::select_taxis_cohort_indices(&neu_sub);
+    let (diag_neu, _) = sim_life::taxis_assay_cohort_opts_r2(
+        &neu_sub, neu_tier, &neu_idx, w.seed, 1.0, 0.04, 1.0, 1.0,
+        sim_life::TaxisTransferMode::CleanCadence4,
+        prepaid, disable_rollout, funded_slew, settled_intero,
+    );
+    let strict_idx = sim_life::select_taxis_cohort_strict(orgs);
+    let strict_tier1 = evaluate_strict_tier1_json(w, &strict_idx);
+    let ablations = cohort_ablation_audit(
+        orgs, w.seed, prepaid, disable_rollout, funded_slew, settled_intero,
+    );
+    WorldTaxisSuite {
+        cohort_tier,
+        cohort_idx,
+        cohort_ids,
+        effective_flags,
+        top32,
+        tel_b1,
+        raw_live_top32,
+        tel_raw,
+        b1_eta0_top32,
+        cadence4,
+        swap_wact1_eta0_top32,
+        reset_heritable_top32,
+        reset_heritable_cad4_top32,
+        diag_light,
+        diag_chem,
+        diag_full_light,
+        diag_full_chem,
+        diag_opp,
+        flat_check,
+        neural_gt05_count: neu_sub.len(),
+        diag_neu,
+        strict_tier1,
+        ablations,
+    }
+}
+
+fn r2_world_audit_json(w: &World) -> Value {
+    let orgs = &w.life.organisms;
+    let strict_idx = sim_life::select_taxis_cohort_strict(orgs);
+    let (_fallback_tier, fallback_idx) = sim_life::select_taxis_cohort_indices(orgs);
+    let strict_json = evaluate_strict_tier1_json(w, &strict_idx);
     let used_fallback = strict_idx.is_empty();
     let causal_idx: &[usize] = if used_fallback { &fallback_idx } else { &strict_idx };
     let cohort_weights: Vec<Value> = causal_idx
@@ -4146,8 +4397,8 @@ fn r2_world_audit_json(w: &World) -> Value {
             })
         })
         .collect();
-    let (causal_report, causal_flat) = if causal_idx.is_empty() {
-        (Value::Null, Value::Null)
+    let (causal_report, causal_flat, causal_preloaded_32) = if causal_idx.is_empty() {
+        (Value::Null, Value::Null, Value::Null)
     } else {
         (
             json!(sim_life::physical_causal_propulsion_assay(
@@ -4169,6 +4420,17 @@ fn r2_world_audit_json(w: &World) -> Value {
                 w.life.disable_fixed_rollout_candidates,
                 w.life.use_settled_interoception,
                 w.life.use_funded_target_slew,
+            )),
+            json!(sim_life::physical_causal_propulsion_assay_preloaded(
+                orgs,
+                causal_idx,
+                w.seed,
+                1.0,
+                w.life.use_prepaid_stroke_escrow,
+                w.life.disable_fixed_rollout_candidates,
+                w.life.use_settled_interoception,
+                w.life.use_funded_target_slew,
+                32,
             )),
         )
     };
@@ -4261,6 +4523,9 @@ fn r2_world_audit_json(w: &World) -> Value {
             "work_pos_j_sum": w.life.stroke_work_pos_j_sum,
             "work_max_excess_j": w.life.stroke_work_max_excess_j,
             "work_closure_violations": w.life.stroke_work_closure_violations,
+            "audited_quad_hits": w.life.stroke_audited_quad_hits,
+            "audited_quad_budget_fallbacks": w.life.stroke_audited_quad_budget_fallbacks,
+            "audited_quad_other_fallbacks": w.life.stroke_audited_quad_other_fallbacks,
         })
     } else {
         json!({
@@ -4280,6 +4545,9 @@ fn r2_world_audit_json(w: &World) -> Value {
             "work_pos_j_sum": Value::Null,
             "work_max_excess_j": Value::Null,
             "work_closure_violations": Value::Null,
+            "audited_quad_hits": Value::Null,
+            "audited_quad_budget_fallbacks": Value::Null,
+            "audited_quad_other_fallbacks": Value::Null,
         })
     };
     let disp_pct = |p: f64| -> Value {
@@ -4294,7 +4562,7 @@ fn r2_world_audit_json(w: &World) -> Value {
         .iter()
         .filter(|o| w.patho.hosts.get(&o.id).is_some_and(|h| h.is_infected()))
         .count();
-    let mut arena_json = arena_capacity_audit(&w.patho.arena);
+    let mut arena_json = arena_capacity_audit(w);
     if let Some(obj) = arena_json.as_object_mut() {
         obj.insert(
             "endpoint_world_counts".to_string(),
@@ -4332,10 +4600,13 @@ fn r2_world_audit_json(w: &World) -> Value {
             "used_fallback": used_fallback,
             "report": causal_flat,
         },
+        "causal_preloaded_32": causal_preloaded_32,
         "stroke_counters": stroke_counters,
         "modal_sway_audit": {
             "active_count": active_sway_count,
             "rej_active_cap": w.life.modal_conv_diag.rej_active_cap,
+            "rej_active_cap_eligible": w.life.modal_conv_diag.rej_active_cap_eligible,
+            "rej_active_cap_unique_orgs": w.life.modal_conv_diag.rej_active_cap_unique_orgs,
             "built_node_mismatch_count": built_node_mismatch_count,
             "built_nodes_lt_count": built_nodes_lt_count,
             "built_nodes_eq_count": built_nodes_eq_count,
@@ -4655,13 +4926,14 @@ struct D5bFunnelTracker {
     paid_without_drive_weight_orgs: usize,
     missing_s3_brain_obs: usize,
     paid_stroke_events_total: u64,
+    nonpositive_fresh_payment_rejected: u64,
     paid_stroke_uj_total: i64,
     post_t0_paid_stroke_events: u64,
     post_t0_paid_stroke_uj: i64,
     stage4_paid_stroke_events: u64,
     stage4_paid_stroke_uj: i64,
     eq_1uj_stroke_events: u64,
-    le_2uj_stroke_events: u64,
+    eq_2uj_stroke_events: u64,
     b3_to_5uj_stroke_events: u64,
     gt5uj_stroke_events: u64,
     genome_split: SplitMatrixCounts,
@@ -4733,7 +5005,7 @@ impl D5bFunnelTracker {
             stage4_paid_strokes_count: 0,
             stage4_total_paid_stroke_uj: 0,
             stage4_eq_1uj_strokes: 0,
-            stage4_le_2uj_strokes: 0,
+            stage4_eq_2uj_strokes: 0,
             stage4_3_to_5uj_strokes: 0,
             stage4_gt5uj_strokes: 0,
             g_drive_entry: false,
@@ -4749,7 +5021,7 @@ impl D5bFunnelTracker {
             expressed_drive_ever_any: false,
             expressed_turn_ever_any: false,
             eq_1uj_strokes: 0,
-            le_2uj_strokes: 0,
+            eq_2uj_strokes: 0,
             b3_to_5uj_strokes: 0,
             gt5uj_strokes: 0,
             ever_encysted: false,
@@ -4807,13 +5079,14 @@ impl D5bFunnelTracker {
             paid_without_drive_weight_orgs: 0,
             missing_s3_brain_obs: 0,
             paid_stroke_events_total: 0,
+            nonpositive_fresh_payment_rejected: 0,
             paid_stroke_uj_total: 0,
             post_t0_paid_stroke_events: 0,
             post_t0_paid_stroke_uj: 0,
             stage4_paid_stroke_events: 0,
             stage4_paid_stroke_uj: 0,
             eq_1uj_stroke_events: 0,
-            le_2uj_stroke_events: 0,
+            eq_2uj_stroke_events: 0,
             b3_to_5uj_stroke_events: 0,
             gt5uj_stroke_events: 0,
             genome_split: SplitMatrixCounts::default(),
@@ -4902,13 +5175,13 @@ impl D5bFunnelTracker {
                     "any_paid_l_turn_ever": tr.any_paid_l_turn_ever,
                     "paid_strokes": tr.paid_strokes_count,
                     "eq_1uj_strokes": tr.eq_1uj_strokes,
-                    "le_2uj_strokes": tr.le_2uj_strokes,
+                    "eq_2uj_strokes": tr.eq_2uj_strokes,
                     "3_to_5uj_strokes": tr.b3_to_5uj_strokes,
                     "gt5uj_strokes": tr.gt5uj_strokes,
                     "paid_uj": tr.total_paid_stroke_uj,
                     "stage4_paid_strokes": tr.stage4_paid_strokes_count,
                     "stage4_eq_1uj_strokes": tr.stage4_eq_1uj_strokes,
-                    "stage4_le_2uj_strokes": tr.stage4_le_2uj_strokes,
+                    "stage4_eq_2uj_strokes": tr.stage4_eq_2uj_strokes,
                     "stage4_3_to_5uj_strokes": tr.stage4_3_to_5uj_strokes,
                     "stage4_gt5uj_strokes": tr.stage4_gt5uj_strokes,
                     "stage4_paid_uj": tr.stage4_total_paid_stroke_uj,
@@ -5075,32 +5348,25 @@ impl D5bFunnelTracker {
         // and brain-row state captured synchronously at ATP payment before Phase 6.
         for ev in &w.life.last_step_paid_strokes {
             if ev.paid_uj <= 0 {
+                self.nonpositive_fresh_payment_rejected += 1;
                 continue;
             }
             self.paid_stroke_events_total += 1;
             self.paid_stroke_uj_total += ev.paid_uj;
-            if ev.paid_uj == 1 {
-                self.eq_1uj_stroke_events += 1;
-                self.le_2uj_stroke_events += 1;
-            } else if ev.paid_uj <= 2 {
-                self.le_2uj_stroke_events += 1;
-            } else if ev.paid_uj <= 5 {
-                self.b3_to_5uj_stroke_events += 1;
-            } else {
-                self.gt5uj_stroke_events += 1;
+            match ev.paid_uj {
+                1 => self.eq_1uj_stroke_events += 1,
+                2 => self.eq_2uj_stroke_events += 1,
+                3..=5 => self.b3_to_5uj_stroke_events += 1,
+                _ => self.gt5uj_stroke_events += 1,
             }
             if let Some(tr) = self.active.get_mut(&ev.org_id) {
                 tr.paid_strokes_count += 1;
                 tr.total_paid_stroke_uj += ev.paid_uj;
-                if ev.paid_uj == 1 {
-                    tr.eq_1uj_strokes += 1;
-                    tr.le_2uj_strokes += 1;
-                } else if ev.paid_uj <= 2 {
-                    tr.le_2uj_strokes += 1;
-                } else if ev.paid_uj <= 5 {
-                    tr.b3_to_5uj_strokes += 1;
-                } else {
-                    tr.gt5uj_strokes += 1;
+                match ev.paid_uj {
+                    1 => tr.eq_1uj_strokes += 1,
+                    2 => tr.eq_2uj_strokes += 1,
+                    3..=5 => tr.b3_to_5uj_strokes += 1,
+                    _ => tr.gt5uj_strokes += 1,
                 }
                 tr.any_paid_l_drive_ever |= ev.l_drive;
                 tr.any_paid_l_turn_ever |= ev.l_turn;
@@ -5133,15 +5399,11 @@ impl D5bFunnelTracker {
                             self.stage4_paid_stroke_uj += ev.paid_uj;
                             tr.stage4_paid_strokes_count += 1;
                             tr.stage4_total_paid_stroke_uj += ev.paid_uj;
-                            if ev.paid_uj == 1 {
-                                tr.stage4_eq_1uj_strokes += 1;
-                                tr.stage4_le_2uj_strokes += 1;
-                            } else if ev.paid_uj <= 2 {
-                                tr.stage4_le_2uj_strokes += 1;
-                            } else if ev.paid_uj <= 5 {
-                                tr.stage4_3_to_5uj_strokes += 1;
-                            } else {
-                                tr.stage4_gt5uj_strokes += 1;
+                            match ev.paid_uj {
+                                1 => tr.stage4_eq_1uj_strokes += 1,
+                                2 => tr.stage4_eq_2uj_strokes += 1,
+                                3..=5 => tr.stage4_3_to_5uj_strokes += 1,
+                                _ => tr.stage4_gt5uj_strokes += 1,
                             }
                             if tr.stage4_stroke_tick.is_none() {
                                 tr.stage4_stroke_tick = Some(t);
@@ -5556,6 +5818,13 @@ impl D5bFunnelTracker {
             self.live_ever_split.total() + self.missing_s3_brain_obs,
             self.stage3_count
         );
+        assert_eq!(
+            self.eq_1uj_stroke_events
+                + self.eq_2uj_stroke_events
+                + self.b3_to_5uj_stroke_events
+                + self.gt5uj_stroke_events,
+            self.paid_stroke_events_total
+        );
         let pred_gate_org_samples = json!({
             "total_samples": self.pred_gate_total_samples,
             "nodes_ge_2": self.pred_gate_nodes_ge_2,
@@ -5627,9 +5896,17 @@ impl D5bFunnelTracker {
                 json!(self.any_paid_stroke_never_stage3_count),
             );
             obj.insert("eq_1uj_stroke_events".to_string(), json!(self.eq_1uj_stroke_events));
-            obj.insert("le_2uj_stroke_events".to_string(), json!(self.le_2uj_stroke_events));
+            obj.insert("eq_2uj_stroke_events".to_string(), json!(self.eq_2uj_stroke_events));
             obj.insert("3_to_5uj_stroke_events".to_string(), json!(self.b3_to_5uj_stroke_events));
             obj.insert("gt5uj_stroke_events".to_string(), json!(self.gt5uj_stroke_events));
+            obj.insert(
+                "nonpositive_fresh_payment_rejected".to_string(),
+                json!(self.nonpositive_fresh_payment_rejected),
+            );
+            obj.insert(
+                "escrow_only_stroke_ticks".to_string(),
+                json!(w.life.stroke_escrow_only_ticks),
+            );
             obj.insert("strict_stage4_records_cap".to_string(), json!(256usize));
             obj.insert(
                 "strict_stage4_records_truncated".to_string(),
@@ -5876,13 +6153,15 @@ fn aggregate_d5b_across_seeds(seed_reports: &[Value]) -> Value {
         "paid_without_drive_weight_orgs",
         "true_duplications_s2",
         "paid_stroke_events_total",
+        "nonpositive_fresh_payment_rejected",
+        "escrow_only_stroke_ticks",
         "paid_stroke_uj_total",
         "post_t0_paid_stroke_events",
         "post_t0_paid_stroke_uj",
         "stage4_paid_stroke_events",
         "stage4_paid_stroke_uj",
         "eq_1uj_stroke_events",
-        "le_2uj_stroke_events",
+        "eq_2uj_stroke_events",
         "3_to_5uj_stroke_events",
         "gt5uj_stroke_events",
     ] {
@@ -5906,6 +6185,7 @@ fn cohort_ablation_audit(
     use_prepaid_escrow: bool,
     disable_fixed_rollout: bool,
     use_funded_target_slew: bool,
+    use_settled_intero: bool,
 ) -> Value {
     let (tier, idx) = sim_life::select_taxis_cohort_indices(organisms);
     if idx.is_empty() {
@@ -5917,6 +6197,7 @@ fn cohort_ablation_audit(
                 "use_prepaid_stroke_escrow": use_prepaid_escrow,
                 "disable_fixed_rollout_candidates": disable_fixed_rollout,
                 "use_funded_target_slew": use_funded_target_slew,
+                "use_settled_interoception": use_settled_intero,
             },
         });
     }
@@ -5941,6 +6222,7 @@ fn cohort_ablation_audit(
                 use_prepaid_escrow,
                 disable_fixed_rollout,
                 use_funded_target_slew,
+                use_settled_intero,
             );
             arms.insert(
                 name.to_string(),
@@ -6022,6 +6304,7 @@ fn cohort_ablation_audit(
         use_prepaid_escrow,
         disable_fixed_rollout,
         use_funded_target_slew,
+        use_settled_intero,
     );
     let (d_addback_eta0, _) = sim_life::taxis_assay_cohort_opts_r2(
         &add_back,
@@ -6036,6 +6319,7 @@ fn cohort_ablation_audit(
         use_prepaid_escrow,
         disable_fixed_rollout,
         use_funded_target_slew,
+        use_settled_intero,
     );
     let cohort_weights: Vec<Value> = idx
         .iter()
@@ -6074,6 +6358,7 @@ fn cohort_ablation_audit(
             "use_prepaid_stroke_escrow": use_prepaid_escrow,
             "disable_fixed_rollout_candidates": disable_fixed_rollout,
             "use_funded_target_slew": use_funded_target_slew,
+            "use_settled_interoception": use_settled_intero,
         },
         "add_back_bit_identical": d_intact_eta0.taxis_gain.to_bits() == d_addback_eta0.taxis_gain.to_bits()
             && d_intact_eta0.v_ratio.to_bits() == d_addback_eta0.v_ratio.to_bits(),
@@ -11197,7 +11482,7 @@ fn run_step1_prepilot(ckpt_dir: &Path, rehearsal_seed: u64, out: &Path) -> Resul
             "Probe 1: expected 0 extracellular field mass after 16k with excision disabled"
         );
         ensure!(
-            w.patho.viral_mass_total() == 0 && w.patho.arena.strains.is_empty(),
+            w.patho.viral_mass_total() == 0 && w.patho.arena.strains().is_empty(),
             "Probe 1: expected 0 viral strains/mass after 16k with excision disabled"
         );
         let mut cell_counts = BTreeMap::<usize, usize>::new();
@@ -11390,7 +11675,7 @@ fn run_step1_prepilot(ckpt_dir: &Path, rehearsal_seed: u64, out: &Path) -> Resul
             "final_viral_mass_umol": w.patho.viral_mass_total(),
             "final_active_strains": w.patho.extant_viral_strain_count(),
             "founder_host_alive_at_end": w.life.organisms.iter().any(|o| o.id == founder_host_id),
-            "arena_capacity_audit": arena_capacity_audit(&w.patho.arena),
+            "arena_capacity_audit": arena_capacity_audit(&w),
             "zero_drift": w.ledger.totals() == w.initial,
             "atomic_drift": drift(&w),
             "series": series,
@@ -11571,7 +11856,7 @@ fn run_step1_prepilot(ckpt_dir: &Path, rehearsal_seed: u64, out: &Path) -> Resul
         eligible_newborns += w_fresh.life.last_step_births.len() as u64;
         funnel.observe_tick(&w_fresh, t_now);
 
-        for (&sid, s) in &w_fresh.patho.arena.strains {
+        for (&sid, s) in w_fresh.patho.arena.strains() {
             let founder = if let Some(&f) = strain_to_founder.get(&sid) {
                 f
             } else {
@@ -11735,6 +12020,7 @@ fn run_step1_prepilot(ckpt_dir: &Path, rehearsal_seed: u64, out: &Path) -> Resul
         w_fresh.life.use_prepaid_stroke_escrow,
         w_fresh.life.disable_fixed_rollout_candidates,
         w_fresh.life.use_funded_target_slew,
+        w_fresh.life.use_settled_interoception,
     );
     let (diag_raw, _) = sim_life::taxis_assay_cohort_opts_r2(
         &w_fresh.life.organisms,
@@ -11749,6 +12035,7 @@ fn run_step1_prepilot(ckpt_dir: &Path, rehearsal_seed: u64, out: &Path) -> Resul
         w_fresh.life.use_prepaid_stroke_escrow,
         w_fresh.life.disable_fixed_rollout_candidates,
         w_fresh.life.use_funded_target_slew,
+        w_fresh.life.use_settled_interoception,
     );
     let (diag_reset, _) = sim_life::taxis_assay_cohort_opts_r2(
         &w_fresh.life.organisms,
@@ -11763,6 +12050,7 @@ fn run_step1_prepilot(ckpt_dir: &Path, rehearsal_seed: u64, out: &Path) -> Resul
         w_fresh.life.use_prepaid_stroke_escrow,
         w_fresh.life.disable_fixed_rollout_candidates,
         w_fresh.life.use_funded_target_slew,
+        w_fresh.life.use_settled_interoception,
     );
     let ablation_audit = cohort_ablation_audit(
         &w_fresh.life.organisms,
@@ -11770,6 +12058,7 @@ fn run_step1_prepilot(ckpt_dir: &Path, rehearsal_seed: u64, out: &Path) -> Resul
         w_fresh.life.use_prepaid_stroke_escrow,
         w_fresh.life.disable_fixed_rollout_candidates,
         w_fresh.life.use_funded_target_slew,
+        w_fresh.life.use_settled_interoception,
     );
     let anchor_adhesion_end = anchor_adhesion_census_json(&w_fresh.life.organisms, &w_fresh);
     let prev_40k = w_fresh.live_viral_prevalence();
@@ -11885,7 +12174,7 @@ fn run_step1_prepilot(ckpt_dir: &Path, rehearsal_seed: u64, out: &Path) -> Resul
             "top_founders": top_founders_json,
         },
         "funnel": funnel_json,
-        "arena_capacity_audit": arena_capacity_audit(&w_fresh.patho.arena),
+        "arena_capacity_audit": arena_capacity_audit(&w_fresh),
         "zero_drift": w_fresh.ledger.totals() == w_fresh.initial,
         "atomic_drift": drift(&w_fresh),
     });
@@ -11924,7 +12213,7 @@ fn run_step1_prepilot(ckpt_dir: &Path, rehearsal_seed: u64, out: &Path) -> Resul
     }
 
     let mut base_s2f = strain_to_founder;
-    for (&sid, s) in &seed_template.patho.arena.strains {
+    for (&sid, s) in seed_template.patho.arena.strains() {
         if !base_s2f.contains_key(&sid) {
             let f = if s.parent_id == 0 {
                 sid
@@ -11968,7 +12257,7 @@ fn run_step1_prepilot(ckpt_dir: &Path, rehearsal_seed: u64, out: &Path) -> Resul
                         let mut series = Vec::new();
                         for step in 1..=viral_ticks {
                             sim(fork.step())?;
-                            for (&sid, s) in &fork.patho.arena.strains {
+                            for (&sid, s) in fork.patho.arena.strains() {
                                 if !local_s2f.contains_key(&sid) {
                                     let f = if s.parent_id == 0 {
                                         sid
@@ -12105,7 +12394,7 @@ fn run_step1_prepilot(ckpt_dir: &Path, rehearsal_seed: u64, out: &Path) -> Resul
                             "zero_denom_tip_count": zero_denom_tip_count,
                             "unweighted_mean_omega_smoothed": unweighted_mean_omega_smoothed,
                             "post_fork_founder_summary": post_fork_founder_summary,
-                            "arena_capacity_audit": arena_capacity_audit(&fork.patho.arena),
+                            "arena_capacity_audit": arena_capacity_audit(&fork),
                             "atomic_drift": drift(&fork),
                             "hash": sim(fork.hash())?,
                             "series": series,
@@ -12154,7 +12443,7 @@ fn run_step1_prepilot(ckpt_dir: &Path, rehearsal_seed: u64, out: &Path) -> Resul
         "on_field_updates": on_field_updates,
         "off_host_updates": off_host_updates,
         "off_field_updates": off_field_updates,
-        "base_arena_capacity_audit": arena_capacity_audit(&seed_template.patho.arena),
+        "base_arena_capacity_audit": arena_capacity_audit(&seed_template),
         "immune_on": results["immune_on"],
         "immune_off": results["immune_off"],
     });
@@ -12216,7 +12505,7 @@ fn run_step0_check(ckpt: &Path, out: &Path) -> Result<()> {
         cur
     };
     let mut s2f = BTreeMap::<u32, u32>::new();
-    for (&sid, _) in &w_ck.patho.arena.strains {
+    for (&sid, _) in w_ck.patho.arena.strains() {
         s2f.insert(sid, resolve_founder(&w_ck.patho.arena, sid));
     }
     let mut ever_sexual_spores = BTreeMap::<u64, u64>::new();
@@ -12233,7 +12522,7 @@ fn run_step0_check(ckpt: &Path, out: &Path) -> Result<()> {
             sim(w_ck.step())?;
             step_ns += t0.elapsed().as_nanos();
             let t1 = Instant::now();
-            for (&sid, s) in &w_ck.patho.arena.strains {
+            for (&sid, s) in w_ck.patho.arena.strains() {
                 if !s2f.contains_key(&sid) {
                     let f = if s.parent_id == 0 {
                         sid
@@ -14674,6 +14963,7 @@ fn run_continue_pilot(
             w.life.use_prepaid_stroke_escrow,
             w.life.disable_fixed_rollout_candidates,
             w.life.use_funded_target_slew,
+            w.life.use_settled_interoception,
         );
         let canonical_gate2a = json!({
             "v_ratio": canon_diag.v_ratio,
@@ -14712,6 +15002,7 @@ fn run_continue_pilot(
                 w.life.use_prepaid_stroke_escrow,
                 w.life.disable_fixed_rollout_candidates,
                 w.life.use_funded_target_slew,
+                w.life.use_settled_interoception,
             );
             rot_vr_sum += d_k.v_ratio;
             rot_g_sum += d_k.taxis_gain;
@@ -14758,6 +15049,7 @@ fn run_continue_pilot(
                 w.life.use_prepaid_stroke_escrow,
                 w.life.disable_fixed_rollout_candidates,
                 w.life.use_funded_target_slew,
+                w.life.use_settled_interoception,
             );
             rot_rc_vr_sum += d_k.v_ratio;
             rot_rc_g_sum += d_k.taxis_gain;
@@ -14797,6 +15089,7 @@ fn run_continue_pilot(
                 w.life.use_prepaid_stroke_escrow,
                 w.life.disable_fixed_rollout_candidates,
                 w.life.use_funded_target_slew,
+                w.life.use_settled_interoception,
             );
             json!({
                 "v_ratio": d.v_ratio,
@@ -14827,6 +15120,7 @@ fn run_continue_pilot(
             w.life.use_prepaid_stroke_escrow,
             w.life.disable_fixed_rollout_candidates,
             w.life.use_funded_target_slew,
+            w.life.use_settled_interoception,
         );
         let reset_heritable = json!({
             "v_ratio": reset_d.v_ratio,
@@ -14849,6 +15143,7 @@ fn run_continue_pilot(
             w.life.use_prepaid_stroke_escrow,
             w.life.disable_fixed_rollout_candidates,
             w.life.use_funded_target_slew,
+            w.life.use_settled_interoception,
         );
         let reset_heritable_cad4 = json!({
             "v_ratio": reset_cad4_d.v_ratio,
@@ -14871,6 +15166,7 @@ fn run_continue_pilot(
             w.life.use_prepaid_stroke_escrow,
             w.life.disable_fixed_rollout_candidates,
             w.life.use_funded_target_slew,
+            w.life.use_settled_interoception,
         );
 
         let mut obj = serde_json::Map::new();
@@ -15532,7 +15828,7 @@ fn run_continue_pilot(
     );
     out_obj.insert(
         "arena_capacity_audit".to_string(),
-        arena_capacity_audit(&w.patho.arena),
+        arena_capacity_audit(&w),
     );
     out_obj.insert("r2_audit".to_string(), r2_world_audit_json(&w));
     out_obj.insert("samples".to_string(), json!(samples));
@@ -15633,6 +15929,7 @@ fn run_forensics_64k(
             w.life.use_prepaid_stroke_escrow,
             w.life.disable_fixed_rollout_candidates,
             w.life.use_funded_target_slew,
+            w.life.use_settled_interoception,
         );
         let (rc4_d, _) = sim_life::taxis_assay_cohort_opts_r2(
             orgs,
@@ -15647,6 +15944,7 @@ fn run_forensics_64k(
             w.life.use_prepaid_stroke_escrow,
             w.life.disable_fixed_rollout_candidates,
             w.life.use_funded_target_slew,
+            w.life.use_settled_interoception,
         );
         let (rleg_d, _) = sim_life::taxis_assay_cohort_opts_r2(
             orgs,
@@ -15661,6 +15959,7 @@ fn run_forensics_64k(
             w.life.use_prepaid_stroke_escrow,
             w.life.disable_fixed_rollout_candidates,
             w.life.use_funded_target_slew,
+            w.life.use_settled_interoception,
         );
         Ok(json!({
             "tick": w.tick,
@@ -15814,6 +16113,7 @@ fn run_forensics_64k(
                     w.life.use_prepaid_stroke_escrow,
                     w.life.disable_fixed_rollout_candidates,
                     w.life.use_funded_target_slew,
+                    w.life.use_settled_interoception,
                 );
                 let (_tier, cohort_idx) = sim_life::select_taxis_cohort_indices(orgs);
                 for &idx in &cohort_idx {
@@ -20188,7 +20488,7 @@ mod tests {
         assert!(audit_empty["physical_causal_assay"]["report"].is_null());
         assert_eq!(audit_empty["physical_causal_flat_null"]["available"], json!(false));
         assert!(audit_empty["physical_causal_flat_null"]["report"].is_null());
-        let ab_empty = cohort_ablation_audit(&[], w.seed, false, false, false);
+        let ab_empty = cohort_ablation_audit(&[], w.seed, false, false, false, false);
         assert_eq!(ab_empty["available"], json!(false));
 
         // P0.7: 4-bin stroke histogram and Stage3-earlier vs never-Stage3 distinction.
@@ -20237,13 +20537,78 @@ mod tests {
                 l_turn: false,
             });
         }
+        wf.life.stroke_escrow_only_ticks = 7;
         tracker.observe_tick(&wf, 2);
         let out = tracker.finalize(&wf, 2);
+        assert_eq!(out["paid_stroke_events_total"].as_u64(), Some(5));
         assert_eq!(out["eq_1uj_stroke_events"].as_u64(), Some(1));
-        assert_eq!(out["le_2uj_stroke_events"].as_u64(), Some(2));
+        assert_eq!(out["eq_2uj_stroke_events"].as_u64(), Some(1));
         assert_eq!(out["3_to_5uj_stroke_events"].as_u64(), Some(2));
         assert_eq!(out["gt5uj_stroke_events"].as_u64(), Some(1));
+        assert_eq!(out["nonpositive_fresh_payment_rejected"].as_u64(), Some(0));
+        assert_eq!(out["escrow_only_stroke_ticks"].as_u64(), Some(7));
         assert_eq!(out["any_paid_stroke_non_stage4_count"].as_u64(), Some(2));
         assert_eq!(out["any_paid_stroke_never_stage3_count"].as_u64(), Some(1));
+
+        // Dedicated non-positive fresh-payment rejection sub-check: paid_uj <= 0 is rejected
+        // cleanly without incrementing paid_stroke_events_total or any histogram bin.
+        let mut tracker_neg = D5bFunnelTracker::new(&wf);
+        wf.life.last_step_births.clear();
+        wf.life.last_step_paid_strokes.clear();
+        tracker_neg.observe_tick(&wf, 1);
+        for &(org_id, paid_uj) in &[(301u64, 0i64), (301u64, -1i64), (301u64, 2i64)] {
+            wf.life.last_step_paid_strokes.push(sim_life::PaidStrokeEvent {
+                org_id,
+                paid_uj,
+                nodes: 3,
+                anchored: false,
+                muscle_ge_008: true,
+                neural_gt_002: true,
+                l_drive: true,
+                l_turn: false,
+            });
+        }
+        tracker_neg.observe_tick(&wf, 2);
+        let out_neg = tracker_neg.finalize(&wf, 2);
+        assert_eq!(out_neg["nonpositive_fresh_payment_rejected"].as_u64(), Some(2));
+        assert_eq!(out_neg["paid_stroke_events_total"].as_u64(), Some(1));
+        assert_eq!(out_neg["eq_1uj_stroke_events"].as_u64(), Some(0));
+        assert_eq!(out_neg["eq_2uj_stroke_events"].as_u64(), Some(1));
+        assert_eq!(out_neg["3_to_5uj_stroke_events"].as_u64(), Some(0));
+        assert_eq!(out_neg["gt5uj_stroke_events"].as_u64(), Some(0));
+        assert_eq!(out_neg["escrow_only_stroke_ticks"].as_u64(), Some(7));
+
+        // Step 3 parity: evaluate_world_taxis_suite matches bit-for-bit across repeated/shared calls.
+        let mut w_par = World::new(826).expect("world");
+        w_par.life.apply_candidate_v21_defaults();
+        w_par.life.set_prepaid_stroke_escrow(true);
+        w_par.life.set_r2_modes(true, true, true, true, true);
+        let mut org_p = sim_life::canonical_anguilliform_swimmer(5);
+        org_p.id = 901;
+        org_p.biomass = 160;
+        org_p.atp_uj = 300_000;
+        org_p.brain.w_reflex[1][2] = 0.7;
+        org_p.brain.w_reflex[1][3] = -0.7;
+        w_par.life.organisms.push(org_p);
+        let s1 = evaluate_world_taxis_suite(&w_par);
+        let s2 = evaluate_world_taxis_suite(&w_par);
+        assert_eq!(s1.cohort_ids, s2.cohort_ids);
+        assert_eq!(s1.to_inspect_json(), s2.to_inspect_json());
+        assert_eq!(
+            s1.to_inspect_json()["cadence4"]["v_ratio"]
+                .as_f64()
+                .map(f64::to_bits),
+            Some(s1.cadence4.v_ratio.to_bits())
+        );
+        assert_eq!(
+            s1.to_inspect_json()["top32"]["taxis_gain"]
+                .as_f64()
+                .map(f64::to_bits),
+            Some(s1.top32.taxis_gain.to_bits())
+        );
+        assert_eq!(
+            s1.to_inspect_json()["ablations"]["flags"]["use_settled_interoception"],
+            json!(w_par.life.use_settled_interoception)
+        );
     }
 }

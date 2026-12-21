@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use sim_world::World;
 use std::{io::Read, path::Path, time::Duration};
 
-const FORMAT: u32 = 14;
+const FORMAT: u32 = 15;
+const LEGACY_FORMAT_V14: u32 = 14;
 const LEGACY_FORMAT_V13: u32 = 13;
 const LEGACY_FORMAT_V12: u32 = 12;
 const LEGACY_FORMAT_V11: u32 = 11;
@@ -187,6 +188,7 @@ pub fn unpack_with_provenance(data: &[u8]) -> Result<UnpackedWorld> {
     let version = u32::from_le_bytes(data[4..8].try_into()?);
     ensure!(
         version == FORMAT
+            || version == LEGACY_FORMAT_V14
             || version == LEGACY_FORMAT_V13
             || version == LEGACY_FORMAT_V12
             || version == LEGACY_FORMAT_V11
@@ -212,6 +214,10 @@ pub fn unpack_with_provenance(data: &[u8]) -> Result<UnpackedWorld> {
     );
     let (mut world, mut provenance_notes) = match version {
         FORMAT => (codec().deserialize::<World>(&raw)?, Vec::new()),
+        LEGACY_FORMAT_V14 => {
+            let legacy: sim_world::legacy_v14::WorldV14 = codec().deserialize(&raw)?;
+            legacy.into_world_with_provenance()
+        }
         LEGACY_FORMAT_V13 => {
             let legacy: sim_world::legacy_v13::WorldV13 = codec().deserialize(&raw)?;
             legacy.into_world_with_provenance()
@@ -594,7 +600,7 @@ mod tests {
 
     #[test]
     fn v1_checkpoint_header_is_rejected_with_unsupported_version() {
-        for bad_ver in [1u32, 2u32, 10u32, 15u32] {
+        for bad_ver in [1u32, 2u32, 10u32, 16u32] {
             let mut bad = Vec::with_capacity(64);
             bad.extend_from_slice(b"GNSC");
             bad.extend_from_slice(&bad_ver.to_le_bytes());
@@ -1203,12 +1209,20 @@ mod tests {
         assert_eq!(&encoded_v12[..36], &expected_prefix[..]);
         assert_eq!(&encoded_v12[encoded_v12.len() - 46..], &expected_v12_tail[..]);
 
-        let encoded = bincode::serialize(&org).unwrap();
-        assert_eq!(&encoded[..36], &expected_prefix[..]);
         let mut expected_v13_tail = Vec::with_capacity(54);
         expected_v13_tail.extend_from_slice(&expected_v12_tail);
         expected_v13_tail.extend_from_slice(&org.stroke_prepaid_uj().to_le_bytes());
-        assert_eq!(&encoded[encoded.len() - 54..], &expected_v13_tail[..]);
+        let encoded_v14 = bincode::serialize(&sim_life::OrganismV14(org.clone())).unwrap();
+        assert_eq!(&encoded_v14[..36], &expected_prefix[..]);
+        assert_eq!(&encoded_v14[encoded_v14.len() - 54..], &expected_v13_tail[..]);
+
+        let mut expected_v15_tail = Vec::with_capacity(59);
+        expected_v15_tail.extend_from_slice(&expected_v13_tail);
+        expected_v15_tail.extend_from_slice(&org.graph.revision.to_le_bytes());
+        expected_v15_tail.push(0u8);
+        let encoded = bincode::serialize(&org).unwrap();
+        assert_eq!(&encoded[..36], &expected_prefix[..]);
+        assert_eq!(&encoded[encoded.len() - 59..], &expected_v15_tail[..]);
 
         let decoded: sim_life::Organism = bincode::deserialize(&encoded).unwrap();
         assert_eq!(decoded.stroke_prepaid_uj().to_bits(), 0.375f64.to_bits());
@@ -1573,12 +1587,13 @@ mod tests {
             exposure: 0.42,
         });
 
-        let (_h, packed_v14) = pack(&w).unwrap();
-        assert_eq!(u32::from_le_bytes(packed_v14[4..8].try_into().unwrap()), 14);
-        let unpacked_v14 = unpack_with_provenance(&packed_v14).unwrap();
-        assert_eq!(unpacked_v14.format_version, 14);
-        assert!(unpacked_v14.provenance_notes.is_empty());
-        let mut w_resumed = unpacked_v14.world;
+        let (_h, packed_v15) = pack(&w).unwrap();
+        assert_eq!(u32::from_le_bytes(packed_v15[4..8].try_into().unwrap()), 15);
+        let unpacked_v15 = unpack_with_provenance(&packed_v15).unwrap();
+        assert_eq!(unpacked_v15.format_version, 15);
+        assert!(unpacked_v15.provenance_notes.is_empty());
+        let mut w_resumed = unpacked_v15.world;
+        assert!(w_resumed.patho.arena.telemetry_available());
         assert!(w_resumed.life.disable_optical_relief);
         assert!(!w_resumed.life.use_projected_area_optical);
         assert!(w_resumed.life.enable_f2_same_layer_par);
@@ -1610,6 +1625,23 @@ mod tests {
         w_ref.advance(128).unwrap();
         w_resumed.advance(128).unwrap();
         assert_eq!(w_ref.hash().unwrap(), w_resumed.hash().unwrap());
+
+        // Legacy GNSC v14 frame packed from WorldV14 must unpack cleanly, add v14 provenance note +
+        // mark viral refusal telemetry unavailable, preserve R2 flags, and maintain zero atomic drift.
+        let raw_v14 = codec()
+            .serialize(&sim_world::legacy_v14::WorldV14::from_world(&w))
+            .unwrap();
+        let env14 = encode_envelope_for_test(LEGACY_FORMAT_V14, &raw_v14);
+        let unpacked_v14 = unpack_with_provenance(&env14).unwrap();
+        assert_eq!(unpacked_v14.format_version, 14);
+        let notes14 = unpacked_v14.provenance_notes.join("\n");
+        assert!(notes14.contains("GNSC v14"));
+        assert!(notes14.contains("pre-v15 viral refusal telemetry unavailable"));
+        let w14 = unpacked_v14.world;
+        assert!(!w14.patho.arena.telemetry_available());
+        assert!(w14.life.use_settled_interoception);
+        assert!(w14.life.use_funded_target_slew);
+        assert_eq!(w14.audit(), Ok(()));
 
         // Legacy GNSC v13 frame packed from WorldV13 must unpack cleanly, add provenance note,
         // preserve prepaid escrow and v13 flags, initialize all R2 flags to false, and maintain zero atomic drift.
@@ -1674,11 +1706,11 @@ mod tests {
         assert_eq!(w11.audit(), Ok(()));
 
         // Version 10 header must be explicitly rejected (no silent decoding against ambiguous pre-cleanup v10).
-        let mut env10 = packed_v14.clone();
+        let mut env10 = packed_v15.clone();
         env10[4..8].copy_from_slice(&10u32.to_le_bytes());
         assert!(
             unpack_with_provenance(&env10).is_err(),
-            "ambiguous version 10 checkpoint must be rejected after FORMAT bump to 14"
+            "ambiguous version 10 checkpoint must be rejected after FORMAT bump to 15"
         );
 
         // Legacy GNSC v9 frame packed from WorldV9 must unpack cleanly, add provenance note,
@@ -1996,5 +2028,1215 @@ mod tests {
             );
         }
         assert_eq!(resumed.audit(), Ok(()));
+    }
+
+    fn make_seeded_org(
+        template: &sim_life::Organism,
+        id: u64,
+        genome: protocol::Genome,
+        cell: usize,
+        pos: [f64; 3],
+        biomass: i64,
+        atp_uj: i64,
+    ) -> sim_life::Organism {
+        let mut org = template.clone();
+        org.id = id;
+        org.parent = 0;
+        org.second_parent = 0;
+        org.birth_tick = 0;
+        org.generation = 1;
+        org.cell = cell;
+        org.position = pos;
+        org.biomass = biomass;
+        org.atp_uj = atp_uj;
+        org.body_water_umol = 0;
+        *org.autotrophic_stock_mut() = 0.0;
+        org.set_last_senescence_tick(0);
+        org.set_stroke_prepaid_uj(0.0);
+        org.graph = sim_life::development::develop(&genome, 1.0, 0.0);
+        org.expr = sim_life::development::express(&genome);
+        *org.genome = genome;
+        org.nodes = org.graph.nodes.len();
+        org.mechanics = sim_life::mechanics::Mechanics::from_graph(&org.graph, pos);
+        org.graph_matches_genome = false;
+        org.refresh_biomech_cache();
+        org
+    }
+
+    #[test]
+    fn gnsc_v15_preloaded_actuator_continuity_and_revision_roundtrip() {
+        let mut w = World::new(815).unwrap();
+        w.life.mutations_enabled = false;
+        w.life.use_funded_target_slew = true;
+        w.life.use_prepaid_stroke_escrow = true;
+
+        let shelf_c = sim_life::sphere::sphere().default_shelf_cells[0];
+        let elev_s = w.geo.elevation_m(shelf_c, 0);
+        let sea_s = w.geo.sea_level_m(0);
+        let depth_s = (sea_s - elev_s).max(1.0);
+        let g_hydro = sim_life::development::eight_form_fixtures()[6].1.clone();
+        let m_org = sim_life::reactions::Reaction::Photosynthesis
+            .react(&mut w.ledger, 240)
+            .unwrap();
+        w.ocean_chem.reconcile_with_ledger(&w.geo, w.tick, &w.ledger);
+        let next_oid = w.life.organisms.iter().map(|o| o.id).max().unwrap_or(0) + 10;
+        let template = w.life.organisms[0].clone();
+        let mut org = make_seeded_org(
+            &template,
+            next_oid,
+            g_hydro,
+            shelf_c,
+            [0.0, 0.0, sea_s - 0.45 * depth_s],
+            m_org,
+            500_000,
+        );
+        org.graph.revision = 3;
+        org.expr.neural = 0.7;
+        org.expr.muscle = 0.6;
+        org.expr.photo = 0.0;
+        org.brain.w_act[0].fill(2.5);
+        org.brain.forebrain.w_reflex[0].fill(2.5);
+        org.refresh_biomech_cache();
+        w.life.organisms.push(org);
+        w.life.organisms.sort_by_key(|o| (o.cell, o.id));
+
+        w.advance(16).unwrap();
+        {
+            let target = w
+                .life
+                .organisms
+                .iter_mut()
+                .find(|o| o.id == next_oid)
+                .expect("seeded hydro organism alive");
+            assert_eq!(target.graph.revision, 3);
+            w.life.spent_uj += i128::from(target.atp_uj);
+            target.atp_uj = 0;
+            target.set_stroke_prepaid_uj(0.375);
+        }
+        assert_eq!(w.audit(), Ok(()));
+
+        let (_h, packed) = pack(&w).unwrap();
+        assert_eq!(u32::from_le_bytes(packed[4..8].try_into().unwrap()), 15);
+        let unpacked = unpack_with_provenance(&packed).unwrap();
+        assert_eq!(unpacked.format_version, 15);
+        assert!(unpacked.provenance_notes.is_empty());
+
+        let mut expected = w;
+        let mut resumed = unpacked.world;
+        assert_eq!(resumed.audit(), Ok(()));
+        assert_eq!(resumed.hash().unwrap(), expected.hash().unwrap());
+        let r_org = resumed
+            .life
+            .organisms
+            .iter()
+            .find(|o| o.id == next_oid)
+            .unwrap();
+        assert_eq!(r_org.graph.revision, 3);
+        assert_eq!(r_org.atp_uj, 0);
+        assert_eq!(r_org.stroke_prepaid_uj().to_bits(), 0.375f64.to_bits());
+
+        for t in (expected.tick + 1)..=(expected.tick + 16) {
+            expected.advance(t).unwrap();
+            resumed.advance(t).unwrap();
+            assert_eq!(resumed.hash().unwrap(), expected.hash().unwrap(), "tick {t}");
+        }
+        assert_eq!(resumed.life.stroke_work_closure_violations, 0);
+        assert_eq!(resumed.audit(), Ok(()));
+        for (a, b) in expected.life.organisms.iter().zip(resumed.life.organisms.iter()) {
+            assert_eq!(a.id, b.id);
+            for k in 0..3 {
+                assert_eq!(a.position[k].to_bits(), b.position[k].to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn gnsc_v15_post_topology_edit_roundtrip() {
+        let mut w = World::new(816).unwrap();
+        w.life.mutations_enabled = false;
+        w.life.use_funded_target_slew = true;
+        w.life.use_prepaid_stroke_escrow = true;
+
+        let shelf_c = sim_life::sphere::sphere().default_shelf_cells[0];
+        let elev_s = w.geo.elevation_m(shelf_c, 0);
+        let sea_s = w.geo.sea_level_m(0);
+        let depth_s = (sea_s - elev_s).max(1.0);
+        let g_swim = sim_life::development::anguilliform_swimmer_fixture();
+        let m_org = sim_life::reactions::Reaction::Photosynthesis
+            .react(&mut w.ledger, 320)
+            .unwrap();
+        w.ocean_chem.reconcile_with_ledger(&w.geo, w.tick, &w.ledger);
+        let next_oid = w.life.organisms.iter().map(|o| o.id).max().unwrap_or(0) + 10;
+        let template = w.life.organisms[0].clone();
+        let mut org = make_seeded_org(
+            &template,
+            next_oid,
+            g_swim,
+            shelf_c,
+            [0.0, 0.0, sea_s - 0.5 * depth_s],
+            m_org,
+            1_000_000,
+        );
+        org.nodes = 3;
+        org.expr.neural = 0.7;
+        org.expr.muscle = 0.6;
+        org.brain.w_act[0].fill(2.0);
+        org.brain.forebrain.w_reflex[0].fill(2.0);
+        org.refresh_biomech_cache();
+        w.life.organisms.push(org);
+        w.life.organisms.sort_by_key(|o| (o.cell, o.id));
+        w.advance(8).unwrap();
+
+        // 1. Growth edit.
+        {
+            let o = w.life.organisms.iter_mut().find(|o| o.id == next_oid).unwrap();
+            o.nodes += 1;
+            o.mechanics.sync_node_masses(&o.graph);
+            o.refresh_biomech_cache();
+        }
+        let (_h1, p1) = pack(&w).unwrap();
+        let mut r1 = unpack_with_provenance(&p1).unwrap().world;
+        let mut e1 = w.clone();
+        e1.advance(e1.tick + 8).unwrap();
+        r1.advance(r1.tick + 8).unwrap();
+        assert_eq!(e1.hash().unwrap(), r1.hash().unwrap());
+
+        // 2. Regeneration revision bump.
+        w = e1;
+        {
+            let o = w.life.organisms.iter_mut().find(|o| o.id == next_oid).unwrap();
+            o.graph.revision = o.graph.revision.saturating_add(1);
+            o.refresh_biomech_cache();
+        }
+        let (_h2, p2) = pack(&w).unwrap();
+        let mut r2 = unpack_with_provenance(&p2).unwrap().world;
+        let mut e2 = w.clone();
+        e2.advance(e2.tick + 8).unwrap();
+        r2.advance(r2.tick + 8).unwrap();
+        assert_eq!(e2.hash().unwrap(), r2.hash().unwrap());
+
+        // 3. Limb severing (from canonical 4+ node state).
+        let mut w_sev = World::new(816).unwrap();
+        w_sev.life.mutations_enabled = false;
+        w_sev.life.use_funded_target_slew = true;
+        w_sev.life.use_prepaid_stroke_escrow = true;
+        let m_sev = sim_life::reactions::Reaction::Photosynthesis
+            .react(&mut w_sev.ledger, 320)
+            .unwrap();
+        w_sev
+            .ocean_chem
+            .reconcile_with_ledger(&w_sev.geo, w_sev.tick, &w_sev.ledger);
+        let sev_oid = w_sev.life.organisms.iter().map(|o| o.id).max().unwrap_or(0) + 10;
+        let tmpl_sev = w_sev.life.organisms[0].clone();
+        let mut org_sev = make_seeded_org(
+            &tmpl_sev,
+            sev_oid,
+            sim_life::development::anguilliform_swimmer_fixture(),
+            shelf_c,
+            [0.0, 0.0, sea_s - 0.5 * depth_s],
+            m_sev,
+            1_000_000,
+        );
+        org_sev.expr.neural = 0.7;
+        org_sev.expr.muscle = 0.6;
+        org_sev.brain.w_act[0].fill(2.0);
+        org_sev.brain.forebrain.w_reflex[0].fill(2.0);
+        org_sev.refresh_biomech_cache();
+        w_sev.life.organisms.push(org_sev);
+        w_sev.life.organisms.sort_by_key(|o| (o.cell, o.id));
+        w_sev.advance(4).unwrap();
+        let (sev_cell, sev_bio) = {
+            let idx = w_sev.life.organisms.iter().position(|o| o.id == sev_oid).unwrap();
+            let v_last = w_sev.life.organisms[idx].nodes.saturating_sub(1);
+            let (_, lost, _) = w_sev.life.organisms[idx]
+                .sever_limb_with_map(v_last, &mut w_sev.ledger)
+                .unwrap();
+            (w_sev.life.organisms[idx].cell, lost)
+        };
+        w_sev.life.deposit_bed_detritus(sev_cell, sev_bio);
+        let (_h3, p3) = pack(&w_sev).unwrap();
+        let mut r3 = unpack_with_provenance(&p3).unwrap().world;
+        let mut e3 = w_sev;
+        assert_eq!(e3.audit(), Ok(()));
+        assert_eq!(r3.audit(), Ok(()));
+        e3.advance(e3.tick + 8).unwrap();
+        r3.advance(r3.tick + 8).unwrap();
+        assert_eq!(e3.hash().unwrap(), r3.hash().unwrap());
+        assert_eq!(r3.audit(), Ok(()));
+    }
+
+    #[test]
+    fn gnsc_v15_track_strokes_observer_invariance() {
+        let mut w_off = World::new(817).unwrap();
+        w_off.life.mutations_enabled = false;
+        w_off.life.use_funded_target_slew = false;
+        w_off.life.use_prepaid_stroke_escrow = false;
+
+        let shelf_c = sim_life::sphere::sphere().default_shelf_cells[0];
+        let sea_s = w_off.geo.sea_level_m(0);
+        let elev_s = w_off.geo.elevation_m(shelf_c, 0);
+        let depth_s = (sea_s - elev_s).max(1.0);
+        let g_swim = sim_life::development::anguilliform_swimmer_fixture();
+        let m_org = sim_life::reactions::Reaction::Photosynthesis
+            .react(&mut w_off.ledger, 260)
+            .unwrap();
+        w_off.ocean_chem.reconcile_with_ledger(&w_off.geo, w_off.tick, &w_off.ledger);
+        let oid = w_off.life.organisms.iter().map(|o| o.id).max().unwrap_or(0) + 10;
+        let template = w_off.life.organisms[0].clone();
+        let mut org = make_seeded_org(
+            &template,
+            oid,
+            g_swim,
+            shelf_c,
+            [0.0, 0.0, sea_s - 0.5 * depth_s],
+            m_org,
+            1_000_000,
+        );
+        org.expr.neural = 0.7;
+        org.expr.muscle = 0.6;
+        org.brain.w_act[0].fill(2.5);
+        org.brain.forebrain.w_reflex[0].fill(2.5);
+        org.refresh_biomech_cache();
+        w_off.life.organisms.push(org);
+        w_off.life.organisms.sort_by_key(|o| (o.cell, o.id));
+
+        let mut w_on = w_off.clone();
+        w_off.life.track_stroke_telemetry = false;
+        w_on.life.track_stroke_telemetry = true;
+
+        w_off.advance(16).unwrap();
+        w_on.advance(16).unwrap();
+        assert_eq!(w_off.hash().unwrap(), w_on.hash().unwrap());
+        let (_h_off, p_off) = pack(&w_off).unwrap();
+        let (_h_on, p_on) = pack(&w_on).unwrap();
+        assert_eq!(p_off, p_on, "track_strokes must not leak into GNSC v15 wire");
+    }
+
+    #[test]
+    fn gnsc_v15_rejects_malformed_actuator_energy_wire() {
+        let mut w = World::new(818).unwrap();
+        w.life.mutations_enabled = false;
+        w.life.use_funded_target_slew = true;
+        let shelf_c = sim_life::sphere::sphere().default_shelf_cells[0];
+        let sea_s = w.geo.sea_level_m(0);
+        let elev_s = w.geo.elevation_m(shelf_c, 0);
+        let depth_s = (sea_s - elev_s).max(1.0);
+        let g_swim = sim_life::development::anguilliform_swimmer_fixture();
+        let m_org = sim_life::reactions::Reaction::Photosynthesis
+            .react(&mut w.ledger, 260)
+            .unwrap();
+        w.ocean_chem.reconcile_with_ledger(&w.geo, w.tick, &w.ledger);
+        let oid = w.life.organisms.iter().map(|o| o.id).max().unwrap_or(0) + 10;
+        let template = w.life.organisms[0].clone();
+        let mut org = make_seeded_org(
+            &template,
+            oid,
+            g_swim,
+            shelf_c,
+            [0.0, 0.0, sea_s - 0.5 * depth_s],
+            m_org,
+            1_000_000,
+        );
+        org.graph.revision = 7;
+        org.expr.neural = 0.7;
+        org.expr.muscle = 0.6;
+        org.brain.w_act[0].fill(2.5);
+        org.brain.forebrain.w_reflex[0].fill(2.5);
+        org.refresh_biomech_cache();
+        w.life.organisms.push(org);
+        w.life.organisms.sort_by_key(|o| (o.cell, o.id));
+        w.advance(4).unwrap();
+
+        let target = w.life.organisms.iter().find(|o| o.id == oid).unwrap();
+        let raw = codec().serialize(target).unwrap();
+        assert!(codec().deserialize::<sim_life::Organism>(&raw).is_ok());
+
+        let hdr = [
+            target.graph.revision.to_le_bytes()[0],
+            target.graph.revision.to_le_bytes()[1],
+            target.graph.revision.to_le_bytes()[2],
+            target.graph.revision.to_le_bytes()[3],
+            1u8,
+            target.nodes as u8,
+            u8::from(target.mechanics.swim_pitched),
+        ];
+        let search_start = raw.len().saturating_sub(4096);
+        let pos = raw[search_start..]
+            .windows(hdr.len())
+            .rposition(|win| win == hdr)
+            .map(|rel| search_start + rel)
+            .expect("locate v15 ActuatorEnergyWire header in serialized Organism");
+
+        let mut bad_sig = raw.clone();
+        bad_sig[pos + 7] ^= 1;
+        assert!(
+            codec().deserialize::<sim_life::Organism>(&bad_sig).is_err(),
+            "corrupt struct_sig must fail Organism::deserialize"
+        );
+
+        let nh = u64::from_le_bytes(raw[pos + 15..pos + 23].try_into().unwrap()) as usize;
+        let hydro_len_off = pos + 23 + nh * 8;
+        assert_eq!(
+            u64::from_le_bytes(raw[hydro_len_off..hydro_len_off + 8].try_into().unwrap()),
+            target.nodes as u64
+        );
+        let mut bad_nan = raw.clone();
+        bad_nan[hydro_len_off + 8..hydro_len_off + 16].copy_from_slice(&f64::NAN.to_le_bytes());
+        assert!(
+            codec().deserialize::<sim_life::Organism>(&bad_nan).is_err(),
+            "NaN actuator target must fail Organism::deserialize"
+        );
+
+        let mut bad_neg = raw.clone();
+        bad_neg[hydro_len_off + 8..hydro_len_off + 16].copy_from_slice(&(-0.5f64).to_le_bytes());
+        assert!(
+            codec().deserialize::<sim_life::Organism>(&bad_neg).is_err(),
+            "negative hydro target must fail Organism::deserialize"
+        );
+
+        let mut bad_wire_org = target.clone();
+        bad_wire_org.mechanics.set_pending_valid_for_test(true);
+        assert!(
+            codec().serialize(&bad_wire_org).is_err(),
+            "uncommitted pending actuator state must fail Organism::serialize"
+        );
+    }
+
+    #[test]
+    fn gnsc_v14_legacy_provenance_and_v15_refusal_telemetry_roundtrip() {
+        use protocol::chemistry::{Pool, Species};
+        let mut w = World::new(819).unwrap();
+        let org0_id = w.life.organisms[0].id;
+        let org0_cell = w.life.organisms[0].cell;
+        let g0 = w.life.organisms[0].genome.as_ref().clone();
+        w.patho.ensure_host(org0_id);
+        let extra = sim_life::reactions::Reaction::Photosynthesis
+            .react(&mut w.ledger, protocol::STRAIN_CAP as i64 + 64)
+            .unwrap();
+        w.ocean_chem.reconcile_with_ledger(&w.geo, w.tick, &w.ledger);
+        w.life.organisms[0].biomass += extra;
+
+        w.patho.arena.reset_refusal_telemetry_at(12);
+        let r = w
+            .patho
+            .arena
+            .try_insert_excised(12, 0x1111, 0x2222, [None, None])
+            .unwrap()
+            .unwrap();
+        w.life.organisms[0].biomass -= 1;
+        w.patho
+            .inoculate_host(org0_id, r, 1, false, Pool::Living, &mut w.ledger)
+            .unwrap();
+        let mut g1 = g0.clone();
+        g1.loci[0].weights[0] ^= 7;
+        let d = w
+            .patho
+            .arena
+            .try_mutate_daughter(5, 13, 1, r, &g1, true, 1.0, 1)
+            .unwrap();
+        assert_ne!(d, r);
+        w.life.organisms[0].biomass -= 1;
+        w.ledger
+            .transfer(Pool::Living, Pool::Particles, Species::Organic, 1)
+            .unwrap();
+        w.patho
+            .field
+            .deposit_particles(org0_cell, d, 1, &mut w.ledger, Some(&mut w.patho.arena))
+            .unwrap();
+        let cells_n = w.patho.field.cells.len();
+        let mut k = 0u64;
+        while w.patho.arena.active_count() < protocol::STRAIN_CAP {
+            let s = w
+                .patho
+                .arena
+                .try_insert_excised(20 + k, 0xA000 ^ k, 0xB000 ^ k, [None, None])
+                .unwrap()
+                .unwrap();
+            let c = (k as usize) % cells_n;
+            w.life.organisms[0].biomass -= 1;
+            w.ledger
+                .transfer(Pool::Living, Pool::Particles, Species::Organic, 1)
+                .unwrap();
+            let ov = w
+                .patho
+                .field
+                .deposit_particles(c, s, 1, &mut w.ledger, Some(&mut w.patho.arena))
+                .unwrap();
+            assert_eq!(ov, 0, "expected cell capacity across {cells_n} cells for STRAIN_CAP");
+            k += 1;
+        }
+        assert_eq!(w.audit(), Ok(()));
+        assert_eq!(w.patho.arena.try_insert_excised(900, 1, 2, [None, None]).unwrap(), None);
+        w.patho.arena.record_refused_mass(9);
+        assert_eq!(
+            w.patho
+                .arena
+                .try_mutate_daughter(5, 901, 2, r, &g1, true, 1.0, 99)
+                .unwrap(),
+            r
+        );
+        w.patho.arena.record_refused_mass(11);
+
+        let snap = w.patho.arena.refusal_telemetry_snapshot().expect("telemetry available");
+        assert!(snap.excision_capacity_refusals > 0);
+        assert!(snap.mutation_capacity_refusals > 0);
+        assert!(snap.accepted_changed_daughters > 0);
+        assert!(snap.refused_changed_daughters > 0);
+        assert!(snap.saturated_ticks > 0);
+        assert_eq!(snap.affected_mass_umol, 20);
+        assert_eq!(snap.peak_arena_occupancy, protocol::STRAIN_CAP);
+
+        let (_h15, env15) = pack(&w).unwrap();
+        let u15 = unpack_with_provenance(&env15).unwrap();
+        assert_eq!(u15.format_version, 15);
+        assert!(u15.world.patho.arena.telemetry_available());
+        assert_eq!(u15.world.patho.arena.refusal_telemetry_snapshot(), Some(snap));
+
+        let raw14 = codec()
+            .serialize(&sim_world::legacy_v14::WorldV14::from_world(&w))
+            .unwrap();
+        let env14 = encode_envelope_for_test(LEGACY_FORMAT_V14, &raw14);
+        let u14 = unpack_with_provenance(&env14).unwrap();
+        assert_eq!(u14.format_version, 14);
+        assert!(!u14.world.patho.arena.telemetry_available());
+        assert_eq!(u14.world.patho.arena.refusal_telemetry_snapshot(), None);
+        let joined = u14.provenance_notes.join("\n");
+        assert!(joined.contains("GNSC v14"));
+        assert!(joined.contains("pre-v15 viral refusal telemetry unavailable"));
+        assert_eq!(u14.world.audit(), Ok(()));
+    }
+
+    #[test]
+    fn gnsc_v15_active_legged_walker_history_replay_roundtrip() {
+        let mut w = World::new(819).unwrap();
+        w.life.mutations_enabled = false;
+        w.life.use_funded_target_slew = true;
+        w.life.use_prepaid_stroke_escrow = true;
+
+        let sp = sim_life::sphere::sphere();
+        let n_cells = sp.neighbors.len();
+        let sea0 = w.geo.sea_level_m(0);
+        let dry_c = (0..n_cells)
+            .find(|&c| {
+                let z = w.geo.elevation_m(c, 0);
+                z.is_finite() && z > sea0 + 0.5
+            })
+            .expect("need finite dry land cell in World::new");
+        let dry_elev = w.geo.elevation_m(dry_c, 0);
+        let shelf_c = sp.default_shelf_cells[0];
+        let shelf_elev = w.geo.elevation_m(shelf_c, 0);
+        let depth_s = (sea0 - shelf_elev).max(1.0);
+
+        let m_walk = sim_life::reactions::Reaction::Photosynthesis
+            .react(&mut w.ledger, 320)
+            .unwrap();
+        let m_swim = sim_life::reactions::Reaction::Photosynthesis
+            .react(&mut w.ledger, 280)
+            .unwrap();
+        w.ocean_chem.reconcile_with_ledger(&w.geo, w.tick, &w.ledger);
+
+        let next_oid = w.life.organisms.iter().map(|o| o.id).max().unwrap_or(0) + 10;
+        let template = w.life.organisms[0].clone();
+
+        // Active articulated legged walker (`o.land = None`, `nodes = 7` from walker fixture).
+        let walk_genome = sim_life::development::eight_form_fixtures()[5].1.clone();
+        let mut walker = make_seeded_org(
+            &template,
+            next_oid,
+            walk_genome,
+            dry_c,
+            [0.0, 0.0, dry_elev + 0.02],
+            m_walk,
+            1_000_000,
+        );
+        walker.nodes = 7.min(walker.graph.nodes.len());
+        walker.expr.photo = 0.0;
+        walker.expr.muscle = 0.45;
+        walker.expr.neural = 0.25;
+        walker.sessile_anchored = false;
+        walker.mechanics = sim_life::mechanics::Mechanics::from_graph(&walker.graph, walker.position);
+        walker.mechanics.align_legged_upright(&walker.graph, 0.25);
+        walker.action_vec = [0.85, 0.05, 0.0, 0.0];
+        walker.cpg.amplitude = 0.85;
+        walker.refresh_biomech_cache();
+
+        // Active pelagic swimmer.
+        let swim_genome = sim_life::development::anguilliform_swimmer_fixture();
+        let mut swimmer = make_seeded_org(
+            &template,
+            next_oid + 1,
+            swim_genome,
+            shelf_c,
+            [0.1, -0.1, sea0 - 0.5 * depth_s],
+            m_swim,
+            1_000_000,
+        );
+        swimmer.expr.photo = 0.0;
+        swimmer.expr.muscle = 0.55;
+        swimmer.expr.neural = 0.40;
+        swimmer.action_vec = [1.0, 0.1, 0.0, 0.0];
+        swimmer.cpg.amplitude = 0.85;
+        swimmer.brain.forebrain.w_reflex[0].fill(2.0);
+        swimmer.refresh_biomech_cache();
+
+        w.life.organisms.push(walker);
+        w.life.organisms.push(swimmer);
+        w.life.organisms.sort_by_key(|o| (o.cell, o.id));
+
+        let path = std::env::temp_dir().join(format!(
+            "genesis-v15-walker-replay-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut db = History::open(&path).unwrap();
+        db.create(0, "canonical", &w).unwrap();
+
+        let mut traces_1 = Vec::new();
+        for t in 1..=8u64 {
+            w.advance(t).unwrap();
+            traces_1.push(Trace::observe(&w));
+        }
+        assert!(
+            w.life
+                .organisms
+                .iter()
+                .find(|o| o.id == next_oid)
+                .expect("walker alive at t=8")
+                .mechanics
+                .has_legged_actuator_history(),
+            "walker must have active legged actuator history before snapshot"
+        );
+        db.commit(0, &w, &traces_1, true).unwrap();
+
+        let snap_r = db.restore_with_provenance(0, 8).unwrap();
+        assert_eq!(snap_r.world.hash().unwrap(), w.hash().unwrap());
+        assert_eq!(snap_r.world.audit(), Ok(()));
+
+        let mut traces_2 = Vec::new();
+        let mut expected_12_hash = None;
+        for t in 9..=16u64 {
+            w.advance(t).unwrap();
+            traces_2.push(Trace::observe(&w));
+            if t == 12 {
+                expected_12_hash = Some(w.hash().unwrap());
+            }
+        }
+        db.commit(0, &w, &traces_2, false).unwrap();
+
+        let mid_r = db.restore_with_provenance(0, 12).unwrap();
+        assert_eq!(mid_r.world.tick, 12);
+        assert_eq!(mid_r.world.audit(), Ok(()));
+        assert_eq!(
+            mid_r.world.hash().unwrap(),
+            expected_12_hash.unwrap(),
+            "indexed History replay at t=12 diverged with active walker+swimmer"
+        );
+
+        let end_r = db.restore_with_provenance(0, 16).unwrap();
+        assert_eq!(end_r.world.tick, 16);
+        assert_eq!(end_r.world.audit(), Ok(()));
+        assert_eq!(
+            end_r.world.hash().unwrap(),
+            w.hash().unwrap(),
+            "indexed History replay at t=16 diverged with active walker+swimmer"
+        );
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn gnsc_v15_diagnostic_viral_policy_roundtrip_and_v14_defaults() {
+        use protocol::chemistry::{Pool, Species};
+        let mut w = World::new(820).unwrap();
+        w.life.mutations_enabled = false;
+        w.patho
+            .arena
+            .try_set_diagnostic_cap_overrides(16_384, 8_192)
+            .unwrap();
+        let cells_n = sim_life::sphere::sphere().neighbors.len();
+        let extra = sim_life::reactions::Reaction::Photosynthesis
+            .react(&mut w.ledger, 5_000)
+            .unwrap();
+        w.ocean_chem.reconcile_with_ledger(&w.geo, w.tick, &w.ledger);
+        w.life.organisms[0].biomass += extra;
+        assert!(w.life.organisms[0].biomass >= 5_000);
+        for k in 0..4_150usize {
+            let sid = w
+                .patho
+                .arena
+                .try_insert_excised(10 + (k as u64), 0xC000 ^ (k as u64), 0xD000 ^ (k as u64), [None, None])
+                .unwrap()
+                .expect("16384 diagnostic cap must admit 4150 strains");
+            let c = k % cells_n;
+            w.life.organisms[0].biomass -= 1;
+            w.ledger
+                .transfer(Pool::Living, Pool::Particles, Species::Organic, 1)
+                .unwrap();
+            let ov = w
+                .patho
+                .field
+                .deposit_particles(c, sid, 1, &mut w.ledger, Some(&mut w.patho.arena))
+                .unwrap();
+            assert_eq!(ov, 0);
+        }
+        assert!(w.patho.arena.active_count() > protocol::STRAIN_CAP);
+        assert_eq!(w.audit(), Ok(()));
+
+        let (_h15, packed15) = pack(&w).unwrap();
+        let u15 = unpack_with_provenance(&packed15).unwrap();
+        assert_eq!(u15.format_version, 15);
+        let mut r15 = u15.world;
+        assert_eq!(r15.patho.arena.effective_cap(), 16_384);
+        assert_eq!(r15.patho.arena.effective_phase2_threshold(), 8_192);
+        assert_eq!(r15.audit(), Ok(()));
+        assert_eq!(r15.hash().unwrap(), w.hash().unwrap());
+
+        w.advance(w.tick + 8).unwrap();
+        r15.advance(r15.tick + 8).unwrap();
+        assert_eq!(r15.hash().unwrap(), w.hash().unwrap());
+        assert_eq!(r15.audit(), Ok(()));
+
+        // Legacy GNSC v14 default policy check (`4096 / 2048` on clean <=4096 world).
+        let mut w_small = World::new(821).unwrap();
+        let raw14 = codec()
+            .serialize(&sim_world::legacy_v14::WorldV14::from_world(&w_small))
+            .unwrap();
+        let env14 = encode_envelope_for_test(LEGACY_FORMAT_V14, &raw14);
+        let u14 = unpack_with_provenance(&env14).unwrap();
+        assert_eq!(u14.world.patho.arena.effective_cap(), protocol::STRAIN_CAP);
+        assert_eq!(
+            u14.world.patho.arena.effective_phase2_threshold(),
+            protocol::STRAIN_CAP / 2
+        );
+        w_small.advance(w_small.tick + 4).unwrap();
+        assert_eq!(w_small.audit(), Ok(()));
+    }
+
+    #[test]
+    fn gnsc_v15_cache_invalidation_and_restore_post_severance_bit_exact_parity() {
+        let assert_populated_hinge_wire = |org: &sim_life::Organism| {
+            let raw = codec().serialize(org).unwrap();
+            let hdr = [
+                org.graph.revision.to_le_bytes()[0],
+                org.graph.revision.to_le_bytes()[1],
+                org.graph.revision.to_le_bytes()[2],
+                org.graph.revision.to_le_bytes()[3],
+                1u8,
+                org.nodes as u8,
+                u8::from(org.mechanics.swim_pitched),
+            ];
+            let search_start = raw.len().saturating_sub(8192);
+            let pos = raw[search_start..]
+                .windows(hdr.len())
+                .rposition(|win| win == hdr)
+                .map(|rel| search_start + rel)
+                .expect("seeded swimmer must carry non-null v15 ActuatorEnergyWire");
+            let nh = u64::from_le_bytes(raw[pos + 15..pos + 23].try_into().unwrap()) as usize;
+            assert!(nh >= 4, "expected >= 4 active hinges, got {nh}");
+            let hydro_len_off = pos + 23 + nh * 8;
+            let n_wire = u64::from_le_bytes(
+                raw[hydro_len_off..hydro_len_off + 8].try_into().unwrap(),
+            ) as usize;
+            assert_eq!(n_wire, org.nodes);
+            let hu_off = hydro_len_off + 8 + n_wire * 8;
+            assert_eq!(
+                u64::from_le_bytes(raw[hu_off..hu_off + 8].try_into().unwrap()) as usize,
+                nh
+            );
+            let any_pos_hinge_u = (0..nh).any(|k| {
+                let s = hu_off + 8 + k * 8;
+                f64::from_le_bytes(raw[s..s + 8].try_into().unwrap()) > 0.0
+            });
+            assert!(
+                any_pos_hinge_u,
+                "seeded swimmer must have positive prev_hinge_u_j before cut"
+            );
+        };
+
+        let assert_warm_inval_restored_cut_parity =
+            |w: &mut World, idx: usize, sea_s: f64, elev_s: f64, label: &str| {
+                let warm_pre = w.life.organisms[idx].clone();
+                let (h0, s0) = pack(w).unwrap();
+                w.life.organisms[idx].mechanics.invalidate_cache();
+                let (h1, s1) = pack(w).unwrap();
+                assert_eq!(h0, h1, "{label} pre-cut GNSC hash mismatch");
+                assert_eq!(s0, s1, "{label} pre-cut GNSC bytes mismatch");
+
+                let restored = unpack_with_provenance(&s1).unwrap();
+                assert_eq!(restored.format_version, 15);
+                let mut o_warm = warm_pre;
+                let mut o_inval = w.life.organisms[idx].clone();
+                let mut o_rest = restored.world.life.organisms[idx].clone();
+
+                let mut led_w = w.ledger.clone();
+                let mut led_i = w.ledger.clone();
+                let mut led_r = restored.world.ledger.clone();
+                let tail_idx = o_warm.nodes - 1;
+                let (rw, lw) = o_warm.sever_limb_with_loss(tail_idx, &mut led_w).unwrap();
+                let (ri, li) = o_inval.sever_limb_with_loss(tail_idx, &mut led_i).unwrap();
+                let (rr, lr) = o_rest.sever_limb_with_loss(tail_idx, &mut led_r).unwrap();
+                assert_eq!(rw, ri, "{label} removed count");
+                assert_eq!(rw, rr, "{label} restored removed count");
+                assert_eq!(lw, li, "{label} lost biomass");
+                assert_eq!(lw, lr, "{label} restored lost biomass");
+
+                let bytes_w = codec().serialize(&o_warm).unwrap();
+                let bytes_i = codec().serialize(&o_inval).unwrap();
+                let bytes_r = codec().serialize(&o_rest).unwrap();
+                assert_eq!(
+                    bytes_w, bytes_i,
+                    "{label}: cache-invalidated post-severance Organism bytes diverged from warm"
+                );
+                assert_eq!(
+                    bytes_w, bytes_r,
+                    "{label}: GNSC-restored post-severance Organism bytes diverged from warm"
+                );
+
+                let env = sim_life::mechanics::StepEnv {
+                    water: sim_life::mechanics::MediumProps::water(),
+                    air: sim_life::mechanics::MediumProps::vacuum(),
+                    sea_level_m: sea_s,
+                    ground_z_m: elev_s,
+                    ground_mu: 0.0,
+                    gravity_ms2: 0.0,
+                    current: [0.15, -0.08, 0.0],
+                    wind: [0.0; 3],
+                };
+                let drive = [0.85, -0.7, 0.75, -0.6, 0.5, -0.45, 0.3, -0.25];
+                for budget in [0.0f64, 1.0f64] {
+                    let (_, _, _, aw) = o_warm
+                        .mechanics
+                        .step_3d_driven_cpg_with_work_audit_budget(
+                            &o_warm.graph, &drive, 0.5, 0.05, &env, Some(budget), true,
+                        );
+                    let (_, _, _, ai) = o_inval
+                        .mechanics
+                        .step_3d_driven_cpg_with_work_audit_budget(
+                            &o_inval.graph, &drive, 0.5, 0.05, &env, Some(budget), true,
+                        );
+                    let (_, _, _, ar) = o_rest
+                        .mechanics
+                        .step_3d_driven_cpg_with_work_audit_budget(
+                            &o_rest.graph, &drive, 0.5, 0.05, &env, Some(budget), true,
+                        );
+                    assert_eq!(
+                        aw.act_work_pos_j.to_bits(),
+                        ai.act_work_pos_j.to_bits(),
+                        "{label} budget={budget} inval work"
+                    );
+                    assert_eq!(
+                        aw.act_work_pos_j.to_bits(),
+                        ar.act_work_pos_j.to_bits(),
+                        "{label} budget={budget} restored work"
+                    );
+                    assert_eq!(aw.balance.balance_violation_substeps, 0);
+                    assert_eq!(ai.balance.balance_violation_substeps, 0);
+                    assert_eq!(ar.balance.balance_violation_substeps, 0);
+                    for ni in 0..o_warm.mechanics.pos.len() {
+                        assert_eq!(
+                            o_warm.mechanics.pos[ni].map(f64::to_bits),
+                            o_inval.mechanics.pos[ni].map(f64::to_bits),
+                            "{label} budget={budget} inval pos[{ni}]"
+                        );
+                        assert_eq!(
+                            o_warm.mechanics.pos[ni].map(f64::to_bits),
+                            o_rest.mechanics.pos[ni].map(f64::to_bits),
+                            "{label} budget={budget} restored pos[{ni}]"
+                        );
+                        assert_eq!(
+                            o_warm.mechanics.velocity[ni].map(f64::to_bits),
+                            o_inval.mechanics.velocity[ni].map(f64::to_bits),
+                            "{label} budget={budget} inval vel[{ni}]"
+                        );
+                        assert_eq!(
+                            o_warm.mechanics.velocity[ni].map(f64::to_bits),
+                            o_rest.mechanics.velocity[ni].map(f64::to_bits),
+                            "{label} budget={budget} restored vel[{ni}]"
+                        );
+                    }
+                }
+            };
+
+        let mut w = World::new(822).unwrap();
+        w.life.mutations_enabled = false;
+        w.life.use_funded_target_slew = true;
+        w.life.use_prepaid_stroke_escrow = true;
+        let shelf_c = sim_life::sphere::sphere().default_shelf_cells[0];
+        let sea_s = w.geo.sea_level_m(0);
+        let elev_s = w.geo.elevation_m(shelf_c, 0);
+        let depth_s = (sea_s - elev_s).max(1.0);
+        let g_swim = sim_life::development::anguilliform_swimmer_fixture();
+        let m_org = sim_life::reactions::Reaction::Photosynthesis
+            .react(&mut w.ledger, 260)
+            .unwrap();
+        w.ocean_chem.reconcile_with_ledger(&w.geo, w.tick, &w.ledger);
+        let oid = w.life.organisms.iter().map(|o| o.id).max().unwrap_or(0) + 20;
+        let template = w.life.organisms[0].clone();
+        let mut org = make_seeded_org(
+            &template,
+            oid,
+            g_swim.clone(),
+            shelf_c,
+            [0.0, 0.0, sea_s - 0.5 * depth_s],
+            m_org,
+            1_000_000,
+        );
+        org.expr.neural = 0.7;
+        org.expr.muscle = 0.6;
+        org.brain.w_act[0].fill(2.5);
+        org.brain.forebrain.w_reflex[0].fill(2.5);
+        org.refresh_biomech_cache();
+        w.life.organisms.push(org);
+        w.life.organisms.sort_by_key(|o| (o.cell, o.id));
+        w.advance(4).unwrap();
+
+        let idx = w
+            .life
+            .organisms
+            .iter()
+            .position(|o| o.id == oid)
+            .expect("seeded swimmer present");
+        assert_populated_hinge_wire(&w.life.organisms[idx]);
+
+        // 1. Aligned swimmer: warm vs invalidated vs GNSC-restored.
+        let mut w_aligned = w.clone();
+        assert_warm_inval_restored_cut_parity(&mut w_aligned, idx, sea_s, elev_s, "aligned");
+
+        // 2. Pending revision edit: must reject unreconciled pack(&w), then pass bit-exactly after reconcile.
+        let mut w_rev = w;
+        {
+            let o = &mut w_rev.life.organisms[idx];
+            o.graph.revision = o.graph.revision.wrapping_add(1);
+        }
+        assert!(
+            pack(&w_rev).is_err(),
+            "unreconciled pending revision bump must fail GNSC pack(&w)"
+        );
+        w_rev.life.organisms[idx].refresh_biomech_cache();
+        assert_populated_hinge_wire(&w_rev.life.organisms[idx]);
+        assert_warm_inval_restored_cut_parity(&mut w_rev, idx, sea_s, elev_s, "pending_revision");
+
+        // 3. Pending growth (7 -> 8 nodes): must reject unreconciled pack(&w), then pass bit-exactly after reconcile.
+        let mut w_grow = World::new(823).unwrap();
+        w_grow.life.mutations_enabled = false;
+        w_grow.life.use_funded_target_slew = true;
+        w_grow.life.use_prepaid_stroke_escrow = true;
+        let sea_g = w_grow.geo.sea_level_m(0);
+        let elev_g = w_grow.geo.elevation_m(shelf_c, 0);
+        let depth_g = (sea_g - elev_g).max(1.0);
+        let m_grow = sim_life::reactions::Reaction::Photosynthesis
+            .react(&mut w_grow.ledger, 260)
+            .unwrap();
+        w_grow
+            .ocean_chem
+            .reconcile_with_ledger(&w_grow.geo, w_grow.tick, &w_grow.ledger);
+        let oid_g = w_grow.life.organisms.iter().map(|o| o.id).max().unwrap_or(0) + 30;
+        let tmpl_g = w_grow.life.organisms[0].clone();
+        let mut org_g = make_seeded_org(
+            &tmpl_g,
+            oid_g,
+            g_swim,
+            shelf_c,
+            [0.0, 0.0, sea_g - 0.5 * depth_g],
+            m_grow,
+            1_000_000,
+        );
+        org_g.nodes = 7;
+        org_g.mechanics = sim_life::mechanics::Mechanics::default();
+        org_g.mechanics.swim_pitched =
+            sim_life::mechanics::rest_body_axis(&org_g.graph, 8)[2].abs() > 0.5;
+        for _ in 0..7 {
+            org_g.mechanics.append_with_yaw(&org_g.graph, [0.0; 3], 0.0);
+        }
+        let cg = org_g.mechanics.center();
+        org_g
+            .mechanics
+            .translate([-cg[0], -cg[1], (sea_g - 0.5 * depth_g) - cg[2]]);
+        org_g.position = org_g.mechanics.center();
+        org_g.expr.neural = 0.7;
+        org_g.expr.muscle = 0.6;
+        org_g.brain.w_act[0].fill(2.5);
+        org_g.brain.forebrain.w_reflex[0].fill(2.5);
+        org_g.refresh_biomech_cache();
+        w_grow.life.organisms.push(org_g);
+        w_grow.life.organisms.sort_by_key(|o| (o.cell, o.id));
+        w_grow.advance(4).unwrap();
+
+        let idx_g = w_grow
+            .life
+            .organisms
+            .iter()
+            .position(|o| o.id == oid_g)
+            .expect("seeded 7-node swimmer present");
+        {
+            let o = &mut w_grow.life.organisms[idx_g];
+            o.nodes = 8;
+            o.mechanics.append_with_yaw(&o.graph, [0.0; 3], 0.0);
+            o.position = o.mechanics.center();
+        }
+        assert!(
+            pack(&w_grow).is_err(),
+            "unreconciled 7->8 growth edit must fail GNSC pack(&w)"
+        );
+        w_grow.life.organisms[idx_g].refresh_biomech_cache();
+        assert_populated_hinge_wire(&w_grow.life.organisms[idx_g]);
+        assert_warm_inval_restored_cut_parity(&mut w_grow, idx_g, sea_g, elev_g, "pending_growth_7_to_8");
+    }
+
+    #[test]
+    fn gnsc_v15_root_branching_growth_preserves_chain_hinge_key_and_cut_parity() {
+        let mut w = World::new(824).unwrap();
+        w.life.mutations_enabled = false;
+        w.life.use_funded_target_slew = true;
+        w.life.use_prepaid_stroke_escrow = true;
+        let shelf_c = sim_life::sphere::sphere().default_shelf_cells[0];
+        let sea_s = w.geo.sea_level_m(0);
+        let elev_s = w.geo.elevation_m(shelf_c, 0);
+        let depth_s = (sea_s - elev_s).max(1.0);
+        let m_org = sim_life::reactions::Reaction::Photosynthesis
+            .react(&mut w.ledger, 260)
+            .unwrap();
+        w.ocean_chem.reconcile_with_ledger(&w.geo, w.tick, &w.ledger);
+        let oid = w.life.organisms.iter().map(|o| o.id).max().unwrap_or(0) + 40;
+        let template = w.life.organisms[0].clone();
+
+        let rests = [
+            [0.0, 0.0, 0.0],
+            [0.15, 0.0, 0.0],
+            [0.27, 0.05, 0.0],
+            [0.05, 0.12, 0.0],
+        ];
+        let axes = [
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [12.0 / 13.0, 5.0 / 13.0, 0.0],
+            [5.0 / 13.0, 12.0 / 13.0, 0.0],
+        ];
+        let parents = [None, Some(0u8), Some(1u8), Some(0u8)];
+        let edges = vec![[0, 1], [1, 2], [0, 3]];
+        let mut tis = [0.0; sim_life::development::TISSUE_COUNT];
+        tis[sim_life::development::tissue::STRUCTURE] = 0.4;
+        tis[sim_life::development::tissue::MUSCLE] = 0.6;
+        let nodes: Vec<sim_life::development::Node> = (0..4)
+            .map(|i| sim_life::development::Node {
+                rest: rests[i],
+                axis: axes[i],
+                parent: parents[i],
+                radius_m: 0.035,
+                level: if i == 3 { 1 } else { i as u8 },
+                voltage: -0.7,
+                morphogen: [0.0; 4],
+                tf: [0.0; sim_life::development::K_TF],
+                tissue: tis,
+                mineral: 0.0,
+                invagination: 0.0,
+                light_bar: 0.0,
+                stress_bar: 0.0,
+                module_id: 0,
+                severed_stump: false,
+                expected_children: 0,
+            })
+            .collect();
+        let g4 = sim_life::development::Graph {
+            nodes,
+            edges,
+            webs: Vec::new(),
+            revision: 0,
+        };
+        let mut org = make_seeded_org(
+            &template,
+            oid,
+            template.genome.as_ref().clone(),
+            shelf_c,
+            [0.0, 0.0, sea_s - 0.5 * depth_s],
+            m_org,
+            1_000_000,
+        );
+        org.graph = g4;
+        org.nodes = 3;
+        org.mechanics = sim_life::mechanics::Mechanics::default();
+        org.mechanics.swim_pitched =
+            sim_life::mechanics::rest_body_axis(&org.graph, 3)[2].abs() > 0.5;
+        for _ in 0..3 {
+            org.mechanics.append_with_yaw(&org.graph, [0.0; 3], 0.0);
+        }
+        let cg = org.mechanics.center();
+        org.mechanics
+            .translate([-cg[0], -cg[1], (sea_s - 0.5 * depth_s) - cg[2]]);
+        org.position = org.mechanics.center();
+        org.expr.neural = 0.7;
+        org.expr.muscle = 0.6;
+        org.brain.w_act[0].fill(2.5);
+        org.brain.forebrain.w_reflex[0].fill(2.5);
+        org.refresh_biomech_cache();
+        w.life.organisms.push(org);
+        w.life.organisms.sort_by_key(|o| (o.cell, o.id));
+        w.advance(4).unwrap();
+
+        let idx = w
+            .life
+            .organisms
+            .iter()
+            .position(|o| o.id == oid)
+            .expect("seeded 3-node organism present");
+
+        // Read the 1-hinge `(0, 1, 2)` v15 ActuatorEnergyWire directly from codec bytes.
+        let decode_hinge_wire = |o: &sim_life::Organism| -> (usize, Vec<f64>, Vec<f64>, Vec<[f64; 3]>) {
+            let raw = codec().serialize(o).unwrap();
+            let hdr = [
+                o.graph.revision.to_le_bytes()[0],
+                o.graph.revision.to_le_bytes()[1],
+                o.graph.revision.to_le_bytes()[2],
+                o.graph.revision.to_le_bytes()[3],
+                1u8,
+                o.nodes as u8,
+                u8::from(o.mechanics.swim_pitched),
+            ];
+            let search_start = raw.len().saturating_sub(8192);
+            let pos = raw[search_start..]
+                .windows(hdr.len())
+                .rposition(|win| win == hdr)
+                .map(|rel| search_start + rel)
+                .expect("organism must carry non-null v15 ActuatorEnergyWire");
+            let nh = u64::from_le_bytes(raw[pos + 15..pos + 23].try_into().unwrap()) as usize;
+            let mut ht = Vec::with_capacity(nh);
+            let mut off = pos + 23;
+            for _ in 0..nh {
+                ht.push(f64::from_le_bytes(raw[off..off + 8].try_into().unwrap()));
+                off += 8;
+            }
+            let nw = u64::from_le_bytes(raw[off..off + 8].try_into().unwrap()) as usize;
+            assert_eq!(nw, o.nodes);
+            off += 8 + nw * 8;
+            let nhu = u64::from_le_bytes(raw[off..off + 8].try_into().unwrap()) as usize;
+            assert_eq!(nhu, nh);
+            off += 8;
+            let mut hu = Vec::with_capacity(nh);
+            for _ in 0..nh {
+                hu.push(f64::from_le_bytes(raw[off..off + 8].try_into().unwrap()));
+                off += 8;
+            }
+            // Skip prev_hydro_u_j (Vec<f64>), prev_twist_u_j, prev_strut_u_j, legged_prev_q_anc_len,
+            // legged_prev_q_node_tgt before prev_hinge_f.
+            let nhyu = u64::from_le_bytes(raw[off..off + 8].try_into().unwrap()) as usize;
+            assert_eq!(nhyu, nw);
+            off += 8 + nhyu * 8;
+            let ntw = u64::from_le_bytes(raw[off..off + 8].try_into().unwrap()) as usize;
+            off += 8 + ntw * 8;
+            let nst = u64::from_le_bytes(raw[off..off + 8].try_into().unwrap()) as usize;
+            off += 8 + nst * 8;
+            let has_anc = raw[off];
+            off += 1;
+            if has_anc != 0 {
+                off += 24;
+            }
+            let nql = u64::from_le_bytes(raw[off..off + 8].try_into().unwrap()) as usize;
+            off += 8 + nql * 24;
+            let nhf = u64::from_le_bytes(raw[off..off + 8].try_into().unwrap()) as usize;
+            assert_eq!(nhf, nh);
+            off += 8;
+            let mut hf = Vec::with_capacity(nh);
+            for _ in 0..nh {
+                hf.push([
+                    f64::from_le_bytes(raw[off..off + 8].try_into().unwrap()),
+                    f64::from_le_bytes(raw[off + 8..off + 16].try_into().unwrap()),
+                    f64::from_le_bytes(raw[off + 16..off + 24].try_into().unwrap()),
+                ]);
+                off += 24;
+            }
+            (nh, ht, hu, hf)
+        };
+
+        let (nh0, ht0, hu0, hf0) = decode_hinge_wire(&w.life.organisms[idx]);
+        assert_eq!(nh0, 1);
+        assert!(hu0[0] > 0.0, "chain hinge must store >0 energy before branching growth");
+        assert!(
+            hf0[0][0] * hf0[0][0] + hf0[0][1] * hf0[0][1] + hf0[0][2] * hf0[0][2] > 0.0,
+            "chain hinge must store non-zero force before branching growth"
+        );
+
+        // Grow 2nd root child (3 -> 4) without reconciling yet -> pack must reject.
+        {
+            let o = &mut w.life.organisms[idx];
+            o.nodes = 4;
+            o.mechanics.append_with_yaw(&o.graph, [0.0; 3], 0.0);
+            o.position = o.mechanics.center();
+        }
+        assert!(
+            pack(&w).is_err(),
+            "unreconciled 3->4 root-branching growth must fail GNSC pack(&w)"
+        );
+
+        w.life.organisms[idx].refresh_biomech_cache();
+        let (nh1, ht1, hu1, hf1) = decode_hinge_wire(&w.life.organisms[idx]);
+        assert_eq!(nh1, 2);
+        assert_eq!(hu1[0], 0.0, "new root hinge at slot 0 must start with zero energy");
+        assert_eq!(hf1[0], [0.0; 3], "new root hinge at slot 0 must start with zero force");
+        assert_eq!(
+            ht1[1].to_bits(),
+            ht0[0].to_bits(),
+            "surviving chain hinge target must move from slot 0 -> slot 1"
+        );
+        assert_eq!(
+            hu1[1].to_bits(),
+            hu0[0].to_bits(),
+            "surviving chain hinge energy must move from slot 0 -> slot 1"
+        );
+        assert_eq!(
+            hf1[1].map(f64::to_bits),
+            hf0[0].map(f64::to_bits),
+            "surviving chain hinge force must move from slot 0 -> slot 1"
+        );
+
+        // GNSC v15 roundtrip & warm vs invalidated vs restored severance parity after root growth.
+        let warm_pre = w.life.organisms[idx].clone();
+        let (h_a, bytes_a) = pack(&w).unwrap();
+        w.life.organisms[idx].mechanics.invalidate_cache();
+        let (h_b, bytes_b) = pack(&w).unwrap();
+        assert_eq!(h_a, h_b);
+        assert_eq!(bytes_a, bytes_b);
+        let restored = unpack_with_provenance(&bytes_b).unwrap();
+        assert_eq!(restored.format_version, 15);
+
+        let mut o_w = warm_pre;
+        let mut o_i = w.life.organisms[idx].clone();
+        let mut o_r = restored.world.life.organisms[idx].clone();
+        let mut lw = w.ledger.clone();
+        let mut li = w.ledger.clone();
+        let mut lr = restored.world.ledger.clone();
+        assert_eq!(o_w.sever_limb_with_loss(3, &mut lw).unwrap(), o_i.sever_limb_with_loss(3, &mut li).unwrap());
+        assert_eq!(codec().serialize(&o_w).unwrap(), codec().serialize(&o_i).unwrap());
+        let _ = o_r.sever_limb_with_loss(3, &mut lr).unwrap();
+        assert_eq!(codec().serialize(&o_w).unwrap(), codec().serialize(&o_r).unwrap());
+
+        let env = sim_life::mechanics::StepEnv {
+            water: sim_life::mechanics::MediumProps::water(),
+            air: sim_life::mechanics::MediumProps::vacuum(),
+            sea_level_m: sea_s,
+            ground_z_m: elev_s,
+            ground_mu: 0.0,
+            gravity_ms2: 0.0,
+            current: [0.15, -0.08, 0.0],
+            wind: [0.0; 3],
+        };
+        let drive = [0.85, -0.7, 0.75, -0.6, 0.5, -0.45, 0.3, -0.25];
+        for budget in [0.0f64, 1.0f64] {
+            let (_, _, _, aw) = o_w
+                .mechanics
+                .step_3d_driven_cpg_with_work_audit_budget(&o_w.graph, &drive, 0.5, 0.05, &env, Some(budget), true);
+            let (_, _, _, ai) = o_i
+                .mechanics
+                .step_3d_driven_cpg_with_work_audit_budget(&o_i.graph, &drive, 0.5, 0.05, &env, Some(budget), true);
+            let (_, _, _, ar) = o_r
+                .mechanics
+                .step_3d_driven_cpg_with_work_audit_budget(&o_r.graph, &drive, 0.5, 0.05, &env, Some(budget), true);
+            assert_eq!(aw.balance.balance_violation_substeps, 0);
+            assert_eq!(aw.act_work_pos_j.to_bits(), ai.act_work_pos_j.to_bits());
+            assert_eq!(aw.act_work_pos_j.to_bits(), ar.act_work_pos_j.to_bits());
+            for ni in 0..o_w.mechanics.pos.len() {
+                assert_eq!(o_w.mechanics.pos[ni].map(f64::to_bits), o_i.mechanics.pos[ni].map(f64::to_bits));
+                assert_eq!(o_w.mechanics.pos[ni].map(f64::to_bits), o_r.mechanics.pos[ni].map(f64::to_bits));
+            }
+        }
     }
 }

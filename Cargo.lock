@@ -881,7 +881,6 @@ dependencies = [
  "libm",
  "protocol",
  "serde",
- "tracing",
 ]
 
 [[package]]

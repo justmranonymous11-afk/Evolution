@@ -2862,3 +2862,745 @@ pub(super) unsafe extern "sysv64-unwind" fn step_legged_3d_oct_opt_avx2<
     );
     crate::simd4::vzeroupper_after_ptr_win64(out.as_ptr());
 }
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LeggedOctAuditInputs {
+    pub(super) budget_j: [f64; 8],
+    pub(super) enforce_budget: [bool; 8],
+    pub(super) prev_q_anc_len: [[f64; 3]; 8],
+    pub(super) prev_q_node_tgt: [[[f64; 3]; MAX_NON_ANC]; 8],
+}
+
+pub(super) struct LeggedOctAuditOutputs {
+    pub(super) out_a: QuadOctOut,
+    pub(super) out_b: QuadOctOut,
+    pub(super) accept_mask: u8,
+    pub(super) budget_reject_mask: u8,
+    pub(super) other_reject_mask: u8,
+    pub(super) zb_mask: u8,
+    pub(super) act_work_pos_j: [f64; 8],
+    pub(super) act_work_net_j: [f64; 8],
+}
+
+/// 8-wide AVX2 audited legged XPBD oct solver matching `step_legged_3d_audited_impl` bit-for-bit.
+/// Leaves rejected lanes' `Mechanics` state untouched so caller can run scalar retry per rejected lane.
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
+pub(super) unsafe extern "sysv64-unwind" fn step_legged_3d_oct_opt_audited_avx2<
+    const N: usize,
+    const N_EDGES: usize,
+    const M_NA: usize,
+    const SWEEPS: usize,
+    const INV_CAP: usize,
+    const D_CAP: usize,
+>(
+    a_anc: usize,
+    b_anc: usize,
+    c_anc: usize,
+    compute_bounds_a: bool,
+    compute_bounds_b: bool,
+    lanes: &mut [(&mut Mechanics, &Graph, f64, f64, f64, f64, f64); 8],
+    pair: &mut [LeggedQuadScratch; 2],
+    audit_in: &LeggedOctAuditInputs,
+    audit_out: &mut core::mem::MaybeUninit<LeggedOctAuditOutputs>,
+) {
+    assert!(
+        a_anc < N
+            && b_anc < N
+            && c_anc < N
+            && N <= INLINE_NODES
+            && N_EDGES < INLINE_NODES
+            && M_NA <= MAX_NON_ANC
+            && INV_CAP >= N_EDGES + 3
+            && INV_CAP <= 3 * MAX_NON_ANC
+            && D_CAP == 3 * M_NA
+    );
+    let a_anc = a_anc & 7;
+    let b_anc = b_anc & 7;
+    let c_anc = c_anc & 7;
+    assert!(a_anc != b_anc && a_anc != c_anc && b_anc != c_anc);
+    for ek in 0..N_EDGES {
+        assert_eq!(pair[0].jac.edge_parent[ek], pair[1].jac.edge_parent[ek]);
+        assert_eq!(pair[0].jac.edge_child[ek], pair[1].jac.edge_child[ek]);
+        assert_ne!(
+            usize::from(pair[0].jac.edge_child[ek]) & 7,
+            usize::from(pair[0].jac.edge_parent[ek]) & 7
+        );
+    }
+    for idx in 0..M_NA {
+        let ni_a = usize::from(pair[0].jac.na_node[idx]) & 7;
+        let ni_b = usize::from(pair[1].jac.na_node[idx]) & 7;
+        assert_eq!(pair[0].jac.na_node[idx], pair[1].jac.na_node[idx]);
+        assert_eq!(ni_a, ni_b);
+        assert!(ni_a != a_anc && ni_a != b_anc && ni_a != c_anc);
+    }
+    for ak in 0..3 {
+        debug_assert_eq!(pair[0].jac.anc_matched_ek[ak], pair[1].jac.anc_matched_ek[ak]);
+    }
+
+    const SUB_N: usize = 4;
+    let h = DT / (SUB_N as f64);
+    let h2 = h * h;
+    let inv_h = 1.0 / h;
+    let inv_h2 = inv_h * inv_h;
+    let zero = F64x4::splat(0.0);
+    let one = F64x4::splat(1.0);
+    let half_v = F64x4::splat(0.5);
+    let h2_v = F64x4::splat(h2);
+    let inv_h_v = F64x4::splat(inv_h);
+    let inv_h2_v = F64x4::splat(inv_h2);
+    let eps12 = F64x4::splat(1e-12);
+    let eps20 = F64x4::splat(1e-20);
+
+    // Initial floor penetration lift (`s_a`, `s_b`).
+    {
+        let [s_a, s_b] = pair;
+        let st_a = &mut s_a.st;
+        let st_b = &mut s_b.st;
+        let mut max_pen_a = zero;
+        let mut max_pen_b = zero;
+        for i in 0..N {
+            let pen_a = st_a.floor_z[i].vsub(st_a.pz[i]);
+            let pen_b = st_b.floor_z[i].vsub(st_b.pz[i]);
+            max_pen_a = F64x4::vselect(pen_a.vgt(max_pen_a), pen_a, max_pen_a);
+            max_pen_b = F64x4::vselect(pen_b.vgt(max_pen_b), pen_b, max_pen_b);
+        }
+        let lift_a = max_pen_a.vgt(zero);
+        let lift_b = max_pen_b.vgt(zero);
+        if lift_a.movemask() != 0 {
+            for i in 0..N {
+                st_a.pz[i] = F64x4::vselect(lift_a, st_a.pz[i].vadd(max_pen_a), st_a.pz[i]);
+            }
+        }
+        if lift_b.movemask() != 0 {
+            for i in 0..N {
+                st_b.pz[i] = F64x4::vselect(lift_b, st_b.pz[i].vadd(max_pen_b), st_b.pz[i]);
+            }
+        }
+    }
+
+    let mut zb_arr = [false; 8];
+    for k in 0..8 {
+        let bj = audit_in.budget_j[k];
+        zb_arr[k] = audit_in.enforce_budget[k] && (!bj.is_finite() || bj <= 0.0);
+    }
+    let zb_a_mask = u8::from(zb_arr[0])
+        | (u8::from(zb_arr[1]) << 1)
+        | (u8::from(zb_arr[2]) << 2)
+        | (u8::from(zb_arr[3]) << 3);
+    let zb_b_mask = u8::from(zb_arr[4])
+        | (u8::from(zb_arr[5]) << 1)
+        | (u8::from(zb_arr[6]) << 2)
+        | (u8::from(zb_arr[7]) << 3);
+    let zb_mask = zb_a_mask | (zb_b_mask << 4);
+    let zb_a_v = F64x4::new(
+        if zb_arr[0] { 1.0 } else { 0.0 },
+        if zb_arr[1] { 1.0 } else { 0.0 },
+        if zb_arr[2] { 1.0 } else { 0.0 },
+        if zb_arr[3] { 1.0 } else { 0.0 },
+    )
+    .vgt(zero);
+    let zb_b_v = F64x4::new(
+        if zb_arr[4] { 1.0 } else { 0.0 },
+        if zb_arr[5] { 1.0 } else { 0.0 },
+        if zb_arr[6] { 1.0 } else { 0.0 },
+        if zb_arr[7] { 1.0 } else { 0.0 },
+    )
+    .vgt(zero);
+
+    let mut dca_anc_a = [zero; 3];
+    let mut dca_anc_b = [zero; 3];
+    for ak in 0..3 {
+        let pa = F64x4::new(
+            audit_in.prev_q_anc_len[0][ak],
+            audit_in.prev_q_anc_len[1][ak],
+            audit_in.prev_q_anc_len[2][ak],
+            audit_in.prev_q_anc_len[3][ak],
+        );
+        let pb = F64x4::new(
+            audit_in.prev_q_anc_len[4][ak],
+            audit_in.prev_q_anc_len[5][ak],
+            audit_in.prev_q_anc_len[6][ak],
+            audit_in.prev_q_anc_len[7][ak],
+        );
+        if zb_a_mask != 0 {
+            pair[0].jac.anc_len[ak] = F64x4::vselect(zb_a_v, pa, pair[0].jac.anc_len[ak]);
+        }
+        if zb_b_mask != 0 {
+            pair[1].jac.anc_len[ak] = F64x4::vselect(zb_b_v, pb, pair[1].jac.anc_len[ak]);
+        }
+        dca_anc_a[ak] = pair[0].jac.anc_len[ak].vsub(pa).vneg();
+        dca_anc_b[ak] = pair[1].jac.anc_len[ak].vsub(pb).vneg();
+    }
+
+    let mut dca_na_a = [[zero; 3]; MAX_NON_ANC];
+    let mut dca_na_b = [[zero; 3]; MAX_NON_ANC];
+    for idx in 0..M_NA {
+        for d in 0..3 {
+            let pna = F64x4::new(
+                audit_in.prev_q_node_tgt[0][idx][d],
+                audit_in.prev_q_node_tgt[1][idx][d],
+                audit_in.prev_q_node_tgt[2][idx][d],
+                audit_in.prev_q_node_tgt[3][idx][d],
+            );
+            let pnb = F64x4::new(
+                audit_in.prev_q_node_tgt[4][idx][d],
+                audit_in.prev_q_node_tgt[5][idx][d],
+                audit_in.prev_q_node_tgt[6][idx][d],
+                audit_in.prev_q_node_tgt[7][idx][d],
+            );
+            if zb_a_mask != 0 {
+                pair[0].jac.na_tgt[idx][d] =
+                    F64x4::vselect(zb_a_v, pna, pair[0].jac.na_tgt[idx][d]);
+            }
+            if zb_b_mask != 0 {
+                pair[1].jac.na_tgt[idx][d] =
+                    F64x4::vselect(zb_b_v, pnb, pair[1].jac.na_tgt[idx][d]);
+            }
+            dca_na_a[idx][d] = pair[0].jac.na_tgt[idx][d].vsub(pna).vneg();
+            dca_na_b[idx][d] = pair[1].jac.na_tgt[idx][d].vsub(pnb).vneg();
+        }
+    }
+
+    let any_mu_a = pair[0].jac.any_mu;
+    let any_mu_b = pair[1].jac.any_mu;
+    let all_mu_both =
+        pair[0].jac.mu_pos_mask.vand(pair[1].jac.mu_pos_mask).movemask() == 15;
+    let mut final_ns_pair = (zero, zero);
+    let mut dummy_prof = QuadProfNs::default();
+    let mut work_pos_a = zero;
+    let mut work_net_a = zero;
+    let mut work_pos_b = zero;
+    let mut work_net_b = zero;
+    let mut lam_nonfin_a = zero;
+    let mut lam_nonfin_b = zero;
+
+    for sub in 0..SUB_N {
+        build_legged_substep_jac_x8_opt::<N, N_EDGES, M_NA, INV_CAP, D_CAP>(
+            a_anc, b_anc, c_anc, pair,
+        );
+        if all_mu_both {
+            step_legged_sweeps_x8_opt::<N, N_EDGES, M_NA, SWEEPS, true, false>(
+                a_anc,
+                b_anc,
+                c_anc,
+                any_mu_a,
+                any_mu_b,
+                sub + 1 == SUB_N,
+                h,
+                pair,
+                &mut final_ns_pair,
+                &mut dummy_prof,
+            );
+        } else {
+            step_legged_sweeps_x8_mixed_cold::<N, N_EDGES, M_NA, SWEEPS, false>(
+                a_anc,
+                b_anc,
+                c_anc,
+                any_mu_a,
+                any_mu_b,
+                sub + 1 == SUB_N,
+                h,
+                pair,
+                &mut final_ns_pair,
+                &mut dummy_prof,
+            );
+        }
+        let [s_a, s_b] = pair;
+        if sub == 0 {
+            for ak in 0..3 {
+                let f1_a = s_a.st.anc_lam[ak].vmul(inv_h2_v);
+                let dca_a = dca_anc_a[ak];
+                let w_a = f1_a.vneg().vmul(dca_a);
+                work_net_a = work_net_a.vadd(w_a);
+                let m_a = dca_a.vne(zero).vand(w_a.vgt(zero));
+                work_pos_a = work_pos_a.vadd(F64x4::vselect(m_a, w_a, zero));
+
+                let f1_b = s_b.st.anc_lam[ak].vmul(inv_h2_v);
+                let dca_b = dca_anc_b[ak];
+                let w_b = f1_b.vneg().vmul(dca_b);
+                work_net_b = work_net_b.vadd(w_b);
+                let m_b = dca_b.vne(zero).vand(w_b.vgt(zero));
+                work_pos_b = work_pos_b.vadd(F64x4::vselect(m_b, w_b, zero));
+            }
+            for idx in 0..M_NA {
+                for d in 0..3 {
+                    let f1_a = s_a.st.na_lam[idx][d].vmul(inv_h2_v);
+                    let dca_a = dca_na_a[idx][d];
+                    let w_a = f1_a.vneg().vmul(dca_a);
+                    work_net_a = work_net_a.vadd(w_a);
+                    let m_a = dca_a.vne(zero).vand(w_a.vgt(zero));
+                    work_pos_a = work_pos_a.vadd(F64x4::vselect(m_a, w_a, zero));
+
+                    let f1_b = s_b.st.na_lam[idx][d].vmul(inv_h2_v);
+                    let dca_b = dca_na_b[idx][d];
+                    let w_b = f1_b.vneg().vmul(dca_b);
+                    work_net_b = work_net_b.vadd(w_b);
+                    let m_b = dca_b.vne(zero).vand(w_b.vgt(zero));
+                    work_pos_b = work_pos_b.vadd(F64x4::vselect(m_b, w_b, zero));
+                }
+            }
+        }
+        for ek in 0..N_EDGES {
+            lam_nonfin_a = lam_nonfin_a.vor(s_a.st.edge_lam[ek].vnonfin_sign());
+            lam_nonfin_b = lam_nonfin_b.vor(s_b.st.edge_lam[ek].vnonfin_sign());
+        }
+        for ak in 0..3 {
+            lam_nonfin_a = lam_nonfin_a.vor(s_a.st.anc_lam[ak].vnonfin_sign());
+            lam_nonfin_b = lam_nonfin_b.vor(s_b.st.anc_lam[ak].vnonfin_sign());
+        }
+        for idx in 0..M_NA {
+            for d in 0..3 {
+                lam_nonfin_a = lam_nonfin_a.vor(s_a.st.na_lam[idx][d].vnonfin_sign());
+                lam_nonfin_b = lam_nonfin_b.vor(s_b.st.na_lam[idx][d].vnonfin_sign());
+            }
+        }
+    }
+
+    let [l0, l1, l2, l3, l4, l5, l6, l7] = lanes;
+    let [s_a, s_b] = pair;
+    let wp_a_arr = work_pos_a.to_array();
+    let wn_a_arr = work_net_a.to_array();
+    let wp_b_arr = work_pos_b.to_array();
+    let wn_b_arr = work_net_b.to_array();
+
+    macro_rules! finish_audited_half {
+        (
+            $s:expr,
+            $final_ns:expr,
+            $lam_nf:expr,
+            $work_pos:expr,
+            $work_net:expr,
+            $wp_arr:expr,
+            $base:expr,
+            $compute_bounds:expr,
+            $q0:expr,
+            $q1:expr,
+            $q2:expr,
+            $q3:expr
+        ) => {{
+            let jac = &$s.jac;
+            let st = &$s.st;
+            let final_normal = $final_ns.vmul(inv_h_v).vmul(inv_h_v);
+            let mut nonfin = final_normal
+                .vnonfin_sign()
+                .vor($lam_nf)
+                .vor($work_pos.vnonfin_sign())
+                .vor($work_net.vnonfin_sign());
+            let mut m_ax = zero;
+            let mut m_ay = zero;
+            let mut m_az = zero;
+            let mut z_lo_v = F64x4::splat(f64::INFINITY);
+            let mut z_hi_v = F64x4::splat(f64::NEG_INFINITY);
+
+            if $compute_bounds {
+                for i in 0..N {
+                    let (px, py, pz) = (st.px[i], st.py[i], st.pz[i]);
+                    let (vx, vy, vz) = (st.vx[i], st.vy[i], st.vz[i]);
+                    nonfin = nonfin
+                        .vor(px.vnonfin_sign())
+                        .vor(py.vnonfin_sign())
+                        .vor(pz.vnonfin_sign())
+                        .vor(vx.vnonfin_sign())
+                        .vor(vy.vnonfin_sign())
+                        .vor(vz.vnonfin_sign());
+                    let mi = st.mass_v[i];
+                    let rk = st.rad_v[i];
+                    m_ax = m_ax.vadd(mi.vmul(px));
+                    m_ay = m_ay.vadd(mi.vmul(py));
+                    m_az = m_az.vadd(mi.vmul(pz));
+                    let lo_i = pz.vsub(rk);
+                    let hi_i = pz.vadd(rk);
+                    z_lo_v = F64x4::vselect(lo_i.vlt(z_lo_v), lo_i, z_lo_v);
+                    z_hi_v = F64x4::vselect(hi_i.vgt(z_hi_v), hi_i, z_hi_v);
+                }
+            } else {
+                for i in 0..N {
+                    let (px, py, pz) = (st.px[i], st.py[i], st.pz[i]);
+                    let (vx, vy, vz) = (st.vx[i], st.vy[i], st.vz[i]);
+                    nonfin = nonfin
+                        .vor(px.vnonfin_sign())
+                        .vor(py.vnonfin_sign())
+                        .vor(pz.vnonfin_sign())
+                        .vor(vx.vnonfin_sign())
+                        .vor(vy.vnonfin_sign())
+                        .vor(vz.vnonfin_sign());
+                }
+            }
+
+            let finite_mask = (nonfin.movemask() ^ 15) as u8;
+            let mut accept_q: u8 = 0;
+            let mut budget_rej_q: u8 = 0;
+            let mut other_rej_q: u8 = 0;
+            for k in 0..4usize {
+                if (finite_mask & (1u8 << k)) == 0 {
+                    other_rej_q |= 1u8 << k;
+                } else if audit_in.enforce_budget[$base + k]
+                    && !zb_arr[$base + k]
+                    && !($wp_arr[k] <= audit_in.budget_j[$base + k])
+                {
+                    budget_rej_q |= 1u8 << k;
+                } else {
+                    accept_q |= 1u8 << k;
+                }
+            }
+
+            let final_normal_arr = final_normal.to_array();
+            if accept_q == 15 {
+                $q0.0.last_contact_normal_n = final_normal_arr[0];
+                $q1.0.last_contact_normal_n = final_normal_arr[1];
+                $q2.0.last_contact_normal_n = final_normal_arr[2];
+                $q3.0.last_contact_normal_n = final_normal_arr[3];
+                {
+                    let (p0, v0) = (&mut $q0.0.pos[..N], &mut $q0.0.velocity[..N]);
+                    let (p1, v1) = (&mut $q1.0.pos[..N], &mut $q1.0.velocity[..N]);
+                    let (p2, v2) = (&mut $q2.0.pos[..N], &mut $q2.0.velocity[..N]);
+                    let (p3, v3) = (&mut $q3.0.pos[..N], &mut $q3.0.velocity[..N]);
+                    for i in 0..N {
+                        let pxa = st.px[i].to_array();
+                        let pya = st.py[i].to_array();
+                        let pza = st.pz[i].to_array();
+                        p0[i] = [pxa[0], pya[0], pza[0]];
+                        p1[i] = [pxa[1], pya[1], pza[1]];
+                        p2[i] = [pxa[2], pya[2], pza[2]];
+                        p3[i] = [pxa[3], pya[3], pza[3]];
+                        let vxa = st.vx[i].to_array();
+                        let vya = st.vy[i].to_array();
+                        let vza = st.vz[i].to_array();
+                        v0[i] = [vxa[0], vya[0], vza[0]];
+                        v1[i] = [vxa[1], vya[1], vza[1]];
+                        v2[i] = [vxa[2], vya[2], vza[2]];
+                        v3[i] = [vxa[3], vya[3], vza[3]];
+                    }
+                }
+                let st0 = $q0.0.actuator_energy.as_deref_mut().unwrap();
+                let st1 = $q1.0.actuator_energy.as_deref_mut().unwrap();
+                let st2 = $q2.0.actuator_energy.as_deref_mut().unwrap();
+                let st3 = $q3.0.actuator_energy.as_deref_mut().unwrap();
+                for ek in 0..N_EDGES {
+                    let i = usize::from(jac.edge_child[ek]) & 7;
+                    let fe_v = st.edge_lam[ek].vmul(inv_h2_v);
+                    let ue_v = half_v.vmul(jac.edge_sref[ek].vmul(h2_v)).vmul(fe_v).vmul(fe_v);
+                    let fea = fe_v.to_array();
+                    let uea = ue_v.to_array();
+                    st0.prev_edge_f[i] = fea[0];
+                    st1.prev_edge_f[i] = fea[1];
+                    st2.prev_edge_f[i] = fea[2];
+                    st3.prev_edge_f[i] = fea[3];
+                    st0.prev_edge_u_j[i] = uea[0];
+                    st1.prev_edge_u_j[i] = uea[1];
+                    st2.prev_edge_u_j[i] = uea[2];
+                    st3.prev_edge_u_j[i] = uea[3];
+                }
+                let al0 = jac.anc_len[0].to_array();
+                let al1 = jac.anc_len[1].to_array();
+                let al2 = jac.anc_len[2].to_array();
+                st0.legged_prev_q_anc_len = Some([al0[0], al1[0], al2[0]]);
+                st1.legged_prev_q_anc_len = Some([al0[1], al1[1], al2[1]]);
+                st2.legged_prev_q_anc_len = Some([al0[2], al1[2], al2[2]]);
+                st3.legged_prev_q_anc_len = Some([al0[3], al1[3], al2[3]]);
+                for ak in 0..3 {
+                    let fa_v = st.anc_lam[ak].vmul(inv_h2_v);
+                    let ua_v = half_v.vmul(jac.anc_sref[ak].vmul(h2_v)).vmul(fa_v).vmul(fa_v);
+                    let faa = fa_v.to_array();
+                    let uaa = ua_v.to_array();
+                    st0.prev_leg_anc_f[ak] = faa[0];
+                    st1.prev_leg_anc_f[ak] = faa[1];
+                    st2.prev_leg_anc_f[ak] = faa[2];
+                    st3.prev_leg_anc_f[ak] = faa[3];
+                    st0.prev_leg_anc_u_j[ak] = uaa[0];
+                    st1.prev_leg_anc_u_j[ak] = uaa[1];
+                    st2.prev_leg_anc_u_j[ak] = uaa[2];
+                    st3.prev_leg_anc_u_j[ak] = uaa[3];
+                }
+                if st0.legged_prev_q_node_tgt.len() != M_NA {
+                    st0.legged_prev_q_node_tgt.resize(M_NA, [0.0; 3]);
+                }
+                if st1.legged_prev_q_node_tgt.len() != M_NA {
+                    st1.legged_prev_q_node_tgt.resize(M_NA, [0.0; 3]);
+                }
+                if st2.legged_prev_q_node_tgt.len() != M_NA {
+                    st2.legged_prev_q_node_tgt.resize(M_NA, [0.0; 3]);
+                }
+                if st3.legged_prev_q_node_tgt.len() != M_NA {
+                    st3.legged_prev_q_node_tgt.resize(M_NA, [0.0; 3]);
+                }
+                if st0.prev_leg_na_f.len() != M_NA {
+                    st0.prev_leg_na_f.resize(M_NA, [0.0; 3]);
+                    st0.prev_leg_na_u_j.resize(M_NA, [0.0; 3]);
+                }
+                if st1.prev_leg_na_f.len() != M_NA {
+                    st1.prev_leg_na_f.resize(M_NA, [0.0; 3]);
+                    st1.prev_leg_na_u_j.resize(M_NA, [0.0; 3]);
+                }
+                if st2.prev_leg_na_f.len() != M_NA {
+                    st2.prev_leg_na_f.resize(M_NA, [0.0; 3]);
+                    st2.prev_leg_na_u_j.resize(M_NA, [0.0; 3]);
+                }
+                if st3.prev_leg_na_f.len() != M_NA {
+                    st3.prev_leg_na_f.resize(M_NA, [0.0; 3]);
+                    st3.prev_leg_na_u_j.resize(M_NA, [0.0; 3]);
+                }
+                for idx in 0..M_NA {
+                    for d in 0..3 {
+                        let tgt_a = jac.na_tgt[idx][d].to_array();
+                        let fn_v = st.na_lam[idx][d].vmul(inv_h2_v);
+                        let un_v = half_v
+                            .vmul(jac.na[idx].sref[d].vmul(h2_v))
+                            .vmul(fn_v)
+                            .vmul(fn_v);
+                        let fna = fn_v.to_array();
+                        let una = un_v.to_array();
+                        st0.legged_prev_q_node_tgt[idx][d] = tgt_a[0];
+                        st1.legged_prev_q_node_tgt[idx][d] = tgt_a[1];
+                        st2.legged_prev_q_node_tgt[idx][d] = tgt_a[2];
+                        st3.legged_prev_q_node_tgt[idx][d] = tgt_a[3];
+                        st0.prev_leg_na_f[idx][d] = fna[0];
+                        st1.prev_leg_na_f[idx][d] = fna[1];
+                        st2.prev_leg_na_f[idx][d] = fna[2];
+                        st3.prev_leg_na_f[idx][d] = fna[3];
+                        st0.prev_leg_na_u_j[idx][d] = una[0];
+                        st1.prev_leg_na_u_j[idx][d] = una[1];
+                        st2.prev_leg_na_u_j[idx][d] = una[2];
+                        st3.prev_leg_na_u_j[idx][d] = una[3];
+                    }
+                }
+            } else if accept_q != 0 {
+                let mut qs = [&mut *$q0, &mut *$q1, &mut *$q2, &mut *$q3];
+                for (k, lane) in qs.iter_mut().enumerate() {
+                    if (accept_q & (1u8 << k)) != 0 {
+                        lane.0.last_contact_normal_n = final_normal_arr[k];
+                    }
+                }
+                for i in 0..N {
+                    let pxa = st.px[i].to_array();
+                    let pya = st.py[i].to_array();
+                    let pza = st.pz[i].to_array();
+                    let vxa = st.vx[i].to_array();
+                    let vya = st.vy[i].to_array();
+                    let vza = st.vz[i].to_array();
+                    for (k, lane) in qs.iter_mut().enumerate() {
+                        if (accept_q & (1u8 << k)) != 0 {
+                            lane.0.pos[i] = [pxa[k], pya[k], pza[k]];
+                            lane.0.velocity[i] = [vxa[k], vya[k], vza[k]];
+                        }
+                    }
+                }
+                for ek in 0..N_EDGES {
+                    let i = usize::from(jac.edge_child[ek]) & 7;
+                    let fe_v = st.edge_lam[ek].vmul(inv_h2_v);
+                    let ue_v = half_v.vmul(jac.edge_sref[ek].vmul(h2_v)).vmul(fe_v).vmul(fe_v);
+                    let fea = fe_v.to_array();
+                    let uea = ue_v.to_array();
+                    for (k, lane) in qs.iter_mut().enumerate() {
+                        if (accept_q & (1u8 << k)) != 0 {
+                            let st_k = lane.0.actuator_energy.as_deref_mut().unwrap();
+                            st_k.prev_edge_f[i] = fea[k];
+                            st_k.prev_edge_u_j[i] = uea[k];
+                        }
+                    }
+                }
+                let al0 = jac.anc_len[0].to_array();
+                let al1 = jac.anc_len[1].to_array();
+                let al2 = jac.anc_len[2].to_array();
+                for (k, lane) in qs.iter_mut().enumerate() {
+                    if (accept_q & (1u8 << k)) != 0 {
+                        let st_k = lane.0.actuator_energy.as_deref_mut().unwrap();
+                        st_k.legged_prev_q_anc_len = Some([al0[k], al1[k], al2[k]]);
+                        st_k.legged_prev_q_node_tgt.resize(M_NA, [0.0; 3]);
+                        st_k.prev_leg_na_f.resize(M_NA, [0.0; 3]);
+                        st_k.prev_leg_na_u_j.resize(M_NA, [0.0; 3]);
+                    }
+                }
+                for ak in 0..3 {
+                    let fa_v = st.anc_lam[ak].vmul(inv_h2_v);
+                    let ua_v = half_v.vmul(jac.anc_sref[ak].vmul(h2_v)).vmul(fa_v).vmul(fa_v);
+                    let faa = fa_v.to_array();
+                    let uaa = ua_v.to_array();
+                    for (k, lane) in qs.iter_mut().enumerate() {
+                        if (accept_q & (1u8 << k)) != 0 {
+                            let st_k = lane.0.actuator_energy.as_deref_mut().unwrap();
+                            st_k.prev_leg_anc_f[ak] = faa[k];
+                            st_k.prev_leg_anc_u_j[ak] = uaa[k];
+                        }
+                    }
+                }
+                for idx in 0..M_NA {
+                    for d in 0..3 {
+                        let tgt_a = jac.na_tgt[idx][d].to_array();
+                        let fn_v = st.na_lam[idx][d].vmul(inv_h2_v);
+                        let un_v = half_v
+                            .vmul(jac.na[idx].sref[d].vmul(h2_v))
+                            .vmul(fn_v)
+                            .vmul(fn_v);
+                        let fna = fn_v.to_array();
+                        let una = un_v.to_array();
+                        for (k, lane) in qs.iter_mut().enumerate() {
+                            if (accept_q & (1u8 << k)) != 0 {
+                                let st_k = lane.0.actuator_energy.as_deref_mut().unwrap();
+                                st_k.legged_prev_q_node_tgt[idx][d] = tgt_a[k];
+                                st_k.prev_leg_na_f[idx][d] = fna[k];
+                                st_k.prev_leg_na_u_j[idx][d] = una[k];
+                            }
+                        }
+                    }
+                }
+            }
+
+            let (bounds_ok_mask, deltas, z_los, z_his) = if $compute_bounds && accept_q != 0 {
+                let dx0 = m_ax.vmul(jac.inv_mt).vsub(jac.bx_v);
+                let dy0 = m_ay.vmul(jac.inv_mt).vsub(jac.by_v);
+                let dz0 = m_az.vmul(jac.inv_mt).vsub(jac.bz_v);
+                let dx = F64x4::vselect(dx0.vnonfin_sign(), zero, dx0);
+                let dy = F64x4::vselect(dy0.vnonfin_sign(), zero, dy0);
+                let dz = F64x4::vselect(dz0.vnonfin_sign(), zero, dz0);
+                let dxa = dx.to_array();
+                let dya = dy.to_array();
+                let dza = dz.to_array();
+                let z_nonfin = z_lo_v.vnonfin_sign().vor(z_hi_v.vnonfin_sign());
+                let b_ok = z_nonfin.vandnot(jac.rm_fin).movemask();
+                (
+                    b_ok,
+                    [
+                        [dxa[0], dya[0], dza[0]],
+                        [dxa[1], dya[1], dza[1]],
+                        [dxa[2], dya[2], dza[2]],
+                        [dxa[3], dya[3], dza[3]],
+                    ],
+                    z_lo_v.to_array(),
+                    z_hi_v.to_array(),
+                )
+            } else {
+                (0, [[0.0; 3]; 4], [0.0; 4], [0.0; 4])
+            };
+
+            let mut ok_h = 0i32;
+            let mut wf0 = [0.0; 4];
+            let mut wf1 = [0.0; 4];
+            let mut inline_hs: Option<[f64; 4]> = None;
+            let accept_i32 = i32::from(accept_q);
+            let valid_h = if $compute_bounds { jac.rest_ok_mask & accept_i32 } else { 0 };
+            if valid_h != 0 {
+                let pa = [st.px[a_anc], st.py[a_anc], st.pz[a_anc]];
+                let pb = [st.px[b_anc], st.py[b_anc], st.pz[b_anc]];
+                let pc = [st.px[c_anc], st.py[c_anc], st.pz[c_anc]];
+                let pab = sub3_x4(pb, pa);
+                let pac = sub3_x4(pc, pa);
+                let pab2 = dot3_x4(pab, pab);
+                let ok1 = pab2.vgt(eps20);
+                let inv_pab = one.vdiv(F64x4::vselect(ok1, pab2, one).vsqrt());
+                let pu = scale3_x4(pab, inv_pab);
+                let pn_raw = cross3_x4(pu, pac);
+                let pn2 = dot3_x4(pn_raw, pn_raw);
+                let ok2 = ok1.vand(pn2.vgt(eps20));
+                let inv_pn = one.vdiv(F64x4::vselect(ok2, pn2, one).vsqrt());
+                let pn = scale3_x4(pn_raw, inv_pn);
+                let pw = cross3_x4(pn, pu);
+                let w_fwd = add3_x4(
+                    add3_x4(scale3_x4(pu, jac.cu_v), scale3_x4(pw, jac.cw_v)),
+                    scale3_x4(pn, jac.cn_v),
+                );
+                let wf2 = w_fwd[0].vmul(w_fwd[0]).vadd(w_fwd[1].vmul(w_fwd[1]));
+                ok_h = ok2.vand(wf2.vgt(eps12)).movemask() & valid_h;
+                if ok_h != 0 {
+                    if accept_q == 15 && bounds_ok_mask == 15 && ok_h == 15 {
+                        let mut hs = [0.0f64; 4];
+                        atan2_heading_x4_avx2(&w_fwd[1], &w_fwd[0], &mut hs);
+                        inline_hs = Some(hs);
+                    } else {
+                        wf0 = w_fwd[0].to_array();
+                        wf1 = w_fwd[1].to_array();
+                    }
+                }
+            }
+
+            (
+                (
+                    i32::from(accept_q),
+                    bounds_ok_mask,
+                    deltas,
+                    z_los,
+                    z_his,
+                    (ok_h, wf0, wf1),
+                    inline_hs,
+                ),
+                accept_q,
+                budget_rej_q,
+                other_rej_q,
+            )
+        }};
+    }
+
+    let (out_a, acc_a, brej_a, orej_a) = finish_audited_half!(
+        s_a,
+        final_ns_pair.0,
+        lam_nonfin_a,
+        work_pos_a,
+        work_net_a,
+        wp_a_arr,
+        0,
+        compute_bounds_a,
+        l0,
+        l1,
+        l2,
+        l3
+    );
+    let (out_b, acc_b, brej_b, orej_b) = finish_audited_half!(
+        s_b,
+        final_ns_pair.1,
+        lam_nonfin_b,
+        work_pos_b,
+        work_net_b,
+        wp_b_arr,
+        4,
+        compute_bounds_b,
+        l4,
+        l5,
+        l6,
+        l7
+    );
+
+    if zb_a_mask != 0 {
+        s_a.last_same_lc = None;
+        s_a.last_same_lc_n = 0;
+        s_a.last_same_lc_nedges = 0;
+        s_a.last_same_lc_klen = 0;
+    }
+    if zb_b_mask != 0 {
+        s_b.last_same_lc = None;
+        s_b.last_same_lc_n = 0;
+        s_b.last_same_lc_nedges = 0;
+        s_b.last_same_lc_klen = 0;
+    }
+
+    audit_out.write(LeggedOctAuditOutputs {
+        out_a,
+        out_b,
+        accept_mask: acc_a | (acc_b << 4),
+        budget_reject_mask: brej_a | (brej_b << 4),
+        other_reject_mask: orej_a | (orej_b << 4),
+        zb_mask,
+        act_work_pos_j: [
+            wp_a_arr[0],
+            wp_a_arr[1],
+            wp_a_arr[2],
+            wp_a_arr[3],
+            wp_b_arr[0],
+            wp_b_arr[1],
+            wp_b_arr[2],
+            wp_b_arr[3],
+        ],
+        act_work_net_j: [
+            wn_a_arr[0],
+            wn_a_arr[1],
+            wn_a_arr[2],
+            wn_a_arr[3],
+            wn_b_arr[0],
+            wn_b_arr[1],
+            wn_b_arr[2],
+            wn_b_arr[3],
+        ],
+    });
+    crate::simd4::vzeroupper_after_ptr_win64(audit_out.as_ptr());
+}

@@ -10,7 +10,7 @@ pub mod land;
 pub mod mechanics;
 pub mod modal;
 pub(crate) mod organism_wire;
-pub use organism_wire::{OrganismV11, OrganismV12, OrganismV7, OrganismV9};
+pub use organism_wire::{OrganismV11, OrganismV12, OrganismV14, OrganismV7, OrganismV9};
 pub mod props;
 pub mod reactions;
 pub mod senses;
@@ -1716,6 +1716,24 @@ fn canopy_bin_atten_from_taus_f2(
     use_avx2: bool,
 ) -> CanopyBinAtten {
     let mut a = canopy_bin_atten_from_taus_dispatch(col_tau, quad_taus, use_avx2);
+    let c_bits = col_dtau.to_bits();
+    if col_dtau > 0.0
+        && col_dtau.is_finite()
+        && quad_dtaus[0].to_bits() == c_bits
+        && quad_dtaus[1].to_bits() == c_bits
+        && quad_dtaus[2].to_bits() == c_bits
+        && quad_dtaus[3].to_bits() == c_bits
+    {
+        let sp = slab_mean_trans(col_dtau);
+        let su = slab_mean_trans(1.5 * col_dtau);
+        a.col_par *= sp;
+        a.col_uv *= su;
+        for q in 0..4 {
+            a.quad_par[q] *= sp;
+            a.quad_uv[q] *= su;
+        }
+        return a;
+    }
     let mut last_bits = u64::MAX;
     let mut last_trans = 1.0f64;
     let mut slab_memo = |dt: f64| -> f64 {
@@ -2471,7 +2489,7 @@ pub fn compute_funded_actuation_with_turn(
     }
 }
 
-const PREPAID_ESCROW_MAX_UJ: f64 = 1.0 - 1e-12;
+pub const PREPAID_ESCROW_MAX_UJ: f64 = 1.0 - 1e-12;
 const PREPAID_WORK_SAFETY: f64 = 1.0 + 1e-12;
 const PREPAID_DISSIPATIVE_EPS: f64 = 1e-14;
 
@@ -5504,12 +5522,32 @@ pub fn holdfast_wet_load_ratio_for_area(
     holdfast_wet_load_ratio_for_area_with_geom(o, env, a_b, a, r_root)
 }
 
+const HOLDFAST_PEEL_SEP_M: f64 = 1.0e-6;
+
 fn holdfast_wet_load_terms_with_geom_mode(
     o: &Organism,
     env: &EnvCell,
     a: f64,
     r_root: f64,
     funded_peeling_only: bool,
+) -> Option<(f64, f64, f64, f64)> {
+    holdfast_wet_load_terms_with_geom_mode_capped(
+        o,
+        env,
+        a,
+        r_root,
+        funded_peeling_only,
+        None,
+    )
+}
+
+fn holdfast_wet_load_terms_with_geom_mode_capped(
+    o: &Organism,
+    env: &EnvCell,
+    a: f64,
+    r_root: f64,
+    funded_peeling_only: bool,
+    max_peel_force_n: Option<f64>,
 ) -> Option<(f64, f64, f64, f64)> {
     if o.land.is_some()
         || !env.elevation_m.is_finite()
@@ -5566,7 +5604,7 @@ fn holdfast_wet_load_terms_with_geom_mode(
     let (_, r_eq) = o.live_density_and_radius_m();
     let f_hydro = 0.5 * 1025.0 * 1.2 * a_proj * u * u
         + 6.0 * std::f64::consts::PI * 1.0e-3 * r_eq.max(1e-4) * u;
-    let f_act = if funded_peeling_only {
+    let f_act_raw = if funded_peeling_only {
         if o.nodes > 1 && o.expr.muscle > 0.02 && o.expr.neural > 1e-4 {
             let cmd = o.force.abs();
             if cmd > 0.0 && cmd.is_finite() {
@@ -5585,6 +5623,11 @@ fn holdfast_wet_load_terms_with_geom_mode(
         0.02 * o.expr.muscle * ((o.nodes - 1) as f64) * cmd
     } else {
         0.0
+    };
+    let f_act = if let Some(cap_n) = max_peel_force_n {
+        f_act_raw.min(cap_n.max(0.0))
+    } else {
+        f_act_raw
     };
     let l_act = (0.5 * o.optical_span_m_fast().max(0.0)).max(r_root);
     Some((f_hydro, f_act, h_cp, l_act))
@@ -5637,8 +5680,34 @@ fn holdfast_wet_load_ratio_for_area_with_geom_mode(
     r_root: f64,
     funded_peeling_only: bool,
 ) -> Option<(f64, f64)> {
-    let (f_hydro, f_act, h_cp, l_act) =
-        holdfast_wet_load_terms_with_geom_mode(o, env, a, r_root, funded_peeling_only)?;
+    holdfast_wet_load_ratio_for_area_with_geom_mode_capped(
+        o,
+        env,
+        a_b,
+        a,
+        r_root,
+        funded_peeling_only,
+        None,
+    )
+}
+
+fn holdfast_wet_load_ratio_for_area_with_geom_mode_capped(
+    o: &Organism,
+    env: &EnvCell,
+    a_b: f64,
+    a: f64,
+    r_root: f64,
+    funded_peeling_only: bool,
+    max_peel_force_n: Option<f64>,
+) -> Option<(f64, f64)> {
+    let (f_hydro, f_act, h_cp, l_act) = holdfast_wet_load_terms_with_geom_mode_capped(
+        o,
+        env,
+        a,
+        r_root,
+        funded_peeling_only,
+        max_peel_force_n,
+    )?;
     holdfast_wet_load_ratio_from_terms(a, a_b, f_hydro, f_act, h_cp, l_act)
 }
 
@@ -5648,15 +5717,26 @@ pub fn holdfast_wet_load_ratio_for_area_mode(
     a_b: f64,
     funded_peeling_only: bool,
 ) -> Option<(f64, f64)> {
+    holdfast_wet_load_ratio_for_area_mode_capped(o, env, a_b, funded_peeling_only, None)
+}
+
+pub(crate) fn holdfast_wet_load_ratio_for_area_mode_capped(
+    o: &Organism,
+    env: &EnvCell,
+    a_b: f64,
+    funded_peeling_only: bool,
+    max_peel_force_n: Option<f64>,
+) -> Option<(f64, f64)> {
     let a = wet_holdfast_adhesion_coeff(o)?;
     let (_, r_root, _) = organism_root_and_lowest_geometry(o)?;
-    holdfast_wet_load_ratio_for_area_with_geom_mode(
+    holdfast_wet_load_ratio_for_area_with_geom_mode_capped(
         o,
         env,
         a_b,
         a,
         r_root,
         funded_peeling_only,
+        max_peel_force_n,
     )
 }
 
@@ -5672,6 +5752,15 @@ pub fn holdfast_wet_load_ratio_mode(
     o: &Organism,
     env: &EnvCell,
     funded_peeling_only: bool,
+) -> Option<(f64, f64)> {
+    holdfast_wet_load_ratio_mode_capped(o, env, funded_peeling_only, None)
+}
+
+pub(crate) fn holdfast_wet_load_ratio_mode_capped(
+    o: &Organism,
+    env: &EnvCell,
+    funded_peeling_only: bool,
+    max_peel_force_n: Option<f64>,
 ) -> Option<(f64, f64)> {
     let a_b = if o.sessile_anchored {
         if o.holdfast_bond_area_m2.is_finite() && o.holdfast_bond_area_m2 > 0.0 {
@@ -5708,7 +5797,13 @@ pub fn holdfast_wet_load_ratio_mode(
     } else {
         holdfast_hertz_formation_area_m2(o, env)?
     };
-    holdfast_wet_load_ratio_for_area_mode(o, env, a_b, funded_peeling_only)
+    holdfast_wet_load_ratio_for_area_mode_capped(
+        o,
+        env,
+        a_b,
+        funded_peeling_only,
+        max_peel_force_n,
+    )
 }
 
 #[inline]
@@ -5743,6 +5838,62 @@ fn enforce_anchored_bed_seating(o: &mut Organism, env: &EnvCell, try_accrete_wet
             o.holdfast_bond_area_m2 = o.holdfast_bond_area_m2.max(a_now);
         }
     }
+}
+
+#[inline]
+fn reconcile_existing_modal_sway(
+    o: &mut Organism,
+    c: usize,
+    env: &EnvCell,
+    use_phys_modal: bool,
+) -> (bool, bool) {
+    let Some(flora) = o.modal_sway.as_deref() else {
+        return (false, false);
+    };
+    let drop_existing = !o.sessile_anchored
+        || !env.elevation_m.is_finite()
+        || !env.sea_level_m.is_finite()
+        || env.elevation_m >= env.sea_level_m
+        || o.land.is_some()
+        || o.biomass <= 0
+        || (use_phys_modal
+            && (o.nodes < 3
+                || !o.holdfast_bond_area_m2.is_finite()
+                || o.holdfast_bond_area_m2 <= 0.0));
+    if drop_existing {
+        o.modal_sway = None;
+        return (true, true);
+    }
+    if use_phys_modal
+        && (flora.built_node_count() != o.nodes
+            || flora.geom_sig()
+                != modal::modal_geom_sig(&o.graph, o.nodes, o.live_density_kg_m3()))
+    {
+        let flora_id = flora.id;
+        let anchor_pos = [o.position[0], o.position[1], env.elevation_m];
+        if let Some(mut rebuilt) = ModalFlora::from_graph_built(
+            flora_id,
+            c as u16,
+            anchor_pos,
+            &o.graph,
+            o.nodes,
+            o.live_density_kg_m3(),
+            1.2e3,
+            0,
+            true,
+        ) {
+            rebuilt.pigment_nm = o.genome.pigment_nm;
+            rebuilt.photo_expr = o.expr.photo.clamp(0.0, 1.0);
+            rebuilt.cuticle = o.expr.cuticle;
+            rebuilt.project_state_from(flora);
+            o.modal_sway = Some(Box::new(rebuilt));
+            return (true, false);
+        } else {
+            o.modal_sway = None;
+            return (true, true);
+        }
+    }
+    (false, false)
 }
 
 #[cold]
@@ -9069,6 +9220,8 @@ struct StageBMergeState<'a> {
     stroke_work_debited_j_sum: f64,
     stroke_work_pos_j_sum: f64,
     stroke_work_max_excess_j: f64,
+    audited_quad_deltas: [u64; 3],
+    audited_leg_oct_deltas: [u64; 3],
 }
 
 impl<'a> StageBMergeState<'a> {
@@ -9116,6 +9269,12 @@ impl<'a> StageBMergeState<'a> {
                     self.stroke_work_max_excess_j = p1.stroke_telem.work_max_excess_j;
                 }
             }
+            self.audited_quad_deltas[0] += p1.audited_quad_deltas[0];
+            self.audited_quad_deltas[1] += p1.audited_quad_deltas[1];
+            self.audited_quad_deltas[2] += p1.audited_quad_deltas[2];
+            self.audited_leg_oct_deltas[0] += p1.audited_leg_oct_deltas[0];
+            self.audited_leg_oct_deltas[1] += p1.audited_leg_oct_deltas[1];
+            self.audited_leg_oct_deltas[2] += p1.audited_leg_oct_deltas[2];
             for &job in &p1.leg_jobs {
                 let n_lb = self.leg_buckets.len();
                 let found = if last_leg_bi < n_lb
@@ -9394,6 +9553,8 @@ struct Pass2WorkerAcc {
     guard_deltas: [u64; 3],
     crossed: bool,
     worker_ns: u64,
+    audited_quad_deltas: [u64; 3],
+    audited_leg_oct_deltas: [u64; 3],
 }
 
 #[derive(Clone, Default)]
@@ -10542,13 +10703,21 @@ fn compute_canopy_light_fields_with_proj_cache(
                         }
                     }
                     if has_dtau || atten_dirty || cur_slot == 0 {
-                        cp.push(canopy_bin_atten_from_taus_f2(
-                            cum_tau_b,
-                            tau_b,
-                            quad_bin_val,
-                            quad_dtau_val,
-                            use_avx2_atten,
-                        ));
+                        cp.push(if has_dtau {
+                            canopy_bin_atten_from_taus_f2(
+                                cum_tau_b,
+                                tau_b,
+                                quad_bin_val,
+                                quad_dtau_val,
+                                use_avx2_atten,
+                            )
+                        } else {
+                            canopy_bin_atten_from_taus_dispatch(
+                                cum_tau_b,
+                                quad_bin_val,
+                                use_avx2_atten,
+                            )
+                        });
                         cur_slot += 1;
                         atten_dirty = has_dtau;
                     }
@@ -13241,6 +13410,9 @@ impl Organism {
                     if dx.abs() > lim || dy.abs() > lim {
                         continue;
                     }
+                    if lim < 1.0e100 && dx * dx + dy * dy > lim * lim * (1.0 + 1.0e-12) {
+                        continue;
+                    }
                 }
                 let d = libm::hypot(dx, dy);
                 if d <= 1e-11 {
@@ -13262,7 +13434,8 @@ impl Organism {
             return root_units;
         }
         const TAU: f64 = std::f64::consts::TAU;
-        let mut d_mat = [0.0f64; MAX_NODES * MAX_NODES];
+        let mut overlap_mask = [0u32; MAX_NODES];
+        let mut d_small = [0.0f64; 64];
         if na > 1 {
             for i in 0..na {
                 let (xi, yi, ri) = active[i];
@@ -13277,7 +13450,15 @@ impl Organism {
                     if r_sum < 1.0e100 && dx * dx + dy * dy > r_sum * r_sum * (1.0 + 1.0e-12) {
                         continue;
                     }
-                    d_mat[i * na + j] = libm::hypot(dx, dy);
+                    let d = libm::hypot(dx, dy);
+                    if d < r_sum {
+                        overlap_mask[i] |= 1u32 << j;
+                        overlap_mask[j] |= 1u32 << i;
+                        if na <= 8 {
+                            d_small[i * 8 + j] = d;
+                            d_small[j * 8 + i] = d;
+                        }
+                    }
                 }
             }
         }
@@ -13287,30 +13468,24 @@ impl Organism {
         let mut total_area = 0.0f64;
         for i in 0..na {
             let (xi, yi, ri) = active[i];
+            let mut mask = overlap_mask[i];
+            if mask == 0 {
+                total_area += std::f64::consts::PI * ri * ri;
+                continue;
+            }
             let mut intervals = [[0.0f64; 2]; 64];
             let mut ni = 0usize;
-            for j in 0..na {
-                if i == j {
-                    continue;
-                }
+            while mask != 0 {
+                let j = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
                 let (xj, yj, rj) = active[j];
                 let dx = xj - xi;
                 let dy = yj - yi;
-                let r_sum = ri + rj;
-                if dx.abs() >= r_sum || dy.abs() >= r_sum {
-                    continue;
-                }
-                if r_sum < 1.0e100 && dx * dx + dy * dy > r_sum * r_sum * (1.0 + 1.0e-12) {
-                    continue;
-                }
-                let d = if i < j {
-                    d_mat[i * na + j]
+                let d = if na <= 8 {
+                    d_small[i * 8 + j]
                 } else {
-                    d_mat[j * na + i]
+                    libm::hypot(dx, dy)
                 };
-                if d >= r_sum {
-                    continue;
-                }
                 let cos_d = ((d * d + ri * ri - rj * rj) / (2.0 * d * ri)).clamp(-1.0, 1.0);
                 let delta = libm::acos(cos_d);
                 if delta <= 1e-14 {
@@ -13470,6 +13645,7 @@ impl Organism {
         if lost > 0 {
             ledger.transfer(Pool::Living, Pool::Detritus, Species::Organic, lost)?;
         }
+        self.mechanics.reconcile_actuator_energy(&self.graph, built_before);
         let (_, remap) = self.graph.sever_edge_with_map(child_node_idx);
         let surviving_built = built_before - removed_built;
         if lost > 0 {
@@ -13570,6 +13746,7 @@ impl Organism {
         )
         .clamp(0.0, 1.0);
         self.cached_built_gut_bar = self.compute_built_gut_bar();
+        self.mechanics.reconcile_actuator_energy(&self.graph, self.nodes);
         self.cached_uv_shield = self.compute_uv_shield_factor();
         self.cached_expr_bits = (self.expr.neural.to_bits(), self.expr.muscle.to_bits());
         self.cached_neural_rec = libm::tanh(16.0 * self.expr.neural.max(0.0));
@@ -14534,6 +14711,63 @@ pub(crate) struct StrokeChunkTelemetry {
     work_max_excess_j: f64,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn reduce_p5_work_ledgers(
+    ledgers: &[mechanics::LaneWorkLedger],
+    funded_flags: &[u8],
+    expected_flags: &[u8],
+    write_counts: &[u8],
+    audited_ticks: &mut u64,
+    funded_audited_ticks: &mut u64,
+    unaudited_ticks: &mut u64,
+    nonfinite_ticks: &mut u64,
+    zero_budget_ticks: &mut u64,
+    closure_violations: &mut u64,
+    debited_j_sum: &mut f64,
+    pos_j_sum: &mut f64,
+    max_excess_j: &mut f64,
+) {
+    for idx in 0..ledgers.len() {
+        let expected = expected_flags.get(idx).copied().unwrap_or(0) != 0;
+        let writes = write_counts.get(idx).copied().unwrap_or(0);
+        let l = ledgers[idx];
+        if expected {
+            if writes == 0 || !l.audited {
+                *unaudited_ticks += 1;
+                *closure_violations += 1;
+                continue;
+            }
+            if writes > 1 {
+                *closure_violations += 1;
+            }
+            *audited_ticks += 1;
+            if funded_flags.get(idx).copied().unwrap_or(0) != 0 {
+                *funded_audited_ticks += 1;
+            }
+            *debited_j_sum += l.budget_j;
+            if l.nonfinite || !l.act_work_pos_j.is_finite() {
+                *nonfinite_ticks += 1;
+                *closure_violations += 1;
+            } else {
+                let aw = l.act_work_pos_j;
+                *pos_j_sum += aw;
+                let excess = (aw - l.budget_j).max(0.0);
+                if excess > *max_excess_j {
+                    *max_excess_j = excess;
+                }
+                if l.budget_j <= 1e-18 && aw > 1e-12 {
+                    *zero_budget_ticks += 1;
+                    *closure_violations += 1;
+                } else if aw > l.budget_j * (1.0 + 1e-9) + 1e-12 {
+                    *closure_violations += 1;
+                }
+            }
+        } else if writes != 0 || l.audited {
+            *closure_violations += 1;
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -14571,11 +14805,7 @@ fn pass1_prefund_wet_anchored_cold(
             escrow_before,
         );
         o.set_stroke_prepaid_uj(next_prepaid);
-        escrow_after = if next_prepaid.is_finite() {
-            next_prepaid.clamp(0.0, PREPAID_ESCROW_MAX_UJ)
-        } else {
-            0.0
-        };
+        escrow_after = clamp_prepaid_escrow_uj(next_prepaid);
         res
     } else {
         compute_funded_actuation_with_turn(
@@ -14592,16 +14822,13 @@ fn pass1_prefund_wet_anchored_cold(
     }
     *chunk_spent += funded_a.paid_uj;
     o.force = funded_a.funded_amp;
-    let debited_j = if funded_a.funded_amp > 0.0 {
-        let uj = if use_prepaid_escrow_p5 {
-            (funded_a.paid_uj as f64) + (escrow_before - escrow_after)
-        } else {
-            funded_a.paid_uj as f64
-        };
-        uj.max(0.0) * 1.0e-6
-    } else {
-        0.0
-    };
+    let debited_j = compute_prepaid_tick_debit_j(
+        funded_a.funded_amp,
+        funded_a.paid_uj,
+        use_prepaid_escrow_p5,
+        escrow_before,
+        escrow_after,
+    );
     if track_strokes {
         if !disable_actuators
             && !actuator_mask.is_suppressed(o.id)
@@ -14659,9 +14886,39 @@ fn pass1_post_retention_anchored_cold(
                 * o.expr.muscle
                 * ((o.nodes - 1) as f64)
                 * funded_a.funded_amp.abs();
-            let w_peel_j = (f_act * 1.0e-6).min(debited_j_a);
+            let f_capped = f_act.min(debited_j_a.max(0.0) / HOLDFAST_PEEL_SEP_M);
+            let w_peel_j = (f_capped * HOLDFAST_PEEL_SEP_M).min(debited_j_a);
             *pre_funded_anchored = Some((funded_a, (debited_j_a - w_peel_j).max(0.0)));
         }
+    }
+}
+
+#[inline(always)]
+pub(crate) fn clamp_prepaid_escrow_uj(val: f64) -> f64 {
+    if val.is_finite() {
+        val.clamp(0.0, PREPAID_ESCROW_MAX_UJ)
+    } else {
+        0.0
+    }
+}
+
+#[inline(always)]
+pub(crate) fn compute_prepaid_tick_debit_j(
+    funded_amp: f64,
+    paid_uj: i64,
+    use_prepaid_escrow: bool,
+    escrow_before_uj: f64,
+    escrow_after_uj: f64,
+) -> f64 {
+    if funded_amp > 0.0 {
+        let uj = if use_prepaid_escrow {
+            (paid_uj as f64) + (escrow_before_uj - escrow_after_uj)
+        } else {
+            paid_uj as f64
+        };
+        uj.max(0.0) * 1.0e-6
+    } else {
+        0.0
     }
 }
 
@@ -14670,7 +14927,7 @@ fn pass1_fund_prepaid_escrow(
     o: &mut Organism,
     muscle_gain: f64,
     n_act: usize,
-) -> (FundedActuation, f64) {
+) -> (FundedActuation, f64, f64) {
     let cpg_amp = o.cpg.amplitude;
     if !cpg_amp.is_finite()
         || !muscle_gain.is_finite()
@@ -14678,7 +14935,7 @@ fn pass1_fund_prepaid_escrow(
         || muscle_gain <= 0.0
         || n_act < 2
     {
-        return (FundedActuation::zero(), 0.0);
+        return (FundedActuation::zero(), 0.0, 0.0);
     }
     let escrow_before = o.stroke_prepaid_uj;
     let (res, next_prepaid) = compute_funded_actuation_with_turn_prepaid(
@@ -14690,7 +14947,7 @@ fn pass1_fund_prepaid_escrow(
         escrow_before,
     );
     o.set_stroke_prepaid_uj(next_prepaid);
-    (res, escrow_before - o.stroke_prepaid_uj)
+    (res, escrow_before, o.stroke_prepaid_uj)
 }
 
 #[cold]
@@ -14739,7 +14996,7 @@ fn pass1_record_stroke_telemetry_cold(
 
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 fn pass1_prepare_and_audit_targets_cold(
     o: &mut Organism,
     n_act: usize,
@@ -14747,9 +15004,8 @@ fn pass1_prepare_and_audit_targets_cold(
     turn_bias: f64,
     surviving_j: f64,
     use_funded_target_slew: bool,
-    track_strokes: bool,
-    funded_amp: f64,
-    telem: &mut StrokeChunkTelemetry,
+    tick: u64,
+    step_env: &StepEnv,
 ) -> bool {
     let tba = o.mechanics.prepare_and_audit_cpg_targets(
         &o.graph,
@@ -14759,30 +15015,9 @@ fn pass1_prepare_and_audit_targets_cold(
         turn_bias,
         surviving_j,
         use_funded_target_slew,
+        tick,
+        step_env,
     );
-    if track_strokes {
-        telem.work_audited_ticks += 1;
-        if funded_amp > 0.0 {
-            telem.work_funded_audited_ticks += 1;
-        }
-        telem.work_debited_j_sum += surviving_j;
-        if tba.nonfinite || !tba.work_pos_j.is_finite() {
-            telem.work_nonfinite_ticks += 1;
-            telem.work_closure_violations += 1;
-        } else {
-            telem.work_pos_j_sum += tba.work_pos_j;
-            let excess = (tba.work_pos_j - surviving_j).max(0.0);
-            if excess > telem.work_max_excess_j {
-                telem.work_max_excess_j = excess;
-            }
-            if surviving_j <= 1e-18 && tba.work_pos_j > 1e-12 {
-                telem.work_zero_budget_ticks += 1;
-                telem.work_closure_violations += 1;
-            } else if tba.work_pos_j > surviving_j * (1.0 + 1e-9) + 1e-12 {
-                telem.work_closure_violations += 1;
-            }
-        }
-    }
     use_funded_target_slew && tba.clamped
 }
 
@@ -14805,6 +15040,8 @@ pub(crate) struct Phase5Pass1Chunk {
     biter_cand_idxs: Vec<u32>,
     stroke_telem: StrokeChunkTelemetry,
     xpbd_prof: XpbdBreakdown,
+    audited_quad_deltas: [u64; 3],
+    audited_leg_oct_deltas: [u64; 3],
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -15609,6 +15846,11 @@ pub mod legacy_v3 {
                 scratch_p5b_p1_out: Vec::new(),
                 scratch_pred_start_off: Vec::new(),
                 scratch_pred_start_pos: Vec::new(),
+                scratch_p5_work_ledgers: Vec::new(),
+                scratch_p5_work_funded_flags: Vec::new(),
+                scratch_p5_work_budgets: Vec::new(),
+                scratch_p5_work_expected_flags: Vec::new(),
+                scratch_p5_work_write_counts: Vec::new(),
                 scratch_pred_p1_chunks: 0,
                 scratch_pred_p1_map: Vec::new(),
                 scratch_pred_p1_block_map: Vec::new(),
@@ -15657,6 +15899,12 @@ pub mod legacy_v3 {
                 stroke_work_pos_j_sum: 0.0,
                 stroke_work_max_excess_j: 0.0,
                 stroke_work_closure_violations: 0,
+                stroke_audited_quad_hits: 0,
+                stroke_audited_quad_budget_fallbacks: 0,
+                stroke_audited_quad_other_fallbacks: 0,
+                stroke_audited_leg_oct_hits: 0,
+                stroke_audited_leg_oct_budget_fallbacks: 0,
+                stroke_audited_leg_oct_other_fallbacks: 0,
             };
             (life, notes)
         }
@@ -16101,6 +16349,11 @@ pub mod legacy_v7 {
                 scratch_p5b_p1_out: Vec::new(),
                 scratch_pred_start_off: Vec::new(),
                 scratch_pred_start_pos: Vec::new(),
+                scratch_p5_work_ledgers: Vec::new(),
+                scratch_p5_work_funded_flags: Vec::new(),
+                scratch_p5_work_budgets: Vec::new(),
+                scratch_p5_work_expected_flags: Vec::new(),
+                scratch_p5_work_write_counts: Vec::new(),
                 scratch_pred_p1_chunks: 0,
                 scratch_pred_p1_map: Vec::new(),
                 scratch_pred_p1_block_map: Vec::new(),
@@ -16149,12 +16402,17 @@ pub mod legacy_v7 {
                 stroke_work_pos_j_sum: 0.0,
                 stroke_work_max_excess_j: 0.0,
                 stroke_work_closure_violations: 0,
+                stroke_audited_quad_hits: 0,
+                stroke_audited_quad_budget_fallbacks: 0,
+                stroke_audited_quad_other_fallbacks: 0,
+                stroke_audited_leg_oct_hits: 0,
+                stroke_audited_leg_oct_budget_fallbacks: 0,
+                stroke_audited_leg_oct_other_fallbacks: 0,
             };
             (life, Vec::new())
         }
     }
 }
-
 /// Binary-compatible bincode layout for format v5 checkpoints prior to M3C-2a
 /// (`Mechanics` without selective `cosserat` state).
 pub mod legacy_v5 {
@@ -16596,6 +16854,11 @@ pub mod legacy_v5 {
                 scratch_p5b_p1_out: Vec::new(),
                 scratch_pred_start_off: Vec::new(),
                 scratch_pred_start_pos: Vec::new(),
+                scratch_p5_work_ledgers: Vec::new(),
+                scratch_p5_work_funded_flags: Vec::new(),
+                scratch_p5_work_budgets: Vec::new(),
+                scratch_p5_work_expected_flags: Vec::new(),
+                scratch_p5_work_write_counts: Vec::new(),
                 scratch_pred_p1_chunks: 0,
                 scratch_pred_p1_map: Vec::new(),
                 scratch_pred_p1_block_map: Vec::new(),
@@ -16644,6 +16907,12 @@ pub mod legacy_v5 {
                 stroke_work_pos_j_sum: 0.0,
                 stroke_work_max_excess_j: 0.0,
                 stroke_work_closure_violations: 0,
+                stroke_audited_quad_hits: 0,
+                stroke_audited_quad_budget_fallbacks: 0,
+                stroke_audited_quad_other_fallbacks: 0,
+                stroke_audited_leg_oct_hits: 0,
+                stroke_audited_leg_oct_budget_fallbacks: 0,
+                stroke_audited_leg_oct_other_fallbacks: 0,
             };
             (life, notes)
         }
@@ -17110,6 +17379,11 @@ pub mod legacy_v8 {
                 scratch_p5b_p1_out: Vec::new(),
                 scratch_pred_start_off: Vec::new(),
                 scratch_pred_start_pos: Vec::new(),
+                scratch_p5_work_ledgers: Vec::new(),
+                scratch_p5_work_funded_flags: Vec::new(),
+                scratch_p5_work_budgets: Vec::new(),
+                scratch_p5_work_expected_flags: Vec::new(),
+                scratch_p5_work_write_counts: Vec::new(),
                 scratch_pred_p1_chunks: 0,
                 scratch_pred_p1_map: Vec::new(),
                 scratch_pred_p1_block_map: Vec::new(),
@@ -17158,12 +17432,17 @@ pub mod legacy_v8 {
                 stroke_work_pos_j_sum: 0.0,
                 stroke_work_max_excess_j: 0.0,
                 stroke_work_closure_violations: 0,
+                stroke_audited_quad_hits: 0,
+                stroke_audited_quad_budget_fallbacks: 0,
+                stroke_audited_quad_other_fallbacks: 0,
+                stroke_audited_leg_oct_hits: 0,
+                stroke_audited_leg_oct_budget_fallbacks: 0,
+                stroke_audited_leg_oct_other_fallbacks: 0,
             };
             (life, Vec::new())
         }
     }
 }
-
 /// Binary-compatible bincode layout for format v9 checkpoints prior to GNSC v10 persisted optical/physics flags.
 pub mod legacy_v9 {
     use super::*;
@@ -17578,6 +17857,11 @@ pub mod legacy_v9 {
                 scratch_p5b_p1_out: Vec::new(),
                 scratch_pred_start_off: Vec::new(),
                 scratch_pred_start_pos: Vec::new(),
+                scratch_p5_work_ledgers: Vec::new(),
+                scratch_p5_work_funded_flags: Vec::new(),
+                scratch_p5_work_budgets: Vec::new(),
+                scratch_p5_work_expected_flags: Vec::new(),
+                scratch_p5_work_write_counts: Vec::new(),
                 scratch_pred_p1_chunks: 0,
                 scratch_pred_p1_map: Vec::new(),
                 scratch_pred_p1_block_map: Vec::new(),
@@ -17626,12 +17910,17 @@ pub mod legacy_v9 {
                 stroke_work_pos_j_sum: 0.0,
                 stroke_work_max_excess_j: 0.0,
                 stroke_work_closure_violations: 0,
+                stroke_audited_quad_hits: 0,
+                stroke_audited_quad_budget_fallbacks: 0,
+                stroke_audited_quad_other_fallbacks: 0,
+                stroke_audited_leg_oct_hits: 0,
+                stroke_audited_leg_oct_budget_fallbacks: 0,
+                stroke_audited_leg_oct_other_fallbacks: 0,
             };
             (life, Vec::new())
         }
     }
 }
-
 pub mod legacy_v11 {
     use super::*;
 
@@ -18079,6 +18368,11 @@ pub mod legacy_v11 {
                 scratch_p5b_p1_out: Vec::new(),
                 scratch_pred_start_off: Vec::new(),
                 scratch_pred_start_pos: Vec::new(),
+                scratch_p5_work_ledgers: Vec::new(),
+                scratch_p5_work_funded_flags: Vec::new(),
+                scratch_p5_work_budgets: Vec::new(),
+                scratch_p5_work_expected_flags: Vec::new(),
+                scratch_p5_work_write_counts: Vec::new(),
                 scratch_pred_p1_chunks: 0,
                 scratch_pred_p1_map: Vec::new(),
                 scratch_pred_p1_block_map: Vec::new(),
@@ -18127,12 +18421,17 @@ pub mod legacy_v11 {
                 stroke_work_pos_j_sum: 0.0,
                 stroke_work_max_excess_j: 0.0,
                 stroke_work_closure_violations: 0,
+                stroke_audited_quad_hits: 0,
+                stroke_audited_quad_budget_fallbacks: 0,
+                stroke_audited_quad_other_fallbacks: 0,
+                stroke_audited_leg_oct_hits: 0,
+                stroke_audited_leg_oct_budget_fallbacks: 0,
+                stroke_audited_leg_oct_other_fallbacks: 0,
             };
             (life, Vec::new())
         }
     }
 }
-
 pub mod legacy_v12 {
     use super::*;
 
@@ -18586,6 +18885,11 @@ pub mod legacy_v12 {
                 scratch_p5b_p1_out: Vec::new(),
                 scratch_pred_start_off: Vec::new(),
                 scratch_pred_start_pos: Vec::new(),
+                scratch_p5_work_ledgers: Vec::new(),
+                scratch_p5_work_funded_flags: Vec::new(),
+                scratch_p5_work_budgets: Vec::new(),
+                scratch_p5_work_expected_flags: Vec::new(),
+                scratch_p5_work_write_counts: Vec::new(),
                 scratch_pred_p1_chunks: 0,
                 scratch_pred_p1_map: Vec::new(),
                 scratch_pred_p1_block_map: Vec::new(),
@@ -18634,12 +18938,17 @@ pub mod legacy_v12 {
                 stroke_work_pos_j_sum: 0.0,
                 stroke_work_max_excess_j: 0.0,
                 stroke_work_closure_violations: 0,
+                stroke_audited_quad_hits: 0,
+                stroke_audited_quad_budget_fallbacks: 0,
+                stroke_audited_quad_other_fallbacks: 0,
+                stroke_audited_leg_oct_hits: 0,
+                stroke_audited_leg_oct_budget_fallbacks: 0,
+                stroke_audited_leg_oct_other_fallbacks: 0,
             };
             (life, Vec::new())
         }
     }
 }
-
 pub mod legacy_v13 {
     use super::*;
 
@@ -18652,7 +18961,7 @@ pub mod legacy_v13 {
         pub detritus_ratio: f64,
         pub depletion_radius_m: f64,
         pub compat_threshold: f64,
-        pub organisms: Vec<Organism>,
+        pub organisms: Vec<OrganismV14>,
         pub sessile_flora: FloraVec,
         pub spores: Vec<DormantSpore>,
         pub props: PropArena,
@@ -18751,7 +19060,7 @@ pub mod legacy_v13 {
                 detritus_ratio: life.detritus_ratio,
                 depletion_radius_m: life.depletion_radius_m,
                 compat_threshold: life.compat_threshold,
-                organisms: life.organisms.clone(),
+                organisms: life.organisms.iter().cloned().map(OrganismV14).collect(),
                 sessile_flora: life.sessile_flora.clone(),
                 spores: life.spores.clone(),
                 props: life.props.clone(),
@@ -18850,7 +19159,7 @@ pub mod legacy_v13 {
                 detritus_ratio: self.detritus_ratio,
                 depletion_radius_m: self.depletion_radius_m,
                 compat_threshold: self.compat_threshold,
-                organisms: self.organisms,
+                organisms: self.organisms.into_iter().map(|o| o.0).collect(),
                 sessile_flora: self.sessile_flora,
                 spores: self.spores,
                 props: self.props,
@@ -19087,6 +19396,11 @@ pub mod legacy_v13 {
                 scratch_p5b_p1_out: Vec::new(),
                 scratch_pred_start_off: Vec::new(),
                 scratch_pred_start_pos: Vec::new(),
+                scratch_p5_work_ledgers: Vec::new(),
+                scratch_p5_work_funded_flags: Vec::new(),
+                scratch_p5_work_budgets: Vec::new(),
+                scratch_p5_work_expected_flags: Vec::new(),
+                scratch_p5_work_write_counts: Vec::new(),
                 scratch_pred_p1_chunks: 0,
                 scratch_pred_p1_map: Vec::new(),
                 scratch_pred_p1_block_map: Vec::new(),
@@ -19135,8 +19449,540 @@ pub mod legacy_v13 {
                 stroke_work_pos_j_sum: 0.0,
                 stroke_work_max_excess_j: 0.0,
                 stroke_work_closure_violations: 0,
+                stroke_audited_quad_hits: 0,
+                stroke_audited_quad_budget_fallbacks: 0,
+                stroke_audited_quad_other_fallbacks: 0,
+                stroke_audited_leg_oct_hits: 0,
+                stroke_audited_leg_oct_budget_fallbacks: 0,
+                stroke_audited_leg_oct_other_fallbacks: 0,
             };
             (life, Vec::new())
+        }
+    }
+}
+
+pub mod legacy_v14 {
+    use super::*;
+
+    #[derive(Clone, Serialize, Deserialize)]
+    pub struct LifeV14 {
+        pub seed: u64,
+        pub mutations_enabled: bool,
+        pub mutation_rate: f64,
+        pub photon_ratio: f64,
+        pub detritus_ratio: f64,
+        pub depletion_radius_m: f64,
+        pub compat_threshold: f64,
+        pub organisms: Vec<OrganismV14>,
+        pub sessile_flora: FloraVec,
+        pub spores: Vec<DormantSpore>,
+        pub props: PropArena,
+        pub acoustic_grid: AcousticFvmGrid,
+        pub cell_detritus: Vec<i64>,
+        pub cell_pom: Vec<i64>,
+        pub cell_labile: Vec<i64>,
+        pub cell_labile_patches: Vec<[i64; PATCH_COUNT]>,
+        pub pending_pelagic_claims: Vec<PelagicClaim>,
+        pub next_agg_id: u64,
+        pub cell_remin_acc: Vec<f64>,
+        pub cell_reexpose_acc: Vec<f64>,
+        pub aggregates: Vec<SinkingAggregate>,
+        pub cell_depletion: Vec<f64>,
+        pub cell_transmittance: Vec<f64>,
+        pub recent_deaths: VecDeque<DeathRecord>,
+        pub pending_deaths: Vec<DeathRecord>,
+        pub lineage_log: VecDeque<LineageRecord>,
+        pub mutations: u64,
+        pub births: u64,
+        pub sexual_births: u64,
+        pub deaths: u64,
+        pub predation_deaths: u64,
+        pub gross_fixed: u64,
+        pub respired: u64,
+        pub fermented: u64,
+        pub ingested: u64,
+        pub pelagic_detritus_ingested: u64,
+        pub bed_detritus_ingested: u64,
+        pub prey_ingested: u64,
+        pub bed_remineralized: u64,
+        pub bed_remin_heat_uj: i128,
+        pub spent_uj: i128,
+        pub respiratory_heat_uj: i128,
+        pub photo_carbon: u64,
+        pub chemo_carbon: u64,
+        pub autotrophic_respired: f64,
+        pub npp_last_interval: f64,
+        pub gross_photo_last_interval: u64,
+        pub abiogenesis_events: u64,
+        pub regeneration_events: u64,
+        pub pred_attempts: u64,
+        pub pred_contacts: u64,
+        pub pred_penetrations: u64,
+        pub pred_bites: u64,
+        pub pred_contact_bite_power_sum: f64,
+        pub pred_contact_thresh_sum: f64,
+        pub pred_contact_gut_sum: f64,
+        pub pred_contact_neural_sum: f64,
+        pub pred_failed_bite_atp_uj: u64,
+        pub cap_denied_births: u64,
+        pub cap_denied_distinct_ticks: u64,
+        pub cap_denied_vacant_slots: u64,
+        pub spore_cap_denied: u64,
+        pub next_id: u64,
+        pub next_flora_id: u32,
+        pub scratch_tau_col: Vec<f64>,
+        pub scratch_col_tau_bins: Vec<[f64; N_LIGHT_BINS]>,
+        scratch_col_quad_tau_bins: QuadTauBins,
+        pub scratch_canopy_cached_eps_bits: Option<u64>,
+        pub scratch_canopy_cached_kappa_bits: Option<u64>,
+        pub scratch_canopy_quad_stale: bool,
+        pub land_colonization_events: u64,
+        pub land_births: u64,
+        pub enable_intralocus_recomb: bool,
+        pub disable_p1_interface_mix: bool,
+        pub p2_spatial_eps: f64,
+        pub disable_p3_mass_action_bed: bool,
+        pub disable_optical_relief: bool,
+        pub use_projected_area_optical: bool,
+        pub enable_f2_same_layer_par: bool,
+        pub use_swept_contact_predation: bool,
+        pub use_non_interpenetrating_birth: bool,
+        pub use_age_expenditure_senescence: bool,
+        pub use_stock_dependent_sediment: bool,
+        pub use_unified_feeding_kernel: bool,
+        pub use_energetic_germination: bool,
+        pub use_prepaid_stroke_escrow: bool,
+        pub use_settled_interoception: bool,
+        pub disable_sh_linear_slip: bool,
+        pub use_physical_modal_admission: bool,
+        pub disable_fixed_rollout_candidates: bool,
+        pub use_funded_target_slew: bool,
+        pub pending_bed_contacts: Vec<BedContactClaim>,
+        pub pending_pred_contacts: Vec<PendingPredContact>,
+        pub cell_mobilize_rem: Vec<u32>,
+        pub cell_remin_surf_rem: Vec<u32>,
+        pub cell_remin_buried_rem: Vec<u32>,
+        pub birth_placement_denied: u64,
+        pub scratch_canopy_cached_opt_bits: Option<u8>,
+        pub scratch_canopy_f2_dtau: Vec<(u16, u8, f64, [f64; 4])>,
+    }
+
+    impl LifeV14 {
+        pub fn from_life(life: &Life) -> Self {
+            Self {
+                seed: life.seed,
+                mutations_enabled: life.mutations_enabled,
+                mutation_rate: life.mutation_rate,
+                photon_ratio: life.photon_ratio,
+                detritus_ratio: life.detritus_ratio,
+                depletion_radius_m: life.depletion_radius_m,
+                compat_threshold: life.compat_threshold,
+                organisms: life.organisms.iter().cloned().map(OrganismV14).collect(),
+                sessile_flora: life.sessile_flora.clone(),
+                spores: life.spores.clone(),
+                props: life.props.clone(),
+                acoustic_grid: life.acoustic_grid.clone(),
+                cell_detritus: life.cell_detritus.clone(),
+                cell_pom: life.cell_pom.clone(),
+                cell_labile: life.cell_labile.clone(),
+                cell_labile_patches: life.cell_labile_patches.clone(),
+                pending_pelagic_claims: life.pending_pelagic_claims.clone(),
+                next_agg_id: life.next_agg_id,
+                cell_remin_acc: life.cell_remin_acc.clone(),
+                cell_reexpose_acc: life.cell_reexpose_acc.clone(),
+                aggregates: life.aggregates.clone(),
+                cell_depletion: life.cell_depletion.clone(),
+                cell_transmittance: life.cell_transmittance.clone(),
+                recent_deaths: life.recent_deaths.clone(),
+                pending_deaths: life.pending_deaths.clone(),
+                lineage_log: life.lineage_log.clone(),
+                mutations: life.mutations,
+                births: life.births,
+                sexual_births: life.sexual_births,
+                deaths: life.deaths,
+                predation_deaths: life.predation_deaths,
+                gross_fixed: life.gross_fixed,
+                respired: life.respired,
+                fermented: life.fermented,
+                ingested: life.ingested,
+                pelagic_detritus_ingested: life.pelagic_detritus_ingested,
+                bed_detritus_ingested: life.bed_detritus_ingested,
+                prey_ingested: life.prey_ingested,
+                bed_remineralized: life.bed_remineralized,
+                bed_remin_heat_uj: life.bed_remin_heat_uj,
+                spent_uj: life.spent_uj,
+                respiratory_heat_uj: life.respiratory_heat_uj,
+                photo_carbon: life.photo_carbon,
+                chemo_carbon: life.chemo_carbon,
+                autotrophic_respired: life.autotrophic_respired,
+                npp_last_interval: life.npp_last_interval,
+                gross_photo_last_interval: life.gross_photo_last_interval,
+                abiogenesis_events: life.abiogenesis_events,
+                regeneration_events: life.regeneration_events,
+                pred_attempts: life.pred_attempts,
+                pred_contacts: life.pred_contacts,
+                pred_penetrations: life.pred_penetrations,
+                pred_bites: life.pred_bites,
+                pred_contact_bite_power_sum: life.pred_contact_bite_power_sum,
+                pred_contact_thresh_sum: life.pred_contact_thresh_sum,
+                pred_contact_gut_sum: life.pred_contact_gut_sum,
+                pred_contact_neural_sum: life.pred_contact_neural_sum,
+                pred_failed_bite_atp_uj: life.pred_failed_bite_atp_uj,
+                cap_denied_births: life.cap_denied_births,
+                cap_denied_distinct_ticks: life.cap_denied_distinct_ticks,
+                cap_denied_vacant_slots: life.cap_denied_vacant_slots,
+                spore_cap_denied: life.spore_cap_denied,
+                next_id: life.next_id,
+                next_flora_id: life.next_flora_id,
+                scratch_tau_col: life.scratch_tau_col.clone(),
+                scratch_col_tau_bins: life.scratch_col_tau_bins.clone(),
+                scratch_col_quad_tau_bins: life.scratch_col_quad_tau_bins.clone(),
+                scratch_canopy_cached_eps_bits: life.scratch_canopy_cached_eps_bits,
+                scratch_canopy_cached_kappa_bits: life.scratch_canopy_cached_kappa_bits,
+                scratch_canopy_quad_stale: life.scratch_canopy_quad_stale,
+                land_colonization_events: life.land_colonization_events,
+                land_births: life.land_births,
+                enable_intralocus_recomb: life.enable_intralocus_recomb,
+                disable_p1_interface_mix: life.disable_p1_interface_mix,
+                p2_spatial_eps: life.p2_spatial_eps,
+                disable_p3_mass_action_bed: life.disable_p3_mass_action_bed,
+                disable_optical_relief: life.disable_optical_relief,
+                use_projected_area_optical: life.use_projected_area_optical,
+                enable_f2_same_layer_par: life.enable_f2_same_layer_par,
+                use_swept_contact_predation: life.use_swept_contact_predation,
+                use_non_interpenetrating_birth: life.use_non_interpenetrating_birth,
+                use_age_expenditure_senescence: life.use_age_expenditure_senescence,
+                use_stock_dependent_sediment: life.use_stock_dependent_sediment,
+                use_unified_feeding_kernel: life.use_unified_feeding_kernel,
+                use_energetic_germination: life.use_energetic_germination,
+                use_prepaid_stroke_escrow: life.use_prepaid_stroke_escrow,
+                use_settled_interoception: life.use_settled_interoception,
+                disable_sh_linear_slip: life.disable_sh_linear_slip,
+                use_physical_modal_admission: life.use_physical_modal_admission,
+                disable_fixed_rollout_candidates: life.disable_fixed_rollout_candidates,
+                use_funded_target_slew: life.use_funded_target_slew,
+                pending_bed_contacts: life.pending_bed_contacts.clone(),
+                pending_pred_contacts: life.pending_pred_contacts.clone(),
+                cell_mobilize_rem: life.cell_mobilize_rem.clone(),
+                cell_remin_surf_rem: life.cell_remin_surf_rem.clone(),
+                cell_remin_buried_rem: life.cell_remin_buried_rem.clone(),
+                birth_placement_denied: life.birth_placement_denied,
+                scratch_canopy_cached_opt_bits: life.scratch_canopy_cached_opt_bits,
+                scratch_canopy_f2_dtau: life.scratch_canopy_f2_dtau.clone(),
+            }
+        }
+
+        pub fn into_life_with_provenance(self) -> (Life, Vec<String>) {
+            let mut note = "upgraded GNSC v14 snapshot to v15: initialized graph_revision to 0 and omitted pre-v15 actuator preload history".to_string();
+            if self.use_funded_target_slew {
+                note.push_str("; v14 snapshot had use_funded_target_slew=true");
+            }
+            let life = Life {
+                seed: self.seed,
+                mutations_enabled: self.mutations_enabled,
+                mutation_rate: self.mutation_rate,
+                photon_ratio: self.photon_ratio,
+                detritus_ratio: self.detritus_ratio,
+                depletion_radius_m: self.depletion_radius_m,
+                compat_threshold: self.compat_threshold,
+                organisms: self.organisms.into_iter().map(|o| o.0).collect(),
+                sessile_flora: self.sessile_flora,
+                spores: self.spores,
+                props: self.props,
+                acoustic_grid: self.acoustic_grid,
+                cell_detritus: self.cell_detritus,
+                cell_pom: self.cell_pom,
+                cell_labile: self.cell_labile,
+                cell_labile_patches: self.cell_labile_patches,
+                pending_pelagic_claims: self.pending_pelagic_claims,
+                next_agg_id: self.next_agg_id,
+                cell_remin_acc: self.cell_remin_acc,
+                cell_reexpose_acc: self.cell_reexpose_acc,
+                aggregates: self.aggregates,
+                cell_depletion: self.cell_depletion,
+                cell_transmittance: self.cell_transmittance,
+                recent_deaths: self.recent_deaths,
+                pending_deaths: self.pending_deaths,
+                pending_death_origins: BTreeMap::new(),
+                lineage_log: self.lineage_log,
+                mutations: self.mutations,
+                births: self.births,
+                sexual_births: self.sexual_births,
+                deaths: self.deaths,
+                predation_deaths: self.predation_deaths,
+                gross_fixed: self.gross_fixed,
+                respired: self.respired,
+                fermented: self.fermented,
+                ingested: self.ingested,
+                pelagic_detritus_ingested: self.pelagic_detritus_ingested,
+                bed_detritus_ingested: self.bed_detritus_ingested,
+                prey_ingested: self.prey_ingested,
+                bed_remineralized: self.bed_remineralized,
+                bed_remin_heat_uj: self.bed_remin_heat_uj,
+                spent_uj: self.spent_uj,
+                respiratory_heat_uj: self.respiratory_heat_uj,
+                photo_carbon: self.photo_carbon,
+                chemo_carbon: self.chemo_carbon,
+                autotrophic_respired: self.autotrophic_respired,
+                npp_last_interval: self.npp_last_interval,
+                gross_photo_last_interval: self.gross_photo_last_interval,
+                abiogenesis_events: self.abiogenesis_events,
+                regeneration_events: self.regeneration_events,
+                pred_attempts: self.pred_attempts,
+                pred_contacts: self.pred_contacts,
+                pred_penetrations: self.pred_penetrations,
+                pred_bites: self.pred_bites,
+                pred_contact_bite_power_sum: self.pred_contact_bite_power_sum,
+                pred_contact_thresh_sum: self.pred_contact_thresh_sum,
+                pred_contact_gut_sum: self.pred_contact_gut_sum,
+                pred_contact_neural_sum: self.pred_contact_neural_sum,
+                pred_failed_bite_atp_uj: self.pred_failed_bite_atp_uj,
+                total_substep_guard_entries: 0,
+                total_substep_clamp_count: 0,
+                total_substep_nonfinite_recoveries: 0,
+                cap_denied_births: self.cap_denied_births,
+                cap_denied_distinct_ticks: self.cap_denied_distinct_ticks,
+                cap_denied_vacant_slots: self.cap_denied_vacant_slots,
+                spore_cap_denied: self.spore_cap_denied,
+                next_id: self.next_id,
+                next_flora_id: self.next_flora_id,
+                env_cache: Vec::new(),
+                env_cache_key: (u64::MAX, u64::MAX),
+                scratch_ranges: Vec::new(),
+                scratch_agg_ranges: Vec::new(),
+                scratch_agg_ranges_clean: false,
+                scratch_opt: Vec::new(),
+                scratch_em: Vec::new(),
+                scratch_em_ranges: Vec::new(),
+                scratch_costs: Vec::new(),
+                scratch_p5_pass1: Vec::new(),
+                scratch_p1_order: Vec::new(),
+                scratch_p1_split: Vec::new(),
+                scratch_epoch_sticky: EpochStickySlot::default(),
+                scratch_bk_cache: CachedBkLayout::default(),
+                scratch_one_node_traits: BTreeMap::new(),
+                scratch_germ_cell_digest: vec![u64::MAX; CELLS],
+                scratch_germ_failed: vec![BTreeSet::new(); CELLS],
+                scratch_p5_leg_all: Vec::new(),
+                scratch_p5_pel_all: Vec::new(),
+                scratch_p5_leg_octs: Vec::new(),
+                scratch_p5_leg_batches: Vec::new(),
+                scratch_p5_pel_quads: Vec::new(),
+                scratch_p5_pel_noweb: Vec::new(),
+                scratch_p5_pel_pairs: Vec::new(),
+                scratch_p5_leg_scalars: Vec::new(),
+                scratch_p5_pel_scalars: Vec::new(),
+                scratch_p5_leg_buckets: Vec::new(),
+                scratch_p5_pel_buckets: Vec::new(),
+                scratch_p5_pass2_tasks: Vec::new(),
+                scratch_p5b_claims: Vec::new(),
+                scratch_p5b_bed_claims: Vec::new(),
+                scratch_p5b_gut_cache: Vec::new(),
+                cell_geomag_world: Vec::new(),
+                scratch_dirty_opt_cells: Vec::new(),
+                scratch_dirty_em_cells: Vec::new(),
+                scratch_p1_em: Vec::new(),
+                scratch_drift_speed_valid: false,
+                scratch_active_vision: Vec::new(),
+                scratch_active_brains: Vec::new(),
+                scratch_par_col: Vec::new(),
+                scratch_par_grad: Vec::new(),
+                scratch_surf_par_grad: Vec::new(),
+                scratch_tau_col: self.scratch_tau_col,
+                scratch_col_tau_bins: self.scratch_col_tau_bins,
+                scratch_col_quad_tau_bins: self.scratch_col_quad_tau_bins,
+                scratch_canopy_atten: CanopyAttenTable::default(),
+                scratch_canopy_cached_eps_bits: self.scratch_canopy_cached_eps_bits,
+                scratch_canopy_cached_kappa_bits: self.scratch_canopy_cached_kappa_bits,
+                scratch_canopy_quad_stale: self.scratch_canopy_quad_stale,
+                scratch_tau_row_clean: Vec::new(),
+                scratch_col_rad_balance: Vec::new(),
+                scratch_org_photons: Vec::new(),
+                last_l1_surface_bin0_photon_share: None,
+                last_l1_photon_tick: None,
+                scratch_flora_photons: Vec::new(),
+                scratch_agg_segs: Vec::new(),
+                scratch_agg_seg_ranges: Vec::new(),
+                scratch_agg_seg_ranges_clean: false,
+                scratch_bed_patch_grants: Vec::new(),
+                scratch_pel_grants: Vec::new(),
+                scratch_patch_reserved: Vec::new(),
+                scratch_dirty_patch_cells: Vec::new(),
+                scratch_tau_grad: Vec::new(),
+                scratch_det_grad: Vec::new(),
+                wet_grad_mask: Vec::new(),
+                scratch_elev_bits: Vec::new(),
+                wet_grad_w: Vec::new(),
+                wet_grad_len: Vec::new(),
+                max_nb_elev_m: Vec::new(),
+                scratch_par_bits: Vec::new(),
+                scratch_labile_cache: Vec::new(),
+                labile_patches_clean_tick: None,
+                labile_grad_dirty: true,
+                scratch_sea_bits: Vec::new(),
+                scratch_drift_speed: Vec::new(),
+                scratch_base_uv: Vec::new(),
+                scratch_canopy: CanopyScratch::default(),
+                scratch_uv_canopy: CanopyUvWorkspace::default(),
+                canopy_geom_epoch: 1,
+                scratch_eco_prep: Vec::new(),
+                scratch_uv_bits: Vec::new(),
+                scratch_sort_keys: Vec::new(),
+                scratch_sort_buf: Vec::new(),
+                scratch_p1_chunks: Vec::new(),
+                scratch_ep_bounds: Vec::new(),
+                scratch_np_prof: Vec::new(),
+                scratch_rem_o2: Vec::new(),
+                scratch_rem_co2: Vec::new(),
+                scratch_rem_h2s: Vec::new(),
+                scratch_rem_np: Vec::new(),
+                scratch_land_chunks: Vec::new(),
+                scratch_crowd: Vec::new(),
+                scratch_quiescent_flags: Vec::new(),
+                scratch_simple_grow_eligible: Vec::new(),
+                scratch_simple_grow_idxs: Vec::new(),
+                scratch_remin_staged_3: Vec::new(),
+                scratch_remin_staged_2: Vec::new(),
+                scratch_stump_stages: Vec::new(),
+                scratch_simple_stages: Vec::new(),
+                scratch_org_intakes: Vec::new(),
+                scratch_alive_mature_eligible: Vec::new(),
+                scratch_mature_candidates: Vec::new(),
+                scratch_pre_mature: Vec::new(),
+                scratch_cand_ranges: Vec::new(),
+                scratch_mated: Vec::new(),
+                flora_csr: FloraCellCsr::default(),
+                scratch_eco_org_ranges: Vec::new(),
+                scratch_eco_occ_cells: Vec::new(),
+                scratch_eco_ranges_sorted: false,
+                scratch_det_uniform_cache: DetUniformCache::default(),
+                scratch_p2_scatter_homes: Vec::new(),
+                scratch_p2_scatter_tmp: Vec::new(),
+                scratch_cell_usable: Vec::new(),
+                scratch_cell_usable_temp_bits: Vec::new(),
+                scratch_np_cache_valid: false,
+                scratch_np_disabled_cache: false,
+                canopy_cache_valid: false,
+                orgs_sorted_hint: false,
+                cell_chem_deltas_clean: false,
+                cell_chem_deltas: Vec::new(),
+                disable_pelagic_pairing: false,
+                enable_intralocus_recomb: self.enable_intralocus_recomb,
+                disable_p1_interface_mix: self.disable_p1_interface_mix,
+                p2_spatial_eps: self.p2_spatial_eps,
+                disable_p3_mass_action_bed: self.disable_p3_mass_action_bed,
+                simd_mode: SimdMode::Auto,
+                cell_u_shear: Vec::new(),
+                np_strat_disabled: false,
+                track_stroke_telemetry: false,
+                last_step_paid_strokes: Vec::new(),
+                track_ecology_ledger: false,
+                last_step_external_losses: Vec::new(),
+                last_step_births: Vec::new(),
+                last_step_cap_denied: Vec::new(),
+                last_step_lifecycle_stages: Vec::new(),
+                last_step_patho_death_stages: Vec::new(),
+                profile_xpbd_enabled: false,
+                profile_xpbd: XpbdBreakdown::default(),
+                profile_p1_diag_enabled: false,
+                profile_p1_diag: Pass1Diag::default(),
+                fused_stage_diag: None,
+                disable_xpbd_epoch_fuse: false,
+                disable_optical_relief: self.disable_optical_relief,
+                use_projected_area_optical: self.use_projected_area_optical,
+                enable_f2_same_layer_par: self.enable_f2_same_layer_par,
+                use_swept_contact_predation: self.use_swept_contact_predation,
+                use_non_interpenetrating_birth: self.use_non_interpenetrating_birth,
+                use_age_expenditure_senescence: self.use_age_expenditure_senescence,
+                use_stock_dependent_sediment: self.use_stock_dependent_sediment,
+                use_unified_feeding_kernel: self.use_unified_feeding_kernel,
+                use_energetic_germination: self.use_energetic_germination,
+                use_prepaid_stroke_escrow: self.use_prepaid_stroke_escrow,
+                use_settled_interoception: self.use_settled_interoception,
+                disable_sh_linear_slip: self.disable_sh_linear_slip,
+                use_physical_modal_admission: self.use_physical_modal_admission,
+                disable_fixed_rollout_candidates: self.disable_fixed_rollout_candidates,
+                use_funded_target_slew: self.use_funded_target_slew,
+                pending_bed_contacts: self.pending_bed_contacts,
+                pending_pred_contacts: self.pending_pred_contacts,
+                cell_mobilize_rem: self.cell_mobilize_rem,
+                cell_remin_surf_rem: self.cell_remin_surf_rem,
+                cell_remin_buried_rem: self.cell_remin_buried_rem,
+                birth_placement_denied: self.birth_placement_denied,
+                growth_solvency_denied: 0,
+                spore_wake_rejected_attempts: 0,
+                spore_wake_rejected_distinct: 0,
+                encyst_multinode_events: 0,
+                scratch_rejected_spore_ids: BTreeSet::new(),
+                swept_pred_captured_tick: None,
+                last_tick_no_biter_cand: false,
+                scratch_p2_p5b_workers: Vec::new(),
+                scratch_p2_p5b_org_spans: Vec::new(),
+                scratch_p2_p5b_gen: 0,
+                scratch_p5b_p1_out: Vec::new(),
+                scratch_pred_start_off: Vec::new(),
+                scratch_pred_start_pos: Vec::new(),
+                scratch_p5_work_ledgers: Vec::new(),
+                scratch_p5_work_funded_flags: Vec::new(),
+                scratch_p5_work_budgets: Vec::new(),
+                scratch_p5_work_expected_flags: Vec::new(),
+                scratch_p5_work_write_counts: Vec::new(),
+                scratch_pred_p1_chunks: 0,
+                scratch_pred_p1_map: Vec::new(),
+                scratch_pred_p1_block_map: Vec::new(),
+                scratch_pred_leg_nodes: Vec::new(),
+                scratch_pred_legs: Vec::new(),
+                scratch_pred_cell_ranges: Vec::new(),
+                scratch_pred_new_contacts: Vec::new(),
+                scratch_pred_merged: Vec::new(),
+                scratch_pred_cand_idxs: Vec::new(),
+                scratch_pred_hits: Vec::new(),
+                scratch_mixed_excess: Vec::new(),
+                scratch_canopy_cached_opt_bits: self.scratch_canopy_cached_opt_bits,
+                scratch_canopy_f2_dtau: self.scratch_canopy_f2_dtau,
+                scratch_proj_area_cache: Vec::new(),
+                track_predation_events: false,
+                last_step_bite_events: Vec::new(),
+                last_step_birth_placements: Vec::new(),
+                disable_actuator_strokes_diag: false,
+                actuator_mask_diag: ActuatorMaskDiag::AllOn,
+                death_overlap_diag: DeathOverlapDiag::default(),
+                modal_conv_diag: ModalConversionDiag::default(),
+                pred_sweep_diag: PredSweepDiag::default(),
+                holdfast_diag: HoldfastDiag::default(),
+                track_mutation_stats: false,
+                mut_stats: MutationStats::default(),
+                has_land_hint: None,
+                land_colonization_events: self.land_colonization_events,
+                land_births: self.land_births,
+                force_serial_p6_fallback: false,
+                p6_parallel_orgloop_ticks: 0,
+                p6_serial_orgloop_ticks: 0,
+                clamp_bite_org_ids_diag: Vec::new(),
+                stroke_cmd_ticks: 0,
+                stroke_funded_ticks: 0,
+                stroke_fresh_paid_ticks: 0,
+                stroke_fresh_paid_uj: 0,
+                stroke_escrow_only_ticks: 0,
+                stroke_work_audit_active: false,
+                stroke_work_audited_ticks: 0,
+                stroke_work_funded_audited_ticks: 0,
+                stroke_work_peel_only_ticks: 0,
+                stroke_work_unaudited_ticks: 0,
+                stroke_work_nonfinite_ticks: 0,
+                stroke_work_zero_budget_ticks: 0,
+                stroke_work_debited_j_sum: 0.0,
+                stroke_work_pos_j_sum: 0.0,
+                stroke_work_max_excess_j: 0.0,
+                stroke_work_closure_violations: 0,
+                stroke_audited_quad_hits: 0,
+                stroke_audited_quad_budget_fallbacks: 0,
+                stroke_audited_quad_other_fallbacks: 0,
+                stroke_audited_leg_oct_hits: 0,
+                stroke_audited_leg_oct_budget_fallbacks: 0,
+                stroke_audited_leg_oct_other_fallbacks: 0,
+            };
+            (life, vec![note])
         }
     }
 }
@@ -19231,6 +20077,10 @@ pub struct ModalConversionDiag {
     pub modal_lost: u64,
     pub anchored_cand_checks: u64,
     pub rej_active_cap: u64,
+    #[serde(default)]
+    pub rej_active_cap_eligible: u64,
+    #[serde(default)]
+    pub rej_active_cap_unique_orgs: u64,
     pub rej_nodes_lt_3: u64,
     pub rej_muscle_ge_0025: u64,
     pub rej_photo_lt_035: u64,
@@ -19238,6 +20088,8 @@ pub struct ModalConversionDiag {
     pub rej_u2_lt_4e4: u64,
     pub rej_par_lt_025: u64,
     pub rej_re_seat_lost: u64,
+    #[serde(skip)]
+    pub(crate) unique_cap_rej_ids: BTreeSet<u64>,
 }
 
 /// Read-only swept predation broadphase/narrowphase/settlement counters (gated on `track_ecology_ledger`).
@@ -19788,6 +20640,16 @@ pub struct Life {
     #[serde(skip)]
     scratch_pred_start_pos: Vec<[f64; 3]>,
     #[serde(skip)]
+    scratch_p5_work_ledgers: Vec<mechanics::LaneWorkLedger>,
+    #[serde(skip)]
+    scratch_p5_work_funded_flags: Vec<u8>,
+    #[serde(skip)]
+    scratch_p5_work_budgets: Vec<f64>,
+    #[serde(skip)]
+    scratch_p5_work_expected_flags: Vec<u8>,
+    #[serde(skip)]
+    scratch_p5_work_write_counts: Vec<u8>,
+    #[serde(skip)]
     scratch_pred_p1_chunks: usize,
     #[serde(skip)]
     scratch_pred_p1_map: Vec<(u32, u32)>,
@@ -19877,6 +20739,18 @@ pub struct Life {
     pub stroke_work_max_excess_j: f64,
     #[serde(skip)]
     pub stroke_work_closure_violations: u64,
+    #[serde(skip)]
+    pub stroke_audited_quad_hits: u64,
+    #[serde(skip)]
+    pub stroke_audited_quad_budget_fallbacks: u64,
+    #[serde(skip)]
+    pub stroke_audited_quad_other_fallbacks: u64,
+    #[serde(skip)]
+    pub stroke_audited_leg_oct_hits: u64,
+    #[serde(skip)]
+    pub stroke_audited_leg_oct_budget_fallbacks: u64,
+    #[serde(skip)]
+    pub stroke_audited_leg_oct_other_fallbacks: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -20193,6 +21067,32 @@ pub fn taxis_assay_cues(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Shared physical settled-store interoception normalization matching live Phase 2 and
+/// physical causal propulsion assays (`clip_[0,1]((ATP_uJ + e_uJ + Y_R * max(0, B - N m_node)) / (56 Y_R))`).
+#[inline]
+pub fn settled_interoception_reserves(
+    atp_uj: i64,
+    escrow_uj: f64,
+    use_prepaid_escrow: bool,
+    biomass: i64,
+    nodes: usize,
+) -> f64 {
+    let surplus_bio = (biomass as f64 - (nodes as i64 * NODE_MASS) as f64).max(0.0);
+    let e_uj = if use_prepaid_escrow {
+        if escrow_uj.is_finite() {
+            escrow_uj.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let total_uj = (atp_uj.max(0) as f64)
+        + e_uj
+        + surplus_bio * (RESPIRATORY_YIELD_UJ as f64);
+    (total_uj / (56.0 * (RESPIRATORY_YIELD_UJ as f64))).clamp(0.0, 1.0)
+}
+
 pub fn taxis_assay_cohort_opts_with_prepaid(
     organisms: &[Organism],
     fallback_tier: usize,
@@ -20222,6 +21122,7 @@ pub fn taxis_assay_cohort_opts_with_prepaid(
         use_prepaid_escrow,
         false,
         false,
+        false,
     )
 }
 
@@ -20239,6 +21140,7 @@ pub fn taxis_assay_cohort_opts_r2(
     use_prepaid_escrow: bool,
     disable_fixed_rollout: bool,
     use_funded_target_slew: bool,
+    use_settled_intero: bool,
 ) -> (TaxisDiagnostics, TaxisCohortTelemetry) {
     taxis_assay_cohort_inner(
         organisms,
@@ -20257,6 +21159,7 @@ pub fn taxis_assay_cohort_opts_r2(
         use_prepaid_escrow,
         disable_fixed_rollout,
         use_funded_target_slew,
+        use_settled_intero,
     )
 }
 
@@ -20278,6 +21181,7 @@ pub fn taxis_assay_cohort_full_r2(
     use_prepaid_escrow: bool,
     disable_fixed_rollout: bool,
     use_funded_target_slew: bool,
+    use_settled_intero: bool,
 ) -> (TaxisDiagnostics, TaxisCohortTelemetry) {
     taxis_assay_cohort_inner(
         organisms,
@@ -20296,6 +21200,7 @@ pub fn taxis_assay_cohort_full_r2(
         use_prepaid_escrow,
         disable_fixed_rollout,
         use_funded_target_slew,
+        use_settled_intero,
     )
 }
 
@@ -20458,6 +21363,7 @@ pub fn taxis_assay_cohort_split_eta_ext_with_prepaid(
         use_prepaid_escrow,
         false,
         false,
+        false,
     )
 }
 
@@ -20494,6 +21400,7 @@ pub fn taxis_assay_cohort_split_eta_ext_with_heading_offset(
         false,
         false,
         false,
+        false,
     )
 }
 
@@ -20515,6 +21422,7 @@ fn taxis_assay_cohort_inner(
     use_prepaid_escrow: bool,
     disable_fixed_rollout: bool,
     use_funded_target_slew: bool,
+    use_settled_intero: bool,
 ) -> (TaxisDiagnostics, TaxisCohortTelemetry) {
     const TICKS: usize = 256;
     let motile: Vec<&Organism> = indices.iter().filter_map(|&i| organisms.get(i)).collect();
@@ -20571,6 +21479,16 @@ fn taxis_assay_cohort_inner(
         let muscle_gain = muscle_capacity(org.expr.muscle);
         let neural_rec = libm::tanh(16.0 * org.expr.neural.max(0.0));
         let pitched = rest_body_axis(&org.graph, n_act)[2].abs() > 0.5;
+        let lipid_frac = org.built_lipid_fast();
+        let lipid_maint_uj = (500.0 * lipid_frac) as i64;
+        let maint_8t_uj = compute_non_quiescent_maint(
+            n_act.max(1),
+            &org.expr,
+            org.built_gut_bar_fast(),
+            lipid_maint_uj,
+            0,
+            0,
+        );
         let h_base0 = std::f64::consts::TAU * (idx as f64 + 0.37) / (n_k as f64);
         let h_base = if heading_offset_rad != 0.0 {
             h_base0 + heading_offset_rad
@@ -20581,7 +21499,7 @@ fn taxis_assay_cohort_inner(
         let run_trial = |shuffled: bool,
                          heading0: f64,
                          sham_sign: f64,
-                         yoked_scalar: Option<&([f64; TICKS], [f64; TICKS])>| {
+                         yoked_scalar: Option<&([f64; TICKS], [f64; TICKS], [i64; TICKS])>| {
             let (mut brain, mut cpg) = match mode {
                 TaxisTransferMode::GenomeReset | TaxisTransferMode::GenomeResetCadence4 => (
                     PredictiveForebrain::from_genome(&org.genome),
@@ -20600,18 +21518,24 @@ fn taxis_assay_cohort_inner(
                 TaxisTransferMode::CleanTransfer | TaxisTransferMode::CleanCadence4 => {
                     brain.elig_act = [[0.0; brain::N_LAT]; brain::N_ACT];
                     brain.elig_reflex = [[0.0; brain::N_AFF]; brain::N_ACT];
-                    brain.prev_intero = sim_reserves;
+                    if !use_settled_intero {
+                        brain.prev_intero = sim_reserves;
+                    }
                 }
                 TaxisTransferMode::CleanSwapWact1Genome => {
                     let g_brain = PredictiveForebrain::from_genome(&org.genome);
                     brain.w_act[1] = g_brain.w_act[1];
                     brain.elig_act = [[0.0; brain::N_LAT]; brain::N_ACT];
                     brain.elig_reflex = [[0.0; brain::N_AFF]; brain::N_ACT];
-                    brain.prev_intero = sim_reserves;
+                    if !use_settled_intero {
+                        brain.prev_intero = sim_reserves;
+                    }
                 }
                 TaxisTransferMode::GenomeReset => {}
                 TaxisTransferMode::GenomeResetCadence4 => {
-                    brain.prev_intero = sim_reserves;
+                    if !use_settled_intero {
+                        brain.prev_intero = sim_reserves;
+                    }
                 }
             }
             let init_w_act1 = brain.w_act[1];
@@ -20637,20 +21561,45 @@ fn taxis_assay_cohort_inner(
             let mut prev_act = [0.0; 4];
             let mut b_hist = [0.45f64; TICKS];
             let mut g_hist = [0.0f64; TICKS];
+            let mut settled_intake_hist = [0i64; TICKS];
+            let mut intake_acc = 0.0f64;
             let mut t0_delta_r = 0.0f64;
 
             let mut assay_atp_uj = org.atp_uj.max(0);
             let mut assay_prepaid = if use_prepaid_escrow
                 && matches!(mode, TaxisTransferMode::RawLive)
             {
-                org.stroke_prepaid_uj()
+                let e = org.stroke_prepaid_uj();
+                if e.is_finite() {
+                    e.clamp(0.0, PREPAID_ESCROW_MAX_UJ)
+                } else {
+                    0.0
+                }
             } else {
                 0.0
             };
             let mut assay_biomass = org.biomass;
             let min_bio = n_act as i64 * NODE_MASS;
             for t in 0..TICKS {
-                if t % 16 == 0 && assay_atp_uj < 2 * MAINTENANCE_UJ && assay_biomass > min_bio {
+                if use_settled_intero {
+                    if t % 8 == 0 {
+                        let target_atp = maint_8t_uj + SYNTHESIS_COST_UJ;
+                        if assay_atp_uj < target_atp && assay_biomass > min_bio {
+                            let deficit = (target_atp - assay_atp_uj).max(0);
+                            let want_resp = ((deficit + RESPIRATORY_YIELD_UJ - 1)
+                                / RESPIRATORY_YIELD_UJ)
+                                .clamp(1, 4)
+                                .min(assay_biomass - min_bio);
+                            assay_biomass -= want_resp;
+                            assay_atp_uj += want_resp * RESPIRATORY_YIELD_UJ;
+                        }
+                        let maint_paid = assay_atp_uj.min(maint_8t_uj);
+                        assay_atp_uj -= maint_paid;
+                    }
+                } else if t % 16 == 0
+                    && assay_atp_uj < 2 * MAINTENANCE_UJ
+                    && assay_biomass > min_bio
+                {
                     assay_biomass -= 1;
                     assay_atp_uj += RESPIRATORY_YIELD_UJ;
                 }
@@ -20660,7 +21609,10 @@ fn taxis_assay_cohort_inner(
                 let sh = libm::sin(heading);
                 let fwd_v = [ch, sh];
                 let right = [sh, -ch];
-                let (base_field, gain_f) = if let Some((yb, yg)) = yoked_scalar {
+                let (base_field, gain_f) = if let Some((yb, yg, y_intake)) = yoked_scalar {
+                    if use_settled_intero {
+                        assay_biomass += y_intake[t];
+                    }
                     (yb[t], yg[t])
                 } else {
                     let b = if light_scalar_on || chem_scalar_on {
@@ -20677,6 +21629,15 @@ fn taxis_assay_cohort_inner(
                     let gf = 0.0020 * b * (eff_photo + eff_chem);
                     b_hist[t] = b;
                     g_hist[t] = gf;
+                    if use_settled_intero {
+                        intake_acc += 56.0 * gf;
+                        if intake_acc >= 1.0 {
+                            let k = intake_acc as i64;
+                            intake_acc -= k as f64;
+                            assay_biomass += k;
+                            settled_intake_hist[t] = k;
+                        }
+                    }
                     (b, gf)
                 };
                 let (grad_l, grad_c) = if shuffled {
@@ -20724,16 +21685,60 @@ fn taxis_assay_cohort_inner(
                 }
                 s.temperature_k = 291.0;
 
-                let before_intero = brain.prev_intero;
-                let stroke = cpg.amplitude * muscle_gain;
-                let spend = 0.00045 * stroke;
-                sim_reserves = (sim_reserves + gain_f - spend).clamp(0.05, 0.98);
-                s.reserves = sim_reserves;
                 let cadence4 = matches!(
                     mode,
                     TaxisTransferMode::CleanCadence4 | TaxisTransferMode::GenomeResetCadence4
                 );
-                if org.expr.neural > 1e-4 && (!cadence4 || t % 4 == 0) {
+                if use_settled_intero {
+                    s.damage = org.damage;
+                    s.reserves = settled_interoception_reserves(
+                        assay_atp_uj,
+                        assay_prepaid,
+                        use_prepaid_escrow,
+                        assay_biomass,
+                        n_act,
+                    );
+                    if t == 0
+                        && matches!(
+                            mode,
+                            TaxisTransferMode::CleanTransfer
+                                | TaxisTransferMode::CleanCadence4
+                                | TaxisTransferMode::CleanSwapWact1Genome
+                                | TaxisTransferMode::GenomeResetCadence4
+                        )
+                    {
+                        brain.prev_intero =
+                            s.reserves.clamp(0.0, 1.0) - s.damage.clamp(0.0, 1.0);
+                    }
+                } else {
+                    let stroke = cpg.amplitude * muscle_gain;
+                    let spend = 0.00045 * stroke;
+                    sim_reserves = (sim_reserves + gain_f - spend).clamp(0.05, 0.98);
+                    s.reserves = sim_reserves;
+                }
+                let before_intero = brain.prev_intero;
+                if use_settled_intero {
+                    if org.expr.neural > 1e-4 && (!cadence4 || t % 4 == 0) && assay_atp_uj > 0 {
+                        let horizon = if disable_fixed_rollout {
+                            0
+                        } else if assay_atp_uj > 25_000 {
+                            org.genome.plan_horizon
+                        } else {
+                            0
+                        };
+                        brain.observe_full_split_eta(
+                            &s,
+                            prev_act,
+                            pred_eta,
+                            policy_eta,
+                            org.expr.neural,
+                            horizon,
+                            DT,
+                        );
+                        let brain_cost = (8 + 6 * i64::from(horizon)).min(assay_atp_uj);
+                        assay_atp_uj -= brain_cost;
+                    }
+                } else if org.expr.neural > 1e-4 && (!cadence4 || t % 4 == 0) {
                     let horizon = if disable_fixed_rollout {
                         0
                     } else {
@@ -20772,7 +21777,7 @@ fn taxis_assay_cohort_inner(
                         assay_atp_uj,
                         assay_prepaid,
                     );
-                    assay_prepaid = next_prepaid;
+                    assay_prepaid = clamp_prepaid_escrow_uj(next_prepaid);
                     res
                 } else {
                     compute_funded_actuation_with_turn(
@@ -20784,16 +21789,13 @@ fn taxis_assay_cohort_inner(
                     )
                 };
                 assay_atp_uj -= funded.paid_uj;
-                let tick_debited_j = if funded.funded_amp > 0.0 {
-                    let uj = if use_prepaid_escrow {
-                        (funded.paid_uj as f64) + (escrow_before - assay_prepaid)
-                    } else {
-                        funded.paid_uj as f64
-                    };
-                    uj.max(0.0) * 1.0e-6
-                } else {
-                    0.0
-                };
+                let tick_debited_j = compute_prepaid_tick_debit_j(
+                    funded.funded_amp,
+                    funded.paid_uj,
+                    use_prepaid_escrow,
+                    escrow_before,
+                    assay_prepaid,
+                );
                 let (delta, yaw_opt, fwd_c, _, _) = body.step_3d_driven_cpg_bounds_budget(
                     &org.graph,
                     &cpg.outputs,
@@ -20848,6 +21850,7 @@ fn taxis_assay_cohort_inner(
                 end[0] - start[0],
                 b_hist,
                 g_hist,
+                settled_intake_hist,
                 pre_prev_intero,
                 t0_delta_r,
                 dw_act1,
@@ -20865,14 +21868,14 @@ fn taxis_assay_cohort_inner(
             )
         };
 
-        let (vr0, dxr0, bh0, gh0, ppi0, t0dr0, dwa0, dwr0, kin0) =
+        let (vr0, dxr0, bh0, gh0, ih0, ppi0, t0dr0, dwa0, dwr0, kin0) =
             run_trial(false, h_base, 1.0, None);
-        let (vr1, dxr1, bh1, gh1, ppi1, t0dr1, dwa1, dwr1, kin1) =
+        let (vr1, dxr1, bh1, gh1, ih1, ppi1, t0dr1, dwa1, dwr1, kin1) =
             run_trial(false, h_base + std::f64::consts::PI, 1.0, None);
-        let yoked0 = (bh0, gh0);
-        let yoked1 = (bh1, gh1);
-        let (_vs0, dxs0, _, _, _, _, _, _, _) = run_trial(true, h_base, 1.0, Some(&yoked0));
-        let (_vs1, dxs1, _, _, _, _, _, _, _) =
+        let yoked0 = (bh0, gh0, ih0);
+        let yoked1 = (bh1, gh1, ih1);
+        let (_vs0, dxs0, _, _, _, _, _, _, _, _) = run_trial(true, h_base, 1.0, Some(&yoked0));
+        let (_vs1, dxs1, _, _, _, _, _, _, _, _) =
             run_trial(true, h_base + std::f64::consts::PI, -1.0, Some(&yoked1));
         let abs_v = 0.5 * (vr0 + vr1);
         let v_r = abs_v / drift_ref;
@@ -20957,6 +21960,7 @@ pub struct SwimDiagRow {
     pub funded_amp_mean: f64,
     pub v_ms: f64,
     pub v_ratio: f64,
+    pub net_disp_v_ratio: f64,
     pub disp_1t_m: f64,
     pub disp_256t_m: f64,
     pub atp_ceil_uj_per_tick: f64,
@@ -21019,6 +22023,30 @@ pub fn diag_swim_probe_opts(
     use_prepaid_escrow: bool,
     disable_fixed_rollout: bool,
 ) -> Vec<SwimDiagRow> {
+    diag_swim_probe_r2(
+        label,
+        org,
+        amps,
+        seed,
+        use_prepaid_escrow,
+        disable_fixed_rollout,
+        false,
+        false,
+    )
+}
+
+/// Settled-interoception and funded-target-slew parameterized [`diag_swim_probe`] variant.
+#[allow(clippy::too_many_arguments)]
+pub fn diag_swim_probe_r2(
+    label: &str,
+    org: &Organism,
+    amps: &[Option<f64>],
+    seed: u64,
+    use_prepaid_escrow: bool,
+    disable_fixed_rollout: bool,
+    use_settled_intero: bool,
+    use_funded_target_slew: bool,
+) -> Vec<SwimDiagRow> {
     const TICKS: usize = 256;
     let n_act = org.nodes.min(org.graph.nodes.len()).min(MAX_NODES);
     let muscle_gain = muscle_capacity(org.expr.muscle);
@@ -21044,6 +22072,7 @@ pub fn diag_swim_probe_opts(
         0,
         0,
     );
+    let min_bio = n_act as i64 * NODE_MASS;
     let mut rows = Vec::with_capacity(amps.len());
     for &amp_opt in amps {
         let mut body = Mechanics::default();
@@ -21058,13 +22087,26 @@ pub fn diag_swim_probe_opts(
         brain.set_action_vec(org.action_vec);
         brain.elig_act = [[0.0; brain::N_LAT]; brain::N_ACT];
         brain.elig_reflex = [[0.0; brain::N_AFF]; brain::N_ACT];
-        brain.prev_intero = 0.50;
+        if !use_settled_intero {
+            brain.prev_intero = 0.50;
+        }
         let mut cpg = org.cpg.clone();
         let mut sim_reserves = 0.50f64;
         let mut prev_act = [0.0; 4];
-        let mut assay_atp_uj = org.atp_uj.max(10_000_000);
+        let mut assay_atp_uj = if use_settled_intero && amp_opt.is_none() {
+            org.atp_uj.max(0)
+        } else {
+            org.atp_uj.max(10_000_000)
+        };
+        let mut assay_biomass = org.biomass;
+        let mut intake_acc = 0.0f64;
         let mut assay_prepaid = if use_prepaid_escrow {
-            org.stroke_prepaid_uj()
+            let e = org.stroke_prepaid_uj();
+            if e.is_finite() {
+                e.clamp(0.0, PREPAID_ESCROW_MAX_UJ)
+            } else {
+                0.0
+            }
         } else {
             0.0
         };
@@ -21079,8 +22121,23 @@ pub fn diag_swim_probe_opts(
         let k_q = 600.0 * SQRT_U8[n_act.clamp(1, MAX_NODES)];
 
         for t in 0..TICKS {
+            if use_settled_intero && amp_opt.is_none() && t % 8 == 0 {
+                let target_atp = maint_8t_uj + SYNTHESIS_COST_UJ;
+                if assay_atp_uj < target_atp && assay_biomass > min_bio {
+                    let deficit = (target_atp - assay_atp_uj).max(0);
+                    let want_resp = ((deficit + RESPIRATORY_YIELD_UJ - 1)
+                        / RESPIRATORY_YIELD_UJ)
+                        .clamp(1, 4)
+                        .min(assay_biomass - min_bio);
+                    assay_biomass -= want_resp;
+                    assay_atp_uj += want_resp * RESPIRATORY_YIELD_UJ;
+                }
+                let maint_paid = assay_atp_uj.min(maint_8t_uj);
+                assay_atp_uj -= maint_paid;
+            }
             let c_now = body.center();
             let pos = [c_now[0] - start[0], c_now[1] - start[1]];
+            let escrow_before = assay_prepaid;
             let (act_scale, turn_bias, paid_ceil, funded_amp) = if let Some(amp_req) = amp_opt {
                 cpg.step_intero(1.0, 0.0, 0.5, DT);
                 let stroke = amp_req.abs().clamp(0.0, 1.0);
@@ -21119,25 +22176,67 @@ pub fn diag_swim_probe_opts(
                 s.chemicals[1] = b * (org.expr.gut + org.expr.chemo);
                 s.chemicals[2] = 0.0;
                 s.temperature_k = 291.0;
-                let stroke_prev = cpg.amplitude * muscle_gain;
                 let gain_f = 0.0020 * b * (org.expr.photo + 0.8 * (org.expr.gut + org.expr.chemo));
-                sim_reserves = (sim_reserves + gain_f - 0.00045 * stroke_prev).clamp(0.05, 0.98);
-                s.reserves = sim_reserves;
-                if org.expr.neural > 1e-4 && t % 4 == 0 {
-                    let horizon = if disable_fixed_rollout {
-                        0
-                    } else {
-                        org.genome.plan_horizon
-                    };
-                    brain.observe_full_split_eta(
-                        &s,
-                        prev_act,
-                        0.0,
-                        0.0,
-                        org.expr.neural,
-                        horizon,
-                        DT,
+                if use_settled_intero {
+                    intake_acc += 56.0 * gain_f;
+                    if intake_acc >= 1.0 {
+                        let k = intake_acc as i64;
+                        intake_acc -= k as f64;
+                        assay_biomass += k;
+                    }
+                    s.damage = org.damage;
+                    s.reserves = settled_interoception_reserves(
+                        assay_atp_uj,
+                        assay_prepaid,
+                        use_prepaid_escrow,
+                        assay_biomass,
+                        n_act,
                     );
+                    if t == 0 {
+                        brain.prev_intero =
+                            s.reserves.clamp(0.0, 1.0) - s.damage.clamp(0.0, 1.0);
+                    }
+                    if org.expr.neural > 1e-4 && t % 4 == 0 && assay_atp_uj > 0 {
+                        let horizon = if disable_fixed_rollout {
+                            0
+                        } else if assay_atp_uj > 25_000 {
+                            org.genome.plan_horizon
+                        } else {
+                            0
+                        };
+                        brain.observe_full_split_eta(
+                            &s,
+                            prev_act,
+                            0.0,
+                            0.0,
+                            org.expr.neural,
+                            horizon,
+                            DT,
+                        );
+                        let brain_cost = (8 + 6 * i64::from(horizon)).min(assay_atp_uj);
+                        assay_atp_uj -= brain_cost;
+                    }
+                } else {
+                    let stroke_prev = cpg.amplitude * muscle_gain;
+                    sim_reserves =
+                        (sim_reserves + gain_f - 0.00045 * stroke_prev).clamp(0.05, 0.98);
+                    s.reserves = sim_reserves;
+                    if org.expr.neural > 1e-4 && t % 4 == 0 {
+                        let horizon = if disable_fixed_rollout {
+                            0
+                        } else {
+                            org.genome.plan_horizon
+                        };
+                        brain.observe_full_split_eta(
+                            &s,
+                            prev_act,
+                            0.0,
+                            0.0,
+                            org.expr.neural,
+                            horizon,
+                            DT,
+                        );
+                    }
                 }
                 let cur_act = brain.action_vec();
                 prev_act = cur_act;
@@ -21164,17 +22263,34 @@ pub fn diag_swim_probe_opts(
                 };
                 (funded.act_scale, funded.turn_bias, funded.paid_uj, funded.funded_amp)
             };
-            assay_atp_uj = assay_atp_uj.saturating_sub(paid_ceil);
+            let paid_used = paid_ceil.min(assay_atp_uj.max(0));
+            assay_atp_uj -= paid_used;
             ceil_sum += paid_ceil as f64;
             exact_sum += k_q * funded_amp * funded_amp;
             funded_amp_sum += funded_amp;
+            let tick_debited_j = if use_funded_target_slew {
+                compute_prepaid_tick_debit_j(
+                    funded_amp,
+                    paid_used,
+                    use_prepaid_escrow,
+                    escrow_before,
+                    assay_prepaid,
+                )
+            } else {
+                0.0
+            };
 
-            let (delta, _, _) = body.step_3d_driven_cpg(
+            let (delta, _, _, _, _) = body.step_3d_driven_cpg_bounds_budget(
                 &org.graph,
                 &cpg.outputs,
                 act_scale,
                 turn_bias,
                 &env,
+                if use_funded_target_slew {
+                    Some((tick_debited_j, true))
+                } else {
+                    None
+                },
             );
             let step_xy = libm::sqrt(delta[0] * delta[0] + delta[1] * delta[1]);
             if t == 0 {
@@ -21208,6 +22324,7 @@ pub fn diag_swim_probe_opts(
             funded_amp_mean: funded_amp_sum / TICKS as f64,
             v_ms,
             v_ratio: v_ms / 0.005,
+            net_disp_v_ratio: disp_256t_m / (8.0 * 0.005),
             disp_1t_m,
             disp_256t_m,
             atp_ceil_uj_per_tick: atp_ceil_t,
@@ -21259,6 +22376,13 @@ pub struct PhysicalPropulsionAssayReport {
     pub funded_ticks: u64,
     pub fresh_paid_ticks: u64,
     pub escrow_only_ticks: u64,
+    pub preload_ticks: usize,
+    pub on_mean_act_work_pos_j: f64,
+    pub off_mean_work_pos_j: f64,
+    pub off_mean_act_work_pos_j: f64,
+    pub off_closure_violation_ticks: u64,
+    pub on_balance: mechanics::MechanicalBalanceLedger,
+    pub off_balance: mechanics::MechanicalBalanceLedger,
 }
 
 /// R2 causal-propulsion assay with zero synthetic reward (`gain_f = 0`), running synchronized
@@ -21275,11 +22399,42 @@ pub fn physical_causal_propulsion_assay(
     use_settled_intero: bool,
     use_funded_target_slew: bool,
 ) -> PhysicalPropulsionAssayReport {
+    physical_causal_propulsion_assay_preloaded(
+        organisms,
+        indices,
+        seed,
+        grad_amp,
+        use_prepaid_escrow,
+        disable_fixed_rollout,
+        use_settled_intero,
+        use_funded_target_slew,
+        0,
+    )
+}
+
+/// Independent ON/OFF causal-propulsion assay with optional funded strain `preload_ticks` before
+/// cloning `body_off` and measuring 256 independent ON vs enforced-zero-budget OFF ticks.
+#[allow(clippy::too_many_arguments)]
+pub fn physical_causal_propulsion_assay_preloaded(
+    organisms: &[Organism],
+    indices: &[usize],
+    seed: u64,
+    grad_amp: f64,
+    use_prepaid_escrow: bool,
+    disable_fixed_rollout: bool,
+    use_settled_intero: bool,
+    use_funded_target_slew: bool,
+    preload_ticks: usize,
+) -> PhysicalPropulsionAssayReport {
     const TICKS: usize = 256;
     const N_H: usize = 8;
     let motile: Vec<&Organism> = indices.iter().filter_map(|&i| organisms.get(i)).collect();
     if motile.is_empty() {
-        return PhysicalPropulsionAssayReport::default();
+        return PhysicalPropulsionAssayReport {
+            preload_ticks,
+            use_funded_target_slew,
+            ..PhysicalPropulsionAssayReport::default()
+        };
     }
     let _ = seed;
     let env = StepEnv {
@@ -21303,17 +22458,23 @@ pub fn physical_causal_propulsion_assay(
     let mut path_l_sum = 0.0f64;
     let mut d_x_sum = 0.0f64;
     let mut work_pos_sum = 0.0f64;
+    let mut on_act_work_pos_sum = 0.0f64;
+    let mut off_work_pos_sum = 0.0f64;
+    let mut off_act_work_pos_sum = 0.0f64;
     let mut substep_work_pos_sum = 0.0f64;
     let mut debited_j_sum = 0.0f64;
     let mut max_tick_ratio = 0.0f64;
     let mut max_excess_j = 0.0f64;
     let mut closure_violation_ticks = 0u64;
+    let mut off_closure_violation_ticks = 0u64;
     let mut nonfinite_work_ticks = 0u64;
     let mut zero_budget_work_ticks = 0u64;
     let mut cmd_ticks = 0u64;
     let mut funded_ticks = 0u64;
     let mut fresh_paid_ticks = 0u64;
     let mut escrow_only_ticks = 0u64;
+    let mut on_balance = mechanics::MechanicalBalanceLedger::default();
+    let mut off_balance = mechanics::MechanicalBalanceLedger::default();
 
     for org in &motile {
         let n_act = org.nodes.min(org.graph.nodes.len()).min(MAX_NODES);
@@ -21343,8 +22504,12 @@ pub fn physical_causal_propulsion_assay(
             }
             let fwd0 = body_on.cached_rest_forward_angle(&org.graph);
             body_on.rotate_about_center_z(-fwd0 + h0);
-            let mut body_off = body_on.clone();
-            let start = body_on.center();
+            let mut body_off_opt = if preload_ticks == 0 {
+                Some(body_on.clone())
+            } else {
+                None
+            };
+            let mut start_ref = body_on.center();
             let mut heading = h0;
             let mut brain = org.brain.forebrain.clone();
             brain.set_action_vec(org.action_vec);
@@ -21365,10 +22530,18 @@ pub fn physical_causal_propulsion_assay(
             let mut l_prop_trial = 0.0f64;
             let mut d_prop_net_xy = [0.0f64; 2];
             let mut work_pos_trial = 0.0f64;
+            let mut on_act_work_pos_trial = 0.0f64;
+            let mut off_work_pos_trial = 0.0f64;
+            let mut off_act_work_pos_trial = 0.0f64;
             let mut substep_work_pos_trial = 0.0f64;
             let mut debited_j_trial = 0.0f64;
 
-            for t in 0..TICKS {
+            for t in 0..(preload_ticks + TICKS) {
+                if preload_ticks > 0 && t == preload_ticks {
+                    body_off_opt = Some(body_on.clone());
+                    start_ref = body_on.center();
+                }
+                let is_meas = t >= preload_ticks;
                 if t % 8 == 0 {
                     let target_atp = maint_8t_uj + SYNTHESIS_COST_UJ;
                     if assay_atp_uj < target_atp && assay_biomass > min_bio {
@@ -21384,7 +22557,7 @@ pub fn physical_causal_propulsion_assay(
                     assay_atp_uj -= maint_paid;
                 }
                 let c_now = body_on.center();
-                let pos = [c_now[0] - start[0], c_now[1] - start[1]];
+                let pos = [c_now[0] - start_ref[0], c_now[1] - start_ref[1]];
                 let ch = libm::cos(heading);
                 let sh = libm::sin(heading);
                 let fwd_v = [ch, sh];
@@ -21412,16 +22585,13 @@ pub fn physical_causal_propulsion_assay(
                 s.damage = org.damage;
                 let surplus_bio = (assay_biomass - min_bio).max(0) as f64;
                 s.reserves = if use_settled_intero {
-                    let escrow_uj = if use_prepaid_escrow {
-                        assay_prepaid.clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    ((assay_atp_uj.max(0) as f64
-                        + escrow_uj
-                        + surplus_bio * (RESPIRATORY_YIELD_UJ as f64))
-                        / (56.0 * (RESPIRATORY_YIELD_UJ as f64)))
-                        .clamp(0.0, 1.0)
+                    settled_interoception_reserves(
+                        assay_atp_uj,
+                        assay_prepaid,
+                        use_prepaid_escrow,
+                        assay_biomass,
+                        n_act,
+                    )
                 } else {
                     (((assay_atp_uj.max(0) as f64) / (RESPIRATORY_YIELD_UJ as f64) + surplus_bio)
                         / 56.0)
@@ -21456,7 +22626,7 @@ pub fn physical_causal_propulsion_assay(
                     s.reserves,
                     DT,
                 );
-                if cpg.amplitude.is_finite() && cpg.amplitude > 0.0 && muscle_gain > 0.0 {
+                if is_meas && cpg.amplitude.is_finite() && cpg.amplitude > 0.0 && muscle_gain > 0.0 {
                     cmd_ticks += 1;
                 }
                 let escrow_before = assay_prepaid;
@@ -21469,7 +22639,7 @@ pub fn physical_causal_propulsion_assay(
                         assay_atp_uj,
                         assay_prepaid,
                     );
-                    assay_prepaid = next_prepaid;
+                    assay_prepaid = clamp_prepaid_escrow_uj(next_prepaid);
                     res
                 } else {
                     compute_funded_actuation_with_turn(
@@ -21481,7 +22651,7 @@ pub fn physical_causal_propulsion_assay(
                     )
                 };
                 assay_atp_uj -= funded.paid_uj;
-                if funded.funded_amp > 0.0 {
+                if is_meas && funded.funded_amp > 0.0 {
                     funded_ticks += 1;
                     if funded.paid_uj > 0 {
                         fresh_paid_ticks += 1;
@@ -21489,17 +22659,13 @@ pub fn physical_causal_propulsion_assay(
                         escrow_only_ticks += 1;
                     }
                 }
-                let tick_debited_uj = if use_prepaid_escrow {
-                    (funded.paid_uj as f64) + escrow_before - assay_prepaid
-                } else {
-                    funded.paid_uj as f64
-                };
-                let tick_debited_j = if funded.funded_amp > 0.0 {
-                    tick_debited_uj.max(0.0) * 1.0e-6
-                } else {
-                    0.0
-                };
-                debited_j_trial += tick_debited_j;
+                let tick_debited_j = compute_prepaid_tick_debit_j(
+                    funded.funded_amp,
+                    funded.paid_uj,
+                    use_prepaid_escrow,
+                    escrow_before,
+                    assay_prepaid,
+                );
 
                 let (delta_on, yaw_opt, fwd_c, aud_on) = body_on
                     .step_3d_driven_cpg_with_work_audit_budget(
@@ -21511,51 +22677,72 @@ pub fn physical_causal_propulsion_assay(
                         Some(tick_debited_j),
                         use_funded_target_slew,
                     );
-                let (delta_off, _, _, _) = body_off.step_3d_driven_cpg_with_work_audit_budget(
-                    &org.graph,
-                    &[0.0; 8],
-                    0.0,
-                    0.0,
-                    &env,
-                    Some(0.0),
-                    use_funded_target_slew,
-                );
-                let dpx = delta_on[0] - delta_off[0];
-                let dpy = delta_on[1] - delta_off[1];
-                l_prop_trial += libm::sqrt(dpx * dpx + dpy * dpy);
-                d_prop_net_xy[0] += dpx;
-                d_prop_net_xy[1] += dpy;
-                let work_pos_on = aud_on.param_work_pos_j;
-                let sub_pos_on = aud_on.substep_work_pos_j;
-                if !work_pos_on.is_finite()
-                    || !sub_pos_on.is_finite()
-                    || aud_on.nonfinite_work_events > 0
-                {
-                    nonfinite_work_ticks += 1;
-                    closure_violation_ticks += 1;
-                } else {
-                    work_pos_trial += work_pos_on;
-                    substep_work_pos_trial += sub_pos_on;
-                    let excess = (work_pos_on - tick_debited_j).max(0.0);
-                    if excess > max_excess_j {
-                        max_excess_j = excess;
+                if is_meas {
+                    debited_j_trial += tick_debited_j;
+                    let body_off = body_off_opt.as_mut().expect("body_off cloned before meas");
+                    let (delta_off, _, _, aud_off) = body_off
+                        .step_3d_driven_cpg_with_work_audit_budget(
+                            &org.graph,
+                            &[0.0; 8],
+                            0.0,
+                            0.0,
+                            &env,
+                            Some(0.0),
+                            true,
+                        );
+                    on_balance.accumulate_from(&aud_on.balance);
+                    off_balance.accumulate_from(&aud_off.balance);
+                    off_work_pos_trial += aud_off.param_work_pos_j;
+                    off_act_work_pos_trial += aud_off.act_work_pos_j;
+                    if !aud_off.act_work_pos_j.is_finite()
+                        || !aud_off.param_work_pos_j.is_finite()
+                        || aud_off.nonfinite_work_events > 0
+                        || aud_off.act_work_pos_j > 1e-12
+                        || aud_off.param_work_pos_j > 1e-12
+                    {
+                        off_closure_violation_ticks += 1;
                     }
-                    if work_pos_on > 1e-12 {
-                        if tick_debited_j > 1e-18 {
-                            let r = work_pos_on / tick_debited_j;
-                            if r > max_tick_ratio {
-                                max_tick_ratio = r;
-                            }
-                            if work_pos_on > tick_debited_j * (1.0 + 1e-9) + 1e-12 {
+                    let dpx = delta_on[0] - delta_off[0];
+                    let dpy = delta_on[1] - delta_off[1];
+                    l_prop_trial += libm::sqrt(dpx * dpx + dpy * dpy);
+                    d_prop_net_xy[0] += dpx;
+                    d_prop_net_xy[1] += dpy;
+                    let work_pos_on = aud_on.param_work_pos_j;
+                    let act_pos_on = aud_on.act_work_pos_j;
+                    let sub_pos_on = aud_on.substep_work_pos_j;
+                    if !work_pos_on.is_finite()
+                        || !act_pos_on.is_finite()
+                        || !sub_pos_on.is_finite()
+                        || aud_on.nonfinite_work_events > 0
+                    {
+                        nonfinite_work_ticks += 1;
+                        closure_violation_ticks += 1;
+                    } else {
+                        work_pos_trial += work_pos_on;
+                        on_act_work_pos_trial += act_pos_on;
+                        substep_work_pos_trial += sub_pos_on;
+                        let w_check_on = act_pos_on.max(work_pos_on);
+                        let excess = (w_check_on - tick_debited_j).max(0.0);
+                        if excess > max_excess_j {
+                            max_excess_j = excess;
+                        }
+                        if w_check_on > 1e-12 {
+                            if tick_debited_j > 1e-18 {
+                                let r = w_check_on / tick_debited_j;
+                                if r > max_tick_ratio {
+                                    max_tick_ratio = r;
+                                }
+                                if w_check_on > tick_debited_j * (1.0 + 1e-9) + 1e-12 {
+                                    closure_violation_ticks += 1;
+                                }
+                            } else {
+                                zero_budget_work_ticks += 1;
+                                max_tick_ratio = max_tick_ratio.max(1e9);
                                 closure_violation_ticks += 1;
                             }
-                        } else {
+                        } else if tick_debited_j <= 1e-18 && sub_pos_on > 1e-12 {
                             zero_budget_work_ticks += 1;
-                            max_tick_ratio = max_tick_ratio.max(1e9);
-                            closure_violation_ticks += 1;
                         }
-                    } else if tick_debited_j <= 1e-18 && sub_pos_on > 1e-12 {
-                        zero_budget_work_ticks += 1;
                     }
                 }
                 if let Some(yaw) = yaw_opt {
@@ -21570,6 +22757,9 @@ pub fn physical_causal_propulsion_assay(
             path_l_sum += l_prop_trial;
             d_x_sum += d_prop_net_xy[0];
             work_pos_sum += work_pos_trial;
+            on_act_work_pos_sum += on_act_work_pos_trial;
+            off_work_pos_sum += off_work_pos_trial;
+            off_act_work_pos_sum += off_act_work_pos_trial;
             substep_work_pos_sum += substep_work_pos_trial;
             debited_j_sum += debited_j_trial;
             org_net_sum += net_mag;
@@ -21652,6 +22842,13 @@ pub fn physical_causal_propulsion_assay(
         funded_ticks,
         fresh_paid_ticks,
         escrow_only_ticks,
+        preload_ticks,
+        on_mean_act_work_pos_j: on_act_work_pos_sum / (total_trials as f64),
+        off_mean_work_pos_j: off_work_pos_sum / (total_trials as f64),
+        off_mean_act_work_pos_j: off_act_work_pos_sum / (total_trials as f64),
+        off_closure_violation_ticks,
+        on_balance,
+        off_balance,
     }
 }
 
@@ -21950,6 +23147,11 @@ impl Life {
             scratch_p5b_p1_out: Vec::new(),
             scratch_pred_start_off: Vec::new(),
             scratch_pred_start_pos: Vec::new(),
+            scratch_p5_work_ledgers: Vec::new(),
+            scratch_p5_work_funded_flags: Vec::new(),
+            scratch_p5_work_budgets: Vec::new(),
+            scratch_p5_work_expected_flags: Vec::new(),
+            scratch_p5_work_write_counts: Vec::new(),
             scratch_pred_p1_chunks: 0,
             scratch_pred_p1_map: Vec::new(),
             scratch_pred_p1_block_map: Vec::new(),
@@ -21997,6 +23199,12 @@ impl Life {
             stroke_work_pos_j_sum: 0.0,
             stroke_work_max_excess_j: 0.0,
             stroke_work_closure_violations: 0,
+            stroke_audited_quad_hits: 0,
+            stroke_audited_quad_budget_fallbacks: 0,
+            stroke_audited_quad_other_fallbacks: 0,
+            stroke_audited_leg_oct_hits: 0,
+            stroke_audited_leg_oct_budget_fallbacks: 0,
+            stroke_audited_leg_oct_other_fallbacks: 0,
         };
 
         let sg = geo_sphere();
@@ -29094,17 +30302,13 @@ impl Life {
                 let surplus_bio =
                     (o.biomass as f64 - (o.nodes as i64 * NODE_MASS) as f64).max(0.0);
                 o.brain.last_sense.reserves = if use_settled_intero {
-                    let escrow_uj = if use_prepaid_p2 {
-                        let e = o.stroke_prepaid_uj();
-                        if e.is_finite() { e.clamp(0.0, 1.0) } else { 0.0 }
-                    } else {
-                        0.0
-                    };
-                    let total_uj = (o.atp_uj.max(0) as f64)
-                        + escrow_uj
-                        + surplus_bio * (RESPIRATORY_YIELD_UJ as f64);
-                    // Normalize against full 56 umol-equiv headroom (`56 * 150,000 uJ`) using settled stores only.
-                    (total_uj / (56.0 * RESPIRATORY_YIELD_UJ as f64)).clamp(0.0, 1.0)
+                    settled_interoception_reserves(
+                        o.atp_uj,
+                        o.stroke_prepaid_uj(),
+                        use_prepaid_p2,
+                        o.biomass,
+                        o.nodes,
+                    )
                 } else {
                     let pending_c = o.pending_c_total(use_unified_p2);
                     let total_equiv = surplus_bio
@@ -29569,6 +30773,11 @@ impl Life {
                     const { std::cell::RefCell::new(None) };
             }
             let pairing_enabled = !matches!(effective_simd, SimdMode::Scalar);
+            let mut p5_work_ledgers = std::mem::take(&mut self.scratch_p5_work_ledgers);
+            let mut p5_work_funded_flags = std::mem::take(&mut self.scratch_p5_work_funded_flags);
+            let mut p5_work_expected_flags = std::mem::take(&mut self.scratch_p5_work_expected_flags);
+            let mut p5_work_write_counts = std::mem::take(&mut self.scratch_p5_work_write_counts);
+            let mut p5_work_budgets = std::mem::take(&mut self.scratch_p5_work_budgets);
             let mut leg_all = std::mem::take(&mut self.scratch_p5_leg_all);
             let mut pel_all = std::mem::take(&mut self.scratch_p5_pel_all);
             let mut leg_octs = std::mem::take(&mut self.scratch_p5_leg_octs);
@@ -29650,6 +30859,43 @@ impl Life {
                 &mut self.stroke_work_pos_j_sum,
                 &mut self.stroke_work_max_excess_j,
             );
+            let use_funded_target_slew = self.use_funded_target_slew;
+            let audit_work_p5 = use_funded_target_slew || track_strokes;
+            if audit_work_p5 {
+                if p5_work_budgets.len() < organisms.len() {
+                    p5_work_budgets.resize(organisms.len(), 0.0);
+                }
+                if track_strokes {
+                    p5_work_ledgers.clear();
+                    p5_work_ledgers.resize(organisms.len(), mechanics::LaneWorkLedger::default());
+                    p5_work_funded_flags.clear();
+                    p5_work_funded_flags.resize(organisms.len(), 0u8);
+                    p5_work_expected_flags.clear();
+                    p5_work_expected_flags.resize(organisms.len(), 0u8);
+                    p5_work_write_counts.clear();
+                    p5_work_write_counts.resize(organisms.len(), 0u8);
+                }
+            }
+            let work_ledgers_ptr = SyncMutPtr(p5_work_ledgers.as_mut_ptr());
+            let work_funded_flags_ptr = SyncMutPtr(p5_work_funded_flags.as_mut_ptr());
+            let work_expected_flags_ptr = SyncMutPtr(p5_work_expected_flags.as_mut_ptr());
+            let work_write_counts_ptr = SyncMutPtr(p5_work_write_counts.as_mut_ptr());
+            let work_budgets_ptr = SyncMutPtr(p5_work_budgets.as_mut_ptr());
+            let (
+                stroke_audited_quad_hits_ref,
+                stroke_audited_quad_budget_fb_ref,
+                stroke_audited_quad_other_fb_ref,
+                stroke_audited_leg_oct_hits_ref,
+                stroke_audited_leg_oct_budget_fb_ref,
+                stroke_audited_leg_oct_other_fb_ref,
+            ) = (
+                &mut self.stroke_audited_quad_hits,
+                &mut self.stroke_audited_quad_budget_fallbacks,
+                &mut self.stroke_audited_quad_other_fallbacks,
+                &mut self.stroke_audited_leg_oct_hits,
+                &mut self.stroke_audited_leg_oct_budget_fallbacks,
+                &mut self.stroke_audited_leg_oct_other_fallbacks,
+            );
             let pending_pel_claims_ref = &mut self.pending_pelagic_claims;
             let pending_bed_ref = &mut self.pending_bed_contacts;
             let pred_start_off_ref = &self.scratch_pred_start_off;
@@ -29657,7 +30903,6 @@ impl Life {
             let track_eco_p5 = self.track_ecology_ledger;
             let use_prepaid_escrow_p5 = self.use_prepaid_stroke_escrow;
             let use_phys_modal_p5 = self.use_physical_modal_admission;
-            let use_funded_target_slew = self.use_funded_target_slew;
             let holdfast_atomics: [std::sync::atomic::AtomicU64; 12] =
                 std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0));
 
@@ -30385,6 +31630,8 @@ impl Life {
                                              mu: f64,
                                              gravity: f64,
                                              amb_flow: [f64; 3],
+                                             org_idx: usize,
+                                             budget_j: f64,
                                              sr: &mut StartRelChunkScratch,
                                              dg: &mut [u64; 3],
                                              chunk_spent: &mut i64,
@@ -30399,14 +31646,37 @@ impl Life {
                         if let Some((ref mut p, _)) = prof {
                             p.capture_lane_ns += cap_ns;
                         }
-                        let step_res = o.mechanics.step_legged_3d_bounds(
-                            &o.graph,
-                            phase,
-                            amp,
-                            mu,
-                            gravity,
-                            env.elevation_m,
-                        );
+                        let step_res = if audit_work_p5 {
+                            let (res, leg_ledger) = o.mechanics.step_legged_3d_bounds_audited(
+                                &o.graph,
+                                phase,
+                                amp,
+                                mu,
+                                gravity,
+                                env.elevation_m,
+                                budget_j,
+                                use_funded_target_slew,
+                                None,
+                            );
+                            // SAFETY: `org_idx < n_orgs_p1` is owned exclusively by this P1/P2 caller.
+                            if track_strokes {
+                                unsafe {
+                                    *work_ledgers_ptr.add(org_idx) = leg_ledger;
+                                    let wc = work_write_counts_ptr.add(org_idx);
+                                    *wc = (*wc).saturating_add(1);
+                                }
+                            }
+                            res
+                        } else {
+                            o.mechanics.step_legged_3d_bounds(
+                                &o.graph,
+                                phase,
+                                amp,
+                                mu,
+                                gravity,
+                                env.elevation_m,
+                            )
+                        };
                         let t1 = t0.map(|s| {
                             let now = std::time::Instant::now();
                             (now.saturating_duration_since(s).as_nanos() as u64, now)
@@ -30476,7 +31746,34 @@ impl Life {
                             p.capture_lane_ns += cap_ns;
                         }
                         let mut results = [([0.0; 3], None, 0.0, 0.0, 0.0); 4];
-                        {
+                        if audit_work_p5 {
+                            for k in 0..k_len {
+                                let b = batch[k];
+                                // SAFETY: `b.org_idx < n_orgs_p1` is owned exclusively by this batch lane.
+                                let budget_j = unsafe { *work_budgets_ptr.add(b.org_idx as usize) };
+                                let (res, leg_ledger) = orgs[k].mechanics.step_legged_3d_bounds_audited(
+                                    &orgs[k].graph,
+                                    b.phase,
+                                    b.amp,
+                                    0.78,
+                                    9.81,
+                                    gzs[k],
+                                    budget_j,
+                                    use_funded_target_slew,
+                                    None,
+                                );
+                                results[k] = res;
+                                // SAFETY: `b.org_idx < n_orgs_p1` are strictly distinct lanes in `batch`.
+                                if track_strokes {
+                                    unsafe {
+                                        let oi = b.org_idx as usize;
+                                        *work_ledgers_ptr.add(oi) = leg_ledger;
+                                        let wc = work_write_counts_ptr.add(oi);
+                                        *wc = (*wc).saturating_add(1);
+                                    }
+                                }
+                            }
+                        } else {
                             let mut iter = orgs.iter_mut();
                             let o0 = iter.next().unwrap();
                             let o1 = iter.next().unwrap();
@@ -30582,6 +31879,7 @@ impl Life {
                                           p1_pred: Option<(&[(u64, u32, u32)], &[[f64; 3]], [usize; 8])>,
                                           sr: &mut StartRelChunkScratch,
                                           qs: &mut mechanics::QuadAvx2Scratch,
+                                          audited_leg_oct_out: &mut [u64; 3],
                                           dg: &mut [u64; 3],
                                           chunk_spent: &mut i64,
                                           mut prof: Option<(&mut XpbdBreakdown, bool)>| -> bool {
@@ -30672,12 +31970,52 @@ impl Life {
                                 (&mut o6.mechanics, &o6.graph, oct[6].phase, oct[6].amp, 0.78, 9.81, gzs[6]),
                                 (&mut o7.mechanics, &o7.graph, oct[7].phase, oct[7].amp, 0.78, 9.81, gzs[7]),
                             ];
-                            Mechanics::step_legged_3d_oct_bounds_prevalidated_with_scratch_mode(
-                                &mut lanes,
-                                &mut results,
-                                qs,
-                                use_quad,
-                            );
+                            if audit_work_p5 {
+                                let budgets8 = [
+                                    // SAFETY: `oct[k].org_idx < n_orgs_p1` are strictly distinct lanes.
+                                    unsafe { *work_budgets_ptr.add(oct[0].org_idx as usize) },
+                                    unsafe { *work_budgets_ptr.add(oct[1].org_idx as usize) },
+                                    unsafe { *work_budgets_ptr.add(oct[2].org_idx as usize) },
+                                    unsafe { *work_budgets_ptr.add(oct[3].org_idx as usize) },
+                                    unsafe { *work_budgets_ptr.add(oct[4].org_idx as usize) },
+                                    unsafe { *work_budgets_ptr.add(oct[5].org_idx as usize) },
+                                    unsafe { *work_budgets_ptr.add(oct[6].org_idx as usize) },
+                                    unsafe { *work_budgets_ptr.add(oct[7].org_idx as usize) },
+                                ];
+                                let mut leg_ledgers = [mechanics::LaneWorkLedger::default(); 8];
+                                let (ah0, ab0, ao0) = qs.audited_leg_oct_stats();
+                                Mechanics::step_legged_3d_oct_bounds_audited_with_scratch_mode(
+                                    &mut lanes,
+                                    budgets8,
+                                    use_funded_target_slew,
+                                    &mut results,
+                                    &mut leg_ledgers,
+                                    qs,
+                                    use_quad,
+                                );
+                                let (ah1, ab1, ao1) = qs.audited_leg_oct_stats();
+                                audited_leg_oct_out[0] += ah1 - ah0;
+                                audited_leg_oct_out[1] += ab1 - ab0;
+                                audited_leg_oct_out[2] += ao1 - ao0;
+                                if track_strokes {
+                                    for k in 0..8 {
+                                        // SAFETY: `oct[k].org_idx < n_orgs_p1` are strictly distinct lanes.
+                                        unsafe {
+                                            let oi = oct[k].org_idx as usize;
+                                            *work_ledgers_ptr.add(oi) = leg_ledgers[k];
+                                            let wc = work_write_counts_ptr.add(oi);
+                                            *wc = (*wc).saturating_add(1);
+                                        }
+                                    }
+                                }
+                            } else {
+                                Mechanics::step_legged_3d_oct_bounds_prevalidated_with_scratch_mode(
+                                    &mut lanes,
+                                    &mut results,
+                                    qs,
+                                    use_quad,
+                                );
+                            }
                         }
                         let t1 = t0.map(|s| {
                             let now = std::time::Instant::now();
@@ -30747,6 +32085,8 @@ impl Life {
                                                 turn_bias: f64,
                                                 amb_flow: [f64; 3],
                                                 cross_r: f64,
+                                                org_idx: usize,
+                                                budget_j: f64,
                                                 sr: &mut StartRelChunkScratch,
                                                 dg: &mut [u64; 3],
                                                 chunk_spent: &mut i64,
@@ -30764,13 +32104,48 @@ impl Life {
                         if let Some((ref mut p, _)) = prof {
                             p.capture_lane_ns += cap_ns;
                         }
-                        let step_res = o.mechanics.step_3d_driven_cpg_bounds(
-                            &o.graph,
-                            &o.cpg.outputs,
-                            act_scale,
-                            turn_bias,
-                            &step_env,
-                        );
+                        let step_res = if audit_work_p5 {
+                            o.mechanics.prepare_cpg_targets_fast(
+                                &o.graph,
+                                o.nodes,
+                                &o.cpg.outputs,
+                                act_scale,
+                                turn_bias,
+                                budget_j,
+                                use_funded_target_slew,
+                                tick,
+                            );
+                            let (res, pel_ledger) =
+                                o.mechanics.step_3d_driven_cpg_bounds_transactional_opts(
+                                    &o.graph,
+                                    &o.cpg.outputs,
+                                    act_scale,
+                                    turn_bias,
+                                    &step_env,
+                                    2,
+                                    mechanics::N_SUB,
+                                    tick,
+                                    Some((budget_j, use_funded_target_slew)),
+                                    None,
+                                );
+                            // SAFETY: `org_idx < n_orgs_p1` is owned exclusively by this P1/P2 caller.
+                            if track_strokes {
+                                unsafe {
+                                    *work_ledgers_ptr.add(org_idx) = pel_ledger;
+                                    let wc = work_write_counts_ptr.add(org_idx);
+                                    *wc = (*wc).saturating_add(1);
+                                }
+                            }
+                            res
+                        } else {
+                            o.mechanics.step_3d_driven_cpg_bounds(
+                                &o.graph,
+                                &o.cpg.outputs,
+                                act_scale,
+                                turn_bias,
+                                &step_env,
+                            )
+                        };
                         let t1 = t0.map(|s| {
                             let now = std::time::Instant::now();
                             (now.saturating_duration_since(s).as_nanos() as u64, now)
@@ -30838,20 +32213,62 @@ impl Life {
                         if let Some((ref mut p, _)) = prof {
                             p.capture_lane_ns += cap_ns;
                         }
-                        let (res0, res1) = Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
-                            &mut o0.mechanics,
-                            &mut o1.mechanics,
-                            &o0.graph,
-                            &o1.graph,
-                            &o0.cpg.outputs,
-                            a.act,
-                            a.turn,
-                            &step_env0,
-                            &o1.cpg.outputs,
-                            b.act,
-                            b.turn,
-                            &step_env1,
-                        );
+                        let (res0, res1) = if audit_work_p5 {
+                            // SAFETY: `a.org_idx` and `b.org_idx` are distinct `< n_orgs_p1`.
+                            let pair_budgets = unsafe {
+                                [
+                                    *work_budgets_ptr.add(a.org_idx as usize),
+                                    *work_budgets_ptr.add(b.org_idx as usize),
+                                ]
+                            };
+                            let ((r0, r1), [l0, l1]) =
+                                Mechanics::step_3d_pelagic_pair_cpg_bounds_audited(
+                                    &mut o0.mechanics,
+                                    &mut o1.mechanics,
+                                    &o0.graph,
+                                    &o1.graph,
+                                    &o0.cpg.outputs,
+                                    a.act,
+                                    a.turn,
+                                    &step_env0,
+                                    &o1.cpg.outputs,
+                                    b.act,
+                                    b.turn,
+                                    &step_env1,
+                                    pair_budgets,
+                                    use_funded_target_slew,
+                                    tick,
+                                );
+                            if track_strokes {
+                                // SAFETY: `a.org_idx` and `b.org_idx` are distinct `< n_orgs_p1`.
+                                unsafe {
+                                    let ai = a.org_idx as usize;
+                                    let bi = b.org_idx as usize;
+                                    *work_ledgers_ptr.add(ai) = l0;
+                                    let wca = work_write_counts_ptr.add(ai);
+                                    *wca = (*wca).saturating_add(1);
+                                    *work_ledgers_ptr.add(bi) = l1;
+                                    let wcb = work_write_counts_ptr.add(bi);
+                                    *wcb = (*wcb).saturating_add(1);
+                                }
+                            }
+                            (r0, r1)
+                        } else {
+                            Mechanics::step_3d_pelagic_pair_cpg_bounds_prevalidated(
+                                &mut o0.mechanics,
+                                &mut o1.mechanics,
+                                &o0.graph,
+                                &o1.graph,
+                                &o0.cpg.outputs,
+                                a.act,
+                                a.turn,
+                                &step_env0,
+                                &o1.cpg.outputs,
+                                b.act,
+                                b.turn,
+                                &step_env1,
+                            )
+                        };
                         let t1 = t0.map(|s| {
                             let now = std::time::Instant::now();
                             (now.saturating_duration_since(s).as_nanos() as u64, now)
@@ -30906,6 +32323,7 @@ impl Life {
                                             q: &[GlobalPelagicJob; 4],
                                             sr: &mut StartRelChunkScratch,
                                             qs: &mut mechanics::QuadAvx2Scratch,
+                                            audited_quad_out: &mut [u64; 3],
                                             dg: &mut [u64; 3],
                                             chunk_spent: &mut i64,
                                             mut prof: Option<(&mut XpbdBreakdown, bool)>| -> bool {
@@ -30975,34 +32393,95 @@ impl Life {
                         if let Some((ref mut p, _)) = prof {
                             p.capture_lane_ns += cap_ns;
                         }
-                        let results = Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated_with_scratch_mode(
-                            &mut o0.mechanics,
-                            &mut o1.mechanics,
-                            &mut o2.mechanics,
-                            &mut o3.mechanics,
-                            &o0.graph,
-                            &o1.graph,
-                            &o2.graph,
-                            &o3.graph,
-                            &o0.cpg.outputs,
-                            q[0].act,
-                            q[0].turn,
-                            &step_env0,
-                            &o1.cpg.outputs,
-                            q[1].act,
-                            q[1].turn,
-                            &step_env1,
-                            &o2.cpg.outputs,
-                            q[2].act,
-                            q[2].turn,
-                            &step_env2,
-                            &o3.cpg.outputs,
-                            q[3].act,
-                            q[3].turn,
-                            &step_env3,
-                            qs,
-                            use_quad,
-                        );
+                        let results = if audit_work_p5 {
+                            let (ah0, ab0, ao0) = qs.audited_quad_stats();
+                            // SAFETY: `q[k].org_idx < n_orgs_p1` are strictly distinct lanes.
+                            let quad_budgets = unsafe {
+                                [
+                                    *work_budgets_ptr.add(q[0].org_idx as usize),
+                                    *work_budgets_ptr.add(q[1].org_idx as usize),
+                                    *work_budgets_ptr.add(q[2].org_idx as usize),
+                                    *work_budgets_ptr.add(q[3].org_idx as usize),
+                                ]
+                            };
+                            let (res, quad_ledgers) =
+                                Mechanics::step_3d_pelagic_quad_cpg_bounds_audited_with_scratch_mode(
+                                    &mut o0.mechanics,
+                                    &mut o1.mechanics,
+                                    &mut o2.mechanics,
+                                    &mut o3.mechanics,
+                                    &o0.graph,
+                                    &o1.graph,
+                                    &o2.graph,
+                                    &o3.graph,
+                                    &o0.cpg.outputs,
+                                    q[0].act,
+                                    q[0].turn,
+                                    &step_env0,
+                                    &o1.cpg.outputs,
+                                    q[1].act,
+                                    q[1].turn,
+                                    &step_env1,
+                                    &o2.cpg.outputs,
+                                    q[2].act,
+                                    q[2].turn,
+                                    &step_env2,
+                                    &o3.cpg.outputs,
+                                    q[3].act,
+                                    q[3].turn,
+                                    &step_env3,
+                                    quad_budgets,
+                                    use_funded_target_slew,
+                                    tick,
+                                    qs,
+                                    use_quad,
+                                );
+                            let (ah1, ab1, ao1) = qs.audited_quad_stats();
+                            audited_quad_out[0] += ah1 - ah0;
+                            audited_quad_out[1] += ab1 - ab0;
+                            audited_quad_out[2] += ao1 - ao0;
+                            if track_strokes {
+                                for k in 0..4 {
+                                    // SAFETY: `q[k].org_idx < n_orgs_p1` are strictly distinct lanes.
+                                    unsafe {
+                                        let oi = q[k].org_idx as usize;
+                                        *work_ledgers_ptr.add(oi) = quad_ledgers[k];
+                                        let wc = work_write_counts_ptr.add(oi);
+                                        *wc = (*wc).saturating_add(1);
+                                    }
+                                }
+                            }
+                            res
+                        } else {
+                            Mechanics::step_3d_pelagic_quad_cpg_bounds_prevalidated_with_scratch_mode(
+                                &mut o0.mechanics,
+                                &mut o1.mechanics,
+                                &mut o2.mechanics,
+                                &mut o3.mechanics,
+                                &o0.graph,
+                                &o1.graph,
+                                &o2.graph,
+                                &o3.graph,
+                                &o0.cpg.outputs,
+                                q[0].act,
+                                q[0].turn,
+                                &step_env0,
+                                &o1.cpg.outputs,
+                                q[1].act,
+                                q[1].turn,
+                                &step_env1,
+                                &o2.cpg.outputs,
+                                q[2].act,
+                                q[2].turn,
+                                &step_env2,
+                                &o3.cpg.outputs,
+                                q[3].act,
+                                q[3].turn,
+                                &step_env3,
+                                qs,
+                                use_quad,
+                            )
+                        };
                         let t1 = t0.map(|s| {
                             let now = std::time::Instant::now();
                             (now.saturating_duration_since(s).as_nanos() as u64, now)
@@ -31212,6 +32691,8 @@ impl Life {
                 chunk_out.land_mask = 0;
                 chunk_out.spent_uj = 0;
                 chunk_out.stroke_telem = StrokeChunkTelemetry::default();
+                chunk_out.audited_quad_deltas = [0; 3];
+                chunk_out.audited_leg_oct_deltas = [0; 3];
                 chunk_out.guard_deltas = [0; 3];
                 chunk_out.has_land = false;
                 chunk_out.has_zero_bio = false;
@@ -31509,12 +32990,18 @@ impl Life {
                                                 o.last_vz_ms = 0.0;
                                                 let c = usize::from(o.step_old_cell);
                                                 let env = &cells[c];
-                                                if !o.sessile_anchored && o.modal_sway.is_some() {
-                                                    o.modal_sway = None;
-                                                }
                                                 let on_wet_cell_p5 = env.elevation_m.is_finite()
                                                     && env.sea_level_m.is_finite()
                                                     && env.elevation_m < env.sea_level_m;
+                                                if o.modal_sway.is_some()
+                                                    && (!o.sessile_anchored
+                                                        || (use_phys_modal_p5
+                                                            && (!on_wet_cell_p5
+                                                                || o.land.is_some()
+                                                                || o.biomass <= 0)))
+                                                {
+                                                    o.modal_sway = None;
+                                                }
                                                 let mut pre_funded_anchored: Option<(FundedActuation, f64)> = None;
                                                 if o.sessile_anchored && on_wet_cell_p5 {
                                                     if use_phys_modal_p5 {
@@ -31532,17 +33019,26 @@ impl Life {
                                                     if track_eco_p5 {
                                                         holdfast_atomics[10].fetch_add(1, Ordering::Relaxed);
                                                     }
+                                                    let max_peel_force_n = if use_phys_modal_p5 && use_funded_target_slew {
+                                                        Some(
+                                                            pre_funded_anchored
+                                                                .map_or(0.0, |(_, dj)| dj.max(0.0) / HOLDFAST_PEEL_SEP_M),
+                                                        )
+                                                    } else {
+                                                        None
+                                                    };
                                                     if !o.holdfast_legacy_retention
                                                         && o.holdfast_bond_area_m2 == 0.0
                                                     {
                                                         if let Some(a_b) =
                                                             holdfast_hertz_formation_area_m2(o, env)
                                                                 .filter(|&a| {
-                                                                    holdfast_wet_load_ratio_for_area_mode(
+                                                                    holdfast_wet_load_ratio_for_area_mode_capped(
                                                                         o,
                                                                         env,
                                                                         a,
                                                                         use_phys_modal_p5,
+                                                                        max_peel_force_n,
                                                                     )
                                                                     .is_some_and(|(f_max, ratio)| {
                                                                         f_max > 0.0 && ratio <= 1.0
@@ -31564,10 +33060,11 @@ impl Life {
                                                             holdfast_atomics[11].fetch_add(1, Ordering::Relaxed);
                                                         }
                                                         release_organism_anchor(o);
-                                                    } else if !holdfast_wet_load_ratio_mode(
+                                                    } else if !holdfast_wet_load_ratio_mode_capped(
                                                         o,
                                                         env,
                                                         use_phys_modal_p5,
+                                                        max_peel_force_n,
                                                     )
                                                         .is_some_and(|(f_max, ratio)| {
                                                             f_max > 0.0 && ratio <= 1.0
@@ -31654,8 +33151,8 @@ impl Life {
                                         o.cpg.step_intero(drive, turn, 0.0, DT);
                                         (nr, mg)
                                     };
-                                    let (funded, escrow_delta_uj) = if disable_actuators || actuator_mask.is_suppressed(o.id) {
-                                        (FundedActuation::zero(), 0.0)
+                                    let (funded, escrow_before, escrow_after) = if disable_actuators || actuator_mask.is_suppressed(o.id) {
+                                        (FundedActuation::zero(), 0.0, 0.0)
                                     } else if use_prepaid_escrow_p5 {
                                         pass1_fund_prepaid_escrow(o, muscle_gain, n_act)
                                     } else {
@@ -31668,6 +33165,7 @@ impl Life {
                                                 o.atp_uj,
                                             ),
                                             0.0,
+                                            0.0,
                                         )
                                     };
                                     o.atp_uj -= funded.paid_uj;
@@ -31676,9 +33174,14 @@ impl Life {
                                     }
                                     chunk_spent += funded.paid_uj;
                                     o.force = funded.funded_amp;
-                                    let debited_j = if (use_funded_target_slew || track_strokes) && funded.funded_amp > 0.0 {
-                                        let uj = (funded.paid_uj as f64) + escrow_delta_uj;
-                                        uj.max(0.0) * 1.0e-6
+                                    let debited_j = if use_funded_target_slew || track_strokes {
+                                        compute_prepaid_tick_debit_j(
+                                            funded.funded_amp,
+                                            funded.paid_uj,
+                                            use_prepaid_escrow_p5,
+                                            escrow_before,
+                                            escrow_after,
+                                        )
                                     } else {
                                         0.0
                                     };
@@ -31817,8 +33320,17 @@ impl Life {
                                 };
                                 let global_idx = (base_org_idx + idx) as u32;
                                 if let Some(quad_opt) = legged_info {
-                                    if track_strokes && funded.funded_amp > 0.0 {
-                                        chunk_stroke_telem.work_unaudited_ticks += 1;
+                                    if audit_work_p5 {
+                                        // SAFETY: `global_idx < n_orgs_p1` is owned exclusively by this chunk slot.
+                                        unsafe {
+                                            if track_strokes {
+                                                *work_funded_flags_ptr.add(global_idx as usize) =
+                                                    u8::from(funded.funded_amp > 0.0);
+                                                *work_expected_flags_ptr.add(global_idx as usize) = 1u8;
+                                            }
+                                            *work_budgets_ptr.add(global_idx as usize) =
+                                                surviving_j;
+                                        }
                                     }
                                     let phase = o.cpg.phase;
                                     let amp = funded.drive_amp.clamp(0.0, 1.0);
@@ -31848,41 +33360,36 @@ impl Life {
                                         0.78,
                                         9.81,
                                         amb_flow,
+                                        global_idx as usize,
+                                        surviving_j,
                                         start_rel,
                                         &mut dg,
                                         &mut chunk_spent,
                                         if prof_xpbd { Some((&mut *chunk_prof, false)) } else { None },
                                     );
                                 } else {
-                                    let budget_clamped = if use_funded_target_slew || track_strokes {
-                                        pass1_prepare_and_audit_targets_cold(
-                                            o,
-                                            n_act,
-                                            act_scale,
-                                            turn_bias,
-                                            surviving_j,
-                                            use_funded_target_slew,
-                                            track_strokes,
-                                            funded.funded_amp,
-                                            chunk_stroke_telem,
-                                        )
-                                    } else {
-                                        false
-                                    };
+                                    if audit_work_p5 {
+                                        // SAFETY: `global_idx < n_orgs_p1` is owned exclusively by this chunk slot.
+                                        unsafe {
+                                            if track_strokes {
+                                                *work_funded_flags_ptr.add(global_idx as usize) =
+                                                    u8::from(funded.funded_amp > 0.0);
+                                                *work_expected_flags_ptr.add(global_idx as usize) = 1u8;
+                                            }
+                                            *work_budgets_ptr.add(global_idx as usize) =
+                                                surviving_j;
+                                        }
+                                    }
                                     if pairing_enabled {
-                                        let pair_opt = if budget_clamped {
-                                            None
-                                        } else {
-                                            o.mechanics.single_medium_pair_keys_prefloored(
-                                                &o.graph,
-                                                n_act,
-                                                env.elevation_m,
-                                                env.sea_level_m,
-                                                if submerged_cell { 0.0 } else { 0.78 },
-                                                9.81,
-                                                wet_scan,
-                                            )
-                                        };
+                                        let pair_opt = o.mechanics.single_medium_pair_keys_prefloored(
+                                            &o.graph,
+                                            n_act,
+                                            env.elevation_m,
+                                            env.sea_level_m,
+                                            if submerged_cell { 0.0 } else { 0.78 },
+                                            9.81,
+                                            wet_scan,
+                                        );
                                         if let Some(td) = t_disp0 {
                                             chunk_prof.p1_prep_dispatch_ns += td.elapsed().as_nanos() as u64;
                                         }
@@ -31904,6 +33411,8 @@ impl Life {
                                             turn_bias,
                                             amb_flow,
                                             1.5,
+                                            global_idx as usize,
+                                            surviving_j,
                                             start_rel,
                                             &mut dg,
                                             &mut chunk_spent,
@@ -31921,6 +33430,8 @@ impl Life {
                                             turn_bias,
                                             amb_flow,
                                             1.5,
+                                            global_idx as usize,
+                                            surviving_j,
                                             start_rel,
                                             &mut dg,
                                             &mut chunk_spent,
@@ -32007,6 +33518,12 @@ impl Life {
                                         [pred_start_off..pred_start_off + pred_start_n]
                                         .copy_from_slice(&o.mechanics.pos[..pred_start_n]);
                                 }
+                                if audit_work_p5 && track_strokes {
+                                    // SAFETY: `base_org_idx + idx < n_orgs_p1` is owned exclusively by this chunk slot.
+                                    unsafe {
+                                        *work_expected_flags_ptr.add(base_org_idx + idx) = 1u8;
+                                    }
+                                }
                                 has_crossed |= run_scalar_nonlegged(
                                     o,
                                     c,
@@ -32015,6 +33532,8 @@ impl Life {
                                     0.0,
                                     amb_flow,
                                     2.0,
+                                    base_org_idx + idx,
+                                    0.0,
                                     start_rel,
                                     &mut dg,
                                     &mut chunk_spent,
@@ -32926,6 +34445,7 @@ impl Life {
                                                                         p1_pred_opt,
                                                                         start_rel,
                                                                         quad_scratch,
+                                                                        &mut chunk_out.audited_leg_oct_deltas,
                                                                         &mut dg,
                                                                         &mut chunk_spent,
                                                                         prof_arg,
@@ -32991,6 +34511,7 @@ impl Life {
                                                                             &local_pel_buckets.jobs[bi],
                                                                             start_rel,
                                                                             quad_scratch,
+                                                                            &mut chunk_out.audited_quad_deltas,
                                                                             &mut dg,
                                                                             &mut chunk_spent,
                                                                             prof_arg,
@@ -33186,7 +34707,7 @@ impl Life {
                                 org_base.get_mut(oct[7].org_idx as usize),
                             ]
                         };
-                        acc.crossed |= run_legged_oct(orgs8, oct, None, start_rel, quad_scratch, dg, chunk_spent, prof_arg);
+                        acc.crossed |= run_legged_oct(orgs8, oct, None, start_rel, quad_scratch, &mut acc.audited_leg_oct_deltas, dg, chunk_spent, prof_arg);
                         for k in 0..8 {
                             done_orgs[k] = oct[k].org_idx;
                         }
@@ -33208,7 +34729,16 @@ impl Life {
                                 org_base.get_mut(q[3].org_idx as usize),
                             )
                         };
-                        acc.crossed |= run_pelagic_quad([o0, o1, o2, o3], q, start_rel, quad_scratch, dg, chunk_spent, prof_arg);
+                        acc.crossed |= run_pelagic_quad(
+                            [o0, o1, o2, o3],
+                            q,
+                            start_rel,
+                            quad_scratch,
+                            &mut acc.audited_quad_deltas,
+                            dg,
+                            chunk_spent,
+                            prof_arg,
+                        );
                         for k in 0..4 {
                             done_orgs[k] = q[k].org_idx;
                         }
@@ -33290,9 +34820,15 @@ impl Life {
                         debug_assert!((a.org_idx as usize) < n_orgs_p5);
                         let oa = unsafe { org_base.get_mut(a.org_idx as usize) };
                         let ca = usize::from(oa.step_old_cell);
+                        let budget_j = if audit_work_p5 {
+                            // SAFETY: `a.org_idx < n_orgs_p1` was populated during Pass 1.
+                            unsafe { *work_budgets_ptr.add(a.org_idx as usize) }
+                        } else {
+                            0.0
+                        };
                         acc.crossed |= run_scalar_legged(
                             oa, ca, &cells[ca], a.phase, a.amp, 0.78, 9.81,
-                            [0.0; 3], start_rel, dg, chunk_spent, prof_arg,
+                            [0.0; 3], a.org_idx as usize, budget_j, start_rel, dg, chunk_spent, prof_arg,
                         );
                         done_orgs[0] = a.org_idx;
                         done_len = 1;
@@ -33302,9 +34838,15 @@ impl Life {
                         debug_assert!((a.org_idx as usize) < n_orgs_p5);
                         let oa = unsafe { org_base.get_mut(a.org_idx as usize) };
                         let ca = usize::from(oa.step_old_cell);
+                        let budget_j = if audit_work_p5 {
+                            // SAFETY: `a.org_idx < n_orgs_p1` was populated during Pass 1.
+                            unsafe { *work_budgets_ptr.add(a.org_idx as usize) }
+                        } else {
+                            0.0
+                        };
                         acc.crossed |= run_scalar_nonlegged(
                             oa, ca, &cells[ca], a.act, a.turn, a.flow, 1.5,
-                            start_rel, dg, chunk_spent, prof_arg,
+                            a.org_idx as usize, budget_j, start_rel, dg, chunk_spent, prof_arg,
                         );
                         done_orgs[0] = a.org_idx;
                         done_len = 1;
@@ -33450,6 +34992,8 @@ impl Life {
                     stroke_work_debited_j_sum: 0.0,
                     stroke_work_pos_j_sum: 0.0,
                     stroke_work_max_excess_j: 0.0,
+                    audited_quad_deltas: [0; 3],
+                    audited_leg_oct_deltas: [0; 3],
                 };
 
                 if fuse_bk_epoch {
@@ -35621,6 +37165,12 @@ impl Life {
                         *stroke_work_max_excess_ref = merge_state.stroke_work_max_excess_j;
                     }
                 }
+                *stroke_audited_quad_hits_ref += merge_state.audited_quad_deltas[0];
+                *stroke_audited_quad_budget_fb_ref += merge_state.audited_quad_deltas[1];
+                *stroke_audited_quad_other_fb_ref += merge_state.audited_quad_deltas[2];
+                *stroke_audited_leg_oct_hits_ref += merge_state.audited_leg_oct_deltas[0];
+                *stroke_audited_leg_oct_budget_fb_ref += merge_state.audited_leg_oct_deltas[1];
+                *stroke_audited_leg_oct_other_fb_ref += merge_state.audited_leg_oct_deltas[2];
                 *guard_entries_ref += merge_state.guard_deltas[0];
                 *clamp_count_ref += merge_state.guard_deltas[1];
                 *nonfinite_rec_ref += merge_state.guard_deltas[2];
@@ -35641,6 +37191,12 @@ impl Life {
                     *guard_entries_ref += acc.guard_deltas[0];
                     *clamp_count_ref += acc.guard_deltas[1];
                     *nonfinite_rec_ref += acc.guard_deltas[2];
+                    *stroke_audited_quad_hits_ref += acc.audited_quad_deltas[0];
+                    *stroke_audited_quad_budget_fb_ref += acc.audited_quad_deltas[1];
+                    *stroke_audited_quad_other_fb_ref += acc.audited_quad_deltas[2];
+                    *stroke_audited_leg_oct_hits_ref += acc.audited_leg_oct_deltas[0];
+                    *stroke_audited_leg_oct_budget_fb_ref += acc.audited_leg_oct_deltas[1];
+                    *stroke_audited_leg_oct_other_fb_ref += acc.audited_leg_oct_deltas[2];
                     local_any_crossed_p2 |= acc.crossed;
                     if diag_p1 {
                         if w_i < 16 {
@@ -35661,6 +37217,12 @@ impl Life {
                         *guard_entries_ref += acc.guard_deltas[0];
                         *clamp_count_ref += acc.guard_deltas[1];
                         *nonfinite_rec_ref += acc.guard_deltas[2];
+                        *stroke_audited_quad_hits_ref += acc.audited_quad_deltas[0];
+                        *stroke_audited_quad_budget_fb_ref += acc.audited_quad_deltas[1];
+                        *stroke_audited_quad_other_fb_ref += acc.audited_quad_deltas[2];
+                        *stroke_audited_leg_oct_hits_ref += acc.audited_leg_oct_deltas[0];
+                        *stroke_audited_leg_oct_budget_fb_ref += acc.audited_leg_oct_deltas[1];
+                        *stroke_audited_leg_oct_other_fb_ref += acc.audited_leg_oct_deltas[2];
                         local_any_crossed_p2 |= acc.crossed;
                         if diag_p1 {
                             if w_i < 16 {
@@ -35672,6 +37234,23 @@ impl Life {
                         }
                     }
                 }
+            }
+            if track_strokes && audit_work_p5 {
+                reduce_p5_work_ledgers(
+                    &p5_work_ledgers,
+                    &p5_work_funded_flags,
+                    &p5_work_expected_flags,
+                    &p5_work_write_counts,
+                    stroke_work_audited_ref,
+                    stroke_work_funded_audited_ref,
+                    stroke_work_unaudited_ref,
+                    stroke_work_nonfinite_ref,
+                    stroke_work_zero_budget_ref,
+                    stroke_work_violations_ref,
+                    stroke_work_debited_j_ref,
+                    stroke_work_pos_j_ref,
+                    stroke_work_max_excess_ref,
+                );
             }
             if diag_p1 {
                 self.profile_p1_diag.p2_last_finish_ns += tick_max_p2_ns;
@@ -36150,6 +37729,11 @@ impl Life {
             self.scratch_p1_em = p1_em;
             self.scratch_dirty_opt_cells = dirty_opt_cells;
             self.scratch_dirty_em_cells = dirty_em_cells;
+            self.scratch_p5_work_ledgers = p5_work_ledgers;
+            self.scratch_p5_work_funded_flags = p5_work_funded_flags;
+            self.scratch_p5_work_expected_flags = p5_work_expected_flags;
+            self.scratch_p5_work_write_counts = p5_work_write_counts;
+            self.scratch_p5_work_budgets = p5_work_budgets;
             self.scratch_p5_leg_all = leg_all;
             self.scratch_p5_pel_all = pel_all;
             self.scratch_p5_leg_octs = leg_octs;
@@ -36404,6 +37988,8 @@ impl Life {
                         .map(|s| s.cell)
                 });
                 let land_wx = first_land_cell.and_then(&mut land_weather_for_cell);
+                let use_funded_slew_land = self.use_funded_target_slew;
+                let track_strokes_land = self.track_stroke_telemetry;
                 for &(base, mut mask) in &land_chunks {
                     while mask != 0 {
                         let tz = mask.trailing_zeros() as usize;
@@ -36412,12 +37998,12 @@ impl Life {
                         let org_suppressed = self.disable_actuator_strokes_diag
                             || self.actuator_mask_diag.is_suppressed(o.id);
                         let old_bio = o.biomass;
-                        let (mut cause, spent, oxidized, state_disp, state_temp, strain_val, gait_phase) = {
+                        let (mut cause, spent, oxidized, gait_paid_uj, state_disp, state_temp, strain_val, gait_phase) = {
                             let Some(state) = &mut o.land else { continue };
                             if let Some((rain, runoff, area, temp_k)) = land_wx {
                                 state.weather(rain, runoff, area, temp_k);
                             }
-                            let (c, s, ox) = state.step_with_options(
+                            let (c, s, ox, g_paid) = state.step_with_options_gait_paid(
                                 &mut o.biomass,
                                 &mut o.atp_uj,
                                 &o.expr,
@@ -36428,6 +38014,7 @@ impl Life {
                                 c,
                                 s,
                                 ox,
+                                g_paid,
                                 state.displacement_m,
                                 state.temperature_k,
                                 (state.gait.separation_m / state.gait.length_m) - 1.0,
@@ -36468,17 +38055,27 @@ impl Life {
                         o.strain = strain_val;
                         // Keep the 3D articulated walking limbs live in `o.mechanics` for rendering/inspection
                         // without altering `LandState`'s exact analytical water-loss trajectory.
+                        let mut land_expected_dispatch = false;
+                        let mut land_write_count: u8 = 0;
+                        let mut land_ledger_opt: Option<(mechanics::LaneWorkLedger, bool, bool, i64)> = None;
                         if o.mechanics.pos.len() >= 5 {
                             let cell_env = &cells[o.cell % CELLS];
                             let gz = cell_env.elevation_m;
                             if gz.is_finite() {
                                 let _xpbd = tracing::trace_span!("xpbd").entered();
-                                let amp = if org_suppressed {
+                                let gait_budget_j = (gait_paid_uj.max(0) as f64) * 1.0e-6;
+                                let amp = if org_suppressed
+                                    || (use_funded_slew_land && gait_paid_uj <= 0)
+                                {
                                     0.0
                                 } else {
                                     (2.0 * o.expr.muscle).min(1.0)
                                 };
                                 let n_act = o.mechanics.pos.len().min(o.graph.nodes.len()).min(MAX_NODES);
+                                let audit_land = use_funded_slew_land || track_strokes_land;
+                                if audit_land {
+                                    land_expected_dispatch = true;
+                                }
                                 if mechanics::has_active_webs(&o.graph, n_act) {
                                     let land_env = StepEnv {
                                         water: MediumProps {
@@ -36497,13 +38094,56 @@ impl Life {
                                         current: [0.0; 3],
                                         wind: [0.0; 3],
                                     };
-                                    let mut acts = [0.0f64; MAX_NODES];
-                                    for k in 0..n_act {
-                                        acts[k] = (amp * libm::sin(gait_phase + 0.7 * k as f64))
-                                            .clamp(-1.0, 1.0);
+                                    if audit_land {
+                                        let mut cpg_l = [0.0f64; 8];
+                                        for k in 0..8 {
+                                            cpg_l[k] = libm::sin(gait_phase + 0.7 * k as f64);
+                                        }
+                                        let (_, ledger_l) =
+                                            o.mechanics.step_3d_driven_cpg_bounds_transactional(
+                                                &o.graph,
+                                                &cpg_l,
+                                                amp,
+                                                0.0,
+                                                &land_env,
+                                                gait_budget_j,
+                                                use_funded_slew_land,
+                                            );
+                                        land_write_count = land_write_count.saturating_add(1);
+                                        land_ledger_opt = Some((
+                                            ledger_l,
+                                            !org_suppressed && gait_paid_uj > 0,
+                                            !org_suppressed && o.expr.muscle > 0.02,
+                                            gait_paid_uj,
+                                        ));
+                                    } else {
+                                        let mut acts = [0.0f64; MAX_NODES];
+                                        for k in 0..n_act {
+                                            acts[k] = (amp * libm::sin(gait_phase + 0.7 * k as f64))
+                                                .clamp(-1.0, 1.0);
+                                        }
+                                        o.mechanics
+                                            .step_3d_driven(&o.graph, &acts[..n_act], 0.0, &land_env);
                                     }
-                                    o.mechanics
-                                        .step_3d_driven(&o.graph, &acts[..n_act], 0.0, &land_env);
+                                } else if audit_land {
+                                    let (_, ledger_l) = o.mechanics.step_legged_3d_bounds_audited(
+                                        &o.graph,
+                                        gait_phase,
+                                        amp,
+                                        0.8,
+                                        9.81,
+                                        gz,
+                                        gait_budget_j,
+                                        use_funded_slew_land,
+                                        None,
+                                    );
+                                    land_write_count = land_write_count.saturating_add(1);
+                                    land_ledger_opt = Some((
+                                        ledger_l,
+                                        !org_suppressed && gait_paid_uj > 0,
+                                        !org_suppressed && o.expr.muscle > 0.02,
+                                        gait_paid_uj,
+                                    ));
                                 } else {
                                     o.mechanics
                                         .step_legged_3d(&o.graph, gait_phase, amp, 0.8, 9.81, gz);
@@ -36560,6 +38200,55 @@ impl Life {
                             o.atp_uj = 0;
                             o.biomass = 0;
                             land_dead = true;
+                        }
+                        if track_strokes_land {
+                            if let Some((l, is_funded, gait_cmd, gait_paid)) = land_ledger_opt {
+                                if gait_cmd {
+                                    self.stroke_cmd_ticks += 1;
+                                }
+                                if is_funded {
+                                    self.stroke_funded_ticks += 1;
+                                    self.stroke_fresh_paid_ticks += 1;
+                                    self.stroke_fresh_paid_uj += gait_paid.max(0) as u64;
+                                }
+                                if !land_expected_dispatch {
+                                    self.stroke_work_closure_violations += 1;
+                                } else if land_write_count == 0 || !l.audited {
+                                    self.stroke_work_unaudited_ticks += 1;
+                                    self.stroke_work_closure_violations += 1;
+                                } else {
+                                    if land_write_count > 1 {
+                                        self.stroke_work_closure_violations += 1;
+                                    }
+                                    self.stroke_work_audited_ticks += 1;
+                                    if is_funded {
+                                        self.stroke_work_funded_audited_ticks += 1;
+                                    }
+                                    self.stroke_work_debited_j_sum += l.budget_j;
+                                    if l.nonfinite || !l.act_work_pos_j.is_finite() {
+                                        self.stroke_work_nonfinite_ticks += 1;
+                                        self.stroke_work_closure_violations += 1;
+                                    } else {
+                                        let aw = l.act_work_pos_j;
+                                        self.stroke_work_pos_j_sum += aw;
+                                        let excess = (aw - l.budget_j).max(0.0);
+                                        if excess > self.stroke_work_max_excess_j {
+                                            self.stroke_work_max_excess_j = excess;
+                                        }
+                                        if l.budget_j <= 1e-18 && aw > 1e-12 {
+                                            self.stroke_work_zero_budget_ticks += 1;
+                                            self.stroke_work_closure_violations += 1;
+                                        } else if aw > l.budget_j * (1.0 + 1e-9) + 1e-12 {
+                                            self.stroke_work_closure_violations += 1;
+                                        }
+                                    }
+                                }
+                            } else if land_expected_dispatch || land_write_count != 0 {
+                                if land_expected_dispatch {
+                                    self.stroke_work_unaudited_ticks += 1;
+                                }
+                                self.stroke_work_closure_violations += 1;
+                            }
                         }
                     }
                 }
@@ -40615,6 +42304,7 @@ impl Life {
                 if let Ok((_, lost, remap)) = self.organisms[b].sever_limb_with_map(v_hit, ledger) {
                     severed_umol = lost;
                     sever_remap = Some(remap);
+                    self.canopy_cache_valid = false;
                     if self.track_ecology_ledger && lost > 0 {
                         self.last_step_external_losses
                             .push((self.organisms[b].id, lost));
@@ -42139,6 +43829,7 @@ impl Life {
                                         self.organisms[b].sever_limb_with_loss(v_hit, ledger)
                                     {
                                         severed_umol = lost;
+                                        self.canopy_cache_valid = false;
                                         if self.track_ecology_ledger && lost > 0 {
                                             self.last_step_external_losses
                                                 .push((self.organisms[b].id, lost));
@@ -46262,6 +47953,8 @@ impl Life {
                                 if r > 0 {
                                     let sync_prelift = self.use_swept_contact_predation
                                         || self.use_non_interpenetrating_birth;
+                                    let use_phys_modal_stump = self.use_physical_modal_admission;
+                                    let track_eco_stump = self.track_ecology_ledger;
                                     let o = &mut self.organisms[i];
                                     o.nodes = built_after.min(o.graph.nodes.len());
                                     let bio_spent = (bio_before_reg - o.biomass).max(0);
@@ -46273,6 +47966,17 @@ impl Life {
                                         o.refresh_biomech_cache();
                                     }
                                     enforce_anchored_bed_seating(o, &env, true);
+                                    if use_phys_modal_stump {
+                                        let (_, modal_lost_stump) = reconcile_existing_modal_sway(
+                                            o,
+                                            c,
+                                            &env,
+                                            true,
+                                        );
+                                        if modal_lost_stump && track_eco_stump {
+                                            self.modal_conv_diag.modal_lost += 1;
+                                        }
+                                    }
                                     self.regeneration_events += r as u64;
                                     grew_nodes = true;
                                     canopy_dirty_after_rad = true;
@@ -46569,6 +48273,8 @@ impl Life {
                             if r > 0 {
                                 let sync_prelift =
                                     self.use_swept_contact_predation || self.use_non_interpenetrating_birth;
+                                let use_phys_modal_stump = self.use_physical_modal_admission;
+                                let track_eco_stump = self.track_ecology_ledger;
                                 let o = &mut self.organisms[i];
                                 o.nodes = built_after.min(o.graph.nodes.len());
                                 let bio_spent = (bio_before_reg - o.biomass).max(0);
@@ -46580,6 +48286,17 @@ impl Life {
                                     o.refresh_biomech_cache();
                                 }
                                 enforce_anchored_bed_seating(o, &env, true);
+                                if use_phys_modal_stump {
+                                    let (_, modal_lost_stump) = reconcile_existing_modal_sway(
+                                        o,
+                                        c,
+                                        &env,
+                                        true,
+                                    );
+                                    if modal_lost_stump && track_eco_stump {
+                                        self.modal_conv_diag.modal_lost += 1;
+                                    }
+                                }
                                 self.regeneration_events += r as u64;
                                 grew_nodes = true;
                                 canopy_dirty_after_rad = true;
@@ -46762,20 +48479,22 @@ impl Life {
                 let _l2 = tracing::trace_span!("l2_somatic_dev").entered();
                 let track_stages = self.track_ecology_ledger;
                 let use_senescence_sg = self.use_age_expenditure_senescence;
+                let use_phys_modal_sg = self.use_physical_modal_admission;
                 let sync_new_multi =
                     self.use_swept_contact_predation || self.use_non_interpenetrating_birth;
-                let chunk_outs: Vec<(i64, usize, Vec<(usize, LifecycleStageEvent)>)> = self
+                let chunk_outs: Vec<(i64, usize, u64, Vec<(usize, LifecycleStageEvent)>)> = self
                     .organisms
                     .par_chunks_mut(PAR_CHUNK)
                     .zip(simple_grow_eligible.par_chunks(PAR_CHUNK))
                     .enumerate()
                     .map(|(ci, (org_chunk, elig_chunk))| {
                         if !elig_chunk.iter().any(|&e| e) {
-                            return (0, 0, Vec::new());
+                            return (0, 0, 0, Vec::new());
                         }
                         let base = ci * PAR_CHUNK;
                         let mut spent = 0i64;
                         let mut grown = 0usize;
+                        let mut modal_lost_chunk = 0u64;
                         let mut stages = Vec::new();
                         for (off, (o, &elig)) in
                             org_chunk.iter_mut().zip(elig_chunk.iter()).enumerate()
@@ -46793,6 +48512,13 @@ impl Life {
                                 o.refresh_biomech_cache();
                             }
                             enforce_anchored_bed_seating(o, &env, true);
+                            if use_phys_modal_sg {
+                                let (_, ml) =
+                                    reconcile_existing_modal_sway(o, c, &env, true);
+                                if ml {
+                                    modal_lost_chunk += 1;
+                                }
+                            }
                             o.atp_uj -= SYNTHESIS_COST_UJ;
                             if use_senescence_sg {
                                 o.charge_senescence_expenditure(SYNTHESIS_COST_UJ);
@@ -46803,12 +48529,15 @@ impl Life {
                                 stages.push((base + off, capture_lifecycle_stage_event(o)));
                             }
                         }
-                        (spent, grown, stages)
+                        (spent, grown, modal_lost_chunk, stages)
                     })
                     .collect();
-                for (spent, grown, mut stages) in chunk_outs {
-                    if grown > 0 {
+                for (spent, grown, modal_lost_chunk, mut stages) in chunk_outs {
+                    if grown > 0 || modal_lost_chunk > 0 {
                         canopy_dirty_after_rad = true;
+                    }
+                    if track_stages && modal_lost_chunk > 0 {
+                        self.modal_conv_diag.modal_lost += modal_lost_chunk;
                     }
                     self.spent_uj += i128::from(spent);
                     if track_stages && !stages.is_empty() {
@@ -48293,7 +50022,29 @@ impl Life {
         // Fertility-preserving benthic holdfast modal representation: mature non-motile shelf
         // autotrophs expressing holdfast adhesion attach an eigenmode sway solver (`modal_sway`)
         // while remaining full reproducing organisms (zero sterilization sink, zero mass/ATP shift).
-        if tick % 64 == 0 {
+        // Synchronize existing modal_sway representations on 32-tick cadence without altering
+        // 64-tick new modal admission cadence.
+        if self.use_physical_modal_admission && tick % 32 == 0 && tick % 64 != 0 {
+            let track_eco = self.track_ecology_ledger;
+            let mut modal_lost_32 = 0u64;
+            for o in &mut self.organisms {
+                if o.modal_sway.is_some() {
+                    let c = o.cell % CELLS;
+                    let env = cells[c];
+                    let (changed, lost) =
+                        reconcile_existing_modal_sway(o, c, &env, true);
+                    if changed {
+                        canopy_dirty_after_rad = true;
+                    }
+                    if lost {
+                        modal_lost_32 += 1;
+                    }
+                }
+            }
+            if track_eco && modal_lost_32 > 0 {
+                self.modal_conv_diag.modal_lost += modal_lost_32;
+            }
+        } else if tick % 64 == 0 {
             let mut active_sway = self
                 .organisms
                 .iter()
@@ -48305,57 +50056,16 @@ impl Life {
             for o in &mut self.organisms {
                 let c = o.cell % CELLS;
                 let env = cells[c];
-                if let Some(flora) = o.modal_sway.as_deref() {
-                    let drop_existing = !o.sessile_anchored
-                        || env.elevation_m >= env.sea_level_m
-                        || o.land.is_some()
-                        || o.biomass <= 0
-                        || (use_phys_modal
-                            && (o.nodes < 3
-                                || !o.holdfast_bond_area_m2.is_finite()
-                                || o.holdfast_bond_area_m2 <= 0.0));
-                    if drop_existing {
-                        o.modal_sway = None;
+                if o.modal_sway.is_some() {
+                    let (changed, lost) =
+                        reconcile_existing_modal_sway(o, c, &env, use_phys_modal);
+                    if changed {
                         canopy_dirty_after_rad = true;
+                    }
+                    if lost {
                         active_sway = active_sway.saturating_sub(1);
                         if track_eco {
                             mdiag.modal_lost += 1;
-                        }
-                    } else if use_phys_modal
-                        && (flora.built_node_count() != o.nodes
-                            || flora.geom_sig()
-                                != modal::modal_geom_sig(
-                                    &o.graph,
-                                    o.nodes,
-                                    o.live_density_kg_m3(),
-                                ))
-                    {
-                        let flora_id = flora.id;
-                        let anchor_pos = [o.position[0], o.position[1], env.elevation_m];
-                        if let Some(mut rebuilt) = ModalFlora::from_graph_built(
-                            flora_id,
-                            c as u16,
-                            anchor_pos,
-                            &o.graph,
-                            o.nodes,
-                            o.live_density_kg_m3(),
-                            1.2e3,
-                            0,
-                            true,
-                        ) {
-                            rebuilt.pigment_nm = o.genome.pigment_nm;
-                            rebuilt.photo_expr = o.expr.photo.clamp(0.0, 1.0);
-                            rebuilt.cuticle = o.expr.cuticle;
-                            rebuilt.project_state_from(flora);
-                            o.modal_sway = Some(Box::new(rebuilt));
-                            canopy_dirty_after_rad = true;
-                        } else {
-                            o.modal_sway = None;
-                            canopy_dirty_after_rad = true;
-                            active_sway = active_sway.saturating_sub(1);
-                            if track_eco {
-                                mdiag.modal_lost += 1;
-                            }
                         }
                     }
                     continue;
@@ -48375,6 +50085,48 @@ impl Life {
                 if active_sway >= 256 {
                     if track_eco {
                         mdiag.rej_active_cap += 1;
+                        let elig_at_cap = if o.nodes < 3 {
+                            false
+                        } else if use_phys_modal {
+                            o.holdfast_bond_area_m2.is_finite()
+                                && o.holdfast_bond_area_m2 > 0.0
+                        } else {
+                            let u2 = env.current_uv[0] * env.current_uv[0]
+                                + env.current_uv[1] * env.current_uv[1];
+                            let base_ok = o.expr.muscle < 0.025
+                                && o.expr.photo >= 0.35
+                                && (o.position[2] - env.elevation_m) <= 0.15
+                                && u2 >= 4.0e-4;
+                            if base_ok {
+                                let canopy_atten_opt_mr =
+                                    if (p2_eps > 0.0 || self.enable_f2_same_layer_par)
+                                        && self.scratch_canopy_atten.is_ready()
+                                    {
+                                        Some(&self.scratch_canopy_atten)
+                                    } else {
+                                        None
+                                    };
+                                let local_par = local_irradiance_3d_canopy_quad(
+                                    c,
+                                    o.position,
+                                    cells,
+                                    &par_col,
+                                    &par_grad,
+                                    &tau_col,
+                                    &tau_grad,
+                                    Some(&self.scratch_col_tau_bins),
+                                    canopy_atten_opt_mr,
+                                    p2_eps,
+                                );
+                                local_par >= 0.25
+                            } else {
+                                false
+                            }
+                        };
+                        if elig_at_cap {
+                            mdiag.rej_active_cap_eligible += 1;
+                            self.modal_conv_diag.unique_cap_rej_ids.insert(o.id);
+                        }
                     }
                     continue;
                 }
@@ -48505,6 +50257,9 @@ impl Life {
                 self.modal_conv_diag.modal_lost += mdiag.modal_lost;
                 self.modal_conv_diag.anchored_cand_checks += mdiag.anchored_cand_checks;
                 self.modal_conv_diag.rej_active_cap += mdiag.rej_active_cap;
+                self.modal_conv_diag.rej_active_cap_eligible += mdiag.rej_active_cap_eligible;
+                self.modal_conv_diag.rej_active_cap_unique_orgs =
+                    self.modal_conv_diag.unique_cap_rej_ids.len() as u64;
                 self.modal_conv_diag.rej_nodes_lt_3 += mdiag.rej_nodes_lt_3;
                 self.modal_conv_diag.rej_muscle_ge_0025 += mdiag.rej_muscle_ge_0025;
                 self.modal_conv_diag.rej_photo_lt_035 += mdiag.rej_photo_lt_035;
@@ -72824,6 +74579,94 @@ mod competition_tests {
     }
 
     #[test]
+    fn sever_limb_with_map_ledger_error_leaves_graph_and_mechanics_unmutated() {
+        let mut led = inventory();
+        let g = development::anguilliform_swimmer_fixture();
+        let n_len = development::develop(&g, 1.0, 0.0).nodes.len();
+        assert!(n_len >= 6);
+        let m = Reaction::Photosynthesis
+            .react(&mut led, (n_len as i64) * NODE_MASS + 40)
+            .unwrap();
+        let mut org = Organism::born(199, 0, 0, 0, 1, g, 0, [0.0, 0.0, -2.5], m, 500_000);
+        org.nodes = org.graph.nodes.len();
+        org.expr.neural = 0.7;
+        org.expr.muscle = 0.6;
+        org.refresh_biomech_cache();
+
+        let env = mechanics::StepEnv {
+            water: mechanics::MediumProps::water(),
+            air: mechanics::MediumProps::vacuum(),
+            sea_level_m: 0.0,
+            ground_z_m: -9.0,
+            ground_mu: 0.0,
+            gravity_ms2: 0.0,
+            current: [0.15, -0.08, 0.0],
+            wind: [0.0; 3],
+        };
+        let drive_a = [0.85, -0.7, 0.75, -0.6, 0.5, -0.45, 0.3, -0.25];
+        let drive_b = [-0.85, 0.7, -0.75, 0.6, -0.5, 0.45, -0.3, 0.25];
+        let n_act = org.nodes;
+        for t in 0..3 {
+            let d = if t % 2 == 0 { &drive_a } else { &drive_b };
+            let (_, _, _, aud) = org.mechanics.step_3d_driven_cpg_with_work_audit_budget(
+                &org.graph,
+                d,
+                0.85,
+                0.08,
+                &env,
+                Some(1.0),
+                true,
+            );
+            assert_eq!(aud.balance.balance_violation_substeps, 0);
+        }
+
+        // Introduce a pending topology edit before severing so premature reconciliation would
+        // visibly rewrite cache_key / actuator state even before cutting the graph.
+        org.graph.revision = org.graph.revision.wrapping_add(1);
+        let graph_snap = org.graph.clone();
+        let rev_snap = org.graph.revision;
+        let nodes_snap = org.nodes;
+        let bio_snap = org.biomass;
+        let mech_snap = org.mechanics.clone();
+        let loss_snap = org.mechanics.last_structural_energy_loss_j_for_test();
+
+        let mut empty_led = Ledger::from_stock([[0; SPECIES]; POOLS]).unwrap();
+        let err = org
+            .sever_limb_with_map(n_act - 1, &mut empty_led)
+            .expect_err("empty Living ledger must fail sever_limb_with_map");
+        assert!(!err.is_empty());
+
+        assert_eq!(org.graph, graph_snap);
+        assert_eq!(org.graph.revision, rev_snap);
+        assert_eq!(org.nodes, nodes_snap);
+        assert_eq!(org.biomass, bio_snap);
+        assert_eq!(
+            org.mechanics.last_structural_energy_loss_j_for_test().to_bits(),
+            loss_snap.to_bits()
+        );
+        assert!(
+            org.mechanics.actuator_state_bit_eq(&mech_snap),
+            "failed sever_limb_with_map must not mutate mechanics actuator/cache state"
+        );
+        assert_eq!(org.mechanics.pos.len(), mech_snap.pos.len());
+        for i in 0..mech_snap.pos.len() {
+            assert_eq!(org.mechanics.pos[i].map(f64::to_bits), mech_snap.pos[i].map(f64::to_bits));
+            assert_eq!(
+                org.mechanics.velocity[i].map(f64::to_bits),
+                mech_snap.velocity[i].map(f64::to_bits)
+            );
+        }
+
+        // Now supply Living mass and confirm subsequent severance succeeds cleanly.
+        let (removed, lost, _) = org
+            .sever_limb_with_map(n_act - 1, &mut led)
+            .expect("funded Living ledger must complete sever_limb_with_map");
+        assert_eq!(removed, 1);
+        assert!(lost > 0);
+        assert_eq!(org.nodes, nodes_snap - 1);
+    }
+
+    #[test]
     fn unplaceable_ready_spore_does_not_starve_viable_birth_at_cap() {
         let sg = geo_sphere();
         let packed_cell = sg.default_shelf_cells[0];
@@ -77483,6 +79326,8 @@ mod astra_s5_tests {
                 stroke_work_debited_j_sum: 0.0,
                 stroke_work_pos_j_sum: 0.0,
                 stroke_work_max_excess_j: 0.0,
+                audited_quad_deltas: [0; 3],
+                audited_leg_oct_deltas: [0; 3],
             };
             let got_simd = unsafe { state.run(use_quad, true) };
             let got_spent = state.spent_uj;
@@ -78535,11 +80380,13 @@ mod astra_s5_tests {
             );
             drop_atp -= fd.paid_uj;
             drop_prepaid = esc1;
-            let tick_debit_j = if fd.funded_amp > 0.0 {
-                ((fd.paid_uj as f64) + esc0 - esc1).max(0.0) * 1.0e-6
-            } else {
-                0.0
-            };
+            let tick_debit_j = compute_prepaid_tick_debit_j(
+                fd.funded_amp,
+                fd.paid_uj,
+                true,
+                esc0,
+                esc1,
+            );
             let ke_before = ke(&m_drop);
             let (_, _, _, aud_drop) = m_drop.step_3d_driven_cpg_with_work_audit_budget(
                 &swim.graph,
@@ -79034,5 +80881,1277 @@ mod astra_s5_tests {
         life.organisms[0].sessile_anchored = false;
         assert_eq!(life.sanitize_modal_ownership(), 1);
         assert!(!life.canopy_cache_valid);
+    }
+
+    #[test]
+    fn settled_interoception_shared_taxis_assay_and_yoked_controls() {
+        let mut org = canonical_anguilliform_swimmer(5);
+        org.atp_uj = 300_000;
+        org.biomass = (org.nodes as i64) * NODE_MASS + 6; // exact 6 umol surplus above 5 * NODE_MASS
+        org.expr.photo = 0.7;
+        org.expr.gut = 0.25;
+        org.brain.w_reflex[1][0] = 0.4;
+        org.brain.w_reflex[1][2] = 0.8;
+        org.brain.w_reflex[1][3] = -0.8;
+        org.brain.forebrain = brain::PredictiveForebrain::from_genome(&org.genome);
+        org.brain.forebrain.w_reflex = org.brain.w_reflex;
+        // Distinct live prev_intero (0.85) vs genome reset default (0.50) vs CleanCadence4 aligned.
+        org.brain.forebrain.prev_intero = 0.85;
+        let orgs = vec![org.clone()];
+
+        let expected_r = settled_interoception_reserves(
+            org.atp_uj,
+            0.0,
+            false,
+            org.biomass,
+            org.nodes,
+        );
+        assert!(
+            (expected_r
+                - (org.atp_uj as f64 + 6.0 * RESPIRATORY_YIELD_UJ as f64)
+                    / (56.0 * RESPIRATORY_YIELD_UJ as f64))
+                .abs()
+                < 1e-12
+        );
+        assert!(expected_r < 0.20, "must reflect real settled store ~0.143, not 0.50");
+
+        let (d_cad4, tel_cad4) = taxis_assay_cohort_full_r2(
+            &orgs,
+            1,
+            &[0],
+            77,
+            1.0,
+            0.04,
+            0.04,
+            1.0,
+            1.0,
+            TaxisTransferMode::CleanCadence4,
+            true,
+            true,
+            0.0,
+            false,
+            true,
+            false,
+            true,
+        );
+        assert!(
+            tel_cad4.mean_t0_delta_r.abs() < 1e-12,
+            "CleanCadence4 settled must eliminate spurious t=0 DA impulse: {}",
+            tel_cad4.mean_t0_delta_r
+        );
+
+        let (_d_raw, tel_raw) = taxis_assay_cohort_full_r2(
+            &orgs,
+            1,
+            &[0],
+            77,
+            1.0,
+            0.04,
+            0.04,
+            1.0,
+            1.0,
+            TaxisTransferMode::RawLive,
+            true,
+            true,
+            0.0,
+            false,
+            true,
+            false,
+            true,
+        );
+        assert!(
+            (tel_raw.mean_pre_prev_intero - 0.85).abs() < 1e-12,
+            "RawLive must preserve live org prev_intero=0.85, got {}",
+            tel_raw.mean_pre_prev_intero
+        );
+        let mut exp_atp = org.atp_uj;
+        let mut exp_bio = org.biomass;
+        let maint_8t = compute_non_quiescent_maint(
+            org.nodes,
+            &org.expr,
+            org.built_gut_bar_fast(),
+            (500.0 * org.built_lipid_fast()) as i64,
+            0,
+            0,
+        );
+        let min_bio = org.nodes as i64 * NODE_MASS;
+        let target_atp = maint_8t + SYNTHESIS_COST_UJ;
+        if exp_atp < target_atp && exp_bio > min_bio {
+            let deficit = (target_atp - exp_atp).max(0);
+            let want_resp = ((deficit + RESPIRATORY_YIELD_UJ - 1) / RESPIRATORY_YIELD_UJ)
+                .clamp(1, 4)
+                .min(exp_bio - min_bio);
+            exp_bio -= want_resp;
+            exp_atp += want_resp * RESPIRATORY_YIELD_UJ;
+        }
+        exp_atp -= exp_atp.min(maint_8t);
+        let expected_r_t0 = settled_interoception_reserves(
+            exp_atp,
+            0.0,
+            false,
+            exp_bio,
+            org.nodes,
+        );
+        assert!(
+            (tel_raw.mean_t0_delta_r - (expected_r_t0 - 0.85)).abs() < 1e-12,
+            "RawLive t0_delta_r must equal post-t0-maint settled_r - 0.85: got {}, expected {}",
+            tel_raw.mean_t0_delta_r,
+            expected_r_t0 - 0.85
+        );
+
+        let (_d_reset, tel_reset) = taxis_assay_cohort_full_r2(
+            &orgs,
+            1,
+            &[0],
+            77,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            TaxisTransferMode::GenomeReset,
+            true,
+            true,
+            0.0,
+            false,
+            true,
+            false,
+            true,
+        );
+        assert!(
+            (tel_reset.mean_pre_prev_intero - 0.50).abs() < 1e-12,
+            "GenomeReset must preserve genome default prev_intero=0.50, got {}",
+            tel_reset.mean_pre_prev_intero
+        );
+
+        // Compare against legacy synthetic 0.50 mode: real settled reserves ~0.11 yield different
+        // hunger/cpg stroke dynamics and distinct mean_t0_delta_r on GenomeReset.
+        let (_d_leg_reset, tel_leg_reset) = taxis_assay_cohort_full_r2(
+            &orgs,
+            1,
+            &[0],
+            77,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            TaxisTransferMode::GenomeReset,
+            true,
+            true,
+            0.0,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert_ne!(
+            tel_reset.mean_t0_delta_r.to_bits(),
+            tel_leg_reset.mean_t0_delta_r.to_bits(),
+            "settled interoception must track actual body reserves rather than synthetic 0.50"
+        );
+        assert!(d_cad4.v_ratio.is_finite() && d_cad4.dx_shuf.is_finite());
+
+        // Also exercise diag_swim_probe_r2 native settled mode and net_disp_v_ratio.
+        let swim_rows = diag_swim_probe_r2(
+            "settled_test",
+            &org,
+            &[None, Some(0.25)],
+            77,
+            false,
+            true,
+            true,
+            true,
+        );
+        assert_eq!(swim_rows.len(), 2);
+        assert!(swim_rows[0].net_disp_v_ratio.is_finite());
+        assert!(swim_rows[1].net_disp_v_ratio.is_finite());
+    }
+
+    #[test]
+    fn p1_modal_sway_sync_ticks_31_to_65_and_cap_eligibility_split() {
+        let elev = -1.5;
+        let cell = 4;
+        let mut env_calm = vec![EnvCell::default(); CELLS];
+        for c in &mut env_calm {
+            c.elevation_m = elev;
+            c.sea_level_m = 0.0;
+            c.current_uv = [0.0, 0.0];
+            c.par = 1.0;
+            c.local_o2_norm = 0.25;
+        }
+
+        let mut g_base = development::develop(&development::basal(false), 1.0, 0.0);
+        g_base.nodes.truncate(1);
+        g_base.edges.clear();
+        g_base.nodes[0].rest = [0.0, 0.0, 0.0];
+        g_base.nodes[0].radius_m = 0.005;
+        g_base.nodes[0].mineral = 0.35;
+        g_base.nodes[0].tissue = [0.0; development::TISSUE_COUNT];
+        g_base.nodes[0].tissue[development::tissue::ADH] = 0.50;
+        g_base.nodes[0].tissue[development::tissue::STRUCTURE] = 0.30;
+        g_base.nodes[0].tissue[development::tissue::PHOTO] = 0.20;
+        let mut g_four = g_base.clone();
+        for k in 1..4usize {
+            let mut n_k = g_base.nodes[0].clone();
+            n_k.parent = Some((k - 1) as u8);
+            n_k.rest = [0.0, 0.0, 0.025 * (k as f64)];
+            g_four.nodes.push(n_k);
+        }
+        let g_basal = development::basal(false);
+
+        // Part A: ticks 31, 32, 33 -> checkpoint roundtrip -> 63, 64, 65.
+        let mut led = s5_inventory();
+        let mut life = Life::new(729, &mut led);
+        life.mutations_enabled = false;
+        life.set_optical_modes(true, true, true);
+        life.set_r2_modes(true, true, true, true, true);
+        clear_seeded_orgs(&mut life, &mut led);
+
+        let m1 = Reaction::Photosynthesis.react(&mut led, 160).unwrap();
+        let m2 = Reaction::Photosynthesis.react(&mut led, 48).unwrap();
+        let mut o_modal = Organism::born(1, 0, 0, 0, 1, g_basal.clone(), cell, [0.0, 0.0, elev], m1, 500_000);
+        o_modal.graph = g_four.clone();
+        o_modal.graph_matches_genome = false;
+        o_modal.nodes = 3;
+        o_modal.expr.photo = 0.55;
+        o_modal.expr.structure = 0.40;
+        o_modal.expr.adhesion = 0.70;
+        o_modal.expr.muscle = 0.0;
+        o_modal.sessile_anchored = true;
+        o_modal.holdfast_bond_area_m2 = 1.0e-4;
+        o_modal.position = [0.0, 0.0, elev + 0.005];
+        o_modal.mechanics = Mechanics::from_graph(&o_modal.graph, [0.0, 0.0, elev + 0.005]);
+        o_modal.sync_mechanics_on_terrain([0.0; 3], false);
+        o_modal.refresh_biomech_cache();
+
+        let mut flora = modal::ModalFlora::from_graph_built(
+            1,
+            cell as u16,
+            [0.0, 0.0, elev],
+            &o_modal.graph,
+            3,
+            o_modal.live_density_kg_m3(),
+            1.2e3,
+            0,
+            true,
+        )
+        .expect("3-node flora");
+        for _ in 0..64 {
+            flora.step([0.12, 0.0, 0.0], mechanics::DT);
+        }
+        let e_old = flora.total_mechanical_energy_j();
+        assert!(e_old > 0.0);
+        o_modal.modal_sway = Some(Box::new(flora));
+
+        let mut o_cand = Organism::born(2, 0, 0, 0, 1, g_basal.clone(), cell, [0.4, 0.0, elev], m2, 500_000);
+        o_cand.graph = g_four.clone();
+        o_cand.graph_matches_genome = false;
+        o_cand.nodes = 3;
+        o_cand.expr.photo = 0.55;
+        o_cand.expr.structure = 0.40;
+        o_cand.expr.adhesion = 0.70;
+        o_cand.expr.muscle = 0.0;
+        o_cand.sessile_anchored = true;
+        o_cand.holdfast_bond_area_m2 = 1.0e-4;
+        o_cand.position = [0.4, 0.0, elev + 0.005];
+        o_cand.mechanics = Mechanics::from_graph(&o_cand.graph, [0.4, 0.0, elev + 0.005]);
+        o_cand.sync_mechanics_on_terrain([0.0; 3], false);
+        o_cand.refresh_biomech_cache();
+
+        life.organisms.push(o_modal);
+        life.organisms.push(o_cand);
+
+        // Tick 31: no growth yet, no admission yet.
+        life.tick_with_env(31, &mut led, &env_calm);
+        let o1_31 = life.organisms.iter().find(|o| o.id == 1).unwrap();
+        let o2_31 = life.organisms.iter().find(|o| o.id == 2).unwrap();
+        assert_eq!(o1_31.nodes, 3);
+        assert_eq!(o1_31.modal_sway.as_deref().unwrap().built_node_count(), 3);
+        assert!(o2_31.modal_sway.is_none());
+
+        // Tick 32: simple growth advances node count 3->4 and immediately syncs modal_sway, while
+        // o_cand is NOT admitted on 32-tick cadence.
+        life.tick_with_env(32, &mut led, &env_calm);
+        let o1_32 = life.organisms.iter().find(|o| o.id == 1).unwrap();
+        let o2_32 = life.organisms.iter().find(|o| o.id == 2).unwrap();
+        assert_eq!(o1_32.nodes, 4);
+        let f1_32 = o1_32
+            .modal_sway
+            .as_deref()
+            .expect("existing modal_sway must be synced immediately at tick 32");
+        assert_eq!(f1_32.built_node_count(), 4);
+        assert_eq!(
+            f1_32.geom_sig(),
+            modal::modal_geom_sig(&o1_32.graph, o1_32.nodes, o1_32.live_density_kg_m3())
+        );
+        assert!(f1_32.total_mechanical_energy_j() <= e_old + 1e-12);
+        assert!(!life.canopy_cache_valid);
+        assert!(o2_32.modal_sway.is_none(), "64t admission cadence must not admit at tick 32");
+
+        // Tick 33 + bincode save/reload continuation through 63, 64, 65.
+        life.tick_with_env(33, &mut led, &env_calm);
+        let wire_33 = bincode::serialize(&life).unwrap();
+        let mut resumed: Life = bincode::deserialize(&wire_33).unwrap();
+        assert_eq!(wire_33, bincode::serialize(&resumed).unwrap());
+        let mut led_res = led.clone();
+
+        for t in [63u64, 64, 65] {
+            life.tick_with_env(t, &mut led, &env_calm);
+            resumed.tick_with_env(t, &mut led_res, &env_calm);
+            assert_eq!(
+                bincode::serialize(&life).unwrap(),
+                bincode::serialize(&resumed).unwrap(),
+                "checkpoint continuation diverged at tick {t}"
+            );
+            let o2_now = life.organisms.iter().find(|o| o.id == 2).unwrap();
+            if t == 63 {
+                assert!(o2_now.modal_sway.is_none(), "must remain unadmitted at tick 63");
+            } else {
+                assert!(o2_now.modal_sway.is_some(), "must be admitted at tick {t}");
+            }
+        }
+
+        // Part B: cap=256 split distinguishes total rejected checks vs eligible checks vs unique orgs.
+        let mut led_cap = s5_inventory();
+        let mut life_cap = Life::new(730, &mut led_cap);
+        life_cap.mutations_enabled = false;
+        life_cap.set_optical_modes(true, true, true);
+        life_cap.set_r2_modes(true, true, true, true, true);
+        life_cap.track_ecology_ledger = true;
+        clear_seeded_orgs(&mut life_cap, &mut led_cap);
+
+        for idx in 1..=256usize {
+            let m = Reaction::Photosynthesis.react(&mut led_cap, 48).unwrap();
+            let mut o = Organism::born(
+                idx as u64,
+                0,
+                0,
+                0,
+                1,
+                g_basal.clone(),
+                cell,
+                [(idx % 16) as f64 * 0.1, (idx / 16) as f64 * 0.1, elev + 0.005],
+                m,
+                500_000,
+            );
+            o.graph = g_four.clone();
+            o.graph_matches_genome = false;
+            o.nodes = 3;
+            o.expr.photo = 0.55;
+            o.expr.structure = 0.40;
+            o.expr.adhesion = 0.70;
+            o.expr.muscle = 0.0;
+            o.sessile_anchored = true;
+            o.holdfast_bond_area_m2 = 1.0e-4;
+            o.mechanics = Mechanics::from_graph(&o.graph, o.position);
+            o.sync_mechanics_on_terrain([0.0; 3], false);
+            o.refresh_biomech_cache();
+            let fl = modal::ModalFlora::from_graph_built(
+                idx as u32,
+                cell as u16,
+                [o.position[0], o.position[1], elev],
+                &o.graph,
+                3,
+                o.live_density_kg_m3(),
+                1.2e3,
+                0,
+                true,
+            )
+            .unwrap();
+            o.modal_sway = Some(Box::new(fl));
+            life_cap.organisms.push(o);
+        }
+        let mut g_two = g_four.clone();
+        g_two.nodes.truncate(2);
+        for &(cid, nodes) in &[(301u64, 2usize), (302u64, 2usize), (303u64, 3usize)] {
+            let m = Reaction::Photosynthesis.react(&mut led_cap, 48).unwrap();
+            let mut o = Organism::born(
+                cid,
+                0,
+                0,
+                0,
+                1,
+                g_basal.clone(),
+                cell,
+                [2.0 + (cid as f64 - 300.0) * 0.1, 0.0, elev + 0.005],
+                m,
+                500_000,
+            );
+            o.graph = if nodes == 2 {
+                g_two.clone()
+            } else {
+                g_four.clone()
+            };
+            o.graph_matches_genome = false;
+            o.nodes = nodes;
+            o.expr.photo = 0.55;
+            o.expr.structure = 0.40;
+            o.expr.adhesion = 0.70;
+            o.expr.muscle = 0.0;
+            o.sessile_anchored = true;
+            o.holdfast_bond_area_m2 = 1.0e-4;
+            o.mechanics = Mechanics::from_graph(&o.graph, o.position);
+            o.sync_mechanics_on_terrain([0.0; 3], false);
+            o.refresh_biomech_cache();
+            life_cap.organisms.push(o);
+        }
+        life_cap.tick_with_env(64, &mut led_cap, &env_calm);
+        life_cap.tick_with_env(128, &mut led_cap, &env_calm);
+        assert_eq!(life_cap.modal_conv_diag.rej_active_cap, 6);
+        assert_eq!(life_cap.modal_conv_diag.rej_active_cap_eligible, 2);
+        assert_eq!(life_cap.modal_conv_diag.rej_active_cap_unique_orgs, 1);
+    }
+
+    #[test]
+    fn p02_exhaustion_lifecycle_and_dispatch_hit_matrix() {
+        let sg = geo_sphere();
+        let wet_c = sg.default_shelf_cells[0];
+        let dry_c = (0..CELLS)
+            .find(|&idx| idx != wet_c && !sg.default_shelf_cells.contains(&idx))
+            .expect("need free cell for dry land in p02 dispatch test");
+
+        let mut env_cells = sphere::default_env_cells(0.0, 291.0);
+        for c in &mut env_cells {
+            c.elevation_m = -2.0;
+            c.sea_level_m = 0.0;
+            c.par = 0.0;
+            c.current_uv = [0.0, 0.0];
+            c.local_o2_norm = 0.25;
+        }
+        env_cells[dry_c].elevation_m = 2.0;
+        env_cells[dry_c].sea_level_m = 0.0;
+        env_cells[dry_c].rain_umol_day = 10_000;
+        env_cells[dry_c].runoff_umol_day = 10_000;
+
+        let fixtures = eight_form_fixtures();
+        let swim_genome = fixtures[1].1.clone();
+        let walk_genome = fixtures[5].1.clone();
+        let anch_genome = fixtures[7].1.clone();
+
+        let mk_world = |use_slew: bool, track_telem: bool| -> (Life, Ledger, Vec<u64>, Vec<u64>) {
+            let mut led = s5_inventory();
+            let mut life = Life::new(20261225, &mut led);
+            life.mutations_enabled = false;
+            life.track_stroke_telemetry = track_telem;
+            life.set_prepaid_stroke_escrow(true);
+            life.set_r2_modes(true, true, true, true, use_slew);
+            clear_seeded_orgs(&mut life, &mut led);
+
+            let mut motile_ids = Vec::new();
+            let mut next_id = 1000u64;
+
+            // 8 identical multi-node pelagic swimmers in wet_c (AVX2 quad dispatch hits).
+            let swim_g = development::develop(&swim_genome, 1.0, 0.0);
+            let swim_nodes = swim_g.nodes.len().min(6);
+            for k in 0..8usize {
+                let bio = Reaction::Photosynthesis
+                    .react(&mut led, (swim_nodes as i64) * NODE_MASS + 64)
+                    .unwrap();
+                let mut o = Organism::born(
+                    next_id,
+                    0,
+                    0,
+                    0,
+                    1,
+                    swim_genome.clone(),
+                    wet_c,
+                    [0.35 * ((k % 4) as f64) - 0.5, 0.35 * ((k / 4) as f64) - 0.2, -1.0],
+                    bio,
+                    2_500,
+                );
+                o.nodes = swim_nodes;
+                o.expr.photo = 0.0;
+                o.expr.muscle = 0.45;
+                o.expr.neural = 0.20;
+                o.action_vec = [1.0, 0.0, 0.0, 0.0];
+                o.cpg.amplitude = 0.8;
+                o.brain.forebrain.w_reflex[0][0] = 2.0;
+                let mut m = Mechanics::default();
+                for _ in 0..o.nodes {
+                    m.append_with_yaw(&o.graph, o.position, 0.0);
+                }
+                o.mechanics = m;
+                o.refresh_biomech_cache();
+                motile_ids.push(o.id);
+                life.organisms.push(o);
+                next_id += 1;
+            }
+
+            // 2 dry-land articulated legged walkers (o.land = None).
+            for k in 0..2usize {
+                let bio = Reaction::Photosynthesis.react(&mut led, 96).unwrap();
+                let mut o = Organism::born(
+                    next_id,
+                    0,
+                    0,
+                    0,
+                    1,
+                    walk_genome.clone(),
+                    dry_c,
+                    [0.12 * (k as f64), 0.0, 2.01],
+                    bio,
+                    200_000,
+                );
+                o.nodes = 7.min(o.graph.nodes.len());
+                o.expr.photo = 0.0;
+                o.expr.muscle = 0.35;
+                o.expr.neural = 0.15;
+                o.sessile_anchored = false;
+                o.sync_mechanics_on_terrain([0.0; 3], true);
+                o.mechanics.align_legged_upright(&o.graph, 0.2 * (k as f64));
+                o.refresh_biomech_cache();
+                o.action_vec = [0.78, 0.05, 0.0, 0.0];
+                o.cpg.amplitude = 0.8;
+                motile_ids.push(o.id);
+                life.organisms.push(o);
+                next_id += 1;
+            }
+
+            // 2 LandState articulated walkers (one funded, one ATP-exhausted for gait).
+            for (k, atp) in [(0usize, 200_000i64), (1usize, 250i64)] {
+                let bio = Reaction::Photosynthesis.react(&mut led, 96).unwrap();
+                let mut o = Organism::born(
+                    next_id,
+                    0,
+                    0,
+                    0,
+                    1,
+                    walk_genome.clone(),
+                    dry_c,
+                    [0.25 + 0.12 * (k as f64), 0.1, 2.01],
+                    bio,
+                    atp,
+                );
+                o.nodes = 7.min(o.graph.nodes.len());
+                o.expr.photo = 0.0;
+                o.expr.muscle = 0.40;
+                o.expr.neural = 0.10;
+                o.sessile_anchored = false;
+                o.sync_mechanics_on_terrain([0.0; 3], true);
+                o.mechanics.align_legged_upright(&o.graph, 0.15);
+                o.refresh_biomech_cache();
+                let mut ls = land::LandState::new(&o, dry_c);
+                ls.gait.phase = 0.5;
+                o.land = Some(Box::new(ls));
+                led.transfer(Pool::Fresh, Pool::Living, Species::Water, land::INITIAL_WATER)
+                    .unwrap();
+                motile_ids.push(o.id);
+                life.organisms.push(o);
+                next_id += 1;
+            }
+
+            // 2 wet anchored organisms with weak bonds (one funded peels, one 0-ATP stays anchored).
+            let mut zero_anch_ids = Vec::new();
+            for (k, atp) in [(0usize, 200_000i64), (1usize, 0i64)] {
+                let bio = Reaction::Photosynthesis.react(&mut led, 64).unwrap();
+                let elev = env_cells[wet_c].elevation_m;
+                let mut o = Organism::born(
+                    next_id,
+                    0,
+                    0,
+                    0,
+                    1,
+                    anch_genome.clone(),
+                    wet_c,
+                    [0.5 + 0.2 * (k as f64), 0.4, elev],
+                    bio,
+                    atp,
+                );
+                o.nodes = 3.min(o.graph.nodes.len());
+                o.sync_mechanics_on_terrain([0.0; 3], false);
+                let r0 = o.mechanics.radii[0];
+                for j in 0..o.mechanics.pos.len() {
+                    let r = o.graph.nodes[j].rest;
+                    o.mechanics.pos[j] = [r[0], r[1], elev + r0 + r[2]];
+                }
+                o.position = o.mechanics.center();
+                o.expr.photo = 0.0;
+                o.expr.muscle = 0.50;
+                o.expr.neural = 0.25;
+                o.expr.structure = 0.40;
+                o.expr.adhesion = 0.70;
+                o.sessile_anchored = true;
+                o.holdfast_bond_area_m2 = 1.0e-9;
+                o.action_vec = [1.0, 0.0, 0.0, 0.0];
+                o.cpg.amplitude = 0.8;
+                o.refresh_biomech_cache();
+                if atp == 0 {
+                    zero_anch_ids.push(o.id);
+                }
+                life.organisms.push(o);
+                next_id += 1;
+            }
+            life.next_id = next_id;
+            (life, led, motile_ids, zero_anch_ids)
+        };
+
+        // 1) Exhaustion lifecycle + dispatch matrix with slew enforcement active.
+        let (mut life, mut led, motile_ids, zero_anch_ids) = mk_world(true, true);
+        life.tick_with_env(1, &mut led, &env_cells);
+        for zid in &zero_anch_ids {
+            let oz = life.organisms.iter().find(|o| o.id == *zid).unwrap();
+            assert!(
+                oz.sessile_anchored && oz.force == 0.0,
+                "zero-ATP wet anchored org {} must not self-peel",
+                zid
+            );
+        }
+        for t in 2..=32u64 {
+            life.tick_with_env(t, &mut led, &env_cells);
+        }
+        // Explicitly force full ATP + escrow exhaustion and step 32 more ticks.
+        for o in &mut life.organisms {
+            if motile_ids.contains(&o.id) {
+                o.atp_uj = 0;
+                o.set_stroke_prepaid_uj(0.0);
+            }
+        }
+        for t in 33..=64u64 {
+            life.tick_with_env(t, &mut led, &env_cells);
+        }
+        assert!(life.stroke_work_audit_active);
+        assert!(life.stroke_work_audited_ticks > 0);
+        assert_eq!(life.stroke_work_closure_violations, 0);
+        assert_eq!(life.stroke_work_unaudited_ticks, 0);
+        assert_eq!(life.stroke_work_nonfinite_ticks, 0);
+        assert_eq!(life.stroke_work_zero_budget_ticks, 0);
+        #[cfg(target_arch = "x86_64")]
+        if crate::simd4::avx2_available() {
+            assert!(
+                life.stroke_audited_quad_hits > 0,
+                "8 identical pelagic swimmers must hit audited AVX2 quad dispatch"
+            );
+        }
+
+        // 2) Bit-exact determinism across Rayon thread counts (1 vs 4 threads).
+        let run_threads = |n_threads: usize| -> (blake3::Hash, u64) {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(n_threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let (mut l, mut ld, _, _) = mk_world(true, true);
+                for t in 1..=16u64 {
+                    l.tick_with_env(t, &mut ld, &env_cells);
+                }
+                let bytes = bincode::serialize(&l.organisms).unwrap();
+                (blake3::hash(&bytes), l.stroke_work_pos_j_sum.to_bits())
+            })
+        };
+        let (h1, s1) = run_threads(1);
+        let (h4, s4) = run_threads(4);
+        assert_eq!(h1, h4, "1-thread vs 4-thread Organism hash must match bit-exact");
+        assert_eq!(s1, s4, "1-thread vs 4-thread stroke_work_pos_j_sum must match bit-exact");
+
+        // 3) Observer invariance when use_funded_target_slew = false.
+        let run_obs = |track_telem: bool| -> blake3::Hash {
+            let (mut l, mut ld, _, _) = mk_world(false, track_telem);
+            for t in 1..=16u64 {
+                l.tick_with_env(t, &mut ld, &env_cells);
+            }
+            blake3::hash(&bincode::serialize(&l.organisms).unwrap())
+        };
+        let ho_off = run_obs(false);
+        let ho_on = run_obs(true);
+        assert_eq!(
+            ho_off, ho_on,
+            "track_stroke_telemetry toggle must be bit-exact observer-invariant when use_funded_target_slew=false"
+        );
+    }
+
+    #[test]
+    fn p02_pca_independent_on_off_and_preloaded_controls() {
+        let sg = geo_sphere();
+        let cell = sg.default_shelf_cells[0];
+        let mut led = s5_inventory();
+        let fixtures = eight_form_fixtures();
+        let swim_genome = fixtures[1].1.clone();
+        let mut orgs = Vec::new();
+        for k in 0..2usize {
+            let bio = Reaction::Photosynthesis.react(&mut led, 96).unwrap();
+            let mut o = Organism::born(
+                2000 + k as u64,
+                0,
+                0,
+                0,
+                1,
+                swim_genome.clone(),
+                cell,
+                [0.2 * (k as f64), 0.0, -1.0],
+                bio,
+                200_000,
+            );
+            o.nodes = o.graph.nodes.len().min(6);
+            o.expr.muscle = 0.50;
+            o.expr.neural = 0.25;
+            o.action_vec = [1.0, 0.0, 0.0, 0.0];
+            o.cpg.amplitude = 0.8;
+            o.brain.forebrain.w_reflex[0][0] = 2.0;
+            orgs.push(o);
+        }
+        let idxs = [0usize, 1usize];
+        let rep0 = physical_causal_propulsion_assay(&orgs, &idxs, 42, 1.0, true, true, true, true);
+        let rep32 = physical_causal_propulsion_assay_preloaded(
+            &orgs, &idxs, 42, 1.0, true, true, true, true, 32,
+        );
+        assert_eq!(rep0.preload_ticks, 0);
+        assert_eq!(rep32.preload_ticks, 32);
+        for (tag, rep) in [("preload0", &rep0), ("preload32", &rep32)] {
+            assert_eq!(rep.closure_violation_ticks, 0, "{tag} ON closure violations");
+            assert_eq!(rep.off_closure_violation_ticks, 0, "{tag} OFF closure violations");
+            assert_eq!(rep.nonfinite_work_ticks, 0, "{tag} nonfinite work ticks");
+            assert_eq!(rep.zero_budget_work_ticks, 0, "{tag} zero-budget work ticks");
+            assert_eq!(
+                rep.off_mean_act_work_pos_j, 0.0,
+                "{tag} OFF body must do exact 0.0 conjugate work"
+            );
+            assert!(
+                rep.off_mean_work_pos_j <= 1e-12,
+                "{tag} OFF param_work_pos_j {} > 1e-12",
+                rep.off_mean_work_pos_j
+            );
+            assert!(rep.on_balance.accepted_substeps > 0, "{tag} on_balance empty");
+            assert!(rep.off_balance.accepted_substeps > 0, "{tag} off_balance empty");
+            assert_eq!(
+                rep.on_balance.balance_violation_substeps, 0,
+                "{tag} on_balance violation substeps"
+            );
+            assert_eq!(
+                rep.off_balance.balance_violation_substeps, 0,
+                "{tag} off_balance violation substeps"
+            );
+            assert_eq!(
+                rep.off_balance.zero_budget_balance_violation_substeps, 0,
+                "{tag} off_balance zero-budget violation substeps"
+            );
+        }
+    }
+
+    #[test]
+    fn opt_f_optical_cache_equivalence_static_moving_modal_and_topo_change() {
+        let sg = geo_sphere();
+        let cell = sg.default_shelf_cells[0];
+        let mut led = s5_inventory();
+        let mut life = Life::new(20261224, &mut led);
+        life.mutations_enabled = false;
+        life.set_optical_modes(true, true, false);
+        clear_seeded_orgs(&mut life, &mut led);
+
+        let mut env_cells = sphere::default_env_cells(0.0, 291.0);
+        for c in &mut env_cells {
+            c.elevation_m = -2.0;
+            c.sea_level_m = 0.0;
+            c.par = 800.0;
+        }
+        let elev = env_cells[cell].elevation_m;
+
+        let fixtures = eight_form_fixtures();
+        let g_flora = development::develop(&fixtures[7].1, 1.0, 0.0);
+        let g_swim = development::develop(&fixtures[1].1, 1.0, 0.0);
+
+        let bio1 = Reaction::Photosynthesis.react(&mut led, 120).unwrap();
+        let mut o_static = Organism::born(1, 0, 0, 0, 1, fixtures[7].1.clone(), cell, [0.0, 0.0, elev], bio1, 500_000);
+        o_static.graph = g_flora.clone();
+        o_static.nodes = g_flora.nodes.len().min(5);
+        o_static.sessile_anchored = true;
+        o_static.holdfast_bond_area_m2 = 1.0e-4;
+        o_static.mechanics.pos.clear();
+        o_static.refresh_biomech_cache();
+
+        let bio2 = Reaction::Photosynthesis.react(&mut led, 120).unwrap();
+        let mut o_moving = Organism::born(2, 0, 0, 0, 1, fixtures[1].1.clone(), cell, [0.2, 0.1, -1.0], bio2, 500_000);
+        o_moving.graph = g_swim.clone();
+        o_moving.nodes = g_swim.nodes.len().min(6);
+        o_moving.mechanics = Mechanics::from_graph(&o_moving.graph, o_moving.position);
+        o_moving.refresh_biomech_cache();
+
+        let bio3 = Reaction::Photosynthesis.react(&mut led, 120).unwrap();
+        let mut o_modal = Organism::born(3, 0, 0, 0, 1, fixtures[7].1.clone(), cell, [-0.2, 0.0, elev], bio3, 500_000);
+        o_modal.graph = g_flora;
+        o_modal.nodes = 3.min(o_modal.graph.nodes.len());
+        o_modal.sessile_anchored = true;
+        o_modal.holdfast_bond_area_m2 = 1.0e-4;
+        o_modal.mechanics.pos.clear();
+        let mut mf = modal::ModalFlora::from_graph_built(
+            3,
+            cell as u16,
+            [0.0, 0.0, elev],
+            &o_modal.graph,
+            o_modal.nodes,
+            o_modal.live_density_kg_m3(),
+            1.2e3,
+            0,
+            true,
+        )
+        .unwrap();
+        mf.q = [0.02, -0.01, 0.005, 0.0];
+        o_modal.modal_sway = Some(Box::new(mf));
+        o_modal.refresh_biomech_cache();
+
+        life.organisms.push(o_static);
+        life.organisms.push(o_moving);
+        life.organisms.push(o_modal);
+        life.organisms.sort_by_key(|o| (o.cell, o.id));
+        life.ensure_proj_area_cache();
+
+        for o in &life.organisms {
+            assert_eq!(
+                o.projected_optical_area_units_fast_in(&life.scratch_proj_area_cache)
+                    .to_bits(),
+                o.projected_optical_area_units().to_bits(),
+                "org {} fast vs raw projected area mismatch before topo change",
+                o.id
+            );
+        }
+
+        // Topology change on static organism invalidates cached proj area even before cache rebuild.
+        {
+            let o1 = life.organisms.iter_mut().find(|o| o.id == 1).unwrap();
+            o1.graph.nodes[1].radius_m *= 1.4;
+            o1.graph.revision = o1.graph.revision.wrapping_add(1);
+            o1.refresh_biomech_cache();
+        }
+        for o in &life.organisms {
+            assert_eq!(
+                o.projected_optical_area_units_fast_in(&life.scratch_proj_area_cache)
+                    .to_bits(),
+                o.projected_optical_area_units().to_bits(),
+                "org {} fast vs raw projected area mismatch after topo change",
+                o.id
+            );
+        }
+
+        // Compare full canopy light field outputs with populated proj_cache vs empty proj_cache.
+        let mut ranges = vec![(0usize, 0usize); CELLS];
+        ranges[cell] = (0, life.organisms.len());
+        let mut flora_csr = FloraCellCsr::default();
+        flora_csr.offsets = vec![0; CELLS + 1];
+        let wet_grad_w = vec![[(0usize, 0.0, 0.0); 6]; CELLS];
+        let wet_grad_len = vec![0u8; CELLS];
+
+        life.ensure_proj_area_cache();
+        let run_canopy = |l: &Life,
+                          use_cache: bool,
+                          enable_f2: bool|
+         -> (f64, f64, Vec<f64>, Vec<f64>, Vec<f64>, Vec<(u16, u8, f64, [f64; 4])>) {
+            let mut par_col = vec![0.0; CELLS];
+            let mut par_grad = vec![[0.0; 2]; CELLS];
+            let mut surf_grad = vec![[0.0; 2]; CELLS];
+            let mut tau_col = vec![0.0; CELLS];
+            let mut tau_grad = vec![[0.0; 2]; CELLS];
+            let mut det_grad = vec![[0.0; 2]; CELLS];
+            let mut col_bins = vec![[0.0; N_LIGHT_BINS]; CELLS];
+            let mut qtb = QuadTauBins::zeros(CELLS);
+            let mut row_clean = vec![0u8; CELLS];
+            let mut att = CanopyAttenTable::default();
+            let mut org_photons = Vec::new();
+            let mut scratch = CanopyScratch::default();
+            let mut f2_dtau = Vec::new();
+            let cache_sl: &[(u64, (usize, u32, usize), f64)] = if use_cache {
+                &l.scratch_proj_area_cache
+            } else {
+                &[]
+            };
+            let (s_par, s_tot) = compute_canopy_light_fields_with_proj_cache(
+                &l.organisms,
+                &[],
+                &ranges,
+                None,
+                &flora_csr,
+                &l.cell_labile,
+                &wet_grad_w,
+                &wet_grad_len,
+                0.25,
+                0.15,
+                &env_cells,
+                &mut par_col,
+                &mut par_grad,
+                &mut surf_grad,
+                &mut tau_col,
+                &mut tau_grad,
+                &mut det_grad,
+                &mut col_bins,
+                if enable_f2 { Some(&mut qtb) } else { None },
+                &mut row_clean,
+                if enable_f2 { Some(&mut att) } else { None },
+                None,
+                None,
+                Some(&mut org_photons),
+                None,
+                &mut scratch,
+                None,
+                false,
+                true,
+                true,
+                enable_f2,
+                cache_sl,
+                if enable_f2 { Some(&mut f2_dtau) } else { None },
+                None,
+            );
+            (s_par, s_tot, par_col, tau_col, org_photons, f2_dtau)
+        };
+
+        let mut resumed: Life = bincode::deserialize(&bincode::serialize(&life).unwrap()).unwrap();
+        assert!(resumed.scratch_proj_area_cache.is_empty());
+        resumed.ensure_proj_area_cache();
+
+        for enable_f2 in [false, true] {
+            let (p0, t0, pc0, tc0, op0, f2_0) = run_canopy(&life, false, enable_f2);
+            let (p1, t1, pc1, tc1, op1, f2_1) = run_canopy(&life, true, enable_f2);
+            let (p2, t2, pc2, tc2, op2, f2_2) = run_canopy(&resumed, true, enable_f2);
+            for (label, (p, t, pc, tc, op, f2v)) in
+                [("live_cached", (p1, t1, pc1, tc1, op1, f2_1)), ("resumed_cached", (p2, t2, pc2, tc2, op2, f2_2))]
+            {
+                assert_eq!(p0.to_bits(), p.to_bits(), "enable_f2={enable_f2} {label} s_par");
+                assert_eq!(t0.to_bits(), t.to_bits(), "enable_f2={enable_f2} {label} s_tot");
+                assert_eq!(pc0.len(), pc.len());
+                for i in 0..pc0.len() {
+                    assert_eq!(pc0[i].to_bits(), pc[i].to_bits());
+                    assert_eq!(tc0[i].to_bits(), tc[i].to_bits());
+                }
+                assert_eq!(op0.len(), op.len());
+                for i in 0..op0.len() {
+                    assert_eq!(op0[i].to_bits(), op[i].to_bits());
+                }
+                assert_eq!(f2_0.len(), f2v.len());
+                for i in 0..f2_0.len() {
+                    assert_eq!(f2_0[i].0, f2v[i].0);
+                    assert_eq!(f2_0[i].1, f2v[i].1);
+                    assert_eq!(f2_0[i].2.to_bits(), f2v[i].2.to_bits());
+                    for k in 0..4 {
+                        assert_eq!(f2_0[i].3[k].to_bits(), f2v[i].3[k].to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn work_ledger_reduction_catches_missing_unaudited_duplicate_and_unexpected() {
+        let valid = mechanics::LaneWorkLedger {
+            budget_j: 0.01,
+            act_work_pos_j: 0.004,
+            audited: true,
+            ..mechanics::LaneWorkLedger::default()
+        };
+        let unaudited = mechanics::LaneWorkLedger {
+            budget_j: 0.01,
+            act_work_pos_j: 0.0,
+            audited: false,
+            ..mechanics::LaneWorkLedger::default()
+        };
+        // Case 0: expected valid, 1 write -> clean pass.
+        // Case 1: expected, 0 writes -> unaudited += 1, violations += 1.
+        // Case 2: expected, 1 write with audited=false -> unaudited += 1, violations += 1.
+        // Case 3: expected, 2 writes with valid -> audited += 1, violations += 1.
+        // Case 4: not expected, 1 write with valid -> violations += 1.
+        let ledgers = [valid, mechanics::LaneWorkLedger::default(), unaudited, valid, valid];
+        let funded_flags = [1u8, 1u8, 1u8, 0u8, 0u8];
+        let expected_flags = [1u8, 1u8, 1u8, 1u8, 0u8];
+        let write_counts = [1u8, 0u8, 1u8, 2u8, 1u8];
+
+        let mut audited = 0u64;
+        let mut funded_audited = 0u64;
+        let mut unaudited_ticks = 0u64;
+        let mut nonfinite = 0u64;
+        let mut zero_budget = 0u64;
+        let mut violations = 0u64;
+        let mut debited_j = 0.0f64;
+        let mut pos_j = 0.0f64;
+        let mut max_excess = 0.0f64;
+
+        reduce_p5_work_ledgers(
+            &ledgers,
+            &funded_flags,
+            &expected_flags,
+            &write_counts,
+            &mut audited,
+            &mut funded_audited,
+            &mut unaudited_ticks,
+            &mut nonfinite,
+            &mut zero_budget,
+            &mut violations,
+            &mut debited_j,
+            &mut pos_j,
+            &mut max_excess,
+        );
+
+        assert_eq!(audited, 2);
+        assert_eq!(funded_audited, 1);
+        assert_eq!(unaudited_ticks, 2);
+        assert_eq!(nonfinite, 0);
+        assert_eq!(zero_budget, 0);
+        assert_eq!(violations, 4);
+        assert!((debited_j - 0.02).abs() < 1e-12);
+        assert!((pos_j - 0.008).abs() < 1e-12);
+        assert_eq!(max_excess, 0.0);
+    }
+
+    #[test]
+    fn land_analytical_state_invariant_to_3d_rendering_mechanics() {
+        let mut env_cells = sphere::default_env_cells(0.0, 291.0);
+        let dry_c = 12usize;
+        for c in &mut env_cells {
+            c.elevation_m = -20.0;
+            c.sea_level_m = 0.0;
+            c.local_o2_norm = 0.25;
+        }
+        env_cells[dry_c].elevation_m = 2.0;
+        env_cells[dry_c].sea_level_m = 0.0;
+        env_cells[dry_c].rain_umol_day = 12_000;
+        env_cells[dry_c].runoff_umol_day = 8_000;
+        env_cells[dry_c].temperature_k = 292.0;
+
+        let walk_genome = eight_form_fixtures()[5].1.clone();
+        let run_case = |mode: u8| {
+            let mut led = s5_inventory();
+            let mut life = Life::new(20261224, &mut led);
+            life.mutations_enabled = false;
+            life.track_stroke_telemetry = true;
+            life.set_prepaid_stroke_escrow(true);
+            life.set_r2_modes(true, true, true, true, true);
+            clear_seeded_orgs(&mut life, &mut led);
+
+            let g = development::develop(&walk_genome, 1.0, 0.0);
+            let n_nodes = 7.min(g.nodes.len());
+            let bio = Reaction::Photosynthesis
+                .react(&mut led, (n_nodes as i64) * NODE_MASS + 24)
+                .unwrap();
+            let mut o = Organism::born(
+                501,
+                0,
+                0,
+                0,
+                1,
+                walk_genome.clone(),
+                dry_c,
+                [0.25, 0.15, 2.02],
+                bio,
+                120_000,
+            );
+            o.nodes = n_nodes;
+            o.expr.photo = 0.0;
+            o.expr.chemo = 0.0;
+            o.expr.muscle = 0.42;
+            o.expr.neural = 0.12;
+            o.sessile_anchored = false;
+            if mode == 0 {
+                o.sync_mechanics_on_terrain([0.0; 3], true);
+                o.mechanics.align_legged_upright(&o.graph, 0.25);
+            } else if mode == 1 {
+                o.mechanics = Mechanics::default();
+            } else {
+                o.sync_mechanics_on_terrain([0.0; 3], true);
+                o.mechanics.align_legged_upright(&o.graph, 1.35);
+                for (i, p) in o.mechanics.pos.iter_mut().enumerate() {
+                    p[0] += 0.015 * ((i + 1) as f64);
+                    p[1] -= 0.010 * ((i + 1) as f64);
+                }
+                for v in &mut o.mechanics.velocity {
+                    *v = [0.12, -0.09, 0.03];
+                }
+            }
+            o.refresh_biomech_cache();
+            let mut ls = land::LandState::new(&o, dry_c);
+            ls.gait.phase = 0.5;
+            o.land = Some(Box::new(ls));
+            led.transfer(Pool::Fresh, Pool::Living, Species::Water, land::INITIAL_WATER)
+                .unwrap();
+            life.organisms.push(o);
+            life.next_id = 502;
+
+            for t in 1..=24u64 {
+                life.tick_with_env(t, &mut led, &env_cells);
+            }
+            assert_eq!(life.stroke_work_unaudited_ticks, 0);
+            assert_eq!(life.stroke_work_closure_violations, 0);
+            let alive = life.organisms.len();
+            let org = life.organisms.first().expect("land walker must survive 24 ticks");
+            let ls_end = org.land.as_ref().expect("land state retained");
+            (
+                alive,
+                ls_end.displacement_m.to_bits(),
+                org.position[0].to_bits(),
+                ls_end.water_umol,
+                org.atp_uj,
+                org.biomass,
+                life.stroke_work_audited_ticks,
+            )
+        };
+
+        let ref_3d = run_case(0);
+        let empty_m = run_case(1);
+        let pert_3d = run_case(2);
+        assert!(ref_3d.6 > 0, "3D land walker must produce audited strokes");
+        assert_eq!(empty_m.6, 0, "empty mechanics skips 3D dispatch without unaudited failure");
+        assert_eq!((ref_3d.0, ref_3d.1, ref_3d.2, ref_3d.3, ref_3d.4, ref_3d.5),
+                   (empty_m.0, empty_m.1, empty_m.2, empty_m.3, empty_m.4, empty_m.5));
+        assert_eq!(ref_3d, pert_3d);
+    }
+
+    #[test]
+    fn live_vs_causal_prepaid_debit_budget_bit_exact_parity() {
+        let mut swimmer = canonical_anguilliform_swimmer(6);
+        swimmer.expr.muscle = 0.50;
+        swimmer.expr.neural = 0.25;
+        let n_act = swimmer.nodes;
+        let mg = muscle_capacity(swimmer.expr.muscle);
+
+        let mut env = mechanics::StepEnv {
+            water: mechanics::MediumProps::water(),
+            air: mechanics::MediumProps::air(0.6),
+            sea_level_m: 0.0,
+            ground_z_m: -9.0,
+            ground_mu: 0.0,
+            gravity_ms2: 0.0,
+            current: [0.02, -0.01, 0.0],
+            wind: [0.0; 3],
+        };
+        env.water.rho = 1025.0;
+
+        let mut preloaded = swimmer.mechanics.clone();
+        let preload_cpg = [0.85, -0.7, 0.75, -0.6, 0.5, -0.45, 0.3, -0.25];
+        for tick in 0..4u64 {
+            preloaded.prepare_cpg_targets_fast(&swimmer.graph, n_act, &preload_cpg, 0.85, 0.08, 1.0, true, tick);
+            let _ = preloaded.step_3d_driven_cpg_bounds_transactional_opts(
+                &swimmer.graph,
+                &preload_cpg,
+                0.85,
+                0.08,
+                &env,
+                2,
+                mechanics::N_SUB,
+                tick,
+                Some((1.0, true)),
+                None,
+            );
+        }
+
+        let mut tested = 0usize;
+        let mut previously_divergent_count = 0usize;
+        let mut differing_mechanics = 0usize;
+        let cpg_next = [0.95, -0.75, 0.85, -0.65, 0.55, -0.55, 0.35, -0.35];
+
+        for ei in 0..40usize {
+            let esc0 = 0.03 + 0.0237 * (ei as f64);
+            for atp_uj in [1i64, 2, 3, 5, 8, 13, 21, 50, 200, 1000] {
+                for ai in 1..=60usize {
+                    // Use fractional small-stroke amplitudes across `[0.0005, 0.03]` so
+                    // `paid_uj >= 1` AND `next_prepaid > 0.0` (both non-zero), exercising
+                    // genuine floating-point non-associativity in `paid + (esc0 - esc1)`!
+                    let cpg_amp = 0.0005 * (ai as f64);
+                    let turn = if (ei + ai) % 2 == 0 { 0.15 } else { -0.15 };
+                    let mut live_org = swimmer.clone();
+                    live_org.atp_uj = atp_uj;
+                    live_org.cpg.amplitude = cpg_amp;
+                    live_org.cpg.turn = turn;
+                    live_org.set_stroke_prepaid_uj(esc0);
+
+                    let (f_live, live_esc_before, live_esc_after) =
+                        pass1_fund_prepaid_escrow(&mut live_org, mg, n_act);
+                    let live_budget_j = compute_prepaid_tick_debit_j(
+                        f_live.funded_amp,
+                        f_live.paid_uj,
+                        true,
+                        live_esc_before,
+                        live_esc_after,
+                    );
+
+                    let mut assay_prepaid = esc0;
+                    let assay_esc_before = assay_prepaid;
+                    let (f_assay, next_prepaid) = compute_funded_actuation_with_turn_prepaid(
+                        cpg_amp,
+                        mg,
+                        turn,
+                        n_act,
+                        atp_uj,
+                        assay_prepaid,
+                    );
+                    assay_prepaid = clamp_prepaid_escrow_uj(next_prepaid);
+                    let assay_budget_j = compute_prepaid_tick_debit_j(
+                        f_assay.funded_amp,
+                        f_assay.paid_uj,
+                        true,
+                        assay_esc_before,
+                        assay_prepaid,
+                    );
+
+                    assert_eq!(f_live.paid_uj, f_assay.paid_uj);
+                    assert_eq!(f_live.act_scale.to_bits(), f_assay.act_scale.to_bits());
+                    assert_eq!(f_live.turn_bias.to_bits(), f_assay.turn_bias.to_bits());
+                    assert_eq!(
+                        live_org.stroke_prepaid_uj().to_bits(),
+                        assay_prepaid.to_bits(),
+                        "prepaid escrow state mismatch"
+                    );
+                    assert_eq!(
+                        live_budget_j.to_bits(),
+                        assay_budget_j.to_bits(),
+                        "prepaid debit budget bit mismatch at ei={ei}, atp={atp_uj}, ai={ai}"
+                    );
+
+                    let old_assoc_j = if f_assay.funded_amp > 0.0 {
+                        (((f_assay.paid_uj as f64) + assay_esc_before) - assay_prepaid).max(0.0) * 1.0e-6
+                    } else {
+                        0.0
+                    };
+                    if old_assoc_j.to_bits() != live_budget_j.to_bits() {
+                        previously_divergent_count += 1;
+                    }
+
+                    // Spot-check full 3D XPBD + serialized state parity on previously-divergent cases.
+                    if old_assoc_j.to_bits() != live_budget_j.to_bits() && ei < 12 && (ai % 5 == 0) {
+                        let mut m_live = preloaded.clone();
+                        let mut m_assay = preloaded.clone();
+                        m_live.prepare_cpg_targets_fast(
+                            &swimmer.graph,
+                            n_act,
+                            &cpg_next,
+                            f_live.act_scale,
+                            f_live.turn_bias,
+                            live_budget_j,
+                            true,
+                            4,
+                        );
+                        let (out_l, lg_l) = m_live.step_3d_driven_cpg_bounds_transactional_opts(
+                            &swimmer.graph,
+                            &cpg_next,
+                            f_live.act_scale,
+                            f_live.turn_bias,
+                            &env,
+                            2,
+                            mechanics::N_SUB,
+                            4,
+                            Some((live_budget_j, true)),
+                            None,
+                        );
+                        let (d_a, _, _, aud_a) = m_assay.step_3d_driven_cpg_with_work_audit_budget(
+                            &swimmer.graph,
+                            &cpg_next,
+                            f_assay.act_scale,
+                            f_assay.turn_bias,
+                            &env,
+                            Some(assay_budget_j),
+                            true,
+                        );
+                        if lg_l.act_work_pos_j.to_bits() != aud_a.act_work_pos_j.to_bits()
+                            || out_l.0.map(f64::to_bits) != d_a.map(f64::to_bits)
+                            || m_live.actuator_energy_wire(&swimmer.graph, n_act).unwrap()
+                                != m_assay.actuator_energy_wire(&swimmer.graph, n_act).unwrap()
+                        {
+                            differing_mechanics += 1;
+                        }
+                    }
+                    tested += 1;
+                }
+            }
+        }
+        assert!(tested >= 2_400);
+        assert!(
+            previously_divergent_count > 100,
+            "fixture must exercise non-associative escrow transitions, got {previously_divergent_count}"
+        );
+        assert_eq!(differing_mechanics, 0, "live vs assay prepaid mechanics diverged");
     }
 }
