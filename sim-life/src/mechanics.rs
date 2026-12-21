@@ -18,6 +18,22 @@ mod legged_oct_avx2;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use quad_avx2::QuadAvx2Scratch;
 #[cfg(target_arch = "x86_64")]
+struct LegFbTimer<'a> {
+    acc_ns: &'a mut u64,
+    t0: Option<std::time::Instant>,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Drop for LegFbTimer<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(t0) = self.t0 {
+            *self.acc_ns += t0.elapsed().as_nanos() as u64;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 impl QuadAvx2Scratch {
     #[inline]
@@ -30,11 +46,29 @@ impl QuadAvx2Scratch {
     }
 
     #[inline]
+    pub(crate) fn audited_quad_internal_replays(&self) -> u64 {
+        self.proto3.audited_internal_replays
+    }
+
+    #[inline]
     pub(crate) fn audited_leg_oct_stats(&self) -> (u64, u64, u64) {
         (
             self.proto3.audited_leg_oct_hits,
             self.proto3.audited_leg_oct_budget_fallbacks,
             self.proto3.audited_leg_oct_other_fallbacks,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn set_leg_diag_enabled(&mut self, en: bool) {
+        self.proto3.leg_diag_enabled = en;
+    }
+
+    #[inline]
+    pub(crate) fn leg_diag_snapshot(&self) -> ([u64; 9], u64) {
+        (
+            self.proto3.leg_budget_rej_popcount,
+            self.proto3.leg_scalar_fb_ns,
         )
     }
 }
@@ -60,8 +94,21 @@ impl QuadAvx2Scratch {
     }
 
     #[inline]
+    pub(crate) fn audited_quad_internal_replays(&self) -> u64 {
+        0
+    }
+
+    #[inline]
     pub(crate) fn audited_leg_oct_stats(&self) -> (u64, u64, u64) {
         (0, 0, 0)
+    }
+
+    #[inline]
+    pub(crate) fn set_leg_diag_enabled(&mut self, _en: bool) {}
+
+    #[inline]
+    pub(crate) fn leg_diag_snapshot(&self) -> ([u64; 9], u64) {
+        ([0; 9], 0)
     }
 
     #[cold]
@@ -123,6 +170,7 @@ const INLINE_HINGES: usize = 10;
 const INLINE_STRUTS: usize = 8;
 const INLINE_WEBS: usize = 16;
 const MAX_PAIR_HINGES: usize = 16;
+const ACTUATOR_INLINE_HINGES: usize = 8;
 const PAIR_KEY_NEAR_FLOOR_BIT: u32 = 1u32 << 30;
 const MAX_NON_ANC: usize = INLINE_NODES - 3;
 const GENERAL_U3D_BATCH_CHUNK: usize = INLINE_NODES;
@@ -938,6 +986,372 @@ pub struct ActuatorEnergyWire {
     pub pending_remapped_hinges: Option<Vec<(u8, u8, u8, bool, f64, f64, [f64; 3])>>,
 }
 
+trait SmallZero: Copy {
+    const ZERO: Self;
+}
+
+impl SmallZero for f64 {
+    const ZERO: Self = 0.0;
+}
+
+impl SmallZero for [f64; 3] {
+    const ZERO: Self = [0.0; 3];
+}
+
+impl SmallZero for (u8, u8, u8, bool) {
+    const ZERO: Self = (0, 0, 0, false);
+}
+
+#[derive(Clone, Debug)]
+struct SmallArray<T: SmallZero, const CAP: usize, const FULL: usize> {
+    inline: [T; CAP],
+    spill: Option<Box<[T; FULL]>>,
+    len: u8,
+}
+
+impl<T: SmallZero, const CAP: usize, const FULL: usize> SmallArray<T, CAP, FULL> {
+    #[inline]
+    fn new_zeroed(len: usize) -> Self {
+        let len_clamped = len.min(FULL);
+        let spill = if len_clamped > CAP {
+            Some(Self::alloc_spill())
+        } else {
+            None
+        };
+        Self {
+            inline: [T::ZERO; CAP],
+            spill,
+            len: len_clamped as u8,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_spill() -> Box<[T; FULL]> {
+        Box::new([T::ZERO; FULL])
+    }
+
+    #[inline]
+    fn from_slice(src: &[T]) -> Self {
+        let mut out = Self::new_zeroed(src.len());
+        let n = out.len as usize;
+        out[..n].copy_from_slice(&src[..n]);
+        out
+    }
+
+    #[inline]
+    fn from_full_array(arr: &[T; FULL], len: usize) -> Self {
+        let mut out = Self::new_zeroed(len);
+        let n = out.len as usize;
+        out[..n].copy_from_slice(&arr[..n]);
+        out
+    }
+
+    #[inline]
+    fn ensure_len_zero(&mut self, new_len: usize) {
+        let nl = new_len.min(FULL);
+        let old = self.len as usize;
+        if nl <= CAP {
+            if let Some(ref sp) = self.spill {
+                let copy_n = old.min(nl);
+                self.inline[..copy_n].copy_from_slice(&sp[..copy_n]);
+                self.spill = None;
+            }
+            if nl > old {
+                self.inline[old..nl].fill(T::ZERO);
+            }
+        } else {
+            if self.spill.is_none() {
+                let mut sp = Self::alloc_spill();
+                let copy_n = old.min(CAP);
+                sp[..copy_n].copy_from_slice(&self.inline[..copy_n]);
+                self.spill = Some(sp);
+            } else if nl > old {
+                if let Some(ref mut sp) = self.spill {
+                    sp[old..nl].fill(T::ZERO);
+                }
+            }
+        }
+        self.len = nl as u8;
+    }
+
+    #[inline]
+    fn fill_zero(&mut self, new_len: usize) {
+        let nl = new_len.min(FULL);
+        if nl <= CAP {
+            self.spill = None;
+            self.inline[..nl].fill(T::ZERO);
+        } else {
+            if let Some(ref mut sp) = self.spill {
+                sp[..nl].fill(T::ZERO);
+            } else {
+                self.spill = Some(Self::alloc_spill());
+            }
+        }
+        self.len = nl as u8;
+    }
+
+    #[inline]
+    fn to_full_array(&self) -> [T; FULL] {
+        let mut out = [T::ZERO; FULL];
+        let n = (self.len as usize).min(FULL);
+        out[..n].copy_from_slice(&self[..n]);
+        out
+    }
+}
+
+impl<T: SmallZero, const CAP: usize, const FULL: usize> std::ops::Deref
+    for SmallArray<T, CAP, FULL>
+{
+    type Target = [T];
+    #[inline(always)]
+    fn deref(&self) -> &[T] {
+        let n = self.len as usize;
+        if let Some(ref sp) = self.spill {
+            &sp[..n]
+        } else {
+            &self.inline[..n]
+        }
+    }
+}
+
+impl<T: SmallZero, const CAP: usize, const FULL: usize> std::ops::DerefMut
+    for SmallArray<T, CAP, FULL>
+{
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [T] {
+        let n = self.len as usize;
+        if let Some(ref mut sp) = self.spill {
+            &mut sp[..n]
+        } else {
+            &mut self.inline[..n]
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LeggedNaInline {
+    q_node_tgt: [[f64; 3]; MAX_NON_ANC],
+    u_j: [[f64; 3]; MAX_NON_ANC],
+    f: [[f64; 3]; MAX_NON_ANC],
+}
+
+#[derive(Clone, Debug)]
+struct LeggedNaSpill {
+    q_node_tgt: Vec<[f64; 3]>,
+    u_j: Vec<[f64; 3]>,
+    f: Vec<[f64; 3]>,
+}
+
+#[derive(Clone, Debug)]
+struct LeggedNaBuf {
+    len: u8,
+    inline: LeggedNaInline,
+    spill: Option<Box<LeggedNaSpill>>,
+}
+
+impl LeggedNaBuf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            len: 0,
+            inline: LeggedNaInline {
+                q_node_tgt: [[0.0; 3]; MAX_NON_ANC],
+                u_j: [[0.0; 3]; MAX_NON_ANC],
+                f: [[0.0; 3]; MAX_NON_ANC],
+            },
+            spill: None,
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    fn q_node_tgt(&self) -> &[[f64; 3]] {
+        let n = self.len as usize;
+        if let Some(ref sp) = self.spill {
+            &sp.q_node_tgt[..n]
+        } else {
+            &self.inline.q_node_tgt[..n]
+        }
+    }
+
+    #[inline(always)]
+    fn u_j(&self) -> &[[f64; 3]] {
+        let n = self.len as usize;
+        if let Some(ref sp) = self.spill {
+            &sp.u_j[..n]
+        } else {
+            &self.inline.u_j[..n]
+        }
+    }
+
+    #[inline(always)]
+    fn f(&self) -> &[[f64; 3]] {
+        let n = self.len as usize;
+        if let Some(ref sp) = self.spill {
+            &sp.f[..n]
+        } else {
+            &self.inline.f[..n]
+        }
+    }
+
+    #[inline(always)]
+    fn tri_mut(&mut self) -> (&mut [[f64; 3]], &mut [[f64; 3]], &mut [[f64; 3]]) {
+        let n = self.len as usize;
+        if let Some(ref mut sp) = self.spill {
+            (
+                &mut sp.q_node_tgt[..n],
+                &mut sp.u_j[..n],
+                &mut sp.f[..n],
+            )
+        } else {
+            (
+                &mut self.inline.q_node_tgt[..n],
+                &mut self.inline.u_j[..n],
+                &mut self.inline.f[..n],
+            )
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+        self.spill = None;
+    }
+
+    #[inline]
+    fn resize(&mut self, new_len: usize) {
+        let nl = new_len.min(MAX_NODES);
+        let old = self.len as usize;
+        if nl <= MAX_NON_ANC {
+            if let Some(sp) = self.spill.take() {
+                let copy_n = old.min(nl);
+                self.inline.q_node_tgt[..copy_n].copy_from_slice(&sp.q_node_tgt[..copy_n]);
+                self.inline.u_j[..copy_n].copy_from_slice(&sp.u_j[..copy_n]);
+                self.inline.f[..copy_n].copy_from_slice(&sp.f[..copy_n]);
+            }
+            if nl > old {
+                self.inline.q_node_tgt[old..nl].fill([0.0; 3]);
+                self.inline.u_j[old..nl].fill([0.0; 3]);
+                self.inline.f[old..nl].fill([0.0; 3]);
+            }
+        } else {
+            if self.spill.is_none() {
+                let mut sp = Box::new(LeggedNaSpill {
+                    q_node_tgt: vec![[0.0; 3]; nl],
+                    u_j: vec![[0.0; 3]; nl],
+                    f: vec![[0.0; 3]; nl],
+                });
+                let copy_n = old.min(MAX_NON_ANC);
+                sp.q_node_tgt[..copy_n].copy_from_slice(&self.inline.q_node_tgt[..copy_n]);
+                sp.u_j[..copy_n].copy_from_slice(&self.inline.u_j[..copy_n]);
+                sp.f[..copy_n].copy_from_slice(&self.inline.f[..copy_n]);
+                self.spill = Some(sp);
+            } else if let Some(ref mut sp) = self.spill {
+                sp.q_node_tgt.resize(nl, [0.0; 3]);
+                sp.u_j.resize(nl, [0.0; 3]);
+                sp.f.resize(nl, [0.0; 3]);
+            }
+        }
+        self.len = nl as u8;
+    }
+
+    #[inline]
+    fn reset_from_q(&mut self, rest_na: &[[f64; 3]]) {
+        let nl = rest_na.len().min(MAX_NODES);
+        if nl <= MAX_NON_ANC {
+            self.spill = None;
+            self.inline.q_node_tgt[..nl].copy_from_slice(&rest_na[..nl]);
+            self.inline.u_j[..nl].fill([0.0; 3]);
+            self.inline.f[..nl].fill([0.0; 3]);
+        } else {
+            self.spill = Some(Box::new(LeggedNaSpill {
+                q_node_tgt: rest_na[..nl].to_vec(),
+                u_j: vec![[0.0; 3]; nl],
+                f: vec![[0.0; 3]; nl],
+            }));
+        }
+        self.len = nl as u8;
+    }
+
+    #[inline]
+    fn from_vecs(q: Vec<[f64; 3]>, u: Vec<[f64; 3]>, f: Vec<[f64; 3]>) -> Self {
+        let nl = q.len().min(MAX_NODES);
+        if nl <= MAX_NON_ANC {
+            let mut out = Self::new();
+            out.inline.q_node_tgt[..nl].copy_from_slice(&q[..nl]);
+            out.inline.u_j[..nl].copy_from_slice(&u[..nl]);
+            out.inline.f[..nl].copy_from_slice(&f[..nl]);
+            out.len = nl as u8;
+            out
+        } else {
+            Self {
+                len: nl as u8,
+                inline: LeggedNaInline {
+                    q_node_tgt: [[0.0; 3]; MAX_NON_ANC],
+                    u_j: [[0.0; 3]; MAX_NON_ANC],
+                    f: [[0.0; 3]; MAX_NON_ANC],
+                },
+                spill: Some(Box::new(LeggedNaSpill {
+                    q_node_tgt: q,
+                    u_j: u,
+                    f,
+                })),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PendingActuatorStaging {
+    tick: u64,
+    struct_sig: u64,
+    cache_key: CacheKey,
+    budget_j: f64,
+    enforce_budget: bool,
+    clamped: bool,
+    any_changed: bool,
+    param_work_pos_j: f64,
+    param_work_net_j: f64,
+    nonfinite: bool,
+    gamma_init: f64,
+    cand_hinge_target: [f64; MAX_HINGES],
+    des_hinge_target: [f64; MAX_HINGES],
+    cand_hydro_target: [f64; MAX_NODES],
+    des_hydro_target: [f64; MAX_NODES],
+}
+
+impl Default for PendingActuatorStaging {
+    fn default() -> Self {
+        Self {
+            tick: 0,
+            struct_sig: 0,
+            cache_key: CacheKey::default(),
+            budget_j: 0.0,
+            enforce_budget: false,
+            clamped: false,
+            any_changed: false,
+            param_work_pos_j: 0.0,
+            param_work_net_j: 0.0,
+            nonfinite: false,
+            gamma_init: 1.0,
+            cand_hinge_target: [0.0; MAX_HINGES],
+            des_hinge_target: [0.0; MAX_HINGES],
+            cand_hydro_target: [0.0; MAX_NODES],
+            des_hydro_target: [0.0; MAX_NODES],
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PersistentWorkSnapshot {
     prev_hinge_u_j: [f64; MAX_HINGES],
@@ -952,6 +1366,25 @@ struct PersistentWorkSnapshot {
     prev_strut_f: Vec<f64>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct TwistStrutActuatorState {
+    prev_twist_u_j: Vec<f64>,
+    prev_twist_f: Vec<f64>,
+    prev_strut_u_j: Vec<f64>,
+    prev_strut_f: Vec<f64>,
+}
+
+impl TwistStrutActuatorState {
+    #[allow(dead_code)]
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.prev_twist_u_j.is_empty()
+            && self.prev_twist_f.is_empty()
+            && self.prev_strut_u_j.is_empty()
+            && self.prev_strut_f.is_empty()
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ActuatorEnergyState {
     cache_key: CacheKey,
@@ -960,44 +1393,58 @@ struct ActuatorEnergyState {
     nh_active: u8,
     swim_pitched: bool,
     canonical_physics: bool,
-    prev_hinge_target: [f64; MAX_HINGES],
-    prev_hydro_target: [f64; MAX_NODES],
-    pending_valid: bool,
-    pending_tick: u64,
-    pending_struct_sig: u64,
-    pending_cache_key: CacheKey,
-    pending_budget_j: f64,
-    pending_enforce_budget: bool,
-    pending_clamped: bool,
-    pending_any_changed: bool,
-    pending_param_work_pos_j: f64,
-    pending_param_work_net_j: f64,
-    pending_nonfinite: bool,
-    pending_gamma_init: f64,
-    pending_cand_hinge_target: [f64; MAX_HINGES],
-    pending_des_hinge_target: [f64; MAX_HINGES],
-    pending_cand_hydro_target: [f64; MAX_NODES],
-    pending_des_hydro_target: [f64; MAX_NODES],
-    prev_hinge_u_j: [f64; MAX_HINGES],
-    prev_hinge_f: [[f64; 3]; MAX_HINGES],
-    prev_hydro_u_j: [f64; MAX_NODES],
-    prev_hydro_f: [f64; MAX_NODES],
-    prev_edge_u_j: [f64; MAX_NODES],
-    prev_edge_f: [f64; MAX_NODES],
-    prev_twist_u_j: Vec<f64>,
-    prev_twist_f: Vec<f64>,
-    prev_strut_u_j: Vec<f64>,
-    prev_strut_f: Vec<f64>,
+    hinge_keys_valid: bool,
+    prev_u_bounded: bool,
+    pending: Option<Box<PendingActuatorStaging>>,
+    prev_hinge_target: SmallArray<f64, ACTUATOR_INLINE_HINGES, MAX_HINGES>,
+    prev_hinge_u_j: SmallArray<f64, ACTUATOR_INLINE_HINGES, MAX_HINGES>,
+    prev_hinge_f: SmallArray<[f64; 3], ACTUATOR_INLINE_HINGES, MAX_HINGES>,
+    hinge_keys: SmallArray<(u8, u8, u8, bool), ACTUATOR_INLINE_HINGES, MAX_HINGES>,
+    prev_hydro_target: SmallArray<f64, INLINE_NODES, MAX_NODES>,
+    prev_hydro_u_j: SmallArray<f64, INLINE_NODES, MAX_NODES>,
+    prev_hydro_f: SmallArray<f64, INLINE_NODES, MAX_NODES>,
+    prev_edge_u_j: SmallArray<f64, INLINE_NODES, MAX_NODES>,
+    prev_edge_f: SmallArray<f64, INLINE_NODES, MAX_NODES>,
+    twist_strut: Option<Box<TwistStrutActuatorState>>,
     legged_prev_q_anc_len: Option<[f64; 3]>,
-    legged_prev_q_node_tgt: Vec<[f64; 3]>,
     prev_leg_anc_u_j: [f64; 3],
     prev_leg_anc_f: [f64; 3],
-    prev_leg_na_u_j: Vec<[f64; 3]>,
-    prev_leg_na_f: Vec<[f64; 3]>,
+    legged_na: LeggedNaBuf,
     last_structural_energy_loss_j: f64,
     pending_remapped_hinges: Option<Vec<(u8, u8, u8, bool, f64, f64, [f64; 3])>>,
-    hinge_keys: [(u8, u8, u8, bool); MAX_HINGES],
-    hinge_keys_valid: bool,
+}
+
+const _: () = assert!(std::mem::size_of::<ActuatorEnergyState>() <= 1440);
+
+pub const fn actuator_energy_state_size_bytes() -> usize {
+    std::mem::size_of::<ActuatorEnergyState>()
+}
+
+static DIAG_ENSURE_CACHE_ENABLED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static DIAG_ENSURE_CACHE_MISSES: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static DIAG_ENSURE_CACHE_ARC_HITS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static DIAG_ENSURE_CACHE_FULL_REBUILDS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+pub fn set_ensure_cache_diag_enabled(enabled: bool) {
+    if enabled {
+        DIAG_ENSURE_CACHE_MISSES.store(0, core::sync::atomic::Ordering::Relaxed);
+        DIAG_ENSURE_CACHE_ARC_HITS.store(0, core::sync::atomic::Ordering::Relaxed);
+        DIAG_ENSURE_CACHE_FULL_REBUILDS.store(0, core::sync::atomic::Ordering::Relaxed);
+    }
+    DIAG_ENSURE_CACHE_ENABLED.store(enabled, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn take_ensure_cache_diag() -> (u64, u64, u64) {
+    DIAG_ENSURE_CACHE_ENABLED.store(false, core::sync::atomic::Ordering::Relaxed);
+    (
+        DIAG_ENSURE_CACHE_MISSES.swap(0, core::sync::atomic::Ordering::Relaxed),
+        DIAG_ENSURE_CACHE_ARC_HITS.swap(0, core::sync::atomic::Ordering::Relaxed),
+        DIAG_ENSURE_CACHE_FULL_REBUILDS.swap(0, core::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 impl ActuatorEnergyState {
@@ -1009,7 +1456,7 @@ impl ActuatorEnergyState {
                 lost += u;
             }
         }
-        for uv in &self.prev_leg_na_u_j {
+        for uv in self.legged_na.u_j() {
             for &u in uv {
                 if u.is_finite() && u > 0.0 {
                     lost += u;
@@ -1017,41 +1464,145 @@ impl ActuatorEnergyState {
             }
         }
         self.legged_prev_q_anc_len = None;
-        self.legged_prev_q_node_tgt.clear();
         self.prev_leg_anc_u_j = [0.0; 3];
         self.prev_leg_anc_f = [0.0; 3];
-        self.prev_leg_na_u_j.clear();
-        self.prev_leg_na_f.clear();
+        self.legged_na.clear();
         lost
+    }
+
+    #[inline]
+    fn set_pending_valid_flag(&mut self, valid: bool) {
+        if valid {
+            if self.pending.is_none() {
+                self.pending = Some(Box::new(PendingActuatorStaging::default()));
+            }
+        } else {
+            self.pending = None;
+        }
+    }
+
+    #[inline]
+    fn twist_u_j(&self) -> &[f64] {
+        self.twist_strut
+            .as_deref()
+            .map_or(&[], |ts| ts.prev_twist_u_j.as_slice())
+    }
+
+    #[inline]
+    fn twist_f(&self) -> &[f64] {
+        self.twist_strut
+            .as_deref()
+            .map_or(&[], |ts| ts.prev_twist_f.as_slice())
+    }
+
+    #[inline]
+    fn strut_u_j(&self) -> &[f64] {
+        self.twist_strut
+            .as_deref()
+            .map_or(&[], |ts| ts.prev_strut_u_j.as_slice())
+    }
+
+    #[inline]
+    fn strut_f(&self) -> &[f64] {
+        self.twist_strut
+            .as_deref()
+            .map_or(&[], |ts| ts.prev_strut_f.as_slice())
+    }
+
+    #[inline]
+    fn twist_strut_mut(&mut self) -> &mut TwistStrutActuatorState {
+        self.twist_strut
+            .get_or_insert_with(|| Box::new(TwistStrutActuatorState::default()))
+            .as_mut()
+    }
+
+    #[inline]
+    fn clear_twist_strut(&mut self) {
+        self.twist_strut = None;
     }
 
     fn snapshot_work(&self) -> PersistentWorkSnapshot {
         PersistentWorkSnapshot {
-            prev_hinge_u_j: self.prev_hinge_u_j,
-            prev_hinge_f: self.prev_hinge_f,
-            prev_hydro_u_j: self.prev_hydro_u_j,
-            prev_hydro_f: self.prev_hydro_f,
-            prev_edge_u_j: self.prev_edge_u_j,
-            prev_edge_f: self.prev_edge_f,
-            prev_twist_u_j: self.prev_twist_u_j.clone(),
-            prev_twist_f: self.prev_twist_f.clone(),
-            prev_strut_u_j: self.prev_strut_u_j.clone(),
-            prev_strut_f: self.prev_strut_f.clone(),
+            prev_hinge_u_j: self.prev_hinge_u_j.to_full_array(),
+            prev_hinge_f: self.prev_hinge_f.to_full_array(),
+            prev_hydro_u_j: self.prev_hydro_u_j.to_full_array(),
+            prev_hydro_f: self.prev_hydro_f.to_full_array(),
+            prev_edge_u_j: self.prev_edge_u_j.to_full_array(),
+            prev_edge_f: self.prev_edge_f.to_full_array(),
+            prev_twist_u_j: self.twist_u_j().to_vec(),
+            prev_twist_f: self.twist_f().to_vec(),
+            prev_strut_u_j: self.strut_u_j().to_vec(),
+            prev_strut_f: self.strut_f().to_vec(),
         }
     }
 
     fn restore_work(&mut self, snap: PersistentWorkSnapshot) {
-        self.prev_hinge_u_j = snap.prev_hinge_u_j;
-        self.prev_hinge_f = snap.prev_hinge_f;
-        self.prev_hydro_u_j = snap.prev_hydro_u_j;
-        self.prev_hydro_f = snap.prev_hydro_f;
-        self.prev_edge_u_j = snap.prev_edge_u_j;
-        self.prev_edge_f = snap.prev_edge_f;
-        self.prev_twist_u_j = snap.prev_twist_u_j;
-        self.prev_twist_f = snap.prev_twist_f;
-        self.prev_strut_u_j = snap.prev_strut_u_j;
-        self.prev_strut_f = snap.prev_strut_f;
+        let nh = usize::from(self.nh_active).min(MAX_HINGES);
+        let n = usize::from(self.n_active).min(MAX_NODES);
+        self.prev_hinge_u_j = SmallArray::from_full_array(&snap.prev_hinge_u_j, nh);
+        self.prev_hinge_f = SmallArray::from_full_array(&snap.prev_hinge_f, nh);
+        self.prev_hydro_u_j = SmallArray::from_full_array(&snap.prev_hydro_u_j, n);
+        self.prev_hydro_f = SmallArray::from_full_array(&snap.prev_hydro_f, n);
+        self.prev_edge_u_j = SmallArray::from_full_array(&snap.prev_edge_u_j, n);
+        self.prev_edge_f = SmallArray::from_full_array(&snap.prev_edge_f, n);
+        if snap.prev_twist_u_j.is_empty()
+            && snap.prev_twist_f.is_empty()
+            && snap.prev_strut_u_j.is_empty()
+            && snap.prev_strut_f.is_empty()
+        {
+            self.twist_strut = None;
+        } else {
+            let ts = self.twist_strut_mut();
+            ts.prev_twist_u_j = snap.prev_twist_u_j;
+            ts.prev_twist_f = snap.prev_twist_f;
+            ts.prev_strut_u_j = snap.prev_strut_u_j;
+            ts.prev_strut_f = snap.prev_strut_f;
+        }
+        self.recompute_prev_u_bounded();
     }
+
+    #[inline]
+    fn recompute_prev_u_bounded(&mut self) {
+        let n = usize::from(self.n_active).min(self.prev_hydro_u_j.len());
+        let nh = usize::from(self.nh_active).min(self.prev_hinge_u_j.len());
+        let su = self.strut_u_j();
+        self.prev_u_bounded = self.prev_hydro_u_j[..n]
+            .iter()
+            .chain(self.prev_hinge_u_j[..nh].iter())
+            .chain(su.iter())
+            .all(|&u| u.is_finite() && u.abs() <= 1.0e150);
+    }
+}
+
+#[cfg(test)]
+fn pending_staging_bit_eq(a: &PendingActuatorStaging, b: &PendingActuatorStaging) -> bool {
+    a.tick == b.tick
+        && a.struct_sig == b.struct_sig
+        && a.cache_key == b.cache_key
+        && a.budget_j.to_bits() == b.budget_j.to_bits()
+        && a.enforce_budget == b.enforce_budget
+        && a.clamped == b.clamped
+        && a.any_changed == b.any_changed
+        && a.param_work_pos_j.to_bits() == b.param_work_pos_j.to_bits()
+        && a.param_work_net_j.to_bits() == b.param_work_net_j.to_bits()
+        && a.nonfinite == b.nonfinite
+        && a.gamma_init.to_bits() == b.gamma_init.to_bits()
+        && a.cand_hinge_target
+            .iter()
+            .zip(b.cand_hinge_target.iter())
+            .all(|(x, y)| x.to_bits() == y.to_bits())
+        && a.des_hinge_target
+            .iter()
+            .zip(b.des_hinge_target.iter())
+            .all(|(x, y)| x.to_bits() == y.to_bits())
+        && a.cand_hydro_target
+            .iter()
+            .zip(b.cand_hydro_target.iter())
+            .all(|(x, y)| x.to_bits() == y.to_bits())
+        && a.des_hydro_target
+            .iter()
+            .zip(b.des_hydro_target.iter())
+            .all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1397,9 +1948,9 @@ impl ScalarTrialWork {
         Self {
             sub_idx: 0,
             zero_budget,
-            prev_hinge_target: st.prev_hinge_target,
+            prev_hinge_target: st.prev_hinge_target.to_full_array(),
             cand_hinge_target,
-            prev_hydro_target: st.prev_hydro_target,
+            prev_hydro_target: st.prev_hydro_target.to_full_array(),
             cand_hydro_target,
             work_snap: st.snapshot_work(),
             ledger,
@@ -2118,6 +2669,8 @@ struct ColdNode {
     rest_axis: [f64; 3],
     vol_m3: f64,
     rest_len: f64,
+    half_inv_rest_len: f64,
+    max_arc_rest_len: f64,
     r0: f64,
     seg_len: f64,
     log_2l_r0: f64,
@@ -2229,6 +2782,15 @@ struct LeggedCache {
     sref_anc: [f64; 3],
     anc_inv_den: [f64; 3],
     sref_node: Vec<[f64; 3]>,
+}
+
+/// Preserved attempt-0 leg IK scalars & targets used to resume an exact retry1 without recomputing attempt-0 IK.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PrecomputedLeggedAttempt0 {
+    pub(crate) wp_0: f64,
+    pub(crate) m_non_anc: usize,
+    pub(crate) raw_q_anc_len: [f64; 3],
+    pub(crate) raw_q_node_tgt: [[f64; 3]; MAX_NON_ANC],
 }
 
 /// Compact per-quad legged IK targets and scalars for zero-copy 4-wide AVX2 batching.
@@ -2435,6 +2997,8 @@ fn cold_node_eq_bits(a: &ColdNode, b: &ColdNode) -> bool {
         && a.rest_axis[2].to_bits() == b.rest_axis[2].to_bits()
         && a.vol_m3.to_bits() == b.vol_m3.to_bits()
         && a.rest_len.to_bits() == b.rest_len.to_bits()
+        && a.half_inv_rest_len.to_bits() == b.half_inv_rest_len.to_bits()
+        && a.max_arc_rest_len.to_bits() == b.max_arc_rest_len.to_bits()
         && a.r0.to_bits() == b.r0.to_bits()
         && a.seg_len.to_bits() == b.seg_len.to_bits()
         && a.log_2l_r0.to_bits() == b.log_2l_r0.to_bits()
@@ -9525,7 +10089,7 @@ impl Mechanics {
     pub fn invalidate_cache(&mut self) {
         self.cache = None;
         if let Some(st) = self.actuator_energy.as_deref_mut() {
-            st.pending_valid = false;
+            st.pending = None;
         }
     }
 
@@ -9533,14 +10097,24 @@ impl Mechanics {
     /// without resetting the articulated body back to planar default. Returns surviving active node count.
     pub fn remap_survivors(&mut self, remap: &[Option<u8>]) -> usize {
         if let Some(st) = self.actuator_energy.as_deref_mut() {
-            let old_n = usize::from(st.n_active).min(MAX_NODES);
-            let mut new_hydro_t = [0.0f64; MAX_NODES];
-            let mut new_hydro_u = [0.0f64; MAX_NODES];
-            let mut new_hydro_f = [0.0f64; MAX_NODES];
+            let old_n = usize::from(st.n_active)
+                .min(st.prev_hydro_u_j.len())
+                .min(MAX_NODES);
+            let new_n = remap.iter().filter(|s| s.is_some()).count().min(MAX_NODES);
+            let max_dst_n = remap
+                .iter()
+                .filter_map(|&x| x.map(|v| usize::from(v) + 1))
+                .max()
+                .unwrap_or(0)
+                .min(MAX_NODES);
+            let out_n = new_n.max(max_dst_n);
+            let mut new_hydro_t = SmallArray::<f64, INLINE_NODES, MAX_NODES>::new_zeroed(out_n);
+            let mut new_hydro_u = SmallArray::<f64, INLINE_NODES, MAX_NODES>::new_zeroed(out_n);
+            let mut new_hydro_f = SmallArray::<f64, INLINE_NODES, MAX_NODES>::new_zeroed(out_n);
             let mut lost_j = 0.0f64;
             for old_i in 0..old_n {
                 match remap.get(old_i).copied().flatten() {
-                    Some(ni) if usize::from(ni) < MAX_NODES => {
+                    Some(ni) if usize::from(ni) < out_n => {
                         let dst = usize::from(ni);
                         new_hydro_t[dst] = st.prev_hydro_target[old_i];
                         new_hydro_u[dst] = st.prev_hydro_u_j[old_i];
@@ -9559,23 +10133,25 @@ impl Mechanics {
                     lost_j += u;
                 }
             }
-            for &u in &st.prev_edge_u_j {
+            for &u in st.prev_edge_u_j.iter() {
                 if u.is_finite() && u > 0.0 {
                     lost_j += u;
                 }
             }
-            for &u in &st.prev_twist_u_j {
+            for &u in st.twist_u_j() {
                 if u.is_finite() && u > 0.0 {
                     lost_j += u;
                 }
             }
-            for &u in &st.prev_strut_u_j {
+            for &u in st.strut_u_j() {
                 if u.is_finite() && u > 0.0 {
                     lost_j += u;
                 }
             }
             let mut remapped_hinges = None;
-            let old_nh = usize::from(st.nh_active).min(MAX_HINGES);
+            let old_nh = usize::from(st.nh_active)
+                .min(st.prev_hinge_u_j.len())
+                .min(MAX_HINGES);
             if let Some(prev_remapped) = st.pending_remapped_hinges.take() {
                 let mut kept = Vec::with_capacity(prev_remapped.len());
                 for (a, b, ch, u3d, pt, pu, pf) in prev_remapped {
@@ -9595,7 +10171,7 @@ impl Mechanics {
                     }
                 }
                 remapped_hinges = Some(kept);
-            } else if st.hinge_keys_valid {
+            } else if st.hinge_keys_valid && old_nh <= st.hinge_keys.len() {
                 let mut kept = Vec::with_capacity(old_nh);
                 for idx in 0..old_nh {
                     let (a, b, ch, u3d) = st.hinge_keys[idx];
@@ -9666,25 +10242,23 @@ impl Mechanics {
             st.prev_hydro_target = new_hydro_t;
             st.prev_hydro_u_j = new_hydro_u;
             st.prev_hydro_f = new_hydro_f;
-            st.prev_edge_u_j = [0.0; MAX_NODES];
-            st.prev_edge_f = [0.0; MAX_NODES];
-            st.prev_hinge_target = [0.0; MAX_HINGES];
-            st.prev_hinge_u_j = [0.0; MAX_HINGES];
-            st.prev_hinge_f = [[0.0; 3]; MAX_HINGES];
-            st.hinge_keys = [(0, 0, 0, false); MAX_HINGES];
+            st.prev_edge_u_j = SmallArray::new_zeroed(out_n);
+            st.prev_edge_f = SmallArray::new_zeroed(out_n);
+            st.prev_hinge_target = SmallArray::new_zeroed(0);
+            st.prev_hinge_u_j = SmallArray::new_zeroed(0);
+            st.prev_hinge_f = SmallArray::new_zeroed(0);
+            st.hinge_keys = SmallArray::new_zeroed(0);
             st.hinge_keys_valid = false;
-            st.prev_twist_u_j.clear();
-            st.prev_twist_f.clear();
-            st.prev_strut_u_j.clear();
-            st.prev_strut_f.clear();
+            st.clear_twist_strut();
             lost_j += st.discard_legged_history_to_loss();
-            st.pending_valid = false;
+            st.pending = None;
             st.cache_key = CacheKey::default();
             st.struct_sig = 0;
-            st.n_active = remap.iter().filter(|s| s.is_some()).count().min(MAX_NODES) as u8;
+            st.n_active = new_n as u8;
             st.nh_active = 0;
             st.last_structural_energy_loss_j += lost_j;
             st.pending_remapped_hinges = remapped_hinges;
+            st.recompute_prev_u_bounded();
         }
         if self.pos.is_empty() {
             self.cache = None;
@@ -11159,6 +11733,18 @@ impl Mechanics {
         Some((sin_theta, edge_ratio))
     }
 
+    #[inline]
+    pub fn actuator_energy_summary(&self) -> Option<(u8, u8, bool)> {
+        self.actuator_energy
+            .as_ref()
+            .map(|st| (st.n_active, st.nh_active, st.legged_prev_q_anc_len.is_some()))
+    }
+
+    #[inline]
+    pub fn cached_leggy_state(&self) -> u8 {
+        self.cache.as_deref().map_or(0, |c| c.legged_state)
+    }
+
     /// Ensure the split hot/cold structural cache matches `(n, self.swim_pitched, g)`.
     /// Hit path checks inline `key` at offset `+0x00` with zero stack spills (`__chkstk`);
     /// cache misses call outlined `#[cold] #[inline(never)] rebuild_cache`.
@@ -11200,44 +11786,63 @@ impl Mechanics {
         self.rebuild_cache_inner(g, n, key, true);
     }
 
-    #[cold]
-    #[inline(never)]
+    #[inline]
+    fn install_built_mech_hit(
+        &mut self,
+        n: usize,
+        key: CacheKey,
+        hit: &BuiltMechEntry,
+        sync_dispatch: bool,
+    ) {
+        let c: &mut MechanicsCache = self
+            .cache
+            .get_or_insert_with(|| Box::new(MechanicsCache::default()))
+            .as_mut();
+        c.key = key;
+        c.n = n;
+        c.n_hinges = hit.n_hinges;
+        c.yaw_valid = false;
+        c.set_last_yaw(None);
+        c.last_cy = 1.0;
+        c.last_sy = 0.0;
+        c.last_rot = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        c.legged_quad_key = u32::MAX;
+        c.legged_quad_sig = 0;
+        c.legged_state = 0;
+        c.legged = None;
+        c.inv_total_mass = hit.inv_total_mass;
+        c.actuator_struct_sig = hit.actuator_struct_sig;
+        c.geom = std::sync::Arc::clone(&hit.geom);
+        c.nodes = std::sync::Arc::clone(&hit.nodes);
+        if c.hot_hinges.len() == hit.hot_hinges.len() {
+            c.hot_hinges.copy_from_slice(&hit.hot_hinges);
+        } else {
+            c.hot_hinges = hit.hot_hinges.as_slice().into();
+        }
+        if sync_dispatch {
+            self.sync_dispatch_fast();
+        }
+    }
+
     fn rebuild_cache_inner(&mut self, g: &Graph, n: usize, key: CacheKey, sync_dispatch: bool) {
+        let diag_on = DIAG_ENSURE_CACHE_ENABLED.load(core::sync::atomic::Ordering::Relaxed);
+        if diag_on {
+            DIAG_ENSURE_CACHE_MISSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
         let rest_fwd = self.rest_forward_angle(g);
         let swim_pitched = self.swim_pitched;
         let build_key_opt = MechBuildKeyInline::from_inputs(self, g, n, swim_pitched, rest_fwd);
         if let Some((ref bkey, h_lo, h_hi)) = build_key_opt {
             if let Some(hit) = lookup_built_mech(bkey, h_lo, h_hi) {
-                let c: &mut MechanicsCache = self
-                    .cache
-                    .get_or_insert_with(|| Box::new(MechanicsCache::default()))
-                    .as_mut();
-                c.key = key;
-                c.n = n;
-                c.n_hinges = hit.n_hinges;
-                c.yaw_valid = false;
-                c.set_last_yaw(None);
-                c.last_cy = 1.0;
-                c.last_sy = 0.0;
-                c.last_rot = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-                c.legged_quad_key = u32::MAX;
-                c.legged_quad_sig = 0;
-                c.legged_state = 0;
-                c.legged = None;
-                c.inv_total_mass = hit.inv_total_mass;
-                c.actuator_struct_sig = hit.actuator_struct_sig;
-                c.geom = std::sync::Arc::clone(&hit.geom);
-                c.nodes = std::sync::Arc::clone(&hit.nodes);
-                if c.hot_hinges.len() == hit.hot_hinges.len() {
-                    c.hot_hinges.copy_from_slice(&hit.hot_hinges);
-                } else {
-                    c.hot_hinges = hit.hot_hinges.as_slice().into();
+                if diag_on {
+                    DIAG_ENSURE_CACHE_ARC_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 }
-                if sync_dispatch {
-                    self.sync_dispatch_fast();
-                }
+                self.install_built_mech_hit(n, key, &hit, sync_dispatch);
                 return;
             }
+        }
+        if diag_on {
+            DIAG_ENSURE_CACHE_FULL_REBUILDS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         let c: &mut MechanicsCache = self
             .cache
@@ -11304,6 +11909,13 @@ impl Mechanics {
                     * gn.radius_m
                     * gn.radius_m;
                 cold_nodes[i].rest_len = rest_len;
+                let (hi_rl, ma_rl) = if rest_len.is_finite() && rest_len > 1e-12 {
+                    (0.5 / rest_len, 0.25 * rest_len)
+                } else {
+                    (0.0, 0.0)
+                };
+                cold_nodes[i].half_inv_rest_len = hi_rl;
+                cold_nodes[i].max_arc_rest_len = ma_rl;
                 cold_nodes[i].r0 = gn.radius_m;
                 if p != 255 {
                     let pi = usize::from(p);
@@ -13105,8 +13717,10 @@ impl Mechanics {
         let hot = c.hot_hinges_slice();
         let meta = c.hinge_meta_slice();
         let cold = c.cold_nodes_slice();
-        let mut prev_hinge_target = [0.0f64; MAX_HINGES];
-        let mut hinge_keys = [(0u8, 0u8, 0u8, false); MAX_HINGES];
+        let mut prev_hinge_target =
+            SmallArray::<f64, ACTUATOR_INLINE_HINGES, MAX_HINGES>::new_zeroed(nh);
+        let mut hinge_keys =
+            SmallArray::<(u8, u8, u8, bool), ACTUATOR_INLINE_HINGES, MAX_HINGES>::new_zeroed(nh);
         for idx in 0..nh {
             prev_hinge_target[idx] = if hot[idx].unsigned_3d {
                 meta[idx].p0
@@ -13115,7 +13729,7 @@ impl Mechanics {
             };
             hinge_keys[idx] = (hot[idx].a, hot[idx].b, hot[idx].c, hot[idx].unsigned_3d);
         }
-        let mut prev_hydro_target = [0.0f64; MAX_NODES];
+        let mut prev_hydro_target = SmallArray::<f64, INLINE_NODES, MAX_NODES>::new_zeroed(n);
         for i in 0..n {
             prev_hydro_target[i] = cold[i].rest_len;
         }
@@ -13124,6 +13738,16 @@ impl Mechanics {
             .cosserat_geom
             .as_deref()
             .map_or(0, |cg| cg.twist_pairs.len());
+        let twist_strut = if n_tw > 0 || c.geom.n_struts > 0 {
+            Some(Box::new(TwistStrutActuatorState {
+                prev_twist_u_j: vec![0.0; n_tw],
+                prev_twist_f: vec![0.0; n_tw],
+                prev_strut_u_j: vec![0.0; c.geom.n_struts],
+                prev_strut_f: vec![0.0; c.geom.n_struts],
+            }))
+        } else {
+            None
+        };
         Box::new(ActuatorEnergyState {
             cache_key: c.key,
             struct_sig: Self::compute_actuator_struct_sig(c),
@@ -13131,47 +13755,29 @@ impl Mechanics {
             nh_active: nh as u8,
             swim_pitched: c.key.swim_pitched,
             canonical_physics,
+            hinge_keys_valid: true,
+            prev_u_bounded: true,
+            pending: None,
             prev_hinge_target,
+            prev_hinge_u_j: SmallArray::new_zeroed(nh),
+            prev_hinge_f: SmallArray::new_zeroed(nh),
+            hinge_keys,
             prev_hydro_target,
-            pending_valid: false,
-            pending_tick: 0,
-            pending_struct_sig: 0,
-            pending_cache_key: CacheKey::default(),
-            pending_budget_j: 0.0,
-            pending_enforce_budget: false,
-            pending_clamped: false,
-            pending_any_changed: false,
-            pending_param_work_pos_j: 0.0,
-            pending_param_work_net_j: 0.0,
-            pending_nonfinite: false,
-            pending_gamma_init: 1.0,
-            pending_cand_hinge_target: [0.0; MAX_HINGES],
-            pending_des_hinge_target: [0.0; MAX_HINGES],
-            pending_cand_hydro_target: [0.0; MAX_NODES],
-            pending_des_hydro_target: [0.0; MAX_NODES],
-            prev_hinge_u_j: [0.0; MAX_HINGES],
-            prev_hinge_f: [[0.0; 3]; MAX_HINGES],
-            prev_hydro_u_j: [0.0; MAX_NODES],
-            prev_hydro_f: [0.0; MAX_NODES],
-            prev_edge_u_j: [0.0; MAX_NODES],
-            prev_edge_f: [0.0; MAX_NODES],
-            prev_twist_u_j: vec![0.0; n_tw],
-            prev_twist_f: vec![0.0; n_tw],
-            prev_strut_u_j: vec![0.0; c.geom.n_struts],
-            prev_strut_f: vec![0.0; c.geom.n_struts],
+            prev_hydro_u_j: SmallArray::new_zeroed(n),
+            prev_hydro_f: SmallArray::new_zeroed(n),
+            prev_edge_u_j: SmallArray::new_zeroed(n),
+            prev_edge_f: SmallArray::new_zeroed(n),
+            twist_strut,
             legged_prev_q_anc_len: None,
-            legged_prev_q_node_tgt: Vec::new(),
             prev_leg_anc_u_j: [0.0; 3],
             prev_leg_anc_f: [0.0; 3],
-            prev_leg_na_u_j: Vec::new(),
-            prev_leg_na_f: Vec::new(),
+            legged_na: LeggedNaBuf::new(),
             last_structural_energy_loss_j: 0.0,
             pending_remapped_hinges: None,
-            hinge_keys,
-            hinge_keys_valid: true,
         })
     }
 
+    #[inline(always)]
     fn reconcile_state_with_cache(
         c: &MechanicsCache,
         st: &mut ActuatorEnergyState,
@@ -13183,150 +13789,122 @@ impl Mechanics {
             && st.pending_remapped_hinges.is_none()
         {
             if !st.hinge_keys_valid {
-                let nh = c.n_hinges.min(MAX_HINGES);
-                let hot = c.hot_hinges_slice();
-                st.hinge_keys = [(0, 0, 0, false); MAX_HINGES];
-                for idx in 0..nh {
-                    st.hinge_keys[idx] =
-                        (hot[idx].a, hot[idx].b, hot[idx].c, hot[idx].unsigned_3d);
-                }
-                st.hinge_keys_valid = true;
+                Self::repair_hinge_keys_cold(c, st);
             }
             st.canonical_physics |= canonical_physics;
             return;
         }
-        let nh = c.n_hinges.min(MAX_HINGES);
-        let n = c.n.min(MAX_NODES);
-        let hot = c.hot_hinges_slice();
-        let meta = c.hinge_meta_slice();
-        let hot_n = c.hot_nodes_slice();
-        let cold_n = c.cold_nodes_slice();
+        Self::reconcile_state_with_cache_cold(c, st, canonical_physics, new_sig);
+    }
 
-        let mut next_hinge_t = [0.0f64; MAX_HINGES];
-        let mut next_hinge_u = [0.0f64; MAX_HINGES];
-        let mut next_hinge_f = [[0.0f64; 3]; MAX_HINGES];
-        let mut lost_j = 0.0f64;
-        if let Some(remapped) = st.pending_remapped_hinges.take() {
-            let prev_nh = usize::from(st.nh_active).min(MAX_HINGES);
-            for &pu in &st.prev_hinge_u_j[..prev_nh] {
-                if pu.is_finite() && pu > 0.0 {
-                    lost_j += pu;
-                }
-            }
-            let mut used = vec![false; remapped.len()];
-            for idx in 0..nh {
+    #[cold]
+    #[inline(never)]
+    fn repair_hinge_keys_cold(c: &MechanicsCache, st: &mut ActuatorEnergyState) {
+        let nh = c.n_hinges.min(MAX_HINGES);
+        let hot = c.hot_hinges_slice();
+        st.hinge_keys.fill_zero(nh);
+        for idx in 0..nh {
+            st.hinge_keys[idx] = (hot[idx].a, hot[idx].b, hot[idx].c, hot[idx].unsigned_3d);
+        }
+        st.hinge_keys_valid = true;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reconcile_state_with_cache_cold(
+        c: &MechanicsCache,
+        st: &mut ActuatorEnergyState,
+        canonical_physics: bool,
+        new_sig: u64,
+    ) {
+        let n_tw = c
+            .geom
+            .cosserat_geom
+            .as_deref()
+            .map_or(0, |cg| cg.twist_pairs.len());
+        Self::reconcile_state_with_meta_cold(
+            c.key,
+            c.n.min(MAX_NODES),
+            c.n_hinges.min(MAX_HINGES),
+            new_sig,
+            c.hot_hinges_slice(),
+            c.hinge_meta_slice(),
+            c.cold_nodes_slice(),
+            n_tw,
+            c.geom.n_struts,
+            st,
+            canonical_physics,
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_state_with_meta_cold(
+        key: CacheKey,
+        n: usize,
+        nh: usize,
+        new_sig: u64,
+        hot: &[HotHinge],
+        meta: &[HingeMeta],
+        cold_n: &[ColdNode],
+        n_tw: usize,
+        n_struts: usize,
+        st: &mut ActuatorEnergyState,
+        canonical_physics: bool,
+    ) {
+        let n = n.min(MAX_NODES);
+        let nh = nh.min(MAX_HINGES);
+
+        let old_nh = usize::from(st.nh_active)
+            .min(st.prev_hinge_u_j.len())
+            .min(MAX_HINGES);
+        let old_n = usize::from(st.n_active)
+            .min(st.prev_hydro_u_j.len())
+            .min(MAX_NODES);
+        let prefix_in_place = st.pending_remapped_hinges.is_none()
+            && st.hinge_keys_valid
+            && old_nh <= nh
+            && old_nh <= st.hinge_keys.len()
+            && old_nh <= st.prev_hinge_target.len()
+            && old_nh <= st.prev_hinge_f.len()
+            && (0..old_nh).all(|idx| {
                 let hh = &hot[idx];
-                if let Some((pos, &(_, _, _, _, pt, pu, pf))) = remapped
-                    .iter()
-                    .enumerate()
-                    .find(|(ri, &(a, b, ch, u3d, _, _, _))| {
-                        !used[*ri]
-                            && a == hh.a
-                            && b == hh.b
-                            && ch == hh.c
-                            && u3d == hh.unsigned_3d
-                    })
-                {
-                    used[pos] = true;
-                    next_hinge_t[idx] = pt;
-                    next_hinge_u[idx] = pu;
-                    next_hinge_f[idx] = pf;
+                st.hinge_keys[idx] == (hh.a, hh.b, hh.c, hh.unsigned_3d)
+            });
+
+        let mut lost_j = 0.0f64;
+        if prefix_in_place {
+            st.prev_hinge_target.ensure_len_zero(nh);
+            st.prev_hinge_u_j.ensure_len_zero(nh);
+            st.prev_hinge_f.ensure_len_zero(nh);
+            st.hinge_keys.ensure_len_zero(nh);
+            for idx in old_nh..nh {
+                let hh = &hot[idx];
+                st.prev_hinge_target[idx] = if hh.unsigned_3d {
+                    meta[idx].p0
                 } else {
-                    next_hinge_t[idx] = if hh.unsigned_3d {
-                        meta[idx].p0
-                    } else {
-                        meta[idx].phi_rest
-                    };
-                }
+                    meta[idx].phi_rest
+                };
+                st.prev_hinge_u_j[idx] = 0.0;
+                st.prev_hinge_f[idx] = [0.0; 3];
+                st.hinge_keys[idx] = (hh.a, hh.b, hh.c, hh.unsigned_3d);
             }
-            for (ri, &(_, _, _, _, _, pu, _)) in remapped.iter().enumerate() {
-                if !used[ri] && pu.is_finite() && pu > 0.0 {
-                    lost_j += pu;
-                }
-            }
-            for i in n..MAX_NODES {
-                let hu = st.prev_hydro_u_j[i];
-                if hu.is_finite() && hu > 0.0 {
-                    lost_j += hu;
-                }
-                st.prev_hydro_target[i] = 0.0;
-                st.prev_hydro_u_j[i] = 0.0;
-                st.prev_hydro_f[i] = 0.0;
-            }
-            for &eu in &st.prev_edge_u_j {
-                if eu.is_finite() && eu > 0.0 {
-                    lost_j += eu;
-                }
-            }
-            st.prev_edge_u_j = [0.0; MAX_NODES];
-            st.prev_edge_f = [0.0; MAX_NODES];
-            lost_j += st.discard_legged_history_to_loss();
-        } else {
-            let old_nh = usize::from(st.nh_active).min(MAX_HINGES);
-            let old_n = usize::from(st.n_active).min(MAX_NODES);
-            if st.hinge_keys_valid {
-                let mut used = [false; MAX_HINGES];
-                for idx in 0..nh {
-                    let hh = &hot[idx];
-                    if let Some(old_idx) = (0..old_nh).find(|&oi| {
-                        !used[oi] && st.hinge_keys[oi] == (hh.a, hh.b, hh.c, hh.unsigned_3d)
-                    }) {
-                        used[old_idx] = true;
-                        next_hinge_t[idx] = st.prev_hinge_target[old_idx];
-                        next_hinge_u[idx] = st.prev_hinge_u_j[old_idx];
-                        next_hinge_f[idx] = st.prev_hinge_f[old_idx];
-                    } else {
-                        next_hinge_t[idx] = if hh.unsigned_3d {
-                            meta[idx].p0
-                        } else {
-                            meta[idx].phi_rest
-                        };
-                    }
-                }
-                for old_idx in 0..old_nh {
-                    if !used[old_idx] {
-                        let pu = st.prev_hinge_u_j[old_idx];
-                        if pu.is_finite() && pu > 0.0 {
-                            lost_j += pu;
-                        }
-                    }
-                }
-            } else {
-                let keep_nh = nh.min(old_nh);
-                for idx in 0..keep_nh {
-                    next_hinge_t[idx] = st.prev_hinge_target[idx];
-                    next_hinge_u[idx] = st.prev_hinge_u_j[idx];
-                    next_hinge_f[idx] = st.prev_hinge_f[idx];
-                }
-                for idx in keep_nh..nh {
-                    next_hinge_t[idx] = if hot[idx].unsigned_3d {
-                        meta[idx].p0
-                    } else {
-                        meta[idx].phi_rest
-                    };
-                }
-                for idx in keep_nh..old_nh {
-                    let pu = st.prev_hinge_u_j[idx];
-                    if pu.is_finite() && pu > 0.0 {
-                        lost_j += pu;
-                    }
-                }
-            }
-            for i in n..old_n {
-                let pu = st.prev_hydro_u_j[i];
+            for &pu in st.prev_hydro_u_j.get(n..).unwrap_or(&[]) {
                 if pu.is_finite() && pu > 0.0 {
                     lost_j += pu;
                 }
-                let eu = st.prev_edge_u_j[i];
+            }
+            for &eu in st.prev_edge_u_j.get(n..).unwrap_or(&[]) {
                 if eu.is_finite() && eu > 0.0 {
                     lost_j += eu;
                 }
-                st.prev_hydro_target[i] = 0.0;
-                st.prev_hydro_u_j[i] = 0.0;
-                st.prev_hydro_f[i] = 0.0;
-                st.prev_edge_u_j[i] = 0.0;
-                st.prev_edge_f[i] = 0.0;
             }
+            st.prev_hydro_target.ensure_len_zero(n);
+            st.prev_hydro_u_j.ensure_len_zero(n);
+            st.prev_hydro_f.ensure_len_zero(n);
+            st.prev_edge_u_j.ensure_len_zero(n);
+            st.prev_edge_f.ensure_len_zero(n);
             let keep_n = n.min(old_n);
             for i in keep_n..n {
                 st.prev_hydro_target[i] = cold_n[i].rest_len;
@@ -13338,48 +13916,194 @@ impl Mechanics {
             if st.struct_sig != new_sig || old_n != n {
                 lost_j += st.discard_legged_history_to_loss();
             }
-            let _ = hot_n;
-        }
-        let n_tw = c
-            .geom
-            .cosserat_geom
-            .as_deref()
-            .map_or(0, |cg| cg.twist_pairs.len());
-        if st.prev_twist_u_j.len() > n_tw {
-            for &pu in &st.prev_twist_u_j[n_tw..] {
-                if pu.is_finite() && pu > 0.0 {
-                    lost_j += pu;
+        } else {
+            let mut next_hinge_t =
+                SmallArray::<f64, ACTUATOR_INLINE_HINGES, MAX_HINGES>::new_zeroed(nh);
+            let mut next_hinge_u =
+                SmallArray::<f64, ACTUATOR_INLINE_HINGES, MAX_HINGES>::new_zeroed(nh);
+            let mut next_hinge_f =
+                SmallArray::<[f64; 3], ACTUATOR_INLINE_HINGES, MAX_HINGES>::new_zeroed(nh);
+            if let Some(remapped) = st.pending_remapped_hinges.take() {
+                let prev_nh = usize::from(st.nh_active)
+                    .min(st.prev_hinge_u_j.len())
+                    .min(MAX_HINGES);
+                for &pu in &st.prev_hinge_u_j[..prev_nh] {
+                    if pu.is_finite() && pu > 0.0 {
+                        lost_j += pu;
+                    }
+                }
+                let mut used_stack = [false; MAX_HINGES];
+                let mut used_heap = if remapped.len() > MAX_HINGES {
+                    vec![false; remapped.len()]
+                } else {
+                    Vec::new()
+                };
+                let used: &mut [bool] = if remapped.len() <= MAX_HINGES {
+                    &mut used_stack[..remapped.len()]
+                } else {
+                    &mut used_heap[..]
+                };
+                for idx in 0..nh {
+                    let hh = &hot[idx];
+                    if let Some((pos, &(_, _, _, _, pt, pu, pf))) = remapped
+                        .iter()
+                        .enumerate()
+                        .find(|(ri, &(a, b, ch, u3d, _, _, _))| {
+                            !used[*ri]
+                                && a == hh.a
+                                && b == hh.b
+                                && ch == hh.c
+                                && u3d == hh.unsigned_3d
+                        })
+                    {
+                        used[pos] = true;
+                        next_hinge_t[idx] = pt;
+                        next_hinge_u[idx] = pu;
+                        next_hinge_f[idx] = pf;
+                    } else {
+                        next_hinge_t[idx] = if hh.unsigned_3d {
+                            meta[idx].p0
+                        } else {
+                            meta[idx].phi_rest
+                        };
+                    }
+                }
+                for (ri, &(_, _, _, _, _, pu, _)) in remapped.iter().enumerate() {
+                    if !used[ri] && pu.is_finite() && pu > 0.0 {
+                        lost_j += pu;
+                    }
+                }
+                for &hu in st.prev_hydro_u_j.get(n..).unwrap_or(&[]) {
+                    if hu.is_finite() && hu > 0.0 {
+                        lost_j += hu;
+                    }
+                }
+                st.prev_hydro_target.ensure_len_zero(n);
+                st.prev_hydro_u_j.ensure_len_zero(n);
+                st.prev_hydro_f.ensure_len_zero(n);
+                for &eu in st.prev_edge_u_j.iter() {
+                    if eu.is_finite() && eu > 0.0 {
+                        lost_j += eu;
+                    }
+                }
+                st.prev_edge_u_j.fill_zero(n);
+                st.prev_edge_f.fill_zero(n);
+                lost_j += st.discard_legged_history_to_loss();
+            } else {
+                if st.hinge_keys_valid && old_nh <= st.hinge_keys.len() {
+                    let mut used = [false; MAX_HINGES];
+                    for idx in 0..nh {
+                        let hh = &hot[idx];
+                        if let Some(old_idx) = (0..old_nh).find(|&oi| {
+                            !used[oi] && st.hinge_keys[oi] == (hh.a, hh.b, hh.c, hh.unsigned_3d)
+                        }) {
+                            used[old_idx] = true;
+                            next_hinge_t[idx] = st.prev_hinge_target[old_idx];
+                            next_hinge_u[idx] = st.prev_hinge_u_j[old_idx];
+                            next_hinge_f[idx] = st.prev_hinge_f[old_idx];
+                        } else {
+                            next_hinge_t[idx] = if hh.unsigned_3d {
+                                meta[idx].p0
+                            } else {
+                                meta[idx].phi_rest
+                            };
+                        }
+                    }
+                    for old_idx in 0..old_nh {
+                        if !used[old_idx] {
+                            let pu = st.prev_hinge_u_j[old_idx];
+                            if pu.is_finite() && pu > 0.0 {
+                                lost_j += pu;
+                            }
+                        }
+                    }
+                } else {
+                    let keep_nh = nh.min(old_nh);
+                    for idx in 0..keep_nh {
+                        next_hinge_t[idx] = st.prev_hinge_target[idx];
+                        next_hinge_u[idx] = st.prev_hinge_u_j[idx];
+                        next_hinge_f[idx] = st.prev_hinge_f[idx];
+                    }
+                    for idx in keep_nh..nh {
+                        next_hinge_t[idx] = if hot[idx].unsigned_3d {
+                            meta[idx].p0
+                        } else {
+                            meta[idx].phi_rest
+                        };
+                    }
+                    for idx in keep_nh..old_nh {
+                        let pu = st.prev_hinge_u_j[idx];
+                        if pu.is_finite() && pu > 0.0 {
+                            lost_j += pu;
+                        }
+                    }
+                }
+                for &pu in st.prev_hydro_u_j.get(n..).unwrap_or(&[]) {
+                    if pu.is_finite() && pu > 0.0 {
+                        lost_j += pu;
+                    }
+                }
+                for &eu in st.prev_edge_u_j.get(n..).unwrap_or(&[]) {
+                    if eu.is_finite() && eu > 0.0 {
+                        lost_j += eu;
+                    }
+                }
+                st.prev_hydro_target.ensure_len_zero(n);
+                st.prev_hydro_u_j.ensure_len_zero(n);
+                st.prev_hydro_f.ensure_len_zero(n);
+                st.prev_edge_u_j.ensure_len_zero(n);
+                st.prev_edge_f.ensure_len_zero(n);
+                let keep_n = n.min(old_n);
+                for i in keep_n..n {
+                    st.prev_hydro_target[i] = cold_n[i].rest_len;
+                    st.prev_hydro_u_j[i] = 0.0;
+                    st.prev_hydro_f[i] = 0.0;
+                    st.prev_edge_u_j[i] = 0.0;
+                    st.prev_edge_f[i] = 0.0;
+                }
+                if st.struct_sig != new_sig || old_n != n {
+                    lost_j += st.discard_legged_history_to_loss();
                 }
             }
+            let mut next_hinge_keys =
+                SmallArray::<(u8, u8, u8, bool), ACTUATOR_INLINE_HINGES, MAX_HINGES>::new_zeroed(nh);
+            for idx in 0..nh {
+                next_hinge_keys[idx] = (hot[idx].a, hot[idx].b, hot[idx].c, hot[idx].unsigned_3d);
+            }
+            st.prev_hinge_target = next_hinge_t;
+            st.prev_hinge_u_j = next_hinge_u;
+            st.prev_hinge_f = next_hinge_f;
+            st.hinge_keys = next_hinge_keys;
         }
-        st.prev_twist_u_j.resize(n_tw, 0.0);
-        st.prev_twist_f.resize(n_tw, 0.0);
-        if st.prev_strut_u_j.len() > c.geom.n_struts {
-            for &pu in &st.prev_strut_u_j[c.geom.n_struts..] {
-                if pu.is_finite() && pu > 0.0 {
-                    lost_j += pu;
-                }
+        for &pu in st.twist_u_j().get(n_tw..).unwrap_or(&[]) {
+            if pu.is_finite() && pu > 0.0 {
+                lost_j += pu;
             }
         }
-        st.prev_strut_u_j.resize(c.geom.n_struts, 0.0);
-        st.prev_strut_f.resize(c.geom.n_struts, 0.0);
-        let mut next_hinge_keys = [(0u8, 0u8, 0u8, false); MAX_HINGES];
-        for idx in 0..nh {
-            next_hinge_keys[idx] = (hot[idx].a, hot[idx].b, hot[idx].c, hot[idx].unsigned_3d);
+        for &pu in st.strut_u_j().get(n_struts..).unwrap_or(&[]) {
+            if pu.is_finite() && pu > 0.0 {
+                lost_j += pu;
+            }
         }
-        st.prev_hinge_target = next_hinge_t;
-        st.prev_hinge_u_j = next_hinge_u;
-        st.prev_hinge_f = next_hinge_f;
-        st.hinge_keys = next_hinge_keys;
+        if n_tw == 0 && n_struts == 0 {
+            st.clear_twist_strut();
+        } else {
+            let ts = st.twist_strut_mut();
+            ts.prev_twist_u_j.resize(n_tw, 0.0);
+            ts.prev_twist_f.resize(n_tw, 0.0);
+            ts.prev_strut_u_j.resize(n_struts, 0.0);
+            ts.prev_strut_f.resize(n_struts, 0.0);
+        }
         st.hinge_keys_valid = true;
-        st.pending_valid = false;
-        st.cache_key = c.key;
+        st.pending = None;
+        st.cache_key = key;
         st.struct_sig = new_sig;
         st.n_active = n as u8;
         st.nh_active = nh as u8;
-        st.swim_pitched = c.key.swim_pitched;
+        st.swim_pitched = key.swim_pitched;
         st.canonical_physics |= canonical_physics;
         st.last_structural_energy_loss_j += lost_j;
+        st.recompute_prev_u_bounded();
     }
 
     /// Reconcile persistent canonical actuator state after an organism topology/mass edit
@@ -13392,7 +14116,7 @@ impl Mechanics {
             .is_some_and(|s| s.canonical_physics);
         if !canonical {
             if let Some(st) = self.actuator_energy.as_deref_mut() {
-                st.pending_valid = false;
+                st.pending = None;
             }
             return;
         }
@@ -13400,6 +14124,42 @@ impl Mechanics {
         if n_eff == 0 {
             self.actuator_energy = None;
             return;
+        }
+        let expected_key = CacheKey {
+            n: n_eff as u8,
+            swim_pitched: self.swim_pitched,
+            revision: g.revision,
+            nodes_len: g.nodes.len().min(u16::MAX as usize) as u16,
+            edges_len: g.edges.len().min(u16::MAX as usize) as u16,
+            webs_len: g.webs.len().min(u16::MAX as usize) as u16,
+        };
+        if self.cache.as_deref().is_some_and(|c| c.key == expected_key) {
+            let Self {
+                cache,
+                actuator_energy,
+                ..
+            } = self;
+            if let (Some(c), Some(st)) = (cache.as_deref(), actuator_energy.as_deref_mut()) {
+                Self::reconcile_state_with_cache(c, st, true);
+            }
+            return;
+        }
+        let rest_fwd = self.rest_forward_angle(g);
+        if let Some((ref bkey, h_lo, h_hi)) =
+            MechBuildKeyInline::from_inputs(self, g, n_eff, self.swim_pitched, rest_fwd)
+        {
+            if let Some(hit) = lookup_built_mech(bkey, h_lo, h_hi) {
+                self.install_built_mech_hit(n_eff, expected_key, &hit, true);
+                let Self {
+                    cache,
+                    actuator_energy,
+                    ..
+                } = self;
+                if let (Some(c), Some(st)) = (cache.as_deref(), actuator_energy.as_deref_mut()) {
+                    Self::reconcile_state_with_cache(c, st, true);
+                }
+                return;
+            }
         }
         self.ensure_cache(g, n_eff);
         let Self {
@@ -13421,12 +14181,83 @@ impl Mechanics {
 
     #[cfg(test)]
     pub(crate) fn actuator_state_bit_eq(&self, other: &Self) -> bool {
+        let slice_f64_eq = |x: &[f64], y: &[f64]| {
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(a, b)| a.to_bits() == b.to_bits())
+        };
+        let slice_vec3_eq = |x: &[[f64; 3]], y: &[[f64; 3]]| {
+            x.len() == y.len()
+                && x.iter().zip(y.iter()).all(|(a, b)| {
+                    a[0].to_bits() == b[0].to_bits()
+                        && a[1].to_bits() == b[1].to_bits()
+                        && a[2].to_bits() == b[2].to_bits()
+                })
+        };
         let eq_opt = match (
             self.actuator_energy.as_deref(),
             other.actuator_energy.as_deref(),
         ) {
             (None, None) => true,
-            (Some(a), Some(b)) => format!("{a:?}") == format!("{b:?}"),
+            (Some(a), Some(b)) => {
+                let pend_eq = match (&a.pending, &b.pending) {
+                    (None, None) => true,
+                    (Some(pa), Some(pb)) => pending_staging_bit_eq(pa, pb),
+                    _ => false,
+                };
+                let anc_q_eq = match (a.legged_prev_q_anc_len, b.legged_prev_q_anc_len) {
+                    (None, None) => true,
+                    (Some(qa), Some(qb)) => slice_f64_eq(&qa, &qb),
+                    _ => false,
+                };
+                let remap_eq = match (&a.pending_remapped_hinges, &b.pending_remapped_hinges) {
+                    (None, None) => true,
+                    (Some(ra), Some(rb)) => {
+                        ra.len() == rb.len()
+                            && ra.iter().zip(rb.iter()).all(|(x, y)| {
+                                x.0 == y.0
+                                    && x.1 == y.1
+                                    && x.2 == y.2
+                                    && x.3 == y.3
+                                    && x.4.to_bits() == y.4.to_bits()
+                                    && x.5.to_bits() == y.5.to_bits()
+                                    && x.6[0].to_bits() == y.6[0].to_bits()
+                                    && x.6[1].to_bits() == y.6[1].to_bits()
+                                    && x.6[2].to_bits() == y.6[2].to_bits()
+                            })
+                    }
+                    _ => false,
+                };
+                a.cache_key == b.cache_key
+                    && a.struct_sig == b.struct_sig
+                    && a.n_active == b.n_active
+                    && a.nh_active == b.nh_active
+                    && a.swim_pitched == b.swim_pitched
+                    && a.canonical_physics == b.canonical_physics
+                    && a.hinge_keys_valid == b.hinge_keys_valid
+                    && a.prev_u_bounded == b.prev_u_bounded
+                    && pend_eq
+                    && slice_f64_eq(&a.prev_hinge_target, &b.prev_hinge_target)
+                    && slice_f64_eq(&a.prev_hinge_u_j, &b.prev_hinge_u_j)
+                    && slice_vec3_eq(&a.prev_hinge_f, &b.prev_hinge_f)
+                    && *a.hinge_keys == *b.hinge_keys
+                    && slice_f64_eq(&a.prev_hydro_target, &b.prev_hydro_target)
+                    && slice_f64_eq(&a.prev_hydro_u_j, &b.prev_hydro_u_j)
+                    && slice_f64_eq(&a.prev_hydro_f, &b.prev_hydro_f)
+                    && slice_f64_eq(&a.prev_edge_u_j, &b.prev_edge_u_j)
+                    && slice_f64_eq(&a.prev_edge_f, &b.prev_edge_f)
+                    && slice_f64_eq(a.twist_u_j(), b.twist_u_j())
+                    && slice_f64_eq(a.twist_f(), b.twist_f())
+                    && slice_f64_eq(a.strut_u_j(), b.strut_u_j())
+                    && slice_f64_eq(a.strut_f(), b.strut_f())
+                    && anc_q_eq
+                    && slice_f64_eq(&a.prev_leg_anc_u_j, &b.prev_leg_anc_u_j)
+                    && slice_f64_eq(&a.prev_leg_anc_f, &b.prev_leg_anc_f)
+                    && slice_vec3_eq(a.legged_na.q_node_tgt(), b.legged_na.q_node_tgt())
+                    && slice_vec3_eq(a.legged_na.u_j(), b.legged_na.u_j())
+                    && slice_vec3_eq(a.legged_na.f(), b.legged_na.f())
+                    && a.last_structural_energy_loss_j.to_bits()
+                        == b.last_structural_energy_loss_j.to_bits()
+                    && remap_eq
+            }
             _ => false,
         };
         eq_opt && self.cache.is_some() == other.cache.is_some()
@@ -13443,26 +14274,27 @@ impl Mechanics {
         let Some(st) = self.actuator_energy.as_deref().filter(|s| s.canonical_physics) else {
             return Ok(None);
         };
-        if st.pending_valid {
+        if st.pending.is_some() {
             return Err("uncommitted pending actuator state at serialization boundary");
         }
         let n_st = usize::from(st.n_active);
         let nh_st = usize::from(st.nh_active);
-        if n_st == 0 || n_st > MAX_NODES || nh_st > MAX_HINGES {
+        if n_st == 0
+            || n_st > MAX_NODES
+            || nh_st > MAX_HINGES
+            || n_st > st.prev_hydro_target.len()
+            || nh_st > st.prev_hinge_target.len()
+        {
             return Err("invalid internal actuator_energy dimensions");
         }
-        if st.prev_twist_f.len() != st.prev_twist_u_j.len()
-            || st.prev_strut_f.len() != st.prev_strut_u_j.len()
-            || st.prev_leg_na_f.len() != st.legged_prev_q_node_tgt.len()
-            || st.prev_leg_na_u_j.len() != st.legged_prev_q_node_tgt.len()
+        if st.twist_f().len() != st.twist_u_j().len()
+            || st.strut_f().len() != st.strut_u_j().len()
+            || st.legged_na.f().len() != st.legged_na.q_node_tgt().len()
+            || st.legged_na.u_j().len() != st.legged_na.q_node_tgt().len()
         {
             return Err("inconsistent force/energy vector lengths in actuator_energy state");
         }
-        if st.legged_prev_q_anc_len.is_none()
-            && (!st.legged_prev_q_node_tgt.is_empty()
-                || !st.prev_leg_na_f.is_empty()
-                || !st.prev_leg_na_u_j.is_empty())
-        {
+        if st.legged_prev_q_anc_len.is_none() && !st.legged_na.is_empty() {
             return Err("unexpected non-anchor leg history without legged anchor targets");
         }
         if st.prev_hinge_target[..nh_st].iter().any(|v| !v.is_finite())
@@ -13483,18 +14315,20 @@ impl Mechanics {
                 .iter()
                 .any(|v| !v.is_finite() || *v < 0.0)
             || st.prev_edge_f[..n_st].iter().any(|v| !v.is_finite())
-            || st.prev_twist_u_j.iter().any(|v| !v.is_finite() || *v < 0.0)
-            || st.prev_twist_f.iter().any(|v| !v.is_finite())
-            || st.prev_strut_u_j.iter().any(|v| !v.is_finite() || *v < 0.0)
-            || st.prev_strut_f.iter().any(|v| !v.is_finite())
+            || st.twist_u_j().iter().any(|v| !v.is_finite() || *v < 0.0)
+            || st.twist_f().iter().any(|v| !v.is_finite())
+            || st.strut_u_j().iter().any(|v| !v.is_finite() || *v < 0.0)
+            || st.strut_f().iter().any(|v| !v.is_finite())
             || st.prev_leg_anc_u_j.iter().any(|v| !v.is_finite() || *v < 0.0)
             || st.prev_leg_anc_f.iter().any(|v| !v.is_finite())
             || st
-                .prev_leg_na_u_j
+                .legged_na
+                .u_j()
                 .iter()
                 .any(|p| p.iter().any(|v| !v.is_finite() || *v < 0.0))
             || st
-                .prev_leg_na_f
+                .legged_na
+                .f()
                 .iter()
                 .any(|p| p.iter().any(|v| !v.is_finite()))
             || !st.last_structural_energy_loss_j.is_finite()
@@ -13512,7 +14346,8 @@ impl Mechanics {
             return Err("unexpected legged anchor energy/force history without anchor targets");
         }
         if st
-            .legged_prev_q_node_tgt
+            .legged_na
+            .q_node_tgt()
             .iter()
             .any(|p| p.iter().any(|v| !v.is_finite()))
         {
@@ -13526,8 +14361,8 @@ impl Mechanics {
                 return Err("remapped hinge count exceeds MAX_HINGES in internal state");
             }
             if st.legged_prev_q_anc_len.is_some()
-                || !st.prev_twist_u_j.is_empty()
-                || !st.prev_strut_u_j.is_empty()
+                || !st.twist_u_j().is_empty()
+                || !st.strut_u_j().is_empty()
                 || st.prev_edge_u_j[..n_st].iter().any(|&v| v != 0.0)
                 || st.prev_edge_f[..n_st].iter().any(|&v| v != 0.0)
             {
@@ -13575,20 +14410,20 @@ impl Mechanics {
             prev_hydro_target: st.prev_hydro_target[..n_st].to_vec(),
             prev_hinge_u_j: st.prev_hinge_u_j[..nh_st].to_vec(),
             prev_hydro_u_j: st.prev_hydro_u_j[..n_st].to_vec(),
-            prev_twist_u_j: st.prev_twist_u_j.clone(),
-            prev_strut_u_j: st.prev_strut_u_j.clone(),
+            prev_twist_u_j: st.twist_u_j().to_vec(),
+            prev_strut_u_j: st.strut_u_j().to_vec(),
             legged_prev_q_anc_len: st.legged_prev_q_anc_len,
-            legged_prev_q_node_tgt: st.legged_prev_q_node_tgt.clone(),
+            legged_prev_q_node_tgt: st.legged_na.q_node_tgt().to_vec(),
             prev_hinge_f: st.prev_hinge_f[..nh_st].to_vec(),
             prev_hydro_f: st.prev_hydro_f[..n_st].to_vec(),
             prev_edge_u_j: st.prev_edge_u_j[..n_st].to_vec(),
             prev_edge_f: st.prev_edge_f[..n_st].to_vec(),
-            prev_twist_f: st.prev_twist_f.clone(),
-            prev_strut_f: st.prev_strut_f.clone(),
+            prev_twist_f: st.twist_f().to_vec(),
+            prev_strut_f: st.strut_f().to_vec(),
             prev_leg_anc_u_j: st.prev_leg_anc_u_j,
             prev_leg_anc_f: st.prev_leg_anc_f,
-            prev_leg_na_u_j: st.prev_leg_na_u_j.clone(),
-            prev_leg_na_f: st.prev_leg_na_f.clone(),
+            prev_leg_na_u_j: st.legged_na.u_j().to_vec(),
+            prev_leg_na_f: st.legged_na.f().to_vec(),
             last_structural_energy_loss_j: st.last_structural_energy_loss_j,
             pending_topology_reconcile: !aligned,
             saved_cache_key: (
@@ -13608,15 +14443,15 @@ impl Mechanics {
         self.actuator_energy.as_deref().is_some_and(|st| {
             st.canonical_physics
                 && st.legged_prev_q_anc_len.is_some()
-                && !st.legged_prev_q_node_tgt.is_empty()
-                && st.prev_leg_na_f.len() == st.legged_prev_q_node_tgt.len()
+                && !st.legged_na.is_empty()
+                && st.legged_na.f().len() == st.legged_na.q_node_tgt().len()
         })
     }
 
     #[doc(hidden)]
     pub fn set_pending_valid_for_test(&mut self, valid: bool) {
         if let Some(st) = self.actuator_energy.as_deref_mut() {
-            st.pending_valid = valid;
+            st.set_pending_valid_flag(valid);
         }
     }
 
@@ -13771,7 +14606,7 @@ impl Mechanics {
                         webs_len: wire.saved_cache_key.5,
                     },
                     wire.struct_sig,
-                    [(0, 0, 0, false); MAX_HINGES],
+                    SmallArray::<(u8, u8, u8, bool), ACTUATOR_INLINE_HINGES, MAX_HINGES>::new_zeroed(0),
                     false,
                 )
             } else {
@@ -13822,7 +14657,10 @@ impl Mechanics {
                 {
                     return Err("mismatched structural signature in actuator_energy wire");
                 }
-                let mut h_keys = [(0u8, 0u8, 0u8, false); MAX_HINGES];
+                let mut h_keys =
+                    SmallArray::<(u8, u8, u8, bool), ACTUATOR_INLINE_HINGES, MAX_HINGES>::new_zeroed(
+                        nh_wire,
+                    );
                 let hot_h = c.hot_hinges_slice();
                 for idx in 0..nh_wire {
                     let hh = &hot_h[idx];
@@ -13831,24 +14669,30 @@ impl Mechanics {
                 (c.key, expected_sig, h_keys, true)
             };
 
-        let mut prev_hinge_target = [0.0f64; MAX_HINGES];
-        let mut prev_hinge_u_j = [0.0f64; MAX_HINGES];
-        let mut prev_hinge_f = [[0.0f64; 3]; MAX_HINGES];
-        prev_hinge_target[..nh_wire].copy_from_slice(&wire.prev_hinge_target);
-        prev_hinge_u_j[..nh_wire].copy_from_slice(&wire.prev_hinge_u_j);
-        prev_hinge_f[..nh_wire].copy_from_slice(&wire.prev_hinge_f);
+        let prev_hinge_target = SmallArray::from_slice(&wire.prev_hinge_target);
+        let prev_hinge_u_j = SmallArray::from_slice(&wire.prev_hinge_u_j);
+        let prev_hinge_f = SmallArray::from_slice(&wire.prev_hinge_f);
 
-        let mut prev_hydro_target = [0.0f64; MAX_NODES];
-        let mut prev_hydro_u_j = [0.0f64; MAX_NODES];
-        let mut prev_hydro_f = [0.0f64; MAX_NODES];
-        let mut prev_edge_u_j = [0.0f64; MAX_NODES];
-        let mut prev_edge_f = [0.0f64; MAX_NODES];
-        prev_hydro_target[..n_wire].copy_from_slice(&wire.prev_hydro_target);
-        prev_hydro_u_j[..n_wire].copy_from_slice(&wire.prev_hydro_u_j);
-        prev_hydro_f[..n_wire].copy_from_slice(&wire.prev_hydro_f);
-        prev_edge_u_j[..n_wire].copy_from_slice(&wire.prev_edge_u_j);
-        prev_edge_f[..n_wire].copy_from_slice(&wire.prev_edge_f);
+        let prev_hydro_target = SmallArray::from_slice(&wire.prev_hydro_target);
+        let prev_hydro_u_j = SmallArray::from_slice(&wire.prev_hydro_u_j);
+        let prev_hydro_f = SmallArray::from_slice(&wire.prev_hydro_f);
+        let prev_edge_u_j = SmallArray::from_slice(&wire.prev_edge_u_j);
+        let prev_edge_f = SmallArray::from_slice(&wire.prev_edge_f);
 
+        let twist_strut = if wire.prev_twist_u_j.is_empty()
+            && wire.prev_twist_f.is_empty()
+            && wire.prev_strut_u_j.is_empty()
+            && wire.prev_strut_f.is_empty()
+        {
+            None
+        } else {
+            Some(Box::new(TwistStrutActuatorState {
+                prev_twist_u_j: wire.prev_twist_u_j,
+                prev_twist_f: wire.prev_twist_f,
+                prev_strut_u_j: wire.prev_strut_u_j,
+                prev_strut_f: wire.prev_strut_f,
+            }))
+        };
         self.actuator_energy = Some(Box::new(ActuatorEnergyState {
             cache_key,
             struct_sig,
@@ -13856,45 +14700,33 @@ impl Mechanics {
             nh_active: nh_wire as u8,
             swim_pitched: wire.swim_pitched,
             canonical_physics: true,
+            hinge_keys_valid,
+            prev_u_bounded: false,
+            pending: None,
             prev_hinge_target,
-            prev_hydro_target,
-            pending_valid: false,
-            pending_tick: 0,
-            pending_struct_sig: 0,
-            pending_cache_key: CacheKey::default(),
-            pending_budget_j: 0.0,
-            pending_enforce_budget: false,
-            pending_clamped: false,
-            pending_any_changed: false,
-            pending_param_work_pos_j: 0.0,
-            pending_param_work_net_j: 0.0,
-            pending_nonfinite: false,
-            pending_gamma_init: 1.0,
-            pending_cand_hinge_target: [0.0; MAX_HINGES],
-            pending_des_hinge_target: [0.0; MAX_HINGES],
-            pending_cand_hydro_target: [0.0; MAX_NODES],
-            pending_des_hydro_target: [0.0; MAX_NODES],
             prev_hinge_u_j,
             prev_hinge_f,
+            hinge_keys,
+            prev_hydro_target,
             prev_hydro_u_j,
             prev_hydro_f,
             prev_edge_u_j,
             prev_edge_f,
-            prev_twist_u_j: wire.prev_twist_u_j,
-            prev_twist_f: wire.prev_twist_f,
-            prev_strut_u_j: wire.prev_strut_u_j,
-            prev_strut_f: wire.prev_strut_f,
+            twist_strut,
             legged_prev_q_anc_len: wire.legged_prev_q_anc_len,
-            legged_prev_q_node_tgt: wire.legged_prev_q_node_tgt,
             prev_leg_anc_u_j: wire.prev_leg_anc_u_j,
             prev_leg_anc_f: wire.prev_leg_anc_f,
-            prev_leg_na_u_j: wire.prev_leg_na_u_j,
-            prev_leg_na_f: wire.prev_leg_na_f,
+            legged_na: LeggedNaBuf::from_vecs(
+                wire.legged_prev_q_node_tgt,
+                wire.prev_leg_na_u_j,
+                wire.prev_leg_na_f,
+            ),
             last_structural_energy_loss_j: wire.last_structural_energy_loss_j,
             pending_remapped_hinges: wire.pending_remapped_hinges,
-            hinge_keys,
-            hinge_keys_valid,
         }));
+        if let Some(st) = self.actuator_energy.as_deref_mut() {
+            st.recompute_prev_u_bounded();
+        }
         Ok(())
     }
 
@@ -14017,12 +14849,12 @@ impl Mechanics {
         let state = actuator_energy
             .get_or_insert_with(|| Self::init_actuator_energy_for_cache(c, enforce_budget));
         Self::reconcile_state_with_cache(c, state, enforce_budget);
-        state.pending_valid = false;
+        state.pending = None;
 
         let nh = c.n_hinges.min(MAX_HINGES);
         let any_hydro = c.geom.any_hydro;
-        let mut des_hinges = state.prev_hinge_target;
-        let mut des_hydro = state.prev_hydro_target;
+        let mut des_hinges = state.prev_hinge_target.to_full_array();
+        let mut des_hydro = state.prev_hydro_target.to_full_array();
         let mut any_changed = false;
 
         if nh > 0 {
@@ -14078,22 +14910,23 @@ impl Mechanics {
         };
 
         if !any_changed {
-            state.pending_valid = true;
-            state.pending_tick = tick;
-            state.pending_struct_sig = state.struct_sig;
-            state.pending_cache_key = c.key;
-            state.pending_budget_j = cap;
-            state.pending_enforce_budget = enforce_budget;
-            state.pending_clamped = false;
-            state.pending_any_changed = false;
-            state.pending_param_work_pos_j = 0.0;
-            state.pending_param_work_net_j = 0.0;
-            state.pending_nonfinite = false;
-            state.pending_gamma_init = 1.0;
-            state.pending_cand_hinge_target = state.prev_hinge_target;
-            state.pending_des_hinge_target = des_hinges;
-            state.pending_cand_hydro_target = state.prev_hydro_target;
-            state.pending_des_hydro_target = des_hydro;
+            state.pending = Some(Box::new(PendingActuatorStaging {
+                tick,
+                struct_sig: state.struct_sig,
+                cache_key: c.key,
+                budget_j: cap,
+                enforce_budget,
+                clamped: false,
+                any_changed: false,
+                param_work_pos_j: 0.0,
+                param_work_net_j: 0.0,
+                nonfinite: false,
+                gamma_init: 1.0,
+                cand_hinge_target: state.prev_hinge_target.to_full_array(),
+                des_hinge_target: des_hinges,
+                cand_hydro_target: state.prev_hydro_target.to_full_array(),
+                des_hydro_target: des_hydro,
+            }));
             return TargetBudgetAudit {
                 clamped: false,
                 work_pos_j: 0.0,
@@ -14104,22 +14937,23 @@ impl Mechanics {
         }
 
         if enforce_budget && cap <= 0.0 {
-            state.pending_valid = true;
-            state.pending_tick = tick;
-            state.pending_struct_sig = state.struct_sig;
-            state.pending_cache_key = c.key;
-            state.pending_budget_j = 0.0;
-            state.pending_enforce_budget = true;
-            state.pending_clamped = true;
-            state.pending_any_changed = true;
-            state.pending_param_work_pos_j = 0.0;
-            state.pending_param_work_net_j = 0.0;
-            state.pending_nonfinite = false;
-            state.pending_gamma_init = 0.0;
-            state.pending_cand_hinge_target = state.prev_hinge_target;
-            state.pending_des_hinge_target = des_hinges;
-            state.pending_cand_hydro_target = state.prev_hydro_target;
-            state.pending_des_hydro_target = des_hydro;
+            state.pending = Some(Box::new(PendingActuatorStaging {
+                tick,
+                struct_sig: state.struct_sig,
+                cache_key: c.key,
+                budget_j: 0.0,
+                enforce_budget: true,
+                clamped: true,
+                any_changed: true,
+                param_work_pos_j: 0.0,
+                param_work_net_j: 0.0,
+                nonfinite: false,
+                gamma_init: 0.0,
+                cand_hinge_target: state.prev_hinge_target.to_full_array(),
+                des_hinge_target: des_hinges,
+                cand_hydro_target: state.prev_hydro_target.to_full_array(),
+                des_hydro_target: des_hydro,
+            }));
             return TargetBudgetAudit {
                 clamped: true,
                 work_pos_j: 0.0,
@@ -14205,30 +15039,31 @@ impl Mechanics {
         ) {
             Ok(w) => w,
             Err((_, nan_old)) => {
-                state.pending_valid = true;
-                state.pending_tick = tick;
-                state.pending_struct_sig = state.struct_sig;
-                state.pending_cache_key = c.key;
-                state.pending_budget_j = cap;
-                state.pending_enforce_budget = enforce_budget;
-                state.pending_clamped = enforce_budget;
-                state.pending_any_changed = true;
-                state.pending_param_work_pos_j = if enforce_budget { 0.0 } else { f64::INFINITY };
-                state.pending_param_work_net_j = if enforce_budget { 0.0 } else { f64::NAN };
-                state.pending_nonfinite = nan_old;
-                state.pending_gamma_init = if enforce_budget { 0.0 } else { 1.0 };
-                state.pending_cand_hinge_target = if enforce_budget {
-                    state.prev_hinge_target
-                } else {
-                    des_hinges
-                };
-                state.pending_des_hinge_target = des_hinges;
-                state.pending_cand_hydro_target = if enforce_budget {
-                    state.prev_hydro_target
-                } else {
-                    des_hydro
-                };
-                state.pending_des_hydro_target = des_hydro;
+                state.pending = Some(Box::new(PendingActuatorStaging {
+                    tick,
+                    struct_sig: state.struct_sig,
+                    cache_key: c.key,
+                    budget_j: cap,
+                    enforce_budget,
+                    clamped: enforce_budget,
+                    any_changed: true,
+                    param_work_pos_j: if enforce_budget { 0.0 } else { f64::INFINITY },
+                    param_work_net_j: if enforce_budget { 0.0 } else { f64::NAN },
+                    nonfinite: nan_old,
+                    gamma_init: if enforce_budget { 0.0 } else { 1.0 },
+                    cand_hinge_target: if enforce_budget {
+                        state.prev_hinge_target.to_full_array()
+                    } else {
+                        des_hinges
+                    },
+                    des_hinge_target: des_hinges,
+                    cand_hydro_target: if enforce_budget {
+                        state.prev_hydro_target.to_full_array()
+                    } else {
+                        des_hydro
+                    },
+                    des_hydro_target: des_hydro,
+                }));
                 return TargetBudgetAudit {
                     clamped: enforce_budget,
                     work_pos_j: if enforce_budget { 0.0 } else { f64::INFINITY },
@@ -14262,22 +15097,23 @@ impl Mechanics {
         );
 
         if !enforce_budget || (!bad_full && w_pos_full <= cap) {
-            state.pending_valid = true;
-            state.pending_tick = tick;
-            state.pending_struct_sig = state.struct_sig;
-            state.pending_cache_key = c.key;
-            state.pending_budget_j = cap;
-            state.pending_enforce_budget = enforce_budget;
-            state.pending_clamped = false;
-            state.pending_any_changed = true;
-            state.pending_param_work_pos_j = w_pos_full;
-            state.pending_param_work_net_j = w_net_full;
-            state.pending_nonfinite = nan_full;
-            state.pending_gamma_init = 1.0;
-            state.pending_cand_hinge_target = des_hinges;
-            state.pending_des_hinge_target = des_hinges;
-            state.pending_cand_hydro_target = des_hydro;
-            state.pending_des_hydro_target = des_hydro;
+            state.pending = Some(Box::new(PendingActuatorStaging {
+                tick,
+                struct_sig: state.struct_sig,
+                cache_key: c.key,
+                budget_j: cap,
+                enforce_budget,
+                clamped: false,
+                any_changed: true,
+                param_work_pos_j: w_pos_full,
+                param_work_net_j: w_net_full,
+                nonfinite: nan_full,
+                gamma_init: 1.0,
+                cand_hinge_target: des_hinges,
+                des_hinge_target: des_hinges,
+                cand_hydro_target: des_hydro,
+                des_hydro_target: des_hydro,
+            }));
             return TargetBudgetAudit {
                 clamped: false,
                 work_pos_j: w_pos_full,
@@ -14287,16 +15123,16 @@ impl Mechanics {
             };
         }
 
-        let mut best_hinges = state.prev_hinge_target;
-        let mut best_hydro = state.prev_hydro_target;
+        let mut best_hinges = state.prev_hinge_target.to_full_array();
+        let mut best_hydro = state.prev_hydro_target.to_full_array();
         let mut best_wp = 0.0f64;
         let mut best_wn = 0.0f64;
         let mut best_gamma = 0.0f64;
         let mut any_nan = nan_full;
         let mut lo = 0.0f64;
         let mut hi = 1.0f64;
-        let mut cand_hinges = state.prev_hinge_target;
-        let mut cand_hydro = state.prev_hydro_target;
+        let mut cand_hinges = best_hinges;
+        let mut cand_hydro = best_hydro;
         for _ in 0..16 {
             let mid = 0.5 * (lo + hi);
             for idx in 0..nh {
@@ -14344,22 +15180,23 @@ impl Mechanics {
                 hi = mid;
             }
         }
-        state.pending_valid = true;
-        state.pending_tick = tick;
-        state.pending_struct_sig = state.struct_sig;
-        state.pending_cache_key = c.key;
-        state.pending_budget_j = cap;
-        state.pending_enforce_budget = true;
-        state.pending_clamped = true;
-        state.pending_any_changed = true;
-        state.pending_param_work_pos_j = best_wp;
-        state.pending_param_work_net_j = best_wn;
-        state.pending_nonfinite = any_nan;
-        state.pending_gamma_init = best_gamma;
-        state.pending_cand_hinge_target = best_hinges;
-        state.pending_des_hinge_target = des_hinges;
-        state.pending_cand_hydro_target = best_hydro;
-        state.pending_des_hydro_target = des_hydro;
+        state.pending = Some(Box::new(PendingActuatorStaging {
+            tick,
+            struct_sig: state.struct_sig,
+            cache_key: c.key,
+            budget_j: cap,
+            enforce_budget: true,
+            clamped: true,
+            any_changed: true,
+            param_work_pos_j: best_wp,
+            param_work_net_j: best_wn,
+            nonfinite: any_nan,
+            gamma_init: best_gamma,
+            cand_hinge_target: best_hinges,
+            des_hinge_target: des_hinges,
+            cand_hydro_target: best_hydro,
+            des_hydro_target: des_hydro,
+        }));
         TargetBudgetAudit {
             clamped: true,
             work_pos_j: best_wp,
@@ -14403,6 +15240,10 @@ impl Mechanics {
         let any_hydro = c.geom.any_hydro;
         let scaled_cpg: [f64; 8] = std::array::from_fn(|k| cpg_outputs[k] * scale);
         let mut any_changed = false;
+        let mut pend = state
+            .pending
+            .take()
+            .unwrap_or_else(|| Box::new(PendingActuatorStaging::default()));
 
         if nh > 0 {
             let turn = (turn_bias * c.geom.turn_sign).clamp(-0.75, 0.75);
@@ -14420,13 +15261,13 @@ impl Mechanics {
                 let tgt = Self::compute_hinge_target_only(
                     hh, hm, act, steer_lat, bend_turn, b85, b35,
                 );
-                state.pending_des_hinge_target[idx] = tgt;
+                pend.des_hinge_target[idx] = tgt;
                 if tgt.to_bits() != state.prev_hinge_target[idx].to_bits() {
                     any_changed = true;
                 }
             }
         } else {
-            state.pending_des_hinge_target[..nh].fill(0.0);
+            pend.des_hinge_target[..nh].fill(0.0);
         }
         if any_hydro {
             let hot_nodes = c.hot_nodes_slice();
@@ -14439,15 +15280,15 @@ impl Mechanics {
                         let act = scaled_cpg[usize::from(hot_nodes[i].cpg_slot)].clamp(-1.0, 1.0);
                         let cn = &cold_nodes[i];
                         let des = cn.rest_len * (1.0 + cn.level_sign * 0.12 * act);
-                        state.pending_des_hydro_target[i] = des;
+                        pend.des_hydro_target[i] = des;
                         if des.to_bits() != state.prev_hydro_target[i].to_bits() {
                             any_changed = true;
                         }
                     } else {
-                        state.pending_des_hydro_target[i] = state.prev_hydro_target[i];
+                        pend.des_hydro_target[i] = state.prev_hydro_target[i];
                     }
                 } else {
-                    state.pending_des_hydro_target[i] = state.prev_hydro_target[i];
+                    pend.des_hydro_target[i] = state.prev_hydro_target[i];
                 }
             }
         }
@@ -14458,37 +15299,37 @@ impl Mechanics {
             0.0
         };
         let zero_hold = enforce_budget && cap <= 0.0;
-        state.pending_valid = true;
-        state.pending_tick = tick;
-        state.pending_struct_sig = state.struct_sig;
-        state.pending_cache_key = c.key;
-        state.pending_enforce_budget = enforce_budget;
-        state.pending_any_changed = any_changed;
-        state.pending_param_work_pos_j = 0.0;
-        state.pending_param_work_net_j = 0.0;
-        state.pending_nonfinite = false;
+        pend.tick = tick;
+        pend.struct_sig = state.struct_sig;
+        pend.cache_key = c.key;
+        pend.enforce_budget = enforce_budget;
+        pend.any_changed = any_changed;
+        pend.param_work_pos_j = 0.0;
+        pend.param_work_net_j = 0.0;
+        pend.nonfinite = false;
         if !any_changed || zero_hold {
-            state.pending_budget_j = cap;
-            state.pending_clamped = any_changed && zero_hold;
-            state.pending_gamma_init = if !any_changed { 1.0 } else { 0.0 };
-            state.pending_cand_hinge_target[..nh]
+            pend.budget_j = cap;
+            pend.clamped = any_changed && zero_hold;
+            pend.gamma_init = if !any_changed { 1.0 } else { 0.0 };
+            pend.cand_hinge_target[..nh]
                 .copy_from_slice(&state.prev_hinge_target[..nh]);
-            state.pending_cand_hydro_target[..n]
+            pend.cand_hydro_target[..n]
                 .copy_from_slice(&state.prev_hydro_target[..n]);
         } else {
-            state.pending_budget_j = cap;
-            state.pending_clamped = false;
-            state.pending_gamma_init = 1.0;
-            state.pending_cand_hinge_target[..nh]
-                .copy_from_slice(&state.pending_des_hinge_target[..nh]);
+            pend.budget_j = cap;
+            pend.clamped = false;
+            pend.gamma_init = 1.0;
+            pend.cand_hinge_target[..nh]
+                .copy_from_slice(&pend.des_hinge_target[..nh]);
             if any_hydro {
-                state.pending_cand_hydro_target[..n]
-                    .copy_from_slice(&state.pending_des_hydro_target[..n]);
+                pend.cand_hydro_target[..n]
+                    .copy_from_slice(&pend.des_hydro_target[..n]);
             } else {
-                state.pending_cand_hydro_target[..n]
+                pend.cand_hydro_target[..n]
                     .copy_from_slice(&state.prev_hydro_target[..n]);
             }
         }
+        state.pending = Some(pend);
     }
 
     fn snapshot_tx(&self, n: usize) -> MechanicsTxSnap {
@@ -14716,12 +15557,14 @@ impl Mechanics {
 
     fn commit_accepted_trial(&mut self, n: usize, nh: usize, trial: &ScalarTrialWork) {
         if let Some(state) = self.actuator_energy.as_deref_mut() {
+            state.prev_hinge_target.ensure_len_zero(nh);
+            state.prev_hydro_target.ensure_len_zero(n);
             state.prev_hinge_target[..nh].copy_from_slice(&trial.cand_hinge_target[..nh]);
             state.prev_hydro_target[..n].copy_from_slice(&trial.cand_hydro_target[..n]);
             state.n_active = n.min(usize::from(u8::MAX)) as u8;
             state.nh_active = nh.min(usize::from(u8::MAX)) as u8;
             state.restore_work(trial.work_snap.clone());
-            state.pending_valid = false;
+            state.pending = None;
         }
     }
 
@@ -14983,7 +15826,7 @@ impl Mechanics {
         let has_pending = self
             .actuator_energy
             .as_deref()
-            .is_some_and(|s| s.pending_valid);
+            .is_some_and(|s| s.pending.is_some());
         if budget_opts.is_some() || has_pending {
             return self
                 .step_3d_driven_cpg_bounds_transactional_opts(
@@ -15073,11 +15916,11 @@ impl Mechanics {
             let cur_sig = Self::compute_actuator_struct_sig(c_ref);
             let cur_key = c_ref.key;
             if let Some(st) = self.actuator_energy.as_deref_mut() {
-                let ok = st.pending_valid
-                    && st.pending_cache_key == cur_key
-                    && st.pending_struct_sig == cur_sig;
+                let ok = st.pending.as_deref().is_some_and(|p| {
+                    p.cache_key == cur_key && p.struct_sig == cur_sig
+                });
                 if !ok {
-                    st.pending_valid = false;
+                    st.pending = None;
                 }
                 ok
             } else {
@@ -15149,25 +15992,24 @@ impl Mechanics {
             p_cand_hydro_target,
             p_des_hydro_target,
         ) = {
-            let st = self
+            let pend = self
                 .actuator_energy
                 .as_deref_mut()
-                .filter(|s| s.pending_valid)
+                .and_then(|s| s.pending.take())
                 .expect("pending targets staged");
-            st.pending_valid = false;
             (
-                st.pending_budget_j,
-                st.pending_enforce_budget,
-                st.pending_clamped,
-                st.pending_any_changed,
-                st.pending_param_work_pos_j,
-                st.pending_param_work_net_j,
-                st.pending_nonfinite,
-                st.pending_gamma_init,
-                st.pending_cand_hinge_target,
-                st.pending_des_hinge_target,
-                st.pending_cand_hydro_target,
-                st.pending_des_hydro_target,
+                pend.budget_j,
+                pend.enforce_budget,
+                pend.clamped,
+                pend.any_changed,
+                pend.param_work_pos_j,
+                pend.param_work_net_j,
+                pend.nonfinite,
+                pend.gamma_init,
+                pend.cand_hinge_target,
+                pend.des_hinge_target,
+                pend.cand_hydro_target,
+                pend.des_hydro_target,
             )
         };
         let (nh, any_hydro) = {
@@ -15256,7 +16098,10 @@ impl Mechanics {
         };
         let (prev_hinges, prev_hydro) = {
             let st = self.actuator_energy.as_deref().unwrap();
-            (st.prev_hinge_target, st.prev_hydro_target)
+            (
+                st.prev_hinge_target.to_full_array(),
+                st.prev_hydro_target.to_full_array(),
+            )
         };
         let mut cand_hinges = if zero_budget {
             prev_hinges
@@ -15570,7 +16415,7 @@ impl Mechanics {
         let has_pending = self
             .actuator_energy
             .as_deref()
-            .is_some_and(|s| s.pending_valid);
+            .is_some_and(|s| s.pending.is_some());
         if budget_opts.is_some() || has_pending {
             return self
                 .step_3d_driven_cpg_bounds_transactional_opts(
@@ -19980,12 +20825,13 @@ impl Mechanics {
                         let u_s = 0.5 * comp_op * inv_h2 * lam_sq;
                         let prev_u = if let Some(ws) = ws_opt.as_deref_mut() {
                             if is_twist {
-                                if src_idx >= ws.prev_twist_u_j.len() {
-                                    ws.prev_twist_u_j.resize(src_idx + 1, 0.0);
+                                let ts = ws.twist_strut_mut();
+                                if src_idx >= ts.prev_twist_u_j.len() {
+                                    ts.prev_twist_u_j.resize(src_idx + 1, 0.0);
                                 }
-                                let pu = ws.prev_twist_u_j[src_idx];
+                                let pu = ts.prev_twist_u_j[src_idx];
                                 if u_s.is_finite() {
-                                    ws.prev_twist_u_j[src_idx] = u_s;
+                                    ts.prev_twist_u_j[src_idx] = u_s;
                                 }
                                 pu
                             } else if src_idx < ws.prev_hinge_u_j.len() {
@@ -20044,12 +20890,13 @@ impl Mechanics {
                             let w_s = (lam * inv_h2) * (dot3(ls.g, dp[ls.v]) - dot3(ls.g, dp[ls.u]));
                             let u_s = 0.5 * ls.comp * inv_h2 * (lam * lam);
                             let prev_u = if let Some(ws) = ws_opt.as_deref_mut() {
-                                if raw_idx >= ws.prev_strut_u_j.len() {
-                                    ws.prev_strut_u_j.resize(raw_idx + 1, 0.0);
+                                let ts = ws.twist_strut_mut();
+                                if raw_idx >= ts.prev_strut_u_j.len() {
+                                    ts.prev_strut_u_j.resize(raw_idx + 1, 0.0);
                                 }
-                                let pu = ws.prev_strut_u_j[raw_idx];
+                                let pu = ts.prev_strut_u_j[raw_idx];
                                 if u_s.is_finite() {
-                                    ws.prev_strut_u_j[raw_idx] = u_s;
+                                    ts.prev_strut_u_j[raw_idx] = u_s;
                                 }
                                 pu
                             } else {
@@ -22508,7 +23355,7 @@ impl Mechanics {
         ) {
             for m in [&mut *m0, &mut *m1] {
                 if let Some(state) = m.actuator_energy.as_deref_mut() {
-                    state.pending_valid = false;
+                    state.pending = None;
                 }
             }
             return res;
@@ -22602,7 +23449,7 @@ impl Mechanics {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn step_3d_pelagic_quad_cpg_bounds_prevalidated_with_scratch_mode(
         m0: &mut Self,
         m1: &mut Self,
@@ -22631,23 +23478,63 @@ impl Mechanics {
         scratch: &mut QuadAvx2Scratch,
         use_avx2: bool,
     ) -> [([f64; 3], Option<f64>, f64, f64, f64); 4] {
+        Self::step_3d_pelagic_quad_cpg_bounds_prevalidated_with_scratch_mode_hint(
+            m0, m1, m2, m3, g0, g1, g2, g3,
+            cpg0, scale0, turn0, env0,
+            cpg1, scale1, turn1, env1,
+            cpg2, scale2, turn2, env2,
+            cpg3, scale3, turn3, env3,
+            false, scratch, use_avx2,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_3d_pelagic_quad_cpg_bounds_prevalidated_with_scratch_mode_hint(
+        m0: &mut Self,
+        m1: &mut Self,
+        m2: &mut Self,
+        m3: &mut Self,
+        g0: &Graph,
+        g1: &Graph,
+        g2: &Graph,
+        g3: &Graph,
+        cpg0: &[f64; 8],
+        scale0: f64,
+        turn0: f64,
+        env0: &StepEnv,
+        cpg1: &[f64; 8],
+        scale1: f64,
+        turn1: f64,
+        env1: &StepEnv,
+        cpg2: &[f64; 8],
+        scale2: f64,
+        turn2: f64,
+        env2: &StepEnv,
+        cpg3: &[f64; 8],
+        scale3: f64,
+        turn3: f64,
+        env3: &StepEnv,
+        all_sub_hint: bool,
+        scratch: &mut QuadAvx2Scratch,
+        use_avx2: bool,
+    ) -> [([f64; 3], Option<f64>, f64, f64, f64); 4] {
         #[cfg(target_arch = "x86_64")]
         if use_avx2 && crate::simd4::avx2_available() {
             // SAFETY: `crate::simd4::avx2_available()` was just verified.
             match unsafe {
-                proto3_simd::try_step_pelagic_proto3_quad_avx2(
+                proto3_simd::try_step_pelagic_proto3_quad_avx2_with_hint(
                     m0, m1, m2, m3, g0, g1, g2, g3,
                     cpg0, scale0, turn0, env0,
                     cpg1, scale1, turn1, env1,
                     cpg2, scale2, turn2, env2,
                     cpg3, scale3, turn3, env3,
-                    scratch,
+                    all_sub_hint, scratch,
                 )
             } {
                 Ok(res) => {
                     for m in [&mut *m0, &mut *m1, &mut *m2, &mut *m3] {
                         if let Some(state) = m.actuator_energy.as_deref_mut() {
-                            state.pending_valid = false;
+                            state.pending = None;
                         }
                     }
                     scratch.proto3_quad_hits += 1;
@@ -22657,7 +23544,7 @@ impl Mechanics {
                     scratch.proto3_quad_fallbacks += 1;
                     scratch.breach_fallback_lanes += 4;
                 }
-                Err(proto3_simd::BatchFail::General) => {
+                Err(proto3_simd::BatchFail::General | proto3_simd::BatchFail::RetryExactAudit) => {
                     scratch.proto3_quad_fallbacks += 1;
                     scratch.general_fallback_lanes += 4;
                 }
@@ -22674,7 +23561,7 @@ impl Mechanics {
             ];
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = (scratch, use_avx2);
+        let _ = (all_sub_hint, scratch, use_avx2);
         let (r0, r1) = Self::step_3d_pelagic_pair_cpg_bounds_prevalidated(
             m0, m1, g0, g1, cpg0, scale0, turn0, env0, cpg1, scale1, turn1, env1,
         );
@@ -22747,7 +23634,7 @@ impl Mechanics {
         ((r0, r1), [l0, l1])
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn step_3d_pelagic_quad_cpg_bounds_audited_with_scratch_mode(
         m0: &mut Self,
         m1: &mut Self,
@@ -22782,18 +23669,111 @@ impl Mechanics {
         [([f64; 3], Option<f64>, f64, f64, f64); 4],
         [LaneWorkLedger; 4],
     ) {
+        Self::step_3d_pelagic_quad_cpg_bounds_audited_with_scratch_mode_opts(
+            m0, m1, m2, m3, g0, g1, g2, g3,
+            cpg0, scale0, turn0, env0,
+            cpg1, scale1, turn1, env1,
+            cpg2, scale2, turn2, env2,
+            cpg3, scale3, turn3, env3,
+            budgets, enforce_budget, true, tick, scratch, use_avx2,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_3d_pelagic_quad_cpg_bounds_audited_with_scratch_mode_opts(
+        m0: &mut Self,
+        m1: &mut Self,
+        m2: &mut Self,
+        m3: &mut Self,
+        g0: &Graph,
+        g1: &Graph,
+        g2: &Graph,
+        g3: &Graph,
+        cpg0: &[f64; 8],
+        scale0: f64,
+        turn0: f64,
+        env0: &StepEnv,
+        cpg1: &[f64; 8],
+        scale1: f64,
+        turn1: f64,
+        env1: &StepEnv,
+        cpg2: &[f64; 8],
+        scale2: f64,
+        turn2: f64,
+        env2: &StepEnv,
+        cpg3: &[f64; 8],
+        scale3: f64,
+        turn3: f64,
+        env3: &StepEnv,
+        budgets: [f64; 4],
+        enforce_budget: bool,
+        collect_ledgers: bool,
+        tick: u64,
+        scratch: &mut QuadAvx2Scratch,
+        use_avx2: bool,
+    ) -> (
+        [([f64; 3], Option<f64>, f64, f64, f64); 4],
+        [LaneWorkLedger; 4],
+    ) {
+        Self::step_3d_pelagic_quad_cpg_bounds_audited_with_scratch_mode_opts_hint(
+            m0, m1, m2, m3, g0, g1, g2, g3,
+            cpg0, scale0, turn0, env0,
+            cpg1, scale1, turn1, env1,
+            cpg2, scale2, turn2, env2,
+            cpg3, scale3, turn3, env3,
+            budgets, enforce_budget, collect_ledgers, false, tick, scratch, use_avx2,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_3d_pelagic_quad_cpg_bounds_audited_with_scratch_mode_opts_hint(
+        m0: &mut Self,
+        m1: &mut Self,
+        m2: &mut Self,
+        m3: &mut Self,
+        g0: &Graph,
+        g1: &Graph,
+        g2: &Graph,
+        g3: &Graph,
+        cpg0: &[f64; 8],
+        scale0: f64,
+        turn0: f64,
+        env0: &StepEnv,
+        cpg1: &[f64; 8],
+        scale1: f64,
+        turn1: f64,
+        env1: &StepEnv,
+        cpg2: &[f64; 8],
+        scale2: f64,
+        turn2: f64,
+        env2: &StepEnv,
+        cpg3: &[f64; 8],
+        scale3: f64,
+        turn3: f64,
+        env3: &StepEnv,
+        budgets: [f64; 4],
+        enforce_budget: bool,
+        collect_ledgers: bool,
+        all_sub_hint: bool,
+        tick: u64,
+        scratch: &mut QuadAvx2Scratch,
+        use_avx2: bool,
+    ) -> (
+        [([f64; 3], Option<f64>, f64, f64, f64); 4],
+        [LaneWorkLedger; 4],
+    ) {
         #[cfg(target_arch = "x86_64")]
         if use_avx2 && crate::simd4::avx2_available() {
             // SAFETY: `crate::simd4::avx2_available()` was just verified.
             match unsafe {
-                proto3_simd::try_step_pelagic_proto3_quad_avx2_audited(
+                proto3_simd::try_step_pelagic_proto3_quad_avx2_audited_opts_with_hint(
                     m0, m1, m2, m3, g0, g1, g2, g3,
                     cpg0, scale0, turn0, env0,
                     cpg1, scale1, turn1, env1,
                     cpg2, scale2, turn2, env2,
                     cpg3, scale3, turn3, env3,
-                    &budgets, enforce_budget,
-                    scratch,
+                    &budgets, enforce_budget, collect_ledgers,
+                    all_sub_hint, scratch,
                 )
             } {
                 Ok((res, ledgers)) => {
@@ -22811,7 +23791,7 @@ impl Mechanics {
                     scratch.breach_fallback_lanes += 4;
                     scratch.proto3.audited_other_fallbacks += 1;
                 }
-                Err(proto3_simd::BatchFail::General) => {
+                Err(proto3_simd::BatchFail::General | proto3_simd::BatchFail::RetryExactAudit) => {
                     scratch.proto3_quad_fallbacks += 1;
                     scratch.general_fallback_lanes += 4;
                     scratch.proto3.audited_other_fallbacks += 1;
@@ -22880,7 +23860,7 @@ impl Mechanics {
             return ([r0, r1, r2, r3], [l0, l1, l2, l3]);
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = (scratch, use_avx2);
+        let _ = (all_sub_hint, scratch, use_avx2);
         let ((r0, r1), [l0, l1]) = Self::step_3d_pelagic_pair_cpg_bounds_audited(
             m0, m1, g0, g1, cpg0, scale0, turn0, env0, cpg1, scale1, turn1, env1,
             [budgets[0], budgets[1]], enforce_budget, tick,
@@ -29243,6 +30223,32 @@ impl Mechanics {
         )
     }
 
+    #[inline]
+    fn load_legged_ik_consts<const CAP: usize>(
+        lc: &LeggedCache,
+        m_non_anc: usize,
+        non_anc_idx: &mut [usize; CAP],
+        sref_a: &mut [f64; 3],
+        a_inv_den: &mut [f64; 3],
+        sref_n: &mut [[f64; 3]; CAP],
+    ) {
+        for k in 0..3 {
+            sref_a[k] = lc.sref_anc[k];
+            a_inv_den[k] = lc.anc_inv_den[k];
+        }
+        if lc.inline_valid {
+            for idx in 0..m_non_anc {
+                non_anc_idx[idx] = usize::from(lc.non_anc_inline[idx]);
+                sref_n[idx] = lc.sref_node_inline[idx];
+            }
+        } else {
+            for idx in 0..m_non_anc {
+                non_anc_idx[idx] = usize::from(lc.non_anc[idx]);
+                sref_n[idx] = lc.sref_node[idx];
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prepare_legged_ik_targets_with_q<const CAP: usize>(
         lc: &LeggedCache,
@@ -29266,22 +30272,58 @@ impl Mechanics {
             q_node_tgt,
             q_out,
         );
-        for k in 0..3 {
-            sref_a[k] = lc.sref_anc[k];
-            a_inv_den[k] = lc.anc_inv_den[k];
-        }
-        if lc.inline_valid {
-            for idx in 0..m_non_anc {
-                non_anc_idx[idx] = usize::from(lc.non_anc_inline[idx]);
-                sref_n[idx] = lc.sref_node_inline[idx];
-            }
-        } else {
-            for idx in 0..m_non_anc {
-                non_anc_idx[idx] = usize::from(lc.non_anc[idx]);
-                sref_n[idx] = lc.sref_node[idx];
-            }
-        }
+        Self::load_legged_ik_consts::<CAP>(
+            lc,
+            m_non_anc,
+            non_anc_idx,
+            sref_a,
+            a_inv_den,
+            sref_n,
+        );
         m_non_anc
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prepare_legged_oct_lane_cold(
+        m: &mut Self,
+        m_non_anc: usize,
+        enforce_budget: bool,
+    ) {
+        let c_ref = m.cache.as_deref().unwrap();
+        if m.actuator_energy.is_none() {
+            m.actuator_energy = Some(Self::init_actuator_energy_for_cache(
+                c_ref,
+                enforce_budget,
+            ));
+        } else {
+            let st = m.actuator_energy.as_deref_mut().unwrap();
+            Self::reconcile_state_with_cache(c_ref, st, enforce_budget);
+        }
+        let lc = c_ref.legged.as_deref().unwrap();
+        let st = m.actuator_energy.as_deref_mut().unwrap();
+        if st.legged_prev_q_anc_len.is_none() || st.legged_na.len() != m_non_anc {
+            let lost_leg = st.discard_legged_history_to_loss();
+            st.last_structural_energy_loss_j += lost_leg;
+            st.legged_prev_q_anc_len = Some(lc.rest_anc_len);
+            let rest_na = &lc.rest_node_tgt_inline[..m_non_anc];
+            st.legged_na.reset_from_q(rest_na);
+        }
+    }
+
+    #[inline(always)]
+    fn next_retry_gamma(attempt: u32, gamma: f64, act_work_pos_j: f64, budget_j: f64) -> f64 {
+        if attempt >= 8 || !budget_j.is_finite() || budget_j <= 0.0 {
+            0.0
+        } else {
+            let r = if act_work_pos_j.is_finite() && act_work_pos_j > 1e-30 {
+                ((budget_j / act_work_pos_j) * 0.85).clamp(0.05, 0.5)
+            } else {
+                0.5
+            };
+            let g_next = gamma * r;
+            if g_next < 1e-12 { 0.0 } else { g_next }
+        }
     }
 
     #[cold]
@@ -29855,6 +30897,13 @@ impl Mechanics {
             const SUB_N: usize = 4;
             let h = DT / (SUB_N as f64);
             let leg_s = &mut scratch.legged_pair[0];
+            if scratch.proto3.leg_rest_targets_dirty[0] {
+                leg_s.last_same_lc = None;
+                leg_s.last_same_lc_n = 0;
+                leg_s.last_same_lc_nedges = 0;
+                leg_s.last_same_lc_klen = 0;
+                scratch.proto3.leg_rest_targets_dirty[0] = false;
+            }
             let m_non_anc = m_na_c.min(MAX_NON_ANC);
             let (exact_bounds, n_edges, pre_coms) = Self::prepare_legged_quad_half_avx2(
                 n0, h, a_anc, b_anc, c_anc, m_non_anc, lanes, leg_s,
@@ -29918,6 +30967,8 @@ impl Mechanics {
     fn try_prepare_legged_oct_fast(
         lanes: &[(&mut Self, &Graph, f64, f64, f64, f64, f64); 8],
         scratch: &mut QuadAvx2Scratch,
+        skip_ik_a: bool,
+        skip_ik_b: bool,
     ) -> Result<
         (
             usize,
@@ -30090,11 +31141,14 @@ impl Mechanics {
                         h,
                         prev_hit_a,
                         prev_hit_b,
+                        skip_ik_a,
+                        skip_ik_b,
                         hot0_a,
                         hot0_b,
                         lcs_arr,
                         lanes,
                         &mut scratch.legged_pair,
+                        &mut scratch.proto3.leg_rest_targets_dirty,
                         &mut status,
                     ),
                     (true, false) => legged_oct_avx2::prepare_legged_oct_x8_opt_avx2::<true, false>(
@@ -30106,11 +31160,14 @@ impl Mechanics {
                         h,
                         prev_hit_a,
                         prev_hit_b,
+                        skip_ik_a,
+                        skip_ik_b,
                         hot0_a,
                         hot0_b,
                         lcs_arr,
                         lanes,
                         &mut scratch.legged_pair,
+                        &mut scratch.proto3.leg_rest_targets_dirty,
                         &mut status,
                     ),
                     (false, true) => legged_oct_avx2::prepare_legged_oct_x8_opt_avx2::<false, true>(
@@ -30122,11 +31179,14 @@ impl Mechanics {
                         h,
                         prev_hit_a,
                         prev_hit_b,
+                        skip_ik_a,
+                        skip_ik_b,
                         hot0_a,
                         hot0_b,
                         lcs_arr,
                         lanes,
                         &mut scratch.legged_pair,
+                        &mut scratch.proto3.leg_rest_targets_dirty,
                         &mut status,
                     ),
                     (false, false) => legged_oct_avx2::prepare_legged_oct_x8_opt_avx2::<false, false>(
@@ -30138,11 +31198,14 @@ impl Mechanics {
                         h,
                         prev_hit_a,
                         prev_hit_b,
+                        skip_ik_a,
+                        skip_ik_b,
                         hot0_a,
                         hot0_b,
                         lcs_arr,
                         lanes,
                         &mut scratch.legged_pair,
+                        &mut scratch.proto3.leg_rest_targets_dirty,
                         &mut status,
                     ),
                 }
@@ -30216,6 +31279,20 @@ impl Mechanics {
             (&*lanes[7].0, lanes[7].2, lanes[7].3, lanes[7].4, lanes[7].5, lanes[7].6),
         ];
         let [s_a, s_b] = &mut scratch.legged_pair;
+        if scratch.proto3.leg_rest_targets_dirty[0] {
+            s_a.last_same_lc = None;
+            s_a.last_same_lc_n = 0;
+            s_a.last_same_lc_nedges = 0;
+            s_a.last_same_lc_klen = 0;
+            scratch.proto3.leg_rest_targets_dirty[0] = false;
+        }
+        if scratch.proto3.leg_rest_targets_dirty[1] {
+            s_b.last_same_lc = None;
+            s_b.last_same_lc_n = 0;
+            s_b.last_same_lc_nedges = 0;
+            s_b.last_same_lc_klen = 0;
+            scratch.proto3.leg_rest_targets_dirty[1] = false;
+        }
         let (eb_a, ne_a, pc_a) = Self::prepare_legged_quad_half_avx2_with_lcs(
             n0,
             h,
@@ -30303,13 +31380,13 @@ impl Mechanics {
         if use_avx2 {
             let prof_en = scratch.prof_enabled;
             let tp0 = if prof_en { Some(std::time::Instant::now()) } else { None };
-            let prep = match Self::try_prepare_legged_oct_fast(lanes, scratch) {
+            let prep = match Self::try_prepare_legged_oct_fast(lanes, scratch, false, false) {
                 Ok(v) => Some(v),
                 Err(true) => {
                     let n0 = lanes[0].0.pos.len().min(lanes[0].1.nodes.len()).min(MAX_NODES);
                     if (5..=INLINE_NODES).contains(&n0) {
                         Self::ensure_legged_oct_ready_cold(n0, lanes);
-                        Self::try_prepare_legged_oct_fast(lanes, scratch).ok()
+                        Self::try_prepare_legged_oct_fast(lanes, scratch, false, false).ok()
                     } else {
                         None
                     }
@@ -30641,13 +31718,34 @@ impl Mechanics {
     ) {
         #[cfg(target_arch = "x86_64")]
         if use_avx2 {
-            let prep = match Self::try_prepare_legged_oct_fast(lanes, scratch) {
+            let mut zb_arr = [false; 8];
+            for k in 0..8 {
+                let bj = budgets[k];
+                zb_arr[k] = enforce_budget && (!bj.is_finite() || bj <= 0.0);
+            }
+            let zb_a_mask = u8::from(zb_arr[0])
+                | (u8::from(zb_arr[1]) << 1)
+                | (u8::from(zb_arr[2]) << 2)
+                | (u8::from(zb_arr[3]) << 3);
+            let zb_b_mask = u8::from(zb_arr[4])
+                | (u8::from(zb_arr[5]) << 1)
+                | (u8::from(zb_arr[6]) << 2)
+                | (u8::from(zb_arr[7]) << 3);
+            let skip_ik_a = zb_a_mask == 15;
+            let skip_ik_b = zb_b_mask == 15;
+            let audit_in = &mut scratch.proto3.leg_audit_in;
+            audit_in.budget_j = budgets;
+            audit_in.enforce_budget = [enforce_budget; 8];
+            audit_in.zb_a_mask = zb_a_mask;
+            audit_in.zb_b_mask = zb_b_mask;
+
+            let prep = match Self::try_prepare_legged_oct_fast(lanes, scratch, skip_ik_a, skip_ik_b) {
                 Ok(v) => Some(v),
                 Err(true) => {
                     let n0 = lanes[0].0.pos.len().min(lanes[0].1.nodes.len()).min(MAX_NODES);
                     if (5..=INLINE_NODES).contains(&n0) {
                         Self::ensure_legged_oct_ready_cold(n0, lanes);
-                        Self::try_prepare_legged_oct_fast(lanes, scratch).ok()
+                        Self::try_prepare_legged_oct_fast(lanes, scratch, skip_ik_a, skip_ik_b).ok()
                     } else {
                         None
                     }
@@ -30673,44 +31771,34 @@ impl Mechanics {
                     (n0, n_edges_a, n_edges_b, m_non_anc),
                     (5, 4, 4, 2) | (6, 5, 5, 3) | (7, 6, 6, 4) | (8, 7, 7, 5)
                 ) {
-                    let mut audit_in = legged_oct_avx2::LeggedOctAuditInputs {
-                        budget_j: budgets,
-                        enforce_budget: [enforce_budget; 8],
-                        prev_q_anc_len: [[0.0; 3]; 8],
-                        prev_q_node_tgt: [[[0.0; 3]; MAX_NON_ANC]; 8],
-                    };
                     for k in 0..8 {
                         let m = &mut lanes[k].0;
-                        if m.actuator_energy.is_none() {
+                        let ready = if let Some(st) = m.actuator_energy.as_deref_mut() {
                             let c_ref = m.cache.as_deref().unwrap();
-                            m.actuator_energy =
-                                Some(Self::init_actuator_energy_for_cache(c_ref, enforce_budget));
+                            if st.cache_key == c_ref.key
+                                && st.hinge_keys_valid
+                                && st.pending_remapped_hinges.is_none()
+                                && st.pending.is_none()
+                                && st.legged_prev_q_anc_len.is_some()
+                                && st.legged_na.len() == m_non_anc
+                                && st.struct_sig == Self::compute_actuator_struct_sig(c_ref)
+                            {
+                                st.canonical_physics |= enforce_budget;
+                                true
+                            } else {
+                                false
+                            }
                         } else {
-                            let c_ref = m.cache.as_deref().unwrap();
-                            let st = m.actuator_energy.as_deref_mut().unwrap();
-                            Self::reconcile_state_with_cache(c_ref, st, enforce_budget);
+                            false
+                        };
+                        if !ready {
+                            Self::prepare_legged_oct_lane_cold(m, m_non_anc, enforce_budget);
                         }
-                        let c_ref = m.cache.as_deref().unwrap();
-                        let lc = c_ref.legged.as_deref().unwrap();
-                        let st = m.actuator_energy.as_deref_mut().unwrap();
-                        if st.legged_prev_q_anc_len.is_none()
-                            || st.legged_prev_q_node_tgt.len() != m_non_anc
-                        {
-                            let lost_leg = st.discard_legged_history_to_loss();
-                            st.last_structural_energy_loss_j += lost_leg;
-                            st.legged_prev_q_anc_len = Some(lc.rest_anc_len);
-                            let rest_na = &lc.rest_node_tgt_inline[..m_non_anc];
-                            st.legged_prev_q_node_tgt.extend_from_slice(rest_na);
-                            st.prev_leg_na_f.resize(m_non_anc, [0.0; 3]);
-                            st.prev_leg_na_u_j.resize(m_non_anc, [0.0; 3]);
-                        }
-                        audit_in.prev_q_anc_len[k] = st.legged_prev_q_anc_len.unwrap();
-                        audit_in.prev_q_node_tgt[k][..m_non_anc]
-                            .copy_from_slice(&st.legged_prev_q_node_tgt[..m_non_anc]);
                     }
 
                     let mut oct_audit_out =
                         core::mem::MaybeUninit::<legged_oct_avx2::LeggedOctAuditOutputs>::uninit();
+                    let (legged_pair, proto3) = (&mut scratch.legged_pair, &mut scratch.proto3);
                     unsafe {
                         match n0 {
                             5 => legged_oct_avx2::step_legged_3d_oct_opt_audited_avx2::<
@@ -30727,8 +31815,9 @@ impl Mechanics {
                                 exact_bounds_a,
                                 exact_bounds_b,
                                 lanes,
-                                &mut scratch.legged_pair,
-                                &audit_in,
+                                legged_pair,
+                                &mut proto3.leg_rest_targets_dirty,
+                                &proto3.leg_audit_in,
                                 &mut oct_audit_out,
                             ),
                             6 => legged_oct_avx2::step_legged_3d_oct_opt_audited_avx2::<
@@ -30745,8 +31834,9 @@ impl Mechanics {
                                 exact_bounds_a,
                                 exact_bounds_b,
                                 lanes,
-                                &mut scratch.legged_pair,
-                                &audit_in,
+                                legged_pair,
+                                &mut proto3.leg_rest_targets_dirty,
+                                &proto3.leg_audit_in,
                                 &mut oct_audit_out,
                             ),
                             7 => legged_oct_avx2::step_legged_3d_oct_opt_audited_avx2::<
@@ -30763,8 +31853,9 @@ impl Mechanics {
                                 exact_bounds_a,
                                 exact_bounds_b,
                                 lanes,
-                                &mut scratch.legged_pair,
-                                &audit_in,
+                                legged_pair,
+                                &mut proto3.leg_rest_targets_dirty,
+                                &proto3.leg_audit_in,
                                 &mut oct_audit_out,
                             ),
                             _ => legged_oct_avx2::step_legged_3d_oct_opt_audited_avx2::<
@@ -30781,14 +31872,19 @@ impl Mechanics {
                                 exact_bounds_a,
                                 exact_bounds_b,
                                 lanes,
-                                &mut scratch.legged_pair,
-                                &audit_in,
+                                legged_pair,
+                                &mut proto3.leg_rest_targets_dirty,
+                                &proto3.leg_audit_in,
                                 &mut oct_audit_out,
                             ),
                         }
                     }
 
                     let aud_res = unsafe { oct_audit_out.assume_init() };
+                    if scratch.proto3.leg_diag_enabled {
+                        scratch.proto3.leg_budget_rej_popcount
+                            [aud_res.budget_reject_mask.count_ones() as usize] += 1;
+                    }
                     scratch.proto3.audited_leg_oct_hits += u64::from(aud_res.accept_mask != 0);
                     scratch.proto3.audited_leg_oct_budget_fallbacks +=
                         u64::from(aud_res.budget_reject_mask.count_ones());
@@ -30877,6 +31973,45 @@ impl Mechanics {
                         return;
                     }
 
+                    let mut partial_hs = [0.0f64; 8];
+                    let mut partial_h_mask = 0u8;
+                    if aud_res.accept_mask != 0 {
+                        let mut ys = [0.0f64; 8];
+                        let mut xs = [1.0f64; 8];
+                        let mut lane_map = [0usize; 8];
+                        let mut h_cnt = 0usize;
+                        for k in 0..8 {
+                            if (aud_res.accept_mask & (1u8 << k)) != 0 {
+                                let lk = k & 3;
+                                let (exact_q, res_q) = if k < 4 {
+                                    (exact_bounds_a, res_a)
+                                } else {
+                                    (exact_bounds_b, res_b)
+                                };
+                                if exact_q
+                                    && (res_q.1 & (1 << lk)) != 0
+                                    && res_q.6.is_none()
+                                    && (res_q.5.0 & (1 << lk)) != 0
+                                {
+                                    ys[h_cnt] = res_q.5.2[lk];
+                                    xs[h_cnt] = res_q.5.1[lk];
+                                    lane_map[h_cnt] = k;
+                                    h_cnt += 1;
+                                }
+                            }
+                        }
+                        if h_cnt >= 2 {
+                            let mut hs_tmp = [0.0f64; 8];
+                            unsafe {
+                                Self::atan2_headings_x8_avx2_into(&ys, &xs, &mut hs_tmp);
+                            }
+                            for idx in 0..h_cnt {
+                                let k = lane_map[idx];
+                                partial_hs[k] = hs_tmp[idx];
+                                partial_h_mask |= 1u8 << k;
+                            }
+                        }
+                    }
                     let mut pc_a_cache: Option<[(f64, f64, f64, f64); 4]> = None;
                     let mut pc_b_cache: Option<[(f64, f64, f64, f64); 4]> = None;
                     for (k, (m, g, phase, amp, mu, gravity, ground_z_m)) in
@@ -30893,6 +32028,9 @@ impl Mechanics {
                             if exact_q && (res_q.1 & (1 << lk)) != 0 {
                                 let hv_opt = if let Some(hs) = res_q.6 {
                                     let hv = hs[lk];
+                                    hv.is_finite().then_some(hv)
+                                } else if (partial_h_mask & (1u8 << k)) != 0 {
+                                    let hv = partial_hs[k];
                                     hv.is_finite().then_some(hv)
                                 } else if (res_q.5.0 & (1 << lk)) != 0 {
                                     let raw_h = libm::atan2(res_q.5.2[lk], res_q.5.1[lk]);
@@ -30940,17 +32078,53 @@ impl Mechanics {
                             }
                             ledgers_out[k] = commit_accepted_ledger(k);
                         } else {
-                            let (lane_out, lane_ledger) = m.step_legged_3d_bounds_audited(
-                                g,
-                                *phase,
-                                *amp,
-                                *mu,
-                                *gravity,
-                                *ground_z_m,
-                                budgets[k],
-                                enforce_budget,
-                                None,
-                            );
+                            let _leg_fb_timer = LegFbTimer {
+                                acc_ns: &mut scratch.proto3.leg_scalar_fb_ns,
+                                t0: if scratch.proto3.leg_diag_enabled {
+                                    Some(std::time::Instant::now())
+                                } else {
+                                    None
+                                },
+                            };
+                            let a0_opt = if (aud_res.budget_reject_mask & (1u8 << k)) != 0 {
+                                let lk = k & 3;
+                                let jac = &scratch.legged_pair[k >> 2].jac;
+                                // SAFETY: Executed strictly inside the `avx2_available()` oct path.
+                                unsafe {
+                                    let mut raw_q_node_tgt = [[0.0f64; 3]; MAX_NON_ANC];
+                                    for idx in 0..m_non_anc {
+                                        for d in 0..3 {
+                                            raw_q_node_tgt[idx][d] =
+                                                jac.na_tgt[idx][d].to_array()[lk];
+                                        }
+                                    }
+                                    Some(PrecomputedLeggedAttempt0 {
+                                        wp_0: aud_res.act_work_pos_j[k],
+                                        m_non_anc,
+                                        raw_q_anc_len: [
+                                            jac.anc_len[0].to_array()[lk],
+                                            jac.anc_len[1].to_array()[lk],
+                                            jac.anc_len[2].to_array()[lk],
+                                        ],
+                                        raw_q_node_tgt,
+                                    })
+                                }
+                            } else {
+                                None
+                            };
+                            let (lane_out, lane_ledger) = m
+                                .step_legged_3d_bounds_audited_with_attempt0(
+                                    g,
+                                    *phase,
+                                    *amp,
+                                    *mu,
+                                    *gravity,
+                                    *ground_z_m,
+                                    budgets[k],
+                                    enforce_budget,
+                                    None,
+                                    a0_opt.as_ref(),
+                                );
                             out[k] = lane_out;
                             ledgers_out[k] = lane_ledger;
                         }
@@ -31575,7 +32749,35 @@ impl Mechanics {
         ground_z_m: f64,
         budget_j: f64,
         enforce_budget: bool,
+        audit_out: Option<&mut GroundedStepAudit>,
+    ) -> (([f64; 3], Option<f64>, f64, f64, f64), LaneWorkLedger) {
+        self.step_legged_3d_bounds_audited_with_attempt0(
+            g,
+            phase,
+            amplitude,
+            mu,
+            gravity,
+            ground_z_m,
+            budget_j,
+            enforce_budget,
+            audit_out,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_legged_3d_bounds_audited_with_attempt0(
+        &mut self,
+        g: &Graph,
+        phase: f64,
+        amplitude: f64,
+        mu: f64,
+        gravity: f64,
+        ground_z_m: f64,
+        budget_j: f64,
+        enforce_budget: bool,
         mut audit_out: Option<&mut GroundedStepAudit>,
+        precomputed: Option<&PrecomputedLeggedAttempt0>,
     ) -> (([f64; 3], Option<f64>, f64, f64, f64), LaneWorkLedger) {
         let n = self.pos.len().min(g.nodes.len()).min(MAX_NODES);
         if n < 5 {
@@ -31620,15 +32822,19 @@ impl Mechanics {
             );
         }
         let (inv_mt, bx, by, bz) = self.legged_pre_com();
-        self.ensure_legged_ready(g, n);
-        if self.actuator_energy.is_none() {
-            let c_ref = self.cache.as_deref().unwrap();
-            self.actuator_energy = Some(Self::init_actuator_energy_for_cache(c_ref, enforce_budget));
-        } else {
-            let c_ref = self.cache.as_deref().unwrap();
-            let st = self.actuator_energy.as_deref_mut().unwrap();
-            Self::reconcile_state_with_cache(c_ref, st, enforce_budget);
+        if precomputed.is_none() {
+            self.ensure_legged_ready(g, n);
+            if self.actuator_energy.is_none() {
+                let c_ref = self.cache.as_deref().unwrap();
+                self.actuator_energy =
+                    Some(Self::init_actuator_energy_for_cache(c_ref, enforce_budget));
+            } else {
+                let c_ref = self.cache.as_deref().unwrap();
+                let st = self.actuator_energy.as_deref_mut().unwrap();
+                Self::reconcile_state_with_cache(c_ref, st, enforce_budget);
+            }
         }
+        let collect_audit = audit_out.is_some();
         let (ledger, audit) = if n <= 6 {
             self.step_legged_3d_audited_impl::<6>(
                 n,
@@ -31639,6 +32845,8 @@ impl Mechanics {
                 ground_z_m,
                 budget_j,
                 enforce_budget,
+                collect_audit,
+                precomputed,
             )
         } else if n <= 12 {
             self.step_legged_3d_audited_impl::<12>(
@@ -31650,6 +32858,8 @@ impl Mechanics {
                 ground_z_m,
                 budget_j,
                 enforce_budget,
+                collect_audit,
+                precomputed,
             )
         } else {
             self.step_legged_3d_audited_large(
@@ -31661,6 +32871,8 @@ impl Mechanics {
                 ground_z_m,
                 budget_j,
                 enforce_budget,
+                collect_audit,
+                precomputed,
             )
         };
         self.clear_cached_yaw_rot();
@@ -31684,6 +32896,8 @@ impl Mechanics {
         ground_z_m: f64,
         budget_j: f64,
         enforce_budget: bool,
+        collect_audit: bool,
+        precomputed: Option<&PrecomputedLeggedAttempt0>,
     ) -> (LaneWorkLedger, GroundedStepAudit) {
         self.step_legged_3d_audited_impl::<MAX_NODES>(
             n,
@@ -31694,6 +32908,8 @@ impl Mechanics {
             ground_z_m,
             budget_j,
             enforce_budget,
+            collect_audit,
+            precomputed,
         )
     }
 
@@ -31709,6 +32925,8 @@ impl Mechanics {
         ground_z_m: f64,
         budget_j: f64,
         enforce_budget: bool,
+        collect_audit: bool,
+        precomputed: Option<&PrecomputedLeggedAttempt0>,
     ) -> (LaneWorkLedger, GroundedStepAudit) {
         let Self {
             pos: pos_vec,
@@ -31808,41 +33026,55 @@ impl Mechanics {
         let mut sref_n = [[0.0f64; 3]; CAP];
 
         if active_gait {
-            m_non_anc = Self::prepare_legged_ik_targets::<CAP>(
-                lc,
-                n,
-                phase,
-                amplitude,
-                &mut raw_q_anc_len,
-                &mut raw_q_node_tgt,
-                &mut non_anc_idx,
-                &mut sref_a,
-                &mut a_inv_den,
-                &mut sref_n,
-            );
-            if st.legged_prev_q_anc_len.is_none()
-                || st.legged_prev_q_node_tgt.len() != m_non_anc
-                || st.prev_leg_na_f.len() != m_non_anc
-                || st.prev_leg_na_u_j.len() != m_non_anc
-            {
-                let lost_leg = st.discard_legged_history_to_loss();
-                st.last_structural_energy_loss_j += lost_leg;
-                st.legged_prev_q_anc_len = Some(lc.rest_anc_len);
-                let rest_na: &[[f64; 3]] = if lc.inline_valid {
-                    &lc.rest_node_tgt_inline[..m_non_anc]
-                } else {
-                    &lc.rest_node_tgt[..m_non_anc]
-                };
-                st.legged_prev_q_node_tgt.extend_from_slice(rest_na);
-                st.prev_leg_na_f.resize(m_non_anc, [0.0; 3]);
-                st.prev_leg_na_u_j.resize(m_non_anc, [0.0; 3]);
+            if let Some(a0) = precomputed {
+                m_non_anc = a0.m_non_anc;
+                debug_assert_eq!(m_non_anc, usize::from(lc.m_non_anc));
+                raw_q_anc_len = a0.raw_q_anc_len;
+                raw_q_node_tgt[..m_non_anc].copy_from_slice(&a0.raw_q_node_tgt[..m_non_anc]);
+                Self::load_legged_ik_consts::<CAP>(
+                    lc,
+                    m_non_anc,
+                    &mut non_anc_idx,
+                    &mut sref_a,
+                    &mut a_inv_den,
+                    &mut sref_n,
+                );
+                debug_assert!(
+                    st.legged_prev_q_anc_len.is_some() && st.legged_na.len() == m_non_anc
+                );
+            } else {
+                m_non_anc = Self::prepare_legged_ik_targets::<CAP>(
+                    lc,
+                    n,
+                    phase,
+                    amplitude,
+                    &mut raw_q_anc_len,
+                    &mut raw_q_node_tgt,
+                    &mut non_anc_idx,
+                    &mut sref_a,
+                    &mut a_inv_den,
+                    &mut sref_n,
+                );
+                if st.legged_prev_q_anc_len.is_none()
+                    || st.legged_na.len() != m_non_anc
+                {
+                    let lost_leg = st.discard_legged_history_to_loss();
+                    st.last_structural_energy_loss_j += lost_leg;
+                    st.legged_prev_q_anc_len = Some(lc.rest_anc_len);
+                    let rest_na: &[[f64; 3]] = if lc.inline_valid {
+                        &lc.rest_node_tgt_inline[..m_non_anc]
+                    } else {
+                        &lc.rest_node_tgt[..m_non_anc]
+                    };
+                    st.legged_na.reset_from_q(rest_na);
+                }
             }
         }
 
         let prev_q_anc_len = st.legged_prev_q_anc_len.unwrap_or([0.0; 3]);
         let mut prev_q_node_tgt = [[0.0f64; 3]; CAP];
         if active_gait {
-            prev_q_node_tgt[..m_non_anc].copy_from_slice(&st.legged_prev_q_node_tgt[..m_non_anc]);
+            prev_q_node_tgt[..m_non_anc].copy_from_slice(&st.legged_na.q_node_tgt()[..m_non_anc]);
         }
 
         let mut f0_edge_snap = [0.0f64; CAP];
@@ -31850,7 +33082,7 @@ impl Mechanics {
         let f0_anc_snap = st.prev_leg_anc_f;
         let mut f0_na_snap = [[0.0f64; 3]; CAP];
         if active_gait {
-            f0_na_snap[..m_non_anc].copy_from_slice(&st.prev_leg_na_f[..m_non_anc]);
+            f0_na_snap[..m_non_anc].copy_from_slice(&st.legged_na.f()[..m_non_anc]);
         }
 
         let mut max_pen = 0.0f64;
@@ -31866,14 +33098,18 @@ impl Mechanics {
             }
         }
 
-        // Full-gait initial trial (`gamma = 1.0`) matching fast SIMD oct pre-check;
-        // fractional retries handle rare over-budget steps without Schur overhead.
-        let mut gamma = if !enforce_budget || !active_gait {
-            1.0
-        } else if !budget_j.is_finite() || budget_j <= 0.0 {
-            0.0
+        let (mut attempt, mut gamma) = if let Some(a0) = precomputed {
+            debug_assert!(enforce_budget && active_gait && budget_j.is_finite() && budget_j > 0.0);
+            (1u32, Self::next_retry_gamma(1, 1.0, a0.wp_0, budget_j))
         } else {
-            1.0
+            let g0_init = if !enforce_budget || !active_gait {
+                1.0
+            } else if !budget_j.is_finite() || budget_j <= 0.0 {
+                0.0
+            } else {
+                1.0
+            };
+            (0u32, g0_init)
         };
 
         let mut p_arr = [[0.0f64; 3]; CAP];
@@ -31888,7 +33124,6 @@ impl Mechanics {
         let mut act_work_net_j;
         let mut final_normal;
         let mut all_finite;
-        let mut attempt = 0u32;
 
         loop {
             p_arr[..n].copy_from_slice(&p_snap[..n]);
@@ -31934,6 +33169,7 @@ impl Mechanics {
             act_work_pos_j = 0.0;
             act_work_net_j = 0.0;
             let mut final_normal_sum = 0.0f64;
+            let mut early_retry_abort = false;
 
             for sub in 0..SUB_N {
                 let mut old_pos_pre = [[0.0f64; 3]; CAP];
@@ -32291,180 +33527,244 @@ impl Mechanics {
                     ];
                 }
 
-                let mut s2 = SubstepStage2Totals::default();
-                for i in 1..n {
-                    let p = parents[i];
-                    if p == 255 {
-                        continue;
-                    }
-                    let pi = usize::from(p);
-                    let dx1 = sub3(pos_xpbd[i], pos_xpbd[pi]);
-                    let l1 = libm::sqrt(dot3(dx1, dx1));
-                    let c1_raw = l1 - len_arr[i];
-                    let g_dp = [dot3(e_dir[i], sub3(dp[i], dp[pi]))];
-                    let g_arc = [(c1_raw - e_c[i]) - g_dp[0]];
-                    let f1 = [lam_e[i] * inv_h2];
-                    let _ = eval_element_balance_rows(
-                        1,
-                        &[e_c[i]],
-                        &g_dp,
-                        &g_arc,
-                        &[0.0],
-                        &mut f_edge[i..=i],
-                        &f1,
-                        sref_e[i] * h2,
-                        sub,
-                        false,
-                        false,
-                        &mut s2,
-                    );
-                }
-
-                if active_gait {
-                    for ak in 0..3 {
-                        let (ia, ib) = anc_pairs[ak];
-                        let dx1 = sub3(pos_xpbd[ib], pos_xpbd[ia]);
+                if collect_audit {
+                    let mut s2 = SubstepStage2Totals::default();
+                    for i in 1..n {
+                        let p = parents[i];
+                        if p == 255 {
+                            continue;
+                        }
+                        let pi = usize::from(p);
+                        let dx1 = sub3(pos_xpbd[i], pos_xpbd[pi]);
                         let l1 = libm::sqrt(dot3(dx1, dx1));
-                        let c1_raw = l1 - cand_q_anc_len[ak];
-                        let g_dp = [dot3(a_dir[ak], sub3(dp[ib], dp[ia]))];
-                        let g_arc = [(c1_raw - a_c[ak]) - g_dp[0]];
-                        let dca = [-(cand_q_anc_len[ak] - prev_q_anc_len[ak])];
-                        let f1 = [lam_a[ak] * inv_h2];
+                        let c1_raw = l1 - len_arr[i];
+                        let g_dp = [dot3(e_dir[i], sub3(dp[i], dp[pi]))];
+                        let g_arc = [(c1_raw - e_c[i]) - g_dp[0]];
+                        let f1 = [lam_e[i] * inv_h2];
                         let _ = eval_element_balance_rows(
                             1,
-                            &[a_c[ak]],
+                            &[e_c[i]],
                             &g_dp,
                             &g_arc,
-                            &dca,
-                            &mut f_anc[ak..=ak],
+                            &[0.0],
+                            &mut f_edge[i..=i],
                             &f1,
-                            sref_a[ak] * h2,
+                            sref_e[i] * h2,
                             sub,
-                            true,
+                            false,
                             false,
                             &mut s2,
                         );
                     }
-                    let u1 = sub3(pos_xpbd[b_anc], pos_xpbd[a_anc]);
-                    let v1 = sub3(pos_xpbd[c_anc], pos_xpbd[a_anc]);
-                    let uxv1 = cross3(u1, v1);
-                    let dp_ba = sub3(dp[b_anc], dp[a_anc]);
-                    let dp_ca = sub3(dp[c_anc], dp[a_anc]);
-                    for idx in 0..m_non_anc {
-                        let i = non_anc_idx[idx];
-                        let dp_ia = sub3(dp[i], dp[a_anc]);
-                        let d_1 = sub3(pos_xpbd[i], pos_xpbd[a_anc]);
-                        let c1 = [
-                            dot3(d_1, u1) * inv_l - cand_q_node_tgt[idx][0],
-                            dot3(d_1, v1) * inv_l - cand_q_node_tgt[idx][1],
-                            dot3(d_1, uxv1) * inv_l2 - cand_q_node_tgt[idx][2],
-                        ];
-                        let gdp = [
-                            dot3(g1i, dp_ia) + dot3(n_d_l[idx], dp_ba),
-                            dot3(g2i, dp_ia) + dot3(n_d_l[idx], dp_ca),
-                            dot3(g3i, dp_ia) + dot3(n_vxd[idx], dp_ba) + dot3(n_dxu[idx], dp_ca),
-                        ];
-                        for d in 0..3 {
-                            let dca = [-(cand_q_node_tgt[idx][d] - prev_q_node_tgt[idx][d])];
-                            let g_arc = [(c1[d] - n_c[idx][d]) - gdp[d]];
-                            let f1 = [lam_n[idx][d] * inv_h2];
+
+                    if active_gait {
+                        for ak in 0..3 {
+                            let (ia, ib) = anc_pairs[ak];
+                            let dx1 = sub3(pos_xpbd[ib], pos_xpbd[ia]);
+                            let l1 = libm::sqrt(dot3(dx1, dx1));
+                            let c1_raw = l1 - cand_q_anc_len[ak];
+                            let g_dp = [dot3(a_dir[ak], sub3(dp[ib], dp[ia]))];
+                            let g_arc = [(c1_raw - a_c[ak]) - g_dp[0]];
+                            let dca = [-(cand_q_anc_len[ak] - prev_q_anc_len[ak])];
+                            let f1 = [lam_a[ak] * inv_h2];
                             let _ = eval_element_balance_rows(
                                 1,
-                                &[n_c[idx][d]],
-                                &[gdp[d]],
+                                &[a_c[ak]],
+                                &g_dp,
                                 &g_arc,
                                 &dca,
-                                &mut f_na[idx][d..=d],
+                                &mut f_anc[ak..=ak],
                                 &f1,
-                                sref_n[idx][d] * h2,
+                                sref_a[ak] * h2,
                                 sub,
                                 true,
                                 false,
                                 &mut s2,
                             );
                         }
+                        let u1 = sub3(pos_xpbd[b_anc], pos_xpbd[a_anc]);
+                        let v1 = sub3(pos_xpbd[c_anc], pos_xpbd[a_anc]);
+                        let uxv1 = cross3(u1, v1);
+                        let dp_ba = sub3(dp[b_anc], dp[a_anc]);
+                        let dp_ca = sub3(dp[c_anc], dp[a_anc]);
+                        for idx in 0..m_non_anc {
+                            let i = non_anc_idx[idx];
+                            let dp_ia = sub3(dp[i], dp[a_anc]);
+                            let d_1 = sub3(pos_xpbd[i], pos_xpbd[a_anc]);
+                            let c1 = [
+                                dot3(d_1, u1) * inv_l - cand_q_node_tgt[idx][0],
+                                dot3(d_1, v1) * inv_l - cand_q_node_tgt[idx][1],
+                                dot3(d_1, uxv1) * inv_l2 - cand_q_node_tgt[idx][2],
+                            ];
+                            let gdp = [
+                                dot3(g1i, dp_ia) + dot3(n_d_l[idx], dp_ba),
+                                dot3(g2i, dp_ia) + dot3(n_d_l[idx], dp_ca),
+                                dot3(g3i, dp_ia) + dot3(n_vxd[idx], dp_ba) + dot3(n_dxu[idx], dp_ca),
+                            ];
+                            for d in 0..3 {
+                                let dca = [-(cand_q_node_tgt[idx][d] - prev_q_node_tgt[idx][d])];
+                                let g_arc = [(c1[d] - n_c[idx][d]) - gdp[d]];
+                                let f1 = [lam_n[idx][d] * inv_h2];
+                                let _ = eval_element_balance_rows(
+                                    1,
+                                    &[n_c[idx][d]],
+                                    &[gdp[d]],
+                                    &g_arc,
+                                    &dca,
+                                    &mut f_na[idx][d..=d],
+                                    &f1,
+                                    sref_n[idx][d] * h2,
+                                    sub,
+                                    true,
+                                    false,
+                                    &mut s2,
+                                );
+                            }
+                        }
                     }
+
+                    for i in 0..n {
+                        s2.w_contact_j += (lam_cn[i] * inv_h) * v_arr[i][2]
+                            + (lam_ct[i][0] * inv_h) * v_arr[i][0]
+                            + (lam_ct[i][1] * inv_h) * v_arr[i][1];
+                    }
+
+                    let mut ke_0 = 0.0f64;
+                    let mut ke_xpbd = 0.0f64;
+                    let mut pe_g0 = 0.0f64;
+                    let mut pe_g_xpbd = 0.0f64;
+                    let mut pe_g_final = 0.0f64;
+                    let mut d_be_vel = 0.0f64;
+                    let mut stage4_edited = false;
+                    for i in 0..n {
+                        let mi = m_arr[i];
+                        let v0 = v_sub0[i];
+                        let v1 = v_arr[i];
+                        ke_0 += 0.5 * mi * dot3(v0, v0);
+                        ke_xpbd += 0.5 * mi * dot3(v1, v1);
+                        let dv = sub3(v1, v0);
+                        d_be_vel += 0.5 * mi * dot3(dv, dv);
+                        if gravity != 0.0 {
+                            pe_g0 += mi * gravity * old_pos_pre[i][2];
+                            pe_g_xpbd += mi * gravity * pos_xpbd[i][2];
+                            pe_g_final += mi * gravity * pos_final[i][2];
+                        }
+                        if pos_final[i][2].to_bits() != pos_xpbd[i][2].to_bits() {
+                            stage4_edited = true;
+                        }
+                    }
+                    let w_num_ops = if stage4_edited { pe_g_final - pe_g_xpbd } else { 0.0 };
+                    let delta_ke = ke_xpbd - ke_0;
+                    let delta_pe_grav = pe_g_final - pe_g0;
+                    let r_body = delta_ke
+                        + delta_pe_grav
+                        + s2.delta_pe_elastic_j
+                        + d_be_vel
+                        + s2.d_be_el_j
+                        - s2.w_contact_j
+                        - w_num_ops
+                        - s2.act_work_net_j
+                        - s2.constitutive_residual_j
+                        - s2.geometric_linearization_residual_j;
+                    let s_body = delta_ke.abs()
+                        + delta_pe_grav.abs()
+                        + s2.delta_pe_elastic_j.abs()
+                        + d_be_vel.abs()
+                        + s2.d_be_el_j.abs()
+                        + s2.w_contact_j.abs()
+                        + w_num_ops.abs()
+                        + s2.act_work_net_j.abs()
+                        + s2.constitutive_residual_j.abs()
+                        + s2.geometric_linearization_residual_j.abs()
+                        + ke_0
+                        + ke_xpbd
+                        + s2.pe_el_scale_j;
+                    trial_balance.delta_ke_nodes_j += delta_ke;
+                    trial_balance.delta_pe_grav_j += delta_pe_grav;
+                    trial_balance.delta_pe_elastic_j += s2.delta_pe_elastic_j;
+                    trial_balance.d_num_be_vel_j += d_be_vel;
+                    trial_balance.d_num_be_el_j += s2.d_be_el_j;
+                    trial_balance.w_contact_j += s2.w_contact_j;
+                    trial_balance.w_num_ops_j += w_num_ops;
+                    trial_balance.act_work_pos_j += s2.act_work_pos_j;
+                    trial_balance.act_work_net_j += s2.act_work_net_j;
+                    trial_balance.internal_work_net_j += s2.internal_work_net_j;
+                    trial_balance.passive_elastic_release_j += s2.passive_elastic_release_j;
+                    trial_balance.unchanged_target_gs_residual_j +=
+                        s2.unchanged_target_gs_residual_j;
+                    trial_balance.constitutive_residual_j += s2.constitutive_residual_j;
+                    trial_balance.geometric_linearization_residual_j +=
+                        s2.geometric_linearization_residual_j;
+                    trial_balance.record_substep(
+                        r_body,
+                        s_body,
+                        enforce_budget && (!budget_j.is_finite() || budget_j <= 1e-18),
+                        s2.act_work_pos_j,
+                    );
+                    act_work_pos_j += s2.act_work_pos_j;
+                    act_work_net_j += s2.act_work_net_j;
+                } else {
+                    let mut s2_act_work_pos_j = 0.0f64;
+                    let mut s2_act_work_net_j = 0.0f64;
+                    for i in 1..n {
+                        if parents[i] == 255 {
+                            continue;
+                        }
+                        let f1 = lam_e[i] * inv_h2;
+                        s2_act_work_net_j += 0.0 + (-f1 * 0.0);
+                        if f1.is_finite() {
+                            f_edge[i] = f1;
+                        }
+                    }
+                    if active_gait {
+                        for ak in 0..3 {
+                            let f1 = lam_a[ak] * inv_h2;
+                            if sub == 0 {
+                                let dca = -(cand_q_anc_len[ak] - prev_q_anc_len[ak]);
+                                let wact = 0.0 + (-f1 * dca);
+                                s2_act_work_net_j += wact;
+                                if dca != 0.0 && wact > 0.0 {
+                                    s2_act_work_pos_j += wact;
+                                }
+                            } else {
+                                s2_act_work_net_j += 0.0 + (-f1 * 0.0);
+                            }
+                            if f1.is_finite() {
+                                f_anc[ak] = f1;
+                            }
+                        }
+                        for idx in 0..m_non_anc {
+                            for d in 0..3 {
+                                let f1 = lam_n[idx][d] * inv_h2;
+                                if sub == 0 {
+                                    let dca = -(cand_q_node_tgt[idx][d] - prev_q_node_tgt[idx][d]);
+                                    let wact = 0.0 + (-f1 * dca);
+                                    s2_act_work_net_j += wact;
+                                    if dca != 0.0 && wact > 0.0 {
+                                        s2_act_work_pos_j += wact;
+                                    }
+                                } else {
+                                    s2_act_work_net_j += 0.0 + (-f1 * 0.0);
+                                }
+                                if f1.is_finite() {
+                                    f_na[idx][d] = f1;
+                                }
+                            }
+                        }
+                    }
+                    act_work_pos_j += s2_act_work_pos_j;
+                    act_work_net_j += s2_act_work_net_j;
                 }
 
-                for i in 0..n {
-                    s2.w_contact_j += (lam_cn[i] * inv_h) * v_arr[i][2]
-                        + (lam_ct[i][0] * inv_h) * v_arr[i][0]
-                        + (lam_ct[i][1] * inv_h) * v_arr[i][1];
+                if sub == 0
+                    && enforce_budget
+                    && gamma > 0.0
+                    && attempt < 9
+                    && !(act_work_pos_j <= budget_j)
+                {
+                    early_retry_abort = true;
+                    break;
                 }
-
-                let mut ke_0 = 0.0f64;
-                let mut ke_xpbd = 0.0f64;
-                let mut pe_g0 = 0.0f64;
-                let mut pe_g_xpbd = 0.0f64;
-                let mut pe_g_final = 0.0f64;
-                let mut d_be_vel = 0.0f64;
-                let mut stage4_edited = false;
-                for i in 0..n {
-                    let mi = m_arr[i];
-                    let v0 = v_sub0[i];
-                    let v1 = v_arr[i];
-                    ke_0 += 0.5 * mi * dot3(v0, v0);
-                    ke_xpbd += 0.5 * mi * dot3(v1, v1);
-                    let dv = sub3(v1, v0);
-                    d_be_vel += 0.5 * mi * dot3(dv, dv);
-                    if gravity != 0.0 {
-                        pe_g0 += mi * gravity * old_pos_pre[i][2];
-                        pe_g_xpbd += mi * gravity * pos_xpbd[i][2];
-                        pe_g_final += mi * gravity * pos_final[i][2];
-                    }
-                    if pos_final[i][2].to_bits() != pos_xpbd[i][2].to_bits() {
-                        stage4_edited = true;
-                    }
-                }
-                let w_num_ops = if stage4_edited { pe_g_final - pe_g_xpbd } else { 0.0 };
-                let delta_ke = ke_xpbd - ke_0;
-                let delta_pe_grav = pe_g_final - pe_g0;
-                let r_body = delta_ke
-                    + delta_pe_grav
-                    + s2.delta_pe_elastic_j
-                    + d_be_vel
-                    + s2.d_be_el_j
-                    - s2.w_contact_j
-                    - w_num_ops
-                    - s2.act_work_net_j
-                    - s2.constitutive_residual_j
-                    - s2.geometric_linearization_residual_j;
-                let s_body = delta_ke.abs()
-                    + delta_pe_grav.abs()
-                    + s2.delta_pe_elastic_j.abs()
-                    + d_be_vel.abs()
-                    + s2.d_be_el_j.abs()
-                    + s2.w_contact_j.abs()
-                    + w_num_ops.abs()
-                    + s2.act_work_net_j.abs()
-                    + s2.constitutive_residual_j.abs()
-                    + s2.geometric_linearization_residual_j.abs()
-                    + ke_0
-                    + ke_xpbd
-                    + s2.pe_el_scale_j;
-                trial_balance.delta_ke_nodes_j += delta_ke;
-                trial_balance.delta_pe_grav_j += delta_pe_grav;
-                trial_balance.delta_pe_elastic_j += s2.delta_pe_elastic_j;
-                trial_balance.d_num_be_vel_j += d_be_vel;
-                trial_balance.d_num_be_el_j += s2.d_be_el_j;
-                trial_balance.w_contact_j += s2.w_contact_j;
-                trial_balance.w_num_ops_j += w_num_ops;
-                trial_balance.act_work_pos_j += s2.act_work_pos_j;
-                trial_balance.act_work_net_j += s2.act_work_net_j;
-                trial_balance.internal_work_net_j += s2.internal_work_net_j;
-                trial_balance.passive_elastic_release_j += s2.passive_elastic_release_j;
-                trial_balance.unchanged_target_gs_residual_j += s2.unchanged_target_gs_residual_j;
-                trial_balance.constitutive_residual_j += s2.constitutive_residual_j;
-                trial_balance.geometric_linearization_residual_j +=
-                    s2.geometric_linearization_residual_j;
-                trial_balance.record_substep(
-                    r_body,
-                    s_body,
-                    enforce_budget && (!budget_j.is_finite() || budget_j <= 1e-18),
-                    s2.act_work_pos_j,
-                );
-                act_work_pos_j += s2.act_work_pos_j;
-                act_work_net_j += s2.act_work_net_j;
 
                 p_arr[..n].copy_from_slice(&pos_final[..n]);
                 if sub == SUB_N - 1 {
@@ -32472,16 +33772,21 @@ impl Mechanics {
                 }
             }
 
-            final_normal = final_normal_sum * inv_h2;
-            all_finite = p_arr[..n]
-                .iter()
-                .all(|p| p[0].is_finite() && p[1].is_finite() && p[2].is_finite())
-                && v_arr[..n]
+            if early_retry_abort {
+                final_normal = 0.0;
+                all_finite = false;
+            } else {
+                final_normal = final_normal_sum * inv_h2;
+                all_finite = p_arr[..n]
                     .iter()
-                    .all(|v| v[0].is_finite() && v[1].is_finite() && v[2].is_finite())
-                && final_normal.is_finite()
-                && act_work_pos_j.is_finite()
-                && act_work_net_j.is_finite();
+                    .all(|p| p[0].is_finite() && p[1].is_finite() && p[2].is_finite())
+                    && v_arr[..n]
+                        .iter()
+                        .all(|v| v[0].is_finite() && v[1].is_finite() && v[2].is_finite())
+                    && final_normal.is_finite()
+                    && act_work_pos_j.is_finite()
+                    && act_work_net_j.is_finite();
+            }
 
             if !enforce_budget
                 || (all_finite && act_work_pos_j <= budget_j)
@@ -32491,17 +33796,7 @@ impl Mechanics {
                 break;
             }
             attempt += 1;
-            gamma = if attempt >= 8 || !budget_j.is_finite() || budget_j <= 0.0 {
-                0.0
-            } else {
-                let r = if act_work_pos_j.is_finite() && act_work_pos_j > 1e-30 {
-                    ((budget_j / act_work_pos_j) * 0.85).clamp(0.05, 0.5)
-                } else {
-                    0.5
-                };
-                let g_next = gamma * r;
-                if g_next < 1e-12 { 0.0 } else { g_next }
-            };
+            gamma = Self::next_retry_gamma(attempt, gamma, act_work_pos_j, budget_j);
         }
 
         let mut nonfinite = false;
@@ -32515,19 +33810,19 @@ impl Mechanics {
             }
             if active_gait {
                 st.legged_prev_q_anc_len = Some(cand_q_anc_len);
-                st.legged_prev_q_node_tgt.resize(m_non_anc, [0.0; 3]);
-                st.legged_prev_q_node_tgt[..m_non_anc]
-                    .copy_from_slice(&cand_q_node_tgt[..m_non_anc]);
                 st.prev_leg_anc_f = f_anc;
                 for ak in 0..3 {
                     st.prev_leg_anc_u_j[ak] = 0.5 * (sref_a[ak] * h2) * f_anc[ak] * f_anc[ak];
                 }
-                st.prev_leg_na_f.resize(m_non_anc, [0.0; 3]);
-                st.prev_leg_na_u_j.resize(m_non_anc, [0.0; 3]);
+                if st.legged_na.len() != m_non_anc {
+                    st.legged_na.resize(m_non_anc);
+                }
+                let (q_na_dst, u_na_dst, f_na_dst) = st.legged_na.tri_mut();
+                q_na_dst[..m_non_anc].copy_from_slice(&cand_q_node_tgt[..m_non_anc]);
                 for idx in 0..m_non_anc {
-                    st.prev_leg_na_f[idx] = f_na[idx];
+                    f_na_dst[idx] = f_na[idx];
                     for d in 0..3 {
-                        st.prev_leg_na_u_j[idx][d] =
+                        u_na_dst[idx][d] =
                             0.5 * (sref_n[idx][d] * h2) * f_na[idx][d] * f_na[idx][d];
                     }
                 }
@@ -47956,7 +49251,7 @@ mod tests {
                         (r7, &g_n, ph[7], amps[7], mus[7], 9.81, gzs[7]),
                     ];
                     let (n0, m_na, a_anc, b_anc, c_anc, eb_a, ne_a, pc_a, eb_b, ne_b, pc_b) =
-                        Mechanics::try_prepare_legged_oct_fast(&lanes_ref, &mut scratch_ref)
+                        Mechanics::try_prepare_legged_oct_fast(&lanes_ref, &mut scratch_ref, false, false)
                             .expect("oct ref prep");
                     let mut raw_ref = [
                         core::mem::MaybeUninit::uninit(),
@@ -48168,9 +49463,15 @@ mod tests {
         bad_leg_len.legged_prev_q_node_tgt = vec![[0.0; 3]];
         assert!(dst.restore_actuator_energy_wire(bad_leg_len, &gr, n).is_err());
 
-        m.actuator_energy.as_deref_mut().unwrap().pending_valid = true;
+        m.actuator_energy
+            .as_deref_mut()
+            .unwrap()
+            .set_pending_valid_flag(true);
         assert!(m.actuator_energy_wire(&gr, n).is_err());
-        m.actuator_energy.as_deref_mut().unwrap().pending_valid = false;
+        m.actuator_energy
+            .as_deref_mut()
+            .unwrap()
+            .set_pending_valid_flag(false);
 
         assert!(dst.restore_actuator_energy_wire(wire.clone(), &gr, n).is_ok());
         assert_eq!(dst.actuator_energy_wire(&gr, n).unwrap(), Some(wire));
@@ -49180,11 +50481,12 @@ mod tests {
                             st_s.legged_prev_q_anc_len.map(|v| v.map(f64::to_bits)),
                             "n={target_n} {scen} t={tick} l={l} prev_q_anc_len"
                         );
-                        assert_eq!(st_x.legged_prev_q_node_tgt.len(), st_s.legged_prev_q_node_tgt.len());
+                        assert_eq!(st_x.legged_na.len(), st_s.legged_na.len());
                         for (idx, (a, b)) in st_x
-                            .legged_prev_q_node_tgt
+                            .legged_na
+                            .q_node_tgt()
                             .iter()
-                            .zip(st_s.legged_prev_q_node_tgt.iter())
+                            .zip(st_s.legged_na.q_node_tgt().iter())
                             .enumerate()
                         {
                             for d in 0..3 {
@@ -49204,9 +50506,10 @@ mod tests {
                             );
                         }
                         for (idx, (a, b)) in st_x
-                            .prev_leg_na_f
+                            .legged_na
+                            .f()
                             .iter()
-                            .zip(st_s.prev_leg_na_f.iter())
+                            .zip(st_s.legged_na.f().iter())
                             .enumerate()
                         {
                             for d in 0..3 {
@@ -49214,9 +50517,10 @@ mod tests {
                             }
                         }
                         for (idx, (a, b)) in st_x
-                            .prev_leg_na_u_j
+                            .legged_na
+                            .u_j()
                             .iter()
-                            .zip(st_s.prev_leg_na_u_j.iter())
+                            .zip(st_s.legged_na.u_j().iter())
                             .enumerate()
                         {
                             for d in 0..3 {
@@ -49512,18 +50816,18 @@ mod tests {
                                 st_s.prev_edge_f[i].to_bits()
                             );
                         }
-                        for s_i in 0..st_s.prev_strut_f.len() {
+                        for s_i in 0..st_s.strut_f().len() {
                             assert_eq!(
-                                st_x.prev_strut_f[s_i].to_bits(),
-                                st_s.prev_strut_f[s_i].to_bits()
+                                st_x.strut_f()[s_i].to_bits(),
+                                st_s.strut_f()[s_i].to_bits()
                             );
                             assert_eq!(
-                                st_x.prev_strut_u_j[s_i].to_bits(),
-                                st_s.prev_strut_u_j[s_i].to_bits()
+                                st_x.strut_u_j()[s_i].to_bits(),
+                                st_s.strut_u_j()[s_i].to_bits()
                             );
                             if tag == "planar_uncoupled_strut" {
                                 let cs = &m_scalar[l].cache.as_deref().unwrap().struts_slice()[s_i];
-                                if cs.coupled_hinge < 0 && st_s.prev_strut_u_j[s_i] > 0.0 {
+                                if cs.coupled_hinge < 0 && st_s.strut_u_j()[s_i] > 0.0 {
                                     saw_nonzero_uncoupled_strut_u = true;
                                 }
                             }
@@ -49989,11 +51293,11 @@ mod tests {
             let nh_act = usize::from(st.nh_active).min(MAX_HINGES);
             let u_edge: f64 = st.prev_edge_u_j[..n_act].iter().sum();
             let u_leg: f64 = st.prev_leg_anc_u_j.iter().sum::<f64>()
-                + st.prev_leg_na_u_j.iter().flatten().sum::<f64>();
+                + st.legged_na.u_j().iter().flatten().sum::<f64>();
             let u_other: f64 = st.prev_hinge_u_j[..nh_act].iter().sum::<f64>()
                 + st.prev_hydro_u_j[..n_act].iter().sum::<f64>()
-                + st.prev_twist_u_j.iter().sum::<f64>()
-                + st.prev_strut_u_j.iter().sum::<f64>();
+                + st.twist_u_j().iter().sum::<f64>()
+                + st.strut_u_j().iter().sum::<f64>();
             (u_edge + u_leg + u_other, u_edge, u_leg)
         };
 
@@ -50714,5 +52018,307 @@ mod tests {
                 aud.balance.max_abs_r_body_j
             );
         }
+    }
+
+    #[test]
+    fn reconcile_prev_u_bounded_detects_large_energy_beyond_old_prefix() {
+        let mut tis = [0.0; TISSUE_COUNT];
+        tis[tissue::STRUCTURE] = 0.4;
+        tis[tissue::MUSCLE] = 0.6;
+        let rests = [
+            [0.0, 0.0, 0.0],
+            [0.18, 0.0, 0.0],
+            [0.36, 0.04, 0.0],
+            [0.03, 0.14, 0.0],
+        ];
+        let parents = [None, Some(0u8), Some(1u8), Some(0u8)];
+        let edges = vec![[0, 1], [1, 2], [0, 3]];
+        let nodes: Vec<Node> = (0..4)
+            .map(|i| {
+                let axis = if let Some(p) = parents[i] {
+                    let d = sub3(rests[i], rests[usize::from(p)]);
+                    let inv = 1.0 / libm::sqrt(dot3(d, d));
+                    [d[0] * inv, d[1] * inv, d[2] * inv]
+                } else {
+                    [1.0, 0.0, 0.0]
+                };
+                Node {
+                    rest: rests[i],
+                    axis,
+                    parent: parents[i],
+                    radius_m: 0.035,
+                    level: if i == 3 { 1 } else { i as u8 },
+                    voltage: -0.7,
+                    morphogen: [0.0; 4],
+                    tf: [0.0; K_TF],
+                    tissue: tis,
+                    mineral: 0.0,
+                    invagination: 0.0,
+                    light_bar: 0.0,
+                    stress_bar: 0.0,
+                    module_id: 0,
+                    severed_stump: false,
+                    expected_children: 0,
+                }
+            })
+            .collect();
+        let g = Graph {
+            nodes,
+            edges,
+            webs: Vec::new(),
+            revision: 0,
+        };
+        let mut env = fluid_env(1025.0, 1.0e-3, [0.10, -0.05, 0.0]);
+        env.sea_level_m = 0.0;
+        env.ground_z_m = -9.0;
+        env.gravity_ms2 = 0.0;
+
+        let mut m = make_m3c2b_body(&g, 3, [0.0, 0.0, -2.5], 0.0);
+        let cpg = [0.85, -0.75, 0.70, -0.60, 0.50, -0.40, 0.30, -0.20];
+        let _ = m.step_3d_driven_cpg_with_work_audit_budget(
+            &g,
+            &cpg,
+            0.9,
+            0.12,
+            &env,
+            Some(1.0),
+            true,
+        );
+        let mut wire = m
+            .actuator_energy_wire(&g, 3)
+            .expect("wire export")
+            .expect("canonical wire");
+        wire.prev_hinge_u_j[0] = 1.5e150;
+        m.actuator_energy = None;
+        m.restore_actuator_energy_wire(wire, &g, 3)
+            .expect("wire restore with finite >1e150 hinge energy");
+        assert!(
+            !m.actuator_energy.as_deref().unwrap().prev_u_bounded,
+            "wire restore must mark >1e150 energy as unbounded"
+        );
+
+        // Grow node 3: surviving chain hinge (0,1,2) with 1.5e150 energy shifts from slot 0
+        // (`old_nh = 1`) into slot 1 (`>= old_nh`), while slot 0 starts at 0.0.
+        m.append_with_yaw(&g, [0.0; 3], 0.0);
+        m.reconcile_actuator_energy(&g, 4);
+        let st = m.actuator_energy.as_deref().unwrap();
+        assert_eq!(st.nh_active, 2);
+        assert_eq!(st.prev_hinge_u_j[0], 0.0);
+        assert_eq!(st.prev_hinge_u_j[1].to_bits(), 1.5e150f64.to_bits());
+        assert!(
+            !st.prev_u_bounded,
+            "cold reconciliation must scan new nh_active prefix and keep prev_u_bounded=false"
+        );
+
+        // Verify 0-ULP scalar vs AVX2 parity on an audited quad where lane 0 has prev_u_bounded=false.
+        let mut m_normal = make_m3c2b_body(&g, 4, [0.2, -0.1, -2.5], 0.3);
+        let _ = m_normal.step_3d_driven_cpg_with_work_audit_budget(
+            &g,
+            &cpg,
+            0.7,
+            0.05,
+            &env,
+            Some(1.0),
+            true,
+        );
+        let mut q_scalar: [Mechanics; 4] = [
+            m,
+            m_normal.clone(),
+            m_normal.clone(),
+            m_normal,
+        ];
+        for (l, qm) in q_scalar.iter_mut().enumerate().skip(1) {
+            qm.translate([0.1 * l as f64, 0.0, 0.0]);
+            qm.ensure_cache(&g, 4);
+            let _ = qm.ensure_initial_rot_cold(4);
+        }
+        let mut q_simd = q_scalar.clone();
+        let envs4 = [&env; 4];
+        let scales4 = [0.85; 4];
+        let turns4 = [0.08, -0.06, 0.04, -0.02];
+        let budgets4 = [0.5, 0.5, 0.0, 0.5];
+        let cpg_arr4: [&[f64; 8]; 4] = [&cpg; 4];
+
+        let mut out_scalar = [([0.0; 3], None, 0.0, 0.0, 0.0); 4];
+        let mut leg_scalar = [LaneWorkLedger::default(); 4];
+        for l in 0..4 {
+            q_scalar[l].prepare_cpg_targets_fast(&g, 4, &cpg, scales4[l], turns4[l], budgets4[l], true, 9);
+            (out_scalar[l], leg_scalar[l]) = q_scalar[l]
+                .step_3d_driven_cpg_bounds_transactional_opts(
+                    &g,
+                    &cpg,
+                    scales4[l],
+                    turns4[l],
+                    envs4[l],
+                    2,
+                    N_SUB,
+                    9,
+                    Some((budgets4[l], true)),
+                    None,
+                );
+        }
+
+        let mut scratch = QuadAvx2Scratch::default();
+        let (q0, q1, q2, q3) = {
+            let [a, b, c, d] = &mut q_simd;
+            (a, b, c, d)
+        };
+        let (out_simd, leg_simd) =
+            Mechanics::step_3d_pelagic_quad_cpg_bounds_audited_with_scratch_mode_opts(
+                q0,
+                q1,
+                q2,
+                q3,
+                &g,
+                &g,
+                &g,
+                &g,
+                cpg_arr4[0],
+                scales4[0],
+                turns4[0],
+                envs4[0],
+                cpg_arr4[1],
+                scales4[1],
+                turns4[1],
+                envs4[1],
+                cpg_arr4[2],
+                scales4[2],
+                turns4[2],
+                envs4[2],
+                cpg_arr4[3],
+                scales4[3],
+                turns4[3],
+                envs4[3],
+                budgets4,
+                true,
+                true,
+                9,
+                &mut scratch,
+                true,
+            );
+        for l in 0..4 {
+            assert_eq!(out_simd[l].0.map(f64::to_bits), out_scalar[l].0.map(f64::to_bits));
+            assert_eq!(leg_simd[l].act_work_pos_j.to_bits(), leg_scalar[l].act_work_pos_j.to_bits());
+            assert_eq!(leg_simd[l].substep_work_pos_j.to_bits(), leg_scalar[l].substep_work_pos_j.to_bits());
+            assert_eq!(
+                q_simd[l].actuator_energy_wire(&g, 4).unwrap(),
+                q_scalar[l].actuator_energy_wire(&g, 4).unwrap()
+            );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn pelagic_audited_quad_cached_uncached_degenerate_and_retry_0ulp_parity() {
+        if !crate::simd4::avx2_available() {
+            return;
+        }
+        let mut g_cross = make_m3c2b_planar_hub_graph(6);
+        g_cross.edges.push([2, 4]);
+        let mut g_hydro = make_m3c2b_3d_graph(6);
+        for nd in &mut g_hydro.nodes {
+            nd.tissue[tissue::HYDRO] = 0.45;
+            nd.tissue[tissue::STRUCTURE] = 0.25;
+            nd.tissue[tissue::MUSCLE] = 0.30;
+            nd.mineral = 0.0;
+        }
+        let mut g_web = make_m3c2b_3d_graph(6);
+        g_web.webs = vec![[0, 1, 2], [1, 2, 3]];
+
+        let mut env_contact = fluid_env(1025.0, 1.0e-3, [0.05, -0.03, 0.01]);
+        env_contact.sea_level_m = 0.0;
+        env_contact.ground_z_m = -2.53;
+        env_contact.ground_mu = 0.78;
+        env_contact.gravity_ms2 = 9.81;
+
+        let mut env_water = fluid_env(1025.0, 1.0e-3, [0.06, -0.04, 0.01]);
+        env_water.sea_level_m = 0.0;
+        env_water.ground_z_m = -9.0;
+        env_water.gravity_ms2 = 9.81;
+
+        let assert_quad_matches = |tag: &str, g: &Graph, mut m_init: [Mechanics; 4], env: &StepEnv, ticks: u64| {
+            let n = g.nodes.len().min(MAX_NODES);
+            for m in &mut m_init {
+                m.ensure_cache(g, n);
+                let _ = m.ensure_initial_rot_cold(n);
+            }
+            let mut m_scalar = m_init.clone();
+            let mut m_fast = m_init.clone();
+            let mut m_exact = m_init;
+            let mut sc_fast = QuadAvx2Scratch::default();
+            let mut sc_exact = QuadAvx2Scratch::default();
+            let budgets = [0.8, 0.0, 0.6, 0.8];
+            let scales = [0.85, 0.65, 0.75, 0.55];
+            let turns = [0.10, -0.08, 0.05, -0.04];
+
+            for tick in 0..ticks {
+                let s = libm::sin(0.37 * (tick as f64) + 0.15);
+                let cpgs: [[f64; 8]; 4] = std::array::from_fn(|l| {
+                    let sign = if l % 2 == 0 { 1.0 } else { -1.0 };
+                    std::array::from_fn(|k| sign * s * (0.85 - 0.08 * (k as f64)))
+                });
+                let mut out_sc = [([0.0; 3], None, 0.0, 0.0, 0.0); 4];
+                for l in 0..4 {
+                    m_scalar[l].prepare_cpg_targets_fast(g, n, &cpgs[l], scales[l], turns[l], budgets[l], true, tick);
+                    (out_sc[l], _) = m_scalar[l].step_3d_driven_cpg_bounds_transactional_opts(
+                        g, &cpgs[l], scales[l], turns[l], env, 2, N_SUB, tick, Some((budgets[l], true)), None,
+                    );
+                }
+                let [f0, f1, f2, f3] = &mut m_fast;
+                let (out_f, _) = Mechanics::step_3d_pelagic_quad_cpg_bounds_audited_with_scratch_mode_opts(
+                    f0, f1, f2, f3, g, g, g, g,
+                    &cpgs[0], scales[0], turns[0], env,
+                    &cpgs[1], scales[1], turns[1], env,
+                    &cpgs[2], scales[2], turns[2], env,
+                    &cpgs[3], scales[3], turns[3], env,
+                    budgets, true, false, tick, &mut sc_fast, true,
+                );
+                let [e0, e1, e2, e3] = &mut m_exact;
+                let (out_e, leg_e) = Mechanics::step_3d_pelagic_quad_cpg_bounds_audited_with_scratch_mode_opts(
+                    e0, e1, e2, e3, g, g, g, g,
+                    &cpgs[0], scales[0], turns[0], env,
+                    &cpgs[1], scales[1], turns[1], env,
+                    &cpgs[2], scales[2], turns[2], env,
+                    &cpgs[3], scales[3], turns[3], env,
+                    budgets, true, true, tick, &mut sc_exact, true,
+                );
+                let _ = leg_e;
+                for l in 0..4 {
+                    assert_eq!(out_f[l].0.map(f64::to_bits), out_sc[l].0.map(f64::to_bits), "{tag} fast t={tick} l={l}");
+                    assert_eq!(out_e[l].0.map(f64::to_bits), out_sc[l].0.map(f64::to_bits), "{tag} exact t={tick} l={l}");
+                    assert_eq!(m_fast[l].pos, m_scalar[l].pos, "{tag} fast pos t={tick} l={l}");
+                    assert_eq!(m_exact[l].pos, m_scalar[l].pos, "{tag} exact pos t={tick} l={l}");
+                    assert_eq!(
+                        m_fast[l].actuator_energy_wire(g, n).unwrap(),
+                        m_scalar[l].actuator_energy_wire(g, n).unwrap(),
+                        "{tag} fast wire t={tick} l={l}"
+                    );
+                    assert_eq!(
+                        m_exact[l].actuator_energy_wire(g, n).unwrap(),
+                        m_scalar[l].actuator_energy_wire(g, n).unwrap(),
+                        "{tag} exact wire t={tick} l={l}"
+                    );
+                }
+            }
+        };
+
+        let make_lanes = |g: &Graph| -> [Mechanics; 4] {
+            let n = g.nodes.len().min(MAX_NODES);
+            std::array::from_fn(|l| {
+                make_m3c2b_body(g, n, [0.15 * l as f64, -0.05 * l as f64, -2.5], 0.35 * l as f64)
+            })
+        };
+
+        // 1. Cached + contact rebuild across substeps.
+        assert_quad_matches("cached_contact_cross", &g_cross, make_lanes(&g_cross), &env_contact, 6);
+        assert_quad_matches("cached_contact_web", &g_web, make_lanes(&g_web), &env_contact, 6);
+        // 2. Uncached hydro edges.
+        assert_quad_matches("uncached_hydro", &g_hydro, make_lanes(&g_hydro), &env_water, 6);
+        // 3. Degenerate short/zero-length edge (node 1 == node 0).
+        let mut degen = make_lanes(&g_cross);
+        for m in &mut degen {
+            m.pos[1] = m.pos[0];
+        }
+        assert_quad_matches("degenerate_edge", &g_cross, degen, &env_water, 3);
     }
 }

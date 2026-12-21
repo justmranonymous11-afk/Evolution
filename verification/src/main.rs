@@ -48,6 +48,8 @@ enum Mode {
     SaturationBenchR2b,
     #[command(name = "profile-r2b")]
     ProfileR2b,
+    #[command(name = "ab-slew")]
+    AbSlew,
     #[command(name = "viral-refusal-bench")]
     ViralRefusalBench,
     #[command(name = "profile-8t")]
@@ -2358,6 +2360,12 @@ fn main() -> Result<()> {
         Mode::ProfileR2b => {
             let res = bench_r2b::run_profile_r2b()?;
             save(&args.out, "profile_r2b.json", &res)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        Mode::AbSlew => {
+            let res = bench_r2b::run_ab_slew()?;
+            save(&args.out, "ab_slew.json", &res)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }

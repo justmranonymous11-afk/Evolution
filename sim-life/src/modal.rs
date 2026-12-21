@@ -4,7 +4,8 @@
 use crate::development::Graph;
 use crate::simd2::F64x2;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock, Mutex};
 
 pub const MODES: usize = 4;
 pub const PROMOTE_TICKS: u16 = 64;
@@ -243,6 +244,29 @@ fn jacobi_eigen_sym(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     (vals, v)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ModalBasisKey {
+    built: usize,
+    rho_bits: u64,
+    young_bits: u64,
+    use_node_bbl: bool,
+    nodes: Vec<(u16, [u64; 3], u64)>,
+}
+
+#[derive(Clone)]
+struct ModalBasis {
+    omega: [f64; MODES],
+    zeta: [f64; MODES],
+    modes: [Vec<[f64; 3]>; MODES],
+    free_nodes: Vec<FloraNodeSpec>,
+    coeffs: ModalCoeffsRef,
+    exposed_nodes: f64,
+    canopy_height_m: f64,
+}
+
+static MODAL_BASIS_CACHE: LazyLock<Mutex<BTreeMap<ModalBasisKey, Option<Arc<ModalBasis>>>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
 impl ModalFlora {
     /// Construct a modal-reduced flora from an anchored developmental graph (`node 0` fixed).
     /// Solves the exact mass-weighted stiffness eigenproblem `M^{-1/2} K M^{-1/2} psi = omega^2 psi`
@@ -355,6 +379,84 @@ impl ModalFlora {
             return None;
         }
         let rho_tissue = density_kg_m3.max(100.0);
+        let root_photo = graph
+            .nodes
+            .first()
+            .map(|n| n.tissue[crate::development::tissue::PHOTO])
+            .unwrap_or(0.5);
+        let key = ModalBasisKey {
+            built,
+            rho_bits: rho_tissue.to_bits(),
+            young_bits: young_modulus_pa.to_bits(),
+            use_node_bbl,
+            nodes: graph.nodes[..built]
+                .iter()
+                .map(|n| {
+                    (
+                        u16::from(n.parent.unwrap_or(0)),
+                        [n.rest[0].to_bits(), n.rest[1].to_bits(), n.rest[2].to_bits()],
+                        n.radius_m.to_bits(),
+                    )
+                })
+                .collect(),
+        };
+        let cached = MODAL_BASIS_CACHE
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&key).cloned());
+        let basis_opt = if let Some(hit) = cached {
+            hit
+        } else {
+            let computed = Self::build_modal_basis_uncached(
+                graph,
+                built,
+                rho_tissue,
+                young_modulus_pa,
+                use_node_bbl,
+            )
+            .map(Arc::new);
+            if let Ok(mut map) = MODAL_BASIS_CACHE.lock() {
+                if map.len() >= 2048 {
+                    map.clear();
+                }
+                map.entry(key).or_insert_with(|| computed.clone());
+            }
+            computed
+        };
+        let basis = basis_opt?;
+        Some(Self {
+            cell,
+            pigment_nm: 660,
+            id,
+            detail: Some(Box::new(ModalDetail {
+                omega: basis.omega,
+                zeta: basis.zeta,
+                modes: basis.modes.clone(),
+                free_nodes: basis.free_nodes.clone(),
+                promoted: None,
+                promote_threshold_ns: 1e-6,
+            })),
+            coeffs: basis.coeffs.clone(),
+            q: [0.0; MODES],
+            q_dot: [0.0; MODES],
+            last_flow: [0.0; 3],
+            anchor_pos,
+            biomass,
+            atp_uj: 0,
+            photo_expr: root_photo,
+            cuticle: 0.2,
+            exposed_nodes: basis.exposed_nodes,
+            canopy_height_m: basis.canopy_height_m,
+        })
+    }
+
+    fn build_modal_basis_uncached(
+        graph: &Graph,
+        built: usize,
+        rho_tissue: f64,
+        young_modulus_pa: f64,
+        use_node_bbl: bool,
+    ) -> Option<ModalBasis> {
         let nf = built - 1;
         let mut free_nodes = Vec::with_capacity(nf);
         let root_rest = graph.nodes.first().map(|n| n.rest).unwrap_or([0.0; 3]);
@@ -512,11 +614,6 @@ impl ModalFlora {
             .iter()
             .map(|s| s.rest_local[2])
             .fold(0.0f64, f64::max);
-        let root_photo = graph
-            .nodes
-            .first()
-            .map(|n| n.tissue[crate::development::tissue::PHOTO])
-            .unwrap_or(0.5);
         let coeffs = ModalCoeffsRef(Arc::new(ModalCoeffs {
             flow_proj_x: [
                 flow_proj[0][0],
@@ -541,27 +638,12 @@ impl ModalFlora {
             cached_inv_denom,
             cached_dt_bits: dt_default.to_bits(),
         }));
-        Some(Self {
-            cell,
-            pigment_nm: 660,
-            id,
-            detail: Some(Box::new(ModalDetail {
-                omega,
-                zeta,
-                modes,
-                free_nodes,
-                promoted: None,
-                promote_threshold_ns: 1e-6,
-            })),
+        Some(ModalBasis {
+            omega,
+            zeta,
+            modes,
+            free_nodes,
             coeffs,
-            q: [0.0; MODES],
-            q_dot: [0.0; MODES],
-            last_flow: [0.0; 3],
-            anchor_pos,
-            biomass,
-            atp_uj: 0,
-            photo_expr: root_photo,
-            cuticle: 0.2,
             exposed_nodes,
             canopy_height_m,
         })
