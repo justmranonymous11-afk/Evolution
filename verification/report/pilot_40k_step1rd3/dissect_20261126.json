@@ -1,0 +1,1342 @@
+{
+  "exp1_plasticity_2x2": {
+    "arm_00_pred0_policy0": {
+      "diag": {
+        "dx_real": 0.00015237097822377047,
+        "dx_shuf": -0.00014253428346338253,
+        "gain_hetero": 0.0,
+        "gain_photo": 0.0002949052616871531,
+        "max_single_v_ratio": 1.2069640770248424,
+        "n_hetero_dom": 0,
+        "n_photo_dom": 32,
+        "n_tested": 32,
+        "taxis_gain": 0.0002949052616871531,
+        "v_hetero": 0.0,
+        "v_photo": 0.7237387872215437,
+        "v_ratio": 0.7237387872215437
+      },
+      "tel": {
+        "abs_speed_ms": 0.0036186939361077183,
+        "distinct_genomes": 4,
+        "fallback_tier": 1,
+        "mean_abs_dw_act1": 0.0,
+        "mean_abs_dw_ref1": 0.0,
+        "mean_abs_turn_cmd": 0.06228033410515605,
+        "mean_abs_yaw_rad": 0.43088115068123567,
+        "mean_const_turn_in": 0.03663566254545003,
+        "mean_fwd_align": 0.7084844051266059,
+        "mean_hunger_turn_in": 5.807856285836793e-6,
+        "mean_pre_prev_intero": 0.4294613102871264,
+        "mean_signed_turn_cmd": 0.06228033410515605,
+        "mean_signed_yaw_rad": -0.005772207303930852,
+        "mean_straightness": 0.7366325288679211,
+        "mean_t0_delta_r": 0.000358900155753919
+      }
+    },
+    "arm_01_pred0_policy05": {
+      "diag": {
+        "dx_real": 0.00045580396901755013,
+        "dx_shuf": -0.00014193186900221037,
+        "gain_hetero": 0.0,
+        "gain_photo": 0.0005977358380197606,
+        "max_single_v_ratio": 1.2068066945701197,
+        "n_hetero_dom": 0,
+        "n_photo_dom": 32,
+        "n_tested": 32,
+        "taxis_gain": 0.0005977358380197606,
+        "v_hetero": 0.0,
+        "v_photo": 0.7217897763905236,
+        "v_ratio": 0.7217897763905236
+      },
+      "tel": {
+        "abs_speed_ms": 0.003608948881952617,
+        "distinct_genomes": 4,
+        "fallback_tier": 1,
+        "mean_abs_dw_act1": 7.971032211219433e-7,
+        "mean_abs_dw_ref1": 5.018711446383439e-6,
+        "mean_abs_turn_cmd": 0.06230094356875232,
+        "mean_abs_yaw_rad": 0.4402924398505844,
+        "mean_const_turn_in": 0.03664216006472998,
+        "mean_fwd_align": 0.6897803726370152,
+        "mean_hunger_turn_in": 7.126668667568493e-6,
+        "mean_pre_prev_intero": 0.4294613102871264,
+        "mean_signed_turn_cmd": 0.06230094356875232,
+        "mean_signed_yaw_rad": -0.0029747959663670876,
+        "mean_straightness": 0.7172501885384,
+        "mean_t0_delta_r": 0.000358900155753919
+      }
+    },
+    "arm_10_pred05_policy0": {
+      "diag": {
+        "dx_real": 0.0011912982292106905,
+        "dx_shuf": 0.00011996283443841882,
+        "gain_hetero": 0.0,
+        "gain_photo": 0.0010713353947722712,
+        "max_single_v_ratio": 1.4705567106082273,
+        "n_hetero_dom": 0,
+        "n_photo_dom": 32,
+        "n_tested": 32,
+        "taxis_gain": 0.0010713353947722712,
+        "v_hetero": 0.0,
+        "v_photo": 0.7130420612589614,
+        "v_ratio": 0.7130420612589614
+      },
+      "tel": {
+        "abs_speed_ms": 0.003565210306294808,
+        "distinct_genomes": 4,
+        "fallback_tier": 1,
+        "mean_abs_dw_act1": 0.0,
+        "mean_abs_dw_ref1": 0.0,
+        "mean_abs_turn_cmd": 0.06088322353402155,
+        "mean_abs_yaw_rad": 0.4241962145167324,
+        "mean_const_turn_in": 0.03663566254545003,
+        "mean_fwd_align": 0.693547882811702,
+        "mean_hunger_turn_in": 5.806823357536643e-6,
+        "mean_pre_prev_intero": 0.4294613102871264,
+        "mean_signed_turn_cmd": 0.06088322353402155,
+        "mean_signed_yaw_rad": 0.012071300306452546,
+        "mean_straightness": 0.7182295705913253,
+        "mean_t0_delta_r": 0.000358900155753919
+      }
+    },
+    "arm_11_pred05_policy05": {
+      "diag": {
+        "dx_real": 0.0009126229682170162,
+        "dx_shuf": 0.0002579924781628264,
+        "gain_hetero": 0.0,
+        "gain_photo": 0.00065463049005419,
+        "max_single_v_ratio": 1.4452986522579674,
+        "n_hetero_dom": 0,
+        "n_photo_dom": 32,
+        "n_tested": 32,
+        "taxis_gain": 0.00065463049005419,
+        "v_hetero": 0.0,
+        "v_photo": 0.7216390418334248,
+        "v_ratio": 0.7216390418334248
+      },
+      "tel": {
+        "abs_speed_ms": 0.0036081952091671244,
+        "distinct_genomes": 4,
+        "fallback_tier": 1,
+        "mean_abs_dw_act1": 7.390214470097845e-7,
+        "mean_abs_dw_ref1": 4.914130020161264e-6,
+        "mean_abs_turn_cmd": 0.06087732334509001,
+        "mean_abs_yaw_rad": 0.4178365664178997,
+        "mean_const_turn_in": 0.03664208416330439,
+        "mean_fwd_align": 0.6925454806845919,
+        "mean_hunger_turn_in": 7.109734126067085e-6,
+        "mean_pre_prev_intero": 0.4294613102871264,
+        "mean_signed_turn_cmd": 0.06087732334509001,
+        "mean_signed_yaw_rad": 0.008402353599630057,
+        "mean_straightness": 0.717136405992258,
+        "mean_t0_delta_r": 0.000358900155753919
+      }
+    },
+    "cohort_n": 32,
+    "contrasts_taxis_gain": {
+      "interaction": -0.0003597677405253444,
+      "policy_main": -0.00005693716419273684,
+      "pred_main": 0.0004166623925597737
+    },
+    "contrasts_v_ratio": {
+      "policy_main": 0.003323984871721586,
+      "pred_main": -0.0054237302598405535
+    },
+    "tier": 1
+  },
+  "exp2_surface_trap_and_motor_replay": {
+    "live_census": {
+      "all_wet": {
+        "depth_frac_p10": 0.9969212865327838,
+        "depth_frac_p50": 0.9991768110979036,
+        "depth_frac_p90": 0.9994112429979128,
+        "frac_neg_buoyant": 1.0,
+        "frac_pos_buoyant": 0.0,
+        "frac_within_25cm_bed": 0.9562557924003707,
+        "frac_within_2cm_surface": 0.0,
+        "mean_action_vec": [
+          0.004382823196515939,
+          0.002047848274037649,
+          0.000012564790953692716,
+          -0.000013126488843709298
+        ],
+        "mean_chemo": 0.0598208544601063,
+        "mean_contact_force_n": 0.0018957772638781404,
+        "mean_density_kg_m3": 1083.3748451930433,
+        "mean_gut": 0.032238353205413794,
+        "mean_muscle": 0.006208934979203186,
+        "mean_neural": 0.006198800130522291,
+        "mean_photo": 0.6458202986979985,
+        "n": 5395
+      },
+      "func_het": {
+        "depth_frac_p10": 0.9978370231555324,
+        "depth_frac_p50": 0.9991592574831129,
+        "depth_frac_p90": 0.9992342094069318,
+        "frac_neg_buoyant": 1.0,
+        "frac_pos_buoyant": 0.0,
+        "frac_within_25cm_bed": 1.0,
+        "frac_within_2cm_surface": 0.0,
+        "mean_action_vec": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "mean_chemo": 0.04527030490382436,
+        "mean_contact_force_n": 0.0013205361537352034,
+        "mean_density_kg_m3": 1079.5450835317465,
+        "mean_gut": 0.23593251102823198,
+        "mean_muscle": 0.001233237717859417,
+        "mean_neural": 0.01417572212095567,
+        "mean_photo": 0.4689083578810441,
+        "n": 105
+      },
+      "hetero_dom": {
+        "n": 0
+      },
+      "motile_ge3_mus08": {
+        "depth_frac_p10": 0.9990223281946036,
+        "depth_frac_p50": 0.9993948919799539,
+        "depth_frac_p90": 0.9994757196263675,
+        "frac_neg_buoyant": 1.0,
+        "frac_pos_buoyant": 0.0,
+        "frac_within_25cm_bed": 0.9879518072289156,
+        "frac_within_2cm_surface": 0.0,
+        "mean_action_vec": [
+          0.0706149299008139,
+          0.02690913926831302,
+          0.0,
+          0.0
+        ],
+        "mean_chemo": 0.047905371559882635,
+        "mean_contact_force_n": 0.01760954976292106,
+        "mean_density_kg_m3": 1079.0998046244304,
+        "mean_gut": 0.002661878533167096,
+        "mean_muscle": 0.14828718827686227,
+        "mean_neural": 0.026321682245891497,
+        "mean_photo": 0.4837821434476698,
+        "n": 83
+      },
+      "photo_dom": {
+        "depth_frac_p10": 0.9969212865327838,
+        "depth_frac_p50": 0.9991768110979036,
+        "depth_frac_p90": 0.9994112429979128,
+        "frac_neg_buoyant": 1.0,
+        "frac_pos_buoyant": 0.0,
+        "frac_within_25cm_bed": 0.9563521545319466,
+        "frac_within_2cm_surface": 0.0,
+        "mean_action_vec": [
+          0.004391777701560827,
+          0.0020520322136762846,
+          0.00001259046196047032,
+          -0.0000131533074501879
+        ],
+        "mean_chemo": 0.05876973827584039,
+        "mean_contact_force_n": 0.0018990497079373304,
+        "mean_density_kg_m3": 1083.3654760034362,
+        "mean_gut": 0.03228979764994996,
+        "mean_muscle": 0.006140903641834584,
+        "mean_neural": 0.00621146484104156,
+        "mean_photo": 0.6470183682546974,
+        "n": 5384
+      }
+    },
+    "water_column_replay_256t": {
+      "forced_straight_thrust": {
+        "frac_reached_bed": 0.0,
+        "frac_surface_trapped": 0.0,
+        "mean_abs_turn_cmd": 0.0,
+        "mean_speed_ms": 0.011880006366063544,
+        "mean_z_end": -2.2903714562537645,
+        "mean_z_max": -2.0,
+        "mean_z_min": -2.290372448142579,
+        "n_tested": 32
+      },
+      "native_brain": {
+        "frac_reached_bed": 0.0,
+        "frac_surface_trapped": 0.0,
+        "mean_abs_turn_cmd": 0.040887610545742054,
+        "mean_speed_ms": 0.023114976071271585,
+        "mean_z_end": -2.6257807023630915,
+        "mean_z_max": -2.0,
+        "mean_z_min": -2.6257807023630915,
+        "n_tested": 32
+      },
+      "zero_actuation": {
+        "frac_reached_bed": 0.0,
+        "frac_surface_trapped": 0.0,
+        "mean_abs_turn_cmd": 0.0,
+        "mean_speed_ms": 0.021932642594173282,
+        "mean_z_end": -2.583307255752552,
+        "mean_z_max": -2.0,
+        "mean_z_min": -2.583307255752552,
+        "n_tested": 32
+      }
+    }
+  },
+  "exp3_dark_bed_heterotroph_invasion": {
+    "baseline": {
+      "audit_all_ok": true,
+      "clade_total_ever": 0,
+      "init_audit_ok": true,
+      "seeded": 0,
+      "snapshots": [
+        {
+          "audit_ok": true,
+          "autotroph_count": 5273,
+          "clade_alive": 0,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 0,
+          "d_bed_detritus_ingested": 18195,
+          "d_ingested": 18197,
+          "d_pelagic_detritus_ingested": 2,
+          "elapsed_ticks": 500,
+          "heterotroph_count": 127,
+          "population": 5496,
+          "world_tick": 40500
+        },
+        {
+          "audit_ok": true,
+          "autotroph_count": 5360,
+          "clade_alive": 0,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 0,
+          "d_bed_detritus_ingested": 37721,
+          "d_ingested": 37723,
+          "d_pelagic_detritus_ingested": 2,
+          "elapsed_ticks": 1000,
+          "heterotroph_count": 153,
+          "population": 5607,
+          "world_tick": 41000
+        },
+        {
+          "audit_ok": true,
+          "autotroph_count": 5493,
+          "clade_alive": 0,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 0,
+          "d_bed_detritus_ingested": 75612,
+          "d_ingested": 75614,
+          "d_pelagic_detritus_ingested": 2,
+          "elapsed_ticks": 2000,
+          "heterotroph_count": 109,
+          "population": 5694,
+          "world_tick": 42000
+        },
+        {
+          "audit_ok": true,
+          "autotroph_count": 5690,
+          "clade_alive": 0,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 0,
+          "d_bed_detritus_ingested": 159210,
+          "d_ingested": 159212,
+          "d_pelagic_detritus_ingested": 2,
+          "elapsed_ticks": 4000,
+          "heterotroph_count": 123,
+          "population": 5909,
+          "world_tick": 44000
+        }
+      ]
+    },
+    "motile_benthic_het_neg": {
+      "audit_all_ok": true,
+      "clade_total_ever": 103,
+      "init_audit_ok": true,
+      "seeded": 16,
+      "snapshots": [
+        {
+          "audit_ok": true,
+          "autotroph_count": 5184,
+          "clade_alive": 24,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 1564,
+          "d_bed_detritus_ingested": 19473,
+          "d_ingested": 21830,
+          "d_pelagic_detritus_ingested": 2,
+          "elapsed_ticks": 500,
+          "heterotroph_count": 137,
+          "population": 5434,
+          "world_tick": 40500
+        },
+        {
+          "audit_ok": true,
+          "autotroph_count": 5297,
+          "clade_alive": 10,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 1413,
+          "d_bed_detritus_ingested": 39388,
+          "d_ingested": 42429,
+          "d_pelagic_detritus_ingested": 2,
+          "elapsed_ticks": 1000,
+          "heterotroph_count": 148,
+          "population": 5525,
+          "world_tick": 41000
+        },
+        {
+          "audit_ok": true,
+          "autotroph_count": 5388,
+          "clade_alive": 6,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 729,
+          "d_bed_detritus_ingested": 77794,
+          "d_ingested": 81759,
+          "d_pelagic_detritus_ingested": 2,
+          "elapsed_ticks": 2000,
+          "heterotroph_count": 135,
+          "population": 5630,
+          "world_tick": 42000
+        },
+        {
+          "audit_ok": true,
+          "autotroph_count": 5510,
+          "clade_alive": 0,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 0,
+          "d_bed_detritus_ingested": 160632,
+          "d_ingested": 164649,
+          "d_pelagic_detritus_ingested": 2,
+          "elapsed_ticks": 4000,
+          "heterotroph_count": 126,
+          "population": 5736,
+          "world_tick": 44000
+        }
+      ]
+    },
+    "motile_benthic_het_pos": {
+      "audit_all_ok": true,
+      "clade_total_ever": 164,
+      "init_audit_ok": true,
+      "seeded": 16,
+      "snapshots": [
+        {
+          "audit_ok": true,
+          "autotroph_count": 5181,
+          "clade_alive": 27,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 1908,
+          "d_bed_detritus_ingested": 19345,
+          "d_ingested": 21552,
+          "d_pelagic_detritus_ingested": 2,
+          "elapsed_ticks": 500,
+          "heterotroph_count": 144,
+          "population": 5434,
+          "world_tick": 40500
+        },
+        {
+          "audit_ok": true,
+          "autotroph_count": 5227,
+          "clade_alive": 30,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 3360,
+          "d_bed_detritus_ingested": 39965,
+          "d_ingested": 44791,
+          "d_pelagic_detritus_ingested": 7,
+          "elapsed_ticks": 1000,
+          "heterotroph_count": 151,
+          "population": 5460,
+          "world_tick": 41000
+        },
+        {
+          "audit_ok": true,
+          "autotroph_count": 5307,
+          "clade_alive": 9,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 2678,
+          "d_bed_detritus_ingested": 78401,
+          "d_ingested": 84306,
+          "d_pelagic_detritus_ingested": 9,
+          "elapsed_ticks": 2000,
+          "heterotroph_count": 120,
+          "population": 5509,
+          "world_tick": 42000
+        },
+        {
+          "audit_ok": true,
+          "autotroph_count": 5422,
+          "clade_alive": 1,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 334,
+          "d_bed_detritus_ingested": 163432,
+          "d_ingested": 169836,
+          "d_pelagic_detritus_ingested": 10,
+          "elapsed_ticks": 4000,
+          "heterotroph_count": 156,
+          "population": 5665,
+          "world_tick": 44000
+        }
+      ]
+    },
+    "static_benthic_het": {
+      "audit_all_ok": true,
+      "clade_total_ever": 166,
+      "init_audit_ok": true,
+      "seeded": 16,
+      "snapshots": [
+        {
+          "audit_ok": true,
+          "autotroph_count": 5272,
+          "clade_alive": 52,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 1856,
+          "d_bed_detritus_ingested": 20502,
+          "d_ingested": 20504,
+          "d_pelagic_detritus_ingested": 2,
+          "elapsed_ticks": 500,
+          "heterotroph_count": 184,
+          "population": 5572,
+          "world_tick": 40500
+        },
+        {
+          "audit_ok": true,
+          "autotroph_count": 5360,
+          "clade_alive": 44,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 2112,
+          "d_bed_detritus_ingested": 41483,
+          "d_ingested": 41485,
+          "d_pelagic_detritus_ingested": 2,
+          "elapsed_ticks": 1000,
+          "heterotroph_count": 186,
+          "population": 5634,
+          "world_tick": 41000
+        },
+        {
+          "audit_ok": true,
+          "autotroph_count": 5409,
+          "clade_alive": 36,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 2376,
+          "d_bed_detritus_ingested": 82306,
+          "d_ingested": 82308,
+          "d_pelagic_detritus_ingested": 2,
+          "elapsed_ticks": 2000,
+          "heterotroph_count": 145,
+          "population": 5641,
+          "world_tick": 42000
+        },
+        {
+          "audit_ok": true,
+          "autotroph_count": 5491,
+          "clade_alive": 14,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 1390,
+          "d_bed_detritus_ingested": 170249,
+          "d_ingested": 170251,
+          "d_pelagic_detritus_ingested": 2,
+          "elapsed_ticks": 4000,
+          "heterotroph_count": 150,
+          "population": 5729,
+          "world_tick": 44000
+        }
+      ]
+    },
+    "top_shelf_cells_used": [
+      {
+        "bed_det": 5106,
+        "cell": 1859,
+        "elev_m": -4.54428
+      },
+      {
+        "bed_det": 4254,
+        "cell": 1861,
+        "elev_m": -4.760382
+      },
+      {
+        "bed_det": 3210,
+        "cell": 1935,
+        "elev_m": -5.8873169999999995
+      },
+      {
+        "bed_det": 2912,
+        "cell": 956,
+        "elev_m": -2.653718
+      },
+      {
+        "bed_det": 2873,
+        "cell": 1874,
+        "elev_m": -5.4769239999999995
+      },
+      {
+        "bed_det": 2777,
+        "cell": 1932,
+        "elev_m": -4.9727619999999995
+      },
+      {
+        "bed_det": 2755,
+        "cell": 483,
+        "elev_m": -5.9336839999999995
+      },
+      {
+        "bed_det": 2662,
+        "cell": 842,
+        "elev_m": -3.288455
+      }
+    ]
+  },
+  "exp4_first_passage_probe": {
+    "by_distance": {
+      "d_0.15": {
+        "blind": {
+          "alive_frac": 0.25,
+          "audit_all_ok": true,
+          "death_causes": {
+            "AtpStarvation": 6
+          },
+          "died_frac": 0.75,
+          "encysted_frac": 0.0,
+          "exited_cell_frac": 0.75,
+          "first_passage_frac": 0.25,
+          "mean_death_tick": 549.3333333333334,
+          "mean_end_reserve_c": 5.782665,
+          "mean_first_passage_tick": 63.5,
+          "mean_ingested": 59.875,
+          "mean_last_live_nodes": 5.0,
+          "mean_signed_progress_m": 0.031038821773110348,
+          "n_trials": 8,
+          "reached_fed_frac": 0.25,
+          "reached_fed_n": 2,
+          "reached_n": 2
+        },
+        "intact": {
+          "alive_frac": 1.0,
+          "audit_all_ok": true,
+          "death_causes": {},
+          "died_frac": 0.0,
+          "encysted_frac": 0.0,
+          "exited_cell_frac": 0.5,
+          "first_passage_frac": 1.0,
+          "mean_death_tick": null,
+          "mean_end_reserve_c": 30.2089925,
+          "mean_first_passage_tick": 128.625,
+          "mean_ingested": 220.5,
+          "mean_last_live_nodes": 5.0,
+          "mean_signed_progress_m": 1.2047832212463918,
+          "n_trials": 8,
+          "reached_fed_frac": 1.0,
+          "reached_fed_n": 8,
+          "reached_n": 8
+        },
+        "motor_off": {
+          "alive_frac": 0.0,
+          "audit_all_ok": true,
+          "death_causes": {
+            "AtpStarvation": 8
+          },
+          "died_frac": 1.0,
+          "encysted_frac": 0.0,
+          "exited_cell_frac": 0.0,
+          "first_passage_frac": 0.0,
+          "mean_death_tick": 642.0,
+          "mean_end_reserve_c": 0.0,
+          "mean_first_passage_tick": null,
+          "mean_ingested": 19.125,
+          "mean_last_live_nodes": 5.0,
+          "mean_signed_progress_m": 4.177687065936436e-6,
+          "n_trials": 8,
+          "reached_fed_frac": 0.0,
+          "reached_fed_n": 0,
+          "reached_n": 0
+        },
+        "reversed": {
+          "alive_frac": 0.125,
+          "audit_all_ok": true,
+          "death_causes": {
+            "AtpStarvation": 7
+          },
+          "died_frac": 0.875,
+          "encysted_frac": 0.0,
+          "exited_cell_frac": 0.0,
+          "first_passage_frac": 0.25,
+          "mean_death_tick": 606.8571428571429,
+          "mean_end_reserve_c": 1.0861708333333333,
+          "mean_first_passage_tick": 64.5,
+          "mean_ingested": 33.25,
+          "mean_last_live_nodes": 5.0,
+          "mean_signed_progress_m": -0.7481196902047527,
+          "n_trials": 8,
+          "reached_fed_frac": 0.25,
+          "reached_fed_n": 2,
+          "reached_n": 2
+        }
+      },
+      "d_0.25": {
+        "blind": {
+          "alive_frac": 0.25,
+          "audit_all_ok": true,
+          "death_causes": {
+            "AtpStarvation": 6
+          },
+          "died_frac": 0.75,
+          "encysted_frac": 0.0,
+          "exited_cell_frac": 0.75,
+          "first_passage_frac": 0.25,
+          "mean_death_tick": 534.6666666666666,
+          "mean_end_reserve_c": 5.615645,
+          "mean_first_passage_tick": 99.5,
+          "mean_ingested": 68.625,
+          "mean_last_live_nodes": 5.0,
+          "mean_signed_progress_m": 0.12092810565583353,
+          "n_trials": 8,
+          "reached_fed_frac": 0.25,
+          "reached_fed_n": 2,
+          "reached_n": 2
+        },
+        "intact": {
+          "alive_frac": 0.875,
+          "audit_all_ok": true,
+          "death_causes": {
+            "AtpStarvation": 1
+          },
+          "died_frac": 0.125,
+          "encysted_frac": 0.0,
+          "exited_cell_frac": 0.625,
+          "first_passage_frac": 0.875,
+          "mean_death_tick": 544.0,
+          "mean_end_reserve_c": 28.662851666666665,
+          "mean_first_passage_tick": 138.0,
+          "mean_ingested": 185.875,
+          "mean_last_live_nodes": 5.0,
+          "mean_signed_progress_m": 1.0750301080469047,
+          "n_trials": 8,
+          "reached_fed_frac": 0.875,
+          "reached_fed_n": 7,
+          "reached_n": 7
+        },
+        "motor_off": {
+          "alive_frac": 0.0,
+          "audit_all_ok": true,
+          "death_causes": {
+            "AtpStarvation": 8
+          },
+          "died_frac": 1.0,
+          "encysted_frac": 0.0,
+          "exited_cell_frac": 0.0,
+          "first_passage_frac": 0.0,
+          "mean_death_tick": 642.0,
+          "mean_end_reserve_c": 0.0,
+          "mean_first_passage_tick": null,
+          "mean_ingested": 19.125,
+          "mean_last_live_nodes": 5.0,
+          "mean_signed_progress_m": 4.177675591181262e-6,
+          "n_trials": 8,
+          "reached_fed_frac": 0.0,
+          "reached_fed_n": 0,
+          "reached_n": 0
+        },
+        "reversed": {
+          "alive_frac": 0.0,
+          "audit_all_ok": true,
+          "death_causes": {
+            "AtpStarvation": 8
+          },
+          "died_frac": 1.0,
+          "encysted_frac": 0.0,
+          "exited_cell_frac": 0.0,
+          "first_passage_frac": 0.25,
+          "mean_death_tick": 553.0,
+          "mean_end_reserve_c": 0.0,
+          "mean_first_passage_tick": 105.0,
+          "mean_ingested": 18.0,
+          "mean_last_live_nodes": 5.0,
+          "mean_signed_progress_m": -0.6788041069752577,
+          "n_trials": 8,
+          "reached_fed_frac": 0.25,
+          "reached_fed_n": 2,
+          "reached_n": 2
+        }
+      },
+      "d_0.375": {
+        "blind": {
+          "alive_frac": 0.25,
+          "audit_all_ok": true,
+          "death_causes": {
+            "AtpStarvation": 6
+          },
+          "died_frac": 0.75,
+          "encysted_frac": 0.0,
+          "exited_cell_frac": 0.75,
+          "first_passage_frac": 0.25,
+          "mean_death_tick": 542.6666666666666,
+          "mean_end_reserve_c": 3.8881308333333333,
+          "mean_first_passage_tick": 144.5,
+          "mean_ingested": 54.0,
+          "mean_last_live_nodes": 5.0,
+          "mean_signed_progress_m": 0.17498527021338614,
+          "n_trials": 8,
+          "reached_fed_frac": 0.25,
+          "reached_fed_n": 2,
+          "reached_n": 2
+        },
+        "intact": {
+          "alive_frac": 0.75,
+          "audit_all_ok": true,
+          "death_causes": {
+            "AtpStarvation": 2
+          },
+          "died_frac": 0.25,
+          "encysted_frac": 0.0,
+          "exited_cell_frac": 0.5,
+          "first_passage_frac": 0.75,
+          "mean_death_tick": 532.0,
+          "mean_end_reserve_c": 23.125477500000002,
+          "mean_first_passage_tick": 164.33333333333334,
+          "mean_ingested": 146.375,
+          "mean_last_live_nodes": 5.0,
+          "mean_signed_progress_m": 0.9045093726816854,
+          "n_trials": 8,
+          "reached_fed_frac": 0.75,
+          "reached_fed_n": 6,
+          "reached_n": 6
+        },
+        "motor_off": {
+          "alive_frac": 0.0,
+          "audit_all_ok": true,
+          "death_causes": {
+            "AtpStarvation": 8
+          },
+          "died_frac": 1.0,
+          "encysted_frac": 0.0,
+          "exited_cell_frac": 0.0,
+          "first_passage_frac": 0.0,
+          "mean_death_tick": 642.0,
+          "mean_end_reserve_c": 0.0,
+          "mean_first_passage_tick": null,
+          "mean_ingested": 19.125,
+          "mean_last_live_nodes": 5.0,
+          "mean_signed_progress_m": 4.177683389582076e-6,
+          "n_trials": 8,
+          "reached_fed_frac": 0.0,
+          "reached_fed_n": 0,
+          "reached_n": 0
+        },
+        "reversed": {
+          "alive_frac": 0.0,
+          "audit_all_ok": true,
+          "death_causes": {
+            "AtpStarvation": 8
+          },
+          "died_frac": 1.0,
+          "encysted_frac": 0.0,
+          "exited_cell_frac": 0.0,
+          "first_passage_frac": 0.0,
+          "mean_death_tick": 495.0,
+          "mean_end_reserve_c": 0.0,
+          "mean_first_passage_tick": null,
+          "mean_ingested": 13.875,
+          "mean_last_live_nodes": 5.0,
+          "mean_signed_progress_m": -0.562350649260498,
+          "n_trials": 8,
+          "reached_fed_frac": 0.0,
+          "reached_fed_n": 0,
+          "reached_n": 0
+        }
+      }
+    },
+    "horizon_ticks": 1200,
+    "iso_audit_ok": true,
+    "top_shelf_cell": 1859
+  },
+  "exp4_virus_free_crossover": {
+    "initial_rich_patch_min_max": [
+      46,
+      60
+    ],
+    "motor_off_patchy": {
+      "audit_all_ok": true,
+      "clade_alive": 2,
+      "clade_spores": 0,
+      "clade_total_ever": 20,
+      "clade_viral_atp_uj": 0,
+      "clade_viral_hijacked_umol": 0,
+      "death_causes": {
+        "AtpStarvation": 18
+      },
+      "death_count": 18,
+      "descendants_ever": 4,
+      "founders_reached_rich": 0,
+      "frac_time_near_bed": 1.0,
+      "init_audit_ok": true,
+      "initial_rich_patch_min_max": [
+        46,
+        60
+      ],
+      "max_founder_nodes_seen": 5,
+      "mean_death_biomass": 10.0,
+      "mean_death_nodes": 5.0,
+      "mean_death_surplus": 0.0,
+      "mean_death_tick": 822.2222222222222,
+      "mean_depth_above_bed": 0.0005075365274179939,
+      "mean_first_passage_tick": null,
+      "min_death_cell_o2": 772,
+      "n_died_o2_zero": 0,
+      "seeded": 16,
+      "total_fermented_clade": 0,
+      "total_ingested_clade": 775,
+      "total_oxidized_clade": 1039
+    },
+    "motor_off_uniform": {
+      "audit_all_ok": true,
+      "clade_alive": 12,
+      "clade_spores": 0,
+      "clade_total_ever": 105,
+      "clade_viral_atp_uj": 0,
+      "clade_viral_hijacked_umol": 0,
+      "death_causes": {
+        "AtpStarvation": 85,
+        "Predation": 8
+      },
+      "death_count": 93,
+      "descendants_ever": 89,
+      "founders_reached_rich": 0,
+      "frac_time_near_bed": 0.9975141324829685,
+      "init_audit_ok": true,
+      "initial_rich_patch_min_max": [
+        46,
+        60
+      ],
+      "max_founder_nodes_seen": 5,
+      "mean_death_biomass": 9.763440860215054,
+      "mean_death_nodes": 4.78494623655914,
+      "mean_death_surplus": 0.1935483870967742,
+      "mean_death_tick": 2067.52688172043,
+      "mean_depth_above_bed": 0.001590263814535423,
+      "mean_first_passage_tick": null,
+      "min_death_cell_o2": 241,
+      "n_died_o2_zero": 0,
+      "seeded": 16,
+      "total_fermented_clade": 0,
+      "total_ingested_clade": 9880,
+      "total_oxidized_clade": 8830
+    },
+    "motor_on_blind_patchy": {
+      "audit_all_ok": true,
+      "clade_alive": 89,
+      "clade_spores": 0,
+      "clade_total_ever": 162,
+      "clade_viral_atp_uj": 0,
+      "clade_viral_hijacked_umol": 0,
+      "death_causes": {
+        "AtpStarvation": 73
+      },
+      "death_count": 73,
+      "descendants_ever": 146,
+      "founders_reached_rich": 16,
+      "frac_time_near_bed": 0.9688390693297884,
+      "init_audit_ok": true,
+      "initial_rich_patch_min_max": [
+        46,
+        60
+      ],
+      "max_founder_nodes_seen": 5,
+      "mean_death_biomass": 10.0,
+      "mean_death_nodes": 5.0,
+      "mean_death_surplus": 0.0,
+      "mean_death_tick": 2880.109589041096,
+      "mean_depth_above_bed": 0.02798677982211333,
+      "mean_first_passage_tick": 190.9375,
+      "min_death_cell_o2": 0,
+      "n_died_o2_zero": 3,
+      "seeded": 16,
+      "total_fermented_clade": 0,
+      "total_ingested_clade": 16131,
+      "total_oxidized_clade": 13140
+    },
+    "motor_on_intact_patchy": {
+      "audit_all_ok": true,
+      "clade_alive": 93,
+      "clade_spores": 0,
+      "clade_total_ever": 165,
+      "clade_viral_atp_uj": 0,
+      "clade_viral_hijacked_umol": 0,
+      "death_causes": {
+        "AtpStarvation": 70,
+        "Hypoxia": 2
+      },
+      "death_count": 72,
+      "descendants_ever": 149,
+      "founders_reached_rich": 16,
+      "frac_time_near_bed": 0.9590819382975634,
+      "init_audit_ok": true,
+      "initial_rich_patch_min_max": [
+        46,
+        60
+      ],
+      "max_founder_nodes_seen": 5,
+      "mean_death_biomass": 10.069444444444445,
+      "mean_death_nodes": 5.0,
+      "mean_death_surplus": 0.06944444444444445,
+      "mean_death_tick": 2603.222222222222,
+      "mean_depth_above_bed": 0.04547530432048204,
+      "mean_first_passage_tick": 149.0,
+      "min_death_cell_o2": 0,
+      "n_died_o2_zero": 3,
+      "seeded": 16,
+      "total_fermented_clade": 0,
+      "total_ingested_clade": 16585,
+      "total_oxidized_clade": 13291
+    },
+    "motor_on_reversed_patchy": {
+      "audit_all_ok": true,
+      "clade_alive": 0,
+      "clade_spores": 0,
+      "clade_total_ever": 16,
+      "clade_viral_atp_uj": 0,
+      "clade_viral_hijacked_umol": 0,
+      "death_causes": {
+        "AtpStarvation": 16
+      },
+      "death_count": 16,
+      "descendants_ever": 0,
+      "founders_reached_rich": 0,
+      "frac_time_near_bed": 1.0,
+      "init_audit_ok": true,
+      "initial_rich_patch_min_max": [
+        46,
+        60
+      ],
+      "max_founder_nodes_seen": 5,
+      "mean_death_biomass": 10.0,
+      "mean_death_nodes": 5.0,
+      "mean_death_surplus": 0.0,
+      "mean_death_tick": 476.5,
+      "mean_depth_above_bed": 0.0003138695916796793,
+      "mean_first_passage_tick": null,
+      "min_death_cell_o2": 773,
+      "n_died_o2_zero": 0,
+      "seeded": 16,
+      "total_fermented_clade": 0,
+      "total_ingested_clade": 202,
+      "total_oxidized_clade": 554
+    },
+    "motor_on_uniform": {
+      "audit_all_ok": true,
+      "clade_alive": 140,
+      "clade_spores": 0,
+      "clade_total_ever": 268,
+      "clade_viral_atp_uj": 0,
+      "clade_viral_hijacked_umol": 0,
+      "death_causes": {
+        "AtpStarvation": 127,
+        "Predation": 1
+      },
+      "death_count": 128,
+      "descendants_ever": 252,
+      "founders_reached_rich": 16,
+      "frac_time_near_bed": 0.9561741400928092,
+      "init_audit_ok": true,
+      "initial_rich_patch_min_max": [
+        46,
+        60
+      ],
+      "max_founder_nodes_seen": 5,
+      "mean_death_biomass": 10.1015625,
+      "mean_death_nodes": 5.046875,
+      "mean_death_surplus": 0.0078125,
+      "mean_death_tick": 2832.1875,
+      "mean_depth_above_bed": 0.05242293117886784,
+      "mean_first_passage_tick": 190.8125,
+      "min_death_cell_o2": 0,
+      "n_died_o2_zero": 3,
+      "seeded": 16,
+      "total_fermented_clade": 0,
+      "total_ingested_clade": 27524,
+      "total_oxidized_clade": 22311
+    },
+    "patchy_intact_minus_blind": {
+      "alive_delta": 4,
+      "descendants_delta": 3,
+      "ingested_delta": 454
+    },
+    "patchy_intact_minus_reversed": {
+      "alive_delta": 93,
+      "descendants_delta": 149,
+      "ingested_delta": 16383
+    },
+    "patchy_minus_uniform_motor_effect": {
+      "clade_alive": -37,
+      "descendants_ever": -18,
+      "total_ingested_clade": -1834
+    },
+    "patchy_motor_on_minus_off": {
+      "alive_delta": 91,
+      "descendants_delta": 145,
+      "ingested_delta": 15810
+    },
+    "template_expr": {
+      "gut": 0.31081164865450955,
+      "mineral": 0.2487454695718716,
+      "muscle": 0.2787318376285642,
+      "neural": 0.20727289621654474,
+      "photo": 0.0
+    },
+    "template_nodes": 5,
+    "uniform_motor_on_minus_off": {
+      "alive_delta": 128,
+      "descendants_delta": 163,
+      "ingested_delta": 17644
+    },
+    "virus_free": true
+  },
+  "exp4_within_body_crossover": {
+    "initial_rich_patch_min_max": [
+      46,
+      60
+    ],
+    "motor_off_patchy": {
+      "audit_all_ok": true,
+      "clade_alive": 0,
+      "clade_spores": 0,
+      "clade_total_ever": 27,
+      "clade_viral_atp_uj": 154013,
+      "clade_viral_hijacked_umol": 516,
+      "death_causes": {
+        "AtpStarvation": 27
+      },
+      "death_count": 27,
+      "descendants_ever": 11,
+      "founders_reached_rich": 0,
+      "frac_time_near_bed": 1.0,
+      "init_audit_ok": true,
+      "initial_rich_patch_min_max": [
+        46,
+        60
+      ],
+      "max_founder_nodes_seen": 5,
+      "mean_death_biomass": 9.925925925925926,
+      "mean_death_nodes": 4.962962962962963,
+      "mean_death_surplus": 0.0,
+      "mean_death_tick": 1173.3333333333333,
+      "mean_depth_above_bed": 0.00006171036271765659,
+      "mean_first_passage_tick": null,
+      "min_death_cell_o2": 748,
+      "n_died_o2_zero": 0,
+      "seeded": 16,
+      "total_fermented_clade": 0,
+      "total_ingested_clade": 1497,
+      "total_oxidized_clade": 1248
+    },
+    "motor_off_uniform": {
+      "audit_all_ok": true,
+      "clade_alive": 8,
+      "clade_spores": 0,
+      "clade_total_ever": 56,
+      "clade_viral_atp_uj": 525215,
+      "clade_viral_hijacked_umol": 1663,
+      "death_causes": {
+        "AtpStarvation": 48
+      },
+      "death_count": 48,
+      "descendants_ever": 40,
+      "founders_reached_rich": 0,
+      "frac_time_near_bed": 0.989564631956912,
+      "init_audit_ok": true,
+      "initial_rich_patch_min_max": [
+        46,
+        60
+      ],
+      "max_founder_nodes_seen": 5,
+      "mean_death_biomass": 9.958333333333334,
+      "mean_death_nodes": 4.979166666666667,
+      "mean_death_surplus": 0.0,
+      "mean_death_tick": 1704.0,
+      "mean_depth_above_bed": 0.015545106949756297,
+      "mean_first_passage_tick": null,
+      "min_death_cell_o2": 722,
+      "n_died_o2_zero": 0,
+      "seeded": 16,
+      "total_fermented_clade": 0,
+      "total_ingested_clade": 4639,
+      "total_oxidized_clade": 2803
+    },
+    "motor_on_blind_patchy": {
+      "audit_all_ok": true,
+      "clade_alive": 0,
+      "clade_spores": 0,
+      "clade_total_ever": 22,
+      "clade_viral_atp_uj": 143874,
+      "clade_viral_hijacked_umol": 519,
+      "death_causes": {
+        "AtpStarvation": 22
+      },
+      "death_count": 22,
+      "descendants_ever": 6,
+      "founders_reached_rich": 16,
+      "frac_time_near_bed": 0.9455866228070176,
+      "init_audit_ok": true,
+      "initial_rich_patch_min_max": [
+        46,
+        60
+      ],
+      "max_founder_nodes_seen": 5,
+      "mean_death_biomass": 10.0,
+      "mean_death_nodes": 5.0,
+      "mean_death_surplus": 0.0,
+      "mean_death_tick": 939.6363636363636,
+      "mean_depth_above_bed": 0.05961711318831926,
+      "mean_first_passage_tick": 190.9375,
+      "min_death_cell_o2": 0,
+      "n_died_o2_zero": 1,
+      "seeded": 16,
+      "total_fermented_clade": 0,
+      "total_ingested_clade": 1272,
+      "total_oxidized_clade": 1056
+    },
+    "motor_on_intact_patchy": {
+      "audit_all_ok": true,
+      "clade_alive": 0,
+      "clade_spores": 0,
+      "clade_total_ever": 21,
+      "clade_viral_atp_uj": 179092,
+      "clade_viral_hijacked_umol": 649,
+      "death_causes": {
+        "AtpStarvation": 21
+      },
+      "death_count": 21,
+      "descendants_ever": 5,
+      "founders_reached_rich": 16,
+      "frac_time_near_bed": 0.9957386363636364,
+      "init_audit_ok": true,
+      "initial_rich_patch_min_max": [
+        46,
+        60
+      ],
+      "max_founder_nodes_seen": 5,
+      "mean_death_biomass": 10.0,
+      "mean_death_nodes": 5.0,
+      "mean_death_surplus": 0.0,
+      "mean_death_tick": 864.0,
+      "mean_depth_above_bed": 0.00487241673914673,
+      "mean_first_passage_tick": 148.6875,
+      "min_death_cell_o2": 786,
+      "n_died_o2_zero": 0,
+      "seeded": 16,
+      "total_fermented_clade": 0,
+      "total_ingested_clade": 1330,
+      "total_oxidized_clade": 1022
+    },
+    "motor_on_reversed_patchy": {
+      "audit_all_ok": true,
+      "clade_alive": 0,
+      "clade_spores": 0,
+      "clade_total_ever": 19,
+      "clade_viral_atp_uj": 83671,
+      "clade_viral_hijacked_umol": 296,
+      "death_causes": {
+        "AtpStarvation": 19
+      },
+      "death_count": 19,
+      "descendants_ever": 3,
+      "founders_reached_rich": 3,
+      "frac_time_near_bed": 0.9801401869158879,
+      "init_audit_ok": true,
+      "initial_rich_patch_min_max": [
+        46,
+        60
+      ],
+      "max_founder_nodes_seen": 5,
+      "mean_death_biomass": 10.0,
+      "mean_death_nodes": 5.0,
+      "mean_death_surplus": 0.0,
+      "mean_death_tick": 686.3157894736842,
+      "mean_depth_above_bed": 0.020658132435367998,
+      "mean_first_passage_tick": 529.0,
+      "min_death_cell_o2": 395,
+      "n_died_o2_zero": 0,
+      "seeded": 16,
+      "total_fermented_clade": 0,
+      "total_ingested_clade": 784,
+      "total_oxidized_clade": 808
+    },
+    "motor_on_uniform": {
+      "audit_all_ok": true,
+      "clade_alive": 0,
+      "clade_spores": 0,
+      "clade_total_ever": 26,
+      "clade_viral_atp_uj": 207778,
+      "clade_viral_hijacked_umol": 718,
+      "death_causes": {
+        "AtpStarvation": 25,
+        "ViralLysis": 1
+      },
+      "death_count": 26,
+      "descendants_ever": 10,
+      "founders_reached_rich": 16,
+      "frac_time_near_bed": 0.9536199095022625,
+      "init_audit_ok": true,
+      "initial_rich_patch_min_max": [
+        46,
+        60
+      ],
+      "max_founder_nodes_seen": 5,
+      "mean_death_biomass": 10.0,
+      "mean_death_nodes": 5.0,
+      "mean_death_surplus": 0.0,
+      "mean_death_tick": 948.0,
+      "mean_depth_above_bed": 0.053110620388409795,
+      "mean_first_passage_tick": 190.6875,
+      "min_death_cell_o2": 0,
+      "n_died_o2_zero": 2,
+      "seeded": 16,
+      "total_fermented_clade": 0,
+      "total_ingested_clade": 1732,
+      "total_oxidized_clade": 1275
+    },
+    "patchy_intact_minus_blind": {
+      "alive_delta": 0,
+      "descendants_delta": -1,
+      "ingested_delta": 58
+    },
+    "patchy_intact_minus_reversed": {
+      "alive_delta": 0,
+      "descendants_delta": 2,
+      "ingested_delta": 546
+    },
+    "patchy_minus_uniform_motor_effect": {
+      "clade_alive": 8,
+      "descendants_ever": 24,
+      "total_ingested_clade": 2740
+    },
+    "patchy_motor_on_minus_off": {
+      "alive_delta": 0,
+      "descendants_delta": -6,
+      "ingested_delta": -167
+    },
+    "template_expr": {
+      "gut": 0.31081164865450955,
+      "mineral": 0.2487454695718716,
+      "muscle": 0.2787318376285642,
+      "neural": 0.20727289621654474,
+      "photo": 0.0
+    },
+    "template_nodes": 5,
+    "uniform_motor_on_minus_off": {
+      "alive_delta": -8,
+      "descendants_delta": -30,
+      "ingested_delta": -2907
+    },
+    "virus_free": false
+  },
+  "seed": 20261126,
+  "template_kinematics": {
+    "bed_g981": {
+      "neg_phPI": 1.9220778937837544,
+      "neg_yaw_rad": 2.1331978114674603,
+      "pos_ph0": -1.922077893783857,
+      "pos_yaw_rad": -2.133197811467504,
+      "zero_yaw_rad": 4.440892098500626e-16
+    },
+    "nodes": 5,
+    "rest_fwd_deg": 179.99999999999994,
+    "still_g0": {
+      "neg_phPI": 1.7667571973072573,
+      "neg_yaw_rad": 1.983949463088796,
+      "pos_ph0": -1.7667571973072267,
+      "pos_yaw_rad": -1.9839494630887786,
+      "zero_yaw_rad": 1.9984014443252818e-15
+    },
+    "turn_sign": 1.0
+  },
+  "tick": 40000
+}

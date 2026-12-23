@@ -1,0 +1,22 @@
+EXE_SHA256=12FBAB21CACD9E5C578CFE075E9C022D304010268FB1DFF6715257EA6C679958
+DUMPBIN_RC=0
+FMA_WHOLE_EXE=0
+FMA_MECHANICS=0
+AUDITED_OCT_MONOS=4
+OCT: _RINvNtNtCs2OLaWGbNAVl_8sim_life9mechanics15legged_oct_avx235step_legged_3d_oct_opt_audited_avx2Kj5_Kj4_Kj2_KB1A_Kj7_Kj6_EB6_
+OCT: _RINvNtNtCs2OLaWGbNAVl_8sim_life9mechanics15legged_oct_avx235step_legged_3d_oct_opt_audited_avx2Kj6_Kj5_Kj3_Kj4_Kj8_Kj9_EB6_
+OCT: _RINvNtNtCs2OLaWGbNAVl_8sim_life9mechanics15legged_oct_avx235step_legged_3d_oct_opt_audited_avx2Kj7_Kj6_Kj4_Kj8_Kj9_Kjc_EB6_
+OCT: _RINvNtNtCs2OLaWGbNAVl_8sim_life9mechanics15legged_oct_avx235step_legged_3d_oct_opt_audited_avx2Kj8_Kj7_Kj5_KB1w_Kja_Kjf_EB6_
+NAMED_MECH_UNWIND_FNS=621
+MAX_MECH_FRAME_BYTES=48680
+OVER_65536_FRAMES=0
+TOP_FRAME: 48680 sim_life::mechanics::Mechanics::step_3d_pelagic_impl_core<32,0,0,0,false,true>
+TOP_FRAME: 48184 sim_life::mechanics::Mechanics::step_3d_pelagic_impl_core<32,0,0,0,false,false>
+TOP_FRAME: 39576 sim_life::mechanics::Mechanics::step_3d_pelagic_impl_core<8,24,0,0,false,true>
+TOP_FRAME: 39304 sim_life::mechanics::Mechanics::step_3d_pelagic_impl_core<8,24,0,0,false,false>
+TOP_FRAME: 38904 sim_life::mechanics::Mechanics::step_3d_general_impl_core<32,0,32,16,true>
+TOP_FRAME: 34056 sim_life::mechanics::Mechanics::step_3d_general_impl_core<32,0,0,0,false>
+TOP_FRAME: 26040 sim_life::mechanics::Mechanics::step_3d_general_impl_core<8,24,8,16,true>
+TOP_FRAME: 25704 sim_life::mechanics::Mechanics::step_legged_3d_audited_impl<32>
+TOP_FRAME: 24840 sim_life::mechanics::Mechanics::solve_grounded_proto3_substep<8,24,true>
+TOP_FRAME: 24696 sim_life::mechanics::Mechanics::solve_grounded_proto3_substep<8,24,false>

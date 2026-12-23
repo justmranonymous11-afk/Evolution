@@ -1,0 +1,27 @@
+[AC_CHECK] rc=0 info={"ac_line_status": 1, "msmpeng_cpu_pct": 0.0, "processor_utility_pct": 2.901761532744029, "ready": true}
+[AV_PRIME] {"ran": true, "rc": 0, "duration_s": 0.008}
+[QUIET initial 11.0s streak=1/3] MsMpEng=3.75% Utility=4.43% Perf=95.21% ThrmK=329.0
+[QUIET initial 21.0s streak=2/3] MsMpEng=0.31% Utility=3.11% Perf=85.78% ThrmK=326.0
+[QUIET initial 31.0s streak=3/3] MsMpEng=0.31% Utility=1.63% Perf=76.63% ThrmK=323.0
+[SETTLE rep1.json] 90s at 2026-12-11T11:11:58Z
+[QUIET rep1.json 11.0s streak=1/3] MsMpEng=0.00% Utility=1.49% Perf=77.57% ThrmK=322.0
+[QUIET rep1.json 21.0s streak=2/3] MsMpEng=0.16% Utility=1.78% Perf=82.75% ThrmK=321.0
+[QUIET rep1.json 31.0s streak=3/3] MsMpEng=0.47% Utility=1.19% Perf=71.43% ThrmK=320.0
+
+=== RUN 2026-12-11T11:13:59Z: C:\Python314\python.exe -B scripts/bench_ac.py --exe target/release/verification.exe --mode saturation-bench --out C:\Users\George\.gemini\antigravity\brain\d983f592-949f-4cbd-a00c-10cf2344e7aa\scratch\bench_m3c2c_w27\rep1.json --settle 0 --max-wait 300 --retry-settle 60 --utility-max 5.0 --defender-max 5.0 --retries 2 --no-warm ===
+ATTEMPT 1/3 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=2.13%
+ATTEMPT 1/3 POST: rc=0 bytes=9458 ACLineStatus=1 MsMpEng=80.85% Utility=17.73%
+ATTEMPT 1/3 SUMMARY: {"measured_8thread_saturated_tps": 395.6618154818759, "host_parallel_saturated_tps": 418.98389857971, "wall_core_ms_per_tick": 13.4272234375, "live_evolved_ticks_per_second": 2248.6195913177808, "max_phase_overrun_factor": 1.2513259765625, "workload_hashes_match": true, "world_audit_passed": true, "passed": false}
+POST_CONTENDED (MsMpEng=80.8549% > 5%; Utility=17.7266% > 5%), saved C:\Users\George\.gemini\antigravity\brain\d983f592-949f-4cbd-a00c-10cf2344e7aa\scratch\bench_m3c2c_w27\rep1_contended_1_x_h0mpxt.json
+ATTEMPT 2/3 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=4.99%
+ATTEMPT 2/3 POST: rc=0 bytes=9433 ACLineStatus=1 MsMpEng=0.00% Utility=6.06%
+ATTEMPT 2/3 SUMMARY: {"measured_8thread_saturated_tps": 386.41089485518046, "host_parallel_saturated_tps": 350.3447611415108, "wall_core_ms_per_tick": 13.301287499999999, "live_evolved_ticks_per_second": 2093.6502109048456, "max_phase_overrun_factor": 1.236163671875, "workload_hashes_match": true, "world_audit_passed": true, "passed": false}
+POST_CONTENDED (Utility=6.05633% > 5%), saved C:\Users\George\.gemini\antigravity\brain\d983f592-949f-4cbd-a00c-10cf2344e7aa\scratch\bench_m3c2c_w27\rep1_contended_2_2andjpg7.json
+ATTEMPT 3/3 PRE: ACLineStatus=1 MsMpEng=4.64% Utility=4.63%
+ATTEMPT 3/3 POST: rc=0 bytes=9496 ACLineStatus=1 MsMpEng=37.07% Utility=8.23%
+ATTEMPT 3/3 SUMMARY: {"measured_8thread_saturated_tps": 358.85140636108974, "host_parallel_saturated_tps": 420.94241113182204, "wall_core_ms_per_tick": 13.197421875, "live_evolved_ticks_per_second": 2272.4241550698694, "max_phase_overrun_factor": 1.224766015625, "workload_hashes_match": true, "world_audit_passed": true, "passed": false}
+POST_CONTENDED (MsMpEng=37.0688% > 5%; Utility=8.23426% > 5%), saved C:\Users\George\.gemini\antigravity\brain\d983f592-949f-4cbd-a00c-10cf2344e7aa\scratch\bench_m3c2c_w27\rep1_contended_3_gkarz_v8.json
+EXHAUSTED_RETRIES_CONTENDED
+=== EXIT 4 at 2026-12-11T11:18:40Z (elapsed=280.628s pdh_samples=139) ===
+VALIDATION_PASSED=true
+OUTER_EXIT_CODE=4

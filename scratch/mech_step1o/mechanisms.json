@@ -1,0 +1,53 @@
+{
+  "async_plate_commit": [
+    "f7fe809365c057fd0c8bb5ac15caa247ecce0cb0b47a1b7d8e9c3964816ba1fe",
+    "f7fe809365c057fd0c8bb5ac15caa247ecce0cb0b47a1b7d8e9c3964816ba1fe",
+    "f7fe809365c057fd0c8bb5ac15caa247ecce0cb0b47a1b7d8e9c3964816ba1fe"
+  ],
+  "atomic_drift": [
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0"
+  ],
+  "checkpoint_corruption_rejected": true,
+  "coarse_10_years": [
+    "99212676070b62a25babd58470b4175c4ce30bc3faca2a57919702b1adb6cf3c",
+    "99212676070b62a25babd58470b4175c4ce30bc3faca2a57919702b1adb6cf3c"
+  ],
+  "observer_5000": "7ab3e81f4dedd180b2740e3be6ca895f70784892e54e0237bfa4d3b6ba6fa8a5",
+  "orbital_samples_at_5000": 8,
+  "spatial_diagnostics": {
+    "age_ridge_spearman_rho": 0.985665737320811,
+    "age_ridge_threshold": 0.8,
+    "age_ridge_threshold_met": true,
+    "intraplate_rad_error": 0.0,
+    "intraplate_rad_threshold_met": true,
+    "model_years": 128,
+    "ocean_cells": 1248,
+    "peak_convergence_fraction": 1.0,
+    "peak_convergence_threshold": 0.7,
+    "peak_convergence_threshold_met": true,
+    "peaks_near_convergent": 26,
+    "rift_vent_fraction": 0.9827586206896551,
+    "rift_vent_threshold": 0.8,
+    "rift_vent_threshold_met": true,
+    "top_1pct_cells": 26,
+    "vent_cells": 116,
+    "vent_cells_within_one_edge_of_rift": 114
+  },
+  "state_5000": [
+    "7ab3e81f4dedd180b2740e3be6ca895f70784892e54e0237bfa4d3b6ba6fa8a5",
+    "7ab3e81f4dedd180b2740e3be6ca895f70784892e54e0237bfa4d3b6ba6fa8a5",
+    "7ab3e81f4dedd180b2740e3be6ca895f70784892e54e0237bfa4d3b6ba6fa8a5"
+  ],
+  "threads": [
+    1,
+    4,
+    16
+  ]
+}

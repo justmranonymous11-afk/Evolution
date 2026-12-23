@@ -1,0 +1,124 @@
+{
+  "milestone": "M3C-2c-w30",
+  "utc_declared": "2026-12-11T13:53:36Z",
+  "git_head": "3721de77fee046291cb1fb0fa936d542f074d836",
+  "modified_file_count": 21,
+  "modified_files": [
+    "scripts/static_audit.py",
+    "sim-geo/src/events.rs",
+    "sim-geo/src/jobs.rs",
+    "sim-geo/src/lib.rs",
+    "sim-geo/src/tests.rs",
+    "sim-life/src/brain.rs",
+    "sim-life/src/lib.rs",
+    "sim-life/src/mechanics.rs",
+    "sim-life/src/mechanics/proto3_simd.rs",
+    "sim-life/src/mechanics/quad_avx2.rs",
+    "sim-life/src/senses.rs",
+    "sim-life/src/simd4.rs",
+    "sim-life/src/simd4_math.rs",
+    "sim-patho/src/field.rs",
+    "sim-patho/src/host.rs",
+    "sim-patho/src/lib.rs",
+    "sim-patho/src/strain.rs",
+    "sim-world/src/lib.rs",
+    "sim-world/src/ocean_chem.rs",
+    "verification/src/main.rs",
+    "world-server/src/history.rs"
+  ],
+  "frozen_diff_bytes": 0,
+  "exe_path": "target/release/verification.exe",
+  "exe_bytes": 11841024,
+  "exe_sha256": "DB27C885A1B09D2B09B252CB01937240DE8E74D4DDA534F040B2A4C27B142CD6",
+  "av_prime": {
+    "enabled": true,
+    "cmd": [
+      "target/release/verification.exe",
+      "--help"
+    ],
+    "when": "after_initial_ac_check_before_initial_wait_for_quiet"
+  },
+  "batch_rerun_policy": {
+    "outer_max_attempts": 1,
+    "inner_bench_ac_retries": 2,
+    "inner_max_attempts_per_stage": 3,
+    "inner_retry_trigger": "outcome_blind_post_host_telemetry_only (post_ac_ok && post_def_ok && post_util_ok in scripts/bench_ac.py:355-359; clean attempts failing TPS exit 0 and are never retried)",
+    "auto_rerun_on_fail": false,
+    "rerun_rationale": "M3C-2c-w30 builds a new binary (verification.exe SHA-256 DB27C885A1B09D2B09B252CB01937240DE8E74D4DDA534F040B2A4C27B142CD6, 11,841,024 B) modifying only sim-world/src/lib.rs relative to Wave 29 (preserving all 21 tracked modified files and 0 frozen diff bytes) after w29 failed cleanly (RUN_RC=0, OUTER_EXIT_CODE=1, total_contended_retries=0, min=200.0441, median=208.7739, max=211.2922, raw_8t=232.1776 TPS) due to eager whole-world step_backup cloning in step_patho_hosts (patho_hosts 0.0172->1.6410 ms 8t, 2.918x overrun) and bookkeeping tracing span count 344 vs 352. Wave 30 replaces eager whole-world cloning in step_patho_hosts with an O(slow_hosts) reverse undo log plus two-stage infallible lethal-death commit (sharing snapshot/commit/retain helpers with #[cfg(test)] finalize_lethal_patho_deaths), restores the single-scan terrestrial_cell bookkeeping span enter count (352), confirms sim-patho/src/host.rs lines 702/735/825/987/996/1015 snapshot guards were already intact, and adds wave30_patho_undo_rollback_and_land_weather_span; passes 354/354 workspace tests with 0 build warnings, 0 static findings (105/105 self-tests), and 27/27 disasm probes (10,070,403 .text bytes, 0 errors). Uses outcome-blind wait_for_quiet consecutive=4 / max_wait_s=600, settle_schedule_s=[90,60,60,60,60,60], fail_fast disabled, and frozen scripts/bench_ac.py default --retries 2 (--retry-settle 60)."
+  },
+  "flags": {
+    "utility_max_pct": 5.0,
+    "defender_max_pct": 5.0,
+    "retries": 2,
+    "retry_settle_s": 60,
+    "max_wait_s": 300,
+    "no_warm": true,
+    "pre_gate_quiet": {
+      "consecutive": 4,
+      "interval_s": 10,
+      "max_wait_s": 600,
+      "defender_max_pct": 4.5,
+      "utility_max_pct": 4.5
+    },
+    "diagnostic_during_polling": {
+      "method": "in-process ctypes pdh.dll English counters",
+      "window_mode": "in_proc_window_coarse_2s_context",
+      "interval_s": 2.0,
+      "counters": [
+        "\\Processor Information(_Total)\\% Processor Utility",
+        "\\Processor Information(_Total)\\% Processor Performance",
+        "\\Process(MsMpEng)\\% Processor Time",
+        "\\Thermal Zone Information(\\_TZ.THRM)\\Temperature"
+      ],
+      "alters_acceptance_rule": false
+    },
+    "fail_fast_rep1_clean_below_tps": null,
+    "fail_fast_enabled": false
+  },
+  "schedule": [
+    {
+      "mode": "saturation-bench",
+      "out": "rep1.json",
+      "settle_s": 90
+    },
+    {
+      "mode": "saturation-bench",
+      "out": "rep2.json",
+      "settle_s": 60
+    },
+    {
+      "mode": "saturation-bench",
+      "out": "rep3.json",
+      "settle_s": 60
+    },
+    {
+      "mode": "saturation-bench",
+      "out": "rep4.json",
+      "settle_s": 60
+    },
+    {
+      "mode": "saturation-bench",
+      "out": "rep5.json",
+      "settle_s": 60
+    },
+    {
+      "mode": "profile-8t",
+      "out": "profile_8t.json",
+      "settle_s": 60
+    }
+  ],
+  "acceptance_gate": {
+    "clean_reps": 5,
+    "all_passed": true,
+    "all_cpu_budget_pass": true,
+    "max_phase_overrun_factor_max": 1.5,
+    "all_workload_hashes_match": true,
+    "all_world_audit_passed": true,
+    "min_saturated_tps": 403.0,
+    "median_saturated_tps": 408.0,
+    "profile_8t_raw_tps": 408.0,
+    "profile_8t_workload_hashes_match": true,
+    "profile_8t_world_audit_passed": true,
+    "finite_numbers_only": true
+  }
+}

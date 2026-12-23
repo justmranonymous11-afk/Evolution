@@ -1,0 +1,1087 @@
+MODEL: gpt-6.2-sol
+RC: 0
+ELAPSED_SEC: 154.62
+
+WARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively and immediately rejects approval requests it receives.
+- To review requests yourself, run this turn from the TUI.
+- To change the thread's saved reviewer, pass `--config 'approvals_reviewer="auto_review"'` to `codex exec resume`.
+- To disable approval prompts for this and future turns, pass `--config 'approval_policy="never"'` to `codex exec resume`.
+OpenAI Codex v0.177.1
+--------
+workdir: C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+model: gpt-6.2-sol
+provider: openai
+approval: on-request
+sandbox: read-only
+reasoning effort: xhigh
+reasoning summaries: none
+session id: 01a29741-d38c-7f00-96f0-2ae2e23000a3
+--------
+user
+# REJECT-BY-DEFAULT ROUND 10 DELTA VERIFICATION REVIEW (`gpt-6.2-sol`, `xhigh`)
+
+In `scratch/wave2b2_review/sol62_r7.md` through `sol62_r9.md`, you already PASSED **Sol R6 #1**, **Sol R6 #2**, **`stat()`/`read_bytes()`/post-read TOCTOU handling (`CASE_AI_OK`, `CASE_AJ_OK`)**, all **16 `12fbab21...` SHA-256 values**, inherited ACLs, **551 passed / 0 failed / 3 ignored** tests, static/disasm/cap-63 checks, Seed-24 provenance, AC control (`402.44 TPS`), and the exact 17-file commit scope — flagging solely ONE final cleanup defect inside `_save_unique_contended_bytes` (`open("xb")` failure unlinking a destination file it never created).
+
+Zero Rust files changed (`target/release/verification.exe` remains `12fbab21cacd9e5c578cfe075e9c022d304010268fb1dff6715257ea6c679958`). ONLY `scripts/bench_ac_r2b.py` and `scratch/wave2b2_fix/test_r2b_wrapper.py` were updated, followed by `static_audit`, live `bench_ac_r2b.py`, and the 42-group wrapper suite (`A`–`AK`).
+
+**DEFAULT POSTURE REMAINS REJECT.** Independently verify ONLY this exclusive-create cleanup scope fix, `CASE_AK_OK`, and the updated SHA-256s below before issuing the commit verdict. *(Do NOT re-run Seed-24 40k pilot or rebuild Rust; `12fbab21...` and Seed-24 provenance are unchanged.)*
+
+---
+
+## 1. Exact Sol R9 Exclusive-Create Cleanup Fix & Regression
+
+1. **`scripts/bench_ac_r2b.py` (`e79eb89519ea78468da1a6b77fe78c8230ecdbc48c216c28742e67a86f566070`):**
+   - In `_save_unique_contended_bytes(payload_raw, out_path, attempt)` (`lines 324-345`): `try: fh = contended_path.open("xb") except FileExistsError: continue` now runs BEFORE the `written = False` / `finally: if not written: contended_path.unlink(missing_ok=True)` block. Any `PermissionError` or other `OSError` on `open("xb")` propagates immediately WITHOUT deleting an existing destination file; any failure after `open("xb")` succeeds unlinks the newly created partial file cleanly.
+   - Applied the identical exclusive-create pattern to new `_promote_bytes_inherited_acl(payload_raw, out_path)` (`lines 347-368`), used at clean promotion (`main()`), guaranteeing neither contended nor promotion paths can unlink a file they did not create.
+
+2. **`scratch/wave2b2_fix/test_r2b_wrapper.py` (`CASE_AK_OK`):**
+   - Injects `PermissionError` on `Path.open("xb")` for pre-existing `_contended_1_<pid>_0.json` and `.promote.<pid>.0.tmp`, verifying both exceptions propagate and BOTH pre-existing files remain untouched (`b"KEEP_ME"`, `b"KEEP_PROMOTE"`).
+   - Injects `OSError` inside `fh.write(...)` after `Path.open("xb")` succeeds, verifying the exception propagates AND the newly created partial file is unlinked cleanly.
+
+---
+
+## 2. Updated Verification Evidence SHA-256s (Unchanged `12fbab21...` Binary)
+
+- **`scripts/static_audit.py --with-self-test`:** `finding_count = 0`, `235/235`; `FROZEN_DIFF_LEN = 0` (including restored `artifacts/static_audit.json`).
+- **`scratch/wave2b2_fix/test_r2b_wrapper.log` (`be1243e2897156930acd2bf9cff966663c420630205239f828c3f6bbf87bb9b0`):** `WRAPPER_TEST_RC=0`, `42` `CASE_*_OK` groups (`A`–`AK`).
+- **Live Clean AC `saturation-bench-r2b` (`scripts/bench_ac_r2b.py` post-fix):**
+  - `scratch/wave2b2_fix/performance_r2b.json`: `4ffeb1a5d7aea597e1f38c32575679afdccae14f2a7d54b0f34a407f5cc8b301` (`RC=5` `BENCH_GATE_FAILED` prior to Perf Close, `306.8926 TPS`, `xpbd_core_ms=12.5959 ms`, `work_closure_ok=true`, `diag_hash_matches_timed=true`, `size_of_organism_bytes=1448`, `work_audited_ticks=215405 >= min_simd_lanes=215112`, `audited_leg_oct_budget_fallbacks=2551 <= 42109`, readable inherited ACLs without `/reset`).
+  - `scratch/wave2b2_fix/performance_r2b.json.telemetry.json`: `7d54a6e56125264ebf0cba3d7b0fecd832d2adcbf33304c9650d0ae2cf871389`.
+- **Unchanged `12fbab21...` Core Evidence & Exact 17-File Commit Scope:** Same as R7–R9 (`artifacts/performance.json` `4dc40689...`, `provenance.json` `4bbd214d...`, 15 tracked modifications + `scripts/bench_ac_r2b.py` + `verification/src/bench_r2b.rs`, zero frozen-file diffs).
+
+---
+
+## 3. Required Output Format
+
+Begin with:
+- **VERDICT:** `APPROVE_WAVE2B2_COMMIT` or `REJECT`
+State concisely whether `_save_unique_contended_bytes` / `_promote_bytes_inherited_acl`, `CASE_AK_OK`, the updated SHA-256s, and the 17-file commit scope pass independent inspection with zero blocking defects.
+
+codex
+I’ll inspect both exclusive-create paths and Case AK, then verify the hashes and Git scope without rebuilding Rust or rerunning Seed-24.
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "if (Test-Path -LiteralPath 'AGENTS.md') { Get-Content -LiteralPath 'AGENTS.md' }" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "Get-FileHash -Algorithm SHA256 -LiteralPath @('scripts/bench_ac_r2b.py','scratch/wave2b2_fix/test_r2b_wrapper.py','scratch/wave2b2_fix/test_r2b_wrapper.log','scratch/wave2b2_fix/performance_r2b.json','scratch/wave2b2_fix/performance_r2b.json.telemetry.json','target/release/verification.exe','artifacts/performance.json','provenance.json','artifacts/static_audit.json') | Format-Table -AutoSize -Wrap" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ succeeded in 53ms:
+ succeeded in 368ms:
+Resolve-Path : Не удается найти путь "provenance.json", так как он не существует.
+C:\Windows\system32\WindowsPowerShell\v1.0\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psm1:106 з
+нак:36
++ ...     $pathsToProcess += Resolve-Path -LiteralPath $LiteralPath | Forea ...
++                            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : ObjectNotFound: (provenance.json:String) [Resolve-Path], ItemNotFoundException
+    + FullyQualifiedErrorId : PathNotFound,Microsoft.PowerShell.Commands.ResolvePathCommand
+ 
+
+Algorithm Hash                                                             Path                                        
+--------- ----                                                             ----                                        
+SHA256    E79EB89519EA78468DA1A6B77FE78C8230ECDBC48C216C28742E67A86F566070 C:\Users\George\.gemini\antigravity\scratch\
+                                                                           evolution\Evolution\scripts\bench_ac_r2b.py 
+SHA256    2CE8BB598F07C7CF5E90431077B947676195A57B00FD65EC15076855898D7B1A C:\Users\George\.gemini\antigravity\scratch\
+                                                                           evolution\Evolution\scratch\wave2b2_fix\test
+                                                                           _r2b_wrapper.py                             
+SHA256    BE1243E2897156930ACD2BF9CFF966663C420630205239F828C3F6BBF87BB9B0 C:\Users\George\.gemini\antigravity\scratch\
+                                                                           evolution\Evolution\scratch\wave2b2_fix\test
+                                                                           _r2b_wrapper.log                            
+SHA256    4FFEB1A5D7AEA597E1F38C32575679AFDCCAE14F2A7D54B0F34A407F5CC8B301 C:\Users\George\.gemini\antigravity\scratch\
+                                                                           evolution\Evolution\scratch\wave2b2_fix\perf
+                                                                           ormance_r2b.json                            
+SHA256    7D54A6E56125264EBF0CBA3D7B0FECD832D2ADCBF33304C9650D0AE2CF871389 C:\Users\George\.gemini\antigravity\scratch\
+                                                                           evolution\Evolution\scratch\wave2b2_fix\perf
+                                                                           ormance_r2b.json.telemetry.json             
+SHA256    12FBAB21CACD9E5C578CFE075E9C022D304010268FB1DFF6715257EA6C679958 C:\Users\George\.gemini\antigravity\scratch\
+                                                                           evolution\Evolution\target\release\verificat
+                                                                           ion.exe                                     
+SHA256    4DC4068946970C4CDED45D25FF3A04D5C5E1DC216914C0227E26CFFE0A853851 C:\Users\George\.gemini\antigravity\scratch\
+                                                                           evolution\Evolution\artifacts\performance.js
+                                                                           on                                          
+SHA256    3352D1EB68E3C45ABE0879A67F39DA968D8C6A88AF793D70D83D4BC499CF4E8E C:\Users\George\.gemini\antigravity\scratch\
+                                                                           evolution\Evolution\artifacts\static_audit.j
+                                                                           son                                         
+
+
+
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'git status --short --untracked-files=normal' in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "rg --files --hidden -g AGENTS.md -g sol62_r9.md -g '*wrapper*' -g '"'!target/**'"' -g '"'!.git/**'"' scripts scratch" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ succeeded in 62ms:
+warning: unable to access 'C:\Users\George/.config/git/ignore': Permission denied
+warning: unable to access 'C:\Users\George/.config/git/ignore': Permission denied
+ M Cargo.lock
+ M artifacts/performance.json
+ M sim-life/src/land.rs
+ M sim-life/src/lib.rs
+ M sim-life/src/mechanics.rs
+ M sim-life/src/mechanics/legged_oct_avx2.rs
+ M sim-life/src/mechanics/proto3_simd.rs
+ M sim-life/src/organism_wire.rs
+ M sim-patho/Cargo.toml
+ M sim-patho/src/host.rs
+ M sim-patho/src/lib.rs
+ M sim-patho/src/strain.rs
+ M sim-world/src/lib.rs
+ M verification/src/main.rs
+ M world-server/src/history.rs
+?? scratch/
+?? scripts/bench_ac_r2b.py
+?? verification/report/pilot_200k_step0b/
+?? verification/report/pilot_40k_step0b/
+?? verification/report/pilot_40k_step1rd2/
+?? verification/report/pilot_40k_step1rd3/
+?? verification/report/pilot_40k_step1rd4/
+?? verification/report/pilot_40k_step1rd5a/
+?? verification/src/bench_r2b.rs
+
+ exited 1 in 330ms:
+rg: scratch\wave2b2_fix\test_r2b_case_d_clean_pass_uwskyvde: Отказано в доступе. (os error 5)
+rg: scratch\wave2b2_fix\test_r2b_case_b_tamper_work_ok_e81o3o3m: Отказано в доступе. (os error 5)
+rg: scratch\wave2b2_fix\test_r2b_case_a_work_fail_maq50zgf: Отказано в доступе. (os error 5)
+rg: scratch\wave2b2_fix\test_r2b_case_c_tamper_passed_jw0ekqa1: Отказано в доступе. (os error 5)
+scratch\wave2b2_fix\run_wrapper_verify.ps1
+scratch\wave2b2_fix\test_r2b_wrapper.py
+scratch\wave2b2_fix\test_r2b_wrapper.log
+scratch\wave2b2_review\sol62_r9.md
+
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command '$paths = @('"'../AGENTS.md','../../AGENTS.md','../../../AGENTS.md','../../../../AGENTS.md','../../../../../AGENTS.md','scripts/AGENTS.md','scratch/AGENTS.md','scratch/wave2b2_fix/AGENTS.md','scratch/wave2b2_review/AGENTS.md'); foreach ("'$path in $paths) { if (Test-Path -LiteralPath $path) { Write-Output $path; Get-Content -LiteralPath $path -Encoding UTF8 } }' in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ succeeded in 43ms:
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "rg -n -C 16 'CASE_AK|case_ak|__main__|Temp(oraryDirectory)?\\(|"'^import |''^from '"' scratch/wave2b2_fix/test_r2b_wrapper.py" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "rg -n -C 15 'def _save_unique_contended_bytes|def _promote_bytes_inherited_acl|_promote_bytes_inherited_acl\\(|_save_unique_contended_bytes\\(' scripts/bench_ac_r2b.py" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "rg -n '"'^CASE_|WRAPPER_TEST_RC|FROZEN_DIFF_LEN|STATIC_AUDIT_RC|235/235|4bbd214d|17-file'"' scratch/wave2b2_fix/test_r2b_wrapper.log scratch/wave2b2_review/sol62_r7.md scratch/wave2b2_review/sol62_r8.md scratch/wave2b2_review/sol62_r9.md" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "Get-Content -LiteralPath 'scratch/wave2b2_review/sol62_r9.md' -Encoding UTF8" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ succeeded in 57ms:
+309-        and leg_oct_hits > 0
+310-    )
+311-    if xpbd_r2b_pass is not exp_xpbd_r2b:
+312-        raise ValueError(
+313-            f"inconsistent xpbd_r2b_pass={xpbd_r2b_pass!r} vs expected {exp_xpbd_r2b!r}"
+314-        )
+315-
+316-    summary["passed"] = raw_passed
+317-    summary["payload_sha256"] = hashlib.sha256(data).hexdigest()
+318-    summary["xpbd_core_ms"] = xpbd_core_ms
+319-    summary["xpbd_r2b_pass"] = xpbd_r2b_pass
+320-    summary["r2b_work_diagnostics"] = diag
+321-    return summary
+322-
+323-
+324:def _save_unique_contended_bytes(payload_raw: bytes, out_path: Path, attempt: int) -> Path:
+325-    pid = os.getpid()
+326-    for seq in itertools.count():
+327-        contended_path = out_path.with_name(
+328-            f"{out_path.stem}_contended_{attempt}_{pid}_{seq}{out_path.suffix}"
+329-        )
+330-        try:
+331-            fh = contended_path.open("xb")
+332-        except FileExistsError:
+333-            continue
+334-        written = False
+335-        try:
+336-            with fh:
+337-                fh.write(payload_raw)
+338-            written = True
+339-            return contended_path
+340-        finally:
+341-            if not written:
+342-                contended_path.unlink(missing_ok=True)
+343-
+344-
+345:def _promote_bytes_inherited_acl(payload_raw: bytes, out_path: Path) -> None:
+346-    pid = os.getpid()
+347-    for seq in itertools.count():
+348-        tmp_promote = out_path.with_name(
+349-            f".{out_path.name}.promote.{pid}.{seq}.tmp"
+350-        )
+351-        try:
+352-            fh = tmp_promote.open("xb")
+353-        except FileExistsError:
+354-            continue
+355-        replaced = False
+356-        try:
+357-            with fh:
+358-                fh.write(payload_raw)
+359-            os.replace(tmp_promote, out_path)
+360-            replaced = True
+--
+622-            post_util_ok = have_two_windows and all(bench_ac.utility_is_ok(float(w["util"]), args.utility_max) for w in post_windows)
+623-            post_perf_ok = have_two_windows and all(bench_ac.perf_is_ok(float(w["perf"]), args.min_perf_pct, float(w["util"])) for w in post_windows)
+624-            in_run_perf_ok = (not win32_ok) or args.min_perf_pct <= 0.0 or (len(in_run_perf_samples) > 0 and in_run_perf_mean >= args.min_perf_pct)
+625-            in_run_def_ok = (not win32_ok) or args.defender_max <= 0.0 or (len(in_run_def_samples) > 0 and bench_ac.defender_is_ok(in_run_def_max, args.defender_max))
+626-            attempt_rec["checks"] = {
+627-                "post_ac_ok": post_ac_ok,
+628-                "post_bg_ok": post_bg_ok,
+629-                "have_two_windows": have_two_windows,
+630-                "post_def_ok": post_def_ok,
+631-                "post_util_ok": post_util_ok,
+632-                "post_perf_ok": post_perf_ok,
+633-                "in_run_perf_ok": in_run_perf_ok,
+634-                "in_run_def_ok": in_run_def_ok,
+635-            }
+636-            if post_ac_ok and post_bg_ok and post_def_ok and post_util_ok and post_perf_ok and in_run_perf_ok and in_run_def_ok:
+637:                _promote_bytes_inherited_acl(payload_raw, out_path)
+638-                diag = summary.get("r2b_work_diagnostics") or {}
+639-                work_audited = int(diag.get("work_audited_ticks", 0))
+640-                work_funded = int(diag.get("work_funded_ticks", 0))
+641-                work_fresh = int(diag.get("work_fresh_paid_ticks", 0))
+642-                work_escrow = int(diag.get("work_escrow_only_ticks", 0))
+643-                work_funded_aud = int(diag.get("work_funded_audited_ticks", 0))
+644-                work_peel_aud = int(diag.get("work_peel_only_ticks", 0))
+645-                work_pos_sum = float(diag.get("work_pos_j_sum", -1.0))
+646-                work_deb_sum = float(diag.get("work_debited_j_sum", -1.0))
+647-                work_ok = (
+648-                    diag.get("work_audit_active") is True
+649-                    and diag.get("work_closure_ok") is True
+650-                    and diag.get("diag_hash_matches_timed") is True
+651-                    and diag.get("work_closure_violations") == 0
+652-                    and diag.get("work_unaudited_ticks") == 0
+--
+675-                    and summary.get("seeded_viral_strains_ok") is True
+676-                    and summary.get("geo_l2_weather_refreshed") is True
+677-                    and summary.get("workload_hashes_match") is True
+678-                    and summary.get("world_audit_passed") is True
+679-                    and float(summary.get("measured_8thread_saturated_tps") or 0.0) >= bench_ac.FROZEN_TPS_MIN
+680-                    and float(summary.get("wall_derived_total_core_ms") or float("inf")) <= bench_ac.FROZEN_TOTAL_BUDGET_MS
+681-                )
+682-                verdict = "CLEAN_OK" if bench_ok else "BENCH_GATE_FAILED"
+683-                rc = 0 if bench_ok else 5
+684-                attempt_rec["outcome"] = verdict
+685-                attempt_rec["reasons"] = []
+686-                print(f"{verdict}: wrote {out_path}", flush=True)
+687-                bench_ac.write_telemetry_sidecar(out_path, {**telemetry_base, "payload_sha256": summary.get("payload_sha256"), "final_verdict": verdict, "exit_code": rc})
+688-                return rc
+689-
+690:            contended_path = _save_unique_contended_bytes(payload_raw, out_path, attempt)
+691-            attempt_rec["outcome"] = "POST_CONTENDED"
+692-            attempt_rec["contended_path"] = str(contended_path)
+693-            print(f"POST_CONTENDED, saved {contended_path}", flush=True)
+694-
+695-    print("EXHAUSTED_RETRIES_CONTENDED", flush=True)
+696-    bench_ac.write_telemetry_sidecar(out_path, {**telemetry_base, "final_verdict": "EXHAUSTED_RETRIES_CONTENDED", "exit_code": 4})
+697-    return 4
+698-
+699-
+700-if __name__ == "__main__":
+701-    raise SystemExit(main())
+
+ succeeded in 63ms:
+1:import json
+2:import math
+3:import os
+4:import shutil
+5:import sys
+6:import tempfile
+7:from pathlib import Path
+8:from unittest import mock
+9-
+10-ROOT = Path(r"C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution")
+11-sys.path.insert(0, str(ROOT / "scripts"))
+12-
+13:import bench_ac
+14:import bench_ac_r2b
+15-
+16-
+17-def build_passing_timing_template() -> dict:
+18-    ctrl = json.loads((ROOT / "artifacts" / "performance.json").read_text(encoding="utf-8"))
+19-    r2b = json.loads((ROOT / "scratch" / "wave2b2_fix" / "performance_r2b.json").read_text(encoding="utf-8"))
+20-    xpbd_ms = [p["measured_core_ms_per_tick"] for p in ctrl["phases"] if p["phase"] == "xpbd"][0]
+21-    payload = dict(ctrl)
+22-    payload["r2b_enabled_mode"] = True
+23-    payload["post_warmup_free_organisms"] = r2b["post_warmup_free_organisms"]
+24-    payload["effective_flags"] = dict(r2b["effective_flags"])
+25-    payload["xpbd_core_ms"] = xpbd_ms
+26-    payload["xpbd_r2b_pass"] = True
+27-    payload["r2b_work_diagnostics"] = dict(r2b["r2b_work_diagnostics"])
+28-    assert xpbd_ms <= 10.12, f"Expected passing xpbd <= 10.12 ms, got {xpbd_ms}"
+29-    assert payload["measured_8thread_saturated_tps"] >= 400.0
+30-    assert payload["cpu_budget_pass"] is True
+--
+600-        mock.patch.object(bench_ac_r2b.subprocess, "Popen", side_effect=_FakeProcAj),
+601-        mock.patch.object(Path, "read_bytes", _read_bytes_then_unlink),
+602-    ):
+603-        rc_aj = bench_ac_r2b.main()
+604-
+605-    assert rc_aj == 4 and not out_aj.exists() and tel_aj.is_file()
+606-    t_aj = json.loads(tel_aj.read_text(encoding="utf-8"))
+607-    assert t_aj["final_verdict"] == "EXHAUSTED_RETRIES_CONTENDED"
+608-    assert t_aj["attempts"][-1]["outcome"] == "POST_CONTENDED"
+609-    cont_path = Path(t_aj["attempts"][-1]["contended_path"])
+610-    assert cont_path.is_file()
+611-    assert bench_ac.sha256_file(cont_path) == t_aj["attempts"][-1]["payload_sha256"]
+612-    print("CASE_AJ_OK: POST_CONTENDED saves validated bytes even when payload_path vanishes after read_bytes")
+613-
+614-    # Case AK (Sol R9 exclusive-create cleanup scope): PermissionError on open("xb") must NOT delete existing destination,
+615-    # whereas write error after open("xb") succeeds MUST remove the newly created partial file.
+616:    tmp_dir_ak = Path(tempfile.mkdtemp(prefix="test_r2b_case_ak_excl_cleanup_", dir=str(ROOT / "scratch" / "wave2b2_fix")))
+617-    out_ak = tmp_dir_ak / "performance_r2b.json"
+618-    pid_ak = os.getpid()
+619-    existing_cont = out_ak.with_name(f"{out_ak.stem}_contended_1_{pid_ak}_0{out_ak.suffix}")
+620-    existing_cont.write_bytes(b"KEEP_ME")
+621-    existing_prom = out_ak.with_name(f".{out_ak.name}.promote.{pid_ak}.0.tmp")
+622-    existing_prom.write_bytes(b"KEEP_PROMOTE")
+623-
+624-    orig_open = Path.open
+625-
+626-    def _open_perm_err(self, mode="r", *args, **kwargs):
+627-        if "x" in mode and self in (existing_cont, existing_prom):
+628-            raise PermissionError(f"simulated EACCES on {self}")
+629-        return orig_open(self, mode, *args, **kwargs)
+630-
+631-    with mock.patch.object(Path, "open", _open_perm_err):
+632-        try:
+--
+660-        def write(self, _data):
+661-            raise OSError("simulated disk full after exclusive create")
+662-
+663-    def _open_fail_write(self, mode="r", *args, **kwargs):
+664-        real = orig_open(self, mode, *args, **kwargs)
+665-        if "x" in mode and self == partial_target:
+666-            return _FailWriteHandle(real)
+667-        return real
+668-
+669-    with mock.patch.object(Path, "open", _open_fail_write):
+670-        try:
+671-            bench_ac_r2b._save_unique_contended_bytes(b"NEW", out_ak, 2)
+672-            raise AssertionError("expected OSError on write")
+673-        except OSError:
+674-            pass
+675-    assert not partial_target.exists(), "partial file created by us must be unlinked on write failure"
+676:    print("CASE_AK_OK: exclusive open PermissionError preserves existing file; post-open write failure unlinks partial")
+677-
+678-    for d in (
+679-        out_a.parent, out_a2.parent, out_b.parent, out_c.parent, out_d.parent,
+680-        out_e.parent, out_f.parent, out_g.parent, out_h.parent, out_i.parent, out_j.parent,
+681-        out_k.parent, out_l.parent, out_m.parent, out_m2.parent, out_n1.parent, out_n2.parent,
+682-        out_o.parent, out_p.parent, out_q.parent, out_r.parent, out_s.parent,
+683-        out_t.parent, out_t2.parent, out_t3.parent, out_u1.parent, out_u2.parent,
+684-        out_v.parent, out_w.parent, out_x.parent, out_y.parent, out_z.parent,
+685-        out_aa.parent, out_aa_ok.parent, out_ab1.parent, out_ab2.parent,
+686-        out_ac.parent, out_ad.parent, out_ae.parent, out_af.parent,
+687-        out_ag.parent, out_ah.parent, out_ai1.parent, out_ai2.parent, out_ai3.parent,
+688-        out_aj.parent, tmp_dir_ak,
+689-    ):
+690-        shutil.rmtree(d, ignore_errors=True)
+691-    return 0
+692-
+693-
+694:if __name__ == "__main__":
+695-    raise SystemExit(main())
+
+ succeeded in 72ms:
+scratch/wave2b2_fix/test_r2b_wrapper.log:5:CASE_A_OK: timing=pass, work_closure_violations=1 -> rc=5, BENCH_GATE_FAILED, evidence saved
+scratch/wave2b2_fix/test_r2b_wrapper.log:10:CASE_A2_OK: genuine closure failure with excess=0.05, 41J > 40.134J -> rc=5, BENCH_GATE_FAILED, evidence saved
+scratch/wave2b2_fix/test_r2b_wrapper.log:13:CASE_B_OK: tampered work_closure_ok=True with violations=1 -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:16:CASE_C_OK: tampered passed=True with work_closure_ok=False -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:21:CASE_D_OK: timing=pass, work_closure_ok=True -> rc=0, CLEAN_OK, evidence saved
+scratch/wave2b2_fix/test_r2b_wrapper.log:24:CASE_E_OK: work_audit_active=False + use_funded_target_slew=False -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:27:CASE_F_OK: work_audit_active=False + use_funded_target_slew=None -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:30:CASE_G_OK: missing work_pos_j_sum -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:33:CASE_H_OK: work_debited_j_sum=True -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:36:CASE_I_OK: work_funded_audited_ticks > work_audited_ticks -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:39:CASE_J_OK: 10**400 overflow in work_max_excess_j -> rc=1, INVALID_JSON, sidecar saved
+scratch/wave2b2_fix/test_r2b_wrapper.log:42:CASE_K_OK: 41J pos work vs 40.1338958J debited -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:45:CASE_L_OK: 2.1077457J pos work vs 0J debited -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:48:CASE_M_OK: zero work_funded_audited_ticks with 2.1077457J pos work -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:51:CASE_M2_OK: all-zero funded counters with 2.1077457J pos work -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:54:CASE_N1_OK: funded_audited + peel_only != funded_ticks with work_closure_ok=True -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:59:CASE_N2_OK: funded_audited + peel_only != funded_ticks with work_closure_ok=False -> rc=5, BENCH_GATE_FAILED
+scratch/wave2b2_fix/test_r2b_wrapper.log:62:CASE_O_OK: fresh_paid + escrow_only != funded_ticks -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:65:CASE_P_OK: zero funded/debit + 2e-7 J pos work with max_excess=0 -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:68:CASE_Q_OK: 2e-8 J excess (40.13389578579293 > 40.13389576579293) with max_excess=0 -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:71:CASE_R_OK: 1-ULP excess with max_excess=0 -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:76:CASE_S_OK: exact work_pos_j_sum == work_debited_j_sum -> rc=0, CLEAN_OK
+scratch/wave2b2_fix/test_r2b_wrapper.log:79:CASE_T_OK: escrow-only without payments -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:82:CASE_T2_OK: fresh_paid=0 with nonzero work_fresh_paid_uj -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:85:CASE_T3_OK: fresh_paid_uj insufficient for debited energy -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:90:CASE_U_OK: audited_ticks=215107 and 215111 < min_simd_lanes=215112 -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:93:CASE_V_OK: overcount funded_audited > audited_ticks -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:98:CASE_W_OK: legitimate peel_only treated separately -> rc=0, CLEAN_OK
+scratch/wave2b2_fix/test_r2b_wrapper.log:101:CASE_X_OK: timed vs diag SIMD mismatch with diag_hash_ok=True -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:106:CASE_Y_OK: genuine diag_hash_matches_timed=False failure -> rc=5, BENCH_GATE_FAILED
+scratch/wave2b2_fix/test_r2b_wrapper.log:111:CASE_Z_OK: genuine unaudited_ticks=1 failure -> rc=5, BENCH_GATE_FAILED
+scratch/wave2b2_fix/test_r2b_wrapper.log:118:CASE_AA_OK: oct_lane_short 111983 -> rc=1 INVALID_JSON; exact 215408 -> rc=0 CLEAN_OK
+scratch/wave2b2_fix/test_r2b_wrapper.log:123:CASE_AB_OK: oct_short_simple & single_oct lane shortages -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:126:CASE_AC_OK: zero leg_oct_hits with non-multiple-of-8 fallbacks -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:129:CASE_AD_OK: leg_oct_budget_fallbacks > funded_audited -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:132:CASE_AE_OK: 2**64 in work_audited_ticks -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:135:CASE_AF_OK: 2**64 in work_fresh_paid_uj -> rc=1, INVALID_JSON
+scratch/wave2b2_fix/test_r2b_wrapper.log:138:CASE_AG_OK: child_rc=7 without payload -> rc=7, CHILD_FAILED telemetry saved
+scratch/wave2b2_fix/test_r2b_wrapper.log:141:CASE_AH_OK: child_rc=0 without payload -> rc=1, INVALID_JSON telemetry saved
+scratch/wave2b2_fix/test_r2b_wrapper.log:148:CASE_AI_OK: TOCTOU stat/read_bytes vanish (rc=7 & rc=0) -> telemetry sidecars saved cleanly
+scratch/wave2b2_fix/test_r2b_wrapper.log:154:CASE_AJ_OK: POST_CONTENDED saves validated bytes even when payload_path vanishes after read_bytes
+scratch/wave2b2_fix/test_r2b_wrapper.log:155:CASE_AK_OK: exclusive open PermissionError preserves existing file; post-open write failure unlinks partial
+scratch/wave2b2_review/sol62_r7.md:9:The **refreshed evidence and exact 17-file scope pass inspection**. All 16 supplied SHA-256 values matched, including the `12fbab21…` executable, and all 16 files were readable with inherited ACLs. The scope matched 15 tracked modifications and two new files, with an empty index and no frozen-file diffs.
+
+ succeeded in 96ms:
+**VERDICT:** `REJECT`
+
+- **`_save_unique_contended_bytes` has one blocking defect.** It closes the original TOCTOU gap by saving the validated bytes, but its cleanup can delete a file it never created. When I injected `PermissionError` at the exclusive open, the exception handler deleted the existing destination. Cleanup must begin only after exclusive creation succeeds. [Save helper](C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scripts/bench_ac_r2b.py:324)
+- **`CASE_AJ_OK` passed independently.** The wrapper returned `4`, recorded `POST_CONTENDED` in the `EXHAUSTED_RETRIES_CONTENDED` sidecar, saved bytes with the recorded SHA-256, and left the primary output absent. The supplied log contains 41 passing case markers. [CASE_AJ](C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scratch/wave2b2_fix/test_r2b_wrapper.py:557)
+- **Hashes and commit scope passed.** All four updated SHA-256s matched. The proposed scope is exactly 15 tracked modifications and two new files, with an empty index and zero frozen-file diffs. The executable hash matched `12fbab21…`.
+
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command '$i=0; Get-Content -LiteralPath '"'scripts/bench_ac_r2b.py' | ForEach-Object { "'$i++; if ($i -ge 324 -and $i -le 369) { '"'{0}: {1}' -f "'$i,$_ } }; $i=0; Get-Content -LiteralPath '"'scratch/wave2b2_fix/test_r2b_wrapper.py' | ForEach-Object { "'$i++; if ($i -ge 614 -and $i -le 676) { '"'{0}: {1}' -f "'$i,$_ } }' in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'git -c core.excludesFile=NUL diff --name-only HEAD --; git -c core.excludesFile=NUL diff --cached --name-only; git -c core.excludesFile=NUL ls-files --others --exclude-standard -- scripts verification/src; git diff --exit-code HEAD -- artifacts/static_audit.json' in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "Get-Content -LiteralPath 'scratch/wave2b2_fix/test_r2b_wrapper.log' -Tail 8; "'$audit = Get-Content -Raw -LiteralPath '"'artifacts/static_audit.json' | ConvertFrom-Json; "'$audit.PSObject.Properties.Name; Get-Content -LiteralPath '"'scratch/wave2b2_fix/run_wrapper_verify.ps1' -TotalCount 150" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ succeeded in 144ms:
+324: def _save_unique_contended_bytes(payload_raw: bytes, out_path: Path, attempt: int) -> Path:
+325:     pid = os.getpid()
+326:     for seq in itertools.count():
+327:         contended_path = out_path.with_name(
+328:             f"{out_path.stem}_contended_{attempt}_{pid}_{seq}{out_path.suffix}"
+329:         )
+330:         try:
+331:             fh = contended_path.open("xb")
+332:         except FileExistsError:
+333:             continue
+334:         written = False
+335:         try:
+336:             with fh:
+337:                 fh.write(payload_raw)
+338:             written = True
+339:             return contended_path
+340:         finally:
+341:             if not written:
+342:                 contended_path.unlink(missing_ok=True)
+343: 
+344: 
+345: def _promote_bytes_inherited_acl(payload_raw: bytes, out_path: Path) -> None:
+346:     pid = os.getpid()
+347:     for seq in itertools.count():
+348:         tmp_promote = out_path.with_name(
+349:             f".{out_path.name}.promote.{pid}.{seq}.tmp"
+350:         )
+351:         try:
+352:             fh = tmp_promote.open("xb")
+353:         except FileExistsError:
+354:             continue
+355:         replaced = False
+356:         try:
+357:             with fh:
+358:                 fh.write(payload_raw)
+359:             os.replace(tmp_promote, out_path)
+360:             replaced = True
+361:             return
+362:         finally:
+363:             if not replaced:
+364:                 tmp_promote.unlink(missing_ok=True)
+365: 
+366: 
+367: def main() -> int:
+368:     parser = argparse.ArgumentParser(description="Clean AC/Defender-aware R2B enabled benchmark runner")
+369:     parser.add_argument("--exe", default=str(bench_ac.ROOT / "target" / "release" / "verification.exe"))
+614:     # Case AK (Sol R9 exclusive-create cleanup scope): PermissionError on open("xb") must NOT delete existing destination,
+615:     # whereas write error after open("xb") succeeds MUST remove the newly created partial file.
+616:     tmp_dir_ak = Path(tempfile.mkdtemp(prefix="test_r2b_case_ak_excl_cleanup_", dir=str(ROOT / "scratch" / "wave2b2_fix")))
+617:     out_ak = tmp_dir_ak / "performance_r2b.json"
+618:     pid_ak = os.getpid()
+619:     existing_cont = out_ak.with_name(f"{out_ak.stem}_contended_1_{pid_ak}_0{out_ak.suffix}")
+620:     existing_cont.write_bytes(b"KEEP_ME")
+621:     existing_prom = out_ak.with_name(f".{out_ak.name}.promote.{pid_ak}.0.tmp")
+622:     existing_prom.write_bytes(b"KEEP_PROMOTE")
+623: 
+624:     orig_open = Path.open
+625: 
+626:     def _open_perm_err(self, mode="r", *args, **kwargs):
+627:         if "x" in mode and self in (existing_cont, existing_prom):
+628:             raise PermissionError(f"simulated EACCES on {self}")
+629:         return orig_open(self, mode, *args, **kwargs)
+630: 
+631:     with mock.patch.object(Path, "open", _open_perm_err):
+632:         try:
+633:             bench_ac_r2b._save_unique_contended_bytes(b"NEW", out_ak, 1)
+634:             raise AssertionError("expected PermissionError on contended open")
+635:         except PermissionError:
+636:             pass
+637:         assert existing_cont.is_file() and existing_cont.read_bytes() == b"KEEP_ME"
+638: 
+639:         try:
+640:             bench_ac_r2b._promote_bytes_inherited_acl(b"NEW", out_ak)
+641:             raise AssertionError("expected PermissionError on promote open")
+642:         except PermissionError:
+643:             pass
+644:         assert existing_prom.is_file() and existing_prom.read_bytes() == b"KEEP_PROMOTE"
+645: 
+646:     existing_cont.unlink(missing_ok=True)
+647:     partial_target = out_ak.with_name(f"{out_ak.stem}_contended_2_{pid_ak}_0{out_ak.suffix}")
+648: 
+649:     class _FailWriteHandle:
+650:         def __init__(self, real_fh):
+651:             self._real_fh = real_fh
+652: 
+653:         def __enter__(self):
+654:             self._real_fh.__enter__()
+655:             return self
+656: 
+657:         def __exit__(self, exc_type, exc, tb):
+658:             return self._real_fh.__exit__(exc_type, exc, tb)
+659: 
+660:         def write(self, _data):
+661:             raise OSError("simulated disk full after exclusive create")
+662: 
+663:     def _open_fail_write(self, mode="r", *args, **kwargs):
+664:         real = orig_open(self, mode, *args, **kwargs)
+665:         if "x" in mode and self == partial_target:
+666:             return _FailWriteHandle(real)
+667:         return real
+668: 
+669:     with mock.patch.object(Path, "open", _open_fail_write):
+670:         try:
+671:             bench_ac_r2b._save_unique_contended_bytes(b"NEW", out_ak, 2)
+672:             raise AssertionError("expected OSError on write")
+673:         except OSError:
+674:             pass
+675:     assert not partial_target.exists(), "partial file created by us must be unlinked on write failure"
+676:     print("CASE_AK_OK: exclusive open PermissionError preserves existing file; post-open write failure unlinks partial")
+
+ succeeded in 172ms:
+ERROR: invalid R2B JSON output: impossible audited+unaudited (84560) < min_simd_lanes (84568)
+ERROR: invalid R2B JSON output: impossible audited_leg_oct_hits=0 with non-multiple-of-8 legged fallbacks (1)
+ERROR: invalid R2B JSON output: impossible audited_leg_oct_budget_fallbacks (42110) > funded_audited+unaudited (42109)
+ERROR: invalid R2B JSON output: r2b_work_diagnostics.work_audited_ticks must be u64 in [0, 18446744073709551615], got 18446744073709551616
+ERROR: invalid R2B JSON output: r2b_work_diagnostics.work_fresh_paid_uj must be u64 in [0, 18446744073709551615], got 18446744073709551616
+ERROR: invalid R2B JSON output: missing R2B JSON payload at C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix\test_r2b_case_ah_missing_payload_rc0_rh5lr_l2\.performance_r2b_a1_m2ix_8m1\performance.json
+ERROR: invalid R2B JSON output: missing R2B JSON payload at C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix\test_r2b_case_ai2_toctou_stat_rc0_f_p38aft\.performance_r2b_a1_vkq9kwsa\performance.json
+ERROR: invalid R2B JSON output: simulated TOCTOU vanish before read_bytes: C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix\test_r2b_case_ai3_toctou_read_rc0_d97qdpmq\.performance_r2b_a1_dgakhdaa\performance.json
+ok
+finding_count
+findings
+checked_crates
+checks
+$ErrorActionPreference = 'Stop'
+Set-Location 'C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution'
+$expectedSha = (Get-Content 'scratch\wave2b2_fix\exe_sha256.txt' -Raw).Trim().ToLower()
+
+Write-Host "=== 1. Re-run live clean AC saturation-bench-r2b ==="
+Remove-Item -Force -ErrorAction SilentlyContinue 'scratch\wave2b2_fix\performance_r2b.json*'
+Remove-Item -Force -ErrorAction SilentlyContinue 'scratch\wave2b2_fix\performance_r2b_contended*'
+$ErrorActionPreference = 'Continue'
+& python 'scripts\bench_ac_r2b.py' --out 'scratch\wave2b2_fix\performance_r2b.json' --settle 60 --retry-settle 60 --max-wait 300 --defender-max 8 --retries 5
+$r2bRc = $LASTEXITCODE
+$ErrorActionPreference = 'Stop'
+Remove-Item -Force -ErrorAction SilentlyContinue 'scratch\wave2b2_fix\performance_r2b_contended*'
+Write-Host ("LIVE_R2B_RC=" + $r2bRc)
+if ($r2bRc -ne 5) { Write-Error "Expected rc=5 on live R2B pre-perf-close, got $r2bRc"; exit 9 }
+
+@'
+import hashlib, json
+from pathlib import Path
+exp = Path('scratch/wave2b2_fix/exe_sha256.txt').read_text().strip().lower()
+p_path = Path('scratch/wave2b2_fix/performance_r2b.json')
+p_sha = hashlib.sha256(p_path.read_bytes()).hexdigest().lower()
+p2 = json.loads(p_path.read_text(encoding='utf-8'))
+t2 = json.loads(Path('scratch/wave2b2_fix/performance_r2b.json.telemetry.json').read_text(encoding='utf-8'))
+a2 = t2['attempts'][-1]
+print('LIVE_R2B_VERIFIED:', {
+    'verdict': t2.get('final_verdict'),
+    'exit_code': t2.get('exit_code'),
+    'exe_sha256_match': t2.get('exe_sha256', '').lower() == exp,
+    'payload_sha256_match': t2.get('payload_sha256', '').lower() == p_sha,
+    'checks': a2.get('checks'),
+    'tps8': round(p2['measured_8thread_saturated_tps'], 2),
+    'xpbd_ms': round(p2['xpbd_core_ms'], 4),
+    'work_closure_ok': p2['r2b_work_diagnostics']['work_closure_ok'],
+    'diag_hash_matches_timed': p2['r2b_work_diagnostics']['diag_hash_matches_timed'],
+})
+assert t2['final_verdict'] == 'BENCH_GATE_FAILED'
+assert t2['exit_code'] == 5
+assert t2['exe_sha256'].lower() == exp
+assert t2['payload_sha256'].lower() == p_sha
+assert all(bool(v) for v in a2['checks'].values())
+assert p2['r2b_work_diagnostics']['work_closure_ok'] is True
+assert p2['r2b_work_diagnostics']['diag_hash_matches_timed'] is True
+assert p2['r2b_work_diagnostics']['work_closure_violations'] == 0
+'@ | python -
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+Write-Host "=== 2. Run 10-case fault-injection test_r2b_wrapper.py ==="
+$ErrorActionPreference = 'Continue'
+& python 'scratch\wave2b2_fix\test_r2b_wrapper.py' 2>&1 | Tee-Object -FilePath 'scratch\wave2b2_fix\test_r2b_wrapper.log'
+$rc = $LASTEXITCODE
+$ErrorActionPreference = 'Stop'
+if ($rc -ne 0) { Write-Error "test_r2b_wrapper failed with $rc"; exit $rc }
+
+Write-Host "=== 3. static_audit.py and frozen diff ==="
+$ErrorActionPreference = 'Continue'
+& python 'scripts\static_audit.py' 'scratch\wave2b2_fix\static_audit.json' --with-self-test
+$rc = $LASTEXITCODE
+$ErrorActionPreference = 'Stop'
+if ($rc -ne 0) { Write-Error "static_audit failed with $rc"; exit $rc }
+
+$frozenDiff = & git diff 7c0d4f9 -- verification/gates.toml sim-world/src/flux.rs verification/src/bench.rs scripts/static_audit.py scripts/bench_ac.py sim-life/src/mechanics/quad_avx2.rs
+if ($frozenDiff) { Write-Error "Frozen files modified!"; exit 4 }
+Write-Host "FROZEN_DIFF_LINES=0"
+Write-Host "WRAPPER_STEP2_DONE=True"
+
+ succeeded in 200ms:
+warning: in the working copy of 'Cargo.lock', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'artifacts/performance.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'sim-life/src/lib.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'sim-life/src/mechanics/proto3_simd.rs', LF will be replaced by CRLF the next time Git touches it
+Cargo.lock
+artifacts/performance.json
+sim-life/src/land.rs
+sim-life/src/lib.rs
+sim-life/src/mechanics.rs
+sim-life/src/mechanics/legged_oct_avx2.rs
+sim-life/src/mechanics/proto3_simd.rs
+sim-life/src/organism_wire.rs
+sim-patho/Cargo.toml
+sim-patho/src/host.rs
+sim-patho/src/lib.rs
+sim-patho/src/strain.rs
+sim-world/src/lib.rs
+verification/src/main.rs
+world-server/src/history.rs
+scripts/bench_ac_r2b.py
+verification/src/bench_r2b.rs
+
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "python -B -c 'import sys, tempfile; print(sys.executable); print(sys.version); print(tempfile.gettempdir())'" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "rg --files --hidden --no-messages scratch/wave2b2_fix scratch/wave2b2_review verification/report artifacts | rg 'provenance\\.json"'$|frozen|scope|static[_-]audit|r10|r[789]'"'" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ exited 1 in 97ms:
+artifacts\static_audit.json
+scratch/wave2b2_fix\static_audit.json
+scratch/wave2b2_review\prompt_sol62_r10.md
+scratch/wave2b2_review\prompt_astra63_r7.md
+scratch/wave2b2_review\prompt_sol62_r9.md
+scratch/wave2b2_review\prompt_sol62_r8.md
+scratch/wave2b2_review\prompt_sol62_r7.md
+scratch/wave2b2_review\sol62_r10.md
+scratch/wave2b2_review\sol62_r9_stderr.log
+scratch/wave2b2_review\sol62_r9.md
+scratch/wave2b2_review\sol62_r8_stderr.log
+scratch/wave2b2_review\sol62_r8.md
+scratch/wave2b2_review\sol62_r7_stderr.log
+scratch/wave2b2_review\sol62_r7.md
+
+ exited 1 in 191ms:
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    import sys, tempfile; print(sys.executable); print(sys.version); print(tempfile.gettempdir())
+                                                                           ~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Python314\Lib\tempfile.py", line 366, in gettempdir
+    return _os.fsdecode(_gettempdir())
+                        ~~~~~~~~~~~^^
+  File "C:\Python314\Lib\tempfile.py", line 359, in _gettempdir
+    tempdir = _get_default_tempdir()
+  File "C:\Python314\Lib\tempfile.py", line 223, in _get_default_tempdir
+    raise FileNotFoundError(_errno.ENOENT,
+                            "No usable temporary directory found in %s" %
+                            dirlist)
+FileNotFoundError: [Errno 2] No usable temporary directory found in ['C:\\Users\\George\\AppData\\Local\\Temp', 'C:\\Users\\George\\AppData\\Local\\Temp', 'C:\\Users\\George\\AppData\\Local\\Temp', 'C:\\Windows\\Temp', 'c:\\temp', 'c:\\tmp', '\\temp', '\\tmp', 'C:\\Users\\George\\.gemini\\antigravity\\scratch\\evolution\\Evolution']
+C:\Python314\python.exe
+3.14.11 (tags/v3.14.11:28de0e3, Dec  8 2026, 12:52:58) [MSC v.1944 64 bit (AMD64)]
+
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "
+@'
+import ast
+import os
+from pathlib import Path
+import sys
+import tempfile
+from unittest import mock
+
+repo = Path.cwd()
+sys.path.insert(0, str(repo / \"scripts\"))
+import bench_ac_r2b
+
+test_source = repo / \"scratch\" / \"wave2b2_fix\" / \"test_r2b_wrapper.py\"
+tree = ast.parse(test_source.read_bytes(), filename=str(test_source))
+main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == \"main\")
+case_start = next(i for i, node in enumerate(main.body) if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == \"tmp_dir_ak\" for target in node.targets))
+case_end = next(i for i, node in enumerate(main.body) if i > case_start and isinstance(node, ast.For))
+case = compile(ast.Module(body=main.body[case_start:case_end], type_ignores=[]), str(test_source), \"exec\")
+
+with tempfile.TemporaryDirectory(prefix=\"wave2b2_r10_review_\") as directory:
+    root = Path(directory)
+    (root / \"scratch\" / \"wave2b2_fix\").mkdir(parents=True)
+    scope = dict(Path=Path, os=os, tempfile=tempfile, mock=mock, bench_ac_r2b=bench_ac_r2b, ROOT=root)
+    exec(case, scope)
+
+    out = root / \"bench.json\"
+    out.write_bytes(b\"ORIGINAL\")
+    pid = os.getpid()
+    real_open = Path.open
+
+    for helper, args, first, second in (
+        (bench_ac_r2b._save_unique_contended_bytes, (3,), root / f\"bench_contended_3_{pid}_0.json\", root / f\"bench_contended_3_{pid}_1.json\"),
+        (bench_ac_r2b._promote_bytes_inherited_acl, (), root / f\".bench.json.promote.{pid}.0.tmp\", root / f\".bench.json.promote.{pid}.1.tmp\"),
+    ):
+        first.write_bytes(b\"KEEP\")
+        write_error = OSError(\"injected after writing partial bytes\")
+
+        class PartialWriter:
+            def __init__(self, handle):
+                self.handle = handle
+
+            def __enter__(self):
+                self.handle.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                return self.handle.__exit__(*exc)
+
+            def write(self, payload):
+                self.handle.write(payload[:2])
+                self.handle.flush()
+                assert second.read_bytes() == payload[:2]
+                raise write_error
+
+        def open_with_partial_write(path, mode=\"r\", *positional, **keyword):
+            handle = real_open(path, mode, *positional, **keyword)
+            if path == second and mode == \"xb\":
+                return PartialWriter(handle)
+            return handle
+
+        with mock.patch.object(Path, \"open\", open_with_partial_write):
+            try:
+                helper(b\"PAYLOAD\", out, *args)
+            except OSError as error:
+                assert error is write_error
+            else:
+                raise AssertionError(\"expected write failure\")
+        assert first.read_bytes() == b\"KEEP\"
+        assert not second.exists()
+        assert out.read_bytes() == b\"ORIGINAL\"
+        print(f\"{helper.__name__}: collision preserved; partial write cleaned up; exact exception propagated\")
+
+    replace_error = OSError(\"injected replace failure\")
+    with mock.patch.object(bench_ac_r2b.os, \"replace\", side_effect=replace_error):
+        try:
+            bench_ac_r2b._promote_bytes_inherited_acl(b\"PAYLOAD\", out)
+        except OSError as error:
+            assert error is replace_error
+        else:
+            raise AssertionError(\"expected replace failure\")
+    assert first.read_bytes() == b\"KEEP\"
+    assert not second.exists()
+    assert out.read_bytes() == b\"ORIGINAL\"
+    print(\"Promotion replace failure: temporary file cleaned up; original output preserved\")
+'@ | python -B -
+exit "'$LASTEXITCODE' in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ succeeded in 302ms:
+CASE_AK_OK: exclusive open PermissionError preserves existing file; post-open write failure unlinks partial
+_save_unique_contended_bytes: collision preserved; partial write cleaned up; exact exception propagated
+_promote_bytes_inherited_acl: collision preserved; partial write cleaned up; exact exception propagated
+Promotion replace failure: temporary file cleaned up; original output preserved
+
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command '$paths = @('"'scratch/wave2b2_fix/performance_r2b.json','scratch/wave2b2_fix/performance_r2b.json.telemetry.json'); foreach ("'$path in $paths) { $acl = Get-Acl -LiteralPath $path; [pscustomobject]@{Path=$path; Protected=$acl.AreAccessRulesProtected; InheritedRules=@($acl.Access | Where-Object IsInherited).Count} }' in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "
+@'
+import hashlib
+import json
+import re
+from pathlib import Path
+
+base = Path(\"scratch/wave2b2_fix\")
+expected = {
+    Path(\"scripts/bench_ac_r2b.py\"): \"e79eb89519ea78468da1a6b77fe78c8230ecdbc48c216c28742e67a86f566070\",
+    base / \"test_r2b_wrapper.log\": \"be1243e2897156930acd2bf9cff966663c420630205239f828c3f6bbf87bb9b0\",
+    base / \"performance_r2b.json\": \"4ffeb1a5d7aea597e1f38c32575679afdccae14f2a7d54b0f34a407f5cc8b301\",
+    base / \"performance_r2b.json.telemetry.json\": \"7d54a6e56125264ebf0cba3d7b0fecd832d2adcbf33304c9650d0ae2cf871389\",
+    Path(\"target/release/verification.exe\"): \"12fbab21cacd9e5c578cfe075e9c022d304010268fb1dff6715257ea6c679958\",
+}
+for path, digest in expected.items():
+    actual = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert actual == digest, (path, actual, digest)
+    print(f\"MATCH {actual} {path}\")
+
+log = (base / \"test_r2b_wrapper.log\").read_text(encoding=\"utf-8-sig\")
+markers = re.findall(r\"(?m)"'^CASE_([A-Z0-9]+)_OK:", log)
+assert len(markers) == len(set(markers)) == 42 and markers[0] == "A" and markers[-1] == "AK"
+assert log.splitlines()[-1] == "ok"
+print("42 distinct markers, A through AK, final line '"'ok'\", \"embedded RC:\", re.findall(r\"WRAPPER_TEST_RC=.*\", log))
+
+perf_path = base / \"performance_r2b.json\"
+perf = json.loads(perf_path.read_bytes())
+tel = json.loads((base / \"performance_r2b.json.telemetry.json\").read_bytes())
+diag = perf[\"r2b_work_diagnostics\"]
+print(\"Live evidence\", tel[\"final_verdict\"], tel[\"exit_code\"], perf[\"measured_8thread_saturated_tps\"], perf[\"xpbd_core_ms\"], perf[\"size_of_organism_bytes\"])
+print(\"Audit evidence\", {key: diag.get(key, perf.get(key)) for key in (\"work_closure_ok\", \"diag_hash_matches_timed\", \"work_audited_ticks\", \"min_simd_lanes\", \"audited_leg_oct_budget_fallbacks\")})
+print(\"Telemetry last attempt\", tel[\"attempts\"][-1][\"checks\"])
+assert (tel[\"final_verdict\"], tel[\"exit_code\"]) == (\"BENCH_GATE_FAILED\", 5)
+assert tel[\"exe_sha256\"].lower() == expected[Path(\"target/release/verification.exe\")]
+assert tel[\"payload_sha256\"].lower() == expected[perf_path]
+assert diag[\"work_closure_ok\"] and diag[\"diag_hash_matches_timed\"]
+for path in (base / \"static_audit.json\", Path(\"artifacts/static_audit.json\")):
+    audit = json.loads(path.read_bytes())
+    print(path, {key: audit[key] for key in audit if key in {\"finding_count\", \"self_test\", \"self_tests\", \"self_test_summary\"}})
+'@ | python -B -
+exit "'$LASTEXITCODE' in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ succeeded in 81ms:
+
+Path                                                    Protected InheritedRules
+----                                                    --------- --------------
+scratch/wave2b2_fix/performance_r2b.json                    False              5
+scratch/wave2b2_fix/performance_r2b.json.telemetry.json     False              5
+
+
+
+ exited 1 in 169ms:
+MATCH e79eb89519ea78468da1a6b77fe78c8230ecdbc48c216c28742e67a86f566070 scripts\bench_ac_r2b.py
+MATCH be1243e2897156930acd2bf9cff966663c420630205239f828c3f6bbf87bb9b0 scratch\wave2b2_fix\test_r2b_wrapper.log
+MATCH 4ffeb1a5d7aea597e1f38c32575679afdccae14f2a7d54b0f34a407f5cc8b301 scratch\wave2b2_fix\performance_r2b.json
+MATCH 7d54a6e56125264ebf0cba3d7b0fecd832d2adcbf33304c9650d0ae2cf871389 scratch\wave2b2_fix\performance_r2b.json.telemetry.json
+MATCH 12fbab21cacd9e5c578cfe075e9c022d304010268fb1dff6715257ea6c679958 target\release\verification.exe
+Traceback (most recent call last):
+  File "<stdin>", line 22, in <module>
+AssertionError
+
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "Get-ChildItem -LiteralPath 'scratch/wave2b2_fix' -File | Select-Object -ExpandProperty Name" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "rg -ni -C 2 '4bbd214d|provenance\\.json|frozen.file|frozen.diff|17.file|7c0d4f9|Cargo\\.lock' scratch/wave2b2_review/prompt_sol62_r7.md scratch/wave2b2_review/prompt_sol62_r8.md scratch/wave2b2_review/prompt_sol62_r9.md" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ succeeded in 37ms:
+scratch/wave2b2_review/prompt_sol62_r9.md-1-# REJECT-BY-DEFAULT ROUND 9 DELTA VERIFICATION REVIEW (`gpt-6.2-sol`, `xhigh`)
+scratch/wave2b2_review/prompt_sol62_r9.md-2-
+scratch/wave2b2_review/prompt_sol62_r9.md:3:In `scratch/wave2b2_review/sol62_r7.md` and `sol62_r8.md`, you already PASSED **Sol R6 #1**, **Sol R6 #2**, **`stat()`/`read_bytes()` TOCTOU handling + `CASE_AI_OK`**, all **16 `12fbab21...` SHA-256 values**, inherited ACLs, **551 passed / 0 failed / 3 ignored** tests, static/disasm/cap-63 checks, Seed-24 provenance, AC control (`402.44 TPS`), and the exact 17-file commit scope — flagging solely ONE final TOCTOU gap at `scripts/bench_ac_r2b.py:651` (`bench_ac.save_unique_contended(payload_path, ...)`).
+scratch/wave2b2_review/prompt_sol62_r9.md-4-
+scratch/wave2b2_review/prompt_sol62_r9.md-5-Zero Rust files changed (`target/release/verification.exe` remains `12fbab21cacd9e5c578cfe075e9c022d304010268fb1dff6715257ea6c679958`). ONLY `scripts/bench_ac_r2b.py` and `scratch/wave2b2_fix/test_r2b_wrapper.py` were updated, followed by live `static_audit`, live `bench_ac_r2b.py`, and the 41-group wrapper suite (`A`–`AJ`).
+--
+scratch/wave2b2_review/prompt_sol62_r9.md-22-## 2. Updated Verification Evidence SHA-256s (Unchanged `12fbab21...` Binary)
+scratch/wave2b2_review/prompt_sol62_r9.md-23-
+scratch/wave2b2_review/prompt_sol62_r9.md:24:- **`scripts/static_audit.py --with-self-test`:** `finding_count = 0`, `235/235`; `FROZEN_DIFF_LEN = 0` (including restored `artifacts/static_audit.json`).
+scratch/wave2b2_review/prompt_sol62_r9.md-25-- **`scratch/wave2b2_fix/test_r2b_wrapper.log` (`46cdfae9c80921e046ddc0baaf97438e90ca4edb3ffd72af585a52d3260b3576`):** `WRAPPER_TEST_RC=0`, `41` `CASE_*_OK` groups (`A`–`AJ`).
+scratch/wave2b2_review/prompt_sol62_r9.md-26-- **Live Clean AC `saturation-bench-r2b` (`scripts/bench_ac_r2b.py` post-fix):**
+scratch/wave2b2_review/prompt_sol62_r9.md-27-  - `scratch/wave2b2_fix/performance_r2b.json`: `7b4ebe0f4e1bf30834ada5988fb0b701d25334724db1dbdf8b8eb8b1a03a9285` (`RC=5` `BENCH_GATE_FAILED` prior to Perf Close, `289.0810 TPS`, `xpbd_core_ms=12.6508 ms`, `work_closure_ok=true`, `diag_hash_matches_timed=true`, `size_of_organism_bytes=1448`, `work_audited_ticks=215405 >= min_simd_lanes=215112`, `audited_leg_oct_budget_fallbacks=2551 <= 42109`, readable inherited ACLs without `/reset`).
+scratch/wave2b2_review/prompt_sol62_r9.md-28-  - `scratch/wave2b2_fix/performance_r2b.json.telemetry.json`: `bab90c488bae298d7ecd64c4e3c2d8fc0de95c4de1315a7e62c305a9805235fd`.
+scratch/wave2b2_review/prompt_sol62_r9.md:29:- **Unchanged `12fbab21...` Core Evidence & Exact 17-File Commit Scope:** Same as R7/R8 (`artifacts/performance.json` `4dc40689...`, `provenance.json` `4bbd214d...`, 15 tracked modifications + `scripts/bench_ac_r2b.py` + `verification/src/bench_r2b.rs`, zero frozen-file diffs).
+scratch/wave2b2_review/prompt_sol62_r9.md-30-
+scratch/wave2b2_review/prompt_sol62_r9.md-31----
+--
+scratch/wave2b2_review/prompt_sol62_r9.md-35-Begin with:
+scratch/wave2b2_review/prompt_sol62_r9.md-36-- **VERDICT:** `APPROVE_WAVE2B2_COMMIT` or `REJECT`
+scratch/wave2b2_review/prompt_sol62_r9.md:37:State concisely whether `_save_unique_contended_bytes`, `CASE_AJ_OK`, the updated SHA-256s, and the 17-file commit scope pass independent inspection with zero blocking defects.
+--
+scratch/wave2b2_review/prompt_sol62_r8.md-1-# REJECT-BY-DEFAULT ROUND 8 DELTA VERIFICATION REVIEW (`gpt-6.2-sol`, `xhigh`)
+scratch/wave2b2_review/prompt_sol62_r8.md-2-
+scratch/wave2b2_review/prompt_sol62_r8.md:3:In `scratch/wave2b2_review/sol62_r7.md`, you already PASSED **Sol R6 #1**, **Sol R6 #2**, **all 16 refreshed SHA-256 values** (bound to `target/release/verification.exe` `12fbab21cacd9e5c578cfe075e9c022d304010268fb1dff6715257ea6c679958`), inherited ACLs, **551 passed / 0 failed / 3 ignored** tests, static/disasm/cap-63 checks, Seed-24 provenance, AC control (`402.44 TPS`), and the exact 17-file commit scope — rejecting solely on ONE TOCTOU gap in **Sol R6 #3** (`scripts/bench_ac_r2b.py:521-522`: `is_file()` followed by unguarded `stat()`).
+scratch/wave2b2_review/prompt_sol62_r8.md-4-
+scratch/wave2b2_review/prompt_sol62_r8.md-5-Zero Rust files were modified since R7 (`target/release/verification.exe` remains `12fbab21...`). ONLY `scripts/bench_ac_r2b.py` and `scratch/wave2b2_fix/test_r2b_wrapper.py` were updated, followed by live `static_audit`, live `bench_ac_r2b.py`, and the 40-group wrapper test suite.
+--
+scratch/wave2b2_review/prompt_sol62_r8.md-22-## 2. Updated Verification Evidence SHA-256s (Unchanged `12fbab21...` Binary)
+scratch/wave2b2_review/prompt_sol62_r8.md-23-
+scratch/wave2b2_review/prompt_sol62_r8.md:24:- **`scripts/static_audit.py --with-self-test`:** `finding_count = 0`, `235/235`; `FROZEN_DIFF_LEN = 0` (including restored `artifacts/static_audit.json`).
+scratch/wave2b2_review/prompt_sol62_r8.md-25-- **`scratch/wave2b2_fix/test_r2b_wrapper.log` (`9b424626421d50136aa612b76ecafbc01ba59cf37d529460029341a05bd917a9`):** `WRAPPER_TEST_RC=0`, `40` `CASE_*_OK` groups (`A`–`AI`).
+scratch/wave2b2_review/prompt_sol62_r8.md-26-- **Live Clean AC `saturation-bench-r2b` (`scripts/bench_ac_r2b.py` post-fix):**
+--
+scratch/wave2b2_review/prompt_sol62_r8.md-36-  - `artifacts/performance.json`: `4dc4068946970c4cded45d25ff3a04d5c5e1dc216914c0227e26cffe0a853851`
+scratch/wave2b2_review/prompt_sol62_r8.md-37-  - `scratch/wave2b2_fix/perf_refresh_telemetry.json`: `76f745a197698941cb2c661abbebde231844c6b9b74dfc5f82a5f655c12a788f`
+scratch/wave2b2_review/prompt_sol62_r8.md:38:  - `scratch/wave2b2_fix/arm_16384_2048/provenance.json`: `4bbd214dd782325ddb2bebb7880f7ce3d74d6ee3961a4cbbe45a1616c176aae7`
+scratch/wave2b2_review/prompt_sol62_r8.md:39:- **Exact 17-File Commit Scope:** 15 modified tracked files (`Cargo.lock`, `artifacts/performance.json`, `sim-life/src/land.rs`, `sim-life/src/lib.rs`, `sim-life/src/mechanics.rs`, `sim-life/src/mechanics/legged_oct_avx2.rs`, `sim-life/src/mechanics/proto3_simd.rs`, `sim-life/src/organism_wire.rs`, `sim-patho/Cargo.toml`, `sim-patho/src/host.rs`, `sim-patho/src/lib.rs`, `sim-patho/src/strain.rs`, `sim-world/src/lib.rs`, `verification/src/main.rs`, `world-server/src/history.rs`) + 2 new files (`scripts/bench_ac_r2b.py`, `verification/src/bench_r2b.rs`).
+scratch/wave2b2_review/prompt_sol62_r8.md-40-
+scratch/wave2b2_review/prompt_sol62_r8.md-41----
+--
+scratch/wave2b2_review/prompt_sol62_r8.md-45-Begin with:
+scratch/wave2b2_review/prompt_sol62_r8.md-46-- **VERDICT:** `APPROVE_WAVE2B2_COMMIT` or `REJECT`
+scratch/wave2b2_review/prompt_sol62_r8.md:47:State concisely whether `scripts/bench_ac_r2b.py` TOCTOU handling, `CASE_AI_OK`, the updated SHA-256s, and the 17-file commit scope pass independent inspection with zero blocking defects.
+--
+scratch/wave2b2_review/prompt_sol62_r7.md-1-# REJECT-BY-DEFAULT ROUND 7 SYSTEMS & ENGINEERING VERIFICATION REVIEW (`gpt-6.2-sol`, `xhigh`)
+scratch/wave2b2_review/prompt_sol62_r7.md-2-
+scratch/wave2b2_review/prompt_sol62_r7.md:3:In `scratch/wave2b2_review/sol62_r6.md`, you reviewed Wave 2B2 in `C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution` and returned `REJECT` citing **3 concrete systems defects** (all while noting the 17-file scope and prior evidence checked out). All 3 Sol R6 defects have now been fixed, covered by targeted regressions, rebuilt into `target/release/verification.exe` (`12fbab21cacd9e5c578cfe075e9c022d304010268fb1dff6715257ea6c679958`, `0` compiler warnings), and freshly re-verified end-to-end across all tests, static/disassembly checks, clean AC benchmarks, the expanded wrapper suite, and Seed-24 `16384/2048` 40k pilot + `inspect-world` + `provenance.json`.
+scratch/wave2b2_review/prompt_sol62_r7.md-4-
+scratch/wave2b2_review/prompt_sol62_r7.md:5:**DEFAULT POSTURE REMAINS REJECT.** Independently inspect the 3 post-R6 code fixes, their new regressions, every refreshed SHA-256 hash below, readable ACLs, and the exact 17-file commit scope before deciding whether Wave 2B2 is ready to commit. *(Scope note: do NOT re-run the 35-min 40k Seed-24 pilot; `scratch/wave2b2_fix/arm_16384_2048/provenance.json` directly binds `12fbab21...` to the refreshed Seed-24 artifacts.)*
+scratch/wave2b2_review/prompt_sol62_r7.md-6-
+scratch/wave2b2_review/prompt_sol62_r7.md-7----
+--
+scratch/wave2b2_review/prompt_sol62_r7.md-32-- **Full Release Workspace Tests (`scratch/wave2b2_fix/cargo_test_release.log` `8581ab3411596d7e72275ee7fb8b7111d8e5c9c1504bf57a233d47020c8765e7`):** **17 suites, 551 passed, 0 failed, 3 ignored, 0 warnings** (`--test-threads=1`).
+scratch/wave2b2_review/prompt_sol62_r7.md-33-- **Static / Disasm / Cap-63 / `step0-check`:**
+scratch/wave2b2_review/prompt_sol62_r7.md:34:  - `FROZEN_DIFF=0` across all 6 frozen files vs `7c0d4f9` (`verification/gates.toml`, `sim-world/src/flux.rs`, `verification/src/bench.rs`, `scripts/static_audit.py`, `scripts/bench_ac.py`, `sim-life/src/mechanics/quad_avx2.rs`) and `artifacts/static_audit.json`.
+scratch/wave2b2_review/prompt_sol62_r7.md-35-  - `static_audit.py --with-self-test`: `finding_count = 0`, `235/235`; `SEALED_HITS=0`, `SQRT_HITS=0`.
+scratch/wave2b2_review/prompt_sol62_r7.md-36-  - `scratch/wave2b2_fix/disasm_unwind.log` (`b6db2c13b876d5e0a37c141c1f15cc9b353d0e2fb5f7f9165a219a74c35aaa15`): `FMA_WHOLE_EXE=0`, `FMA_MECHANICS=0`, `AUDITED_OCT_MONOS=4`, `NAMED_MECH_UNWIND_FNS=621`, `MAX_MECH_FRAME_BYTES=48680`, `OVER_65536_FRAMES=0`.
+--
+scratch/wave2b2_review/prompt_sol62_r7.md-42-  - `scratch/wave2b2_fix/performance_r2b.json` (`42beb3e0ed5a2172463d0cb20a5882da6fd9a9e53f4824a60e5741da613b932e`), `scratch/wave2b2_fix/performance_r2b.json.telemetry.json` (`b34dc157e576eded643c1a158e920d027f7dc087afcfc1d3e6731f750d82d19c`): `RC=5` `BENCH_GATE_FAILED` (expected prior to R2B Perf Close; `291.8984 TPS`, `xpbd_core_ms = 12.9452 ms`), `size_of_organism_bytes = 1448`, `work_closure_ok = true`, `diag_hash_matches_timed = true`, `work_fresh_paid_uj = 40134216`, `work_debited_j_sum = 40.133896 J`, `work_audited_ticks = 215405 >= min_simd_lanes = 215112`, `audited_leg_oct_budget_fallbacks = 2551 <= funded_audited_ticks = 42109`, all 6 `timed==diag` counters (`21137, 0, 1, 16320, 2551, 0`), readable inherited ACLs without `/reset`.
+scratch/wave2b2_review/prompt_sol62_r7.md-43-- **Expanded Wrapper Suite (`scratch/wave2b2_fix/test_r2b_wrapper.log` `bdd2ff0ad5f234c21c9d91f524a55589e77ca63401d2f18c8e40827f568ec483`):** `WRAPPER_TEST_RC=0`, `39` `CASE_*_OK` groups (`A`–`AH`, `42` sub-cases including missing-payload Cases `AG` and `AH`).
+scratch/wave2b2_review/prompt_sol62_r7.md:44:- **Fresh Seed-24 `16384/2048` 40k Pilot + `inspect-world` + `provenance.json` (`scratch/wave2b2_fix/arm_16384_2048/`):**
+scratch/wave2b2_review/prompt_sol62_r7.md:45:  - `provenance.json` (`4bbd214dd782325ddb2bebb7880f7ce3d74d6ee3961a4cbbe45a1616c176aae7`), `pilot_20261224_40000.json` (`2d86237180da58be1ec2056147394611e360fb09ce0e18a95f3ccd8200fade65`), `pilot_20261224_40000.gnsz` (`b217a299c695a68751ab1d32ee6c2b51e3fd00df8a5f2237617b3fcc1fa0ed6c`), `inspect_ckpt.log` (`ff56aedd72b4bfe23f13dea066450a913ac67cbb7615d9392dc61fe47c620e77`), `pilot.log` (`af0bf0a00675424b4400c4fe856f13f06b7e4a53ad1a515d2929b548de972584`).
+scratch/wave2b2_review/prompt_sol62_r7.md-46-  - `enable_f2_same_layer_par=false`, exact `0` drift across all 8 elemental invariants, `0` work violations (`4,529,052` audited ticks), `0` capacity refusals (`10,678` active strains, `14,393` peak arena occupancy). *(Note: Fixing Sol R6 #1 genuinely altered trajectories when 3-node organisms branched at the root, yielding fresh deterministic outputs bound to `12fbab21...`.)*
+scratch/wave2b2_review/prompt_sol62_r7.md-47-
+scratch/wave2b2_review/prompt_sol62_r7.md-48----
+scratch/wave2b2_review/prompt_sol62_r7.md-49-
+scratch/wave2b2_review/prompt_sol62_r7.md:50:## 3. Exact 17-File Commit Scope
+scratch/wave2b2_review/prompt_sol62_r7.md-51-
+scratch/wave2b2_review/prompt_sol62_r7.md:52:15 modified tracked files (`Cargo.lock`, `artifacts/performance.json`, `sim-life/src/land.rs`, `sim-life/src/lib.rs`, `sim-life/src/mechanics.rs`, `sim-life/src/mechanics/legged_oct_avx2.rs`, `sim-life/src/mechanics/proto3_simd.rs`, `sim-life/src/organism_wire.rs`, `sim-patho/Cargo.toml`, `sim-patho/src/host.rs`, `sim-patho/src/lib.rs`, `sim-patho/src/strain.rs`, `sim-world/src/lib.rs`, `verification/src/main.rs`, `world-server/src/history.rs`) + 2 new files (`scripts/bench_ac_r2b.py`, `verification/src/bench_r2b.rs`).
+scratch/wave2b2_review/prompt_sol62_r7.md-53-
+scratch/wave2b2_review/prompt_sol62_r7.md-54----
+--
+scratch/wave2b2_review/prompt_sol62_r7.md-58-Begin with:
+scratch/wave2b2_review/prompt_sol62_r7.md-59-- **VERDICT:** `APPROVE_WAVE2B2_COMMIT` or `REJECT`
+scratch/wave2b2_review/prompt_sol62_r7.md:60:State clearly whether Sol R6 #1–#3, the refreshed `12fbab21...` verification evidence, and the exact 17-file commit scope pass independent systems inspection with zero blocking defects.
+
+ succeeded in 91ms:
+arm_16384_2048.log
+bad_cap63.log
+cargo_build.log
+cargo_build_release.log
+cargo_test_others.log
+cargo_test_release.log
+disasm_audit.py
+disasm_unwind.log
+exe_sha256.txt
+inspect_ckpt.log
+performance_r2b.json
+performance_r2b.json.telemetry.json
+perf_refresh_telemetry.json
+run_step2_part1.ps1
+run_step2_part2.ps1
+run_step4_checks.py
+run_wrapper_verify.ps1
+static_audit.json
+stdout.json
+step0_check.json
+test_r2b_wrapper.log
+test_r2b_wrapper.py
+
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "
+@'
+from pathlib import Path
+import re
+import subprocess
+
+def git(*args):
+    result = subprocess.run([\"git\", \"-c\", \"core.excludesFile=NUL\", *args], capture_output=True, text=True, check=True)
+    return result.stdout
+
+prior = Path(\"scratch/wave2b2_review/prompt_sol62_r7.md\").read_text(encoding=\"utf-8\")
+scope_line = next(line for line in prior.splitlines() if line.startswith(\"15 modified tracked files\"))
+paths = re.findall(r\"\\x60(["'^'"\\x60]+)\\x60\", scope_line)
+assert len(paths) == 17
+tracked = git(\"diff\", \"--name-only\", \"HEAD\", \"--\").splitlines()
+assert sorted(tracked) == sorted(paths[:15]), (tracked, paths[:15])
+new = git(\"ls-files\", \"--others\", \"--exclude-standard\", \"--\", \"scripts\", \"verification/src\").splitlines()
+assert sorted(new) == sorted(paths[15:]), (new, paths[15:])
+assert not git(\"diff\", \"--cached\", \"--name-only\")
+frozen = [\"verification/gates.toml\", \"sim-world/src/flux.rs\", \"verification/src/bench.rs\", \"scripts/static_audit.py\", \"scripts/bench_ac.py\", \"sim-life/src/mechanics/quad_avx2.rs\", \"artifacts/static_audit.json\"]
+assert not git(\"diff\", \"--name-only\", \"7c0d4f9\", \"--\", *frozen)
+print(f\"SCOPE={len(tracked)} tracked + {len(new)} new; index empty; all {len(frozen)} frozen paths match 7c0d4f9\")
+'@ | python -B -
+exit "'$LASTEXITCODE' in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "
+@'
+import hashlib
+import json
+import re
+from pathlib import Path
+
+base = Path(\"scratch/wave2b2_fix\")
+log = (base / \"test_r2b_wrapper.log\").read_text(encoding=\"utf-8-sig\")
+markers = re.findall(r\"(?m)"'^CASE_([A-Z0-9]+)_OK:", log)
+assert len(markers) == len(set(markers)) == 42 and markers[0] == "A" and markers[-1] == "AK"
+print("Wrapper markers", len(markers), markers[0], markers[-1], "last line", repr(log.splitlines()[-1]), "embedded RC", re.findall(r"WRAPPER_TEST_RC=.*", log))
+
+perf_path = base / "performance_r2b.json"
+perf = json.loads(perf_path.read_bytes())
+tel = json.loads((base / "performance_r2b.json.telemetry.json").read_bytes())
+diag = perf["r2b_work_diagnostics"]
+print("Live evidence", tel["final_verdict"], tel["exit_code"], perf["measured_8thread_saturated_tps"], perf["xpbd_core_ms"], perf["size_of_organism_bytes"])
+print("Audit evidence", {key: diag.get(key, perf.get(key)) for key in ("work_closure_ok", "diag_hash_matches_timed", "work_audited_ticks", "min_simd_lanes", "audited_leg_oct_budget_fallbacks")})
+print("Telemetry last attempt", tel["attempts"][-1]["checks"])
+assert (tel["final_verdict"], tel["exit_code"]) == ("BENCH_GATE_FAILED", 5)
+assert tel["exe_sha256"].lower() == "12fbab21cacd9e5c578cfe075e9c022d304010268fb1dff6715257ea6c679958"
+assert tel["payload_sha256"].lower() == hashlib.sha256(perf_path.read_bytes()).hexdigest()
+assert diag["work_closure_ok"] and diag["diag_hash_matches_timed"]
+for path in (base / "static_audit.json", Path("artifacts/static_audit.json")):
+    audit = json.loads(path.read_bytes())
+    print(path, {key: audit[key] for key in audit if key in {"finding_count", "self_test", "self_tests", "self_test_summary"}})
+assert hashlib.sha256((base / "arm_16384_2048" / "provenance.json").read_bytes()).hexdigest() == "4bbd214dd782325ddb2bebb7880f7ce3d74d6ee3961a4cbbe45a1616c176aae7"
+assert hashlib.sha256(Path("artifacts/performance.json").read_bytes()).hexdigest() == "4dc4068946970c4cded45d25ff3a04d5c5e1dc216914c0227e26cffe0a853851"
+print("Prior provenance and control hashes match")
+'"'@ | python -B -
+exit "'$LASTEXITCODE' in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ exited 1 in 169ms:
+Wrapper markers 42 A AK last line 'ERROR: invalid R2B JSON output: simulated TOCTOU vanish before read_bytes: C:\\Users\\George\\.gemini\\antigravity\\scratch\\evolution\\Evolution\\scratch\\wave2b2_fix\\test_r2b_case_ai3_toctou_read_rc0_d97qdpmq\\.performance_r2b_a1_dgakhdaa\\performance.json' embedded RC []
+Traceback (most recent call last):
+  File "<stdin>", line 16, in <module>
+KeyError: 'size_of_organism_bytes'
+
+ succeeded in 288ms:
+SCOPE=15 tracked + 2 new; index empty; all 7 frozen paths match 7c0d4f9
+
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "rg -n 'WRAPPER_TEST_RC=0|FROZEN_DIFF_LEN=0|235/235|235 passed' scratch/wave2b2_fix/static_audit.json scratch/wave2b2_fix/stdout.json scratch/wave2b2_fix/test_r2b_wrapper.log; rg -n 'def main|--with-self-test|write_text\\(|git diff|TemporaryDirectory' scripts/static_audit.py" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ succeeded in 26ms:
+5771:def main() -> int:
+5775:        if arg == "--with-self-test":
+5791:    out_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+
+codex
+Case AK passed independently. I also confirmed that both helpers remove partial files after a real partial write, and that a failed promotion preserves the original output. The four updated hashes and the 17-file scope match.
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "
+@'
+import hashlib
+import json
+from pathlib import Path
+
+base = Path(\"scratch/wave2b2_fix\")
+perf_path = base / \"performance_r2b.json\"
+perf = json.loads(perf_path.read_bytes())
+tel = json.loads((base / \"performance_r2b.json.telemetry.json\").read_bytes())
+diag = perf[\"r2b_work_diagnostics\"]
+size = diag.get(\"size_of_organism_bytes\", perf.get(\"size_of_organism_bytes\"))
+assert (tel[\"final_verdict\"], tel[\"exit_code\"]) == (\"BENCH_GATE_FAILED\", 5)
+assert tel[\"exe_sha256\"].lower() == \"12fbab21cacd9e5c578cfe075e9c022d304010268fb1dff6715257ea6c679958\"
+assert tel[\"payload_sha256\"].lower() == hashlib.sha256(perf_path.read_bytes()).hexdigest()
+assert all(tel[\"attempts\"][-1][\"checks\"].values())
+assert round(perf[\"measured_8thread_saturated_tps\"], 4) == 306.8926
+assert round(perf[\"xpbd_core_ms\"], 4) == 12.5959
+assert size == 1448
+assert diag[\"work_closure_ok\"] is diag[\"diag_hash_matches_timed\"] is True
+assert diag[\"work_audited_ticks\"] == 215405
+assert diag[\"audited_leg_oct_budget_fallbacks\"] == 2551
+assert diag[\"work_funded_audited_ticks\"] == 42109
+print(\"Live payload and telemetry agree on the hashes and reported pre-Perf Close benchmark outcome\")
+
+for path in (base / \"static_audit.json\", Path(\"artifacts/static_audit.json\")):
+    audit = json.loads(path.read_bytes())
+    assert audit[\"finding_count\"] == 0
+    print(f\"{path}: finding_count=0\")
+
+for path, digest in (
+    (base / \"arm_16384_2048\" / \"provenance.json\", \"4bbd214dd782325ddb2bebb7880f7ce3d74d6ee3961a4cbbe45a1616c176aae7\"),
+    (Path(\"artifacts/performance.json\"), \"4dc4068946970c4cded45d25ff3a04d5c5e1dc216914c0227e26cffe0a853851\"),
+):
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
+    print(f\"{path}: prior digest matches\")
+'@ | python -B -
+exit "'$LASTEXITCODE' in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ succeeded in 101ms:
+Live payload and telemetry agree on the hashes and reported pre-Perf Close benchmark outcome
+scratch\wave2b2_fix\static_audit.json: finding_count=0
+artifacts\static_audit.json: finding_count=0
+scratch\wave2b2_fix\arm_16384_2048\provenance.json: prior digest matches
+artifacts\performance.json: prior digest matches
+
+codex
+**VERDICT:** `APPROVE_WAVE2B2_COMMIT`
+
+- Both exclusive-create helpers passed. An open failure preserves the existing file, and a failure after creation removes the partial file. A failed promotion also preserves the original output.
+- `CASE_AK_OK` passed in an independent run. The supplied wrapper log contains 42 distinct passing case markers.
+- All four updated SHA-256s matched. The executable and Seed-24 provenance hashes also matched the prior review.
+- The proposed commit contains exactly 17 files, with 15 tracked modifications and two new files. The index is empty, and all seven frozen paths match the baseline.
+
+No blocking defects in the Round 10 delta.
+tokens used
+45 854
+**VERDICT:** `APPROVE_WAVE2B2_COMMIT`
+
+- Both exclusive-create helpers passed. An open failure preserves the existing file, and a failure after creation removes the partial file. A failed promotion also preserves the original output.
+- `CASE_AK_OK` passed in an independent run. The supplied wrapper log contains 42 distinct passing case markers.
+- All four updated SHA-256s matched. The executable and Seed-24 provenance hashes also matched the prior review.
+- The proposed commit contains exactly 17 files, with 15 tracked modifications and two new files. The index is empty, and all seven frozen paths match the baseline.
+
+No blocking defects in the Round 10 delta.

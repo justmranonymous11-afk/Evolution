@@ -1,0 +1,35 @@
+{
+  "ok": true,
+  "finding_count": 0,
+  "findings": [],
+  "checked_crates": [
+    "protocol",
+    "sim-world",
+    "sim-geo",
+    "sim-life",
+    "sim-patho"
+  ],
+  "checks": [
+    "banned_body_plan_enum",
+    "banned_species_strain_shortcut",
+    "banned_controller_flags",
+    "banned_hashmap_in_sim",
+    "banned_thread_count_dep",
+    "banned_magic_propulsion",
+    "banned_direct_propulsion",
+    "banned_std_transcendental",
+    "banned_geo_mortality_shortcut",
+    "banned_direct_sea_write",
+    "banned_recursion_in_sim",
+    "local_sensory_input_purity",
+    "death_cause_subset",
+    "controller_omniscience_arg",
+    "banned_ulimit_v"
+  ],
+  "self_test": {
+    "ok": true,
+    "passed": 116,
+    "total": 116,
+    "failed_cases": []
+  }
+}

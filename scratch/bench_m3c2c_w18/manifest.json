@@ -1,0 +1,630 @@
+{
+  "milestone": "M3C-2c-w18",
+  "utc_start": "2026-12-11T02:54:40Z",
+  "utc_end": "2026-12-11T03:06:24Z",
+  "git_head": "3721de77fee046291cb1fb0fa936d542f074d836",
+  "git_status_short": "M scripts/static_audit.py\n M sim-geo/src/lib.rs\n M sim-geo/src/tests.rs\n M sim-life/src/brain.rs\n M sim-life/src/lib.rs\n M sim-life/src/mechanics.rs\n M sim-life/src/mechanics/proto3_simd.rs\n M sim-life/src/mechanics/quad_avx2.rs\n M sim-life/src/senses.rs\n M sim-life/src/simd4.rs\n M sim-life/src/simd4_math.rs\n M sim-patho/src/lib.rs\n M sim-patho/src/strain.rs\n M sim-world/src/lib.rs\n M sim-world/src/ocean_chem.rs\n M verification/src/main.rs",
+  "git_untracked_summary": {
+    "pre_run": {
+      "untracked_total": 330,
+      "by_prefix": {
+        "scratch/ac_ab_A1.json": 1,
+        "scratch/ac_ab_A2.json": 1,
+        "scratch/ac_ab_A3.json": 1,
+        "scratch/ac_ab_B1.json": 1,
+        "scratch/ac_ab_B2.json": 1,
+        "scratch/ac_ab_B3.json": 1,
+        "scratch/ac_ab_c_C1.json": 1,
+        "scratch/ac_w4a_1.json": 1,
+        "scratch/ac_w4c_1.json": 1,
+        "scratch/ac_w4d_1.json": 1,
+        "scratch/astra_step1l_diag.md": 1,
+        "scratch/bench_m3c2b": 2,
+        "scratch/bench_m3c2b_r2": 4,
+        "scratch/bench_m3c2c_w1": 4,
+        "scratch/bench_m3c2c_w10": 2,
+        "scratch/bench_m3c2c_w11": 2,
+        "scratch/bench_m3c2c_w12": 4,
+        "scratch/bench_m3c2c_w15_r3": 7,
+        "scratch/bench_m3c2c_w17_r2": 10,
+        "scratch/bench_m3c2c_w2": 2,
+        "scratch/bench_m3c2c_w3": 2,
+        "scratch/bench_m3c2c_w4": 2,
+        "scratch/bench_m3c2c_w5": 2,
+        "scratch/bench_m3c2c_w6": 2,
+        "scratch/bench_m3c2c_w7": 2,
+        "scratch/bench_m3c2c_w8": 3,
+        "scratch/bench_m3c2c_w9": 2,
+        "scratch/bench_step1m": 1,
+        "scratch/bench_step1n": 1,
+        "scratch/bench_step1n_cool2": 1,
+        "scratch/bench_step1o": 1,
+        "scratch/bench_step1p": 1,
+        "scratch/bench_step1q": 1,
+        "scratch/bench_step1r": 1,
+        "scratch/bench_step1rc": 1,
+        "scratch/bench_step1rd1": 1,
+        "scratch/cal_step1l": 1,
+        "scratch/cal_step1m": 1,
+        "scratch/cal_step1n": 1,
+        "scratch/cal_step1o": 1,
+        "scratch/cal_step1p": 1,
+        "scratch/cal_step1q": 1,
+        "scratch/ckpts_step1l": 15,
+        "scratch/ckpts_step1l_40k": 10,
+        "scratch/ckpts_step1m": 15,
+        "scratch/ckpts_step1m_40k": 6,
+        "scratch/ckpts_step1n": 15,
+        "scratch/ckpts_step1o": 15,
+        "scratch/ckpts_step1p": 15,
+        "scratch/ckpts_step1q": 6,
+        "scratch/diag_ecol_20261126.json": 1,
+        "scratch/diag_ecol_20261127.json": 1,
+        "scratch/diag_ecol_20261128.json": 1,
+        "scratch/dissect_1r_20261126.json": 1,
+        "scratch/dissect_1r_20261127.json": 1,
+        "scratch/dissect_1r_20261128.json": 1,
+        "scratch/dissect_1rc_20261126.json": 1,
+        "scratch/dissect_1rc_20261127.json": 1,
+        "scratch/dissect_1rc_20261128.json": 1,
+        "scratch/dissect_20261126.json": 1,
+        "scratch/dissect_20261127.json": 1,
+        "scratch/dissect_20261128.json": 1,
+        "scratch/inspect_cohort_20261126.json": 1,
+        "scratch/inspect_cohort_20261127.json": 1,
+        "scratch/inspect_cohort_20261128.json": 1,
+        "scratch/inspect_world_20261126.json": 1,
+        "scratch/inspect_world_20261127.json": 1,
+        "scratch/inspect_world_20261128.json": 1,
+        "scratch/mech_step1n": 2,
+        "scratch/mech_step1o": 2,
+        "scratch/mech_step1p": 2,
+        "scratch/mech_step1q": 2,
+        "scratch/mech_step1r": 2,
+        "scratch/mech_step1rc": 2,
+        "scratch/mech_step1rd1": 2,
+        "scratch/pilot_step1m_200k.json": 1,
+        "scratch/pilot_step1m_40k.json": 1,
+        "scratch/pilot_step1n_200k.json": 1,
+        "scratch/pilot_step1n_40k.json": 1,
+        "scratch/pilot_step1o_200k.json": 1,
+        "scratch/pilot_step1o_40k.json": 1,
+        "scratch/pilot_step1p_200k.json": 1,
+        "scratch/pilot_step1p_40k.json": 1,
+        "scratch/pilot_step1q_200k.json": 1,
+        "scratch/pilot_step1q_40k.json": 1,
+        "scratch/profile_8t_c.json": 1,
+        "scratch/profile_8t_w4a.json": 1,
+        "scratch/profile_8t_w4b.json": 1,
+        "scratch/profile_8t_w4c.json": 1,
+        "scratch/profile_8t_w4d.json": 1,
+        "scratch/profile_8t_w4h_batt_diag.json": 1,
+        "scratch/profile_8t_w4i.json": 1,
+        "scratch/profile_8t_w4j.json": 1,
+        "scratch/profile_8t_w4k.json": 1,
+        "scratch/profile_8t_w4k_probe2.json": 1,
+        "scratch/sol_step1l_diag.md": 1,
+        "scratch/step0a_asm_fma_check_v18.txt": 1,
+        "scratch/step0a_asm_fma_check_v19.txt": 1,
+        "scratch/step0a_asm_fma_check_v20.txt": 1,
+        "scratch/step0a_asm_fma_check_v21.txt": 1,
+        "scratch/step0a_final_bench_v18_performance.json": 1,
+        "scratch/step0a_final_bench_v19_performance.json": 1,
+        "scratch/step0a_final_bench_v20_performance.json": 1,
+        "scratch/step0a_final_bench_v21_performance.json": 1,
+        "scratch/w17_evidence": 13,
+        "verification/report": 81
+      },
+      "tracked_changes": [
+        " M scripts/static_audit.py",
+        " M sim-geo/src/lib.rs",
+        " M sim-geo/src/tests.rs",
+        " M sim-life/src/brain.rs",
+        " M sim-life/src/lib.rs",
+        " M sim-life/src/mechanics.rs",
+        " M sim-life/src/mechanics/proto3_simd.rs",
+        " M sim-life/src/mechanics/quad_avx2.rs",
+        " M sim-life/src/senses.rs",
+        " M sim-life/src/simd4.rs",
+        " M sim-life/src/simd4_math.rs",
+        " M sim-patho/src/lib.rs",
+        " M sim-patho/src/strain.rs",
+        " M sim-world/src/lib.rs",
+        " M sim-world/src/ocean_chem.rs",
+        " M verification/src/main.rs"
+      ]
+    },
+    "pre_mirror": {
+      "untracked_total": 330,
+      "by_prefix": {
+        "scratch/ac_ab_A1.json": 1,
+        "scratch/ac_ab_A2.json": 1,
+        "scratch/ac_ab_A3.json": 1,
+        "scratch/ac_ab_B1.json": 1,
+        "scratch/ac_ab_B2.json": 1,
+        "scratch/ac_ab_B3.json": 1,
+        "scratch/ac_ab_c_C1.json": 1,
+        "scratch/ac_w4a_1.json": 1,
+        "scratch/ac_w4c_1.json": 1,
+        "scratch/ac_w4d_1.json": 1,
+        "scratch/astra_step1l_diag.md": 1,
+        "scratch/bench_m3c2b": 2,
+        "scratch/bench_m3c2b_r2": 4,
+        "scratch/bench_m3c2c_w1": 4,
+        "scratch/bench_m3c2c_w10": 2,
+        "scratch/bench_m3c2c_w11": 2,
+        "scratch/bench_m3c2c_w12": 4,
+        "scratch/bench_m3c2c_w15_r3": 7,
+        "scratch/bench_m3c2c_w17_r2": 10,
+        "scratch/bench_m3c2c_w2": 2,
+        "scratch/bench_m3c2c_w3": 2,
+        "scratch/bench_m3c2c_w4": 2,
+        "scratch/bench_m3c2c_w5": 2,
+        "scratch/bench_m3c2c_w6": 2,
+        "scratch/bench_m3c2c_w7": 2,
+        "scratch/bench_m3c2c_w8": 3,
+        "scratch/bench_m3c2c_w9": 2,
+        "scratch/bench_step1m": 1,
+        "scratch/bench_step1n": 1,
+        "scratch/bench_step1n_cool2": 1,
+        "scratch/bench_step1o": 1,
+        "scratch/bench_step1p": 1,
+        "scratch/bench_step1q": 1,
+        "scratch/bench_step1r": 1,
+        "scratch/bench_step1rc": 1,
+        "scratch/bench_step1rd1": 1,
+        "scratch/cal_step1l": 1,
+        "scratch/cal_step1m": 1,
+        "scratch/cal_step1n": 1,
+        "scratch/cal_step1o": 1,
+        "scratch/cal_step1p": 1,
+        "scratch/cal_step1q": 1,
+        "scratch/ckpts_step1l": 15,
+        "scratch/ckpts_step1l_40k": 10,
+        "scratch/ckpts_step1m": 15,
+        "scratch/ckpts_step1m_40k": 6,
+        "scratch/ckpts_step1n": 15,
+        "scratch/ckpts_step1o": 15,
+        "scratch/ckpts_step1p": 15,
+        "scratch/ckpts_step1q": 6,
+        "scratch/diag_ecol_20261126.json": 1,
+        "scratch/diag_ecol_20261127.json": 1,
+        "scratch/diag_ecol_20261128.json": 1,
+        "scratch/dissect_1r_20261126.json": 1,
+        "scratch/dissect_1r_20261127.json": 1,
+        "scratch/dissect_1r_20261128.json": 1,
+        "scratch/dissect_1rc_20261126.json": 1,
+        "scratch/dissect_1rc_20261127.json": 1,
+        "scratch/dissect_1rc_20261128.json": 1,
+        "scratch/dissect_20261126.json": 1,
+        "scratch/dissect_20261127.json": 1,
+        "scratch/dissect_20261128.json": 1,
+        "scratch/inspect_cohort_20261126.json": 1,
+        "scratch/inspect_cohort_20261127.json": 1,
+        "scratch/inspect_cohort_20261128.json": 1,
+        "scratch/inspect_world_20261126.json": 1,
+        "scratch/inspect_world_20261127.json": 1,
+        "scratch/inspect_world_20261128.json": 1,
+        "scratch/mech_step1n": 2,
+        "scratch/mech_step1o": 2,
+        "scratch/mech_step1p": 2,
+        "scratch/mech_step1q": 2,
+        "scratch/mech_step1r": 2,
+        "scratch/mech_step1rc": 2,
+        "scratch/mech_step1rd1": 2,
+        "scratch/pilot_step1m_200k.json": 1,
+        "scratch/pilot_step1m_40k.json": 1,
+        "scratch/pilot_step1n_200k.json": 1,
+        "scratch/pilot_step1n_40k.json": 1,
+        "scratch/pilot_step1o_200k.json": 1,
+        "scratch/pilot_step1o_40k.json": 1,
+        "scratch/pilot_step1p_200k.json": 1,
+        "scratch/pilot_step1p_40k.json": 1,
+        "scratch/pilot_step1q_200k.json": 1,
+        "scratch/pilot_step1q_40k.json": 1,
+        "scratch/profile_8t_c.json": 1,
+        "scratch/profile_8t_w4a.json": 1,
+        "scratch/profile_8t_w4b.json": 1,
+        "scratch/profile_8t_w4c.json": 1,
+        "scratch/profile_8t_w4d.json": 1,
+        "scratch/profile_8t_w4h_batt_diag.json": 1,
+        "scratch/profile_8t_w4i.json": 1,
+        "scratch/profile_8t_w4j.json": 1,
+        "scratch/profile_8t_w4k.json": 1,
+        "scratch/profile_8t_w4k_probe2.json": 1,
+        "scratch/sol_step1l_diag.md": 1,
+        "scratch/step0a_asm_fma_check_v18.txt": 1,
+        "scratch/step0a_asm_fma_check_v19.txt": 1,
+        "scratch/step0a_asm_fma_check_v20.txt": 1,
+        "scratch/step0a_asm_fma_check_v21.txt": 1,
+        "scratch/step0a_final_bench_v18_performance.json": 1,
+        "scratch/step0a_final_bench_v19_performance.json": 1,
+        "scratch/step0a_final_bench_v20_performance.json": 1,
+        "scratch/step0a_final_bench_v21_performance.json": 1,
+        "scratch/w17_evidence": 13,
+        "verification/report": 81
+      },
+      "tracked_changes": [
+        " M scripts/static_audit.py",
+        " M sim-geo/src/lib.rs",
+        " M sim-geo/src/tests.rs",
+        " M sim-life/src/brain.rs",
+        " M sim-life/src/lib.rs",
+        " M sim-life/src/mechanics.rs",
+        " M sim-life/src/mechanics/proto3_simd.rs",
+        " M sim-life/src/mechanics/quad_avx2.rs",
+        " M sim-life/src/senses.rs",
+        " M sim-life/src/simd4.rs",
+        " M sim-life/src/simd4_math.rs",
+        " M sim-patho/src/lib.rs",
+        " M sim-patho/src/strain.rs",
+        " M sim-world/src/lib.rs",
+        " M sim-world/src/ocean_chem.rs",
+        " M verification/src/main.rs"
+      ]
+    }
+  },
+  "exe_path": "target/release/verification.exe",
+  "exe_bytes": 11746304,
+  "exe_sha256_before": "4C09370999A72F398F00874EB36BF8B1F16EC0736847B8FE88FB28831357C61C",
+  "exe_sha256_after": "4C09370999A72F398F00874EB36BF8B1F16EC0736847B8FE88FB28831357C61C",
+  "av_prime": {
+    "ran": true,
+    "rc": 0,
+    "duration_s": 0.261
+  },
+  "batch_rerun_policy": {
+    "max_attempts": 1,
+    "auto_rerun_on_fail": false,
+    "policy": "Hard-ban blind rerun masking; w18_r2 is never auto-launched. Any failure halts for root-cause re-planning."
+  },
+  "utility_max_pct": 5.0,
+  "defender_max_pct": 5.0,
+  "retries": 3,
+  "retry_settle_s": 60,
+  "settle_schedule_s": [
+    60,
+    60,
+    60,
+    60,
+    60,
+    60
+  ],
+  "run_rc": 0,
+  "outer_exit_code": 1,
+  "fail_fast_reason": null,
+  "rep_tps": [
+    408.0706166202061,
+    410.9692838988656,
+    412.23620103728933,
+    401.8961964920742,
+    403.037390534415
+  ],
+  "min_saturated_tps": 401.8961964920742,
+  "median_saturated_tps": 408.0706166202061,
+  "max_saturated_tps": 412.23620103728933,
+  "rep_ok": true,
+  "prof_ok": true,
+  "gate_pass": false,
+  "pdh_stage_summaries": {
+    "rep1.json": {
+      "window_mode": "in_proc_window",
+      "duration_s": 16.776,
+      "sample_count": 8,
+      "utility_pct": {
+        "min": 2.675935254480924,
+        "mean": 27.169109128496146,
+        "median": 7.921226888622618,
+        "max": 96.8276631774624
+      },
+      "perf_pct": {
+        "min": 78.82051700807241,
+        "mean": 112.45823320981543,
+        "median": 110.94276956879673,
+        "max": 145.6203568077814
+      },
+      "msmpeng_pct": {
+        "min": 0.0,
+        "mean": 3.0125160263337203,
+        "median": 1.1645243582594165,
+        "max": 11.675388192024231
+      },
+      "thrm_k": {
+        "min": 333.0,
+        "mean": 343.625,
+        "median": 340.5,
+        "max": 356.0
+      }
+    },
+    "rep2.json": {
+      "window_mode": "in_proc_window",
+      "duration_s": 22.202,
+      "sample_count": 11,
+      "utility_pct": {
+        "min": 1.9842501907911474,
+        "mean": 21.14267755831848,
+        "median": 5.579020770430497,
+        "max": 106.39202237835273
+      },
+      "perf_pct": {
+        "min": 73.44806035696189,
+        "mean": 104.94703459291166,
+        "median": 104.6031568715635,
+        "max": 146.6917596038096
+      },
+      "msmpeng_pct": {
+        "min": 0.0,
+        "mean": 6.7678535269564915,
+        "median": 1.5539792211346743,
+        "max": 51.14291584695421
+      },
+      "thrm_k": {
+        "min": 333.0,
+        "mean": 340.72727272727275,
+        "median": 336.0,
+        "max": 354.0
+      }
+    },
+    "rep3.json": {
+      "window_mode": "in_proc_window",
+      "duration_s": 87.934,
+      "sample_count": 43,
+      "utility_pct": {
+        "min": 1.5856566279823203,
+        "mean": 12.506670652706877,
+        "median": 4.315411045509337,
+        "max": 99.22053396763293
+      },
+      "perf_pct": {
+        "min": 66.21190476190476,
+        "mean": 97.9356786187763,
+        "median": 94.27765597394581,
+        "max": 145.78608886873886
+      },
+      "msmpeng_pct": {
+        "min": 0.0,
+        "mean": 2.8386257752876203,
+        "median": 0.7795398065953009,
+        "max": 13.251284869524543
+      },
+      "thrm_k": {
+        "min": 333.0,
+        "mean": 340.04651162790697,
+        "median": 337.0,
+        "max": 356.0
+      }
+    },
+    "rep4.json": {
+      "window_mode": "in_proc_window",
+      "duration_s": 17.712,
+      "sample_count": 8,
+      "utility_pct": {
+        "min": 3.307058696219533,
+        "mean": 27.51994718243355,
+        "median": 8.335396702044617,
+        "max": 101.81379267603754
+      },
+      "perf_pct": {
+        "min": 84.666911135558,
+        "mean": 116.59622556370802,
+        "median": 118.14119947765008,
+        "max": 144.93341183869975
+      },
+      "msmpeng_pct": {
+        "min": 0.0,
+        "mean": 9.698910833264822,
+        "median": 4.278841174907513,
+        "max": 38.690582902788655
+      },
+      "thrm_k": {
+        "min": 336.0,
+        "mean": 343.125,
+        "median": 340.0,
+        "max": 356.0
+      }
+    },
+    "rep5.json": {
+      "window_mode": "in_proc_window",
+      "duration_s": 16.749,
+      "sample_count": 8,
+      "utility_pct": {
+        "min": 1.8921555801350285,
+        "mean": 26.85656546772252,
+        "median": 7.840057379372277,
+        "max": 96.77673676755171
+      },
+      "perf_pct": {
+        "min": 71.98833036818141,
+        "mean": 111.11048180842353,
+        "median": 110.38331674325272,
+        "max": 145.4403792431661
+      },
+      "msmpeng_pct": {
+        "min": 0.0,
+        "mean": 2.8197146361189165,
+        "median": 1.1648131782001734,
+        "max": 10.900113156877568
+      },
+      "thrm_k": {
+        "min": 334.0,
+        "mean": 344.0,
+        "median": 341.0,
+        "max": 357.0
+      }
+    },
+    "profile_8t.json": {
+      "window_mode": "in_proc_window",
+      "duration_s": 15.872,
+      "sample_count": 7,
+      "utility_pct": {
+        "min": 2.002291799165436,
+        "mean": 11.68845195821105,
+        "median": 5.0994304803973955,
+        "max": 27.77176897998683
+      },
+      "perf_pct": {
+        "min": 73.53652356264926,
+        "mean": 109.95472868087602,
+        "median": 103.766,
+        "max": 139.31790798908156
+      },
+      "msmpeng_pct": {
+        "min": 0.0,
+        "mean": 2.441269582624566,
+        "median": 0.7755373530803426,
+        "max": 6.229578507216568
+      },
+      "thrm_k": {
+        "min": 334.0,
+        "mean": 341.85714285714283,
+        "median": 335.0,
+        "max": 357.0
+      }
+    }
+  },
+  "files": {
+    "rep1.json": {
+      "sha256": "1D54B588BC27C1D21CD31B1184946750E6A7A1A8D7944711AA364EC7E964BBB8",
+      "bytes": 9441,
+      "measured_8thread_saturated_tps": 408.0706166202061,
+      "host_parallel_saturated_tps": 432.16845926542163,
+      "wall_core_ms_per_tick": 13.0992640625,
+      "live_evolved_ticks_per_second": 2631.2563121484545,
+      "max_phase_overrun_factor": 1.232553515625,
+      "cpu_budget_pass": true,
+      "workload_hashes_match": true,
+      "world_audit_passed": true,
+      "passed": true
+    },
+    "rep2.json": {
+      "sha256": "DF8CCDEC231737B2135D60111860400018F22EB9F4BE90B111192FD1E502EE99",
+      "bytes": 9414,
+      "measured_8thread_saturated_tps": 410.9692838988656,
+      "host_parallel_saturated_tps": 426.26824794425477,
+      "wall_core_ms_per_tick": 13.1460171875,
+      "live_evolved_ticks_per_second": 2672.155371221487,
+      "max_phase_overrun_factor": 1.2358595703125,
+      "cpu_budget_pass": true,
+      "workload_hashes_match": true,
+      "world_audit_passed": true,
+      "passed": true
+    },
+    "rep3.json": {
+      "sha256": "6A1484CC839B3442FA34AAD42443CAA00E5F9AB4017E86DA00012E6C7E9CB49D",
+      "bytes": 9463,
+      "measured_8thread_saturated_tps": 412.23620103728933,
+      "host_parallel_saturated_tps": 428.6906581607295,
+      "wall_core_ms_per_tick": 13.2683625,
+      "live_evolved_ticks_per_second": 2652.655001007536,
+      "max_phase_overrun_factor": 1.242756640625,
+      "cpu_budget_pass": true,
+      "workload_hashes_match": true,
+      "world_audit_passed": true,
+      "passed": true
+    },
+    "rep4.json": {
+      "sha256": "2C9500893ABB2E01B8905241A1122A5E8215A786866E527655180284BA4276A3",
+      "bytes": 9473,
+      "measured_8thread_saturated_tps": 401.8961964920742,
+      "host_parallel_saturated_tps": 441.51724642250304,
+      "wall_core_ms_per_tick": 13.3389734375,
+      "live_evolved_ticks_per_second": 2648.1979856432886,
+      "max_phase_overrun_factor": 1.254680078125,
+      "cpu_budget_pass": true,
+      "workload_hashes_match": true,
+      "world_audit_passed": true,
+      "passed": true
+    },
+    "rep5.json": {
+      "sha256": "405FDDB6829A435E2FD2FCC10753E59B0727748DFC8EF9A030DA3B3C54ECB60E",
+      "bytes": 9462,
+      "measured_8thread_saturated_tps": 403.037390534415,
+      "host_parallel_saturated_tps": 428.6065398661006,
+      "wall_core_ms_per_tick": 13.2096890625,
+      "live_evolved_ticks_per_second": 2661.57683417067,
+      "max_phase_overrun_factor": 1.23812109375,
+      "cpu_budget_pass": true,
+      "workload_hashes_match": true,
+      "world_audit_passed": true,
+      "passed": true
+    },
+    "profile_8t.json": {
+      "sha256": "F14150516351EB4BE168373112982D9883957E5F1BA7ACF50761F651D2ECBE9A",
+      "bytes": 17032,
+      "measured_8thread_raw_tps": 406.3301152834724,
+      "measured_8thread_prof_tps": 374.3837292831253,
+      "wall_1core_ms_per_tick": 13.2019625,
+      "wall_8thread_raw_ms_per_tick": 2.461053125,
+      "overall_speedup_1t_to_8t": 5.36435494459308,
+      "ab_epoch_same_vab": {
+        "blocks": [
+          {
+            "block": 0,
+            "epoch_fused": true,
+            "ms_per_tick": 2.259378125
+          },
+          {
+            "block": 1,
+            "epoch_fused": false,
+            "ms_per_tick": 2.3872625
+          },
+          {
+            "block": 2,
+            "epoch_fused": false,
+            "ms_per_tick": 2.36435625
+          },
+          {
+            "block": 3,
+            "epoch_fused": true,
+            "ms_per_tick": 2.264875
+          },
+          {
+            "block": 4,
+            "epoch_fused": true,
+            "ms_per_tick": 2.349090625
+          },
+          {
+            "block": 5,
+            "epoch_fused": false,
+            "ms_per_tick": 2.440565625
+          },
+          {
+            "block": 6,
+            "epoch_fused": false,
+            "ms_per_tick": 2.4384625
+          },
+          {
+            "block": 7,
+            "epoch_fused": true,
+            "ms_per_tick": 2.2866031249999996
+          }
+        ],
+        "delta_median_on_minus_off_ms": -0.13712343750000056,
+        "delta_on_minus_off_ms": -0.1176750000000002,
+        "fused_off_mean_ms": 2.40766171875,
+        "fused_off_median_ms": 2.4128625,
+        "fused_on_mean_ms": 2.28998671875,
+        "fused_on_median_ms": 2.2757390624999996,
+        "hashes_match": true,
+        "ticks_per_block": 32
+      },
+      "workload_hashes_match": true,
+      "world_audit_passed": true
+    }
+  },
+  "contended_files": {
+    "rep3_contended_1_0x7vfjrv.json": {
+      "sha256": "2A0CE630829F1BE14DE13FDB78F97A759068115338748F1F9D88F69999E4AA65",
+      "bytes": 9444,
+      "measured_8thread_saturated_tps": 425.45808207485265,
+      "host_parallel_saturated_tps": 452.8841288879925,
+      "wall_core_ms_per_tick": 13.102698437499999,
+      "live_evolved_ticks_per_second": 2650.205542979948,
+      "max_phase_overrun_factor": 1.235875,
+      "cpu_budget_pass": true,
+      "workload_hashes_match": true,
+      "world_audit_passed": true,
+      "passed": true
+    }
+  }
+}

@@ -1,0 +1,112 @@
+{
+  "exe": "C:\\Users\\George\\.gemini\\antigravity\\scratch\\evolution\\Evolution\\target\\release\\verification.exe",
+  "exe_sha256": "d5dd31cbf9c6b2b234c4c1afe43503c43bef4cfae82e8b94d61cf7775ab284ff",
+  "out": "C:\\Users\\George\\.gemini\\antigravity\\scratch\\evolution\\Evolution\\scratch\\wave2_2h_diag_check.json",
+  "args": {
+    "mode": "saturation-bench",
+    "settle": 15.0,
+    "retry_settle": 30.0,
+    "max_wait": 180.0,
+    "defender_max": 5.0,
+    "utility_max": 12.0,
+    "bg_cpu_max": 5.0,
+    "min_perf_pct": 80.0,
+    "retries": 0,
+    "no_warm": false,
+    "allow_battery": false
+  },
+  "attempts": [
+    {
+      "attempt": 1,
+      "utc_start": "06:29:38.639Z",
+      "pre": {
+        "ac_line_status": 1,
+        "msmpeng_cpu_pct": 0.0,
+        "processor_utility_pct": 5.655157390940394,
+        "processor_perf_pct": 98.76608695652173,
+        "processor_freq_mhz": 2900.0,
+        "wait_rc": 0
+      },
+      "child_rc": 0,
+      "bg_cpu_pct": 4.075942644715879,
+      "in_run_perf": {
+        "count": 33,
+        "min": 120.2994715984148,
+        "mean": 140.63499857599916
+      },
+      "in_run_def": {
+        "count": 33,
+        "max": 7.584910954358981,
+        "mean": 0.2298457864957267
+      },
+      "in_run_util": {
+        "count": 33,
+        "mean": 77.94503891025903
+      },
+      "post_ac": 1,
+      "post_windows": [
+        {
+          "rel_start": 1.0339987000043038,
+          "rel_end": 2.0405758999986574,
+          "utc_start": "06:29:47.027Z",
+          "utc_end": "06:29:48.033Z",
+          "def": 0.0,
+          "util": 1.8560395413131365,
+          "perf": 76.71252135067665,
+          "freq": 2900.0
+        },
+        {
+          "rel_start": 2.0405758999986574,
+          "rel_end": 3.046577100001741,
+          "utc_start": "06:29:48.033Z",
+          "utc_end": "06:29:49.039Z",
+          "def": 0.0,
+          "util": 13.8499044827926,
+          "perf": 116.55770670659963,
+          "freq": 2900.0
+        }
+      ],
+      "payload_sha256": "dd584f3d0b707ab2369192e767a0d292da4e9e2ea309d81282bad288eb4ce952",
+      "summary": {
+        "measured_8thread_saturated_tps": 376.34329565000075,
+        "measured_8thread_tps_pass": false,
+        "host_parallel_saturated_tps": 394.19255813724305,
+        "saturated_ref_8core_tps": 589.3041417115154,
+        "wall_core_ms_per_tick": 13.620653125,
+        "live_evolved_ticks_per_second": 2088.413942406479,
+        "max_phase_overrun_factor": 1.22987734375,
+        "observed_all_phases": true,
+        "seeded_viral_strains_ok": true,
+        "geo_l2_weather_refreshed": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "cpu_budget_pass": true,
+        "passed": false,
+        "wall_derived_8thread_tps": 376.34329565000075,
+        "wall_derived_total_core_ms": 13.620736189460755,
+        "recomp_total_core_ms": 13.575333064460752,
+        "eff_total_core_ms": 13.620736189460755,
+        "eff_ref_8core_tps": 587.3397655399946,
+        "payload_sha256": "dd584f3d0b707ab2369192e767a0d292da4e9e2ea309d81282bad288eb4ce952"
+      },
+      "checks": {
+        "post_ac_ok": true,
+        "post_bg_ok": true,
+        "have_two_windows": true,
+        "post_def_ok": true,
+        "post_util_ok": false,
+        "post_perf_ok": true,
+        "in_run_perf_ok": true,
+        "in_run_def_ok": false
+      },
+      "outcome": "POST_CONTENDED",
+      "reasons": [
+        "InRunDefMax=7.58% > 5%",
+        "Utility=13.8499% > 12%"
+      ],
+      "contended_path": "C:\\Users\\George\\.gemini\\antigravity\\scratch\\evolution\\Evolution\\scratch\\wave2_2h_diag_check_contended_1_af0uet09.json"
+    }
+  ],
+  "final_verdict": "EXHAUSTED_RETRIES_CONTENDED",
+  "exit_code": 4
+}

@@ -1,0 +1,8 @@
+{
+  "line_count": 3753168,
+  "fma_count": 0,
+  "fma_samples": [],
+  "total_zmm_insns": 1015,
+  "non_blake3_zmm_count": 0,
+  "non_blake3_zmm_samples": []
+}

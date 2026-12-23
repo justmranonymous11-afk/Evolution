@@ -1,0 +1,34 @@
+[AC_CHECK] rc=4 info={"ac_line_status": 1, "msmpeng_cpu_pct": 13.920738162917926, "processor_utility_pct": 13.157257716192566, "ready": false}
+[AV_PRIME] {"ran": true, "rc": 0, "duration_s": 0.009}
+[QUIET initial 11.0s streak=0/4] MsMpEng=5.15% Utility=13.20% Perf=114.57% ThrmK=359.0
+[QUIET initial 21.0s streak=0/4] MsMpEng=0.47% Utility=12.74% Perf=112.94% ThrmK=357.0
+[QUIET initial 31.0s streak=0/4] MsMpEng=0.00% Utility=11.24% Perf=110.28% ThrmK=354.0
+[QUIET initial 41.0s streak=0/4] MsMpEng=1.41% Utility=10.21% Perf=106.80% ThrmK=351.0
+[QUIET initial 51.0s streak=0/4] MsMpEng=0.00% Utility=9.66% Perf=105.22% ThrmK=348.0
+[QUIET initial 61.0s streak=0/4] MsMpEng=2.50% Utility=11.88% Perf=111.49% ThrmK=354.0
+[QUIET initial 71.0s streak=0/4] MsMpEng=1.09% Utility=11.53% Perf=110.77% ThrmK=355.0
+[QUIET initial 81.0s streak=0/4] MsMpEng=0.47% Utility=8.27% Perf=99.76% ThrmK=339.0
+[QUIET initial 91.0s streak=0/4] MsMpEng=0.00% Utility=6.45% Perf=91.70% ThrmK=329.0
+[QUIET initial 101.0s streak=0/4] MsMpEng=0.00% Utility=6.56% Perf=92.41% ThrmK=325.0
+[QUIET initial 111.0s streak=0/4] MsMpEng=0.31% Utility=6.76% Perf=93.58% ThrmK=324.0
+[QUIET initial 121.1s streak=0/4] MsMpEng=0.31% Utility=6.73% Perf=93.09% ThrmK=324.0
+[QUIET initial 131.1s streak=0/4] MsMpEng=0.31% Utility=6.63% Perf=92.43% ThrmK=325.0
+[QUIET initial 141.1s streak=0/4] MsMpEng=0.94% Utility=6.69% Perf=92.62% ThrmK=324.0
+[QUIET initial 151.1s streak=0/4] MsMpEng=0.47% Utility=6.31% Perf=90.47% ThrmK=324.0
+[QUIET initial 161.1s streak=0/4] MsMpEng=0.00% Utility=6.20% Perf=90.62% ThrmK=324.0
+[QUIET initial 171.1s streak=0/4] MsMpEng=0.00% Utility=6.49% Perf=91.76% ThrmK=324.0
+[QUIET initial 181.1s streak=0/4] MsMpEng=0.16% Utility=6.48% Perf=91.55% ThrmK=324.0
+[QUIET initial 191.1s streak=0/4] MsMpEng=0.31% Utility=6.54% Perf=92.09% ThrmK=324.0
+[QUIET initial 201.1s streak=0/4] MsMpEng=0.16% Utility=6.57% Perf=91.70% ThrmK=324.0
+[QUIET initial 211.1s streak=0/4] MsMpEng=0.78% Utility=6.52% Perf=92.30% ThrmK=324.0
+[QUIET initial 221.1s streak=0/4] MsMpEng=10.78% Utility=9.93% Perf=106.19% ThrmK=330.0
+[QUIET initial 231.1s streak=0/4] MsMpEng=0.16% Utility=6.37% Perf=91.06% ThrmK=326.0
+[QUIET initial 241.1s streak=0/4] MsMpEng=0.47% Utility=6.59% Perf=92.66% ThrmK=325.0
+[QUIET initial 251.1s streak=0/4] MsMpEng=0.31% Utility=6.60% Perf=92.29% ThrmK=325.0
+[QUIET initial 261.1s streak=0/4] MsMpEng=N/A Utility=14.58% Perf=115.83% ThrmK=337.0
+[QUIET initial 271.1s streak=0/4] MsMpEng=N/A Utility=10.94% Perf=109.33% ThrmK=339.0
+[QUIET initial 281.1s streak=0/4] MsMpEng=0.78% Utility=6.56% Perf=92.15% ThrmK=330.0
+[QUIET initial 291.1s streak=0/4] MsMpEng=0.94% Utility=6.66% Perf=92.82% ThrmK=326.0
+[QUIET initial 301.1s streak=0/4] MsMpEng=4.69% Utility=7.75% Perf=97.64% ThrmK=327.0
+VALIDATION_PASSED=true
+OUTER_EXIT_CODE=4

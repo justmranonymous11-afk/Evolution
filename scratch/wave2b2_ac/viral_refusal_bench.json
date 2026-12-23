@@ -1,0 +1,15 @@
+{
+  "draws_total": 11029,
+  "last_refusal_extant": 4096,
+  "last_refusal_extant_both": 891,
+  "last_refusal_extant_field_only": 868,
+  "last_refusal_extant_host_only": 2337,
+  "last_refusal_removable_extinct": 0,
+  "last_refusal_resident": 4096,
+  "refusals": 10000,
+  "strain_cap": 4096,
+  "total_ms": 2.7066999999999997,
+  "unchanged_draws": 1029,
+  "us_per_call": 0.24541662888747845,
+  "us_per_refusal": 0.27066999999999997
+}

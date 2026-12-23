@@ -1,0 +1,88 @@
+{
+  "free_organisms": 4096,
+  "host_parallel_saturated_tps": 260.1776200089599,
+  "host_rayon_threads": 16,
+  "live_evolved_ticks_per_second": 1476.9840735249595,
+  "max_phase_overrun_factor": 1.405991015625,
+  "measured_8thread_saturated_tps": 226.2438640189536,
+  "measured_total_core_ms_per_tick": 15.375518749999998,
+  "overrun_factor_max": 1.5,
+  "passed": true,
+  "phases": [
+    {
+      "budget_core_ms": 8.0,
+      "measured_core_ms_per_tick": 11.247928125,
+      "overrun_factor": 1.405991015625,
+      "passed": true,
+      "phase": "xpbd"
+    },
+    {
+      "budget_core_ms": 3.0,
+      "measured_core_ms_per_tick": 1.770353125,
+      "overrun_factor": 0.5901177083333333,
+      "passed": true,
+      "phase": "brains"
+    },
+    {
+      "budget_core_ms": 3.0,
+      "measured_core_ms_per_tick": 1.568596875,
+      "overrun_factor": 0.522865625,
+      "passed": true,
+      "phase": "vision"
+    },
+    {
+      "budget_core_ms": 1.0,
+      "measured_core_ms_per_tick": 0.00006875,
+      "overrun_factor": 0.00006875,
+      "passed": true,
+      "phase": "acoustics"
+    },
+    {
+      "budget_core_ms": 1.0,
+      "measured_core_ms_per_tick": 0.1311375,
+      "overrun_factor": 0.1311375,
+      "passed": true,
+      "phase": "l1_flux"
+    },
+    {
+      "budget_core_ms": 1.0,
+      "measured_core_ms_per_tick": 0.124465625,
+      "overrun_factor": 0.124465625,
+      "passed": true,
+      "phase": "l2_weather"
+    },
+    {
+      "budget_core_ms": 1.0,
+      "measured_core_ms_per_tick": 0.007928125,
+      "overrun_factor": 0.007928125,
+      "passed": true,
+      "phase": "patho_field"
+    },
+    {
+      "budget_core_ms": 1.0,
+      "measured_core_ms_per_tick": 0.52458125,
+      "overrun_factor": 0.52458125,
+      "passed": true,
+      "phase": "bookkeeping"
+    },
+    {
+      "budget_core_ms": 1.0,
+      "measured_core_ms_per_tick": 0.000459375,
+      "overrun_factor": 0.000459375,
+      "passed": true,
+      "phase": "planet"
+    }
+  ],
+  "reference_cores": 8,
+  "sample_ticks": 32,
+  "saturated_ref_8core_tps": 520.3076481565867,
+  "saturation_fixture": true,
+  "sessile_flora": 16384,
+  "ticks_per_second_min": 400.0,
+  "total_budget_core_ms": 20.0,
+  "unaccounted_wall_core_ms_per_tick": 1.0367906250000019,
+  "wall_core_ms_per_tick": 16.412309375,
+  "wall_seconds_1core": 0.5251939,
+  "wall_seconds_8threads": 0.1414403,
+  "wall_seconds_parallel": 0.1229929
+}

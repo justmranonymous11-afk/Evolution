@@ -1,0 +1,526 @@
+{
+  "source_file": "disasm_w17.txt",
+  "encoding": "utf-8",
+  "sha256": "84B640FC80D0138D7551216AF1A39EE7205BA0C7D3D8979EC3980D7880D479F4",
+  "bytes": 169012310,
+  "exe_path": "target/release/verification.exe",
+  "exe_sha256": "3BD1F63D09A3B93A6B7C4C85AE34403D2F830DDB07ACD847CB829D329019CB86",
+  "exe_bytes": 11738624,
+  "image_base_hex": "0x140000000",
+  "pdata_parser": "direct_pe32_plus_exception_dir",
+  "pdata_raw_entry_count": 21299,
+  "pdata_active_entry_count": 21299,
+  "pdata_trailing_zero_sentinels": 0,
+  "total_address_prefixed_rows": 2218162,
+  "matched_insn_rows": 2216852,
+  "unmatched_address_prefixed_rows": 1310,
+  "unmatched_non_hex_only_count": 0,
+  "unmatched_samples": [],
+  "unwind_info_versions_seen": [
+    1
+  ],
+  "fma_hits": 0,
+  "zmm_hits_total": 1015,
+  "blake3_avx512_zmm_hits": 1015,
+  "non_blake3_zmm_hits": 0,
+  "zmm_symbols": {
+    "_blake3_hash_many_avx512": 1015
+  },
+  "source_declared_sysv64_unwind_files": [
+    "sim-life/src/mechanics/proto3_simd.rs",
+    "sim-life/src/mechanics/quad_avx2.rs"
+  ],
+  "quad_avx2_fn_names": [
+    "step_legged_na_sweep_x8",
+    "step_legged_contacts_sweep_x8",
+    "step_legged_contacts_sweep_x8_mixed",
+    "step_legged_sweeps_x8_const",
+    "build_legged_na_jac_x8"
+  ],
+  "proto3_macro_invocations": [
+    {
+      "mod": "avx2_backend",
+      "abi": "\"sysv64-unwind\""
+    },
+    {
+      "mod": "sse2_backend",
+      "abi": "\"Rust\""
+    }
+  ],
+  "proto3_sysv64_fn_names": [
+    "pack_rot_axis",
+    "project_planar_v",
+    "solve_hinges_gs",
+    "solve_hinges_jac",
+    "project_contact_mu0_v",
+    "project_contact_mu_pos_scalar",
+    "finish_hydro_commit",
+    "pack_batch_setup"
+  ],
+  "watch_count": 24,
+  "watch_max_xmmsav": 0,
+  "quad_avx2_all_count": 28,
+  "quad_avx2_all_body_xmm6_15_store_max": 0,
+  "sysv64_unwind_all_count": 43,
+  "sysv64_unwind_direct_pdata_count": 37,
+  "sysv64_unwind_exact_begin_rva_count": 37,
+  "sysv64_unwind_containing_range_count": 0,
+  "sysv64_unwind_jump_thunk_count": 4,
+  "sysv64_unwind_leaf_without_pdata_count": 2,
+  "sysv64_unwind_direct_pdata_matched": [
+    {
+      "symbol": "sim_life::mechanics::Mechanics::build_legged_na_jac_x8<2,6>",
+      "rva_hex": "0x000D21B0",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x000D21B0",
+      "pdata_end_hex": "0x000D26BC",
+      "unwind_rva_hex": "0x00A15E88",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::build_legged_na_jac_x8<3,9>",
+      "rva_hex": "0x000D26C0",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x000D26C0",
+      "pdata_end_hex": "0x000D2879",
+      "unwind_rva_hex": "0x00A15E98",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::build_legged_na_jac_x8<4,12>",
+      "rva_hex": "0x000D2880",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x000D2880",
+      "pdata_end_hex": "0x000D3267",
+      "unwind_rva_hex": "0x00A15EA8",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::build_legged_na_jac_x8<5,15>",
+      "rva_hex": "0x000D3270",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x000D3270",
+      "pdata_end_hex": "0x000D3E98",
+      "unwind_rva_hex": "0x00A15EB8",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::step_legged_contacts_sweep_x8<5,false>",
+      "rva_hex": "0x000EEF50",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x000EEF50",
+      "pdata_end_hex": "0x000EF930",
+      "unwind_rva_hex": "0x00A161D0",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::step_legged_contacts_sweep_x8<5,true>",
+      "rva_hex": "0x000EF930",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x000EF930",
+      "pdata_end_hex": "0x000F02DF",
+      "unwind_rva_hex": "0x00A161E4",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::step_legged_contacts_sweep_x8<6,false>",
+      "rva_hex": "0x000F02E0",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x000F02E0",
+      "pdata_end_hex": "0x000F0CC0",
+      "unwind_rva_hex": "0x00A161D0",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::step_legged_contacts_sweep_x8<6,true>",
+      "rva_hex": "0x000F0CC0",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x000F0CC0",
+      "pdata_end_hex": "0x000F166F",
+      "unwind_rva_hex": "0x00A161E4",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::step_legged_contacts_sweep_x8<7,false>",
+      "rva_hex": "0x000F1670",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x000F1670",
+      "pdata_end_hex": "0x000F2050",
+      "unwind_rva_hex": "0x00A161D0",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::step_legged_contacts_sweep_x8<7,true>",
+      "rva_hex": "0x000F2050",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x000F2050",
+      "pdata_end_hex": "0x000F29FF",
+      "unwind_rva_hex": "0x00A161E4",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::step_legged_contacts_sweep_x8<8,false>",
+      "rva_hex": "0x000F2A00",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x000F2A00",
+      "pdata_end_hex": "0x000F33E0",
+      "unwind_rva_hex": "0x00A161D0",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::step_legged_contacts_sweep_x8<8,true>",
+      "rva_hex": "0x000F33E0",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x000F33E0",
+      "pdata_end_hex": "0x000F3D8F",
+      "unwind_rva_hex": "0x00A161E4",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::step_legged_na_sweep_x8<2>",
+      "rva_hex": "0x000D3EA0",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x000D3EA0",
+      "pdata_end_hex": "0x000D4C24",
+      "unwind_rva_hex": "0x00A15EC8",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::step_legged_na_sweep_x8<3>",
+      "rva_hex": "0x000D4C30",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x000D4C30",
+      "pdata_end_hex": "0x000D59B4",
+      "unwind_rva_hex": "0x00A15EC8",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::step_legged_na_sweep_x8<4>",
+      "rva_hex": "0x000D59C0",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x000D59C0",
+      "pdata_end_hex": "0x000D6744",
+      "unwind_rva_hex": "0x00A15EC8",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::step_legged_na_sweep_x8<5>",
+      "rva_hex": "0x000D6750",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x000D6750",
+      "pdata_end_hex": "0x000D74D4",
+      "unwind_rva_hex": "0x00A15EC8",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::step_legged_sweeps_x8_const<5,4,2,4,false>",
+      "rva_hex": "0x000DFC00",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x000DFC00",
+      "pdata_end_hex": "0x000E0AD2",
+      "unwind_rva_hex": "0x00A1600C",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::step_legged_sweeps_x8_const<5,4,2,4,true>",
+      "rva_hex": "0x000E0AE0",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x000E0AE0",
+      "pdata_end_hex": "0x000E1C2E",
+      "unwind_rva_hex": "0x00A16020",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::step_legged_sweeps_x8_const<6,5,3,4,false>",
+      "rva_hex": "0x000E1C30",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x000E1C30",
+      "pdata_end_hex": "0x000E2BA2",
+      "unwind_rva_hex": "0x00A1600C",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::step_legged_sweeps_x8_const<6,5,3,4,true>",
+      "rva_hex": "0x000E2BB0",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x000E2BB0",
+      "pdata_end_hex": "0x000E3D9E",
+      "unwind_rva_hex": "0x00A16020",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::step_legged_sweeps_x8_const<7,6,4,8,false>",
+      "rva_hex": "0x000E3DA0",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x000E3DA0",
+      "pdata_end_hex": "0x000E4E14",
+      "unwind_rva_hex": "0x00A1600C",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::step_legged_sweeps_x8_const<7,6,4,8,true>",
+      "rva_hex": "0x000E4E20",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x000E4E20",
+      "pdata_end_hex": "0x000E60AE",
+      "unwind_rva_hex": "0x00A16020",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::step_legged_sweeps_x8_const<8,7,5,8,false>",
+      "rva_hex": "0x000E60B0",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x000E60B0",
+      "pdata_end_hex": "0x000E71C6",
+      "unwind_rva_hex": "0x00A1600C",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::step_legged_sweeps_x8_const<8,7,5,8,true>",
+      "rva_hex": "0x000E71D0",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x000E71D0",
+      "pdata_end_hex": "0x000E84FE",
+      "unwind_rva_hex": "0x00A16020",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::proto3_simd::avx2_backend::finish_hydro_commit",
+      "rva_hex": "0x00305CC0",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x00305CC0",
+      "pdata_end_hex": "0x00307EB2",
+      "unwind_rva_hex": "0x00A27B28",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::proto3_simd::avx2_backend::pack_batch_setup<false,false>",
+      "rva_hex": "0x002DEAB0",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x002DEAB0",
+      "pdata_end_hex": "0x002E2DE1",
+      "unwind_rva_hex": "0x00A278BC",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::proto3_simd::avx2_backend::pack_batch_setup<false,true>",
+      "rva_hex": "0x002E2DF0",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x002E2DF0",
+      "pdata_end_hex": "0x002E73B1",
+      "unwind_rva_hex": "0x00A278D4",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::proto3_simd::avx2_backend::pack_batch_setup<true,false>",
+      "rva_hex": "0x002EB1D0",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x002EB1D0",
+      "pdata_end_hex": "0x002EEF46",
+      "unwind_rva_hex": "0x00A278FC",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::proto3_simd::avx2_backend::pack_batch_setup<true,true>",
+      "rva_hex": "0x002E73C0",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x002E73C0",
+      "pdata_end_hex": "0x002EB1CB",
+      "unwind_rva_hex": "0x00A278E8",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::proto3_simd::avx2_backend::pack_rot_axis",
+      "rva_hex": "0x009753F0",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x009753F0",
+      "pdata_end_hex": "0x0097567E",
+      "unwind_rva_hex": "0x00A27A60",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::proto3_simd::avx2_backend::project_contact_mu_pos_scalar<false>",
+      "rva_hex": "0x002FF170",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x002FF170",
+      "pdata_end_hex": "0x00300A69",
+      "unwind_rva_hex": "0x00A27A38",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::proto3_simd::avx2_backend::project_contact_mu_pos_scalar<true>",
+      "rva_hex": "0x00300A70",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x00300A70",
+      "pdata_end_hex": "0x00302498",
+      "unwind_rva_hex": "0x00A27A4C",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::proto3_simd::avx2_backend::project_planar_v",
+      "rva_hex": "0x003035B0",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x003035B0",
+      "pdata_end_hex": "0x00303C22",
+      "unwind_rva_hex": "0x00A27A68",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::proto3_simd::avx2_backend::solve_hinges_gs<false>",
+      "rva_hex": "0x002CA9A0",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x002CA9A0",
+      "pdata_end_hex": "0x002CB88A",
+      "unwind_rva_hex": "0x00A161E4",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::proto3_simd::avx2_backend::solve_hinges_gs<true>",
+      "rva_hex": "0x002CB890",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x002CB890",
+      "pdata_end_hex": "0x002CC750",
+      "unwind_rva_hex": "0x00A27754",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::proto3_simd::avx2_backend::solve_hinges_jac<false>",
+      "rva_hex": "0x002EEF50",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x002EEF50",
+      "pdata_end_hex": "0x002F067C",
+      "unwind_rva_hex": "0x00A27914",
+      "save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::proto3_simd::avx2_backend::solve_hinges_jac<true>",
+      "rva_hex": "0x002F0680",
+      "exact_begin": true,
+      "pdata_begin_hex": "0x002F0680",
+      "pdata_end_hex": "0x002F1DBA",
+      "unwind_rva_hex": "0x00A27914",
+      "save_xmm128_count": 0
+    }
+  ],
+  "sysv64_unwind_jump_thunks_without_own_pdata": [
+    {
+      "symbol": "sim_life::mechanics::Mechanics::step_legged_contacts_sweep_x8_mixed<5>",
+      "rva_hex": "0x0092CF40",
+      "insn_count": 2,
+      "first_insn": "jmp 00000001400EEF50",
+      "target_rva_hex": "0x000EEF50",
+      "target_has_pdata": true,
+      "target_exact_begin": true,
+      "target_save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::step_legged_contacts_sweep_x8_mixed<6>",
+      "rva_hex": "0x0092CF50",
+      "insn_count": 2,
+      "first_insn": "jmp 00000001400F02E0",
+      "target_rva_hex": "0x000F02E0",
+      "target_has_pdata": true,
+      "target_exact_begin": true,
+      "target_save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::step_legged_contacts_sweep_x8_mixed<7>",
+      "rva_hex": "0x0092CF60",
+      "insn_count": 2,
+      "first_insn": "jmp 00000001400F1670",
+      "target_rva_hex": "0x000F1670",
+      "target_has_pdata": true,
+      "target_exact_begin": true,
+      "target_save_xmm128_count": 0
+    },
+    {
+      "symbol": "sim_life::mechanics::Mechanics::step_legged_contacts_sweep_x8_mixed<8>",
+      "rva_hex": "0x0092CF70",
+      "insn_count": 2,
+      "first_insn": "jmp 00000001400F2A00",
+      "target_rva_hex": "0x000F2A00",
+      "target_has_pdata": true,
+      "target_exact_begin": true,
+      "target_save_xmm128_count": 0
+    }
+  ],
+  "sysv64_unwind_leaf_functions_without_pdata": [
+    {
+      "symbol": "sim_life::mechanics::proto3_simd::avx2_backend::project_contact_mu0_v<false>",
+      "rva_hex": "0x002FEE90",
+      "insn_count": 61,
+      "first_insn": "test rdi,rdi",
+      "has_stack_frame_op": false
+    },
+    {
+      "symbol": "sim_life::mechanics::proto3_simd::avx2_backend::project_contact_mu0_v<true>",
+      "rva_hex": "0x002FEFF0",
+      "insn_count": 71,
+      "first_insn": "test rdi,rdi",
+      "has_stack_frame_op": false
+    }
+  ],
+  "sysv64_unwind_unwindinfo_save_xmm128_count": 0,
+  "sysv64_unwind_unwindinfo_save_xmm128_details": {},
+  "sysv64_unwind_body_xmm6_15_store_total": 20,
+  "sysv64_unwind_body_xmm6_15_store_max": 14,
+  "sysv64_unwind_nonzero_body_xmm6_15_stores": {
+    "sim_life::mechanics::proto3_simd::avx2_backend::finish_hydro_commit": 14,
+    "sim_life::mechanics::proto3_simd::avx2_backend::project_contact_mu_pos_scalar<false>": 3,
+    "sim_life::mechanics::proto3_simd::avx2_backend::project_contact_mu_pos_scalar<true>": 3
+  },
+  "sysv64_unwind_nonzero_any_rsp_rbp_xmm6_15_stores": {
+    "sim_life::mechanics::proto3_simd::avx2_backend::finish_hydro_commit": 31,
+    "sim_life::mechanics::proto3_simd::avx2_backend::pack_batch_setup<false,false>": 7,
+    "sim_life::mechanics::proto3_simd::avx2_backend::pack_batch_setup<false,true>": 7,
+    "sim_life::mechanics::proto3_simd::avx2_backend::pack_batch_setup<true,false>": 20,
+    "sim_life::mechanics::proto3_simd::avx2_backend::pack_batch_setup<true,true>": 20,
+    "sim_life::mechanics::proto3_simd::avx2_backend::project_contact_mu_pos_scalar<false>": 34,
+    "sim_life::mechanics::proto3_simd::avx2_backend::project_contact_mu_pos_scalar<true>": 30
+  },
+  "sysv64_unwind_symbols": [
+    "sim_life::mechanics::Mechanics::build_legged_na_jac_x8<2,6>",
+    "sim_life::mechanics::Mechanics::build_legged_na_jac_x8<3,9>",
+    "sim_life::mechanics::Mechanics::build_legged_na_jac_x8<4,12>",
+    "sim_life::mechanics::Mechanics::build_legged_na_jac_x8<5,15>",
+    "sim_life::mechanics::Mechanics::step_legged_contacts_sweep_x8<5,false>",
+    "sim_life::mechanics::Mechanics::step_legged_contacts_sweep_x8<5,true>",
+    "sim_life::mechanics::Mechanics::step_legged_contacts_sweep_x8<6,false>",
+    "sim_life::mechanics::Mechanics::step_legged_contacts_sweep_x8<6,true>",
+    "sim_life::mechanics::Mechanics::step_legged_contacts_sweep_x8<7,false>",
+    "sim_life::mechanics::Mechanics::step_legged_contacts_sweep_x8<7,true>",
+    "sim_life::mechanics::Mechanics::step_legged_contacts_sweep_x8<8,false>",
+    "sim_life::mechanics::Mechanics::step_legged_contacts_sweep_x8<8,true>",
+    "sim_life::mechanics::Mechanics::step_legged_contacts_sweep_x8_mixed<5>",
+    "sim_life::mechanics::Mechanics::step_legged_contacts_sweep_x8_mixed<6>",
+    "sim_life::mechanics::Mechanics::step_legged_contacts_sweep_x8_mixed<7>",
+    "sim_life::mechanics::Mechanics::step_legged_contacts_sweep_x8_mixed<8>",
+    "sim_life::mechanics::Mechanics::step_legged_na_sweep_x8<2>",
+    "sim_life::mechanics::Mechanics::step_legged_na_sweep_x8<3>",
+    "sim_life::mechanics::Mechanics::step_legged_na_sweep_x8<4>",
+    "sim_life::mechanics::Mechanics::step_legged_na_sweep_x8<5>",
+    "sim_life::mechanics::Mechanics::step_legged_sweeps_x8_const<5,4,2,4,false>",
+    "sim_life::mechanics::Mechanics::step_legged_sweeps_x8_const<5,4,2,4,true>",
+    "sim_life::mechanics::Mechanics::step_legged_sweeps_x8_const<6,5,3,4,false>",
+    "sim_life::mechanics::Mechanics::step_legged_sweeps_x8_const<6,5,3,4,true>",
+    "sim_life::mechanics::Mechanics::step_legged_sweeps_x8_const<7,6,4,8,false>",
+    "sim_life::mechanics::Mechanics::step_legged_sweeps_x8_const<7,6,4,8,true>",
+    "sim_life::mechanics::Mechanics::step_legged_sweeps_x8_const<8,7,5,8,false>",
+    "sim_life::mechanics::Mechanics::step_legged_sweeps_x8_const<8,7,5,8,true>",
+    "sim_life::mechanics::proto3_simd::avx2_backend::finish_hydro_commit",
+    "sim_life::mechanics::proto3_simd::avx2_backend::pack_batch_setup<false,false>",
+    "sim_life::mechanics::proto3_simd::avx2_backend::pack_batch_setup<false,true>",
+    "sim_life::mechanics::proto3_simd::avx2_backend::pack_batch_setup<true,false>",
+    "sim_life::mechanics::proto3_simd::avx2_backend::pack_batch_setup<true,true>",
+    "sim_life::mechanics::proto3_simd::avx2_backend::pack_rot_axis",
+    "sim_life::mechanics::proto3_simd::avx2_backend::project_contact_mu0_v<false>",
+    "sim_life::mechanics::proto3_simd::avx2_backend::project_contact_mu0_v<true>",
+    "sim_life::mechanics::proto3_simd::avx2_backend::project_contact_mu_pos_scalar<false>",
+    "sim_life::mechanics::proto3_simd::avx2_backend::project_contact_mu_pos_scalar<true>",
+    "sim_life::mechanics::proto3_simd::avx2_backend::project_planar_v",
+    "sim_life::mechanics::proto3_simd::avx2_backend::solve_hinges_gs<false>",
+    "sim_life::mechanics::proto3_simd::avx2_backend::solve_hinges_gs<true>",
+    "sim_life::mechanics::proto3_simd::avx2_backend::solve_hinges_jac<false>",
+    "sim_life::mechanics::proto3_simd::avx2_backend::solve_hinges_jac<true>"
+  ]
+}

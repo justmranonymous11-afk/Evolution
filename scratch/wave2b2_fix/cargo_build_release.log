@@ -1,0 +1,9 @@
+cargo :    Compiling verification v0.1.0 (C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\verification)
+At line:1 char:262
++ ... Preference='Continue'; cargo build --release --workspace 2>&1 | Tee-O ...
++                            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (   Compiling ve...n\verification):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+   Compiling world-server v0.1.0 (C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\world-server)
+    Finished `release` profile [optimized + debuginfo] target(s) in 2m 39s

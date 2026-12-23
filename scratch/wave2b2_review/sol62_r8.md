@@ -1,0 +1,5 @@
+**VERDICT:** `REJECT`
+
+- **TOCTOU handling has one blocker.** The guarded `stat()` fixes the R7 failure, and clean promotion uses the same bytes the wrapper validated and hashed. The contended retry still moves the original payload by path. When I injected `FileNotFoundError` at that move after a successful read, the exception escaped and no telemetry sidecar was written. [Wrapper](/C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scripts/bench_ac_r2b.py:651)
+- **`CASE_AI_OK` passed.** All 40 groups passed on an independent rerun. Case AI verifies the expected sidecars for all three `stat()` and `read_bytes()` failures. Its coverage ends before the contended move. [Case AI](/C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scratch/wave2b2_fix/test_r2b_wrapper.py:521)
+- **Hashes and scope passed.** All four refreshed SHA-256 values and the unchanged executable hash matched. The proposed scope is exactly 15 tracked modifications and two new files, with an empty index and zero frozen-file diffs.

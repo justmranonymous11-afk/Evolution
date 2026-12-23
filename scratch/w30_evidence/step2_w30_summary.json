@@ -1,0 +1,118 @@
+{
+  "ok": true,
+  "head": "3721de77fee046291cb1fb0fa936d542f074d836",
+  "gates_toml_blake3": "b04c382b83ccf0bbb3de93e2c1bc5d8646718d8b6de6369f88756cb0917e11fc",
+  "modified_count": 21,
+  "frozen_diff_bytes": 0,
+  "diff_path": "C:\\Users\\George\\.gemini\\antigravity\\brain\\d983f592-949f-4cbd-a00c-10cf2344e7aa\\scratch\\m3c2c_w30.diff",
+  "diff_bytes": 1233166,
+  "diff_sha256": "485F617244C7BDE4D8BC4BF75FB87F39D5239D0C79DF056BC78409D202286760",
+  "diff_stderr_bytes": 363,
+  "diff_stderr_lines": 3,
+  "diff_stderr_text": "warning: in the working copy of 'sim-life/src/mechanics/proto3_simd.rs', LF will be replaced by CRLF the next time Git touches it\nwarning: in the working copy of 'sim-life/src/simd4.rs', LF will be replaced by CRLF the next time Git touches it\nwarning: in the working copy of 'sim-life/src/simd4_math.rs', LF will be replaced by CRLF the next time Git touches it\n",
+  "static_audit_default": {
+    "ok": true,
+    "finding_count": 0,
+    "findings": [],
+    "checked_crates": [
+      "protocol",
+      "sim-world",
+      "sim-geo",
+      "sim-life",
+      "sim-patho"
+    ],
+    "checks": [
+      "banned_body_plan_enum",
+      "banned_species_strain_shortcut",
+      "banned_controller_flags",
+      "banned_hashmap_in_sim",
+      "banned_thread_count_dep",
+      "banned_magic_propulsion",
+      "banned_direct_propulsion",
+      "banned_std_transcendental",
+      "banned_geo_mortality_shortcut",
+      "banned_direct_sea_write",
+      "banned_recursion_in_sim",
+      "local_sensory_input_purity",
+      "death_cause_subset",
+      "controller_omniscience_arg",
+      "banned_ulimit_v"
+    ]
+  },
+  "static_audit_self_test": {
+    "ok": true,
+    "finding_count": 0,
+    "findings": [],
+    "checked_crates": [
+      "protocol",
+      "sim-world",
+      "sim-geo",
+      "sim-life",
+      "sim-patho"
+    ],
+    "checks": [
+      "banned_body_plan_enum",
+      "banned_species_strain_shortcut",
+      "banned_controller_flags",
+      "banned_hashmap_in_sim",
+      "banned_thread_count_dep",
+      "banned_magic_propulsion",
+      "banned_direct_propulsion",
+      "banned_std_transcendental",
+      "banned_geo_mortality_shortcut",
+      "banned_direct_sea_write",
+      "banned_recursion_in_sim",
+      "local_sensory_input_purity",
+      "death_cause_subset",
+      "controller_omniscience_arg",
+      "banned_ulimit_v"
+    ],
+    "self_test": {
+      "ok": true,
+      "passed": 105,
+      "total": 105,
+      "failed_cases": []
+    }
+  },
+  "build_warnings": 0,
+  "workspace_tests": {
+    "passed": 354,
+    "failed": 0,
+    "ignored": 2
+  },
+  "v6_archived_passed": 1,
+  "v6_inspect_records": [
+    {
+      "file": "pilot_20261126_40000.gnsz",
+      "sha256": "A6B987A26017D2F52C84D41AA8D190750E7D6F6FD120D9EF1575500CA0BC1F40",
+      "checkpoint_format_version": 6,
+      "zero_drift": true
+    },
+    {
+      "file": "pilot_20261127_40000.gnsz",
+      "sha256": "4EECB9B11201CBC8D68930B6F3F78C4177D025A3B035562123AD507EC5A06FCD",
+      "checkpoint_format_version": 6,
+      "zero_drift": true
+    },
+    {
+      "file": "pilot_20261128_40000.gnsz",
+      "sha256": "2B7A1FA40227956A8CFFF56128B5BA9FE674C59C9628B1AC75B35A162C777926",
+      "checkpoint_format_version": 6,
+      "zero_drift": true
+    },
+    {
+      "file": "pilot_20261129_40000.gnsz",
+      "sha256": "B8836EBCB5D86E395F51E07A787932396AD02CF4DB09209F7674A3BFCBC39A73",
+      "checkpoint_format_version": 6,
+      "zero_drift": true
+    },
+    {
+      "file": "pilot_20261130_40000.gnsz",
+      "sha256": "40794E8A89DEB24702CC686985B8BE96055E58FDCDD636F8B40D1EA6413029E6",
+      "checkpoint_format_version": 6,
+      "zero_drift": true
+    }
+  ],
+  "verification_exe_sha256": "DB27C885A1B09D2B09B252CB01937240DE8E74D4DDA534F040B2A4C27B142CD6",
+  "verification_exe_bytes": 11841024
+}

@@ -1,0 +1,420 @@
+{
+  "ok": true,
+  "probes_passed": 12,
+  "probes_total": 12,
+  "probes": [
+    {
+      "probe": "xmm6_shift_exp4",
+      "symbol": "sim_life::exp4_x4_avx2_into",
+      "comparator_detected_mismatch": true,
+      "comparator_diffs": [
+        {
+          "field": "xmm_saves",
+          "insn_value": {
+            "6": 96,
+            "7": 96,
+            "8": 112,
+            "9": 128,
+            "10": 144,
+            "11": 160,
+            "12": 176,
+            "13": 192,
+            "14": 208,
+            "15": 224
+          },
+          "xdata_value": {
+            "6": 80,
+            "7": 96,
+            "8": 112,
+            "9": 128,
+            "10": 144,
+            "11": 160,
+            "12": 176,
+            "13": 192,
+            "14": 208,
+            "15": 224
+          }
+        }
+      ],
+      "live_unwind_failed_as_expected": true,
+      "live_xmm_mismatches": [
+        [
+          "xmm6",
+          "(0x0,0x0)",
+          "(0x968151c232a313da,0xc92f2a231c150ec4)"
+        ]
+      ]
+    },
+    {
+      "probe": "xmm6_shift_flora_hot",
+      "symbol": "_RNvNtCs2OLaWGbNAVl_8sim_life5simd431step_modal_flora_hot_chunk_avx2",
+      "comparator_detected_mismatch": true,
+      "comparator_diffs": [
+        {
+          "field": "xmm_saves",
+          "insn_value": {
+            "6": 288,
+            "7": 288,
+            "8": 304,
+            "9": 320,
+            "10": 336,
+            "11": 352,
+            "12": 368,
+            "13": 384,
+            "14": 400,
+            "15": 416
+          },
+          "xdata_value": {
+            "6": 272,
+            "7": 288,
+            "8": 304,
+            "9": 320,
+            "10": 336,
+            "11": 352,
+            "12": 368,
+            "13": 384,
+            "14": 400,
+            "15": 416
+          }
+        }
+      ],
+      "live_unwind_failed_as_expected": true,
+      "live_xmm_mismatches": [
+        [
+          "xmm6",
+          "(0x0,0x0)",
+          "(0x968151c232a313da,0xc92f2a231c150ec4)"
+        ]
+      ]
+    },
+    {
+      "probe": "nv_gpr_shift_8",
+      "symbol": "_RNvNtCs2OLaWGbNAVl_8sim_life5simd431step_modal_flora_hot_chunk_avx2",
+      "shifted_gpr": "rbx",
+      "comparator_detected_mismatch": true,
+      "comparator_diffs": [
+        {
+          "field": "gpr_saves",
+          "insn_value": {
+            "3": 448,
+            "5": 448,
+            "6": 464,
+            "7": 456,
+            "12": 472,
+            "13": 480,
+            "14": 488,
+            "15": 496
+          },
+          "xdata_value": {
+            "3": 440,
+            "5": 448,
+            "7": 456,
+            "6": 464,
+            "12": 472,
+            "13": 480,
+            "14": 488,
+            "15": 496
+          }
+        }
+      ],
+      "live_unwind_failed_as_expected": true,
+      "live_gpr_mismatches": [
+        [
+          "rbx",
+          "0x0",
+          "0xCA110404040404A1"
+        ]
+      ]
+    },
+    {
+      "probe": "prolog_size_truncated_exp4",
+      "symbol": "sim_life::exp4_x4_avx2_into",
+      "real_prolog_size": 91,
+      "truncated_prolog_size": 85,
+      "comparator_detected_mismatch": true,
+      "mismatch_fields": [
+        "prolog_size",
+        "unwind_ops",
+        "xmm_saves"
+      ]
+    },
+    {
+      "probe": "code_offset_shift_exp4",
+      "symbol": "sim_life::exp4_x4_avx2_into",
+      "original_xmm6_code_off": 91,
+      "shifted_xmm6_code_off": 90,
+      "comparator_detected_mismatch": true,
+      "comparator_diffs": [
+        {
+          "field": "unwind_ops",
+          "insn_value": [
+            [
+              1,
+              "push",
+              6,
+              8
+            ],
+            [
+              2,
+              "push",
+              7,
+              8
+            ],
+            [
+              3,
+              "push",
+              3,
+              8
+            ],
+            [
+              10,
+              "alloc",
+              0,
+              240
+            ],
+            [
+              19,
+              "save_xmm",
+              15,
+              224
+            ],
+            [
+              28,
+              "save_xmm",
+              14,
+              208
+            ],
+            [
+              37,
+              "save_xmm",
+              13,
+              192
+            ],
+            [
+              46,
+              "save_xmm",
+              12,
+              176
+            ],
+            [
+              55,
+              "save_xmm",
+              11,
+              160
+            ],
+            [
+              64,
+              "save_xmm",
+              10,
+              144
+            ],
+            [
+              73,
+              "save_xmm",
+              9,
+              128
+            ],
+            [
+              79,
+              "save_xmm",
+              8,
+              112
+            ],
+            [
+              85,
+              "save_xmm",
+              7,
+              96
+            ],
+            [
+              91,
+              "save_xmm",
+              6,
+              80
+            ]
+          ],
+          "xdata_value": [
+            [
+              1,
+              "push",
+              6,
+              8
+            ],
+            [
+              2,
+              "push",
+              7,
+              8
+            ],
+            [
+              3,
+              "push",
+              3,
+              8
+            ],
+            [
+              10,
+              "alloc",
+              0,
+              240
+            ],
+            [
+              19,
+              "save_xmm",
+              15,
+              224
+            ],
+            [
+              28,
+              "save_xmm",
+              14,
+              208
+            ],
+            [
+              37,
+              "save_xmm",
+              13,
+              192
+            ],
+            [
+              46,
+              "save_xmm",
+              12,
+              176
+            ],
+            [
+              55,
+              "save_xmm",
+              11,
+              160
+            ],
+            [
+              64,
+              "save_xmm",
+              10,
+              144
+            ],
+            [
+              73,
+              "save_xmm",
+              9,
+              128
+            ],
+            [
+              79,
+              "save_xmm",
+              8,
+              112
+            ],
+            [
+              85,
+              "save_xmm",
+              7,
+              96
+            ],
+            [
+              90,
+              "save_xmm",
+              6,
+              80
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "probe": "synthetic_vmovaps_0x30_vs_0x20",
+      "decoded_xmm_saves": {
+        "6": 48
+      },
+      "expected_xdata_xmm_saves": {
+        "6": 32
+      },
+      "comparator_detected_mismatch": true,
+      "comparator_diffs": [
+        {
+          "field": "xmm_saves",
+          "insn_value": {
+            "6": 48
+          },
+          "xdata_value": {
+            "6": 32
+          }
+        },
+        {
+          "field": "unwind_ops",
+          "insn_value": [
+            [
+              4,
+              "alloc",
+              0,
+              64
+            ],
+            [
+              10,
+              "save_xmm",
+              6,
+              48
+            ]
+          ],
+          "xdata_value": [
+            [
+              4,
+              "alloc",
+              0,
+              64
+            ],
+            [
+              10,
+              "save_xmm",
+              6,
+              32
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "probe": "leaf_inc_rbx_win64",
+      "ok": false,
+      "violations": [
+        "0x140002000: clobbers NV GPR `rbx` via `inc rbx`"
+      ]
+    },
+    {
+      "probe": "leaf_inc_rbx_sysv64",
+      "ok": false,
+      "violations": [
+        "0x140002000: clobbers NV GPR `rbx` via `inc rbx`"
+      ]
+    },
+    {
+      "probe": "leaf_xchg_rax_rbx_sysv64",
+      "ok": false,
+      "violations": [
+        "0x140002000: clobbers NV GPR `rbx` via `xchg rax, rbx`"
+      ]
+    },
+    {
+      "probe": "leaf_win64_vmovapd_xmm6",
+      "win64_ok": false,
+      "sysv64_ok": true,
+      "win64_violations": [
+        "0x140002000: clobbers Win64 NV XMM `xmm6` via `vmovapd xmm6, xmm0`"
+      ]
+    },
+    {
+      "probe": "and_rsp_without_fpreg_rejected",
+      "rejected": true,
+      "error": "dynamic stack alignment `and rsp` unsupported by static prolog model at 0x140001005: rsp, 0FFFFFFFFFFFFFFE0h"
+    },
+    {
+      "probe": "and_rsp_after_fpreg_terminates_prolog",
+      "post_fpreg_dynamic_align": true,
+      "post_fpreg_align_bytes": 32,
+      "prolog_size": 10,
+      "frame_reg": 5,
+      "frame_off_bytes": 32
+    }
+  ]
+}

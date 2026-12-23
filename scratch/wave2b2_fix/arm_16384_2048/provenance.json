@@ -1,0 +1,13 @@
+{
+  "producing_exe": "target\\release\\verification.exe",
+  "producing_exe_sha256": "12fbab21cacd9e5c578cfe075e9c022d304010268fb1dff6715257ea6c679958",
+  "seed": 20261224,
+  "ticks": 40000,
+  "enable_f2_same_layer_par": false,
+  "artifacts": {
+    "pilot_20261224_40000.json": "2d86237180da58be1ec2056147394611e360fb09ce0e18a95f3ccd8200fade65",
+    "pilot_20261224_40000.gnsz": "b217a299c695a68751ab1d32ee6c2b51e3fd00df8a5f2237617b3fcc1fa0ed6c",
+    "inspect_ckpt.log": "ff56aedd72b4bfe23f13dea066450a913ac67cbb7615d9392dc61fe47c620e77",
+    "pilot.log": "af0bf0a00675424b4400c4fe856f13f06b7e4a53ad1a515d2929b548de972584"
+  }
+}

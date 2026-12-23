@@ -1,0 +1,2958 @@
+{
+  "w12fix4": {
+    "milestone": "M3C-2c-w12fix4",
+    "utc_start": "2026-12-09T04:50:49.1263100Z",
+    "utc_end": "2026-12-09T04:55:14.1016540Z",
+    "git_head": "3721de77fee046291cb1fb0fa936d542f074d836",
+    "git_status_short": [
+      " M scripts/static_audit.py",
+      " M sim-geo/src/lib.rs",
+      " M sim-geo/src/tests.rs",
+      " M sim-life/src/brain.rs",
+      " M sim-life/src/lib.rs",
+      " M sim-life/src/mechanics.rs",
+      " M sim-life/src/mechanics/proto3_simd.rs",
+      " M sim-life/src/mechanics/quad_avx2.rs",
+      " M sim-life/src/senses.rs",
+      " M sim-life/src/simd4.rs",
+      " M sim-life/src/simd4_math.rs",
+      " M sim-world/src/lib.rs",
+      " M sim-world/src/ocean_chem.rs",
+      " M verification/src/main.rs",
+      "?? scratch/",
+      "?? verification/report/pilot_200k_step0b/",
+      "?? verification/report/pilot_40k_step0b/",
+      "?? verification/report/pilot_40k_step1rd2/",
+      "?? verification/report/pilot_40k_step1rd3/",
+      "?? verification/report/pilot_40k_step1rd4/",
+      "?? verification/report/pilot_40k_step1rd5a/"
+    ],
+    "exe_path": "target/release/verification.exe",
+    "exe_sha256_before": "400883CD8279BF5B596740020D733BB497DDF56E50A2A532C1077512A22BEEBD",
+    "exe_sha256_after": "400883CD8279BF5B596740020D733BB497DDF56E50A2A532C1077512A22BEEBD",
+    "settle_schedule_s": [
+      90,
+      45,
+      45,
+      45
+    ],
+    "rep_tps": [
+      408.3148209348113,
+      394.49506788705355,
+      400.9552759449388
+    ],
+    "median_saturated_tps": 400.9552759449388,
+    "files": {
+      "rep1.json": {
+        "sha256": "131D54143F3EC8DF60D4073AB430E9B012379E42C585793B23198BA4CF1A2AC2",
+        "bytes": 9476,
+        "summary": {
+          "measured_8thread_saturated_tps": 408.3148209348113,
+          "host_parallel_saturated_tps": 434.37685585814876,
+          "wall_core_ms_per_tick": 13.5550171875,
+          "live_evolved_ticks_per_second": 2566.1592633869905,
+          "max_phase_overrun_factor": 1.286383203125,
+          "cpu_budget_pass": true,
+          "workload_hashes_match": true,
+          "world_audit_passed": true,
+          "passed": true
+        }
+      },
+      "rep2.json": {
+        "sha256": "0E3157309BD784FD17C95FCBDE17360F9A5F021207FD743D3FB1C28E920306DD",
+        "bytes": 9456,
+        "summary": {
+          "measured_8thread_saturated_tps": 394.49506788705355,
+          "host_parallel_saturated_tps": 435.5706008900613,
+          "wall_core_ms_per_tick": 13.5689296875,
+          "live_evolved_ticks_per_second": 2650.5363582924647,
+          "max_phase_overrun_factor": 1.2895439453125,
+          "cpu_budget_pass": true,
+          "workload_hashes_match": true,
+          "world_audit_passed": true,
+          "passed": false
+        }
+      },
+      "rep3.json": {
+        "sha256": "86071480D5B011F62998A8CC116C4734441695ECE27893C8833961C1BDAEE8B8",
+        "bytes": 9408,
+        "summary": {
+          "measured_8thread_saturated_tps": 400.9552759449388,
+          "host_parallel_saturated_tps": 436.8275670956905,
+          "wall_core_ms_per_tick": 13.5735953125,
+          "live_evolved_ticks_per_second": 2664.837280162716,
+          "max_phase_overrun_factor": 1.2902890625,
+          "cpu_budget_pass": true,
+          "workload_hashes_match": true,
+          "world_audit_passed": true,
+          "passed": true
+        }
+      },
+      "profile_8t.json": {
+        "sha256": "EA9E56F8C9D72840ED6EC08C9039D0E3BD17AC2D3B7AA27A666AD3CBE400D3CE",
+        "bytes": 16975,
+        "summary": {
+          "measured_8thread_raw_tps": 403.15773294327823,
+          "measured_8thread_prof_tps": 362.0685656031468,
+          "wall_1core_ms_per_tick": 13.7143984375,
+          "wall_8thread_raw_ms_per_tick": 2.48041875,
+          "overall_speedup_1t_to_8t": 5.529065782743337,
+          "workload_hashes_match": true,
+          "world_audit_passed": true
+        }
+      }
+    },
+    "prior_short_settle_batch_15s": {
+      "dir_name": "bench_m3c2c_w12fix4_batch1_15s_settle",
+      "settle_schedule_s": [
+        45,
+        15,
+        15,
+        15
+      ],
+      "rep_tps": [
+        400.05175669602255,
+        402.730259452677,
+        396.99721233519966
+      ],
+      "median_saturated_tps": 400.05175669602255,
+      "raw_8t": 402.69757034937794,
+      "files": {
+        "rep1.json": {
+          "sha256": "1991AE518819B9D17253B0301809EBB6FD5831CF4AE7C73C6F11C5940D1F5DB6",
+          "bytes": 9418,
+          "tps": 400.05175669602255,
+          "passed": true
+        },
+        "rep2.json": {
+          "sha256": "904B1E74677BA1678AB663A8862829F23244FC4D35456016C7647B7AEF0D0CC5",
+          "bytes": 9472,
+          "tps": 402.730259452677,
+          "passed": true
+        },
+        "rep3.json": {
+          "sha256": "2A0C85F1F2D6162FAF6C1A8816436669F58B9A10C6FD1F51E1E58EAF469BE0B6",
+          "bytes": 9477,
+          "tps": 396.99721233519966,
+          "passed": false
+        },
+        "profile_8t.json": {
+          "sha256": "975DBF9E5A1FAF950281D466E31850C79561379C660AFE18DF154EE9DC2C7997",
+          "bytes": 17076,
+          "raw_8t_tps": 402.69757034937794
+        }
+      }
+    }
+  },
+  "w13b": {
+    "milestone": "M3C-2c-w13b",
+    "utc_start": "2026-12-09T05:35:58Z",
+    "utc_end": "2026-12-09T05:40:57Z",
+    "git_head": "3721de77fee046291cb1fb0fa936d542f074d836",
+    "git_status_short": "M scripts/static_audit.py\n M sim-geo/src/lib.rs\n M sim-geo/src/tests.rs\n M sim-life/src/brain.rs\n M sim-life/src/lib.rs\n M sim-life/src/mechanics.rs\n M sim-life/src/mechanics/proto3_simd.rs\n M sim-life/src/mechanics/quad_avx2.rs\n M sim-life/src/senses.rs\n M sim-life/src/simd4.rs\n M sim-life/src/simd4_math.rs\n M sim-world/src/lib.rs\n M sim-world/src/ocean_chem.rs\n M verification/src/main.rs",
+    "exe_path": "target/release/verification.exe",
+    "exe_sha256_before": "162C5B7C0903F778A6DCFC38614B5FCB5E0678B8FC3510C36F8588E4B2C4906E",
+    "exe_sha256_after": "162C5B7C0903F778A6DCFC38614B5FCB5E0678B8FC3510C36F8588E4B2C4906E",
+    "settle_schedule_s": [
+      90,
+      45,
+      45,
+      45
+    ],
+    "rep_tps": [
+      402.2430075709676,
+      410.7991391190541,
+      413.3501773530605
+    ],
+    "median_saturated_tps": 410.7991391190541,
+    "files": {
+      "rep1.json": {
+        "sha256": "83F7E8B35F3F01847735D76CC0F665F6F9EF07398F77386326BC13EDEBB94772",
+        "bytes": 9447,
+        "measured_8thread_saturated_tps": 402.2430075709676,
+        "host_parallel_saturated_tps": 442.75796704912193,
+        "wall_core_ms_per_tick": 13.260521875,
+        "live_evolved_ticks_per_second": 2594.9798417074967,
+        "max_phase_overrun_factor": 1.24506640625,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep2.json": {
+        "sha256": "13944E5FCE35677EA53381B31E717D403B72BC3C1FF262344C54A9928E03AA47",
+        "bytes": 9458,
+        "measured_8thread_saturated_tps": 410.7991391190541,
+        "host_parallel_saturated_tps": 444.95707207122655,
+        "wall_core_ms_per_tick": 13.302509375,
+        "live_evolved_ticks_per_second": 2654.2971408534595,
+        "max_phase_overrun_factor": 1.2485669921875,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep3.json": {
+        "sha256": "8E22E451EC81A1E034AB15F9E334AB78B6363D956BE62A9AAAD3D73B113DF449",
+        "bytes": 9414,
+        "measured_8thread_saturated_tps": 413.3501773530605,
+        "host_parallel_saturated_tps": 441.58274294640563,
+        "wall_core_ms_per_tick": 13.2254734375,
+        "live_evolved_ticks_per_second": 2593.1852345577513,
+        "max_phase_overrun_factor": 1.2387767578125,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "profile_8t.json": {
+        "sha256": "E0C6AD89CEC82140326CA3EFD96A3DEAB6D5CBBAD5CB004C74F9F57BB1764360",
+        "bytes": 17051,
+        "measured_8thread_raw_tps": 417.5684078181855,
+        "measured_8thread_prof_tps": 376.5984101662741,
+        "wall_1core_ms_per_tick": 13.2002546875,
+        "wall_8thread_raw_ms_per_tick": 2.3948171874999997,
+        "overall_speedup_1t_to_8t": 5.512009332653915,
+        "workload_hashes_match": true,
+        "world_audit_passed": true
+      }
+    }
+  },
+  "w13c": {
+    "milestone": "M3C-2c-w13c",
+    "utc_start": "2026-12-09T06:20:45Z",
+    "utc_end": "2026-12-09T06:28:15Z",
+    "git_head": "3721de77fee046291cb1fb0fa936d542f074d836",
+    "git_status_short": "M scripts/static_audit.py\n M sim-geo/src/lib.rs\n M sim-geo/src/tests.rs\n M sim-life/src/brain.rs\n M sim-life/src/lib.rs\n M sim-life/src/mechanics.rs\n M sim-life/src/mechanics/proto3_simd.rs\n M sim-life/src/mechanics/quad_avx2.rs\n M sim-life/src/senses.rs\n M sim-life/src/simd4.rs\n M sim-life/src/simd4_math.rs\n M sim-world/src/lib.rs\n M sim-world/src/ocean_chem.rs\n M verification/src/main.rs",
+    "exe_path": "target/release/verification.exe",
+    "exe_sha256_before": "904044DCE006D83870C5B2A4541D1904C6D2F3CA5F0076C16025C2685DB0066E",
+    "exe_sha256_after": "904044DCE006D83870C5B2A4541D1904C6D2F3CA5F0076C16025C2685DB0066E",
+    "settle_schedule_s": [
+      90,
+      45,
+      45,
+      45,
+      45,
+      45
+    ],
+    "rep_tps": [
+      416.1318721902971,
+      381.67256072470076,
+      415.03812838556007,
+      413.5122893914068,
+      406.537891554747
+    ],
+    "min_saturated_tps": 381.67256072470076,
+    "median_saturated_tps": 413.5122893914068,
+    "files": {
+      "rep1.json": {
+        "sha256": "485F5B73424EFAE10985FAC80FF3E14581BB6824883BA73E620829AF7C9A28FF",
+        "bytes": 9426,
+        "measured_8thread_saturated_tps": 416.1318721902971,
+        "host_parallel_saturated_tps": 446.54506686314653,
+        "wall_core_ms_per_tick": 13.0177453125,
+        "live_evolved_ticks_per_second": 2611.222724165757,
+        "max_phase_overrun_factor": 1.220701171875,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep2.json": {
+        "sha256": "6AC422DF884DFFCE306E4B7C991476DB13CE9FECC4F9CA457A02D457C23D47B4",
+        "bytes": 9471,
+        "measured_8thread_saturated_tps": 381.67256072470076,
+        "host_parallel_saturated_tps": 418.7928035691617,
+        "wall_core_ms_per_tick": 13.3423203125,
+        "live_evolved_ticks_per_second": 2611.315283041458,
+        "max_phase_overrun_factor": 1.23203828125,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": false
+      },
+      "rep3.json": {
+        "sha256": "BDA572798E7B34DED8CE17FC3371E5D3CA654C4DF93036CFB7A6D20DAFFA36DB",
+        "bytes": 9433,
+        "measured_8thread_saturated_tps": 415.03812838556007,
+        "host_parallel_saturated_tps": 442.2195274469768,
+        "wall_core_ms_per_tick": 13.0576,
+        "live_evolved_ticks_per_second": 2698.438940555716,
+        "max_phase_overrun_factor": 1.2279640625,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep4.json": {
+        "sha256": "C71C8EF7BD98E3A84BAF76D6A84C46A1FE5A5B0F5F5F8B57D58559AE4B591613",
+        "bytes": 9456,
+        "measured_8thread_saturated_tps": 413.5122893914068,
+        "host_parallel_saturated_tps": 445.83706605772755,
+        "wall_core_ms_per_tick": 13.074384375,
+        "live_evolved_ticks_per_second": 2623.253276608897,
+        "max_phase_overrun_factor": 1.2288662109375,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep5.json": {
+        "sha256": "CDFB3615A26E201A57B14F4DDADCE37A05E7D0690154AE1056EE06C2770E4CE5",
+        "bytes": 9439,
+        "measured_8thread_saturated_tps": 406.537891554747,
+        "host_parallel_saturated_tps": 438.811506460471,
+        "wall_core_ms_per_tick": 12.969425,
+        "live_evolved_ticks_per_second": 2671.5841381866458,
+        "max_phase_overrun_factor": 1.2169267578125,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "profile_8t.json": {
+        "sha256": "1898DA6A1C1B7EE30C8495D9246045B568C434ED7D1E41BC3E10C3AC8FF5A7A4",
+        "bytes": 17015,
+        "measured_8thread_raw_tps": 416.55086769498325,
+        "measured_8thread_prof_tps": 366.45116666027286,
+        "wall_1core_ms_per_tick": 13.085796875,
+        "wall_8thread_raw_ms_per_tick": 2.4006671875,
+        "overall_speedup_1t_to_8t": 5.450900042761551,
+        "workload_hashes_match": true,
+        "world_audit_passed": true
+      }
+    },
+    "contended_files": {
+      "rep4_contended_1_ww5u8bot.json": {
+        "sha256": "61E70CAFB37D10C693748C65DE3ECFCC7D98CC205369306728C1664F40C815AB",
+        "bytes": 9432,
+        "measured_8thread_saturated_tps": 413.271704190446,
+        "host_parallel_saturated_tps": 445.0477313691893,
+        "wall_core_ms_per_tick": 13.066664062500001,
+        "live_evolved_ticks_per_second": 2657.335543627533,
+        "max_phase_overrun_factor": 1.2220541015625,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      }
+    }
+  },
+  "w13c_u5": {
+    "milestone": "M3C-2c-w13c-u5",
+    "utc_start": "2026-12-09T06:31:02Z",
+    "utc_end": "2026-12-09T06:37:21Z",
+    "git_head": "3721de77fee046291cb1fb0fa936d542f074d836",
+    "git_status_short": "M scripts/static_audit.py\n M sim-geo/src/lib.rs\n M sim-geo/src/tests.rs\n M sim-life/src/brain.rs\n M sim-life/src/lib.rs\n M sim-life/src/mechanics.rs\n M sim-life/src/mechanics/proto3_simd.rs\n M sim-life/src/mechanics/quad_avx2.rs\n M sim-life/src/senses.rs\n M sim-life/src/simd4.rs\n M sim-life/src/simd4_math.rs\n M sim-world/src/lib.rs\n M sim-world/src/ocean_chem.rs\n M verification/src/main.rs",
+    "exe_path": "target/release/verification.exe",
+    "exe_sha256_before": "904044DCE006D83870C5B2A4541D1904C6D2F3CA5F0076C16025C2685DB0066E",
+    "exe_sha256_after": "904044DCE006D83870C5B2A4541D1904C6D2F3CA5F0076C16025C2685DB0066E",
+    "utility_max_pct": 5.0,
+    "defender_max_pct": 5.0,
+    "settle_schedule_s": [
+      90,
+      45,
+      45,
+      45
+    ],
+    "rep_tps": [
+      410.14519780854295,
+      412.34111176183694,
+      405.00997337059425
+    ],
+    "min_saturated_tps": 405.00997337059425,
+    "median_saturated_tps": 410.14519780854295,
+    "files": {
+      "rep1.json": {
+        "sha256": "D48648DE43C1EEE92F31E57BAD74DE87CAF18E95739812D2B717DB1349BD7D5A",
+        "bytes": 9431,
+        "measured_8thread_saturated_tps": 410.14519780854295,
+        "host_parallel_saturated_tps": 439.52270581165766,
+        "wall_core_ms_per_tick": 13.1538984375,
+        "live_evolved_ticks_per_second": 2612.5832174887187,
+        "max_phase_overrun_factor": 1.235078515625,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep2.json": {
+        "sha256": "7072A75CDAEBCC4C29037F7757F4FB70BE2632DC401828F49698C901D00BF6DF",
+        "bytes": 9475,
+        "measured_8thread_saturated_tps": 412.34111176183694,
+        "host_parallel_saturated_tps": 443.912058246811,
+        "wall_core_ms_per_tick": 13.033590625,
+        "live_evolved_ticks_per_second": 2662.1568585587156,
+        "max_phase_overrun_factor": 1.2201603515625,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep3.json": {
+        "sha256": "233D94FEB7E057F343EAA8882B6F21B9878E95CA37272D4FEEF98686423B7E22",
+        "bytes": 9462,
+        "measured_8thread_saturated_tps": 405.00997337059425,
+        "host_parallel_saturated_tps": 447.5699747682427,
+        "wall_core_ms_per_tick": 13.103496875000001,
+        "live_evolved_ticks_per_second": 2664.8055532830176,
+        "max_phase_overrun_factor": 1.2268041015625,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "profile_8t.json": {
+        "sha256": "B807C86FCBD9FF5CEAC04A3FC1D225DF371D07765343EEB4EAE39B43FADF5126",
+        "bytes": 17022,
+        "measured_8thread_raw_tps": 410.7688180255626,
+        "measured_8thread_prof_tps": 367.1950258843806,
+        "wall_1core_ms_per_tick": 13.3742203125,
+        "wall_8thread_raw_ms_per_tick": 2.4344593750000003,
+        "overall_speedup_1t_to_8t": 5.493712669779096,
+        "workload_hashes_match": true,
+        "world_audit_passed": true
+      }
+    },
+    "contended_files": {
+      "rep2_contended_1_izvz9l3w.json": {
+        "sha256": "D44042FB7A23290B9366CDA3EE3275A21634D2662CEE3E68861B5879D02DA11F",
+        "bytes": 9436,
+        "measured_8thread_saturated_tps": 414.3078631100926,
+        "host_parallel_saturated_tps": 448.5775885029564,
+        "wall_core_ms_per_tick": 12.986682812500002,
+        "live_evolved_ticks_per_second": 2673.933114722763,
+        "max_phase_overrun_factor": 1.2186578125,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep2_contended_2_outx5ey8.json": {
+        "sha256": "973558474FFFB325A55562231ED2868AB90E205985F4FBD47E0DC18D77C7FA35",
+        "bytes": 9477,
+        "measured_8thread_saturated_tps": 408.20543959261096,
+        "host_parallel_saturated_tps": 439.80571582503427,
+        "wall_core_ms_per_tick": 13.081000000000001,
+        "live_evolved_ticks_per_second": 2494.794567889369,
+        "max_phase_overrun_factor": 1.2244982421875,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      }
+    }
+  },
+  "w14": {
+    "milestone": "M3C-2c-w14",
+    "utc_start": "2026-12-09T07:28:47Z",
+    "utc_end": "2026-12-09T07:37:41Z",
+    "git_head": "3721de77fee046291cb1fb0fa936d542f074d836",
+    "git_status_short": "M scripts/static_audit.py\n M sim-geo/src/lib.rs\n M sim-geo/src/tests.rs\n M sim-life/src/brain.rs\n M sim-life/src/lib.rs\n M sim-life/src/mechanics.rs\n M sim-life/src/mechanics/proto3_simd.rs\n M sim-life/src/mechanics/quad_avx2.rs\n M sim-life/src/senses.rs\n M sim-life/src/simd4.rs\n M sim-life/src/simd4_math.rs\n M sim-patho/src/lib.rs\n M sim-world/src/lib.rs\n M sim-world/src/ocean_chem.rs\n M verification/src/main.rs",
+    "exe_path": "target/release/verification.exe",
+    "exe_bytes": 11734528,
+    "exe_sha256_before": "2B9388CB02B015C6726FF8EFCF25D7AC55DC4C1D0E2ED01D862FD94C2D5F5EF1",
+    "exe_sha256_after": "2B9388CB02B015C6726FF8EFCF25D7AC55DC4C1D0E2ED01D862FD94C2D5F5EF1",
+    "utility_max_pct": 5.0,
+    "defender_max_pct": 5.0,
+    "retries": 3,
+    "retry_settle_s": 60,
+    "settle_schedule_s": [
+      90,
+      60,
+      60,
+      60,
+      60,
+      60
+    ],
+    "run_rc": 0,
+    "rep_tps": [
+      413.8628536102421,
+      415.5059011576384,
+      409.9849266479312,
+      409.5135107465303,
+      410.3805766873054
+    ],
+    "min_saturated_tps": 409.5135107465303,
+    "median_saturated_tps": 410.3805766873054,
+    "max_saturated_tps": 415.5059011576384,
+    "rep_ok": true,
+    "prof_ok": true,
+    "gate_pass": true,
+    "files": {
+      "rep1.json": {
+        "sha256": "18BC8B764D814F29FD29716EE8BA65E25C546CCE7E379464BB5593439C0A45EB",
+        "bytes": 9495,
+        "measured_8thread_saturated_tps": 413.8628536102421,
+        "host_parallel_saturated_tps": 450.4919865218429,
+        "wall_core_ms_per_tick": 13.237448437500001,
+        "live_evolved_ticks_per_second": 2669.5653871295076,
+        "max_phase_overrun_factor": 1.245906640625,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep2.json": {
+        "sha256": "CCCB15026B389B8BFADA247FFBC89275D0315C082145454674E85464085038BE",
+        "bytes": 9462,
+        "measured_8thread_saturated_tps": 415.5059011576384,
+        "host_parallel_saturated_tps": 452.0291163254553,
+        "wall_core_ms_per_tick": 13.164396875,
+        "live_evolved_ticks_per_second": 2657.6484832944147,
+        "max_phase_overrun_factor": 1.2409154296875,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep3.json": {
+        "sha256": "B0249836FC6BF3497D3A2DF427BCCFC379B89762FE0BB10EAE228EBD69C96EA4",
+        "bytes": 9443,
+        "measured_8thread_saturated_tps": 409.9849266479312,
+        "host_parallel_saturated_tps": 450.19886127825527,
+        "wall_core_ms_per_tick": 13.250798437499999,
+        "live_evolved_ticks_per_second": 2606.6985980880922,
+        "max_phase_overrun_factor": 1.2511927734375,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep4.json": {
+        "sha256": "9D832AE02A7AA01FEEF95EAEA7AEC293484D46B1364A34D483CE14FEEA62E239",
+        "bytes": 9449,
+        "measured_8thread_saturated_tps": 409.5135107465303,
+        "host_parallel_saturated_tps": 456.070115079317,
+        "wall_core_ms_per_tick": 13.232348437499999,
+        "live_evolved_ticks_per_second": 2611.629715921189,
+        "max_phase_overrun_factor": 1.2458306640625,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep5.json": {
+        "sha256": "8296C136614D7E0155AF1D3FAB3315552B53490E87F1795EAA9EA2175ECD614F",
+        "bytes": 9438,
+        "measured_8thread_saturated_tps": 410.3805766873054,
+        "host_parallel_saturated_tps": 455.0991369471523,
+        "wall_core_ms_per_tick": 13.154540625000001,
+        "live_evolved_ticks_per_second": 2627.5914227487,
+        "max_phase_overrun_factor": 1.236721484375,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "profile_8t.json": {
+        "sha256": "812F5980382DCD67339AE09DD8A39592D23A18D1322C27064E6C37D2D1119188",
+        "bytes": 17038,
+        "measured_8thread_raw_tps": 416.3259624122707,
+        "measured_8thread_prof_tps": 378.79684651625274,
+        "wall_1core_ms_per_tick": 13.1573734375,
+        "wall_8thread_raw_ms_per_tick": 2.4019640625,
+        "overall_speedup_1t_to_8t": 5.4777561591848345,
+        "ab_epoch_same_vab": {
+          "blocks": [
+            {
+              "block": 0,
+              "epoch_fused": true,
+              "ms_per_tick": 2.37841875
+            },
+            {
+              "block": 1,
+              "epoch_fused": false,
+              "ms_per_tick": 2.4265624999999997
+            },
+            {
+              "block": 2,
+              "epoch_fused": false,
+              "ms_per_tick": 2.387640625
+            },
+            {
+              "block": 3,
+              "epoch_fused": true,
+              "ms_per_tick": 2.2787437500000003
+            },
+            {
+              "block": 4,
+              "epoch_fused": true,
+              "ms_per_tick": 2.2534687499999997
+            },
+            {
+              "block": 5,
+              "epoch_fused": false,
+              "ms_per_tick": 2.4800687499999996
+            },
+            {
+              "block": 6,
+              "epoch_fused": false,
+              "ms_per_tick": 2.696803125
+            },
+            {
+              "block": 7,
+              "epoch_fused": true,
+              "ms_per_tick": 2.288784375
+            }
+          ],
+          "delta_median_on_minus_off_ms": -0.16955156249999925,
+          "delta_on_minus_off_ms": -0.19791484375,
+          "fused_off_mean_ms": 2.49776875,
+          "fused_off_median_ms": 2.4533156249999997,
+          "fused_on_mean_ms": 2.29985390625,
+          "fused_on_median_ms": 2.2837640625000004,
+          "hashes_match": true,
+          "ticks_per_block": 32
+        },
+        "workload_hashes_match": true,
+        "world_audit_passed": true
+      }
+    },
+    "contended_files": {
+      "rep4_contended_1_xi3446xf.json": {
+        "sha256": "14711CF42D87E32C7DFB4BDF7A8EDA753FEA589D3BBB0F9A6A1DB1DDA931FF6C",
+        "bytes": 9461,
+        "measured_8thread_saturated_tps": 385.8080508495011,
+        "host_parallel_saturated_tps": 426.81548299840546,
+        "wall_core_ms_per_tick": 13.252878125,
+        "live_evolved_ticks_per_second": 2507.2249518831336,
+        "max_phase_overrun_factor": 1.2358677734375,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": false
+      }
+    }
+  },
+  "w15": {
+    "milestone": "M3C-2c-w15",
+    "utc_start": "2026-12-09T08:20:36Z",
+    "utc_end": "2026-12-09T08:23:45Z",
+    "git_head": "3721de77fee046291cb1fb0fa936d542f074d836",
+    "git_status_short": "M scripts/static_audit.py\n M sim-geo/src/lib.rs\n M sim-geo/src/tests.rs\n M sim-life/src/brain.rs\n M sim-life/src/lib.rs\n M sim-life/src/mechanics.rs\n M sim-life/src/mechanics/proto3_simd.rs\n M sim-life/src/mechanics/quad_avx2.rs\n M sim-life/src/senses.rs\n M sim-life/src/simd4.rs\n M sim-life/src/simd4_math.rs\n M sim-patho/src/lib.rs\n M sim-patho/src/strain.rs\n M sim-world/src/lib.rs\n M sim-world/src/ocean_chem.rs\n M verification/src/main.rs",
+    "exe_path": "target/release/verification.exe",
+    "exe_bytes": 11737088,
+    "exe_sha256_before": "FA58451F558C8DB037C0929CAE0EA182D0591E4856F471ABA4CAE626B3E68188",
+    "exe_sha256_after": "FA58451F558C8DB037C0929CAE0EA182D0591E4856F471ABA4CAE626B3E68188",
+    "utility_max_pct": 5.0,
+    "defender_max_pct": 5.0,
+    "retries": 3,
+    "retry_settle_s": 60,
+    "settle_schedule_s": [
+      90,
+      60,
+      60,
+      60,
+      60,
+      60
+    ],
+    "run_rc": 4,
+    "rep_tps": [],
+    "min_saturated_tps": null,
+    "median_saturated_tps": null,
+    "max_saturated_tps": null,
+    "rep_ok": false,
+    "prof_ok": false,
+    "gate_pass": false,
+    "files": {},
+    "contended_files": {}
+  },
+  "w15_r2": {
+    "milestone": "M3C-2c-w15-r2",
+    "utc_start": "2026-12-09T08:24:59Z",
+    "utc_end": "2026-12-09T08:35:08Z",
+    "git_head": "3721de77fee046291cb1fb0fa936d542f074d836",
+    "git_status_short": "M scripts/static_audit.py\n M sim-geo/src/lib.rs\n M sim-geo/src/tests.rs\n M sim-life/src/brain.rs\n M sim-life/src/lib.rs\n M sim-life/src/mechanics.rs\n M sim-life/src/mechanics/proto3_simd.rs\n M sim-life/src/mechanics/quad_avx2.rs\n M sim-life/src/senses.rs\n M sim-life/src/simd4.rs\n M sim-life/src/simd4_math.rs\n M sim-patho/src/lib.rs\n M sim-patho/src/strain.rs\n M sim-world/src/lib.rs\n M sim-world/src/ocean_chem.rs\n M verification/src/main.rs",
+    "exe_path": "target/release/verification.exe",
+    "exe_bytes": 11737088,
+    "exe_sha256_before": "FA58451F558C8DB037C0929CAE0EA182D0591E4856F471ABA4CAE626B3E68188",
+    "exe_sha256_after": "FA58451F558C8DB037C0929CAE0EA182D0591E4856F471ABA4CAE626B3E68188",
+    "utility_max_pct": 5.0,
+    "defender_max_pct": 5.0,
+    "retries": 3,
+    "retry_settle_s": 60,
+    "settle_schedule_s": [
+      90,
+      60,
+      60,
+      60,
+      60,
+      60
+    ],
+    "run_rc": 4,
+    "rep_tps": [
+      392.20853237405663
+    ],
+    "min_saturated_tps": 392.20853237405663,
+    "median_saturated_tps": null,
+    "max_saturated_tps": 392.20853237405663,
+    "rep_ok": false,
+    "prof_ok": false,
+    "gate_pass": false,
+    "files": {
+      "rep1.json": {
+        "sha256": "28D50BC0D393F118E01629CE43C1F62CC98C563E746EE6E42D2D853059B4CA43",
+        "bytes": 9456,
+        "measured_8thread_saturated_tps": 392.20853237405663,
+        "host_parallel_saturated_tps": 429.39590705188846,
+        "wall_core_ms_per_tick": 13.160003125,
+        "live_evolved_ticks_per_second": 2546.301376028475,
+        "max_phase_overrun_factor": 1.23004609375,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": false
+      }
+    },
+    "contended_files": {
+      "rep2_contended_1_j7_k1sld.json": {
+        "sha256": "1A4277BAFD4ED94976F7E4964DA21E2466BA382DB22A5EA32BBAE218E14E0E37",
+        "bytes": 9447,
+        "measured_8thread_saturated_tps": 390.46056043292316,
+        "host_parallel_saturated_tps": 430.7336538260926,
+        "wall_core_ms_per_tick": 13.24203125,
+        "live_evolved_ticks_per_second": 2496.4387198498725,
+        "max_phase_overrun_factor": 1.2444875,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": false
+      },
+      "rep2_contended_2__by3bkhk.json": {
+        "sha256": "ABDBF02F8C7823460205F3A53588E1B2AD85BD01ED044B7EFE3030B21765D994",
+        "bytes": 9443,
+        "measured_8thread_saturated_tps": 393.43673752421324,
+        "host_parallel_saturated_tps": 433.11341548502276,
+        "wall_core_ms_per_tick": 12.9978515625,
+        "live_evolved_ticks_per_second": 2575.8539787620966,
+        "max_phase_overrun_factor": 1.221828125,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": false
+      }
+    }
+  },
+  "w15_r3": {
+    "milestone": "M3C-2c-w15-r3",
+    "utc_start": "2026-12-10T22:24:46Z",
+    "utc_end": "2026-12-10T22:32:34Z",
+    "git_head": "3721de77fee046291cb1fb0fa936d542f074d836",
+    "git_status_short": "M scripts/static_audit.py\n M sim-geo/src/lib.rs\n M sim-geo/src/tests.rs\n M sim-life/src/brain.rs\n M sim-life/src/lib.rs\n M sim-life/src/mechanics.rs\n M sim-life/src/mechanics/proto3_simd.rs\n M sim-life/src/mechanics/quad_avx2.rs\n M sim-life/src/senses.rs\n M sim-life/src/simd4.rs\n M sim-life/src/simd4_math.rs\n M sim-patho/src/lib.rs\n M sim-patho/src/strain.rs\n M sim-world/src/lib.rs\n M sim-world/src/ocean_chem.rs\n M verification/src/main.rs",
+    "exe_path": "target/release/verification.exe",
+    "exe_bytes": 11737088,
+    "exe_sha256_before": "FA58451F558C8DB037C0929CAE0EA182D0591E4856F471ABA4CAE626B3E68188",
+    "exe_sha256_after": "FA58451F558C8DB037C0929CAE0EA182D0591E4856F471ABA4CAE626B3E68188",
+    "utility_max_pct": 4.0,
+    "defender_max_pct": 5.0,
+    "retries": 3,
+    "retry_settle_s": 60,
+    "settle_schedule_s": [
+      90,
+      60,
+      60,
+      60,
+      60,
+      60
+    ],
+    "run_rc": 4,
+    "rep_tps": [
+      327.48499709357066,
+      390.58185100400897
+    ],
+    "min_saturated_tps": 327.48499709357066,
+    "median_saturated_tps": null,
+    "max_saturated_tps": 390.58185100400897,
+    "rep_ok": false,
+    "prof_ok": false,
+    "gate_pass": false,
+    "files": {
+      "rep1.json": {
+        "sha256": "3415ECF2905DF4B107CB037FD60B4C812EFC58EA1E48C12888E118B21F864C00",
+        "bytes": 9440,
+        "measured_8thread_saturated_tps": 327.48499709357066,
+        "host_parallel_saturated_tps": 383.8131597538318,
+        "wall_core_ms_per_tick": 13.944125,
+        "live_evolved_ticks_per_second": 2305.6878860222373,
+        "max_phase_overrun_factor": 1.2897005859375,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": false
+      },
+      "rep2.json": {
+        "sha256": "15640B7B686EBD27A148D088D83E12A59476B0789330A010F2C266635490E27D",
+        "bytes": 9470,
+        "measured_8thread_saturated_tps": 390.58185100400897,
+        "host_parallel_saturated_tps": 413.3739387108546,
+        "wall_core_ms_per_tick": 13.091048437500001,
+        "live_evolved_ticks_per_second": 2646.9522148224023,
+        "max_phase_overrun_factor": 1.2298345703125,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": false
+      }
+    },
+    "contended_files": {
+      "rep1_contended_1_k248_kyn.json": {
+        "sha256": "FEA5434B3C60D25A9687F601B9494E1E58281724B859ECA9B00647EBAC56E6AC",
+        "bytes": 9408,
+        "measured_8thread_saturated_tps": 396.16561208206076,
+        "host_parallel_saturated_tps": 414.7073364967727,
+        "wall_core_ms_per_tick": 13.08285625,
+        "live_evolved_ticks_per_second": 2676.3650049593775,
+        "max_phase_overrun_factor": 1.2317255859375,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": false
+      }
+    }
+  },
+  "w15_r4": {
+    "milestone": "M3C-2c-w15-r4",
+    "utc_start": "2026-12-10T22:59:11Z",
+    "utc_end": "2026-12-10T23:07:10Z",
+    "git_head": "3721de77fee046291cb1fb0fa936d542f074d836",
+    "git_status_short": "M scripts/static_audit.py\n M sim-geo/src/lib.rs\n M sim-geo/src/tests.rs\n M sim-life/src/brain.rs\n M sim-life/src/lib.rs\n M sim-life/src/mechanics.rs\n M sim-life/src/mechanics/proto3_simd.rs\n M sim-life/src/mechanics/quad_avx2.rs\n M sim-life/src/senses.rs\n M sim-life/src/simd4.rs\n M sim-life/src/simd4_math.rs\n M sim-patho/src/lib.rs\n M sim-patho/src/strain.rs\n M sim-world/src/lib.rs\n M sim-world/src/ocean_chem.rs\n M verification/src/main.rs",
+    "exe_path": "target/release/verification.exe",
+    "exe_bytes": 11737088,
+    "exe_sha256_before": "FA58451F558C8DB037C0929CAE0EA182D0591E4856F471ABA4CAE626B3E68188",
+    "exe_sha256_after": "FA58451F558C8DB037C0929CAE0EA182D0591E4856F471ABA4CAE626B3E68188",
+    "utility_max_pct": 5.0,
+    "defender_max_pct": 5.0,
+    "retries": 3,
+    "retry_settle_s": 60,
+    "settle_schedule_s": [
+      90,
+      60,
+      60,
+      60,
+      60,
+      60
+    ],
+    "run_rc": 4,
+    "rep_tps": [
+      394.24476563072693
+    ],
+    "min_saturated_tps": 394.24476563072693,
+    "median_saturated_tps": null,
+    "max_saturated_tps": 394.24476563072693,
+    "rep_ok": false,
+    "prof_ok": false,
+    "gate_pass": false,
+    "files": {
+      "rep1.json": {
+        "sha256": "5D2F1976D54A49772CB901C45BCE78756A41C3D645B1ABA73F482857F1616F00",
+        "bytes": 9462,
+        "measured_8thread_saturated_tps": 394.24476563072693,
+        "host_parallel_saturated_tps": 420.26739513015156,
+        "wall_core_ms_per_tick": 13.322496874999999,
+        "live_evolved_ticks_per_second": 2600.872054112362,
+        "max_phase_overrun_factor": 1.2489318359375,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": false
+      }
+    },
+    "contended_files": {
+      "rep1_contended_1_d5g_gh3h.json": {
+        "sha256": "854685327D162E14DCBD776F3DC4B41C7F78C2C258E7EEF4430465581D8CA9E7",
+        "bytes": 9447,
+        "measured_8thread_saturated_tps": 353.1186445540829,
+        "host_parallel_saturated_tps": 372.9612423338982,
+        "wall_core_ms_per_tick": 13.9406515625,
+        "live_evolved_ticks_per_second": 2271.999371650174,
+        "max_phase_overrun_factor": 1.304801953125,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": false
+      }
+    }
+  },
+  "w15_r5": {
+    "milestone": "M3C-2c-w15-r5",
+    "utc_start": "2026-12-10T23:20:32Z",
+    "utc_end": "2026-12-10T23:25:36Z",
+    "git_head": "3721de77fee046291cb1fb0fa936d542f074d836",
+    "git_status_short": "M scripts/static_audit.py\n M sim-geo/src/lib.rs\n M sim-geo/src/tests.rs\n M sim-life/src/brain.rs\n M sim-life/src/lib.rs\n M sim-life/src/mechanics.rs\n M sim-life/src/mechanics/proto3_simd.rs\n M sim-life/src/mechanics/quad_avx2.rs\n M sim-life/src/senses.rs\n M sim-life/src/simd4.rs\n M sim-life/src/simd4_math.rs\n M sim-patho/src/lib.rs\n M sim-patho/src/strain.rs\n M sim-world/src/lib.rs\n M sim-world/src/ocean_chem.rs\n M verification/src/main.rs",
+    "exe_path": "target/release/verification.exe",
+    "exe_bytes": 11737088,
+    "exe_sha256_before": "FA58451F558C8DB037C0929CAE0EA182D0591E4856F471ABA4CAE626B3E68188",
+    "exe_sha256_after": "FA58451F558C8DB037C0929CAE0EA182D0591E4856F471ABA4CAE626B3E68188",
+    "utility_max_pct": 5.0,
+    "defender_max_pct": 5.0,
+    "retries": 3,
+    "retry_settle_s": 60,
+    "settle_schedule_s": [
+      90,
+      60,
+      60,
+      60,
+      60,
+      60
+    ],
+    "run_rc": 4,
+    "fail_fast_reason": "initial_wait_for_quiet_timeout_300s",
+    "rep_tps": [],
+    "min_saturated_tps": null,
+    "median_saturated_tps": null,
+    "max_saturated_tps": null,
+    "rep_ok": false,
+    "prof_ok": false,
+    "gate_pass": false,
+    "pdh_stage_summaries": {},
+    "files": {},
+    "contended_files": {}
+  },
+  "w15_r6": {
+    "milestone": "M3C-2c-w15-r6",
+    "utc_start": "2026-12-10T23:52:38Z",
+    "utc_end": "2026-12-11T00:04:46Z",
+    "git_head": "3721de77fee046291cb1fb0fa936d542f074d836",
+    "git_status_short": "M scripts/static_audit.py\n M sim-geo/src/lib.rs\n M sim-geo/src/tests.rs\n M sim-life/src/brain.rs\n M sim-life/src/lib.rs\n M sim-life/src/mechanics.rs\n M sim-life/src/mechanics/proto3_simd.rs\n M sim-life/src/mechanics/quad_avx2.rs\n M sim-life/src/senses.rs\n M sim-life/src/simd4.rs\n M sim-life/src/simd4_math.rs\n M sim-patho/src/lib.rs\n M sim-patho/src/strain.rs\n M sim-world/src/lib.rs\n M sim-world/src/ocean_chem.rs\n M verification/src/main.rs",
+    "exe_path": "target/release/verification.exe",
+    "exe_bytes": 11737088,
+    "exe_sha256_before": "FA58451F558C8DB037C0929CAE0EA182D0591E4856F471ABA4CAE626B3E68188",
+    "exe_sha256_after": "FA58451F558C8DB037C0929CAE0EA182D0591E4856F471ABA4CAE626B3E68188",
+    "utility_max_pct": 5.0,
+    "defender_max_pct": 5.0,
+    "retries": 3,
+    "retry_settle_s": 60,
+    "settle_schedule_s": [
+      60,
+      60,
+      60,
+      60,
+      60,
+      60
+    ],
+    "run_rc": 0,
+    "fail_fast_reason": null,
+    "rep_tps": [
+      428.1363159271392,
+      423.2213626273053,
+      428.7156416231978,
+      412.4027551081559,
+      406.87879462157093
+    ],
+    "min_saturated_tps": 406.87879462157093,
+    "median_saturated_tps": 423.2213626273053,
+    "max_saturated_tps": 428.7156416231978,
+    "rep_ok": true,
+    "prof_ok": true,
+    "gate_pass": false,
+    "pdh_stage_summaries": {
+      "rep1.json": {
+        "sample_count": 49,
+        "utility_pct": {
+          "min": 1.8441481302667144,
+          "mean": 13.07384809552936,
+          "max": 99.05367306530239
+        },
+        "perf_pct": {
+          "min": 74.39584802673944,
+          "mean": 104.73621417968114,
+          "max": 145.40961337947135
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 15.333092976991924,
+          "max": 100.0
+        },
+        "thrm_k": {
+          "min": 336.0,
+          "mean": 345.1020408163265,
+          "max": 360.0
+        }
+      },
+      "rep2.json": {
+        "sample_count": 8,
+        "utility_pct": {
+          "min": 1.8148922954409716,
+          "mean": 26.245049705724185,
+          "max": 97.12474692737253
+        },
+        "perf_pct": {
+          "min": 80.24444756817543,
+          "mean": 113.80670982368575,
+          "max": 145.62677147905322
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 2.42651586082882,
+          "max": 8.567707595991225
+        },
+        "thrm_k": {
+          "min": 335.0,
+          "mean": 345.0,
+          "max": 358.0
+        }
+      },
+      "rep3.json": {
+        "sample_count": 8,
+        "utility_pct": {
+          "min": 2.0315652446499888,
+          "mean": 26.0280664682605,
+          "max": 94.68071809651516
+        },
+        "perf_pct": {
+          "min": 77.60769523141245,
+          "mean": 112.79033345839528,
+          "max": 145.7599304929692
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 3.0143096077824927,
+          "max": 9.336652035925445
+        },
+        "thrm_k": {
+          "min": 333.0,
+          "mean": 343.5,
+          "max": 356.0
+        }
+      },
+      "rep4.json": {
+        "sample_count": 13,
+        "utility_pct": {
+          "min": 2.145823238376986,
+          "mean": 18.65351744366523,
+          "max": 98.36768488016986
+        },
+        "perf_pct": {
+          "min": 75.48727150386901,
+          "mean": 111.86999227788831,
+          "max": 144.01684276975686
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 4.3561014180803355,
+          "max": 12.395549521732596
+        },
+        "thrm_k": {
+          "min": 335.0,
+          "mean": 343.84615384615387,
+          "max": 356.0
+        }
+      },
+      "rep5.json": {
+        "sample_count": 8,
+        "utility_pct": {
+          "min": 2.372685137452275,
+          "mean": 26.936498218870366,
+          "max": 97.14234043502225
+        },
+        "perf_pct": {
+          "min": 77.99569572703084,
+          "mean": 111.53744260541407,
+          "max": 145.34004085047155
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 2.7199035778194864,
+          "max": 7.775777336373508
+        },
+        "thrm_k": {
+          "min": 335.0,
+          "mean": 344.125,
+          "max": 358.0
+        }
+      },
+      "profile_8t.json": {
+        "sample_count": 7,
+        "utility_pct": {
+          "min": 2.129802804152364,
+          "mean": 11.996836003802544,
+          "max": 29.71443148919925
+        },
+        "perf_pct": {
+          "min": 76.71522287154806,
+          "mean": 108.70477135473806,
+          "max": 138.65532099672657
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 2.887933516363524,
+          "max": 9.332592698776757
+        },
+        "thrm_k": {
+          "min": 333.0,
+          "mean": 340.42857142857144,
+          "max": 354.0
+        }
+      }
+    },
+    "files": {
+      "rep1.json": {
+        "sha256": "669CD3EA1969E5A10A3DB2C57B3FD306418DB57ACE4055010635DEC847780463",
+        "bytes": 9438,
+        "measured_8thread_saturated_tps": 428.1363159271392,
+        "host_parallel_saturated_tps": 432.63120893383444,
+        "wall_core_ms_per_tick": 13.029745312500001,
+        "live_evolved_ticks_per_second": 2665.4663391492254,
+        "max_phase_overrun_factor": 1.229375,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep2.json": {
+        "sha256": "4EDD826C5B7F641CB628FF94C0CA8D7132DD0D6EE449CA25BF54525B7E552FD6",
+        "bytes": 9455,
+        "measured_8thread_saturated_tps": 423.2213626273053,
+        "host_parallel_saturated_tps": 463.2920665576965,
+        "wall_core_ms_per_tick": 13.0630171875,
+        "live_evolved_ticks_per_second": 2708.2241547411577,
+        "max_phase_overrun_factor": 1.228594140625,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep3.json": {
+        "sha256": "18EA9D47F2FC544B0091023E556C9425336705EB962FA060A99C3985325A5270",
+        "bytes": 9430,
+        "measured_8thread_saturated_tps": 428.7156416231978,
+        "host_parallel_saturated_tps": 464.44189323932255,
+        "wall_core_ms_per_tick": 13.052637500000001,
+        "live_evolved_ticks_per_second": 2693.177368381065,
+        "max_phase_overrun_factor": 1.2261701171875,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep4.json": {
+        "sha256": "E8F71BE57186FC95C3AC4B4D8CB55E2D3F103391037D6C0B3C0DBD178942F61E",
+        "bytes": 9475,
+        "measured_8thread_saturated_tps": 412.4027551081559,
+        "host_parallel_saturated_tps": 430.143372162734,
+        "wall_core_ms_per_tick": 13.160284375,
+        "live_evolved_ticks_per_second": 2700.875202915943,
+        "max_phase_overrun_factor": 1.2349857421875,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep5.json": {
+        "sha256": "8DC4C1AFC79AC923F96022F42E6C5484136AD853C7A84D80741A7918A493CFEF",
+        "bytes": 9448,
+        "measured_8thread_saturated_tps": 406.87879462157093,
+        "host_parallel_saturated_tps": 430.9004067969153,
+        "wall_core_ms_per_tick": 13.0568296875,
+        "live_evolved_ticks_per_second": 2643.2167224757955,
+        "max_phase_overrun_factor": 1.230636328125,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "profile_8t.json": {
+        "sha256": "D51B290D3A49A698A01AFAA786A6D55428A6D9CA5FCA7E7473681652AF210837",
+        "bytes": 16984,
+        "measured_8thread_raw_tps": 407.80565511748307,
+        "measured_8thread_prof_tps": 374.59913502718473,
+        "wall_1core_ms_per_tick": 13.0728390625,
+        "wall_8thread_raw_ms_per_tick": 2.4521484375,
+        "overall_speedup_1t_to_8t": 5.3311776981282355,
+        "ab_epoch_same_vab": {
+          "blocks": [
+            {
+              "block": 0,
+              "epoch_fused": true,
+              "ms_per_tick": 2.23736875
+            },
+            {
+              "block": 1,
+              "epoch_fused": false,
+              "ms_per_tick": 2.34909375
+            },
+            {
+              "block": 2,
+              "epoch_fused": false,
+              "ms_per_tick": 2.3445312499999997
+            },
+            {
+              "block": 3,
+              "epoch_fused": true,
+              "ms_per_tick": 2.214190625
+            },
+            {
+              "block": 4,
+              "epoch_fused": true,
+              "ms_per_tick": 2.216684375
+            },
+            {
+              "block": 5,
+              "epoch_fused": false,
+              "ms_per_tick": 3.058575
+            },
+            {
+              "block": 6,
+              "epoch_fused": false,
+              "ms_per_tick": 2.561740625
+            },
+            {
+              "block": 7,
+              "epoch_fused": true,
+              "ms_per_tick": 2.275640625
+            }
+          ],
+          "delta_median_on_minus_off_ms": -0.2283906250000003,
+          "delta_on_minus_off_ms": -0.34251406250000027,
+          "fused_off_mean_ms": 2.57848515625,
+          "fused_off_median_ms": 2.4554171875,
+          "fused_on_mean_ms": 2.23597109375,
+          "fused_on_median_ms": 2.2270265625,
+          "hashes_match": true,
+          "ticks_per_block": 32
+        },
+        "workload_hashes_match": true,
+        "world_audit_passed": true
+      }
+    },
+    "contended_files": {
+      "rep1_contended_1_nrf_7xcq.json": {
+        "sha256": "4677CA38449D1528C92B35A6B91F4719F2D0133C4CFADBA1094FD1022C79CFA4",
+        "bytes": 9474,
+        "measured_8thread_saturated_tps": 426.2747780540423,
+        "host_parallel_saturated_tps": 460.7163707643788,
+        "wall_core_ms_per_tick": 13.1580390625,
+        "live_evolved_ticks_per_second": 2501.939980805429,
+        "max_phase_overrun_factor": 1.2366748046875,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      }
+    }
+  },
+  "w15_r7": {
+    "milestone": "M3C-2c-w15-r7",
+    "utc_start": "2026-12-11T00:06:35Z",
+    "utc_end": "2026-12-11T00:17:50Z",
+    "git_head": "3721de77fee046291cb1fb0fa936d542f074d836",
+    "git_status_short": "M scripts/static_audit.py\n M sim-geo/src/lib.rs\n M sim-geo/src/tests.rs\n M sim-life/src/brain.rs\n M sim-life/src/lib.rs\n M sim-life/src/mechanics.rs\n M sim-life/src/mechanics/proto3_simd.rs\n M sim-life/src/mechanics/quad_avx2.rs\n M sim-life/src/senses.rs\n M sim-life/src/simd4.rs\n M sim-life/src/simd4_math.rs\n M sim-patho/src/lib.rs\n M sim-patho/src/strain.rs\n M sim-world/src/lib.rs\n M sim-world/src/ocean_chem.rs\n M verification/src/main.rs",
+    "exe_path": "target/release/verification.exe",
+    "exe_bytes": 11737088,
+    "exe_sha256_before": "FA58451F558C8DB037C0929CAE0EA182D0591E4856F471ABA4CAE626B3E68188",
+    "exe_sha256_after": "FA58451F558C8DB037C0929CAE0EA182D0591E4856F471ABA4CAE626B3E68188",
+    "utility_max_pct": 5.0,
+    "defender_max_pct": 5.0,
+    "retries": 3,
+    "retry_settle_s": 60,
+    "settle_schedule_s": [
+      60,
+      60,
+      60,
+      60,
+      60,
+      60
+    ],
+    "run_rc": 0,
+    "fail_fast_reason": null,
+    "rep_tps": [
+      417.26947980187526,
+      424.99530180974955,
+      423.3081398848205,
+      406.09085521465073,
+      406.88086401151475
+    ],
+    "min_saturated_tps": 406.09085521465073,
+    "median_saturated_tps": 417.26947980187526,
+    "max_saturated_tps": 424.99530180974955,
+    "rep_ok": true,
+    "prof_ok": true,
+    "gate_pass": true,
+    "pdh_stage_summaries": {
+      "rep1.json": {
+        "sample_count": 8,
+        "utility_pct": {
+          "min": 2.1462199677071694,
+          "mean": 26.85061571714427,
+          "max": 86.14175787680593
+        },
+        "perf_pct": {
+          "min": 77.50951616601697,
+          "mean": 113.76197710285467,
+          "max": 145.09251313502688
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 4.566116636984335,
+          "max": 20.204254695257422
+        },
+        "thrm_k": {
+          "min": 334.0,
+          "mean": 344.25,
+          "max": 356.0
+        }
+      },
+      "rep2.json": {
+        "sample_count": 13,
+        "utility_pct": {
+          "min": 2.084918742952925,
+          "mean": 17.64089509991149,
+          "max": 97.38139083772235
+        },
+        "perf_pct": {
+          "min": 72.47713937783682,
+          "mean": 103.7179154466407,
+          "max": 143.82758627789283
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 2.805899350113562,
+          "max": 6.991032686265719
+        },
+        "thrm_k": {
+          "min": 334.0,
+          "mean": 340.2307692307692,
+          "max": 357.0
+        }
+      },
+      "rep3.json": {
+        "sample_count": 8,
+        "utility_pct": {
+          "min": 2.433340445723967,
+          "mean": 26.573401376941295,
+          "max": 96.95034492174075
+        },
+        "perf_pct": {
+          "min": 75.3601901571506,
+          "mean": 112.03630787949238,
+          "max": 145.49436527949666
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 2.332114743927066,
+          "max": 7.793637060223142
+        },
+        "thrm_k": {
+          "min": 335.0,
+          "mean": 346.375,
+          "max": 359.0
+        }
+      },
+      "rep4.json": {
+        "sample_count": 8,
+        "utility_pct": {
+          "min": 1.912759084919438,
+          "mean": 26.339596854080565,
+          "max": 96.42965618349342
+        },
+        "perf_pct": {
+          "min": 72.76891047883414,
+          "mean": 109.72255435342906,
+          "max": 145.37384471928812
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 1.8457205265477494,
+          "max": 7.00123709681338
+        },
+        "thrm_k": {
+          "min": 336.0,
+          "mean": 345.25,
+          "max": 358.0
+        }
+      },
+      "rep5.json": {
+        "sample_count": 24,
+        "utility_pct": {
+          "min": 2.071582578013571,
+          "mean": 14.146844078001568,
+          "max": 104.1628525959817
+        },
+        "perf_pct": {
+          "min": 73.14708517668141,
+          "mean": 110.11434581296074,
+          "max": 145.71905516158225
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 20.403495704053483,
+          "max": 85.32842146118897
+        },
+        "thrm_k": {
+          "min": 338.0,
+          "mean": 345.0833333333333,
+          "max": 358.0
+        }
+      },
+      "profile_8t.json": {
+        "sample_count": 10,
+        "utility_pct": {
+          "min": 2.290940901370381,
+          "mean": 9.559153690608197,
+          "max": 25.223346875456357
+        },
+        "perf_pct": {
+          "min": 77.32808320950966,
+          "mean": 106.30669624644376,
+          "max": 137.95937301526814
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 3.336891394593075,
+          "max": 18.577396480430497
+        },
+        "thrm_k": {
+          "min": 334.0,
+          "mean": 342.8,
+          "max": 359.0
+        }
+      }
+    },
+    "files": {
+      "rep1.json": {
+        "sha256": "00785F0BDAA94B0EBA15FB68BD1106243021D3D32D5508400430232C384AABD0",
+        "bytes": 9463,
+        "measured_8thread_saturated_tps": 417.26947980187526,
+        "host_parallel_saturated_tps": 428.2981972661191,
+        "wall_core_ms_per_tick": 12.98040625,
+        "live_evolved_ticks_per_second": 2678.8961064442624,
+        "max_phase_overrun_factor": 1.218611328125,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep2.json": {
+        "sha256": "E6F3276D5747A1E66CFBACD8FCF6526AB704BAB4FF9F116FA10EBA92270CE10D",
+        "bytes": 9448,
+        "measured_8thread_saturated_tps": 424.99530180974955,
+        "host_parallel_saturated_tps": 455.6178391469695,
+        "wall_core_ms_per_tick": 13.0383703125,
+        "live_evolved_ticks_per_second": 2673.5282874599025,
+        "max_phase_overrun_factor": 1.2245052734375,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep3.json": {
+        "sha256": "6C7B9E0E2B8F0CDE0C6D47217614CE7414B47A077F6656E50D27C93BDE7E0153",
+        "bytes": 9465,
+        "measured_8thread_saturated_tps": 423.3081398848205,
+        "host_parallel_saturated_tps": 454.2741160996876,
+        "wall_core_ms_per_tick": 12.9719390625,
+        "live_evolved_ticks_per_second": 2666.7099833425027,
+        "max_phase_overrun_factor": 1.2198728515625,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep4.json": {
+        "sha256": "B70F1DCD9959FBBE076B15552E56A7FA21178FF2B22F2D753BF747F56C288E11",
+        "bytes": 9489,
+        "measured_8thread_saturated_tps": 406.09085521465073,
+        "host_parallel_saturated_tps": 432.2069839246015,
+        "wall_core_ms_per_tick": 13.26146875,
+        "live_evolved_ticks_per_second": 2678.1130718823265,
+        "max_phase_overrun_factor": 1.2439916015625,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep5.json": {
+        "sha256": "258D7E6CEFFFC6EEC6F8213E83D561D3710512FDAD6EEE51D5251B1BC1C47BBA",
+        "bytes": 9475,
+        "measured_8thread_saturated_tps": 406.88086401151475,
+        "host_parallel_saturated_tps": 430.1861630620651,
+        "wall_core_ms_per_tick": 12.961340625,
+        "live_evolved_ticks_per_second": 2679.4369048212466,
+        "max_phase_overrun_factor": 1.2184201171875,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "profile_8t.json": {
+        "sha256": "8633935E2410487A095B287FC8237CD05613B51F19E6F9BBC8DAEF2DF0E0DEE3",
+        "bytes": 17033,
+        "measured_8thread_raw_tps": 409.49438320868285,
+        "measured_8thread_prof_tps": 373.0401548582943,
+        "wall_1core_ms_per_tick": 13.150832812500001,
+        "wall_8thread_raw_ms_per_tick": 2.4420359375,
+        "overall_speedup_1t_to_8t": 5.385192171235195,
+        "ab_epoch_same_vab": {
+          "blocks": [
+            {
+              "block": 0,
+              "epoch_fused": true,
+              "ms_per_tick": 2.2128406249999997
+            },
+            {
+              "block": 1,
+              "epoch_fused": false,
+              "ms_per_tick": 2.3653468749999997
+            },
+            {
+              "block": 2,
+              "epoch_fused": false,
+              "ms_per_tick": 2.360859375
+            },
+            {
+              "block": 3,
+              "epoch_fused": true,
+              "ms_per_tick": 2.6067843749999997
+            },
+            {
+              "block": 4,
+              "epoch_fused": true,
+              "ms_per_tick": 2.27919375
+            },
+            {
+              "block": 5,
+              "epoch_fused": false,
+              "ms_per_tick": 2.4729468750000003
+            },
+            {
+              "block": 6,
+              "epoch_fused": false,
+              "ms_per_tick": 2.476778125
+            },
+            {
+              "block": 7,
+              "epoch_fused": true,
+              "ms_per_tick": 2.286278125
+            }
+          ],
+          "delta_median_on_minus_off_ms": -0.1364109375,
+          "delta_on_minus_off_ms": -0.07270859375000072,
+          "fused_off_mean_ms": 2.4189828125000004,
+          "fused_off_median_ms": 2.419146875,
+          "fused_on_mean_ms": 2.3462742187499996,
+          "fused_on_median_ms": 2.2827359375,
+          "hashes_match": true,
+          "ticks_per_block": 32
+        },
+        "workload_hashes_match": true,
+        "world_audit_passed": true
+      }
+    },
+    "contended_files": {}
+  },
+  "w16": {
+    "milestone": "M3C-2c-w16",
+    "utc_start": "2026-12-11T00:47:40Z",
+    "utc_end": "2026-12-11T00:59:18Z",
+    "git_head": "3721de77fee046291cb1fb0fa936d542f074d836",
+    "git_status_short": "M scripts/static_audit.py\n M sim-geo/src/lib.rs\n M sim-geo/src/tests.rs\n M sim-life/src/brain.rs\n M sim-life/src/lib.rs\n M sim-life/src/mechanics.rs\n M sim-life/src/mechanics/proto3_simd.rs\n M sim-life/src/mechanics/quad_avx2.rs\n M sim-life/src/senses.rs\n M sim-life/src/simd4.rs\n M sim-life/src/simd4_math.rs\n M sim-patho/src/lib.rs\n M sim-patho/src/strain.rs\n M sim-world/src/lib.rs\n M sim-world/src/ocean_chem.rs\n M verification/src/main.rs",
+    "exe_path": "target/release/verification.exe",
+    "exe_bytes": 11737088,
+    "exe_sha256_before": "421D7153DD3C3D4E5EFC0E55D20CABAB1619238A08EA7D95ADD62A123B669789",
+    "exe_sha256_after": "421D7153DD3C3D4E5EFC0E55D20CABAB1619238A08EA7D95ADD62A123B669789",
+    "utility_max_pct": 5.0,
+    "defender_max_pct": 5.0,
+    "retries": 3,
+    "retry_settle_s": 60,
+    "settle_schedule_s": [
+      60,
+      60,
+      60,
+      60,
+      60,
+      60
+    ],
+    "run_rc": 0,
+    "fail_fast_reason": null,
+    "rep_tps": [
+      423.68084651433134,
+      417.3783293258492,
+      419.485631961659,
+      406.9652095616476,
+      429.2614087957004
+    ],
+    "min_saturated_tps": 406.9652095616476,
+    "median_saturated_tps": 419.485631961659,
+    "max_saturated_tps": 429.2614087957004,
+    "rep_ok": true,
+    "prof_ok": true,
+    "gate_pass": true,
+    "pdh_stage_summaries": {
+      "rep1.json": {
+        "sample_count": 43,
+        "utility_pct": {
+          "min": 1.8196624639795254,
+          "mean": 12.148196653403453,
+          "max": 99.46982765477505
+        },
+        "perf_pct": {
+          "min": 70.0432051478474,
+          "mean": 96.7789633821465,
+          "max": 145.37257153081154
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 3.483720079223222,
+          "max": 20.153561956663072
+        },
+        "thrm_k": {
+          "min": 332.0,
+          "mean": 340.0232558139535,
+          "max": 357.0
+        }
+      },
+      "rep2.json": {
+        "sample_count": 8,
+        "utility_pct": {
+          "min": 2.037011848543389,
+          "mean": 26.96692203938489,
+          "max": 97.21871228453423
+        },
+        "perf_pct": {
+          "min": 75.80946026097271,
+          "mean": 111.51511727235132,
+          "max": 145.40079565840017
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 2.235571686523436,
+          "max": 5.4358841011361205
+        },
+        "thrm_k": {
+          "min": 334.0,
+          "mean": 344.125,
+          "max": 357.0
+        }
+      },
+      "rep3.json": {
+        "sample_count": 8,
+        "utility_pct": {
+          "min": 2.322072163222293,
+          "mean": 27.4296975206021,
+          "max": 96.00623452222308
+        },
+        "perf_pct": {
+          "min": 76.91681131976225,
+          "mean": 112.74007980246496,
+          "max": 145.50583137706917
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 1.8452600372633432,
+          "max": 6.231490603460541
+        },
+        "thrm_k": {
+          "min": 334.0,
+          "mean": 345.0,
+          "max": 358.0
+        }
+      },
+      "rep4.json": {
+        "sample_count": 8,
+        "utility_pct": {
+          "min": 2.626172397681114,
+          "mean": 26.988234464987908,
+          "max": 96.19102354280199
+        },
+        "perf_pct": {
+          "min": 80.2484076433121,
+          "mean": 112.85124367649026,
+          "max": 145.5992700107288
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 3.10456874574866,
+          "max": 10.086855460488477
+        },
+        "thrm_k": {
+          "min": 335.0,
+          "mean": 344.875,
+          "max": 356.0
+        }
+      },
+      "rep5.json": {
+        "sample_count": 8,
+        "utility_pct": {
+          "min": 2.0271143041399644,
+          "mean": 27.27867865371058,
+          "max": 100.57536070961463
+        },
+        "perf_pct": {
+          "min": 71.89332284172662,
+          "mean": 113.78259820149636,
+          "max": 144.33276402521417
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 9.731966395041953,
+          "max": 41.26983462513834
+        },
+        "thrm_k": {
+          "min": 336.0,
+          "mean": 345.0,
+          "max": 358.0
+        }
+      },
+      "profile_8t.json": {
+        "sample_count": 7,
+        "utility_pct": {
+          "min": 2.109917447842479,
+          "mean": 12.046945883446492,
+          "max": 29.198974933880205
+        },
+        "perf_pct": {
+          "min": 74.60461141928616,
+          "mean": 110.35263826843982,
+          "max": 140.38462354102265
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 3.6679382233379862,
+          "max": 9.340005800268134
+        },
+        "thrm_k": {
+          "min": 334.0,
+          "mean": 340.85714285714283,
+          "max": 353.0
+        }
+      }
+    },
+    "files": {
+      "rep1.json": {
+        "sha256": "C046BF4D0C7CDE8ACCF4223B29100DC698E11EF7797B6F772B886E97BE5245D9",
+        "bytes": 9424,
+        "measured_8thread_saturated_tps": 423.68084651433134,
+        "host_parallel_saturated_tps": 450.2327492266901,
+        "wall_core_ms_per_tick": 12.980218749999999,
+        "live_evolved_ticks_per_second": 2656.935812231959,
+        "max_phase_overrun_factor": 1.2245072265625,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep2.json": {
+        "sha256": "C28C73B257A1A292A239B85B51B3BF236561319E97C729A8DEC316746F9F6A9F",
+        "bytes": 9415,
+        "measured_8thread_saturated_tps": 417.3783293258492,
+        "host_parallel_saturated_tps": 451.62464910881755,
+        "wall_core_ms_per_tick": 12.951259375,
+        "live_evolved_ticks_per_second": 2643.423556188804,
+        "max_phase_overrun_factor": 1.2181326171875,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep3.json": {
+        "sha256": "839C8D93858BBE36D91C41D52E72C031741F92925DA8CC2C95DD646ECAA9E278",
+        "bytes": 9465,
+        "measured_8thread_saturated_tps": 419.485631961659,
+        "host_parallel_saturated_tps": 454.64458514747173,
+        "wall_core_ms_per_tick": 13.03428125,
+        "live_evolved_ticks_per_second": 2607.3090524070712,
+        "max_phase_overrun_factor": 1.227518359375,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep4.json": {
+        "sha256": "639FE6821C27F2B8CDCFD3C69A8BA55204A602A331D52DF88359865C072BEDF3",
+        "bytes": 9464,
+        "measured_8thread_saturated_tps": 406.9652095616476,
+        "host_parallel_saturated_tps": 444.70849011044754,
+        "wall_core_ms_per_tick": 13.14775625,
+        "live_evolved_ticks_per_second": 2660.166059047763,
+        "max_phase_overrun_factor": 1.23221796875,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep5.json": {
+        "sha256": "E05BFC953FCD15E01BC3292DF97BC513848A594F962BC8FB901A576A4D0394D7",
+        "bytes": 9421,
+        "measured_8thread_saturated_tps": 429.2614087957004,
+        "host_parallel_saturated_tps": 450.613467991658,
+        "wall_core_ms_per_tick": 13.120034375000001,
+        "live_evolved_ticks_per_second": 2664.738461222184,
+        "max_phase_overrun_factor": 1.233701171875,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "profile_8t.json": {
+        "sha256": "463B426CD3D720148154337B1F8CD7CC2F900A8532E73479F8C3CC6E0EB01EEC",
+        "bytes": 17052,
+        "measured_8thread_raw_tps": 425.657008243114,
+        "measured_8thread_prof_tps": 388.21995086591244,
+        "wall_1core_ms_per_tick": 13.175982812500001,
+        "wall_8thread_raw_ms_per_tick": 2.3493093750000003,
+        "overall_speedup_1t_to_8t": 5.6084494246314405,
+        "ab_epoch_same_vab": {
+          "blocks": [
+            {
+              "block": 0,
+              "epoch_fused": true,
+              "ms_per_tick": 2.3132687499999998
+            },
+            {
+              "block": 1,
+              "epoch_fused": false,
+              "ms_per_tick": 2.4252499999999997
+            },
+            {
+              "block": 2,
+              "epoch_fused": false,
+              "ms_per_tick": 2.69935
+            },
+            {
+              "block": 3,
+              "epoch_fused": true,
+              "ms_per_tick": 2.297428125
+            },
+            {
+              "block": 4,
+              "epoch_fused": true,
+              "ms_per_tick": 2.274575
+            },
+            {
+              "block": 5,
+              "epoch_fused": false,
+              "ms_per_tick": 2.45934375
+            },
+            {
+              "block": 6,
+              "epoch_fused": false,
+              "ms_per_tick": 2.4614687500000003
+            },
+            {
+              "block": 7,
+              "epoch_fused": true,
+              "ms_per_tick": 2.204984375
+            }
+          ],
+          "delta_median_on_minus_off_ms": -0.17440468750000004,
+          "delta_on_minus_off_ms": -0.23878906249999954,
+          "fused_off_mean_ms": 2.511353125,
+          "fused_off_median_ms": 2.46040625,
+          "fused_on_mean_ms": 2.2725640625000003,
+          "fused_on_median_ms": 2.2860015625,
+          "hashes_match": true,
+          "ticks_per_block": 32
+        },
+        "workload_hashes_match": true,
+        "world_audit_passed": true
+      }
+    },
+    "contended_files": {
+      "rep1_contended_1_10y9cyz3.json": {
+        "sha256": "D1DF43E69CF26E35EF33B9C5EA8AFD1DCCDA3FC4A1D3E64C323FCC8860EBA900",
+        "bytes": 9429,
+        "measured_8thread_saturated_tps": 420.6709833644345,
+        "host_parallel_saturated_tps": 451.18082481494537,
+        "wall_core_ms_per_tick": 13.18318125,
+        "live_evolved_ticks_per_second": 2667.651839522115,
+        "max_phase_overrun_factor": 1.2386947265625,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      }
+    }
+  },
+  "w17": {
+    "milestone": "M3C-2c-w17",
+    "utc_start": "2026-12-11T01:21:17Z",
+    "utc_end": "2026-12-11T01:23:22Z",
+    "git_head": "3721de77fee046291cb1fb0fa936d542f074d836",
+    "git_status_short": "M scripts/static_audit.py\n M sim-geo/src/lib.rs\n M sim-geo/src/tests.rs\n M sim-life/src/brain.rs\n M sim-life/src/lib.rs\n M sim-life/src/mechanics.rs\n M sim-life/src/mechanics/proto3_simd.rs\n M sim-life/src/mechanics/quad_avx2.rs\n M sim-life/src/senses.rs\n M sim-life/src/simd4.rs\n M sim-life/src/simd4_math.rs\n M sim-patho/src/lib.rs\n M sim-patho/src/strain.rs\n M sim-world/src/lib.rs\n M sim-world/src/ocean_chem.rs\n M verification/src/main.rs",
+    "exe_path": "target/release/verification.exe",
+    "exe_bytes": 11738624,
+    "exe_sha256_before": "3BD1F63D09A3B93A6B7C4C85AE34403D2F830DDB07ACD847CB829D329019CB86",
+    "exe_sha256_after": "3BD1F63D09A3B93A6B7C4C85AE34403D2F830DDB07ACD847CB829D329019CB86",
+    "utility_max_pct": 5.0,
+    "defender_max_pct": 5.0,
+    "retries": 3,
+    "retry_settle_s": 60,
+    "settle_schedule_s": [
+      60,
+      60,
+      60,
+      60,
+      60,
+      60
+    ],
+    "run_rc": 1,
+    "fail_fast_reason": "fail_fast_clean_rep1_below_403 (390.9053 < 403.0)",
+    "rep_tps": [
+      390.90534288201076
+    ],
+    "min_saturated_tps": 390.90534288201076,
+    "median_saturated_tps": null,
+    "max_saturated_tps": 390.90534288201076,
+    "rep_ok": false,
+    "prof_ok": false,
+    "gate_pass": false,
+    "pdh_stage_summaries": {
+      "rep1.json": {
+        "sample_count": 8,
+        "utility_pct": {
+          "min": 2.2495265770789588,
+          "mean": 27.294788704545173,
+          "max": 87.0809577872304
+        },
+        "perf_pct": {
+          "min": 77.23819539140685,
+          "mean": 113.49348365499173,
+          "max": 145.22246335888127
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 5.634157019422966,
+          "max": 21.823684878560794
+        },
+        "thrm_k": {
+          "min": 333.0,
+          "mean": 344.125,
+          "max": 357.0
+        }
+      }
+    },
+    "files": {
+      "rep1.json": {
+        "sha256": "BB95EC6F458563B3583DCA9084B2FDD138EDD803F16E94214EA5038D94B3BCC6",
+        "bytes": 9455,
+        "measured_8thread_saturated_tps": 390.90534288201076,
+        "host_parallel_saturated_tps": 408.08987159197136,
+        "wall_core_ms_per_tick": 13.0259921875,
+        "live_evolved_ticks_per_second": 2661.590151310685,
+        "max_phase_overrun_factor": 1.2283482421875,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": false
+      }
+    },
+    "contended_files": {}
+  },
+  "w17_r2": {
+    "milestone": "M3C-2c-w17-r2",
+    "utc_start": "2026-12-11T01:25:55Z",
+    "utc_end": "2026-12-11T01:37:12Z",
+    "git_head": "3721de77fee046291cb1fb0fa936d542f074d836",
+    "git_status_short": "M scripts/static_audit.py\n M sim-geo/src/lib.rs\n M sim-geo/src/tests.rs\n M sim-life/src/brain.rs\n M sim-life/src/lib.rs\n M sim-life/src/mechanics.rs\n M sim-life/src/mechanics/proto3_simd.rs\n M sim-life/src/mechanics/quad_avx2.rs\n M sim-life/src/senses.rs\n M sim-life/src/simd4.rs\n M sim-life/src/simd4_math.rs\n M sim-patho/src/lib.rs\n M sim-patho/src/strain.rs\n M sim-world/src/lib.rs\n M sim-world/src/ocean_chem.rs\n M verification/src/main.rs",
+    "exe_path": "target/release/verification.exe",
+    "exe_bytes": 11738624,
+    "exe_sha256_before": "3BD1F63D09A3B93A6B7C4C85AE34403D2F830DDB07ACD847CB829D329019CB86",
+    "exe_sha256_after": "3BD1F63D09A3B93A6B7C4C85AE34403D2F830DDB07ACD847CB829D329019CB86",
+    "utility_max_pct": 5.0,
+    "defender_max_pct": 5.0,
+    "retries": 3,
+    "retry_settle_s": 60,
+    "settle_schedule_s": [
+      60,
+      60,
+      60,
+      60,
+      60,
+      60
+    ],
+    "run_rc": 0,
+    "fail_fast_reason": null,
+    "rep_tps": [
+      426.6547203344973,
+      412.8659346897699,
+      415.1937560049019,
+      417.587207215907,
+      417.61636325315317
+    ],
+    "min_saturated_tps": 412.8659346897699,
+    "median_saturated_tps": 417.587207215907,
+    "max_saturated_tps": 426.6547203344973,
+    "rep_ok": true,
+    "prof_ok": true,
+    "gate_pass": true,
+    "pdh_stage_summaries": {
+      "rep1.json": {
+        "sample_count": 8,
+        "utility_pct": {
+          "min": 2.1915556147867714,
+          "mean": 26.65323592653543,
+          "max": 100.43725408839225
+        },
+        "perf_pct": {
+          "min": 72.69157270657985,
+          "mean": 113.23631871932784,
+          "max": 144.09559008867726
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 9.9992248264375,
+          "max": 43.47444591942888
+        },
+        "thrm_k": {
+          "min": 335.0,
+          "mean": 343.625,
+          "max": 357.0
+        }
+      },
+      "rep2.json": {
+        "sample_count": 13,
+        "utility_pct": {
+          "min": 1.8795506787251357,
+          "mean": 18.13004832074882,
+          "max": 98.37646453946148
+        },
+        "perf_pct": {
+          "min": 73.88718172468602,
+          "mean": 105.72753225102021,
+          "max": 143.77147835878537
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 2.92827772896441,
+          "max": 12.409792597121891
+        },
+        "thrm_k": {
+          "min": 334.0,
+          "mean": 341.9230769230769,
+          "max": 356.0
+        }
+      },
+      "rep3.json": {
+        "sample_count": 8,
+        "utility_pct": {
+          "min": 2.245314276822159,
+          "mean": 26.821358648440636,
+          "max": 97.20479157424583
+        },
+        "perf_pct": {
+          "min": 76.76189956033753,
+          "mean": 112.18546345925142,
+          "max": 145.311315251913
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 2.813978415502833,
+          "max": 6.974654860599154
+        },
+        "thrm_k": {
+          "min": 334.0,
+          "mean": 344.75,
+          "max": 358.0
+        }
+      },
+      "rep4.json": {
+        "sample_count": 8,
+        "utility_pct": {
+          "min": 2.0544566594952953,
+          "mean": 26.50905679222451,
+          "max": 95.98826176956378
+        },
+        "perf_pct": {
+          "min": 75.45900835706615,
+          "mean": 111.47936165144225,
+          "max": 145.4031201893252
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 2.622812526478544,
+          "max": 10.087018254560736
+        },
+        "thrm_k": {
+          "min": 335.0,
+          "mean": 345.25,
+          "max": 358.0
+        }
+      },
+      "rep5.json": {
+        "sample_count": 8,
+        "utility_pct": {
+          "min": 3.2697634842849364,
+          "mean": 26.573384360043143,
+          "max": 96.89779084597305
+        },
+        "perf_pct": {
+          "min": 84.27063948137999,
+          "mean": 113.06773237239685,
+          "max": 145.55396816489016
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 3.1087414560101303,
+          "max": 7.764321993812295
+        },
+        "thrm_k": {
+          "min": 334.0,
+          "mean": 343.75,
+          "max": 357.0
+        }
+      },
+      "profile_8t.json": {
+        "sample_count": 7,
+        "utility_pct": {
+          "min": 2.417529201016905,
+          "mean": 11.934010835610385,
+          "max": 27.45243664547385
+        },
+        "perf_pct": {
+          "min": 77.88612910659873,
+          "mean": 109.58086193474067,
+          "max": 139.8913122013988
+        },
+        "msmpeng_pct": {
+          "min": 0.7764576644719956,
+          "mean": 3.217162174321739,
+          "max": 7.76177061958452
+        },
+        "thrm_k": {
+          "min": 336.0,
+          "mean": 343.42857142857144,
+          "max": 358.0
+        }
+      }
+    },
+    "files": {
+      "rep1.json": {
+        "sha256": "81806B4F90B916D0C28E63CD12B5BEB56C67AD70722D519B9ED5187F6461664B",
+        "bytes": 9475,
+        "measured_8thread_saturated_tps": 426.6547203344973,
+        "host_parallel_saturated_tps": 455.23218263915163,
+        "wall_core_ms_per_tick": 13.0784421875,
+        "live_evolved_ticks_per_second": 2733.67790400052,
+        "max_phase_overrun_factor": 1.2286091796875,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep2.json": {
+        "sha256": "3166442A307B06CE99F20D9B88A6ADC81DB1DBB68423C60918F940C422273981",
+        "bytes": 9411,
+        "measured_8thread_saturated_tps": 412.8659346897699,
+        "host_parallel_saturated_tps": 431.0240322837,
+        "wall_core_ms_per_tick": 13.065574999999999,
+        "live_evolved_ticks_per_second": 2711.9528361210137,
+        "max_phase_overrun_factor": 1.2254279296875,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep3.json": {
+        "sha256": "456FBF0FE32D5B192D4F0E12E3319180908B05F9F5B1D4BEEE392442816CD9B2",
+        "bytes": 9477,
+        "measured_8thread_saturated_tps": 415.1937560049019,
+        "host_parallel_saturated_tps": 432.7215957149744,
+        "wall_core_ms_per_tick": 13.037592187500001,
+        "live_evolved_ticks_per_second": 2678.876746195493,
+        "max_phase_overrun_factor": 1.230627734375,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep4.json": {
+        "sha256": "EB313F4E809D0E31F645B5BA7F35E651ADB1071051553A449DB0E0747F8E92DE",
+        "bytes": 9470,
+        "measured_8thread_saturated_tps": 417.587207215907,
+        "host_parallel_saturated_tps": 452.2763634718995,
+        "wall_core_ms_per_tick": 13.0075125,
+        "live_evolved_ticks_per_second": 2701.055267870529,
+        "max_phase_overrun_factor": 1.2273595703125,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep5.json": {
+        "sha256": "B89A6D2831919E951A2D180A0C030B09B1DFE7E8BF859563F1519CB9B22E2834",
+        "bytes": 9459,
+        "measured_8thread_saturated_tps": 417.61636325315317,
+        "host_parallel_saturated_tps": 452.8841288879925,
+        "wall_core_ms_per_tick": 13.0611625,
+        "live_evolved_ticks_per_second": 2697.6026011843833,
+        "max_phase_overrun_factor": 1.228434765625,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "profile_8t.json": {
+        "sha256": "0D68DBA0A9310FD20152E8EE88A781D9B8A0D2E77C6D4CF5E17E86B393373E65",
+        "bytes": 16974,
+        "measured_8thread_raw_tps": 422.2986905441384,
+        "measured_8thread_prof_tps": 376.5498852111209,
+        "wall_1core_ms_per_tick": 13.1403953125,
+        "wall_8thread_raw_ms_per_tick": 2.3679921875,
+        "overall_speedup_1t_to_8t": 5.549171733701085,
+        "ab_epoch_same_vab": {
+          "blocks": [
+            {
+              "block": 0,
+              "epoch_fused": true,
+              "ms_per_tick": 2.367096875
+            },
+            {
+              "block": 1,
+              "epoch_fused": false,
+              "ms_per_tick": 2.522134375
+            },
+            {
+              "block": 2,
+              "epoch_fused": false,
+              "ms_per_tick": 2.55419375
+            },
+            {
+              "block": 3,
+              "epoch_fused": true,
+              "ms_per_tick": 2.362534375
+            },
+            {
+              "block": 4,
+              "epoch_fused": true,
+              "ms_per_tick": 2.2783031250000003
+            },
+            {
+              "block": 5,
+              "epoch_fused": false,
+              "ms_per_tick": 2.39024375
+            },
+            {
+              "block": 6,
+              "epoch_fused": false,
+              "ms_per_tick": 2.39651875
+            },
+            {
+              "block": 7,
+              "epoch_fused": true,
+              "ms_per_tick": 2.25659375
+            }
+          ],
+          "delta_median_on_minus_off_ms": -0.13890781249999984,
+          "delta_on_minus_off_ms": -0.14964062499999953,
+          "fused_off_mean_ms": 2.46577265625,
+          "fused_off_median_ms": 2.4593265625,
+          "fused_on_mean_ms": 2.3161320312500004,
+          "fused_on_median_ms": 2.32041875,
+          "hashes_match": true,
+          "ticks_per_block": 32
+        },
+        "workload_hashes_match": true,
+        "world_audit_passed": true
+      }
+    },
+    "contended_files": {}
+  },
+  "w18": {
+    "milestone": "M3C-2c-w18",
+    "utc_start": "2026-12-11T02:54:40Z",
+    "utc_end": "2026-12-11T03:06:24Z",
+    "git_head": "3721de77fee046291cb1fb0fa936d542f074d836",
+    "git_status_short": "M scripts/static_audit.py\n M sim-geo/src/lib.rs\n M sim-geo/src/tests.rs\n M sim-life/src/brain.rs\n M sim-life/src/lib.rs\n M sim-life/src/mechanics.rs\n M sim-life/src/mechanics/proto3_simd.rs\n M sim-life/src/mechanics/quad_avx2.rs\n M sim-life/src/senses.rs\n M sim-life/src/simd4.rs\n M sim-life/src/simd4_math.rs\n M sim-patho/src/lib.rs\n M sim-patho/src/strain.rs\n M sim-world/src/lib.rs\n M sim-world/src/ocean_chem.rs\n M verification/src/main.rs",
+    "git_untracked_summary": {
+      "pre_run": {
+        "untracked_total": 330,
+        "by_prefix": {
+          "scratch/ac_ab_A1.json": 1,
+          "scratch/ac_ab_A2.json": 1,
+          "scratch/ac_ab_A3.json": 1,
+          "scratch/ac_ab_B1.json": 1,
+          "scratch/ac_ab_B2.json": 1,
+          "scratch/ac_ab_B3.json": 1,
+          "scratch/ac_ab_c_C1.json": 1,
+          "scratch/ac_w4a_1.json": 1,
+          "scratch/ac_w4c_1.json": 1,
+          "scratch/ac_w4d_1.json": 1,
+          "scratch/astra_step1l_diag.md": 1,
+          "scratch/bench_m3c2b": 2,
+          "scratch/bench_m3c2b_r2": 4,
+          "scratch/bench_m3c2c_w1": 4,
+          "scratch/bench_m3c2c_w10": 2,
+          "scratch/bench_m3c2c_w11": 2,
+          "scratch/bench_m3c2c_w12": 4,
+          "scratch/bench_m3c2c_w15_r3": 7,
+          "scratch/bench_m3c2c_w17_r2": 10,
+          "scratch/bench_m3c2c_w2": 2,
+          "scratch/bench_m3c2c_w3": 2,
+          "scratch/bench_m3c2c_w4": 2,
+          "scratch/bench_m3c2c_w5": 2,
+          "scratch/bench_m3c2c_w6": 2,
+          "scratch/bench_m3c2c_w7": 2,
+          "scratch/bench_m3c2c_w8": 3,
+          "scratch/bench_m3c2c_w9": 2,
+          "scratch/bench_step1m": 1,
+          "scratch/bench_step1n": 1,
+          "scratch/bench_step1n_cool2": 1,
+          "scratch/bench_step1o": 1,
+          "scratch/bench_step1p": 1,
+          "scratch/bench_step1q": 1,
+          "scratch/bench_step1r": 1,
+          "scratch/bench_step1rc": 1,
+          "scratch/bench_step1rd1": 1,
+          "scratch/cal_step1l": 1,
+          "scratch/cal_step1m": 1,
+          "scratch/cal_step1n": 1,
+          "scratch/cal_step1o": 1,
+          "scratch/cal_step1p": 1,
+          "scratch/cal_step1q": 1,
+          "scratch/ckpts_step1l": 15,
+          "scratch/ckpts_step1l_40k": 10,
+          "scratch/ckpts_step1m": 15,
+          "scratch/ckpts_step1m_40k": 6,
+          "scratch/ckpts_step1n": 15,
+          "scratch/ckpts_step1o": 15,
+          "scratch/ckpts_step1p": 15,
+          "scratch/ckpts_step1q": 6,
+          "scratch/diag_ecol_20261126.json": 1,
+          "scratch/diag_ecol_20261127.json": 1,
+          "scratch/diag_ecol_20261128.json": 1,
+          "scratch/dissect_1r_20261126.json": 1,
+          "scratch/dissect_1r_20261127.json": 1,
+          "scratch/dissect_1r_20261128.json": 1,
+          "scratch/dissect_1rc_20261126.json": 1,
+          "scratch/dissect_1rc_20261127.json": 1,
+          "scratch/dissect_1rc_20261128.json": 1,
+          "scratch/dissect_20261126.json": 1,
+          "scratch/dissect_20261127.json": 1,
+          "scratch/dissect_20261128.json": 1,
+          "scratch/inspect_cohort_20261126.json": 1,
+          "scratch/inspect_cohort_20261127.json": 1,
+          "scratch/inspect_cohort_20261128.json": 1,
+          "scratch/inspect_world_20261126.json": 1,
+          "scratch/inspect_world_20261127.json": 1,
+          "scratch/inspect_world_20261128.json": 1,
+          "scratch/mech_step1n": 2,
+          "scratch/mech_step1o": 2,
+          "scratch/mech_step1p": 2,
+          "scratch/mech_step1q": 2,
+          "scratch/mech_step1r": 2,
+          "scratch/mech_step1rc": 2,
+          "scratch/mech_step1rd1": 2,
+          "scratch/pilot_step1m_200k.json": 1,
+          "scratch/pilot_step1m_40k.json": 1,
+          "scratch/pilot_step1n_200k.json": 1,
+          "scratch/pilot_step1n_40k.json": 1,
+          "scratch/pilot_step1o_200k.json": 1,
+          "scratch/pilot_step1o_40k.json": 1,
+          "scratch/pilot_step1p_200k.json": 1,
+          "scratch/pilot_step1p_40k.json": 1,
+          "scratch/pilot_step1q_200k.json": 1,
+          "scratch/pilot_step1q_40k.json": 1,
+          "scratch/profile_8t_c.json": 1,
+          "scratch/profile_8t_w4a.json": 1,
+          "scratch/profile_8t_w4b.json": 1,
+          "scratch/profile_8t_w4c.json": 1,
+          "scratch/profile_8t_w4d.json": 1,
+          "scratch/profile_8t_w4h_batt_diag.json": 1,
+          "scratch/profile_8t_w4i.json": 1,
+          "scratch/profile_8t_w4j.json": 1,
+          "scratch/profile_8t_w4k.json": 1,
+          "scratch/profile_8t_w4k_probe2.json": 1,
+          "scratch/sol_step1l_diag.md": 1,
+          "scratch/step0a_asm_fma_check_v18.txt": 1,
+          "scratch/step0a_asm_fma_check_v19.txt": 1,
+          "scratch/step0a_asm_fma_check_v20.txt": 1,
+          "scratch/step0a_asm_fma_check_v21.txt": 1,
+          "scratch/step0a_final_bench_v18_performance.json": 1,
+          "scratch/step0a_final_bench_v19_performance.json": 1,
+          "scratch/step0a_final_bench_v20_performance.json": 1,
+          "scratch/step0a_final_bench_v21_performance.json": 1,
+          "scratch/w17_evidence": 13,
+          "verification/report": 81
+        },
+        "tracked_changes": [
+          " M scripts/static_audit.py",
+          " M sim-geo/src/lib.rs",
+          " M sim-geo/src/tests.rs",
+          " M sim-life/src/brain.rs",
+          " M sim-life/src/lib.rs",
+          " M sim-life/src/mechanics.rs",
+          " M sim-life/src/mechanics/proto3_simd.rs",
+          " M sim-life/src/mechanics/quad_avx2.rs",
+          " M sim-life/src/senses.rs",
+          " M sim-life/src/simd4.rs",
+          " M sim-life/src/simd4_math.rs",
+          " M sim-patho/src/lib.rs",
+          " M sim-patho/src/strain.rs",
+          " M sim-world/src/lib.rs",
+          " M sim-world/src/ocean_chem.rs",
+          " M verification/src/main.rs"
+        ]
+      },
+      "pre_mirror": {
+        "untracked_total": 330,
+        "by_prefix": {
+          "scratch/ac_ab_A1.json": 1,
+          "scratch/ac_ab_A2.json": 1,
+          "scratch/ac_ab_A3.json": 1,
+          "scratch/ac_ab_B1.json": 1,
+          "scratch/ac_ab_B2.json": 1,
+          "scratch/ac_ab_B3.json": 1,
+          "scratch/ac_ab_c_C1.json": 1,
+          "scratch/ac_w4a_1.json": 1,
+          "scratch/ac_w4c_1.json": 1,
+          "scratch/ac_w4d_1.json": 1,
+          "scratch/astra_step1l_diag.md": 1,
+          "scratch/bench_m3c2b": 2,
+          "scratch/bench_m3c2b_r2": 4,
+          "scratch/bench_m3c2c_w1": 4,
+          "scratch/bench_m3c2c_w10": 2,
+          "scratch/bench_m3c2c_w11": 2,
+          "scratch/bench_m3c2c_w12": 4,
+          "scratch/bench_m3c2c_w15_r3": 7,
+          "scratch/bench_m3c2c_w17_r2": 10,
+          "scratch/bench_m3c2c_w2": 2,
+          "scratch/bench_m3c2c_w3": 2,
+          "scratch/bench_m3c2c_w4": 2,
+          "scratch/bench_m3c2c_w5": 2,
+          "scratch/bench_m3c2c_w6": 2,
+          "scratch/bench_m3c2c_w7": 2,
+          "scratch/bench_m3c2c_w8": 3,
+          "scratch/bench_m3c2c_w9": 2,
+          "scratch/bench_step1m": 1,
+          "scratch/bench_step1n": 1,
+          "scratch/bench_step1n_cool2": 1,
+          "scratch/bench_step1o": 1,
+          "scratch/bench_step1p": 1,
+          "scratch/bench_step1q": 1,
+          "scratch/bench_step1r": 1,
+          "scratch/bench_step1rc": 1,
+          "scratch/bench_step1rd1": 1,
+          "scratch/cal_step1l": 1,
+          "scratch/cal_step1m": 1,
+          "scratch/cal_step1n": 1,
+          "scratch/cal_step1o": 1,
+          "scratch/cal_step1p": 1,
+          "scratch/cal_step1q": 1,
+          "scratch/ckpts_step1l": 15,
+          "scratch/ckpts_step1l_40k": 10,
+          "scratch/ckpts_step1m": 15,
+          "scratch/ckpts_step1m_40k": 6,
+          "scratch/ckpts_step1n": 15,
+          "scratch/ckpts_step1o": 15,
+          "scratch/ckpts_step1p": 15,
+          "scratch/ckpts_step1q": 6,
+          "scratch/diag_ecol_20261126.json": 1,
+          "scratch/diag_ecol_20261127.json": 1,
+          "scratch/diag_ecol_20261128.json": 1,
+          "scratch/dissect_1r_20261126.json": 1,
+          "scratch/dissect_1r_20261127.json": 1,
+          "scratch/dissect_1r_20261128.json": 1,
+          "scratch/dissect_1rc_20261126.json": 1,
+          "scratch/dissect_1rc_20261127.json": 1,
+          "scratch/dissect_1rc_20261128.json": 1,
+          "scratch/dissect_20261126.json": 1,
+          "scratch/dissect_20261127.json": 1,
+          "scratch/dissect_20261128.json": 1,
+          "scratch/inspect_cohort_20261126.json": 1,
+          "scratch/inspect_cohort_20261127.json": 1,
+          "scratch/inspect_cohort_20261128.json": 1,
+          "scratch/inspect_world_20261126.json": 1,
+          "scratch/inspect_world_20261127.json": 1,
+          "scratch/inspect_world_20261128.json": 1,
+          "scratch/mech_step1n": 2,
+          "scratch/mech_step1o": 2,
+          "scratch/mech_step1p": 2,
+          "scratch/mech_step1q": 2,
+          "scratch/mech_step1r": 2,
+          "scratch/mech_step1rc": 2,
+          "scratch/mech_step1rd1": 2,
+          "scratch/pilot_step1m_200k.json": 1,
+          "scratch/pilot_step1m_40k.json": 1,
+          "scratch/pilot_step1n_200k.json": 1,
+          "scratch/pilot_step1n_40k.json": 1,
+          "scratch/pilot_step1o_200k.json": 1,
+          "scratch/pilot_step1o_40k.json": 1,
+          "scratch/pilot_step1p_200k.json": 1,
+          "scratch/pilot_step1p_40k.json": 1,
+          "scratch/pilot_step1q_200k.json": 1,
+          "scratch/pilot_step1q_40k.json": 1,
+          "scratch/profile_8t_c.json": 1,
+          "scratch/profile_8t_w4a.json": 1,
+          "scratch/profile_8t_w4b.json": 1,
+          "scratch/profile_8t_w4c.json": 1,
+          "scratch/profile_8t_w4d.json": 1,
+          "scratch/profile_8t_w4h_batt_diag.json": 1,
+          "scratch/profile_8t_w4i.json": 1,
+          "scratch/profile_8t_w4j.json": 1,
+          "scratch/profile_8t_w4k.json": 1,
+          "scratch/profile_8t_w4k_probe2.json": 1,
+          "scratch/sol_step1l_diag.md": 1,
+          "scratch/step0a_asm_fma_check_v18.txt": 1,
+          "scratch/step0a_asm_fma_check_v19.txt": 1,
+          "scratch/step0a_asm_fma_check_v20.txt": 1,
+          "scratch/step0a_asm_fma_check_v21.txt": 1,
+          "scratch/step0a_final_bench_v18_performance.json": 1,
+          "scratch/step0a_final_bench_v19_performance.json": 1,
+          "scratch/step0a_final_bench_v20_performance.json": 1,
+          "scratch/step0a_final_bench_v21_performance.json": 1,
+          "scratch/w17_evidence": 13,
+          "verification/report": 81
+        },
+        "tracked_changes": [
+          " M scripts/static_audit.py",
+          " M sim-geo/src/lib.rs",
+          " M sim-geo/src/tests.rs",
+          " M sim-life/src/brain.rs",
+          " M sim-life/src/lib.rs",
+          " M sim-life/src/mechanics.rs",
+          " M sim-life/src/mechanics/proto3_simd.rs",
+          " M sim-life/src/mechanics/quad_avx2.rs",
+          " M sim-life/src/senses.rs",
+          " M sim-life/src/simd4.rs",
+          " M sim-life/src/simd4_math.rs",
+          " M sim-patho/src/lib.rs",
+          " M sim-patho/src/strain.rs",
+          " M sim-world/src/lib.rs",
+          " M sim-world/src/ocean_chem.rs",
+          " M verification/src/main.rs"
+        ]
+      }
+    },
+    "exe_path": "target/release/verification.exe",
+    "exe_bytes": 11746304,
+    "exe_sha256_before": "4C09370999A72F398F00874EB36BF8B1F16EC0736847B8FE88FB28831357C61C",
+    "exe_sha256_after": "4C09370999A72F398F00874EB36BF8B1F16EC0736847B8FE88FB28831357C61C",
+    "av_prime": {
+      "ran": true,
+      "rc": 0,
+      "duration_s": 0.261
+    },
+    "batch_rerun_policy": {
+      "max_attempts": 1,
+      "auto_rerun_on_fail": false,
+      "policy": "Hard-ban blind rerun masking; w18_r2 is never auto-launched. Any failure halts for root-cause re-planning."
+    },
+    "utility_max_pct": 5.0,
+    "defender_max_pct": 5.0,
+    "retries": 3,
+    "retry_settle_s": 60,
+    "settle_schedule_s": [
+      60,
+      60,
+      60,
+      60,
+      60,
+      60
+    ],
+    "run_rc": 0,
+    "outer_exit_code": 1,
+    "fail_fast_reason": null,
+    "rep_tps": [
+      408.0706166202061,
+      410.9692838988656,
+      412.23620103728933,
+      401.8961964920742,
+      403.037390534415
+    ],
+    "min_saturated_tps": 401.8961964920742,
+    "median_saturated_tps": 408.0706166202061,
+    "max_saturated_tps": 412.23620103728933,
+    "rep_ok": true,
+    "prof_ok": true,
+    "gate_pass": false,
+    "pdh_stage_summaries": {
+      "rep1.json": {
+        "window_mode": "in_proc_window",
+        "duration_s": 16.776,
+        "sample_count": 8,
+        "utility_pct": {
+          "min": 2.675935254480924,
+          "mean": 27.169109128496146,
+          "median": 7.921226888622618,
+          "max": 96.8276631774624
+        },
+        "perf_pct": {
+          "min": 78.82051700807241,
+          "mean": 112.45823320981543,
+          "median": 110.94276956879673,
+          "max": 145.6203568077814
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 3.0125160263337203,
+          "median": 1.1645243582594165,
+          "max": 11.675388192024231
+        },
+        "thrm_k": {
+          "min": 333.0,
+          "mean": 343.625,
+          "median": 340.5,
+          "max": 356.0
+        }
+      },
+      "rep2.json": {
+        "window_mode": "in_proc_window",
+        "duration_s": 22.202,
+        "sample_count": 11,
+        "utility_pct": {
+          "min": 1.9842501907911474,
+          "mean": 21.14267755831848,
+          "median": 5.579020770430497,
+          "max": 106.39202237835273
+        },
+        "perf_pct": {
+          "min": 73.44806035696189,
+          "mean": 104.94703459291166,
+          "median": 104.6031568715635,
+          "max": 146.6917596038096
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 6.7678535269564915,
+          "median": 1.5539792211346743,
+          "max": 51.14291584695421
+        },
+        "thrm_k": {
+          "min": 333.0,
+          "mean": 340.72727272727275,
+          "median": 336.0,
+          "max": 354.0
+        }
+      },
+      "rep3.json": {
+        "window_mode": "in_proc_window",
+        "duration_s": 87.934,
+        "sample_count": 43,
+        "utility_pct": {
+          "min": 1.5856566279823203,
+          "mean": 12.506670652706877,
+          "median": 4.315411045509337,
+          "max": 99.22053396763293
+        },
+        "perf_pct": {
+          "min": 66.21190476190476,
+          "mean": 97.9356786187763,
+          "median": 94.27765597394581,
+          "max": 145.78608886873886
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 2.8386257752876203,
+          "median": 0.7795398065953009,
+          "max": 13.251284869524543
+        },
+        "thrm_k": {
+          "min": 333.0,
+          "mean": 340.04651162790697,
+          "median": 337.0,
+          "max": 356.0
+        }
+      },
+      "rep4.json": {
+        "window_mode": "in_proc_window",
+        "duration_s": 17.712,
+        "sample_count": 8,
+        "utility_pct": {
+          "min": 3.307058696219533,
+          "mean": 27.51994718243355,
+          "median": 8.335396702044617,
+          "max": 101.81379267603754
+        },
+        "perf_pct": {
+          "min": 84.666911135558,
+          "mean": 116.59622556370802,
+          "median": 118.14119947765008,
+          "max": 144.93341183869975
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 9.698910833264822,
+          "median": 4.278841174907513,
+          "max": 38.690582902788655
+        },
+        "thrm_k": {
+          "min": 336.0,
+          "mean": 343.125,
+          "median": 340.0,
+          "max": 356.0
+        }
+      },
+      "rep5.json": {
+        "window_mode": "in_proc_window",
+        "duration_s": 16.749,
+        "sample_count": 8,
+        "utility_pct": {
+          "min": 1.8921555801350285,
+          "mean": 26.85656546772252,
+          "median": 7.840057379372277,
+          "max": 96.77673676755171
+        },
+        "perf_pct": {
+          "min": 71.98833036818141,
+          "mean": 111.11048180842353,
+          "median": 110.38331674325272,
+          "max": 145.4403792431661
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 2.8197146361189165,
+          "median": 1.1648131782001734,
+          "max": 10.900113156877568
+        },
+        "thrm_k": {
+          "min": 334.0,
+          "mean": 344.0,
+          "median": 341.0,
+          "max": 357.0
+        }
+      },
+      "profile_8t.json": {
+        "window_mode": "in_proc_window",
+        "duration_s": 15.872,
+        "sample_count": 7,
+        "utility_pct": {
+          "min": 2.002291799165436,
+          "mean": 11.68845195821105,
+          "median": 5.0994304803973955,
+          "max": 27.77176897998683
+        },
+        "perf_pct": {
+          "min": 73.53652356264926,
+          "mean": 109.95472868087602,
+          "median": 103.766,
+          "max": 139.31790798908156
+        },
+        "msmpeng_pct": {
+          "min": 0.0,
+          "mean": 2.441269582624566,
+          "median": 0.7755373530803426,
+          "max": 6.229578507216568
+        },
+        "thrm_k": {
+          "min": 334.0,
+          "mean": 341.85714285714283,
+          "median": 335.0,
+          "max": 357.0
+        }
+      }
+    },
+    "files": {
+      "rep1.json": {
+        "sha256": "1D54B588BC27C1D21CD31B1184946750E6A7A1A8D7944711AA364EC7E964BBB8",
+        "bytes": 9441,
+        "measured_8thread_saturated_tps": 408.0706166202061,
+        "host_parallel_saturated_tps": 432.16845926542163,
+        "wall_core_ms_per_tick": 13.0992640625,
+        "live_evolved_ticks_per_second": 2631.2563121484545,
+        "max_phase_overrun_factor": 1.232553515625,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep2.json": {
+        "sha256": "DF8CCDEC231737B2135D60111860400018F22EB9F4BE90B111192FD1E502EE99",
+        "bytes": 9414,
+        "measured_8thread_saturated_tps": 410.9692838988656,
+        "host_parallel_saturated_tps": 426.26824794425477,
+        "wall_core_ms_per_tick": 13.1460171875,
+        "live_evolved_ticks_per_second": 2672.155371221487,
+        "max_phase_overrun_factor": 1.2358595703125,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep3.json": {
+        "sha256": "6A1484CC839B3442FA34AAD42443CAA00E5F9AB4017E86DA00012E6C7E9CB49D",
+        "bytes": 9463,
+        "measured_8thread_saturated_tps": 412.23620103728933,
+        "host_parallel_saturated_tps": 428.6906581607295,
+        "wall_core_ms_per_tick": 13.2683625,
+        "live_evolved_ticks_per_second": 2652.655001007536,
+        "max_phase_overrun_factor": 1.242756640625,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep4.json": {
+        "sha256": "2C9500893ABB2E01B8905241A1122A5E8215A786866E527655180284BA4276A3",
+        "bytes": 9473,
+        "measured_8thread_saturated_tps": 401.8961964920742,
+        "host_parallel_saturated_tps": 441.51724642250304,
+        "wall_core_ms_per_tick": 13.3389734375,
+        "live_evolved_ticks_per_second": 2648.1979856432886,
+        "max_phase_overrun_factor": 1.254680078125,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "rep5.json": {
+        "sha256": "405FDDB6829A435E2FD2FCC10753E59B0727748DFC8EF9A030DA3B3C54ECB60E",
+        "bytes": 9462,
+        "measured_8thread_saturated_tps": 403.037390534415,
+        "host_parallel_saturated_tps": 428.6065398661006,
+        "wall_core_ms_per_tick": 13.2096890625,
+        "live_evolved_ticks_per_second": 2661.57683417067,
+        "max_phase_overrun_factor": 1.23812109375,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      },
+      "profile_8t.json": {
+        "sha256": "F14150516351EB4BE168373112982D9883957E5F1BA7ACF50761F651D2ECBE9A",
+        "bytes": 17032,
+        "measured_8thread_raw_tps": 406.3301152834724,
+        "measured_8thread_prof_tps": 374.3837292831253,
+        "wall_1core_ms_per_tick": 13.2019625,
+        "wall_8thread_raw_ms_per_tick": 2.461053125,
+        "overall_speedup_1t_to_8t": 5.36435494459308,
+        "ab_epoch_same_vab": {
+          "blocks": [
+            {
+              "block": 0,
+              "epoch_fused": true,
+              "ms_per_tick": 2.259378125
+            },
+            {
+              "block": 1,
+              "epoch_fused": false,
+              "ms_per_tick": 2.3872625
+            },
+            {
+              "block": 2,
+              "epoch_fused": false,
+              "ms_per_tick": 2.36435625
+            },
+            {
+              "block": 3,
+              "epoch_fused": true,
+              "ms_per_tick": 2.264875
+            },
+            {
+              "block": 4,
+              "epoch_fused": true,
+              "ms_per_tick": 2.349090625
+            },
+            {
+              "block": 5,
+              "epoch_fused": false,
+              "ms_per_tick": 2.440565625
+            },
+            {
+              "block": 6,
+              "epoch_fused": false,
+              "ms_per_tick": 2.4384625
+            },
+            {
+              "block": 7,
+              "epoch_fused": true,
+              "ms_per_tick": 2.2866031249999996
+            }
+          ],
+          "delta_median_on_minus_off_ms": -0.13712343750000056,
+          "delta_on_minus_off_ms": -0.1176750000000002,
+          "fused_off_mean_ms": 2.40766171875,
+          "fused_off_median_ms": 2.4128625,
+          "fused_on_mean_ms": 2.28998671875,
+          "fused_on_median_ms": 2.2757390624999996,
+          "hashes_match": true,
+          "ticks_per_block": 32
+        },
+        "workload_hashes_match": true,
+        "world_audit_passed": true
+      }
+    },
+    "contended_files": {
+      "rep3_contended_1_0x7vfjrv.json": {
+        "sha256": "2A0CE630829F1BE14DE13FDB78F97A759068115338748F1F9D88F69999E4AA65",
+        "bytes": 9444,
+        "measured_8thread_saturated_tps": 425.45808207485265,
+        "host_parallel_saturated_tps": 452.8841288879925,
+        "wall_core_ms_per_tick": 13.102698437499999,
+        "live_evolved_ticks_per_second": 2650.205542979948,
+        "max_phase_overrun_factor": 1.235875,
+        "cpu_budget_pass": true,
+        "workload_hashes_match": true,
+        "world_audit_passed": true,
+        "passed": true
+      }
+    }
+  },
+  "ab_w14_w15": {
+    "design": "A/B/B/A (w14 -> w15 -> w15 -> w14)",
+    "comparison": {
+      "w14_raw_tps": [
+        408.3604137967118,
+        416.2173903429761
+      ],
+      "w15_raw_tps": [
+        388.7566711252197
+      ],
+      "mean_w14_raw_tps": 412.28890206984397,
+      "mean_w15_raw_tps": null,
+      "rel_w15_vs_w14_raw_pct": null,
+      "w14_sat_tps": [
+        416.4988198115473,
+        416.6981360571501
+      ],
+      "w15_sat_tps": [
+        376.3028014567622,
+        416.192218376057
+      ],
+      "mean_w14_sat_tps": 416.5984779343487,
+      "mean_w15_sat_tps": 396.2475099164096,
+      "rel_w15_vs_w14_sat_pct": -4.885031774203014,
+      "half1_w14_gt_w15_sat": true,
+      "half2_w14_gt_w15_sat": true,
+      "half1_w14_gt_w15_raw": true,
+      "half2_w14_gt_w15_raw": null,
+      "verdict": "CASE_B_REGRESSION"
+    },
+    "leg_summaries": [
+      {
+        "leg": 1,
+        "variant": "w14",
+        "profile_rc": 0,
+        "sat_rc": 0,
+        "raw_tps": 408.3604137967118,
+        "sat_tps": 416.4988198115473,
+        "wall_1c_ms": 13.106675,
+        "pre_msmpeng": 4.621172313780312,
+        "pre_utility": 6.216590750746538
+      },
+      {
+        "leg": 2,
+        "variant": "w15",
+        "profile_rc": 4,
+        "sat_rc": 0,
+        "raw_tps": null,
+        "sat_tps": 376.3028014567622,
+        "wall_1c_ms": null,
+        "pre_msmpeng": 7.778672885224027,
+        "pre_utility": 15.394829857422065
+      },
+      {
+        "leg": 3,
+        "variant": "w15",
+        "profile_rc": 0,
+        "sat_rc": 0,
+        "raw_tps": 388.7566711252197,
+        "sat_tps": 416.192218376057,
+        "wall_1c_ms": 13.8635421875,
+        "pre_msmpeng": 0.0,
+        "pre_utility": 4.826788475141671
+      },
+      {
+        "leg": 4,
+        "variant": "w14",
+        "profile_rc": 0,
+        "sat_rc": 0,
+        "raw_tps": 416.2173903429761,
+        "sat_tps": 416.6981360571501,
+        "wall_1c_ms": 13.090321874999999,
+        "pre_msmpeng": 38.440759161324735,
+        "pre_utility": 1.5753937132376195
+      }
+    ]
+  }
+}

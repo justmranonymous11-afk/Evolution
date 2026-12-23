@@ -1,0 +1,63 @@
+﻿{
+  "aggregates_count": 1379,
+  "bed_detritus_ingested": 41610454,
+  "bed_detritus_total": 61048033,
+  "buoyancy_depth_frac": {
+    "lipid_mean_depth_frac": 0.001557954409262361,
+    "lipid_n": 3298,
+    "mineral_mean_depth_frac": 0.9982206138802141,
+    "mineral_n": 175
+  },
+  "cap_denied_births": 16613854,
+  "cell_pom_total": 635280,
+  "land_births": 0,
+  "land_colonization_events": 15,
+  "live_land": 0,
+  "loci_ge3": 8163,
+  "max_active_speed_ms": 0.10752744322914391,
+  "mean_abs_drive_w": 0.32105294870841533,
+  "mean_abs_turn_w": 0.38162595383225534,
+  "mean_act0_abs": 0.046011829196058035,
+  "mean_active_speed_ms": 0.0061132217830044,
+  "mean_drive_w": 0.2062549121031225,
+  "mean_turn_w": -0.3205293230688155,
+  "modal_sway": 0,
+  "motile_ge08": 0,
+  "motile_gt03": 33,
+  "neural_gt01": 3399,
+  "nonzero_wref": 8163,
+  "ocean_chem_wet": {
+    "h2s_max": 3698641,
+    "h2s_med": 519568,
+    "h2s_min": 292,
+    "o2_max": 194232,
+    "o2_med": 12633,
+    "o2_min": 0,
+    "wet_cells": 1512
+  },
+  "pelagic_detritus_ingested": 121790,
+  "population": 8165,
+  "predation_deaths": 6,
+  "regeneration_events": 33,
+  "spore_cap_denied": 222,
+  "taxis_assay": {
+    "taxis_gain": -0.00009226908993517974,
+    "v_ratio": 0.15178856111221523
+  },
+  "tick": 200000,
+  "top_motile_sample": [],
+  "wet_h_above_bed": {
+    "all_n": 8165,
+    "all_p10": 0.0,
+    "all_p50": 0.004999999999999893,
+    "all_p90": 6.559287956150467,
+    "func_het_n": 4697,
+    "func_het_p10": 0.0,
+    "func_het_p50": 0.004999999999999893,
+    "func_het_p90": 0.004999999999999893,
+    "het_n": 4641,
+    "het_p10": 0.0,
+    "het_p50": 0.004999999999999893,
+    "het_p90": 0.004999999999999893
+  }
+}

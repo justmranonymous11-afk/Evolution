@@ -1,0 +1,2684 @@
+{
+  "config": {
+    "disable_fixed_rollout_candidates": true,
+    "disable_optical_relief": false,
+    "disable_sh_linear_slip": true,
+    "enable_f2_same_layer_par": true,
+    "intralocus_recomb": true,
+    "mutation_rate": 0.05,
+    "p1_interface_mix": true,
+    "p2_spatial_eps": 0.15,
+    "p3_mass_action_bed": true,
+    "seeds": 1,
+    "start_seed": 24,
+    "ticks": 512,
+    "use_age_expenditure_senescence": true,
+    "use_energetic_germination": true,
+    "use_funded_target_slew": true,
+    "use_non_interpenetrating_birth": true,
+    "use_physical_modal_admission": true,
+    "use_prepaid_stroke_escrow": true,
+    "use_projected_area_optical": true,
+    "use_settled_interoception": true,
+    "use_stock_dependent_sediment": true,
+    "use_swept_contact_predation": true,
+    "use_unified_feeding_kernel": true
+  },
+  "d5b_aggregate": {
+    "funnel": {
+      "3_to_5uj_stroke_events": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "any_paid_stroke_count": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "any_paid_stroke_never_stage3_count": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "any_paid_stroke_non_stage4_count": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "any_post_t0_paid_stroke_events": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "any_post_t0_paid_stroke_orgs": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "any_post_t0_paid_stroke_uj": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "births_post_t0": {
+        "contributing_seeds": 1,
+        "max": 10.0,
+        "median": 10.0,
+        "min": 10.0,
+        "n": 1,
+        "p25": 10.0,
+        "p75": 10.0,
+        "sum": 10.0
+      },
+      "clonal_births_post_t0": {
+        "contributing_seeds": 1,
+        "max": 10.0,
+        "median": 10.0,
+        "min": 10.0,
+        "n": 1,
+        "p25": 10.0,
+        "p75": 10.0,
+        "sum": 10.0
+      },
+      "complementary_recomb_opps": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "distinct_multi_unanchored_parents": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "distinct_stage2_parents": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "eq_1uj_stroke_events": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "gt5uj_stroke_events": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "le_2uj_stroke_events": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "mutated_births_post_t0": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "paid_stroke_events_total": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "paid_stroke_uj_total": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "paid_without_drive_weight_orgs": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "post_t0_paid_stroke_events": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "post_t0_paid_stroke_uj": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "rollout_only_paid_stroke_orgs": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "same_tick_newborn_deaths": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "sexual_births_post_t0": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "stage1_birth_motile_graph3_mus008": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "stage2_matured_nodes3_unanchored": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "stage3_neuromuscular_neural002": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "stage3_reproduced": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "stage4_censored_40k": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "stage4_paid_stroke_events": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "stage4_paid_stroke_positive": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "stage4_paid_stroke_uj": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "stage4_reproduced_after_stroke": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "stage4_saw_cap_denied_stroke": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "stage4_viral_involved": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "stage4_viral_lysis_deaths": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "true_duplications_s2": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      },
+      "unmatched_deaths": {
+        "contributing_seeds": 1,
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0,
+        "n": 1,
+        "p25": 0.0,
+        "p75": 0.0,
+        "sum": 0.0
+      }
+    },
+    "tissue_stratified": {
+      "nodes_1": {
+        "actual_gut_used_mean": {
+          "contributing_seeds": 1,
+          "max": 0.0,
+          "median": 0.0,
+          "min": 0.0,
+          "n": 1,
+          "p25": 0.0,
+          "p75": 0.0,
+          "sum": 0.0
+        },
+        "built_vol": {
+          "gut": {
+            "contributing_seeds": 1,
+            "max": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "n": 1,
+            "p25": 0.0,
+            "p75": 0.0,
+            "sum": 0.0
+          },
+          "muscle": {
+            "contributing_seeds": 1,
+            "max": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "n": 1,
+            "p25": 0.0,
+            "p75": 0.0,
+            "sum": 0.0
+          },
+          "neural": {
+            "contributing_seeds": 1,
+            "max": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "n": 1,
+            "p25": 0.0,
+            "p75": 0.0,
+            "sum": 0.0
+          }
+        },
+        "count": {
+          "contributing_seeds": 1,
+          "max": 25.0,
+          "median": 25.0,
+          "min": 25.0,
+          "n": 1,
+          "p25": 25.0,
+          "p75": 25.0,
+          "sum": 25.0
+        },
+        "expr": {
+          "gut": {
+            "contributing_seeds": 1,
+            "max": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "n": 1,
+            "p25": 0.0,
+            "p75": 0.0,
+            "sum": 0.0
+          },
+          "muscle": {
+            "contributing_seeds": 1,
+            "max": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "n": 1,
+            "p25": 0.0,
+            "p75": 0.0,
+            "sum": 0.0
+          },
+          "neural": {
+            "contributing_seeds": 1,
+            "max": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "n": 1,
+            "p25": 0.0,
+            "p75": 0.0,
+            "sum": 0.0
+          }
+        },
+        "gut_root_fallback_frac": {
+          "contributing_seeds": 1,
+          "max": 0.0,
+          "median": 0.0,
+          "min": 0.0,
+          "n": 1,
+          "p25": 0.0,
+          "p75": 0.0,
+          "sum": 0.0
+        },
+        "planned_vol": {
+          "gut": {
+            "contributing_seeds": 1,
+            "max": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "n": 1,
+            "p25": 0.0,
+            "p75": 0.0,
+            "sum": 0.0
+          },
+          "muscle": {
+            "contributing_seeds": 1,
+            "max": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "n": 1,
+            "p25": 0.0,
+            "p75": 0.0,
+            "sum": 0.0
+          },
+          "neural": {
+            "contributing_seeds": 1,
+            "max": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "n": 1,
+            "p25": 0.0,
+            "p75": 0.0,
+            "sum": 0.0
+          }
+        },
+        "root_post_diff": {
+          "gut": {
+            "contributing_seeds": 1,
+            "max": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "n": 1,
+            "p25": 0.0,
+            "p75": 0.0,
+            "sum": 0.0
+          },
+          "muscle": {
+            "contributing_seeds": 1,
+            "max": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "n": 1,
+            "p25": 0.0,
+            "p75": 0.0,
+            "sum": 0.0
+          },
+          "neural": {
+            "contributing_seeds": 1,
+            "max": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "n": 1,
+            "p25": 0.0,
+            "p75": 0.0,
+            "sum": 0.0
+          }
+        }
+      },
+      "nodes_2": {
+        "actual_gut_used_mean": {
+          "contributing_seeds": 0,
+          "max": null,
+          "median": null,
+          "min": null,
+          "n": 0,
+          "p25": null,
+          "p75": null,
+          "sum": null
+        },
+        "built_vol": {
+          "gut": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "muscle": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "neural": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          }
+        },
+        "count": {
+          "contributing_seeds": 1,
+          "max": 0.0,
+          "median": 0.0,
+          "min": 0.0,
+          "n": 1,
+          "p25": 0.0,
+          "p75": 0.0,
+          "sum": 0.0
+        },
+        "expr": {
+          "gut": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "muscle": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "neural": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          }
+        },
+        "gut_root_fallback_frac": {
+          "contributing_seeds": 0,
+          "max": null,
+          "median": null,
+          "min": null,
+          "n": 0,
+          "p25": null,
+          "p75": null,
+          "sum": null
+        },
+        "planned_vol": {
+          "gut": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "muscle": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "neural": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          }
+        },
+        "root_post_diff": {
+          "gut": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "muscle": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "neural": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          }
+        }
+      },
+      "nodes_ge3": {
+        "actual_gut_used_mean": {
+          "contributing_seeds": 0,
+          "max": null,
+          "median": null,
+          "min": null,
+          "n": 0,
+          "p25": null,
+          "p75": null,
+          "sum": null
+        },
+        "built_vol": {
+          "gut": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "muscle": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "neural": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          }
+        },
+        "count": {
+          "contributing_seeds": 1,
+          "max": 0.0,
+          "median": 0.0,
+          "min": 0.0,
+          "n": 1,
+          "p25": 0.0,
+          "p75": 0.0,
+          "sum": 0.0
+        },
+        "expr": {
+          "gut": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "muscle": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "neural": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          }
+        },
+        "gut_root_fallback_frac": {
+          "contributing_seeds": 0,
+          "max": null,
+          "median": null,
+          "min": null,
+          "n": 0,
+          "p25": null,
+          "p75": null,
+          "sum": null
+        },
+        "planned_vol": {
+          "gut": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "muscle": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "neural": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          }
+        },
+        "root_post_diff": {
+          "gut": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "muscle": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "neural": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          }
+        }
+      },
+      "nodes_ge3_anchored": {
+        "actual_gut_used_mean": {
+          "contributing_seeds": 0,
+          "max": null,
+          "median": null,
+          "min": null,
+          "n": 0,
+          "p25": null,
+          "p75": null,
+          "sum": null
+        },
+        "built_vol": {
+          "gut": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "muscle": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "neural": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          }
+        },
+        "count": {
+          "contributing_seeds": 1,
+          "max": 0.0,
+          "median": 0.0,
+          "min": 0.0,
+          "n": 1,
+          "p25": 0.0,
+          "p75": 0.0,
+          "sum": 0.0
+        },
+        "expr": {
+          "gut": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "muscle": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "neural": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          }
+        },
+        "gut_root_fallback_frac": {
+          "contributing_seeds": 0,
+          "max": null,
+          "median": null,
+          "min": null,
+          "n": 0,
+          "p25": null,
+          "p75": null,
+          "sum": null
+        },
+        "planned_vol": {
+          "gut": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "muscle": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "neural": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          }
+        },
+        "root_post_diff": {
+          "gut": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "muscle": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "neural": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          }
+        }
+      },
+      "nodes_ge3_unanchored": {
+        "actual_gut_used_mean": {
+          "contributing_seeds": 0,
+          "max": null,
+          "median": null,
+          "min": null,
+          "n": 0,
+          "p25": null,
+          "p75": null,
+          "sum": null
+        },
+        "built_vol": {
+          "gut": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "muscle": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "neural": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          }
+        },
+        "count": {
+          "contributing_seeds": 1,
+          "max": 0.0,
+          "median": 0.0,
+          "min": 0.0,
+          "n": 1,
+          "p25": 0.0,
+          "p75": 0.0,
+          "sum": 0.0
+        },
+        "expr": {
+          "gut": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "muscle": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "neural": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          }
+        },
+        "gut_root_fallback_frac": {
+          "contributing_seeds": 0,
+          "max": null,
+          "median": null,
+          "min": null,
+          "n": 0,
+          "p25": null,
+          "p75": null,
+          "sum": null
+        },
+        "planned_vol": {
+          "gut": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "muscle": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "neural": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          }
+        },
+        "root_post_diff": {
+          "gut": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "muscle": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          },
+          "neural": {
+            "contributing_seeds": 0,
+            "max": null,
+            "median": null,
+            "min": null,
+            "n": 0,
+            "p25": null,
+            "p75": null,
+            "sum": null
+          }
+        }
+      }
+    }
+  },
+  "seeds": [
+    {
+      "ablation_audit": {
+        "available": false,
+        "cohort_len": 0,
+        "flags": {
+          "disable_fixed_rollout_candidates": true,
+          "use_funded_target_slew": true,
+          "use_prepaid_stroke_escrow": true
+        },
+        "tier": 4
+      },
+      "aggregates_count": 0,
+      "arena_capacity_audit": {
+        "active_strains": 0,
+        "excision_capacity_refusals": 0,
+        "extant_strains": 0,
+        "first_refusal_tick": null,
+        "last_refusal_context": {
+          "extant": 0,
+          "extant_both": 0,
+          "extant_field_only": 0,
+          "extant_host_only": 0,
+          "mrca_extinct": 0,
+          "removable_extinct": 0,
+          "resident": 0
+        },
+        "last_refusal_kind": 0,
+        "last_refusal_tick": 0,
+        "mutation_capacity_refusals": 0,
+        "occupancy_breakdown": {
+          "extant": 0,
+          "extant_both": 0,
+          "extant_field_only": 0,
+          "extant_host_only": 0,
+          "mrca_extinct": 0,
+          "removable_extinct": 0,
+          "resident": 0
+        },
+        "peak_arena_occupancy": 0,
+        "strain_cap": 4096,
+        "total_capacity_refusals": 0
+      },
+      "auto": 24,
+      "b1_cadence4_top32": {
+        "dx_real": 0.0,
+        "dx_shuf": 0.0,
+        "taxis_gain": 0.0,
+        "v_ratio": 0.0
+      },
+      "b1_eta0_top32": {
+        "dx_real": 0.0,
+        "dx_shuf": 0.0,
+        "taxis_gain": 0.0,
+        "v_ratio": 0.0
+      },
+      "bed_detritus_ingested": 0,
+      "bed_detritus_total": 22,
+      "birth_placement_denied": 0,
+      "buoyancy_census": {
+        "frac_pos_buoyant": 0.0,
+        "frac_within_2cm_surface": 0.0,
+        "mean_density_kg_m3": 1089.4880808488672,
+        "min_density_kg_m3": 1087.8174615165783,
+        "pos_buoyant_n": 0,
+        "wet_n": 25
+      },
+      "buried_detritus_total": 0,
+      "cap_denied_births": 0,
+      "cap_telemetry": {
+        "cap_denied_births": 0,
+        "cap_denied_distinct_ticks": 0,
+        "cap_denied_semantics": "unserved_mature_candidate_evaluations",
+        "cap_denied_vacant_slots": 0,
+        "spore_cap_denied": 0
+      },
+      "cell_labile_total": 22,
+      "cell_pom_total": 0,
+      "checkpoints": [
+        {
+          "birth_placement_denied": 0,
+          "modal_sway": 0,
+          "mot_mean_act0": 0.0,
+          "mot_mean_speed": 0.0,
+          "motile": 0,
+          "neural_gt01": 0,
+          "neural_gt05": 0,
+          "pop": 25,
+          "predation_deaths": 0,
+          "senescence_deaths": 0,
+          "tick": 512
+        }
+      ],
+      "clades": 1,
+      "cohort_telemetry": {
+        "abs_speed_ms": 0.0,
+        "distinct_genomes": 0,
+        "fallback_tier": 4,
+        "mean_abs_dw_act1": 0.0,
+        "mean_abs_dw_ref1": 0.0,
+        "mean_abs_turn_cmd": 0.0,
+        "mean_abs_yaw_rad": 0.0,
+        "mean_const_turn_in": 0.0,
+        "mean_fwd_align": 0.0,
+        "mean_hunger_turn_in": 0.0,
+        "mean_pre_prev_intero": 0.0,
+        "mean_signed_turn_cmd": 0.0,
+        "mean_signed_yaw_rad": 0.0,
+        "mean_straightness": 0.0,
+        "mean_t0_delta_r": 0.0
+      },
+      "cues": {
+        "chem_only": {
+          "dx_real": 0.0,
+          "dx_shuf": 0.0,
+          "taxis_gain": 0.0,
+          "v_ratio": 0.0
+        },
+        "dir_chem_only": {
+          "dx_real": 0.0,
+          "dx_shuf": 0.0,
+          "taxis_gain": 0.0,
+          "v_ratio": 0.0
+        },
+        "dir_light_only": {
+          "dx_real": 0.0,
+          "dx_shuf": 0.0,
+          "taxis_gain": 0.0,
+          "v_ratio": 0.0
+        },
+        "full_chem_only": {
+          "dx_real": 0.0,
+          "dx_shuf": 0.0,
+          "taxis_gain": 0.0,
+          "v_ratio": 0.0
+        },
+        "full_light_only": {
+          "dx_real": 0.0,
+          "dx_shuf": 0.0,
+          "taxis_gain": 0.0,
+          "v_ratio": 0.0
+        },
+        "light_only": {
+          "dx_real": 0.0,
+          "dx_shuf": 0.0,
+          "taxis_gain": 0.0,
+          "v_ratio": 0.0
+        },
+        "opposed": {
+          "dx_real": 0.0,
+          "dx_shuf": 0.0,
+          "taxis_gain": 0.0,
+          "v_ratio": 0.0
+        }
+      },
+      "d5b_funnel": {
+        "3_to_5uj_stroke_events": 0,
+        "aborted_newborn_deaths": 0,
+        "any_paid_outcomes": {
+          "alive_40k": 0,
+          "censored_40k": 0,
+          "count": 0,
+          "death_causes": {},
+          "ever_encysted_count": 0,
+          "mean_paid_strokes": 0.0,
+          "median_paid_strokes_among_movers": 0.0,
+          "offspring_total": 0,
+          "p90_paid_strokes_among_movers": 0.0,
+          "paid_stroke_uj_sum": 0,
+          "paid_strokes_sum": 0,
+          "reawakened_count": 0,
+          "reproduced_after_stage2_count": 0,
+          "reproduced_after_stage3_count": 0,
+          "reproduced_after_stroke_count": 0,
+          "reproduced_count": 0,
+          "saw_cap_denied_stage3_count": 0,
+          "saw_cap_denied_stroke_count": 0,
+          "silent_spore_expiries": 0,
+          "spore_40k": 0,
+          "viral_burden": {
+            "autoimmune_loss_umol": 0,
+            "cleared_umol": 0,
+            "ever_virally_involved_count": 0,
+            "hijacked_umol": 0,
+            "immune_atp_uj": 0,
+            "nonzero_hijack_deaths": 0,
+            "nonzero_lysis_or_autoimmune_dmg_deaths": 0,
+            "replication_atp_uj": 0,
+            "rupture_loss_umol": 0,
+            "salvaged_umol": 0,
+            "total_patho_atp_uj": 0,
+            "viral_lysis_deaths": 0
+          }
+        },
+        "any_paid_records": [],
+        "any_paid_records_cap": 256,
+        "any_paid_records_count": 0,
+        "any_paid_records_omitted": 0,
+        "any_paid_records_truncated": false,
+        "any_paid_stroke_count": 0,
+        "any_paid_stroke_never_stage3_count": 0,
+        "any_paid_stroke_non_stage4_count": 0,
+        "any_post_t0_paid_records_count": 0,
+        "any_post_t0_paid_stroke_events": 0,
+        "any_post_t0_paid_stroke_orgs": 0,
+        "any_post_t0_paid_stroke_uj": 0,
+        "births_post_t0": 10,
+        "clonal_births_post_t0": 10,
+        "complementary_recomb_opps": 0,
+        "distinct_multi_unanchored_parents": 0,
+        "distinct_stage2_parents": 0,
+        "duplications_observed_s2": 0,
+        "duplications_observed_s3": 0,
+        "eq_1uj_stroke_events": 0,
+        "gt5uj_stroke_events": 0,
+        "le_2uj_stroke_events": 0,
+        "missing_s3_brain_obs": 0,
+        "mutated_births_post_t0": 0,
+        "paid_stroke_events_total": 0,
+        "paid_stroke_uj_total": 0,
+        "paid_without_drive_weight_orgs": 0,
+        "post_t0_paid_stroke_events": 0,
+        "post_t0_paid_stroke_uj": 0,
+        "pred_gate_org_samples": {
+          "action2_gt_0": 0,
+          "action2_gt_002": 0,
+          "atp_ge_8000": 8977,
+          "bite_eligible": 0,
+          "gut_ge_005": 0,
+          "gut_ge_006": 0,
+          "muscle_ge_004": 0,
+          "muscle_ge_008": 0,
+          "neural_gt_0": 0,
+          "neural_gt_002": 0,
+          "neural_gt_1e4": 0,
+          "nodes_ge_2": 0,
+          "total_samples": 9121
+        },
+        "rollout_only_paid_stroke_orgs": 0,
+        "same_tick_newborn_deaths": 0,
+        "sexual_births_post_t0": 0,
+        "silent_spore_expiries": 0,
+        "stage1_birth_motile_graph3_mus008": 0,
+        "stage1_outcomes": {
+          "alive_40k": 0,
+          "censored_40k": 0,
+          "count": 0,
+          "death_causes": {},
+          "ever_encysted_count": 0,
+          "mean_paid_strokes": 0.0,
+          "median_paid_strokes_among_movers": 0.0,
+          "offspring_total": 0,
+          "p90_paid_strokes_among_movers": 0.0,
+          "paid_stroke_uj_sum": 0,
+          "paid_strokes_sum": 0,
+          "reawakened_count": 0,
+          "reproduced_after_stage2_count": 0,
+          "reproduced_after_stage3_count": 0,
+          "reproduced_after_stroke_count": 0,
+          "reproduced_count": 0,
+          "saw_cap_denied_stage3_count": 0,
+          "saw_cap_denied_stroke_count": 0,
+          "silent_spore_expiries": 0,
+          "spore_40k": 0,
+          "viral_burden": {
+            "autoimmune_loss_umol": 0,
+            "cleared_umol": 0,
+            "ever_virally_involved_count": 0,
+            "hijacked_umol": 0,
+            "immune_atp_uj": 0,
+            "nonzero_hijack_deaths": 0,
+            "nonzero_lysis_or_autoimmune_dmg_deaths": 0,
+            "replication_atp_uj": 0,
+            "rupture_loss_umol": 0,
+            "salvaged_umol": 0,
+            "total_patho_atp_uj": 0,
+            "viral_lysis_deaths": 0
+          }
+        },
+        "stage2_matured_nodes3_unanchored": 0,
+        "stage2_org_ticks": 0,
+        "stage2_outcomes": {
+          "alive_40k": 0,
+          "censored_40k": 0,
+          "count": 0,
+          "death_causes": {},
+          "ever_encysted_count": 0,
+          "mean_paid_strokes": 0.0,
+          "median_paid_strokes_among_movers": 0.0,
+          "offspring_total": 0,
+          "p90_paid_strokes_among_movers": 0.0,
+          "paid_stroke_uj_sum": 0,
+          "paid_strokes_sum": 0,
+          "reawakened_count": 0,
+          "reproduced_after_stage2_count": 0,
+          "reproduced_after_stage3_count": 0,
+          "reproduced_after_stroke_count": 0,
+          "reproduced_count": 0,
+          "saw_cap_denied_stage3_count": 0,
+          "saw_cap_denied_stroke_count": 0,
+          "silent_spore_expiries": 0,
+          "spore_40k": 0,
+          "viral_burden": {
+            "autoimmune_loss_umol": 0,
+            "cleared_umol": 0,
+            "ever_virally_involved_count": 0,
+            "hijacked_umol": 0,
+            "immune_atp_uj": 0,
+            "nonzero_hijack_deaths": 0,
+            "nonzero_lysis_or_autoimmune_dmg_deaths": 0,
+            "replication_atp_uj": 0,
+            "rupture_loss_umol": 0,
+            "salvaged_umol": 0,
+            "total_patho_atp_uj": 0,
+            "viral_lysis_deaths": 0
+          }
+        },
+        "stage3_entry_snapshots": [],
+        "stage3_neuromuscular_neural002": 0,
+        "stage3_only_records": [],
+        "stage3_only_records_count": 0,
+        "stage3_outcomes": {
+          "alive_40k": 0,
+          "censored_40k": 0,
+          "count": 0,
+          "death_causes": {},
+          "ever_encysted_count": 0,
+          "mean_paid_strokes": 0.0,
+          "median_paid_strokes_among_movers": 0.0,
+          "offspring_total": 0,
+          "p90_paid_strokes_among_movers": 0.0,
+          "paid_stroke_uj_sum": 0,
+          "paid_strokes_sum": 0,
+          "reawakened_count": 0,
+          "reproduced_after_stage2_count": 0,
+          "reproduced_after_stage3_count": 0,
+          "reproduced_after_stroke_count": 0,
+          "reproduced_count": 0,
+          "saw_cap_denied_stage3_count": 0,
+          "saw_cap_denied_stroke_count": 0,
+          "silent_spore_expiries": 0,
+          "spore_40k": 0,
+          "viral_burden": {
+            "autoimmune_loss_umol": 0,
+            "cleared_umol": 0,
+            "ever_virally_involved_count": 0,
+            "hijacked_umol": 0,
+            "immune_atp_uj": 0,
+            "nonzero_hijack_deaths": 0,
+            "nonzero_lysis_or_autoimmune_dmg_deaths": 0,
+            "replication_atp_uj": 0,
+            "rupture_loss_umol": 0,
+            "salvaged_umol": 0,
+            "total_patho_atp_uj": 0,
+            "viral_lysis_deaths": 0
+          }
+        },
+        "stage3_weight_splits": {
+          "genome_derived": {
+            "any_drive": 0,
+            "any_turn": 0,
+            "both": 0,
+            "drive_only": 0,
+            "neither": 0,
+            "turn_only": 0
+          },
+          "inherited_bite_s3": 0,
+          "inherited_vocal_s3": 0,
+          "live_plastic_entry": {
+            "any_drive": 0,
+            "any_turn": 0,
+            "both": 0,
+            "drive_only": 0,
+            "neither": 0,
+            "turn_only": 0
+          },
+          "live_plastic_ever": {
+            "any_drive": 0,
+            "any_turn": 0,
+            "both": 0,
+            "drive_only": 0,
+            "neither": 0,
+            "turn_only": 0
+          }
+        },
+        "stage4_outcomes": {
+          "alive_40k": 0,
+          "censored_40k": 0,
+          "count": 0,
+          "death_causes": {},
+          "ever_encysted_count": 0,
+          "mean_paid_strokes": 0.0,
+          "median_paid_strokes_among_movers": 0.0,
+          "offspring_total": 0,
+          "p90_paid_strokes_among_movers": 0.0,
+          "paid_stroke_uj_sum": 0,
+          "paid_strokes_sum": 0,
+          "reawakened_count": 0,
+          "reproduced_after_stage2_count": 0,
+          "reproduced_after_stage3_count": 0,
+          "reproduced_after_stroke_count": 0,
+          "reproduced_count": 0,
+          "saw_cap_denied_stage3_count": 0,
+          "saw_cap_denied_stroke_count": 0,
+          "silent_spore_expiries": 0,
+          "spore_40k": 0,
+          "viral_burden": {
+            "autoimmune_loss_umol": 0,
+            "cleared_umol": 0,
+            "ever_virally_involved_count": 0,
+            "hijacked_umol": 0,
+            "immune_atp_uj": 0,
+            "nonzero_hijack_deaths": 0,
+            "nonzero_lysis_or_autoimmune_dmg_deaths": 0,
+            "replication_atp_uj": 0,
+            "rupture_loss_umol": 0,
+            "salvaged_umol": 0,
+            "total_patho_atp_uj": 0,
+            "viral_lysis_deaths": 0
+          }
+        },
+        "stage4_paid_records": [],
+        "stage4_paid_records_count": 0,
+        "stage4_paid_stroke_events": 0,
+        "stage4_paid_stroke_positive": 0,
+        "stage4_paid_stroke_uj": 0,
+        "strict_stage4_records": [],
+        "strict_stage4_records_cap": 256,
+        "strict_stage4_records_count": 0,
+        "strict_stage4_records_omitted": 0,
+        "strict_stage4_records_truncated": false,
+        "true_duplications_s2": 0,
+        "unmatched_deaths": 0
+      },
+      "d5b_tissue_stratified": {
+        "nodes_1": {
+          "actual_gut_used_mean": 0.0,
+          "actual_gut_used_p90": 0.0,
+          "built_vol": {
+            "gut": {
+              "mean": 0.0,
+              "p90": 0.0
+            },
+            "muscle": {
+              "mean": 0.0,
+              "p90": 0.0
+            },
+            "neural": {
+              "mean": 0.0,
+              "p90": 0.0
+            }
+          },
+          "count": 25,
+          "expr": {
+            "gut": {
+              "mean": 0.0,
+              "p90": 0.0
+            },
+            "muscle": {
+              "mean": 0.0,
+              "p90": 0.0
+            },
+            "neural": {
+              "mean": 0.0,
+              "p90": 0.0
+            }
+          },
+          "gut_root_fallback_frac": 0.0,
+          "planned_vol": {
+            "gut": {
+              "mean": 0.0,
+              "p90": 0.0
+            },
+            "muscle": {
+              "mean": 0.0,
+              "p90": 0.0
+            },
+            "neural": {
+              "mean": 0.0,
+              "p90": 0.0
+            }
+          },
+          "root_post_diff": {
+            "gut": {
+              "mean": 0.0,
+              "p90": 0.0
+            },
+            "muscle": {
+              "mean": 0.0,
+              "p90": 0.0
+            },
+            "neural": {
+              "mean": 0.0,
+              "p90": 0.0
+            }
+          }
+        },
+        "nodes_2": {
+          "actual_gut_used_mean": null,
+          "actual_gut_used_p90": null,
+          "built_vol": {
+            "gut": {
+              "mean": null,
+              "p90": null
+            },
+            "muscle": {
+              "mean": null,
+              "p90": null
+            },
+            "neural": {
+              "mean": null,
+              "p90": null
+            }
+          },
+          "count": 0,
+          "expr": {
+            "gut": {
+              "mean": null,
+              "p90": null
+            },
+            "muscle": {
+              "mean": null,
+              "p90": null
+            },
+            "neural": {
+              "mean": null,
+              "p90": null
+            }
+          },
+          "gut_root_fallback_frac": null,
+          "planned_vol": {
+            "gut": {
+              "mean": null,
+              "p90": null
+            },
+            "muscle": {
+              "mean": null,
+              "p90": null
+            },
+            "neural": {
+              "mean": null,
+              "p90": null
+            }
+          },
+          "root_post_diff": {
+            "gut": {
+              "mean": null,
+              "p90": null
+            },
+            "muscle": {
+              "mean": null,
+              "p90": null
+            },
+            "neural": {
+              "mean": null,
+              "p90": null
+            }
+          }
+        },
+        "nodes_ge3": {
+          "actual_gut_used_mean": null,
+          "actual_gut_used_p90": null,
+          "built_vol": {
+            "gut": {
+              "mean": null,
+              "p90": null
+            },
+            "muscle": {
+              "mean": null,
+              "p90": null
+            },
+            "neural": {
+              "mean": null,
+              "p90": null
+            }
+          },
+          "count": 0,
+          "expr": {
+            "gut": {
+              "mean": null,
+              "p90": null
+            },
+            "muscle": {
+              "mean": null,
+              "p90": null
+            },
+            "neural": {
+              "mean": null,
+              "p90": null
+            }
+          },
+          "gut_root_fallback_frac": null,
+          "planned_vol": {
+            "gut": {
+              "mean": null,
+              "p90": null
+            },
+            "muscle": {
+              "mean": null,
+              "p90": null
+            },
+            "neural": {
+              "mean": null,
+              "p90": null
+            }
+          },
+          "root_post_diff": {
+            "gut": {
+              "mean": null,
+              "p90": null
+            },
+            "muscle": {
+              "mean": null,
+              "p90": null
+            },
+            "neural": {
+              "mean": null,
+              "p90": null
+            }
+          }
+        },
+        "nodes_ge3_anchored": {
+          "actual_gut_used_mean": null,
+          "actual_gut_used_p90": null,
+          "built_vol": {
+            "gut": {
+              "mean": null,
+              "p90": null
+            },
+            "muscle": {
+              "mean": null,
+              "p90": null
+            },
+            "neural": {
+              "mean": null,
+              "p90": null
+            }
+          },
+          "count": 0,
+          "expr": {
+            "gut": {
+              "mean": null,
+              "p90": null
+            },
+            "muscle": {
+              "mean": null,
+              "p90": null
+            },
+            "neural": {
+              "mean": null,
+              "p90": null
+            }
+          },
+          "gut_root_fallback_frac": null,
+          "planned_vol": {
+            "gut": {
+              "mean": null,
+              "p90": null
+            },
+            "muscle": {
+              "mean": null,
+              "p90": null
+            },
+            "neural": {
+              "mean": null,
+              "p90": null
+            }
+          },
+          "root_post_diff": {
+            "gut": {
+              "mean": null,
+              "p90": null
+            },
+            "muscle": {
+              "mean": null,
+              "p90": null
+            },
+            "neural": {
+              "mean": null,
+              "p90": null
+            }
+          }
+        },
+        "nodes_ge3_unanchored": {
+          "actual_gut_used_mean": null,
+          "actual_gut_used_p90": null,
+          "built_vol": {
+            "gut": {
+              "mean": null,
+              "p90": null
+            },
+            "muscle": {
+              "mean": null,
+              "p90": null
+            },
+            "neural": {
+              "mean": null,
+              "p90": null
+            }
+          },
+          "count": 0,
+          "expr": {
+            "gut": {
+              "mean": null,
+              "p90": null
+            },
+            "muscle": {
+              "mean": null,
+              "p90": null
+            },
+            "neural": {
+              "mean": null,
+              "p90": null
+            }
+          },
+          "gut_root_fallback_frac": null,
+          "planned_vol": {
+            "gut": {
+              "mean": null,
+              "p90": null
+            },
+            "muscle": {
+              "mean": null,
+              "p90": null
+            },
+            "neural": {
+              "mean": null,
+              "p90": null
+            }
+          },
+          "root_post_diff": {
+            "gut": {
+              "mean": null,
+              "p90": null
+            },
+            "muscle": {
+              "mean": null,
+              "p90": null
+            },
+            "neural": {
+              "mean": null,
+              "p90": null
+            }
+          }
+        }
+      },
+      "detritus_budget": {
+        "aggregates_count": 0,
+        "bed_detritus_ingested": 0,
+        "bed_detritus_total": 22,
+        "bed_remineralized": 1,
+        "buried_detritus_total": 0,
+        "cell_labile_total": 22,
+        "cell_pom_total": 0,
+        "pelagic_detritus_ingested": 0,
+        "prey_ingested": 0
+      },
+      "disable_fixed_rollout_candidates": true,
+      "disable_optical_relief": false,
+      "disable_sh_linear_slip": true,
+      "enable_f2_same_layer_par": true,
+      "extant_substep_clamp_activations": 0,
+      "extant_substep_guard_entries": 0,
+      "extant_substep_nonfinite_recoveries": 0,
+      "flat_field_gain": 0.0,
+      "hetero": 0,
+      "holdfast_diag": {
+        "bond_check_ticks": 0,
+        "bond_lost": 0,
+        "cand_ticks": 9112,
+        "latched_ok": 0,
+        "rej_1node_rising": 0,
+        "rej_clearance_gt_1um": 0,
+        "rej_load_ratio_gt_1": 0,
+        "rej_multi_motile_no_contact": 0,
+        "rej_n_bed_le_0": 0,
+        "rej_no_adh_expr": 8738,
+        "rej_no_root_adh_tissue": 0,
+        "rej_unactivated": 374
+      },
+      "intralocus_recomb": true,
+      "joint_census": {
+        "active_swimmers": 0,
+        "births_total": 10,
+        "deaths_total": 1,
+        "distinct_k14_inns": 0,
+        "evolved_mod16_act": [
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "k3_active_speed": 0,
+        "k3_carriers": 0,
+        "k3_modal_sway": 0,
+        "k3_mus_eq0": 0,
+        "k3_mus_ge008": 0,
+        "k3_mus_mid": 0,
+        "k3_neural_gt002": 0,
+        "k3_nodes3": 0,
+        "k3_sessile_anchored": 0,
+        "k3_top_inns": [],
+        "motile_and_gut_ge_012": 0,
+        "motile_and_neural_gt05": 0,
+        "multi_node_anchored": 0,
+        "one_node_anchored": 0,
+        "pred_eligible_joint": 0,
+        "total_anchored": 0,
+        "two_node_anchored": 0,
+        "unanchored_modal_count": 0,
+        "wet_adhesion_joint": {
+          "adh_ge_003": 0,
+          "adh_ge_003_and_z_le_015": 0,
+          "adh_ge_005": 0,
+          "adh_ge_015": 0,
+          "adh_ge_042": 0,
+          "root_adh_gt_0": 0,
+          "root_clr_le_005": 25,
+          "root_clr_le_1um": 25,
+          "wet_latch_eligible": 0,
+          "wet_total": 25,
+          "z_above_bed_le_015": 25
+        }
+      },
+      "modal_conv_diag": {
+        "anchored_cand_checks": 0,
+        "modal_created": 0,
+        "modal_lost": 0,
+        "rej_active_cap": 0,
+        "rej_muscle_ge_0025": 0,
+        "rej_nodes_lt_3": 0,
+        "rej_par_lt_025": 0,
+        "rej_photo_lt_035": 0,
+        "rej_re_seat_lost": 0,
+        "rej_u2_lt_4e4": 0,
+        "rej_z_gt_015": 0
+      },
+      "mut_stats": {
+        "births_checked": 10,
+        "duplication_fraction_of_proposals": 0.0,
+        "genome_changed": 0,
+        "locus_duplication": 0,
+        "locus_pruning": 0,
+        "mean_uv_mult": 1.0168928787706526,
+        "neural_cis": 0,
+        "other": 0,
+        "proposals_mutated": 0,
+        "realized_genome_changed_rate": 0.0,
+        "realized_locus_duplication_rate": 0.0,
+        "realized_neural_cis_rate": 0.0,
+        "realized_proposal_rate": 0.0,
+        "realized_structural_rate": 0.0,
+        "somatic_point": 0,
+        "surface_motif": 0,
+        "uv_mult_sum": 10.168928787706525
+      },
+      "mutation_rate": 0.05,
+      "neural_gt05_sub": {
+        "count": 0,
+        "dx_real": 0.0,
+        "dx_shuf": 0.0,
+        "taxis_gain": 0.0,
+        "v_ratio": 0.0
+      },
+      "node_bucket_hazards": {
+        "buckets": {
+          "1": {
+            "deaths_by_cause": {
+              "Thermal": 1
+            },
+            "hazard_per_10k_org_ticks": 1.0974539069359086,
+            "mean_age_at_senescence_ticks": null,
+            "mean_lifetime_active_ticks_post_t0_born": null,
+            "mean_lifetime_dormant_ticks_post_t0_born": null,
+            "mean_post_t0_active_ticks_at_senescence": null,
+            "mean_post_t0_dormant_ticks_at_senescence": null,
+            "org_ticks": 9112,
+            "post_t0_born_senescence_count": 0,
+            "senescence_deaths": 0,
+            "senescence_hazard_per_10k_org_ticks": 0.0,
+            "total_deaths": 1
+          },
+          "2": {
+            "deaths_by_cause": {},
+            "hazard_per_10k_org_ticks": null,
+            "mean_age_at_senescence_ticks": null,
+            "mean_lifetime_active_ticks_post_t0_born": null,
+            "mean_lifetime_dormant_ticks_post_t0_born": null,
+            "mean_post_t0_active_ticks_at_senescence": null,
+            "mean_post_t0_dormant_ticks_at_senescence": null,
+            "org_ticks": 0,
+            "post_t0_born_senescence_count": 0,
+            "senescence_deaths": 0,
+            "senescence_hazard_per_10k_org_ticks": null,
+            "total_deaths": 0
+          },
+          "3..5": {
+            "deaths_by_cause": {},
+            "hazard_per_10k_org_ticks": null,
+            "mean_age_at_senescence_ticks": null,
+            "mean_lifetime_active_ticks_post_t0_born": null,
+            "mean_lifetime_dormant_ticks_post_t0_born": null,
+            "mean_post_t0_active_ticks_at_senescence": null,
+            "mean_post_t0_dormant_ticks_at_senescence": null,
+            "org_ticks": 0,
+            "post_t0_born_senescence_count": 0,
+            "senescence_deaths": 0,
+            "senescence_hazard_per_10k_org_ticks": null,
+            "total_deaths": 0
+          },
+          "6+": {
+            "deaths_by_cause": {},
+            "hazard_per_10k_org_ticks": null,
+            "mean_age_at_senescence_ticks": null,
+            "mean_lifetime_active_ticks_post_t0_born": null,
+            "mean_lifetime_dormant_ticks_post_t0_born": null,
+            "mean_post_t0_active_ticks_at_senescence": null,
+            "mean_post_t0_dormant_ticks_at_senescence": null,
+            "org_ticks": 0,
+            "post_t0_born_senescence_count": 0,
+            "senescence_deaths": 0,
+            "senescence_hazard_per_10k_org_ticks": null,
+            "total_deaths": 0
+          }
+        },
+        "dormant_spores": {
+          "deaths_by_cause": {},
+          "hazard_per_10k_spore_ticks": null,
+          "senescence_deaths": 0,
+          "spore_ticks": 0,
+          "total_deaths": 0
+        },
+        "unattributed_deaths": 0,
+        "unattributed_deaths_by_cause": {}
+      },
+      "p1_interface_mix": true,
+      "p2_spatial_eps": 0.15,
+      "p3_mass_action_bed": true,
+      "pelagic_detritus_ingested": 0,
+      "pred_funnel": {
+        "attempts": 0,
+        "bites": 0,
+        "contact_mean_bite_power": 0.0,
+        "contact_mean_gut": 0.0,
+        "contact_mean_neural": 0.0,
+        "contact_mean_thresh": 0.0,
+        "contacts": 0,
+        "deaths": 0,
+        "failed_bite_atp_uj": 0,
+        "penetrations": 0,
+        "sweep_diag": {
+          "biter_ticks_no_prey_in_cell": 0,
+          "broadphase_hull_rejected": 0,
+          "broadphase_pairs_checked": 0,
+          "cell_coocc_attempts": 0,
+          "min_broadphase_hull_gap_m": null,
+          "min_narrowphase_surface_gap_m": null,
+          "narrowphase_hits": 0,
+          "narrowphase_missed": 0,
+          "narrowphase_pairs_checked": 0,
+          "near_biter_missing_gut_or_atp_ticks": 0,
+          "settlement_rej_att_reval": 0,
+          "settlement_rej_cmd": 0,
+          "settlement_rej_dup_attacker": 0,
+          "settlement_rej_prey_reval": 0
+        }
+      },
+      "r2_audit": {
+        "arena_capacity_audit": {
+          "active_strains": 0,
+          "endpoint_world_counts": {
+            "dormant_spores_total": 0,
+            "live_hosts_infected": 0
+          },
+          "excision_capacity_refusals": 0,
+          "extant_strains": 0,
+          "first_refusal_tick": null,
+          "last_refusal_context": {
+            "extant": 0,
+            "extant_both": 0,
+            "extant_field_only": 0,
+            "extant_host_only": 0,
+            "mrca_extinct": 0,
+            "removable_extinct": 0,
+            "resident": 0
+          },
+          "last_refusal_kind": 0,
+          "last_refusal_tick": 0,
+          "mutation_capacity_refusals": 0,
+          "occupancy_breakdown": {
+            "extant": 0,
+            "extant_both": 0,
+            "extant_field_only": 0,
+            "extant_host_only": 0,
+            "mrca_extinct": 0,
+            "removable_extinct": 0,
+            "resident": 0
+          },
+          "peak_arena_occupancy": 0,
+          "strain_cap": 4096,
+          "total_capacity_refusals": 0
+        },
+        "cohort_weights": {
+          "organisms": [],
+          "used_fallback": true
+        },
+        "modal_sway_audit": {
+          "active_count": 0,
+          "built_node_mismatch_count": 0,
+          "built_nodes_eq_count": 0,
+          "built_nodes_gt_count": 0,
+          "built_nodes_lt_count": 0,
+          "disp_gt_1e3_count": 0,
+          "disp_gt_1e4_count": 0,
+          "disp_le_1e6_count": 0,
+          "geom_sig_mismatch_count": 0,
+          "live_disp_max_m": null,
+          "live_disp_mean_m": null,
+          "live_disp_min_m": null,
+          "live_disp_p50_m": null,
+          "live_disp_p90_m": null,
+          "rej_active_cap": 0,
+          "sample_256t_probe": null
+        },
+        "physical_causal_assay": {
+          "assay_n": 0,
+          "available": false,
+          "report": null,
+          "strict_n": 0,
+          "used_fallback": true
+        },
+        "physical_causal_flat_null": {
+          "assay_n": 0,
+          "available": false,
+          "report": null,
+          "strict_n": 0,
+          "used_fallback": true
+        },
+        "r2_flags": {
+          "disable_fixed_rollout_candidates": true,
+          "disable_sh_linear_slip": true,
+          "use_funded_target_slew": true,
+          "use_physical_modal_admission": true,
+          "use_prepaid_stroke_escrow": true,
+          "use_settled_interoception": true
+        },
+        "strict_tier1_cohort": {
+          "available": false,
+          "dx_real": null,
+          "dx_shuf": null,
+          "max_single_v_ratio": null,
+          "n_hetero_dom": 0,
+          "n_photo_dom": 0,
+          "n_strict": 0,
+          "n_tested": 0,
+          "taxis_gain": null,
+          "telemetry": null,
+          "v_ratio": null
+        },
+        "stroke_counters": {
+          "cmd_ticks": 0,
+          "escrow_only_ticks": 0,
+          "fresh_paid_ticks": 0,
+          "fresh_paid_uj": 0,
+          "funded_ticks": 0,
+          "work_audit_available": true,
+          "work_audited_ticks": 0,
+          "work_closure_violations": 0,
+          "work_debited_j_sum": 0.0,
+          "work_funded_audited_ticks": 0,
+          "work_max_excess_j": 0.0,
+          "work_nonfinite_ticks": 0,
+          "work_peel_only_ticks": 0,
+          "work_pos_j_sum": 0.0,
+          "work_unaudited_ticks": 0,
+          "work_zero_budget_ticks": 0
+        }
+      },
+      "raw_live_top32": {
+        "dx_real": 0.0,
+        "dx_shuf": 0.0,
+        "taxis_gain": 0.0,
+        "v_ratio": 0.0
+      },
+      "raw_transfer_telemetry": {
+        "abs_speed_ms": 0.0,
+        "distinct_genomes": 0,
+        "fallback_tier": 4,
+        "mean_abs_dw_act1": 0.0,
+        "mean_abs_dw_ref1": 0.0,
+        "mean_abs_turn_cmd": 0.0,
+        "mean_abs_yaw_rad": 0.0,
+        "mean_const_turn_in": 0.0,
+        "mean_fwd_align": 0.0,
+        "mean_hunger_turn_in": 0.0,
+        "mean_pre_prev_intero": 0.0,
+        "mean_signed_turn_cmd": 0.0,
+        "mean_signed_yaw_rad": 0.0,
+        "mean_straightness": 0.0,
+        "mean_t0_delta_r": 0.0
+      },
+      "reset_heritable_cad4_top32": {
+        "dx_real": 0.0,
+        "dx_shuf": 0.0,
+        "taxis_gain": 0.0,
+        "v_ratio": 0.0
+      },
+      "reset_heritable_top32": {
+        "dx_real": 0.0,
+        "dx_shuf": 0.0,
+        "taxis_gain": 0.0,
+        "v_ratio": 0.0
+      },
+      "sample_orgs": [],
+      "seed": 20261150,
+      "senescence_deaths": 0,
+      "spore_cap_denied": 0,
+      "substep_clamp_activations": 0,
+      "substep_guard_entries": 0,
+      "substep_nonfinite_recoveries": 0,
+      "swap_wact1_eta0_top32": {
+        "dx_real": 0.0,
+        "dx_shuf": 0.0,
+        "taxis_gain": 0.0,
+        "v_ratio": 0.0
+      },
+      "ticks": 512,
+      "top32": {
+        "dx_real": 0.0,
+        "dx_shuf": 0.0,
+        "gain_hetero": 0.0,
+        "gain_photo": 0.0,
+        "max_single_v_ratio": 0.0,
+        "n_hetero_dom": 0,
+        "n_photo_dom": 0,
+        "n_tested": 0,
+        "taxis_gain": 0.0,
+        "v_hetero": 0.0,
+        "v_photo": 0.0,
+        "v_ratio": 0.0
+      },
+      "use_age_expenditure_senescence": true,
+      "use_energetic_germination": true,
+      "use_funded_target_slew": true,
+      "use_non_interpenetrating_birth": true,
+      "use_physical_modal_admission": true,
+      "use_prepaid_stroke_escrow": true,
+      "use_projected_area_optical": true,
+      "use_settled_interoception": true,
+      "use_stock_dependent_sediment": true,
+      "use_swept_contact_predation": true,
+      "use_unified_feeding_kernel": true,
+      "wet_h_above_bed": {
+        "all_n": 25,
+        "all_p10": 0.004999999999999893,
+        "all_p50": 0.004999999999999893,
+        "all_p90": 0.004999999999999893,
+        "func_het_n": 0,
+        "func_het_p10": -1.0,
+        "func_het_p50": -1.0,
+        "func_het_p90": -1.0,
+        "het_n": 0,
+        "het_p10": -1.0,
+        "het_p50": -1.0,
+        "het_p90": -1.0
+      },
+      "zero_drift": true
+    }
+  ],
+  "symmetry_audit": {
+    "basal_all_zero": true,
+    "chem_quadrants_pp_pm_mp_mm": [
+      321,
+      335,
+      360,
+      316
+    ],
+    "mirror_bias_max": 0.0,
+    "mirror_nonzero_tested": 75,
+    "mod16_act": [
+      [
+        261,
+        283,
+        253,
+        271
+      ],
+      [
+        282,
+        273,
+        254,
+        273
+      ],
+      [
+        306,
+        300,
+        273,
+        289
+      ],
+      [
+        274,
+        273,
+        290,
+        293
+      ],
+      [
+        317,
+        321,
+        294,
+        292
+      ],
+      [
+        269,
+        262,
+        266,
+        265
+      ],
+      [
+        291,
+        276,
+        281,
+        270
+      ],
+      [
+        247,
+        267,
+        259,
+        275
+      ],
+      [
+        253,
+        267,
+        282,
+        254
+      ],
+      [
+        297,
+        267,
+        248,
+        268
+      ],
+      [
+        313,
+        270,
+        297,
+        298
+      ],
+      [
+        287,
+        270,
+        282,
+        271
+      ],
+      [
+        302,
+        308,
+        289,
+        283
+      ],
+      [
+        269,
+        272,
+        296,
+        277
+      ],
+      [
+        275,
+        279,
+        271,
+        257
+      ],
+      [
+        288,
+        289,
+        291,
+        282
+      ]
+    ],
+    "mod16_total": [
+      534,
+      541,
+      584,
+      565,
+      612,
+      531,
+      559,
+      524,
+      528,
+      540,
+      589,
+      555,
+      591,
+      557,
+      541,
+      575
+    ],
+    "multi_seed_100k": {
+      "genomes_total": 100000,
+      "neg_chem_trn": 22382,
+      "neg_drv": 30233,
+      "neg_trn": 30158,
+      "p_pos_chem_trn": 0.5004240882103478,
+      "p_pos_drv": 0.498448879377561,
+      "p_pos_trn": 0.5006374910999619,
+      "per_seed": [
+        {
+          "neg_trn": 6076,
+          "p_pos_chem_trn": 0.5022386389075442,
+          "p_pos_drv": 0.5014399736690529,
+          "p_pos_trn": 0.49760211675210847,
+          "pos_trn": 6018,
+          "seed": 9001
+        },
+        {
+          "neg_trn": 6026,
+          "p_pos_chem_trn": 0.4954703053349737,
+          "p_pos_drv": 0.5017030821633297,
+          "p_pos_trn": 0.49841851173630763,
+          "pos_trn": 5988,
+          "seed": 9002
+        },
+        {
+          "neg_trn": 6004,
+          "p_pos_chem_trn": 0.503895224116518,
+          "p_pos_drv": 0.494557540506855,
+          "p_pos_trn": 0.49933288859239494,
+          "pos_trn": 5988,
+          "seed": 9003
+        },
+        {
+          "neg_trn": 6079,
+          "p_pos_chem_trn": 0.4987297028609301,
+          "p_pos_drv": 0.4969585867844346,
+          "p_pos_trn": 0.5,
+          "pos_trn": 6079,
+          "seed": 9004
+        },
+        {
+          "neg_trn": 5973,
+          "p_pos_chem_trn": 0.5018298768991905,
+          "p_pos_drv": 0.4975524765618518,
+          "p_pos_trn": 0.50778739184178,
+          "pos_trn": 6162,
+          "seed": 9005
+        }
+      ],
+      "pos_chem_trn": 22420,
+      "pos_drv": 30046,
+      "pos_trn": 30235,
+      "seeds": [
+        9001,
+        9002,
+        9003,
+        9004,
+        9005
+      ],
+      "zero_chem_trn": 55198,
+      "zero_drv": 39721,
+      "zero_trn": 39607
+    },
+    "neg_chem_trn": 911,
+    "neg_drv": 1249,
+    "neg_trn": 1288,
+    "nonzero_mirror_equiv_max": 0.0,
+    "p_pos_chem_trn": 0.5046220772158782,
+    "p_pos_drv": 0.49514955537590943,
+    "p_pos_trn": 0.47492865878516105,
+    "pos_chem_trn": 928,
+    "pos_drv": 1225,
+    "pos_trn": 1165,
+    "quadrants_pp_pm_mp_mm": [
+      374,
+      445,
+      409,
+      447
+    ],
+    "zero_chem_trn": 2161,
+    "zero_drv": 1526,
+    "zero_trn": 1547
+  }
+}

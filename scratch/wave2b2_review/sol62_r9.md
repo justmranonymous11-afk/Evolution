@@ -1,0 +1,5 @@
+**VERDICT:** `REJECT`
+
+- **`_save_unique_contended_bytes` has one blocking defect.** It closes the original TOCTOU gap by saving the validated bytes, but its cleanup can delete a file it never created. When I injected `PermissionError` at the exclusive open, the exception handler deleted the existing destination. Cleanup must begin only after exclusive creation succeeds. [Save helper](C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scripts/bench_ac_r2b.py:324)
+- **`CASE_AJ_OK` passed independently.** The wrapper returned `4`, recorded `POST_CONTENDED` in the `EXHAUSTED_RETRIES_CONTENDED` sidecar, saved bytes with the recorded SHA-256, and left the primary output absent. The supplied log contains 41 passing case markers. [CASE_AJ](C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scratch/wave2b2_fix/test_r2b_wrapper.py:557)
+- **Hashes and commit scope passed.** All four updated SHA-256s matched. The proposed scope is exactly 15 tracked modifications and two new files, with an empty index and zero frozen-file diffs. The executable hash matched `12fbab21…`.

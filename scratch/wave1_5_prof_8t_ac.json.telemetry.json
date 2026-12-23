@@ -1,0 +1,35 @@
+{
+  "exe": "C:\\Users\\George\\.gemini\\antigravity\\scratch\\evolution\\Evolution\\target\\release\\verification.exe",
+  "exe_sha256": "cbaa27aa622db8fc7e6075ffb6fc7890a78b7fd6858a5dbe1a4f110ae8b1c5c9",
+  "out": "C:\\Users\\George\\.gemini\\antigravity\\scratch\\evolution\\Evolution\\scratch\\wave1_5_prof_8t_ac.json",
+  "args": {
+    "mode": "profile-8t",
+    "settle": 5.0,
+    "retry_settle": 30.0,
+    "max_wait": 90.0,
+    "defender_max": 5.0,
+    "utility_max": 5.0,
+    "bg_cpu_max": 5.0,
+    "min_perf_pct": 80.0,
+    "retries": 2,
+    "no_warm": false,
+    "allow_battery": false
+  },
+  "attempts": [
+    {
+      "attempt": 1,
+      "utc_start": "00:27:00.039Z",
+      "pre": {
+        "ac_line_status": 1,
+        "msmpeng_cpu_pct": 3.1056409869081083,
+        "processor_utility_pct": 6.8748809570047,
+        "processor_perf_pct": 109.77039095058544,
+        "processor_freq_mhz": 2900.0,
+        "wait_rc": 4
+      },
+      "outcome": "PRE_CONTENDED_TIMEOUT"
+    }
+  ],
+  "final_verdict": "PRE_CONTENDED_TIMEOUT",
+  "exit_code": 4
+}

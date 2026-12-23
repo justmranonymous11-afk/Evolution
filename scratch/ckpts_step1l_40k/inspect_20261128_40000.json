@@ -1,0 +1,117 @@
+﻿{
+  "aggregates_count": 3699,
+  "bed_detritus_ingested": 143495,
+  "bed_detritus_total": 7166597,
+  "buoyancy_depth_frac": {
+    "lipid_mean_depth_frac": 0.000999856190207441,
+    "lipid_n": 1870,
+    "mineral_mean_depth_frac": -1.0,
+    "mineral_n": 0
+  },
+  "cap_denied_births": 0,
+  "cell_pom_total": 259861,
+  "land_births": 0,
+  "land_colonization_events": 0,
+  "live_land": 0,
+  "loci_ge3": 2085,
+  "max_active_speed_ms": 0.006971418384660105,
+  "mean_abs_drive_w": 0.08748204972132789,
+  "mean_abs_turn_w": 0.07441197213530992,
+  "mean_act0_abs": 0.003765783875710276,
+  "mean_active_speed_ms": 1.281510732474284e-6,
+  "mean_drive_w": 0.06665544888289138,
+  "mean_turn_w": 0.002503830669364166,
+  "modal_sway": 2,
+  "motile_ge08": 2,
+  "motile_gt03": 9,
+  "neural_gt01": 1273,
+  "nonzero_wref": 2085,
+  "ocean_chem_wet": {
+    "h2s_max": 2421270,
+    "h2s_med": 595287,
+    "h2s_min": 372,
+    "o2_max": 38498,
+    "o2_med": 2584,
+    "o2_min": 0,
+    "wet_cells": 1512
+  },
+  "pelagic_detritus_ingested": 240,
+  "population": 5440,
+  "predation_deaths": 0,
+  "regeneration_events": 0,
+  "spore_cap_denied": 0,
+  "taxis_assay": {
+    "taxis_gain": 0.00010865550714432353,
+    "v_ratio": 0.35300103692405504
+  },
+  "tick": 40000,
+  "top_motile_sample": [
+    {
+      "act01": [
+        0.0,
+        0.0
+      ],
+      "cell": 1142,
+      "gut": 0.0,
+      "id": 132562,
+      "inns": [
+        0,
+        1
+      ],
+      "loci": 2,
+      "muscle": 0.157,
+      "neural": 0.039,
+      "nodes": 11,
+      "photo": 0.603,
+      "v_act": 0.0,
+      "w_drv": [
+        0.0,
+        0.0
+      ],
+      "w_trn": [
+        0.0,
+        0.0
+      ],
+      "z": -0.008918313677041446
+    },
+    {
+      "act01": [
+        0.989343307023444,
+        -0.00783539171005381
+      ],
+      "cell": 1220,
+      "gut": 0.0,
+      "id": 140725,
+      "inns": [
+        0,
+        1,
+        823126595
+      ],
+      "loci": 3,
+      "muscle": 0.301,
+      "neural": 0.025,
+      "nodes": 5,
+      "photo": 0.394,
+      "v_act": 0.006971418384660105,
+      "w_drv": [
+        1.645750641822815,
+        -0.04840777441859245
+      ],
+      "w_trn": [
+        0.24049675464630127,
+        0.1798766553401947
+      ],
+      "z": -0.007874827685387222
+    }
+  ],
+  "wet_h_above_bed": {
+    "all_n": 5440,
+    "all_p10": 2.217959,
+    "all_p50": 6.267481,
+    "all_p90": 7.957095,
+    "het_n": 0,
+    "het_p10": -1.0,
+    "het_p50": -1.0,
+    "het_p90": -1.0
+  }
+}

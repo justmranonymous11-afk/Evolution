@@ -1,0 +1,35 @@
+{
+  "total_instructions": 2964258,
+  "fma_count": 0,
+  "blake3_zmm_count": 1015,
+  "non_blake3_zmm_count": 0,
+  "fma_samples": [],
+  "non_blake3_zmm_samples": [],
+  "blake3_zmm_samples": [
+    {
+      "fn": "_blake3_hash_many_avx512",
+      "op": "vpbroadcastd",
+      "rest": "zmm0,dword ptr [rcx]"
+    },
+    {
+      "fn": "_blake3_hash_many_avx512",
+      "op": "vpbroadcastd",
+      "rest": "zmm1,dword ptr [rcx+4]"
+    },
+    {
+      "fn": "_blake3_hash_many_avx512",
+      "op": "vpbroadcastd",
+      "rest": "zmm2,dword ptr [rcx+8]"
+    },
+    {
+      "fn": "_blake3_hash_many_avx512",
+      "op": "vpbroadcastd",
+      "rest": "zmm3,dword ptr [rcx+0Ch]"
+    },
+    {
+      "fn": "_blake3_hash_many_avx512",
+      "op": "vpbroadcastd",
+      "rest": "zmm4,dword ptr [rcx+10h]"
+    }
+  ]
+}

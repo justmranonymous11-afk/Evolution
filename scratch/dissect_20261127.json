@@ -1,0 +1,560 @@
+{
+  "exp1_plasticity_2x2": {
+    "arm_00_pred0_policy0": {
+      "diag": {
+        "dx_real": 1.5113778284447932e-16,
+        "dx_shuf": 1.5113778284447932e-16,
+        "gain_hetero": 0.0,
+        "gain_photo": 0.0,
+        "max_single_v_ratio": 1.811712040789127e-13,
+        "n_hetero_dom": 0,
+        "n_photo_dom": 32,
+        "n_tested": 32,
+        "taxis_gain": 0.0,
+        "v_hetero": 0.0,
+        "v_photo": 8.842641841204566e-14,
+        "v_ratio": 8.842641841204566e-14
+      },
+      "tel": {
+        "abs_speed_ms": 4.421320920602283e-16,
+        "distinct_genomes": 14,
+        "fallback_tier": 4,
+        "mean_abs_dw_act1": 0.0,
+        "mean_abs_dw_ref1": 0.0,
+        "mean_abs_turn_cmd": 0.0,
+        "mean_abs_yaw_rad": 1.3399828122095947e-13,
+        "mean_const_turn_in": 0.14806550508365035,
+        "mean_fwd_align": 0.0004622307126019704,
+        "mean_hunger_turn_in": 0.016299475232081563,
+        "mean_pre_prev_intero": 0.5,
+        "mean_signed_turn_cmd": 0.0,
+        "mean_signed_yaw_rad": 3.682340890542868e-14,
+        "mean_straightness": 0.003054865217931504,
+        "mean_t0_delta_r": 0.0006488334096721761
+      }
+    },
+    "arm_01_pred0_policy05": {
+      "diag": {
+        "dx_real": 1.5113778284447932e-16,
+        "dx_shuf": 1.5113778284447932e-16,
+        "gain_hetero": 0.0,
+        "gain_photo": 0.0,
+        "max_single_v_ratio": 1.811712040789127e-13,
+        "n_hetero_dom": 0,
+        "n_photo_dom": 32,
+        "n_tested": 32,
+        "taxis_gain": 0.0,
+        "v_hetero": 0.0,
+        "v_photo": 8.842641841204566e-14,
+        "v_ratio": 8.842641841204566e-14
+      },
+      "tel": {
+        "abs_speed_ms": 4.421320920602283e-16,
+        "distinct_genomes": 14,
+        "fallback_tier": 4,
+        "mean_abs_dw_act1": 0.0,
+        "mean_abs_dw_ref1": 0.0,
+        "mean_abs_turn_cmd": 0.0,
+        "mean_abs_yaw_rad": 1.3399828122095947e-13,
+        "mean_const_turn_in": 0.14806550508365035,
+        "mean_fwd_align": 0.0004622307126019704,
+        "mean_hunger_turn_in": 0.016299475232081563,
+        "mean_pre_prev_intero": 0.5,
+        "mean_signed_turn_cmd": 0.0,
+        "mean_signed_yaw_rad": 3.682340890542868e-14,
+        "mean_straightness": 0.003054865217931504,
+        "mean_t0_delta_r": 0.0006488334096721761
+      }
+    },
+    "arm_10_pred05_policy0": {
+      "diag": {
+        "dx_real": 1.5113778284447932e-16,
+        "dx_shuf": 1.5113778284447932e-16,
+        "gain_hetero": 0.0,
+        "gain_photo": 0.0,
+        "max_single_v_ratio": 1.811712040789127e-13,
+        "n_hetero_dom": 0,
+        "n_photo_dom": 32,
+        "n_tested": 32,
+        "taxis_gain": 0.0,
+        "v_hetero": 0.0,
+        "v_photo": 8.842641841204566e-14,
+        "v_ratio": 8.842641841204566e-14
+      },
+      "tel": {
+        "abs_speed_ms": 4.421320920602283e-16,
+        "distinct_genomes": 14,
+        "fallback_tier": 4,
+        "mean_abs_dw_act1": 0.0,
+        "mean_abs_dw_ref1": 0.0,
+        "mean_abs_turn_cmd": 0.0,
+        "mean_abs_yaw_rad": 1.3399828122095947e-13,
+        "mean_const_turn_in": 0.14806550508365035,
+        "mean_fwd_align": 0.0004622307126019704,
+        "mean_hunger_turn_in": 0.016299475232081563,
+        "mean_pre_prev_intero": 0.5,
+        "mean_signed_turn_cmd": 0.0,
+        "mean_signed_yaw_rad": 3.682340890542868e-14,
+        "mean_straightness": 0.003054865217931504,
+        "mean_t0_delta_r": 0.0006488334096721761
+      }
+    },
+    "arm_11_pred05_policy05": {
+      "diag": {
+        "dx_real": 1.5113778284447932e-16,
+        "dx_shuf": 1.5113778284447932e-16,
+        "gain_hetero": 0.0,
+        "gain_photo": 0.0,
+        "max_single_v_ratio": 1.811712040789127e-13,
+        "n_hetero_dom": 0,
+        "n_photo_dom": 32,
+        "n_tested": 32,
+        "taxis_gain": 0.0,
+        "v_hetero": 0.0,
+        "v_photo": 8.842641841204566e-14,
+        "v_ratio": 8.842641841204566e-14
+      },
+      "tel": {
+        "abs_speed_ms": 4.421320920602283e-16,
+        "distinct_genomes": 14,
+        "fallback_tier": 4,
+        "mean_abs_dw_act1": 0.0,
+        "mean_abs_dw_ref1": 0.0,
+        "mean_abs_turn_cmd": 0.0,
+        "mean_abs_yaw_rad": 1.3399828122095947e-13,
+        "mean_const_turn_in": 0.14806550508365035,
+        "mean_fwd_align": 0.0004622307126019704,
+        "mean_hunger_turn_in": 0.016299475232081563,
+        "mean_pre_prev_intero": 0.5,
+        "mean_signed_turn_cmd": 0.0,
+        "mean_signed_yaw_rad": 3.682340890542868e-14,
+        "mean_straightness": 0.003054865217931504,
+        "mean_t0_delta_r": 0.0006488334096721761
+      }
+    },
+    "cohort_n": 32,
+    "contrasts_taxis_gain": {
+      "interaction": 0.0,
+      "policy_main": 0.0,
+      "pred_main": 0.0
+    },
+    "contrasts_v_ratio": {
+      "policy_main": 0.0,
+      "pred_main": 0.0
+    },
+    "tier": 4
+  },
+  "exp2_surface_trap_and_motor_replay": {
+    "live_census": {
+      "all_wet": {
+        "depth_frac_p10": 0.0004909147938132024,
+        "depth_frac_p50": 0.0006545876122217469,
+        "depth_frac_p90": 0.002817309391681458,
+        "frac_neg_buoyant": 0.0009854644000985464,
+        "frac_pos_buoyant": 0.9990145355999015,
+        "frac_within_25cm_bed": 0.025622074402562207,
+        "frac_within_2cm_surface": 0.9990145355999015,
+        "mean_action_vec": [
+          -0.0002336250086680752,
+          0.00003707985884648341,
+          0.00037305676104672653,
+          0.00034320426945735476
+        ],
+        "mean_chemo": 0.031075479873682473,
+        "mean_contact_force_n": 0.0,
+        "mean_density_kg_m3": 1005.5322389840222,
+        "mean_gut": 0.00004921712636967831,
+        "mean_muscle": 0.03635821128561265,
+        "mean_neural": 0.0001503795599889457,
+        "mean_photo": 0.7890852435774887,
+        "n": 4059
+      },
+      "func_het": {
+        "n": 0
+      },
+      "hetero_dom": {
+        "n": 0
+      },
+      "motile_ge3_mus08": {
+        "depth_frac_p10": 0.00046699690612965206,
+        "depth_frac_p50": 0.0005654929845942871,
+        "depth_frac_p90": 0.0009051270205868051,
+        "frac_neg_buoyant": 0.0,
+        "frac_pos_buoyant": 1.0,
+        "frac_within_25cm_bed": 0.0,
+        "frac_within_2cm_surface": 1.0,
+        "mean_action_vec": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "mean_chemo": 0.19278645350883708,
+        "mean_contact_force_n": 0.0,
+        "mean_density_kg_m3": 1009.2306876928634,
+        "mean_gut": 0.0,
+        "mean_muscle": 0.11298858123385909,
+        "mean_neural": 0.0,
+        "mean_photo": 0.5677675002681313,
+        "n": 400
+      },
+      "photo_dom": {
+        "depth_frac_p10": 0.0004909147938132024,
+        "depth_frac_p50": 0.0006545876122217469,
+        "depth_frac_p90": 0.002817309391681458,
+        "frac_neg_buoyant": 0.0009854644000985464,
+        "frac_pos_buoyant": 0.9990145355999015,
+        "frac_within_25cm_bed": 0.025622074402562207,
+        "frac_within_2cm_surface": 0.9990145355999015,
+        "mean_action_vec": [
+          -0.0002336250086680752,
+          0.00003707985884648341,
+          0.00037305676104672653,
+          0.00034320426945735476
+        ],
+        "mean_chemo": 0.031075479873682473,
+        "mean_contact_force_n": 0.0,
+        "mean_density_kg_m3": 1005.5322389840222,
+        "mean_gut": 0.00004921712636967831,
+        "mean_muscle": 0.03635821128561265,
+        "mean_neural": 0.0001503795599889457,
+        "mean_photo": 0.7890852435774887,
+        "n": 4059
+      }
+    },
+    "water_column_replay_256t": {
+      "forced_straight_thrust": {
+        "frac_reached_bed": 0.0,
+        "frac_surface_trapped": 0.0,
+        "mean_abs_turn_cmd": 0.0,
+        "mean_speed_ms": 0.007811524892288609,
+        "mean_z_end": -1.9280768620044342,
+        "mean_z_max": -1.9280245828635139,
+        "mean_z_min": -2.0,
+        "n_tested": 32
+      },
+      "native_brain": {
+        "frac_reached_bed": 0.0,
+        "frac_surface_trapped": 0.0,
+        "mean_abs_turn_cmd": 0.0,
+        "mean_speed_ms": 0.0022999350850949874,
+        "mean_z_end": -1.83996333877809,
+        "mean_z_max": -1.83996333877809,
+        "mean_z_min": -2.0,
+        "n_tested": 32
+      },
+      "zero_actuation": {
+        "frac_reached_bed": 0.0,
+        "frac_surface_trapped": 0.0,
+        "mean_abs_turn_cmd": 0.0,
+        "mean_speed_ms": 0.0022999350850949874,
+        "mean_z_end": -1.83996333877809,
+        "mean_z_max": -1.83996333877809,
+        "mean_z_min": -2.0,
+        "n_tested": 32
+      }
+    }
+  },
+  "exp3_dark_bed_heterotroph_invasion": {
+    "baseline": {
+      "audit_all_ok": true,
+      "clade_total_ever": 0,
+      "init_audit_ok": true,
+      "seeded": 0,
+      "snapshots": [
+        {
+          "audit_ok": true,
+          "autotroph_count": 2202,
+          "clade_alive": 0,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 0,
+          "d_bed_detritus_ingested": 0,
+          "d_ingested": 0,
+          "d_pelagic_detritus_ingested": 0,
+          "elapsed_ticks": 500,
+          "heterotroph_count": 0,
+          "population": 4006,
+          "world_tick": 200500
+        },
+        {
+          "audit_ok": true,
+          "autotroph_count": 2292,
+          "clade_alive": 0,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 0,
+          "d_bed_detritus_ingested": 0,
+          "d_ingested": 0,
+          "d_pelagic_detritus_ingested": 0,
+          "elapsed_ticks": 1000,
+          "heterotroph_count": 0,
+          "population": 4088,
+          "world_tick": 201000
+        },
+        {
+          "audit_ok": true,
+          "autotroph_count": 2192,
+          "clade_alive": 0,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 0,
+          "d_bed_detritus_ingested": 0,
+          "d_ingested": 0,
+          "d_pelagic_detritus_ingested": 0,
+          "elapsed_ticks": 2000,
+          "heterotroph_count": 0,
+          "population": 4035,
+          "world_tick": 202000
+        },
+        {
+          "audit_ok": true,
+          "autotroph_count": 2198,
+          "clade_alive": 0,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 0,
+          "d_bed_detritus_ingested": 2,
+          "d_ingested": 3,
+          "d_pelagic_detritus_ingested": 1,
+          "elapsed_ticks": 4000,
+          "heterotroph_count": 0,
+          "population": 4094,
+          "world_tick": 204000
+        }
+      ]
+    },
+    "motile_benthic_het_neg": {
+      "audit_all_ok": true,
+      "clade_total_ever": 16,
+      "init_audit_ok": true,
+      "seeded": 16,
+      "snapshots": [
+        {
+          "audit_ok": true,
+          "autotroph_count": 2185,
+          "clade_alive": 7,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 232,
+          "d_bed_detritus_ingested": 542,
+          "d_ingested": 542,
+          "d_pelagic_detritus_ingested": 0,
+          "elapsed_ticks": 500,
+          "heterotroph_count": 7,
+          "population": 4003,
+          "world_tick": 200500
+        },
+        {
+          "audit_ok": true,
+          "autotroph_count": 2205,
+          "clade_alive": 6,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 354,
+          "d_bed_detritus_ingested": 718,
+          "d_ingested": 718,
+          "d_pelagic_detritus_ingested": 0,
+          "elapsed_ticks": 1000,
+          "heterotroph_count": 6,
+          "population": 4026,
+          "world_tick": 201000
+        },
+        {
+          "audit_ok": true,
+          "autotroph_count": 2272,
+          "clade_alive": 6,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 683,
+          "d_bed_detritus_ingested": 1047,
+          "d_ingested": 1047,
+          "d_pelagic_detritus_ingested": 0,
+          "elapsed_ticks": 2000,
+          "heterotroph_count": 6,
+          "population": 4185,
+          "world_tick": 202000
+        },
+        {
+          "audit_ok": true,
+          "autotroph_count": 2124,
+          "clade_alive": 5,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 1134,
+          "d_bed_detritus_ingested": 1707,
+          "d_ingested": 1707,
+          "d_pelagic_detritus_ingested": 0,
+          "elapsed_ticks": 4000,
+          "heterotroph_count": 5,
+          "population": 3986,
+          "world_tick": 204000
+        }
+      ]
+    },
+    "motile_benthic_het_pos": {
+      "audit_all_ok": true,
+      "clade_total_ever": 16,
+      "init_audit_ok": true,
+      "seeded": 16,
+      "snapshots": [
+        {
+          "audit_ok": true,
+          "autotroph_count": 2185,
+          "clade_alive": 7,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 232,
+          "d_bed_detritus_ingested": 542,
+          "d_ingested": 542,
+          "d_pelagic_detritus_ingested": 0,
+          "elapsed_ticks": 500,
+          "heterotroph_count": 7,
+          "population": 4003,
+          "world_tick": 200500
+        },
+        {
+          "audit_ok": true,
+          "autotroph_count": 2159,
+          "clade_alive": 6,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 354,
+          "d_bed_detritus_ingested": 715,
+          "d_ingested": 715,
+          "d_pelagic_detritus_ingested": 0,
+          "elapsed_ticks": 1000,
+          "heterotroph_count": 6,
+          "population": 3993,
+          "world_tick": 201000
+        },
+        {
+          "audit_ok": true,
+          "autotroph_count": 2244,
+          "clade_alive": 6,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 683,
+          "d_bed_detritus_ingested": 1044,
+          "d_ingested": 1044,
+          "d_pelagic_detritus_ingested": 0,
+          "elapsed_ticks": 2000,
+          "heterotroph_count": 6,
+          "population": 4061,
+          "world_tick": 202000
+        },
+        {
+          "audit_ok": true,
+          "autotroph_count": 2123,
+          "clade_alive": 6,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 1339,
+          "d_bed_detritus_ingested": 1700,
+          "d_ingested": 1700,
+          "d_pelagic_detritus_ingested": 0,
+          "elapsed_ticks": 4000,
+          "heterotroph_count": 6,
+          "population": 3959,
+          "world_tick": 204000
+        }
+      ]
+    },
+    "static_benthic_het": {
+      "audit_all_ok": true,
+      "clade_total_ever": 60,
+      "init_audit_ok": true,
+      "seeded": 16,
+      "snapshots": [
+        {
+          "audit_ok": true,
+          "autotroph_count": 2184,
+          "clade_alive": 14,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 849,
+          "d_bed_detritus_ingested": 917,
+          "d_ingested": 917,
+          "d_pelagic_detritus_ingested": 0,
+          "elapsed_ticks": 500,
+          "heterotroph_count": 14,
+          "population": 4035,
+          "world_tick": 200500
+        },
+        {
+          "audit_ok": true,
+          "autotroph_count": 2214,
+          "clade_alive": 14,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 1747,
+          "d_bed_detritus_ingested": 1815,
+          "d_ingested": 1815,
+          "d_pelagic_detritus_ingested": 0,
+          "elapsed_ticks": 1000,
+          "heterotroph_count": 14,
+          "population": 4064,
+          "world_tick": 201000
+        },
+        {
+          "audit_ok": true,
+          "autotroph_count": 2230,
+          "clade_alive": 15,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 3576,
+          "d_bed_detritus_ingested": 3644,
+          "d_ingested": 3646,
+          "d_pelagic_detritus_ingested": 2,
+          "elapsed_ticks": 2000,
+          "heterotroph_count": 15,
+          "population": 4096,
+          "world_tick": 202000
+        },
+        {
+          "audit_ok": true,
+          "autotroph_count": 2123,
+          "clade_alive": 51,
+          "clade_live_fixed": 0,
+          "clade_live_ingested": 11685,
+          "d_bed_detritus_ingested": 11935,
+          "d_ingested": 11937,
+          "d_pelagic_detritus_ingested": 2,
+          "elapsed_ticks": 4000,
+          "heterotroph_count": 50,
+          "population": 4022,
+          "world_tick": 204000
+        }
+      ]
+    },
+    "top_shelf_cells_used": [
+      {
+        "bed_det": 268136,
+        "cell": 1857,
+        "elev_m": -6.5439739999999995
+      },
+      {
+        "bed_det": 237532,
+        "cell": 2332,
+        "elev_m": -7.076643
+      },
+      {
+        "bed_det": 227217,
+        "cell": 2333,
+        "elev_m": -7.310597
+      },
+      {
+        "bed_det": 218834,
+        "cell": 1877,
+        "elev_m": -7.2454469999999995
+      },
+      {
+        "bed_det": 214787,
+        "cell": 1400,
+        "elev_m": -7.032781
+      },
+      {
+        "bed_det": 214636,
+        "cell": 955,
+        "elev_m": -1.679922
+      },
+      {
+        "bed_det": 214496,
+        "cell": 1050,
+        "elev_m": -1.7609599999999999
+      },
+      {
+        "bed_det": 214189,
+        "cell": 245,
+        "elev_m": -2.139571
+      }
+    ]
+  },
+  "seed": 20261127,
+  "tick": 200000
+}

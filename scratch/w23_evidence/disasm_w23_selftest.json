@@ -1,0 +1,151 @@
+{
+  "ok": true,
+  "probes_passed": 4,
+  "probes_total": 4,
+  "probes": [
+    {
+      "probe": "xmm6_shift_exp4",
+      "symbol": "sim_life::exp4_x4_avx2_into",
+      "comparator_detected_mismatch": true,
+      "comparator_diffs": [
+        {
+          "field": "xmm_saves",
+          "insn_value": {
+            "6": 96,
+            "7": 96,
+            "8": 112,
+            "9": 128,
+            "10": 144,
+            "11": 160,
+            "12": 176,
+            "13": 192,
+            "14": 208,
+            "15": 224
+          },
+          "xdata_value": {
+            "6": 80,
+            "7": 96,
+            "8": 112,
+            "9": 128,
+            "10": 144,
+            "11": 160,
+            "12": 176,
+            "13": 192,
+            "14": 208,
+            "15": 224
+          }
+        }
+      ],
+      "live_unwind_failed_as_expected": true,
+      "live_xmm_mismatches": [
+        [
+          "xmm6",
+          "(0x0,0x0)",
+          "(0x968151c232a313da,0xc92f2a231c150ec4)"
+        ]
+      ]
+    },
+    {
+      "probe": "xmm6_shift_flora_hot",
+      "symbol": "_RNvNtCs2OLaWGbNAVl_8sim_life5simd431step_modal_flora_hot_chunk_avx2",
+      "comparator_detected_mismatch": true,
+      "comparator_diffs": [
+        {
+          "field": "xmm_saves",
+          "insn_value": {
+            "6": 288,
+            "7": 288,
+            "8": 304,
+            "9": 320,
+            "10": 336,
+            "11": 352,
+            "12": 368,
+            "13": 384,
+            "14": 400,
+            "15": 416
+          },
+          "xdata_value": {
+            "6": 272,
+            "7": 288,
+            "8": 304,
+            "9": 320,
+            "10": 336,
+            "11": 352,
+            "12": 368,
+            "13": 384,
+            "14": 400,
+            "15": 416
+          }
+        }
+      ],
+      "live_unwind_failed_as_expected": true,
+      "live_xmm_mismatches": [
+        [
+          "xmm6",
+          "(0x0,0x0)",
+          "(0x968151c232a313da,0xc92f2a231c150ec4)"
+        ]
+      ]
+    },
+    {
+      "probe": "nv_gpr_shift_8",
+      "symbol": "_RNvNtCs2OLaWGbNAVl_8sim_life5simd431step_modal_flora_hot_chunk_avx2",
+      "shifted_gpr": "rbx",
+      "comparator_detected_mismatch": true,
+      "comparator_diffs": [
+        {
+          "field": "gpr_saves",
+          "insn_value": {
+            "3": 448,
+            "5": 448,
+            "6": 464,
+            "7": 456,
+            "12": 472,
+            "13": 480,
+            "14": 488,
+            "15": 496
+          },
+          "xdata_value": {
+            "3": 440,
+            "5": 448,
+            "7": 456,
+            "6": 464,
+            "12": 472,
+            "13": 480,
+            "14": 488,
+            "15": 496
+          }
+        }
+      ],
+      "live_unwind_failed_as_expected": true,
+      "live_gpr_mismatches": [
+        [
+          "rbx",
+          "0x0",
+          "0xCA110404040404A1"
+        ]
+      ]
+    },
+    {
+      "probe": "synthetic_vmovaps_0x30_vs_0x20",
+      "decoded_xmm_saves": {
+        "6": 48
+      },
+      "expected_xdata_xmm_saves": {
+        "6": 32
+      },
+      "comparator_detected_mismatch": true,
+      "comparator_diffs": [
+        {
+          "field": "xmm_saves",
+          "insn_value": {
+            "6": 48
+          },
+          "xdata_value": {
+            "6": 32
+          }
+        }
+      ]
+    }
+  ]
+}

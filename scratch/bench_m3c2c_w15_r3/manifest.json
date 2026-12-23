@@ -1,0 +1,77 @@
+{
+  "milestone": "M3C-2c-w15-r3",
+  "utc_start": "2026-12-10T22:24:46Z",
+  "utc_end": "2026-12-10T22:32:34Z",
+  "git_head": "3721de77fee046291cb1fb0fa936d542f074d836",
+  "git_status_short": "M scripts/static_audit.py\n M sim-geo/src/lib.rs\n M sim-geo/src/tests.rs\n M sim-life/src/brain.rs\n M sim-life/src/lib.rs\n M sim-life/src/mechanics.rs\n M sim-life/src/mechanics/proto3_simd.rs\n M sim-life/src/mechanics/quad_avx2.rs\n M sim-life/src/senses.rs\n M sim-life/src/simd4.rs\n M sim-life/src/simd4_math.rs\n M sim-patho/src/lib.rs\n M sim-patho/src/strain.rs\n M sim-world/src/lib.rs\n M sim-world/src/ocean_chem.rs\n M verification/src/main.rs",
+  "exe_path": "target/release/verification.exe",
+  "exe_bytes": 11737088,
+  "exe_sha256_before": "FA58451F558C8DB037C0929CAE0EA182D0591E4856F471ABA4CAE626B3E68188",
+  "exe_sha256_after": "FA58451F558C8DB037C0929CAE0EA182D0591E4856F471ABA4CAE626B3E68188",
+  "utility_max_pct": 4.0,
+  "defender_max_pct": 5.0,
+  "retries": 3,
+  "retry_settle_s": 60,
+  "settle_schedule_s": [
+    90,
+    60,
+    60,
+    60,
+    60,
+    60
+  ],
+  "run_rc": 4,
+  "rep_tps": [
+    327.48499709357066,
+    390.58185100400897
+  ],
+  "min_saturated_tps": 327.48499709357066,
+  "median_saturated_tps": null,
+  "max_saturated_tps": 390.58185100400897,
+  "rep_ok": false,
+  "prof_ok": false,
+  "gate_pass": false,
+  "files": {
+    "rep1.json": {
+      "sha256": "3415ECF2905DF4B107CB037FD60B4C812EFC58EA1E48C12888E118B21F864C00",
+      "bytes": 9440,
+      "measured_8thread_saturated_tps": 327.48499709357066,
+      "host_parallel_saturated_tps": 383.8131597538318,
+      "wall_core_ms_per_tick": 13.944125,
+      "live_evolved_ticks_per_second": 2305.6878860222373,
+      "max_phase_overrun_factor": 1.2897005859375,
+      "cpu_budget_pass": true,
+      "workload_hashes_match": true,
+      "world_audit_passed": true,
+      "passed": false
+    },
+    "rep2.json": {
+      "sha256": "15640B7B686EBD27A148D088D83E12A59476B0789330A010F2C266635490E27D",
+      "bytes": 9470,
+      "measured_8thread_saturated_tps": 390.58185100400897,
+      "host_parallel_saturated_tps": 413.3739387108546,
+      "wall_core_ms_per_tick": 13.091048437500001,
+      "live_evolved_ticks_per_second": 2646.9522148224023,
+      "max_phase_overrun_factor": 1.2298345703125,
+      "cpu_budget_pass": true,
+      "workload_hashes_match": true,
+      "world_audit_passed": true,
+      "passed": false
+    }
+  },
+  "contended_files": {
+    "rep1_contended_1_k248_kyn.json": {
+      "sha256": "FEA5434B3C60D25A9687F601B9494E1E58281724B859ECA9B00647EBAC56E6AC",
+      "bytes": 9408,
+      "measured_8thread_saturated_tps": 396.16561208206076,
+      "host_parallel_saturated_tps": 414.7073364967727,
+      "wall_core_ms_per_tick": 13.08285625,
+      "live_evolved_ticks_per_second": 2676.3650049593775,
+      "max_phase_overrun_factor": 1.2317255859375,
+      "cpu_budget_pass": true,
+      "workload_hashes_match": true,
+      "world_audit_passed": true,
+      "passed": false
+    }
+  }
+}

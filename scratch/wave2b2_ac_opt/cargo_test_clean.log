@@ -1,0 +1,646 @@
+   Compiling world-server v0.1.0 (C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\world-server)
+   Compiling verification v0.1.0 (C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\verification)
+   Compiling sim-world v0.1.0 (C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\sim-world)
+   Compiling sim-life v0.1.0 (C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\sim-life)
+   Compiling sim-patho v0.1.0 (C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\sim-patho)
+    Finished `release` profile [optimized + debuginfo] target(s) in 5m 02s
+     Running unittests src\lib.rs (target\release\build\protocol/18fcbe773fd9cdc3\out\protocol-18fcbe773fd9cdc3.exe)
+
+running 7 tests
+test tests::clocks ... ok
+test tests::crossover_complementary_assembly_and_fixed_vectors ... ok
+test tests::crossover_stack_vs_heap_parity_and_cap_16 ... ok
+test tests::genome_distance_and_crossover ... ok
+test tests::intralocus_recombination_exhaustive_mask_fairness_and_involution ... ok
+test wire::tests::gns3_all_seven_channels_roundtrip ... ok
+test wire::tests::vectors ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src\lib.rs (target\release\build\sim-geo/8f05e1f01b96b037\out\sim_geo-8f05e1f01b96b037.exe)
+
+running 22 tests
+test insolation::tests::poles_equator_and_spherical_energy_integral ... ok
+test tests::air_ocean_gas_exchange_and_carbonate_omega ... ok
+test tests::baroclinic_forcing ... ok
+test tests::custom_physics_star_vents_and_radiation ... ok
+test tests::distribute_ir_max_usize_cursor_advances_without_overflow ... ok
+test tests::event_duration_mass_and_forcing ... ok
+test tests::events_multi_event_and_ir_so2_overflow_roll_back_atomically ... ok
+test tests::frozen_input_replay ... ok
+test tests::geometry_and_rotation ... ok
+test tests::integer_sea_volume_residual ... ok
+test tests::is_geom_settled_rejects_sub_picometer_ramp_until_ice_delay ... ok
+test tests::jump_matches_dense ... ok
+test tests::lip_released_co2_overflow_rolls_back_atomically ... ok
+test tests::phase_b_wire_packets_finite ... ok
+test tests::record_fossil_wraps_cleanly_at_u64_max ... ok
+test tests::runoff_outlet_closure ... ok
+test tests::stommel_gyres_and_claw_clouds ... ok
+test tests::taphonomy_drill_core_and_strata_cap ... ok
+test tests::tectonics_128y_spearman_peaks_vents_and_rotation ... ok
+test tests::ten_year_weather_invariance ... ok
+test tests::thread_determinism_1_4_16 ... ok
+test tests::tsunami_wave_speed_matches_shallow_water ... ok
+
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 21.97s
+
+     Running unittests src\lib.rs (target\release\build\sim-life/98141fcb96236845\out\sim_life-98141fcb96236845.exe)
+
+running 383 tests
+test astra_s5_tests::astra_s5_1_cell674_cysts_no_wake_and_no_fictitious_atp ... ok
+test astra_s5_tests::astra_s5_2_continuous_and_mixed_pathways ... ok
+test astra_s5_tests::astra_s5_3_competition_and_preview_idempotence ... ok
+test astra_s5_tests::astra_s5_4_energy_escape_routes_and_dismantled_struct_c ... ok
+test astra_s5_tests::astra_s5_5_passive_active_feeding_controls_and_conservation_negatives ... ok
+test astra_s5_tests::astra_s5_6_heredity_masks_and_bite_command_ablation ... ok
+test astra_s5_tests::astra_s5_7_observer_pretransfer_attribution_and_suppression ... ok
+test astra_s5_tests::canopy_bin_atten_f2_memo_0ulp_parity ... ok
+test astra_s5_tests::disk_patch_overlap_fracs_0ulp_parity ... ok
+test astra_s5_tests::flora_csr_canopy_opt_cache_0ulp_parity ... ok
+test astra_s5_tests::p01_live_wet_anchored_peel_budget_and_stale_force_cleanup ... ok
+test astra_s5_tests::p02_exhaustion_lifecycle_and_dispatch_hit_matrix ... ok
+test astra_s5_tests::p02_modal_sway_optical_priority_geom_sig_rebuild_and_cache_invalidation ... ok
+test astra_s5_tests::p02_pca_independent_on_off_and_preloaded_controls ... ok
+test astra_s5_tests::p1_modal_sway_sync_ticks_31_to_65_and_cap_eligibility_split ... ok
+test astra_s5_tests::p5b_wet_reject_and_dry_classify_avx2_0ulp_parity ... ok
+test astra_s5_tests::p6_parallel_serial_guard_and_living_headroom_fallback ... ok
+test astra_s5_tests::parallel_land_fresh_np_prefix_and_flora_csr_crowd_0ulp_parity ... ok
+test astra_s5_tests::passive_vertical_buoyant_const_sub_0ulp_parity ... ok
+test astra_s5_tests::phase5b_avx2_exp_0ulp_parity ... ok
+test astra_s5_tests::phase5b_slow_bed_avx2_0ulp_parity ... ok
+test astra_s5_tests::projected_optical_area_units_0ulp_parity ... ok
+test astra_s5_tests::r1_prepaid_stroke_escrow_second_law_and_mirror_symmetry ... ok
+test astra_s5_tests::r1_unified_pending_c_interoception_smoothness ... ok
+test astra_s5_tests::r2_basal_neutrality_including_rollout_and_zero_bias ... ok
+test astra_s5_tests::r2_causal_propulsion_passive_zero_and_actuator_work_closure ... ok
+test astra_s5_tests::r2_physical_modal_admission_calm_zero_and_funded_peeling ... ok
+test astra_s5_tests::r2_projected_optics_conservation_overlap_and_unbuilt_invariance ... ok
+test astra_s5_tests::r2_settled_interoception_respiratory_neutrality_and_denied_feeding ... ok
+test astra_s5_tests::r2_subnormal_mirror_turn_sign_antisymmetry ... ok
+test astra_s5_tests::settled_interoception_shared_taxis_assay_and_yoked_controls ... ok
+test astra_s5_tests::stage_b_merge_hash_buckets_0ulp_parity ... ok
+test brain::tests::basal_raw_cis_32_address_symmetry_4quadrant_and_zero_somatic_leak ... ok
+test brain::tests::brain_avx2_0ulp_parity_with_scalar ... ok
+test brain::tests::brain_coherent_optical_polarity_and_normalized_scalar_turn ... ok
+test brain::tests::brain_observe_full_split_eta_avx2_0ulp_parity ... ok
+test brain::tests::clamp_x4_matches_vselect_and_scalar_bit_exact ... ok
+test brain::tests::efference_copy_in_unpredictable_replay ... ok
+test brain::tests::exhaustive_neural_cis_symmetry_and_basal_zero ... ok
+test brain::tests::imagination_rollout_is_sandboxed_and_multi_step ... ok
+test brain::tests::imagine_rollout_exact_tie_preserves_neutral_turn ... ok
+test brain::tests::imagine_rollout_scores_neutral_candidate_on_nonlinear_tie_and_matches_public_api ... ok
+test brain::tests::neural_cis_decouples_chem_turn_from_muscle_on_294714304 ... ok
+test brain::tests::periodic_learning_with_ablations ... ok
+test brain::tests::predict_latent_avx2_sparse_matches_scalar_and_fallback_bit_exact ... ok
+test brain::tests::predictive_forebrain_serde_roundtrip_preserves_custom_and_default_latent ... ok
+test brain::tests::reflex_routing_bits_are_disjoint_balanced_and_orthogonal_to_devgrn ... ok
+test brain::tests::rollout_discount_matches_libm_bit_for_bit ... ok
+test brain::tests::unrouted_motor_row_has_zero_w_act_and_w_reflex ... ok
+test competition_tests::aggregate_exact_weighted_mean_coalesce_and_nan_xy_guard ... ok
+test competition_tests::astra63::astra63_chemistry_limits ... ok
+test competition_tests::astra63::astra63_denial ... ok
+test competition_tests::astra63::astra63_dry_birth ... ok
+test competition_tests::astra63::astra63_dry_mobilization ... ok
+test competition_tests::astra63::astra63_intermittent_carry ... ok
+test competition_tests::astra63::astra63_source_cell_contact ... ok
+test competition_tests::astra63::astra63_terminal_growth ... ok
+test competition_tests::astra63::astra63_two_strikes ... ok
+test competition_tests::astra63_p0_1_existing_articulated_growth_and_crossing_after_lift_no_phantom_contact ... ok
+test competition_tests::astra63_p0_1_newly_grown_body_init_zero_phantom_swept_contact ... ok
+test competition_tests::astra63_p0_3_optical_reset_f1b_to_default_rebuilds_phase2_extinction ... ok
+test competition_tests::astra63_p0_4_sexual_spore_wake_preserves_second_parent_without_senescence ... ok
+test competition_tests::astra63_p1_legacy_bite_reports_nonzero_contact_cell ... ok
+test competition_tests::astra63_p1_reserved_spore_wake_not_stolen_by_newborn_at_cap ... ok
+test competition_tests::benthic_4x4_shared_micro_patches_and_unified_holling_ceiling ... ok
+test competition_tests::benthic_bbl_flow_factor_monotonic_c1_and_galilean_aggregate_in_bbl ... ok
+test competition_tests::benthic_detritus_vertical_stratification_attenuates_surface_and_zeros_empty_cells ... ok
+test competition_tests::benthic_grant_and_wound_regeneration_never_double_spend_labile_sediment ... ok
+test competition_tests::blocked_shoreline_zeros_outward_velocity_only ... ok
+test competition_tests::build_p1_order_from_weights_handles_over_u16_max_slots ... ok
+test competition_tests::built_cuticle_uv_shield_and_built_lipid_upkeep_use_active_nodes ... ok
+test competition_tests::cached_bk_detects_interior_vocal_and_cell_mutations ... ok
+test competition_tests::cached_bk_layout_bit_exact_with_uncached_multi_tick ... ok
+test competition_tests::cached_bk_layout_topo_valid_on_vocal_ticks_and_bit_exact ... ok
+test competition_tests::canopy_bin_atten_avx2_matches_scalar_0ulp ... ok
+test competition_tests::canopy_empty_bed_cache_tracks_intermediate_geometry_epoch ... ok
+test competition_tests::cbrt_exact_matches_ieee_and_spot_checks ... ok
+test competition_tests::cbrt_sq_u8_matches_libm_bit_for_bit ... ok
+test competition_tests::cell_crossing_parallel_transports_heading_and_enters_continuously ... ok
+test competition_tests::clean_transfer_preserves_eta0_bit_identity_and_clears_transfer_shock ... ok
+test competition_tests::coastal_np_donor_selection_is_order_independent ... ok
+test competition_tests::compute_host_uv_exposures_indices_handles_p2_eps_zero_uncached ... ok
+test competition_tests::conserved_light_budget_two_absorber_identity_darkness_and_substrate ... ok
+test competition_tests::continuous_predation_penetrates_soft_prey_bounces_off_armor_and_debits_failed_strikes ... ok
+test competition_tests::crossing_accepted_rotates_step_vel_into_dest_frame ... ok
+test competition_tests::crossing_accepted_with_dest_height_step_avoids_cliff_teleport_slip ... ok
+test competition_tests::crossing_blocked_strips_outward_step_vel_and_updates_slip ... ok
+test competition_tests::dark_heterotroph_does_not_encyst_on_starvation_while_phototroph_does ... ok
+test competition_tests::deformed_hydrostatic_destination_support_uses_rest_volumes_matching_solver ... ok
+test competition_tests::depth_resolved_wet_optics_do_not_invert_surface_oases_or_leak_land ... ok
+test competition_tests::detritus_availability_is_matched_monotone_and_saturates_above_80 ... ok
+test competition_tests::detritus_remin_product_headroom_failure_preserves_local_stocks ... ok
+test competition_tests::diffuse_labile_deposit_uses_equal_area_without_deficit_pumping ... ok
+test competition_tests::diffuse_labile_mixed_packet_sequences_achieve_exact_equal_area ... ok
+test competition_tests::dry_airborne_holdfast_does_not_attach_or_report_support ... ok
+test competition_tests::dry_cell_litter_and_vent_chemotrophy_unaffected_by_wet_detritus_stratification ... ok
+test competition_tests::dry_contact_clearance_rejects_gap_above_1um_at_large_elevation ... ok
+test competition_tests::ecology_ledger_closes_nonlethal_bite_amputation_and_mixed_parent_birth_to_zero ... ok
+test competition_tests::emerged_vertical_shortcut_bit_exact_at_large_sea_level ... ok
+test competition_tests::f1b_exact_projected_disk_union_oracle ... ok
+test competition_tests::f2_surface_depth_zero_continuity_and_slab_splitting ... ok
+test competition_tests::f2_uv_spectral_parity_and_offcache_match ... ok
+test competition_tests::finite_layer_optics_eliminate_submm_priority_and_match_eye_sampler ... ok
+test competition_tests::five_node_heterotroph_shelf_chemotaxis_steers_cleanly_on_bed ... ok
+test competition_tests::fixed_cohort_reset_crossed_with_cadence ... ok
+test competition_tests::flat_field_directional_null ... ok
+test competition_tests::flora_csr_invalidates_on_interior_cell_change ... ok
+test competition_tests::flora_vec_hot_sway_bit_exact_and_signed_zero ... ok
+test competition_tests::founders_are_paired_and_paid ... ok
+test competition_tests::full_spore_cap_pre_encystment_senescent_expiry ... ok
+test competition_tests::funded_stroke_energy_bound ... ok
+test competition_tests::fused_epoch_unwinds_through_sysv64_helper_without_barrier_deadlock ... ok
+test competition_tests::fused_fallback_wide_swap_uses_post_sort_pointer_across_threads ... ok
+test competition_tests::handle_motile_crossing_uses_crossing_time_bounds_for_admission_and_final_for_placement ... ok
+test competition_tests::holdfast_snap_preserves_bed_clearance_across_cell_step ... ok
+test competition_tests::host_uv_respects_darkness_depth_dust_and_built_nodes_only ... ok
+test competition_tests::indexed_host_uv_after_elevation_change_advances_canopy_epoch ... ok
+test competition_tests::labile_detritus_public_apis_and_ensure_invalidate_gradients ... ok
+test competition_tests::labile_patches_fast_clean_bit_exact ... ok
+test competition_tests::labile_sediment_cap_reexposure_remineralization_and_proportional_sharing ... ok
+test competition_tests::land_state_webbed_organism_routes_through_general_solver_not_legged ... ok
+test competition_tests::libm_sincos_bit_identical_with_sin_and_cos ... ok
+test competition_tests::live_chemoreceptor_to_yaw_polarity_is_mirrored_across_affine_detritus_ramps ... ok
+test competition_tests::live_tick_with_infinite_elevation_preserves_finite_sync_position ... ok
+test competition_tests::live_tick_with_nan_and_infinite_terrain_no_panic_and_finite_births ... ok
+test competition_tests::local_4x4_patch_chemoreception_resolves_depleted_vs_rich_micro_patches ... ok
+test competition_tests::local_contact_deposit_depletion_paid_sweep_and_reproductive_surplus ... ok
+test competition_tests::localized_carcass_deposition_does_not_spill_to_neighbor_patches ... ok
+test competition_tests::modal_admission_accepts_anchored_flora_and_preserves_bed_clearance ... ok
+test competition_tests::modal_admission_rejects_unanchored_high_structure_organism ... ok
+test competition_tests::modal_holdfast_clears_stale_support_when_dry_airborne_between_cleanup_ticks ... ok
+test competition_tests::multi_unit_respiration_supports_large_bodies_and_anoxic_fermentation ... ok
+test competition_tests::mutate_detailed_matches_legacy_and_separates_fallbacks ... ok
+test competition_tests::nan_dry_legged_walker_recovers_with_finite_position_in_live_step ... ok
+test competition_tests::nan_submerged_webbed_organism_recovers_with_finite_position_in_live_step ... ok
+test competition_tests::neighbor_elevation_occludes_deep_viewer_and_exact_grad_cache_rebuilds ... ok
+test competition_tests::non_interpenetrating_birth_placement_suite ... ok
+test competition_tests::one_node_partial_submersion_buoyancy_and_bilateral_floating_equilibrium ... ok
+test competition_tests::optical_equal_extinction_equal_share ... ok
+test competition_tests::optical_layer_conservation ... ok
+test competition_tests::optical_tapered_area ... ok
+test competition_tests::organism_struct_size_within_1448_bytes_budget ... ok
+test competition_tests::p1_waterline_wetted_volume_mixing_is_continuous_and_preserves_calm_and_grounded ... ok
+test competition_tests::p2_d4_equivariance ... ok
+test competition_tests::p2_empty_bin_residual_quadrant_flux_closes_budget ... ok
+test competition_tests::p2_eps_and_kappa_toggle_invalidates_stale_canopy_and_matches_fresh_rebuild ... ok
+test competition_tests::p2_four_quadrant_canopy_conserves_photons_scales_linearly_and_couples_eyes_scalar_avx2 ... ok
+test competition_tests::p2_off_photon_scaling_0ulp_matches_legacy ... ok
+test competition_tests::p2_off_to_on_zero_tick_checkpoint_roundtrip_rebuilds_quad_vision ... ok
+test competition_tests::p3_benthic_mass_action_encounter_preserves_holling_ceiling_and_patch_contrast ... ok
+test competition_tests::parallel_canonical_sort_preserves_elements_small_and_large ... ok
+test competition_tests::part_c2_exact_unilateral_winkler_seating_tipping_flooding_and_droop_regressions ... ok
+test competition_tests::partially_built_sever_regen_geometry_and_fossil_ignore_unbuilt_nodes ... ok
+test competition_tests::passive_articulated_clearance_uses_live_node_extrema_not_root_radius ... ok
+test competition_tests::passive_asymmetric_submerged_articulated_body_rises_near_surface ... ok
+test competition_tests::passive_dry_land_articulated_body_falls_and_clears_velocity ... ok
+test competition_tests::passive_dry_to_wet_crossing_preserves_emerged_height ... ok
+test competition_tests::passive_dry_to_wet_crossing_respects_articulated_r_bed ... ok
+test competition_tests::passive_partly_emerged_articulated_crossing_uses_live_extrema_not_root_radius ... ok
+test competition_tests::passive_partly_emerged_articulated_prelift_and_destination_support ... ok
+test competition_tests::passive_submerged_articulated_body_carries_vertical_velocity_to_terminal_speed ... ok
+test competition_tests::patch3b_holdfast_and_passive_crossing_slip ... ok
+test competition_tests::pelagic_relative_sweep_zero_when_comoving_and_conserved_on_contact ... ok
+test competition_tests::pelagic_surface_clamp_zero_relative_velocity_and_cell_crossing_conservation ... ok
+test competition_tests::phase1_capture_tick_swept_pred_contacts_0ulp_parity ... ok
+test competition_tests::phase1_feeding_tail_fast_positivity_parity ... ok
+test competition_tests::phase1_start_rel_raw_vs_precomputed_0ulp_parity ... ok
+test competition_tests::phase5_defensively_strips_unanchored_modal_sway_even_on_fast_clean_tick ... ok
+test competition_tests::phase5b_preserves_wet_departure_leg_on_landfall_and_arrival_leg_on_wet_crossing ... ok
+test competition_tests::pre_turnover_surface_bin0_photon_share_matches_l1 ... ok
+test competition_tests::predation_closing_speed_is_galilean_and_motor_invariant ... ok
+test competition_tests::predation_relative_velocity_invariance ... ok
+test competition_tests::prelift_pelagic_feeding_sweep_covers_elongated_body_above_15cm_cutoff ... ok
+test competition_tests::prelift_pelagic_feeding_sweep_uses_solver_start_height ... ok
+test competition_tests::quad_tau_bins_bincode_byte_exact_golden ... ok
+test competition_tests::quiescent_larval_settling_crosses_6m_column_on_birth_reserves_without_free_energy ... ok
+test competition_tests::regeneration_keeps_articulated_and_passive_mass_consistent ... ok
+test competition_tests::reset_matches_live_controller_cadence ... ok
+test competition_tests::restore_deterministic_full_state_f1f2 ... ok
+test competition_tests::rolled_surface_straddling_eye_classifies_each_sample_depth ... ok
+test competition_tests::rooted_sh_transport_requires_true_anchor_not_corrupted_sway ... ok
+test competition_tests::same_layer_receptor_competition ... ok
+test competition_tests::same_update_free_cap_uses_vacated_slots_with_zero_vacant_denials ... ok
+test competition_tests::sanitize_modal_ownership_strips_corrupted_unanchored_sway_and_restores_swimming ... ok
+test competition_tests::settling_larva_maintenance_symmetric_across_neutral_buoyancy ... ok
+test competition_tests::sever_limb_preserves_surviving_3d_pose_without_default_reset ... ok
+test competition_tests::sever_limb_with_map_atomic_on_ledger_error ... ok
+test competition_tests::sherwood_benthic_sublayer_excludes_one_node_anchors_and_rewards_canopy_height ... ok
+test competition_tests::sherwood_micro_twitch_has_no_step_cliff_and_matches_ambient_scale ... ok
+test competition_tests::sherwood_zero_slip_passive_drifters_do_not_gain_extra_transport_from_span ... ok
+test competition_tests::shoreline_cliff_climb_is_blocked_without_u_turn ... ok
+test competition_tests::shoreline_crossing_blocks_passive_drift_and_starved_commands_while_allowing_powered_and_dry_travel ... ok
+test competition_tests::shoreline_gentle_climb_debits_exact_gravitational_atp_and_preserves_first_law ... ok
+test competition_tests::sinking_carcass_aggregate_descends_conserves_mass_and_feeds_local_grazers ... ok
+test competition_tests::snapshot_24edge_diffusion_d4_symmetric_and_bounded ... ok
+test competition_tests::sol62_unsorted_swept_pred_parity ... ok
+test competition_tests::spore_dark_nonconsumer_stays_dormant_with_zero_free_atp ... ok
+test competition_tests::spore_funded_contacting_grazer_wakes_preserving_counters ... ok
+test competition_tests::spore_roundtrip_conservation ... ok
+test competition_tests::spore_wake_non_interpenetrating_clearance ... ok
+test competition_tests::stage_c1c_actuator_mask_diag_targeted_suppression_and_serde_skip ... ok
+test competition_tests::stage_c_age_expenditure_senescence_suite ... ok
+test competition_tests::stage_c_non_interpenetrating_birth_hardening_suite ... ok
+test competition_tests::stage_c_stock_dependent_sediment_suite ... ok
+test competition_tests::stage_c_swept_contact_predation_hardening_suite ... ok
+test competition_tests::sub_uj_actuation_funded_and_assay_parity_and_full_knockout_and_bite_predicate ... ok
+test competition_tests::suspended_adhesion_newborn_stays_mobile_until_substrate_contact ... ok
+test competition_tests::suspended_wet_wound_regeneration_cannot_draw_bed_detritus ... ok
+test competition_tests::swept_contact_predation_physics_suite ... ok
+test competition_tests::swept_pred_mode_toggle_clears_stale_pending_contacts ... ok
+test competition_tests::swept_pred_reversed_attacker_ids_chronological_tiebreak ... ok
+test competition_tests::swept_pred_severed_attacker_node_remap_invalidation ... ok
+test competition_tests::swept_pred_severed_node_remap_invalidation ... ok
+test competition_tests::sync_patches_evenly_distributes_remainder_across_distinct_patches ... ok
+test competition_tests::taxis_yoked_pi_rotated_control_eliminates_scalar_orthokinesis_leak ... ok
+test competition_tests::terrestrial_photosynthesis_uses_fresh_or_intertidal_np_not_ocean_cell_np ... ok
+test competition_tests::tiny_stroke_steering_quadratic_budget_sweep_and_controls ... ok
+test competition_tests::top_down_beer_lambert_non_retroactive_and_exact_energy_balance ... ok
+test competition_tests::umwelt_invariance_for_bioluminescence_and_larval_quiescence ... ok
+test competition_tests::unmineralized_prey_has_zero_mineral_armor_and_gut_pays_maintenance ... ok
+test competition_tests::unplaceable_ready_spore_does_not_starve_viable_birth_at_cap ... ok
+test competition_tests::uv_3d_photoinhibition_channel_isolation_and_nutricline_mean_conservation ... ok
+test competition_tests::visser_bbl_variable_k_well_mixed_convergence_and_exact_contact ... ok
+test competition_tests::visser_vertical_mixing_zero_in_calm_water_and_matches_settling_diffusion_profile ... ok
+test competition_tests::volume_invariant_gut_capacity_and_water_relative_paid_sweep ... ok
+test competition_tests::wet_grad_stencil_rebuilds_on_shoaling_and_arbitrary_cell_par_change ... ok
+test competition_tests::wet_holdfast_breakable_hertz_contact_zero_gap_wrong_node_and_overload ... ok
+test competition_tests::wet_holdfast_gap_sweep_zero_reaction_and_asymmetric_torque_balance ... ok
+test competition_tests::wet_holdfast_hertz_scaling_persisted_area_growth_and_modal_sway_control ... ok
+test competition_tests::wet_prelift_preserves_exact_solver_start_height_bits ... ok
+test competition_tests::wet_shoal_crossing_checks_full_vertical_bounds_and_debits_climb_atp ... ok
+test competition_tests::wet_shoal_crossing_rejects_impossible_shallows_and_charges_archimedes_weight ... ok
+test competition_tests::whole_world_pelagic_pairing_matches_scalar_bit_exact ... ok
+test competition_tests::wrap_tau_and_fast_math_helpers_bit_identical ... ok
+test competition_tests::zero_atp_every_decision_trace_256t_matches_passive_and_1uj_funds ... ok
+test competition_tests::zero_neural_zero_paid_stroke ... ok
+test development::tests::all_eight_developmental_forms_verified_by_descriptors ... ok
+test development::tests::anguilliform_swimmer_is_horizontal_midline_chain ... ok
+test development::tests::basal_two_locus_cis_mutation_uniform_32_addresses_and_exact_parity ... ok
+test development::tests::bioelectric_wound_regeneration_pays_exact_mass_and_atp ... ok
+test development::tests::geometric_descriptors_separate_forms ... ok
+test development::tests::independent_duplications_produce_distinct_historical_innovations ... ok
+test development::tests::mutate_detailed_checked_golden_vectors_and_no_op_clamps ... ok
+test development::tests::neat_basal_duplication_is_symmetric_and_non_destructive ... ok
+test development::tests::neural_cis_sign_flip_is_exact_involution_without_somatic_drift ... ok
+test development::tests::no_master_switch_300_morphotypes_and_epistasis ... ok
+test development::tests::pigment_mutation_step_is_centered_and_bounded_even_when_bit47_set ... ok
+test development::tests::recumbent_phototropism_defaults_flat_and_remains_evolvable ... ok
+test development::tests::run_grn_diffusion_active_isolates_unbuilt_neighbors_in_both_stack_and_vec_paths ... ok
+test development::tests::three_locus_neural_cis_mutation_reaches_basal_and_duplicated_loci_unbiased ... ok
+test development::tests::unified_operator_is_continuous_in_lateral_competence ... ok
+test development::tests::wound_regeneration_diffusion_is_bit_invariant_to_unbuilt_neighbors ... ok
+test development::tests::zygotes_and_tissues ... ok
+test hull::tests::all_eight_forms_triangulate_to_welded_closed_manifolds ... ok
+test hull::tests::radial_and_bilateral_hulls_have_one_closed_surface ... ok
+test land::tests::horizontal_momentum_requires_ground_traction ... ok
+test mechanics::tests::actuated_body_in_vacuum_conserves_com_and_rigid_body_has_zero_shift ... ok
+test mechanics::tests::actuator_energy_wire_roundtrip_and_rejects_corrupt_wire ... ok
+test mechanics::tests::align_legged_upright_orients_unpermuted_walker_and_reports_exact_heading ... ok
+test mechanics::tests::buried_shallow_water_routes_to_general_not_pelagic ... ok
+test mechanics::tests::calibrate_intrinsic_axes_phase_pair_rest_fwd_and_turn_sign_polarity ... ok
+test mechanics::tests::calibrate_intrinsic_axes_uses_symmetric_turn_probes ... ok
+test mechanics::tests::calibration_geom_key_distinguishes_rest_axis ... ok
+test mechanics::tests::cap_hinge_step_matches_scalar_sse2_avx2_on_nan_and_signed_zero ... ok
+test mechanics::tests::center_exact_under_overflow_and_multiscale_cancellation ... ok
+test mechanics::tests::center_fast_dd_zero_ulp_vs_superacc ... ok
+test mechanics::tests::cosserat_director_fd_conservation_twist_and_mirror ... ok
+test mechanics::tests::degenerate_so3_pose_warm_and_restore_match_bit_exact ... ok
+test mechanics::tests::dorsal_fish_rigid_and_active_fin_controls ... ok
+test mechanics::tests::driven_cpg_response_baseline_2p5hz_3p2hz_and_1p25hz ... ok
+test mechanics::tests::dry_floor_vacuum_contact_normal_and_coulomb_friction_exact ... ok
+test mechanics::tests::dry_infinite_ground_z_rejected_from_simd_and_matches_scalar ... ok
+test mechanics::tests::dry_land_coupled_coulomb_suite ... ok
+test mechanics::tests::dry_land_webbed_quad_f64x4_matches_scalar_bit_exact ... ok
+test mechanics::tests::dry_two_foot_body_uses_general_xpbd_not_passive_walker ... ok
+test mechanics::tests::extract_so3_rotation_x2_matches_scalar_across_flip_and_early_branches ... ok
+test mechanics::tests::fb_induced_floor_mixed_lanes_0ulp ... ok
+test mechanics::tests::floor_and_ceiling_pre_lift_preserve_representable_separation_all_solvers ... ok
+test mechanics::tests::hd_analytical_fd_and_conservation ... ok
+test mechanics::tests::hd_mirrored_rest_continuity ... ok
+test mechanics::tests::hd_runtime_guard_crossings ... ok
+test mechanics::tests::high_degree_hub_steep_fold_and_coupled_strut_remain_bounded ... ok
+test mechanics::tests::hinge_gradients_are_exactly_force_and_torque_free ... ok
+test mechanics::tests::hydrostatic_constant_volume_constraint ... ok
+test mechanics::tests::hydrostatic_stroke_preserves_neutral_buoyancy_and_zero_vertical_drift ... ok
+test mechanics::tests::immersion_buoyancy_and_evaporation ... ok
+test mechanics::tests::inactive_body_drifts_strictly_with_current ... ok
+test mechanics::tests::inertial_com_and_rest ... ok
+test mechanics::tests::infinite_gravity_vacuum_submerged_has_finite_zero_buoyancy ... ok
+test mechanics::tests::leg_oct_inline_mass_bits_avx2_0ulp_parity ... ok
+test mechanics::tests::legged_3d_xpbd_requires_ground_friction ... ok
+test mechanics::tests::legged_buried_overlap_split_impulse_no_launch_and_avx2_parity ... ok
+test mechanics::tests::legged_mass_memo_bit_exact ... ok
+test mechanics::tests::legged_oct_avx2_0ulp_parity_with_scalar ... ok
+test mechanics::tests::legged_oct_opt_0ulp_parity_with_quad_avx2 ... ok
+test mechanics::tests::legged_quad_f64x4_matches_scalar_bit_exact ... ok
+test mechanics::tests::legged_ref_parity_and_block3_momentum ... ok
+test mechanics::tests::legged_step_invalidates_cached_rot_and_matches_walk_to_swim_restore ... ok
+test mechanics::tests::mech_and_legged_build_memo_bit_exact ... ok
+test mechanics::tests::near_floor_pair_key_cached_and_webbed_parity ... ok
+test mechanics::tests::nonchiral_4_arm_symmetric_body_has_zero_yaw_at_zero_turn ... ok
+test mechanics::tests::nonfinal_nan_node_triggers_substep_recovery_in_both_kernels ... ok
+test mechanics::tests::one_hinge_reciprocal_stroke_obeys_scallop_theorem_in_stokes_regime ... ok
+test mechanics::tests::p02_legged_oct_audited_avx2_bit_exact_scalar_parity ... ok
+test mechanics::tests::p02_mechanical_energy_balance_and_sweep_convergence ... ok
+test mechanics::tests::p02_pelagic_audited_fast_prep_and_simd_bit_exact_scalar_parity ... ok
+test mechanics::tests::p03_persistent_substep_work_tracks_sign_reversals_and_cross_struts ... ok
+test mechanics::tests::p1_large_body_heap_hinge_scratch_no_truncation_and_determinism ... ok
+test mechanics::tests::palindromic_sgs_scalar_general_simd_and_cold_parity ... ok
+test mechanics::tests::passive_xpbd_full_tick_spectral_radius_regression ... ok
+test mechanics::tests::passive_xpbd_velocity_kick_256_ticks_non_expanding ... ok
+test mechanics::tests::pelagic_archimedes_buoyancy_sign_and_bounds ... ok
+test mechanics::tests::pelagic_pair_f64x2_matches_scalar_bit_exact ... ok
+test mechanics::tests::pelagic_pair_incompatible_fallback_and_nan_guards_match_scalar ... ok
+test mechanics::tests::pelagic_pair_pass4_mixed_topo_degenerate_web_and_local_cold_match_scalar ... ok
+test mechanics::tests::pelagic_quad_f64x4_matches_scalar_bit_exact ... ok
+test mechanics::tests::pitched_legged_walk_to_swim_forward_and_restore_parity ... ok
+test mechanics::tests::project_planar_x2_matches_scalar_on_1ulp_cutoff ... ok
+test mechanics::tests::projected_plane_signed_motor_prevents_z_buckling_conserves_vacuum_l_and_matches_simd ... ok
+test mechanics::tests::proto3_simd_distinct_graph_cross_organism_0ulp ... ok
+test mechanics::tests::proto3_simd_fallback_paths_and_hd_blended_single_0ulp ... ok
+test mechanics::tests::proto3_simd_grounded_contact_nonwebbed_and_webbed_0ulp ... ok
+test mechanics::tests::proto3_simd_nonwebbed_planar_and_3d_n2_to_n8_0ulp ... ok
+test mechanics::tests::proto3_simd_webbed_submerged_and_aerial_n3_to_n8_0ulp ... ok
+test mechanics::tests::proto3_simd_zero_gravity_signed_zero_0ulp ... ok
+test mechanics::tests::public_pelagic_pair_falls_back_when_above_surface ... ok
+test mechanics::tests::purcell_scallop_theorem_stokes_vs_inertial ... ok
+test mechanics::tests::scalar_web_overflow_above_16_applies_membrane_forces_to_all_triangles ... ok
+test mechanics::tests::so3_degenerate_near_vertical_seed_preserves_orthogonality_and_det_one ... ok
+test mechanics::tests::so3_heading_survives_180deg_x_rotation_without_identity_fallback ... ok
+test mechanics::tests::static_overlap_zero_g_vacuum_no_spurious_normal_or_friction_all_four_solvers ... ok
+test mechanics::tests::steering_bias_yaws_body_clockwise_for_positive_turn ... ok
+test mechanics::tests::sticking_contact_is_momentum_neutral_and_breaks ... ok
+test mechanics::tests::submerged_boundary_one_ulp_agrees_across_ground_mu_and_solvers ... ok
+test mechanics::tests::substep_guard_catches_high_mass_ratio_com_relative_spike ... ok
+test mechanics::tests::tissue_density_and_finite_re_drag_preserve_neutral_hydro_and_stratify_tissues ... ok
+test mechanics::tests::traveling_wave_swimmer_swims_and_reverses_with_wave_direction ... ok
+test mechanics::tests::vertical_web_does_not_attenuate_gravity_buoyancy_and_matches_avx2 ... ok
+test mechanics::tests::warm_dry_dispatch_matches_cold_after_public_radius_edit ... ok
+test mechanics::tests::webbed_body_uncovered_node_matches_single_solve_and_avx2 ... ok
+test mechanics::tests::webbed_oblique_cylinder_drag_matches_exact_3x3_tensor_solve_and_avx2 ... ok
+test mechanics::tests::zero_g_high_speed_inclined_link_and_hydro_contraction_respect_bed ... ok
+test modal::tests::modal_flora_matches_full_xpbd_deflection_frequency_and_momentum ... ok
+test modal::tests::modal_step_f64x2_is_bit_exact_and_compact ... ok
+test props::tests::grasp_carry_momentum_conservation_and_detachment_limit ... ok
+test props::tests::props_spawn_reabsorb_conserve_ledger_atoms ... ok
+test reactions::tests::reactions_are_atomic ... ok
+test senses::tests::acoustic_intensity_preserves_signed_zero_sign_bit ... ok
+test senses::tests::acoustics_binaural_ridge_echo_fvm_closure_and_magneto_electro ... ok
+test senses::tests::compound_eye_avx2_0ulp_parity_with_scalar ... ok
+test senses::tests::compound_eye_signed_zero_scalar_vs_avx2_parity ... ok
+test senses::tests::draw_base_sub_matches_protocol_draw_exact ... ok
+test senses::tests::draw_sub_u53_f64x4_matches_scalar_exact ... ok
+test senses::tests::occluded_compound_eye_and_chromatophore_5sigma_shift ... ok
+test senses::tests::photons_sounds_electric ... ok
+test senses::tests::senses_all_miss_and_packed_spheres_0ulp_parity ... ok
+test simd2::tests::f64x2_lane_helpers_are_bit_exact ... ok
+test simd2::tests::f64x2_operations_and_atan_are_bit_exact ... ok
+test simd2::tests::f64x2_vmin_vmax_match_sse2_nan_and_signed_zero_semantics ... ok
+test simd4::tests::f64x4_operations_and_atan_are_bit_exact ... ok
+test simd4::tests::f64x4_vmin_vmax_match_avx_nan_and_signed_zero_semantics ... ok
+test simd4::tests::modal_flora_avx2_chunk_matches_step_bit_exact ... ok
+test simd4::tests::vnonfin_sign_exact_and_mxcsr_clean ... ok
+test simd4_math::tests::avx2_atan2_x4_bit_exact ... ok
+test simd4_math::tests::avx2_atan_x4_bit_exact ... ok
+test simd4_math::tests::avx2_cos_0_tau_x4_bit_exact_one_million ... ok
+test simd4_math::tests::avx2_exp7_x4_0ulp_parity ... ok
+test simd4_math::tests::avx2_exp_x4_bit_exact_one_million ... ok
+test simd4_math::tests::avx2_log_x4_bit_exact_one_million ... ok
+test simd4_math::tests::avx2_sincos_0_tau_x4_bit_exact_one_million ... ok
+test simd4_math::tests::avx2_sincos_and_cos_sym_x4_0ulp_parity_one_million ... ok
+test terrestrial_tests::failed_install_does_not_create_matter ... ok
+test terrestrial_tests::serializable_land_fork_survives_twenty_thousand_ticks ... ok
+test tests::beer_lambert_column_saturation_and_acidosis_and_geometry_phenotype ... ok
+test tests::living_subaccounts_and_atp_close ... ok
+test tests::reproduction_control ... ok
+test tests::shadow_reduces_photochemical_input ... ok
+test tests::slice1_evolvable_reflexes_and_causal_light_field_control ... ok
+test tests::slice3_3d_buoyancy_stratification_and_node_contact_predation_regrowth ... ok
+test tests::slice4_spontaneous_3d_terrestrialization_selection_and_conservation ... ok
+test tests::taxis_assay_and_clade_isolation_helpers ... ok
+test tests::thread_count_determinism_and_saturated_fixture ... ok
+test tests::zero_input_cannot_bootstrap ... ok
+
+test result: ok. 383 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 46.80s
+
+     Running unittests src\lib.rs (target\release\build\sim-patho/bcc44d14808a4991\out\sim_patho-bcc44d14808a4991.exe)
+
+running 26 tests
+test field::tests::decay_spatial_exact_ledger_closure_and_uv_thermal_monotonicity ... ok
+test host::dec_dyadic_tests::exact_rne_conversions ... ok
+test tests::adaptive_memory_halves_repeat_clearance_and_autoimmunity_triggers ... ok
+test tests::antisymmetric_field_transport_zero_drift_and_overflow_conservation ... ok
+test tests::burst_boundary_exact_i128_accounting ... ok
+test tests::clearance_salvage_remainder_bit_conservation_and_partition_invariance ... ok
+test tests::coalescent_pruning_preserves_mrca_and_bounds_arena ... ok
+test tests::confocal_microscopy_packet_roundtrip_and_probe_selectivity ... ok
+test tests::determinism_replay_microbiome_and_omega_tracking ... ok
+test tests::equal_demand_tie_break_unbiased_across_strain_ids ... ok
+test tests::hijack_and_burst_exact_i128_conservation ... ok
+test tests::horizontal_gene_transfer_transduction_and_ablation ... ok
+test tests::host_biomass_transactions_preserve_autotrophic_stock_bounds ... ok
+test tests::host_synthesis_capacity_split_order_and_budget_invariance ... ok
+test tests::large_integer_apportionment_exact_above_2_pow_53 ... ok
+test tests::latent_element_silent_until_stress ... ok
+test tests::lock_and_key_binding_and_relabel_invariance ... ok
+test tests::multicellular_structural_biomass_floor_and_lethal_precedence ... ok
+test tests::omega_summary_neutral_synthetic_calibration ... ok
+test tests::p05_capacity_refusal_breakdown_and_reset_telemetry ... ok
+test tests::prune_session_matches_full_pass_bit_identically_across_cap_and_rollback ... ok
+test tests::receptor_deletion_collapses_catalysis ... ok
+test tests::sequester_viruses_only_preserves_commensals_memory_and_audits ... ok
+test tests::sparse_field_step_parity_and_undo_log_atomic_rollback ... ok
+test tests::strain_arena_o1_category_oracle_and_get_mut_invalidation ... ok
+test tests::viral_hijack_bounded_by_host_atp ... ok
+
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.58s
+
+     Running unittests src\lib.rs (target\release\build\sim-world/708cb15c32ff2ad0\out\sim_world-708cb15c32ff2ad0.exe)
+
+running 56 tests
+test flux::tests::spherical_pulse ... ok
+test ocean_chem::tests::ocean_chem_cached_totals_invalidates_and_reconciles_large_i128_deltas ... ok
+test ocean_chem::tests::ocean_chem_conserves_exact_zero_drift_and_uniform_concentration ... ok
+test ocean_chem::tests::ocean_chem_parallel_gather_matches_serial_scatter ... ok
+test ocean_chem::tests::ocean_chem_vent_h2s_plume_and_emergent_lateral_hypoxia ... ok
+test tests::audit_rejects_negative_organism_and_spore_biomass_with_balanced_offset ... ok
+test tests::blake3_slice_hash_sensitivity_and_mass_preserving_collision_resistance ... ok
+test tests::checkpoint_restore_and_24edge_patch_audit_exact_across_threads ... ok
+test tests::checkpoint_restore_with_nonzero_canopy_tau_is_bit_exact_mid_cycle ... ok
+test tests::checkpoint_restore_with_warm_cached_rot_matches_across_threads ... ok
+test tests::checkpoint_save_restore_resume_is_bit_exact ... ok
+test tests::finalize_lethal_patho_deaths_is_atomic_on_water_failure_and_continues ... ok
+test tests::fuse_vab_xpbd_stays_active_after_scoped_tracing_guard ... ok
+test tests::gns3_all_seven_channels_roundtrip ... ok
+test tests::host_clearance_and_queued_death_route_3d_while_ninth_strain_eviction_stays_cell_level ... ok
+test tests::host_excision_hijack_burst_salvage_preserves_autotrophic_stock_bounds_and_audit ... ok
+test tests::host_uv_excision_attenuates_by_depth_darkness_and_built_nodes_only ... ok
+test tests::live_viral_prevalence_excludes_dormant_infected_spores_from_live_trigger ... ok
+test tests::matched_virus_free_control_stays_virus_free_and_keeps_immune_upkeep ... ok
+test tests::modal_flora_bincode_roundtrip_is_bit_exact ... ok
+test tests::multicellular_5node_host_respects_structural_biomass_floor_under_viral_load ... ok
+test tests::normal_step_deaths_always_carry_origins_and_field_decay_defers_labile ... ok
+test tests::on_host_death_split_is_atomic_on_partial_failure ... ok
+test tests::p0_viral_saturated_dormant_encyst_germinate_death_reconciliation ... ok
+test tests::particle_uv_reflects_unsampled_interior_cell_elevation_shift_and_checkpoint_roundtrip ... ok
+test tests::patho_atp_split_closes_exactly_to_integer_uj ... ok
+test tests::patho_env_refreshes_on_field_cadence_and_emits_single_field_span ... ok
+test tests::pelagic_viral_rupture_credits_3d_deposit_and_preserves_cell_overflow ... ok
+test tests::physical_probe_conserves_atoms_and_custom_laws_validate ... ok
+test tests::refresh_env_chem_only_is_bit_identical_to_full_refresh_env ... ok
+test tests::refresh_env_chem_only_tracks_thermal_weather_routing_commit_and_cryo_ramp ... ok
+test tests::saturated_benchmark_retains_full_population_across_72_ticks ... ok
+test tests::simultaneous_513_infected_deaths_deliver_losslessly_with_bounded_display_ring ... ok
+test tests::spatial_detritus_partition_matches_global_ledger_under_patho_and_regrowth ... ok
+test tests::stage_c_patho_senescence_commit_vs_rollback_and_spore_cleanup ... ok
+test tests::stroke_and_ecology_telemetry_on_off_bit_exact_across_1_4_16_threads ... ok
+test tests::virus_empty_worlds_match_immune_upkeep_and_memory_decay_regardless_of_excision_flag ... ok
+test tests::wave1_flag_cost_8t_bench ... ignored, 8T matched flag-cost comparison benchmark for Wave-1 release validation
+test tests::wave21_off_cadence_ramp_thermal_audit_and_due_job_safety ... ok
+test tests::wave23_due_job_atomicity_interband_ice_audit_and_ocean_chem_rev_parity ... ok
+test tests::wave24_ledger_field_env_parity_and_l2_callback_last_tick ... ok
+test tests::wave25_patho_i128_audit_patho_uv_and_geo_rollback ... ok
+test tests::wave26_astra_w25_remediations ... ok
+test tests::wave29_triple_precheck_remediations ... ok
+test tests::wave30_patho_undo_rollback_and_land_weather_span ... ok
+test tests::wave31_astra_w30_remediations ... ok
+test tests::wave32_astra_w31_remediations ... ok
+test tests::wave33_astra_sol_w32_remediations ... ok
+test tests::wave34_astra_sol_w33_remediations ... ok
+test tests::wave35_astra63_remediations ... ok
+test tests::wave36_astra63_remediations ... ok
+test tests::wave37_astra63_remediations ... ok
+test tests::wave38_astra63_remediations ... ok
+test tests::whole_world_0ulp_parity_scalar_sse2_avx2 ... ok
+test tests::world_conservation_and_patho_integration ... ok
+test tests::world_viral_carrier_7cat_dormant_lifecycle_and_zero_drift ... ok
+
+test result: ok. 55 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 67.20s
+
+     Running unittests src\lib.rs (target\release\build\verification/803328a0be92c8ab\out\verification-803328a0be92c8ab.exe)
+
+running 1 test
+test gates_still_frozen ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\bin\mutations.rs (target\release\build\verification/09676c6473591461\out\mutations-09676c6473591461.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\main.rs (target\release\build\verification/5813f7f9783956fd\out\verification-5813f7f9783956fd.exe)
+
+running 15 tests
+test bench::tests::span_timer_measures_exclusive_nested_and_reentrant_spans ... ok
+test tests::b0_checkpoint_resume_preserves_whole_locus_and_matches_uninterrupted ... ok
+test tests::continue_pilot_cli_option_bool_flags_preserve_and_override ... ok
+test tests::d5b_funnel_event_time_eligibility_same_tick_death_and_reproduction ... ok
+test tests::d5b_funnel_stage4_and_any_paid_outcome_isolation ... ok
+test tests::dissect_validator_rejects_zero_founder_treatment_and_skipped_probe ... ok
+test tests::empty_tissue_stratum_emits_null_and_zero_contributing_seeds ... ok
+test tests::gate2c_lineage_subs_handles_u32_max_plus_one ... ok
+test tests::gate2c_viral_persistence_rejects_commensal_only_and_detects_extinction_gaps ... ok
+test tests::lineage_tracker_classifies_kinship_sexual_hybrids_spores_and_unknown ... ok
+test tests::m3c2a_physics_audit ... ignored
+test tests::p04_p07_r2_audit_null_semantics_and_d5b_four_bin_histogram ... ok
+test tests::stage_c1b_observers_attribute_hazards_and_disclosure ... ok
+test tests::stage_c1c_observers_fractional_ancestry_and_1step_probe ... ok
+test tests::stage_c1c_persistence_observers_wake_ledger_and_fixed_ids ... ok
+
+test result: ok. 14 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 3.81s
+
+     Running unittests src\lib.rs (target\release\build\world-server/9ea5c40078b30ffb\out\world_server-9ea5c40078b30ffb.exe)
+
+running 27 tests
+test ancestry::tests::private_assay_counts_descendants_and_undefined_growth ... ok
+test history::tests::archived_v6_pilot_checkpoints_unpack_audit_and_advance ... ignored, requires GENESIS_VERIFY_V6_DIR containing archived Wave 15 pilot_20261126..30_40000.gnsz files
+test history::tests::gnsc_v11_mid_window_replay_parity ... ok
+test history::tests::gnsc_v11_post_phase6_optical_birth_and_pending_pred_exact_replay ... ok
+test history::tests::gnsc_v12_roundtrip_and_v11_v9_legacy_compat ... ok
+test history::tests::gnsc_v14_legacy_provenance_and_v15_refusal_telemetry_roundtrip ... ok
+test history::tests::gnsc_v15_post_topology_edit_roundtrip ... ok
+test history::tests::gnsc_v15_preloaded_actuator_continuity_and_revision_roundtrip ... ok
+test history::tests::gnsc_v15_rejects_malformed_actuator_energy_wire ... ok
+test history::tests::gnsc_v15_track_strokes_observer_invariance ... ok
+test history::tests::golden_disk_gnsz_v3_v4_v5_unpack_audit_and_step_and_v1_rejected_cleanly ... ok
+test history::tests::indexed_history_and_manifest_restore_populated_v4_and_v3_and_reject_bad_digest ... ok
+test history::tests::organism_wire_matches_b3dbcb4_positional_bincode_layout ... ok
+test history::tests::pack_rejects_diagnostic_legacy_truncating_salvage_mode ... ok
+test history::tests::stage_c_loads_real_v9_disk_checkpoint_with_senescence_alignment ... ok
+test history::tests::two_tier_atomic_history ... ok
+test history::tests::v1_checkpoint_header_is_rejected_with_unsupported_version ... ok
+test history::tests::v5_resume_preserves_clearance_salvage_remainder_bit_identically_and_rejects_invalid_rem ... ok
+test history::tests::v5_v4_and_v3_legacy_checkpoints_with_populated_infected_hosts_unpack_and_audit ... ok
+test history::tests::v6_legacy_checkpoint_unpacks_audits_and_advances_matching_v7 ... ok
+test history::tests::v7_faulted_world_round_trip_preserves_latch_and_fails_audit ... ok
+test history::tests::v7_legacy_checkpoint_unpacks_including_anchored_unloaded_fixture ... ok
+test history::tests::v8_pack_and_unpack_roundtrip_has_empty_provenance ... ok
+test history::tests::v8_uninterrupted_matches_save_resume_through_detachment_tick ... ok
+test history::tests::v8_unpack_sanitizes_unanchored_modal_sway_and_records_provenance ... ok
+test history::tests::v9_pack_and_unpack_roundtrip_bit_exact_mid_l1_with_p2_active ... ok
+test history::tests::v9_pack_and_unpack_roundtrip_preserves_non_default_treatment_flags ... ok
+
+test result: ok. 26 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 10.34s
+
+     Running unittests src\main.rs (target\release\build\world-server/49b632d1adbdae6e\out\world_server-49b632d1adbdae6e.exe)
+
+running 1 test
+test tests::causal_snapshot_reports_live_prevalence_and_dormant_spores_separately ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+   Doc-tests protocol
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests sim_geo
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests sim_life
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests sim_patho
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests sim_world
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests verification
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests world_server
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

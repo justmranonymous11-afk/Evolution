@@ -1,0 +1,7 @@
+{
+  "fma_count": 0,
+  "fma_sample": [],
+  "total_zmm_insns": 1015,
+  "non_blake3_zmm_count": 0,
+  "non_blake3_zmm_sample": []
+}

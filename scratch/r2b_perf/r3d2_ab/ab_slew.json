@@ -1,0 +1,239 @@
+{
+  "delta_slew": {
+    "l1_flux_ms": -0.00024218750000004619,
+    "l2_dev_weather_ms": 0.35563749999999994,
+    "l2_somatic_dev_ms": 0.3544625,
+    "total_core_ms": 1.698167187500001,
+    "wall_1core_ms_per_tick": 1.7010546874999974,
+    "wall_8thread_ms_per_tick": 0.6167406249999998,
+    "wall_8thread_tps": -72.59001612845395,
+    "xpbd_core_ms": 1.2751312499999994
+  },
+  "full_minus_slew": {
+    "audited_leg_oct_budget_fallbacks": 0,
+    "audited_leg_oct_hits": 0,
+    "audited_leg_oct_other_fallbacks": 0,
+    "audited_quad_budget_fallbacks": 0,
+    "audited_quad_hits": 0,
+    "audited_quad_other_fallbacks": 0,
+    "hash": "2835d54fc7d22805bc79513958621192818596f18273abfe31e4050b7d432b6c",
+    "l1_flux_ms": 0.842321875,
+    "l2_dev_weather_ms": 0.2573109375,
+    "l2_somatic_dev_ms": 0.2535921875,
+    "label": "full_minus_slew",
+    "phases": {
+      "acoustics": {
+        "core_ms": 0.0876578125,
+        "enter_count": 64
+      },
+      "bookkeeping": {
+        "core_ms": 0.44723125,
+        "enter_count": 352
+      },
+      "brains": {
+        "core_ms": 0.7742953125,
+        "enter_count": 64
+      },
+      "l1_flux": {
+        "core_ms": 0.842321875,
+        "enter_count": 176
+      },
+      "l2_dev_weather": {
+        "core_ms": 0.2573109375,
+        "enter_count": 79
+      },
+      "metabolism_viral": {
+        "core_ms": 0.38126562500000005,
+        "enter_count": 78
+      },
+      "planet": {
+        "core_ms": 0.0011390625,
+        "enter_count": 64
+      },
+      "vision": {
+        "core_ms": 1.0049046875,
+        "enter_count": 64
+      },
+      "xpbd": {
+        "core_ms": 10.516028125,
+        "enter_count": 64
+      }
+    },
+    "sample_ticks": 64,
+    "slew_on": false,
+    "total_core_ms": 14.312154687499998,
+    "wall_1core_ms_per_tick": 14.353100000000001,
+    "wall_8thread_ms_per_tick": 2.6227234375000004,
+    "wall_8thread_tps": 381.2830532193694,
+    "xpbd_core_ms": 10.516028125
+  },
+  "full_r2b": {
+    "audited_leg_oct_budget_fallbacks": 2551,
+    "audited_leg_oct_hits": 16320,
+    "audited_leg_oct_other_fallbacks": 0,
+    "audited_quad_budget_fallbacks": 0,
+    "audited_quad_hits": 21137,
+    "audited_quad_other_fallbacks": 1,
+    "hash": "1e76da9178aad8b497a1d5df1be3f70472c662caab06de4f536c7fdaeb7f3d87",
+    "l1_flux_ms": 0.8420796875,
+    "l2_dev_weather_ms": 0.6129484374999999,
+    "l2_somatic_dev_ms": 0.6080546875,
+    "label": "full_r2b",
+    "phases": {
+      "acoustics": {
+        "core_ms": 0.0948796875,
+        "enter_count": 64
+      },
+      "bookkeeping": {
+        "core_ms": 0.4501796875,
+        "enter_count": 352
+      },
+      "brains": {
+        "core_ms": 0.7989765625,
+        "enter_count": 64
+      },
+      "l1_flux": {
+        "core_ms": 0.8420796875,
+        "enter_count": 176
+      },
+      "l2_dev_weather": {
+        "core_ms": 0.6129484374999999,
+        "enter_count": 79
+      },
+      "metabolism_viral": {
+        "core_ms": 0.403303125,
+        "enter_count": 78
+      },
+      "planet": {
+        "core_ms": 0.001246875,
+        "enter_count": 64
+      },
+      "vision": {
+        "core_ms": 1.0155484375,
+        "enter_count": 64
+      },
+      "xpbd": {
+        "core_ms": 11.791159375,
+        "enter_count": 64
+      }
+    },
+    "sample_ticks": 64,
+    "slew_on": true,
+    "total_core_ms": 16.010321875,
+    "wall_1core_ms_per_tick": 16.0541546875,
+    "wall_8thread_ms_per_tick": 3.2394640625,
+    "wall_8thread_tps": 308.6930370909154,
+    "xpbd_core_ms": 11.791159375
+  },
+  "w_diag": {
+    "actuator_shape_histogram": [
+      {
+        "any_hydro": true,
+        "count": 2,
+        "n_nodes": 6,
+        "nh_active": 5
+      },
+      {
+        "any_hydro": false,
+        "count": 680,
+        "n_nodes": 8,
+        "nh_active": 6
+      },
+      {
+        "any_hydro": false,
+        "count": 2040,
+        "n_nodes": 8,
+        "nh_active": 7
+      },
+      {
+        "any_hydro": true,
+        "count": 678,
+        "n_nodes": 8,
+        "nh_active": 7
+      }
+    ],
+    "audited_quad_internal_replays_1t": 0,
+    "canopy_tick_proj_hits_1t": 2741,
+    "canopy_tick_proj_misses_1t": 29899,
+    "counts_per_tick_1t": {
+      "p1_leg_batch_orgs": 0.0,
+      "p1_leg_octs": 224.546875,
+      "p1_pel_noweb_quads": 124.140625,
+      "p1_pel_web_quads": 142.53125,
+      "p1_scalar_leg": 0.0,
+      "p1_scalar_nonleg": 0.0,
+      "p2_leg_scalars": 0.0,
+      "p2_pel_noweb_quads": 36.765625,
+      "p2_pel_pairs": 2.015625,
+      "p2_pel_scalars": 0.546875,
+      "p2_pel_web_quads": 26.84375
+    },
+    "ensure_cache_diag_1t": {
+      "arc_clone_hits": 16,
+      "full_rebuilds": 0,
+      "misses_per_tick": 0.25,
+      "total_misses": 16
+    },
+    "free_organisms": 4097,
+    "l2_subsplit_1t": {
+      "l2_reconcile_act_energy_ms": 1.5625e-6,
+      "l2_refresh_biomech_ms": 0.0000171875,
+      "l2_somatic_grown": 8157,
+      "l2_somatic_modal_ms": 0.00495,
+      "l2_somatic_modal_rebuilt": 0,
+      "l2_somatic_need_cache_true": 1,
+      "l2_sync_mechanics_ms": 0.37985625,
+      "phase6_l1_canopy_ms": 0.7005046875,
+      "phase6_l2_dev_ms": 0.4232265625
+    },
+    "l2_subsplit_8t": {
+      "l2_reconcile_act_energy_ms": 0.0,
+      "l2_refresh_biomech_ms": 0.0000140625,
+      "l2_somatic_grown": 8157,
+      "l2_somatic_modal_ms": 0.005053125,
+      "l2_somatic_modal_rebuilt": 0,
+      "l2_somatic_need_cache_true": 1,
+      "l2_sync_mechanics_ms": 0.5738046875,
+      "phase6_l1_canopy_ms": 0.116915625,
+      "phase6_l2_dev_ms": 0.08854375
+    },
+    "leg_budget_rej_popcount_1t": [
+      14758,
+      844,
+      508,
+      157,
+      46,
+      6,
+      1,
+      0,
+      0
+    ],
+    "leg_scalar_fb_ms_per_tick_1t": 0.249221875,
+    "legged_with_actuator_energy": 2040,
+    "p1_diag_8t": {
+      "p1_imbalance_ms": 0.0525903125,
+      "p1_worker_max_ms": 1.915703125,
+      "p1_worker_min_ms": 1.9059734375
+    },
+    "pelagic_with_actuator_energy": 1360,
+    "size_of_actuator_energy_state_bytes": 1352,
+    "size_of_organism_bytes": 1448,
+    "with_actuator_energy": 3400,
+    "with_live_mechanics": 4080,
+    "xpbd_ms_per_tick_1t": {
+      "p1_leg_batch_solve": 0.0,
+      "p1_leg_oct_solve": 4.4468421875,
+      "p1_pel_noweb_solve": 0.973234375,
+      "p1_pel_web_solve": 2.0234015625,
+      "p1_prep_bucket": 0.1442578125,
+      "p1_prep_cpg": 0.2984515625,
+      "p1_prep_dispatch": 0.243696875,
+      "p1_prep_sync_floor": 0.252978125,
+      "p1_scalar_leg": 0.0,
+      "p1_scalar_nonleg": 0.0,
+      "p2_post": 0.1223328125,
+      "p2_solve": 1.447028125,
+      "pass1_total": 10.61164375
+    }
+  }
+}

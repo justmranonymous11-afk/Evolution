@@ -1,0 +1,2741 @@
+MODEL: gpt-6.2-sol
+RC: 0
+ELAPSED_SEC: 267.59
+
+WARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively and immediately rejects approval requests it receives.
+- To review requests yourself, run this turn from the TUI.
+- To change the thread's saved reviewer, pass `--config 'approvals_reviewer="auto_review"'` to `codex exec resume`.
+- To disable approval prompts for this and future turns, pass `--config 'approval_policy="never"'` to `codex exec resume`.
+OpenAI Codex v0.177.1
+--------
+workdir: C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+model: gpt-6.2-sol
+provider: openai
+approval: on-request
+sandbox: read-only
+reasoning effort: xhigh
+reasoning summaries: none
+session id: 01a28a7a-4769-7071-bd29-6a44a7e444e9
+--------
+user
+# REJECT-BY-DEFAULT ROUND 5 DELTA VERIFICATION REVIEW (`gpt-6.2-sol`, `xhigh`)
+
+You previously reviewed Wave 2B2 in `C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution` (`scratch/wave2b2_review/sol62_r4.md`) and returned `REJECT` for 3 remaining validator/exception-handling gaps in `scripts/bench_ac_r2b.py`. All other R3/R4 items (all 17 commit paths, 0 frozen diffs, `544/544` release tests, `static_audit` 0 findings / 235/235, `verification.exe` SHA-256 `0A25E0FD7E9AE6CBB74484183E93A83A30377FBACEC6760CE59023B73775A197`, `step0-check`, `artifacts/performance.json` `404.51 TPS / 10.0169 ms`, full-flag Seed-24 40k pilot + v15 `inspect-world`) remain unchanged.
+
+---
+
+## 1. Exact Fixes Implemented (`scripts/bench_ac_r2b.py`)
+
+1. **R4 Blocker 1 — Unconditional funded work audit (`scripts/bench_ac_r2b.py`):**
+   - Required `_req_bool(raw_obj, "r2b_enabled_mode", "payload") is True`.
+   - Required `effective_flags` is `dict`, EVERY one of the 18 production boolean flags (`_EXPECTED_R2B_BOOL_FLAGS`, including `use_funded_target_slew`) is literal `True`, and `effective_flags.p2_spatial_eps == 0.15` (`abs(...) <= 1e-12`).
+   - Required `r2b_work_diagnostics.work_audit_active is True` unconditionally (both in `summarize_r2b_json` and in `work_ok`), `work_audited_ticks > 0` in `work_upper_ok`, and `timed_audited_quad_hits > 0 and timed_audited_leg_oct_hits > 0` unconditionally in `exp_xpbd_r2b`.
+
+2. **R4 Blocker 2 — Complete `r2b_work_diagnostics` schema & monotonic invariants (`scripts/bench_ac_r2b.py`):**
+   - Validated ALL 23 fields emitted by `verification/src/bench_r2b.rs:739-767`: strict bools (`work_closure_ok`, `diag_hash_matches_timed`, `work_audit_active`), strict non-negative ints (`work_closure_violations`, `work_unaudited_ticks`, `work_nonfinite_ticks`, `work_zero_budget_ticks`, `work_audited_ticks`, `work_funded_audited_ticks`, `work_peel_only_ticks`, all `timed_audited_*` & `audited_*` quad/leg_oct hit/fallback counters, `size_of_organism_bytes > 0`), and finite non-negative floats (`work_max_excess_j >= 0.0`, `work_pos_j_sum >= 0.0`, `work_debited_j_sum >= 0.0`).
+   - Enforced cross-counter invariants:
+     - `work_funded_audited_ticks + work_peel_only_ticks <= work_audited_ticks`
+     - `work_zero_budget_ticks <= work_audited_ticks` and `work_nonfinite_ticks <= work_audited_ticks`
+     - All 6 whole-run `audited_*` SIMD hit/fallback counters `>=` their `timed_audited_*` counterparts.
+
+3. **R4 Blocker 3 — `OverflowError` routed through `INVALID_JSON` (`scripts/bench_ac_r2b.py`):**
+   - Wrapped `float(val)` inside `_req_finite_float` (`try ... except OverflowError as exc: raise ValueError(...) from exc`).
+   - Added `OverflowError` to `main()`'s `INVALID_JSON` exception tuple (`(json.JSONDecodeError, UnicodeDecodeError, ValueError, KeyError, TypeError, OverflowError)`).
+
+---
+
+## 2. Fresh Verification After Update
+
+- **Expanded 10-Case Fault-Injection Test Suite (`scratch/wave2b2_fix/test_r2b_wrapper.py`, `scratch/wave2b2_fix/test_r2b_wrapper.log`):**
+  - Cases A–D: Case A (timing pass + `work_closure_violations=1` -> `rc=5`, `BENCH_GATE_FAILED`, payload & sidecar saved with matching SHA-256); Case B (`work_closure_ok=True` with `violations=1` -> `rc=1`, `INVALID_JSON`); Case C (`passed=True` with `work_closure_ok=False` -> `rc=1`, `INVALID_JSON`); Case D (clean pass -> `rc=0`, `CLEAN_OK`).
+  - Cases E–J (direct R4 repros): Case E (`work_audit_active=False` + `use_funded_target_slew=False` -> `rc=1`, `INVALID_JSON`); Case F (`work_audit_active=False` + `use_funded_target_slew=None` -> `rc=1`, `INVALID_JSON`); Case G (missing `work_pos_j_sum` -> `rc=1`, `INVALID_JSON`); Case H (`work_debited_j_sum=True` -> `rc=1`, `INVALID_JSON`); Case I (`work_funded_audited_ticks > work_audited_ticks` -> `rc=1`, `INVALID_JSON`); Case J (`work_max_excess_j = 10**400` -> `rc=1`, `INVALID_JSON` sidecar saved, payload not promoted).
+- **Fresh Live Clean AC `saturation-bench-r2b` (`scratch/wave2b2_fix/performance_r2b.json` + `.telemetry.json`):**
+  - Clean AC Attempt 3 (`BgCPU=3.46%`, `InRunPerf mean=140.55%`, `InRunDef max=7.53%`, all 8 `checks=true`, `rc=5`): `tps=302.82`, `xpbd_core_ms=12.4892 ms`, `measured_total_core_ms=16.8693 ms`, `wall_derived_total_core_ms=16.9135 ms`, `work_closure_ok=true`, `diag_hash_matches_timed=true`, `work_closure_violations=0`, `exe_sha256` & `payload_sha256` exact match.
+- **`scripts/static_audit.py --with-self-test`:** `finding_count: 0`, `235/235`; `git diff 7c0d4f9` on all 6 frozen files = `0`.
+
+---
+
+## 3. Required Output Format
+
+Begin with:
+- **VERDICT:** `APPROVE_WAVE2B2_COMMIT` or `REJECT`
+List:
+- **Blocking Defects (if any):** confirm whether all 3 R4 items are fixed cleanly with zero remaining defects.
+- **Non-Blocking Notes / Commit Readiness:** confirm 17-file commit readiness and R2B Perf Close next step.
+
+codex
+I’ll compare the wrapper with the Round 4 findings, then verify the fault-injection results, benchmark artifacts, and commit paths.
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "rg --files --hidden -g AGENTS.md -g '"'!**/.git/**'"' -g '"'!target/**'"'; Get-ChildItem -LiteralPath .\\scratch\\wave2b2_review, .\\scratch\\wave2b2_fix | Select-Object Directory, Name, Length" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "Get-Content -LiteralPath .\\scratch\\wave2b2_review\\sol62_r4.md; git diff --stat 7c0d4f9" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ succeeded in 305ms:
+**VERDICT:** `REJECT`
+
+## Blocking Defects
+
+The original R3 blocker is fixed. I reran all four supplied cases with mocked host telemetry and an in-memory filesystem. Passing timing with one work-closure violation returned `5` and preserved both the payload and the `BENCH_GATE_FAILED` sidecar with matching SHA-256. The two tampered cases returned `1`, and the clean case returned `0`. [Fault-injection test](C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scratch/wave2b2_fix/test_r2b_wrapper.py)
+
+1. **An inactive work audit can still produce `CLEAN_OK`.** Setting `work_audit_active=false` and `effective_flags.use_funded_target_slew` to either `null` or `false` on the passing fixture returned `0` and promoted the payload. The Rust saturation fixture enables funded slew unconditionally. Require the funded-mode flag and audit-active flag to be literal `true` for this command. [Wrapper](C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scripts/bench_ac_r2b.py:90) В· [Rust fixture](C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/verification/src/bench_r2b.rs:209)
+2. **Malformed work diagnostics can be certified.** Removing `work_pos_j_sum`, setting `work_debited_j_sum=true`, or setting `work_funded_audited_ticks` above `work_audited_ticks` each returned `0` and promoted the payload. Validate the required diagnostic fields and enforce the counter relationships available in the payload. [Wrapper](C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scripts/bench_ac_r2b.py:73) В· [Rust output](C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/verification/src/bench_r2b.rs:739)
+3. **A numeric overflow still loses the failure sidecar.** A JSON integer equal to `10**400` in `work_max_excess_j` raised `OverflowError` during conversion and escaped `main()` without telemetry. Route conversion overflow through `INVALID_JSON` with exit code `1`. [Numeric validator](C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scripts/bench_ac_r2b.py:40) В· [Exception handler](C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scripts/bench_ac_r2b.py:368)
+
+## Non-Blocking Notes / Commit Readiness
+
+- The proposed scope is exactly **17 files**, with an empty index and zero diff on all six frozen files against `7c0d4f9`. The executable SHA-256 matched. The static audit reproduced **0 findings and 235/235 self-tests**, and the saved release log records **544 passed, 0 failed, 3 ignored**. The scope is verified. Commit approval depends on the wrapper fixes above. [Release test log](C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scratch/wave2b2_fix/cargo_test_release.log)
+- I recomputed the saved live payloadвЂ™s summary and matched it to attempt 5вЂ™s sidecar, including the payload and executable hashes. All eight host checks passed under the recorded thresholds. Work closure passed at **294.32 TPS and 12.5422 ms XPBD**. After wrapper approval, R2B Perf Close remains the next step: **at least 400 TPS, at most 10.12 ms XPBD, and at most 20.0 ms total core time**, with work closure and the existing gates satisfied. [Live telemetry](C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scratch/wave2b2_fix/performance_r2b.json.telemetry.json)
+warning: in the working copy of 'Cargo.lock', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'artifacts/performance.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'sim-life/src/lib.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'sim-life/src/mechanics/proto3_simd.rs', LF will be replaced by CRLF the next time Git touches it
+ Cargo.lock                                |     1 -
+ artifacts/performance.json                |   110 +-
+ docs/PROGRESS_STATUS.md                   |    16 +-
+ sim-life/src/land.rs                      |    22 +-
+ sim-life/src/lib.rs                       |  9743 ++++++++++++++++++++---
+ sim-life/src/mechanics.rs                 | 11457 ++++++++++++++++++++++++++--
+ sim-life/src/mechanics/legged_oct_avx2.rs |   742 ++
+ sim-life/src/mechanics/proto3_simd.rs     |  1541 +++-
+ sim-life/src/modal.rs                     |   332 +-
+ sim-life/src/organism_wire.rs             |   571 +-
+ sim-patho/Cargo.toml                      |     1 -
+ sim-patho/src/host.rs                     |    14 +-
+ sim-patho/src/lib.rs                      |   472 +-
+ sim-patho/src/strain.rs                   |  1055 ++-
+ sim-world/src/lib.rs                      |  3370 +++++---
+ verification/src/main.rs                  |  2193 +++++-
+ world-server/src/history.rs               |   817 +-
+ 17 files changed, 28868 insertions(+), 3589 deletions(-)
+
+ succeeded in 556ms:
+
+Directory                                                                              Name                            
+---------                                                                              ----                            
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_review astra63_post_impl.md            
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_review astra63_stderr.log              
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_review prompt_astra63.md               
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_review prompt_astra63_r2.md            
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_review prompt_sol62.md                 
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_review prompt_sol62_r2.md              
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_review prompt_sol62_r3.md              
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_review prompt_sol62_r4.md              
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_review prompt_sol62_r5.md              
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_review run_r2_reviews.py               
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_review run_reviews.py                  
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_review sol62_post_impl.md              
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_review sol62_r2.md                     
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_review sol62_r2_stderr.log             
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_review sol62_r3.md                     
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_review sol62_r3_stderr.log             
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_review sol62_r4.md                     
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_review sol62_r4_stderr.log             
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_review sol62_r5.md                     
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_review sol62_stderr.log                
+                                                                                       arm_16384_2048                  
+                                                                                       bad_cap63                       
+                                                                                       review_step0_f7cfeadd834f43e0...
+                                                                                       test_r2b_case_a_work_fail_maq...
+                                                                                       test_r2b_case_b_tamper_work_o...
+                                                                                       test_r2b_case_c_tamper_passed...
+                                                                                       test_r2b_case_d_clean_pass_uw...
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix    arm_16384_2048.log              
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix    bad_cap63.log                   
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix    cargo_build.log                 
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix    cargo_build_release.log         
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix    cargo_test_others.log           
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix    cargo_test_release.log          
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix    disasm_audit.py                 
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix    disasm_unwind.log               
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix    exe_sha256.txt                  
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix    inspect_ckpt.log                
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix    performance_r2b.json            
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix    performance_r2b.json.telemetr...
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix    perf_refresh_telemetry.json     
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix    run_step2_part1.ps1             
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix    run_step2_part2.ps1             
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix    run_wrapper_verify.ps1          
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix    static_audit.json               
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix    step0_check.json                
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix    test_r2b_wrapper.log            
+C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix    test_r2b_wrapper.py             
+
+
+
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'git status --short; git rev-parse --show-toplevel; git log -5 --oneline' in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ succeeded in 100ms:
+warning: unable to access 'C:\Users\George/.config/git/ignore': Permission denied
+warning: unable to access 'C:\Users\George/.config/git/ignore': Permission denied
+ M Cargo.lock
+ M artifacts/performance.json
+ M sim-life/src/land.rs
+ M sim-life/src/lib.rs
+ M sim-life/src/mechanics.rs
+ M sim-life/src/mechanics/legged_oct_avx2.rs
+ M sim-life/src/mechanics/proto3_simd.rs
+ M sim-life/src/organism_wire.rs
+ M sim-patho/Cargo.toml
+ M sim-patho/src/host.rs
+ M sim-patho/src/lib.rs
+ M sim-patho/src/strain.rs
+ M sim-world/src/lib.rs
+ M verification/src/main.rs
+ M world-server/src/history.rs
+?? scratch/
+?? scripts/bench_ac_r2b.py
+?? verification/report/pilot_200k_step0b/
+?? verification/report/pilot_40k_step0b/
+?? verification/report/pilot_40k_step1rd2/
+?? verification/report/pilot_40k_step1rd3/
+?? verification/report/pilot_40k_step1rd4/
+?? verification/report/pilot_40k_step1rd5a/
+?? verification/src/bench_r2b.rs
+C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution
+321e134 Fix Meta-Audit #15 conservation, modal compat, and Pass-1 hot-path throughput
+f5ba892 Stage A+B (R0/R1): zero-dynamics diagnostics, unified pending_c interoception, prepaid stroke escrow (GNSC v13)
+7c0d4f9 perf(sim-life): Opt-14..18e Batch E3 + certified Gate 1 (36/36, 408.18 TPS median)
+48931e1 sim-life: Phase 1 0-ULP swept-pred hit scratch, deferred StartRel arithmetic, and Pass-1 wet-floor reuse
+cf5d409 verification: handle empty serde-skipped env_buf on initial observe-ids snapshot
+
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "rg -n 'frozen|17 |scope|git diff|Perf Close|R2B Perf|target/release' scratch/wave2b2_review/sol62_r3.md scratch/wave2b2_review/prompt_sol62_r4.md scratch/wave2b2_review/prompt_sol62_r5.md; rg -n 'effective_flags|timed_audited_|work_audit_active|work_funded_audited_ticks|work_peel_only_ticks|work_zero_budget_ticks|work_nonfinite_ticks|work_closure_ok|work_max_excess_j|r2b_enabled_mode' verification/src/bench_r2b.rs; Get-Command python, py -ErrorAction SilentlyContinue | Select-Object Name, Source" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ succeeded in 101ms:
+scratch/wave2b2_review/prompt_sol62_r5.md:3:You previously reviewed Wave 2B2 in `C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution` (`scratch/wave2b2_review/sol62_r4.md`) and returned `REJECT` for 3 remaining validator/exception-handling gaps in `scripts/bench_ac_r2b.py`. All other R3/R4 items (all 17 commit paths, 0 frozen diffs, `544/544` release tests, `static_audit` 0 findings / 235/235, `verification.exe` SHA-256 `0A25E0FD7E9AE6CBB74484183E93A83A30377FBACEC6760CE59023B73775A197`, `step0-check`, `artifacts/performance.json` `404.51 TPS / 10.0169 ms`, full-flag Seed-24 40k pilot + v15 `inspect-world`) remain unchanged.
+scratch/wave2b2_review/prompt_sol62_r5.md:34:- **`scripts/static_audit.py --with-self-test`:** `finding_count: 0`, `235/235`; `git diff 7c0d4f9` on all 6 frozen files = `0`.
+scratch/wave2b2_review/prompt_sol62_r5.md:44:- **Non-Blocking Notes / Commit Readiness:** confirm 17-file commit readiness and R2B Perf Close next step.
+scratch/wave2b2_review/prompt_sol62_r4.md:6:No Rust files, Cargo manifests/lockfiles, or `artifacts/performance.json` were modified after R3; `target/release/verification.exe` remains bit-identical (`SHA-256 = 0A25E0FD7E9AE6CBB74484183E93A83A30377FBACEC6760CE59023B73775A197`).
+scratch/wave2b2_review/prompt_sol62_r4.md:15:- Evaluates frozen `bench_ac.summarize_json(..., "saturation-bench")` on a transient sibling `_ctrl_check_*.json` (`passed` set to `raw_cpu_pass and raw_tps_pass`, unlinked in `finally:`) so EVERY frozen control timing/phase/overrun/audit check still runs cleanly.
+scratch/wave2b2_review/prompt_sol62_r4.md:30:- **Unchanged Verified Substrate:** Exact 17-file diff, `0` frozen-file diff vs `7c0d4f9`, `scripts/static_audit.py` -> `0` findings (`235/235`), `544/544` release tests passed, CLI negative checks (`rc=1`, `0` `.gnsz`), `disasm_unwind.log` (`0` FMA, `48,680 B` max frame, `4` oct monos), `step0_check.json`, `artifacts/performance.json` (`404.51 TPS / 10.0169 ms`), full-flag Seed-24 `16384/2048` 40k pilot + `inspect-world` v15.
+scratch/wave2b2_review/prompt_sol62_r4.md:40:- **Non-Blocking Notes / Commit Readiness:** confirm 17-file commit readiness and R2B Perf Close next step.
+scratch/wave2b2_review/sol62_r3.md:5:1. **The R2B benchmark wrapper discards the evidence for a work-closure failure when performance passes.** Rust includes `work_closure_ok` in `passed`, but the wrapper first calls the frozen `saturation-bench` validator, which recomputes `passed` from the control criteria. I exercised the wrapper with an injected payload that met the timing gates and had one work-closure violation. It raised `ValueError: inconsistent passed=False vs expected True` before saving either the payload or the telemetry sidecar and before returning `BENCH_GATE_FAILED` with exit code `5`. The saved R2B run takes a different path because its performance gates also failed. [Rust result](C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/verification/src/bench_r2b.rs:770) · [Frozen validator](C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scripts/bench_ac.py:834) · [R2B wrapper](C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scripts/bench_ac_r2b.py:241)
+scratch/wave2b2_review/sol62_r3.md:9:- **The proposed scope is exactly 17 files.** I verified 15 tracked modifications, two new harness files, an empty index, and zero diff on all six frozen files against `7c0d4f9`. The sealed-seed and `.sqrt()` scans returned zero hits. The static audit reproduced zero findings and **235/235** self-tests.
+scratch/wave2b2_review/sol62_r3.md:12:- **R2B Performance Close has a verified baseline.** Both saved AC payloads matched their sidecars and the executable hash, and all eight contention checks passed on both selected attempts. The control passed at **404.51 TPS / 10.0169 ms XPBD**. Full R2B passed work closure and determinism at **305.90 TPS / 12.5572 ms XPBD**. The close requires **at least 400 TPS and at most 10.12 ms XPBD**, with the wrapper defect above resolved before acceptance. [Control telemetry](C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scratch/wave2b2_fix/perf_refresh_telemetry.json) · [R2B telemetry](C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scratch/wave2b2_fix/performance_r2b.json.telemetry.json)
+259:    let effective_flags = r2b_flags_json(&w);
+435:    let timed_audited_quad_hits = w_1.life.stroke_audited_quad_hits;
+436:    let timed_audited_quad_budget_fallbacks = w_1.life.stroke_audited_quad_budget_fallbacks;
+437:    let timed_audited_quad_other_fallbacks = w_1.life.stroke_audited_quad_other_fallbacks;
+438:    let timed_audited_leg_oct_hits = w_1.life.stroke_audited_leg_oct_hits;
+439:    let timed_audited_leg_oct_budget_fallbacks = w_1.life.stroke_audited_leg_oct_budget_fallbacks;
+440:    let timed_audited_leg_oct_other_fallbacks = w_1.life.stroke_audited_leg_oct_other_fallbacks;
+607:    let work_closure_ok = diag_hash_matches_timed
+610:        && w_diag.life.stroke_work_nonfinite_ticks == 0
+611:        && w_diag.life.stroke_work_zero_budget_ticks == 0
+612:        && w_diag.life.stroke_work_max_excess_j <= 0.0
+613:        && (w_diag.life.stroke_work_funded_audited_ticks + w_diag.life.stroke_work_peel_only_ticks
+621:        && work_closure_ok
+623:            || (timed_audited_quad_hits > 0 && timed_audited_leg_oct_hits > 0));
+626:    out.insert("r2b_enabled_mode".into(), json!(true));
+627:    out.insert("effective_flags".into(), effective_flags);
+742:            "work_closure_ok": work_closure_ok,
+743:            "timed_audited_quad_hits": timed_audited_quad_hits,
+744:            "timed_audited_quad_budget_fallbacks": timed_audited_quad_budget_fallbacks,
+745:            "timed_audited_quad_other_fallbacks": timed_audited_quad_other_fallbacks,
+746:            "timed_audited_leg_oct_hits": timed_audited_leg_oct_hits,
+747:            "timed_audited_leg_oct_budget_fallbacks": timed_audited_leg_oct_budget_fallbacks,
+748:            "timed_audited_leg_oct_other_fallbacks": timed_audited_leg_oct_other_fallbacks,
+749:            "work_audit_active": w_diag.life.stroke_work_audit_active,
+751:            "work_funded_audited_ticks": w_diag.life.stroke_work_funded_audited_ticks,
+752:            "work_peel_only_ticks": w_diag.life.stroke_work_peel_only_ticks,
+755:            "work_nonfinite_ticks": w_diag.life.stroke_work_nonfinite_ticks,
+756:            "work_zero_budget_ticks": w_diag.life.stroke_work_zero_budget_ticks,
+757:            "work_max_excess_j": w_diag.life.stroke_work_max_excess_j,
+770:    out.insert("passed".into(), json!(cpu_budget_pass && tps_pass && work_closure_ok));
+910:        "effective_flags": r2b_flags_json(&w_1),
+948:        "timed_audited_quad_hits": w_1.life.stroke_audited_quad_hits,
+949:        "timed_audited_quad_budget_fallbacks": w_1.life.stroke_audited_quad_budget_fallbacks,
+950:        "timed_audited_quad_other_fallbacks": w_1.life.stroke_audited_quad_other_fallbacks,
+951:        "timed_audited_leg_oct_hits": w_1.life.stroke_audited_leg_oct_hits,
+952:        "timed_audited_leg_oct_budget_fallbacks": w_1.life.stroke_audited_leg_oct_budget_fallbacks,
+953:        "timed_audited_leg_oct_other_fallbacks": w_1.life.stroke_audited_leg_oct_other_fallbacks,
+
+Name       Source                 
+----       ------                 
+python.exe C:\Python314\python.exe
+py.exe     C:\Windows\py.exe      
+
+
+
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "rg -n '"'^'"' scripts/bench_ac_r2b.py" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "rg -n '"'^'"' scratch/wave2b2_fix/test_r2b_wrapper.py; Get-Content -LiteralPath .\\scratch\\wave2b2_fix\\test_r2b_wrapper.log" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ succeeded in 21ms:
+1:#!/usr/bin/env python3
+2:"""AC-power, thermal-settle, and Defender-aware wrapper for `saturation-bench-r2b`.
+3:
+4:Reuses all win32 telemetry, PDH sampling, JSON summary validation, and clean-host gating
+5:directly from `scripts/bench_ac.py` without modifying any frozen file.
+6:"""
+7:from __future__ import annotations
+8:
+9:import argparse
+10:import ctypes
+11:from ctypes import wintypes
+12:import json
+13:import math
+14:import os
+15:from pathlib import Path
+16:import subprocess
+17:import sys
+18:import tempfile
+19:
+20:SCRIPTS_DIR = Path(__file__).resolve().parent
+21:if str(SCRIPTS_DIR) not in sys.path:
+22:    sys.path.insert(0, str(SCRIPTS_DIR))
+23:
+24:import bench_ac
+25:
+26:
+27:def _req_bool(obj: dict[str, object], key: str, ctx: str) -> bool:
+28:    if key not in obj or type(obj[key]) is not bool:
+29:        raise ValueError(f"{ctx}.{key} must be bool, got {obj.get(key)!r}")
+30:    return bool(obj[key])
+31:
+32:
+33:def _req_nonneg_int(obj: dict[str, object], key: str, ctx: str) -> int:
+34:    val = obj.get(key)
+35:    if key not in obj or type(val) is not int or val < 0:
+36:        raise ValueError(f"{ctx}.{key} must be non-negative int, got {val!r}")
+37:    return int(val)
+38:
+39:
+40:def _req_finite_float(
+41:    obj: dict[str, object],
+42:    key: str,
+43:    ctx: str,
+44:    *,
+45:    ge: float | None = None,
+46:    gt: float | None = None,
+47:) -> float:
+48:    val = obj.get(key)
+49:    if key not in obj or isinstance(val, bool) or not isinstance(val, (int, float)):
+50:        raise ValueError(f"{ctx}.{key} must be number, got {val!r}")
+51:    try:
+52:        f = float(val)
+53:    except OverflowError as exc:
+54:        raise ValueError(f"{ctx}.{key} overflows IEEE-754 float: {exc}") from exc
+55:    if not math.isfinite(f):
+56:        raise ValueError(f"{ctx}.{key} must be finite, got {val!r}")
+57:    if ge is not None and f < ge:
+58:        raise ValueError(f"{ctx}.{key} must be >= {ge}, got {f}")
+59:    if gt is not None and f <= gt:
+60:        raise ValueError(f"{ctx}.{key} must be > {gt}, got {f}")
+61:    return f
+62:
+63:
+64:_EXPECTED_R2B_BOOL_FLAGS = (
+65:    "enable_intralocus_recomb",
+66:    "p1_interface_mix",
+67:    "p3_mass_action_bed",
+68:    "use_swept_contact_predation",
+69:    "use_non_interpenetrating_birth",
+70:    "use_age_expenditure_senescence",
+71:    "use_stock_dependent_sediment",
+72:    "use_unified_feeding_kernel",
+73:    "use_energetic_germination",
+74:    "disable_optical_relief",
+75:    "use_projected_area_optical",
+76:    "enable_f2_same_layer_par",
+77:    "use_prepaid_stroke_escrow",
+78:    "use_settled_interoception",
+79:    "disable_sh_linear_slip",
+80:    "use_physical_modal_admission",
+81:    "disable_fixed_rollout_candidates",
+82:    "use_funded_target_slew",
+83:)
+84:
+85:
+86:def summarize_r2b_json(payload_path: Path) -> dict[str, object]:
+87:    raw_obj = json.loads(payload_path.read_text(encoding="utf-8"))
+88:    if not isinstance(raw_obj, dict):
+89:        raise ValueError("R2B payload must be a JSON object")
+90:
+91:    if _req_bool(raw_obj, "r2b_enabled_mode", "payload") is not True:
+92:        raise ValueError("payload.r2b_enabled_mode must be True for saturation-bench-r2b")
+93:    raw_passed = _req_bool(raw_obj, "passed", "payload")
+94:    raw_cpu_pass = _req_bool(raw_obj, "cpu_budget_pass", "payload")
+95:    raw_tps_pass = _req_bool(raw_obj, "measured_8thread_tps_pass", "payload")
+96:    xpbd_core_ms = _req_finite_float(raw_obj, "xpbd_core_ms", "payload", gt=0.0)
+97:    xpbd_r2b_pass = _req_bool(raw_obj, "xpbd_r2b_pass", "payload")
+98:
+99:    phases = raw_obj.get("phases")
+100:    if not isinstance(phases, list):
+101:        raise ValueError("payload.phases must be a list")
+102:    xpbd_phases = [p for p in phases if isinstance(p, dict) and p.get("phase") == "xpbd"]
+103:    if len(xpbd_phases) != 1:
+104:        raise ValueError(f"expected single xpbd phase in payload, got {len(xpbd_phases)}")
+105:    xpbd_phase_ms = _req_finite_float(xpbd_phases[0], "measured_core_ms_per_tick", "phases[xpbd]", gt=0.0)
+106:    if abs(xpbd_core_ms - xpbd_phase_ms) > 1e-9:
+107:        raise ValueError(f"xpbd_core_ms={xpbd_core_ms} != phases[xpbd]={xpbd_phase_ms}")
+108:
+109:    eff_flags = raw_obj.get("effective_flags")
+110:    if not isinstance(eff_flags, dict):
+111:        raise ValueError("missing or non-object effective_flags")
+112:    for flag_name in _EXPECTED_R2B_BOOL_FLAGS:
+113:        if _req_bool(eff_flags, flag_name, "effective_flags") is not True:
+114:            raise ValueError(
+115:                f"effective_flags.{flag_name} must be literal True for saturation-bench-r2b"
+116:            )
+117:    p2_eps = _req_finite_float(eff_flags, "p2_spatial_eps", "effective_flags", gt=0.0)
+118:    if abs(p2_eps - 0.15) > 1e-12:
+119:        raise ValueError(f"effective_flags.p2_spatial_eps expected 0.15, got {p2_eps}")
+120:
+121:    diag = raw_obj.get("r2b_work_diagnostics")
+122:    if not isinstance(diag, dict):
+123:        raise ValueError("missing or non-object r2b_work_diagnostics")
+124:    work_closure_ok = _req_bool(diag, "work_closure_ok", "r2b_work_diagnostics")
+125:    diag_hash_ok = _req_bool(diag, "diag_hash_matches_timed", "r2b_work_diagnostics")
+126:    work_audit_active = _req_bool(diag, "work_audit_active", "r2b_work_diagnostics")
+127:    if work_audit_active is not True:
+128:        raise ValueError("r2b_work_diagnostics.work_audit_active must be literal True")
+129:    violations = _req_nonneg_int(diag, "work_closure_violations", "r2b_work_diagnostics")
+130:    unaudited = _req_nonneg_int(diag, "work_unaudited_ticks", "r2b_work_diagnostics")
+131:    nonfinite = _req_nonneg_int(diag, "work_nonfinite_ticks", "r2b_work_diagnostics")
+132:    zero_budget = _req_nonneg_int(diag, "work_zero_budget_ticks", "r2b_work_diagnostics")
+133:    audited_ticks = _req_nonneg_int(diag, "work_audited_ticks", "r2b_work_diagnostics")
+134:    funded_audited = _req_nonneg_int(diag, "work_funded_audited_ticks", "r2b_work_diagnostics")
+135:    peel_only = _req_nonneg_int(diag, "work_peel_only_ticks", "r2b_work_diagnostics")
+136:    quad_hits = _req_nonneg_int(diag, "timed_audited_quad_hits", "r2b_work_diagnostics")
+137:    quad_budget_fb = _req_nonneg_int(diag, "timed_audited_quad_budget_fallbacks", "r2b_work_diagnostics")
+138:    quad_other_fb = _req_nonneg_int(diag, "timed_audited_quad_other_fallbacks", "r2b_work_diagnostics")
+139:    leg_oct_hits = _req_nonneg_int(diag, "timed_audited_leg_oct_hits", "r2b_work_diagnostics")
+140:    leg_budget_fb = _req_nonneg_int(diag, "timed_audited_leg_oct_budget_fallbacks", "r2b_work_diagnostics")
+141:    leg_other_fb = _req_nonneg_int(diag, "timed_audited_leg_oct_other_fallbacks", "r2b_work_diagnostics")
+142:    all_quad_hits = _req_nonneg_int(diag, "audited_quad_hits", "r2b_work_diagnostics")
+143:    all_quad_budget_fb = _req_nonneg_int(diag, "audited_quad_budget_fallbacks", "r2b_work_diagnostics")
+144:    all_quad_other_fb = _req_nonneg_int(diag, "audited_quad_other_fallbacks", "r2b_work_diagnostics")
+145:    all_leg_hits = _req_nonneg_int(diag, "audited_leg_oct_hits", "r2b_work_diagnostics")
+146:    all_leg_budget_fb = _req_nonneg_int(diag, "audited_leg_oct_budget_fallbacks", "r2b_work_diagnostics")
+147:    all_leg_other_fb = _req_nonneg_int(diag, "audited_leg_oct_other_fallbacks", "r2b_work_diagnostics")
+148:    org_bytes = _req_nonneg_int(diag, "size_of_organism_bytes", "r2b_work_diagnostics")
+149:    if org_bytes <= 0:
+150:        raise ValueError(f"r2b_work_diagnostics.size_of_organism_bytes must be > 0, got {org_bytes}")
+151:    max_excess_j = _req_finite_float(diag, "work_max_excess_j", "r2b_work_diagnostics", ge=0.0)
+152:    _req_finite_float(diag, "work_pos_j_sum", "r2b_work_diagnostics", ge=0.0)
+153:    _req_finite_float(diag, "work_debited_j_sum", "r2b_work_diagnostics", ge=0.0)
+154:
+155:    if funded_audited + peel_only > audited_ticks:
+156:        raise ValueError(
+157:            f"inconsistent work_funded_audited_ticks ({funded_audited}) + "
+158:            f"work_peel_only_ticks ({peel_only}) > work_audited_ticks ({audited_ticks})"
+159:        )
+160:    if zero_budget > audited_ticks or nonfinite > audited_ticks:
+161:        raise ValueError(
+162:            f"inconsistent zero_budget ({zero_budget}) or nonfinite ({nonfinite}) > work_audited_ticks ({audited_ticks})"
+163:        )
+164:    if (
+165:        all_quad_hits < quad_hits
+166:        or all_quad_budget_fb < quad_budget_fb
+167:        or all_quad_other_fb < quad_other_fb
+168:        or all_leg_hits < leg_oct_hits
+169:        or all_leg_budget_fb < leg_budget_fb
+170:        or all_leg_other_fb < leg_other_fb
+171:    ):
+172:        raise ValueError("inconsistent whole-run audited SIMD counters < timed-window counters")
+173:
+174:    work_upper_ok = (
+175:        diag_hash_ok
+176:        and violations == 0
+177:        and unaudited == 0
+178:        and nonfinite == 0
+179:        and zero_budget == 0
+180:        and max_excess_j <= 0.0
+181:        and audited_ticks > 0
+182:    )
+183:    if work_closure_ok and not work_upper_ok:
+184:        raise ValueError(
+185:            "inconsistent r2b_work_diagnostics.work_closure_ok=True with failing counters"
+186:        )
+187:
+188:    ctrl_obj = dict(raw_obj)
+189:    ctrl_obj["passed"] = raw_cpu_pass and raw_tps_pass
+190:    fd, tmp_name = tempfile.mkstemp(prefix="_ctrl_check_", suffix=".json", dir=str(payload_path.parent))
+191:    ctrl_path = Path(tmp_name)
+192:    try:
+193:        os.close(fd)
+194:        ctrl_path.write_text(json.dumps(ctrl_obj), encoding="utf-8")
+195:        summary = bench_ac.summarize_json(ctrl_path, "saturation-bench")
+196:    finally:
+197:        ctrl_path.unlink(missing_ok=True)
+198:
+199:    ctrl_passed = _req_bool(summary, "passed", "ctrl_summary")
+200:    exp_raw_passed = ctrl_passed and work_closure_ok
+201:    if raw_passed is not exp_raw_passed:
+202:        raise ValueError(
+203:            f"inconsistent R2B passed={raw_passed!r} vs expected {exp_raw_passed!r} "
+204:            f"(ctrl_passed={ctrl_passed!r}, work_closure_ok={work_closure_ok!r})"
+205:        )
+206:
+207:    meas_8t = _req_finite_float(raw_obj, "measured_8thread_saturated_tps", "payload", gt=0.0)
+208:    meas_tot = _req_finite_float(raw_obj, "measured_total_core_ms_per_tick", "payload", gt=0.0)
+209:    exp_xpbd_r2b = (
+210:        ctrl_passed
+211:        and meas_8t >= 400.0
+212:        and xpbd_core_ms <= 10.12
+213:        and meas_tot <= bench_ac.FROZEN_TOTAL_BUDGET_MS
+214:        and work_closure_ok
+215:        and quad_hits > 0
+216:        and leg_oct_hits > 0
+217:    )
+218:    if xpbd_r2b_pass is not exp_xpbd_r2b:
+219:        raise ValueError(
+220:            f"inconsistent xpbd_r2b_pass={xpbd_r2b_pass!r} vs expected {exp_xpbd_r2b!r}"
+221:        )
+222:
+223:    summary["passed"] = raw_passed
+224:    summary["payload_sha256"] = bench_ac.sha256_file(payload_path)
+225:    summary["xpbd_core_ms"] = xpbd_core_ms
+226:    summary["xpbd_r2b_pass"] = xpbd_r2b_pass
+227:    summary["r2b_work_diagnostics"] = diag
+228:    return summary
+229:
+230:
+231:def main() -> int:
+232:    parser = argparse.ArgumentParser(description="Clean AC/Defender-aware R2B enabled benchmark runner")
+233:    parser.add_argument("--exe", default=str(bench_ac.ROOT / "target" / "release" / "verification.exe"))
+234:    parser.add_argument("--out", required=True, help="Output JSON file path for R2B performance.json")
+235:    parser.add_argument("--settle", type=float, default=0.0, help="Initial thermal settle seconds before attempt 1")
+236:    parser.add_argument("--retry-settle", type=float, default=30.0, help="Settle seconds before retry after contention")
+237:    parser.add_argument("--max-wait", type=float, default=180.0, help="Max seconds to wait for MsMpEng to settle per attempt")
+238:    parser.add_argument("--defender-max", type=float, default=5.0, help="Max MsMpEng CPU%% considered uncontended")
+239:    parser.add_argument("--utility-max", type=float, default=5.0, help="Max total %% Processor Utility considered uncontended")
+240:    parser.add_argument("--bg-cpu-max", type=float, default=5.0, help="Max concurrent background CPU%% during child run")
+241:    parser.add_argument("--min-perf-pct", type=float, default=80.0, help="Min %% Processor Performance required")
+242:    parser.add_argument("--retries", type=int, default=2, help="Retries if POST contention exceeds thresholds")
+243:    parser.add_argument("--no-warm", action="store_true", help="Skip `--help` pre-warm invocation")
+244:    parser.add_argument("--allow-battery", action="store_true", help="Allow running on battery power")
+245:    args = parser.parse_args()
+246:
+247:    allow_battery = args.allow_battery or os.environ.get("GENESIS_ALLOW_BATTERY") == "1"
+248:    exe = Path(os.path.abspath(args.exe))
+249:    if not exe.is_file():
+250:        print(f"ERROR: executable not found: {exe}", file=sys.stderr)
+251:        return 1
+252:    out_path = Path(os.path.abspath(args.out))
+253:    if out_path.is_dir():
+254:        print(f"ERROR: --out path is a directory: {out_path}", file=sys.stderr)
+255:        return 1
+256:    out_path.parent.mkdir(parents=True, exist_ok=True)
+257:
+258:    if not args.no_warm:
+259:        bench_ac.warm_binary_for_scanner(exe)
+260:
+261:    total_attempts = 1 + max(0, args.retries)
+262:    attempts_log: list[dict[str, object]] = []
+263:    telemetry_base: dict[str, object] = {
+264:        "exe": str(exe),
+265:        "exe_sha256": bench_ac.sha256_file(exe),
+266:        "out": str(out_path),
+267:        "args": {
+268:            "mode": "saturation-bench-r2b",
+269:            "settle": args.settle,
+270:            "retry_settle": args.retry_settle,
+271:            "max_wait": args.max_wait,
+272:            "defender_max": args.defender_max,
+273:            "utility_max": args.utility_max,
+274:            "bg_cpu_max": args.bg_cpu_max,
+275:            "min_perf_pct": args.min_perf_pct,
+276:            "retries": args.retries,
+277:            "no_warm": args.no_warm,
+278:            "allow_battery": allow_battery,
+279:        },
+280:        "attempts": attempts_log,
+281:    }
+282:
+283:    for attempt in range(1, total_attempts + 1):
+284:        settle_s = args.settle if attempt == 1 else args.retry_settle
+285:        pre_ac, pre_def, pre_util, pre_perf, pre_freq, wait_rc = bench_ac.wait_for_quiet_ac(
+286:            min_settle_s=settle_s,
+287:            max_wait_s=max(settle_s, args.max_wait),
+288:            defender_max_pct=args.defender_max,
+289:            utility_max_pct=args.utility_max,
+290:            min_perf_pct=args.min_perf_pct,
+291:            allow_battery=allow_battery,
+292:        )
+293:        attempt_rec: dict[str, object] = {
+294:            "attempt": attempt,
+295:            "utc_start": bench_ac._utc_iso(),
+296:            "pre": {
+297:                "ac_line_status": pre_ac,
+298:                "msmpeng_cpu_pct": pre_def,
+299:                "processor_utility_pct": pre_util,
+300:                "processor_perf_pct": pre_perf,
+301:                "processor_freq_mhz": pre_freq,
+302:                "wait_rc": wait_rc,
+303:            },
+304:        }
+305:        attempts_log.append(attempt_rec)
+306:        print(
+307:            f"ATTEMPT {attempt}/{total_attempts} PRE: "
+308:            f"ACLineStatus={pre_ac} MsMpEng={pre_def:.2f}% Utility={pre_util:.2f}% "
+309:            f"Perf={pre_perf:.2f}% Freq={pre_freq:.0f}MHz",
+310:            flush=True,
+311:        )
+312:        if wait_rc == 3:
+313:            bench_ac.write_telemetry_sidecar(out_path, {**telemetry_base, "final_verdict": "BATTERY_DETECTED", "exit_code": 3})
+314:            return 3
+315:        if wait_rc == 4:
+316:            bench_ac.write_telemetry_sidecar(out_path, {**telemetry_base, "final_verdict": "PRE_CONTENDED_TIMEOUT", "exit_code": 4})
+317:            return 4
+318:
+319:        with tempfile.TemporaryDirectory(prefix=f".{out_path.stem}_a{attempt}_", dir=str(out_path.parent)) as child_dir:
+320:            tmp_path = Path(child_dir) / "stdout.json"
+321:            win32_ok = bench_ac._ensure_win32()
+322:            cur_proc = bench_ac._K32.GetCurrentProcess() if win32_ok else None
+323:            sys0 = bench_ac.read_system_times() if win32_ok else None
+324:            wrap0 = bench_ac.read_process_cpu_100ns(cur_proc) if win32_ok else -1
+325:            child_cpu = -1
+326:            in_run_perf_samples: list[float] = []
+327:            in_run_def_samples: list[float] = []
+328:            in_run_util_samples: list[float] = []
+329:            with tmp_path.open("wb") as fh:
+330:                with subprocess.Popen(
+331:                    [str(exe), "--out", str(child_dir), "saturation-bench-r2b"],
+332:                    cwd=str(bench_ac.ROOT),
+333:                    stdout=fh,
+334:                ) as proc:
+335:                    child_handle = int(proc._handle) if win32_ok and getattr(proc, "_handle", None) is not None else None
+336:                    in_run_sess = None
+337:                    if win32_ok:
+338:                        try:
+339:                            in_run_sess = bench_ac._PdhSession()
+340:                            if not in_run_sess.collect():
+341:                                in_run_sess.close()
+342:                                in_run_sess = None
+343:                        except Exception:
+344:                            in_run_sess = None
+345:
+346:                    def _sample_in_run() -> None:
+347:                        if in_run_sess is None:
+348:                            return
+349:                        try:
+350:                            if in_run_sess.collect():
+351:                                d_in, u_in, p_in, _f = in_run_sess.read_values()
+352:                                if math.isfinite(d_in) and d_in >= 0.0:
+353:                                    in_run_def_samples.append(float(d_in))
+354:                                if math.isfinite(u_in) and u_in >= 0.0:
+355:                                    in_run_util_samples.append(float(u_in))
+356:                                if math.isfinite(p_in) and p_in >= 0.0:
+357:                                    in_run_perf_samples.append(float(p_in))
+358:                        except Exception:
+359:                            pass
+360:
+361:                    try:
+362:                        while True:
+363:                            try:
+364:                                child_rc = proc.wait(timeout=0.2)
+365:                                if not in_run_perf_samples:
+366:                                    _sample_in_run()
+367:                                break
+368:                            except subprocess.TimeoutExpired:
+369:                                _sample_in_run()
+370:                    finally:
+371:                        if in_run_sess is not None:
+372:                            in_run_sess.close()
+373:                    if win32_ok:
+374:                        sys1 = bench_ac.read_system_times()
+375:                        wrap1 = bench_ac.read_process_cpu_100ns(cur_proc)
+376:                        if child_handle is not None:
+377:                            child_cpu = bench_ac.read_process_cpu_100ns(wintypes.HANDLE(child_handle))
+378:            if not win32_ok:
+379:                bg_cpu_pct = 0.0
+380:            elif sys0 is not None and sys1 is not None and wrap0 >= 0 and wrap1 >= 0 and child_cpu >= 0:
+381:                d_total = (sys1[1] - sys0[1]) + (sys1[2] - sys0[2])
+382:                d_busy = d_total - (sys1[0] - sys0[0])
+383:                d_wrap = max(0, wrap1 - wrap0)
+384:                d_bg = max(0, d_busy - child_cpu - d_wrap)
+385:                bg_cpu_pct = (100.0 * d_bg / d_total) if d_total > 0 else -1.0
+386:            else:
+387:                bg_cpu_pct = -1.0
+388:
+389:            payload_path = Path(child_dir) / "performance.json"
+390:            post_ac, post_windows = bench_ac.sample_post_telemetry_settled(1.0, 1.0)
+391:            in_run_perf_min = min(in_run_perf_samples) if in_run_perf_samples else -1.0
+392:            in_run_perf_mean = (
+393:                (sum(in_run_perf_samples) / len(in_run_perf_samples))
+394:                if in_run_perf_samples
+395:                else -1.0
+396:            )
+397:            in_run_def_max = max(in_run_def_samples) if in_run_def_samples else -1.0
+398:            in_run_def_mean = (
+399:                (sum(in_run_def_samples) / len(in_run_def_samples))
+400:                if in_run_def_samples
+401:                else -1.0
+402:            )
+403:            in_run_util_mean = (
+404:                (sum(in_run_util_samples) / len(in_run_util_samples))
+405:                if in_run_util_samples
+406:                else -1.0
+407:            )
+408:            in_run_str = (
+409:                f"InRunPerf(n={len(in_run_perf_samples)}, min={in_run_perf_min:.2f}%, mean={in_run_perf_mean:.2f}%) "
+410:                f"InRunDef(n={len(in_run_def_samples)}, max={in_run_def_max:.2f}%)"
+411:                if (in_run_perf_samples or in_run_def_samples)
+412:                else "InRunPerf(n=0) InRunDef(n=0)"
+413:            )
+414:            attempt_rec["child_rc"] = child_rc
+415:            attempt_rec["bg_cpu_pct"] = bg_cpu_pct
+416:            attempt_rec["in_run_perf"] = {
+417:                "count": len(in_run_perf_samples),
+418:                "min": in_run_perf_min,
+419:                "mean": in_run_perf_mean,
+420:            }
+421:            attempt_rec["in_run_def"] = {
+422:                "count": len(in_run_def_samples),
+423:                "max": in_run_def_max,
+424:                "mean": in_run_def_mean,
+425:            }
+426:            attempt_rec["in_run_util"] = {
+427:                "count": len(in_run_util_samples),
+428:                "mean": in_run_util_mean,
+429:            }
+430:            attempt_rec["post_ac"] = post_ac
+431:            attempt_rec["post_windows"] = post_windows
+432:            print(
+433:                f"ATTEMPT {attempt}/{total_attempts} POST: "
+434:                f"rc={child_rc} bytes={payload_path.stat().st_size} "
+435:                f"ACLineStatus={post_ac} BgCPU={bg_cpu_pct:.2f}% {in_run_str}",
+436:                flush=True,
+437:            )
+438:            if child_rc != 0:
+439:                bench_ac.write_telemetry_sidecar(out_path, {**telemetry_base, "final_verdict": "CHILD_FAILED", "exit_code": child_rc})
+440:                return child_rc
+441:            if post_ac == 0 and not allow_battery:
+442:                bench_ac.write_telemetry_sidecar(out_path, {**telemetry_base, "final_verdict": "BATTERY_TRANSITION_DURING_RUN", "exit_code": 3})
+443:                return 3
+444:
+445:            try:
+446:                summary = summarize_r2b_json(payload_path)
+447:            except (json.JSONDecodeError, UnicodeDecodeError, ValueError, KeyError, TypeError, OverflowError) as exc:
+448:                attempt_rec["outcome"] = "INVALID_JSON"
+449:                attempt_rec["error"] = str(exc)
+450:                print(f"ERROR: invalid R2B JSON output: {exc}", file=sys.stderr, flush=True)
+451:                bench_ac.write_telemetry_sidecar(
+452:                    out_path,
+453:                    {**telemetry_base, "final_verdict": "INVALID_JSON", "exit_code": 1},
+454:                )
+455:                return 1
+456:            attempt_rec["payload_sha256"] = summary.get("payload_sha256")
+457:            attempt_rec["summary"] = summary
+458:            print(f"ATTEMPT {attempt}/{total_attempts} SUMMARY: {json.dumps(summary)}", flush=True)
+459:
+460:            post_ac_ok = bench_ac.ac_is_ok(post_ac, allow_battery)
+461:            post_bg_ok = bench_ac.bg_cpu_is_ok(bg_cpu_pct, args.bg_cpu_max)
+462:            have_two_windows = len(post_windows) == 2
+463:            post_def_ok = have_two_windows and all(bench_ac.defender_is_ok(float(w["def"]), args.defender_max) for w in post_windows)
+464:            post_util_ok = have_two_windows and all(bench_ac.utility_is_ok(float(w["util"]), args.utility_max) for w in post_windows)
+465:            post_perf_ok = have_two_windows and all(bench_ac.perf_is_ok(float(w["perf"]), args.min_perf_pct, float(w["util"])) for w in post_windows)
+466:            in_run_perf_ok = (not win32_ok) or args.min_perf_pct <= 0.0 or (len(in_run_perf_samples) > 0 and in_run_perf_mean >= args.min_perf_pct)
+467:            in_run_def_ok = (not win32_ok) or args.defender_max <= 0.0 or (len(in_run_def_samples) > 0 and bench_ac.defender_is_ok(in_run_def_max, args.defender_max))
+468:            attempt_rec["checks"] = {
+469:                "post_ac_ok": post_ac_ok,
+470:                "post_bg_ok": post_bg_ok,
+471:                "have_two_windows": have_two_windows,
+472:                "post_def_ok": post_def_ok,
+473:                "post_util_ok": post_util_ok,
+474:                "post_perf_ok": post_perf_ok,
+475:                "in_run_perf_ok": in_run_perf_ok,
+476:                "in_run_def_ok": in_run_def_ok,
+477:            }
+478:            if post_ac_ok and post_bg_ok and post_def_ok and post_util_ok and post_perf_ok and in_run_perf_ok and in_run_def_ok:
+479:                payload_path.replace(out_path)
+480:                diag = summary.get("r2b_work_diagnostics") or {}
+481:                work_ok = (
+482:                    diag.get("work_audit_active") is True
+483:                    and diag.get("work_closure_ok") is True
+484:                    and diag.get("diag_hash_matches_timed") is True
+485:                    and diag.get("work_closure_violations") == 0
+486:                    and diag.get("work_unaudited_ticks") == 0
+487:                    and diag.get("work_nonfinite_ticks") == 0
+488:                    and diag.get("work_zero_budget_ticks") == 0
+489:                    and float(diag.get("work_max_excess_j", 1.0)) <= 0.0
+490:                    and diag.get("work_audited_ticks", 0) > 0
+491:                    and diag.get("timed_audited_quad_hits", 0) > 0
+492:                    and diag.get("timed_audited_leg_oct_hits", 0) > 0
+493:                )
+494:                bench_ok = (
+495:                    summary.get("passed") is True
+496:                    and summary.get("cpu_budget_pass") is True
+497:                    and summary.get("measured_8thread_tps_pass") is True
+498:                    and summary.get("xpbd_r2b_pass") is True
+499:                    and work_ok
+500:                    and summary.get("observed_all_phases") is True
+501:                    and summary.get("seeded_viral_strains_ok") is True
+502:                    and summary.get("geo_l2_weather_refreshed") is True
+503:                    and summary.get("workload_hashes_match") is True
+504:                    and summary.get("world_audit_passed") is True
+505:                    and float(summary.get("measured_8thread_saturated_tps") or 0.0) >= bench_ac.FROZEN_TPS_MIN
+506:                    and float(summary.get("wall_derived_total_core_ms") or float("inf")) <= bench_ac.FROZEN_TOTAL_BUDGET_MS
+507:                )
+508:                verdict = "CLEAN_OK" if bench_ok else "BENCH_GATE_FAILED"
+509:                rc = 0 if bench_ok else 5
+510:                attempt_rec["outcome"] = verdict
+511:                attempt_rec["reasons"] = []
+512:                print(f"{verdict}: wrote {out_path}", flush=True)
+513:                bench_ac.write_telemetry_sidecar(out_path, {**telemetry_base, "payload_sha256": summary.get("payload_sha256"), "final_verdict": verdict, "exit_code": rc})
+514:                return rc
+515:
+516:            contended_path = bench_ac.save_unique_contended(payload_path, out_path, attempt)
+517:            attempt_rec["outcome"] = "POST_CONTENDED"
+518:            attempt_rec["contended_path"] = str(contended_path)
+519:            print(f"POST_CONTENDED, saved {contended_path}", flush=True)
+520:
+521:    print("EXHAUSTED_RETRIES_CONTENDED", flush=True)
+522:    bench_ac.write_telemetry_sidecar(out_path, {**telemetry_base, "final_verdict": "EXHAUSTED_RETRIES_CONTENDED", "exit_code": 4})
+523:    return 4
+524:
+525:
+526:if __name__ == "__main__":
+527:    raise SystemExit(main())
+
+ succeeded in 68ms:
+1:import json
+2:import shutil
+3:import sys
+4:import tempfile
+5:from pathlib import Path
+6:from unittest import mock
+7:
+8:ROOT = Path(r"C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution")
+9:sys.path.insert(0, str(ROOT / "scripts"))
+10:
+11:import bench_ac
+12:import bench_ac_r2b
+13:
+14:
+15:def build_passing_timing_template() -> dict:
+16:    ctrl = json.loads((ROOT / "artifacts" / "performance.json").read_text(encoding="utf-8"))
+17:    r2b = json.loads((ROOT / "scratch" / "wave2b2_fix" / "performance_r2b.json").read_text(encoding="utf-8"))
+18:    xpbd_ms = [p["measured_core_ms_per_tick"] for p in ctrl["phases"] if p["phase"] == "xpbd"][0]
+19:    payload = dict(ctrl)
+20:    payload["r2b_enabled_mode"] = True
+21:    payload["effective_flags"] = dict(r2b["effective_flags"])
+22:    payload["xpbd_core_ms"] = xpbd_ms
+23:    payload["xpbd_r2b_pass"] = True
+24:    payload["r2b_work_diagnostics"] = dict(r2b["r2b_work_diagnostics"])
+25:    assert xpbd_ms <= 10.12, f"Expected passing xpbd <= 10.12 ms, got {xpbd_ms}"
+26:    assert payload["measured_8thread_saturated_tps"] >= 400.0
+27:    assert payload["cpu_budget_pass"] is True
+28:    assert payload["measured_8thread_tps_pass"] is True
+29:    return payload
+30:
+31:
+32:def run_case(name: str, payload: dict) -> tuple[int, Path, Path]:
+33:    tmp_dir = Path(tempfile.mkdtemp(prefix=f"test_r2b_{name}_", dir=str(ROOT / "scratch" / "wave2b2_fix")))
+34:    out_path = tmp_dir / "performance_r2b.json"
+35:    telem_path = tmp_dir / "performance_r2b.json.telemetry.json"
+36:    fake_exe = ROOT / "target" / "release" / "verification.exe"
+37:
+38:    class FakeProc:
+39:        def __init__(self, cmd, cwd=None, stdout=None):
+40:            child_dir = Path(cmd[cmd.index("--out") + 1])
+41:            (child_dir / "performance.json").write_text(json.dumps(payload), encoding="utf-8")
+42:
+43:        def __enter__(self):
+44:            return self
+45:
+46:        def __exit__(self, exc_type, exc, tb):
+47:            return False
+48:
+49:        def wait(self, timeout=None):
+50:            return 0
+51:
+52:    clean_windows = [
+53:        {"rel_start": 1.0, "rel_end": 2.0, "utc_start": "t0", "utc_end": "t1", "def": 0.0, "util": 1.0, "perf": 120.0, "freq": 2900.0},
+54:        {"rel_start": 2.0, "rel_end": 3.0, "utc_start": "t1", "utc_end": "t2", "def": 0.0, "util": 1.0, "perf": 120.0, "freq": 2900.0},
+55:    ]
+56:
+57:    argv = [
+58:        "bench_ac_r2b.py",
+59:        "--exe", str(fake_exe),
+60:        "--out", str(out_path),
+61:        "--settle", "0",
+62:        "--retries", "0",
+63:        "--no-warm",
+64:    ]
+65:    with (
+66:        mock.patch.object(sys, "argv", argv),
+67:        mock.patch.object(bench_ac, "_ensure_win32", return_value=False),
+68:        mock.patch.object(bench_ac, "wait_for_quiet_ac", return_value=(1, 0.0, 1.0, 100.0, 2900.0, 0)),
+69:        mock.patch.object(bench_ac, "sample_post_telemetry_settled", return_value=(1, clean_windows)),
+70:        mock.patch.object(bench_ac_r2b.subprocess, "Popen", side_effect=FakeProc),
+71:    ):
+72:        rc = bench_ac_r2b.main()
+73:    return rc, out_path, telem_path
+74:
+75:
+76:def main() -> int:
+77:    # Case A: Sol R3 repro (timing passes, work_closure_violations=1) -> must save payload + sidecar and return 5!
+78:    p_a = build_passing_timing_template()
+79:    p_a["r2b_work_diagnostics"]["work_closure_violations"] = 1
+80:    p_a["r2b_work_diagnostics"]["work_closure_ok"] = False
+81:    p_a["xpbd_r2b_pass"] = False
+82:    p_a["passed"] = False
+83:    rc_a, out_a, tel_a = run_case("case_a_work_fail", p_a)
+84:    assert rc_a == 5, f"Case A expected rc=5, got {rc_a}"
+85:    assert out_a.is_file() and tel_a.is_file(), "Case A must save both payload and telemetry sidecar"
+86:    t_a = json.loads(tel_a.read_text(encoding="utf-8"))
+87:    assert t_a["final_verdict"] == "BENCH_GATE_FAILED"
+88:    assert t_a["exit_code"] == 5
+89:    assert t_a["payload_sha256"] == bench_ac.sha256_file(out_a)
+90:    assert t_a["attempts"][-1]["summary"]["passed"] is False
+91:    print("CASE_A_OK: timing=pass, work_closure_violations=1 -> rc=5, BENCH_GATE_FAILED, evidence saved")
+92:
+93:    # Case B: Tampered work_closure_ok=True despite violations=1 -> must reject as INVALID_JSON (rc=1)
+94:    p_b = build_passing_timing_template()
+95:    p_b["r2b_work_diagnostics"]["work_closure_violations"] = 1
+96:    p_b["r2b_work_diagnostics"]["work_closure_ok"] = True
+97:    p_b["xpbd_r2b_pass"] = True
+98:    p_b["passed"] = True
+99:    rc_b, out_b, tel_b = run_case("case_b_tamper_work_ok", p_b)
+100:    assert rc_b == 1, f"Case B expected rc=1, got {rc_b}"
+101:    assert not out_b.exists(), "Case B must not promote invalid payload"
+102:    t_b = json.loads(tel_b.read_text(encoding="utf-8"))
+103:    assert t_b["final_verdict"] == "INVALID_JSON"
+104:    print("CASE_B_OK: tampered work_closure_ok=True with violations=1 -> rc=1, INVALID_JSON")
+105:
+106:    # Case C: Tampered passed=True despite work_closure_ok=False -> must reject as INVALID_JSON (rc=1)
+107:    p_c = build_passing_timing_template()
+108:    p_c["r2b_work_diagnostics"]["work_closure_violations"] = 1
+109:    p_c["r2b_work_diagnostics"]["work_closure_ok"] = False
+110:    p_c["xpbd_r2b_pass"] = False
+111:    p_c["passed"] = True
+112:    rc_c, out_c, tel_c = run_case("case_c_tamper_passed", p_c)
+113:    assert rc_c == 1, f"Case C expected rc=1, got {rc_c}"
+114:    assert not out_c.exists(), "Case C must not promote invalid payload"
+115:    t_c = json.loads(tel_c.read_text(encoding="utf-8"))
+116:    assert t_c["final_verdict"] == "INVALID_JSON"
+117:    print("CASE_C_OK: tampered passed=True with work_closure_ok=False -> rc=1, INVALID_JSON")
+118:
+119:    # Case D: Clean pass (timing passes and work_closure_ok=True) -> must return 0, CLEAN_OK
+120:    p_d = build_passing_timing_template()
+121:    rc_d, out_d, tel_d = run_case("case_d_clean_pass", p_d)
+122:    assert rc_d == 0, f"Case D expected rc=0, got {rc_d}"
+123:    assert out_d.is_file() and tel_d.is_file()
+124:    t_d = json.loads(tel_d.read_text(encoding="utf-8"))
+125:    assert t_d["final_verdict"] == "CLEAN_OK"
+126:    assert t_d["exit_code"] == 0
+127:    assert t_d["payload_sha256"] == bench_ac.sha256_file(out_d)
+128:    print("CASE_D_OK: timing=pass, work_closure_ok=True -> rc=0, CLEAN_OK, evidence saved")
+129:
+130:    # Case E: work_audit_active=False with effective_flags.use_funded_target_slew=False -> INVALID_JSON (rc=1)
+131:    p_e = build_passing_timing_template()
+132:    p_e["r2b_work_diagnostics"]["work_audit_active"] = False
+133:    p_e["effective_flags"]["use_funded_target_slew"] = False
+134:    rc_e, out_e, tel_e = run_case("case_e_inactive_audit_false", p_e)
+135:    assert rc_e == 1 and not out_e.exists()
+136:    assert json.loads(tel_e.read_text(encoding="utf-8"))["final_verdict"] == "INVALID_JSON"
+137:    print("CASE_E_OK: work_audit_active=False + use_funded_target_slew=False -> rc=1, INVALID_JSON")
+138:
+139:    # Case F: work_audit_active=False with effective_flags.use_funded_target_slew=None -> INVALID_JSON (rc=1)
+140:    p_f = build_passing_timing_template()
+141:    p_f["r2b_work_diagnostics"]["work_audit_active"] = False
+142:    p_f["effective_flags"]["use_funded_target_slew"] = None
+143:    rc_f, out_f, tel_f = run_case("case_f_inactive_audit_null", p_f)
+144:    assert rc_f == 1 and not out_f.exists()
+145:    assert json.loads(tel_f.read_text(encoding="utf-8"))["final_verdict"] == "INVALID_JSON"
+146:    print("CASE_F_OK: work_audit_active=False + use_funded_target_slew=None -> rc=1, INVALID_JSON")
+147:
+148:    # Case G: missing work_pos_j_sum -> INVALID_JSON (rc=1)
+149:    p_g = build_passing_timing_template()
+150:    del p_g["r2b_work_diagnostics"]["work_pos_j_sum"]
+151:    rc_g, out_g, tel_g = run_case("case_g_missing_pos_sum", p_g)
+152:    assert rc_g == 1 and not out_g.exists()
+153:    assert json.loads(tel_g.read_text(encoding="utf-8"))["final_verdict"] == "INVALID_JSON"
+154:    print("CASE_G_OK: missing work_pos_j_sum -> rc=1, INVALID_JSON")
+155:
+156:    # Case H: work_debited_j_sum=True -> INVALID_JSON (rc=1)
+157:    p_h = build_passing_timing_template()
+158:    p_h["r2b_work_diagnostics"]["work_debited_j_sum"] = True
+159:    rc_h, out_h, tel_h = run_case("case_h_bool_debited", p_h)
+160:    assert rc_h == 1 and not out_h.exists()
+161:    assert json.loads(tel_h.read_text(encoding="utf-8"))["final_verdict"] == "INVALID_JSON"
+162:    print("CASE_H_OK: work_debited_j_sum=True -> rc=1, INVALID_JSON")
+163:
+164:    # Case I: work_funded_audited_ticks > work_audited_ticks -> INVALID_JSON (rc=1)
+165:    p_i = build_passing_timing_template()
+166:    p_i["r2b_work_diagnostics"]["work_funded_audited_ticks"] = p_i["r2b_work_diagnostics"]["work_audited_ticks"] + 1
+167:    rc_i, out_i, tel_i = run_case("case_i_funded_gt_audited", p_i)
+168:    assert rc_i == 1 and not out_i.exists()
+169:    assert json.loads(tel_i.read_text(encoding="utf-8"))["final_verdict"] == "INVALID_JSON"
+170:    print("CASE_I_OK: work_funded_audited_ticks > work_audited_ticks -> rc=1, INVALID_JSON")
+171:
+172:    # Case J: JSON integer 10**400 in work_max_excess_j -> INVALID_JSON (rc=1) with sidecar saved
+173:    p_j = build_passing_timing_template()
+174:    p_j["r2b_work_diagnostics"]["work_max_excess_j"] = 10**400
+175:    rc_j, out_j, tel_j = run_case("case_j_overflow", p_j)
+176:    assert rc_j == 1 and not out_j.exists() and tel_j.is_file()
+177:    assert json.loads(tel_j.read_text(encoding="utf-8"))["final_verdict"] == "INVALID_JSON"
+178:    print("CASE_J_OK: 10**400 overflow in work_max_excess_j -> rc=1, INVALID_JSON, sidecar saved")
+179:
+180:    for d in (
+181:        out_a.parent, out_b.parent, out_c.parent, out_d.parent,
+182:        out_e.parent, out_f.parent, out_g.parent, out_h.parent, out_i.parent, out_j.parent,
+183:    ):
+184:        shutil.rmtree(d, ignore_errors=True)
+185:    return 0
+186:
+187:
+188:if __name__ == "__main__":
+189:    raise SystemExit(main())
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=8922 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+ATTEMPT 1/1 SUMMARY: {"measured_8thread_saturated_tps": 404.5131021161724, "measured_8thread_tps_pass": true, "host_parallel_saturated_tps": 437.25523954755016, "saturated_ref_8core_tps": 595.3119994316904, "wall_core_ms_per_tick": 13.484371874999999, "live_evolved_ticks_per_second": 2609.3510643919485, "max_phase_overrun_factor": 1.25211640625, "observed_all_phases": true, "seeded_viral_strains_ok": true, "geo_l2_weather_refreshed": true, "workload_hashes_match": true, "world_audit_passed": true, "cpu_budget_pass": true, "passed": false, "wall_derived_8thread_tps": 404.5131021161724, "wall_derived_total_core_ms": 13.484442447090148, "recomp_total_core_ms": 13.438331509590151, "eff_total_core_ms": 13.484442447090148, "eff_ref_8core_tps": 593.2762909100736, "payload_sha256": "83d2ee684bc68b5efbe6927649fa3cf1874050e8291388ed2adea06910e59a24", "xpbd_core_ms": 10.01693125, "xpbd_r2b_pass": false, "r2b_work_diagnostics": {"audited_leg_oct_budget_fallbacks": 2551, "audited_leg_oct_hits": 18360, "audited_leg_oct_other_fallbacks": 0, "audited_quad_budget_fallbacks": 0, "audited_quad_hits": 23857, "audited_quad_other_fallbacks": 1, "diag_hash_matches_timed": true, "size_of_organism_bytes": 1448, "timed_audited_leg_oct_budget_fallbacks": 2551, "timed_audited_leg_oct_hits": 18360, "timed_audited_leg_oct_other_fallbacks": 0, "timed_audited_quad_budget_fallbacks": 0, "timed_audited_quad_hits": 23857, "timed_audited_quad_other_fallbacks": 1, "work_audit_active": true, "work_audited_ticks": 215405, "work_closure_ok": false, "work_closure_violations": 1, "work_debited_j_sum": 40.13389576579293, "work_funded_audited_ticks": 42109, "work_max_excess_j": 0.0, "work_nonfinite_ticks": 0, "work_peel_only_ticks": 0, "work_pos_j_sum": 2.1077456847735783, "work_unaudited_ticks": 0, "work_zero_budget_ticks": 0}}
+BENCH_GATE_FAILED: wrote C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix\test_r2b_case_a_work_fail_sgvmfe50\performance_r2b.json
+CASE_A_OK: timing=pass, work_closure_violations=1 -> rc=5, BENCH_GATE_FAILED, evidence saved
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=8919 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+python.exe : ERROR: invalid R2B JSON output: inconsistent r2b_work_diagnostics.work_closure_ok=True with failing counte
+rs
+At C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix\run_wrapper_verify.ps1:49 char:1
++ & python 'scratch\wave2b2_fix\test_r2b_wrapper.py' 2>&1 | Tee-Object  ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (ERROR: invalid ...ailing counters:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+CASE_B_OK: tampered work_closure_ok=True with violations=1 -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=8921 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+ERROR: invalid R2B JSON output: inconsistent R2B passed=True vs expected False (ctrl_passed=True, work_closure_ok=False
+)
+CASE_C_OK: tampered passed=True with work_closure_ok=False -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=8919 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+ATTEMPT 1/1 SUMMARY: {"measured_8thread_saturated_tps": 404.5131021161724, "measured_8thread_tps_pass": true, "host_parallel_saturated_tps": 437.25523954755016, "saturated_ref_8core_tps": 595.3119994316904, "wall_core_ms_per_tick": 13.484371874999999, "live_evolved_ticks_per_second": 2609.3510643919485, "max_phase_overrun_factor": 1.25211640625, "observed_all_phases": true, "seeded_viral_strains_ok": true, "geo_l2_weather_refreshed": true, "workload_hashes_match": true, "world_audit_passed": true, "cpu_budget_pass": true, "passed": true, "wall_derived_8thread_tps": 404.5131021161724, "wall_derived_total_core_ms": 13.484442447090148, "recomp_total_core_ms": 13.438331509590151, "eff_total_core_ms": 13.484442447090148, "eff_ref_8core_tps": 593.2762909100736, "payload_sha256": "e55c1f25b452a2047a5c4b500ece409cf6deeec65de1f6e76fe6473110d2ea1c", "xpbd_core_ms": 10.01693125, "xpbd_r2b_pass": true, "r2b_work_diagnostics": {"audited_leg_oct_budget_fallbacks": 2551, "audited_leg_oct_hits": 18360, "audited_leg_oct_other_fallbacks": 0, "audited_quad_budget_fallbacks": 0, "audited_quad_hits": 23857, "audited_quad_other_fallbacks": 1, "diag_hash_matches_timed": true, "size_of_organism_bytes": 1448, "timed_audited_leg_oct_budget_fallbacks": 2551, "timed_audited_leg_oct_hits": 18360, "timed_audited_leg_oct_other_fallbacks": 0, "timed_audited_quad_budget_fallbacks": 0, "timed_audited_quad_hits": 23857, "timed_audited_quad_other_fallbacks": 1, "work_audit_active": true, "work_audited_ticks": 215405, "work_closure_ok": true, "work_closure_violations": 0, "work_debited_j_sum": 40.13389576579293, "work_funded_audited_ticks": 42109, "work_max_excess_j": 0.0, "work_nonfinite_ticks": 0, "work_peel_only_ticks": 0, "work_pos_j_sum": 2.1077456847735783, "work_unaudited_ticks": 0, "work_zero_budget_ticks": 0}}
+CLEAN_OK: wrote C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix\test_r2b_case_d_clean_pass_icq2m6kj\performance_r2b.json
+CASE_D_OK: timing=pass, work_closure_ok=True -> rc=0, CLEAN_OK, evidence saved
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=8921 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+ERROR: invalid R2B JSON output: effective_flags.use_funded_target_slew must be literal True for saturation-bench-r2b
+CASE_E_OK: work_audit_active=False + use_funded_target_slew=False -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=8920 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+ERROR: invalid R2B JSON output: effective_flags.use_funded_target_slew must be bool, got None
+CASE_F_OK: work_audit_active=False + use_funded_target_slew=None -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=8881 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+ERROR: invalid R2B JSON output: r2b_work_diagnostics.work_pos_j_sum must be number, got None
+CASE_G_OK: missing work_pos_j_sum -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=8906 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+ERROR: invalid R2B JSON output: r2b_work_diagnostics.work_debited_j_sum must be number, got True
+CASE_H_OK: work_debited_j_sum=True -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=8920 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+ERROR: invalid R2B JSON output: inconsistent work_funded_audited_ticks (215406) + work_peel_only_ticks (0) > work_audit
+ed_ticks (215405)
+CASE_I_OK: work_funded_audited_ticks > work_audited_ticks -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9317 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+ERROR: invalid R2B JSON output: r2b_work_diagnostics.work_max_excess_j overflows IEEE-754 float: int too large to conve
+rt to float
+CASE_J_OK: 10**400 overflow in work_max_excess_j -> rc=1, INVALID_JSON, sidecar saved
+
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command '$p = Get-Content -LiteralPath scripts/bench_ac_r2b.py; for ($i=377; $i -le $p.Count; $i++) { '"'{0}:{1}' -f "'$i,$p[$i-1] }' in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "Get-Content -LiteralPath scratch/wave2b2_fix/test_r2b_wrapper.py -TotalCount 130; rg -n -i 'frozen' scratch/wave2b2_review/prompt_sol62_r3.md scratch/wave2b2_fix/run_wrapper_verify.ps1; Get-ChildItem -LiteralPath .,..,../..,../../..,../../../..,../../../../.. -Filter AGENTS.md -Force | Select-Object FullName" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command '$p = Get-Content -LiteralPath verification/src/bench_r2b.rs; foreach ($i in (184..244 + 585..626 + 734..771)) { '"'{0}:{1}' -f "'$i,$p[$i-1] }; rg -n '"'work_closure_violations|stroke_work_nonfinite_ticks|stroke_work_zero_budget_ticks|stroke_work_peel_only_ticks' sim-life/src/lib.rs" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ succeeded in 78ms:
+377:                            child_cpu = bench_ac.read_process_cpu_100ns(wintypes.HANDLE(child_handle))
+378:            if not win32_ok:
+379:                bg_cpu_pct = 0.0
+380:            elif sys0 is not None and sys1 is not None and wrap0 >= 0 and wrap1 >= 0 and child_cpu >= 0:
+381:                d_total = (sys1[1] - sys0[1]) + (sys1[2] - sys0[2])
+382:                d_busy = d_total - (sys1[0] - sys0[0])
+383:                d_wrap = max(0, wrap1 - wrap0)
+384:                d_bg = max(0, d_busy - child_cpu - d_wrap)
+385:                bg_cpu_pct = (100.0 * d_bg / d_total) if d_total > 0 else -1.0
+386:            else:
+387:                bg_cpu_pct = -1.0
+388:
+389:            payload_path = Path(child_dir) / "performance.json"
+390:            post_ac, post_windows = bench_ac.sample_post_telemetry_settled(1.0, 1.0)
+391:            in_run_perf_min = min(in_run_perf_samples) if in_run_perf_samples else -1.0
+392:            in_run_perf_mean = (
+393:                (sum(in_run_perf_samples) / len(in_run_perf_samples))
+394:                if in_run_perf_samples
+395:                else -1.0
+396:            )
+397:            in_run_def_max = max(in_run_def_samples) if in_run_def_samples else -1.0
+398:            in_run_def_mean = (
+399:                (sum(in_run_def_samples) / len(in_run_def_samples))
+400:                if in_run_def_samples
+401:                else -1.0
+402:            )
+403:            in_run_util_mean = (
+404:                (sum(in_run_util_samples) / len(in_run_util_samples))
+405:                if in_run_util_samples
+406:                else -1.0
+407:            )
+408:            in_run_str = (
+409:                f"InRunPerf(n={len(in_run_perf_samples)}, min={in_run_perf_min:.2f}%, mean={in_run_perf_mean:.2f}%) "
+410:                f"InRunDef(n={len(in_run_def_samples)}, max={in_run_def_max:.2f}%)"
+411:                if (in_run_perf_samples or in_run_def_samples)
+412:                else "InRunPerf(n=0) InRunDef(n=0)"
+413:            )
+414:            attempt_rec["child_rc"] = child_rc
+415:            attempt_rec["bg_cpu_pct"] = bg_cpu_pct
+416:            attempt_rec["in_run_perf"] = {
+417:                "count": len(in_run_perf_samples),
+418:                "min": in_run_perf_min,
+419:                "mean": in_run_perf_mean,
+420:            }
+421:            attempt_rec["in_run_def"] = {
+422:                "count": len(in_run_def_samples),
+423:                "max": in_run_def_max,
+424:                "mean": in_run_def_mean,
+425:            }
+426:            attempt_rec["in_run_util"] = {
+427:                "count": len(in_run_util_samples),
+428:                "mean": in_run_util_mean,
+429:            }
+430:            attempt_rec["post_ac"] = post_ac
+431:            attempt_rec["post_windows"] = post_windows
+432:            print(
+433:                f"ATTEMPT {attempt}/{total_attempts} POST: "
+434:                f"rc={child_rc} bytes={payload_path.stat().st_size} "
+435:                f"ACLineStatus={post_ac} BgCPU={bg_cpu_pct:.2f}% {in_run_str}",
+436:                flush=True,
+437:            )
+438:            if child_rc != 0:
+439:                bench_ac.write_telemetry_sidecar(out_path, {**telemetry_base, "final_verdict": "CHILD_FAILED", "exit_code": child_rc})
+440:                return child_rc
+441:            if post_ac == 0 and not allow_battery:
+442:                bench_ac.write_telemetry_sidecar(out_path, {**telemetry_base, "final_verdict": "BATTERY_TRANSITION_DURING_RUN", "exit_code": 3})
+443:                return 3
+444:
+445:            try:
+446:                summary = summarize_r2b_json(payload_path)
+447:            except (json.JSONDecodeError, UnicodeDecodeError, ValueError, KeyError, TypeError, OverflowError) as exc:
+448:                attempt_rec["outcome"] = "INVALID_JSON"
+449:                attempt_rec["error"] = str(exc)
+450:                print(f"ERROR: invalid R2B JSON output: {exc}", file=sys.stderr, flush=True)
+451:                bench_ac.write_telemetry_sidecar(
+452:                    out_path,
+453:                    {**telemetry_base, "final_verdict": "INVALID_JSON", "exit_code": 1},
+454:                )
+455:                return 1
+456:            attempt_rec["payload_sha256"] = summary.get("payload_sha256")
+457:            attempt_rec["summary"] = summary
+458:            print(f"ATTEMPT {attempt}/{total_attempts} SUMMARY: {json.dumps(summary)}", flush=True)
+459:
+460:            post_ac_ok = bench_ac.ac_is_ok(post_ac, allow_battery)
+461:            post_bg_ok = bench_ac.bg_cpu_is_ok(bg_cpu_pct, args.bg_cpu_max)
+462:            have_two_windows = len(post_windows) == 2
+463:            post_def_ok = have_two_windows and all(bench_ac.defender_is_ok(float(w["def"]), args.defender_max) for w in post_windows)
+464:            post_util_ok = have_two_windows and all(bench_ac.utility_is_ok(float(w["util"]), args.utility_max) for w in post_windows)
+465:            post_perf_ok = have_two_windows and all(bench_ac.perf_is_ok(float(w["perf"]), args.min_perf_pct, float(w["util"])) for w in post_windows)
+466:            in_run_perf_ok = (not win32_ok) or args.min_perf_pct <= 0.0 or (len(in_run_perf_samples) > 0 and in_run_perf_mean >= args.min_perf_pct)
+467:            in_run_def_ok = (not win32_ok) or args.defender_max <= 0.0 or (len(in_run_def_samples) > 0 and bench_ac.defender_is_ok(in_run_def_max, args.defender_max))
+468:            attempt_rec["checks"] = {
+469:                "post_ac_ok": post_ac_ok,
+470:                "post_bg_ok": post_bg_ok,
+471:                "have_two_windows": have_two_windows,
+472:                "post_def_ok": post_def_ok,
+473:                "post_util_ok": post_util_ok,
+474:                "post_perf_ok": post_perf_ok,
+475:                "in_run_perf_ok": in_run_perf_ok,
+476:                "in_run_def_ok": in_run_def_ok,
+477:            }
+478:            if post_ac_ok and post_bg_ok and post_def_ok and post_util_ok and post_perf_ok and in_run_perf_ok and in_run_def_ok:
+479:                payload_path.replace(out_path)
+480:                diag = summary.get("r2b_work_diagnostics") or {}
+481:                work_ok = (
+482:                    diag.get("work_audit_active") is True
+483:                    and diag.get("work_closure_ok") is True
+484:                    and diag.get("diag_hash_matches_timed") is True
+485:                    and diag.get("work_closure_violations") == 0
+486:                    and diag.get("work_unaudited_ticks") == 0
+487:                    and diag.get("work_nonfinite_ticks") == 0
+488:                    and diag.get("work_zero_budget_ticks") == 0
+489:                    and float(diag.get("work_max_excess_j", 1.0)) <= 0.0
+490:                    and diag.get("work_audited_ticks", 0) > 0
+491:                    and diag.get("timed_audited_quad_hits", 0) > 0
+492:                    and diag.get("timed_audited_leg_oct_hits", 0) > 0
+493:                )
+494:                bench_ok = (
+495:                    summary.get("passed") is True
+496:                    and summary.get("cpu_budget_pass") is True
+497:                    and summary.get("measured_8thread_tps_pass") is True
+498:                    and summary.get("xpbd_r2b_pass") is True
+499:                    and work_ok
+500:                    and summary.get("observed_all_phases") is True
+501:                    and summary.get("seeded_viral_strains_ok") is True
+502:                    and summary.get("geo_l2_weather_refreshed") is True
+503:                    and summary.get("workload_hashes_match") is True
+504:                    and summary.get("world_audit_passed") is True
+505:                    and float(summary.get("measured_8thread_saturated_tps") or 0.0) >= bench_ac.FROZEN_TPS_MIN
+506:                    and float(summary.get("wall_derived_total_core_ms") or float("inf")) <= bench_ac.FROZEN_TOTAL_BUDGET_MS
+507:                )
+508:                verdict = "CLEAN_OK" if bench_ok else "BENCH_GATE_FAILED"
+509:                rc = 0 if bench_ok else 5
+510:                attempt_rec["outcome"] = verdict
+511:                attempt_rec["reasons"] = []
+512:                print(f"{verdict}: wrote {out_path}", flush=True)
+513:                bench_ac.write_telemetry_sidecar(out_path, {**telemetry_base, "payload_sha256": summary.get("payload_sha256"), "final_verdict": verdict, "exit_code": rc})
+514:                return rc
+515:
+516:            contended_path = bench_ac.save_unique_contended(payload_path, out_path, attempt)
+517:            attempt_rec["outcome"] = "POST_CONTENDED"
+518:            attempt_rec["contended_path"] = str(contended_path)
+519:            print(f"POST_CONTENDED, saved {contended_path}", flush=True)
+520:
+521:    print("EXHAUSTED_RETRIES_CONTENDED", flush=True)
+522:    bench_ac.write_telemetry_sidecar(out_path, {**telemetry_base, "final_verdict": "EXHAUSTED_RETRIES_CONTENDED", "exit_code": 4})
+523:    return 4
+524:
+525:
+526:if __name__ == "__main__":
+527:    raise SystemExit(main())
+
+ succeeded in 92ms:
+184:    for _ in 0..sample_ticks {
+185:        w.step().map_err(anyhow::Error::msg)?;
+186:        min_free = min_free.min(w.life.organisms.len());
+187:        min_sessile = min_sessile.min(w.life.sessile_flora.len());
+188:    }
+189:    Ok((min_free, min_sessile))
+190:}
+191:
+192:fn advance_world_ticks(w: &mut World, sample_ticks: u64) -> Result<()> {
+193:    for _ in 0..sample_ticks {
+194:        w.step().map_err(anyhow::Error::msg)?;
+195:    }
+196:    Ok(())
+197:}
+198:
+199:fn enable_r2b_production_flags(w: &mut World) {
+200:    w.life.enable_intralocus_recomb = true;
+201:    w.life.disable_p1_interface_mix = false;
+202:    w.life.set_p2_spatial_eps(0.15);
+203:    w.life.disable_p3_mass_action_bed = false;
+204:    w.life.set_optical_modes(true, true, true);
+205:    w.life.set_predation_birth_modes(true, true);
+206:    w.life.set_stage_c_modes(true, true);
+207:    w.life.set_v21_biophysical_modes(true, true);
+208:    w.life.set_prepaid_stroke_escrow(true);
+209:    w.life.set_r2_modes(true, true, true, true, true);
+210:}
+211:
+212:fn r2b_flags_json(w: &World) -> Value {
+213:    json!({
+214:        "enable_intralocus_recomb": w.life.enable_intralocus_recomb,
+215:        "p1_interface_mix": !w.life.disable_p1_interface_mix,
+216:        "p2_spatial_eps": w.life.effective_p2_spatial_eps(),
+217:        "p3_mass_action_bed": !w.life.disable_p3_mass_action_bed,
+218:        "use_swept_contact_predation": w.life.use_swept_contact_predation,
+219:        "use_non_interpenetrating_birth": w.life.use_non_interpenetrating_birth,
+220:        "use_age_expenditure_senescence": w.life.use_age_expenditure_senescence,
+221:        "use_stock_dependent_sediment": w.life.use_stock_dependent_sediment,
+222:        "use_unified_feeding_kernel": w.life.use_unified_feeding_kernel,
+223:        "use_energetic_germination": w.life.use_energetic_germination,
+224:        "disable_optical_relief": w.life.disable_optical_relief,
+225:        "use_projected_area_optical": w.life.use_projected_area_optical,
+226:        "enable_f2_same_layer_par": w.life.enable_f2_same_layer_par,
+227:        "use_prepaid_stroke_escrow": w.life.use_prepaid_stroke_escrow,
+228:        "use_settled_interoception": w.life.use_settled_interoception,
+229:        "disable_sh_linear_slip": w.life.disable_sh_linear_slip,
+230:        "use_physical_modal_admission": w.life.use_physical_modal_admission,
+231:        "disable_fixed_rollout_candidates": w.life.disable_fixed_rollout_candidates,
+232:        "use_funded_target_slew": w.life.use_funded_target_slew,
+233:    })
+234:}
+235:
+236:pub fn run_saturation_bench_r2b() -> Result<Value> {
+237:    let contract = verification::GateContract::load_frozen().map_err(anyhow::Error::msg)?;
+238:    let free_target = contract.get_u64("gate1.cpu", "free").map_err(anyhow::Error::msg)? as usize;
+239:    let sessile_target =
+240:        contract.get_u64("gate1.cpu", "sessile").map_err(anyhow::Error::msg)? as usize;
+241:    let overrun_max = contract
+242:        .get_f64("gate1.cpu", "overrun_factor_max")
+243:        .map_err(anyhow::Error::msg)?;
+244:    let ref_cores = contract
+585:        && wall_core_ms_per_tick + planet_l3_l6_amortized_ms + planet_weathering_amortized_ms
+586:            <= total_budget_core_ms;
+587:    let measured_8thread_tps_pass = measured_8thread_tps >= tps_min;
+588:    let tps_pass =
+589:        live_tps >= tps_min && saturated_ref_tps >= tps_min && measured_8thread_tps_pass;
+590:    let cpu_budget_pass = init_free == free_target
+591:        && init_sessile == sessile_target
+592:        && post_warmup_free >= free_target
+593:        && min_sample_free >= free_target
+594:        && post_sample_free >= free_target
+595:        && post_warmup_sessile == sessile_target
+596:        && min_sample_sessile == sessile_target
+597:        && post_sample_sessile == sessile_target
+598:        && seeded_strains_active
+599:        && geo_l2_weather_refreshed
+600:        && world_audit_passed
+601:        && workload_hashes_match
+602:        && observed_all_phases
+603:        && phase_pass
+604:        && total_pass
+605:        && live_tps >= tps_min
+606:        && saturated_ref_tps >= tps_min;
+607:    let work_closure_ok = diag_hash_matches_timed
+608:        && w_diag.life.stroke_work_closure_violations == 0
+609:        && w_diag.life.stroke_work_unaudited_ticks == 0
+610:        && w_diag.life.stroke_work_nonfinite_ticks == 0
+611:        && w_diag.life.stroke_work_zero_budget_ticks == 0
+612:        && w_diag.life.stroke_work_max_excess_j <= 0.0
+613:        && (w_diag.life.stroke_work_funded_audited_ticks + w_diag.life.stroke_work_peel_only_ticks
+614:            == w_diag.life.stroke_funded_ticks)
+615:        && (!w_1.life.use_funded_target_slew || w_diag.life.stroke_work_audited_ticks > 0);
+616:    let xpbd_r2b_pass = cpu_budget_pass
+617:        && tps_pass
+618:        && measured_8thread_tps >= 400.0
+619:        && xpbd_core_ms <= 10.12
+620:        && sum_core_ms <= total_budget_core_ms
+621:        && work_closure_ok
+622:        && (!w_1.life.use_funded_target_slew
+623:            || (timed_audited_quad_hits > 0 && timed_audited_leg_oct_hits > 0));
+624:
+625:    let mut out = serde_json::Map::new();
+626:    out.insert("r2b_enabled_mode".into(), json!(true));
+734:    out.insert("cpu_budget_pass".into(), json!(cpu_budget_pass));
+735:    out.insert("measured_8thread_tps_pass".into(), json!(measured_8thread_tps_pass));
+736:    out.insert("xpbd_core_ms".into(), json!(xpbd_core_ms));
+737:    out.insert("xpbd_r2b_pass".into(), json!(xpbd_r2b_pass));
+738:    out.insert(
+739:        "r2b_work_diagnostics".into(),
+740:        json!({
+741:            "diag_hash_matches_timed": diag_hash_matches_timed,
+742:            "work_closure_ok": work_closure_ok,
+743:            "timed_audited_quad_hits": timed_audited_quad_hits,
+744:            "timed_audited_quad_budget_fallbacks": timed_audited_quad_budget_fallbacks,
+745:            "timed_audited_quad_other_fallbacks": timed_audited_quad_other_fallbacks,
+746:            "timed_audited_leg_oct_hits": timed_audited_leg_oct_hits,
+747:            "timed_audited_leg_oct_budget_fallbacks": timed_audited_leg_oct_budget_fallbacks,
+748:            "timed_audited_leg_oct_other_fallbacks": timed_audited_leg_oct_other_fallbacks,
+749:            "work_audit_active": w_diag.life.stroke_work_audit_active,
+750:            "work_audited_ticks": w_diag.life.stroke_work_audited_ticks,
+751:            "work_funded_audited_ticks": w_diag.life.stroke_work_funded_audited_ticks,
+752:            "work_peel_only_ticks": w_diag.life.stroke_work_peel_only_ticks,
+753:            "work_unaudited_ticks": w_diag.life.stroke_work_unaudited_ticks,
+754:            "work_closure_violations": w_diag.life.stroke_work_closure_violations,
+755:            "work_nonfinite_ticks": w_diag.life.stroke_work_nonfinite_ticks,
+756:            "work_zero_budget_ticks": w_diag.life.stroke_work_zero_budget_ticks,
+757:            "work_max_excess_j": w_diag.life.stroke_work_max_excess_j,
+758:            "work_pos_j_sum": w_diag.life.stroke_work_pos_j_sum,
+759:            "work_debited_j_sum": w_diag.life.stroke_work_debited_j_sum,
+760:            "audited_quad_hits": w_diag.life.stroke_audited_quad_hits,
+761:            "audited_quad_budget_fallbacks": w_diag.life.stroke_audited_quad_budget_fallbacks,
+762:            "audited_quad_other_fallbacks": w_diag.life.stroke_audited_quad_other_fallbacks,
+763:            "audited_leg_oct_hits": w_diag.life.stroke_audited_leg_oct_hits,
+764:            "audited_leg_oct_budget_fallbacks": w_diag.life.stroke_audited_leg_oct_budget_fallbacks,
+765:            "audited_leg_oct_other_fallbacks": w_diag.life.stroke_audited_leg_oct_other_fallbacks,
+766:            "size_of_organism_bytes": std::mem::size_of::<sim_life::Organism>(),
+767:        }),
+768:    );
+769:    out.insert("phases".into(), json!(phases));
+770:    out.insert("passed".into(), json!(cpu_budget_pass && tps_pass && work_closure_ok));
+771:    Ok(Value::Object(out))
+9215:    stroke_work_peel_only_ticks: u64,
+9217:    stroke_work_nonfinite_ticks: u64,
+9218:    stroke_work_zero_budget_ticks: u64,
+9219:    stroke_work_closure_violations: u64,
+9261:                self.stroke_work_peel_only_ticks += p1.stroke_telem.work_peel_only_ticks;
+9263:                self.stroke_work_nonfinite_ticks += p1.stroke_telem.work_nonfinite_ticks;
+9264:                self.stroke_work_zero_budget_ticks += p1.stroke_telem.work_zero_budget_ticks;
+9265:                self.stroke_work_closure_violations += p1.stroke_telem.work_closure_violations;
+14707:    work_closure_violations: u64,
+15871:                stroke_work_peel_only_ticks: 0,
+15873:                stroke_work_nonfinite_ticks: 0,
+15874:                stroke_work_zero_budget_ticks: 0,
+15878:                stroke_work_closure_violations: 0,
+16374:                stroke_work_peel_only_ticks: 0,
+16376:                stroke_work_nonfinite_ticks: 0,
+16377:                stroke_work_zero_budget_ticks: 0,
+16381:                stroke_work_closure_violations: 0,
+16879:                stroke_work_peel_only_ticks: 0,
+16881:                stroke_work_nonfinite_ticks: 0,
+16882:                stroke_work_zero_budget_ticks: 0,
+16886:                stroke_work_closure_violations: 0,
+17404:                stroke_work_peel_only_ticks: 0,
+17406:                stroke_work_nonfinite_ticks: 0,
+17407:                stroke_work_zero_budget_ticks: 0,
+17411:                stroke_work_closure_violations: 0,
+17882:                stroke_work_peel_only_ticks: 0,
+17884:                stroke_work_nonfinite_ticks: 0,
+17885:                stroke_work_zero_budget_ticks: 0,
+17889:                stroke_work_closure_violations: 0,
+18393:                stroke_work_peel_only_ticks: 0,
+18395:                stroke_work_nonfinite_ticks: 0,
+18396:                stroke_work_zero_budget_ticks: 0,
+18400:                stroke_work_closure_violations: 0,
+18910:                stroke_work_peel_only_ticks: 0,
+18912:                stroke_work_nonfinite_ticks: 0,
+18913:                stroke_work_zero_budget_ticks: 0,
+18917:                stroke_work_closure_violations: 0,
+19421:                stroke_work_peel_only_ticks: 0,
+19423:                stroke_work_nonfinite_ticks: 0,
+19424:                stroke_work_zero_budget_ticks: 0,
+19428:                stroke_work_closure_violations: 0,
+19947:                stroke_work_peel_only_ticks: 0,
+19949:                stroke_work_nonfinite_ticks: 0,
+19950:                stroke_work_zero_budget_ticks: 0,
+19954:                stroke_work_closure_violations: 0,
+20704:    pub stroke_work_peel_only_ticks: u64,
+20708:    pub stroke_work_nonfinite_ticks: u64,
+20710:    pub stroke_work_zero_budget_ticks: u64,
+20718:    pub stroke_work_closure_violations: u64,
+23172:            stroke_work_peel_only_ticks: 0,
+23174:            stroke_work_nonfinite_ticks: 0,
+23175:            stroke_work_zero_budget_ticks: 0,
+23179:            stroke_work_closure_violations: 0,
+30831:                &mut self.stroke_work_peel_only_ticks,
+30833:                &mut self.stroke_work_nonfinite_ticks,
+30834:                &mut self.stroke_work_zero_budget_ticks,
+30835:                &mut self.stroke_work_closure_violations,
+34959:                    stroke_work_peel_only_ticks: 0,
+34961:                    stroke_work_nonfinite_ticks: 0,
+34962:                    stroke_work_zero_budget_ticks: 0,
+34963:                    stroke_work_closure_violations: 0,
+37129:                    *stroke_work_peel_only_ref += merge_state.stroke_work_peel_only_ticks;
+37131:                    *stroke_work_nonfinite_ref += merge_state.stroke_work_nonfinite_ticks;
+37132:                    *stroke_work_zero_budget_ref += merge_state.stroke_work_zero_budget_ticks;
+37133:                    *stroke_work_violations_ref += merge_state.stroke_work_closure_violations;
+38187:                                    self.stroke_work_closure_violations += 1;
+38190:                                    self.stroke_work_closure_violations += 1;
+38193:                                        self.stroke_work_closure_violations += 1;
+38201:                                        self.stroke_work_nonfinite_ticks += 1;
+38202:                                        self.stroke_work_closure_violations += 1;
+38211:                                            self.stroke_work_zero_budget_ticks += 1;
+38212:                                            self.stroke_work_closure_violations += 1;
+38214:                                            self.stroke_work_closure_violations += 1;
+38222:                                self.stroke_work_closure_violations += 1;
+79205:                stroke_work_peel_only_ticks: 0,
+79207:                stroke_work_nonfinite_ticks: 0,
+79208:                stroke_work_zero_budget_ticks: 0,
+79209:                stroke_work_closure_violations: 0,
+80353:                life.stroke_work_peel_only_ticks,
+80355:                life.stroke_work_closure_violations,
+80356:                life.stroke_work_nonfinite_ticks,
+80357:                life.stroke_work_zero_budget_ticks,
+80376:        assert_eq!(res_scalar.6, 0, "stroke_work_closure_violations must be 0");
+80377:        assert_eq!(res_scalar.7, 0, "stroke_work_nonfinite_ticks must be 0");
+80378:        assert_eq!(res_scalar.8, 0, "stroke_work_zero_budget_ticks must be 0");
+80569:        assert_eq!(la.stroke_work_peel_only_ticks, 0);
+80570:        assert_eq!(la.stroke_work_closure_violations, 0);
+80588:        assert_eq!(ld.stroke_work_peel_only_ticks, 1);
+80590:        assert_eq!(ld.stroke_work_closure_violations, 0);
+81397:        assert_eq!(life.stroke_work_closure_violations, 0);
+81399:        assert_eq!(life.stroke_work_nonfinite_ticks, 0);
+81400:        assert_eq!(life.stroke_work_zero_budget_ticks, 0);
+81850:            assert_eq!(life.stroke_work_closure_violations, 0);
+
+ succeeded in 124ms:
+import json
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(r"C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution")
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import bench_ac
+import bench_ac_r2b
+
+
+def build_passing_timing_template() -> dict:
+    ctrl = json.loads((ROOT / "artifacts" / "performance.json").read_text(encoding="utf-8"))
+    r2b = json.loads((ROOT / "scratch" / "wave2b2_fix" / "performance_r2b.json").read_text(encoding="utf-8"))
+    xpbd_ms = [p["measured_core_ms_per_tick"] for p in ctrl["phases"] if p["phase"] == "xpbd"][0]
+    payload = dict(ctrl)
+    payload["r2b_enabled_mode"] = True
+    payload["effective_flags"] = dict(r2b["effective_flags"])
+    payload["xpbd_core_ms"] = xpbd_ms
+    payload["xpbd_r2b_pass"] = True
+    payload["r2b_work_diagnostics"] = dict(r2b["r2b_work_diagnostics"])
+    assert xpbd_ms <= 10.12, f"Expected passing xpbd <= 10.12 ms, got {xpbd_ms}"
+    assert payload["measured_8thread_saturated_tps"] >= 400.0
+    assert payload["cpu_budget_pass"] is True
+    assert payload["measured_8thread_tps_pass"] is True
+    return payload
+
+
+def run_case(name: str, payload: dict) -> tuple[int, Path, Path]:
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f"test_r2b_{name}_", dir=str(ROOT / "scratch" / "wave2b2_fix")))
+    out_path = tmp_dir / "performance_r2b.json"
+    telem_path = tmp_dir / "performance_r2b.json.telemetry.json"
+    fake_exe = ROOT / "target" / "release" / "verification.exe"
+
+    class FakeProc:
+        def __init__(self, cmd, cwd=None, stdout=None):
+            child_dir = Path(cmd[cmd.index("--out") + 1])
+            (child_dir / "performance.json").write_text(json.dumps(payload), encoding="utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def wait(self, timeout=None):
+            return 0
+
+    clean_windows = [
+        {"rel_start": 1.0, "rel_end": 2.0, "utc_start": "t0", "utc_end": "t1", "def": 0.0, "util": 1.0, "perf": 120.0, "freq": 2900.0},
+        {"rel_start": 2.0, "rel_end": 3.0, "utc_start": "t1", "utc_end": "t2", "def": 0.0, "util": 1.0, "perf": 120.0, "freq": 2900.0},
+    ]
+
+    argv = [
+        "bench_ac_r2b.py",
+        "--exe", str(fake_exe),
+        "--out", str(out_path),
+        "--settle", "0",
+        "--retries", "0",
+        "--no-warm",
+    ]
+    with (
+        mock.patch.object(sys, "argv", argv),
+        mock.patch.object(bench_ac, "_ensure_win32", return_value=False),
+        mock.patch.object(bench_ac, "wait_for_quiet_ac", return_value=(1, 0.0, 1.0, 100.0, 2900.0, 0)),
+        mock.patch.object(bench_ac, "sample_post_telemetry_settled", return_value=(1, clean_windows)),
+        mock.patch.object(bench_ac_r2b.subprocess, "Popen", side_effect=FakeProc),
+    ):
+        rc = bench_ac_r2b.main()
+    return rc, out_path, telem_path
+
+
+def main() -> int:
+    # Case A: Sol R3 repro (timing passes, work_closure_violations=1) -> must save payload + sidecar and return 5!
+    p_a = build_passing_timing_template()
+    p_a["r2b_work_diagnostics"]["work_closure_violations"] = 1
+    p_a["r2b_work_diagnostics"]["work_closure_ok"] = False
+    p_a["xpbd_r2b_pass"] = False
+    p_a["passed"] = False
+    rc_a, out_a, tel_a = run_case("case_a_work_fail", p_a)
+    assert rc_a == 5, f"Case A expected rc=5, got {rc_a}"
+    assert out_a.is_file() and tel_a.is_file(), "Case A must save both payload and telemetry sidecar"
+    t_a = json.loads(tel_a.read_text(encoding="utf-8"))
+    assert t_a["final_verdict"] == "BENCH_GATE_FAILED"
+    assert t_a["exit_code"] == 5
+    assert t_a["payload_sha256"] == bench_ac.sha256_file(out_a)
+    assert t_a["attempts"][-1]["summary"]["passed"] is False
+    print("CASE_A_OK: timing=pass, work_closure_violations=1 -> rc=5, BENCH_GATE_FAILED, evidence saved")
+
+    # Case B: Tampered work_closure_ok=True despite violations=1 -> must reject as INVALID_JSON (rc=1)
+    p_b = build_passing_timing_template()
+    p_b["r2b_work_diagnostics"]["work_closure_violations"] = 1
+    p_b["r2b_work_diagnostics"]["work_closure_ok"] = True
+    p_b["xpbd_r2b_pass"] = True
+    p_b["passed"] = True
+    rc_b, out_b, tel_b = run_case("case_b_tamper_work_ok", p_b)
+    assert rc_b == 1, f"Case B expected rc=1, got {rc_b}"
+    assert not out_b.exists(), "Case B must not promote invalid payload"
+    t_b = json.loads(tel_b.read_text(encoding="utf-8"))
+    assert t_b["final_verdict"] == "INVALID_JSON"
+    print("CASE_B_OK: tampered work_closure_ok=True with violations=1 -> rc=1, INVALID_JSON")
+
+    # Case C: Tampered passed=True despite work_closure_ok=False -> must reject as INVALID_JSON (rc=1)
+    p_c = build_passing_timing_template()
+    p_c["r2b_work_diagnostics"]["work_closure_violations"] = 1
+    p_c["r2b_work_diagnostics"]["work_closure_ok"] = False
+    p_c["xpbd_r2b_pass"] = False
+    p_c["passed"] = True
+    rc_c, out_c, tel_c = run_case("case_c_tamper_passed", p_c)
+    assert rc_c == 1, f"Case C expected rc=1, got {rc_c}"
+    assert not out_c.exists(), "Case C must not promote invalid payload"
+    t_c = json.loads(tel_c.read_text(encoding="utf-8"))
+    assert t_c["final_verdict"] == "INVALID_JSON"
+    print("CASE_C_OK: tampered passed=True with work_closure_ok=False -> rc=1, INVALID_JSON")
+
+    # Case D: Clean pass (timing passes and work_closure_ok=True) -> must return 0, CLEAN_OK
+    p_d = build_passing_timing_template()
+    rc_d, out_d, tel_d = run_case("case_d_clean_pass", p_d)
+    assert rc_d == 0, f"Case D expected rc=0, got {rc_d}"
+    assert out_d.is_file() and tel_d.is_file()
+    t_d = json.loads(tel_d.read_text(encoding="utf-8"))
+    assert t_d["final_verdict"] == "CLEAN_OK"
+    assert t_d["exit_code"] == 0
+    assert t_d["payload_sha256"] == bench_ac.sha256_file(out_d)
+    print("CASE_D_OK: timing=pass, work_closure_ok=True -> rc=0, CLEAN_OK, evidence saved")
+
+    # Case E: work_audit_active=False with effective_flags.use_funded_target_slew=False -> INVALID_JSON (rc=1)
+scratch/wave2b2_fix/run_wrapper_verify.ps1:54:Write-Host "=== 3. static_audit.py and frozen diff ==="
+scratch/wave2b2_fix/run_wrapper_verify.ps1:61:$frozenDiff = & git diff 7c0d4f9 -- verification/gates.toml sim-world/src/flux.rs verification/src/bench.rs scripts/static_audit.py scripts/bench_ac.py sim-life/src/mechanics/quad_avx2.rs
+scratch/wave2b2_fix/run_wrapper_verify.ps1:62:if ($frozenDiff) { Write-Error "Frozen files modified!"; exit 4 }
+scratch/wave2b2_fix/run_wrapper_verify.ps1:63:Write-Host "FROZEN_DIFF_LINES=0"
+scratch/wave2b2_review/prompt_sol62_r3.md:23:Frozen files (`0` diff vs `7c0d4f9`, verified):
+scratch/wave2b2_review/prompt_sol62_r3.md:65:- **Static & Source Audits:** `0` diff on all 6 frozen files vs `7c0d4f9`; `scripts/static_audit.py` -> `ok: true, finding_count: 0, self_test: 235/235` (`scratch/wave2b2_fix/static_audit.json`); `0` `.sqrt(` hits in sim crates; `0` sealed-seed literals across source paths.
+
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'Get-Content -LiteralPath scratch/wave2b2_review/prompt_sol62_r3.md -TotalCount 37; git -c core.excludesFile=NUL diff --name-only HEAD; git -c core.excludesFile=NUL diff --cached --name-only; git -c core.excludesFile=NUL diff --numstat 7c0d4f9 -- verification/gates.toml sim-world/src/flux.rs verification/src/bench.rs scripts/static_audit.py scripts/bench_ac.py sim-life/src/mechanics/quad_avx2.rs; git -c core.excludesFile=NUL ls-files --others --exclude-standard -- scripts/bench_ac_r2b.py verification/src/bench_r2b.rs; git -c core.excludesFile=NUL diff --check HEAD' in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "Get-FileHash -Algorithm SHA256 -LiteralPath target/release/verification.exe, scratch/wave2b2_fix/performance_r2b.json; rg -n 'test result:' scratch/wave2b2_fix/cargo_test_release.log; Get-Item -LiteralPath scratch/wave2b2_fix/step0_check.json,scratch/wave2b2_fix/inspect_ckpt.log | Select-Object Name,Length; rg -n 'v15|Seed|tick|ok' scratch/wave2b2_fix/inspect_ckpt.log -m 8" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ succeeded in 235ms:
+
+Algorithm       Hash                                                                   Path                            
+---------       ----                                                                   ----                            
+SHA256          0A25E0FD7E9AE6CBB74484183E93A83A30377FBACEC6760CE59023B73775A197       C:\Users\George\.gemini\antig...
+SHA256          47A38FE4185C40F112394A7AD63D68E1B0742A93FFC135C810CE96DFC95D7824       C:\Users\George\.gemini\antig...
+25:test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+53:test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 21.16s
+448:test result: ok. 389 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 46.08s
+481:test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.59s
+543:test result: ok. 55 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 67.02s
+551:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+558:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+580:test result: ok. 14 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 3.84s
+616:test result: ok. 28 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 11.07s
+624:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+630:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+636:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+642:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+648:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+654:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+660:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+666:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Name   : step0_check.json
+Length : 1203
+
+
+Name   : inspect_ckpt.log
+Length : 145747
+
+50:    "first_refusal_tick": null,
+
+62:    "last_refusal_tick": 0,
+
+77:    "saturated_ticks": 0,
+
+82:    "window_start_tick": 0
+
+95:    "cap_denied_distinct_ticks": 3310,
+
+152:      "biter_ticks_no_prey_in_cell": 0,
+
+161:      "near_biter_missing_gut_or_atp_ticks": 0,
+
+197:      "first_refusal_tick": null,
+
+
+
+
+ succeeded in 465ms:
+# REJECT-BY-DEFAULT ROUND 3 POST-FIX SYSTEMS, SIMD & SERIALIZATION REVIEW (`gpt-6.2-sol`, `xhigh`)
+
+You previously reviewed Wave 2B2 in `C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution` and returned **REJECT** citing 4 blocking defects and 1 sidecar hygiene item in `scratch/wave2b2_review/sol62_r2.md`.
+**DEFAULT POSTURE REMAINS REJECT.** Independently inspect every fix, new unit test, CLI negative test, disassembly/PE unwind output, benchmark artifact, and fresh `verification.exe` binary before issuing a verdict.
+
+---
+
+## 1. Exact Intended Wave 2B2 Commit Scope (17 Files, Zero Other Dirty Tracked Files)
+
+Modified tracked files (15):
+- `Cargo.lock` (`-1` line dropping unused `tracing` from `sim-patho`)
+- `artifacts/performance.json` (fresh clean AC `--mode saturation-bench` tied to fresh `verification.exe`)
+- `sim-life/src/land.rs`, `sim-life/src/lib.rs`, `sim-life/src/mechanics.rs`, `sim-life/src/mechanics/legged_oct_avx2.rs`, `sim-life/src/mechanics/proto3_simd.rs`, `sim-life/src/organism_wire.rs`
+- `sim-patho/Cargo.toml`, `sim-patho/src/host.rs`, `sim-patho/src/lib.rs`, `sim-patho/src/strain.rs`
+- `sim-world/src/lib.rs`
+- `verification/src/main.rs`
+- `world-server/src/history.rs`
+
+New harness files (2):
+- `verification/src/bench_r2b.rs`
+- `scripts/bench_ac_r2b.py`
+
+Frozen files (`0` diff vs `7c0d4f9`, verified):
+`verification/gates.toml`, `sim-world/src/flux.rs`, `verification/src/bench.rs`, `scripts/static_audit.py`, `scripts/bench_ac.py`, `sim-life/src/mechanics/quad_avx2.rs`.
+
+---
+
+## 2. How Each Sol R2 Blocker + Sidecar Item Was Fixed (Audit Directly in Source)
+
+1. **R2 Blocker 1 вЂ” Unvalidated CLI/setter `diagnostic_cap_override` / `diagnostic_phase2_threshold_override` (`sim-patho/src/strain.rs`, `verification/src/main.rs:2940-2947`, `world-server/src/history.rs:2651-2658`):**
+   - Made `diagnostic_cap_override` and `diagnostic_phase2_threshold_override` private inside `StrainArenaPolicy`; added `validate_policy` and `try_set_diagnostic_cap_overrides` (validating before committing state; `restore_policy` delegates cleanly to `try_set_diagnostic_cap_overrides`).
+   - Updated `verification/src/main.rs` `pilot-taxis` (`?` error return before running/writing) and `world-server/src/history.rs` test caller.
+   - **Fresh CLI negative proof (`scratch/wave2b2_fix/bad_cap63.log`):** `verification.exe pilot-taxis --ticks 1 --seeds 1 --start-seed 98 --diagnostic-strain-cap 63 --save-ckpt scratch/wave2b2_fix/bad_cap63 --out scratch/wave2b2_fix/bad_cap63` exited **`RC=1`** with `Error: invalid diagnostic_cap_override in StrainArenaPolicy` and wrote **`0` `.gnsz` files**.
+
+2. **R2 Blocker 2 вЂ” Refusal cache stale after policy edit + misreported `linear_extinct_retained` (`sim-patho/src/strain.rs`):**
+   - Added `clean_prune_policy`, `cached_linear_extinct_retained`, `cached_linear_valid`, `clear_clean_prune_shortcut`, and `invalidate_clean_prune_cache` across `StrainArena`, `StrainArena::get_mut` (borrow-safe pre-invalidation), and `PruneSession`; fixed `record_capacity_refusal` fast path to track & report exact `linear_extinct_retained`.
+   - New regression test `strain::tests::policy_validation_and_64_64_to_64_63_linear_refusal_cache_parity` (`sim-patho`) directly exercises invalid policy rejection, exact `1` linear / `0` branching refusal counts at `64/64`, and threshold edit `64 -> 63` admitting ID `65` identically across warm, cloned-refused, and `restore_policy` arenas.
+warning: in the working copy of 'Cargo.lock', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'artifacts/performance.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'sim-life/src/lib.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'sim-life/src/mechanics/proto3_simd.rs', LF will be replaced by CRLF the next time Git touches it
+Cargo.lock
+artifacts/performance.json
+sim-life/src/land.rs
+sim-life/src/lib.rs
+sim-life/src/mechanics.rs
+sim-life/src/mechanics/legged_oct_avx2.rs
+sim-life/src/mechanics/proto3_simd.rs
+sim-life/src/organism_wire.rs
+sim-patho/Cargo.toml
+sim-patho/src/host.rs
+sim-patho/src/lib.rs
+sim-patho/src/strain.rs
+sim-world/src/lib.rs
+verification/src/main.rs
+world-server/src/history.rs
+scripts/bench_ac_r2b.py
+verification/src/bench_r2b.rs
+warning: in the working copy of 'Cargo.lock', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'artifacts/performance.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'sim-life/src/lib.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'sim-life/src/mechanics/proto3_simd.rs', LF will be replaced by CRLF the next time Git touches it
+
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "Get-Content -LiteralPath scratch/wave2b2_fix/performance_r2b.json.telemetry.json -TotalCount 44; rg -n 'def (sha256_file|write_telemetry_sidecar|ac_is_ok|bg_cpu_is_ok|defender_is_ok|utility_is_ok|perf_is_ok)|def main|with-self-test|write_text|add_argument' scripts/bench_ac.py scripts/static_audit.py; rg -n 'work_audited_ticks|work_nonfinite_ticks|work_zero_budget_ticks|work_closure_violations|work_funded_audited_ticks|work_peel_only_ticks' sim-life/src/mechanics.rs -m 35" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ exited 1 in 103ms:
+{
+  "exe": "C:\\Users\\George\\.gemini\\antigravity\\scratch\\evolution\\Evolution\\target\\release\\verification.exe",
+  "exe_sha256": "0a25e0fd7e9ae6cbb74484183e93a83a30377fbacec6760ce59023b73775a197",
+  "out": "C:\\Users\\George\\.gemini\\antigravity\\scratch\\evolution\\Evolution\\scratch\\wave2b2_fix\\performance_r2b.json",
+  "args": {
+    "mode": "saturation-bench-r2b",
+    "settle": 60.0,
+    "retry_settle": 60.0,
+    "max_wait": 300.0,
+    "defender_max": 8.0,
+    "utility_max": 5.0,
+    "bg_cpu_max": 5.0,
+    "min_perf_pct": 80.0,
+    "retries": 5,
+    "no_warm": false,
+    "allow_battery": false
+  },
+  "attempts": [
+    {
+      "attempt": 1,
+      "utc_start": "18:42:26.941Z",
+      "pre": {
+        "ac_line_status": 1,
+        "msmpeng_cpu_pct": 0.0,
+        "processor_utility_pct": 4.565443278123791,
+        "processor_perf_pct": 97.65955813643038,
+        "processor_freq_mhz": 2900.0,
+        "wait_rc": 0
+      },
+      "child_rc": 0,
+      "bg_cpu_pct": 13.958616010854817,
+      "in_run_perf": {
+        "count": 50,
+        "min": 120.40489592878649,
+        "mean": 141.40098401646918
+      },
+      "in_run_def": {
+        "count": 50,
+        "max": 100.0,
+        "mean": 20.467134241809312
+      },
+      "in_run_util": {
+        "count": 50,
+        "mean": 95.58201482129647
+scripts/bench_ac.py:149:def ac_is_ok(ac_line_status: int, allow_battery: bool) -> bool:
+scripts/bench_ac.py:153:def defender_is_ok(def_pct: float, defender_max_pct: float) -> bool:
+scripts/bench_ac.py:157:def utility_is_ok(util_pct: float, utility_max_pct: float) -> bool:
+scripts/bench_ac.py:161:def bg_cpu_is_ok(bg_pct: float, bg_max_pct: float) -> bool:
+scripts/bench_ac.py:169:def perf_is_ok(perf_pct: float, min_perf_pct: float, util_pct: float = -1.0) -> bool:
+scripts/bench_ac.py:511:def write_telemetry_sidecar(out_path: Path, payload: dict[str, object]) -> None:
+scripts/bench_ac.py:514:    telemetry_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+scripts/bench_ac.py:521:def sha256_file(path: Path) -> str:
+scripts/bench_ac.py:953:def main() -> int:
+scripts/bench_ac.py:955:    parser.add_argument("--exe", default=str(ROOT / "target" / "release" / "verification.exe"))
+scripts/bench_ac.py:956:    parser.add_argument("--mode", choices=("profile-8t", "saturation-bench"), default="profile-8t")
+scripts/bench_ac.py:957:    parser.add_argument(
+scripts/bench_ac.py:961:    parser.add_argument("--settle", type=float, default=0.0, help="Initial thermal settle seconds before attempt 1")
+scripts/bench_ac.py:962:    parser.add_argument("--retry-settle", type=float, default=30.0, help="Settle seconds before retry after contention")
+scripts/bench_ac.py:963:    parser.add_argument("--max-wait", type=float, default=180.0, help="Max seconds to wait for MsMpEng to settle per attempt")
+scripts/bench_ac.py:964:    parser.add_argument("--defender-max", type=float, default=5.0, help="Max MsMpEng CPU%% considered uncontended")
+scripts/bench_ac.py:965:    parser.add_argument(
+scripts/bench_ac.py:971:    parser.add_argument(
+scripts/bench_ac.py:977:    parser.add_argument(
+scripts/bench_ac.py:983:    parser.add_argument("--retries", type=int, default=2, help="Retries if POST contention exceeds thresholds")
+scripts/bench_ac.py:984:    parser.add_argument("--no-warm", action="store_true", help="Skip `--help` pre-warm invocation")
+scripts/bench_ac.py:985:    parser.add_argument("--allow-battery", action="store_true", help="Allow running on battery power")
+scripts/bench_ac.py:986:    parser.add_argument("--check-only", action="store_true", help="Print AC/Defender/CPU telemetry and exit")
+scripts/static_audit.py:5771:def main() -> int:
+scripts/static_audit.py:5775:        if arg == "--with-self-test":
+scripts/static_audit.py:5791:    out_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command '$p = Get-Content -LiteralPath scripts/static_audit.py; $p[5760..5803]; $p = Get-Content -LiteralPath scripts/bench_ac.py; $p[508..532]; rg -n '"'work_audited_ticks \\+=|work_nonfinite_ticks \\+=|work_zero_budget_ticks \\+=|work_closure_violations \\+=' sim-life/src -g '*.rs' -m 12" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ succeeded in 136ms:
+    ]
+    failed = [name for name, ok in cases if not ok]
+    return {
+        "ok": len(failed) == 0,
+        "passed": len(cases) - len(failed),
+        "total": len(cases),
+        "failed_cases": failed,
+    }
+
+
+def main() -> int:
+    with_self_test = False
+    pos_args: list[str] = []
+    for arg in sys.argv[1:]:
+        if arg == "--with-self-test":
+            with_self_test = True
+        elif arg.startswith("-"):
+            raise SystemExit(f"unknown argument: {arg}")
+        else:
+            pos_args.append(arg)
+    out_path = Path(pos_args[0]) if pos_args else ROOT / "artifacts" / "static_audit.json"
+    result = run_audit()
+    st_summary = None
+    ok = result["ok"]
+    if with_self_test:
+        st = run_self_tests()
+        result["self_test"] = st
+        st_summary = {"ok": st["ok"], "passed": st["passed"], "total": st["total"]}
+        ok = ok and st["ok"]
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    summary = {"ok": result["ok"], "finding_count": result["finding_count"]}
+    if st_summary is not None:
+        summary["self_test"] = st_summary
+    print(json.dumps(summary))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+def write_telemetry_sidecar(out_path: Path, payload: dict[str, object]) -> None:
+    telemetry_path = Path(f"{out_path}.telemetry.json")
+    telemetry_path.parent.mkdir(parents=True, exist_ok=True)
+    telemetry_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def _is_finite_number(val: object) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def summarize_json(path: Path, mode: str) -> dict[str, object]:
+    raw_bytes = path.read_bytes()
+    raw_text = raw_bytes.decode("utf-8")
+    data = json.loads(raw_text, parse_constant=_reject_json_constant)
+    if not isinstance(data, dict):
+sim-life/src\lib.rs:9259:                self.stroke_work_audited_ticks += p1.stroke_telem.work_audited_ticks;
+sim-life/src\lib.rs:9263:                self.stroke_work_nonfinite_ticks += p1.stroke_telem.work_nonfinite_ticks;
+sim-life/src\lib.rs:9264:                self.stroke_work_zero_budget_ticks += p1.stroke_telem.work_zero_budget_ticks;
+sim-life/src\lib.rs:9265:                self.stroke_work_closure_violations += p1.stroke_telem.work_closure_violations;
+sim-life/src\lib.rs:38187:                                    self.stroke_work_closure_violations += 1;
+sim-life/src\lib.rs:38190:                                    self.stroke_work_closure_violations += 1;
+sim-life/src\lib.rs:38193:                                        self.stroke_work_closure_violations += 1;
+sim-life/src\lib.rs:38195:                                    self.stroke_work_audited_ticks += 1;
+sim-life/src\lib.rs:38201:                                        self.stroke_work_nonfinite_ticks += 1;
+sim-life/src\lib.rs:38202:                                        self.stroke_work_closure_violations += 1;
+sim-life/src\lib.rs:38211:                                            self.stroke_work_zero_budget_ticks += 1;
+sim-life/src\lib.rs:38212:                                            self.stroke_work_closure_violations += 1;
+
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "git -c core.excludesFile=NUL status --porcelain=v1 --untracked-files=normal; Get-Content -LiteralPath scratch/wave2b2_fix/step0_check.json -TotalCount 45; rg -n 'CHECKPOINT|checkpoint.*version|\"version\"|\"wire_version\"' scratch/wave2b2_fix/inspect_ckpt.log -m 5" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ succeeded in 113ms:
+fatal: cannot use NUL as an exclude file
+{
+  "ckpt_512t_founder_loop_ms": 101.612,
+  "ckpt_512t_hash": "d4c9836132a597a51605f8cfbbc4b3a1d3c31d0e59e6d0923c1d2950448500f4",
+  "ckpt_512t_legacy_v9_hash": "26e108ffa16122b10144380804b1c7ea67df1b3745075aeab6ae28ab6786eac4",
+  "ckpt_512t_pre_p0_4_v9_hash": "97ee83f405c1e192917fd4d35f17f6139c215027199a5c0f06d5e2376005c272",
+  "ckpt_512t_step_ms": 6278.0488,
+  "ckpt_active_strains_end": 3563,
+  "ckpt_end_tick": 40512,
+  "ckpt_extant_strains_end": 2583,
+  "ckpt_woken_sexual_spores_preserved": 124,
+  "ckpt_zero_drift": true,
+  "sat_64t_1t_ms": 778.3105999999999,
+  "sat_64t_8t_ms": 149.3581,
+  "sat_64t_hash_1t": "b19399c4f7c06ec83689ddc3da4ff73e0c8fbd5acb03ac0ca65d4dcb0fabeff0",
+  "sat_64t_hash_8t": "b19399c4f7c06ec83689ddc3da4ff73e0c8fbd5acb03ac0ca65d4dcb0fabeff0",
+  "sat_64t_legacy_v9_hash": "1e055b69f909daaa1cbd6afcf8f32ef9c1e233eb79ba30dc110e1c9b0c71275b",
+  "sat_cand_64t_1t_ms": 839.0056000000001,
+  "sat_cand_64t_8t_ms": 176.17589999999998,
+  "sat_cand_64t_hash_1t": "58bb01d8428535959ad3f0f877cb9046209e5cf41c780fdcbc4e59929bf1309e",
+  "sat_cand_64t_hash_8t": "58bb01d8428535959ad3f0f877cb9046209e5cf41c780fdcbc4e59929bf1309e",
+  "sat_cand_zero_drift": true,
+  "sat_zero_drift": true
+}
+101:  "checkpoint_format_version": 15,
+
+
+codex
+The wrapper now requires funded mode and validates all 23 diagnostic fields emitted by Rust. I’ll rerun the supplied cases with mocked host telemetry and test the audit flag and counter checks independently.
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "@'
+
+from pathlib import Path
+import json
+import re
+import sys
+sys.path.insert(0, str(Path.cwd() / \"scripts\"))
+import static_audit
+a = static_audit.run_audit()
+t = static_audit.run_self_tests()
+p = Path(\"scratch/wave2b2_fix\")
+release = re.findall(r\"test result: .+? (\\d+) passed; (\\d+) failed; (\\d+) ignored\", (p / \"cargo_test_release.log\").read_text(encoding=\"utf-8-sig\",errors=\"replace\"))
+print(json.dumps({\"audit_ok\": a[\"ok\"], \"finding_count\": a[\"finding_count\"], \"self_tests\": t, \"release_log_counts\": list(map(sum, zip(*(map(int, row) for row in release))))}))
+assert a[\"ok\"] is True and a[\"finding_count\"] == 0 and t[\"ok\"] is True and t[\"total\"] == t[\"passed\"] == 235
+
+'@ | python -B -" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command '$p = Get-Content -LiteralPath sim-life/src/lib.rs; foreach ($i in 38168..38228) { '"'{0}:{1}' -f "'$i,$p[$i-1] }; Get-Content -LiteralPath scratch/wave2b2_review/sol62_r3.md -Tail 6' in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "@'
+
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from copy import deepcopy
+from importlib.util import module_from_spec, spec_from_file_location
+from itertools import count
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+import hashlib
+import io
+import json
+import os
+import re
+import sys
+
+root = Path.cwd()
+fix = root / \"scratch\" / \"wave2b2_fix\"
+spec = spec_from_file_location(\"wave2b2_faults\", fix / \"test_r2b_wrapper.py\")
+tests = module_from_spec(spec)
+spec.loader.exec_module(tests)
+bench, wrapper = tests.bench_ac, tests.bench_ac_r2b
+virtual = fix / \".round5_virtual\"
+files = {}
+sequence = count()
+real = {name: getattr(Path, name) for name in (
+    \"open\", \"read_text\", \"read_bytes\", \"write_text\", \"stat\",
+    \"exists\", \"is_file\", \"is_dir\", \"mkdir\", \"replace\", \"unlink\",
+)}
+real_close = os.close
+fd = -42
+
+def local(p):
+    return p.is_relative_to(virtual)
+
+def call(name, impl):
+    def patched(p, *args, **kwargs):
+        if local(p):
+            return impl(p, *args, **kwargs)
+        return real[name](p, *args, **kwargs)
+    return patched
+
+def real_bytes(p):
+    if p not in files:
+        raise FileNotFoundError(p)
+    return files[p]
+
+def open_file(p, mode=\"r\", *args, **kwargs):
+    if mode == \"wb\":
+        files[p] = b\"\"
+        return io.BytesIO()
+    assert mode == \"rb\", mode
+    return io.BytesIO(real_bytes(p))
+
+def write_text(p, value, encoding=\"utf-8\"):
+    files[p] = value.encode(encoding)
+    return len(value)
+
+def read_text(p, encoding=\"utf-8\"):
+    return real_bytes(p).decode(encoding)
+
+def swap(p, target):
+    files[target] = files.pop(p)
+    return target
+
+def unlink(p, missing_ok=False):
+    if missing_ok:
+        files.pop(p, None)
+    else:
+        del files[p]
+
+def mkdtemp(prefix=\"\", dir=None):
+    parent = Path(dir)
+    if not local(parent):
+        assert parent == fix
+        parent = virtual
+    return str(parent / f\"{prefix}{next(sequence)}\")
+
+def mkstemp(prefix=\"\", suffix=\"\", dir=None):
+    p = Path(dir) / f\"{prefix}{next(sequence)}{suffix}\"
+    assert local(p)
+    files[p] = b\"\"
+    return fd, str(p)
+
+def rmtree(p, **kwargs):
+    p = Path(p)
+    assert local(p)
+    for f in list(files):
+        if f.is_relative_to(p):
+            del files[f]
+
+@contextmanager
+def temporary_directory(prefix=\"\", dir=None):
+    p = mkdtemp(prefix=prefix, dir=dir)
+    try:
+        yield p
+    finally:
+        rmtree(p)
+
+src = (root / \"verification\" / \"src\" / \"bench_r2b.rs\").read_text(encoding=\"utf-8\")
+rust_flags_block = src.split(\"fn r2b_flags_json(\", 1)[1].split(\"pub fn run_saturation_bench_r2b(\", 1)[0]
+rust_flags = set(re.findall(r'"'^'"\\s+\"(["'^"]+)":'"', rust_flags_block, re.M))
+rust_diag_block = src.split('\"r2b_work_diagnostics\".into(),', 1)[1].split('out.insert(\"phases\"', 1)[0]
+rust_diag = set(re.findall(r'"'^'"\\s+\"(["'^"]+)":'"', rust_diag_block, re.M))
+assert rust_flags == set(wrapper._EXPECTED_R2B_BOOL_FLAGS) | {\"p2_spatial_eps\"}
+assert len(rust_flags) == 19
+assert len(rust_diag) == 23
+
+with ExitStack() as stack:
+    path_ops = {
+        \"open\": open_file,
+        \"read_text\": read_text,
+        \"read_bytes\": real_bytes,
+        \"write_text\": write_text,
+        \"stat\": lambda p, **kw: SimpleNamespace(st_size=len(real_bytes(p))),
+        \"exists\": lambda p: p in files,
+        \"is_file\": lambda p: p in files,
+        \"is_dir\": lambda p: False,
+        \"mkdir\": lambda *args, **kwargs: None,
+        \"replace\": swap,
+        \"unlink\": unlink,
+    }
+    for name, impl in path_ops.items():
+        stack.enter_context(patch.object(Path, name, call(name, impl)))
+    stack.enter_context(patch.object(tests.tempfile, \"mkdtemp\", mkdtemp))
+    stack.enter_context(patch.object(tests.tempfile, \"mkstemp\", mkstemp))
+    stack.enter_context(patch.object(tests.tempfile, \"TemporaryDirectory\", temporary_directory))
+    stack.enter_context(patch.object(tests.shutil, \"rmtree\", rmtree))
+    stack.enter_context(patch.object(os, \"close\", lambda file: None if file == fd else real_close(file)))
+    stdout = io.StringIO()
+    with redirect_stdout(stdout), redirect_stderr(io.StringIO()):
+        assert tests.main() == 0
+    for line in stdout.getvalue().splitlines():
+        if line.startswith(\"CASE_\"):
+            print(line)
+
+    live_path = fix / \"performance_r2b.json\"
+    live = json.loads(live_path.read_text(encoding=\"utf-8\"))
+    live_copy = virtual / \"performance_r2b.json\"
+    files[live_copy] = live_path.read_bytes()
+    summary = wrapper.summarize_r2b_json(live_copy)
+    tel = json.loads((fix / \"performance_r2b.json.telemetry.json\").read_bytes())
+    attempt = tel[\"attempts\"][-1]
+    assert attempt[\"attempt\"] == 3 and attempt[\"child_rc\"] == 0
+    assert tel[\"exit_code\"] == 5 and tel[\"final_verdict\"] == attempt[\"outcome\"] == \"BENCH_GATE_FAILED\"
+    assert summary == attempt[\"summary\"]
+    assert len(attempt[\"checks\"]) == 8 and all(v is True for v in attempt[\"checks\"].values())
+    cfg = tel[\"args\"]
+    windows = attempt[\"post_windows\"]
+    assert bench.ac_is_ok(attempt[\"post_ac\"], cfg[\"allow_battery\"])
+    assert attempt[\"pre\"][\"ac_line_status\"] == attempt[\"post_ac\"] == 1
+    assert bench.bg_cpu_is_ok(attempt[\"bg_cpu_pct\"], cfg[\"bg_cpu_max\"])
+    assert len(windows) == 2
+    assert all(bench.defender_is_ok(w[\"def\"], cfg[\"defender_max\"]) for w in windows)
+    assert all(bench.utility_is_ok(w[\"util\"], cfg[\"utility_max\"]) for w in windows)
+    assert all(bench.perf_is_ok(w[\"perf\"], cfg[\"min_perf_pct\"], w[\"util\"]) for w in windows)
+    assert attempt[\"in_run_perf\"][\"count\"] > 0 and attempt[\"in_run_perf\"][\"mean\"] >= cfg[\"min_perf_pct\"]
+    assert attempt[\"in_run_def\"][\"count\"] > 0 and bench.defender_is_ok(attempt[\"in_run_def\"][\"max\"], cfg[\"defender_max\"])
+    assert bench.sha256_file(live_path) == summary[\"payload_sha256\"] == attempt[\"payload_sha256\"] == tel[\"payload_sha256\"]
+    assert bench.sha256_file(root / \"target/release/verification.exe\") == tel[\"exe_sha256\"]
+    d = summary[\"r2b_work_diagnostics\"]
+    assert d[\"work_closure_ok\"] is d[\"diag_hash_matches_timed\"] is True
+    assert d[\"work_closure_violations\"] == 0
+    print(\"LIVE\", json.dumps({
+        \"tps\": summary[\"measured_8thread_saturated_tps\"],
+        \"xpbd_ms\": summary[\"xpbd_core_ms\"],
+        \"measured_total_ms\": live[\"measured_total_core_ms_per_tick\"],
+        \"wall_derived_ms\": summary[\"wall_derived_total_core_ms\"],
+        \"background_cpu_pct\": attempt[\"bg_cpu_pct\"],
+        \"in_run_perf_mean_pct\": attempt[\"in_run_perf\"][\"mean\"],
+        \"in_run_def_max_pct\": attempt[\"in_run_def\"][\"max\"],
+        \"exit_code\": tel[\"exit_code\"],
+        \"payload_sha256\": tel[\"payload_sha256\"],
+        \"exe_sha256\": tel[\"exe_sha256\"],
+    }))
+
+    clean = tests.build_passing_timing_template()
+    wk = \"r2b_work_diagnostics\"
+    assert set(clean[wk]) == rust_diag
+    cases = 0
+    marker = object()
+
+    def expect(changes, desc, rc=1, expected_error=None):
+        global cases
+        p = deepcopy(clean)
+        for group, field, val in changes:
+            d = p if group is None else p[group]
+            if val is marker:
+                del d[field]
+            else:
+                d[field] = val
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            actual, out, sidecar = tests.run_case(desc, p)
+        payload = json.loads(sidecar.read_bytes())
+        assert rc == actual == payload[\"exit_code\"], (desc, actual, payload[\"attempts\"][-1].get(\"error\"))
+        expected = {0: \"CLEAN_OK\", 1: \"INVALID_JSON\", 5: \"BENCH_GATE_FAILED\"}[rc]
+        assert payload[\"final_verdict\"] == expected, (desc, payload[\"final_verdict\"])
+        assert out.exists() == (rc "'!= 1), desc
+        if rc != 1:
+            assert hashlib.sha256(out.read_bytes()).hexdigest() == payload["payload_sha256"]
+        elif expected_error:
+            assert expected_error in payload["attempts"][-1]["error"], (desc, payload["attempts"][-1]["error"])
+        rmtree(out.parent)
+        cases += 1
+
+    for flag in sorted(wrapper._EXPECTED_R2B_BOOL_FLAGS):
+        for val in (marker, False, None, 1):
+            expect([("effective_flags", flag, val)], flag, expected_error=flag)
+    for field in ("r2b_enabled_mode", "effective_flags", wk):
+        for val in (marker, False, None, []):
+            expect([(None, field, val)], field, expected_error=field)
+    for val in (marker, False, None, "0.15", 0.15000001, float("nan"), 10**400):
+        expect([("effective_flags", "p2_spatial_eps", val)], "eps", expected_error="p2_spatial_eps")
+    for field in sorted(rust_diag):
+        actual = clean[wk][field]
+        if type(actual) is bool:
+            values = (marker, None, 1)
+        elif field in ("work_max_excess_j", "work_pos_j_sum", "work_debited_j_sum"):
+            values = (marker, None, True, -1, float("nan"), float("inf"), 10**400)
+        else:
+            values = (marker, None, False, -1, 1.5)
+            if field == "size_of_organism_bytes":
+                values += (0,)
+        for val in values:
+            expect([(wk, field, val)], field, expected_error=field)
+
+    expect([(wk, "work_audit_active", False)], "inactive_audit_only", expected_error="work_audit_active")
+    expect([(wk, "work_funded_audited_ticks", 2), (wk, "work_peel_only_ticks", 2),
+            (wk, "work_audited_ticks", 3)], "funded_plus_peel", expected_error="work_peel_only_ticks")
+    for field in ("work_zero_budget_ticks", "work_nonfinite_ticks"):
+        expect([(wk, field, clean[wk]["work_audited_ticks"] + 1)], field, expected_error="inconsistent")
+    for field in sorted(k for k in rust_diag if k.startswith("audited_")):
+        expect([(wk, field, 1), (wk, "timed_" + field, 2)], field, expected_error="whole-run")
+    for field in ("timed_audited_quad_hits", "timed_audited_leg_oct_hits"):
+        expect([(wk, field, 0)], field, expected_error="inconsistent xpbd_r2b_pass")
+        expect([(wk, field, 0), (None, "xpbd_r2b_pass", False)], field, rc=5)
+    expect([(wk, "work_audited_ticks", 0), (wk, "work_funded_audited_ticks", 0),
+            (wk, "work_peel_only_ticks", 0)], "zero_audit_count", expected_error="failing counters")
+    expect([(None, "measured_8thread_saturated_tps", 10**400)], "overflow_in_frozen_validator", expected_error="too large")
+    print(f"ADDITIONAL_CASES_PASSED={cases}")
+
+'"'@ | python -B -" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ exited 1 in 293ms:
+Traceback (most recent call last):
+  File "<stdin>", line 106, in <module>
+AssertionError
+
+ succeeded in 607ms:
+38168:                                },
+38169:                            );
+38170:                            self.deaths += 1;
+38171:                            self.spent_uj += i128::from(o.atp_uj);
+38172:                            o.atp_uj = 0;
+38173:                            o.biomass = 0;
+38174:                            land_dead = true;
+38175:                        }
+38176:                        if track_strokes_land {
+38177:                            if let Some((l, is_funded, gait_cmd, gait_paid)) = land_ledger_opt {
+38178:                                if gait_cmd {
+38179:                                    self.stroke_cmd_ticks += 1;
+38180:                                }
+38181:                                if is_funded {
+38182:                                    self.stroke_funded_ticks += 1;
+38183:                                    self.stroke_fresh_paid_ticks += 1;
+38184:                                    self.stroke_fresh_paid_uj += gait_paid.max(0) as u64;
+38185:                                }
+38186:                                if !land_expected_dispatch {
+38187:                                    self.stroke_work_closure_violations += 1;
+38188:                                } else if land_write_count == 0 || !l.audited {
+38189:                                    self.stroke_work_unaudited_ticks += 1;
+38190:                                    self.stroke_work_closure_violations += 1;
+38191:                                } else {
+38192:                                    if land_write_count > 1 {
+38193:                                        self.stroke_work_closure_violations += 1;
+38194:                                    }
+38195:                                    self.stroke_work_audited_ticks += 1;
+38196:                                    if is_funded {
+38197:                                        self.stroke_work_funded_audited_ticks += 1;
+38198:                                    }
+38199:                                    self.stroke_work_debited_j_sum += l.budget_j;
+38200:                                    if l.nonfinite || !l.act_work_pos_j.is_finite() {
+38201:                                        self.stroke_work_nonfinite_ticks += 1;
+38202:                                        self.stroke_work_closure_violations += 1;
+38203:                                    } else {
+38204:                                        let aw = l.act_work_pos_j;
+38205:                                        self.stroke_work_pos_j_sum += aw;
+38206:                                        let excess = (aw - l.budget_j).max(0.0);
+38207:                                        if excess > self.stroke_work_max_excess_j {
+38208:                                            self.stroke_work_max_excess_j = excess;
+38209:                                        }
+38210:                                        if l.budget_j <= 1e-18 && aw > 1e-12 {
+38211:                                            self.stroke_work_zero_budget_ticks += 1;
+38212:                                            self.stroke_work_closure_violations += 1;
+38213:                                        } else if aw > l.budget_j * (1.0 + 1e-9) + 1e-12 {
+38214:                                            self.stroke_work_closure_violations += 1;
+38215:                                        }
+38216:                                    }
+38217:                                }
+38218:                            } else if land_expected_dispatch || land_write_count != 0 {
+38219:                                if land_expected_dispatch {
+38220:                                    self.stroke_work_unaudited_ticks += 1;
+38221:                                }
+38222:                                self.stroke_work_closure_violations += 1;
+38223:                            }
+38224:                        }
+38225:                    }
+38226:                }
+38227:                self.scratch_land_chunks = land_chunks;
+38228:            }
+## Non-Blocking Findings / Hygiene
+
+- **The proposed scope is exactly 17 files.** I verified 15 tracked modifications, two new harness files, an empty index, and zero diff on all six frozen files against `7c0d4f9`. The sealed-seed and `.sqrt()` scans returned zero hits. The static audit reproduced zero findings and **235/235** self-tests.
+- **All four Round 2 fixes passed the supplied regressions.** I reran the release test executables and observed **544 passed, 0 failed, 3 ignored**, including the refusal-cache, SIMD ledger parity, land invariance, and v15 replay tests. The matched binary rejected both cap `63` and threshold `65` with cap `64`, each with exit code `1` and zero `.gnsz` files. [Release test log](C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scratch/wave2b2_fix/cargo_test_release.log)
+- **Binary and replay evidence reproduced.** The executable matched the supplied SHA-256. Disassembly and PE unwind inspection found zero FMA instructions, four audited oct specializations, and a maximum frame of **48,680 bytes** across 632 named mechanics entries. Step 0 reproduced both 1T/8T hash matches, the pinned v9 hashes, and all three zero-drift checks. I reloaded the saved seed-24 v15 checkpoint and confirmed `16384/2048`, 10,278 resident strains, peak occupancy 14,396, and zero drift. The saved pilot had F2 disabled, while the R2B benchmark enabled it. [Unwind audit](C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scratch/wave2b2_fix/disasm_unwind.log) В· [Pilot report](C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scratch/wave2b2_fix/arm_16384_2048/pilot_20261224_40000.json)
+- **R2B Performance Close has a verified baseline.** Both saved AC payloads matched their sidecars and the executable hash, and all eight contention checks passed on both selected attempts. The control passed at **404.51 TPS / 10.0169 ms XPBD**. Full R2B passed work closure and determinism at **305.90 TPS / 12.5572 ms XPBD**. The close requires **at least 400 TPS and at most 10.12 ms XPBD**, with the wrapper defect above resolved before acceptance. [Control telemetry](C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scratch/wave2b2_fix/perf_refresh_telemetry.json) В· [R2B telemetry](C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scratch/wave2b2_fix/performance_r2b.json.telemetry.json)
+
+ succeeded in 30878ms:
+{"audit_ok": true, "finding_count": 0, "self_tests": {"ok": true, "passed": 235, "total": 235, "failed_cases": []}, "release_log_counts": []}
+
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "@'
+
+import contextlib as cx
+import copy
+import hashlib
+import importlib.util as imports
+import io
+import itertools
+import json
+import os
+from pathlib import Path
+import re
+from types import SimpleNamespace
+from unittest.mock import patch
+
+root = Path.cwd()
+fix = root / \"scratch/wave2b2_fix\"
+spec = imports.spec_from_file_location(\"faults\", fix / \"test_r2b_wrapper.py\")
+t = imports.module_from_spec(spec)
+spec.loader.exec_module(t)
+b, w = t.bench_ac, t.bench_ac_r2b
+
+src = (root / \"verification/src/bench_r2b.rs\").read_text(encoding=\"utf-8\")
+def rust_keys(block):
+    return set(re.findall(r'"'^'"\\s+\"(["'^"]+)":'"', block, re.M))
+flags = rust_keys(src.split(\"fn r2b_flags_json(\", 1)[1].split(\"pub fn run_saturation_bench_r2b(\", 1)[0])
+diag = rust_keys(src.split('\"r2b_work_diagnostics\".into(),', 1)[1].split('out.insert(\"phases\"', 1)[0])
+assert flags == set(w._EXPECTED_R2B_BOOL_FLAGS) | {\"p2_spatial_eps\"}
+print(f\"RUST_SCHEMA={len(flags)-1} bool flags, 1 epsilon, {len(diag)} diagnostics\")
+assert len(flags) == 19 and len(diag) == 26
+
+virt = fix / \".round5_virtual\"
+store = {}
+seq = itertools.count()
+def dispatch(original, virtual_op):
+    def inner(path, *args, **kwargs):
+        if path.is_relative_to(virt):
+            return virtual_op(path, *args, **kwargs)
+        return original(path, *args, **kwargs)
+    return inner
+
+def open_mem(path, mode, *args, **kwargs):
+    if mode == \"wb\":
+        store[path] = b\"\"
+        return io.BytesIO()
+    assert mode == \"rb\"
+    return io.BytesIO(store[path])
+
+def put(path, s, encoding=\"utf-8\"):
+    store[path] = s.encode(encoding)
+    return len(s)
+
+def move(path, target):
+    store[target] = store.pop(path)
+    return target
+
+def cleanup(p, **kwargs):
+    assert Path(p).is_relative_to(virt)
+    for f in list(store):
+        if f.is_relative_to(p):
+            del store[f]
+
+def new_dir(prefix=\"\", dir=None):
+    directory = Path(dir)
+    if directory == fix:
+        directory = virt
+    assert directory.is_relative_to(virt)
+    return str(directory / f\"{prefix}{next(seq)}\")
+
+@cx.contextmanager
+def temp_dir(prefix=\"\", dir=None):
+    result = new_dir(prefix, dir)
+    try:
+        yield result
+    finally:
+        cleanup(result)
+
+def temp_file(prefix, suffix, dir):
+    p = Path(dir)
+    assert p.is_relative_to(virt)
+    out = p / f\"{prefix}{next(seq)}{suffix}\"
+    store[out] = b\"\"
+    return -42, str(out)
+
+close_real = os.close
+ops = {
+    \"read_text\": lambda p, encoding=\"utf-8\": store[p].decode(encoding),
+    \"read_bytes\": store.__getitem__,
+    \"write_text\": put,
+    \"replace\": move,
+    \"unlink\": lambda p, missing_ok=False: store.pop(p, None),
+    \"open\": open_mem,
+    \"stat\": lambda p, **kw: SimpleNamespace(st_size=len(store[p])),
+    \"is_file\": lambda p: p in store,
+    \"is_dir\": lambda p: False,
+    \"exists\": lambda p: p in store,
+    \"mkdir\": lambda *a, **kw: None,
+}
+with cx.ExitStack() as scope:
+    for name, op in ops.items():
+        scope.enter_context(patch.object(Path, name, dispatch(getattr(Path, name), op)))
+    for mod, name, op in [
+        (t.tempfile, \"mkdtemp\", new_dir),
+        (t.tempfile, \"TemporaryDirectory\", temp_dir),
+        (t.tempfile, \"mkstemp\", temp_file),
+        (t.shutil, \"rmtree\", cleanup),
+        (os, \"close\", lambda fd: None if fd == -42 else close_real(fd)),
+    ]:
+        scope.enter_context(patch.object(mod, name, op))
+    output = io.StringIO()
+    with cx.redirect_stdout(output), cx.redirect_stderr(io.StringIO()):
+        assert t.main() == 0
+    print(\"\\n\".join(line for line in output.getvalue().splitlines() if line.startswith(\"CASE_\")))
+
+    p = fix / \"performance_r2b.json\"
+    v = virt / p.name
+    store[v] = p.read_bytes()
+    live = json.loads(store[v])
+    tel = json.loads((fix / (p.name + \".telemetry.json\")).read_bytes())
+    a = tel[\"attempts\"][-1]
+    cfg = tel[\"args\"]
+    ws = a[\"post_windows\"]
+    s = w.summarize_r2b_json(v)
+    assert s == a[\"summary\"], [k for k in s if s[k] "'!= a["summary"].get(k)]
+    assert len(a["checks"]) == 8 and all(val is True for val in a["checks"].values())
+    assert a["attempt"] == 3 and a["child_rc"] == 0 and tel["exit_code"] == 5
+    assert tel["final_verdict"] == a["outcome"] == "BENCH_GATE_FAILED"
+    assert a["pre"]["ac_line_status"] == a["post_ac"] == 1
+    assert b.ac_is_ok(a["post_ac"], cfg["allow_battery"])
+    assert b.bg_cpu_is_ok(a["bg_cpu_pct"], cfg["bg_cpu_max"])
+    assert len(ws) == 2
+    assert all(b.defender_is_ok(x["def"], cfg["defender_max"]) for x in ws)
+    assert all(b.utility_is_ok(x["util"], cfg["utility_max"]) for x in ws)
+    assert all(b.perf_is_ok(x["perf"], cfg["min_perf_pct"], x["util"]) for x in ws)
+    assert a["in_run_perf"]["count"] > 0 and a["in_run_perf"]["mean"] >= cfg["min_perf_pct"]
+    assert a["in_run_def"]["count"] > 0 and b.defender_is_ok(a["in_run_def"]["max"], cfg["defender_max"])
+    assert b.sha256_file(p) == a["payload_sha256"] == s["payload_sha256"] == tel["payload_sha256"]
+    assert b.sha256_file(root / "target/release/verification.exe") == tel["exe_sha256"]
+    dk = "r2b_work_diagnostics"
+    assert s[dk]["work_closure_ok"] is s[dk]["diag_hash_matches_timed"] is True
+    assert s[dk]["work_closure_violations"] == 0
+    print("LIVE", json.dumps({
+        "tps": s["measured_8thread_saturated_tps"], "xpbd_ms": s["xpbd_core_ms"],
+        "measured_total_ms": live["measured_total_core_ms_per_tick"],
+        "wall_derived_ms": s["wall_derived_total_core_ms"], "bg_cpu_pct": a["bg_cpu_pct"],
+        "in_run_perf_mean": a["in_run_perf"]["mean"], "in_run_def_max": a["in_run_def"]["max"],
+        "xpbd_pass": s["xpbd_r2b_pass"], "exit_code": tel["exit_code"],
+        "payload_sha": tel["payload_sha256"], "exe_sha": tel["exe_sha256"],
+    }))
+
+    clean = t.build_passing_timing_template()
+    assert set(clean[dk]) == diag
+    removed = object()
+    count = 0
+    def check(changes, error=None, rc=1):
+        global count
+        doc = copy.deepcopy(clean)
+        for group, key, val in changes:
+            node = doc[group] if group else doc
+            if val is removed:
+                del node[key]
+            else:
+                node[key] = val
+        with cx.redirect_stdout(io.StringIO()), cx.redirect_stderr(io.StringIO()):
+            actual, out, tel_path = t.run_case("extra", doc)
+        assert tel_path.is_file(), changes
+        payload = json.loads(tel_path.read_bytes())
+        assert actual == rc == payload["exit_code"], (changes, payload)
+        assert payload["final_verdict"] == {1: "INVALID_JSON", 5: "BENCH_GATE_FAILED"}[rc], changes
+        assert out.exists() == (rc == 5), changes
+        if error:
+            assert error in payload["attempts"][-1]["error"], (changes, payload["attempts"][-1]["error"])
+        if rc == 5:
+            assert hashlib.sha256(out.read_bytes()).hexdigest() == payload["payload_sha256"]
+        cleanup(out.parent)
+        count += 1
+
+    for flag in w._EXPECTED_R2B_BOOL_FLAGS:
+        for val in (removed, False, None, 1):
+            check([("effective_flags", flag, val)], flag)
+    for key in ("r2b_enabled_mode", "effective_flags", dk):
+        for val in (removed, False, None, []):
+            check([(None, key, val)], key)
+    for val in (removed, True, None, "0.15", 0.15000001, float("nan"), 10**400):
+        check([("effective_flags", "p2_spatial_eps", val)], "p2_spatial_eps")
+    for key in sorted(diag):
+        val = clean[dk][key]
+        if type(val) is bool:
+            variants = (removed, None, 1)
+        elif key in {"work_pos_j_sum", "work_debited_j_sum", "work_max_excess_j"}:
+            variants = (removed, None, True, -1.0, float("nan"), float("inf"), 10**400)
+        else:
+            variants = (removed, None, False, -1, 1.5)
+            if key == "size_of_organism_bytes":
+                variants += (0,)
+        for variant in variants:
+            check([(dk, key, variant)], key)
+    check([(dk, "work_audit_active", False)], "work_audit_active")
+    check([(dk, "work_funded_audited_ticks", 2), (dk, "work_peel_only_ticks", 2),
+           (dk, "work_audited_ticks", 3)], "work_peel_only_ticks")
+    for key in ("work_zero_budget_ticks", "work_nonfinite_ticks"):
+        check([(dk, key, clean[dk]["work_audited_ticks"] + 1)], "inconsistent")
+    for key in sorted(k for k in diag if k.startswith("audited_")):
+        check([(dk, key, 1), (dk, "timed_" + key, 2)], "whole-run")
+    for key in ("timed_audited_quad_hits", "timed_audited_leg_oct_hits"):
+        check([(dk, key, 0)], "inconsistent xpbd_r2b_pass")
+        check([(dk, key, 0), (None, "xpbd_r2b_pass", False)], rc=5)
+    check([(dk, "work_audited_ticks", 0), (dk, "work_funded_audited_ticks", 0),
+           (dk, "work_peel_only_ticks", 0)], "failing counters")
+    check([(None, "measured_8thread_saturated_tps", 10**400)], "too large")
+    print(f"ADDITIONAL_CASES_PASSED={count}")
+
+'"'@ | python -B -" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ succeeded in 4254ms:
+RUST_SCHEMA=18 bool flags, 1 epsilon, 26 diagnostics
+CASE_A_OK: timing=pass, work_closure_violations=1 -> rc=5, BENCH_GATE_FAILED, evidence saved
+CASE_B_OK: tampered work_closure_ok=True with violations=1 -> rc=1, INVALID_JSON
+CASE_C_OK: tampered passed=True with work_closure_ok=False -> rc=1, INVALID_JSON
+CASE_D_OK: timing=pass, work_closure_ok=True -> rc=0, CLEAN_OK, evidence saved
+CASE_E_OK: work_audit_active=False + use_funded_target_slew=False -> rc=1, INVALID_JSON
+CASE_F_OK: work_audit_active=False + use_funded_target_slew=None -> rc=1, INVALID_JSON
+CASE_G_OK: missing work_pos_j_sum -> rc=1, INVALID_JSON
+CASE_H_OK: work_debited_j_sum=True -> rc=1, INVALID_JSON
+CASE_I_OK: work_funded_audited_ticks > work_audited_ticks -> rc=1, INVALID_JSON
+CASE_J_OK: 10**400 overflow in work_max_excess_j -> rc=1, INVALID_JSON, sidecar saved
+LIVE {"tps": 302.8206800027632, "xpbd_ms": 12.489246875, "measured_total_ms": 16.86925419998169, "wall_derived_ms": 16.91346669998169, "bg_cpu_pct": 3.458900705695259, "in_run_perf_mean": 140.54809937813692, "in_run_def_max": 7.527733374187847, "xpbd_pass": false, "exit_code": 5, "payload_sha": "47a38fe4185c40f112394a7ad63d68e1b0742a93ffc135c810ce96dfc95d7824", "exe_sha": "0a25e0fd7e9ae6cbb74484183e93a83a30377fbacec6760ce59023b73775a197"}
+ADDITIONAL_CASES_PASSED=238
+
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "rg -n '\"(enable_f2_same_layer_par|checkpoint_format_version|tick|seed|use_funded_target_slew|p2_spatial_eps|active_strains|strain_arena_occupancy|ckpt_zero_drift)\"|RC=' scratch/wave2b2_fix/inspect_ckpt.log scratch/wave2b2_fix/arm_16384_2048.log scratch/wave2b2_fix/arm_16384_2048 -g '*.json' -g '*.log' -m 18; rg -n 'measured_8thread_saturated_tps|\"phase\": \"xpbd\"|payload_sha256|exit_code' artifacts/performance.json scratch/wave2b2_fix/perf_refresh_telemetry.json -m 7; git status --porcelain=v1 --untracked-files=normal" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ succeeded in 95ms:
+scratch/wave2b2_fix/arm_16384_2048.log:6:    "enable_f2_same_layer_par": false,
+scratch/wave2b2_fix/arm_16384_2048.log:10:    "p2_spatial_eps": 0.15,
+scratch/wave2b2_fix/arm_16384_2048.log:12:    "seeds": 1,
+scratch/wave2b2_fix/arm_16384_2048.log:13:    "start_seed": 98,
+scratch/wave2b2_fix/arm_16384_2048.log:14:    "ticks": 40000,
+scratch/wave2b2_fix/arm_16384_2048.log:17:    "use_funded_target_slew": true,
+scratch/wave2b2_fix/arm_16384_2048.log:30:        "contributing_seeds": 1,
+scratch/wave2b2_fix/arm_16384_2048.log:40:        "contributing_seeds": 1,
+scratch/wave2b2_fix/arm_16384_2048.log:50:        "contributing_seeds": 1,
+scratch/wave2b2_fix/arm_16384_2048.log:60:        "contributing_seeds": 1,
+scratch/wave2b2_fix/arm_16384_2048.log:70:        "contributing_seeds": 1,
+scratch/wave2b2_fix/arm_16384_2048.log:80:        "contributing_seeds": 1,
+scratch/wave2b2_fix/arm_16384_2048.log:90:        "contributing_seeds": 1,
+scratch/wave2b2_fix/arm_16384_2048.log:100:        "contributing_seeds": 1,
+scratch/wave2b2_fix/arm_16384_2048.log:110:        "contributing_seeds": 1,
+scratch/wave2b2_fix/arm_16384_2048.log:120:        "contributing_seeds": 1,
+scratch/wave2b2_fix/arm_16384_2048.log:130:        "contributing_seeds": 1,
+scratch/wave2b2_fix/arm_16384_2048.log:140:        "contributing_seeds": 1,
+scratch/wave2b2_fix/inspect_ckpt.log:29:    "active_strains": 10278,
+
+scratch/wave2b2_fix/inspect_ckpt.log:50:    "first_refusal_tick": null,
+
+scratch/wave2b2_fix/inspect_ckpt.log:62:    "last_refusal_tick": 0,
+
+scratch/wave2b2_fix/inspect_ckpt.log:77:    "saturated_ticks": 0,
+
+scratch/wave2b2_fix/inspect_ckpt.log:82:    "window_start_tick": 0
+
+scratch/wave2b2_fix/inspect_ckpt.log:95:    "cap_denied_distinct_ticks": 3310,
+
+scratch/wave2b2_fix/inspect_ckpt.log:101:  "checkpoint_format_version": 15,
+
+scratch/wave2b2_fix/inspect_ckpt.log:152:      "biter_ticks_no_prey_in_cell": 0,
+
+scratch/wave2b2_fix/inspect_ckpt.log:161:      "near_biter_missing_gut_or_atp_ticks": 0,
+
+scratch/wave2b2_fix/inspect_ckpt.log:172:      "active_strains": 10278,
+
+scratch/wave2b2_fix/inspect_ckpt.log:197:      "first_refusal_tick": null,
+
+scratch/wave2b2_fix/inspect_ckpt.log:209:      "last_refusal_tick": 0,
+
+scratch/wave2b2_fix/inspect_ckpt.log:224:      "saturated_ticks": 0,
+
+scratch/wave2b2_fix/inspect_ckpt.log:229:      "window_start_tick": 0
+
+scratch/wave2b2_fix/inspect_ckpt.log:234:      "closure_violation_ticks": 0,
+
+scratch/wave2b2_fix/inspect_ckpt.log:235:      "cmd_ticks": 40960,
+
+scratch/wave2b2_fix/inspect_ckpt.log:236:      "escrow_only_ticks": 16,
+
+scratch/wave2b2_fix/inspect_ckpt.log:237:      "fresh_paid_ticks": 37504,
+
+scratch/wave2b2_fix/arm_16384_2048\pilot_20261224_40000.json:490:      "use_funded_target_slew": true,
+scratch/wave2b2_fix/arm_16384_2048\pilot_20261224_40000.json:2567:    "active_strains": 10278,
+scratch/wave2b2_fix/arm_16384_2048\pilot_20261224_40000.json:2588:    "first_refusal_tick": null,
+scratch/wave2b2_fix/arm_16384_2048\pilot_20261224_40000.json:2600:    "last_refusal_tick": 0,
+scratch/wave2b2_fix/arm_16384_2048\pilot_20261224_40000.json:2615:    "saturated_ticks": 0,
+scratch/wave2b2_fix/arm_16384_2048\pilot_20261224_40000.json:2620:    "window_start_tick": 0
+scratch/wave2b2_fix/arm_16384_2048\pilot_20261224_40000.json:2650:    "cap_denied_distinct_ticks": 3310,
+scratch/wave2b2_fix/arm_16384_2048\pilot_20261224_40000.json:2669:      "tick": 5000
+scratch/wave2b2_fix/arm_16384_2048\pilot_20261224_40000.json:2682:      "tick": 10000
+scratch/wave2b2_fix/arm_16384_2048\pilot_20261224_40000.json:2695:      "tick": 40000
+scratch/wave2b2_fix/arm_16384_2048\pilot_20261224_40000.json:2827:        "birth_tick": 14776,
+scratch/wave2b2_fix/arm_16384_2048\pilot_20261224_40000.json:2835:        "first_any_stroke_tick": 14817,
+scratch/wave2b2_fix/arm_16384_2048\pilot_20261224_40000.json:2841:        "last_seen_tick": 17119,
+scratch/wave2b2_fix/arm_16384_2048\pilot_20261224_40000.json:2842:        "obs_ticks": 2344,
+scratch/wave2b2_fix/arm_16384_2048\pilot_20261224_40000.json:2849:        "seed": 20261224,
+scratch/wave2b2_fix/arm_16384_2048\pilot_20261224_40000.json:2850:        "stage2_tick": 14848,
+scratch/wave2b2_fix/arm_16384_2048\pilot_20261224_40000.json:2851:        "stage3_tick": 14848,
+scratch/wave2b2_fix/arm_16384_2048\pilot_20261224_40000.json:2858:        "stage4_tick": 14849
+rg: artifacts/performance.json: Отказано в доступе. (os error 5)
+scratch/wave2b2_fix/perf_refresh_telemetry.json:69:      "payload_sha256": "11181f311681ab58fdb9305255b86404eee52c970665c73233e8f40b3e554f94",
+scratch/wave2b2_fix/perf_refresh_telemetry.json:71:        "measured_8thread_saturated_tps": 402.7064389613446,
+scratch/wave2b2_fix/perf_refresh_telemetry.json:90:        "payload_sha256": "11181f311681ab58fdb9305255b86404eee52c970665c73233e8f40b3e554f94"
+scratch/wave2b2_fix/perf_refresh_telemetry.json:159:      "payload_sha256": "1662c7a19291d5d342c715f483c7a0261b2b9b0ca4f900a7ae47f9bc532f4ba9",
+scratch/wave2b2_fix/perf_refresh_telemetry.json:161:        "measured_8thread_saturated_tps": 381.78913547429545,
+scratch/wave2b2_fix/perf_refresh_telemetry.json:180:        "payload_sha256": "1662c7a19291d5d342c715f483c7a0261b2b9b0ca4f900a7ae47f9bc532f4ba9"
+scratch/wave2b2_fix/perf_refresh_telemetry.json:251:      "payload_sha256": "d68ce22763636626ca1fc7118184b73c3796ed9de7f45de15763da961988b0c2",
+warning: unable to access 'C:\Users\George/.config/git/ignore': Permission denied
+warning: unable to access 'C:\Users\George/.config/git/ignore': Permission denied
+ M Cargo.lock
+ M artifacts/performance.json
+ M sim-life/src/land.rs
+ M sim-life/src/lib.rs
+ M sim-life/src/mechanics.rs
+ M sim-life/src/mechanics/legged_oct_avx2.rs
+ M sim-life/src/mechanics/proto3_simd.rs
+ M sim-life/src/organism_wire.rs
+ M sim-patho/Cargo.toml
+ M sim-patho/src/host.rs
+ M sim-patho/src/lib.rs
+ M sim-patho/src/strain.rs
+ M sim-world/src/lib.rs
+ M verification/src/main.rs
+ M world-server/src/history.rs
+?? scratch/
+?? scripts/bench_ac_r2b.py
+?? verification/report/pilot_200k_step0b/
+?? verification/report/pilot_40k_step0b/
+?? verification/report/pilot_40k_step1rd2/
+?? verification/report/pilot_40k_step1rd3/
+?? verification/report/pilot_40k_step1rd4/
+?? verification/report/pilot_40k_step1rd5a/
+?? verification/src/bench_r2b.rs
+
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command '$fix = '"'scratch/wave2b2_fix'; "'$matchesInLog = rg '"'test result: .* passed; .* failed; .* ignored' \""'$fix/cargo_test_release.log"; $counts = @([int]0,[int]0,[int]0); foreach ($line in $matchesInLog) { if ($line -match '"'(\\d+) passed; (\\d+) failed; (\\d+) ignored') { foreach ("'$i in 0..2) { $counts[$i] += [int]$Matches[$i+1] } } }; Write-Output ('"'release passed={0} failed={1} ignored={2}' -f "'$counts[0],$counts[1],$counts[2]); $p = Get-Content -LiteralPath artifacts/performance.json -Raw | ConvertFrom-Json; $t = Get-Content -LiteralPath "$fix/perf_refresh_telemetry.json" -Raw | ConvertFrom-Json; $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath artifacts/performance.json).Hash; $xpbd = $p.phases | Where-Object phase -eq xpbd; [pscustomobject]@{tps=$p.measured_8thread_saturated_tps;xpbd_ms=$xpbd.measured_core_ms_per_tick;verdict=$t.final_verdict;hash_match=$hash -eq $t.payload_sha256;exe_hash=$t.exe_sha256}; git diff --name-only 7c0d4f9 -- verification/gates.toml sim-world/src/flux.rs verification/src/bench.rs scripts/static_audit.py scripts/bench_ac.py sim-life/src/mechanics/quad_avx2.rs' in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ succeeded in 292ms:
+release passed=544 failed=0 ignored=3
+
+
+tps        : 404,5131021161724
+xpbd_ms    : 10,01693125
+verdict    : CLEAN_OK
+hash_match : True
+exe_hash   : 0a25e0fd7e9ae6cbb74484183e93a83a30377fbacec6760ce59023b73775a197
+
+
+
+
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command "rg -n -i -g '*.md' 'full.flag|F2 disabled|enable-f2-same-layer-par|perf close|perf.*close' scratch/wave2b2_review/prompt_sol62_r3.md scratch/wave2b2_review/prompt_sol62_r4.md scratch/wave2b2_review/sol62_r4.md docs; rg -l --hidden -g '*.json' -g '*.log' '\"enable_f2_same_layer_par\": true' scratch verification/report -m 1" in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ exited 1 in 152ms:
+scratch/wave2b2_review/prompt_sol62_r3.md:74:     - Clean AC Attempt 3 (`BgCPU=1.19%`, `InRunPerf mean=141.46%`, `InRunDef max=0.0%`, all 8 `checks=true`, `in_run_perf`/`in_run_def`/`in_run_util`/`checks` logged), exited `RC=5` (`BENCH_GATE_FAILED` strictly on perf gate prior to post-commit R2B Perf Close): `measured_8thread_saturated_tps = 305.90`, `xpbd_core_ms = 12.5572 ms`, `measured_total_core_ms = 16.9592 ms`, `wall_derived_total_core_ms = 17.0040 ms`, `size_of_organism_bytes = 1448`.
+scratch/wave2b2_review/prompt_sol62_r3.md:76:- **Fresh Full-Flag Seed-24 (`20261224`) `16384/2048` 40k Pilot + `inspect-world` (`scratch/wave2b2_fix/arm_16384_2048/pilot_20261224_40000.{json,gnsz}`, `scratch/wave2b2_fix/inspect_ckpt.log`):**
+scratch/wave2b2_review/prompt_sol62_r3.md:89:- **Non-Blocking Findings / Hygiene (if any):** confirm clean 17-file commit readiness and R2B Performance Close readiness (`xpbd_core_ms = 12.5572 ms -> <= 10.12 ms`, `TPS >= 400`).
+scratch/wave2b2_review/sol62_r4.md:14:- I recomputed the saved live payload’s summary and matched it to attempt 5’s sidecar, including the payload and executable hashes. All eight host checks passed under the recorded thresholds. Work closure passed at **294.32 TPS and 12.5422 ms XPBD**. After wrapper approval, R2B Perf Close remains the next step: **at least 400 TPS, at most 10.12 ms XPBD, and at most 20.0 ms total core time**, with work closure and the existing gates satisfied. [Live telemetry](C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scratch/wave2b2_fix/performance_r2b.json.telemetry.json)
+scratch/wave2b2_review/prompt_sol62_r4.md:30:- **Unchanged Verified Substrate:** Exact 17-file diff, `0` frozen-file diff vs `7c0d4f9`, `scripts/static_audit.py` -> `0` findings (`235/235`), `544/544` release tests passed, CLI negative checks (`rc=1`, `0` `.gnsz`), `disasm_unwind.log` (`0` FMA, `48,680 B` max frame, `4` oct monos), `step0_check.json`, `artifacts/performance.json` (`404.51 TPS / 10.0169 ms`), full-flag Seed-24 `16384/2048` 40k pilot + `inspect-world` v15.
+scratch/wave2b2_review/prompt_sol62_r4.md:40:- **Non-Blocking Notes / Commit Readiness:** confirm 17-file commit readiness and R2B Perf Close next step.
+rg: scratch\bench_r2_remed_3.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_r2_remed_1_contended_1_qvftev_0.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w5\profile_8t.json: Отказано в доступе. (os error 5)
+rg: scratch\wave2_2h_sat_ac_1_contended_3__1_8uuaa.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w3\profile_8t.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_r2_remed_1_contended_1_4yukfwgy.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w5\performance.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_r2_remed_2.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w3\performance.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_r2_remed_1_contended_6_e1s_baio.json: Отказано в доступе. (os error 5)
+rg: scratch\wave2_2h_sat_ac_1_contended_3_4ph2t2jr.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_r2_remed_1_contended_5_v5i4kl6d.json: Отказано в доступе. (os error 5)
+rg: scratch\wave2_2h_sat_ac_1_contended_2_6rzebz9_.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w4\profile_8t.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_r2_remed_1_contended_4_dhjquoxr.json: Отказано в доступе. (os error 5)
+rg: scratch\wave2_2h_sat_ac_1_contended_2_2ig16vvt.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w4\performance.json: Отказано в доступе. (os error 5)
+rg: scratch\wave2_2h_sat_ac_1_contended_1_ubcsti2f.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_r2_remed_1_contended_4_3ztxxcf8.json: Отказано в доступе. (os error 5)
+rg: scratch\wave2_2h_sat_ac_1_contended_1_et5aq6cr.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_r2_remed_1_contended_3_lhgk7va8.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_r2_remed_1.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_r2_remed_1_contended_3_k7ddaecn.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_r2_remed_1_contended_3_ihojgmi8.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_r2_remed_1_contended_2_p09g64lj.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w9\profile_8t.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_r2_remed_1_contended_2_bbkrracc.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w9\performance_rep1.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_r2_remed_1_contended_2_avxkf8sj.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_r2_remed_1_contended_2_aqfffre5.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_r2_remed_1_contended_1_tdwwc7jy.json: Отказано в доступе. (os error 5)
+rg: scratch\wave2_2h_diag_check_contended_1_af0uet09.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_r2_remed_1_contended_1_sve9ldf5.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w8\profile_8t.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w8\performance_contended_1_8d0gmep1.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w8\performance.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_r2_remed_3_contended_3_gw03ak4b.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_r2_remed_3_contended_2_pmlrheyj.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_r2_remed_3_contended_2_dxjroqt8.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w7\profile_8t.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_r2_remed_3_contended_1_j_lj_kvy.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w7\performance.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_r2_remed_3_contended_1_1d9k24ge.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_r2_remed_3_contended_6_jjsimg40.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w6\profile_8t.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_r2_remed_3_contended_5_6fk7vwwm.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w6\performance.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_r2_remed_3_contended_4_bjv_z2yn.json: Отказано в доступе. (os error 5)
+rg: scratch\gate1_v21_ac_1_contended_1_sr0484ge.json: Отказано в доступе. (os error 5)
+rg: scratch\prof_r2_remed.json: Отказано в доступе. (os error 5)
+rg: scratch\wave2b2_fix\test_r2b_case_d_clean_pass_uwskyvde: Отказано в доступе. (os error 5)
+rg: scratch\wave2b2_fix\test_r2b_case_c_tamper_passed_jw0ekqa1: Отказано в доступе. (os error 5)
+rg: scratch\wave2b2_fix\test_r2b_case_b_tamper_work_ok_e81o3o3m: Отказано в доступе. (os error 5)
+rg: scratch\prof_r2_remed3.json: Отказано в доступе. (os error 5)
+rg: scratch\wave2b2_fix\test_r2b_case_a_work_fail_maq50zgf: Отказано в доступе. (os error 5)
+rg: scratch\prof_r2_remed_contended_1_7iipm7p4.json: Отказано в доступе. (os error 5)
+rg: scratch\prof_r2_remed2_contended_5_q1wwfhu6.json: Отказано в доступе. (os error 5)
+rg: scratch\prof_r2_remed3_contended_1_vr5_9i3z.json: Отказано в доступе. (os error 5)
+rg: scratch\prof_r2_remed2_contended_4_p75g997a.json: Отказано в доступе. (os error 5)
+rg: scratch\prof_r2_remed2_contended_3_cu32rnb8.json: Отказано в доступе. (os error 5)
+rg: scratch\prof_r2_remed2_contended_2_stx00_if.json: Отказано в доступе. (os error 5)
+rg: scratch\prof_r2_remed2_contended_1_1gp7mt0c.json: Отказано в доступе. (os error 5)
+rg: scratch\wave2b2_fix\performance_r2b.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w12\profile_8t.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w12\performance_rep3.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w12\performance_rep2.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w12\performance_rep1.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w11\profile_8t.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w11\performance_rep1.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w10\profile_8t.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w10\performance_rep1.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w1\profile_8t_contended_2_qlvorqtf.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w1\profile_8t_contended_1_jy0_kb0w.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w1\profile_8t.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w1\performance.json: Отказано в доступе. (os error 5)
+rg: scratch\wave2b2_ac\cand_1_contended_3_wp42474w.json: Отказано в доступе. (os error 5)
+rg: scratch\wave2b2_ac\cand_1_contended_6_qor6f3tz.json: Отказано в доступе. (os error 5)
+rg: scratch\wave2b2_ac\cand_1_contended_4_jrez45oq.json: Отказано в доступе. (os error 5)
+rg: scratch\wave2b2_ac\r2b_1.json: Отказано в доступе. (os error 5)
+rg: scratch\wave2b2_ac\cand_1_contended_2_qpbypfzz.json: Отказано в доступе. (os error 5)
+rg: scratch\wave2b2_ac\r2b_1_contended_1_dvdz1ksp.json: Отказано в доступе. (os error 5)
+rg: scratch\wave2b2_ac\cand_1_contended_5_bbduwpwd.json: Отказано в доступе. (os error 5)
+rg: scratch\wave2b2_ac\cand_1_contended_3_zw0bseyk.json: Отказано в доступе. (os error 5)
+rg: scratch\wave2b2_ac\cand_1_contended_2_hl1o52ev.json: Отказано в доступе. (os error 5)
+rg: scratch\wave2b2_ac\cand_1_contended_1_eycy31xj.json: Отказано в доступе. (os error 5)
+rg: scratch\wave2b2_ac\cand_1_contended_1_dnep4bfg.json: Отказано в доступе. (os error 5)
+rg: scratch\wave2b2_ac\cand_1.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w2\profile_8t.json: Отказано в доступе. (os error 5)
+rg: scratch\bench_m3c2c_w2\performance.json: Отказано в доступе. (os error 5)
+
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command '$p = Get-Content -LiteralPath scratch/wave2b2_review/prompt_sol62_r3.md; $p[74..83]; Get-Content -LiteralPath scratch/wave2b2_fix/arm_16384_2048.log -TotalCount 22' in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+exec
+"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command '$expected = @('"'Cargo.lock','artifacts/performance.json','sim-life/src/land.rs','sim-life/src/lib.rs','sim-life/src/mechanics.rs','sim-life/src/mechanics/legged_oct_avx2.rs','sim-life/src/mechanics/proto3_simd.rs','sim-life/src/organism_wire.rs','sim-patho/Cargo.toml','sim-patho/src/host.rs','sim-patho/src/lib.rs','sim-patho/src/strain.rs','sim-world/src/lib.rs','verification/src/main.rs','world-server/src/history.rs'); "'$tracked = @(git diff --name-only HEAD); $staged = @(git diff --cached --name-only); $new = @(git ls-files --others --exclude-standard -- scripts/bench_ac_r2b.py verification/src/bench_r2b.rs); $frozen = @(git diff --name-only 7c0d4f9 -- verification/gates.toml sim-world/src/flux.rs verification/src/bench.rs scripts/static_audit.py scripts/bench_ac.py sim-life/src/mechanics/quad_avx2.rs); if ((Compare-Object $expected $tracked) -or $new.Count -ne 2 -or $staged.Count -ne 0 -or $frozen.Count -ne 0) { exit 1 }; Write-Output ('"'tracked={0} new_harness={1} staged={2} frozen_diffs={3}' -f "'$tracked.Count,$new.Count,$staged.Count,$frozen.Count)' in C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution
+ succeeded in 50ms:
+     - Work-closure & determinism ALL PASS: `work_closure_ok = true`, `diag_hash_matches_timed = true`, `work_closure_violations = 0`, `work_unaudited_ticks = 0`, `work_nonfinite_ticks = 0`, `work_max_excess_j = 0.0`, `work_audited_ticks = 215405`, `work_funded_audited_ticks = 42109`, `timed_audited_quad_hits = 23857`, `timed_audited_leg_oct_hits = 18360`, `workload_hashes_match = true`, `world_audit_passed = true`.
+- **Fresh Full-Flag Seed-24 (`20261224`) `16384/2048` 40k Pilot + `inspect-world` (`scratch/wave2b2_fix/arm_16384_2048/pilot_20261224_40000.{json,gnsz}`, `scratch/wave2b2_fix/inspect_ckpt.log`):**
+  - `use_funded_target_slew = true`, `zero_drift = true`, `conservation_audit.world_audit_ok = true`, `elemental_zero_drift = true`, all 8 elemental deltas `== "0"`, `living_water_delta_umol = 0`, `living_organic_delta_umol = 0`, `particle_partition_delta_umol = 0`, `orphan_infected_hosts = 0`, `duplicate_host_owners = 0`.
+  - `work_closure_violations = 0`, `work_unaudited_ticks = 0`, `work_nonfinite_ticks = 0`, `work_max_excess_j = 0.0`, `work_audited_ticks = 4,545,012`, `work_funded_audited_ticks = 162,925`, `audited_quad_hits = 971,281`, `audited_quad_budget_fallbacks = 0`, `total_capacity_refusals = 0`.
+  - `inspect-world` on `pilot_20261224_40000.gnsz`: RC=0, `checkpoint_format_version = 15`, `checkpoint_provenance_notes = []`, `active_strains = 10278`, `peak_arena_occupancy = 14396`, `strain_cap = 16384`, `phase2_prune_threshold = 2048`, `zero_drift = true`.
+
+---
+
+## 4. Required Output Format
+
+{
+  "config": {
+    "disable_fixed_rollout_candidates": true,
+    "disable_optical_relief": true,
+    "disable_sh_linear_slip": true,
+    "enable_f2_same_layer_par": false,
+    "intralocus_recomb": true,
+    "mutation_rate": 0.05,
+    "p1_interface_mix": true,
+    "p2_spatial_eps": 0.15,
+    "p3_mass_action_bed": true,
+    "seeds": 1,
+    "start_seed": 98,
+    "ticks": 40000,
+    "use_age_expenditure_senescence": true,
+    "use_energetic_germination": true,
+    "use_funded_target_slew": true,
+    "use_non_interpenetrating_birth": true,
+    "use_physical_modal_admission": true,
+    "use_prepaid_stroke_escrow": true,
+    "use_projected_area_optical": true,
+    "use_settled_interoception": true,
+
+ succeeded in 251ms:
+warning: in the working copy of 'Cargo.lock', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'artifacts/performance.json', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'sim-life/src/lib.rs', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'sim-life/src/mechanics/proto3_simd.rs', LF will be replaced by CRLF the next time Git touches it
+tracked=15 new_harness=2 staged=0 frozen_diffs=0
+
+codex
+**VERDICT:** `APPROVE_WAVE2B2_COMMIT`
+
+## Blocking Defects
+
+None. All three R4 blockers are fixed.
+
+1. The wrapper requires R2B mode, all 18 production flags set to literal `true`, `p2_spatial_eps` within `1e-12` of `0.15`, and an active work audit. A passing result requires a positive audited tick count and timed hits on both SIMD paths. [Wrapper](/C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scripts/bench_ac_r2b.py:86)
+2. The Rust payload emits **26 diagnostic fields**. The wrapper validates all 26 and enforces the specified tick-count bounds and all six whole-run versus timed SIMD counter relationships. [Rust payload](/C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/verification/src/bench_r2b.rs:739)
+3. Numeric overflow returns `1` with an `INVALID_JSON` sidecar and leaves the output payload unpromoted. I reproduced this in both the R2B validator and the frozen control validator. All 10 supplied fault-injection cases and 238 additional cases passed with mocked host telemetry. [Fault-injection suite](/C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scratch/wave2b2_fix/test_r2b_wrapper.py)
+
+## Non-Blocking Notes / Commit Readiness
+
+- **The 17-file scope is ready to commit.** I verified 15 tracked modifications, two new harness files, an empty index, and zero diffs across the six frozen files against `7c0d4f9`. The static audit reproduced **0 findings and 235/235 self-tests**. The saved release log records **544 passed, 0 failed, 3 ignored**. [Release log](/C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scratch/wave2b2_fix/cargo_test_release.log)
+- The saved Seed-24 40k pilot ran with F2 same-layer parallelism disabled, as recorded in Round 3. The live R2B saturation run enabled all 18 production flags. [Pilot configuration](/C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scratch/wave2b2_fix/arm_16384_2048.log:6)
+- **R2B Perf Close is next.** Clean AC attempt 3 passed all eight host checks and work closure, and both SHA-256 hashes matched. It returned `BENCH_GATE_FAILED` (`rc=5`) at **302.82 TPS**, **12.4892 ms XPBD**, and **16.9135 ms wall-derived total core time**. Perf Close requires **≥400 TPS**, **≤10.12 ms XPBD**, and **≤20.0 ms total core time**, with the existing gates satisfied. [Live telemetry](/C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scratch/wave2b2_fix/performance_r2b.json.telemetry.json)
+tokens used
+82 070
+**VERDICT:** `APPROVE_WAVE2B2_COMMIT`
+
+## Blocking Defects
+
+None. All three R4 blockers are fixed.
+
+1. The wrapper requires R2B mode, all 18 production flags set to literal `true`, `p2_spatial_eps` within `1e-12` of `0.15`, and an active work audit. A passing result requires a positive audited tick count and timed hits on both SIMD paths. [Wrapper](/C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scripts/bench_ac_r2b.py:86)
+2. The Rust payload emits **26 diagnostic fields**. The wrapper validates all 26 and enforces the specified tick-count bounds and all six whole-run versus timed SIMD counter relationships. [Rust payload](/C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/verification/src/bench_r2b.rs:739)
+3. Numeric overflow returns `1` with an `INVALID_JSON` sidecar and leaves the output payload unpromoted. I reproduced this in both the R2B validator and the frozen control validator. All 10 supplied fault-injection cases and 238 additional cases passed with mocked host telemetry. [Fault-injection suite](/C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scratch/wave2b2_fix/test_r2b_wrapper.py)
+
+## Non-Blocking Notes / Commit Readiness
+
+- **The 17-file scope is ready to commit.** I verified 15 tracked modifications, two new harness files, an empty index, and zero diffs across the six frozen files against `7c0d4f9`. The static audit reproduced **0 findings and 235/235 self-tests**. The saved release log records **544 passed, 0 failed, 3 ignored**. [Release log](/C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scratch/wave2b2_fix/cargo_test_release.log)
+- The saved Seed-24 40k pilot ran with F2 same-layer parallelism disabled, as recorded in Round 3. The live R2B saturation run enabled all 18 production flags. [Pilot configuration](/C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scratch/wave2b2_fix/arm_16384_2048.log:6)
+- **R2B Perf Close is next.** Clean AC attempt 3 passed all eight host checks and work closure, and both SHA-256 hashes matched. It returned `BENCH_GATE_FAILED` (`rc=5`) at **302.82 TPS**, **12.4892 ms XPBD**, and **16.9135 ms wall-derived total core time**. Perf Close requires **≥400 TPS**, **≤10.12 ms XPBD**, and **≤20.0 ms total core time**, with the existing gates satisfied. [Live telemetry](/C:/Users/George/.gemini/antigravity/scratch/evolution/Evolution/scratch/wave2b2_fix/performance_r2b.json.telemetry.json)

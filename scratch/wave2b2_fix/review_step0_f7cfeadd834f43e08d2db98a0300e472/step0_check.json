@@ -1,0 +1,23 @@
+{
+  "ckpt_512t_founder_loop_ms": 120.943,
+  "ckpt_512t_hash": "d4c9836132a597a51605f8cfbbc4b3a1d3c31d0e59e6d0923c1d2950448500f4",
+  "ckpt_512t_legacy_v9_hash": "26e108ffa16122b10144380804b1c7ea67df1b3745075aeab6ae28ab6786eac4",
+  "ckpt_512t_pre_p0_4_v9_hash": "97ee83f405c1e192917fd4d35f17f6139c215027199a5c0f06d5e2376005c272",
+  "ckpt_512t_step_ms": 8890.1694,
+  "ckpt_active_strains_end": 3563,
+  "ckpt_end_tick": 40512,
+  "ckpt_extant_strains_end": 2583,
+  "ckpt_woken_sexual_spores_preserved": 124,
+  "ckpt_zero_drift": true,
+  "sat_64t_1t_ms": 1025.6595,
+  "sat_64t_8t_ms": 204.2641,
+  "sat_64t_hash_1t": "b19399c4f7c06ec83689ddc3da4ff73e0c8fbd5acb03ac0ca65d4dcb0fabeff0",
+  "sat_64t_hash_8t": "b19399c4f7c06ec83689ddc3da4ff73e0c8fbd5acb03ac0ca65d4dcb0fabeff0",
+  "sat_64t_legacy_v9_hash": "1e055b69f909daaa1cbd6afcf8f32ef9c1e233eb79ba30dc110e1c9b0c71275b",
+  "sat_cand_64t_1t_ms": 1626.7601,
+  "sat_cand_64t_8t_ms": 356.2693,
+  "sat_cand_64t_hash_1t": "58bb01d8428535959ad3f0f877cb9046209e5cf41c780fdcbc4e59929bf1309e",
+  "sat_cand_64t_hash_8t": "58bb01d8428535959ad3f0f877cb9046209e5cf41c780fdcbc4e59929bf1309e",
+  "sat_cand_zero_drift": true,
+  "sat_zero_drift": true
+}

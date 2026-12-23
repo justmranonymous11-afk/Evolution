@@ -1,0 +1,189 @@
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9050 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+ATTEMPT 1/1 SUMMARY: {"measured_8thread_saturated_tps": 402.44409328402554, "measured_8thread_tps_pass": true, "host_parallel_saturated_tps": 439.53327060827286, "saturated_ref_8core_tps": 597.2841982115071, "wall_core_ms_per_tick": 13.440426562499999, "live_evolved_ticks_per_second": 2371.1480602796087, "max_phase_overrun_factor": 1.25379296875, "observed_all_phases": true, "seeded_viral_strains_ok": true, "geo_l2_weather_refreshed": true, "workload_hashes_match": true, "world_audit_passed": true, "cpu_budget_pass": true, "passed": false, "wall_derived_8thread_tps": 402.44409328402554, "wall_derived_total_core_ms": 13.440510458374021, "recomp_total_core_ms": 13.393958895874023, "eff_total_core_ms": 13.440510458374021, "eff_ref_8core_tps": 595.2154886361219, "payload_sha256": "bc161eb6ae89876183b415ae4595f776ee0b57d8c1c961ce5af500a69b43217a", "xpbd_core_ms": 10.03034375, "xpbd_r2b_pass": false, "r2b_work_diagnostics": {"audited_leg_oct_budget_fallbacks": 2551, "audited_leg_oct_hits": 16320, "audited_leg_oct_other_fallbacks": 0, "audited_quad_budget_fallbacks": 0, "audited_quad_hits": 21137, "audited_quad_other_fallbacks": 1, "diag_hash_matches_timed": true, "size_of_organism_bytes": 1448, "timed_audited_leg_oct_budget_fallbacks": 2551, "timed_audited_leg_oct_hits": 16320, "timed_audited_leg_oct_other_fallbacks": 0, "timed_audited_quad_budget_fallbacks": 0, "timed_audited_quad_hits": 21137, "timed_audited_quad_other_fallbacks": 1, "work_audit_active": true, "work_audited_ticks": 215405, "work_closure_ok": false, "work_closure_violations": 1, "work_debited_j_sum": 40.13389576579293, "work_escrow_only_ticks": 175, "work_fresh_paid_ticks": 41934, "work_fresh_paid_uj": 40134216, "work_funded_audited_ticks": 42109, "work_funded_ticks": 42109, "work_max_excess_j": 0.0, "work_nonfinite_ticks": 0, "work_peel_only_ticks": 0, "work_pos_j_sum": 2.1077456847735783, "work_unaudited_ticks": 0, "work_zero_budget_ticks": 0}}
+BENCH_GATE_FAILED: wrote C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix\test_r2b_case_a_work_fail_x0pknlk5\performance_r2b.json
+CASE_A_OK: timing=pass, work_closure_violations=1 -> rc=5, BENCH_GATE_FAILED, evidence saved
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9030 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+ATTEMPT 1/1 SUMMARY: {"measured_8thread_saturated_tps": 402.44409328402554, "measured_8thread_tps_pass": true, "host_parallel_saturated_tps": 439.53327060827286, "saturated_ref_8core_tps": 597.2841982115071, "wall_core_ms_per_tick": 13.440426562499999, "live_evolved_ticks_per_second": 2371.1480602796087, "max_phase_overrun_factor": 1.25379296875, "observed_all_phases": true, "seeded_viral_strains_ok": true, "geo_l2_weather_refreshed": true, "workload_hashes_match": true, "world_audit_passed": true, "cpu_budget_pass": true, "passed": false, "wall_derived_8thread_tps": 402.44409328402554, "wall_derived_total_core_ms": 13.440510458374021, "recomp_total_core_ms": 13.393958895874023, "eff_total_core_ms": 13.440510458374021, "eff_ref_8core_tps": 595.2154886361219, "payload_sha256": "a471007be7ed4de854cf7b0d41218857fa217d5cb7fe55dea77a036634bb6061", "xpbd_core_ms": 10.03034375, "xpbd_r2b_pass": false, "r2b_work_diagnostics": {"audited_leg_oct_budget_fallbacks": 2551, "audited_leg_oct_hits": 16320, "audited_leg_oct_other_fallbacks": 0, "audited_quad_budget_fallbacks": 0, "audited_quad_hits": 21137, "audited_quad_other_fallbacks": 1, "diag_hash_matches_timed": true, "size_of_organism_bytes": 1448, "timed_audited_leg_oct_budget_fallbacks": 2551, "timed_audited_leg_oct_hits": 16320, "timed_audited_leg_oct_other_fallbacks": 0, "timed_audited_quad_budget_fallbacks": 0, "timed_audited_quad_hits": 21137, "timed_audited_quad_other_fallbacks": 1, "work_audit_active": true, "work_audited_ticks": 215405, "work_closure_ok": false, "work_closure_violations": 1, "work_debited_j_sum": 40.1338958, "work_escrow_only_ticks": 175, "work_fresh_paid_ticks": 41934, "work_fresh_paid_uj": 40134216, "work_funded_audited_ticks": 42109, "work_funded_ticks": 42109, "work_max_excess_j": 0.05, "work_nonfinite_ticks": 0, "work_peel_only_ticks": 0, "work_pos_j_sum": 41.0, "work_unaudited_ticks": 0, "work_zero_budget_ticks": 0}}
+BENCH_GATE_FAILED: wrote C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix\test_r2b_case_a2_real_excess_fail_b1j99aek\performance_r2b.json
+CASE_A2_OK: genuine closure failure with excess=0.05, 41J > 40.134J -> rc=5, BENCH_GATE_FAILED, evidence saved
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9047 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_B_OK: tampered work_closure_ok=True with violations=1 -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9049 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_C_OK: tampered passed=True with work_closure_ok=False -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9047 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+ATTEMPT 1/1 SUMMARY: {"measured_8thread_saturated_tps": 402.44409328402554, "measured_8thread_tps_pass": true, "host_parallel_saturated_tps": 439.53327060827286, "saturated_ref_8core_tps": 597.2841982115071, "wall_core_ms_per_tick": 13.440426562499999, "live_evolved_ticks_per_second": 2371.1480602796087, "max_phase_overrun_factor": 1.25379296875, "observed_all_phases": true, "seeded_viral_strains_ok": true, "geo_l2_weather_refreshed": true, "workload_hashes_match": true, "world_audit_passed": true, "cpu_budget_pass": true, "passed": true, "wall_derived_8thread_tps": 402.44409328402554, "wall_derived_total_core_ms": 13.440510458374021, "recomp_total_core_ms": 13.393958895874023, "eff_total_core_ms": 13.440510458374021, "eff_ref_8core_tps": 595.2154886361219, "payload_sha256": "5fd44e027e81b808a483984dae54f68af061dcd10d4588f35285a4e70b3050b8", "xpbd_core_ms": 10.03034375, "xpbd_r2b_pass": true, "r2b_work_diagnostics": {"audited_leg_oct_budget_fallbacks": 2551, "audited_leg_oct_hits": 16320, "audited_leg_oct_other_fallbacks": 0, "audited_quad_budget_fallbacks": 0, "audited_quad_hits": 21137, "audited_quad_other_fallbacks": 1, "diag_hash_matches_timed": true, "size_of_organism_bytes": 1448, "timed_audited_leg_oct_budget_fallbacks": 2551, "timed_audited_leg_oct_hits": 16320, "timed_audited_leg_oct_other_fallbacks": 0, "timed_audited_quad_budget_fallbacks": 0, "timed_audited_quad_hits": 21137, "timed_audited_quad_other_fallbacks": 1, "work_audit_active": true, "work_audited_ticks": 215405, "work_closure_ok": true, "work_closure_violations": 0, "work_debited_j_sum": 40.13389576579293, "work_escrow_only_ticks": 175, "work_fresh_paid_ticks": 41934, "work_fresh_paid_uj": 40134216, "work_funded_audited_ticks": 42109, "work_funded_ticks": 42109, "work_max_excess_j": 0.0, "work_nonfinite_ticks": 0, "work_peel_only_ticks": 0, "work_pos_j_sum": 2.1077456847735783, "work_unaudited_ticks": 0, "work_zero_budget_ticks": 0}}
+CLEAN_OK: wrote C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix\test_r2b_case_d_clean_pass_1fw8t7qy\performance_r2b.json
+CASE_D_OK: timing=pass, work_closure_ok=True -> rc=0, CLEAN_OK, evidence saved
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9049 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_E_OK: work_audit_active=False + use_funded_target_slew=False -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9048 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_F_OK: work_audit_active=False + use_funded_target_slew=None -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9009 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_G_OK: missing work_pos_j_sum -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9034 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_H_OK: work_debited_j_sum=True -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9048 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_I_OK: work_funded_audited_ticks > work_audited_ticks -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9445 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_J_OK: 10**400 overflow in work_max_excess_j -> rc=1, INVALID_JSON, sidecar saved
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9026 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_K_OK: 41J pos work vs 40.1338958J debited -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9024 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_L_OK: 2.1077457J pos work vs 0J debited -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9027 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_M_OK: zero work_funded_audited_ticks with 2.1077457J pos work -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9003 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_M2_OK: all-zero funded counters with 2.1077457J pos work -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9047 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_N1_OK: funded_audited + peel_only != funded_ticks with work_closure_ok=True -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9050 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+ATTEMPT 1/1 SUMMARY: {"measured_8thread_saturated_tps": 402.44409328402554, "measured_8thread_tps_pass": true, "host_parallel_saturated_tps": 439.53327060827286, "saturated_ref_8core_tps": 597.2841982115071, "wall_core_ms_per_tick": 13.440426562499999, "live_evolved_ticks_per_second": 2371.1480602796087, "max_phase_overrun_factor": 1.25379296875, "observed_all_phases": true, "seeded_viral_strains_ok": true, "geo_l2_weather_refreshed": true, "workload_hashes_match": true, "world_audit_passed": true, "cpu_budget_pass": true, "passed": false, "wall_derived_8thread_tps": 402.44409328402554, "wall_derived_total_core_ms": 13.440510458374021, "recomp_total_core_ms": 13.393958895874023, "eff_total_core_ms": 13.440510458374021, "eff_ref_8core_tps": 595.2154886361219, "payload_sha256": "2a6da9b1dafdeb0e72c7759a2522b7a77ce23ebe30562bb4a6126e50abcca70f", "xpbd_core_ms": 10.03034375, "xpbd_r2b_pass": false, "r2b_work_diagnostics": {"audited_leg_oct_budget_fallbacks": 2551, "audited_leg_oct_hits": 16320, "audited_leg_oct_other_fallbacks": 0, "audited_quad_budget_fallbacks": 0, "audited_quad_hits": 21137, "audited_quad_other_fallbacks": 1, "diag_hash_matches_timed": true, "size_of_organism_bytes": 1448, "timed_audited_leg_oct_budget_fallbacks": 2551, "timed_audited_leg_oct_hits": 16320, "timed_audited_leg_oct_other_fallbacks": 0, "timed_audited_quad_budget_fallbacks": 0, "timed_audited_quad_hits": 21137, "timed_audited_quad_other_fallbacks": 1, "work_audit_active": true, "work_audited_ticks": 215405, "work_closure_ok": false, "work_closure_violations": 0, "work_debited_j_sum": 40.13389576579293, "work_escrow_only_ticks": 175, "work_fresh_paid_ticks": 41935, "work_fresh_paid_uj": 40134217, "work_funded_audited_ticks": 42109, "work_funded_ticks": 42110, "work_max_excess_j": 0.0, "work_nonfinite_ticks": 0, "work_peel_only_ticks": 0, "work_pos_j_sum": 2.1077456847735783, "work_unaudited_ticks": 0, "work_zero_budget_ticks": 0}}
+BENCH_GATE_FAILED: wrote C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix\test_r2b_case_n2_funded_id_fail_twbt_4t1\performance_r2b.json
+CASE_N2_OK: funded_audited + peel_only != funded_ticks with work_closure_ok=False -> rc=5, BENCH_GATE_FAILED
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9047 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_O_OK: fresh_paid + escrow_only != funded_ticks -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=8999 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_P_OK: zero funded/debit + 2e-7 J pos work with max_excess=0 -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9046 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_Q_OK: 2e-8 J excess (40.13389578579293 > 40.13389576579293) with max_excess=0 -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9047 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_R_OK: 1-ULP excess with max_excess=0 -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9046 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+ATTEMPT 1/1 SUMMARY: {"measured_8thread_saturated_tps": 402.44409328402554, "measured_8thread_tps_pass": true, "host_parallel_saturated_tps": 439.53327060827286, "saturated_ref_8core_tps": 597.2841982115071, "wall_core_ms_per_tick": 13.440426562499999, "live_evolved_ticks_per_second": 2371.1480602796087, "max_phase_overrun_factor": 1.25379296875, "observed_all_phases": true, "seeded_viral_strains_ok": true, "geo_l2_weather_refreshed": true, "workload_hashes_match": true, "world_audit_passed": true, "cpu_budget_pass": true, "passed": true, "wall_derived_8thread_tps": 402.44409328402554, "wall_derived_total_core_ms": 13.440510458374021, "recomp_total_core_ms": 13.393958895874023, "eff_total_core_ms": 13.440510458374021, "eff_ref_8core_tps": 595.2154886361219, "payload_sha256": "2de716cc9c9015078dd79757d32f1272e0c4492094c9f49b9954f958781d03c2", "xpbd_core_ms": 10.03034375, "xpbd_r2b_pass": true, "r2b_work_diagnostics": {"audited_leg_oct_budget_fallbacks": 2551, "audited_leg_oct_hits": 16320, "audited_leg_oct_other_fallbacks": 0, "audited_quad_budget_fallbacks": 0, "audited_quad_hits": 21137, "audited_quad_other_fallbacks": 1, "diag_hash_matches_timed": true, "size_of_organism_bytes": 1448, "timed_audited_leg_oct_budget_fallbacks": 2551, "timed_audited_leg_oct_hits": 16320, "timed_audited_leg_oct_other_fallbacks": 0, "timed_audited_quad_budget_fallbacks": 0, "timed_audited_quad_hits": 21137, "timed_audited_quad_other_fallbacks": 1, "work_audit_active": true, "work_audited_ticks": 215405, "work_closure_ok": true, "work_closure_violations": 0, "work_debited_j_sum": 40.13389576579293, "work_escrow_only_ticks": 175, "work_fresh_paid_ticks": 41934, "work_fresh_paid_uj": 40134216, "work_funded_audited_ticks": 42109, "work_funded_ticks": 42109, "work_max_excess_j": 0.0, "work_nonfinite_ticks": 0, "work_peel_only_ticks": 0, "work_pos_j_sum": 40.13389576579293, "work_unaudited_ticks": 0, "work_zero_budget_ticks": 0}}
+CLEAN_OK: wrote C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix\test_r2b_case_s_exact_eq_oq74pp0b\performance_r2b.json
+CASE_S_OK: exact work_pos_j_sum == work_debited_j_sum -> rc=0, CLEAN_OK
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9038 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_T_OK: escrow-only without payments -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9045 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_T2_OK: fresh_paid=0 with nonzero work_fresh_paid_uj -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9044 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_T3_OK: fresh_paid_uj insufficient for debited energy -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9047 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9047 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_U_OK: audited_ticks=215107 and 215111 < min_simd_lanes=215112 -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9046 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_V_OK: overcount funded_audited > audited_ticks -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9048 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+ATTEMPT 1/1 SUMMARY: {"measured_8thread_saturated_tps": 402.44409328402554, "measured_8thread_tps_pass": true, "host_parallel_saturated_tps": 439.53327060827286, "saturated_ref_8core_tps": 597.2841982115071, "wall_core_ms_per_tick": 13.440426562499999, "live_evolved_ticks_per_second": 2371.1480602796087, "max_phase_overrun_factor": 1.25379296875, "observed_all_phases": true, "seeded_viral_strains_ok": true, "geo_l2_weather_refreshed": true, "workload_hashes_match": true, "world_audit_passed": true, "cpu_budget_pass": true, "passed": true, "wall_derived_8thread_tps": 402.44409328402554, "wall_derived_total_core_ms": 13.440510458374021, "recomp_total_core_ms": 13.393958895874023, "eff_total_core_ms": 13.440510458374021, "eff_ref_8core_tps": 595.2154886361219, "payload_sha256": "119af998ea47d471786c9fb6f014066a808b783a3a014d6ca7c3623a6394d1a3", "xpbd_core_ms": 10.03034375, "xpbd_r2b_pass": true, "r2b_work_diagnostics": {"audited_leg_oct_budget_fallbacks": 2551, "audited_leg_oct_hits": 16320, "audited_leg_oct_other_fallbacks": 0, "audited_quad_budget_fallbacks": 0, "audited_quad_hits": 21137, "audited_quad_other_fallbacks": 1, "diag_hash_matches_timed": true, "size_of_organism_bytes": 1448, "timed_audited_leg_oct_budget_fallbacks": 2551, "timed_audited_leg_oct_hits": 16320, "timed_audited_leg_oct_other_fallbacks": 0, "timed_audited_quad_budget_fallbacks": 0, "timed_audited_quad_hits": 21137, "timed_audited_quad_other_fallbacks": 1, "work_audit_active": true, "work_audited_ticks": 215405, "work_closure_ok": true, "work_closure_violations": 0, "work_debited_j_sum": 40.13389576579293, "work_escrow_only_ticks": 0, "work_fresh_paid_ticks": 215406, "work_fresh_paid_uj": 40134216, "work_funded_audited_ticks": 215405, "work_funded_ticks": 215406, "work_max_excess_j": 0.0, "work_nonfinite_ticks": 0, "work_peel_only_ticks": 1, "work_pos_j_sum": 2.1077456847735783, "work_unaudited_ticks": 0, "work_zero_budget_ticks": 0}}
+CLEAN_OK: wrote C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix\test_r2b_case_w_one_peel_only_okk33k59\performance_r2b.json
+CASE_W_OK: legitimate peel_only treated separately -> rc=0, CLEAN_OK
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9047 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_X_OK: timed vs diag SIMD mismatch with diag_hash_ok=True -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9051 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+ATTEMPT 1/1 SUMMARY: {"measured_8thread_saturated_tps": 402.44409328402554, "measured_8thread_tps_pass": true, "host_parallel_saturated_tps": 439.53327060827286, "saturated_ref_8core_tps": 597.2841982115071, "wall_core_ms_per_tick": 13.440426562499999, "live_evolved_ticks_per_second": 2371.1480602796087, "max_phase_overrun_factor": 1.25379296875, "observed_all_phases": true, "seeded_viral_strains_ok": true, "geo_l2_weather_refreshed": true, "workload_hashes_match": true, "world_audit_passed": true, "cpu_budget_pass": true, "passed": false, "wall_derived_8thread_tps": 402.44409328402554, "wall_derived_total_core_ms": 13.440510458374021, "recomp_total_core_ms": 13.393958895874023, "eff_total_core_ms": 13.440510458374021, "eff_ref_8core_tps": 595.2154886361219, "payload_sha256": "4360f8f9f77b9fc0eda38b280c2b4668d711c9d80bab6d39e72add7f3635821b", "xpbd_core_ms": 10.03034375, "xpbd_r2b_pass": false, "r2b_work_diagnostics": {"audited_leg_oct_budget_fallbacks": 2551, "audited_leg_oct_hits": 16320, "audited_leg_oct_other_fallbacks": 0, "audited_quad_budget_fallbacks": 0, "audited_quad_hits": 21137, "audited_quad_other_fallbacks": 1, "diag_hash_matches_timed": false, "size_of_organism_bytes": 1448, "timed_audited_leg_oct_budget_fallbacks": 2551, "timed_audited_leg_oct_hits": 16320, "timed_audited_leg_oct_other_fallbacks": 0, "timed_audited_quad_budget_fallbacks": 0, "timed_audited_quad_hits": 21136, "timed_audited_quad_other_fallbacks": 1, "work_audit_active": true, "work_audited_ticks": 215405, "work_closure_ok": false, "work_closure_violations": 0, "work_debited_j_sum": 40.13389576579293, "work_escrow_only_ticks": 175, "work_fresh_paid_ticks": 41934, "work_fresh_paid_uj": 40134216, "work_funded_audited_ticks": 42109, "work_funded_ticks": 42109, "work_max_excess_j": 0.0, "work_nonfinite_ticks": 0, "work_peel_only_ticks": 0, "work_pos_j_sum": 2.1077456847735783, "work_unaudited_ticks": 0, "work_zero_budget_ticks": 0}}
+BENCH_GATE_FAILED: wrote C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix\test_r2b_case_y_diag_hash_fail_y_51g7vg\performance_r2b.json
+CASE_Y_OK: genuine diag_hash_matches_timed=False failure -> rc=5, BENCH_GATE_FAILED
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9050 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+ATTEMPT 1/1 SUMMARY: {"measured_8thread_saturated_tps": 402.44409328402554, "measured_8thread_tps_pass": true, "host_parallel_saturated_tps": 439.53327060827286, "saturated_ref_8core_tps": 597.2841982115071, "wall_core_ms_per_tick": 13.440426562499999, "live_evolved_ticks_per_second": 2371.1480602796087, "max_phase_overrun_factor": 1.25379296875, "observed_all_phases": true, "seeded_viral_strains_ok": true, "geo_l2_weather_refreshed": true, "workload_hashes_match": true, "world_audit_passed": true, "cpu_budget_pass": true, "passed": false, "wall_derived_8thread_tps": 402.44409328402554, "wall_derived_total_core_ms": 13.440510458374021, "recomp_total_core_ms": 13.393958895874023, "eff_total_core_ms": 13.440510458374021, "eff_ref_8core_tps": 595.2154886361219, "payload_sha256": "112e9d7a936ca566febc6e0d6e7aa69a3d41547e5825d09098cef87189f2a94e", "xpbd_core_ms": 10.03034375, "xpbd_r2b_pass": false, "r2b_work_diagnostics": {"audited_leg_oct_budget_fallbacks": 2551, "audited_leg_oct_hits": 16320, "audited_leg_oct_other_fallbacks": 0, "audited_quad_budget_fallbacks": 0, "audited_quad_hits": 21137, "audited_quad_other_fallbacks": 1, "diag_hash_matches_timed": true, "size_of_organism_bytes": 1448, "timed_audited_leg_oct_budget_fallbacks": 2551, "timed_audited_leg_oct_hits": 16320, "timed_audited_leg_oct_other_fallbacks": 0, "timed_audited_quad_budget_fallbacks": 0, "timed_audited_quad_hits": 21137, "timed_audited_quad_other_fallbacks": 1, "work_audit_active": true, "work_audited_ticks": 215111, "work_closure_ok": false, "work_closure_violations": 1, "work_debited_j_sum": 40.13389576579293, "work_escrow_only_ticks": 175, "work_fresh_paid_ticks": 41934, "work_fresh_paid_uj": 40134216, "work_funded_audited_ticks": 42109, "work_funded_ticks": 42109, "work_max_excess_j": 0.0, "work_nonfinite_ticks": 0, "work_peel_only_ticks": 0, "work_pos_j_sum": 2.1077456847735783, "work_unaudited_ticks": 1, "work_zero_budget_ticks": 0}}
+BENCH_GATE_FAILED: wrote C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix\test_r2b_case_z_unaudited_fail_7g27sd7e\performance_r2b.json
+CASE_Z_OK: genuine unaudited_ticks=1 failure -> rc=5, BENCH_GATE_FAILED
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9057 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9057 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+ATTEMPT 1/1 SUMMARY: {"measured_8thread_saturated_tps": 402.44409328402554, "measured_8thread_tps_pass": true, "host_parallel_saturated_tps": 439.53327060827286, "saturated_ref_8core_tps": 597.2841982115071, "wall_core_ms_per_tick": 13.440426562499999, "live_evolved_ticks_per_second": 2371.1480602796087, "max_phase_overrun_factor": 1.25379296875, "observed_all_phases": true, "seeded_viral_strains_ok": true, "geo_l2_weather_refreshed": true, "workload_hashes_match": true, "world_audit_passed": true, "cpu_budget_pass": true, "passed": true, "wall_derived_8thread_tps": 402.44409328402554, "wall_derived_total_core_ms": 13.440510458374021, "recomp_total_core_ms": 13.393958895874023, "eff_total_core_ms": 13.440510458374021, "eff_ref_8core_tps": 595.2154886361219, "payload_sha256": "08416d764f96413f0c9ba4df0fe58333d28a4ca7c5190796c52945d3d3dc3f82", "xpbd_core_ms": 10.03034375, "xpbd_r2b_pass": true, "r2b_work_diagnostics": {"audited_leg_oct_budget_fallbacks": 2551, "audited_leg_oct_hits": 16320, "audited_leg_oct_other_fallbacks": 111983, "audited_quad_budget_fallbacks": 0, "audited_quad_hits": 21137, "audited_quad_other_fallbacks": 1, "diag_hash_matches_timed": true, "size_of_organism_bytes": 1448, "timed_audited_leg_oct_budget_fallbacks": 2551, "timed_audited_leg_oct_hits": 16320, "timed_audited_leg_oct_other_fallbacks": 111983, "timed_audited_quad_budget_fallbacks": 0, "timed_audited_quad_hits": 21137, "timed_audited_quad_other_fallbacks": 1, "work_audit_active": true, "work_audited_ticks": 215408, "work_closure_ok": true, "work_closure_violations": 0, "work_debited_j_sum": 40.13389576579293, "work_escrow_only_ticks": 175, "work_fresh_paid_ticks": 41934, "work_fresh_paid_uj": 40134216, "work_funded_audited_ticks": 42109, "work_funded_ticks": 42109, "work_max_excess_j": 0.0, "work_nonfinite_ticks": 0, "work_peel_only_ticks": 0, "work_pos_j_sum": 2.1077456847735783, "work_unaudited_ticks": 0, "work_zero_budget_ticks": 0}}
+CLEAN_OK: wrote C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix\test_r2b_case_aa_oct_lane_exact_9q1ai1yr\performance_r2b.json
+CASE_AA_OK: oct_lane_short 111983 -> rc=1 INVALID_JSON; exact 215408 -> rc=0 CLEAN_OK
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9057 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9032 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_AB_OK: oct_short_simple & single_oct lane shortages -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9033 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_AC_OK: zero leg_oct_hits with non-multiple-of-8 fallbacks -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9049 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_AD_OK: leg_oct_budget_fallbacks > funded_audited -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9061 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_AE_OK: 2**64 in work_audited_ticks -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9059 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_AF_OK: 2**64 in work_fresh_paid_uj -> rc=1, INVALID_JSON
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=7 bytes=missing ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_AG_OK: child_rc=7 without payload -> rc=7, CHILD_FAILED telemetry saved
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=missing ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_AH_OK: child_rc=0 without payload -> rc=1, INVALID_JSON telemetry saved
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=7 bytes=missing ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=missing ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9047 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+CASE_AI_OK: TOCTOU stat/read_bytes vanish (rc=7 & rc=0) -> telemetry sidecars saved cleanly
+ATTEMPT 1/1 PRE: ACLineStatus=1 MsMpEng=0.00% Utility=1.00% Perf=100.00% Freq=2900MHz
+ATTEMPT 1/1 POST: rc=0 bytes=9047 ACLineStatus=1 BgCPU=0.00% InRunPerf(n=0) InRunDef(n=0)
+ATTEMPT 1/1 SUMMARY: {"measured_8thread_saturated_tps": 402.44409328402554, "measured_8thread_tps_pass": true, "host_parallel_saturated_tps": 439.53327060827286, "saturated_ref_8core_tps": 597.2841982115071, "wall_core_ms_per_tick": 13.440426562499999, "live_evolved_ticks_per_second": 2371.1480602796087, "max_phase_overrun_factor": 1.25379296875, "observed_all_phases": true, "seeded_viral_strains_ok": true, "geo_l2_weather_refreshed": true, "workload_hashes_match": true, "world_audit_passed": true, "cpu_budget_pass": true, "passed": true, "wall_derived_8thread_tps": 402.44409328402554, "wall_derived_total_core_ms": 13.440510458374021, "recomp_total_core_ms": 13.393958895874023, "eff_total_core_ms": 13.440510458374021, "eff_ref_8core_tps": 595.2154886361219, "payload_sha256": "5fd44e027e81b808a483984dae54f68af061dcd10d4588f35285a4e70b3050b8", "xpbd_core_ms": 10.03034375, "xpbd_r2b_pass": true, "r2b_work_diagnostics": {"audited_leg_oct_budget_fallbacks": 2551, "audited_leg_oct_hits": 16320, "audited_leg_oct_other_fallbacks": 0, "audited_quad_budget_fallbacks": 0, "audited_quad_hits": 21137, "audited_quad_other_fallbacks": 1, "diag_hash_matches_timed": true, "size_of_organism_bytes": 1448, "timed_audited_leg_oct_budget_fallbacks": 2551, "timed_audited_leg_oct_hits": 16320, "timed_audited_leg_oct_other_fallbacks": 0, "timed_audited_quad_budget_fallbacks": 0, "timed_audited_quad_hits": 21137, "timed_audited_quad_other_fallbacks": 1, "work_audit_active": true, "work_audited_ticks": 215405, "work_closure_ok": true, "work_closure_violations": 0, "work_debited_j_sum": 40.13389576579293, "work_escrow_only_ticks": 175, "work_fresh_paid_ticks": 41934, "work_fresh_paid_uj": 40134216, "work_funded_audited_ticks": 42109, "work_funded_ticks": 42109, "work_max_excess_j": 0.0, "work_nonfinite_ticks": 0, "work_peel_only_ticks": 0, "work_pos_j_sum": 2.1077456847735783, "work_unaudited_ticks": 0, "work_zero_budget_ticks": 0}}
+POST_CONTENDED, saved C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix\test_r2b_case_aj_contended_unlink_kq661i62\performance_r2b_contended_1_28584_0.json
+EXHAUSTED_RETRIES_CONTENDED
+CASE_AJ_OK: POST_CONTENDED saves validated bytes even when payload_path vanishes after read_bytes
+CASE_AK_OK: exclusive open PermissionError preserves existing file; post-open write failure unlinks partial
+ERROR: invalid R2B JSON output: inconsistent r2b_work_diagnostics.work_closure_ok=True vs expected False
+ERROR: invalid R2B JSON output: inconsistent R2B passed=True vs expected False (ctrl_passed=True, work_closure_ok=False)
+ERROR: invalid R2B JSON output: effective_flags.use_funded_target_slew must be literal True for saturation-bench-r2b
+ERROR: invalid R2B JSON output: effective_flags.use_funded_target_slew must be bool, got None
+ERROR: invalid R2B JSON output: r2b_work_diagnostics.work_pos_j_sum must be number, got None
+ERROR: invalid R2B JSON output: r2b_work_diagnostics.work_debited_j_sum must be number, got True
+ERROR: invalid R2B JSON output: inconsistent work_funded_audited_ticks (215406) > work_audited_ticks (215405)
+ERROR: invalid R2B JSON output: r2b_work_diagnostics.work_max_excess_j overflows IEEE-754 float: int too large to convert to float
+ERROR: invalid R2B JSON output: contradictory zero-excess work_pos_j_sum=41.0 > work_debited_j_sum=40.1338958
+ERROR: invalid R2B JSON output: contradictory zero-excess work_pos_j_sum=2.1077457 > work_debited_j_sum=0.0
+ERROR: invalid R2B JSON output: contradictory zero work_funded_audited_ticks with positive work_debited_j_sum=40.1338958
+ERROR: invalid R2B JSON output: contradictory zero-excess work_pos_j_sum=2.1077457 > work_debited_j_sum=0.0
+ERROR: invalid R2B JSON output: inconsistent r2b_work_diagnostics.work_closure_ok=True vs expected False
+ERROR: invalid R2B JSON output: inconsistent work_fresh_paid_ticks (41935) + work_escrow_only_ticks (175) != work_funded_ticks (42109)
+ERROR: invalid R2B JSON output: contradictory zero-excess work_pos_j_sum=2e-07 > work_debited_j_sum=0.0
+ERROR: invalid R2B JSON output: contradictory zero-excess work_pos_j_sum=40.13389578579293 > work_debited_j_sum=40.13389576579293
+ERROR: invalid R2B JSON output: contradictory zero-excess work_pos_j_sum=40.133895765792936 > work_debited_j_sum=40.13389576579293
+ERROR: invalid R2B JSON output: impossible work_debited_j_sum=40.13389576579293 > available funding upper bound 0.004096000000015054 (fresh_paid_uj=0, escrow_holders=4096)
+ERROR: invalid R2B JSON output: inconsistent work_fresh_paid_ticks=0 vs work_fresh_paid_uj=40134216
+ERROR: invalid R2B JSON output: impossible work_debited_j_sum=40.13389576579293 > available funding upper bound 0.046030000000211097 (fresh_paid_uj=41934, escrow_holders=4096)
+ERROR: invalid R2B JSON output: impossible audited+unaudited (215107) < min_simd_lanes (215112)
+ERROR: invalid R2B JSON output: impossible audited+unaudited (215111) < min_simd_lanes (215112)
+ERROR: invalid R2B JSON output: inconsistent work_funded_audited_ticks (42109) > work_audited_ticks (42108)
+ERROR: invalid R2B JSON output: inconsistent timed vs diagnostic audited SIMD counters despite diag_hash_matches_timed=True
+ERROR: invalid R2B JSON output: impossible audited+unaudited (215405) < min_simd_lanes (215408)
+ERROR: invalid R2B JSON output: impossible audited+unaudited (215112) < min_simd_lanes (215120)
+ERROR: invalid R2B JSON output: impossible audited+unaudited (84560) < min_simd_lanes (84568)
+ERROR: invalid R2B JSON output: impossible audited_leg_oct_hits=0 with non-multiple-of-8 legged fallbacks (1)
+ERROR: invalid R2B JSON output: impossible audited_leg_oct_budget_fallbacks (42110) > funded_audited+unaudited (42109)
+ERROR: invalid R2B JSON output: r2b_work_diagnostics.work_audited_ticks must be u64 in [0, 18446744073709551615], got 18446744073709551616
+ERROR: invalid R2B JSON output: r2b_work_diagnostics.work_fresh_paid_uj must be u64 in [0, 18446744073709551615], got 18446744073709551616
+ERROR: invalid R2B JSON output: missing R2B JSON payload at C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix\test_r2b_case_ah_missing_payload_rc0_rh5lr_l2\.performance_r2b_a1_m2ix_8m1\performance.json
+ERROR: invalid R2B JSON output: missing R2B JSON payload at C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix\test_r2b_case_ai2_toctou_stat_rc0_f_p38aft\.performance_r2b_a1_vkq9kwsa\performance.json
+ERROR: invalid R2B JSON output: simulated TOCTOU vanish before read_bytes: C:\Users\George\.gemini\antigravity\scratch\evolution\Evolution\scratch\wave2b2_fix\test_r2b_case_ai3_toctou_read_rc0_d97qdpmq\.performance_r2b_a1_dgakhdaa\performance.json

@@ -1,0 +1,164 @@
+{
+  "aggregates_count": 3485,
+  "bed_detritus_ingested": 952246,
+  "bed_detritus_total": 46126862,
+  "buoyancy_depth_frac": {
+    "lipid_mean_depth_frac": 0.0008621352449243724,
+    "lipid_n": 843,
+    "mineral_mean_depth_frac": -1.0,
+    "mineral_n": 0
+  },
+  "cap_denied_births": 0,
+  "cap_telemetry": {
+    "cap_denied_births": 0,
+    "cap_denied_distinct_ticks": 0,
+    "cap_denied_vacant_slots": 0,
+    "spore_cap_denied": 0
+  },
+  "cell_pom_total": 538586,
+  "detritus_budget": {
+    "aggregates_count": 3485,
+    "bed_detritus_ingested": 952246,
+    "bed_detritus_total": 46126862,
+    "bed_remineralized": 11299273,
+    "cell_labile_total": 574394,
+    "cell_pom_total": 538586,
+    "pelagic_detritus_ingested": 36290,
+    "prey_ingested": 121
+  },
+  "land_births": 0,
+  "land_colonization_events": 4,
+  "live_land": 0,
+  "loci_ge3": 2213,
+  "max_active_speed_ms": 0.0,
+  "mean_abs_drive_w": 0.2584616568441119,
+  "mean_abs_turn_w": 0.08847787841597853,
+  "mean_act0_abs": 0.0,
+  "mean_active_speed_ms": 0.0,
+  "mean_drive_w": 0.19876329805120851,
+  "mean_turn_w": 0.018299360886179453,
+  "modal_sway": 0,
+  "motile_ge08": 3,
+  "motile_gt03": 3,
+  "neural_gt01": 13,
+  "nonzero_wref": 2213,
+  "ocean_chem_wet": {
+    "h2s_max": 3601874,
+    "h2s_med": 637188,
+    "h2s_min": 1055,
+    "o2_max": 106472,
+    "o2_med": 11662,
+    "o2_min": 0,
+    "wet_cells": 1422
+  },
+  "pelagic_detritus_ingested": 36290,
+  "population": 4872,
+  "predation_deaths": 5,
+  "regeneration_events": 5,
+  "spore_cap_denied": 0,
+  "taxis_assay": {
+    "taxis_gain": 0.0,
+    "v_ratio": 0.0014190666060159502
+  },
+  "tick": 200000,
+  "top_motile_sample": [
+    {
+      "act01": [
+        0.0,
+        0.0
+      ],
+      "cell": 1263,
+      "gut": 0.0,
+      "id": 1337496,
+      "inns": [
+        0,
+        1
+      ],
+      "loci": 2,
+      "muscle": 0.298,
+      "neural": 0.0,
+      "nodes": 6,
+      "photo": 0.692,
+      "v_act": 0.0,
+      "w_drv": [
+        0.0,
+        0.0
+      ],
+      "w_trn": [
+        0.0,
+        0.0
+      ],
+      "z": -0.2523958293332561
+    },
+    {
+      "act01": [
+        0.0,
+        0.0
+      ],
+      "cell": 92,
+      "gut": 0.0,
+      "id": 1336348,
+      "inns": [
+        0,
+        1
+      ],
+      "loci": 2,
+      "muscle": 0.36,
+      "neural": 0.0,
+      "nodes": 5,
+      "photo": 0.635,
+      "v_act": 0.0,
+      "w_drv": [
+        0.0,
+        0.0
+      ],
+      "w_trn": [
+        0.0,
+        0.0
+      ],
+      "z": -0.3302759943244198
+    },
+    {
+      "act01": [
+        0.0,
+        0.0
+      ],
+      "cell": 16,
+      "gut": 0.0,
+      "id": 1337104,
+      "inns": [
+        0,
+        1
+      ],
+      "loci": 2,
+      "muscle": 0.25,
+      "neural": 0.0,
+      "nodes": 5,
+      "photo": 0.75,
+      "v_act": 0.0,
+      "w_drv": [
+        0.0,
+        0.0
+      ],
+      "w_trn": [
+        0.0,
+        0.0
+      ],
+      "z": -0.3301456841895007
+    }
+  ],
+  "wet_h_above_bed": {
+    "all_n": 4872,
+    "all_p10": 1.4878597415332706,
+    "all_p50": 6.214634741533271,
+    "all_p90": 8.39737874153327,
+    "func_het_n": 233,
+    "func_het_p10": 0.004999999999999893,
+    "func_het_p50": 0.004999999999999893,
+    "func_het_p90": 0.004999999999999893,
+    "het_n": 235,
+    "het_p10": 0.004999999999999893,
+    "het_p50": 0.004999999999999893,
+    "het_p90": 0.004999999999999893
+  }
+}

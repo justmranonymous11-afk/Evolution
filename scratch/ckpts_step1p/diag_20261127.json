@@ -1,0 +1,1016 @@
+{
+  "arms": {
+    "arm0_native_chem_native_light": {
+      "births_per_1k_samples": 0.0,
+      "clonal_births": 0,
+      "d_bed_detritus_ingested": 7,
+      "d_pelagic_detritus_ingested": 254,
+      "d_prey_ingested": 0,
+      "death_causes": {},
+      "deaths": 0,
+      "demog_credit_births": 0.0,
+      "end_tick": 201000,
+      "f1_demog_survivors_at_end": 0.0,
+      "fixed_per_1k_samples": 0.0,
+      "frac_detritus_ge80": 0.0,
+      "ingested_per_1k_samples": 0.0,
+      "init_mean_age": 0.0,
+      "init_mean_biomass": 0.0,
+      "init_n": 0,
+      "mean_biomass": 0.0,
+      "mean_cell_detritus": 0.0,
+      "mean_cell_o2": 0.0,
+      "mean_cell_pop": 0.0,
+      "mean_other_predators": 0.0,
+      "mean_z_m": 0.0,
+      "observed_new_births_total": 9058,
+      "p1_births": 0,
+      "p2_births": 0,
+      "phase_id_mod4": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "samples": 0,
+      "sexual_participations": 0,
+      "survivors": 0,
+      "vent_deaths": 0,
+      "world_births_delta": 9058
+    },
+    "arm1_rev_chem_native_light": {
+      "births_per_1k_samples": 0.0,
+      "clonal_births": 0,
+      "d_bed_detritus_ingested": 7,
+      "d_pelagic_detritus_ingested": 254,
+      "d_prey_ingested": 0,
+      "death_causes": {},
+      "deaths": 0,
+      "demog_credit_births": 0.0,
+      "end_tick": 201000,
+      "f1_demog_survivors_at_end": 0.0,
+      "fixed_per_1k_samples": 0.0,
+      "frac_detritus_ge80": 0.0,
+      "ingested_per_1k_samples": 0.0,
+      "init_mean_age": 0.0,
+      "init_mean_biomass": 0.0,
+      "init_n": 0,
+      "mean_biomass": 0.0,
+      "mean_cell_detritus": 0.0,
+      "mean_cell_o2": 0.0,
+      "mean_cell_pop": 0.0,
+      "mean_other_predators": 0.0,
+      "mean_z_m": 0.0,
+      "observed_new_births_total": 9058,
+      "p1_births": 0,
+      "p2_births": 0,
+      "phase_id_mod4": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "samples": 0,
+      "sexual_participations": 0,
+      "survivors": 0,
+      "vent_deaths": 0,
+      "world_births_delta": 9058
+    },
+    "arm2_native_chem_rev_light": {
+      "births_per_1k_samples": 0.0,
+      "clonal_births": 0,
+      "d_bed_detritus_ingested": 7,
+      "d_pelagic_detritus_ingested": 254,
+      "d_prey_ingested": 0,
+      "death_causes": {},
+      "deaths": 0,
+      "demog_credit_births": 0.0,
+      "end_tick": 201000,
+      "f1_demog_survivors_at_end": 0.0,
+      "fixed_per_1k_samples": 0.0,
+      "frac_detritus_ge80": 0.0,
+      "ingested_per_1k_samples": 0.0,
+      "init_mean_age": 0.0,
+      "init_mean_biomass": 0.0,
+      "init_n": 0,
+      "mean_biomass": 0.0,
+      "mean_cell_detritus": 0.0,
+      "mean_cell_o2": 0.0,
+      "mean_cell_pop": 0.0,
+      "mean_other_predators": 0.0,
+      "mean_z_m": 0.0,
+      "observed_new_births_total": 9058,
+      "p1_births": 0,
+      "p2_births": 0,
+      "phase_id_mod4": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "samples": 0,
+      "sexual_participations": 0,
+      "survivors": 0,
+      "vent_deaths": 0,
+      "world_births_delta": 9058
+    },
+    "arm3_rev_chem_rev_light": {
+      "births_per_1k_samples": 0.0,
+      "clonal_births": 0,
+      "d_bed_detritus_ingested": 7,
+      "d_pelagic_detritus_ingested": 254,
+      "d_prey_ingested": 0,
+      "death_causes": {},
+      "deaths": 0,
+      "demog_credit_births": 0.0,
+      "end_tick": 201000,
+      "f1_demog_survivors_at_end": 0.0,
+      "fixed_per_1k_samples": 0.0,
+      "frac_detritus_ge80": 0.0,
+      "ingested_per_1k_samples": 0.0,
+      "init_mean_age": 0.0,
+      "init_mean_biomass": 0.0,
+      "init_n": 0,
+      "mean_biomass": 0.0,
+      "mean_cell_detritus": 0.0,
+      "mean_cell_o2": 0.0,
+      "mean_cell_pop": 0.0,
+      "mean_other_predators": 0.0,
+      "mean_z_m": 0.0,
+      "observed_new_births_total": 9058,
+      "p1_births": 0,
+      "p2_births": 0,
+      "phase_id_mod4": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "samples": 0,
+      "sexual_participations": 0,
+      "survivors": 0,
+      "vent_deaths": 0,
+      "world_births_delta": 9058
+    }
+  },
+  "baseline": {
+    "cohort_overlap_n": 0,
+    "init_mean_age": 0.0,
+    "init_mean_biomass": 0.0,
+    "init_n": 0,
+    "nonzero_chem_n": 0,
+    "nonzero_light_n": 0,
+    "rc_only_light_n": 0,
+    "terrestrial_excluded_n": 0
+  },
+  "design": "same_founder_4way_native_vs_reversed_joint_retinal_and_chem",
+  "end_tick": 201000,
+  "paired_contrasts": {
+    "all_founders": {
+      "alive_ticks": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "demog_credit": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "det_mean": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "fixed_delta": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "ingested_delta": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "n": 0,
+      "o2_mean": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "survived": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "z_mean": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      }
+    },
+    "cohort_overlap": {
+      "alive_ticks": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "demog_credit": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "det_mean": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "fixed_delta": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "ingested_delta": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "n": 0,
+      "o2_mean": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "survived": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "z_mean": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      }
+    },
+    "nonzero_chem": {
+      "alive_ticks": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "demog_credit": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "det_mean": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "fixed_delta": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "ingested_delta": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "n": 0,
+      "o2_mean": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "survived": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "z_mean": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      }
+    },
+    "nonzero_light": {
+      "alive_ticks": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "demog_credit": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "det_mean": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "fixed_delta": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "ingested_delta": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "n": 0,
+      "o2_mean": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "survived": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      },
+      "z_mean": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 0,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 0,
+          "se": 0.0
+        }
+      }
+    }
+  },
+  "start_tick": 200000,
+  "ticks_simulated": 1000
+}

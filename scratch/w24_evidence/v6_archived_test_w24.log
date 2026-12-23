@@ -1,0 +1,19 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 3.86s
+     Running unittests src\lib.rs (target\release\build\world-server/33b78e55151e5335\out\world_server-33b78e55151e5335.exe)
+
+running 1 test
+pilot_20261126_40000.gnsz: format_v=6 notes=["upgraded GNSC v6 checkpoint: initialized faulted latch to false"] tick=40000->40016 hash_before=faf3a69c50a943692891a192c2f75d13f4dd8adc3c7388de30e82a15070711ee hash_after=c9df2d7c5d8a1cd82e71ae255caa1154f1bb32c19b8b31fe9608f79e5c593056
+pilot_20261127_40000.gnsz: format_v=6 notes=["upgraded GNSC v6 checkpoint: initialized faulted latch to false"] tick=40000->40016 hash_before=e2722bc4004ea6090fd3ba3783dc431a05b1bc633d0335d26c894edac8269c31 hash_after=30c879dae6afd275e9365992f0498d0f23d111db41add3236c813f4c60281bca
+pilot_20261128_40000.gnsz: format_v=6 notes=["upgraded GNSC v6 checkpoint: initialized faulted latch to false"] tick=40000->40016 hash_before=a31f93b8af4ec2216a61802599aa27bd0cff4f4abdd831978e8617de41dffd4d hash_after=5c8bf0ca69d2a439a411174ed8095f3f2d94a0dfe172be7585019f95ffb47bc6
+pilot_20261129_40000.gnsz: format_v=6 notes=["upgraded GNSC v6 checkpoint: initialized faulted latch to false"] tick=40000->40016 hash_before=743baac5d4dbe2c6c9de50a79d4d3b73278c8dc5fbc3cab874e49057d4a013cd hash_after=31e0bf2b1f13d6c8469518ac5d7d9a75d440624afd3b1d76eaf18b2c5a45fb13
+pilot_20261130_40000.gnsz: format_v=6 notes=["upgraded GNSC v6 checkpoint: initialized faulted latch to false"] tick=40000->40016 hash_before=657bdec8ea7dd48a05ffb5bd8c986fa3b4f878a018e0273ff41c276941665dbe hash_after=158ff1ece0be37fd4e344d0bc4056347ef2d5033b46f7915dd4ccfd000fb8946
+test history::tests::archived_v6_pilot_checkpoints_unpack_audit_and_advance ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 2.06s
+
+     Running unittests src\main.rs (target\release\build\world-server/93bcc1acdf42a35e\out\world_server-93bcc1acdf42a35e.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+

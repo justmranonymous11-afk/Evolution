@@ -1,0 +1,150 @@
+{
+  "arms": {
+    "arm0_pos_chem_pos_light": {
+      "births_per_1k_samples": 8.168693009118542,
+      "clonal_births": 54,
+      "death_causes": {
+        "AtpStarvation": 8,
+        "Senescence": 7
+      },
+      "deaths": 15,
+      "demog_credit_births": 129.0,
+      "f1_demog_survivors_at_end": 5.5,
+      "fixed_per_1k_samples": 354.7998986828774,
+      "frac_detritus_ge80": 1.0,
+      "ingested_per_1k_samples": 0.0,
+      "init_mean_biomass": 30.666666666666668,
+      "init_n": 15,
+      "mean_biomass": 47.20668693009119,
+      "mean_cell_detritus": 88959.01101823708,
+      "mean_cell_o2": 29860.71561550152,
+      "mean_cell_pop": 10.17274569402229,
+      "mean_other_predators": 0.0,
+      "mean_z_m": 0.5081624414373527,
+      "p1_births": 126,
+      "p2_births": 78,
+      "phase_id_mod4": [
+        2,
+        5,
+        3,
+        5
+      ],
+      "samples": 15792,
+      "sexual_participations": 150,
+      "survivors": 0,
+      "vent_deaths": 0
+    },
+    "arm1_neg_chem_pos_light": {
+      "births_per_1k_samples": 9.09892160929075,
+      "clonal_births": 77,
+      "death_causes": {
+        "AtpStarvation": 12,
+        "Senescence": 5,
+        "ViralLysis": 1
+      },
+      "deaths": 18,
+      "demog_credit_births": 175.5,
+      "f1_demog_survivors_at_end": 3.5,
+      "fixed_per_1k_samples": 371.42264620489425,
+      "frac_detritus_ge80": 1.0,
+      "ingested_per_1k_samples": 0.0,
+      "init_mean_biomass": 22.31578947368421,
+      "init_n": 19,
+      "mean_biomass": 46.92866030692659,
+      "mean_cell_detritus": 117877.49673372044,
+      "mean_cell_o2": 31501.377229365407,
+      "mean_cell_pop": 10.86100165906263,
+      "mean_other_predators": 0.0,
+      "mean_z_m": -0.04461160071018484,
+      "p1_births": 187,
+      "p2_births": 87,
+      "phase_id_mod4": [
+        8,
+        2,
+        4,
+        5
+      ],
+      "samples": 19288,
+      "sexual_participations": 197,
+      "survivors": 1,
+      "vent_deaths": 0
+    },
+    "arm2_pos_chem_neg_light": {
+      "births_per_1k_samples": 10.658145442997776,
+      "clonal_births": 105,
+      "death_causes": {
+        "AtpStarvation": 11,
+        "Senescence": 8
+      },
+      "deaths": 19,
+      "demog_credit_births": 268.5,
+      "f1_demog_survivors_at_end": 6.0,
+      "fixed_per_1k_samples": 414.61575103207366,
+      "frac_detritus_ge80": 1.0,
+      "ingested_per_1k_samples": 0.0,
+      "init_mean_biomass": 27.05263157894737,
+      "init_n": 19,
+      "mean_biomass": 48.610670053985395,
+      "mean_cell_detritus": 117540.14210860591,
+      "mean_cell_o2": 32858.87015719276,
+      "mean_cell_pop": 12.03461416322642,
+      "mean_other_predators": 0.0,
+      "mean_z_m": -0.0133148394305688,
+      "p1_births": 303,
+      "p2_births": 129,
+      "phase_id_mod4": [
+        7,
+        5,
+        0,
+        7
+      ],
+      "samples": 25192,
+      "sexual_participations": 327,
+      "survivors": 0,
+      "vent_deaths": 0
+    },
+    "arm3_neg_chem_neg_light": {
+      "births_per_1k_samples": 9.903094185651138,
+      "clonal_births": 102,
+      "death_causes": {
+        "AtpStarvation": 4,
+        "Hypoxia": 1,
+        "Senescence": 8
+      },
+      "deaths": 13,
+      "demog_credit_births": 233.0,
+      "f1_demog_survivors_at_end": 11.5,
+      "fixed_per_1k_samples": 372.7048622917375,
+      "frac_detritus_ge80": 1.0,
+      "ingested_per_1k_samples": 0.0,
+      "init_mean_biomass": 33.46153846153846,
+      "init_n": 13,
+      "mean_biomass": 47.505610336620194,
+      "mean_cell_detritus": 125458.5103281197,
+      "mean_cell_o2": 29275.101113566812,
+      "mean_cell_pop": 10.06766405984359,
+      "mean_other_predators": 0.0,
+      "mean_z_m": 0.31631502012566,
+      "p1_births": 240,
+      "p2_births": 124,
+      "phase_id_mod4": [
+        4,
+        5,
+        1,
+        3
+      ],
+      "samples": 23528,
+      "sexual_participations": 262,
+      "survivors": 0,
+      "vent_deaths": 0
+    }
+  },
+  "d_bed_detritus_ingested": 1,
+  "d_pelagic_detritus_ingested": 48,
+  "d_prey_ingested": 43,
+  "end_tick": 204000,
+  "observed_new_births_total": 72216,
+  "start_tick": 200000,
+  "ticks_simulated": 4000,
+  "world_births_delta": 72216
+}

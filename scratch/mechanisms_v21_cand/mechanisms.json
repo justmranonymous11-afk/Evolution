@@ -1,0 +1,85 @@
+{
+  "async_plate_commit": [
+    "b9facebe497282e11b7da0b945deeb4102aa16e67ee0cc3872460225f09f1eb8",
+    "b9facebe497282e11b7da0b945deeb4102aa16e67ee0cc3872460225f09f1eb8",
+    "b9facebe497282e11b7da0b945deeb4102aa16e67ee0cc3872460225f09f1eb8",
+    "b9facebe497282e11b7da0b945deeb4102aa16e67ee0cc3872460225f09f1eb8"
+  ],
+  "atomic_drift": [
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0"
+  ],
+  "checkpoint_corruption_rejected": true,
+  "coarse_10_years": [
+    "99212676070b62a25babd58470b4175c4ce30bc3faca2a57919702b1adb6cf3c",
+    "99212676070b62a25babd58470b4175c4ce30bc3faca2a57919702b1adb6cf3c"
+  ],
+  "cyst_stress": {
+    "atomic_drift": [
+      "0",
+      "0",
+      "0",
+      "0",
+      "0",
+      "0",
+      "0",
+      "0"
+    ],
+    "elapsed_ms": 71,
+    "initial_cysts": 1200,
+    "missing_death_origins": 0,
+    "population": 352,
+    "rejected_attempts": 13808,
+    "rejected_distinct": 863,
+    "remaining_cysts": 863,
+    "substep_clamp_count": 0,
+    "substep_nonfinite_recoveries": 0
+  },
+  "mid_window_pack_unpack_parity": true,
+  "observer_5000": "966778d4a339d156a2845e881f25659df1fe89fd732073d3cfa5022223491f4b",
+  "observer_telemetry_parity": true,
+  "orbital_samples_at_5000": 8,
+  "serial_p6_fallback_parity": true,
+  "simd_parity_scalar_sse2_avx2": [
+    "306413617a382362a457c1395975a7ee14b6f875acc37cab8af53c65328dcebb",
+    "306413617a382362a457c1395975a7ee14b6f875acc37cab8af53c65328dcebb",
+    "306413617a382362a457c1395975a7ee14b6f875acc37cab8af53c65328dcebb"
+  ],
+  "spatial_diagnostics": {
+    "age_ridge_spearman_rho": 0.985665737320811,
+    "age_ridge_threshold": 0.8,
+    "age_ridge_threshold_met": true,
+    "intraplate_rad_error": 0.0,
+    "intraplate_rad_threshold_met": true,
+    "model_years": 128,
+    "ocean_cells": 1248,
+    "peak_convergence_fraction": 1.0,
+    "peak_convergence_threshold": 0.7,
+    "peak_convergence_threshold_met": true,
+    "peaks_near_convergent": 26,
+    "rift_vent_fraction": 0.9827586206896551,
+    "rift_vent_threshold": 0.8,
+    "rift_vent_threshold_met": true,
+    "top_1pct_cells": 26,
+    "vent_cells": 116,
+    "vent_cells_within_one_edge_of_rift": 114
+  },
+  "state_5000": [
+    "966778d4a339d156a2845e881f25659df1fe89fd732073d3cfa5022223491f4b",
+    "966778d4a339d156a2845e881f25659df1fe89fd732073d3cfa5022223491f4b",
+    "966778d4a339d156a2845e881f25659df1fe89fd732073d3cfa5022223491f4b",
+    "966778d4a339d156a2845e881f25659df1fe89fd732073d3cfa5022223491f4b"
+  ],
+  "threads": [
+    1,
+    4,
+    8,
+    16
+  ]
+}

@@ -1,0 +1,1031 @@
+{
+  "arms": {
+    "arm0_pos_chem_pos_light": {
+      "births_per_1k_samples": 12.840156901201274,
+      "clonal_births": 501,
+      "d_bed_detritus_ingested": 1,
+      "d_pelagic_detritus_ingested": 5,
+      "d_prey_ingested": 0,
+      "death_causes": {
+        "AtpStarvation": 131,
+        "Senescence": 27,
+        "ViralLysis": 1
+      },
+      "deaths": 159,
+      "demog_credit_births": 838.0,
+      "end_tick": 201000,
+      "f1_demog_survivors_at_end": 143.0,
+      "fixed_per_1k_samples": 541.7534935033096,
+      "frac_detritus_ge80": 1.0,
+      "ingested_per_1k_samples": 0.0,
+      "init_mean_age": 423.26153846153846,
+      "init_mean_biomass": 36.88205128205128,
+      "init_n": 195,
+      "mean_biomass": 69.51262564354009,
+      "mean_cell_detritus": 64912.0581944104,
+      "mean_cell_o2": 19630.342531870556,
+      "mean_cell_pop": 6.990454155430252,
+      "mean_other_predators": 0.0,
+      "mean_z_m": -0.022155503276594924,
+      "observed_new_births_total": 12360,
+      "p1_births": 847,
+      "p2_births": 328,
+      "phase_id_mod4": [
+        54,
+        50,
+        48,
+        43
+      ],
+      "samples": 65264,
+      "sexual_participations": 674,
+      "survivors": 36,
+      "vent_deaths": 1,
+      "world_births_delta": 12360
+    },
+    "arm1_neg_chem_pos_light": {
+      "births_per_1k_samples": 13.063806380638065,
+      "clonal_births": 503,
+      "d_bed_detritus_ingested": 1,
+      "d_pelagic_detritus_ingested": 0,
+      "d_prey_ingested": 0,
+      "death_causes": {
+        "AtpStarvation": 130,
+        "Senescence": 27,
+        "ViralLysis": 1
+      },
+      "deaths": 158,
+      "demog_credit_births": 855.0,
+      "end_tick": 201000,
+      "f1_demog_survivors_at_end": 142.0,
+      "fixed_per_1k_samples": 543.2404351546265,
+      "frac_detritus_ge80": 0.9994957829116244,
+      "ingested_per_1k_samples": 0.0,
+      "init_mean_age": 423.26153846153846,
+      "init_mean_biomass": 36.88205128205128,
+      "init_n": 195,
+      "mean_biomass": 69.44701136780344,
+      "mean_cell_detritus": 64611.149844151085,
+      "mean_cell_o2": 19804.93594915047,
+      "mean_cell_pop": 7.004110133235546,
+      "mean_other_predators": 0.0,
+      "mean_z_m": -0.02693063731059394,
+      "observed_new_births_total": 12260,
+      "p1_births": 863,
+      "p2_births": 344,
+      "phase_id_mod4": [
+        54,
+        50,
+        48,
+        43
+      ],
+      "samples": 65448,
+      "sexual_participations": 704,
+      "survivors": 37,
+      "vent_deaths": 1,
+      "world_births_delta": 12260
+    },
+    "arm2_pos_chem_neg_light": {
+      "births_per_1k_samples": 12.496912436704953,
+      "clonal_births": 492,
+      "d_bed_detritus_ingested": 2,
+      "d_pelagic_detritus_ingested": 1,
+      "d_prey_ingested": 0,
+      "death_causes": {
+        "AtpStarvation": 131,
+        "Senescence": 27,
+        "ViralLysis": 1
+      },
+      "deaths": 159,
+      "demog_credit_births": 809.5,
+      "end_tick": 201000,
+      "f1_demog_survivors_at_end": 141.0,
+      "fixed_per_1k_samples": 529.9030505125355,
+      "frac_detritus_ge80": 0.999413362973941,
+      "ingested_per_1k_samples": 0.0,
+      "init_mean_age": 423.26153846153846,
+      "init_mean_biomass": 36.88205128205128,
+      "init_n": 195,
+      "mean_biomass": 69.30418673582808,
+      "mean_cell_detritus": 65177.225006175126,
+      "mean_cell_o2": 19493.970637273065,
+      "mean_cell_pop": 7.061766703717426,
+      "mean_other_predators": 0.0,
+      "mean_z_m": -0.02400688172482821,
+      "observed_new_births_total": 12236,
+      "p1_births": 812,
+      "p2_births": 315,
+      "phase_id_mod4": [
+        54,
+        50,
+        48,
+        43
+      ],
+      "samples": 64776,
+      "sexual_participations": 635,
+      "survivors": 36,
+      "vent_deaths": 1,
+      "world_births_delta": 12236
+    },
+    "arm3_neg_chem_neg_light": {
+      "births_per_1k_samples": 12.751123034689293,
+      "clonal_births": 511,
+      "d_bed_detritus_ingested": 1,
+      "d_pelagic_detritus_ingested": 1,
+      "d_prey_ingested": 86,
+      "death_causes": {
+        "AtpStarvation": 133,
+        "Senescence": 27,
+        "ViralLysis": 1
+      },
+      "deaths": 161,
+      "demog_credit_births": 817.5,
+      "end_tick": 201000,
+      "f1_demog_survivors_at_end": 128.5,
+      "fixed_per_1k_samples": 537.1381332667831,
+      "frac_detritus_ge80": 0.9991421262790118,
+      "ingested_per_1k_samples": 0.0,
+      "init_mean_age": 423.26153846153846,
+      "init_mean_biomass": 36.88205128205128,
+      "init_n": 195,
+      "mean_biomass": 68.98814574494634,
+      "mean_cell_detritus": 65514.75492887447,
+      "mean_cell_o2": 19583.151952832544,
+      "mean_cell_pop": 7.041396306463689,
+      "mean_other_predators": 0.0,
+      "mean_z_m": -0.021794785137534585,
+      "observed_new_births_total": 12268,
+      "p1_births": 828,
+      "p2_births": 296,
+      "phase_id_mod4": [
+        54,
+        50,
+        48,
+        43
+      ],
+      "samples": 64112,
+      "sexual_participations": 613,
+      "survivors": 34,
+      "vent_deaths": 1,
+      "world_births_delta": 12268
+    }
+  },
+  "baseline": {
+    "cohort_overlap_n": 32,
+    "init_mean_age": 423.26153846153846,
+    "init_mean_biomass": 36.88205128205128,
+    "init_n": 195,
+    "nonzero_chem_n": 73,
+    "nonzero_light_n": 195,
+    "terrestrial_excluded_n": 0
+  },
+  "design": "same_founder_4way_paired_causal_fork",
+  "end_tick": 201000,
+  "paired_contrasts": {
+    "all_founders": {
+      "alive_ticks": {
+        "chem_main": {
+          "mean": 1.2307692307692308,
+          "n": 195,
+          "n_neg": 16,
+          "n_pos": 15,
+          "n_zero": 164,
+          "se": 1.693081312131889
+        },
+        "interaction": {
+          "mean": -2.174358974358974,
+          "n": 195,
+          "n_neg": 13,
+          "n_pos": 14,
+          "n_zero": 168,
+          "se": 1.7950358295195914
+        },
+        "light_main": {
+          "mean": 4.676923076923077,
+          "n": 195,
+          "n_neg": 15,
+          "n_pos": 15,
+          "n_zero": 165,
+          "se": 4.698036569864625
+        }
+      },
+      "demog_credit": {
+        "chem_main": {
+          "mean": -0.0641025641025641,
+          "n": 195,
+          "n_neg": 32,
+          "n_pos": 25,
+          "n_zero": 138,
+          "se": 0.06831952845643471
+        },
+        "interaction": {
+          "mean": -0.023076923076923078,
+          "n": 195,
+          "n_neg": 25,
+          "n_pos": 28,
+          "n_zero": 142,
+          "se": 0.07184571573020523
+        },
+        "light_main": {
+          "mean": 0.16923076923076924,
+          "n": 195,
+          "n_neg": 23,
+          "n_pos": 35,
+          "n_zero": 137,
+          "se": 0.10153987334706864
+        }
+      },
+      "det_mean": {
+        "chem_main": {
+          "mean": -67.19984520676489,
+          "n": 195,
+          "n_neg": 54,
+          "n_pos": 49,
+          "n_zero": 92,
+          "se": 134.14723497177147
+        },
+        "interaction": {
+          "mean": -21.069555302830434,
+          "n": 195,
+          "n_neg": 40,
+          "n_pos": 61,
+          "n_zero": 94,
+          "se": 122.32393539755604
+        },
+        "light_main": {
+          "mean": -31.71564916392362,
+          "n": 195,
+          "n_neg": 56,
+          "n_pos": 55,
+          "n_zero": 84,
+          "se": 224.31830936858196
+        }
+      },
+      "fixed_delta": {
+        "chem_main": {
+          "mean": -0.7923076923076923,
+          "n": 195,
+          "n_neg": 49,
+          "n_pos": 43,
+          "n_zero": 103,
+          "se": 1.7956819477444816
+        },
+        "interaction": {
+          "mean": -0.21794871794871795,
+          "n": 195,
+          "n_neg": 40,
+          "n_pos": 49,
+          "n_zero": 106,
+          "se": 1.9361605330705167
+        },
+        "light_main": {
+          "mean": 5.51025641025641,
+          "n": 195,
+          "n_neg": 38,
+          "n_pos": 56,
+          "n_zero": 101,
+          "se": 3.312423763529242
+        }
+      },
+      "ingested_delta": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 195,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 195,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 195,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 195,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 195,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 195,
+          "se": 0.0
+        }
+      },
+      "n": 195,
+      "o2_mean": {
+        "chem_main": {
+          "mean": -29.423517347685923,
+          "n": 195,
+          "n_neg": 69,
+          "n_pos": 74,
+          "n_zero": 52,
+          "se": 52.74317499361251
+        },
+        "interaction": {
+          "mean": -51.487261557296605,
+          "n": 195,
+          "n_neg": 63,
+          "n_pos": 78,
+          "n_zero": 54,
+          "se": 36.98626485778173
+        },
+        "light_main": {
+          "mean": 142.70166226220016,
+          "n": 195,
+          "n_neg": 64,
+          "n_pos": 80,
+          "n_zero": 51,
+          "se": 101.68637057795384
+        }
+      },
+      "survived": {
+        "chem_main": {
+          "mean": 0.002564102564102564,
+          "n": 195,
+          "n_neg": 0,
+          "n_pos": 1,
+          "n_zero": 194,
+          "se": 0.0025641025641025684
+        },
+        "interaction": {
+          "mean": -0.007692307692307693,
+          "n": 195,
+          "n_neg": 2,
+          "n_pos": 0,
+          "n_zero": 193,
+          "se": 0.005721673756911761
+        },
+        "light_main": {
+          "mean": 0.007692307692307693,
+          "n": 195,
+          "n_neg": 0,
+          "n_pos": 2,
+          "n_zero": 193,
+          "se": 0.005721673756911761
+        }
+      },
+      "z_mean": {
+        "chem_main": {
+          "mean": 0.0005876100835106032,
+          "n": 195,
+          "n_neg": 93,
+          "n_pos": 102,
+          "n_zero": 0,
+          "se": 0.0013381779352087083
+        },
+        "interaction": {
+          "mean": 0.001529309543562853,
+          "n": 195,
+          "n_neg": 82,
+          "n_pos": 111,
+          "n_zero": 2,
+          "se": 0.0016232913852829392
+        },
+        "light_main": {
+          "mean": -0.0005497640956316172,
+          "n": 195,
+          "n_neg": 92,
+          "n_pos": 103,
+          "n_zero": 0,
+          "se": 0.0017535131056978536
+        }
+      }
+    },
+    "cohort_overlap": {
+      "alive_ticks": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 32,
+          "n_neg": 7,
+          "n_pos": 7,
+          "n_zero": 18,
+          "se": 0.7184212081070996
+        },
+        "interaction": {
+          "mean": 0.25,
+          "n": 32,
+          "n_neg": 5,
+          "n_pos": 7,
+          "n_zero": 20,
+          "se": 0.7170166687224269
+        },
+        "light_main": {
+          "mean": -0.5,
+          "n": 32,
+          "n_neg": 7,
+          "n_pos": 3,
+          "n_zero": 22,
+          "se": 0.5
+        }
+      },
+      "demog_credit": {
+        "chem_main": {
+          "mean": -0.09375,
+          "n": 32,
+          "n_neg": 13,
+          "n_pos": 13,
+          "n_zero": 6,
+          "se": 0.16488250337544866
+        },
+        "interaction": {
+          "mean": 0.1875,
+          "n": 32,
+          "n_neg": 9,
+          "n_pos": 14,
+          "n_zero": 9,
+          "se": 0.1698700879324949
+        },
+        "light_main": {
+          "mean": 0.1875,
+          "n": 32,
+          "n_neg": 9,
+          "n_pos": 16,
+          "n_zero": 7,
+          "se": 0.23944450161747025
+        }
+      },
+      "det_mean": {
+        "chem_main": {
+          "mean": -654.7792379466789,
+          "n": 32,
+          "n_neg": 20,
+          "n_pos": 11,
+          "n_zero": 1,
+          "se": 462.90117395546173
+        },
+        "interaction": {
+          "mean": -234.5046202134541,
+          "n": 32,
+          "n_neg": 7,
+          "n_pos": 24,
+          "n_zero": 1,
+          "se": 453.4186605734439
+        },
+        "light_main": {
+          "mean": -413.55171730305443,
+          "n": 32,
+          "n_neg": 13,
+          "n_pos": 18,
+          "n_zero": 1,
+          "se": 482.28810953179953
+        }
+      },
+      "fixed_delta": {
+        "chem_main": {
+          "mean": -3.0,
+          "n": 32,
+          "n_neg": 15,
+          "n_pos": 16,
+          "n_zero": 1,
+          "se": 4.1965327470155875
+        },
+        "interaction": {
+          "mean": 5.0,
+          "n": 32,
+          "n_neg": 12,
+          "n_pos": 18,
+          "n_zero": 2,
+          "se": 3.7947597569415676
+        },
+        "light_main": {
+          "mean": 5.1875,
+          "n": 32,
+          "n_neg": 12,
+          "n_pos": 19,
+          "n_zero": 1,
+          "se": 6.052681607114055
+        }
+      },
+      "ingested_delta": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 32,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 32,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 32,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 32,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 32,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 32,
+          "se": 0.0
+        }
+      },
+      "n": 32,
+      "o2_mean": {
+        "chem_main": {
+          "mean": -175.7840885260712,
+          "n": 32,
+          "n_neg": 16,
+          "n_pos": 15,
+          "n_zero": 1,
+          "se": 107.67188439186754
+        },
+        "interaction": {
+          "mean": -66.48850408473827,
+          "n": 32,
+          "n_neg": 17,
+          "n_pos": 14,
+          "n_zero": 1,
+          "se": 78.20114411994022
+        },
+        "light_main": {
+          "mean": -126.99792144793507,
+          "n": 32,
+          "n_neg": 10,
+          "n_pos": 21,
+          "n_zero": 1,
+          "se": 94.52536629508992
+        }
+      },
+      "survived": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 32,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 32,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 32,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 32,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 32,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 32,
+          "se": 0.0
+        }
+      },
+      "z_mean": {
+        "chem_main": {
+          "mean": 0.001197172872254424,
+          "n": 32,
+          "n_neg": 16,
+          "n_pos": 16,
+          "n_zero": 0,
+          "se": 0.004660090379685648
+        },
+        "interaction": {
+          "mean": 0.009652775590207115,
+          "n": 32,
+          "n_neg": 16,
+          "n_pos": 16,
+          "n_zero": 0,
+          "se": 0.006226587874751473
+        },
+        "light_main": {
+          "mean": 0.006825809235460384,
+          "n": 32,
+          "n_neg": 16,
+          "n_pos": 16,
+          "n_zero": 0,
+          "se": 0.004757845858737019
+        }
+      }
+    },
+    "nonzero_chem": {
+      "alive_ticks": {
+        "chem_main": {
+          "mean": 1.9726027397260273,
+          "n": 73,
+          "n_neg": 6,
+          "n_pos": 5,
+          "n_zero": 62,
+          "se": 1.9336376514881402
+        },
+        "interaction": {
+          "mean": 0.547945205479452,
+          "n": 73,
+          "n_neg": 4,
+          "n_pos": 5,
+          "n_zero": 64,
+          "se": 0.8699798576829979
+        },
+        "light_main": {
+          "mean": 0.6575342465753424,
+          "n": 73,
+          "n_neg": 6,
+          "n_pos": 5,
+          "n_zero": 62,
+          "se": 0.8828268510244364
+        }
+      },
+      "demog_credit": {
+        "chem_main": {
+          "mean": -0.03767123287671233,
+          "n": 73,
+          "n_neg": 10,
+          "n_pos": 5,
+          "n_zero": 58,
+          "se": 0.08111652379021911
+        },
+        "interaction": {
+          "mean": 0.05136986301369863,
+          "n": 73,
+          "n_neg": 8,
+          "n_pos": 8,
+          "n_zero": 57,
+          "se": 0.10616898649618009
+        },
+        "light_main": {
+          "mean": 0.04452054794520548,
+          "n": 73,
+          "n_neg": 7,
+          "n_pos": 10,
+          "n_zero": 56,
+          "se": 0.13052318925629106
+        }
+      },
+      "det_mean": {
+        "chem_main": {
+          "mean": -47.826177483623795,
+          "n": 73,
+          "n_neg": 19,
+          "n_pos": 15,
+          "n_zero": 39,
+          "se": 33.84842877599069
+        },
+        "interaction": {
+          "mean": -61.87065065461462,
+          "n": 73,
+          "n_neg": 14,
+          "n_pos": 19,
+          "n_zero": 40,
+          "se": 48.3080946196166
+        },
+        "light_main": {
+          "mean": 3.3399393100895107,
+          "n": 73,
+          "n_neg": 20,
+          "n_pos": 16,
+          "n_zero": 37,
+          "se": 34.67611461765378
+        }
+      },
+      "fixed_delta": {
+        "chem_main": {
+          "mean": -0.136986301369863,
+          "n": 73,
+          "n_neg": 14,
+          "n_pos": 14,
+          "n_zero": 45,
+          "se": 2.129137128488343
+        },
+        "interaction": {
+          "mean": 2.8904109589041096,
+          "n": 73,
+          "n_neg": 10,
+          "n_pos": 16,
+          "n_zero": 47,
+          "se": 2.5389703599140203
+        },
+        "light_main": {
+          "mean": 0.7123287671232876,
+          "n": 73,
+          "n_neg": 10,
+          "n_pos": 17,
+          "n_zero": 46,
+          "se": 2.935796978860477
+        }
+      },
+      "ingested_delta": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 73,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 73,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 73,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 73,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 73,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 73,
+          "se": 0.0
+        }
+      },
+      "n": 73,
+      "o2_mean": {
+        "chem_main": {
+          "mean": -2.488079457952166,
+          "n": 73,
+          "n_neg": 28,
+          "n_pos": 24,
+          "n_zero": 21,
+          "se": 8.468257685573066
+        },
+        "interaction": {
+          "mean": 6.291982014483749,
+          "n": 73,
+          "n_neg": 19,
+          "n_pos": 30,
+          "n_zero": 24,
+          "se": 11.511821908984835
+        },
+        "light_main": {
+          "mean": -5.354516111719047,
+          "n": 73,
+          "n_neg": 22,
+          "n_pos": 30,
+          "n_zero": 21,
+          "se": 10.106838339508098
+        }
+      },
+      "survived": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 73,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 73,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 73,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 73,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 73,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 73,
+          "se": 0.0
+        }
+      },
+      "z_mean": {
+        "chem_main": {
+          "mean": -0.001254949656292845,
+          "n": 73,
+          "n_neg": 35,
+          "n_pos": 38,
+          "n_zero": 0,
+          "se": 0.0008712281831800928
+        },
+        "interaction": {
+          "mean": 0.003267265551179261,
+          "n": 73,
+          "n_neg": 28,
+          "n_pos": 45,
+          "n_zero": 0,
+          "se": 0.0022265920711203218
+        },
+        "light_main": {
+          "mean": 0.0008774932809680532,
+          "n": 73,
+          "n_neg": 40,
+          "n_pos": 33,
+          "n_zero": 0,
+          "se": 0.000587759644653921
+        }
+      }
+    },
+    "nonzero_light": {
+      "alive_ticks": {
+        "chem_main": {
+          "mean": 1.2307692307692308,
+          "n": 195,
+          "n_neg": 16,
+          "n_pos": 15,
+          "n_zero": 164,
+          "se": 1.693081312131889
+        },
+        "interaction": {
+          "mean": -2.174358974358974,
+          "n": 195,
+          "n_neg": 13,
+          "n_pos": 14,
+          "n_zero": 168,
+          "se": 1.7950358295195914
+        },
+        "light_main": {
+          "mean": 4.676923076923077,
+          "n": 195,
+          "n_neg": 15,
+          "n_pos": 15,
+          "n_zero": 165,
+          "se": 4.698036569864625
+        }
+      },
+      "demog_credit": {
+        "chem_main": {
+          "mean": -0.0641025641025641,
+          "n": 195,
+          "n_neg": 32,
+          "n_pos": 25,
+          "n_zero": 138,
+          "se": 0.06831952845643471
+        },
+        "interaction": {
+          "mean": -0.023076923076923078,
+          "n": 195,
+          "n_neg": 25,
+          "n_pos": 28,
+          "n_zero": 142,
+          "se": 0.07184571573020523
+        },
+        "light_main": {
+          "mean": 0.16923076923076924,
+          "n": 195,
+          "n_neg": 23,
+          "n_pos": 35,
+          "n_zero": 137,
+          "se": 0.10153987334706864
+        }
+      },
+      "det_mean": {
+        "chem_main": {
+          "mean": -67.19984520676489,
+          "n": 195,
+          "n_neg": 54,
+          "n_pos": 49,
+          "n_zero": 92,
+          "se": 134.14723497177147
+        },
+        "interaction": {
+          "mean": -21.069555302830434,
+          "n": 195,
+          "n_neg": 40,
+          "n_pos": 61,
+          "n_zero": 94,
+          "se": 122.32393539755604
+        },
+        "light_main": {
+          "mean": -31.71564916392362,
+          "n": 195,
+          "n_neg": 56,
+          "n_pos": 55,
+          "n_zero": 84,
+          "se": 224.31830936858196
+        }
+      },
+      "fixed_delta": {
+        "chem_main": {
+          "mean": -0.7923076923076923,
+          "n": 195,
+          "n_neg": 49,
+          "n_pos": 43,
+          "n_zero": 103,
+          "se": 1.7956819477444816
+        },
+        "interaction": {
+          "mean": -0.21794871794871795,
+          "n": 195,
+          "n_neg": 40,
+          "n_pos": 49,
+          "n_zero": 106,
+          "se": 1.9361605330705167
+        },
+        "light_main": {
+          "mean": 5.51025641025641,
+          "n": 195,
+          "n_neg": 38,
+          "n_pos": 56,
+          "n_zero": 101,
+          "se": 3.312423763529242
+        }
+      },
+      "ingested_delta": {
+        "chem_main": {
+          "mean": 0.0,
+          "n": 195,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 195,
+          "se": 0.0
+        },
+        "interaction": {
+          "mean": 0.0,
+          "n": 195,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 195,
+          "se": 0.0
+        },
+        "light_main": {
+          "mean": 0.0,
+          "n": 195,
+          "n_neg": 0,
+          "n_pos": 0,
+          "n_zero": 195,
+          "se": 0.0
+        }
+      },
+      "n": 195,
+      "o2_mean": {
+        "chem_main": {
+          "mean": -29.423517347685923,
+          "n": 195,
+          "n_neg": 69,
+          "n_pos": 74,
+          "n_zero": 52,
+          "se": 52.74317499361251
+        },
+        "interaction": {
+          "mean": -51.487261557296605,
+          "n": 195,
+          "n_neg": 63,
+          "n_pos": 78,
+          "n_zero": 54,
+          "se": 36.98626485778173
+        },
+        "light_main": {
+          "mean": 142.70166226220016,
+          "n": 195,
+          "n_neg": 64,
+          "n_pos": 80,
+          "n_zero": 51,
+          "se": 101.68637057795384
+        }
+      },
+      "survived": {
+        "chem_main": {
+          "mean": 0.002564102564102564,
+          "n": 195,
+          "n_neg": 0,
+          "n_pos": 1,
+          "n_zero": 194,
+          "se": 0.0025641025641025684
+        },
+        "interaction": {
+          "mean": -0.007692307692307693,
+          "n": 195,
+          "n_neg": 2,
+          "n_pos": 0,
+          "n_zero": 193,
+          "se": 0.005721673756911761
+        },
+        "light_main": {
+          "mean": 0.007692307692307693,
+          "n": 195,
+          "n_neg": 0,
+          "n_pos": 2,
+          "n_zero": 193,
+          "se": 0.005721673756911761
+        }
+      },
+      "z_mean": {
+        "chem_main": {
+          "mean": 0.0005876100835106032,
+          "n": 195,
+          "n_neg": 93,
+          "n_pos": 102,
+          "n_zero": 0,
+          "se": 0.0013381779352087083
+        },
+        "interaction": {
+          "mean": 0.001529309543562853,
+          "n": 195,
+          "n_neg": 82,
+          "n_pos": 111,
+          "n_zero": 2,
+          "se": 0.0016232913852829392
+        },
+        "light_main": {
+          "mean": -0.0005497640956316172,
+          "n": 195,
+          "n_neg": 92,
+          "n_pos": 103,
+          "n_zero": 0,
+          "se": 0.0017535131056978536
+        }
+      }
+    }
+  },
+  "start_tick": 200000,
+  "ticks_simulated": 1000
+}
