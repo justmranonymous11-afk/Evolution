@@ -1548,6 +1548,227 @@ unsafe extern "sysv64-unwind" fn build_legged_substep_jac_x8_opt<
     crate::simd4::vzeroupper_after_ptr_win64(pair as *const [LeggedQuadScratch; 2]);
 }
 
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn step_legged_anc_na_half_x4(
+    a_anc: usize,
+    b_anc: usize,
+    c_anc: usize,
+    m_na_rt: usize,
+    h_v: F64x4,
+    jac: &LeggedJacBuf,
+    st: &mut LeggedDynBuf,
+) {
+    let mut va_x = st.vx[a_anc];
+    let mut va_y = st.vy[a_anc];
+    let mut va_z = st.vz[a_anc];
+    let mut vb_x = st.vx[b_anc];
+    let mut vb_y = st.vy[b_anc];
+    let mut vb_z = st.vz[b_anc];
+    let mut vc_x = st.vx[c_anc];
+    let mut vc_y = st.vy[c_anc];
+    let mut vc_z = st.vz[c_anc];
+
+    macro_rules! solve_anc_pair {
+        (
+            $ak:expr,
+            $ia:expr,
+            $ib:expr,
+            $vax:expr,
+            $vay:expr,
+            $vaz:expr,
+            $vbx:expr,
+            $vby:expr,
+            $vbz:expr
+        ) => {{
+            let mut jv = jac.anc_dir[$ak][0].vmul($vbx.vsub($vax));
+            jv = jv.vadd(jac.anc_dir[$ak][1].vmul($vby.vsub($vay)));
+            jv = jv.vadd(jac.anc_dir[$ak][2].vmul($vbz.vsub($vaz)));
+
+            let old_l = st.anc_lam[$ak];
+            let dl = jac.anc_c[$ak]
+                .vadd(h_v.vmul(jv))
+                .vadd(jac.anc_sref[$ak].vmul(old_l))
+                .vmul(jac.anc_neg_inv_den[$ak]);
+            st.anc_lam[$ak] = old_l.vadd(dl);
+
+            let sc2 = jac.im_ih_arr[$ib].vmul(dl);
+            let sc1 = jac.im_ih_arr[$ia].vmul(dl);
+            let a0 = jac.anc_dir[$ak][0];
+            $vbx = $vbx.vadd(a0.vmul(sc2));
+            $vax = $vax.vsub(a0.vmul(sc1));
+            let a1 = jac.anc_dir[$ak][1];
+            $vby = $vby.vadd(a1.vmul(sc2));
+            $vay = $vay.vsub(a1.vmul(sc1));
+            let a2 = jac.anc_dir[$ak][2];
+            $vbz = $vbz.vadd(a2.vmul(sc2));
+            $vaz = $vaz.vsub(a2.vmul(sc1));
+        }};
+    }
+
+    solve_anc_pair!(0usize, a_anc, b_anc, va_x, va_y, va_z, vb_x, vb_y, vb_z);
+    solve_anc_pair!(1usize, a_anc, c_anc, va_x, va_y, va_z, vc_x, vc_y, vc_z);
+    solve_anc_pair!(2usize, b_anc, c_anc, vb_x, vb_y, vb_z, vc_x, vc_y, vc_z);
+
+    const OFF_DL0: usize = core::mem::offset_of!(LeggedNaRow, dl);
+    const OFF_DL1: usize = OFF_DL0 + 32;
+    const OFF_DL2: usize = OFF_DL0 + 64;
+    const OFF_VXD0: usize = core::mem::offset_of!(LeggedNaRow, vxd);
+    const OFF_VXD1: usize = OFF_VXD0 + 32;
+    const OFF_VXD2: usize = OFF_VXD0 + 64;
+    const OFF_DXU0: usize = core::mem::offset_of!(LeggedNaRow, dxu);
+    const OFF_DXU1: usize = OFF_DXU0 + 32;
+    const OFF_DXU2: usize = OFF_DXU0 + 64;
+
+    for idx in 0..m_na_rt {
+        let i = usize::from(jac.na_node[idx]) & 7;
+        let r = &jac.na[idx];
+        let mut vi_x = st.vx[i];
+        let mut vi_y = st.vy[i];
+        let mut vi_z = st.vz[i];
+
+        // Row 1: d . u / L
+        {
+            let mut t1 = jac.g1i[0].vmul(vi_x.vsub(va_x));
+            t1 = t1.vadd(jac.g1i[1].vmul(vi_y.vsub(va_y)));
+            t1 = t1.vadd(jac.g1i[2].vmul(vi_z.vsub(va_z)));
+
+            let mut t2 = r.dl[0].vmul(vb_x.vsub(va_x));
+            t2 = t2.vadd(r.dl[1].vmul(vb_y.vsub(va_y)));
+            t2 = t2.vadd(r.dl[2].vmul(vb_z.vsub(va_z)));
+
+            let jv1 = t1.vadd(t2);
+            let old_l = st.na_lam[idx][0];
+            let dl1 = r.c[0]
+                .vadd(h_v.vmul(jv1))
+                .vadd(r.sref[0].vmul(old_l))
+                .vmul(r.nid[0]);
+            st.na_lam[idx][0] = old_l.vadd(dl1);
+
+            {
+                let si = jac.im_ih_arr[i].vmul(dl1);
+                vi_x = vi_x.vadd(jac.g1i[0].vmul(si));
+                vi_y = vi_y.vadd(jac.g1i[1].vmul(si));
+                vi_z = vi_z.vadd(jac.g1i[2].vmul(si));
+            }
+            {
+                let sa = jac.im_ih_arr[a_anc].vmul(dl1);
+                va_x = va_x.vsub(r.g1s[0].vmul(sa));
+                va_y = va_y.vsub(r.g1s[1].vmul(sa));
+                va_z = va_z.vsub(r.g1s[2].vmul(sa));
+            }
+            {
+                let sb = jac.im_ih_arr[b_anc].vmul(dl1);
+                vb_x = vb_x.vadd(vmul_na_row_off::<OFF_DL0>(r, sb));
+                vb_y = vb_y.vadd(vmul_na_row_off::<OFF_DL1>(r, sb));
+                vb_z = vb_z.vadd(vmul_na_row_off::<OFF_DL2>(r, sb));
+            }
+        }
+
+        // Row 2: d . v / L
+        {
+            let mut t1 = jac.g2i[0].vmul(vi_x.vsub(va_x));
+            t1 = t1.vadd(jac.g2i[1].vmul(vi_y.vsub(va_y)));
+            t1 = t1.vadd(jac.g2i[2].vmul(vi_z.vsub(va_z)));
+
+            let mut t2 = vmul_na_row_off::<OFF_DL0>(r, vc_x.vsub(va_x));
+            t2 = t2.vadd(vmul_na_row_off::<OFF_DL1>(r, vc_y.vsub(va_y)));
+            t2 = t2.vadd(vmul_na_row_off::<OFF_DL2>(r, vc_z.vsub(va_z)));
+
+            let jv2 = t1.vadd(t2);
+            let old_l = st.na_lam[idx][1];
+            let dl2 = r.c[1]
+                .vadd(h_v.vmul(jv2))
+                .vadd(r.sref[1].vmul(old_l))
+                .vmul(r.nid[1]);
+            st.na_lam[idx][1] = old_l.vadd(dl2);
+
+            {
+                let si = jac.im_ih_arr[i].vmul(dl2);
+                vi_x = vi_x.vadd(jac.g2i[0].vmul(si));
+                vi_y = vi_y.vadd(jac.g2i[1].vmul(si));
+                vi_z = vi_z.vadd(jac.g2i[2].vmul(si));
+            }
+            {
+                let sa = jac.im_ih_arr[a_anc].vmul(dl2);
+                va_x = va_x.vsub(r.g2s[0].vmul(sa));
+                va_y = va_y.vsub(r.g2s[1].vmul(sa));
+                va_z = va_z.vsub(r.g2s[2].vmul(sa));
+            }
+            {
+                let sc = jac.im_ih_arr[c_anc].vmul(dl2);
+                vc_x = vc_x.vadd(vmul_na_row_off::<OFF_DL0>(r, sc));
+                vc_y = vc_y.vadd(vmul_na_row_off::<OFF_DL1>(r, sc));
+                vc_z = vc_z.vadd(vmul_na_row_off::<OFF_DL2>(r, sc));
+            }
+        }
+
+        // Row 3: d . (u x v) / L^2
+        {
+            let mut t1 = jac.g3i[0].vmul(vi_x.vsub(va_x));
+            t1 = t1.vadd(jac.g3i[1].vmul(vi_y.vsub(va_y)));
+            t1 = t1.vadd(jac.g3i[2].vmul(vi_z.vsub(va_z)));
+
+            let mut t2 = r.vxd[0].vmul(vb_x.vsub(va_x));
+            t2 = t2.vadd(r.vxd[1].vmul(vb_y.vsub(va_y)));
+            t2 = t2.vadd(r.vxd[2].vmul(vb_z.vsub(va_z)));
+
+            let t12 = t1.vadd(t2);
+
+            let mut t3 = r.dxu[0].vmul(vc_x.vsub(va_x));
+            t3 = t3.vadd(r.dxu[1].vmul(vc_y.vsub(va_y)));
+            t3 = t3.vadd(r.dxu[2].vmul(vc_z.vsub(va_z)));
+
+            let jv3 = t12.vadd(t3);
+            let old_l = st.na_lam[idx][2];
+            let dl3 = r.c[2]
+                .vadd(h_v.vmul(jv3))
+                .vadd(r.sref[2].vmul(old_l))
+                .vmul(r.nid[2]);
+            st.na_lam[idx][2] = old_l.vadd(dl3);
+
+            {
+                let si = jac.im_ih_arr[i].vmul(dl3);
+                vi_x = vi_x.vadd(jac.g3i[0].vmul(si));
+                vi_y = vi_y.vadd(jac.g3i[1].vmul(si));
+                vi_z = vi_z.vadd(jac.g3i[2].vmul(si));
+            }
+            {
+                let sb = jac.im_ih_arr[b_anc].vmul(dl3);
+                vb_x = vb_x.vadd(vmul_na_row_off::<OFF_VXD0>(r, sb));
+                vb_y = vb_y.vadd(vmul_na_row_off::<OFF_VXD1>(r, sb));
+                vb_z = vb_z.vadd(vmul_na_row_off::<OFF_VXD2>(r, sb));
+            }
+            {
+                let sc = jac.im_ih_arr[c_anc].vmul(dl3);
+                vc_x = vc_x.vadd(vmul_na_row_off::<OFF_DXU0>(r, sc));
+                vc_y = vc_y.vadd(vmul_na_row_off::<OFF_DXU1>(r, sc));
+                vc_z = vc_z.vadd(vmul_na_row_off::<OFF_DXU2>(r, sc));
+            }
+            {
+                let sa = jac.im_ih_arr[a_anc].vmul(dl3);
+                va_x = va_x.vsub(r.g3s[0].vmul(sa));
+                va_y = va_y.vsub(r.g3s[1].vmul(sa));
+                va_z = va_z.vsub(r.g3s[2].vmul(sa));
+            }
+        }
+
+        st.vx[i] = vi_x;
+        st.vy[i] = vi_y;
+        st.vz[i] = vi_z;
+    }
+
+    st.vx[a_anc] = va_x;
+    st.vy[a_anc] = va_y;
+    st.vz[a_anc] = va_z;
+    st.vx[b_anc] = vb_x;
+    st.vy[b_anc] = vb_y;
+    st.vz[b_anc] = vb_z;
+    st.vx[c_anc] = vc_x;
+    st.vy[c_anc] = vc_y;
+    st.vz[c_anc] = vc_z;
+}
+
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
@@ -1599,6 +1820,13 @@ unsafe extern "sysv64-unwind" fn step_legged_sweeps_x8_opt<
     let sweeps_rt = core::hint::black_box(SWEEPS);
     let m_na_rt = core::hint::black_box(M_NA).min(MAX_NON_ANC);
     let n_ct_rt = core::hint::black_box(N).min(INLINE_NODES);
+
+    for idx in 0..m_na_rt {
+        let ia = usize::from(jac_a.na_node[idx]) & 7;
+        let ib = usize::from(jac_b.na_node[idx]) & 7;
+        assert!(ia != a_anc && ia != b_anc && ia != c_anc);
+        assert!(ib != a_anc && ib != b_anc && ib != c_anc);
+    }
 
     for _sw in 0..sweeps_rt {
         let te0 = if PROF {
@@ -1664,65 +1892,6 @@ unsafe extern "sysv64-unwind" fn step_legged_sweeps_x8_opt<
             }
         }
 
-        // Anchors component-wise (`s_a`, `s_b`) directly on L1d `st_a`/`st_b`.
-        let anc_ia = [a_anc, a_anc, b_anc];
-        let anc_ib = [b_anc, c_anc, c_anc];
-        let n_anc_rt = core::hint::black_box(3usize);
-        for ak in 0..n_anc_rt {
-            let ia = anc_ia[ak] & 7;
-            let ib = anc_ib[ak] & 7;
-
-            let mut jv_a = jac_a.anc_dir[ak][0].vmul(st_a.vx[ib].vsub(st_a.vx[ia]));
-            let mut jv_b = jac_b.anc_dir[ak][0].vmul(st_b.vx[ib].vsub(st_b.vx[ia]));
-            jv_a = jv_a.vadd(jac_a.anc_dir[ak][1].vmul(st_a.vy[ib].vsub(st_a.vy[ia])));
-            jv_b = jv_b.vadd(jac_b.anc_dir[ak][1].vmul(st_b.vy[ib].vsub(st_b.vy[ia])));
-            jv_a = jv_a.vadd(jac_a.anc_dir[ak][2].vmul(st_a.vz[ib].vsub(st_a.vz[ia])));
-            jv_b = jv_b.vadd(jac_b.anc_dir[ak][2].vmul(st_b.vz[ib].vsub(st_b.vz[ia])));
-
-            let old_la = st_a.anc_lam[ak];
-            let dl_a = jac_a.anc_c[ak]
-                .vadd(h_v.vmul(jv_a))
-                .vadd(jac_a.anc_sref[ak].vmul(old_la))
-                .vmul(jac_a.anc_neg_inv_den[ak]);
-            st_a.anc_lam[ak] = old_la.vadd(dl_a);
-
-            let old_lb = st_b.anc_lam[ak];
-            let dl_b = jac_b.anc_c[ak]
-                .vadd(h_v.vmul(jv_b))
-                .vadd(jac_b.anc_sref[ak].vmul(old_lb))
-                .vmul(jac_b.anc_neg_inv_den[ak]);
-            st_b.anc_lam[ak] = old_lb.vadd(dl_b);
-
-            let sc2_a = jac_a.im_ih_arr[ib].vmul(dl_a);
-            let sc1_a = jac_a.im_ih_arr[ia].vmul(dl_a);
-            let sc2_b = jac_b.im_ih_arr[ib].vmul(dl_b);
-            let sc1_b = jac_b.im_ih_arr[ia].vmul(dl_b);
-            {
-                let a0_a = jac_a.anc_dir[ak][0];
-                let a0_b = jac_b.anc_dir[ak][0];
-                st_a.vx[ib] = st_a.vx[ib].vadd(a0_a.vmul(sc2_a));
-                st_a.vx[ia] = st_a.vx[ia].vsub(a0_a.vmul(sc1_a));
-                st_b.vx[ib] = st_b.vx[ib].vadd(a0_b.vmul(sc2_b));
-                st_b.vx[ia] = st_b.vx[ia].vsub(a0_b.vmul(sc1_b));
-            }
-            {
-                let a1_a = jac_a.anc_dir[ak][1];
-                let a1_b = jac_b.anc_dir[ak][1];
-                st_a.vy[ib] = st_a.vy[ib].vadd(a1_a.vmul(sc2_a));
-                st_a.vy[ia] = st_a.vy[ia].vsub(a1_a.vmul(sc1_a));
-                st_b.vy[ib] = st_b.vy[ib].vadd(a1_b.vmul(sc2_b));
-                st_b.vy[ia] = st_b.vy[ia].vsub(a1_b.vmul(sc1_b));
-            }
-            {
-                let a2_a = jac_a.anc_dir[ak][2];
-                let a2_b = jac_b.anc_dir[ak][2];
-                st_a.vz[ib] = st_a.vz[ib].vadd(a2_a.vmul(sc2_a));
-                st_a.vz[ia] = st_a.vz[ia].vsub(a2_a.vmul(sc1_a));
-                st_b.vz[ib] = st_b.vz[ib].vadd(a2_b.vmul(sc2_b));
-                st_b.vz[ia] = st_b.vz[ia].vsub(a2_b.vmul(sc1_b));
-            }
-        }
-
         let tna0 = if let Some(s0) = te0 {
             let now = std::time::Instant::now();
             prof_acc.sw_ea_ns += now.saturating_duration_since(s0).as_nanos() as u64;
@@ -1731,286 +1900,8 @@ unsafe extern "sysv64-unwind" fn step_legged_sweeps_x8_opt<
             None
         };
 
-        // Non-anchor sweeps: stream component-by-component directly against L1d `st_a`/`st_b`
-        // (eliminating cross-row `vi_a`/`vi_b` YMM pressure and stack spills, 0-ULP bit-exact).
-        const OFF_DL0: usize = core::mem::offset_of!(LeggedNaRow, dl);
-        const OFF_DL1: usize = OFF_DL0 + 32;
-        const OFF_DL2: usize = OFF_DL0 + 64;
-        for idx in 0..m_na_rt {
-            let i = usize::from(jac_a.na_node[idx]) & 7;
-            debug_assert!(i != a_anc && i != b_anc && i != c_anc);
-            let ra = &jac_a.na[idx];
-            let rb = &jac_b.na[idx];
-
-            // Row 1: d . u / L
-            {
-                let (mut t1_a, mut t2_a) = {
-                    let va_x = st_a.vx[a_anc];
-                    (
-                        jac_a.g1i[0].vmul(st_a.vx[i].vsub(va_x)),
-                        ra.dl[0].vmul(st_a.vx[b_anc].vsub(va_x)),
-                    )
-                };
-                let (mut t1_b, mut t2_b) = {
-                    let va_x = st_b.vx[a_anc];
-                    (
-                        jac_b.g1i[0].vmul(st_b.vx[i].vsub(va_x)),
-                        rb.dl[0].vmul(st_b.vx[b_anc].vsub(va_x)),
-                    )
-                };
-                {
-                    let va_y = st_a.vy[a_anc];
-                    t1_a = t1_a.vadd(jac_a.g1i[1].vmul(st_a.vy[i].vsub(va_y)));
-                    t2_a = t2_a.vadd(ra.dl[1].vmul(st_a.vy[b_anc].vsub(va_y)));
-                }
-                {
-                    let va_y = st_b.vy[a_anc];
-                    t1_b = t1_b.vadd(jac_b.g1i[1].vmul(st_b.vy[i].vsub(va_y)));
-                    t2_b = t2_b.vadd(rb.dl[1].vmul(st_b.vy[b_anc].vsub(va_y)));
-                }
-                {
-                    let va_z = st_a.vz[a_anc];
-                    t1_a = t1_a.vadd(jac_a.g1i[2].vmul(st_a.vz[i].vsub(va_z)));
-                    t2_a = t2_a.vadd(ra.dl[2].vmul(st_a.vz[b_anc].vsub(va_z)));
-                }
-                {
-                    let va_z = st_b.vz[a_anc];
-                    t1_b = t1_b.vadd(jac_b.g1i[2].vmul(st_b.vz[i].vsub(va_z)));
-                    t2_b = t2_b.vadd(rb.dl[2].vmul(st_b.vz[b_anc].vsub(va_z)));
-                }
-                let jv1_a = t1_a.vadd(t2_a);
-                let jv1_b = t1_b.vadd(t2_b);
-
-                let old_l_a = st_a.na_lam[idx][0];
-                let dl1_a = ra.c[0]
-                    .vadd(h_v.vmul(jv1_a))
-                    .vadd(ra.sref[0].vmul(old_l_a))
-                    .vmul(ra.nid[0]);
-                st_a.na_lam[idx][0] = old_l_a.vadd(dl1_a);
-
-                let old_l_b = st_b.na_lam[idx][0];
-                let dl1_b = rb.c[0]
-                    .vadd(h_v.vmul(jv1_b))
-                    .vadd(rb.sref[0].vmul(old_l_b))
-                    .vmul(rb.nid[0]);
-                st_b.na_lam[idx][0] = old_l_b.vadd(dl1_b);
-
-                {
-                    let si_a = jac_a.im_ih_arr[i].vmul(dl1_a);
-                    let sb_a = jac_a.im_ih_arr[b_anc].vmul(dl1_a);
-                    let sa_a = jac_a.im_ih_arr[a_anc].vmul(dl1_a);
-                    st_a.vx[i] = st_a.vx[i].vadd(jac_a.g1i[0].vmul(si_a));
-                    st_a.vx[a_anc] = st_a.vx[a_anc].vsub(ra.g1s[0].vmul(sa_a));
-                    st_a.vx[b_anc] = st_a.vx[b_anc].vadd(vmul_na_row_off::<OFF_DL0>(ra, sb_a));
-                    st_a.vy[i] = st_a.vy[i].vadd(jac_a.g1i[1].vmul(si_a));
-                    st_a.vy[a_anc] = st_a.vy[a_anc].vsub(ra.g1s[1].vmul(sa_a));
-                    st_a.vy[b_anc] = st_a.vy[b_anc].vadd(vmul_na_row_off::<OFF_DL1>(ra, sb_a));
-                    st_a.vz[i] = st_a.vz[i].vadd(jac_a.g1i[2].vmul(si_a));
-                    st_a.vz[a_anc] = st_a.vz[a_anc].vsub(ra.g1s[2].vmul(sa_a));
-                    st_a.vz[b_anc] = st_a.vz[b_anc].vadd(vmul_na_row_off::<OFF_DL2>(ra, sb_a));
-                }
-                {
-                    let si_b = jac_b.im_ih_arr[i].vmul(dl1_b);
-                    let sb_b = jac_b.im_ih_arr[b_anc].vmul(dl1_b);
-                    let sa_b = jac_b.im_ih_arr[a_anc].vmul(dl1_b);
-                    st_b.vx[i] = st_b.vx[i].vadd(jac_b.g1i[0].vmul(si_b));
-                    st_b.vx[a_anc] = st_b.vx[a_anc].vsub(rb.g1s[0].vmul(sa_b));
-                    st_b.vx[b_anc] = st_b.vx[b_anc].vadd(vmul_na_row_off::<OFF_DL0>(rb, sb_b));
-                    st_b.vy[i] = st_b.vy[i].vadd(jac_b.g1i[1].vmul(si_b));
-                    st_b.vy[a_anc] = st_b.vy[a_anc].vsub(rb.g1s[1].vmul(sa_b));
-                    st_b.vy[b_anc] = st_b.vy[b_anc].vadd(vmul_na_row_off::<OFF_DL1>(rb, sb_b));
-                    st_b.vz[i] = st_b.vz[i].vadd(jac_b.g1i[2].vmul(si_b));
-                    st_b.vz[a_anc] = st_b.vz[a_anc].vsub(rb.g1s[2].vmul(sa_b));
-                    st_b.vz[b_anc] = st_b.vz[b_anc].vadd(vmul_na_row_off::<OFF_DL2>(rb, sb_b));
-                }
-            }
-
-            // Row 2: d . v / L
-            {
-                let (mut t1_a, mut t2_a) = {
-                    let va_x = st_a.vx[a_anc];
-                    (
-                        jac_a.g2i[0].vmul(st_a.vx[i].vsub(va_x)),
-                        vmul_na_row_off::<OFF_DL0>(ra, st_a.vx[c_anc].vsub(va_x)),
-                    )
-                };
-                let (mut t1_b, mut t2_b) = {
-                    let va_x = st_b.vx[a_anc];
-                    (
-                        jac_b.g2i[0].vmul(st_b.vx[i].vsub(va_x)),
-                        vmul_na_row_off::<OFF_DL0>(rb, st_b.vx[c_anc].vsub(va_x)),
-                    )
-                };
-                {
-                    let va_y = st_a.vy[a_anc];
-                    t1_a = t1_a.vadd(jac_a.g2i[1].vmul(st_a.vy[i].vsub(va_y)));
-                    t2_a = t2_a.vadd(vmul_na_row_off::<OFF_DL1>(ra, st_a.vy[c_anc].vsub(va_y)));
-                }
-                {
-                    let va_y = st_b.vy[a_anc];
-                    t1_b = t1_b.vadd(jac_b.g2i[1].vmul(st_b.vy[i].vsub(va_y)));
-                    t2_b = t2_b.vadd(vmul_na_row_off::<OFF_DL1>(rb, st_b.vy[c_anc].vsub(va_y)));
-                }
-                {
-                    let va_z = st_a.vz[a_anc];
-                    t1_a = t1_a.vadd(jac_a.g2i[2].vmul(st_a.vz[i].vsub(va_z)));
-                    t2_a = t2_a.vadd(vmul_na_row_off::<OFF_DL2>(ra, st_a.vz[c_anc].vsub(va_z)));
-                }
-                {
-                    let va_z = st_b.vz[a_anc];
-                    t1_b = t1_b.vadd(jac_b.g2i[2].vmul(st_b.vz[i].vsub(va_z)));
-                    t2_b = t2_b.vadd(vmul_na_row_off::<OFF_DL2>(rb, st_b.vz[c_anc].vsub(va_z)));
-                }
-                let jv2_a = t1_a.vadd(t2_a);
-                let jv2_b = t1_b.vadd(t2_b);
-
-                let old_l_a = st_a.na_lam[idx][1];
-                let dl2_a = ra.c[1]
-                    .vadd(h_v.vmul(jv2_a))
-                    .vadd(ra.sref[1].vmul(old_l_a))
-                    .vmul(ra.nid[1]);
-                st_a.na_lam[idx][1] = old_l_a.vadd(dl2_a);
-
-                let old_l_b = st_b.na_lam[idx][1];
-                let dl2_b = rb.c[1]
-                    .vadd(h_v.vmul(jv2_b))
-                    .vadd(rb.sref[1].vmul(old_l_b))
-                    .vmul(rb.nid[1]);
-                st_b.na_lam[idx][1] = old_l_b.vadd(dl2_b);
-
-                {
-                    let si_a = jac_a.im_ih_arr[i].vmul(dl2_a);
-                    let sc_a = jac_a.im_ih_arr[c_anc].vmul(dl2_a);
-                    let sa_a = jac_a.im_ih_arr[a_anc].vmul(dl2_a);
-                    st_a.vx[i] = st_a.vx[i].vadd(jac_a.g2i[0].vmul(si_a));
-                    st_a.vx[a_anc] = st_a.vx[a_anc].vsub(ra.g2s[0].vmul(sa_a));
-                    st_a.vx[c_anc] = st_a.vx[c_anc].vadd(vmul_na_row_off::<OFF_DL0>(ra, sc_a));
-                    st_a.vy[i] = st_a.vy[i].vadd(jac_a.g2i[1].vmul(si_a));
-                    st_a.vy[a_anc] = st_a.vy[a_anc].vsub(ra.g2s[1].vmul(sa_a));
-                    st_a.vy[c_anc] = st_a.vy[c_anc].vadd(vmul_na_row_off::<OFF_DL1>(ra, sc_a));
-                    st_a.vz[i] = st_a.vz[i].vadd(jac_a.g2i[2].vmul(si_a));
-                    st_a.vz[a_anc] = st_a.vz[a_anc].vsub(ra.g2s[2].vmul(sa_a));
-                    st_a.vz[c_anc] = st_a.vz[c_anc].vadd(vmul_na_row_off::<OFF_DL2>(ra, sc_a));
-                }
-                {
-                    let si_b = jac_b.im_ih_arr[i].vmul(dl2_b);
-                    let sc_b = jac_b.im_ih_arr[c_anc].vmul(dl2_b);
-                    let sa_b = jac_b.im_ih_arr[a_anc].vmul(dl2_b);
-                    st_b.vx[i] = st_b.vx[i].vadd(jac_b.g2i[0].vmul(si_b));
-                    st_b.vx[a_anc] = st_b.vx[a_anc].vsub(rb.g2s[0].vmul(sa_b));
-                    st_b.vx[c_anc] = st_b.vx[c_anc].vadd(vmul_na_row_off::<OFF_DL0>(rb, sc_b));
-                    st_b.vy[i] = st_b.vy[i].vadd(jac_b.g2i[1].vmul(si_b));
-                    st_b.vy[a_anc] = st_b.vy[a_anc].vsub(rb.g2s[1].vmul(sa_b));
-                    st_b.vy[c_anc] = st_b.vy[c_anc].vadd(vmul_na_row_off::<OFF_DL1>(rb, sc_b));
-                    st_b.vz[i] = st_b.vz[i].vadd(jac_b.g2i[2].vmul(si_b));
-                    st_b.vz[a_anc] = st_b.vz[a_anc].vsub(rb.g2s[2].vmul(sa_b));
-                    st_b.vz[c_anc] = st_b.vz[c_anc].vadd(vmul_na_row_off::<OFF_DL2>(rb, sc_b));
-                }
-            }
-
-            // Row 3: d . (u x v) / L^2
-            {
-                let (mut t1_a, mut t2_a, mut t3_a) = {
-                    let va_x = st_a.vx[a_anc];
-                    (
-                        jac_a.g3i[0].vmul(st_a.vx[i].vsub(va_x)),
-                        ra.vxd[0].vmul(st_a.vx[b_anc].vsub(va_x)),
-                        ra.dxu[0].vmul(st_a.vx[c_anc].vsub(va_x)),
-                    )
-                };
-                let (mut t1_b, mut t2_b, mut t3_b) = {
-                    let va_x = st_b.vx[a_anc];
-                    (
-                        jac_b.g3i[0].vmul(st_b.vx[i].vsub(va_x)),
-                        rb.vxd[0].vmul(st_b.vx[b_anc].vsub(va_x)),
-                        rb.dxu[0].vmul(st_b.vx[c_anc].vsub(va_x)),
-                    )
-                };
-                {
-                    let va_y = st_a.vy[a_anc];
-                    t1_a = t1_a.vadd(jac_a.g3i[1].vmul(st_a.vy[i].vsub(va_y)));
-                    t2_a = t2_a.vadd(ra.vxd[1].vmul(st_a.vy[b_anc].vsub(va_y)));
-                    t3_a = t3_a.vadd(ra.dxu[1].vmul(st_a.vy[c_anc].vsub(va_y)));
-                }
-                {
-                    let va_y = st_b.vy[a_anc];
-                    t1_b = t1_b.vadd(jac_b.g3i[1].vmul(st_b.vy[i].vsub(va_y)));
-                    t2_b = t2_b.vadd(rb.vxd[1].vmul(st_b.vy[b_anc].vsub(va_y)));
-                    t3_b = t3_b.vadd(rb.dxu[1].vmul(st_b.vy[c_anc].vsub(va_y)));
-                }
-                {
-                    let va_z = st_a.vz[a_anc];
-                    t1_a = t1_a.vadd(jac_a.g3i[2].vmul(st_a.vz[i].vsub(va_z)));
-                    t2_a = t2_a.vadd(ra.vxd[2].vmul(st_a.vz[b_anc].vsub(va_z)));
-                    t3_a = t3_a.vadd(ra.dxu[2].vmul(st_a.vz[c_anc].vsub(va_z)));
-                }
-                {
-                    let va_z = st_b.vz[a_anc];
-                    t1_b = t1_b.vadd(jac_b.g3i[2].vmul(st_b.vz[i].vsub(va_z)));
-                    t2_b = t2_b.vadd(rb.vxd[2].vmul(st_b.vz[b_anc].vsub(va_z)));
-                    t3_b = t3_b.vadd(rb.dxu[2].vmul(st_b.vz[c_anc].vsub(va_z)));
-                }
-                let jv3_a = t1_a.vadd(t2_a).vadd(t3_a);
-                let jv3_b = t1_b.vadd(t2_b).vadd(t3_b);
-
-                let old_l_a = st_a.na_lam[idx][2];
-                let dl3_a = ra.c[2]
-                    .vadd(h_v.vmul(jv3_a))
-                    .vadd(ra.sref[2].vmul(old_l_a))
-                    .vmul(ra.nid[2]);
-                st_a.na_lam[idx][2] = old_l_a.vadd(dl3_a);
-
-                let old_l_b = st_b.na_lam[idx][2];
-                let dl3_b = rb.c[2]
-                    .vadd(h_v.vmul(jv3_b))
-                    .vadd(rb.sref[2].vmul(old_l_b))
-                    .vmul(rb.nid[2]);
-                st_b.na_lam[idx][2] = old_l_b.vadd(dl3_b);
-
-                const OFF_VXD0: usize = core::mem::offset_of!(LeggedNaRow, vxd);
-                const OFF_VXD1: usize = OFF_VXD0 + 32;
-                const OFF_VXD2: usize = OFF_VXD0 + 64;
-                const OFF_DXU0: usize = core::mem::offset_of!(LeggedNaRow, dxu);
-                const OFF_DXU1: usize = OFF_DXU0 + 32;
-                const OFF_DXU2: usize = OFF_DXU0 + 64;
-                {
-                    let si_a = jac_a.im_ih_arr[i].vmul(dl3_a);
-                    let sb_a = jac_a.im_ih_arr[b_anc].vmul(dl3_a);
-                    let sc_a = jac_a.im_ih_arr[c_anc].vmul(dl3_a);
-                    let sa_a = jac_a.im_ih_arr[a_anc].vmul(dl3_a);
-                    st_a.vx[i] = st_a.vx[i].vadd(jac_a.g3i[0].vmul(si_a));
-                    st_a.vx[b_anc] = st_a.vx[b_anc].vadd(vmul_na_row_off::<OFF_VXD0>(ra, sb_a));
-                    st_a.vx[c_anc] = st_a.vx[c_anc].vadd(vmul_na_row_off::<OFF_DXU0>(ra, sc_a));
-                    st_a.vx[a_anc] = st_a.vx[a_anc].vsub(ra.g3s[0].vmul(sa_a));
-                    st_a.vy[i] = st_a.vy[i].vadd(jac_a.g3i[1].vmul(si_a));
-                    st_a.vy[b_anc] = st_a.vy[b_anc].vadd(vmul_na_row_off::<OFF_VXD1>(ra, sb_a));
-                    st_a.vy[c_anc] = st_a.vy[c_anc].vadd(vmul_na_row_off::<OFF_DXU1>(ra, sc_a));
-                    st_a.vy[a_anc] = st_a.vy[a_anc].vsub(ra.g3s[1].vmul(sa_a));
-                    st_a.vz[i] = st_a.vz[i].vadd(jac_a.g3i[2].vmul(si_a));
-                    st_a.vz[b_anc] = st_a.vz[b_anc].vadd(vmul_na_row_off::<OFF_VXD2>(ra, sb_a));
-                    st_a.vz[c_anc] = st_a.vz[c_anc].vadd(vmul_na_row_off::<OFF_DXU2>(ra, sc_a));
-                    st_a.vz[a_anc] = st_a.vz[a_anc].vsub(ra.g3s[2].vmul(sa_a));
-                }
-                {
-                    let si_b = jac_b.im_ih_arr[i].vmul(dl3_b);
-                    let sb_b = jac_b.im_ih_arr[b_anc].vmul(dl3_b);
-                    let sc_b = jac_b.im_ih_arr[c_anc].vmul(dl3_b);
-                    let sa_b = jac_b.im_ih_arr[a_anc].vmul(dl3_b);
-                    st_b.vx[i] = st_b.vx[i].vadd(jac_b.g3i[0].vmul(si_b));
-                    st_b.vx[b_anc] = st_b.vx[b_anc].vadd(vmul_na_row_off::<OFF_VXD0>(rb, sb_b));
-                    st_b.vx[c_anc] = st_b.vx[c_anc].vadd(vmul_na_row_off::<OFF_DXU0>(rb, sc_b));
-                    st_b.vx[a_anc] = st_b.vx[a_anc].vsub(rb.g3s[0].vmul(sa_b));
-                    st_b.vy[i] = st_b.vy[i].vadd(jac_b.g3i[1].vmul(si_b));
-                    st_b.vy[b_anc] = st_b.vy[b_anc].vadd(vmul_na_row_off::<OFF_VXD1>(rb, sb_b));
-                    st_b.vy[c_anc] = st_b.vy[c_anc].vadd(vmul_na_row_off::<OFF_DXU1>(rb, sc_b));
-                    st_b.vy[a_anc] = st_b.vy[a_anc].vsub(rb.g3s[1].vmul(sa_b));
-                    st_b.vz[i] = st_b.vz[i].vadd(jac_b.g3i[2].vmul(si_b));
-                    st_b.vz[b_anc] = st_b.vz[b_anc].vadd(vmul_na_row_off::<OFF_VXD2>(rb, sb_b));
-                    st_b.vz[c_anc] = st_b.vz[c_anc].vadd(vmul_na_row_off::<OFF_DXU2>(rb, sc_b));
-                    st_b.vz[a_anc] = st_b.vz[a_anc].vsub(rb.g3s[2].vmul(sa_b));
-                }
-            }
-        }
+        step_legged_anc_na_half_x4(a_anc, b_anc, c_anc, m_na_rt, h_v, jac_a, st_a);
+        step_legged_anc_na_half_x4(a_anc, b_anc, c_anc, m_na_rt, h_v, jac_b, st_b);
 
         let tc0 = if let Some(s1) = tna0 {
             let now = std::time::Instant::now();
