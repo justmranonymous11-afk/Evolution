@@ -1,9 +1,43 @@
 # Genesis Engine v2.1 — Live Engineering & Scientific Progress Status
 
-**Snapshot Date:** `2026-12-17` (UTC)  
+**Snapshot Date:** `2026-12-23` (see section 0; sections 1-4 date from `2026-12-17`)  
 **Last GitHub Push (`origin/main` prior to this checkpoint):** `cbfe83e` (`2026-11-30 21:47:33 UTC`)  
 **Frozen Gate Spec (`verification/gates.toml` BLAKE3):** `b04c382b83ccf0bbb3de93e2c1bc5d8646718d8b6de6369f88756cb0917e11fc` *(untouched)*  
 **Overall Certification Status:** **IN PROGRESS (`certified: false`)** — Phase A Step 1 deep scientific remediation & performance engineering checkpoint; **not yet Gate 1–5 certified**.
+
+---
+
+## 0. Update 2026-12-23: progress and remaining work
+
+This section supersedes the dates, push status and next steps below. Sections 1-4 are the 2026-12-17 snapshot. Figures here come from commit messages, saved benchmark files and the Antigravity session log; no tests or benchmarks were re-run for this update.
+
+### Done since the 2026-12-17 snapshot
+- `321e134`: Meta-Audit #15 conservation and modal compatibility fixes. Reported: 518 passed / 0 failed / 3 ignored, median 409.352 TPS.
+- `2ef928c` (Wave 2B2): funded target slew, prepaid escrow, hinge history, strict R2B closure. Reported: 551 passed / 0 failed / 3 ignored, 402.44 TPS clean AC control, Seed-24 40k pilot with 0 elemental drift and 0 work violations.
+- `8f55c72` (R2B performance Wave 1): canonical Gate 1 `saturation-bench` 415.26 TPS.
+- GitHub push restored: the earlier HTTP 403 is resolved and `cbfe83e..8f55c72` was pushed on 2026-12-23.
+
+### Open: R2B performance gate (`saturation-bench-r2b`, cooled)
+Targets: `>= 400 TPS` and `xpbd_core_ms <= 10.12`.
+
+| Run | 8-thread TPS | XPBD ms | Result |
+|---|---|---|---|
+| Wave 1 (`r3d1_cool`, committed in `8f55c72`) | 351.6 | 11.10 | below target |
+| Wave 2 (`r3d2_cool`, `legged_oct_avx2.rs`) | 338.4 | 11.78 | **regression** |
+
+Wave 2 is committed as work in progress so it is not lost. It built with 0 warnings, passed the static audit, 30/30 targeted `sim-life` tests and the `ab-slew` hash check; the full workspace suite was not run on it. **Revert it unless a new measurement shows a gain.**
+
+### Remaining work, in order
+1. Revert the Wave 2 solver change, then decide how much more to spend on R2B speed. Meta-Audit #27 advised at most 1-2 further focused rounds.
+2. Batch 2B-3 Seed-24 biology. The Astra 6.3 review names joint developmental expression, steering availability, sustainable propulsion and feeding eligibility; viral saturation should be removed as a confounder.
+3. Close Step 1: 5-seed confirmation on the untouched seeds `20261226..=20261230`, then re-check Gate 1.
+4. Gates 2 and 3: both `not_passed` in `verification/report/subsystems.json` (`certified: false`).
+5. Gate 4: Phase B `web-client/` (not started).
+6. Gate 5: packaging and `--scale-tier high` (not started).
+
+### Not in this repository
+- 84 files under `scratch/` could not be read (access denied) and are not committed.
+- Antigravity's own working folder for this session (benchmark outputs and review notes outside the repository) remains only on the local machine.
 
 ---
 
