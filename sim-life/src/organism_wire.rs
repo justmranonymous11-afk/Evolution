@@ -1804,6 +1804,7 @@ impl OrganismWireOwned {
             senescence_load_ppm,
             last_senescence_tick,
             senescence_rem,
+            rest_pose: Default::default(),
         });
         Organism {
             cell,

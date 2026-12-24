@@ -7578,6 +7578,23 @@ fn swim_frame_vec(v: [f64; 3], pitched: bool) -> [f64; 3] {
     }
 }
 
+/// Rigid translation shared by live bodies and cached rest poses.
+pub(crate) fn translate_points(points: &mut [[f64; 3]], d: [f64; 3]) {
+    for p in points {
+        for k in 0..3 {
+            if !d[k].is_finite() {
+                continue;
+            }
+            let next = p[k] + d[k];
+            p[k] = if next.is_finite() || !p[k].is_finite() {
+                next
+            } else {
+                next.clamp(-MAX_RECOVER_COORD, MAX_RECOVER_COORD)
+            };
+        }
+    }
+}
+
 /// Unit developmental body axis pointing from the zygote root toward the rest centroid of nodes `0..n`.
 pub fn rest_body_axis(g: &Graph, n: usize) -> [f64; 3] {
     let n = n.min(g.nodes.len());
@@ -11206,19 +11223,7 @@ impl Mechanics {
 
     /// Rigidly translate every node (used when the organism frame wraps across a cell boundary).
     pub fn translate(&mut self, d: [f64; 3]) {
-        for p in &mut self.pos {
-            for k in 0..3 {
-                if !d[k].is_finite() {
-                    continue;
-                }
-                let next = p[k] + d[k];
-                p[k] = if next.is_finite() || !p[k].is_finite() {
-                    next
-                } else {
-                    next.clamp(-MAX_RECOVER_COORD, MAX_RECOVER_COORD)
-                };
-            }
-        }
+        translate_points(&mut self.pos, d);
     }
 
     /// Rigidly rotate positions and velocities by `angle` about the vertical axis through the COM.

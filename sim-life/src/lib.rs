@@ -13288,6 +13288,36 @@ const SQRT_U8: [f64; MAX_NODES + 1] = [
     5.656854249492381,
 ];
 
+/// Everything a rest pose depends on. `revision` and the lengths identify the graph, as in
+/// `mechanics::CacheKey`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RestPoseKey {
+    n: usize,
+    revision: u32,
+    graph_lens: [usize; 3],
+    heading_bits: u64,
+    on_dry_land: bool,
+}
+
+/// Node positions of a body without live node state, before translation to its position.
+#[derive(Debug)]
+struct RestPose {
+    key: RestPoseKey,
+    center: [f64; 3],
+    pos: Box<[[f64; 3]]>,
+}
+
+/// Last rest pose of one organism. Most bodies of a mature world never hold live node state and
+/// keep graph and heading, while positions are asked for every tick.
+#[derive(Debug, Default)]
+pub(crate) struct RestPoseMemo(std::sync::Mutex<Option<Box<RestPose>>>);
+
+impl Clone for RestPoseMemo {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Organism {
     // Tier 0: Cache Line 0 (`bk_phase1_par` dispatch) followed immediately by `expr` in Cache Line 1.
@@ -14022,7 +14052,7 @@ impl Organism {
             }
             return n;
         }
-        let mut tmp = if self.mechanics.pos.len() >= 2 {
+        if self.mechanics.pos.len() >= 2 {
             let mut m = self.mechanics.clone();
             let yaw = m
                 .planar_yaw(&self.graph)
@@ -14030,25 +14060,55 @@ impl Organism {
             while m.pos.len() < n {
                 m.append_with_yaw(&self.graph, [0.0; 3], yaw);
             }
-            m
-        } else {
-            let mut m = Mechanics::default();
-            m.swim_pitched = rest_body_axis(&self.graph, n)[2].abs() > 0.5;
-            for _ in 0..n {
-                m.append_with_yaw(&self.graph, [0.0; 3], 0.0);
-            }
-            if on_dry_land && m.cached_has_lateral_feet(&self.graph, n) {
-                m.align_legged_upright(&self.graph, heading_rad);
-            } else {
-                let fwd = m.cached_rest_forward_angle(&self.graph);
-                m.rotate_about_center_z(heading_rad - fwd);
-            }
-            m
+            let c = m.center();
+            m.translate([pos[0] - c[0], pos[1] - c[1], pos[2] - c[2]]);
+            out[..n].copy_from_slice(&m.pos[..n]);
+            return n;
+        }
+        let mut place = |pose: &RestPose| {
+            let c = pose.center;
+            out[..n].copy_from_slice(&pose.pos);
+            mechanics::translate_points(&mut out[..n], [pos[0] - c[0], pos[1] - c[1], pos[2] - c[2]]);
         };
-        let c = tmp.center();
-        tmp.translate([pos[0] - c[0], pos[1] - c[1], pos[2] - c[2]]);
-        out[..n].copy_from_slice(&tmp.pos[..n]);
+        let key = RestPoseKey {
+            n,
+            revision: self.graph.revision,
+            graph_lens: [self.graph.nodes.len(), self.graph.edges.len(), self.graph.webs.len()],
+            heading_bits: heading_rad.to_bits(),
+            on_dry_land,
+        };
+        // A busy lock only costs a recomputation: the pose is a pure function of graph and key.
+        let mut memo = self.brain.rest_pose.0.try_lock().ok();
+        if let Some(pose) = memo.as_deref().and_then(|m| m.as_deref()) {
+            if pose.key == key {
+                place(pose);
+                return n;
+            }
+        }
+        let pose = Box::new(self.build_rest_pose(key));
+        place(&pose);
+        if let Some(m) = memo.as_deref_mut() {
+            *m = Some(pose);
+        }
         n
+    }
+
+    /// Poses the first `key.n` graph nodes at rest, facing the key's heading.
+    fn build_rest_pose(&self, key: RestPoseKey) -> RestPose {
+        let n = key.n;
+        let heading_rad = f64::from_bits(key.heading_bits);
+        let mut m = Mechanics::default();
+        m.swim_pitched = rest_body_axis(&self.graph, n)[2].abs() > 0.5;
+        for _ in 0..n {
+            m.append_with_yaw(&self.graph, [0.0; 3], 0.0);
+        }
+        if key.on_dry_land && m.cached_has_lateral_feet(&self.graph, n) {
+            m.align_legged_upright(&self.graph, heading_rad);
+        } else {
+            let fwd = m.cached_rest_forward_angle(&self.graph);
+            m.rotate_about_center_z(heading_rad - fwd);
+        }
+        RestPose { key, center: m.center(), pos: m.pos[..n].into() }
     }
 
     /// Deterministic 64-bit Blake3 hash of the organism's genome.
