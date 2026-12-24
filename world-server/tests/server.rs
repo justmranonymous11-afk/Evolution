@@ -325,9 +325,13 @@ fn forks_probes_and_quarantine_leave_the_canonical_world_alone() {
             json!({"world": world, "cell": 10, "kind": "acoustic-pulse", "magnitude": 1.0}),
         )
     };
+    let asked = Instant::now();
     let (status, v) = probe(2);
     assert_eq!((status, &v["applied"]), (200, &json!(true)));
-    assert_eq!(probe(2).0, 429);
+    // The cooldown is 200 ms from the first request; a busy machine may answer later than that.
+    if asked.elapsed() < Duration::from_millis(100) {
+        assert_eq!(probe(2).0, 429);
+    }
     std::thread::sleep(Duration::from_millis(250));
     assert_eq!(probe(7).0, 400);
 

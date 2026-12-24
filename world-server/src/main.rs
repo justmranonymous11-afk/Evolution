@@ -18,6 +18,7 @@ use protocol::{
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
+use sim_life::LifeMetrics;
 use sim_patho::packet_probe_totals;
 use sim_world::{PhysicalProbeKind, World, CANONICAL_SEED};
 use std::{
@@ -347,15 +348,17 @@ fn patho_snapshot_json(w: &World, include_immune: bool, include_counters: bool) 
 
 async fn inspect(State(s): State<Arc<App>>, Path((id, tick)): Path<(u32, u64)>) -> HttpResult {
     let w = load_at(s, id, tick).await?;
+    let (hash, life) = tokio::task::block_in_place(|| match &w {
+        Past::Replayed(w) => w.hash().map(|h| (h, w.life.metrics())),
+        Past::Qa(q) => Ok((q.state_blake3.clone(), q.view.life_metrics().clone())),
+    })
+    .map_err(bad)?;
     Ok(Json(json!({
         "tick": w.tick,
-        "hash": match &w {
-            Past::Replayed(w) => tokio::task::block_in_place(|| w.hash()).map_err(bad)?,
-            Past::Qa(q) => q.state_blake3.clone(),
-        },
+        "hash": hash,
         "frame": w.frame,
         "time_scales": w.clocks,
-        "life": w.life.metrics(),
+        "life": life,
         "patho": patho_snapshot_json(&w, true, false),
         "pending": w.geo.pending_commits(),
         "ledger": w.ledger.totals().map(|i| i.to_string())
@@ -433,7 +436,7 @@ async fn phylogeny(
         _ => s.query(move |h| h.phylogeny(id, limit)).await?,
     };
     let (live_count, isolated_clades, max_generation) = view.map_or((0, 0, 0), |w| {
-        let m = w.life.metrics();
+        let m = tokio::task::block_in_place(|| w.life_metrics());
         (m.population, m.isolated_clades, m.max_generation)
     });
     Ok(Json(json!({
@@ -608,7 +611,7 @@ struct CausalQuery {
     baseline: Option<u32>,
 }
 
-fn causal_snapshot(wid: u32, w: &World) -> Value {
+fn causal_snapshot(wid: u32, w: &World, life: &LifeMetrics) -> Value {
     json!({
         "world": wid,
         "tick": w.tick,
@@ -626,7 +629,7 @@ fn causal_snapshot(wid: u32, w: &World) -> Value {
         "ocean_co2": w.ledger.amount(Pool::Ocean, Species::Co2),
         "ocean_np": w.ledger.amount(Pool::Ocean, Species::Np),
         "sediment_ir": w.ledger.amount(Pool::Sediment, Species::Ir),
-        "life": w.life.metrics(),
+        "life": life,
         "patho": patho_snapshot_json(w, false, true),
     })
 }
@@ -634,12 +637,15 @@ fn causal_snapshot(wid: u32, w: &World) -> Value {
 async fn lab_causal(State(s): State<Arc<App>>, Query(q): Query<CausalQuery>) -> HttpResult {
     let wid = q.world.unwrap_or(0);
     let base_id = q.baseline.or_else(|| (wid > 0).then_some(0));
-    let mut out = causal_snapshot(wid, &*s.view(wid)?);
+    let snapshot = |id: u32, v: Arc<View>| {
+        tokio::task::block_in_place(|| causal_snapshot(id, &v, v.life_metrics()))
+    };
+    let mut out = snapshot(wid, s.view(wid)?);
     let base = base_id
         .filter(|bid| *bid != wid)
         .and_then(|bid| Some((bid, s.view(bid).ok()?)));
     if let Some((bid, bw)) = base {
-        let base_snap = causal_snapshot(bid, &*bw);
+        let base_snap = snapshot(bid, bw);
         let f = |v: &Value, k: &str| v[k].as_f64().unwrap_or(0.0);
         let i = |v: &Value, k: &str| v[k].as_i64().unwrap_or(0);
         let deltas = json!({
@@ -1604,7 +1610,7 @@ mod tests {
         assert_eq!(expected.dormant_infected, 3);
         assert_eq!(w.patho.infected_host_count(), 4);
 
-        let snap = causal_snapshot(0, &w);
+        let snap = causal_snapshot(0, &w, &w.life.metrics());
         let insp_patho = patho_snapshot_json(&w, true, false);
         for p in [&snap["patho"], &insp_patho] {
             assert_eq!(p["infected_hosts"].as_u64(), Some(expected.live_infected as u64));

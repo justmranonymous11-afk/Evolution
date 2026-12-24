@@ -9,12 +9,13 @@
 use crate::history::PhylogenyRow;
 use rayon::prelude::*;
 use serde::Serialize;
+use sim_life::LifeMetrics;
 use sim_world::World;
 use std::{
     collections::BTreeMap,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
     },
     time::{Duration, Instant},
 };
@@ -36,12 +37,17 @@ pub struct View {
     world: World,
     /// Distinguishes different worlds that take the same slot at the same tick.
     pub epoch: u64,
+    metrics: OnceLock<LifeMetrics>,
 }
 
 impl View {
     pub fn new(mut world: World, epoch: u64) -> Self {
         world.life.organisms.sort_by_key(|o| (o.cell, o.id));
-        Self { world, epoch }
+        Self {
+            world,
+            epoch,
+            metrics: OnceLock::new(),
+        }
     }
 
     /// Copies a live world. Its organisms are lent out during the copy so that they can be copied in
@@ -56,7 +62,17 @@ impl View {
         );
         live.life.organisms = organisms;
         world.life.organisms = sorted;
-        Self { world, epoch: 0 }
+        Self {
+            world,
+            epoch: 0,
+            metrics: OnceLock::new(),
+        }
+    }
+
+    /// Counting clades takes over a second in a mature world, so all readers of a view share one
+    /// result. Blocking: do not call it directly from an async task.
+    pub fn life_metrics(&self) -> &LifeMetrics {
+        self.metrics.get_or_init(|| self.life.metrics())
     }
 
     /// Index of the first organism in `cell`, or of the next populated cell when it is empty.
