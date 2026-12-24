@@ -28954,6 +28954,36 @@ impl Life {
         true
     }
 
+    /// Makes `scratch_one_node_traits` hold the traits of every spore that may germinate at `tick`.
+    /// Traits are a pure function of the genome, so entries stay valid across calls; only genomes
+    /// not seen before are developed. Entries of vanished spores go once they outnumber the live ones.
+    fn refresh_spore_traits(&mut self, tick: u64) {
+        let skip_senescent = self.use_age_expenditure_senescence;
+        let traits = &self.scratch_one_node_traits;
+        let mut live: Vec<((u64, u64), usize)> = self
+            .spores
+            .par_iter()
+            .enumerate()
+            .filter(|(_, sp)| {
+                sp.biomass >= NODE_MASS && !(skip_senescent && sp.would_be_senescent_at(tick))
+            })
+            .map(|(idx, sp)| (genome_fast_hash128(&sp.genome), idx))
+            .collect();
+        live.sort_unstable();
+        live.dedup_by_key(|e| e.0);
+        let spores = &self.spores;
+        let fresh: Vec<((u64, u64), OneNodeTraits)> = live
+            .par_iter()
+            .filter(|(h, _)| !traits.contains_key(h))
+            .map(|&(h, idx)| (h, Self::compute_one_node_traits(&spores[idx].genome)))
+            .collect();
+        self.scratch_one_node_traits.extend(fresh);
+        if self.scratch_one_node_traits.len() > 2 * live.len() + 1024 {
+            self.scratch_one_node_traits
+                .retain(|h, _| live.binary_search_by_key(h, |e| e.0).is_ok());
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan_energetic_germination(
         &mut self,
@@ -28976,20 +29006,11 @@ impl Life {
         if self.scratch_germ_failed.len() != CELLS {
             self.scratch_germ_failed.resize_with(CELLS, BTreeSet::new);
         }
-        if self.scratch_one_node_traits.len() >= 8192 {
-            self.scratch_one_node_traits.clear();
-        }
+        self.refresh_spore_traits(tick);
         let mut by_cell: BTreeMap<usize, Vec<(u64, usize)>> = BTreeMap::new();
         for (idx, sp) in self.spores.iter().enumerate() {
             if self.use_age_expenditure_senescence && sp.would_be_senescent_at(tick) {
                 continue;
-            }
-            if sp.biomass >= NODE_MASS && self.scratch_one_node_traits.len() < 8192 {
-                let g_hash = genome_fast_hash128(&sp.genome);
-                if !self.scratch_one_node_traits.contains_key(&g_hash) {
-                    let t = Self::compute_one_node_traits(&sp.genome);
-                    self.scratch_one_node_traits.insert(g_hash, t);
-                }
             }
             by_cell.entry(sp.cell % CELLS).or_default().push((sp.id, idx));
         }
