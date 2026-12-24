@@ -454,7 +454,7 @@ export class Observatory {
     const { nav, renderer, world } = this
     if (!world.ready || !nav || !nav.arrived || !this.shown || this.arriving) return false
     if (nav.view.distance <= CELL_VIEW_M && (world.life.newest === null || this.newWindow)) return false
-    return renderer.creatures.pending === 0 && !renderer.creatures.arrived && renderer.exposed
+    return (nav.view.distance > CELL_VIEW_M || renderer.creatures.complete) && renderer.exposed
   }
 
   private get fullRatio(): number {

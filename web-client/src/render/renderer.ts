@@ -131,12 +131,16 @@ export class Renderer {
   /** The exposure still has to follow the last reading; also collects that reading. */
   get adapting(): boolean {
     this.meter.poll()
-    return this.closeUp > 0 && (this.meter.busy || !this.exposed)
+    return this.closeUp > 0 && (this.meter.busy || this.exposureGap > 0.04)
   }
 
-  /** The exposure suits the last reading taken here. */
+  /** The exposure suits the last reading taken here to within a tenth, which the eye does not see. */
   get exposed(): boolean {
-    return this.closeUp === 0 || Math.abs(this.exposure - Math.log(this.meter.wanted)) <= 0.04
+    return this.closeUp === 0 || this.exposureGap < 0.1
+  }
+
+  private get exposureGap(): number {
+    return this.meter.wanted > 0 ? Math.abs(this.exposure - Math.log(this.meter.wanted)) : Infinity
   }
 
   /** Forget the exposure of the last place, after a cut to another one. */

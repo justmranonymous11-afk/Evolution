@@ -110,6 +110,9 @@ export class Creatures {
     return this.factory.pending
   }
 
+  /** The last picture had a mesh for every body worth seeing, and fine ones for the large bodies. */
+  complete = false
+
   /** Meshes have arrived since the last picture, so it is out of date. */
   arrived = false
 
@@ -159,6 +162,7 @@ export class Creatures {
   update(world: WorldModel, span: Span<LifeState> | null, focus: V3, eye: V3, forward: V3, pixelsPerRadian: number, seaLevelM: number): void {
     this.frame++
     this.arrived = false
+    this.complete = false
     this.placed = []
     const surface = world.surface
     if (!span || !surface) {
@@ -189,6 +193,7 @@ export class Creatures {
   private chooseMeshes(): void {
     const orders: MeshOrder[] = []
     this.largestVertexCount = 0
+    this.complete = true
     for (const p of this.placed) {
       const shape = shapeKey(p.creature, p.nodes)
       const level = LEVEL_PIXELS.findLastIndex((least) => p.pixels >= least)
@@ -202,6 +207,7 @@ export class Creatures {
       }
       const key = `${shape}@${level}`
       if (!this.meshes.has(key)) {
+        if (p.pixels >= LEVEL_PIXELS[p.mesh ? 2 : 1]) this.complete = false
         // Order a quick stand-in first when nothing can be drawn yet.
         const first = p.mesh === null && level > 1 ? `${shape}@1` : key
         orders.push({
