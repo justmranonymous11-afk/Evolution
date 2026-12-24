@@ -7817,6 +7817,8 @@ const CAL_L2_SHARDS: usize = 64;
 const CAL_L2_SETS: usize = 128;
 const CAL_L2_WAYS: usize = 8;
 const CAL_EMPTY: (u64, u64, f64, f64) = (0, 0, 0.0, 1.0);
+/// Marks an entry whose steering-sign probes have not run (a calibrated sign is `+1.0` or `-1.0`).
+const CAL_NO_TURN_SIGN: f64 = 0.0;
 
 /// One lock's worth of the shared table: `CAL_L2_SETS` sets, each ordered most recently used first.
 /// A miss costs a full probe run (milliseconds), so the table must hold every geometry of a mature
@@ -7860,11 +7862,12 @@ fn cal_l2_store(k_lo: u64, k_hi: u64, rest_fwd: f64, turn_sign: f64) {
     let (shard, set) = cal_l2_index(k_lo);
     if let Ok(mut tbl) = cal_l2_shards()[shard].lock() {
         let ways = &mut tbl[set];
-        let w = ways
-            .iter()
-            .position(|e| e.0 == k_lo && e.1 == k_hi)
-            .unwrap_or(CAL_L2_WAYS - 1);
-        ways[..=w].rotate_right(1);
+        let found = ways.iter().position(|e| e.0 == k_lo && e.1 == k_hi);
+        let mut turn_sign = turn_sign;
+        if let Some(w) = found.filter(|_| turn_sign == CAL_NO_TURN_SIGN) {
+            turn_sign = ways[w].3;
+        }
+        ways[..=found.unwrap_or(CAL_L2_WAYS - 1)].rotate_right(1);
         ways[0] = (k_lo, k_hi, rest_fwd, turn_sign);
     }
 }
@@ -7872,37 +7875,44 @@ fn cal_l2_store(k_lo: u64, k_hi: u64, rest_fwd: f64, turn_sign: f64) {
 /// Non-recursive intrinsic developmental still-water calibration called ONCE per unique
 /// `(Graph, n, swim_pitched)` geometry (memoized in a two-tier L1 thread-local + 64-shard L2
 /// pure-function table so clonal offspring & cross-thread workers resolve in ~15 ns with 100%
-/// bit-exact determinism).
-fn calibrate_intrinsic_axes(g: &Graph, n: usize, swim_pitched: bool, cache: &mut MechanicsCache) {
+/// bit-exact determinism). With `fwd_only` just `rest_fwd` is calibrated: the steering sign takes
+/// 144 of the 200 probe ticks and a body that is only posed never steers.
+fn calibrate_intrinsic_axes(
+    g: &Graph,
+    n: usize,
+    swim_pitched: bool,
+    cache: &mut MechanicsCache,
+    fwd_only: bool,
+) {
     if n < 3 || !cache.geom.has_planar_extent || cache.n_hinges == 0 {
         return;
     }
     let (k_lo, k_hi) = calibration_geom_key(g, n, swim_pitched, cache);
     let l1_slot = (k_lo as usize) & (CAL_L1_SLOTS - 1);
-    if let Some((rf, ts)) = CAL_L1.with(|cell| {
-        let tbl = cell.borrow();
-        let entry = tbl[l1_slot];
+    let l1_hit = CAL_L1.with(|cell| {
+        let entry = cell.borrow()[l1_slot];
         (entry.0 == k_lo && entry.1 == k_hi).then_some((entry.2, entry.3))
-    }) {
-        {
-            let geom = std::sync::Arc::make_mut(&mut cache.geom);
-            geom.rest_fwd = rf;
-            geom.turn_sign = ts;
-        }
-        cache.refresh_hinge_lat_arms();
-        return;
-    }
-    if let Some((rf, ts)) = cal_l2_lookup(k_lo, k_hi) {
+    });
+    let complete = |hit: &(f64, f64)| fwd_only || hit.1 != CAL_NO_TURN_SIGN;
+    let known = match l1_hit.filter(complete) {
+        Some(hit) => Some(hit),
+        None => cal_l2_lookup(k_lo, k_hi).or(l1_hit),
+    };
+    if let Some((rf, ts)) = known {
         CAL_L1.with(|cell| {
             cell.borrow_mut()[l1_slot] = (k_lo, k_hi, rf, ts);
         });
         {
             let geom = std::sync::Arc::make_mut(&mut cache.geom);
             geom.rest_fwd = rf;
-            geom.turn_sign = ts;
+            if ts != CAL_NO_TURN_SIGN {
+                geom.turn_sign = ts;
+            }
         }
         cache.refresh_hinge_lat_arms();
-        return;
+        if complete(&(rf, ts)) {
+            return;
+        }
     }
     let still_env = StepEnv {
         water: MediumProps::water(),
@@ -8144,18 +8154,28 @@ fn calibrate_intrinsic_axes(g: &Graph, n: usize, swim_pitched: bool, cache: &mut
 
     // Step 1: Phase-paired (0, pi) 28-tick zero-turn probes (steady-state ticks 8..28) -> cancel
     // initial-phase lateral CPG wobble in intrinsic `rest_fwd`, then refresh `lat_arm`.
-    let (d0_a, dyaw_0_a) = run_probe(cache, 28, 0.0, 0.0);
-    let (d0_b, dyaw_0_b) = run_probe(cache, 28, 0.0, std::f64::consts::PI);
-    let d0 = [0.5 * (d0_a[0] + d0_b[0]), 0.5 * (d0_a[1] + d0_b[1])];
-    let dist0 = libm::sqrt(d0[0] * d0[0] + d0[1] * d0[1]);
-    if d0[0].is_finite()
-        && d0[1].is_finite()
-        && dyaw_0_a.is_finite()
-        && dyaw_0_b.is_finite()
-        && (1e-6..=0.25).contains(&dist0)
-    {
-        std::sync::Arc::make_mut(&mut cache.geom).rest_fwd = libm::atan2(d0[1], d0[0]);
-        cache.refresh_hinge_lat_arms();
+    if known.is_none() {
+        let (d0_a, dyaw_0_a) = run_probe(cache, 28, 0.0, 0.0);
+        let (d0_b, dyaw_0_b) = run_probe(cache, 28, 0.0, std::f64::consts::PI);
+        let d0 = [0.5 * (d0_a[0] + d0_b[0]), 0.5 * (d0_a[1] + d0_b[1])];
+        let dist0 = libm::sqrt(d0[0] * d0[0] + d0[1] * d0[1]);
+        if d0[0].is_finite()
+            && d0[1].is_finite()
+            && dyaw_0_a.is_finite()
+            && dyaw_0_b.is_finite()
+            && (1e-6..=0.25).contains(&dist0)
+        {
+            std::sync::Arc::make_mut(&mut cache.geom).rest_fwd = libm::atan2(d0[1], d0[0]);
+            cache.refresh_hinge_lat_arms();
+        }
+    }
+    if fwd_only {
+        let rf_out = cache.geom.rest_fwd;
+        CAL_L1.with(|cell| {
+            cell.borrow_mut()[l1_slot] = (k_lo, k_hi, rf_out, CAL_NO_TURN_SIGN);
+        });
+        cal_l2_store(k_lo, k_hi, rf_out, CAL_NO_TURN_SIGN);
+        return;
     }
 
     // Step 2: Phase-paired (0, pi) 24-tick zero-turn baseline + `+PROBE_TURN` and `-PROBE_TURN`
@@ -11791,31 +11811,36 @@ impl Mechanics {
     }
 
     #[inline(always)]
-    fn ensure_cache_inner(&mut self, g: &Graph, n: usize, sync_dispatch: bool) {
-        if n == 0 {
-            return;
-        }
-        let key = CacheKey {
+    fn cache_key(&self, g: &Graph, n: usize) -> CacheKey {
+        CacheKey {
             n: n as u8,
             swim_pitched: self.swim_pitched,
             revision: g.revision,
             nodes_len: g.nodes.len().min(u16::MAX as usize) as u16,
             edges_len: g.edges.len().min(u16::MAX as usize) as u16,
             webs_len: g.webs.len().min(u16::MAX as usize) as u16,
-        };
+        }
+    }
+
+    #[inline(always)]
+    fn ensure_cache_inner(&mut self, g: &Graph, n: usize, sync_dispatch: bool) {
+        if n == 0 {
+            return;
+        }
+        let key = self.cache_key(g, n);
         if let Some(c) = self.cache.as_deref() {
             if c.key == key {
                 return;
             }
         }
-        self.rebuild_cache_inner(g, n, key, sync_dispatch);
+        self.rebuild_cache_inner(g, n, key, sync_dispatch, false);
     }
 
     #[cold]
     #[inline(never)]
     #[allow(dead_code)]
     fn rebuild_cache(&mut self, g: &Graph, n: usize, key: CacheKey) {
-        self.rebuild_cache_inner(g, n, key, true);
+        self.rebuild_cache_inner(g, n, key, true, false);
     }
 
     #[inline]
@@ -11856,7 +11881,15 @@ impl Mechanics {
         }
     }
 
-    fn rebuild_cache_inner(&mut self, g: &Graph, n: usize, key: CacheKey, sync_dispatch: bool) {
+    /// `fwd_only` stops once `rest_fwd` is known; the cache is then incomplete and never shared.
+    fn rebuild_cache_inner(
+        &mut self,
+        g: &Graph,
+        n: usize,
+        key: CacheKey,
+        sync_dispatch: bool,
+        fwd_only: bool,
+    ) {
         let diag_on = DIAG_ENSURE_CACHE_ENABLED.load(core::sync::atomic::Ordering::Relaxed);
         if diag_on {
             DIAG_ENSURE_CACHE_MISSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -12394,7 +12427,10 @@ impl Mechanics {
         }
 
         // Intrinsic developmental still-water calibration (zero external inputs, non-recursive).
-        calibrate_intrinsic_axes(g, n, swim_pitched, c);
+        calibrate_intrinsic_axes(g, n, swim_pitched, c, fwd_only);
+        if fwd_only {
+            return;
+        }
 
         let mut max_r0 = 0.0f64;
         for cn in c.cold_nodes_slice() {
@@ -12645,6 +12681,17 @@ impl Mechanics {
         let n = self.pos.len().min(g.nodes.len()).min(MAX_NODES);
         self.ensure_cache(g, n);
         self.cache.as_deref().map_or(0.0, |c| c.geom.rest_fwd)
+    }
+
+    /// `cached_rest_forward_angle` for a throwaway body that only poses its nodes. Leaves no cache.
+    pub(crate) fn pose_forward_angle(&mut self, g: &Graph) -> f64 {
+        let n = self.pos.len().min(g.nodes.len()).min(MAX_NODES);
+        if n == 0 {
+            return 0.0;
+        }
+        let key = self.cache_key(g, n);
+        self.rebuild_cache_inner(g, n, key, false, true);
+        self.cache.take().map_or(0.0, |c| c.geom.rest_fwd)
     }
 
     /// Cached calibrated steering sign (`+1.0` or `-1.0`) aligning positive turn with CW yaw.

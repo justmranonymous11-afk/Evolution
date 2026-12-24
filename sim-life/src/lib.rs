@@ -14105,7 +14105,7 @@ impl Organism {
         if key.on_dry_land && m.cached_has_lateral_feet(&self.graph, n) {
             m.align_legged_upright(&self.graph, heading_rad);
         } else {
-            let fwd = m.cached_rest_forward_angle(&self.graph);
+            let fwd = m.pose_forward_angle(&self.graph);
             m.rotate_about_center_z(heading_rad - fwd);
         }
         RestPose { key, center: m.center(), pos: m.pos[..n].into() }
