@@ -29019,10 +29019,11 @@ impl Life {
         true
     }
 
-    /// Makes `scratch_one_node_traits` hold the traits of every spore that may germinate at `tick`.
+    /// Makes `scratch_one_node_traits` hold the traits of every spore that may germinate at `tick`
+    /// and returns `(genome hash, spore index)` of those spores in ascending order.
     /// Traits are a pure function of the genome, so entries stay valid across calls; only genomes
     /// not seen before are developed. Entries of vanished spores go once they outnumber the live ones.
-    fn refresh_spore_traits(&mut self, tick: u64) {
+    fn refresh_spore_traits(&mut self, tick: u64) -> Vec<((u64, u64), usize)> {
         let skip_senescent = self.use_age_expenditure_senescence;
         let traits = &self.scratch_one_node_traits;
         let mut live: Vec<((u64, u64), usize)> = self
@@ -29034,7 +29035,8 @@ impl Life {
             })
             .map(|(idx, sp)| (genome_fast_hash128(&sp.genome), idx))
             .collect();
-        live.sort_unstable();
+        live.par_sort_unstable();
+        let spore_hashes = live.clone();
         live.dedup_by_key(|e| e.0);
         let spores = &self.spores;
         let fresh: Vec<((u64, u64), OneNodeTraits)> = live
@@ -29047,6 +29049,7 @@ impl Life {
             self.scratch_one_node_traits
                 .retain(|h, _| live.binary_search_by_key(h, |e| e.0).is_ok());
         }
+        spore_hashes
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -29071,7 +29074,7 @@ impl Life {
         if self.scratch_germ_failed.len() != CELLS {
             self.scratch_germ_failed.resize_with(CELLS, BTreeSet::new);
         }
-        self.refresh_spore_traits(tick);
+        let spore_hashes = self.refresh_spore_traits(tick);
         let mut by_cell: BTreeMap<usize, Vec<(u64, usize)>> = BTreeMap::new();
         for (idx, sp) in self.spores.iter().enumerate() {
             if self.use_age_expenditure_senescence && sp.would_be_senescent_at(tick) {
@@ -29122,7 +29125,16 @@ impl Life {
             wakes: Vec<PlannedWake>,
             deferred: Vec<(usize, usize, u64)>,
         }
-        let traits_map = &self.scratch_one_node_traits;
+        // Both sequences ascend by hash, so one merge pass finds the traits of every spore.
+        let mut spore_traits: Vec<Option<(&(u64, u64), &OneNodeTraits)>> = vec![None; self.spores.len()];
+        let mut known = self.scratch_one_node_traits.iter();
+        let mut entry = known.next();
+        for &(h, idx) in &spore_hashes {
+            while entry.is_some_and(|(k, _)| *k < h) {
+                entry = known.next();
+            }
+            spore_traits[idx] = entry.filter(|(k, _)| **k == h);
+        }
         let failed_map = &self.scratch_germ_failed;
         let digest_map = &self.scratch_germ_cell_digest;
         let eval_cell = |sp_c: usize, idxs: &[(u64, usize)]| -> CellGermOut {
@@ -29238,18 +29250,12 @@ impl Life {
             }
             for off in 0..k {
                 let (sp_id, sp_idx) = idxs[(rot + off) % k];
-                let (sp_pos, sp_bio, g_hash) = {
-                    let sp = &self.spores[sp_idx];
-                    (sp.position, sp.biomass, genome_fast_hash128(&sp.genome))
-                };
-                if sp_bio < NODE_MASS {
+                let (sp_pos, sp_bio) = (self.spores[sp_idx].position, self.spores[sp_idx].biomass);
+                // Only spores below `NODE_MASS` have no entry here.
+                let Some((&g_hash, &traits)) = spore_traits[sp_idx] else {
+                    debug_assert!(sp_bio < NODE_MASS);
                     deferred_out.push((sp_c, sp_idx, sp_id));
                     continue;
-                }
-                let traits = if let Some(&t) = traits_map.get(&g_hash) {
-                    t
-                } else {
-                    Self::compute_one_node_traits(&self.spores[sp_idx].genome)
                 };
                 if !Self::exact_spore_pos_clears_spheres(
                     sp_pos,
