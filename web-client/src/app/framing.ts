@@ -106,8 +106,8 @@ export const bodyOf = (surface: Surface, c: Creature, seaLevelM: number): Placed
 const TILTS = [1.30, 1.10, 0.92]
 
 /**
- * How much of its widest side a body shows along `right` and `top`, 0-1, and how far it is from a
- * mere line. `points` are relative to its middle.
+ * How much of its widest side a body shows along `right` and `top`, 0-1, and how flat it is: 0 for
+ * a line or a body as deep as it is wide, near 1 for a disc. `points` are relative to its middle.
  */
 function openness(points: V3[], right: V3, top: V3): { shown: number; plane: number } {
   const n = points.length
@@ -125,9 +125,10 @@ function openness(points: V3[], right: V3, top: V3): { shown: number; plane: num
   const pairs = c[0] * c[1] + c[1] * c[2] + c[2] * c[0] - c[3] ** 2 - c[4] ** 2 - c[5] ** 2
   const trace = c[0] + c[1] + c[2]
   if (pairs <= 1e-9 * trace * trace) return { shown: 0, plane: 0 }
+  const volume = c[0] * (c[1] * c[2] - c[4] ** 2) - c[3] * (c[3] * c[2] - c[4] * c[5]) + c[5] * (c[3] * c[4] - c[1] * c[5])
   return {
     shown: Math.sqrt(Math.max(q[0] * q[1] - q[2] ** 2, 0) / pairs),
-    plane: Math.min(1, (3 * Math.sqrt(pairs)) / trace),
+    plane: Math.min(1, (2 * Math.sqrt(pairs)) / trace) * (1 - Math.min(1, Math.max(0, (27 * volume) / trace ** 3))),
   }
 }
 

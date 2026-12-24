@@ -97,7 +97,7 @@ void main() {
       vec3 q = p / 0.098 + 0.37;
       g += relief(q, 1, 0.010) * seen.z * 0.62;
       float bead = texture(uNoise, q).g;
-      grain += (bead - 0.5) * 0.34 * seen.z;
+      grain += (bead - 0.5) * 0.28 * seen.z;
     }
     if (seen.w > 0.0) {
       vec3 q = p / 0.019 + 0.71;

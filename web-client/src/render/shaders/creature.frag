@@ -64,7 +64,7 @@ void main() {
     vec3 g = vec3(texture(uNoise, c + e.xyy).b, texture(uNoise, c + e.yxy).b, texture(uNoise, c + e.yyx).b) - here.b;
     vec3 k = vec3(texture(uNoise, c * 0.4 + e.xyy).g, texture(uNoise, c * 0.4 + e.yxy).g, texture(uNoise, c * 0.4 + e.yyx).g)
       - texture(uNoise, c * 0.4).g;
-    g = -g * 0.30 + k * 0.55;
+    g = -g * 0.22 + k * 0.34;
     vec3 tilt = (g - rn * dot(g, rn)) * near;
     rn = normalize(rn - tilt);
     n = normalize(n - uCellAxes * (tilt)); // rest and posed axes differ little for so small a tilt

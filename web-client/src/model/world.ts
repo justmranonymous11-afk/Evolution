@@ -120,16 +120,21 @@ export function placeBody(surface: Surface, cell: number, now: Float32Array, sea
     }
   }
   const nodes = new Float32Array(now.length)
-  const mid: V3 = [0, 0, 0]
+  const low3: V3 = [Infinity, Infinity, Infinity]
+  const high3: V3 = [-Infinity, -Infinity, -Infinity]
   for (let i = 0; i < n; i++) {
     let rel: V3 = [now[4 * i] - now[0], now[4 * i + 1] - now[1], now[4 * i + 2] - now[2]]
     if (turned) rel = qRotate(turned, rel)
+    const thick = now[4 * i + 3]
     for (let d = 0; d < 3; d++) {
       nodes[4 * i + d] = rel[d]
-      mid[d] += rel[d] / n
+      low3[d] = Math.min(low3[d], rel[d] - thick)
+      high3[d] = Math.max(high3[d], rel[d] + thick)
     }
-    nodes[4 * i + 3] = now[4 * i + 3]
+    nodes[4 * i + 3] = thick
   }
+  // The middle of the extent, not of the nodes: a tuft of small branches must not pull it aside.
+  const mid = scale(add(low3, high3), 0.5)
   let radius = 0
   for (let i = 0; i < n; i++) {
     radius = Math.max(radius, Math.hypot(nodes[4 * i] - mid[0], nodes[4 * i + 1] - mid[1], nodes[4 * i + 2] - mid[2]) + nodes[4 * i + 3])

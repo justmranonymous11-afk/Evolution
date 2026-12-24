@@ -2,8 +2,9 @@ import { describe, expect, it } from 'vitest'
 import { daySide, frameBody } from '../src/app/framing'
 import { CELLS, cellGrid, nearestCell } from '../src/geo/icosphere'
 import { Surface } from '../src/geo/surface'
-import { dot, unit, type V3 } from '../src/geo/vec'
+import { dot, sub, unit, type V3 } from '../src/geo/vec'
 import { TISSUE_COUNT, type Creature, type PlanetState } from '../src/model/types'
+import { placeBody } from '../src/model/world'
 
 const CELL = 1423
 const sun = unit([0.8, -0.5, 0.33])
@@ -30,6 +31,21 @@ describe('close-up of a body', () => {
     const tall = frameBody(surface, body(upright), [], sky)
     expect(tall.tilt).toBe(1.3)
     expect(flat.tilt).toBeLessThan(1.15)
+  })
+
+  it('stays low beside a bushy body and has the middle of its extent in the middle', () => {
+    const bush = Array.from({ length: 30 }, (_, i): V3 => {
+      const z = 1 - (2 * i + 1) / 30
+      const a = 2.4 * i
+      return [0.03 * Math.sqrt(1 - z * z) * Math.cos(a), 0.03 * Math.sqrt(1 - z * z) * Math.sin(a), 0.034 + 0.03 * z]
+    })
+    expect(frameBody(surface, body(bush), [], sky).tilt).toBe(1.3)
+    // Twenty nodes crowded at one end do not pull the centre there.
+    const club = [[0, 0, 0.004], [0.06, 0, 0.004], ...Array.from({ length: 20 }, () => [0.06, 0, 0.004])] as V3[]
+    const c = placeBody(surface, CELL, body(club).nodes, 0)
+    const middle = sub(c.centre, c.root)
+    expect(dot(middle, cellGrid().body[CELL].east)).toBeCloseTo(0.03, 6)
+    expect(c.radius).toBeCloseTo(0.034, 6)
   })
 
   it('stays low beside a body that is only a line', () => {
