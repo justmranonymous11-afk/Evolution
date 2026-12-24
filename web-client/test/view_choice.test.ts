@@ -123,6 +123,8 @@ describe('camera light', () => {
     expect(exposureFor(new Float32Array(100).fill(0.2))).toBeCloseTo(flat / 2, 6)
     const spiked = new Float32Array(100).fill(0.1).fill(50, 90)
     expect(exposureFor(spiked)).toBeLessThan(flat / 50)
+    const small = new Float32Array(576).fill(0.1).fill(2, 564)
+    expect(exposureFor(small)).toBeLessThan(flat / 3)
   })
 
   it('narrows the colour cast of deep water and keeps the brightness', () => {

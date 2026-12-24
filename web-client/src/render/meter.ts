@@ -71,10 +71,10 @@ export class Meter {
   }
 }
 
-/** Median to a middle tone, unless that would burn out the brightest few percent. */
+/** Median to a middle tone, unless that would burn out a few small bright bodies. */
 export function exposureFor(luminance: Float32Array): number {
   const sorted = luminance.filter((v) => v > 0).sort()
   if (sorted.length === 0) return 0
   const at = (q: number): number => sorted[Math.floor(q * (sorted.length - 1))]
-  return clamp(Math.min(MIDDLE / at(0.5), BRIGHT / at(0.97)), 0.005, 60)
+  return clamp(Math.min(MIDDLE / at(0.5), BRIGHT / at(0.985)), 0.005, 60)
 }
