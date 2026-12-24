@@ -1,6 +1,7 @@
 //! Immutable snapshots plus transactional tick batches, Tier-1 globe frames,
 //! and coalescent SQLite phylogeny persistence. The advertised head advances
 //! only after the time series and its replay information reach WAL.
+use crate::jobs::{self, Stop};
 use anyhow::{ensure, Context, Result};
 use bincode::Options;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -523,6 +524,10 @@ impl History {
     }
 
     pub fn restore_with_provenance(&self, id: u32, tick: u64) -> Result<UnpackedWorld> {
+        self.replay(id, tick, &Stop::default())
+    }
+
+    fn replay(&self, id: u32, tick: u64, stop: &Stop) -> Result<UnpackedWorld> {
         ensure!(tick <= self.head(id)?, "tick is beyond committed history");
         let (t, hash, body): (u64, String, Vec<u8>) = self.db.query_row(
             "SELECT tick,digest,body FROM snapshots WHERE world=?1 AND tick<=?2 ORDER BY tick DESC LIMIT 1",
@@ -535,7 +540,7 @@ impl History {
             "indexed snapshot mismatch"
         );
         if tick > t {
-            unpacked.world.advance(tick).map_err(anyhow::Error::msg)?;
+            jobs::advance(&mut unpacked.world, tick, stop)?;
             if unpacked.format_version < FORMAT {
                 unpacked.provenance_notes.push(format!(
                     "Migrated legacy v{} snapshot from tick {} and replayed ticks {}..={} under v{} semantics",
@@ -554,7 +559,21 @@ impl History {
         Ok(self.restore_with_provenance(id, tick)?.world)
     }
 
+    /// Like `restore`, but the replay ends early when `stop` is set.
+    pub fn restore_unless(&self, id: u32, tick: u64, stop: &Stop) -> Result<World> {
+        Ok(self.replay(id, tick, stop)?.world)
+    }
+
     pub fn trace(&self, id: u32, tick: u64) -> Result<Trace> {
+        match self.stored_trace(id, tick)? {
+            Some(t) => Ok(t),
+            None => Ok(Trace::observe(&self.restore(id, tick)?)),
+        }
+    }
+
+    /// The stored observation of a tick. Only the tick a world was created at has none.
+    pub fn stored_trace(&self, id: u32, tick: u64) -> Result<Option<Trace>> {
+        ensure!(tick <= self.head(id)?, "tick is beyond committed history");
         let bytes: Option<Vec<u8>> = self
             .db
             .query_row(
@@ -563,17 +582,16 @@ impl History {
                 |r| r.get(0),
             )
             .optional()?;
-        if let Some(bytes) = bytes {
-            let raw = zstd::bulk::decompress(&bytes, 1024 * 1024)?;
-            let frames: Vec<Trace> = codec().deserialize(&raw)?;
-            frames
-                .into_iter()
-                .find(|t| t.tick == tick)
-                .context("tick absent from chunk")
-        } else {
-            let w = self.restore(id, tick)?;
-            Ok(Trace::observe(&w))
-        }
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        let raw = zstd::bulk::decompress(&bytes, 1024 * 1024)?;
+        let frames: Vec<Trace> = codec().deserialize(&raw)?;
+        frames
+            .into_iter()
+            .find(|t| t.tick == tick)
+            .context("tick absent from chunk")
+            .map(Some)
     }
 
     pub fn globe(&self, id: u32, tick: u64) -> Result<crate::globe::Globe> {

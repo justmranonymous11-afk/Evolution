@@ -10,6 +10,7 @@ Verifies:
 """
 import argparse
 import asyncio
+import collections
 import contextlib
 import json
 import math
@@ -41,19 +42,133 @@ RATE = 512
 GATE = tomllib.loads((ROOT / "verification" / "gates.toml").read_text(encoding="utf-8"))["gate3"]
 
 
-def read(url_or_req):
-    with urllib.request.urlopen(url_or_req, timeout=20) as response:
+# Time limits only decide when a stuck server is given up on; none of them is a pass criterion.
+# A young world advances by hundreds of ticks/s and a mature one by a few, so each limit that waits
+# for simulated ticks follows the measured tick rate, between its floor and CEILING_S. A server that
+# stops advancing is given up on after STALL_S, whatever the rate was.
+MARGIN = 4.0  # allowed slowdown against the measured rate
+CEILING_S = 48 * 3600.0
+REQUEST_FLOOR_S = 20.0
+READY_FLOOR_S = 30.0
+STOP_FLOOR_S = 15.0
+WAIT_FLOOR_S = 180.0
+SOAK_FLOOR_S = 1200.0
+STALL_S = 300.0  # longest time without a new committed tick; world-server commits every few ticks
+RATE_WINDOWS = 31  # measurements behind one rate, at least 5 s each
+BATCH_TICKS = 64  # most ticks world-server commits at once
+REPLAY_TICKS = 8192  # its snapshot interval: most ticks replayed behind one history read
+
+
+class Pace:
+    """Typical tick rate of the slowest running world, measured from the committed heads.
+
+    The rate of a world is the median of its last windows: it follows a world that grows slower with
+    age, while a single freeze, which fills one window, does not change it.
+    """
+
+    def __init__(self):
+        self.before = None
+        self.marks = {}
+        self.windows = {}
+
+    @property
+    def rate(self):
+        rates = [statistics.median(w) for w in self.windows.values()]
+        return min(rates) if rates else self.before
+
+    def restart(self):
+        """A new server process: heads start over; the last rate holds until there is a new one."""
+        self.before = self.rate
+        self.marks = {}
+        self.windows = {}
+
+    def observe(self, worlds, window_s=5.0):
+        now = time.monotonic()
+        for world, _, head, quarantined in worlds:
+            t0, h0 = self.marks.setdefault(world, (now, head))
+            if quarantined or head <= h0 or now - t0 < window_s:
+                continue
+            rates = self.windows.setdefault(world, collections.deque(maxlen=RATE_WINDOWS))
+            rates.append((head - h0) / (now - t0))
+            self.marks[world] = (now, head)
+
+    def measure(self, origin):
+        """First measurement, for a request that comes before any wait."""
+        end = time.monotonic() + WAIT_FLOOR_S
+        while self.rate is None and time.monotonic() < end:
+            self.observe(read(origin + "/api/health")["worlds"], window_s=1.0)
+            time.sleep(0.1)
+
+    def limit(self, ticks, floor_s):
+        rate = self.rate
+        if rate is None or ticks <= 0:
+            return floor_s
+        return min(max(floor_s, MARGIN * ticks / rate), CEILING_S)
+
+    def report(self):
+        return {
+            "last_measured_ticks_per_second": self.rate,
+            "slowdown_margin": MARGIN,
+            "ceiling_seconds": CEILING_S,
+            "stall_limit_seconds": STALL_S,
+        }
+
+
+class Stalls:
+    """Time without a new committed tick per world, and the longest one of each server run.
+
+    Seen at the polling interval, while a wait or the soak loop watches the heads.
+    """
+
+    def __init__(self):
+        self.run = ""
+        self.moved = {}
+        self.longest = {}
+
+    def restart(self, run):
+        self.run = run
+        self.moved = {}
+
+    def observe(self, worlds):
+        """Returns the running stall of every world, in seconds."""
+        now = time.monotonic()
+        stalls = {}
+        for world, _, head, quarantined in worlds:
+            t, last = self.moved.get(world, (now, head))
+            stalls[world] = now - t
+            if not quarantined:
+                key = f"{self.run}/{world}"
+                self.longest[key] = max(self.longest.get(key, 0.0), now - t)
+            self.moved[world] = (now if head != last else t, head)
+        return stalls
+
+    def resume(self):
+        """Observation was interrupted, so the time since the last one says nothing."""
+        self.moved = {}
+
+
+PACE = Pace()
+STALLS = Stalls()
+
+
+def read(url_or_req, ticks=0):
+    """GET or POST; `ticks` is the most simulated ticks the server may have to run for the answer."""
+    if ticks and PACE.rate is None:
+        url = url_or_req if isinstance(url_or_req, str) else url_or_req.full_url
+        PACE.measure(url.split("/api/")[0])
+    limit = PACE.limit(ticks, WAIT_FLOOR_S) if ticks else REQUEST_FLOOR_S
+    with urllib.request.urlopen(url_or_req, timeout=limit) as response:
         return json.load(response)
 
 
-def post_json(url, payload):
+def post_json(url, payload, ticks=0):
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    return read(req)
+    return read(req, ticks)
 
 
 def port():
@@ -69,6 +184,8 @@ def process_rss_bytes(pid: int) -> int:
 @contextlib.contextmanager
 def daemon(folder: Path, db: Path, *args, qa_dir: Path):
     p = port()
+    PACE.restart()
+    STALLS.restart(db.stem)
     kwargs = {}
     if os.name == "nt":
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -82,7 +199,9 @@ def daemon(folder: Path, db: Path, *args, qa_dir: Path):
         )
         origin = f"http://127.0.0.1:{p}"
         try:
-            for _ in range(600):
+            # A restart replays the ticks since the last snapshot before it listens.
+            ready = time.monotonic() + PACE.limit(REPLAY_TICKS, READY_FLOOR_S)
+            while time.monotonic() < ready:
                 if child.poll() is not None:
                     txt = (folder / "server.log").read_text(encoding="utf-8", errors="ignore")
                     raise RuntimeError(f"server exited {child.returncode}: {txt[-1800:]}")
@@ -99,30 +218,41 @@ def daemon(folder: Path, db: Path, *args, qa_dir: Path):
                 if os.name == "nt":
                     child.terminate()
                     try:
-                        child.wait(timeout=15)
+                        child.wait(timeout=PACE.limit(BATCH_TICKS, STOP_FLOOR_S))
                     except subprocess.TimeoutExpired:
                         child.kill()
                         child.wait()
                 else:
                     child.send_signal(signal.SIGINT)
                     try:
-                        child.wait(timeout=15)
+                        child.wait(timeout=PACE.limit(BATCH_TICKS, STOP_FLOOR_S))
                     except subprocess.TimeoutExpired:
                         child.kill()
                         child.wait()
                         raise RuntimeError("server failed to stop after SIGINT")
 
 
-def wait_head(child, url, target, world=0, timeout_s=180.0):
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        head = next(r[2] for r in read(url + "/api/health")["worlds"] if r[0] == world)
+def wait_head(child, url, target, world=0):
+    start = time.monotonic()
+    first = None
+    STALLS.resume()
+    while True:
+        worlds = read(url + "/api/health")["worlds"]
+        head = next(r[2] for r in worlds if r[0] == world)
+        elapsed = time.monotonic() - start
+        first = head if first is None else first
+        stalled = STALLS.observe(worlds)[world]
+        PACE.observe(worlds, window_s=0.5 if head >= target else 5.0)
         if head >= target:
             return head
         if child.poll() is not None:
             raise RuntimeError("premature server termination")
+        if elapsed > PACE.limit(target - first, WAIT_FLOOR_S) or stalled > STALL_S:
+            raise RuntimeError(
+                f"world {world} reached tick {head} of {target} in {elapsed:.0f} s, "
+                f"last progress {stalled:.0f} s ago, rate {PACE.rate} ticks/s"
+            )
         time.sleep(0.025)
-    raise RuntimeError(f"target tick {target} timeout on world {world}")
 
 
 def audit_catalog(origin):
@@ -157,7 +287,7 @@ def audit_catalog(origin):
 
 def verify_phase_b_endpoints(origin, world_id, tick):
     # 1. Drill-core stratigraphy + fossils
-    drill = read(f"{origin}/api/drill/{world_id}/{tick}/42")
+    drill = read(f"{origin}/api/drill/{world_id}/{tick}/42", REPLAY_TICKS)
     assert drill["cell"] == 42 and drill["layer_count"] >= 0 and isinstance(drill["layers"], list)
 
     # 2. Phylogeny tree from SQLite
@@ -188,6 +318,7 @@ def verify_phase_b_endpoints(origin, world_id, tick):
     probe_res = post_json(
         origin + "/api/probe",
         {"world": 2, "cell": 10, "kind": "acoustic-pulse", "magnitude": 1.0},
+        BATCH_TICKS,
     )
     assert probe_res["applied"] is True
 
@@ -225,7 +356,8 @@ def fork_and_custom_world_trial(folder: Path, qa: Path):
         wait_head(child, url, start + 128)
 
         def post_fork(name, scenario="identical"):
-            return post_json(url + "/api/forks", {"name": name, "scenario": scenario, "world": 0, "tick": start})["world"]
+            body = {"name": name, "scenario": scenario, "world": 0, "tick": start}
+            return post_json(url + "/api/forks", body, REPLAY_TICKS)["world"]
 
         twins = [post_fork("replay-a"), post_fork("replay-b")]
         impacted = post_fork("impact-http", "impact")
@@ -239,8 +371,8 @@ def fork_and_custom_world_trial(folder: Path, qa: Path):
             raise AssertionError("server accepted more than three custom worlds")
         for i in twins + [impacted]:
             wait_head(child, url, target, i)
-        origins = [read(f"{url}/api/history/{i}/{start}")["hash"] for i in [0, *twins]]
-        histories = [read(f"{url}/api/history/{i}/{target}") for i in [0, *twins, impacted]]
+        origins = [read(f"{url}/api/history/{i}/{start}", REPLAY_TICKS)["hash"] for i in [0, *twins]]
+        histories = [read(f"{url}/api/history/{i}/{target}", REPLAY_TICKS) for i in [0, *twins, impacted]]
         hashes = [r["hash"] for r in histories]
         assert len(set(origins)) == 1 and len(set(hashes[:3])) == 1 and hashes[3] != hashes[0]
         assert all(r["tick"] == target for r in histories)
@@ -262,6 +394,7 @@ def fork_and_custom_world_trial(folder: Path, qa: Path):
                     "radiation_scale": 1.25,
                 },
             },
+            BATCH_TICKS,
         )
         assert cw["world"] == 1
         wait_head(child, url, 256, 1)
@@ -270,6 +403,7 @@ def fork_and_custom_world_trial(folder: Path, qa: Path):
             post_json(
                 url + "/api/worlds",
                 {"name": "bad-star", "seed": 78, "physics": {"t_star_k": 100.0}},
+                BATCH_TICKS,
             )
         except urllib.error.HTTPError as exc:
             assert exc.code == 400
@@ -294,6 +428,7 @@ def fork_and_custom_world_trial(folder: Path, qa: Path):
                         "nutrient_accel": 2,
                     },
                 },
+                BATCH_TICKS,
             )
         except urllib.error.HTTPError as exc:
             assert exc.code == 400
@@ -302,7 +437,7 @@ def fork_and_custom_world_trial(folder: Path, qa: Path):
 
     with daemon(folder, folder / "post-reference.sqlite", "--bootstrap", bootstrap, "--ticks-per-second", 0, qa_dir=qa) as (child, url):
         wait_head(child, url, target)
-        independent = read(f"{url}/api/history/0/{target}")["hash"]
+        independent = read(f"{url}/api/history/0/{target}", REPLAY_TICKS)["hash"]
     assert independent == hashes[0]
     return {
         "fork_tick": start,
@@ -367,11 +502,11 @@ def globe_history(origin, start, db_file):
     fingerprints = []
     records = []
     for tick in ticks:
-        globe = read(origin + f"/api/globe/0/{tick}")
+        globe = read(origin + f"/api/globe/0/{tick}", REPLAY_TICKS)
         sites = globe["sites"]
         assert globe["tick"] == tick and len(sites) == 2562
         for cell in (0, 17, len(sites) - 1):
-            site = read(origin + f"/api/site/0/{tick}/{cell}")
+            site = read(origin + f"/api/site/0/{tick}/{cell}", REPLAY_TICKS)
             assert site == sites[cell]
         assert all(math.isfinite(s["temperature_k"]) and math.isfinite(s["elevation_m"]) for s in sites)
         assert min(s["elevation_m"] for s in sites) < max(s["elevation_m"] for s in sites)
@@ -379,7 +514,7 @@ def globe_history(origin, start, db_file):
         with sqlite3.connect(f"file:{db_file.as_posix()}?mode=ro", uri=True) as database:
             saved = database.execute("SELECT MAX(tick) FROM globe_frames WHERE world=0 AND tick<=?", (tick,)).fetchone()[0]
         assert saved is not None and frame["tick"] == saved
-        exact = read(origin + f"/api/globe/0/{saved}")["sites"]
+        exact = read(origin + f"/api/globe/0/{saved}", REPLAY_TICKS)["sites"]
         for field, key, scale in [
             ("elevation_mm", "elevation_m", 1000),
             ("ice_mm", "ice_m", 1000),
@@ -446,6 +581,7 @@ async def soak(folder: Path, qa: Path):
         first_observed_past_playback = None
         start = time.monotonic()
         rss = []
+        STALLS.observe(baseline["worlds"])
         end = asyncio.Event()
         tasks = {(wid, ch): asyncio.create_task(subscribe(origin, wid, ch, end)) for wid in heads for ch in range(1, 8)}
         try:
@@ -455,6 +591,7 @@ async def soak(folder: Path, qa: Path):
             while True:
                 await asyncio.sleep(max(0, deadline - time.monotonic()))
                 state = await asyncio.to_thread(read, origin + "/api/health")
+                stalled = max(STALLS.observe(state["worlds"]).values())
                 elapsed = time.monotonic() - start
                 mem = process_rss_bytes(child.pid)
                 rss.append([elapsed, mem])
@@ -463,8 +600,13 @@ async def soak(folder: Path, qa: Path):
                     first_observed_past_playback = elapsed
                 if elapsed >= GATE["wall_seconds_min"] and min(progress.values()) >= GATE["live_ticks_min"]:
                     break
-                if elapsed > 1200:
-                    raise RuntimeError("soak made insufficient progress in 20 minutes")
+                PACE.observe(state["worlds"])
+                allowed = max(PACE.limit(GATE["live_ticks_min"], SOAK_FLOOR_S), GATE["wall_seconds_min"])
+                if elapsed > allowed or stalled > STALL_S:
+                    raise RuntimeError(
+                        f"soak made insufficient progress: {progress} ticks in {elapsed:.0f} s of {allowed:.0f} s allowed, "
+                        f"last progress of the slowest world {stalled:.0f} s ago, rate {PACE.rate} ticks/s"
+                    )
                 if any(task.done() for task in tasks.values()):
                     for task in tasks.values():
                         if task.done():
@@ -476,7 +618,7 @@ async def soak(folder: Path, qa: Path):
             replay["minimum_observed_wall_lag_seconds"] = elapsed - first_observed_past_playback
             assert replay["minimum_observed_wall_lag_seconds"] > GATE["slowmo_lag_s_gt"]
             globe = await asyncio.to_thread(globe_history, origin, old_tick, folder / "soak.sqlite")
-            historical = await asyncio.to_thread(read, origin + f"/api/history/0/{old_tick}")
+            historical = await asyncio.to_thread(read, origin + f"/api/history/0/{old_tick}", REPLAY_TICKS)
             assert historical["tick"] == old_tick and len(historical["hash"]) == 64
             assert len(historical["ledger"]) == 8 and historical["life"] and historical["frame"] and historical["time_scales"]
             phase_b = await asyncio.to_thread(verify_phase_b_endpoints, origin, 0, old_tick)
@@ -521,6 +663,8 @@ async def soak(folder: Path, qa: Path):
         return {
             "seconds": elapsed,
             "live_ticks": progress,
+            "time_limits": PACE.report(),
+            "longest_stall_seconds": STALLS.longest,
             "actual_rss_samples": rss,
             "peak_rss": max(n for _, n in rss),
             "rss_slope_percent_minute": drift,
@@ -543,11 +687,11 @@ async def soak(folder: Path, qa: Path):
 def ancestor_trial(folder: Path, qa: Path):
     with daemon(folder, folder / "ancestor-lab.sqlite", "--ticks-per-second", 2048, qa_dir=qa) as (child, url):
         wait_head(child, url, 2000)
-        before = [read(url + f"/api/history/0/{t}")["hash"] for t in (0, 2000)]
+        before = [read(url + f"/api/history/0/{t}", REPLAY_TICKS)["hash"] for t in (0, 2000)]
         query = url + "/api/lab/ancestry?world=0&ancestor_tick=0&present_tick=2000&steps="
-        short = read(query + "1")
+        short = read(query + "1", 2 * REPLAY_TICKS)
         assert short["end_counts"] == [2, 2] and short["relative_fitness_w"] is None and short["undefined_ratio_reason"]
-        long_res = read(query + "6000")
+        long_res = read(query + "6000", 2 * REPLAY_TICKS + 6000)
         assert long_res["source_world_hashes"] == before
         anc = long_res["ancestry"]
         assert anc["relationship"] in (
@@ -558,7 +702,7 @@ def ancestor_trial(folder: Path, qa: Path):
         assert long_res["assay_ticks"] == 6000 and long_res["initial_counts"] == [2, 2] and long_res["atomic_drift"] == [0] * 8
         for i in (0, 1):
             assert long_res["end_counts"][i] + long_res["cohort_deaths"][i] == 2 + long_res["descendant_births"][i]
-        assert before == [read(url + f"/api/history/0/{t}")["hash"] for t in (0, 2000)]
+        assert before == [read(url + f"/api/history/0/{t}", REPLAY_TICKS)["hash"] for t in (0, 2000)]
         return {
             "short_undefined_ratio_pass": True,
             "competition": long_res,
@@ -572,7 +716,7 @@ def recovery(folder: Path, qa: Path, origin_file: Path):
     target = YEAR + 65536
     with daemon(folder, dbp, "--bootstrap", origin_file, "--ticks-per-second", 1024, qa_dir=qa) as (child, url):
         wait_head(child, url, YEAR + 64)
-        diagnostic = read(url + f"/api/history/0/{YEAR}")
+        diagnostic = read(url + f"/api/history/0/{YEAR}", REPLAY_TICKS)
         assert [YEAR, target] in diagnostic["pending"]
         with sqlite3.connect(dbp) as db:
             row = db.execute(
@@ -583,12 +727,17 @@ def recovery(folder: Path, qa: Path, origin_file: Path):
         child.kill()
         child.wait()
         assert child.returncode != 0
+    # The job must still have been pending when the process died. Reading only, so that the restarted
+    # server finds the write-ahead log exactly as the kill left it.
+    with contextlib.closing(sqlite3.connect(f"file:{dbp.as_posix()}?mode=ro", uri=True)) as db:
+        kill_tick = db.execute("SELECT head FROM worlds WHERE id=0").fetchone()[0]
+    assert YEAR <= kill_tick < target, f"killed at tick {kill_tick}, outside [{YEAR}, {target})"
     with daemon(folder, dbp, "--ticks-per-second", 0, qa_dir=qa) as (child, url):
         wait_head(child, url, target)
-        recovered = read(url + f"/api/history/0/{target}")
+        recovered = read(url + f"/api/history/0/{target}", REPLAY_TICKS)
     with daemon(folder, folder / "baseline.sqlite", "--bootstrap", origin_file, "--ticks-per-second", 0, qa_dir=qa) as (child, url):
         wait_head(child, url, target)
-        reference = read(url + f"/api/history/0/{target}")
+        reference = read(url + f"/api/history/0/{target}", REPLAY_TICKS)
     assert reference["hash"] == recovered["hash"]
     with daemon(
         folder,
@@ -606,10 +755,10 @@ def recovery(folder: Path, qa: Path, origin_file: Path):
         wait_head(child, url, 200800)
         state = read(url + "/api/health")["worlds"]
         assert state[0][2] >= 200800 and state[1][3] and state[1][2] < 200400
-        canonical = read(url + "/api/history/0/200768")["hash"]
+        canonical = read(url + "/api/history/0/200768", REPLAY_TICKS)["hash"]
     with daemon(folder, folder / "untouched.sqlite", "--bootstrap", qa / "canonical-200k.gnsz", "--ticks-per-second", 1024, qa_dir=qa) as (child, url):
         wait_head(child, url, 200768)
-        independent = read(url + "/api/history/0/200768")["hash"]
+        independent = read(url + "/api/history/0/200768", REPLAY_TICKS)["hash"]
     assert canonical == independent
     historical_forks = fork_and_custom_world_trial(folder, qa)
     ancestor = ancestor_trial(folder, qa)
@@ -620,10 +769,13 @@ def recovery(folder: Path, qa: Path, origin_file: Path):
             "historical_http_forks_and_custom_worlds": True,
             "private_ancestor_competition": ancestor["pass"],
         },
+        "time_limits": PACE.report(),
+        "longest_stall_seconds": STALLS.longest,
         "ancestor_assay": ancestor,
         "historical_forks": historical_forks,
         "persisted_pending_snapshot": list(row),
         "pending_jobs": diagnostic["pending"],
+        "kill_tick": kill_tick,
         "commit_tick": target,
         "reference": reference["hash"],
         "recovered": recovered["hash"],

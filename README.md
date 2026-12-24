@@ -5,32 +5,42 @@ For live engineering and five-gate certification progress since the initial Phas
 
 ## Run the server
 
-Linux requires a C compiler, Rust 1.89 or later and util-linux flock. The launcher sets four Cargo build jobs and shares the build lock. From the workspace directory containing Cargo.toml, make a working copy of the exported database to retain the frozen bootstrap.
+Linux requires a C compiler, Rust 1.89 or later and util-linux flock. The launcher sets four Cargo build jobs and shares the build lock. Run these commands from the workspace directory containing Cargo.toml.
 
 ```sh
 scripts/heavy cargo build --locked --release --workspace
-mkdir -p run
-cp artifacts/canonical.sqlite run/live.sqlite
 scripts/heavy target/release/world-server --db run/live.sqlite --checkpoints artifacts/qa_checkpoints --bind 0.0.0.0:8080 --ticks-per-second 512 --mem-budget 3500
 ```
 
-Run the copy command once. To resume, run the server command against the existing live database. Other devices on the same reachable network can use the host's IP address and port 8080. The server starts at the committed database tick and records new samples immediately. The frozen export includes the complete bootstrap history from tick zero.
+The server creates the database if it does not exist. There are three ways to start it:
+
+- As above, a new world begins at tick 0 with its 16 founders.
+- With `--bootstrap FILE.gnsz`, a new database begins at the tick of that checkpoint. The checkpoint must be in the current format (v15); an unreadable one is reported and no database is created.
+- `artifacts/canonical.sqlite` is the export of a full verification run, with the complete history from tick 0. It is too large for git, so a fresh clone does not have it. After a verification run, copy it once with `cp artifacts/canonical.sqlite run/live.sqlite` to keep the export itself unchanged.
+
+To resume, run the same command again: an existing database continues at its committed tick and `--bootstrap` is ignored. Other devices on the same reachable network can use the host's IP address and port 8080. `--static-dir DIR` also serves a built browser client (a folder with `index.html`) on that port.
+
+`--ticks-per-second` is an upper limit. A mature world with thousands of organisms runs at a few ticks per second. Readers do not slow down with it: they get the newest published copy of the world, which can be a few ticks old.
 
 | Interface | Content |
 |---|---|
-| `GET /api/health` | Committed ticks, quarantine state and resident memory |
+| `GET /api/health` | Committed ticks, quarantine state, active QA checkpoint and resident memory |
 | `GET /api/qa/checkpoints` | Frozen manifest with seed, tick, provenance, checkpoint and state BLAKE3 |
 | `GET /api/qa/checkpoints/{name}` | Validated binary checkpoint |
+| `POST /api/qa/activate/{name}` | Load a checkpoint as the paused world 999, replacing the previous one; the body may hold `{"step_ticks": 256}` (at most 8,192) |
+| `GET /api/organisms/0?cell=17&offset=0&limit=256` | Live organisms in `(cell, id)` order: cell, nodes, position, biomass, generation, viral load and strain epitopes; at most 1,024 per page |
+| `GET /api/cells/0` | Number of live organisms and plants in each of the 2,562 cells |
 | `GET /api/history/0/200000` | Full-state historical inspection, scale factors and hash |
 | `GET /api/timeline/0/199000` | Nearest earlier quantized temperature, elevation, ice and rain fields |
 | `GET /api/globe/0/199000` | Exact replayed globe at the requested tick |
 | `GET /api/site/0/200000/17` | Temperature, elevation, runoff, rainfall, plate, crust age, vent and impact marker at a cell |
 | `WS /ws?world=0&channel=2&start=0&count=32` | Bounded binary sample stream |
+| `WS /ws?world=0&channel=2&format=gns3&count=512&aoi_cell=17` | Organism frames around one cell; a quarter of the frame shows the cells before it |
 | `WS /ws/replay?world=0&from=190000&rate=0.05` | Interpolated historical physical fields with live and playback tick stamps |
 | `POST /api/forks` | Create an isolated world from committed historical state |
 | `GET /api/lab/ancestry?world=0&ancestor_tick=0&present_tick=200000&steps=8000` | Replay ancestry and run a private funded competition between historical and contemporary genomes |
 
-The fork request body accepts `{"world":0,"tick":200000,"name":"control","scenario":"identical"}`. Other scenarios are `impact`, `lip`, `low-luminosity` and `salted`. Each live fork has its own SQLite timeline. The service caps custom worlds at three. Launch with `--forks 2` to start an impact custom world and a population-compartment comparison.
+The ticks in these examples exist only in a database that has reached them. The fork request body accepts `{"world":0,"tick":200000,"name":"control","scenario":"identical"}`. Other scenarios are `impact`, `lip`, `low-luminosity` and `salted`. Each live fork has its own SQLite timeline. The service caps custom worlds at three. Launch with `--forks 2` to start an impact custom world and a population-compartment comparison.
 
 ## Verification
 

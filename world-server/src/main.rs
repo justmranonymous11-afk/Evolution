@@ -1,10 +1,11 @@
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use axum::{
+    body::Bytes,
     extract::{
         ws::{Message, WebSocketUpgrade},
         Path, Query, State,
     },
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -15,8 +16,9 @@ use protocol::{
     wire::{Channel, Frame, PacketBody},
     CustomPhysics, Genome, SimilarityFrame, TimeScales,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
+use sim_life::LifeMetrics;
 use sim_patho::packet_probe_totals;
 use sim_world::{PhysicalProbeKind, World, CANONICAL_SEED};
 use std::{
@@ -32,8 +34,34 @@ use std::{
 };
 use world_server::{
     checkpoints,
+    globe::Globe,
     history::{pack, unpack, History, Trace},
+    jobs::{self, Gate, Stop},
+    static_files::StaticDir,
+    views::{self, Slot, View},
 };
+
+/// World ID of the replaceable, always paused QA checkpoint.
+const QA_WORLD: u32 = 999;
+/// Longest QA advance: the snapshot interval, which already bounds the replay behind a history read.
+const QA_STEP_MAX: u64 = SNAPSHOT_TICKS;
+/// Most ticks in one committed batch.
+const BATCH_TICKS: u64 = 64;
+/// Slow worlds commit shorter batches, so that the head follows them about this closely.
+/// At the default 512 ticks/s this is one full batch.
+const ROUND_TIME: Duration = Duration::from_millis(125);
+/// Ticks between full snapshots.
+const SNAPSHOT_TICKS: u64 = 8192;
+// A batch never crosses a multiple of `BATCH_TICKS`, so these intervals end a batch exactly.
+const _: () = assert!(
+    SNAPSHOT_TICKS % BATCH_TICKS == 0 && protocol::YEAR % SNAPSHOT_TICKS == 0,
+    "a snapshot or a year would fall inside a batch"
+);
+/// Time for open requests to finish once the server stops, and then for background work.
+const CLOSE_TIME: Duration = Duration::from_secs(5);
+const END_TIME: Duration = Duration::from_secs(3);
+/// A round lasts at least this many times its commits, so a slow disk costs at most about 5%.
+const COMMIT_SPACING: u32 = 20;
 
 #[derive(Parser, Clone)]
 struct Args {
@@ -59,12 +87,13 @@ struct Args {
     planet_only: bool,
     #[arg(long, default_value_t = 20000)]
     model_years: u64,
+    /// Folder with the built browser client (`index.html` and assets), served on the same port.
+    #[arg(long)]
+    static_dir: Option<PathBuf>,
     /// Experimental runtime scale tier: `standard` (frozen Gate 1/3 limits) or `high` (64 GB workstations).
     #[arg(long, default_value = "standard")]
     scale_tier: String,
 }
-
-type SharedWorld = Arc<Mutex<World>>;
 
 enum AdminCommand {
     Fork {
@@ -87,31 +116,99 @@ struct App {
     rate: u64,
     scale_tier: String,
     requests: mpsc::SyncSender<AdminCommand>,
-    reader: Mutex<History>,
-    worlds: RwLock<BTreeMap<u32, SharedWorld>>,
+    worlds: RwLock<BTreeMap<u32, Arc<Slot>>>,
+    qa: RwLock<Option<Arc<QaWorld>>>,
+    // Work that holds whole worlds in memory, one of each kind at a time.
+    activations: Gate,
+    replays: Gate,
+    /// Apart from `replays`, because an assay may run for hours while others look at history.
+    assays: Gate,
+    downloads: Gate,
     ring: Mutex<BTreeMap<u32, VecDeque<Trace>>>,
     last_probe: Mutex<Instant>,
 }
 
-type HttpResult = Result<Json<Value>, (StatusCode, String)>;
-fn bad(e: impl std::fmt::Display) -> (StatusCode, String) {
+/// A checkpoint held under `QA_WORLD`. It never advances after activation and has no history.
+struct QaWorld {
+    name: String,
+    /// Digest of the state as loaded and advanced, before the view re-sorts its organisms.
+    state_blake3: String,
+    view: Arc<View>,
+}
+
+type HttpError = (StatusCode, String);
+type HttpResult = Result<Json<Value>, HttpError>;
+fn bad(e: impl std::fmt::Display) -> HttpError {
     (StatusCode::BAD_REQUEST, e.to_string())
 }
 
+impl App {
+    /// Shared lookup of every endpoint that reads current state: live worlds and the QA slot.
+    fn view(&self, id: u32) -> Result<Arc<View>, HttpError> {
+        if id == QA_WORLD {
+            return Ok(self.qa()?.view.clone());
+        }
+        let slot = self.worlds.read().map_err(bad)?.get(&id).cloned();
+        Ok(slot.ok_or_else(|| bad("unknown world"))?.read())
+    }
+
+    fn qa(&self) -> Result<Arc<QaWorld>, HttpError> {
+        self.qa
+            .read()
+            .map_err(bad)?
+            .clone()
+            .ok_or_else(|| bad("no QA checkpoint is active in world 999"))
+    }
+
+    /// The QA world at `tick`. Its slot holds a single tick, so any other tick is an error.
+    fn qa_at(&self, tick: u64) -> Result<Arc<QaWorld>, HttpError> {
+        let qa = self.qa()?;
+        if qa.view.tick != tick {
+            return Err(bad(format!(
+                "world {QA_WORLD} holds only tick {}",
+                qa.view.tick
+            )));
+        }
+        Ok(qa)
+    }
+
+    /// Runs a short database read on its own connection, so no reader waits for another one.
+    async fn query<T: Send + 'static>(
+        self: &Arc<Self>,
+        f: impl FnOnce(&History) -> Result<T> + Send + 'static,
+    ) -> Result<T, HttpError> {
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || f(&History::reader(&state.db)?))
+            .await
+            .map_err(bad)?
+            .map_err(bad)
+    }
+}
+
 async fn health(State(s): State<Arc<App>>) -> HttpResult {
-    let ids = s
-        .reader
-        .lock()
-        .map_err(bad)?
-        .ids()
-        .map_err(bad)?;
+    let ids = s.query(|h| h.ids()).await?;
+    let qa = s.qa.read().map_err(bad)?.as_ref().map(|q| {
+        json!({
+            "world": QA_WORLD,
+            "name": q.name,
+            "tick": q.view.tick,
+            "paused": true
+        })
+    });
     Ok(Json(json!({
         "worlds": ids,
+        "qa": qa,
         "rss_bytes": rss(),
         "wire_version": 2,
         "wire_formats": ["gns2", "gns3"],
         "scale_tier": s.scale_tier
     })))
+}
+
+async fn static_file(State(site): State<Arc<StaticDir>>, uri: Uri, headers: HeaderMap) -> Response {
+    tokio::task::spawn_blocking(move || site.respond(&uri, &headers))
+        .await
+        .unwrap_or_else(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())
 }
 
 async fn catalog(State(s): State<Arc<App>>) -> HttpResult {
@@ -127,15 +224,99 @@ async fn checkpoint(
         .into_iter()
         .find(|x| x.name == name)
         .ok_or((StatusCode::NOT_FOUND, "unknown checkpoint".into()))?;
-    checkpoints::load(&s.dir, &e).map_err(bad)?;
-    Ok((
-        [("content-type", "application/octet-stream")],
-        fs::read(s.dir.join(e.file)).map_err(bad)?,
-    )
-        .into_response())
+    let dir = s.dir.clone();
+    let body = s
+        .downloads
+        .run(move |_| {
+            checkpoints::load(&dir, &e)?;
+            Ok(fs::read(dir.join(&e.file))?)
+        })
+        .await
+        .map_err(bad)?;
+    Ok(([("content-type", "application/octet-stream")], body).into_response())
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QaArgs {
+    paused: Option<bool>,
+    step_ticks: Option<u64>,
+}
+
+/// Replaces the QA world by a freshly loaded checkpoint, advanced by `step_ticks`. The same name
+/// and step count always give the same state, whatever was active before. The slot is written before
+/// the turn passes on, so the last activation that was accepted is the one that stays.
+async fn activate_qa(
+    State(s): State<Arc<App>>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> HttpResult {
+    let args: QaArgs = if body.is_empty() {
+        QaArgs::default()
+    } else {
+        serde_json::from_slice(&body).map_err(bad)?
+    };
+    let step_ticks = args.step_ticks.unwrap_or(0);
+    if args.paused == Some(false) {
+        return Err(bad("the QA world is always paused; use step_ticks to advance it"));
+    }
+    if step_ticks > QA_STEP_MAX {
+        return Err(bad(format!("step_ticks must be at most {QA_STEP_MAX}")));
+    }
+    let entry = checkpoints::list(&s.dir)
+        .map_err(bad)?
+        .into_iter()
+        .find(|e| e.name == name)
+        .ok_or((StatusCode::NOT_FOUND, "unknown checkpoint".into()))?;
+    let state = s.clone();
+    let activated = s.activations.try_run(move |stop| -> Result<Value> {
+        let loaded = checkpoints::load_with_provenance(&state.dir, &entry)?;
+        let mut w = loaded.world;
+        let end = w
+            .tick
+            .checked_add(step_ticks)
+            .ok_or_else(|| anyhow!("tick overflow"))?;
+        jobs::advance(&mut w, end, stop)?;
+        let state_blake3 = w.hash().map_err(anyhow::Error::msg)?;
+        stop.check()?;
+        let mut slot = state.qa.write().map_err(|_| anyhow!("QA slot"))?;
+        let epoch = slot.as_ref().map_or(1, |q| q.view.epoch + 1);
+        let out = json!({
+            "world": QA_WORLD,
+            "name": entry.name,
+            "tick": w.tick,
+            "checkpoint_tick": entry.tick,
+            "paused": true,
+            "state_blake3": state_blake3,
+            "provenance": entry.provenance,
+            "certified": entry.certified,
+            "format_version": loaded.format_version,
+            "load_notes": loaded.provenance_notes
+        });
+        *slot = Some(Arc::new(QaWorld {
+            name: entry.name,
+            state_blake3,
+            view: Arc::new(View::new(w, epoch)),
+        }));
+        Ok(out)
+    });
+    activated
+        .await
+        .ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                "another QA activation is running".to_string(),
+            )
+        })?
+        .map_err(|e| bad(format!("{e:#}")))
+        .map(Json)
 }
 
 async fn point(State(s): State<Arc<App>>, Path((id, tick)): Path<(u32, u64)>) -> HttpResult {
+    if id == QA_WORLD {
+        let sample = Trace::observe(&s.qa_at(tick)?.view);
+        return Ok(Json(json!({"source":"qa","sample":sample})));
+    }
     if let Some(t) = s
         .ring
         .lock()
@@ -150,14 +331,8 @@ async fn point(State(s): State<Arc<App>>, Path((id, tick)): Path<(u32, u64)>) ->
     {
         return Ok(Json(json!({"source":"ram","sample":t})));
     }
-    let state = s.clone();
-    let t = tokio::task::spawn_blocking(move || -> Result<Trace> {
-        let reader = state.reader.lock().map_err(|_| anyhow!("reader mutex"))?;
-        reader.trace(id, tick)
-    })
-    .await
-    .map_err(bad)?
-    .map_err(bad)?;
+    let stored = s.query(move |h| h.stored_trace(id, tick)).await?;
+    let t = or_snapshot(s, id, tick, stored).await?;
     Ok(Json(json!({"source":"disk","sample":t})))
 }
 
@@ -191,36 +366,43 @@ fn patho_snapshot_json(w: &World, include_immune: bool, include_counters: bool) 
 }
 
 async fn inspect(State(s): State<Arc<App>>, Path((id, tick)): Path<(u32, u64)>) -> HttpResult {
-    let w = load_at(s, id, tick).await?;
-    Ok(Json(json!({
-        "tick": w.tick,
-        "hash": w.hash().map_err(bad)?,
-        "frame": w.frame,
-        "time_scales": w.clocks,
-        "life": w.life.metrics(),
-        "patho": patho_snapshot_json(&w, true, false),
-        "pending": w.geo.pending_commits(),
-        "ledger": w.ledger.totals().map(|i| i.to_string())
-    })))
+    at_tick(s, id, tick, |w| {
+        let (hash, life) = match w {
+            Past::Replayed(w) => (w.hash().map_err(anyhow::Error::msg)?, w.life.metrics()),
+            Past::Qa(q) => (q.state_blake3.clone(), q.view.life_metrics().clone()),
+        };
+        Ok(json!({
+            "tick": w.tick,
+            "hash": hash,
+            "frame": w.frame,
+            "time_scales": w.clocks,
+            "life": life,
+            "patho": patho_snapshot_json(w, true, false),
+            "pending": w.geo.pending_commits(),
+            "ledger": w.ledger.totals().map(|i| i.to_string())
+        }))
+    })
+    .await
+    .map(Json)
 }
 
 async fn globe(State(s): State<Arc<App>>, Path((id, tick)): Path<(u32, u64)>) -> HttpResult {
-    let w = load_at(s, id, tick).await?;
-    let sites = (0..w.geo.cell_count())
-        .map(|i| w.geo.site(i, tick))
-        .collect::<Vec<_>>();
-    Ok(Json(json!({"tick": tick, "sites": sites})))
+    at_tick(s, id, tick, move |w| {
+        let sites = (0..w.geo.cell_count())
+            .map(|i| w.geo.site(i, tick))
+            .collect::<Vec<_>>();
+        Ok(json!({"tick": tick, "sites": sites}))
+    })
+    .await
+    .map(Json)
 }
 
 async fn time_lapse(State(s): State<Arc<App>>, Path((id, tick)): Path<(u32, u64)>) -> HttpResult {
-    let state = s.clone();
-    let globe = tokio::task::spawn_blocking(move || -> Result<_> {
-        let reader = state.reader.lock().map_err(|_| anyhow!("reader mutex"))?;
-        reader.globe(id, tick)
-    })
-    .await
-    .map_err(bad)?
-    .map_err(bad)?;
+    let globe = if id == QA_WORLD {
+        Globe::capture(&s.qa_at(tick)?.view)
+    } else {
+        s.query(move |h| h.globe(id, tick)).await?
+    };
     Ok(Json(json!(globe)))
 }
 
@@ -228,35 +410,41 @@ async fn site(
     State(s): State<Arc<App>>,
     Path((id, tick, cell)): Path<(u32, u64, usize)>,
 ) -> HttpResult {
-    let w = load_at(s, id, tick).await?;
-    Ok(Json(json!(w
-        .geo
-        .site(cell, tick)
-        .ok_or_else(|| bad("unknown cell"))?)))
+    if cell >= views::CELLS {
+        return Err(bad("unknown cell"));
+    }
+    at_tick(s, id, tick, move |w| {
+        Ok(json!(w.geo.site(cell, tick).context("unknown cell")?))
+    })
+    .await
+    .map(Json)
 }
 
 async fn drill_core(
     State(s): State<Arc<App>>,
     Path((id, tick, cell)): Path<(u32, u64, usize)>,
 ) -> HttpResult {
-    let w = load_at(s, id, tick).await?;
-    if cell >= w.geo.cell_count() {
+    if cell >= views::CELLS {
         return Err(bad("unknown cell"));
     }
-    let layers = w.geo.drill_core(cell);
-    let site = w.geo.site(cell, tick).ok_or_else(|| bad("unknown cell"))?;
-    let total_ir: i64 = layers.iter().map(|l| i64::from(l.ir_umol)).sum();
-    let fossil_count = layers.iter().filter(|l| l.fossil.is_some()).count();
-    Ok(Json(json!({
-        "world": id,
-        "tick": tick,
-        "cell": cell,
-        "site": site,
-        "layer_count": layers.len(),
-        "total_strata_ir_umol": total_ir,
-        "fossil_count": fossil_count,
-        "layers": layers
-    })))
+    at_tick(s, id, tick, move |w| {
+        let layers = w.geo.drill_core(cell);
+        let site = w.geo.site(cell, tick).context("unknown cell")?;
+        let total_ir: i64 = layers.iter().map(|l| i64::from(l.ir_umol)).sum();
+        let fossil_count = layers.iter().filter(|l| l.fossil.is_some()).count();
+        Ok(json!({
+            "world": id,
+            "tick": tick,
+            "cell": cell,
+            "site": site,
+            "layer_count": layers.len(),
+            "total_strata_ir_umol": total_ir,
+            "fossil_count": fossil_count,
+            "layers": layers
+        }))
+    })
+    .await
+    .map(Json)
 }
 
 #[derive(Deserialize)]
@@ -270,24 +458,15 @@ async fn phylogeny(
     Query(q): Query<PhylogenyQuery>,
 ) -> HttpResult {
     let limit = q.limit.unwrap_or(512).min(4096);
-    let state = s.clone();
-    let rows = tokio::task::spawn_blocking(move || -> Result<_> {
-        let reader = state.reader.lock().map_err(|_| anyhow!("reader mutex"))?;
-        reader.phylogeny(id, limit)
-    })
-    .await
-    .map_err(bad)?
-    .map_err(bad)?;
-    let (live_count, isolated_clades, max_generation) = {
-        let guard = s.worlds.read().map_err(bad)?;
-        if let Some(slot) = guard.get(&id) {
-            let w = slot.lock().map_err(bad)?;
-            let m = w.life.metrics();
-            (m.population, m.isolated_clades, m.max_generation)
-        } else {
-            (0, 0, 0)
-        }
+    let view = s.view(id).ok();
+    let rows = match &view {
+        Some(v) if id == QA_WORLD => v.phylogeny(limit),
+        _ => s.query(move |h| h.phylogeny(id, limit)).await?,
     };
+    let (live_count, isolated_clades, max_generation) = view.map_or((0, 0, 0), |w| {
+        let m = tokio::task::block_in_place(|| w.life_metrics());
+        (m.population, m.isolated_clades, m.max_generation)
+    });
     Ok(Json(json!({
         "world": id,
         "live_population": live_count,
@@ -301,14 +480,7 @@ async fn organism_detail(
     State(s): State<Arc<App>>,
     Path((id, org_id)): Path<(u32, u64)>,
 ) -> HttpResult {
-    let slot = s
-        .worlds
-        .read()
-        .map_err(bad)?
-        .get(&id)
-        .cloned()
-        .ok_or_else(|| bad("unknown world"))?;
-    let w = slot.lock().map_err(bad)?;
+    let w = s.view(id)?;
     let org = w
         .life
         .organisms
@@ -340,24 +512,67 @@ async fn organism_detail(
     })))
 }
 
+/// The fields of `body` and the world they belong to, in one object.
+fn in_world(world: u32, body: impl Serialize) -> HttpResult {
+    let mut out = serde_json::to_value(body).map_err(bad)?;
+    out["world"] = json!(world);
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct OrganismsQuery {
+    cell: Option<usize>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+async fn organism_list(
+    State(s): State<Arc<App>>,
+    Path(id): Path<u32>,
+    Query(q): Query<OrganismsQuery>,
+) -> HttpResult {
+    if q.cell.is_some_and(|c| c >= views::CELLS) {
+        return Err(bad("unknown cell"));
+    }
+    let page = s.view(id)?.organisms(
+        q.cell,
+        q.offset.unwrap_or(0),
+        q.limit.unwrap_or(views::PAGE_DEFAULT),
+    );
+    in_world(id, page)
+}
+
+async fn cell_counts(State(s): State<Arc<App>>, Path(id): Path<u32>) -> HttpResult {
+    in_world(id, s.view(id)?.cell_counts())
+}
+
+/// Accepts a 64-bit value as a number or as decimal text. Browsers round numbers above 2^53.
+fn number_or_text<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value64 {
+        Number(u64),
+        Text(String),
+    }
+    match Value64::deserialize(d)? {
+        Value64::Number(n) => Ok(n),
+        Value64::Text(t) => t.parse().map_err(serde::de::Error::custom),
+    }
+}
+
 #[derive(Deserialize)]
 struct ConfocalArgs {
     world: Option<u32>,
     host_id: Option<u64>,
+    #[serde(deserialize_with = "number_or_text")]
     probe_a: u64,
+    #[serde(deserialize_with = "number_or_text")]
     probe_b: u64,
 }
 
 async fn microscopy_confocal(State(s): State<Arc<App>>, Json(q): Json<ConfocalArgs>) -> HttpResult {
     let wid = q.world.unwrap_or(0);
-    let slot = s
-        .worlds
-        .read()
-        .map_err(bad)?
-        .get(&wid)
-        .cloned()
-        .ok_or_else(|| bad("unknown world"))?;
-    let w = slot.lock().map_err(bad)?;
+    let w = s.view(wid)?;
     let pkt = w.packet(
         Channel::Microscopy,
         wid,
@@ -397,14 +612,7 @@ async fn lab_imagination(State(s): State<Arc<App>>, Json(q): Json<ImaginationArg
         return Err(bad("action_plan length must be 1..=32"));
     }
     let wid = q.world.unwrap_or(0);
-    let slot = s
-        .worlds
-        .read()
-        .map_err(bad)?
-        .get(&wid)
-        .cloned()
-        .ok_or_else(|| bad("unknown world"))?;
-    let w = slot.lock().map_err(bad)?;
+    let w = s.view(wid)?;
     let org = q
         .organism_id
         .and_then(|id| w.life.organisms.iter().find(|o| o.id == id))
@@ -431,7 +639,7 @@ struct CausalQuery {
     baseline: Option<u32>,
 }
 
-fn causal_snapshot(wid: u32, w: &World) -> Value {
+fn causal_snapshot(wid: u32, w: &World, life: &LifeMetrics) -> Value {
     json!({
         "world": wid,
         "tick": w.tick,
@@ -449,7 +657,7 @@ fn causal_snapshot(wid: u32, w: &World) -> Value {
         "ocean_co2": w.ledger.amount(Pool::Ocean, Species::Co2),
         "ocean_np": w.ledger.amount(Pool::Ocean, Species::Np),
         "sediment_ir": w.ledger.amount(Pool::Sediment, Species::Ir),
-        "life": w.life.metrics(),
+        "life": life,
         "patho": patho_snapshot_json(w, false, true),
     })
 }
@@ -457,21 +665,15 @@ fn causal_snapshot(wid: u32, w: &World) -> Value {
 async fn lab_causal(State(s): State<Arc<App>>, Query(q): Query<CausalQuery>) -> HttpResult {
     let wid = q.world.unwrap_or(0);
     let base_id = q.baseline.or_else(|| (wid > 0).then_some(0));
-    let (slot, base_slot) = {
-        let guard = s.worlds.read().map_err(bad)?;
-        let slot = guard.get(&wid).cloned().ok_or_else(|| bad("unknown world"))?;
-        let base_slot = base_id.and_then(|bid| (bid != wid).then(|| guard.get(&bid).cloned()).flatten());
-        (slot, base_slot)
+    let snapshot = |id: u32, v: Arc<View>| {
+        tokio::task::block_in_place(|| causal_snapshot(id, &v, v.life_metrics()))
     };
-    let mut out = {
-        let w = slot.lock().map_err(bad)?;
-        causal_snapshot(wid, &w)
-    };
-    if let (Some(bid), Some(bslot)) = (base_id, base_slot) {
-        let base_snap = {
-            let bw = bslot.lock().map_err(bad)?;
-            causal_snapshot(bid, &bw)
-        };
+    let mut out = snapshot(wid, s.view(wid)?);
+    let base = base_id
+        .filter(|bid| *bid != wid)
+        .and_then(|bid| Some((bid, s.view(bid).ok()?)));
+    if let Some((bid, bw)) = base {
+        let base_snap = snapshot(bid, bw);
         let f = |v: &Value, k: &str| v[k].as_f64().unwrap_or(0.0);
         let i = |v: &Value, k: &str| v[k].as_i64().unwrap_or(0);
         let deltas = json!({
@@ -498,14 +700,64 @@ async fn lab_causal(State(s): State<Arc<App>>, Query(q): Query<CausalQuery>) -> 
     Ok(Json(out))
 }
 
-async fn load_at(s: Arc<App>, id: u32, tick: u64) -> Result<World, (StatusCode, String)> {
-    tokio::task::spawn_blocking(move || -> Result<World> {
-        let reader = s.reader.lock().map_err(|_| anyhow!("reader mutex"))?;
-        reader.restore(id, tick)
+/// State at one committed tick: replayed from history, or the paused QA world.
+enum Past {
+    Replayed(Box<World>),
+    Qa(Arc<QaWorld>),
+}
+
+impl std::ops::Deref for Past {
+    type Target = World;
+    fn deref(&self) -> &World {
+        match self {
+            Self::Replayed(w) => w,
+            Self::Qa(q) => &q.view,
+        }
+    }
+}
+
+/// Evaluates `f` on the state at one committed tick. A replayed world never leaves the thread that
+/// holds the turn, so there is only one in memory, however many requests come and go.
+async fn at_tick<T: Send + 'static>(
+    s: Arc<App>,
+    id: u32,
+    tick: u64,
+    f: impl FnOnce(&Past) -> Result<T> + Send + 'static,
+) -> Result<T, HttpError> {
+    if id == QA_WORLD {
+        let qa = Past::Qa(s.qa_at(tick)?);
+        return tokio::task::spawn_blocking(move || f(&qa))
+            .await
+            .map_err(bad)?
+            .map_err(bad);
+    }
+    // An impossible tick is refused here, not after the replays ahead of it.
+    s.query(move |h| {
+        ensure!(tick <= h.head(id)?, "tick is beyond committed history");
+        Ok(())
     })
-    .await
-    .map_err(bad)?
-    .map_err(bad)
+    .await?;
+    let db = s.db.clone();
+    s.replays
+        .run(move |stop| {
+            let w = History::reader(&db)?.restore_unless(id, tick, stop)?;
+            f(&Past::Replayed(Box::new(w)))
+        })
+        .await
+        .map_err(bad)
+}
+
+/// A tick without a stored trace is the one its world was created at, which has a snapshot.
+async fn or_snapshot(
+    s: Arc<App>,
+    id: u32,
+    tick: u64,
+    stored: Option<Trace>,
+) -> Result<Trace, HttpError> {
+    match stored {
+        Some(t) => Ok(t),
+        None => at_tick(s, id, tick, |w| Ok(Trace::observe(w))).await,
+    }
 }
 
 #[derive(Deserialize)]
@@ -518,6 +770,8 @@ struct Sub {
     organism: Option<u64>,
     probe_a: Option<u64>,
     probe_b: Option<u64>,
+    /// Macro frames only: list organisms around this cell; `start` then counts from there.
+    aoi_cell: Option<u16>,
 }
 
 async fn ws(
@@ -528,15 +782,18 @@ async fn ws(
     let id = q.world.unwrap_or(0);
     let ch = Channel::try_from(q.channel.unwrap_or(1)).map_err(bad)?;
     let use_gns3 = matches!(q.format.as_deref(), Some("gns3") | Some("v2"));
-    let w = s
-        .worlds
-        .read()
-        .map_err(bad)?
-        .get(&id)
-        .cloned()
-        .ok_or_else(|| bad("unknown world"))?;
+    s.view(id)?;
     let start = q.start.unwrap_or(0);
+    let aoi = q.aoi_cell.map(usize::from);
+    if aoi.is_some() && !(use_gns3 && matches!(ch, Channel::Macro)) {
+        return Err(bad("aoi_cell needs channel=2 and format=gns3"));
+    }
+    if aoi.is_some_and(|c| c >= views::CELLS) {
+        return Err(bad("unknown cell"));
+    }
     let count = q.count.unwrap_or(32).min(if use_gns3 { 2562 } else { 256 });
+    // A quarter of the frame shows the cells before the one asked for.
+    let lead = count.min(protocol::wire::MAX_MACRO_ORGS) / 4;
     let organism = q.organism;
     let probe_a = q.probe_a.unwrap_or(protocol::DEFAULT_SURFACE_TAGS[0]);
     let probe_b = q.probe_b.unwrap_or(protocol::DEFAULT_SURFACE_TAGS[1]);
@@ -544,7 +801,7 @@ async fn ws(
         .on_upgrade(move |mut socket| async move {
             let mut interval = tokio::time::interval(Duration::from_millis(200));
             let mut previous = None;
-            let mut sent_meta = false;
+            let mut meta_epoch = None;
             loop {
                 tokio::select! {
                     incoming = socket.recv() => match incoming {
@@ -553,15 +810,18 @@ async fn ws(
                     },
                     _ = interval.tick() => {
                         let frame = {
-                            let Ok(w) = w.lock() else { break };
-                            if previous == Some(w.tick) {
+                            let Ok(w) = s.view(id) else { break };
+                            if previous == Some((w.epoch, w.tick)) {
                                 continue;
                             }
-                            previous = Some(w.tick);
+                            previous = Some((w.epoch, w.tick));
                             if use_gns3 {
-                                let include_meta = !sent_meta;
-                                sent_meta = true;
-                                w.packet(ch, id, start, count, organism, probe_a, probe_b, include_meta).encode()
+                                let include_meta = meta_epoch != Some(w.epoch);
+                                meta_epoch = Some(w.epoch);
+                                let first: usize = aoi
+                                    .map_or(0, |c| w.first_in_cell(c).saturating_sub(lead))
+                                    .saturating_add(start);
+                                w.packet(ch, id, first, count, organism, probe_a, probe_b, include_meta).encode()
                             } else {
                                 Frame {
                                     channel: ch,
@@ -679,12 +939,12 @@ fn validate_world_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn create_fork(db: &mut History, app: &App, args: ForkArgs) -> Result<u32> {
+fn create_fork(db: &mut History, args: ForkArgs, stop: &Stop) -> Result<(u32, World)> {
     validate_world_name(&args.name)?;
     let ids = db.ids()?;
     ensure!(ids.len() < 4, "custom world limit reached");
     let id = ids.iter().map(|r| r.0).max().unwrap_or(0) + 1;
-    let mut w = db.restore(args.world, args.tick)?;
+    let mut w = db.restore_unless(args.world, args.tick, stop)?;
     match args.scenario {
         Scenario::Identical => (),
         Scenario::Impact => w.geo.trigger_impact(w.tick + 1),
@@ -706,14 +966,10 @@ fn create_fork(db: &mut History, app: &App, args: ForkArgs) -> Result<u32> {
         "custom state exceeds checkpoint budget"
     );
     db.create(id, &args.name, &w)?;
-    app.worlds
-        .write()
-        .map_err(|_| anyhow!("world registry"))?
-        .insert(id, Arc::new(Mutex::new(w)));
-    Ok(id)
+    Ok((id, w))
 }
 
-fn create_world_cmd(db: &mut History, app: &App, args: CreateWorldArgs) -> Result<u32> {
+fn create_world_cmd(db: &mut History, args: CreateWorldArgs) -> Result<(u32, World)> {
     validate_world_name(&args.name)?;
     let ids = db.ids()?;
     ensure!(ids.len() < 4, "custom world limit reached");
@@ -728,11 +984,7 @@ fn create_world_cmd(db: &mut History, app: &App, args: CreateWorldArgs) -> Resul
         "custom state exceeds checkpoint budget"
     );
     db.create(id, &args.name, &w)?;
-    app.worlds
-        .write()
-        .map_err(|_| anyhow!("world registry"))?
-        .insert(id, Arc::new(Mutex::new(w)));
-    Ok(id)
+    Ok((id, w))
 }
 
 #[derive(Deserialize)]
@@ -750,10 +1002,11 @@ async fn replay(
     if !q.rate.is_finite() || !(0.05..=1.0).contains(&q.rate) {
         return Err(bad("playback rate outside 0.05 to 1"));
     }
-    {
-        let reader = s.reader.lock().map_err(bad)?;
-        reader.trace(q.world, q.from).map_err(bad)?;
+    if q.world == QA_WORLD {
+        return Err(bad("the QA world has no history to play back"));
     }
+    let stored = s.query(move |h| h.stored_trace(q.world, q.from)).await?;
+    or_snapshot(s.clone(), q.world, q.from, stored).await?;
     let ticks_s = if s.rate == 0 { 512 } else { s.rate };
     Ok(upgrade
         .on_upgrade(move |mut socket| async move {
@@ -772,19 +1025,20 @@ async fn replay(
                         if last == Some(tick) {
                             continue;
                         }
-                        let state = s.clone();
-                        let res = tokio::task::spawn_blocking(move || -> Result<(Trace, Trace, u64)> {
-                            let h = state.reader.lock().map_err(|_| anyhow!("reader mutex"))?;
+                        let res = s.query(move |h| {
                             let head = h.head(q.world)?;
                             let t = tick.min(head);
+                            let next = t.saturating_add(1).min(head);
                             Ok((
-                                h.trace(q.world, t)?,
-                                h.trace(q.world, t.saturating_add(1).min(head))?,
+                                (t, h.stored_trace(q.world, t)?),
+                                (next, h.stored_trace(q.world, next)?),
                                 head,
                             ))
                         })
                         .await;
-                        let Ok(Ok((a, b, head))) = res else { break };
+                        let Ok(((t, a), (next, b), head)) = res else { break };
+                        let Ok(a) = or_snapshot(s.clone(), q.world, t, a).await else { break };
+                        let Ok(b) = or_snapshot(s.clone(), q.world, next, b).await else { break };
                         if last == Some(a.tick) {
                             continue;
                         }
@@ -864,16 +1118,15 @@ async fn ancestry(State(s): State<Arc<App>>, Query(q): Query<AssayQuery>) -> Htt
     {
         return Err(bad("assay tick range outside lab budget"));
     }
-    let result = tokio::task::spawn_blocking(move || -> Result<Value> {
-        let h = History::reader(&s.db)?;
-        let old = h.restore(q.world, q.ancestor_tick)?;
-        let current = h.restore(q.world, q.present_tick)?;
-        world_server::ancestry::assay_selected(&old, &current, q.steps, q.ancestor_id, q.present_id)
-    })
-    .await
-    .map_err(bad)?
-    .map_err(bad)?;
-    Ok(Json(result))
+    let db = s.db.clone();
+    let assay = s.assays.run(move |stop| {
+        let h = History::reader(&db)?;
+        let old = h.restore_unless(q.world, q.ancestor_tick, stop)?;
+        let current = h.restore_unless(q.world, q.present_tick, stop)?;
+        let ids = (q.ancestor_id, q.present_id);
+        world_server::ancestry::assay_selected(&old, &current, q.steps, ids.0, ids.1, stop)
+    });
+    assay.await.map_err(bad).map(Json)
 }
 
 #[cfg(windows)]
@@ -945,24 +1198,106 @@ fn prewarm_runtime(sample_world: &World) {
     let mut warm = sample_world.clone();
     let _ = warm.step();
     let _ = pack(&warm);
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    unsafe {
-        libc::malloc_trim(0);
+    jobs::release_memory();
+}
+
+/// A world owned by the simulation thread, and the slot where its copies are published.
+struct Live {
+    id: u32,
+    world: World,
+    slot: Arc<Slot>,
+    stopped: bool,
+}
+
+/// Advances a world by `n` ticks. A panic inside a tick is reported like any other tick failure.
+fn step_batch(id: u32, w: &mut World, n: u64, panic_at: Option<u64>) -> Option<Vec<Trace>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut batch = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            if id == 1 && panic_at == Some(w.tick + 1) {
+                panic!("requested quarantine fixture")
+            }
+            w.step().ok()?;
+            batch.push(Trace::observe(w));
+        }
+        Some(batch)
+    }))
+    .ok()
+    .flatten()
+}
+
+fn admin(command: AdminCommand, s: &App, db: &mut History, worlds: &mut Vec<Live>, stop: &Stop) {
+    let mut add = |made: Result<(u32, World)>| -> Result<u32, String> {
+        let (id, mut world) = made.map_err(|e| e.to_string())?;
+        let slot = Arc::new(Slot::new(&mut world));
+        s.worlds
+            .write()
+            .map_err(|_| "world registry".to_string())?
+            .insert(id, slot.clone());
+        worlds.push(Live {
+            id,
+            world,
+            slot,
+            stopped: false,
+        });
+        Ok(id)
+    };
+    match command {
+        AdminCommand::Fork { args, reply } => {
+            let _ = reply.send(add(create_fork(db, args, stop)));
+        }
+        AdminCommand::CreateWorld { args, reply } => {
+            let _ = reply.send(add(create_world_cmd(db, args)));
+        }
+        AdminCommand::Probe { args, reply } => {
+            let result = (|| -> Result<Value> {
+                let live = worlds
+                    .iter_mut()
+                    .find(|l| l.id == args.world)
+                    .ok_or_else(|| anyhow!("unknown world"))?;
+                live.world
+                    .apply_physical_probe(args.cell, args.kind, args.magnitude)
+                    .map_err(anyhow::Error::msg)?;
+                live.world.audit().map_err(anyhow::Error::msg)?;
+                live.slot.publish(&mut live.world);
+                Ok(json!({
+                    "world": args.world,
+                    "tick": live.world.tick,
+                    "cell": args.cell,
+                    "kind": args.kind,
+                    "applied": true
+                }))
+            })();
+            let _ = reply.send(result.map_err(|e| e.to_string()));
+        }
     }
 }
 
+/// Ticks of the next batch, when the last ones took `per_tick` each and `commits` to store.
+fn batch_ticks(per_tick: Duration, commits: Duration, rate: u64) -> u64 {
+    let round = ROUND_TIME.max(commits * COMMIT_SPACING).as_nanos();
+    let by_speed = round / per_tick.as_nanos().max(1);
+    let by_rate = match rate {
+        0 => u128::from(BATCH_TICKS),
+        r => round * u128::from(r) / 1_000_000_000,
+    };
+    by_speed.min(by_rate).clamp(1, BATCH_TICKS.into()) as u64
+}
+
+/// The only thread that steps worlds and writes history. Readers never lock a world: they see the
+/// copies published here, always after the batch that ends at that tick was committed.
 fn pump(
     a: Args,
     s: Arc<App>,
     halt: Arc<AtomicBool>,
-    quarantined: Vec<u32>,
+    mut worlds: Vec<Live>,
     requests: mpsc::Receiver<AdminCommand>,
     mut db: History,
 ) -> Result<()> {
-    let mut stopped = quarantined;
     let mut last_mem = Instant::now();
     let mut deadline = Instant::now();
     let mut ticks_since_trim = 0u64;
+    let mut batch = 1;
     // 90% of configured MiB budget (1 MiB = 1,048,576 bytes -> 0.9 * 1,048,576 = 943,718).
     let watchdog_bytes = a.mem_budget.saturating_mul(943_718);
 
@@ -970,103 +1305,62 @@ fn pump(
         if halt.load(Ordering::Acquire) {
             break;
         }
-        let mut advanced = 0;
-        while let Ok(request) = requests.try_recv() {
-            match request {
-                AdminCommand::Fork { args, reply } => {
-                    let result = create_fork(&mut db, &s, args);
-                    let _ = reply.send(result.map_err(|e| e.to_string()));
-                }
-                AdminCommand::CreateWorld { args, reply } => {
-                    let result = create_world_cmd(&mut db, &s, args);
-                    let _ = reply.send(result.map_err(|e| e.to_string()));
-                }
-                AdminCommand::Probe { args, reply } => {
-                    let res = (|| -> Result<Value> {
-                        let slot = s
-                            .worlds
-                            .read()
-                            .map_err(|_| anyhow!("world registry"))?
-                            .get(&args.world)
-                            .cloned()
-                            .ok_or_else(|| anyhow!("unknown world"))?;
-                        let mut w = slot.lock().map_err(|_| anyhow!("world mutex"))?;
-                        w.apply_physical_probe(args.cell, args.kind, args.magnitude)
-                            .map_err(anyhow::Error::msg)?;
-                        w.audit().map_err(anyhow::Error::msg)?;
-                        Ok(json!({
-                            "world": args.world,
-                            "tick": w.tick,
-                            "cell": args.cell,
-                            "kind": args.kind,
-                            "applied": true
-                        }))
-                    })();
-                    let _ = reply.send(res.map_err(|e| e.to_string()));
-                }
-            }
+        while let Ok(command) = requests.try_recv() {
+            admin(command, &s, &mut db, &mut worlds, &Stop::on(&halt));
         }
-        let slots = s
-            .worlds
-            .read()
-            .map_err(|_| anyhow!("world registry"))?
-            .clone();
-        for (id, slot) in slots {
-            if stopped.contains(&id) {
-                continue;
-            }
-            let mut w = slot.lock().map_err(|_| anyhow!("world mutex poisoned"))?;
-            let n = 64.min(a.until_tick.unwrap_or(u64::MAX).saturating_sub(w.tick));
+        let mut advanced = 0;
+        let round = Instant::now();
+        let mut commits = Duration::ZERO;
+        let count = worlds.len() as u32;
+        for live in worlds.iter_mut().filter(|l| !l.stopped) {
+            let (id, w) = (live.id, &mut live.world);
+            // Whatever its size, a batch ends at the next multiple of 64, so that snapshots and
+            // globe frames are stored at the same ticks on every machine.
+            let n = batch
+                .min(BATCH_TICKS - w.tick % BATCH_TICKS)
+                .min(a.until_tick.unwrap_or(u64::MAX).saturating_sub(w.tick));
             if n == 0 {
                 continue;
             }
-            let span =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Vec<Trace>> {
-                    let mut batch = Vec::with_capacity(n as usize);
-                    for _ in 0..n {
-                        if id == 1 && a.panic_custom_at == Some(w.tick + 1) {
-                            panic!("requested quarantine fixture")
-                        }
-                        w.step().map_err(anyhow::Error::msg)?;
-                        batch.push(Trace::observe(&w));
-                    }
-                    Ok(batch)
-                }));
-            let batch = match span {
-                Ok(Ok(b)) => b,
-                _ if id > 0 => {
-                    db.quarantine(id, "custom tick failure")?;
-                    *w = db.restore(id, db.head(id)?)?;
-                    stopped.push(id);
-                    continue;
-                }
-                _ => return Err(anyhow!("canonical tick failure at {}", w.tick)),
+            let Some(traces) = step_batch(id, w, n, a.panic_custom_at) else {
+                ensure!(id > 0, "canonical tick failure at {}", w.tick);
+                db.quarantine(id, "custom tick failure")?;
+                *w = db.restore(id, db.head(id)?)?;
+                live.stopped = true;
+                live.slot.publish(w);
+                continue;
             };
-            let checkpoint =
-                w.tick % 8192 < n || batch.iter().any(|b| b.tick % protocol::YEAR == 0);
-            db.commit(id, &w, &batch, checkpoint)?;
-            let mut rings = s.ring.lock().map_err(|_| anyhow!("ring mutex"))?;
-            let ring = rings
-                .entry(id)
-                .or_insert_with(|| VecDeque::with_capacity(4096));
-            for f in batch {
-                if ring.len() >= 4096 {
-                    ring.pop_front();
+            let checkpoint = w.tick % SNAPSHOT_TICKS == 0;
+            let start = Instant::now();
+            db.commit(id, w, &traces, checkpoint)?;
+            if !checkpoint {
+                commits += start.elapsed();
+            }
+            {
+                let mut rings = s.ring.lock().map_err(|_| anyhow!("ring mutex"))?;
+                let ring = rings
+                    .entry(id)
+                    .or_insert_with(|| VecDeque::with_capacity(4096));
+                for f in traces {
+                    if ring.len() >= 4096 {
+                        ring.pop_front();
+                    }
+                    ring.push_back(f);
                 }
-                ring.push_back(f);
+            }
+            if live.slot.due(count) {
+                live.slot.publish(w);
             }
             advanced = advanced.max(n);
         }
         if advanced == 0 {
             break;
         }
+        batch = batch_ticks(round.elapsed() / advanced as u32, commits, a.ticks_per_second);
         ticks_since_trim += advanced;
-        if ticks_since_trim >= 8192 {
+        if ticks_since_trim >= SNAPSHOT_TICKS {
             ticks_since_trim = 0;
-            #[cfg(all(target_os = "linux", target_env = "gnu"))]
-            unsafe {
-                libc::malloc_trim(0);
-            }
+            jobs::release_memory();
         }
         if last_mem.elapsed() >= Duration::from_secs(1) {
             let current_rss = rss();
@@ -1089,16 +1383,33 @@ fn pump(
     Ok(())
 }
 
+/// World 0 of a new database.
+fn first_world(a: &Args) -> Result<World> {
+    let Some(p) = &a.bootstrap else {
+        return World::new(CANONICAL_SEED).map_err(anyhow::Error::msg);
+    };
+    fs::read(p)
+        .map_err(anyhow::Error::from)
+        .and_then(|b| unpack(&b))
+        .with_context(|| format!("--bootstrap {}", p.display()))
+}
+
 fn main() -> Result<()> {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         libc::mallopt(libc::M_ARENA_MAX, 2);
         libc::mallopt(libc::M_MMAP_THRESHOLD, 131_072);
     }
-    run()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run());
+    // Dropping the runtime would wait for background work however long it takes.
+    runtime.shutdown_timeout(END_TIME);
+    result
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn run() -> Result<()> {
     let a = Args::parse();
     let (max_forks, max_mem_mb) = match a.scale_tier.as_str() {
@@ -1147,19 +1458,28 @@ async fn run() -> Result<()> {
         );
         return Ok(());
     }
+    let web = a.static_dir.as_deref().map(StaticDir::new).transpose()?;
     if let Some(p) = a.db.parent() {
         if !p.as_os_str().is_empty() {
             fs::create_dir_all(p)?;
         }
     }
+    // Loaded before the database exists, so that a bad checkpoint does not leave an empty file.
+    let first = if a.db.exists() {
+        None
+    } else {
+        Some(first_world(&a)?)
+    };
     let mut db = History::open(&a.db)?;
     if db.ids()?.is_empty() {
-        let w = if let Some(p) = &a.bootstrap {
-            unpack(&fs::read(p)?)?
-        } else {
-            World::new(CANONICAL_SEED).map_err(anyhow::Error::msg)?
-        };
+        let w = first.map_or_else(|| first_world(&a), Ok)?;
         db.create(0, "canonical", &w)?;
+    } else if a.bootstrap.is_some() {
+        eprintln!(
+            "[world-server] resuming {} at tick {}; --bootstrap is only read for a new database",
+            a.db.display(),
+            db.head(0)?
+        );
     }
     let original = db.restore(0, db.head(0)?)?;
     for id in 1..=a.forks {
@@ -1183,45 +1503,56 @@ async fn run() -> Result<()> {
         };
         db.create(id, name, &w)?;
     }
-    let mut worlds = BTreeMap::new();
+    let mut worlds = vec![];
+    let mut slots = BTreeMap::new();
     let mut rings = BTreeMap::new();
-    let mut quarantine = vec![];
     for (id, _, head, error) in db.ids()? {
-        if error.is_some() {
-            quarantine.push(id);
-        }
-        worlds.insert(id, Arc::new(Mutex::new(db.restore(id, head)?)));
+        let mut world = db.restore(id, head)?;
+        let slot = Arc::new(Slot::new(&mut world));
+        slots.insert(id, slot.clone());
         rings.insert(id, VecDeque::with_capacity(4096));
+        worlds.push(Live {
+            id,
+            world,
+            slot,
+            stopped: error.is_some(),
+        });
     }
 
     // Pre-warm worker pool, priority-flood scratch memory, and compressor arenas before HTTP ready.
     prewarm_runtime(&original);
 
-    let reader = History::reader(&a.db)?;
     let (requests, incoming) = mpsc::sync_channel(8);
+    let halt = Arc::new(AtomicBool::new(false));
     let state = Arc::new(App {
         requests,
         rate: a.ticks_per_second,
         scale_tier: a.scale_tier.clone(),
         db: a.db.clone(),
         dir: a.checkpoints.clone(),
-        reader: Mutex::new(reader),
-        worlds: RwLock::new(worlds),
+        worlds: RwLock::new(slots),
+        qa: RwLock::new(None),
+        activations: Gate::new(&halt),
+        replays: Gate::new(&halt),
+        assays: Gate::new(&halt),
+        downloads: Gate::new(&halt),
         ring: Mutex::new(rings),
         last_probe: Mutex::new(Instant::now() - Duration::from_secs(1)),
     });
-    let halt = Arc::new(AtomicBool::new(false));
     let (ended, rx) = tokio::sync::oneshot::channel();
-    let app = Router::new()
+    let mut app = Router::new()
         .route("/api/health", get(health))
         .route("/api/qa/checkpoints", get(catalog))
         .route("/api/qa/checkpoints/{name}", get(checkpoint))
+        .route("/api/qa/activate/{name}", post(activate_qa))
         .route("/api/history/{world}/{tick}", get(inspect))
         .route("/api/globe/{world}/{tick}", get(globe))
         .route("/api/site/{world}/{tick}/{cell}", get(site))
         .route("/api/drill/{world}/{tick}/{cell}", get(drill_core))
         .route("/api/phylogeny/{world}", get(phylogeny))
         .route("/api/organism/{world}/{id}", get(organism_detail))
+        .route("/api/organisms/{world}", get(organism_list))
+        .route("/api/cells/{world}", get(cell_counts))
         .route("/api/slowmo/{world}/{tick}", get(point))
         .route("/api/timeline/{world}/{tick}", get(time_lapse))
         .route("/api/forks", post(fork))
@@ -1234,23 +1565,36 @@ async fn run() -> Result<()> {
         .route("/ws/replay", get(replay))
         .route("/ws", get(ws))
         .with_state(state.clone());
+    if let Some(web) = web {
+        app = app.fallback_service(get(static_file).with_state(Arc::new(web)));
+    }
     let listener = tokio::net::TcpListener::bind(a.bind).await?;
     println!("Listening on {}", listener.local_addr()?);
     let stop = halt.clone();
     let worker = std::thread::spawn(move || {
-        let result = pump(a, state, stop, quarantine, incoming, db);
+        let result = pump(a, state, stop, worlds, incoming, db);
+        if let Err(e) = &result {
+            eprintln!("[world-server] simulation stopped: {e:#}");
+        }
         let _ = ended.send(());
         result
     });
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => (),
-                _ = rx => ()
-            }
-            halt.store(true, Ordering::Release);
-        })
-        .await?;
+    let (closing, closed) = tokio::sync::oneshot::channel();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => (),
+            _ = rx => ()
+        }
+        halt.store(true, Ordering::Release);
+        let _ = closing.send(());
+    });
+    tokio::select! {
+        r = server => r?,
+        _ = async {
+            let _ = closed.await;
+            tokio::time::sleep(CLOSE_TIME).await;
+        } => ()
+    }
     worker
         .join()
         .map_err(|_| anyhow!("simulation thread panicked"))??;
@@ -1260,6 +1604,20 @@ async fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batches_follow_the_tick_time_and_the_rate_limit() {
+        let ms = Duration::from_millis;
+        let none = Duration::ZERO;
+        assert_eq!(batch_ticks(ms(400), none, 512), 1);
+        assert_eq!(batch_ticks(ms(20), none, 512), 6);
+        assert_eq!(batch_ticks(none, none, 0), BATCH_TICKS);
+        assert_eq!(batch_ticks(none, none, 512), BATCH_TICKS);
+        assert_eq!(batch_ticks(none, none, 1), 1);
+        // Slow commits are spread over more ticks, never over more than one full batch.
+        assert_eq!(batch_ticks(ms(20), ms(30), 0), 30);
+        assert_eq!(batch_ticks(ms(20), ms(3000), 0), BATCH_TICKS);
+    }
 
     #[test]
     fn causal_snapshot_reports_live_prevalence_and_dormant_spores_separately() {
@@ -1333,7 +1691,7 @@ mod tests {
         assert_eq!(expected.dormant_infected, 3);
         assert_eq!(w.patho.infected_host_count(), 4);
 
-        let snap = causal_snapshot(0, &w);
+        let snap = causal_snapshot(0, &w, &w.life.metrics());
         let insp_patho = patho_snapshot_json(&w, true, false);
         for p in [&snap["patho"], &insp_patho] {
             assert_eq!(p["infected_hosts"].as_u64(), Some(expected.live_infected as u64));
