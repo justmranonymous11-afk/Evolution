@@ -83,7 +83,7 @@ void main() {
     grain += rugged * 0.34;
   }
   if (uLamp.z > 0.5 && px < 0.06) {
-    vec4 seen = 1.0 - smoothstep(vec4(0.03, 0.0035, 0.0009, 0.00022), vec4(0.06, 0.010, 0.0028, 0.0007), vec4(px));
+    vec4 seen = 1.0 - smoothstep(vec4(0.03, 0.0060, 0.0014, 0.00034), vec4(0.06, 0.018, 0.0045, 0.0012), vec4(px));
     vec3 g = vec3(0.0);
     g += relief(p / 2.9, 0, 0.006) * seen.x * 1.2;
     if (seen.y > 0.0) {
@@ -97,13 +97,13 @@ void main() {
       vec3 q = p / 0.098 + 0.37;
       g += relief(q, 1, 0.010) * seen.z * 0.62;
       float bead = texture(uNoise, q).g;
-      grain += (bead - 0.5) * 0.26 * seen.z;
+      grain += (bead - 0.5) * 0.34 * seen.z;
     }
     if (seen.w > 0.0) {
       vec3 q = p / 0.019 + 0.71;
       g += relief(q, 1, 0.012) * seen.w * 0.55;
       float bead = texture(uNoise, q).g;
-      grain += (bead - 0.5) * 0.34 * seen.w;
+      grain += (bead - 0.5) * 0.42 * seen.w;
       // Shell and dark mineral grit among the sand.
       speck += (smoothstep(0.93, 0.98, bead) - 0.7 * smoothstep(0.06, 0.02, bead)) * 0.55 * seen.w;
     }
