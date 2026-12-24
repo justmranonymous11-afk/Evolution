@@ -135,7 +135,7 @@ export class OrganismCard {
     r.set('Side branches per node', branching.toFixed(2))
     if (d.patho) {
       const hits = d.patho.infections.filter((i) => i !== null).length
-      r.set('Virus infections', hits === 0 ? 'none' : String(hits))
+      r.set('Infections', hits === 0 ? 'none' : String(hits))
     }
     this.status.textContent = `Server record at tick ${count(d.tick)}`
   }

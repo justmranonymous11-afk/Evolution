@@ -38,6 +38,8 @@ export function carryHeading(from: V3, heading: number, to: V3): number {
 
 export class Navigator {
   view: View
+  /** How often a hand has moved the view. */
+  touches = 0
   private goal: View
   private lift = 0.01
   /** Tilt added by hand or by a flight on top of `naturalTilt`. */
@@ -104,6 +106,7 @@ export class Navigator {
   }
 
   private takeOver(): void {
+    this.touches++
     if (!this.flight) return
     this.flight = null
     this.goal = { ...this.view, shift: this.goal.shift }

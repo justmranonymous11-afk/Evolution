@@ -51,6 +51,8 @@ export class Observatory {
   private readonly terrain: Terrain
   private windowStart = 0
   private newWindow = false
+  /** A visit framed from the last count, until live organisms confirm it. */
+  private arriving: { cell: number; atOnce: boolean; touches: number } | null = null
   private aimedCell = -1
   private lastFrameAt = 0
   private lastCensusAt = 0
@@ -139,6 +141,7 @@ export class Observatory {
       this.newWindow = false
     }
     this.world.accept(update, now)
+    if (update.kind === 'life') this.arrive()
     this.lastFrameAt = now
     this.wake()
   }
@@ -254,6 +257,7 @@ export class Observatory {
 
   /** `at once` skips the flight. */
   private move(to: View, atOnce: boolean, target: (() => V3 | null) | null = null): void {
+    this.arriving = null
     if (atOnce) {
       this.nav?.jumpTo(to, target)
       this.renderer.cut()
@@ -271,11 +275,30 @@ export class Observatory {
 
   /** The liveliest patch of the bed in `cell`. */
   visit(cell: number, atOnce = false): void {
-    const scene = this.census?.cells.get(cell)
-    if (!scene || !this.world.surface) return
+    const counted = this.census?.cells.get(cell)
+    if (!counted || !this.world.surface || !this.nav) return
     this.deselect()
     this.aim(cell)
-    this.move(frameScene(this.world.surface, scene, { subsolar: this.subsolar(), seaLevelM: this.seaLevel() }), atOnce)
+    const live = this.newWindow ? null : this.liveCell(cell)
+    this.move(frameScene(this.world.surface, live ?? counted, { subsolar: this.subsolar(), seaLevelM: this.seaLevel() }), atOnce)
+    if (!live) this.arriving = { cell, atOnce, touches: this.nav.touches }
+  }
+
+  /** The organisms of `cell` in the newest frame. */
+  private liveCell(cell: number): CellCensus | null {
+    const creatures = [...(this.world.life.newest?.creatures.values() ?? [])].filter((c) => c.cell === cell)
+    return creatures.length > 0 ? { cell, offset: 0, creatures } : null
+  }
+
+  /** Aim again once live organisms arrive: those of the count may have moved on. */
+  private arrive(): void {
+    const { arriving, nav } = this
+    const { surface } = this.world
+    if (!arriving || !nav || !surface) return
+    this.arriving = null
+    const live = this.liveCell(arriving.cell)
+    if (!live || nav.touches !== arriving.touches) return
+    this.move(frameScene(surface, live, { subsolar: this.subsolar(), seaLevelM: this.seaLevel() }), arriving.atOnce)
   }
 
   select(id: bigint, atOnce = false): boolean {
