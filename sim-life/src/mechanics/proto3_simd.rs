@@ -8138,7 +8138,14 @@ macro_rules! define_proto3_backend {
                                 || !aud.act_work_net_j[l].is_finite()
                                 || !aud.substep_work_pos_j[l].is_finite()
                                 || !aud.substep_work_net_j[l].is_finite();
-                            if nf || (enforce_budget && aw > aud.budget_j[l]) {
+                            // The scalar solver adds the same terms in another order. It decides
+                            // alone for a wide body whose work is that close to its budget.
+                            let cap = if WIDE_BODIES {
+                                aud.budget_j[l] * (1.0 - 1e-9)
+                            } else {
+                                aud.budget_j[l]
+                            };
+                            if nf || (enforce_budget && aw > cap) {
                                 return unsafe { $exit_vzu(Err(BatchFail::BudgetExceed)) };
                             }
                         }

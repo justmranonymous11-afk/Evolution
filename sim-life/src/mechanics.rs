@@ -7975,17 +7975,83 @@ struct ProbeSwim {
     turned: f64,
 }
 
-/// What all swims of one calibration share.
+/// What all swims of one calibration share: the resting body and endless still water.
 struct ProbeCourse<'a> {
     g: &'a Graph,
     n: usize,
+    swim_pitched: bool,
     inv_mt: f64,
-    mass: &'a [f64],
-    env: &'a StepEnv,
+    pos: Vec<[f64; 3]>,
+    radii: Vec<f64>,
+    mass: Vec<f64>,
+    lengths: Vec<f64>,
+    env: StepEnv,
 }
 
-impl ProbeCourse<'_> {
+impl<'a> ProbeCourse<'a> {
     const DRIVE: f64 = 0.85;
+
+    fn new(g: &'a Graph, n: usize, swim_pitched: bool, cache: &MechanicsCache) -> Self {
+        let hot = &cache.hot_nodes_slice()[..n];
+        let cold = &cache.cold_nodes_slice()[..n];
+        Self {
+            g,
+            n,
+            swim_pitched,
+            inv_mt: cache.inv_total_mass,
+            pos: g.nodes[..n].iter().map(|nd| swim_frame_vec(nd.rest, swim_pitched)).collect(),
+            radii: cold.iter().map(|c| c.r0).collect(),
+            mass: hot.iter().map(|h| h.mi).collect(),
+            lengths: cold.iter().map(|c| c.rest_len).collect(),
+            env: StepEnv {
+                water: MediumProps::water(),
+                air: MediumProps::vacuum(),
+                sea_level_m: 1e6,
+                ground_z_m: -1e6,
+                ground_mu: 0.0,
+                gravity_ms2: 0.0,
+                current: [0.0; 3],
+                wind: [0.0; 3],
+            },
+        }
+    }
+
+    /// The body at the start of a swim, with the calibration that `cache` holds so far.
+    fn body_at_rest(&self, cache: &MechanicsCache) -> Mechanics {
+        let mut body = Mechanics {
+            pos: self.pos.clone(),
+            velocity: vec![[0.0; 3]; self.n],
+            mass: self.mass.clone(),
+            radii: self.radii.clone(),
+            lengths: self.lengths.clone(),
+            rest_volumes: Vec::new(),
+            last_contact_normal_n: 0.0,
+            last_buoyancy_n: 0.0,
+            swim_pitched: self.swim_pitched,
+            cached_rot: None,
+            cosserat: None,
+            substep_guard_entries: 0,
+            substep_clamp_count: 0,
+            substep_nonfinite_recoveries: 0,
+            hd_runtime_fallbacks: 0,
+            cache: Some(Box::new(cache.clone())),
+            actuator_energy: None,
+            dispatch_fast: DispatchFastCache::default(),
+        };
+        if cache.geom.needs_cosserat_3d {
+            if let Some(cg) = cache.geom.cosserat_geom.as_deref() {
+                let id_rot = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+                ensure_cosserat_state_with(&mut body.cosserat, cg, &body.pos, &id_rot);
+            }
+        }
+        if let Some(lc) = body.cache.as_deref_mut() {
+            lc.yaw_valid = false;
+            lc.last_cy = 1.0;
+            lc.last_sy = 0.0;
+            lc.set_last_yaw(Some(0.0));
+        }
+        body
+    }
 
     fn com(&self, pos: &[[f64; 3]]) -> [f64; 3] {
         let mut c = [0.0; 3];
@@ -7998,30 +8064,15 @@ impl ProbeCourse<'_> {
     }
 
     /// Swims `rest` for `ticks` ticks once per `(turn, initial phase)`; returns the travel and turn
-    /// of each. Up to four swims advance together.
+    /// of each. Up to four swims advance together, more than four one by one.
     fn swim<const K: usize>(
         &self,
         rest: &Mechanics,
         ticks: usize,
         lanes: [(f64, f64); K],
     ) -> [([f64; 2], f64); K] {
-        let mut swims: Vec<ProbeSwim> = (0..K.max(4))
-            .map(|k| {
-                let (turn, phase) = lanes[k % K];
-                let mut cpg = crate::brain::SegmentCpg::default();
-                cpg.phase = phase;
-                ProbeSwim {
-                    body: rest.clone(),
-                    cpg,
-                    turn,
-                    com: self.com(&rest.pos),
-                    rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-                    prev_yaw: None,
-                    travel: [0.0; 2],
-                    turned: 0.0,
-                }
-            })
-            .collect();
+        let mut swims: Vec<ProbeSwim> =
+            (0..K.max(4)).map(|k| self.at_start(rest, lanes[k % K])).collect();
         let mut batched = K <= 4;
         for step in 0..ticks {
             for s in swims.iter_mut() {
@@ -8041,6 +8092,21 @@ impl ProbeCourse<'_> {
         std::array::from_fn(|k| (swims[k].travel, swims[k].turned))
     }
 
+    fn at_start(&self, rest: &Mechanics, (turn, phase): (f64, f64)) -> ProbeSwim {
+        let mut cpg = crate::brain::SegmentCpg::default();
+        cpg.phase = phase;
+        ProbeSwim {
+            body: rest.clone(),
+            cpg,
+            turn,
+            com: self.com(&rest.pos),
+            rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            prev_yaw: None,
+            travel: [0.0; 2],
+            turned: 0.0,
+        }
+    }
+
     fn step_alone(&self, s: &mut ProbeSwim) {
         let n = self.n;
         let mut acts = [0.0f64; MAX_NODES];
@@ -8052,7 +8118,7 @@ impl ProbeCourse<'_> {
         }
         s.body.update_hinges(n, &acts[..n], s.turn);
         let has_webs = s.body.cache.as_deref().unwrap().geom.n_webs > 0;
-        s.body.dispatch_pelagic(n, has_webs, false, false, &acts[..n], self.env);
+        s.body.dispatch_pelagic(n, has_webs, false, false, &acts[..n], &self.env);
     }
 
     /// One tick of four swims in the 4-wide solver; `false` leaves them for [`Self::step_alone`].
@@ -8076,7 +8142,7 @@ impl ProbeCourse<'_> {
             let lc = s.body.cache.as_deref().unwrap();
             *f = (lc.last_cy, lc.last_sy, lc.last_rot);
         }
-        let (g, env) = (self.g, self.env);
+        let (g, env) = (self.g, &self.env);
         let stepped = SCRATCH.with(|cell| {
             let mut cell = cell.borrow_mut();
             let scratch = cell.get_or_insert_with(QuadAvx2Scratch::new_boxed);
@@ -8251,74 +8317,13 @@ fn calibrate_intrinsic_axes(
             return;
         }
     }
-    let still_env = StepEnv {
-        water: MediumProps::water(),
-        air: MediumProps::vacuum(),
-        sea_level_m: 1e6,
-        ground_z_m: -1e6,
-        ground_mu: 0.0,
-        gravity_ms2: 0.0,
-        current: [0.0; 3],
-        wind: [0.0; 3],
-    };
-    let mut rest_pos = Vec::with_capacity(n);
-    let mut rest_radii = Vec::with_capacity(n);
-    let mut rest_mass = Vec::with_capacity(n);
-    let mut rest_lengths = Vec::with_capacity(n);
-    {
-        let hot = cache.hot_nodes_slice();
-        let cold = cache.cold_nodes_slice();
-        for i in 0..n {
-            rest_pos.push(swim_frame_vec(g.nodes[i].rest, swim_pitched));
-            rest_radii.push(cold[i].r0);
-            rest_mass.push(hot[i].mi);
-            rest_lengths.push(cold[i].rest_len);
-        }
-    }
-    let inv_mt = cache.inv_total_mass;
-
-    let course = ProbeCourse { g, n, inv_mt, mass: &rest_mass, env: &still_env };
-    let start = |probe_cache: &MechanicsCache| -> Mechanics {
-        let mut body = Mechanics {
-            pos: rest_pos.clone(),
-            velocity: vec![[0.0; 3]; n],
-            mass: rest_mass.clone(),
-            radii: rest_radii.clone(),
-            lengths: rest_lengths.clone(),
-            rest_volumes: Vec::new(),
-            last_contact_normal_n: 0.0,
-            last_buoyancy_n: 0.0,
-            swim_pitched,
-            cached_rot: None,
-            cosserat: None,
-            substep_guard_entries: 0,
-            substep_clamp_count: 0,
-            substep_nonfinite_recoveries: 0,
-            hd_runtime_fallbacks: 0,
-            cache: Some(Box::new(probe_cache.clone())),
-            actuator_energy: None,
-            dispatch_fast: DispatchFastCache::default(),
-        };
-        if probe_cache.geom.needs_cosserat_3d {
-            if let Some(cg) = probe_cache.geom.cosserat_geom.as_deref() {
-                let id_rot = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-                ensure_cosserat_state_with(&mut body.cosserat, cg, &body.pos, &id_rot);
-            }
-        }
-        if let Some(lc) = body.cache.as_deref_mut() {
-            lc.yaw_valid = false;
-            lc.last_cy = 1.0;
-            lc.last_sy = 0.0;
-            lc.set_last_yaw(Some(0.0));
-        }
-        body
-    };
+    let course = ProbeCourse::new(g, n, swim_pitched, cache);
 
     // Step 1: Phase-paired (0, pi) 28-tick zero-turn probes (steady-state ticks 8..28) -> cancel
     // initial-phase lateral CPG wobble in intrinsic `rest_fwd`, then refresh `lat_arm`.
     if known.is_none() {
         let [(d0_a, dyaw_0_a), (d0_b, dyaw_0_b)] =
-            course.swim(&start(cache), 28, [(0.0, 0.0), (0.0, std::f64::consts::PI)]);
+            course.swim(&course.body_at_rest(cache), 28, [(0.0, 0.0), (0.0, std::f64::consts::PI)]);
         let d0 = [0.5 * (d0_a[0] + d0_b[0]), 0.5 * (d0_a[1] + d0_b[1])];
         let dist0 = libm::sqrt(d0[0] * d0[0] + d0[1] * d0[1]);
         if d0[0].is_finite()
@@ -8345,7 +8350,7 @@ fn calibrate_intrinsic_axes(
     // align `+turn` with CW (`Δyaw < 0`) relative to neutral zero-turn yaw (`base_yaw`).
     const PROBE_TURN: f64 = 0.3575 * 0.85;
     std::sync::Arc::make_mut(&mut cache.geom).turn_sign = 1.0;
-    let rest = start(cache);
+    let rest = course.body_at_rest(cache);
     let [(dz_a, dyaw_z_a), (dz_b, dyaw_z_b)] =
         course.swim(&rest, 24, [(0.0, 0.0), (0.0, std::f64::consts::PI)]);
     let [(dp_a, dyaw_p_a), (dp_b, dyaw_p_b), (dn_a, dyaw_n_a), (dn_b, dyaw_n_b)] = course.swim(
@@ -23295,7 +23300,8 @@ impl Mechanics {
     }
 
     /// Pack structural/submergence compatibility key for 2-body SIMD pelagic pairing (`None` if
-    /// `n > 8`, `n < 2`, `n_hinges > 31`, or near/above air-water/bed).
+    /// `n > 32`, `n < 2`, too many hinges, or near/above air-water/bed). Bodies with `n > 8` have a
+    /// key too, but only the AVX2 quad solver takes them.
     #[inline]
     pub fn pelagic_pair_key(
         &mut self,
@@ -52703,5 +52709,272 @@ mod tests {
             m.pos[1] = m.pos[0];
         }
         assert_quad_matches("degenerate_edge", &g_cross, degen, &env_water, 3);
+    }
+
+    /// Repeatable random numbers in `[0, 1)`.
+    struct TestRng(u64);
+
+    impl TestRng {
+        fn unit(&mut self) -> f64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.unit() * n as f64) as usize
+        }
+
+        fn sym(&mut self) -> f64 {
+            2.0 * self.unit() - 1.0
+        }
+    }
+
+    /// A random web-free tree of `n` nodes that coils in the plane or in 3D, sometimes with hubs.
+    /// One in five is nearly straight: that needs the rod model, which only the scalar solver has.
+    fn random_tree(rng: &mut TestRng, n: usize, flat: bool, hubs: bool) -> Graph {
+        let mut g = chain_graph(n);
+        let coil = if rng.unit() < 0.2 { 0.0 } else { 0.35 + 0.15 * rng.unit() };
+        let rise = if flat { 0.0 } else { 0.15 + 0.2 * rng.unit() };
+        let mut children = vec![0usize; n];
+        let mut heading = vec![[0.0f64; 2]; n];
+        for i in 1..n {
+            let p = if hubs && rng.unit() < 0.25 {
+                (0..i).filter(|&p| children[p] < 3).nth(rng.below(i / 2 + 1)).unwrap_or(i - 1)
+            } else {
+                i - 1
+            };
+            // A side branch leaves its hub at a wide angle.
+            let side = [0.0, 1.1, -1.1][children[p].min(2)];
+            children[p] += 1;
+            let [yaw, pitch] = [
+                heading[p][0] + coil + side + 0.05 * rng.sym(),
+                if flat { 0.0 } else { (heading[p][1] + rise + 0.05 * rng.sym()) % 1.2 },
+            ];
+            heading[i] = [yaw, pitch];
+            let axis = [
+                libm::cos(yaw) * libm::cos(pitch),
+                libm::sin(yaw) * libm::cos(pitch),
+                libm::sin(pitch),
+            ];
+            let len = 0.012 + 0.008 * rng.unit();
+            let from = g.nodes[p].rest;
+            let node = &mut g.nodes[i];
+            node.rest = std::array::from_fn(|d| from[d] + len * axis[d]);
+            node.axis = axis;
+            node.parent = Some(p as u8);
+            node.level = (i % 5) as u8;
+            node.radius_m = 0.003 + 0.004 * rng.unit();
+            let muscle = 0.3 + 0.6 * rng.unit();
+            node.tissue[tissue::STRUCTURE] = 1.0 - muscle;
+            node.tissue[tissue::MUSCLE] = muscle;
+            g.edges[i - 1] = [p as u8, i as u8];
+        }
+        g
+    }
+
+    /// The same tree with slightly other sizes, so that lanes do not share their constants.
+    fn resized(rng: &mut TestRng, g: &Graph) -> Graph {
+        let mut out = g.clone();
+        let k = 0.9 + 0.2 * rng.unit();
+        for node in &mut out.nodes {
+            node.rest = node.rest.map(|x| x * k);
+            node.radius_m *= 0.95 + 0.1 * rng.unit();
+        }
+        out
+    }
+
+    #[test]
+    fn wide_quads_equal_scalar_for_random_bodies_of_9_to_32_nodes() {
+        let mut rng = TestRng(0x51DE);
+        let (mut quads, mut breached, mut touched) = ([0; 2], 0, 0);
+        for n in INLINE_NODES + 1..=MAX_NODES {
+            for case in 0..4 {
+                let (flat, hubs) = (case % 2 == 0, case >= 2);
+                let g = random_tree(&mut rng, n, flat, hubs);
+                let own: [Graph; 4] =
+                    std::array::from_fn(|_| if case == 3 { resized(&mut rng, &g) } else { g.clone() });
+                let shallow = n % 5 == 0;
+                let on_bed = n % 5 == 1;
+                let envs: [StepEnv; 4] = std::array::from_fn(|_| {
+                    let mut env = fluid_env(
+                        1025.0,
+                        8e-4 + 6e-4 * rng.unit(),
+                        [0.1 * rng.sym(), 0.1 * rng.sym(), 0.02 * rng.sym()],
+                    );
+                    env.sea_level_m = 0.0;
+                    env.ground_z_m = if on_bed { -2.52 } else { -8.0 - rng.unit() };
+                    env.gravity_ms2 = 9.81;
+                    env
+                });
+                let bodies = std::array::from_fn(|l| {
+                    let z = if shallow { -0.012 - 0.004 * l as f64 } else { -2.5 };
+                    make_m3c2b_body(&own[l], n, [0.1 * l as f64, 0.05 * rng.sym(), z], 3.0 * rng.sym())
+                });
+                let cpgs = std::array::from_fn(|_| std::array::from_fn(|_| rng.sym()));
+                let scales = std::array::from_fn(|_| 0.4 + 0.6 * rng.unit());
+                let turns = std::array::from_fn(|_| 0.3 * rng.sym());
+                let run = assert_proto3_pair_and_quad_0ulp_detailed(
+                    &format!("wide n={n} case={case}"),
+                    [&own[0], &own[1], &own[2], &own[3]],
+                    bodies,
+                    [&envs[0], &envs[1], &envs[2], &envs[3]],
+                    cpgs,
+                    scales,
+                    turns,
+                    6,
+                    true,
+                );
+                assert_eq!(run.p_hits, 0, "n={n}: the pair solver has no room for this body");
+                quads[usize::from(flat)] += run.q_hits;
+                breached += run.q_breach_fb;
+                touched += run.avx2_same_tick_contact;
+            }
+        }
+        if cfg!(target_arch = "x86_64") && crate::simd4::avx2_available() {
+            assert!(quads[0] > 100 && quads[1] > 100, "3d and flat quads: {quads:?}");
+            assert!(breached > 0, "no wide quad was refused at the surface");
+            assert!(touched > 0, "no wide quad touched the bed");
+        }
+    }
+
+    #[test]
+    fn wide_audited_quads_equal_scalar_and_keep_the_same_work_history() {
+        let mut rng = TestRng(0xA0D1);
+        let mut scratch = QuadAvx2Scratch::default();
+        let mut clamped = 0;
+        for case in 0..48 {
+            let n = INLINE_NODES + 1 + rng.below(MAX_NODES - INLINE_NODES);
+            let g = random_tree(&mut rng, n, case % 2 == 0, case % 3 == 0);
+            let mut env = fluid_env(1025.0, 1.0e-3, [0.05, -0.03, 0.01]);
+            env.sea_level_m = 0.0;
+            env.ground_z_m = if case % 6 == 5 { -2.52 } else { -9.0 };
+            env.gravity_ms2 = 9.81;
+            let mut lone: [Mechanics; 4] = std::array::from_fn(|l| {
+                let mut m = make_m3c2b_body(&g, n, [0.2 * l as f64, 0.0, -2.5], 3.0 * rng.sym());
+                m.ensure_cache(&g, n);
+                let _ = m.ensure_initial_rot_cold(n);
+                m
+            });
+            let mut quad = lone.clone();
+            let scales: [f64; 4] = std::array::from_fn(|_| 0.4 + 0.6 * rng.unit());
+            let turns: [f64; 4] = std::array::from_fn(|_| 0.3 * rng.sym());
+            for tick in 0..8 {
+                let cpgs: [[f64; 8]; 4] = std::array::from_fn(|_| std::array::from_fn(|_| rng.sym()));
+                let budgets: [f64; 4] = match tick % 4 {
+                    // Two lanes run short of energy.
+                    2 => [1.0, 1e-7 * rng.unit(), 0.0, 1.0],
+                    // One lane lacks the last bit of the work that this tick takes.
+                    3 => std::array::from_fn(|l| {
+                        if l != case % 4 {
+                            return 1.0;
+                        }
+                        let mut m = lone[l].clone();
+                        m.prepare_cpg_targets_fast(
+                            &g, MAX_NODES, &cpgs[l], scales[l], turns[l], 1.0, true, tick,
+                        );
+                        let (_, w) = m.step_3d_driven_cpg_bounds_transactional_opts(
+                            &g, &cpgs[l], scales[l], turns[l], &env, 2, N_SUB, tick,
+                            Some((1.0, true)), None,
+                        );
+                        w.act_work_pos_j.next_down().max(0.0)
+                    }),
+                    _ => [1.0; 4],
+                };
+                let expect: [_; 4] = std::array::from_fn(|l| {
+                    let m = &mut lone[l];
+                    m.prepare_cpg_targets_fast(
+                        &g, MAX_NODES, &cpgs[l], scales[l], turns[l], budgets[l], true, tick,
+                    );
+                    m.step_3d_driven_cpg_bounds_transactional_opts(
+                        &g, &cpgs[l], scales[l], turns[l], &env, 2, N_SUB, tick,
+                        Some((budgets[l], true)), None,
+                    )
+                });
+                let [a, b, c, d] = &mut quad;
+                let (out, work) = Mechanics::step_3d_pelagic_quad_cpg_bounds_audited_with_scratch_mode_opts(
+                    a, b, c, d, &g, &g, &g, &g,
+                    &cpgs[0], scales[0], turns[0], &env,
+                    &cpgs[1], scales[1], turns[1], &env,
+                    &cpgs[2], scales[2], turns[2], &env,
+                    &cpgs[3], scales[3], turns[3], &env,
+                    budgets, true, true, tick, &mut scratch, true,
+                );
+                for l in 0..4 {
+                    let at = format!("n={n} case={case} t={tick} l={l}");
+                    let (e, w) = &expect[l];
+                    assert_eq!(out[l].0.map(f64::to_bits), e.0.map(f64::to_bits), "{at} travel");
+                    assert_eq!(out[l].1.map(f64::to_bits), e.1.map(f64::to_bits), "{at} yaw");
+                    let bits = |m: &Mechanics| -> Vec<u64> {
+                        m.pos.iter().chain(&m.velocity).flatten().map(|x| x.to_bits()).collect()
+                    };
+                    assert_eq!(bits(&quad[l]), bits(&lone[l]), "{at} state");
+                    assert_eq!(
+                        quad[l].actuator_energy_wire(&g, n),
+                        lone[l].actuator_energy_wire(&g, n),
+                        "{at} work history"
+                    );
+                    // The two solvers add up the same work in another order.
+                    let slack = 1e-12 * (w.act_work_pos_j + w.act_work_net_j.abs());
+                    assert!((work[l].act_work_pos_j - w.act_work_pos_j).abs() <= slack, "{at}");
+                    assert!((work[l].act_work_net_j - w.act_work_net_j).abs() <= slack, "{at}");
+                    assert_eq!(work[l].clamped, w.clamped, "{at} clamped");
+                    clamped += usize::from(w.clamped);
+                }
+            }
+        }
+        assert!(clamped > 0, "no budget was ever short");
+        if cfg!(target_arch = "x86_64") && crate::simd4::avx2_available() {
+            assert!(scratch.proto3_quad_hits > 100, "{} quads", scratch.proto3_quad_hits);
+        }
+    }
+
+    #[test]
+    fn calibration_swims_together_equal_swims_alone() {
+        let mut rng = TestRng(0xCA11);
+        let mut graphs: Vec<Graph> = crate::development::eight_form_fixtures()
+            .iter()
+            .map(|(_, genome)| crate::development::develop(genome, 0.9, 0.1))
+            .collect();
+        for n in 3..=MAX_NODES {
+            for case in 0..2 {
+                graphs.push(random_tree(&mut rng, n, (n + case) % 2 == 0, case == 1));
+            }
+        }
+        let (mut together, mut small, mut large) = (0, 0, 0);
+        for (i, g) in graphs.iter().enumerate() {
+            let n = g.nodes.len().min(MAX_NODES);
+            let mut m = unposed_body(g, n);
+            m.ensure_cache(g, n);
+            let cache = m.cache.as_deref().unwrap();
+            let course = ProbeCourse::new(g, n, m.swim_pitched, cache);
+            let rest = course.body_at_rest(cache);
+            let pi = std::f64::consts::PI;
+            let lanes = [(0.0, 0.0), (0.3, 0.4), (-0.3, 0.0), (0.2 * rng.sym(), pi)];
+            let bits = |r: ([f64; 2], f64)| [r.0[0].to_bits(), r.0[1].to_bits(), r.1.to_bits()];
+            let quad = course.swim(&rest, 28, lanes).map(bits);
+            let pair = course.swim(&rest, 28, [lanes[1], lanes[3]]).map(bits);
+            // More than four swims go one by one.
+            let alone = course.swim(&rest, 28, std::array::from_fn::<_, 8, _>(|k| lanes[k % 4])).map(bits);
+            assert_eq!(quad[..], alone[..4], "graph {i} n={n}");
+            assert_eq!(quad[..], alone[4..], "graph {i} n={n} repeated");
+            assert_eq!(pair, [alone[1], alone[3]], "graph {i} n={n} two swims");
+            // Was the first tick of such a group taken by the 4-wide solver?
+            let mut swims: Vec<ProbeSwim> = lanes.iter().map(|&l| course.at_start(&rest, l)).collect();
+            if course.step_batched(&mut swims) {
+                together += 1;
+                if n > INLINE_NODES {
+                    large += 1;
+                } else {
+                    small += 1;
+                }
+            }
+        }
+        if cfg!(target_arch = "x86_64") && crate::simd4::avx2_available() {
+            assert!(together * 2 > graphs.len(), "{together} of {} geometries", graphs.len());
+            assert!(small > 0 && large > 0, "{small} small, {large} large");
+        }
     }
 }
