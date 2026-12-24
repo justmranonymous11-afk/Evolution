@@ -24,20 +24,32 @@ function about(k: V3, v: V3, angle: number): V3 {
   return add(add(scale(v, c), scale(cross(k, v), Math.sin(angle))), scale(k, dot(k, v) * (1 - c)))
 }
 
+/** Relief is tall for so small a planet. How far cells stand out past the limb seen from `dir`, metres. */
+function limbRelief(elevationM: ArrayLike<number>, dir: V3, radiusM: number): number {
+  const { body } = cellGrid()
+  let most = 0
+  for (let i = 0; i < body.length; i++) {
+    const facing = dot(body[i].up, dir)
+    if (Math.abs(facing) > 0.5 || elevationM[i] < 2) continue
+    most = Math.max(most, (radiusM + elevationM[i]) * Math.sqrt(1 - facing * facing) - radiusM)
+  }
+  return most
+}
+
 /**
  * The lit side, a little off noon so relief has shadows, turned to whichever side shows the most
- * coast and the most living carbon.
+ * coast and the most living carbon, with the highest peaks off the limb where one can avoid it.
  */
-export function daySide(planet: PlanetState, subsolar: V3): View {
+export function daySide(planet: PlanetState, subsolar: V3, radiusM: number): View {
   const { body } = cellGrid()
   const f = planet.fields
   const side = unit(Math.abs(subsolar[2]) < 0.9 ? cross(subsolar, [0, 0, 1]) : cross(subsolar, [1, 0, 0]))
   let best = subsolar
   let top = -Infinity
-  for (const lean of [0.42, 0.62]) {
+  for (const lean of [0.30, 0.46, 0.62, 0.78]) {
     for (let k = 0; k < 18; k++) {
       const dir = about(subsolar, about(side, subsolar, lean), (k * Math.PI) / 9)
-      let score = -0.6 * Math.abs(dir[2])
+      let score = -0.6 * Math.abs(dir[2]) - 0.12 * Math.max(0, limbRelief(f.elevationM, dir, radiusM) - 2)
       for (let i = 0; i < body.length; i++) {
         const facing = dot(body[i].up, dir)
         if (facing < 0.35) continue
@@ -50,7 +62,7 @@ export function daySide(planet: PlanetState, subsolar: V3): View {
       }
     }
   }
-  return { dir: best, height: 0, distance: 312, heading: 0, tilt: 0, shift: [0, 0.03] }
+  return { dir: best, height: 0, distance: 328, heading: 0, tilt: 0, shift: [0, 0.05] }
 }
 
 /** Low over the edge of night, looking along the limb with day ahead. */
@@ -90,32 +102,61 @@ const viewAt = (surface: Surface, point: V3, distance: number, heading: number, 
 export const bodyOf = (surface: Surface, c: Creature, seaLevelM: number): PlacedBody =>
   placeBody(surface, c.cell, c.nodes, seaLevelM)
 
+/** Camera heights to try for a body on the bed: low is the natural look, flat bodies need more. */
+const TILTS = [1.30, 1.10, 0.92]
+
 /**
- * One body filling `share` of the picture height, from the heading with the best light, the widest
- * silhouette and the clearest line of sight.
+ * How much of its widest side a body shows along `right` and `top`, 0-1, and how far it is from a
+ * mere line. `points` are relative to its middle.
+ */
+function openness(points: V3[], right: V3, top: V3): { shown: number; plane: number } {
+  const n = points.length
+  const mid = points.reduce<V3>((s, p) => add(s, scale(p, 1 / n)), [0, 0, 0])
+  const c = [0, 0, 0, 0, 0, 0]
+  const q = [0, 0, 0]
+  for (const p of points) {
+    const [x, y, z] = sub(p, mid)
+    const a = dot([x, y, z], right)
+    const b = dot([x, y, z], top)
+    ;[x * x, y * y, z * z, x * y, y * z, z * x].forEach((v, i) => { c[i] += v / n })
+    ;[a * a, b * b, a * b].forEach((v, i) => { q[i] += v / n })
+  }
+  // Sum of the products of its three principal spreads, taken in pairs: for a flat body its area.
+  const pairs = c[0] * c[1] + c[1] * c[2] + c[2] * c[0] - c[3] ** 2 - c[4] ** 2 - c[5] ** 2
+  const trace = c[0] + c[1] + c[2]
+  if (pairs <= 1e-9 * trace * trace) return { shown: 0, plane: 0 }
+  return {
+    shown: Math.sqrt(Math.max(q[0] * q[1] - q[2] ** 2, 0) / pairs),
+    plane: Math.min(1, (3 * Math.sqrt(pairs)) / trace),
+  }
+}
+
+/**
+ * One body filling `share` of the picture height, from the side with the best light, the widest
+ * silhouette and the clearest line of sight, and high enough to show the plan of a flat one.
  */
 export function frameBody(surface: Surface, who: Creature, others: Iterable<Creature>, sky: Sky, share = 0.52): View {
   const b = bodyOf(surface, who, sky.seaLevelM)
   const distance = clamp(distanceFor(b.radius, share), 0.05, 2)
   const up = unit(b.centre)
   const height = length(b.centre) - surface.radiusM - surface.bed(up, who.cell).height
-  const tilt = height > 0.2 ? 1.48 : 1.30
+  const points = Array.from({ length: b.nodes.length / 4 }, (_, i): V3 =>
+    add(sub(b.root, b.centre), cellVector(who.cell, [b.nodes[4 * i], b.nodes[4 * i + 1], b.nodes[4 * i + 2]])))
   const near = [...others]
     .filter((o) => o.id !== who.id && o.cell === who.cell)
     .map((o) => bodyOf(surface, o, sky.seaLevelM))
     .filter((o) => length(sub(o.centre, b.centre)) < 1.6 * distance)
-  let best = 0
+  let best = { heading: 0, tilt: TILTS[0] }
   let top = -Infinity
   const { north, east } = compass(up)
-  for (const heading of HEADINGS) {
+  const tries = (height > 0.2 ? [1.48] : TILTS).flatMap((tilt) => HEADINGS.map((heading) => ({ heading, tilt })))
+  for (const { heading, tilt } of tries) {
     const flat = add(scale(north, Math.cos(heading)), scale(east, Math.sin(heading)))
     const forward = add(scale(up, -Math.cos(tilt)), scale(flat, Math.sin(tilt)))
     const right = cross(flat, up)
     let width = 0
-    for (let i = 0; i < b.nodes.length / 4; i++) {
-      const p = add(sub(b.root, b.centre), cellVector(who.cell, [b.nodes[4 * i], b.nodes[4 * i + 1], b.nodes[4 * i + 2]]))
-      width = Math.max(width, Math.abs(dot(p, right)) + b.nodes[4 * i + 3])
-    }
+    points.forEach((p, i) => { width = Math.max(width, Math.abs(dot(p, right)) + b.nodes[4 * i + 3]) })
+    const { shown, plane } = openness(points, right, cross(right, forward))
     let blocked = 0
     for (const o of near) {
       const rel = sub(o.centre, sub(b.centre, scale(forward, distance)))
@@ -133,13 +174,14 @@ export function frameBody(surface: Surface, who: Creature, others: Iterable<Crea
     const side = (d: number): number => surface.bed(unit(add(b.centre, scale(right, d))), who.cell).height
     const lean = Math.abs(side(0.3) - side(-0.3)) / 0.6
     const score = 1.1 * lightScore(up, heading, sky.subsolar) + (0.8 * width) / b.radius - 1.6 * blocked
+      + 1.3 * shown * plane - 0.9 * (TILTS[0] - Math.min(tilt, TILTS[0]))
       - (12 * Math.max(buried, 0)) / distance - 1.2 * lean
     if (score > top) {
       top = score
-      best = heading
+      best = { heading, tilt }
     }
   }
-  return viewAt(surface, b.centre, distance, best, tilt)
+  return viewAt(surface, b.centre, distance, best.heading, best.tilt)
 }
 
 /** The liveliest patch of bed in a cell: many large bodies of different plans close together. */

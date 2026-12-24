@@ -7,25 +7,26 @@ import type { V3 } from '../geo/vec'
 import { noiseAt } from './noise'
 
 /** Share of the optical depth that lies as an even veil, so no place is left without any. */
-const VEIL = 0.2
-/** Repeat of the broad and the fine noise and reach of the wind, metres. Cells are 5-6 m apart. */
-const BROAD_M = 8
-const WISP_M = 3.4
-const DRAW_M = 1.2
+const VEIL = 0.35
+/** Repeats of the noise and reach of the wind, metres. Cells are 5-6 m apart. */
+const PUFF_M = 17
+const PATCH_M = 13
+const WISP_M = 3.1
+const DRAW_M = 1.4
 
 /** Share of a cell under cloud for a mean optical depth. Mirrors `clouds.glsl`. */
-const cloudCover = (mean: number): number => Math.min(1, 0.24 + 0.17 * mean)
+const cloudCover = (mean: number): number => Math.min(1, 0.16 + 0.34 * mean)
 
 /** Raw pattern at `p`, metres, mirrored in `clouds.glsl`: soft lumps finer than a cell, drawn out along the wind. */
 export function cloudLumps(p: V3, wind: V3): number {
   const speed = Math.hypot(...wind)
   const draw = DRAW_M / (2 + speed)
   const [x, y, z] = [wind[0] * draw, wind[1] * draw, wind[2] * draw]
-  const broad = (noiseAt(p[0] - x, p[1] - y, p[2] - z, BROAD_M, 0) + noiseAt(p[0], p[1], p[2], BROAD_M, 0)
-    + noiseAt(p[0] + x, p[1] + y, p[2] + z, BROAD_M, 0)) / 3
+  const puff = (noiseAt(p[0] - x, p[1] - y, p[2] - z, PUFF_M, 2) + noiseAt(p[0] + x, p[1] + y, p[2] + z, PUFF_M, 2)) / 2
+  const patch = noiseAt(p[0], p[1], p[2], PATCH_M, 0)
   const wisp = (noiseAt(p[0] + 0.35 * x, p[1] + 0.35 * y, p[2] + 0.35 * z, WISP_M, 1)
     + noiseAt(p[0] - 0.35 * x, p[1] - 0.35 * y, p[2] - 0.35 * z, WISP_M, 1)) / 2
-  return 0.72 * broad + 0.28 * wisp
+  return 0.35 * puff + 0.42 * patch + 0.23 * wisp
 }
 
 /**
@@ -36,7 +37,7 @@ export function cloudShape(lumps: number, centre: number, spread: number, mean: 
   const cover = cloudCover(mean)
   const rank = 1 / (1 + Math.exp((-1.7 * (lumps - centre)) / spread))
   const at = Math.max(0, (rank - 1 + cover) / cover)
-  return VEIL + ((1 - VEIL) * 2 * at) / cover
+  return VEIL + ((1 - VEIL) * 3 * at * at) / cover
 }
 
 /** Points of the sphere grouped by nearest cell, each with the kernel of the cells around it. */
@@ -77,7 +78,7 @@ export function drawnTau(s: CloudSamples, b: CloudBalance, lumps: Float32Array, 
  * Level and gain per cell with which the drawn clouds have the same mean over each cell as the
  * interpolated streamed optical depth. `lumps` and `streamed` are given at every sample point.
  */
-export function balanceClouds(s: CloudSamples, lumps: Float32Array, streamed: Float32Array, cells: number, rounds = 10): CloudBalance {
+export function balanceClouds(s: CloudSamples, lumps: Float32Array, streamed: Float32Array, cells: number, rounds = 16): CloudBalance {
   const points = s.home.length
   const area = new Float64Array(cells)
   const first = new Float64Array(cells)

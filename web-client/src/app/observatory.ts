@@ -325,7 +325,7 @@ export class Observatory {
     const planet = this.world.planet.newest
     if (!planet) return
     this.deselect()
-    this.move(where === 'planet' ? daySide(planet, this.subsolar()) : terminator(this.subsolar()), atOnce)
+    this.move(where === 'planet' ? daySide(planet, this.subsolar(), this.world.radiusM) : terminator(this.subsolar()), atOnce)
   }
 
   /** The liveliest patch of the bed in `cell`. */
@@ -482,7 +482,7 @@ export class Observatory {
     if (!this.nav) {
       const planet = world.planet.newest
       if (!planet) return
-      this.nav = new Navigator(this.terrain, daySide(planet, this.subsolar()))
+      this.nav = new Navigator(this.terrain, daySide(planet, this.subsolar(), world.radiusM))
     }
     this.hud.setNotice(null)
     if (this.census && this.scenes.length === 0) this.rank()

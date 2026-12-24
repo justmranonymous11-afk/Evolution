@@ -92,9 +92,9 @@ try {
 
   // Organisms die while the pictures are taken, so there are spare candidates, most different first.
   const spare = await run('return app.differentBodies(12).map((c) => ({ id: String(c.id), nodes: c.parents.length }))')
-  for (let n = 1; n <= 3; n++) {
-    const name = `body-${n}`
-    if (only && !only.includes(name) && !(n === 1 && only.includes('card'))) continue
+  // Three close-ups, and a fourth body for the card with the server's own record on it.
+  for (const name of ['body-1', 'body-2', 'body-3', 'card']) {
+    if (only && !only.includes(name)) continue
     let body = null
     while (!body && spare.length > 0) {
       const b = spare.shift()
@@ -107,12 +107,8 @@ try {
       problems.push(`no living candidate for ${name}`)
       break
     }
-    console.log(`body plan ${n}: organism ${body.id}, ${body.nodes} nodes`)
-    await shot(name, '')
-    if (n === 1) {
-      // The card waits for the server's own record of the organism.
-      await shot('card', '', null, 'await app.hud.card.loaded')
-    }
+    console.log(`${name}: organism ${body.id}, ${body.nodes} nodes`)
+    await shot(name, '', null, 'await app.hud.card.loaded')
   }
 } catch (e) {
   problems.push(`stopped after ${clock()}: ${e.message}`)

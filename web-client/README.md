@@ -19,6 +19,11 @@ Page options: `?world=0`, `pixels=1` (fixed pixel ratio), `texture=0` (streamed 
 Drag to move, wheel or pinch to zoom, right-drag or shift-arrows to orbit, click a place or an
 organism to fly there, Escape to let go.
 
+The panel describes the picture, not the socket: "Tick" is the tick that is drawn, the speed is the
+server's own (`/api/health`), and "Live" gives way to "Behind by N ticks" once the picture is more
+than five seconds late. "Population" is a count over all organisms, repeated every four minutes; the
+line below it gives the tick of that count.
+
 ## Check
 
 ```
@@ -28,7 +33,7 @@ npm run shots -- --url http://127.0.0.1:8080 --out <folder>
 ```
 
 `shots` needs a served page, a world-server and a globally installed playwright. It takes seven
-1600x900 pictures and fails on any console, page, request or shader error, and when the organism it
+1600x900 pictures (two of the planet, a sea bed, three bodies, a fourth body with its card) and fails on any console, page, request or shader error, and when the organism it
 selected is not in the picture. It prints, but does not fail on, the software rasteriser's note that
 reading a picture back stalls it. A close-up takes one to two minutes on a busy machine.
 
@@ -52,16 +57,38 @@ sun direction, star temperature, dust, sulfate, haze ratio; every organism's pos
 node radii, webs, tissue fractions, pigment wavelength, chromatophores, gut fill, energy, mineral and
 bioluminescence. Bodies move only between streamed states.
 
-Computed from those: the surface between cell centres is interpolated; scattering in air and water
-uses fixed coefficients of clear air and clear sea water.
+Computed from those:
+
+- The surface between cell centres is interpolated. It passes through every streamed elevation and
+  stays within the range of the neighbouring cells to about 0.15 m.
+- The simulation gives a cell one level bed; the drawn bed slopes between cells. A body keeps its
+  streamed height above the bed, so its height above the planet's centre can differ from the
+  streamed one, by up to about 1.5 m at the edge of a cell beside steep relief. A body near the bed
+  is turned as a whole with the slope under it. Shapes are never changed.
+- The tint of living carbon has the mean pigment of the organisms counted in each cell, weighted by
+  their size. Before the first count there is no tint, and carbon in a cell without counted
+  organisms is left untinted.
+- Light scattered in air, cloud and water uses fixed coefficients: clear air, clear sea water, and
+  Lacis and Hansen's reflectance for the streamed cloud optical depth.
+
+Streamed but not drawn: **anchored flora**. The stream gives an anchor, sway and local flow for each,
+but no size or shape, so there is nothing true to draw. The panel gives their number, and their
+carbon is part of the streamed biomass of their cell. A few channels no view uses yet (plates,
+rivers, ash, humidity, props) are decoded and left aside.
 
 Illustrative, there to give scale and depth, and not simulated:
 
-- grain, ripples and small relief of the ground, the broken shape of clouds inside a cell, waves,
-  light caustics (the "Fine texture" button or `texture=0` turns these off)
+- grain, ripples and small relief of the ground, waves and light caustics
+- the shape of clouds. The stream gives one optical depth per cell; how it is gathered into clouds
+  inside the cell is ours. The pattern is finer than a cell and is balanced so that each cell keeps
+  its streamed mean (on the reference world 90% of the cells are within -30% and +50% of it, the
+  planet as a whole within 3%)
 - suspended particles near the camera
 - the look of each tissue: hue, cell pattern, wetness. The stream gives only the fractions
 - the depth of the air, drawn thick enough to see on a planet of 80 m radius
 - exposure, underwater white balance, focus blur and the optional observer lamp
+
+The "Fine texture" button or `texture=0` turns off the first three; what is left of the ground, sea
+and clouds is then only streamed values, smoothed between cells.
 
 Clouds open up while the camera descends through them, so the ground below stays visible.

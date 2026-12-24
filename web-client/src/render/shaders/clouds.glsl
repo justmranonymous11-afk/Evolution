@@ -12,13 +12,15 @@ float cloudTau(vec3 dir, vec3 wind, float foot) {
   if (uLamp.z < 0.5) return mean;
   vec3 shape = textureLod(uField6, dir, 0.0).xyz; // centre and spread of the lumps, gain
   vec3 p = dir * uAir.w;
-  vec3 draw = wind * 1.2 / (2.0 + length(wind));
-  float broad = (noiseAt(p - draw, 8.0, foot, 0) + noiseAt(p, 8.0, foot, 0) + noiseAt(p + draw, 8.0, foot, 0)) / 3.0;
-  float wisp = (noiseAt(p + 0.35 * draw, 3.4, foot, 1) + noiseAt(p - 0.35 * draw, 3.4, foot, 1)) * 0.5;
-  float rank = 1.0 / (1.0 + exp(-1.7 * (broad * 0.72 + wisp * 0.28 - shape.x) / max(shape.y, 0.02)));
-  float cover = min(0.24 + 0.17 * mean, 1.0);
+  vec3 draw = wind * 1.4 / (2.0 + length(wind));
+  float puff = (noiseAt(p - draw, 17.0, foot, 2) + noiseAt(p + draw, 17.0, foot, 2)) * 0.5;
+  float patches = noiseAt(p, 13.0, foot, 0);
+  float wisp = (noiseAt(p + 0.35 * draw, 3.1, foot, 1) + noiseAt(p - 0.35 * draw, 3.1, foot, 1)) * 0.5;
+  float lumps = 0.35 * puff + 0.42 * patches + 0.23 * wisp;
+  float rank = 1.0 / (1.0 + exp(-1.7 * (lumps - shape.x) / max(shape.y, 0.02)));
+  float cover = min(0.16 + 0.34 * mean, 1.0);
   float x = max((rank - 1.0 + cover) / cover, 0.0);
-  return shape.z * mean * (0.2 + 0.8 * 2.0 * x / cover); // a thin even veil, and the clouds
+  return shape.z * mean * (0.35 + 0.65 * 3.0 * x * x / cover); // a thin even veil, and the clouds
 }
 
 // Reflectance of a non-absorbing cloud, Lacis and Hansen (1974), for optical depth along the path.

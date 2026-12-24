@@ -104,7 +104,7 @@ export class Hud {
     this.here.set('Wind', c && c.elevationM >= 0 ? `${c.windMs.toFixed(1)} m/s` : null)
     this.here.set('Organisms in cell', c && c.creatures !== null ? count(c.creatures) : null)
     // The stream gives anchors and sway but no size or shape, so there is nothing true to draw.
-    this.here.set('Anchored flora', h.flora ? `${count(h.flora)}, not drawn` : null)
+    this.here.set('Flora (not drawn)', h.flora ? count(h.flora) : null)
   }
 
   /** Called every frame: the bar must match the picture at every zoom. */

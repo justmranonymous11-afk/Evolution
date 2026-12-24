@@ -69,7 +69,9 @@ describe('clouds', () => {
     expect(ratio[Math.floor(0.95 * CELLS)]).toBeLessThan(1.4)
     // The balance is what does it: the same pattern without it strays much further.
     const flat = (v: number): Float32Array => new Float32Array(CELLS).fill(v)
-    const free = ratios(fine, { centre: flat(0.5), spread: flat(0.2), gain: flat(1) }).sort((a, b) => a - b)
+    const mean = fine.lumps.reduce((a, v) => a + v, 0) / fine.lumps.length
+    const spread = Math.sqrt(fine.lumps.reduce((a, v) => a + (v - mean) ** 2, 0) / fine.lumps.length)
+    const free = ratios(fine, { centre: flat(mean), spread: flat(spread), gain: flat(1) }).sort((a, b) => a - b)
     const width = (v: number[]): number => v[Math.floor(0.95 * CELLS)] - v[Math.floor(0.05 * CELLS)]
     expect(width(free)).toBeGreaterThan(1.3 * width(ratio))
   })

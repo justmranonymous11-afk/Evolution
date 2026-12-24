@@ -255,7 +255,7 @@ vec4 lookPast(vec3 color, float hit, vec3 o, vec3 d, float dither) {
     meets = mid > 0.0 && over > 0.0;
     float share = 0.5 + over / max(mid * uLens.w, 1e-6);
     if (mid > 0.0 && mid < hit && share > 0.0 && share < 1.0)
-      return mix(look(color, hit, o, d, false, dither), look(color, hit, o, d, true, dither), share);
+      return mix(look(color, hit, o, d, false, dither), look(color, hit, o, d, true, dither), share * smoothstep(0.0, 4.0, hit - mid));
   }
   return look(color, hit, o, d, meets, dither);
 }
