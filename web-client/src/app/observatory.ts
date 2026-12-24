@@ -62,6 +62,8 @@ export class Observatory {
   private counting = false
   private countFault: string | null = null
   private awake = true
+  /** The last place asked for has been drawn at least once. */
+  private shown = false
   private lastPlayhead = -1
   private lastHudAt = 0
   private frameMs = 16
@@ -275,6 +277,7 @@ export class Observatory {
   /** `at once` skips the flight. */
   private move(to: View, atOnce: boolean, target: (() => V3 | null) | null = null): void {
     this.arriving = null
+    this.shown = false
     if (atOnce) {
       this.nav?.jumpTo(to, target)
       this.renderer.cut()
@@ -443,11 +446,15 @@ export class Observatory {
 
   // --- frame --------------------------------------------------------------------------------
 
-  /** Nothing left to load, build or move for the current picture. */
+  /**
+   * The camera has arrived and everything in the picture is loaded, built, drawn and well exposed.
+   * The world itself may keep moving.
+   */
   get settled(): boolean {
-    return this.world.ready && this.nav !== null && !this.nav.moving && !this.awake
-      && this.renderer.creatures.pending === 0 && !this.renderer.creatures.arrived && !this.renderer.adapting && this.drawnRatio === this.fullRatio
-      && (this.nav.view.distance > 20 || (this.world.life.newest !== null && !this.newWindow))
+    const { nav, renderer, world } = this
+    if (!world.ready || !nav || !nav.arrived || !this.shown || this.arriving) return false
+    if (nav.view.distance <= CELL_VIEW_M && (world.life.newest === null || this.newWindow)) return false
+    return renderer.creatures.pending === 0 && !renderer.creatures.arrived && renderer.exposed
   }
 
   private get fullRatio(): number {
@@ -475,10 +482,11 @@ export class Observatory {
 
     const { nav, renderer, hud } = this
     const { pending, arrived } = renderer.creatures
-    const moving = nav.moving
+    // Between frames only the organisms change, and they are too small to see from afar.
+    const moving = nav.moving || (playhead !== this.lastPlayhead && nav.view.distance < CELL_VIEW_M)
     // While more bodies are being meshed, show the finished ones at a relaxed pace.
     const arrivals = arrived && (pending === 0 || now - this.lastDrawAt > 500)
-    const fresh = moving || this.awake || playhead !== this.lastPlayhead || arrivals || renderer.adapting
+    const fresh = moving || this.awake || arrivals || renderer.adapting
     this.track(now, moving)
     if (!fresh && this.drawnRatio === this.fullRatio) return
     this.awake = false
@@ -488,6 +496,7 @@ export class Observatory {
     this.chooseRatio(now, moving)
     renderer.render(world, view, { seaLevelM: this.seaLevel(), subsolar: this.subsolar(), seconds: playhead * SECONDS_PER_TICK }, this.settings, now)
     this.frames++
+    this.shown = true
     this.drawnRatio = this.settings.pixelRatio
     hud.setScale(view.distance, this.canvas.clientHeight)
     hud.setLamp(renderer.lampOn)

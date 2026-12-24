@@ -25,26 +25,33 @@ export interface Census {
   cells: Map<number, CellCensus>
 }
 
-export async function takeCensus(world: number, onProgress?: (seen: number) => void): Promise<Census> {
+/** Pages asked for at a time. */
+const AT_ONCE = 6
+
+export async function takeCensus(world: number): Promise<Census> {
   const seen = new Set<bigint>()
   const cells = new Map<number, CellCensus>()
   let tick = 0
-  for (let start = 0; ; start += PAGE) {
-    const packet = await fetchPacket({ world, channel: Channel.Macro, start, count: PAGE })
-    const update = adaptV2(packet)
-    if (update?.kind !== 'life') throw new Error('expected a macro frame')
-    tick = update.state.tick
-    let i = 0
-    for (const c of update.state.creatures.values()) {
-      const entry = cells.get(c.cell) ?? { cell: c.cell, offset: start + i, creatures: [] }
-      cells.set(c.cell, entry)
-      // Births between two pages shift the window, so an organism can appear twice.
-      if (!seen.has(c.id)) entry.creatures.push(c)
-      seen.add(c.id)
-      i++
+  for (let start = 0; ; start += AT_ONCE * PAGE) {
+    const pages = await Promise.all(Array.from({ length: AT_ONCE }, async (_, k) => {
+      const from = start + k * PAGE
+      const update = adaptV2(await fetchPacket({ world, channel: Channel.Macro, start: from, count: PAGE }))
+      if (update?.kind !== 'life') throw new Error('expected a macro frame')
+      return { from, state: update.state }
+    }))
+    for (const { from, state } of pages) {
+      tick = Math.max(tick, state.tick)
+      let i = 0
+      for (const c of state.creatures.values()) {
+        const entry = cells.get(c.cell) ?? { cell: c.cell, offset: from + i, creatures: [] }
+        cells.set(c.cell, entry)
+        // Births between two pages shift the window, so an organism can appear twice.
+        if (!seen.has(c.id)) entry.creatures.push(c)
+        seen.add(c.id)
+        i++
+      }
     }
-    onProgress?.(seen.size)
-    if (update.state.creatures.size < PAGE) break
+    if (pages.some((p) => p.state.creatures.size < PAGE)) break
   }
   return { tick, population: seen.size, cells }
 }

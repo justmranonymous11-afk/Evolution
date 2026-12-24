@@ -77,8 +77,14 @@ describe('navigator', () => {
     const v = settle(n, 16)
     expect(dot(v.dir, unit(at))).toBeCloseTo(1, 10)
     expect(v.height).toBeCloseTo(-5.95, 3)
+    // A slowly drifting body stays in the middle without the view ever coming to rest.
+    for (let i = 0; i < 60; i++) {
+      at = scale(unit([0.3, -0.58 + i * 1e-6, 0.4]), 74.05)
+      n.update(9000 + 16 * i)
+    }
+    expect(n.arrived).toBe(true)
     at = null
-    n.update(9000)
+    n.update(9990)
     expect(n.following).toBe(false)
   })
 })

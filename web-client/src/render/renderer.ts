@@ -131,7 +131,12 @@ export class Renderer {
   /** The exposure still has to follow the last reading; also collects that reading. */
   get adapting(): boolean {
     this.meter.poll()
-    return this.closeUp > 0 && (this.meter.busy || Math.abs(this.exposure - Math.log(this.meter.wanted)) > 0.04)
+    return this.closeUp > 0 && (this.meter.busy || !this.exposed)
+  }
+
+  /** The exposure suits the last reading taken here. */
+  get exposed(): boolean {
+    return this.closeUp === 0 || Math.abs(this.exposure - Math.log(this.meter.wanted)) <= 0.04
   }
 
   /** Forget the exposure of the last place, after a cut to another one. */
@@ -379,7 +384,7 @@ export class Renderer {
     this.drawnAt = now
     if (Number.isNaN(this.exposure)) {
       this.exposure = guess
-      this.meter.wanted = 0
+      this.meter.reset()
     } else if (close > 0) this.exposure += (wanted - this.exposure) * (1 - Math.exp(-dt / 0.3))
     this.closeUp = close
     const exposure = Math.exp(Math.log(0.30) * (1 - close) + this.exposure * close)

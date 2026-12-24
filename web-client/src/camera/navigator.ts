@@ -66,6 +66,14 @@ export class Navigator {
       || Math.abs(v.shift[0] - g.shift[0]) > 2e-4
   }
 
+  /** At its goal to within a hundredth of the picture; a body that is followed may keep moving. */
+  get arrived(): boolean {
+    const { view: v, goal: g } = this
+    return !this.snap && this.flight === null && Math.hypot(...sub(v.dir, g.dir)) * this.terrain.radiusM < 0.01 * v.distance
+      && Math.abs(v.height - g.height) < 0.01 * v.distance && Math.abs(Math.log(v.distance / g.distance)) < 0.01
+      && Math.abs(turn(v.heading - g.heading)) < 0.01 && Math.abs(v.tilt - g.tilt) < 0.01
+  }
+
   get following(): boolean {
     return this.target !== null
   }

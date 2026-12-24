@@ -45,6 +45,16 @@ export class Meter {
     gl.flush()
   }
 
+  /** Forget all readings, for example after a cut to another place. */
+  reset(): void {
+    if (this.flight) {
+      this.gl.deleteSync(this.flight.fence)
+      this.gl.deleteBuffer(this.flight.store)
+    }
+    this.flight = null
+    this.wanted = 0
+  }
+
   /** Returns true when a new reading has arrived. */
   poll(): boolean {
     const { gl } = this
