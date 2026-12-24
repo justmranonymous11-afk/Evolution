@@ -7872,6 +7872,32 @@ fn cal_l2_store(k_lo: u64, k_hi: u64, rest_fwd: f64, turn_sign: f64) {
     }
 }
 
+/// Drops every remembered trace of the calibration of the first `n` nodes of `g`, so that this
+/// thread's next build runs its probes again.
+#[cfg(test)]
+pub(crate) fn forget_calibration(g: &Graph, n: usize) {
+    let mut m = Mechanics::default();
+    m.swim_pitched = rest_body_axis(g, n)[2].abs() > 0.5;
+    for _ in 0..n {
+        m.append_with_yaw(g, [0.0; 3], 0.0);
+    }
+    if let Some((_, h_lo, _)) = MechBuildKeyInline::from_inputs(&m, g, n, m.swim_pitched, m.rest_forward_angle(g)) {
+        let slot = ((h_lo >> 6) as usize) & (MECH_BUILD_L2_SLOTS - 1);
+        mech_build_l2_shards()[(h_lo as usize) & (MECH_BUILD_L2_SHARDS - 1)].lock().unwrap()[slot] = None;
+        MECH_BUILD_L1.with(|cell| cell.borrow_mut()[(h_lo as usize) & (MECH_BUILD_L1_SLOTS - 1)] = None);
+    }
+    m.rebuild_cache_inner(g, n, m.cache_key(g, n), false, true);
+    let Some(c) = m.cache.as_deref() else { return };
+    let (k_lo, k_hi) = calibration_geom_key(g, n, m.swim_pitched, c);
+    CAL_L1.with(|cell| cell.borrow_mut()[(k_lo as usize) & (CAL_L1_SLOTS - 1)] = CAL_EMPTY);
+    let (shard, set) = cal_l2_index(k_lo);
+    for e in cal_l2_shards()[shard].lock().unwrap()[set].iter_mut() {
+        if e.0 == k_lo && e.1 == k_hi {
+            *e = CAL_EMPTY;
+        }
+    }
+}
+
 /// Non-recursive intrinsic developmental still-water calibration called ONCE per unique
 /// `(Graph, n, swim_pitched)` geometry (memoized in a two-tier L1 thread-local + 64-shard L2
 /// pure-function table so clonal offspring & cross-thread workers resolve in ~15 ns with 100%
@@ -37381,6 +37407,101 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// `(rest_fwd, turn_sign, lat_arm of every hinge)` bits of a body built on this thread now.
+    fn calibrated_bits(m: &Mechanics) -> (u64, u64, Vec<u64>) {
+        let c = m.cache.as_deref().unwrap();
+        (
+            c.geom.rest_fwd.to_bits(),
+            c.geom.turn_sign.to_bits(),
+            c.hinge_meta_slice().iter().map(|h| h.lat_arm.to_bits()).collect(),
+        )
+    }
+
+    fn unposed_body(g: &Graph, n: usize) -> Mechanics {
+        let mut m = Mechanics::default();
+        m.swim_pitched = rest_body_axis(g, n)[2].abs() > 0.5;
+        for _ in 0..n {
+            m.append_with_yaw(g, [0.0; 3], 0.0);
+        }
+        m
+    }
+
+    #[test]
+    fn partial_calibration_completed_later_equals_full_cold_calibration() {
+        let mut bodies: Vec<(&str, crate::Genome)> = crate::development::eight_form_fixtures().to_vec();
+        bodies.push(("swimmer", crate::development::anguilliform_swimmer_fixture()));
+        let mut signs = [0usize; 2];
+        for (label, genome) in bodies {
+            let graph = crate::development::develop(&genome, 0.9, 0.1);
+            for n in [3, 7, graph.nodes.len()] {
+                let n = n.min(graph.nodes.len()).min(MAX_NODES);
+                // Cold and in full.
+                forget_calibration(&graph, n);
+                let mut full = unposed_body(&graph, n);
+                let sign_full = full.cached_turn_sign(&graph);
+                assert!(sign_full == 1.0 || sign_full == -1.0, "{label} n={n} sign {sign_full}");
+                signs[usize::from(sign_full < 0.0)] += 1;
+                // The forward half alone, then the sign on top of the stored half.
+                forget_calibration(&graph, n);
+                let fwd = unposed_body(&graph, n).pose_forward_angle(&graph);
+                assert_eq!(fwd.to_bits(), calibrated_bits(&full).0, "{label} n={n} rest_fwd");
+                let mut split = unposed_body(&graph, n);
+                let sign_split = split.cached_turn_sign(&graph);
+                assert_eq!(sign_split.to_bits(), sign_full.to_bits(), "{label} n={n} turn_sign");
+                assert_eq!(calibrated_bits(&split), calibrated_bits(&full), "{label} n={n}");
+                // A pose after the full run must not lose the sign.
+                let again = unposed_body(&graph, n).pose_forward_angle(&graph);
+                assert_eq!(again.to_bits(), fwd.to_bits(), "{label} n={n}");
+                let mut third = unposed_body(&graph, n);
+                third.ensure_cache(&graph, n);
+                assert_eq!(calibrated_bits(&third), calibrated_bits(&full), "{label} n={n}");
+                // The same from another thread, whose own table is empty.
+                let other = std::thread::scope(|s| {
+                    s.spawn(|| {
+                        let mut m = unposed_body(&graph, n);
+                        m.ensure_cache(&graph, n);
+                        calibrated_bits(&m)
+                    })
+                    .join()
+                    .unwrap()
+                });
+                assert_eq!(other, calibrated_bits(&full), "{label} n={n} other thread");
+            }
+        }
+        assert!(signs[0] > 0, "no body with a positive sign");
+    }
+
+    #[test]
+    fn calibration_table_keeps_eight_ways_and_the_known_sign() {
+        // Keys of one set, outside the range that any other test produces by hashing in practice.
+        let key = |i: u64| (0xABCD_0000_0000_0A55 | (i << 20), 0x5EED_0000 + i);
+        for i in 0..8 {
+            let (lo, hi) = key(i);
+            assert_eq!(cal_l2_index(lo), cal_l2_index(key(0).0));
+            cal_l2_store(lo, hi, i as f64 + 0.25, if i % 2 == 0 { 1.0 } else { CAL_NO_TURN_SIGN });
+        }
+        for i in 0..8 {
+            let (lo, hi) = key(i);
+            let sign = if i % 2 == 0 { 1.0 } else { CAL_NO_TURN_SIGN };
+            assert_eq!(cal_l2_lookup(lo, hi), Some((i as f64 + 0.25, sign)), "way {i}");
+            assert_eq!(cal_l2_lookup(lo, hi + 100), None, "both key halves count");
+        }
+        // Storing only the forward half again keeps a known sign; a later sign completes the entry.
+        cal_l2_store(key(2).0, key(2).1, 2.25, CAL_NO_TURN_SIGN);
+        assert_eq!(cal_l2_lookup(key(2).0, key(2).1), Some((2.25, 1.0)));
+        cal_l2_store(key(3).0, key(3).1, 3.25, -1.0);
+        assert_eq!(cal_l2_lookup(key(3).0, key(3).1), Some((3.25, -1.0)));
+        // A ninth key evicts the least recently used one only.
+        for i in [0, 1, 2, 3, 4, 5, 6] {
+            cal_l2_lookup(key(i).0, key(i).1).unwrap();
+        }
+        cal_l2_store(key(8).0, key(8).1, 8.25, 1.0);
+        assert_eq!(cal_l2_lookup(key(7).0, key(7).1), None);
+        for i in [0, 1, 2, 3, 4, 5, 6, 8] {
+            assert!(cal_l2_lookup(key(i).0, key(i).1).is_some(), "way {i} lost");
         }
     }
 
