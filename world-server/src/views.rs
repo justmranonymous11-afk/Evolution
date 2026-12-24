@@ -23,9 +23,9 @@ pub const CELLS: usize = sim_geo::mesh::CELLS;
 /// Rows of one organism page.
 pub const PAGE_DEFAULT: usize = 256;
 pub const PAGE_MAX: usize = 1024;
-/// Time between copies, in multiples of the copy time: about 5% of the run while someone reads,
+/// Time between copies, in multiples of the copy time: about 10% of the run while someone reads,
 /// 1% otherwise. The floors bound the work for small worlds.
-const SPACING_WATCHED: u32 = 19;
+const SPACING_WATCHED: u32 = 9;
 const SPACING_IDLE: u32 = 99;
 const FLOOR_WATCHED: Duration = Duration::from_millis(100);
 const FLOOR_IDLE: Duration = Duration::from_secs(1);
@@ -416,7 +416,7 @@ mod tests {
     #[test]
     fn copies_take_a_bounded_share_of_the_run() {
         let cost = Duration::from_millis(25);
-        assert_eq!(spacing(true, cost, 1), Duration::from_millis(475));
+        assert_eq!(spacing(true, cost, 1), Duration::from_millis(225));
         assert_eq!(spacing(true, cost, 3), 3 * spacing(true, cost, 1));
         assert_eq!(spacing(true, Duration::ZERO, 1), FLOOR_WATCHED);
         assert_eq!(spacing(false, Duration::ZERO, 1), FLOOR_IDLE);

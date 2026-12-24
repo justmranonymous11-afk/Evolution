@@ -104,7 +104,8 @@ def read(url_or_req, ticks=0):
     if ticks and PACE.rate is None:
         url = url_or_req if isinstance(url_or_req, str) else url_or_req.full_url
         PACE.measure(url.split("/api/")[0])
-    with urllib.request.urlopen(url_or_req, timeout=PACE.limit(ticks, REQUEST_FLOOR_S)) as response:
+    limit = PACE.limit(ticks, WAIT_FLOOR_S) if ticks else REQUEST_FLOOR_S
+    with urllib.request.urlopen(url_or_req, timeout=limit) as response:
         return json.load(response)
 
 

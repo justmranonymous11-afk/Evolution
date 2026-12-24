@@ -22,6 +22,16 @@ Keep all existing Gate 3 endpoints 100% compatible and re-verify `server_evidenc
    - `macro_packet` slices `organisms.skip(start).take(512)` on `(cell, id)`-sorted organisms. With `~5,000` organisms, `start=0` only covers cells `0..~280`.
    - Compute `start = w.life.organisms.partition_point(|o| o.cell < aoi).saturating_sub(count / 4)` so zooming into any reef/vent/shore cell `0..2561` streams local organisms in real time.
 
+**As built (2026-12-24)**
+
+- **Readers never wait for a tick.** One simulation thread owns every world. After each commit it may publish an immutable, `(cell, id)`-sorted copy (`world-server/src/views.rs`); every endpoint and socket reads the newest copy through `App::view(world)`. A lock released between ticks was rejected: one tick of a mature world takes up to seconds on a busy machine, `std::sync::Mutex` is not fair, and readers would slow the simulation. Reading the database instead was rejected because full snapshots exist only every 8,192 ticks.
+- **What it costs.** Copies are limited to about 10% of the run time while someone reads and 1% otherwise, so a view can be a few ticks old. It is always a committed state. Memory grows by about one extra copy per world.
+- **Batches.** A batch still commits atomically before anyone sees it, but it now holds 1 to 64 ticks, aiming at 125 ms, so the committed head follows a slow world closely. World state does not depend on the batch size.
+- **QA world 999.** `POST /api/qa/activate/{name}` takes `{"paused": true, "step_ticks": k}` with `k <= 8192`. The slot is always paused (`"paused": false` is refused), holds exactly one tick, is listed under `qa` in `/api/health` and not under `worlds`, and does not count towards the fork limit. Open sockets on world 999 get the new state, with its metadata block, when the slot is replaced.
+- **`GET /api/organisms/{world}?cell=&offset=&limit=`** also returns position, biomass and generation; at most 1,024 rows per page. Epitopes are decimal strings because browsers round numbers above 2^53; the confocal endpoint accepts the same strings for `probe_a` and `probe_b`.
+- **`aoi_cell`** needs `channel=2&format=gns3`. The lead of a quarter frame is taken from `min(count, 512)`, the most a frame can hold; with `count=2562` the plain formula would end before the requested cell. `start` then counts from there.
+- **`GET /api/cells/{world}`** returns the number of organisms and plants in each of the 2,562 cells.
+
 ---
 
 ## 2. Live Wire Pitfalls to Guard in `web-client`

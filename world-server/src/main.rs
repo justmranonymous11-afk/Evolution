@@ -47,6 +47,8 @@ const BATCH_TICKS: u64 = 64;
 /// Slow worlds commit shorter batches, so that the head follows them about this closely.
 /// At the default 512 ticks/s this is one full batch.
 const ROUND_TIME: Duration = Duration::from_millis(125);
+/// A round lasts at least this many times its commits, so a slow disk costs at most about 5%.
+const COMMIT_SPACING: u32 = 20;
 
 #[derive(Parser, Clone)]
 struct Args {
@@ -207,12 +209,13 @@ async fn checkpoint(
         .into_iter()
         .find(|x| x.name == name)
         .ok_or((StatusCode::NOT_FOUND, "unknown checkpoint".into()))?;
-    checkpoints::load(&s.dir, &e).map_err(bad)?;
-    Ok((
-        [("content-type", "application/octet-stream")],
-        fs::read(s.dir.join(e.file)).map_err(bad)?,
-    )
-        .into_response())
+    // Unpacking a mature world takes seconds, so other requests move off this thread meanwhile.
+    let body = tokio::task::block_in_place(|| {
+        checkpoints::load(&s.dir, &e)?;
+        anyhow::Ok(fs::read(s.dir.join(&e.file))?)
+    })
+    .map_err(bad)?;
+    Ok(([("content-type", "application/octet-stream")], body).into_response())
 }
 
 #[derive(Deserialize)]
@@ -342,7 +345,7 @@ async fn inspect(State(s): State<Arc<App>>, Path((id, tick)): Path<(u32, u64)>) 
     Ok(Json(json!({
         "tick": w.tick,
         "hash": match &w {
-            Past::Replayed(w) => w.hash().map_err(bad)?,
+            Past::Replayed(w) => tokio::task::block_in_place(|| w.hash()).map_err(bad)?,
             Past::Qa(q) => q.state_blake3.clone(),
         },
         "frame": w.frame,
@@ -356,10 +359,12 @@ async fn inspect(State(s): State<Arc<App>>, Path((id, tick)): Path<(u32, u64)>) 
 
 async fn globe(State(s): State<Arc<App>>, Path((id, tick)): Path<(u32, u64)>) -> HttpResult {
     let w = load_at(s, id, tick).await?;
-    let sites = (0..w.geo.cell_count())
-        .map(|i| w.geo.site(i, tick))
-        .collect::<Vec<_>>();
-    Ok(Json(json!({"tick": tick, "sites": sites})))
+    tokio::task::block_in_place(|| {
+        let sites = (0..w.geo.cell_count())
+            .map(|i| w.geo.site(i, tick))
+            .collect::<Vec<_>>();
+        Ok(Json(json!({"tick": tick, "sites": sites})))
+    })
 }
 
 async fn time_lapse(State(s): State<Arc<App>>, Path((id, tick)): Path<(u32, u64)>) -> HttpResult {
@@ -1188,16 +1193,15 @@ fn admin(command: AdminCommand, s: &App, db: &mut History, worlds: &mut Vec<Live
     }
 }
 
-/// Ticks of the next batch, when the last ones took `per_tick` each.
-fn batch_ticks(per_tick: Duration, rate: u64) -> u64 {
-    let round = ROUND_TIME.as_secs_f64();
-    let by_speed = (round / per_tick.as_secs_f64().max(1e-9)) as u64;
-    let by_rate = if rate == 0 {
-        BATCH_TICKS
-    } else {
-        (round * rate as f64) as u64
+/// Ticks of the next batch, when the last ones took `per_tick` each and `commits` to store.
+fn batch_ticks(per_tick: Duration, commits: Duration, rate: u64) -> u64 {
+    let round = ROUND_TIME.max(commits * COMMIT_SPACING).as_nanos();
+    let by_speed = round / per_tick.as_nanos().max(1);
+    let by_rate = match rate {
+        0 => u128::from(BATCH_TICKS),
+        r => round * u128::from(r) / 1_000_000_000,
     };
-    by_speed.min(by_rate).clamp(1, BATCH_TICKS)
+    by_speed.min(by_rate).clamp(1, BATCH_TICKS.into()) as u64
 }
 
 /// The only thread that steps worlds and writes history. Readers never lock a world: they see the
@@ -1226,6 +1230,7 @@ fn pump(
         }
         let mut advanced = 0;
         let round = Instant::now();
+        let mut commits = Duration::ZERO;
         let count = worlds.len() as u32;
         for live in worlds.iter_mut().filter(|l| !l.stopped) {
             let (id, w) = (live.id, &mut live.world);
@@ -1243,7 +1248,11 @@ fn pump(
             };
             let checkpoint =
                 w.tick % 8192 < n || traces.iter().any(|b| b.tick % protocol::YEAR == 0);
+            let start = Instant::now();
             db.commit(id, w, &traces, checkpoint)?;
+            if !checkpoint {
+                commits += start.elapsed();
+            }
             {
                 let mut rings = s.ring.lock().map_err(|_| anyhow!("ring mutex"))?;
                 let ring = rings
@@ -1264,7 +1273,7 @@ fn pump(
         if advanced == 0 {
             break;
         }
-        batch = batch_ticks(round.elapsed() / advanced as u32, a.ticks_per_second);
+        batch = batch_ticks(round.elapsed() / advanced as u32, commits, a.ticks_per_second);
         ticks_since_trim += advanced;
         if ticks_since_trim >= 8192 {
             ticks_since_trim = 0;
@@ -1497,6 +1506,20 @@ async fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batches_follow_the_tick_time_and_the_rate_limit() {
+        let ms = Duration::from_millis;
+        let none = Duration::ZERO;
+        assert_eq!(batch_ticks(ms(400), none, 512), 1);
+        assert_eq!(batch_ticks(ms(20), none, 512), 6);
+        assert_eq!(batch_ticks(none, none, 0), BATCH_TICKS);
+        assert_eq!(batch_ticks(none, none, 512), BATCH_TICKS);
+        assert_eq!(batch_ticks(none, none, 1), 1);
+        // Slow commits are spread over more ticks, never over more than one full batch.
+        assert_eq!(batch_ticks(ms(20), ms(30), 0), 30);
+        assert_eq!(batch_ticks(ms(20), ms(3000), 0), BATCH_TICKS);
+    }
 
     #[test]
     fn causal_snapshot_reports_live_prevalence_and_dormant_spores_separately() {
