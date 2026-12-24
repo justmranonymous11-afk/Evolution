@@ -1804,8 +1804,9 @@ impl OrganismWireOwned {
             senescence_load_ppm,
             last_senescence_tick,
             senescence_rem,
+            rest_pose: Default::default(),
         });
-        Organism {
+        let mut o = Organism {
             cell,
             id,
             atp_uj,
@@ -1888,7 +1889,11 @@ impl OrganismWireOwned {
             terrestrial_ticks,
             holdfast_bond_area_m2,
             holdfast_legacy_retention,
-        }
+        };
+        // Nothing else fills these before the next structural change, so a resumed world would
+        // recompute them for every body on every tick.
+        o.refresh_graph_scalars();
+        o
     }
 }
 

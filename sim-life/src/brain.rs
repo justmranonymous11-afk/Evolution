@@ -2376,6 +2376,9 @@ pub struct BrainAndSense {
     pub last_senescence_tick: u64,
     #[serde(skip)]
     pub senescence_rem: u16,
+    /// Pure cache for bodies without live node state (cloned and restored empty).
+    #[serde(skip)]
+    pub(crate) rest_pose: crate::RestPoseMemo,
 }
 
 impl BrainAndSense {
@@ -2387,6 +2390,7 @@ impl BrainAndSense {
             senescence_load_ppm: 0,
             last_senescence_tick: 0,
             senescence_rem: 0,
+            rest_pose: crate::RestPoseMemo::default(),
         }
     }
 }

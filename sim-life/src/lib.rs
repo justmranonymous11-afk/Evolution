@@ -13288,6 +13288,36 @@ const SQRT_U8: [f64; MAX_NODES + 1] = [
     5.656854249492381,
 ];
 
+/// Everything a rest pose depends on. `revision` and the lengths identify the graph, as in
+/// `mechanics::CacheKey`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RestPoseKey {
+    n: usize,
+    revision: u32,
+    graph_lens: [usize; 3],
+    heading_bits: u64,
+    on_dry_land: bool,
+}
+
+/// Node positions of a body without live node state, before translation to its position.
+#[derive(Debug)]
+struct RestPose {
+    key: RestPoseKey,
+    center: [f64; 3],
+    pos: Box<[[f64; 3]]>,
+}
+
+/// Last rest pose of one organism. Most bodies of a mature world never hold live node state and
+/// keep graph and heading, while positions are asked for every tick.
+#[derive(Debug, Default)]
+pub(crate) struct RestPoseMemo(std::sync::Mutex<Option<Box<RestPose>>>);
+
+impl Clone for RestPoseMemo {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Organism {
     // Tier 0: Cache Line 0 (`bk_phase1_par` dispatch) followed immediately by `expr` in Cache Line 1.
@@ -14022,7 +14052,7 @@ impl Organism {
             }
             return n;
         }
-        let mut tmp = if self.mechanics.pos.len() >= 2 {
+        if self.mechanics.pos.len() >= 2 {
             let mut m = self.mechanics.clone();
             let yaw = m
                 .planar_yaw(&self.graph)
@@ -14030,25 +14060,55 @@ impl Organism {
             while m.pos.len() < n {
                 m.append_with_yaw(&self.graph, [0.0; 3], yaw);
             }
-            m
-        } else {
-            let mut m = Mechanics::default();
-            m.swim_pitched = rest_body_axis(&self.graph, n)[2].abs() > 0.5;
-            for _ in 0..n {
-                m.append_with_yaw(&self.graph, [0.0; 3], 0.0);
-            }
-            if on_dry_land && m.cached_has_lateral_feet(&self.graph, n) {
-                m.align_legged_upright(&self.graph, heading_rad);
-            } else {
-                let fwd = m.cached_rest_forward_angle(&self.graph);
-                m.rotate_about_center_z(heading_rad - fwd);
-            }
-            m
+            let c = m.center();
+            m.translate([pos[0] - c[0], pos[1] - c[1], pos[2] - c[2]]);
+            out[..n].copy_from_slice(&m.pos[..n]);
+            return n;
+        }
+        let mut place = |pose: &RestPose| {
+            let c = pose.center;
+            out[..n].copy_from_slice(&pose.pos);
+            mechanics::translate_points(&mut out[..n], [pos[0] - c[0], pos[1] - c[1], pos[2] - c[2]]);
         };
-        let c = tmp.center();
-        tmp.translate([pos[0] - c[0], pos[1] - c[1], pos[2] - c[2]]);
-        out[..n].copy_from_slice(&tmp.pos[..n]);
+        let key = RestPoseKey {
+            n,
+            revision: self.graph.revision,
+            graph_lens: [self.graph.nodes.len(), self.graph.edges.len(), self.graph.webs.len()],
+            heading_bits: heading_rad.to_bits(),
+            on_dry_land,
+        };
+        // A busy lock only costs a recomputation: the pose is a pure function of graph and key.
+        let mut memo = self.brain.rest_pose.0.try_lock().ok();
+        if let Some(pose) = memo.as_deref().and_then(|m| m.as_deref()) {
+            if pose.key == key {
+                place(pose);
+                return n;
+            }
+        }
+        let pose = Box::new(self.build_rest_pose(key));
+        place(&pose);
+        if let Some(m) = memo.as_deref_mut() {
+            *m = Some(pose);
+        }
         n
+    }
+
+    /// Poses the first `key.n` graph nodes at rest, facing the key's heading.
+    fn build_rest_pose(&self, key: RestPoseKey) -> RestPose {
+        let n = key.n;
+        let heading_rad = f64::from_bits(key.heading_bits);
+        let mut m = Mechanics::default();
+        m.swim_pitched = rest_body_axis(&self.graph, n)[2].abs() > 0.5;
+        for _ in 0..n {
+            m.append_with_yaw(&self.graph, [0.0; 3], 0.0);
+        }
+        if key.on_dry_land && m.cached_has_lateral_feet(&self.graph, n) {
+            m.align_legged_upright(&self.graph, heading_rad);
+        } else {
+            let fwd = m.pose_forward_angle(&self.graph);
+            m.rotate_about_center_z(heading_rad - fwd);
+        }
+        RestPose { key, center: m.center(), pos: m.pos[..n].into() }
     }
 
     /// Deterministic 64-bit Blake3 hash of the organism's genome.
@@ -14745,8 +14805,9 @@ impl Organism {
         self.refresh_biomech_cache_with_act_ns(true)
     }
 
-    #[inline(always)]
-    fn refresh_biomech_cache_with_act_ns(&mut self, time_act: bool) -> u64 {
+    /// The part of the biomech cache that depends on graph, active node count and expression only.
+    #[inline]
+    pub(crate) fn refresh_graph_scalars(&mut self) {
         self.cached_density_radius = self.compute_density_and_radius_m();
         self.cached_density_key = self.density_cache_key();
         self.cached_root_r_p = self
@@ -14772,14 +14833,6 @@ impl Organism {
         )
         .clamp(0.0, 1.0);
         self.cached_built_gut_bar = self.compute_built_gut_bar();
-        let act_ns = if time_act {
-            let t_a = std::time::Instant::now();
-            self.mechanics.reconcile_actuator_energy(&self.graph, self.nodes);
-            t_a.elapsed().as_nanos() as u64
-        } else {
-            self.mechanics.reconcile_actuator_energy(&self.graph, self.nodes);
-            0
-        };
         self.cached_uv_shield = self.compute_uv_shield_factor();
         self.cached_expr_bits = (self.expr.neural.to_bits(), self.expr.muscle.to_bits());
         self.cached_neural_rec = libm::tanh(16.0 * self.expr.neural.max(0.0));
@@ -14787,7 +14840,19 @@ impl Organism {
         self.cached_expr_valid = true;
         self.cached_biomech_valid = true;
         self.refresh_heading_sincos();
-        act_ns
+    }
+
+    #[inline(always)]
+    fn refresh_biomech_cache_with_act_ns(&mut self, time_act: bool) -> u64 {
+        self.refresh_graph_scalars();
+        if time_act {
+            let t_a = std::time::Instant::now();
+            self.mechanics.reconcile_actuator_energy(&self.graph, self.nodes);
+            t_a.elapsed().as_nanos() as u64
+        } else {
+            self.mechanics.reconcile_actuator_energy(&self.graph, self.nodes);
+            0
+        }
     }
 
     #[inline(always)]
@@ -28954,6 +29019,39 @@ impl Life {
         true
     }
 
+    /// Makes `scratch_one_node_traits` hold the traits of every spore that may germinate at `tick`
+    /// and returns `(genome hash, spore index)` of those spores in ascending order.
+    /// Traits are a pure function of the genome, so entries stay valid across calls; only genomes
+    /// not seen before are developed. Entries of vanished spores go once they outnumber the live ones.
+    fn refresh_spore_traits(&mut self, tick: u64) -> Vec<((u64, u64), usize)> {
+        let skip_senescent = self.use_age_expenditure_senescence;
+        let traits = &self.scratch_one_node_traits;
+        let mut live: Vec<((u64, u64), usize)> = self
+            .spores
+            .par_iter()
+            .enumerate()
+            .filter(|(_, sp)| {
+                sp.biomass >= NODE_MASS && !(skip_senescent && sp.would_be_senescent_at(tick))
+            })
+            .map(|(idx, sp)| (genome_fast_hash128(&sp.genome), idx))
+            .collect();
+        live.par_sort_unstable();
+        let spore_hashes = live.clone();
+        live.dedup_by_key(|e| e.0);
+        let spores = &self.spores;
+        let fresh: Vec<((u64, u64), OneNodeTraits)> = live
+            .par_iter()
+            .filter(|(h, _)| !traits.contains_key(h))
+            .map(|&(h, idx)| (h, Self::compute_one_node_traits(&spores[idx].genome)))
+            .collect();
+        self.scratch_one_node_traits.extend(fresh);
+        if self.scratch_one_node_traits.len() > 2 * live.len() + 1024 {
+            self.scratch_one_node_traits
+                .retain(|h, _| live.binary_search_by_key(h, |e| e.0).is_ok());
+        }
+        spore_hashes
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan_energetic_germination(
         &mut self,
@@ -28976,20 +29074,11 @@ impl Life {
         if self.scratch_germ_failed.len() != CELLS {
             self.scratch_germ_failed.resize_with(CELLS, BTreeSet::new);
         }
-        if self.scratch_one_node_traits.len() >= 8192 {
-            self.scratch_one_node_traits.clear();
-        }
+        let spore_hashes = self.refresh_spore_traits(tick);
         let mut by_cell: BTreeMap<usize, Vec<(u64, usize)>> = BTreeMap::new();
         for (idx, sp) in self.spores.iter().enumerate() {
             if self.use_age_expenditure_senescence && sp.would_be_senescent_at(tick) {
                 continue;
-            }
-            if sp.biomass >= NODE_MASS && self.scratch_one_node_traits.len() < 8192 {
-                let g_hash = genome_fast_hash128(&sp.genome);
-                if !self.scratch_one_node_traits.contains_key(&g_hash) {
-                    let t = Self::compute_one_node_traits(&sp.genome);
-                    self.scratch_one_node_traits.insert(g_hash, t);
-                }
             }
             by_cell.entry(sp.cell % CELLS).or_default().push((sp.id, idx));
         }
@@ -29036,7 +29125,16 @@ impl Life {
             wakes: Vec<PlannedWake>,
             deferred: Vec<(usize, usize, u64)>,
         }
-        let traits_map = &self.scratch_one_node_traits;
+        // Both sequences ascend by hash, so one merge pass finds the traits of every spore.
+        let mut spore_traits: Vec<Option<(&(u64, u64), &OneNodeTraits)>> = vec![None; self.spores.len()];
+        let mut known = self.scratch_one_node_traits.iter();
+        let mut entry = known.next();
+        for &(h, idx) in &spore_hashes {
+            while entry.is_some_and(|(k, _)| *k < h) {
+                entry = known.next();
+            }
+            spore_traits[idx] = entry.filter(|(k, _)| **k == h);
+        }
         let failed_map = &self.scratch_germ_failed;
         let digest_map = &self.scratch_germ_cell_digest;
         let eval_cell = |sp_c: usize, idxs: &[(u64, usize)]| -> CellGermOut {
@@ -29152,18 +29250,12 @@ impl Life {
             }
             for off in 0..k {
                 let (sp_id, sp_idx) = idxs[(rot + off) % k];
-                let (sp_pos, sp_bio, g_hash) = {
-                    let sp = &self.spores[sp_idx];
-                    (sp.position, sp.biomass, genome_fast_hash128(&sp.genome))
-                };
-                if sp_bio < NODE_MASS {
+                let (sp_pos, sp_bio) = (self.spores[sp_idx].position, self.spores[sp_idx].biomass);
+                // Only spores below `NODE_MASS` have no entry here.
+                let Some((&g_hash, &traits)) = spore_traits[sp_idx] else {
+                    debug_assert!(sp_bio < NODE_MASS);
                     deferred_out.push((sp_c, sp_idx, sp_id));
                     continue;
-                }
-                let traits = if let Some(&t) = traits_map.get(&g_hash) {
-                    t
-                } else {
-                    Self::compute_one_node_traits(&self.spores[sp_idx].genome)
                 };
                 if !Self::exact_spore_pos_clears_spheres(
                     sp_pos,
