@@ -5,6 +5,7 @@ mod mutation_harness;
 mod physics;
 mod run_world;
 mod score_worlds;
+mod store;
 
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
@@ -66,7 +67,11 @@ enum Mode {
     #[command(name = "viral-refusal-bench")]
     ViralRefusalBench,
     #[command(name = "profile-8t")]
-    Profile8t,
+    Profile8t {
+        /// Physics profile: v21-base, v21-base-16k or v21-r2.
+        #[arg(long, default_value_t = PRODUCTION_PROFILE)]
+        profile: PhysicsProfile,
+    },
     #[command(name = "converge-legged")]
     ConvergeLegged,
     #[command(name = "diag-n8")]
@@ -626,7 +631,7 @@ fn drift(w: &World) -> [String; 8] {
 
 fn obs(w: &World) -> Value {
     let l = &w.life;
-    json!({
+    let mut line = json!({
         "tick": w.tick,
         "population": l.individual_count(),
         "sessile_count": l.sessile_flora.len(),
@@ -652,7 +657,13 @@ fn obs(w: &World) -> Value {
         "active_strains": w.patho.arena.active_count(),
         "infected_hosts": w.patho.infected_host_count(),
         "particle_umol": w.patho.particle_total()
-    })
+    });
+    // `active_strains` counts extinct ancestors too and `infected_hosts` counts spores too.
+    // The evidence scripts read this line, so both stay and the exact counts stand beside them.
+    if let Value::Object(map) = &mut line {
+        map.extend(score_worlds::census(w));
+    }
+    line
 }
 
 fn midranks(v: &[f64]) -> Vec<f64> {
@@ -2069,9 +2080,17 @@ fn audit(out: &Path) -> Result<()> {
 
 fn run_diag_fused(out_path: Option<&Path>) -> Result<()> {
     const N_TICKS: u64 = 64;
+    // The hash is pinned for this profile, whatever the production profile is.
+    const PINNED_PROFILE: PhysicsProfile = PhysicsProfile::V21Base;
     const PINNED_HASH: &str = "f75f866c2e93a7f31a1ca29116bc6f47eb26d0fca80d20987b9002e838bae5ea";
 
-    let mut w = sim(World::new_saturated_benchmark(CANONICAL_SEED, 4096, 16384))?;
+    let mut w = sim(World::new_saturated_benchmark_with_profile(
+        CANONICAL_SEED,
+        4096,
+        16384,
+        PINNED_PROFILE,
+    ))?;
+    let physics = physics_json(&w);
     let _ = sim(w.seed_viral_strains(2))?;
     sim(w.advance(8))?;
     sim(w.audit())?;
@@ -2170,6 +2189,7 @@ fn run_diag_fused(out_path: Option<&Path>) -> Result<()> {
     let doc = json!({
         "ticks": N_TICKS,
         "threads": 8,
+        "physics": physics,
         "raw_ms_per_tick": raw_ms_per_tick,
         "diag_ms_per_tick": diag_ms_per_tick,
         "raw_tps": if raw_ms_per_tick > 0.0 { 1000.0 / raw_ms_per_tick } else { 0.0 },
@@ -2462,8 +2482,8 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
-        Mode::Profile8t => {
-            let res = bench::run_profile_8t()?;
+        Mode::Profile8t { profile } => {
+            let res = bench::run_profile_8t(profile)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }

@@ -738,13 +738,19 @@ pub fn run_saturation_bench(profile: PhysicsProfile) -> Result<Value> {
 }
 
 /// Diagnostic 1-thread vs 8-thread per-phase & per-sub-span profiler on the exact Gate 1 saturation fixture.
-pub fn run_profile_8t() -> Result<Value> {
+pub fn run_profile_8t(profile: PhysicsProfile) -> Result<Value> {
     let contract = verification::GateContract::load_frozen().map_err(anyhow::Error::msg)?;
     let free_target = contract.get_u64("gate1.cpu", "free").map_err(anyhow::Error::msg)? as usize;
     let sessile_target = contract.get_u64("gate1.cpu", "sessile").map_err(anyhow::Error::msg)? as usize;
 
-    let mut w = World::new_saturated_benchmark(CANONICAL_SEED, free_target, sessile_target)
-        .map_err(anyhow::Error::msg)?;
+    let mut w = World::new_saturated_benchmark_with_profile(
+        CANONICAL_SEED,
+        free_target,
+        sessile_target,
+        profile,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let physics = physics_json(&w);
     let seeded_strains = w.seed_viral_strains(2).map_err(anyhow::Error::msg)?;
     ensure!(
         seeded_strains.len() == 2 && seeded_strains[0] != seeded_strains[1],
@@ -1131,6 +1137,7 @@ pub fn run_profile_8t() -> Result<Value> {
     });
 
     Ok(json!({
+        "physics": physics,
         "sample_ticks": sample_ticks,
         "world_audit_passed": world_audit_passed,
         "workload_hashes_match": workload_hashes_match,

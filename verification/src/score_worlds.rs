@@ -1,8 +1,8 @@
 //! `score-worlds`: ecology and swim scores of saved checkpoints in one table, without stepping them.
 use crate::physics::{physics_json, profile_name};
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use rayon::prelude::*;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sim_world::World;
 use std::{
     fs,
@@ -12,6 +12,16 @@ use std::{
 use world_server::history::unpack_with_provenance;
 
 const HEADING_ROTATIONS: usize = 8;
+
+const ECOLOGY: [&str; 20] = [
+    "#", "tick", "seed", "photon", "cap", "pop", "spores", "inf_live", "inf_dormant",
+    "strains_extant", "strains_resident", "anchored", "flora", "bio_live", "bio_spore",
+    "bio_flora", "clades", "disparity", "max_nodes", "pred_deaths",
+];
+const SWIM: [&str; 11] = [
+    "#", "off_v_ratio", "off_gain", "world_v_ratio", "world_gain", "tier", "cohort", "strict",
+    "rot8_mean_gain", "rot8_pos", "seconds",
+];
 
 /// Swim scores of one world: the gate score with the world's own settings, the old call that
 /// fixes them to off, and the spread over eight heading rotations (each with its own shuffle
@@ -56,7 +66,7 @@ pub fn swim_scores(w: &World) -> Value {
     })
 }
 
-/// Living carbon by where it sits. `anchored` is the part of `live` held by anchored organisms.
+/// Living carbon by where it sits. `anchored_organisms` is a part of `live`.
 pub fn biomass_json(w: &World) -> Value {
     let l = &w.life;
     let live: i128 = l.organisms.iter().map(|o| i128::from(o.biomass)).sum();
@@ -67,19 +77,44 @@ pub fn biomass_json(w: &World) -> Value {
         .map(|o| i128::from(o.biomass))
         .sum();
     let spore: i128 = l.spores.iter().map(|s| i128::from(s.biomass)).sum();
-    let sessile: i128 = l.sessile_flora.iter().map(|f| i128::from(f.biomass)).sum();
+    let flora: i128 = l.sessile_flora.iter().map(|f| i128::from(f.biomass)).sum();
     json!({
         "live": live as i64,
-        "anchored": anchored as i64,
+        "anchored_organisms": anchored as i64,
         "spore": spore as i64,
-        "sessile": sessile as i64,
+        "sessile_flora": flora as i64,
         "total": l.organic_total(),
     })
 }
 
+/// Host, strain and sessile counts, each named for exactly what it counts.
+pub fn census(w: &World) -> Map<String, Value> {
+    let l = &w.life;
+    let hosts = w.live_viral_prevalence();
+    let arena = &w.patho.arena;
+    let anchored = || l.organisms.iter().filter(|o| o.sessile_anchored);
+    [
+        ("infected_live", hosts.live_infected),
+        ("infected_dormant", hosts.dormant_infected),
+        // With a host or free particles, against all arena slots in use, extinct ancestors too.
+        ("strains_extant", arena.extant_count()),
+        ("strains_resident", arena.active_count()),
+        // Flora records of their own, against organisms that have settled.
+        ("sessile_flora", l.sessile_flora.len()),
+        ("anchored_organisms", anchored().count()),
+        (
+            "anchored_with_sway",
+            anchored().filter(|o| o.modal_sway.is_some()).count(),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, n)| (name.to_string(), json!(n)))
+    .collect()
+}
+
 /// Physics fields a checkpoint format does not store. The legacy loader sets them: switches off,
 /// protocol strain limits, `p2_spatial_eps` at its default. No profile is applied.
-fn fields_not_in_file(format_version: u32) -> Vec<&'static str> {
+pub fn fields_not_in_file(format_version: u32) -> Vec<&'static str> {
     let groups: [(u32, &[&'static str]); 6] = [
         (
             9,
@@ -129,7 +164,7 @@ fn score_file(path: &Path) -> Result<(World, Value)> {
     let u = unpack_with_provenance(&bytes).with_context(|| format!("load {}", path.display()))?;
     let w = u.world;
     let m = w.life.metrics();
-    let row = json!({
+    let mut row = json!({
         "file": path.display().to_string(),
         "file_blake3": blake3::hash(&bytes).to_hex().to_string(),
         "format_version": u.format_version,
@@ -140,9 +175,6 @@ fn score_file(path: &Path) -> Result<(World, Value)> {
         "physics": physics_json(&w),
         "population": m.population,
         "spores": m.spore_count,
-        "sessile": m.sessile_count,
-        "sessile_flora": w.life.sessile_flora.len(),
-        "anchored": w.life.organisms.iter().filter(|o| o.sessile_anchored).count(),
         "biomass_umol": biomass_json(&w),
         "clades": m.isolated_clades,
         "disparity": m.disparity,
@@ -151,6 +183,9 @@ fn score_file(path: &Path) -> Result<(World, Value)> {
         "swim": swim_scores(&w),
         "seconds": started.elapsed().as_secs_f64(),
     });
+    if let Value::Object(map) = &mut row {
+        map.extend(census(&w));
+    }
     Ok((w, row))
 }
 
@@ -170,6 +205,13 @@ fn switches_text(w: &World) -> String {
         .collect();
     let on = if on.is_empty() { "none".to_string() } else { on.join(", ") };
     format!("{}; on: {on}", values.join(", "))
+}
+
+fn error_row(id: &str, columns: usize) -> Vec<String> {
+    let mut row = vec!["-".to_string(); columns];
+    row[0] = id.to_string();
+    row[1] = "error".to_string();
+    row
 }
 
 fn print_table(title: &str, head: &[&str], rows: &[Vec<String>]) {
@@ -197,6 +239,8 @@ fn print_table(title: &str, head: &[&str], rows: &[Vec<String>]) {
     }
 }
 
+/// Scores every file it can. A file that cannot be read becomes an error row; the table is saved
+/// with the others and the command then fails.
 pub fn command(ckpts: &[PathBuf], threads: usize, out: &Path) -> Result<()> {
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads.max(1))
@@ -205,9 +249,23 @@ pub fn command(ckpts: &[PathBuf], threads: usize, out: &Path) -> Result<()> {
     let mut rows = Vec::with_capacity(ckpts.len());
     let mut ecology = Vec::new();
     let mut swim = Vec::new();
+    let mut failed = 0usize;
     for (i, path) in ckpts.iter().enumerate() {
-        let (w, row) = pool.install(|| score_file(path))?;
         let id = format!("[{}]", i + 1);
+        let (w, row) = match pool.install(|| score_file(path)) {
+            Ok(scored) => scored,
+            Err(e) => {
+                failed += 1;
+                println!("{id} {}\n    ERROR: {e:#}", path.display());
+                ecology.push(error_row(&id, ECOLOGY.len()));
+                swim.push(error_row(&id, SWIM.len()));
+                rows.push(json!({
+                    "file": path.display().to_string(),
+                    "error": format!("{e:#}"),
+                }));
+                continue;
+            }
+        };
         println!(
             "{id} {} (format v{}, profile {})\n    {}",
             path.display(),
@@ -229,10 +287,15 @@ pub fn command(ckpts: &[PathBuf], threads: usize, out: &Path) -> Result<()> {
             int(&row["physics"]["strain_cap"]),
             int(&row["population"]),
             int(&row["spores"]),
-            int(&row["sessile"]),
+            int(&row["infected_live"]),
+            int(&row["infected_dormant"]),
+            int(&row["strains_extant"]),
+            int(&row["strains_resident"]),
+            int(&row["anchored_organisms"]),
+            int(&row["sessile_flora"]),
             int(&b["live"]),
             int(&b["spore"]),
-            int(&b["sessile"]),
+            int(&b["sessile_flora"]),
             int(&row["clades"]),
             format!("{:.4}", row["disparity"].as_f64().unwrap_or(f64::NAN)),
             int(&row["max_nodes"]),
@@ -259,23 +322,73 @@ pub fn command(ckpts: &[PathBuf], threads: usize, out: &Path) -> Result<()> {
         ]);
         rows.push(row);
     }
-    print_table(
-        "Ecology (biomass in umol C)",
-        &[
-            "#", "tick", "seed", "photon", "cap", "pop", "spores", "sessile", "bio_live",
-            "bio_spore", "bio_sessile", "clades", "disparity", "max_nodes", "pred_deaths",
-        ],
-        &ecology,
-    );
+    print_table("Ecology (biomass in umol C)", &ECOLOGY, &ecology);
     print_table(
         "Swim score (off = old call with all four settings off, world = the world's own settings)",
-        &[
-            "#", "off_v_ratio", "off_gain", "world_v_ratio", "world_gain", "tier", "cohort",
-            "strict", "rot8_mean_gain", "rot8_pos", "seconds",
-        ],
+        &SWIM,
         &swim,
     );
     crate::save(out, "score_worlds.json", &json!({ "worlds": rows }))?;
     println!("\nsaved {}", out.join("score_worlds.json").display());
+    ensure!(failed == 0, "{failed} of {} files could not be scored", ckpts.len());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::tests::TempDir;
+    use world_server::history::pack;
+
+    #[test]
+    fn an_unreadable_file_becomes_a_row_and_fails_the_command() {
+        let dir = TempDir::new("score_worlds");
+        let (good, bad) = (dir.0.join("good.gnsz"), dir.0.join("bad.gnsz"));
+        let mut w = World::new(811).unwrap();
+        w.advance(16).unwrap();
+        fs::write(&good, pack(&w).unwrap().1).unwrap();
+        fs::write(&bad, b"not a checkpoint").unwrap();
+        let files = [bad.clone(), good.clone(), dir.0.join("absent.gnsz"), good.clone()];
+        let err = command(&files, 2, &dir.0).unwrap_err().to_string();
+        assert!(err.contains("2 of 4"), "{err}");
+        let saved: Value =
+            serde_json::from_slice(&fs::read(dir.0.join("score_worlds.json")).unwrap()).unwrap();
+        let rows = saved["worlds"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert!(rows[0]["error"].as_str().unwrap().contains("invalid checkpoint"));
+        assert!(rows[2]["error"].as_str().unwrap().contains("read"));
+        for i in [1, 3] {
+            assert!(rows[i]["error"].is_null());
+            assert_eq!(rows[i]["tick"], json!(16));
+            assert_eq!(rows[i]["population"], json!(w.life.organisms.len()));
+        }
+        assert!(command(&[good], 2, &dir.0).is_ok());
+    }
+
+    /// The old short names mixed live hosts with spores and live strains with extinct ones.
+    #[test]
+    fn census_separates_live_dormant_extant_and_resident() {
+        let mut w = World::new(811).unwrap();
+        w.advance(32).unwrap();
+        w.seed_viral_strains(2).unwrap();
+        w.advance(256).unwrap();
+        let c = census(&w);
+        let n = |k: &str| c[k].as_u64().unwrap() as usize;
+        assert!(n("infected_live") <= w.life.organisms.len());
+        assert!(n("infected_dormant") <= w.life.spores.len());
+        assert_eq!(
+            n("infected_live") + n("infected_dormant"),
+            w.patho.infected_host_count()
+        );
+        assert_eq!(n("strains_extant"), w.patho.extant_viral_strain_count());
+        assert_eq!(n("strains_resident"), w.patho.arena.active_count());
+        assert!(n("strains_extant") <= n("strains_resident"));
+        assert_eq!(n("sessile_flora"), w.life.sessile_flora.len());
+        assert!(n("anchored_with_sway") <= n("anchored_organisms"));
+        // The metric that was reported as "sessile" is the sum of two of them.
+        assert_eq!(
+            w.life.metrics().sessile_count,
+            n("sessile_flora") + n("anchored_with_sway")
+        );
+    }
 }
