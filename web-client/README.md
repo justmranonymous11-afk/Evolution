@@ -59,8 +59,9 @@ bioluminescence. Bodies move only between streamed states.
 
 Computed from those:
 
-- The surface between cell centres is interpolated. It passes through every streamed elevation and
-  stays within the range of the neighbouring cells to about 0.15 m.
+- The surface between cell centres is interpolated. It passes through every streamed elevation and is
+  held to the range of the cells around it: 99% of the ground lies within 0.22 m of that range, and
+  at worst, beside the steepest relief, 1.2 m outside it.
 - The simulation gives a cell one level bed; the drawn bed slopes between cells. A body keeps its
   streamed height above the bed, so its height above the planet's centre can differ from the
   streamed one. Of 8,192 bodies on the reference world 5% stood more than 10 cm off, 1% more than
