@@ -1,5 +1,6 @@
 //! Competition of genotypes recovered from two stored states. Cohort tags and
 //! ancestry evidence live entirely in the observer. The engine never sees them.
+use crate::jobs::Stop;
 use anyhow::{anyhow, ensure, Result};
 use serde_json::{json, Value};
 use sim_world::World;
@@ -16,7 +17,7 @@ struct Selection {
     modern: u64,
     evidence: Value,
 }
-fn select(historical: &World, present: &World) -> Result<Selection> {
+fn select(historical: &World, present: &World, stop: &Stop) -> Result<Selection> {
     let first = historical
         .life
         .organisms
@@ -61,6 +62,7 @@ fn select(historical: &World, present: &World) -> Result<Selection> {
         })
         .collect();
     while replay.tick < present.tick {
+        stop.check()?;
         replay.step().map_err(|e| anyhow!(e))?;
         if replay.tick % 8 != 0 {
             continue;
@@ -157,7 +159,7 @@ fn observe_descendants(
 
 /// Run a deterministic common-environment competition in a private clone.
 pub fn assay(ancestor: &World, present: &World, ticks: u64) -> Result<Value> {
-    assay_selected(ancestor, present, ticks, None, None)
+    assay_selected(ancestor, present, ticks, None, None, &Stop::default())
 }
 
 /// Run a deterministic common-environment competition allowing explicit caller selection of
@@ -169,6 +171,7 @@ pub fn assay_selected(
     ticks: u64,
     ancestor_id: Option<u64>,
     present_id: Option<u64>,
+    stop: &Stop,
 ) -> Result<Value> {
     ensure!(
         ancestor.tick < present.tick,
@@ -186,7 +189,7 @@ pub fn assay_selected(
         .ok_or_else(|| anyhow!("tick overflow"))?;
     let selection = if ancestor_id.is_some() || present_id.is_some() {
         let base = if ancestor_id.is_none() || present_id.is_none() {
-            Some(select(ancestor, present)?)
+            Some(select(ancestor, present, stop)?)
         } else {
             None
         };
@@ -222,7 +225,7 @@ pub fn assay_selected(
             }),
         }
     } else {
-        select(ancestor, present)?
+        select(ancestor, present, stop)?
     };
     let a = ancestor
         .life
@@ -250,6 +253,7 @@ pub fn assay_selected(
     let mut birth_counts = [0u64; 2];
     let mut deaths = [0u64; 2];
     while trial.tick < end {
+        stop.check()?;
         trial.step().map_err(|e| anyhow!(e))?;
         if trial.tick % 8 != 0 {
             continue;

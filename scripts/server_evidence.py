@@ -10,6 +10,7 @@ Verifies:
 """
 import argparse
 import asyncio
+import collections
 import contextlib
 import json
 import math
@@ -43,7 +44,8 @@ GATE = tomllib.loads((ROOT / "verification" / "gates.toml").read_text(encoding="
 
 # Time limits only decide when a stuck server is given up on; none of them is a pass criterion.
 # A young world advances by hundreds of ticks/s and a mature one by a few, so each limit that waits
-# for simulated ticks follows the slowest tick rate measured so far, between its floor and CEILING_S.
+# for simulated ticks follows the measured tick rate, between its floor and CEILING_S. A server that
+# stops advancing is given up on after STALL_S, whatever the rate was.
 MARGIN = 4.0  # allowed slowdown against the measured rate
 CEILING_S = 48 * 3600.0
 REQUEST_FLOOR_S = 20.0
@@ -51,20 +53,34 @@ READY_FLOOR_S = 30.0
 STOP_FLOOR_S = 15.0
 WAIT_FLOOR_S = 180.0
 SOAK_FLOOR_S = 1200.0
+STALL_S = 300.0  # longest time without a new committed tick; world-server commits every few ticks
+RATE_WINDOWS = 31  # measurements behind one rate, at least 5 s each
 BATCH_TICKS = 64  # most ticks world-server commits at once
 REPLAY_TICKS = 8192  # its snapshot interval: most ticks replayed behind one history read
 
 
 class Pace:
-    """Slowest tick rate of any running world, measured from the committed heads."""
+    """Typical tick rate of the slowest running world, measured from the committed heads.
+
+    The rate of a world is the median of its last windows: it follows a world that grows slower with
+    age, while a single freeze, which fills one window, does not change it.
+    """
 
     def __init__(self):
-        self.rate = None
+        self.before = None
         self.marks = {}
+        self.windows = {}
+
+    @property
+    def rate(self):
+        rates = [statistics.median(w) for w in self.windows.values()]
+        return min(rates) if rates else self.before
 
     def restart(self):
-        """A new server process: heads start over, the rate measured so far stays."""
+        """A new server process: heads start over; the last rate holds until there is a new one."""
+        self.before = self.rate
         self.marks = {}
+        self.windows = {}
 
     def observe(self, worlds, window_s=5.0):
         now = time.monotonic()
@@ -72,8 +88,8 @@ class Pace:
             t0, h0 = self.marks.setdefault(world, (now, head))
             if quarantined or head <= h0 or now - t0 < window_s:
                 continue
-            rate = (head - h0) / (now - t0)
-            self.rate = rate if self.rate is None else min(self.rate, rate)
+            rates = self.windows.setdefault(world, collections.deque(maxlen=RATE_WINDOWS))
+            rates.append((head - h0) / (now - t0))
             self.marks[world] = (now, head)
 
     def measure(self, origin):
@@ -84,19 +100,55 @@ class Pace:
             time.sleep(0.1)
 
     def limit(self, ticks, floor_s):
-        if self.rate is None or ticks <= 0:
+        rate = self.rate
+        if rate is None or ticks <= 0:
             return floor_s
-        return min(max(floor_s, MARGIN * ticks / self.rate), CEILING_S)
+        return min(max(floor_s, MARGIN * ticks / rate), CEILING_S)
 
     def report(self):
         return {
-            "slowest_measured_ticks_per_second": self.rate,
+            "last_measured_ticks_per_second": self.rate,
             "slowdown_margin": MARGIN,
             "ceiling_seconds": CEILING_S,
+            "stall_limit_seconds": STALL_S,
         }
 
 
+class Stalls:
+    """Time without a new committed tick per world, and the longest one of each server run.
+
+    Seen at the polling interval, while a wait or the soak loop watches the heads.
+    """
+
+    def __init__(self):
+        self.run = ""
+        self.moved = {}
+        self.longest = {}
+
+    def restart(self, run):
+        self.run = run
+        self.moved = {}
+
+    def observe(self, worlds):
+        """Returns the running stall of every world, in seconds."""
+        now = time.monotonic()
+        stalls = {}
+        for world, _, head, quarantined in worlds:
+            t, last = self.moved.get(world, (now, head))
+            stalls[world] = now - t
+            if not quarantined:
+                key = f"{self.run}/{world}"
+                self.longest[key] = max(self.longest.get(key, 0.0), now - t)
+            self.moved[world] = (now if head != last else t, head)
+        return stalls
+
+    def resume(self):
+        """Observation was interrupted, so the time since the last one says nothing."""
+        self.moved = {}
+
+
 PACE = Pace()
+STALLS = Stalls()
 
 
 def read(url_or_req, ticks=0):
@@ -133,6 +185,7 @@ def process_rss_bytes(pid: int) -> int:
 def daemon(folder: Path, db: Path, *args, qa_dir: Path):
     p = port()
     PACE.restart()
+    STALLS.restart(db.stem)
     kwargs = {}
     if os.name == "nt":
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -180,23 +233,24 @@ def daemon(folder: Path, db: Path, *args, qa_dir: Path):
 
 
 def wait_head(child, url, target, world=0):
-    start = moved = time.monotonic()
-    first = last = None
+    start = time.monotonic()
+    first = None
+    STALLS.resume()
     while True:
         worlds = read(url + "/api/health")["worlds"]
         head = next(r[2] for r in worlds if r[0] == world)
-        now = time.monotonic()
-        if head != last:
-            first, last, moved = head if first is None else first, head, now
+        elapsed = time.monotonic() - start
+        first = head if first is None else first
+        stalled = STALLS.observe(worlds)[world]
         PACE.observe(worlds, window_s=0.5 if head >= target else 5.0)
         if head >= target:
             return head
         if child.poll() is not None:
             raise RuntimeError("premature server termination")
-        if now - start > PACE.limit(target - first, WAIT_FLOOR_S) or now - moved > PACE.limit(BATCH_TICKS, WAIT_FLOOR_S):
+        if elapsed > PACE.limit(target - first, WAIT_FLOOR_S) or stalled > STALL_S:
             raise RuntimeError(
-                f"world {world} reached tick {head} of {target} in {now - start:.0f} s, "
-                f"last progress {now - moved:.0f} s ago, slowest rate {PACE.rate} ticks/s"
+                f"world {world} reached tick {head} of {target} in {elapsed:.0f} s, "
+                f"last progress {stalled:.0f} s ago, rate {PACE.rate} ticks/s"
             )
         time.sleep(0.025)
 
@@ -527,7 +581,7 @@ async def soak(folder: Path, qa: Path):
         first_observed_past_playback = None
         start = time.monotonic()
         rss = []
-        moved = {wid: (start, head) for wid, head in heads.items()}
+        STALLS.observe(baseline["worlds"])
         end = asyncio.Event()
         tasks = {(wid, ch): asyncio.create_task(subscribe(origin, wid, ch, end)) for wid in heads for ch in range(1, 8)}
         try:
@@ -537,6 +591,7 @@ async def soak(folder: Path, qa: Path):
             while True:
                 await asyncio.sleep(max(0, deadline - time.monotonic()))
                 state = await asyncio.to_thread(read, origin + "/api/health")
+                stalled = max(STALLS.observe(state["worlds"]).values())
                 elapsed = time.monotonic() - start
                 mem = process_rss_bytes(child.pid)
                 rss.append([elapsed, mem])
@@ -546,16 +601,11 @@ async def soak(folder: Path, qa: Path):
                 if elapsed >= GATE["wall_seconds_min"] and min(progress.values()) >= GATE["live_ticks_min"]:
                     break
                 PACE.observe(state["worlds"])
-                now = time.monotonic()
-                for wid, _, head, _ in state["worlds"]:
-                    if head != moved[wid][1]:
-                        moved[wid] = (now, head)
-                stalled = max(now - t for t, _ in moved.values())
                 allowed = max(PACE.limit(GATE["live_ticks_min"], SOAK_FLOOR_S), GATE["wall_seconds_min"])
-                if elapsed > allowed or stalled > PACE.limit(BATCH_TICKS, WAIT_FLOOR_S):
+                if elapsed > allowed or stalled > STALL_S:
                     raise RuntimeError(
                         f"soak made insufficient progress: {progress} ticks in {elapsed:.0f} s of {allowed:.0f} s allowed, "
-                        f"longest stall {stalled:.0f} s, slowest rate {PACE.rate} ticks/s"
+                        f"last progress of the slowest world {stalled:.0f} s ago, rate {PACE.rate} ticks/s"
                     )
                 if any(task.done() for task in tasks.values()):
                     for task in tasks.values():
@@ -614,6 +664,7 @@ async def soak(folder: Path, qa: Path):
             "seconds": elapsed,
             "live_ticks": progress,
             "time_limits": PACE.report(),
+            "longest_stall_seconds": STALLS.longest,
             "actual_rss_samples": rss,
             "peak_rss": max(n for _, n in rss),
             "rss_slope_percent_minute": drift,
@@ -676,6 +727,11 @@ def recovery(folder: Path, qa: Path, origin_file: Path):
         child.kill()
         child.wait()
         assert child.returncode != 0
+    # The job must still have been pending when the process died. Reading only, so that the restarted
+    # server finds the write-ahead log exactly as the kill left it.
+    with contextlib.closing(sqlite3.connect(f"file:{dbp.as_posix()}?mode=ro", uri=True)) as db:
+        kill_tick = db.execute("SELECT head FROM worlds WHERE id=0").fetchone()[0]
+    assert YEAR <= kill_tick < target, f"killed at tick {kill_tick}, outside [{YEAR}, {target})"
     with daemon(folder, dbp, "--ticks-per-second", 0, qa_dir=qa) as (child, url):
         wait_head(child, url, target)
         recovered = read(url + f"/api/history/0/{target}", REPLAY_TICKS)
@@ -714,10 +770,12 @@ def recovery(folder: Path, qa: Path, origin_file: Path):
             "private_ancestor_competition": ancestor["pass"],
         },
         "time_limits": PACE.report(),
+        "longest_stall_seconds": STALLS.longest,
         "ancestor_assay": ancestor,
         "historical_forks": historical_forks,
         "persisted_pending_snapshot": list(row),
         "pending_jobs": diagnostic["pending"],
+        "kill_tick": kill_tick,
         "commit_tick": target,
         "reference": reference["hash"],
         "recovered": recovered["hash"],

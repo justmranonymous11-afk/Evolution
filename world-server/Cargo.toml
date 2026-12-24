@@ -14,7 +14,7 @@ blake3.workspace = true
 rayon.workspace = true
 protocol.workspace = true
 axum = { version = "0.8", features = ["ws"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "signal", "sync"] }
 rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 zstd = "0.13"
 clap = { version = "4", features = ["derive"] }

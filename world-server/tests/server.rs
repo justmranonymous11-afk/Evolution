@@ -45,10 +45,15 @@ impl Drop for Server {
 }
 impl Server {
     fn start(args: &[&str]) -> Self {
+        Self::start_logging(args, Stdio::inherit())
+    }
+
+    fn start_logging(args: &[&str], log: Stdio) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_world-server"))
             .args(["--bind", "127.0.0.1:0"])
             .args(args)
             .stdout(Stdio::piped())
+            .stderr(log)
             .spawn()
             .unwrap();
         let mut line = String::new();
@@ -70,7 +75,8 @@ impl Server {
     }
 
     /// Sends the target exactly as given; HTTP libraries would normalise dot segments away.
-    fn request(&self, method: &str, target: &str, body: Option<&Value>) -> (u16, String, Vec<u8>) {
+    /// Dropping the returned stream abandons the request.
+    fn send(&self, method: &str, target: &str, body: Option<&Value>) -> TcpStream {
         let mut s = self.connect();
         let body = body.map_or(String::new(), Value::to_string);
         write!(
@@ -79,6 +85,11 @@ impl Server {
             body.len()
         )
         .unwrap();
+        s
+    }
+
+    fn request(&self, method: &str, target: &str, body: Option<&Value>) -> (u16, String, Vec<u8>) {
+        let mut s = self.send(method, target, body);
         let mut raw = vec![];
         s.read_to_end(&mut raw).unwrap();
         let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
@@ -98,6 +109,13 @@ impl Server {
         let value = serde_json::from_slice(&body)
             .unwrap_or_else(|_| json!(String::from_utf8_lossy(&body).into_owned()));
         (status, value)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn threads(&self) -> usize {
+        std::fs::read_dir(format!("/proc/{}/task", self.child.id()))
+            .unwrap()
+            .count()
     }
 
     fn head(&self, world: u64) -> u64 {
@@ -262,7 +280,8 @@ fn readers_are_served_while_the_pump_runs_and_a_kill_loses_nothing() {
 fn the_pump_reaches_the_same_state_as_a_plain_run() {
     let f = Folder::new("state");
     let db = f.path("w.sqlite");
-    let mut server = Server::start(&["--db", &db, "--ticks-per-second", "0", "--until-tick", "8192"]);
+    // It ends inside a batch, so nothing but the pump puts the snapshot on the 8,192-tick boundary.
+    let mut server = Server::start(&["--db", &db, "--ticks-per-second", "0", "--until-tick", "8250"]);
     // Readers trigger as many copies as the pump allows.
     while server.child.try_wait().unwrap().is_none() {
         if let Ok(mut s) = TcpStream::connect(&server.address) {
@@ -271,9 +290,21 @@ fn the_pump_reaches_the_same_state_as_a_plain_run() {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    let db = rusqlite::Connection::open(&db).unwrap();
+    let ticks = |query: &str| -> Vec<u64> {
+        let mut stmt = db.prepare(query).unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    };
+    // Batch sizes follow the machine, but the stored ticks do not.
+    assert_eq!(ticks("SELECT tick FROM snapshots ORDER BY tick"), [0, 8192]);
+    assert_eq!(
+        ticks("SELECT tick FROM globe_frames ORDER BY tick"),
+        [0, 2048, 4096, 6144, 8192]
+    );
+    assert!(ticks("SELECT first FROM chunks WHERE (first-1)/64 != (last-1)/64").is_empty());
     // This snapshot is the state in the memory of the pump, not a replay.
-    let stored: String = rusqlite::Connection::open(&db)
-        .unwrap()
+    let stored: String = db
         .query_row(
             "SELECT digest FROM snapshots WHERE world=0 AND tick=8192",
             [],
@@ -281,6 +312,86 @@ fn the_pump_reaches_the_same_state_as_a_plain_run() {
         )
         .unwrap();
     assert_eq!(stored, hash_at(8192));
+}
+
+#[test]
+fn abandoned_history_reads_do_not_pile_up() {
+    const TICK: u64 = 3000;
+    let f = Folder::new("abandoned");
+    let db = f.path("w.sqlite");
+    let made = Server::start(&["--db", &db, "--ticks-per-second", "0"]);
+    made.wait_head(0, TICK);
+    drop(made);
+
+    let server = Server::start(&["--db", &db, "--ticks-per-second", "64"]);
+    let before = server.head(0);
+    #[cfg(target_os = "linux")]
+    let threads = server.threads();
+    let target = format!("/api/history/0/{TICK}");
+    let assay = format!("/api/lab/ancestry?world=0&ancestor_tick=0&present_tick={TICK}&steps=60000");
+    for i in 0..24 {
+        // Every one of them replays thousands of ticks, unless it is told to stop.
+        drop(server.send("GET", if i % 4 == 0 { &assay } else { &target }, None));
+        std::thread::sleep(Duration::from_millis(20));
+        // One replay, one assay and a few short database reads.
+        #[cfg(target_os = "linux")]
+        assert!(server.threads() <= threads + 12, "{} threads", server.threads());
+    }
+    server.wait_head(0, before + 32);
+    assert_eq!(server.get(&target)["hash"], json!(hash_at(TICK)));
+    // A tick that does not exist yet is refused at once, also while a replay runs.
+    let running = server.send("GET", &target, None);
+    let asked = Instant::now();
+    assert_eq!(server.request("GET", "/api/history/0/900000000", None).0, 400);
+    assert!(asked.elapsed() < READ_LIMIT);
+    drop(running);
+}
+
+#[test]
+fn an_abandoned_activation_never_replaces_a_later_one() {
+    let f = Folder::new("race");
+    checkpoint_folder(&f.0, &[("early", 100), ("late", 200)]);
+    let (db, dir) = (f.path("w.sqlite"), f.0.to_str().unwrap());
+    let server = Server::start(&["--db", &db, "--checkpoints", dir, "--ticks-per-second", "8"]);
+    let slow = server.send("POST", "/api/qa/activate/late", Some(&json!({"step_ticks": 8192})));
+    let quick = || server.post("/api/qa/activate/early", json!({"step_ticks": 1}));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(quick().0, 409);
+    drop(slow);
+    // The abandoned one stops at its next tick; until then the slot stays closed.
+    let start = Instant::now();
+    while quick().0 == 409 {
+        assert!(start.elapsed() < READ_LIMIT, "the abandoned activation runs on");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for _ in 0..20 {
+        let qa = server.get("/api/health")["qa"].clone();
+        assert_eq!((&qa["name"], &qa["tick"]), (&json!("early"), &json!(101)));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_fatal_error_is_printed_and_ends_the_process_during_long_work() {
+    let f = Folder::new("fatal");
+    checkpoint_folder(&f.0, &[("early", 100)]);
+    let (db, dir) = (f.path("w.sqlite"), f.0.to_str().unwrap());
+    // Any world exceeds a budget of 1 MB; the watchdog looks once per second.
+    let mut server = Server::start_logging(
+        &["--db", &db, "--checkpoints", dir, "--mem-budget", "1"],
+        Stdio::piped(),
+    );
+    let _open = server.send("POST", "/api/qa/activate/early", Some(&json!({"step_ticks": 8192})));
+    let mut log = BufReader::new(server.child.stderr.take().unwrap());
+    let mut line = String::new();
+    log.read_line(&mut line).unwrap();
+    assert!(line.contains("simulation stopped") && line.contains("watchdog"), "{line}");
+    let printed = Instant::now();
+    while server.child.try_wait().unwrap().is_none() {
+        assert!(printed.elapsed() < Duration::from_secs(15), "the process runs on");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!server.child.wait().unwrap().success());
 }
 
 #[test]
