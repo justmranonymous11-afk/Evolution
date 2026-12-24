@@ -4,7 +4,7 @@ import { cellGrid } from '../src/geo/icosphere'
 import type { V3 } from '../src/geo/vec'
 import { length, scale } from '../src/geo/vec'
 import { bodyDiagram, bodyLength, widestAxes } from '../src/hud/diagram'
-import { heightAboveBed, rankScenes, sceneScore, type CellCensus } from '../src/net/census'
+import { heightAboveBed, rankScenes, sceneScore, servedAround, type CellCensus } from '../src/net/census'
 import { TISSUE_COUNT, type Creature } from '../src/model/types'
 import { exposureFor } from '../src/render/meter'
 import { whiteBalance, daylightAt } from '../src/render/water'
@@ -47,6 +47,21 @@ describe('choice of scenes', () => {
     const elevation = new Float64Array(2562).fill(-4)
     const ranked = rankScenes({ cells } as Parameters<typeof rankScenes>[0], elevation, 0, sun, () => 0)
     expect(ranked.map((c) => c.cell)).toEqual([10])
+  })
+})
+
+describe('window around a cell', () => {
+  const frame = (...cells: number[]): Creature[] => cells.map((c, i) => body(i + 1, [0], c))
+  const wanted = (cell: number, offset: number): CellCensus => ({ cell, offset, creatures: [] })
+
+  it('tells a server that seeks cells from one that ignores the request', () => {
+    expect(servedAround(wanted(900, 4000), frame(700, 900, 950))).toBe(true)
+    expect(servedAround(wanted(900, 4000), frame(1, 40, 120))).toBe(false)
+    expect(servedAround(wanted(300, 700), frame(1, 40, 120))).toBe(false)
+  })
+
+  it('leaves it open when the start of the list holds the cell too', () => {
+    expect(servedAround(wanted(40, 100), frame(1, 40, 120))).toBeNull()
   })
 })
 

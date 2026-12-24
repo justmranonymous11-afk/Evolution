@@ -82,6 +82,26 @@ export function heightAboveBed(c: CellCensus, elevationM: number): number {
   return low[low.length >> 1] ?? 0
 }
 
+/** Lowest and highest cell in a frame of organisms, which the server sends in cell order. */
+export function cellRange(creatures: Iterable<Creature>): [number, number] {
+  let lo = Infinity
+  let hi = -Infinity
+  for (const c of creatures) {
+    lo = Math.min(lo, c.cell)
+    hi = Math.max(hi, c.cell)
+  }
+  return [lo, hi]
+}
+
+/**
+ * Whether a frame asked for around `entry` was in fact taken there. Null when the frame holds the
+ * cell but would do so anyway, because the cell is near the start of the list.
+ */
+export function servedAround(entry: CellCensus, creatures: Iterable<Creature>): boolean | null {
+  if (cellRange(creatures)[1] < entry.cell) return false
+  return entry.offset < 2 * PAGE ? null : true
+}
+
 export function rankScenes(
   census: Census, elevationM: Float64Array, seaLevelM: number, subsolar: V3, slope: (cell: number) => number,
 ): CellCensus[] {

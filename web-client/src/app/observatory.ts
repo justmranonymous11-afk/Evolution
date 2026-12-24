@@ -10,7 +10,7 @@ import { adaptV2 } from '../model/adapter_v2'
 import type { Creature } from '../model/types'
 import { nodesAt, placeBody, WorldModel } from '../model/world'
 import { worlds } from '../net/api'
-import { type Census, type CellCensus, heightAboveBed, PAGE, planKey, rankScenes, takeCensus } from '../net/census'
+import { type Census, type CellCensus, cellRange, heightAboveBed, PAGE, planKey, rankScenes, servedAround, takeCensus } from '../net/census'
 import { PacketStream } from '../net/stream'
 import { Renderer, SECONDS_PER_TICK, type Settings } from '../render/renderer'
 import { Channel, type Packet } from '../wire/gns3'
@@ -49,7 +49,10 @@ export class Observatory {
   private readonly settings: Settings
   private readonly streams = new Map<Channel, PacketStream>()
   private readonly terrain: Terrain
-  private windowStart = 0
+  /** Whether the server can put the organism window around a cell; null until a frame shows it. */
+  private seeksCells: boolean | null = null
+  /** The populated cell the window was last asked for. */
+  private sought: CellCensus | null = null
   private newWindow = false
   /** A visit framed from the last count, until live organisms confirm it. */
   private arriving: { cell: number; atOnce: boolean; touches: number } | null = null
@@ -135,6 +138,17 @@ export class Observatory {
     const update = adaptV2(p)
     if (!update) return
     const now = performance.now()
+    if (update.kind === 'life' && this.sought && this.seeksCells === null) {
+      this.seeksCells = servedAround(this.sought, update.state.creatures.values())
+      if (this.seeksCells === false) {
+        // This server ignored the cell and sent the start of its list: ask again by position.
+        const { cell } = this.sought
+        this.aimedCell = -1
+        this.newWindow = true
+        this.aim(cell)
+        return
+      }
+    }
     if (update.kind === 'life' && this.newWindow) {
       // Two windows hold different organisms, so there is nothing to interpolate between them.
       this.world.life.clear()
@@ -201,13 +215,17 @@ export class Observatory {
     if (!this.census || cell === this.aimedCell) return
     this.aimedCell = cell
     const entry = this.nearestLife(cell)
+    const target = entry?.cell ?? cell
     const stream = this.streams.get(Channel.Macro)
-    const from = entry ? entry.offset : 0
-    const to = entry ? entry.offset + entry.creatures.length : 0
-    const covered = from >= this.windowStart && to <= this.windowStart + PAGE
-    if (stream && covered && stream.state !== 'refused') return
-    this.windowStart = Math.max(0, Math.min(Math.round((from + to - PAGE) / 2), this.census.population - PAGE))
-    const request = { world: this.world.id, channel: Channel.Macro, start: this.windowStart, count: PAGE, aoiCell: entry?.cell ?? cell }
+    if (stream && stream.state !== 'refused' && !this.newWindow) {
+      const [lo, hi] = cellRange(this.world.life.newest?.creatures.values() ?? [])
+      if (lo < target && target < hi) return
+    }
+    const base = { world: this.world.id, channel: Channel.Macro, count: PAGE }
+    const middle = entry ? entry.offset + entry.creatures.length / 2 : 0
+    const start = Math.round(Math.max(0, Math.min(middle - PAGE / 2, this.census.population - PAGE)))
+    const request = this.seeksCells === false ? { ...base, start } : { ...base, start: 0, aoiCell: target }
+    this.sought = entry
     if (stream) {
       this.newWindow = true
       stream.retarget(request)

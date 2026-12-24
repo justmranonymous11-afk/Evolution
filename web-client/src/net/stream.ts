@@ -9,7 +9,7 @@ export interface StreamRequest {
   channel: Channel
   start: number
   count: number
-  /** Centre the window on this cell; servers without the parameter ignore it and use `start`. */
+  /** Put the window around this cell, `start` counting from there. Older servers ignore it. */
   aoiCell?: number
 }
 
