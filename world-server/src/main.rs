@@ -1506,7 +1506,8 @@ async fn run() -> Result<()> {
     let mut worlds = vec![];
     let mut slots = BTreeMap::new();
     let mut rings = BTreeMap::new();
-    for (id, _, head, error) in db.ids()? {
+    for (id, _, _, error) in db.ids()? {
+        let head = db.resume(id)?;
         let mut world = db.restore(id, head)?;
         let slot = Arc::new(Slot::new(&mut world));
         slots.insert(id, slot.clone());
