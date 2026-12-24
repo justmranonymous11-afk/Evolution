@@ -132,7 +132,8 @@ vec3 cloudLayer(vec3 base, vec3 o, vec3 d, float t, float room, inout float pass
 }
 
 // Light along the ray `d` that meets a surface of radiance `color` at `hit`, or nothing at NONE.
-// meets: whether the ray touches the sea; at its very edge the caller asks for both answers.
+// meets: whether the ray touches the sea; at its very edge the caller asks for both answers. Long, so
+// it is called from one place only: drivers copy it into every call.
 vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
   bool empty = hit >= NONE;
   float sea = uWorld.x + uWorld.y;
@@ -247,23 +248,20 @@ vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
   return vec4(min(max(color, vec3(0.0)), vec3(400.0)), min(dist, 1e4));
 }
 
-vec4 lookPast(vec3 color, float hit, vec3 o, vec3 d, float dither) {
+// Share of the pixel whose rays meet the sea: its horizon is a sharp edge too.
+float seaShare(float hit, vec3 o, vec3 d) {
   float sea = uWorld.x + uWorld.y;
+  if (uCam.w <= sea) return 1.0;
   float mid = -dot(o, d);
-  bool meets = true;
-  if (uCam.w > sea) {
-    // The horizon of the sea is a sharp edge too: weigh both sides over one pixel.
-    float over = sea - sqrt(max(dot(o, o) - mid * mid, 0.0));
-    meets = mid > 0.0 && over > 0.0;
-    float share = 0.5 + over / max(mid * uLens.w, 1e-6);
-    if (mid > 0.0 && mid < hit && share > 0.0 && share < 1.0)
-      return mix(look(color, hit, o, d, false, dither), look(color, hit, o, d, true, dither), share * smoothstep(0.0, 4.0, hit - mid));
-  }
-  return look(color, hit, o, d, meets, dither);
+  if (mid <= 0.0) return 0.0;
+  float over = sea - sqrt(max(dot(o, o) - mid * mid, 0.0));
+  float share = sat(0.5 + over / max(mid * uLens.w, 1e-6));
+  return mix(over > 0.0 ? 1.0 : 0.0, share, smoothstep(0.0, 4.0, hit - mid));
 }
 
 void main() {
   ivec2 at = ivec2(gl_FragCoord.xy);
+  ivec2 last = ivec2(uDepth.zw) - 1;
   vec4 scene = texelFetch(uScene, at, 0); // a: share of the pixel covered by surfaces
   float depth = texelFetch(uSceneDepth, at, 0).r;
   vec2 ndc = vUv * 2.0 - 1.0 - uLens.xy;
@@ -272,40 +270,52 @@ void main() {
   vec3 d = ray / stretch;
   float dither = interleaved(gl_FragCoord.xy);
   const float SKY = 0.99999;
-  if (scene.a < 0.01) {
-    oColor = lookPast(vec3(0.0), NONE, uCam.xyz, d, dither);
-    return;
-  }
-  vec4 past = vec4(0.0);
-  if (scene.a < 0.99) {
-    // An outline against open space or water: both sides count, each with its share.
-    for (int i = 0; i < 9; i++) depth = min(depth, texelFetch(uSceneDepth, clamp(at + ivec2(i % 3 - 1, i / 3 - 1), ivec2(0), ivec2(uDepth.zw) - 1), 0).r);
-    past = lookPast(vec3(0.0), NONE, uCam.xyz, d, dither);
-  }
-  if (scene.a >= 0.99) {
-    // An outline of one surface against another: part it into the two and look at each by itself.
+
+  // What the pixel shows: one surface, or on an outline two, each with its own way of light.
+  vec3 color[2] = vec3[2](vec3(0.0), vec3(0.0));
+  vec2 part[2] = vec2[2](vec2(NONE, 1.0), vec2(NONE, 0.0)); // distance, share
+  if (scene.a >= 0.01) {
+    float hit = depth;
     float close = NONE, away = 0.0;
     ivec2 a = at, b = at;
-    for (int i = 0; i < 4; i++) {
-      ivec2 q = clamp(at + ivec2((i % 2) * (i - 2), ((i + 1) % 2) * (i - 1)), ivec2(0), ivec2(uDepth.zw) - 1);
+    for (int i = 0; i < 9; i++) {
+      ivec2 q = clamp(at + ivec2(i % 3 - 1, i / 3 - 1), ivec2(0), last);
       float z = texelFetch(uSceneDepth, q, 0).r;
-      if (z >= SKY) continue;
+      if (scene.a < 0.99) hit = min(hit, z);
+      if (z >= SKY || i % 2 == 0) continue;
       z = decodeDepth(z);
       if (z < close) { close = z; a = q; }
       if (z > away) { away = z; b = q; }
     }
-    if (away > 1.15 * close) {
+    color[0] = scene.rgb / scene.a;
+    part[0].x = hit >= SKY ? NONE : decodeDepth(hit) * stretch;
+    if (scene.a < 0.99) {
+      part[0].y = scene.a;
+      part[1].y = 1.0 - scene.a;
+    } else if (away > 1.15 * close) {
       vec4 one = texelFetch(uScene, a, 0), two = texelFetch(uScene, b, 0);
-      vec3 step_ = one.rgb - two.rgb;
-      float share = sat(dot(scene.rgb - two.rgb, step_) / max(dot(step_, step_), 1e-9));
+      vec3 apart = one.rgb - two.rgb;
+      float share = sat(dot(scene.rgb - two.rgb, apart) / max(dot(apart, apart), 1e-9));
       if (one.a >= 0.99 && two.a >= 0.99 && share > 0.02 && share < 0.98) {
-        vec4 front = lookPast(one.rgb, close * stretch, uCam.xyz, d, dither);
-        vec4 back = lookPast(two.rgb, away * stretch, uCam.xyz, d, dither);
-        oColor = vec4(mix(back.rgb, front.rgb, share), share < 0.5 ? back.a : front.a);
-        return;
+        color[0] = one.rgb;
+        color[1] = two.rgb;
+        part[0] = vec2(close * stretch, share);
+        part[1] = vec2(away * stretch, 1.0 - share);
       }
     }
   }
-  vec4 near = lookPast(scene.rgb / scene.a, depth >= SKY ? NONE : decodeDepth(depth) * stretch, uCam.xyz, d, dither);
-  oColor = vec4(mix(past.rgb, near.rgb, scene.a < 0.99 ? scene.a : 1.0), scene.a < 0.5 ? past.a : near.a);
+
+  vec3 sum = vec3(0.0);
+  vec2 heaviest = vec2(0.0);
+  for (int i = 0; i < 4; i++) {
+    int k = i / 2;
+    if (part[k].y <= 0.0) continue;
+    float wet = seaShare(part[k].x, uCam.xyz, d);
+    float w = part[k].y * (i % 2 == 0 ? wet : 1.0 - wet);
+    if (w <= 0.0) continue;
+    vec4 seen = look(color[k], part[k].x, uCam.xyz, d, i % 2 == 0, dither);
+    sum += seen.rgb * w;
+    if (w > heaviest.x) heaviest = vec2(w, seen.a);
+  }
+  oColor = vec4(sum, heaviest.y);
 }
