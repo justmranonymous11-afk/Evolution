@@ -1198,10 +1198,7 @@ fn prewarm_runtime(sample_world: &World) {
     let mut warm = sample_world.clone();
     let _ = warm.step();
     let _ = pack(&warm);
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    unsafe {
-        libc::malloc_trim(0);
-    }
+    jobs::release_memory();
 }
 
 /// A world owned by the simulation thread, and the slot where its copies are published.
@@ -1363,10 +1360,7 @@ fn pump(
         ticks_since_trim += advanced;
         if ticks_since_trim >= SNAPSHOT_TICKS {
             ticks_since_trim = 0;
-            #[cfg(all(target_os = "linux", target_env = "gnu"))]
-            unsafe {
-                libc::malloc_trim(0);
-            }
+            jobs::release_memory();
         }
         if last_mem.elapsed() >= Duration::from_secs(1) {
             let current_rss = rss();

@@ -44,6 +44,15 @@ pub fn advance(w: &mut World, end: u64, stop: &Stop) -> Result<()> {
     w.audit().map_err(anyhow::Error::msg)
 }
 
+/// Gives freed memory back to the system. A dropped world otherwise stays with the allocator, and
+/// the process looks to its memory watchdog as if it still held it.
+pub fn release_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 struct SetOnDrop(Arc<AtomicBool>);
 impl Drop for SetOnDrop {
     fn drop(&mut self) {
@@ -93,7 +102,9 @@ impl Gate {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             stop.check()?;
-            f(&stop)
+            let result = f(&stop);
+            release_memory();
+            result
         })
         .await?
     }
