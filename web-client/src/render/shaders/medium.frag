@@ -92,11 +92,13 @@ vec3 seaNormal(vec3 p, vec3 up, float px) {
   for (int i = 0; i < 9; i++) {
     vec3 k = uWaves[i].xyz - up * dot(uWaves[i].xyz, up);
     float kl = max(length(k), 1e-4);
-    float len = 2.0 * PI / kl;
+    float len = 2.0 * PI / length(uWaves[i].xyz);
+    float level = kl / length(uWaves[i].xyz); // a wave that runs into the ground has no crest here
     float amp = 0.34 * height * pow(len / longest, 1.15) * (1.0 - smoothstep(1.0, 1.7, len / longest));
     float along = blow > 0.05 ? dot(k, wind) / (kl * blow) : 0.7;
-    float fade = 1.0 - smoothstep(0.12, 0.45, px / len);
-    g += k * (amp * along * along * fade * cos(dot(p, uWaves[i].xyz) - sign(along) * uWaves[i].w));
+    float fade = level * level * (1.0 - smoothstep(0.04, 0.18, px / len));
+    float bend = 7.0 * (textureLod(uNoise, p / (6.0 * len) + 0.37 * float(i), 0.0).a - 0.5); // uneven crests
+    g += k * (amp * along * along * fade * cos(dot(p, uWaves[i].xyz) + bend - sign(along) * uWaves[i].w));
   }
   return normalize(up - g);
 }
@@ -279,6 +281,30 @@ void main() {
     // An outline against open space or water: both sides count, each with its share.
     for (int i = 0; i < 9; i++) depth = min(depth, texelFetch(uSceneDepth, clamp(at + ivec2(i % 3 - 1, i / 3 - 1), ivec2(0), ivec2(uDepth.zw) - 1), 0).r);
     past = lookPast(vec3(0.0), NONE, uCam.xyz, d, dither);
+  }
+  if (scene.a >= 0.99) {
+    // An outline of one surface against another: part it into the two and look at each by itself.
+    float close = NONE, away = 0.0;
+    ivec2 a = at, b = at;
+    for (int i = 0; i < 4; i++) {
+      ivec2 q = clamp(at + ivec2((i % 2) * (i - 2), ((i + 1) % 2) * (i - 1)), ivec2(0), ivec2(uDepth.zw) - 1);
+      float z = texelFetch(uSceneDepth, q, 0).r;
+      if (z >= SKY) continue;
+      z = decodeDepth(z);
+      if (z < close) { close = z; a = q; }
+      if (z > away) { away = z; b = q; }
+    }
+    if (away > 1.15 * close) {
+      vec4 one = texelFetch(uScene, a, 0), two = texelFetch(uScene, b, 0);
+      vec3 step_ = one.rgb - two.rgb;
+      float share = sat(dot(scene.rgb - two.rgb, step_) / max(dot(step_, step_), 1e-9));
+      if (one.a >= 0.99 && two.a >= 0.99 && share > 0.02 && share < 0.98) {
+        vec4 front = lookPast(one.rgb, close * stretch, uCam.xyz, d, dither);
+        vec4 back = lookPast(two.rgb, away * stretch, uCam.xyz, d, dither);
+        oColor = vec4(mix(back.rgb, front.rgb, share), share < 0.5 ? back.a : front.a);
+        return;
+      }
+    }
   }
   vec4 near = lookPast(scene.rgb / scene.a, depth >= SKY ? NONE : decodeDepth(depth) * stretch, uCam.xyz, d, dither);
   oColor = vec4(mix(past.rgb, near.rgb, scene.a < 0.99 ? scene.a : 1.0), scene.a < 0.5 ? past.a : near.a);

@@ -7,26 +7,25 @@ import type { V3 } from '../geo/vec'
 import { noiseAt } from './noise'
 
 /** Share of the optical depth that lies as an even veil, so no place is left without any. */
-const VEIL = 0.35
+const VEIL = 0.28
 /** Repeats of the noise and reach of the wind, metres. Cells are 5-6 m apart. */
-const PUFF_M = 17
-const PATCH_M = 13
+const LUMP_M = 23
 const WISP_M = 3.1
-const DRAW_M = 1.4
+const DRAW_M = 2.2
 
 /** Share of a cell under cloud for a mean optical depth. Mirrors `clouds.glsl`. */
-const cloudCover = (mean: number): number => Math.min(1, 0.16 + 0.34 * mean)
+const cloudCover = (mean: number): number => Math.min(1, 0.18 + 0.38 * mean)
 
 /** Raw pattern at `p`, metres, mirrored in `clouds.glsl`: soft lumps finer than a cell, drawn out along the wind. */
 export function cloudLumps(p: V3, wind: V3): number {
   const speed = Math.hypot(...wind)
   const draw = DRAW_M / (2 + speed)
   const [x, y, z] = [wind[0] * draw, wind[1] * draw, wind[2] * draw]
-  const puff = (noiseAt(p[0] - x, p[1] - y, p[2] - z, PUFF_M, 2) + noiseAt(p[0] + x, p[1] + y, p[2] + z, PUFF_M, 2)) / 2
-  const patch = noiseAt(p[0], p[1], p[2], PATCH_M, 0)
+  const puff = (noiseAt(p[0] - x, p[1] - y, p[2] - z, LUMP_M, 2) + noiseAt(p[0] + x, p[1] + y, p[2] + z, LUMP_M, 2)) / 2
+  const patch = noiseAt(p[0], p[1], p[2], LUMP_M, 0)
   const wisp = (noiseAt(p[0] + 0.35 * x, p[1] + 0.35 * y, p[2] + 0.35 * z, WISP_M, 1)
     + noiseAt(p[0] - 0.35 * x, p[1] - 0.35 * y, p[2] - 0.35 * z, WISP_M, 1)) / 2
-  return 0.35 * puff + 0.42 * patch + 0.23 * wisp
+  return 0.30 * puff + 0.58 * patch + 0.12 * wisp
 }
 
 /**
@@ -37,7 +36,7 @@ export function cloudShape(lumps: number, centre: number, spread: number, mean: 
   const cover = cloudCover(mean)
   const rank = 1 / (1 + Math.exp((-1.7 * (lumps - centre)) / spread))
   const at = Math.max(0, (rank - 1 + cover) / cover)
-  return VEIL + ((1 - VEIL) * 3 * at * at) / cover
+  return VEIL + ((1 - VEIL) * 2 * at) / cover
 }
 
 /** Points of the sphere grouped by nearest cell, each with the kernel of the cells around it. */

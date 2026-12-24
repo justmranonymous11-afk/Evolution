@@ -62,7 +62,7 @@ export function daySide(planet: PlanetState, subsolar: V3, radiusM: number): Vie
       }
     }
   }
-  return { dir: best, height: 0, distance: 328, heading: 0, tilt: 0, shift: [0, 0.05] }
+  return { dir: best, height: 0, distance: 340, heading: 0, tilt: 0, shift: [0, 0.05] }
 }
 
 /** Low over the edge of night, looking along the limb with day ahead. */

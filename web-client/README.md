@@ -80,9 +80,9 @@ Illustrative, there to give scale and depth, and not simulated:
 
 - grain, ripples and small relief of the ground, waves and light caustics
 - the shape of clouds. The stream gives one optical depth per cell; how it is gathered into clouds
-  inside the cell is ours. The pattern is finer than a cell and is balanced so that each cell keeps
-  its streamed mean (on the reference world 90% of the cells are within -30% and +50% of it, the
-  planet as a whole within 3%)
+  inside the cell is ours. The lumps are no larger than a cell and are balanced to keep the mean of
+  the cell near the streamed one, not exactly at it: on the reference world half of the cells are
+  within 20%, nine in ten between -43% and +58%, and the planet as a whole within 2%
 - suspended particles near the camera
 - the look of each tissue: hue, cell pattern, wetness. The stream gives only the fractions
 - the depth of the air, drawn thick enough to see on a planet of 80 m radius

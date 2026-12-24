@@ -96,7 +96,7 @@ void main() {
   vec3 color = vec3(0.0);
   vec3 stored = mix(vec3(0.46, 0.50, 0.46), vec3(0.78, 0.72, 0.52), energy);
   for (int i = 0; i < STEPS; i++) {
-    float s = (float(i) + 0.3 + 0.4 * jitter) * ds;
+    float s = (float(i) + 0.42 + 0.16 * jitter) * ds;
     vec3 o = rn * radius + rin * s;                // from the limb axis
     float x = 1.0 - min(length(o) / radius, 1.0);  // 0 skin, 1 axis
     vec3 q = vRest + rin * s;
