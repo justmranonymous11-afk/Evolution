@@ -34523,7 +34523,7 @@ impl Life {
                                                 surviving_j;
                                         }
                                     }
-                                    if pairing_enabled {
+                                    if pairing_enabled && (use_quad || n_act <= 8) {
                                         let pair_opt = o.mechanics.single_medium_pair_keys_prefloored(
                                             &o.graph,
                                             n_act,

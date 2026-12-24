@@ -12,11 +12,59 @@ use serde::{Deserialize, Serialize};
 mod quad_avx2;
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 mod proto3_simd;
+/// The same batch solver compiled with room for bodies of up to `MAX_NODES` nodes (no webs).
+/// The items below take precedence over the small capacities of the parent module.
+#[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
+#[path = "mechanics"]
+mod proto3_wide {
+    use super::*;
+
+    const INLINE_NODES: usize = MAX_NODES;
+    const MAX_PAIR_HINGES: usize = WIDE_PAIR_HINGES;
+    const NODE_IX: usize = INLINE_NODES - 1;
+    const WIDE_BODIES: bool = true;
+    type NodeMask = u32;
+    type HingeMask = u32;
+
+    #[inline(always)]
+    fn quad_proto3_scratch(scratch: &mut QuadAvx2Scratch) -> &mut kernel::Proto3QuadScratch {
+        scratch.proto3_wide.get_or_insert_with(alloc_zeroed_wide_scratch)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_zeroed_wide_scratch() -> Box<kernel::Proto3QuadScratch> {
+        let layout = std::alloc::Layout::new::<kernel::Proto3QuadScratch>();
+        // SAFETY: every field is valid when zeroed except `hd_tail`, which is written `None`.
+        unsafe {
+            let ptr = std::alloc::alloc_zeroed(layout) as *mut kernel::Proto3QuadScratch;
+            if ptr.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            core::ptr::write(&raw mut (*ptr).work.hd_tail, None);
+            Box::from_raw(ptr)
+        }
+    }
+
+    #[path = "proto3_simd.rs"]
+    pub(in crate::mechanics) mod kernel;
+}
 #[cfg(target_arch = "x86_64")]
 #[allow(dead_code)]
 mod legged_oct_avx2;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use quad_avx2::QuadAvx2Scratch;
+/// Why a batch step was refused; its lanes are then stepped one by one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) enum BatchFail {
+    Breach,
+    General,
+    BudgetExceed,
+    RetryExactAudit,
+}
+
 #[cfg(target_arch = "x86_64")]
 struct LegFbTimer<'a> {
     acc_ns: &'a mut u64,
@@ -170,8 +218,24 @@ const INLINE_HINGES: usize = 10;
 const INLINE_STRUTS: usize = 8;
 const INLINE_WEBS: usize = 16;
 const MAX_PAIR_HINGES: usize = 16;
+/// Index mask and per-node / per-hinge bit sets of the batch solver at the capacities above.
+const NODE_IX: usize = INLINE_NODES - 1;
+type NodeMask = u8;
+type HingeMask = u16;
+/// `false` here, `true` in [`proto3_wide`].
+const WIDE_BODIES: bool = false;
+/// The batch solver state of `scratch` at the capacities above.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn quad_proto3_scratch(scratch: &mut QuadAvx2Scratch) -> &mut proto3_simd::Proto3QuadScratch {
+    &mut scratch.proto3
+}
+/// Hinge capacity of [`proto3_wide`].
+const WIDE_PAIR_HINGES: usize = 32;
 const ACTUATOR_INLINE_HINGES: usize = 8;
 const PAIR_KEY_NEAR_FLOOR_BIT: u32 = 1u32 << 30;
+/// Set for bodies of more than `INLINE_NODES` nodes, which only [`proto3_wide`] can batch.
+const PAIR_KEY_WIDE_BIT: u32 = 1u32 << 29;
 const MAX_NON_ANC: usize = INLINE_NODES - 3;
 const GENERAL_U3D_BATCH_CHUNK: usize = INLINE_NODES;
 
@@ -7898,6 +7962,253 @@ pub(crate) fn forget_calibration(g: &Graph, n: usize) {
     }
 }
 
+/// One still-water swim of [`calibrate_intrinsic_axes`].
+struct ProbeSwim {
+    body: Mechanics,
+    cpg: crate::brain::SegmentCpg,
+    turn: f64,
+    com: [f64; 3],
+    rot: Mat3,
+    prev_yaw: Option<f64>,
+    /// COM travel in the body frame and unwrapped yaw since tick 8.
+    travel: [f64; 2],
+    turned: f64,
+}
+
+/// What all swims of one calibration share.
+struct ProbeCourse<'a> {
+    g: &'a Graph,
+    n: usize,
+    inv_mt: f64,
+    mass: &'a [f64],
+    env: &'a StepEnv,
+}
+
+impl ProbeCourse<'_> {
+    const DRIVE: f64 = 0.85;
+
+    fn com(&self, pos: &[[f64; 3]]) -> [f64; 3] {
+        let mut c = [0.0; 3];
+        for i in 0..self.n {
+            c[0] += self.mass[i] * pos[i][0];
+            c[1] += self.mass[i] * pos[i][1];
+            c[2] += self.mass[i] * pos[i][2];
+        }
+        [c[0] * self.inv_mt, c[1] * self.inv_mt, c[2] * self.inv_mt]
+    }
+
+    /// Swims `rest` for `ticks` ticks once per `(turn, initial phase)`; returns the travel and turn
+    /// of each. Up to four swims advance together.
+    fn swim<const K: usize>(
+        &self,
+        rest: &Mechanics,
+        ticks: usize,
+        lanes: [(f64, f64); K],
+    ) -> [([f64; 2], f64); K] {
+        let mut swims: Vec<ProbeSwim> = (0..K.max(4))
+            .map(|k| {
+                let (turn, phase) = lanes[k % K];
+                let mut cpg = crate::brain::SegmentCpg::default();
+                cpg.phase = phase;
+                ProbeSwim {
+                    body: rest.clone(),
+                    cpg,
+                    turn,
+                    com: self.com(&rest.pos),
+                    rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    prev_yaw: None,
+                    travel: [0.0; 2],
+                    turned: 0.0,
+                }
+            })
+            .collect();
+        let mut batched = K <= 4;
+        for step in 0..ticks {
+            for s in swims.iter_mut() {
+                s.cpg.step_intero(0.8, 0.0, 0.5, DT);
+            }
+            batched = batched && self.step_batched(&mut swims);
+            if !batched {
+                swims.truncate(K);
+                for s in swims.iter_mut() {
+                    self.step_alone(s);
+                }
+            }
+            for s in swims.iter_mut() {
+                self.observe(s, step);
+            }
+        }
+        std::array::from_fn(|k| (swims[k].travel, swims[k].turned))
+    }
+
+    fn step_alone(&self, s: &mut ProbeSwim) {
+        let n = self.n;
+        let mut acts = [0.0f64; MAX_NODES];
+        {
+            let nodes = s.body.cache.as_deref().unwrap().hot_nodes_slice();
+            for i in 0..n {
+                acts[i] = Self::DRIVE * s.cpg.outputs[usize::from(nodes[i].cpg_slot)];
+            }
+        }
+        s.body.update_hinges(n, &acts[..n], s.turn);
+        let has_webs = s.body.cache.as_deref().unwrap().geom.n_webs > 0;
+        s.body.dispatch_pelagic(n, has_webs, false, false, &acts[..n], self.env);
+    }
+
+    /// One tick of four swims in the 4-wide solver; `false` leaves them for [`Self::step_alone`].
+    #[cfg(target_arch = "x86_64")]
+    fn step_batched(&self, swims: &mut [ProbeSwim]) -> bool {
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<Option<Box<QuadAvx2Scratch>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let [a, b, c, d] = swims else { return false };
+        let geom = &a.body.cache.as_deref().unwrap().geom;
+        if geom.pair_key_base == u32::MAX || geom.n_webs > 0 || !crate::simd4::avx2_available() {
+            return false;
+        }
+        // The solver ends a tick by orienting the body; the probes do that in `observe`.
+        let mut facing = [(0.0, 0.0, [[0.0; 3]; 3]); 4];
+        for (f, s) in facing.iter_mut().zip([&mut *a, &mut *b, &mut *c, &mut *d]) {
+            if !s.body.cache.as_deref().unwrap().yaw_valid {
+                s.body.ensure_initial_rot_cold(self.n);
+            }
+            let lc = s.body.cache.as_deref().unwrap();
+            *f = (lc.last_cy, lc.last_sy, lc.last_rot);
+        }
+        let (g, env) = (self.g, self.env);
+        let stepped = SCRATCH.with(|cell| {
+            let mut cell = cell.borrow_mut();
+            let scratch = cell.get_or_insert_with(QuadAvx2Scratch::new_boxed);
+            // SAFETY: `crate::simd4::avx2_available()` was just verified.
+            unsafe {
+                if self.n > INLINE_NODES {
+                    proto3_wide::kernel::try_step_pelagic_proto3_quad_avx2(
+                        &mut a.body, &mut b.body, &mut c.body, &mut d.body, g, g, g, g,
+                        &a.cpg.outputs, Self::DRIVE, a.turn, env,
+                        &b.cpg.outputs, Self::DRIVE, b.turn, env,
+                        &c.cpg.outputs, Self::DRIVE, c.turn, env,
+                        &d.cpg.outputs, Self::DRIVE, d.turn, env,
+                        scratch,
+                    )
+                } else {
+                    proto3_simd::try_step_pelagic_proto3_quad_avx2(
+                        &mut a.body, &mut b.body, &mut c.body, &mut d.body, g, g, g, g,
+                        &a.cpg.outputs, Self::DRIVE, a.turn, env,
+                        &b.cpg.outputs, Self::DRIVE, b.turn, env,
+                        &c.cpg.outputs, Self::DRIVE, c.turn, env,
+                        &d.cpg.outputs, Self::DRIVE, d.turn, env,
+                        scratch,
+                    )
+                }
+            }
+            .is_ok()
+        });
+        for (f, s) in facing.iter().zip([a, b, c, d]) {
+            let lc = s.body.cache.as_deref_mut().unwrap();
+            (lc.last_cy, lc.last_sy, lc.last_rot) = *f;
+        }
+        stepped
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    fn step_batched(&self, _swims: &mut [ProbeSwim]) -> bool {
+        false
+    }
+
+    /// Reads the travel and heading of the tick just swum and orients the body for the next one.
+    fn observe(&self, s: &mut ProbeSwim, step: usize) {
+        let n = self.n;
+        let (rest_fwd, rest_3d, inertia_sq_tol) = {
+            let geom = &s.body.cache.as_deref().unwrap().geom;
+            (geom.rest_fwd, geom.has_3d_rest, geom.rest_inertia_sq_tol)
+        };
+        let (cf0, sf0) = (libm::cos(rest_fwd), libm::sin(rest_fwd));
+        let com = self.com(&s.body.pos);
+        let d = sub3(com, s.com);
+        s.com = com;
+        if step >= 8 {
+            // Project world 3D COM step into the instantaneous SO(3) body frame (`R^T * d`).
+            let r = &s.rot;
+            s.travel[0] += r[0][0] * d[0] + r[1][0] * d[1] + r[2][0] * d[2];
+            s.travel[1] += r[0][1] * d[0] + r[1][1] * d[1] + r[2][1] * d[2];
+        }
+        let planar = s.body.planar_yaw_cs(&s.body.pos, n);
+        let mut has_3d = planar.is_none() && rest_3d;
+        let mut cov = [[0.0f64; 3]; 3];
+        {
+            let p0 = s.body.pos[0];
+            let nodes = s.body.cache.as_deref().unwrap().cold_nodes_slice();
+            for i in 0..n {
+                let mr = nodes[i].m_rest_xyz;
+                let p = sub3(s.body.pos[i], p0);
+                if (planar.is_some() && mr[2].abs() > 1e-12) || p[2].abs() > 1e-9 {
+                    has_3d = true;
+                }
+                for row in 0..3 {
+                    let pr = p[row];
+                    cov[row][0] += pr * mr[0];
+                    cov[row][1] += pr * mr[1];
+                    cov[row][2] += pr * mr[2];
+                }
+            }
+        }
+        let lc = s.body.cache.as_deref_mut().unwrap();
+        let mut yaw_now = None;
+        if let Some((cy, sy, yaw2d)) = planar {
+            let rot = if has_3d {
+                extract_so3_rotation(&cov, cy, sy)
+            } else {
+                [[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]]
+            };
+            let yaw = if has_3d {
+                let fw = mat3_mul_vec(&rot, [cf0, sf0, 0.0]);
+                if fw[0] * fw[0] + fw[1] * fw[1] > 1e-8 {
+                    libm::atan2(fw[1], fw[0]) - rest_fwd
+                } else {
+                    yaw2d
+                }
+            } else {
+                yaw2d
+            };
+            lc.last_cy = cy;
+            lc.last_sy = sy;
+            lc.last_rot = rot;
+            s.rot = rot;
+            yaw_now = Some(yaw);
+        } else if has_3d
+            && cov.iter().flatten().map(|&v| v * v).sum::<f64>() > inertia_sq_tol.max(1e-36)
+        {
+            let c2_s2 = lc.last_cy * lc.last_cy + lc.last_sy * lc.last_sy;
+            let (seed_cy, seed_sy) = if c2_s2 > 0.5 {
+                normalize_planar_seed(lc.last_cy, lc.last_sy)
+            } else {
+                (1.0, 0.0)
+            };
+            let rot = extract_so3_rotation(&cov, seed_cy, seed_sy);
+            lc.last_rot = rot;
+            s.rot = rot;
+            let fw = mat3_mul_vec(&rot, [cf0, sf0, 0.0]);
+            let fw2 = fw[0] * fw[0] + fw[1] * fw[1];
+            if fw2 > 1e-8 {
+                let inv_fw = 1.0 / libm::sqrt(fw2);
+                lc.last_cy = fw[0] * inv_fw;
+                lc.last_sy = fw[1] * inv_fw;
+                yaw_now = Some(libm::atan2(fw[1], fw[0]) - rest_fwd);
+            } else {
+                (lc.last_cy, lc.last_sy) = normalize_planar_seed(rot[0][0], rot[1][0]);
+            }
+        }
+        lc.set_last_yaw(yaw_now);
+        lc.yaw_valid = true;
+        if let (Some(yaw), Some(prev), true) = (yaw_now, s.prev_yaw, step >= 8) {
+            s.turned += (yaw - prev + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
+                - std::f64::consts::PI;
+        }
+        s.prev_yaw = yaw_now;
+    }
+}
+
 /// Non-recursive intrinsic developmental still-water calibration called ONCE per unique
 /// `(Graph, n, swim_pitched)` geometry (memoized in a two-tier L1 thread-local + 64-shard L2
 /// pure-function table so clonal offspring & cross-thread workers resolve in ~15 ns with 100%
@@ -7966,8 +8277,9 @@ fn calibrate_intrinsic_axes(
     }
     let inv_mt = cache.inv_total_mass;
 
-    let run_probe = |probe_cache: &MechanicsCache, ticks: usize, turn: f64, init_phase: f64| -> ([f64; 2], f64) {
-        let mut local = Mechanics {
+    let course = ProbeCourse { g, n, inv_mt, mass: &rest_mass, env: &still_env };
+    let start = |probe_cache: &MechanicsCache| -> Mechanics {
+        let mut body = Mechanics {
             pos: rest_pos.clone(),
             velocity: vec![[0.0; 3]; n],
             mass: rest_mass.clone(),
@@ -7990,199 +8302,23 @@ fn calibrate_intrinsic_axes(
         if probe_cache.geom.needs_cosserat_3d {
             if let Some(cg) = probe_cache.geom.cosserat_geom.as_deref() {
                 let id_rot = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-                ensure_cosserat_state_with(&mut local.cosserat, cg, &local.pos, &id_rot);
+                ensure_cosserat_state_with(&mut body.cosserat, cg, &body.pos, &id_rot);
             }
         }
-        if let Some(lc) = local.cache.as_deref_mut() {
+        if let Some(lc) = body.cache.as_deref_mut() {
             lc.yaw_valid = false;
             lc.last_cy = 1.0;
             lc.last_sy = 0.0;
             lc.set_last_yaw(Some(0.0));
         }
-        let mut cpg = crate::brain::SegmentCpg::default();
-        cpg.phase = init_phase;
-        let mut acts = [0.0f64; MAX_NODES];
-        let mut prev_yaw = 0.0f64;
-        let mut yaw_primed = false;
-        let mut unwrapped_yaw = 0.0f64;
-        let mut body_dx = 0.0f64;
-        let mut body_dy = 0.0f64;
-        let (mut prev_cx, mut prev_cy, mut prev_cz) = (0.0, 0.0, 0.0);
-        for i in 0..n {
-            prev_cx += rest_mass[i] * local.pos[i][0];
-            prev_cy += rest_mass[i] * local.pos[i][1];
-            prev_cz += rest_mass[i] * local.pos[i][2];
-        }
-        prev_cx *= inv_mt;
-        prev_cy *= inv_mt;
-        prev_cz *= inv_mt;
-        let mut cur_rot: Mat3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-        let cf0 = libm::cos(probe_cache.geom.rest_fwd);
-        let sf0 = libm::sin(probe_cache.geom.rest_fwd);
-        for step_idx in 0..ticks {
-            cpg.step_intero(0.8, 0.0, 0.5, DT);
-            {
-                let nodes = local.cache.as_deref().unwrap().hot_nodes_slice();
-                for i in 0..n {
-                    acts[i] = 0.85 * cpg.outputs[usize::from(nodes[i].cpg_slot)];
-                }
-            }
-            local.update_hinges(n, &acts[..n], turn);
-            let has_webs = local.cache.as_deref().unwrap().geom.n_webs > 0;
-            local.dispatch_pelagic(n, has_webs, false, false, &acts[..n], &still_env);
-            let (mut cx, mut cy_pos, mut cz_pos) = (0.0, 0.0, 0.0);
-            for i in 0..n {
-                cx += rest_mass[i] * local.pos[i][0];
-                cy_pos += rest_mass[i] * local.pos[i][1];
-                cz_pos += rest_mass[i] * local.pos[i][2];
-            }
-            cx *= inv_mt;
-            cy_pos *= inv_mt;
-            cz_pos *= inv_mt;
-            let dx = cx - prev_cx;
-            let dy = cy_pos - prev_cy;
-            let dz = cz_pos - prev_cz;
-            prev_cx = cx;
-            prev_cy = cy_pos;
-            prev_cz = cz_pos;
-            if step_idx >= 8 {
-                // Project world 3D COM step into the instantaneous SO(3) body frame (`R^T * d`).
-                body_dx += cur_rot[0][0] * dx + cur_rot[1][0] * dy + cur_rot[2][0] * dz;
-                body_dy += cur_rot[0][1] * dx + cur_rot[1][1] * dy + cur_rot[2][1] * dz;
-            }
-            if let Some((cy, sy, yaw2d)) = local.planar_yaw_cs(&local.pos, n) {
-                let mut cov = [[0.0f64; 3]; 3];
-                let mut has_3d = false;
-                let p0 = local.pos[0];
-                {
-                    let nodes = local.cache.as_deref().unwrap().cold_nodes_slice();
-                    for i in 0..n {
-                        let mr = nodes[i].m_rest_xyz;
-                        let p = sub3(local.pos[i], p0);
-                        if mr[2].abs() > 1e-12 || p[2].abs() > 1e-9 {
-                            has_3d = true;
-                        }
-                        for row in 0..3 {
-                            let pr = p[row];
-                            cov[row][0] += pr * mr[0];
-                            cov[row][1] += pr * mr[1];
-                            cov[row][2] += pr * mr[2];
-                        }
-                    }
-                }
-                let rot = if has_3d {
-                    extract_so3_rotation(&cov, cy, sy)
-                } else {
-                    [[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]]
-                };
-                let yaw = if has_3d {
-                    let fw = mat3_mul_vec(&rot, [cf0, sf0, 0.0]);
-                    if fw[0] * fw[0] + fw[1] * fw[1] > 1e-8 {
-                        libm::atan2(fw[1], fw[0]) - probe_cache.geom.rest_fwd
-                    } else {
-                        yaw2d
-                    }
-                } else {
-                    yaw2d
-                };
-                let lc = local.cache.as_deref_mut().unwrap();
-                lc.last_cy = cy;
-                lc.last_sy = sy;
-                lc.last_rot = rot;
-                lc.set_last_yaw(Some(yaw));
-                lc.yaw_valid = true;
-                cur_rot = rot;
-                if yaw_primed && step_idx >= 8 {
-                    let dyaw = (yaw - prev_yaw + std::f64::consts::PI)
-                        .rem_euclid(std::f64::consts::TAU)
-                        - std::f64::consts::PI;
-                    unwrapped_yaw += dyaw;
-                }
-                prev_yaw = yaw;
-                yaw_primed = true;
-            } else {
-                let p0 = local.pos[0];
-                let mut has_3d = probe_cache.geom.has_3d_rest;
-                let mut cov = [[0.0f64; 3]; 3];
-                {
-                    let nodes = local.cache.as_deref().unwrap().cold_nodes_slice();
-                    for i in 0..n {
-                        let mr = nodes[i].m_rest_xyz;
-                        let p = sub3(local.pos[i], p0);
-                        if p[2].abs() > 1e-9 {
-                            has_3d = true;
-                        }
-                        for row in 0..3 {
-                            let pr = p[row];
-                            cov[row][0] += pr * mr[0];
-                            cov[row][1] += pr * mr[1];
-                            cov[row][2] += pr * mr[2];
-                        }
-                    }
-                }
-                if has_3d {
-                    let cov_n2: f64 = cov.iter().flatten().map(|&v| v * v).sum();
-                    let cov_tol = probe_cache.geom.rest_inertia_sq_tol.max(1e-36);
-                    if cov_n2 > cov_tol {
-                        let lc = local.cache.as_deref_mut().unwrap();
-                        let (seed_cy, seed_sy) = {
-                            let c2_s2 = lc.last_cy * lc.last_cy + lc.last_sy * lc.last_sy;
-                            if c2_s2 > 0.5 {
-                                normalize_planar_seed(lc.last_cy, lc.last_sy)
-                            } else {
-                                (1.0, 0.0)
-                            }
-                        };
-                        let rot = extract_so3_rotation(&cov, seed_cy, seed_sy);
-                        lc.last_rot = rot;
-                        cur_rot = rot;
-                        let fw = mat3_mul_vec(&rot, [cf0, sf0, 0.0]);
-                        let fw2 = fw[0] * fw[0] + fw[1] * fw[1];
-                        if fw2 > 1e-8 {
-                            let inv_fw = 1.0 / libm::sqrt(fw2);
-                            lc.last_cy = fw[0] * inv_fw;
-                            lc.last_sy = fw[1] * inv_fw;
-                            let yaw = libm::atan2(fw[1], fw[0]) - probe_cache.geom.rest_fwd;
-                            lc.set_last_yaw(Some(yaw));
-                            lc.yaw_valid = true;
-                            if yaw_primed && step_idx >= 8 {
-                                let dyaw = (yaw - prev_yaw + std::f64::consts::PI)
-                                    .rem_euclid(std::f64::consts::TAU)
-                                    - std::f64::consts::PI;
-                                unwrapped_yaw += dyaw;
-                            }
-                            prev_yaw = yaw;
-                            yaw_primed = true;
-                        } else {
-                            let (cy_s, sy_s) = normalize_planar_seed(rot[0][0], rot[1][0]);
-                            lc.last_cy = cy_s;
-                            lc.last_sy = sy_s;
-                            lc.set_last_yaw(None);
-                            lc.yaw_valid = true;
-                            yaw_primed = false;
-                        }
-                    } else {
-                        let lc = local.cache.as_deref_mut().unwrap();
-                        lc.set_last_yaw(None);
-                        lc.yaw_valid = true;
-                        yaw_primed = false;
-                    }
-                } else {
-                    let lc = local.cache.as_deref_mut().unwrap();
-                    lc.set_last_yaw(None);
-                    lc.yaw_valid = true;
-                    yaw_primed = false;
-                }
-            }
-        }
-        ([body_dx, body_dy], unwrapped_yaw)
+        body
     };
 
     // Step 1: Phase-paired (0, pi) 28-tick zero-turn probes (steady-state ticks 8..28) -> cancel
     // initial-phase lateral CPG wobble in intrinsic `rest_fwd`, then refresh `lat_arm`.
     if known.is_none() {
-        let (d0_a, dyaw_0_a) = run_probe(cache, 28, 0.0, 0.0);
-        let (d0_b, dyaw_0_b) = run_probe(cache, 28, 0.0, std::f64::consts::PI);
+        let [(d0_a, dyaw_0_a), (d0_b, dyaw_0_b)] =
+            course.swim(&start(cache), 28, [(0.0, 0.0), (0.0, std::f64::consts::PI)]);
         let d0 = [0.5 * (d0_a[0] + d0_b[0]), 0.5 * (d0_a[1] + d0_b[1])];
         let dist0 = libm::sqrt(d0[0] * d0[0] + d0[1] * d0[1]);
         if d0[0].is_finite()
@@ -8209,12 +8345,19 @@ fn calibrate_intrinsic_axes(
     // align `+turn` with CW (`Δyaw < 0`) relative to neutral zero-turn yaw (`base_yaw`).
     const PROBE_TURN: f64 = 0.3575 * 0.85;
     std::sync::Arc::make_mut(&mut cache.geom).turn_sign = 1.0;
-    let (dz_a, dyaw_z_a) = run_probe(cache, 24, 0.0, 0.0);
-    let (dz_b, dyaw_z_b) = run_probe(cache, 24, 0.0, std::f64::consts::PI);
-    let (dp_a, dyaw_p_a) = run_probe(cache, 24, PROBE_TURN, 0.0);
-    let (dp_b, dyaw_p_b) = run_probe(cache, 24, PROBE_TURN, std::f64::consts::PI);
-    let (dn_a, dyaw_n_a) = run_probe(cache, 24, -PROBE_TURN, 0.0);
-    let (dn_b, dyaw_n_b) = run_probe(cache, 24, -PROBE_TURN, std::f64::consts::PI);
+    let rest = start(cache);
+    let [(dz_a, dyaw_z_a), (dz_b, dyaw_z_b)] =
+        course.swim(&rest, 24, [(0.0, 0.0), (0.0, std::f64::consts::PI)]);
+    let [(dp_a, dyaw_p_a), (dp_b, dyaw_p_b), (dn_a, dyaw_n_a), (dn_b, dyaw_n_b)] = course.swim(
+        &rest,
+        24,
+        [
+            (PROBE_TURN, 0.0),
+            (PROBE_TURN, std::f64::consts::PI),
+            (-PROBE_TURN, 0.0),
+            (-PROBE_TURN, std::f64::consts::PI),
+        ],
+    );
     let pos_ok = dp_a[0].is_finite()
         && dp_a[1].is_finite()
         && dyaw_p_a.is_finite()
@@ -12452,12 +12595,6 @@ impl Mechanics {
             gm.cosserat_geom = cg;
         }
 
-        // Intrinsic developmental still-water calibration (zero external inputs, non-recursive).
-        calibrate_intrinsic_axes(g, n, swim_pitched, c, fwd_only);
-        if fwd_only {
-            return;
-        }
-
         let mut max_r0 = 0.0f64;
         for cn in c.cold_nodes_slice() {
             if cn.r0.is_nan() {
@@ -12491,6 +12628,21 @@ impl Mechanics {
                 | (u32::from(c.geom.has_3d_rest) << 11)
                 | (unsigned_mask << 12)
                 | (u32::from(c.geom.has_jacobi_struts) << 28)
+        } else if (INLINE_NODES + 1..=MAX_NODES).contains(&n)
+            && !c.geom.needs_cosserat_3d
+            && !c.geom.any_hydro
+            && c.n_hinges <= WIDE_PAIR_HINGES
+            && c.geom.n_struts == 0
+            && c.geom.n_webs == 0
+        {
+            // Which hinges are unsigned is part of `topo_sig_128`; the key only keeps "any".
+            let any_unsigned = c.hot_hinges_slice().iter().any(|hh| hh.unsigned_3d);
+            PAIR_KEY_WIDE_BIT
+                | (n - 1) as u32
+                | (u32::from(c.geom.has_hub_edges) << 9)
+                | (u32::from(c.geom.has_jacobi_hinges) << 10)
+                | (u32::from(c.geom.has_3d_rest) << 11)
+                | (u32::from(any_unsigned) << 12)
         } else {
             u32::MAX
         };
@@ -12540,6 +12692,13 @@ impl Mechanics {
             gm.topo_sig_128 = topo_sig_128;
             gm.topo_sig = topo_sig_128[0];
         }
+        // Intrinsic developmental still-water calibration (zero external inputs, non-recursive).
+        // Its probes swim in batches, which need the key and signature above.
+        calibrate_intrinsic_axes(g, n, swim_pitched, c, fwd_only);
+        if fwd_only {
+            return;
+        }
+
         if n <= INLINE_NODES {
             let nd_ref = &*c.nodes;
             let n_h = c.n_hinges.min(MAX_PAIR_HINGES);
@@ -22809,7 +22968,7 @@ impl Mechanics {
         sea_level_m: f64,
     ) -> Option<(u32, u64)> {
         if self.cosserat.is_some()
-            || !(2..=INLINE_NODES).contains(&n)
+            || !(2..=MAX_NODES).contains(&n)
             || self.pos.len() < n
             || self.velocity.len() < n
             || self.radii.len() < n
@@ -22850,8 +23009,9 @@ impl Mechanics {
             if !(ground_z_m + 2.0 * c.geom.max_r0 < sea_level_m) {
                 return None;
             }
+            let cold = c.cold_nodes_slice();
             for i in 0..n {
-                let r_i = c.geom.r0_inline[i];
+                let r_i = cold[i].r0;
                 let pz = self.pos[i][2];
                 let z_ceil = if sea_level_m.is_finite() {
                     sea_level_m - r_i
@@ -23431,7 +23591,7 @@ impl Mechanics {
             && same_geom
             && c0.n == c1.n
             && c0.n_hinges == c1.n_hinges
-            && c0.n_hinges <= MAX_PAIR_HINGES
+            && c0.n_hinges <= WIDE_PAIR_HINGES
             && g0.n_struts <= INLINE_STRUTS
             && g0.n_webs <= INLINE_WEBS;
         (c0.n, same_topo, g0.n_webs > 0 && g1.n_webs > 0)
@@ -23627,14 +23787,25 @@ impl Mechanics {
         if use_avx2 && crate::simd4::avx2_available() {
             // SAFETY: `crate::simd4::avx2_available()` was just verified.
             match unsafe {
-                proto3_simd::try_step_pelagic_proto3_quad_avx2_with_hint(
-                    m0, m1, m2, m3, g0, g1, g2, g3,
-                    cpg0, scale0, turn0, env0,
-                    cpg1, scale1, turn1, env1,
-                    cpg2, scale2, turn2, env2,
-                    cpg3, scale3, turn3, env3,
-                    all_sub_hint, scratch,
-                )
+                if m0.pos.len().min(g0.nodes.len()) > INLINE_NODES {
+                    proto3_wide::kernel::try_step_pelagic_proto3_quad_avx2_with_hint(
+                        m0, m1, m2, m3, g0, g1, g2, g3,
+                        cpg0, scale0, turn0, env0,
+                        cpg1, scale1, turn1, env1,
+                        cpg2, scale2, turn2, env2,
+                        cpg3, scale3, turn3, env3,
+                        all_sub_hint, scratch,
+                    )
+                } else {
+                    proto3_simd::try_step_pelagic_proto3_quad_avx2_with_hint(
+                        m0, m1, m2, m3, g0, g1, g2, g3,
+                        cpg0, scale0, turn0, env0,
+                        cpg1, scale1, turn1, env1,
+                        cpg2, scale2, turn2, env2,
+                        cpg3, scale3, turn3, env3,
+                        all_sub_hint, scratch,
+                    )
+                }
             } {
                 Ok(res) => {
                     for m in [&mut *m0, &mut *m1, &mut *m2, &mut *m3] {
@@ -23645,15 +23816,15 @@ impl Mechanics {
                     scratch.proto3_quad_hits += 1;
                     return res;
                 }
-                Err(proto3_simd::BatchFail::Breach) => {
+                Err(BatchFail::Breach) => {
                     scratch.proto3_quad_fallbacks += 1;
                     scratch.breach_fallback_lanes += 4;
                 }
-                Err(proto3_simd::BatchFail::General | proto3_simd::BatchFail::RetryExactAudit) => {
+                Err(BatchFail::General | BatchFail::RetryExactAudit) => {
                     scratch.proto3_quad_fallbacks += 1;
                     scratch.general_fallback_lanes += 4;
                 }
-                Err(proto3_simd::BatchFail::BudgetExceed) => {
+                Err(BatchFail::BudgetExceed) => {
                     scratch.proto3_quad_fallbacks += 1;
                     scratch.general_fallback_lanes += 4;
                 }
@@ -23871,32 +24042,44 @@ impl Mechanics {
         if use_avx2 && crate::simd4::avx2_available() {
             // SAFETY: `crate::simd4::avx2_available()` was just verified.
             match unsafe {
-                proto3_simd::try_step_pelagic_proto3_quad_avx2_audited_opts_with_hint(
-                    m0, m1, m2, m3, g0, g1, g2, g3,
-                    cpg0, scale0, turn0, env0,
-                    cpg1, scale1, turn1, env1,
-                    cpg2, scale2, turn2, env2,
-                    cpg3, scale3, turn3, env3,
-                    &budgets, enforce_budget, collect_ledgers,
-                    all_sub_hint, scratch,
-                )
+                if m0.pos.len().min(g0.nodes.len()) > INLINE_NODES {
+                    proto3_wide::kernel::try_step_pelagic_proto3_quad_avx2_audited_opts_with_hint(
+                        m0, m1, m2, m3, g0, g1, g2, g3,
+                        cpg0, scale0, turn0, env0,
+                        cpg1, scale1, turn1, env1,
+                        cpg2, scale2, turn2, env2,
+                        cpg3, scale3, turn3, env3,
+                        &budgets, enforce_budget, collect_ledgers,
+                        all_sub_hint, scratch,
+                    )
+                } else {
+                    proto3_simd::try_step_pelagic_proto3_quad_avx2_audited_opts_with_hint(
+                        m0, m1, m2, m3, g0, g1, g2, g3,
+                        cpg0, scale0, turn0, env0,
+                        cpg1, scale1, turn1, env1,
+                        cpg2, scale2, turn2, env2,
+                        cpg3, scale3, turn3, env3,
+                        &budgets, enforce_budget, collect_ledgers,
+                        all_sub_hint, scratch,
+                    )
+                }
             } {
                 Ok((res, ledgers)) => {
                     scratch.proto3_quad_hits += 1;
                     scratch.proto3.audited_hits += 1;
                     return (res, ledgers);
                 }
-                Err(proto3_simd::BatchFail::BudgetExceed) => {
+                Err(BatchFail::BudgetExceed) => {
                     scratch.proto3_quad_fallbacks += 1;
                     scratch.general_fallback_lanes += 4;
                     scratch.proto3.audited_budget_fallbacks += 1;
                 }
-                Err(proto3_simd::BatchFail::Breach) => {
+                Err(BatchFail::Breach) => {
                     scratch.proto3_quad_fallbacks += 1;
                     scratch.breach_fallback_lanes += 4;
                     scratch.proto3.audited_other_fallbacks += 1;
                 }
-                Err(proto3_simd::BatchFail::General | proto3_simd::BatchFail::RetryExactAudit) => {
+                Err(BatchFail::General | BatchFail::RetryExactAudit) => {
                     scratch.proto3_quad_fallbacks += 1;
                     scratch.general_fallback_lanes += 4;
                     scratch.proto3.audited_other_fallbacks += 1;

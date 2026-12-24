@@ -773,6 +773,7 @@ fn alloc_zeroed_web_scratch() -> Box<WebQuadScratch> {
 #[repr(C, align(32))]
 pub(crate) struct QuadAvx2Scratch {
     pub(super) proto3: super::proto3_simd::Proto3QuadScratch,
+    pub(super) proto3_wide: Option<Box<super::proto3_wide::kernel::Proto3QuadScratch>>,
     pub(super) legged_pair: [LeggedQuadScratch; 2],
     pub(super) pelagic_cold: Option<Box<PelagicQuadScratch>>,
     pub(super) web_cold: Option<Box<WebQuadScratch>>,
@@ -796,6 +797,7 @@ impl Default for QuadAvx2Scratch {
             let mut uninit = core::mem::MaybeUninit::<Self>::zeroed();
             let ptr = uninit.as_mut_ptr();
             core::ptr::write(&raw mut (*ptr).proto3.work.hd_tail, None);
+            core::ptr::write(&raw mut (*ptr).proto3_wide, None);
             core::ptr::write(&raw mut (*ptr).legged_pair[0].last_same_lc, None);
             core::ptr::write(&raw mut (*ptr).legged_pair[1].last_same_lc, None);
             core::ptr::write(&raw mut (*ptr).pelagic_cold, None);
@@ -904,6 +906,7 @@ impl QuadAvx2Scratch {
         // `Option` fields are written `None` via raw pointer writes without creating uninit references.
         unsafe {
             core::ptr::write(&raw mut (*ptr).proto3.work.hd_tail, None);
+            core::ptr::write(&raw mut (*ptr).proto3_wide, None);
             core::ptr::write(&raw mut (*ptr).legged_pair[0].last_same_lc, None);
             core::ptr::write(&raw mut (*ptr).legged_pair[1].last_same_lc, None);
             core::ptr::write(&raw mut (*ptr).pelagic_cold, None);
@@ -8391,14 +8394,14 @@ impl Mechanics {
     #[inline(never)]
     #[target_feature(enable = "avx2")]
     #[allow(clippy::too_many_arguments, improper_ctypes_definitions)]
-    pub(super) extern "sysv64-unwind" fn finish_quad_epilogue_x4(
+    pub(super) extern "sysv64-unwind" fn finish_quad_epilogue_x4<const CAP: usize>(
         n: usize,
         any_hydro_any: bool,
         rest_3d: bool,
-        px: &[F64x4; INLINE_NODES],
-        py: &[F64x4; INLINE_NODES],
-        pz: &[F64x4; INLINE_NODES],
-        mi_v: &[F64x4; INLINE_NODES],
+        px: &[F64x4; CAP],
+        py: &[F64x4; CAP],
+        pz: &[F64x4; CAP],
+        mi_v: &[F64x4; CAP],
         rads: [&[f64]; 4],
         bx_v: F64x4,
         by_v: F64x4,
@@ -8412,7 +8415,7 @@ impl Mechanics {
         let zero = F64x4::splat(0.0);
         let one = F64x4::splat(1.0);
         assert!(
-            n <= INLINE_NODES
+            n <= CAP
                 && rads[0].len() >= n
                 && rads[1].len() >= n
                 && rads[2].len() >= n
