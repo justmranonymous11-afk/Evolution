@@ -1,13 +1,13 @@
-/** Light in clear sea water, on the CPU for exposure and white balance. Mirrors `light.glsl`. */
+/** Light in coastal sea water, on the CPU for exposure and white balance. Mirrors `light.glsl`. */
 import type { V3 } from '../geo/vec'
 
 /** Absorption and scattering per metre at 620 / 545 / 455 nm. */
-export const WATER_A: V3 = [0.285, 0.066, 0.024]
-export const WATER_B: V3 = [0.052, 0.060, 0.076]
+export const WATER_A: V3 = [0.300, 0.070, 0.042]
+export const WATER_B: V3 = [0.340, 0.370, 0.420]
 
 /** Share of the daylight above the surface that arrives at `depth` metres. */
 export const daylightAt = (depth: number): V3 =>
-  WATER_A.map((a, i) => Math.exp(-(a + 0.35 * WATER_B[i]) * Math.max(depth, 0))) as V3
+  WATER_A.map((a, i) => Math.exp(-(a + 0.25 * WATER_B[i]) * Math.max(depth, 0))) as V3
 
 /**
  * Gains of an underwater camera's white balance: it undoes part of the colour cast of the light at

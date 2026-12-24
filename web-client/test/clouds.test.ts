@@ -1,8 +1,9 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { CELLS, cellGrid, icosphere, nearestCell } from '../src/geo/icosphere'
 import { kernelWeights } from '../src/geo/surface'
-import { scale, type V3 } from '../src/geo/vec'
-import { balanceClouds, type CloudBalance, cloudLumps, type CloudSamples, drawnTau } from '../src/render/clouds'
+import { scale, unit, type V3 } from '../src/geo/vec'
+import { balanceClouds, CLOUD, type CloudBalance, cloudFray, cloudLumps, type CloudSamples, drawnTau, frayedTau } from '../src/render/clouds'
 import { lifeTint } from '../src/render/tint'
 import { wavesAt } from '../src/render/waves'
 import type { Creature } from '../src/model/types'
@@ -15,48 +16,48 @@ const tau = Float32Array.from({ length: CELLS }, (_, i) => {
 })
 const windOf = (dir: V3): V3 => [-4 * dir[1], 4 * dir[0], 0]
 
-interface Drawn { s: CloudSamples; lumps: Float32Array; streamed: Float32Array }
+interface Drawn { s: CloudSamples; lumps: Float32Array; frayed: Float32Array }
 
 function sample(level: number): Drawn {
   const g = icosphere(level)
   const n = g.pos.length / 3
-  const cells: number[] = []
-  const weights: number[] = []
-  const start = new Uint32Array(n + 1)
-  const home = new Uint16Array(n)
-  const lumps = new Float32Array(n)
-  const streamed = new Float32Array(n)
-  let hint = 0
-  for (let i = 0; i < n; i++) {
-    const dir: V3 = [g.pos[3 * i], g.pos[3 * i + 1], g.pos[3 * i + 2]]
-    hint = kernelWeights(dir, nearestCell(dir, hint), cells, weights)
-    home[i] = hint
-    let mean = 0
-    for (let k = start[i]; k < cells.length; k++) mean += weights[k] * tau[cells[k]]
-    start[i + 1] = cells.length
-    streamed[i] = mean
-    lumps[i] = cloudLumps(scale(dir, RADIUS), windOf(dir))
+  const dirAt = (i: number): V3 => [g.pos[3 * i], g.pos[3 * i + 1], g.pos[3 * i + 2]]
+  const kernels = (at: (i: number) => V3): CloudSamples => {
+    const cells: number[] = []
+    const weights: number[] = []
+    const start = new Uint32Array(n + 1)
+    const home = new Uint16Array(n)
+    let hint = 0
+    for (let i = 0; i < n; i++) {
+      const dir = at(i)
+      hint = kernelWeights(dir, nearestCell(dir, hint), cells, weights)
+      home[i] = hint
+      start[i + 1] = cells.length
+    }
+    return { home, area: new Float32Array(n).fill(1), start, cell: Uint16Array.from(cells), weight: Float32Array.from(weights) }
   }
+  const moved = kernels((i) => unit(cloudFray(scale(dirAt(i), RADIUS))))
   return {
-    s: { home, area: new Float32Array(n).fill(1), start, cell: Uint16Array.from(cells), weight: Float32Array.from(weights) },
-    lumps, streamed,
+    s: kernels(dirAt),
+    lumps: Float32Array.from({ length: n }, (_, i) => cloudLumps(scale(dirAt(i), RADIUS), windOf(dirAt(i)))),
+    frayed: frayedTau(moved, tau),
   }
 }
 
 /** Drawn over streamed optical depth, mean per cell. */
-function ratios({ s, lumps, streamed }: Drawn, b: CloudBalance): number[] {
+function ratios({ s, lumps, frayed }: Drawn, b: CloudBalance): number[] {
   const drawn = new Float64Array(CELLS)
-  const wanted = new Float64Array(CELLS)
+  const points = new Float64Array(CELLS)
   for (let i = 0; i < lumps.length; i++) {
-    drawn[s.home[i]] += drawnTau(s, b, lumps, streamed, i)
-    wanted[s.home[i]] += streamed[i]
+    drawn[s.home[i]] += drawnTau(s, b, lumps, frayed, i)
+    points[s.home[i]]++
   }
-  return Array.from(drawn, (v, i) => v / wanted[i])
+  return Array.from(drawn, (v, i) => v / points[i] / tau[i])
 }
 
 describe('clouds', () => {
   const coarse = sample(6)
-  const balance = balanceClouds(coarse.s, coarse.lumps, coarse.streamed, CELLS)
+  const balance = balanceClouds(coarse.s, coarse.lumps, coarse.frayed, tau)
 
   it('give cells the optical depth they stream', () => {
     // Measured on other points than those the balance was made on.
@@ -64,23 +65,35 @@ describe('clouds', () => {
     const ratio = ratios(fine, balance)
     expect(ratio.reduce((a, b) => a + b, 0) / CELLS).toBeCloseTo(1, 1)
     ratio.sort((a, b) => a - b)
-    expect(ratio[0]).toBeGreaterThan(0.4)
-    expect(ratio[Math.floor(0.05 * CELLS)]).toBeGreaterThan(0.7)
-    expect(ratio[Math.floor(0.95 * CELLS)]).toBeLessThan(1.4)
+    expect(ratio[Math.floor(0.01 * CELLS)]).toBeGreaterThan(0.6)
+    expect(ratio[Math.floor(0.05 * CELLS)]).toBeGreaterThan(0.8)
+    expect(ratio[Math.floor(0.95 * CELLS)]).toBeLessThan(1.2)
+    expect(ratio[CELLS - 1]).toBeLessThan(1.6)
     // The balance is what does it: the same pattern without it strays much further.
     const flat = (v: number): Float32Array => new Float32Array(CELLS).fill(v)
     const mean = fine.lumps.reduce((a, v) => a + v, 0) / fine.lumps.length
     const spread = Math.sqrt(fine.lumps.reduce((a, v) => a + (v - mean) ** 2, 0) / fine.lumps.length)
-    const free = ratios(fine, { centre: flat(mean), spread: flat(spread), gain: flat(1) }).sort((a, b) => a - b)
+    const free = ratios(fine, { centre: flat(mean), spread: flat(spread), lift: flat(0) }).sort((a, b) => a - b)
     const width = (v: number[]): number => v[Math.floor(0.95 * CELLS)] - v[Math.floor(0.05 * CELLS)]
-    expect(width(free)).toBeGreaterThan(1.3 * width(ratio))
+    expect(width(free)).toBeGreaterThan(3 * width(ratio))
   })
 
-  it('are broken: much of the sky holds only the veil, some of it far more than the mean', () => {
-    const { s, lumps, streamed } = coarse
-    const relative = lumps.map((_, i) => drawnTau(s, balance, lumps, streamed, i) / streamed[i])
-    expect(relative.filter((v) => v < 0.45).length / relative.length).toBeGreaterThan(0.3)
-    expect(relative.filter((v) => v > 2).length / relative.length).toBeGreaterThan(0.08)
+  it('vary inside a cell from thin veil to thick cloud, more so where there is more cloud', () => {
+    const { s, lumps, frayed } = coarse
+    const spreadOf = (low: number, high: number): number => {
+      const v = [...lumps.keys()].filter((i) => tau[s.home[i]] >= low && tau[s.home[i]] < high)
+        .map((i) => Math.log(drawnTau(s, balance, lumps, frayed, i) / tau[s.home[i]]))
+      const mean = v.reduce((a, b) => a + b, 0) / v.length
+      return Math.sqrt(v.reduce((a, b) => a + (b - mean) ** 2, 0) / v.length)
+    }
+    expect(spreadOf(1.2, 9)).toBeGreaterThan(0.5)
+    expect(spreadOf(1.2, 9)).toBeGreaterThan(1.1 * spreadOf(0, 0.8))
+  })
+
+  it('have the same constants on the CPU and in the shader', () => {
+    const glsl = readFileSync(new URL('../src/render/shaders/clouds.glsl', import.meta.url), 'utf8')
+    const found = Object.fromEntries([...glsl.matchAll(/^const \w+ (\w+) = ([^;]+);/gm)].map((m) => [m[1], Number(m[2])]))
+    expect(found).toEqual(CLOUD)
   })
 })
 

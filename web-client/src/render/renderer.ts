@@ -23,9 +23,14 @@ const BLOOM_LEVELS = 5
 const PARTICLES = 1400
 const FRAME_FLOATS = 32 + 15 * 4
 /** Atmosphere and cloud heights are not streamed; these keep Earth-like optical depths at this scale. */
-const AIR_SCALE_M = 2.4
-const HAZE_SCALE_M = 1.0
+const AIR_SCALE_M = 1.7
+const HAZE_SCALE_M = 0.8
 const CLOUD_HEIGHT_M = 4.6
+/** From here on out the ground casts the shadows, closer in the organisms do. */
+const RELIEF_VIEW_M = 6
+/** Past this distance the shadow map holds the whole planet with its peaks. */
+const GLOBE_VIEW_M = 40
+const PEAK_M = 22
 /** Drift of the caustic pattern per simulated second. */
 const CAUSTIC_RATE = 0.06
 
@@ -75,7 +80,7 @@ export class Renderer {
   lampOn = false
   private readonly gl: GL
   private readonly canvas: HTMLCanvasElement
-  private readonly programs: Record<'ground' | 'creature' | 'shadow' | 'contact' | 'medium' | 'snow' | 'lens' | 'bloom' | 'film', Program>
+  private readonly programs: Record<'ground' | 'creature' | 'shadow' | 'relief' | 'contact' | 'medium' | 'snow' | 'lens' | 'bloom' | 'film', Program>
   private readonly frameBlock: WebGLBuffer
   private readonly frame = new Float32Array(FRAME_FLOATS)
   private readonly fields: FieldMaps
@@ -110,6 +115,7 @@ export class Renderer {
       ground: new Program(gl, 'ground.vert', 'ground.frag'),
       creature: new Program(gl, 'creature.vert', 'creature.frag'),
       shadow: new Program(gl, 'shadow.vert', 'shadow.frag'),
+      relief: new Program(gl, 'relief.vert', 'shadow.frag'),
       contact: new Program(gl, 'contact.vert', 'contact.frag'),
       medium: new Program(gl, 'quad.vert', 'medium.frag'),
       snow: new Program(gl, 'snow.vert', 'snow.frag'),
@@ -229,22 +235,27 @@ export class Renderer {
     this.ground.update(surface, view.dir, view.distance)
     const span = world.life.sample()
     this.creatures.update(world, span, pose.focus, pose.eye, pose.forward, b.height / (2 * TAN_HALF_FOV), info.seaLevelM)
-    const shadowRadius = clamp(view.distance * 0.9, 0.12, 3)
-    const shadows = view.distance < 6 ? 1 : 0
-    this.writeFrame(world, view, info, settings, b, pose, shadowRadius, shadows, now)
+    const relief = view.distance >= RELIEF_VIEW_M
+    const globe = view.distance >= GLOBE_VIEW_M
+    const shadow = {
+      centre: globe ? ([0, 0, 0] as V3) : pose.focus,
+      radius: globe ? surface.radiusM + PEAK_M : relief ? view.distance * 1.6 : clamp(view.distance * 0.9, 0.12, 3),
+      strength: relief ? smoothstep(RELIEF_VIEW_M, 1.5 * RELIEF_VIEW_M, view.distance) : 1,
+    }
+    this.writeFrame(world, view, info, settings, b, pose, shadow, now)
+    if (settings.texture) this.fields.paint(this.noise, () => this.fill())
 
     gl.disable(gl.BLEND)
     gl.disable(gl.CULL_FACE)
     gl.enable(gl.DEPTH_TEST)
     gl.depthFunc(gl.LEQUAL)
     gl.depthMask(true)
-    if (shadows > 0) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFrame)
-      gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE)
-      gl.clearDepth(1)
-      gl.clear(gl.DEPTH_BUFFER_BIT)
-      this.creatures.draw(programs.shadow.use(), pose.eye, planet.starK, false)
-    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFrame)
+    gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE)
+    gl.clearDepth(1)
+    gl.clear(gl.DEPTH_BUFFER_BIT)
+    if (relief) this.ground.draw(programs.relief.use(), pose.eye, surface.radiusM, view.distance)
+    else this.creatures.draw(programs.shadow.use(), pose.eye, planet.starK, false)
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, b.scene)
     gl.viewport(0, 0, b.width, b.height)
@@ -284,6 +295,7 @@ export class Renderer {
     m.texture('uScene', 0, gl.TEXTURE_2D, b.resolved.texture)
       .texture('uSceneDepth', 1, gl.TEXTURE_2D, b.depth)
       .texture('uNoise', 2, gl.TEXTURE_3D, this.noise)
+      .texture('uShadowMap', 11, gl.TEXTURE_2D, this.shadowMap)
     m.vec4s('uWaves[0]', wavesAt(info.seconds))
     this.fields.bind(m, 3)
     b.medium.bind()
@@ -398,7 +410,7 @@ export class Renderer {
 
   private writeFrame(
     world: WorldModel, view: View, info: FrameInfo, settings: Settings, b: Buffers,
-    pose: ReturnType<typeof poseOf>, shadowRadius: number, shadows: number, now: number,
+    pose: ReturnType<typeof poseOf>, shadow: { centre: V3; radius: number; strength: number }, now: number,
   ): void {
     const planet = world.planet.newest
     const weather = world.weather
@@ -411,10 +423,10 @@ export class Renderer {
     const up = view.dir
     const mu = dot(up, info.subsolar)
     const across = sub(info.subsolar, scale(up, mu))
-    const under = view.height < info.seaLevelM
+    const under = view.distance < RELIEF_VIEW_M && view.height < info.seaLevelM
     const bend = under ? 1.34 : 1
     const star = unit([0, 1, 2].map((d) => across[d] / bend + up[d] * Math.sqrt(Math.max(0.02, 1 - (1 - mu * mu) / (bend * bend)))) as V3)
-    f.set(shadowMatrix(sub(pose.focus, pose.eye), star, shadowRadius), 16)
+    f.set(shadowMatrix(sub(shadow.centre, pose.eye), view.distance < RELIEF_VIEW_M ? star : info.subsolar, shadow.radius), 16)
 
     // Exposure follows the light at the focus close up and the lit globe from orbit.
     const light = this.daylight(view, info, planet.luminosity)
@@ -432,7 +444,7 @@ export class Renderer {
       this.meter.reset()
     } else if (close > 0) this.exposure += (wanted - this.exposure) * (1 - Math.exp(-dt / 0.3))
     this.closeUp = close
-    const exposure = Math.exp(Math.log(0.30) * (1 - close) + this.exposure * close)
+    const exposure = Math.exp(Math.log(0.36) * (1 - close) + this.exposure * close)
 
     const cell = world.surface ? world.surface.smooth(view.dir).cell : 0
     const geo = cellGrid().geo[cell]
@@ -458,8 +470,8 @@ export class Renderer {
     put(10, ...wind, weather.waveHeightM[cell])
     put(11, ...current, (info.seconds * CAUSTIC_RATE) % 10)
     put(12, ...sub(pose.focus, pose.eye), view.distance)
-    put(13, lamp, shadows, settings.texture ? 1 : 0, aperture)
-    put(14, ...whiteBalance(this.lampOn ? [1, 1, 1] : daylightAt(light.depth), 0.55 * close), 0)
+    put(13, lamp, shadow.strength, settings.texture ? 1 : 0, aperture)
+    put(14, ...whiteBalance(this.lampOn ? [1, 1, 1] : daylightAt(light.depth), 0.55 * close), 1 - close)
     const { gl } = this
     gl.bindBuffer(gl.UNIFORM_BUFFER, this.frameBlock)
     gl.bufferSubData(gl.UNIFORM_BUFFER, 0, f)

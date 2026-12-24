@@ -7,6 +7,7 @@
 in vec2 vUv;
 uniform sampler2D uScene;
 uniform sampler2D uSceneDepth;
+uniform sampler2DShadow uShadowMap;
 uniform vec4 uWaves[9]; // wave vector, radians per metre, and phase now (waves.ts)
 out vec4 oColor;
 
@@ -19,6 +20,18 @@ vec2 sphere(vec3 o, vec3 d, float r) {
   if (h < 0.0) return vec2(NONE, -NONE);
   h = sqrt(h);
   return vec2(-b - h, -b + h);
+}
+
+// Shadow of the mountains on the sea and the cloud layer, at `rel` from the eye.
+float reliefShadow(vec3 rel) {
+  if (uFocus.w < 6.0) return 1.0;
+  vec3 s = (uShadowProj * vec4(rel, 1.0)).xyz * 0.5 + 0.5;
+  if (any(lessThan(s.xy, vec2(0.0))) || any(greaterThan(s.xy, vec2(1.0)))) return 1.0;
+  float lit = 0.0;
+  for (int i = 0; i < 4; i++) {
+    lit += texture(uShadowMap, vec3(s.xy + (vec2(i & 1, i >> 1) - 0.5) * 0.0035, s.z - 0.0010));
+  }
+  return mix(1.0, lit * 0.25, uLamp.y);
 }
 
 // Scattering along [t0, t1] outside the water. Returns radiance; trans is the transmittance.
@@ -69,8 +82,7 @@ vec3 skyDome(vec3 o, vec3 d, float dither, bool disc) {
   vec3 c = air(o, d, 0.0, 400.0, dither, trans);
   vec2 k = sphere(o, d, uAir.w);
   vec3 q = normalize(o + d * k.y);
-  vec3 wind = textureLod(uField2, q, 0.0).xyz;
-  float tau = cloudTau(q, wind, max(k.y, 2.0) * 0.02) / max(dot(q, d), 0.2);
+  float tau = cloudTau(q, max(k.y, 2.0) * 0.02) / max(dot(q, d), 0.2);
   float a = 1.0 - exp(-0.28 * tau); // forward scattering counts as passing through
   float mu = dot(q, uSun.xyz);
   vec3 lit = starLight(uAir.w, mu) * (0.10 + 0.05 * pow(sat(dot(d, uSun.xyz)), 8.0)) + skyLight(mu) * 0.30;
@@ -106,11 +118,10 @@ vec3 seaNormal(vec3 p, vec3 up, float px) {
 // room: distance to the ground behind the layer, so peaks that reach into it do not cut an edge.
 vec3 cloudLayer(vec3 base, vec3 o, vec3 d, float t, float room, inout float pass) {
   vec3 q = normalize(o + d * t);
-  vec3 wind = textureLod(uField2, q, 0.0).xyz;
   float graze = abs(dot(q, d));
   float c = max(graze, 0.10);
   float foot = t * uLens.w / c;
-  float tau = cloudTau(q, wind, foot);
+  float tau = cloudTau(q, foot);
   if (tau < 0.002) return base;
   float mu = dot(q, uSun.xyz);
   // What the layer reflects is lost to the light from below: the same rule with and without texture.
@@ -121,12 +132,12 @@ vec3 cloudLayer(vec3 base, vec3 o, vec3 d, float t, float room, inout float pass
   // Relief: compare with the cloud a little nearer the star.
   float relief = 1.0;
   if (uLamp.z > 0.5) {
-    float rise = tau - cloudTau(normalize(q + uSun.xyz * 0.010), wind, foot);
-    relief += 0.30 * rise / (1.5 + abs(rise));
+    float rise = tau - cloudTau(normalize(q + uSun.xyz * 0.012), foot);
+    relief += 0.42 * rise / (1.0 + abs(rise));
   }
   float silver = 0.55 * pow(sat(dot(d, uSun.xyz)), 6.0) * exp(-0.5 * tau);
   float level = 0.5 * (mu + sqrt(mu * mu + 0.012)); // soft end of day
-  vec3 lit = starLight(uAir.w, mu) * (level * relief + silver) / PI + skyLight(mu) / PI;
+  vec3 lit = starLight(uAir.w, mu) * reliefShadow(d * t) * (level * relief + silver) / PI + skyLight(mu) / PI;
   pass = 1.0 - cover;
   return mix(base, lit, cover);
 }
@@ -182,7 +193,7 @@ vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
     float path = deep / slope;
     float mirror = fresnel(c, WATER_N);
     vec3 starDir = starInWater(up);
-    float shade = cloudShadow(up, sea);
+    float shade = cloudShadow(up, sea) * reliefShadow(d * s.x);
     vec3 water = color * waterTransmittance(path) + waterGlow(up, sea - 0.01, slope, path, dot(down, starDir)) * mix(0.6, 1.0, shade);
     vec3 back = reflect(d, n);
     back = normalize(back + up * max(0.02 - dot(back, up), 0.0));

@@ -1,42 +1,83 @@
 /**
  * The cloud pattern of `clouds.glsl` on the CPU, and the gain per cell that makes it carry the
- * streamed optical depth. How the depth is gathered into clouds inside a cell is illustrative;
- * how much of it a cell has is not.
+ * streamed optical depth. How the depth is spread inside a cell and across the edge of a cloud
+ * system is illustrative; how much of it a cell has is not.
  */
 import type { V3 } from '../geo/vec'
 import { noiseAt } from './noise'
 
-/** Share of the optical depth that lies as an even veil, so no place is left without any. */
-const VEIL = 0.28
-/** Repeats of the noise and reach of the wind, metres. Cells are 5-6 m apart. */
-const LUMP_M = 23
-const WISP_M = 3.1
-const DRAW_M = 2.2
+/** Every number the pattern is made of, under the names it has in `clouds.glsl`. Lengths in metres. */
+export const CLOUD = {
+  /** Repeats of the noise that frays the edges of cloud systems, and how far each moves them. */
+  FRAY_WIDE_TILE: 40,
+  FRAY_WIDE: 6,
+  FRAY_FINE_TILE: 15,
+  FRAY_FINE: 2.5,
+  /** Slow turning of the wisps. */
+  SWIRL_TILE: 43,
+  SWIRL: 6,
+  /** The wisps are means along the streamed wind: points per mean, longest reach, wind of half reach. */
+  TAPS: 9,
+  REACH: 6,
+  CALM: 5,
+  /** Repeats and shares of the masses, of two sizes of wisp and of the small puffs. */
+  MASS_TILE: 40,
+  MASS: 0.45,
+  WISP_TILE: 26,
+  WISP: 0.31,
+  STRAND_TILE: 11,
+  STRAND: 0.21,
+  PUFF_TILE: 9,
+  PUFF: 0.15,
+  /** Log-normal spread of the depth inside a cell: thin haze is even, thick cloud is broken. */
+  EVEN: 0.20,
+  BROKEN: 0.55,
+  /** Standard deviations at which the pattern levels off. */
+  LEVEL: 2.4,
+} as const
 
-/** Share of a cell under cloud for a mean optical depth. Mirrors `clouds.glsl`. */
-const cloudCover = (mean: number): number => Math.min(1, 0.18 + 0.38 * mean)
+/** Three independent values around zero at `p`. */
+const triple = (p: V3, tile: number, channel: number): V3 => [
+  noiseAt(p[0], p[1], p[2], tile, channel) - 0.5,
+  noiseAt(p[1] + 7, p[2], p[0], tile, channel) - 0.5,
+  noiseAt(p[2], p[0] + 13, p[1], tile, channel) - 0.5,
+]
 
-/** Raw pattern at `p`, metres, mirrored in `clouds.glsl`: soft lumps finer than a cell, drawn out along the wind. */
+/** Where the streamed depth drawn at `p` is read: up to half a cell away, so systems fray at the edge. */
+export function cloudFray(p: V3): V3 {
+  const a = triple(p, CLOUD.FRAY_WIDE_TILE, 0)
+  const b = triple(p, CLOUD.FRAY_FINE_TILE, 1)
+  return [0, 1, 2].map((d) => p[d] + CLOUD.FRAY_WIDE * a[d] + CLOUD.FRAY_FINE * b[d]) as V3
+}
+
+/** Raw pattern at `p`, metres: masses, and wisps drawn out along the wind. */
 export function cloudLumps(p: V3, wind: V3): number {
-  const speed = Math.hypot(...wind)
-  const draw = DRAW_M / (2 + speed)
-  const [x, y, z] = [wind[0] * draw, wind[1] * draw, wind[2] * draw]
-  const puff = (noiseAt(p[0] - x, p[1] - y, p[2] - z, LUMP_M, 2) + noiseAt(p[0] + x, p[1] + y, p[2] + z, LUMP_M, 2)) / 2
-  const patch = noiseAt(p[0], p[1], p[2], LUMP_M, 0)
-  const wisp = (noiseAt(p[0] + 0.35 * x, p[1] + 0.35 * y, p[2] + 0.35 * z, WISP_M, 1)
-    + noiseAt(p[0] - 0.35 * x, p[1] - 0.35 * y, p[2] - 0.35 * z, WISP_M, 1)) / 2
-  return 0.30 * puff + 0.58 * patch + 0.12 * wisp
+  const turn = triple(p, CLOUD.SWIRL_TILE, 3)
+  const x = p[0] + CLOUD.SWIRL * turn[0]
+  const y = p[1] + CLOUD.SWIRL * turn[1]
+  const z = p[2] + CLOUD.SWIRL * turn[2]
+  const draw = CLOUD.REACH / (CLOUD.CALM + Math.hypot(...wind))
+  let sum = 0
+  let weight = 0
+  for (let i = 0; i < CLOUD.TAPS; i++) {
+    const t = (2 * i + 1) / CLOUD.TAPS - 1
+    const w = 1 - 0.75 * Math.abs(t)
+    const k = draw * t
+    const [a, b, c] = [x + wind[0] * k, y + wind[1] * k, z + wind[2] * k]
+    sum += w * (CLOUD.WISP * noiseAt(a, b, c, CLOUD.WISP_TILE, 0) + CLOUD.STRAND * noiseAt(a, b, c, CLOUD.STRAND_TILE, 1))
+    weight += w
+  }
+  return CLOUD.MASS * noiseAt(x, y, z, CLOUD.MASS_TILE, 0) + sum / weight + CLOUD.PUFF * noiseAt(x, y, z, CLOUD.PUFF_TILE, 1)
 }
 
 /**
- * Optical depth over its mean. `centre` and `spread` are those of the lumps around the place, so
- * every cell has its share of cloud and of gaps and nothing larger than a cell is made up.
+ * Optical depth over its mean. `centre` and `spread` are those of the pattern around the place, so
+ * every cell has its share of thick and thin and nothing larger than a cell is made up.
  */
 export function cloudShape(lumps: number, centre: number, spread: number, mean: number): number {
-  const cover = cloudCover(mean)
-  const rank = 1 / (1 + Math.exp((-1.7 * (lumps - centre)) / spread))
-  const at = Math.max(0, (rank - 1 + cover) / cover)
-  return VEIL + ((1 - VEIL) * 2 * at) / cover
+  const s = CLOUD.EVEN + CLOUD.BROKEN * Math.min(1, mean)
+  const x = CLOUD.LEVEL * Math.tanh((lumps - centre) / (spread * CLOUD.LEVEL))
+  return Math.exp(s * (x - 0.5 * s))
 }
 
 /** Points of the sphere grouped by nearest cell, each with the kernel of the cells around it. */
@@ -50,69 +91,68 @@ export interface CloudSamples {
   weight: Float32Array
 }
 
-/** Gains stay within this range; beyond it a cell would show a few blinding or invisible clouds. */
-const LEAST = 0.4
-const MOST = 2.5
+/** The gain stays within this range; beyond it a cell would show a few blinding or invisible clouds. */
+const LEAST = Math.log(0.05)
+const MOST = Math.log(10)
 
 export interface CloudBalance {
   centre: Float32Array
   spread: Float32Array
-  gain: Float32Array
+  /** Logarithm of the gain. Between cells it is the logarithm that is interpolated, as for the depth
+   * itself: thick cloud then does not leak into the clear cell beside it. */
+  lift: Float32Array
 }
 
 /** Value at sample point `i` of a field given per cell. */
-const spreadOut = (s: CloudSamples, v: ArrayLike<number>, i: number): number => {
+export const spreadOut = (s: CloudSamples, v: ArrayLike<number>, i: number): number => {
   let sum = 0
   for (let k = s.start[i]; k < s.start[i + 1]; k++) sum += s.weight[k] * v[s.cell[k]]
   return sum
 }
 
-/** Drawn optical depth at sample point `i`, as the shader draws it. */
-export function drawnTau(s: CloudSamples, b: CloudBalance, lumps: Float32Array, streamed: Float32Array, i: number): number {
-  return spreadOut(s, b.gain, i) * streamed[i]
-    * cloudShape(lumps[i], spreadOut(s, b.centre, i), spreadOut(s, b.spread, i), streamed[i])
+/** Optical depth read at every point of `moved`, whose kernels stand where `cloudFray` moves them. */
+export function frayedTau(moved: CloudSamples, tau: ArrayLike<number>): Float32Array {
+  const log = Float32Array.from(tau, (v) => Math.log(Math.max(v, 1e-3)))
+  return Float32Array.from(moved.home, (_, i) => Math.exp(spreadOut(moved, log, i)))
+}
+
+/** Drawn optical depth at sample point `i`, as the shader draws it. `frayed` is the depth read there. */
+export function drawnTau(s: CloudSamples, b: CloudBalance, lumps: Float32Array, frayed: Float32Array, i: number): number {
+  return Math.exp(spreadOut(s, b.lift, i)) * frayed[i]
+    * cloudShape(lumps[i], spreadOut(s, b.centre, i), spreadOut(s, b.spread, i), frayed[i])
 }
 
 /**
- * Level and gain per cell with which the drawn clouds have the same mean over each cell as the
- * interpolated streamed optical depth. `lumps` and `streamed` are given at every sample point.
+ * Level and gain per cell with which the drawn clouds have the streamed optical depth `tau` as
+ * their mean over each cell. `lumps` and `frayed` are given at every sample point; `from` is an
+ * earlier balance to start with.
  */
-export function balanceClouds(s: CloudSamples, lumps: Float32Array, streamed: Float32Array, cells: number, rounds = 16): CloudBalance {
+export function balanceClouds(
+  s: CloudSamples, lumps: Float32Array, frayed: Float32Array, tau: ArrayLike<number>, from: CloudBalance | null = null,
+): CloudBalance {
+  const cells = tau.length
   const points = s.home.length
   const area = new Float64Array(cells)
   const first = new Float64Array(cells)
   const second = new Float64Array(cells)
-  const target = new Float64Array(cells)
   for (let i = 0; i < points; i++) {
     const c = s.home[i]
     area[c] += s.area[i]
     first[c] += s.area[i] * lumps[i]
     second[c] += s.area[i] * lumps[i] * lumps[i]
-    target[c] += s.area[i] * streamed[i]
   }
   const centre = Float32Array.from(first, (v, c) => v / area[c])
   const spread = Float32Array.from(second, (v, c) => Math.max(Math.sqrt(Math.max(v / area[c] - centre[c] ** 2, 0)), 0.02))
-  const gain = new Float32Array(cells).fill(1)
-  const b = { centre, spread, gain }
-  const drawn = Float32Array.from(lumps, (_, i) => drawnTau(s, b, lumps, streamed, i))
-  const reach = new Float64Array(cells)
-  for (let i = 0; i < points; i++) {
-    for (let k = s.start[i]; k < s.start[i + 1]; k++) reach[s.cell[k]] += s.weight[k] * s.area[i] * drawn[i]
-  }
+  const flat = { centre, spread, lift: new Float32Array(cells) }
+  const drawn = Float32Array.from(lumps, (_, i) => s.area[i] * drawnTau(s, flat, lumps, frayed, i))
+  const lift = from ? from.lift.slice() : new Float32Array(cells)
   const sum = new Float64Array(cells)
-  const lift = new Float64Array(cells)
-  for (let round = 0; round < rounds; round++) {
+  for (let round = 0; round < (from ? 5 : 12); round++) {
     sum.fill(0)
-    for (let i = 0; i < points; i++) sum[s.home[i]] += s.area[i] * drawn[i] * spreadOut(s, gain, i)
-    // Every cell moves by the shortfall of the points it reaches, which cannot swing out of control.
-    lift.fill(0)
-    for (let i = 0; i < points; i++) {
-      const short = (target[s.home[i]] / Math.max(sum[s.home[i]], 1e-9)) * s.area[i] * drawn[i]
-      for (let k = s.start[i]; k < s.start[i + 1]; k++) lift[s.cell[k]] += s.weight[k] * short
-    }
+    for (let i = 0; i < points; i++) sum[s.home[i]] += drawn[i] * Math.exp(spreadOut(s, lift, i))
     for (let c = 0; c < cells; c++) {
-      if (reach[c] > 0) gain[c] = Math.min(MOST, Math.max(LEAST, (gain[c] * lift[c]) / reach[c]))
+      lift[c] = Math.min(MOST, Math.max(LEAST, lift[c] + Math.log(Math.max(tau[c], 1e-3) * area[c] / sum[c])))
     }
   }
-  return b
+  return { centre, spread, lift }
 }

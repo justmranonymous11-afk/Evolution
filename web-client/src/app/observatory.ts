@@ -482,7 +482,7 @@ export class Observatory {
     if (!this.nav) {
       const planet = world.planet.newest
       if (!planet) return
-      this.nav = new Navigator(this.terrain, daySide(planet, this.subsolar(), world.radiusM))
+      this.nav = new Navigator(this.terrain, daySide(planet, this.subsolar(), this.world.radiusM))
     }
     this.hud.setNotice(null)
     if (this.census && this.scenes.length === 0) this.rank()

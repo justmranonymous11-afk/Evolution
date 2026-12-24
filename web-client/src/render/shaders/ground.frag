@@ -9,21 +9,25 @@ uniform vec4 uHole;      // xyz direction, w cosine: the planet mesh yields to t
 uniform sampler2DShadow uShadowMap;
 out vec4 oColor;
 
-float shadowAt(vec3 rel, float ndl) {
+float shadowAt(vec3 rel, vec3 n) {
   if (uLamp.y <= 0.0) return 1.0;
-  vec4 q = uShadowProj * vec4(rel, 1.0);
-  vec3 s = q.xyz * 0.5 + 0.5;
+  // From afar the ground casts the shadows itself: start off it, so it does not shade itself in stripes.
+  float span = shadowSpan();
+  bool self = span > 8.0;
+  vec3 s = (uShadowProj * vec4(self ? rel + n * span * 0.004 : rel, 1.0)).xyz * 0.5 + 0.5;
   if (any(lessThan(s.xy, vec2(0.0))) || any(greaterThan(s.xy, vec2(1.0)))) return 1.0;
   // Soft edge: the star is no point, and waves blur it further.
-  const int TAPS = 20;
+  int taps = self ? 8 : 20;
+  float wide = self ? 0.0024 : 0.0055;
+  float turn = self ? 6.2832 * interleaved(gl_FragCoord.xy) : 0.0;
   float lit = 0.0;
-  for (int i = 0; i < TAPS; i++) {
-    float r = sqrt((float(i) + 0.5) / float(TAPS));
-    float t = float(i) * 2.399963;
-    lit += texture(uShadowMap, vec3(s.xy + vec2(cos(t), sin(t)) * r * 0.0055, s.z - 0.0012));
+  for (int i = 0; i < taps; i++) {
+    float r = sqrt((float(i) + 0.5) / float(taps));
+    float t = float(i) * 2.399963 + turn;
+    lit += texture(uShadowMap, vec3(s.xy + vec2(cos(t), sin(t)) * r * wide, s.z - 0.0012));
   }
   vec2 edge = smoothstep(vec2(0.0), vec2(0.08), s.xy) * smoothstep(vec2(0.0), vec2(0.08), 1.0 - s.xy);
-  return mix(1.0, lit / float(TAPS), uLamp.y * edge.x * edge.y);
+  return mix(1.0, lit / float(taps), uLamp.y * (self ? 1.0 : edge.x * edge.y));
 }
 
 // Light focused by the waves. The pattern is illustrative; its strength follows the streamed
@@ -68,19 +72,26 @@ void main() {
   float speck = 0.0;
   float hollow = 0.0;
   float slope = 1.0 - dot(n, dir);
+  float steep = smoothstep(0.05, 0.30, slope);  // of the streamed relief, without texture
   float rugged = 0.0;
-  if (uLamp.z > 0.5 && px > 0.008) {
-    // Texture between the streamed cells, seen from afar: rougher where the streamed uplift is.
-    float far = smoothstep(0.008, 0.05, px);
-    float rough = 0.35 + 1.4 * sat(f1.z * 0.6 + slope * 3.0);
+  if (uLamp.z > 0.5 && px > 0.004) {
+    // Texture between the streamed cells, seen from afar. Plains stay calm; where the streamed relief
+    // is steep or uplifted, crests and gullies break it up.
+    float far = smoothstep(0.004, 0.03, px);
+    float rough = 0.30 + 1.5 * sat(f1.z * 0.4 + slope * 3.5);
     vec3 q0 = p / 27.0;
     vec3 q1 = p / 8.3 + 0.19;
-    vec2 seen = 1.0 - smoothstep(vec2(0.35, 0.10), vec2(0.9, 0.30), vec2(px));
-    vec3 g = relief(q0, 0, 0.010) * seen.x * 0.55 + relief(q1, 0, 0.010) * seen.y * 0.50;
+    vec3 q2 = p / 2.7 + 0.43;
+    vec3 seen = 1.0 - smoothstep(vec3(0.35, 0.10, 0.035), vec3(0.9, 0.30, 0.10), vec3(px));
+    float a = texture(uNoise, q0).r - 0.5;
+    float b = texture(uNoise, q1).g - 0.5;
+    vec3 g = relief(q0, 0, 0.010) * seen.x * mix(0.50, a > 0.0 ? -0.8 : 0.8, steep);
+    g += relief(q1, 1, 0.010) * seen.y * mix(0.42, b > 0.0 ? -0.6 : 0.6, steep);
+    if (seen.z > 0.0) g += relief(q2, 1, 0.012) * seen.z * mix(0.26, 0.34, steep);
     g *= far * rough * mix(0.35, 1.0, smoothstep(0.4, -0.2, below));
     n = normalize(n - (g - n * dot(g, n)));
-    rugged = ((texture(uNoise, q0).r - 0.5) * seen.x + (texture(uNoise, q1).g - 0.5) * 0.7 * seen.y) * far;
-    grain += rugged * 0.34;
+    rugged = (a * seen.x + b * 0.7 * seen.y) * far;
+    grain += rugged * 0.30;
   }
   if (uLamp.z > 0.5 && px < 0.06) {
     vec4 seen = 1.0 - smoothstep(vec4(0.03, 0.0060, 0.0014, 0.00034), vec4(0.06, 0.018, 0.0045, 0.0012), vec4(px));
@@ -88,27 +99,31 @@ void main() {
     g += relief(p / 2.9, 0, 0.006) * seen.x * 1.2;
     if (seen.y > 0.0) {
       vec3 q = p / 0.47;
-      g += relief(q, 1, 0.010) * seen.y * 0.85;
+      g += relief(q, 1, 0.010) * seen.y * 0.80;
       float lump = texture(uNoise, q).g - 0.5;
-      grain += lump * 0.20 * seen.y;
+      grain += lump * 0.12 * seen.y;
       hollow += lump * seen.y;
     }
     if (seen.z > 0.0) {
       vec3 q = p / 0.098 + 0.37;
-      g += relief(q, 1, 0.010) * seen.z * 0.62;
-      float bead = texture(uNoise, q).g;
-      grain += (bead - 0.5) * 0.28 * seen.z;
+      g += relief(q, 1, 0.010) * seen.z * 0.55;
+      grain += (texture(uNoise, q).g - 0.5) * 0.13 * seen.z;
     }
     if (seen.w > 0.0) {
-      vec3 q = p / 0.019 + 0.71;
-      g += relief(q, 1, 0.012) * seen.w * 0.55;
-      float bead = texture(uNoise, q).g;
-      grain += (bead - 0.5) * 0.42 * seen.w;
-      // Shell and dark mineral grit among the sand.
-      speck += (smoothstep(0.93, 0.98, bead) - 0.7 * smoothstep(0.06, 0.02, bead)) * 0.55 * seen.w;
+      // Sand: round grains 1 to 3 mm wide, no two of one tone, some of shell and dark mineral.
+      vec3 q = p / 0.021 + 0.71;
+      g -= relief(q, 2, 0.016) * seen.w * 0.42;
+      float body = texture(uNoise, q).b;
+      float tone = textureLod(uNoise, q + 0.29, 2.2).g - 0.5;
+      grain += (0.34 * (smoothstep(0.0, 0.45, body) - 0.72) + 0.85 * tone) * seen.w;
+      speck += (smoothstep(0.30, 0.42, tone) - 0.8 * smoothstep(-0.30, -0.42, tone)) * 0.6 * seen.w;
     }
-    float finest = 1.0 - smoothstep(0.00012, 0.00032, px);
-    if (finest > 0.0) grain += (texture(uNoise, p / 0.0067 + 0.13).g - 0.5) * 0.45 * finest;
+    float finest = 1.0 - smoothstep(0.00012, 0.00034, px);
+    if (finest > 0.0) {
+      vec3 q = p / 0.0083 + 0.13;
+      g += relief(q, 1, 0.016) * finest * 0.30;
+      grain += (texture(uNoise, q).g - 0.5) * 0.34 * finest;
+    }
     n = normalize(n - (g - n * dot(g, n)));
   }
 
@@ -118,7 +133,10 @@ void main() {
   float bare = smoothstep(0.03, 0.16, slope);
   vec3 basalt = vec3(0.060, 0.056, 0.056);
   vec3 ooze = vec3(0.420, 0.350, 0.250);
-  vec3 ocean = mix(basalt, ooze, cover * (1.0 - 0.75 * bare));
+  // Sediment rests under water; ocean crust that stands out of the sea is bare rock and its scree.
+  float dry = smoothstep(-0.2, 0.5, -below);
+  vec3 scree = vec3(0.150, 0.122, 0.100);
+  vec3 ocean = mix(basalt, mix(ooze, scree, dry), cover * (1.0 - 0.75 * bare));
   vec3 sand = vec3(0.500, 0.400, 0.265);
   vec3 soil = vec3(0.235, 0.165, 0.105);
   vec3 granite = vec3(0.255, 0.215, 0.185);
@@ -128,6 +146,8 @@ void main() {
   vec3 albedo = mix(ocean, land, crust);
   albedo = mix(albedo, vec3(0.42, 0.24, 0.075), 0.55 * smoothstep(0.25, 0.9, f1.w)); // vent iron and sulfur
   albedo *= max(1.0 + grain + 0.55 * speck, 0.15);
+  // Ground the sea has just left stays dark.
+  albedo *= mix(0.62, 1.0, smoothstep(0.0, 0.35, abs(-below - 0.05)));
 
   // Living carbon in the pigments of the organisms counted there, on a saturating scale.
   // Close up the organisms themselves are drawn, so the tint gives way to them.
@@ -136,14 +156,23 @@ void main() {
   albedo = mix(albedo, f5.rgb / max(f5.a, 1e-5) * 0.30 * (1.0 + grain), 0.78 * life);
 
   // Snow fraction and ice thickness are streamed; snow does not lie under water.
-  float snow = max(f3.x, smoothstep(0.0, 0.04, f0.y)) * smoothstep(0.0, 0.25, -below);
-  albedo = mix(albedo, vec3(0.84, 0.88, 0.92), snow * (1.0 - 0.35 * bare));
+  float share = max(f3.x, smoothstep(0.0, 0.04, f0.y));
+  float snow = share * (1.0 - 0.35 * bare);
+  if (uLamp.z > 0.5) {
+    // Illustrative inside a cell: snow slides off steep faces and leaves gullies and the snow line ragged.
+    float hold = share * 1.45 + 0.30 * rugged - 0.95 * smoothstep(0.30, 0.68, 1.0 - dot(n, dir)) - 0.22;
+    snow = share * smoothstep(0.0, 0.22, hold);
+  }
+  snow *= smoothstep(0.0, 0.25, -below);
+  albedo = mix(albedo, vec3(0.82, 0.87, 0.92) * (1.0 + 0.10 * rugged), snow);
 
   Light l = lightAt(dir, r);
   float ndl = sat(dot(n, l.dir));
   float open = (0.5 + 0.5 * dot(n, dir)) * (1.0 + 0.5 * min(hollow, 0.0));
+  // The foot of a mountain sees less sky: compare with the mean height of the cells around.
+  open *= 1.0 - 0.45 * smoothstep(0.3, 6.0, f4.w - h);
   float shade = cloudShadow(dir, max(r, uWorld.x + uWorld.y));
-  vec3 beam = l.beam * ndl * shadowAt(vRel, ndl) * shade * caustics(p, dir, l);
+  vec3 beam = l.beam * ndl * shadowAt(vRel, normalize(vNormal)) * shade * caustics(p, dir, l);
   vec3 color = albedo / PI * (beam + l.ambient * open * mix(0.75, 1.0, shade));
 
   // Observer lamp beside the camera.
@@ -154,13 +183,23 @@ void main() {
     color += albedo / PI * uLamp.x * fall * sat(dot(n, toLamp / d)) * waterTransmittance(below > 0.0 ? d : 0.0);
   }
 
-  // Lava glows only where the streamed flux is positive, at the streamed temperature.
+  // Lava glows only where the streamed flux is positive, at the streamed temperature: seams between
+  // plates of dark crust, their number and width set by the flux. Its light falls on the crust around.
   if (f3.w > 0.0) {
     float t = max(f4.x * 1000.0, 300.0);
-    vec3 planck = 1.0 / (exp(vec3(14388.0) / (vec3(0.64, 0.55, 0.45) * t)) - 1.0);
-    vec3 ref = vec3(1.0 / (exp(14388.0 / (0.64 * 1250.0)) - 1.0));
-    float vein = uLamp.z > 0.5 ? smoothstep(0.80, 0.98, texture(uNoise, p / 7.0).r + 0.5 * f3.w) : 0.12;
-    color += 2.6 * planck / ref * vec3(1.0, 0.55, 0.25) * vein * sat(f3.w * 6.0);
+    vec3 planck = 1.0 / (exp(vec3(14388.0) / (vec3(0.61, 0.55, 0.46) * t)) - 1.0);
+    vec3 glow = planck * (exp(14388.0 / (0.61 * 1300.0)) - 1.0) * vec3(1.0, 0.80, 0.45);
+    float flow = sat(f3.w * 7.0);
+    float seam = 0.10, halo = 0.10;
+    if (uLamp.z > 0.5) {
+      float big = texture(uNoise, p / 23.0 + 0.11).b, small = texture(uNoise, p / 9.0 + 0.53).b;
+      float reach = smoothstep(0.78 - 0.75 * flow, 1.0 - 0.35 * flow, texture(uNoise, p / 17.0 + 0.3).r);
+      float wide = 0.05 + 0.10 * flow + 6.0 * px / 23.0;
+      seam = max(1.0 - smoothstep(0.0, wide, big), 0.6 * (1.0 - smoothstep(0.0, 1.4 * wide, small))) * reach;
+      halo = (1.0 - smoothstep(0.0, 0.55, big)) * reach;
+      seam *= 0.55 + 0.9 * texture(uNoise, p / 5.0).g;
+    }
+    color += glow * flow * (7.0 * seam + 0.16 * halo);
   }
   oColor = vec4(min(color, vec3(400.0)), 1.0);
   gl_FragDepth = encodeDepth(viewDepth());
