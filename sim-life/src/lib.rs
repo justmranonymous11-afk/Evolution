@@ -11,6 +11,8 @@ pub mod mechanics;
 pub mod modal;
 pub(crate) mod organism_wire;
 pub use organism_wire::{OrganismV11, OrganismV12, OrganismV14, OrganismV7, OrganismV9};
+pub mod profile;
+pub use profile::{PhysicsProfile, PhysicsSwitches, PRODUCTION_PROFILE, PROFILE_PHOTON_RATIO};
 pub mod props;
 pub mod reactions;
 pub mod senses;
@@ -22157,6 +22159,72 @@ pub fn taxis_assay(organisms: &[Organism], seed: u64) -> (f64, f64) {
     (diag.v_ratio, diag.taxis_gain)
 }
 
+/// Assay settings that belong to the world being scored. [`taxis_assay`] fixes all four to
+/// `false`, whatever the world runs with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaxisWorldSettings {
+    pub use_prepaid_stroke_escrow: bool,
+    pub disable_fixed_rollout_candidates: bool,
+    pub use_funded_target_slew: bool,
+    pub use_settled_interoception: bool,
+}
+
+/// Gate 2A swim score taken with the scored world's own [`TaxisWorldSettings`].
+#[derive(Clone, Debug, Serialize)]
+pub struct TaxisWorldScore {
+    pub settings: TaxisWorldSettings,
+    pub cohort_tier: usize,
+    pub cohort_size: usize,
+    pub diagnostics: TaxisDiagnostics,
+}
+
+impl Life {
+    pub fn taxis_world_settings(&self) -> TaxisWorldSettings {
+        TaxisWorldSettings {
+            use_prepaid_stroke_escrow: self.use_prepaid_stroke_escrow,
+            disable_fixed_rollout_candidates: self.disable_fixed_rollout_candidates,
+            use_funded_target_slew: self.use_funded_target_slew,
+            use_settled_interoception: self.use_settled_interoception,
+        }
+    }
+
+    /// [`taxis_assay`] with this world's settings: same cohort, cadence, `eta` and cue strength.
+    pub fn taxis_assay_world(&self, seed: u64) -> TaxisWorldScore {
+        self.taxis_assay_world_rotated(seed, 0.0)
+    }
+
+    /// [`Self::taxis_assay_world`] with every starting heading turned by `heading_offset_rad`.
+    pub fn taxis_assay_world_rotated(&self, seed: u64, heading_offset_rad: f64) -> TaxisWorldScore {
+        let settings = self.taxis_world_settings();
+        let (cohort_tier, indices) = select_taxis_cohort_indices(&self.organisms);
+        let (diagnostics, _) = taxis_assay_cohort_full_r2(
+            &self.organisms,
+            cohort_tier,
+            &indices,
+            seed,
+            1.0,
+            0.04,
+            0.04,
+            1.0,
+            1.0,
+            TaxisTransferMode::CleanCadence4,
+            true,
+            true,
+            heading_offset_rad,
+            settings.use_prepaid_stroke_escrow,
+            settings.disable_fixed_rollout_candidates,
+            settings.use_funded_target_slew,
+            settings.use_settled_interoception,
+        );
+        TaxisWorldScore {
+            settings,
+            cohort_tier,
+            cohort_size: indices.len(),
+            diagnostics,
+        }
+    }
+}
+
 pub fn taxis_assay_detailed(organisms: &[Organism], seed: u64) -> TaxisDiagnostics {
     taxis_assay_with_opts(organisms, seed, 1.0, 0.04)
 }
@@ -26871,20 +26939,10 @@ impl Life {
         self.use_funded_target_slew = use_funded_target_slew;
     }
 
+    /// Switches of [`PhysicsProfile::V21Base`]; `sim_world::World` then applies its own profile.
     pub fn apply_candidate_v21_defaults(&mut self) {
-        self.set_optical_modes(false, false, false);
-        self.set_predation_birth_modes(true, true);
-        self.set_stage_c_modes(true, true);
-        self.set_v21_biophysical_modes(true, true);
-        self.set_prepaid_stroke_escrow(true);
-        self.set_r2_modes(false, false, false, false, false);
-        self.enable_intralocus_recomb = true;
-        self.disable_p1_interface_mix = false;
-        self.disable_p3_mass_action_bed = false;
-        self.set_p2_spatial_eps(DEFAULT_P2_SPATIAL_EPS);
-        self.photon_ratio = 4.5;
-        self.detritus_ratio = 28.0;
-        self.mutation_rate = 0.05;
+        self.set_physics_switches(&PhysicsProfile::V21Base.switches());
+        self.photon_ratio = PROFILE_PHOTON_RATIO;
     }
 
     pub fn apply_legacy_v9_defaults(&mut self) {
@@ -52421,6 +52479,44 @@ mod tests {
                 && life.deaths > 0
                 && life.mutations > 0
         );
+    }
+
+    #[test]
+    fn candidate_defaults_are_the_base_profile() {
+        let mut l = inventory();
+        let mut life = Life::new(42, &mut l);
+        assert_eq!(life.physics_switches(), PhysicsProfile::V21Base.switches());
+        for p in PhysicsProfile::ALL {
+            life.set_physics_switches(&p.switches());
+            assert_eq!(life.physics_switches(), p.switches(), "{p}");
+        }
+        life.apply_candidate_v21_defaults();
+        assert_eq!(life.physics_switches(), PhysicsProfile::V21Base.switches());
+        assert_eq!(life.photon_ratio, PROFILE_PHOTON_RATIO);
+    }
+
+    #[test]
+    fn world_taxis_score_uses_the_worlds_own_settings() {
+        let mut l = inventory();
+        let mut life = Life::new(42, &mut l);
+        life.set_physics_switches(&PhysicsProfile::V21R2.switches());
+        let on = life.taxis_assay_world(7);
+        assert_eq!(
+            on.settings,
+            TaxisWorldSettings {
+                use_prepaid_stroke_escrow: true,
+                disable_fixed_rollout_candidates: true,
+                use_funded_target_slew: true,
+                use_settled_interoception: true,
+            }
+        );
+        // With all four off the score is the old call, bit for bit.
+        life.use_prepaid_stroke_escrow = false;
+        life.set_r2_modes(false, true, true, false, false);
+        let off = life.taxis_assay_world(7);
+        assert_eq!(off.settings, TaxisWorldSettings::default());
+        let old = taxis_assay(&life.organisms, 7);
+        assert_eq!((off.diagnostics.v_ratio, off.diagnostics.taxis_gain), old);
     }
 
     #[test]

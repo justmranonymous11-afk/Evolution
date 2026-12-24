@@ -3,6 +3,7 @@
 //! Keeps frozen `verification/src/bench.rs` byte-for-byte untouched.
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
+use sim_life::PhysicsProfile;
 use sim_patho::{MobileStrain, PruneSession, StrainArena};
 use sim_world::{World, CANONICAL_SEED, PATHO_FIELD_CADENCE_TICKS, PATHO_HOST_CADENCE_TICKS};
 use std::{
@@ -196,6 +197,17 @@ fn advance_world_ticks(w: &mut World, sample_ticks: u64) -> Result<()> {
     Ok(())
 }
 
+/// Fixture under `v21-base`, whatever the production profile is, so the pinned `ab-slew`
+/// hashes keep their meaning.
+fn r2b_fixture(free: usize, sessile: usize) -> Result<World, &'static str> {
+    World::new_saturated_benchmark_with_profile(
+        CANONICAL_SEED,
+        free,
+        sessile,
+        PhysicsProfile::V21Base,
+    )
+}
+
 fn enable_r2b_production_flags(w: &mut World) {
     w.life.enable_intralocus_recomb = true;
     w.life.disable_p1_interface_mix = false;
@@ -253,7 +265,7 @@ pub fn run_saturation_bench_r2b() -> Result<Value> {
     ensure!(budgets.len() == 9, "expected 9 phase CPU budgets in gates.toml");
     let total_budget_core_ms: f64 = budgets.iter().sum();
 
-    let mut w = World::new_saturated_benchmark(CANONICAL_SEED, free_target, sessile_target)
+    let mut w = r2b_fixture(free_target, sessile_target)
         .map_err(anyhow::Error::msg)?;
     enable_r2b_production_flags(&mut w);
     let effective_flags = r2b_flags_json(&w);
@@ -548,7 +560,8 @@ pub fn run_saturation_bench_r2b() -> Result<Value> {
         }));
     }
 
-    let mut live_w = World::new(CANONICAL_SEED).map_err(anyhow::Error::msg)?;
+    let mut live_w = World::new_with_profile(CANONICAL_SEED, PhysicsProfile::V21Base)
+        .map_err(anyhow::Error::msg)?;
     enable_r2b_production_flags(&mut live_w);
     live_w.advance(4096).map_err(anyhow::Error::msg)?;
     let live_ticks = 8192u64;
@@ -896,7 +909,7 @@ fn profile_r2b_one<F>(label: &str, apply_flags: F) -> Result<Value>
 where
     F: FnOnce(&mut World),
 {
-    let mut w = World::new_saturated_benchmark(CANONICAL_SEED, 4096, 16384)
+    let mut w = r2b_fixture(4096, 16384)
         .map_err(anyhow::Error::msg)?;
     apply_flags(&mut w);
     let _ = w.seed_viral_strains(2).map_err(anyhow::Error::msg)?;
@@ -1543,7 +1556,7 @@ pub fn run_ab_slew() -> Result<Value> {
         .build()?;
 
     let measure_ab_clean = |label: &str, slew_on: bool| -> Result<Value> {
-        let mut w = World::new_saturated_benchmark(CANONICAL_SEED, 4096, 16384)
+        let mut w = r2b_fixture(4096, 16384)
             .map_err(anyhow::Error::msg)?;
         enable_r2b_production_flags(&mut w);
         if !slew_on {
@@ -1661,7 +1674,7 @@ pub fn run_ab_slew() -> Result<Value> {
     });
 
     // Non-timed diagnostic breakdown on fresh `full_r2b`.
-    let mut w_base = World::new_saturated_benchmark(CANONICAL_SEED, 4096, 16384)
+    let mut w_base = r2b_fixture(4096, 16384)
         .map_err(anyhow::Error::msg)?;
     enable_r2b_production_flags(&mut w_base);
     let _ = w_base.seed_viral_strains(2).map_err(anyhow::Error::msg)?;

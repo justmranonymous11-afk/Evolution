@@ -21,11 +21,12 @@ use serde::{Deserialize, Serialize};
 use sim_geo::{mesh::{mesh, CELLS}, Geo};
 use sim_life::{
     development::{outer_mineral_mass_fraction_active, Expression},
-    DeathRecord, EnvCell, LifecycleStageEvent, Life, PATCH_CAP,
+    DeathRecord, EnvCell, LifecycleStageEvent, Life, PhysicsProfile, PATCH_CAP,
+    PRODUCTION_PROFILE, PROFILE_PHOTON_RATIO,
 };
 use sim_patho::{
     CellParticleEnv, CellParticleSlot, HostContext, HostFastClass, HostNodeSample, HostPathoState,
-    PathoWorld, StrainArena, EXCISE_MASS_UMOL, MAX_CELL_STRAINS,
+    PathoWorld, StrainArena, StrainArenaPolicy, EXCISE_MASS_UMOL, MAX_CELL_STRAINS,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -374,14 +375,60 @@ struct PreparedLethalDeath {
 }
 
 impl World {
+    /// World under [`PRODUCTION_PROFILE`].
     pub fn new(seed: u64) -> Result<Self, &'static str> {
-        Self::new_custom_with_physics(
+        Self::new_with_profile(seed, PRODUCTION_PROFILE)
+    }
+
+    pub fn new_with_profile(seed: u64, profile: PhysicsProfile) -> Result<Self, &'static str> {
+        Self::new_custom_with_profile(
             seed,
             SimilarityFrame::default(),
             TimeScales::default(),
             CustomPhysics::default(),
             None,
+            profile,
         )
+    }
+
+    /// Applies every switch of `profile`, its strain arena limits and the default photon ratio.
+    /// This is the only place a profile is applied.
+    pub fn apply_physics_profile(&mut self, profile: PhysicsProfile) -> Result<(), &'static str> {
+        let (cap, phase2_threshold) = profile.strain_arena_overrides();
+        let policy = StrainArenaPolicy {
+            diagnostic_cap_override: cap,
+            diagnostic_phase2_threshold_override: phase2_threshold,
+        };
+        if self.patho.arena.policy_snapshot() != policy {
+            self.patho.arena.restore_policy(policy)?;
+        }
+        let mut switches = profile.switches();
+        switches.mutation_rate = self.radiation_scaled_mutation_rate(switches.mutation_rate);
+        self.life.set_physics_switches(&switches);
+        self.life.photon_ratio = PROFILE_PHOTON_RATIO;
+        Ok(())
+    }
+
+    /// Profile whose switches and strain arena limits this world currently has, if any.
+    /// The photon ratio is an energy level, not a switch, and is not compared.
+    pub fn matching_physics_profile(&self) -> Option<PhysicsProfile> {
+        let policy = self.patho.arena.policy_snapshot();
+        let now = self.life.physics_switches();
+        PhysicsProfile::ALL.into_iter().find(|p| {
+            let mut want = p.switches();
+            want.mutation_rate = self.radiation_scaled_mutation_rate(want.mutation_rate);
+            now == want
+                && p.strain_arena_overrides()
+                    == (
+                        policy.diagnostic_cap_override,
+                        policy.diagnostic_phase2_threshold_override,
+                    )
+        })
+    }
+
+    /// Physical radiation flux scales germline mutation rate cleanly within bounds.
+    fn radiation_scaled_mutation_rate(&self, rate: f64) -> f64 {
+        (rate * self.custom_physics.radiation_scale).clamp(0.005, 0.25)
     }
 
     /// Construct a world with validated custom physical scaling (`SimilarityFrame`),
@@ -403,13 +450,32 @@ impl World {
 
     /// Construct a world with full validated custom physical controls (`SimilarityFrame`,
     /// `TimeScales`, `CustomPhysics`: star spectrum `T_star`, water viscosity, vent flux, radiation)
-    /// and an optional custom basal founder genome.
+    /// and an optional custom basal founder genome, under [`PRODUCTION_PROFILE`].
     pub fn new_custom_with_physics(
         seed: u64,
         frame: SimilarityFrame,
         clocks: TimeScales,
         physics: CustomPhysics,
         custom_founder: Option<Genome>,
+    ) -> Result<Self, &'static str> {
+        Self::new_custom_with_profile(
+            seed,
+            frame,
+            clocks,
+            physics,
+            custom_founder,
+            PRODUCTION_PROFILE,
+        )
+    }
+
+    /// [`Self::new_custom_with_physics`] under an explicit physics profile.
+    pub fn new_custom_with_profile(
+        seed: u64,
+        frame: SimilarityFrame,
+        clocks: TimeScales,
+        physics: CustomPhysics,
+        custom_founder: Option<Genome>,
+        profile: PhysicsProfile,
     ) -> Result<Self, &'static str> {
         frame.validate()?;
         clocks.validate()?;
@@ -425,8 +491,6 @@ impl World {
         let mut ledger = Ledger::from_stock(stock)?;
         let initial = ledger.totals();
         let mut life = Life::new(seed, &mut ledger);
-        // Physical radiation flux scales germline mutation rate cleanly within bounds.
-        life.mutation_rate = (life.mutation_rate * physics.radiation_scale).clamp(0.005, 0.25);
 
         // Relocate Tick-0 basal founders onto REAL `geo` sunlit continental shelves and hydrothermal vents
         // so `sim-life` and `sim-geo` are strictly coupled from tick 0.
@@ -520,6 +584,7 @@ impl World {
             scratch_patho_clean_log: Vec::new(),
         };
         world.refresh_env(0);
+        world.apply_physics_profile(profile)?;
         world.audit()?;
         Ok(world)
     }
@@ -531,7 +596,12 @@ impl World {
         free_count: usize,
         sessile_count: usize,
     ) -> Result<Self, &'static str> {
-        let mut world = Self::new_saturated_benchmark(seed, free_count, sessile_count)?;
+        let mut world = Self::new_saturated_benchmark_with_profile(
+            seed,
+            free_count,
+            sessile_count,
+            PhysicsProfile::V21Base,
+        )?;
         world.life.apply_legacy_v9_defaults();
         for o in &mut world.life.organisms {
             o.unactivated_settling = false;
@@ -542,12 +612,27 @@ impl World {
         Ok(world)
     }
 
-    /// Reconstruct a saturated benchmark world directly inside `Life` + `Geo` + `PathoWorld`
-    /// without constructing and overwriting redundant initial organisms in the `Ledger`.
+    /// Saturated benchmark world under [`PRODUCTION_PROFILE`].
     pub fn new_saturated_benchmark(
         seed: u64,
         free_count: usize,
         sessile_count: usize,
+    ) -> Result<Self, &'static str> {
+        Self::new_saturated_benchmark_with_profile(
+            seed,
+            free_count,
+            sessile_count,
+            PRODUCTION_PROFILE,
+        )
+    }
+
+    /// Reconstruct a saturated benchmark world directly inside `Life` + `Geo` + `PathoWorld`
+    /// without constructing and overwriting redundant initial organisms in the `Ledger`.
+    pub fn new_saturated_benchmark_with_profile(
+        seed: u64,
+        free_count: usize,
+        sessile_count: usize,
+        profile: PhysicsProfile,
     ) -> Result<Self, &'static str> {
         let physics = CustomPhysics::default();
         physics.validate()?;
@@ -560,9 +645,7 @@ impl World {
         let stock = sim_geo::recommended_initial_stocks(&geo);
         let mut ledger = Ledger::from_stock(stock)?;
         let initial = ledger.totals();
-        let mut life =
-            Life::saturated_benchmark_fixture(seed, &mut ledger, free_count, sessile_count);
-        life.mutation_rate = (life.mutation_rate * physics.radiation_scale).clamp(0.005, 0.25);
+        let life = Life::saturated_benchmark_fixture(seed, &mut ledger, free_count, sessile_count);
 
         let mut patho = PathoWorld::new(CELLS);
         let mut max_id = 0u64;
@@ -634,6 +717,7 @@ impl World {
         };
         world.refresh_env(0);
         world.life.align_benchmark_habitat_from_env(&world.env_buf);
+        world.apply_physics_profile(profile)?;
         world.audit()?;
         Ok(world)
     }
@@ -16394,5 +16478,126 @@ mod tests {
                 + cb_end.all_three,
             cb_end.extant_strains
         );
+    }
+
+    /// State hashes of `World::new` and the saturated fixture taken from the engine before named
+    /// profiles existed. `v21-base` must reproduce them exactly.
+    #[test]
+    fn v21_base_profile_is_bit_identical_to_the_pre_profile_engine() {
+        for (seed, tick0, tick64) in [
+            (
+                CANONICAL_SEED,
+                "08cb827c47428448b9060134eac7aa9bd055198c583024ecb5bf1c55a9a22791",
+                "875b3785261c3938c1f2f7ed77c15a3426c6f013629c6571c033d7f2c18cb146",
+            ),
+            (
+                811,
+                "23d986280e24141e64dbf566f6e187b36a637841a4c1464a98e8e691c3551025",
+                "79f5a5b923712155459bcfd10086f48985030fd952d5f8f6d77edff85e8f29e9",
+            ),
+            (
+                20_261_224,
+                "f3a54b8de2bc4bfdc20a67ee92ebdd4a16ddaaf6f6d3d05dfa02a06d18144f2b",
+                "3926cecab0c8f0acea1208552af8d05a9335216005d9d63e0555469757c468b7",
+            ),
+        ] {
+            let mut w = World::new_with_profile(seed, PhysicsProfile::V21Base).unwrap();
+            assert_eq!(w.hash().unwrap(), tick0, "seed {seed} tick 0");
+            w.advance(64).unwrap();
+            assert_eq!(w.hash().unwrap(), tick64, "seed {seed} tick 64");
+        }
+        let mut sat = World::new_saturated_benchmark_with_profile(
+            CANONICAL_SEED,
+            256,
+            256,
+            PhysicsProfile::V21Base,
+        )
+        .unwrap();
+        assert_eq!(
+            sat.hash().unwrap(),
+            "98ab5eea9a252c0fdfff48131fb0b3f95d5bcd9c5e7aa0e70a7d781487d2f865"
+        );
+        sat.advance(16).unwrap();
+        assert_eq!(
+            sat.hash().unwrap(),
+            "c7e1dc035abd11bac9a220e99b5e75219fd11f76371d7ff36112becb6659d158"
+        );
+    }
+
+    #[test]
+    fn every_constructor_follows_the_production_profile() {
+        let worlds = [
+            World::new(7).unwrap(),
+            World::new_custom(7, SimilarityFrame::default(), TimeScales::default(), None).unwrap(),
+            World::new_custom_with_physics(
+                7,
+                SimilarityFrame::default(),
+                TimeScales::default(),
+                CustomPhysics::default(),
+                None,
+            )
+            .unwrap(),
+            World::new_saturated_benchmark(7, 64, 64).unwrap(),
+        ];
+        for w in &worlds {
+            assert_eq!(w.matching_physics_profile(), Some(PRODUCTION_PROFILE));
+            assert_eq!(w.life.photon_ratio, PROFILE_PHOTON_RATIO);
+        }
+    }
+
+    #[test]
+    fn profiles_set_switches_and_strain_limits_together() {
+        for p in PhysicsProfile::ALL {
+            let w = World::new_with_profile(811, p).unwrap();
+            assert_eq!(w.life.physics_switches(), p.switches(), "{p}");
+            assert_eq!(w.matching_physics_profile(), Some(p));
+            let want = if p == PhysicsProfile::V21Base { 4_096 } else { 16_384 };
+            assert_eq!(w.patho.arena.effective_cap(), want, "{p}");
+            assert_eq!(w.patho.arena.effective_phase2_threshold(), 2_048, "{p}");
+        }
+        let mut w = World::new_with_profile(811, PhysicsProfile::V21R2).unwrap();
+        w.life.use_funded_target_slew = false;
+        assert_eq!(w.matching_physics_profile(), None);
+        w.apply_physics_profile(PhysicsProfile::V21Base).unwrap();
+        assert_eq!(
+            w.hash().unwrap(),
+            World::new_with_profile(811, PhysicsProfile::V21Base).unwrap().hash().unwrap(),
+            "a profile must replace every switch of the one before"
+        );
+    }
+
+    /// Radiation scaling still acts on the mutation rate, as it did before profiles.
+    #[test]
+    fn profile_keeps_radiation_scaled_mutation_rate() {
+        let physics = CustomPhysics {
+            radiation_scale: 2.0,
+            ..CustomPhysics::default()
+        };
+        let w = World::new_custom_with_profile(
+            811,
+            SimilarityFrame::default(),
+            TimeScales::default(),
+            physics,
+            None,
+            PhysicsProfile::V21R2,
+        )
+        .unwrap();
+        assert_eq!(w.life.mutation_rate, 0.1);
+        assert_eq!(w.matching_physics_profile(), Some(PhysicsProfile::V21R2));
+    }
+
+    /// `v21-r2` equals the pilot that set the same switches one by one on a finished world.
+    #[test]
+    fn v21_r2_profile_equals_the_pilot_setters() {
+        let mut pilot = World::new_with_profile(20_261_224, PhysicsProfile::V21Base).unwrap();
+        pilot.life.set_optical_modes(true, true, false);
+        pilot.life.set_r2_modes(true, true, true, true, true);
+        pilot.patho.arena.try_set_diagnostic_cap_overrides(16_384, 2_048).unwrap();
+        let mut w = World::new_with_profile(20_261_224, PhysicsProfile::V21R2).unwrap();
+        for tick in [0, 128] {
+            w.advance(tick).unwrap();
+            pilot.advance(tick).unwrap();
+            assert_eq!(w.hash().unwrap(), pilot.hash().unwrap(), "tick {tick}");
+        }
     }
 }

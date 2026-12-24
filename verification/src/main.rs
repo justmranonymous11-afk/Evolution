@@ -2,9 +2,13 @@ mod ablations;
 mod bench;
 mod bench_r2b;
 mod mutation_harness;
+mod physics;
+mod run_world;
+mod score_worlds;
 
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
+use physics::{physics_json, physics_sentence};
 use protocol::{
     chemistry::{Pool, Species},
     wire::Channel,
@@ -17,6 +21,7 @@ use sim_geo::{
     mesh::{dot, mesh, CELLS},
     Geo,
 };
+use sim_life::{PhysicsProfile, PRODUCTION_PROFILE};
 use sim_world::{World, CANONICAL_SEED};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -39,11 +44,19 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Mode {
-    Evolution,
+    Evolution {
+        /// Physics profile: v21-base, v21-base-16k or v21-r2.
+        #[arg(long, default_value_t = PRODUCTION_PROFILE)]
+        profile: PhysicsProfile,
+    },
     Deep,
     Mechanisms,
     Ablations,
-    SaturationBench,
+    SaturationBench {
+        /// Physics profile: v21-base, v21-base-16k or v21-r2.
+        #[arg(long, default_value_t = PRODUCTION_PROFILE)]
+        profile: PhysicsProfile,
+    },
     #[command(name = "saturation-bench-r2b")]
     SaturationBenchR2b,
     #[command(name = "profile-r2b")]
@@ -68,9 +81,26 @@ enum Mode {
     Mutations,
     Audit,
     #[command(long_flag = "calibrate-ecology")]
-    CalibrateEcology,
+    CalibrateEcology {
+        /// Physics profile: v21-base, v21-base-16k or v21-r2.
+        #[arg(long, default_value_t = PRODUCTION_PROFILE)]
+        profile: PhysicsProfile,
+    },
     RecoveryOrigin,
-    Replicates,
+    Replicates {
+        /// Physics profile: v21-base, v21-base-16k or v21-r2.
+        #[arg(long, default_value_t = PRODUCTION_PROFILE)]
+        profile: PhysicsProfile,
+    },
+    /// Step one world to a target tick with sampling, atomic checkpoints and exact resume.
+    RunWorld(run_world::RunWorldArgs),
+    /// Table of ecology and swim scores for saved checkpoints.
+    ScoreWorlds {
+        #[arg(long, required = true)]
+        ckpt: Vec<PathBuf>,
+        #[arg(long, default_value_t = 2)]
+        threads: usize,
+    },
     InspectWorld {
         #[arg(long)]
         ckpt: PathBuf,
@@ -98,6 +128,9 @@ enum Mode {
     },
     /// Fast multi-seed 20k-tick pilot + symmetry/reachability audit (Astra 6.2 & Carbon pre-200k gate).
     PilotTaxis {
+        /// Physics profile: v21-base, v21-base-16k or v21-r2. Explicit switches override it.
+        #[arg(long, default_value_t = PRODUCTION_PROFILE)]
+        profile: PhysicsProfile,
         #[arg(long, default_value_t = 20_000)]
         ticks: u64,
         #[arg(long, default_value_t = 5)]
@@ -582,6 +615,10 @@ fn new() -> Result<World> {
     sim(World::new(CANONICAL_SEED))
 }
 
+fn new_with_profile(profile: PhysicsProfile) -> Result<World> {
+    sim(World::new_with_profile(CANONICAL_SEED, profile))
+}
+
 fn drift(w: &World) -> [String; 8] {
     let a = w.ledger.totals();
     std::array::from_fn(|i| (a[i] - w.initial[i]).to_string())
@@ -772,7 +809,7 @@ fn spatial_diagnostics(out: &Path) -> Result<Value> {
     Ok(result)
 }
 
-fn calibrate(out: &Path) -> Result<f64> {
+fn calibrate(out: &Path, profile: PhysicsProfile) -> Result<f64> {
     let contract = verification::GateContract::load_frozen().map_err(anyhow::Error::msg)?;
     let cal_ticks = contract.get_u64("gate2.a", "calibration_ticks").map_err(anyhow::Error::msg)?;
     let mut rows = Vec::new();
@@ -792,7 +829,7 @@ fn calibrate(out: &Path) -> Result<f64> {
                             .stack_size(8 * 1024 * 1024)
                             .build()?;
                         pool.install(|| -> Result<(f64, usize, u64, u64, u64, Value)> {
-                            let mut w = new()?;
+                            let mut w = new_with_profile(profile)?;
                             w.life.photon_ratio = ratio;
                             sim(w.advance(cal_ticks))?;
                             let pop = w.life.individual_count();
@@ -801,6 +838,7 @@ fn calibrate(out: &Path) -> Result<f64> {
                             let spore_cap_denied = w.life.spore_cap_denied;
                             let row = json!({
                                 "photon_ratio": ratio,
+                                "physics": physics_json(&w),
                                 "metrics": w.life.metrics(),
                                 "cap_denied_births": cap_denied_births,
                                 "spore_cap_denied": spore_cap_denied,
@@ -841,11 +879,17 @@ fn calibrate(out: &Path) -> Result<f64> {
             .map(|(r, _)| r)
             .context("no viable calibration")?
     };
+    let physics = rows
+        .iter()
+        .find(|r| r["photon_ratio"].as_f64() == Some(ratio))
+        .map(|r| r["physics"].clone())
+        .context("selected probe missing")?;
     save(
         out,
         "calibration.json",
         &json!({
             "seed": CANONICAL_SEED,
+            "physics": physics,
             "ticks_per_probe": cal_ticks,
             "rule": "closest to default 4.5 among self-sustaining probes with zero capacity-denied births/spores (pop >= 250, births >= 500, cap_denied_births == 0, spore_cap_denied == 0); fallback highest viable population",
             "selected": ratio,
@@ -878,7 +922,13 @@ fn terrestrial(w: &World, qa: &Path) -> Result<(Option<checkpoints::Entry>, Valu
         site = choose(&f);
     }
     let Some((cell, _)) = site else {
-        return Ok((None, json!({"outcome": "no rainy unfrozen land watershed"})));
+        return Ok((
+            None,
+            json!({
+                "outcome": "no rainy unfrozen land watershed",
+                "physics": physics_json(&f),
+            }),
+        ));
     };
     let start = f.tick;
     let id = sim(f
@@ -914,14 +964,18 @@ fn terrestrial(w: &World, qa: &Path) -> Result<(Option<checkpoints::Entry>, Valu
         "weather": weather,
         "land": land,
         "exported": proven,
-        "drift": drift(&f)
+        "drift": drift(&f),
+        "physics": physics_json(&f),
     });
     let e = if proven {
         Some(checkpoints::write(
             qa,
             "terrestrial-rain-river",
             &f,
-            "Introduced 6-limb developmental fixture on a real above-water Priority-Flood catchment. Rainfall, runoff, hydration, air respiration and contact traction persisted for 20,000 live ticks.",
+            &format!(
+                "Introduced 6-limb developmental fixture on a real above-water Priority-Flood catchment. Rainfall, runoff, hydration, air respiration and contact traction persisted for 20,000 live ticks. {}",
+                physics_sentence(&f)
+            ),
         )?)
     } else {
         None
@@ -1156,7 +1210,10 @@ fn run_viral_2c_inner_ext(
                                     qa,
                                     "viral-2c",
                                     &fork,
-                                    "Gate 2C molecular viral coevolution fork (immune-on) after 60,000 ticks with active 64-bit POPCNT strains, adaptive memory, and HGT.",
+                                    &format!(
+                                        "Gate 2C molecular viral coevolution fork (immune-on) after 60,000 ticks with active 64-bit POPCNT strains, adaptive memory, and HGT. {}",
+                                        physics_sentence(&fork)
+                                    ),
                                 )?)
                             } else {
                                 None
@@ -1243,6 +1300,7 @@ fn run_viral_2c_inner_ext(
 
     let report = json!({
         "ticks": viral_ticks,
+        "physics": physics_json(&seed_template),
         "host_cadence_ticks": sim_world::PATHO_HOST_CADENCE_TICKS,
         "hijack_cap": hijack_cap,
         "decay_rate_scale_milli": 1000u32,
@@ -1268,14 +1326,14 @@ fn run_viral_2c_inner_ext(
     ))
 }
 
-fn replicates(out: &Path) -> Result<()> {
+fn replicates(out: &Path, profile: PhysicsProfile) -> Result<()> {
     // Run 3 independent replicate pairs concurrently, each pinned to its own 4-thread Rayon pool
     // (`3 x 4t` yields ~2.1x aggregate TPS on 6c/12t while staying < 250 MB RAM & 100% bit-exact!).
     // Persist each completed batch incrementally to `paired_replicates.partial.json` keyed by an
     // engine fingerprint so restarts never discard completed pairs and code edits auto-invalidate.
     let started = Instant::now();
     let engine_sig = {
-        let mut probe = new()?;
+        let mut probe = new_with_profile(profile)?;
         sim(probe.advance(64))?;
         sim(probe.hash())?
     };
@@ -1315,7 +1373,7 @@ fn replicates(out: &Path) -> Result<()> {
                             .build()?;
                         pool.install(|| -> Result<(usize, Value)> {
                             let seed = protocol::draw(CANONICAL_SEED, 0, j as u64, 81);
-                            let mut parent = sim(World::new(seed))?;
+                            let mut parent = sim(World::new_with_profile(seed, profile))?;
                             sim(parent.advance(60_000))?;
                             let mut pair = vec![];
                             for lip in [false, true] {
@@ -1340,6 +1398,7 @@ fn replicates(out: &Path) -> Result<()> {
                                 json!({
                                     "seed": seed,
                                     "end_tick": 60_000 + 262_144,
+                                    "physics": physics_json(&parent),
                                     "control": pair[0],
                                     "lip": pair[1]
                                 }),
@@ -1364,7 +1423,7 @@ fn replicates(out: &Path) -> Result<()> {
         save(
             out,
             "paired_replicates.partial.json",
-            &json!({ "engine_sig": engine_sig, "rows": rows }),
+            &json!({ "engine_sig": engine_sig, "profile": profile, "rows": rows }),
         )?;
         eprintln!(
             "[replicates] Saved {done}/12 pairs (elapsed {:.1}s)",
@@ -1376,7 +1435,7 @@ fn replicates(out: &Path) -> Result<()> {
     Ok(())
 }
 
-fn evolution(out: &Path) -> Result<()> {
+fn evolution(out: &Path, profile: PhysicsProfile) -> Result<()> {
     let started = Instant::now();
     let contract = verification::GateContract::load_frozen().map_err(anyhow::Error::msg)?;
     let evo_ticks = contract.get_u64("gate2.a", "ticks").map_err(anyhow::Error::msg)?;
@@ -1388,11 +1447,11 @@ fn evolution(out: &Path) -> Result<()> {
         let _ = fs::remove_file(out.join("canonical.sqlite-wal"));
         let _ = fs::remove_file(out.join("canonical.sqlite-shm"));
     }
-    let ratio = calibrate(out)?;
+    let ratio = calibrate(out, profile)?;
     let qa = out.join("qa_checkpoints");
     fs::create_dir_all(&qa)?;
     let mut entries = Vec::new();
-    let mut w = new()?;
+    let mut w = new_with_profile(profile)?;
     w.life.photon_ratio = ratio;
     let initial = w.life.metrics();
     let baseline = obs(&w);
@@ -1450,14 +1509,22 @@ fn evolution(out: &Path) -> Result<()> {
         Ok((w, control))
     })?;
 
-    let (motility_drift_ratio, taxis_gain_vs_shuffled) =
+    // Gate 2A is scored with the switches the world ran with. The old call, which fixes all four
+    // to off, is kept beside it so the change stays visible.
+    let taxis_world = w.life.taxis_assay_world(CANONICAL_SEED);
+    let motility_drift_ratio = taxis_world.diagnostics.v_ratio;
+    let taxis_gain_vs_shuffled = taxis_world.diagnostics.taxis_gain;
+    let (hardcoded_v_ratio, hardcoded_taxis_gain) =
         sim_life::taxis_assay(&w.life.organisms, CANONICAL_SEED);
 
     entries.push(checkpoints::write(
         &qa,
         "canonical-200k",
         &w,
-        "Full individual-based 2,562-cell spherical evolution from 16 paid one-node founders frozen at tick 200,000.",
+        &format!(
+            "Full individual-based 2,562-cell spherical evolution from 16 paid one-node founders frozen at tick 200,000. {}",
+            physics_sentence(&w)
+        ),
     )?);
 
     let mut twin = w.clone();
@@ -1466,7 +1533,10 @@ fn evolution(out: &Path) -> Result<()> {
         &qa,
         "forked-twin",
         &twin,
-        "Unintervened deterministic fork 256 ticks after the 200k canonical checkpoint.",
+        &format!(
+            "Unintervened deterministic fork 256 ticks after the 200k canonical checkpoint. {}",
+            physics_sentence(&twin)
+        ),
     )?);
 
     // Gate 2C: 60,000-tick molecular viral coevolution twin fork + 7th checkpoint (`viral-2c.gnsz`)!
@@ -1507,7 +1577,10 @@ fn evolution(out: &Path) -> Result<()> {
                                         qa_ref,
                                         "bolide-impact",
                                         &fork,
-                                        "Paired bolide impact twin at end of its finite 256-tick plume injection with crater, Ir ejecta, tsunami, and PAR extinction.",
+                                        &format!(
+                                            "Paired bolide impact twin at end of its finite 256-tick plume injection with crater, Ir ejecta, tsunami, and PAR extinction. {}",
+                                            physics_sentence(&fork)
+                                        ),
                                     )?);
                                 }
                                 if scenario == "lip" && t == 32_768 {
@@ -1515,7 +1588,10 @@ fn evolution(out: &Path) -> Result<()> {
                                         qa_ref,
                                         "lip-eruption",
                                         &fork,
-                                        "Paired mantle-plume LIP twin at day two of its progressive SO2/CO2 volcanic release.",
+                                        &format!(
+                                            "Paired mantle-plume LIP twin at day two of its progressive SO2/CO2 volcanic release. {}",
+                                            physics_sentence(&fork)
+                                        ),
                                     )?);
                                 }
                                 if t % 2048 == 0 {
@@ -1570,7 +1646,10 @@ fn evolution(out: &Path) -> Result<()> {
                             qa_ref,
                             "snowball-glacier",
                             &snow,
-                            "Reduced-luminosity snowball fork after 32 days with all climate bands below freezing and active glacial ice inventory.",
+                            &format!(
+                                "Reduced-luminosity snowball fork after 32 days with all climate bands below freezing and active glacial ice inventory. {}",
+                                physics_sentence(&snow)
+                            ),
                         )?)
                     } else {
                         None
@@ -1629,11 +1708,19 @@ fn evolution(out: &Path) -> Result<()> {
             "seed": CANONICAL_SEED,
             "wall_seconds": started.elapsed().as_secs_f64(),
             "ticks": evo_ticks,
+            "physics": physics_json(&w),
+            "control_physics": physics_json(&control),
             "initial": initial,
             "canonical": w.life.metrics(),
             "control": control.life.metrics(),
             "motility_drift_ratio": motility_drift_ratio,
             "taxis_gain_vs_shuffled": taxis_gain_vs_shuffled,
+            "taxis_world_settings": taxis_world,
+            "taxis_hardcoded_settings_off": {
+                "motility_drift_ratio": hardcoded_v_ratio,
+                "taxis_gain_vs_shuffled": hardcoded_taxis_gain,
+                "settings": sim_life::TaxisWorldSettings::default(),
+            },
             "canonical_hash": sim(w.hash())?,
             "atomic_drift": drift(&w),
             "control_atomic_drift": drift(&control),
@@ -2329,8 +2416,8 @@ fn main() -> Result<()> {
         fs::create_dir_all(&args.out)?;
     }
     match args.mode {
-        Mode::Evolution => evolution(&args.out),
-        Mode::CalibrateEcology => calibrate(&args.out).map(|_| ()),
+        Mode::Evolution { profile } => evolution(&args.out, profile),
+        Mode::CalibrateEcology { profile } => calibrate(&args.out, profile).map(|_| ()),
         Mode::Mechanisms => mechanisms(&args.out),
         Mode::Ablations => {
             let contract = verification::GateContract::load_frozen().map_err(anyhow::Error::msg)?;
@@ -2345,8 +2432,8 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
-        Mode::SaturationBench => {
-            let res = bench::run_saturation_bench()?;
+        Mode::SaturationBench { profile } => {
+            let res = bench::run_saturation_bench(profile)?;
             save(&args.out, "performance.json", &res)?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
@@ -2407,7 +2494,9 @@ fn main() -> Result<()> {
             run_diag_swim(&ckpt, out_opt)
         }
         Mode::Mutations => mutation_harness::run(Some(&args.out)),
-        Mode::Replicates => replicates(&args.out),
+        Mode::Replicates { profile } => replicates(&args.out, profile),
+        Mode::RunWorld(run) => run_world::command(&run, &args.out),
+        Mode::ScoreWorlds { ckpt, threads } => score_worlds::command(&ckpt, threads, &args.out),
         Mode::Audit => audit(&args.out),
         Mode::Deep => {
             let w = new()?;
@@ -2692,6 +2781,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Mode::PilotTaxis {
+            profile,
             ticks,
             seeds,
             start_seed,
@@ -2880,7 +2970,7 @@ fn main() -> Result<()> {
                                     .stack_size(8 * 1024 * 1024)
                                     .build()?;
                                 pool.install(|| -> Result<Value> {
-                                    let mut w = sim(World::new(sd))?;
+                                    let mut w = sim(World::new_with_profile(sd, profile))?;
                                     if let Some(pr) = photon_ratio {
                                         w.life.photon_ratio = pr;
                                     }
@@ -2948,9 +3038,10 @@ fn main() -> Result<()> {
                                     if diagnostic_strain_cap.is_some()
                                         || diagnostic_phase2_threshold.is_some()
                                     {
+                                        let (cap, phase2) = profile.strain_arena_overrides();
                                         sim(w.patho.arena.try_set_diagnostic_cap_overrides(
-                                            diagnostic_strain_cap.unwrap_or(0),
-                                            diagnostic_phase2_threshold.unwrap_or(0),
+                                            diagnostic_strain_cap.unwrap_or(cap),
+                                            diagnostic_phase2_threshold.unwrap_or(phase2),
                                         ))?;
                                     }
                                     let mut funnel = D5bFunnelTracker::new(&w);
@@ -3275,6 +3366,11 @@ fn main() -> Result<()> {
                                     });
                                     if let Some(obj) = seed_json.as_object_mut() {
                                         obj.insert(
+                                            "requested_profile".to_string(),
+                                            json!(profile),
+                                        );
+                                        obj.insert("physics".to_string(), physics_json(&w));
+                                        obj.insert(
                                             "conservation_audit".to_string(),
                                             json!({
                                                 "elemental_deltas_umol": {
@@ -3445,6 +3541,8 @@ fn main() -> Result<()> {
                     "ticks": ticks,
                     "seeds": seeds,
                     "start_seed": start_seed,
+                    "requested_profile": profile,
+                    "physics": seed_reports.first().map(|s| s["physics"].clone()),
                     "mutation_rate": reported_mut_rate,
                     "intralocus_recomb": seed_reports.first().and_then(|s| s["intralocus_recomb"].as_bool()).unwrap_or(enable_intralocus_recomb.unwrap_or(true)),
                     "p1_interface_mix": seed_reports.first().and_then(|s| s["p1_interface_mix"].as_bool()).unwrap_or(!disable_p1.unwrap_or(false)),
@@ -20618,5 +20716,75 @@ mod tests {
             s1.to_inspect_json()["ablations"]["flags"]["use_settled_interoception"],
             json!(w_par.life.use_settled_interoception)
         );
+    }
+
+    const W_CKPT: &str = "scratch/wave2b2_fix/arm_16384_2048/pilot_20261224_40000.gnsz";
+    const W_REPORT: &str = "scratch/wave2b2_fix/arm_16384_2048/pilot_20261224_40000.json";
+
+    fn repo_file(path: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(path)
+    }
+
+    /// `v21-r2` is the physics recorded in the newest pilot report, flag by flag.
+    #[test]
+    fn v21_r2_profile_matches_the_recorded_pilot_flags() {
+        let report: Value =
+            serde_json::from_slice(&fs::read(repo_file(W_REPORT)).unwrap()).unwrap();
+        let flags = report["taxis_suite"]["effective_flags"].as_object().unwrap();
+        assert_eq!(flags.len(), 18);
+        let switches = json!(PhysicsProfile::V21R2.switches());
+        for (name, recorded) in flags {
+            assert_eq!(&switches[name], recorded, "{name}");
+        }
+        assert_eq!(report["p1_interface_mix"], json!(true));
+        assert_eq!(switches["disable_p1_interface_mix"], json!(false));
+        assert_eq!(report["p3_mass_action_bed"], json!(true));
+        assert_eq!(switches["disable_p3_mass_action_bed"], json!(false));
+        let arena = &report["arena_capacity_audit"];
+        let (cap, threshold) = PhysicsProfile::V21R2.strain_arena_overrides();
+        assert_eq!(json!(cap), arena["strain_cap"]);
+        assert_eq!(json!(threshold), arena["phase2_prune_threshold"]);
+    }
+
+    /// The gate scorer reproduces the numbers the pilot recorded for the same world with its own
+    /// settings, and those differ from the old call that fixes the settings to off.
+    #[test]
+    fn world_scorer_reproduces_the_recorded_pilot_score() {
+        let bytes = fs::read(repo_file(W_CKPT)).unwrap();
+        let w = unpack(&bytes).unwrap();
+        assert_eq!(w.matching_physics_profile(), Some(PhysicsProfile::V21R2));
+        let report: Value =
+            serde_json::from_slice(&fs::read(repo_file(W_REPORT)).unwrap()).unwrap();
+        let recorded = &report["taxis_suite"]["cadence4"];
+        let score = w.life.taxis_assay_world(w.seed);
+        assert_eq!(json!(score.diagnostics.v_ratio), recorded["v_ratio"]);
+        assert_eq!(json!(score.diagnostics.taxis_gain), recorded["taxis_gain"]);
+        let (v, gain) = sim_life::taxis_assay(&w.life.organisms, w.seed);
+        assert_ne!(v, score.diagnostics.v_ratio);
+        assert_ne!(gain, score.diagnostics.taxis_gain);
+    }
+
+    #[test]
+    fn profile_option_parses_and_defaults_to_production() {
+        let parse = |argv: &[&str]| {
+            Args::try_parse_from([&["verification"], argv].concat()).map(|a| a.mode)
+        };
+        for (argv, want) in [
+            (vec!["evolution"], PRODUCTION_PROFILE),
+            (vec!["evolution", "--profile", "v21-r2"], PhysicsProfile::V21R2),
+        ] {
+            let Mode::Evolution { profile } = parse(&argv).unwrap() else {
+                panic!("evolution did not parse");
+            };
+            assert_eq!(profile, want);
+        }
+        for mode in ["calibrate-ecology", "replicates", "saturation-bench", "pilot-taxis"] {
+            assert!(parse(&[mode, "--profile", "v21-base-16k"]).is_ok(), "{mode}");
+            assert!(parse(&[mode, "--profile", "v21"]).is_err(), "{mode}");
+        }
+        let run = ["run-world", "--until-tick", "10"];
+        assert!(parse(&run).is_err(), "a run needs a seed or a file");
+        assert!(parse(&[&run[..], &["--seed", "1", "--from", "x"]].concat()).is_err());
+        assert!(parse(&[&run[..], &["--seed", "1", "--profile", "v21-r2"]].concat()).is_ok());
     }
 }
