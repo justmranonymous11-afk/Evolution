@@ -106,13 +106,18 @@ vec3 seaNormal(vec3 p, vec3 up, float px) {
     float kl = max(length(k), 1e-4);
     float len = 2.0 * PI / length(uWaves[i].xyz);
     float level = kl / length(uWaves[i].xyz); // a wave that runs into the ground has no crest here
-    float amp = 0.22 * height * pow(len / longest, 1.15) * (1.0 - smoothstep(1.0, 1.7, len / longest));
+    float amp = 0.15 * height * pow(len / longest, 1.15) * (1.0 - smoothstep(1.0, 1.7, len / longest));
     float along = blow > 0.05 ? dot(k, wind) / (kl * blow) : 0.7;
+    float strong = 0.30 + 0.70 * along * along;
     float fade = level * level * (1.0 - smoothstep(0.04, 0.18, px / len));
     float bend = 7.0 * (textureLod(uNoise, p / (6.0 * len) + 0.37 * float(i), 0.0).a - 0.5); // uneven crests
-    g += k * (amp * along * along * fade * cos(dot(p, uWaves[i].xyz) + bend - sign(along) * uWaves[i].w));
+    g += k * (amp * strong * fade * cos(dot(p, uWaves[i].xyz) + bend - sign(along) * uWaves[i].w));
   }
-  return normalize(up - g);
+  // Chop between the long waves breaks up their crests and the star's path on them.
+  vec3 chop = 0.75 * (textureLod(uNoise, p / 4.7 + 0.5 * uDrift.w, max(log2(px * 13.6), 0.0)).rga - 0.5)
+    + 0.25 * (textureLod(uNoise, p / 1.3 - uDrift.w, max(log2(px * 49.0), 0.0)).gar - 0.5);
+  g += chop * (0.28 + 0.30 * (1.0 - smoothstep(0.02, 0.10, px))) * sat(2.0 * height);
+  return normalize(up - (g - up * dot(g, up)));
 }
 
 // room: distance to the ground behind the layer, so peaks that reach into it do not cut an edge.
@@ -146,6 +151,8 @@ vec3 cloudLayer(vec3 base, vec3 o, vec3 d, float t, float room, inout float pass
 // meets: whether the ray touches the sea; at its very edge the caller asks for both answers. Long, so
 // it is called from one place only: drivers copy it into every call.
 vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
+  // Cut-away: on the way down the water is clearer than it is, so the bed stays in sight.
+  float murk = 1.0 - 0.7 * smoothstep(1.0, 4.0, uFocus.w) * (1.0 - smoothstep(8.0, 20.0, uFocus.w));
   bool empty = hit >= NONE;
   float sea = uWorld.x + uWorld.y;
   vec2 s = sphere(o, d, sea);
@@ -174,7 +181,7 @@ vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
     float slope = -(dot(d, up));
     // Depth gained per metre along a chord of the sphere, over the stretch one can see.
     float bent = slope - min(t, 2.0) / (2.0 * uCam.w);
-    color = color * waterTransmittance(t) + waterGlow(up, uCam.w, bent, t, dot(d, starDir));
+    color = color * waterTransmittance(t * murk) + waterGlow(up, uCam.w, bent, t * murk, dot(d, starDir));
     return vec4(min(color, vec3(400.0)), t);
   }
 
@@ -195,16 +202,17 @@ vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
     float mirror = fresnel(c, WATER_N);
     vec3 starDir = starInWater(up);
     float shade = cloudShadow(up, sea) * reliefShadow(d * s.x);
-    vec3 water = color * waterTransmittance(path) + waterGlow(up, sea - 0.01, slope, path, dot(down, starDir)) * mix(0.6, 1.0, shade);
+    vec3 water = color * waterTransmittance(path * murk) + waterGlow(up, sea - 0.01, slope, path * murk, dot(down, starDir)) * mix(0.6, 1.0, shade);
     vec3 back = reflect(d, n);
     back = normalize(back + up * max(0.02 - dot(back, up), 0.0));
     vec3 sky = skyDome(p + up * 0.02, back, 0.5, false);
     color = mix(water, sky, mirror);
-    // Star glint over the unresolved waves; their slope variance follows the streamed wind.
+    // Star glint over the unresolved waves; their slope variance follows the streamed wind. Close by
+    // part of the waves is drawn and leaves the lobe.
     float mu = dot(up, uSun.xyz);
     if (mu > 0.0) {
       float speed = length(f2.xyz);
-      float var = 0.003 + 0.00512 * speed;
+      float var = 0.006 + 0.00512 * speed * (uLamp.z > 0.5 ? mix(0.22, 1.0, smoothstep(0.02, 0.15, px)) : 1.0);
       vec3 hv = normalize(uSun.xyz - d);
       float ch = max(dot(hv, n), 1e-3);
       float tan2 = (1.0 - ch * ch) / (ch * ch);

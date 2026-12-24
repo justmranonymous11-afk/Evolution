@@ -121,16 +121,15 @@ try {
   let turns = 0
   let steady = true
   let jump = 0
-  while (last.distance > 0.8 && turns < 60) {
-    await page.mouse.wheel(0, 240)
-    await page.waitForTimeout(30)
-    await page.mouse.wheel(0, -480)
+  while (last.distance > 0.8 && turns < 16) {
+    await page.mouse.wheel(0, -240)
+    await page.mouse.wheel(0, -240)
     await settle()
     // Keep the pointer on the place, as a hand would.
     const p = await onScreen(seen.up)
     if (p) await page.mouse.move(Math.min(width - 5, Math.max(5, p[0])), Math.min(height - 5, Math.max(5, p[1])))
     const v = await view()
-    steady &&= v.distance < last.distance && v.distance > 0.2 * last.distance
+    steady &&= v.distance < last.distance && v.distance > 0.3 * last.distance
     jump = Math.max(jump, (angle(v.dir, last.dir) * 80) / last.distance)
     const pic = await look()
     if (pic.mean < 4 || pic.white > 0.6) check(`picture at ${v.distance.toFixed(1)} m`, false, JSON.stringify(pic))
@@ -197,10 +196,15 @@ try {
     await open('pixels=1')
     // A software rasteriser draws a frame in seconds, so the clock of the camera is moved by hand:
     // the way itself is the one the page flies after a click on the first sea bed of the list.
-    await run(`const nav = app.nav, step = nav.update.bind(nav); app.handClock = null
-      nav.update = (now) => step(app.handClock ?? now)`)
+    await run(`const nav = app.nav, step = nav.update.bind(nav); let held = null
+      app.handClock = null
+      nav.update = (now) => {
+        if (nav.flight && nav.flight !== held) app.handClock = (held = nav.flight).start
+        return step(app.handClock ?? now)
+      }`)
     await page.locator('#place-list button', { hasText: 'Sea bed' }).first().click()
-    await page.waitForFunction(() => window.observatory.arriving === null, null, { polling: 50 })
+    await page.waitForFunction(() => window.observatory.arriving === null && window.observatory.nav.flight, null, { polling: 50 })
+    await drawn(2)
     const span = await run('const f = app.nav.flight; return f && { start: f.start, ms: f.path.durationMs }')
     if (!span) throw new Error('the flight was over before it was seen')
     let before = null

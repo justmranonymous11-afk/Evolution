@@ -32,17 +32,17 @@ float shadowAt(vec3 rel, vec3 n) {
 
 // Light focused by the waves. The pattern is illustrative; its strength follows the streamed
 // wave height and the depth, and it moves only with simulated time.
-float caustics(vec3 p, vec3 up, Light l) {
-  float strength = uLamp.z * smoothstep(0.0, 0.02, uSea.w) * exp(-max(l.depth, 0.0) * 0.10)
-    * smoothstep(0.02, 0.5, l.depth);
+float caustics(vec3 p, vec3 up, Light l, float px) {
+  float strength = uLamp.z * smoothstep(0.0, 0.02, uSea.w) * exp(-max(l.depth, 0.0) * 0.14)
+    * smoothstep(0.02, 0.5, l.depth) * (1.0 - 0.7 * smoothstep(0.002, 0.008, px));
   if (strength < 0.01) return 1.0;
   vec3 q = p - l.dir * (dot(p, up) / max(dot(l.dir, up), 0.3));
   float t = uDrift.w;
-  q += 0.55 * (textureLod(uNoise, q / 2.7, 0.0).rga - 0.5); // bends the threads of light
-  float a = texture(uNoise, q / 1.9 + vec3(t, 0.3 * t, 0.0)).b;
-  float b = texture(uNoise, q / 1.3 + vec3(0.37, -0.6 * t, t)).b;
-  float web = pow(sat(1.0 - abs(a - b) * 2.4), 5.0);
-  return mix(1.0, 0.72 + 1.5 * web, strength);
+  q += 0.50 * (textureLod(uNoise, q / 4.3, 0.0).rga - 0.5); // bends the threads of light
+  float a = texture(uNoise, q / 3.1 + vec3(t, 0.3 * t, 0.0)).b;
+  float b = texture(uNoise, q / 2.2 + vec3(0.37, -0.6 * t, t)).b;
+  float web = pow(sat(1.0 - abs(a - b) * 2.0), 4.0);
+  return mix(1.0, 0.74 + 1.2 * web, strength);
 }
 
 // Gradient of one noise channel by forward differences.
@@ -173,7 +173,7 @@ void main() {
   // The foot of a mountain sees less sky: compare with the mean height of the cells around.
   open *= 1.0 - 0.45 * smoothstep(0.3, 6.0, f4.w - h);
   float shade = cloudShadow(dir, max(r, uWorld.x + uWorld.y));
-  vec3 beam = l.beam * ndl * shadowAt(vRel, normalize(vNormal)) * shade * caustics(p, dir, l);
+  vec3 beam = l.beam * ndl * shadowAt(vRel, normalize(vNormal)) * shade * caustics(p, dir, l, px);
   vec3 color = albedo / PI * (beam + l.ambient * open * mix(0.75, 1.0, shade));
 
   // Observer lamp beside the camera.

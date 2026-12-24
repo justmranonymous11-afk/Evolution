@@ -456,6 +456,8 @@ export class Renderer {
     const aperture = settings.depthOfField ? view.distance * 0.006 * (1 - smoothstep(0.5, 2.2, view.distance)) : 0
     const color = starColor(planet.starK)
     const R = world.radiusM
+    // An underwater camera's white balance, gone by the time the eye is above the waves.
+    const wet = clamp((R + info.seaLevelM + 1 - Math.hypot(...pose.eye)) / 2, 0, 1)
 
     put(0, ...pose.eye, Math.hypot(...pose.eye))
     put(1, ...pose.right, TAN_HALF_FOV * aspect)
@@ -471,7 +473,7 @@ export class Renderer {
     put(11, ...current, (info.seconds * CAUSTIC_RATE) % 10)
     put(12, ...sub(pose.focus, pose.eye), view.distance)
     put(13, lamp, shadow.strength, settings.texture ? 1 : 0, aperture)
-    put(14, ...whiteBalance(this.lampOn ? [1, 1, 1] : daylightAt(light.depth), 0.55 * close), 1 - close)
+    put(14, ...whiteBalance(this.lampOn ? [1, 1, 1] : daylightAt(light.depth), 0.55 * close * wet), 1 - close)
     const { gl } = this
     gl.bindBuffer(gl.UNIFORM_BUFFER, this.frameBlock)
     gl.bufferSubData(gl.UNIFORM_BUFFER, 0, f)

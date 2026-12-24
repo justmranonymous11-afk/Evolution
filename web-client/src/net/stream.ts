@@ -67,7 +67,9 @@ export class PacketStream {
     this.socket = null
     if (!s) return
     s.onmessage = s.onclose = s.onerror = null
-    s.close()
+    // Browsers report a socket closed before it opened as a fault, so let it open first.
+    if (s.readyState === WebSocket.CONNECTING) s.onopen = () => s.close()
+    else s.close()
   }
 
   private open(): void {
