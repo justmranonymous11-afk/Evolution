@@ -1,0 +1,81 @@
+/**
+ * Where life is. The macro stream sends a window over organisms sorted by cell, so one pass over
+ * all windows tells which offset shows which cell, and which cells hold the richest bodies.
+ */
+import { CELLS, cellGrid } from '../geo/icosphere'
+import { dot, type V3 } from '../geo/vec'
+import { adaptV2 } from '../model/adapter_v2'
+import type { Creature } from '../model/types'
+import { Channel } from '../wire/gns3'
+import { fetchPacket } from './stream'
+
+/** Largest window the server sends. */
+export const PAGE = 512
+
+export interface CellCensus {
+  cell: number
+  /** Offset of the cell's first organism in the server's order. */
+  offset: number
+  creatures: Creature[]
+}
+
+export interface Census {
+  tick: number
+  population: number
+  cells: Map<number, CellCensus>
+}
+
+export async function takeCensus(world: number, onProgress?: (seen: number) => void): Promise<Census> {
+  const seen = new Set<bigint>()
+  const cells = new Map<number, CellCensus>()
+  let tick = 0
+  for (let start = 0; ; start += PAGE) {
+    const packet = await fetchPacket({ world, channel: Channel.Macro, start, count: PAGE })
+    const update = adaptV2(packet)
+    if (update?.kind !== 'life') throw new Error('expected a macro frame')
+    tick = update.state.tick
+    let i = 0
+    for (const c of update.state.creatures.values()) {
+      const entry = cells.get(c.cell) ?? { cell: c.cell, offset: start + i, creatures: [] }
+      cells.set(c.cell, entry)
+      // Births between two pages shift the window, so an organism can appear twice.
+      if (!seen.has(c.id)) entry.creatures.push(c)
+      seen.add(c.id)
+      i++
+    }
+    onProgress?.(seen.size)
+    if (update.state.creatures.size < PAGE) break
+  }
+  return { tick, population: seen.size, cells }
+}
+
+/** Branching pattern of a body: the parent list, which is the same for equal body plans. */
+export const planKey = (c: Creature): string => c.parents.join(',')
+
+/**
+ * How much there is to see in a cell: many-node bodies, different body plans, and light.
+ * Uses only streamed values, so a different world picks a different cell.
+ */
+export function sceneScore(c: CellCensus, elevationM: number, seaLevelM: number, subsolar: V3): number {
+  const depth = seaLevelM - elevationM
+  if (depth < 0.3) return 0
+  const plans = new Set<string>()
+  let bodies = 0
+  for (const k of c.creatures) {
+    const nodes = k.parents.length
+    if (nodes < 6) continue
+    plans.add(planKey(k))
+    bodies += Math.min(nodes, 24) / 12
+  }
+  const sun = Math.max(0, dot(cellGrid().body[c.cell].up, subsolar))
+  return Math.sqrt(bodies) * plans.size * (0.05 + sun) * Math.exp(-depth / 12)
+}
+
+export function rankScenes(census: Census, elevationM: Float64Array, seaLevelM: number, subsolar: V3): CellCensus[] {
+  return [...census.cells.values()]
+    .filter((c) => c.cell < CELLS)
+    .map((c) => ({ c, score: sceneScore(c, elevationM[c.cell], seaLevelM, subsolar) }))
+    .filter((s) => s.score > 0)
+    .sort((a, b) => b.score - a.score || a.c.cell - b.c.cell)
+    .map((s) => s.c)
+}

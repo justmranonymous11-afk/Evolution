@@ -1,0 +1,85 @@
+/** Everything the client currently knows about one world, plus placement of life on its ground. */
+import { cellGrid } from '../geo/icosphere'
+import { Surface } from '../geo/surface'
+import { add, clamp, length, scale, type V3 } from '../geo/vec'
+import { Timeline } from './timeline'
+import type { Creature, GeologyState, LifeState, ModelUpdate, PlanetState, WeatherState, WorldScale } from './types'
+
+export class WorldModel {
+  readonly id: number
+  readonly planet = new Timeline<PlanetState>()
+  readonly life = new Timeline<LifeState>()
+  geology: GeologyState | null = null
+  weather: WeatherState | null = null
+  scale: WorldScale | null = null
+  surface: Surface | null = null
+
+  constructor(id: number) {
+    this.id = id
+  }
+
+  accept(u: ModelUpdate, now: number): void {
+    if (u.world !== this.id) return
+    switch (u.kind) {
+      case 'planet':
+        // The scale arrives once per connection, in the first orbital frame.
+        if (u.scale && u.scale.radiusM !== this.scale?.radiusM) {
+          this.scale = u.scale
+          this.surface = new Surface(u.scale.radiusM)
+        }
+        this.planet.push(u.state, now)
+        this.surface?.update(u.state.fields.elevationM)
+        break
+      case 'life':
+        this.life.push(u.state, now)
+        break
+      case 'geology':
+        this.geology = u.state
+        break
+      case 'weather':
+        this.weather = u.state
+        break
+    }
+  }
+
+  /** True once every stream needed to draw the planet has answered. */
+  get ready(): boolean {
+    return this.surface !== null && this.planet.newest !== null && this.geology !== null && this.weather !== null
+  }
+
+  get radiusM(): number {
+    if (!this.surface) throw new Error('no orbital frame with the world scale yet')
+    return this.surface.radiusM
+  }
+}
+
+/**
+ * Planet-centred position of a point in the frame of `cell`. The simulation has one bed elevation
+ * per cell; where the drawn ground joins the neighbouring cells, life keeps its height above the
+ * bed and its depth below the surface (the usual terrain-following coordinate of ocean models).
+ */
+export function placeInCell(surface: Surface, cell: number, x: number, y: number, z: number, seaLevelM: number): V3 {
+  const f = cellGrid().body[cell]
+  const plane = add(scale(f.up, surface.radiusM + z), add(scale(f.east, x), scale(f.north, y)))
+  const bed = surface.cellElevation(cell)
+  if (x * x + y * y < 1) return plane
+  const r = length(plane)
+  const dir = scale(plane, 1 / r)
+  const levelBed = (surface.radiusM + bed) / (dir[0] * f.up[0] + dir[1] * f.up[1] + dir[2] * f.up[2])
+  const rise = surface.radiusM + surface.bed(dir, cell).height - levelBed
+  const column = seaLevelM - bed
+  const share = column > 0 ? 1 - clamp((z - bed) / column, 0, 1) : 1
+  return add(plane, scale(f.up, rise * share))
+}
+
+/** Node positions of a creature at `t` between two streamed states, still in its cell frame. */
+export function nodesAt(from: Creature | undefined, to: Creature | undefined, t: number): Float32Array | null {
+  if (!from || !to) return (from ?? to)?.nodes ?? null
+  if (from === to || t <= 0) return from.nodes
+  if (t >= 1) return to.nodes
+  // Different cells have different frames, and a changed node count has no pairing.
+  if (from.cell !== to.cell || from.nodes.length !== to.nodes.length) return t < 0.5 ? from.nodes : to.nodes
+  const out = new Float32Array(from.nodes.length)
+  for (let i = 0; i < out.length; i++) out[i] = from.nodes[i] + (to.nodes[i] - from.nodes[i]) * t
+  return out
+}

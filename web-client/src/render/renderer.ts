@@ -1,0 +1,406 @@
+/** Frame orchestration: shadow map, ground, life, the medium around them, lens and film. */
+import { cellGrid } from '../geo/icosphere'
+import { clamp, cross, dot, scale, smoothstep, sub, unit, type V3 } from '../geo/vec'
+import { poseOf, projection, TAN_HALF_FOV, type View } from '../camera/view'
+import type { WorldModel } from '../model/world'
+import { Creatures, pigmentOf } from './creatures'
+import { FieldMaps } from './fields'
+import { buffer, checkFramebuffer, depthTexture, type GL, Program, Target } from './gl'
+import { Ground } from './ground'
+import { noiseTexture } from './noise'
+import { starColor } from './spectrum'
+
+const FAR_M = 1200
+/** Depth resolves about 1 / DEPTH_SCALE metres near the eye. */
+const DEPTH_SCALE = 1000
+const SHADOW_SIZE = 1536
+const BLOOM_LEVELS = 5
+const PARTICLES = 1400
+const FRAME_FLOATS = 32 + 16 * 4
+/** Atmosphere and cloud heights are not streamed; these keep Earth-like optical depths at this scale. */
+const AIR_SCALE_M = 3.6
+const HAZE_SCALE_M = 1.5
+const CLOUD_HEIGHT_M = 6.5
+
+export interface Settings {
+  /** Illustrative fine texture on top of streamed fields. */
+  texture: boolean
+  /** Observer lamp: automatic in the dark, or forced. */
+  lamp: 'auto' | 'on' | 'off'
+  depthOfField: boolean
+  /** Device pixels per CSS pixel. */
+  pixelRatio: number
+}
+
+export interface FrameInfo {
+  seaLevelM: number
+  subsolar: V3
+  /** Seconds of simulated time at the playhead. */
+  seconds: number
+}
+
+/** `sim-life/src/mechanics.rs::DT`. */
+export const SECONDS_PER_TICK = 1 / 32
+
+interface Buffers {
+  width: number
+  height: number
+  samples: number
+  scene: WebGLFramebuffer
+  sceneColor: WebGLRenderbuffer
+  sceneDepth: WebGLRenderbuffer
+  depth: WebGLTexture
+  resolved: Target
+  behind: Target
+  medium: Target
+  lens: Target
+  bloom: Target[]
+}
+
+export class Renderer {
+  readonly creatures: Creatures
+  lampOn = false
+  private readonly gl: GL
+  private readonly canvas: HTMLCanvasElement
+  private readonly programs: Record<'ground' | 'creature' | 'shadow' | 'contact' | 'medium' | 'snow' | 'lens' | 'bloom' | 'film', Program>
+  private readonly frameBlock: WebGLBuffer
+  private readonly frame = new Float32Array(FRAME_FLOATS)
+  private readonly fields: FieldMaps
+  private readonly ground: Ground
+  private readonly noise: WebGLTexture
+  private readonly shadowMap: WebGLTexture
+  private readonly shadowFrame: WebGLFramebuffer
+  private readonly quad: WebGLVertexArrayObject
+  private readonly particles: WebGLVertexArrayObject
+  private buffers: Buffers | null = null
+  private fieldsTick = -1
+  private fieldsAt = 0
+  private medianPigment = 660
+
+  constructor(canvas: HTMLCanvasElement) {
+    this.canvas = canvas
+    const gl = canvas.getContext('webgl2', {
+      antialias: false, alpha: false, depth: false, stencil: false, powerPreference: 'high-performance',
+    })
+    if (!gl) throw new Error('This view needs WebGL2, which this browser does not provide.')
+    if (!gl.getExtension('EXT_color_buffer_float')) throw new Error('This view needs floating-point render targets.')
+    this.gl = gl
+    this.programs = {
+      ground: new Program(gl, 'ground.vert', 'ground.frag'),
+      creature: new Program(gl, 'creature.vert', 'creature.frag'),
+      shadow: new Program(gl, 'shadow.vert', 'shadow.frag'),
+      contact: new Program(gl, 'contact.vert', 'contact.frag'),
+      medium: new Program(gl, 'quad.vert', 'medium.frag'),
+      snow: new Program(gl, 'snow.vert', 'snow.frag'),
+      lens: new Program(gl, 'quad.vert', 'lens.frag'),
+      bloom: new Program(gl, 'quad.vert', 'bloom.frag'),
+      film: new Program(gl, 'quad.vert', 'film.frag'),
+    }
+    this.frameBlock = buffer(gl, gl.UNIFORM_BUFFER, this.frame.byteLength, gl.DYNAMIC_DRAW)
+    gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, this.frameBlock)
+    this.noise = noiseTexture(gl)
+    this.fields = new FieldMaps(gl)
+    this.ground = new Ground(gl)
+    this.creatures = new Creatures(gl)
+    this.quad = gl.createVertexArray()
+
+    this.shadowMap = depthTexture(gl, SHADOW_SIZE, SHADOW_SIZE, true)
+    this.shadowFrame = gl.createFramebuffer()
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFrame)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, this.shadowMap, 0)
+    checkFramebuffer(gl)
+
+    this.particles = gl.createVertexArray()
+    gl.bindVertexArray(this.particles)
+    let seed = 1
+    const random = (): number => (seed = (seed * 48271) % 2147483647) / 2147483647
+    buffer(gl, gl.ARRAY_BUFFER, Float32Array.from({ length: 4 * PARTICLES }, random))
+    gl.enableVertexAttribArray(0)
+    gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0)
+    gl.bindVertexArray(null)
+  }
+
+  private resize(pixelRatio: number): Buffers {
+    const { gl, canvas } = this
+    const width = Math.max(1, Math.round(canvas.clientWidth * pixelRatio))
+    const height = Math.max(1, Math.round(canvas.clientHeight * pixelRatio))
+    const old = this.buffers
+    if (old && old.width === width && old.height === height) return old
+    canvas.width = width
+    canvas.height = height
+    if (old) {
+      for (const t of [old.resolved, old.behind, old.medium, old.lens, ...old.bloom]) t.dispose()
+      gl.deleteFramebuffer(old.scene)
+      gl.deleteRenderbuffer(old.sceneColor)
+      gl.deleteRenderbuffer(old.sceneDepth)
+      gl.deleteTexture(old.depth)
+    }
+    const limit = (f: number): number => {
+      const s = gl.getInternalformatParameter(gl.RENDERBUFFER, f, gl.SAMPLES) as Int32Array | null
+      return s && s.length > 0 ? s[0] : 0
+    }
+    const samples = Math.min(4, limit(gl.RGBA16F), limit(gl.DEPTH_COMPONENT32F))
+    const scene = gl.createFramebuffer()
+    gl.bindFramebuffer(gl.FRAMEBUFFER, scene)
+    const attach = (format: number, point: number): WebGLRenderbuffer => {
+      const r = gl.createRenderbuffer()
+      gl.bindRenderbuffer(gl.RENDERBUFFER, r)
+      gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, format, width, height)
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, point, gl.RENDERBUFFER, r)
+      return r
+    }
+    const sceneColor = attach(gl.RGBA16F, gl.COLOR_ATTACHMENT0)
+    const sceneDepth = attach(gl.DEPTH_COMPONENT32F, gl.DEPTH_ATTACHMENT)
+    checkFramebuffer(gl)
+    const depth = depthTexture(gl, width, height, false)
+    const target = (w = width, h = height, d: WebGLTexture | null = null): Target => new Target(gl, w, h, d)
+    this.buffers = {
+      width, height, samples, scene, sceneColor, sceneDepth, depth,
+      resolved: target(width, height, depth),
+      behind: target(),
+      medium: target(),
+      lens: target(),
+      bloom: Array.from({ length: BLOOM_LEVELS }, (_, i) =>
+        target(Math.max(1, width >> (i + 1)), Math.max(1, height >> (i + 1)))),
+    }
+    return this.buffers
+  }
+
+  render(world: WorldModel, view: View, info: FrameInfo, settings: Settings, now: number): void {
+    const { gl, programs } = this
+    const planet = world.planet.newest
+    const { surface, geology, weather } = world
+    if (!planet || !surface || !geology || !weather || !world.scale) return
+    if (this.fieldsTick !== planet.tick && (this.fieldsTick < 0 || now - this.fieldsAt > 1500)) {
+      this.fields.update(planet, geology, weather)
+      this.fieldsTick = planet.tick
+      this.fieldsAt = now
+    }
+    const b = this.resize(settings.pixelRatio)
+    const pose = poseOf(view, surface.radiusM)
+    this.ground.update(surface, view.dir, view.distance)
+    const span = world.life.sample()
+    this.creatures.update(world, span, pose.focus, pose.eye, pose.forward, b.height / (2 * TAN_HALF_FOV), info.seaLevelM)
+    this.trackPigment(span?.to.creatures.values())
+    const shadowRadius = clamp(view.distance * 0.9, 0.12, 3)
+    const shadows = view.distance < 6 ? 1 : 0
+    this.writeFrame(world, view, info, settings, b, pose, shadowRadius, shadows)
+
+    gl.disable(gl.BLEND)
+    gl.disable(gl.CULL_FACE)
+    gl.enable(gl.DEPTH_TEST)
+    gl.depthFunc(gl.LEQUAL)
+    gl.depthMask(true)
+    if (shadows > 0) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFrame)
+      gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE)
+      gl.clearDepth(1)
+      gl.clear(gl.DEPTH_BUFFER_BIT)
+      this.creatures.draw(programs.shadow.use(), pose.eye, planet.starK, false)
+    }
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, b.scene)
+    gl.viewport(0, 0, b.width, b.height)
+    gl.clearColor(0, 0, 0, 1)
+    gl.clearDepth(1)
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT)
+    gl.enable(gl.CULL_FACE)
+    const g = programs.ground.use()
+    g.texture('uNoise', 1, gl.TEXTURE_3D, this.noise).texture('uShadowMap', 2, gl.TEXTURE_2D, this.shadowMap)
+    this.fields.bind(g, 3)
+    this.ground.draw(g, pose.eye, surface.radiusM, view.distance)
+
+    if (this.creatures.placed.length > 0) {
+      gl.enable(gl.BLEND)
+      gl.blendFunc(gl.ZERO, gl.SRC_COLOR)
+      gl.depthMask(false)
+      gl.disable(gl.CULL_FACE)
+      programs.contact.use()
+      this.creatures.drawContacts()
+      gl.disable(gl.BLEND)
+      gl.depthMask(true)
+      gl.enable(gl.CULL_FACE)
+      this.resolve(b, b.behind, gl.COLOR_BUFFER_BIT)
+      gl.bindFramebuffer(gl.FRAMEBUFFER, b.scene)
+      const c = programs.creature.use()
+      c.texture('uNoise', 1, gl.TEXTURE_3D, this.noise)
+        .texture('uShadowMap', 2, gl.TEXTURE_2D, this.shadowMap)
+        .texture('uBehind', 3, gl.TEXTURE_2D, b.behind.texture)
+      this.creatures.draw(c, pose.eye, planet.starK, true)
+    }
+    this.resolve(b, b.resolved, gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT)
+
+    gl.disable(gl.DEPTH_TEST)
+    gl.disable(gl.CULL_FACE)
+    gl.depthMask(false)
+    const m = programs.medium.use()
+    m.texture('uScene', 0, gl.TEXTURE_2D, b.resolved.texture)
+      .texture('uSceneDepth', 1, gl.TEXTURE_2D, b.depth)
+      .texture('uNoise', 2, gl.TEXTURE_3D, this.noise)
+    this.fields.bind(m, 3)
+    b.medium.bind()
+    this.fill()
+    if (settings.texture && view.distance < 12) this.drawParticles(b, view, pose.eye)
+
+    b.lens.bind()
+    programs.lens.use().texture('uSource', 0, gl.TEXTURE_2D, b.medium.texture)
+    this.fill()
+    this.drawBloom(b)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+    gl.viewport(0, 0, b.width, b.height)
+    programs.film.use()
+      .texture('uSource', 0, gl.TEXTURE_2D, b.lens.texture)
+      .texture('uBloom', 1, gl.TEXTURE_2D, b.bloom[0].texture)
+    this.fill()
+  }
+
+  private fill(): void {
+    this.gl.bindVertexArray(this.quad)
+    this.gl.drawArrays(this.gl.TRIANGLES, 0, 3)
+  }
+
+  private resolve(b: Buffers, to: Target, mask: number): void {
+    const { gl } = this
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, b.scene)
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, to.frame)
+    gl.blitFramebuffer(0, 0, b.width, b.height, 0, 0, b.width, b.height, mask, gl.NEAREST)
+  }
+
+  private drawParticles(b: Buffers, view: View, eye: V3): void {
+    const { gl } = this
+    const box = clamp(view.distance * 3.2, 0.12, 9)
+    const p = this.programs.snow.use()
+    p.vec3('uBox', eye.map((v) => ((v % box) + box) % box))
+    p.vec2('uCloudSize', box, clamp(view.distance * 0.0011, 0.00006, 0.0011))
+    // Test against the scene without writing: the depth texture is attached to `resolved`.
+    gl.bindFramebuffer(gl.FRAMEBUFFER, b.medium.frame)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, b.depth, 0)
+    gl.viewport(0, 0, b.width, b.height)
+    gl.enable(gl.DEPTH_TEST)
+    gl.enable(gl.BLEND)
+    gl.blendFunc(gl.ONE, gl.ONE)
+    gl.colorMask(true, true, true, false)
+    gl.bindVertexArray(this.particles)
+    gl.drawArrays(gl.POINTS, 0, PARTICLES)
+    gl.colorMask(true, true, true, true)
+    gl.disable(gl.BLEND)
+    gl.disable(gl.DEPTH_TEST)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, null, 0)
+  }
+
+  private drawBloom(b: Buffers): void {
+    const { gl } = this
+    const p = this.programs.bloom.use()
+    let source = b.lens
+    b.bloom.forEach((t, i) => {
+      t.bind()
+      p.texture('uSource', 0, gl.TEXTURE_2D, source.texture)
+      p.vec4('uStep', 1 / source.width, 1 / source.height, 0, i === 0 ? 1 : 0)
+      this.fill()
+      source = t
+    })
+    gl.enable(gl.BLEND)
+    gl.blendFunc(gl.ONE, gl.ONE)
+    for (let i = BLOOM_LEVELS - 1; i > 0; i--) {
+      const from = b.bloom[i]
+      b.bloom[i - 1].bind()
+      p.texture('uSource', 0, gl.TEXTURE_2D, from.texture)
+      p.vec4('uStep', 1 / from.width, 1 / from.height, 1, 0)
+      this.fill()
+    }
+    gl.disable(gl.BLEND)
+  }
+
+  private trackPigment(creatures: Iterable<{ pigmentNm: number }> | undefined): void {
+    if (!creatures) return
+    const all = Array.from(creatures, (c) => c.pigmentNm).sort((a, b) => a - b)
+    if (all.length > 0) this.medianPigment = all[all.length >> 1]
+  }
+
+  /** Light reaching the focus, for exposure and for the automatic lamp. */
+  private daylight(world: WorldModel, view: View, info: FrameInfo, luminosity: number): { level: number; mu: number; depth: number } {
+    const mu = dot(view.dir, info.subsolar)
+    const depth = Math.max(0, info.seaLevelM - view.height)
+    void world
+    const sun = 10 * luminosity * Math.max(0, mu) * Math.exp(-0.2 / Math.max(mu, 0.08))
+    const sky = 1.6 * luminosity * smoothstep(-0.12, 0.35, mu)
+    return { level: (sun + sky) * Math.exp(-0.1 * depth), mu, depth }
+  }
+
+  private writeFrame(
+    world: WorldModel, view: View, info: FrameInfo, settings: Settings, b: Buffers,
+    pose: ReturnType<typeof poseOf>, shadowRadius: number, shadows: number,
+  ): void {
+    const planet = world.planet.newest
+    const weather = world.weather
+    if (!planet || !weather) return
+    const aspect = b.width / b.height
+    const f = this.frame
+    const put = (vec4: number, x: number, y: number, z: number, w: number): void => { f.set([x, y, z, w], 32 + 4 * vec4) }
+    f.set(projection(pose, aspect, view.shift), 0)
+
+    const up = view.dir
+    const mu = dot(up, info.subsolar)
+    const across = sub(info.subsolar, scale(up, mu))
+    const under = view.height < info.seaLevelM
+    const bend = under ? 1.34 : 1
+    const star = unit([0, 1, 2].map((d) => across[d] / bend + up[d] * Math.sqrt(Math.max(0.02, 1 - (1 - mu * mu) / (bend * bend)))) as V3)
+    f.set(shadowMatrix(sub(pose.focus, pose.eye), star, shadowRadius), 16)
+
+    // Exposure follows the light at the focus close up and the lit globe from orbit.
+    const light = this.daylight(world, view, info, planet.luminosity)
+    const close = 1 - smoothstep(Math.log(8), Math.log(90), Math.log(view.distance))
+    this.lampOn = settings.lamp === 'on' || (settings.lamp === 'auto' && close > 0.5 && light.level < 0.9)
+    const lamp = this.lampOn ? 5.5 * close : settings.lamp === 'auto' && under ? 1.5 * light.level * 0.35 * close : 0
+    const local = 0.62 / Math.max(0.35 * light.level + 0.30 * lamp, 0.05)
+    const exposure = Math.exp(Math.log(0.30) * (1 - close) + Math.log(local) * close)
+
+    const cell = world.surface ? world.surface.smooth(view.dir).cell : 0
+    const geo = cellGrid().geo[cell]
+    const vector = (uv: Float32Array): V3 =>
+      [0, 1, 2].map((d) => geo.east[d] * uv[2 * cell] + geo.north[d] * uv[2 * cell + 1]) as V3
+    const wind = vector(planet.fields.windMs)
+    const current = vector(planet.fields.currentMs)
+    const haze = 0.22 * smoothstep(0.08, 0.35, planet.ch4Co2)
+    const aperture = settings.depthOfField ? view.distance * 0.028 * (1 - smoothstep(0.5, 2.2, view.distance)) : 0
+    const color = starColor(planet.starK)
+    const R = world.radiusM
+
+    put(0, ...pose.eye, Math.hypot(...pose.eye))
+    put(1, ...pose.right, TAN_HALF_FOV * aspect)
+    put(2, ...pose.up, TAN_HALF_FOV)
+    put(3, ...pose.forward, FAR_M)
+    put(4, view.shift[0], view.shift[1], exposure, (2 * TAN_HALF_FOV) / b.height)
+    put(5, DEPTH_SCALE, 1 / Math.log2(1 + FAR_M * DEPTH_SCALE), b.width, b.height)
+    put(6, ...info.subsolar, planet.luminosity)
+    put(7, ...color, planet.starK)
+    put(8, R, info.seaLevelM, planet.tauDust, planet.tauSulfate)
+    put(9, haze, AIR_SCALE_M, HAZE_SCALE_M, R + CLOUD_HEIGHT_M)
+    put(10, ...wind, weather.waveHeightM[cell])
+    put(11, ...current, info.seconds)
+    put(12, ...sub(pose.focus, pose.eye), view.distance)
+    put(13, lamp, shadows, settings.texture ? 1 : 0, aperture)
+    put(14, ...pigmentOf(this.medianPigment, planet.starK), 0)
+    const { gl } = this
+    gl.bindBuffer(gl.UNIFORM_BUFFER, this.frameBlock)
+    gl.bufferSubData(gl.UNIFORM_BUFFER, 0, f)
+  }
+}
+
+/** Orthographic light view of a sphere around `centre` (eye-relative), looking along `-star`. */
+function shadowMatrix(centre: V3, star: V3, radius: number): Float32Array {
+  const side = unit(Math.abs(star[2]) < 0.9 ? cross([0, 0, 1], star) : cross([1, 0, 0], star))
+  const up = cross(star, side)
+  const deep = 4 * radius
+  const m = new Float32Array(16)
+  for (let i = 0; i < 3; i++) {
+    m[4 * i] = side[i] / radius
+    m[4 * i + 1] = up[i] / radius
+    m[4 * i + 2] = -star[i] / deep
+  }
+  m[12] = -dot(side, centre) / radius
+  m[13] = -dot(up, centre) / radius
+  m[14] = dot(star, centre) / deep
+  m[15] = 1
+  return m
+}
