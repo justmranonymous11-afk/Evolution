@@ -63,7 +63,8 @@ Computed from those:
   stays within the range of the neighbouring cells to about 0.15 m.
 - The simulation gives a cell one level bed; the drawn bed slopes between cells. A body keeps its
   streamed height above the bed, so its height above the planet's centre can differ from the
-  streamed one, by up to about 1.5 m at the edge of a cell beside steep relief. A body near the bed
+  streamed one. Of 8,192 bodies on the reference world 5% stood more than 10 cm off, 1% more than
+  50 cm and the furthest 1.6 m, all near the edge of a cell beside steep relief. A body near the bed
   is turned as a whole with the slope under it. Shapes are never changed.
 - The tint of living carbon has the mean pigment of the organisms counted in each cell, weighted by
   their size. Before the first count there is no tint, and carbon in a cell without counted
