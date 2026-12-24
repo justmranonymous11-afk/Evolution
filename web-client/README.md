@@ -12,7 +12,8 @@ npm run dev                                          # http://127.0.0.1:5173
 GENESIS_SERVER=http://127.0.0.1:8790 npm run dev     # another server
 ```
 
-`npm run build` writes `dist/`; `npm run preview` serves it on port 4173 with the same proxy.
+`npm run build` writes `dist/`. `npm run preview` serves it on port 4173 with the same proxy; a
+world-server with `--static-dir web-client/dist` serves it itself.
 Page options: `?world=0`, `pixels=1` (fixed pixel ratio), `texture=0` (streamed fields only), `hud=0`.
 
 Drag to move, wheel or pinch to zoom, right-drag or shift-arrows to orbit, click a place or an
@@ -23,11 +24,13 @@ organism to fly there, Escape to let go.
 ```
 npm run typecheck
 npm test
-npm run shots -- --out <folder>      # needs a served page, a world-server and a global playwright
+npm run shots -- --url http://127.0.0.1:8080 --out <folder>
 ```
 
-`shots` takes seven 1600x900 pictures and fails on any console, page, request or shader error. It
-prints, but does not fail on, one software-rasteriser note about the read-back a screenshot causes.
+`shots` needs a served page, a world-server and a globally installed playwright. It takes seven
+1600x900 pictures and fails on any console, page, request or shader error, and when the organism it
+selected is not in the picture. It prints, but does not fail on, the software rasteriser's note that
+reading a picture back stalls it. A close-up takes one to two minutes on a busy machine.
 
 ## Layout
 
