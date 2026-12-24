@@ -29,10 +29,26 @@ async function get(path: string, timeoutMs: number): Promise<unknown> {
   return r.json()
 }
 
-/** World ids known to the server, with their names. */
-export async function worlds(): Promise<{ id: number; name: string }[]> {
-  const h = await get('api/health', 30_000) as { worlds: [number, string, number, string | null][] }
-  return h.worlds.map(([id, name]) => ({ id, name }))
+export interface WorldHead {
+  id: number
+  name: string
+  tick: number
+}
+
+/** The worlds a server has, and when it said so in milliseconds of `performance.now()`. */
+export async function health(): Promise<{ heads: WorldHead[]; at: number }> {
+  const asked = performance.now()
+  const h = await get('api/health', 30_000) as {
+    worlds: [number, string, number, string | null][]
+    qa?: { world: number; name: string; tick: number } | null
+  }
+  const heads = h.worlds.map(([id, name, tick]) => ({ id, name, tick }))
+  if (h.qa) heads.push({ id: h.qa.world, name: h.qa.name, tick: h.qa.tick })
+  const timing = performance.getEntriesByName(new URL('api/health', location.href).href, 'resource')
+    .findLast((e) => e.startTime >= asked) as PerformanceResourceTiming | undefined
+  performance.clearResourceTimings()
+  const at = timing && timing.responseStart > 0 ? (timing.requestStart + timing.responseStart) / 2 : performance.now()
+  return { heads, at }
 }
 
 /** The server answers only between simulation steps, so this can take several seconds. */

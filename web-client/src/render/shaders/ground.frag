@@ -33,7 +33,7 @@ float caustics(vec3 p, vec3 up, Light l) {
     * smoothstep(0.02, 0.5, l.depth);
   if (strength < 0.01) return 1.0;
   vec3 q = p - l.dir * (dot(p, up) / max(dot(l.dir, up), 0.3));
-  float t = uDrift.w * 0.06;
+  float t = uDrift.w;
   float a = texture(uNoise, q / 1.9 + vec3(t, 0.3 * t, 0.0)).b;
   float b = texture(uNoise, q / 1.3 + vec3(0.37, -0.6 * t, t)).b;
   float web = pow(sat(1.0 - abs(a - b) * 2.4), 5.0);
@@ -129,10 +129,11 @@ void main() {
   albedo = mix(albedo, vec3(0.42, 0.24, 0.075), 0.55 * smoothstep(0.25, 0.9, f1.w)); // vent iron and sulfur
   albedo *= max(1.0 + grain + 0.55 * speck, 0.15);
 
-  // Living carbon: the median streamed pigment, on a saturating scale.
+  // Living carbon in the pigments of the organisms counted there, on a saturating scale.
   // Close up the organisms themselves are drawn, so the tint gives way to them.
-  float life = (1.0 - exp(-f0.z / 0.8)) * smoothstep(0.004, 0.03, px);
-  albedo = mix(albedo, uPigment.rgb * 0.30 * (1.0 + grain), 0.78 * life);
+  vec4 f5 = textureLod(uField5, dir, 0.0);
+  float life = (1.0 - exp(-f5.a / 0.8)) * smoothstep(0.004, 0.03, px);
+  albedo = mix(albedo, f5.rgb / max(f5.a, 1e-5) * 0.30 * (1.0 + grain), 0.78 * life);
 
   // Snow fraction and ice thickness are streamed; snow does not lie under water.
   float snow = max(f3.x, smoothstep(0.0, 0.04, f0.y)) * smoothstep(0.0, 0.25, -below);

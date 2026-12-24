@@ -7,6 +7,9 @@ import { pigmentReflectance } from '../render/spectrum'
 import { bodyDiagram, bodyLength } from './diagram'
 import { count, make, Readings } from './dom'
 
+/** How often the record is asked for again while the card is open. */
+const RENEW_MS = 10_000
+
 const percent = (v: number): string => `${Math.round(100 * v)}%`
 
 export interface CardPlace {
@@ -21,6 +24,7 @@ export class OrganismCard {
   private record: Readings | null = null
   private status: HTMLElement | null = null
   private request = 0
+  private waiting = false
   private shown: bigint | null = null
   private nodes = 0
   private last: OrganismDetail | null = null
@@ -28,8 +32,8 @@ export class OrganismCard {
   /** Settles once the server's record is on the card or known to be unavailable. */
   loaded: Promise<void> = Promise.resolve()
   private settle: () => void = () => {}
-  /** The record is asked for only once the organism is seen in a live frame. */
-  private asked = false
+  /** The record is asked for only once the organism is seen in a live frame, and then again and again. */
+  private askedAt: number | null = null
 
   constructor(root: HTMLElement, onClose: () => void) {
     this.root = root
@@ -69,7 +73,7 @@ export class OrganismCard {
     }
     this.world = world
     this.last = null
-    this.asked = false
+    this.askedAt = null
     this.request++
     this.settle()
     this.loaded = new Promise((resolve) => { this.settle = resolve })
@@ -92,8 +96,9 @@ export class OrganismCard {
       this.settle()
       return
     }
-    if (!this.asked) {
-      this.asked = true
+    const now = performance.now()
+    if (this.askedAt === null || (now - this.askedAt > RENEW_MS && !this.waiting)) {
+      this.askedAt = now
       void this.fetch(this.world, c.id).then(this.settle)
     }
     this.live.set('Energy', percent(c.energy))
@@ -108,9 +113,9 @@ export class OrganismCard {
 
   private async fetch(world: number, id: bigint): Promise<void> {
     const ticket = ++this.request
-    const status = this.status
-    if (!status) return
-    status.textContent = 'Waiting for the server record'
+    if (!this.status) return
+    if (!this.last) this.status.textContent = 'Waiting for the server record'
+    this.waiting = true
     try {
       const d = await organism(world, id)
       if (ticket !== this.request) return
@@ -118,7 +123,10 @@ export class OrganismCard {
       this.fill(d)
     } catch (e) {
       if (ticket !== this.request || !this.status) return
-      this.status.textContent = e instanceof NotFound ? 'The server no longer has this organism.' : 'The server did not return its record.'
+      const kept = this.last ? ` Last record from tick ${count(this.last.tick)}.` : ''
+      this.status.textContent = (e instanceof NotFound ? 'The server no longer has this organism.' : 'The server did not return its record.') + kept
+    } finally {
+      if (ticket === this.request) this.waiting = false
     }
   }
 
@@ -128,7 +136,6 @@ export class OrganismCard {
     r.set('Generation', count(d.generation))
     r.set('Parents', parents(d))
     r.set('Body carbon', `${count(d.biomass)} \u00b5mol`)
-    r.set('Energy store', `${(d.atp_uj / 1e6).toFixed(3)} J`)
     const [, mirror, rotational, branching] = d.phenotype
     r.set('Mirror symmetry', percent(mirror))
     r.set('Rotational symmetry', percent(rotational))

@@ -3,14 +3,13 @@
 #include <frame>
 #include <light>
 layout(location = 0) in vec4 aSeed;
-uniform vec3 uBox;      // eye position modulo the box, planet axes
+uniform vec3 uShift;     // way of the water past the eye so far, in boxes, wrapped at 1
 uniform vec2 uCloudSize; // box edge, particle radius
 out float vSoft;
 out vec3 vLight;
 void main() {
   float box = uCloudSize.x;
-  vec3 q = aSeed.xyz * box + uDrift.xyz * uDrift.w;
-  vec3 rel = mod(q - uBox + box * 0.5, box) - box * 0.5;
+  vec3 rel = (fract(aSeed.xyz + uShift) - 0.5) * box;
   float z = dot(rel, uFwd.xyz);
   float edge = 1.0 - smoothstep(0.34 * box, 0.5 * box, length(rel));
   float size = uCloudSize.y * (0.35 + 0.9 * sq(sq(aSeed.w)));

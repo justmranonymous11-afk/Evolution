@@ -20,10 +20,9 @@ layout(std140) uniform Frame {
   vec4 uWorld;        // x reference radius, y streamed sea level, z streamed dust, w streamed sulfate
   vec4 uAir;          // x organic haze from the streamed CH4/CO2, y scale height, z haze height, w cloud height
   vec4 uSea;          // xyz streamed wind at the focus, w streamed wave height at the focus
-  vec4 uDrift;        // xyz streamed current at the focus, w simulated seconds
+  vec4 uDrift;        // xyz streamed current at the focus, w caustic drift, wrapped at 10
   vec4 uFocus;        // xyz camera-relative focus, w focus distance
   vec4 uLamp;         // x observer lamp, y shadow map strength, z illustrative texture, w aperture
-  vec4 uPigment;      // rgb of the median streamed pigment, w unused
   vec4 uWhite;        // rgb gains of the camera white balance, w unused
 };
 

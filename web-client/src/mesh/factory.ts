@@ -37,6 +37,10 @@ export class MeshFactory {
     }
   }
 
+  close(): void {
+    for (const { worker } of this.workers) worker.terminate()
+  }
+
   get pending(): number {
     return this.waiting.size + this.running.size
   }

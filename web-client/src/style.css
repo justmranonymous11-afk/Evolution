@@ -120,6 +120,17 @@ h2 { font-size: 12px; font-weight: 500; color: var(--quiet); }
 #notice { position: fixed; inset: auto 0 38% 0; display: grid; justify-content: center; text-align: center; gap: 8px; color: var(--text); font-size: 15px; pointer-events: none; }
 #notice ul { color: var(--quiet); font-size: 13px; }
 
+/* Laptops: the whole card without scrolling. */
+@media (max-height: 780px) {
+  #card { padding: 9px 14px 8px; line-height: 1.36; }
+  #card figure { width: 78%; margin: 2px auto; }
+  #card .readings, .tissue { margin-top: 6px; padding-top: 6px; }
+  .tissue-key { margin-top: 4px; }
+  .status { margin-top: 5px; }
+  .masthead .readings { margin-top: 10px; }
+  #places { margin-top: 14px; }
+  #place-list button { padding: 4px 0; }
+}
 @media (max-width: 1180px) {
   .base { grid-template-columns: 216px minmax(180px, 1fr) auto; gap: 24px; }
   .here { display: none; }

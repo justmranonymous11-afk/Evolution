@@ -117,7 +117,11 @@ function cellWalls(period: number, seed: number): Float32Array {
   return out
 }
 
-export function noiseTexture(gl: WebGL2RenderingContext): WebGLTexture {
+let shared: Uint8Array<ArrayBuffer> | null = null
+
+/** The four channels, interleaved, `x` running fastest. */
+function noiseData(): Uint8Array<ArrayBuffer> {
+  if (shared) return shared
   const channels = [
     equalize(fractal([[4, 1], [8, 0.55], [16, 0.3]], 1)),
     equalize(fractal([[8, 1], [16, 0.6], [32, 0.35]], 2)),
@@ -126,6 +130,38 @@ export function noiseTexture(gl: WebGL2RenderingContext): WebGLTexture {
   ]
   const data = new Uint8Array(N ** 3 * 4)
   channels.forEach((c, k) => c.forEach((v, i) => { data[4 * i + k] = Math.round(v * 255) }))
+  return (shared = data)
+}
+
+/** What the finest level of the texture returns at `x y z` with one repeat every `tile`. */
+export function noiseAt(x: number, y: number, z: number, tile: number, channel: number): number {
+  const data = noiseData()
+  const scale = N / tile
+  const px = x * scale - 0.5
+  const py = y * scale - 0.5
+  const pz = z * scale - 0.5
+  const ix = Math.floor(px)
+  const iy = Math.floor(py)
+  const iz = Math.floor(pz)
+  const fx = px - ix
+  const fy = py - iy
+  const fz = pz - iz
+  // N is a power of two, so the mask wraps negative numbers too.
+  const m = N - 1
+  const x0 = ix & m
+  const x1 = (ix + 1) & m
+  const y0 = (iy & m) * N
+  const y1 = ((iy + 1) & m) * N
+  const z0 = (iz & m) * N * N
+  const z1 = ((iz + 1) & m) * N * N
+  const row = (at: number): number => data[4 * (at + x0) + channel] * (1 - fx) + data[4 * (at + x1) + channel] * fx
+  const near = row(y0 + z0) * (1 - fy) + row(y1 + z0) * fy
+  const far = row(y0 + z1) * (1 - fy) + row(y1 + z1) * fy
+  return (near * (1 - fz) + far * fz) / 255
+}
+
+export function noiseTexture(gl: WebGL2RenderingContext): WebGLTexture {
+  const data = noiseData()
   const t = gl.createTexture()
   gl.bindTexture(gl.TEXTURE_3D, t)
   gl.texStorage3D(gl.TEXTURE_3D, 7, gl.RGBA8, N, N, N)

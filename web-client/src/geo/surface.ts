@@ -2,7 +2,8 @@
  * Continuous fields over the sphere from the 2,562 streamed cell values.
  *
  * Elevation is a compactly supported radial basis interpolant: it passes through every streamed
- * value and is smooth between them. The other fields use a normalised kernel, which cannot leave
+ * value and is smooth between them. Beside steep relief it would swing past the values around it, so
+ * it is held within the range of the neighbouring cells. The other fields use a normalised kernel, which cannot leave
  * the range of the streamed values. Nothing finer than the 5-6 m cell spacing is added here.
  */
 import { CELLS, cellGrid, nearestCell } from './icosphere'
@@ -19,6 +20,11 @@ const HALF_CELL = 0.044
 /** Life sits on a flat bed at the streamed cell elevation; it is level out to here, metres. */
 const LEVEL_RADIUS_M = 1.0
 const BLEND_RADIUS_M = 2.4
+
+/** Reach of the smoothed range of neighbouring cells, chord. Short of the second ring of cells. */
+const RANGE_REACH = 0.105
+/** The ground may pass that range by at most this, metres, so that it can turn smoothly. */
+export const OVERSHOOT_M = 0.15
 
 /** Wendland C2: `(1 - r)^4 (4r + 1)`. */
 const basis = (r: number): number => {
@@ -82,6 +88,9 @@ export class Surface {
   revision = 0
   private readonly elevation = new Float64Array(CELLS)
   private readonly coefficient = new Float64Array(CELLS)
+  /** Lowest and highest elevation of each cell and its neighbours. */
+  private readonly low = new Float64Array(CELLS)
+  private readonly high = new Float64Array(CELLS)
   private mean = 0
   private matrix: Float64Array | null = null
 
@@ -95,6 +104,10 @@ export class Surface {
     for (let i = 0; i < CELLS; i++) change = Math.max(change, Math.abs(elevationM[i] - this.elevation[i]))
     if (change <= threshold) return false
     this.elevation.set(elevationM)
+    cellGrid().neighbors.forEach((around, i) => {
+      this.low[i] = around.reduce((v, j) => Math.min(v, elevationM[j]), elevationM[i])
+      this.high[i] = around.reduce((v, j) => Math.max(v, elevationM[j]), elevationM[i])
+    })
     this.solve()
     this.revision++
     return true
@@ -157,6 +170,9 @@ export class Surface {
     let gx = 0
     let gy = 0
     let gz = 0
+    // Weighted sums for the range: weight, low, high, and the gradients of all three.
+    let w = 0, lo = 0, hi = 0
+    let wx = 0, wy = 0, wz = 0, lx = 0, ly = 0, lz = 0, hx = 0, hy = 0, hz = 0
     for (let k = near.start[cell]; k < near.start[cell + 1]; k++) {
       const j = near.cell[k]
       const x = dir[0] - pos[3 * j]
@@ -173,6 +189,41 @@ export class Surface {
       gx += g * x
       gy += g * y
       gz += g * z
+      const q = 1 - d2 / (RANGE_REACH * RANGE_REACH)
+      if (q <= 0) continue
+      const v = q * q * q
+      const dv = (-6 * q * q) / (RANGE_REACH * RANGE_REACH)
+      const a = this.low[j]
+      const b = this.high[j]
+      w += v
+      lo += v * a
+      hi += v * b
+      wx += dv * x
+      wy += dv * y
+      wz += dv * z
+      lx += dv * x * a
+      ly += dv * y * a
+      lz += dv * z * a
+      hx += dv * x * b
+      hy += dv * y * b
+      hz += dv * z * b
+    }
+    lo /= w
+    hi /= w
+    if (h > hi) {
+      const keep = Math.exp((hi - h) / OVERSHOOT_M)
+      const give = (1 - keep) / w
+      h = hi + OVERSHOOT_M * (1 - keep)
+      gx = gx * keep + (hx - hi * wx) * give
+      gy = gy * keep + (hy - hi * wy) * give
+      gz = gz * keep + (hz - hi * wz) * give
+    } else if (h < lo) {
+      const keep = Math.exp((h - lo) / OVERSHOOT_M)
+      const give = (1 - keep) / w
+      h = lo - OVERSHOOT_M * (1 - keep)
+      gx = gx * keep + (lx - lo * wx) * give
+      gy = gy * keep + (ly - lo * wy) * give
+      gz = gz * keep + (lz - lo * wz) * give
     }
     return { height: h, normal: this.normal(dir, h, gx, gy, gz), cell }
   }

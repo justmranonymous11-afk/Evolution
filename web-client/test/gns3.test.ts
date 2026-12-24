@@ -57,6 +57,33 @@ describe('GNS3 v2 golden vectors', () => {
   })
 })
 
+describe('limits of protocol/src/wire.rs', () => {
+  const raw = load('gns3_macro.bin')
+  const macro = body('gns3_macro.bin', Channel.Macro)
+  const repeat = <T>(v: T, n: number): T[] => Array.from({ length: n }, () => v)
+  const again = (b: PacketBody): unknown => decodePacket(encodePacket({ ...decodePacket(raw), body: b }))
+
+  it.each([
+    ['organisms', 512, macro.organisms[0]],
+    ['flora', 1024, macro.flora[0]],
+    ['props', 512, macro.props[0]],
+  ] as const)('takes no more %s than the server may send', (list, most, one) => {
+    expect(() => again({ ...macro, [list]: repeat(one, most) })).not.toThrow()
+    expect(() => again({ ...macro, [list]: repeat(one, most + 1) })).toThrow('macro limit')
+  })
+
+  it.each([
+    ['gns3_orbital.bin', Channel.Orbital],
+    ['gns3_geology.bin', Channel.Geology],
+    ['gns3_weather.bin', Channel.Weather],
+  ] as const)('takes no more than 4,096 cells in %s', (name, channel) => {
+    const b = body(name, channel)
+    const cells = (n: number): PacketBody => ({ ...b, cells: repeat(b.cells[0], n) }) as PacketBody
+    expect(() => again(cells(4096))).not.toThrow()
+    expect(() => again(cells(4097))).toThrow('cell limit')
+  })
+})
+
 describe('field values written by protocol/examples/emit_gns3_vectors.rs', () => {
   it('orbital', () => {
     const o = body('gns3_orbital.bin', Channel.Orbital)

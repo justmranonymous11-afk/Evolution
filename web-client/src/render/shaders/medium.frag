@@ -7,6 +7,7 @@
 in vec2 vUv;
 uniform sampler2D uScene;
 uniform sampler2D uSceneDepth;
+uniform vec4 uWaves[9]; // wave vector, radians per metre, and phase now (waves.ts)
 out vec4 oColor;
 
 const float NONE = 1e9;
@@ -70,38 +71,34 @@ vec3 skyDome(vec3 o, vec3 d, float dither, bool disc) {
   vec3 q = normalize(o + d * k.y);
   vec3 wind = textureLod(uField2, q, 0.0).xyz;
   float tau = cloudTau(q, wind, max(k.y, 2.0) * 0.02) / max(dot(q, d), 0.2);
-  float a = 1.0 - exp(-0.55 * tau);
+  float a = 1.0 - exp(-0.28 * tau); // forward scattering counts as passing through
   float mu = dot(q, uSun.xyz);
   vec3 lit = starLight(uAir.w, mu) * (0.10 + 0.05 * pow(sat(dot(d, uSun.xyz)), 8.0)) + skyLight(mu) * 0.30;
-  c = mix(c, lit, a * 0.75);
+  c = mix(c, lit, a);
   if (disc) c += starDisc(d) * trans * exp(-tau);
   return c;
 }
 
-// Sea surface slope from the streamed wave height and wind. Shape is illustrative and advances
-// only with simulated time.
+// Sea surface slope from the streamed wave height and wind. The waves are illustrative and advance
+// only with simulated time. Their lengths and directions are fixed in space; height and wind only
+// choose how strong each one is, so a change of either cannot make the pattern jump.
 vec3 seaNormal(vec3 p, vec3 up, float px) {
   float height = uSea.w;
   if (height <= 0.0 || uLamp.z < 0.5) return up;
   vec3 wind = uSea.xyz - up * dot(uSea.xyz, up);
-  float w = length(wind);
-  vec3 a = w > 0.05 ? wind / w : normalize(cross(up, vec3(0.31, 0.77, 0.55)));
-  vec3 b = cross(up, a);
-  vec2 g = vec2(0.0);
-  float amp = 0.5 * height * 0.42;
-  float len = clamp(height * 14.0, 0.5, 9.0);
-  float turn = 0.0;
+  float blow = length(wind);
+  float longest = clamp(height * 14.0, 0.5, 9.0);
+  vec3 g = vec3(0.0);
   for (int i = 0; i < 9; i++) {
-    float k = 2.0 * PI / len;
+    vec3 k = uWaves[i].xyz - up * dot(uWaves[i].xyz, up);
+    float kl = max(length(k), 1e-4);
+    float len = 2.0 * PI / kl;
+    float amp = 0.34 * height * pow(len / longest, 1.15) * (1.0 - smoothstep(1.0, 1.7, len / longest));
+    float along = blow > 0.05 ? dot(k, wind) / (kl * blow) : 0.7;
     float fade = 1.0 - smoothstep(0.12, 0.45, px / len);
-    vec2 dir = vec2(cos(turn), sin(turn));
-    float phase = dot(vec2(dot(p, a), dot(p, b)), dir) * k - sqrt(9.81 * k) * uDrift.w + float(i) * 1.7;
-    g += dir * amp * k * cos(phase) * fade;
-    len *= 0.66;
-    amp *= 0.62;
-    turn = -turn + (i % 2 == 0 ? 0.55 + 0.12 * float(i) : 0.0);
+    g += k * (amp * along * along * fade * cos(dot(p, uWaves[i].xyz) - sign(along) * uWaves[i].w));
   }
-  return normalize(up - a * g.x - b * g.y);
+  return normalize(up - g);
 }
 
 // room: distance to the ground behind the layer, so peaks that reach into it do not cut an edge.
@@ -113,37 +110,33 @@ vec3 cloudLayer(vec3 base, vec3 o, vec3 d, float t, float room, inout float pass
   float foot = t * uLens.w / c;
   float tau = cloudTau(q, wind, foot);
   if (tau < 0.002) return base;
-  c = max(c, 0.22);
-  float slant = tau / c;
-  float cover = (1.0 - exp(-0.75 * slant)) * smoothstep(0.0, 0.14, graze) * smoothstep(0.0, 2.0, room);
+  float mu = dot(q, uSun.xyz);
+  // What the layer reflects is lost to the light from below: the same rule with and without texture.
+  float way = 0.5 / max(c, 0.22) + 0.5 / max(mu, 0.22);
+  float cover = cloudReflect(tau * way) * smoothstep(0.0, 0.14, graze) * smoothstep(0.0, 2.0, room);
   // Cut-away: coming down through the layer, it opens to show what is below.
   if (uCam.w > uAir.w) cover *= smoothstep(4.0, 34.0, t);
-  float mu = dot(q, uSun.xyz);
   // Relief: compare with the cloud a little nearer the star.
-  float toward = cloudTau(normalize(q + uSun.xyz * 0.012), wind, foot);
-  float rise = tau - toward;
-  float relief = uLamp.z > 0.5 ? 1.0 + 0.34 * rise / (0.7 + abs(rise)) : 1.0;
-  float bright = 0.52 + 0.42 * cloudReflect(tau * 2.0);
+  float relief = 1.0;
+  if (uLamp.z > 0.5) {
+    float rise = tau - cloudTau(normalize(q + uSun.xyz * 0.010), wind, foot);
+    relief += 0.30 * rise / (1.5 + abs(rise));
+  }
   float silver = 0.55 * pow(sat(dot(d, uSun.xyz)), 6.0) * exp(-0.5 * tau);
-  vec3 lit = starLight(uAir.w, mu) * (smoothstep(-0.10, 0.45, mu) * bright * relief + silver) / PI + skyLight(mu) * 0.42;
+  float level = 0.5 * (mu + sqrt(mu * mu + 0.012)); // soft end of day
+  vec3 lit = starLight(uAir.w, mu) * (level * relief + silver) / PI + skyLight(mu) / PI;
   pass = 1.0 - cover;
   return mix(base, lit, cover);
 }
 
-void main() {
-  vec4 scene = texelFetch(uScene, ivec2(gl_FragCoord.xy), 0);
-  float depth = texelFetch(uSceneDepth, ivec2(gl_FragCoord.xy), 0).r;
-  vec2 ndc = vUv * 2.0 - 1.0 - uLens.xy;
-  vec3 ray = uFwd.xyz + uRight.xyz * ndc.x * uRight.w + uUp.xyz * ndc.y * uUp.w;
-  float stretch = length(ray);
-  vec3 d = ray / stretch;
-  vec3 o = uCam.xyz;
-  bool empty = depth >= 0.99999;
-  float hit = empty ? NONE : decodeDepth(depth) * stretch;
-  float dither = interleaved(gl_FragCoord.xy);
+// Light along the ray `d` that meets a surface of radiance `color` at `hit`, or nothing at NONE.
+// meets: whether the ray touches the sea; at its very edge the caller asks for both answers.
+vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
+  bool empty = hit >= NONE;
   float sea = uWorld.x + uWorld.y;
   vec2 s = sphere(o, d, sea);
-  vec3 color = empty ? vec3(0.0) : scene.rgb;
+  if (!meets) s = vec2(NONE, -NONE);
+  else if (s.x >= NONE) s = vec2(-dot(o, d));
 
   if (uCam.w < sea) {
     // Under water: light travels to a surface below, or up to the sea surface.
@@ -167,8 +160,7 @@ void main() {
     float slope = -(dot(d, up));
     float bent = slope - t / (2.0 * uCam.w); // depth gained per metre along a chord of the sphere
     color = color * waterTransmittance(t) + waterGlow(up, uCam.w, bent, t, dot(d, starDir));
-    oColor = vec4(min(color, vec3(400.0)), t);
-    return;
+    return vec4(min(color, vec3(400.0)), t);
   }
 
   float end = hit;
@@ -250,5 +242,44 @@ void main() {
     if (empty && end >= NONE) color = starDisc(d);
     color = color * trans + all;
   }
-  oColor = vec4(min(max(color, vec3(0.0)), vec3(400.0)), min(dist, 1e4));
+  return vec4(min(max(color, vec3(0.0)), vec3(400.0)), min(dist, 1e4));
+}
+
+vec4 lookPast(vec3 color, float hit, vec3 o, vec3 d, float dither) {
+  float sea = uWorld.x + uWorld.y;
+  float mid = -dot(o, d);
+  bool meets = true;
+  if (uCam.w > sea) {
+    // The horizon of the sea is a sharp edge too: weigh both sides over one pixel.
+    float over = sea - sqrt(max(dot(o, o) - mid * mid, 0.0));
+    meets = mid > 0.0 && over > 0.0;
+    float share = 0.5 + over / max(mid * uLens.w, 1e-6);
+    if (mid > 0.0 && mid < hit && share > 0.0 && share < 1.0)
+      return mix(look(color, hit, o, d, false, dither), look(color, hit, o, d, true, dither), share);
+  }
+  return look(color, hit, o, d, meets, dither);
+}
+
+void main() {
+  ivec2 at = ivec2(gl_FragCoord.xy);
+  vec4 scene = texelFetch(uScene, at, 0); // a: share of the pixel covered by surfaces
+  float depth = texelFetch(uSceneDepth, at, 0).r;
+  vec2 ndc = vUv * 2.0 - 1.0 - uLens.xy;
+  vec3 ray = uFwd.xyz + uRight.xyz * ndc.x * uRight.w + uUp.xyz * ndc.y * uUp.w;
+  float stretch = length(ray);
+  vec3 d = ray / stretch;
+  float dither = interleaved(gl_FragCoord.xy);
+  const float SKY = 0.99999;
+  if (scene.a < 0.01) {
+    oColor = lookPast(vec3(0.0), NONE, uCam.xyz, d, dither);
+    return;
+  }
+  vec4 past = vec4(0.0);
+  if (scene.a < 0.99) {
+    // An outline against open space or water: both sides count, each with its share.
+    for (int i = 0; i < 9; i++) depth = min(depth, texelFetch(uSceneDepth, clamp(at + ivec2(i % 3 - 1, i / 3 - 1), ivec2(0), ivec2(uDepth.zw) - 1), 0).r);
+    past = lookPast(vec3(0.0), NONE, uCam.xyz, d, dither);
+  }
+  vec4 near = lookPast(scene.rgb / scene.a, depth >= SKY ? NONE : decodeDepth(depth) * stretch, uCam.xyz, d, dither);
+  oColor = vec4(mix(past.rgb, near.rgb, scene.a < 0.99 ? scene.a : 1.0), scene.a < 0.5 ? past.a : near.a);
 }

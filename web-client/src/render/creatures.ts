@@ -105,6 +105,10 @@ export class Creatures {
     gl.bindVertexArray(null)
   }
 
+  close(): void {
+    this.factory.close()
+  }
+
   /** Meshes still being built for the current picture. */
   get pending(): number {
     return this.factory.pending

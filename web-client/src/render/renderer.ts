@@ -2,6 +2,7 @@
 import { cellGrid } from '../geo/icosphere'
 import { clamp, cross, dot, scale, smoothstep, sub, unit, type V3 } from '../geo/vec'
 import { poseOf, projection, TAN_HALF_FOV, type View } from '../camera/view'
+import type { Creature } from '../model/types'
 import type { WorldModel } from '../model/world'
 import { Creatures, pigmentOf } from './creatures'
 import { FieldMaps } from './fields'
@@ -10,7 +11,9 @@ import { Ground } from './ground'
 import { Meter } from './meter'
 import { noiseTexture } from './noise'
 import { starColor } from './spectrum'
+import { type LifeTint, lifeTint } from './tint'
 import { daylightAt, whiteBalance } from './water'
+import { wavesAt } from './waves'
 
 const FAR_M = 1200
 /** Depth resolves about 1 / DEPTH_SCALE metres near the eye. */
@@ -18,11 +21,13 @@ const DEPTH_SCALE = 1000
 const SHADOW_SIZE = 1536
 const BLOOM_LEVELS = 5
 const PARTICLES = 1400
-const FRAME_FLOATS = 32 + 17 * 4
+const FRAME_FLOATS = 32 + 15 * 4
 /** Atmosphere and cloud heights are not streamed; these keep Earth-like optical depths at this scale. */
 const AIR_SCALE_M = 2.4
 const HAZE_SCALE_M = 1.0
 const CLOUD_HEIGHT_M = 4.6
+/** Drift of the caustic pattern per simulated second. */
+const CAUSTIC_RATE = 0.06
 
 export interface Settings {
   /** Illustrative fine texture on top of streamed fields. */
@@ -39,6 +44,12 @@ export interface FrameInfo {
   subsolar: V3
   /** Seconds of simulated time at the playhead. */
   seconds: number
+  /** Every counted organism by cell, or null before the first count. */
+  counted: CountedLife | null
+}
+
+export interface CountedLife {
+  cells: Map<number, { cell: number; creatures: Creature[] }>
 }
 
 /** `sim-life/src/mechanics.rs::DT`. */
@@ -77,7 +88,10 @@ export class Renderer {
   private buffers: Buffers | null = null
   private fieldsTick = -1
   private fieldsAt = 0
-  private medianPigment = 660
+  private tintOf: { counted: CountedLife; starK: number; tint: LifeTint } | null = null
+  /** Way of the water past the eye, in particle boxes, and where both last stood. */
+  private readonly shift: V3 = [0, 0, 0]
+  private before: { eye: V3; seconds: number } | null = null
   private readonly meter: Meter
   /** Logarithm of the exposure in use close up. */
   private exposure = NaN
@@ -126,6 +140,11 @@ export class Renderer {
     gl.enableVertexAttribArray(0)
     gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0)
     gl.bindVertexArray(null)
+  }
+
+  /** Let go of the workers. The browser has already freed everything on a lost device. */
+  close(): void {
+    this.creatures.close()
   }
 
   /** The exposure still has to follow the last reading; also collects that reading. */
@@ -199,8 +218,9 @@ export class Renderer {
     const planet = world.planet.newest
     const { surface, geology, weather } = world
     if (!planet || !surface || !geology || !weather || !world.scale) return
-    if (this.fieldsTick !== planet.tick && (this.fieldsTick < 0 || now - this.fieldsAt > 1500)) {
-      this.fields.update(planet, geology, weather)
+    const tinted = this.tintFor(info.counted, planet.starK)
+    if (tinted || (this.fieldsTick !== planet.tick && (this.fieldsTick < 0 || now - this.fieldsAt > 1500))) {
+      this.fields.update(planet, geology, weather, this.tintOf?.tint ?? null, surface.radiusM + CLOUD_HEIGHT_M)
       this.fieldsTick = planet.tick
       this.fieldsAt = now
     }
@@ -209,7 +229,6 @@ export class Renderer {
     this.ground.update(surface, view.dir, view.distance)
     const span = world.life.sample()
     this.creatures.update(world, span, pose.focus, pose.eye, pose.forward, b.height / (2 * TAN_HALF_FOV), info.seaLevelM)
-    this.trackPigment(span?.to.creatures.values())
     const shadowRadius = clamp(view.distance * 0.9, 0.12, 3)
     const shadows = view.distance < 6 ? 1 : 0
     this.writeFrame(world, view, info, settings, b, pose, shadowRadius, shadows, now)
@@ -229,7 +248,7 @@ export class Renderer {
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, b.scene)
     gl.viewport(0, 0, b.width, b.height)
-    gl.clearColor(0, 0, 0, 1)
+    gl.clearColor(0, 0, 0, 0) // alpha counts how much of a pixel surfaces cover
     gl.clearDepth(1)
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT)
     gl.enable(gl.CULL_FACE)
@@ -265,10 +284,13 @@ export class Renderer {
     m.texture('uScene', 0, gl.TEXTURE_2D, b.resolved.texture)
       .texture('uSceneDepth', 1, gl.TEXTURE_2D, b.depth)
       .texture('uNoise', 2, gl.TEXTURE_3D, this.noise)
+    m.vec4s('uWaves[0]', wavesAt(info.seconds))
     this.fields.bind(m, 3)
     b.medium.bind()
     this.fill()
-    if (settings.texture && view.distance < 12) this.drawParticles(b, view, pose.eye)
+    const box = clamp(view.distance * 3.2, 0.12, 9)
+    this.carry(world, view, pose.eye, info.seconds, box)
+    if (settings.texture && view.distance < 12) this.drawParticles(b, view, box)
 
     b.lens.bind()
     programs.lens.use().texture('uSource', 0, gl.TEXTURE_2D, b.medium.texture)
@@ -295,11 +317,29 @@ export class Renderer {
     gl.blitFramebuffer(0, 0, b.width, b.height, 0, 0, b.width, b.height, mask, gl.NEAREST)
   }
 
-  private drawParticles(b: Buffers, view: View, eye: V3): void {
+  /**
+   * Carry the particles along: step by step, so neither a new current nor a new box size moves the
+   * whole cloud at once. Zooming scales it around the eye.
+   */
+  private carry(world: WorldModel, view: View, eye: V3, seconds: number, box: number): void {
+    const { before, shift } = this
+    const cell = world.surface?.smooth(view.dir).cell
+    const flow = world.planet.newest?.fields.currentMs
+    this.before = { eye, seconds }
+    if (!before || cell === undefined || !flow) return
+    const { east, north } = cellGrid().geo[cell]
+    const dt = clamp(seconds - before.seconds, 0, 10)
+    for (let d = 0; d < 3; d++) {
+      const current = east[d] * flow[2 * cell] + north[d] * flow[2 * cell + 1]
+      shift[d] += (current * dt - (eye[d] - before.eye[d])) / box
+      shift[d] -= Math.floor(shift[d])
+    }
+  }
+
+  private drawParticles(b: Buffers, view: View, box: number): void {
     const { gl } = this
-    const box = clamp(view.distance * 3.2, 0.12, 9)
     const p = this.programs.snow.use()
-    p.vec3('uBox', eye.map((v) => ((v % box) + box) % box))
+    p.vec3('uShift', this.shift)
     p.vec2('uCloudSize', box, clamp(view.distance * 0.0011, 0.00006, 0.0011))
     // Test against the scene without writing: the depth texture is attached to `resolved`.
     gl.bindFramebuffer(gl.FRAMEBUFFER, b.medium.frame)
@@ -340,10 +380,11 @@ export class Renderer {
     gl.disable(gl.BLEND)
   }
 
-  private trackPigment(creatures: Iterable<{ pigmentNm: number }> | undefined): void {
-    if (!creatures) return
-    const all = Array.from(creatures, (c) => c.pigmentNm).sort((a, b) => a - b)
-    if (all.length > 0) this.medianPigment = all[all.length >> 1]
+  /** Returns whether the tint has changed. */
+  private tintFor(counted: CountedLife | null, starK: number): boolean {
+    if (!counted || (this.tintOf?.counted === counted && this.tintOf.starK === starK)) return false
+    this.tintOf = { counted, starK, tint: lifeTint(counted.cells.values(), (nm) => pigmentOf(nm, starK)) }
+    return true
   }
 
   /** Light reaching the focus, for exposure and for the automatic lamp. */
@@ -415,11 +456,10 @@ export class Renderer {
     put(8, R, info.seaLevelM, planet.tauDust, planet.tauSulfate)
     put(9, haze, AIR_SCALE_M, HAZE_SCALE_M, R + CLOUD_HEIGHT_M)
     put(10, ...wind, weather.waveHeightM[cell])
-    put(11, ...current, info.seconds)
+    put(11, ...current, (info.seconds * CAUSTIC_RATE) % 10)
     put(12, ...sub(pose.focus, pose.eye), view.distance)
     put(13, lamp, shadows, settings.texture ? 1 : 0, aperture)
-    put(14, ...pigmentOf(this.medianPigment, planet.starK), 0)
-    put(15, ...whiteBalance(this.lampOn ? [1, 1, 1] : daylightAt(light.depth), 0.55 * close), 0)
+    put(14, ...whiteBalance(this.lampOn ? [1, 1, 1] : daylightAt(light.depth), 0.55 * close), 0)
     const { gl } = this
     gl.bindBuffer(gl.UNIFORM_BUFFER, this.frameBlock)
     gl.bufferSubData(gl.UNIFORM_BUFFER, 0, f)

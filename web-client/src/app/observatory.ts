@@ -1,17 +1,19 @@
 /** The running page: streams feed the model, the navigator picks the view, the renderer draws it. */
-import { metresPerPixel, poseOf, screenRay, toScreen, type View } from '../camera/view'
+import { type Frame, inFrame, onScreen, pickBall, pickGround } from '../camera/pick'
+import { metresPerPixel, poseOf, type View } from '../camera/view'
 import { focusHeight, naturalTilt, Navigator, type Terrain } from '../camera/navigator'
 import { formatLength } from '../camera/scale'
 import { CELLS, cellGrid, nearestCell } from '../geo/icosphere'
-import { add, dot, length, lerp, scale, sub, unit, type V3 } from '../geo/vec'
+import { dot, length, lerp, sub, type V3 } from '../geo/vec'
 import { bodyLength } from '../hud/diagram'
 import { Hud, type Place } from '../hud/hud'
 import { adaptV2 } from '../model/adapter_v2'
 import type { Creature } from '../model/types'
 import { nodesAt, placeBody, WorldModel } from '../model/world'
-import { worlds } from '../net/api'
+import { WorldClock } from '../net/clock'
 import { type Census, type CellCensus, cellRange, heightAboveBed, PAGE, planKey, rankScenes, servedAround, takeCensus } from '../net/census'
 import { PacketStream } from '../net/stream'
+import type { Placed } from '../render/creatures'
 import { Renderer, SECONDS_PER_TICK, type Settings } from '../render/renderer'
 import { Channel, type Packet } from '../wire/gns3'
 import { attachControls } from './controls'
@@ -35,7 +37,8 @@ const AFLOAT_M = 0.1
 export class Observatory {
   readonly world: WorldModel
   readonly hud: Hud
-  readonly renderer: Renderer
+  renderer: Renderer
+  readonly clock: WorldClock
   census: Census | null = null
   /** The most rewarding cells for a visit, best first. */
   scenes: CellCensus[] = []
@@ -43,7 +46,6 @@ export class Observatory {
   selected: bigint | null = null
   /** Pictures drawn since the page opened. */
   frames = 0
-  private name = ''
   private readonly canvas: HTMLCanvasElement
   private readonly options: Options
   private readonly settings: Settings
@@ -65,6 +67,10 @@ export class Observatory {
   /** The last place asked for has been drawn at least once. */
   private shown = false
   private lastPlayhead = -1
+  /** Tick of the picture on screen. */
+  private drawnTick = 0
+  /** The browser has taken the graphics device away. */
+  private lost = false
   private lastHudAt = 0
   private frameMs = 16
   private sharpness = 1
@@ -77,6 +83,18 @@ export class Observatory {
     this.options = options
     this.world = new WorldModel(options.world)
     this.renderer = new Renderer(canvas)
+    this.clock = new WorldClock(options.world, () => this.follow())
+    canvas.addEventListener('webglcontextlost', (e) => {
+      // Without this the browser never gives the device back.
+      e.preventDefault()
+      this.lost = true
+    })
+    canvas.addEventListener('webglcontextrestored', () => {
+      this.renderer.close()
+      this.renderer = new Renderer(canvas)
+      this.lost = false
+      this.wake()
+    })
     this.settings = { texture: options.texture, lamp: 'auto', depthOfField: true, pixelRatio: options.pixelRatio ?? 1 }
     const { world } = this
     this.terrain = {
@@ -118,10 +136,27 @@ export class Observatory {
   }
 
   start(): void {
-    for (const channel of [Channel.Orbital, Channel.Geology, Channel.Weather]) this.open(channel, CELLS)
+    this.watchGlobe()
     void this.count()
-    void worlds().then((list) => { this.name = list.find((w) => w.id === this.world.id)?.name ?? '' }, () => undefined)
+    this.clock.start()
     requestAnimationFrame(this.step)
+  }
+
+  private watchGlobe(): void {
+    for (const channel of [Channel.Orbital, Channel.Geology, Channel.Weather]) this.open(channel, CELLS)
+  }
+
+  /** The server has said which worlds it has: do not knock at one that is not there. */
+  private follow(): void {
+    if (this.clock.missing) {
+      for (const s of this.streams.values()) s.close()
+      this.streams.clear()
+      this.aimedCell = -1
+    } else if (this.streams.size === 0) {
+      this.watchGlobe()
+      void this.count()
+    }
+    this.wake()
   }
 
   wake(): void {
@@ -163,7 +198,7 @@ export class Observatory {
 
   /** One pass over all organisms: the population, and where the bodies worth seeing are. */
   private async count(): Promise<void> {
-    if (this.counting) return
+    if (this.counting || this.clock.missing) return
     this.counting = true
     try {
       this.census = await takeCensus(this.world.id)
@@ -369,50 +404,20 @@ export class Observatory {
 
   // --- picking ------------------------------------------------------------------------------
 
-  private groundAt(x: number, y: number): V3 | null {
-    const nav = this.nav
-    if (!nav) return null
-    const v = nav.view
-    const pose = poseOf(v, this.world.radiusM)
-    const ray = screenRay(pose, v.shift, x, y, this.canvas.clientWidth, this.canvas.clientHeight)
-    const b = dot(pose.eye, ray)
-    const c2 = dot(pose.eye, pose.eye)
-    let height = this.terrain.ground(unit(add(pose.eye, scale(ray, v.distance))))
-    let hit: V3 | null = null
-    for (let i = 0; i < 6; i++) {
-      const r = this.world.radiusM + height
-      const h = b * b - c2 + r * r
-      if (h < 0) return hit
-      const t = -b - Math.sqrt(h)
-      if (t <= 0) return hit
-      hit = unit(add(pose.eye, scale(ray, t)))
-      height = this.terrain.ground(hit)
-    }
-    return hit
+  /** The picture on screen, for everything that relates points of it to the world. */
+  private get frame(): Frame | null {
+    const { nav, canvas } = this
+    return nav && { view: nav.view, radiusM: this.world.radiusM, width: canvas.clientWidth, height: canvas.clientHeight }
   }
 
-  private creatureAt(x: number, y: number): { creature: Creature; radius: number } | null {
-    const nav = this.nav
-    if (!nav) return null
-    const pose = poseOf(nav.view, this.world.radiusM)
-    const w = this.canvas.clientWidth
-    const h = this.canvas.clientHeight
-    let best: { creature: Creature; radius: number } | null = null
-    let near = Infinity
-    for (const p of this.renderer.creatures.placed) {
-      const s = toScreen(pose, nav.view.shift, p.centre, w, h)
-      if (s.depth <= 0) continue
-      const radius = p.radius / metresPerPixel(s.depth, h)
-      if (radius < 1.5) continue
-      const reach = Math.max(radius * 0.8, 9)
-      const off = Math.hypot(s.x - x, s.y - y)
-      const score = off / reach + 0.15 * (s.depth / nav.view.distance)
-      if (off < reach && score < near) {
-        near = score
-        best = { creature: p.creature, radius: p.radius }
-      }
-    }
-    return best
+  private groundAt(x: number, y: number): V3 | null {
+    const { frame } = this
+    return frame && pickGround(frame, this.terrain.ground, x, y)
+  }
+
+  private creatureAt(x: number, y: number): Placed | null {
+    const { frame } = this
+    return frame && pickBall(frame, this.renderer.creatures.placed, x, y)
   }
 
   private click(x: number, y: number): void {
@@ -452,7 +457,7 @@ export class Observatory {
    */
   get settled(): boolean {
     const { nav, renderer, world } = this
-    if (!world.ready || !nav || !nav.arrived || !this.shown || this.arriving) return false
+    if (this.lost || !world.ready || !nav || !nav.arrived || !this.shown || this.arriving) return false
     if (nav.view.distance <= CELL_VIEW_M && (world.life.newest === null || this.newWindow)) return false
     return (nav.view.distance > CELL_VIEW_M || renderer.creatures.complete) && renderer.exposed
   }
@@ -466,16 +471,20 @@ export class Observatory {
     const { world } = this
     world.planet.advance(now)
     const playhead = world.life.advance(now)
-    if (!world.ready) {
-      this.showWaiting()
+    if (this.lost) {
+      this.hud.setNotice('The graphics device was reset. Waiting for the browser to give it back; reload the page if this stays.')
+      return
+    }
+    if (!world.ready || this.clock.missing) {
+      this.showWaiting(now)
       return
     }
     if (!this.nav) {
       const planet = world.planet.newest
       if (!planet) return
       this.nav = new Navigator(this.terrain, daySide(planet, this.subsolar()))
-      this.hud.setNotice(null)
     }
+    this.hud.setNotice(null)
     if (this.census && this.scenes.length === 0) this.rank()
     if (now - this.lastCensusAt > CENSUS_EVERY_MS && this.census) void this.count()
     if (!this.census && this.countFault && now - this.lastCensusAt > CENSUS_EVERY_MS) void this.count()
@@ -487,20 +496,27 @@ export class Observatory {
     // While more bodies are being meshed, show the finished ones at a relaxed pace.
     const arrivals = arrived && (pending === 0 || now - this.lastDrawAt > 500)
     const fresh = moving || this.awake || arrivals || renderer.adapting
-    this.track(now, moving)
-    if (!fresh && this.drawnRatio === this.fullRatio) return
+    if (!fresh && this.drawnRatio === this.fullRatio) {
+      this.track(now, moving)
+      return
+    }
     this.awake = false
     this.lastPlayhead = playhead
     const view = nav.update(now)
     if (view.distance < CELL_VIEW_M) this.aim(nearestCell(view.dir))
     this.chooseRatio(now, moving)
-    renderer.render(world, view, { seaLevelM: this.seaLevel(), subsolar: this.subsolar(), seconds: playhead * SECONDS_PER_TICK }, this.settings, now)
+    const close = view.distance < CELL_VIEW_M && world.life.newest !== null
+    this.drawnTick = close ? playhead : world.planet.tick
+    renderer.render(world, view, {
+      seaLevelM: this.seaLevel(), subsolar: this.subsolar(), seconds: this.drawnTick * SECONDS_PER_TICK, counted: this.census,
+    }, this.settings, now)
     this.frames++
     this.shown = true
     this.drawnRatio = this.settings.pixelRatio
     hud.setScale(view.distance, this.canvas.clientHeight)
     hud.setLamp(renderer.lampOn)
     this.mark(view)
+    this.track(now, moving)
   }
 
   /** Lower the resolution while things move on a slow machine; draw still pictures in full. */
@@ -515,9 +531,20 @@ export class Observatory {
     this.settings.pixelRatio = this.fullRatio * Math.ceil(this.sharpness * 5) / 5
   }
 
-  private showWaiting(): void {
-    const { world } = this
-    const refused = [...this.streams.values()].find((s) => s.state === 'refused')
+  private showWaiting(now: number): void {
+    const { world, clock } = this
+    this.trackLink(now)
+    if (clock.missing) {
+      const known = clock.heads?.map((h) => `World ${h.id}: ${h.name}`) ?? []
+      this.hud.setNotice(`World ${world.id} does not exist on this server.`, known)
+      return
+    }
+    const streams = [...this.streams.values()]
+    if (clock.failures > 1 && streams.every((s) => s.state === 'lost')) {
+      this.hud.setNotice('Cannot reach the world server. Trying again.')
+      return
+    }
+    const refused = streams.find((s) => s.state === 'refused')
     if (refused) {
       this.hud.setNotice(`The stream could not be read: ${refused.fault}`)
       return
@@ -530,6 +557,32 @@ export class Observatory {
     ])
   }
 
+  private trackLink(now: number): void {
+    const states = [...this.streams.values()]
+    const worst = states.find((s) => s.state === 'refused') ?? states.find((s) => s.state === 'lost')
+      ?? states.find((s) => s.state === 'connecting')
+    const { planet, life } = this.world
+    const received = Math.max(planet.newest?.tick ?? 0, life.newest?.tick ?? 0)
+    this.hud.setLink({
+      state: worst?.state ?? 'live',
+      fault: worst?.fault ?? null,
+      missing: this.clock.missing,
+      met: received > 0,
+      age: (now - this.lastFrameAt) / 1000,
+      ticksPerSecond: this.clock.ticksPerSecond,
+      behind: Math.max(received, this.clock.tickAt(now) ?? 0) - this.drawnTick,
+    })
+  }
+
+  /** Anchored flora in `cell`, or everywhere, from the newest frame that lists it. */
+  private floraIn(cell: number | null): number | null {
+    const live = this.world.life.newest?.flora
+    if (live) return cell === null ? live.length : live.filter((f) => f.cell === cell).length
+    const counted = this.census?.flora
+    if (!counted) return null
+    return cell === null ? [...counted.values()].reduce((a, b) => a + b, 0) : counted.get(cell) ?? 0
+  }
+
   /** Readings and labels, a few times a second. */
   private track(now: number, moving: boolean): void {
     if (now - this.lastHudAt < (moving ? 100 : 250)) return
@@ -537,21 +590,13 @@ export class Observatory {
     const { world, nav, hud } = this
     const planet = world.planet.newest
     if (!planet || !nav) return
-    const states = [...this.streams.values()]
-    const worst = states.find((s) => s.state === 'refused') ?? states.find((s) => s.state === 'lost')
-      ?? states.find((s) => s.state === 'connecting')
+    this.trackLink(now)
     hud.setWorld({
-      name: this.name,
-      tick: Math.max(planet.tick, world.life.newest?.tick ?? 0),
+      name: this.clock.name,
+      tick: Math.floor(this.drawnTick),
       population: this.census?.population ?? null,
       censusTick: this.census?.tick ?? 0,
       seaLevelM: planet.seaLevelM,
-      link: {
-        state: worst?.state ?? 'live',
-        age: (now - this.lastFrameAt) / 1000,
-        ticksPerSecond: world.planet.ticksPerSecond,
-        fault: worst?.fault ?? null,
-      },
     })
     const f = planet.fields
     const cell = nearestCell(nav.view.dir)
@@ -567,6 +612,7 @@ export class Observatory {
         currentMs: pair(f.currentMs),
         creatures: this.census ? this.census.cells.get(cell)?.creatures.length ?? 0 : null,
       } : null,
+      flora: this.floraIn(close ? cell : null),
     })
     if (this.selected !== null) this.trackSelected()
     if (this.hoverAt) {
@@ -586,11 +632,8 @@ export class Observatory {
   /** Whether the body of `id` was drawn in the last picture, with its middle inside the frame. */
   shows(id: bigint): boolean {
     const p = this.renderer.creatures.placed.find((q) => q.creature.id === id)
-    if (!p?.mesh || !this.nav) return false
-    const w = this.canvas.clientWidth
-    const h = this.canvas.clientHeight
-    const s = toScreen(poseOf(this.nav.view, this.world.radiusM), this.nav.view.shift, p.centre, w, h)
-    return s.depth > 0 && s.x > 0 && s.x < w && s.y > 0 && s.y < h
+    if (!p?.mesh || !this.frame) return false
+    return inFrame(this.frame, p.centre)
   }
 
   /** Scenes whose organisms live on the bed, best first. */
@@ -618,13 +661,12 @@ export class Observatory {
     const h = this.canvas.clientHeight
     const point = this.selected === null ? null : this.centreOf(this.selected)
     const c = this.selected === null ? null : this.find(this.selected)
-    if (!point || !c) {
+    if (!point || !c || !this.frame) {
       this.hud.setMark(null, h)
       return
     }
-    const pose = poseOf(view, this.world.radiusM)
-    const s = toScreen(pose, view.shift, point, this.canvas.clientWidth, h)
-    if (s.depth <= 0 || length(sub(point, pose.eye)) > 60) {
+    const s = onScreen(this.frame, point)
+    if (s.depth <= 0 || length(sub(point, poseOf(view, this.world.radiusM).eye)) > 60) {
       this.hud.setMark(null, h)
       return
     }

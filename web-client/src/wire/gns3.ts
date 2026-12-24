@@ -235,6 +235,18 @@ export interface Packet<B extends PacketBody = PacketBody> {
   body: B
 }
 
+/** Limits of `protocol/src/wire.rs`. */
+const MAX_CELLS = 4096
+const MAX_MACRO_ORGS = 512
+const MAX_FLORA = 1024
+const MAX_PROPS = 512
+
+const cellCount = (r: Reader): number => {
+  const n = r.u32()
+  if (n > MAX_CELLS) throw new WireError('cell limit')
+  return n
+}
+
 const vec3 = (r: Reader): Vec3 => [r.f32(), r.f32(), r.f32()]
 const floats = (r: Reader, n: number): number[] => r.many(n, () => r.f32())
 const bytes = (r: Reader, n: number): number[] => r.many(n, () => r.u8())
@@ -278,7 +290,7 @@ function orbital(r: Reader): OrbitalBody {
         nutrient_accel: r.u32(),
       }
     : null
-  const cells = r.many(r.u32(), (): OrbitalCell => ({
+  const cells = r.many(cellCount(r), (): OrbitalCell => ({
     cell: r.u16(),
     temp_ck: r.i16(),
     elev_mm: r.i32(),
@@ -335,6 +347,7 @@ function macro(r: Reader): MacroBody {
   const nOrganisms = r.u16()
   const nFlora = r.u16()
   const nProps = r.u16()
+  if (nOrganisms > MAX_MACRO_ORGS || nFlora > MAX_FLORA || nProps > MAX_PROPS) throw new WireError('macro limit')
   return {
     channel: Channel.Macro,
     organisms: r.many(nOrganisms, () => organism(r)),
@@ -364,7 +377,7 @@ function geology(r: Reader): GeologyBody {
     crater_diam_m: r.f32(),
     shockwave_r_m: r.f32(),
     tsunami_amp_m: r.f32(),
-    cells: r.many(r.u32(), (): GeologyCell => ({
+    cells: r.many(cellCount(r), (): GeologyCell => ({
       cell: r.u16(),
       elev_mm: r.i32(),
       plate_id: r.u8(),
@@ -382,7 +395,7 @@ function geology(r: Reader): GeologyBody {
 function weather(r: Reader): WeatherBody {
   return {
     channel: Channel.Weather,
-    cells: r.many(r.u32(), (): WeatherCell => ({
+    cells: r.many(cellCount(r), (): WeatherCell => ({
       cell: r.u16(),
       precip_mm_h: r.f32(),
       snow_frac_q: r.u8(),

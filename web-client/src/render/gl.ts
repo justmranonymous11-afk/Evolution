@@ -51,6 +51,7 @@ export class Program {
   vec3(name: string, v: ArrayLike<number>): this { this.gl.uniform3f(this.at(name), v[0], v[1], v[2]); return this }
   vec3s(name: string, v: Float32Array): this { this.gl.uniform3fv(this.at(name), v); return this }
   vec4(name: string, x: number, y: number, z: number, w: number): this { this.gl.uniform4f(this.at(name), x, y, z, w); return this }
+  vec4s(name: string, v: Float32Array): this { this.gl.uniform4fv(this.at(name), v); return this }
   mat3(name: string, m: Float32Array): this { this.gl.uniformMatrix3fv(this.at(name), false, m); return this }
 
   texture(name: string, unit: number, target: number, texture: WebGLTexture | null): this {

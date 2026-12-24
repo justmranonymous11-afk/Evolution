@@ -37,10 +37,13 @@ export function carryHeading(from: V3, heading: number, to: V3): number {
 }
 
 export class Navigator {
+  /** The view as drawn, after the ground has held the eye up. Picking and labels must use this one. */
   view: View
   /** How often a hand has moved the view. */
   touches = 0
   private goal: View
+  /** On its way to `goal`, before the ground is taken into account. */
+  private free: View
   private lift = 0.01
   /** Tilt added by hand or by a flight on top of `naturalTilt`. */
   private lean = 0
@@ -54,12 +57,13 @@ export class Navigator {
   constructor(terrain: Terrain, start: View) {
     this.terrain = terrain
     this.view = start
+    this.free = start
     this.goal = { ...start }
     this.adopt(start)
   }
 
   get moving(): boolean {
-    const { view: v, goal: g } = this
+    const { free: v, goal: g } = this
     return this.snap || this.flight !== null || Math.hypot(...sub(v.dir, g.dir)) * this.terrain.radiusM > 2e-4 * v.distance
       || Math.abs(Math.log(v.distance / g.distance)) > 2e-4 || Math.abs(v.height - g.height) > 2e-4 * v.distance
       || Math.abs(turn(v.heading - g.heading)) > 2e-4 || Math.abs(v.tilt - g.tilt) > 2e-4
@@ -68,7 +72,7 @@ export class Navigator {
 
   /** At its goal to within a hundredth of the picture; a body that is followed may keep moving. */
   get arrived(): boolean {
-    const { view: v, goal: g } = this
+    const { free: v, goal: g } = this
     return !this.snap && this.flight === null && Math.hypot(...sub(v.dir, g.dir)) * this.terrain.radiusM < 0.01 * v.distance
       && Math.abs(v.height - g.height) < 0.01 * v.distance && Math.abs(Math.log(v.distance / g.distance)) < 0.01
       && Math.abs(turn(v.heading - g.heading)) < 0.01 && Math.abs(v.tilt - g.tilt) < 0.01
@@ -95,6 +99,7 @@ export class Navigator {
   jumpTo(to: View, target: (() => V3 | null) | null = null): void {
     this.flight = null
     this.view = to
+    this.free = to
     this.goal = { ...to }
     this.target = target
     this.snap = true
@@ -144,8 +149,12 @@ export class Navigator {
     this.takeOver()
     const g = this.goal
     g.heading += dHeading
+    const natural = naturalTilt(g.distance)
     const top = lerp(MAX_TILT, 1.35, smoothstep(Math.log(2), Math.log(60), Math.log(g.distance)))
-    this.lean = clamp(naturalTilt(g.distance) + this.lean + dTilt, 0, top) - naturalTilt(g.distance)
+    // Where the ground holds the eye up, the way back starts from what is seen.
+    const held = dTilt < 0 && this.view.tilt < this.free.tilt
+    const from = held ? Math.min(natural + this.lean, this.view.tilt) : natural + this.lean
+    this.lean = clamp(from + dTilt, 0, top) - natural
   }
 
   /** Multiply the distance by `factor`, holding the ground point `at` in place when given. */
@@ -180,18 +189,18 @@ export class Navigator {
         path.to.dir = g.dir
         path.to.height = g.height
       }
-      this.view = path.at(now - start)
+      this.free = path.at(now - start)
       if (now - start >= path.durationMs) this.flight = null
     } else {
       g.tilt = clamp(naturalTilt(g.distance) + this.lean, 0, MAX_TILT)
       if (!point) g.height = focusHeight(this.terrain, g.dir, g.distance, this.lift)
       if (this.snap || !this.moving) {
-        this.view = { ...g }
+        this.free = { ...g }
         this.snap = false
       } else {
         const k = 1 - Math.exp(-dt / SETTLE_S)
-        const v = this.view
-        this.view = {
+        const v = this.free
+        this.free = {
           dir: slerpDir(v.dir, g.dir, k),
           height: lerp(v.height, g.height, k),
           distance: Math.exp(lerp(Math.log(v.distance), Math.log(g.distance), k)),
@@ -201,6 +210,7 @@ export class Navigator {
         }
       }
     }
-    return clearGround(this.view, radiusM, (d) => this.terrain.ground(d))
+    this.view = clearGround(this.free, radiusM, (d) => this.terrain.ground(d))
+    return this.view
   }
 }

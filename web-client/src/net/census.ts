@@ -23,6 +23,8 @@ export interface Census {
   tick: number
   population: number
   cells: Map<number, CellCensus>
+  /** Anchored flora per cell. */
+  flora: Map<number, number>
 }
 
 /** Pages asked for at a time. */
@@ -31,6 +33,8 @@ const AT_ONCE = 6
 export async function takeCensus(world: number): Promise<Census> {
   const seen = new Set<bigint>()
   const cells = new Map<number, CellCensus>()
+  // Every frame lists all anchored flora, whichever organisms it holds.
+  const anchors = new Map<number, number>()
   let tick = 0
   for (let start = 0; ; start += AT_ONCE * PAGE) {
     const pages = await Promise.all(Array.from({ length: AT_ONCE }, async (_, k) => {
@@ -41,6 +45,7 @@ export async function takeCensus(world: number): Promise<Census> {
     }))
     for (const { from, state } of pages) {
       tick = Math.max(tick, state.tick)
+      for (const f of state.flora) anchors.set(f.id, f.cell)
       let i = 0
       for (const c of state.creatures.values()) {
         const entry = cells.get(c.cell) ?? { cell: c.cell, offset: from + i, creatures: [] }
@@ -53,7 +58,9 @@ export async function takeCensus(world: number): Promise<Census> {
     }
     if (pages.some((p) => p.state.creatures.size < PAGE)) break
   }
-  return { tick, population: seen.size, cells }
+  const flora = new Map<number, number>()
+  for (const cell of anchors.values()) flora.set(cell, (flora.get(cell) ?? 0) + 1)
+  return { tick, population: seen.size, cells, flora }
 }
 
 /** Branching pattern of a body: the parent list, which is the same for equal body plans. */

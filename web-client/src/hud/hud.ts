@@ -1,25 +1,18 @@
 /** The instrument panel around the picture. Holds no world state of its own. */
 import { formatLength, scaleBar } from '../camera/scale'
 import { MAX_DISTANCE, metresPerPixel, MIN_DISTANCE, TAN_HALF_FOV } from '../camera/view'
-import type { LinkState } from '../net/stream'
 import { clamp } from '../geo/vec'
 import { OrganismCard } from './card'
 import { count, find, make, Readings } from './dom'
-
-export interface LinkReading {
-  state: LinkState
-  /** Seconds since the newest frame. */
-  age: number
-  ticksPerSecond: number
-  fault: string | null
-}
+import { describeLink, type LinkReading } from './link'
 
 export interface WorldReading {
   name: string
+  /** Tick of the picture on screen. */
   tick: number
   population: number | null
+  /** Tick of the count behind `population`. */
   censusTick: number
-  link: LinkReading
   seaLevelM: number
 }
 
@@ -27,6 +20,8 @@ export interface HereReading {
   meanTemperatureK: number
   /** Set when the view is close enough to speak about one cell. */
   cell: { index: number; temperatureK: number; elevationM: number; windMs: number; currentMs: number; creatures: number | null } | null
+  /** Anchored flora in the cell, or on the planet from afar; null before the first count. */
+  flora: number | null
 }
 
 export interface Place {
@@ -89,16 +84,13 @@ export class Hud {
     this.world.set('World', r.name || null)
     this.world.set('Tick', count(r.tick))
     this.world.set('Population', r.population === null ? 'counting' : count(r.population))
+    this.world.set('Counted at tick', r.population === null ? null : count(r.censusTick))
     this.world.set('Sea level', `${r.seaLevelM >= 0 ? '+' : '\u2212'}${Math.abs(r.seaLevelM).toFixed(2)} m`)
-    const { state, age, ticksPerSecond: speed, fault } = r.link
-    const waiting = state === 'live' && age > 3
-    this.link.dataset.link = waiting ? 'waiting' : state
-    const text = {
-      connecting: 'Connecting',
-      lost: 'Connection lost, retrying',
-      refused: `Stream refused: ${fault}`,
-      live: waiting ? `Connected, last frame ${Math.round(age)} s ago` : `Live${speed > 0 ? `, ${speed < 10 ? speed.toFixed(1) : count(speed)} ticks/s` : ''}`,
-    }[state]
+  }
+
+  setLink(r: LinkReading): void {
+    const { lamp, text } = describeLink(r)
+    this.link.dataset.link = lamp
     if (this.linkText.textContent !== text) this.linkText.textContent = text
   }
 
@@ -111,6 +103,8 @@ export class Hud {
     this.here.set('Current', c && c.elevationM < 0 ? `${(100 * c.currentMs).toFixed(0)} cm/s` : null)
     this.here.set('Wind', c && c.elevationM >= 0 ? `${c.windMs.toFixed(1)} m/s` : null)
     this.here.set('Organisms in cell', c && c.creatures !== null ? count(c.creatures) : null)
+    // The stream gives anchors and sway but no size or shape, so there is nothing true to draw.
+    this.here.set('Anchored flora', h.flora ? `${count(h.flora)}, not drawn` : null)
   }
 
   /** Called every frame: the bar must match the picture at every zoom. */

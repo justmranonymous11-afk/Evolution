@@ -1,5 +1,7 @@
-// Cloud layer. The streamed optical depth of a cell fixes how much cloud there is: with
-// illustrative texture on, it is gathered into broken clouds of the same mean optical depth.
+// Cloud layer. The streamed optical depth of a cell fixes how much cloud it has. With illustrative
+// texture on, that amount is gathered into broken clouds finer than a cell, drawn out along the
+// streamed wind. `clouds.ts` holds the same pattern and finds, per cell, the level and gain that
+// keep the mean of the cell at the streamed value.
 float noiseAt(vec3 p, float tile, float foot, int channel) {
   return textureLod(uNoise, p / tile, max(log2(foot * 64.0 / tile), 0.0))[channel];
 }
@@ -8,26 +10,20 @@ float noiseAt(vec3 p, float tile, float foot, int channel) {
 float cloudTau(vec3 dir, vec3 wind, float foot) {
   float mean = textureLod(uField0, dir, 0.0).a;
   if (uLamp.z < 0.5) return mean;
+  vec3 shape = textureLod(uField6, dir, 0.0).xyz; // centre and spread of the lumps, gain
   vec3 p = dir * uAir.w;
-  // Drawn out along the streamed wind, and folded a little. Fades out as the wind drops, where
-  // its direction means nothing.
-  p -= wind * (dot(p, wind) / (dot(wind, wind) + 9.0)) * 0.35;
-  vec3 fold = vec3(noiseAt(p, 47.0, foot, 3), noiseAt(p.yzx + 9.0, 47.0, foot, 3), noiseAt(p.zxy + 23.0, 47.0, foot, 3)) - 0.5;
-  p += fold * 15.0;
-  float broad = noiseAt(p, 39.0, foot, 0);
-  float fine = noiseAt(p + fold.yzx * 4.0, 13.0, foot, 0);
-  float wisp = noiseAt(p, 5.3, foot, 1);
-  float n = smoothstep(0.16, 0.84, broad * 0.56 + fine * 0.30 + wisp * 0.14);
-  // n is close to uniform on 0-1, so the mean of 3 x^2 over the covered share is one.
-  float cover = min(0.14 + 0.50 * sqrt(mean), 1.0);
-  float x = sat((n - 1.0 + cover) / cover);
-  return mean / cover * 3.0 * x * x;
+  vec3 draw = wind * 1.2 / (2.0 + length(wind));
+  float broad = (noiseAt(p - draw, 8.0, foot, 0) + noiseAt(p, 8.0, foot, 0) + noiseAt(p + draw, 8.0, foot, 0)) / 3.0;
+  float wisp = (noiseAt(p + 0.35 * draw, 3.4, foot, 1) + noiseAt(p - 0.35 * draw, 3.4, foot, 1)) * 0.5;
+  float rank = 1.0 / (1.0 + exp(-1.7 * (broad * 0.72 + wisp * 0.28 - shape.x) / max(shape.y, 0.02)));
+  float cover = min(0.24 + 0.17 * mean, 1.0);
+  float x = max((rank - 1.0 + cover) / cover, 0.0);
+  return shape.z * mean * (0.2 + 0.8 * 2.0 * x / cover); // a thin even veil, and the clouds
 }
 
-// Reflectance of a non-absorbing scattering layer (two-stream, g = 0.85).
+// Reflectance of a non-absorbing cloud, Lacis and Hansen (1974), for optical depth along the path.
 float cloudReflect(float tau) {
-  float s = 0.15 * tau * 1.9;
-  return s / (1.0 + s);
+  return 0.13 * tau / (1.0 + 0.13 * tau);
 }
 
 float cloudShadow(vec3 dir, float r) {
@@ -37,5 +33,5 @@ float cloudShadow(vec3 dir, float r) {
   float t = -b + sqrt(b * b + uAir.w * uAir.w - r * r);
   vec3 q = normalize(dir * r + uSun.xyz * t);
   vec3 wind = textureLod(uField2, q, 0.0).xyz;
-  return 1.0 - 0.92 * cloudReflect(1.6 * cloudTau(q, wind, 0.25) / max(mu, 0.25));
+  return 1.0 - cloudReflect(cloudTau(q, wind, 0.25) / max(mu, 0.25));
 }

@@ -58,7 +58,12 @@ export class Timeline<T extends Keyed> {
     return this.states.at(-1) ?? null
   }
 
-  /** Measured world speed, ticks per wall second. */
+  /** Where the playhead is. */
+  get tick(): number {
+    return this.head
+  }
+
+  /** Speed at which frames arrive here, ticks per wall second: sets the pace of the playhead only. */
   get ticksPerSecond(): number {
     return this.rate
   }

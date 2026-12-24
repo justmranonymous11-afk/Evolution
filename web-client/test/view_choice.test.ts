@@ -3,10 +3,11 @@ import { differentPlans } from '../src/app/framing'
 import { cellGrid } from '../src/geo/icosphere'
 import type { V3 } from '../src/geo/vec'
 import { length, scale } from '../src/geo/vec'
-import { bodyDiagram, bodyLength, widestAxes } from '../src/hud/diagram'
+import { bodyDiagram, bodyLength, pie, widestAxes } from '../src/hud/diagram'
 import { heightAboveBed, rankScenes, sceneScore, servedAround, type CellCensus } from '../src/net/census'
 import { TISSUE_COUNT, type Creature } from '../src/model/types'
 import { exposureFor } from '../src/render/meter'
+import { cssColor, TISSUE_COLORS } from '../src/render/palette'
 import { whiteBalance, daylightAt } from '../src/render/water'
 
 const body = (id: number, parents: number[], cell = 0): Creature => {
@@ -113,6 +114,28 @@ describe('body diagram', () => {
     const y = [...bodyDiagram(c, 'red', 200, 100).matchAll(/cy="([\d.]+)"/g)].map((m) => Number(m[1]))
     expect(y[0]).toBeGreaterThan(y[1])
     expect(y[1]).toBeCloseTo(y[2], 6)
+  })
+
+  it('colours a node by all its tissues, the largest underneath', () => {
+    const c = body(1, [0])
+    c.tissue.set([0.58, 0, 0.29, 0, 0, 0.13, 0, 0])
+    const svg = bodyDiagram(c, 'rgb(1 2 3)', 200, 100)
+    const gut = cssColor(TISSUE_COLORS[2])
+    // Mostly photosynthetic, so the disc has the pigment colour and gut is a slice of a third.
+    expect(svg.match(/<circle[^>]*fill="([^"]+)"/)?.[1]).toBe('rgb(1 2 3)')
+    expect([...svg.matchAll(/<path[^>]*fill="([^"]+)"/g)].map((m) => m[1])).toEqual([gut, cssColor(TISSUE_COLORS[5])])
+  })
+
+  it('gives every slice of a pie its share of the disc', () => {
+    const svg = pie([0.58, 0.29, 0.13], ['a', 'b', 'c'], 50, 50, 10.5)
+    const arcs = [...svg.matchAll(/L([\d.]+) ([\d.]+)A10\.00 10\.00 0 [01] 1 ([\d.]+) ([\d.]+)Z/g)].map((m) => {
+      const turn = (x: number, y: number): number => (Math.atan2(x - 50, 50 - y) / (2 * Math.PI) + 1) % 1
+      return ((turn(Number(m[3]), Number(m[4])) - turn(Number(m[1]), Number(m[2]))) % 1 + 1) % 1
+    })
+    expect(arcs).toHaveLength(2)
+    expect(arcs[0]).toBeCloseTo(0.29, 2)
+    expect(arcs[1]).toBeCloseTo(0.13, 2)
+    expect(pie([1, 0], ['a', 'b'], 5, 5, 4)).not.toContain('<path')
   })
 
   it('draws every node and one limb per joint', () => {

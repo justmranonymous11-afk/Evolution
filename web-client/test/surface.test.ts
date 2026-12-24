@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { CELLS, cellGrid } from '../src/geo/icosphere'
-import { kernelWeights, Surface } from '../src/geo/surface'
+import { kernelWeights, OVERSHOOT_M, Surface } from '../src/geo/surface'
 import { add, dot, scale, unit, type V3 } from '../src/geo/vec'
 import { placeBody } from '../src/model/world'
 
@@ -24,6 +24,25 @@ describe('surface', () => {
     const flat = new Surface(80)
     flat.update(new Float64Array(CELLS).fill(-7))
     expect(flat.smooth(unit([0.3, -0.2, 0.7])).height).toBeCloseTo(-7, 9)
+  })
+
+  it('stays within the range of the cells around, also beside a lone peak', () => {
+    const peak = new Surface(80)
+    const e = new Float64Array(CELLS).fill(-9)
+    e[700] = 18
+    peak.update(e)
+    const { up, east, north } = cellGrid().body[700]
+    let lowest = 0
+    for (let k = 0; k < 400; k++) {
+      const r = 0.06 + 14 * Math.sqrt(k / 400)
+      const a = k * 2.399963
+      const dir = unit(add(up, add(scale(east, (r / 80) * Math.cos(a)), scale(north, (r / 80) * Math.sin(a)))))
+      const h = peak.smooth(dir).height
+      lowest = Math.min(lowest, h)
+      expect(h).toBeLessThanOrEqual(18 + OVERSHOOT_M)
+    }
+    expect(lowest).toBeGreaterThanOrEqual(-9 - OVERSHOOT_M)
+    expect(peak.smooth(up).height).toBeCloseTo(18, 6)
   })
 
   it('returns the normal of the surface it returns heights for', () => {
