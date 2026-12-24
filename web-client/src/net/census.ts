@@ -59,24 +59,31 @@ export async function takeCensus(world: number): Promise<Census> {
 /** Branching pattern of a body: the parent list, which is the same for equal body plans. */
 export const planKey = (c: Creature): string => c.parents.join(',')
 
+/** Bodies this close together fit in one picture, metres. */
+export const PATCH_M = 0.2
+
 /**
- * How much there is to see in a cell: many-node bodies, different body plans, and light.
- * Uses only streamed values, so a different world picks a different cell. `slope` is the tangent of
- * the bed angle there: level ground lets the eye look past the bodies into open water.
+ * How much there is to see in the liveliest patch of a cell: many-node bodies, different body plans,
+ * and light. Uses only streamed values, so a different world picks a different cell. `slope` is the
+ * tangent of the bed angle there: level ground lets the eye look past the bodies into open water.
  */
 export function sceneScore(c: CellCensus, elevationM: number, seaLevelM: number, subsolar: V3, slope = 0): number {
   const depth = seaLevelM - elevationM
   if (depth < 0.3) return 0
-  const plans = new Set<string>()
-  let bodies = 0
-  for (const k of c.creatures) {
-    const nodes = k.parents.length
-    if (nodes < 6) continue
-    plans.add(planKey(k))
-    bodies += Math.min(nodes, 24) / 12
+  const large = c.creatures.filter((k) => k.parents.length >= 6)
+  let patch = 0
+  for (const at of large) {
+    const plans = new Set<string>()
+    let bodies = 0
+    for (const k of large) {
+      if (Math.hypot(k.nodes[0] - at.nodes[0], k.nodes[1] - at.nodes[1], k.nodes[2] - at.nodes[2]) > PATCH_M) continue
+      plans.add(planKey(k))
+      bodies += Math.min(k.parents.length, 24) / 12
+    }
+    patch = Math.max(patch, Math.sqrt(bodies) * plans.size)
   }
   const sun = Math.max(0, dot(cellGrid().body[c.cell].up, subsolar))
-  return Math.sqrt(bodies) * plans.size * (0.05 + sun) * Math.exp(-depth / 12 - (slope / 0.3) ** 2)
+  return patch * (0.05 + sun) * Math.exp(-depth / 12 - (slope / 0.3) ** 2)
 }
 
 /** Median height of the lowest point of each body above the streamed bed, metres. */

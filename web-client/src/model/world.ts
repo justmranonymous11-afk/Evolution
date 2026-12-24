@@ -1,7 +1,7 @@
 /** Everything the client currently knows about one world, plus placement of life on its ground. */
 import { cellGrid } from '../geo/icosphere'
 import { Surface } from '../geo/surface'
-import { add, clamp, length, scale, type V3 } from '../geo/vec'
+import { add, clamp, dot, length, type Q4, qArc, qRotate, scale, smoothstep, sub, unit, type V3 } from '../geo/vec'
 import { Timeline } from './timeline'
 import type { Creature, GeologyState, LifeState, ModelUpdate, PlanetState, WeatherState, WorldScale } from './types'
 
@@ -69,7 +69,8 @@ export function placeInCell(surface: Surface, cell: number, x: number, y: number
   const rise = surface.radiusM + surface.bed(dir, cell).height - levelBed
   const column = seaLevelM - bed
   const share = column > 0 ? 1 - clamp((z - bed) / column, 0, 1) : 1
-  return add(plane, scale(f.up, rise * share))
+  // Along the local vertical, which keeps the body over the same point of the ground.
+  return add(plane, scale(dir, rise * share))
 }
 
 /** Node positions of a creature at `t` between two streamed states, still in its cell frame. */
@@ -95,15 +96,37 @@ export interface PlacedBody {
   radius: number
 }
 
+/**
+ * Between cells the drawn bed slopes while the simulation's is level. A body near the bed is turned
+ * as a whole with the slope under it, so it stands on the bed as it does in the simulation; its
+ * shape is unchanged. Swimming bodies keep their streamed attitude.
+ */
 export function placeBody(surface: Surface, cell: number, now: Float32Array, seaLevelM: number): PlacedBody {
-  const root = placeInCell(surface, cell, now[0], now[1], now[2], seaLevelM)
+  let root = placeInCell(surface, cell, now[0], now[1], now[2], seaLevelM)
+  const n = now.length / 4
+  let turned: Q4 | null = null
+  if (now[0] * now[0] + now[1] * now[1] > 1) {
+    const flat = surface.cellElevation(cell)
+    let low = Infinity
+    for (let i = 0; i < n; i++) low = Math.min(low, now[4 * i + 2] - now[4 * i + 3] - flat)
+    const share = 1 - smoothstep(0.05, 0.4, low)
+    if (share > 0) {
+      const { up, east, north } = cellGrid().body[cell]
+      const bed = surface.bed(unit(root), cell).normal
+      const lean = unit(add(up, scale(sub(bed, up), share)))
+      const height = now[2] - flat
+      root = add(root, scale(sub(lean, up), height))
+      turned = qArc([0, 0, 1], [dot(lean, east), dot(lean, north), dot(lean, up)])
+    }
+  }
   const nodes = new Float32Array(now.length)
   const mid: V3 = [0, 0, 0]
-  const n = now.length / 4
   for (let i = 0; i < n; i++) {
+    let rel: V3 = [now[4 * i] - now[0], now[4 * i + 1] - now[1], now[4 * i + 2] - now[2]]
+    if (turned) rel = qRotate(turned, rel)
     for (let d = 0; d < 3; d++) {
-      nodes[4 * i + d] = now[4 * i + d] - now[d]
-      mid[d] += nodes[4 * i + d] / n
+      nodes[4 * i + d] = rel[d]
+      mid[d] += rel[d] / n
     }
     nodes[4 * i + 3] = now[4 * i + 3]
   }

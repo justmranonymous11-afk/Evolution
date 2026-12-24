@@ -6,7 +6,7 @@ const WIDTH = 32
 const HEIGHT = 18
 /** Display-linear level given to the median, and the most the brightest parts may reach. */
 const MIDDLE = 0.20
-const BRIGHT = 0.52
+const BRIGHT = 0.46
 
 export class Meter {
   /** Exposure that suits the last picture read back; 0 before the first. */
@@ -76,5 +76,5 @@ export function exposureFor(luminance: Float32Array): number {
   const sorted = luminance.filter((v) => v > 0).sort()
   if (sorted.length === 0) return 0
   const at = (q: number): number => sorted[Math.floor(q * (sorted.length - 1))]
-  return clamp(Math.min(MIDDLE / at(0.5), BRIGHT / at(0.985)), 0.005, 60)
+  return clamp(Math.min(MIDDLE / at(0.5), BRIGHT / at(0.99)), 0.005, 60)
 }

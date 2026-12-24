@@ -1,6 +1,6 @@
 /** Chooses views from live data: which side of the planet, which patch of bed, which angle on a body. */
 import { TAN_HALF_FOV, type View } from '../camera/view'
-import { type CellCensus, planKey } from '../net/census'
+import { type CellCensus, PATCH_M, planKey } from '../net/census'
 import { cellGrid } from '../geo/icosphere'
 import type { Surface } from '../geo/surface'
 import { add, clamp, cross, dot, length, scale, slerpDir, sub, unit, type V3 } from '../geo/vec'
@@ -124,7 +124,16 @@ export function frameBody(surface: Surface, who: Creature, others: Iterable<Crea
       const off = length(sub(rel, scale(forward, depth))) * (distance / depth)
       blocked += clamp((b.radius + o.radius * (distance / depth) - off) / b.radius, 0, 1)
     }
+    // On a slope: look along it with a level horizon, not into it.
+    let buried = 0
+    for (const t of [1, 0.7, 0.4]) {
+      const p = sub(b.centre, scale(forward, t * distance))
+      buried = Math.max(buried, surface.radiusM + surface.bed(unit(p), who.cell).height + 0.05 * t * distance - length(p))
+    }
+    const side = (d: number): number => surface.bed(unit(add(b.centre, scale(right, d))), who.cell).height
+    const lean = Math.abs(side(0.3) - side(-0.3)) / 0.6
     const score = 1.1 * lightScore(up, heading, sky.subsolar) + (0.8 * width) / b.radius - 1.6 * blocked
+      - (12 * Math.max(buried, 0)) / distance - 1.2 * lean
     if (score > top) {
       top = score
       best = heading
@@ -136,7 +145,6 @@ export function frameBody(surface: Surface, who: Creature, others: Iterable<Crea
 /** The liveliest patch of bed in a cell: many large bodies of different plans close together. */
 export function frameScene(surface: Surface, cell: CellCensus, sky: Sky): View {
   const bodies = cell.creatures.map((c) => ({ c, b: bodyOf(surface, c, sky.seaLevelM) }))
-  const REACH = 0.16
   let focus = bodies[0]?.b.centre ?? scale(cellGrid().body[cell.cell].up, surface.radiusM + surface.cellElevation(cell.cell))
   let top = -Infinity
   for (const at of bodies) {
@@ -146,7 +154,7 @@ export function frameScene(surface: Surface, cell: CellCensus, sky: Sky): View {
     let weight = 0
     for (const { c, b } of bodies) {
       const away = length(sub(b.centre, at.b.centre))
-      if (away > REACH) continue
+      if (away > PATCH_M) continue
       const size = Math.min(c.parents.length, 24)
       score += size / 12
       if (size >= 4) plans.add(planKey(c))

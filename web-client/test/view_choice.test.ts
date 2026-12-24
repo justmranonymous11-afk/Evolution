@@ -42,6 +42,13 @@ describe('choice of scenes', () => {
     expect(sceneScore(rich, 2, 0, sun)).toBe(0)
   })
 
+  it('prefers bodies that stand together to the same bodies far apart', () => {
+    const near = [body(1, chain(9)), body(2, star(9))]
+    const far = [body(1, chain(9)), body(2, star(9))]
+    for (let i = 0; i < far[1].nodes.length; i += 4) far[1].nodes[i + 1] += 0.8
+    expect(sceneScore(cell(10, near), -5, 0, sun)).toBeGreaterThan(sceneScore(cell(10, far), -5, 0, sun))
+  })
+
   it('drops cells with nothing to show', () => {
     const cells = new Map([[10, cell(10, [body(1, chain(9))])], [11, cell(11, [body(2, [0])])]])
     const elevation = new Float64Array(2562).fill(-4)
