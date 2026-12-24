@@ -1,0 +1,88 @@
+import { describe, expect, it } from 'vitest'
+import { differentPlans } from '../src/app/framing'
+import { cellGrid } from '../src/geo/icosphere'
+import type { V3 } from '../src/geo/vec'
+import { length, scale } from '../src/geo/vec'
+import { bodyDiagram, bodyLength, widestAxes } from '../src/hud/diagram'
+import { rankScenes, sceneScore, type CellCensus } from '../src/net/census'
+import { TISSUE_COUNT, type Creature } from '../src/model/types'
+import { exposureFor } from '../src/render/meter'
+import { whiteBalance, daylightAt } from '../src/render/water'
+
+const body = (id: number, parents: number[], cell = 0): Creature => {
+  const n = parents.length
+  const tissue = new Float32Array(n * TISSUE_COUNT)
+  for (let i = 0; i < n; i++) tissue[i * TISSUE_COUNT] = 1
+  return {
+    id: BigInt(id), genome: 1n, cell, pigmentNm: 660, skinRgb: [0, 0, 0], biolumRgb: [0, 0, 0], gutFill: 0, energy: 1,
+    nodes: Float32Array.from({ length: 4 * n }, (_, i) => (i % 4 === 3 ? 0.004 : i % 4 === 0 ? 0.01 * (i >> 2) : 0)),
+    parents: Uint8Array.from(parents), webs: new Uint8Array(0), tissue, voltage: new Float32Array(n), mineral: new Float32Array(n),
+  }
+}
+const chain = (n: number): number[] => Array.from({ length: n }, (_, i) => Math.max(0, i - 1))
+const star = (n: number): number[] => Array.from({ length: n }, () => 0)
+
+describe('choice of bodies', () => {
+  it('takes one organism per plan and skips the simplest', () => {
+    const picked = differentPlans([body(5, chain(12)), body(3, chain(12)), body(4, star(12)), body(6, [0, 0])], 5)
+    expect(picked.map((c) => c.id)).toEqual([3n, 4n])
+  })
+})
+
+describe('choice of scenes', () => {
+  const sun = cellGrid().body[10].up
+  const cell = (at: number, creatures: Creature[]): CellCensus => ({ cell: at, creatures } as CellCensus)
+
+  it('prefers more plans, daylight and level ground, and never dry land', () => {
+    const rich = cell(10, [body(1, chain(9)), body(2, star(9))])
+    const poor = cell(10, [body(1, chain(9)), body(2, chain(9))])
+    expect(sceneScore(rich, -5, 0, sun)).toBeGreaterThan(sceneScore(poor, -5, 0, sun))
+    expect(sceneScore(rich, -5, 0, scale(sun, -1))).toBeLessThan(sceneScore(rich, -5, 0, sun))
+    expect(sceneScore(rich, -5, 0, sun, 0.5)).toBeLessThan(sceneScore(rich, -5, 0, sun, 0))
+    expect(sceneScore(rich, 2, 0, sun)).toBe(0)
+  })
+
+  it('drops cells with nothing to show', () => {
+    const cells = new Map([[10, cell(10, [body(1, chain(9))])], [11, cell(11, [body(2, [0])])]])
+    const elevation = new Float64Array(2562).fill(-4)
+    const ranked = rankScenes({ cells } as Parameters<typeof rankScenes>[0], elevation, 0, sun, () => 0)
+    expect(ranked.map((c) => c.cell)).toEqual([10])
+  })
+})
+
+describe('body diagram', () => {
+  it('finds the long axis and measures the length with the end radii', () => {
+    const c = body(1, chain(5))
+    const [a, b] = widestAxes(Array.from({ length: 5 }, (_, i) => [0.01 * i, 0, 0] as V3))
+    expect(Math.abs(a[0])).toBeCloseTo(1, 9)
+    expect(length(b)).toBeCloseTo(1, 9)
+    expect(bodyLength(c.nodes)).toBeCloseTo(0.048, 6)
+  })
+
+  it('draws every node and one limb per joint', () => {
+    const svg = bodyDiagram(body(1, chain(5)), 'rgb(1 2 3)', 200, 100)
+    expect(svg.match(/<circle/g)).toHaveLength(5)
+    expect(svg.match(/<line/g)).toHaveLength(4)
+    expect(svg).not.toMatch(/NaN|Infinity/)
+  })
+})
+
+describe('camera light', () => {
+  it('lifts the median to a middle tone unless highlights would burn', () => {
+    expect(exposureFor(new Float32Array(100))).toBe(0)
+    const flat = exposureFor(new Float32Array(100).fill(0.1))
+    expect(exposureFor(new Float32Array(100).fill(0.2))).toBeCloseTo(flat / 2, 6)
+    const spiked = new Float32Array(100).fill(0.1).fill(50, 90)
+    expect(exposureFor(spiked)).toBeLessThan(flat / 50)
+  })
+
+  it('narrows the colour cast of deep water and keeps the brightness', () => {
+    const light = daylightAt(6)
+    const gain = whiteBalance(light, 0.5)
+    const after = light.map((v, i) => v * gain[i])
+    const y = (c: number[]): number => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    expect(after[2] / after[0]).toBeLessThan(light[2] / light[0])
+    expect(after[2]).toBeGreaterThan(after[0])
+    expect(y(after)).toBeCloseTo(y(light), 9)
+  })
+})

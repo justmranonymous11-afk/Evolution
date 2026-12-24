@@ -50,7 +50,7 @@ export function daySide(planet: PlanetState, subsolar: V3): View {
       }
     }
   }
-  return { dir: best, height: 0, distance: 292, heading: 0, tilt: 0, shift: [0, 0] }
+  return { dir: best, height: 0, distance: 312, heading: 0, tilt: 0, shift: [0, 0.03] }
 }
 
 /** Low over the edge of night, looking along the limb with day ahead. */
