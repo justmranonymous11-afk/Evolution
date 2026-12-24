@@ -577,6 +577,12 @@ export class Observatory {
     }
   }
 
+  /** Whether `id` is in the newest frame; null while the frame for its place is on the way. */
+  alive(id: bigint): boolean | null {
+    const newest = this.world.life.newest
+    return newest === null || this.newWindow ? null : newest.creatures.has(id)
+  }
+
   /** Whether the body of `id` was drawn in the last picture, with its middle inside the frame. */
   shows(id: bigint): boolean {
     const p = this.renderer.creatures.placed.find((q) => q.creature.id === id)

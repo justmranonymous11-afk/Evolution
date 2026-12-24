@@ -86,13 +86,12 @@ try {
   else {
     await shot('seabed', 'app.visit(arg, true)', beds[0].cell)
     const drawn = await run('return app.renderer.creatures.placed.filter((p) => app.shows(p.creature.id)).length')
-    console.log(`${drawn} organisms in the sea bed picture`)
+    console.log(`${drawn} organisms inside the frame of the sea bed picture`)
     if ((!only || only.includes('seabed')) && drawn < 3) problems.push(`seabed: only ${drawn} organisms in the picture`)
   }
 
   // Organisms die while the pictures are taken, so there are spare candidates, most different first.
   const spare = await run('return app.differentBodies(12).map((c) => ({ id: String(c.id), nodes: c.parents.length }))')
-  const alive = 'return app.world.life.newest?.creatures.has(BigInt(arg)) ?? false'
   for (let n = 1; n <= 3; n++) {
     const name = `body-${n}`
     if (only && !only.includes(name) && !(n === 1 && only.includes('card'))) continue
@@ -100,9 +99,8 @@ try {
     while (!body && spare.length > 0) {
       const b = spare.shift()
       await run('app.select(BigInt(arg), true)', b.id)
-      await page.waitForTimeout(300)
-      await settle()
-      if (await run(alive, b.id)) body = b
+      await page.waitForFunction((id) => window.observatory.alive(BigInt(id)) !== null, b.id, { polling: 100 })
+      if (await run('return app.alive(BigInt(arg))', b.id)) body = b
       else console.log(`organism ${b.id} died before its picture, trying another body plan`)
     }
     if (!body) {
