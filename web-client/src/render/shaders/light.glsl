@@ -6,7 +6,7 @@ const float STAR_E = 10.0;
 
 // Coastal sea water, per metre at 620 / 545 / 455 nm: one sees about 8 m far. Not streamed; `water.ts`
 // holds the same values.
-const vec3 WATER_A = vec3(0.300, 0.070, 0.042);
+const vec3 WATER_A = vec3(0.300, 0.070, 0.056);
 const vec3 WATER_B = vec3(0.430, 0.460, 0.510);
 const vec3 WATER_KD = WATER_A + 0.18 * WATER_B;
 // Most scattered light stays in the water and is scattered on: each channel gains by its share.

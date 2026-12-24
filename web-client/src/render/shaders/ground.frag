@@ -116,8 +116,8 @@ void main() {
       g -= relief(q, 2, 0.016) * seen.w * 0.42;
       float body = texture(uNoise, q).b;
       float tone = textureLod(uNoise, q + 0.29, 2.2).g - 0.5;
-      grain += (0.34 * (smoothstep(0.0, 0.45, body) - 0.72) + 0.85 * tone) * seen.w;
-      speck += (smoothstep(0.30, 0.42, tone) - 0.8 * smoothstep(-0.30, -0.42, tone)) * 0.6 * seen.w;
+      grain += (0.34 * (smoothstep(0.0, 0.45, body) - 0.72) + 1.05 * tone) * seen.w;
+      speck += (smoothstep(0.16, 0.24, tone) - 0.8 * smoothstep(0.16, 0.24, -tone)) * 0.28 * seen.w;
     }
     float finest = 1.0 - smoothstep(0.00012, 0.00034, px);
     if (finest > 0.0) {

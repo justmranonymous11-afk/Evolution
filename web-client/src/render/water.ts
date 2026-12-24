@@ -2,7 +2,7 @@
 import type { V3 } from '../geo/vec'
 
 /** Absorption and scattering per metre at 620 / 545 / 455 nm. */
-export const WATER_A: V3 = [0.300, 0.070, 0.042]
+export const WATER_A: V3 = [0.300, 0.070, 0.056]
 export const WATER_B: V3 = [0.430, 0.460, 0.510]
 
 /** Share of the daylight above the surface that arrives at `depth` metres. */
