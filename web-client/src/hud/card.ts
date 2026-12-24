@@ -24,8 +24,12 @@ export class OrganismCard {
   private shown: bigint | null = null
   private nodes = 0
   private last: OrganismDetail | null = null
+  private world = 0
   /** Settles once the server's record is on the card or known to be unavailable. */
   loaded: Promise<void> = Promise.resolve()
+  private settle: () => void = () => {}
+  /** The record is asked for only once the organism is seen in a live frame. */
+  private asked = false
 
   constructor(root: HTMLElement, onClose: () => void) {
     this.root = root
@@ -59,12 +63,22 @@ export class OrganismCard {
     this.root.hidden = false
     this.live.set('Length', formatLength(bodyLength(c.nodes)))
     this.live.set('Body nodes', String(c.parents.length))
-    if (fresh || !this.last) this.loaded = this.fetch(world, c.id)
-    else this.fill(this.last)
+    if (!fresh) {
+      if (this.last) this.fill(this.last)
+      return
+    }
+    this.world = world
+    this.last = null
+    this.asked = false
+    this.request++
+    this.settle()
+    this.loaded = new Promise((resolve) => { this.settle = resolve })
+    this.status.textContent = 'Waiting for the next frame'
   }
 
   hide(): void {
     this.request++
+    this.settle()
     this.shown = null
     this.last = null
     this.root.hidden = true
@@ -74,20 +88,26 @@ export class OrganismCard {
   update(c: Creature | null, place: CardPlace | null): void {
     if (!this.live || this.shown === null) return
     if (!c) {
-      if (this.status && !this.status.textContent) this.status.textContent = 'No longer in the stream: it died or left this window.'
+      if (this.status && !this.last) this.status.textContent = 'No longer in the stream: it died or left this window.'
+      this.settle()
       return
+    }
+    if (!this.asked) {
+      this.asked = true
+      void this.fetch(this.world, c.id).then(this.settle)
     }
     this.live.set('Energy', percent(c.energy))
     this.live.set('Gut fill', percent(c.gutFill))
     if (place) {
       this.live.set('Depth', place.depthM > 0 ? formatLength(place.depthM, 3) : 'above water')
-      this.live.set('Above the bed', place.aboveBedM < 1e-5 ? 'resting on it' : formatLength(place.aboveBedM, 2))
+      const h = place.aboveBedM
+      // The stream lets a body reach a little into the bed; say so rather than hide it.
+      this.live.set('Lowest point', h < -5e-4 ? `${formatLength(-h, 2)} into the bed` : h < 5e-4 ? 'on the bed' : `${formatLength(h, 2)} above the bed`)
     }
   }
 
   private async fetch(world: number, id: bigint): Promise<void> {
     const ticket = ++this.request
-    this.last = null
     const status = this.status
     if (!status) return
     status.textContent = 'Waiting for the server record'
@@ -98,7 +118,7 @@ export class OrganismCard {
       this.fill(d)
     } catch (e) {
       if (ticket !== this.request || !this.status) return
-      this.status.textContent = e instanceof NotFound ? 'Died before the server could look it up.' : 'The server did not return its record.'
+      this.status.textContent = e instanceof NotFound ? 'The server no longer has this organism.' : 'The server did not return its record.'
     }
   }
 

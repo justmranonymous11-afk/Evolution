@@ -3,7 +3,7 @@ import { cssColor, TISSUE_COLORS } from '../render/palette'
 import type { Creature } from '../model/types'
 import { TISSUE_COUNT } from '../model/types'
 import type { V3 } from '../geo/vec'
-import { cross, dot, length, scale, sub, unit } from '../geo/vec'
+import { add, cross, dot, length, scale, sub, unit } from '../geo/vec'
 
 /** The two directions in which the points spread most. */
 export function widestAxes(points: V3[]): [V3, V3] {
@@ -27,7 +27,9 @@ export function widestAxes(points: V3[]): [V3, V3] {
   }
   const a = strongest([0.62, 0.55, 0.56], null) ?? [1, 0, 0]
   const other = unit(Math.abs(a[2]) < 0.9 ? cross(a, [0, 0, 1]) : cross(a, [1, 0, 0]))
-  return [a, strongest(other, a) ?? other]
+  // Start between both directions left, so neither can hide the wider one.
+  const start = unit(add(scale(other, 0.6), scale(cross(a, other), 0.8)))
+  return [a, strongest(start, a) ?? other]
 }
 
 /** Greatest distance across the body, metres. */

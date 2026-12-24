@@ -56,6 +56,7 @@ const settle = () => page.waitForFunction(
   () => window.observatory?.settled && window.observatory.census, null, { polling: 250 })
 const run = (code, arg) => page.evaluate(`(async (arg) => { const app = window.observatory; ${code} })(${JSON.stringify(arg ?? null)})`)
 
+/** Do `code`, wait for the picture to come to rest, then `before`, then take it. */
 async function shot(name, code, arg, before = '') {
   if (only && !only.includes(name)) return
   await run(code, arg)
@@ -78,19 +79,35 @@ try {
 
   await shot('planet', `app.go('planet', true)`)
   await shot('limb', `app.go('terminator', true)`)
-  const beds = await run('return app.scenes.map((s) => ({ cell: s.cell, creatures: s.creatures.length }))')
+  const beds = await run('return app.bedScenes.map((s) => ({ cell: s.cell, creatures: s.creatures.length }))')
   if (beds.length === 0) problems.push('no populated sea bed in the streamed world')
   else await shot('seabed', 'app.visit(arg, true)', beds[0].cell)
 
-  const bodies = await run('return app.differentBodies(3).map((c) => ({ id: String(c.id), nodes: c.parents.length }))')
-  if (bodies.length < 3) problems.push(`only ${bodies.length} different body plans in the streamed world`)
-  for (const [i, b] of bodies.entries()) {
-    console.log(`body plan ${i + 1}: organism ${b.id}, ${b.nodes} nodes`)
-    await shot(`body-${i + 1}`, 'app.select(BigInt(arg), true)', b.id)
-  }
-  if (bodies.length > 0) {
-    // The card waits for the server's own record of the organism.
-    await shot('card', 'app.select(BigInt(arg), true)', bodies[0].id, 'await app.hud.card.loaded')
+  // Organisms die while the pictures are taken, so there are spare candidates, most different first.
+  const spare = await run('return app.differentBodies(12).map((c) => ({ id: String(c.id), nodes: c.parents.length }))')
+  const alive = 'return app.world.life.newest?.creatures.has(BigInt(arg)) ?? false'
+  for (let n = 1; n <= 3; n++) {
+    const name = `body-${n}`
+    if (only && !only.includes(name) && !(n === 1 && only.includes('card'))) continue
+    let body = null
+    while (!body && spare.length > 0) {
+      const b = spare.shift()
+      await run('app.select(BigInt(arg), true)', b.id)
+      await page.waitForTimeout(300)
+      await settle()
+      if (await run(alive, b.id)) body = b
+      else console.log(`organism ${b.id} died before its picture, trying another body plan`)
+    }
+    if (!body) {
+      problems.push(`no living candidate for ${name}`)
+      break
+    }
+    console.log(`body plan ${n}: organism ${body.id}, ${body.nodes} nodes`)
+    await shot(name, '')
+    if (n === 1) {
+      // The card waits for the server's own record of the organism.
+      await shot('card', '', null, 'await app.hud.card.loaded')
+    }
   }
 } catch (e) {
   problems.push(`stopped after ${clock()}: ${e.message}`)

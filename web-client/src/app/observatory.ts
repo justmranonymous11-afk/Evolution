@@ -10,7 +10,7 @@ import { adaptV2 } from '../model/adapter_v2'
 import type { Creature } from '../model/types'
 import { nodesAt, placeBody, WorldModel } from '../model/world'
 import { worlds } from '../net/api'
-import { type Census, type CellCensus, PAGE, planKey, rankScenes, takeCensus } from '../net/census'
+import { type Census, type CellCensus, heightAboveBed, PAGE, planKey, rankScenes, takeCensus } from '../net/census'
 import { PacketStream } from '../net/stream'
 import { Renderer, SECONDS_PER_TICK, type Settings } from '../render/renderer'
 import { Channel, type Packet } from '../wire/gns3'
@@ -29,6 +29,8 @@ const CENSUS_EVERY_MS = 240_000
 const CELL_VIEW_M = 45
 /** Room for the card, as a shift of the focus in half-viewports. */
 const CARD_SHIFT = -0.15
+/** A scene counts as open water when its bodies are typically this far off the bed. */
+const AFLOAT_M = 0.1
 
 export class Observatory {
   readonly world: WorldModel
@@ -177,11 +179,16 @@ export class Observatory {
     const places: Place[] = [
       { title: 'Day side', detail: 'whole planet', go: () => this.go('planet') },
       { title: 'Terminator', detail: 'edge of night', go: () => this.go('terminator') },
-      ...apart.map((s) => ({
-        title: `Sea bed ${formatLength(planet.seaLevelM - planet.fields.elevationM[s.cell], 2)} down`,
-        detail: `${s.creatures.length} organisms, ${new Set(s.creatures.map(planKey)).size} body plans`,
-        go: () => this.visit(s.cell),
-      })),
+      ...apart.map((s) => {
+        const bed = planet.fields.elevationM[s.cell]
+        const above = heightAboveBed(s, bed)
+        const afloat = above > AFLOAT_M
+        return {
+          title: `${afloat ? 'Open water' : 'Sea bed'} ${formatLength(planet.seaLevelM - bed - (afloat ? above : 0), 2)} down`,
+          detail: `${s.creatures.length} organisms, ${new Set(s.creatures.map(planKey)).size} body plans`,
+          go: () => this.visit(s.cell),
+        }
+      }),
     ]
     this.hud.setPlaces(places)
   }
@@ -522,12 +529,18 @@ export class Observatory {
     }
   }
 
+  /** Scenes whose organisms live on the bed, best first. */
+  get bedScenes(): CellCensus[] {
+    const elevation = this.world.planet.newest?.fields.elevationM
+    return elevation ? this.scenes.filter((s) => heightAboveBed(s, elevation[s.cell]) <= AFLOAT_M) : []
+  }
+
   private trackSelected(): void {
     const { life, surface, planet } = this.world
     if (this.selected === null || !surface || !planet.newest) return
     const c = life.newest?.creatures.get(this.selected) ?? null
     if (!c) {
-      if (life.newest) this.hud.card.update(null, null)
+      if (life.newest && !this.newWindow) this.hud.card.update(null, null)
       return
     }
     this.hud.card.show(this.world.id, c, planet.newest.starK)

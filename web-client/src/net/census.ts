@@ -72,6 +72,16 @@ export function sceneScore(c: CellCensus, elevationM: number, seaLevelM: number,
   return Math.sqrt(bodies) * plans.size * (0.05 + sun) * Math.exp(-depth / 12 - (slope / 0.3) ** 2)
 }
 
+/** Median height of the lowest point of each body above the streamed bed, metres. */
+export function heightAboveBed(c: CellCensus, elevationM: number): number {
+  const low = c.creatures.map((k) => {
+    let z = Infinity
+    for (let i = 0; i < k.nodes.length; i += 4) z = Math.min(z, k.nodes[i + 2] - k.nodes[i + 3])
+    return z - elevationM
+  }).sort((a, b) => a - b)
+  return low[low.length >> 1] ?? 0
+}
+
 export function rankScenes(
   census: Census, elevationM: Float64Array, seaLevelM: number, subsolar: V3, slope: (cell: number) => number,
 ): CellCensus[] {

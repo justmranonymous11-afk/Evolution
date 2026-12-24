@@ -4,7 +4,7 @@ import { cellGrid } from '../src/geo/icosphere'
 import type { V3 } from '../src/geo/vec'
 import { length, scale } from '../src/geo/vec'
 import { bodyDiagram, bodyLength, widestAxes } from '../src/hud/diagram'
-import { rankScenes, sceneScore, type CellCensus } from '../src/net/census'
+import { heightAboveBed, rankScenes, sceneScore, type CellCensus } from '../src/net/census'
 import { TISSUE_COUNT, type Creature } from '../src/model/types'
 import { exposureFor } from '../src/render/meter'
 import { whiteBalance, daylightAt } from '../src/render/water'
@@ -50,6 +50,21 @@ describe('choice of scenes', () => {
   })
 })
 
+describe('height above the bed', () => {
+  it('is the median lowest point, negative for bodies that reach into the bed', () => {
+    const at = (id: number, z: number): Creature => {
+      const c = body(id, [0, 0])
+      c.nodes[2] = z
+      c.nodes[6] = z + 0.01
+      return c
+    }
+    const c = { cell: 10, creatures: [at(1, -4.996), at(2, -3), at(3, -5.02)] } as CellCensus
+    expect(heightAboveBed(c, -5)).toBeCloseTo(0, 6)
+    c.creatures = [at(3, -5.02)]
+    expect(heightAboveBed(c, -5)).toBeCloseTo(-0.024, 6)
+  })
+})
+
 describe('body diagram', () => {
   it('finds the long axis and measures the length with the end radii', () => {
     const c = body(1, chain(5))
@@ -57,6 +72,17 @@ describe('body diagram', () => {
     expect(Math.abs(a[0])).toBeCloseTo(1, 9)
     expect(length(b)).toBeCloseTo(1, 9)
     expect(bodyLength(c.nodes)).toBeCloseTo(0.048, 6)
+  })
+
+  it('shows a V as a V', () => {
+    // Nodes of a five-node organism as streamed: all in one plane, at the same northing.
+    const nodes: V3[] = [
+      [0.1391, -0.5118, -6.0431], [0.1487, -0.5118, -6.0323], [0.1294, -0.5118, -6.0323],
+      [0.1558, -0.5118, -6.0226], [0.1223, -0.5118, -6.0226],
+    ]
+    const [a, b] = widestAxes(nodes)
+    expect(Math.abs(a[0])).toBeCloseTo(1, 2)
+    expect(Math.abs(b[2])).toBeCloseTo(1, 2)
   })
 
   it('draws every node and one limb per joint', () => {
