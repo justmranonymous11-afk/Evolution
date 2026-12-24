@@ -8,3 +8,5 @@ run/
 web-client/node_modules/
 web-client/dist/
 artifacts/qa_screenshots/
+artifacts/evolution_phases/
+artifacts/replicate_phases/

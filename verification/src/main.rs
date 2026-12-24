@@ -2,6 +2,7 @@ mod ablations;
 mod bench;
 mod bench_r2b;
 mod mutation_harness;
+mod phases;
 mod physics;
 mod run_world;
 mod score_worlds;
@@ -9,13 +10,14 @@ mod store;
 
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
+use phases::{Key, Phases};
 use physics::{physics_json, physics_sentence};
 use protocol::{
     chemistry::{Pool, Species},
     wire::Channel,
     YEAR,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sim_geo::{
     crust::CrustKind,
@@ -45,11 +47,8 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Mode {
-    Evolution {
-        /// Physics profile: v21-base, v21-base-16k or v21-r2.
-        #[arg(long, default_value_t = PRODUCTION_PROFILE)]
-        profile: PhysicsProfile,
-    },
+    /// Full Gate 2 run. Run the same command again after an interruption to continue it.
+    Evolution(EvolutionArgs),
     Deep,
     Mechanisms,
     Ablations,
@@ -92,10 +91,12 @@ enum Mode {
         profile: PhysicsProfile,
     },
     RecoveryOrigin,
-    Replicates {
-        /// Physics profile: v21-base, v21-base-16k or v21-r2.
-        #[arg(long, default_value_t = PRODUCTION_PROFILE)]
-        profile: PhysicsProfile,
+    /// Twelve paired eruption worlds. Continues after an interruption, like `evolution`.
+    Replicates(ReplicatesArgs),
+    /// Join `replicates --pairs` parts made on different machines with one binary and one key.
+    MergeReplicates {
+        #[arg(long, required = true)]
+        part: Vec<PathBuf>,
     },
     /// Step one world to a target tick with sampling, atomic checkpoints and exact resume.
     RunWorld(run_world::RunWorldArgs),
@@ -666,6 +667,13 @@ fn obs(w: &World) -> Value {
     line
 }
 
+fn world_pool(threads: usize) -> Result<rayon::ThreadPool> {
+    Ok(rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.max(1))
+        .stack_size(8 * 1024 * 1024)
+        .build()?)
+}
+
 fn midranks(v: &[f64]) -> Vec<f64> {
     let mut ids: Vec<_> = (0..v.len()).collect();
     ids.sort_unstable_by(|&i, &j| v[i].total_cmp(&v[j]));
@@ -820,9 +828,13 @@ fn spatial_diagnostics(out: &Path) -> Result<Value> {
     Ok(result)
 }
 
-fn calibrate(out: &Path, profile: PhysicsProfile) -> Result<f64> {
-    let contract = verification::GateContract::load_frozen().map_err(anyhow::Error::msg)?;
-    let cal_ticks = contract.get_u64("gate2.a", "calibration_ticks").map_err(anyhow::Error::msg)?;
+fn calibrate(
+    out: &Path,
+    profile: PhysicsProfile,
+    cal_ticks: u64,
+    threads: Option<usize>,
+    phases: &Phases,
+) -> Result<f64> {
     let mut rows = Vec::new();
     let mut healthy = Vec::new();
     let mut viable = Vec::new();
@@ -835,14 +847,19 @@ fn calibrate(out: &Path, profile: PhysicsProfile) -> Result<f64> {
                 .copied()
                 .map(|ratio| {
                     s.spawn(move || -> Result<(f64, usize, u64, u64, u64, Value)> {
-                        let pool = rayon::ThreadPoolBuilder::new()
-                            .num_threads(4)
-                            .stack_size(8 * 1024 * 1024)
-                            .build()?;
-                        pool.install(|| -> Result<(f64, usize, u64, u64, u64, Value)> {
-                            let mut w = new_with_profile(profile)?;
-                            w.life.photon_ratio = ratio;
-                            sim(w.advance(cal_ticks))?;
+                        let phase = format!("calibration_{ratio}");
+                        let probe = || -> Result<(f64, usize, u64, u64, u64, Value)> {
+                            let (w, ()) = phases.step(
+                                &phase,
+                                || {
+                                    let mut w = new_with_profile(profile)?;
+                                    w.life.photon_ratio = ratio;
+                                    Ok((w, ()))
+                                },
+                                |w, _| w.tick >= cal_ticks,
+                                |w, _| sim(w.step()),
+                            )?;
+                            sim(w.audit())?;
                             let pop = w.life.individual_count();
                             let births = w.life.births;
                             let cap_denied_births = w.life.cap_denied_births;
@@ -856,7 +873,8 @@ fn calibrate(out: &Path, profile: PhysicsProfile) -> Result<f64> {
                                 "atomic_drift": drift(&w)
                             });
                             Ok((ratio, pop, births, cap_denied_births, spore_cap_denied, row))
-                        })
+                        };
+                        world_pool(threads.unwrap_or(4))?.install(|| phases.result(&phase, probe))
                     })
                 })
                 .collect();
@@ -910,8 +928,33 @@ fn calibrate(out: &Path, profile: PhysicsProfile) -> Result<f64> {
     Ok(ratio)
 }
 
-fn terrestrial(w: &World, qa: &Path) -> Result<(Option<checkpoints::Entry>, Value)> {
-    let mut f = w.clone();
+/// `checkpoints::write`, flushed: a saved phase refers to the file, also after a power cut.
+fn write_gate_checkpoint(
+    qa: &Path,
+    name: &str,
+    w: &World,
+    provenance: &str,
+) -> Result<checkpoints::Entry> {
+    let entry = checkpoints::write(qa, name, w, provenance)?;
+    let file = fs::OpenOptions::new().write(true).open(qa.join(&entry.file))?;
+    file.sync_all()?;
+    store::sync_dir(qa)?;
+    Ok(entry)
+}
+
+/// Where the terrestrial fork stands: waiting for rain, or running with its fixture.
+#[derive(Default, Serialize, Deserialize)]
+struct LandFork {
+    no_site: bool,
+    start: Option<(u64, u64, usize)>,
+}
+
+fn terrestrial(
+    w: &World,
+    qa: &Path,
+    ticks: &EvolutionTicks,
+    phases: &Phases,
+) -> Result<(Option<checkpoints::Entry>, Value)> {
     let choose = |w: &World| {
         (0..w.geo.cell_count())
             .filter_map(|i| w.geo.site(i, w.tick).map(|s| (i, s)))
@@ -922,17 +965,38 @@ fn terrestrial(w: &World, qa: &Path) -> Result<(Option<checkpoints::Entry>, Valu
                     && s.temperature_k > 275.0
             })
             .max_by_key(|(_, s)| s.runoff_umol_day)
+            .map(|(cell, _)| cell)
     };
-    let mut site = choose(&f);
-    for _ in 0..9 {
-        if site.is_some() {
-            break;
-        }
-        let end = f.tick + protocol::DAY;
-        sim(f.advance(end))?;
-        site = choose(&f);
-    }
-    let Some((cell, _)) = site else {
+    let origin = w.tick;
+    let (f, fork) = phases.step(
+        "terrestrial",
+        || Ok((w.clone(), LandFork::default())),
+        |f, fork| fork.no_site || fork.start.is_some_and(|(t, ..)| f.tick >= t + ticks.land),
+        |f, fork| {
+            // A site is looked for at once and after each of up to nine days.
+            if fork.start.is_none() && (f.tick - origin) % ticks.land_wait_day == 0 {
+                sim(f.audit())?;
+                if let Some(cell) = choose(f) {
+                    let start = f.tick;
+                    let id = sim(f
+                        .life
+                        .install_terrestrial_fixture(&mut f.ledger, start, cell))?;
+                    f.patho.ensure_host(id);
+                    if id > f.last_registered_host_id {
+                        f.last_registered_host_id = id;
+                    }
+                    f.refresh_land_weather(start);
+                    fork.start = Some((start, id, cell));
+                } else if f.tick - origin >= 9 * ticks.land_wait_day {
+                    fork.no_site = true;
+                    return Ok(());
+                }
+            }
+            sim(f.step())
+        },
+    )?;
+    sim(f.audit())?;
+    let Some((start, id, cell)) = fork.start else {
         return Ok((
             None,
             json!({
@@ -941,16 +1005,6 @@ fn terrestrial(w: &World, qa: &Path) -> Result<(Option<checkpoints::Entry>, Valu
             }),
         ));
     };
-    let start = f.tick;
-    let id = sim(f
-        .life
-        .install_terrestrial_fixture(&mut f.ledger, start, cell))?;
-    f.patho.ensure_host(id);
-    if id > f.last_registered_host_id {
-        f.last_registered_host_id = id;
-    }
-    f.refresh_land_weather(start);
-    sim(f.advance(start + 20_000))?;
     let weather = f.geo.site(cell, f.tick).unwrap();
     let land = f
         .life
@@ -959,7 +1013,7 @@ fn terrestrial(w: &World, qa: &Path) -> Result<(Option<checkpoints::Entry>, Valu
         .find(|o| o.id == id)
         .and_then(|o| o.land.as_ref());
     let proven = land.is_some_and(|l| {
-        l.age_ticks >= 20_000
+        l.age_ticks >= ticks.land
             && l.respired_umol > 0
             && l.contact_steps > 0
             && l.displacement_m.abs() > 0.5 * l.gait.length_m
@@ -979,7 +1033,7 @@ fn terrestrial(w: &World, qa: &Path) -> Result<(Option<checkpoints::Entry>, Valu
         "physics": physics_json(&f),
     });
     let e = if proven {
-        Some(checkpoints::write(
+        Some(write_gate_checkpoint(
             qa,
             "terrestrial-rain-river",
             &f,
@@ -994,7 +1048,7 @@ fn terrestrial(w: &World, qa: &Path) -> Result<(Option<checkpoints::Entry>, Valu
     Ok((e, result))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct ViralPersistenceTracker {
     prev_excisions: u64,
     last_episode_end_excisions: u64,
@@ -1090,10 +1144,22 @@ impl ViralPersistenceTracker {
     }
 }
 
-fn run_viral_2c(base: &World, qa: &Path, out: &Path) -> Result<(Option<checkpoints::Entry>, Value)> {
-    let (entry, report, _) = run_viral_2c_inner(base, qa, out)?;
-    Ok((entry, report))
+/// Length, threads and saved phases of the immune twins.
+struct ViralRun<'a> {
+    ticks: u64,
+    threads: usize,
+    phases: &'a Phases,
 }
+
+/// State of one immune twin besides its world.
+#[derive(Serialize, Deserialize)]
+struct ViralFork {
+    tracker: ViralPersistenceTracker,
+    prev_exc: u64,
+    series: Vec<Value>,
+}
+
+type ViralForkResult = (Option<checkpoints::Entry>, Value, u64, u64);
 
 fn run_viral_2c_inner(
     base: &World,
@@ -1120,8 +1186,25 @@ fn run_viral_2c_inner_ext(
     out_filename: &str,
     save_ckpt: bool,
 ) -> Result<(Option<checkpoints::Entry>, Value, (u64, u64, u64, u64))> {
+    let run = ViralRun {
+        ticks: EvolutionTicks::frozen()?.viral,
+        threads: 6,
+        phases: &Phases::unsaved(),
+    };
+    run_viral_2c_phases(base, qa, out, hijack_cap, out_filename, save_ckpt, &run)
+}
+
+fn run_viral_2c_phases(
+    base: &World,
+    qa: &Path,
+    out: &Path,
+    hijack_cap: Option<f64>,
+    out_filename: &str,
+    save_ckpt: bool,
+    run: &ViralRun,
+) -> Result<(Option<checkpoints::Entry>, Value, (u64, u64, u64, u64))> {
     let contract = verification::GateContract::load_frozen().map_err(anyhow::Error::msg)?;
-    let viral_ticks = contract.get_u64("gate2.c", "ticks").map_err(anyhow::Error::msg)?;
+    let viral_ticks = run.ticks;
     let trigger_prev = contract
         .get_f64("gate2.c", "natural_prevalence_trigger")
         .map_err(anyhow::Error::msg)?;
@@ -1145,71 +1228,75 @@ fn run_viral_2c_inner_ext(
     let mut results = BTreeMap::new();
     let mut viral_entry = None;
 
-    // Run both independent 60,000-tick viral forks in parallel on dedicated 6-thread Rayon pools
+    // Run both independent 60,000-tick viral forks in parallel on dedicated Rayon pools
     // (World is 1/4/16-thread bit-identical, so outputs are 100% identical to sequential execution).
-    let viral_runs: Result<Vec<(&'static str, Option<checkpoints::Entry>, Value, u64, u64)>> =
+    let viral_runs: Result<Vec<(&'static str, ViralForkResult)>> =
         std::thread::scope(|s| {
             let handles: Vec<_> = [("immune_on", true), ("immune_off", false)]
                 .into_iter()
                 .map(|(label, immune_on)| {
-                    let mut fork = seed_template.clone();
-                    let base_host_updates = fork.patho_host_updates_run;
-                    let base_field_updates = fork.patho_field_updates_run;
-                    s.spawn(move || -> Result<(&'static str, Option<checkpoints::Entry>, Value, u64, u64)> {
-                        let pool = rayon::ThreadPoolBuilder::new()
-                            .num_threads(6)
-                            .stack_size(8 * 1024 * 1024)
-                            .build()?;
-                        pool.install(|| -> Result<(&'static str, Option<checkpoints::Entry>, Value, u64, u64)> {
-                            fork.patho.set_immune_enabled(immune_on);
-                            let start = fork.tick;
-                            let start_excisions = fork.patho.total_excisions;
-                            let mut tracker = ViralPersistenceTracker::new(
-                                start_excisions,
-                                fork.patho.has_live_virus(),
-                            );
-                            let mut series = Vec::new();
-
-                            let mut prev_exc = fork.patho.total_excisions;
-                            for step in 1..=viral_ticks {
-                                sim(fork.step())?;
-                                if let Some(cap) = hijack_cap {
-                                    if fork.tick % fork.effective_patho_host_cadence() == 0
-                                        || fork.patho.total_excisions != prev_exc
-                                    {
-                                        clamp_patho_hijack_rates(&mut fork, cap);
-                                        prev_exc = fork.patho.total_excisions;
+                    let base = &seed_template;
+                    s.spawn(move || -> Result<(&'static str, ViralForkResult)> {
+                        let phase = format!("viral_{label}");
+                        let run_fork = || -> Result<ViralForkResult> {
+                            let start = base.tick;
+                            let start_excisions = base.patho.total_excisions;
+                            let (fork, state) = run.phases.step(
+                                &phase,
+                                || {
+                                    let mut fork = base.clone();
+                                    fork.patho.set_immune_enabled(immune_on);
+                                    let tracker = ViralPersistenceTracker::new(
+                                        start_excisions,
+                                        fork.patho.has_live_virus(),
+                                    );
+                                    let series = Vec::new();
+                                    Ok((fork, ViralFork { tracker, prev_exc: start_excisions, series }))
+                                },
+                                |fork, _| fork.tick >= start + viral_ticks,
+                                |fork, state| {
+                                    sim(fork.step())?;
+                                    let step = fork.tick - start;
+                                    if let Some(cap) = hijack_cap {
+                                        if fork.tick % fork.effective_patho_host_cadence() == 0
+                                            || fork.patho.total_excisions != state.prev_exc
+                                        {
+                                            clamp_patho_hijack_rates(fork, cap);
+                                            state.prev_exc = fork.patho.total_excisions;
+                                        }
                                     }
-                                }
-                                tracker.observe_tick(
-                                    step,
-                                    fork.patho.has_live_virus(),
-                                    fork.patho.total_excisions,
-                                );
-                                if step % 500 == 0 || step == viral_ticks {
-                                    let prev_snap = fork.live_viral_prevalence();
-                                    let v_mass = fork.patho.viral_mass_total();
-                                    let extant_s = fork.patho.extant_viral_strain_count();
-                                    tracker.sample_peaks(prev_snap.live_infected, extant_s, v_mass);
-                                    if step % 2000 == 0 || step == viral_ticks {
-                                        series.push(json!({
-                                            "step": step,
-                                            "tick": fork.tick,
-                                            "population": prev_snap.live_population,
-                                            "infected_hosts": prev_snap.live_infected,
-                                            "dormant_infected_spores": prev_snap.dormant_infected,
-                                            "prevalence": prev_snap.live_prevalence,
-                                            "active_strains": extant_s,
-                                            "extant_viral_strains": extant_s,
-                                            "viral_mass_umol": v_mass,
-                                            "particle_umol": fork.patho.particle_total(),
-                                            "total_transductions": fork.patho.total_transductions,
-                                            "total_clearances": fork.patho.total_clearances,
-                                            "total_bursts": fork.patho.total_bursts
-                                        }));
+                                    state.tracker.observe_tick(
+                                        step,
+                                        fork.patho.has_live_virus(),
+                                        fork.patho.total_excisions,
+                                    );
+                                    if step % 500 == 0 || step == viral_ticks {
+                                        let prev_snap = fork.live_viral_prevalence();
+                                        let v_mass = fork.patho.viral_mass_total();
+                                        let extant_s = fork.patho.extant_viral_strain_count();
+                                        state.tracker.sample_peaks(prev_snap.live_infected, extant_s, v_mass);
+                                        if step % 2000 == 0 || step == viral_ticks {
+                                            state.series.push(json!({
+                                                "step": step,
+                                                "tick": fork.tick,
+                                                "population": prev_snap.live_population,
+                                                "infected_hosts": prev_snap.live_infected,
+                                                "dormant_infected_spores": prev_snap.dormant_infected,
+                                                "prevalence": prev_snap.live_prevalence,
+                                                "active_strains": extant_s,
+                                                "extant_viral_strains": extant_s,
+                                                "viral_mass_umol": v_mass,
+                                                "particle_umol": fork.patho.particle_total(),
+                                                "total_transductions": fork.patho.total_transductions,
+                                                "total_clearances": fork.patho.total_clearances,
+                                                "total_bursts": fork.patho.total_bursts
+                                            }));
+                                        }
                                     }
-                                }
-                            }
+                                    Ok(())
+                                },
+                            )?;
+                            let ViralFork { tracker, series, .. } = state;
                             sim(fork.audit())?;
                             let summary = tracker.finalize();
                             let persistence_ticks = summary.max_continuous_ticks;
@@ -1217,7 +1304,7 @@ fn run_viral_2c_inner_ext(
                             let omega = fork.patho.arena.omega_summary();
                             let lineage_subs = collect_lineage_subs(&fork.patho.arena);
                             let ckpt = if immune_on && save_ckpt {
-                                Some(checkpoints::write(
+                                Some(write_gate_checkpoint(
                                     qa,
                                     "viral-2c",
                                     &fork,
@@ -1275,13 +1362,15 @@ fn run_viral_2c_inner_ext(
                             val_map.insert("series".to_string(), json!(series));
                             let val = Value::Object(val_map);
                             Ok((
-                                label,
                                 ckpt,
                                 val,
-                                fork.patho_host_updates_run.saturating_sub(base_host_updates),
-                                fork.patho_field_updates_run.saturating_sub(base_field_updates),
+                                fork.patho_host_updates_run.saturating_sub(base.patho_host_updates_run),
+                                fork.patho_field_updates_run.saturating_sub(base.patho_field_updates_run),
                             ))
-                        })
+                        };
+                        let result =
+                            world_pool(run.threads)?.install(|| run.phases.result(&phase, run_fork))?;
+                        Ok((label, result))
                     })
                 })
                 .collect();
@@ -1295,7 +1384,7 @@ fn run_viral_2c_inner_ext(
     let mut on_field_updates = 0u64;
     let mut off_host_updates = 0u64;
     let mut off_field_updates = 0u64;
-    for (label, ckpt, val, h_upd, f_upd) in viral_runs? {
+    for (label, (ckpt, val, h_upd, f_upd)) in viral_runs? {
         if let Some(ve) = ckpt {
             viral_entry = Some(ve);
         }
@@ -1337,128 +1426,423 @@ fn run_viral_2c_inner_ext(
     ))
 }
 
-fn replicates(out: &Path, profile: PhysicsProfile) -> Result<()> {
-    // Run 3 independent replicate pairs concurrently, each pinned to its own 4-thread Rayon pool
-    // (`3 x 4t` yields ~2.1x aggregate TPS on 6c/12t while staying < 250 MB RAM & 100% bit-exact!).
-    // Persist each completed batch incrementally to `paired_replicates.partial.json` keyed by an
-    // engine fingerprint so restarts never discard completed pairs and code edits auto-invalidate.
-    let started = Instant::now();
-    let engine_sig = {
-        let mut probe = new_with_profile(profile)?;
-        sim(probe.advance(64))?;
-        sim(probe.hash())?
+/// Everything that must agree before two sessions or machines share results. The binary hash
+/// covers the engine; the tick counts are listed so that a shortened test run never mixes in.
+fn phase_key(profile: PhysicsProfile, ticks: &impl Serialize) -> Result<Key> {
+    let Value::Object(key) = json!({
+        "binary_blake3": store::Engine::current()?.binary_blake3,
+        "contract_blake3": verification::FROZEN_GATES,
+        "profile": profile,
+        "seed": CANONICAL_SEED,
+        "ticks": ticks,
+    }) else {
+        unreachable!()
     };
-    let partial_path = out.join("paired_replicates.partial.json");
-    let mut rows = vec![Value::Null; 12];
-    if partial_path.exists() {
-        if let Ok(raw) = fs::read_to_string(&partial_path) {
-            if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
-                if doc.get("engine_sig").and_then(|v| v.as_str()) == Some(engine_sig.as_str()) {
-                    if let Some(arr) = doc.get("rows").and_then(|v| v.as_array()) {
-                        if arr.len() == 12 {
-                            rows = arr.clone();
-                        }
-                    }
-                }
+    Ok(key)
+}
+
+const REPLICATE_PAIRS: usize = 12;
+
+#[derive(Clone, Copy, Debug, Serialize)]
+struct ReplicateTicks {
+    spinup: u64,
+    run: u64,
+}
+
+impl ReplicateTicks {
+    const PROTOCOL: Self = Self {
+        spinup: 60_000,
+        run: 262_144,
+    };
+}
+
+/// Pairs to run, such as `0-3,7`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PairList(BTreeSet<usize>);
+
+impl std::str::FromStr for PairList {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let bad = || format!("'{s}' is not a list of pairs 0 to {}", REPLICATE_PAIRS - 1);
+        let mut pairs = BTreeSet::new();
+        for part in s.split(',') {
+            let (a, b) = part.split_once('-').unwrap_or((part, part));
+            let number = |t: &str| t.trim().parse::<usize>().map_err(|_| bad());
+            let (a, b) = (number(a)?, number(b)?);
+            if a > b || b >= REPLICATE_PAIRS {
+                return Err(bad());
+            }
+            pairs.extend(a..=b);
+        }
+        Ok(Self(pairs))
+    }
+}
+
+impl std::fmt::Display for PairList {
+    /// Runs of neighbours joined: `0-3,7`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for &j in &self.0 {
+            match runs.last_mut() {
+                Some((_, b)) if *b + 1 == j => *b = j,
+                _ => runs.push((j, j)),
             }
         }
+        let text = |&(a, b): &(usize, usize)| {
+            if a == b { a.to_string() } else { format!("{a}-{b}") }
+        };
+        f.write_str(&runs.iter().map(text).collect::<Vec<_>>().join(","))
     }
-    let already_done = rows.iter().filter(|v| !v.is_null()).count();
-    if already_done > 0 {
-        eprintln!(
-            "[replicates] Resuming from partial checkpoint ({already_done}/12 pairs already complete, sig={})",
-            &engine_sig[..12]
-        );
+}
+
+#[derive(Clone, Debug, clap::Args)]
+struct ReplicatesArgs {
+    /// Physics profile: v21-base, v21-base-16k or v21-r2.
+    #[arg(long, default_value_t = PRODUCTION_PROFILE)]
+    profile: PhysicsProfile,
+    /// Energy level. Defaults to the profile's.
+    #[arg(long)]
+    photon_ratio: Option<f64>,
+    /// Pairs to run here, such as 0-3,7. All twelve by default. Copy the same binary to each
+    /// machine and join the parts with merge-replicates.
+    #[arg(long)]
+    pairs: Option<PairList>,
+    /// Ticks between saves of each world.
+    #[arg(long, default_value_t = 8_192)]
+    save_every: u64,
+    /// Threads per world; up to three worlds run at once.
+    #[arg(long, default_value_t = 4)]
+    threads: usize,
+    /// Delete the phases saved in --out and start again.
+    #[arg(long, default_value_t = false)]
+    fresh: bool,
+}
+
+/// Finished pairs of one directory, to be joined with those of others.
+#[derive(Serialize, Deserialize)]
+struct ReplicatePart {
+    key: Key,
+    pairs: BTreeMap<usize, Value>,
+}
+
+fn replicates(out: &Path, a: &ReplicatesArgs, ticks: &ReplicateTicks) -> Result<()> {
+    let new_world = |seed: u64| -> Result<World> {
+        let mut w = sim(World::new_with_profile(seed, a.profile))?;
+        if let Some(r) = a.photon_ratio {
+            ensure!(r.is_finite() && r > 0.0, "--photon-ratio must be positive");
+            w.life.photon_ratio = r;
+        }
+        Ok(w)
+    };
+    // The probe also catches a machine whose arithmetic differs under the same binary.
+    let mut probe = new_world(CANONICAL_SEED)?;
+    let mut key = phase_key(a.profile, ticks)?;
+    key.insert("photon_ratio".into(), json!(probe.life.photon_ratio));
+    sim(probe.advance(64))?;
+    key.insert("probe_blake3".into(), json!(sim(probe.hash())?));
+
+    let dir = out.join("replicate_phases");
+    let phases = Phases::open(&dir, "replicates", key.clone(), a.save_every, a.fresh, || Ok(()))?;
+    let wanted = a.pairs.clone().unwrap_or(PairList((0..REPLICATE_PAIRS).collect()));
+    let phase = |j: usize| format!("pair_{j:02}");
+    let mut pending = Vec::new();
+    for &j in &wanted.0 {
+        if phases.saved_result::<Value>(&phase(j))?.is_none() {
+            pending.push(j);
+        }
     }
-    let pending: Vec<usize> = (0..12).filter(|&j| rows[j].is_null()).collect();
+    // Three independent pairs at a time, each on its own Rayon pool; the results do not depend
+    // on the number of threads.
     for chunk in pending.chunks(3) {
-        let batch_res: Result<Vec<(usize, Value)>> = std::thread::scope(|s| {
+        std::thread::scope(|s| -> Result<()> {
             let handles: Vec<_> = chunk
                 .iter()
-                .copied()
-                .map(|j| {
-                    s.spawn(move || -> Result<(usize, Value)> {
-                        let pool = rayon::ThreadPoolBuilder::new()
-                            .num_threads(4)
-                            .stack_size(8 * 1024 * 1024)
-                            .build()?;
-                        pool.install(|| -> Result<(usize, Value)> {
-                            let seed = protocol::draw(CANONICAL_SEED, 0, j as u64, 81);
-                            let mut parent = sim(World::new_with_profile(seed, profile))?;
-                            sim(parent.advance(60_000))?;
-                            let mut pair = vec![];
-                            for lip in [false, true] {
-                                let mut w = parent.clone();
-                                let origin = w.tick;
-                                if lip {
-                                    w.geo.trigger_lip(origin + 1);
-                                }
-                                sim(w.advance(origin + 262_144))?;
-                                let q = w.life.metrics();
-                                pair.push(json!({
-                                    "biomass": q.biomass,
-                                    "population": q.population,
-                                    "deaths": q.deaths,
-                                    "omega": w.geo.ocean_omega(&w.ledger),
-                                    "temperature_k": w.geo.temperature_k(),
-                                    "drift": drift(&w)
-                                }));
-                            }
-                            Ok((
-                                j,
-                                json!({
-                                    "seed": seed,
-                                    "end_tick": 60_000 + 262_144,
-                                    "physics": physics_json(&parent),
-                                    "control": pair[0],
-                                    "lip": pair[1]
-                                }),
-                            ))
-                        })
+                .map(|&j| {
+                    let (phases, new_world) = (&phases, &new_world);
+                    s.spawn(move || -> Result<Value> {
+                        let name = phase(j);
+                        let pair = || replicate_pair(phases, &name, j, ticks, new_world);
+                        world_pool(a.threads)?.install(|| phases.result(&name, pair))
                     })
                 })
                 .collect();
-            let mut out_vec = Vec::with_capacity(handles.len());
             for h in handles {
-                out_vec.push(
-                    h.join()
-                        .map_err(|_| anyhow::anyhow!("replicate worker thread panicked"))??,
-                );
+                h.join()
+                    .map_err(|_| anyhow::anyhow!("replicate worker thread panicked"))??;
             }
-            Ok(out_vec)
-        });
-        for (j, val) in batch_res? {
-            rows[j] = val;
-        }
-        let done = rows.iter().filter(|v| !v.is_null()).count();
-        save(
-            out,
-            "paired_replicates.partial.json",
-            &json!({ "engine_sig": engine_sig, "profile": profile, "rows": rows }),
-        )?;
-        eprintln!(
-            "[replicates] Saved {done}/12 pairs (elapsed {:.1}s)",
-            started.elapsed().as_secs_f64()
-        );
+            Ok(())
+        })?;
+        eprintln!("[replicates] pairs {chunk:?} done after {:.1}s", phases.wall_s());
     }
-    save(out, "paired_replicates.json", &rows)?;
-    let _ = fs::remove_file(&partial_path);
+    // An earlier call with other --pairs may have finished more of them here.
+    let mut pairs = BTreeMap::new();
+    for j in 0..REPLICATE_PAIRS {
+        if let Some(row) = phases.saved_result::<Value>(&phase(j))? {
+            pairs.insert(j, row);
+        }
+    }
+    let part = ReplicatePart { key, pairs };
+    if part.pairs.len() == REPLICATE_PAIRS {
+        save_replicates(out, &part, &phases.record()?)?;
+        return phases.finish();
+    }
+    let done = PairList(part.pairs.keys().copied().collect());
+    let name = format!("paired_replicates.pairs_{done}.json");
+    save(out, &name, &part)?;
+    println!("saved pairs {done} to {}", out.join(name).display());
     Ok(())
 }
 
-fn evolution(out: &Path, profile: PhysicsProfile) -> Result<()> {
-    let started = Instant::now();
-    let contract = verification::GateContract::load_frozen().map_err(anyhow::Error::msg)?;
-    let evo_ticks = contract.get_u64("gate2.a", "ticks").map_err(anyhow::Error::msg)?;
-    let cat_ticks = contract.get_u64("gate2.d", "ticks").map_err(anyhow::Error::msg)?;
+fn replicate_pair(
+    phases: &Phases,
+    name: &str,
+    j: usize,
+    ticks: &ReplicateTicks,
+    new_world: &(impl Fn(u64) -> Result<World> + Sync),
+) -> Result<Value> {
+    let seed = protocol::draw(CANONICAL_SEED, 0, j as u64, 81);
+    let run = |sub: &str, end: u64, start: &dyn Fn() -> Result<World>| -> Result<World> {
+        let (w, ()) = phases.step(
+            &format!("{name}/{sub}"),
+            || Ok((start()?, ())),
+            |w, _| w.tick >= end,
+            |w, _| sim(w.step()),
+        )?;
+        sim(w.audit())?;
+        Ok(w)
+    };
+    let parent = run("parent", ticks.spinup, &|| new_world(seed))?;
+    let end = ticks.spinup + ticks.run;
+    let branch = |sub: &str, lip: bool| -> Result<Value> {
+        let w = run(sub, end, &|| {
+            let mut w = parent.clone();
+            if lip {
+                w.geo.trigger_lip(parent.tick + 1);
+            }
+            Ok(w)
+        })?;
+        let q = w.life.metrics();
+        Ok(json!({
+            "biomass": q.biomass,
+            "population": q.population,
+            "deaths": q.deaths,
+            "omega": w.geo.ocean_omega(&w.ledger),
+            "temperature_k": w.geo.temperature_k(),
+            "drift": drift(&w)
+        }))
+    };
+    Ok(json!({
+        "seed": seed,
+        "end_tick": end,
+        "physics": physics_json(&parent),
+        "control": branch("control", false)?,
+        "lip": branch("lip", true)?
+    }))
+}
 
-    let db_path = out.join("canonical.sqlite");
-    if db_path.exists() {
-        fs::remove_file(&db_path)?;
-        let _ = fs::remove_file(out.join("canonical.sqlite-wal"));
-        let _ = fs::remove_file(out.join("canonical.sqlite-shm"));
+/// `paired_replicates.json` stays the plain list of rows the assessment reads; the key and how
+/// the rows were made go beside it.
+fn save_replicates(out: &Path, all: &ReplicatePart, record: &Value) -> Result<()> {
+    ensure!(
+        all.pairs.keys().copied().eq(0..REPLICATE_PAIRS),
+        "not all {REPLICATE_PAIRS} pairs are there"
+    );
+    save(out, "replicates_run.json", record)?;
+    save(out, "paired_replicates.json", &all.pairs.values().collect::<Vec<_>>())
+}
+
+/// Joins parts whose keys are equal: one binary, contract, profile and photon ratio.
+fn merge_replicates(out: &Path, parts: &[PathBuf]) -> Result<()> {
+    let mut all: Option<ReplicatePart> = None;
+    let mut from = Vec::new();
+    for path in parts {
+        let part: ReplicatePart = store::read_json(path)?;
+        let pairs = PairList(part.pairs.keys().copied().collect());
+        from.push(json!({ "file": path.display().to_string(), "pairs": pairs.to_string() }));
+        let Some(all) = &mut all else {
+            all = Some(part);
+            continue;
+        };
+        let diff = phases::key_difference(&all.key, &part.key);
+        ensure!(
+            diff.is_empty(),
+            "{} was made with another key than {}, not merging:\n  {}",
+            path.display(),
+            parts[0].display(),
+            diff.join("\n  ")
+        );
+        for (j, row) in part.pairs {
+            let old = all.pairs.entry(j).or_insert_with(|| row.clone());
+            ensure!(*old == row, "{}: pair {j} differs from an earlier part", path.display());
+        }
     }
-    let ratio = calibrate(out, profile)?;
+    let all = all.context("no parts")?;
+    let missing: BTreeSet<usize> =
+        (0..REPLICATE_PAIRS).filter(|j| !all.pairs.contains_key(j)).collect();
+    ensure!(missing.is_empty(), "pairs {} are missing", PairList(missing));
+    save_replicates(out, &all, &json!({ "key": all.key, "merged_from": from }))?;
+    println!("saved {}", out.join("paired_replicates.json").display());
+    Ok(())
+}
+
+#[derive(Clone, Debug, clap::Args)]
+struct EvolutionArgs {
+    /// Physics profile: v21-base, v21-base-16k or v21-r2.
+    #[arg(long, default_value_t = PRODUCTION_PROFILE)]
+    profile: PhysicsProfile,
+    /// Ticks between saves of each world, a multiple of 512. A restart repeats at most these.
+    #[arg(long, default_value_t = 8_192)]
+    save_every: u64,
+    /// Threads per world; two or three worlds run at once. Default 6 and 4.
+    #[arg(long)]
+    threads: Option<usize>,
+    /// Delete the phases saved in --out and start again.
+    #[arg(long, default_value_t = false)]
+    fresh: bool,
+}
+
+/// Tick counts of a gate run. Only tests use others than `frozen`.
+#[derive(Clone, Copy, Debug, Serialize)]
+struct EvolutionTicks {
+    calibration: u64,
+    canonical: u64,
+    twin: u64,
+    viral: u64,
+    cataclysm: u64,
+    impact_checkpoint: u64,
+    lip_checkpoint: u64,
+    snowball: u64,
+    land_wait_day: u64,
+    land: u64,
+}
+
+impl EvolutionTicks {
+    fn frozen() -> Result<Self> {
+        let contract = verification::GateContract::load_frozen().map_err(anyhow::Error::msg)?;
+        let gate = |section: &str, key: &str| {
+            contract.get_u64(section, key).map_err(anyhow::Error::msg)
+        };
+        Ok(Self {
+            calibration: gate("gate2.a", "calibration_ticks")?,
+            canonical: gate("gate2.a", "ticks")?,
+            twin: 256,
+            viral: gate("gate2.c", "ticks")?,
+            cataclysm: gate("gate2.d", "ticks")?,
+            impact_checkpoint: 257,
+            lip_checkpoint: 32_768,
+            snowball: 32 * protocol::DAY,
+            land_wait_day: protocol::DAY,
+            land: 20_000,
+        })
+    }
+}
+
+/// Ticks per batch of the canonical history. Its world checkpoints fall on batch ends only.
+const HISTORY_BATCH: u64 = 512;
+const HISTORY_SNAPSHOT: u64 = 8_192;
+
+/// Writes the canonical history. The database commits before the world checkpoint of the same
+/// tick, so after a kill it is level with that checkpoint or ahead of it. Ticks it already
+/// holds are stepped again, compared with it and not written twice.
+struct HistoryRecorder {
+    db: History,
+    stored: u64,
+    end: u64,
+    trace: Vec<Trace>,
+}
+
+impl HistoryRecorder {
+    fn open(path: &Path, w: &World, end: u64) -> Result<Self> {
+        let mut db = History::open(path)?;
+        let stored = if db.ids()?.is_empty() {
+            ensure!(w.tick == 0, "{} is empty, the world is at tick {}", path.display(), w.tick);
+            db.create(0, "canonical", w)?;
+            0
+        } else {
+            db.resume(0)?
+        };
+        ensure!(
+            stored >= w.tick && (stored % HISTORY_BATCH == 0 || stored == end),
+            "{} ends at tick {stored}, which does not fit the checkpoint at tick {}",
+            path.display(),
+            w.tick
+        );
+        let recorder = Self {
+            db,
+            stored,
+            end,
+            trace: Vec::with_capacity(HISTORY_BATCH as usize),
+        };
+        recorder.compare(w)?;
+        Ok(recorder)
+    }
+
+    fn snapshot_at(&self, tick: u64) -> bool {
+        tick % HISTORY_SNAPSHOT == 0 || tick == self.end
+    }
+
+    fn compare(&self, w: &World) -> Result<()> {
+        let mut same = self.db.trace(0, w.tick)? == Trace::observe(w);
+        if same && self.snapshot_at(w.tick) {
+            same = sim(self.db.restore(0, w.tick)?.hash())? == sim(w.hash())?;
+        }
+        ensure!(same, "canonical history differs from the resumed world at tick {}", w.tick);
+        Ok(())
+    }
+
+    /// Call after every step.
+    fn record(&mut self, w: &World) -> Result<()> {
+        if w.tick <= self.stored {
+            if w.tick % HISTORY_BATCH == 0 || w.tick == self.stored {
+                self.compare(w)?;
+            }
+            return Ok(());
+        }
+        self.trace.push(Trace::observe(w));
+        if self.trace.len() as u64 == HISTORY_BATCH || w.tick == self.end {
+            self.db.commit(0, w, &self.trace, self.snapshot_at(w.tick))?;
+            self.trace.clear();
+        }
+        Ok(())
+    }
+}
+
+/// State of one cataclysm fork besides its world.
+#[derive(Default, Serialize, Deserialize)]
+struct CataclysmFork {
+    ckpt: Option<checkpoints::Entry>,
+    series: Vec<Value>,
+}
+
+fn evolution(out: &Path, a: &EvolutionArgs, ticks: &EvolutionTicks) -> Result<()> {
+    let profile = a.profile;
+    let evo_ticks = ticks.canonical;
+    ensure!(
+        a.save_every > 0 && a.save_every % HISTORY_BATCH == 0,
+        "--save-every must be a multiple of {HISTORY_BATCH}, the length of a history batch"
+    );
+    let db_path = out.join("canonical.sqlite");
+    let phases = Phases::open(
+        &out.join("evolution_phases"),
+        "evolution",
+        phase_key(profile, ticks)?,
+        a.save_every,
+        a.fresh,
+        // The log goes first: a new database must never meet the log of an old one.
+        || {
+            for name in ["canonical.sqlite-wal", "canonical.sqlite-shm", "canonical.sqlite"] {
+                let path = out.join(name);
+                if path.exists() {
+                    fs::remove_file(path)?;
+                }
+            }
+            Ok(())
+        },
+    )?;
+    let phases = &phases;
+    let ratio = calibrate(out, profile, ticks.calibration, a.threads, phases)?;
+    phases.bind("photon_ratio", json!(ratio))?;
     let qa = out.join("qa_checkpoints");
     fs::create_dir_all(&qa)?;
     let mut entries = Vec::new();
@@ -1473,22 +1857,24 @@ fn evolution(out: &Path, profile: PhysicsProfile) -> Result<()> {
     let db_path_ref: &Path = &db_path;
     let (w, control): (World, World) = std::thread::scope(|s| -> Result<(World, World)> {
         let h_canon = s.spawn(move || -> Result<World> {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(6)
-                .stack_size(8 * 1024 * 1024)
-                .build()?;
-            pool.install(|| -> Result<World> {
-                let mut db = History::open(db_path_ref)?;
-                db.create(0, "canonical", &w)?;
-                let mut trace = Vec::with_capacity(512);
-                for _ in 0..evo_ticks {
-                    sim(w.step())?;
-                    trace.push(Trace::observe(&w));
-                    if trace.len() == 512 || w.tick == evo_ticks {
-                        db.commit(0, &w, &trace, w.tick % 8192 == 0 || w.tick == evo_ticks)?;
-                        trace.clear();
-                    }
-                }
+            world_pool(a.threads.unwrap_or(6))?.install(|| -> Result<World> {
+                let mut history: Option<HistoryRecorder> = None;
+                let (w, ()) = phases.step(
+                    "canonical",
+                    || Ok((w, ())),
+                    |w, _| w.tick >= evo_ticks,
+                    |w, _| {
+                        let recorder = match &mut history {
+                            Some(h) => h,
+                            None => history.insert(HistoryRecorder::open(db_path_ref, w, evo_ticks)?),
+                        };
+                        sim(w.step())?;
+                        recorder.record(w)
+                    },
+                )?;
+                drop(history);
+                ensure!(db_path_ref.exists(), "{} is gone", db_path_ref.display());
+                let db = History::open(db_path_ref)?;
                 db.flush()?;
                 let restored = db.restore(0, w.tick)?;
                 ensure!(
@@ -1501,12 +1887,13 @@ fn evolution(out: &Path, profile: PhysicsProfile) -> Result<()> {
             })
         });
         let h_ctrl = s.spawn(move || -> Result<World> {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(6)
-                .stack_size(8 * 1024 * 1024)
-                .build()?;
-            pool.install(|| -> Result<World> {
-                sim(control.advance(evo_ticks))?;
+            world_pool(a.threads.unwrap_or(6))?.install(|| -> Result<World> {
+                let (control, ()) = phases.step(
+                    "control",
+                    || Ok((control, ())),
+                    |w, _| w.tick >= evo_ticks,
+                    |w, _| sim(w.step()),
+                )?;
                 sim(control.audit())?;
                 Ok(control)
             })
@@ -1528,7 +1915,7 @@ fn evolution(out: &Path, profile: PhysicsProfile) -> Result<()> {
     let (hardcoded_v_ratio, hardcoded_taxis_gain) =
         sim_life::taxis_assay(&w.life.organisms, CANONICAL_SEED);
 
-    entries.push(checkpoints::write(
+    entries.push(write_gate_checkpoint(
         &qa,
         "canonical-200k",
         &w,
@@ -1539,8 +1926,8 @@ fn evolution(out: &Path, profile: PhysicsProfile) -> Result<()> {
     )?);
 
     let mut twin = w.clone();
-    sim(twin.advance(evo_ticks + 256))?;
-    entries.push(checkpoints::write(
+    sim(twin.advance(evo_ticks + ticks.twin))?;
+    entries.push(write_gate_checkpoint(
         &qa,
         "forked-twin",
         &twin,
@@ -1551,7 +1938,13 @@ fn evolution(out: &Path, profile: PhysicsProfile) -> Result<()> {
     )?);
 
     // Gate 2C: 60,000-tick molecular viral coevolution twin fork + 7th checkpoint (`viral-2c.gnsz`)!
-    let (viral_entry, viral_report) = run_viral_2c(&w, &qa, out)?;
+    let viral_run = ViralRun {
+        ticks: ticks.viral,
+        threads: a.threads.unwrap_or(6),
+        phases,
+    };
+    let (viral_entry, viral_report, _) =
+        run_viral_2c_phases(&w, &qa, out, None, "viral_2c.json", true, &viral_run)?;
     if let Some(ve) = viral_entry {
         entries.push(ve);
     }
@@ -1559,64 +1952,73 @@ fn evolution(out: &Path, profile: PhysicsProfile) -> Result<()> {
     // Gate 2D: 262,144-tick Impact & LIP twin forks + checkpoints (`bolide-impact`, `lip-eruption`).
     // Run all 3 independent scenarios concurrently on dedicated 4-thread Rayon pools (`3 x 4t`, bit-exact).
     let qa_ref: &Path = &qa;
+    let w_ref: &World = &w;
     let mut curves = BTreeMap::new();
-    let cat_runs: Result<Vec<(&'static str, Option<checkpoints::Entry>, Value)>> =
+    let cat_runs: Result<Vec<(&'static str, (Option<checkpoints::Entry>, Value))>> =
         std::thread::scope(|s| {
             let handles: Vec<_> = ["control", "impact", "lip"]
                 .into_iter()
                 .map(|scenario| {
-                    let mut fork = w.clone();
-                    s.spawn(move || -> Result<(&'static str, Option<checkpoints::Entry>, Value)> {
-                        let pool = rayon::ThreadPoolBuilder::new()
-                            .num_threads(4)
-                            .stack_size(8 * 1024 * 1024)
-                            .build()?;
-                        pool.install(|| -> Result<(&'static str, Option<checkpoints::Entry>, Value)> {
-                            let origin = fork.tick;
-                            if scenario == "impact" {
-                                fork.geo.trigger_impact(origin + 1);
-                            }
-                            if scenario == "lip" {
-                                fork.geo.trigger_lip(origin + 1);
-                            }
-                            let mut ckpt = None;
-                            let mut series = vec![obs(&fork)];
-                            for t in 1..=cat_ticks {
-                                sim(fork.step())?;
-                                if scenario == "impact" && t == 257 {
-                                    ckpt = Some(checkpoints::write(
-                                        qa_ref,
-                                        "bolide-impact",
-                                        &fork,
-                                        &format!(
-                                            "Paired bolide impact twin at end of its finite 256-tick plume injection with crater, Ir ejecta, tsunami, and PAR extinction. {}",
-                                            physics_sentence(&fork)
-                                        ),
-                                    )?);
-                                }
-                                if scenario == "lip" && t == 32_768 {
-                                    ckpt = Some(checkpoints::write(
-                                        qa_ref,
-                                        "lip-eruption",
-                                        &fork,
-                                        &format!(
-                                            "Paired mantle-plume LIP twin at day two of its progressive SO2/CO2 volcanic release. {}",
-                                            physics_sentence(&fork)
-                                        ),
-                                    )?);
-                                }
-                                if t % 2048 == 0 {
-                                    series.push(obs(&fork));
-                                }
-                            }
+                    s.spawn(move || -> Result<(&'static str, (Option<checkpoints::Entry>, Value))> {
+                        let phase = format!("cataclysm_{scenario}");
+                        let run_fork = || -> Result<(Option<checkpoints::Entry>, Value)> {
+                            let origin = w_ref.tick;
+                            let (fork, state) = phases.step(
+                                &phase,
+                                || {
+                                    let mut fork = w_ref.clone();
+                                    if scenario == "impact" {
+                                        fork.geo.trigger_impact(origin + 1);
+                                    }
+                                    if scenario == "lip" {
+                                        fork.geo.trigger_lip(origin + 1);
+                                    }
+                                    let series = vec![obs(&fork)];
+                                    Ok((fork, CataclysmFork { ckpt: None, series }))
+                                },
+                                |fork, _| fork.tick >= origin + ticks.cataclysm,
+                                |fork, state| {
+                                    sim(fork.step())?;
+                                    let t = fork.tick - origin;
+                                    if scenario == "impact" && t == ticks.impact_checkpoint {
+                                        state.ckpt = Some(write_gate_checkpoint(
+                                            qa_ref,
+                                            "bolide-impact",
+                                            fork,
+                                            &format!(
+                                                "Paired bolide impact twin at end of its finite 256-tick plume injection with crater, Ir ejecta, tsunami, and PAR extinction. {}",
+                                                physics_sentence(fork)
+                                            ),
+                                        )?);
+                                    }
+                                    if scenario == "lip" && t == ticks.lip_checkpoint {
+                                        state.ckpt = Some(write_gate_checkpoint(
+                                            qa_ref,
+                                            "lip-eruption",
+                                            fork,
+                                            &format!(
+                                                "Paired mantle-plume LIP twin at day two of its progressive SO2/CO2 volcanic release. {}",
+                                                physics_sentence(fork)
+                                            ),
+                                        )?);
+                                    }
+                                    if t % 2048 == 0 {
+                                        state.series.push(obs(fork));
+                                    }
+                                    Ok(())
+                                },
+                            )?;
                             sim(fork.audit())?;
                             let val = json!({
-                                "series": series,
+                                "series": state.series,
                                 "atomic_drift": drift(&fork),
                                 "hash": sim(fork.hash())?
                             });
-                            Ok((scenario, ckpt, val))
-                        })
+                            Ok((state.ckpt, val))
+                        };
+                        let result = world_pool(a.threads.unwrap_or(4))?
+                            .install(|| phases.result(&phase, run_fork))?;
+                        Ok((scenario, result))
                     })
                 })
                 .collect();
@@ -1629,7 +2031,7 @@ fn evolution(out: &Path, profile: PhysicsProfile) -> Result<()> {
             }
             Ok(out_vec)
         });
-    for (scenario, ckpt, val) in cat_runs? {
+    for (scenario, (ckpt, val)) in cat_runs? {
         if let Some(ce) = ckpt {
             entries.push(ce);
         }
@@ -1637,23 +2039,25 @@ fn evolution(out: &Path, profile: PhysicsProfile) -> Result<()> {
     }
 
     // Run Snowball glacier and Terrestrial rain-river checkpoints concurrently (`2 x 6t`).
-    let w_ref: &World = &w;
     let ((snow_tick, ice, frozen_bands, snow_entry), (land_entry, land_result)) =
         std::thread::scope(|s| -> Result<((u64, i64, usize, Option<checkpoints::Entry>), (Option<checkpoints::Entry>, Value))> {
             let h_snow = s.spawn(move || -> Result<(u64, i64, usize, Option<checkpoints::Entry>)> {
-                let pool = rayon::ThreadPoolBuilder::new()
-                    .num_threads(6)
-                    .stack_size(8 * 1024 * 1024)
-                    .build()?;
-                pool.install(|| -> Result<(u64, i64, usize, Option<checkpoints::Entry>)> {
-                    let mut snow = w_ref.clone();
-                    snow.geo.solar_factor = 0.55;
-                    let start = snow.tick;
-                    sim(snow.advance(start + 32 * protocol::DAY))?;
+                let run_fork = || -> Result<(u64, i64, usize, Option<checkpoints::Entry>)> {
+                    let (snow, ()) = phases.step(
+                        "snowball",
+                        || {
+                            let mut snow = w_ref.clone();
+                            snow.geo.solar_factor = 0.55;
+                            Ok((snow, ()))
+                        },
+                        |snow, _| snow.tick >= w_ref.tick + ticks.snowball,
+                        |snow, _| sim(snow.step()),
+                    )?;
+                    sim(snow.audit())?;
                     let ice = snow.ledger.amount(Pool::Ice, Species::Water);
                     let frozen_bands = snow.geo.temps.iter().filter(|x| **x < 273.15).count();
                     let entry = if ice > 0 && frozen_bands == snow.geo.temps.len() {
-                        Some(checkpoints::write(
+                        Some(write_gate_checkpoint(
                             qa_ref,
                             "snowball-glacier",
                             &snow,
@@ -1666,14 +2070,12 @@ fn evolution(out: &Path, profile: PhysicsProfile) -> Result<()> {
                         None
                     };
                     Ok((snow.tick, ice, frozen_bands, entry))
-                })
+                };
+                world_pool(a.threads.unwrap_or(6))?.install(|| phases.result("snowball", run_fork))
             });
             let h_land = s.spawn(move || -> Result<(Option<checkpoints::Entry>, Value)> {
-                let pool = rayon::ThreadPoolBuilder::new()
-                    .num_threads(6)
-                    .stack_size(8 * 1024 * 1024)
-                    .build()?;
-                pool.install(|| terrestrial(w_ref, qa_ref))
+                let run_fork = || terrestrial(w_ref, qa_ref, ticks, phases);
+                world_pool(a.threads.unwrap_or(6))?.install(|| phases.result("terrestrial", run_fork))
             });
             let snow_out = h_snow
                 .join()
@@ -1688,6 +2090,12 @@ fn evolution(out: &Path, profile: PhysicsProfile) -> Result<()> {
     }
     if let Some(e) = land_entry {
         entries.push(e);
+    }
+    // Some of these were written by an earlier session.
+    for e in &entries {
+        checkpoints::load(&qa, e).with_context(|| {
+            format!("{} no longer matches its phase; --fresh repeats the run", e.file)
+        })?;
     }
     save(out, "land_fixture.json", &land_result)?;
     save(&qa, "index.json", &entries)?;
@@ -1717,7 +2125,7 @@ fn evolution(out: &Path, profile: PhysicsProfile) -> Result<()> {
         &json!({
             "certified": false,
             "seed": CANONICAL_SEED,
-            "wall_seconds": started.elapsed().as_secs_f64(),
+            "wall_seconds": phases.wall_s(),
             "ticks": evo_ticks,
             "physics": physics_json(&w),
             "control_physics": physics_json(&control),
@@ -1750,7 +2158,14 @@ fn evolution(out: &Path, profile: PhysicsProfile) -> Result<()> {
             "checkpoints": entries
         }),
     )?;
-    Ok(())
+    // Kept out of the report, which must not depend on interruptions.
+    let history: String = phases.result("canonical_history", || {
+        History::open(&db_path)?.content_blake3()
+    })?;
+    let mut record = phases.record()?;
+    record["canonical_history_blake3"] = json!(history);
+    save(out, "evolution_run.json", &record)?;
+    phases.finish()
 }
 
 fn mechanisms(out: &Path) -> Result<()> {
@@ -2436,8 +2851,11 @@ fn main() -> Result<()> {
         fs::create_dir_all(&args.out)?;
     }
     match args.mode {
-        Mode::Evolution { profile } => evolution(&args.out, profile),
-        Mode::CalibrateEcology { profile } => calibrate(&args.out, profile).map(|_| ()),
+        Mode::Evolution(a) => evolution(&args.out, &a, &EvolutionTicks::frozen()?),
+        Mode::CalibrateEcology { profile } => {
+            let ticks = EvolutionTicks::frozen()?.calibration;
+            calibrate(&args.out, profile, ticks, None, &Phases::unsaved()).map(|_| ())
+        }
         Mode::Mechanisms => mechanisms(&args.out),
         Mode::Ablations => {
             let contract = verification::GateContract::load_frozen().map_err(anyhow::Error::msg)?;
@@ -2514,7 +2932,8 @@ fn main() -> Result<()> {
             run_diag_swim(&ckpt, out_opt)
         }
         Mode::Mutations => mutation_harness::run(Some(&args.out)),
-        Mode::Replicates { profile } => replicates(&args.out, profile),
+        Mode::Replicates(a) => replicates(&args.out, &a, &ReplicateTicks::PROTOCOL),
+        Mode::MergeReplicates { part } => merge_replicates(&args.out, &part),
         Mode::RunWorld(run) => run_world::command(&run, &args.out),
         Mode::ScoreWorlds { ckpt, threads } => score_worlds::command(&ckpt, threads, &args.out),
         Mode::Audit => audit(&args.out),
@@ -20793,10 +21212,10 @@ mod tests {
             (vec!["evolution"], PRODUCTION_PROFILE),
             (vec!["evolution", "--profile", "v21-r2"], PhysicsProfile::V21R2),
         ] {
-            let Mode::Evolution { profile } = parse(&argv).unwrap() else {
+            let Mode::Evolution(a) = parse(&argv).unwrap() else {
                 panic!("evolution did not parse");
             };
-            assert_eq!(profile, want);
+            assert_eq!(a.profile, want);
         }
         for mode in ["calibrate-ecology", "replicates", "saturation-bench", "pilot-taxis"] {
             assert!(parse(&[mode, "--profile", "v21-base-16k"]).is_ok(), "{mode}");
@@ -20806,5 +21225,45 @@ mod tests {
         assert!(parse(&run).is_err(), "a run needs a seed or a file");
         assert!(parse(&[&run[..], &["--seed", "1", "--from", "x"]].concat()).is_err());
         assert!(parse(&[&run[..], &["--seed", "1", "--profile", "v21-r2"]].concat()).is_ok());
+    }
+
+    /// After a kill the database may be ahead of the newest world checkpoint. The repeated ticks
+    /// are compared with it; a world that is not the stored one is refused.
+    #[test]
+    fn history_ahead_of_the_checkpoint_is_replayed_not_rewritten() {
+        let dir = store::tests::TempDir::new("history_recorder");
+        const END: u64 = 2_000;
+        let record = |db: &str, mut w: World, until: u64| -> Result<World> {
+            let mut h = HistoryRecorder::open(&dir.0.join(db), &w, END)?;
+            while w.tick < until {
+                sim(w.step())?;
+                h.record(&w)?;
+            }
+            Ok(w)
+        };
+        let content = |db: &str| {
+            History::reader(&dir.0.join(db)).unwrap().content_blake3().unwrap()
+        };
+        let start = World::new(811).unwrap();
+        record("one", start.clone(), END).unwrap();
+        // Killed at 1,100 with the database at 1,024 and the checkpoint at 512, then at 1,600.
+        let at_512 = record("two", start.clone(), 512).unwrap();
+        record("two", at_512.clone(), 1_100).unwrap();
+        record("two", at_512.clone(), 1_600).unwrap();
+        // A world with another history, or one the database has not reached, does not fit.
+        let mut other = World::new(812).unwrap();
+        other.advance(512).unwrap();
+        let err = record("two", other, END).err().unwrap().to_string();
+        assert!(err.contains("differs from the resumed world at tick 512"), "{err}");
+        let mut changed = at_512.clone();
+        changed.life.photon_ratio = 9.0;
+        let err = record("two", changed, END).err().unwrap().to_string();
+        assert!(err.contains("differs from the resumed world"), "{err}");
+        let mut late = at_512.clone();
+        late.advance(1_700).unwrap();
+        assert!(record("two", late.clone(), END).is_err());
+        assert!(record("three", late, END).err().unwrap().to_string().contains("is empty"));
+        record("two", at_512, END).unwrap();
+        assert_eq!(content("one"), content("two"));
     }
 }
