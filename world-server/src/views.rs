@@ -222,7 +222,7 @@ pub struct CellCounts {
 pub struct Slot {
     view: RwLock<Arc<View>>,
     watched: AtomicBool,
-    /// When the last copy was finished and how long it took.
+    /// When the last copy was finished and the expected time of the next one.
     last: Mutex<(Instant, Duration)>,
 }
 
@@ -253,7 +253,8 @@ impl Slot {
         );
         // Freeing a large world takes a third of the copy time; keep it off the simulation thread.
         rayon::spawn(move || drop(old));
-        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = (Instant::now(), start.elapsed());
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        *last = (Instant::now(), expected(last.1, start.elapsed()));
     }
 
     /// Whether a new copy fits the time share of this world, one of `worlds` that take turns.
@@ -261,6 +262,12 @@ impl Slot {
         let (at, cost) = *self.last.lock().unwrap_or_else(|e| e.into_inner());
         at.elapsed() >= spacing(self.watched.load(Ordering::Relaxed), cost, worlds)
     }
+}
+
+/// One copy slowed down by other work must not hold back the next one for long, so the expected
+/// time at most doubles from copy to copy.
+fn expected(last: Duration, took: Duration) -> Duration {
+    took.min((last * 2).max(Duration::from_millis(1)))
 }
 
 fn spacing(watched: bool, cost: Duration, worlds: u32) -> Duration {
@@ -437,5 +444,9 @@ mod tests {
         assert_eq!(spacing(true, Duration::ZERO, 1), FLOOR_WATCHED);
         assert_eq!(spacing(false, Duration::ZERO, 1), FLOOR_IDLE);
         assert!(spacing(false, cost, 1) > spacing(true, cost, 1));
+        assert_eq!(expected(cost, 2 * cost), 2 * cost);
+        assert_eq!(expected(cost, 40 * cost), 2 * cost);
+        assert_eq!(expected(2 * cost, cost), cost);
+        assert!(expected(Duration::ZERO, cost) > Duration::ZERO);
     }
 }
