@@ -223,10 +223,7 @@ fn readers_are_served_while_the_pump_runs_and_a_kill_loses_nothing() {
                     let v = server.get(target);
                     let waited = asked.elapsed();
                     assert!(waited < READ_LIMIT, "{target} took {waited:?}");
-                    let tick = [&v["tick"], &v["page"]["tick"], &v["counts"]["tick"]]
-                        .iter()
-                        .find_map(|t| t.as_u64())
-                        .unwrap();
+                    let tick = v["tick"].as_u64().unwrap();
                     assert!(tick >= last, "{target} went back from {last} to {tick}");
                     // Views show committed ticks only.
                     assert!(tick <= server.head(0), "{target}");
@@ -259,6 +256,84 @@ fn readers_are_served_while_the_pump_runs_and_a_kill_loses_nothing() {
     assert!(server.head(0) >= seen);
     server.wait_head(0, seen + 1);
     assert_eq!(server.get(&target)["hash"], json!(expected));
+}
+
+#[test]
+fn the_pump_reaches_the_same_state_as_a_plain_run() {
+    let f = Folder::new("state");
+    let db = f.path("w.sqlite");
+    let mut server = Server::start(&["--db", &db, "--ticks-per-second", "0", "--until-tick", "8192"]);
+    // Readers trigger as many copies as the pump allows.
+    while server.child.try_wait().unwrap().is_none() {
+        if let Ok(mut s) = TcpStream::connect(&server.address) {
+            let _ = s.write_all(b"GET /api/cells/0 HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n");
+            let _ = s.read_to_end(&mut vec![]);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // This snapshot is the state in the memory of the pump, not a replay.
+    let stored: String = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT digest FROM snapshots WHERE world=0 AND tick=8192",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, hash_at(8192));
+}
+
+#[test]
+fn forks_probes_and_quarantine_leave_the_canonical_world_alone() {
+    let f = Folder::new("forks");
+    let db = f.path("w.sqlite");
+    let server = Server::start(&[
+        "--db",
+        &db,
+        "--forks",
+        "1",
+        "--panic-custom-at",
+        "200",
+        "--ticks-per-second",
+        "0",
+    ]);
+    server.wait_head(0, 400);
+    let worlds = server.get("/api/health")["worlds"].clone();
+    assert_eq!(worlds[0][3], Value::Null);
+    assert_eq!(worlds[1][3], "custom tick failure");
+    // The failed batch was dropped, and readers see the last committed state.
+    let head = worlds[1][2].as_u64().unwrap();
+    assert!(head < 200, "{head}");
+    assert_eq!(server.get("/api/lab/causal?world=1")["tick"], head);
+
+    let (status, v) = server.post(
+        "/api/forks",
+        json!({"world": 0, "tick": 100, "name": "twin", "scenario": "identical"}),
+    );
+    assert_eq!((status, v), (200, json!({"world": 2})));
+    server.wait_head(2, 300);
+    for tick in [100, 300] {
+        assert_eq!(
+            server.get(&format!("/api/history/2/{tick}"))["hash"],
+            server.get(&format!("/api/history/0/{tick}"))["hash"]
+        );
+    }
+
+    let probe = |world: u32| {
+        server.post(
+            "/api/probe",
+            json!({"world": world, "cell": 10, "kind": "acoustic-pulse", "magnitude": 1.0}),
+        )
+    };
+    let (status, v) = probe(2);
+    assert_eq!((status, &v["applied"]), (200, &json!(true)));
+    assert_eq!(probe(2).0, 429);
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(probe(7).0, 400);
+
+    let target = format!("/api/history/0/{}", server.head(0).min(1000));
+    let tick = target.rsplit('/').next().unwrap().parse().unwrap();
+    assert_eq!(server.get(&target)["hash"], json!(hash_at(tick)));
 }
 
 #[test]
@@ -356,8 +431,8 @@ fn the_qa_slot_is_paused_replaceable_and_apart_from_the_forks() {
         ("/api/timeline/999/300", "/tick"),
         ("/api/drill/999/300/17", "/tick"),
         ("/api/slowmo/999/300", "/sample/tick"),
-        ("/api/organisms/999", "/page/tick"),
-        ("/api/cells/999", "/counts/tick"),
+        ("/api/organisms/999", "/tick"),
+        ("/api/cells/999", "/tick"),
         ("/api/lab/causal?world=999", "/tick"),
     ] {
         assert_eq!(server.get(target).pointer(tick), Some(&json!(300)), "{target}");
@@ -366,7 +441,7 @@ fn the_qa_slot_is_paused_replaceable_and_apart_from_the_forks() {
     assert_eq!(server.get("/api/history/999/300")["hash"], hash);
     assert!(server.get("/api/site/999/300/17")["temperature_k"].is_number());
     assert!(!server.get("/api/phylogeny/999")["rows"].as_array().unwrap().is_empty());
-    let id = server.get("/api/organisms/999")["page"]["organisms"][0]["id"].clone();
+    let id = server.get("/api/organisms/999")["organisms"][0]["id"].clone();
     assert_eq!(server.get(&format!("/api/organism/999/{id}"))["tick"], 300);
     let (status, v) = server.post(
         "/api/microscopy/confocal",
@@ -381,7 +456,7 @@ fn the_qa_slot_is_paused_replaceable_and_apart_from_the_forks() {
     // It holds one tick only, and it does not advance.
     assert_eq!(server.request("GET", "/api/history/999/299", None).0, 400);
     std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(server.get("/api/cells/999")["counts"]["tick"], 300);
+    assert_eq!(server.get("/api/cells/999")["tick"], 300);
 
     // Replacement reaches the open socket; extra ticks match an ordinary run.
     let (status, v) = server.post("/api/qa/activate/late", json!({"paused": true, "step_ticks": 5}));

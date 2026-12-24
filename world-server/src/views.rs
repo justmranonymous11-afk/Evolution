@@ -72,7 +72,7 @@ impl View {
         };
         let total = end - first;
         let from = first + offset.min(total);
-        let to = from + limit.min(PAGE_MAX).min(end - from);
+        let to = from + limit.clamp(1, PAGE_MAX).min(end - from);
         let organisms: Vec<OrganismRow> = self.life.organisms[from..to]
             .iter()
             .map(|o| {
@@ -325,13 +325,13 @@ mod tests {
             assert_eq!(n, pages, "limit {limit}");
             assert!(seen.iter().copied().eq(view.life.organisms.iter().map(|o| (o.cell, o.id))));
         }
-        // Far offsets, empty pages and oversized limits stay in bounds.
-        for (offset, limit) in [(616, 10), (usize::MAX, usize::MAX), (0, 0)] {
+        for (offset, limit) in [(616, 10), (usize::MAX, usize::MAX)] {
             let page = view.organisms(None, offset, limit);
             assert!(page.organisms.is_empty(), "{offset} {limit}");
-            assert_eq!(page.total, 616);
+            assert_eq!((page.total, page.next_offset), (616, None));
         }
-        assert!(view.organisms(None, 616, 10).next_offset.is_none());
+        // A zero limit still moves on, so that a client cannot loop forever.
+        assert_eq!(view.organisms(None, 0, 0).next_offset, Some(1));
     }
 
     #[test]

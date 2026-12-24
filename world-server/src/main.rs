@@ -1,5 +1,6 @@
 use anyhow::{anyhow, ensure, Context, Result};
 use axum::{
+    body::Bytes,
     extract::{
         ws::{Message, WebSocketUpgrade},
         Path, Query, State,
@@ -15,7 +16,7 @@ use protocol::{
     wire::{Channel, Frame, PacketBody},
     CustomPhysics, Genome, SimilarityFrame, TimeScales,
 };
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use sim_patho::packet_probe_totals;
 use sim_world::{PhysicalProbeKind, World, CANONICAL_SEED};
@@ -218,7 +219,7 @@ async fn checkpoint(
     Ok(([("content-type", "application/octet-stream")], body).into_response())
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct QaArgs {
     paused: Option<bool>,
@@ -230,11 +231,15 @@ struct QaArgs {
 async fn activate_qa(
     State(s): State<Arc<App>>,
     Path(name): Path<String>,
-    args: Option<Json<QaArgs>>,
+    body: Bytes,
 ) -> HttpResult {
-    let (paused, step_ticks) = args.map_or((None, None), |Json(a)| (a.paused, a.step_ticks));
-    let step_ticks = step_ticks.unwrap_or(0);
-    if paused == Some(false) {
+    let args: QaArgs = if body.is_empty() {
+        QaArgs::default()
+    } else {
+        serde_json::from_slice(&body).map_err(bad)?
+    };
+    let step_ticks = args.step_ticks.unwrap_or(0);
+    if args.paused == Some(false) {
         return Err(bad("the QA world is always paused; use step_ticks to advance it"));
     }
     if step_ticks > QA_STEP_MAX {
@@ -476,6 +481,13 @@ async fn organism_detail(
     })))
 }
 
+/// The fields of `body` and the world they belong to, in one object.
+fn in_world(world: u32, body: impl Serialize) -> HttpResult {
+    let mut out = serde_json::to_value(body).map_err(bad)?;
+    out["world"] = json!(world);
+    Ok(Json(out))
+}
+
 #[derive(Deserialize)]
 struct OrganismsQuery {
     cell: Option<usize>,
@@ -496,12 +508,11 @@ async fn organism_list(
         q.offset.unwrap_or(0),
         q.limit.unwrap_or(views::PAGE_DEFAULT),
     );
-    Ok(Json(json!({"world": id, "page": page})))
+    in_world(id, page)
 }
 
 async fn cell_counts(State(s): State<Arc<App>>, Path(id): Path<u32>) -> HttpResult {
-    let counts = s.view(id)?.cell_counts();
-    Ok(Json(json!({"world": id, "counts": counts})))
+    in_world(id, s.view(id)?.cell_counts())
 }
 
 /// Accepts a 64-bit value as a number or as decimal text. Browsers round numbers above 2^53.
