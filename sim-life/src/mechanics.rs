@@ -7797,23 +7797,59 @@ fn calibration_geom_key(g: &Graph, n: usize, swim_pitched: bool, cache: &Mechani
 
 const CAL_L1_SLOTS: usize = 512;
 const CAL_L2_SHARDS: usize = 64;
-const CAL_L2_SLOTS: usize = 128;
+const CAL_L2_SETS: usize = 128;
+const CAL_L2_WAYS: usize = 8;
+const CAL_EMPTY: (u64, u64, f64, f64) = (0, 0, 0.0, 1.0);
+
+/// One lock's worth of the shared table: `CAL_L2_SETS` sets, each ordered most recently used first.
+/// A miss costs a full probe run (milliseconds), so the table must hold every geometry of a mature
+/// world at once without slot conflicts.
+type CalShard = Box<[[(u64, u64, f64, f64); CAL_L2_WAYS]; CAL_L2_SETS]>;
 
 thread_local! {
     static CAL_L1: std::cell::RefCell<Box<[(u64, u64, f64, f64); CAL_L1_SLOTS]>> =
-        std::cell::RefCell::new(Box::new([(0, 0, 0.0, 1.0); CAL_L1_SLOTS]));
+        std::cell::RefCell::new(Box::new([CAL_EMPTY; CAL_L1_SLOTS]));
 }
 
-fn cal_l2_shards() -> &'static [std::sync::Mutex<Box<[(u64, u64, f64, f64); CAL_L2_SLOTS]>>; CAL_L2_SHARDS] {
-    static SHARDS: std::sync::OnceLock<
-        Box<[std::sync::Mutex<Box<[(u64, u64, f64, f64); CAL_L2_SLOTS]>>; CAL_L2_SHARDS]>,
-    > = std::sync::OnceLock::new();
+fn cal_l2_shards() -> &'static [std::sync::Mutex<CalShard>; CAL_L2_SHARDS] {
+    static SHARDS: std::sync::OnceLock<Box<[std::sync::Mutex<CalShard>; CAL_L2_SHARDS]>> =
+        std::sync::OnceLock::new();
     SHARDS.get_or_init(|| {
         let v: Vec<_> = (0..CAL_L2_SHARDS)
-            .map(|_| std::sync::Mutex::new(Box::new([(0, 0, 0.0, 1.0); CAL_L2_SLOTS])))
+            .map(|_| std::sync::Mutex::new(Box::new([[CAL_EMPTY; CAL_L2_WAYS]; CAL_L2_SETS])))
             .collect();
         v.into_boxed_slice().try_into().ok().unwrap()
     })
+}
+
+#[inline]
+fn cal_l2_index(k_lo: u64) -> (usize, usize) {
+    (
+        (k_lo as usize) & (CAL_L2_SHARDS - 1),
+        ((k_lo >> 6) as usize) & (CAL_L2_SETS - 1),
+    )
+}
+
+fn cal_l2_lookup(k_lo: u64, k_hi: u64) -> Option<(f64, f64)> {
+    let (shard, set) = cal_l2_index(k_lo);
+    let mut tbl = cal_l2_shards()[shard].lock().ok()?;
+    let ways = &mut tbl[set];
+    let w = ways.iter().position(|e| e.0 == k_lo && e.1 == k_hi)?;
+    ways[..=w].rotate_right(1);
+    Some((ways[0].2, ways[0].3))
+}
+
+fn cal_l2_store(k_lo: u64, k_hi: u64, rest_fwd: f64, turn_sign: f64) {
+    let (shard, set) = cal_l2_index(k_lo);
+    if let Ok(mut tbl) = cal_l2_shards()[shard].lock() {
+        let ways = &mut tbl[set];
+        let w = ways
+            .iter()
+            .position(|e| e.0 == k_lo && e.1 == k_hi)
+            .unwrap_or(CAL_L2_WAYS - 1);
+        ways[..=w].rotate_right(1);
+        ways[0] = (k_lo, k_hi, rest_fwd, turn_sign);
+    }
 }
 
 /// Non-recursive intrinsic developmental still-water calibration called ONCE per unique
@@ -7839,24 +7875,17 @@ fn calibrate_intrinsic_axes(g: &Graph, n: usize, swim_pitched: bool, cache: &mut
         cache.refresh_hinge_lat_arms();
         return;
     }
-    let shard_idx = (k_lo as usize) & (CAL_L2_SHARDS - 1);
-    let l2_slot = ((k_lo >> 6) as usize) & (CAL_L2_SLOTS - 1);
-    if let Ok(tbl) = cal_l2_shards()[shard_idx].lock() {
-        let entry = tbl[l2_slot];
-        if entry.0 == k_lo && entry.1 == k_hi {
-            let (rf, ts) = (entry.2, entry.3);
-            drop(tbl);
-            CAL_L1.with(|cell| {
-                cell.borrow_mut()[l1_slot] = (k_lo, k_hi, rf, ts);
-            });
-            {
-                let geom = std::sync::Arc::make_mut(&mut cache.geom);
-                geom.rest_fwd = rf;
-                geom.turn_sign = ts;
-            }
-            cache.refresh_hinge_lat_arms();
-            return;
+    if let Some((rf, ts)) = cal_l2_lookup(k_lo, k_hi) {
+        CAL_L1.with(|cell| {
+            cell.borrow_mut()[l1_slot] = (k_lo, k_hi, rf, ts);
+        });
+        {
+            let geom = std::sync::Arc::make_mut(&mut cache.geom);
+            geom.rest_fwd = rf;
+            geom.turn_sign = ts;
         }
+        cache.refresh_hinge_lat_arms();
+        return;
     }
     let still_env = StepEnv {
         water: MediumProps::water(),
@@ -8162,9 +8191,7 @@ fn calibrate_intrinsic_axes(g: &Graph, n: usize, swim_pitched: bool, cache: &mut
     CAL_L1.with(|cell| {
         cell.borrow_mut()[l1_slot] = (k_lo, k_hi, rf_out, ts_out);
     });
-    if let Ok(mut tbl) = cal_l2_shards()[shard_idx].lock() {
-        tbl[l2_slot] = (k_lo, k_hi, rf_out, ts_out);
-    }
+    cal_l2_store(k_lo, k_hi, rf_out, ts_out);
 }
 
 /// Local physical properties of the surrounding fluid/gas medium.
