@@ -20,6 +20,17 @@ The server creates the database if it does not exist. There are three ways to st
 
 To resume, run the same command again: an existing database continues at its committed tick and `--bootstrap` is ignored. Other devices on the same reachable network can use the host's IP address and port 8080. `--static-dir DIR` also serves a built browser client (a folder with `index.html`) on that port.
 
+### See the world in a browser
+
+`web-client/` draws the planet, the sea bed and single organisms from the live stream. Build it once with Node 22 or later, then let the server host it:
+
+```sh
+(cd web-client && npm ci && npm run build)
+scripts/heavy target/release/world-server --db run/live.sqlite --checkpoints artifacts/qa_checkpoints --bind 0.0.0.0:8080 --static-dir web-client/dist
+```
+
+Open `http://localhost:8080/`. Start from an evolved world with `--bootstrap FILE.gnsz`; a new world holds only its 16 founders. Controls, options and what is streamed or illustrative are listed in [web-client/README.md](web-client/README.md).
+
 `--ticks-per-second` is an upper limit. A mature world with thousands of organisms runs at a few ticks per second. Readers do not slow down with it: they get the newest published copy of the world, which can be a few ticks old.
 
 | Interface | Content |

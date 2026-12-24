@@ -1,9 +1,37 @@
 # Genesis Engine v2.1 — Live Engineering & Scientific Progress Status
 
-**Snapshot Date:** `2026-12-23` (see section 0; sections 1-4 date from `2026-12-17`)  
+**Snapshot Date:** `2026-12-24` (see section 00; section 0 is `2026-12-23`, sections 1-4 date from `2026-12-17`)  
 **Last GitHub Push (`origin/main` prior to this checkpoint):** `cbfe83e` (`2026-11-30 21:47:33 UTC`)  
 **Frozen Gate Spec (`verification/gates.toml` BLAKE3):** `b04c382b83ccf0bbb3de93e2c1bc5d8646718d8b6de6369f88756cb0917e11fc` *(untouched)*  
 **Overall Certification Status:** **IN PROGRESS (`certified: false`)** — Phase A Step 1 deep scientific remediation & performance engineering checkpoint; **not yet Gate 1–5 certified**.
+
+---
+
+## 00. Update 2026-12-24: week 1
+
+This section supersedes section 0. Owner decisions are in `docs/DECISIONS.md`. No gate is newly passed: Gate 1 passed on the old physics only, Gates 2 to 5 are open.
+
+### Done
+- **Clean-up.** The slower legged-solver change is reverted. A 40,000-tick replay is byte-identical to the archived world.
+- **One physics profile.** `v21-base` (production default), `v21-base-16k` and `v21-r2` are named profiles. The strain limit of 16,384 belongs to `v21-base-16k` and `v21-r2`; production stays at 4,096 until a profile is chosen. The Gate 2A swim test now uses the settings of the world it scores.
+- **Long runs resume.** `run-world`, `evolution` and `replicates` continue after a hard kill with identical results. `replicates --pairs` and `merge-replicates` split the 24 eruption worlds between machines. Two gate runs cannot be mixed in one folder.
+- **Speed.** Repeated work was removed (calibration cache conflicts, rest poses, spore development) with bit-identical results. Seed 20261224 reproduces the archived hashes at ticks 40,000 and 40,960. CPU gain by world: about 7x (seed 20261224, tick 40,960), 2.5x (seed 20261150, tick 40,128), 1.1x (seed 20261128, tick 200,000, older physics). Gate 1 fixture: not slower.
+- **Server.** Readers no longer wait for the simulation. On a mature world the slowest `/api/health` answer fell from about 45 s to under 0.1 s. New: static hosting, QA slot (world 999), organism and cell listings, area-of-interest streaming, bounded background jobs.
+- **First browser view** in `web-client/`: planet, sea bed and single organisms from the live stream, WebGL2, no mock data. Reviewed and corrected once. Seen only in headless Chromium with software rendering.
+
+### Measured, not solved
+- Nine saved worlds were scored with the honest swim test. None passes Gate 2A (needs `v_ratio > 3` and `taxis_gain > 0`). Best `v_ratio` is 1.99 (seed 20261128); two worlds steer reliably (8 of 8 rotations) but swim at 0.16 and 0.04. The newest world: 0.07, 0 of 8 rotations.
+- Energy level 4.5 remains the selected value, also with `v21-r2`.
+
+### Open
+1. Eruption trial on a mature world, and the first 200,000-tick worlds on `v21-r2`.
+2. Evolution rounds for Gate 2A (at most 4 rounds or 12 days).
+3. Most CPU of the 200,000-tick world goes to live bodies with more than 8 nodes, which have no batch solver path.
+4. Some streamed bodies reach up to 2.8 cm below the bed of their cell. Cause not yet known.
+5. Anchored flora is streamed without size or shape, so the browser cannot draw it.
+6. `diag-fused` fails its pinned hash. The pin predates checkpoint formats 13 to 15; nothing else is known to differ, but that is not proven for its virus-seeded world.
+7. Use a separate `--out` for certification runs: a world-server test expects the old file in `artifacts/qa_checkpoints/`.
+8. Gate 3 evidence (100,000-tick soak and recovery) has not been produced with the new server.
 
 ---
 
