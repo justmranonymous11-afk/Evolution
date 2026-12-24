@@ -100,6 +100,14 @@ describe('body diagram', () => {
     expect(Math.abs(b[2])).toBeCloseTo(1, 2)
   })
 
+  it('draws a body upright', () => {
+    const c = body(1, [0, 0, 0])
+    c.nodes.set([0, 0, 0, 0.004, 0.01, 0, 0.03, 0.004, -0.01, 0, 0.03, 0.004])
+    const y = [...bodyDiagram(c, 'red', 200, 100).matchAll(/cy="([\d.]+)"/g)].map((m) => Number(m[1]))
+    expect(y[0]).toBeGreaterThan(y[1])
+    expect(y[1]).toBeCloseTo(y[2], 6)
+  })
+
   it('draws every node and one limb per joint', () => {
     const svg = bodyDiagram(body(1, chain(5)), 'rgb(1 2 3)', 200, 100)
     expect(svg.match(/<circle/g)).toHaveLength(5)

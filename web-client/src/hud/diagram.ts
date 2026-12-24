@@ -48,7 +48,10 @@ export function bodyLength(nodes: ArrayLike<number>): number {
 export function bodyDiagram(c: Creature, pigment: string, width: number, height: number): string {
   const n = c.parents.length
   const points: V3[] = Array.from({ length: n }, (_, i) => [c.nodes[4 * i], c.nodes[4 * i + 1], c.nodes[4 * i + 2]])
-  const [a, b] = widestAxes(points)
+  const [first, second] = widestAxes(points)
+  // Up in the world is up on the card.
+  const [a, rise] = Math.abs(first[2]) > Math.abs(second[2]) ? [second, first] : [first, second]
+  const b = rise[2] < 0 ? scale(rise, -1) : rise
   const flat = points.map((p, i) => ({ x: dot(p, a), y: dot(p, b), r: c.nodes[4 * i + 3] }))
   const lo = [Math.min(...flat.map((p) => p.x - p.r)), Math.min(...flat.map((p) => p.y - p.r))]
   const hi = [Math.max(...flat.map((p) => p.x + p.r)), Math.max(...flat.map((p) => p.y + p.r))]

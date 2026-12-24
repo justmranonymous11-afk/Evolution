@@ -110,6 +110,9 @@ export class Creatures {
     return this.factory.pending
   }
 
+  /** Meshes have arrived since the last picture, so it is out of date. */
+  arrived = false
+
   private store(order: MeshOrder, mesh: BodyMesh): void {
     const { gl } = this
     const array = gl.createVertexArray()
@@ -137,6 +140,7 @@ export class Creatures {
       used: this.frame,
     })
     this.bytes += bytes
+    this.arrived = true
     this.evict()
   }
 
@@ -154,6 +158,7 @@ export class Creatures {
 
   update(world: WorldModel, span: Span<LifeState> | null, focus: V3, eye: V3, forward: V3, pixelsPerRadian: number, seaLevelM: number): void {
     this.frame++
+    this.arrived = false
     this.placed = []
     const surface = world.surface
     if (!span || !surface) {

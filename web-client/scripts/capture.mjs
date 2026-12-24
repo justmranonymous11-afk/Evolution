@@ -64,6 +64,8 @@ async function shot(name, code, arg, before = '') {
   await settle()
   if (before) await run(before)
   await page.waitForTimeout(300)
+  const id = await page.evaluate(() => String(window.observatory.selected ?? ''))
+  if (id && !(await run('return app.shows(BigInt(arg))', id))) problems.push(`${name}: organism ${id} is not in the picture`)
   const path = join(out, `${name}.png`)
   await page.screenshot({ path })
   const tick = await page.evaluate(() => document.querySelector('.masthead')?.innerText.match(/Tick\s+([\d,]+)/)?.[1] ?? '?')
@@ -81,7 +83,12 @@ try {
   await shot('limb', `app.go('terminator', true)`)
   const beds = await run('return app.bedScenes.map((s) => ({ cell: s.cell, creatures: s.creatures.length }))')
   if (beds.length === 0) problems.push('no populated sea bed in the streamed world')
-  else await shot('seabed', 'app.visit(arg, true)', beds[0].cell)
+  else {
+    await shot('seabed', 'app.visit(arg, true)', beds[0].cell)
+    const drawn = await run('return app.renderer.creatures.placed.filter((p) => app.shows(p.creature.id)).length')
+    console.log(`${drawn} organisms in the sea bed picture`)
+    if ((!only || only.includes('seabed')) && drawn < 3) problems.push(`seabed: only ${drawn} organisms in the picture`)
+  }
 
   // Organisms die while the pictures are taken, so there are spare candidates, most different first.
   const spare = await run('return app.differentBodies(12).map((c) => ({ id: String(c.id), nodes: c.parents.length }))')

@@ -63,7 +63,6 @@ export class Observatory {
   private countFault: string | null = null
   private awake = true
   private lastPlayhead = -1
-  private lastMeshes = 0
   private lastHudAt = 0
   private frameMs = 16
   private sharpness = 1
@@ -447,7 +446,7 @@ export class Observatory {
   /** Nothing left to load, build or move for the current picture. */
   get settled(): boolean {
     return this.world.ready && this.nav !== null && !this.nav.moving && !this.awake
-      && this.renderer.creatures.pending === 0 && !this.renderer.adapting && this.drawnRatio === this.fullRatio
+      && this.renderer.creatures.pending === 0 && !this.renderer.creatures.arrived && !this.renderer.adapting && this.drawnRatio === this.fullRatio
       && (this.nav.view.distance > 20 || (this.world.life.newest !== null && !this.newWindow))
   }
 
@@ -475,16 +474,15 @@ export class Observatory {
     if (!this.census && this.countFault && now - this.lastCensusAt > CENSUS_EVERY_MS) void this.count()
 
     const { nav, renderer, hud } = this
-    const { pending } = renderer.creatures
+    const { pending, arrived } = renderer.creatures
     const moving = nav.moving
-    // While bodies are still being meshed, look for finished ones at a relaxed pace.
-    const arrivals = pending !== this.lastMeshes || (pending > 0 && now - this.lastDrawAt > 500)
+    // While more bodies are being meshed, show the finished ones at a relaxed pace.
+    const arrivals = arrived && (pending === 0 || now - this.lastDrawAt > 500)
     const fresh = moving || this.awake || playhead !== this.lastPlayhead || arrivals || renderer.adapting
     this.track(now, moving)
     if (!fresh && this.drawnRatio === this.fullRatio) return
     this.awake = false
     this.lastPlayhead = playhead
-    this.lastMeshes = pending
     const view = nav.update(now)
     if (view.distance < CELL_VIEW_M) this.aim(nearestCell(view.dir))
     this.chooseRatio(now, moving)
@@ -568,6 +566,16 @@ export class Observatory {
       this.canvas.style.cursor = hit ? 'pointer' : ''
       hud.setHover(hit && `Organism ${hit.creature.id}, ${formatLength(bodyLength(hit.creature.nodes))}`, x, y)
     }
+  }
+
+  /** Whether the body of `id` was drawn in the last picture, with its middle inside the frame. */
+  shows(id: bigint): boolean {
+    const p = this.renderer.creatures.placed.find((q) => q.creature.id === id)
+    if (!p?.mesh || !this.nav) return false
+    const w = this.canvas.clientWidth
+    const h = this.canvas.clientHeight
+    const s = toScreen(poseOf(this.nav.view, this.world.radiusM), this.nav.view.shift, p.centre, w, h)
+    return s.depth > 0 && s.x > 0 && s.x < w && s.y > 0 && s.y < h
   }
 
   /** Scenes whose organisms live on the bed, best first. */
