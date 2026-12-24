@@ -928,6 +928,17 @@ fn calibrate(
     Ok(ratio)
 }
 
+/// Checkpoints a gate run can write to `qa_checkpoints`.
+const GATE_CHECKPOINTS: [&str; 7] = [
+    "canonical-200k",
+    "forked-twin",
+    "viral-2c",
+    "bolide-impact",
+    "lip-eruption",
+    "snowball-glacier",
+    "terrestrial-rain-river",
+];
+
 /// `checkpoints::write`, flushed: a saved phase refers to the file, also after a power cut.
 fn write_gate_checkpoint(
     qa: &Path,
@@ -935,6 +946,7 @@ fn write_gate_checkpoint(
     w: &World,
     provenance: &str,
 ) -> Result<checkpoints::Entry> {
+    ensure!(GATE_CHECKPOINTS.contains(&name), "{name} is not in GATE_CHECKPOINTS");
     let entry = checkpoints::write(qa, name, w, provenance)?;
     let file = fs::OpenOptions::new().write(true).open(qa.join(&entry.file))?;
     file.sync_all()?;
@@ -1442,6 +1454,8 @@ fn phase_key(profile: PhysicsProfile, ticks: &impl Serialize) -> Result<Key> {
 }
 
 const REPLICATE_PAIRS: usize = 12;
+const REPLICATES: &str = "paired_replicates.json";
+const REPLICATES_RECORD: &str = "replicates_run.json";
 
 #[derive(Clone, Copy, Debug, Serialize)]
 struct ReplicateTicks {
@@ -1514,7 +1528,7 @@ struct ReplicatesArgs {
     /// Threads per world; up to three worlds run at once.
     #[arg(long, default_value_t = 4)]
     threads: usize,
-    /// Delete the phases saved in --out and start again.
+    /// Delete the saved phases and the results in --out and start again.
     #[arg(long, default_value_t = false)]
     fresh: bool,
 }
@@ -1543,7 +1557,12 @@ fn replicates(out: &Path, a: &ReplicatesArgs, ticks: &ReplicateTicks) -> Result<
     key.insert("probe_blake3".into(), json!(sim(probe.hash())?));
 
     let dir = out.join("replicate_phases");
-    let phases = Phases::open(&dir, "replicates", key.clone(), a.save_every, a.fresh, || Ok(()))?;
+    // The record is there without phases when it came from merge-replicates.
+    phases::refuse_orphan(&dir, &out.join(REPLICATES_RECORD), a.fresh)?;
+    // Parts keep their own key and may come from other machines, so they stay.
+    let phases = Phases::open(&dir, "replicates", key.clone(), a.save_every, a.fresh, || {
+        phases::remove_results(out, [REPLICATES, REPLICATES_RECORD])
+    })?;
     let wanted = a.pairs.clone().unwrap_or(PairList((0..REPLICATE_PAIRS).collect()));
     let phase = |j: usize| format!("pair_{j:02}");
     let mut pending = Vec::new();
@@ -1641,23 +1660,37 @@ fn replicate_pair(
     }))
 }
 
-/// `paired_replicates.json` stays the plain list of rows the assessment reads; the key and how
-/// the rows were made go beside it.
+/// `REPLICATES` stays the plain list of rows the assessment reads; the key and how the rows were
+/// made go beside it.
 fn save_replicates(out: &Path, all: &ReplicatePart, record: &Value) -> Result<()> {
     ensure!(
         all.pairs.keys().copied().eq(0..REPLICATE_PAIRS),
         "not all {REPLICATE_PAIRS} pairs are there"
     );
-    save(out, "replicates_run.json", record)?;
-    save(out, "paired_replicates.json", &all.pairs.values().collect::<Vec<_>>())
+    save(out, REPLICATES_RECORD, record)?;
+    save(out, REPLICATES, &all.pairs.values().collect::<Vec<_>>())
 }
 
-/// Joins parts whose keys are equal: one binary, contract, profile and photon ratio.
-fn merge_replicates(out: &Path, parts: &[PathBuf]) -> Result<()> {
+/// Joins parts whose keys are equal: one binary, contract, profile and photon ratio. They must
+/// have been made with the frozen contract and the tick counts `ticks`.
+fn merge_replicates(out: &Path, parts: &[PathBuf], ticks: &ReplicateTicks) -> Result<()> {
+    let required = Key::from_iter([
+        ("contract_blake3".to_string(), json!(verification::FROZEN_GATES)),
+        ("ticks".to_string(), json!(ticks)),
+    ]);
     let mut all: Option<ReplicatePart> = None;
     let mut from = Vec::new();
     for path in parts {
         let part: ReplicatePart = store::read_json(path)?;
+        let mut made_with = part.key.clone();
+        made_with.retain(|k, _| required.contains_key(k));
+        let diff = phases::key_difference(&made_with, &required);
+        ensure!(
+            diff.is_empty(),
+            "{} was not made with the protocol, not merging:\n  {}",
+            path.display(),
+            diff.join("\n  ")
+        );
         let pairs = PairList(part.pairs.keys().copied().collect());
         from.push(json!({ "file": path.display().to_string(), "pairs": pairs.to_string() }));
         let Some(all) = &mut all else {
@@ -1681,8 +1714,9 @@ fn merge_replicates(out: &Path, parts: &[PathBuf]) -> Result<()> {
     let missing: BTreeSet<usize> =
         (0..REPLICATE_PAIRS).filter(|j| !all.pairs.contains_key(j)).collect();
     ensure!(missing.is_empty(), "pairs {} are missing", PairList(missing));
+    phases::remove_results(out, [REPLICATES])?;
     save_replicates(out, &all, &json!({ "key": all.key, "merged_from": from }))?;
-    println!("saved {}", out.join("paired_replicates.json").display());
+    println!("saved {}", out.join(REPLICATES).display());
     Ok(())
 }
 
@@ -1697,7 +1731,7 @@ struct EvolutionArgs {
     /// Threads per world; two or three worlds run at once. Default 6 and 4.
     #[arg(long)]
     threads: Option<usize>,
-    /// Delete the phases saved in --out and start again.
+    /// Delete the saved phases and the results in --out and start again.
     #[arg(long, default_value_t = false)]
     fresh: bool,
 }
@@ -1815,6 +1849,23 @@ struct CataclysmFork {
     series: Vec<Value>,
 }
 
+/// Deletes everything an earlier gate run left in `out`: the report first, the database last.
+fn remove_gate_run(out: &Path) -> Result<()> {
+    let reports = [
+        "evolution_proof.json",
+        "evolution_run.json",
+        "calibration.json",
+        "viral_2c.json",
+        "land_fixture.json",
+        "qa_checkpoints/index.json",
+    ];
+    phases::remove_results(out, reports)?;
+    let files = GATE_CHECKPOINTS.map(|name| format!("qa_checkpoints/{name}.gnsz"));
+    phases::remove_results(out, files.iter().map(String::as_str))?;
+    // The log goes first: a new database must never meet the log of an old one.
+    phases::remove_results(out, ["canonical.sqlite-wal", "canonical.sqlite-shm", "canonical.sqlite"])
+}
+
 fn evolution(out: &Path, a: &EvolutionArgs, ticks: &EvolutionTicks) -> Result<()> {
     let profile = a.profile;
     let evo_ticks = ticks.canonical;
@@ -1823,23 +1874,11 @@ fn evolution(out: &Path, a: &EvolutionArgs, ticks: &EvolutionTicks) -> Result<()
         "--save-every must be a multiple of {HISTORY_BATCH}, the length of a history batch"
     );
     let db_path = out.join("canonical.sqlite");
-    let phases = Phases::open(
-        &out.join("evolution_phases"),
-        "evolution",
-        phase_key(profile, ticks)?,
-        a.save_every,
-        a.fresh,
-        // The log goes first: a new database must never meet the log of an old one.
-        || {
-            for name in ["canonical.sqlite-wal", "canonical.sqlite-shm", "canonical.sqlite"] {
-                let path = out.join(name);
-                if path.exists() {
-                    fs::remove_file(path)?;
-                }
-            }
-            Ok(())
-        },
-    )?;
+    let dir = out.join("evolution_phases");
+    phases::refuse_orphan(&dir, &db_path, a.fresh)?;
+    let key = phase_key(profile, ticks)?;
+    let phases =
+        Phases::open(&dir, "evolution", key, a.save_every, a.fresh, || remove_gate_run(out))?;
     let phases = &phases;
     let ratio = calibrate(out, profile, ticks.calibration, a.threads, phases)?;
     phases.bind("photon_ratio", json!(ratio))?;
@@ -1857,7 +1896,7 @@ fn evolution(out: &Path, a: &EvolutionArgs, ticks: &EvolutionTicks) -> Result<()
     let db_path_ref: &Path = &db_path;
     let (w, control): (World, World) = std::thread::scope(|s| -> Result<(World, World)> {
         let h_canon = s.spawn(move || -> Result<World> {
-            world_pool(a.threads.unwrap_or(6))?.install(|| -> Result<World> {
+            let run = || -> Result<World> {
                 let mut history: Option<HistoryRecorder> = None;
                 let (w, ()) = phases.step(
                     "canonical",
@@ -1884,10 +1923,11 @@ fn evolution(out: &Path, a: &EvolutionArgs, ticks: &EvolutionTicks) -> Result<()
                 drop(db);
                 sim(w.audit())?;
                 Ok(w)
-            })
+            };
+            world_pool(a.threads.unwrap_or(6))?.install(|| phases.watch("canonical", run))
         });
         let h_ctrl = s.spawn(move || -> Result<World> {
-            world_pool(a.threads.unwrap_or(6))?.install(|| -> Result<World> {
+            let run = || -> Result<World> {
                 let (control, ()) = phases.step(
                     "control",
                     || Ok((control, ())),
@@ -1896,7 +1936,8 @@ fn evolution(out: &Path, a: &EvolutionArgs, ticks: &EvolutionTicks) -> Result<()
                 )?;
                 sim(control.audit())?;
                 Ok(control)
-            })
+            };
+            world_pool(a.threads.unwrap_or(6))?.install(|| phases.watch("control", run))
         });
         let w = h_canon
             .join()
@@ -2933,7 +2974,9 @@ fn main() -> Result<()> {
         }
         Mode::Mutations => mutation_harness::run(Some(&args.out)),
         Mode::Replicates(a) => replicates(&args.out, &a, &ReplicateTicks::PROTOCOL),
-        Mode::MergeReplicates { part } => merge_replicates(&args.out, &part),
+        Mode::MergeReplicates { part } => {
+            merge_replicates(&args.out, &part, &ReplicateTicks::PROTOCOL)
+        }
         Mode::RunWorld(run) => run_world::command(&run, &args.out),
         Mode::ScoreWorlds { ckpt, threads } => score_worlds::command(&ckpt, threads, &args.out),
         Mode::Audit => audit(&args.out),
@@ -4092,25 +4135,7 @@ fn main() -> Result<()> {
             let ckpt_blake3 = blake3::hash(&raw_bytes).to_hex().to_string();
             let unpacked = unpack_with_provenance(&raw_bytes)?;
             let w = unpacked.world;
-            let git_sha = std::process::Command::new("git")
-                .args(["rev-parse", "HEAD"])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "unknown".to_string());
-            let git_dirty = std::process::Command::new("git")
-                .args(["diff", "--quiet", "HEAD"])
-                .status()
-                .map(|s| !s.success())
-                .unwrap_or(true);
-            let exe_blake3 = std::env::current_exe()
-                .ok()
-                .and_then(|p| fs::read(p).ok())
-                .map(|b| blake3::hash(&b).to_hex().to_string())
-                .unwrap_or_else(|| "unknown".to_string());
+            let engine = store::Engine::current()?;
             let init_prev = w.live_viral_prevalence();
             let base_snapshot = json!({
                 "ckpt": ckpt.display().to_string(),
@@ -4133,9 +4158,9 @@ fn main() -> Result<()> {
             fs::create_dir_all(&qa)?;
             let (_, viral_2c, update_counts) = run_viral_2c_inner(&w, &qa, &args.out)?;
             let provenance = json!({
-                "git_sha": git_sha,
-                "git_dirty": git_dirty,
-                "exe_blake3": exe_blake3,
+                "build_commit": engine.build_commit,
+                "build_dirty": engine.build_dirty,
+                "exe_blake3": engine.binary_blake3,
                 "ckpt_blake3": ckpt_blake3,
                 "host_cadence_ticks": sim_world::PATHO_HOST_CADENCE_TICKS,
                 "field_cadence_ticks": sim_world::PATHO_FIELD_CADENCE_TICKS,

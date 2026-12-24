@@ -464,16 +464,16 @@ fn run_in_pool(
             eprintln!("[run-world] resuming at tick {tick}");
             (clock.step_s, clock.wall_base) = times_at(&r, &series_path)?;
             // A run that ended here wrote a last line. If the schedule has none at this tick,
-            // an extended run drops it, as an uninterrupted one never wrote it.
-            let old_end = tick > start_tick
-                && tick < a.until_tick
-                && saved.sessions.iter().any(|s| s.until_tick == tick);
-            let keep = |every: u64| {
-                let drop_end = old_end && tick % every != 0;
-                move |t: u64| t < tick || (t == tick && !drop_end)
+            // an extended run drops it, as an uninterrupted one never wrote it. At the start
+            // tick the series always has a line and the scores never do.
+            let old_end =
+                tick < a.until_tick && saved.sessions.iter().any(|s| s.until_tick == tick);
+            let keep = |every: u64, at_start: bool| {
+                let scheduled = if tick == start_tick { at_start } else { tick % every == 0 };
+                move |t: u64| t < tick || (t == tick && (scheduled || !old_end))
             };
-            trim_lines(&series_path, keep(a.sample_every))?;
-            trim_lines(&scores_path, keep(a.score_every))?;
+            trim_lines(&series_path, keep(a.sample_every, true))?;
+            trim_lines(&scores_path, keep(a.score_every, false))?;
             w = r.world;
             if r.note.is_none() {
                 save(dir, &w, &clock)?;
@@ -790,8 +790,8 @@ mod tests {
     fn extended_run_equals_uninterrupted_one() {
         let (one, two) = (TempDir::new("direct"), TempDir::new("extended"));
         let whole = finish(&args(300), &one.0);
-        // 100 is on neither schedule, 160 only on the sample schedule.
-        for until in [100, 160] {
+        // 0 is the start, 100 is on neither schedule, 160 only on the sample schedule.
+        for until in [0, 100, 160] {
             let part = finish(&args(until), &two.0);
             assert_eq!(part["final_sample"]["tick"], json!(until));
             assert_eq!(part["final_scores"]["tick"], json!(until));

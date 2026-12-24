@@ -36,7 +36,9 @@ def main() -> int:
     parser.add_argument("out_dir", nargs="?", default=None, help="Optional fresh evidence output directory")
     parser.add_argument("--out", dest="out_flag", default=None, help="Evidence output directory")
     parser.add_argument("--report", default=None, help="Gate report directory (default: <out>/report or verification/report)")
+    parser.add_argument("--fresh", action="store_true", help="Replace evolution and replicates results of another build in the output directory")
     args = parser.parse_args()
+    fresh = ["--fresh"] if args.fresh else []
     out_raw = args.out_flag or args.out_dir
     out = Path(out_raw).resolve() if out_raw else (ROOT / "artifacts")
     report = Path(args.report).resolve() if args.report else (ROOT / "verification" / "report")
@@ -54,9 +56,9 @@ def main() -> int:
     run(HEAVY + [ver, "ablations", "--out", str(out)])
     run(HEAVY + [ver, "saturation-bench", "--out", str(out)])
     run(HEAVY + [ver, "mutations", "--out", str(out)])
-    run(HEAVY + [ver, "evolution", "--out", str(out)])
+    run(HEAVY + [ver, "evolution", "--out", str(out)] + fresh)
     run(HEAVY + [ver, "deep", "--out", str(out)])
-    run(HEAVY + [ver, "replicates", "--out", str(out)])
+    run(HEAVY + [ver, "replicates", "--out", str(out)] + fresh)
     run(HEAVY + [ver, "recovery-origin", "--out", str(out)])
     run(HEAVY + [ver, "audit", "--out", str(out)])
     run(HEAVY + [PY, str(ROOT / "scripts" / "server_evidence.py"), "recovery", "--out", str(out)])
