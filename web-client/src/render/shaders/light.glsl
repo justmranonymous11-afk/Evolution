@@ -4,13 +4,13 @@ const vec3 RAYLEIGH_TAU = vec3(0.050, 0.112, 0.262); // vertical, 640 / 540 / 45
 const vec3 HAZE_ABSORB = vec3(0.10, 0.42, 1.00);     // organic haze: absorbs blue
 const float STAR_E = 10.0;
 
-// Coastal sea water, per metre at 620 / 545 / 455 nm: one sees about 10 m far. Not streamed; `water.ts`
+// Coastal sea water, per metre at 620 / 545 / 455 nm: one sees about 8 m far. Not streamed; `water.ts`
 // holds the same values.
 const vec3 WATER_A = vec3(0.300, 0.070, 0.042);
-const vec3 WATER_B = vec3(0.340, 0.370, 0.420);
-const vec3 WATER_KD = WATER_A + 0.25 * WATER_B;
+const vec3 WATER_B = vec3(0.430, 0.460, 0.510);
+const vec3 WATER_KD = WATER_A + 0.18 * WATER_B;
 // Most scattered light stays in the water and is scattered on: each channel gains by its share.
-const vec3 WATER_GAIN = (WATER_A + WATER_B) / (WATER_A + 0.18 * WATER_B);
+const vec3 WATER_GAIN = (WATER_A + WATER_B) / (WATER_A + 0.13 * WATER_B);
 const float WATER_N = 1.34;
 
 // Optical path through an exponential atmosphere, in scale heights (Schuler's Chapman function).
@@ -91,7 +91,7 @@ Light lightAt(vec3 up, float r) {
   float enter = 1.0 - fresnel(max(mu, 0.0), WATER_N);
   float horizon = smoothstep(-0.05, 0.12, mu);
   vec3 level = beam * max(mu, 0.0) * enter * horizon;
-  vec3 direct = exp(-(WATER_A + WATER_B * 0.20) * l.depth / muw);
+  vec3 direct = exp(-(WATER_A + WATER_B * 0.15) * l.depth / muw);
   // Scattered light has come a longer way than the depth, so it is bluer than the beam.
   vec3 diffuse = exp(-WATER_KD * 1.2 * l.depth);
   l.beam = level / muw * direct;
@@ -106,7 +106,7 @@ vec3 waterGlow(vec3 up, float r, float slope, float t, float toStar) {
   Light l = lightAt(up, r);
   float g = 0.80;
   float forward = (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * toStar, 1.5) / (4.0 * PI);
-  vec3 source = (l.ambient * 0.13 + l.beam * (0.035 + 0.12 * forward)) * WATER_B * WATER_GAIN * 0.20;
+  vec3 source = (l.ambient * 0.13 + l.beam * (0.035 + 0.12 * forward)) * WATER_B * WATER_GAIN * 0.17;
   vec3 k = c * 0.85 + WATER_KD * slope;
   vec3 kt = k * t;
   vec3 whole = mix((1.0 - exp(-kt)) / k, vec3(t) * (1.0 - 0.5 * kt), lessThan(abs(kt), vec3(1e-3)));

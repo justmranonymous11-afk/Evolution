@@ -453,7 +453,7 @@ export class Renderer {
     const wind = vector(planet.fields.windMs)
     const current = vector(planet.fields.currentMs)
     const haze = 0.22 * smoothstep(0.08, 0.35, planet.ch4Co2)
-    const aperture = settings.depthOfField ? view.distance * 0.010 * (1 - smoothstep(0.5, 2.2, view.distance)) : 0
+    const aperture = settings.depthOfField ? view.distance * 0.006 * (1 - smoothstep(0.5, 2.2, view.distance)) : 0
     const color = starColor(planet.starK)
     const R = world.radiusM
 

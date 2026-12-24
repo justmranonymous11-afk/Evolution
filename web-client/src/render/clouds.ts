@@ -17,18 +17,18 @@ export const CLOUD = {
   SWIRL_TILE: 43,
   SWIRL: 6,
   /** The wisps are means along the streamed wind: points per mean, longest reach, wind of half reach. */
-  TAPS: 9,
+  TAPS: 13,
   REACH: 6,
   CALM: 5,
   /** Repeats and shares of the masses, of two sizes of wisp and of the small puffs. */
   MASS_TILE: 40,
-  MASS: 0.45,
+  MASS: 0.50,
   WISP_TILE: 26,
   WISP: 0.31,
-  STRAND_TILE: 11,
-  STRAND: 0.21,
+  STRAND_TILE: 13,
+  STRAND: 0.15,
   PUFF_TILE: 9,
-  PUFF: 0.15,
+  PUFF: 0.17,
   /** Log-normal spread of the depth inside a cell: thin haze is even, thick cloud is broken. */
   EVEN: 0.20,
   BROKEN: 0.55,
@@ -64,7 +64,7 @@ export function cloudLumps(p: V3, wind: V3): number {
     const w = 1 - 0.75 * Math.abs(t)
     const k = draw * t
     const [a, b, c] = [x + wind[0] * k, y + wind[1] * k, z + wind[2] * k]
-    sum += w * (CLOUD.WISP * noiseAt(a, b, c, CLOUD.WISP_TILE, 0) + CLOUD.STRAND * noiseAt(a, b, c, CLOUD.STRAND_TILE, 1))
+    sum += w * (CLOUD.WISP * noiseAt(a, b, c, CLOUD.WISP_TILE, 0) + CLOUD.STRAND * noiseAt(a, b, c, CLOUD.STRAND_TILE, 0))
     weight += w
   }
   return CLOUD.MASS * noiseAt(x, y, z, CLOUD.MASS_TILE, 0) + sum / weight + CLOUD.PUFF * noiseAt(x, y, z, CLOUD.PUFF_TILE, 1)

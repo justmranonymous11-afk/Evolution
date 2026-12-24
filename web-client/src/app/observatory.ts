@@ -29,6 +29,8 @@ export interface Options {
 const CENSUS_EVERY_MS = 240_000
 /** Below this distance the readings speak about the cell in the middle of the picture. */
 const CELL_VIEW_M = 45
+/** Below this distance single organisms fill a good part of the picture. */
+const CREATURE_VIEW_M = 3
 /** Room for the card, as a shift of the focus in half-viewports. */
 const CARD_SHIFT = -0.15
 /** A scene counts as open water when its bodies are typically this far off the bed. */
@@ -120,6 +122,7 @@ export class Observatory {
       },
       deselect: () => this.deselect(),
     })
+    this.hud.setTexture(options.texture)
     attachControls(canvas, {
       navigator: () => this.nav,
       groundAt: (x, y) => this.groundAt(x, y),
@@ -323,9 +326,12 @@ export class Observatory {
 
   go(where: 'planet' | 'terminator', atOnce = false): void {
     const planet = this.world.planet.newest
-    if (!planet) return
+    const { geology, radiusM } = this.world
+    if (!planet || !geology) return
     this.deselect()
-    this.move(where === 'planet' ? daySide(planet, this.subsolar(), this.world.radiusM) : terminator(this.subsolar()), atOnce)
+    const { clientWidth, clientHeight } = this.canvas
+    this.move(where === 'planet' ? daySide(planet, this.subsolar(), radiusM)
+      : terminator(planet, geology.lavaFlux, this.subsolar(), radiusM, clientWidth / Math.max(clientHeight, 1)), atOnce)
   }
 
   /** The liveliest patch of the bed in `cell`. */
@@ -410,7 +416,19 @@ export class Observatory {
     return nav && { view: nav.view, radiusM: this.world.radiusM, width: canvas.clientWidth, height: canvas.clientHeight }
   }
 
-  private groundAt(x: number, y: number): V3 | null {
+  /** Direction of a cell from the planet's centre. */
+  where(cell: number): V3 {
+    return cellGrid().body[cell].up
+  }
+
+  /** Where a planet-centred point stands in the picture, CSS pixels; null behind the eye. */
+  screenOf(point: V3): { x: number; y: number } | null {
+    const s = this.frame && onScreen(this.frame, point)
+    return s && s.depth > 0 ? { x: s.x, y: s.y } : null
+  }
+
+  /** Direction from the planet's centre of the ground at a point of the picture. */
+  groundAt(x: number, y: number): V3 | null {
     const { frame } = this
     return frame && pickGround(frame, this.terrain.ground, x, y)
   }
@@ -433,7 +451,7 @@ export class Observatory {
     if (!dir) return
     const { distance, heading } = nav.view
     if (this.selected !== null) this.deselect()
-    if (distance < 3) {
+    if (distance < CREATURE_VIEW_M) {
       // Close to the bed a click only brings the spot to the middle.
       const height = focusHeight(this.terrain, dir, distance, 0.01)
       this.move({ ...nav.view, dir, height, tilt: Math.max(nav.view.tilt, naturalTilt(distance)), shift: [0, 0] }, false)
@@ -514,6 +532,7 @@ export class Observatory {
     this.shown = true
     this.drawnRatio = this.settings.pixelRatio
     hud.setScale(view.distance, this.canvas.clientHeight)
+    hud.setNear(view.distance < CREATURE_VIEW_M)
     hud.setLamp(renderer.lampOn)
     this.mark(view)
     this.track(now, moving)

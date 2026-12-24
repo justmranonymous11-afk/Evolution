@@ -11,17 +11,17 @@ const float FRAY_FINE_TILE = 15.0;
 const float FRAY_FINE = 2.5;
 const float SWIRL_TILE = 43.0;
 const float SWIRL = 6.0;
-const float TAPS = 9.0;
+const float TAPS = 13.0;
 const float REACH = 6.0;
 const float CALM = 5.0;
 const float MASS_TILE = 40.0;
-const float MASS = 0.45;
+const float MASS = 0.50;
 const float WISP_TILE = 26.0;
 const float WISP = 0.31;
-const float STRAND_TILE = 11.0;
-const float STRAND = 0.21;
+const float STRAND_TILE = 13.0;
+const float STRAND = 0.15;
 const float PUFF_TILE = 9.0;
-const float PUFF = 0.15;
+const float PUFF = 0.17;
 const float EVEN = 0.20;
 const float BROKEN = 0.55;
 const float LEVEL = 2.4;
@@ -46,7 +46,7 @@ float cloudLumps(vec3 p, vec3 wind) {
     float t = (2.0 * i + 1.0) / TAPS - 1.0;
     float w = 1.0 - 0.75 * abs(t);
     vec3 at = q + draw * t;
-    sum += w * (WISP * noiseAt(at, WISP_TILE, 0) + STRAND * noiseAt(at, STRAND_TILE, 1));
+    sum += w * (WISP * noiseAt(at, WISP_TILE, 0) + STRAND * noiseAt(at, STRAND_TILE, 0));
     weight += w;
   }
   return MASS * noiseAt(q, MASS_TILE, 0) + sum / weight + PUFF * noiseAt(q, PUFF_TILE, 1);
@@ -63,9 +63,9 @@ float cloudShape(float lumps, float centre, float spread, float mean) {
 float cloudTau(vec3 dir, float foot) {
   if (uLamp.z < 0.5) return textureLod(uField0, dir, 0.0).a;
   float tau = textureLod(uClouds, dir, max(log2(foot * float(textureSize(uClouds, 0).x) * 0.637 / uAir.w), 0.0)).r;
-  if (foot > 0.35) return tau;
+  if (foot > 0.15) return tau;
   vec3 p = dir * uAir.w;
-  float near = 1.0 - smoothstep(0.10, 0.35, foot);
+  float near = 1.0 - smoothstep(0.05, 0.15, foot);
   float lod = max(log2(foot * 64.0 / 3.7), 0.0);
   float curl = textureLod(uNoise, p / 3.7, lod).g - 0.5;
   float mist = textureLod(uNoise, p / 1.1 + 0.6 * curl, lod + 1.75).g - 0.5;

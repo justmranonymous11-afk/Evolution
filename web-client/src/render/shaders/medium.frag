@@ -99,14 +99,14 @@ vec3 seaNormal(vec3 p, vec3 up, float px) {
   if (height <= 0.0 || uLamp.z < 0.5) return up;
   vec3 wind = uSea.xyz - up * dot(uSea.xyz, up);
   float blow = length(wind);
-  float longest = clamp(height * 14.0, 0.5, 9.0);
+  float longest = clamp(height * 9.0, 0.5, 9.0);
   vec3 g = vec3(0.0);
   for (int i = 0; i < 9; i++) {
     vec3 k = uWaves[i].xyz - up * dot(uWaves[i].xyz, up);
     float kl = max(length(k), 1e-4);
     float len = 2.0 * PI / length(uWaves[i].xyz);
     float level = kl / length(uWaves[i].xyz); // a wave that runs into the ground has no crest here
-    float amp = 0.34 * height * pow(len / longest, 1.15) * (1.0 - smoothstep(1.0, 1.7, len / longest));
+    float amp = 0.22 * height * pow(len / longest, 1.15) * (1.0 - smoothstep(1.0, 1.7, len / longest));
     float along = blow > 0.05 ? dot(k, wind) / (kl * blow) : 0.7;
     float fade = level * level * (1.0 - smoothstep(0.04, 0.18, px / len));
     float bend = 7.0 * (textureLod(uNoise, p / (6.0 * len) + 0.37 * float(i), 0.0).a - 0.5); // uneven crests
@@ -172,7 +172,8 @@ vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
       color = mix(above, below, mirror);
     }
     float slope = -(dot(d, up));
-    float bent = slope - t / (2.0 * uCam.w); // depth gained per metre along a chord of the sphere
+    // Depth gained per metre along a chord of the sphere, over the stretch one can see.
+    float bent = slope - min(t, 2.0) / (2.0 * uCam.w);
     color = color * waterTransmittance(t) + waterGlow(up, uCam.w, bent, t, dot(d, starDir));
     return vec4(min(color, vec3(400.0)), t);
   }
@@ -212,6 +213,12 @@ vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
       color += starLight(sea, mu) * f * slopes / (4.0 * max(c, 0.1) * pow(ch, 4.0)) * shade;
       // Whitecaps: Monahan's cover for the streamed wind.
       color += starLight(sea, mu) * mu / PI * 0.5 * min(3.84e-6 * pow(speed, 3.41), 0.06) * shade;
+    }
+    // Surf on the shore: illustrative in shape, its strength from the streamed wave height.
+    if (uLamp.z > 0.5 && deep < 0.6) {
+      float froth = textureLod(uNoise, p / 4.1, max(log2(px * 16.0), 0.0)).g;
+      float surf = smoothstep(0.6, 0.0, deep + 0.5 * froth) * sat(f2.w * 3.0);
+      color = mix(color, vec3(0.75) * (starLight(sea, mu) * max(mu, 0.0) * shade + skyLight(mu)) / PI, 0.7 * surf);
     }
     // Sea ice, from the streamed albedo.
     float ice = f3.y;

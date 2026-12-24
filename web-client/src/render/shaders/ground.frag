@@ -38,6 +38,7 @@ float caustics(vec3 p, vec3 up, Light l) {
   if (strength < 0.01) return 1.0;
   vec3 q = p - l.dir * (dot(p, up) / max(dot(l.dir, up), 0.3));
   float t = uDrift.w;
+  q += 0.55 * (textureLod(uNoise, q / 2.7, 0.0).rga - 0.5); // bends the threads of light
   float a = texture(uNoise, q / 1.9 + vec3(t, 0.3 * t, 0.0)).b;
   float b = texture(uNoise, q / 1.3 + vec3(0.37, -0.6 * t, t)).b;
   float web = pow(sat(1.0 - abs(a - b) * 2.4), 5.0);
@@ -136,7 +137,7 @@ void main() {
   // Sediment rests under water; ocean crust that stands out of the sea is bare rock and its scree.
   float dry = smoothstep(-0.2, 0.5, -below);
   vec3 scree = vec3(0.150, 0.122, 0.100);
-  vec3 ocean = mix(basalt, mix(ooze, scree, dry), cover * (1.0 - 0.75 * bare));
+  vec3 ocean = mix(mix(basalt, vec3(0.110, 0.096, 0.086), dry), mix(ooze, scree, dry), cover * (1.0 - 0.75 * bare));
   vec3 sand = vec3(0.500, 0.400, 0.265);
   vec3 soil = vec3(0.235, 0.165, 0.105);
   vec3 granite = vec3(0.255, 0.215, 0.185);
@@ -160,8 +161,8 @@ void main() {
   float snow = share * (1.0 - 0.35 * bare);
   if (uLamp.z > 0.5) {
     // Illustrative inside a cell: snow slides off steep faces and leaves gullies and the snow line ragged.
-    float hold = share * 1.45 + 0.30 * rugged - 0.95 * smoothstep(0.30, 0.68, 1.0 - dot(n, dir)) - 0.22;
-    snow = share * smoothstep(0.0, 0.22, hold);
+    float hold = share * 1.30 + 0.45 * rugged - 1.25 * smoothstep(0.26, 0.60, 1.0 - dot(n, dir)) - 0.10;
+    snow = share * smoothstep(0.0, 0.50, hold);
   }
   snow *= smoothstep(0.0, 0.25, -below);
   albedo = mix(albedo, vec3(0.82, 0.87, 0.92) * (1.0 + 0.10 * rugged), snow);
@@ -188,18 +189,18 @@ void main() {
   if (f3.w > 0.0) {
     float t = max(f4.x * 1000.0, 300.0);
     vec3 planck = 1.0 / (exp(vec3(14388.0) / (vec3(0.61, 0.55, 0.46) * t)) - 1.0);
-    vec3 glow = planck * (exp(14388.0 / (0.61 * 1300.0)) - 1.0) * vec3(1.0, 0.80, 0.45);
-    float flow = sat(f3.w * 7.0);
+    vec3 glow = planck * (exp(14388.0 / (0.61 * 1300.0)) - 1.0) * vec3(1.0, 1.15, 0.6);
+    float flow = 1.0 - exp(-24.0 * f3.w);
     float seam = 0.10, halo = 0.10;
     if (uLamp.z > 0.5) {
       float big = texture(uNoise, p / 23.0 + 0.11).b, small = texture(uNoise, p / 9.0 + 0.53).b;
-      float reach = smoothstep(0.78 - 0.75 * flow, 1.0 - 0.35 * flow, texture(uNoise, p / 17.0 + 0.3).r);
-      float wide = 0.05 + 0.10 * flow + 6.0 * px / 23.0;
+      float reach = smoothstep(0.80 - 0.75 * flow, 1.0 - 0.45 * flow, texture(uNoise, p / 17.0 + 0.3).r);
+      float wide = 0.06 + 0.12 * flow + 0.5 * px;
       seam = max(1.0 - smoothstep(0.0, wide, big), 0.6 * (1.0 - smoothstep(0.0, 1.4 * wide, small))) * reach;
       halo = (1.0 - smoothstep(0.0, 0.55, big)) * reach;
       seam *= 0.55 + 0.9 * texture(uNoise, p / 5.0).g;
     }
-    color += glow * flow * (7.0 * seam + 0.16 * halo);
+    color += glow * flow * (22.0 * seam + 0.45 * halo);
   }
   oColor = vec4(min(color, vec3(400.0)), 1.0);
   gl_FragDepth = encodeDepth(viewDepth());

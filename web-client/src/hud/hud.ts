@@ -55,12 +55,15 @@ export class Hud {
   private readonly slider = find<HTMLInputElement>('zoom')
   private readonly places = find('places')
   private readonly placeList = find('place-list')
+  private readonly fold = find('fold-places')
+  private near: boolean | null = null
   private readonly hoverLabel = find('hover')
   private readonly marks = find<SVGSVGElement>('marks')
   private readonly notice = find('notice')
   private readonly noticeText = find('notice-text')
   private readonly noticeList = find('notice-list')
   private readonly lamp = find('toggle-lamp')
+  private readonly texture = find('toggle-texture')
   private barMetres = 0
 
   constructor(actions: Actions) {
@@ -70,6 +73,7 @@ export class Hud {
       const b = find(id)
       b.addEventListener('click', () => b.setAttribute('aria-pressed', String(toggle())))
     }
+    this.fold.addEventListener('click', () => this.foldPlaces(this.fold.getAttribute('aria-expanded') === 'true'))
     // Ladder marks give the height of the picture, which is what the slider changes.
     const marks = find('zoom-marks')
     for (const tall of [100, 10, 1, 0.1, 0.02]) {
@@ -128,6 +132,23 @@ export class Hud {
       b.addEventListener('click', p.go)
       return make('li', {}, b)
     }))
+  }
+
+  /** Close to organisms the list folds away so it covers none of them; a click opens it again. */
+  setNear(near: boolean): void {
+    if (near === this.near) return
+    this.near = near
+    find('hud').classList.toggle('near', near)
+    this.foldPlaces(near)
+  }
+
+  private foldPlaces(folded: boolean): void {
+    this.fold.setAttribute('aria-expanded', String(!folded))
+    this.placeList.classList.toggle('folded', folded)
+  }
+
+  setTexture(on: boolean): void {
+    this.texture.setAttribute('aria-pressed', String(on))
   }
 
   setLamp(on: boolean): void {
