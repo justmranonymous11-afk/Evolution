@@ -94,7 +94,10 @@ try {
   const spare = await run('return app.differentBodies(12).map((c) => ({ id: String(c.id), nodes: c.parents.length }))')
   // Three close-ups, and a fourth body for the card with the server's own record on it.
   for (const name of ['body-1', 'body-2', 'body-3', 'card']) {
-    if (only && !only.includes(name)) continue
+    if (only && !only.includes(name)) {
+      spare.shift() // so that a picture taken alone shows the same body as in a full run
+      continue
+    }
     let body = null
     while (!body && spare.length > 0) {
       const b = spare.shift()
