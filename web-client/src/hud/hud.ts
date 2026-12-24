@@ -91,12 +91,13 @@ export class Hud {
     this.world.set('Population', r.population === null ? 'counting' : count(r.population))
     this.world.set('Sea level', `${r.seaLevelM >= 0 ? '+' : '\u2212'}${Math.abs(r.seaLevelM).toFixed(2)} m`)
     const { state, age, ticksPerSecond: speed, fault } = r.link
-    this.link.dataset.link = state
+    const waiting = state === 'live' && age > 3
+    this.link.dataset.link = waiting ? 'waiting' : state
     const text = {
       connecting: 'Connecting',
       lost: 'Connection lost, retrying',
       refused: `Stream refused: ${fault}`,
-      live: age > 3 ? `Live, last frame ${Math.round(age)} s ago` : `Live${speed > 0 ? `, ${speed < 10 ? speed.toFixed(1) : count(speed)} ticks/s` : ''}`,
+      live: waiting ? `Connected, last frame ${Math.round(age)} s ago` : `Live${speed > 0 ? `, ${speed < 10 ? speed.toFixed(1) : count(speed)} ticks/s` : ''}`,
     }[state]
     if (this.linkText.textContent !== text) this.linkText.textContent = text
   }

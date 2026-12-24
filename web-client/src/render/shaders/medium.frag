@@ -116,10 +116,13 @@ vec3 cloudLayer(vec3 base, vec3 o, vec3 d, float t, float room, inout float pass
   c = max(c, 0.22);
   float slant = tau / c;
   float cover = (1.0 - exp(-0.75 * slant)) * smoothstep(0.0, 0.14, graze) * smoothstep(0.0, 2.0, room);
+  // Cut-away: coming down through the layer, it opens to show what is below.
+  if (uCam.w > uAir.w) cover *= smoothstep(4.0, 34.0, t);
   float mu = dot(q, uSun.xyz);
   // Relief: compare with the cloud a little nearer the star.
   float toward = cloudTau(normalize(q + uSun.xyz * 0.012), wind, foot);
-  float relief = uLamp.z > 0.5 ? clamp(1.0 + 0.30 * (tau - toward), 0.55, 1.25) : 1.0;
+  float rise = tau - toward;
+  float relief = uLamp.z > 0.5 ? 1.0 + 0.34 * rise / (0.7 + abs(rise)) : 1.0;
   float bright = 0.52 + 0.42 * cloudReflect(tau * 2.0);
   float silver = 0.55 * pow(sat(dot(d, uSun.xyz)), 6.0) * exp(-0.5 * tau);
   vec3 lit = starLight(uAir.w, mu) * (smoothstep(-0.10, 0.45, mu) * bright * relief + silver) / PI + skyLight(mu) * 0.42;

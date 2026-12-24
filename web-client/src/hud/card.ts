@@ -81,7 +81,7 @@ export class OrganismCard {
     this.live.set('Gut fill', percent(c.gutFill))
     if (place) {
       this.live.set('Depth', place.depthM > 0 ? formatLength(place.depthM, 3) : 'above water')
-      this.live.set('Above the bed', formatLength(Math.max(place.aboveBedM, 0), 2))
+      this.live.set('Above the bed', place.aboveBedM < 1e-5 ? 'resting on it' : formatLength(place.aboveBedM, 2))
     }
   }
 

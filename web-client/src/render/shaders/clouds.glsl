@@ -9,10 +9,9 @@ float cloudTau(vec3 dir, vec3 wind, float foot) {
   float mean = textureLod(uField0, dir, 0.0).a;
   if (uLamp.z < 0.5) return mean;
   vec3 p = dir * uAir.w;
-  float speed = length(wind);
-  vec3 along = speed > 0.1 ? wind / speed : vec3(0.0);
-  // Drawn out along the streamed wind, and folded a little.
-  p -= along * dot(p, along) * 0.35;
+  // Drawn out along the streamed wind, and folded a little. Fades out as the wind drops, where
+  // its direction means nothing.
+  p -= wind * (dot(p, wind) / (dot(wind, wind) + 9.0)) * 0.35;
   vec3 fold = vec3(noiseAt(p, 47.0, foot, 3), noiseAt(p.yzx + 9.0, 47.0, foot, 3), noiseAt(p.zxy + 23.0, 47.0, foot, 3)) - 0.5;
   p += fold * 15.0;
   float broad = noiseAt(p, 39.0, foot, 0);

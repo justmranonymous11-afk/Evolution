@@ -160,7 +160,7 @@ void main() {
   color += around / PI * (f0 + (0.30 - f0) * pow(1.0 - nv, 4.0)) * (0.4 + 0.6 * sky);
 
   // Mineral grains catch the light where the streamed mineral fraction is high.
-  float spicule = fine > 0.5 ? smoothstep(0.97 - 0.5 * vState.y, 1.0, texture(uNoise, vRest / 0.0155 + 0.31).g) * near : 0.5 * vState.y;
+  float spicule = fine > 0.5 ? smoothstep(0.96 - 0.5 * vState.y, 1.0, texture(uNoise, vRest / 0.0068 + 0.31).g) * near * 0.7 : 0.5 * vState.y;
   color += vec3(0.95, 0.97, 1.0) * (beam * sat(dot(n, l.dir) * 0.7 + 0.3) + around) / PI * spicule * sat(3.0 * vState.y);
 
   // Light the body makes itself: streamed bioluminescence, and wound depolarisation of the

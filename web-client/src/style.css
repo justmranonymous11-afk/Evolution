@@ -1,7 +1,7 @@
 :root {
   --ink: #04080b;
   --text: #edf3f4;
-  --quiet: rgb(219 232 236 / 0.68);
+  --quiet: rgb(224 235 239 / 0.76);
   --faint: rgb(219 232 236 / 0.20);
   --mark: #ffd58a;
   --live: #8fe3b4;
@@ -37,7 +37,7 @@ ul { list-style: none; }
 #hud::before {
   content: ""; position: absolute; inset: 0; z-index: -1;
   background:
-    linear-gradient(to right, rgb(2 6 9 / 0.50), transparent 300px),
+    linear-gradient(to right, rgb(2 6 9 / 0.62), rgb(2 6 9 / 0.44) 200px, transparent 340px),
     linear-gradient(to top, rgb(2 6 9 / 0.55), transparent 130px);
 }
 .bare #hud, .bare #marks { display: none; }
@@ -49,6 +49,7 @@ h2 { font-size: 12px; font-weight: 500; color: var(--quiet); }
 .link { display: flex; align-items: baseline; gap: 7px; margin-top: 2px; color: var(--quiet); }
 .lamp { width: 7px; height: 7px; border-radius: 50%; background: var(--mark); flex: none; transform: translateY(-1px); }
 [data-link="live"] .lamp { background: var(--live); }
+[data-link="waiting"] .lamp { background: var(--mark); }
 [data-link="lost"] .lamp, [data-link="refused"] .lamp { background: #ff8b7a; }
 
 .readings > div { display: flex; justify-content: space-between; gap: 14px; }

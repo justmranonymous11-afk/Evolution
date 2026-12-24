@@ -6,7 +6,7 @@ const WIDTH = 32
 const HEIGHT = 18
 /** Display-linear level given to the median, and the most the brightest parts may reach. */
 const MIDDLE = 0.20
-const BRIGHT = 0.60
+const BRIGHT = 0.52
 
 export class Meter {
   /** Exposure that suits the last picture read back; 0 before the first. */
