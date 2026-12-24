@@ -69,7 +69,7 @@ vec3 skyDome(vec3 o, vec3 d, float dither, bool disc) {
   vec2 k = sphere(o, d, uAir.w);
   vec3 q = normalize(o + d * k.y);
   vec3 wind = textureLod(uField2, q, 0.0).xyz;
-  float tau = cloudTau(q, wind) / max(dot(q, d), 0.2);
+  float tau = cloudTau(q, wind, max(k.y, 2.0) * 0.02) / max(dot(q, d), 0.2);
   float a = 1.0 - exp(-0.55 * tau);
   float mu = dot(q, uSun.xyz);
   vec3 lit = starLight(uAir.w, mu) * (0.10 + 0.05 * pow(sat(dot(d, uSun.xyz)), 8.0)) + skyLight(mu) * 0.30;
@@ -104,19 +104,23 @@ vec3 seaNormal(vec3 p, vec3 up, float px) {
   return normalize(up - a * g.x - b * g.y);
 }
 
-vec3 cloudLayer(vec3 base, vec3 o, vec3 d, float t, inout float pass) {
+// room: distance to the ground behind the layer, so peaks that reach into it do not cut an edge.
+vec3 cloudLayer(vec3 base, vec3 o, vec3 d, float t, float room, inout float pass) {
   vec3 q = normalize(o + d * t);
   vec3 wind = textureLod(uField2, q, 0.0).xyz;
-  float tau = cloudTau(q, wind);
-  if (tau < 0.004) return base;
-  float c = max(abs(dot(q, d)), 0.16);
+  float graze = abs(dot(q, d));
+  float c = max(graze, 0.10);
+  float foot = t * uLens.w / c;
+  float tau = cloudTau(q, wind, foot);
+  if (tau < 0.002) return base;
+  c = max(c, 0.22);
   float slant = tau / c;
-  float cover = 1.0 - exp(-0.62 * slant);
+  float cover = (1.0 - exp(-0.75 * slant)) * smoothstep(0.0, 0.14, graze) * smoothstep(0.0, 2.0, room);
   float mu = dot(q, uSun.xyz);
   // Relief: compare with the cloud a little nearer the star.
-  float toward = cloudTau(normalize(q + uSun.xyz * 0.011), wind);
-  float relief = uLamp.z > 0.5 ? clamp(1.0 + 0.16 * (tau - toward), 0.62, 1.30) : 1.0;
-  float bright = 0.34 + 0.60 * cloudReflect(tau * 2.2);
+  float toward = cloudTau(normalize(q + uSun.xyz * 0.012), wind, foot);
+  float relief = uLamp.z > 0.5 ? clamp(1.0 + 0.30 * (tau - toward), 0.55, 1.25) : 1.0;
+  float bright = 0.52 + 0.42 * cloudReflect(tau * 2.0);
   float silver = 0.55 * pow(sat(dot(d, uSun.xyz)), 6.0) * exp(-0.5 * tau);
   vec3 lit = starLight(uAir.w, mu) * (smoothstep(-0.10, 0.45, mu) * bright * relief + silver) / PI + skyLight(mu) * 0.42;
   pass = 1.0 - cover;
@@ -206,7 +210,7 @@ void main() {
       float rim = uLamp.z > 0.5 ? texture(uNoise, up * sea / 5.3).r * 0.7 + texture(uNoise, up * sea / 1.6).g * 0.3 : 0.5;
       float sheet = uLamp.z > 0.5 ? smoothstep(1.0 - ice - 0.12, 1.0 - ice + 0.12, rim) : ice;
       vec3 lit = starLight(sea, mu) * max(mu, 0.0) * shade + skyLight(mu);
-      vec3 floe = vec3(0.66, 0.75, 0.82) * (uLamp.z > 0.5 ? 0.86 + 0.28 * texture(uNoise, up * sea / 2.3).b : 1.0);
+      vec3 floe = vec3(0.78, 0.84, 0.89) * (uLamp.z > 0.5 ? 0.86 + 0.28 * texture(uNoise, up * sea / 2.3).b : 1.0);
       color = mix(color, floe * lit / PI, sheet);
     }
     end = s.x;
@@ -222,20 +226,20 @@ void main() {
       vec3 far = air(o, d, k.y, NONE, dither, trans);
       color = far;
       float pass;
-      color = cloudLayer(color, o, d, k.y, pass);
+      color = cloudLayer(color, o, d, k.y, NONE, pass);
       end = k.y;
     }
     vec3 under = air(o, d, k.x, end, dither, trans);
     color = color * trans + under;
     float pass;
-    color = cloudLayer(color, o, d, k.x, pass);
+    color = cloudLayer(color, o, d, k.x, end - k.x, pass);
     vec3 over = air(o, d, 0.0, k.x, dither, trans);
     color = color * trans + over;
   } else if (uCam.w <= uAir.w && k.y < end) {
     vec3 far = air(o, d, k.y, NONE, dither, trans);
     color = far + starDisc(d) * trans;
     float pass;
-    color = cloudLayer(color, o, d, k.y, pass);
+    color = cloudLayer(color, o, d, k.y, NONE, pass);
     vec3 near = air(o, d, 0.0, k.y, dither, trans);
     color = color * trans + near;
   } else {

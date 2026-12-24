@@ -20,9 +20,11 @@ uniform vec4 uVital;             // gut fill, energy
 uniform vec3 uTissue[8];         // display colours of the tissue channels (palette.ts)
 out vec4 oColor;
 
-float shadowAt(vec3 rel, float bias) {
+float shadowAt(vec3 rel, vec3 n, float bias) {
   if (uLamp.y <= 0.0) return 1.0;
-  vec3 s = (uShadowProj * vec4(rel, 1.0)).xyz * 0.5 + 0.5;
+  // Start a few texels off the skin, so a body does not shade itself in stripes.
+  float span = 1.0 / length(vec3(uShadowProj[0].x, uShadowProj[1].x, uShadowProj[2].x));
+  vec3 s = (uShadowProj * vec4(rel + n * span * 0.0042, 1.0)).xyz * 0.5 + 0.5;
   if (any(lessThan(s.xy, vec2(0.0))) || any(greaterThan(s.xy, vec2(1.0)))) return 1.0;
   float lit = 0.0;
   for (int i = 0; i < 10; i++) {
@@ -56,7 +58,7 @@ void main() {
   // Skin relief, fixed to the body. Illustrative.
   float near = fine * (1.0 - smoothstep(0.00025, 0.0009, px));
   if (near > 0.0) {
-    vec3 c = vRest / 0.021;
+    vec3 c = vRest / 0.0155;
     const vec2 e = vec2(0.012, 0.0);
     vec4 here = texture(uNoise, c);
     vec3 g = vec3(texture(uNoise, c + e.xyy).b, texture(uNoise, c + e.yxy).b, texture(uNoise, c + e.yyx).b) - here.b;
@@ -71,7 +73,7 @@ void main() {
 
   Light l = lightAt(up, r);
   float open = vState.w;
-  float sun = shadowAt(vRel, 0.0016);
+  float sun = shadowAt(vRel, normalize(uCellAxes * vNormal), 0.0014);
   vec3 beam = l.beam * mix(0.12, 1.0, sun);
   vec3 toLamp = normalize(v + uUp.xyz * 0.55 - uRight.xyz * 0.45);
   vec3 lamp = vec3(uLamp.x) * sq(uFocus.w / max(length(vRel), 0.3 * uFocus.w)) * waterTransmittance(length(vRel));
@@ -100,7 +102,7 @@ void main() {
     vec3 q = vRest + rin * s;
     float grain = 0.5, mottle = 0.5, cell = 0.5;
     if (fine > 0.5) {
-      vec4 a = texture(uNoise, q / 0.021);
+      vec4 a = texture(uNoise, q / 0.0155);
       cell = mix(0.5, a.b, near);
       grain = mix(0.5, a.g, near);
       mottle = texture(uNoise, q / 0.052).r;

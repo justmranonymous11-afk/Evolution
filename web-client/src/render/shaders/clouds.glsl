@@ -1,24 +1,28 @@
 // Cloud layer. The streamed optical depth of a cell fixes how much cloud there is: with
 // illustrative texture on, it is gathered into broken clouds of the same mean optical depth.
-const float CLOUD_TAU = 4.5;
+float noiseAt(vec3 p, float tile, float foot, int channel) {
+  return textureLod(uNoise, p / tile, max(log2(foot * 64.0 / tile), 0.0))[channel];
+}
 
-float cloudTau(vec3 dir, vec3 wind) {
+// foot: metres on the cloud layer covered by one pixel.
+float cloudTau(vec3 dir, vec3 wind, float foot) {
   float mean = textureLod(uField0, dir, 0.0).a;
   if (uLamp.z < 0.5) return mean;
   vec3 p = dir * uAir.w;
   float speed = length(wind);
   vec3 along = speed > 0.1 ? wind / speed : vec3(0.0);
-  // Streets run along the streamed wind.
-  p -= along * dot(p, along) * 0.45;
-  float broad = texture(uNoise, p / 31.0).r;
-  float fine = texture(uNoise, p / 9.7 + broad * 0.17).g;
-  float fringe = texture(uNoise, p / 3.1 + fine * 0.11).g;
-  float n = broad * 0.62 + fine * 0.27 + fringe * 0.11;
-  n = smoothstep(0.17, 0.83, n);
-  float cover = sat(mean / CLOUD_TAU);
-  float edge = 0.16;
-  float body = smoothstep(1.0 - cover - edge, 1.0 - cover + edge, n);
-  return body * max(CLOUD_TAU, mean) * (0.55 + 0.9 * body * body);
+  // Drawn out along the streamed wind, and folded a little.
+  p -= along * dot(p, along) * 0.35;
+  vec3 fold = vec3(noiseAt(p, 47.0, foot, 3), noiseAt(p.yzx + 9.0, 47.0, foot, 3), noiseAt(p.zxy + 23.0, 47.0, foot, 3)) - 0.5;
+  p += fold * 15.0;
+  float broad = noiseAt(p, 39.0, foot, 0);
+  float fine = noiseAt(p + fold.yzx * 4.0, 13.0, foot, 0);
+  float wisp = noiseAt(p, 5.3, foot, 1);
+  float n = smoothstep(0.16, 0.84, broad * 0.56 + fine * 0.30 + wisp * 0.14);
+  // n is close to uniform on 0-1, so the mean of 3 x^2 over the covered share is one.
+  float cover = min(0.14 + 0.50 * sqrt(mean), 1.0);
+  float x = sat((n - 1.0 + cover) / cover);
+  return mean / cover * 3.0 * x * x;
 }
 
 // Reflectance of a non-absorbing scattering layer (two-stream, g = 0.85).
@@ -34,5 +38,5 @@ float cloudShadow(vec3 dir, float r) {
   float t = -b + sqrt(b * b + uAir.w * uAir.w - r * r);
   vec3 q = normalize(dir * r + uSun.xyz * t);
   vec3 wind = textureLod(uField2, q, 0.0).xyz;
-  return 1.0 - 0.92 * cloudReflect(cloudTau(q, wind) / max(mu, 0.25));
+  return 1.0 - 0.92 * cloudReflect(1.6 * cloudTau(q, wind, 0.25) / max(mu, 0.25));
 }

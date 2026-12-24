@@ -68,6 +68,20 @@ void main() {
   float speck = 0.0;
   float hollow = 0.0;
   float slope = 1.0 - dot(n, dir);
+  float rugged = 0.0;
+  if (uLamp.z > 0.5 && px > 0.008) {
+    // Texture between the streamed cells, seen from afar: rougher where the streamed uplift is.
+    float far = smoothstep(0.008, 0.05, px);
+    float rough = 0.35 + 1.4 * sat(f1.z * 0.6 + slope * 3.0);
+    vec3 q0 = p / 27.0;
+    vec3 q1 = p / 8.3 + 0.19;
+    vec2 seen = 1.0 - smoothstep(vec2(0.35, 0.10), vec2(0.9, 0.30), vec2(px));
+    vec3 g = relief(q0, 0, 0.010) * seen.x * 0.55 + relief(q1, 0, 0.010) * seen.y * 0.50;
+    g *= far * rough * mix(0.35, 1.0, smoothstep(0.4, -0.2, below));
+    n = normalize(n - (g - n * dot(g, n)));
+    rugged = ((texture(uNoise, q0).r - 0.5) * seen.x + (texture(uNoise, q1).g - 0.5) * 0.7 * seen.y) * far;
+    grain += rugged * 0.34;
+  }
   if (uLamp.z > 0.5 && px < 0.06) {
     vec4 seen = 1.0 - smoothstep(vec4(0.03, 0.0035, 0.0009, 0.00022), vec4(0.06, 0.010, 0.0028, 0.0007), vec4(px));
     vec3 g = vec3(0.0);
@@ -110,7 +124,7 @@ void main() {
   vec3 granite = vec3(0.255, 0.215, 0.185);
   float wet = f3.z;
   vec3 land = mix(sand, soil, sat(wet * 1.1 - 0.15) * smoothstep(-0.3, 0.6, -below));
-  land = mix(land, granite, sat(bare * 0.8 + f1.z * 0.35));
+  land = mix(land, granite, sat(bare * 0.8 + f1.z * 0.35 + rugged * 0.5));
   vec3 albedo = mix(ocean, land, crust);
   albedo = mix(albedo, vec3(0.42, 0.24, 0.075), 0.55 * smoothstep(0.25, 0.9, f1.w)); // vent iron and sulfur
   albedo *= max(1.0 + grain + 0.55 * speck, 0.15);
@@ -118,11 +132,11 @@ void main() {
   // Living carbon: the median streamed pigment, on a saturating scale.
   // Close up the organisms themselves are drawn, so the tint gives way to them.
   float life = (1.0 - exp(-f0.z / 0.8)) * smoothstep(0.004, 0.03, px);
-  albedo = mix(albedo, albedo * 0.35 + uPigment.rgb * vec3(0.16, 0.27, 0.19), 0.72 * life);
+  albedo = mix(albedo, uPigment.rgb * 0.30 * (1.0 + grain), 0.78 * life);
 
   // Snow fraction and ice thickness are streamed; snow does not lie under water.
   float snow = max(f3.x, smoothstep(0.0, 0.04, f0.y)) * smoothstep(0.0, 0.25, -below);
-  albedo = mix(albedo, vec3(0.80, 0.84, 0.89), snow * (1.0 - 0.45 * bare));
+  albedo = mix(albedo, vec3(0.84, 0.88, 0.92), snow * (1.0 - 0.35 * bare));
 
   Light l = lightAt(dir, r);
   float ndl = sat(dot(n, l.dir));

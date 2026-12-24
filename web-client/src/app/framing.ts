@@ -59,7 +59,7 @@ export function terminator(subsolar: V3): View {
   const along = unit(cross(pole, subsolar))
   const dir = unit(add(scale(subsolar, 0.10), add(scale(along, 0.94), scale(pole, 0.22))))
   const heading = headingOf(dir, subsolar) + 0.30
-  return { dir, height: 0, distance: 150, heading, tilt: 0.98, shift: [0, -0.30] }
+  return { dir, height: 0, distance: 150, heading, tilt: 0.96, shift: [0, -0.16] }
 }
 
 /** A place on the ground seen from a moderate height, for clicks far from any life. */

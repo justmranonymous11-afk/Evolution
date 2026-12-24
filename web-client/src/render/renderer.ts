@@ -20,9 +20,9 @@ const BLOOM_LEVELS = 5
 const PARTICLES = 1400
 const FRAME_FLOATS = 32 + 17 * 4
 /** Atmosphere and cloud heights are not streamed; these keep Earth-like optical depths at this scale. */
-const AIR_SCALE_M = 3.6
-const HAZE_SCALE_M = 1.5
-const CLOUD_HEIGHT_M = 6.5
+const AIR_SCALE_M = 2.4
+const HAZE_SCALE_M = 1.0
+const CLOUD_HEIGHT_M = 4.6
 
 export interface Settings {
   /** Illustrative fine texture on top of streamed fields. */
@@ -370,7 +370,7 @@ export class Renderer {
     const light = this.daylight(view, info, planet.luminosity)
     const close = 1 - smoothstep(Math.log(8), Math.log(90), Math.log(view.distance))
     this.lampOn = settings.lamp === 'on' || (settings.lamp === 'auto' && close > 0.5 && light.level < 0.9)
-    const lamp = this.lampOn ? 7 * close : settings.lamp === 'auto' && under ? 1.5 * light.level * 0.35 * close : 0
+    const lamp = this.lampOn ? 7 * close : 0
     // Until the meter has seen this place, start from the light that should reach it.
     this.meter.poll()
     const guess = Math.log(0.9 / Math.max(0.35 * light.level + 0.30 * lamp, 0.05))
@@ -410,7 +410,7 @@ export class Renderer {
     put(12, ...sub(pose.focus, pose.eye), view.distance)
     put(13, lamp, shadows, settings.texture ? 1 : 0, aperture)
     put(14, ...pigmentOf(this.medianPigment, planet.starK), 0)
-    put(15, ...whiteBalance(this.lampOn ? [1, 1, 1] : daylightAt(light.depth), 0.45 * close), 0)
+    put(15, ...whiteBalance(this.lampOn ? [1, 1, 1] : daylightAt(light.depth), 0.55 * close), 0)
     const { gl } = this
     gl.bindBuffer(gl.UNIFORM_BUFFER, this.frameBlock)
     gl.bufferSubData(gl.UNIFORM_BUFFER, 0, f)
