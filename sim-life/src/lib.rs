@@ -14805,8 +14805,9 @@ impl Organism {
         self.refresh_biomech_cache_with_act_ns(true)
     }
 
-    #[inline(always)]
-    fn refresh_biomech_cache_with_act_ns(&mut self, time_act: bool) -> u64 {
+    /// The part of the biomech cache that depends on graph, active node count and expression only.
+    #[inline]
+    pub(crate) fn refresh_graph_scalars(&mut self) {
         self.cached_density_radius = self.compute_density_and_radius_m();
         self.cached_density_key = self.density_cache_key();
         self.cached_root_r_p = self
@@ -14832,14 +14833,6 @@ impl Organism {
         )
         .clamp(0.0, 1.0);
         self.cached_built_gut_bar = self.compute_built_gut_bar();
-        let act_ns = if time_act {
-            let t_a = std::time::Instant::now();
-            self.mechanics.reconcile_actuator_energy(&self.graph, self.nodes);
-            t_a.elapsed().as_nanos() as u64
-        } else {
-            self.mechanics.reconcile_actuator_energy(&self.graph, self.nodes);
-            0
-        };
         self.cached_uv_shield = self.compute_uv_shield_factor();
         self.cached_expr_bits = (self.expr.neural.to_bits(), self.expr.muscle.to_bits());
         self.cached_neural_rec = libm::tanh(16.0 * self.expr.neural.max(0.0));
@@ -14847,7 +14840,19 @@ impl Organism {
         self.cached_expr_valid = true;
         self.cached_biomech_valid = true;
         self.refresh_heading_sincos();
-        act_ns
+    }
+
+    #[inline(always)]
+    fn refresh_biomech_cache_with_act_ns(&mut self, time_act: bool) -> u64 {
+        self.refresh_graph_scalars();
+        if time_act {
+            let t_a = std::time::Instant::now();
+            self.mechanics.reconcile_actuator_energy(&self.graph, self.nodes);
+            t_a.elapsed().as_nanos() as u64
+        } else {
+            self.mechanics.reconcile_actuator_energy(&self.graph, self.nodes);
+            0
+        }
     }
 
     #[inline(always)]
