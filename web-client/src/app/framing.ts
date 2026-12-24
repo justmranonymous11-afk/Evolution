@@ -1,0 +1,214 @@
+/** Chooses views from live data: which side of the planet, which patch of bed, which angle on a body. */
+import { TAN_HALF_FOV, type View } from '../camera/view'
+import { type CellCensus, planKey } from '../net/census'
+import { cellGrid } from '../geo/icosphere'
+import type { Surface } from '../geo/surface'
+import { add, clamp, cross, dot, length, scale, slerpDir, sub, unit, type V3 } from '../geo/vec'
+import type { Creature, PlanetState } from '../model/types'
+import { cellVector, placeBody, type PlacedBody } from '../model/world'
+import { compass } from '../camera/view'
+
+export interface Sky {
+  subsolar: V3
+  seaLevelM: number
+}
+
+const headingOf = (dir: V3, along: V3): number => {
+  const { north, east } = compass(dir)
+  return Math.atan2(dot(along, east), dot(along, north))
+}
+
+/** Rotate `v` about the unit axis `k`. */
+function about(k: V3, v: V3, angle: number): V3 {
+  const c = Math.cos(angle)
+  return add(add(scale(v, c), scale(cross(k, v), Math.sin(angle))), scale(k, dot(k, v) * (1 - c)))
+}
+
+/**
+ * The lit side, a little off noon so relief has shadows, turned to whichever side shows the most
+ * coast and the most living carbon.
+ */
+export function daySide(planet: PlanetState, subsolar: V3): View {
+  const { body } = cellGrid()
+  const f = planet.fields
+  const side = unit(Math.abs(subsolar[2]) < 0.9 ? cross(subsolar, [0, 0, 1]) : cross(subsolar, [1, 0, 0]))
+  let best = subsolar
+  let top = -Infinity
+  for (const lean of [0.42, 0.62]) {
+    for (let k = 0; k < 18; k++) {
+      const dir = about(subsolar, about(side, subsolar, lean), (k * Math.PI) / 9)
+      let score = -0.6 * Math.abs(dir[2])
+      for (let i = 0; i < body.length; i++) {
+        const facing = dot(body[i].up, dir)
+        if (facing < 0.35) continue
+        const coast = Math.exp(-(((f.elevationM[i] - planet.seaLevelM) / 1.5) ** 2))
+        score += (facing * (coast + Math.min(1, f.biomass[i] / 600))) / 300
+      }
+      if (score > top) {
+        top = score
+        best = dir
+      }
+    }
+  }
+  return { dir: best, height: 0, distance: 292, heading: 0, tilt: 0, shift: [0, 0] }
+}
+
+/** Low over the edge of night, looking along the limb with day ahead. */
+export function terminator(subsolar: V3): View {
+  const pole: V3 = Math.abs(subsolar[2]) < 0.8 ? [0, 0, 1] : [0, 1, 0]
+  const along = unit(cross(pole, subsolar))
+  const dir = unit(add(scale(subsolar, 0.10), add(scale(along, 0.94), scale(pole, 0.22))))
+  const heading = headingOf(dir, subsolar) + 0.30
+  return { dir, height: 0, distance: 150, heading, tilt: 0.98, shift: [0, -0.30] }
+}
+
+/** A place on the ground seen from a moderate height, for clicks far from any life. */
+export function place(dir: V3, distance: number, heading: number): View {
+  return { dir, height: 0, distance, heading, tilt: distance > 40 ? 0.35 : 0.85, shift: [0, 0] }
+}
+
+/** Compass headings to try, and how well light falls from each: from the side, slightly behind. */
+const HEADINGS = Array.from({ length: 24 }, (_, i) => (i * Math.PI) / 12)
+function lightScore(dir: V3, heading: number, subsolar: V3): number {
+  const { north, east } = compass(dir)
+  const flat = sub(subsolar, scale(dir, dot(dir, subsolar)))
+  const strength = length(flat)
+  if (strength < 1e-6) return 0
+  const ahead = add(scale(north, Math.cos(heading)), scale(east, Math.sin(heading)))
+  // 1.9 rad between view and star: a three-quarter light that shows both form and rim.
+  const angle = Math.acos(clamp(dot(ahead, flat) / strength, -1, 1))
+  return strength * Math.exp(-(((angle - 1.9) / 0.7) ** 2))
+}
+
+const distanceFor = (radius: number, share: number): number => radius / (share * TAN_HALF_FOV)
+
+const viewAt = (surface: Surface, point: V3, distance: number, heading: number, tilt: number): View => {
+  const r = length(point)
+  return { dir: scale(point, 1 / r), height: r - surface.radiusM, distance, heading, tilt, shift: [0, 0] }
+}
+
+export const bodyOf = (surface: Surface, c: Creature, seaLevelM: number): PlacedBody =>
+  placeBody(surface, c.cell, c.nodes, seaLevelM)
+
+/**
+ * One body filling `share` of the picture height, from the heading with the best light, the widest
+ * silhouette and the clearest line of sight.
+ */
+export function frameBody(surface: Surface, who: Creature, others: Iterable<Creature>, sky: Sky, share = 0.52): View {
+  const b = bodyOf(surface, who, sky.seaLevelM)
+  const distance = clamp(distanceFor(b.radius, share), 0.05, 2)
+  const up = unit(b.centre)
+  const height = length(b.centre) - surface.radiusM - surface.bed(up, who.cell).height
+  const tilt = height > 0.2 ? 1.45 : 1.18
+  const near = [...others]
+    .filter((o) => o.id !== who.id && o.cell === who.cell)
+    .map((o) => bodyOf(surface, o, sky.seaLevelM))
+    .filter((o) => length(sub(o.centre, b.centre)) < 1.6 * distance)
+  let best = 0
+  let top = -Infinity
+  const { north, east } = compass(up)
+  for (const heading of HEADINGS) {
+    const flat = add(scale(north, Math.cos(heading)), scale(east, Math.sin(heading)))
+    const forward = add(scale(up, -Math.cos(tilt)), scale(flat, Math.sin(tilt)))
+    const right = cross(flat, up)
+    let width = 0
+    for (let i = 0; i < b.nodes.length / 4; i++) {
+      const p = add(sub(b.root, b.centre), cellVector(who.cell, [b.nodes[4 * i], b.nodes[4 * i + 1], b.nodes[4 * i + 2]]))
+      width = Math.max(width, Math.abs(dot(p, right)) + b.nodes[4 * i + 3])
+    }
+    let blocked = 0
+    for (const o of near) {
+      const rel = sub(o.centre, sub(b.centre, scale(forward, distance)))
+      const depth = dot(rel, forward)
+      if (depth < 0.02 * distance || depth > distance) continue
+      const off = length(sub(rel, scale(forward, depth))) * (distance / depth)
+      blocked += clamp((b.radius + o.radius * (distance / depth) - off) / b.radius, 0, 1)
+    }
+    const score = 1.1 * lightScore(up, heading, sky.subsolar) + (0.8 * width) / b.radius - 1.6 * blocked
+    if (score > top) {
+      top = score
+      best = heading
+    }
+  }
+  return viewAt(surface, b.centre, distance, best, tilt)
+}
+
+/** The liveliest patch of bed in a cell: many large bodies of different plans close together. */
+export function frameScene(surface: Surface, cell: CellCensus, sky: Sky): View {
+  const bodies = cell.creatures.map((c) => ({ c, b: bodyOf(surface, c, sky.seaLevelM) }))
+  const REACH = 0.16
+  let focus = bodies[0]?.b.centre ?? scale(cellGrid().body[cell.cell].up, surface.radiusM + surface.cellElevation(cell.cell))
+  let top = -Infinity
+  for (const at of bodies) {
+    const plans = new Set<string>()
+    let score = 0
+    let sum: V3 = [0, 0, 0]
+    let weight = 0
+    for (const { c, b } of bodies) {
+      const away = length(sub(b.centre, at.b.centre))
+      if (away > REACH) continue
+      const size = Math.min(c.parents.length, 24)
+      score += size / 12
+      if (size >= 4) plans.add(planKey(c))
+      sum = add(sum, scale(b.centre, size))
+      weight += size
+    }
+    score = Math.sqrt(score) * (1 + plans.size)
+    if (score > top) {
+      top = score
+      focus = scale(sum, 1 / weight)
+    }
+  }
+  const dir = unit(focus)
+  let heading = 0
+  let light = -Infinity
+  for (const h of HEADINGS) {
+    const s = lightScore(dir, h, sky.subsolar)
+    if (s > light) {
+      light = s
+      heading = h
+    }
+  }
+  return viewAt(surface, focus, 0.52, heading, 1.20)
+}
+
+/** The largest body of each of the most different body plans, richest first. */
+export function differentPlans(creatures: Iterable<Creature>, count: number): Creature[] {
+  const byPlan = new Map<string, Creature>()
+  for (const c of creatures) {
+    const key = planKey(c)
+    const old = byPlan.get(key)
+    if (!old || c.id < old.id) byPlan.set(key, c)
+  }
+  const shape = (c: Creature): number[] => {
+    const n = c.parents.length
+    const kids = new Uint8Array(n)
+    const deep = new Uint8Array(n)
+    c.parents.forEach((p, i) => {
+      if (p === i) return
+      kids[p]++
+      deep[i] = deep[p] + 1
+    })
+    return [Math.log2(n), 0.8 * Math.max(...deep), 0.8 * Math.max(...kids), (2 * kids.filter((k) => k === 0).length) / n]
+  }
+  const pool = [...byPlan.values()].filter((c) => c.parents.length >= 5).map((c) => ({ c, s: shape(c) }))
+  pool.sort((a, b) => b.c.parents.length - a.c.parents.length || Number(a.c.id - b.c.id))
+  const picked: typeof pool = []
+  // Farthest-point choice in (size, depth, branching, tips).
+  while (picked.length < count && pool.length > 0) {
+    let at = 0
+    let far = -1
+    pool.forEach((p, i) => {
+      const d = picked.length === 0 ? (i === 0 ? 1 : 0) : Math.min(...picked.map((q) => Math.hypot(...p.s.map((v, k) => v - q.s[k]))))
+      if (d > far) {
+        far = d
+        at = i
+      }
+    })
+    picked.push(pool.splice(at, 1)[0])
+  }
+  return picked.map((p) => p.c)
+}
+
+/** Interpolated direction to the star between two streamed states. */
+export const subsolarBetween = (a: V3, b: V3, t: number): V3 => slerpDir(a, b, t)

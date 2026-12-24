@@ -83,3 +83,39 @@ export function nodesAt(from: Creature | undefined, to: Creature | undefined, t:
   for (let i = 0; i < out.length; i++) out[i] = from.nodes[i] + (to.nodes[i] - from.nodes[i]) * t
   return out
 }
+
+/** A body as it stands in the world: where it is, and its nodes relative to the first one. */
+export interface PlacedBody {
+  /** Planet-centred root node, metres. */
+  root: V3
+  /** Nodes `x y z r` relative to the root, in the axes of the cell. */
+  nodes: Float32Array
+  /** Bounding sphere, planet-centred. */
+  centre: V3
+  radius: number
+}
+
+export function placeBody(surface: Surface, cell: number, now: Float32Array, seaLevelM: number): PlacedBody {
+  const root = placeInCell(surface, cell, now[0], now[1], now[2], seaLevelM)
+  const nodes = new Float32Array(now.length)
+  const mid: V3 = [0, 0, 0]
+  const n = now.length / 4
+  for (let i = 0; i < n; i++) {
+    for (let d = 0; d < 3; d++) {
+      nodes[4 * i + d] = now[4 * i + d] - now[d]
+      mid[d] += nodes[4 * i + d] / n
+    }
+    nodes[4 * i + 3] = now[4 * i + 3]
+  }
+  let radius = 0
+  for (let i = 0; i < n; i++) {
+    radius = Math.max(radius, Math.hypot(nodes[4 * i] - mid[0], nodes[4 * i + 1] - mid[1], nodes[4 * i + 2] - mid[2]) + nodes[4 * i + 3])
+  }
+  return { root, nodes, centre: add(root, cellVector(cell, mid)), radius }
+}
+
+/** A vector on the east, north and up axes of `cell`, turned to planet axes. */
+export function cellVector(cell: number, v: V3): V3 {
+  const f = cellGrid().body[cell]
+  return add(scale(f.east, v[0]), add(scale(f.north, v[1]), scale(f.up, v[2])))
+}

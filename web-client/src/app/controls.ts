@@ -1,0 +1,104 @@
+/** Mouse, touch, wheel and keyboard on the picture. */
+import type { Navigator } from '../camera/navigator'
+import type { V3 } from '../geo/vec'
+
+export interface ControlHost {
+  navigator: () => Navigator | null
+  /** Ground direction under a screen point. */
+  groundAt: (x: number, y: number) => V3 | null
+  click: (x: number, y: number) => void
+  hover: (x: number, y: number) => void
+  leave: () => void
+  escape: () => void
+  /** Something moved: draw again. */
+  wake: () => void
+}
+
+const CLICK_SLOP_PX = 4
+
+export function attachControls(canvas: HTMLCanvasElement, host: ControlHost): void {
+  const pointers = new Map<number, { x: number; y: number }>()
+  let travelled = 0
+  let swing = false
+  let pinch = 0
+
+  const at = (e: MouseEvent): { x: number; y: number } => {
+    const r = canvas.getBoundingClientRect()
+    return { x: e.clientX - r.left, y: e.clientY - r.top }
+  }
+
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault())
+  canvas.addEventListener('pointerdown', (e) => {
+    canvas.setPointerCapture(e.pointerId)
+    pointers.set(e.pointerId, at(e))
+    if (pointers.size === 1) {
+      travelled = 0
+      swing = e.button === 2 || e.button === 1 || e.shiftKey || e.ctrlKey
+    }
+    pinch = 0
+    host.leave()
+  })
+  canvas.addEventListener('pointermove', (e) => {
+    const p = at(e)
+    const old = pointers.get(e.pointerId)
+    if (!old) {
+      host.hover(p.x, p.y)
+      return
+    }
+    const dx = p.x - old.x
+    const dy = p.y - old.y
+    pointers.set(e.pointerId, p)
+    travelled += Math.hypot(dx, dy)
+    const nav = host.navigator()
+    if (!nav || travelled < CLICK_SLOP_PX) return
+    if (pointers.size === 2) {
+      const [a, b] = [...pointers.values()]
+      const apart = Math.hypot(a.x - b.x, a.y - b.y)
+      if (pinch > 0 && apart > 0) nav.zoom(pinch / apart, host.groundAt((a.x + b.x) / 2, (a.y + b.y) / 2))
+      pinch = apart
+    } else if (swing) nav.orbit(dx * 0.006, dy * 0.005)
+    else nav.pan(dx, dy, canvas.clientHeight)
+    host.wake()
+  })
+  const lift = (e: PointerEvent): void => {
+    const known = pointers.delete(e.pointerId)
+    pinch = 0
+    if (!known || e.type === 'pointercancel' || pointers.size > 0 || travelled >= CLICK_SLOP_PX || e.button !== 0) return
+    const p = at(e)
+    host.click(p.x, p.y)
+  }
+  canvas.addEventListener('pointerup', lift)
+  canvas.addEventListener('pointercancel', lift)
+  canvas.addEventListener('pointerleave', () => host.leave())
+
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault()
+    const nav = host.navigator()
+    if (!nav) return
+    const lines = e.deltaMode === WheelEvent.DOM_DELTA_LINE ? 24 : e.deltaMode === WheelEvent.DOM_DELTA_PAGE ? 400 : 1
+    const step = Math.max(-240, Math.min(240, e.deltaY * lines))
+    const p = at(e)
+    if (e.shiftKey) nav.orbit(0, step * 0.0015)
+    else nav.zoom(Math.exp(step * (e.ctrlKey ? 0.008 : 0.0016)), host.groundAt(p.x, p.y))
+    host.wake()
+  }, { passive: false })
+
+  canvas.addEventListener('keydown', (e) => {
+    const nav = host.navigator()
+    if (!nav) return
+    const h = canvas.clientHeight
+    const step = 0.08 * h
+    switch (e.key) {
+      case 'ArrowLeft': e.shiftKey ? nav.orbit(0.12, 0) : nav.pan(step, 0, h); break
+      case 'ArrowRight': e.shiftKey ? nav.orbit(-0.12, 0) : nav.pan(-step, 0, h); break
+      case 'ArrowUp': e.shiftKey ? nav.orbit(0, 0.08) : nav.pan(0, step, h); break
+      case 'ArrowDown': e.shiftKey ? nav.orbit(0, -0.08) : nav.pan(0, -step, h); break
+      case '+': case '=': nav.zoom(0.8, null); break
+      case '-': case '_': nav.zoom(1.25, null); break
+      case 'Escape': host.escape(); break
+      default: return
+    }
+    e.preventDefault()
+    host.wake()
+  })
+}

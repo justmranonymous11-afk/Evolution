@@ -6,7 +6,7 @@ import { MeshFactory, type MeshOrder } from '../mesh/factory'
 import { writePose } from '../mesh/pose'
 import { TISSUE_COUNT, type Creature, type LifeState } from '../model/types'
 import type { Span } from '../model/timeline'
-import { nodesAt, placeInCell, type WorldModel } from '../model/world'
+import { cellVector, nodesAt, placeBody, type PlacedBody, type WorldModel } from '../model/world'
 import { buffer, type GL, type Program } from './gl'
 import { pigmentReflectance } from './spectrum'
 
@@ -32,15 +32,8 @@ interface GpuMesh {
 }
 
 /** A creature as placed in the current picture. */
-export interface Placed {
+export interface Placed extends PlacedBody {
   creature: Creature
-  /** Planet-centred root node, metres. */
-  root: V3
-  /** Current nodes `x y z r` relative to the root, in the axes of its cell. */
-  nodes: Float32Array
-  /** Bounding sphere, planet-centred. */
-  centre: V3
-  radius: number
   /** Projected diameter, device pixels. */
   pixels: number
   row: number
@@ -170,27 +163,12 @@ export class Creatures {
       if (dot(away, away) > (RANGE_M + 4) ** 2) continue
       const now = nodesAt(span.from.creatures.get(id), span.to.creatures.get(id), span.t)
       if (!now || now.length !== c.nodes.length) continue
-      const root = placeInCell(surface, c.cell, now[0], now[1], now[2], seaLevelM)
-      const nodes = new Float32Array(now.length)
-      const mid: V3 = [0, 0, 0]
-      const n = now.length / 4
-      for (let i = 0; i < n; i++) {
-        for (let d = 0; d < 3; d++) {
-          nodes[4 * i + d] = now[4 * i + d] - now[d]
-          mid[d] += nodes[4 * i + d] / n
-        }
-        nodes[4 * i + 3] = now[4 * i + 3]
-      }
-      let radius = 0
-      for (let i = 0; i < n; i++) {
-        radius = Math.max(radius, Math.hypot(nodes[4 * i] - mid[0], nodes[4 * i + 1] - mid[1], nodes[4 * i + 2] - mid[2]) + nodes[4 * i + 3])
-      }
-      const f = cellGrid().body[c.cell]
-      const centre = add(root, add(scale(f.east, mid[0]), add(scale(f.north, mid[1]), scale(f.up, mid[2]))))
+      const body = placeBody(surface, c.cell, now, seaLevelM)
+      const { centre, radius } = body
       const depth = dot(sub(centre, eye), forward)
       const pixels = depth > -radius ? (2 * radius * pixelsPerRadian) / Math.max(depth, radius) : 0
       if (pixels < 1) continue
-      this.placed.push({ creature: c, root, nodes, centre, radius, pixels, row: 0, mesh: null })
+      this.placed.push({ creature: c, ...body, pixels, row: 0, mesh: null })
     }
     this.placed.sort((a, b) => b.pixels - a.pixels)
     this.placed.length = Math.min(this.placed.length, ROWS)
@@ -257,7 +235,6 @@ export class Creatures {
     if (!surface) return
     for (const p of this.placed) {
       if (p.pixels < 8 || !p.mesh) continue
-      const f = cellGrid().body[p.creature.cell]
       const rootR = Math.hypot(...p.root)
       const bed = surface.bed(scale(p.root, 1 / rootR), p.creature.cell)
       const rootHeight = rootR - surface.radiusM - bed.height
@@ -265,7 +242,7 @@ export class Creatures {
         const r = p.nodes[4 * i + 3]
         const height = rootHeight + p.nodes[4 * i + 2]
         if (height > 0.05 || this.contactCount >= MAX_CONTACTS) continue
-        const at = add(p.root, add(scale(f.east, p.nodes[4 * i]), add(scale(f.north, p.nodes[4 * i + 1]), scale(f.up, p.nodes[4 * i + 2]))))
+        const at = add(p.root, cellVector(p.creature.cell, [p.nodes[4 * i], p.nodes[4 * i + 1], p.nodes[4 * i + 2]]))
         this.contacts.set([...sub(at, eye), r, ...bed.normal, Math.max(height, 0)], 8 * this.contactCount++)
       }
     }

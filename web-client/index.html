@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Genesis Observatory</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/src/style.css">
+</head>
+<body>
+  <canvas id="scene" tabindex="0" aria-label="Live view of the planet and its organisms"></canvas>
+  <svg id="marks" aria-hidden="true"></svg>
+
+  <div id="hud">
+    <header class="masthead">
+      <h1>Genesis Observatory</h1>
+      <p class="link" data-link="connecting"><span class="lamp"></span><span id="link-text">Connecting</span></p>
+      <dl class="readings" id="world-readings"></dl>
+      <nav id="places" aria-label="Places" hidden>
+        <h2>Go to</h2>
+        <ul id="place-list"></ul>
+      </nav>
+    </header>
+
+    <aside id="card" aria-live="polite" hidden></aside>
+
+    <footer class="base">
+      <div class="scale" aria-label="Scale bar">
+        <span id="scale-label"></span>
+        <span id="scale-bar"></span>
+      </div>
+      <dl class="readings here" id="here-readings"></dl>
+      <div class="zoom">
+        <div class="zoom-marks" id="zoom-marks" aria-hidden="true"></div>
+        <input id="zoom" type="range" min="0" max="1" step="0.001" aria-label="Zoom">
+      </div>
+      <div class="switches">
+        <button type="button" id="toggle-texture" aria-pressed="true" title="Grain, ripples and broken cloud finer than the streamed cells. Off shows only streamed values.">Fine texture</button>
+        <button type="button" id="toggle-lamp" aria-pressed="false" title="Observer lamp beside the camera. It does not touch the world.">Lamp</button>
+      </div>
+    </footer>
+    <p id="hover" hidden></p>
+  </div>
+
+  <div id="notice" role="status"><p id="notice-text">Connecting to the world server</p><ul id="notice-list"></ul></div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

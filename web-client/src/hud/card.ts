@@ -1,0 +1,153 @@
+/** Card of the selected organism: streamed state at once, the server's record when it answers. */
+import { formatLength } from '../camera/scale'
+import { type Creature, TISSUE_COUNT, TISSUES } from '../model/types'
+import { NotFound, type OrganismDetail, organism } from '../net/api'
+import { cssColor, TISSUE_COLORS } from '../render/palette'
+import { pigmentReflectance } from '../render/spectrum'
+import { bodyDiagram, bodyLength } from './diagram'
+import { count, make, Readings } from './dom'
+
+const percent = (v: number): string => `${Math.round(100 * v)}%`
+
+export interface CardPlace {
+  depthM: number
+  aboveBedM: number
+}
+
+export class OrganismCard {
+  private readonly root: HTMLElement
+  private readonly onClose: () => void
+  private live: Readings | null = null
+  private record: Readings | null = null
+  private status: HTMLElement | null = null
+  private request = 0
+  private shown: bigint | null = null
+  private nodes = 0
+  private last: OrganismDetail | null = null
+  /** Settles once the server's record is on the card or known to be unavailable. */
+  loaded: Promise<void> = Promise.resolve()
+
+  constructor(root: HTMLElement, onClose: () => void) {
+    this.root = root
+    this.onClose = onClose
+  }
+
+  show(world: number, c: Creature, starK: number): void {
+    if (this.shown === c.id && this.nodes === c.parents.length) return
+    const fresh = this.shown !== c.id
+    this.shown = c.id
+    this.nodes = c.parents.length
+    const pigment = cssColor(pigmentReflectance(c.pigmentNm, starK))
+    const close = make('button', { type: 'button', class: 'close', 'aria-label': 'Close card' }, '\u00d7')
+    close.addEventListener('click', this.onClose)
+    const figure = make('figure')
+    figure.innerHTML = bodyDiagram(c, pigment, 276, 118)
+    const swatch = make('span', { class: 'swatch' })
+    swatch.style.background = pigment
+    const live = make('dl', { class: 'readings' })
+    const record = make('dl', { class: 'readings' })
+    this.live = new Readings(live)
+    this.record = new Readings(record)
+    this.status = make('p', { class: 'status' })
+    this.root.replaceChildren(
+      make('div', { class: 'title' }, make('h2', {}, `Organism ${c.id}`), close),
+      figure,
+      make('p', { class: 'pigment' }, swatch, `Pigment absorbs around ${c.pigmentNm} nm`),
+      tissueBar(c, pigment),
+      live, record, this.status,
+    )
+    this.root.hidden = false
+    this.live.set('Length', formatLength(bodyLength(c.nodes)))
+    this.live.set('Body nodes', String(c.parents.length))
+    if (fresh || !this.last) this.loaded = this.fetch(world, c.id)
+    else this.fill(this.last)
+  }
+
+  hide(): void {
+    this.request++
+    this.shown = null
+    this.last = null
+    this.root.hidden = true
+  }
+
+  /** Values that change while the creature is followed. */
+  update(c: Creature | null, place: CardPlace | null): void {
+    if (!this.live || this.shown === null) return
+    if (!c) {
+      if (this.status && !this.status.textContent) this.status.textContent = 'No longer in the stream: it died or left this window.'
+      return
+    }
+    this.live.set('Energy', percent(c.energy))
+    this.live.set('Gut fill', percent(c.gutFill))
+    if (place) {
+      this.live.set('Depth', place.depthM > 0 ? formatLength(place.depthM, 3) : 'above water')
+      this.live.set('Above the bed', formatLength(Math.max(place.aboveBedM, 0), 2))
+    }
+  }
+
+  private async fetch(world: number, id: bigint): Promise<void> {
+    const ticket = ++this.request
+    this.last = null
+    const status = this.status
+    if (!status) return
+    status.textContent = 'Waiting for the server record'
+    try {
+      const d = await organism(world, id)
+      if (ticket !== this.request) return
+      this.last = d
+      this.fill(d)
+    } catch (e) {
+      if (ticket !== this.request || !this.status) return
+      this.status.textContent = e instanceof NotFound ? 'Died before the server could look it up.' : 'The server did not return its record.'
+    }
+  }
+
+  private fill(d: OrganismDetail): void {
+    if (!this.record || !this.status) return
+    const r = this.record
+    r.set('Generation', count(d.generation))
+    r.set('Parents', parents(d))
+    r.set('Body carbon', `${count(d.biomass)} \u00b5mol`)
+    r.set('Energy store', `${(d.atp_uj / 1e6).toFixed(3)} J`)
+    const [, mirror, rotational, branching] = d.phenotype
+    r.set('Mirror symmetry', percent(mirror))
+    r.set('Rotational symmetry', percent(rotational))
+    r.set('Side branches per node', branching.toFixed(2))
+    if (d.patho) {
+      const hits = d.patho.infections.filter((i) => i !== null).length
+      r.set('Virus infections', hits === 0 ? 'none' : String(hits))
+    }
+    this.status.textContent = `Server record at tick ${count(d.tick)}`
+  }
+}
+
+function parents(d: OrganismDetail): string {
+  const list = [d.parent, d.second_parent].filter((p): p is number => typeof p === 'number' && p > 0)
+  return list.length > 0 ? list.join(' \u00d7 ') : 'none recorded'
+}
+
+/** Mean tissue make-up over the body, from the streamed node channels. */
+function tissueBar(c: Creature, pigment: string): HTMLElement {
+  const n = c.parents.length
+  const mean = TISSUES.map((_, k) => {
+    let s = 0
+    for (let i = 0; i < n; i++) s += c.tissue[TISSUE_COUNT * i + k]
+    return s / n
+  })
+  const total = mean.reduce((a, b) => a + b, 0) || 1
+  const parts = mean.map((v, k) => ({ share: v / total, name: TISSUES[k], color: k === 0 ? pigment : cssColor(TISSUE_COLORS[k]) }))
+    .filter((p) => p.share >= 0.005)
+    .sort((a, b) => b.share - a.share)
+  const bar = make('div', { class: 'tissue-bar' })
+  const legend = make('ul', { class: 'tissue-key' })
+  for (const p of parts) {
+    const s = make('span')
+    s.style.background = p.color
+    s.style.flexGrow = String(p.share)
+    bar.append(s)
+    const dot = make('span', { class: 'swatch' })
+    dot.style.background = p.color
+    legend.append(make('li', {}, dot, p.name, make('b', {}, percent(p.share))))
+  }
+  return make('div', { class: 'tissue' }, bar, legend)
+}
