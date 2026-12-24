@@ -1,8 +1,10 @@
 //! Gate 1 Saturated 9-Phase CPU Budget Profiler using a custom zero-dep `tracing::Subscriber`.
 //! Measures real release per-phase core-ms/tick on the exact frozen load:
 //! `4,096` free articulated organisms + `16,384` modal-reduced sessile flora + active Geo/Patho.
+use crate::physics::physics_json;
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
+use sim_life::PhysicsProfile;
 use sim_world::{World, CANONICAL_SEED, PATHO_FIELD_CADENCE_TICKS, PATHO_HOST_CADENCE_TICKS};
 use std::{
     collections::BTreeMap,
@@ -275,7 +277,7 @@ fn advance_world_ticks(w: &mut World, sample_ticks: u64) -> Result<()> {
     Ok(())
 }
 
-pub fn run_saturation_bench() -> Result<Value> {
+pub fn run_saturation_bench(profile: PhysicsProfile) -> Result<Value> {
     let contract = verification::GateContract::load_frozen().map_err(anyhow::Error::msg)?;
     let free_target = contract.get_u64("gate1.cpu", "free").map_err(anyhow::Error::msg)? as usize;
     let sessile_target = contract.get_u64("gate1.cpu", "sessile").map_err(anyhow::Error::msg)? as usize;
@@ -287,8 +289,14 @@ pub fn run_saturation_bench() -> Result<Value> {
     let total_budget_core_ms: f64 = budgets.iter().sum();
 
     // 1. Construct exact saturated 4,096 free + 16,384 sessile world without double-funding or skipped phases.
-    let mut w = World::new_saturated_benchmark(CANONICAL_SEED, free_target, sessile_target)
-        .map_err(anyhow::Error::msg)?;
+    let mut w = World::new_saturated_benchmark_with_profile(
+        CANONICAL_SEED,
+        free_target,
+        sessile_target,
+        profile,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let physics = physics_json(&w);
     let seeded_strains = w.seed_viral_strains(2).map_err(anyhow::Error::msg)?;
     ensure!(
         seeded_strains.len() == 2 && seeded_strains[0] != seeded_strains[1],
@@ -566,7 +574,8 @@ pub fn run_saturation_bench() -> Result<Value> {
     }
 
     // 2. Measure live canonical throughput (ticks/second on evolved world).
-    let mut live_w = World::new(CANONICAL_SEED).map_err(anyhow::Error::msg)?;
+    let mut live_w =
+        World::new_with_profile(CANONICAL_SEED, profile).map_err(anyhow::Error::msg)?;
     live_w.advance(4096).map_err(anyhow::Error::msg)?;
     let live_ticks = 8192u64;
     let live_start = Instant::now();
@@ -632,6 +641,7 @@ pub fn run_saturation_bench() -> Result<Value> {
 
     let mut out = serde_json::Map::new();
     out.insert("saturation_fixture".into(), json!(true));
+    out.insert("physics".into(), physics);
     out.insert("free_organisms".into(), json!(init_free));
     out.insert("sessile_flora".into(), json!(init_sessile));
     out.insert("seeded_viral_strains_ok".into(), json!(seeded_strains_active));
@@ -728,13 +738,19 @@ pub fn run_saturation_bench() -> Result<Value> {
 }
 
 /// Diagnostic 1-thread vs 8-thread per-phase & per-sub-span profiler on the exact Gate 1 saturation fixture.
-pub fn run_profile_8t() -> Result<Value> {
+pub fn run_profile_8t(profile: PhysicsProfile) -> Result<Value> {
     let contract = verification::GateContract::load_frozen().map_err(anyhow::Error::msg)?;
     let free_target = contract.get_u64("gate1.cpu", "free").map_err(anyhow::Error::msg)? as usize;
     let sessile_target = contract.get_u64("gate1.cpu", "sessile").map_err(anyhow::Error::msg)? as usize;
 
-    let mut w = World::new_saturated_benchmark(CANONICAL_SEED, free_target, sessile_target)
-        .map_err(anyhow::Error::msg)?;
+    let mut w = World::new_saturated_benchmark_with_profile(
+        CANONICAL_SEED,
+        free_target,
+        sessile_target,
+        profile,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let physics = physics_json(&w);
     let seeded_strains = w.seed_viral_strains(2).map_err(anyhow::Error::msg)?;
     ensure!(
         seeded_strains.len() == 2 && seeded_strains[0] != seeded_strains[1],
@@ -1121,6 +1137,7 @@ pub fn run_profile_8t() -> Result<Value> {
     });
 
     Ok(json!({
+        "physics": physics,
         "sample_ticks": sample_ticks,
         "world_audit_passed": world_audit_passed,
         "workload_hashes_match": workload_hashes_match,

@@ -364,6 +364,59 @@ impl History {
         Ok(())
     }
 
+    /// Prepares a reopened database for more commits to world `id` and returns its head.
+    /// Restores the highest phylogeny id, which `commit` otherwise knows only from memory, so
+    /// the rows written from here on are those an uninterrupted writer would have written.
+    pub fn resume(&mut self, id: u32) -> Result<u64> {
+        let head = self.head(id)?;
+        let last: i64 = self.db.query_row(
+            "SELECT COALESCE(MAX(id),0) FROM phylogeny WHERE world=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        let writer = self.writer.as_mut().context("read-only database")?;
+        writer.last_phylogeny_id.insert(id, last as u64);
+        Ok(head)
+    }
+
+    /// Digest of every row of every table in key order. Equal for two databases with the same
+    /// contents, however their pages are laid out.
+    pub fn content_blake3(&self) -> Result<String> {
+        let mut h = blake3::Hasher::new();
+        for (table, key) in [
+            ("worlds", "id"),
+            ("snapshots", "world,tick"),
+            ("chunks", "world,first"),
+            ("globe_frames", "world,tick"),
+            ("phylogeny", "world,id"),
+        ] {
+            h.update(table.as_bytes());
+            let mut s = self
+                .db
+                .prepare(&format!("SELECT * FROM {table} ORDER BY {key}"))?;
+            let columns = s.column_count();
+            let mut rows = s.query([])?;
+            while let Some(row) = rows.next()? {
+                for c in 0..columns {
+                    use rusqlite::types::ValueRef;
+                    let mut put = |kind: u8, bytes: &[u8]| {
+                        h.update(&[kind]);
+                        h.update(&(bytes.len() as u64).to_le_bytes());
+                        h.update(bytes);
+                    };
+                    match row.get_ref(c)? {
+                        ValueRef::Null => put(0, &[]),
+                        ValueRef::Integer(v) => put(1, &v.to_le_bytes()),
+                        ValueRef::Real(v) => put(2, &v.to_le_bytes()),
+                        ValueRef::Text(v) => put(3, v),
+                        ValueRef::Blob(v) => put(4, v),
+                    }
+                }
+            }
+        }
+        Ok(h.finalize().to_hex().to_string())
+    }
+
     pub fn ids(&self) -> Result<Vec<(u32, String, u64, Option<String>)>> {
         let mut s = self
             .db
@@ -596,6 +649,42 @@ mod tests {
         db.flush().unwrap();
         drop(db);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A database reopened between batches ends with the rows of one written in one go.
+    #[test]
+    fn resumed_history_holds_the_rows_of_an_uninterrupted_one() {
+        let dir = std::env::temp_dir().join(format!("genesis-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (one, two) = (dir.join("one.sqlite"), dir.join("two.sqlite"));
+        let mut w = World::new(811).unwrap();
+        let mut whole = History::open(&one).unwrap();
+        whole.create(0, "canonical", &w).unwrap();
+        History::open(&two).unwrap().create(0, "canonical", &w).unwrap();
+        for batch in 1..=6u64 {
+            let mut trace = vec![];
+            for _ in 0..512 {
+                w.step().unwrap();
+                trace.push(Trace::observe(&w));
+            }
+            whole.commit(0, &w, &trace, batch % 3 == 0).unwrap();
+            let mut cut = History::open(&two).unwrap();
+            assert_eq!(cut.resume(0).unwrap(), w.tick - 512);
+            let mark = cut.writer.as_ref().unwrap().last_phylogeny_id[&0];
+            cut.commit(0, &w, &trace, batch % 3 == 0).unwrap();
+            let marks = [&whole, &cut].map(|h| h.writer.as_ref().unwrap().last_phylogeny_id[&0]);
+            assert_eq!(marks[0], marks[1]);
+            assert!(batch < 6 || marks[1] > mark, "births are part of the test");
+        }
+        let cut = History::reader(&two).unwrap();
+        assert_eq!(whole.content_blake3().unwrap(), cut.content_blake3().unwrap());
+        whole.quarantine(0, "x").unwrap_err();
+        whole.db.execute("UPDATE worlds SET name='other'", []).unwrap();
+        assert_ne!(whole.content_blake3().unwrap(), cut.content_blake3().unwrap());
+        assert!(whole.resume(1).is_err());
+        drop((whole, cut));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
