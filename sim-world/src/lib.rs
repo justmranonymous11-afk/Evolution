@@ -16559,9 +16559,21 @@ mod tests {
         w.life.use_funded_target_slew = false;
         assert_eq!(w.matching_physics_profile(), None);
         w.apply_physics_profile(PhysicsProfile::V21Base).unwrap();
+        // Changing the optical switches marks the saved canopy cache stale, so the state hash
+        // differs from a fresh world until the cache is rebuilt. Switches and limits do not.
+        let mut fresh = World::new_with_profile(811, PhysicsProfile::V21Base).unwrap();
+        assert_eq!(w.life.physics_switches(), fresh.life.physics_switches());
+        assert_eq!(
+            w.patho.arena.policy_snapshot(),
+            fresh.patho.arena.policy_snapshot()
+        );
+        assert_eq!(w.life.photon_ratio, fresh.life.photon_ratio);
+        assert_eq!(w.matching_physics_profile(), Some(PhysicsProfile::V21Base));
+        w.advance(64).unwrap();
+        fresh.advance(64).unwrap();
         assert_eq!(
             w.hash().unwrap(),
-            World::new_with_profile(811, PhysicsProfile::V21Base).unwrap().hash().unwrap(),
+            fresh.hash().unwrap(),
             "a profile must replace every switch of the one before"
         );
     }
