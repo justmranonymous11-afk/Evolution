@@ -1,6 +1,6 @@
 // Per-creature state shared by the creature stages.
-const int NODE_TEXELS = 6;
-uniform sampler2D uNodes; // rows of creatures: rotation, dual part, tissue 0-3, tissue 4-7, state, sphere
+const int NODE_TEXELS = 5;
+uniform sampler2D uNodes; // rows of creatures: rotation, dual part, tissue 0-3, tissue 4-7, state
 uniform int uRow;
 uniform mat3 uCellAxes;   // cell frame (east, north, up) to planet axes
 uniform vec3 uRootRel;    // body root minus camera

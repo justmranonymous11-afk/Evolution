@@ -24,6 +24,7 @@ layout(std140) uniform Frame {
   vec4 uFocus;        // xyz camera-relative focus, w focus distance
   vec4 uLamp;         // x observer lamp, y shadow map strength, z illustrative texture, w aperture
   vec4 uPigment;      // rgb of the median streamed pigment, w unused
+  vec4 uWhite;        // rgb gains of the camera white balance, w unused
 };
 
 const float PI = 3.14159265;

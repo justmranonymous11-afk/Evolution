@@ -15,7 +15,7 @@ vec3 aces(vec3 c) {
 void main() {
   vec3 c = texelFetch(uSource, ivec2(gl_FragCoord.xy), 0).rgb * uLens.z;
   c += textureLod(uBloom, vUv, 0.0).rgb * 0.10;
-  c = aces(c * 1.35);
+  c = aces(c * uWhite.rgb * 1.35);
   c = mix(12.92 * c, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
   // One step of dither keeps dark gradients free of bands.
   c += (interleaved(gl_FragCoord.xy + 11.0) - 0.5) / 255.0;

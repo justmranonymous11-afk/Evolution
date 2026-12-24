@@ -7,8 +7,10 @@ import { Creatures, pigmentOf } from './creatures'
 import { FieldMaps } from './fields'
 import { buffer, checkFramebuffer, depthTexture, type GL, Program, Target } from './gl'
 import { Ground } from './ground'
+import { Meter } from './meter'
 import { noiseTexture } from './noise'
 import { starColor } from './spectrum'
+import { daylightAt, whiteBalance } from './water'
 
 const FAR_M = 1200
 /** Depth resolves about 1 / DEPTH_SCALE metres near the eye. */
@@ -16,7 +18,7 @@ const DEPTH_SCALE = 1000
 const SHADOW_SIZE = 1536
 const BLOOM_LEVELS = 5
 const PARTICLES = 1400
-const FRAME_FLOATS = 32 + 16 * 4
+const FRAME_FLOATS = 32 + 17 * 4
 /** Atmosphere and cloud heights are not streamed; these keep Earth-like optical depths at this scale. */
 const AIR_SCALE_M = 3.6
 const HAZE_SCALE_M = 1.5
@@ -76,6 +78,11 @@ export class Renderer {
   private fieldsTick = -1
   private fieldsAt = 0
   private medianPigment = 660
+  private readonly meter: Meter
+  /** Logarithm of the exposure in use close up. */
+  private exposure = NaN
+  private closeUp = 0
+  private drawnAt = 0
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas
@@ -103,6 +110,7 @@ export class Renderer {
     this.ground = new Ground(gl)
     this.creatures = new Creatures(gl)
     this.quad = gl.createVertexArray()
+    this.meter = new Meter(gl)
 
     this.shadowMap = depthTexture(gl, SHADOW_SIZE, SHADOW_SIZE, true)
     this.shadowFrame = gl.createFramebuffer()
@@ -118,6 +126,17 @@ export class Renderer {
     gl.enableVertexAttribArray(0)
     gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0)
     gl.bindVertexArray(null)
+  }
+
+  /** The exposure still has to follow the last reading; also collects that reading. */
+  get adapting(): boolean {
+    this.meter.poll()
+    return this.closeUp > 0 && (this.meter.busy || Math.abs(this.exposure - Math.log(this.meter.wanted)) > 0.04)
+  }
+
+  /** Forget the exposure of the last place, after a cut to another one. */
+  cut(): void {
+    this.exposure = NaN
   }
 
   private resize(pixelRatio: number): Buffers {
@@ -184,7 +203,7 @@ export class Renderer {
     this.trackPigment(span?.to.creatures.values())
     const shadowRadius = clamp(view.distance * 0.9, 0.12, 3)
     const shadows = view.distance < 6 ? 1 : 0
-    this.writeFrame(world, view, info, settings, b, pose, shadowRadius, shadows)
+    this.writeFrame(world, view, info, settings, b, pose, shadowRadius, shadows, now)
 
     gl.disable(gl.BLEND)
     gl.disable(gl.CULL_FACE)
@@ -245,6 +264,7 @@ export class Renderer {
     b.lens.bind()
     programs.lens.use().texture('uSource', 0, gl.TEXTURE_2D, b.medium.texture)
     this.fill()
+    if (this.closeUp > 0) this.meter.start(b.lens.texture, () => this.fill())
     this.drawBloom(b)
     gl.bindFramebuffer(gl.FRAMEBUFFER, null)
     gl.viewport(0, 0, b.width, b.height)
@@ -318,18 +338,17 @@ export class Renderer {
   }
 
   /** Light reaching the focus, for exposure and for the automatic lamp. */
-  private daylight(world: WorldModel, view: View, info: FrameInfo, luminosity: number): { level: number; mu: number; depth: number } {
+  private daylight(view: View, info: FrameInfo, luminosity: number): { level: number; mu: number; depth: number } {
     const mu = dot(view.dir, info.subsolar)
     const depth = Math.max(0, info.seaLevelM - view.height)
-    void world
     const sun = 10 * luminosity * Math.max(0, mu) * Math.exp(-0.2 / Math.max(mu, 0.08))
     const sky = 1.6 * luminosity * smoothstep(-0.12, 0.35, mu)
-    return { level: (sun + sky) * Math.exp(-0.1 * depth), mu, depth }
+    return { level: (sun + sky) * daylightAt(depth)[1], mu, depth }
   }
 
   private writeFrame(
     world: WorldModel, view: View, info: FrameInfo, settings: Settings, b: Buffers,
-    pose: ReturnType<typeof poseOf>, shadowRadius: number, shadows: number,
+    pose: ReturnType<typeof poseOf>, shadowRadius: number, shadows: number, now: number,
   ): void {
     const planet = world.planet.newest
     const weather = world.weather
@@ -348,12 +367,22 @@ export class Renderer {
     f.set(shadowMatrix(sub(pose.focus, pose.eye), star, shadowRadius), 16)
 
     // Exposure follows the light at the focus close up and the lit globe from orbit.
-    const light = this.daylight(world, view, info, planet.luminosity)
+    const light = this.daylight(view, info, planet.luminosity)
     const close = 1 - smoothstep(Math.log(8), Math.log(90), Math.log(view.distance))
     this.lampOn = settings.lamp === 'on' || (settings.lamp === 'auto' && close > 0.5 && light.level < 0.9)
-    const lamp = this.lampOn ? 5.5 * close : settings.lamp === 'auto' && under ? 1.5 * light.level * 0.35 * close : 0
-    const local = 0.62 / Math.max(0.35 * light.level + 0.30 * lamp, 0.05)
-    const exposure = Math.exp(Math.log(0.30) * (1 - close) + Math.log(local) * close)
+    const lamp = this.lampOn ? 7 * close : settings.lamp === 'auto' && under ? 1.5 * light.level * 0.35 * close : 0
+    // Until the meter has seen this place, start from the light that should reach it.
+    this.meter.poll()
+    const guess = Math.log(0.9 / Math.max(0.35 * light.level + 0.30 * lamp, 0.05))
+    const wanted = this.meter.wanted > 0 ? Math.log(this.meter.wanted) : guess
+    const dt = clamp((now - this.drawnAt) / 1000, 0, 2)
+    this.drawnAt = now
+    if (Number.isNaN(this.exposure)) {
+      this.exposure = guess
+      this.meter.wanted = 0
+    } else if (close > 0) this.exposure += (wanted - this.exposure) * (1 - Math.exp(-dt / 0.3))
+    this.closeUp = close
+    const exposure = Math.exp(Math.log(0.30) * (1 - close) + this.exposure * close)
 
     const cell = world.surface ? world.surface.smooth(view.dir).cell : 0
     const geo = cellGrid().geo[cell]
@@ -362,7 +391,7 @@ export class Renderer {
     const wind = vector(planet.fields.windMs)
     const current = vector(planet.fields.currentMs)
     const haze = 0.22 * smoothstep(0.08, 0.35, planet.ch4Co2)
-    const aperture = settings.depthOfField ? view.distance * 0.028 * (1 - smoothstep(0.5, 2.2, view.distance)) : 0
+    const aperture = settings.depthOfField ? view.distance * 0.010 * (1 - smoothstep(0.5, 2.2, view.distance)) : 0
     const color = starColor(planet.starK)
     const R = world.radiusM
 
@@ -381,6 +410,7 @@ export class Renderer {
     put(12, ...sub(pose.focus, pose.eye), view.distance)
     put(13, lamp, shadows, settings.texture ? 1 : 0, aperture)
     put(14, ...pigmentOf(this.medianPigment, planet.starK), 0)
+    put(15, ...whiteBalance(this.lampOn ? [1, 1, 1] : daylightAt(light.depth), 0.45 * close), 0)
     const { gl } = this
     gl.bindBuffer(gl.UNIFORM_BUFFER, this.frameBlock)
     gl.bufferSubData(gl.UNIFORM_BUFFER, 0, f)

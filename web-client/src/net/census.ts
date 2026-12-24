@@ -54,9 +54,10 @@ export const planKey = (c: Creature): string => c.parents.join(',')
 
 /**
  * How much there is to see in a cell: many-node bodies, different body plans, and light.
- * Uses only streamed values, so a different world picks a different cell.
+ * Uses only streamed values, so a different world picks a different cell. `slope` is the tangent of
+ * the bed angle there: level ground lets the eye look past the bodies into open water.
  */
-export function sceneScore(c: CellCensus, elevationM: number, seaLevelM: number, subsolar: V3): number {
+export function sceneScore(c: CellCensus, elevationM: number, seaLevelM: number, subsolar: V3, slope = 0): number {
   const depth = seaLevelM - elevationM
   if (depth < 0.3) return 0
   const plans = new Set<string>()
@@ -68,13 +69,15 @@ export function sceneScore(c: CellCensus, elevationM: number, seaLevelM: number,
     bodies += Math.min(nodes, 24) / 12
   }
   const sun = Math.max(0, dot(cellGrid().body[c.cell].up, subsolar))
-  return Math.sqrt(bodies) * plans.size * (0.05 + sun) * Math.exp(-depth / 12)
+  return Math.sqrt(bodies) * plans.size * (0.05 + sun) * Math.exp(-depth / 12 - (slope / 0.3) ** 2)
 }
 
-export function rankScenes(census: Census, elevationM: Float64Array, seaLevelM: number, subsolar: V3): CellCensus[] {
+export function rankScenes(
+  census: Census, elevationM: Float64Array, seaLevelM: number, subsolar: V3, slope: (cell: number) => number,
+): CellCensus[] {
   return [...census.cells.values()]
     .filter((c) => c.cell < CELLS)
-    .map((c) => ({ c, score: sceneScore(c, elevationM[c.cell], seaLevelM, subsolar) }))
+    .map((c) => ({ c, score: sceneScore(c, elevationM[c.cell], seaLevelM, subsolar, slope(c.cell)) }))
     .filter((s) => s.score > 0)
     .sort((a, b) => b.score - a.score || a.c.cell - b.c.cell)
     .map((s) => s.c)

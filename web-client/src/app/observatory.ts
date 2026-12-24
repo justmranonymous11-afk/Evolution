@@ -163,8 +163,11 @@ export class Observatory {
   private rank(): void {
     const planet = this.world.planet.newest
     if (!planet || !this.census) return
-    this.scenes = rankScenes(this.census, planet.fields.elevationM, planet.seaLevelM, this.subsolar())
+    const { surface } = this.world
     const { body } = cellGrid()
+    const slope = (cell: number): number =>
+      surface ? Math.tan(Math.acos(Math.min(1, dot(surface.smooth(body[cell].up, cell).normal, body[cell].up)))) : 0
+    this.scenes = rankScenes(this.census, planet.fields.elevationM, planet.seaLevelM, this.subsolar(), slope)
     // Neighbouring cells share their life, so the list keeps places apart.
     const apart: CellCensus[] = []
     for (const s of this.scenes) {
@@ -244,7 +247,10 @@ export class Observatory {
 
   /** `at once` skips the flight. */
   private move(to: View, atOnce: boolean, target: (() => V3 | null) | null = null): void {
-    if (atOnce) this.nav?.jumpTo(to, target)
+    if (atOnce) {
+      this.nav?.jumpTo(to, target)
+      this.renderer.cut()
+    }
     else this.nav?.flyTo(to, performance.now(), target)
     this.wake()
   }
@@ -290,9 +296,12 @@ export class Observatory {
     this.wake()
   }
 
-  /** Bodies of clearly different build from the census, for a tour. */
+  /** Bodies of clearly different build, on the day side when there are any, for a tour. */
   differentBodies(count: number): Creature[] {
-    return differentPlans([...(this.census?.cells.values() ?? [])].flatMap((c) => c.creatures), count)
+    const { body } = cellGrid()
+    const cells = [...(this.census?.cells.values() ?? [])]
+    const lit = cells.filter((c) => dot(body[c.cell].up, this.subsolar()) > 0.35)
+    return differentPlans((lit.length > 0 ? lit : cells).flatMap((c) => c.creatures), count)
   }
 
   /** Where a creature is at the playhead, planet-centred. */
@@ -390,7 +399,7 @@ export class Observatory {
   /** Nothing left to load, build or move for the current picture. */
   get settled(): boolean {
     return this.world.ready && this.nav !== null && !this.nav.moving && !this.awake
-      && this.renderer.creatures.pending === 0 && this.drawnRatio === this.fullRatio
+      && this.renderer.creatures.pending === 0 && !this.renderer.adapting && this.drawnRatio === this.fullRatio
       && (this.nav.view.distance > 20 || (this.world.life.newest !== null && !this.newWindow))
   }
 
@@ -422,7 +431,7 @@ export class Observatory {
     const moving = nav.moving
     // While bodies are still being meshed, look for finished ones at a relaxed pace.
     const arrivals = pending !== this.lastMeshes || (pending > 0 && now - this.lastDrawAt > 500)
-    const fresh = moving || this.awake || playhead !== this.lastPlayhead || arrivals
+    const fresh = moving || this.awake || playhead !== this.lastPlayhead || arrivals || renderer.adapting
     this.track(now, moving)
     if (!fresh && this.drawnRatio === this.fullRatio) return
     this.awake = false

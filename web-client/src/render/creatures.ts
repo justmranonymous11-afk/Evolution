@@ -8,17 +8,21 @@ import { TISSUE_COUNT, type Creature, type LifeState } from '../model/types'
 import type { Span } from '../model/timeline'
 import { cellVector, nodesAt, placeBody, type PlacedBody, type WorldModel } from '../model/world'
 import { buffer, type GL, type Program } from './gl'
+import { TISSUE_COLORS } from './palette'
 import { pigmentReflectance } from './spectrum'
 
 const ROWS = 512
 const MAX_NODES = 32
-const NODE_TEXELS = 6
+const NODE_TEXELS = 5
 const ROW_FLOATS = MAX_NODES * NODE_TEXELS * 4
 const MESH_BUDGET = 192 * 1024 * 1024
 /** Creatures farther than this from the focus are never larger than a pixel. */
 const RANGE_M = 16
-const RESOLUTIONS = [22, 40, 64]
+/** Voxels across a body per level of detail, and the projected size above which each is used. */
+const RESOLUTIONS = [15, 24, 40, 64]
+const LEVEL_PIXELS = [0, 22, 80, 230]
 const MAX_CONTACTS = 4096
+const TISSUE_TABLE = Float32Array.from(TISSUE_COLORS.flat())
 
 interface GpuMesh {
   array: WebGLVertexArrayObject
@@ -182,9 +186,9 @@ export class Creatures {
     this.largestVertexCount = 0
     for (const p of this.placed) {
       const shape = shapeKey(p.creature, p.nodes)
-      const level = p.pixels > 190 ? 2 : p.pixels > 34 ? 1 : 0
-      for (const l of [level, level - 1, level + 1, level - 2, level + 2]) {
-        const m = l >= 0 && l < RESOLUTIONS.length ? this.meshes.get(`${shape}@${l}`) : undefined
+      const level = LEVEL_PIXELS.findLastIndex((least) => p.pixels >= least)
+      for (const l of [level, level - 1, level + 1, level - 2, level + 2, level - 3, level + 3]) {
+        const m = this.meshes.get(`${shape}@${l}`)
         if (m) {
           m.used = this.frame
           p.mesh = m
@@ -193,8 +197,8 @@ export class Creatures {
       }
       const key = `${shape}@${level}`
       if (!this.meshes.has(key)) {
-        // Order one stand-in level first when nothing can be drawn yet.
-        const first = p.mesh === null && level === 2 ? `${shape}@1` : key
+        // Order a quick stand-in first when nothing can be drawn yet.
+        const first = p.mesh === null && level > 1 ? `${shape}@1` : key
         orders.push({
           key: first,
           graph: { nodes: Float64Array.from(p.nodes), parents: p.creature.parents, webs: p.creature.webs },
@@ -218,8 +222,7 @@ export class Creatures {
       for (let i = 0; i < c.parents.length; i++) {
         const o = at + i * NODE_TEXELS * 4
         this.rows.set(c.tissue.subarray(TISSUE_COUNT * i, TISSUE_COUNT * (i + 1)), o + 8)
-        this.rows.set([c.voltage[i], c.mineral[i], p.nodes[4 * i + 3], c.parents[i]], o + 16)
-        this.rows.set(p.nodes.subarray(4 * i, 4 * i + 4), o + 20)
+        this.rows.set([c.voltage[i], c.mineral[i], p.nodes[4 * i + 3], 0], o + 16)
       }
       row++
     }
@@ -263,14 +266,14 @@ export class Creatures {
   draw(p: Program, eye: V3, starK: number, shaded: boolean): void {
     const { gl } = this
     p.texture('uNodes', 0, gl.TEXTURE_2D, this.table)
+    if (shaded) p.vec3s('uTissue[0]', TISSUE_TABLE)
     for (const c of this.placed) {
       if (!c.mesh) continue
       const o = c.creature
       p.int('uRow', c.row).mat3('uCellAxes', axesOf(o.cell)).vec3('uRootRel', sub(c.root, eye))
       if (shaded) {
         const pigment = pigmentOf(o.pigmentNm, starK)
-        p.int('uNodeCount', o.parents.length)
-          .vec3('uSkin', o.skinRgb)
+        p.vec3('uSkin', o.skinRgb)
           .vec3('uAbsorb', pigment.map((v) => -Math.log(clamp(v, 0.03, 1))))
           .vec3('uGlow', o.biolumRgb)
           .vec4('uVital', o.gutFill, o.energy, 0, 1)

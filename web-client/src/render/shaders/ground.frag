@@ -14,18 +14,16 @@ float shadowAt(vec3 rel, float ndl) {
   vec4 q = uShadowProj * vec4(rel, 1.0);
   vec3 s = q.xyz * 0.5 + 0.5;
   if (any(lessThan(s.xy, vec2(0.0))) || any(greaterThan(s.xy, vec2(1.0)))) return 1.0;
-  float a = interleaved(gl_FragCoord.xy) * 6.2831853;
-  mat2 turn = mat2(cos(a), sin(a), -sin(a), cos(a));
-  // Penumbra widens with height above the bed as the star and scattered light are not points.
+  // Soft edge: the star is no point, and waves blur it further.
+  const int TAPS = 20;
   float lit = 0.0;
-  for (int i = 0; i < 12; i++) {
-    float r = sqrt((float(i) + 0.5) / 12.0);
+  for (int i = 0; i < TAPS; i++) {
+    float r = sqrt((float(i) + 0.5) / float(TAPS));
     float t = float(i) * 2.399963;
-    vec2 o = turn * vec2(cos(t), sin(t)) * r * 0.0065;
-    lit += texture(uShadowMap, vec3(s.xy + o, s.z - 0.0012));
+    lit += texture(uShadowMap, vec3(s.xy + vec2(cos(t), sin(t)) * r * 0.0055, s.z - 0.0012));
   }
   vec2 edge = smoothstep(vec2(0.0), vec2(0.08), s.xy) * smoothstep(vec2(0.0), vec2(0.08), 1.0 - s.xy);
-  return mix(1.0, lit / 12.0, uLamp.y * edge.x * edge.y);
+  return mix(1.0, lit / float(TAPS), uLamp.y * edge.x * edge.y);
 }
 
 // Light focused by the waves. The pattern is illustrative; its strength follows the streamed
@@ -42,6 +40,13 @@ float caustics(vec3 p, vec3 up, Light l) {
   return mix(1.0, 0.72 + 1.5 * web, strength);
 }
 
+// Gradient of one noise channel by forward differences.
+vec3 relief(vec3 q, int channel, float e) {
+  float c = texture(uNoise, q)[channel];
+  return vec3(texture(uNoise, q + vec3(e, 0.0, 0.0))[channel], texture(uNoise, q + vec3(0.0, e, 0.0))[channel],
+    texture(uNoise, q + vec3(0.0, 0.0, e))[channel]) - c;
+}
+
 void main() {
   vec3 p = uCam.xyz + vRel;
   float r = length(p);
@@ -56,27 +61,41 @@ void main() {
   vec4 f3 = textureLod(uField3, dir, 0.0);
   vec4 f4 = textureLod(uField4, dir, 0.0);
 
-  // Fine sediment and rock grain, faded out before it could alias.
+  // Fine relief of sediment and rock, each octave faded out before it could alias. Illustrative:
+  // it is centred on the streamed bed and never lifts or tints a region as a whole.
   float px = viewDepth() * uLens.w;
   float grain = 0.0;
+  float speck = 0.0;
+  float hollow = 0.0;
   float slope = 1.0 - dot(n, dir);
-  if (uLamp.z > 0.5 && px < 0.05) {
-    float a0 = 1.0 - smoothstep(0.02, 0.05, px);
-    float a1 = 1.0 - smoothstep(0.0012, 0.0045, px);
-    float a2 = 1.0 - smoothstep(0.00012, 0.00045, px);
-    vec3 e = vec3(0.004, 0.0, 0.0);
-    vec3 q0 = p / 1.7;
-    vec3 q1 = p / 0.142;
-    vec3 q2 = p / 0.021;
-    float n0 = texture(uNoise, q0).a;
-    float n1 = texture(uNoise, q1).g;
-    float n2 = texture(uNoise, q2).g;
-    vec3 g0 = vec3(texture(uNoise, q0 + e.xyy).a, texture(uNoise, q0 + e.yxy).a, texture(uNoise, q0 + e.yyx).a) - n0;
-    vec3 g1 = vec3(texture(uNoise, q1 + e.xyy).g, texture(uNoise, q1 + e.yxy).g, texture(uNoise, q1 + e.yyx).g) - n1;
-    vec3 g2 = vec3(texture(uNoise, q2 + e.xyy).g, texture(uNoise, q2 + e.yxy).g, texture(uNoise, q2 + e.yyx).g) - n2;
-    vec3 g = g0 * a0 * 3.0 + g1 * a1 * 2.4 + g2 * a2 * 1.7;
+  if (uLamp.z > 0.5 && px < 0.06) {
+    vec4 seen = 1.0 - smoothstep(vec4(0.03, 0.0035, 0.0009, 0.00022), vec4(0.06, 0.010, 0.0028, 0.0007), vec4(px));
+    vec3 g = vec3(0.0);
+    g += relief(p / 2.9, 0, 0.006) * seen.x * 1.2;
+    if (seen.y > 0.0) {
+      vec3 q = p / 0.47;
+      g += relief(q, 1, 0.010) * seen.y * 0.85;
+      float lump = texture(uNoise, q).g - 0.5;
+      grain += lump * 0.20 * seen.y;
+      hollow += lump * seen.y;
+    }
+    if (seen.z > 0.0) {
+      vec3 q = p / 0.098 + 0.37;
+      g += relief(q, 1, 0.010) * seen.z * 0.62;
+      float bead = texture(uNoise, q).g;
+      grain += (bead - 0.5) * 0.26 * seen.z;
+    }
+    if (seen.w > 0.0) {
+      vec3 q = p / 0.019 + 0.71;
+      g += relief(q, 1, 0.012) * seen.w * 0.55;
+      float bead = texture(uNoise, q).g;
+      grain += (bead - 0.5) * 0.34 * seen.w;
+      // Shell and dark mineral grit among the sand.
+      speck += (smoothstep(0.93, 0.98, bead) - 0.7 * smoothstep(0.06, 0.02, bead)) * 0.55 * seen.w;
+    }
+    float finest = 1.0 - smoothstep(0.00012, 0.00032, px);
+    if (finest > 0.0) grain += (texture(uNoise, p / 0.0067 + 0.13).g - 0.5) * 0.45 * finest;
     n = normalize(n - (g - n * dot(g, n)));
-    grain = (n0 - 0.5) * a0 * 0.5 + (n1 - 0.5) * a1 * 0.55 + (n2 - 0.5) * a2 * 0.5;
   }
 
   // Rock and sediment from streamed crust type, crust age, uplift, relief and rain.
@@ -84,7 +103,7 @@ void main() {
   float cover = 1.0 - exp(-f1.y * 100.0 / 40.0);
   float bare = smoothstep(0.03, 0.16, slope);
   vec3 basalt = vec3(0.060, 0.056, 0.056);
-  vec3 ooze = vec3(0.355, 0.300, 0.215);
+  vec3 ooze = vec3(0.420, 0.350, 0.250);
   vec3 ocean = mix(basalt, ooze, cover * (1.0 - 0.75 * bare));
   vec3 sand = vec3(0.500, 0.400, 0.265);
   vec3 soil = vec3(0.235, 0.165, 0.105);
@@ -94,10 +113,11 @@ void main() {
   land = mix(land, granite, sat(bare * 0.8 + f1.z * 0.35));
   vec3 albedo = mix(ocean, land, crust);
   albedo = mix(albedo, vec3(0.42, 0.24, 0.075), 0.55 * smoothstep(0.25, 0.9, f1.w)); // vent iron and sulfur
-  albedo *= 1.0 + grain;
+  albedo *= max(1.0 + grain + 0.55 * speck, 0.15);
 
   // Living carbon: the median streamed pigment, on a saturating scale.
-  float life = 1.0 - exp(-f0.z / 0.8);
+  // Close up the organisms themselves are drawn, so the tint gives way to them.
+  float life = (1.0 - exp(-f0.z / 0.8)) * smoothstep(0.004, 0.03, px);
   albedo = mix(albedo, albedo * 0.35 + uPigment.rgb * vec3(0.16, 0.27, 0.19), 0.72 * life);
 
   // Snow fraction and ice thickness are streamed; snow does not lie under water.
@@ -106,7 +126,7 @@ void main() {
 
   Light l = lightAt(dir, r);
   float ndl = sat(dot(n, l.dir));
-  float open = 0.5 + 0.5 * dot(n, dir);
+  float open = (0.5 + 0.5 * dot(n, dir)) * (1.0 + 0.5 * min(hollow, 0.0));
   float shade = cloudShadow(dir, max(r, uWorld.x + uWorld.y));
   vec3 beam = l.beam * ndl * shadowAt(vRel, ndl) * shade * caustics(p, dir, l);
   vec3 color = albedo / PI * (beam + l.ambient * open * mix(0.75, 1.0, shade));

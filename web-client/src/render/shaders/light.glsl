@@ -4,9 +4,9 @@ const vec3 RAYLEIGH_TAU = vec3(0.050, 0.112, 0.262); // vertical, 640 / 540 / 45
 const vec3 HAZE_ABSORB = vec3(0.10, 0.42, 1.00);     // organic haze: absorbs blue
 const float STAR_E = 10.0;
 
-// Clear coastal water, per metre at 620 / 545 / 455 nm.
-const vec3 WATER_A = vec3(0.290, 0.062, 0.038);
-const vec3 WATER_B = vec3(0.085, 0.092, 0.105);
+// Clear sea water, per metre at 620 / 545 / 455 nm. Not streamed; `water.ts` holds the same values.
+const vec3 WATER_A = vec3(0.285, 0.066, 0.024);
+const vec3 WATER_B = vec3(0.052, 0.060, 0.076);
 const vec3 WATER_KD = WATER_A + 0.35 * WATER_B;
 const float WATER_N = 1.34;
 
@@ -89,9 +89,10 @@ Light lightAt(vec3 up, float r) {
   float horizon = smoothstep(-0.05, 0.12, mu);
   vec3 level = beam * max(mu, 0.0) * enter * horizon;
   vec3 direct = exp(-(WATER_A + WATER_B * 0.45) * l.depth / muw);
-  vec3 diffuse = exp(-WATER_KD * l.depth);
+  // Scattered light has come a longer way than the depth, so it is bluer than the beam.
+  vec3 diffuse = exp(-WATER_KD * 1.2 * l.depth);
   l.beam = level / muw * direct;
-  l.ambient = sky * 0.9 * diffuse + level * max(diffuse - direct, 0.0) + level * diffuse * 0.12;
+  l.ambient = sky * 0.9 * diffuse + level * diffuse * vec3(0.10, 0.17, 0.24) * (1.0 - exp(-0.5 * l.depth));
   return l;
 }
 

@@ -1,204 +1,170 @@
 #include <frame>
 #include <noise>
 #include <light>
-#include <creature>
-in vec3 vLocal;
 in vec3 vRest;
+in vec3 vRestNormal;
+in vec3 vRestEye;
+in vec3 vRestSun;
 in vec3 vNormal;
 in vec3 vRel;
 in vec4 vTissueA; // photosynthetic, chemosynthetic, gut, muscle
 in vec4 vTissueB; // neural, structural, hydrostatic + vascular, lipid + adhesive + cuticle
-in vec4 vState;
+in vec4 vState;   // voltage, mineral, radius, openness
+uniform mat3 uCellAxes;
 uniform sampler2D uBehind;       // the lit bed, for what shows through thin tissue
 uniform sampler2DShadow uShadowMap;
-uniform int uNodeCount;
-uniform vec3 uSkin;              // streamed chromatophore reflectance
 uniform vec3 uAbsorb;            // absorption of the streamed pigment wavelength, rgb
+uniform vec3 uSkin;              // streamed chromatophore reflectance
 uniform vec3 uGlow;              // streamed bioluminescence
-uniform vec4 uVital;             // gut fill, energy, selected, fade
+uniform vec4 uVital;             // gut fill, energy
+uniform vec3 uTissue[8];         // display colours of the tissue channels (palette.ts)
 out vec4 oColor;
-
-// Display palette of tissues. Amounts are streamed; the hues are ours, since tissues have no
-// streamed colour of their own.
-const vec3 CHEMO = vec3(0.86, 0.52, 0.20);
-const vec3 GUT_WALL = vec3(0.93, 0.62, 0.42);
-const vec3 GUT_FILL = vec3(0.34, 0.20, 0.07);
-const vec3 MUSCLE = vec3(0.95, 0.46, 0.38);
-const vec3 NERVE = vec3(0.80, 0.78, 1.00);
-const vec3 SKELETON = vec3(1.00, 0.94, 0.82);
-const vec3 LIPID = vec3(1.00, 0.86, 0.48);
 
 float shadowAt(vec3 rel, float bias) {
   if (uLamp.y <= 0.0) return 1.0;
   vec3 s = (uShadowProj * vec4(rel, 1.0)).xyz * 0.5 + 0.5;
   if (any(lessThan(s.xy, vec2(0.0))) || any(greaterThan(s.xy, vec2(1.0)))) return 1.0;
-  float a = interleaved(gl_FragCoord.xy) * 6.2831853;
   float lit = 0.0;
-  for (int i = 0; i < 6; i++) {
-    float r = sqrt((float(i) + 0.5) / 6.0) * 0.004;
-    float t = a + float(i) * 2.399963;
+  for (int i = 0; i < 10; i++) {
+    float r = sqrt((float(i) + 0.5) / 10.0) * 0.004;
+    float t = float(i) * 2.399963;
     lit += texture(uShadowMap, vec3(s.xy + r * vec2(cos(t), sin(t)), s.z - bias));
   }
-  return mix(1.0, lit / 6.0, uLamp.y);
+  return mix(1.0, lit / 10.0, uLamp.y);
 }
 
-// Column of a soft rod along the segment a-b seen along the ray p + s v.
-float rodColumn(vec3 p, vec3 v, vec3 a, vec3 b, out float along, out float ahead, out float d2) {
-  vec3 u = b - a;
-  vec3 w = p - a;
-  float uu = dot(u, u);
-  float uv = dot(u, v);
-  float den = uu - uv * uv;
-  float t = den > 1e-12 ? clamp((dot(u, w) - uv * dot(v, w)) / den, 0.0, 1.0) : 0.5;
-  float s = dot(a + u * t - p, v);
-  vec3 q = p + v * s - (a + u * t);
-  along = t;
-  ahead = s;
-  d2 = dot(q, q);
-  return 1.0 / sqrt(max(1.0 - uv * uv / max(uu, 1e-12), 0.12));
+// Way out of a limb of radius r along d, from the point o relative to its axis.
+float wayOut(vec3 o, vec3 d, float r) {
+  float b = dot(o, d);
+  return -b + sqrt(max(b * b + r * r - dot(o, o), 0.0));
 }
 
 void main() {
   vec3 n = normalize(uCellAxes * vNormal);
   vec3 v = normalize(-vRel);
-  vec3 p = uCam.xyz + vRel;
-  float r = length(p);
-  vec3 up = p / r;
-  float radius = max(vState.z, 1e-4);
-  float energy = uVital.y;
+  vec3 up = normalize(uCam.xyz + vRel);
+  float r = length(uCam.xyz + vRel);
   float px = viewDepth() * uLens.w;
+  float radius = max(vState.z, 1e-4);
+  float fine = uLamp.z;
+  float energy = uVital.y;
 
-  // Fine surface texture fixed to the body. Illustrative; mean-preserving.
-  float cells = 0.5;
-  float mottle = 0.5;
-  if (uLamp.z > 0.5) {
-    float near = 1.0 - smoothstep(0.00004, 0.00022, px);
-    vec3 q = vRest / 0.0135;
-    mottle = texture(uNoise, q).g;
-    if (near > 0.0) {
-      vec3 c = vRest / 0.0062;
-      const vec2 e = vec2(0.006, 0.0);
-      cells = mix(0.5, texture(uNoise, c).b, near);
-      vec3 g = vec3(texture(uNoise, c + e.xyy).b, texture(uNoise, c + e.yxy).b, texture(uNoise, c + e.yyx).b)
-        - texture(uNoise, c).b;
-      g = uCellAxes * g;
-      n = normalize(n - (g - n * dot(g, n)) * 0.55 * near * (0.35 + vTissueB.y + vTissueB.w));
-    }
+  vec3 rn = normalize(vRestNormal);
+  vec3 re = normalize(vRestEye);
+  vec3 rs = normalize(vRestSun);
+
+  // Skin relief, fixed to the body. Illustrative.
+  float near = fine * (1.0 - smoothstep(0.00025, 0.0009, px));
+  if (near > 0.0) {
+    vec3 c = vRest / 0.021;
+    const vec2 e = vec2(0.012, 0.0);
+    vec4 here = texture(uNoise, c);
+    vec3 g = vec3(texture(uNoise, c + e.xyy).b, texture(uNoise, c + e.yxy).b, texture(uNoise, c + e.yyx).b) - here.b;
+    vec3 k = vec3(texture(uNoise, c * 0.4 + e.xyy).g, texture(uNoise, c * 0.4 + e.yxy).g, texture(uNoise, c * 0.4 + e.yyx).g)
+      - texture(uNoise, c * 0.4).g;
+    g = -g * 0.30 + k * 0.55;
+    vec3 tilt = (g - rn * dot(g, rn)) * near;
+    rn = normalize(rn - tilt);
+    n = normalize(n - uCellAxes * (tilt)); // rest and posed axes differ little for so small a tilt
   }
   float nv = sat(dot(n, v));
-
-  // Inside: rods of tissue along the streamed body graph, integrated along the refracted view ray.
-  vec3 vIn = transpose(uCellAxes) * refract(-v, n, 1.0 / 1.05);
-  float gut = 0.0, fill = 0.0, muscle = 0.0, nerve = 0.0, bone = 0.0, body = 0.0, lipid = 0.0;
-  for (int i = 0; i < uNodeCount; i++) {
-    vec4 b = nodeTexel(i, 5);
-    vec4 state = nodeTexel(i, 4);
-    int parent = int(state.w + 0.5);
-    vec4 a = nodeTexel(parent, 5);
-    float t, s, d2;
-    float stretch = parent == i ? 1.0 : 0.0;
-    float slant = 1.0;
-    if (parent == i) {
-      vec3 o = b.xyz - vLocal;
-      s = dot(o, vIn);
-      d2 = max(dot(o, o) - s * s, 0.0);
-      t = 1.0;
-    } else {
-      slant = rodColumn(vLocal, vIn, a.xyz, b.xyz, t, s, d2);
-    }
-    float rr = mix(a.w, b.w, t);
-    if (s < 0.0 || d2 > rr * rr * 1.4) continue;
-    float e = d2 / (rr * rr);
-    vec4 ta = mix(nodeTexel(parent, 2), nodeTexel(i, 2), t);
-    vec4 tb = mix(nodeTexel(parent, 3), nodeTexel(i, 3), t);
-    float whole = exp(-e * 2.2) * slant;
-    float core = exp(-e * 7.0) * slant;
-    float axis = exp(-e * 26.0) * slant;
-    body = max(body, whole);
-    gut += ta.z * core;
-    muscle += ta.w * whole;
-    nerve += tb.x * axis;
-    bone += tb.y * mix(axis, core, 0.35);
-    lipid += tb.w * core;
-  }
-  fill = gut * uVital.x;
-
-  float chord = 2.0 * radius * nv;
-  float thick = chord / 0.004;
-  float shell = 1.0 / (nv + 0.22);
-
-  // Pigment sits in the outer layer with the photosynthetic tissue.
-  float photo = vTissueA.x * mix(1.0, 0.55 + 0.9 * mottle, uLamp.z);
-  float grains = mix(1.0, 0.62 + 0.76 * cells, uLamp.z);
-  vec3 pigment = exp(-uAbsorb * photo * grains * (0.55 * shell + 1.25 * thick * 0.6) * (0.65 + 0.55 * energy));
-  vec3 flesh = mix(vec3(0.80, 0.82, 0.78), vec3(0.98, 0.95, 0.86), energy);
-  vec3 skin = mix(flesh, uSkin * 0.55 + 0.45, 0.65 * vTissueA.x) * pigment;
-  skin = mix(skin, CHEMO, sat(vTissueA.y * 1.3));
-
-  // Colour of the tissue mass under the skin.
-  vec4 inner = vec4(flesh * pigment, 0.55);
-  inner += vec4(GUT_WALL, 1.0) * gut * 2.4;
-  inner += vec4(GUT_FILL, 1.0) * fill * 7.0;
-  inner += vec4(MUSCLE, 1.0) * muscle * 2.6;
-  inner += vec4(NERVE, 1.0) * nerve * 3.6;
-  inner += vec4(SKELETON, 1.0) * bone * 3.4;
-  inner += vec4(LIPID, 1.0) * lipid * 2.4;
-  vec3 mass = inner.rgb / inner.a;
-  float density = 0.42 + 1.5 * photo + 1.8 * vTissueB.y + 1.1 * (gut + muscle + lipid) + 3.0 * fill - 0.35 * vTissueB.z;
 
   Light l = lightAt(up, r);
   float open = vState.w;
   float sun = shadowAt(vRel, 0.0016);
-  float ndl = dot(n, l.dir);
-  float wrap = sat((ndl + 0.45) / 1.45);
-  float through = pow(sat(dot(-v, l.dir) * 0.5 + 0.5), 4.0) * exp(-0.55 * density * thick);
-  vec3 bounce = l.beam * max(dot(l.dir, up), 0.0) * vec3(0.17, 0.15, 0.11);
-  vec3 around = l.ambient * mix(0.35, 1.0, 0.5 + 0.5 * dot(n, up)) + bounce * sat(0.5 - 0.5 * dot(n, up));
-  around *= 0.30 + 0.70 * open;
-  vec3 sunlit = l.beam * mix(0.35, 1.0, sun);
-
+  vec3 beam = l.beam * mix(0.12, 1.0, sun);
   vec3 toLamp = normalize(v + uUp.xyz * 0.55 - uRight.xyz * 0.45);
   vec3 lamp = vec3(uLamp.x) * sq(uFocus.w / max(length(vRel), 0.3 * uFocus.w)) * waterTransmittance(length(vRel));
-  float lampWrap = sat((dot(n, toLamp) + 0.35) / 1.35);
+  // Light scattered in the water comes mostly from above; the bed returns some from below.
+  vec3 bounce = (l.beam * max(dot(l.dir, up), 0.0) + l.ambient) * vec3(0.20, 0.17, 0.13);
+  float sky = 0.5 + 0.5 * dot(n, up);
+  vec3 around = (l.ambient * mix(0.10, 1.0, sky * sky) + bounce * (1.0 - sky)) * (0.18 + 0.82 * open);
 
-  // Surface layer: diffuse, plus the bright rim of a thin scattering skin.
-  float opacity = 1.0 - exp(-density * (0.30 * shell + 0.55 * thick));
-  vec3 light = sunlit * wrap + around + lamp * lampWrap * (0.45 + 0.55 * open);
-  vec3 color = mix(mass, skin, 0.42) * light / PI * opacity;
-  float rim = pow(1.0 - nv, 2.6);
-  color += mix(skin, vec3(1.0), 0.25) * rim * (sunlit * (0.10 + 0.32 * sat(dot(l.dir, -v) * 0.5 + 0.5)) + around * 0.35 + lamp * 0.10) / PI;
-  color += mass * through * l.beam * mix(0.5, 1.0, sun) * 0.95 / PI;
+  // March through the limb. Tissue amounts, pigment, gut fill and mineral are streamed; how the
+  // tissues are layered between skin and axis is ours.
+  float photo = vTissueA.x;
+  float dense = 0.75 + 1.1 * photo + 1.6 * vTissueB.y + 1.2 * (vTissueA.y + vTissueA.w + vTissueB.x + vTissueB.w)
+    + vTissueA.z * (1.0 + 5.0 * uVital.x) - 0.5 * vTissueB.z;
+  vec3 rin = refract(-re, rn, 1.0 / 1.06);
+  float chord = min(2.0 * radius * max(-dot(rin, rn), 0.02), 2.0 * radius);
+  const int STEPS = 7;
+  float ds = chord / float(STEPS);
+  float jitter = interleaved(gl_FragCoord.xy + 5.0);
+  vec3 pass = vec3(1.0);
+  vec3 color = vec3(0.0);
+  vec3 stored = mix(vec3(0.46, 0.50, 0.46), vec3(0.78, 0.72, 0.52), energy);
+  for (int i = 0; i < STEPS; i++) {
+    float s = (float(i) + 0.3 + 0.4 * jitter) * ds;
+    vec3 o = rn * radius + rin * s;                // from the limb axis
+    float x = 1.0 - min(length(o) / radius, 1.0);  // 0 skin, 1 axis
+    vec3 q = vRest + rin * s;
+    float grain = 0.5, mottle = 0.5, cell = 0.5;
+    if (fine > 0.5) {
+      vec4 a = texture(uNoise, q / 0.021);
+      cell = mix(0.5, a.b, near);
+      grain = mix(0.5, a.g, near);
+      mottle = texture(uNoise, q / 0.052).r;
+    }
+    // A clear skin, pigmented cells below it, skeleton and gut towards the axis.
+    float skin = smoothstep(0.02, 0.16, x);
+    float band = skin * (1.0 - smoothstep(0.35, 0.85, x));
+    float core = smoothstep(0.30, 0.75, x);
+    float granules = band * photo * (0.30 + 1.5 * smoothstep(0.12, 0.60, cell)) * (0.45 + 1.1 * mottle) * (0.75 + 0.45 * energy);
+    float bone = core * vTissueB.y * 2.2;
+    float gut = core * vTissueA.z * 3.0;
+    float food = gut * uVital.x * (0.5 + grain) * 2.5;
+    float flesh = 0.22 + 0.5 * skin;
 
-  // Cuticle and mineral add a wet highlight; soft tissue nearly matches the index of water.
+    vec4 mix_ = vec4(stored, 1.0) * flesh * 0.45;
+    mix_ += vec4(uSkin * 0.5 + 0.5, 1.0) * granules;
+    mix_ += vec4(uTissue[1], 1.0) * band * vTissueA.y * 1.8;
+    mix_ += vec4(uTissue[2], 1.0) * gut;
+    mix_ += vec4(0.16, 0.085, 0.025, 1.0) * food;
+    mix_ += vec4(uTissue[3], 1.0) * (skin * vTissueA.w) * 2.2;
+    mix_ += vec4(uTissue[4], 1.0) * smoothstep(0.70, 0.95, x) * vTissueB.x * 4.0;
+    mix_ += vec4(uTissue[5], 1.0) * bone;
+    mix_ += vec4(uTissue[7], 1.0) * band * vTissueB.w * 2.0 * (0.5 + grain);
+    vec3 hue = mix_.rgb / mix_.a;
+    float scatter = mix_.a * dense * 0.50 / radius;
+    vec3 absorb = (uAbsorb * (granules * 3.6 + 0.16 * photo) + vec3(0.10, 0.12, 0.16) * flesh) / radius;
+
+    float inSun = wayOut(o, rs, radius);
+    float inEye = x * radius;
+    vec3 k = absorb + scatter * 0.55;
+    vec3 lit = beam * exp(-k * inSun) * 0.62 + around * exp(-k * inEye * 0.9) + lamp * exp(-k * (s + 0.3 * inEye)) * 0.75;
+    vec3 t = exp(-(absorb + scatter) * ds);
+    color += pass * hue * lit * scatter / (absorb + scatter) * (1.0 - t) / PI * 1.15;
+    pass *= t;
+  }
+  color *= 1.0 + 0.9 * pow(sat(dot(-v, l.dir)), 3.0) * (1.0 - nv); // forward scattering at thin edges
+
+  // What lies behind, bent a little by the body.
+  vec2 bend = vec2(dot(n, uRight.xyz), dot(n, uUp.xyz)) * radius / px * 0.5;
+  color += textureLod(uBehind, (gl_FragCoord.xy - bend) / uDepth.zw, 0.0).rgb * pass;
+
+  // Wet surface. Soft tissue nearly matches the index of water; cuticle and mineral do not.
   float armour = sat(vState.y * 1.6 + vTissueB.w * 1.8);
-  float f0 = mix(0.0025, 0.035, armour);
-  float rough = mix(0.34, 0.17, armour);
+  float f0 = mix(0.006, 0.040, armour);
+  float rough = mix(0.36, 0.20, armour);
   float a2 = sq(rough * rough);
   for (int k = 0; k < 2; k++) {
     vec3 dirL = k == 0 ? l.dir : toLamp;
-    vec3 power = k == 0 ? sunlit * sun : lamp;
-    float nl = sat(dot(n, dirL));
+    vec3 power = k == 0 ? l.beam * sun : lamp;
     vec3 hv = normalize(dirL + v);
-    float nh = sat(dot(n, hv));
-    float d = a2 / (PI * sq(nh * nh * (a2 - 1.0) + 1.0));
+    float d = a2 / (PI * sq(sq(sat(dot(n, hv))) * (a2 - 1.0) + 1.0));
     float f = f0 + (1.0 - f0) * pow(1.0 - sat(dot(hv, v)), 5.0);
-    color += power * nl * d * f * 0.25 / max(sq(nv * 0.7 + 0.3), 0.05);
+    color += power * sat(dot(n, dirL)) * d * f * 0.25 / max(sq(nv * 0.7 + 0.3), 0.05);
   }
-  // Mineral grains scatter white where the streamed mineral fraction is high.
-  float spicule = uLamp.z > 0.5 ? smoothstep(0.90 - 0.5 * vState.y, 1.0, texture(uNoise, vRest / 0.0047).g) : vState.y;
-  color += vec3(0.95, 0.97, 1.0) * light / PI * spicule * vState.y * 0.9;
+  color += around / PI * (f0 + (0.30 - f0) * pow(1.0 - nv, 4.0)) * (0.4 + 0.6 * sky);
 
-  // Background through what tissue leaves clear, bent slightly by the surface.
-  vec2 uv = gl_FragCoord.xy / uDepth.zw;
-  vec2 bend = vec2(dot(n, uRight.xyz), dot(n, uUp.xyz)) * radius / (uLens.w * viewDepth()) * 0.5;
-  vec3 behind = textureLod(uBehind, uv - bend / uDepth.zw, 0.0).rgb;
-  color += behind * pigment * (1.0 - opacity);
+  // Mineral grains catch the light where the streamed mineral fraction is high.
+  float spicule = fine > 0.5 ? smoothstep(0.97 - 0.5 * vState.y, 1.0, texture(uNoise, vRest / 0.0155 + 0.31).g) * near : 0.5 * vState.y;
+  color += vec3(0.95, 0.97, 1.0) * (beam * sat(dot(n, l.dir) * 0.7 + 0.3) + around) / PI * spicule * sat(3.0 * vState.y);
 
   // Light the body makes itself: streamed bioluminescence, and wound depolarisation of the
   // streamed membrane voltage (rest is about -0.7).
-  color += uGlow * (0.6 + 0.8 * mottle) * (0.5 + shell * 0.5) * 1.6;
+  color += uGlow * (0.5 + 0.5 * nv) * 1.8;
   color += vec3(0.35, 0.75, 1.0) * smoothstep(-0.35, 0.6, vState.x) * 1.2;
 
   oColor = vec4(min(color, vec3(400.0)), 1.0);
-  gl_FragDepth = encodeDepth(viewDepth());
 }

@@ -99,7 +99,7 @@ export function frameBody(surface: Surface, who: Creature, others: Iterable<Crea
   const distance = clamp(distanceFor(b.radius, share), 0.05, 2)
   const up = unit(b.centre)
   const height = length(b.centre) - surface.radiusM - surface.bed(up, who.cell).height
-  const tilt = height > 0.2 ? 1.45 : 1.18
+  const tilt = height > 0.2 ? 1.48 : 1.30
   const near = [...others]
     .filter((o) => o.id !== who.id && o.cell === who.cell)
     .map((o) => bodyOf(surface, o, sky.seaLevelM))
@@ -160,16 +160,33 @@ export function frameScene(surface: Surface, cell: CellCensus, sky: Sky): View {
     }
   }
   const dir = unit(focus)
+  const distance = 0.52
+  const tilt = 1.32
   let heading = 0
-  let light = -Infinity
+  let best = -Infinity
+  const height = length(focus) - surface.radiusM
+  const ground = (d: V3): number => surface.bed(unit(add(dir, scale(d, 1 / surface.radiusM))), cell.cell).height
   for (const h of HEADINGS) {
-    const s = lightScore(dir, h, sky.subsolar)
-    if (s > light) {
-      light = s
+    const { north, east } = compass(dir)
+    const ahead = add(scale(north, Math.cos(h)), scale(east, Math.sin(h)))
+    const right = cross(ahead, dir)
+    // A level horizon, and nothing of the bed between the eye and the bodies.
+    const lean = Math.abs(ground(scale(right, 1.2)) - ground(scale(right, -1.2))) / 2.4
+    const eye = height + distance * Math.cos(tilt)
+    const rise = Math.max(0, ground(scale(ahead, -distance * Math.sin(tilt))) - eye + 0.12)
+      + Math.max(0, ground(add(scale(ahead, -0.3 * distance), scale(right, 0.25))) - height - 0.05)
+      + Math.max(0, ground(add(scale(ahead, -0.3 * distance), scale(right, -0.25))) - height - 0.05)
+    const crowd = bodies.filter(({ b }) => {
+      const rel = sub(b.centre, add(focus, sub(scale(dir, distance * Math.cos(tilt)), scale(ahead, distance * Math.sin(tilt)))))
+      return length(rel) < 0.35 * distance + b.radius
+    }).length
+    const score = lightScore(dir, h, sky.subsolar) - 2.2 * lean - 8 * rise - 0.6 * crowd
+    if (score > best) {
+      best = score
       heading = h
     }
   }
-  return viewAt(surface, focus, 0.52, heading, 1.20)
+  return viewAt(surface, focus, distance, heading, tilt)
 }
 
 /** The largest body of each of the most different body plans, richest first. */
