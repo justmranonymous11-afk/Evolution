@@ -3,10 +3,11 @@
 #include <fields>
 #include <light>
 #include <clouds>
+#include <caustics>
+#include <shadow>
 in vec3 vRel;
 in vec3 vNormal;
 uniform vec4 uHole;      // xyz direction, w cosine: the planet mesh yields to the close-range bed
-uniform sampler2DShadow uShadowMap;
 uniform samplerCube uTerrain; // terrain.ts: gradient of the added height plus direction times that height, river
 uniform float uLift;          // share of that terrain in the ground: shape, shading and colours come and go together
 out vec4 oColor;
@@ -18,33 +19,25 @@ float shadowAt(vec3 rel, vec3 n) {
   bool self = span > 8.0;
   vec3 s = (uShadowProj * vec4(self ? rel + n * span * 0.004 : rel, 1.0)).xyz * 0.5 + 0.5;
   if (any(lessThan(s.xy, vec2(0.0))) || any(greaterThan(s.xy, vec2(1.0)))) return 1.0;
-  // Soft edge: the star is no point, and waves blur it further.
-  int taps = self ? 8 : 20;
-  float wide = self ? 0.0024 : 0.0055;
-  float turn = self ? 6.2832 * interleaved(gl_FragCoord.xy) : 0.0;
-  float lit = 0.0;
-  for (int i = 0; i < taps; i++) {
-    float r = sqrt((float(i) + 0.5) / float(taps));
-    float t = float(i) * 2.399963 + turn;
-    lit += texture(uShadowMap, vec3(s.xy + vec2(cos(t), sin(t)) * r * wide, s.z - 0.0012));
+  if (!self) {
+    float depth = uWorld.x + uWorld.y - length(uCam.xyz + rel);
+    vec2 edge = smoothstep(vec2(0.0), vec2(0.08), s.xy) * smoothstep(vec2(0.0), vec2(0.08), 1.0 - s.xy);
+    return mix(1.0, softShadow(s, depth, 0.0012), uLamp.y * edge.x * edge.y);
   }
-  vec2 edge = smoothstep(vec2(0.0), vec2(0.08), s.xy) * smoothstep(vec2(0.0), vec2(0.08), 1.0 - s.xy);
-  return mix(1.0, lit / float(taps), uLamp.y * (self ? 1.0 : edge.x * edge.y));
+  float turn = 6.2832 * interleaved(gl_FragCoord.xy);
+  float lit = 0.0;
+  for (int i = 0; i < 8; i++) {
+    float r = sqrt((float(i) + 0.5) / 8.0);
+    float t = float(i) * 2.399963 + turn;
+    lit += texture(uShadowMap, vec3(s.xy + vec2(cos(t), sin(t)) * r * 0.0024, s.z - 0.0012));
+  }
+  return mix(1.0, lit / 8.0, uLamp.y);
 }
 
-// Light focused by the waves. The pattern is illustrative; its strength follows the streamed
-// wave height and the depth, and it moves only with simulated time.
-float caustics(vec3 p, vec3 up, Light l, float px) {
-  float strength = uLamp.z * smoothstep(0.0, 0.02, uSea.w) * exp(-max(l.depth, 0.0) * 0.14)
-    * smoothstep(0.02, 0.5, l.depth) * (1.0 - 0.7 * smoothstep(0.002, 0.008, px));
-  if (strength < 0.01) return 1.0;
-  vec3 q = p - l.dir * (dot(p, up) / max(dot(l.dir, up), 0.3));
-  float t = uDrift.w;
-  q += 0.50 * (textureLod(uNoise, q / 4.3, 0.0).rga - 0.5); // bends the threads of light
-  float a = texture(uNoise, q / 3.1 + vec3(t, 0.3 * t, 0.0)).b;
-  float b = texture(uNoise, q / 2.2 + vec3(0.37, -0.6 * t, t)).b;
-  float web = pow(sat(1.0 - abs(a - b) * 2.0), 4.0);
-  return mix(1.0, 0.74 + 1.2 * web, strength);
+// Glow of a black body at t kelvin, against one of 1300 K in red.
+vec3 lavaGlow(float t) {
+  vec3 planck = 1.0 / (exp(vec3(14388.0) / (vec3(0.61, 0.55, 0.46) * t)) - 1.0);
+  return planck * (exp(14388.0 / (0.61 * 1300.0)) - 1.0) * vec3(1.0, 1.15, 0.6);
 }
 
 // Gradient of one noise channel by forward differences, and its value.
@@ -52,6 +45,19 @@ vec4 relief(vec3 q, int channel, float e) {
   float c = texture(uNoise, q)[channel];
   return vec4(vec3(texture(uNoise, q + vec3(e, 0.0, 0.0))[channel], texture(uNoise, q + vec3(0.0, e, 0.0))[channel],
     texture(uNoise, q + vec3(0.0, 0.0, e))[channel]) - c, c);
+}
+
+// Ripple marks of the sediment, a hand apart: gradient of their height, and in w -1 in a trough to 1 on a
+// crest. Illustrative, as the grain is. Their run is fixed to the planet.
+vec4 ripples(vec3 p, float px) {
+  const vec3 AXIS = vec3(0.4082, -0.5774, 0.7071);
+  float seen = 1.0 - smoothstep(0.012, 0.030, px);
+  if (seen <= 0.0) return vec4(0.0);
+  vec3 bend = 0.62 * (textureLod(uNoise, p / 5.1, 0.0).rga - 0.5) + 0.10 * (textureLod(uNoise, p / 0.9, 0.0).gar - 0.5);
+  float at = (dot(p, AXIS) + dot(bend, vec3(1.0))) * (2.0 * PI / 0.115);
+  float some = smoothstep(0.35, 0.75, textureLod(uNoise, p / 7.7 + 0.4, 0.0).r); // patches, with flat bed between
+  float wave = sin(at + 0.35 * sin(at)); // steeper on one side
+  return vec4(AXIS * cos(at) * 0.34, wave) * seen * some;
 }
 
 void main() {
@@ -65,6 +71,7 @@ void main() {
 
   vec4 f0 = textureLod(uField0, dir, 0.0);
   vec4 f1 = textureLod(uField1, dir, 0.0);
+  vec4 f2 = textureLod(uField2, dir, 0.0);
   vec4 f3 = textureLod(uField3, dir, 0.0);
   vec4 f4 = textureLod(uField4, dir, 0.0);
 
@@ -79,6 +86,9 @@ void main() {
   float rugged = 0.0;
   float cut = 0.0;    // height the rivers have left (+) or taken (-) against the streamed ground, metres
   float river = 0.0;
+  // Rock and sediment from streamed crust type, crust age, uplift, relief and rain.
+  float crust = smoothstep(0.35, 0.65, f1.x);
+  float cover = 1.0 - exp(-f1.y * 100.0 / 40.0);
   if (uLamp.z > 0.5) {
     // Broad tones, one to seven metres wide.
     rugged = texture(uNoise, p / 27.0).r - 0.5 + 0.7 * (texture(uNoise, p / 8.3 + 0.19).g - 0.5);
@@ -104,6 +114,13 @@ void main() {
     // Steep faces are the most broken ones.
     g += broad.xyz * seen.x * (1.2 + 1.8 * smoothstep(0.03, 0.16, slope));
     crag = (broad.w - 0.5) * seen.x;
+    float soft = smoothstep(0.1, 0.5, below) * (1.0 - smoothstep(0.02, 0.08, slope)) * (0.35 + 0.65 * max(cover, crust));
+    if (soft > 0.0 && uMake.x > 0.5) {
+      vec4 marks = ripples(p, px) * soft;
+      g += marks.xyz;
+      grain += 0.07 * marks.w;
+      hollow += 0.35 * marks.w;
+    }
     if (seen.y > 0.0) {
       vec3 q = p / 0.47;
       vec4 lumps = relief(q, 1, 0.010);
@@ -138,9 +155,6 @@ void main() {
     n = normalize(n - (g - n * dot(g, n)));
   }
 
-  // Rock and sediment from streamed crust type, crust age, uplift, relief and rain.
-  float crust = smoothstep(0.35, 0.65, f1.x);
-  float cover = 1.0 - exp(-f1.y * 100.0 / 40.0);
   float bare = smoothstep(0.03, 0.16, slope * (1.0 + 1.4 * crag));
   vec3 basalt = vec3(0.060, 0.056, 0.056);
   vec3 ooze = vec3(0.420, 0.350, 0.250);
@@ -189,12 +203,17 @@ void main() {
 
   Light l = lightAt(dir, r);
   float ndl = sat(dot(n, l.dir));
+  // From afar a face that is turned from the star stays dark up to its crest, however round it is shaded.
+  if (shadowSpan() > 8.0) ndl *= smoothstep(-0.02, 0.07, dot(normalize(cross(dFdx(vRel), dFdy(vRel))), l.dir));
   float open = (0.5 + 0.5 * dot(n, dir)) * (1.0 + 0.5 * min(hollow, 0.0));
   // The foot of a mountain sees less sky: compare with the mean height of the cells around.
   open *= 1.0 - 0.45 * smoothstep(0.3, 6.0, f4.w - h);
   float shade = cloudShadow(dir, max(r, uWorld.x + uWorld.y));
-  vec3 beam = l.beam * ndl * shadowAt(vRel, normalize(vNormal)) * shade * caustics(p, dir, l, px);
-  vec3 color = albedo / PI * (beam + l.ambient * open * mix(0.75, 1.0, shade));
+  vec3 beam = l.beam * ndl * shadowAt(vRel, normalize(vNormal)) * shade;
+  if (l.depth > 0.0) beam *= caustics(p, dir, l.dir, l.depth, f2.w, px);
+  vec3 falls = beam + l.ambient * open * mix(0.75, 1.0, shade);
+  if (l.depth <= 0.0) falls += lightFromBelow(dir, n, f0.a);
+  vec3 color = albedo / PI * falls;
 
   // Observer lamp beside the camera.
   if (uLamp.x > 0.0) {
@@ -205,22 +224,26 @@ void main() {
   }
 
   // Lava glows only where the streamed flux is positive, at the streamed temperature: seams between
-  // plates of dark crust, their number and width set by the flux. Its light falls on the crust around.
+  // plates of dark crust, their number and width set by the flux. The seams cool towards their edges and
+  // light the crust beside them.
   if (f3.w > 0.0) {
     float t = max(f4.x * 1000.0, 300.0);
-    vec3 planck = 1.0 / (exp(vec3(14388.0) / (vec3(0.61, 0.55, 0.46) * t)) - 1.0);
-    vec3 glow = planck * (exp(14388.0 / (0.61 * 1300.0)) - 1.0) * vec3(1.0, 1.15, 0.6);
     float flow = 1.0 - exp(-24.0 * f3.w);
-    float seam = 0.10, halo = 0.10;
+    float seam = 0.10, near = 0.10, warmth = 1.0;
     if (uLamp.z > 0.5) {
-      float big = texture(uNoise, p / 23.0 + 0.11).b, small = texture(uNoise, p / 9.0 + 0.53).b;
+      float big = texture(uNoise, p / 23.0 + 0.11).b, small = texture(uNoise, ASLANT * p / 9.0 + 0.53).b;
       float reach = smoothstep(0.80 - 0.75 * flow, 1.0 - 0.45 * flow, texture(uNoise, p / 17.0 + 0.3).r);
-      float wide = 0.06 + 0.12 * flow + 0.5 * px;
-      seam = max(1.0 - smoothstep(0.0, wide, big), 0.6 * (1.0 - smoothstep(0.0, 1.4 * wide, small))) * reach;
-      halo = (1.0 - smoothstep(0.0, 0.55, big)) * reach;
-      seam *= 0.55 + 0.9 * texture(uNoise, p / 5.0).g;
+      float wide = 0.07 + 0.13 * flow;
+      float seen = wide + 0.45 * px; // a seam thinner than a pixel keeps its light
+      float wander = 0.55 + 0.9 * texture(uNoise, p / 5.0).g;
+      float a = big / (seen * wander), b = small / (1.2 * seen * wander);
+      seam = max(exp(-a * a), 0.6 * exp(-b * b)) * reach * wide / seen;
+      warmth = 0.80 + 0.20 * max(exp(-2.0 * a * a), exp(-2.0 * b * b));
+      near = (1.0 / (1.0 + sq(big / 0.16)) + 0.35 / (1.0 + sq(small / 0.20))) * reach * (0.4 + 2.2 * wide);
     }
-    color += glow * flow * (22.0 * seam + 0.45 * halo);
+    color += lavaGlow(t * warmth) * flow * 26.0 * seam;
+    // Light of the seams on the plates between them: a tenth of what a seam gives reaches a hand's breadth on.
+    color += albedo / PI * lavaGlow(t * 0.96) * flow * 60.0 * near * (0.55 + 0.45 * dot(n, dir));
   }
   oColor = vec4(min(color, vec3(400.0)), 1.0);
   gl_FragDepth = encodeDepth(viewDepth());

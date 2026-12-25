@@ -80,8 +80,9 @@ Light lightAt(vec3 up, float r) {
   float mu = dot(up, uSun.xyz);
   l.depth = sea - r;
   vec3 beam = starLight(max(r, sea), mu);
-  // High ground sees over the edge of night into sky that is still lit.
-  vec3 sky = skyLight(mu + 0.6 * sqrt(2.0 * max(r - sea, 0.0) / uWorld.x));
+  // High ground sees over the edge of night into sky that is still lit, but has less air above it.
+  float high = max(r - sea, 0.0);
+  vec3 sky = skyLight(mu + 0.6 * sqrt(2.0 * high / uWorld.x)) * mix(0.35, 1.0, exp(-high / (2.0 * uAir.y)));
   if (l.depth <= 0.0) {
     l.dir = uSun.xyz;
     l.beam = beam;
@@ -99,6 +100,16 @@ Light lightAt(vec3 up, float r) {
   l.beam = level / muw * direct;
   l.ambient = sky * 0.9 * diffuse + level * diffuse * vec3(0.10, 0.17, 0.24) * (1.0 - exp(-0.5 * l.depth));
   return l;
+}
+
+// What the sea, its clouds and the land around send up to ground that stands `side` (0 to 1) away from
+// the sky, `n` its normal: irradiance. Clouds are the streamed ones above the place.
+vec3 lightFromBelow(vec3 up, vec3 n, float cloud) {
+  float sea = uWorld.x + uWorld.y;
+  vec3 out_ = n - up * dot(n, up);
+  float mu = dot(normalize(up + 0.30 * out_), uSun.xyz);
+  vec3 falls = starLight(sea, mu) * max(mu, 0.0) + skyLight(mu);
+  return falls * (0.09 + 0.13 * cloud / (1.0 + 0.13 * cloud) * 1.5) * (0.5 - 0.5 * dot(n, up));
 }
 
 // Radiance scattered towards the eye along a water path that starts at depth d0 and gains

@@ -15,16 +15,16 @@ const float TAPS = 13.0;
 const float REACH = 6.0;
 const float CALM = 5.0;
 const float MASS_TILE = 40.0;
-const float MASS = 0.50;
+const float MASS = 0.28;
 const float WISP_TILE = 26.0;
-const float WISP = 0.31;
+const float WISP = 0.34;
 const float STRAND_TILE = 13.0;
-const float STRAND = 0.15;
+const float STRAND = 0.24;
 const float PUFF_TILE = 9.0;
-const float PUFF = 0.17;
-const float EVEN = 0.20;
-const float BROKEN = 0.55;
-const float LEVEL = 2.4;
+const float PUFF = 0.20;
+const float EVEN = 0.25;
+const float BROKEN = 0.75;
+const float LEVEL = 1.5;
 
 float noiseAt(vec3 p, float tile, int channel) { return textureLod(uNoise, p / tile, 0.0)[channel]; }
 
@@ -63,13 +63,13 @@ float cloudShape(float lumps, float centre, float spread, float mean) {
 float cloudTau(vec3 dir, float foot) {
   if (uLamp.z < 0.5) return textureLod(uField0, dir, 0.0).a;
   float tau = textureLod(uClouds, dir, max(log2(foot * float(textureSize(uClouds, 0).x) * 0.637 / uAir.w), 0.0)).r;
-  if (foot > 0.15) return tau;
-  vec3 p = dir * uAir.w;
-  float near = 1.0 - smoothstep(0.05, 0.15, foot);
-  float lod = max(log2(foot * 64.0 / 3.7), 0.0);
-  float curl = textureLod(uNoise, p / 3.7, lod).g - 0.5;
-  float mist = textureLod(uNoise, p / 1.1 + 0.6 * curl, lod + 1.75).g - 0.5;
-  return tau * max(1.0 + near * (0.9 * curl + 0.45 * mist), 0.0);
+  if (foot > 0.12) return tau;
+  vec3 p = ASLANT * dir * uAir.w;
+  float near = 1.0 - smoothstep(0.04, 0.12, foot);
+  float curl = textureLod(uNoise, p / 5.3, max(log2(foot * 12.0), 0.0)).g - 0.5;
+  float finer = 1.0 - smoothstep(0.012, 0.035, foot);
+  float mist = finer > 0.0 ? finer * (textureLod(uNoise, p / 1.7 + 0.6 * curl, max(log2(foot * 38.0), 0.0)).g - 0.5) : 0.0;
+  return tau * max(1.0 + near * 1.1 * curl + 0.5 * mist, 0.0);
 }
 
 // Reflectance of a non-absorbing cloud, Lacis and Hansen (1974), for optical depth along the path.

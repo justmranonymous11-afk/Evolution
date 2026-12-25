@@ -1,6 +1,8 @@
 #include <frame>
 #include <noise>
 #include <light>
+#include <caustics>
+#include <shadow>
 in vec3 vRest;
 in vec3 vRestNormal;
 in vec3 vRestEye;
@@ -13,7 +15,6 @@ in vec4 vTissueB; // neural, structural, hydrostatic + vascular, lipid + adhesiv
 in vec4 vState;   // voltage, mineral, radius, openness
 uniform mat3 uCellAxes;
 uniform sampler2D uBehind;       // the lit bed, for what shows through thin tissue
-uniform sampler2DShadow uShadowMap;
 uniform vec3 uAbsorb;            // absorption of the streamed pigment wavelength, rgb
 uniform vec3 uSkin;              // streamed chromatophore reflectance
 uniform vec3 uGlow;              // streamed bioluminescence
@@ -27,13 +28,7 @@ float shadowAt(vec3 rel, vec3 n, float bias) {
   float span = 1.0 / length(vec3(uShadowProj[0].x, uShadowProj[1].x, uShadowProj[2].x));
   vec3 s = (uShadowProj * vec4(rel + n * span * 0.0042, 1.0)).xyz * 0.5 + 0.5;
   if (any(lessThan(s.xy, vec2(0.0))) || any(greaterThan(s.xy, vec2(1.0)))) return 1.0;
-  float lit = 0.0;
-  for (int i = 0; i < 10; i++) {
-    float r = sqrt((float(i) + 0.5) / 10.0) * 0.004;
-    float t = float(i) * 2.399963;
-    lit += texture(uShadowMap, vec3(s.xy + r * vec2(cos(t), sin(t)), s.z - bias));
-  }
-  return mix(1.0, lit / 10.0, uLamp.y);
+  return mix(1.0, softShadow(s, uWorld.x + uWorld.y - length(uCam.xyz + rel), bias), uLamp.y);
 }
 
 // Way out of a limb of radius r along d, from the point o relative to its axis.

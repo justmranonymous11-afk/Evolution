@@ -4,6 +4,7 @@
 #include <fields>
 #include <light>
 #include <clouds>
+#include <caustics>
 in vec2 vUv;
 uniform sampler2D uScene;
 uniform sampler2D uSceneDepth;
@@ -91,33 +92,83 @@ vec3 skyDome(vec3 o, vec3 d, float dither, bool disc) {
   return c;
 }
 
-// Sea surface slope from the streamed wave height and wind. The waves are illustrative and advance
-// only with simulated time. Their lengths and directions are fixed in space; height and wind only
-// choose how strong each one is, so a change of either cannot make the pattern jump.
-vec3 seaNormal(vec3 p, vec3 up, float px) {
-  float height = uSea.w;
-  if (height <= 0.0 || uLamp.z < 0.5) return up;
-  vec3 wind = uSea.xyz - up * dot(uSea.xyz, up);
+// Mean square slope of the sea at a wind, m/s: Cox and Munk (1954).
+float seaRoughness(float wind) { return 0.006 + 0.00512 * wind; }
+
+// A noise sample eased between texels, so that slopes made of it show no facets.
+vec3 eased(vec3 q) {
+  vec3 x = q * 64.0 - 0.5;
+  vec3 i = floor(x);
+  vec3 f = x - i;
+  return textureLod(uNoise, (i + f * f * (3.0 - 2.0 * f) + 0.5) / 64.0, 0.0).rga - 0.5;
+}
+
+// The sea at `p` under the streamed wind and wave height `f2` of that place: its normal as far as waves
+// can be told apart at `px` metres per pixel, and in w the mean square slope of all finer ones. Together
+// they always make up what Cox and Munk measured for the wind. The waves are illustrative and advance
+// only with simulated time. Their lengths and directions are fixed in space; height and wind only choose
+// how strong each one is, so a change of either cannot make the pattern jump.
+vec4 seaSurface(vec3 p, vec3 up, float px, vec4 f2) {
+  float height = f2.w;
+  float speed = length(f2.xyz);
+  // Gusts roughen the sea in streaks some metres wide, which keep the mean of the wind.
+  float gust = uLamp.z > 0.5 ? 0.55 + 0.9 * textureLod(uNoise, ASLANT * p / 21.0 + 0.2, max(log2(px * 3.0), 0.0)).g : 1.0;
+  float rough = seaRoughness(speed * gust);
+  if (uLamp.z < 0.5) return vec4(up, rough);
+  vec3 wind = f2.xyz - up * dot(f2.xyz, up);
   float blow = length(wind);
   float longest = clamp(height * 9.0, 0.5, 9.0);
   vec3 g = vec3(0.0);
-  for (int i = 0; i < 9; i++) {
+  float drawn = 0.0;
+  int waves = height <= 0.0 ? 0 : uMake.x > 0.5 ? 9 : 5;
+  for (int i = 0; i < waves; i++) {
     vec3 k = uWaves[i].xyz - up * dot(uWaves[i].xyz, up);
     float kl = max(length(k), 1e-4);
-    float len = 2.0 * PI / length(uWaves[i].xyz);
-    float level = kl / length(uWaves[i].xyz); // a wave that runs into the ground has no crest here
+    float whole = length(uWaves[i].xyz);
+    float len = 2.0 * PI / whole;
+    float fade = 1.0 - smoothstep(0.04, 0.18, px / len);
+    if (fade <= 0.0) continue;
+    float level = kl / whole; // a wave that runs into the ground has no crest here
     float amp = 0.15 * height * pow(len / longest, 1.15) * (1.0 - smoothstep(1.0, 1.7, len / longest));
     float along = blow > 0.05 ? dot(k, wind) / (kl * blow) : 0.7;
     float strong = 0.30 + 0.70 * along * along;
-    float fade = level * level * (1.0 - smoothstep(0.04, 0.18, px / len));
-    float bend = 7.0 * (textureLod(uNoise, p / (6.0 * len) + 0.37 * float(i), 0.0).a - 0.5); // uneven crests
-    g += k * (amp * strong * fade * cos(dot(p, uWaves[i].xyz) + bend - sign(along) * uWaves[i].w));
+    // Uneven crests, in groups.
+    vec4 sway = textureLod(uNoise, ASLANT * p / (6.0 * len) + 0.37 * float(i), 0.0);
+    float bend = 7.0 * (sway.a - 0.5);
+    float s = amp * strong * fade * level * level * (0.5 + sway.r);
+    g += k * (s * cos(dot(p, uWaves[i].xyz) + bend - sign(along) * uWaves[i].w));
+    drawn += 0.5 * s * s * kl * kl;
   }
-  // Chop between the long waves breaks up their crests and the star's path on them.
-  vec3 chop = 0.75 * (textureLod(uNoise, p / 4.7 + 0.5 * uDrift.w, max(log2(px * 13.6), 0.0)).rga - 0.5)
-    + 0.25 * (textureLod(uNoise, p / 1.3 - uDrift.w, max(log2(px * 49.0), 0.0)).gar - 0.5);
-  g += chop * (0.28 + 0.30 * (1.0 - smoothstep(0.02, 0.10, px))) * sat(2.0 * height);
-  return normalize(up - (g - up * dot(g, up)));
+  // Chop between the long waves, in three sizes. Each is gone before its repeats could be seen.
+  vec3 share = vec3(0.30, 0.26, 0.10) * (1.0 - smoothstep(vec3(0.006, 0.022, 0.10), vec3(0.020, 0.075, 0.32), vec3(px)));
+  float t = uDrift.w;
+  vec3 chop = vec3(0.0);
+  if (share.x > 0.0) chop += sqrt(6.0 * share.x) * eased(ASLANT * p / 1.3 - t);
+  if (share.y > 0.0) chop += sqrt(6.0 * share.y) * eased(p / 4.7 + 0.5 * t).zxy;
+  if (share.z > 0.0) chop += sqrt(6.0 * share.z) * eased(ASLANT * p.yzx / 17.0 + 0.1 * t);
+  g += chop * sqrt(rough);
+  drawn += (share.x + share.y + share.z) * rough;
+  return vec4(normalize(up - (g - up * dot(g, up))), max(rough - drawn, 0.12 * rough));
+}
+
+// Glitter: waves too small to draw still flash one by one where few of them mirror the star. A flicker of
+// mean one, in cells of about two pixels that stay on the sea and turn with simulated time.
+float glitter(vec3 p, float px) {
+  float size = 2.0 * px;
+  float level = log2(size);
+  float cell = exp2(floor(level) + 1.0);
+  float sum = 0.0;
+  for (int i = 0; i < 2; i++) {
+    vec3 c = floor(ASLANT * p / cell);
+    vec3 h = fract(c * vec3(0.1031, 0.1030, 0.0973));
+    h += dot(h, h.yxz + 33.33);
+    vec2 r = fract((h.xx + h.yz) * h.zy);
+    float turn = 0.5 + 0.5 * sin(2.0 * PI * (r.x + uDrift.w * (1.0 + floor(r.y * 5.0)) * 0.7));
+    float flash = pow(turn, 6.0) * 4.433; // mean one
+    sum += flash * (i == 0 ? fract(level) : 1.0 - fract(level));
+    cell *= 0.5;
+  }
+  return sum;
 }
 
 // room: distance to the ground behind the layer, so peaks that reach into it do not cut an edge.
@@ -170,7 +221,7 @@ vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
     if (s.y < hit) {
       vec3 p = o + d * s.y;
       vec3 upHere = p / sea;
-      vec3 n = seaNormal(p, upHere, s.y * uLens.w / max(dot(d, upHere), 0.12));
+      vec3 n = seaSurface(p, upHere, s.y * uLens.w / max(dot(d, upHere), 0.12), textureLod(uField2, upHere, 0.0)).xyz;
       float c = max(dot(d, n), 0.02);
       vec3 out_ = refract(d, -n, WATER_N);
       float mirror = dot(out_, out_) < 0.5 ? 1.0 : fresnel(c, 1.0 / WATER_N);
@@ -187,8 +238,25 @@ vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
     // The bed takes up light that open water would scatter on and gives back a warmer one, so the water
     // just above it is darker and less blue.
     float clear = uCam.w - uWorld.x - textureLod(uField4, up, 0.0).w;
-    vec3 glow = waterGlow(up, uCam.w, bent, t * murk, dot(d, starDir)) 
+    vec3 glow = waterGlow(up, uCam.w, bent, t * murk, dot(d, starDir))
       * mix(vec3(1.0), NEAR_BED, exp(-max(clear, 0.0) / 2.0));
+    float mu = dot(up, uSun.xyz);
+    if (uLamp.z > 0.5 && uMake.x > 0.5 && mu > 0.05) {
+      // The net of light on the bed reaches it in shafts, which show in the water on the way.
+      const int LOOKS = 6;
+      float way = min(t, 5.0);
+      float lit = 0.0, all = 0.0;
+      for (int i = 0; i < LOOKS; i++) {
+        float s = (float(i) + 0.5) / float(LOOKS) * way;
+        vec3 q = o + d * s;
+        float w = exp(-0.5 * s);
+        lit += w * shaft(q, up, starDir, max(sea - length(q), 0.0));
+        all += w;
+      }
+      float depth = sea - uCam.w;
+      float beamed = 0.55 * smoothstep(0.05, 0.4, mu) * exp(-0.10 * depth) * smoothstep(0.0, 0.06, textureLod(uField2, up, 0.0).w);
+      glow *= 1.0 + beamed * (lit / all - 1.0);
+    }
     color = color * waterTransmittance(t * murk) + glow;
     return vec4(min(color, vec3(400.0)), t);
   }
@@ -201,26 +269,30 @@ vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
     vec4 f3 = textureLod(uField3, up, 0.0);
     vec4 f2 = textureLod(uField2, up, 0.0);
     float px = s.x * uLens.w / max(-dot(d, up), 0.08);
-    vec3 n = seaNormal(p, up, px);
+    vec4 waves = seaSurface(p, up, px, f2);
+    vec3 n = waves.xyz;
+    // Slopes too small to draw turn towards the eye as often as away: at a low angle the sea mirrors the
+    // sky far less than still water would.
     float c = max(-dot(d, n), 0.02);
+    float seen = sqrt(c * c + 0.7 * waves.w);
     float deep = empty ? 60.0 : max(sea - length(o + d * hit), 0.0);
     vec3 down = refract(d, n, 1.0 / WATER_N);
     float slope = max(-dot(down, up), 0.3);
     float path = deep / slope;
-    float mirror = fresnel(c, WATER_N);
+    float mirror = fresnel(min(seen, 1.0), WATER_N);
     vec3 starDir = starInWater(up);
     float shade = cloudShadow(up, sea) * reliefShadow(d * s.x);
     vec3 water = color * waterTransmittance(path * murk) + waterGlow(up, sea - 0.01, slope, path * murk, dot(down, starDir)) * mix(0.6, 1.0, shade);
     vec3 back = reflect(d, n);
-    back = normalize(back + up * max(0.02 - dot(back, up), 0.0));
+    back = normalize(back + up * (max(0.02 - dot(back, up), 0.0) + 1.2 * sqrt(waves.w) * (1.0 - min(seen, 1.0))));
     vec3 sky = skyDome(p + up * 0.02, back, 0.5, false);
     color = mix(water, sky, mirror);
-    // Star glint over the unresolved waves; their slope variance follows the streamed wind. Close by
-    // part of the waves is drawn and leaves the lobe.
+    // Star glint over the waves too small to draw; together with the drawn ones they have the slopes of the
+    // streamed wind.
     float mu = dot(up, uSun.xyz);
     if (mu > 0.0) {
       float speed = length(f2.xyz);
-      float var = 0.006 + 0.00512 * speed * (uLamp.z > 0.5 ? mix(0.22, 1.0, smoothstep(0.02, 0.15, px)) : 1.0);
+      float var = waves.w;
       vec3 hv = normalize(uSun.xyz - d);
       float ch = max(dot(hv, n), 1e-3);
       float tan2 = (1.0 - ch * ch) / (ch * ch);
@@ -229,9 +301,12 @@ vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
       float low = mu / sqrt(var * max(1.0 - mu * mu, 1e-4));
       slopes *= low < 1.6 ? low * (3.535 + 2.181 * low) / (1.0 + low * (2.276 + 2.577 * low)) : 1.0;
       float f = fresnel(max(dot(hv, -d), 0.0), WATER_N);
-      color += starLight(sea, mu) * f * slopes / (4.0 * max(c, 0.1) * pow(ch, 4.0)) * shade;
+      // Where the chance of a flash is small, single flashes are seen; in the middle they run together.
+      float alone = uLamp.z * exp(-3.0 * slopes * PI * var) * (1.0 - smoothstep(0.15, 0.6, px));
+      if (alone > 0.02 && slopes > 1e-4) slopes *= mix(1.0, glitter(p, s.x * uLens.w), 0.9 * alone);
+      color += starLight(sea, mu) * f * slopes / (4.0 * max(seen, 0.1) * pow(ch, 4.0)) * shade;
       // Whitecaps: Monahan's cover for the streamed wind.
-      color += starLight(sea, mu) * mu / PI * 0.5 * min(3.84e-6 * pow(speed, 3.41), 0.06) * shade;
+      color += (starLight(sea, mu) * mu * shade + skyLight(mu)) / PI * 0.5 * min(3.84e-6 * pow(speed, 3.41), 0.06);
     }
     // Surf on the shore: illustrative in shape, its strength from the streamed wave height.
     if (uLamp.z > 0.5 && deep < 0.6) {
