@@ -15,6 +15,8 @@ const at = (prefix: string, reply: Reply): Route => (path) => path.startsWith(pr
 /** Only for what the page sends. */
 const post = (prefix: string, reply: Reply | ((body: Record<string, unknown>) => Reply)): Route => (path, _, a) =>
   a.method === 'POST' && path.startsWith(prefix) ? typeof reply === 'function' ? reply(a.body ?? {}) : reply : null
+/** Only until the script says that the fault is over. */
+const until = (route: Route): Route => (...a) => 'mended' in window ? null : route(...a)
 const about = at('api/about', example('about.server'))
 
 interface Case {
@@ -60,6 +62,12 @@ const cases: Case[] = [
   look('watch-limit', { routes: [post('api/watches', example('watch.refused_limit_watches')), at('api/organisms/', example('organisms.place')), ...peopleLog] }),
   look('watch-nobody', { routes: [post('api/watches', example('watch.refused_nobody_awake')), ...peopleLog] }),
   look('watch-gone', { arrives: ['gone', 'arrived'] }),
+  look('watch-gone-uncounted', { arrives: ['gone', 'arrived'], routes: [at('api/organisms/', example('organisms.place'))] }),
+  look('watch-no-list', { routes: [until(at('api/organisms/', 'offline')), at('api/organisms/', example('organisms.place'))] }),
+  look('watch-died-before', { routes: [at('api/organism/', example('organism.refused_dead')), at('api/fate/', changed('fate.dead', () => ({ death: { tick: 40961, cause: 'senescence' } }))), ...peopleLog] }),
+  // The server stored the answer, but its reply was lost: the example log has it, for the example watch.
+  look('watch-stored-unsaid', { routes: [post('api/watch/', 'offline'), ...peopleLog] }),
+  look('watch-lost', { routes: [until(post('api/watch/', 'offline')), at('api/mine', { status: 200, answer: { exported_utc: '2026-12-25T15:00:00Z', entries: [] } }), ...peopleLog] }),
   look('watch-interrupted', { arrives: ['interrupted', 'arrived'] }),
   keeping('keep'),
   keeping('keep-dead', [at('api/fate/', example('fate.dead'))]),
@@ -69,6 +77,7 @@ const cases: Case[] = [
   keeping('keep-limit', [post('api/specimens', example('keep.refused_limit_specimens'))]),
   keeping('keep-busy', [post('api/specimens', example('watch.refused_log_busy'))]),
   keeping('keep-old-server', [at('api/', NOT_HERE)]),
+  keeping('keep-stored-unsaid', [post('api/specimens', 'offline')]),
   wall('collection'), wall('collection-others', [at('api/specimens', example('collection.others_see'))]),
   wall('collection-many', [at('api/specimens', manySpecimens())]),
   wall('collection-empty', [at('api/specimens', example('collection.empty'))]), wall('collection-offline', [at('api/specimens', 'offline')]),
@@ -79,6 +88,10 @@ const cases: Case[] = [
   logs('log-restarted', [sinceRoute('since.refused_world_restarted')], { before: [Z.key, 9000, 30], kept: [5] }),
   logs('log-first-visit'),
   logs('log-broken', [at('api/log/check', example('log_check.broken'))]),
+  logs('log-note-stored-unsaid', [post('api/notes', 'offline'), at('api/mine', changed('mine.export', (m) => ({
+    entries: (m['entries'] as Record<string, unknown>[]).map((e) => e.kind === 'note' ? { ...e, cell: null, words: { ...e.words as object, text: 'Twice.' } } : e),
+  })))]),
+  logs('log-note-refused', [post('api/notes', example('since.refused_tick_ahead'))]),
   logs('log-empty', [at('api/log', example('log.empty'))]),
   logs('log-offline', [at('api/log', example('log.refused_offline'))]),
   logs('log-old-server', [at('api/', NOT_HERE)], { before: [KEY_C, 40000, 5] }),
@@ -87,6 +100,10 @@ const cases: Case[] = [
   asks('question-nobody-fits', example('question.nobody_fits')),
   asks('question-no-tests', example('question.no_tests')),
   asks('question-passed', example('question.passed')),
+  asks('question-repeat-untested', changed('question.passed', (q) => ({
+    tests: (q['tests'] as Record<string, unknown>[]).map((t, i, all) => i === all.findIndex((o) => o.repeat_of !== null)
+      ? { ...t, speed_over_drift: null, steering_gain_mm: null, directions: null, reached_both: false, bodies: 0, has_paths: false } : t),
+  }))),
   asks('question-prepared', example('question.prepared')),
   asks('question-old-server', NOT_HERE, [at('api/', NOT_HERE)]),
   { name: 'line-founder', sheet: 'line', world: Z.key, tick: Z.tick, id: Z.id, routes: [history('line_from_zero')] },
@@ -95,6 +112,7 @@ const cases: Case[] = [
   { name: 'line-pages-offline', sheet: 'line', world: C.key, tick: C.tick, id: C.id, routes: [history('line_continued', { page: 5, after: 10 })] },
   { name: 'line-long', sheet: 'line', world: C.key, tick: 100, id: C.id, routes: [long('line_continued', 24)] },
   { name: 'line-dormant', sheet: 'line', world: KEY_C, tick: 47192, id: 112867, routes: [at('api/line/', example('line.dormant_step')), at('api/portrait/0/40960', example('portrait.dormant')), at('api/portrait/', example('portrait.awake'))] },
+  { name: 'line-no-body', sheet: 'line', world: C.key, tick: C.tick, id: C.id, routes: [until(at('api/portrait/', example('portrait.refused_no_copy'))), history('line_continued')] },
   { name: 'line-vent', sheet: 'line', world: Z.key, tick: 9000, id: 5300, routes: [at('api/line/', example('line.vent_cell')), at('api/portrait/', example('portrait.single_cell'))] },
   { name: 'line-no-bodies', sheet: 'line', world: KEY_C, tick: 47192, id: 112915, routes: [at('api/line/', example('line.no_portraits'))] },
   { name: 'line-offline', sheet: 'line', world: KEY_C, tick: 47192, id: 112915, routes: [at('api/line/', example('line.refused_offline'))] },

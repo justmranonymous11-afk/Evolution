@@ -76,7 +76,7 @@ const said = () => text('.line-words')
 const waitFor = (selector, has) => page.waitForFunction(([s, h]) => document.querySelector(s)?.innerText.replace(/\s+/g, ' ').includes(h), [selector, has])
 /** Presses Tab until the focus is on the button with this text, as a person without a mouse would. */
 async function tabTo(name, key = 'Tab') {
-  for (let i = 0; i < 80; i++) {
+  for (let i = 0; i < 160; i++) {
     if ((await focus()).startsWith(name)) return true
     await page.keyboard.press(key)
   }
@@ -161,7 +161,7 @@ const parts = {
     await shot('line_founder_now')
     await measure()
     await press('ArrowDown')
-    check('a stop names the body', (await said()) === 'The same body at tick 9,000: organism 4,313, 7 parts.', await said())
+    check('a stop names the body', /^The same body at tick 9,000: organism 4,313, 7 parts\. It was in place [\d,]+\.$/.test(await said()), await said())
     await press('End')
     const founder = 'Organism 7, tick 0. One of 16 single cells placed here by people. The line starts here.'
     check('a founder ends the line', (await said()) === founder, await said())
@@ -190,14 +190,14 @@ const parts = {
     await ready()
     await shot('line_cut_now')
     await press('ArrowDown', 2)
-    const stop = 'Its ancestor at tick 40,960: organism 87,891, 29 parts. 8 steps back.'
-    check('an ancestor in a stored copy', (await said()) === stop, await said())
-    check('the picture is that ancestor, and says so', (await text('#picture figcaption')) === 'Tick 40,960. Stored picture, not live.', await text('#picture figcaption'))
+    check('an ancestor in a stored copy, with its place', /^Its ancestor at tick 40,960: organism 87,891, 29 parts\. 8 steps back\. It was in place [\d,]+\.$/.test(await said()), await said())
+    check('only the body is called stored', (await text('#picture figcaption')) === 'Tick 40,960. A stored body, not live. The place and the light are of now.', await text('#picture figcaption'))
+    await has('The colour of its skin, its energy and its glow are not stored.', 'the sheet says what a stored body lacks')
     await shot('line_cut_ancestor')
     await tabTo('Follow the other parent')
     await page.keyboard.press('Enter')
     await waitFor('.line-words', '87,889')
-    check('the other parent, in the same copy, was dormant', (await said()) === 'Its ancestor at tick 40,960: organism 87,889. 9 steps back. Dormant here. There is no body to show.', await said())
+    check('the other parent, in the same copy, was dormant', /^Its ancestor at tick 40,960: organism 87,889\. 9 steps back\. It was in place [\d,]+\. Dormant here\. There is no body to show\.$/.test(await said()), await said())
     check('which parent is followed is said', (await text('.line-about')).startsWith('This follows the second parent where there is one.'), await text('.line-about'))
     await shot('line_other_parent_dormant')
     await tabTo('Follow the first parent')
@@ -270,7 +270,8 @@ const parts = {
     check('a click goes to a stop', clicked !== stood && /^Its ancestor|^The same body/.test(clicked), clicked)
     await page.keyboard.press(' ')
     await page.waitForFunction((t) => !document.querySelector('.line-count') && document.querySelector('.line-words').innerText.replace(/\s+/g, ' ').trim() !== t, clicked)
-    check('Space goes on from there', true, await said())
+    const [there, next] = [clicked, await said()].map((t) => Number(/at tick ([\d,]+)/.exec(t)?.[1].replaceAll(',', '') ?? NaN))
+    check('Space goes on from there', next < there, `${there} to ${next}`)
   },
 
   async 'line-pages'() {
@@ -288,7 +289,7 @@ const parts = {
     await tabTo('Follow the other parent')
     await page.keyboard.press('Enter')
     await waitFor('.line-words', '87,353')
-    check('the other parent keeps the copy, on a later page too', (await said()) === 'Its ancestor at tick 40,000: organism 87,353, 4 parts. 10 steps back.', await said())
+    check('the other parent keeps the copy, on a later page too', /^Its ancestor at tick 40,000: organism 87,353, 4 parts\. 10 steps back\. It was/.test(await said()), await said())
     await visit('case=line-pages-offline')
     await openLine()
     await page.waitForSelector('.line-tail .failed')
@@ -300,7 +301,7 @@ const parts = {
     for (const [name, words] of [
       ['line-dormant', null], ['line-vent', null], ['line-no-bodies', null],
       ['line-offline', 'The family record does not answer.'], ['line-no-connection', 'The family record does not answer.'],
-      ['line-old-server', 'The family record does not answer.'], ['line-not-on-record', ''], ['line-loading', 'Waiting for the server record'],
+      ['line-old-server', 'The family record does not answer.'], ['line-not-on-record', 'Organism 9,380 is not in the record of this world.'], ['line-loading', 'Waiting for the server record'],
     ]) {
       await visit(`case=${name}`)
       await openLine()
@@ -322,6 +323,23 @@ const parts = {
       }
       await shot(name.replaceAll('-', '_'))
     }
+  },
+
+  async 'line-no-body'() {
+    await visit('case=line-no-body')
+    await openLine()
+    await ready()
+    await press('ArrowDown', 2)
+    await waitFor('.line-words', 'The stored body did not load.')
+    check('the picture is live, and is not called stored', (await text('#picture figcaption')).startsWith('Live'), await text('#picture figcaption'))
+    await has('The stored body did not load. The picture shows the living one.', 'a body that did not load is said')
+    await shot('line_no_body')
+    await tabTo('Retry', 'Shift+Tab').catch(() => tabTo('Retry'))
+    await page.evaluate(() => { window.mended = true })
+    await page.keyboard.press('Enter')
+    await page.waitForFunction(() => document.querySelector('#picture figcaption').textContent.includes('A stored body'))
+    await hasNot('did not load', 'Retry brings the body')
+    check('the focus is on the main button', (await focus()).startsWith('Hold to go back'), await focus())
   },
 
   async 'line-ways'() {
@@ -537,6 +555,8 @@ const parts = {
 
     await begin('watch-old-server')
     await has('The log does not answer. You can watch, but it will not be counted.', 'without the log it says so before')
+    await has('This page picks one living body at random. You watch it for 256 ticks', 'and that the page draws, not the server')
+    await hasNot('The server picks', 'nothing claims a draw of the server')
     await shot('watch_log_away')
     await page.keyboard.press('Enter')
     await page.waitForSelector('.watch[data-phase="question"]')
@@ -552,7 +572,7 @@ const parts = {
     await page.keyboard.press('Enter')
     await waitFor('.sheet-body', 'You can watch, but it will not be counted.')
     check('the reason comes back to the offer with the focus on the button', (await focus()) === 'Pick one for me', await focus())
-    check('it is said once', (await text('.sheet-body')).split('will not be counted').length === 2)
+    check('it is said once', (await text('.sheet-body')).split('will not be counted').length === 2, await text('.sheet-body'))
     await shot('watch_log_stops')
 
     await begin('watch-answer-lost')
@@ -580,9 +600,56 @@ const parts = {
     await page.keyboard.press('Enter')
     await waitFor('.sheet-body', 'This watch will not be counted.')
     check('after the limit one can still watch', (await sent('api/watches')).length === 1, `${(await sent('api/watches')).length} request`)
+    // Nobody writes this watch down, so nothing may say that it is stored.
+    await begin('watch-gone-uncounted')
+    await page.keyboard.press('Enter')
+    await waitFor('.sheet-body', 'It was no longer awake when you got there.')
+    await page.waitForTimeout(600)
+    await hasNot('is stored', 'an uncounted watch that did not come about is not called stored')
+    check('and nothing is sent', (await sent('api/')).length === 0)
+    await begin('watch-no-list')
+    await page.keyboard.press('Enter')
+    await waitFor('.sheet-body', 'The list of living bodies does not answer.')
+    check('a list that does not answer can be asked again', (await focus()) === 'Retry', await focus())
+    await shot('watch_no_list')
+    await page.evaluate(() => { window.mended = true })
+    await page.keyboard.press('Enter')
+    await waitFor('.sheet-body', 'On the way to organism')
+    check('and Retry goes on', true)
+    await begin('watch-died-before')
+    await page.keyboard.press('Enter')
+    await waitFor('.sheet-body', 'It died at tick 40,961, before you got there.')
+    check('a death before the watch is not a complete watch', (await sent('api/watch/'))[0]?.body.answer === 'not_finished', JSON.stringify((await sent('api/watch/'))[0]?.body))
+    await hasNot('That is a complete watch.', 'and is not called one')
+    await shot('watch_died_before')
+    // The answer was stored, and only the reply was lost.
+    const finish = async (key) => {
+      await page.keyboard.press('Enter')
+      await page.waitForSelector('.watch[data-phase="question"]')
+      await page.keyboard.press(key)
+      await tabTo('Put it in the log')
+      await page.keyboard.press('Enter')
+      await waitFor('.sheet-body', 'No answer came. It may or may not be stored.')
+      check('a lost reply is not called "not stored"', !(await body()).includes('was not stored') && !(await body()).includes('Nothing was stored'), (await body()).slice(-160))
+    }
+    await begin('watch-stored-unsaid')
+    await finish('2')
+    await shot('watch_stored_unsaid')
+    await page.keyboard.press('Enter')
+    await waitFor('.sheet-body', 'It is stored: watch 17, entry 465 of the log.')
+    check('Retry asks the log first and sends nothing twice', (await sent('api/watch/')).length === 1, `${(await sent('api/watch/')).length} sent`)
+    await shot('watch_stored_said')
+    await begin('watch-lost')
+    await finish('2')
+    await page.evaluate(() => { window.mended = true })
+    await page.keyboard.press('Enter')
+    await page.waitForSelector('.watch[data-phase="done"]')
+    check('an answer that the log does not have is sent again', (await sent('api/watch/')).length === 2)
+
     await begin('watch-gone')
     await page.keyboard.press('Enter')
     await waitFor('.sheet-body', 'It was no longer awake when you got there.')
+    await waitFor('.sheet-body', 'This watch is stored as not finished.')
     check('a body that is gone is stored as not finished', (await sent('api/watch/'))[0]?.body.answer === 'not_finished')
     await shot('watch_gone')
     await page.evaluate(() => { window.sheetsTest.host.speed.set(16) })
@@ -674,6 +741,32 @@ const parts = {
       check(name, again === (name === 'keep-busy'), await text('.keep :is(.state, .lead)'))
       await shot(name.replaceAll('-', '_'))
     }
+    await openSheet('case=keep-stored-unsaid', 'keep', 'Keep')
+    await page.waitForSelector('.keep input')
+    await page.keyboard.type('Grey fan')
+    await page.keyboard.press('Enter')
+    await waitFor('.sheet-body', 'No answer came. It may or may not be stored.')
+    check('Retry has the focus, and the words stay', (await focus()) === 'Retry' && (await page.inputValue('.keep input')) === 'Grey fan', await focus())
+    await page.keyboard.press('Enter')
+    await waitFor('.sheet-body', 'It is stored: specimen 1, entry 466 of the log.')
+    check('nothing is sent twice', (await sent('api/specimens')).length === 1)
+    await shot('keep_stored_said')
+
+    // Another body is chosen in the picture while the sheet is open.
+    const choose = (id) => page.evaluate((i) => { window.sheetsTest.fake.selected.set({ id: i, cell: 5, awake: true }) }, id)
+    await openSheet('case=keep', 'keep', 'Keep')
+    await page.waitForSelector('.keep input')
+    await choose(4242)
+    await waitFor('.sheet h2', 'Keep organism 4,242')
+    check('an empty form goes with the body that is chosen', true, await text('.sheet h2'))
+    await page.waitForSelector('.keep input')
+    await page.focus('.keep input')
+    await page.keyboard.type('Long one')
+    await choose(4343)
+    await waitFor('.sheet-body', 'This is about organism 4,242, not about organism 4,343, which is chosen in the picture.')
+    check('a form with words stays with its body', (await page.inputValue('.keep input')) === 'Long one' && (await text('.sheet h2')) === 'Keep organism 4,242', await text('.sheet h2'))
+    await shot('keep_other_chosen')
+
     await openSheet('case=keep', 'keep', 'Keep', { viewport: { width: 390, height: 844 } })
     await page.waitForSelector('.keep input')
     await measure(', narrow')
@@ -727,10 +820,12 @@ const parts = {
     check('a note begins in its field', await page.evaluate(() => document.activeElement.matches('.note-form textarea')))
     await page.keyboard.type('Two of them lie on each other near the ridge.')
     await shot('log_note')
+    const promised = Number((/with tick ([\d,]+)/.exec(await text('.note-form'))?.[1] ?? '').replaceAll(',', ''))
+    await page.waitForTimeout(700)
     await tabTo('Put it in the log')
     await page.keyboard.press('Enter')
     await waitFor('.log-entries', 'Waiting for the owner to read it. It is stored.')
-    check('the note is sent with its tick', (await sent('api/notes'))[0]?.body.tick >= 40960)
+    check('the note is sent with the tick that the form promised', (await sent('api/notes'))[0]?.body.tick === promised, `${promised}, sent ${(await sent('api/notes'))[0]?.body.tick}`)
     await tabTo('Watches')
     await page.keyboard.press('Enter')
     await page.waitForTimeout(400)
@@ -746,6 +841,33 @@ const parts = {
     check('one\'s words are deleted', (await sent('api/mine/')).length === 1)
     await shot('log_deleted')
 
+    const note = async (name) => {
+      await openSheet(`case=${name}`, 'log', 'Log')
+      await page.waitForSelector('.log-row')
+      await tabTo('Write a note')
+      await page.keyboard.press('Enter')
+      await page.keyboard.type('Twice.')
+      // The world has gone on since the form was opened.
+      await page.evaluate(() => { window.sheetsTest.host.tick.set(40960) })
+      await tabTo('Put it in the log')
+      await page.keyboard.press('Enter')
+    }
+    await note('log-note-refused')
+    await waitFor('.log-desk', 'This world has not reached tick')
+    check('after a refusal the focus is on the button and the words stay', (await focus()) === 'Retry' && (await page.inputValue('.note-form textarea')) === 'Twice.', await focus())
+    await shot('log_note_refused')
+    await openSheet('case=log-note-stored-unsaid&speed=0', 'log', 'Log')
+    await page.waitForSelector('.log-row')
+    await tabTo('Write a note')
+    await page.keyboard.press('Enter')
+    await page.keyboard.type('Twice.')
+    await tabTo('Put it in the log')
+    await page.keyboard.press('Enter')
+    await waitFor('.log-desk', 'No answer came. It may or may not be stored.')
+    await page.keyboard.press('Enter')
+    await waitFor('.log-entries', 'Entry 468. Waiting for the owner to read it. It is stored.')
+    check('a note whose reply was lost is found, not sent twice', (await sent('api/notes')).length === 1)
+
     await openSheet('case=log-first-visit', 'log', 'Log')
     await page.waitForSelector('.log-row')
     await hasNot('Since you were last here', 'a first visit has no such block')
@@ -754,6 +876,18 @@ const parts = {
     await page.keyboard.press('Enter')
     await page.waitForSelector('.log-more')
     await shot('log_details')
+    await hasNot('It is about an earlier world.', 'an entry about this world is not called one about another')
+    const other = async (kind) => {
+      await page.evaluate(([k]) => {
+        window.sheetsTest.fake.world.set({ id: k === 'prepared' ? 999 : 0, key: 'ffffffffffffffff', name: 'x', kind: k })
+        const b = document.querySelector('button.log-seq[aria-expanded="true"]') ?? document.querySelector('button.log-seq')
+        if (b.getAttribute('aria-expanded') === 'true') b.click()
+        b.click()
+      }, [kind])
+      return text('.log-more')
+    }
+    check('in another main world the entry is about an earlier one', (await other('main')).startsWith('It is about an earlier world.'), await other('main'))
+    check('in a prepared world it is only not about that one', (await other('prepared')).startsWith('It is not about this prepared world.'), await other('prepared'))
     await openSheet('case=log-broken', 'log', 'Log')
     await page.waitForSelector('.log-row')
     await tabTo('Check the log')
@@ -852,6 +986,10 @@ const parts = {
     check('"See the test" leads to the two dishes', await page.locator('.dishes .trails').count() === 2, await focus())
     await whole('question_passed_whole')
     await measure(', passed')
+    await openSheet('case=question-repeat-untested', 'question', 'Question')
+    await page.waitForSelector('.question-repeats li')
+    const repeats = await page.evaluate(() => [...document.querySelectorAll('.question-repeats li')].map((l) => l.innerText.replace(/\s+/g, ' ').trim()))
+    check('a repeat without values neither passed nor failed', repeats.filter((r) => r === 'not known No body in this world could be tested.').length === 1, repeats.join(' | '))
     await openSheet('case=question', 'question', 'Question', { viewport: { width: 390, height: 844 } })
     await page.waitForSelector('.quadrant svg')
     await measure(', narrow')

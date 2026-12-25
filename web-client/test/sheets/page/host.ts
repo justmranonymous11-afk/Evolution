@@ -30,12 +30,14 @@ export interface Fake {
   did: string[]
   world: ReturnType<typeof reading<WorldRef | null>>
   near: ReturnType<typeof reading<Nearby | null>>
+  selected: ReturnType<typeof reading<Selected | null>>
 }
 
 export function fakeHost(o: FakeOptions, sheets: Sheets): Fake {
   const did: string[] = []
   const world = reading(o.world)
   const near = reading<Nearby | null>(null)
+  const selected = reading<Selected | null>(null)
   const tick = reading(o.tick)
   const paused = o.speed === 0
   const link = reading<Link>({ live: !paused, late: false, text: paused ? `The world is paused at tick ${o.tick.toLocaleString('en')}` : `Live, ${o.speed} ticks/s`, behind_ticks: 0, paused })
@@ -70,7 +72,7 @@ export function fakeHost(o: FakeOptions, sheets: Sheets): Fake {
     tick,
     speed: reading<number | null>(o.speed),
     link,
-    selected: reading<Selected | null>(null),
+    selected,
     near,
     places: reading(o.places ?? null),
     reducedMotion: reading(o.still),
@@ -137,5 +139,5 @@ export function fakeHost(o: FakeOptions, sheets: Sheets): Fake {
     const argument = number && figureOf(number.dataset)
     if (argument) host.open('method', argument)
   })
-  return { host, frame, cuts, did, world, near }
+  return { host, frame, cuts, did, world, near, selected }
 }
