@@ -182,12 +182,12 @@ const slowly = async (code, ms = 5) => {
 }
 const list = []
 let number = 0
-/** This very moment in the full resolution: drawn again until everything in it is loaded and exposed. */
 /** Where the answers since the picture before came from. */
 function source() {
   if (values.examples) return used.size === 0 ? 'Nothing new was intercepted since the picture before.' : `From the examples: ${[...used].sort().join('; ')}`
   return `Nothing was intercepted.${absent.size === 0 ? '' : ` The server has no answer to: ${[...absent].sort().join('; ')}`}`
 }
+/** This very moment in the full resolution: drawn again until everything in it is loaded and exposed. */
 async function shoot(name, what) {
   const again = 'app.wake(); app.draw(app.renderer, performance.now())'
   // Everything has to be there, first at the coarse resolution, where a frame costs little, then at the full one.
@@ -260,17 +260,24 @@ try {
   check('the page says what a person can do', /Look/.test(await text('#acts')), await text('#acts, #rooms'))
 
   // The card: a click on the body. When it has died meanwhile, on the one nearest to the middle, as a person would.
-  const at = await run(`const { clientWidth: w, clientHeight: h } = app.canvas
-    const seen = app.renderer.creatures.placed.filter((p) => p.mesh).map((p) => ({ id: Number(p.creature.id), s: app.screenOf(p.centre) }))
-      .filter((p) => p.s && p.s.x > 0.05 * w && p.s.x < 0.6 * w && p.s.y > 0.2 * h && p.s.y < 0.75 * h)
-    const far = (p) => p.id === opening.choice.id ? -1 : Math.hypot(p.s.x - w / 3, p.s.y - h / 2)
-    const { s } = seen.sort((a, b) => far(a) - far(b))[0]
-    return [s.x, s.y]`)
-  await page.mouse.move(at[0], at[1])
-  await play(300)
-  await page.mouse.click(at[0], at[1])
-  await play(1500)
-  await slowly('document.querySelector("#card:not([hidden]) .readings + .readings > div")')
+  const record = 'document.querySelector("#card:not([hidden]) .readings + .readings > div")'
+  for (let i = 0; i < 5; i++) {
+    const at = await run(`const { clientWidth: w, clientHeight: h } = app.canvas
+      const seen = app.placed.filter((p) => p.mesh && app.find(p.creature.id)).map((p) => ({ id: Number(p.creature.id), s: app.screenOf(p.centre) }))
+        .filter((p) => p.s && p.s.x > 0.05 * w && p.s.x < 0.6 * w && p.s.y > 0.2 * h && p.s.y < 0.75 * h)
+      const far = (p) => p.id === opening.choice.id ? -1 : Math.hypot(p.s.x - w / 3, p.s.y - h / 2)
+      const { s } = seen.sort((a, b) => far(a) - far(b))[0]
+      return [s.x, s.y]`)
+    await page.mouse.move(at[0], at[1])
+    await play(300)
+    await page.mouse.click(at[0], at[1])
+    await play(1500)
+    await slowly(`${record} || app.hud.card.gone || app.selected === null`)
+    if (await run(`return Boolean(${record})`)) break
+    console.log(`     instead of a card: "${await text('#card, #sentence')}"`)
+    await page.keyboard.press('Escape')
+    await play(1000)
+  }
   await play(1500)
   await reads('#card')
   await shoot('card', 'The card of the body: what is streamed, and the record of the server.')
