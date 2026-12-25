@@ -14,8 +14,12 @@ use std::{
 use world_server::{
     history::{self, Change, History, Trace},
     jobs::Stop,
+    people::{self, Answer, Author, Collection, Here, Note, People, Words},
     record::{self, Bodies, LineAsk, Recorder, Records, Rows},
-    refusal::Why,
+    refusal::{Refusal, Why},
+    series::Pages,
+    views::View,
+    watch,
 };
 
 const SEED: u64 = 812;
@@ -84,7 +88,7 @@ fn take_up(
         .restore_seen(0, head, &Stop::default(), &mut |w| Rows::see(&mut rows, w))
         .unwrap();
     recorder
-        .take_up(0, w.seed, rows.unwrap(), db, SystemTime::now())
+        .take_up(0, w.seed, rows.unwrap(), db, SystemTime::now(), false)
         .unwrap();
     recorder.mend();
     (recorder, records, w)
@@ -103,12 +107,15 @@ fn table(record: &Path, sql: &str) -> Vec<String> {
     rows.unwrap().map(Result::unwrap).collect()
 }
 
-const TABLES: [&str; 5] = [
+const TABLES: [&str; 8] = [
     "SELECT * FROM births ORDER BY world,id",
     "SELECT * FROM deaths ORDER BY world,id",
     "SELECT * FROM copies ORDER BY world,tick",
     "SELECT * FROM bodies ORDER BY world,tick,id",
     "SELECT * FROM dormant ORDER BY world,id,since",
+    "SELECT * FROM woke ORDER BY world,id,tick",
+    "SELECT * FROM series ORDER BY world,tick",
+    "SELECT * FROM events ORDER BY world,kind,tick",
 ];
 
 fn same_record(a: &Path, b: &Path) {
@@ -445,6 +452,606 @@ fn a_young_world_is_on_record_from_founder_to_newborn() {
     recorder.finish(PATIENCE);
 }
 
+/// Numbers of the first columns of a table without texts; an empty one is 0.
+fn numbers<const N: usize>(record: &Path, sql: &str) -> Vec<[u64; N]> {
+    let db = rusqlite::Connection::open(record).unwrap();
+    let mut s = db.prepare(sql).unwrap();
+    let rows = s.query_map([], |r| {
+        Ok(std::array::from_fn(|k| r.get::<_, Option<i64>>(k).unwrap().unwrap_or(0) as u64))
+    });
+    rows.unwrap().map(Result::unwrap).collect()
+}
+
+#[test]
+fn what_changed_since_a_visit_is_what_a_slow_count_finds() {
+    const END: u64 = 9000;
+    const VISITS: [u64; 7] = [0, 1000, 4096, 6500, 8192, 8900, END];
+    let f = Folder::new("since");
+    let path = f.0.join("w.sqlite");
+    let mut db = History::open(&path).unwrap();
+    let mut w = World::new(SEED).unwrap();
+    db.create(0, "canonical", &w).unwrap();
+    let (recorder, records, _) = take_up(&path, &mut db, true, false);
+    let origin = records.origin(0).unwrap();
+    let ids = |w: &World| -> (BTreeSet<u64>, BTreeSet<u64>) {
+        (
+            w.life.organisms.iter().map(|o| o.id).collect(),
+            w.life.spores.iter().map(|s| s.id).collect(),
+        )
+    };
+    // Every 2,048 ticks and at each visit: who is awake, who is dormant, parts, births, deaths.
+    let mut seen = BTreeMap::new();
+    let mut stops: Vec<u64> = (0..=END / 2048).map(|k| k * 2048).chain(VISITS).collect();
+    stops.sort_unstable();
+    stops.dedup();
+    for &t in &stops {
+        run_on(&mut db, &mut w, Some(&recorder), t, 8192);
+        let mut nodes: Vec<usize> = w.life.organisms.iter().map(|o| o.nodes).collect();
+        nodes.sort_unstable();
+        seen.insert(t, (ids(&w), nodes, w.life.births, w.life.deaths));
+    }
+    let file = record::path_of(&path);
+    records.reader(0, END).unwrap();
+    let births = numbers::<4>(&file, "SELECT id,first_parent,second_parent,tick FROM births ORDER BY id");
+    let deaths = numbers::<3>(&file, "SELECT id,tick,cause FROM deaths ORDER BY id");
+    assert!(births.len() > 3000, "{} bodies are too few for this test", births.len());
+    let (awake, dormant) = &seen[&END].0;
+
+    // The rows of the series and the families in them.
+    let first_parent: BTreeMap<u64, u64> = births.iter().map(|b| (b[0], b[1])).collect();
+    let founder = |mut id: u64| {
+        while first_parent[&id] != 0 {
+            id = first_parent[&id];
+        }
+        id
+    };
+    let all = Pages { from: 0, limit: 1024 };
+    let series = records.series(0, &origin, END, &all).unwrap().unwrap();
+    let shares = records.shares(0, &origin, END, &all).unwrap().unwrap();
+    let (rows, families) = (series["rows"].as_array().unwrap(), &shares["families"]);
+    assert_eq!(rows.len(), 5);
+    assert_eq!((&series["next_from"], &series["events"]), (&Value::Null, &json!([])));
+    assert_eq!((&shares["base_count"], &shares["base_is_founders"]), (&json!(16), &json!(true)));
+    let mut before: Option<(u64, u64)> = None;
+    for (row, share) in rows.iter().zip(shares["rows"].as_array().unwrap()) {
+        let ((awake, dormant), nodes, born, died) = &seen[&row["tick"].as_u64().unwrap()];
+        assert_eq!((&row["living"], &row["dormant"]), (&json!(awake.len()), &json!(dormant.len())));
+        assert_eq!(row["nodes_max"], json!(nodes.last()));
+        let (low, high) = (nodes[(nodes.len() - 1) / 2], nodes[nodes.len() / 2]);
+        assert_eq!(row["nodes_median"], json!((low + high) as f64 / 2.0));
+        assert_eq!(row["births"], json!(before.map(|b| born - b.0)));
+        assert_eq!(row["deaths"], json!(before.map(|b| died - b.1)));
+        before = Some((*born, *died));
+        let mut count = BTreeMap::<u64, usize>::new();
+        for &id in awake {
+            *count.entry(founder(id)).or_default() += 1;
+        }
+        let near = |a: &Value, n: usize| (a.as_f64().unwrap() - n as f64 / awake.len() as f64).abs() < 6e-5;
+        assert!(near(&row["largest_family_share"], *count.values().max().unwrap()));
+        let mut named = 0;
+        for (k, family) in families.as_array().unwrap().iter().enumerate() {
+            let n = count.get(&family["id"].as_u64().unwrap()).copied().unwrap_or(0);
+            assert!(near(&share["shares"][k], n), "{share}");
+            named += n;
+        }
+        let others = share["others"].as_f64().unwrap() - (awake.len() - named) as f64 / awake.len() as f64;
+        assert!(others.abs() < 6e-4, "{share}");
+        if row["tick"] == 8192 {
+            assert_eq!(shares["base_left"], json!(count.len()));
+        }
+    }
+    let page = records.series(0, &origin, END, &Pages { from: 2048, limit: 2 }).unwrap().unwrap();
+    assert_eq!((&page["rows"][0], &page["rows"][1]), (&rows[1], &rows[2]));
+    assert_eq!(page["next_from"], 6144);
+
+    // Visits: the counts, and everybody's descendants through both parents.
+    for from in VISITS {
+        let (then_awake, then_dormant) = &seen[&from].0;
+        let then: BTreeSet<u64> = then_awake | then_dormant;
+        let now: BTreeSet<u64> = awake | dormant;
+        let asked: Vec<u64> = births.iter().step_by(births.len() / 15).map(|b| b[0]).collect();
+        let since = records.since(0, &origin, &w, from, &asked, &Stop::default()).unwrap().unwrap();
+        let born = births.iter().filter(|b| b[3] > from && b[1] != 0).count();
+        let died: Vec<_> = deaths.iter().filter(|d| d[1] > from).collect();
+        assert_eq!((&since["born"], &since["died"]), (&json!(born), &json!(died.len())));
+        assert_eq!((&since["then"]["total"], &since["now"]["total"]), (&json!(then.len()), &json!(now.len())));
+        assert_eq!(then.len() + born - died.len(), now.len());
+        assert_eq!(since["then"]["row_tick"], from / 2048 * 2048);
+        let causes: u64 = since["causes"].as_array().unwrap().iter().map(|c| c["count"].as_u64().unwrap()).sum();
+        assert_eq!(causes, died.len() as u64);
+        let family = |id: u64, of: &BTreeSet<u64>| {
+            let mut all = BTreeSet::from([id]);
+            for [child, a, b, _] in &births {
+                if all.contains(a) || all.contains(b) {
+                    all.insert(*child);
+                }
+            }
+            all.remove(&id);
+            all.intersection(of).count()
+        };
+        let mut left = 0;
+        let mut counts = BTreeMap::new();
+        // Everybody at an early visit, some of a later one.
+        let step = then.len().div_ceil(200);
+        for &id in then.iter().step_by(step) {
+            let n = family(id, &now);
+            left += usize::from(n > 0 || now.contains(&id));
+            counts.insert(id, n);
+        }
+        if step == 1 {
+            assert_eq!(since["survivors"]["left"], json!(left), "tick {from}");
+            let mut lines: Vec<(u64, usize)> =
+                counts.iter().map(|(&id, &n)| (id, n)).filter(|&(id, n)| n > 0 || now.contains(&id)).collect();
+            lines.sort_by_key(|&(id, n)| (std::cmp::Reverse(n), id));
+            let lines: Vec<Value> = lines
+                .into_iter()
+                .map(|(id, n)| json!({"id": id, "itself": now.contains(&id), "now": n}))
+                .collect();
+            assert_eq!(since["survivors"]["lines"], json!(lines));
+        }
+        for line in since["survivors"]["lines"].as_array().unwrap() {
+            if let Some(&n) = counts.get(&line["id"].as_u64().unwrap()) {
+                assert_eq!(line["now"], n);
+            }
+        }
+        let followed = since["followed"].as_array().unwrap();
+        assert_eq!(followed.len(), asked.len());
+        for (entry, &id) in followed.iter().zip(&asked) {
+            let count = &entry["descendants"];
+            assert_eq!(count["living"], json!(family(id, awake)));
+            assert_eq!(count["dormant"], json!(family(id, dormant)));
+            let state = |awake: &BTreeSet<u64>, dormant: &BTreeSet<u64>| {
+                match (awake.contains(&id), dormant.contains(&id)) {
+                    (true, _) => "awake",
+                    (_, true) => "dormant",
+                    _ => "dead",
+                }
+            };
+            assert_eq!(entry["state"], state(awake, dormant));
+            let born = births[births.binary_search_by_key(&id, |b| b[0]).unwrap()][3];
+            let moved = born <= from && state(then_awake, then_dormant) != state(awake, dormant);
+            assert!(!moved || entry["changed"] == true, "{entry}");
+            assert!(from < END || entry["changed"] == false, "{entry}");
+        }
+    }
+    let ahead = records.since(0, &origin, &w, END + 1, &[], &Stop::default()).unwrap();
+    assert_eq!(ahead.unwrap_err().why, Why::tick_ahead);
+    recorder.finish(PATIENCE);
+}
+
+// ------------------------------------------------------------------ the people log
+
+fn author(n: u8) -> Author {
+    Author::of(&format!("{n:02x}").repeat(32)).unwrap()
+}
+
+fn words(name: &str, text: &str) -> Option<Words> {
+    Words::new(name, text, "").unwrap()
+}
+
+/// What was stored, or the refusal.
+fn told<T>(answer: anyhow::Result<Result<T, Refusal>>) -> Result<T, Why> {
+    answer.unwrap().map_err(|r| r.why)
+}
+
+fn finished(from: u64) -> Answer {
+    Answer {
+        answer: "water_carried_it".into(),
+        from_tick: Some(from),
+        to_tick: None,
+        words: None,
+    }
+}
+
+fn from_the_newest() -> people::Pages {
+    people::Pages {
+        before: people::FROM_THE_NEWEST,
+        limit: 200,
+        kinds: vec![],
+        world_key: None,
+    }
+}
+
+/// scripts/check_log.py says what it found, unless there is no python here.
+fn check_log(args: &[&str]) -> Option<(bool, String)> {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/check_log.py");
+    let out = Command::new("python3").arg(script).args(args).output().ok()?;
+    let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    Some((out.status.success(), said))
+}
+
+#[test]
+fn what_people_add_is_kept_as_they_added_it() {
+    let f = Folder::new("people");
+    let path = f.0.join("w.sqlite");
+    let mut db = History::open(&path).unwrap();
+    let mut w = World::new(SEED).unwrap();
+    db.create(0, "canonical", &w).unwrap();
+    let (recorder, records, _) = take_up(&path, &mut db, true, false);
+    run_on(&mut db, &mut w, Some(&recorder), 3000, 1024);
+    records.reader(0, 3000).unwrap();
+    let digest = db.digest(0, 2048).unwrap();
+    let origin = records.origin(0).unwrap();
+    let view = View::new(w.clone(), 0);
+    let here = |now| Here { world: 0, origin: &origin, now, runs: true, prepared: false };
+    let now = here(&view);
+    let (me, other) = (author(1), author(2));
+    let file = people::path_of(&path);
+    let log = People::open(&file);
+    assert!(!log.is_offline() && file.ends_with("people.sqlite"));
+
+    // Looks: each place once for each visit.
+    let visit = "5b1f0c7e2a9d4438";
+    let first = told(log.look(&now, &me, visit, 951)).unwrap();
+    assert_eq!((first.0, &first.1["visits"]), (true, &json!(1)));
+    let again = told(log.look(&now, &me, visit, 951)).unwrap();
+    assert_eq!((again.0, &again.1["stored"], &again.1["visits"]), (false, &json!(false), &json!(1)));
+    assert_eq!(told(log.look(&now, &other, "0b1f0c7e2a9d4438", 951)).unwrap().1["visits"], 2);
+    assert_eq!(told(log.look(&now, &me, visit, 2562)).unwrap_err(), Why::bad_parameter);
+    assert_eq!(told(log.look(&now, &me, "me", 1)).unwrap_err(), Why::bad_parameter);
+    let looks = told(log.looks(&now)).unwrap();
+    assert_eq!((&looks["visits"][951], &looks["visits"][950]), (&json!(2), &json!(0)));
+    let place = told(log.place_looks(&now, 951)).unwrap();
+    assert!(place["visits"] == 2 && place["last_utc"].is_string());
+    assert_eq!(told(log.place_looks(&now, 950)).unwrap()["last_utc"], Value::Null);
+
+    // A watch: the body anybody gets who repeats the draw, and its way as the engine counted it.
+    let opened = told(log.open_watch(&now, &me, None)).unwrap().1;
+    let (seq, draw) = (opened["seq"].as_u64().unwrap(), &opened["draw"]);
+    let mut ids: Vec<u64> = w.life.organisms.iter().map(|o| o.id).collect();
+    ids.sort_unstable();
+    let value = protocol::draw(seq, 3000, 0, 0);
+    assert_eq!((draw["value"].as_str().unwrap(), &draw["candidates"]), (&*format!("{value:016x}"), &json!(ids.len())));
+    let organism = ids[(value % ids.len() as u64) as usize];
+    assert_eq!((&opened["organism"], &opened["number"]), (&json!(organism), &json!(1)));
+    let crowded = w.life.organisms[0].cell as u64;
+    let there = told(log.open_watch(&now, &me, Some(crowded))).unwrap().1;
+    let of_the_place: Vec<u64> =
+        w.life.organisms.iter().filter(|o| o.cell as u64 == crowded).map(|o| o.id).collect();
+    assert_eq!(there["draw"]["candidates"], of_the_place.len());
+    assert!(of_the_place.contains(&there["organism"].as_u64().unwrap()));
+    let paused = Here { runs: false, ..here(&view) };
+    assert_eq!(told(log.open_watch(&paused, &me, None)).unwrap_err(), Why::world_paused);
+
+    let mut followed = vec![];
+    log.watched.take(&mut followed);
+    assert_eq!(followed.len(), 2);
+    let (mut own, mut died) = (0.0, None);
+    while w.tick < 3400 {
+        let next = w.tick + 1;
+        run_on(&mut db, &mut w, Some(&recorder), next, 1024);
+        followed.iter_mut().for_each(|f| f.observe(&w));
+        match w.life.organisms.iter().find(|o| o.id == organism) {
+            Some(o) if (3101..=3356).contains(&w.tick) => own += o.active_speed_ms / 32.0,
+            Some(_) => {}
+            None => died = died.or(Some(w.tick)),
+        }
+    }
+    followed.iter_mut().for_each(|f| assert!(f.hand_over(3400) || died.is_some()));
+    let later = View::new(w.clone(), 0);
+    let find = |key: &str| (key == origin.key).then_some((0, &later));
+    let answer = |who: &Author, seq: u64, a: &Answer| told(log.answer_watch(who, seq, a, &records, find));
+    assert_eq!(answer(&other, seq, &finished(3100)).unwrap_err(), Why::not_your_watch);
+    assert_eq!(answer(&me, 1, &finished(3100)).unwrap_err(), Why::no_such_entry);
+    assert_eq!(answer(&me, 99, &finished(3100)).unwrap_err(), Why::no_such_entry);
+    for from in [2999, 3000 + watch::BEGIN + 1, 3200] {
+        // Before the draw, later than a watch may begin, and with an end that is still ahead.
+        assert_eq!(answer(&me, seq, &finished(from)).unwrap_err(), Why::bad_parameter, "{from}");
+    }
+    let dead = Answer { answer: "died".into(), to_tick: Some(3110), ..finished(3100) };
+    if died.is_none() {
+        assert_eq!(answer(&me, seq, &dead).unwrap_err(), Why::bad_parameter);
+        let said = answer(&me, seq, &finished(3100)).unwrap().1;
+        assert!((said["measured"]["own_mm"].as_f64().unwrap() - 1000.0 * own).abs() < 0.006);
+        assert_eq!(said["disagree"], own >= 0.001);
+        assert_eq!((&said["to_tick"], &said["counts"]["water_carried_it"]), (&json!(3356), &json!(1)));
+        assert_eq!(answer(&me, seq, &finished(3100)).unwrap_err(), Why::already_answered);
+    }
+    let left = Answer { answer: "not_finished".into(), to_tick: Some(3007), ..finished(3000) };
+    let left = answer(&me, there["seq"].as_u64().unwrap(), &left).unwrap().1;
+    assert_eq!((&left["measured"], &left["counts"]["not_finished"]), (&Value::Null, &json!(1)));
+    let counted = told(log.watches(&now, 30)).unwrap();
+    assert_eq!((&counted["counts"], &counted["days"][0]["counts"]), (&left["counts"], &left["counts"]));
+
+    // Specimens: the genes of the body, and a digest that anybody can compute again.
+    let now = here(&later);
+    let kept = later.life.organisms.iter().find(|o| o.genome.loci.len() > 1).unwrap();
+    let keep = |who: &Author, id: u64, words: Option<&Words>| told(log.keep(&now, who, id, words, &records));
+    let fan = words("Grey fan", "Six parts in a ring.");
+    let said = keep(&me, kept.id, fan.as_ref()).unwrap().1;
+    assert_eq!((&said["number"], &said["genes_match"]), (&json!(1), &json!(true)));
+    assert_eq!((&said["words"]["state"], &said["words"]["name"]), (&json!("waiting"), &json!("Grey fan")));
+    let twice = log.keep(&now, &other, kept.id, None, &records).unwrap().unwrap_err();
+    assert_eq!((twice.why, &twice.json()["error"]["values"]["number"]), (Why::already_kept, &json!(1)));
+    let gone = numbers::<1>(&record::path_of(&path), "SELECT id FROM deaths ORDER BY id")[0][0];
+    assert_eq!(keep(&me, gone, None).unwrap_err(), Why::died_before_keep);
+    assert_eq!(keep(&me, 999_999_999, None).unwrap_err(), Why::not_on_record);
+    if let Some(s) = later.life.spores.first() {
+        assert_eq!(keep(&other, s.id, None).unwrap().1["state"], "dormant");
+        assert_eq!(serde_json::from_str::<Value>(&told(log.specimen(2, None)).unwrap()).unwrap()["body"], Value::Null);
+    }
+    let download: Value = serde_json::from_str(&told(log.specimen(1, None)).unwrap()).unwrap();
+    assert_eq!(download["words"], json!({"state": "waiting", "name": null, "text": null, "signed": null}));
+    let mut hashed = download.clone();
+    for key in ["number", "seq", "utc", "digest", "words"] {
+        assert!(hashed.as_object_mut().unwrap().remove(key).is_some());
+    }
+    assert_eq!(download["digest"], blake3::hash(hashed.to_string().as_bytes()).to_hex().as_str());
+    assert_eq!(download["genome_hash"], format!("{:016x}", kept.genome_hash()));
+    let loci = download["genome"]["loci"].as_array().unwrap();
+    assert_eq!(loci.len(), kept.genome.loci.len());
+    for (told, own) in loci.iter().zip(&kept.genome.loci) {
+        assert_eq!((&told["weights"], &told["neural_cis"]), (&json!(own.weights), &json!(own.neural_cis)));
+        assert_eq!((&told["innovation"], &told["neural_flip_mask"]), (&json!(own.innovation), &json!(own.neural_flip_mask)));
+    }
+    assert_eq!(told(log.specimen(77, None)).unwrap_err(), Why::no_such_specimen);
+
+    // Words: the writer sees them at once, the others when the owner has read them.
+    let note = |who: &Author, text: &str, about: Option<u64>| {
+        let note = Note { tick: None, cell: Some(3), organism: Some(kept.id), about_seq: about, words: words("", text) };
+        told(log.note(&now, who, &note, &records))
+    };
+    assert_eq!(note(&me, "x", Some(999)).unwrap_err(), Why::no_such_entry);
+    let secret = "eleven of them, all pale";
+    let about = note(&me, secret, Some(1)).unwrap().1["seq"].as_u64().unwrap();
+    let text = |who: Option<&Author>| told(log.entry(about, who)).unwrap()["entry"]["words"]["text"].clone();
+    assert_eq!((text(Some(&me)), text(Some(&other)), text(None)), (json!(secret), Value::Null, Value::Null));
+    assert_eq!(told(log.waiting(record::ID_MAX, 50)).unwrap()["items"][0]["words"]["text"], secret);
+    assert_eq!(told(log.decide(about, "show")).unwrap()["state"], "shown");
+    assert_eq!((text(Some(&other)), text(None)), (json!(secret), json!(secret)));
+    assert_eq!(told(log.decide(about, "hide")).unwrap()["state"], "hidden");
+    assert_eq!((text(Some(&me)), text(None)), (Value::Null, Value::Null));
+    assert_eq!(told(log.decide(1, "show")).unwrap_err(), Why::no_such_entry);
+    let holds = |log: &People| told(log.check(&Stop::default())).unwrap();
+    assert_eq!(holds(&log)["holds"], true);
+
+    // The log by pages is the log, and looks are counted by day.
+    let all = told(log.log(&from_the_newest(), None)).unwrap();
+    assert_eq!((&all["look_days"][0]["looks"], &all["look_days"][0]["places"]), (&json!(2), &json!(1)));
+    let (mut before, mut seqs) = (people::FROM_THE_NEWEST, vec![]);
+    loop {
+        let page = told(log.log(&people::Pages { before, limit: 2, ..from_the_newest() }, None)).unwrap();
+        seqs.extend(page["entries"].as_array().unwrap().iter().map(|e| e["seq"].clone()));
+        let Some(next) = page["next_before"].as_u64() else { break };
+        before = next;
+    }
+    assert_eq!(json!(seqs), json!(all["entries"].as_array().unwrap().iter().map(|e| &e["seq"]).collect::<Vec<_>>()));
+    let looks = people::Pages { kinds: vec!["look".into()], ..from_the_newest() };
+    assert_eq!(told(log.log(&looks, None)).unwrap()["entries"].as_array().unwrap().len(), 2);
+    let odd = people::Pages { kinds: vec!["song".into()], ..from_the_newest() };
+    assert_eq!(told(log.log(&odd, None)).unwrap_err(), Why::bad_parameter);
+
+    // What a browser wrote, and nothing of another one. Nobody is told who wrote an entry.
+    let mine = told(log.mine(&me)).unwrap();
+    let entries = mine["entries"].as_array().unwrap();
+    assert!(entries.len() > 4 && entries.iter().all(|e| e["mine"] == true && e.get("author").is_none()));
+    assert_eq!(told(log.mine(&author(9))).unwrap()["entries"], json!([]));
+    let stored = |text: &str| {
+        let files = ["people.sqlite", "people.sqlite-wal"].map(|n| std::fs::read(f.0.join(n)).unwrap_or_default());
+        files.iter().any(|b| b.windows(text.len()).any(|w| w == text.as_bytes()))
+    };
+    // The key itself is not stored, only its hash. Deleted words leave the file.
+    assert!(stored(secret) && !stored(&"01".repeat(32)));
+    assert_eq!(told(log.delete_words(&me)).unwrap()["deleted"], 2);
+    assert!(!stored(secret) && !stored("Six parts"));
+    let state = told(log.entry(about, Some(&me))).unwrap()["entry"]["words"]["state"].clone();
+    assert_eq!(state, "deleted");
+    assert_eq!(told(log.decide(about, "show")).unwrap_err(), Why::bad_parameter);
+    drop(log);
+    assert_eq!(holds(&People::open(&file))["holds"], true);
+    // The history does not know of any of this.
+    assert_eq!(db.digest(0, 2048).unwrap(), digest);
+
+    // Whatever is changed in a stored log, the check names the entry.
+    let record = record::path_of(&path);
+    match check_log(&[file.to_str().unwrap(), "--record", record.to_str().unwrap()]) {
+        Some((ok, said)) => assert!(ok && said.contains("The log holds."), "{said}"),
+        None => eprintln!("skipped: scripts/check_log.py needs python3"),
+    }
+    let changes = [
+        ("UPDATE entry SET body=replace(body,'\"number\":1','\"number\":2') WHERE seq=3", 3),
+        ("UPDATE entry SET utc='2026-01-01T00:00:00Z' WHERE seq=2", 2),
+        ("UPDATE entry SET cell=cell+1 WHERE seq=1", 1),
+        ("UPDATE entry SET author=zeroblob(32) WHERE seq=5", 5),
+        ("DELETE FROM entry WHERE seq=4", 5),
+        ("UPDATE entry SET hash=zeroblob(32) WHERE seq=2", 2),
+    ];
+    for (n, (sql, seq)) in changes.iter().enumerate() {
+        let changed = f.0.join(format!("changed{n}.sqlite"));
+        std::fs::copy(&file, &changed).unwrap();
+        let raw = rusqlite::Connection::open(&changed).unwrap();
+        assert!(raw.execute(sql, []).is_err(), "the log lets itself be changed");
+        raw.execute_batch("DROP TRIGGER entry_is_not_changed; DROP TRIGGER entry_is_not_removed;").unwrap();
+        assert_eq!(raw.execute(sql, []).unwrap(), 1, "{sql}");
+        drop(raw);
+        let found = holds(&People::open(&changed));
+        assert_eq!((&found["holds"], &found["first_bad_seq"]), (&json!(false), &json!(seq)), "{sql}");
+        if let Some((ok, said)) = check_log(&[changed.to_str().unwrap()]) {
+            let named = said.lines().find(|l| l.starts_with("entry ")).unwrap_or("");
+            assert!(!ok && named.starts_with(&format!("entry {seq}:")), "{sql}: {said}");
+        }
+    }
+    recorder.finish(PATIENCE);
+}
+
+#[test]
+fn the_log_takes_so_much_and_no_more() {
+    let f = Folder::new("limits");
+    let path = f.0.join("w.sqlite");
+    let mut db = History::open(&path).unwrap();
+    let mut w = World::new(SEED).unwrap();
+    db.create(0, "canonical", &w).unwrap();
+    let (recorder, records, _) = take_up(&path, &mut db, true, false);
+    run_on(&mut db, &mut w, Some(&recorder), 1500, 1024);
+    let origin = records.origin(0).unwrap();
+    let view = View::new(w, 0);
+    let here = Here { world: 0, origin: &origin, now: &view, runs: true, prepared: false };
+    let file = people::path_of(&path);
+    // Each opening forgets the entries of the last minute, as a restart does.
+    let open = || People::open(&file);
+    let (me, other) = (author(1), author(2));
+
+    let log = open();
+    let watch = |log: &People, who: &Author| told(log.open_watch(&here, who, None)).map(|w| w.1["seq"].as_u64().unwrap());
+    // As many bodies at once as the simulation follows; then one has to end first.
+    for _ in 0..watch::MOST {
+        watch(&log, &me).unwrap();
+    }
+    assert_eq!(watch(&log, &me).unwrap_err(), Why::try_again);
+    let mut followed = vec![];
+    log.watched.take(&mut followed);
+    followed.iter().for_each(|f| f.end());
+    for _ in watch::MOST..40 {
+        watch(&log, &me).unwrap();
+    }
+    assert_eq!(watch(&log, &me).unwrap_err(), Why::limit_watches);
+    let last = watch(&log, &other).unwrap();
+    // The answer to an open watch is taken whatever the limit says.
+    let view_of = |key: &str| (key == origin.key).then_some((0, &view));
+    let left = Answer { answer: "not_finished".into(), from_tick: None, to_tick: None, words: None };
+    assert!(told(log.answer_watch(&me, 1, &left, &records, view_of)).is_ok());
+    assert_eq!(told(log.answer_watch(&me, last, &left, &records, view_of)).unwrap_err(), Why::not_your_watch);
+
+    let log = open();
+    let ids: Vec<u64> = view.life.organisms.iter().map(|o| o.id).collect();
+    for id in &ids[..20] {
+        told(log.keep(&here, &me, *id, None, &records)).unwrap();
+    }
+    assert_eq!(told(log.keep(&here, &me, ids[20], None, &records)).unwrap_err(), Why::limit_specimens);
+    told(log.keep(&here, &other, ids[20], None, &records)).unwrap();
+    let note = |who: &Author| {
+        let note = Note { tick: Some(3), cell: None, organism: None, about_seq: None, words: words("", "x") };
+        told(log.note(&here, who, &note, &records))
+    };
+    for _ in 0..20 {
+        note(&me).unwrap();
+    }
+    assert_eq!(note(&me).unwrap_err(), Why::limit_notes);
+    for _ in 41..60 {
+        note(&other).unwrap();
+    }
+    // Sixty in a minute from all browsers together.
+    let look = |log: &People| told(log.look(&here, &author(3), "5b1f0c7e2a9d4438", 7));
+    assert_eq!(look(&log).unwrap_err(), Why::log_busy);
+    assert_eq!(told(log.place_looks(&here, 7)).unwrap()["visits"], 0);
+    let log = open();
+    // The refused look was not remembered as seen.
+    assert_eq!(look(&log).unwrap().1["stored"], true);
+
+    // Watches opened long ago and never answered count as not finished.
+    let raw = rusqlite::Connection::open(&file).unwrap();
+    let counts = |log: &People| told(log.watches(&here, 366)).unwrap();
+    assert_eq!(counts(&log)["counts"]["not_finished"], 1);
+    raw.execute(
+        "INSERT INTO entry SELECT (SELECT MAX(seq)+1 FROM entry),'2026-01-02T03:04:05Z',kind,world_key,tick,cell,organism,body,NULL,author,prev,hash
+         FROM entry WHERE seq=2",
+        [],
+    )
+    .unwrap();
+    let now = counts(&log);
+    assert_eq!(now["counts"]["not_finished"], 2);
+    let days: Vec<&Value> = now["days"].as_array().unwrap().iter().map(|d| &d["counts"]["not_finished"]).collect();
+    assert_eq!(days, [&json!(1), &json!(1)]);
+    assert_eq!(told(log.watches(&here, 1)).unwrap()["days"].as_array().unwrap().len(), 1);
+
+    // Without its file the log says so and keeps nothing.
+    let nowhere = People::open(&f.0.join("no/such/folder.sqlite"));
+    assert!(nowhere.is_offline());
+    assert!(nowhere.look(&here, &me, "5b1f0c7e2a9d4438", 7).is_err() && nowhere.looks(&here).is_err());
+    recorder.finish(PATIENCE);
+}
+
+#[test]
+fn the_lines_of_specimens_are_counted_at_each_copy() {
+    const EVERY: u64 = 1024;
+    let f = Folder::new("collection");
+    let path = f.0.join("w.sqlite");
+    let mut db = History::open(&path).unwrap();
+    let mut w = World::new(SEED).unwrap();
+    db.create(0, "canonical", &w).unwrap();
+    let (recorder, records, _) = take_up(&path, &mut db, true, false);
+    let origin = records.origin(0).unwrap();
+    let log = People::open(&people::path_of(&path));
+    let halt = Arc::<AtomicBool>::default();
+    let card = |line_ended: bool| {
+        let ask = Collection { before: record::ID_MAX, limit: 48, line_ended, world_key: Some(origin.key.clone()) };
+        told(log.specimens(&ask, None, &[origin.key.clone()])).unwrap()
+    };
+    let mut seen = BTreeSet::new();
+    std::thread::scope(|threads| {
+        threads.spawn(|| log.follow_lines(&records, &Stop::on(&halt)));
+        for round in 1..=11 {
+            run_on(&mut db, &mut w, Some(&recorder), round * EVERY, EVERY);
+            // Some of these are kept while the count of this copy is still going on.
+            let items = || card(false)["items"].as_array().unwrap().clone();
+            let before: Vec<Value> = items();
+            wait_until("the count of a copy", || {
+                items().iter().all(|i| {
+                    let kept_later = i["tick"] == w.tick && !before.contains(i);
+                    let status = &i["status"];
+                    kept_later || status["line_ended"] == true || status["at_tick"] == w.tick
+                })
+            });
+            let births = numbers::<3>(&record::path_of(&path), "SELECT id,first_parent,second_parent FROM births ORDER BY id");
+            for item in items() {
+                let (id, status) = (item["organism"].as_u64().unwrap(), &item["status"]);
+                let mut family = BTreeSet::from([id]);
+                for [child, a, b] in &births {
+                    if family.contains(a) || family.contains(b) {
+                        family.insert(*child);
+                    }
+                }
+                family.remove(&id);
+                let awake: BTreeSet<u64> = w.life.organisms.iter().map(|o| o.id).collect();
+                let dormant: BTreeSet<u64> = w.life.spores.iter().map(|s| s.id).collect();
+                let (living, resting) = (family.intersection(&awake).count(), family.intersection(&dormant).count());
+                let state = if awake.contains(&id) { "awake" } else if dormant.contains(&id) { "dormant" } else { "dead" };
+                let ended = state == "dead" && living + resting == 0;
+                assert_eq!((&status["living"], &status["dormant"]), (&json!(living), &json!(resting)), "{item}");
+                assert_eq!((&status["state"], &status["line_ended"]), (&json!(state), &json!(ended)), "{item}");
+                seen.insert((state, ended, living > 0));
+            }
+            // Five more: children with little energy, whose lines may end.
+            let view = View::new(w.clone(), 0);
+            let here = Here { world: 0, origin: &origin, now: &view, runs: true, prepared: false };
+            let mut poor: Vec<_> = view.life.organisms.iter().collect();
+            poor.sort_by_key(|o| (std::cmp::Reverse(o.birth_tick / 64), o.atp_uj, o.id));
+            for o in &poor[..5] {
+                let _ = log.keep(&here, &author(round as u8), o.id, None, &records).unwrap();
+            }
+        }
+        halt.store(true, std::sync::atomic::Ordering::Release);
+    });
+    let (all, ended) = (card(false), card(true));
+    assert!(all["total"].as_u64() > ended["total"].as_u64() && ended["total"].as_u64() > Some(0), "{seen:?}");
+    assert!(ended["items"].as_array().unwrap().iter().all(|i| i["status"]["line_ended"] == true));
+    assert!(seen.contains(&("dead", false, true)) && seen.contains(&("dead", true, false)), "{seen:?}");
+    recorder.finish(PATIENCE);
+}
+
+#[test]
+fn what_people_did_to_a_copy_is_an_event() {
+    let f = Folder::new("events");
+    let path = f.0.join("w.sqlite");
+    let mut db = History::open(&path).unwrap();
+    let mut w = World::new(SEED).unwrap();
+    w.geo.trigger_impact(1);
+    w.geo.solar_factor *= 0.75;
+    db.create(0, "copy", &w).unwrap();
+    let (recorder, records, _) = take_up(&path, &mut db, true, false);
+    run_on(&mut db, &mut w, Some(&recorder), 200, 128);
+    let probe = Change { tick: 0, kind: PhysicalProbeKind::ThermalPulse, cell: 17, magnitude: 1.0 };
+    db.change(0, &mut w, probe).unwrap();
+    let origin = records.origin(0).unwrap();
+    let series = records.series(0, &origin, 200, &Pages { from: 0, limit: 1 }).unwrap().unwrap();
+    let events = series["events"].as_array().unwrap();
+    let named: Vec<_> = events.iter().map(|e| (e["tick"].as_u64().unwrap(), e["kind"].as_str().unwrap())).collect();
+    assert_eq!(named, [(0, "less_light"), (1, "impact"), (200, "field_probe")]);
+    assert!(events.iter().all(|e| e["by_people"] == true));
+    assert!(events[1]["cell"].is_u64() && events[0]["cell"].is_null());
+    recorder.finish(PATIENCE);
+}
+
 #[test]
 fn a_cell_from_a_vent_ends_the_line_of_its_descendants() {
     let f = Folder::new("vent");
@@ -553,16 +1160,17 @@ fn a_record_that_missed_ticks_completes_itself() {
         }
         record::path_of(&path)
     };
-    let whole = make("whole", &[(1700, true)]);
+    let whole = make("whole", &[(2300, true)]);
+    assert_eq!(table(&whole, "SELECT tick FROM series"), ["Integer(0)|", "Integer(2048)|"]);
     // Stopped and started again, once with ticks and copies in between that nobody recorded.
-    same_record(&whole, &make("restarted", &[(700, true), (1700, true)]));
-    let holes = make("holes", &[(300, true), (1100, false), (1700, true)]);
+    same_record(&whole, &make("restarted", &[(700, true), (2300, true)]));
+    let holes = make("holes", &[(300, true), (2100, false), (2300, true)]);
     same_record(&whole, &holes);
     let world = "SELECT head,deaths_from,hole_from,hole_to,births,births_two,founders,start_count FROM world";
     assert_eq!(table(&whole, world), table(&holes, world));
 
     // So does a history from before there was a record: its ticks are few enough to compute again.
-    let old = make("old", &[(1500, false), (1700, true)]);
+    let old = make("old", &[(2100, false), (2300, true)]);
     same_record(&whole, &old);
     assert_eq!(table(&whole, world), table(&old, world));
 }
@@ -1136,31 +1744,118 @@ fn the_answers_of_a_running_server_fit_the_contract() {
     assert!(values["started_utc"].as_str().unwrap().ends_with('Z') && values["date"].is_string());
     assert_eq!(server.get(&format!("/api/fate/0/1?world_key={key}")).0, 200);
 
-    // The checks of the browser client, run by node on what this server answers.
+    let status = server.get("/api/status/0").1;
+    let sum = |keys: &[&str]| keys.iter().map(|k| status[*k].as_u64().unwrap()).sum::<u64>();
+    assert_eq!(status["world_key"], key);
+    assert_eq!(sum(&["founders", "births", "vent_cells"]), sum(&["living", "dormant", "deaths"]));
+    assert_eq!((&status["kind"], &status["state"]), (&json!("main"), &json!("running")));
+    assert_eq!((&status["newest_copy_tick"], &status["next_copy_tick"]), (&json!(4096), &json!(8192)));
+    assert_eq!(status["ticks_per_s"], Value::Null);
+    let paused = server.get("/api/status/999").1;
+    assert_eq!((&paused["kind"], &paused["state"]), (&json!("prepared"), &json!("paused")));
+    assert_eq!((&paused["founders"], &paused["ticks_per_s"]), (&Value::Null, &json!(0.0)));
+    let prepared = server.get("/api/prepared").1;
+    assert_eq!(prepared["open_world"], 999);
+    let early = prepared["items"].as_array().unwrap().iter().find(|i| i["name"] == "early").unwrap();
+    assert_eq!((&early["state"], &early["missing"]), (&json!("open"), &Value::Null));
+    assert_eq!(bad("/api/series/999"), is(404, "not_recorded"));
+    assert_eq!(bad("/api/series/0?from=999999999"), is(400, "tick_ahead"));
+    assert_eq!(bad("/api/shares/0?limit=0"), is(400, "bad_parameter"));
+    assert_eq!(bad("/api/since/0?tick=1024"), is(400, "bad_parameter"));
+    assert_eq!(bad(&format!("/api/since/0?world_key={key}")), is(400, "bad_parameter"));
+    let many = vec!["1"; 17].join(",");
+    assert_eq!(bad(&format!("/api/since/0?tick=0&world_key={key}&ids={many}")), is(400, "bad_parameter"));
+    assert_eq!(bad(&format!("/api/since/0?tick=99999999&world_key={key}")), is(400, "tick_ahead"));
+
+    check_with_the_browser(&server, &[]);
+}
+
+/// The checks of the browser client, run by node on what this server answers.
+fn check_with_the_browser(server: &Server, args: &[&str]) {
     let node = Command::new("node").arg("--version").output();
-    let version = node.map_or(String::new(), |o| {
-        String::from_utf8_lossy(&o.stdout).into_owned()
-    });
-    let major: u32 = version
-        .trim_start_matches('v')
-        .split('.')
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap_or(0);
-    if major < 22 {
+    let version = node.map_or(String::new(), |o| String::from_utf8_lossy(&o.stdout).into_owned());
+    let major = version.trim_start_matches('v').split('.').next().and_then(|v| v.parse::<u32>().ok());
+    if major.unwrap_or(0) < 22 {
         eprintln!("skipped: the contract check needs node 22 or newer, found {version:?}");
         return;
     }
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/answers.mjs");
     let out = Command::new("node")
         .args(["--experimental-strip-types", "--no-warnings"])
-        .arg(script)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/answers.mjs"))
         .arg(format!("http://{}", server.address))
+        .args(args)
         .output()
         .unwrap();
-    let said =
-        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{said}");
     println!("{said}");
+}
+
+#[test]
+fn the_log_of_a_running_server_fits_the_contract() {
+    let f = Folder::new("log");
+    write_checkpoint(&f.0);
+    let (db, dir) = (f.path("w.sqlite"), f.path(""));
+    let mut w = World::new(SEED).unwrap();
+    let mut history = History::open(Path::new(&db)).unwrap();
+    history.create(0, "canonical", &w).unwrap();
+    run_on(&mut history, &mut w, None, 2048, 1024);
+    drop(history);
+    let args = ["--db", &db, "--checkpoints", &dir, "--ticks-per-second", "160"];
+    let server = Server::start(&args, Some("owner"));
+    assert_eq!(server.send("POST", "/api/qa/activate/early", &[], &Value::Null).0, 200);
+    assert_eq!(server.get("/api/status/0").1["log"], "open");
+    let world_key = server.get("/api/status/0").1["world_key"].clone();
+    let key = ("X-Genesis-Key", &*"0a".repeat(32));
+    let look = json!({"world": 0, "world_key": world_key, "visit": "00112233445566aa", "cell": 5});
+    let post = |target: &str, headers: &[(&str, &str)], body: &Value| {
+        let answer = server.send("POST", target, headers, body);
+        let (status, key) = why(&answer);
+        (status, key.to_string())
+    };
+    let is = |status: u16, key: &str| (status, key.to_string());
+    assert_eq!(post("/api/looks", &[key, ("Origin", "https://elsewhere.test")], &look), is(403, "other_origin"));
+    assert_eq!(post("/api/looks", &[], &look), is(400, "bad_parameter"));
+    assert_eq!(post("/api/looks", &[("X-Genesis-Key", "0a")], &look), is(400, "bad_parameter"));
+    let mut long = look.clone();
+    long["visit"] = "0".repeat(4096).into();
+    let answer = server.send("POST", "/api/looks", &[key], &long);
+    assert_eq!((why(&answer), &answer.1["error"]["values"]["bytes"]), ((413, "too_large"), &json!(4096)));
+    for (body, refusal) in [
+        (json!({"world": 7, "world_key": "0123456789abcdef", "visit": "00112233445566aa", "cell": 5}), is(404, "unknown_world")),
+        (json!({"world": 0, "world_key": "0123456789abcdef", "visit": "00112233445566aa", "cell": 5}), is(409, "world_restarted")),
+        (json!({"world": 0, "visit": "00112233445566aa", "cell": 5}), is(400, "bad_parameter")),
+        (json!({"world": 0, "world_key": world_key, "visit": "00112233445566aa", "cell": -5}), is(400, "bad_parameter")),
+    ] {
+        assert_eq!(post("/api/looks", &[key], &body), refusal, "{body}");
+    }
+    let prepared = server.get("/api/status/999").1["world_key"].clone();
+    let there = json!({"world": 999, "world_key": prepared, "visit": "00112233445566aa", "cell": 5});
+    assert_eq!(post("/api/looks", &[key], &there), is(404, "not_recorded"));
+    assert_eq!(post("/api/watches", &[key], &json!({"world": 999, "world_key": prepared, "cell": null})), is(409, "world_paused"));
+    assert_eq!(why(&server.get("/api/owner/waiting")), (401, "owner_only"));
+    assert_eq!(post("/api/owner/words", &[key], &json!({"seq": 1, "action": "show"})), is(401, "owner_only"));
+    assert_eq!(server.get("/api/log").1["entries"], json!([]));
+    check_with_the_browser(&server, &["0", "write", "owner"]);
+    // The whole of it, checked from outside while the server runs.
+    let record = record::path_of(Path::new(&db));
+    if let Some((ok, said)) = check_log(&[&f.path("people.sqlite"), "--record", record.to_str().unwrap()]) {
+        assert!(ok, "{said}");
+    }
+    drop(server);
+
+    // It goes on after a restart, and without its file the server runs and says that there is no log.
+    let before = numbers::<1>(&f.0.join("people.sqlite"), "SELECT seq FROM entry").len() as u64;
+    let server = Server::start(&args, Some("owner"));
+    let answer = server.send("POST", "/api/looks", &[key], &look);
+    assert_eq!((answer.0, &answer.1["stored"]), (201, &json!(true)));
+    assert_eq!(server.send("POST", "/api/looks", &[key], &look).0, 200);
+    let log = server.get("/api/log").1;
+    assert_eq!(log["total"], before + 1);
+    drop(server);
+    let nowhere = f.path("no/such/people.sqlite");
+    let server = Server::start(&[&args[..], &["--people", &nowhere]].concat(), None);
+    assert_eq!(server.get("/api/status/0").1["log"], "offline");
+    assert_eq!(why(&server.get("/api/log")), (503, "log_offline"));
+    assert_eq!(why(&server.send("POST", "/api/looks", &[key], &look)), (503, "log_offline"));
 }

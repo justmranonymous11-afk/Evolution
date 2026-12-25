@@ -10,6 +10,7 @@ use crate::{
     history::{self, History},
     jobs::{self, Stop},
     refusal::{Refusal, Why},
+    series::{self, Census},
 };
 use anyhow::{ensure, Context, Result};
 use protocol::DeathCause;
@@ -34,19 +35,25 @@ const COUNT_TICKS: u64 = 2048;
 const KEPT_COUNTS: usize = 4096;
 /// Longest time a reader waits for the rows of a tick that is already public.
 const WAIT: Duration = Duration::from_secs(5);
-const FORMAT: i64 = 1;
+const FORMAT: i64 = 2;
+/// Ticks between two looks at who is awake, from which the record learns who woke. Batches end there.
+const AWAKE_TICKS: u64 = 64;
 /// Largest id and tick a table can hold.
 pub const ID_MAX: u64 = i64::MAX as u64;
 
 const TABLES: &str = "
  CREATE TABLE IF NOT EXISTS world(id INTEGER PRIMARY KEY,key TEXT NOT NULL,seed INTEGER NOT NULL,start_digest TEXT NOT NULL,engine_commit TEXT NOT NULL,start_tick INTEGER NOT NULL,started_utc TEXT NOT NULL,start_count INTEGER NOT NULL,founders INTEGER NOT NULL,head INTEGER NOT NULL,deaths_from INTEGER NOT NULL,hole_from INTEGER,hole_to INTEGER,births INTEGER NOT NULL,births_two INTEGER NOT NULL);
- CREATE TABLE IF NOT EXISTS births(world INTEGER NOT NULL,id INTEGER NOT NULL,first_parent INTEGER,second_parent INTEGER,tick INTEGER NOT NULL,generation INTEGER NOT NULL,genes INTEGER NOT NULL,PRIMARY KEY(world,id)) WITHOUT ROWID;
+ CREATE TABLE IF NOT EXISTS births(world INTEGER NOT NULL,id INTEGER NOT NULL,first_parent INTEGER,second_parent INTEGER,tick INTEGER NOT NULL,generation INTEGER NOT NULL,genes INTEGER NOT NULL,root INTEGER NOT NULL,PRIMARY KEY(world,id)) WITHOUT ROWID;
  CREATE INDEX IF NOT EXISTS births_first_parent ON births(world,first_parent);
  CREATE TABLE IF NOT EXISTS deaths(world INTEGER NOT NULL,id INTEGER NOT NULL,tick INTEGER NOT NULL,cause INTEGER NOT NULL,cell INTEGER NOT NULL,PRIMARY KEY(world,id)) WITHOUT ROWID;
  CREATE INDEX IF NOT EXISTS deaths_tick ON deaths(world,tick);
  CREATE TABLE IF NOT EXISTS copies(world INTEGER NOT NULL,tick INTEGER NOT NULL,awake INTEGER NOT NULL,dormant INTEGER NOT NULL,PRIMARY KEY(world,tick)) WITHOUT ROWID;
  CREATE TABLE IF NOT EXISTS bodies(world INTEGER NOT NULL,tick INTEGER NOT NULL,id INTEGER NOT NULL,cell INTEGER NOT NULL,nodes INTEGER NOT NULL,pigment INTEGER NOT NULL,body BLOB NOT NULL,PRIMARY KEY(world,tick,id)) WITHOUT ROWID;
  CREATE TABLE IF NOT EXISTS dormant(world INTEGER NOT NULL,id INTEGER NOT NULL,since INTEGER NOT NULL,cell INTEGER NOT NULL,pigment INTEGER NOT NULL,last_copy INTEGER NOT NULL,PRIMARY KEY(world,id,since)) WITHOUT ROWID;
+ CREATE TABLE IF NOT EXISTS woke(world INTEGER NOT NULL,id INTEGER NOT NULL,tick INTEGER NOT NULL,PRIMARY KEY(world,id,tick)) WITHOUT ROWID;
+ CREATE TABLE IF NOT EXISTS series(world INTEGER NOT NULL,tick INTEGER NOT NULL,living INTEGER NOT NULL,dormant INTEGER NOT NULL,births INTEGER NOT NULL,deaths INTEGER NOT NULL,vent_cells INTEGER NOT NULL,nodes_max INTEGER,nodes_median REAL,temperature_k REAL NOT NULL,sea_level_m REAL NOT NULL,families BLOB NOT NULL,PRIMARY KEY(world,tick)) WITHOUT ROWID;
+ CREATE TABLE IF NOT EXISTS events(world INTEGER NOT NULL,kind TEXT NOT NULL,tick INTEGER NOT NULL,cell INTEGER,by_people INTEGER NOT NULL,PRIMARY KEY(world,kind,tick)) WITHOUT ROWID;
+ CREATE TABLE IF NOT EXISTS tests(world INTEGER NOT NULL,tick INTEGER NOT NULL,score TEXT NOT NULL,PRIMARY KEY(world,tick)) WITHOUT ROWID;
 ";
 
 /// The file of the record that belongs to a history.
@@ -147,13 +154,13 @@ fn long_date(utc: &str) -> String {
 // ------------------------------------------------------------------ rows taken from a world
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Birth {
-    id: u64,
-    first: u64,
-    second: u64,
-    tick: u64,
-    generation: u32,
-    genes: u64,
+pub(crate) struct Birth {
+    pub id: u64,
+    pub first: u64,
+    pub second: u64,
+    pub tick: u64,
+    pub generation: u32,
+    pub genes: u64,
 }
 
 impl Birth {
@@ -201,6 +208,10 @@ pub struct Rows {
     vent_cells: Vec<Organism>,
     /// Vent cells of the world so far, to see when one more has formed.
     formed: u64,
+    /// Ids of everybody awake, every `AWAKE_TICKS`.
+    awake: Vec<(u64, Vec<u64>)>,
+    /// What the rows of the series are counted from.
+    censuses: Vec<Census>,
 }
 
 impl Rows {
@@ -210,6 +221,8 @@ impl Rows {
         self.births.extend(next.births);
         self.deaths.extend(next.deaths);
         self.vent_cells.extend(next.vent_cells);
+        self.awake.extend(next.awake);
+        self.censuses.extend(next.censuses);
     }
 
     pub fn after(w: &World) -> Self {
@@ -220,13 +233,22 @@ impl Rows {
             deaths: vec![],
             vent_cells: vec![],
             formed: w.life.abiogenesis_events,
+            awake: vec![],
+            censuses: vec![],
         }
+    }
+
+    /// The same with a first look at who is awake, for a world that is taken up.
+    pub fn from(w: &World) -> Self {
+        let mut rows = Self::after(w);
+        rows.awake.push((w.tick, awake(w)));
+        rows
     }
 
     /// For a replay: begins at the first state it gets and observes the others.
     pub fn see(rows: &mut Option<Self>, w: &World) {
         match rows {
-            None => *rows = Some(Self::after(w)),
+            None => *rows = Some(Self::from(w)),
             Some(rows) => rows.observe(w),
         }
     }
@@ -253,7 +275,17 @@ impl Rows {
                 .filter(|o| o.birth_tick == w.tick && o.parent == 0);
             self.vent_cells.extend(new.cloned());
         }
+        if w.tick % AWAKE_TICKS == 0 {
+            self.awake.push((w.tick, awake(w)));
+        }
+        if w.tick % series::EVERY == 0 {
+            self.censuses.push(Census::of(w));
+        }
     }
+}
+
+fn awake(w: &World) -> Vec<u64> {
+    w.life.organisms.iter().map(|o| o.id).collect()
 }
 
 /// A part of a body as the engine keeps it, in metres.
@@ -297,6 +329,7 @@ pub struct Bodies {
     awake: Vec<AwakeRow>,
     parts: Vec<RawPart>,
     dormant: Vec<DormantRow>,
+    census: Census,
 }
 
 impl Bodies {
@@ -326,6 +359,7 @@ impl Bodies {
             awake,
             dormant: dormant.collect(),
             parts,
+            census: Census::of(w),
         }
     }
 }
@@ -359,13 +393,6 @@ pub fn body_of(o: &Organism) -> Body {
 /// Hundredths of a millimetre and thousandths, as the answers show them, in as few bytes as they need.
 /// The place of a part is stored from its parent, which makes most numbers small.
 fn write_body(parts: &[RawPart]) -> Vec<u8> {
-    fn put(out: &mut Vec<u8>, mut v: u64) {
-        while v >= 0x80 {
-            out.push(v as u8 | 0x80);
-            v >>= 7;
-        }
-        out.push(v as u8);
-    }
     let origin = parts.first().map_or([0.0; 3], |p| p.at);
     let at: Vec<[i64; 3]> = parts
         .iter()
@@ -409,19 +436,30 @@ fn write_body(parts: &[RawPart]) -> Vec<u8> {
     out
 }
 
-fn read_body(mut raw: &[u8]) -> Result<Body> {
-    fn take(raw: &mut &[u8]) -> Result<u64> {
-        let mut v = 0;
-        for shift in (0..64).step_by(7) {
-            let (&b, rest) = raw.split_first().context("a stored body is cut short")?;
-            *raw = rest;
-            v |= u64::from(b & 0x7f) << shift;
-            if b < 0x80 {
-                return Ok(v);
-            }
-        }
-        anyhow::bail!("a stored body is damaged")
+/// Adds a number to `out`, seven bits to the byte.
+pub(crate) fn put(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push(v as u8 | 0x80);
+        v >>= 7;
     }
+    out.push(v as u8);
+}
+
+/// Takes the next number that `put` wrote.
+pub(crate) fn take(raw: &mut &[u8]) -> Result<u64> {
+    let mut v = 0;
+    for shift in (0..64).step_by(7) {
+        let (&b, rest) = raw.split_first().context("a stored list is cut short")?;
+        *raw = rest;
+        v |= u64::from(b & 0x7f) << shift;
+        if b < 0x80 {
+            return Ok(v);
+        }
+    }
+    anyhow::bail!("a stored list is damaged")
+}
+
+fn read_body(mut raw: &[u8]) -> Result<Body> {
     let mut at: Vec<[i64; 3]> = vec![];
     let mut parts: Vec<Part> = vec![];
     while !raw.is_empty() {
@@ -459,7 +497,7 @@ fn read_body(mut raw: &[u8]) -> Result<Body> {
 
 // ------------------------------------------------------------------ writing
 
-const CAUSES: [(DeathCause, &str); 11] = [
+pub(crate) const CAUSES: [(DeathCause, &str); 11] = [
     (DeathCause::AtpStarvation, "atp_starvation"),
     (DeathCause::Thermal, "thermal"),
     (DeathCause::Hypoxia, "hypoxia"),
@@ -481,41 +519,81 @@ pub fn cause_name(cause: DeathCause) -> &'static str {
 /// The one connection that writes the record.
 pub struct Record {
     db: Connection,
+    /// By world: who was awake at the last look, and its tick.
+    awake: BTreeMap<u32, (u64, Vec<u64>)>,
 }
 
-/// Births that were really added, and how many of them have two parents.
-#[derive(Default)]
-struct Added(u64, u64);
+/// Adds births of one world and counts those that are really new.
+struct Births<'a> {
+    tx: &'a Transaction<'a>,
+    world: u32,
+    /// First tick of the record. Whoever was there then begins a family.
+    start: u64,
+    added: u64,
+    with_two_parents: u64,
+}
 
-fn add_birth(tx: &Transaction, world: u32, b: &Birth, added: &mut Added) -> Result<()> {
-    let known = |id: u64| (id != 0).then_some(id as i64);
-    let new = tx
-        .prepare_cached("INSERT OR IGNORE INTO births VALUES(?1,?2,?3,?4,?5,?6,?7)")?
-        .execute(params![
+impl<'a> Births<'a> {
+    fn of(tx: &'a Transaction<'a>, world: u32) -> Result<Self> {
+        let start = "SELECT start_tick FROM world WHERE id=?1";
+        Ok(Self {
+            tx,
             world,
-            b.id as i64,
-            known(b.first),
-            known(b.second),
-            b.tick as i64,
-            b.generation,
-            b.genes as i64
-        ])?;
-    if new == 1 && b.first != 0 {
-        added.0 += 1;
-        added.1 += u64::from(b.second != 0);
+            start: tx.query_row(start, [world], |r| r.get(0))?,
+            added: 0,
+            with_two_parents: 0,
+        })
     }
-    Ok(())
+
+    /// Parents come before their children, so that the family of a newborn, that of its first parent,
+    /// is one look-up.
+    fn add(&mut self, b: &Birth) -> Result<()> {
+        let known = |id: u64| (id != 0).then_some(id as i64);
+        let root = match known(b.first).filter(|_| b.tick > self.start) {
+            Some(parent) => self
+                .tx
+                .prepare_cached("SELECT root FROM births WHERE world=?1 AND id=?2")?
+                .query_row(params![self.world, parent], |r| r.get(0))
+                .optional()?,
+            None => None,
+        };
+        let new = self
+            .tx
+            .prepare_cached("INSERT OR IGNORE INTO births VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?
+            .execute(params![
+                self.world,
+                b.id as i64,
+                known(b.first),
+                known(b.second),
+                b.tick as i64,
+                b.generation,
+                b.genes as i64,
+                root.unwrap_or(b.id as i64)
+            ])?;
+        if new == 1 && b.first != 0 {
+            self.added += 1;
+            self.with_two_parents += u64::from(b.second != 0);
+        }
+        Ok(())
+    }
+
+    fn end(self) -> Result<()> {
+        if self.added > 0 {
+            let sql = "UPDATE world SET births=births+?2,births_two=births_two+?3 WHERE id=?1";
+            self.tx.prepare_cached(sql)?.execute(params![
+                self.world,
+                self.added,
+                self.with_two_parents
+            ])?;
+        }
+        Ok(())
+    }
 }
 
 /// Births of the history that the record does not have, up to `last_tick`.
-fn import(
-    tx: &Transaction,
-    world: u32,
-    history: &History,
-    last_tick: u64,
-    added: &mut Added,
-) -> Result<()> {
-    let after: i64 = tx.query_row(
+fn import(births: &mut Births, history: &History, last_tick: u64) -> Result<()> {
+    let world = births.world;
+    let after: i64 = births.tx.query_row(
         "SELECT COALESCE(MAX(id),0) FROM births WHERE world=?1 AND tick>(SELECT start_tick FROM world WHERE id=?1)",
         [world],
         |r| r.get(0),
@@ -530,7 +608,7 @@ fn import(
             generation: r.generation,
             genes,
         };
-        add_birth(tx, world, &birth, added)
+        births.add(&birth)
     })
 }
 
@@ -538,15 +616,15 @@ impl Record {
     /// Opens the record of a history, or makes an empty one. `fresh`: the history was just made, so a
     /// file that is there already is about another one. Such a file is renamed and kept.
     pub fn open(path: &Path, history: &History, fresh: bool) -> Result<Self> {
-        let record = Self::open_file(path)?;
+        let (record, old) = Self::open_file(path)?;
         let mut other = None;
         for (id, key, start, digest) in record.known()? {
-            if fresh || !record.fits(id, (start, digest), history)? {
+            if old || fresh || !record.fits(id, (start, digest), history)? {
                 other = Some(key);
             }
         }
         let Some(key) = other else {
-            return Ok(record);
+            return if old { Self::renew(record, path) } else { Ok(record) };
         };
         // Closing the last connection moves everything from the log into the file.
         drop(record);
@@ -560,11 +638,18 @@ impl Record {
         std::fs::rename(path, &kept)
             .with_context(|| format!("moving the record of another world to {}", kept.display()))?;
         eprintln!(
-            "[world-server] {} belonged to another world; it is now {}",
+            "[world-server] {} belonged to another world or has an old form; it is now {}",
             path.display(),
             kept.display()
         );
-        Self::open_file(path)
+        Ok(Self::open_file(path)?.0)
+    }
+
+    /// An old record without a world in it has nothing to keep.
+    fn renew(old: Self, path: &Path) -> Result<Self> {
+        drop(old);
+        std::fs::remove_file(path)?;
+        Ok(Self::open_file(path)?.0)
     }
 
     fn known(&self) -> Result<Vec<(u32, String, u64, String)>> {
@@ -599,7 +684,8 @@ impl Record {
         Ok(same.is_some_and(|b| b.genome_hash == format!("{genes:016x}")))
     }
 
-    fn open_file(path: &Path) -> Result<Self> {
+    /// Also says whether the file has an older form, which this server does not add to.
+    fn open_file(path: &Path) -> Result<(Self, bool)> {
         let db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(10))?;
         // A power cut may take the last rows, never the order of the file; they are computed again.
@@ -612,9 +698,13 @@ impl Record {
             "{} was written by a newer server",
             path.display()
         );
-        db.execute_batch(TABLES)?;
-        db.execute_batch(&format!("PRAGMA user_version={FORMAT}"))?;
-        Ok(Self { db })
+        let old = (1..FORMAT).contains(&format);
+        if !old {
+            db.execute_batch(TABLES)?;
+            db.execute_batch(&format!("PRAGMA user_version={FORMAT}"))?;
+        }
+        let awake = BTreeMap::new();
+        Ok((Self { db, awake }, old))
     }
 
     pub fn origin(&self, world: u32) -> Result<Option<Origin>> {
@@ -650,11 +740,13 @@ impl Record {
         origin: &Origin,
         rows: &Rows,
         history: &History,
+        virus: bool,
     ) -> Result<()> {
         match self.head(world)? {
             None => {
                 let start = history.restore(world, origin.start_tick)?;
                 self.begin(world, origin, &start, history, rows.after)?;
+                series::write_first_events(&self.db, world, &start, virus)?;
                 self.store(world, &Bodies::of(&start))?;
             }
             Some(head) if head > rows.head => self.cut(world, rows.head)?,
@@ -685,7 +777,6 @@ impl Record {
         let founders =
             (count as u64 + life.deaths).saturating_sub(life.births + life.abiogenesis_events);
         let tx = self.db.transaction()?;
-        let mut added = Added::default();
         tx.execute(
             "INSERT INTO world VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?6,?11,?12,0,0)",
             params![
@@ -706,13 +797,14 @@ impl Record {
         // The log comes first: it has the genes as they were at birth.
         let births = life.lineage_log.iter().map(Birth::logged);
         let births = births.chain(life.organisms.iter().map(Birth::of));
+        let mut add = Births::of(&tx, world)?;
         for b in births.chain(life.spores.iter().map(Birth::of_dormant)) {
-            add_birth(&tx, world, &b, &mut added)?;
+            add.add(&b)?;
         }
         if tick > start.tick {
-            import(&tx, world, history, tick, &mut added)?;
+            import(&mut add, history, tick)?;
         }
-        count_births(&tx, world, &added)?;
+        add.end()?;
         tx.commit()?;
         Ok(())
     }
@@ -727,7 +819,7 @@ impl Record {
             "ticks {head} to {} are missing in the record",
             rows.after
         );
-        write_rows(&tx, world, rows)?;
+        write_rows(&tx, world, rows, self.awake.entry(world).or_default())?;
         tx.execute(
             "UPDATE world SET head=MAX(head,?2) WHERE id=?1",
             params![world, rows.head],
@@ -740,9 +832,9 @@ impl Record {
     /// births come from the history. The deaths are missing until `recompute` has found them.
     fn skip_to(&mut self, world: u32, tick: u64, history: &History) -> Result<()> {
         let tx = self.db.transaction()?;
-        let mut added = Added::default();
-        import(&tx, world, history, tick, &mut added)?;
-        count_births(&tx, world, &added)?;
+        let mut add = Births::of(&tx, world)?;
+        import(&mut add, history, tick)?;
+        add.end()?;
         tx.execute(
             "UPDATE world SET hole_from=COALESCE(hole_from,head),hole_to=?2,head=?2 WHERE id=?1",
             params![world, tick],
@@ -756,7 +848,7 @@ impl Record {
     fn fill(&mut self, world: u32, rows: Option<&Rows>) -> Result<()> {
         let tx = self.db.transaction()?;
         match rows {
-            Some(rows) => write_rows(&tx, world, rows)?,
+            Some(rows) => write_rows(&tx, world, rows, &mut Default::default())?,
             None => {
                 tx.execute(
                     "UPDATE world SET deaths_from=hole_to WHERE id=?1 AND hole_to IS NOT NULL",
@@ -776,12 +868,20 @@ impl Record {
     /// it stays one.
     pub fn cut(&mut self, world: u32, tick: u64) -> Result<()> {
         let tx = self.db.transaction()?;
-        for table in ["births", "deaths", "bodies", "copies"] {
+        self.awake.remove(&world);
+        for table in [
+            "births", "deaths", "bodies", "copies", "woke", "series", "tests",
+        ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE world=?1 AND tick>?2"),
                 params![world, tick],
             )?;
         }
+        // What people did to a copy when they made it belongs to its first state.
+        tx.execute(
+            "DELETE FROM events WHERE world=?1 AND tick>?2 AND by_people=0",
+            params![world, tick],
+        )?;
         tx.execute(
             "DELETE FROM dormant WHERE world=?1 AND since>?2",
             params![world, tick],
@@ -801,6 +901,11 @@ impl Record {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    fn newest_copy(&self, world: u32) -> Result<Option<u64>> {
+        let newest = "SELECT MAX(tick) FROM copies WHERE world=?1";
+        Ok(self.db.query_row(newest, [world], |r| r.get(0))?)
     }
 
     /// Stores every body of one stored copy.
@@ -849,6 +954,12 @@ impl Record {
                 copy.dormant.len() as i64
             ],
         )?;
+        let start = "SELECT start_tick=?2 FROM world WHERE id=?1";
+        if copy.tick % series::EVERY == 0
+            || tx.query_row(start, params![world, copy.tick], |r| r.get(0))?
+        {
+            copy.census.count(&tx, world)?;
+        }
         tx.commit()?;
         // Puts everything up to here on the disk. Readers may hold it back; the next one gets it.
         let _ = self.db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
@@ -856,32 +967,59 @@ impl Record {
     }
 }
 
-fn count_births(tx: &Transaction, world: u32, added: &Added) -> Result<()> {
-    if added.0 > 0 {
-        tx.prepare_cached(
-            "UPDATE world SET births=births+?2,births_two=births_two+?3 WHERE id=?1",
-        )?
-        .execute(params![world, added.0, added.1])?;
+fn write_rows(
+    tx: &Transaction,
+    world: u32,
+    rows: &Rows,
+    awake: &mut (u64, Vec<u64>),
+) -> Result<()> {
+    let mut add = Births::of(tx, world)?;
+    for cell in &rows.vent_cells {
+        add.add(&Birth::of(cell))?;
     }
-    Ok(())
-}
-
-fn write_rows(tx: &Transaction, world: u32, rows: &Rows) -> Result<()> {
-    let mut added = Added::default();
     // The newest birth of a tick comes first in `Rows`; the table is filled faster in order.
     let mut births: Vec<&Birth> = rows.births.iter().collect();
     births.sort_unstable_by_key(|b| b.id);
     for b in births {
-        add_birth(tx, world, b, &mut added)?;
+        add.add(b)?;
     }
-    for cell in &rows.vent_cells {
-        add_birth(tx, world, &Birth::of(cell), &mut added)?;
-    }
-    count_births(tx, world, &added)?;
+    add.end()?;
     let mut s = tx.prepare_cached("INSERT OR IGNORE INTO deaths VALUES(?1,?2,?3,?4,?5)")?;
     for &(id, tick, cause, cell) in &rows.deaths {
         s.execute(params![world, id as i64, tick as i64, cause as i64, cell])?;
     }
+    for (tick, ids) in &rows.awake {
+        write_woken(tx, world, awake, *tick, ids)?;
+    }
+    for census in &rows.censuses {
+        census.count(tx, world)?;
+    }
+    Ok(())
+}
+
+/// Whoever is awake now, was not at the last look and is older than that has woken in between.
+fn write_woken(
+    tx: &Transaction,
+    world: u32,
+    before: &mut (u64, Vec<u64>),
+    tick: u64,
+    ids: &[u64],
+) -> Result<()> {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    // The first look has nothing to compare with.
+    let known = before.0 > 0 || !before.1.is_empty();
+    if known && before.0 < tick {
+        let mut older =
+            tx.prepare_cached("SELECT 1 FROM births WHERE world=?1 AND id=?2 AND tick<=?3")?;
+        let mut woke = tx.prepare_cached("INSERT OR IGNORE INTO woke VALUES(?1,?2,?3)")?;
+        for &id in ids.iter().filter(|id| before.1.binary_search(id).is_err()) {
+            if older.exists(params![world, id as i64, before.0])? {
+                woke.execute(params![world, id as i64, tick])?;
+            }
+        }
+    }
+    *before = (tick, ids);
     Ok(())
 }
 
@@ -926,7 +1064,8 @@ fn recompute(
 // ------------------------------------------------------------------ the thread that writes
 
 enum Message {
-    TakeUp(u32, Arc<Origin>, Rows),
+    /// The last one says whether people released a virus in its first state.
+    TakeUp(u32, Arc<Origin>, Rows, bool),
     Rows(u32, Rows),
     /// Bodies of a copy; whoever reads old copies waits until they are stored.
     Bodies(u32, Bodies, Option<mpsc::SyncSender<()>>),
@@ -940,6 +1079,8 @@ enum Message {
 struct State {
     /// Last tick whose rows are on record.
     heads: BTreeMap<u32, u64>,
+    /// Newest copy whose bodies are on record.
+    copies: BTreeMap<u32, u64>,
     origins: BTreeMap<u32, Arc<Origin>>,
     offline: bool,
 }
@@ -986,6 +1127,8 @@ impl Recorder {
             history: path.into(),
             shared: shared.clone(),
             counts: Mutex::default(),
+            shares: Mutex::default(),
+            sinces: Mutex::default(),
         });
         let opened = Record::open(&records.path, history, fresh).and_then(|record| {
             for (id, ..) in record.known()? {
@@ -1018,7 +1161,8 @@ impl Recorder {
         (Self { to_writer, shared }, records)
     }
 
-    /// Takes up a world of the history. Its rows begin at its newest stored copy.
+    /// Takes up a world of the history. Its rows begin at its newest stored copy. `virus`: this world
+    /// was just made as a copy in which people released one, which its state does not tell.
     pub fn take_up(
         &self,
         world: u32,
@@ -1026,6 +1170,7 @@ impl Recorder {
         rows: Rows,
         history: &History,
         made: SystemTime,
+        virus: bool,
     ) -> Result<()> {
         let known = self.shared.lock().origins.get(&world).cloned();
         let origin = match known {
@@ -1038,7 +1183,7 @@ impl Recorder {
         self.shared.update(|s| {
             s.origins.insert(world, origin.clone());
         });
-        self.send(Message::TakeUp(world, origin, rows));
+        self.send(Message::TakeUp(world, origin, rows, virus));
         Ok(())
     }
 
@@ -1087,13 +1232,22 @@ impl Writer {
                 *h = head.max(*h);
             })
         };
+        let copied = |world: u32, tick: u64| {
+            shared.update(|s| {
+                let t = s.copies.entry(world).or_default();
+                *t = tick.max(*t);
+            })
+        };
         for m in messages {
             match m {
-                Message::TakeUp(world, origin, rows) => {
+                Message::TakeUp(world, origin, rows, virus) => {
                     let history = History::reader(&self.records.history)?;
-                    record.take_up(world, &origin, &rows, &history)?;
+                    record.take_up(world, &origin, &rows, &history, virus)?;
                     jobs::release_memory();
                     moved(world, rows.head);
+                    if let Some(tick) = record.newest_copy(world)? {
+                        copied(world, tick);
+                    }
                 }
                 Message::Rows(world, rows) => {
                     record.append(world, &rows)?;
@@ -1101,6 +1255,7 @@ impl Writer {
                 }
                 Message::Bodies(world, copy, done) => {
                     record.store(world, &copy)?;
+                    copied(world, copy.tick);
                     if let Some(done) = done {
                         let _ = done.send(());
                     }
@@ -1176,10 +1331,12 @@ impl Writer {
 /// The end of the record that the answers are read from.
 pub struct Records {
     path: PathBuf,
-    history: PathBuf,
+    pub(crate) history: PathBuf,
     shared: Arc<Shared>,
     /// Tick, living and dormant descendants by world and organism.
     counts: Mutex<BTreeMap<(u32, u64), (u64, u64, u64)>>,
+    pub(crate) shares: Mutex<series::Shares>,
+    pub(crate) sinces: Mutex<series::Sinces>,
 }
 
 /// What `/api/line` is asked.
@@ -1216,6 +1373,27 @@ impl Records {
         ensure!(!state.offline, "it is not written any more");
         drop(state);
         Reader::open(&self.path)
+    }
+
+    /// Worlds with their newest copy on record, when it is another one than in `seen`. Blocking: waits
+    /// up to `most` for one.
+    pub(crate) fn new_copies(&self, seen: &BTreeMap<u32, u64>, most: Duration) -> Vec<(u32, u64)> {
+        let new = |state: &State| -> Vec<(u32, u64)> {
+            let copies = state.copies.iter().map(|(&world, &tick)| (world, tick));
+            copies.filter(|(world, tick)| seen.get(world) != Some(tick)).collect()
+        };
+        let end = Instant::now() + most;
+        let mut state = self.shared.lock();
+        loop {
+            let (found, left) = (new(&state), end.saturating_duration_since(Instant::now()));
+            if !found.is_empty() || left.is_zero() {
+                return found;
+            }
+            state = match self.shared.changed.wait_timeout(state, left) {
+                Ok((state, _)) => state,
+                Err(e) => e.into_inner().0,
+            };
+        }
     }
 
     /// Descendants through both parents that are awake or dormant, and the tick they were counted at:
@@ -1436,14 +1614,14 @@ fn hex(genes: u64) -> String {
     format!("{genes:016x}")
 }
 
-enum Whereabouts<'a> {
+pub(crate) enum Whereabouts<'a> {
     Awake(&'a Organism),
     /// Its place and the tick since when.
     Dormant(u64, u64),
     Gone,
 }
 
-fn whereabouts(w: &World, id: u64) -> Whereabouts<'_> {
+pub(crate) fn whereabouts(w: &World, id: u64) -> Whereabouts<'_> {
     if let Some(o) = w.life.organisms.iter().find(|o| o.id == id) {
         return Whereabouts::Awake(o);
     }
@@ -1499,7 +1677,7 @@ enum Stored {
 
 /// One read-only connection to the record.
 pub struct Reader {
-    db: Connection,
+    pub(crate) db: Connection,
 }
 
 impl Reader {
@@ -1549,7 +1727,7 @@ impl Reader {
         Ok(r.collect::<rusqlite::Result<_>>()?)
     }
 
-    fn birth(&self, world: u32, id: u64) -> Result<Option<Birth>> {
+    pub(crate) fn birth(&self, world: u32, id: u64) -> Result<Option<Birth>> {
         let found = self
             .db
             .prepare_cached(
@@ -1569,7 +1747,7 @@ impl Reader {
     }
 
     /// Tick, cause and place of a death.
-    fn death(&self, world: u32, id: u64) -> Result<Option<(u64, &'static str, u64)>> {
+    pub(crate) fn death(&self, world: u32, id: u64) -> Result<Option<(u64, &'static str, u64)>> {
         let found = self.db.query_row(
             "SELECT tick,cause,cell FROM deaths WHERE world=?1 AND id=?2",
             params![world, id as i64],
@@ -1583,6 +1761,61 @@ impl Reader {
             .context("a cause this server does not know")?
             .1;
         Ok(Some((tick, cause, cell)))
+    }
+
+    /// Swim tests of a world up to tick `now`, newest first, as they were stored.
+    pub fn tests(&self, world: u32, now: u64) -> Result<Vec<Value>> {
+        let mut s = self
+            .db
+            .prepare("SELECT score FROM tests WHERE world=?1 AND tick<=?2 ORDER BY tick DESC")?;
+        let mut rows = s.query(params![world, now.min(ID_MAX)])?;
+        let mut tests = vec![];
+        while let Some(r) = rows.next()? {
+            tests.push(serde_json::from_str(r.get_ref(0)?.as_str()?)?);
+        }
+        Ok(tests)
+    }
+
+    /// Ids of everybody awake and of everybody dormant in the copy stored at `tick`, rising.
+    pub(crate) fn in_copy(&self, world: u32, tick: u64) -> Result<(Vec<u64>, Vec<u64>)> {
+        let list = |sql: &str| -> Result<Vec<u64>> {
+            let mut s = self.db.prepare_cached(sql)?;
+            let ids = s.query_map(params![world, tick], |r| Ok(r.get::<_, i64>(0)? as u64))?;
+            Ok(ids.collect::<rusqlite::Result<_>>()?)
+        };
+        Ok((
+            list("SELECT id FROM bodies WHERE world=?1 AND tick=?2 ORDER BY id")?,
+            list("SELECT id FROM dormant WHERE world=?1 AND since<=?2 AND last_copy>=?2 ORDER BY id")?,
+        ))
+    }
+
+    /// Calls `each` with every birth in the ticks after `from` up to `to` and with its parents, in the
+    /// order of the ids.
+    pub(crate) fn births_between(
+        &self,
+        world: u32,
+        (from, to): (u64, u64),
+        each: &mut dyn FnMut(u64, [Option<u64>; 2]),
+    ) -> Result<()> {
+        let (first, end) = (self.first_id_after(world, from)?, self.first_id_after(world, to)?);
+        let mut s = self.db.prepare_cached(
+            "SELECT id,first_parent,second_parent FROM births WHERE world=?1 AND id>=?2 AND id<?3 ORDER BY id",
+        )?;
+        let mut rows = s.query(params![world, first as i64, end as i64])?;
+        while let Some(r) = rows.next()? {
+            let parent = |k: usize| Ok::<_, rusqlite::Error>(r.get::<_, Option<i64>>(k)?.map(|id| id as u64));
+            each(r.get::<_, i64>(0)? as u64, [parent(1)?, parent(2)?]);
+        }
+        Ok(())
+    }
+
+    /// Everybody who died in the ticks after `from` up to `to`.
+    pub(crate) fn deaths_between(&self, world: u32, (from, to): (u64, u64)) -> Result<Vec<u64>> {
+        let mut s = self
+            .db
+            .prepare_cached("SELECT id FROM deaths WHERE world=?1 AND tick>?2 AND tick<=?3")?;
+        let ids = s.query_map(params![world, from, to], |r| Ok(r.get::<_, i64>(0)? as u64))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The line from `birth` on, and the id of the first parent that has no row.

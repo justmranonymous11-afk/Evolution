@@ -17,7 +17,7 @@ use protocol::{
     wire::{Channel, Frame, PacketBody},
     CustomPhysics, Genome, SimilarityFrame, TimeScales,
 };
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use sim_life::LifeMetrics;
 use sim_patho::packet_probe_totals;
@@ -35,15 +35,20 @@ use std::{
 };
 use tokio::sync::Semaphore;
 use world_server::{
+    about,
     access::{self, Access},
     checkpoints,
     globe::Globe,
     history::{pack, unpack, Change, History, Trace},
     jobs::{self, Gate, Stop},
+    people::{self, Answer, Author, Collection, Here, Note, People},
+    question,
     record::{self, Bodies, LineAsk, Origin, Recorder, Records, Rows},
     refusal::{Refusal, Why},
+    series::Pages,
     static_files::StaticDir,
     views::{self, Slot, View},
+    watch::Followed,
 };
 
 /// World ID of the replaceable, always paused QA checkpoint.
@@ -73,6 +78,8 @@ const OPEN_CHANGES: usize = 4;
 const BODY_TIME: Duration = Duration::from_secs(10);
 const BODY_MAX: usize = 16 * 1024;
 const OWNER_BODY_MAX: usize = 2 * 1024 * 1024;
+/// Largest body for the people log.
+const LOG_BODY_MAX: usize = 4096;
 /// Time between two prepared worlds opened by anybody but the owner.
 const ACTIVATE_SPACING: Duration = Duration::from_secs(60);
 
@@ -109,6 +116,9 @@ struct Args {
     /// all stay. Without this every full copy is kept.
     #[arg(long)]
     thin_copies: bool,
+    /// File of the people log. Left out: `people.sqlite` next to the database.
+    #[arg(long)]
+    people: Option<PathBuf>,
     /// Experimental runtime scale tier: `standard` (frozen Gate 1/3 limits) or `high` (64 GB workstations).
     #[arg(long, default_value = "standard")]
     scale_tier: String,
@@ -148,11 +158,20 @@ struct App {
     access: Access,
     owner_changes: Semaphore,
     open_changes: Semaphore,
+    log_changes: Semaphore,
     /// When a visitor last opened a prepared world.
     opened: Mutex<Option<Instant>>,
     records: Arc<Records>,
-    /// When a fault of the record was last printed.
-    record_fault: Mutex<Option<Instant>>,
+    /// Counts for returning visitors go through millions of births, so one at a time.
+    visits: Gate,
+    /// The chain of the people log is computed again by one at a time.
+    checks: Gate,
+    /// Put together once, at the start.
+    about: Bytes,
+    prepared: Vec<Value>,
+    people: Arc<People>,
+    /// When a fault of the record or of the log was last printed.
+    told: Mutex<BTreeMap<&'static str, Instant>>,
 }
 
 /// A checkpoint held under `QA_WORLD`. It never advances after activation and has no history.
@@ -160,8 +179,17 @@ struct QaWorld {
     name: String,
     /// Digest of the state as loaded and advanced, before the view re-sorts its organisms.
     state_blake3: String,
-    origin: Origin,
+    origin: Arc<Origin>,
     view: Arc<View>,
+}
+
+/// A world and its committed state that is public now.
+struct Seen {
+    id: u32,
+    origin: Arc<Origin>,
+    view: Arc<View>,
+    /// None for the prepared world.
+    slot: Option<Arc<Slot>>,
 }
 
 type HttpError = (StatusCode, String);
@@ -193,6 +221,19 @@ fn bad(e: impl std::fmt::Display) -> HttpError {
     (StatusCode::BAD_REQUEST, e.to_string())
 }
 
+impl Seen {
+    /// The same for the people log.
+    fn here(&self) -> Here<'_> {
+        Here {
+            world: self.id,
+            origin: &self.origin,
+            now: &self.view,
+            runs: self.slot.as_deref().is_some_and(|slot| !slot.is_stopped()),
+            prepared: self.slot.is_none(),
+        }
+    }
+}
+
 impl App {
     /// Shared lookup of every endpoint that reads current state: live worlds and the QA slot.
     fn view(&self, id: u32) -> Result<Arc<View>, HttpError> {
@@ -211,6 +252,24 @@ impl App {
             .ok_or_else(|| bad("no QA checkpoint is active in world 999"))
     }
 
+    /// The world with this number as everybody sees it now, unless `key` is that of another one.
+    fn seen(&self, id: u32, key: Option<&str>) -> Result<Seen, Refusal> {
+        let (origin, view, slot) = match id {
+            QA_WORLD => {
+                let qa = self.qa().map_err(|_| Why::unknown_world)?;
+                (qa.origin.clone(), qa.view.clone(), None)
+            }
+            _ => {
+                let worlds = self.worlds.read().unwrap_or_else(|e| e.into_inner());
+                let slot = worlds.get(&id).cloned().ok_or(Why::unknown_world)?;
+                let origin = self.records.origin(id).ok_or(Why::record_offline)?;
+                (origin, slot.read(), Some(slot))
+            }
+        };
+        origin.same_world(key)?;
+        Ok(Seen { id, origin, view, slot })
+    }
+
     /// The QA world at `tick`. Its slot holds a single tick, so any other tick is an error.
     fn qa_at(&self, tick: u64) -> Result<Arc<QaWorld>, HttpError> {
         let qa = self.qa()?;
@@ -221,6 +280,16 @@ impl App {
             )));
         }
         Ok(qa)
+    }
+
+    /// Prints why something gave no answer. Once a minute is enough: anybody can ask as often as they
+    /// like.
+    fn complain(&self, who: &'static str, e: &anyhow::Error) {
+        let mut told = self.told.lock().unwrap_or_else(|e| e.into_inner());
+        if told.get(who).is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+            told.insert(who, Instant::now());
+            eprintln!("[world-server] {who} gave no answer: {e:#}");
+        }
     }
 
     /// Runs a short database read on its own connection, so no reader waits for another one.
@@ -237,8 +306,14 @@ impl App {
 }
 
 /// Stands before every address that changes something: from the own page only, from the owner only
-/// where `owner` says so, and not too many at once.
-async fn guard(s: Arc<App>, owner: bool, request: Request, next: Next) -> Response {
+/// where `owner` says so, not longer than `most` bytes and not too many at once.
+async fn guard(
+    s: &App,
+    owner: bool,
+    (places, most): (&Semaphore, usize),
+    request: Request,
+    next: Next,
+) -> Response {
     let may = access::own_page(request.headers()).and_then(|()| match owner {
         true => s.access.owner(request.headers()),
         false => Ok(()),
@@ -248,10 +323,6 @@ async fn guard(s: Arc<App>, owner: bool, request: Request, next: Next) -> Respon
     }
     // The body comes first, so that a slow sender does not hold a place.
     let (head, body) = request.into_parts();
-    let (places, most) = match owner {
-        true => (&s.owner_changes, OWNER_BODY_MAX),
-        false => (&s.open_changes, BODY_MAX),
-    };
     let body = match tokio::time::timeout(BODY_TIME, axum::body::to_bytes(body, most)).await {
         Ok(Ok(body)) => body,
         Ok(Err(_)) => return Refusal::new(Why::too_large).with("bytes", most).into_response(),
@@ -264,11 +335,15 @@ async fn guard(s: Arc<App>, owner: bool, request: Request, next: Next) -> Respon
 }
 
 async fn guard_owner(State(s): State<Arc<App>>, request: Request, next: Next) -> Response {
-    guard(s, true, request, next).await
+    guard(&s, true, (&s.owner_changes, OWNER_BODY_MAX), request, next).await
 }
 
 async fn guard_open(State(s): State<Arc<App>>, request: Request, next: Next) -> Response {
-    guard(s, false, request, next).await
+    guard(&s, false, (&s.open_changes, BODY_MAX), request, next).await
+}
+
+async fn guard_log(State(s): State<Arc<App>>, request: Request, next: Next) -> Response {
+    guard(&s, false, (&s.log_changes, LOG_BODY_MAX), request, next).await
 }
 
 fn try_again(after: Duration) -> Refusal {
@@ -417,7 +492,7 @@ async fn activate(s: Arc<App>, name: String, body: Bytes, owner: bool) -> Result
         });
         *slot = Some(Arc::new(QaWorld {
             name: entry.name,
-            origin: Origin::new(w.seed, &state_blake3, w.tick, SystemTime::now()),
+            origin: Origin::new(w.seed, &state_blake3, w.tick, SystemTime::now()).into(),
             state_blake3,
             view: Arc::new(View::new(w, epoch)),
         }));
@@ -667,6 +742,17 @@ fn number(name: &str, text: &str, from: u64, to: u64) -> Result<u64, Refusal> {
     })
 }
 
+/// The same for one that may be left out.
+fn word(query: &Words, name: &str, default: u64, from: u64, to: u64) -> Result<u64, Refusal> {
+    query.get(name).map_or(Ok(default), |text| number(name, text, from, to))
+}
+
+/// The world that an address names, or the refusal of its `world_key`.
+fn asked(s: &App, world: &str, query: &Words) -> Result<Seen, Refusal> {
+    let id = number("world", world, 0, u32::MAX.into())? as u32;
+    s.seen(id, query.get("world_key").map(String::as_str))
+}
+
 /// Answers from the family record about the committed state that everybody sees now.
 async fn recorded(
     s: Arc<App>,
@@ -674,27 +760,20 @@ async fn recorded(
     query: &Words,
     f: impl FnOnce(&Records, u32, &Origin, &View) -> record::Reply + Send + 'static,
 ) -> Result<Json<Value>, Refusal> {
-    let id = number("world", world, 0, u32::MAX.into())? as u32;
-    let key = query.get("world_key").map(String::as_str);
-    if id == QA_WORLD {
-        let qa = s.qa().map_err(|_| Why::unknown_world)?;
-        qa.origin.same_world(key)?;
+    let w = asked(&s, world, query)?;
+    if w.slot.is_none() {
         return Err(Why::not_recorded.into());
     }
-    let view = s.view(id).map_err(|_| Why::unknown_world)?;
-    let origin = s.records.origin(id).ok_or(Why::record_offline)?;
-    origin.same_world(key)?;
     let records = s.records.clone();
-    let answer = tokio::task::spawn_blocking(move || f(&records, id, &origin, &view)).await;
-    match answer.map_err(anyhow::Error::from).flatten() {
+    let answer = tokio::task::spawn_blocking(move || f(&records, w.id, &w.origin, &w.view)).await;
+    answered(&s, answer.map_err(anyhow::Error::from).flatten())
+}
+
+fn answered(s: &App, answer: record::Reply) -> Result<Json<Value>, Refusal> {
+    match answer {
         Ok(answer) => answer.map(Json),
         Err(e) => {
-            // Once a minute is enough: anybody can ask as often as they like.
-            let mut told = s.record_fault.lock().unwrap_or_else(|e| e.into_inner());
-            if told.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
-                *told = Some(Instant::now());
-                eprintln!("[world-server] the family record gave no answer: {e:#}");
-            }
+            s.complain("the family record", &e);
             Err(Why::record_offline.into())
         }
     }
@@ -705,9 +784,6 @@ async fn line(
     Path((world, id)): Path<(String, String)>,
     Query(q): Query<Words>,
 ) -> Result<Json<Value>, Refusal> {
-    let word = |name: &str, default: u64, from: u64, to: u64| {
-        q.get(name).map_or(Ok(default), |text| number(name, text, from, to))
-    };
     let ask = LineAsk {
         id: number("id", &id, 1, record::ID_MAX)?,
         second: match q.get("follow").map(String::as_str) {
@@ -715,8 +791,8 @@ async fn line(
             Some("second") => true,
             Some(_) => return Err(Refusal::parameter("follow", "it is first or second")),
         },
-        from_step: word("from_step", 0, 0, record::ID_MAX)?,
-        limit: word("limit", 128, 1, 512)?,
+        from_step: word(&q, "from_step", 0, 0, record::ID_MAX)?,
+        limit: word(&q, "limit", 128, 1, 512)?,
     };
     recorded(s, &world, &q, move |r, world, origin, now| r.line(world, origin, now.tick, &ask)).await
 }
@@ -741,6 +817,460 @@ async fn portrait(
         r.portrait(world, origin, now.tick, at, id)
     })
     .await
+}
+
+async fn status(
+    State(s): State<Arc<App>>,
+    Path(world): Path<String>,
+    Query(q): Query<Words>,
+) -> Result<Json<Value>, Refusal> {
+    let seen = asked(&s, &world, &q)?;
+    let (w, life) = (&seen.view, &seen.view.life);
+    let (living, dormant) = (life.organisms.len() as u64, life.spores.len() as u64);
+    // No body comes or goes without being counted, so this is the same at any tick.
+    let founders = (living + dormant + life.deaths).checked_sub(life.births + life.abiogenesis_events);
+    let slot = seen.slot.as_deref();
+    let (kind, state) = match slot {
+        None => ("prepared", "paused"),
+        Some(slot) => (
+            if seen.id == 0 { "main" } else { "copy" },
+            if slot.is_stopped() { "stopped" } else { "running" },
+        ),
+    };
+    let name = match slot {
+        Some(slot) => slot.name.clone(),
+        None => s.qa().map_err(|_| Why::unknown_world)?.name.clone(),
+    };
+    Ok(Json(json!({
+        "world": seen.id,
+        "world_key": seen.origin.key,
+        "tick": w.tick,
+        "name": name,
+        "kind": kind,
+        "state": state,
+        "stopped_reason": (state == "stopped").then_some("A step of this world failed, so the server stopped it."),
+        "seed": seen.origin.seed,
+        "started_utc": seen.origin.started_utc,
+        "record_from_tick": seen.origin.start_tick,
+        "founders": slot.and(founders).filter(|&n| n > 0),
+        "living": living,
+        "dormant": dormant,
+        "births": life.births,
+        "deaths": life.deaths,
+        "vent_cells": life.abiogenesis_events,
+        "caps": {"living": protocol::FREE_CAP, "dormant": protocol::SPORE_CAP},
+        "ticks_per_s": slot.map_or(Some(0.0), Slot::pace).map(|t| (t * 100.0).round() / 100.0),
+        "copy_every_ticks": SNAPSHOT_TICKS,
+        "newest_copy_tick": slot.and_then(|slot| slot.newest_stored(w.tick)),
+        "next_copy_tick": (state == "running").then_some((w.tick / SNAPSHOT_TICKS + 1) * SNAPSHOT_TICKS),
+        "log": if s.people.is_offline() { "offline" } else { "open" }
+    })))
+}
+
+async fn about_all(State(s): State<Arc<App>>) -> Response {
+    ([("content-type", "application/json")], s.about.clone()).into_response()
+}
+
+async fn prepared_worlds(State(s): State<Arc<App>>) -> Json<Value> {
+    let qa = s.qa().ok();
+    let mut items = s.prepared.clone();
+    for item in items.iter_mut().filter(|i| qa.as_ref().is_some_and(|qa| i["name"] == qa.name.as_str())) {
+        item["state"] = "open".into();
+        item["missing"] = Value::Null;
+    }
+    Json(json!({"items": items, "open_world": qa.map(|_| QA_WORLD)}))
+}
+
+fn pages(q: &Words) -> Result<Pages, Refusal> {
+    Ok(Pages {
+        from: word(q, "from", 0, 0, record::ID_MAX)?,
+        limit: word(q, "limit", 1024, 1, 2048)?,
+    })
+}
+
+async fn series(
+    State(s): State<Arc<App>>,
+    Path(world): Path<String>,
+    Query(q): Query<Words>,
+) -> Result<Json<Value>, Refusal> {
+    let page = pages(&q)?;
+    recorded(s, &world, &q, move |r, world, origin, now| r.series(world, origin, now.tick, &page)).await
+}
+
+async fn shares(
+    State(s): State<Arc<App>>,
+    Path(world): Path<String>,
+    Query(q): Query<Words>,
+) -> Result<Json<Value>, Refusal> {
+    let page = pages(&q)?;
+    recorded(s, &world, &q, move |r, world, origin, now| r.shares(world, origin, now.tick, &page)).await
+}
+
+/// Most organisms that a visitor can ask about at once.
+const FOLLOWED_MAX: usize = 16;
+
+async fn since(
+    State(s): State<Arc<App>>,
+    Path(world): Path<String>,
+    Query(q): Query<Words>,
+) -> Result<Json<Value>, Refusal> {
+    let needed = |name: &str| q.get(name).ok_or_else(|| Refusal::parameter(name, "it is needed"));
+    needed("world_key")?;
+    let from = number("tick", needed("tick")?, 0, record::ID_MAX)?;
+    let ids = q.get("ids").map_or("", String::as_str).split(',').filter(|id| !id.is_empty());
+    let ids: Vec<u64> = ids.map(|id| number("ids", id, 1, record::ID_MAX)).collect::<Result<_, _>>()?;
+    if ids.len() > FOLLOWED_MAX {
+        return Err(Refusal::parameter("ids", format!("there are more than {FOLLOWED_MAX}")));
+    }
+    let w = asked(&s, &world, &q)?;
+    if w.slot.is_none() {
+        return Err(Why::not_recorded.into());
+    }
+    let records = s.records.clone();
+    let answer = s.visits.run(move |stop| Ok(records.since(w.id, &w.origin, &w.view, from, &ids, stop)));
+    answered(&s, answer.await.flatten())
+}
+
+// ------------------------------------------------------------------ the people log
+
+/// Whoever asks, when their browser sent its key.
+fn reader(headers: &HeaderMap) -> Result<Option<Author>, Refusal> {
+    let key = headers.get(people::KEY_HEADER);
+    key.map(|k| Author::of(k.to_str().unwrap_or(""))).transpose()
+}
+
+fn author(headers: &HeaderMap) -> Result<Author, Refusal> {
+    reader(headers)?.ok_or_else(|| Refusal::parameter("X-Genesis-Key", "it is needed"))
+}
+
+fn sent<T: DeserializeOwned>(body: &Bytes) -> Result<T, Refusal> {
+    serde_json::from_slice(body).map_err(|e| Refusal::parameter("body", e.to_string()))
+}
+
+/// Works with the log on a thread that may wait.
+async fn logged<T: Send + 'static>(
+    s: Arc<App>,
+    f: impl FnOnce(&App) -> Result<Result<T, Refusal>> + Send + 'static,
+) -> Result<T, Refusal> {
+    let state = s.clone();
+    let answer = tokio::task::spawn_blocking(move || f(&state)).await;
+    answer.map_err(anyhow::Error::from).flatten().unwrap_or_else(|e| {
+        s.complain("the people log", &e);
+        Err(Why::log_offline.into())
+    })
+}
+
+/// 201 when something new was stored.
+async fn added(
+    s: Arc<App>,
+    f: impl FnOnce(&App) -> people::Reply + Send + 'static,
+) -> Result<Response, Refusal> {
+    let (new, answer) = logged(s, f).await?;
+    let status = if new { StatusCode::CREATED } else { StatusCode::OK };
+    Ok((status, Json(answer)).into_response())
+}
+
+/// What everybody sends who writes about a world, and what they add to it.
+#[derive(Deserialize)]
+struct Sent<T> {
+    world: u32,
+    world_key: String,
+    #[serde(flatten)]
+    rest: T,
+}
+
+impl<T: DeserializeOwned> Sent<T> {
+    fn read(s: &App, body: &Bytes) -> Result<(Seen, T), Refusal> {
+        let sent: Self = sent(body)?;
+        Ok((s.seen(sent.world, Some(&sent.world_key))?, sent.rest))
+    }
+}
+
+#[derive(Deserialize)]
+struct LookBody {
+    visit: String,
+    cell: u64,
+}
+
+async fn look(State(s): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Result<Response, Refusal> {
+    let by = author(&headers)?;
+    let (seen, look) = Sent::<LookBody>::read(&s, &body)?;
+    added(s, move |s| s.people.look(&seen.here(), &by, &look.visit, look.cell)).await
+}
+
+async fn looks(
+    State(s): State<Arc<App>>,
+    Path(world): Path<String>,
+    Query(q): Query<Words>,
+) -> Result<Json<Value>, Refusal> {
+    let seen = asked(&s, &world, &q)?;
+    logged(s, move |s| s.people.looks(&seen.here())).await.map(Json)
+}
+
+async fn place_looks(
+    State(s): State<Arc<App>>,
+    Path((world, cell)): Path<(String, String)>,
+    Query(q): Query<Words>,
+) -> Result<Json<Value>, Refusal> {
+    let cell = number("cell", &cell, 0, views::CELLS as u64 - 1)?;
+    let seen = asked(&s, &world, &q)?;
+    logged(s, move |s| s.people.place_looks(&seen.here(), cell)).await.map(Json)
+}
+
+#[derive(Deserialize)]
+struct WatchBody {
+    #[serde(default)]
+    cell: Option<u64>,
+}
+
+async fn open_watch(State(s): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Result<Response, Refusal> {
+    let by = author(&headers)?;
+    let (seen, watch) = Sent::<WatchBody>::read(&s, &body)?;
+    added(s, move |s| s.people.open_watch(&seen.here(), &by, watch.cell)).await
+}
+
+#[derive(Deserialize)]
+struct AnswerBody {
+    answer: String,
+    #[serde(default)]
+    from_tick: Option<u64>,
+    #[serde(default)]
+    to_tick: Option<u64>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    signed: Option<String>,
+}
+
+async fn answer_watch(
+    State(s): State<Arc<App>>,
+    Path(seq): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Refusal> {
+    let (by, seq) = (author(&headers)?, number("seq", &seq, 1, record::ID_MAX)?);
+    let body: AnswerBody = sent(&body)?;
+    let answer = Answer {
+        words: written(None, &body.text, &body.signed)?,
+        answer: body.answer,
+        from_tick: body.from_tick,
+        to_tick: body.to_tick,
+    };
+    added(s, move |s| {
+        let worlds: Vec<(u32, Arc<View>)> = {
+            let slots = s.worlds.read().unwrap_or_else(|e| e.into_inner());
+            slots.iter().map(|(id, slot)| (*id, slot.read())).collect()
+        };
+        s.people.answer_watch(&by, seq, &answer, &s.records, |key| {
+            let is = |id: u32| s.records.origin(id).is_some_and(|o| o.key == key);
+            worlds.iter().find(|w| is(w.0)).map(|(id, view)| (*id, &**view))
+        })
+    })
+    .await
+}
+
+fn written(
+    name: Option<&str>,
+    text: &Option<String>,
+    signed: &Option<String>,
+) -> Result<Option<people::Words>, Refusal> {
+    let or_nothing = |t: &Option<String>| t.clone().unwrap_or_default();
+    people::Words::new(name.unwrap_or(""), &or_nothing(text), &or_nothing(signed))
+}
+
+async fn watches(
+    State(s): State<Arc<App>>,
+    Path(world): Path<String>,
+    Query(q): Query<Words>,
+) -> Result<Json<Value>, Refusal> {
+    let days = word(&q, "days", 30, 1, 366)?;
+    let seen = asked(&s, &world, &q)?;
+    logged(s, move |s| s.people.watches(&seen.here(), days)).await.map(Json)
+}
+
+#[derive(Deserialize)]
+struct KeepBody {
+    organism: u64,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    signed: Option<String>,
+}
+
+async fn keep(State(s): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Result<Response, Refusal> {
+    let by = author(&headers)?;
+    let (seen, kept) = Sent::<KeepBody>::read(&s, &body)?;
+    let words = written(kept.name.as_deref(), &kept.text, &kept.signed)?;
+    added(s, move |s| s.people.keep(&seen.here(), &by, kept.organism, words.as_ref(), &s.records)).await
+}
+
+async fn specimens(
+    State(s): State<Arc<App>>,
+    headers: HeaderMap,
+    Query(q): Query<Words>,
+) -> Result<Json<Value>, Refusal> {
+    let by = reader(&headers)?;
+    let ask = Collection {
+        before: word(&q, "before", record::ID_MAX, 1, record::ID_MAX)?,
+        limit: word(&q, "limit", 24, 1, 48)?,
+        line_ended: match q.get("line_ended").map(String::as_str) {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(_) => return Err(Refusal::parameter("line_ended", "it is true or false")),
+        },
+        world_key: q.get("world_key").cloned(),
+    };
+    let running: Vec<String> = {
+        let slots = s.worlds.read().unwrap_or_else(|e| e.into_inner());
+        let running = slots.iter().filter(|(_, slot)| !slot.is_stopped());
+        running.filter_map(|(id, _)| Some(s.records.origin(*id)?.key.clone())).collect()
+    };
+    logged(s, move |s| s.people.specimens(&ask, by.as_ref(), &running)).await.map(Json)
+}
+
+async fn specimen(
+    State(s): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(n): Path<String>,
+) -> Result<Response, Refusal> {
+    let (by, n) = (reader(&headers)?, number("number", &n, 1, record::ID_MAX)?);
+    let body = logged(s, move |s| s.people.specimen(n, by.as_ref())).await?;
+    let name = format!("attachment; filename=\"genesis-specimen-{n}.json\"");
+    let head = [("content-type", "application/json"), ("content-disposition", name.as_str())];
+    Ok((head, body).into_response())
+}
+
+#[derive(Deserialize)]
+struct NoteBody {
+    #[serde(default)]
+    tick: Option<u64>,
+    #[serde(default)]
+    cell: Option<u64>,
+    #[serde(default)]
+    organism: Option<u64>,
+    #[serde(default)]
+    about_seq: Option<u64>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    signed: Option<String>,
+}
+
+async fn note(State(s): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Result<Response, Refusal> {
+    let by = author(&headers)?;
+    let (seen, body) = Sent::<NoteBody>::read(&s, &body)?;
+    if body.text.as_deref().is_none_or(|t| t.trim().is_empty()) {
+        return Err(Refusal::parameter("text", "it is empty"));
+    }
+    let note = Note {
+        tick: body.tick,
+        cell: body.cell,
+        organism: body.organism,
+        about_seq: body.about_seq,
+        words: written(None, &body.text, &body.signed)?,
+    };
+    added(s, move |s| s.people.note(&seen.here(), &by, &note, &s.records)).await
+}
+
+async fn log(
+    State(s): State<Arc<App>>,
+    headers: HeaderMap,
+    Query(q): Query<Words>,
+) -> Result<Json<Value>, Refusal> {
+    let by = reader(&headers)?;
+    let kinds = q.get("kind").map_or("", String::as_str).split(',');
+    let ask = people::Pages {
+        before: word(&q, "before", people::FROM_THE_NEWEST, 1, people::FROM_THE_NEWEST)?,
+        limit: word(&q, "limit", 50, 1, 200)?,
+        kinds: kinds.filter(|k| !k.is_empty()).map(String::from).collect(),
+        world_key: q.get("world_key").cloned(),
+    };
+    logged(s, move |s| s.people.log(&ask, by.as_ref())).await.map(Json)
+}
+
+async fn entry(
+    State(s): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(seq): Path<String>,
+) -> Result<Json<Value>, Refusal> {
+    let (by, seq) = (reader(&headers)?, number("seq", &seq, 1, record::ID_MAX)?);
+    logged(s, move |s| s.people.entry(seq, by.as_ref())).await.map(Json)
+}
+
+async fn check_log(State(s): State<Arc<App>>) -> Result<Json<Value>, Refusal> {
+    let people = s.people.clone();
+    // One pass at a time; whoever comes meanwhile waits for its answer.
+    let answer = s.checks.run(move |stop| Ok(people.check(stop))).await.flatten();
+    match answer {
+        Ok(answer) => answer.map(Json),
+        Err(e) => {
+            s.complain("the people log", &e);
+            Err(Why::log_offline.into())
+        }
+    }
+}
+
+async fn mine(State(s): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>, Refusal> {
+    let by = author(&headers)?;
+    logged(s, move |s| s.people.mine(&by)).await.map(Json)
+}
+
+async fn delete_words(State(s): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>, Refusal> {
+    let by = author(&headers)?;
+    logged(s, move |s| s.people.delete_words(&by)).await.map(Json)
+}
+
+async fn waiting(State(s): State<Arc<App>>, Query(q): Query<Words>) -> Result<Json<Value>, Refusal> {
+    let before = word(&q, "before", record::ID_MAX, 1, record::ID_MAX)?;
+    let limit = word(&q, "limit", 50, 1, 200)?;
+    logged(s, move |s| s.people.waiting(before, limit)).await.map(Json)
+}
+
+#[derive(Deserialize)]
+struct DecideBody {
+    seq: u64,
+    action: String,
+}
+
+async fn decide(State(s): State<Arc<App>>, body: Bytes) -> Result<Json<Value>, Refusal> {
+    let DecideBody { seq, action } = sent(&body)?;
+    logged(s, move |s| s.people.decide(seq, &action)).await.map(Json)
+}
+
+// ------------------------------------------------------------------ the question
+
+async fn question_of(
+    State(s): State<Arc<App>>,
+    Path(world): Path<String>,
+    Query(q): Query<Words>,
+) -> Result<Json<Value>, Refusal> {
+    let w = asked(&s, &world, &q)?;
+    let records = s.records.clone();
+    let answer = tokio::task::spawn_blocking(move || {
+        let own = match w.slot {
+            Some(_) => records.reader(w.id, w.view.tick)?.tests(w.id, w.view.tick)?,
+            None => vec![],
+        };
+        let runs = w.slot.as_deref().is_some_and(|slot| !slot.is_stopped());
+        Ok(Ok(question::answer(w.id, &w.origin, w.view.tick, runs, &own)?))
+    });
+    answered(&s, answer.await.map_err(anyhow::Error::from).flatten())
+}
+
+async fn swim_test(State(s): State<Arc<App>>, Path(id): Path<String>) -> Result<Json<Value>, Refusal> {
+    let worlds: Vec<u32> = s.worlds.read().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
+    let records = s.records.clone();
+    let known = tokio::task::spawn_blocking(move || {
+        let mut known = question::is_stored(&id);
+        for w in worlds {
+            known = known || records.reader(w, 0)?.tests(w, u64::MAX)?.iter().any(|t| t["id"] == id.as_str());
+        }
+        // No test so far kept its paths.
+        Ok(Err(if known { Why::paths_not_stored } else { Why::no_such_test }.into()))
+    });
+    answered(&s, known.await.map_err(anyhow::Error::from).flatten())
 }
 
 /// The fields of `body` and the world they belong to, in one object.
@@ -1475,6 +2005,7 @@ fn step_batch(
     w: &mut World,
     n: u64,
     panic_at: Option<u64>,
+    followed: &mut [Followed],
 ) -> Option<(Vec<Trace>, Rows)> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut batch = Vec::with_capacity(n as usize);
@@ -1486,6 +2017,7 @@ fn step_batch(
             w.step().ok()?;
             batch.push(Trace::observe(w));
             rows.observe(w);
+            followed.iter_mut().filter(|f| f.world() == id).for_each(|f| f.observe(w));
         }
         Some((batch, rows))
     }))
@@ -1501,12 +2033,13 @@ fn admin(
     worlds: &mut Vec<Live>,
     stop: &Stop,
 ) {
-    let mut add = |db: &History, made: Result<(u32, World)>| -> Result<u32, String> {
+    let mut add = |db: &History, name: &str, virus: bool, made: Result<(u32, World)>| -> Result<u32, String> {
         let (id, mut world) = made.map_err(|e| e.to_string())?;
         recorder
-            .take_up(id, world.seed, Rows::after(&world), db, SystemTime::now())
+            .take_up(id, world.seed, Rows::from(&world), db, SystemTime::now(), virus)
             .map_err(|e| e.to_string())?;
-        let slot = Arc::new(Slot::new(&mut world));
+        let slot = Arc::new(Slot::new(&mut world, name));
+        slot.stored(world.tick);
         s.worlds
             .write()
             .map_err(|_| "world registry".to_string())?
@@ -1521,12 +2054,14 @@ fn admin(
     };
     match command {
         AdminCommand::Fork { args, reply } => {
+            let (name, virus) = (args.name.clone(), matches!(args.scenario, Scenario::Viral));
             let made = create_fork(db, args, stop);
-            let _ = reply.send(add(db, made));
+            let _ = reply.send(add(db, &name, virus, made));
         }
         AdminCommand::CreateWorld { args, reply } => {
+            let name = args.name.clone();
             let made = create_world_cmd(db, args);
-            let _ = reply.send(add(db, made));
+            let _ = reply.send(add(db, &name, false, made));
         }
         AdminCommand::Probe { args, reply } => {
             let result = (|| -> Result<Value> {
@@ -1586,6 +2121,7 @@ fn pump(
     let mut deadline = Instant::now();
     let mut ticks_since_trim = 0u64;
     let mut batch = 1;
+    let mut followed = vec![];
     // 90% of configured MiB budget (1 MiB = 1,048,576 bytes -> 0.9 * 1,048,576 = 943,718).
     let watchdog_bytes = a.mem_budget.saturating_mul(943_718);
 
@@ -1596,6 +2132,7 @@ fn pump(
         while let Ok(command) = requests.try_recv() {
             admin(command, &s, &mut db, recorder, &mut worlds, &Stop::on(&halt));
         }
+        s.people.watched.take(&mut followed);
         let mut advanced = 0;
         let round = Instant::now();
         let mut commits = Duration::ZERO;
@@ -1610,12 +2147,20 @@ fn pump(
             if n == 0 {
                 continue;
             }
-            let Some((traces, rows)) = step_batch(id, w, n, a.panic_custom_at) else {
+            let Some((traces, rows)) = step_batch(id, w, n, a.panic_custom_at, &mut followed) else {
                 ensure!(id > 0, "canonical tick failure at {}", w.tick);
                 db.quarantine(id, "custom tick failure")?;
                 *w = db.restore(id, db.head(id)?)?;
                 live.stopped = true;
+                live.slot.stop();
                 live.slot.publish(w);
+                followed.retain(|f: &Followed| {
+                    let ends = f.world() == id;
+                    if ends {
+                        f.end();
+                    }
+                    !ends
+                });
                 continue;
             };
             let checkpoint = w.tick % SNAPSHOT_TICKS == 0;
@@ -1627,6 +2172,7 @@ fn pump(
             recorder.rows(id, rows);
             if checkpoint {
                 recorder.bodies(id, Bodies::of(w));
+                live.slot.stored(w.tick);
             }
             {
                 let mut rings = s.ring.lock().map_err(|_| anyhow!("ring mutex"))?;
@@ -1640,6 +2186,8 @@ fn pump(
                     ring.push_back(f);
                 }
             }
+            // Handed over before the picture, so that whoever sees a tick can ask about it.
+            followed.retain_mut(|f| f.world() != id || f.hand_over(w.tick));
             if live.slot.due(count) {
                 live.slot.publish(w);
             }
@@ -1825,6 +2373,7 @@ async fn run() -> Result<()> {
         );
     }
     let original = db.restore(0, db.head(0)?)?;
+    let mut new_virus = false;
     for id in 1..=a.forks {
         if db.ids()?.iter().any(|r| r.0 == id) {
             continue;
@@ -1840,6 +2389,7 @@ async fn run() -> Result<()> {
             2 => {
                 w.patho.set_immune_enabled(true);
                 w.seed_viral_strains(2).map_err(anyhow::Error::msg)?;
+                new_virus = true;
                 "molecular-viral-fork"
             }
             _ => "twin",
@@ -1852,13 +2402,17 @@ async fn run() -> Result<()> {
     let mut worlds = vec![];
     let mut slots = BTreeMap::new();
     let mut rings = BTreeMap::new();
-    for (id, _, _, error) in db.ids()? {
+    for (id, name, _, error) in db.ids()? {
         let head = db.resume(id)?;
         let mut rows = None;
         let mut world = db.restore_seen(id, head, &Stop::default(), &mut |w| Rows::see(&mut rows, w))?;
-        let rows = rows.unwrap_or_else(|| Rows::after(&world));
-        recorder.take_up(id, world.seed, rows, &db, made)?;
-        let slot = Arc::new(Slot::new(&mut world));
+        let rows = rows.unwrap_or_else(|| Rows::from(&world));
+        recorder.take_up(id, world.seed, rows, &db, made, new_virus && id == 2)?;
+        let slot = Arc::new(Slot::new(&mut world, &name));
+        db.copies(id)?.into_iter().for_each(|t| slot.stored(t));
+        if error.is_some() {
+            slot.stop();
+        }
         slots.insert(id, slot.clone());
         rings.insert(id, VecDeque::with_capacity(4096));
         worlds.push(Live {
@@ -1876,6 +2430,14 @@ async fn run() -> Result<()> {
 
     let (requests, incoming) = mpsc::sync_channel(8);
     let owner_key = std::env::var(access::OWNER_ENV).ok();
+    let about = about::about(&original)?.to_string().into();
+    let prepared = about::prepared(&a.checkpoints).unwrap_or_else(|e| {
+        eprintln!("[world-server] the list of prepared worlds cannot be read: {e:#}");
+        vec![]
+    });
+    let people = Arc::new(People::open(&a.people.clone().unwrap_or_else(|| people::path_of(&a.db))));
+    let (lines, copies, stop) = (people.clone(), records.clone(), Stop::on(&halt));
+    std::thread::spawn(move || lines.follow_lines(&copies, &stop));
     let state = Arc::new(App {
         requests,
         rate: a.ticks_per_second,
@@ -1893,19 +2455,35 @@ async fn run() -> Result<()> {
         access: Access::new(owner_key.as_deref(), a.bind.ip()),
         owner_changes: Semaphore::new(OPEN_CHANGES),
         open_changes: Semaphore::new(OPEN_CHANGES),
+        log_changes: Semaphore::new(OPEN_CHANGES),
         opened: Mutex::new(None),
         records,
-        record_fault: Mutex::new(None),
+        visits: Gate::new(&halt),
+        checks: Gate::new(&halt),
+        about,
+        prepared,
+        people,
+        told: Mutex::default(),
     });
     let (ended, rx) = tokio::sync::oneshot::channel();
     let for_the_owner = Router::new()
         .route("/api/forks", post(fork))
         .route("/api/worlds", post(create_custom_world))
         .route("/api/probe", post(field_probe))
+        .route("/api/owner/waiting", get(waiting))
+        .route("/api/owner/words", post(decide))
         .route_layer(from_fn_with_state(state.clone(), guard_owner));
     let for_everybody = Router::new()
         .route("/api/qa/activate/{name}", post(activate_qa))
         .route_layer(from_fn_with_state(state.clone(), guard_open));
+    let for_the_log = Router::new()
+        .route("/api/looks", post(look))
+        .route("/api/watches", post(open_watch))
+        .route("/api/watch/{seq}/answer", post(answer_watch))
+        .route("/api/notes", post(note))
+        .route("/api/mine/delete_words", post(delete_words))
+        .route("/api/specimens", post(keep))
+        .route_layer(from_fn_with_state(state.clone(), guard_log));
     let mut app = Router::new()
         .route("/api/health", get(health))
         .route("/api/qa/checkpoints", get(catalog))
@@ -1923,6 +2501,23 @@ async fn run() -> Result<()> {
         .route("/api/line/{world}/{id}", get(line))
         .route("/api/fate/{world}/{id}", get(fate))
         .route("/api/portrait/{world}/{tick}/{id}", get(portrait))
+        .route("/api/status/{world}", get(status))
+        .route("/api/about", get(about_all))
+        .route("/api/series/{world}", get(series))
+        .route("/api/since/{world}", get(since))
+        .route("/api/shares/{world}", get(shares))
+        .route("/api/prepared", get(prepared_worlds))
+        .route("/api/looks/{world}", get(looks))
+        .route("/api/looks/{world}/{cell}", get(place_looks))
+        .route("/api/watches/{world}", get(watches))
+        .route("/api/specimens", get(specimens))
+        .route("/api/specimen/{number}", get(specimen))
+        .route("/api/log", get(log))
+        .route("/api/log/check", get(check_log))
+        .route("/api/entry/{seq}", get(entry))
+        .route("/api/mine", get(mine))
+        .route("/api/question/{world}", get(question_of))
+        .route("/api/test/{id}", get(swim_test))
         .route("/api/microscopy/confocal", post(microscopy_confocal))
         .route("/api/lab/ancestry", get(ancestry))
         .route("/api/lab/imagination", post(lab_imagination))
@@ -1932,6 +2527,7 @@ async fn run() -> Result<()> {
         .route("/api/{*rest}", any(unknown_address))
         .merge(for_the_owner)
         .merge(for_everybody)
+        .merge(for_the_log)
         .with_state(state.clone());
     if let Some(web) = web {
         app = app.fallback_service(get(static_file).with_state(Arc::new(web)));

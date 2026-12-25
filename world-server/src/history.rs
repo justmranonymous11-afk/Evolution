@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use sim_world::{PhysicalProbeKind, World};
 use std::{io::Read, path::Path, time::Duration};
 
-const FORMAT: u32 = 15;
+/// Form of a full copy as this server writes it.
+pub const FORMAT: u32 = 15;
 const LEGACY_FORMAT_V14: u32 = 14;
 const LEGACY_FORMAT_V13: u32 = 13;
 const LEGACY_FORMAT_V12: u32 = 12;
@@ -227,6 +228,32 @@ impl WriteBuffers {
     }
 }
 
+/// The form of a file with a full copy, from its first bytes.
+pub fn format_of(file: &Path) -> Result<u32> {
+    let mut head = [0; 8];
+    std::fs::File::open(file)?.read_exact(&mut head)?;
+    ensure!(&head[..4] == b"GNSC", "not a full copy");
+    Ok(u32::from_le_bytes(head[4..].try_into()?))
+}
+
+/// Whether this server can load a full copy of that form.
+pub fn opens(version: u32) -> bool {
+    const LEGACY: [u32; 11] = [
+        LEGACY_FORMAT_V14,
+        LEGACY_FORMAT_V13,
+        LEGACY_FORMAT_V12,
+        LEGACY_FORMAT_V11,
+        LEGACY_FORMAT_V9,
+        LEGACY_FORMAT_V8,
+        LEGACY_FORMAT_V7,
+        LEGACY_FORMAT_V6,
+        LEGACY_FORMAT_V5,
+        LEGACY_FORMAT_V4,
+        LEGACY_FORMAT_V3,
+    ];
+    version == FORMAT || LEGACY.contains(&version)
+}
+
 pub fn pack(w: &World) -> Result<(String, Vec<u8>)> {
     RecordEncoder::new(3, 1 << 20)?.snapshot(w)
 }
@@ -237,21 +264,7 @@ pub fn unpack_with_provenance(data: &[u8]) -> Result<UnpackedWorld> {
         "invalid checkpoint"
     );
     let version = u32::from_le_bytes(data[4..8].try_into()?);
-    ensure!(
-        version == FORMAT
-            || version == LEGACY_FORMAT_V14
-            || version == LEGACY_FORMAT_V13
-            || version == LEGACY_FORMAT_V12
-            || version == LEGACY_FORMAT_V11
-            || version == LEGACY_FORMAT_V9
-            || version == LEGACY_FORMAT_V8
-            || version == LEGACY_FORMAT_V7
-            || version == LEGACY_FORMAT_V6
-            || version == LEGACY_FORMAT_V5
-            || version == LEGACY_FORMAT_V4
-            || version == LEGACY_FORMAT_V3,
-        "unsupported checkpoint version"
-    );
+    ensure!(opens(version), "unsupported checkpoint version");
     let n = u64::from_le_bytes(data[8..16].try_into()?);
     ensure!(n <= MAX_STATE, "checkpoint exceeds allocation limit");
     let mut raw = Vec::with_capacity(n as usize);
