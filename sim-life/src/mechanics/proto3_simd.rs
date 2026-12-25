@@ -8138,8 +8138,8 @@ macro_rules! define_proto3_backend {
                                 || !aud.act_work_net_j[l].is_finite()
                                 || !aud.substep_work_pos_j[l].is_finite()
                                 || !aud.substep_work_net_j[l].is_finite();
-                            // The scalar solver adds the same terms in another order. It decides
-                            // alone for a wide body whose work is that close to its budget.
+                            // Both solvers add the same terms >= 0 (one per hinge, at most 32), in
+                            // another order: < 1e-14 apart. So close to a budget the scalar decides.
                             let cap = if WIDE_BODIES {
                                 aud.budget_j[l] * (1.0 - 1e-9)
                             } else {
