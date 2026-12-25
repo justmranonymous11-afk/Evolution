@@ -330,10 +330,14 @@ try {
   await wait(3000)
   await reads()
   await shoot('look', 'Look: what a watch is, and why it is asked.')
-  await page.click('.watch button:has-text("Pick one for me")')
-  await page.waitForFunction(() => document.querySelector('.watch')?.dataset.phase === 'watching' || document.querySelector('.watch .state.said'), null, { polling: 200 })
-  await wait(4000)
-  await reads()
+  // The one that is picked may die before the camera is there; then the sheet says so and one asks again.
+  for (let i = 0; i < 5; i++) {
+    await page.click('.watch button:has-text("Pick one for me")')
+    await page.waitForFunction(() => document.querySelector('.watch')?.dataset.phase === 'watching' || document.querySelector('.watch .state.said'), null, { polling: 200 })
+    await wait(4000)
+    await reads()
+    if (await page.locator('.watch[data-phase="watching"]').count() > 0) break
+  }
   check('the watched body is in the picture', await run('return app.followed !== null && (app.shows(app.followed) || document.querySelector(".watch-tell").textContent.includes("wake"))'))
   await shoot('watching', 'The watch: one body, no numbers.')
   await page.waitForFunction(() => document.querySelector('.watch')?.dataset.phase !== 'watching', null, { polling: 500 })

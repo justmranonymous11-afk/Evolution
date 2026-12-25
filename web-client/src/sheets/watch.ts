@@ -185,6 +185,8 @@ class WatchView {
   }
 
   private wrote = ''
+  /** Why the last watch did not come about, until the next one is asked for. */
+  private why: string | null = null
   private offer(): void {
     const { host, world } = this
     if (!world) {
@@ -194,7 +196,7 @@ class WatchView {
     const off = !host.picture.drawn ? NO_PICTURE : this.paused() ? PAUSED : null
     const about = aboutSeconds(WATCH_TICKS, host.speed.value)
     // Nothing is written anew, and no button is replaced under a finger, while nothing has changed.
-    const now = JSON.stringify([off, about, this.open, this.full, this.unseen, world.id])
+    const now = JSON.stringify([off, about, this.open, this.full, this.unseen, this.why, world.id])
     if (this.wrote === now && this.page.childElementCount > 0) return
     this.wrote = now
     const held = this.page.contains(document.activeElement) || !this.root.closest('[data-sheet]')?.contains(document.activeElement)
@@ -208,6 +210,7 @@ class WatchView {
       if (!host.mayStore) parts.push(make('p', { class: 'state' }, BY_PROGRAM))
       else if (this.open === false) parts.push(make('p', { class: 'state', role: 'status' }, LOG_AWAY))
       else if (this.full !== null) parts.push(make('p', { class: 'state said', role: 'status' }, `${this.full} ${UNCOUNTED}`))
+      if (this.why !== null) parts.push(make('p', { class: 'state said', role: 'status' }, this.why))
       const pick = this.button('Pick one for me', () => void this.pick(this.cell), 'act main')
       const bar = make('div', { class: 'bar' }, pick)
       if (this.unseen !== null && this.cell === null) {
@@ -234,6 +237,7 @@ class WatchView {
     const { host, world } = this
     if (!world || this.phase !== 'offer' || this.busy) return
     this.busy = true
+    this.why = null
     // Nothing may be read off on the way either.
     this.show ??= host.picture.hideReadings()
     this.set('going', this.focused('The server picks a body.'))
@@ -310,9 +314,9 @@ class WatchView {
     this.watched = null
     this.wrote = ''
     this.phase = 'offer'
-    this.offer()
     // The offer says by itself that the log does not answer, or takes no more today.
-    if (why !== LOG_AWAY && why !== this.full) this.page.querySelector('.bar')?.before(make('p', { class: 'state said', role: 'status' }, why))
+    this.why = why === LOG_AWAY || why === this.full ? null : why
+    this.offer()
     this.page.querySelector('button')?.focus({ preventScroll: true })
   }
 
