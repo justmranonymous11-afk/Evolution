@@ -115,7 +115,27 @@ evidence unless it says so.
   come back is likely but not tested here. `v_ratio` at 250,000 is 0.00 and nothing was eaten.
 - **Limits.** Short windows, one pair each, two seeds. Tables: `scratch/evo_tools/notes/mass_halving.md`.
 
+## 5. Is fat too cheap? (brief 5.6), 2026-12-25
+- **Question.** Does floating on fat cost less in the model than in real organisms, by more than a factor of two?
+- **How.** Tissue of all bodies in five saved worlds, income and losses over 512 ticks at tick 250,000, and measured numbers from the literature. Two
+  readers; the second tried to refute the first. No engine change and no new world.
+- **Measured.** Floaters are 18 % fat by volume; about 13 % is the least that floats. Without the fat they would weigh 1048 kg/m3. Real lanternfish that
+  float on wax have 15.6 % fat in fresh mass, about 18 % by volume, so the lift is right.
+- **Compared with real tissue, per volume.** Carbon in fat: 6 times muscle, 9 to 30 times algae; the model has 1. Upkeep of fat: 0.35 of muscle, or none
+  for a pure store; the model has 1.
+- **Result.** Model price divided by real price over a life: 0.46 to 1.77 at the mean age at death (4,426 ticks), 0.30 to 2.75 from early starvation to
+  old age. No direction is established, so nothing is changed.
+- **Not fat alone.** The model gives every tissue the same carbon and nearly the same upkeep. Jelly is 10 to 20 times too dear, nerve upkeep far too cheap.
+- **Seed 20261224 cannot answer for floaters.** The pair of entry 4 (summer temperatures at once, with and without floating bodies, 9,216 ticks from tick
+  40,000) was repeated there. That world had no floating body at tick 40,000 and only two were ever removed: both arms are bit-identical up to about tick
+  45,600 and end alike (244,579 against 242,341 umol). Not a confirmation and not a refutation.
+- **Limits.** Sources were read as search extracts only. The upkeep ratio comes from people. The sum uses the model's own ratio of upkeep to building
+  (about 10 to 1). One seed.
+- **What would reopen it.** Measured carbon and upkeep of storage fat and of ordinary tissue in the same small water organism. How many bodies float after
+  a trial is not a reason.
+
 ## Running since 2026-12-25, do not repeat
-On the cloud machine: seed 20261221 at rate 0.2 on to tick 200,000 (twin of the finished run at 0.05), and the price of fat (brief 5.6).
+On the cloud machine: seed 20261221 at rate 0.2 on to tick 200,000 (twin of the finished run at 0.05), and the normal world
+from tick 200,000 without its floating bodies, with a twin that loses as many bodies drawn at random (closes entry 4).
 
 Free for another computer: brief 5.2 with seed 20261224 (both rates, to tick 80,000), and all of 5.3.

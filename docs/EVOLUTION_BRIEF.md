@@ -201,10 +201,12 @@ checkpoint format). Same total stock.
 filter stays below +10 %. *Cost.* Two days with the format change; filter 10 CPU minutes.
 
 ### 5.6 New after entry 4 of the rounds: what floating costs, and the season
-- **The price of fat.** At tick 250,000 of the normal world 5,608 of 7,948 bodies float (37 of 8,192 at tick 80,000). Being lighter than sea water costs at most 500 uJ on top of the basic 54,000 (`lib.rs` 22879, 901). Where floating bodies spread
-  they shade the bed, where all hunters live. First repeat the pair of entry 4 (summer temperatures, with and without floating bodies) on seed 20261224.
-  Then compare the cost of building and keeping fat with measured cells. Change it only if it is too cheap by that measure, never because it helps
-  swimmers.
+- **The price of fat: studied, no change.** At tick 250,000 of the normal world 5,608 of 7,948 bodies float (37 of 8,192 at tick 80,000). The line of
+  500 uJ (`lib.rs` 22879) is only 0.1 % of a floater's upkeep and is not the price of fat. Fat also takes room from light tissue (about 17 umol C per
+  1,000 ticks) and has its share in building and upkeep. Against real tissue two errors stand against each other: building fat takes 6 or more times too
+  little carbon, keeping it costs 3 or more times too much. Over a life the sum lies between half and twice the real price, and the sources do not say on
+  which side. So nothing is changed. Raising the building carbon alone would hold floaters back, but that would be choosing the half that suits us.
+  Details: entry 5 of `docs/EVOLUTION_ROUNDS.md`.
 - **The season.** A year is longer than two whole runs and no gene can move the best temperature (291 K, `lib.rs` 28643). Two honest ways out, each as a
   new profile: a heritable best temperature with a real cost, or the yearly mean sun for evolution runs. Both change the physics, so the owner decides.
 

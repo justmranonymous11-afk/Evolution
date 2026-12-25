@@ -4,6 +4,7 @@
 > hottest at the north pole, not in the tropics. Both causes work together in the fast world. The short version is entry 4 of `docs/EVOLUTION_ROUNDS.md`.
 > `crash` is the program `budget` in this folder, `look` is `look`, `second/climate.py` is `an_climate.py`. The other small scripts and the tables they name
 > were not kept.
+> Point 5.3 of the second reader ('floating is almost free') is answered by entry 5 of `docs/EVOLUTION_ROUNDS.md`: it looked at one line of the upkeep only.
 
 Marks: MEASURED (file or command), READ IN CODE (file:line in `wt/integ`), GUESS.
 All paths are below ``. My files are in `evo_r1/crash/`, results in `evo_r1/crash/out/`.
