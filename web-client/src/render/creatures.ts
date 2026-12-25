@@ -74,6 +74,11 @@ function shapeKey(c: Creature, nodes: Float32Array): string {
 
 export class Creatures {
   placed: Placed[] = []
+  /** How many of them have a mesh and are drawn. */
+  get shown(): number {
+    return this.placed.reduce((n, p) => n + (p.mesh ? 1 : 0), 0)
+  }
+
   /** Vertices of the body drawn largest, for the on-screen quality check. */
   largestVertexCount = 0
   private readonly gl: GL

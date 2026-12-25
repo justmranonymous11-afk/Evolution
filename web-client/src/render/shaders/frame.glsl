@@ -19,7 +19,7 @@ layout(std140) uniform Frame {
   vec4 uStar;         // rgb colour of the streamed star temperature, w temperature
   vec4 uWorld;        // x reference radius, y streamed sea level, z streamed dust, w streamed sulfate
   vec4 uAir;          // x organic haze from the streamed CH4/CO2, y scale height, z haze height, w cloud height
-  vec4 uSea;          // xyz streamed wind at the focus, w streamed wave height at the focus
+  vec4 uMake;         // x 1 for the full picture, 0 for the cheaper one, y streamed wave height at the focus
   vec4 uDrift;        // xyz streamed current at the focus, w caustic drift, wrapped at 10
   vec4 uFocus;        // xyz camera-relative focus, w focus distance
   vec4 uLamp;         // x observer lamp, y shadow map strength, z illustrative texture, w aperture
@@ -35,6 +35,9 @@ float viewDepth() { return 1.0 / gl_FragCoord.w; }
 #endif
 // Width of the shadow map in metres: it holds organisms close up, the ground from afar.
 float shadowSpan() { return 2.0 / length(vec3(uShadowProj[0].x, uShadowProj[1].x, uShadowProj[2].x)); }
+// Turns a tiled noise off the axes of the planet: a flat piece of ground then cuts through its repeats
+// at a slant, and no row of them lines up.
+const mat3 ASLANT = mat3(0.00, 0.80, 0.60, -0.80, 0.36, -0.48, -0.60, -0.48, 0.64);
 float encodeDepth(float z) { return log2(1.0 + z * uDepth.x) * uDepth.y; }
 float decodeDepth(float d) { return (exp2(d / uDepth.y) - 1.0) / uDepth.x; }
 vec4 project(vec3 rel) {

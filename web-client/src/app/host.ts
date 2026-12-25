@@ -343,7 +343,7 @@ export class Shell implements Host {
       planet, subsolar: app.subsolar(), radiusM: app.world.radiusM, dir: view.dir, distanceM: view.distance, close,
       tick: app.now.drawn.value,
       bodies: close ? app.cellBodies(view.dir) : app.vitals.held?.living ?? app.census?.population ?? null,
-      inView, lamp: app.renderer?.lampOn === true && close,
+      inView, lamp: app.renderer?.lampOn === true && close, longer: app.renderer?.longer ?? 1,
       moved: app.recorder.moved(inView.map((b) => BigInt(b.id)), 32),
     })
     this.show({
