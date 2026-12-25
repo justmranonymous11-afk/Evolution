@@ -143,21 +143,20 @@ def run(folder):
 
 
 def repeated(runs):
-    """The rows of all runs. A run that is another one again gets rows that name those they repeat."""
-    first = {}
+    """The rows of all runs. Where a run is another one again, its rows name those they repeat."""
+    worlds_seen = {}
     for folder in runs:
-        r = json.loads((folder / "run.json").read_text())
-        who, rows = r["identity"], run(folder)
+        who = json.loads((folder / "run.json").read_text())["identity"]
         # The state holds the seed and every setting.
-        same = first.setdefault((who["start_state_blake3"], who["scenario"]), {x["tick"]: x for x in rows})
-        for x in rows:
-            if same.get(x["tick"]) is x:
+        first = worlds_seen.setdefault((who["start_state_blake3"], who["scenario"]), {})
+        for x in run(folder):
+            what = first.setdefault(x["tick"], x)
+            if what is x:
                 yield x
                 continue
-            what = same.get(x["tick"])
             told = ("speed_over_drift", "steering_gain_mm", "directions", "bodies", "group_rule", "mutation_rate")
-            if what is None or any(x[k] != what[k] for k in told):
-                raise SystemExit(f"{folder}: tick {x['tick']} is not what {what and what['source']} has, though both began alike")
+            if any(x[k] != what[k] for k in told):
+                raise SystemExit(f"{folder}: tick {x['tick']} is not what {what['source']} has, though both began alike")
             yield {**x, "id": f"{x['id']}-repeat", "repeat_of": x["id"]}
 
 
