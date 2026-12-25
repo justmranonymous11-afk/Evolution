@@ -415,6 +415,8 @@ async function mouse() {
         if (!p || p.x < 0.3 * w || p.x > 0.7 * w || p.y < 0.2 * h || p.y > 0.8 * h) continue
         // The mouse stands on whole pixels, which are a quarter of a metre wide from there.
         const x = Math.round(p.x), y = Math.round(p.y)
+        // The planet turns under a hand that has not touched it yet, some centimetres a second. That is not a slip.
+        app.outside = null
         return { cell: s.cell, x, y, up: app.groundAt(x, y) }
       }
       return null`)
