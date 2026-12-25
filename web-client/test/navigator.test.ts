@@ -123,6 +123,33 @@ describe('navigator', () => {
     expect(gap(v.dir) / gap(start.dir)).toBeCloseTo(0.5, 3)
   })
 
+  it('comes down on the bed, whatever lay under the middle of the planet', () => {
+    const there = unit([0.5, -0.5, 0.4])
+    for (const under of [3, -9]) {
+      // Land or deep water where the zoom begins, a bed six metres down where it ends.
+      const hilly: Terrain = { ...terrain, ground: (d) => dot(d, start.dir) > 0.999 ? under : BED }
+      const n = new Navigator(hilly, { ...start, distance: 340, tilt: 0, height: 0 })
+      n.update(0)
+      let now = 0
+      while (n.view.distance > 0.8) {
+        n.zoom(0.5, there)
+        for (let i = 0; i < 100; i++) n.update((now += 16))
+      }
+      expect(dot(n.view.dir, there)).toBeGreaterThan(0.9999)
+      expect(n.view.height - BED, `from ${under} m`).toBeCloseTo(0.01, 2)
+      expect(n.view.tilt).toBeCloseTo(naturalTilt(n.view.distance), 2)
+    }
+  })
+
+  it('stays at the height of a body in open water when it lets go of it', () => {
+    const n = nav()
+    n.update(0)
+    n.follow(() => scale(start.dir, 80 + BED + 1.5))
+    settle(n, 16)
+    n.release()
+    expect(settle(n, 20_000).height).toBeCloseTo(BED + 1.5, 3)
+  })
+
   it('follows a moving body until the hand takes over or it is gone', () => {
     const n = nav()
     let at: V3 | null = scale(unit([0.3, -0.59, 0.4]), 74.01)

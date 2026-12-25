@@ -100,8 +100,8 @@ const look = async (shot) => {
     return { mean: sum / n, white: white / n, black: black / n, tiles }
   }, url)
 }
-/** Page coordinates of a direction from the planet centre, on the ground. */
-const onScreen = (dir) => run(`const h = app.terrain.ground(arg), r = app.world.radiusM + Math.max(h, 0)
+/** Page coordinates of a direction from the planet centre, on land or on the sea bed, which is what the pointer picks. */
+const onScreen = (dir) => run(`const h = app.terrain.ground(arg), r = app.world.radiusM + h
   const s = app.screenOf(arg.map((c) => c * r)); return s && [s.x, s.y]`, dir)
 
 // ---------------------------------------------------------------- the first minute, clock by hand
@@ -392,6 +392,8 @@ async function mouse() {
     turns++
   }
   check('wheel zooms from the planet to the sea bed', last.distance <= 0.8 && steady, `${turns} turns, ${last.distance.toFixed(2)} m away`)
+  const above = await run('return app.nav.view.height - app.terrain.ground(app.nav.view.dir)')
+  check('and ends on the bed, not under it or in open water', above > -0.02 && above < 0.3, `${(100 * above).toFixed(0)} cm above it, tilt ${last.tilt.toFixed(2)}`)
   check('no jump on the way', jump < 0.6, `at most ${jump.toFixed(2)} of the distance sideways in one turn`)
   check('the list of places is folded near bodies', await page.getAttribute('#fold-places', 'aria-expanded') === 'false')
 

@@ -18,13 +18,24 @@ const MAX_TILT = 1.95
 export const naturalTilt = (distance: number): number =>
   1.17 * (1 - smoothstep(Math.log(1.2), Math.log(70), Math.log(distance)))
 
+/** 1 within a metre of the focus, 0 from six metres on. */
+const closeness = (distance: number): number => 1 - smoothstep(Math.log(1), Math.log(6), Math.log(distance))
+
 /** The focus rides on the bed close up and on the sea surface or land from afar. */
 export function focusHeight(t: Terrain, dir: V3, distance: number, lift: number): number {
   const ground = t.ground(dir)
   const far = smoothstep(Math.log(6), Math.log(60), Math.log(distance))
-  const near = 1 - smoothstep(Math.log(1), Math.log(6), Math.log(distance))
-  return lerp(ground + lift * near, Math.max(ground, t.seaLevelM), far)
+  return lerp(ground + lift * closeness(distance), Math.max(ground, t.seaLevelM), far)
 }
+
+/** Height of the focus above the bed when nothing else is known, metres. */
+const LIFT = 0.01
+/**
+ * How far above the bed a view keeps its focus. Only a close view says so: from afar the focus is on
+ * the sea surface, and its height over the ground there would lead under the bed or into open water.
+ */
+export const liftOf = (t: Terrain, v: Pick<View, 'dir' | 'height' | 'distance'>): number =>
+  lerp(LIFT, Math.max(0, v.height - t.ground(v.dir)), closeness(v.distance))
 
 /** How a flight ended: at its end, or because a hand or another move took the camera. */
 export type Landing = 'arrived' | 'interrupted'
@@ -52,7 +63,7 @@ export class Navigator {
   private goal: View
   /** On its way to `goal`, before the ground is taken into account. */
   private free: View
-  private lift = 0.01
+  private lift = LIFT
   /** Tilt added by hand or by a flight on top of `naturalTilt`. */
   private lean = 0
   private flight: { path: Way; from: View; start: number; land: (how: Landing) => void } | null = null
@@ -92,7 +103,7 @@ export class Navigator {
 
   private adopt(v: View): void {
     this.lean = v.tilt - naturalTilt(v.distance)
-    this.lift = v.height - this.terrain.ground(v.dir)
+    this.lift = liftOf(this.terrain, v)
   }
 
   get flying(): boolean {
@@ -174,7 +185,7 @@ export class Navigator {
   release(): void {
     if (!this.target) return
     this.target = null
-    this.lift = this.goal.height - this.terrain.ground(this.goal.dir)
+    this.lift = liftOf(this.terrain, this.goal)
   }
 
   /** Shift the focus on screen, for example to make room for a panel. */
