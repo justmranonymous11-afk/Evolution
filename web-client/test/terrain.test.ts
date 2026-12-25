@@ -4,7 +4,8 @@ import { cubeDirections, cubeNeighbor, cubeTexel } from '../src/geo/cube'
 import { CELLS, cellGrid, nearestCell } from '../src/geo/icosphere'
 import { Surface } from '../src/geo/surface'
 import { dot, type V3 } from '../src/geo/vec'
-import { growTerrain } from '../src/render/terrain'
+import { terrainShare } from '../src/render/ground'
+import { addedHeight, growTerrain } from '../src/render/terrain'
 import { WATER_A, WATER_B } from '../src/render/water'
 
 describe('cube grid', () => {
@@ -59,6 +60,26 @@ describe('terrain between the cells', () => {
     expect(Math.max(...means.map(Math.abs))).toBeLessThan(0.15)
     // And yet there is relief.
     expect(Math.sqrt(square / area.reduce((a, b) => a + b, 0))).toBeGreaterThan(0.2)
+  })
+
+  it('is read between its texels as smoothly as the shader reads it', () => {
+    for (let i = 0; i < 6 * size * size; i += 97) expect(addedHeight(terrain, at(i), size)).toBeCloseTo(added(i), 5)
+    // Across the shore of a continent and over the edge of a face, in steps of a centimetre.
+    let last: number | null = null
+    for (let a = 0.2; a < 1.2; a += 0.01 / R) {
+      const h = addedHeight(terrain, [Math.cos(a), Math.sin(a), 0.02], size)
+      if (last !== null) expect(Math.abs(h - last)).toBeLessThan(0.12)
+      last = h
+    }
+  })
+
+  it('stands in full where a click on land leads and leaves the ground as streamed close up', () => {
+    expect(terrainShare(34)).toBe(1)
+    expect(terrainShare(340)).toBe(1)
+    expect(terrainShare(17)).toBeGreaterThan(0)
+    expect(terrainShare(17)).toBeLessThan(1)
+    expect(terrainShare(10)).toBe(0)
+    expect(terrainShare(0.1)).toBe(0)
   })
 
   it('leaves the open sea alone and is the same every time', () => {

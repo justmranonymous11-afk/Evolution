@@ -140,9 +140,11 @@ void main() {
   }
   color *= 1.0 + 0.9 * pow(sat(dot(-v, l.dir)), 3.0) * (1.0 - nv); // forward scattering at thin edges
 
-  // What lies behind, bent a little by the body.
+  // What lies behind, bent a little by the body. In the fold beside another part of the body that is
+  // more of its flesh and not the bed.
   vec2 bend = vec2(dot(n, uRight.xyz), dot(n, uUp.xyz)) * radius / px * 0.5;
-  color += textureLod(uBehind, (gl_FragCoord.xy - bend) / uDepth.zw, 0.0).rgb * pass;
+  vec3 flesh = color / max(1.0 - pass, vec3(0.05));
+  color += mix(flesh, textureLod(uBehind, (gl_FragCoord.xy - bend) / uDepth.zw, 0.0).rgb, smoothstep(0.4, 0.9, open)) * pass;
 
   // Wet surface. Soft tissue nearly matches the index of water; cuticle and mineral do not. Mineral
   // grains under the skin show only as glitter inside the highlights, where they mirror the light.

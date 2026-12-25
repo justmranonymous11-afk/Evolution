@@ -7,7 +7,7 @@ import type { WorldModel } from '../model/world'
 import { Creatures, pigmentOf } from './creatures'
 import { FieldMaps } from './fields'
 import { buffer, checkFramebuffer, depthTexture, type GL, Program, Target } from './gl'
-import { Ground, PATCH_VIEW_M } from './ground'
+import { Ground, terrainShare } from './ground'
 import { Meter } from './meter'
 import { noiseTexture } from './noise'
 import { starColor } from './spectrum'
@@ -29,8 +29,6 @@ const HAZE_SCALE_M = 0.8
 const CLOUD_HEIGHT_M = 4.6
 /** From here on out the ground casts the shadows, closer in the organisms do. */
 const RELIEF_VIEW_M = 6
-/** Past this distance the terrain finer than a cell shows in full. */
-const TERRAIN_VIEW_M = 90
 /** Past this distance the shadow map holds the whole planet with its peaks. */
 const GLOBE_VIEW_M = 40
 const PEAK_M = 22
@@ -244,13 +242,13 @@ export class Renderer {
     }
     const b = this.resize(settings.pixelRatio)
     const pose = poseOf(view, surface.radiusM)
-    this.ground.update(surface, view.dir, view.distance)
     if (settings.texture) this.terrain.update(planet, surface.radiusM)
     if (this.terrain.terrain && this.raised !== this.terrain.revision) {
       this.ground.raise(this.terrain.terrain)
       this.raised = this.terrain.revision
     }
-    const lift = settings.texture && this.raised > 0 ? smoothstep(PATCH_VIEW_M, TERRAIN_VIEW_M, view.distance) : 0
+    this.ground.update(surface, view.dir, view.distance)
+    const lift = settings.texture && this.raised > 0 ? terrainShare(view.distance) : 0
     const span = world.life.sample()
     this.creatures.update(world, span, pose.focus, pose.eye, pose.forward, b.height / (2 * TAN_HALF_FOV), info.seaLevelM)
     const relief = view.distance >= RELIEF_VIEW_M
