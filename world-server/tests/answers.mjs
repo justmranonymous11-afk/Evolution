@@ -2,20 +2,36 @@
 // run-time checks of the browser client.
 // Use: node --experimental-strip-types answers.mjs URL [WORLD [write OWNER_KEY]]
 // `write` also adds to the people log, so give it only to a server made for a test.
-import { ANSWERS, FIGURE_KEYS, parse, pathOf, readRefusal } from '../../web-client/src/net/contract.ts'
+import { ANSWERS, FIGURE_KEYS, parse, pathOf, readRefusal, STORED_ONCE } from '../../web-client/src/net/contract.ts'
 
 const base = process.argv[2]
 const world = Number(process.argv[3] ?? 0)
 const checked = {}
 const faults = []
+const strange = new Set()
+/** What older answers have for others than the page, as the contract says. */
+const NOT_FOR_THE_PAGE = {
+  'GET /api/health': ['macro_wire_version'],
+  // The numbers pass 2^53, so a browser reads them wrongly.
+  'GET /api/organism/{world}/{id}': ['surface_tags', 'self_tag', 'patho'],
+}
 
-/** The answer as the browser client reads it, or with `whole` as it was sent: the client leaves out keys it does not know. */
-async function ask(address, words, query = {}, { headers = {}, body, status, whole = false } = {}) {
+const isFields = (v) => typeof v === 'object' && v !== null && !Array.isArray(v)
+/** Keys that were sent and that the client leaves out, because the contract does not name them. */
+const unnamed = (sent, read, at = '') => Array.isArray(sent)
+  ? sent.flatMap((v, i) => unnamed(v, read?.[i], `${at}[]`))
+  : isFields(sent) && isFields(read)
+    ? Object.keys(sent).flatMap((k) => k in read ? unnamed(sent[k], read[k], `${at}.${k}`) : [`${at}.${k}`])
+    : []
+
+/** The answer as the browser client reads it. Every key the server sends has to be in the contract. */
+async function ask(address, words, query = {}, { headers = {}, body, status, came } = {}) {
   const path = pathOf(address, words, query)
   const method = address.split(' ')[0]
   const sent = body === undefined ? { method, headers }
     : { method, headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) }
   const response = await fetch(new URL(path, `${base}/`), sent)
+  came?.push(response.status)
   if (status != null && response.status !== status) faults.push(`${path}: status ${response.status}, not ${status}`)
   const text = await response.text()
   if (!response.ok) {
@@ -30,8 +46,11 @@ async function ask(address, words, query = {}, { headers = {}, body, status, who
     faults.push(`${path}: ${JSON.stringify(parsed)}`)
     return null
   }
+  for (const key of new Set(unnamed(JSON.parse(text), parsed.value))) {
+    if (!NOT_FOR_THE_PAGE[address]?.includes(key.split('.')[1])) strange.add(`${address}: the contract does not name ${key}`)
+  }
   checked[address] = (checked[address] ?? 0) + 1
-  return whole ? JSON.parse(text) : parsed.value
+  return parsed.value
 }
 
 const wanted = [
@@ -107,8 +126,18 @@ if (process.argv[4] === 'write') await write(process.argv[5])
 async function write(owner) {
   const random = (n) => [...crypto.getRandomValues(new Uint8Array(n))].map((b) => b.toString(16).padStart(2, '0')).join('')
   const [me, other] = [random(32), random(32)].map((k) => ({ 'X-Genesis-Key': k }))
-  const add = (address, words, body, status = 201, headers = me) => ask(address, words, {}, { headers, body, status })
   const must = (what, holds) => { if (!holds) faults.push(what) }
+  const sent = []
+  /** What is stored is sent twice at once, as if no answer had come: one request is new, and both have the same answer. */
+  async function add(address, words, body, status = 201, headers = me) {
+    if (status >= 400 || !STORED_ONCE.includes(address)) return ask(address, words, {}, { headers, body, status })
+    const [came, asked] = [[], { request_id: random(16), ...body }]
+    const [one, two] = await Promise.all([1, 2].map(() => ask(address, words, {}, { headers, body: asked, came })))
+    must(`${address}: sent twice at once: ${came}`, status === null && one === null || came.sort().join() === '200,201')
+    must(`${address}: two answers to one request`, JSON.stringify(one) === JSON.stringify(two))
+    if (one !== null) sent.push([address, words, headers, asked, one])
+    return one
+  }
   const here = { world, world_key }
   const now = async () => (await ask('GET /api/status/{world}', { world })).tick
   const until = async (tick) => { while (await now() < tick) await new Promise((r) => setTimeout(r, 200)) }
@@ -134,7 +163,7 @@ async function write(owner) {
   // as many as one browser may have open. The way of each is known from the tick that its answer names.
   const opened = []
   for (const cell of [null, null, null, null]) {
-    opened.push(await ask('POST /api/watches', {}, {}, { headers: me, body: { ...here, cell }, status: 201, whole: true }))
+    opened.push(await add('POST /api/watches', {}, { ...here, cell }))
   }
   await add('POST /api/watches', {}, { ...here, cell: null }, 429)
   must('a watch begins', opened.some((w) => w.begin_from_tick !== null))
@@ -188,6 +217,17 @@ async function write(owner) {
     before = page.next_before
   }
   must('looks and notes', await total('look,note') === looksBefore + 2)
+
+  // Later, also when it would be refused by now, everything still has its first answer, and nothing is new.
+  const entries = await total(null)
+  must('everything that is stored was sent twice', new Set(sent.map(([address]) => address)).size === 4)
+  for (const [address, words, headers, asked, first] of sent) {
+    const { words: written, ...rest } = await ask(address, words, {}, { headers, body: asked, status: 200 })
+    must(`${address}: another answer later`, Object.entries(rest).every(([k, v]) => JSON.stringify(v) === JSON.stringify(first[k])))
+    must(`${address}: its words`, written?.text === first.words?.text)
+    await ask(address, words, {}, { headers, body: { ...asked, text: 'something else' }, status: 400 })
+  }
+  must('nothing is stored twice', await total(null) === entries)
   const mine = (await ask('GET /api/mine', {}, {}, { headers: me })).entries
   must('export', mine.length > 8 && mine.some((e) => e.kind === 'specimen'))
   must('nobody can be told from a look', mine.every((e) => e.kind !== 'look'))
@@ -196,5 +236,6 @@ async function write(owner) {
 }
 
 console.log(JSON.stringify({ checked, states: [...states] }, null, 1))
+faults.push(...strange)
 for (const f of faults) console.error(f)
 process.exitCode = faults.length > 0 || wanted.some((address) => !checked[address]) ? 1 : 0

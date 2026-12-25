@@ -6,7 +6,8 @@
  * not one. Keys the page does not know are ignored, so the server may add some.
  *
  * Ticks and ids are whole numbers, hashes lower-case hex, and the unit is the end of the key
- * (`_mm_s`, `_k`, `_ticks`). `null` means "not known" or "does not apply", never zero.
+ * (`_mm_s`, `_k`, `_ticks`). `null` means "not known" or "does not apply", never zero. Keys that came
+ * later are read with `added`, so that an answer without them is still understood.
  */
 
 // ---------------------------------------------------------------- checks
@@ -52,6 +53,13 @@ export const oneOf = <const T extends readonly string[]>(...words: T): Check<T[n
   typeof v === 'string' && words.includes(v) ? v : refuse(at, `one of ${words.join(', ')}`, v)
 
 export const orNull = <T>(check: Check<T>): Check<T | null> => (v, at) => v === null ? null : check(v, at)
+
+/** A key that older servers and older entries do not have. Without it the value is `without`. */
+function added<T>(check: Check<T>): Check<T | null>
+function added<T, const W>(check: Check<T>, without: W): Check<T | W>
+function added<T>(check: Check<T>, without: unknown = null): Check<unknown> {
+  return (v, at) => v === undefined ? without : check(v, at)
+}
 
 export const list = <T>(check: Check<T>, low = 0, high = Infinity): Check<T[]> => (v, at) => {
   if (!Array.isArray(v)) return refuse(at, 'a list', v)
@@ -129,6 +137,16 @@ export const day: Check<string> = (v, at) =>
 
 /** The first keys of every new answer about one world. */
 const world = { world: whole(), world_key: hex(16), tick }
+
+/**
+ * Where the gene hash "at birth" of a body comes from: the record of its birth, the first copy of a
+ * world whose record began later (no virus had changed the body by then), or nowhere, because a virus had.
+ */
+export const BIRTH_GENES = ['recorded', 'first_copy', 'unknown'] as const
+export type BirthGenes = typeof BIRTH_GENES[number]
+const birthGenes = added(oneOf(...BIRTH_GENES))
+const knownGenes = (b: { genome_hash: string | null; birth_genes: BirthGenes | null }): string | null =>
+  b.genome_hash === null && b.birth_genes !== 'unknown' ? 'genome_hash is null only when the genes at birth are unknown' : null
 
 export const LIFE_STATES = ['awake', 'dormant', 'dead'] as const
 export type LifeState = typeof LIFE_STATES[number]
@@ -325,6 +343,8 @@ const organism = object({
   own_speed_mm_s: between(0, Infinity),
   drift_speed_mm_s: between(0, Infinity),
   holds_bed: flag,
+  /** How recently it was fed, not how much is in it: see the figure `organism_gut_fill`. */
+  gut_fill: added(share),
 })
 
 const phylogeny = object({
@@ -424,10 +444,12 @@ const causal = object({
 export const LINE_ENDS = ['founder', 'record_cut', 'vent_cell'] as const
 export type LineEnd = typeof LINE_ENDS[number]
 
-const step = object({
+const step = ruled(object({
   /** 0 for the asked body, 1 for its parent. */
   step: count,
-  id, birth_tick: tick, generation: count, genome_hash: hex(16),
+  id, birth_tick: tick, generation: count,
+  /** The genes at birth; null when nobody knows them any more. */
+  genome_hash: orNull(hex(16)), birth_genes: birthGenes,
   parent: orNull(id), second_parent: orNull(id),
   /** Every stored copy in which this ancestor stands for the line, newest first. */
   copies: list(object({
@@ -437,7 +459,7 @@ const step = object({
     /** Whether `/api/portrait` has a body for this tick and id. */
     portrait: flag,
   })),
-})
+}), knownGenes)
 
 const line = ruled(object({
   ...world, id, follow: oneOf('first', 'second'),
@@ -471,7 +493,10 @@ const line = ruled(object({
 
 const fate = ruled(object({
   ...world, id, state: oneOf(...LIFE_STATES),
-  birth_tick: tick, generation: count, genome_hash: hex(16), parent: orNull(id), second_parent: orNull(id),
+  birth_tick: tick, generation: count,
+  /** The genes at birth; null when nobody knows them any more. */
+  genome_hash: orNull(hex(16)), birth_genes: birthGenes,
+  parent: orNull(id), second_parent: orNull(id),
   /** Where it is, or where it died; null when that was not recorded. */
   cell: orNull(cell),
   dormant_since_tick: orNull(tick),
@@ -483,11 +508,13 @@ const fate = ruled(object({
   if ((f.state === 'dead') !== (f.death !== null)) return 'death must be filled for a dead body, and only then'
   if ((f.state === 'dormant') !== (f.dormant_since_tick !== null)) return 'dormant_since_tick must be filled for a dormant body, and only then'
   if (f.line_ended !== (f.state === 'dead' && f.descendants.living + f.descendants.dormant === 0)) return 'line_ended does not fit the counts'
-  return null
+  return knownGenes(f)
 })
 
 const portrait = ruled(object({
-  ...world, id, state: oneOf('awake', 'dormant'), cell, generation: count, genome_hash: hex(16),
+  ...world, id, state: oneOf('awake', 'dormant'), cell, generation: count,
+  /** The genes it had in this copy, which a virus may have changed since its birth. */
+  genome_hash: hex(16), birth_genes: birthGenes,
   pigment_nm: whole(), nodes: orNull(whole(1)),
   /** Null when dormant: there is no body to show. */
   body: orNull(body),
@@ -519,6 +546,8 @@ const status = object({
   copy_every_ticks: whole(1), newest_copy_tick: orNull(tick), next_copy_tick: orNull(tick),
   /** Whether the people log answers. */
   log: oneOf('open', 'offline'),
+  /** Whether the family record answers. */
+  record: added(oneOf('open', 'offline'), 'open'),
 })
 
 /** What the page can open a method sheet for. figures.json on the server has one entry for each. */
@@ -526,7 +555,9 @@ export const FIGURE_KEYS = [
   'tick', 'ticks_per_s', 'living', 'dormant', 'births', 'deaths', 'founders', 'planet_diameter',
   'organism_nodes', 'organism_length', 'organism_birth_tick', 'organism_age', 'organism_generation',
   'organism_own_speed', 'organism_drift_speed', 'organism_depth', 'organism_biomass', 'organism_energy',
-  'organism_viral_load', 'organism_tissue', 'organism_pigment', 'death_cause', 'descendants',
+  'organism_viral_load', 'organism_tissue', 'organism_pigment', 'organism_gut_fill', 'organism_lowest_point',
+  'organism_parents', 'organism_mirror_symmetry', 'organism_rotational_symmetry', 'organism_side_branches',
+  'death_cause', 'descendants',
   'place_living', 'place_depth', 'place_visits', 'line_steps', 'births_two_parents',
   'temperature', 'sea_level', 'largest_family_share', 'families_left', 'survivors',
   'layer_age', 'layer_thickness', 'carbon_isotope', 'iridium', 'fossils',
@@ -538,7 +569,8 @@ export const FIGURE_KEYS = [
 export type FigureKey = typeof FIGURE_KEYS[number]
 
 const about = ruled(object({
-  engine_commit: hex(40),
+  /** Null when the program was built where nobody could say. */
+  engine_commit: orNull(hex(40)),
   /** True when the program was built from changed files. */
   engine_changed: flag,
   program_blake3: hex(64),
@@ -587,7 +619,7 @@ const seriesRow = object({
 })
 export type SeriesRow = Typed<typeof seriesRow>
 
-export const EVENT_KINDS = ['impact', 'great_eruption', 'glaciation', 'virus_released', 'less_light', 'field_probe'] as const
+export const EVENT_KINDS = ['impact', 'great_eruption', 'virus_released', 'less_light', 'field_probe'] as const
 const event = object({ kind: oneOf(...EVENT_KINDS), tick, cell: orNull(cell), by_people: flag })
 
 const series = ruled(object({
@@ -615,7 +647,10 @@ const since = ruled(object({
   }),
   /** One for each id that was asked for, in that order. */
   followed: list(object({
-    id, state: oneOf(...LIFE_STATES), changed: flag, death, descendants, line_ended: flag,
+    id, state: oneOf(...LIFE_STATES), changed: flag,
+    /** "It woke between tick x and y": who is awake is looked at every 64 ticks. Null when it did not wake, or fell dormant again. */
+    woke_between: added(orNull(ruled(list(tick, 2, 2), (t) => t[0] < t[1] ? null : 'the first tick must be the earlier one'))),
+    death, descendants, line_ended: flag,
   }), 0, 16),
 }), (s) => {
   if (s.causes.reduce((n, c) => n + c.count, 0) !== s.died) return 'causes: the counts do not add up to died'
@@ -662,7 +697,7 @@ const prepared = object({
 
 // ---------------------------------------------------------------- S4: the people log
 
-export const LOG_KINDS = ['look', 'watch', 'specimen', 'note', 'prediction', 'outcome', 'plan', 'result', 'test', 'correction'] as const
+export const LOG_KINDS = ['lot', 'look', 'watch', 'specimen', 'note', 'prediction', 'outcome', 'plan', 'result', 'test', 'correction'] as const
 export type LogKind = typeof LOG_KINDS[number]
 
 /**
@@ -704,6 +739,8 @@ const watchCounts = object({
   moved_by_itself: count, water_carried_it: count, did_not_move: count, could_not_tell: count, died: count, not_finished: count,
 })
 export type WatchCounts = Typed<typeof watchCounts>
+/** Only bodies that were drawn from all that were awake, each once. `watchLimit` holds for these and for no others. */
+const countsByLot = added(watchCounts)
 
 const watchOpened = object({
   /** Log entry, needed to send the answer. */
@@ -714,8 +751,16 @@ const watchOpened = object({
   organism: id, cell, watch_ticks: whole(1),
   /** The watch must begin at or before this tick. */
   begin_by_tick: tick,
-  /** Enough to repeat the choice: see the document. `index` counts awake bodies by rising id. */
-  draw: object({ seq: whole(1), tick, value: hex(16), candidates: whole(1), index: count, cell: orNull(cell) }),
+  /** The first tick whose way is measured, and so the least `from_tick`. Null when the body was not awake any more. */
+  begin_from_tick: added(orNull(tick)),
+  /**
+   * Enough to repeat the choice once the day is over: see the document. `index` counts awake bodies by
+   * rising id. The entry `secret_seq` of the log had the hash of the secret before anything was drawn.
+   */
+  draw: object({
+    seq: whole(1), tick, value: hex(16), candidates: whole(1), index: count, cell: orNull(cell),
+    secret_seq: added(whole(1)), secret_hash: added(hex(64)),
+  }),
 })
 
 const watchAnswered = ruled(object({
@@ -731,24 +776,34 @@ const watchAnswered = ruled(object({
     /** Millimetres east, north and up from its start. */
     body_path_mm: list(vec3, 1), water_path_mm: list(vec3, 1),
   })),
-  /** The person and the instrument say different things about "by itself" (1 mm is the border). */
-  disagree: flag,
+  /** The person and the instrument say different things about "by itself" (1 mm is the border). Null when nothing was measured. */
+  disagree: orNull(flag),
+  /** It came more than 30 minutes after the watch was opened: stored, but its watch stays "not finished". */
+  late: added(flag, false),
   counts: watchCounts,
+  counts_by_lot: countsByLot,
 }), (w) => {
   if (w.to_tick < w.from_tick) return 'to_tick is before from_tick'
+  if (w.disagree === true && w.measured === null) return 'disagree needs a measurement'
   const m = w.measured
   return m && m.body_path_mm.length !== m.water_path_mm.length ? 'measured: the two paths have different lengths' : null
 })
 
 const watches = object({
-  ...world, counts: watchCounts,
-  days: list(object({ day_utc: day, counts: watchCounts })),
+  ...world, counts: watchCounts, counts_by_lot: countsByLot,
+  days: list(object({ day_utc: day, counts: watchCounts, counts_by_lot: countsByLot })),
 })
 
-const kept = object({
+const kept = ruled(object({
   seq: whole(1), number: whole(1), world_key: hex(16), organism: id, tick, state: oneOf('awake', 'dormant'),
-  genome_hash: hex(16), digest: hex(64), genes_match: flag, words,
-})
+  /** The genes of now, which are the ones that were kept. */
+  genome_hash: hex(16), digest: hex(64),
+  /** Whether they are those of its birth. Null when nobody knows those any more. */
+  genes_match: orNull(flag),
+  /** A virus changed its genes at least once. */
+  genes_changed_since_birth: added(flag),
+  birth_genes: birthGenes, words,
+}), (k) => k.genes_match === null && k.birth_genes !== 'unknown' ? 'genes_match is null only when the genes at birth are unknown' : null)
 
 const specimenCard = object({
   number: whole(1), seq: whole(1), utc, world_key: hex(16),
@@ -765,10 +820,14 @@ const specimens = object({ total: count, items: list(specimenCard), next_before:
 /** The download. Numbers that pass 2^53 are hex text. */
 const specimen = object({
   format: oneOf('genesis specimen 1'),
-  number: whole(1), seq: whole(1), utc, world_key: hex(16), seed: whole(), engine_commit: hex(40), engine_format: whole(1),
+  number: whole(1), seq: whole(1), utc, world_key: hex(16), seed: whole(),
+  /** Null when the program was built where nobody could say. */
+  engine_commit: orNull(hex(40)), engine_format: whole(1),
   tick, organism: id, parent: orNull(id), second_parent: orNull(id), birth_tick: tick, generation: count, cell,
   state: oneOf('awake', 'dormant'),
   genome_hash: hex(16), digest: hex(64),
+  /** Null for a specimen that was kept before this was noted. */
+  genes_changed_since_birth: added(flag),
   genome: object({
     pigment_nm: whole(), plan_horizon: whole(0, 3), self_tag: hex(16), surface_tags: list(hex(16), 3, 3),
     loci: list(object({
@@ -790,10 +849,26 @@ const entryHead = {
 }
 const data = <S extends Shape>(shape: S) => ({ ...entryHead, data: object(shape) })
 const entry = byKind('kind', {
+  /** A new secret for the draws of a day: its hash. `ended` gives the secret of the day before, if there was one. */
+  lot: data({
+    day_utc: day, secret_hash: hex(64),
+    ended: orNull(object({
+      /** The entry that had its hash. */
+      seq: whole(1), day_utc: day,
+      /** Null when it was lost. Then nobody can check the draws of that day. */
+      secret: orNull(hex(64)),
+    })),
+  }),
   look: data({}),
+  /** An opened watch has null in what belongs to its answer, an answered one in what belongs to its draw. */
   watch: data({
     number: whole(1), stage: oneOf('opened', 'answered'), opened_seq: orNull(whole(1)), answer: orNull(oneOf(...WATCH_ANSWERS)),
-    from_tick: orNull(tick), to_tick: orNull(tick), own_mm: orNull(number), water_mm: orNull(number), rose_mm: orNull(number), disagree: flag,
+    from_tick: orNull(tick), to_tick: orNull(tick), own_mm: orNull(number), water_mm: orNull(number), rose_mm: orNull(number),
+    disagree: orNull(flag), late: added(orNull(flag)),
+    /** BLAKE3 of the stored way. */
+    track: added(orNull(hex(64))),
+    candidates: added(orNull(whole(1))), drawn_in_cell: added(orNull(cell)), secret_seq: added(orNull(whole(1))),
+    value: added(orNull(hex(16))), index: added(orNull(count)),
   }),
   specimen: data({ number: whole(1), genome_hash: hex(16), digest: hex(64) }),
   note: data({ about_seq: orNull(whole(1)) }),
@@ -826,12 +901,20 @@ const oneEntry = object({ entry })
 const chain = ruled(object({
   entries: count, checked_utc: utc, holds: flag,
   first_bad_seq: orNull(whole(1)), newest_hash: hex(64),
+  /** Draws of watches: repeated and right; of a day that is not over; of a day whose secret was lost. */
+  draws: added(object({ checked: count, waiting: count, lost: count })),
 }), (c) => c.holds === (c.first_bad_seq === null) ? null : 'first_bad_seq must be there when the chain does not hold, and only then')
 
-const waiting = object({ total: count, items: list(object({ seq: whole(1), utc, kind: oneOf(...LOG_KINDS), words })), next_before: orNull(whole(1)) })
-const released = object({ seq: whole(1), state: oneOf('shown', 'hidden', 'deleted') })
+const waiting = object({
+  total: count, items: list(object({ seq: whole(1), utc, kind: oneOf(...LOG_KINDS), words })), next_before: orNull(whole(1)),
+  /** To note down: only with an old hash can anybody show later that the end of the log was not cut off. */
+  log: added(object({ entries: count, newest_hash: hex(64) })),
+})
+/** False: somebody read the log just then, so the words are gone from every answer but not yet from the disk. */
+const cleared = added(orNull(flag))
+const released = object({ seq: whole(1), state: oneOf('shown', 'hidden', 'deleted'), cleared })
 const mine = object({ exported_utc: utc, entries: list(entry) })
-const deletedWords = object({ deleted: count })
+const deletedWords = object({ deleted: count, cleared })
 
 // ---------------------------------------------------------------- S5: the question, predictions
 
@@ -847,7 +930,9 @@ const swimTest = ruled(object({
   engine_format: orNull(whole(1)),
   /** Name of the physics settings. */
   profile: text,
-  /** `own_settings` is the present way. The rest are older ones, or side tests of other groups or changed brains. */
+  /** Chance that a newborn has a mutation, before ultraviolet light raises it. Null: the score does not name it. */
+  mutation_rate: added(orNull(between(0, 1))),
+  /** `own_settings` is the present way. The rest are older ones, side tests, or worlds that were changed. Never shown. */
   way: text,
   /** Null when no body could be tested. */
   speed_over_drift: orNull(between(0, Infinity)), steering_gain_mm: orNull(number),
@@ -867,6 +952,8 @@ const swimTest = ruled(object({
   /** The test this one repeats, if any. */
   repeat_of: orNull(text),
   has_paths: flag,
+  /** The file the score was read from. */
+  source: added(text),
 }), (t) => {
   if (t.counts_now !== (t.not_counted === null)) return 'not_counted must say why when counts_now is false, and only then'
   if ((t.bodies === 0) !== (t.speed_over_drift === null)) return 'a value needs at least one tested body'
@@ -884,7 +971,9 @@ const question = ruled(object({
   /** `not_tested_yet`: no score. `nobody_fits`: tested, and no body could take part. */
   here: object({
     state: oneOf('tested', 'not_tested_yet', 'nobody_fits', 'not_testable'),
-    newest_test: orNull(text), next_test_tick: orNull(tick), every_ticks: orNull(whole(1)),
+    newest_test: orNull(text),
+    /** Both null while this server does not test its own world. */
+    next_test_tick: orNull(tick), every_ticks: orNull(whole(1)),
   }),
   /** Worlds, not tests: each seed counts once, by its rows with `counts_now`. */
   counted: object({
@@ -892,7 +981,7 @@ const question = ruled(object({
     /** Test with the highest speed; null when none counts. */
     fastest: orNull(text),
   }),
-  /** Worlds that reached both numbers in a row that does not count now. */
+  /** Worlds of older physics, by seed and physics, that reached both numbers in at least one test. */
   earlier_reached_both: count,
   /** Newest first. */
   tests: list(swimTest),
@@ -1084,6 +1173,11 @@ export type Answer<A extends Address> = Typed<typeof ANSWERS[A]>
 
 /** What the page sends. Every request that writes to the log names the world twice: number and key. */
 const here = { world: whole(), world_key: hex(16) }
+/**
+ * 32 random digits, made for one entry and kept until there is an answer. The same key and the same
+ * `request_id` get the first answer again and store nothing twice.
+ */
+const once = { request_id: hex(32) }
 const upTo = (most: number): Check<string> => (v, at) => {
   const s = text(v, at)
   return [...s].length <= most ? s : refuse(at, `at most ${most} characters`, s)
@@ -1096,24 +1190,28 @@ export const REQUESTS = {
   /** `visit`: random, made once for each page load, never stored with the browser key. */
   'POST /api/looks': object({ ...here, visit: hex(16), cell }),
   /** `cell`: choose among the bodies of one place; null for the whole planet. */
-  'POST /api/watches': object({ ...here, cell: orNull(cell) }),
-  /** `to_tick` is null unless the body died or the watch was left. */
-  'POST /api/watch/{seq}/answer': object({ answer: oneOf(...WATCH_ANSWERS), from_tick: orNull(tick), to_tick: orNull(tick), text: upTo(WORDS_MAX) }),
-  'POST /api/specimens': object({ ...here, organism: id, name: upTo(NAME_MAX), text: upTo(WORDS_MAX), signed: upTo(NAME_MAX) }),
+  'POST /api/watches': object({ ...once, ...here, cell: orNull(cell) }),
+  /** `to_tick` is null unless the body died or the watch was left. Both ticks are null when it was left before it began. */
+  'POST /api/watch/{seq}/answer': object({ ...once, answer: oneOf(...WATCH_ANSWERS), from_tick: orNull(tick), to_tick: orNull(tick), text: upTo(WORDS_MAX) }),
+  'POST /api/specimens': object({ ...once, ...here, organism: id, name: upTo(NAME_MAX), text: upTo(WORDS_MAX), signed: upTo(NAME_MAX) }),
   'POST /api/notes': object({
-    ...here, tick: orNull(tick), cell: orNull(cell), organism: orNull(id), about_seq: orNull(whole(1)),
+    ...once, ...here, tick: orNull(tick), cell: orNull(cell), organism: orNull(id), about_seq: orNull(whole(1)),
     text: upTo(WORDS_MAX), signed: upTo(NAME_MAX),
   }),
   'POST /api/owner/words': object({ seq: whole(1), action: oneOf('show', 'hide', 'delete') }),
   'POST /api/predictions': object({
-    ...here, measure: oneOf(...MEASURES), at_tick: tick, direction: oneOf(...DIRECTIONS), text: upTo(WORDS_MAX), signed: upTo(NAME_MAX),
+    ...once, ...here, measure: oneOf(...MEASURES), at_tick: tick, direction: oneOf(...DIRECTIONS), text: upTo(WORDS_MAX), signed: upTo(NAME_MAX),
   }),
   'POST /api/plans': object({
-    ...here, change: oneOf(...CHANGES), from_tick: tick, run_ticks: whole(1), measure: oneOf(...MEASURES), direction: oneOf(...DIRECTIONS),
+    ...once, ...here, change: oneOf(...CHANGES), from_tick: tick, run_ticks: whole(1), measure: oneOf(...MEASURES), direction: oneOf(...DIRECTIONS),
     dice_runs: whole(1),
   }),
 } as const satisfies Partial<Record<Address, Check<unknown>>>
 export type Request<A extends keyof typeof REQUESTS> = Typed<typeof REQUESTS[A]>
+/** Requests with a `request_id`. A look has none: its `visit` does the same, and nothing may tie it to a person. */
+export const STORED_ONCE = [
+  'POST /api/watches', 'POST /api/watch/{seq}/answer', 'POST /api/specimens', 'POST /api/notes', 'POST /api/predictions', 'POST /api/plans',
+] as const satisfies readonly (keyof typeof REQUESTS)[]
 
 export const parse = <A extends Address>(address: A, json: unknown): Parsed<Answer<A>> =>
   run(ANSWERS[address] as Check<Answer<A>>, json)
@@ -1134,8 +1232,21 @@ export function pathOf(address: Address, words: Record<string, string | number> 
 
 // ---------------------------------------------------------------- small rules the sheets share
 
-/** 95 % limit for the share of bodies that move by themselves when none of `n` watches saw one. */
+/**
+ * 95 % limit for the share of bodies that move by themselves when none of `n` watches saw one. It holds
+ * only for bodies drawn from all that were awake, so `n` must come from `counts_by_lot`, never from `counts`.
+ */
 export const watchLimit = (n: number): number => 1 - 0.05 ** (1 / n)
+
+/** For a body from before the record whose genes a virus had changed by then. */
+export const GENES_UNKNOWN = 'A virus changed its genes before the record began, so the genes at birth are not known.'
+
+/** What the page says about the genes of a body that was kept. */
+export function geneWords(k: { genes_match: boolean | null; genes_changed_since_birth: boolean | null }): string {
+  if (k.genes_match === null) return GENES_UNKNOWN
+  if (!k.genes_match) return 'A virus changed its genes since its birth. These are the genes it has now.'
+  return `Genes checked against its birth record.${k.genes_changed_since_birth ? ' A virus had changed them, and they are again those of its birth.' : ''}`
+}
 
 /** Watches that count for "In {0} of {212}": answered, and the person could tell. */
 export const watchesThatTell = (c: WatchCounts): number => c.moved_by_itself + c.water_carried_it + c.did_not_move
@@ -1158,7 +1269,7 @@ export const atCap = (value: number, cap: number): boolean => value >= 0.999 * c
 /** What the card and the line say about a body that is not awake; empty while it is. */
 export function fateWords(f: Answer<'GET /api/fate/{world}/{id}'>): string[] {
   if (f.state === 'awake') return []
-  if (f.state === 'dormant') return ['It is dormant. It has the same number and may wake.']
+  if (f.state === 'dormant') return ['It is dormant. It keeps its number and may wake.']
   const n = (v: number): string => v.toLocaleString('en')
   const d = f.descendants
   const died = f.death === null || f.death.tick === null

@@ -14,7 +14,7 @@ import { adaptV2 } from '../model/adapter_v2'
 import type { Creature, LifeState, WorldScale } from '../model/types'
 import { nodesAt, placeBody, WorldModel } from '../model/world'
 import { NotFound, organism, type Status } from '../net/api'
-import { type Census, type CellCensus, heightAboveBed, rankScenes, takeCensus } from '../net/census'
+import { type Census, type CellCensus, heightAboveBed, lowestPoint, rankScenes, takeCensus } from '../net/census'
 import { WorldClock } from '../net/clock'
 import { PacketStream, type StreamRequest } from '../net/stream'
 import type { Placed } from '../render/creatures'
@@ -22,7 +22,7 @@ import { Renderer, SECONDS_PER_TICK, type Settings } from '../render/renderer'
 import { type Link, type Nearby, type PlaceNow, reading, type Selected, type Stop } from '../sheets/host'
 import { Channel, type Packet } from '../wire/gns3'
 import { attachControls } from './controls'
-import { afloat, daySide, differentPlans, frameBody, frameScene, place, type Sky, subsolarBetween, terminator } from './framing'
+import { afloat, daySide, differentPlans, fitted, frameBody, frameScene, hasNeighbour, place, PORTRAIT, type Sky, subsolarBetween, terminator } from './framing'
 import { LifeWindow, nearestLife } from './life_window'
 import { Stay, Steps } from './near'
 import { NewestTick } from './newest'
@@ -109,6 +109,8 @@ export class Observatory {
   scenes: CellCensus[] = []
   nav: Navigator | null = null
   selected: bigint | null = null
+  /** The body that the words on the picture speak of. It has the ring while the camera follows it. */
+  meant: bigint | null = null
   /** Pictures drawn since the page opened. */
   frames = 0
   /** Milliseconds of `performance.now()` at which the first picture was shown. */
@@ -140,6 +142,7 @@ export class Observatory {
   /** What the server said about bodies that left the window: their cell, or that they are not awake. */
   private readonly lookups = new Map<bigint, Lookup>()
   private heights: { tick: number; z: number }[] = []
+  private company: { tick: number; id: bigint; near: boolean } | null = null
   /** Horizontal shift the view was framed with, before panels ask for room. */
   private framedShift: [number, number] = [0, 0]
   private readonly stay = new Stay()
@@ -557,19 +560,21 @@ export class Observatory {
     this.aim(c.cell)
     // Beside a guided move the body stands in a scene, not in a portrait.
     const aspect = m.shift ? this.aspect : undefined
-    const view = frameBody(surface, c, this.neighbours(c), this.sky, { share: m.share, shift: m.shift, aspect })
-    view.shift = m.shift ?? [0, 0]
+    const { share, shift } = fitted(m.share ?? PORTRAIT, m.shift ?? [0, 0], this.aspect)
+    const view = frameBody(surface, c, this.neighbours(c), this.sky, { share, shift, aspect })
+    view.shift = shift
     const moved = this.move(view, { ...m, target: () => this.centreOf(id) })
     this.followed = id
     return moved
   }
 
   /** Send a flight under way to another body, without a jump. */
-  redirect(id: bigint, share: number, shift: [number, number], durationMs: number): boolean {
+  redirect(id: bigint, wide: number, beside: [number, number], durationMs: number): boolean {
     const c = this.find(id)
     const { nav } = this
     const { surface } = this.world
     if (!c || !surface || !nav?.flying) return false
+    const { share, shift } = fitted(wide, beside, this.aspect)
     const view = frameBody(surface, c, this.neighbours(c), this.sky, { share, shift, aspect: this.aspect })
     view.shift = this.roomFor(shift)
     nav.redirect(view, performance.now(), () => this.centreOf(id), (from, last) =>
@@ -582,6 +587,7 @@ export class Observatory {
   follow(id: bigint): Stop {
     this.nav?.follow(() => this.centreOf(id))
     this.followed = id
+    this.meant = id
     this.wake()
     return () => {
       if (this.followed !== id) return
@@ -593,6 +599,8 @@ export class Observatory {
   select(id: bigint, atOnce = false): boolean {
     const c = this.find(id)
     if (!c) return false
+    // From here on the card says which body is meant.
+    this.meant = null
     if (this.selected !== id) {
       this.heights = []
       this.selected = id
@@ -1058,10 +1066,8 @@ export class Observatory {
     }
     card.show(this.world.id, c, planet.newest.starK, life.newest?.tick ?? null)
     const bed = surface.cellElevation(c.cell)
-    let lowest = Infinity
-    for (let i = 0; i < c.nodes.length; i += 4) lowest = Math.min(lowest, c.nodes[i + 2] - c.nodes[i + 3])
     const tick = life.newest?.tick ?? 0
-    card.update(c, { depthM: this.seaLevel() - c.nodes[2], aboveBedM: lowest - bed, risesMmS: this.rise(tick, c.nodes[2]), tick })
+    card.update(c, { depthM: this.seaLevel() - c.nodes[2], aboveBedM: lowestPoint(c.nodes) - bed, risesMmS: this.rise(tick, c.nodes[2]), tick })
     this.say(id, card.gone)
   }
 
@@ -1083,11 +1089,23 @@ export class Observatory {
     return tick - first.tick < RISE_TICKS ? null : ((z - first.z) * 1000) / ((tick - first.tick) * SECONDS_PER_TICK)
   }
 
+  /** Whether another body lies beside this one. Looked up once for each frame of the server. */
+  private amongOthers(c: Creature): boolean {
+    const { surface, life } = this.world
+    const newest = life.newest
+    if (!surface || !newest) return false
+    if (this.company?.tick !== newest.tick || this.company.id !== c.id) {
+      this.company = { tick: newest.tick, id: c.id, near: hasNeighbour(surface, c, newest.creatures.values(), this.seaLevel()) }
+    }
+    return this.company.near
+  }
+
   private mark(view: View): void {
     const h = this.canvas.clientHeight
-    const { selected, frame } = this
-    const point = selected === null || this.hud.card.gone ? null : this.centreOf(selected)
-    const c = selected === null ? null : this.find(selected)
+    const { selected, meant, frame } = this
+    const id = meant !== null && meant === this.followed ? meant : this.hud.card.gone ? null : selected
+    const point = id === null ? null : this.centreOf(id)
+    const c = id === null ? null : this.find(id)
     if (!point || !c || !frame || this.stage) {
       this.hud.setMark(null, h)
       return
@@ -1097,6 +1115,6 @@ export class Observatory {
       this.hud.setMark(null, h)
       return
     }
-    this.hud.setMark({ x: s.x, y: s.y, radius: bodyLength(c.nodes) / 2 / metresPerPixel(s.depth, h) }, h)
+    this.hud.setMark({ x: s.x, y: s.y, radius: bodyLength(c.nodes) / 2 / metresPerPixel(s.depth, h) }, h, id === meant || this.amongOthers(c))
   }
 }

@@ -3,8 +3,8 @@ import type { WatchCounts } from '../../src/net/contract'
 import type { Host, Nearby } from '../../src/sheets/host'
 import { countLooks, isLook } from '../../src/sheets/looks'
 import {
-  aboutSeconds, type Answered, beginTick, CHOICES, COUNT, diedWords, DISAGREE, drawWords, fromAbove, fromTheSide, heightWords, leftOut, limitOf, LIMIT,
-  LOG_AWAY, MEASURED, OFFER, OFFER_HERE, diedBefore, passed, pathWords, PAUSED, WHY,
+  aboutSeconds, type Answered, beginTick, CHOICES, comparedWords, COUNT, diedBefore, diedWords, DISAGREE, drawWords, firstTick, fromAbove, fromTheSide, type Flat, heightWords, LATE,
+  leftOut, limitFrom, limitOf, LIMIT, LOG_AWAY, measuredWords, OFFER, OFFER_HERE, type Opened, passed, pathKey, pathWords, PAUSED, purposeWords, WHY,
 } from '../../src/sheets/watch_model'
 import { People } from '../../src/net/people'
 import answered from '../fixtures/observatory/watch.answered.json'
@@ -21,9 +21,10 @@ describe('the words of a watch', () => {
     expect(PAUSED).toBe('The world is paused, so there is nothing to watch.')
     expect(LOG_AWAY).toBe('The log does not answer. You can watch, but it will not be counted.')
     expect(diedWords(41056)).toBe('It died while you were watching, at tick 41,056. That is a complete watch.')
-    expect(MEASURED).toBe('While pushing, it moved {own} mm against the water. The water carried it {water} mm.')
+    expect(measuredWords(0.2)).toBe('While pushing, it moved {own} mm against the water. The water carried it {water} mm.')
+    expect(measuredWords(0)).toBe('By its own force it moved {own} mm against the water. The water carried it {water} mm.')
     expect(DISAGREE).toBe('You and the instrument disagree. Both are in the log.')
-    expect(COUNT).toBe('Watch {number} is in the log. In {moved} of {all} a person saw a body move by itself.')
+    expect(COUNT).toBe('Watch {number} is in the log. In {moved} of {all} watches a person saw a body move by itself.')
     expect(LIMIT).toBe('If people miss nothing, fewer than {limit} in 100 living bodies move visibly by themselves (95 % limit).')
   })
 
@@ -48,6 +49,38 @@ describe('the words of a watch', () => {
     expect(limitOf(counts({ moved_by_itself: 1, water_carried_it: 200 }))).toBeNull()
   })
 
+  it('say what the count is for until there is a limit', () => {
+    expect(purposeWords(counts({ did_not_move: 2 }))).toBe('What this count is for: if 30 different bodies, drawn from all that are awake, have been watched and nobody saw one move by itself, then fewer than 9.5 in 100 living bodies do so visibly, if people miss nothing (95 % limit).')
+    expect(purposeWords(counts({ did_not_move: 29 }))).not.toBeNull()
+    expect(purposeWords(counts({ did_not_move: 30 }))).toBeNull()
+    expect(purposeWords(counts({ did_not_move: 2, moved_by_itself: 1 }))).toBeNull()
+    expect(purposeWords(null)).toBeNull()
+  })
+
+  it('set what the person said beside what was measured', () => {
+    const m = (own_mm: number) => ({ ...(answered.answer as unknown as Answered).measured!, own_mm })
+    expect(comparedWords('did_not_move', m(0), false)).toBe('You saw no movement of its own. The instrument measured none either.')
+    expect(comparedWords('water_carried_it', m(0.2), false)).toBe('You saw no movement of its own. The instrument measured less than 1 mm.')
+    expect(comparedWords('moved_by_itself', m(4), false)).toBe('You saw it move by itself. The instrument measured that too.')
+    expect(comparedWords('moved_by_itself', m(0), true)).toBe(DISAGREE)
+    expect(comparedWords('did_not_move', m(4), true)).toBe(DISAGREE)
+    expect(comparedWords('could_not_tell', m(4), false)).toBe('You could not tell. That is in the log too.')
+    expect(comparedWords('did_not_move', null, null)).toBeNull()
+    expect(comparedWords('died', m(0), null)).toBeNull()
+  })
+
+  it('take the limit from nothing but the watches that were drawn from all', () => {
+    // A server without these counts gives no limit, however many watches it has.
+    expect(limitOf(null)).toBeNull()
+    expect(limitFrom(counts({ water_carried_it: 104, did_not_move: 52 }), counts({ water_carried_it: 118, did_not_move: 61 })))
+      .toBe('It is computed from 156 of these 179 watches: those whose body was drawn from all that were awake, each body once.')
+    expect(limitFrom(counts({ did_not_move: 40 }), counts({ did_not_move: 40, not_finished: 3 }))).toBeNull()
+  })
+
+  it('say that an answer came too late to count', () => {
+    expect(LATE).toBe('Your answer came more than 30 minutes after the watch was opened. It is in the log, but it came too late to count.')
+  })
+
   it('print beside the count what it leaves out', () => {
     expect(leftOut(counts({ could_not_tell: 20, not_finished: 9, died: 3 }))).toBe('Not counted here: 20 could not tell, 9 not finished, 3 died while they were watched.')
     expect(leftOut(counts({ water_carried_it: 5 }))).toBeNull()
@@ -60,8 +93,20 @@ describe('the words of a watch', () => {
     expect(pathWords((answered.answer as unknown as Answered).measured!)).toBe('Its path: 0 mm by its own force. The water: 79 mm. It sank 972 mm.')
   })
 
+  it('explain only what can be seen in the drawings', () => {
+    const key = (body: Flat[], water: Flat[]) => pathKey([{ body, water }]).map(([, words]) => words)
+    const drop = 'a drop of water from the same place'
+    expect(key([[0, 0], [0.5, 0], [0, 0]], [[0, 0], [0.8, 0]])).toEqual(['start', 'its path', drop])
+    expect(key([[0, 0], [0.03, 0]], [[0, 0], [0.8, 0]])).toEqual(['start; its whole path is under this mark', drop])
+    expect(key([[0, 0], [0, 0]], [[0, 0], [0.03, 0]])).toEqual(['start; the body and the water moved less than this mark is wide'])
+    // Hidden from above, but not from the side: it sank.
+    expect(pathKey([{ body: [[0, 0], [0, -5]], water: [[0, 0], [9, 0]] }, { body: [[0, 0], [0, 0]], water: [[0, 0], [9, 0]] }])).toHaveLength(3)
+  })
+
   it('say how the draw can be repeated', () => {
-    expect(drawWords(opened.answer.draw)).toBe('It was body 5,915 of the 8,192 that were awake, counted by number. The draw follows from entry 464 and tick 40,960, so anybody can repeat it.')
+    expect(drawWords(opened.answer.draw)).toBe('It was body 5,915 of the 8,192 that were awake, counted by number. The draw follows from entry 464, tick 40,960 and a secret of the day. Entry 1 has the hash of the secret. The secret itself is put into the log when the day is over, and then anybody can check the draw.')
+    // A server without such a secret draws from public numbers alone.
+    expect(drawWords({ ...opened.answer.draw, secret_seq: null, secret_hash: null })).toMatch(/The draw follows from entry 464 and tick 40,960, so anybody can repeat it\.$/)
     expect(drawWords({ ...opened.answer.draw, cell: 7 })).toContain('that were awake in that place,')
   })
 })
@@ -78,7 +123,15 @@ describe('the two ways', () => {
     expect(s.water[last][0]).toBeGreaterThan(0)
     expect(s.water[last][0]).toBeCloseTo(Math.hypot(m.water_path_mm[last][0], m.water_path_mm[last][1]), 1)
   })
-  it('start at the tick the person sees, never before the draw', () => {
+  it('start at the first tick that is measured or later, not at the draw', () => {
+    const o = opened.answer as unknown as Opened
+    expect(firstTick({ ...o, begin_from_tick: o.draw.tick + 12 })).toBe(o.draw.tick + 12)
+    // Nobody was awake there any more, so there is nothing to watch.
+    expect(firstTick({ ...o, begin_from_tick: null })).toBeNull()
+    // A server from before says neither.
+    expect(firstTick({ ...o, begin_from_tick: null, draw: { ...o.draw, secret_seq: null, secret_hash: null } })).toBe(o.draw.tick)
+  })
+  it('start at the tick the person sees', () => {
     expect(beginTick(100, 90.5)).toBe(100)
     expect(beginTick(100, 110.2)).toBe(111)
     expect([passed(100, 90, 256), passed(100, 228, 256), passed(100, 999, 256)]).toEqual([0, 0.5, 1])

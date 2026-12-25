@@ -1,4 +1,4 @@
-/** "Why this one?" and the choice behind it: the body the opening goes down to. */
+/** "Why this body?" and the choice behind it: the body the opening goes down to. */
 import type { Observatory } from './observatory'
 import { bestPatch } from './framing'
 import { make } from '../hud/dom'
@@ -82,7 +82,7 @@ export function whyWords(choice: Choice | null, median: number | null): string[]
   const night = day ? [] : [choice?.rich ? 'No place with large bodies was in daylight.' : 'No populated place was in daylight.']
   const weak = choice?.weak ?? 0
   const left = weak === 0 ? [] : [`${count(weak)} ${weak === 1 ? 'body' : 'bodies'} with more parts ${weak === 1 ? 'was' : 'were'} passed over, with less than a quarter of ${weak === 1 ? 'its' : 'their'} energy left: ${weak === 1 ? 'it' : 'they'} may soon be gone.`]
-  const typical = median === null ? [] : [`It is not typical: half of all living bodies have ${count(median)} ${median === 1 ? 'part' : 'parts'} or fewer.`]
+  const typical = median === null ? [] : [`The chosen body is not typical: half of all living bodies have ${count(median)} ${median === 1 ? 'part' : 'parts'} or fewer.`]
   return [rule, ...left, ...night, ...typical]
 }
 

@@ -13,6 +13,7 @@ import { noiseTexture } from './noise'
 import { starColor } from './spectrum'
 import { TerrainMap } from './terrain_map'
 import { type LifeTint, lifeTint } from './tint'
+import { DAYLIGHT_EXPOSURE, expectedExposure, type Place } from './exposure'
 import { daylightAt, whiteBalance } from './water'
 import { wavesAt } from './waves'
 
@@ -23,6 +24,9 @@ const SHADOW_SIZE = 1536
 const BLOOM_LEVELS = 5
 const PARTICLES = 1400
 const FRAME_FLOATS = 32 + 15 * 4
+/** Place of `uLens.z` in it. */
+const EXPOSURE_AT = 32 + 4 * 4 + 2
+const BODIES_DUE_MS = 3000
 /** Atmosphere and cloud heights are not streamed; these keep Earth-like optical depths at this scale. */
 const AIR_SCALE_M = 1.7
 const HAZE_SCALE_M = 0.8
@@ -79,6 +83,8 @@ interface Buffers {
 export class Renderer {
   readonly creatures: Creatures
   lampOn = false
+  /** Exposure of the last picture against that for level ground at noon under a clear sky. */
+  longer = 1
   private readonly gl: GL
   private readonly canvas: HTMLCanvasElement
   private readonly programs: Record<'ground' | 'creature' | 'shadow' | 'relief' | 'contact' | 'medium' | 'snow' | 'lens' | 'bloom' | 'film', Program>
@@ -103,6 +109,11 @@ export class Renderer {
   private readonly meter: Meter
   /** Logarithm of the exposure in use close up. */
   private exposure = NaN
+  /** The meter has seen the place since the last cut. */
+  private arrived = false
+  /** Until when, on the clock of the page, the bodies of a new place still come in, and how many the meter has seen. */
+  private bodiesDue = 0
+  private bodiesRead = 0
   private closeUp = 0
   private drawnAt = 0
 
@@ -137,6 +148,12 @@ export class Renderer {
     this.meter = new Meter(gl)
 
     this.shadowMap = depthTexture(gl, SHADOW_SIZE, SHADOW_SIZE, true)
+    // The same map without comparison, on a unit of its own: how far off what casts a shadow is.
+    const plainDepth = gl.createSampler()
+    for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.samplerParameteri(plainDepth, p, gl.NEAREST)
+    for (const p of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.samplerParameteri(plainDepth, p, gl.CLAMP_TO_EDGE)
+    gl.samplerParameteri(plainDepth, gl.TEXTURE_COMPARE_MODE, gl.NONE)
+    gl.bindSampler(12, plainDepth)
     this.shadowFrame = gl.createFramebuffer()
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFrame)
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, this.shadowMap, 0)
@@ -284,6 +301,7 @@ export class Renderer {
     gl.enable(gl.CULL_FACE)
     const g = programs.ground.use()
     g.texture('uNoise', 1, gl.TEXTURE_3D, this.noise).texture('uShadowMap', 2, gl.TEXTURE_2D, this.shadowMap)
+      .texture('uShadowDepth', 12, gl.TEXTURE_2D, this.shadowMap)
     this.fields.bind(g, 3)
     g.texture('uTerrain', 11, gl.TEXTURE_CUBE_MAP, this.terrain.texture).float('uLift', lift)
     this.ground.draw(g, pose.eye, surface.radiusM, view.distance)
@@ -303,6 +321,7 @@ export class Renderer {
       const c = programs.creature.use()
       c.texture('uNoise', 1, gl.TEXTURE_3D, this.noise)
         .texture('uShadowMap', 2, gl.TEXTURE_2D, this.shadowMap)
+        .texture('uShadowDepth', 12, gl.TEXTURE_2D, this.shadowMap)
         .texture('uBehind', 3, gl.TEXTURE_2D, b.behind.texture)
       this.creatures.draw(c, pose.eye, planet.starK, true)
     }
@@ -327,7 +346,9 @@ export class Renderer {
     b.lens.bind()
     programs.lens.use().texture('uSource', 0, gl.TEXTURE_2D, b.medium.texture)
     this.fill()
-    if (this.closeUp > 0) this.meter.start(b.lens.texture, () => this.fill())
+    const bodiesCame = this.drawnAt < this.bodiesDue && this.creatures.shown > this.bodiesRead
+    if (this.closeUp > 0 && this.arrived && !bodiesCame) this.meter.start(b.lens.texture, () => this.fill())
+    else if (this.closeUp > 0) this.arrive(b)
     this.drawBloom(b)
     gl.bindFramebuffer(gl.FRAMEBUFFER, null)
     gl.viewport(0, 0, b.width, b.height)
@@ -335,6 +356,23 @@ export class Renderer {
       .texture('uSource', 0, gl.TEXTURE_2D, b.lens.texture)
       .texture('uBloom', 1, gl.TEXTURE_2D, b.bloom[0].texture)
     this.fill()
+  }
+
+  /**
+   * The meter reads the first picture after a cut before it is shown, so nobody sees it exposed for another
+   * light. The bodies of the place are streamed and shaped a little later; a picture with more of them is read as well.
+   */
+  private arrive(b: Buffers): void {
+    const { gl } = this
+    const wanted = this.meter.read(b.lens.texture, () => this.fill())
+    if (!this.arrived) this.bodiesDue = this.drawnAt + BODIES_DUE_MS
+    this.bodiesRead = this.creatures.shown
+    this.arrived = true
+    if (wanted <= 0) return
+    this.exposure = Math.log(wanted)
+    this.frame[EXPOSURE_AT] = this.shownExposure()
+    gl.bindBuffer(gl.UNIFORM_BUFFER, this.frameBlock)
+    gl.bufferSubData(gl.UNIFORM_BUFFER, 0, this.frame)
   }
 
   private fill(): void {
@@ -420,12 +458,19 @@ export class Renderer {
   }
 
   /** Light reaching the focus, for exposure and for the automatic lamp. */
-  private daylight(view: View, info: FrameInfo, luminosity: number): { level: number; mu: number; depth: number } {
+  private daylight(view: View, info: FrameInfo, luminosity: number, cloudTau: number): { level: number; place: Place } {
     const mu = dot(view.dir, info.subsolar)
     const depth = Math.max(0, info.seaLevelM - view.height)
     const sun = 10 * luminosity * Math.max(0, mu) * Math.exp(-0.2 / Math.max(mu, 0.08))
     const sky = 1.6 * luminosity * smoothstep(-0.12, 0.35, mu)
-    return { level: (sun + sky) * daylightAt(depth)[1], mu, depth }
+    return { level: (sun + sky) * daylightAt(depth)[1], place: { mu, depth, cloudTau, luminosity } }
+  }
+
+  /** From orbit the exposure is fixed; close up it follows the light. */
+  private shownExposure(): number {
+    const exposure = Math.exp(Math.log(0.36) * (1 - this.closeUp) + this.exposure * this.closeUp)
+    this.longer = exposure / DAYLIGHT_EXPOSURE
+    return exposure
   }
 
   private writeFrame(
@@ -433,8 +478,7 @@ export class Renderer {
     pose: ReturnType<typeof poseOf>, shadow: { centre: V3; radius: number; strength: number }, now: number,
   ): void {
     const planet = world.planet.newest
-    const weather = world.weather
-    if (!planet || !weather) return
+    if (!planet) return
     const aspect = b.width / b.height
     const f = this.frame
     const put = (vec4: number, x: number, y: number, z: number, w: number): void => { f.set([x, y, z, w], 32 + 4 * vec4) }
@@ -449,28 +493,28 @@ export class Renderer {
     f.set(shadowMatrix(sub(shadow.centre, pose.eye), view.distance < RELIEF_VIEW_M ? star : info.subsolar, shadow.radius), 16)
 
     // Exposure follows the light at the focus close up and the lit globe from orbit.
-    const light = this.daylight(view, info, planet.luminosity)
+    const cell = world.surface ? world.surface.smooth(view.dir).cell : 0
+    const light = this.daylight(view, info, planet.luminosity, planet.fields.cloudTau[cell])
     const close = 1 - smoothstep(Math.log(8), Math.log(90), Math.log(view.distance))
     this.lampOn = settings.lamp === 'on' || (settings.lamp === 'auto' && close > 0.5 && light.level < 0.9)
     const lamp = this.lampOn ? 7 * close : 0
     // Until the meter has seen this place, start from the light that should reach it.
+    this.meter.glare = Math.hypot(...pose.eye) > world.radiusM + info.seaLevelM
     this.meter.poll()
-    const guess = Math.log(0.9 / Math.max(0.35 * light.level + 0.30 * lamp, 0.05))
-    const wanted = this.meter.wanted > 0 ? Math.log(this.meter.wanted) : guess
+    const expected = Math.log(expectedExposure(light.place, view.distance, lamp))
+    const wanted = this.meter.wanted > 0 ? Math.log(this.meter.wanted) : expected
     const dt = clamp((now - this.drawnAt) / 1000, 0, 2)
     this.drawnAt = now
     if (Number.isNaN(this.exposure)) {
-      this.exposure = guess
+      this.exposure = expected
       this.meter.reset()
+      this.arrived = false
     } else if (close > 0) this.exposure += (wanted - this.exposure) * (1 - Math.exp(-dt / 0.3))
     this.closeUp = close
-    const exposure = Math.exp(Math.log(0.36) * (1 - close) + this.exposure * close)
 
-    const cell = world.surface ? world.surface.smooth(view.dir).cell : 0
     const geo = cellGrid().geo[cell]
     const vector = (uv: Float32Array): V3 =>
       [0, 1, 2].map((d) => geo.east[d] * uv[2 * cell] + geo.north[d] * uv[2 * cell + 1]) as V3
-    const wind = vector(planet.fields.windMs)
     const current = vector(planet.fields.currentMs)
     const haze = 0.22 * smoothstep(0.08, 0.35, planet.ch4Co2)
     const aperture = settings.depthOfField ? view.distance * 0.006 * (1 - smoothstep(0.5, 2.2, view.distance)) : 0
@@ -483,17 +527,20 @@ export class Renderer {
     put(1, ...pose.right, TAN_HALF_FOV * aspect)
     put(2, ...pose.up, TAN_HALF_FOV)
     put(3, ...pose.forward, FAR_M)
-    put(4, view.shift[0], view.shift[1], exposure, (2 * TAN_HALF_FOV) / b.height)
+    put(4, view.shift[0], view.shift[1], this.shownExposure(), (2 * TAN_HALF_FOV) / b.height)
     put(5, DEPTH_SCALE, 1 / Math.log2(1 + FAR_M * DEPTH_SCALE), b.width, b.height)
     put(6, ...info.subsolar, planet.luminosity)
     put(7, ...color, planet.starK)
     put(8, R, info.seaLevelM, planet.tauDust, planet.tauSulfate)
     put(9, haze, AIR_SCALE_M, HAZE_SCALE_M, R + CLOUD_HEIGHT_M)
-    put(10, ...wind, weather.waveHeightM[cell])
+    // A machine that has to draw so few pixels gets the cheaper picture: fewer samples per pixel, and no
+    // shafts of light, ripples or finest waves.
+    const full = settings.pixelRatio >= 0.5 * Math.min(devicePixelRatio || 1, 2)
+    put(10, full ? 1 : 0, world.weather?.waveHeightM[cell] ?? 0, 0, 0)
     put(11, ...current, (info.seconds * CAUSTIC_RATE) % 10)
     put(12, ...sub(pose.focus, pose.eye), view.distance)
     put(13, lamp, shadow.strength, settings.texture ? 1 : 0, aperture)
-    put(14, ...whiteBalance(this.lampOn ? [1, 1, 1] : daylightAt(light.depth), 0.55 * close * wet), 1 - close)
+    put(14, ...whiteBalance(this.lampOn ? [1, 1, 1] : daylightAt(light.place.depth), 0.55 * close * wet), 1 - close)
     const { gl } = this
     gl.bindBuffer(gl.UNIFORM_BUFFER, this.frameBlock)
     gl.bufferSubData(gl.UNIFORM_BUFFER, 0, f)

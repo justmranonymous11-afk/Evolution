@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { keyOf, Marks, MOST_MARKED, People, SAME_VISIT_MS, type Store, storeOf, tidy, Visits } from '../../src/net/people'
+import { keyOf, Marks, MOST_MARKED, newRequest, Once, People, SAME_VISIT_MS, type Store, storeOf, tidy, Visits } from '../../src/net/people'
 import type { Fetch } from '../../src/net/records'
-import { type Entry, REFUSALS } from '../../src/net/contract'
+import { REFUSALS } from '../../src/net/contract'
 import { UNSURE, whyNotStored } from '../../src/sheets/states'
 import offline from '../fixtures/observatory/watch.refused_log_offline.json'
 import mine from '../fixtures/observatory/mine.export.json'
@@ -49,7 +49,7 @@ describe('what is sent', () => {
     expect(got.state).toBe('answered')
     const headers = new Headers(s.asked[0].options.headers)
     expect(headers.get('X-Genesis-Key')).toBe(store.all.get('genesis.key'))
-    expect(JSON.parse(String(s.asked[0].options.body))).toEqual(note)
+    expect(JSON.parse(String(s.asked[0].options.body))).toEqual({ ...note, request_id: expect.stringMatching(/^[0-9a-f]{32}$/) })
     const m = server(mine.answer)
     const q = new People({ store, fetch: m.fetch, base: 'http://here/' })
     await q.records.get('GET /api/mine')
@@ -59,6 +59,23 @@ describe('what is sent', () => {
     q.records.forget()
     await q.records.get('GET /api/mine')
     expect(m.asked).toHaveLength(2)
+  })
+
+  it('has an id of its own for each entry, and the same one when it is sent again', async () => {
+    const s = server(waiting.answer)
+    const p = new People({ store: memory(), fetch: s.fetch, base: 'http://here/' })
+    const id = newRequest()
+    await p.send('POST /api/notes', { ...note, request_id: id })
+    await p.send('POST /api/notes', { ...note, request_id: id })
+    await p.send('POST /api/notes', note)
+    await p.send('POST /api/notes', note)
+    await p.send('POST /api/looks', { world: 0, world_key: HERE, visit: '0123456789abcdef', cell: 1 }).catch(() => null)
+    const ids = s.asked.map((a) => (JSON.parse(String(a.options.body)) as { request_id?: string }).request_id)
+    expect(ids.slice(0, 2)).toEqual([id, id])
+    expect(new Set(ids.slice(0, 4)).size).toBe(3)
+    // Nothing ties a look to a person.
+    expect(ids).toHaveLength(5)
+    expect(ids[4]).toBeUndefined()
   })
 
   it('gives the words of a refusal', async () => {
@@ -81,22 +98,59 @@ describe('what is sent', () => {
 })
 
 describe('an answer that was lost', () => {
-  const entry = mine.answer.entries.find((e) => e.kind === 'watch') as Entry
   const from = (fetch: Fetch): People => new People({ store: memory(), fetch, base: 'http://here/' })
+  const note = { world: 0, world_key: HERE, tick: 1, cell: null, organism: null, about_seq: null, text: 'x', signed: '' }
+  /** A server that gives these answers one after the other; null is lost on the way. */
+  const answers = (...replies: (Response | null)[]): { people: People; bodies: Record<string, unknown>[] } => {
+    const bodies: Record<string, unknown>[] = []
+    return {
+      bodies,
+      people: from(async (_, o) => {
+        bodies.push(JSON.parse(String(o.body)))
+        const r = replies.shift()
+        if (!r) throw new TypeError('no network')
+        return r
+      }),
+    }
+  }
+  const stored = (): Response => new Response(JSON.stringify(waiting.answer))
+  const away = (): Response => new Response(JSON.stringify(offline.answer), { status: 503 })
 
-  it('is looked for among one\'s own entries before anything is sent again', async () => {
-    const p = from(async () => new Response(JSON.stringify(mine.answer)))
-    expect((await p.stored((e) => e.kind === 'watch' && e.seq === entry.seq))?.seq).toBe(entry.seq)
-    expect(await p.stored((e) => e.seq === 1_000_000)).toBeNull()
+  it('is asked for again with the same id and the same words, whatever stands in the field by now', async () => {
+    const s = answers(null, stored())
+    const entry = new Once(s.people, 'POST /api/notes')
+    expect((await entry.send(note)).state).toBe('offline')
+    expect(entry.unsure).toBe(true)
+    expect((await entry.send({ ...note, text: 'changed' })).state).toBe('answered')
+    expect(entry.unsure).toBe(false)
+    expect(s.bodies[0].request_id).toMatch(/^[0-9a-f]{32}$/)
+    expect(s.bodies[1]).toEqual(s.bodies[0])
   })
 
-  it('stays unknown while the log does not say', async () => {
-    expect(await from(async () => { throw new TypeError('no network') }).stored(() => true)).toBeUndefined()
-    expect(await from(async () => new Response(JSON.stringify(offline.answer), { status: 503 })).stored(() => true)).toBeUndefined()
+  it('stays unknown while the log is away, and ends with any other refusal', async () => {
+    const limit = new Response(JSON.stringify(refused.answer), { status: 429 })
+    const s = answers(null, away(), limit, stored())
+    const entry = new Once(s.people, 'POST /api/notes')
+    await entry.send(note)
+    // The log says that it stored nothing. That is true for this request, and says nothing about the one before.
+    expect((await entry.send(note)).state).toBe('refused')
+    expect(entry.unsure).toBe(true)
+    await entry.send(note)
+    expect(entry.unsure).toBe(false)
+    await entry.send({ ...note, text: 'changed' })
+    expect(new Set(s.bodies.slice(0, 3).map((b) => b.request_id)).size).toBe(1)
+    expect(s.bodies[3].request_id).not.toBe(s.bodies[0].request_id)
+    expect(s.bodies[3].text).toBe('changed')
+  })
+
+  it('is known not to be stored after a refusal of the first request, also by a log that is away', async () => {
+    const s = answers(away())
+    const entry = new Once(s.people, 'POST /api/notes')
+    await entry.send(note)
+    expect(entry.unsure).toBe(false)
   })
 
   it('is not called "not stored"', async () => {
-    const note = { world: 0, world_key: HERE, tick: 1, cell: null, organism: null, about_seq: null, text: 'x', signed: '' }
     const words = async (fetch: Fetch): Promise<string> => {
       const got = await from(fetch).send('POST /api/notes', note)
       return got.state === 'answered' ? '' : whyNotStored(got)
@@ -106,6 +160,7 @@ describe('an answer that was lost', () => {
     expect(await words(async () => new Response('<html>Bad gateway</html>', { status: 200, headers: { 'Content-Type': 'text/html' } }))).toBe(UNSURE)
     expect(await words(async () => new Response(JSON.stringify(offline.answer), { status: 503 }))).toBe(REFUSALS.log_offline.text)
     expect(await words(async () => new Response('', { status: 404 }))).toBe(REFUSALS.log_offline.text)
+    expect(whyNotStored({ state: 'absent' }, true)).toBe(UNSURE)
   })
 })
 

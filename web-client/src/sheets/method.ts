@@ -108,8 +108,10 @@ function explain(a: About, f: About['figures'][number], host: Host, argument: Sh
     block('What it does not mean', make('p', {}, f.not)),
     block('Where it is computed',
       make('p', {}, make('code', {}, `${f.computed.file}, ${f.computed.function}`)),
-      make('p', { class: 'quiet' }, 'Engine commit ', make('code', { title: a.engine_commit }, short(a.engine_commit)),
-        a.engine_changed ? '. The program was built from files that were changed after it.' : '.')),
+      make('p', { class: 'quiet' }, ...(a.engine_commit === null
+        ? ['This program does not know the commit it was built from.']
+        : ['Engine commit ', make('code', { title: a.engine_commit }, short(a.engine_commit)),
+            a.engine_changed ? '. The program was built from files that were changed after it.' : '.']))),
     block('Which check covers it', ...(check
       ? [make('p', {}, `\u201c${check.name}\u201d. ${STANDING_WORDS[check.standing]}`),
           ...(a.checks.engine_commit === null ? [make('p', { class: 'quiet' }, NO_ENGINE)] : [])]

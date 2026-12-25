@@ -126,6 +126,11 @@ export class Hud {
     this.places.folded = folded
   }
 
+  /** A place was chosen. Where the list covers the picture it goes, also when it was opened by hand. */
+  leavePlaces(): void {
+    if (this.near) this.places.folded = true
+  }
+
   setHover(text: string | null, x: number, y: number): void {
     this.hoverLabel.hidden = text === null
     if (text === null) return
@@ -133,9 +138,12 @@ export class Hud {
     this.hoverLabel.style.transform = `translate(${Math.round(x + 16)}px, ${Math.round(y + 14)}px)`
   }
 
-  /** Ring around the selected body, sized to it; hidden once the body fills the picture. */
-  setMark(mark: { x: number; y: number; radius: number } | null, heightPx: number): void {
-    if (!mark || mark.radius > 0.2 * heightPx) {
+  /**
+   * Ring around the body that the card or the words are about, sized to it. Hidden once the body fills the
+   * picture; `needed`: without it nobody can tell which one is meant, so it goes only when it would not fit.
+   */
+  setMark(mark: { x: number; y: number; radius: number } | null, heightPx: number, needed = false): void {
+    if (!mark || mark.radius > (needed ? 0.4 : 0.2) * heightPx) {
       if (this.marks.firstChild) this.marks.replaceChildren()
       return
     }

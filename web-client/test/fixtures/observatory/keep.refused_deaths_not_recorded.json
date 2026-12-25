@@ -1,0 +1,2 @@
+{"_fixture":{"address":"POST /api/specimens","status":404,"source":"written by hand","world":null,"tick":null,"made":"all of it"},
+"answer":{"error":{"code":"not_found","text_key":"deaths_not_recorded","text":"Deaths are on record only from tick 40,000.","values":{"from_tick":40000}}}}
