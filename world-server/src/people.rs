@@ -5,7 +5,8 @@
 //! only their hash is in the chain: they can be hidden or deleted and the chain still holds.
 //!
 //! Nothing here tells who somebody is. The server gets a random key that a browser made and stores
-//! only the hash of it; names, addresses and network numbers are neither stored nor printed.
+//! only the hash of it; names, addresses and network numbers are neither stored nor printed. A look
+//! has not even that hash, so nobody can put together where one person went.
 use crate::{
     history,
     jobs::Stop,
@@ -1401,7 +1402,7 @@ impl People {
                 _ => true,
             };
             if bad.is_none() && (e.seq != count || e.prev != prev || e.hashed()[..] != e.hash || !words || !kept) {
-                bad = Some(e.seq);
+                bad = Some(e.seq.max(1));
             }
             prev = e.hash;
         }
@@ -1421,10 +1422,12 @@ impl People {
         let mut s2 = db.prepare("SELECT world_key,cell,visits FROM look_place")?;
         let counted = s2.query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?;
         let same = counted.collect::<rusqlite::Result<BTreeMap<(String, u64), u64>>>().is_ok_and(|c| c == looks);
-        if !same {
+        if !same && bad.is_none() {
             eprintln!("[world-server] the counts of the looks did not fit the entries and are made again");
-            let again = self.write(|page| Ok(Ok(page.tx.execute_batch(COUNT_LOOKS)?)))?;
-            again.map_err(|r| anyhow::anyhow!(r.text()))?;
+            // The answer is about the entries and does not depend on whether this works.
+            if let Err(e) = self.write(|page| Ok(Ok(page.tx.execute_batch(COUNT_LOOKS)?))) {
+                eprintln!("[world-server] the looks are not counted again: {e:#}");
+            }
         }
         let answer = json!({
             "entries": count,
@@ -1795,11 +1798,13 @@ struct WatchCounts {
 
 impl WatchCounts {
     fn of(db: &Connection, key: &str, since: &str) -> Result<Self> {
+        // The plus lets the index of the answers find each one: a plain column would ask for whole
+        // numbers, which that index does not promise.
         let mut s = db.prepare_cached(
             "SELECT o.organism,json_extract(o.body,'$.drawn_in_cell') IS NULL,o.utc,a.utc,json_extract(a.body,'$.answer'),
              COALESCE(json_extract(a.body,'$.late'),0)
-             FROM entry o LEFT JOIN entry a ON a.kind='watch' AND json_extract(a.body,'$.stage')='answered'
-             AND json_extract(a.body,'$.opened_seq')=o.seq
+             FROM entry o LEFT JOIN entry a INDEXED BY entry_answer ON a.kind='watch' AND json_extract(a.body,'$.stage')='answered'
+             AND json_extract(a.body,'$.opened_seq')=+o.seq
              WHERE o.world_key=?1 AND o.kind='watch' AND json_extract(o.body,'$.stage')='opened' ORDER BY o.seq",
         )?;
         let late = utc(SystemTime::now() - WATCH_OPEN);
