@@ -6,7 +6,7 @@ const float STAR_E = 10.0;
 
 // Coastal sea water, per metre at 620 / 545 / 455 nm: one sees about 8 m far. Not streamed; `water.ts`
 // holds the same values.
-const vec3 WATER_A = vec3(0.300, 0.070, 0.056);
+const vec3 WATER_A = vec3(0.300, 0.070, 0.066);
 const vec3 WATER_B = vec3(0.430, 0.460, 0.510);
 const vec3 WATER_KD = WATER_A + 0.18 * WATER_B;
 // Most scattered light stays in the water and is scattered on: each channel gains by its share.
@@ -30,8 +30,9 @@ vec3 airTau(float rayleigh, float haze) {
 // Star light reaching radius r where the star stands at cosine mu; zero in the planet's shadow.
 vec3 starTransmittance(float r, float mu) {
   float h = max(r - uWorld.x, 0.0);
-  float grazing = r * sqrt(max(1.0 - mu * mu, 0.0));
-  float lit = mu > 0.0 ? 1.0 : smoothstep(uWorld.x - 0.6, uWorld.x + 1.2, grazing);
+  // Height of the ray over the horizon of the planet. The disc of the star sets, so night has a soft edge.
+  float over = mu > 0.0 ? h + 0.5 * uWorld.x * mu * mu : r * sqrt(max(1.0 - mu * mu, 0.0)) - uWorld.x;
+  float lit = smoothstep(-0.6, 1.2, over);
   if (lit <= 0.0) return vec3(0.0);
   float ray = chapman(uWorld.x / uAir.y, h / uAir.y, mu);
   float mie = chapman(uWorld.x / uAir.z, h / uAir.z, mu);
@@ -79,7 +80,8 @@ Light lightAt(vec3 up, float r) {
   float mu = dot(up, uSun.xyz);
   l.depth = sea - r;
   vec3 beam = starLight(max(r, sea), mu);
-  vec3 sky = skyLight(mu);
+  // High ground sees over the edge of night into sky that is still lit.
+  vec3 sky = skyLight(mu + 0.6 * sqrt(2.0 * max(r - sea, 0.0) / uWorld.x));
   if (l.depth <= 0.0) {
     l.dir = uSun.xyz;
     l.beam = beam;

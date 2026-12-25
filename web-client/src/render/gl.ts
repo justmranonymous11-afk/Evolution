@@ -47,6 +47,7 @@ export class Program {
   }
 
   int(name: string, v: number): this { this.gl.uniform1i(this.at(name), v); return this }
+  float(name: string, v: number): this { this.gl.uniform1f(this.at(name), v); return this }
   vec2(name: string, x: number, y: number): this { this.gl.uniform2f(this.at(name), x, y); return this }
   vec3(name: string, v: ArrayLike<number>): this { this.gl.uniform3f(this.at(name), v[0], v[1], v[2]); return this }
   vec3s(name: string, v: Float32Array): this { this.gl.uniform3fv(this.at(name), v); return this }

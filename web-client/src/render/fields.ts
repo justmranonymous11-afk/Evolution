@@ -1,4 +1,5 @@
 /** Streamed cell fields baked into cube maps, so any shader can read them by direction. */
+import { cubeDirections, FACES } from '../geo/cube'
 import { cellGrid } from '../geo/icosphere'
 import { kernelWeights } from '../geo/surface'
 import { unit, type V3 } from '../geo/vec'
@@ -15,14 +16,6 @@ const CLOUD_LEVELS = 9
 /** Changes of optical depth and of wind, m/s, too small to paint the clouds again. */
 const CLOUD_STEP = 0.05
 const WIND_STEP = 0.5
-const FACES: ((s: number, t: number) => V3)[] = [
-  (s, t) => [1, -t, -s],
-  (s, t) => [-1, -t, s],
-  (s, t) => [s, 1, t],
-  (s, t) => [s, -1, -t],
-  (s, t) => [s, -t, 1],
-  (s, t) => [-s, -t, -1],
-]
 
 export class FieldMaps {
   private readonly gl: WebGL2RenderingContext
@@ -31,7 +24,7 @@ export class FieldMaps {
   private readonly cell: Uint16Array
   private readonly weight: Float32Array
   /** Unit direction of every texel. */
-  private readonly dirs = new Float32Array(3 * 6 * SIZE * SIZE)
+  private readonly dirs = cubeDirections(SIZE)
   private readonly samples: CloudSamples
   /** Kernel at the place where each texel reads its optical depth (`cloudFray`). */
   private frayed: CloudSamples | null = null
@@ -47,12 +40,11 @@ export class FieldMaps {
     this.gl = gl
     const area = new Float32Array(6 * SIZE * SIZE)
     let at = 0
-    for (const face of FACES) {
+    for (let face = 0; face < 6; face++) {
       for (let y = 0; y < SIZE; y++) {
         for (let x = 0; x < SIZE; x++) {
           const s = ((x + 0.5) / SIZE) * 2 - 1
           const t = ((y + 0.5) / SIZE) * 2 - 1
-          this.dirs.set(unit(face(s, t)), 3 * at)
           area[at++] = (1 + s * s + t * t) ** -1.5
         }
       }

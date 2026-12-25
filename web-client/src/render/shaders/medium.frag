@@ -181,7 +181,10 @@ vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
     float slope = -(dot(d, up));
     // Depth gained per metre along a chord of the sphere, over the stretch one can see.
     float bent = slope - min(t, 2.0) / (2.0 * uCam.w);
-    color = color * waterTransmittance(t * murk) + waterGlow(up, uCam.w, bent, t * murk, dot(d, starDir));
+    // The bed takes up light that open water would scatter on, so the water just above it is darker.
+    float clear = uCam.w - uWorld.x - textureLod(uField4, up, 0.0).w;
+    vec3 glow = waterGlow(up, uCam.w, bent, t * murk, dot(d, starDir)) * (1.0 - 0.42 * exp(-max(clear, 0.0) / 2.0));
+    color = color * waterTransmittance(t * murk) + glow;
     return vec4(min(color, vec3(400.0)), t);
   }
 
@@ -217,6 +220,9 @@ vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
       float ch = max(dot(hv, n), 1e-3);
       float tan2 = (1.0 - ch * ch) / (ch * ch);
       float slopes = exp(-tan2 / var) / (PI * var);
+      // Waves hide one another from a low star (Smith 1967), so the glint ends before the night begins.
+      float low = mu / sqrt(var * max(1.0 - mu * mu, 1e-4));
+      slopes *= low < 1.6 ? low * (3.535 + 2.181 * low) / (1.0 + low * (2.276 + 2.577 * low)) : 1.0;
       float f = fresnel(max(dot(hv, -d), 0.0), WATER_N);
       color += starLight(sea, mu) * f * slopes / (4.0 * max(c, 0.1) * pow(ch, 4.0)) * shade;
       // Whitecaps: Monahan's cover for the streamed wind.

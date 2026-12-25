@@ -7,10 +7,11 @@ import type { WorldModel } from '../model/world'
 import { Creatures, pigmentOf } from './creatures'
 import { FieldMaps } from './fields'
 import { buffer, checkFramebuffer, depthTexture, type GL, Program, Target } from './gl'
-import { Ground } from './ground'
+import { Ground, PATCH_VIEW_M } from './ground'
 import { Meter } from './meter'
 import { noiseTexture } from './noise'
 import { starColor } from './spectrum'
+import { TerrainMap } from './terrain_map'
 import { type LifeTint, lifeTint } from './tint'
 import { daylightAt, whiteBalance } from './water'
 import { wavesAt } from './waves'
@@ -28,6 +29,8 @@ const HAZE_SCALE_M = 0.8
 const CLOUD_HEIGHT_M = 4.6
 /** From here on out the ground casts the shadows, closer in the organisms do. */
 const RELIEF_VIEW_M = 6
+/** Past this distance the terrain finer than a cell shows in full. */
+const TERRAIN_VIEW_M = 90
 /** Past this distance the shadow map holds the whole planet with its peaks. */
 const GLOBE_VIEW_M = 40
 const PEAK_M = 22
@@ -85,6 +88,8 @@ export class Renderer {
   private readonly frame = new Float32Array(FRAME_FLOATS)
   private readonly fields: FieldMaps
   private readonly ground: Ground
+  private readonly terrain: TerrainMap
+  private raised = 0
   private readonly noise: WebGLTexture
   private readonly shadowMap: WebGLTexture
   private readonly shadowFrame: WebGLFramebuffer
@@ -128,6 +133,7 @@ export class Renderer {
     this.noise = noiseTexture(gl)
     this.fields = new FieldMaps(gl)
     this.ground = new Ground(gl)
+    this.terrain = new TerrainMap(gl)
     this.creatures = new Creatures(gl)
     this.quad = gl.createVertexArray()
     this.meter = new Meter(gl)
@@ -151,6 +157,12 @@ export class Renderer {
   /** Let go of the workers. The browser has already freed everything on a lost device. */
   close(): void {
     this.creatures.close()
+    this.terrain.close()
+  }
+
+  /** The land seen from afar is complete, or waits to be drawn. */
+  get land(): 'growing' | 'arrived' | 'drawn' {
+    return this.terrain.fresh ? 'arrived' : this.terrain.complete ? 'drawn' : 'growing'
   }
 
   /** The exposure still has to follow the last reading; also collects that reading. */
@@ -233,6 +245,12 @@ export class Renderer {
     const b = this.resize(settings.pixelRatio)
     const pose = poseOf(view, surface.radiusM)
     this.ground.update(surface, view.dir, view.distance)
+    if (settings.texture) this.terrain.update(planet, surface.radiusM)
+    if (this.terrain.terrain && this.raised !== this.terrain.revision) {
+      this.ground.raise(this.terrain.terrain)
+      this.raised = this.terrain.revision
+    }
+    const lift = settings.texture && this.raised > 0 ? smoothstep(PATCH_VIEW_M, TERRAIN_VIEW_M, view.distance) : 0
     const span = world.life.sample()
     this.creatures.update(world, span, pose.focus, pose.eye, pose.forward, b.height / (2 * TAN_HALF_FOV), info.seaLevelM)
     const relief = view.distance >= RELIEF_VIEW_M
@@ -254,7 +272,7 @@ export class Renderer {
     gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE)
     gl.clearDepth(1)
     gl.clear(gl.DEPTH_BUFFER_BIT)
-    if (relief) this.ground.draw(programs.relief.use(), pose.eye, surface.radiusM, view.distance)
+    if (relief) this.ground.draw(programs.relief.use().float('uLift', lift), pose.eye, surface.radiusM, view.distance)
     else this.creatures.draw(programs.shadow.use(), pose.eye, planet.starK, false)
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, b.scene)
@@ -266,6 +284,7 @@ export class Renderer {
     const g = programs.ground.use()
     g.texture('uNoise', 1, gl.TEXTURE_3D, this.noise).texture('uShadowMap', 2, gl.TEXTURE_2D, this.shadowMap)
     this.fields.bind(g, 3)
+    g.texture('uTerrain', 11, gl.TEXTURE_CUBE_MAP, this.terrain.texture).float('uLift', lift)
     this.ground.draw(g, pose.eye, surface.radiusM, view.distance)
 
     if (this.creatures.placed.length > 0) {

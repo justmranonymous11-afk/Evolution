@@ -7,6 +7,7 @@ in vec3 vRel;
 in vec3 vNormal;
 uniform vec4 uHole;      // xyz direction, w cosine: the planet mesh yields to the close-range bed
 uniform sampler2DShadow uShadowMap;
+uniform samplerCube uTerrain; // terrain.ts: gradient of the added height plus direction times that height, river
 out vec4 oColor;
 
 float shadowAt(vec3 rel, vec3 n) {
@@ -73,26 +74,23 @@ void main() {
   float speck = 0.0;
   float hollow = 0.0;
   float slope = 1.0 - dot(n, dir);
-  float steep = smoothstep(0.05, 0.30, slope);  // of the streamed relief, without texture
   float rugged = 0.0;
-  if (uLamp.z > 0.5 && px > 0.004) {
-    // Texture between the streamed cells, seen from afar. Plains stay calm; where the streamed relief
-    // is steep or uplifted, crests and gullies break it up.
-    float far = smoothstep(0.004, 0.03, px);
-    float rough = 0.30 + 1.5 * sat(f1.z * 0.4 + slope * 3.5);
-    vec3 q0 = p / 27.0;
-    vec3 q1 = p / 8.3 + 0.19;
-    vec3 q2 = p / 2.7 + 0.43;
-    vec3 seen = 1.0 - smoothstep(vec3(0.35, 0.10, 0.035), vec3(0.9, 0.30, 0.10), vec3(px));
-    float a = texture(uNoise, q0).r - 0.5;
-    float b = texture(uNoise, q1).g - 0.5;
-    vec3 g = relief(q0, 0, 0.010) * seen.x * mix(0.50, a > 0.0 ? -0.8 : 0.8, steep);
-    g += relief(q1, 1, 0.010) * seen.y * mix(0.42, b > 0.0 ? -0.6 : 0.6, steep);
-    if (seen.z > 0.0) g += relief(q2, 1, 0.012) * seen.z * mix(0.26, 0.34, steep);
-    g *= far * rough * mix(0.35, 1.0, smoothstep(0.4, -0.2, below));
-    n = normalize(n - (g - n * dot(g, n)));
-    rugged = (a * seen.x + b * 0.7 * seen.y) * far;
-    grain += rugged * 0.30;
+  float cut = 0.0;    // height the rivers have left (+) or taken (-) against the streamed ground, metres
+  float river = 0.0;
+  if (uLamp.z > 0.5 && px > 0.008) {
+    // Hills and valleys between the streamed cells, seen from afar.
+    float far = smoothstep(0.008, 0.035, px) * smoothstep(1.0, 0.0, below);
+    vec4 land = texture(uTerrain, dir);
+    cut = dot(land.xyz, dir);
+    vec3 g = dir - n / max(dot(n, dir), 0.2) + (land.xyz - dir * cut) * far;
+    slope = 1.0 - inversesqrt(1.0 + dot(g, g));
+    // Shaded as on a relief map: gentle slopes are drawn steeper than they are, steep ones are not.
+    g *= 1.0 + 1.6 * far / (1.0 + 5.0 * dot(g, g));
+    n = normalize(dir - g);
+    cut *= far;
+    river = land.a * far;
+    rugged = (texture(uNoise, p / 27.0).r - 0.5 + 0.7 * (texture(uNoise, p / 8.3 + 0.19).g - 0.5)) * smoothstep(0.004, 0.03, px);
+    grain += rugged * 0.22;
   }
   if (uLamp.z > 0.5 && px < 0.06) {
     vec4 seen = 1.0 - smoothstep(vec4(0.03, 0.0060, 0.0014, 0.00034), vec4(0.06, 0.018, 0.0045, 0.0012), vec4(px));
@@ -138,12 +136,21 @@ void main() {
   float dry = smoothstep(-0.2, 0.5, -below);
   vec3 scree = vec3(0.150, 0.122, 0.100);
   vec3 ocean = mix(mix(basalt, vec3(0.110, 0.096, 0.086), dry), mix(ooze, scree, dry), cover * (1.0 - 0.75 * bare));
-  vec3 sand = vec3(0.500, 0.400, 0.265);
-  vec3 soil = vec3(0.235, 0.165, 0.105);
-  vec3 granite = vec3(0.255, 0.215, 0.185);
-  float wet = f3.z;
-  vec3 land = mix(sand, soil, sat(wet * 1.1 - 0.15) * smoothstep(-0.3, 0.6, -below));
-  land = mix(land, granite, sat(bare * 0.8 + f1.z * 0.35 + rugged * 0.5));
+  // Land, from the streamed rain, temperature, crust age and height above the sea: pale sand where it is
+  // dry, dark soil where it rains, iron red in warmth and grey brown in cold, old crust the darkest.
+  float wet = smoothstep(0.18, 0.80, f3.z + 0.10 * rugged);
+  float warm = smoothstep(0.88, 1.0, f0.x);
+  vec3 sand = mix(vec3(0.330, 0.290, 0.240), vec3(0.455, 0.320, 0.190), warm);
+  vec3 soil = mix(vec3(0.150, 0.130, 0.108), vec3(0.185, 0.098, 0.055), warm);
+  vec3 land = mix(sand, soil, wet * smoothstep(-0.3, 0.6, -below));
+  land *= mix(1.12, 0.82, smoothstep(9.0, 16.0, f1.y));
+  // Lowlands gather bright sediment; uplands and steep faces are bare rock.
+  vec3 granite = mix(vec3(0.215, 0.195, 0.180), vec3(0.235, 0.165, 0.125), warm);
+  land *= mix(1.15, 1.0, smoothstep(2.3, 3.0, -below));
+  land = mix(land, granite, sat(0.45 * smoothstep(3.0, 4.2, -below) + 0.8 * bare + f1.z * 0.35 + rugged * 0.3));
+  // Rivers bare older, darker beds on the way down and leave silt along their course.
+  land *= clamp(1.0 + 0.16 * cut, 0.70, 1.15);
+  land = mix(land, mix(vec3(0.400, 0.330, 0.235), vec3(0.120, 0.105, 0.080), wet), 0.55 * smoothstep(0.15, 0.7, river));
   vec3 albedo = mix(ocean, land, crust);
   albedo = mix(albedo, vec3(0.42, 0.24, 0.075), 0.55 * smoothstep(0.25, 0.9, f1.w)); // vent iron and sulfur
   albedo *= max(1.0 + grain + 0.55 * speck, 0.15);

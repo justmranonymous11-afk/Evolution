@@ -476,6 +476,7 @@ export class Observatory {
   get settled(): boolean {
     const { nav, renderer, world } = this
     if (this.lost || !world.ready || !nav || !nav.arrived || !this.shown || this.arriving) return false
+    if (this.settings.texture && renderer.land !== 'drawn') return false
     if (nav.view.distance <= CELL_VIEW_M && (world.life.newest === null || this.newWindow)) return false
     return (nav.view.distance > CELL_VIEW_M || renderer.creatures.complete) && renderer.exposed
   }
@@ -513,7 +514,7 @@ export class Observatory {
     const moving = nav.moving || (playhead !== this.lastPlayhead && nav.view.distance < CELL_VIEW_M)
     // While more bodies are being meshed, show the finished ones at a relaxed pace.
     const arrivals = arrived && (pending === 0 || now - this.lastDrawAt > 500)
-    const fresh = moving || this.awake || arrivals || renderer.adapting
+    const fresh = moving || this.awake || arrivals || renderer.adapting || renderer.land === 'arrived'
     if (!fresh && this.drawnRatio === this.fullRatio) {
       this.track(now, moving)
       return
