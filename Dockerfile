@@ -19,8 +19,13 @@ COPY sim-life/ sim-life/
 COPY sim-world/ sim-world/
 COPY sim-patho/ sim-patho/
 COPY world-server/ world-server/
-# Not built here, but the workspace names it.
+# Not built here, but the workspace names it and the server embeds its gate limits and report.
 COPY verification/ verification/
+# The page states the gates, their standing and the stored swim scores as they were at build time.
+COPY artifacts/swim_scores.jsonl artifacts/
+# There is no git in here, so the commit is handed in: 40 hex digits, or empty for unknown.
+ARG GENESIS_COMMIT=""
+ENV GENESIS_COMMIT=$GENESIS_COMMIT
 RUN cargo build --locked --release -p world-server
 
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
@@ -33,7 +38,7 @@ USER genesis
 WORKDIR /data
 VOLUME /data
 EXPOSE 8080
-# The server ends cleanly on Ctrl-C (SIGINT) only. While it loads a world it needs an init process
+# The server ends cleanly on SIGINT and SIGTERM. While it loads a world it needs an init process
 # to be stoppable: docker run --init (the compose file sets it).
 STOPSIGNAL SIGINT
 # Loading repeats the ticks since the last snapshot, which can take long, hence the start period.

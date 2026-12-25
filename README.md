@@ -13,13 +13,13 @@ python3 scripts/launch.py
 
 This builds the server and the browser client when they are missing or out of date, starts the server, waits until it answers and prints the address to open. Ctrl-C stops it cleanly; the same command continues the same world. It needs Python 3.11, Rust 1.89, Node 22.13 (each or later) and a C compiler (on Windows the Visual Studio build tools), and says which of them is missing. The first build takes several minutes.
 
-The world is kept in `run/live.sqlite`. An existing world is always continued and never replaced. The launcher refuses a world that is open already, in a server it started or in one started by hand; `world-server` itself does not check that. The server listens on this computer only.
+The world is kept in `run/live.sqlite`. An existing world is always continued and never replaced. A world that is open already is refused, by the launcher and by `world-server` itself. The server listens on this computer only.
 
 Builds share one lock with every other command under `scripts/heavy`. If one of those is running, the launcher says so and waits; `--no-build` starts what is already built.
 
 | Option | Effect |
 |---|---|
-| `--lan` | let other devices in the local network connect; there is no password |
+| `--lan` | let other devices in the local network connect: everybody can look, watch and write notes, and only the owner can change the world (see below) |
 | `--db FILE`, `--data DIR` | another world |
 | `--bootstrap FILE.gnsz` | begin a new world from a checkpoint instead of tick 0 |
 | `--port N` | a fixed port; otherwise the first free one from 8080 |
@@ -39,11 +39,19 @@ Then open `http://localhost:8080/`. The world lives in the volume `genesis-engin
 GENESIS_IMPORT="$PWD/saves" GENESIS_ARGS="--bootstrap /import/world.gnsz" docker compose up --build
 ```
 
-The image is a small Debian with the server and the built client. The server runs without root rights on a read-only file system, only the volume is writable, and the health check asks `/api/health`. `docker compose stop` ends it cleanly.
+The image is a small Debian with the server and the built client. The server runs without root rights on a read-only file system, only the volume is writable, and the health check asks `/api/health`. `docker compose stop` ends it cleanly. `GENESIS_OWNER_KEY` sets the owner's key, and `GENESIS_COMMIT=$(git rev-parse HEAD)` at build time lets the page name the engine it runs.
 
 It is compiled with the same flags as outside a container, never with `target-cpu=native`: the engine forbids that flag, and the image has to run on any x86-64 processor. Leaving it out cost nothing in the one comparison made (Xeon with AVX-512, one thread, 128 ticks of an evolved world, six pairs of runs on a busy machine): with the flag the same ticks took 11% more processor time in the median and ended in the same state. The single timings were not kept, so take this as an indication only.
 
 Tested on Linux with Docker 29: build, health, page, stop, a new container on the same volume, and a start from an evolved checkpoint, which had the same state hash after 192 ticks as the server outside the container. In that build the two build stages used copies of the pinned images that also trust the certificate of the test machine's network proxy. Docker Desktop and ARM processors have not been tried.
+
+### Who may do what, and which files belong together
+
+Everybody who reaches the server can look, begin a blind watch and leave notes; notes wait until the owner lets them be shown. Changing the world, making copies of it and reading the waiting words is for the owner. Set `GENESIS_OWNER_KEY` to a long random text before the start and send it as the header `X-Genesis-Owner`. Without a key only this computer is the owner, and only while the server listens on `127.0.0.1`; with `--lan`, in the container or with `--bind 0.0.0.0` and no key, nobody is.
+
+Beside `live.sqlite` the server keeps `live.record.sqlite` (births, deaths and lines of parents) and `people.sqlite` (what people saw and wrote). Copy or move them together, with the server stopped. `python3 scripts/log_owner.py --help` shows how to read, show or delete waiting words, `python3 scripts/check_log.py --help` how to check that nobody changed the log.
+
+A mature world writes a full copy of itself every 8,192 ticks. `--thin-copies` keeps only the first, the newest 32 and every 65,536th; births, deaths and bodies all stay.
 
 ## Run the server by hand
 
@@ -51,7 +59,7 @@ Linux requires a C compiler and Rust 1.89 or later. `scripts/heavy` sets four Ca
 
 ```sh
 scripts/heavy cargo build --locked --release --workspace
-target/release/world-server --db run/live.sqlite --checkpoints artifacts/qa_checkpoints --bind 0.0.0.0:8080 --ticks-per-second 512 --mem-budget 3500
+target/release/world-server --db run/live.sqlite --checkpoints artifacts/qa_checkpoints --bind 127.0.0.1:8080 --ticks-per-second 512 --mem-budget 3500
 ```
 
 The server creates the database if it does not exist. There are three ways to start it:
@@ -60,7 +68,7 @@ The server creates the database if it does not exist. There are three ways to st
 - With `--bootstrap FILE.gnsz`, a new database begins at the tick of that checkpoint. The current format is 15; most older ones are converted, but not format 1, which the committed files in `artifacts/qa_checkpoints/` have. An unreadable checkpoint is reported and no database is created.
 - `artifacts/canonical.sqlite` is the export of a full verification run, with the complete history from tick 0. It is too large for git, so a fresh clone does not have it. After a verification run, copy it once with `cp artifacts/canonical.sqlite run/live.sqlite` to keep the export itself unchanged.
 
-To resume, run the same command again: an existing database continues at its committed tick and `--bootstrap` is ignored. Other devices on the same reachable network can use the host's IP address and port 8080. `--static-dir DIR` also serves a built browser client (a folder with `index.html`) on that port.
+To resume, run the same command again: an existing database continues at its committed tick and `--bootstrap` is ignored. With `--bind 0.0.0.0:8080` other devices on the same network can use the host's IP address and port 8080. `--static-dir DIR` also serves a built browser client (a folder with `index.html`) on that port.
 
 ### See the world in a browser
 
@@ -68,7 +76,7 @@ To resume, run the same command again: an existing database continues at its com
 
 ```sh
 (cd web-client && npm ci && npm run build)
-target/release/world-server --db run/live.sqlite --checkpoints artifacts/qa_checkpoints --bind 0.0.0.0:8080 --static-dir web-client/dist
+target/release/world-server --db run/live.sqlite --checkpoints artifacts/qa_checkpoints --bind 127.0.0.1:8080 --static-dir web-client/dist
 ```
 
 Open `http://localhost:8080/`. Start from an evolved world with `--bootstrap FILE.gnsz`; a new world holds only its 16 founders. Controls, options and what is streamed or illustrative are listed in [web-client/README.md](web-client/README.md).

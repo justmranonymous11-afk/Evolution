@@ -12,6 +12,8 @@
 !verification/build.rs
 !verification/gates.toml
 !verification/src
+!verification/report/subsystems.json
+!artifacts/swim_scores.jsonl
 !web-client
 web-client/node_modules
 web-client/dist

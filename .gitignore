@@ -1,6 +1,9 @@
 /target/
 *.sqlite-wal
 *.sqlite-shm
+*.record.sqlite
+*.server.lock
+people.sqlite
 artifacts/canonical.sqlite
 __pycache__/
 .venv/

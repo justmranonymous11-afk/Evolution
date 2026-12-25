@@ -1,15 +1,22 @@
 # docker compose up --build      then open http://localhost:8080/
 # GENESIS_PORT=9000              another port on this computer
-# GENESIS_BIND=0.0.0.0           let the local network in; there is no password
+# GENESIS_BIND=0.0.0.0           let the local network in: everybody can look, watch and write notes
+# GENESIS_OWNER_KEY=...          the key for what only the owner may do; without it nobody can
+# GENESIS_COMMIT=$(git rev-parse HEAD)   the commit the page names as its engine, read at build time
 # GENESIS_IMPORT=./saves GENESIS_ARGS="--bootstrap /import/world.gnsz"
 #                                a folder shown as /import, and more world-server options
 name: genesis-engine
 
 services:
   genesis:
-    build: .
+    build:
+      context: .
+      args:
+        GENESIS_COMMIT: ${GENESIS_COMMIT:-}
     image: genesis-engine
     command: ${GENESIS_ARGS:-}
+    environment:
+      GENESIS_OWNER_KEY: ${GENESIS_OWNER_KEY:-}
     ports:
       - "${GENESIS_BIND:-127.0.0.1}:${GENESIS_PORT:-8080}:8080"
     volumes:
