@@ -46,7 +46,7 @@ export function manySpecimens(): Reply {
     status: i % 4 === 1 ? { state: 'dead', living: 0, dormant: 0, at_tick: 98304, line_ended: true } : { state: 'dead', living: 3 * i + 1, dormant: 7, at_tick: 98304, line_ended: false },
     words: i % 3 === 0 ? { state: 'shown', name: ['Long one', 'The comb', 'Bent twice'][(i / 3) % 3], text: i % 2 === 0 ? 'It held on to the same stone the whole time.' : null, signed: i % 2 === 0 ? 'Mira' : null } : two[0].words,
   }))
-  return { status: 200, answer: { total: items.length, items: [...items, ...two].slice(0, 24), next_before: null } }
+  return { status: 200, answer: { total: items.length + two.length, items: [...items, ...two].slice(0, 24), next_before: null } }
 }
 
 export const NOT_HERE: Reply = { status: 404, answer: { error: { code: 'not_found', text_key: 'unknown_address', text: 'There is nothing at this address.', values: {} } } }

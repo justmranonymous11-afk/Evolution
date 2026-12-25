@@ -36,3 +36,9 @@ export const mayChange = (got: NoAnswer): boolean =>
 /** The state of a sheet whose source did not answer. */
 export const noAnswer = (got: NoAnswer, offline: string, again: () => void): HTMLElement =>
   failed(whyNot(got, offline), mayChange(got) ? again : null)
+
+export const LOG_AWAY = 'The log does not answer.'
+/** Nobody wanted to store anything here, so nothing is said about it. */
+export const whyUnread = (got: NoAnswer): string => got.state === 'refused' && got.refusal.text_key !== 'log_offline' ? got.refusal.text : LOG_AWAY
+/** The log, when it is only read. */
+export const unread = (got: NoAnswer, again: () => void): HTMLElement => failed(whyUnread(got), mayChange(got) ? again : null)

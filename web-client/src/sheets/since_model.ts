@@ -6,6 +6,7 @@ export type Since = Answer<'GET /api/since/{world}'>
 type Followed = Since['followed'][number]
 
 export const LITTLE = 'Little changed. That is a result too.'
+export const NO_TIME = 'No tick has passed in this world since then.'
 export const STILL_KEPT = 'What you kept is still in the collection.'
 
 /**
@@ -43,6 +44,8 @@ export interface Said {
 }
 
 export function sinceWords(s: Since): Said[] {
+  // A paused world, or a page that was opened again at once.
+  if (s.tick === s.from_tick) return [{ rule: 'little', text: NO_TIME }]
   const out: Said[] = []
   const most = mostDeaths(s)
   out.push({

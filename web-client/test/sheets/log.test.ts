@@ -1,0 +1,149 @@
+import { describe, expect, it } from 'vitest'
+import type { Entry } from '../../src/net/contract'
+import { type Specimen, statusWords } from '../../src/sheets/collection'
+import { checkWords, dayWords, directionWords, EMPTY, entryWords, HEAD, joinedDays, KIND_WORDS, type LogPage, measureValue, rowsOf, waitsUnseen } from '../../src/sheets/log_model'
+import { changedOne, drawnOf, followedWords, LITTLE, mostDeaths, type Since, sinceWords, STILL_KEPT } from '../../src/sheets/since_model'
+import { LOG_AWAY } from '../../src/sheets/states'
+import broken from '../fixtures/observatory/log_check.broken.json'
+import holds from '../fixtures/observatory/log_check.holds.json'
+import newest from '../fixtures/observatory/log.newest.json'
+import continued from '../fixtures/observatory/since.continued.json'
+import fromZero from '../fixtures/observatory/since.from_zero.json'
+import little from '../fixtures/observatory/since.little_changed.json'
+import nothing from '../fixtures/observatory/since.no_time_passed.json'
+import two from '../fixtures/observatory/collection.two.json'
+
+const page = newest.answer as unknown as LogPage
+const entry = (seq: number): Entry => page.entries.find((e) => e.seq === seq) as Entry
+const since = (f: { answer: unknown }): Since => f.answer as Since
+
+describe('the entries of the log', () => {
+  it('have one sentence each', () => {
+    expect(page.entries.map((e) => `${e.seq} ${e.kind}: ${entryWords(e).replaceAll('\u00a0', ' ')}`)).toMatchInlineSnapshot(`
+      [
+        "477 correction: About entry 469: The place of this note was wrong. It is the next one to the north.",
+        "476 test: Swim test: 0.297 times drift, steering gain −0.185 mm, 25 bodies. Not passed.",
+        "475 result: Plan 474: Outside the range of the others. A hint, not a finding.",
+        "474 plan: If a great eruption happens at tick 40,000, then after 16,384 ticks there will be fewer living bodies than without it.",
+        "473 outcome: Cannot be answered. The world stopped at tick 96,256.",
+        "472 outcome: It was fewer: 4,702, from 5,569. 7 of 13 expected this. The guess “nothing changes” was wrong.",
+        "471 prediction: A person expects fewer living bodies at tick 90,112 than at tick 81,920 (5,569).",
+        "470 note: A note.",
+        "469 note: A note about entry 468.",
+        "468 note: A note.",
+        "467 specimen: Specimen 2: organism 67,303 was kept.",
+        "466 specimen: Specimen 1: organism 88,871 was kept.",
+        "465 watch: Watch 17 of organism 88,938. A person said: it moved by itself. The instrument: 0 mm by its own force. They disagree.",
+        "464 watch: Watch 17 was opened on organism 88,938.",
+        "442 watch: Watch 16 was opened on organism 69,299.",
+        "413 watch: Watch 15 was opened on organism 69,098.",
+      ]
+    `)
+  })
+
+  it('call nobody wrong and say what people and the instrument say', () => {
+    const w = entry(465)
+    expect(w.kind === 'watch' && w.data.disagree && entryWords(w).replaceAll('\u00a0', ' ')).toBe('Watch 17 of organism 88,938. A person said: it moved by itself. The instrument: 0 mm by its own force. They disagree.')
+  })
+
+  it('show a waiting note only to its writer', () => {
+    const note = entry(468)
+    expect(waitsUnseen(note)).toBe(false)
+    expect(waitsUnseen({ ...note, mine: false })).toBe(true)
+  })
+
+  it('stand under the looks of their day', () => {
+    const rows = rowsOf(page.entries, [...page.look_days, { day_utc: '2026-12-23', looks: 1, places: 1 }])
+    expect('day' in rows[0] && rows[0].day.day_utc).toBe('2026-12-25')
+    expect(rows).toHaveLength(page.entries.length + 2)
+    expect('day' in rows[rows.length - 1]).toBe(true)
+    expect(dayWords({ day_utc: '2026-12-23', looks: 1, places: 1 })).toBe('1 look at 1 place.')
+    expect(joinedDays([page, page])).toHaveLength(page.look_days.length)
+  })
+
+  it('have the kinds, the header and the empty words of the plan', () => {
+    expect(Object.keys(KIND_WORDS)).toEqual(['look', 'watch', 'specimen', 'note', 'prediction', 'outcome', 'plan', 'result', 'test', 'correction'])
+    expect(HEAD).toBe('{total} entries since {date}. Nothing is removed: corrections are new entries.')
+    expect(EMPTY).toBe('The log is empty. The first entry could be yours.')
+    expect(LOG_AWAY).toBe('The log does not answer.')
+  })
+
+  it('say what the check of the chain found', () => {
+    expect(checkWords(holds.answer as never)).toMatch(/^The chain holds\. All [\d,]+ entries were computed again/)
+    expect(checkWords(broken.answer as never)).toMatch(/^The chain does not hold\. Entry [\d,]+ is the first/)
+  })
+
+  it('write measures with their units', () => {
+    expect(directionWords('more', 'living')).toBe('more living bodies')
+    expect(directionWords('more', 'largest_family_share')).toBe('a higher share of the largest family')
+    expect(measureValue(0.1234, 'largest_family_share')).toBe('12 %')
+    expect(measureValue(0.297, 'swim_speed')).toBe('0.297 times drift')
+  })
+})
+
+describe('since you were last here', () => {
+  it('says four sentences at most, in the order of the plan', () => {
+    expect(sinceWords(since(fromZero)).map((s) => s.text)).toMatchInlineSnapshot(`
+      [
+        "1,100 were born and 502 died. Most deaths: out of energy, 86 %.",
+        "Everyone here now comes from 3,194 of the 3,685 who were here when you left.",
+        "Organism 2,442 died at tick 8,200. Its line has ended.",
+      ]
+    `)
+    expect(sinceWords(since(continued)).map((s) => s.text)).toMatchInlineSnapshot(`
+      [
+        "3,800 were born and 904 died.",
+        "Everyone here now comes from 55,921 of the 56,611 who were here when you left.",
+      ]
+    `)
+    expect(sinceWords(since(little)).map((s) => s.text)).toMatchInlineSnapshot(`
+      [
+        "686 were born and 230 died. Most deaths: old age, 82 %.",
+        "Everyone here now comes from 58,830 of the 59,051 who were here when you left.",
+        "Little changed. That is a result too.",
+      ]
+    `)
+    expect(sinceWords(since(nothing)).map((s) => s.text)).toEqual(['No tick has passed in this world since then.'])
+    expect(LITTLE).toBe('Little changed. That is a result too.')
+    expect(STILL_KEPT).toBe('What you kept is still in the collection.')
+  })
+
+  it('names a cause only when the deaths of unknown cause could not change it', () => {
+    const s = since(continued)
+    expect(mostDeaths(s)).toBeNull()
+    expect(mostDeaths({ ...s, causes: [{ cause: 'senescence', count: 800 }, { cause: 'not_recorded', count: 100 }] })).toEqual({ cause: 'old age', share: '88' })
+    expect(mostDeaths({ ...s, causes: [{ cause: 'senescence', count: 5 }, { cause: 'thermal', count: 5 }] })).toBeNull()
+  })
+
+  it('says one thing about a body that was kept or followed, a line that ended first', () => {
+    const { followed } = since(fromZero)
+    expect(followedWords(changedOne(followed)!)).toBe('Organism 2,442 died at tick 8,200. Its line has ended.')
+    expect(followedWords(followed[1])).toBe('Organism 91 died at tick 8,200. 13 descendants live.')
+    expect(changedOne(followed.slice(2))).toBeNull()
+    expect(followedWords({ ...followed[2], state: 'dormant' })).toBe('Organism 201 is dormant now. It has the same number and may wake.')
+  })
+
+  it('draws both columns to one scale and the lines only from the part that remains', () => {
+    const s = since(fromZero)
+    const d = drawnOf(s)
+    expect(d.right).toBe(1)
+    expect(d.left).toBeCloseTo(3685 / 4283)
+    expect(d.remain).toBeCloseTo(3194 / 4283)
+    expect(d.strands).toHaveLength(s.survivors.lines.length)
+    expect(Math.max(...d.strands.map((t) => t.from))).toBeLessThan(d.remain)
+    expect(Math.max(...d.strands.map((t) => t.weight))).toBe(1)
+    expect(d.strands[0].weight).toBeGreaterThan(d.strands[d.strands.length - 1].weight)
+  })
+})
+
+describe('the collection', () => {
+  const [a] = two.answer.items as unknown as Specimen[]
+  it('says what is known at the last stored copy', () => {
+    const at = (s: Partial<NonNullable<Specimen['status']>>): string => statusWords({ ...a, status: { state: 'dead', living: 0, dormant: 0, at_tick: 9, line_ended: false, ...s } as Specimen['status'] })
+    expect(at({ living: 12 })).toBe('{living} living descendants')
+    expect(at({ living: 1 })).toBe('{living} living descendant')
+    expect(at({ dormant: 1200 })).toBe('{living} living descendants, 1,200 dormant')
+    expect(at({ line_ended: true })).toBe('Line ended')
+    expect(statusWords({ ...a, status: null })).toBe('Its descendants are counted at the next stored copy.')
+  })
+})

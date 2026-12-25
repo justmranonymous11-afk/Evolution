@@ -75,12 +75,13 @@ const focus = () => page.evaluate(() => {
 const said = () => text('.line-words')
 const waitFor = (selector, has) => page.waitForFunction(([s, h]) => document.querySelector(s)?.innerText.replace(/\s+/g, ' ').includes(h), [selector, has])
 /** Presses Tab until the focus is on the button with this text, as a person without a mouse would. */
-async function tabTo(name) {
+async function tabTo(name, key = 'Tab') {
   for (let i = 0; i < 80; i++) {
     if ((await focus()).startsWith(name)) return true
-    await page.keyboard.press('Tab')
+    await page.keyboard.press(key)
   }
-  return false
+  // Going on would press whatever has the focus.
+  throw new Error(`"${name}" is not reached with ${key}; the focus is on "${await focus()}"`)
 }
 async function openLine() {
   await tabTo('Follow its line back')
@@ -647,8 +648,9 @@ const parts = {
       await page.waitForSelector('.keep input')
       await page.keyboard.type('Long one')
       await page.keyboard.press('Enter')
-      await page.waitForFunction(() => /[a-z]/.test(document.querySelector('.keep .state')?.textContent ?? '') && !/Waiting/.test(document.querySelector('.keep .state').textContent))
-      check(name, true, await text('.keep .state'))
+      await page.waitForFunction(() => /[a-z]/.test(document.querySelector('.keep :is(.state, .lead)')?.textContent ?? '') && !/Waiting/.test(document.querySelector('.keep :is(.state, .lead)').textContent))
+      const again = await page.locator('.keep input').count() > 0
+      check(name, again === (name === 'keep-busy'), await text('.keep :is(.state, .lead)'))
       await shot(name.replaceAll('-', '_'))
     }
     await openSheet('case=keep', 'keep', 'Keep', { viewport: { width: 390, height: 844 } })
@@ -699,7 +701,7 @@ const parts = {
     await page.keyboard.press('Enter')
     await waitFor('.log-entries', 'The chain holds.')
     await shot('log_check')
-    await tabTo('Write a note')
+    await tabTo('Write a note', 'Shift+Tab')
     await page.keyboard.press('Enter')
     check('a note begins in its field', await page.evaluate(() => document.activeElement.matches('.note-form textarea')))
     await page.keyboard.type('Two of them lie on each other near the ridge.')
@@ -712,7 +714,7 @@ const parts = {
     await page.keyboard.press('Enter')
     await page.waitForTimeout(400)
     check('the kinds filter the entries', (await page.evaluate(() => window.sheetsTest.asked.at(-1).path === 'api/log')))
-    await tabTo('Delete my words')
+    await tabTo('Delete my words', 'Shift+Tab')
     await page.keyboard.press('Enter')
     check('deleting asks first, and the safe answer has the focus', (await focus()) === 'Keep them', await focus())
     await shot('log_delete_asks')

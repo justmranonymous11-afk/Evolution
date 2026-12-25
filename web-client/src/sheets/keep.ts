@@ -27,7 +27,9 @@ export function keepSheet(has: (sheet: SheetName) => boolean, log: People = peop
       let begun: string | null = null
       retitle(root, `Keep organism ${n(id)}`)
       const place = make('div', { class: 'keep' }, waiting())
-      root.append(make('p', { class: 'lead' }, TEXT), place)
+      /** What keeping means stands there as long as the body can still be kept. */
+      const offer = make('p', { class: 'lead' }, TEXT)
+      root.append(offer, place)
 
       const collection = (number: number | null): Node[] => {
         if (!has('collection')) return []
@@ -35,10 +37,11 @@ export function keepSheet(has: (sheet: SheetName) => boolean, log: People = peop
         b.addEventListener('click', () => host.open('collection', number === null ? null : { number }))
         return [b]
       }
-      const end = (text: string, ...more: Node[]): void => {
-        const p = make('p', { class: 'state said', tabindex: '-1' }, text)
+      const end = (text: string, focus: boolean, ...more: Node[]): void => {
+        const p = make('p', { class: 'lead', tabindex: '-1' }, text)
+        offer.remove()
         place.replaceChildren(p, make('div', { class: 'bar' }, ...more, ...collection(null)))
-        p.focus({ preventScroll: true })
+        if (focus) p.focus({ preventScroll: true })
       }
 
       /** Whether there is a log, and whether the body still lives, before a person writes anything. */
@@ -51,7 +54,7 @@ export function keepSheet(has: (sheet: SheetName) => boolean, log: People = peop
           ])
           if (there.state !== 'answered') place.replaceChildren(failed(there.state === 'refused' && there.refusal.text_key !== 'log_offline' ? there.refusal.text : AWAY, () => void begin(w)))
           else if (fate.state === 'answered' && fate.value.state === 'dead' && fate.value.death?.tick != null) {
-            place.replaceChildren(make('p', { class: 'state said' }, fill(REFUSALS.died_before_keep.text, { tick: fate.value.death.tick })), make('div', { class: 'bar' }, ...collection(null)))
+            end(fill(REFUSALS.died_before_keep.text, { tick: fate.value.death.tick }), false)
           } else if (w.key !== null) form(w)
           // Nothing may be stored about a world before its key is known, which comes in a moment.
           else place.replaceChildren(waiting())
@@ -98,13 +101,13 @@ export function keepSheet(has: (sheet: SheetName) => boolean, log: People = peop
         }
         const { values, text_key } = got.refusal
         const number = text_key === 'already_kept' && typeof values.number === 'number' ? values.number : null
-        end(text, ...(number === null ? [] : collection(number)))
+        end(text, true, ...(number === null ? [] : collection(number)))
       }
 
       const done = (k: Kept): void => {
         begun = 'done'
         if (!k.genes_match) {
-          end(REFUSALS.genes_do_not_match.text)
+          end(REFUSALS.genes_do_not_match.text, true)
           return
         }
         const first = make('p', { class: 'lead', tabindex: '-1' }, `Specimen ${n(k.number)}. Genes checked against its birth record.`)
@@ -115,9 +118,7 @@ export function keepSheet(has: (sheet: SheetName) => boolean, log: People = peop
           ...(words ? [words] : []),
           make('div', { class: 'bar' }, ...collection(k.number),
             make('a', { class: 'act', href: `api/specimen/${k.number}`, download: `genesis-specimen-${k.number}.json` }, 'Download')))
-        // The offer has been taken.
-        root.querySelector('p.lead')?.remove()
-        root.prepend(place)
+        offer.remove()
         first.focus({ preventScroll: true })
       }
 

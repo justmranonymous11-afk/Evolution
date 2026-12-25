@@ -62,7 +62,6 @@ const VERDICTS = {
 
 export const HEAD = '{total} entries since {date}. Nothing is removed: corrections are new entries.'
 export const EMPTY = 'The log is empty. The first entry could be yours.'
-export const AWAY = 'The log does not answer.'
 
 export const dayWords = (d: Day): string =>
   `${n(d.looks)} ${d.looks === 1 ? 'look' : 'looks'} at ${n(d.places)} ${d.places === 1 ? 'place' : 'places'}.`
@@ -77,7 +76,7 @@ export function entryWords(e: Entry): string {
       if (d.answer === 'not_finished') return `Watch ${n(d.number)} of ${who} was not finished.`
       if (d.answer === 'died') return `Watch ${n(d.number)}: ${who} died while a person watched it.`
       const person = `Watch ${n(d.number)} of ${who}. ${SAW[d.answer]}`
-      const own = d.own_mm === null ? '' : ` The instrument: ${mm(d.own_mm)} mm by its own force.`
+      const own = d.own_mm === null ? '' : ` The instrument: ${mm(d.own_mm)}\u00a0mm by its own force.`
       return `${person}${own}${d.disagree ? ' They disagree.' : ''}`
     }
     case 'specimen': return `Specimen ${n(e.data.number)}${e.organism === null ? '' : `: organism ${n(e.organism)}`} was kept.`
@@ -109,7 +108,7 @@ export function entryWords(e: Entry): string {
     case 'test': {
       const d = e.data
       if (d.speed_over_drift === null || d.steering_gain_mm === null) return 'Swim test: no body in this world could be tested.'
-      return `Swim test: ${figures(d.speed_over_drift)} times drift, steering gain ${figures(d.steering_gain_mm)} mm, ${n(d.bodies)} ${d.bodies === 1 ? 'body' : 'bodies'}. ${d.reached_both ? 'Both bars met.' : 'Not passed.'}`
+      return `Swim test: ${figures(d.speed_over_drift)} times drift, steering gain ${figures(d.steering_gain_mm)}\u00a0mm, ${n(d.bodies)} ${d.bodies === 1 ? 'body' : 'bodies'}. ${d.reached_both ? 'Both bars met.' : 'Not passed.'}`
     }
     case 'correction': return `${e.data.about_seq === null ? '' : `About entry ${n(e.data.about_seq)}: `}${e.data.text}`
   }

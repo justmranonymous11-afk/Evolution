@@ -6,11 +6,14 @@ export const n = (v: number): string => Math.round(v).toLocaleString('en')
 /** `1 part`, `9 parts`. */
 export const counted = (v: number, one: string, many = `${one}s`): string => `${n(v)} ${v === 1 ? one : many}`
 
+/** A minus sign as wide as a digit, which no line break tears off. */
+const minus = (text: string): string => text.replace('-', '\u2212')
+
 /** Three figures are as many as a measured value of a test carries: `0.297`, `1.99`, `13.3`. */
-export const figures = (v: number, most = 3): string => v.toLocaleString('en', { maximumSignificantDigits: most })
+export const figures = (v: number, most = 3): string => minus(v.toLocaleString('en', { maximumSignificantDigits: most }))
 
 /** Millimetres of a way: `0.2`, `330`, `1,240`. */
-export const mm = (v: number): string => v.toLocaleString('en', Math.abs(v) < 10 ? { maximumSignificantDigits: 2 } : { maximumFractionDigits: 0 })
+export const mm = (v: number): string => minus(v.toLocaleString('en', Math.abs(v) < 10 ? { maximumSignificantDigits: 2 } : { maximumFractionDigits: 0 }))
 
 const inUtc = (utc: string, how: Intl.DateTimeFormatOptions): string => new Date(utc).toLocaleString('en-GB', { ...how, timeZone: 'UTC' })
 /** `25 December 2026`; the log counts its days in UTC, so everyone reads the same date. */

@@ -7,15 +7,15 @@ import { type People, people } from '../net/people'
 import { figure } from './figure'
 import type { Sheet, Stop } from './host'
 import { personWords } from './person'
-import { empty, noAnswer, waiting } from './states'
+import { empty, unread, waiting } from './states'
 import { counted, n, sentence } from './words'
 
 export type Specimen = Answer<'GET /api/specimens'>['items'][number]
 
 const PAGE = 24
 /** Rem. */
-const WIDE = 13.4
-const HIGH = 9.5
+const WIDE = 12.2
+const HIGH = 9
 export const NONE = 'Nothing has been kept yet.'
 export const NONE_ENDED = 'No line of a kept body has ended.'
 
@@ -72,7 +72,7 @@ export function collectionSheet(log: People = people): Sheet<'collection'> {
           const got = await log.records.get('GET /api/specimens', { query: { before, limit: PAGE, line_ended: ended ? 'true' : null }, signal: gone.signal, keep_ms: 0 })
           if (mine !== ended) return
           if (got.state !== 'answered') {
-            foot.replaceChildren(noAnswer(got, 'The log does not answer.', () => void load(before)))
+            foot.replaceChildren(unread(got, () => void load(before)))
             return
           }
           const { total, next_before } = got.value
@@ -133,7 +133,8 @@ function card(s: Specimen, drawings: Portrait[]): HTMLElement {
     make('p', { class: 'quiet' }, ...sentence('Kept at tick {t}', { t: figure('tick', n(s.tick), s.tick, { label: `Specimen ${n(s.number)}, kept at tick` }) })),
     make('p', { class: s.status?.line_ended ? 'wall-ended' : 'quiet' }, ...(status.includes('{living}')
       ? sentence(status, { living: figure('descendants', n(living), at, { label: `Living descendants of organism ${n(s.organism)}`, about }) }) : [status]),
-      ...(at === null ? [] : [`, at tick ${n(at)}`]), ...(s.world_runs ? [] : ['. Its world has ended.'])),
+      ...(at === null ? [] : [make('span', {}, `counted at tick ${n(at)}`)])),
+    ...(s.world_runs ? [] : [make('p', { class: 'quiet' }, 'Its world has ended.')]),
     ...[personWords(s.words, { name: false })].filter((w) => w !== null),
     make('a', { class: 'wall-load', href: `api/specimen/${s.number}`, download: `genesis-specimen-${s.number}.json`, 'aria-label': `Download specimen ${n(s.number)}` }, 'Download'))
 }

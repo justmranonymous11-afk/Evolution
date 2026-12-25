@@ -11,8 +11,10 @@ const COLUMN = 1.4
 export function remain(d: Drawn, label: string, then: Node[], now: Node[]): HTMLElement {
   const y = (share: number): number => share * HIGH
   const mid = WIDE / 2
+  // Many lines are finer, so that they stay lines.
+  const fine = Math.min(1, Math.sqrt(60 / Math.max(1, d.strands.length)))
   const lines = d.strands.map((s) => svg('path', {
-    class: 'strand', 'stroke-width': short(0.6 + 2.2 * s.weight),
+    class: 'strand', 'stroke-width': short(fine * (0.5 + 2.3 * s.weight * s.weight)),
     d: `M${COLUMN} ${short(y(s.from))}C${mid} ${short(y(s.from))} ${mid} ${short(y(s.to))} ${WIDE - COLUMN} ${short(y(s.to))}`,
   }))
   const image = svg('svg', { viewBox: `0 0 ${WIDE} ${HIGH}`, preserveAspectRatio: 'none', 'aria-hidden': 'true' },

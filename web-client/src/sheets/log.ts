@@ -4,11 +4,11 @@ import { type Entry, LOG_KINDS, type LogKind, NAME_MAX, REFUSALS, WORDS_MAX } fr
 import { type Marks, marks, type People, people, tidy, type Visits, visits } from '../net/people'
 import type { Host, Sheet, SheetArguments, SheetName, Stop } from './host'
 import {
-  AWAY, checkWords, dayWords, EMPTY, entryWords, HEAD, joinedDays, KIND_WORDS, type LogPage, rowsOf, WAITS, waitsUnseen,
+  checkWords, dayWords, EMPTY, entryWords, HEAD, joinedDays, KIND_WORDS, type LogPage, rowsOf, WAITS, waitsUnseen,
 } from './log_model'
 import { personWords, WAITING, wordField } from './person'
 import { showSince } from './since'
-import { empty, noAnswer, waiting, whyNot } from './states'
+import { empty, unread, waiting, whyNot, whyUnread } from './states'
 import { clockOf, counted, dateOf, n, sentence } from './words'
 
 const PAGE = 50
@@ -109,7 +109,7 @@ class LogView {
     const got = await this.log.records.get('GET /api/log/check', { signal: this.gone.signal, keep_ms: 0 }).catch(() => null)
     if (!got) return
     if (got.state !== 'answered') {
-      this.said.textContent = whyNot(got, AWAY)
+      this.said.textContent = whyUnread(got)
       return
     }
     const c = got.value
@@ -177,7 +177,7 @@ class LogView {
     const got = await this.log.records.get('GET /api/log', { query: { before: before ?? this.from, limit: PAGE, kind: this.kind }, signal: this.gone.signal, keep_ms: 0 }).catch(() => null)
     if (!got || way !== this.way) return
     if (got.state !== 'answered') {
-      this.foot.replaceChildren(noAnswer(got, AWAY, () => void this.load(before)))
+      this.foot.replaceChildren(unread(got, () => void this.load(before)))
       return
     }
     const page = got.value
@@ -285,7 +285,7 @@ class LogView {
       const got = await this.log.records.get('GET /api/mine', { signal: this.gone.signal, keep_ms: 0 }).catch(() => null)
       if (!got) return
       if (got.state !== 'answered') {
-        said.textContent = whyNot(got, AWAY)
+        said.textContent = whyUnread(got)
         return
       }
       if (got.value.entries.length === 0) {
@@ -316,7 +316,7 @@ class LogView {
       plain()
       ;(ask.lastElementChild as HTMLElement).focus()
       if (got.state !== 'answered') {
-        said.textContent = whyNot(got, AWAY)
+        said.textContent = whyUnread(got)
         return
       }
       said.textContent = got.value.deleted === 0 ? 'There were no words of yours in the log.' : `The words of ${counted(got.value.deleted, 'entry', 'entries')} are deleted. The entries stay, and the chain still holds.`
@@ -324,6 +324,6 @@ class LogView {
     }
     plain()
     this.yours.hidden = false
-    this.yours.replaceChildren(make('h3', { class: 'log-heading' }, 'What you wrote'), make('p', { class: 'quiet' }, ABOUT_KEY), ask, said)
+    this.yours.replaceChildren(make('h3', { class: 'log-heading' }, 'What you wrote'), make('p', { class: 'quiet' }, ABOUT_KEY), said, ask)
   }
 }

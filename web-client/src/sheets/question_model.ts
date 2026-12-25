@@ -91,7 +91,7 @@ export const directionWords = (t: SwimTest): string | null =>
 /** Below a thousandth of the drift there is nothing to tell apart. */
 export const FLOOR = 0.001
 export const speedWords = (v: number): string => v < FLOOR ? '0.001 or less' : figures(v)
-export const gainWords = (v: number): string => (Math.abs(v) < 0.001 ? v.toLocaleString('en', { maximumSignificantDigits: 2 }) : figures(v)).replace('-', '\u2212')
+export const gainWords = (v: number): string => figures(v, Math.abs(v) < 0.001 ? 2 : 3)
 
 // ---------------------------------------------------------------- what is drawn
 
