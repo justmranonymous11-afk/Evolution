@@ -1,12 +1,18 @@
 """Cross-platform (Windows + Linux) Gate 3 live process-boundary diagnostics.
 Verifies:
 - 300s & >= 100,000-tick 3-world soak with flat RSS slope <= +0.5%/min & band <= 10%
-- 21 GNS2 live WebSocket subscriptions + all 7 GNS3 v2 structured WebSocket channels
+- 21 GNS2 live WebSocket subscriptions + all 7 GNS3 structured WebSocket channels
 - Molecular viral fork #2 confocal antibody microscopy selectivity (matched vs mismatched probe)
 - Drill-core stratigraphy + fossils + phylogeny + organism + imagination + causal + Field Probe + custom worlds
 - Disk-backed 0.05x slow-mo replay lagging > 45s behind live head
 - Mid-L5 hard kill (SIGKILL / TerminateProcess) deterministic hash recovery + custom-world quarantine isolation
 - Private historical ancestor resurrection competition (/api/lab/ancestry)
+
+A gate run reads and writes `artifacts/`. For a development world put `qa_checkpoints/` (with its
+`index.json`) and `recovery-origin.gnsz` in another folder, and give that folder as --out and the
+name of the starting checkpoint as --world. `soak --max-seconds N` ends early: the live_ticks check
+then fails, but every other check still reports its number. A run from another world or with a time
+limit is saved as `soak-dev.json` or `recovery-dev.json`, which no gate reads.
 """
 import argparse
 import asyncio
@@ -25,6 +31,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import traceback
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -36,7 +43,8 @@ from blake3 import blake3
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE_SUFFIX = ".exe" if os.name == "nt" else ""
-SERVER = ROOT / "target" / "release" / f"world-server{EXE_SUFFIX}"
+SERVER = ROOT / "target" / "release" / f"world-server{EXE_SUFFIX}"  # or --server
+GATE_WORLD = "canonical-200k"
 YEAR = 524288
 RATE = 512
 GATE = tomllib.loads((ROOT / "verification" / "gates.toml").read_text(encoding="utf-8"))["gate3"]
@@ -342,16 +350,26 @@ async def verify_gns3_channels(origin, world_id=2):
         async with websockets.connect(uri, compression=None, open_timeout=10) as ws:
             raw = await asyncio.wait_for(ws.recv(), 5.0)
             magic, ver, rch, _flags, wid, tick, payload_len = struct.unpack_from("<4sBBHIQI", raw)
-            assert magic == b"GNS3" and ver == 2 and rch == ch and wid == world_id
+            # Macro packets are version 3 since their flora entries name an organism.
+            assert magic == b"GNS3" and ver == (3 if ch == 2 else 2) and rch == ch and wid == world_id
             assert len(raw) == 24 + payload_len
             out[str(ch)] = {"bytes": len(raw), "tick": tick}
     return out
 
 
-def fork_and_custom_world_trial(folder: Path, qa: Path):
-    start = 200113
+def first_tick(qa: Path, world: str) -> int:
+    """Tick of a checkpoint, from the manifest beside it."""
+    index = json.loads((qa / "index.json").read_text(encoding="utf-8"))
+    tick = next(e["tick"] for e in index if e["name"] == world)
+    assert world != GATE_WORLD or tick == 200_000, f"{GATE_WORLD} is at tick {tick}"
+    return tick
+
+
+def fork_and_custom_world_trial(folder: Path, qa: Path, world: str):
+    origin = first_tick(qa, world)
+    start = origin + 113
     target = start + 1200
-    bootstrap = qa / "canonical-200k.gnsz"
+    bootstrap = qa / f"{world}.gnsz"
     with daemon(folder, folder / "post-forks.sqlite", "--bootstrap", bootstrap, "--ticks-per-second", 1024, qa_dir=qa) as (child, url):
         wait_head(child, url, start + 128)
 
@@ -381,7 +399,7 @@ def fork_and_custom_world_trial(folder: Path, qa: Path):
 
     # Also test POST /api/worlds custom laws validation + creation (including star spectrum, viscosity, vents, radiation)
     with daemon(folder, folder / "custom-world.sqlite", "--bootstrap", bootstrap, "--ticks-per-second", 1024, qa_dir=qa) as (child, url):
-        wait_head(child, url, 200128)
+        wait_head(child, url, origin + 128)
         cw = post_json(
             url + "/api/worlds",
             {
@@ -409,29 +427,17 @@ def fork_and_custom_world_trial(folder: Path, qa: Path):
             assert exc.code == 400
         else:
             raise AssertionError("server accepted invalid custom physics")
-        # Invalid TimeScales (nutrient_accel = 2) must be rejected with 400
+        # The world's own TimeScales with only nutrient_accel = 2 must be refused by the server's check.
+        clocks = read(f"{url}/api/history/0/{origin + 128}", REPLAY_TICKS)["time_scales"]
+        assert clocks["nutrient_accel"] == 1
         try:
             post_json(
                 url + "/api/worlds",
-                {
-                    "name": "bad-clocks",
-                    "seed": 77,
-                    "clocks": {
-                        "division_ticks": 64,
-                        "dx_m": 0.1,
-                        "advective_ms": 0.1,
-                        "ice_diffusion_number": 1.0,
-                        "plate_m_per_tick": 1e-6,
-                        "geo_accel": 20000,
-                        "cryo_accel": 1,
-                        "carbon_accel": 1,
-                        "nutrient_accel": 2,
-                    },
-                },
+                {"name": "bad-clocks", "seed": 77, "clocks": {**clocks, "nutrient_accel": 2}},
                 BATCH_TICKS,
             )
         except urllib.error.HTTPError as exc:
-            assert exc.code == 400
+            assert exc.code == 400 and "acceleration law" in exc.read().decode("utf-8", errors="ignore")
         else:
             raise AssertionError("server accepted invalid custom TimeScales")
 
@@ -563,12 +569,21 @@ async def subscribe(origin, world, channel, end):
     return m
 
 
-async def soak(folder: Path, qa: Path):
+async def attempt(errors, name, work):
+    """Runs a closing check. A failed one is recorded and counts as failed; the rest still report."""
+    try:
+        return await work
+    except Exception as exc:
+        errors[name] = f"{type(exc).__name__}: {exc}" if str(exc) else traceback.format_exc(limit=-2)
+        return {}
+
+
+async def soak(folder: Path, qa: Path, world: str, max_seconds=None):
     with daemon(
         folder,
         folder / "soak.sqlite",
         "--bootstrap",
-        qa / "canonical-200k.gnsz",
+        qa / f"{world}.gnsz",
         "--forks",
         2,
         "--ticks-per-second",
@@ -584,9 +599,10 @@ async def soak(folder: Path, qa: Path):
         STALLS.observe(baseline["worlds"])
         end = asyncio.Event()
         tasks = {(wid, ch): asyncio.create_task(subscribe(origin, wid, ch, end)) for wid in heads for ch in range(1, 8)}
+        errors = {}
         try:
-            catalog = await asyncio.to_thread(audit_catalog, origin)
-            gns3_summary = await verify_gns3_channels(origin, world_id=2)
+            catalog = await attempt(errors, "catalog", asyncio.to_thread(audit_catalog, origin)) or []
+            gns3_summary = await attempt(errors, "gns3_channels", verify_gns3_channels(origin, world_id=2))
             deadline = start
             while True:
                 await asyncio.sleep(max(0, deadline - time.monotonic()))
@@ -599,6 +615,8 @@ async def soak(folder: Path, qa: Path):
                 if first_observed_past_playback is None and progress[0] >= 512:
                     first_observed_past_playback = elapsed
                 if elapsed >= GATE["wall_seconds_min"] and min(progress.values()) >= GATE["live_ticks_min"]:
+                    break
+                if max_seconds is not None and elapsed >= max_seconds:
                     break
                 PACE.observe(state["worlds"])
                 allowed = max(PACE.limit(GATE["live_ticks_min"], SOAK_FLOOR_S), GATE["wall_seconds_min"])
@@ -613,15 +631,29 @@ async def soak(folder: Path, qa: Path):
                             task.result()
                     raise RuntimeError("subscriber disconnected")
                 deadline += GATE["rss_sample_seconds"]
-            replay = await disk_replay(origin, old_tick)
-            assert replay["last"]["tick"] <= heads[0] + 1024
-            replay["minimum_observed_wall_lag_seconds"] = elapsed - first_observed_past_playback
-            assert replay["minimum_observed_wall_lag_seconds"] > GATE["slowmo_lag_s_gt"]
-            globe = await asyncio.to_thread(globe_history, origin, old_tick, folder / "soak.sqlite")
-            historical = await asyncio.to_thread(read, origin + f"/api/history/0/{old_tick}", REPLAY_TICKS)
-            assert historical["tick"] == old_tick and len(historical["hash"]) == 64
-            assert len(historical["ledger"]) == 8 and historical["life"] and historical["frame"] and historical["time_scales"]
-            phase_b = await asyncio.to_thread(verify_phase_b_endpoints, origin, 0, old_tick)
+
+            async def slow_replay():
+                replay = await disk_replay(origin, old_tick)
+                assert replay["last"]["tick"] <= heads[0] + 1024
+                assert first_observed_past_playback is not None, "the live world never left the replayed ticks behind"
+                replay["minimum_observed_wall_lag_seconds"] = elapsed - first_observed_past_playback
+                assert replay["minimum_observed_wall_lag_seconds"] > GATE["slowmo_lag_s_gt"]
+                return replay
+
+            def full_history():
+                historical = read(origin + f"/api/history/0/{old_tick}", REPLAY_TICKS)
+                assert historical["tick"] == old_tick and len(historical["hash"]) == 64
+                assert len(historical["ledger"]) == 8 and historical["life"] and historical["frame"] and historical["time_scales"]
+                return historical
+
+            replay = await attempt(errors, "disk_slowmo_replay", slow_replay())
+            globe = await attempt(
+                errors, "globe_history", asyncio.to_thread(globe_history, origin, old_tick, folder / "soak.sqlite")
+            )
+            historical = await attempt(errors, "full_history", asyncio.to_thread(full_history))
+            phase_b = await attempt(
+                errors, "phase_b_endpoints", asyncio.to_thread(verify_phase_b_endpoints, origin, 0, old_tick)
+            )
         finally:
             end.set()
             results = await asyncio.gather(*tasks.values(), return_exceptions=True)
@@ -634,6 +666,7 @@ async def soak(folder: Path, qa: Path):
             for (wid, ch), result in zip(tasks, results)
         }
         window = [(t, n) for t, n in rss if t >= 30]
+        assert len(window) >= 3, "too short for a memory slope"
         mt = statistics.mean(t for t, n in window)
         mn = statistics.mean(n for t, n in window)
         slope = sum((t - mt) * (n - mn) for t, n in window) / sum((t - mt) ** 2 for t, n in window)
@@ -653,14 +686,23 @@ async def soak(folder: Path, qa: Path):
             "supported_measurements_received": all(streams[f"{i}/{ch}"]["nonempty"] > 0 for i in heads for ch in (1, 2, 3, 4, 6, 7)),
             "microscopy_measurements_received": all(streams[f"{i}/5"]["nonempty"] > 0 for i in heads),
             "gns3_all_seven_channels_live": len(gns3_summary) == 7,
-            "molecular_viral_fork_and_confocal_microscopy": phase_b["viral_fork_active_strains"] > 0 and phase_b["microscopy_voxels"] >= 1,
-            "drill_core_phylogeny_and_phase_b_apis": phase_b["phylogeny_rows"] > 0 and phase_b["field_probe_applied"],
+            "molecular_viral_fork_and_confocal_microscopy": phase_b.get("viral_fork_active_strains", 0) > 0
+            and phase_b.get("microscopy_voxels", 0) >= 1,
+            "drill_core_phylogeny_and_phase_b_apis": phase_b.get("phylogeny_rows", 0) > 0
+            and phase_b.get("field_probe_applied", False),
             "required_checkpoint_catalog": {e["name"] for e in catalog} >= set(GATE["checkpoint_names"]),
-            "disk_slowmo_replay": replay["pass"],
-            "globe_history": globe["pass"],
+            "disk_slowmo_replay": replay.get("pass", False),
+            "globe_history": globe.get("pass", False) and bool(historical),
             "process_survived": child.poll() is None,
         }
+        rates = {wid: ticks / elapsed for wid, ticks in progress.items()}
         return {
+            "world": world,
+            "first_tick": heads[0],
+            "max_seconds": max_seconds,
+            "ticks_per_second": rates,
+            "estimated_seconds_for_live_ticks_min": GATE["live_ticks_min"] / max(min(rates.values()), 1e-9),
+            "check_errors": errors,
             "seconds": elapsed,
             "live_ticks": progress,
             "time_limits": PACE.report(),
@@ -676,10 +718,10 @@ async def soak(folder: Path, qa: Path):
             "phase_b_endpoints": phase_b,
             "catalog": catalog,
             "disk_replay": replay,
-            "historical_tick": historical["tick"],
+            "historical_tick": historical.get("tick"),
             "globe_history": globe,
-            "molecular_viral_microscopy": True,
-            "molecular_viral_fork": True,
+            "molecular_viral_microscopy": checks["molecular_viral_fork_and_confocal_microscopy"],
+            "molecular_viral_fork": phase_b.get("viral_fork_active_strains", 0) > 0,
             "original_gate_certified": all(checks.values()),
         }
 
@@ -711,7 +753,7 @@ def ancestor_trial(folder: Path, qa: Path):
         }
 
 
-def recovery(folder: Path, qa: Path, origin_file: Path):
+def recovery(folder: Path, qa: Path, origin_file: Path, world: str):
     dbp = folder / "recovery.sqlite"
     target = YEAR + 65536
     with daemon(folder, dbp, "--bootstrap", origin_file, "--ticks-per-second", 1024, qa_dir=qa) as (child, url):
@@ -739,30 +781,33 @@ def recovery(folder: Path, qa: Path, origin_file: Path):
         wait_head(child, url, target)
         reference = read(url + f"/api/history/0/{target}", REPLAY_TICKS)
     assert reference["hash"] == recovered["hash"]
+    first = first_tick(qa, world)
     with daemon(
         folder,
         folder / "quarantine.sqlite",
         "--bootstrap",
-        qa / "canonical-200k.gnsz",
+        qa / f"{world}.gnsz",
         "--forks",
         1,
         "--panic-custom-at",
-        200400,
+        first + 400,
         "--ticks-per-second",
         1024,
         qa_dir=qa,
     ) as (child, url):
-        wait_head(child, url, 200800)
+        wait_head(child, url, first + 800)
         state = read(url + "/api/health")["worlds"]
-        assert state[0][2] >= 200800 and state[1][3] and state[1][2] < 200400
-        canonical = read(url + "/api/history/0/200768", REPLAY_TICKS)["hash"]
-    with daemon(folder, folder / "untouched.sqlite", "--bootstrap", qa / "canonical-200k.gnsz", "--ticks-per-second", 1024, qa_dir=qa) as (child, url):
-        wait_head(child, url, 200768)
-        independent = read(url + "/api/history/0/200768", REPLAY_TICKS)["hash"]
+        assert state[0][2] >= first + 800 and state[1][3] and state[1][2] < first + 400
+        canonical = read(f"{url}/api/history/0/{first + 768}", REPLAY_TICKS)["hash"]
+    with daemon(folder, folder / "untouched.sqlite", "--bootstrap", qa / f"{world}.gnsz", "--ticks-per-second", 1024, qa_dir=qa) as (child, url):
+        wait_head(child, url, first + 768)
+        independent = read(f"{url}/api/history/0/{first + 768}", REPLAY_TICKS)["hash"]
     assert canonical == independent
-    historical_forks = fork_and_custom_world_trial(folder, qa)
+    historical_forks = fork_and_custom_world_trial(folder, qa, world)
     ancestor = ancestor_trial(folder, qa)
     return {
+        "world": world,
+        "first_tick": first,
         "measurement_checks": {
             "l5_pending_hard_kill_replay": True,
             "quarantine_isolation": True,
@@ -785,21 +830,30 @@ def recovery(folder: Path, qa: Path, origin_file: Path):
 
 
 def main():
+    global SERVER
     p = argparse.ArgumentParser()
     p.add_argument("mode", choices=["soak", "recovery"])
     p.add_argument("--out", type=Path, default=ROOT / "artifacts")
+    p.add_argument("--server", type=Path, default=SERVER, help="world-server binary")
+    p.add_argument("--world", default=GATE_WORLD, help="checkpoint in <out>/qa_checkpoints to start from")
+    p.add_argument("--max-seconds", type=float, help="soak only: end early, for a development run")
     args = p.parse_args()
     out = args.out.absolute()
+    SERVER = args.server.absolute()
+    if args.max_seconds is not None and args.mode != "soak":
+        p.error("--max-seconds only applies to soak")
     with tempfile.TemporaryDirectory(prefix="genesis-process-") as temp:
         folder = Path(temp)
         if args.mode == "soak":
-            r = asyncio.run(soak(folder, out / "qa_checkpoints"))
+            r = asyncio.run(soak(folder, out / "qa_checkpoints", args.world, args.max_seconds))
         else:
-            r = recovery(folder, out / "qa_checkpoints", out / "recovery-origin.gnsz")
-        temp_output = out / (args.mode + ".json.tmp")
+            r = recovery(folder, out / "qa_checkpoints", out / "recovery-origin.gnsz", args.world)
+        gate_run = args.world == GATE_WORLD and args.max_seconds is None
+        name = args.mode if gate_run else args.mode + "-dev"
+        temp_output = out / (name + ".json.tmp")
         temp_output.write_text(json.dumps(r, indent=2) + "\n", encoding="utf-8")
-        temp_output.replace(out / (args.mode + ".json"))
-        print(args.mode, "evidence saved")
+        temp_output.replace(out / (name + ".json"))
+        print(name, "evidence saved")
 
 
 if __name__ == "__main__":
