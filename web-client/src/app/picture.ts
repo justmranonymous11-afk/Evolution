@@ -32,10 +32,10 @@ export class LivePicture implements Picture {
   }
 
   /** Draw `stage` in place of the living world, in a double frame with its label. */
-  private show(stage: Stage | null, label: string | null): void {
+  private show(stage: Stage | null): void {
     this.app.stage = stage
-    this.border.hidden = label === null
-    setText(this.label, label ?? '')
+    this.border.hidden = stage === null
+    setText(this.label, stage?.label ?? '')
     this.app.wake()
   }
 
@@ -67,14 +67,14 @@ export class LivePicture implements Picture {
         for (let i = 0; i < body.nodes.length; i += 4) low = Math.min(low, body.nodes[i + 2] - body.nodes[i + 3])
         for (let i = 2; i < body.nodes.length; i += 4) body.nodes[i] += Math.max(0, bed - low)
       }
-      this.show({ world: withBody(world, b.tick, body) }, b.label)
+      this.show({ world: withBody(world, b.tick, body), label: b.label })
       timer = window.setTimeout(draw, 1000 / CUTS_PER_S)
     }
     const stop = (): void => {
       clearTimeout(timer)
       timer = 0
       next = null
-      this.show(null, null)
+      this.show(null)
     }
     return {
       cut: (frame) => {
@@ -92,9 +92,9 @@ export class LivePicture implements Picture {
   showGlobe(globe: StoredGlobe): Stop {
     const world = withGlobe(this.app.world, globe.frame)
     if (!world || !this.drawn) return () => {}
-    const stage: Stage = { world }
-    this.show(stage, globe.label)
-    return () => { if (this.app.stage === stage) this.show(null, null) }
+    const stage: Stage = { world, label: globe.label }
+    this.show(stage)
+    return () => { if (this.app.stage === stage) this.show(null) }
   }
 
   compare(left: StoredGlobe, right: StoredGlobe): TwinView | null {
@@ -109,8 +109,8 @@ export class LivePicture implements Picture {
     canvas.style.clipPath = 'inset(0)'
     // A planet of its own for each side: the renderer keeps the fields of one tick.
     const beside = new Renderer(canvas)
-    const stage: Stage = { world: b }
-    this.show(stage, left.label)
+    const stage: Stage = { world: b, label: left.label }
+    this.show(stage)
     const before = app.onDrawn
     app.onDrawn = (view) => {
       before(view)
@@ -121,7 +121,8 @@ export class LivePicture implements Picture {
       wipe: (to) => {
         canvas.style.transition = app.reducedMotion ? '' : `clip-path ${WIPE_MS}ms ease-in-out`
         canvas.style.clipPath = to === 'left' ? 'inset(0)' : 'inset(0 0 0 100%)'
-        setText(this.label, to === 'left' ? left.label : right.label)
+        stage.label = to === 'left' ? left.label : right.label
+        setText(this.label, stage.label)
       },
       release: () => {
         if (!open) return
@@ -130,7 +131,7 @@ export class LivePicture implements Picture {
         beside.close()
         canvas.hidden = true
         canvas.replaceWith(canvas.cloneNode())
-        if (app.stage === stage) this.show(null, null)
+        if (app.stage === stage) this.show(null)
       },
     }
   }
@@ -140,11 +141,11 @@ export class LivePicture implements Picture {
     const recording = this.drawn ? app.recorder.cut(span) : null
     if (!recording) return null
     this.playing?.stop()
-    const stage: Stage = { world: withLife(app.world, recording) }
-    this.show(stage, recordingLabel(span))
+    const stage: Stage = { world: withLife(app.world, recording), label: recordingLabel(span) }
+    this.show(stage)
     this.playing = recording
     recording.ended = () => {
-      if (app.stage === stage) this.show(null, null)
+      if (app.stage === stage) this.show(null)
       if (this.playing === recording) this.playing = null
     }
     return recording

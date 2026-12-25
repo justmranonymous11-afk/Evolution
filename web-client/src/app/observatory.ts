@@ -40,6 +40,8 @@ export interface Options {
 /** Something drawn in place of the living world. */
 export interface Stage {
   world: WorldModel
+  /** What it is, in the words of the frame around it. */
+  label: string
   /** Another name, another light: what is stored tells its own place of the star, or none. */
   subsolar?: V3
 }
@@ -876,7 +878,9 @@ export class Observatory {
       state: worst?.state ?? (states.length === 0 ? 'connecting' : 'live'), fault: worst?.fault ?? null, missing: clock.missing,
       met: received > 0, stopped: clock.head?.stopped ?? null, ticksPerSecond: speed, tick: drawn, behind: behind ?? 0,
     })
-    this.hud.setLink(lamp, text)
+    // Something stored or recorded is not live, whatever the connection does.
+    if (this.stage && lamp !== 'fault') this.hud.setLink('quiet', this.stage.label)
+    else this.hud.setLink(lamp, text)
     this.late = lamp === 'late'
     this.now.link.set({ live: lamp === 'live', text, behind_ticks: behind === null ? null : Math.round(behind), paused: clock.head?.paused ?? false })
     this.now.speed.set(speed)
@@ -896,8 +900,9 @@ export class Observatory {
       hud.setWorld({
         name: this.clock.name,
         tick: this.renderer ? this.now.drawn.value : this.now.tick.value,
-        living: held?.living ?? null,
-        dormant: held?.dormant ?? null,
+        // The count is of today, so it does not stand beside another tick.
+        living: this.stage ? null : held?.living ?? null,
+        dormant: this.stage ? null : held?.dormant ?? null,
         countedAt: held?.tick ?? 0,
         caps: vitals.status?.caps ?? null,
       })
