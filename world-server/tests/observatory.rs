@@ -1321,12 +1321,13 @@ fn recording_costs_the_simulation_less_than_one_percent() {
         let (mut without, mut with, mut own, mut watching) = (0.0, 0.0, 0.0, 0.0);
         let mut shares = vec![];
         // As many watches as the server follows at once.
-        let log = People::open(&people::path_of(&path));
         let origin = records.origin(0).unwrap();
         let mut followed = vec![];
         for pair in 0..pairs {
             if pair % 4 == 0 {
                 followed.drain(..).for_each(|f: watch::Followed| f.end());
+                // Opened again, since the log takes only so many entries a minute.
+                let log = People::open(&people::path_of(&path));
                 let view = View::new(recorded.clone(), 0);
                 let here = Here { world: 0, origin: &origin, now: &view, runs: true, prepared: false };
                 for n in 0..watch::MOST {
