@@ -1,0 +1,28 @@
+/** What a sheet shows while its source has not answered, and when it does not. */
+import { make } from '../hud/dom'
+import type { Got } from '../net/records'
+
+/** One quiet line, read out once. No spinner: nothing here says how long it takes. */
+export const waiting = (text = 'Waiting for the server record'): HTMLElement =>
+  make('p', { class: 'state', role: 'status' }, text)
+
+/** A plain sentence about nothing to show. */
+export const empty = (text: string): HTMLElement => make('p', { class: 'state' }, text)
+
+/** A source that failed, with a way to ask again. `again` null: asking again would change nothing. */
+export function failed(text: string, again: (() => void) | null): HTMLElement {
+  const box = make('div', { class: 'state failed', role: 'status' }, make('p', {}, text))
+  if (again) {
+    const b = make('button', { type: 'button', class: 'act' }, 'Retry')
+    b.addEventListener('click', again)
+    box.append(b)
+  }
+  return box
+}
+
+/**
+ * The sentence for a source that did not answer. A refusal has its own; for the rest the sheet gives
+ * the one the plan names, which is the same whether the server is away or does not have the address.
+ */
+export const whyNot = (got: Exclude<Got<unknown>, { state: 'answered' }>, offline: string): string =>
+  got.state === 'refused' ? got.refusal.text : offline
