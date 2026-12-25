@@ -199,7 +199,8 @@ async fn health(State(s): State<Arc<App>>) -> HttpResult {
         "worlds": ids,
         "qa": qa,
         "rss_bytes": rss(),
-        "wire_version": 2,
+        "wire_version": protocol::wire::GNS3_VERSION,
+        "macro_wire_version": protocol::wire::GNS3_MACRO_VERSION,
         "wire_formats": ["gns2", "gns3"],
         "scale_tier": s.scale_tier
     })))
@@ -774,6 +775,23 @@ struct Sub {
     aoi_cell: Option<u16>,
 }
 
+/// Most bits per second one socket may carry, from Gate 3 (`orbital_bps_max`, `macro_bps_max`).
+/// Whole structured frames every 200 ms would exceed both on a mature world.
+fn stream_limit(ch: Channel) -> Option<f64> {
+    match ch {
+        Channel::Orbital => Some(256_000.0),
+        Channel::Macro => Some(2_000_000.0),
+        _ => None,
+    }
+}
+
+/// How long a sent frame of `bytes` uses up the limit of its channel.
+fn frame_time(ch: Channel, bytes: usize) -> Duration {
+    stream_limit(ch).map_or(Duration::ZERO, |bps| {
+        Duration::from_secs_f64((bytes + 10) as f64 * 8.0 / bps)
+    })
+}
+
 async fn ws(
     State(s): State<Arc<App>>,
     Query(q): Query<Sub>,
@@ -802,6 +820,7 @@ async fn ws(
             let mut interval = tokio::time::interval(Duration::from_millis(200));
             let mut previous = None;
             let mut meta_epoch = None;
+            let mut free_at = Instant::now();
             loop {
                 tokio::select! {
                     incoming = socket.recv() => match incoming {
@@ -809,6 +828,10 @@ async fn ws(
                         _ => continue,
                     },
                     _ = interval.tick() => {
+                        let now = Instant::now();
+                        if now < free_at {
+                            continue;
+                        }
                         let frame = {
                             let Ok(w) = s.view(id) else { break };
                             if previous == Some((w.epoch, w.tick)) {
@@ -834,6 +857,7 @@ async fn ws(
                         };
                         match frame {
                             Ok(b) => {
+                                free_at = now + frame_time(ch, b.len());
                                 if socket.send(Message::Binary(b.into())).await.is_err() {
                                     break;
                                 }
@@ -1618,6 +1642,22 @@ mod tests {
         // Slow commits are spread over more ticks, never over more than one full batch.
         assert_eq!(batch_ticks(ms(20), ms(30), 0), 30);
         assert_eq!(batch_ticks(ms(20), ms(3000), 0), BATCH_TICKS);
+    }
+
+    #[test]
+    fn one_socket_stays_under_the_gate_bandwidth() {
+        let gates = include_str!("../../verification/gates.toml");
+        for (ch, key) in [
+            (Channel::Orbital, "orbital_bps_max"),
+            (Channel::Macro, "macro_bps_max"),
+        ] {
+            let bps = stream_limit(ch).unwrap();
+            assert!(gates.contains(&format!("{key} = {bps}\n")));
+            // A frame of a quarter of the limit keeps the socket quiet for a quarter second.
+            let quarter = frame_time(ch, (bps / 32.0) as usize).as_secs_f64();
+            assert!((0.25..0.251).contains(&quarter), "{quarter}");
+        }
+        assert_eq!(frame_time(Channel::Acoustic, 1 << 20), Duration::ZERO);
     }
 
     #[test]

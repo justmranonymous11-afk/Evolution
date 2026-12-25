@@ -27,11 +27,18 @@ This section supersedes section 0. Owner decisions are in `docs/DECISIONS.md`. N
 1. Eruption trial on a mature world, and the first 200,000-tick worlds on `v21-r2`.
 2. Evolution rounds for Gate 2A (at most 4 rounds or 12 days).
 3. Most CPU of the 200,000-tick world goes to live bodies with more than 8 nodes, which have no batch solver path.
-4. Some streamed bodies reach up to 2.8 cm below the bed of their cell. Cause not yet known.
-5. Anchored flora is streamed without size or shape, so the browser cannot draw it.
-6. `diag-fused` fails its pinned hash. The pin predates checkpoint formats 13 to 15; nothing else is known to differ, but that is not proven for its virus-seeded world.
-7. Use a separate `--out` for certification runs: a world-server test expects the old file in `artifacts/qa_checkpoints/`.
-8. Gate 3 evidence (100,000-tick soak and recovery) has not been produced with the new server.
+4. `diag-fused` fails its pinned hash because the physics changed, not only the file format. `f5ba892` switched the prepaid stroke escrow on in the v2.1 defaults. The current engine with that one switch off gives the pinned state exactly (hash `f75f866c...` in the version 12 layout); with it on `96c84245...` (version 12 layout) and `58bb01d8...` (version 15). The pin is unchanged: a new one is an owner decision.
+5. Use a separate `--out` for certification runs: they rewrite files in `artifacts/`.
+6. Gate 3 evidence for the gate worlds is still missing. On development worlds the recovery run and a full-length soak work with the current server (see below).
+
+### Server and stream fixes, 2026-12-25
+- **Bodies in the bed.** Bodies without live nodes were streamed with their root, not their lowest part, on the bed. None of the 8,192 bodies of the 40,000-tick world and none of the 4,878 of the 200,000-tick world (seed 20261128) is streamed below its bed any more. State hashes are unchanged.
+- **Flora.** The flora entries of the macro channel are the sway of anchored organisms, not plants of their own. They now carry the organism id and the displacement of each node (`GNS3` macro version 3, `docs/PHASE_B_ARCHITECTURE.md`). The largest sway in the 40,000-tick world is 0.04 mm.
+- **Bandwidth.** One socket stays under 2 Mbit/s (macro) and 256 kbit/s (orbital). Unpaced structured frames of a mature world reached 4.9 Mbit/s.
+- **Recovery script.** Passes: SIGKILL with a pending plate job and an identical replay, quarantine of a panicking world, historical forks, custom worlds, ancestor assay. The kill was made in a development world with one organism. Quarantine, forks and custom worlds were run on worlds with 195 and 1,183 organisms, not on a full one. The script's own request for a world with invalid time scales was incomplete and never reached the server's check; corrected.
+- **Soak, one to a few organisms, full length** (101,184 ticks in each of three worlds, 575 s): 17 of 18 checks pass. `rss_band` fails: 16.2% from a median of 119 MB, allowed 10%.
+- **Soak, 200,000-tick world of seed 20261128, 540 s on a busy machine** (409 ticks in each of three worlds): peak memory 1.42 GB of 3.5 GB. `live_ticks`, `disk_slowmo_replay` and `globe_history` need more ticks than such a short run has. `rss_slope` (0.66% per minute, allowed 0.5%) and `rss_band` (14.0%) fail because memory still grows for the first 160 s and is flat afterwards. The band also counts these samples in a long run, so it can fail again on a slow machine.
+- **Full soak on that world:** 0.34 CPU seconds per tick for all three worlds together, so 100,000 ticks need about 9.6 CPU hours. At the 0.76 ticks/s of the busy machine that is 37 hours.
 
 ---
 
