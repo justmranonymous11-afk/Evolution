@@ -24,3 +24,7 @@ tracing.workspace = true
 libm.workspace = true
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
+
+# Only the shader check in tests/shaders.rs uses these, so normal builds do not compile them.
+[dev-dependencies]
+naga = { version = "31.0.1", features = ["glsl-in", "wgsl-in"] }

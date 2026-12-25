@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -48,6 +49,10 @@ def main() -> int:
 
     run([PY, str(ROOT / "scripts" / "static_audit.py"), str(out / "static_audit.json")])
     run(HEAVY + ["cargo", "test", "--locked", "--release", "--workspace", "--", "--test-threads=1"], capture_to=tests_log)
+    if shutil.which("glslangValidator"):
+        run(HEAVY + ["cargo", "test", "--locked", "--release", "--workspace", "--test", "shaders", "--", "--ignored"], capture_to=tests_log)
+    else:
+        print("glslangValidator is not installed; the shaders were checked by naga alone", flush=True)
     run(["node", str(ROOT / "protocol" / "golden_vectors" / "verify.ts")], capture_to=tests_log)
     run(HEAVY + ["cargo", "build", "--locked", "--release", "--bins"])
 

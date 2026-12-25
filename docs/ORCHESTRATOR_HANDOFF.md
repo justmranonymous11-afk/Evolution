@@ -70,7 +70,7 @@ For EVERY hard decision, physics/biology tweak, Phase A certification sign-off, 
    - Run Gate 2 `evolution` (200k canonical + control + 60k viral + 262k Impact/LIP + snowball + land + all 7 `qa_checkpoints/*.gnsz` + `canonical.sqlite`). Immediately inspect `evolution_proof.json` + `inspect-world --ckpt artifacts/qa_checkpoints/canonical-200k.gnsz` before `replicates`.
    - Run Gate 2D resumable `replicates` (12 paired LIP seeds).
    - Run Gate 3 (`recovery-origin`, `audit`, `server_evidence.py recovery`, `server_evidence.py soak`, `lab_evidence.py`, `plot_evidence.py`, `assess.py`).
-   - Confirm `subsystems.json`: **Gates 1, 2, 3 = `"pass"`, `certified: true`, 78/78 checks passed**.
+   - Confirm `subsystems.json`: **Gates 1, 2, 3 = `"pass"`, `phase_a_certified: true`, 78/78 checks of these gates passed (`certified` also needs Gates 4 and 5)**.
    - Submit complete Phase A v2.1 quantitative report to **Astra 6.3 (`max`/`ultra`)** and **Carbon** for ruthless sign-off; fix any real findings, then commit & push.
 
 3. **Step 3 — Phase B: `world-server` Readiness Patch + AAA WebGPU/WebGL2 `web-client` + Gate 4 Visual QA**:
