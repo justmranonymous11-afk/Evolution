@@ -8,8 +8,7 @@ import { make } from '../hud/dom'
 import { type Answer, type SwimTest, watchesThatTell } from '../net/contract'
 import { FOR_GOOD, type Records, records } from '../net/records'
 import { figure } from './figure'
-import { retitle } from './heading'
-import type { Host, Sheet, SheetName, Stop, WorldRef } from './host'
+import type { Host, Sheet, SheetFrameHost, SheetName, Stop, WorldRef } from './host'
 import {
   apart, AWAY, barWords, COLUMNS, countedWords, directionWords, dotsOf, FLOOR, gainWords, hereWords, hollow, LOOSER, type Met, NOBODY, NONE_YET,
   openingWords, PASSED_TITLE, passedWords, passing, type Question, REASONS, type Reason, reasonsOf, repeatsOf, reachOf, ruleWords, speedMet, speedWords,
@@ -30,7 +29,7 @@ export function questionSheet(has: (sheet: SheetName) => boolean, source: Record
     title: TITLE,
     size: 46,
     place: 'question',
-    mount(root, host, argument): Stop {
+    mount(root, host, argument, frame): Stop {
       const gone = new AbortController()
       let view: Stop = () => {}
       let asked: string | null = null
@@ -46,7 +45,7 @@ export function questionSheet(has: (sheet: SheetName) => boolean, source: Record
           place.replaceChildren(noAnswer(got, AWAY, () => void ask(world)))
           return
         }
-        view = show(place, root, host, got.value, argument?.test ?? null, has, source, gone.signal)
+        view = show(place, frame, host, got.value, argument?.test ?? null, has, source, gone.signal)
       }
       const stopWorld = host.world.follow((world) => {
         const now = world && `${world.id}/${world.key}`
@@ -63,10 +62,10 @@ export function questionSheet(has: (sheet: SheetName) => boolean, source: Record
   }
 }
 
-function show(place: HTMLElement, root: HTMLElement, host: Host, q: Question, wanted: string | null, has: (sheet: SheetName) => boolean, source: Records, signal: AbortSignal): Stop {
+function show(place: HTMLElement, frame: SheetFrameHost, host: Host, q: Question, wanted: string | null, has: (sheet: SheetName) => boolean, source: Records, signal: AbortSignal): Stop {
   const stops: Stop[] = []
   const passed = passing(q)
-  retitle(root, passed ? PASSED_TITLE : TITLE)
+  frame.retitle(passed ? PASSED_TITLE : TITLE)
   /** Where the paths of a test are shown, once somebody asks for them. */
   const test = make('div', { class: 'question-test' })
   const seeTest = (t: SwimTest, focus: boolean): void => void showTest(test, t, source, signal, focus)

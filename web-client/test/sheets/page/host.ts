@@ -1,6 +1,6 @@
 /** A small host for the test page: the picture is a flat canvas that shows stored bodies. */
 import { type Portrait, portrait } from '../../../src/draw/portrait'
-import { SheetFrame } from '../../../src/sheets/frame'
+import { SheetFrame } from '../../../src/hud/sheet'
 import {
   type Arrival, figureOf, type Host, type Link, type Nearby, type PlaceNow, reading, type Selected, type Sheets, type StoredBody, type WorldRef,
 } from '../../../src/sheets/host'
@@ -38,7 +38,7 @@ export function fakeHost(o: FakeOptions, sheets: Sheets): Fake {
   const near = reading<Nearby | null>(null)
   const tick = reading(o.tick)
   const paused = o.speed === 0
-  const link = reading<Link>({ live: true, text: paused ? `The world is paused at tick ${o.tick.toLocaleString('en')}` : `Live, ${o.speed} ticks/s`, behind_ticks: 0, paused })
+  const link = reading<Link>({ live: !paused, late: false, text: paused ? `The world is paused at tick ${o.tick.toLocaleString('en')}` : `Live, ${o.speed} ticks/s`, behind_ticks: 0, paused })
   // The world goes on by itself, eight times a second as the picture shows it.
   let exact = o.tick
   if (!paused) setInterval(() => { tick.set(Math.floor(exact += o.speed / 8)) }, 125)
@@ -107,7 +107,14 @@ export function fakeHost(o: FakeOptions, sheets: Sheets): Fake {
       return ways.length > 1 ? ways.shift() as Arrival : ways[0]
     },
     select: nothing,
-    open: (name, argument) => frame.open(name, argument),
+    open(name, argument) {
+      const sheet = sheets[name]
+      if (!sheet) return
+      frame.show({
+        name, title: sheet.title, size: sheet.size, place: sheet.place, over: name === 'method',
+        mount: (root, own) => sheet.mount(root, host, argument, own),
+      })
+    },
     close: () => frame.close(),
     say: (text) => { find('#said').textContent = text },
     signals: () => nothing,
@@ -117,10 +124,11 @@ export function fakeHost(o: FakeOptions, sheets: Sheets): Fake {
       return () => { listeners.splice(listeners.indexOf(own), 1) }
     },
   }
-  const frame = new SheetFrame(host, sheets, find('#sheets'), find('#openers button'))
+  const frame = new SheetFrame(find('#openers button'), () => {})
   const key = (e: KeyboardEvent): void => {
     if (e.target instanceof HTMLElement && e.target.matches('input, textarea') && e.key !== 'Escape') return
     for (const run of [...listeners].reverse()) if (run(e.key, e.type === 'keydown')) { e.preventDefault(); return }
+    if (e.key === 'Escape' && e.type === 'keydown') frame.close()
   }
   addEventListener('keydown', key)
   addEventListener('keyup', key)

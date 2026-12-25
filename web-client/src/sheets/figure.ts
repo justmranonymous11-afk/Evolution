@@ -48,6 +48,7 @@ export const FIGURE_LABELS: Record<FigureKey, string> = {
   prediction_error: 'Prediction error',
   watch_own_distance: 'Way by its own force',
   watch_water_distance: 'Way with the water',
+  watch_rise: 'Way up or down',
   watch_counts: 'Watches',
   watch_limit: 'Limit from the watches',
   speed_over_drift: 'Speed in multiples of drift',
@@ -66,18 +67,6 @@ export interface Subject {
   cell?: number
 }
 
-/**
- * The sheet gets only what `figureAttributes` carries, which names no body. Until the contract does,
- * the subject is kept here by exactly those attributes.
- */
-const subjects = new Map<string, Subject>()
-const MOST_SUBJECTS = 2000
-const keyOf = (figure: FigureKey, label: string, value: string, tick: number | null): string =>
-  JSON.stringify([figure, label, value, tick])
-
-export const subjectOf = (a: { figure: FigureKey; label: string; value: string; tick: number | null }): Subject | null =>
-  subjects.get(keyOf(a.figure, a.label, a.value, a.tick)) ?? null
-
 export interface FigureOptions {
   /** Instead of the usual name, for example "Parts of organism 41,207". */
   label?: string
@@ -87,9 +76,5 @@ export interface FigureOptions {
 /** `value` is the text of the button, with its unit when it has one. */
 export function figure(key: FigureKey, value: string, tick: number | null, options: FigureOptions = {}): HTMLButtonElement {
   const label = options.label ?? FIGURE_LABELS[key]
-  if (options.about) {
-    if (subjects.size >= MOST_SUBJECTS) subjects.clear()
-    subjects.set(keyOf(key, label, value, tick), options.about)
-  }
-  return make('button', { ...figureAttributes(key, label, value, tick), class: 'figure' }, value)
+  return make('button', { ...figureAttributes(key, label, value, tick, options.about), class: 'figure' }, value)
 }

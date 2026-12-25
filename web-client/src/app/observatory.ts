@@ -81,8 +81,8 @@ export class Observatory {
     drawn: reading(0),
     tick: reading(0),
     speed: reading<number | null>(null),
-    link: reading<Link>({ live: false, text: 'Connecting', behind_ticks: null, paused: false },
-      (a, b) => a.live === b.live && a.text === b.text && a.behind_ticks === b.behind_ticks && a.paused === b.paused),
+    link: reading<Link>({ live: false, late: false, text: 'Connecting', behind_ticks: null, paused: false },
+      (a, b) => a.live === b.live && a.late === b.late && a.text === b.text && a.behind_ticks === b.behind_ticks && a.paused === b.paused),
     scale: reading<WorldScale | null>(null),
     selected: reading<Selected | null>(null, (a, b) => a?.id === b?.id && a?.awake === b?.awake),
     near: reading<Nearby | null>(null),
@@ -97,8 +97,6 @@ export class Observatory {
   frames = 0
   /** Milliseconds of `performance.now()` at which the first picture was shown. */
   shownAt: number | null = null
-  /** Connected, with a picture that is a few seconds old. */
-  late = false
   /** Drawn instead of the living world while set. */
   stage: Stage | null = null
   /** Called with every step of the page's clock, whether or not a picture is drawn. */
@@ -881,8 +879,7 @@ export class Observatory {
     // Something stored or recorded is not live, whatever the connection does.
     if (this.stage && lamp !== 'fault') this.hud.setLink('quiet', this.stage.label)
     else this.hud.setLink(lamp, text)
-    this.late = lamp === 'late'
-    this.now.link.set({ live: lamp === 'live', text, behind_ticks: behind === null ? null : Math.round(behind), paused: clock.head?.paused ?? false })
+    this.now.link.set({ live: lamp === 'live', late: lamp === 'late', text, behind_ticks: behind === null ? null : Math.round(behind), paused: clock.head?.paused ?? false })
     this.now.speed.set(speed)
     if (newest > this.now.tick.value) this.now.tick.set(Math.floor(newest))
   }

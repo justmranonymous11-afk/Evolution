@@ -3,7 +3,6 @@ import { make } from '../hud/dom'
 import { type Answer, fill, NAME_MAX, REFUSALS, WORDS_MAX } from '../net/contract'
 import { type Marks, marks, type People, people, tidy } from '../net/people'
 import { type Got, type Records, records } from '../net/records'
-import { covered, retitle } from './heading'
 import type { Sheet, SheetName, Stop, WorldRef } from './host'
 import { personWords, wordField } from './person'
 import { failed, waiting, whyNot } from './states'
@@ -21,11 +20,11 @@ export function keepSheet(has: (sheet: SheetName) => boolean, log: People = peop
     title: 'Keep',
     size: 32,
     place: 'log',
-    mount(root, host, { id }): Stop {
+    mount(root, host, { id }, frame): Stop {
       const gone = new AbortController()
       /** The world this sheet has asked about, with its key. */
       let begun: string | null = null
-      retitle(root, `Keep organism ${n(id)}`)
+      frame.retitle(`Keep organism ${n(id)}`)
       const place = make('div', { class: 'keep' }, waiting())
       /** What keeping means stands there as long as the body can still be kept. */
       const offer = make('p', { class: 'lead' }, TEXT)
@@ -85,7 +84,7 @@ export function keepSheet(has: (sheet: SheetName) => boolean, log: People = peop
         }
         place.replaceChildren(name.root, seen.root, signed.root, make('div', { class: 'bar' }, go), said)
         // The name is the first thing to write, but Enter keeps the body with every field empty too.
-        if (!covered(root)) name.input.focus({ preventScroll: true })
+        if (!frame.covered) name.input.focus({ preventScroll: true })
       }
 
       /** The form and its words stay when asking again may help. */

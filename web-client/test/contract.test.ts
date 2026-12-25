@@ -280,6 +280,10 @@ describe('the seam to the picture', () => {
     const attributes = figureAttributes('living', 'Living', '8,192', 40960)
     expect(figureOf({ figure: attributes['data-figure'], label: attributes['data-label'], value: attributes['data-value'], tick: attributes['data-tick'] }))
       .toEqual({ figure: 'living', label: 'Living', value: '8,192', tick: 40960 })
+    // A number about one body names it, so that its raw answer is about the same one.
+    const about = figureAttributes('organism_nodes', 'Parts', '9', 40960, { id: 88871, cell: 0 })
+    expect(figureOf({ figure: 'organism_nodes', label: 'Parts', value: '9', tick: '40960', aboutId: about['data-about-id'], aboutCell: about['data-about-cell'] }))
+      .toEqual({ figure: 'organism_nodes', label: 'Parts', value: '9', tick: 40960, id: 88871, cell: 0 })
     expect(figureOf({ figure: 'nothing', label: '', value: '' })).toBeNull()
     expect(new Set(FIGURE_KEYS).size).toBe(FIGURE_KEYS.length)
   })
@@ -293,9 +297,11 @@ describe('the seam to the picture', () => {
 
   it('turns acts off with the text of the link', () => {
     const world = { id: 0, key: '0123456789abcdef', name: 'canonical', kind: 'main' } as const
-    const lost = { live: false, text: 'Connection lost, trying again.', behind_ticks: null, paused: false }
+    const lost = { live: false, late: false, text: 'Connection lost, trying again.', behind_ticks: null, paused: false }
     expect(actsOffBecause(lost, world)).toBe(lost.text)
     expect(actsOffBecause({ ...lost, live: true }, world)).toBeNull()
+    // Late is not lost.
+    expect(actsOffBecause({ ...lost, late: true }, world)).toBeNull()
     expect(actsOffBecause({ ...lost, live: true }, null)).toBe('Connecting')
   })
 

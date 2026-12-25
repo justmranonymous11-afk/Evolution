@@ -32,6 +32,8 @@ export const setText = (e: Element, text: string): void => {
 export interface Measured {
   key: FigureKey
   tick: number | null
+  /** The body it is about. */
+  id?: number
 }
 
 /** A definition list whose rows are created once and then only change text. */
@@ -62,7 +64,7 @@ export class Readings {
     if (cell.textContent !== value || (measured && cell.dataset.tick !== String(measured.tick))) {
       setText(cell, value)
       if (measured && cell instanceof HTMLButtonElement) {
-        for (const [k, v] of Object.entries(figureAttributes(measured.key, name, value, measured.tick))) cell.setAttribute(k, v)
+        for (const [k, v] of Object.entries(figureAttributes(measured.key, name, value, measured.tick, measured))) cell.setAttribute(k, v)
       }
     }
     const note = row.lastElementChild as HTMLElement

@@ -2,7 +2,6 @@
 import { make } from '../hud/dom'
 import type { Answer, FigureKey } from '../net/contract'
 import { FOR_GOOD, type Records, records } from '../net/records'
-import { subjectOf } from './figure'
 import type { Host, Sheet, SheetArguments, Stop } from './host'
 import { noAnswer, waiting } from './states'
 import { n } from './words'
@@ -92,11 +91,12 @@ function describe(a: About, host: Host, argument: SheetArguments['method']): HTM
 
 function explain(a: About, f: About['figures'][number], host: Host, argument: SheetArguments['method']): HTMLElement[] {
   const check = f.check === null ? null : a.checks.items.find((c) => c.name === f.check) ?? null
-  const subject = subjectOf(argument)
+  // A number that says what it is about is never read as one about something else.
+  const about = argument.id !== undefined || argument.cell !== undefined
   const path = rawAddress(f.source, {
     world: host.world.value?.id, tick: argument.tick,
-    id: subject ? subject.id : host.selected.value?.id,
-    cell: subject ? subject.cell : host.near.value?.cell,
+    id: about ? argument.id : host.selected.value?.id,
+    cell: about ? argument.cell : host.near.value?.cell,
   })
   const parts = [
     ...a.limits.filter((l) => f.limits.includes(l.key)),

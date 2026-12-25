@@ -2,8 +2,8 @@
  * The frame of a sheet: heading, close button, width, focus. One is open at a time. Only the sheet
  * that explains a number lies on top of the one the number is in, and gives it back when it closes.
  */
-import type { Sheet, Stop } from '../sheets/host'
-import { button, find, make } from './dom'
+import type { Sheet, SheetFrameHost, Stop } from '../sheets/host'
+import { button, find, make, setText } from './dom'
 
 export interface Pane {
   /** The same name again gives the open sheet its new argument. */
@@ -14,7 +14,7 @@ export interface Pane {
   place: string | null
   /** Lies on top of the open sheet. */
   over?: boolean
-  mount(root: HTMLElement, onTop: () => boolean): Stop
+  mount(root: HTMLElement, frame: SheetFrameHost): Stop
 }
 
 interface Layer {
@@ -50,7 +50,8 @@ export class SheetFrame {
       front.unmount()
       front.root.replaceChildren()
       front.pane = pane
-      front.unmount = this.fill(front.root, pane)
+      setText(front.heading, pane.title)
+      front.unmount = this.fill(front)
       front.root.scrollTop = 0
       if (!front.box.contains(document.activeElement)) front.heading.focus({ preventScroll: true })
       return
@@ -72,11 +73,15 @@ export class SheetFrame {
     this.changed(pane)
     heading.focus({ preventScroll: true })
     // The sheet may move the focus on to where its work begins.
-    layer.unmount = this.fill(root, pane)
+    layer.unmount = this.fill(layer)
   }
 
-  private fill(root: HTMLElement, pane: Pane): Stop {
-    return pane.mount(root, () => this.layers.at(-1)?.root === root)
+  private fill(layer: Layer): Stop {
+    const { layers } = this
+    return layer.pane.mount(layer.root, {
+      retitle: (title) => setText(layer.heading, title),
+      get covered() { return layers.at(-1) !== layer },
+    })
   }
 
   /** Close the sheet in front. The focus goes back to what opened it. */

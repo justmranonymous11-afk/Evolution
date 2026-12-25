@@ -55,7 +55,9 @@ export interface WorldRef {
 /** Whether what is on screen is happening now. */
 export interface Link {
   live: boolean
-  /** The exact text of the link line. While not live it is also the text of every disabled act. */
+  /** Connected, with a picture that is a few seconds old. Nothing is lost, so the acts stay on. */
+  late: boolean
+  /** The exact text of the link line. Without a connection it is also the text of every disabled act. */
   text: string
   /** Ticks from the picture to the world; null while unknown. */
   behind_ticks: number | null
@@ -197,7 +199,8 @@ export interface Picture {
 export interface SheetArguments {
   /** "Why this one?" of the opening. */
   why: { id: number; cell: number }
-  method: { figure: FigureKey; label: string; value: string; tick: number | null }
+  /** `id` and `cell`: the body and the place the number is about, for the address of its raw answer. */
+  method: { figure: FigureKey; label: string; value: string; tick: number | null; id?: number; cell?: number }
   watch: { cell: number } | null
   signals: { id: number }
   line: { id: number }
@@ -247,6 +250,14 @@ export interface Host {
   keys(run: (key: string, down: boolean) => boolean): Stop
 }
 
+/** What a sheet may ask of the frame around it. */
+export interface SheetFrameHost {
+  /** Another heading, when it follows from the argument or from an answer. */
+  retitle(title: string): void
+  /** Another sheet, such as the method of a number, lies on top of this one. */
+  readonly covered: boolean
+}
+
 export interface Sheet<N extends SheetName = SheetName> {
   title: string
   /** Width in rem, or the band at the bottom that leaves the picture free. */
@@ -254,7 +265,7 @@ export interface Sheet<N extends SheetName = SheetName> {
   /** Which of the four places at the top right is marked while it is open. */
   place: 'time' | 'question' | 'log' | null
   /** Fills `root`, which is empty and already in the page. The returned function takes everything back. */
-  mount(root: HTMLElement, host: Host, argument: SheetArguments[N]): Stop
+  mount(root: HTMLElement, host: Host, argument: SheetArguments[N], frame: SheetFrameHost): Stop
 }
 
 /** A sheet that is missing here has no button. */
@@ -291,18 +302,22 @@ export function ownTime(tick: number, birthTick: number, speed: number | null): 
 
 /** Why Look, Keep and Ask are off, or null when they are on. */
 export const actsOffBecause = (link: Link, world: WorldRef | null): string | null =>
-  !link.live && !link.paused ? link.text : world === null ? 'Connecting' : null
+  !link.live && !link.late && !link.paused ? link.text : world === null ? 'Connecting' : null
 
 /**
  * The attributes of a number that opens its method sheet. Both lanes write numbers as buttons with
  * these; the host listens once for clicks on `[data-figure]` and opens the sheet.
  */
-export const figureAttributes = (figure: FigureKey, label: string, value: string, tick: number | null): Record<string, string> => ({
+export const figureAttributes = (
+  figure: FigureKey, label: string, value: string, tick: number | null, about: { id?: number; cell?: number } = {},
+): Record<string, string> => ({
   type: 'button',
   'data-figure': figure,
   'data-label': label,
   'data-value': value,
   ...(tick === null ? {} : { 'data-tick': String(tick) }),
+  ...(about.id === undefined ? {} : { 'data-about-id': String(about.id) }),
+  ...(about.cell === undefined ? {} : { 'data-about-cell': String(about.cell) }),
   'aria-label': `${label}, ${value}, how it was measured`,
 })
 
@@ -310,8 +325,14 @@ export const figureAttributes = (figure: FigureKey, label: string, value: string
 export function figureOf(data: Record<string, string | undefined>): SheetArguments['method'] | null {
   const figure = FIGURE_KEYS.find((k) => k === data.figure)
   if (!figure || data.label === undefined || data.value === undefined) return null
-  const tick = Number(data.tick)
-  return { figure, label: data.label, value: data.value, tick: data.tick !== undefined && Number.isSafeInteger(tick) ? tick : null }
+  const whole = (text: string | undefined): number | undefined =>
+    text !== undefined && Number.isSafeInteger(Number(text)) ? Number(text) : undefined
+  const id = whole(data.aboutId)
+  const cell = whole(data.aboutCell)
+  return {
+    figure, label: data.label, value: data.value, tick: whole(data.tick) ?? null,
+    ...(id === undefined ? {} : { id }), ...(cell === undefined ? {} : { cell }),
+  }
 }
 
 /** Refusals after which the page must read `/api/status` again before it sends anything. */

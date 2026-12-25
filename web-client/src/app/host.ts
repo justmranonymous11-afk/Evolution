@@ -184,12 +184,13 @@ export class Shell implements Host {
     if (sheet) {
       this.show({
         name, title: sheet.title, size: sheet.size, place: sheet.place, over: name === 'method',
-        mount: (root) => sheet.mount(root, this, argument),
+        mount: (root, frame) => sheet.mount(root, this, argument, frame),
       })
     } else if (name === 'why') {
       this.show({
         name, title: 'Why this one?', size: 32, place: null,
         mount: (root) => {
+          root.classList.add('words')
           whySheet(root, this.choice, this.app.census && medianParts(this.app.census))
           return () => {}
         },
@@ -299,6 +300,7 @@ export class Shell implements Host {
     this.show({
       name: 'help', title: 'Keys and picture', size: 32, place: 'help',
       mount: (root) => {
+        root.classList.add('words')
         helpSheet(root, this.sheets, this.app, this.shortcuts)
         return () => {}
       },
@@ -322,6 +324,7 @@ export class Shell implements Host {
     this.show({
       name: 'description', title: 'What is in the picture', size: 32, place: null,
       mount: (root) => {
+        root.classList.add('words')
         root.append(...words.map((w) => make('p', {}, w)))
         app.hud.narration.speak(words.join(' '))
         return () => {}
@@ -365,8 +368,7 @@ export class Shell implements Host {
     this.lastAt = now
     this.fade.update(performance.now())
     this.trackWorld()
-    // A late picture is not live, but nothing is lost: only a missing connection takes the acts away.
-    this.acts.off(this.app.late ? null : actsOffBecause(this.link.value, this.world.value))
+    this.acts.off(actsOffBecause(this.link.value, this.world.value))
     this.trackNatural()
     // What the opening offered is about its body, and goes with it.
     const offers = find('offers')

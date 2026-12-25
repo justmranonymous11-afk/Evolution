@@ -1,10 +1,10 @@
 /** Card beside a body: streamed state at once, the server's record when it answers, and its end when it has one. */
 import { formatLength } from '../camera/scale'
-import { fateWords } from '../net/contract'
 import { type Creature, TISSUE_COUNT, TISSUES } from '../model/types'
 import { ask, type Fate, NotFound, type OrganismDetail, organism } from '../net/api'
 import { cssColor, TISSUE_COLORS } from '../render/palette'
 import { pigmentReflectance } from '../render/spectrum'
+import { fateLines } from '../sheets/fate'
 import type { SheetName } from '../sheets/host'
 import { sheets } from '../sheets/index'
 import { bodyDiagram, bodyLength } from './diagram'
@@ -92,7 +92,7 @@ export class OrganismCard {
     this.record = new Readings(record)
     this.since = make('p', { class: 'since' })
     this.motion = make('p', { class: 'motion' })
-    this.status = make('p', { class: 'status', role: 'status' })
+    this.status = make('div', { class: 'status', role: 'status' })
     this.acts = make('div', { class: 'card-acts' })
     const act = (name: SheetName, text: string, key: string | null): void => {
       if (sheets[name]) this.acts?.append(button(text, () => this.host.open(name, id), key ? { 'aria-keyshortcuts': key } : {}))
@@ -137,13 +137,14 @@ export class OrganismCard {
     if (!this.live || this.shown === null) return
     const now = performance.now()
     if (!this.gone && (this.askedAt === null || (now - this.askedAt > RENEW_MS && !this.waiting))) void this.renew(now)
-    const at = place.tick
+    const { tick } = place
+    const id = Number(this.shown)
     this.place = place
-    this.live.set('Length', formatLength(bodyLength(c.nodes)), { key: 'organism_length', tick: at })
-    this.live.set('Parts', String(c.parents.length), { key: 'organism_nodes', tick: at })
-    this.live.set('Energy', percent(c.energy), { key: 'organism_energy', tick: at })
+    this.live.set('Length', formatLength(bodyLength(c.nodes)), { key: 'organism_length', tick, id })
+    this.live.set('Parts', String(c.parents.length), { key: 'organism_nodes', tick, id })
+    this.live.set('Energy', percent(c.energy), { key: 'organism_energy', tick, id })
     this.live.set('Gut fill', percent(c.gutFill))
-    this.live.set('Depth', place.depthM > 0 ? formatLength(place.depthM, 3) : 'above water', { key: 'organism_depth', tick: at })
+    this.live.set('Depth', place.depthM > 0 ? formatLength(place.depthM, 3) : 'above water', { key: 'organism_depth', tick, id })
     const h = place.aboveBedM
     // The stream lets a body reach a little into the bed; say so rather than hide it.
     this.live.set('Lowest point', h < -5e-4 ? `${formatLength(-h, 2)} into the bed` : h < 5e-4 ? 'on the bed' : `${formatLength(h, 2)} above the bed`)
@@ -207,7 +208,7 @@ export class OrganismCard {
     if (!this.gone || !this.status || !this.motion) return
     this.motion.textContent = ''
     this.root.classList.add('gone')
-    this.status.textContent = this.fate ? fateWords(this.fate).join(' ') : `The server no longer has this organism.${this.kept}`
+    this.status.replaceChildren(...(this.fate ? fateLines(this.fate) : [`The server no longer has this organism.${this.kept}`]))
   }
 
   private move(): void {
@@ -219,16 +220,16 @@ export class OrganismCard {
     this.root.classList.remove('gone')
     const r = this.record
     setText(this.since, d.birth_tick === undefined ? '' : `Alive since tick ${count(d.birth_tick)}`)
-    r.set('Generation', count(d.generation), { key: 'organism_generation', tick: d.tick })
+    r.set('Generation', count(d.generation), { key: 'organism_generation', tick: d.tick, id: d.id })
     r.set('Parents', parents(d))
-    r.set('Body carbon', `${count(d.biomass)} \u00b5mol`, { key: 'organism_biomass', tick: d.tick })
+    r.set('Body carbon', `${count(d.biomass)} \u00b5mol`, { key: 'organism_biomass', tick: d.tick, id: d.id })
     const [, mirror, rotational, branching] = d.phenotype
     r.set('Mirror symmetry', percent(mirror))
     r.set('Rotational symmetry', percent(rotational))
     r.set('Side branches per part', branching.toFixed(2))
     if (d.patho) {
       const hits = d.patho.infections.filter((i) => i !== null).length
-      r.set('Infections', hits === 0 ? 'none' : String(hits), { key: 'organism_viral_load', tick: d.tick })
+      r.set('Infections', hits === 0 ? 'none' : String(hits), { key: 'organism_viral_load', tick: d.tick, id: d.id })
     }
     this.status.textContent = `Server record at tick ${count(d.tick)}`
     this.move()

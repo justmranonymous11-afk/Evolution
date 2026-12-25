@@ -10,8 +10,7 @@ import { REFUSALS, WATCH_TICKS, watchesThatTell, WORDS_MAX, type WatchAnswer } f
 import { type People, people, tidy } from '../net/people'
 import { type Got, type Records, records } from '../net/records'
 import { figure } from './figure'
-import { covered } from './heading'
-import type { Host, Sheet, SheetName, Stop, WorldRef } from './host'
+import type { Host, Sheet, SheetFrameHost, SheetName, Stop, WorldRef } from './host'
 import { wordField } from './person'
 import { waiting, whyNot } from './states'
 import {
@@ -47,8 +46,8 @@ export function watchSheet(has: (sheet: SheetName) => boolean, log: People = peo
     title: 'Take a watch',
     size: 32,
     place: null,
-    mount(root, host, argument): Stop {
-      const view = new WatchView(root, host, argument?.cell ?? null, has, log, source)
+    mount(root, host, argument, frame): Stop {
+      const view = new WatchView(root, host, argument?.cell ?? null, frame, has, log, source)
       return () => view.stop()
     },
   }
@@ -58,6 +57,7 @@ class WatchView {
   private readonly root: HTMLElement
   private readonly host: Host
   private readonly cell: number | null
+  private readonly frame: SheetFrameHost
   private readonly has: (sheet: SheetName) => boolean
   private readonly log: People
   private readonly source: Records
@@ -87,10 +87,11 @@ class WatchView {
   private follow: Stop | null = null
   private timer = 0
 
-  constructor(root: HTMLElement, host: Host, cell: number | null, has: (sheet: SheetName) => boolean, log: People, source: Records) {
+  constructor(root: HTMLElement, host: Host, cell: number | null, frame: SheetFrameHost, has: (sheet: SheetName) => boolean, log: People, source: Records) {
     this.root = root
     this.host = host
     this.cell = cell
+    this.frame = frame
     this.has = has
     this.log = log
     this.source = source
@@ -338,7 +339,8 @@ class WatchView {
   private tell(): void {
     const { link } = this.host
     const p = this.page.querySelector('.watch-tell')
-    const still = !link.value.live || link.value.paused
+    // A picture that is a few seconds old still shows the watch; only a line that stands still needs a reason.
+    const still = (!link.value.live && !link.value.late) || link.value.paused
     const text = still ? link.value.text : this.watched?.opened ? 'Closing this leaves the watch. It is then stored as not finished.' : WILL_NOT_COUNT
     if (p && p.textContent !== text) p.textContent = text
   }
@@ -424,7 +426,7 @@ class WatchView {
   }
 
   private key(key: string, down: boolean): boolean {
-    if (covered(this.root) || !down) return false
+    if (this.frame.covered || !down) return false
     // W opens this sheet; pressed again on the way it would throw the watch away.
     if (key.toLowerCase() === 'w' && this.phase !== 'offer' && this.phase !== 'done') return true
     if (this.phase !== 'question' || this.busy || this.watched?.died != null) return false
@@ -549,7 +551,7 @@ function measured(m: Measured, a: Answered, w: Watched): HTMLElement[] {
   return [
     make('p', { class: 'lead', tabindex: '-1' }, ...sentence(MEASURED, {
       own: figure('watch_own_distance', mm(m.own_mm), a.to_tick, { about }), water: figure('watch_water_distance', mm(m.water_mm), a.to_tick, { about }),
-    }), ...(height === null ? [] : [' ', ...sentence(height, { rose: mm(Math.abs(m.rose_mm)) })])),
+    }), ...(height === null ? [] : [' ', ...sentence(height, { rose: figure('watch_rise', mm(Math.abs(m.rose_mm)), a.to_tick, { about }) })])),
     make('div', { class: 'watch-ways' },
       trails({ title: 'From the side', label, trails: [{ kind: 'own', points: side.body }, { kind: 'water', points: side.water }] }),
       trails({ title: 'From above', label, trails: [{ kind: 'own', points: above.body }, { kind: 'water', points: above.water }] }),

@@ -102,8 +102,8 @@ h1 { font-size: 1.25rem; font-weight: 600; letter-spacing: -0.01em; line-height:
 .readings dd { text-align: right; }
 .readings dd.under { grid-column: 1 / -1; text-align: left; color: var(--quiet); font-size: 0.85rem; }
 .masthead .readings { margin-top: 1rem; width: 13rem; }
-[data-figure] { text-decoration: underline dotted 1px var(--rule); text-underline-offset: 0.25em; min-width: 24px; min-height: 24px; text-align: right; }
-[data-figure]:hover { text-decoration-color: var(--text); }
+/* Numbers in a column: a short one still takes a click of 24 px. */
+.readings [data-figure] { min-width: 24px; min-height: 24px; text-align: right; }
 
 #places { margin-top: 1rem; }
 #fold-places { display: flex; align-items: center; gap: 0.5rem; min-height: 2rem; font-weight: 500; }
@@ -191,9 +191,9 @@ h1 { font-size: 1.25rem; font-weight: 600; letter-spacing: -0.01em; line-height:
 .sheet-head, #card .title { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; }
 #sheets .sheet h2 { font-family: var(--serif); font-size: 1.6rem; font-weight: 500; line-height: 1.25; }
 #sheets .sheet h2:focus-visible { outline: 2px solid var(--person); outline-offset: 6px; border-radius: 4px; }
-.sheet h3 { margin-top: 1.5rem; font-size: 1rem; font-weight: 600; }
-.sheet-body { margin-top: 1rem; }
-.sheet-body > p + p { margin-top: 0.75rem; }
+/* The page's own sheets, which are only words. */
+#sheets .words > * + * { margin-top: 0.75rem; }
+#sheets .words > h3 { margin: 1.5rem 0 0; font-size: 1rem; font-weight: 600; color: var(--text); }
 .note { color: var(--quiet); }
 .keys > div { display: grid; grid-template-columns: 9rem 1fr; gap: 1rem; padding: 0.25rem 0; }
 kbd { font: inherit; font-weight: 500; }
@@ -211,6 +211,7 @@ kbd { font: inherit; font-weight: 500; }
 #card .since:empty, #card .motion:empty { display: none; }
 #card .since { color: var(--quiet); }
 #card .status { margin-top: 0.35rem; color: var(--quiet); }
+#card .fate + .fate { margin-top: 0.35rem; }
 #card.gone .status { font-size: 1rem; color: var(--text); }
 #card .readings, .tissue, .card-acts:not(:empty) { margin-top: 0.75rem; padding-top: 0.6rem; border-top: 1px solid var(--line); }
 #card .readings:empty { display: none; }
