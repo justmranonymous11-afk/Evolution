@@ -46,10 +46,18 @@ describe('descent', () => {
     const at = frames.findIndex((v) => length(eye(v)) < R)
     expect(at / 840).toBeGreaterThan(0.42)
     expect(at / 840).toBeLessThan(0.66)
-    expect(frames[at].tilt).toBeLessThan(1)
+    expect(frames[at].tilt).toBeLessThan(1.1)
     // Once below, it stays below.
     expect(frames.slice(at).every((v) => length(eye(v)) < R)).toBe(true)
     expect(way.crossing(R, 0)).toBeCloseTo(evenly(at / 840, 1200 / 14_000), 2)
+  })
+
+  it('has the place in the picture from the shore to the bed', () => {
+    for (const v of frames.slice(180)) {
+      const p = poseOf(v, R)
+      const rel = sub(scale(to.dir, R + BED), p.eye)
+      expect(Math.acos(dot(unit(rel), p.forward))).toBeLessThan(0.36)
+    }
   })
 
   it('keeps above a mountain on its way', () => {

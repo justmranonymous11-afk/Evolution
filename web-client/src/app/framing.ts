@@ -189,13 +189,32 @@ function openness(points: V3[], right: V3, top: V3): { shown: number; plane: num
   }
 }
 
+export interface Portrait {
+  /** Share of the picture height that the body fills. */
+  share?: number
+  /** Heading of a camera on its way here: a side that asks for less turning is a little better. */
+  coming?: number | null
+  /** Where the body stands in the picture. With the shape of the window it makes a scene of it: seen from low down, with its neighbours behind it and none cut off in front. */
+  shift?: [number, number]
+  aspect?: number
+}
+
+/** Tilts for a scene: at the lowest the far bed runs out into the light of the water. */
+const LOW_TILTS = [1.3, 1.22, 1.14]
+
+/** How well a neighbour stands in a scene: whole behind the body, or cut off by the lower edge and under the words. */
+function standing(x: number, y: number, r: number, depth: number): number {
+  if (Math.abs(x) - r > 1 || y - r > 1 || y + r < -1) return 0
+  if (y - r < -0.62) return -0.5 * Math.min(1, 4 * r)
+  return depth > 1 && Math.abs(x) + r < 1 ? 0.22 : 0
+}
+
 /**
- * One body filling `share` of the picture height, from the side with the best light, the widest
- * silhouette and the clearest line of sight, and high enough to show the plan of a flat one. `coming`
- * is the heading of a camera on its way here: a side that asks for less turning is a little better.
+ * One body from the side with the best light, the widest silhouette and the clearest line of sight,
+ * and high enough to show the plan of a flat one.
  */
 export function frameBody(
-  surface: Surface, who: Creature, others: Iterable<Creature>, sky: Sky, share = 0.52, coming: number | null = null,
+  surface: Surface, who: Creature, others: Iterable<Creature>, sky: Sky, { share = 0.52, coming = null, shift = [0, 0], aspect }: Portrait = {},
 ): View {
   const b = bodyOf(surface, who, sky.seaLevelM)
   const distance = clamp(distanceFor(b.radius, share), 0.05, 2)
@@ -206,22 +225,29 @@ export function frameBody(
   const near = [...others]
     .filter((o) => o.id !== who.id && o.cell === who.cell)
     .map((o) => bodyOf(surface, o, sky.seaLevelM))
-    .filter((o) => length(sub(o.centre, b.centre)) < 1.6 * distance)
+    .filter((o) => length(sub(o.centre, b.centre)) < (aspect ? 4 : 1.6) * distance)
   let best = { heading: 0, tilt: TILTS[0] }
   let top = -Infinity
   const { north, east } = compass(up)
-  const tries = (height > 0.2 ? [1.48] : TILTS).flatMap((tilt) => HEADINGS.map((heading) => ({ heading, tilt })))
+  const tilts = height > 0.2 ? [1.48] : aspect ? LOW_TILTS : TILTS
+  const tries = tilts.flatMap((tilt) => HEADINGS.map((heading) => ({ heading, tilt })))
   for (const { heading, tilt } of tries) {
     const flat = add(scale(north, Math.cos(heading)), scale(east, Math.sin(heading)))
     const forward = add(scale(up, -Math.cos(tilt)), scale(flat, Math.sin(tilt)))
     const right = cross(flat, up)
     let width = 0
     points.forEach((p, i) => { width = Math.max(width, Math.abs(dot(p, right)) + b.nodes[4 * i + 3]) })
-    const { shown, plane } = openness(points, right, cross(right, forward))
+    const above = cross(right, forward)
+    const { shown, plane } = openness(points, right, above)
     let blocked = 0
+    let company = 0
     for (const o of near) {
       const rel = sub(o.centre, sub(b.centre, scale(forward, distance)))
       const depth = dot(rel, forward)
+      if (aspect && depth > 0.02 * distance) {
+        const k = 1 / (depth * TAN_HALF_FOV)
+        company += standing(dot(rel, right) * k / aspect + shift[0], dot(rel, above) * k + shift[1], o.radius * k, depth / distance)
+      }
       if (depth < 0.02 * distance || depth > distance) continue
       const off = length(sub(rel, scale(forward, depth))) * (distance / depth)
       blocked += clamp((b.radius + o.radius * (distance / depth) - off) / b.radius, 0, 1)
@@ -235,7 +261,7 @@ export function frameBody(
     const side = (d: number): number => surface.bed(unit(add(b.centre, scale(right, d))), who.cell).height
     const lean = Math.abs(side(0.3) - side(-0.3)) / 0.6
     const score = 1.1 * lightScore(up, heading, sky.subsolar) + (0.8 * width) / b.radius - 1.6 * blocked
-      + 1.3 * shown * plane - 0.9 * (TILTS[0] - Math.min(tilt, TILTS[0]))
+      + 1.3 * shown * plane - 0.9 * (TILTS[0] - Math.min(tilt, TILTS[0])) + clamp(company, -1.5, 0.66)
       - (12 * Math.max(buried, 0)) / distance - 1.2 * lean
       - (coming === null ? 0 : 0.3 * (1 - Math.cos(heading - coming)))
     if (score > top) {

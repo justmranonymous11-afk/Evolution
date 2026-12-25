@@ -144,6 +144,7 @@ export class Opening {
     Opening.remember()
     this.learn(this.choice)
     this.phase = 'descent'
+    document.body.classList.add('descent')
     app.hud.narration.clear()
     this.offers.replaceChildren()
     this.marks.down = performance.now()
@@ -162,6 +163,7 @@ export class Opening {
       ?? Promise.resolve<Landing>('interrupted'))
     app.guided = null
     this.stopKeys()
+    document.body.classList.remove('descent')
     this.arrived(landing)
   }
 

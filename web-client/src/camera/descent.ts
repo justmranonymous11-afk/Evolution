@@ -1,6 +1,6 @@
 /**
  * The one long move from the planet down to a body. Even in the logarithm of the distance, with soft
- * ends. It flies ahead over the ground while it is high, looks down through the water surface, and
+ * ends. It flies ahead over the ground with the horizon in sight, dives through the water surface, and
  * comes level beside the body, turned so that the light falls from the side.
  */
 import { add, clamp, dot, length, lerp, qArc, qRotate, scale, slerpDir, smoothstep, type V3 } from '../geo/vec'
@@ -10,6 +10,8 @@ import { compass, poseOf, type View, type Way, wrap } from './view'
 const SOFT_MS = 1200
 /** Distance at which the camera looks down the most, metres: just above the water of a shallow sea. */
 const STEEP_M = 11
+/** 1 would keep the place at one angle before the camera all the way down. */
+const CLOSING = 1.3
 /** Clearance over land, metres, far out. */
 const OVER_LAND_M = 1.5
 
@@ -62,9 +64,10 @@ export class Descent implements Way {
   along(s: number): View {
     const { from, to } = this
     const distance = Math.exp(lerp(Math.log(from.distance), Math.log(to.distance), s))
-    // The ground still to cover shrinks with the distance, so the picture flows at one speed.
-    const far = to.distance / from.distance
-    const across = 1 - clamp((distance / from.distance - far) / (1 - far), 0, 1)
+    // The ground still to cover shrinks a little faster than the distance, so the place comes from the
+    // edge of the picture into its middle.
+    const far = (to.distance / from.distance) ** CLOSING
+    const across = 1 - clamp(((distance / from.distance) ** CLOSING - far) / (1 - far), 0, 1)
     const dir = slerpDir(from.dir, to.dir, across)
     const turn = wrap(to.heading - carried(from, to.dir))
     const middle = clamp(Math.log(from.distance / STEEP_M) / Math.log(from.distance / to.distance), 0.2, 0.7)
@@ -102,7 +105,7 @@ export class Descent implements Way {
 /** The descent that looks forward the most and still passes over every hill on its way. */
 export function descend(from: View, to: View, durationMs: number, radiusM: number, seaLevelM: number, ground: (dir: V3) => number): Descent {
   let way = new Descent(from, to, durationMs, 0.2)
-  for (const steep of [0.72, 0.6, 0.48, 0.36, 0.2]) {
+  for (const steep of [1, 0.88, 0.74, 0.6, 0.45, 0.2]) {
     way = new Descent(from, to, durationMs, steep)
     let clear = true
     for (let s = 0.02; s < 0.98 && clear; s += 0.02) {

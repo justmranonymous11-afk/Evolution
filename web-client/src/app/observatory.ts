@@ -492,7 +492,9 @@ export class Observatory {
     const { surface } = this.world
     if (!c || !surface || !this.nav) return null
     this.aim(c.cell)
-    const view = frameBody(surface, c, this.neighbours(c), this.sky, m.share)
+    // Beside a guided move the body stands in a scene, not in a portrait.
+    const aspect = m.shift ? this.aspect : undefined
+    const view = frameBody(surface, c, this.neighbours(c), this.sky, { share: m.share, shift: m.shift, aspect })
     view.shift = m.shift ?? [0, 0]
     const moved = this.move(view, { ...m, target: () => this.centreOf(id) })
     this.followed = id
@@ -505,7 +507,7 @@ export class Observatory {
     const { nav } = this
     const { surface } = this.world
     if (!c || !surface || !nav?.flying) return false
-    const view = frameBody(surface, c, this.neighbours(c), this.sky, share)
+    const view = frameBody(surface, c, this.neighbours(c), this.sky, { share, shift, aspect: this.aspect })
     view.shift = this.roomFor(shift)
     nav.redirect(view, performance.now(), () => this.centreOf(id), (from, last) =>
       descend(from, last, durationMs, this.world.radiusM, this.terrain.seaLevelM, this.terrain.ground))

@@ -185,14 +185,19 @@ const times = (frames, mark) => {
 }
 const mark = (name) => run('return opening.marks[arg] ?? null', name)
 const at = (said, words) => said.find(([, s]) => s.startsWith(words))?.[0] ?? null
+/** A picture in the asked resolution of this very moment: drawn again until it is loaded and exposed, with the clock held. */
 const shoot = async (name) => {
   if (!out) return
-  await run('app.pixelsBefore = app.settings.pixelRatio; app.options.pixelRatio = app.settings.pixelRatio = Number(arg); app.wake()', values.pixels)
-  for (let i = 0; i < 60; i++) {
-    await page.clock.fastForward(1)
+  const again = 'app.wake(); app.draw(app.renderer, performance.now())'
+  await run('app.pixelsBefore = app.settings.pixelRatio; app.options.pixelRatio = app.settings.pixelRatio = Number(arg)', values.pixels)
+  for (let i = 0; i < 200; i++) {
+    await run(`${again}`)
     await wait(200)
-    if (i > 3 && await run('return app.nav.view.distance > 40 || (app.renderer.creatures.complete && app.renderer.exposed)')) break
-    await run('app.wake()')
+    if (i > 3 && await run('return app.nav.view.distance > 40 || (app.renderer.creatures.complete && !app.window.waiting)')) break
+  }
+  for (let i = 0; i < 4; i++) {
+    await run(`app.renderer.cut(); ${again}`)
+    await wait(200)
   }
   await page.screenshot({ path: join(out, `${name}.png`) })
   await run('app.options.pixelRatio = app.settings.pixelRatio = app.pixelsBefore; app.wake()')
