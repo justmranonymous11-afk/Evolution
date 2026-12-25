@@ -240,7 +240,7 @@ export class Opening {
       this.told = true
       this.say(goneWords(choice.id, null))
       void ask('GET /api/fate/{world}/{id}', { world: app.world.id, id: choice.id }).then((r) => {
-        if (r.ok && r.value.state !== 'awake') this.say(goneWords(choice.id, r.value))
+        if (r.ok && r.value.state !== 'awake' && !this.elsewhere) this.say(goneWords(choice.id, r.value))
       })
       this.end()
       return
@@ -255,11 +255,23 @@ export class Opening {
     return this.asked === 0 && narration.now === null && !narration.waiting && this.script.silent
   }
 
+  /** The person has the card of another body open. */
+  private get elsewhere(): boolean {
+    const { value } = this.shell.selected
+    return value !== null && value.id !== this.choice?.id
+  }
+
   /** The controls come up: first the three acts, then the corners. */
   private end(): void {
     if (this.phase === 'over') return
     if (this.phase === 'edge') this.offers.replaceChildren()
     this.phase = 'over'
+    // What was said is about this body, not about the next one whose card opens.
+    const stop = this.shell.selected.follow(() => {
+      if (!this.elsewhere) return
+      this.app.hud.narration.clear()
+      queueMicrotask(() => stop())
+    })
     this.marks.acts = performance.now()
     this.shell.reveal('acts')
     setTimeout(() => {

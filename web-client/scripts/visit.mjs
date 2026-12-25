@@ -163,10 +163,12 @@ const run = (code, arg) => page.evaluate(
   `(async (arg) => { const app = window.observatory, shell = window.shell, opening = window.opening; ${code} })(${JSON.stringify(arg ?? null)})`)
 const text = (selector) => page.evaluate((s) => [...document.querySelectorAll(s)].filter((e) => e.checkVisibility()).map((e) => e.innerText.replace(/\s+/g, ' ').trim()).join(' | '), selector)
 
+/** Whether the clock of the page runs by itself. */
+let real = false
 /** Moves the clock of the page, so that a slow machine sees the same as a fast one. */
 const play = async (ms, step = 100, stop = null) => {
   for (let t = 0; t < ms; t += step) {
-    await page.clock.fastForward(step)
+    await (real ? wait(step) : page.clock.fastForward(step))
     if (stop && await run(`return Boolean(${stop})`)) return true
   }
   return stop === null
@@ -176,7 +178,7 @@ const slowly = async (code, ms = 5) => {
   const end = Date.now() + patience
   while (!(await run(`return Boolean(${code})`))) {
     if (Date.now() > end) throw new Error(`never: ${code}`)
-    await page.clock.fastForward(ms)
+    if (!real) await page.clock.fastForward(ms)
     await wait(50)
   }
 }
@@ -190,6 +192,9 @@ function source() {
 /** This very moment in the full resolution: drawn again until everything in it is loaded and exposed. */
 async function shoot(name, what) {
   const again = 'app.wake(); app.draw(app.renderer, performance.now())'
+  // Nothing moves while the picture is made; afterwards the page has the time that passed.
+  const from = Date.now()
+  if (real) await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 1000)
   // Everything has to be there, first at the coarse resolution, where a frame costs little, then at the full one.
   for (const [pixels, least] of [[COARSE, 4], [values.pixels, 1]]) {
     await run('app.options.pixelRatio = app.settings.pixelRatio = Number(arg)', pixels)
@@ -206,6 +211,10 @@ async function shoot(name, what) {
   const file = `${String(++number).padStart(2, '0')}-${name}.png`
   await page.screenshot({ path: join(out, file) })
   await run('app.options.pixelRatio = app.settings.pixelRatio = Number(arg); app.wake()', COARSE)
+  if (real) {
+    await page.clock.resume()
+    await page.clock.fastForward(Math.max(0, Date.now() - from - 1000))
+  }
   list.push(`${file}\n    ${what}\n    ${source()}`)
   used.clear()
   absent.clear()
@@ -255,7 +264,13 @@ try {
   await reads('#sentence, #offers')
   await shoot('what-is-behind-it', 'What is behind it, and the ways on.')
   await play(30_000, 250, 'shell.ready')
-  await play(1000)
+  // From here on the clock runs as it does for a person, so that the page measures the real speed of the world.
+  await page.clock.resume()
+  real = true
+  await run('app.clock.samples = []')
+  await wait(20_000)
+  await page.mouse.move(width / 2, height / 2)
+  await wait(1000)
   await shoot('page', 'The whole page, after the first minute.')
   check('the page says what a person can do', /Look/.test(await text('#acts')), await text('#acts, #rooms'))
 
@@ -310,10 +325,7 @@ try {
   await page.keyboard.press('Escape')
   await play(1000)
 
-  // Look. The clock runs as it does for a person, so that the speed of the world is the real one.
-  await page.clock.resume()
-  await run('app.clock.samples = []')
-  await wait(20_000)
+  // Look.
   await page.click('#act-look')
   await wait(3000)
   await reads()
