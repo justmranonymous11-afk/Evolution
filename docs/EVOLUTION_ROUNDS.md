@@ -112,8 +112,26 @@ evidence unless it says so.
   and the queue is empty. Yet the sea is by then better for light than at tick 80,000 (the bodies of tick 80,000 would earn 11.5 % more in it). What
   changed is the life: bodies lighter than sea water were 37 of 8,192 at tick 80,000, 2,758 of 6,076 at 160,000, 3,850 of 7,229 at 200,000 and 5,608 of
   7,948 at 250,000. So at the normal rate too floating bodies take over, only later. The season starts the fall; that they are the reason it does not
-  come back is likely but not tested here. `v_ratio` at 250,000 is 0.00 and nothing was eaten.
-- **Limits.** Short windows, one pair each, two seeds. Tables: `scratch/evo_tools/notes/mass_halving.md`.
+  come back is likely; the test is below. `v_ratio` at 250,000 is 0.00 and nothing was eaten.
+- **Tested the same day: floating bodies hold the mass down.** The normal world from tick 200,000 for 32,768 ticks, three times: untouched; all 3,439
+  floating bodies and their spores ended, and new ones ended every 256 ticks; and as many bodies and spores drawn at random ended once.
+
+| at tick 232,768 | untouched (232,448) | without floating bodies | same number at random |
+|---|---|---|---|
+| bodies | 8,008 | 8,192 | 7,965 |
+| of them floating | not sampled | 10 | 5,157 |
+| living carbon, umol | 244,665 | 1,052,585 | 242,869 |
+| of it above what a body needs to divide | not sampled | 701,455 | 0 |
+| births refused in 256 ticks | not sampled | 121,984 | 0 |
+| light fixed over the whole run, umol | not sampled | 24,224,700 | 21,798,505 |
+| could bite, mean of the second half | not sampled | 64 | 48 |
+| eaten | 0 | 0 | 0 |
+
+  Random loss changes nothing that lasts. Without floating bodies the world is full after at most 256 ticks and in 120 of 128 samples (lowest 7,664 bodies).
+  **Do not read this as four times the life:** light brings in 11 % more, and two thirds of the carbon is the same queue of heavy bodies that may not divide.
+  Outside the queue it is 351,130 against 242,869, 45 % more. Still nothing was eaten, so floating bodies are not what keeps hunters away in this world.
+- **Limits.** Short windows, one pair each, two seeds; the last test is one seed, and its first arm went on losing bodies (3,552 more) while the random arm
+  lost them once. Tables: `scratch/evo_tools/notes/mass_halving.md`.
 
 ## 5. Is fat too cheap? (brief 5.6), 2026-12-25
 - **Question.** Does floating on fat cost less in the model than in real organisms, by more than a factor of two?
@@ -160,9 +178,6 @@ evidence unless it says so.
 - **Limits.** One seed, one run in each arm.
 
 ## Running since 2026-12-25, do not repeat
-On the cloud machine: the normal world of seed 20261221 from tick 200,000 without its floating bodies, with a twin that loses as many bodies drawn at
-random (closes entry 4).
-
-Also here since 14:08 UTC: brief 5.3 (design, switch and filter; its long runs follow only if the filter passes).
+On the cloud machine since 14:08 UTC: brief 5.3 (design, switch and filter; its long runs follow only if the filter passes).
 
 Free for another computer: brief 5.2 with seed 20261224 (both rates, to tick 80,000).

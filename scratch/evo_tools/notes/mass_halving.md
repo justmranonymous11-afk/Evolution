@@ -234,3 +234,22 @@ Matched runs from `keep/e52_s21_40000.gnsz` (fast arm, before the fall, 385 floa
 2. Do not add a "settled climate". Choose between: (a) a heritable temperature optimum with an honest cost, (b) yearly mean sun for the climate of evolution runs, as a new profile. My copy gives a steady light-use factor of 0.71 for (b), against 0.43 to 0.60 now. Both change the physics, so the owner decides. Compare runs only at the same tick.
 3. For hunting the floaters matter more than the mass. READ IN CODE: a body made of fat pays at most 500 uJ more than the basic 54,000 (`sim-life/src/lib.rs:22879`, `:901`), so floating is almost free. Check that cost against real cells (fat costs more to build). Correct it only if physics says so, not because it helps swimmers.
 4. Held climate kept the mass but not the hunters (`p090_clim`). So hunting still has to pay by itself. That stays the first problem.
+
+### 6. Floaters removed from the normal world at tick 200,000 (2026-12-25)
+
+Seed 20261221, rate 0.05, 32,768 ticks, `crash flow` with `nofloat purge` (3,439 bodies and 3,543 spores at once, then 3,552 more bodies over 128 purges) and
+with `randkill` (3,439 bodies and 3,543 spores at random, once). Every 256 ticks one sample. `store` is the carbon above what a body needs to divide.
+
+| tick | no floaters: live | store | light fixed / 256 | random: live | floaters | light fixed / 256 |
+|---|---|---|---|---|---|---|
+| 200,256 | 180,116 | 0 | 156,343 | 181,607 | 2,534 | 152,391 |
+| 204,096 | 276,939 | 7,235 | 181,925 | 223,556 | 4,210 | 162,026 |
+| 208,192 | 380,909 | 76,953 | 186,853 | 221,107 | 4,166 | 160,414 |
+| 212,288 | 457,127 | 137,235 | 186,693 | 220,485 | 4,164 | 160,804 |
+| 216,384 | 664,112 | 321,855 | 193,525 | 239,541 | 4,644 | 176,681 |
+| 220,480 | 876,717 | 529,145 | 193,742 | 233,872 | 4,871 | 173,845 |
+| 224,576 | 863,885 | 526,969 | 184,474 | 233,208 | 4,803 | 173,603 |
+| 228,672 | 885,959 | 541,469 | 193,529 | 232,150 | 4,858 | 173,956 |
+| 232,768 | 1,052,585 | 701,455 | 197,161 | 242,869 | 5,157 | 184,213 |
+
+The world without floaters was still storing carbon at the end, so its last value is not a level.
