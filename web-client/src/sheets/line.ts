@@ -9,6 +9,7 @@ import { short, svg } from '../draw/svg'
 import { tableOf } from '../draw/table'
 import { make } from '../hud/dom'
 import type { Answer } from '../net/contract'
+import { marks } from '../net/people'
 import { FOR_GOOD, type Got, type Records, records } from '../net/records'
 import { figure } from './figure'
 import { type CameraLock, CUTS_PER_S, type Host, type Sheet, type SheetName, type Stop, storedLabel, type WorldRef } from './host'
@@ -279,6 +280,8 @@ class LineView {
       return
     }
     this.pages.push(got.value)
+    // "Since you were last here" may say what became of it.
+    if (from === 0 && this.host.mayStore) marks.add(got.value.world_key, this.id, 'followed')
     const line = joined(this.pages)
     const { back } = this
     this.line = line

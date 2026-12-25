@@ -4,28 +4,89 @@ import { roundRange } from '../../../src/draw/scale'
 import { type Answer, parse } from '../../../src/net/contract'
 import { fateLines } from '../../../src/sheets/fate'
 import { figure } from '../../../src/sheets/figure'
-import type { SheetArguments, WorldRef } from '../../../src/sheets/host'
+import type { Arrival, SheetArguments, WorldRef } from '../../../src/sheets/host'
 import { sheets, start } from '../../../src/sheets/index'
 import { sentence } from '../../../src/sheets/words'
 import { fakeHost } from './host'
-import { example, headOf, history, long, type Reply, type Route, serve } from './server'
+import { asked, changed, example, headOf, history, long, manySpecimens, NOT_HERE, type Reply, type Route, serve } from './server'
 
 const query = new URLSearchParams(location.search)
 const at = (prefix: string, reply: Reply): Route => (path) => path.startsWith(prefix) ? reply : null
+/** Only for what the page sends. */
+const post = (prefix: string, reply: Reply | ((body: Record<string, unknown>) => Reply)): Route => (path, _, a) =>
+  a.method === 'POST' && path.startsWith(prefix) ? typeof reply === 'function' ? reply(a.body ?? {}) : reply : null
 const about = at('api/about', example('about.server'))
 
 interface Case {
   name: string
-  sheet: 'line' | 'method' | 'chart' | 'fate'
+  sheet: 'line' | 'method' | 'chart' | 'fate' | 'watch' | 'keep' | 'collection' | 'log' | 'question'
   world: string
   tick: number
   id?: number
   routes: Route[]
+  speed?: number
+  arrives?: Arrival[]
+  /** Where this browser was last: world key, tick, and hours ago. */
+  before?: [key: string, tick: number, hours: number]
+  kept?: number[]
 }
 const Z = headOf('line_from_zero')
 const C = headOf('line_continued')
 const KEY_C = '211fa1650a6f6237'
+const answered = (body: Record<string, unknown>): Reply => example({
+  moved_by_itself: 'watch.answered', water_carried_it: 'watch.answered_agree', died: 'watch.died', not_finished: 'watch.not_finished',
+}[body.answer as string] ?? 'watch.answered_agree')
+const peopleLog: Route[] = [
+  post('api/watches', example('watch.opened')), post('api/watch/', answered), post('api/notes', example('note.waiting')), post('api/looks', example('look.stored')),
+  post('api/specimens', example('keep.kept')), post('api/mine/delete_words', example('mine.deleted_words')),
+  at('api/watches/', example('watches.none_moved')), at('api/looks/', example('looks.all')), at('api/specimens', example('collection.two')),
+  at('api/log/check', example('log_check.holds')), at('api/log', example('log.newest')), at('api/mine', example('mine.export')),
+]
+const look = (name: string, more: Partial<Case> = {}): Case => ({ name, sheet: 'watch', world: KEY_C, tick: 40960, speed: 13, routes: peopleLog, ...more })
+const keeping = (name: string, routes: Route[] = []): Case => ({ name, sheet: 'keep', world: KEY_C, tick: 40960, id: 88871, routes: [...routes, ...peopleLog] })
+const wall = (name: string, routes: Route[] = []): Case => ({ name, sheet: 'collection', world: KEY_C, tick: 40960, routes: [...routes, ...peopleLog] })
+const logs = (name: string, routes: Route[] = [], more: Partial<Case> = {}): Case => ({ name, sheet: 'log', world: KEY_C, tick: 40960, routes: [...routes, ...peopleLog], ...more })
+const asks = (name: string, reply: Reply, more: Route[] = []): Case => ({ name, sheet: 'question', world: KEY_C, tick: 100352, routes: [...more, at('api/question/', reply), at('api/test/', example('test.paths')), at('api/watches/', example('watches.none_moved'))] })
+const sinceRoute = (name: string): Route => at('api/since/', example(name))
 const cases: Case[] = [
+  look('watch'),
+  look('watch-died', { routes: [at('api/fate/', changed('fate.dead', () => ({ death: { tick: 41056, cause: 'senescence' } }))), ...peopleLog] }),
+  look('watch-paused', { speed: 0 }),
+  look('watch-old-server', { routes: [at('api/organisms/', example('organisms.place'))] }),
+  look('watch-log-stops', { routes: [post('api/watches', example('watch.refused_log_offline')), at('api/organisms/', example('organisms.place')), ...peopleLog] }),
+  look('watch-answer-lost', { routes: [post('api/watch/', example('watch.refused_log_offline')), ...peopleLog] }),
+  look('watch-limit', { routes: [post('api/watches', example('watch.refused_limit_watches')), ...peopleLog] }),
+  look('watch-nobody', { routes: [post('api/watches', example('watch.refused_nobody_awake')), ...peopleLog] }),
+  look('watch-gone', { arrives: ['gone', 'arrived'] }),
+  look('watch-interrupted', { arrives: ['interrupted', 'arrived'] }),
+  keeping('keep'),
+  keeping('keep-dead', [at('api/fate/', example('fate.dead'))]),
+  keeping('keep-too-late', [post('api/specimens', example('keep.refused_died_before_keep'))]),
+  keeping('keep-genes', [post('api/specimens', example('keep.refused_genes_do_not_match'))]),
+  keeping('keep-already', [post('api/specimens', example('keep.refused_already_kept'))]),
+  keeping('keep-limit', [post('api/specimens', example('keep.refused_limit_specimens'))]),
+  keeping('keep-busy', [post('api/specimens', example('watch.refused_log_busy'))]),
+  keeping('keep-old-server', [at('api/', NOT_HERE)]),
+  wall('collection'), wall('collection-others', [at('api/specimens', example('collection.others_see'))]),
+  wall('collection-many', [at('api/specimens', manySpecimens())]),
+  wall('collection-empty', [at('api/specimens', example('collection.empty'))]), wall('collection-offline', [at('api/specimens', 'offline')]),
+  logs('log', [sinceRoute('since.continued')], { before: [KEY_C, 40000, 5] }),
+  logs('log-since-founders', [sinceRoute('since.from_zero')], { world: Z.key, tick: 9000, before: [Z.key, 8192, 26], kept: [2442, 91, 201] }),
+  logs('log-little', [sinceRoute('since.little_changed')], { before: [KEY_C, 40800, 1], kept: [88871] }),
+  logs('log-long-away', [at('api/since/', changed('since.from_zero', (s) => ({ from_tick: 2048, then: { ...s['then'] as object, total: 1240, row_tick: 2048 }, born: 6043, died: 3000, causes: [{ cause: 'atp_starvation', count: 2100 }, { cause: 'senescence', count: 900 }], survivors: { left: 41, lines: (s['survivors'] as { lines: object[] }).lines.slice(0, 41) } })))], { world: Z.key, tick: 9000, before: [Z.key, 2048, 300] }),
+  logs('log-restarted', [sinceRoute('since.refused_world_restarted')], { before: [Z.key, 9000, 30], kept: [5] }),
+  logs('log-first-visit'),
+  logs('log-broken', [at('api/log/check', example('log_check.broken'))]),
+  logs('log-empty', [at('api/log', example('log.empty'))]),
+  logs('log-offline', [at('api/log', example('log.refused_offline'))]),
+  logs('log-old-server', [at('api/', NOT_HERE)], { before: [KEY_C, 40000, 5] }),
+  asks('question', example('question.tested')),
+  asks('question-not-tested', example('question.not_tested_yet')),
+  asks('question-nobody-fits', example('question.nobody_fits')),
+  asks('question-no-tests', example('question.no_tests')),
+  asks('question-passed', example('question.passed')),
+  asks('question-prepared', example('question.prepared')),
+  asks('question-old-server', NOT_HERE, [at('api/', NOT_HERE)]),
   { name: 'line-founder', sheet: 'line', world: Z.key, tick: Z.tick, id: Z.id, routes: [history('line_from_zero')] },
   { name: 'line-cut', sheet: 'line', world: C.key, tick: C.tick, id: C.id, routes: [history('line_continued')] },
   { name: 'line-pages', sheet: 'line', world: C.key, tick: C.tick, id: C.id, routes: [history('line_continued', { page: 5 })] },
@@ -52,9 +113,18 @@ if (query.get('case') !== 'live') serve([...chosen.routes, about], Number(query.
 const world: WorldRef = query.get('case') === 'live'
   ? { id: 0, key: null, name: 'canonical', kind: 'main' }
   : { id: 0, key: chosen.world, name: 'canonical', kind: 'main' }
-const { host, frame, cuts } = fakeHost({
+if (chosen.before) {
+  const [key, tick, hours] = chosen.before
+  const last = { world_key: key, tick, utc: new Date(Date.now() - hours * 3_600_000).toISOString() }
+  localStorage.setItem('genesis.visit', JSON.stringify({ last, from: null }))
+  localStorage.setItem('genesis.marked', JSON.stringify((chosen.kept ?? []).map((id) => ({ world_key: key, id, mark: 'kept' }))))
+}
+const fake = fakeHost({
+  speed: Number(query.get('speed') ?? chosen.speed ?? 13), arrives: chosen.arrives ?? ['arrived'],
+  places: [{ cell: 1855, living: 61, depth_m: 4 }, { cell: 951, living: 40, depth_m: 6 }],
   world, tick: chosen.tick, drawn: !query.has('flat'), still: query.has('still') || matchMedia('(prefers-reduced-motion: reduce)').matches,
 }, sheets)
+const { host, frame, cuts } = fake
 start(host)
 
 const find = (id: string): HTMLElement => document.getElementById(id) as HTMLElement
@@ -70,6 +140,11 @@ const opener = (text: string, open: () => void): void => {
 }
 const line: SheetArguments['line'] = { id: Number(query.get('id') ?? chosen.id ?? 112915) }
 if (chosen.sheet === 'line') opener('Follow its line back', () => host.open('line', line))
+else if (chosen.sheet === 'watch') opener('Look', () => host.open('watch', null))
+else if (chosen.sheet === 'keep') opener('Keep', () => host.open('keep', { id: chosen.id ?? 0 }))
+else if (chosen.sheet === 'collection') opener('The collection', () => host.open('collection', query.has('number') ? { number: Number(query.get('number')) } : null))
+else if (chosen.sheet === 'log') opener('Log', () => host.open('log', query.has('seq') ? { seq: Number(query.get('seq')) } : null))
+else if (chosen.sheet === 'question') opener('Question', () => host.open('question', query.has('test') ? { test: query.get('test') as string } : null))
 else if (chosen.sheet === 'method') {
   const own = chosen.name === 'method-no-check'
   const p = document.createElement('p')
@@ -117,4 +192,4 @@ find('cases').append(...cases.map((c) => {
   if (c === chosen) a.setAttribute('aria-current', 'page')
   return a
 }))
-Object.assign(window, { sheetsTest: { host, frame, cuts } })
+Object.assign(window, { sheetsTest: { host, frame, cuts, asked, fake } })

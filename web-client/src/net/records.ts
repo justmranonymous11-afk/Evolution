@@ -49,17 +49,39 @@ interface Kept {
   stop: AbortController
 }
 
-export type Fetch = (url: string, options: { signal: AbortSignal }) => Promise<Response>
+export type Fetch = (url: string, options: RequestInit & { signal: AbortSignal }) => Promise<Response>
+export type Headers = Record<string, string>
+
+/** Asks once. Never rejects: whatever happens comes back as a `Got`. */
+export async function ask(send: Fetch, url: string, address: Address, path: string, options: RequestInit & { signal: AbortSignal }): Promise<Got<unknown>> {
+  const patience = new AbortController()
+  const timer = setTimeout(() => patience.abort(), PATIENCE_MS)
+  try {
+    const r = await send(url, { ...options, signal: AbortSignal.any([options.signal, patience.signal]) })
+    const body = await r.text()
+    if (r.ok) return readAnswer(address, path, body)
+    const refusal = readRefusal(body)
+    if (refusal && refusal.text_key !== 'unknown_address') return { state: 'refused', refusal }
+    return r.status === 404 || r.status === 405 ? { state: 'absent' } : { state: 'offline' }
+  } catch {
+    return { state: 'offline' }
+  } finally {
+    clearTimeout(timer)
+  }
+}
 
 export class Records {
   private readonly kept = new Map<string, Kept>()
   private readonly fetch: Fetch
   private readonly now: () => number
   private readonly base: string
+  private readonly headers: (() => Headers) | undefined
 
-  constructor(options: { fetch?: Fetch; now?: () => number; base?: string } = {}) {
+  /** `headers` go with every request, for addresses whose answer depends on who asks. */
+  constructor(options: { fetch?: Fetch; now?: () => number; base?: string; headers?: () => Headers } = {}) {
     this.fetch = options.fetch ?? ((url, o) => fetch(url, o))
     this.now = options.now ?? (() => performance.now())
+    this.headers = options.headers
     this.base = options.base ?? (typeof location === 'undefined' ? 'http://localhost/' : location.href)
   }
 
@@ -114,7 +136,7 @@ export class Records {
   private start(address: Address, path: string): Kept {
     const stop = new AbortController()
     const kept: Kept = { at: this.now(), settled: false, waiting: 0, stop, answer: Promise.resolve({ state: 'offline' }) }
-    kept.answer = this.ask(address, path, stop.signal).then((got) => {
+    kept.answer = ask(this.fetch, new URL(path, this.base).href, address, path, { signal: stop.signal, ...(this.headers ? { headers: this.headers() } : {}) }).then((got) => {
       kept.settled = true
       kept.at = this.now()
       // A failure is not kept: the next one who asks tries again.
@@ -122,23 +144,6 @@ export class Records {
       return got
     })
     return kept
-  }
-
-  private async ask(address: Address, path: string, signal: AbortSignal): Promise<Got<unknown>> {
-    const patience = new AbortController()
-    const timer = setTimeout(() => patience.abort(), PATIENCE_MS)
-    try {
-      const r = await this.fetch(new URL(path, this.base).href, { signal: AbortSignal.any([signal, patience.signal]) })
-      const body = await r.text()
-      if (r.ok) return readAnswer(address, path, body)
-      const refusal = readRefusal(body)
-      if (refusal && refusal.text_key !== 'unknown_address') return { state: 'refused', refusal }
-      return r.status === 404 ? { state: 'absent' } : { state: 'offline' }
-    } catch {
-      return { state: 'offline' }
-    } finally {
-      clearTimeout(timer)
-    }
   }
 
   private trim(): void {

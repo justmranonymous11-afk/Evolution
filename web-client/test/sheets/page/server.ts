@@ -2,8 +2,19 @@
 import type { Step } from '../../../src/sheets/line_model'
 
 export type Reply = { status: number; answer: unknown } | 'offline' | 'never'
+export interface Asked {
+  method: string
+  path: string
+  query: URLSearchParams
+  body: Record<string, unknown> | null
+  /** The browser's key, when it was sent. */
+  key: string | null
+  keepalive: boolean
+}
 /** Gives the answer of an address, or null when it is not its business. */
-export type Route = (path: string, query: URLSearchParams) => Reply | null
+export type Route = (path: string, query: URLSearchParams, asked: Asked) => Reply | null
+/** Every request that was made, for the script. */
+export const asked: Asked[] = []
 
 const examples = import.meta.glob<{ answer: unknown; _fixture: { status: number } }>('../../fixtures/observatory/*.json', { eager: true, import: 'default' })
 interface Lines {
@@ -19,7 +30,26 @@ export function example(name: string): Reply {
   return { status: f._fixture.status, answer: f.answer }
 }
 
-const NOT_HERE: Reply = { status: 404, answer: { error: { code: 'not_found', text_key: 'unknown_address', text: 'There is nothing at this address.', values: {} } } }
+/** An example with something changed, which the case must say. */
+export function changed(name: string, change: (answer: Record<string, never>) => object): Reply {
+  const e = example(name)
+  return typeof e === 'string' ? e : { status: e.status, answer: { ...e.answer as object, ...change(e.answer as Record<string, never>) } }
+}
+
+/** All bodies of the exported lines, as if a person had kept them: MADE UP as a collection, real as bodies. */
+export function manySpecimens(): Reply {
+  const two = (example('collection.two') as { answer: { items: Record<string, unknown>[] } }).answer.items
+  const bodies = Object.values(histories).flatMap((h) => Object.values(h.portraits)) as { body: { parts: unknown[] } | null; id: number; tick: number; pigment_nm: number; cell: number; generation: number; genome_hash: string }[]
+  const items = bodies.filter((b) => b.body).map((b, i) => ({
+    ...two[0], number: 100 - i, seq: 900 - i, organism: b.id, tick: b.tick, cell: b.cell, generation: b.generation, genome_hash: b.genome_hash,
+    pigment_nm: b.pigment_nm, body: b.body, digest: `${i.toString(16).padStart(4, '0')}${'0'.repeat(60)}`, world_runs: i % 5 !== 4,
+    status: i % 4 === 1 ? { state: 'dead', living: 0, dormant: 0, at_tick: 98304, line_ended: true } : { state: 'dead', living: 3 * i + 1, dormant: 7, at_tick: 98304, line_ended: false },
+    words: i % 3 === 0 ? { state: 'shown', name: ['Long one', 'The comb', 'Bent twice'][(i / 3) % 3], text: i % 2 === 0 ? 'It held on to the same stone the whole time.' : null, signed: i % 2 === 0 ? 'Mira' : null } : two[0].words,
+  }))
+  return { status: 200, answer: { total: items.length, items: [...items, ...two].slice(0, 24), next_before: null } }
+}
+
+export const NOT_HERE: Reply = { status: 404, answer: { error: { code: 'not_found', text_key: 'unknown_address', text: 'There is nothing at this address.', values: {} } } }
 
 /** Steps from `from_step` on, in pages as the server gives them. */
 function paged(line: Lines['lines'][string], query: URLSearchParams, page: number): Reply {
@@ -100,8 +130,13 @@ export function serve(routes: Route[], wait: number): void {
   globalThis.fetch = async (input, options) => {
     const url = new URL(input instanceof Request ? input.url : String(input), location.href)
     const path = url.pathname.slice(url.pathname.indexOf('/api/') + 1)
+    const one: Asked = {
+      method: options?.method ?? 'GET', path, query: url.searchParams, body: typeof options?.body === 'string' ? JSON.parse(options.body) : null,
+      key: new Headers(options?.headers).get('X-Genesis-Key'), keepalive: options?.keepalive === true,
+    }
+    asked.push(one)
     await new Promise((resolve) => setTimeout(resolve, wait))
-    const reply = routes.map((r) => r(path, url.searchParams)).find((r) => r !== null) ?? NOT_HERE
+    const reply = routes.map((r) => r(path, url.searchParams, one)).find((r) => r !== null) ?? NOT_HERE
     if (reply === 'offline') throw new TypeError('no connection')
     if (reply === 'never') {
       return new Promise((_, reject) => options?.signal?.addEventListener('abort', () => reject(new DOMException('ended', 'AbortError'))))

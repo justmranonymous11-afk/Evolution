@@ -2,7 +2,7 @@
 import { type Portrait, portrait } from '../../../src/draw/portrait'
 import { SheetFrame } from '../../../src/sheets/frame'
 import {
-  figureOf, type Host, reading, type Sheets, type StoredBody, type WorldRef,
+  type Arrival, figureOf, type Host, type Link, type Nearby, type PlaceNow, reading, type Selected, type Sheets, type StoredBody, type WorldRef,
 } from '../../../src/sheets/host'
 
 const find = (selector: string): HTMLElement => document.querySelector<HTMLElement>(selector) as HTMLElement
@@ -13,12 +13,36 @@ export interface FakeOptions {
   /** Whether the planet is drawn, and so whether the camera can hold a body. */
   drawn: boolean
   still: boolean
+  /** Ticks a second; 0: paused. */
+  speed: number
+  arrives: Arrival[]
+  places?: PlaceNow[]
 }
 
 /** The width of the flat picture in millimetres, always the same, as the camera does not move. */
 const PICTURE_MM = 150
 
-export function fakeHost(o: FakeOptions, sheets: Sheets): { host: Host; frame: SheetFrame; cuts: { tick: number; at: number }[] } {
+export interface Fake {
+  host: Host
+  frame: SheetFrame
+  cuts: { tick: number; at: number }[]
+  /** Everything the sheets asked of the picture. */
+  did: string[]
+  world: ReturnType<typeof reading<WorldRef | null>>
+  near: ReturnType<typeof reading<Nearby | null>>
+}
+
+export function fakeHost(o: FakeOptions, sheets: Sheets): Fake {
+  const did: string[] = []
+  const world = reading(o.world)
+  const near = reading<Nearby | null>(null)
+  const tick = reading(o.tick)
+  const paused = o.speed === 0
+  const link = reading<Link>({ live: true, text: paused ? `The world is paused at tick ${o.tick.toLocaleString('en')}` : `Live, ${o.speed} ticks/s`, behind_ticks: 0, paused })
+  // The world goes on by itself, eight times a second as the picture shows it.
+  let exact = o.tick
+  if (!paused) setInterval(() => { tick.set(Math.floor(exact += o.speed / 8)) }, 125)
+  const ways = [...o.arrives]
   const listeners: ((key: string, down: boolean) => boolean)[] = []
   const cuts: { tick: number; at: number }[] = []
   const picture = find('#picture')
@@ -41,20 +65,23 @@ export function fakeHost(o: FakeOptions, sheets: Sheets): { host: Host; frame: S
   }
   const nothing = (): void => {}
   const host: Host = {
-    world: reading(o.world),
+    world,
     scale: reading(null),
-    tick: reading(o.tick),
-    speed: reading<number | null>(13),
-    link: reading({ live: true, text: 'Live, 13 ticks/s', behind_ticks: 0, paused: false }),
-    selected: reading(null),
-    near: reading(null),
-    places: reading(null),
+    tick,
+    speed: reading<number | null>(o.speed),
+    link,
+    selected: reading<Selected | null>(null),
+    near,
+    places: reading(o.places ?? null),
     reducedMotion: reading(o.still),
-    mayStore: false,
+    mayStore: true,
     picture: {
-      tick: reading(o.tick),
+      tick,
       drawn: o.drawn,
-      follow: () => nothing,
+      follow: (id) => {
+        did.push(`follow ${id}`)
+        return () => { did.push('let go') }
+      },
       lock: () => {
         if (!o.drawn) return null
         picture.hidden = false
@@ -65,9 +92,20 @@ export function fakeHost(o: FakeOptions, sheets: Sheets): { host: Host; frame: S
       compare: () => null,
       held: reading(null),
       play: () => null,
-      hideReadings: () => nothing,
+      hideReadings: () => {
+        did.push('hide')
+        document.body.classList.add('quiet-picture')
+        return () => {
+          did.push('show')
+          document.body.classList.remove('quiet-picture')
+        }
+      },
     },
-    go: async () => 'arrived',
+    go: async (target) => {
+      did.push(`go ${JSON.stringify(target)}`)
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      return ways.length > 1 ? ways.shift() as Arrival : ways[0]
+    },
     select: nothing,
     open: (name, argument) => frame.open(name, argument),
     close: () => frame.close(),
@@ -81,7 +119,7 @@ export function fakeHost(o: FakeOptions, sheets: Sheets): { host: Host; frame: S
   }
   const frame = new SheetFrame(host, sheets, find('#sheets'), find('#openers button'))
   const key = (e: KeyboardEvent): void => {
-    if (e.target instanceof HTMLElement && e.target.matches('input, textarea')) return
+    if (e.target instanceof HTMLElement && e.target.matches('input, textarea') && e.key !== 'Escape') return
     for (const run of [...listeners].reverse()) if (run(e.key, e.type === 'keydown')) { e.preventDefault(); return }
   }
   addEventListener('keydown', key)
@@ -91,5 +129,5 @@ export function fakeHost(o: FakeOptions, sheets: Sheets): { host: Host; frame: S
     const argument = number && figureOf(number.dataset)
     if (argument) host.open('method', argument)
   })
-  return { host, frame, cuts }
+  return { host, frame, cuts, did, world, near }
 }
