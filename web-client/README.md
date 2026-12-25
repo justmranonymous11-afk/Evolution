@@ -79,7 +79,7 @@ key that ends the move, five stills with reduced motion, and a world in which no
 works the page with a real mouse (drag, wheel from the planet to the sea bed, click on an organism and on a
 place, the switches) and with the keyboard alone (every control has a name, a ring and 24 px, focus
 goes into a sheet and comes back), and looks for blocks that cover each other at 1280x720, 1920x1080,
-3840x2160 and with text at 200 %. `--parts opening,keys` runs some of it, `--out` leaves pictures.
+3840x2160 and with text at 200 %. `--parts opening,keys` runs some of it, `--plain` spares a slow machine the fine texture, `--out` leaves pictures.
 Some parts answer addresses from `test/fixtures`; they test the page and show no world.
 
 ## Layout

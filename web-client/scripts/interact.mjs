@@ -1,9 +1,10 @@
 // Works a running observatory with a real mouse and keyboard and fails if it does not answer as it should.
 //
-//   node scripts/interact.mjs [--url http://127.0.0.1:4173] [--world 0] [--size 1280x720] [--pixels 0.4]
+//   node scripts/interact.mjs [--url http://127.0.0.1:4173] [--world 0] [--size 1280x720] [--pixels 0.4] [--plain]
 //                             [--parts opening,sources,skip,still,empty,mouse,keys,layout] [--out <folder>] [--timeout 600]
 //
 // --pixels is the resolution of the picture only: a software rasteriser needs seconds for a full one.
+// --plain works the mouse without the fine texture, which costs a busy machine 20 s at every turn of the wheel.
 // The parts about the first minute move the clock of the page by hand, so they say the same on a busy machine.
 // With --out they leave pictures there: the first minute as it is on this server.
 import { mkdirSync, readFileSync } from 'node:fs'
@@ -18,6 +19,7 @@ const { values } = parseArgs({
     world: { type: 'string', default: '0' },
     size: { type: 'string', default: '1280x720' },
     pixels: { type: 'string', default: '0.4' },
+    plain: { type: 'boolean', default: false },
     parts: { type: 'string', default: 'opening,sources,skip,still,empty,mouse,keys,layout' },
     out: { type: 'string', default: '' },
     timeout: { type: 'string', default: '600' },
@@ -324,7 +326,7 @@ async function nobody() {
 
 async function mouse() {
   await fresh()
-  await open(`pixels=${values.pixels}`)
+  await open(`pixels=${values.pixels}${values.plain ? '&texture=0' : ''}`)
   const start = await view()
   check('a later visit starts with the whole planet', start.distance > 200, `${start.distance.toFixed(0)} m away`)
 
@@ -424,6 +426,8 @@ async function mouse() {
   await run('app.visit(arg, true)', place.cell)
   await settle()
   const plain = await look()
+  // The interface has gone to rest meanwhile; a hand on the mouse brings it back.
+  await page.mouse.move(width / 2, height / 2 + 5)
   await page.click('[data-room="help"]')
   const lampBefore = await page.getAttribute('#toggle-lamp', 'aria-pressed')
   await page.click('#toggle-lamp')
@@ -436,6 +440,7 @@ async function mouse() {
   await open(`pixels=${values.pixels}&texture=0`)
   const bare = await look()
   check('texture=0 draws the planet', bare.mean > 10 && bare.white < 0.5, `mean ${bare.mean.toFixed(0)}`)
+  await page.mouse.move(width / 2, height / 2)
   await page.click('[data-room="help"]')
   check('texture=0 shows on its switch', await page.getAttribute('#toggle-texture', 'aria-pressed') === 'false')
 }
