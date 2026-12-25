@@ -164,6 +164,21 @@ const begin = async (options = `pixels=${COARSE}&texture=0`, cells = true) => {
   await slowly('opening.marks.shown', 20)
   return before
 }
+/** The tick of the world as the server says it, past the page and its clock. */
+const serverTick = async () => (await (await fetch(`${values.url}/api/health`)).json()).worlds.find(([id]) => String(id) === String(values.world))[2]
+/**
+ * Lets the clock of the page run like the real one, and the page measure the speed of the world anew. While the clock is
+ * held the world seems many times faster than it is, so no picture that shows the speed may be taken before this.
+ */
+const realTime = async () => {
+  await page.clock.resume()
+  await run('app.clock.samples = []')
+  const [from, t] = [await serverTick(), Date.now()]
+  await wait(30_000)
+  const says = await run('return app.clock.ticksPerSecond')
+  const is = (await serverTick() - from) / ((Date.now() - t) / 1000)
+  check('the speed on the page is the speed of the server', says !== null && says < 2 * is + 0.2 && says > is / 2 - 0.2, `${says?.toFixed(1)} and ${is.toFixed(1)} ticks/s`)
+}
 /** When each sentence appeared, in milliseconds after `mark`. */
 const times = (frames, mark) => {
   const said = []
@@ -274,6 +289,7 @@ async function withoutSources() {
   check('beside the body only what has a source is said', told.every(([, s]) => /^(Organism |It lives |It has been alive |The first one died on the way down|It is night here|It died at tick )/.test(s)), told.map(([, s]) => s).join(' | '))
   await play(2000, 250)
   check('and the controls come', (await seen()).words.includes('World'))
+  await realTime()
   await shoot('9-page')
 
   await fresh()
