@@ -133,7 +133,7 @@ export class Hud {
     this.hoverLabel.style.transform = `translate(${Math.round(x + 16)}px, ${Math.round(y + 14)}px)`
   }
 
-  /** Ring around the selected body, sized to it; hidden once the body fills the picture. */
+  /** Ring around the body that the card or the sentence is about, sized to it; hidden once the body fills the picture. */
   setMark(mark: { x: number; y: number; radius: number } | null, heightPx: number): void {
     if (!mark || mark.radius > 0.2 * heightPx) {
       if (this.marks.firstChild) this.marks.replaceChildren()

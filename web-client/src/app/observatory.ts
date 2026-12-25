@@ -109,6 +109,8 @@ export class Observatory {
   scenes: CellCensus[] = []
   nav: Navigator | null = null
   selected: bigint | null = null
+  /** The body that the words on the picture speak of. It has the ring while the camera follows it. */
+  meant: bigint | null = null
   /** Pictures drawn since the page opened. */
   frames = 0
   /** Milliseconds of `performance.now()` at which the first picture was shown. */
@@ -1083,9 +1085,10 @@ export class Observatory {
 
   private mark(view: View): void {
     const h = this.canvas.clientHeight
-    const { selected, frame } = this
-    const point = selected === null || this.hud.card.gone ? null : this.centreOf(selected)
-    const c = selected === null ? null : this.find(selected)
+    const { selected, meant, frame } = this
+    const id = selected === null ? (meant === this.followed ? meant : null) : this.hud.card.gone ? null : selected
+    const point = id === null ? null : this.centreOf(id)
+    const c = id === null ? null : this.find(id)
     if (!point || !c || !frame || this.stage) {
       this.hud.setMark(null, h)
       return

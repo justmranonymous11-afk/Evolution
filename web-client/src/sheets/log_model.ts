@@ -86,11 +86,11 @@ export function entryWords(e: Entry): string {
   switch (e.kind) {
     case 'lot': {
       const { day_utc, ended } = e.data
-      const begun = `The draws of ${dateOf(day_utc)} follow from a new secret. This entry has its hash.`
+      const begun = `On ${dateOf(day_utc)} the bodies for watches are drawn with a new secret. This entry has its hash.`
       if (ended === null) return begun
       return `${begun} ${ended.secret === null
-        ? `The secret of ${dateOf(ended.day_utc)} was lost, so nobody can check the draws of that day.`
-        : `The secret of ${dateOf(ended.day_utc)} is out: anybody can now check the draws of that day.`}`
+        ? `The secret of ${dateOf(ended.day_utc)} was lost, so nobody can check which bodies were drawn that day.`
+        : `The secret of ${dateOf(ended.day_utc)} is out: anybody can now check which bodies were drawn that day.`}`
     }
     case 'look': return 'A place was looked at.'
     case 'watch': {

@@ -23,7 +23,7 @@ export function planetSize(radiusM: number): string {
 }
 
 export const foundersLine = (founders: number | null): string | null => founders === null
-  ? null : `People wrote this planet's physics and placed ${some(founders, 'single cell', 'single cells')}. Nobody has designed a body since.`
+  ? null : `People wrote this planet’s physics and placed ${some(founders, 'single cell', 'single cells')}. Nobody has designed a body since.`
 
 export interface Held {
   tick: number

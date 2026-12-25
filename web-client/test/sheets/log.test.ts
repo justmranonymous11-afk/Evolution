@@ -48,10 +48,10 @@ describe('the entries of the log', () => {
   it('say of a secret of the day whether its draws can be checked', () => {
     const [next, first] = (lots.answer as unknown as LogPage).entries
     const words = (e: Entry): string => entryWords(e).replaceAll('\u00a0', ' ')
-    expect(words(first)).toBe('The draws of 25 December 2026 follow from a new secret. This entry has its hash.')
-    expect(words(next)).toMatch(/ The secret of 25 December 2026 is out: anybody can now check the draws of that day\.$/)
+    expect(words(first)).toBe('On 25 December 2026 the bodies for watches are drawn with a new secret. This entry has its hash.')
+    expect(words(next)).toMatch(/ The secret of 25 December 2026 is out: anybody can now check which bodies were drawn that day\.$/)
     const lost = { ...next, data: { ...next.data, ended: { seq: 1, day_utc: '2026-12-25', secret: null } } } as Entry
-    expect(words(lost)).toMatch(/ The secret of 25 December 2026 was lost, so nobody can check the draws of that day\.$/)
+    expect(words(lost)).toMatch(/ The secret of 25 December 2026 was lost, so nobody can check which bodies were drawn that day\.$/)
   })
 
   it('call nobody wrong and say what people and the instrument say', () => {

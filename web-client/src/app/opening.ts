@@ -253,7 +253,12 @@ export class Opening {
       ...first.map((text, i): Cue => ({ at: AFTER.body + i * LATER_MS, text })),
       {
         at: AFTER.body + later, text: body,
-        with: () => this.offers.append(button('Why this body?', () => this.shell.open('why', { id: choice.id, cell: choice.cell }), { class: 'plain', id: 'why-this-one' })),
+        with: () => {
+          // Others may lie beside it: the words get something to point to.
+          app.meant = id
+          app.wake()
+          this.offers.append(button('Why this body?', () => this.shell.open('why', { id: choice.id, cell: choice.cell }), { class: 'plain', id: 'why-this-one' }))
+        },
       },
       { at: AFTER.time + later, text: () => timeLine(app.now.tick.value, this.detail?.birth_tick ?? null, app.clock.ticksPerSecond) },
       { at: AFTER.visits + later, text: () => visitsLine(this.visits) },

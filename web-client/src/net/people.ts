@@ -104,7 +104,6 @@ export class People {
     this.records.forget()
     return got as Got<Answer<A>>
   }
-
 }
 
 type Stored = Extract<typeof STORED_ONCE[number], Post>

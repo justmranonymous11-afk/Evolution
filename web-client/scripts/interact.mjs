@@ -223,7 +223,7 @@ async function firstMinute() {
   const start = await play(20_500, 100)
   const shown = await mark('shown')
   const said = times(start, shown)
-  for (const [words, when] of [['This planet is ', 1500], ['People wrote this planet\'s physics', 7000], ['At tick ', 13_000], ['This world goes on whether', 19_000]]) {
+  for (const [words, when] of [['This planet is ', 1500], ['People wrote this planet’s physics', 7000], ['At tick ', 13_000], ['This world goes on whether', 19_000]]) {
     const t = at(said, words)
     check(`"${words.trim()}" at T+${when / 1000} s`, onTime(t, when), t === null ? 'never said' : `${t} ms`)
   }
@@ -259,6 +259,8 @@ async function firstMinute() {
   check('the body is in the picture at the end', after.at(-1).shows)
   const place = await run('const s = app.screenOf(app.centreOf(BigInt(opening.choice.id))); return [s.x / innerWidth, s.y / innerHeight]')
   check('it stands at the left third', near(place[0], 1 / 3, 0.05), place.map((v) => v.toFixed(2)).join(', '))
+  const ring = await run('const c = document.querySelector("#marks circle"); return c && [c.cx.baseVal.value / innerWidth, c.cy.baseVal.value / innerHeight]')
+  check('a ring shows which body the words are about', ring !== null && near(ring[0], place[0], 0.02) && near(ring[1], place[1], 0.02), ring?.map((v) => v.toFixed(2)).join(', ') ?? 'no ring')
   check('the interface is up', (await seen()).words.includes('World'))
 }
 

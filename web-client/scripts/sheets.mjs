@@ -958,7 +958,7 @@ const parts = {
     await page.evaluate(() => { document.querySelector('.log-yours').scrollIntoView({ block: 'end' }) })
     await shot('log_words_on_disk')
     await openSheet('case=log-next-day', 'log', 'Log')
-    await waitFor('.log-list', 'is out: anybody can now check the draws of that day.')
+    await waitFor('.log-list', 'is out: anybody can now check which bodies were drawn that day.')
     check('the secret of a day that is over is in the log', true)
     await shot('log_next_day')
     await openSheet('case=log-secret-only', 'log', 'Log')

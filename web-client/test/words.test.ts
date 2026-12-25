@@ -22,7 +22,7 @@ describe('sentences of the first minute', () => {
 
   it('says who placed the first cells only when the server knows', () => {
     const s = answer<Status>('status.running')
-    expect(foundersLine(s.founders)).toBe('People wrote this planet\'s physics and placed 16 single cells. Nobody has designed a body since.')
+    expect(foundersLine(s.founders)).toBe('People wrote this planet’s physics and placed 16 single cells. Nobody has designed a body since.')
     expect(foundersLine(answer<Status>('status.prepared').founders)).toBeNull()
     expect(foundersLine(null)).toBeNull()
   })
