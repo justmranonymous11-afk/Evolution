@@ -195,7 +195,7 @@ function mainChart(q: Question, wanted: string | null, see: (t: SwimTest, focus:
     ...(kinds.has('repeat') ? [keyOf({ shape: 'repeat', hollow: false }, 'a repeat of the test that passed')] : []),
     ...(dots.some((d) => hollow(d.test)) ? [keyOf({ shape: 'world', hollow: true }, `Hollow: ${LOOSER.charAt(0).toLowerCase()}${LOOSER.slice(1)}`)] : []))
   const counting = q.tests.filter((t) => t.counts_now)
-  return framed(chart, make('div', { class: 'quadrant-side' }, beside, key), () => ({ caption: 'Tests under the present physics, newest first', columns: COLUMNS, rows: tableRows(counting) }))
+  return framed(chart, make('div', { class: 'quadrant-side' }, beside, key), () => ({ caption: 'Tests under the present physics, newest first', columns: COLUMNS.slice(0, -1), rows: tableRows(counting).map((r) => r.slice(0, -1)) }))
 }
 
 function framed(chart: Quadrant, side: HTMLElement, table: () => { caption: string; columns: string[]; rows: (string | number | null)[][] }): Charted {
