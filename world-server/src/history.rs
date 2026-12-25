@@ -588,6 +588,15 @@ impl History {
         )?)
     }
 
+    /// State hash of the copy stored at `tick`.
+    pub fn digest(&self, id: u32, tick: u64) -> Result<String> {
+        Ok(self.db.query_row(
+            "SELECT digest FROM snapshots WHERE world=?1 AND tick=?2",
+            params![id, tick],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Tick of the newest stored copy that is not later than `tick`.
     pub fn copy_before(&self, id: u32, tick: u64) -> Result<u64> {
         Ok(self.db.query_row(

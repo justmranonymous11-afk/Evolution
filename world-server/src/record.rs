@@ -666,7 +666,7 @@ impl Record {
 
     /// Starts the record of a world with everybody in its first stored copy, awake or dormant. For a
     /// history from before there was a record it also takes the births of that history up to `tick`;
-    /// the deaths of that time were not stored, so they are complete only from `tick` on.
+    /// the deaths of that time were not stored, so they begin with a hole.
     pub fn begin(
         &mut self,
         world: u32,
@@ -687,7 +687,7 @@ impl Record {
         let tx = self.db.transaction()?;
         let mut added = Added::default();
         tx.execute(
-            "INSERT INTO world VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10,NULL,NULL,0,0)",
+            "INSERT INTO world VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?6,?11,?12,0,0)",
             params![
                 world,
                 origin.key,
@@ -698,7 +698,9 @@ impl Record {
                 origin.started_utc,
                 count as i64,
                 founders as i64,
-                tick
+                tick,
+                (tick > start.tick).then_some(start.tick),
+                (tick > start.tick).then_some(tick)
             ],
         )?;
         // The log comes first: it has the genes as they were at birth.
@@ -770,7 +772,8 @@ impl Record {
         Ok(())
     }
 
-    /// Takes out what lies after `tick`: the history was put back to an earlier state.
+    /// Takes out what lies after `tick`: the history was put back to an earlier state. A hole before
+    /// it stays one.
     pub fn cut(&mut self, world: u32, tick: u64) -> Result<()> {
         let tx = self.db.transaction()?;
         for table in ["births", "deaths", "bodies", "copies"] {
@@ -789,7 +792,9 @@ impl Record {
             params![world, tick],
         )?;
         tx.execute(
-            "UPDATE world SET head=?2,deaths_from=MIN(deaths_from,?2),hole_from=NULL,hole_to=NULL,
+            "UPDATE world SET head=?2,deaths_from=MIN(deaths_from,?2),
+             hole_from=CASE WHEN hole_from<?2 THEN hole_from END,
+             hole_to=CASE WHEN hole_from<?2 THEN MIN(hole_to,?2) END,
              births=(SELECT COUNT(first_parent) FROM births WHERE world=?1),
              births_two=(SELECT COUNT(second_parent) FROM births WHERE world=?1) WHERE id=?1",
             params![world, tick],
@@ -880,7 +885,8 @@ fn write_rows(tx: &Transaction, world: u32, rows: &Rows) -> Result<()> {
     Ok(())
 }
 
-/// Computes the ticks of a hole again. `None` when they are too many.
+/// Computes the ticks of a hole again, which ends at a stored copy. `None` when they are too many or
+/// do not lead to that copy.
 fn recompute(
     world: u32,
     (from, to): (u64, u64),
@@ -904,6 +910,11 @@ fn recompute(
         let mut rows = seen.context("a replay without a tick")?;
         w.step().map_err(anyhow::Error::msg)?;
         rows.observe(&w);
+        // Another version of the engine may take another way. Then these are not the deaths of the
+        // world on record.
+        if w.hash().map_err(anyhow::Error::msg)? != history.digest(world, end)? {
+            return Ok(None);
+        }
         match &mut all {
             None => all = Some(rows),
             Some(all) => all.extend(rows),
@@ -1122,21 +1133,30 @@ impl Writer {
         Ok(())
     }
 
-    /// Fills holes in the deaths and stores the bodies of copies that were made without a record.
+    /// Stores the bodies of copies that were made without a record, and fills holes in the deaths.
     fn mend(&self) -> Result<()> {
         let reader = Reader::open(&self.records.path)?;
         let history = History::reader(&self.records.history)?;
         for world in reader.worlds()? {
-            if let Some(hole) = reader.hole(world)? {
-                let rows = recompute(world, hole, &history, &self.stop)?;
-                let _ = self.back.send(Message::Fill(world, rows));
-            }
             for tick in reader.missing(world, &history)? {
                 let copy = Bodies::of(&history.restore_unless(world, tick, &self.stop)?);
                 jobs::release_memory();
                 let (done, stored) = mpsc::sync_channel(1);
                 let _ = self.back.send(Message::Bodies(world, copy, Some(done)));
                 stored.recv().context("the record is closed")?;
+            }
+            if let Some(hole) = reader.hole(world)? {
+                let rows = match recompute(world, hole, &history, &self.stop) {
+                    Err(e) if self.stop.check().is_ok() => {
+                        eprintln!(
+                            "[world-server] older deaths of world {world} stay unknown: {e:#}"
+                        );
+                        None
+                    }
+                    rows => rows?,
+                };
+                jobs::release_memory();
+                let _ = self.back.send(Message::Fill(world, rows));
             }
         }
         Ok(())
@@ -1494,6 +1514,12 @@ impl Reader {
         let mut s = self.db.prepare("SELECT id FROM world ORDER BY id")?;
         let r = s.query_map([], |r| r.get(0))?;
         Ok(r.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// First tick after which every death is on record.
+    pub fn deaths_from(&self, world: u32) -> Result<u64> {
+        let from = "SELECT COALESCE(hole_to,deaths_from) FROM world WHERE id=?1";
+        Ok(self.db.query_row(from, [world], |r| r.get(0))?)
     }
 
     fn hole(&self, world: u32) -> Result<Option<(u64, u64)>> {

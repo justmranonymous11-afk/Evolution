@@ -444,7 +444,8 @@ fn a_cell_from_a_vent_ends_the_line_of_its_descendants() {
     let f = Folder::new("vent");
     let path = f.0.join("w.sqlite");
     let mut db = History::open(&path).unwrap();
-    db.create(0, "canonical", &World::new(SEED).unwrap()).unwrap();
+    db.create(0, "canonical", &World::new(SEED).unwrap())
+        .unwrap();
     let (recorder, records, mut w) = take_up(&path, &mut db, true, false);
     // The engine makes such a cell only after everything has died, so this one is put in by hand.
     let mut rows = Rows::after(&w);
@@ -486,6 +487,35 @@ fn a_cell_from_a_vent_ends_the_line_of_its_descendants() {
     recorder.finish(PATIENCE);
 }
 
+/// Number of worlds whose record has a hole that was not looked into yet.
+const HOLES: &str = "SELECT COUNT(hole_to) FROM world";
+
+#[test]
+fn a_record_that_is_put_back_keeps_its_hole() {
+    let f = Folder::new("cut");
+    let path = f.0.join("w.sqlite");
+    let mut db = History::open(&path).unwrap();
+    db.create(0, "canonical", &World::new(SEED).unwrap())
+        .unwrap();
+    let (recorder, _, mut w) = take_up(&path, &mut db, true, false);
+    run_on(&mut db, &mut w, Some(&recorder), 512, 256);
+    recorder.finish(PATIENCE);
+    let file = record::path_of(&path);
+    for (from, to, tick, left) in [
+        (100, 300, 400, "Integer(100)|Integer(300)|"),
+        (100, 300, 200, "Integer(100)|Integer(200)|"),
+        (150, 200, 100, "Null|Null|"),
+    ] {
+        rusqlite::Connection::open(&file)
+            .unwrap()
+            .execute("UPDATE world SET hole_from=?1,hole_to=?2", [from, to])
+            .unwrap();
+        let mut record = record::Record::open(&file, &db, false).unwrap();
+        record.cut(0, tick).unwrap();
+        assert_eq!(table(&file, "SELECT hole_from,hole_to FROM world"), [left]);
+    }
+}
+
 #[test]
 fn a_record_that_missed_ticks_completes_itself() {
     let f = Folder::new("holes");
@@ -503,6 +533,9 @@ fn a_record_that_missed_ticks_completes_itself() {
                 let copies = db.copies(0).unwrap();
                 wait_until("bodies of all copies", || {
                     records.reader(0, end).unwrap().copies(0, end).unwrap() == copies
+                });
+                wait_until("all deaths", || {
+                    table(&record::path_of(&path), HOLES) == ["Integer(0)|"]
                 });
                 recorder.finish(PATIENCE);
                 fresh = false;
@@ -522,20 +555,10 @@ fn a_record_that_missed_ticks_completes_itself() {
     let world = "SELECT head,deaths_from,hole_from,hole_to,births,births_two,founders,start_count FROM world";
     assert_eq!(table(&whole, world), table(&holes, world));
 
-    // A history from before there was a record: everything but the older deaths.
+    // So does a history from before there was a record: its ticks are few enough to compute again.
     let old = make("old", &[(1500, false), (1700, true)]);
-    for sql in TABLES.iter().filter(|sql| !sql.contains("deaths")) {
-        assert_eq!(table(&whole, sql), table(&old, sql), "{sql}");
-    }
-    let late = "SELECT * FROM deaths WHERE tick>1280 ORDER BY id";
-    assert_eq!(
-        table(&whole, late),
-        table(&old, "SELECT * FROM deaths ORDER BY id")
-    );
-    assert_eq!(
-        table(&old, "SELECT start_tick,deaths_from FROM world"),
-        ["Integer(0)|Integer(1280)|"]
-    );
+    same_record(&whole, &old);
+    assert_eq!(table(&whole, world), table(&old, world));
 }
 
 #[test]
@@ -545,6 +568,11 @@ fn an_older_history_says_which_deaths_it_does_not_know() {
     let mut db = History::open(&path).unwrap();
     let mut w = World::new(SEED).unwrap();
     db.create(0, "canonical", &w).unwrap();
+    run_on(&mut db, &mut w, None, 1024, 1024);
+    // From here on it goes another way than this engine would, as after a change of the engine.
+    w = World::new(SEED).unwrap();
+    w.life.mutations_enabled = false;
+    w.advance(1024).unwrap();
     run_on(&mut db, &mut w, None, 2048, 1024);
     let (recorder, records, w) = take_up(&path, &mut db, false, false);
     let origin = records.origin(0).unwrap();
@@ -558,6 +586,20 @@ fn an_older_history_says_which_deaths_it_does_not_know() {
     let dead = (1..w.life.births)
         .find(|id| !alive.contains(id))
         .expect("somebody has died");
+    // The older ticks are computed again, but do not lead to the stored copy of tick 2,048.
+    let file = record::path_of(&path);
+    wait_until("the end of the search", || {
+        records.reader(0, 2048).unwrap();
+        table(&file, HOLES) == ["Integer(0)|"]
+    });
+    assert_eq!(
+        table(&file, "SELECT start_tick,deaths_from FROM world"),
+        ["Integer(0)|Integer(2048)|"]
+    );
+    assert_eq!(
+        records.reader(0, 2048).unwrap().deaths_from(0).unwrap(),
+        2048
+    );
     let fate = records.fate(0, &origin, dead, &w).unwrap().unwrap();
     assert_eq!(
         fate["death"],
@@ -571,7 +613,6 @@ fn an_older_history_says_which_deaths_it_does_not_know() {
 
     // The database is replaced by another one: its record is put aside, not mixed in.
     drop(db);
-    let file = record::path_of(&path);
     for name in ["w.sqlite", "w.sqlite-wal", "w.sqlite-shm"] {
         let _ = std::fs::remove_file(f.0.join(name));
     }
@@ -1064,7 +1105,9 @@ fn the_answers_of_a_running_server_fit_the_contract() {
     let is = |status: u16, key: &str| (status, key.to_string());
     // Its older copies were made without a record; their bodies follow in the background.
     wait_until("bodies of older copies", || {
-        [1024, 2048, 3072].iter().all(|t| bad(&format!("/api/portrait/0/{t}/999999999")).0 != 503)
+        [1024, 2048, 3072]
+            .iter()
+            .all(|t| bad(&format!("/api/portrait/0/{t}/999999999")).0 != 503)
     });
     assert_eq!(bad("/api/line/7/1"), is(404, "unknown_world"));
     assert_eq!(bad("/api/line/x/1"), is(400, "bad_parameter"));
