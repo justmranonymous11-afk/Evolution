@@ -21,6 +21,7 @@ import { BODY_VIEW_M, CELL_VIEW_M, type Observatory } from './observatory'
 import { LivePicture } from './picture'
 import { awakeInTheDark, findSite, type Site, type SiteKind } from './sites'
 import { type Choice, medianParts, whySheet } from './why'
+import { preparedDetail, preparedLine } from './words'
 
 type Prepared = Answer<'GET /api/prepared'>
 type Looks = Answer<'GET /api/looks/{world}'>
@@ -392,10 +393,10 @@ export class Shell implements Host {
   private greet(): void {
     const w = this.world.value
     if (this.greeted || !this.ready || w?.kind !== 'prepared') return
-    const item = this.prepared?.items.find((p) => p.name === w.name || p.state === 'open')
-    if (!item) return
+    const line = preparedLine(this.prepared?.items ?? [], w.name)
+    if (line === null) return
     this.greeted = true
-    this.say(item.sentence)
+    this.say(line)
   }
 
   private trackNatural(): void {
@@ -445,7 +446,7 @@ export class Shell implements Host {
         heading: 'Prepared worlds',
         rows: this.prepared.items.map((p) => ({
           title: p.label,
-          detail: p.missing ? `This prepared world has not been made yet. ${p.missing}` : p.tick === null ? '' : `Paused at tick ${p.tick.toLocaleString('en')}`,
+          detail: preparedDetail(p),
           go: p.state === 'ready' || p.state === 'open' ? () => void this.enter(p.name, p.state === 'open') : null,
         })),
       })

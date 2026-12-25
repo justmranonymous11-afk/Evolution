@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import {
-  bodyLine, emptyLine, foundersLine, goneWords, heldLine, lineLine, planetSize, timeLine, visitsLine,
+  bodyLine, emptyLine, foundersLine, goneWords, heldLine, lineLine, planetSize, preparedDetail, preparedLine, timeLine, visitsLine,
 } from '../src/app/words'
 import { describe as inWords, lightWords } from '../src/app/description'
 import { motionWords } from '../src/hud/card'
@@ -32,6 +32,22 @@ describe('sentences of the first minute', () => {
     expect(heldLine({ tick: 46_484, living: 1, dormant: 1 })).toBe('At tick 46,484 it held 1 living body and 1 dormant one.')
     expect(heldLine({ tick: 46_484, living: 8167, dormant: null })).toBe('At tick 46,484 it held 8,167 living bodies.')
     expect(heldLine(null)).toBeNull()
+  })
+
+  it('tells the story of the prepared world that is open, and of no other', () => {
+    const { items } = answer<Answer<'GET /api/prepared'>>('prepared.one_open')
+    expect(preparedLine(items, 'lip-eruption')).toBe('This is a prepared world. People started an eruption here at tick 200,001 to see what follows.')
+    // One is marked open, but the world on screen has another name.
+    expect(items.some((p) => p.state === 'open')).toBe(true)
+    expect(preparedLine(items, 'evolved-40k')).toBeNull()
+  })
+
+  it('says once what a prepared world lacks', () => {
+    const { items } = answer<Answer<'GET /api/prepared'>>('prepared.one_open')
+    const of = (name: string): string => preparedDetail(items.find((p) => p.name === name) as typeof items[number])
+    expect(of('snowball-glacier')).toBe('This prepared world has not been made yet.')
+    expect(of('viral-2c')).toBe("This prepared world has not been made yet. The stored file has an old format. It must be made again with today's physics.")
+    expect(of('bolide-impact')).toBe('Paused at tick 200,257')
   })
 
   it('has words for an empty planet', () => {

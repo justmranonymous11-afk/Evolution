@@ -89,3 +89,15 @@ export const NO_WEBGL = 'This browser cannot draw the planet. Everything measure
 /** What became of a body that is no longer in the picture. A server without the record can only say that it is not awake. */
 export const goneWords = (id: number, fate: Fate | null): string =>
   fate !== null && fate.state !== 'awake' ? fateWords(fate).join(' ') : fill(REFUSALS.not_awake.text, { id })
+
+type PreparedWorld = Answer<'GET /api/prepared'>['items'][number]
+/** What people did in the open prepared world. Null when the list does not have it: another world's story would be false here. */
+export const preparedLine = (items: readonly PreparedWorld[], open: string): string | null =>
+  items.find((p) => p.name === open)?.sentence ?? null
+
+const NOT_MADE = 'This prepared world has not been made yet.'
+/** The second line of a prepared world in the list of places. */
+export function preparedDetail(p: PreparedWorld): string {
+  if (p.missing === null) return p.tick === null ? '' : `Paused at tick ${count(p.tick)}`
+  return p.missing.startsWith(NOT_MADE) ? p.missing : `${NOT_MADE} ${p.missing}`
+}
