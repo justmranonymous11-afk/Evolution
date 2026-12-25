@@ -299,7 +299,7 @@ class Server:
                 raise LaunchError("the server was not ready within --timeout")
             if now - said > pause:
                 said, pause = now, min(2 * pause, 300)
-                say(f"loading the world for {now - started:.0f} s; it repeats the ticks since its last snapshot, up to 8,191")
+                say(f"loading the world for {now - started:.0f} s")
 
     def stop(self, hurry: threading.Event, by_user: bool = True) -> None:
         """Clean stop; a forced one after STOP_SECONDS or a second Ctrl-C. Committed ticks are safe in both."""
@@ -364,6 +364,7 @@ def prepare(a: argparse.Namespace) -> None:
         raise LaunchError(f"{a.db} is a folder; --db names a file, --data a folder")
     if a.db.exists():
         say(f"continuing the world in {a.db}")
+        say("the ticks since its last snapshot, up to 8,191, are repeated first")
         if a.bootstrap:
             say("--bootstrap is not used: this world exists already. Use --db with a new name to start another one.")
             a.bootstrap = None
