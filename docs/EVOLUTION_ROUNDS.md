@@ -134,9 +134,34 @@ evidence unless it says so.
 - **What would reopen it.** Measured carbon and upkeep of storage fat and of ordinary tissue in the same small water organism. How many bodies float after
   a trial is not a reason.
 
+## 6. The fast world to its end (entry 3 continued to 200,000), 2026-12-25
+- **Question.** Do the hunters of the world with four times the mutations last, and does it reach the gate?
+- **Run.** Entry 3, rate 0.2, continued from its checkpoint to tick 200,000 with the engine of commit fcaf418 (same state hashes; both builds are
+  in its `run.json`). Its twin at the normal rate is finished as well.
+- **Predicted** (brief 5.2). About 8 separate origins of bodies that swim and bite in 200,000 ticks. No number was given for the gate score.
+- **Measured.**
+
+| tick | rate 0.2: bodies | strokers | could bite | eaten so far | v_ratio | rate 0.05: bodies | eaten so far | v_ratio |
+|---|---|---|---|---|---|---|---|---|
+| 100,000 | 5,689 | 16 | 12 | 78 | 0.20 | 8,192 | 0 | 0.01 |
+| 120,000 | 5,040 | 6 | 7 | 87 | 0.01 | 6,822 | 0 | 0.01 |
+| 140,000 | 4,703 | 24 | 25 | 148 | 0.18 | 6,107 | 0 | 0.03 |
+| 160,000 | 4,623 | 21 | 28 | 212 | 0.21 | 5,984 | 0 | 0.00 |
+| 180,000 | 4,898 | 26 | 17 | 302 | 0.15 | 6,178 | 0 | 0.00 |
+| 200,000 | 5,736 | 8 | 0 | 313 | 0.12 | 7,229 | 0 | 0.00 |
+
+  Counts are from the sample nearest to the tick (at most 1,000 ticks away), scores from the tick itself.
+- **Result.** Hunting came back after tick 123,000 and stopped again: no meal after tick 188,416, and no body that could bite in nine of the last ten
+  samples. The gate is far away: the best score in 200,000 ticks is 0.24, the bar is 3. More mutations make hunters more often; they do not keep them.
+  At the end 4,932 of 5,736 bodies float.
+- **What it means.** In this seed the mutation rate alone is not enough. Something has to make the first weak stroke worth its price, so 5.3 is next. A run at 0.2 stays
+  useful as the faster test bed for it.
+- **Not counted.** The separate origins of the prediction were not counted, so that part is open.
+- **Limits.** One seed, one run in each arm.
+
 ## Running since 2026-12-25, do not repeat
-On the cloud machine: seed 20261221 at rate 0.2 on to tick 200,000 (twin of the finished run at 0.05), and the normal world
-from tick 200,000 without its floating bodies, with a twin that loses as many bodies drawn at random (closes entry 4).
+On the cloud machine: the normal world of seed 20261221 from tick 200,000 without its floating bodies, with a twin that loses as many bodies drawn at
+random (closes entry 4).
 
 Also here since 14:08 UTC: brief 5.3 (design, switch and filter; its long runs follow only if the filter passes).
 
