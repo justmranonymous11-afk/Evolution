@@ -533,8 +533,11 @@ async function mouse() {
 const focused = () => run(`const e = document.activeElement
   if (!e || e === document.body) return null
   const r = e.getBoundingClientRect(), s = getComputedStyle(e)
+  // The picture shows its focus with a mark in each corner.
+  const corners = getComputedStyle(document.getElementById('stage'), '::after')
+  const marked = e.id === 'scene' && corners.content !== 'none' && corners.visibility === 'visible' && corners.backgroundImage !== 'none'
   return { id: e.id, room: e.dataset.room ?? null, body: e.dataset.id ?? null, tag: e.tagName, name: e.getAttribute('aria-label') ?? e.textContent.trim(),
-    w: r.width, h: r.height, ring: s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) >= 2 && e.matches(':focus-visible'),
+    w: r.width, h: r.height, ring: (marked || (s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) >= 2)) && e.matches(':focus-visible'),
     visible: e.checkVisibility({ opacityProperty: true, visibilityProperty: true }) }`)
 
 async function keyboard() {
@@ -703,7 +706,8 @@ async function layout() {
       await run(`${code}; shell.fade.touch()`)
       if (state !== 'with a sheet') await settle()
       await run('app.hud.narration.say(arg, true)', longest)
-      const covered = await run(`return matchMedia('(max-width: 56em)').matches`) && state.startsWith('with')
+      // An open sheet has the word; a card does in a small window.
+      const covered = state === 'with a sheet' || (state === 'with a card' && await run(`return matchMedia('(max-width: 56em)').matches`))
       let found = null
       for (let i = 0; i < 20; i++) {
         await wait(250)
@@ -713,7 +717,7 @@ async function layout() {
         if (i > 2 && (covered || found.boxes.includes('#sentence'))) break
       }
       const { boxes, bad } = found
-      check(`${name}, ${state}: nothing overlaps`, bad.length === 0 && boxes.includes('#scale') && (covered || boxes.includes('#sentence')), bad.length > 0 ? bad.join('; ') : boxes.join(' '))
+      check(`${name}, ${state}: nothing overlaps`, bad.length === 0 && boxes.includes('#scale') && boxes.includes('#sentence') !== covered, bad.length > 0 ? bad.join('; ') : boxes.join(' '))
       if (!covered) {
         const lines = await run(`const e = document.getElementById('sentence'), s = getComputedStyle(e)
           return Math.round((e.clientHeight - parseFloat(s.paddingTop) - parseFloat(s.paddingBottom)) / parseFloat(s.lineHeight))`)
