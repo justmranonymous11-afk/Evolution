@@ -23,8 +23,19 @@ export function attachControls(canvas: HTMLCanvasElement, host: ControlHost): vo
   let travelled = 0
   let swing = false
   let pinch = 0
-  /** Ground between two fingers when they came down. */
+  /** Ground between two fingers when they came down: it stays between them. */
   let pinched: V3 | null = null
+  const between = (): { x: number; y: number; apart: number } => {
+    const [a, b] = [...pointers.values()]
+    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, apart: Math.hypot(a.x - b.x, a.y - b.y) }
+  }
+  const takeHold = (): void => {
+    pinch = 0
+    if (pointers.size !== 2) return
+    const { x, y, apart } = between()
+    pinch = apart
+    pinched = host.groundAt(x, y)
+  }
 
   const at = (e: MouseEvent): { x: number; y: number } => {
     const r = canvas.getBoundingClientRect()
@@ -48,7 +59,7 @@ export function attachControls(canvas: HTMLCanvasElement, host: ControlHost): vo
       travelled = 0
       swing = e.button === 2 || e.button === 1 || e.shiftKey || e.ctrlKey
     }
-    pinch = 0
+    takeHold()
     host.leave()
   })
   canvas.addEventListener('pointermove', (e) => {
@@ -65,11 +76,8 @@ export function attachControls(canvas: HTMLCanvasElement, host: ControlHost): vo
     const nav = host.navigator()
     if (!nav || travelled < CLICK_SLOP_PX) return
     if (pointers.size === 2) {
-      const [a, b] = [...pointers.values()]
-      const apart = Math.hypot(a.x - b.x, a.y - b.y)
-      const [x, y] = [(a.x + b.x) / 2, (a.y + b.y) / 2]
-      if (pinch === 0) pinched = host.groundAt(x, y)
-      else if (apart > 0) nav.zoom(pinch / apart, gripOf(pinched, x, y))
+      const { x, y, apart } = between()
+      if (pinch > 0 && apart > 0) nav.zoom(pinch / apart, gripOf(pinched, x, y))
       pinch = apart
     } else if (swing) nav.orbit(dx * 0.006, dy * 0.005)
     else nav.pan(dx, dy, canvas.clientHeight)
@@ -77,7 +85,7 @@ export function attachControls(canvas: HTMLCanvasElement, host: ControlHost): vo
   })
   const lift = (e: PointerEvent): void => {
     const known = pointers.delete(e.pointerId)
-    pinch = 0
+    takeHold()
     if (!known || e.type === 'pointercancel' || pointers.size > 0 || travelled >= CLICK_SLOP_PX || e.button !== 0) return
     const p = at(e)
     host.click(p.x, p.y)
