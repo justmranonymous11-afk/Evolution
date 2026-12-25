@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   anotherWords, bodyLine, emptyLine, foundersLine, goneWords, heldLine, lineLine, planetSize, preparedDetail, preparedLine, preparedRows, timeLine, visitsLine,
 } from '../src/app/words'
-import { describe as inWords, lightWords, movedWords } from '../src/app/description'
+import { describe as inWords, exposureWords, lightWords, movedWords } from '../src/app/description'
 import { motionWords } from '../src/hud/card'
 import { readingMs } from '../src/hud/narration'
 import type { Fate, OrganismDetail, Status } from '../src/net/api'
@@ -141,6 +141,13 @@ describe('description', () => {
     expect(lightWords(-0.5, true)).toBe('It is night; the star is 30\u00b0 below the horizon. The lamp is on. It is ours and does not touch the world.')
   })
 
+  it('says that a dark place is exposed longer', () => {
+    expect(exposureWords(1.2)).toBeNull()
+    expect(exposureWords(2.04)).toBe('The picture is exposed 2.0 times longer than land at noon would need.')
+    expect(exposureWords(12.4)).toBe('The picture is exposed 12 times longer than land at noon would need.')
+    expect(exposureWords(0.4)).toBe('The picture is exposed 2.5 times shorter than land at noon would need.')
+  })
+
   it('is made of streamed values only', () => {
     const flat = (v: number): Float32Array => new Float32Array(CELLS).fill(v)
     const planet = {
@@ -152,10 +159,11 @@ describe('description', () => {
     } as unknown as PlanetState
     const words = inWords({
       planet, subsolar: [1, 0, 0], radiusM: 80, dir: [1, 0, 0], distanceM: 0.4, close: true, tick: 46_484, bodies: 1,
-      inView: [{ id: 88_404, parts: 13, away: 0.4 }], lamp: false, moved: { moved: 0, of: 1 },
+      inView: [{ id: 88_404, parts: 13, away: 0.4 }], lamp: false, longer: 16, moved: { moved: 0, of: 1 },
     }).join(' ')
     expect(words).toContain('sea bed under 6 m of water. 20.0 \u00b0C. Current 14 cm/s.')
     expect(words).toContain('1 body is awake in this place. 1 in the picture. The nearest is organism 88,404, 13 parts, 40 cm away.')
+    expect(words).toContain('The picture is exposed 16 times longer than land at noon would need.')
     expect(words).not.toMatch(/creature|animal/)
   })
 })

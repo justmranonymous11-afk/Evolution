@@ -67,3 +67,6 @@ export function expectedExposure(place: Place, distance: number, lamp: number): 
   const above = IN_THE_AIR / Math.max(lightOnGround({ ...place, depth: 0 }) + LAMP_SHARE * lamp, 0.02)
   return clamp(Math.exp(Math.log(below) * (1 - off) + Math.log(above) * off), 0.02, 40)
 }
+
+/** What level ground needs at noon under a clear sky and a star of luminosity 1, for the words on the page. */
+export const DAYLIGHT_EXPOSURE = expectedExposure({ mu: 1, depth: 0, cloudTau: 0, luminosity: 1 }, 100, 0)

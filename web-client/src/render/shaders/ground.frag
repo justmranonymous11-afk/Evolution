@@ -47,17 +47,61 @@ vec4 relief(vec3 q, int channel, float e) {
     texture(uNoise, q + vec3(0.0, 0.0, e))[channel]) - c, c);
 }
 
+// Three random numbers from 0 to 1 for a cell of a grid.
+vec3 randomOf(vec3 cell) {
+  uvec3 h = uvec3(ivec3(cell)) * 1664525u + 1013904223u;
+  h.x += h.y * h.z; h.y += h.z * h.x; h.z += h.x * h.y;
+  h ^= h >> 16u;
+  h.x += h.y * h.z; h.y += h.z * h.x; h.z += h.x * h.y;
+  return vec3(h >> 8u) / 16777216.0;
+}
+
 // Ripple marks of the sediment, a hand apart: gradient of their height, and in w -1 in a trough to 1 on a
-// crest. Illustrative, as the grain is. Their run is fixed to the planet.
+// crest. Illustrative, as the grain is. The crests lie across the streamed wind, which raises the waves that
+// make them. Every patch has a run of its own within 15 degrees of that, in steps, so that a small change of
+// the wind moves nothing; where patches meet, crests bend, fork or end.
+const float RIPPLE = 0.115;      // from crest to crest, metres
+const float RIPPLE_PATCH = 1.3;  // metres
+const float RIPPLE_TURN = 0.5236;
 vec4 ripples(vec3 p, float px) {
-  const vec3 AXIS = vec3(0.4082, -0.5774, 0.7071);
   float seen = 1.0 - smoothstep(0.012, 0.030, px);
   if (seen <= 0.0) return vec4(0.0);
-  vec3 bend = 0.62 * (textureLod(uNoise, p / 5.1, 0.0).rga - 0.5) + 0.10 * (textureLod(uNoise, p / 0.9, 0.0).gar - 0.5);
-  float at = (dot(p, AXIS) + dot(bend, vec3(1.0))) * (2.0 * PI / 0.115);
-  float some = smoothstep(0.35, 0.75, textureLod(uNoise, p / 7.7 + 0.4, 0.0).r); // patches, with flat bed between
-  float wave = sin(at + 0.35 * sin(at)); // steeper on one side
-  return vec4(AXIS * cos(at) * 0.34, wave) * seen * some;
+  float some = smoothstep(0.35, 0.75, textureLod(uNoise, p / 7.7 + 0.4, 0.0).r); // with flat bed between
+  if (some <= 0.0) return vec4(0.0);
+  const float K = 2.0 * PI / RIPPLE;
+  vec3 q = ASLANT * p / RIPPLE_PATCH;
+  vec3 i = floor(q);
+  // Sum of the waves of all patches in reach as a complex number, and its gradient over K.
+  vec2 wave = vec2(0.0);
+  vec3 dx = vec3(0.0), dy = vec3(0.0);
+  float all = 0.0;
+  for (int k = 0; k < 8; k++) {
+    vec3 at = i + vec3(k & 1, (k >> 1) & 1, k >> 2);
+    vec3 d = q - at;
+    float near = 1.0 - dot(d, d);
+    if (near <= 0.0) continue;
+    vec3 r = randomOf(at);
+    vec3 centre = (at * RIPPLE_PATCH) * ASLANT;
+    vec3 wind = textureLod(uField2, centre, 0.0).xyz;
+    vec3 east = normalize(vec3(-centre.y, centre.x, 1e-4)), north = normalize(cross(centre, east));
+    float turn = (floor(atan(dot(wind, north), dot(wind, east) + 1e-6) / RIPPLE_TURN + r.x) - r.x + 0.5) * RIPPLE_TURN;
+    vec3 run = cos(turn) * east + sin(turn) * north;
+    float phase = K * dot(p - centre, run) + 2.0 * PI * r.y;
+    vec2 e = vec2(cos(phase), sin(phase));
+    float weight = (0.4 + 1.2 * r.z) * near * near;
+    vec3 fade = (0.4 + 1.2 * r.z) * near * (-4.0 / (RIPPLE_PATCH * K)) * (d * ASLANT);
+    wave += weight * e;
+    all += weight;
+    dx += fade * e.x - weight * e.y * run;
+    dy += fade * e.y + weight * e.x * run;
+  }
+  float high = length(wave);
+  float whole = smoothstep(0.04, 0.24, high / all); // a crest ends where two patches cancel
+  if (whole <= 0.0) return vec4(0.0);
+  wave /= high;
+  vec3 slope = (wave.x * dy - wave.y * dx) / high; // gradient of the phase over K
+  // Sharp crests, wide troughs, an eighth as high as they are apart.
+  return vec4(slope * wave.x * (1.0 + 0.8 * wave.y) * 0.34, wave.y) * whole * seen * some;
 }
 
 // Grains of sand about `size` metres wide, packed at random: slope of the grain at `p` as a gradient, and
@@ -70,11 +114,7 @@ vec4 sand(vec3 p, float size, out vec3 kind) {
   vec3 to = vec3(0.0);
   for (int k = 0; k < 8; k++) {
     vec3 o = vec3(k & 1, (k >> 1) & 1, k >> 2);
-    uvec3 h = uvec3(ivec3(i + o)) * 1664525u + 1013904223u;
-    h.x += h.y * h.z; h.y += h.z * h.x; h.z += h.x * h.y;
-    h ^= h >> 16u;
-    h.x += h.y * h.z; h.y += h.z * h.x; h.z += h.x * h.y;
-    vec3 r = vec3(h >> 8u) / 16777216.0;
+    vec3 r = randomOf(i + o);
     vec3 d = o + 0.7 * (r - 0.5) - f;
     float away = dot(d, d);
     if (away < first) { second = first; first = away; to = d; kind = r; }
@@ -109,6 +149,7 @@ void main() {
   float rugged = 0.0;
   float cut = 0.0;    // height the rivers have left (+) or taken (-) against the streamed ground, metres
   float river = 0.0;
+  vec3 truth = n;     // normal of the drawn ground, before it is shaded steeper or gets its fine relief
   // Rock and sediment from streamed crust type, crust age, uplift, relief and rain.
   float crust = smoothstep(0.35, 0.65, f1.x);
   float cover = 1.0 - exp(-f1.y * 100.0 / 40.0);
@@ -124,6 +165,7 @@ void main() {
     cut = dot(land.xyz, dir);
     vec3 g = dir - n / max(dot(n, dir), 0.2) + (land.xyz - dir * cut) * far;
     slope = 1.0 - inversesqrt(1.0 + dot(g, g));
+    truth = normalize(dir - g);
     // Shaded as on a relief map: gentle slopes are drawn steeper than they are, steep ones are not.
     g *= 1.0 + 1.6 * far / (1.0 + 5.0 * dot(g, g));
     n = normalize(dir - g);
@@ -141,7 +183,7 @@ void main() {
     crag = (broad.w - 0.5) * seen.x;
     float soft = smoothstep(0.1, 0.5, below) * (1.0 - smoothstep(0.02, 0.08, slope)) * (0.35 + 0.65 * max(cover, crust));
     if (soft > 0.0 && uMake.x > 0.5) {
-      vec4 marks = ripples(p, px) * soft;
+      vec4 marks = ripples(p, foot) * soft;
       g += marks.xyz;
       grain += 0.07 * marks.w;
       hollow += 0.35 * marks.w;
@@ -229,6 +271,29 @@ void main() {
   float life = (1.0 - exp(-f5.a / 0.8)) * smoothstep(0.004, 0.03, px);
   albedo = mix(albedo, f5.rgb / max(f5.a, 1e-5) * 0.30 * (1.0 + grain), 0.78 * life);
 
+  // Lava glows only where the streamed flux is positive, at the streamed temperature: seams between
+  // plates of dark crust, their number and width set by the flux. The seams cool towards their edges and
+  // light the crust beside them.
+  vec3 lava = vec3(0.0);          // glow, temperature of the seam, and of what lights the plates, kelvin
+  vec2 seams = vec2(0.10, 0.10);  // share of the seam here, light of the seams around
+  if (f3.w > 0.0) {
+    float t = max(f4.x * 1000.0, 300.0);
+    float flow = 1.0 - exp(-24.0 * f3.w);
+    lava = vec3(flow, t, t * 0.96);
+    if (uLamp.z > 0.5) {
+      vec3 q = p + 1.1 * (texture(uNoise, p / 7.0).rga - 0.5); // cracks are never straight
+      float big = texture(uNoise, q / 23.0 + 0.11).b, small = texture(uNoise, ASLANT * q / 9.0 + 0.53).b;
+      float reach = smoothstep(0.80 - 0.75 * flow, 1.0 - 0.45 * flow, texture(uNoise, p / 17.0 + 0.3).r);
+      float wide = 0.07 + 0.13 * flow;
+      float seen = wide + 0.45 * px; // a seam thinner than a pixel keeps its light
+      float wander = 0.55 + 0.9 * texture(uNoise, p / 5.0).g;
+      float a = big / (seen * wander), b = small / (1.2 * seen * wander);
+      seams.x = max(exp(-a * a), 0.6 * exp(-b * b)) * reach * wide / seen;
+      lava.y *= 0.80 + 0.20 * max(exp(-2.0 * a * a), exp(-2.0 * b * b));
+      seams.y = (1.0 / (1.0 + sq(big / 0.16)) + 0.35 / (1.0 + sq(small / 0.20))) * reach * (0.4 + 2.2 * wide);
+    }
+  }
+
   // Snow fraction and ice thickness are streamed; snow does not lie under water.
   float share = max(f3.x, smoothstep(0.0, 0.04, f0.y));
   float snow = share * (1.0 - 0.35 * bare);
@@ -236,20 +301,23 @@ void main() {
     // Illustrative inside a cell: snow slides off steep faces and leaves gullies and the snow line ragged.
     float hold = share * 1.30 + 0.45 * rugged - 1.25 * smoothstep(0.40, 0.72, slope) - 0.10;
     snow = share * smoothstep(0.0, 0.50, hold);
+    // No snow stays on a seam of lava or near it. The stream has both as means of a whole cell.
+    snow *= 1.0 - smoothstep(0.01, 0.07, lava.x * seams.y);
   }
   snow *= smoothstep(0.0, 0.25, -below);
   albedo = mix(albedo, vec3(0.82, 0.87, 0.92) * (1.0 + 0.10 * rugged), snow);
 
   Light l = lightAt(dir, r);
   float ndl = sat(dot(n, l.dir));
-  // From afar a face that is turned from the star stays dark up to its crest, however round it is shaded.
-  if (shadowSpan() > 8.0) ndl *= smoothstep(0.0, 0.14, dot(normalize(cross(dFdx(vRel), dFdy(vRel))), l.dir));
+  // Shading slopes steeper than they are must not turn a face to a star it does not see.
+  if (shadowSpan() > 8.0) ndl = min(ndl, 3.0 * sat(dot(truth, l.dir)));
   float open = (0.5 + 0.5 * dot(n, dir)) * (1.0 + 0.5 * min(hollow, 0.0));
   // The foot of a mountain sees less sky: compare with the mean height of the cells around.
   open *= 1.0 - 0.45 * smoothstep(0.3, 6.0, f4.w - h);
   float shade = cloudShadow(dir, max(r, uWorld.x + uWorld.y));
   vec3 beam = l.beam * ndl * shadowAt(vRel, normalize(vNormal)) * shade;
-  if (l.depth > 0.0) beam *= caustics(p, dir, l.dir, l.depth, f2.w, px);
+  // On a face the light only grazes, the net would be drawn out into strands.
+  if (l.depth > 0.0) beam *= mix(1.0, caustics(p, dir, l.dir, l.depth, f2.w, px), smoothstep(0.25, 0.65, dot(truth, l.dir)));
   vec3 falls = beam + l.ambient * open * mix(0.75, 1.0, shade);
   if (l.depth <= 0.0) falls += lightFromBelow(dir, n, f0.a);
   vec3 color = albedo / PI * falls;
@@ -262,28 +330,10 @@ void main() {
     color += albedo / PI * uLamp.x * fall * sat(dot(n, toLamp / d)) * waterTransmittance(below > 0.0 ? d : 0.0);
   }
 
-  // Lava glows only where the streamed flux is positive, at the streamed temperature: seams between
-  // plates of dark crust, their number and width set by the flux. The seams cool towards their edges and
-  // light the crust beside them.
-  if (f3.w > 0.0) {
-    float t = max(f4.x * 1000.0, 300.0);
-    float flow = 1.0 - exp(-24.0 * f3.w);
-    float seam = 0.10, near = 0.10, warmth = 1.0;
-    if (uLamp.z > 0.5) {
-      vec3 q = p + 1.1 * (texture(uNoise, p / 7.0).rga - 0.5); // cracks are never straight
-      float big = texture(uNoise, q / 23.0 + 0.11).b, small = texture(uNoise, ASLANT * q / 9.0 + 0.53).b;
-      float reach = smoothstep(0.80 - 0.75 * flow, 1.0 - 0.45 * flow, texture(uNoise, p / 17.0 + 0.3).r);
-      float wide = 0.07 + 0.13 * flow;
-      float seen = wide + 0.45 * px; // a seam thinner than a pixel keeps its light
-      float wander = 0.55 + 0.9 * texture(uNoise, p / 5.0).g;
-      float a = big / (seen * wander), b = small / (1.2 * seen * wander);
-      seam = max(exp(-a * a), 0.6 * exp(-b * b)) * reach * wide / seen;
-      warmth = 0.80 + 0.20 * max(exp(-2.0 * a * a), exp(-2.0 * b * b));
-      near = (1.0 / (1.0 + sq(big / 0.16)) + 0.35 / (1.0 + sq(small / 0.20))) * reach * (0.4 + 2.2 * wide);
-    }
-    color += lavaGlow(t * warmth) * flow * 40.0 * seam;
+  if (lava.x > 0.0) {
+    color += lavaGlow(lava.y) * lava.x * 40.0 * seams.x;
     // Light of the seams on the plates between them: a tenth of what a seam gives reaches a hand's breadth on.
-    color += albedo / PI * lavaGlow(t * 0.96) * flow * 85.0 * near * (0.55 + 0.45 * dot(n, dir));
+    color += albedo / PI * lavaGlow(lava.z) * lava.x * 85.0 * seams.y * (0.55 + 0.45 * dot(n, dir));
   }
   oColor = vec4(min(color, vec3(400.0)), 1.0);
   gl_FragDepth = encodeDepth(viewDepth());

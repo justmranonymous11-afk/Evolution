@@ -1,7 +1,8 @@
 // Light focused by the waves on what lies below them. The net of light is illustrative; its strength
 // follows the streamed wave height, and it moves only with simulated time. Its sizes are those of real
 // water: waves focus at about six times their length, so the meshes grow with the depth, and the width
-// of the star, waves too small to focus and scattering soften the threads in proportion to it.
+// of the star, waves too small to focus and scattering soften the threads in proportion to it. In less than
+// about a metre of water the meshes would be smaller than the least one drawn, so the net fades there.
 const float NET_MESH = 0.16;    // width of a mesh over the depth
 const float NET_LEAST = 0.15;   // smallest mesh drawn, metres; each next size is twice as wide
 const float NET_SIZES = 4.0;
@@ -27,7 +28,7 @@ float net(vec3 q, float size, float blur) {
 
 // Light of the star at `depth` below the waves against its mean, seen with `px` metres per pixel.
 float caustics(vec3 p, vec3 up, vec3 star, float depth, float waves, float px) {
-  float strength = uLamp.z * smoothstep(0.0, 0.06, waves) * exp(-0.10 * depth) * smoothstep(0.02, 0.4, depth);
+  float strength = uLamp.z * smoothstep(0.0, 0.06, waves) * exp(-0.10 * depth) * smoothstep(0.3, 1.2, depth);
   float mesh = max(NET_MESH * depth, NET_LEAST);
   strength *= 1.0 - smoothstep(0.10, 0.5, px / mesh);
   if (strength < 0.01) return 1.0;

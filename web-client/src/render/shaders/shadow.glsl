@@ -3,7 +3,6 @@
 uniform sampler2DShadow uShadowMap;
 uniform sampler2D uShadowDepth; // the same map, read as depth
 
-const float STAR_SPREAD = 0.0046;  // half the width of the star at a distance of one
 const float WATER_SPREAD = 0.024;  // the same after a metre of water; it grows with the root of the depth
 const float SHADOW_DEEP = 4.0;     // depth of the map over its width
 
@@ -21,8 +20,9 @@ float softShadow(vec3 s, float depth, float bias) {
     float z = textureLod(uShadowDepth, s.xy + r * vec2(cos(a), sin(a)), 0.0).r;
     if (z < s.z - bias) { sum += z; found += 1.0; }
   }
-  if (found < 0.5) return 1.0;
-  float away = (s.z - sum / found) * SHADOW_DEEP; // in widths of the map
+  // In widths of the map. The few looks can all miss what casts a shadow here, so finding nothing is no
+  // proof of light: then the edge is drawn at its sharpest.
+  float away = found < 0.5 ? 0.0 : (s.z - sum / found) * SHADOW_DEEP;
   float blur = clamp(away * spread, 0.0010, wide);
   float lit = 0.0;
   for (int i = 0; i < taps; i++) {

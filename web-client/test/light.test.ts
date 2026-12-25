@@ -108,7 +108,7 @@ describe('surface of the sea', () => {
   it('never draws more slope than the wind gives', () => {
     const waves = Number(medium.match(/float most = ([\d.]+) \* rough/)?.[1])
     expect(share.reduce((a, b) => a + b, 0) + waves).toBeLessThan(0.85) // the rest is left to the glare
-    expect(medium).toContain('0.006 + 0.00512 * wind')
+    expect(medium).toContain('0.003 + 0.00512 * wind') // Cox and Munk (1954), clean sea
   })
 
   it('has a glitter of mean one', () => {
@@ -119,10 +119,79 @@ describe('surface of the sea', () => {
   })
 })
 
-it('shadows widen as the disc of the star does', () => {
-  const { STAR_SPREAD, WATER_SPREAD } = constants(glsl('shadow.glsl'))
+it('shadows widen as the disc of the star does, which is as wide in the sky', () => {
+  const { STAR_SPREAD } = constants(glsl('light.glsl'))
+  const { WATER_SPREAD } = constants(glsl('shadow.glsl'))
   expect(STAR_SPREAD).toBeCloseTo(Math.tan((0.53 / 2) * (Math.PI / 180)), 3)
   expect(WATER_SPREAD).toBeGreaterThan(STAR_SPREAD)
+})
+
+it('a shadow stands though no probe has found what casts it', () => {
+  expect(glsl('shadow.glsl')).not.toMatch(/return 1\.0/)
+})
+
+it('the triangles of the ground take no part in its light', () => {
+  expect(glsl('ground.frag')).not.toMatch(/dFd[xy]/)
+})
+
+describe('ripple marks', () => {
+  const { RIPPLE, RIPPLE_PATCH, RIPPLE_TURN } = constants(glsl('ground.frag'))
+  // `ripples()` of ground.frag on level ground whose normal is z, and the wind along x.
+  const K = (2 * Math.PI) / RIPPLE
+  let seed = 1
+  const random = (): number => (seed = (seed * 48271) % 2147483647) / 2147483647
+  const patches = new Map<string, number[]>()
+  const patch = (key: string): number[] => {
+    const r = patches.get(key) ?? [random(), random(), random()]
+    patches.set(key, r)
+    return r
+  }
+  /** Gradient of the phase over K, or null where no crest is drawn. */
+  const slope = (p: number[]): number[] | null => {
+    const q = p.map((v) => v / RIPPLE_PATCH)
+    const sum = [0, 0, 0, 0, 0, 0] // the wave, then its gradient
+    let all = 0
+    for (let k = 0; k < 8; k++) {
+      const at = [k & 1, (k >> 1) & 1, k >> 2].map((o, i) => Math.floor(q[i]) + o)
+      const d = at.map((v, i) => q[i] - v)
+      const near = 1 - d.reduce((a, v) => a + v * v, 0)
+      if (near <= 0) continue
+      const r = patch(at.join())
+      const turn = (Math.floor(r[0]) - r[0] + 0.5) * RIPPLE_TURN
+      const run = [Math.cos(turn), Math.sin(turn)]
+      const phase = K * at.reduce((a, v, i) => a + (p[i] - v * RIPPLE_PATCH) * (run[i] ?? 0), 0) + 2 * Math.PI * r[1]
+      const [c, s, high] = [Math.cos(phase), Math.sin(phase), 0.4 + 1.2 * r[2]]
+      const weight = high * near * near
+      sum[0] += weight * c
+      sum[1] += weight * s
+      all += weight
+      for (const i of [0, 1]) {
+        const fade = high * near * (-4 / (RIPPLE_PATCH * K)) * d[i]
+        sum[2 + i] += fade * c - weight * s * run[i]
+        sum[4 + i] += fade * s + weight * c * run[i]
+      }
+    }
+    const high = sum[0] ** 2 + sum[1] ** 2
+    if (Math.sqrt(high) / all < 0.14) return null
+    return [0, 1].map((i) => (sum[0] * sum[4 + i] - sum[1] * sum[2 + i]) / high)
+  }
+  const slopes = Array.from({ length: 20_000 }, () => slope([60 * random(), 60 * random(), 60 * random()])).filter((g) => g !== null)
+  const share = (v: number[], q: number): number => v.sort((a, b) => a - b)[Math.floor(q * v.length)]
+
+  it('are as far apart as the README says, nearly everywhere', () => {
+    const apart = slopes.map((g) => (100 * RIPPLE) / Math.hypot(...g))
+    expect(readFileSync(new URL('../README.md', import.meta.url), 'utf8')).toContain('ripple marks 11.5 cm apart')
+    expect(share(apart, 0.5)).toBeCloseTo(11.5, 0)
+    expect(share(apart, 0.05)).toBeGreaterThan(9)
+    expect(share(apart, 0.95)).toBeLessThan(14)
+  })
+
+  it('lie across the wind, with no rings', () => {
+    const off = slopes.map((g) => (Math.abs(Math.atan2(g[1], g[0])) * 180) / Math.PI)
+    expect(share(off, 0.5)).toBeLessThan(12)
+    expect(share(off, 0.95)).toBeLessThan(25)
+    expect(slopes.length).toBeGreaterThan(18_000) // crests end in few places only
+  })
 })
 
 it('the frame block is filled exactly', () => {

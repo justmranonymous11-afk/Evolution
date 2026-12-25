@@ -13,7 +13,7 @@ import { noiseTexture } from './noise'
 import { starColor } from './spectrum'
 import { TerrainMap } from './terrain_map'
 import { type LifeTint, lifeTint } from './tint'
-import { expectedExposure, type Place } from './exposure'
+import { DAYLIGHT_EXPOSURE, expectedExposure, type Place } from './exposure'
 import { daylightAt, whiteBalance } from './water'
 import { wavesAt } from './waves'
 
@@ -80,6 +80,8 @@ interface Buffers {
 export class Renderer {
   readonly creatures: Creatures
   lampOn = false
+  /** Exposure of the last picture against that for level ground at noon under a clear sky. */
+  longer = 1
   private readonly gl: GL
   private readonly canvas: HTMLCanvasElement
   private readonly programs: Record<'ground' | 'creature' | 'shadow' | 'relief' | 'contact' | 'medium' | 'snow' | 'lens' | 'bloom' | 'film', Program>
@@ -482,6 +484,7 @@ export class Renderer {
     } else if (close > 0) this.exposure += (wanted - this.exposure) * (1 - Math.exp(-dt / 0.3))
     this.closeUp = close
     const exposure = Math.exp(Math.log(0.36) * (1 - close) + this.exposure * close)
+    this.longer = exposure / DAYLIGHT_EXPOSURE
 
     const geo = cellGrid().geo[cell]
     const vector = (uv: Float32Array): V3 =>

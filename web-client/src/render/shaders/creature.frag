@@ -146,8 +146,14 @@ void main() {
   // same body and not the bed.
   vec2 bend = vec2(dot(n, uRight.xyz), dot(n, uUp.xyz)) * radius / px * 0.5;
   vec3 flesh = color / max(1.0 - pass, vec3(0.05)) * exp(-0.35 - 2.0 * photo * uAbsorb);
-  color += mix(flesh, textureLod(uBehind, (gl_FragCoord.xy - bend) / uDepth.zw, 0.0).rgb,
-    1.0 - smoothstep(0.35, 0.80, dot(-re, vLimb))) * pass;
+  vec4 behind = textureLod(uBehind, (gl_FragCoord.xy - bend) / uDepth.zw, 0.0);
+  if (behind.a < 0.99 && l.depth > 0.0) {
+    // No ground there: the glow of the open water, up to its surface.
+    float climb = -dot(v, up);
+    float way = climb > 0.0 ? min(l.depth / max(climb, 0.02), 14.0) : 14.0;
+    behind.rgb += (1.0 - behind.a) * waterGlow(up, r, -climb, way, -dot(v, l.dir));
+  }
+  color += mix(flesh, behind.rgb, 1.0 - smoothstep(0.35, 0.80, dot(-re, vLimb))) * pass;
 
   // Wet surface. Soft tissue nearly matches the index of water; cuticle and mineral do not. Mineral
   // grains under the skin show only as glitter inside the highlights, where they mirror the light.

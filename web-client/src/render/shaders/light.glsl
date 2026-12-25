@@ -3,6 +3,7 @@
 const vec3 RAYLEIGH_TAU = vec3(0.050, 0.112, 0.262); // vertical, 640 / 540 / 450 nm
 const vec3 HAZE_ABSORB = vec3(0.10, 0.42, 1.00);     // organic haze: absorbs blue
 const float STAR_E = 10.0;
+const float STAR_SPREAD = 0.0046; // half the width of the star at a distance of one: 0.53 degrees across
 
 // Coastal sea water, per metre at 620 / 545 / 455 nm: one sees about 8 m far. Not streamed; `water.ts`
 // holds the same values.

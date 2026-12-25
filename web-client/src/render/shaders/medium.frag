@@ -71,10 +71,15 @@ vec3 air(vec3 o, vec3 d, float t0, float t1, float dither, out vec3 trans) {
   return sum;
 }
 
+// The most a pixel holds, with its colour kept.
+vec3 held(vec3 c) { return c * min(1.0, 400.0 / max(max(c.r, max(c.g, c.b)), 1e-6)); }
+
 // The sky beyond the star is not simulated, so space stays black.
 vec3 starDisc(vec3 d) {
-  float c = dot(d, uSun.xyz);
-  return STAR_E * uSun.w * uStar.rgb * 260.0 * smoothstep(0.99994, 0.99997, c);
+  float away = length(d - uSun.xyz);
+  if (away > 2.0 * STAR_SPREAD) return vec3(0.0);
+  float edge = 0.7 * uLens.w; // a pixel
+  return STAR_E * uSun.w * uStar.rgb / (PI * sq(STAR_SPREAD)) * (1.0 - smoothstep(STAR_SPREAD - edge, STAR_SPREAD + edge, away));
 }
 
 // Cheap sky for reflections and for looking up out of the water.
@@ -93,8 +98,8 @@ vec3 skyDome(vec3 o, vec3 d, float spread, bool disc) {
   return c;
 }
 
-// Mean square slope of the sea at a wind, m/s: Cox and Munk (1954).
-float seaRoughness(float wind) { return 0.006 + 0.00512 * wind; }
+// Mean square slope of a clean sea at a wind, m/s: Cox and Munk (1954).
+float seaRoughness(float wind) { return 0.003 + 0.00512 * wind; }
 
 // A noise sample eased between texels, so that slopes made of it show no facets.
 vec3 eased(vec3 q) {
@@ -161,21 +166,23 @@ vec4 seaSurface(vec3 p, vec3 up, float px, vec4 f2) {
 }
 
 // Glitter: waves too small to draw still flash one by one where few of them mirror the star. A flicker of
-// mean one, in cells of about two pixels that stay on the sea and turn with simulated time.
+// mean one, eased between points two to four pixels apart that stay on the sea and turn with simulated time.
 float glitter(vec3 p, float px) {
-  float size = 2.0 * px;
-  float level = log2(size);
+  float level = log2(2.0 * px);
   float cell = exp2(floor(level) + 1.0);
   float sum = 0.0;
-  for (int i = 0; i < 2; i++) {
-    vec3 c = floor(ASLANT * p / cell);
-    vec3 h = fract(c * vec3(0.1031, 0.1030, 0.0973));
+  for (int i = 0; i < 16; i++) {
+    vec3 q = ASLANT * p / (i < 8 ? cell : 0.5 * cell);
+    vec3 corner = vec3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
+    vec3 f = fract(q);
+    f = f * f * (3.0 - 2.0 * f);
+    vec3 share = mix(1.0 - f, f, corner);
+    vec3 h = fract((floor(q) + corner) * vec3(0.1031, 0.1030, 0.0973));
     h += dot(h, h.yxz + 33.33);
     vec2 r = fract((h.xx + h.yz) * h.zy);
     float turn = 0.5 + 0.5 * sin(2.0 * PI * (r.x + uDrift.w * (1.0 + floor(r.y * 5.0)) * 0.7));
     float flash = pow(turn, 6.0) * 4.433; // mean one
-    sum += flash * (i == 0 ? fract(level) : 1.0 - fract(level));
-    cell *= 0.5;
+    sum += flash * share.x * share.y * share.z * (i < 8 ? fract(level) : 1.0 - fract(level));
   }
   return sum;
 }
@@ -267,7 +274,7 @@ vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
       glow *= 1.0 + beamed * (lit / all - 1.0);
     }
     color = color * waterTransmittance(t * murk) + glow;
-    return vec4(min(color, vec3(400.0)), t);
+    return vec4(held(color), t);
   }
 
   float end = hit;
@@ -311,7 +318,13 @@ vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
       slopes *= low < 1.6 ? low * (3.535 + 2.181 * low) / (1.0 + low * (2.276 + 2.577 * low)) : 1.0;
       float f = fresnel(max(dot(hv, -d), 0.0), WATER_N);
       // Where the chance of a flash is small, single flashes are seen; in the middle they run together.
-      float alone = uLamp.z * exp(-3.0 * slopes * PI * var) * (1.0 - smoothstep(0.15, 0.6, px));
+      // They also run together where a pixel holds many waves, and in the light a cloud in front scatters.
+      float alone = uLamp.z * exp(-3.0 * slopes * PI * var) * (1.0 - smoothstep(0.03, 0.14, px));
+      float over = sphere(o, d, uAir.w).x;
+      if (alone > 0.02 && uCam.w > uAir.w && over > 0.0) {
+        vec3 q = normalize(o + d * over);
+        alone *= mix(1.0, exp(-cloudTau(q, over * uLens.w) / max(abs(dot(q, d)), 0.1)), smoothstep(4.0, 34.0, over));
+      }
       if (alone > 0.02 && slopes > 1e-4) slopes *= mix(1.0, glitter(p, s.x * uLens.w), 0.9 * alone);
       color += starLight(sea, mu) * f * slopes / (4.0 * max(seen, 0.1) * pow(ch, 4.0)) * shade;
       // Whitecaps: Monahan's cover for the streamed wind.
@@ -368,7 +381,7 @@ vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
     if (empty && end >= NONE) color = starDisc(d);
     color = color * trans + all;
   }
-  return vec4(min(max(color, vec3(0.0)), vec3(400.0)), min(dist, 1e4));
+  return vec4(held(max(color, vec3(0.0))), min(dist, 1e4));
 }
 
 // Share of the pixel whose rays meet the sea: its horizon is a sharp edge too.
