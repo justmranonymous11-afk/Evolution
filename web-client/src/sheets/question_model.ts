@@ -81,6 +81,8 @@ export const ruleWords = (t: SwimTest): string | null =>
   t.group_rule === null ? RULE_UNKNOWN : t.group_rule === 1 ? null : LOOSER
 
 export const worldName = (t: SwimTest): string => t.this_world ? 'This world' : `World ${t.seed}`
+/** The same seed under other settings is another world. */
+export const worldOf = (t: SwimTest): string => `${t.seed}/${t.profile}`
 
 /** "{n} of 8 directions steer to food": in how many turned trials it came closer than its shuffled twin. */
 export const directionWords = (t: SwimTest): string | null =>
@@ -114,6 +116,7 @@ export function dotsOf(q: Question): { dots: Dot[]; history: Dot[] } {
   const seedHere = here[0]?.seed
   const dots: Dot[] = []
   for (const seed of new Set(rows.map((t) => t.seed))) {
+    // An older test with the same seed but another key is not this world's score.
     const own = rows.filter((t) => t.seed === seed && (seed !== seedHere || t.this_world))
     const last = newest(own) as SwimTest
     dots.push(dot(last, 'world'))
@@ -130,17 +133,23 @@ export const untestable = (q: Question): SwimTest[] => {
   const rows = counting(q)
   return [...new Set(rows.map((t) => t.seed))].filter((s) => !rows.some((t) => t.seed === s && has(t)))
     .map((s) => newest(rows.filter((t) => t.seed === s)) as SwimTest)
+    // For this world it stands above.
+    .filter((t) => !t.this_world || q.here.state !== 'nobody_fits')
 }
 
 /** Tests that do not count now. They have a chart of their own. */
 export const apart = (q: Question): SwimTest[] => q.tests.filter((t) => !t.counts_now)
 
-/** A round number of millimetres that holds every gain on both sides of zero. */
+const STEPS = [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]
+/**
+ * A round number of millimetres that holds every gain on both sides of zero, and never less than a
+ * fifth of one: a gain of a few thousandths must not look like much.
+ */
 export function reachOf(gains: number[]): number {
-  const most = Math.max(0, ...gains.map(Math.abs)) * 1.12
-  if (most === 0) return 1
+  if (gains.length === 0) return 1
+  const most = Math.max(0.2, ...gains.map((g) => 1.12 * Math.abs(g)))
   const decade = 10 ** Math.floor(Math.log10(most))
-  return Number(((([1, 2, 5, 10]).find((s) => s * decade >= most) ?? 10) * decade).toPrecision(6))
+  return Number(((STEPS.find((s) => s * decade >= most) ?? 10) * decade).toPrecision(6))
 }
 
 /** Ten times drift, or more when a test was faster. */

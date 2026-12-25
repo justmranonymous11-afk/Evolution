@@ -283,7 +283,7 @@ class WatchView {
     const arrival = await this.host.go({ to: 'body', id: w.id, cell: w.cell })
     if (this.gone.signal.aborted || this.watched !== w || this.phase !== 'going') return
     if (arrival === 'interrupted') {
-      this.set('going', this.focused('You took the camera.'), make('div', { class: 'bar' }, this.button('Go on to the body', () => void this.travel(), 'act main')))
+      this.set('going', make('p', { class: 'lead', role: 'status' }, 'You took the camera.'), make('div', { class: 'bar' }, this.button('Go on to the body', () => void this.travel(), 'act main')))
       this.page.querySelector('button')?.focus({ preventScroll: true })
       return
     }

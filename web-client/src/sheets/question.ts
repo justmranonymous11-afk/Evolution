@@ -13,7 +13,7 @@ import type { Host, Sheet, SheetName, Stop, WorldRef } from './host'
 import {
   apart, AWAY, barWords, COLUMNS, countedWords, directionWords, dotsOf, FLOOR, gainWords, hereWords, hollow, LOOSER, type Met, NOBODY, NONE_YET,
   openingWords, PASSED_TITLE, passedWords, passing, type Question, REASONS, type Reason, reasonsOf, repeatsOf, reachOf, ruleWords, speedMet, speedWords,
-  steeringMet, tableRows, TITLE, topOf, unchangedWords, untestable, worldName,
+  steeringMet, tableRows, TITLE, topOf, unchangedWords, untestable, worldName, worldOf,
 } from './question_model'
 import { noAnswer, waiting } from './states'
 import { counted, mm, n, replaced, sentence, shortDate } from './words'
@@ -123,8 +123,8 @@ const RING: Record<Met, string> = {
   'not known': 'M10.9 3.1a5.5 5.5 0 1 1 -7.8 0',
 }
 /** A filled ring for met, an open one for not met, one with a gap for not known; always with the word. */
-function standing(met: Met): HTMLElement {
-  return make('span', { class: 'met', 'data-met': met }, svg('svg', { width: 14, height: 14, viewBox: '0 0 14 14', 'aria-hidden': 'true' }, svg('path', { d: RING[met] })), met)
+function standing(met: Met, word: string = met): HTMLElement {
+  return make('span', { class: 'met', 'data-met': met }, svg('svg', { width: 14, height: 14, viewBox: '0 0 14 14', 'aria-hidden': 'true' }, svg('path', { d: RING[met] })), word)
 }
 
 const spotName = (t: SwimTest): string => [
@@ -140,9 +140,9 @@ function describe(q: Question, t: SwimTest, see: ((t: SwimTest) => void) | null)
   const steers = directionWords(t)
   const out = [
     make('h3', {}, worldName(t)),
-    make('p', { class: 'quiet' }, `Tick ${n(t.tick)}${t.repeat_of === null ? '' : ', a repeat'}`),
+    make('p', { class: 'quiet' }, `Tick ${n(t.tick)}${t.repeat_of === null ? '' : ', a repeat'}${t.counts_now ? '' : `, settings \u201c${t.profile}\u201d`}`),
     row(speedMet(q, t), figure('speed_over_drift', speedWords(t.speed_over_drift ?? 0), t.tick, { label: `Speed in multiples of drift, ${about}` }), ' times drift'),
-    row(steeringMet(q, t), figure('steering_gain', gainWords(t.steering_gain_mm ?? 0), t.tick, { label: `Steering gain, ${about}` }), ' mm closer to food'),
+    row(steeringMet(q, t), figure('steering_gain', gainWords(t.steering_gain_mm ?? 0), t.tick, { label: `Steering gain, ${about}` }), ' mm steering gain'),
     ...(steers === null || !t.directions ? [] : [make('p', {}, ...replaced(steers, [[n(t.directions.positive), figure('positive_trials', n(t.directions.positive), t.tick, { label: `Directions that steer to food, ${about}` })]]), '.')]),
     make('p', {}, figure('bodies_tested', n(t.bodies), t.tick, { label: `Bodies tested, ${about}` }), t.bodies === 1 ? ' body tested' : ' bodies tested',
       ...(t.group_rule === null ? ['.'] : [', group rule ', figure('group_rule', String(t.group_rule), t.tick, { label: `Rule for the group, ${about}` }), '.'])),
@@ -165,9 +165,11 @@ interface Charted {
 function mainChart(q: Question, wanted: string | null, see: (t: SwimTest, focus: boolean) => void): Charted {
   const { dots, history } = dotsOf(q)
   const passed = q.counted.passed
+  /** With many worlds only this one is named in the drawing. */
+  const few = dots.filter((d) => d.kind === 'world').length <= 3
   const spots = dots.map((d): Spot => ({
     x: d.gain, y: d.speed, shape: d.kind, hollow: hollow(d.test), name: spotName(d.test),
-    ...(d.kind === 'world' && d.test.this_world ? { label: 'this world' } : {}),
+    ...(d.kind === 'world' && (d.test.this_world || few) ? { label: d.test.this_world ? 'this world' : `world ${d.test.seed}` } : {}),
   }))
   const at = (id: string | null): number | null => {
     const i = dots.findIndex((d) => d.test.id === id)
@@ -181,8 +183,8 @@ function mainChart(q: Question, wanted: string | null, see: (t: SwimTest, focus:
     side: MAIN, reach: reachOf(dots.map((d) => d.gain)), low: FLOOR, top: topOf(dots.map((d) => d.speed)),
     xBar: q.bars.steering_gain_mm_above, yBar: q.bars.speed_over_drift_above,
     names: { y: 'Speed, in multiples of drift', x: 'Steering gain, mm', left: 'farther from food', right: 'closer to food' },
-    notes: { fast: 'Fast, but not towards food', steady: 'Towards food, but too slow' },
-    corner: { text: passed === 0 ? NONE_YET : `Passing: ${counted(passed, 'world')}`, filled: passed > 0 },
+    notes: { fast: 'Fast, not to food', steady: 'To food, too slow' },
+    corner: { text: passed === 0 ? NONE_YET : `Passing: ${counted(passed, 'world')}`, taken: dots.some((d) => d.test.reached_both), filled: passed > 0 },
     spots, history: history.map((d) => dots.indexOf(d)), chosen, choose: tell, xFormat: gainWords,
   })
   tell(chosen)
@@ -203,6 +205,7 @@ function framed(chart: Quadrant, side: HTMLElement, table: () => { caption: stri
   const pair = withTable(drawing, table, bar, (on) => pair.root.classList.toggle('as-table', on))
   pair.root.classList.add('quadrant-pair')
   pair.root.append(side)
+  if (table().rows.length === 0) bar.remove()
   return { root: pair.root, stop: () => chart.stop() }
 }
 
@@ -221,7 +224,7 @@ function apartChart(q: Question, tests: SwimTest[], wanted: string | null): Char
     side: ASIDE, reach: reachOf(shown.map((t) => t.steering_gain_mm as number)), low: FLOOR, top: topOf(shown.map((t) => t.speed_over_drift as number)),
     xBar: q.bars.steering_gain_mm_above, yBar: q.bars.speed_over_drift_above,
     names: { y: 'Speed, in multiples of drift', x: 'Gain, mm', left: '', right: '' },
-    corner: { text: '', filled: false }, spots, chosen, choose: tell, xFormat: gainWords,
+    corner: { text: '', taken: true, filled: false }, spots, chosen, choose: tell, xFormat: gainWords,
   })
   tell(chosen)
   const reasons = reasonsOf(shown)
@@ -230,7 +233,7 @@ function apartChart(q: Question, tests: SwimTest[], wanted: string | null): Char
   const pair = framed(chart, make('div', { class: 'quadrant-side' }, beside, key), () => ({ caption: 'Tests that do not count now', columns: COLUMNS, rows: tableRows(tests) }))
   const root = make('section', { class: 'question-apart' },
     make('h3', {}, 'Earlier tests, which do not count now'),
-    make('p', { class: 'quiet' }, `They are drawn apart, with another scale across, because their physics or their way of measuring is no longer used.${both.length === 0 ? '' : ` ${counted(both.length, 'test')} of ${counted(new Set(both.map((t) => t.seed)).size, 'world')} ${both.length === 1 ? 'lies' : 'lie'} beyond both bars.`}`),
+    make('p', { class: 'quiet' }, `They are drawn apart, with another scale across, because their physics or their way of measuring is no longer used.${both.length === 0 ? '' : ` ${counted(both.length, 'test')} of ${counted(new Set(both.map(worldOf)).size, 'world')} ${both.length === 1 ? 'lies' : 'lie'} beyond both bars.`}`),
     pair.root)
   return { root, stop: pair.stop }
 }
@@ -267,7 +270,7 @@ function repeats(q: Question, passed: SwimTest): HTMLElement {
   if (all.length === 0) return make('p', {}, 'The test has not been repeated yet.')
   const good = all.filter((t) => t.reached_both).length
   return make('section', { class: 'question-repeats' }, make('h3', {}, `Repeated ${n(all.length)} ${all.length === 1 ? 'time' : 'times'}. ${n(good)} passed.`),
-    make('ul', {}, ...all.map((t) => make('li', {}, standing(t.reached_both ? 'met' : 'not met'),
+    make('ul', {}, ...all.map((t) => make('li', {}, standing(t.reached_both ? 'met' : 'not met', t.reached_both ? 'passed' : 'not passed'),
       make('span', {}, `${speedWords(t.speed_over_drift ?? 0)} times drift, ${gainWords(t.steering_gain_mm ?? 0)} mm`), make('span', { class: 'quiet' }, directionWords(t) ?? '')))))
 }
 

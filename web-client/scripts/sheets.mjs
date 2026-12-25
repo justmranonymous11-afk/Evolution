@@ -112,6 +112,42 @@ async function measure(what = '') {
   check(`nothing is wider than the sheet${what}`, wide <= 0, `${wide} px`)
 }
 const cuts = () => page.evaluate(() => window.sheetsTest.cuts)
+/** What the sheets asked of the picture, and what they sent to the server. */
+const did = () => page.evaluate(() => window.sheetsTest.fake.did)
+const sent = (path) => page.evaluate((p) => window.sheetsTest.asked.filter((a) => a.method === 'POST' && a.path.startsWith(p)), path)
+/** Opens the sheet of a case from the button on the test page, with the keyboard. */
+async function openSheet(query, name, button, like = {}) {
+  await visit(query, like)
+  await tabTo(button)
+  await page.keyboard.press('Enter')
+  await page.waitForSelector(`[data-sheet="${name}"]`)
+}
+const body = () => text('.sheet:not([hidden]) .sheet-body')
+async function has(words, what = words) {
+  const all = await body()
+  check(what, all.includes(words), all.includes(words) ? '' : all.slice(0, 300))
+}
+async function hasNot(words, what) {
+  check(what, !(await body()).includes(words))
+}
+/** The sheet scrolled so that this element stands at its top. */
+const scrollTo = (selector) => page.evaluate((s) => { document.querySelector(s)?.scrollIntoView({ block: 'start' }) }, selector)
+/** The whole sheet in one picture, however long it is. */
+async function whole(name) {
+  if (!values.out) return
+  const need = await page.evaluate(() => {
+    const b = document.querySelector('.sheet:not([hidden]) .sheet-body')
+    return innerHeight + b.scrollHeight - b.clientHeight
+  })
+  if (need > height) await page.setViewportSize({ width: page.viewportSize().width, height: Math.min(need + 4, 6000) })
+  await page.waitForTimeout(250)
+  await shot(name)
+}
+/** Rings, spots and words of the focus: whether it can be seen where it is. */
+const focusSeen = () => page.evaluate(() => {
+  const e = document.activeElement
+  return e.matches(':focus-visible') && getComputedStyle(e).outlineStyle !== 'none' && parseFloat(getComputedStyle(e).outlineWidth) >= 1
+})
 
 const parts = {
   async 'line-founder'() {
@@ -391,6 +427,419 @@ const parts = {
     const all = await page.evaluate(() => [...document.querySelectorAll('.fate')].map((p) => p.innerText.replace(/\s+/g, ' ').trim()))
     check('five fates give their sentences', all.length >= 5, all.join(' | '))
     await shot('fate_words')
+  },
+
+  async watch() {
+    await openSheet('case=watch', 'watch', 'Look')
+    await waitFor('.sheet-body', 'Pick one for me')
+    check('the main button has the focus', (await focus()) === 'Pick one for me', await focus())
+    await has('The server picks one living body at random. You watch it for 256 ticks, about 20 seconds, and say what you saw.')
+    await has('An instrument finds what it was told to look for. You may see something nobody thought of measuring.', 'it says why a person is needed')
+    await shot('watch_offer')
+    await measure()
+
+    // A whole watch with the keyboard alone.
+    await openSheet('case=watch&speed=64', 'watch', 'Look')
+    await waitFor('.sheet-body', 'Pick one for me')
+    await page.keyboard.press('Enter')
+    await waitFor('.sheet-body', 'On the way to organism')
+    check('the readings are hidden on the way', (await did()).includes('hide'))
+    await shot('watch_on_the_way')
+    await page.waitForSelector('.watch[data-phase="watching"]')
+    await page.waitForTimeout(1500)
+    await shot('watch_running')
+    const line = await page.evaluate(() => Number(document.querySelector('[role=progressbar]').getAttribute('aria-valuenow')))
+    check('a thin line fills', line > 0 && line < 256, line)
+    await page.keyboard.press('w')
+    check('W does not throw the watch away', await page.locator('.watch[data-phase="watching"]').count() === 1)
+    await page.waitForSelector('.watch[data-phase="question"]')
+    await waitFor('.sheet-body', 'Did it move by itself?')
+    check('nothing measured is shown before the answer', !/\d mm|by its own force/.test(await body()))
+    await shot('watch_question')
+    await measure(', question')
+    await page.keyboard.press('1')
+    check('a key chooses, and the words are next', await page.evaluate(() => document.activeElement.matches('textarea')))
+    await page.keyboard.type('It bent twice and then let go.')
+    await shot('watch_question_chosen')
+    await tabTo('Put it in the log')
+    await page.keyboard.press('Enter')
+    await page.waitForSelector('.watch[data-phase="done"]')
+    const [answer] = await sent('api/watch/')
+    check('the answer and the words are sent with the key of this browser', answer?.body.answer === 'moved_by_itself' && answer.body.text === 'It bent twice and then let go.' && /^[0-9a-f]{64}$/.test(answer.key))
+    check('the readings are shown again', (await did()).at(-1) !== 'hide' && (await did()).includes('show'), (await did()).join(' '))
+    await shot('watch_measured_disagree')
+    await whole('watch_measured_disagree_whole')
+    await measure(', measured')
+    await has('You and the instrument disagree. Both are in the log.', 'a disagreement is said')
+    await tabTo('Take another watch')
+    await page.keyboard.press('Enter')
+    await waitFor('.sheet-body', 'Pick one for me')
+    check('another one begins at the offer, with the focus', (await focus()) === 'Pick one for me', await focus())
+    await page.keyboard.press('Escape')
+    await page.waitForFunction(() => !document.querySelector('.sheet:not([hidden])'))
+    check('the focus goes back to where it came from', (await focus()).startsWith('Look'), await focus())
+
+    // The other answers.
+    await openSheet('case=watch&speed=128', 'watch', 'Look')
+    await waitFor('.sheet-body', 'Pick one for me')
+    await page.keyboard.press('Enter')
+    await page.waitForSelector('.watch[data-phase="question"]')
+    await page.keyboard.press('2')
+    await tabTo('Put it in the log')
+    await page.keyboard.press('Enter')
+    await page.waitForSelector('.watch[data-phase="done"]')
+    await shot('watch_measured_agree')
+
+    // Left early.
+    await openSheet('case=watch&speed=32', 'watch', 'Look')
+    await waitFor('.sheet-body', 'Pick one for me')
+    await page.keyboard.press('Enter')
+    await page.waitForSelector('.watch[data-phase="watching"]')
+    await page.keyboard.press('Escape')
+    await page.waitForTimeout(400)
+    const [left] = await sent('api/watch/')
+    check('a watch that is left is stored as not finished', left?.body.answer === 'not_finished', JSON.stringify(left?.body))
+    check('leaving shows the readings and lets the body go', (await did()).includes('show') && (await did()).includes('let go'), (await did()).join(' '))
+  },
+
+  async 'watch-states'() {
+    const begin = async (name, speed = 64) => {
+      await openSheet(`case=${name}&speed=${speed}`, 'watch', 'Look')
+      await waitFor('.sheet-body', 'Pick one for me')
+      await page.waitForTimeout(300)
+    }
+    await begin('watch-died')
+    await page.keyboard.press('Enter')
+    await waitFor('.sheet-body', 'It died while you were watching')
+    await shot('watch_died')
+    await has('It died while you were watching, at tick 41,056. That is a complete watch.')
+    await tabTo('Put it in the log')
+    await page.keyboard.press('Enter')
+    await page.waitForSelector('.watch[data-phase="done"]')
+    await shot('watch_died_done')
+    check('died is the answer', (await sent('api/watch/'))[0]?.body.answer === 'died')
+
+    await openSheet('case=watch-paused&speed=0', 'watch', 'Look')
+    await waitFor('.sheet-body', 'The world is paused, so there is nothing to watch.')
+    check('a paused world has no button to begin', await page.locator('.sheet-body button').count() === 0)
+    await shot('watch_paused')
+
+    await begin('watch-old-server')
+    await has('The log does not answer. You can watch, but it will not be counted.', 'without the log it says so before')
+    await shot('watch_log_away')
+    await page.keyboard.press('Enter')
+    await page.waitForSelector('.watch[data-phase="question"]')
+    await page.keyboard.press('3')
+    await shot('watch_log_away_question')
+    await tabTo('Done')
+    await page.keyboard.press('Enter')
+    await waitFor('.sheet-body', 'This watch was not counted.')
+    await shot('watch_not_counted')
+    check('nothing is sent', (await sent('api/watch/')).length === 0)
+
+    await begin('watch-log-stops')
+    await page.keyboard.press('Enter')
+    await waitFor('.sheet-body', 'You can watch, but it will not be counted.')
+    check('the reason comes back to the offer with the focus on the button', (await focus()) === 'Pick one for me', await focus())
+    await shot('watch_log_stops')
+
+    await begin('watch-answer-lost')
+    await page.keyboard.press('Enter')
+    await page.waitForSelector('.watch[data-phase="question"]')
+    await page.keyboard.press('4')
+    await tabTo('Put it in the log')
+    await page.keyboard.press('Enter')
+    await waitFor('.sheet-body', 'Retry')
+    check('an answer that did not arrive can be sent again', (await focus()) === 'Retry', await focus())
+    await shot('watch_answer_lost')
+
+    for (const [name, words] of [['watch-limit', 'watches'], ['watch-nobody', 'awake']]) {
+      await begin(name)
+      await page.keyboard.press('Enter')
+      await page.waitForSelector('.watch .said')
+      const said = await text('.watch .said')
+      check(name, said.includes(words), said)
+      await shot(name.replaceAll('-', '_'))
+    }
+    await begin('watch-gone')
+    await page.keyboard.press('Enter')
+    await waitFor('.sheet-body', 'It was no longer awake when you got there.')
+    check('a body that is gone is stored as not finished', (await sent('api/watch/'))[0]?.body.answer === 'not_finished')
+    await shot('watch_gone')
+    await begin('watch-interrupted')
+    await page.keyboard.press('Enter')
+    await waitFor('.sheet-body', 'You took the camera.')
+    check('the way on has the focus', (await focus()) === 'Go on to the body', await focus())
+    await shot('watch_interrupted')
+    await page.keyboard.press('Enter')
+    await page.waitForSelector('.watch[data-phase="watching"]')
+    check('it goes on to the same body', (await did()).filter((d) => d.startsWith('go ')).length === 2)
+
+    await openSheet('case=watch&speed=128', 'watch', 'Look', { viewport: { width: 390, height: 844 } })
+    await waitFor('.sheet-body', 'Pick one for me')
+    await measure(', narrow')
+    await page.keyboard.press('Enter')
+    await page.waitForSelector('.watch[data-phase="watching"]')
+    await shot('watch_running_narrow')
+    await page.waitForSelector('.watch[data-phase="question"]')
+    await page.keyboard.press('1')
+    await measure(', narrow question')
+    await tabTo('Put it in the log')
+    await page.keyboard.press('Enter')
+    await page.waitForSelector('.watch[data-phase="done"]')
+    await measure(', narrow measured')
+    await shot('watch_measured_narrow')
+  },
+
+  async looks() {
+    await visit('case=watch&speed=64')
+    for (const [what, near] of [['too far', { distance_m: 3.5, near_ms: 9000, by_person: true }], ['too short', { distance_m: 1, near_ms: 2900, by_person: true }], ['a flight', { distance_m: 1, near_ms: 9000, by_person: false }]]) {
+      await page.evaluate((n) => { window.sheetsTest.fake.near.set({ cell: 12, ...n }) }, near)
+      await page.waitForTimeout(200)
+      check(`${what} is no look`, (await sent('api/looks')).length === 0)
+    }
+    await page.evaluate(() => { window.sheetsTest.fake.near.set({ cell: 1855, distance_m: 2, near_ms: 3100, by_person: true }) })
+    await page.waitForTimeout(500)
+    const first = await sent('api/looks')
+    check('a quiet look counts by itself, once', first.length === 1 && first[0].body.cell === 1855, JSON.stringify(first.map((f) => f.body)))
+    await page.evaluate(() => { window.sheetsTest.fake.near.set(null) })
+    await page.evaluate(() => { window.sheetsTest.fake.near.set({ cell: 1855, distance_m: 2, near_ms: 3100, by_person: true }) })
+    await page.waitForTimeout(500)
+    check('the same place is not counted twice in a visit', (await sent('api/looks')).length === 1)
+  },
+
+  async keep() {
+    // A whole keep with the keyboard alone.
+    await openSheet('case=keep', 'keep', 'Keep')
+    await page.waitForSelector('.keep input')
+    check('the first field has the focus', await page.evaluate(() => document.activeElement.matches('.keep input')))
+    await shot('keep_form')
+    await measure()
+    await page.keyboard.type('Long one')
+    await page.keyboard.press('Tab')
+    await page.keyboard.type('It held on to the same stone the whole time.')
+    await page.keyboard.press('Tab')
+    await page.keyboard.type('Mira')
+    await shot('keep_filled')
+    await page.keyboard.press('Tab')
+    await page.keyboard.press('Enter')
+    await waitFor('.sheet-body', 'Specimen')
+    await page.waitForFunction(() => !document.querySelector('.keep input'))
+    const [one] = await sent('api/specimens')
+    check('the three fields are sent', one?.body.name === 'Long one' && one.body.signed === 'Mira' && one.body.organism === 88871, JSON.stringify(one?.body))
+    await shot('keep_done')
+    await measure(', done')
+    check('the file can be loaded', (await page.getAttribute('.sheet-body a[download]', 'href')).startsWith('api/specimen/'))
+    await tabTo('See specimen')
+    await page.keyboard.press('Enter')
+    await page.waitForSelector('[data-sheet="collection"] .specimen')
+    await shot('keep_then_collection')
+
+    for (const name of ['keep-dead', 'keep-old-server']) {
+      await openSheet(`case=${name}`, 'keep', 'Keep')
+      await page.waitForTimeout(500)
+      const said = await body()
+      check(name, said.length > 0 && !(await page.locator('.keep input').count()), said)
+      await shot(name.replaceAll('-', '_'))
+    }
+    for (const name of ['keep-too-late', 'keep-genes', 'keep-already', 'keep-limit', 'keep-busy']) {
+      await openSheet(`case=${name}`, 'keep', 'Keep')
+      await page.waitForSelector('.keep input')
+      await page.keyboard.type('Long one')
+      await page.keyboard.press('Enter')
+      await page.waitForFunction(() => /[a-z]/.test(document.querySelector('.keep .state')?.textContent ?? '') && !/Waiting/.test(document.querySelector('.keep .state').textContent))
+      check(name, true, await text('.keep .state'))
+      await shot(name.replaceAll('-', '_'))
+    }
+    await openSheet('case=keep', 'keep', 'Keep', { viewport: { width: 390, height: 844 } })
+    await page.waitForSelector('.keep input')
+    await measure(', narrow')
+    await shot('keep_narrow')
+  },
+
+  async collection() {
+    await openSheet('case=collection', 'collection', 'The collection')
+    await page.waitForSelector('.specimen')
+    await shot('collection')
+    await measure()
+    await page.waitForFunction(() => document.querySelector('.wall-bar p').textContent !== '')
+    await tabTo('Line has ended')
+    await page.keyboard.press('Enter')
+    check('the filter can be set with the keyboard', await page.evaluate(() => document.activeElement.getAttribute('aria-pressed')) === 'true')
+    await openSheet('case=collection-many', 'collection', 'The collection')
+    await page.waitForSelector('.specimen')
+    await shot('collection_many')
+    await whole('collection_many_whole')
+    await openSheet('case=collection-others', 'collection', 'The collection')
+    await page.waitForSelector('.specimen')
+    await shot('collection_others')
+    await openSheet('case=collection-empty', 'collection', 'The collection')
+    await waitFor('.sheet-body', 'Nothing has been kept yet.')
+    await shot('collection_empty')
+    await openSheet('case=collection-offline', 'collection', 'The collection')
+    await waitFor('.sheet-body', 'Retry')
+    await shot('collection_offline')
+    await openSheet('case=collection-many', 'collection', 'The collection', { viewport: { width: 390, height: 844 } })
+    await page.waitForSelector('.specimen')
+    await measure(', narrow')
+    await shot('collection_narrow')
+  },
+
+  async log() {
+    await openSheet('case=log', 'log', 'Log')
+    await page.waitForSelector('.since .lead')
+    await page.waitForSelector('.log-row')
+    await shot('log')
+    await whole('log_whole')
+    await measure()
+    await has('Since you were last here')
+    await has('Nothing is removed: corrections are new entries.', 'the header says that nothing is removed')
+    await page.setViewportSize({ width, height })
+    await tabTo('Check the log')
+    await page.keyboard.press('Enter')
+    await waitFor('.log-entries', 'The chain holds.')
+    await shot('log_check')
+    await tabTo('Write a note')
+    await page.keyboard.press('Enter')
+    check('a note begins in its field', await page.evaluate(() => document.activeElement.matches('.note-form textarea')))
+    await page.keyboard.type('Two of them lie on each other near the ridge.')
+    await shot('log_note')
+    await tabTo('Put it in the log')
+    await page.keyboard.press('Enter')
+    await waitFor('.log-entries', 'Waiting for the owner to read it. It is stored.')
+    check('the note is sent with its tick', (await sent('api/notes'))[0]?.body.tick >= 40960)
+    await tabTo('Watches')
+    await page.keyboard.press('Enter')
+    await page.waitForTimeout(400)
+    check('the kinds filter the entries', (await page.evaluate(() => window.sheetsTest.asked.at(-1).path === 'api/log')))
+    await tabTo('Delete my words')
+    await page.keyboard.press('Enter')
+    check('deleting asks first, and the safe answer has the focus', (await focus()) === 'Keep them', await focus())
+    await shot('log_delete_asks')
+    check('nothing is sent yet', (await sent('api/mine/')).length === 0)
+    await page.keyboard.press('Shift+Tab')
+    await page.keyboard.press('Enter')
+    await waitFor('.log-yours', 'deleted')
+    check('one\'s words are deleted', (await sent('api/mine/')).length === 1)
+    await shot('log_deleted')
+
+    await openSheet('case=log-first-visit', 'log', 'Log')
+    await page.waitForSelector('.log-row')
+    await hasNot('Since you were last here', 'a first visit has no such block')
+    await shot('log_first_visit')
+    await page.evaluate(() => { document.querySelector('button.log-seq').focus() })
+    await page.keyboard.press('Enter')
+    await page.waitForSelector('.log-more')
+    await shot('log_details')
+    await openSheet('case=log-broken', 'log', 'Log')
+    await page.waitForSelector('.log-row')
+    await tabTo('Check the log')
+    await page.keyboard.press('Enter')
+    await waitFor('.log-entries', 'The chain does not hold.')
+    await shot('log_broken')
+  },
+
+  async 'log-states'() {
+    for (const [name, words] of [
+      ['log-since-founders', 'Since you were last here'], ['log-little', 'Little changed. That is a result too.'], ['log-long-away', 'Everyone here now comes from 41 of the 1,240'],
+      ['log-restarted', 'What you kept is still in the collection.'],
+    ]) {
+      await openSheet(`case=${name}`, 'log', 'Log')
+      await waitFor('.since', words)
+      check(name, true, await text('.since'))
+      await shot(name.replaceAll('-', '_'))
+    }
+    await openSheet('case=log-long-away', 'log', 'Log')
+    await page.waitForSelector('.remain')
+    await tabTo('Table')
+    await page.keyboard.press('Enter')
+    await page.waitForSelector('.since table')
+    await shot('log_since_table')
+    for (const [name, words] of [['log-empty', 'The log is empty. The first entry could be yours.'], ['log-offline', 'The log does not answer.'], ['log-old-server', 'does not answer']]) {
+      await openSheet(`case=${name}`, 'log', 'Log')
+      await waitFor('.sheet-body', words)
+      check(name, true, await body())
+      await shot(name.replaceAll('-', '_'))
+    }
+    await openSheet('case=log', 'log', 'Log', { viewport: { width: 390, height: 844 } })
+    await page.waitForSelector('.log-row')
+    await page.waitForSelector('.remain')
+    await measure(', narrow')
+    await shot('log_narrow')
+    await scrollTo('.log-list')
+    await shot('log_narrow_entries')
+  },
+
+  async question() {
+    await openSheet('case=question', 'question', 'Question')
+    await page.waitForSelector('.quadrant svg')
+    await page.waitForSelector('.day')
+    await shot('question')
+    await whole('question_whole')
+    await measure()
+    await page.setViewportSize({ width, height })
+    const all = await body()
+    for (const words of ['Nobody knows.', 'None of the 2 worlds tested under the present physics has passed.', '4 earlier worlds reached both numbers in at least one stored test, under physics that is no longer used.', 'Passing: none yet', 'Tested under the present physics: 2 worlds. Passed: 0. Fastest: 0.297 times drift.', 'This bar has not changed since 26 November 2026.', 'Earlier tests, which do not count now']) {
+      check(`it says "${words}"`, all.includes(words))
+    }
+    check('the outlined corner is empty', await page.evaluate(() => {
+      const c = document.querySelector('.quadrant .corner rect').getBoundingClientRect()
+      return ![...document.querySelectorAll('.quadrant')[0].querySelectorAll('.spot')].some((s) => {
+        const b = s.getBoundingClientRect()
+        const [x, y] = [(b.left + b.right) / 2, (b.top + b.bottom) / 2]
+        return x > c.left && x < c.right && y > c.top && y < c.bottom
+      })
+    }))
+    await page.evaluate(() => { document.querySelector('.quadrant .spot[tabindex="0"]').focus() })
+    const before = await text('.spot-words')
+    await page.keyboard.press('ArrowRight')
+    check('the arrow keys go from test to test', (await text('.spot-words')) !== before, await text('.spot-words'))
+    await shot('question_by_keyboard')
+    await tabTo('Table')
+    await page.keyboard.press('Enter')
+    await page.waitForSelector('.quadrant-pair table')
+    await shot('question_table')
+    await measure(', table')
+    await scrollTo('.question-apart')
+    await page.evaluate(() => { document.querySelector('.question-apart .spot[tabindex="0"]').focus() })
+    await page.keyboard.press('ArrowRight')
+    await scrollTo('.question-apart')
+    await shot('question_apart')
+  },
+
+  async 'question-states'() {
+    for (const [name, words] of [
+      ['question-not-tested', 'This world has not been tested yet.'], ['question-nobody-fits', 'No body in this world could be tested.'], ['question-no-tests', 'Nobody knows.'],
+      ['question-prepared', 'This world is not tested'], ['question-old-server', 'does not answer'],
+    ]) {
+      await openSheet(`case=${name}`, 'question', 'Question')
+      await waitFor('.sheet-body', words)
+      check(name, true, (await body()).slice(0, 400))
+      await page.waitForTimeout(300)
+      await shot(name.replaceAll('-', '_'))
+    }
+    await openSheet('case=question-passed', 'question', 'Question')
+    await page.waitForSelector('.dishes')
+    check('the title changes', (await text('.sheet h2')) === 'Something here swims.', await text('.sheet h2'))
+    await has('Repeated 3 times. 2 passed.')
+    await shot('question_passed')
+    await whole('question_passed_whole')
+    await measure(', passed')
+    await openSheet('case=question', 'question', 'Question', { viewport: { width: 390, height: 844 } })
+    await page.waitForSelector('.quadrant svg')
+    await measure(', narrow')
+    await shot('question_narrow')
+    await scrollTo('.quadrant-pair')
+    await shot('question_narrow_chart')
+    await openSheet('case=question', 'question', 'Question', { forcedColors: 'active' })
+    await page.waitForSelector('.quadrant svg')
+    await shot('question_forced_colours')
+    await openSheet('case=question', 'question', 'Question')
+    await page.waitForSelector('.quadrant svg')
+    await page.evaluate(() => { document.documentElement.style.fontSize = '200%' })
+    await page.waitForTimeout(400)
+    await measure(', text at 200 %')
+    await shot('question_text_200')
   },
 }
 for (const [name, run] of Object.entries(parts)) {

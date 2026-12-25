@@ -32,7 +32,8 @@ export interface QuadrantOptions {
   names: { x: string; y: string; left: string; right: string }
   /** What it means to be on this side of the bars. */
   notes?: { fast: string; steady: string }
-  corner: { text: string; filled: boolean }
+  /** `taken`: a spot lies in it. `filled`: a world passed. */
+  corner: { text: string; taken: boolean; filled: boolean }
   spots: Spot[]
   /** Joined in this order: the history of one world. */
   history?: number[]
@@ -101,7 +102,8 @@ export function quadrant(o: QuadrantOptions): Quadrant {
     const decades = Y.ticks.filter((v) => Math.abs(Y(v) - Y(o.yBar)) > 1.1 * small)
     const text = (x: number, y: number, words: string, more: Record<string, string> = {}): SVGElement => svg('text', { x, y, ...more }, words)
     const [bx, by] = [X(o.xBar), Y(o.yBar)]
-    const gap = 0.45 * rem
+    // As soon as somebody is beyond both bars the corner begins at the bars, so that it holds them all.
+    const gap = o.corner.taken ? 0 : 0.45 * rem
     const corner = { x: bx + gap, y: top, width: right - bx - gap, height: by - gap - top }
 
     const axes = svg('g', { class: 'axes' },
@@ -120,7 +122,8 @@ export function quadrant(o: QuadrantOptions): Quadrant {
       text(left - 0.5 * rem, by, yText(o.yBar), { class: 'bar-value', dy: '0.35em', 'text-anchor': 'end' }))
     const beyond = svg('g', { class: `corner${o.corner.filled ? ' filled' : ''}` },
       svg('rect', { ...corner, rx: 3 }),
-      ...(o.corner.text === '' ? [] : [text(corner.x + corner.width / 2, corner.y + corner.height / 2, o.corner.text, { 'text-anchor': 'middle', dy: '0.35em' })]))
+      ...(o.corner.text === '' ? [] : [o.corner.taken ? text(right, 0.85 * rem, o.corner.text, { 'text-anchor': 'end' })
+        : text(corner.x + corner.width / 2, corner.y + corner.height / 2, o.corner.text, { 'text-anchor': 'middle', dy: '0.35em' })]))
     const notes = o.notes ? svg('g', { class: 'notes' },
       text(left + 0.6 * rem, by - 0.6 * rem, o.notes.fast), text(right - 0.6 * rem, by + 1.3 * rem, o.notes.steady, { 'text-anchor': 'end' })) : null
 
@@ -128,17 +131,20 @@ export function quadrant(o: QuadrantOptions): Quadrant {
     for (const s of o.spots) places.push([X(Math.min(o.reach, Math.max(-o.reach, s.x))), Y(held(s.y))])
     const line = svg('path', { class: 'history', d: pathOfPoints((o.history ?? []).map((i) => places[i])) })
     const dots = o.spots.map((s, i) => shapeOf(s, ...places[i]))
-    const labels = o.spots.map((s, i) => {
-      if (!s.label) return null
+    // Above its spot, and never across the upright bar.
+    const labels = o.spots.flatMap((s, i) => {
+      if (!s.label) return []
       const [x, y] = places[i]
-      const flip = x > right - 7 * rem
-      return text(x + (flip ? -0.9 : 0.9) * rem, y, s.label, { class: 'spot-label', dy: y > bottom - rem ? '-0.6em' : '0.35em', 'text-anchor': flip ? 'end' : 'start' })
-    }).filter((l) => l !== null)
+      const half = 0.24 * rem * s.label.length + 4
+      const [from, to] = x < bx ? [left, bx] : [bx, right]
+      const at = Math.min(Math.max(x, from + half), to - half)
+      return [text(at, y + (y - top < 1.9 * rem ? 1.7 : -0.95) * rem, s.label, { class: 'spot-label', 'text-anchor': 'middle' })]
+    })
     ring = svg('circle', { class: 'ring', r: 10, visibility: 'hidden' })
     box.style.height = `${size}px`
     box.querySelector('svg')?.remove()
     box.prepend(svg('svg', { width: size, height: size, viewBox: `0 0 ${short(size)} ${short(size)}`, 'aria-hidden': 'true' },
-      axes, ...(notes ? [notes] : []), beyond, bars, line, ...dots, ring, ...labels))
+      axes, beyond, bars, line, ...(notes ? [notes] : []), ...dots, ring, ...labels))
     buttons.forEach((b, i) => { b.style.transform = `translate(${short(places[i][0])}px, ${short(places[i][1])}px) translate(-50%, -50%)` })
     mark()
   }
