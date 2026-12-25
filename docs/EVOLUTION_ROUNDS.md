@@ -138,4 +138,6 @@ evidence unless it says so.
 On the cloud machine: seed 20261221 at rate 0.2 on to tick 200,000 (twin of the finished run at 0.05), and the normal world
 from tick 200,000 without its floating bodies, with a twin that loses as many bodies drawn at random (closes entry 4).
 
-Free for another computer: brief 5.2 with seed 20261224 (both rates, to tick 80,000), and all of 5.3.
+Also here since 14:08 UTC: brief 5.3 (design, switch and filter; its long runs follow only if the filter passes).
+
+Free for another computer: brief 5.2 with seed 20261224 (both rates, to tick 80,000).
