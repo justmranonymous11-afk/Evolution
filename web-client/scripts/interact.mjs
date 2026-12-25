@@ -9,6 +9,7 @@ import { mkdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
+import { LAND } from './land.mjs'
 
 const { chromium } = createRequire(import.meta.url)('playwright')
 const { values } = parseArgs({
@@ -128,7 +129,10 @@ try {
         const up = app.where(s.cell), eye = app.nav.view.dir
         if (up[0] * eye[0] + up[1] * eye[1] + up[2] * eye[2] < 0.6) continue
         const p = app.screenOf(up.map((c) => c * (app.world.radiusM + app.terrain.ground(up))))
-        if (p && p.x > 0.3 * w && p.x < 0.7 * w && p.y > 0.2 * h && p.y < 0.8 * h) return { cell: s.cell, x: p.x, y: p.y, up }
+        if (!p || p.x < 0.3 * w || p.x > 0.7 * w || p.y < 0.2 * h || p.y > 0.8 * h) continue
+        // The mouse stands on whole pixels, which are a quarter of a metre wide from there.
+        const x = Math.round(p.x), y = Math.round(p.y)
+        return { cell: s.cell, x, y, up: app.groundAt(x, y) }
       }
       return null`)
     if (!found) throw new Error('no populated sea bed in sight')
@@ -235,15 +239,7 @@ try {
   await open(`pixels=${values.pixels}`)
   await run(`app.go('planet', true)`)
   await settle()
-  const coast = await run(`const w = app.canvas.clientWidth, h = app.canvas.clientHeight
-    for (let r = 0; r < 0.4; r += 0.02) for (let a = 0; a < 6.2; a += 0.3) {
-      const x = w * 0.5 + r * h * Math.cos(a), y = h * 0.5 + r * h * Math.sin(a), d = app.groundAt(x, y)
-      if (!d || app.terrain.ground(d) < app.terrain.seaLevelM + 1) continue
-      const life = app.nearestLife(app.world.surface.smooth(d).cell), up = life && app.where(life.cell)
-      // Where organisms are near, a click leads down to them instead.
-      if (!up || up[0] * d[0] + up[1] * d[1] + up[2] * d[2] < Math.cos(6 / app.world.radiusM)) return { x, y, d }
-    }
-    return null`)
+  const coast = await run(LAND)
   if (coast) {
     await page.mouse.click(coast.x, coast.y)
     await settle()

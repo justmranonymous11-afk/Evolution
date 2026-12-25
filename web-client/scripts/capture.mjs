@@ -8,6 +8,7 @@ import { mkdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
+import { LAND } from './land.mjs'
 
 const { chromium } = createRequire(import.meta.url)('playwright')
 
@@ -92,6 +93,15 @@ try {
 
   await shot('planet', `app.go('planet', true)`)
   await shot('limb', `app.go('terminator', true)`)
+  // Where a click on land leads, from the overview.
+  if (!only || only.includes('land')) {
+    await resize(SMALL)
+    await run(`app.go('planet', true)`)
+    await page.waitForTimeout(300)
+    await settle()
+    if (await run(LAND)) await shot('land', `const p = (() => { ${LAND} })(); app.click(p.x, p.y)`)
+    else console.log('note: no land without organisms in sight, no picture of it')
+  }
   const beds = await run('return app.bedScenes.map((s) => ({ cell: s.cell, creatures: s.creatures.length }))')
   if (beds.length === 0) problems.push('no populated sea bed in the streamed world')
   else {

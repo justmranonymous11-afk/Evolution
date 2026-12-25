@@ -35,8 +35,8 @@ npm run shots -- --url http://127.0.0.1:8080 --out <folder>
 npm run interact -- --url http://127.0.0.1:8080 --out <folder>
 ```
 
-`shots` needs a served page, a world-server and a globally installed playwright. It takes seven
-1600x900 pictures (two of the planet, a sea bed, three bodies, a fourth body with its card) and fails
+`shots` needs a served page, a world-server and a globally installed playwright. It takes eight
+1600x900 pictures (two of the planet, land, a sea bed, three bodies, a fourth body with its card) and fails
 on any console, page, request or shader error, and when the organism it selected is not in the picture. It prints, but does not fail on, the software rasteriser's note that
 reading a picture back stalls it. A close-up takes one to two minutes on a busy machine.
 
