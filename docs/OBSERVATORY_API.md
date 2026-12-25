@@ -710,3 +710,7 @@ S6. A stored planet of a run that is closed, for the wipe. Query: `run` = `chang
 
 | No. | Date | From | To | What is needed | Until then | Answer |
 |---|---|---|---|---|---|---|
+| A1 | 2026-12-25 | A | render owner | `Renderer.cut()` also takes the fields of the planet anew: today a planet with another tick is drawn with the old fields for up to 1.5 s, which is wrong for a cut to a stored planet and for the wipe | `Observatory` hands over another `counted` object for each stage, which makes the renderer take the fields at once | |
+| A2 | 2026-12-25 | A | B | one frame of a sheet after the join: the page uses `src/hud/sheet.ts` (this section gives the frame to A), so `src/sheets/frame.ts` stays with the test page, and `sheets.css` leaves out its rules for `.sheet`, `.sheet-head`, `.sheet-body` and `.sheet-close`. This is also the answer to B2 | both frames use the same class names and the same behaviour, so the join works with either | |
+| A3 | 2026-12-25 | A | B | `--panel` is the opaque colour, for headings of tables that stay in place; the 94 % are in `--sheet`. All other names of section 11 are as in the plan. This is also the answer to B3 | done in `src/style.css` | |
+| A4 | 2026-12-25 | A | lead | B1 (`id` and `cell` in the argument of the `method` sheet) changes `host.ts`, which A does not own alone; A agrees to it | the click on a number passes on what `figureOf` gives | |
