@@ -14,14 +14,30 @@ import { watchSheet } from './watch'
 
 const has = (sheet: SheetName): boolean => sheets[sheet] !== undefined
 
+const once = <T>(build: () => T): (() => T) => {
+  let built: T | null = null
+  return () => built ??= build()
+}
+// The small helpers of the frame ask for `sheets` too, and the sheets use those helpers. So nothing is built
+// while the modules are still being read: which of them is read first must not matter.
+const built = {
+  method: once(() => methodSheet()),
+  line: once(() => lineSheet(has)),
+  watch: once(() => watchSheet(has)),
+  keep: once(() => keepSheet(has)),
+  collection: once(() => collectionSheet()),
+  log: once(() => logSheet(has)),
+  question: once(() => questionSheet(has)),
+}
+
 export const sheets: Sheets = {
-  method: methodSheet(),
-  line: lineSheet(has),
-  watch: watchSheet(has),
-  keep: keepSheet(has),
-  collection: collectionSheet(),
-  log: logSheet(has),
-  question: questionSheet(has),
+  get method() { return built.method() },
+  get line() { return built.line() },
+  get watch() { return built.watch() },
+  get keep() { return built.keep() },
+  get collection() { return built.collection() },
+  get log() { return built.log() },
+  get question() { return built.question() },
 }
 
 /** The last tick seen is written down this often, and when the page is left. */

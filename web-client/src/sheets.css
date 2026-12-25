@@ -359,12 +359,17 @@ button.log-seq { min-height: 24px; min-width: 24px; padding: 0; border: 0; backg
   .remain-then { text-align: left; }
   .wall-bar { flex-wrap: wrap; }
 }
-/* Low windows: the chart of the question gives up size, not its lower end, and the button of Keep stays in sight. */
+/* Low windows: the drawings give up size, so that the chart keeps its lower end, Keep its button and the line its foot. */
 @media (max-height: 48.75em) and (min-width: 56.01em) {
   .sheet-body:has(> .keep) > .lead { font-size: 1.1rem; }
   .sheet-body > .lead + .keep { margin-top: 0.9rem; }
   .keep { gap: 0.6rem; }
   .keep textarea { height: 4rem; }
+  .sheet-body.line { gap: 0.5rem; overflow: auto; }
+  .line-stage { width: 62%; align-self: center; }
+  .line-words { min-height: 4.7rem; }
+  .line-said { font-size: 1.1rem; }
+  .line-window { min-height: 8rem; }
   .question { gap: 0.9rem; }
   .question > .lead { font-size: 1.1rem; max-width: 46rem; }
   .question > .quadrant-pair { grid-template-columns: minmax(0, 20rem) minmax(0, 1fr); margin: 0; }
