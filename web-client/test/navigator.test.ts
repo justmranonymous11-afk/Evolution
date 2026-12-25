@@ -41,6 +41,62 @@ describe('navigator', () => {
     expect(v.heading).toBeCloseTo(-1.1, 6)
   })
 
+  const far: View = { dir: unit([-0.8, 0.1, 0.2]), height: BED + 0.03, distance: 0.2, heading: -1.1, tilt: 1.3, shift: [0.1, 0] }
+
+  it('says how a flight ended', async () => {
+    const n = nav()
+    n.update(0)
+    const whole = n.flyTo(far, 0)
+    settle(n, 0)
+    await expect(whole).resolves.toBe('arrived')
+    const broken = n.flyTo(start, 20_000)
+    n.update(20_300)
+    n.zoom(1.2, null)
+    await expect(broken).resolves.toBe('interrupted')
+    const other = n.flyTo(start, 40_000)
+    const next = n.flyTo(far, 40_100)
+    await expect(other).resolves.toBe('interrupted')
+    settle(n, 40_100)
+    await expect(next).resolves.toBe('arrived')
+  })
+
+  it('ends a flight at its end point when asked to', async () => {
+    const n = nav()
+    n.update(0)
+    const landing = n.flyTo(far, 0)
+    n.update(100)
+    n.finish()
+    await expect(landing).resolves.toBe('arrived')
+    const v = n.update(116)
+    expect(v.distance).toBeCloseTo(0.2, 9)
+    expect(dot(v.dir, far.dir)).toBeCloseTo(1, 12)
+    expect(n.moving).toBe(false)
+  })
+
+  it('lets a flight end at another place at the same time', async () => {
+    const n = nav()
+    n.update(0)
+    const landing = n.flyTo(far, 0)
+    const before = n.update(200)
+    const other: View = { ...far, dir: unit([-0.79, 0.14, 0.2]), distance: 0.3 }
+    n.redirect(other, 200, null)
+    expect(n.update(201).distance / before.distance).toBeCloseTo(1, 1)
+    const v = settle(n, 217)
+    await expect(landing).resolves.toBe('arrived')
+    expect(dot(v.dir, other.dir)).toBeCloseTo(1, 12)
+    expect(v.distance).toBeCloseTo(0.3, 9)
+  })
+
+  it('turns with the sky about the axis of the planet', () => {
+    const n = nav({ distance: 150 })
+    n.update(0)
+    n.turnWest(0.1)
+    const v = settle(n, 16)
+    expect(v.dir[2]).toBeCloseTo(start.dir[2], 9)
+    expect(Math.atan2(v.dir[1], v.dir[0]) - Math.atan2(start.dir[1], start.dir[0])).toBeCloseTo(0.1, 6)
+    expect(v.heading).toBeCloseTo(0.7, 9)
+  })
+
   it('moves the ground with the pointer', () => {
     const n = nav({ tilt: 0, heading: 0 })
     n.update(0)
