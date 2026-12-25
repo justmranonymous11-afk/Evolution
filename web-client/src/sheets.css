@@ -1,0 +1,187 @@
+/*
+ * The sheets. Colours, type and space are the tokens of the plan, section 11, which style.css defines
+ * once: --ink --panel --text --quiet --person --fault --live --rule. The two chart colours are only
+ * used here.
+ */
+:root {
+  --chart: #4a9be0;
+  --chart-person: #c98f2b;
+  --hairline: color-mix(in srgb, var(--rule) 35%, transparent);
+  --serif: "Source Serif 4", "Source Serif Pro", Georgia, "Times New Roman", serif;
+}
+
+/* A number that opens its method sheet, in every lane. The padding makes a target of 24 px without moving the line. */
+button.figure {
+  display: inline; padding: 0.4rem 0; margin: -0.4rem 0; border: 0; background: none; color: inherit; font: inherit; line-height: inherit;
+  text-align: inherit; cursor: pointer; font-variant-numeric: tabular-nums;
+  text-decoration: underline dotted 1px; text-decoration-color: var(--rule); text-underline-offset: 0.22em;
+}
+button.figure:hover { text-decoration-color: currentColor; }
+
+.sheet {
+  position: absolute; top: 0; right: 0; bottom: 0; z-index: 5; display: flex; flex-direction: column; box-sizing: border-box;
+  width: 32rem; max-width: 100%; padding: 1.5rem 1.5rem 0; pointer-events: auto; text-shadow: none;
+  color: var(--text); background: var(--panel); border-left: 1px solid var(--hairline);
+  font-size: 1rem; line-height: 1.45; animation: sheet-in 180ms ease-out;
+}
+.sheet-46 { width: 46rem; }
+.sheet-band { top: auto; left: 0; width: auto; height: 11rem; padding: 0.75rem 1.5rem 0; border-left: 0; border-top: 1px solid var(--hairline); }
+@keyframes sheet-in { from { transform: translateX(16px); opacity: 0; } }
+.sheet-band { animation-name: band-in; }
+@keyframes band-in { from { transform: translateY(16px); opacity: 0; } }
+
+.sheet-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; flex: none; }
+.sheet-head h2 { margin: 0; font: 500 1.6rem/1.25 var(--serif); letter-spacing: 0; color: var(--text); }
+.sheet-head h2:focus { outline: none; }
+.sheet-close {
+  flex: none; width: max(2rem, 24px); height: max(2rem, 24px); margin: -0.1rem -0.5rem 0 0; border: 0; background: none;
+  color: var(--quiet); font-size: 1.6rem; line-height: 1; cursor: pointer;
+}
+.sheet-close:hover { color: var(--text); }
+.sheet-body { flex: 1; min-height: 0; margin: 1rem -1.5rem 0; padding: 0 1.5rem 1.5rem; overflow: auto; scrollbar-width: thin; scrollbar-color: var(--rule) transparent; }
+.sheet h3 { margin: 0 0 0.25rem; font-size: 0.85rem; font-weight: 500; color: var(--quiet); }
+.sheet :where(p) { margin: 0; }
+.sheet a { color: inherit; text-decoration-color: var(--rule); text-underline-offset: 0.2em; }
+.sheet a:hover { text-decoration-color: currentColor; }
+.sheet code { font: 0.92em/1.4 ui-monospace, "JetBrains Mono", "SF Mono", Menlo, monospace; overflow-wrap: anywhere; }
+.sheet :focus-visible, button.figure:focus-visible { outline: 2px solid var(--person); outline-offset: 2px; border-radius: 2px; }
+.quiet { color: var(--quiet); }
+.unseen { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+.act {
+  min-height: max(2rem, 24px); padding: 0.25rem 0.85rem; border: 1px solid var(--rule); border-radius: 4px; background: none;
+  color: var(--text); font: inherit; cursor: pointer;
+}
+.act:hover:not(:disabled) { border-color: var(--text); }
+.act[aria-pressed="true"] { background: var(--text); border-color: var(--text); color: var(--ink); }
+.act:disabled { color: var(--quiet); border-color: var(--hairline); cursor: default; }
+.act.main { border-color: var(--text); }
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+
+.state { color: var(--quiet); }
+.state.failed { display: grid; justify-items: start; gap: 0.75rem; color: var(--text); }
+
+/* Tables: the same numbers as the drawing. */
+.table { overflow: auto; max-height: 100%; }
+.table table { width: 100%; border-collapse: collapse; font-size: 0.92rem; font-variant-numeric: tabular-nums; }
+.table caption { padding-bottom: 0.5rem; text-align: left; color: var(--quiet); }
+.table th, .table td { padding: 0.35rem 0.75rem 0.35rem 0; text-align: left; vertical-align: top; font-weight: 400; border-bottom: 1px solid var(--hairline); }
+.table thead th { position: sticky; top: 0; color: var(--quiet); background: var(--ink); }
+.table .number { text-align: right; }
+
+/* Charts. */
+.with-table { display: grid; gap: 0.5rem; }
+.with-table .bar { justify-content: flex-end; }
+.with-table figure { margin: 0; }
+.plot { width: 100%; }
+.plot svg { display: block; overflow: visible; font: 0.85rem Inter, system-ui, sans-serif; font-variant-numeric: tabular-nums; }
+.plot text { fill: var(--quiet); }
+.plot .axes line { stroke: var(--hairline); stroke-width: 1; }
+.plot .line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.plot .dashed { stroke-dasharray: 6 3; stroke-linecap: butt; }
+.plot path.ink-plain { stroke: var(--text); }
+.plot path.ink-accent { stroke: var(--chart); }
+.plot path.ink-person { stroke: var(--chart-person); }
+.plot .band path { fill: none; stroke: var(--quiet); stroke-width: 1; }
+.plot .band .wash { fill: var(--quiet); fill-opacity: 0.18; stroke: none; }
+.plot .rule line { stroke: var(--text); stroke-width: 1.5; }
+.plot .rule text { fill: var(--text); }
+.plot .dots circle { stroke: var(--ink); stroke-width: 2; paint-order: stroke; }
+.plot .dots.ink-plain circle { fill: var(--text); }
+.plot .dots.ink-accent circle { fill: var(--chart); }
+.plot .dots.ink-person circle { fill: var(--chart-person); }
+.plot .dots .hollow { fill: var(--ink); stroke: var(--text); stroke-width: 1.75; }
+.plot .cross { stroke: var(--quiet); stroke-width: 1; }
+.plot .ring { fill: none; stroke: var(--person); stroke-width: 2; }
+.readout { min-height: 1.45em; color: var(--quiet); font-size: 0.92rem; font-variant-numeric: tabular-nums; }
+
+/* Body pictures. */
+.portrait { display: block; }
+.scale-bar { display: inline-flex; flex-direction: column; gap: 0.25rem; font-size: 0.85rem; color: var(--text); }
+.scale-bar .bar-line { display: block; height: 0.4rem; border: 1.5px solid var(--text); border-top: 0; }
+/* Stored, not live: a double line around it, and a label that says so. */
+.double { border: 1px solid var(--text); outline: 1px solid var(--text); outline-offset: 2px; }
+
+/* How it was measured. */
+.method-value { padding-bottom: 1rem; border-bottom: 1px solid var(--hairline); }
+.method-name { color: var(--quiet); }
+.method-number { font-size: 2.6rem; line-height: 1.15; font-weight: 500; overflow-wrap: anywhere; }
+.method { display: grid; gap: 1.5rem; padding-top: 1rem; }
+.facts { margin: 0; display: grid; gap: 0.6rem; }
+.facts > div { display: grid; grid-template-columns: 1fr auto; column-gap: 1rem; }
+.facts dt { color: var(--text); }
+.facts dd { margin: 0; text-align: right; }
+.facts dd.quiet { grid-column: 1 / -1; text-align: left; }
+.origin { display: grid; gap: 0.6rem; padding-top: 1.5rem; border-top: 1px solid var(--hairline); }
+.sheet .origin h3 { font: 500 1.25rem/1.3 var(--serif); color: var(--text); }
+.checks { margin: 0; padding: 0; list-style: none; display: grid; gap: 0.4rem; }
+.checks li { display: grid; grid-template-columns: 4.2rem 1fr; }
+.checks .standing { color: var(--quiet); }
+.checks [data-standing="fail"] .standing { color: var(--text); font-weight: 600; }
+.origin summary { min-height: 24px; padding: 0.25rem 0; cursor: pointer; color: var(--quiet); }
+.origin details .checks { margin-top: 0.5rem; color: var(--quiet); }
+
+/* The line. */
+.sheet-body.line { display: flex; flex-direction: column; gap: 0.75rem; padding-bottom: 0; overflow: hidden; }
+.line-words { display: grid; align-content: start; min-height: 6.6rem; }
+.line-said { font: 400 1.25rem/1.4 var(--serif); font-variant-numeric: tabular-nums; text-wrap: pretty; }
+p.line-said.more { margin-top: 0.25rem; }
+.line-count { display: grid; grid-template-columns: auto 1fr; column-gap: 0.75rem; align-items: baseline; font-variant-numeric: tabular-nums; }
+.line-count b { font-size: 3.2rem; line-height: 1.1; font-weight: 500; }
+.line-count .quiet { grid-column: 1 / -1; }
+.hold { touch-action: none; user-select: none; -webkit-user-select: none; }
+.hold:active { background: var(--text); color: var(--ink); }
+.hold kbd { margin-left: 0.6rem; font: inherit; font-size: 0.85rem; opacity: 0.72; }
+.line-about { font-size: 0.92rem; }
+.line-window { position: relative; flex: 1; min-height: 12rem; margin: 0 -1.5rem; padding: 0 1.5rem; overflow: auto; border-top: 1px solid var(--hairline); scrollbar-width: thin; scrollbar-color: var(--rule) transparent; }
+.line-window:focus { outline: none; }
+.line-thread { position: relative; margin-top: 2rem; }
+.line-strand { position: absolute; top: 0; left: 0; display: block; overflow: visible; }
+.line-strand .strand { fill: none; stroke: var(--rule); stroke-width: 0.09; }
+.line-strand .strand.cut { stroke-dasharray: 0.28 0.32; }
+.line-strand .leader { fill: none; stroke: var(--hairline); stroke-width: 0.08; }
+.line-strand .aside { fill: none; stroke: var(--rule); stroke-width: 0.07; stroke-opacity: 0.7; }
+.line-strand .knot { fill: var(--rule); }
+.line-strand.bright { clip-path: inset(0 0 100% 0); }
+.line-strand.bright .strand { stroke: var(--text); stroke-width: 0.13; }
+.line-strand.bright .aside { stroke: var(--quiet); stroke-opacity: 1; }
+.line-strand.bright .knot { fill: var(--text); }
+.line-mark { position: absolute; top: -0.55rem; left: 1.25rem; width: 1.1rem; height: 1.1rem; border: 2px solid var(--person); border-radius: 50%; pointer-events: none; }
+.line-stops { margin: 0; padding: 0; list-style: none; }
+.line-stop {
+  position: absolute; left: 3.6rem; right: 0; transform: translateY(-50%); display: flex; align-items: center; gap: 1rem;
+  padding: 0; border: 0; background: none; color: var(--quiet); font: inherit; text-align: left; cursor: pointer;
+}
+.line-picture { flex: none; width: 7.4rem; }
+.line-stop.is-now .line-picture, .line-stop.is-end .line-picture { width: 0; margin-right: -1rem; }
+.line-label { display: grid; font-variant-numeric: tabular-nums; }
+.line-label b { font-weight: 500; color: inherit; }
+.line-stop:hover, .line-stop[aria-current] { color: var(--text); }
+.line-stop .portrait { opacity: 0.62; }
+.line-stop:hover .portrait, .line-stop[aria-current] .portrait { opacity: 1; }
+.line-tail { position: absolute; left: 3.6rem; right: 0; display: grid; justify-items: start; gap: 0.75rem; padding-bottom: 3rem; }
+.line-foot { flex: none; display: flex; align-items: flex-end; gap: 1.5rem; margin: 0 -1.5rem; padding: 0.6rem 1.5rem 0.9rem; border-top: 1px solid var(--hairline); font-size: 0.85rem; }
+.line-foot { align-items: center; }
+.line-foot p { flex: 1; }
+.line-scale:empty { display: none; }
+.line-stage { position: relative; flex: none; margin: 3px; }
+.line-stage .portrait, .line-empty { width: 100% !important; aspect-ratio: 29 / 12; height: auto !important; }
+.line-stage figcaption { position: absolute; top: 0.4rem; left: 0.6rem; font-size: 0.85rem; }
+.line-stage .scale-bar { position: absolute; right: 0.6rem; bottom: 0.5rem; }
+
+/* Narrow screens, and text at twice its size: the sheet is the screen. */
+@media (max-width: 900px) {
+  .sheet, .sheet-46 { left: 0; width: auto; border-left: 0; }
+}
+@media (max-height: 560px) {
+  .sheet-body.line { overflow: auto; }
+  .sheet-body.line .line-window { flex: none; height: 24rem; }
+}
+@media (prefers-reduced-motion: reduce) { .sheet { animation: none; } }
+@media (forced-colors: active) {
+  .double, .act, .sheet { border-color: CanvasText; }
+  .act[aria-pressed="true"] { outline: 3px solid Highlight; }
+  .line-strand .strand, .line-strand .aside, .line-strand .leader { stroke: CanvasText; }
+  .line-strand .knot { fill: CanvasText; }
+  .line-mark { border-color: Highlight; }
+}

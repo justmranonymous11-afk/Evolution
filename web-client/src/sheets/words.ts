@@ -28,3 +28,21 @@ export function sentence(text: string, pieces: Record<string, Node | string> = {
     return piece
   })
 }
+
+/**
+ * A finished sentence with some of its words replaced, in the order they stand in it. For sentences
+ * that come whole, from contract.ts or from the server.
+ */
+export function replaced(text: string, pieces: [word: string, piece: Node][]): (Node | string)[] {
+  const out: (Node | string)[] = []
+  let rest = text
+  for (const [word, piece] of pieces) {
+    const at = rest.indexOf(word)
+    if (at < 0) continue
+    if (at > 0) out.push(rest.slice(0, at))
+    out.push(piece)
+    rest = rest.slice(at + word.length)
+  }
+  if (rest !== '') out.push(rest)
+  return out
+}

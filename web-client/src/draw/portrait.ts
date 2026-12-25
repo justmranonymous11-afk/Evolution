@@ -7,6 +7,8 @@ import type { BodyJob, BodyPixels } from './body'
 interface Order {
   key: string
   job: BodyJob
+  /** Asked again when its turn comes: a drawing that has left the page is not made. */
+  wanted: () => boolean
   done: (pixels: BodyPixels) => void
 }
 
@@ -31,7 +33,8 @@ class Studio {
 
   private next(): void {
     if (this.busy) return
-    const order = this.queue.shift()
+    let order = this.queue.shift()
+    while (order && !order.wanted()) order = this.queue.shift()
     if (!order) return
     const ready = this.kept.get(order.key)
     if (ready) {
@@ -70,6 +73,8 @@ export interface Portrait {
   root: HTMLCanvasElement
   /** Draws it at this scale; the old drawing stays until the new one is there. */
   scale(widthMm: number): void
+  /** Takes it from the page and gives up a drawing that has not begun. */
+  drop(): void
 }
 
 /**
@@ -94,6 +99,7 @@ export function portrait(key: string, body: Body, pigmentNm: number, wide: numbe
       wanted = order
       studio.draw({
         key: order, job,
+        wanted: () => order === wanted,
         done: (p) => {
           if (order !== wanted) return
           root.width = p.width
@@ -102,6 +108,10 @@ export function portrait(key: string, body: Body, pigmentNm: number, wide: numbe
           root.dataset.drawn = ''
         },
       })
+    },
+    drop() {
+      wanted = ''
+      root.remove()
     },
   }
 }
