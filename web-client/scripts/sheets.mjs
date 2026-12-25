@@ -272,6 +272,16 @@ const parts = {
     await ready()
     await press('ArrowDown', 2)
     await shot('line_without_planet')
+    await press('Home')
+    await page.keyboard.down(' ')
+    await page.waitForFunction(() => document.querySelector('.line-stage canvas'))
+    check('the picture in the sheet is never empty while it runs', await page.evaluate(() => {
+      const c = document.querySelector('.line-stage canvas')
+      return c.getContext('2d').getImageData(0, 0, c.width, c.height).data.some((v, i) => i % 4 === 3 && v > 0)
+    }))
+    await page.keyboard.up(' ')
+    await press('Home')
+    await press('ArrowDown', 2)
     check('the picture in the sheet is named', /^Body of organism 87,891 at tick 40,960, 29 parts$/.test(await page.getAttribute('.line-stage canvas', 'aria-label')))
     // A narrow screen, and text at twice its size.
     await visit('case=line-cut', { viewport: { width: 390, height: 844 }, hasTouch: true })

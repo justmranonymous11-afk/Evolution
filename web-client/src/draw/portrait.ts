@@ -71,6 +71,8 @@ const studio = new Studio()
 
 export interface Portrait {
   root: HTMLCanvasElement
+  /** Shows a smaller drawing of the same body and scale, `times` as large, until its own is there. */
+  begin(small: HTMLCanvasElement, times: number): void
   /** Draws it at this scale; the old drawing stays until the new one is there. */
   scale(widthMm: number): void
   /** Takes it from the page and gives up a drawing that has not begun. */
@@ -86,13 +88,21 @@ export function portrait(key: string, body: Body, pigmentNm: number, wide: numbe
   root.style.width = `${wide}rem`
   root.style.height = `${high}rem`
   let wanted = ''
+  const size = (): [number, number] => {
+    const px = parseFloat(getComputedStyle(document.documentElement).fontSize) * Math.min(3, Math.max(1, devicePixelRatio))
+    return [Math.round(wide * px), Math.round(high * px)]
+  }
   return {
     root,
+    begin(small, times) {
+      if (small.dataset.drawn === undefined) return
+      ;[root.width, root.height] = size()
+      const w = small.width * times
+      const h = small.height * times
+      root.getContext('2d')?.drawImage(small, (root.width - w) / 2, (root.height - h) / 2, w, h)
+    },
     scale(widthMm) {
-      const rem = parseFloat(getComputedStyle(document.documentElement).fontSize)
-      const ratio = Math.min(3, Math.max(1, devicePixelRatio))
-      const width = Math.round(wide * rem * ratio)
-      const height = Math.round(high * rem * ratio)
+      const [width, height] = size()
       const job: BodyJob = { body, pigment_nm: pigmentNm, width, height, mm_per_px: widthMm / width }
       const order = `${key}/${width}x${height}/${widthMm}`
       if (order === wanted) return

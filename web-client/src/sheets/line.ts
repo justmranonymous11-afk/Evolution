@@ -44,8 +44,13 @@ export function lineSheet(has: (sheet: SheetName) => boolean, source: Records = 
     mount(root, host, { id }): Stop {
       let view: LineView | null = null
       // The world is known a moment after the page opens.
+      let key: string | null = null
       const stopWorld = host.world.follow((world) => {
-        if (!world || view) return
+        // Another world after a restart uses the same numbers for other bodies.
+        const other = key !== null && world?.key !== undefined && world.key !== null && world.key !== key
+        key = world?.key ?? key
+        if (!world || (view && !other)) return
+        view?.stop()
         root.replaceChildren()
         view = new LineView(root, host, world, id, has, source)
       })
@@ -116,6 +121,7 @@ class LineView {
     root.append(this.stage, this.words, this.spoken,
       make('div', { class: 'bar' }, this.go, this.other), this.about, this.window, this.foot)
     this.words.append(waiting())
+    for (const e of [this.other, this.window, this.foot]) e.hidden = true
     this.foot.append(this.legend, make('p', { class: 'quiet' }, 'Each knot is a birth. A side thread is its other parent.'), this.tableSwitch)
     this.wire()
     // The main act is under the finger at once.
@@ -297,7 +303,9 @@ class LineView {
   private readonly ready = (i: number): boolean => {
     if (performance.now() - this.lastCut < 1000 / CUTS_PER_S) return false
     const b = this.stored(i)
-    return b !== undefined && b !== 'asked'
+    if (b === undefined || b === 'asked') return false
+    // The picture inside the sheet begins with the small one from the thread.
+    return Boolean(this.stage.hidden) || typeof b === 'string' || !b.body || this.drawings.get(this.keyOf(this.at[i]))?.root.dataset.drawn !== undefined
   }
 
   /** Asks for the bodies around the stop, those ahead first. */
@@ -346,7 +354,7 @@ class LineView {
     for (const p of this.drawings.values()) p.drop()
     this.drawings.clear()
     this.about.replaceChildren()
-    for (const b of [this.go, this.other, this.foot]) b.hidden = line === null
+    for (const e of [this.go, this.other, this.window, this.foot]) e.hidden = line === null
     this.legend.replaceChildren()
     if (!line) return
     this.go.disabled = this.table || this.at.length < 2
@@ -392,7 +400,7 @@ class LineView {
     if (line.end?.kind === 'record_cut') g.append(svg('path', { class: 'strand cut', d: `M${THREAD_X} ${t.length + 0.35}V${t.length + 2.2}` }))
     if (!bright) {
       this.at.forEach((s, i) => {
-        if (s.kind !== 'copy') return
+        if (s.kind === 'now') return
         const y = t.at(s.tick)
         g.append(svg('path', { class: 'leader', d: `M${THREAD_X} ${y}H${THREAD_X + 0.5}L${PICTURE_X - 0.5} ${t.middles[i]}H${PICTURE_X}` }))
       })
@@ -502,10 +510,12 @@ class LineView {
     this.staged?.drop()
     this.staged = null
     const width = this.width() * STAGE.wide / STAGE.high
-    const label = make('figcaption', {}, s.kind === 'now' ? 'No picture of the living body here.' : storedLabel(s.tick))
+    const label = make('figcaption', {}, s.kind === 'now' ? 'No living picture here.' : storedLabel(s.tick))
     if (got?.body && s.kind === 'copy') {
       const p = portrait(`${this.keyOf(s)}/stage`, got.body, got.pigment_nm, STAGE.wide, STAGE.high,
         `Body of organism ${n(s.id)} at tick ${n(s.tick)}, ${partsOf(got.body.parts.length)}`)
+      const small = this.drawings.get(this.keyOf(s))
+      if (small) p.begin(small.root, STAGE.high / PICTURE)
       p.scale(width)
       this.staged = p
       this.stage.replaceChildren(p.root, label, scaleBarOf(width, STAGE.wide, 0.3))
@@ -588,6 +598,6 @@ function stopLabel(s: StopAt, line: Line): HTMLElement {
 export const lineTable = (line: Line): Parameters<typeof tableOf>[0] => ({
   caption: `The line behind organism ${n(line.id)}, by the ${line.follow} parent, at tick ${n(line.tick)}`,
   columns: ['Steps back', 'Organism', 'Born at tick', 'Generation', 'Stored copies'],
-  rows: line.steps.map((s) => [s.step, n(s.id), s.birth_tick, s.generation,
+  rows: line.steps.map((s) => [s.step, s.id, s.birth_tick, s.generation,
     s.copies.length === 0 ? null : s.copies.map((c) => `${n(c.tick)}: ${c.state === 'dormant' ? 'dormant' : partsOf(c.nodes ?? 0)}`).join('; ')]),
 })
