@@ -41,7 +41,7 @@ GENESIS_IMPORT="$PWD/saves" GENESIS_ARGS="--bootstrap /import/world.gnsz" docker
 
 The image is a small Debian with the server and the built client. The server runs without root rights on a read-only file system, only the volume is writable, and the health check asks `/api/health`. `docker compose stop` ends it cleanly.
 
-It is compiled with the same flags as outside a container, never with `target-cpu=native`: the engine forbids that flag, and the image has to run on any x86-64 processor. Leaving it out costs nothing on the one machine tried (Xeon with AVX-512, one thread, 128 ticks of an evolved world, six pairs of runs): with the flag the same ticks took 11% more processor time and ended in the same state.
+It is compiled with the same flags as outside a container, never with `target-cpu=native`: the engine forbids that flag, and the image has to run on any x86-64 processor. Leaving it out cost nothing in the one comparison made (Xeon with AVX-512, one thread, 128 ticks of an evolved world, six pairs of runs on a busy machine): with the flag the same ticks took 11% more processor time in the median and ended in the same state. The single timings were not kept, so take this as an indication only.
 
 Tested on Linux with Docker 29: build, health, page, stop, a new container on the same volume, and a start from an evolved checkpoint, which had the same state hash after 192 ticks as the server outside the container. In that build the two build stages used copies of the pinned images that also trust the certificate of the test machine's network proxy. Docker Desktop and ARM processors have not been tried.
 

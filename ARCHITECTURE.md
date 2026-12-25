@@ -67,7 +67,7 @@ The server's database is SQLite in WAL mode:
 | `globe_frames` | quantized planet fields every 2,048 ticks |
 | `phylogeny` | parents, birth and genome hash of every organism |
 
-Any past tick is rebuilt by stepping forward from the snapshot before it, which determinism makes exact.
+Any past tick is rebuilt by stepping forward from the snapshot before it, which determinism makes exact. Field probes are the exception: they change the live world but are not recorded, so ticks between a probe and the next snapshot are rebuilt without it, and a restart in that span loses it.
 
 ## Stream
 
@@ -85,7 +85,7 @@ One thread steps all worlds and writes the database. Nobody else touches a live 
 
 World 999 is a slot for one paused QA checkpoint. There is no login: whoever reaches the port can watch, fork and probe. `docs/PHASE_B_ARCHITECTURE.md` section 1 has the measurements behind these choices.
 
-The server does not lock its database. `scripts/launch.py` does, so that two servers cannot write the same world.
+The server does not lock its database. `scripts/launch.py` does, and it also refuses a database that any other program has open. A server started by hand on an open database is not refused.
 
 ## Browser client
 
@@ -100,7 +100,7 @@ Passes of one frame (`src/render/renderer.ts`): shadow map, ground, contact shad
 | Command | Shows |
 |---|---|
 | `scripts/unit` | all Rust tests, wire samples in TypeScript, launcher tests |
-| `cargo test --release -p verification --test shaders` | every shader program parses and validates (naga, and glslangValidator if installed) |
+| `cargo test --release -p verification --test shaders` | every shader program parses and validates (naga, and glslangValidator if installed; `-- --include-ignored` requires it) |
 | `node web-client/scripts/compile-shaders.mjs` | the same programs in a real WebGL2 context |
 | `(cd web-client && npm run typecheck && npm test)` | the client's own tests |
 | `python3 scripts/static_audit.py OUT.json` | banned constructs |
@@ -108,7 +108,7 @@ Passes of one frame (`src/render/renderer.ts`): shadow map, ground, contact shad
 | `scripts/verify DIR` | Gates 1 to 3 in full; takes hours |
 | `python3 scripts/assess.py --out DIR --report DIR` | the gate matrix from the evidence in `DIR` |
 
-Thresholds are in `verification/gates.toml`, whose hash is compiled into the checks. Missing evidence counts as unverified, never as passed. The first command writes to `artifacts/` unless given a folder.
+Thresholds are in `verification/gates.toml`, whose hash is compiled into the checks. Missing or unreadable evidence counts as unverified, never as passed; so does packaging evidence from before a change to the packaging files, and a shader check that ran without glslangValidator. The first command writes to `artifacts/` unless given a folder.
 
 ## Not finished
 

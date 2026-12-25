@@ -4,7 +4,7 @@
 //! declarations that differ from GLSL ES 3.00 and leaves all other text alone, line by line. What
 //! that form cannot show (GLSL ES has no implicit int-to-float conversion, for instance) is checked
 //! on the unchanged text by glslangValidator when it is installed, and by a browser in
-//! `web-client/scripts/compile-shaders.mjs`.
+//! `web-client/scripts/compile-shaders.mjs`. `-- --include-ignored` makes glslangValidator required.
 //!
 //! `GENESIS_WEB_CLIENT=DIR` checks another copy of the client.
 use naga::valid::{Capabilities, ValidationFlags, Validator};
@@ -503,6 +503,34 @@ fn a_fault_in_any_client_shader_is_found() {
             let e = verdict.as_ref().expect_err(name);
             assert!(e.contains("Unknown variable: missingName"), "{name}: {e}");
         }
+    }
+}
+
+/// The other tests pass without glslangValidator. This one needs it, so a log that shows it as passed
+/// proves that the tool ran.
+#[test]
+#[ignore = "needs glslangValidator"]
+fn glslang_accepts_every_program_unchanged() {
+    let client = load_client();
+    // naga reads a form in which this is legal.
+    let bad = |s: &str| {
+        let b = s.replacen("void main() {", "void main() { float zz = 1;", 1);
+        assert_ne!(s, b, "no main to break");
+        b
+    };
+    for p in &client.programs {
+        let label = format!("{} + {}", p.vert, p.frag);
+        let (vert, frag) = (&client.sources[&p.vert], &client.sources[&p.frag]);
+        let link = |v: &str, f: &str| glslang(v, f).expect("glslangValidator is not installed");
+        assert_eq!(link(vert, frag), Ok(()), "{label}");
+        assert!(
+            link(&bad(vert), frag).is_err(),
+            "{label}: bad vertex shader"
+        );
+        assert!(
+            link(vert, &bad(frag)).is_err(),
+            "{label}: bad fragment shader"
+        );
     }
 }
 

@@ -4,6 +4,8 @@ evidence is absent or incomplete is reported as unverified and never counts as p
 import argparse
 import json
 import math
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 import numpy as np
@@ -14,6 +16,16 @@ from blake3 import blake3
 
 ROOT = Path(__file__).resolve().parents[1]
 FROZEN = "b04c382b83ccf0bbb3de93e2c1bc5d8646718d8b6de6369f88756cb0917e11fc"
+
+# verification/tests/shaders.rs. The last one is ignored unless it is asked for, so its line in
+# tests.log shows whether glslangValidator ran.
+SHADER_TESTS = (
+    "every_shader_program_of_the_client_is_valid",
+    "a_fault_in_any_client_shader_is_found",
+    "broken_shaders_are_refused",
+    "wgsl_is_validated",
+)
+GLSLANG_TEST = "glslang_accepts_every_program_unchanged"
 
 
 class MissingEvidence(Exception):
@@ -46,7 +58,26 @@ def read(p: Path):
 
 def evidence(folder: Path, name: str):
     p = folder / name
-    return read(p) if p.exists() else Absent(f"missing: {name}")
+    if not p.exists():
+        return Absent(f"missing: {name}")
+    try:
+        return read(p)
+    except (OSError, ValueError) as e:  # cut short, for instance
+        return Absent(f"unreadable: {name}: {type(e).__name__}: {e}")
+
+
+def changed_since(commit, files):
+    """Whether any of `files` differs from `commit`; MissingEvidence if that cannot be told."""
+    if not isinstance(commit, str) or not commit:
+        raise MissingEvidence("the evidence does not name its commit")
+    cmd = ["git", "-C", str(ROOT), "diff", "--quiet", commit, "--", *files]
+    try:
+        code = subprocess.run(cmd, capture_output=True).returncode
+    except OSError as e:
+        raise MissingEvidence(f"git cannot be run: {e}") from e
+    if code not in (0, 1):
+        raise MissingEvidence(f"commit {commit} of the evidence is not in this repository")
+    return code == 1
 
 
 def derive(fn, *args):
@@ -1012,6 +1043,7 @@ def run_missing_evidence_self_test():
     import contextlib
     import io
     import tempfile
+    from unittest import mock
 
     with tempfile.TemporaryDirectory() as td:
         out_dir, rep_dir = Path(td) / "empty folder", Path(td) / "report"
@@ -1033,14 +1065,40 @@ def run_missing_evidence_self_test():
         # A file that lacks its values is not evidence either; a failed measurement stays a failure.
         save(out_dir / "mechanisms.json", {})
         save(out_dir / "static_audit.json", {"ok": False, "finding_count": 3})
-        save(out_dir / "packaging.json", {"launcher": {"checks": {"a": True}}, "container": {"checks": {}, "reason": "no daemon"}})
-        rows = {r["requirement"]: r for r in matrix()["checks"]}
+        (out_dir / "recovery.json").write_text('{"measurement_checks": {"sig', encoding="utf-8")
+        (out_dir / "evolution_proof.json").write_text('{"ticks": 2000', encoding="utf-8")
+        launcher = {"checks": {"a": True}, "commit": "HEAD"}
+        save(out_dir / "packaging.json", {"launcher": launcher, "container": {"checks": {}, "reason": "no daemon"}})
+        # The rules of the launcher row are tried on a tree without edits of its files.
+        with mock.patch.object(sys.modules[__name__], "changed_since", lambda *_: False):
+            rows = {r["requirement"]: r for r in matrix()["checks"]}
+        assert (out_dir / "evolution_proof.json").read_text(encoding="utf-8") == '{"ticks": 2000'
+        cut = [r for r in rows.values() if r["evidence"] == "recovery.json"]
+        assert cut and all(r["status"] == "unverified" and r["note"].startswith("unreadable: recovery.json") for r in cut), cut
         observer = rows["Observer labels independent at tick 5000"]
         assert observer["status"] == "unverified" and observer["note"].startswith("incomplete evidence: KeyError"), observer
         assert next(r for n, r in rows.items() if n.startswith("Static ban audit"))["status"] == "fail"
         assert rows["One-command native launcher, run end to end"]["status"] == "pass"
         assert rows["Container image and docker-compose.yml, built and run"]["note"] == "no daemon"
         assert read(rep_dir / "subsystems.json")["gates"]["5"] == "partial"
+
+        # Evidence for another state of the packaging files, or for an unknown one, proves nothing.
+        launcher_row = "One-command native launcher, run end to end"
+        with mock.patch.object(sys.modules[__name__], "changed_since", lambda *_: True):
+            row = next(r for r in matrix()["checks"] if r["requirement"] == launcher_row)
+        assert row["status"] == "unverified" and "changed since" in row["note"], row
+        for commit, says in ((None, "does not name"), ("0" * 40, "is not in this repository")):
+            save(out_dir / "packaging.json", {"launcher": {**launcher, "commit": commit}})
+            row = next(r for r in matrix()["checks"] if r["requirement"] == launcher_row)
+            assert row["status"] == "unverified" and says in row["note"], row
+
+        # The shader row needs the validator that reads the unchanged text.
+        shader_row = "Every shader program of the browser client"
+        log = [f"test {n} ... ok" for n in SHADER_TESTS]
+        for last, status in (("ignored, needs glslangValidator", "unverified"), ("FAILED", "fail"), ("ok", "pass")):
+            (out_dir / "tests.log").write_text("\n".join([*log, f"test {GLSLANG_TEST} ... {last}"]), encoding="utf-8")
+            row = next(r for r in matrix()["checks"] if r["requirement"].startswith(shader_row))
+            assert row["status"] == status, (last, row)
     print(json.dumps({"missing_evidence_self_test": "ok"}))
 
 
@@ -1433,19 +1491,16 @@ def main(argv=None):
         raise MissingEvidence("no automated check of this exists yet")
 
     def shaders_checked():
-        names = (
-            "every_shader_program_of_the_client_is_valid",
-            "a_fault_in_any_client_shader_is_found",
-            "broken_shaders_are_refused",
-            "wgsl_is_validated",
-        )
-        if not all(any(n in line for line in tests) for n in names):
+        if not all(any(n in line for line in tests) for n in SHADER_TESTS):
             raise MissingEvidence("tests.log is from before the shader check")
-        return all(unit(n) for n in names)
+        # `ignored` in the normal run; scripts/unit and verify.py run it when the tool is there.
+        if not any(line.startswith(f"test {GLSLANG_TEST} ...") and "ignored" not in line for line in tests):
+            raise MissingEvidence("glslangValidator did not run; naga alone misses implicit int-to-float conversions")
+        return all(unit(n) for n in (*SHADER_TESTS, GLSLANG_TEST))
 
     check(
         4,
-        "Every shader program of the browser client validated by naga, broken ones refused",
+        "Every shader program of the browser client validated by naga and glslangValidator, broken ones refused",
         shaders_checked,
         "tests.log",
     )
@@ -1471,12 +1526,20 @@ def main(argv=None):
     # ---------------- GATE 5: PACKAGING ----------------
     pack = evidence(p, "packaging.json")
 
+    # Evidence counts for the state of these files that it was made with.
+    packaging_files = {
+        "launcher": ("scripts/launch.py", "scripts/heavy.py"),
+        "container": ("Dockerfile", ".dockerignore", "docker-compose.yml"),
+    }
+
     def packaged(part):
         checks = pack[part]["checks"]
         if not checks:
             raise MissingEvidence(pack[part].get("reason") or "not run")
         if "incomplete" in pack[part]:
             raise MissingEvidence(pack[part]["incomplete"])
+        if changed_since(pack[part].get("commit"), packaging_files[part]):
+            raise MissingEvidence(f"{' or '.join(packaging_files[part])} changed since commit {pack[part]['commit']} of the evidence")
         return all(v is True for v in checks.values())
 
     check(5, "One-command native launcher, run end to end", lambda: packaged("launcher"), "packaging.json")
