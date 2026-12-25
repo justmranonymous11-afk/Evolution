@@ -253,10 +253,11 @@ vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
   if (uCam.w > uAir.w && k.x > 0.0 && k.x < end) {
     bool throughLimb = k.y < end;
     if (throughLimb) {
-      vec3 far = air(o, d, k.y, NONE, dither, trans);
-      color = far;
+      // Behind the limb there may still be a mountain that stands above the clouds.
+      vec3 far = air(o, d, k.y, end, dither, trans);
+      color = color * trans + far;
       float pass;
-      color = cloudLayer(color, o, d, k.y, NONE, pass);
+      color = cloudLayer(color, o, d, k.y, end - k.y, pass);
       end = k.y;
     }
     vec3 under = air(o, d, k.x, end, dither, trans);
@@ -266,10 +267,11 @@ vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
     vec3 over = air(o, d, 0.0, k.x, dither, trans);
     color = color * trans + over;
   } else if (uCam.w <= uAir.w && k.y < end) {
-    vec3 far = air(o, d, k.y, NONE, dither, trans);
-    color = far + starDisc(d) * trans;
+    vec3 far = air(o, d, k.y, end, dither, trans);
+    if (empty) color = starDisc(d);
+    color = color * trans + far;
     float pass;
-    color = cloudLayer(color, o, d, k.y, NONE, pass);
+    color = cloudLayer(color, o, d, k.y, end - k.y, pass);
     vec3 near = air(o, d, 0.0, k.y, dither, trans);
     color = color * trans + near;
   } else {
