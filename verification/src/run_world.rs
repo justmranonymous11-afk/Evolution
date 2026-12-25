@@ -57,6 +57,9 @@ pub struct RunWorldArgs {
     /// Energy level. Defaults to the profile's, or to the checkpoint's own with --from.
     #[arg(long)]
     pub photon_ratio: Option<f64>,
+    /// Mutation rate. Defaults to the profile's, or to the checkpoint's own with --from.
+    #[arg(long)]
+    pub mutation_rate: Option<f64>,
     /// Event triggered once, at start tick + 1.
     #[arg(long, value_enum, default_value_t = Scenario::None)]
     pub scenario: Scenario,
@@ -81,6 +84,9 @@ struct Identity {
     source_blake3: Option<String>,
     profile: Option<PhysicsProfile>,
     photon_ratio: f64,
+    /// As given on the command line; absent in runs that keep the rate of their profile or file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mutation_rate: Option<f64>,
     scenario: Scenario,
     start_tick: u64,
     start_state_blake3: String,
@@ -192,6 +198,35 @@ fn trim_lines(path: &Path, keep: impl Fn(u64) -> bool) -> Result<()> {
     write_atomic(path, kept.as_bytes())
 }
 
+/// How many living bodies have each part a swimmer needs. `grown_free` to `strokes` is a chain:
+/// each count is a subset of the one before it. The last three count all bodies.
+fn swim_parts(w: &World) -> Value {
+    let (mut chain, mut both, mut can_bite, mut bites) = ([0u64; 5], 0u64, 0u64, 0u64);
+    for o in &w.life.organisms {
+        let (muscle, nerve) = (o.expr.muscle > 0.02, o.expr.neural > 1e-4);
+        let b = &o.brain;
+        let drive = b.w_reflex[0].iter().chain(b.w_act[0].iter()).any(|x| x.abs() > 1e-4);
+        both += u64::from(muscle && nerve);
+        can_bite += u64::from(o.expr.gut >= 0.06 && o.expr.muscle >= 0.04 && nerve);
+        bites += u64::from(o.is_live_bite_eligible());
+        let grown_free = o.nodes >= 3 && !o.sessile_anchored && o.land.is_none();
+        let links = [grown_free, muscle, nerve, drive, o.cpg.amplitude > 0.02];
+        for (n, _) in chain.iter_mut().zip(links.iter().take_while(|&&has| has)) {
+            *n += 1;
+        }
+    }
+    json!({
+        "grown_free": chain[0],
+        "muscle": chain[1],
+        "nerve": chain[2],
+        "drive": chain[3],
+        "strokes": chain[4],
+        "muscle_and_nerve": both,
+        "could_bite": can_bite,
+        "gives_bite_command": bites,
+    })
+}
+
 fn sample(w: &World, clock: &Clock) -> Value {
     let l = &w.life;
     let m = l.metrics();
@@ -221,6 +256,7 @@ fn sample(w: &World, clock: &Clock) -> Value {
         "sulfate_tau": w.geo.events.sulfate(w.tick),
         "co2_air": w.ledger.amount(Pool::Air, Species::Co2),
         "o2_air": w.ledger.amount(Pool::Air, Species::O2),
+        "swim_parts": swim_parts(w),
     });
     if let Value::Object(map) = &mut line {
         map.extend(census(w));
@@ -260,6 +296,11 @@ fn start_world(a: &RunWorldArgs) -> Result<(World, Identity, Option<SourceRecord
         ensure!(r.is_finite() && r > 0.0, "--photon-ratio must be positive");
         w.life.photon_ratio = r;
     }
+    if let Some(r) = a.mutation_rate {
+        // The engine clamps the effective rate at 0.25.
+        ensure!((0.0..=0.25).contains(&r), "--mutation-rate must be between 0 and 0.25");
+        w.life.mutation_rate = r;
+    }
     let start_tick = w.tick;
     match a.scenario {
         Scenario::None => {}
@@ -273,6 +314,7 @@ fn start_world(a: &RunWorldArgs) -> Result<(World, Identity, Option<SourceRecord
         source_blake3,
         profile,
         photon_ratio: w.life.photon_ratio,
+        mutation_rate: a.mutation_rate,
         scenario: a.scenario,
         start_tick,
         start_state_blake3: sim(w.hash())?,
@@ -288,6 +330,7 @@ fn check_same_run(saved: &Identity, now: &Identity, engine_changed: bool) -> Res
             ("source file hash", format!("{:?}", id.source_blake3)),
             ("profile", format!("{:?}", id.profile)),
             ("photon ratio", format!("{:?}", id.photon_ratio)),
+            ("mutation rate", format!("{:?}", id.mutation_rate)),
             ("scenario", format!("{:?}", id.scenario)),
             ("start tick", id.start_tick.to_string()),
         ]
@@ -629,6 +672,7 @@ mod tests {
             until_tick,
             profile: Some(PhysicsProfile::V21R2),
             photon_ratio: None,
+            mutation_rate: None,
             scenario: Scenario::None,
             threads: 2,
             save_every: 64,
@@ -748,6 +792,8 @@ mod tests {
             "profile",
         );
         refused(RunWorldArgs { photon_ratio: Some(4.0), ..a.clone() }, "a", "photon ratio");
+        refused(RunWorldArgs { mutation_rate: Some(0.2), ..a.clone() }, "a", "mutation rate");
+        refused(RunWorldArgs { mutation_rate: Some(0.3), ..a.clone() }, "a", "between 0 and 0.25");
         refused(RunWorldArgs { scenario: Scenario::Lip, ..a.clone() }, "a", "scenario");
         refused(a.clone(), "b", "engine binary");
         refused(RunWorldArgs { until_tick: 10, ..a.clone() }, "a", "past --until-tick");
@@ -783,6 +829,22 @@ mod tests {
         a.until_tick = 200;
         let err = run(&a, &out, engine("a"), None).unwrap_err().to_string();
         assert!(err.contains("source file hash"), "{err}");
+    }
+
+    #[test]
+    fn mutation_rate_is_applied_recorded_and_kept_on_resume() {
+        let (one, two) = (TempDir::new("rate"), TempDir::new("rate_cut"));
+        let mut a = args(200);
+        a.mutation_rate = Some(0.2);
+        let whole = finish(&a, &one.0);
+        assert_eq!(whole["physics"]["switches"]["mutation_rate"], json!(0.2));
+        assert!(run(&a, &two.0, engine("a"), Some(100)).unwrap().is_none());
+        let cut = run(&a, &two.0, engine("a"), None).unwrap().unwrap();
+        assert_eq!(cut["final_state_blake3"], whole["final_state_blake3"]);
+        assert_ne!(finish(&args(200), &TempDir::new("rate_default").0)["final_state_blake3"], whole["final_state_blake3"]);
+        let parts = &whole["final_sample"]["swim_parts"];
+        let chain = ["grown_free", "muscle", "nerve", "drive", "strokes"].map(|k| parts[k].as_u64().unwrap());
+        assert!(chain.windows(2).all(|p| p[0] >= p[1]), "{chain:?}");
     }
 
     /// Extending a finished run gives the files of one that went there directly.
