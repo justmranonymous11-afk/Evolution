@@ -201,7 +201,7 @@ checkpoint format). Same total stock.
 filter stays below +10 %. *Cost.* Two days with the format change; filter 10 CPU minutes.
 
 ### 5.6 New after entry 4 of the rounds: what floating costs, and the season
-- **The price of fat.** Being lighter than sea water costs at most 500 uJ on top of the basic 54,000 (`lib.rs` 22879, 901). Where floating bodies spread
+- **The price of fat.** At tick 250,000 of the normal world 5,608 of 7,948 bodies float (37 of 8,192 at tick 80,000). Being lighter than sea water costs at most 500 uJ on top of the basic 54,000 (`lib.rs` 22879, 901). Where floating bodies spread
   they shade the bed, where all hunters live. First repeat the pair of entry 4 (summer temperatures, with and without floating bodies) on seed 20261224.
   Then compare the cost of building and keeping fat with measured cells. Change it only if it is too cheap by that measure, never because it helps
   swimmers.

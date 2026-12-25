@@ -107,10 +107,15 @@ evidence unless it says so.
 - **Refuted on the way.** One family taking over, a used-up nutrient, a virus, dust, a climate that is still settling.
 - **Prediction, written down before the result.** The normal world continued from 200,000 is back at 8,192 bodies between 215,000 and 245,000. If it
   stays below, the season does not set the level.
+- **Result, the same day: the prediction failed.** The world came to 8,128 bodies at tick 231,424 and never to 8,192; no birth was refused again. The
+  season does move the count (6,005 at tick 163,840, about 8,000 from 230,400 on), but not the mass: 248,676 at tick 250,000 against 611,821 at 90,112,
+  and the queue is empty. Yet the sea is by then better for light than at tick 80,000 (the bodies of tick 80,000 would earn 11.5 % more in it). What
+  changed is the life: bodies lighter than sea water were 37 of 8,192 at tick 80,000, 2,758 of 6,076 at 160,000, 3,850 of 7,229 at 200,000 and 5,608 of
+  7,948 at 250,000. So at the normal rate too floating bodies take over, only later. The season starts the fall; that they are the reason it does not
+  come back is likely but not tested here. `v_ratio` at 250,000 is 0.00 and nothing was eaten.
 - **Limits.** Short windows, one pair each, two seeds. Tables: `scratch/evo_tools/notes/mass_halving.md`.
 
 ## Running since 2026-12-25, do not repeat
-On the cloud machine: seed 20261221 at rate 0.2 on to tick 200,000 (twin of the finished run at 0.05), and the same seed at rate 0.05 from 200,000 to
-250,000 (the prediction of entry 4).
+On the cloud machine: seed 20261221 at rate 0.2 on to tick 200,000 (twin of the finished run at 0.05), and the price of fat (brief 5.6).
 
 Free for another computer: brief 5.2 with seed 20261224 (both rates, to tick 80,000), and all of 5.3.
