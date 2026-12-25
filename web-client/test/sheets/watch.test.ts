@@ -3,8 +3,8 @@ import type { WatchCounts } from '../../src/net/contract'
 import type { Host, Nearby } from '../../src/sheets/host'
 import { countLooks, isLook } from '../../src/sheets/looks'
 import {
-  aboutSeconds, type Answered, beginTick, CHOICES, COUNT, diedBefore, diedWords, DISAGREE, drawWords, firstTick, fromAbove, fromTheSide, heightWords, LATE,
-  leftOut, limitFrom, limitOf, LIMIT, LOG_AWAY, measuredWords, OFFER, OFFER_HERE, type Opened, passed, pathWords, PAUSED, underItsStart, WHY,
+  aboutSeconds, type Answered, beginTick, CHOICES, COUNT, diedBefore, diedWords, DISAGREE, drawWords, firstTick, fromAbove, fromTheSide, type Flat, heightWords, LATE,
+  leftOut, limitFrom, limitOf, LIMIT, LOG_AWAY, measuredWords, OFFER, OFFER_HERE, type Opened, passed, pathKey, pathWords, PAUSED, WHY,
 } from '../../src/sheets/watch_model'
 import { People } from '../../src/net/people'
 import answered from '../fixtures/observatory/watch.answered.json'
@@ -73,10 +73,14 @@ describe('the words of a watch', () => {
     expect(pathWords((answered.answer as unknown as Answered).measured!)).toBe('Its path: 0 mm by its own force. The water: 79 mm. It sank 972 mm.')
   })
 
-  it('know when the mark at the start hides the way of a body that stayed', () => {
-    expect(underItsStart([[0, 0], [0, 0]], [[0, 0], [0.8, 0]])).toBe(true)
-    expect(underItsStart([[0, 0], [0.03, 0]], [[0, 0], [0.8, 0]])).toBe(true)
-    expect(underItsStart([[0, 0], [0.5, 0], [0, 0]], [[0, 0], [0.8, 0]])).toBe(false)
+  it('explain only what can be seen in the drawings', () => {
+    const key = (body: Flat[], water: Flat[]) => pathKey([{ body, water }]).map(([, words]) => words)
+    const drop = 'a drop of water from the same place'
+    expect(key([[0, 0], [0.5, 0], [0, 0]], [[0, 0], [0.8, 0]])).toEqual(['start', 'its path', drop])
+    expect(key([[0, 0], [0.03, 0]], [[0, 0], [0.8, 0]])).toEqual(['start; its whole path is under this mark', drop])
+    expect(key([[0, 0], [0, 0]], [[0, 0], [0.03, 0]])).toEqual(['start; the body and the water moved less than this mark is wide'])
+    // Hidden from above, but not from the side: it sank.
+    expect(pathKey([{ body: [[0, 0], [0, -5]], water: [[0, 0], [9, 0]] }, { body: [[0, 0], [0, 0]], water: [[0, 0], [9, 0]] }])).toHaveLength(3)
   })
 
   it('say how the draw can be repeated', () => {

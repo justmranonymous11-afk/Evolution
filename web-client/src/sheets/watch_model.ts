@@ -96,9 +96,19 @@ export function pathWords(m: Measured): string {
 
 export type Flat = [number, number]
 
-/** Whether a drawn way is so short that the mark at its start hides it. The mark reaches 4 % of half the drawing. */
-export const underItsStart = (own: Flat[], water: Flat[]): boolean =>
-  own.every((p) => Math.hypot(p[0] - own[0][0], p[1] - own[0][1]) < 0.04 * frameOf([...own, ...water]).half)
+/** Whether a way is so short that the mark at its start hides it. The mark reaches 4 % of half the drawing. */
+const underItsStart = (way: Flat[], half: number): boolean => way.every((p) => Math.hypot(p[0] - way[0][0], p[1] - way[0][1]) < 0.04 * half)
+
+/** What the marks in both drawings mean. A way that nobody can see has no line here either. */
+export function pathKey(drawings: { body: Flat[]; water: Flat[] }[]): ['start' | 'own' | 'water', string][] {
+  const hidden = (which: 'body' | 'water'): boolean =>
+    drawings.every((d) => underItsStart(d[which], frameOf([...d.body, ...d.water]).half))
+  const water: ['water', string] = ['water', 'a drop of water from the same place']
+  if (!hidden('body')) return [['start', 'start'], ['own', 'its path'], water]
+  return hidden('water')
+    ? [['start', 'start; the body and the water moved less than this mark is wide']]
+    : [['start', 'start; its whole path is under this mark'], water]
+}
 
 /** East and north of both ways. */
 export const fromAbove = (m: Measured): { body: Flat[]; water: Flat[] } => ({
