@@ -9,6 +9,10 @@ export type Measured = NonNullable<Answered['measured']>
 export type Opened = Answer<'POST /api/watches'>
 
 export const OFFER = 'The server picks one living body at random. You watch it for {ticks} ticks{about}, and say what you saw. You do not see any measurements until you have answered.'
+/** The same without the log: then the page draws the body, and nothing is measured. */
+export const OFFER_HERE = 'This page picks one living body at random. You watch it for {ticks} ticks{about}, and say what you saw.'
+export const SERVER_PICKS = 'The server picks a body.'
+export const PAGE_PICKS = 'The page picks a body.'
 export const WHY = 'An instrument finds what it was told to look for. You may see something nobody thought of measuring.'
 export const PAUSED = 'The world is paused, so there is nothing to watch.'
 export const UNCOUNTED = 'You can watch, but it will not be counted.'
@@ -30,6 +34,8 @@ export const aboutSeconds = (ticks: number, speed: number | null): string =>
 
 export const diedWords = (tick: number): string => `It died while you were watching, at tick ${n(tick)}. That is a complete watch.`
 
+export const diedBefore = (tick: number): string => `It died at tick ${n(tick)}, before you got there.`
+
 /** A way of 1 mm is the border of what counts as a movement. */
 export const BORDER_MM = 1
 
@@ -49,6 +55,8 @@ export function limitOf(c: WatchCounts): string | null {
   return c.moved_by_itself > 0 || all < 30 ? null : figures(100 * watchLimit(all), 2)
 }
 export const LIMIT = 'If people miss nothing, fewer than {limit} in 100 living bodies move visibly by themselves (95 % limit).'
+/** The counts do not say which bodies were drawn in one place, and the limit needs draws from all bodies. */
+export const LIMIT_HOLDS = 'Bodies that were drawn in one chosen place are counted too. The limit holds as far as the place makes no difference.'
 
 /** What the count leaves out, with its numbers. */
 export function leftOut(c: WatchCounts): string | null {

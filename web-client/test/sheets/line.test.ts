@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Line, StopAt } from '../../src/sheets/line_model'
 import {
-  depthAt, endWords, FASTEST, followWords, joined, noBodies, Run, stepAt, stopsOf, stopWords, threadOf, tickAt,
+  depthAt, endWords, FASTEST, followWords, joined, noBodies, Run, stepAt, stopsOf, stopWords, storedBodyLabel, threadOf, tickAt,
 } from '../../src/sheets/line_model'
 import { CUTS_PER_S } from '../../src/sheets/host'
 import cut from './data/line_continued.json'
@@ -58,13 +58,16 @@ describe('pages', () => {
 describe('what is said', () => {
   const at = (l: Line, kind: StopAt['kind'], i = 0): string[] => stopWords(stopsOf(l).filter((s) => s.kind === kind)[i], l)
   it('names the ancestor in a stored copy', () => {
-    expect(at(real(cut), 'copy', 1)).toEqual(['Its ancestor at tick {tick}: organism 87,891, {parts}. {steps} back.'])
-    expect(at(real(cut), 'copy', 0)).toEqual(['The same body at tick {tick}: organism 114,947, {parts}.'])
+    expect(at(real(cut), 'copy', 1)).toEqual(['Its ancestor at tick {tick}: organism 87,891, {parts}. {steps} back.', expect.stringMatching(/^It was in place [\d,]+\.$/)])
+    expect(at(real(cut), 'copy', 0)).toEqual(['The same body at tick {tick}: organism 114,947, {parts}.', expect.stringMatching(/^It was in place [\d,]+\.$/)])
+  })
+  it('do not call the place and the light stored when only the body is', () => {
+    expect(storedBodyLabel(40_960)).toBe('Tick 40,960. A stored body, not live. The place and the light are of now.')
   })
   it('says that a dormant body cannot be shown', () => {
     const l = line(dormant)
     const s = stopsOf(l).find((o) => o.kind === 'copy' && o.state === 'dormant') as StopAt
-    expect(stopWords(s, l)[1]).toBe('Dormant here. There is no body to show.')
+    expect(stopWords(s, l)[1]).toMatch(/^It was in place [\d,]+\. Dormant here\. There is no body to show\.$/)
     expect(stopWords(s, l)[0]).not.toContain('{parts}')
   })
   it('has the three honest ends', () => {
@@ -83,7 +86,7 @@ describe('what is said', () => {
     expect(noBodies(l, stopsOf(l))).toMatch(/^Bodies were not stored before tick [\d,]+\.$/)
     expect(noBodies(real(cut), stopsOf(real(cut)))).toBeNull()
     const s = stopsOf(l).find((o) => o.kind === 'copy' && !o.portrait) as StopAt
-    expect(stopWords(s, l)[1]).toBe(noBodies(l, stopsOf(l)))
+    expect(stopWords(s, l).at(-1)).toBe(noBodies(l, stopsOf(l)))
   })
 })
 

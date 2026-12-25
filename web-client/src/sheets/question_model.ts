@@ -72,8 +72,14 @@ export function hereWords(q: Question): string {
 }
 
 export type Met = 'met' | 'not met' | 'not known'
+/** A test in which nobody fitted has no values, so it neither passed nor failed. */
+export const tried = (t: SwimTest): boolean => t.speed_over_drift !== null || t.steering_gain_mm !== null
 export const speedMet = (q: Question, t: SwimTest): Met => t.speed_over_drift === null ? 'not known' : t.speed_over_drift > q.bars.speed_over_drift_above ? 'met' : 'not met'
 export const steeringMet = (q: Question, t: SwimTest): Met => t.steering_gain_mm === null ? 'not known' : t.steering_gain_mm > q.bars.steering_gain_mm_above ? 'met' : 'not met'
+
+/** What the hollow marks among `tests` stand for. */
+export const hollowWords = (tests: SwimTest[]): string[] =>
+  [...new Set(tests.filter(hollow).map((t) => ruleWords(t) as string))].map((w) => `Hollow: ${w.charAt(0).toLowerCase()}${w.slice(1)}`)
 
 /** Hollow: known with a reservation, which is said beside it. */
 export const hollow = (t: SwimTest): boolean => t.group_rule !== 1
@@ -178,7 +184,7 @@ export function tableRows(tests: SwimTest[]): (string | number | null)[][] {
     `${worldName(t)}, tick ${n(t.tick)}${t.repeat_of === null ? '' : ', a repeat'}`,
     t.speed_over_drift === null ? null : speedWords(t.speed_over_drift), t.steering_gain_mm === null ? null : gainWords(t.steering_gain_mm),
     t.directions === null ? null : `${t.directions.positive} of ${t.directions.tested}`, t.bodies, t.group_rule,
-    t.reached_both ? 'both met' : 'not passed', t.not_counted?.text ?? 'counts now',
+    t.reached_both ? 'both met' : tried(t) ? 'not passed' : 'not known', t.not_counted?.text ?? 'counts now',
   ])
 }
 export const COLUMNS = ['Test', 'Times drift', 'Steering gain, mm', 'Directions', 'Bodies', 'Group rule', 'Bars', 'Counts']

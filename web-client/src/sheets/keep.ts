@@ -1,11 +1,11 @@
 /** Keep (plan, section 7.1): one body is copied into the collection. It changes nothing in the world. */
 import { make } from '../hud/dom'
-import { type Answer, fill, NAME_MAX, REFUSALS, WORDS_MAX } from '../net/contract'
+import { type Answer, type Entry, fill, NAME_MAX, REFUSALS, WORDS_MAX } from '../net/contract'
 import { type Marks, marks, type People, people, tidy } from '../net/people'
 import { type Got, type Records, records } from '../net/records'
 import type { Sheet, SheetName, Stop, WorldRef } from './host'
 import { personWords, wordField } from './person'
-import { failed, waiting, whyNot } from './states'
+import { failed, maybeStored, UNSURE, waiting, whyNotStored } from './states'
 import { n, sentence } from './words'
 import { figure } from './figure'
 
@@ -24,6 +24,8 @@ export function keepSheet(has: (sheet: SheetName) => boolean, log: People = peop
       const gone = new AbortController()
       /** The world this sheet has asked about, with its key. */
       let begun: string | null = null
+      /** Whether a person has written something into the form that is open; null without one. */
+      let written: (() => boolean) | null = null
       frame.retitle(`Keep organism ${n(id)}`)
       const place = make('div', { class: 'keep' }, waiting())
       /** What keeping means stands there as long as the body can still be kept. */
@@ -37,6 +39,7 @@ export function keepSheet(has: (sheet: SheetName) => boolean, log: People = peop
         return [b]
       }
       const end = (text: string, focus: boolean, ...more: Node[]): void => {
+        written = null
         const p = make('p', { class: 'lead', tabindex: '-1' }, text)
         offer.remove()
         place.replaceChildren(p, make('div', { class: 'bar' }, ...more, ...collection(null)))
@@ -68,17 +71,34 @@ export function keepSheet(has: (sheet: SheetName) => boolean, log: People = peop
         const signed = wordField('Signed', NAME_MAX, 1, 'Empty means \u201cunsigned\u201d.', () => void send())
         const go = make('button', { type: 'button', class: 'act main' }, 'Keep it')
         const said = make('p', { class: 'state said', role: 'status' })
+        written = () => [name, seen, signed].some((f) => f.input.value.trim() !== '')
         go.addEventListener('click', () => void send())
+        /** The last answer was lost: the log is asked before anything is sent again. */
+        let unsure = false
         const send = async (): Promise<void> => {
           if (go.disabled) return
           go.disabled = true
           said.textContent = 'Waiting for the log'
+          if (unsure) {
+            const entry = await log.stored((e) => e.kind === 'specimen' && e.organism === id && e.world_key === w.key)
+            if (gone.signal.aborted) return
+            if (entry?.kind === 'specimen') {
+              own.add(w.key as string, id, 'kept')
+              found(entry)
+              return
+            }
+            if (entry === undefined) {
+              refused({ state: 'offline' }, go, said)
+              return
+            }
+          }
           const got = await log.send('POST /api/specimens', {
             world: w.id, world_key: w.key as string, organism: id,
             name: tidy(name.input.value, NAME_MAX), text: tidy(seen.input.value, WORDS_MAX), signed: tidy(signed.input.value, NAME_MAX),
           })
           if (got.state === 'answered') own.add(got.value.world_key, id, 'kept')
           if (gone.signal.aborted) return
+          unsure = got.state !== 'answered' && maybeStored(got)
           if (got.state === 'answered') done(got.value)
           else refused(got, go, said)
         }
@@ -89,7 +109,7 @@ export function keepSheet(has: (sheet: SheetName) => boolean, log: People = peop
 
       /** The form and its words stay when asking again may help. */
       const refused = (got: Exclude<Got<Kept>, { state: 'answered' }>, go: HTMLButtonElement, said: HTMLElement): void => {
-        const text = whyNot(got, REFUSALS.log_offline.text)
+        const text = maybeStored(got) ? UNSURE : whyNotStored(got)
         const final = got.state === 'refused' && got.refusal.code !== 'offline' && got.refusal.text_key !== 'log_busy'
         if (!final) {
           said.textContent = text
@@ -103,8 +123,19 @@ export function keepSheet(has: (sheet: SheetName) => boolean, log: People = peop
         end(text, true, ...(number === null ? [] : collection(number)))
       }
 
+      const download = (number: number): HTMLElement =>
+        make('a', { class: 'act', href: `api/specimen/${number}`, download: `genesis-specimen-${number}.json` }, 'Download')
+
+      /** The first answer was lost on the way, but the log has the specimen. */
+      const found = (e: Extract<Entry, { kind: 'specimen' }>): void => {
+        begun = 'done'
+        const { number } = e.data
+        end(`It is stored: specimen ${n(number)}, entry ${n(e.seq)} of the log.`, true, ...(has('collection') ? collection(number) : []), download(number))
+      }
+
       const done = (k: Kept): void => {
         begun = 'done'
+        written = null
         if (!k.genes_match) {
           end(REFUSALS.genes_do_not_match.text, true)
           return
@@ -116,7 +147,7 @@ export function keepSheet(has: (sheet: SheetName) => boolean, log: People = peop
             k.state === 'dormant' ? ' It was dormant, so there is no body to show.' : ''),
           ...(words ? [words] : []),
           make('div', { class: 'bar' }, ...collection(k.number),
-            make('a', { class: 'act', href: `api/specimen/${k.number}`, download: `genesis-specimen-${k.number}.json` }, 'Download')))
+            download(k.number)))
         offer.remove()
         first.focus({ preventScroll: true })
       }
@@ -131,8 +162,23 @@ export function keepSheet(has: (sheet: SheetName) => boolean, log: People = peop
         begun = `${w.id}/${w.key}`
         void begin(w)
       })
+      // Another body is chosen in the picture: the form goes with it, but not with words that were written for this one.
+      const other = make('p', { class: 'quiet' })
+      let selected = host.selected.value?.id ?? null
+      const stopSelected = host.selected.follow((s) => {
+        const now = s?.id ?? null
+        if (now === selected) return
+        selected = now
+        if (!written || begun === 'done') return
+        if (now === null || now === id) other.remove()
+        else if (written()) {
+          other.textContent = `This is about organism ${n(id)}, not about organism ${n(now)}, which is chosen in the picture.`
+          place.prepend(other)
+        } else if (s?.awake) host.open('keep', { id: now })
+      })
       return () => {
         stopWorld()
+        stopSelected()
         gone.abort()
       }
     },

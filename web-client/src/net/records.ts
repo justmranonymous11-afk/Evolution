@@ -159,8 +159,8 @@ function readAnswer(address: Address, path: string, body: string): Got<unknown> 
   try {
     json = JSON.parse(body)
   } catch {
-    // A server without the address may answer with the page itself.
-    return { state: 'absent' }
+    // A server without the address may answer a question with the page itself. What was sent may have arrived.
+    return address.startsWith('POST') ? { state: 'unreadable', reason: 'not JSON' } : { state: 'absent' }
   }
   const parsed = parse(address, json)
   if (parsed.ok) return { state: 'answered', value: parsed.value, path }

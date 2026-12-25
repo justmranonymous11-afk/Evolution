@@ -3,7 +3,7 @@
  * remembers between two visits. No name and no account exist; what is remembered never leaves here
  * except as the questions a sheet asks.
  */
-import { type Address, type Answer, type Check, pathOf, REQUESTS, type Request, run } from './contract'
+import { type Address, type Answer, type Check, type Entry, pathOf, REQUESTS, type Request, run } from './contract'
 import { ask, type Fetch, type Got, type Headers, Records } from './records'
 
 export interface Store {
@@ -97,6 +97,15 @@ export class People {
     })
     this.records.forget()
     return got as Got<Answer<A>>
+  }
+
+  /**
+   * Whether an entry whose answer was lost is in the log after all: the entry, null when it is not, and
+   * undefined while the log does not say. Asked before anything is sent a second time.
+   */
+  async stored(is: (entry: Entry) => boolean): Promise<Entry | null | undefined> {
+    const got = await this.records.get('GET /api/mine', { keep_ms: 0 })
+    return got.state === 'answered' ? got.value.entries.findLast(is) ?? null : undefined
   }
 }
 

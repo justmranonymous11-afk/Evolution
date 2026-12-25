@@ -67,7 +67,13 @@ export interface OrganismDetail {
   holds_bed?: boolean
 }
 
-export class NotFound extends Error {}
+export class NotFound extends Error {
+  /** What became of a body that is not awake, when the server says it: `dormant`, `dead` or `unknown`. */
+  get state(): string | null {
+    const state = readRefusal(this.message)?.values.state
+    return typeof state === 'string' ? state : null
+  }
+}
 
 async function get(path: string, timeoutMs: number): Promise<unknown> {
   const r = await fetch(new URL(path, location.href), { signal: AbortSignal.timeout(timeoutMs) })

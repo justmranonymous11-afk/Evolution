@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { daySide, frameBody } from '../src/app/framing'
+import { afloat, bestPatch, daySide, frameBody, frameScene } from '../src/app/framing'
+import { inFrame } from '../src/camera/pick'
+import type { CellCensus } from '../src/net/census'
 import { poseOf, toScreen } from '../src/camera/view'
 import { CELLS, cellGrid, nearestCell } from '../src/geo/icosphere'
 import { Surface } from '../src/geo/surface'
@@ -93,5 +95,36 @@ describe('view of the day side', () => {
     expect(out(facing(plain.dir))).toBeGreaterThan(16)
     expect(out(facing(turned.dir))).toBeLessThan(10)
     expect(dot(turned.dir, sun)).toBeGreaterThan(0.7)
+  })
+})
+
+describe('a place with bodies at two heights', () => {
+  const surface = new Surface(80)
+  surface.update(new Float64Array(CELLS).fill(-6))
+  const sky = { subsolar: cellGrid().body[CELL].up, seaLevelM: 0 }
+  const chain = (id: number, x: number, z: number, n: number): Creature =>
+    ({ ...body(Array.from({ length: n }, (_, i): V3 => [x + 0.01 * i, 0, z])), id: BigInt(id) })
+  const cell = (...creatures: Creature[]): CellCensus => ({ cell: CELL, offset: 0, creatures })
+  const seen = (c: CellCensus): bigint[] => {
+    const frame = { view: frameScene(surface, c, sky), radiusM: 80, width: 1600, height: 900 }
+    return c.creatures.filter((b) => inFrame(frame, placeBody(surface, CELL, b.nodes, 0).centre)).map((b) => b.id)
+  }
+
+  it('is not shown as the empty water between them', () => {
+    const up = cell(chain(1, 0, 0.01, 8), chain(2, 0.05, 0.01, 7), chain(3, 0, 0.17, 8), chain(4, 0.05, 0.17, 8))
+    expect(bestPatch(surface, up, 0)?.bodies).toHaveLength(2)
+    expect(seen(up).length).toBeGreaterThanOrEqual(2)
+    // Close to each other they are one patch.
+    expect(bestPatch(surface, cell(chain(1, 0, 0.01, 8), chain(2, 0.05, 0.05, 7)), 0)?.bodies).toHaveLength(2)
+  })
+
+  it('has somebody in the picture wherever the bodies are', () => {
+    for (const z of [0.01, 0.3, 2, 5]) expect(seen(cell(chain(1, 0, z, 8)))).toEqual([1n])
+  })
+
+  it('knows a body that is on its way through the water', () => {
+    expect(afloat(surface, cell(chain(1, 0, 0.01, 8)), 0)).toBeNull()
+    expect(afloat(surface, cell(chain(1, 0, 0.6, 8), chain(2, 0.05, 0.6, 5)), 0)?.id).toBe(1n)
+    expect(afloat(surface, cell(), 0)).toBeNull()
   })
 })

@@ -10,10 +10,11 @@ import type { Answer } from '../net/contract'
 import type { Sheets } from '../sheets/host'
 import type { Shell } from './host'
 import { CELL_VIEW_M, type Observatory } from './observatory'
+import { Steps } from './near'
 import { type Cue, Script } from './script'
 import { type Choice, chooseBody } from './why'
 import {
-  ANOTHER, AT_NIGHT, bodyLine, emptyLine, foundersLine, GOES_ON, goneWords, heldLine, lineLine, planetSize, timeLine, visitsLine,
+  anotherWords, AT_NIGHT, bodyLine, emptyLine, foundersLine, GOES_ON, goneWords, heldLine, lineLine, planetSize, timeLine, visitsLine,
 } from './words'
 
 const STORED = 'genesis.opened'
@@ -42,13 +43,17 @@ export class Opening {
   private readonly sheets: Sheets
   private readonly offers = find('offers')
   private script: Script
-  private start: number | null = null
-  /** Time spent with a sheet open does not count. */
-  private paused = 0
-  private last = 0
+  /** Milliseconds of the script. Time with a sheet open does not count, nor the time of a picture that takes long. */
+  private time = 0
+  private readonly pace = new Steps()
+  /** Pictures drawn when the first one was shown. */
+  private frames: number | null = null
   private choice: Choice | null = null
   private readonly lost = new Set<number>()
-  private died = false
+  /** The first body of this way down that was not awake any more, and what the server says about it. */
+  private first: { state: string | null } | null = null
+  /** Places whose visits were asked for in this visit: the next number would count this one. */
+  private readonly places = new Set<number>()
   private descend: HTMLButtonElement | null = null
   private stopKeys: () => void = () => {}
   private detail: OrganismDetail | null = null
@@ -99,11 +104,17 @@ export class Opening {
       this.after()
       return
     }
-    this.start ??= app.shownAt
-    this.marks.shown ??= app.shownAt
-    if (this.shell.sheetFrame.front) this.paused += now - this.last
-    this.last = now
-    const t = now - this.start - this.paused
+    const passed = this.pace.passed(now)
+    // The first picture is on screen for sure once two more have been drawn.
+    this.frames ??= app.frames
+    if (this.marks.shown === undefined) {
+      if (app.renderer && app.frames < this.frames + 2) {
+        app.wake()
+        return
+      }
+      this.marks.shown = performance.now()
+    } else if (!this.shell.sheetFrame.front) this.time += passed
+    const t = this.time
     if (this.phase === 'edge') this.offer(t)
     if (this.phase === 'descent') this.watchOver()
     if (this.phase === 'beside') this.beside()
@@ -140,6 +151,8 @@ export class Opening {
 
   private alone(): void {
     Opening.remember()
+    // The buttons go away, and the picture is what a person looks around in.
+    if (this.offers.contains(document.activeElement)) find('scene').focus({ preventScroll: true })
     this.app.window.held = null
     this.end()
   }
@@ -185,7 +198,9 @@ export class Opening {
       void answer.then((v) => { if (this.choice?.id === id) use(v) }, () => {}).finally(() => { this.asked-- })
     }
     mine(organism(world, BigInt(id)), (d) => { this.detail = d })
-    mine(ask('GET /api/looks/{world}/{cell}', { world, cell }), (r) => { if (r.ok) this.visits = r.value })
+    // Asked on the way, before the look of this visit is stored.
+    if (!this.places.has(cell)) mine(ask('GET /api/looks/{world}/{cell}', { world, cell }), (r) => { if (r.ok) this.visits = r.value })
+    this.places.add(cell)
     mine(ask('GET /api/line/{world}/{id}', { world, id }, { limit: 1 }), (r) => { if (r.ok) this.steps = r.value.steps_back })
   }
 
@@ -196,10 +211,21 @@ export class Opening {
     this.lost.add(choice.id)
     const next = chooseBody(app, this.lost, choice.cell)
     if (!next || !app.redirect(BigInt(next.id), SHARE, AT_THIRD, DESCENT_MS)) return
-    this.died = true
+    this.first ??= this.became(choice.id)
     this.choice = next
     this.learn(next)
     app.window.held = next.cell
+  }
+
+  /** What the server says about a body that is not awake: at once, or from its record while the way goes on. */
+  private became(id: number): { state: string | null } {
+    const became = { state: this.app.fallen(BigInt(id)) }
+    if (became.state === null || became.state === 'unknown') {
+      void ask('GET /api/fate/{world}/{id}', { world: this.app.world.id, id }).then((r) => {
+        if (r.ok && r.value.state !== 'awake') became.state = r.value.state
+      })
+    }
+    return became
   }
 
   private arrived(landing: Landing): void {
@@ -211,20 +237,20 @@ export class Opening {
       return
     }
     this.phase = 'beside'
-    this.start = performance.now()
-    this.paused = 0
+    this.time = 0
     this.touches = app.nav?.touches ?? 0
     this.moves = app.moves
     this.shell.choice = choice
     const id = BigInt(choice.id)
-    const first = [...(this.died ? [ANOTHER] : []), ...(choice.day ? [] : [AT_NIGHT])]
+    const lost = this.first
+    const first = [...(lost ? [() => anotherWords(lost.state)] : []), ...(choice.day ? [] : [() => AT_NIGHT])]
     const later = first.length * LATER_MS
     const body = (): string | null => {
       const c = app.gone(id) ? null : app.find(id)
       return c && bodyLine(choice.id, c.parents.length, bodyLength(c.nodes))
     }
     this.script = new Script([
-      ...first.map((text, i): Cue => ({ at: AFTER.body + i * LATER_MS, text: () => text })),
+      ...first.map((text, i): Cue => ({ at: AFTER.body + i * LATER_MS, text })),
       {
         at: AFTER.body + later, text: body,
         with: () => this.offers.append(button('Why this one?', () => this.shell.open('why', { id: choice.id, cell: choice.cell }), { class: 'plain', id: 'why-this-one' })),
@@ -272,7 +298,7 @@ export class Opening {
     this.withdraw()
     if (!next) return
     this.choice = next
-    this.died = false
+    this.first = null
     this.told = false
     this.learn(next)
     find('scene').focus({ preventScroll: true })

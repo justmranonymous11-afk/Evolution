@@ -26,6 +26,8 @@ export class Keys {
       if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return
       const typing = isTyping(e.target)
       if (typing && e.key !== 'Escape') return
+      // The first Escape leaves the field and keeps the words; the next one closes the sheet.
+      if (typing && down) this.leave(e.target as HTMLElement)
       const used = this.listeners.toReversed().some((run) => run(e.key, down)) || (down && !typing && this.own(e))
       if (!used) return
       e.preventDefault()
@@ -55,6 +57,11 @@ export class Keys {
   set lettersOn(on: boolean) {
     if (on) localStorage.removeItem(STORED)
     else localStorage.setItem(STORED, 'off')
+  }
+
+  private leave(field: HTMLElement): void {
+    field.blur()
+    field.closest('.sheet')?.querySelector<HTMLElement>('h2')?.focus({ preventScroll: true })
   }
 
   private own(e: KeyboardEvent): boolean {

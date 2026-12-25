@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { describeLink, type LinkReading } from '../src/hud/link'
 import { WorldClock } from '../src/net/clock'
 
-const live: LinkReading = { state: 'live', fault: null, missing: false, met: true, stopped: null, ticksPerSecond: 13, tick: 46_484, behind: 1.3 }
+const live: LinkReading = { state: 'live', fault: null, missing: false, met: true, stopped: null, ticksPerSecond: 13, tick: 46_484, behind: 1.3, silentS: 0 }
 
 describe('link line', () => {
   it('calls a picture live only while it is close to the world', () => {
@@ -14,6 +14,13 @@ describe('link line', () => {
     expect(describeLink({ ...live, ticksPerSecond: 512, behind: 190 }).lamp).toBe('live')
     expect(describeLink({ ...live, ticksPerSecond: 512, behind: 5000 }).text).toBe('Picture is 5,000 ticks old')
     expect(describeLink({ ...live, ticksPerSecond: null }).text).toBe('Live')
+  })
+
+  it('does not call a picture live, or a world paused, when the server has gone silent', () => {
+    expect(describeLink({ ...live, silentS: 15 }).lamp).toBe('live')
+    const silent = { lamp: 'fault', text: 'No answer from the server for 21 s. The picture is from tick 46,484' }
+    expect(describeLink({ ...live, silentS: 21.7 })).toEqual(silent)
+    expect(describeLink({ ...live, silentS: 21.7, ticksPerSecond: 0, behind: 0 })).toEqual(silent)
   })
 
   it('has a sentence for every other state', () => {

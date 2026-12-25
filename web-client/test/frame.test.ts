@@ -3,7 +3,8 @@ import { describe, expect, it } from 'vitest'
 import { Recorder } from '../src/app/recorder'
 import { awakeInTheDark, findSite, type Known } from '../src/app/sites'
 import { storedCreature, withBody, withGlobe, withLife } from '../src/app/stand_in'
-import { medianParts, mostParts, placesInOrder, whyWords } from '../src/app/why'
+import type { Observatory } from '../src/app/observatory'
+import { chooseBody, medianParts, mostParts, placesInOrder, whyWords } from '../src/app/why'
 import { keyRows } from '../src/app/help'
 import { LifeWindow, nearestLife } from '../src/app/life_window'
 import { CELLS, cellGrid } from '../src/geo/icosphere'
@@ -86,8 +87,17 @@ describe('recording of the place in view', () => {
   it('counts what moved', () => {
     const r = new Recorder()
     for (let t = 0; t <= 64; t += 8) r.push(life(t, body(1, 7, 3, t / 1000), body(2, 7, 3)), [7])
-    expect(r.moved([1n, 2n], 32)).toBe(1)
+    expect(r.moved([1n, 2n], 32)).toEqual({ moved: 1, of: 2 })
     expect(r.moved([1n, 2n], 500)).toBeNull()
+  })
+
+  it('counts a body that changed its place, and leaves out one that has just come', () => {
+    const r = new Recorder()
+    for (let t = 0; t <= 64; t += 8) {
+      const here = t < 60 ? 7 : 8
+      r.push(life(t, body(1, here, 3), body(2, 7, 3), ...(t < 50 ? [] : [body(3, 7, 3)])), [7, 8])
+    }
+    expect(r.moved([1n, 2n, 3n], 32)).toEqual({ moved: 1, of: 2 })
   })
 })
 
@@ -157,7 +167,26 @@ describe('the choice of the opening', () => {
       'It is not typical: half of all living bodies have 4 parts or fewer.',
     ])
     expect(whyWords({ ...choice, rich: false }, null)[0]).toContain('No living body has six parts or more.')
-    expect(whyWords({ ...choice, day: false }, null)).toHaveLength(2)
+    const night = whyWords({ ...choice, day: false }, null)
+    expect(night).toHaveLength(2)
+    expect(night[0]).not.toContain('sunlit')
+    expect(night[1]).toBe('No place with large bodies was in daylight.')
+    expect(whyWords({ ...choice, day: false, rich: false }, null)[1]).toBe('No populated place was in daylight.')
+    expect(whyWords({ ...choice, weak: 1 }, null)[1]).toBe('1 body with more parts was passed over, with less than a quarter of its energy left: it may soon be gone.')
+  })
+
+  it('passes over a body that is nearly starved, unless all are', () => {
+    const surface = new Surface(80)
+    surface.update(new Float64Array(CELLS).fill(BED))
+    const app = (...creatures: Creature[]): Observatory => {
+      const c = census(...creatures)
+      const scenes = [...c.cells.values()]
+      return { census: c, world: { surface }, bedScenes: scenes, scenes, window: { waiting: true }, liveCell: () => null, subsolar: () => [1, 0, 0], sky: { seaLevelM: 0 } } as unknown as Observatory
+    }
+    const weak = { ...body(5, NOON, 13), energy: 0.04 }
+    expect(chooseBody(app(weak, body(2, NOON, 9)), new Set())).toMatchObject({ id: 2, parts: 9, weak: 1 })
+    expect(chooseBody(app(weak), new Set())).toMatchObject({ id: 5, weak: 0 })
+    expect(chooseBody(app(weak, body(2, NOON, 9)), new Set([2]))).toMatchObject({ id: 5 })
   })
 
   it('lists only keys that do something', () => {

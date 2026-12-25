@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import { keyOf, Marks, MOST_MARKED, People, SAME_VISIT_MS, type Store, storeOf, tidy, Visits } from '../../src/net/people'
 import type { Fetch } from '../../src/net/records'
+import { type Entry, REFUSALS } from '../../src/net/contract'
+import { UNSURE, whyNotStored } from '../../src/sheets/states'
+import offline from '../fixtures/observatory/watch.refused_log_offline.json'
 import mine from '../fixtures/observatory/mine.export.json'
 import waiting from '../fixtures/observatory/note.waiting.json'
 import refused from '../fixtures/observatory/note.refused_limit.json'
@@ -74,6 +77,35 @@ describe('what is sent', () => {
     expect(tidy('  a\nb\t c  ', 280)).toBe('a b  c')
     expect(tidy('\u{1F40C}\u{1F40C}\u{1F40C}', 2)).toBe('\u{1F40C}\u{1F40C}')
     expect(tidy('abc  def', 4)).toBe('abc')
+  })
+})
+
+describe('an answer that was lost', () => {
+  const entry = mine.answer.entries.find((e) => e.kind === 'watch') as Entry
+  const from = (fetch: Fetch): People => new People({ store: memory(), fetch, base: 'http://here/' })
+
+  it('is looked for among one\'s own entries before anything is sent again', async () => {
+    const p = from(async () => new Response(JSON.stringify(mine.answer)))
+    expect((await p.stored((e) => e.kind === 'watch' && e.seq === entry.seq))?.seq).toBe(entry.seq)
+    expect(await p.stored((e) => e.seq === 1_000_000)).toBeNull()
+  })
+
+  it('stays unknown while the log does not say', async () => {
+    expect(await from(async () => { throw new TypeError('no network') }).stored(() => true)).toBeUndefined()
+    expect(await from(async () => new Response(JSON.stringify(offline.answer), { status: 503 })).stored(() => true)).toBeUndefined()
+  })
+
+  it('is not called "not stored"', async () => {
+    const note = { world: 0, world_key: HERE, tick: 1, cell: null, organism: null, about_seq: null, text: 'x', signed: '' }
+    const words = async (fetch: Fetch): Promise<string> => {
+      const got = await from(fetch).send('POST /api/notes', note)
+      return got.state === 'answered' ? '' : whyNotStored(got)
+    }
+    expect(await words(async () => { throw new TypeError('no network') })).toBe(UNSURE)
+    // A page of a proxy in place of the answer.
+    expect(await words(async () => new Response('<html>Bad gateway</html>', { status: 200, headers: { 'Content-Type': 'text/html' } }))).toBe(UNSURE)
+    expect(await words(async () => new Response(JSON.stringify(offline.answer), { status: 503 }))).toBe(REFUSALS.log_offline.text)
+    expect(await words(async () => new Response('', { status: 404 }))).toBe(REFUSALS.log_offline.text)
   })
 })
 

@@ -4,7 +4,7 @@ import type { Host, Nearby } from '../../src/sheets/host'
 import { countLooks, isLook } from '../../src/sheets/looks'
 import {
   aboutSeconds, type Answered, beginTick, CHOICES, COUNT, diedWords, DISAGREE, drawWords, fromAbove, fromTheSide, heightWords, leftOut, limitOf, LIMIT,
-  LOG_AWAY, MEASURED, OFFER, passed, pathWords, PAUSED, WHY,
+  LOG_AWAY, MEASURED, OFFER, OFFER_HERE, diedBefore, passed, pathWords, PAUSED, WHY,
 } from '../../src/sheets/watch_model'
 import { People } from '../../src/net/people'
 import answered from '../fixtures/observatory/watch.answered.json'
@@ -25,6 +25,11 @@ describe('the words of a watch', () => {
     expect(DISAGREE).toBe('You and the instrument disagree. Both are in the log.')
     expect(COUNT).toBe('Watch {number} is in the log. In {moved} of {all} a person saw a body move by itself.')
     expect(LIMIT).toBe('If people miss nothing, fewer than {limit} in 100 living bodies move visibly by themselves (95 % limit).')
+  })
+
+  it('do not say that the server draws when this page does', () => {
+    expect(OFFER_HERE).toBe('This page picks one living body at random. You watch it for {ticks} ticks{about}, and say what you saw.')
+    expect(diedBefore(41_000)).toBe('It died at tick 41,000, before you got there.')
   })
 
   it('say how long it takes only when the speed is known', () => {

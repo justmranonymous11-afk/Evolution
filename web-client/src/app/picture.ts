@@ -151,6 +151,11 @@ export class LivePicture implements Picture {
     return recording
   }
 
+  /** A person is watching and must not be told what the instruments say. */
+  get readingsHidden(): boolean {
+    return this.hiding > 0
+  }
+
   hideReadings(): Stop {
     this.hiding++
     document.body.classList.add('numbers-off')

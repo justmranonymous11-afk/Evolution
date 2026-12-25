@@ -3,6 +3,7 @@ import { formatLength } from '../camera/scale'
 import { cellGrid, nearestCell } from '../geo/icosphere'
 import { count } from '../hud/dom'
 import type { PlanetState } from '../model/types'
+import type { Moved } from './recorder'
 import { dot, type V3 } from '../geo/vec'
 
 export interface InWords {
@@ -21,8 +22,8 @@ export interface InWords {
   /** Bodies in the picture with their number of parts. */
   inView: { id: number; parts: number; away: number }[]
   lamp: boolean
-  /** Bodies in the picture that moved more than a tenth of their length in the last second of the world; null while unknown. */
-  moved: number | null
+  /** Bodies in the picture that moved more than a tenth of their length in the last second of the world, and of how many it is known. */
+  moved: Moved | null
 }
 
 const celsius = (k: number): string => `${(k - 273.15).toFixed(1)} \u00b0C`
@@ -31,6 +32,14 @@ export function lightWords(height: number, lamp: boolean): string {
   const deg = Math.round((Math.asin(Math.min(1, Math.max(-1, height))) * 180) / Math.PI)
   const star = deg > 0 ? `The star stands ${deg}\u00b0 above the horizon.` : `It is night; the star is ${-deg}\u00b0 below the horizon.`
   return lamp ? `${star} The lamp is on. It is ours and does not touch the world.` : star
+}
+
+export function movedWords({ moved, of }: Moved, inView: number): string {
+  const who = of === inView ? '' : ` This is known of ${count(of)} of the ${count(inView)}.`
+  const all = of === inView ? 'them' : 'those'
+  if (moved === 0) return `None of ${all} moved by a tenth of its length in the last second of this world.${who}`
+  const one = moved === 1
+  return `${count(moved)} of ${all} moved by more than a tenth of ${one ? 'its' : 'their'} length in the last second of this world, with the water or by ${one ? 'itself' : 'themselves'}.${who}`
 }
 
 export function describe(v: InWords): string[] {
@@ -52,8 +61,7 @@ export function describe(v: InWords): string[] {
   if (v.inView.length > 0) {
     const near = v.inView.reduce((a, b) => a.away < b.away ? a : b)
     out.push(`${count(v.inView.length)} in the picture. The nearest is organism ${count(near.id)}, ${near.parts} ${near.parts === 1 ? 'part' : 'parts'}, ${formatLength(near.away)} away.`)
-    if (v.moved !== null) out.push(v.moved === 0 ? 'None of them moved by a tenth of its length in the last second of this world.'
-      : `${count(v.moved)} of them moved by more than a tenth of ${v.moved === 1 ? 'its' : 'their'} length in the last second of this world, with the water or by ${v.moved === 1 ? 'itself' : 'themselves'}.`)
+    if (v.moved !== null && v.moved.of > 0) out.push(movedWords(v.moved, v.inView.length))
   }
   return out
 }

@@ -7,13 +7,13 @@ import { Flight, metresPerPixel, poseOf, type View, type Way } from '../camera/v
 import { CELLS, cellGrid, nearestCell } from '../geo/icosphere'
 import { dot, length, lerp, sub, type V3 } from '../geo/vec'
 import { bodyLength } from '../hud/diagram'
-import type { CardHost } from '../hud/card'
+import { type CardHost, WOKE_TICKS } from '../hud/card'
 import { Hud } from '../hud/hud'
 import { describeLink } from '../hud/link'
 import { adaptV2 } from '../model/adapter_v2'
 import type { Creature, LifeState, WorldScale } from '../model/types'
 import { nodesAt, placeBody, WorldModel } from '../model/world'
-import { NotFound, organism } from '../net/api'
+import { NotFound, organism, type Status } from '../net/api'
 import { type Census, type CellCensus, heightAboveBed, rankScenes, takeCensus } from '../net/census'
 import { WorldClock } from '../net/clock'
 import { PacketStream, type StreamRequest } from '../net/stream'
@@ -22,8 +22,10 @@ import { Renderer, SECONDS_PER_TICK, type Settings } from '../render/renderer'
 import { type Link, type Nearby, type PlaceNow, reading, type Selected, type Stop } from '../sheets/host'
 import { Channel, type Packet } from '../wire/gns3'
 import { attachControls } from './controls'
-import { daySide, differentPlans, frameBody, frameScene, place, type Sky, subsolarBetween, terminator } from './framing'
+import { afloat, daySide, differentPlans, frameBody, frameScene, place, type Sky, subsolarBetween, terminator } from './framing'
 import { LifeWindow, nearestLife } from './life_window'
+import { Stay, Steps } from './near'
+import { NewestTick } from './newest'
 import { Recorder } from './recorder'
 import { Vitals } from './vitals'
 import { NO_WEBGL } from './words'
@@ -48,6 +50,17 @@ export interface Stage {
 
 /** The tick a stage is of: that of its bodies, or of its planet when it has none. */
 const tickOf = ({ world: { life, planet } }: Stage): number => Math.floor(life.newest ? life.tick : planet.newest?.tick ?? 0)
+
+/** What the server said about a body that is not in the window. */
+interface Lookup {
+  at: number
+  busy: boolean
+  cell: number | null
+  /** It was not awake at `tick`: `state` says what it was then, when the server knows. */
+  gone: boolean
+  state?: string | null
+  tick?: number
+}
 
 export interface Move {
   atOnce?: boolean
@@ -125,11 +138,23 @@ export class Observatory {
   /** A body kept in view without a card. */
   followed: bigint | null = null
   /** What the server said about bodies that left the window: their cell, or that they are not awake. */
-  private readonly lookups = new Map<bigint, { at: number; busy: boolean; cell: number | null; gone: boolean }>()
+  private readonly lookups = new Map<bigint, Lookup>()
   private heights: { tick: number; z: number }[] = []
   /** Horizontal shift the view was framed with, before panels ask for room. */
   private framedShift: [number, number] = [0, 0]
-  private nearSince: number | null = null
+  private readonly stay = new Stay()
+  private readonly steps = new Steps()
+  private readonly newest = new NewestTick()
+  /** The status that was last read off. */
+  private readStatus: Status | null = null
+  /** Milliseconds, as the page counts them, since the server last sent anything at all. */
+  private silentMs = 0
+  /** A person has used the pointer or the keys on this page. */
+  private acted = false
+  /** The last move was started by a person. */
+  private asked = false
+  /** Called when the server speaks of another world than before. */
+  onAnother: () => void = () => {}
   private lastCensusAt = 0
   private counting = false
   private countFault: string | null = null
@@ -156,7 +181,7 @@ export class Observatory {
     this.options = options
     this.world = new WorldModel(options.world)
     this.clock = new WorldClock(options.world, () => this.heard())
-    this.vitals = new Vitals(options.world, () => this.wakeReadings())
+    this.vitals = new Vitals(options.world, () => this.answered())
     this.window = new LifeWindow(options.world, (request) => this.open(request))
     this.settings = { texture: options.texture, lamp: 'auto', depthOfField: true, pixelRatio: options.pixelRatio ?? 1 }
     try {
@@ -207,6 +232,8 @@ export class Observatory {
       wake: () => this.wake(),
     })
     addEventListener('resize', () => this.wake())
+    const act = (e: Event): void => { if (e.isTrusted) this.acted = true }
+    for (const kind of ['pointerdown', 'keydown', 'wheel']) addEventListener(kind, act, { capture: true, passive: true })
   }
 
   start(): void {
@@ -222,8 +249,31 @@ export class Observatory {
     }
   }
 
+  /** The server gave this tick. */
+  private took(source: string, tick: number, key: string | null = null): void {
+    this.silentMs = 0
+    const another = this.newest.take(source, tick, key)
+    // A tick of the new world must never stand beside the key of the old one, nor the other way round.
+    if (another && key === null) {
+      this.vitals.renew()
+      this.onAnother()
+    }
+    this.now.tick.set(this.newest.value)
+    if (another && key !== null) this.onAnother()
+  }
+
+  /** The numbers of the world, or a refusal, have come. */
+  private answered(): void {
+    const { status } = this.vitals
+    if (status && status !== this.readStatus) this.took('status', status.tick, status.world_key)
+    this.readStatus = status
+    this.wakeReadings()
+  }
+
   /** The server has said which worlds it has: do not knock at one that is not there. */
   private heard(): void {
+    const { head, failures } = this.clock
+    if (failures === 0 && head) this.took('health', head.tick)
     if (this.clock.missing) {
       for (const s of this.streams.values()) s.close()
       this.streams.clear()
@@ -263,6 +313,7 @@ export class Observatory {
         this.recorder.clear()
       }
     }
+    this.took(update.kind, update.state.tick)
     this.world.accept(update, performance.now())
     if (update.kind === 'planet') this.now.scale.set(this.world.scale)
     if (update.kind === 'life') {
@@ -361,6 +412,7 @@ export class Observatory {
     this.outside = null
     this.followed = null
     this.shown = false
+    this.asked = this.acted
     const mine = ++this.moves
     this.skipStill()
     this.framedShift = [...to.shift]
@@ -446,7 +498,9 @@ export class Observatory {
     this.deselect()
     this.aim(cell)
     const live = this.window.waiting ? null : this.liveCell(cell)
-    const moved = this.move(frameScene(surface, live ?? counted, this.sky), { atOnce, durationMs })
+    const swims = live && afloat(surface, live, this.sky.seaLevelM)
+    const moved = this.move(frameScene(surface, live ?? counted, this.sky), { atOnce, durationMs, target: swims ? () => this.centreOf(swims.id) : undefined })
+    this.followed = swims?.id ?? null
     if (!live) this.arriving = { cell, atOnce, touches: this.nav.touches }
     return moved
   }
@@ -488,9 +542,11 @@ export class Observatory {
     const to = frameScene(surface, live, this.sky)
     this.framedShift = [...to.shift]
     to.shift = this.roomFor(to.shift)
-    if (nav.flying) nav.redirect(to, performance.now(), null)
-    else if (arriving.atOnce || this.reducedMotion) void this.move(to, { atOnce: true })
-    else void this.move(to)
+    const swims = afloat(surface, live, this.sky.seaLevelM)
+    const target = swims ? () => this.centreOf(swims.id) : null
+    if (nav.flying) nav.redirect(to, performance.now(), target)
+    else void this.move(to, { atOnce: arriving.atOnce || this.reducedMotion, target: target ?? undefined })
+    this.followed = swims?.id ?? null
   }
 
   /** Fly to a body and keep it in view, without opening its card. Null when nobody knows where it is. */
@@ -541,7 +597,7 @@ export class Observatory {
       this.heights = []
       this.selected = id
     }
-    this.hud.card.show(this.world.id, c, this.world.planet.newest?.starK ?? 5778)
+    this.hud.card.show(this.world.id, c, this.world.planet.newest?.starK ?? 5778, this.world.life.newest?.tick ?? null)
     this.now.selected.set({ id: Number(id), awake: true })
     void this.toBody(id, { atOnce })
     this.wakeReadings()
@@ -550,12 +606,21 @@ export class Observatory {
 
   /** Whether the server has said that the body is not awake any more. */
   gone(id: bigint): boolean {
-    return this.lookups.get(id)?.gone === true || (id === this.selected && this.hud.card.gone)
+    const known = this.lookups.get(id)
+    const { newest } = this.world.life
+    // A dormant body wakes up again: a frame that is clearly newer than the answer shows it.
+    if (known?.gone && newest?.creatures.has(id) && newest.tick > (known.tick ?? Infinity) + WOKE_TICKS) known.gone = false
+    return known?.gone === true || (id === this.selected && this.hud.card.gone)
+  }
+
+  /** What the server said when it was not awake any more; null when it did not say. */
+  fallen(id: bigint): string | null {
+    return this.lookups.get(id)?.state ?? null
   }
 
   /** Ask the server where a body is that the window does not show. Null: it is not awake any more. */
   async locate(id: bigint): Promise<number | null> {
-    const entry = this.lookups.get(id) ?? { at: 0, busy: false, cell: null, gone: false }
+    const entry: Lookup = this.lookups.get(id) ?? { at: 0, busy: false, cell: null, gone: false }
     this.lookups.set(id, entry)
     entry.busy = true
     entry.at = performance.now()
@@ -566,6 +631,8 @@ export class Observatory {
     } catch (e) {
       if (!(e instanceof NotFound)) throw e
       entry.gone = true
+      entry.state = e.state
+      entry.tick = this.newest.value
       return null
     } finally {
       entry.busy = false
@@ -605,6 +672,8 @@ export class Observatory {
 
   private roomFor(shift: [number, number]): [number, number] {
     const covered = this.hud.covered() / Math.max(this.canvas.clientWidth, 1)
+    const above = this.hud.coveredAbove() / Math.max(this.canvas.clientHeight, 1)
+    if (above > 0) return [shift[0], Math.min(shift[1], -above)]
     // A panel over the whole picture leaves no room to move into.
     return covered <= 0 || covered > 0.7 ? [...shift] : [Math.min(shift[0], -covered), shift[1]]
   }
@@ -880,20 +949,21 @@ export class Observatory {
     const { lamp, text } = describeLink({
       state: worst?.state ?? (states.length === 0 ? 'connecting' : 'live'), fault: worst?.fault ?? null, missing: clock.missing,
       met: received > 0, stopped: clock.head?.stopped ?? null, ticksPerSecond: speed, tick: drawn, behind: behind ?? 0,
+      silentS: this.silentMs / 1000,
     })
     // Something stored or recorded is not live, whatever the connection does.
     if (this.stage && lamp !== 'fault') this.hud.setLink('quiet', this.stage.label.replace(/^Tick [\d,]+\. /, ''))
     else this.hud.setLink(lamp, text)
     this.now.link.set({ live: lamp === 'live', late: lamp === 'late', text, behind_ticks: behind === null ? null : Math.round(behind), paused: clock.head?.paused ?? false })
     this.now.speed.set(speed)
-    if (newest > this.now.tick.value) this.now.tick.set(Math.floor(newest))
   }
 
   /** Readings and labels, a few times a second. */
   private track(now: number): void {
     const moving = this.nav?.moving ?? false
     if (now - this.lastHudAt < (moving ? 100 : 250) && this.read === this.stage) return
-    const passed = now - this.lastHudAt
+    const passed = this.steps.passed(now)
+    this.silentMs += passed
     this.lastHudAt = now
     this.read = this.stage
     const { nav, hud, vitals, world } = this
@@ -930,14 +1000,11 @@ export class Observatory {
     if (nav.view.distance < CELL_VIEW_M && !this.stage) {
       for (const p of this.placed) away = Math.min(away, length(sub(p.centre, eye)) - p.radius)
     }
-    if (away === Infinity) {
-      this.nearSince = null
-      this.now.near.set(null)
-      return
-    }
     const distance = Math.max(away, 0)
-    this.nearSince = distance > BODY_VIEW_M ? null : (this.nearSince ?? -passedMs) + passedMs
-    this.now.near.set({ cell: nearestCell(nav.view.dir), distance_m: distance, near_ms: this.nearSince ?? 0, by_person: nav.byHand })
+    const cell = nearestCell(nav.view.dir)
+    const byPerson = nav.byHand || this.asked
+    const ms = this.stay.step(distance > BODY_VIEW_M ? null : cell, byPerson, passedMs)
+    this.now.near.set(away === Infinity ? null : { cell, distance_m: distance, near_ms: ms, by_person: byPerson })
   }
 
   private trackBodies(nav: Navigator): void {
@@ -982,25 +1049,29 @@ export class Observatory {
     if (id === null || !surface || !planet.newest) return
     const c = life.newest?.creatures.get(id)
     if (!c) {
-      if (card.gone) {
-        if (this.now.selected.value?.awake) {
-          this.now.selected.set({ id: Number(id), awake: false })
-          this.nav?.release()
-          this.wake()
-        }
-      } else if (life.newest && !this.window.waiting) {
+      if (life.newest && !this.window.waiting) {
         card.missing()
         if (card.lastCell !== null) this.aim(card.lastCell)
       }
+      this.say(id, card.gone)
       return
     }
-    this.now.selected.set({ id: Number(id), awake: true })
-    card.show(this.world.id, c, planet.newest.starK)
+    card.show(this.world.id, c, planet.newest.starK, life.newest?.tick ?? null)
     const bed = surface.cellElevation(c.cell)
     let lowest = Infinity
     for (let i = 0; i < c.nodes.length; i += 4) lowest = Math.min(lowest, c.nodes[i + 2] - c.nodes[i + 3])
     const tick = life.newest?.tick ?? 0
     card.update(c, { depthM: this.seaLevel() - c.nodes[2], aboveBedM: lowest - bed, risesMmS: this.rise(tick, c.nodes[2]), tick })
+    this.say(id, card.gone)
+  }
+
+  /** Tell the page whether the selected body is awake. The camera lets go of one that is not. */
+  private say(id: bigint, gone: boolean): void {
+    if (gone && this.now.selected.value?.awake) {
+      this.nav?.release()
+      this.wake()
+    }
+    this.now.selected.set({ id: Number(id), awake: !gone })
   }
 
   /** Change of height over the last second of its own time, mm/s; null while too few frames are here. */

@@ -5,13 +5,17 @@ import { ask, type Fate, NotFound, type OrganismDetail, organism } from '../net/
 import { cssColor, TISSUE_COLORS } from '../render/palette'
 import { pigmentReflectance } from '../render/spectrum'
 import { fateLines } from '../sheets/fate'
+import { figure } from '../sheets/figure'
 import type { SheetName } from '../sheets/host'
 import { sheets } from '../sheets/index'
+import { replaced } from '../sheets/words'
 import { bodyDiagram, bodyLength } from './diagram'
 import { button, count, make, Readings, setText } from './dom'
 
 /** How often the record is asked for again while the card is open. */
 const RENEW_MS = 10_000
+/** A frame this much newer than the answer that it is not awake shows that it woke up again, ticks. */
+export const WOKE_TICKS = 32
 /** Slower than this, up or down, is not worth a sentence, mm/s. */
 const LEVEL_MM_S = 1
 
@@ -57,6 +61,8 @@ export class OrganismCard {
   private waiting = false
   private shown: bigint | null = null
   private parts = 0
+  /** What the card says about its level motion now. */
+  private moved = ''
   private last: OrganismDetail | null = null
   private fate: Fate | null = null
   private world = 0
@@ -68,22 +74,23 @@ export class OrganismCard {
   private askedAt: number | null = null
   /** The server has said that it is not awake. The card stays and says what became of it. */
   gone = false
-  onGone: (fate: Fate | null) => void = () => {}
+  /** The newest tick known when the server said so. */
+  private goneTick = 0
 
   constructor(root: HTMLElement, host: CardHost) {
     this.root = root
     this.host = host
   }
 
-  show(world: number, c: Creature, starK: number): void {
+  show(world: number, c: Creature, starK: number, tick: number | null): void {
     if (this.shown === c.id && this.parts === c.parents.length) return
     const fresh = this.shown !== c.id
     this.shown = c.id
     this.parts = c.parents.length
     const id = Number(c.id)
     const pigment = cssColor(pigmentReflectance(c.pigmentNm, starK))
-    const figure = make('figure')
-    figure.innerHTML = bodyDiagram(c, pigment, 276, 118)
+    const drawing = make('figure')
+    drawing.innerHTML = bodyDiagram(c, pigment, 276, 118)
     const swatch = make('span', { class: 'swatch' })
     swatch.style.background = pigment
     const live = make('dl', { class: 'readings' })
@@ -102,10 +109,10 @@ export class OrganismCard {
     act('keep', 'Keep', 'K')
     this.root.replaceChildren(
       make('div', { class: 'title' }, make('h2', {}, `Organism ${count(id)}`), button('Close', this.host.close, { class: 'plain' })),
-      figure, this.since, this.motion, this.status,
+      drawing, tissueBar(c, pigment, tick), this.since, this.motion, this.status,
       live, record,
-      make('p', { class: 'pigment' }, swatch, `Pigment absorbs around ${c.pigmentNm} nm`),
-      tissueBar(c, pigment), this.acts,
+      make('p', { class: 'pigment' }, swatch, 'Pigment absorbs around ', figure('organism_pigment', `${c.pigmentNm} nm`, tick, { about: { id } })),
+      this.acts,
     )
     this.root.hidden = false
     if (!fresh) {
@@ -119,6 +126,7 @@ export class OrganismCard {
     this.gone = false
     this.askedAt = null
     this.request++
+    this.waiting = false
     this.settle()
     this.loaded = new Promise((resolve) => { this.settle = resolve })
     this.status.textContent = 'Waiting for the next frame'
@@ -126,6 +134,7 @@ export class OrganismCard {
 
   hide(): void {
     this.request++
+    this.waiting = false
     this.settle()
     this.shown = null
     this.last = null
@@ -135,6 +144,7 @@ export class OrganismCard {
   /** Values that change while the body is followed. */
   update(c: Creature, place: CardPlace): void {
     if (!this.live || this.shown === null) return
+    if (this.gone && place.tick > this.goneTick + WOKE_TICKS) this.woke()
     const now = performance.now()
     if (!this.gone && (this.askedAt === null || (now - this.askedAt > RENEW_MS && !this.waiting))) void this.renew(now)
     const { tick } = place
@@ -151,11 +161,18 @@ export class OrganismCard {
     this.move()
   }
 
-  /** The body is missing from the live frames: ask the server what became of it. */
+  /** The body is missing from the live frames: ask the server what became of it. One that is not dead may wake. */
   missing(): void {
-    if (this.shown === null || this.gone || this.waiting) return
+    if (this.shown === null || this.waiting || this.fate?.state === 'dead') return
     const now = performance.now()
-    if (this.askedAt === null || now - this.askedAt > 1000) void this.renew(now)
+    if (this.askedAt === null || now - this.askedAt > (this.gone ? RENEW_MS : 1000)) void this.renew(now)
+  }
+
+  private woke(): void {
+    this.gone = false
+    this.fate = null
+    this.askedAt = null
+    this.root.classList.remove('gone')
   }
 
   /** Where the server last had it, for a picture that has lost sight of it. */
@@ -171,17 +188,18 @@ export class OrganismCard {
 
   private async fetch(world: number, id: bigint): Promise<void> {
     const ticket = ++this.request
-    if (!this.last && this.status) this.status.textContent = 'Waiting for the server record'
+    if (!this.last && !this.gone && this.status) this.status.textContent = 'Waiting for the server record'
     this.waiting = true
     try {
       const d = await organism(world, id)
       if (ticket !== this.request) return
       this.last = d
+      if (this.gone) this.woke()
       this.fill(d)
     } catch (e) {
       if (ticket !== this.request) return
       if (e instanceof NotFound) await this.end(world, id, ticket)
-      else if (this.status) {
+      else if (this.status && !this.gone) {
         this.status.textContent = `The server did not return its record.${this.kept}`
       }
     } finally {
@@ -197,29 +215,50 @@ export class OrganismCard {
     const r = await ask('GET /api/fate/{world}/{id}', { world, id: Number(id) })
     if (ticket !== this.request) return
     if (r.ok && r.value.state === 'awake') return
+    const fate = r.ok ? r.value : null
+    // A question that was lost does not take back what is known already.
+    if (this.gone && (fate === null || JSON.stringify(fate) === JSON.stringify(this.fate))) return
+    this.goneTick = Math.max(this.place?.tick ?? 0, fate?.tick ?? 0)
     this.gone = true
-    this.fate = r.ok ? r.value : null
+    this.fate = fate
     this.tell()
-    this.onGone(this.fate)
   }
 
-  /** Say what became of it, in place of how it moves. */
+  /** Say what became of it, in place of how it moves. Without a record only that it is not awake. */
   private tell(): void {
     if (!this.gone || !this.status || !this.motion) return
-    this.motion.textContent = ''
+    this.motion.replaceChildren()
+    this.moved = ''
     this.root.classList.add('gone')
-    this.status.replaceChildren(...(this.fate ? fateLines(this.fate) : [`The server no longer has this organism.${this.kept}`]))
+    this.status.replaceChildren(...(this.fate ? fateLines(this.fate) : [`It is not awake any more.${this.kept}`]))
   }
 
+  /** The record changes every few seconds and the height all the time, so only the last sentence is written that often. */
   private move(): void {
-    if (this.motion && !this.gone) setText(this.motion, motionWords(this.last, this.place?.risesMmS ?? null).join(' '))
+    const { motion, last: d } = this
+    if (!motion || this.gone) return
+    const [level, up] = [motionWords(d, null).join(' '), motionWords(d, this.place?.risesMmS ?? null).slice(motionWords(d, null).length).join(' ')]
+    if (level !== this.moved || !motion.firstChild) {
+      this.moved = level
+      const about = { about: { id: Number(this.shown) } }
+      const held = document.activeElement instanceof HTMLElement && motion.contains(document.activeElement) ? document.activeElement.dataset.figure : null
+      motion.replaceChildren(...(d?.own_speed_mm_s === undefined || d.drift_speed_mm_s === undefined ? [] : replaced(level, [
+        [speed(d.own_speed_mm_s), figure('organism_own_speed', speed(d.own_speed_mm_s), d.tick, about)],
+        [speed(d.drift_speed_mm_s), figure('organism_drift_speed', speed(d.drift_speed_mm_s), d.tick, about)],
+      ])), make('span'))
+      if (held) motion.querySelector<HTMLElement>(`[data-figure="${held}"]`)?.focus({ preventScroll: true })
+    }
+    setText(motion.lastElementChild as Element, up === '' || level === '' ? up : ` ${up}`)
+    motion.hidden = level === '' && up === ''
   }
 
   private fill(d: OrganismDetail): void {
     if (!this.record || !this.status || !this.since) return
     this.root.classList.remove('gone')
     const r = this.record
-    setText(this.since, d.birth_tick === undefined ? '' : `Alive since tick ${count(d.birth_tick)}`)
+    if (d.birth_tick !== undefined && !this.since.firstChild) {
+      this.since.append('Alive since tick ', figure('organism_birth_tick', count(d.birth_tick), d.birth_tick, { about: { id: d.id } }))
+    }
     r.set('Generation', count(d.generation), { key: 'organism_generation', tick: d.tick, id: d.id })
     r.set('Parents', parents(d))
     r.set('Body carbon', `${count(d.biomass)} \u00b5mol`, { key: 'organism_biomass', tick: d.tick, id: d.id })
@@ -242,7 +281,7 @@ function parents(d: OrganismDetail): string {
 }
 
 /** Mean tissue make-up over the body, from the streamed shares of its parts. */
-function tissueBar(c: Creature, pigment: string): HTMLElement {
+function tissueBar(c: Creature, pigment: string, tick: number | null): HTMLElement {
   const n = c.parents.length
   const mean = TISSUES.map((_, k) => {
     let s = 0
@@ -262,7 +301,7 @@ function tissueBar(c: Creature, pigment: string): HTMLElement {
     bar.append(s)
     const dot = make('span', { class: 'swatch' })
     dot.style.background = p.color
-    legend.append(make('li', {}, dot, p.name, make('b', {}, percent(p.share))))
+    legend.append(make('li', {}, dot, p.name, figure('organism_tissue', percent(p.share), tick, { label: `Tissue: ${p.name}`, about: { id: Number(c.id) } })))
   }
   return make('div', { class: 'tissue' }, bar, legend)
 }

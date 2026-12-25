@@ -1,6 +1,6 @@
 /** The log (plan, section 7.2): what changed since the last visit, then every entry, newest first. */
 import { make } from '../hud/dom'
-import { type Entry, LOG_KINDS, type LogKind, NAME_MAX, REFUSALS, WORDS_MAX } from '../net/contract'
+import { type Entry, LOG_KINDS, type LogKind, NAME_MAX, WORDS_MAX } from '../net/contract'
 import { type Marks, marks, type People, people, tidy, type Visits, visits } from '../net/people'
 import type { Host, Sheet, SheetArguments, SheetName, Stop } from './host'
 import {
@@ -8,7 +8,7 @@ import {
 } from './log_model'
 import { personWords, WAITING, wordField } from './person'
 import { showSince } from './since'
-import { empty, unread, waiting, whyNot, whyUnread } from './states'
+import { empty, maybeStored, UNSURE, unread, waiting, whyNotStored, whyUnread } from './states'
 import { clockOf, counted, dateOf, n, sentence } from './words'
 
 const PAGE = 50
@@ -125,10 +125,12 @@ class LogView {
       return
     }
     const key = world.key
+    // What a person writes is about the moment in which they began, and the form promises this tick.
+    const tick = host.tick.value
     const cell = about === null ? host.near.value?.cell ?? null : null
     const organism = about === null ? host.selected.value?.id ?? null : null
     const where = about !== null ? `About entry ${n(about)}.`
-      : `It is stored with tick ${n(host.tick.value)}${organism === null ? '' : `, organism ${n(organism)}`}${cell === null ? '' : `, place ${n(cell)}`}.`
+      : `It is stored with tick ${n(tick)}${organism === null ? '' : `, organism ${n(organism)}`}${cell === null ? '' : `, place ${n(cell)}`}.`
     const words = wordField('Your note', WORDS_MAX, 3, null, () => void send())
     const signed = wordField('Signed', NAME_MAX, 1, 'Empty means \u201cunsigned\u201d.', () => void send())
     const said = make('p', { class: 'state said', role: 'status' })
@@ -137,6 +139,16 @@ class LogView {
       this.desk.replaceChildren()
       ;[...this.tools.children].find((b): b is HTMLElement => b.textContent === 'Write a note')?.focus({ preventScroll: true })
     }
+    const stored = (seq: number): void => {
+      close()
+      this.said.classList.remove('fault')
+      this.said.textContent = `Entry ${n(seq)}. ${WAITING}`
+      this.wanted = null
+      this.from = null
+      void this.load(null)
+    }
+    /** The last answer was lost: the log is asked before anything is sent again. */
+    let unsure = false
     const send = async (): Promise<void> => {
       const text = tidy(words.input.value, WORDS_MAX)
       if (go.disabled) return
@@ -147,20 +159,25 @@ class LogView {
       }
       go.disabled = true
       said.textContent = 'Waiting for the log'
-      const got = await this.log.send('POST /api/notes', { world: world.id, world_key: key, tick: host.tick.value, cell, organism, about_seq: about, text, signed: tidy(signed.input.value, NAME_MAX) })
+      const entry = unsure ? await this.log.stored((e) => e.kind === 'note' && e.world_key === key && e.tick === tick && e.cell === cell
+        && e.organism === organism && e.data.about_seq === about && e.words.text === text) : null
+      if (entry) {
+        if (!this.gone.signal.aborted) stored(entry.seq)
+        return
+      }
+      const got = entry === undefined ? { state: 'offline' } as const
+        : await this.log.send('POST /api/notes', { world: world.id, world_key: key, tick, cell, organism, about_seq: about, text, signed: tidy(signed.input.value, NAME_MAX) })
       if (this.gone.signal.aborted) return
       if (got.state !== 'answered') {
         // The words stay in the field.
-        said.textContent = whyNot(got, REFUSALS.log_offline.text)
+        unsure = maybeStored(got)
+        said.textContent = unsure ? UNSURE : whyNotStored(got)
+        go.textContent = 'Retry'
         go.disabled = false
+        go.focus({ preventScroll: true })
         return
       }
-      close()
-      this.said.classList.remove('fault')
-      this.said.textContent = `Entry ${n(got.value.seq)}. ${WAITING}`
-      this.wanted = null
-      this.from = null
-      void this.load(null)
+      stored(got.value.seq)
     }
     this.desk.replaceChildren(make('div', { class: 'note-form' }, words.root, signed.root, make('p', { class: 'quiet' }, where),
       make('div', { class: 'bar' }, go, button('Leave it', close)), said))
@@ -255,7 +272,10 @@ class LogView {
   /** Where it was, what it is about, and its link in the chain. */
   private details(e: Entry): HTMLElement {
     const { host } = this
-    const here = e.world_key !== null && e.world_key === host.world.value?.key
+    const world = host.world.value
+    const here = e.world_key !== null && e.world_key === world?.key
+    const elsewhere = e.world_key === null || here || !world?.key ? null
+      : world.kind === 'prepared' ? 'It is not about this prepared world.' : 'It is about an earlier world.'
     const acts: HTMLElement[] = []
     const { cell, organism } = e
     if (here && cell !== null) acts.push(button('Go to this place', () => void host.go({ to: 'place', cell }), 'act small'))
@@ -264,7 +284,7 @@ class LogView {
     if (e.kind === 'test' && this.has('question')) acts.push(button('See it on the chart', () => host.open('question', { test: e.data.test }), 'act small'))
     if (host.mayStore && host.world.value?.key) acts.push(button('Write about this entry', () => this.write(e.seq), 'act small'))
     const facts = [
-      e.world_key !== null && !here ? 'It is about an earlier world.' : null,
+      elsewhere,
       organism === null ? null : `Organism ${n(organism)}.`,
       cell === null ? null : `Place ${n(cell)} of 2,562.`,
     ].filter((t) => t !== null)

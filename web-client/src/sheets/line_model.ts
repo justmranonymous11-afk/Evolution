@@ -187,8 +187,14 @@ export function stopWords(s: StopAt, line: Line): string[] {
   const who = s.step === 0
     ? `The same body at tick {tick}: organism ${n(s.id)}${parts}.`
     : `Its ancestor at tick {tick}: organism ${n(s.id)}${parts}. {steps} back.`
-  return s.state === 'dormant' ? [who, 'Dormant here. There is no body to show.'] : s.portrait ? [who] : [who, notStored(line)]
+  const where = `It was in place ${n(s.cell)}.`
+  return s.state === 'dormant' ? [who, `${where} Dormant here. There is no body to show.`] : s.portrait ? [who, where] : [who, where, notStored(line)]
 }
+
+/** Beside a stored body that stands in the living place, in front of the living camera. */
+export const storedBodyLabel = (tick: number): string => `Tick ${n(tick)}. A stored body, not live. The place and the light are of now.`
+export const NOT_IN_COPIES = 'A stored body has its shape, its tissues and its pigment. The colour of its skin, its energy and its glow are not stored.'
+export const NOT_LOADED = 'The stored body did not load.'
 
 /** The honest end, one of three. Empty until the last page has come. */
 export function endWords(line: Line): string[] {

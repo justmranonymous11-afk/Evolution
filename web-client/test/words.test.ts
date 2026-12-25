@@ -1,9 +1,9 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import {
-  bodyLine, emptyLine, foundersLine, goneWords, heldLine, lineLine, planetSize, preparedDetail, preparedLine, timeLine, visitsLine,
+  anotherWords, bodyLine, emptyLine, foundersLine, goneWords, heldLine, lineLine, planetSize, preparedDetail, preparedLine, preparedRows, timeLine, visitsLine,
 } from '../src/app/words'
-import { describe as inWords, lightWords } from '../src/app/description'
+import { describe as inWords, lightWords, movedWords } from '../src/app/description'
 import { motionWords } from '../src/hud/card'
 import { readingMs } from '../src/hud/narration'
 import type { Fate, OrganismDetail, Status } from '../src/net/api'
@@ -50,6 +50,19 @@ describe('sentences of the first minute', () => {
     expect(of('bolide-impact')).toBe('Paused at tick 200,257')
   })
 
+  it('puts the prepared worlds that open first, and the others into one row', () => {
+    const { items } = answer<Answer<'GET /api/prepared'>>('prepared.one_open')
+    const rows = preparedRows(items)
+    const opens = items.filter((p) => p.state === 'open' || p.state === 'ready')
+    const missing = items.filter((p) => !opens.includes(p))
+    expect(rows.slice(0, opens.length).map((r) => r.world)).toEqual(opens)
+    expect(rows).toHaveLength(opens.length + 1)
+    expect(rows.at(-1)).toEqual({ title: `${missing.length} prepared worlds have not been made yet.`, detail: `${missing.map((p) => p.label).join(', ')}.`, world: null })
+    // One alone keeps its name and what is missing.
+    expect(preparedRows([missing[0]])).toEqual([{ title: missing[0].label, detail: preparedDetail(missing[0]), world: null }])
+    expect(preparedRows([])).toEqual([])
+  })
+
   it('has words for an empty planet', () => {
     expect(emptyLine({ tick: 9000, living: 0, dormant: 12 })).toBe('Nothing is awake on this planet at tick 9,000. 12 dormant bodies remain.')
     expect(emptyLine({ tick: 9000, living: 0, dormant: 0 })).toBe('Nothing is alive here.')
@@ -89,6 +102,12 @@ describe('sentences of the first minute', () => {
     expect(goneWords(5300, null)).toBe('Organism 5,300 is not awake.')
   })
 
+  it('says that the first body died only when it did', () => {
+    expect(anotherWords('dead')).toBe('The first one died on the way down. This is another.')
+    expect(anotherWords('dormant')).toBe('The first one fell dormant on the way down. This is another.')
+    for (const unknown of ['unknown', null]) expect(anotherWords(unknown)).toBe('The first one is no longer awake. This is another.')
+  })
+
   it('leaves time to read', () => {
     expect(readingMs('It goes on whether anybody looks or not.')).toBe(2200 + 8 * 280)
   })
@@ -111,6 +130,12 @@ describe('card', () => {
 })
 
 describe('description', () => {
+  it('says of how many bodies the movement is known', () => {
+    expect(movedWords({ moved: 0, of: 4 }, 4)).toBe('None of them moved by a tenth of its length in the last second of this world.')
+    expect(movedWords({ moved: 1, of: 4 }, 4)).toBe('1 of them moved by more than a tenth of its length in the last second of this world, with the water or by itself.')
+    expect(movedWords({ moved: 2, of: 3 }, 4)).toBe('2 of those moved by more than a tenth of their length in the last second of this world, with the water or by themselves. This is known of 3 of the 4.')
+  })
+
   it('tells light and dark', () => {
     expect(lightWords(0.5, false)).toBe('The star stands 30\u00b0 above the horizon.')
     expect(lightWords(-0.5, true)).toBe('It is night; the star is 30\u00b0 below the horizon. The lamp is on. It is ours and does not touch the world.')
@@ -127,7 +152,7 @@ describe('description', () => {
     } as unknown as PlanetState
     const words = inWords({
       planet, subsolar: [1, 0, 0], radiusM: 80, dir: [1, 0, 0], distanceM: 0.4, close: true, tick: 46_484, bodies: 1,
-      inView: [{ id: 88_404, parts: 13, away: 0.4 }], lamp: false, moved: 0,
+      inView: [{ id: 88_404, parts: 13, away: 0.4 }], lamp: false, moved: { moved: 0, of: 1 },
     }).join(' ')
     expect(words).toContain('sea bed under 6 m of water. 20.0 \u00b0C. Current 14 cm/s.')
     expect(words).toContain('1 body is awake in this place. 1 in the picture. The nearest is organism 88,404, 13 parts, 40 cm away.')

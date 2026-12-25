@@ -74,13 +74,14 @@ ul { list-style: none; }
 /* --- the interface around it --- */
 #hud { position: fixed; inset: 0; pointer-events: none; }
 #hud button, #hud input, #card, #sheets > * { pointer-events: auto; }
-.fades { transition: opacity 160ms ease-out, visibility 160ms; }
+/* What comes back can take the focus at once; what goes is hidden when it has faded. */
+.fades { transition: opacity 160ms ease-out, visibility 0s; }
 /* What stands on the bare picture brings its own shade. */
 .masthead, #rooms, .scale, .zoom { text-shadow: 0 0 3px rgb(4 8 11 / 0.9), 0 0 12px rgb(4 8 11 / 0.75); }
 
-.before #hud, .bare .fades, .hidden .fades, .opening .fades, .acts-only .fades:not(#acts) { opacity: 0; visibility: hidden; }
-.acts-only #acts { transition-duration: 900ms; }
-.away .fades, .away #hover { opacity: 0; visibility: hidden; transition-duration: 400ms; }
+.before #hud, .bare .fades, .hidden .fades, .opening .fades, .acts-only .fades:not(#acts) { opacity: 0; visibility: hidden; transition: opacity 160ms ease-out, visibility 0s 160ms; }
+.acts-only #acts { transition: opacity 900ms ease-out, visibility 0s; }
+.away .fades, .away #hover { opacity: 0; visibility: hidden; transition: opacity 400ms ease-out, visibility 0s 400ms; }
 /* During a watch no reading may tell what the eye did not see. */
 .numbers-off #world-readings, .numbers-off #places, .numbers-off #card, .numbers-off #hover, .numbers-off #natural { opacity: 0; visibility: hidden; }
 /* The link line speaks up only when something is wrong while the interface is away. */
@@ -222,7 +223,7 @@ kbd { font: inherit; font-weight: 500; }
 #card figure { margin: 0.5rem 0; }
 #card figure svg { display: block; width: 100%; }
 #card.gone figure { opacity: 0.55; }
-#card .since:empty, #card .motion:empty { display: none; }
+#card .since:empty { display: none; }
 #card .since { color: var(--quiet); }
 #card .status { margin-top: 0.35rem; color: var(--quiet); }
 #card .fate + .fate { margin-top: 0.35rem; }
@@ -242,7 +243,7 @@ kbd { font: inherit; font-weight: 500; }
 .tissue-bar span { flex-basis: 0; }
 .tissue-key { margin-top: 0.5rem; font-size: 0.85rem; color: var(--quiet); }
 .tissue-key li { display: flex; align-items: center; }
-.tissue-key b { margin-left: auto; font-weight: 400; color: var(--text); }
+.tissue-key .figure { margin-left: auto; color: var(--text); }
 
 #hover {
   position: absolute; top: 0; left: 0; padding: 0.2rem 0.6rem; border-radius: 4px; white-space: nowrap; background: var(--sheet);
@@ -250,7 +251,9 @@ kbd { font: inherit; font-weight: 500; }
 
 /* --- frames around a picture that is not the living world --- */
 #border { position: fixed; inset: 0.4rem; border: 3px double #fff; pointer-events: none; z-index: 4; }
-#border p { position: absolute; top: 0; left: 50%; transform: translateX(-50%); padding: 0.3rem 0.9rem; white-space: nowrap; background: var(--sheet); }
+#border p { position: absolute; top: 0; left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100% - 2rem); padding: 0.3rem 0.9rem; text-align: center; background: var(--sheet); }
+#prepared-line { margin-top: 0.4rem; font-size: 0.9rem; color: var(--quiet); }
+#prepared-line .plain { display: block; margin-left: -0.35rem; color: var(--text); }
 #prepared { position: fixed; inset: 0; border: 2px solid var(--person); pointer-events: none; z-index: 4; }
 
 #notice { position: fixed; inset: auto 0 42% 0; display: grid; justify-content: center; text-align: center; gap: 0.5rem; padding: 0 var(--edge); font-size: 1.25rem; pointer-events: none; }

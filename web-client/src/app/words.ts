@@ -82,7 +82,9 @@ export function visitsLine(l: Answer<'GET /api/looks/{world}/{cell}'> | null): s
 export const lineLine = (steps: number | null): string | null => steps === null || steps === 0
   ? null : `Behind it is a line of parents without a gap. ${count(steps)} of them ${steps === 1 ? 'is' : 'are'} on record.`
 
-export const ANOTHER = 'The first one died on the way down. This is another.'
+/** Why the body beside the camera is not the one the way down began with. A body can also have fallen dormant. */
+export const anotherWords = (state: string | null): string =>
+  `The first one ${state === 'dead' ? 'died on the way down' : state === 'dormant' ? 'fell dormant on the way down' : 'is no longer awake'}. This is another.`
 export const AT_NIGHT = 'It is night here. The lamp is ours and does not touch the world.'
 export const NO_WEBGL = 'This browser cannot draw the planet. Everything measured is still here.'
 
@@ -96,8 +98,20 @@ export const preparedLine = (items: readonly PreparedWorld[], open: string): str
   items.find((p) => p.name === open)?.sentence ?? null
 
 const NOT_MADE = 'This prepared world has not been made yet.'
+export const LIVING_WORLD = 'Back to the living world'
 /** The second line of a prepared world in the list of places. */
 export function preparedDetail(p: PreparedWorld): string {
   if (p.missing === null) return p.tick === null ? '' : `Paused at tick ${count(p.tick)}`
   return p.missing.startsWith(NOT_MADE) ? p.missing : `${NOT_MADE} ${p.missing}`
+}
+
+/** Prepared worlds for the list of places: those that can be opened first, the rest in one row. */
+export function preparedRows(items: readonly PreparedWorld[]): { title: string; detail: string; world: PreparedWorld | null }[] {
+  const opens = items.filter((p) => p.state === 'ready' || p.state === 'open')
+  const missing = items.filter((p) => !opens.includes(p))
+  return [
+    ...opens.map((p) => ({ title: p.label, detail: preparedDetail(p), world: p })),
+    ...(missing.length === 1 ? [{ title: missing[0].label, detail: preparedDetail(missing[0]), world: null }]
+      : missing.length > 1 ? [{ title: `${count(missing.length)} prepared worlds have not been made yet.`, detail: `${missing.map((p) => p.label).join(', ')}.`, world: null }] : []),
+  ]
 }

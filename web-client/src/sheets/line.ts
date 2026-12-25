@@ -14,7 +14,7 @@ import { FOR_GOOD, type Got, type Records, records } from '../net/records'
 import { figure } from './figure'
 import { type CameraLock, CUTS_PER_S, type Host, type Sheet, type SheetName, type Stop, storedLabel, type WorldRef } from './host'
 import {
-  depthAt, followWords, joined, type Line, noBodies, partsOf, Run, stepAt, type StopAt, stepsBack, stopsOf, stopWords,
+  depthAt, followWords, joined, type Line, noBodies, NOT_IN_COPIES, NOT_LOADED, partsOf, Run, stepAt, type StopAt, stepsBack, stopsOf, stopWords, storedBodyLabel,
   type Thread, threadOf, tickAt,
 } from './line_model'
 import { noAnswer, waiting } from './states'
@@ -85,6 +85,7 @@ class LineView {
   private readonly window = make('div', { class: 'line-window', role: 'region', 'aria-label': 'The thread' })
   private readonly foot = make('div', { class: 'line-foot' })
   private readonly legend = make('div', { class: 'line-scale' })
+  private readonly lacks = make('span', { hidden: '' }, NOT_IN_COPIES)
   private readonly tail = make('div', { class: 'line-tail' })
   private readonly mark = make('span', { class: 'line-mark', 'aria-hidden': 'true' })
   private bright: SVGSVGElement | null = null
@@ -127,7 +128,7 @@ class LineView {
       make('div', { class: 'bar' }, this.go, this.other), this.about, this.window, this.foot)
     this.words.append(waiting())
     for (const e of [this.other, this.window, this.foot]) e.hidden = true
-    this.foot.append(this.legend, make('p', { class: 'quiet' }, 'Each knot is a birth. A side thread is its other parent.'), this.tableSwitch)
+    this.foot.append(this.legend, make('p', { class: 'quiet' }, 'Each knot is a birth. A side thread is its other parent. ', this.lacks), this.tableSwitch)
     this.wire()
     // The main act is under the finger at once.
     this.go.focus({ preventScroll: true })
@@ -364,7 +365,10 @@ class LineView {
     }
     this.hang(key)
     const shown = this.at[this.run.at]
-    if (shown?.kind === 'copy' && this.keyOf(shown) === key) this.show()
+    if (shown?.kind === 'copy' && this.keyOf(shown) === key) {
+      this.show()
+      this.rest()
+    }
     this.fetchBodies()
   }
 
@@ -396,6 +400,7 @@ class LineView {
     this.legend.replaceChildren()
     if (!line) return
     this.go.disabled = this.table
+    this.lacks.hidden = !this.at.some((s) => s.kind === 'copy' && s.portrait)
     this.other.textContent = this.follow === 'first' ? 'Follow the other parent' : 'Follow the first parent'
     this.other.hidden = line.births.with_two_parents === 0
     this.about.append(...sentence(followWords(line.follow, line.births), {
@@ -530,7 +535,7 @@ class LineView {
     if (s.kind === 'now') this.lock?.live()
     else if (s.kind === 'copy') {
       if (body || s.state === 'dormant') {
-        this.lock?.cut({ tick: s.tick, id: s.id, cell: s.cell, body: body?.body ?? null, pigment_nm: body?.pigment_nm ?? 0, label: storedLabel(s.tick) })
+        this.lock?.cut({ tick: s.tick, id: s.id, cell: s.cell, body: body?.body ?? null, pigment_nm: body?.pigment_nm ?? 0, label: storedBodyLabel(s.tick) })
       } else if (got === 'none') this.lock?.live()
     }
     this.fill(s, body)
@@ -601,10 +606,25 @@ class LineView {
     const s = this.at[this.run.at]
     if (!s || !this.line || !this.run.resting) return
     const said = stopWords(s, this.line).map((t, i) => make('p', { class: i === 0 ? 'line-said' : 'line-said more' }, ...this.pieces(t, s)))
+    const missing = s.kind === 'copy' && s.portrait && this.bodies.get(this.keyOf(s)) === 'none'
+    if (missing) said.push(make('p', { class: 'line-said more' }, `${NOT_LOADED}${this.lock ? ' The picture shows the living one.' : ''}`))
     const text = said.map((p) => p.textContent).join(' ')
     // A page that arrives changes nothing here, and must not take the focus from a number.
     if (this.words.querySelector('.line-said') && this.spoken.textContent === text) return
+    // The button that was pressed goes away when its body has come.
+    const held = this.words.contains(document.activeElement)
     this.words.replaceChildren(...said)
+    if (missing) {
+      const again = make('button', { type: 'button', class: 'act' }, 'Retry')
+      again.addEventListener('click', () => {
+        this.go.focus({ preventScroll: true })
+        this.bodies.delete(this.keyOf(s))
+        this.rest()
+        this.fetchBodies()
+      })
+      this.words.append(again)
+    }
+    if (held && !this.words.contains(document.activeElement)) this.go.focus({ preventScroll: true })
     this.spoken.textContent = text
   }
 

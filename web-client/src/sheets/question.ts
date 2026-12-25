@@ -10,9 +10,9 @@ import { FOR_GOOD, type Records, records } from '../net/records'
 import { figure } from './figure'
 import type { Host, Sheet, SheetFrameHost, SheetName, Stop, WorldRef } from './host'
 import {
-  apart, AWAY, barWords, COLUMNS, countedWords, directionWords, dotsOf, FLOOR, gainWords, hereWords, hollow, LOOSER, type Met, NOBODY, NONE_YET,
+  apart, AWAY, barWords, COLUMNS, countedWords, directionWords, dotsOf, FLOOR, gainWords, hereWords, hollow, hollowWords, type Met, NOBODY, NONE_YET,
   openingWords, PASSED_TITLE, passedWords, passing, type Question, REASONS, type Reason, reasonsOf, repeatsOf, reachOf, ruleWords, speedMet, speedWords,
-  steeringMet, tableRows, TITLE, topOf, unchangedWords, untestable, worldName, worldOf,
+  steeringMet, tableRows, TITLE, topOf, tried, unchangedWords, untestable, worldName, worldOf,
 } from './question_model'
 import { noAnswer, waiting } from './states'
 import { counted, mm, n, replaced, sentence, shortDate } from './words'
@@ -127,7 +127,8 @@ function standing(met: Met, word: string = met): HTMLElement {
 }
 
 const spotName = (t: SwimTest): string => [
-  `${worldName(t)}, tick ${n(t.tick)}`, `${speedWords(t.speed_over_drift ?? 0)} times drift`, `steering gain ${gainWords(t.steering_gain_mm ?? 0)} mm`,
+  `${worldName(t)}, tick ${n(t.tick)}`, t.speed_over_drift === null ? null : `${speedWords(t.speed_over_drift)} times drift`,
+  t.steering_gain_mm === null ? null : `steering gain ${gainWords(t.steering_gain_mm)} mm`,
   directionWords(t), counted(t.bodies, 'body tested', 'bodies tested'), ruleWords(t), t.not_counted?.text,
 ].filter(Boolean).join(', ')
 
@@ -140,8 +141,9 @@ function describe(q: Question, t: SwimTest, see: ((t: SwimTest) => void) | null)
   const out = [
     make('h3', {}, worldName(t)),
     make('p', { class: 'quiet' }, `Tick ${n(t.tick)}${t.repeat_of === null ? '' : ', a repeat'}${t.counts_now ? '' : `, settings \u201c${t.profile}\u201d`}`),
-    row(speedMet(q, t), figure('speed_over_drift', speedWords(t.speed_over_drift ?? 0), t.tick, { label: `Speed in multiples of drift, ${about}` }), ' times drift'),
-    row(steeringMet(q, t), figure('steering_gain', gainWords(t.steering_gain_mm ?? 0), t.tick, { label: `Steering gain, ${about}` }), ' mm steering gain'),
+    ...(t.speed_over_drift === null ? [] : [row(speedMet(q, t), figure('speed_over_drift', speedWords(t.speed_over_drift), t.tick, { label: `Speed in multiples of drift, ${about}` }), ' times drift')]),
+    ...(t.steering_gain_mm === null ? [] : [row(steeringMet(q, t), figure('steering_gain', gainWords(t.steering_gain_mm), t.tick, { label: `Steering gain, ${about}` }), ' mm steering gain')]),
+    ...(tried(t) ? [] : [make('p', {}, NOBODY)]),
     ...(steers === null || !t.directions ? [] : [make('p', {}, ...replaced(steers, [[n(t.directions.positive), figure('positive_trials', n(t.directions.positive), t.tick, { label: `Directions that steer to food, ${about}` })]]), '.')]),
     make('p', {}, figure('bodies_tested', n(t.bodies), t.tick, { label: `Bodies tested, ${about}` }), t.bodies === 1 ? ' body tested' : ' bodies tested',
       ...(t.group_rule === null ? ['.'] : [', group rule ', figure('group_rule', String(t.group_rule), t.tick, { label: `Rule for the group, ${about}` }), '.'])),
@@ -192,7 +194,7 @@ function mainChart(q: Question, wanted: string | null, see: (t: SwimTest, focus:
     ...(kinds.has('world') ? [keyOf({ shape: 'world', hollow: false }, 'a tested world, its newest test')] : []),
     ...(kinds.has('past') ? [keyOf({ shape: 'past', hollow: false }, 'this world earlier')] : []),
     ...(kinds.has('repeat') ? [keyOf({ shape: 'repeat', hollow: false }, 'a repeat of the test that passed')] : []),
-    ...(dots.some((d) => hollow(d.test)) ? [keyOf({ shape: 'world', hollow: true }, `Hollow: ${LOOSER.charAt(0).toLowerCase()}${LOOSER.slice(1)}`)] : []))
+    ...hollowWords(dots.map((d) => d.test)).map((w) => keyOf({ shape: 'world', hollow: true }, w)))
   const counting = q.tests.filter((t) => t.counts_now)
   return framed(chart, make('div', { class: 'quadrant-side' }, beside, key), () => ({ caption: 'Tests under the present physics, newest first', columns: COLUMNS.slice(0, -1), rows: tableRows(counting).map((r) => r.slice(0, -1)) }))
 }
@@ -212,7 +214,7 @@ function framed(chart: Quadrant, side: HTMLElement, table: () => { caption: stri
 function apartChart(q: Question, tests: SwimTest[], wanted: string | null): Charted {
   const shown = tests.filter((t) => t.speed_over_drift !== null && t.steering_gain_mm !== null)
   const spots = shown.map((t): Spot => ({
-    x: t.steering_gain_mm as number, y: t.speed_over_drift as number, shape: SHAPES[t.not_counted?.reason ?? 'not_recorded'], hollow: false, name: spotName(t),
+    x: t.steering_gain_mm as number, y: t.speed_over_drift as number, shape: SHAPES[t.not_counted?.reason ?? 'not_recorded'], hollow: hollow(t), name: spotName(t),
   }))
   const found = shown.findIndex((t) => t.id === wanted)
   const chosen = found >= 0 ? found : null
@@ -227,7 +229,8 @@ function apartChart(q: Question, tests: SwimTest[], wanted: string | null): Char
   })
   tell(chosen)
   const reasons = reasonsOf(shown)
-  const key = make('ul', { class: 'legend quadrant-key' }, ...reasons.map((r) => keyOf({ shape: SHAPES[r.reason], hollow: false }, `${REASONS[r.reason]}, ${counted(r.tests.length, 'test')}`)))
+  const key = make('ul', { class: 'legend quadrant-key' }, ...reasons.map((r) => keyOf({ shape: SHAPES[r.reason], hollow: false }, `${REASONS[r.reason]}, ${counted(r.tests.length, 'test')}`)),
+    ...hollowWords(shown).map((w) => keyOf({ shape: SHAPES[shown.find(hollow)?.not_counted?.reason ?? 'not_recorded'], hollow: true }, w)))
   const both = shown.filter((t) => t.reached_both)
   const pair = framed(chart, make('div', { class: 'quadrant-side' }, beside, key), () => ({ caption: 'Tests that do not count now', columns: COLUMNS, rows: tableRows(tests) }))
   const root = make('section', { class: 'question-apart' },
@@ -268,9 +271,14 @@ function repeats(q: Question, passed: SwimTest): HTMLElement {
   const all = repeatsOf(q, passed.id)
   if (all.length === 0) return make('p', {}, 'The test has not been repeated yet.')
   const good = all.filter((t) => t.reached_both).length
+  const result = (t: SwimTest): HTMLElement[] => tried(t) ? [
+    standing(t.reached_both ? 'met' : 'not met', t.reached_both ? 'passed' : 'not passed'),
+    make('span', {}, [t.speed_over_drift === null ? null : `${speedWords(t.speed_over_drift)} times drift`,
+      t.steering_gain_mm === null ? null : `${gainWords(t.steering_gain_mm)} mm`].filter(Boolean).join(', ')),
+    make('span', { class: 'quiet' }, directionWords(t) ?? ''),
+  ] : [standing('not known'), make('span', {}, NOBODY)]
   return make('section', { class: 'question-repeats' }, make('h3', {}, `Repeated ${n(all.length)} ${all.length === 1 ? 'time' : 'times'}. ${n(good)} passed.`),
-    make('ul', {}, ...all.map((t) => make('li', {}, standing(t.reached_both ? 'met' : 'not met', t.reached_both ? 'passed' : 'not passed'),
-      make('span', {}, `${speedWords(t.speed_over_drift ?? 0)} times drift, ${gainWords(t.steering_gain_mm ?? 0)} mm`), make('span', { class: 'quiet' }, directionWords(t) ?? '')))))
+    make('ul', {}, ...all.map((t) => make('li', {}, ...result(t)))))
 }
 
 /** Where the instrument and the people meet: what people answered in this world. */

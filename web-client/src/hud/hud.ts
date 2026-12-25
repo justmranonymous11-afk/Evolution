@@ -29,6 +29,9 @@ export interface Actions {
 }
 
 export const AT_CAP = 'This is the most the computer can hold at once.'
+/** What stands under a count at the limit of the computer, or just below it. */
+export const capWords = (n: number, cap: number): string | null =>
+  n >= cap ? AT_CAP : atCap(n, cap) ? `The computer can hold ${count(cap)} at once.` : null
 
 const toSlider = (d: number): number => Math.log(MAX_DISTANCE / d) / Math.log(MAX_DISTANCE / MIN_DISTANCE)
 const toDistance = (s: number): number => MAX_DISTANCE * (MIN_DISTANCE / MAX_DISTANCE) ** s
@@ -73,7 +76,7 @@ export class Hud {
 
   setWorld(r: WorldReading): void {
     const at = r.countedAt
-    const full = (n: number, cap: number | undefined): string | null => cap !== undefined && atCap(n, cap) ? AT_CAP : null
+    const full = (n: number, cap: number | undefined): string | null => cap === undefined ? null : capWords(n, cap)
     this.world.set('Tick', count(r.tick), { key: 'tick', tick: r.tick })
     this.world.set('Living', r.living === null ? null : count(r.living), { key: 'living', tick: at },
       r.living === null ? null : full(r.living, r.caps?.living))
@@ -91,6 +94,12 @@ export class Hud {
     const panel = document.querySelector('.sheet:not(.sheet-band):not([hidden])') ?? document.querySelector('#card:not([hidden])')
     const box = panel?.getBoundingClientRect()
     return box && box.width > 0 ? Math.max(0, innerWidth - box.left) : 0
+  }
+
+  /** CSS pixels at the top of the picture that a sheet over its whole width covers, when it leaves room below. */
+  coveredAbove(): number {
+    const box = document.querySelector('.sheet:not(.sheet-band):not([hidden])')?.getBoundingClientRect()
+    return box && box.width > 0.7 * innerWidth && box.top < 0.1 * innerHeight && box.bottom < 0.7 * innerHeight ? box.bottom : 0
   }
 
   /** Called every frame: the bar must match the picture at every zoom. */

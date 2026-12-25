@@ -21,7 +21,7 @@ import { BODY_VIEW_M, CELL_VIEW_M, type Observatory } from './observatory'
 import { LivePicture } from './picture'
 import { awakeInTheDark, findSite, type Site, type SiteKind } from './sites'
 import { type Choice, medianParts, whySheet } from './why'
-import { preparedDetail, preparedLine } from './words'
+import { LIVING_WORLD, preparedLine, preparedRows } from './words'
 
 type Prepared = Answer<'GET /api/prepared'>
 type Looks = Answer<'GET /api/looks/{world}'>
@@ -30,6 +30,8 @@ type Looks = Answer<'GET /api/looks/{world}'>
 const FRAME_WAIT_MS = 20_000
 /** Asked again this rarely: the list of places looked at, and the prepared worlds. */
 const LISTS_EVERY_MS = 60_000
+/** Why the acts are off while a watch runs: any other sheet would end it. */
+const WATCHING = 'A watch is running. Close it first.'
 
 export class Shell implements Host {
   readonly world = reading<WorldRef | null>(null, (a, b) => a?.id === b?.id && a?.key === b?.key && a?.name === b?.name && a?.kind === b?.kind)
@@ -59,6 +61,9 @@ export class Shell implements Host {
   private listsAt = -Infinity
   private lastAt = 0
   private greeted = false
+  /** Whether the server answered at the last look; null until it did once. */
+  private linked: boolean | null = null
+  private covered = 0
 
   constructor(app: Observatory, sheets: Sheets) {
     this.app = app
@@ -101,7 +106,9 @@ export class Shell implements Host {
       const argument = number && figureOf(number.dataset)
       if (argument) this.open('method', argument)
     })
+    find('to-living').addEventListener('click', () => this.toLiving())
     now.selected.follow(() => app.makeRoom())
+    app.onAnother = () => this.trackWorld()
     this.acts.off(actsOffBecause(this.link.value, null))
   }
 
@@ -274,6 +281,13 @@ export class Shell implements Host {
     else this.open(name === 'keep' ? 'collection' : name, null)
   }
 
+  /** What stands under Keep. While something stored is shown, the body to keep is still the living one. */
+  private keepSays(): string {
+    const id = this.toKeep()
+    if (id === null) return this.sheets.collection?.title ?? ''
+    return this.app.stage ? `The living one, ${count(id)}` : `Organism ${count(id)}`
+  }
+
   /** The body that Keep is about: the selected one, else the one the picture follows. Null when it is not awake. */
   private toKeep(): number | null {
     if (!this.sheets.keep) return null
@@ -288,13 +302,18 @@ export class Shell implements Host {
     act('w', 'act-look')
     act('k', 'act-keep')
     act('a', 'act-ask')
-    const room = (key: string, name: SheetName): void => keys.letter(key, () => { if (this.ready && this.sheets[name]) this.open(name, null as SheetArguments[typeof name]) })
+    const room = (key: string, name: SheetName): void => keys.letter(key, () => {
+      if (!this.ready || !this.sheets[name]) return
+      // One key pressed by accident must not end a watch.
+      if (this.picture.readingsHidden) app.hud.narration.speak(WATCHING)
+      else this.open(name, null as SheetArguments[typeof name])
+    })
     room('t', 'time')
     room('q', 'question')
     room('n', 'log')
     keys.letter('l', () => {
       const id = this.selected.value?.id ?? this.choice?.id
-      if (id !== undefined && this.sheets.line) this.open('line', { id })
+      if (id !== undefined && this.sheets.line && !this.picture.readingsHidden) this.open('line', { id })
     })
     keys.letter('g', () => { if (this.ready) app.hud.places.enter() })
     keys.letter('d', () => { if (this.ready) this.describe() })
@@ -374,10 +393,13 @@ export class Shell implements Host {
     this.lastAt = now
     this.fade.update(performance.now())
     this.trackWorld()
-    this.acts.off(actsOffBecause(this.link.value, this.world.value))
-    const id = this.toKeep()
-    this.acts.says('act-keep', id === null ? this.sheets.collection?.title ?? '' : `Organism ${count(id)}`)
+    this.acts.off(actsOffBecause(this.link.value, this.world.value) ?? (this.picture.readingsHidden ? WATCHING : null))
+    this.acts.says('act-keep', this.keepSays())
     this.trackNatural()
+    this.trackLink()
+    const covered = Math.round(this.app.hud.covered() + this.app.hud.coveredAbove())
+    if (covered !== this.covered) this.app.makeRoom()
+    this.covered = covered
     // What the opening offered is about its body, and goes with it. When that body is gone the opening offers another.
     const offers = find('offers')
     if (this.ready && offers.firstChild && this.app.followed !== BigInt(this.choice?.id ?? -1)
@@ -389,6 +411,14 @@ export class Shell implements Host {
     this.setPlaces()
   }
 
+  /** The link line is only seen. Its loss and its return are also read out, once each. */
+  private trackLink(): void {
+    const { live, late, paused, text } = this.link.value
+    const linked = live || late || paused
+    if (this.linked !== null && linked !== this.linked) this.app.hud.narration.speak(linked ? 'The server answers again.' : text)
+    if (linked || this.linked !== null) this.linked = linked
+  }
+
   private trackWorld(): void {
     const { clock, vitals, world } = this.app
     const { status } = vitals
@@ -397,6 +427,7 @@ export class Shell implements Host {
     const kind = status?.kind ?? (head.prepared ? 'prepared' : world.id === 0 ? 'main' : 'copy')
     this.world.set({ id: world.id, key: status?.world_key ?? null, name: head.name, kind })
     find('prepared').hidden = kind !== 'prepared'
+    find('prepared-line').hidden = kind !== 'prepared'
     this.greet()
   }
 
@@ -435,7 +466,13 @@ export class Shell implements Host {
 
   private setPlaces(): void {
     const { census, world } = this.app
-    if (!census || !world.planet.newest || !world.surface) return
+    // First, and also while nothing has come from the prepared world.
+    const back: PlaceRow[] = world.id === PREPARED_WORLD || this.world.value?.kind === 'prepared'
+      ? [{ title: LIVING_WORLD, detail: 'The main world of this server', go: () => this.toLiving() }] : []
+    if (!census || !world.planet.newest || !world.surface) {
+      if (back.length > 0) this.app.hud.places.set([{ heading: null, rows: back }])
+      return
+    }
     const awake = (n: number): string => n === 0 ? 'nobody awake here' : `${n.toLocaleString('en')} ${n === 1 ? 'body' : 'bodies'} awake`
     const row = (title: string, to: SiteKind, missing: string): PlaceRow => {
       const s = this.site(to)
@@ -444,6 +481,7 @@ export class Shell implements Host {
       return { title, detail: `${height}, ${awake(s.bodies)}`, go: () => this.goFrom({ to: 'place', cell: s.cell }) }
     }
     const rows: PlaceRow[] = [
+      ...back,
       { title: 'Whole planet', detail: awake(this.app.vitals.held?.living ?? census.population), go: () => this.goFrom({ to: 'planet' }) },
       { title: 'The edge of night', detail: `${awake(awakeInTheDark(census, this.app.subsolar()))} in the dark`, go: () => this.goFrom({ to: 'night_edge' }) },
       row('Sunlit water', 'sunlit_water', 'no shallow water in daylight now'),
@@ -455,11 +493,7 @@ export class Shell implements Host {
     if (this.prepared) {
       groups.push({
         heading: 'Prepared worlds',
-        rows: this.prepared.items.map((p) => ({
-          title: p.label,
-          detail: preparedDetail(p),
-          go: p.state === 'ready' || p.state === 'open' ? () => void this.enter(p.name, p.state === 'open') : null,
-        })),
+        rows: preparedRows(this.prepared.items).map(({ title, detail, world: w }) => ({ title, detail, go: w && (() => void this.enter(w.name, w.state === 'open')) })),
       })
     }
     this.app.hud.places.set(groups)
@@ -467,7 +501,15 @@ export class Shell implements Host {
 
   private goFrom(target: Target): void {
     this.sheetFrame.closeAll()
+    // The list folds away among bodies; the keys of the picture are what is needed next.
+    find('scene').focus({ preventScroll: true })
     void this.go(target)
+  }
+
+  private toLiving(): void {
+    const url = new URL(location.href)
+    url.searchParams.delete('world')
+    location.assign(url)
   }
 
   /** Open a prepared world for everybody, then look at it. */

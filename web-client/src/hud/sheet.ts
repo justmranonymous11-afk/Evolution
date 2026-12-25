@@ -94,6 +94,8 @@ export class SheetFrame {
     this.changed(below?.pane ?? null)
     const back = present(layer.opener) ?? alike(layer.opener, below?.root ?? document) ?? below?.heading ?? this.fallback
     back.focus({ preventScroll: below === undefined })
+    // Whatever cannot take the focus now must not drop it.
+    if (document.activeElement !== back) (below?.heading ?? this.fallback).focus({ preventScroll: true })
   }
 
   closeAll(): void {

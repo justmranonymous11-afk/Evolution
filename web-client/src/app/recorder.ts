@@ -1,12 +1,17 @@
 /** Keeps the last streamed frames of the place in view and plays them again at the speed of life. */
 import { bodyLength } from '../hud/diagram'
-import type { LifeState } from '../model/types'
+import type { Creature, LifeState } from '../model/types'
 import { type Span as Between, Timeline } from '../model/timeline'
 import { type Playback, reading, type Span, TICKS_PER_SECOND } from '../sheets/host'
 
 const HELD_TICKS = 512
 /** Frames closer together than this are not kept: the picture goes smoothly from one to the next. */
 const APART_TICKS = 2
+
+export interface Moved {
+  moved: number
+  of: number
+}
 
 export class Recorder {
   readonly held = reading<Span | null>(null, (a, b) => a === b || (a !== null && b !== null && a.from_tick === b.from_tick && a.to_tick === b.to_tick))
@@ -26,17 +31,19 @@ export class Recorder {
     this.held.set(this.states.length < 2 ? null : { from_tick: this.states[0].tick, to_tick: state.tick })
   }
 
-  /** How many of `ids` moved by more than a tenth of their length in the last `ticks`; null while fewer are held. */
-  moved(ids: readonly bigint[], ticks: number): number | null {
+  /**
+   * How many of `ids` moved by more than a tenth of their length in the last `ticks`, or into another
+   * place, and of how many that is known; null while fewer ticks are held.
+   */
+  moved(ids: readonly bigint[], ticks: number): Moved | null {
     const now = this.states.at(-1)
     const then = this.states.findLast((s) => now !== undefined && now.tick - s.tick >= ticks)
     if (!now || !then) return null
-    return ids.filter((id) => {
-      const a = then.creatures.get(id)
-      const b = now.creatures.get(id)
-      if (!a || !b || a.cell !== b.cell) return false
-      return Math.hypot(b.nodes[0] - a.nodes[0], b.nodes[1] - a.nodes[1], b.nodes[2] - a.nodes[2]) > bodyLength(b.nodes) / 10
-    }).length
+    const known = ids.map((id) => [then.creatures.get(id), now.creatures.get(id)] as const).filter(([a, b]) => a && b) as [Creature, Creature][]
+    // Whoever is in another place now has moved.
+    const moved = known.filter(([a, b]) => a.cell !== b.cell
+      || Math.hypot(b.nodes[0] - a.nodes[0], b.nodes[1] - a.nodes[1], b.nodes[2] - a.nodes[2]) > bodyLength(b.nodes) / 10)
+    return { moved: moved.length, of: known.length }
   }
 
   clear(): void {

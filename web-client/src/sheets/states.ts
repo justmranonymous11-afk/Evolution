@@ -1,5 +1,6 @@
 /** What a sheet shows while its source has not answered, and when it does not. */
 import { make } from '../hud/dom'
+import { REFUSALS } from '../net/contract'
 import type { Got } from '../net/records'
 
 /** One quiet line, read out once. No spinner: nothing here says how long it takes. */
@@ -28,6 +29,13 @@ type NoAnswer = Exclude<Got<unknown>, { state: 'answered' }>
  */
 export const whyNot = (got: NoAnswer, offline: string): string =>
   got.state === 'refused' ? got.refusal.text : offline
+
+/** After an answer that was lost on the way the server may have stored what was sent all the same. */
+export const UNSURE = 'No answer came. It may or may not be stored.'
+/** Only a refusal, or a server without the address, says that nothing was stored. */
+export const maybeStored = (got: NoAnswer): boolean => got.state === 'offline' || got.state === 'unreadable'
+/** The sentence for something that a person sent. */
+export const whyNotStored = (got: NoAnswer): string => maybeStored(got) ? UNSURE : whyNot(got, REFUSALS.log_offline.text)
 
 /** Some refusals stay the same however often one asks, such as a body that is not in the record. */
 export const mayChange = (got: NoAnswer): boolean =>

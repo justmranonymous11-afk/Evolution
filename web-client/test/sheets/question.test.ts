@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
-  apart, barWords, countedWords, counting, directionWords, dotsOf, FLOOR, gainWords, hereWords, hollow, NONE_YET, openingWords, PASSED_TITLE, passedWords, passing,
-  type Question, reachOf, reasonsOf, repeatsOf, ruleWords, speedMet, speedWords, steeringMet, tableRows, TITLE, topOf, unchangedWords, untestable,
+  apart, barWords, countedWords, counting, directionWords, dotsOf, FLOOR, gainWords, hereWords, hollow, hollowWords, NONE_YET, openingWords, PASSED_TITLE, passedWords, passing,
+  type Question, reachOf, reasonsOf, repeatsOf, ruleWords, speedMet, speedWords, steeringMet, tableRows, TITLE, topOf, tried, unchangedWords, untestable,
 } from '../../src/sheets/question_model'
 import noTests from '../fixtures/observatory/question.no_tests.json'
 import nobodyFits from '../fixtures/observatory/question.nobody_fits.json'
@@ -135,4 +135,23 @@ describe('the chart', () => {
   })
 
   it('says that no world passes', () => expect(NONE_YET).toBe('Passing: none yet'))
+})
+
+describe('a test without values', () => {
+  const one = q(tested).tests[0]
+  const none = { ...one, speed_over_drift: null, steering_gain_mm: null, directions: null, reached_both: false }
+  it('neither passed nor failed', () => {
+    expect(tried(none)).toBe(false)
+    expect(tableRows([none])[0].slice(1, 4)).toEqual([null, null, null])
+    expect(tableRows([none])[0][6]).toBe('not known')
+    expect(tried({ ...none, speed_over_drift: 0 })).toBe(true)
+  })
+  it('names each reservation of the hollow marks once', () => {
+    const looser = { ...one, group_rule: 2 }
+    const unknown = { ...one, group_rule: null }
+    expect(hollowWords([looser, looser, unknown, { ...one, group_rule: 1 }] as typeof one[])).toEqual([
+      'Hollow: too few bodies fit the strict rule, so a looser one was used.', 'Hollow: the score does not say how the group was chosen.',
+    ])
+    expect(hollowWords([{ ...one, group_rule: 1 }])).toEqual([])
+  })
 })

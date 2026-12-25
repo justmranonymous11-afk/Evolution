@@ -45,6 +45,14 @@ export class Vitals {
     }
   }
 
+  /** What is known is about a world that has ended: ask at once. */
+  renew(): void {
+    this.status = null
+    this.cells = null
+    this.statusAt = -Infinity
+    this.cellsAt = -Infinity
+  }
+
   private async run(work: () => Promise<void>): Promise<void> {
     this.busy++
     try {

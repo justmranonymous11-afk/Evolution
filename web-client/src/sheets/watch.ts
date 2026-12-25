@@ -4,18 +4,19 @@
  * is stored as not finished, so nobody can throw away dull ones unseen.
  */
 import { trailKey, trails } from '../draw/trails'
-import { make } from '../hud/dom'
+import { make, setText } from '../hud/dom'
 import { NotFound, organism } from '../net/api'
-import { fateWords, fill, REFUSALS, WATCH_TICKS, watchesThatTell, WORDS_MAX, type WatchAnswer } from '../net/contract'
+import { type Entry, fateWords, fill, REFUSALS, WATCH_TICKS, watchesThatTell, WORDS_MAX, type WatchAnswer } from '../net/contract'
 import { type People, people, tidy } from '../net/people'
 import { type Got, type Records, records } from '../net/records'
 import { figure } from './figure'
 import type { Host, Sheet, SheetFrameHost, SheetName, Stop, WorldRef } from './host'
-import { wordField } from './person'
-import { waiting, whyNot } from './states'
+import { personWords, wordField } from './person'
+import { maybeStored, waiting, whyNot, whyNotStored, UNSURE } from './states'
 import {
-  aboutSeconds, type Answered, ASKED, beginTick, CHOICES, COUNT, diedWords, DISAGREE, drawWords, ELSE, fromAbove, fromTheSide, heightWords,
-  leftOut, LIMIT, limitOf, LOG_AWAY, MEASURED, type Measured, OFFER, type Opened, passed, pathWords, PAUSED, UNCOUNTED, WHY,
+  aboutSeconds, type Answered, ASKED, beginTick, CHOICES, COUNT, diedBefore, diedWords, DISAGREE, drawWords, ELSE, fromAbove, fromTheSide, heightWords,
+  leftOut, LIMIT, LIMIT_HOLDS, limitOf, LOG_AWAY, MEASURED, type Measured, OFFER, OFFER_HERE, type Opened, PAGE_PICKS, passed, pathWords, PAUSED,
+  SERVER_PICKS, UNCOUNTED, WHY,
 } from './watch_model'
 import { mm, n, sentence } from './words'
 
@@ -25,9 +26,12 @@ const WILL_NOT_COUNT = 'This watch will not be counted.'
 const BY_PROGRAM = `A program runs this page. ${UNCOUNTED}`
 const ANOTHER_WORLD = 'The world ended while you were watching. The watch was not finished.'
 const LEFT = 'You left the page during the watch.'
+const NO_LIST = 'The list of living bodies does not answer.'
+const PICK = 'Pick one for me'
 /** How often to ask whether the body is still awake, and for how long to wait for it on the way. */
 const ASK_EVERY_MS = 2000
 
+type WatchEntry = Extract<Entry, { kind: 'watch' }>
 type Phase = 'offer' | 'going' | 'watching' | 'question' | 'done'
 
 /** The body that is watched. `opened` is null for a watch that the log does not know. */
@@ -85,6 +89,8 @@ class WatchView {
   private chosen: WatchAnswer | null = null
   private field: HTMLInputElement | HTMLTextAreaElement | null = null
   private busy = false
+  /** Whether an answer of the log to what was sent was lost, so that it may be stored already. */
+  private unsure = false
   private show: Stop | null = null
   private follow: Stop | null = null
   private timer = 0
@@ -101,7 +107,7 @@ class WatchView {
     root.append(this.spoken, this.page)
     const leave = (): void => {
       if (this.watched === null) return
-      this.leave(true)
+      void this.leave(true)
       // A browser may bring the page back as it was.
       this.finish(LEFT)
     }
@@ -117,7 +123,7 @@ class WatchView {
   }
 
   stop(): void {
-    this.leave(true)
+    void this.leave(true)
     this.gone.abort()
     for (const s of this.stops) s()
     this.release()
@@ -128,6 +134,7 @@ class WatchView {
 
   private set(phase: Phase, ...inside: (Node | string)[]): void {
     this.phase = phase
+    this.unsure = false
     this.root.dataset.phase = phase
     this.page.replaceChildren(...inside)
   }
@@ -184,9 +191,21 @@ class WatchView {
     return this.host.link.value.paused || this.host.speed.value === 0
   }
 
-  private wrote = ''
+  // The offer is made once and then only changes its words: a button stays under the finger that presses it.
+  private readonly lead = make('p', { class: 'lead' })
+  private readonly off = make('p', { class: 'state', role: 'status', tabindex: '-1' })
+  private readonly uncounted = make('p', { class: 'state', role: 'status' })
+  private readonly said = make('p', { class: 'state said', role: 'status' })
+  private readonly one = this.button(PICK, () => void this.pick(this.retry ? this.retry.cell : this.cell), 'act main')
+  private readonly there = this.button('Go to a place nobody has looked at', () => void this.pick(this.unseen))
+  private readonly choices = make('div', { class: 'bar' }, this.one, this.there)
+  /** Had the focus when the buttons went away. */
+  private held: HTMLElement | null = null
   /** Why the last watch did not come about, until the next one is asked for. */
   private why: string | null = null
+  /** The list of bodies did not answer: what to ask it again. */
+  private retry: { cell: number | null } | null = null
+
   private offer(): void {
     const { host, world } = this
     if (!world) {
@@ -194,35 +213,36 @@ class WatchView {
       return
     }
     const off = !host.picture.drawn ? NO_PICTURE : this.paused() ? PAUSED : null
-    const about = aboutSeconds(WATCH_TICKS, host.speed.value)
-    // Nothing is written anew, and no button is replaced under a finger, while nothing has changed.
-    const now = JSON.stringify([off, about, this.open, this.full, this.unseen, this.why, world.id])
-    if (this.wrote === now && this.page.childElementCount > 0) return
-    this.wrote = now
-    const held = this.page.contains(document.activeElement) || !this.root.closest('[data-sheet]')?.contains(document.activeElement)
-      || document.activeElement?.matches('h2') === true
-    const parts: Node[] = [
-      make('p', { class: 'lead' }, ...sentence(OFFER, { ticks: n(WATCH_TICKS), about })),
-      make('p', { class: 'quiet' }, WHY),
-    ]
-    if (off) parts.push(make('p', { class: 'state', role: 'status' }, off))
-    else {
-      if (!host.mayStore) parts.push(make('p', { class: 'state' }, BY_PROGRAM))
-      else if (this.open === false) parts.push(make('p', { class: 'state', role: 'status' }, LOG_AWAY))
-      else if (this.full !== null) parts.push(make('p', { class: 'state said', role: 'status' }, `${this.full} ${UNCOUNTED}`))
-      if (this.why !== null) parts.push(make('p', { class: 'state said', role: 'status' }, this.why))
-      const pick = this.button('Pick one for me', () => void this.pick(this.cell), 'act main')
-      const bar = make('div', { class: 'bar' }, pick)
-      if (this.unseen !== null && this.cell === null) {
-        const cell = this.unseen
-        bar.append(this.button('Go to a place nobody has looked at', () => void this.pick(cell)))
-      }
-      parts.push(bar)
-      this.set('offer', ...parts)
-      if (held) pick.focus({ preventScroll: true })
+    const counted = host.mayStore && this.open !== false && this.full === null
+    const first = !this.lead.isConnected
+    const at = document.activeElement
+    const begins = first && (at === null || at === document.body || this.page.contains(at) || at.matches('h2') || !this.root.closest('[data-sheet]')?.contains(at))
+    if (first) this.set('offer', this.lead, make('p', { class: 'quiet' }, WHY), this.off, this.uncounted, this.said)
+    setText(this.lead, fill(counted ? OFFER : OFFER_HERE, { ticks: n(WATCH_TICKS), about: aboutSeconds(WATCH_TICKS, host.speed.value) }))
+    const line = (p: HTMLElement, text: string | null): void => {
+      p.hidden = text === null
+      setText(p, text ?? '')
+    }
+    line(this.off, off)
+    line(this.uncounted, off !== null ? null : !host.mayStore ? BY_PROGRAM : this.open === false ? LOG_AWAY : this.full === null ? null : `${this.full} ${UNCOUNTED}`)
+    this.uncounted.classList.toggle('said', this.full !== null)
+    line(this.said, off === null ? this.why : null)
+    setText(this.one, this.retry ? 'Retry' : PICK)
+    this.there.hidden = this.unseen === null || this.cell !== null
+    if (off !== null) {
+      const held = this.choices.contains(at) ? at as HTMLElement : null
+      this.choices.remove()
+      if (held) this.held = held
+      if (held || begins) this.off.focus({ preventScroll: true })
       return
     }
-    this.set('offer', ...parts)
+    if (!this.choices.isConnected) this.page.append(this.choices)
+    // The focus is moved only at the beginning, or where its own button had gone.
+    const back = this.held && (at === this.off || at === document.body) ? this.held : null
+    this.held = null
+    if (begins) this.one.focus({ preventScroll: true })
+    else if (back) (back.hidden ? this.one : back).focus({ preventScroll: true })
+    else if (at === this.there && this.there.hidden) this.one.focus({ preventScroll: true })
   }
 
   private button(text: string, run: () => void, kind = 'act'): HTMLButtonElement {
@@ -238,11 +258,15 @@ class WatchView {
     if (!world || this.phase !== 'offer' || this.busy) return
     this.busy = true
     this.why = null
+    this.retry = null
     // Nothing may be read off on the way either.
     this.show ??= host.picture.hideReadings()
-    this.set('going', this.focused('The server picks a body.'))
+    const counts = (): boolean => host.mayStore && this.open !== false && this.full === null && world.key !== null
+    const line = this.focused(counts() ? SERVER_PICKS : PAGE_PICKS)
+    this.set('going', line)
     await this.looking
-    const counted = host.mayStore && this.open !== false && this.full === null && world.key !== null
+    const counted = counts()
+    setText(line, counted ? SERVER_PICKS : PAGE_PICKS)
     let found: Watched | null = null
     let why: string | null = null
     if (counted) {
@@ -256,35 +280,44 @@ class WatchView {
         if (got.state === 'refused' && got.refusal.text_key === 'log_offline') why = LOG_AWAY
         if (got.state === 'refused' && got.refusal.text_key === 'limit_watches') this.full = got.refusal.text
       }
-    } else found = await this.draw(world)
+    } else {
+      const drawn = await this.draw(world, cell)
+      if (typeof drawn === 'string') why = drawn
+      else found = drawn
+    }
     this.busy = false
     if (this.gone.signal.aborted) {
       // The sheet was closed while the server was drawing: that watch exists, and nobody finished it.
       this.watched = found
-      this.leave(true)
+      void this.leave(true)
       this.release()
       return
     }
     if (!found) {
-      this.back(why ?? 'Nobody is awake here now.')
+      if (why === NO_LIST) this.retry = { cell }
+      this.back(why ?? NO_LIST)
       return
     }
     this.watched = found
     await this.travel()
   }
 
-  /** Without the log the page itself draws one of all awake bodies, each with the same chance. */
-  private async draw(world: WorldRef): Promise<Watched | null> {
-    const at = async (offset: number): Promise<Got<{ total: number; organisms: { id: number; cell: number }[] }>> =>
-      this.source.get('GET /api/organisms/{world}', { words: { world: world.id }, query: { offset, limit: 1 }, signal: this.gone.signal, keep_ms: 0 })
+  /** Without the log the page itself draws one of all awake bodies, each with the same chance. Otherwise the reason. */
+  private async draw(world: WorldRef, cell: number | null): Promise<Watched | string> {
+    const at = (offset: number): Promise<Got<{ total: number; organisms: { id: number; cell: number }[] }>> =>
+      this.source.get('GET /api/organisms/{world}', { words: { world: world.id }, query: { cell, offset, limit: 1 }, signal: this.gone.signal, keep_ms: 0 })
     try {
       const all = await at(0)
-      if (all.state !== 'answered' || all.value.total === 0) return null
-      const got = await at(Math.floor(Math.random() * all.value.total))
-      const one = got.state === 'answered' ? got.value.organisms[0] ?? all.value.organisms[0] : null
-      return one ? { id: one.id, cell: one.cell, opened: null, ticks: WATCH_TICKS, from: null, died: null, lost: null } : null
+      if (all.state !== 'answered') return whyNot(all, NO_LIST)
+      const { total, organisms } = all.value
+      if (total === 0) return cell === null ? 'Nobody is awake here now.' : 'Nobody is awake there now.'
+      const got = await at(Math.floor(Math.random() * total))
+      if (got.state !== 'answered') return whyNot(got, NO_LIST)
+      // One of them may have died between the two questions.
+      const one = got.value.organisms[0] ?? organisms[0]
+      return one ? { id: one.id, cell: one.cell, opened: null, ticks: WATCH_TICKS, from: null, died: null, lost: null } : NO_LIST
     } catch {
-      return null
+      return NO_LIST
     }
   }
 
@@ -301,23 +334,33 @@ class WatchView {
     }
     const late = w.opened !== null && this.host.picture.tick.value > w.opened.begin_by_tick
     if (arrival !== 'arrived' || late) {
-      this.leave(false)
-      this.back(arrival === 'arrived' ? 'The way there took too long. This watch is stored as not finished.' : 'It was no longer awake when you got there. This watch is stored as not finished.')
+      this.missed(arrival === 'arrived' ? 'The way there took too long.' : 'It was no longer awake when you got there.')
       return
     }
     this.begin(w)
   }
 
+  /** The watch did not come about. That it is stored as such is said once the log has said so. */
+  private missed(why: string): void {
+    const stored = this.leave(false)
+    this.back(why)
+    void stored.then((yes) => {
+      if (!yes || this.why !== why || this.phase !== 'offer') return
+      this.why = `${why} This watch is stored as not finished.`
+      this.offer()
+    })
+  }
+
   /** Back at the offer, with a reason. */
   private back(why: string): void {
     this.release()
+    this.follow?.()
+    this.follow = null
     this.watched = null
-    this.wrote = ''
     this.phase = 'offer'
     // The offer says by itself that the log does not answer, or takes no more today.
     this.why = why === LOG_AWAY || why === this.full ? null : why
     this.offer()
-    this.page.querySelector('button')?.focus({ preventScroll: true })
   }
 
   /** A line that has the focus while there is no button to have it. */
@@ -376,8 +419,12 @@ class WatchView {
           const got = await this.source.get('GET /api/fate/{world}/{id}', { words: { world: world.id, id: w.id }, query: { world_key: world.key }, signal: this.gone.signal, keep_ms: 0 })
           if (!this.on('watching', w)) return
           const at = got.state === 'answered' && got.value.state === 'dead' ? got.value.death?.tick ?? null : null
+          if (at !== null && w.from !== null && at < w.from) {
+            this.missed(diedBefore(at))
+            return
+          }
           if (at !== null && w.from !== null && at < w.from + w.ticks) {
-            w.died = Math.max(at, w.from)
+            w.died = at
             this.question()
             return
           }
@@ -446,8 +493,7 @@ class WatchView {
     return choice !== undefined
   }
 
-  private body(answer: WatchAnswer, text: string): { answer: WatchAnswer; from_tick: number | null; to_tick: number | null; text: string } {
-    const w = this.watched as Watched
+  private body(w: Watched, answer: WatchAnswer, text: string): { answer: WatchAnswer; from_tick: number | null; to_tick: number | null; text: string } {
     const now = Math.max(w.from ?? 0, Math.floor(this.host.picture.tick.value))
     const to = answer === 'died' ? w.died : answer === 'not_finished' ? (w.from === null ? now : Math.min(now, w.from + w.ticks)) : null
     return { answer, from_tick: w.from, to_tick: to, text }
@@ -461,17 +507,28 @@ class WatchView {
       this.finish(NOT_COUNTED)
       return
     }
+    const { opened } = w
     this.busy = true
     const send = this.page.querySelector<HTMLButtonElement>('.watch-rest .act.main')
     const said = this.page.querySelector('.watch-said') ?? make('p', { class: 'state watch-said', role: 'status' })
     if (send) send.disabled = true
     said.textContent = 'Waiting for the log'
     send?.closest('.bar')?.append(said)
-    const got = await this.log.send('POST /api/watch/{seq}/answer', this.body(this.chosen, tidy(this.field?.value ?? '', WORDS_MAX)), { words: { seq: w.opened.seq }, keepalive: true })
+    const words = tidy(this.field?.value ?? '', WORDS_MAX)
+    // An answer that was lost may be in the log already, so nothing is sent twice.
+    const found = this.unsure ? await this.log.stored((e) => e.kind === 'watch' && e.data.stage === 'answered' && e.data.opened_seq === opened.seq) : null
+    if (found?.kind === 'watch') {
+      this.busy = false
+      this.watched = null
+      if (!this.gone.signal.aborted) this.found(found)
+      return
+    }
+    const got = found === undefined ? { state: 'offline' } as const
+      : await this.log.send('POST /api/watch/{seq}/answer', this.body(w, this.chosen, words), { words: { seq: opened.seq }, keepalive: true })
     this.busy = false
     if (got.state === 'answered') {
       this.watched = null
-      if (!this.gone.signal.aborted) this.result(w, got.value)
+      if (!this.gone.signal.aborted) this.result(w, got.value, words)
       return
     }
     if (this.gone.signal.aborted) return
@@ -481,7 +538,8 @@ class WatchView {
       this.finish(got.refusal.text)
       return
     }
-    said.textContent = whyNot(got, REFUSALS.log_offline.text)
+    this.unsure = maybeStored(got)
+    said.textContent = this.unsure ? UNSURE : whyNotStored(got)
     if (send) {
       send.disabled = false
       send.textContent = 'Retry'
@@ -491,30 +549,28 @@ class WatchView {
 
   /**
    * The person goes away. A watch with a chosen answer counts with that answer; words that were not
-   * sent are dropped; anything else is stored as not finished.
+   * sent are dropped; anything else is stored as not finished. True once the log has it.
    */
-  private leave(keepalive: boolean): void {
+  private async leave(keepalive: boolean): Promise<boolean> {
     const w = this.watched
     this.watched = null
-    if (!w?.opened || this.busy) return
+    if (!w?.opened || this.busy) return false
     const answer = this.phase === 'question' && this.chosen !== null ? this.chosen : 'not_finished'
-    this.watched = w
-    const body = this.body(answer, '')
-    this.watched = null
-    void this.log.send('POST /api/watch/{seq}/answer', body, { words: { seq: w.opened.seq }, keepalive })
+    const body = this.body(w, answer, this.unsure ? tidy(this.field?.value ?? '', WORDS_MAX) : '')
+    const got = await this.log.send('POST /api/watch/{seq}/answer', body, { words: { seq: w.opened.seq }, keepalive })
+    return got.state === 'answered'
   }
 
   // --- afterwards ---------------------------------------------------------------------------------
 
   private again(): HTMLButtonElement {
     return this.button('Take another watch', () => {
-      this.wrote = ''
+      this.why = null
       this.follow?.()
       this.follow = null
       this.spoken.textContent = ''
       this.phase = 'offer'
       this.offer()
-      this.page.querySelector('button')?.focus({ preventScroll: true })
       this.looking = this.look()
     }, 'act main')
   }
@@ -526,7 +582,27 @@ class WatchView {
     this.page.querySelector<HTMLElement>('.lead')?.focus({ preventScroll: true })
   }
 
-  private result(w: Watched, a: Answered): void {
+  /** What can be done with the body afterwards. */
+  private next(id: number, answer: WatchAnswer | null): HTMLElement {
+    const next = make('div', { class: 'bar' }, this.again())
+    if (this.has('keep') && answer !== 'died') next.append(this.button('Keep it', () => this.host.open('keep', { id })))
+    if (this.has('line')) next.append(this.button('Follow its line back', () => this.host.open('line', { id })))
+    return next
+  }
+
+  /** The answer had arrived, and only the word of the log was lost: the entry has the measurement, without the two ways. */
+  private found(e: WatchEntry): void {
+    this.release()
+    const { own_mm, water_mm, rose_mm, number, answer, disagree, to_tick } = e.data
+    const words = personWords(e.words)
+    this.set('done', make('p', { class: 'lead', tabindex: '-1' }, `It is stored: watch ${n(number)}, entry ${n(e.seq)} of the log.`),
+      ...(own_mm === null || water_mm === null ? [] : [make('p', { class: 'lead' }, ...distances({ own_mm, water_mm, rose_mm: rose_mm ?? 0 }, to_tick, e.organism))]),
+      ...(disagree ? [make('p', { class: 'watch-disagree' }, DISAGREE)] : []), ...(words ? [words] : []),
+      e.organism === null ? make('div', { class: 'bar' }, this.again()) : this.next(e.organism, answer))
+    this.page.querySelector<HTMLElement>('.lead')?.focus({ preventScroll: true })
+  }
+
+  private result(w: Watched, a: Answered, text: string): void {
     this.release()
     const { counts: c } = a
     const count = (value: string, label: string): Node => figure('watch_counts', value, a.to_tick, { label })
@@ -534,35 +610,40 @@ class WatchView {
     if (a.measured) parts.push(...measured(a.measured, a, w))
     else parts.push(make('p', { class: 'lead', tabindex: '-1' }, 'The server could not follow this body, so there is no measurement.'))
     if (a.disagree) parts.push(make('p', { class: 'watch-disagree' }, DISAGREE))
+    const words = personWords({ state: 'waiting', name: null, text: text || null, signed: null })
+    if (words) parts.push(words)
     const all = watchesThatTell(c)
     const limit = limitOf(c)
     parts.push(make('div', { class: 'watch-count' },
       make('p', {}, ...sentence(COUNT, {
         number: n(a.number), moved: count(n(c.moved_by_itself), 'Watches in which a person saw a body move by itself'), all: count(n(all), 'Watches that tell'),
       })),
-      ...(limit === null ? [] : [make('p', {}, ...sentence(LIMIT, { limit: figure('watch_limit', limit, a.to_tick) }))]),
+      ...(limit === null ? [] : [make('p', {}, ...sentence(LIMIT, { limit: figure('watch_limit', limit, a.to_tick) })), make('p', { class: 'quiet' }, LIMIT_HOLDS)]),
       ...[leftOut(c)].filter((t) => t !== null).map((t) => make('p', { class: 'quiet' }, t)),
       ...(w.opened ? [make('p', { class: 'quiet' }, drawWords(w.opened.draw))] : [])))
-    const next = make('div', { class: 'bar' }, this.again())
-    if (this.has('keep') && a.answer !== 'died') next.append(this.button('Keep it', () => this.host.open('keep', { id: a.organism })))
-    if (this.has('line')) next.append(this.button('Follow its line back', () => this.host.open('line', { id: a.organism })))
-    this.set('done', ...parts, next)
+    this.set('done', ...parts, this.next(a.organism, a.answer))
     this.page.querySelector<HTMLElement>('[tabindex="-1"]')?.focus({ preventScroll: true })
     this.root.scrollTop = 0
   }
 }
 
+type Distances = Pick<Measured, 'own_mm' | 'water_mm' | 'rose_mm'>
+
+function distances(m: Distances, tick: number | null, id: number | null, cell?: number): (Node | string)[] {
+  const about = id === null ? {} : { about: { id, ...(cell === undefined ? {} : { cell }) } }
+  const height = heightWords(m.rose_mm)
+  return [...sentence(MEASURED, {
+    own: figure('watch_own_distance', mm(m.own_mm), tick, about), water: figure('watch_water_distance', mm(m.water_mm), tick, about),
+  }), ...(height === null ? [] : [' ', ...sentence(height, { rose: figure('watch_rise', mm(Math.abs(m.rose_mm)), tick, about) })])]
+}
+
 /** What the instrument has, with the two ways from above and from the side. */
 function measured(m: Measured, a: Answered, w: Watched): HTMLElement[] {
-  const about = { id: a.organism, cell: w.cell }
-  const height = heightWords(m.rose_mm)
   const above = fromAbove(m)
   const side = fromTheSide(m)
   const label = pathWords(m)
   return [
-    make('p', { class: 'lead', tabindex: '-1' }, ...sentence(MEASURED, {
-      own: figure('watch_own_distance', mm(m.own_mm), a.to_tick, { about }), water: figure('watch_water_distance', mm(m.water_mm), a.to_tick, { about }),
-    }), ...(height === null ? [] : [' ', ...sentence(height, { rose: figure('watch_rise', mm(Math.abs(m.rose_mm)), a.to_tick, { about }) })])),
+    make('p', { class: 'lead', tabindex: '-1' }, ...distances(m, a.to_tick, a.organism, w.cell)),
     make('div', { class: 'watch-ways' },
       trails({ title: 'From the side', label, trails: [{ kind: 'own', points: side.body }, { kind: 'water', points: side.water }] }),
       trails({ title: 'From above', label, trails: [{ kind: 'own', points: above.body }, { kind: 'water', points: above.water }] }),
