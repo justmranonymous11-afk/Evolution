@@ -25,11 +25,13 @@ describe('sentences with a time and a source', () => {
     expect(said).toEqual(['later'])
   })
 
-  it('after a pause says only the newest', () => {
-    const script = new Script([{ at: 1000, text: () => 'a' }, { at: 2000, text: () => 'b' }, { at: 9000, text: () => 'c' }])
+  it('after a pause says only the newest, and leaves out nothing else', () => {
+    const done: string[] = []
+    const script = new Script([{ at: 1000, text: () => 'a', with: () => done.push('a') }, { at: 2000, text: () => 'b' }, { at: 9000, text: () => 'c' }])
     const said: string[] = []
     script.step(5000, (s) => said.push(s))
     expect(said).toEqual(['b'])
+    expect(done).toEqual(['a'])
     expect(script.done).toBe(false)
   })
 

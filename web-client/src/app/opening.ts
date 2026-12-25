@@ -251,7 +251,8 @@ export class Opening {
 
   /** All sources have answered and none of them gives another sentence: do not let the person wait. */
   private nothingMore(): boolean {
-    return this.asked === 0 && this.app.hud.narration.now === null && this.script.silent
+    const { narration } = this.app.hud
+    return this.asked === 0 && narration.now === null && !narration.waiting && this.script.silent
   }
 
   /** The controls come up: first the three acts, then the corners. */

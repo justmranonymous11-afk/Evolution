@@ -14,12 +14,15 @@ export class Narration {
   private timers: number[] = []
   /** The sentence on screen, or null. */
   now: string | null = null
+  /** A sentence is waiting for the one before to fade. */
+  waiting = false
 
   /** Show `sentence` after the one before has faded. It leaves after its reading time unless `stay`. */
   say(sentence: string, stay = false): void {
     this.stop()
     const show = (): void => {
       this.now = sentence
+      this.waiting = false
       setText(this.line, sentence)
       this.box.classList.add('shown')
       // The same words again would not be read out, so the region is emptied first.
@@ -30,6 +33,7 @@ export class Narration {
     if (this.now === null) show()
     else {
       this.hide()
+      this.waiting = true
       this.after(OUT_MS, show)
     }
   }
@@ -52,6 +56,7 @@ export class Narration {
   private stop(): void {
     for (const t of this.timers) clearTimeout(t)
     this.timers = []
+    this.waiting = false
   }
 
   private after(ms: number, run: () => void): void {

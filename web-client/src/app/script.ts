@@ -30,9 +30,9 @@ export class Script {
     while (!this.done && t >= this.cues[this.next].at) {
       const cue = this.cues[this.next++]
       const text = cue.text()
+      if (text === null) continue
       // After a pause of the page only the newest of the sentences that are due is said.
-      if (text === null || (!this.done && t >= this.cues[this.next].at)) continue
-      say(text)
+      if (this.done || t < this.cues[this.next].at) say(text)
       cue.with?.()
     }
   }

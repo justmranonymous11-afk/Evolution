@@ -58,13 +58,6 @@ const fresh = async (options = {}) => {
   run = (code, arg) => page.evaluate(
     `(async (arg) => { const app = window.observatory, shell = window.shell, opening = window.opening; ${code} })(${JSON.stringify(arg ?? null)})`)
 }
-const until = async (code, every = 100) => {
-  const end = Date.now() + Number(values.timeout) * 1000
-  while (!(await run(`return Boolean(${code})`))) {
-    if (Date.now() > end) throw new Error(`never: ${code}`)
-    await wait(every)
-  }
-}
 const settle = () => page.waitForFunction(() => window.observatory?.settled && window.observatory.census, null, { polling: 100 })
 const open = async (options) => {
   await page.goto(`${values.url}/?world=${values.world}&${options}`, { waitUntil: 'load' })
@@ -137,7 +130,7 @@ const seen = () => run(`
     scale: shown(label) && label.textContent !== '' && bar.width > 20 && bar.left >= 0 && bar.right < innerWidth && bar.bottom <= innerHeight ? label.textContent : null,
     distance: app.nav?.view.distance ?? null, phase: opening?.phase ?? null, shows: Boolean(opening?.choice && app.shows(BigInt(opening.choice.id))),
   }`)
-/** Moves the clock of the page and looks after every step; stops when \`stop\` says so. */
+/** Moves the clock of the page and looks after every step; stops when `stop` says so. */
 const play = async (ms, step = 100, stop = () => false) => {
   const frames = []
   for (let t = 0; t < ms; t += step) {
@@ -147,22 +140,25 @@ const play = async (ms, step = 100, stop = () => false) => {
   }
   return frames
 }
+/** Waits for an answer of the world while the clock of the page moves `ms` in every 50 real ones. */
+const slowly = async (code, ms = 5) => {
+  const end = Date.now() + Number(values.timeout) * 1000
+  while (!(await run(`return Boolean(${code})`))) {
+    if (Date.now() > end) throw new Error(`never: ${code}`)
+    await page.clock.fastForward(ms)
+    await wait(50)
+  }
+}
+/** Until the bodies of the chosen place are streamed, as they are after a minute of reading. */
+const bodies = () => slowly('document.getElementById("go-down") && !app.window.waiting && app.world.life.newest')
 /** The page up to its first picture. Its clock is held from the start and hardly moves while the world answers. */
 const begin = async (options = `pixels=${COARSE}&texture=0`, cells = true) => {
   await page.clock.install({ time: new Date('2026-12-25T12:00:00Z') })
   await page.clock.pauseAt(new Date('2026-12-25T12:00:01Z'))
   await page.goto(`${values.url}/?world=${values.world}&opening=1&${options}`, { waitUntil: 'load' })
-  const slowly = async (code, ms) => {
-    const end = Date.now() + Number(values.timeout) * 1000
-    while (!(await run(`return Boolean(${code})`))) {
-      if (Date.now() > end) throw new Error(`never: ${code}`)
-      await page.clock.fastForward(ms)
-      await wait(50)
-    }
-  }
-  await slowly('app && document.getElementById("notice-text").textContent !== ""', 5)
+  await slowly('app && document.getElementById("notice-text").textContent !== ""')
   const before = await run('return { text: document.getElementById("notice-text").textContent, hidden: getComputedStyle(document.getElementById("scene")).opacity }')
-  await slowly(`app.world.ready && app.census !== null${cells ? ' && app.vitals.cells !== null' : ''}`, 5)
+  await slowly(`app.world.ready && app.census !== null${cells ? ' && app.vitals.cells !== null' : ''}`)
   await slowly('opening.marks.shown', 20)
   return before
 }
@@ -215,7 +211,7 @@ async function firstMinute() {
   check('scale bar in every frame before the descent', start.filter((f) => f.t > shown).every((f) => f.scale), start.at(-1).scale)
   check('no other words before the descent', start.every((f) => f.words.every((w) => ['Go down to one of them', 'Look around on my own', 'Connecting to the world server'].includes(w))))
 
-  await until('!app.window.waiting && app.world.life.newest')
+  await bodies()
   await page.keyboard.press('Enter')
   const way = await play(16_000, 100, (f) => f.phase === 'beside')
   const [down, arrived] = [await mark('down'), await mark('arrived')]
@@ -254,7 +250,7 @@ async function withoutSources() {
   check('without /api/status nobody says who placed the first cells', at(said, 'People wrote') === null)
   check('without /api/status the dormant are not counted', !said.some(([, s]) => s.includes('dormant')), said.find(([, s]) => s.startsWith('At tick'))?.[1] ?? 'no count')
   await shoot('07-goes-on')
-  await until('!app.window.waiting && app.world.life.newest')
+  await bodies()
   await page.keyboard.press('Enter')
   await play(16_000, 250, (f) => f.phase === 'beside')
   const arrived = await mark('arrived')
@@ -274,7 +270,7 @@ async function skipping() {
   await fresh()
   await begin()
   await play(2500, 250)
-  await until('document.getElementById("go-down") && !app.window.waiting && app.world.life.newest')
+  await bodies()
   await page.click('#go-down')
   await play(5000, 250)
   const on = await seen()
@@ -288,7 +284,7 @@ async function still() {
   await fresh({ reducedMotion: 'reduce' })
   await begin()
   await play(2500, 250)
-  await until('document.getElementById("go-down") && !app.window.waiting && app.world.life.newest')
+  await bodies()
   await page.keyboard.press('Enter')
   const frames = await play(12_000, 100, (f) => f.phase === 'beside')
   const stills = []
