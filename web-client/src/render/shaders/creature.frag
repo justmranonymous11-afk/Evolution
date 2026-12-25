@@ -71,6 +71,7 @@ void main() {
   float open = vState.w;
   float sun = shadowAt(vRel, normalize(uCellAxes * vNormal), 0.0014);
   vec3 beam = l.beam * mix(0.12, 1.0, sun);
+  if (l.depth > 0.0) beam *= caustics(uCam.xyz + vRel, up, l.dir, l.depth, uMake.y, px);
   vec3 toLamp = normalize(v + uUp.xyz * 0.55 - uRight.xyz * 0.45);
   vec3 lamp = vec3(uLamp.x) * sq(uFocus.w / max(length(vRel), 0.3 * uFocus.w)) * waterTransmittance(length(vRel));
   // Light scattered in the water comes mostly from above; the bed returns some from below.
@@ -81,7 +82,7 @@ void main() {
   // March through the limb. Tissue amounts, pigment, gut fill and mineral are streamed; how the
   // tissues are layered between skin and axis is ours.
   float photo = vTissueA.x;
-  float dense = 0.75 + 1.1 * photo + 1.6 * vTissueB.y + 1.2 * (vTissueA.y + vTissueA.w + vTissueB.x + vTissueB.w)
+  float dense = 0.60 + 1.1 * photo + 1.6 * vTissueB.y + 1.2 * (vTissueA.y + vTissueA.w + vTissueB.x + vTissueB.w)
     + vTissueA.z * (1.0 + 5.0 * uVital.x) - 0.5 * vTissueB.z;
   vec3 rin = refract(-re, rn, 1.0 / 1.06);
   float chord = min(2.0 * radius * max(-dot(rin, rn), 0.02), 2.0 * radius);
@@ -90,7 +91,10 @@ void main() {
   float jitter = interleaved(gl_FragCoord.xy + 5.0);
   vec3 pass = vec3(1.0);
   vec3 color = vec3(0.0);
-  vec3 stored = mix(vec3(0.46, 0.50, 0.46), vec3(0.78, 0.72, 0.52), energy);
+  // Energy is streamed for the whole body: a full one is dense with pigment and shows amber reserves, a
+  // spent one is pale and lets the light through.
+  vec3 stored = mix(vec3(0.44, 0.50, 0.50), vec3(0.88, 0.70, 0.36), energy);
+  float filled = 0.35 + 0.95 * energy;
   for (int i = 0; i < STEPS; i++) {
     float s = (float(i) + 0.42 + 0.16 * jitter) * ds;
     vec3 o = rn * radius + rin * s;                // from the limb axis
@@ -107,13 +111,15 @@ void main() {
     float skin = smoothstep(0.02, 0.16, x);
     float band = skin * (1.0 - smoothstep(0.35, 0.85, x));
     float core = smoothstep(0.30, 0.75, x);
-    float granules = band * photo * (0.30 + 1.5 * smoothstep(0.12, 0.60, cell)) * (0.45 + 1.1 * mottle) * (0.75 + 0.45 * energy);
+    float granules = band * photo * (0.62 + 0.95 * smoothstep(0.08, 0.60, cell)) * (0.35 + 1.3 * mottle) * (0.7 + 0.6 * grain) * filled;
     float bone = core * vTissueB.y * 2.2;
     float gut = core * vTissueA.z * 3.0;
     float food = gut * uVital.x * (0.5 + grain) * 2.5;
     float flesh = 0.22 + 0.5 * skin;
 
     vec4 mix_ = vec4(stored, 1.0) * flesh * 0.45;
+    float drops = near * band * energy * smoothstep(0.80, 0.92, grain);
+    mix_ += vec4(1.0, 0.80, 0.42, 1.0) * drops * 2.4;
     mix_ += vec4(uSkin * 0.5 + 0.5, 1.0) * granules;
     mix_ += vec4(uTissue[1], 1.0) * band * vTissueA.y * 1.8;
     mix_ += vec4(uTissue[2], 1.0) * gut;
@@ -159,7 +165,10 @@ void main() {
     float f = f0 + (1.0 - f0) * pow(1.0 - sat(dot(hv, v)), 5.0);
     color += power * sat(dot(n, dirL)) * d * f * glitter * 0.25 / max(sq(nv * 0.7 + 0.3), 0.05);
   }
-  color += around / PI * (f0 + (0.30 - f0) * pow(1.0 - nv, 4.0)) * (0.4 + 0.6 * sky);
+  // The skin mirrors what is around: from below, the whole sky lies in a bright disc overhead (Snell's
+  // window), and beside it there is only dim water.
+  float window = l.depth > 0.0 ? 0.45 + 2.2 * smoothstep(0.52, 0.74, dot(reflect(-v, n), up)) : 0.4 + 0.6 * sky;
+  color += around / PI * window * (f0 + (0.30 - f0) * pow(1.0 - nv, 4.0));
   // Mineral also pales the skin above it.
   color += vec3(0.95, 0.97, 1.0) * (beam * sat(dot(n, l.dir) * 0.7 + 0.3) + around) / PI * 0.05 * sat(3.0 * vState.y);
 

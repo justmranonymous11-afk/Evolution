@@ -506,7 +506,7 @@ export class Renderer {
     put(7, ...color, planet.starK)
     put(8, R, info.seaLevelM, planet.tauDust, planet.tauSulfate)
     put(9, haze, AIR_SCALE_M, HAZE_SCALE_M, R + CLOUD_HEIGHT_M)
-    put(10, settings.plain ? 0 : 1, 0, 0, 0)
+    put(10, settings.plain ? 0 : 1, world.weather?.waveHeightM[cell] ?? 0, 0, 0)
     put(11, ...current, (info.seconds * CAUSTIC_RATE) % 10)
     put(12, ...sub(pose.focus, pose.eye), view.distance)
     put(13, lamp, shadow.strength, settings.texture ? 1 : 0, aperture)

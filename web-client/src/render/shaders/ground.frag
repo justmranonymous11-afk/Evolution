@@ -60,6 +60,29 @@ vec4 ripples(vec3 p, float px) {
   return vec4(AXIS * cos(at) * 0.34, wave) * seen * some;
 }
 
+// Grains of sand about `size` metres wide, packed at random: slope of the grain at `p` as a gradient, and
+// in w how far `p` is from its gaps, 0 to 1. `kind` is a random number of the grain. Illustrative.
+vec4 sand(vec3 p, float size, out vec3 kind) {
+  vec3 q = p / size - 0.5;
+  vec3 i = floor(q);
+  vec3 f = q - i;
+  float first = 9.0, second = 9.0;
+  vec3 to = vec3(0.0);
+  for (int k = 0; k < 8; k++) {
+    vec3 o = vec3(k & 1, (k >> 1) & 1, k >> 2);
+    uvec3 h = uvec3(ivec3(i + o)) * 1664525u + 1013904223u;
+    h.x += h.y * h.z; h.y += h.z * h.x; h.z += h.x * h.y;
+    h ^= h >> 16u;
+    h.x += h.y * h.z; h.y += h.z * h.x; h.z += h.x * h.y;
+    vec3 r = vec3(h >> 8u) / 16777216.0;
+    vec3 d = o + 0.7 * (r - 0.5) - f;
+    float away = dot(d, d);
+    if (away < first) { second = first; first = away; to = d; kind = r; }
+    else second = min(second, away);
+  }
+  return vec4(to, smoothstep(0.0, 0.28, sqrt(second) - sqrt(first)));
+}
+
 void main() {
   vec3 p = uCam.xyz + vRel;
   float r = length(p);
@@ -108,7 +131,7 @@ void main() {
     river = land.a * far;
   }
   if (uLamp.z > 0.5 && px < 0.06) {
-    vec4 seen = 1.0 - smoothstep(vec4(0.03, 0.0060, 0.0014, 0.00034), vec4(0.06, 0.018, 0.0045, 0.0012), vec4(px));
+    vec4 seen = 1.0 - smoothstep(vec4(0.03, 0.0060, 0.0014, 0.00016), vec4(0.06, 0.018, 0.0045, 0.00050), vec4(px));
     vec3 g = vec3(0.0);
     vec4 broad = relief(p / 2.9, 0, 0.006);
     // Steep faces are the most broken ones.
@@ -135,22 +158,29 @@ void main() {
       g += lumps.xyz * seen.z * 0.55;
       grain += (lumps.w - 0.5) * 0.13 * seen.z;
     }
-    if (seen.w > 0.0) {
-      // Sand: round grains 1 to 3 mm wide, no two of one tone, some of shell and dark mineral.
-      vec3 q = p / 0.021 + 0.71;
-      vec4 grains = relief(q, 2, 0.016);
-      g -= grains.xyz * seen.w * 0.42;
-      float body = grains.w;
-      float tone = textureLod(uNoise, q + 0.29, 2.2).g - 0.5;
-      grain += (0.34 * (smoothstep(0.0, 0.45, body) - 0.72) + 1.05 * tone) * seen.w;
-      speck += (smoothstep(0.16, 0.24, tone) - 0.8 * smoothstep(0.16, 0.24, -tone)) * 0.28 * seen.w;
+    float loose = smoothstep(0.08, 0.35, max(cover, crust) + 0.5 * crag + 0.3 * rugged); // the rest is bare rock
+    float drifts = 1.0 - smoothstep(0.0006, 0.0020, px);
+    if (drifts > 0.0) {
+      // Darker and paler grains gather in streaks a few millimetres wide.
+      vec4 fleck = texture(uNoise, p / 0.047 + 0.71);
+      grain += (0.30 * (fleck.g - 0.5) + 0.22 * (fleck.r - 0.5)) * drifts;
     }
-    float finest = 1.0 - smoothstep(0.00012, 0.00034, px);
-    if (finest > 0.0) {
-      vec3 q = p / 0.0083 + 0.13;
-      vec4 dust = relief(q, 1, 0.016);
-      g += dust.xyz * finest * 0.30;
-      grain += (dust.w - 0.5) * 0.34 * finest;
+    if (seen.w > 0.0) {
+      vec3 kind;
+      vec4 one = sand(p, 0.00085, kind);
+      float part = seen.w;
+      // Round grains with gaps between them; in rock the faces of crystals, each tilted its own way.
+      g += mix((kind - 0.5) * 0.32, one.xyz * 1.1, loose) * part;
+      grain += (mix(0.24, 0.50, loose) * (kind.x - 0.5) + 0.34 * (one.w - 0.8) * loose) * part;
+      speck += (step(0.94, kind.y) - 0.9 * step(0.93, kind.z)) * mix(0.4, 1.0, loose) * part;
+      if (uMake.x > 0.5) {
+        // Now and then a coarse one, half sunk in the rest; in rock a hole left by a bubble.
+        vec4 coarse = sand(p + 0.31, 0.0052, kind);
+        float round = step(0.86, kind.x) * smoothstep(0.30, 0.22, length(coarse.xyz)) * coarse.w
+          * (1.0 - smoothstep(0.0004, 0.0012, px));
+        g = mix(g, coarse.xyz * mix(-2.4, 2.4, loose), round);
+        grain = mix(grain, mix(-0.5, 0.9 * (kind.y - 0.45), loose), round);
+      }
     }
     n = normalize(n - (g - n * dot(g, n)));
   }

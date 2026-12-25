@@ -17,7 +17,7 @@ float softShadow(vec3 s, float depth, float bias) {
   float sum = 0.0, found = 0.0;
   for (int i = 0; i < 8; i++) {
     float r = sqrt((float(i) + 0.5) / 8.0) * wide;
-    float a = float(i) * 2.399963 + turn;
+    float a = float(i) * 2.399963;
     float z = textureLod(uShadowDepth, s.xy + r * vec2(cos(a), sin(a)), 0.0).r;
     if (z < s.z - bias) { sum += z; found += 1.0; }
   }
