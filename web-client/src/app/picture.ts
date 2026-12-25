@@ -153,12 +153,12 @@ export class LivePicture implements Picture {
 
   hideReadings(): Stop {
     this.hiding++
-    document.body.classList.add('quiet')
+    document.body.classList.add('numbers-off')
     let open = true
     return () => {
       if (!open) return
       open = false
-      if (--this.hiding === 0) document.body.classList.remove('quiet')
+      if (--this.hiding === 0) document.body.classList.remove('numbers-off')
     }
   }
 }

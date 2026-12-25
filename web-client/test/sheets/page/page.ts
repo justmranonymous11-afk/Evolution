@@ -41,6 +41,7 @@ const peopleLog: Route[] = [
   post('api/specimens', example('keep.kept')), post('api/mine/delete_words', example('mine.deleted_words')),
   at('api/watches/', example('watches.none_moved')), at('api/looks/', example('looks.all')), at('api/specimens', example('collection.two')),
   at('api/log/check', example('log_check.holds')), at('api/log', example('log.newest')), at('api/mine', example('mine.export')),
+  at('api/organism/', example('organism.carried')),
 ]
 const look = (name: string, more: Partial<Case> = {}): Case => ({ name, sheet: 'watch', world: KEY_C, tick: 40960, speed: 13, routes: peopleLog, ...more })
 const keeping = (name: string, routes: Route[] = []): Case => ({ name, sheet: 'keep', world: KEY_C, tick: 40960, id: 88871, routes: [...routes, ...peopleLog] })
@@ -50,7 +51,8 @@ const asks = (name: string, reply: Reply, more: Route[] = []): Case => ({ name, 
 const sinceRoute = (name: string): Route => at('api/since/', example(name))
 const cases: Case[] = [
   look('watch'),
-  look('watch-died', { routes: [at('api/fate/', changed('fate.dead', () => ({ death: { tick: 41056, cause: 'senescence' } }))), ...peopleLog] }),
+  look('watch-dormant', { routes: [at('api/organism/', example('organism.refused_dormant')), at('api/fate/', example('fate.dormant')), ...peopleLog] }),
+  look('watch-died', { routes: [at('api/organism/', example('organism.refused_dead')), at('api/fate/', changed('fate.dead', () => ({ death: { tick: 41056, cause: 'senescence' } }))), ...peopleLog] }),
   look('watch-paused', { speed: 0 }),
   look('watch-old-server', { routes: [at('api/organisms/', example('organisms.place'))] }),
   look('watch-log-stops', { routes: [post('api/watches', example('watch.refused_log_offline')), at('api/organisms/', example('organisms.place')), ...peopleLog] }),

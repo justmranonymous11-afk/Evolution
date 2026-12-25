@@ -2,7 +2,9 @@ import { Shell } from './app/host'
 import { Observatory } from './app/observatory'
 import { Opening } from './app/opening'
 import { find } from './hud/dom'
+import { ask } from './net/api'
 import { PREPARED_WORLD } from './net/contract'
+import { visits } from './net/people'
 import type { SheetArguments, SheetName } from './sheets/host'
 import { sheets, start } from './sheets/index'
 
@@ -19,6 +21,18 @@ declare global {
     shell?: Shell
     opening?: Opening
   }
+}
+
+/** A later visit begins with what happened meanwhile, when the log answers and the person has not begun with something else. */
+async function meanwhile(app: Observatory, shell: Shell): Promise<void> {
+  const touches = app.nav?.touches
+  if (!(await ask('GET /api/log', {}, { limit: 1 })).ok) return
+  const stop = shell.world.follow((world) => {
+    // Which visit this is follows from the key of the world.
+    if (!world?.key) return
+    queueMicrotask(() => stop())
+    if (visits.before && app.nav?.touches === touches && !shell.selected.value && !shell.sheetFrame.front) shell.open('log', null)
+  })
 }
 
 try {
@@ -46,8 +60,7 @@ try {
     if (opening) opening.step(now)
     else if (!frame.ready && app.shownAt !== null) {
       frame.reveal('all')
-      // A later visit begins with what happened meanwhile.
-      if (sheets.log && !navigator.webdriver && world !== PREPARED_WORLD) frame.open('log', null)
+      if (sheets.log && !navigator.webdriver && world !== PREPARED_WORLD) void meanwhile(app, frame)
     }
   }
   window.observatory = app

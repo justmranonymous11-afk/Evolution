@@ -1,6 +1,6 @@
 /** The frame around the picture: one `Host` for all sheets, the places, the acts, the keys. */
 import { Acts } from '../hud/acts'
-import { find, make, setText } from '../hud/dom'
+import { count, find, make, setText } from '../hud/dom'
 import { Fade } from '../hud/fade'
 import { Keys } from '../hud/keys'
 import type { PlaceGroup, PlaceRow } from '../hud/places'
@@ -110,6 +110,8 @@ export class Shell implements Host {
   async go(target: Target, options: GoOptions = {}): Promise<Arrival> {
     const { app } = this
     this.picture.playing?.stop()
+    // The card and the bodies that are streamed belong to what the picture goes to.
+    if (this.selected.value && !(target.to === 'body' && target.id === this.selected.value.id)) app.deselect()
     const cut = options.cut ?? false
     const ms = options.duration_ms
     switch (target.to) {
@@ -267,13 +269,17 @@ export class Shell implements Host {
 
   /** What an act or a place opens, with the argument that fits what is selected. */
   private act(name: SheetName): void {
-    const id = this.selected.value?.id ?? null
-    if (name === 'keep' && (id === null || !this.selected.value?.awake)) {
-      this.open('collection', null)
-      return
-    }
+    const id = this.toKeep()
     if (name === 'keep' && id !== null) this.open('keep', { id })
-    else this.open(name, null as SheetArguments[typeof name])
+    else this.open(name === 'keep' ? 'collection' : name, null)
+  }
+
+  /** The body that Keep is about: the selected one, else the one the picture follows. Null when it is not awake. */
+  private toKeep(): number | null {
+    if (!this.sheets.keep) return null
+    const { app, selected } = this
+    if (selected.value) return selected.value.awake ? selected.value.id : null
+    return app.followed !== null && !app.gone(app.followed) ? Number(app.followed) : null
   }
 
   private letters(): void {
@@ -369,6 +375,8 @@ export class Shell implements Host {
     this.fade.update(performance.now())
     this.trackWorld()
     this.acts.off(actsOffBecause(this.link.value, this.world.value))
+    const id = this.toKeep()
+    this.acts.says('act-keep', id === null ? this.sheets.collection?.title ?? '' : `Organism ${count(id)}`)
     this.trackNatural()
     // What the opening offered is about its body, and goes with it.
     const offers = find('offers')

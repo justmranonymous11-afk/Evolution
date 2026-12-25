@@ -520,6 +520,12 @@ const parts = {
     await shot('watch_died_done')
     check('died is the answer', (await sent('api/watch/'))[0]?.body.answer === 'died')
 
+    await begin('watch-dormant', 8)
+    await page.keyboard.press('Enter')
+    await waitFor('.watch-tell', 'It is dormant. It has the same number and may wake.')
+    check('an empty picture has a reason, and the watch goes on', await page.locator('.watch[data-phase="watching"]').count() === 1)
+    await shot('watch_dormant')
+
     await openSheet('case=watch-paused&speed=0', 'watch', 'Look')
     await waitFor('.sheet-body', 'The world is paused, so there is nothing to watch.')
     check('a paused world has no button to begin', await page.locator('.sheet-body button').count() === 0)

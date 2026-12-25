@@ -452,6 +452,18 @@ async function mouse() {
   }
   check('an open card keeps its body in view for 20 s', true)
 
+  // A sheet that goes to a body somewhere else, as Look does, takes the picture and its bodies along.
+  const other = await run(`const own = app.find(app.selected).cell
+    const c = [...app.census.cells.values()].find((k) => k.cell !== own && k.creatures.length > 0)
+    return { id: Number(c.creatures[0].id), cell: c.cell }`)
+  const got = await run('return shell.go({ to: "body", id: arg.id, cell: arg.cell })', other)
+  await settle()
+  await drawn(2)
+  check('from an open card to another body: it is in the picture', got === 'gone' || await run('return app.shows(BigInt(arg.id))', other), `organism ${other.id}, ${got}`)
+  check('and the card of the first one is closed', (await view()).selected === null && await page.locator('#card').isHidden())
+  await run('app.select(BigInt(arg), true)', other.id)
+  await settle()
+
   // Escape lets go, wherever the focus is.
   await page.keyboard.press('Escape')
   await settle()

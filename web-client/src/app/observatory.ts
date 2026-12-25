@@ -590,9 +590,9 @@ export class Observatory {
     this.wake()
   }
 
-  /** The place of the selected or followed body: from the newest frame, or from its last record. */
+  /** The place of the body the camera follows, or of the selected one: from the newest frame, or from its last record. */
   private get selectedCell(): number | null {
-    const id = this.selected ?? this.followed
+    const id = this.followed ?? this.selected
     if (id === null) return null
     return this.world.life.newest?.creatures.get(id)?.cell
       ?? (id === this.selected ? this.hud.card.lastCell : this.lookups.get(id)?.cell ?? this.find(id)?.cell ?? null)
@@ -877,7 +877,7 @@ export class Observatory {
       met: received > 0, stopped: clock.head?.stopped ?? null, ticksPerSecond: speed, tick: drawn, behind: behind ?? 0,
     })
     // Something stored or recorded is not live, whatever the connection does.
-    if (this.stage && lamp !== 'fault') this.hud.setLink('quiet', this.stage.label)
+    if (this.stage && lamp !== 'fault') this.hud.setLink('quiet', this.stage.label.replace(/^Tick [\d,]+\. /, ''))
     else this.hud.setLink(lamp, text)
     this.now.link.set({ live: lamp === 'live', late: lamp === 'late', text, behind_ticks: behind === null ? null : Math.round(behind), paused: clock.head?.paused ?? false })
     this.now.speed.set(speed)

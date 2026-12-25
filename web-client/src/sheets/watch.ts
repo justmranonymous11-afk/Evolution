@@ -6,7 +6,7 @@
 import { trailKey, trails } from '../draw/trails'
 import { make } from '../hud/dom'
 import { NotFound, organism } from '../net/api'
-import { REFUSALS, WATCH_TICKS, watchesThatTell, WORDS_MAX, type WatchAnswer } from '../net/contract'
+import { fateWords, fill, REFUSALS, WATCH_TICKS, watchesThatTell, WORDS_MAX, type WatchAnswer } from '../net/contract'
 import { type People, people, tidy } from '../net/people'
 import { type Got, type Records, records } from '../net/records'
 import { figure } from './figure'
@@ -39,6 +39,8 @@ interface Watched {
   from: number | null
   /** Filled when it died before the ticks were over. */
   died: number | null
+  /** Why the picture does not show it now, while the ticks go on. */
+  lost: string | null
 }
 
 export function watchSheet(has: (sheet: SheetName) => boolean, log: People = people, source: Records = records): Sheet<'watch'> {
@@ -243,7 +245,7 @@ class WatchView {
       const got = await this.log.send('POST /api/watches', { world: world.id, world_key: world.key as string, cell })
       if (got.state === 'answered') {
         const { organism: id, cell: at, watch_ticks } = got.value
-        found = { id, cell: at, opened: got.value, ticks: watch_ticks, from: null, died: null }
+        found = { id, cell: at, opened: got.value, ticks: watch_ticks, from: null, died: null, lost: null }
       } else {
         this.open = got.state === 'refused' && got.refusal.code !== 'offline'
         why = whyNot(got, LOG_AWAY)
@@ -276,7 +278,7 @@ class WatchView {
       if (all.state !== 'answered' || all.value.total === 0) return null
       const got = await at(Math.floor(Math.random() * all.value.total))
       const one = got.state === 'answered' ? got.value.organisms[0] ?? all.value.organisms[0] : null
-      return one ? { id: one.id, cell: one.cell, opened: null, ticks: WATCH_TICKS, from: null, died: null } : null
+      return one ? { id: one.id, cell: one.cell, opened: null, ticks: WATCH_TICKS, from: null, died: null, lost: null } : null
     } catch {
       return null
     }
@@ -341,7 +343,7 @@ class WatchView {
     const p = this.page.querySelector('.watch-tell')
     // A picture that is a few seconds old still shows the watch; only a line that stands still needs a reason.
     const still = (!link.value.live && !link.value.late) || link.value.paused
-    const text = still ? link.value.text : this.watched?.opened ? 'Closing this leaves the watch. It is then stored as not finished.' : WILL_NOT_COUNT
+    const text = still ? link.value.text : this.watched?.lost ? this.watched.lost : this.watched?.opened ? 'Closing this leaves the watch. It is then stored as not finished.' : WILL_NOT_COUNT
     if (p && p.textContent !== text) p.textContent = text
   }
 
@@ -364,7 +366,8 @@ class WatchView {
       const { world } = this
       if (!this.on('watching', w) || !world) return
       const awake = await organism(world.id, BigInt(w.id)).then(() => true, (e: unknown) => !(e instanceof NotFound))
-      if (!awake) {
+      if (awake) w.lost = null
+      else {
         try {
           const got = await this.source.get('GET /api/fate/{world}/{id}', { words: { world: world.id, id: w.id }, query: { world_key: world.key }, signal: this.gone.signal, keep_ms: 0 })
           if (!this.on('watching', w)) return
@@ -374,11 +377,15 @@ class WatchView {
             this.question()
             return
           }
+          // A body that fell dormant is still a body: the watch goes on, and the empty picture needs a reason.
+          const lost = got.state === 'answered' && got.value.state !== 'awake' ? fateWords(got.value).join(' ') : fill(REFUSALS.not_awake.text, { id: w.id })
+          if (w.lost !== lost) this.spoken.textContent = lost
+          w.lost = lost
         } catch {
           return
         }
       }
-      // A body that fell dormant is still a body: the watch goes on, and there is something to say about it.
+      this.tell()
       this.ask(w)
     }, ASK_EVERY_MS)
   }
