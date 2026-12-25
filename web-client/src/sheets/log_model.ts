@@ -1,12 +1,13 @@
 /** What each entry of the log says, in one fixed sentence for each kind (plan, section 7.2). */
 import type { Answer, Change, Direction, Entry, LogKind, Measure, WatchAnswer } from '../net/contract'
-import { figures, mm, n } from './words'
+import { dateOf, figures, mm, n } from './words'
 
 export type LogPage = Answer<'GET /api/log'>
 export type Day = LogPage['look_days'][number]
 
 /** The kinds as a person reads them, in the order of the plan. */
 export const KIND_WORDS: Record<LogKind, [one: string, many: string]> = {
+  lot: ['secret', 'Secrets of the draw'],
   look: ['look', 'Looks'],
   watch: ['watch', 'Watches'],
   specimen: ['specimen', 'Specimens'],
@@ -68,6 +69,14 @@ export const dayWords = (d: Day): string =>
 
 export function entryWords(e: Entry): string {
   switch (e.kind) {
+    case 'lot': {
+      const { day_utc, ended } = e.data
+      const begun = `The draws of ${dateOf(day_utc)} follow from a new secret. This entry has its hash.`
+      if (ended === null) return begun
+      return `${begun} ${ended.secret === null
+        ? `The secret of ${dateOf(ended.day_utc)} was lost, so nobody can check the draws of that day.`
+        : `The secret of ${dateOf(ended.day_utc)} is out: anybody can now check the draws of that day.`}`
+    }
     case 'look': return 'A place was looked at.'
     case 'watch': {
       const d = e.data

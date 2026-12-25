@@ -6,6 +6,7 @@ import { changedOne, drawnOf, followedWords, LITTLE, mostDeaths, type Since, sin
 import { LOG_AWAY } from '../../src/sheets/states'
 import broken from '../fixtures/observatory/log_check.broken.json'
 import holds from '../fixtures/observatory/log_check.holds.json'
+import lots from '../fixtures/observatory/log.lots.json'
 import newest from '../fixtures/observatory/log.newest.json'
 import continued from '../fixtures/observatory/since.continued.json'
 import fromZero from '../fixtures/observatory/since.from_zero.json'
@@ -35,10 +36,19 @@ describe('the entries of the log', () => {
         "466 specimen: Specimen 1: organism 88,871 was kept.",
         "465 watch: Watch 17 of organism 88,938. A person said: it moved by itself. The instrument: 0 mm by its own force. They disagree.",
         "464 watch: Watch 17 was opened on organism 88,938.",
-        "442 watch: Watch 16 was opened on organism 69,299.",
-        "413 watch: Watch 15 was opened on organism 69,098.",
+        "442 watch: Watch 16 was opened on organism 85,370.",
+        "413 watch: Watch 15 was opened on organism 90,688.",
       ]
     `)
+  })
+
+  it('say of a secret of the day whether its draws can be checked', () => {
+    const [next, first] = (lots.answer as unknown as LogPage).entries
+    const words = (e: Entry): string => entryWords(e).replaceAll('\u00a0', ' ')
+    expect(words(first)).toBe('The draws of 25 December 2026 follow from a new secret. This entry has its hash.')
+    expect(words(next)).toMatch(/ The secret of 25 December 2026 is out: anybody can now check the draws of that day\.$/)
+    const lost = { ...next, data: { ...next.data, ended: { seq: 1, day_utc: '2026-12-25', secret: null } } } as Entry
+    expect(words(lost)).toMatch(/ The secret of 25 December 2026 was lost, so nobody can check the draws of that day\.$/)
   })
 
   it('call nobody wrong and say what people and the instrument say', () => {
@@ -62,7 +72,7 @@ describe('the entries of the log', () => {
   })
 
   it('have the kinds, the header and the empty words of the plan', () => {
-    expect(Object.keys(KIND_WORDS)).toEqual(['look', 'watch', 'specimen', 'note', 'prediction', 'outcome', 'plan', 'result', 'test', 'correction'])
+    expect(Object.keys(KIND_WORDS)).toEqual(['lot', 'look', 'watch', 'specimen', 'note', 'prediction', 'outcome', 'plan', 'result', 'test', 'correction'])
     expect(HEAD).toBe('{total} entries since {date}. Nothing is removed: corrections are new entries.')
     expect(EMPTY).toBe('The log is empty. The first entry could be yours.')
     expect(LOG_AWAY).toBe('The log does not answer.')
@@ -94,6 +104,7 @@ describe('since you were last here', () => {
       [
         "3,800 were born and 904 died.",
         "Everyone here now comes from 55,921 of the 56,611 who were here when you left.",
+        "Organism 79,644 is awake again.",
       ]
     `)
     expect(sinceWords(since(little)).map((s) => s.text)).toMatchInlineSnapshot(`

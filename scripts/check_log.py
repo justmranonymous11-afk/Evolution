@@ -10,6 +10,11 @@
   Hidden and deleted words are no fault: the entry keeps their hash.
 - Every specimen and every stored way of a watch must have the digest that its entry names, and the
   numbers of a watch must follow from its way.
+- The lot of the watches is drawn with a secret for each day. Its hash comes into the log when the day
+  begins, the secret itself with the entry of the next day. From then on every draw of that day must
+  follow from the secret, the number of its entry and its tick. The draws of a day that is not over
+  cannot be checked yet, and those from before there were secrets follow from entry and tick alone, which
+  the log does not say. Which body has the drawn place needs the world at that tick.
 - `--contains`: a hash that somebody noted earlier must still be in the log. A log that was written anew
   from the start, or whose newest entries were cut off, holds in itself: only this shows it.
 - `--record`: the family record of the world. Parents, birth and genes of the specimens must agree, and
@@ -223,6 +228,46 @@ def check_watches(rows, entries, faults):
         faults.add(seq, "a way is stored for a watch without an answer")
 
 
+def check_draws(entries, faults):
+    """The lot of each day. Returns how many draws fit, cannot be checked yet, lost their secret, and had none."""
+    lot, open_ones, fit, lost, old = None, [], 0, 0, 0
+    for seq, e in entries.items():
+        d = e["data"]
+        if e["kind"] == "watch" and d.get("stage") == "opened":
+            if d.get("secret_seq") is None:
+                old += 1
+                continue
+            if lot is None or d["secret_seq"] != lot["seq"]:
+                faults.add(seq, "it was not drawn with the secret of its day")
+            open_ones.append(e)
+        if e["kind"] != "lot":
+            continue
+        ended = d.get("ended")
+        if (lot and lot["seq"]) != (ended["seq"] if isinstance(ended, dict) else ended):
+            faults.add(seq, "it does not end the day before")
+        elif lot and ended.get("secret") is None:
+            lost += len(open_ones)
+        elif lot and not fits(bytes_of(lot["data"].get("secret_hash")), ended["secret"]):
+            faults.add(seq, "this secret is not the one whose hash is in the log")
+        else:
+            for w in open_ones:
+                value = blake3(f"{ended['secret']}|{w['seq']}|{w['tick']}".encode()).hex()[:16]
+                said = w["data"]
+                if [said.get("value"), said.get("index")] != [value, int(value, 16) % max(1, said.get("candidates") or 0)]:
+                    faults.add(w["seq"], "its draw does not follow from the secret of the day")
+                else:
+                    fit += 1
+        lot, open_ones = e, []
+    return fit, len(open_ones), lost, old
+
+
+def bytes_of(digits):
+    try:
+        return bytes.fromhex(digits)
+    except (TypeError, ValueError):
+        return None
+
+
 def check_births(rows, record, faults):
     """Specimens against the family record, and what the collection says became of them."""
     db = sqlite3.connect(f"{record.resolve().as_uri()}?mode=ro", uri=True)
@@ -283,11 +328,16 @@ def main():
     states = check_words(rows["words"], entries, faults)
     check_specimens(rows["specimen"], entries, faults)
     check_watches(rows["track"], entries, faults)
+    fit, waiting, lost, old = check_draws(entries, faults)
     compared = check_births(rows, a.record, faults) if a.record else None
     if a.contains and a.contains.lower() not in {shown(e["hash"]) for e in entries.values()}:
         faults.add(0, f"the hash {a.contains} is not in this log any more")
 
     print(f"{len(entries)} entries, {len(rows['specimen'])} specimens, words: " + (", ".join(f"{n} {s}" for s, n in sorted(states.items())) or "none"))
+    more = [(waiting, "of a day that is not over cannot be checked yet"), (lost, "cannot be checked: their secret is lost"),
+            (old, "are from before there were secrets")]
+    if fit or any(n for n, _ in more):
+        print(f"{fit} draws checked" + "".join(f", {n} {text}" for n, text in more if n))
     if compared is not None:
         print(f"{compared} specimens compared with the family record")
     print(f"newest hash {shown(newest)}")

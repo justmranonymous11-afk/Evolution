@@ -76,7 +76,8 @@ pub fn path_of(history: &Path) -> PathBuf {
 /// What tells a world from every other one that ever had its number.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Origin {
-    /// First 16 hex digits of BLAKE3 over seed, digest of the first copy and engine commit.
+    /// See `world_key`. Made once, when its record begins, and kept there: neither a restart nor a newer
+    /// program changes it.
     pub key: String,
     pub seed: u64,
     pub digest: String,
@@ -86,9 +87,9 @@ pub struct Origin {
 }
 
 impl Origin {
-    pub fn new(seed: u64, digest: &str, start_tick: u64, started: SystemTime) -> Self {
+    pub fn new(world: u32, seed: u64, digest: &str, start_tick: u64, started: SystemTime) -> Self {
         Self {
-            key: world_key(seed, digest, ENGINE_COMMIT),
+            key: world_key(world, seed, digest, ENGINE_COMMIT),
             seed,
             digest: digest.into(),
             commit: ENGINE_COMMIT.into(),
@@ -109,8 +110,12 @@ impl Origin {
     }
 }
 
-pub fn world_key(seed: u64, digest: &str, commit: &str) -> String {
-    let hash = blake3::hash(format!("{seed}|{digest}|{commit}").as_bytes());
+/// First 16 hex digits of BLAKE3 over seed, digest of the first copy and commit of the program that began
+/// the record. Two copies made at the same tick begin alike, so all worlds but the main one add their
+/// number: a database gives a number to one world only.
+pub fn world_key(world: u32, seed: u64, digest: &str, commit: &str) -> String {
+    let copy = if world == 0 { String::new() } else { format!("|{world}") };
+    let hash = blake3::hash(format!("{seed}|{digest}|{commit}{copy}").as_bytes());
     hash.to_hex()[..16].to_string()
 }
 
@@ -228,6 +233,11 @@ impl Genes {
             Self::OfFirstCopy => "first_copy",
             Self::Changed => "unknown",
         }
+    }
+
+    /// The genes at birth, when those of the row are.
+    fn at_birth(self, of_the_row: u64) -> Option<String> {
+        (self != Self::Changed).then(|| hex(of_the_row))
     }
 }
 
@@ -1396,7 +1406,7 @@ impl Recorder {
             Some(origin) => origin,
             None => {
                 let (tick, digest) = history.start(world)?;
-                Arc::new(Origin::new(seed, &digest, tick, made))
+                Arc::new(Origin::new(world, seed, &digest, tick, made))
             }
         };
         self.shared.update(|s| {
@@ -1769,7 +1779,7 @@ impl Records {
             "state": state,
             "birth_tick": birth.tick,
             "generation": birth.generation,
-            "genome_hash": hex(birth.genes),
+            "genome_hash": reader.genes_from(world, id)?.at_birth(birth.genes),
             "birth_genes": reader.genes_from(world, id)?.name(),
             "parent": known(birth.first),
             "second_parent": known(birth.second),
@@ -1817,7 +1827,7 @@ impl Records {
                 "id": b.id,
                 "birth_tick": b.tick,
                 "generation": b.generation,
-                "genome_hash": hex(b.genes),
+                "genome_hash": reader.genes_from(world, b.id)?.at_birth(b.genes),
                 "birth_genes": reader.genes_from(world, b.id)?.name(),
                 "parent": known(b.first),
                 "second_parent": known(b.second),
@@ -2274,7 +2284,7 @@ mod tests {
             });
             let writer = Writer { records, back, thin: false, stop: Stop::default(), mending: Arc::default() };
             let (tick, digest) = db.start(0).unwrap();
-            let origin = Arc::new(Origin::new(w.seed, &digest, tick, UNIX_EPOCH));
+            let origin = Arc::new(Origin::new(0, w.seed, &digest, tick, UNIX_EPOCH));
             let mut waiting = Waiting::default();
             waiting.add(Message::TakeUp(0, origin, Rows::from(&w), false));
             while w.tick < END {

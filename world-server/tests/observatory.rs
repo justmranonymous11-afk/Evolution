@@ -14,7 +14,7 @@ use std::{
 use world_server::{
     history::{self, Change, History, Trace},
     jobs::Stop,
-    people::{self, Answer, Author, Collection, Here, Note, People, Words},
+    people::{self, Answer, Author, By, Collection, Here, Note, People, Words},
     record::{self, Bodies, LineAsk, Recorder, Records, Rows},
     refusal::{Refusal, Why},
     series::Pages,
@@ -257,7 +257,7 @@ fn a_young_world_is_on_record_from_founder_to_newborn() {
     let origin = records.origin(0).unwrap();
     assert_eq!(
         origin.key,
-        record::world_key(SEED, &db.start(0).unwrap().1, record::ENGINE_COMMIT)
+        record::world_key(0, SEED, &db.start(0).unwrap().1, record::ENGINE_COMMIT)
     );
 
     // At 20 ticks: every body is accounted for, and what the record says about where it is agrees.
@@ -721,7 +721,16 @@ fn what_people_add_is_kept_as_they_added_it() {
     let (seq, draw) = (opened["seq"].as_u64().unwrap(), &opened["draw"]);
     let mut ids: Vec<u64> = w.life.organisms.iter().map(|o| o.id).collect();
     ids.sort_unstable();
-    let value = protocol::draw(seq, 3000, 0, 0);
+    // The secret of the day is told to nobody before the day is over, but its hash is in the log already.
+    let raw = rusqlite::Connection::open(&file).unwrap();
+    let secret: String = raw.query_row("SELECT value FROM secret", [], |r| r.get(0)).unwrap();
+    drop(raw);
+    let value = blake3::hash(format!("{secret}|{seq}|3000").as_bytes());
+    let value = u64::from_str_radix(&value.to_hex()[..16], 16).unwrap();
+    let lot = told(log.entry(seq - 1, None)).unwrap()["entry"].clone();
+    assert_eq!((&lot["kind"], &lot["data"]["ended"]), (&json!("lot"), &Value::Null));
+    assert_eq!(lot["data"]["secret_hash"], blake3::hash(secret.as_bytes()).to_hex().as_str());
+    assert_eq!((&draw["secret_hash"], &draw["secret_seq"]), (&lot["data"]["secret_hash"], &lot["seq"]));
     assert_eq!((draw["value"].as_str().unwrap(), &draw["candidates"]), (&*format!("{value:016x}"), &json!(ids.len())));
     let organism = ids[(value % ids.len() as u64) as usize];
     assert_eq!((&opened["organism"], &opened["number"]), (&json!(organism), &json!(1)));
@@ -733,6 +742,10 @@ fn what_people_add_is_kept_as_they_added_it() {
     assert!(of_the_place.contains(&there["organism"].as_u64().unwrap()));
     let paused = Here { runs: false, ..here(&view) };
     assert_eq!(told(log.open_watch(&paused, &me, None)).unwrap_err(), Why::world_paused);
+    // Before the day is over the log says which draws nobody can check yet, and gives the secret to nobody.
+    assert_eq!(holds(&People::open(&file))["draws"], json!({"checked": 0, "waiting": 2, "lost": 0}));
+    let entries = told(log.log(&from_the_newest(), Some(&me))).unwrap();
+    assert!(!format!("{opened}{there}{entries}").contains(&secret));
 
     let mut followed = vec![];
     assert_eq!(log.watch_begins(seq, Duration::ZERO), None);
@@ -777,6 +790,13 @@ fn what_people_add_is_kept_as_they_added_it() {
     let left = Answer { answer: "not_finished".into(), to_tick: Some(3007), ..finished(3000) };
     let left = answer(&me, there["seq"].as_u64().unwrap(), &left).unwrap().1;
     assert_eq!((&left["measured"], &left["counts"]["not_finished"]), (&Value::Null, &json!(1)));
+    assert_eq!(left["disagree"], Value::Null, "nothing was measured, so nothing was compared");
+    // Both entries of a watch have the same keys.
+    let of = |seq: &Value| told(log.entry(seq.as_u64().unwrap(), None)).unwrap()["entry"]["data"].clone();
+    let (first, last) = (of(&left["opened_seq"]), of(&left["seq"]));
+    let names = |data: &Value| data.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!((names(&first), first["disagree"].clone(), last["disagree"].clone()), (names(&last), Value::Null, Value::Null));
+    assert_eq!((&first["late"], &last["late"], &last["index"]), (&Value::Null, &json!(false), &Value::Null));
     // That body was drawn in a place that somebody chose, so it says nothing about all of them.
     assert_eq!(left["counts_by_lot"]["not_finished"], 0);
     let counted = told(log.watches(&now, 30)).unwrap();
@@ -909,7 +929,7 @@ fn what_people_add_is_kept_as_they_added_it() {
     let specimen = entry_of("SELECT seq FROM specimen WHERE number=1");
     let last = entry_of("SELECT MAX(seq) FROM entry");
     let mut changes = vec![
-        ("UPDATE entry SET body=replace(body,'\"number\":1','\"number\":2') WHERE seq=3", 3),
+        ("UPDATE entry SET body=replace(body,'\"number\":1','\"number\":2') WHERE seq=4", 4),
         ("UPDATE entry SET utc='2026-01-01T00:00:00Z' WHERE seq=2", 2),
         ("UPDATE entry SET cell=cell+1 WHERE seq=1", 1),
         ("UPDATE entry SET author=zeroblob(32) WHERE seq=5", 5),
@@ -970,6 +990,128 @@ fn what_people_add_is_kept_as_they_added_it() {
     let log = People::open(&file);
     assert_eq!(told(log.looks(&now)).unwrap()["visits"][951], 2);
     assert_eq!(told(log.log(&from_the_newest(), None)).unwrap()["look_days"][0]["places"], 1);
+    recorder.finish(PATIENCE);
+}
+
+#[test]
+fn a_request_that_comes_again_gets_its_first_answer() {
+    let f = Folder::new("again");
+    let path = f.0.join("w.sqlite");
+    let mut db = History::open(&path).unwrap();
+    let mut w = World::new(SEED).unwrap();
+    db.create(0, "canonical", &w).unwrap();
+    let (recorder, records, _) = take_up(&path, &mut db, true, false);
+    run_on(&mut db, &mut w, Some(&recorder), 1500, 1024);
+    let origin = records.origin(0).unwrap();
+    let view = View::new(w, 0);
+    let here = Here { world: 0, origin: &origin, now: &view, runs: true, prepared: false };
+    let file = people::path_of(&path);
+    let log = People::open(&file);
+    let (me, other) = (author(1), author(2));
+    let (watches, answers, specimens, notes) = ("/api/watches", "/api/watch/2/answer", "/api/specimens", "/api/notes");
+    // The same browser, address and body are the same request. `id`: two digits, sixteen times.
+    let by = |who: Author, address: &str, id: &str, body: Value| {
+        let mut body = body;
+        body["request_id"] = id.repeat(16).into();
+        By::of(who, address, body).unwrap()
+    };
+    let entries = |log: &People| log.newest().unwrap().0;
+    let refused = |reply: people::Reply| told(reply).unwrap_err();
+
+    // A watch: nobody draws a second body, and the tick at which it begins belongs to the answer.
+    let open = by(me, watches, "a1", json!({"cell": null}));
+    let (new, first) = told(log.open_watch(&here, open, None)).unwrap();
+    assert!(new && first["seq"] == 2 && first.get("begin_from_tick").is_none());
+    let mut followed = vec![];
+    log.watched.take(&mut followed, |_| Some(&view));
+    let first = log.with_begin(&open, first, Duration::ZERO);
+    assert_eq!(first["begin_from_tick"], 1500);
+    assert_eq!(told(log.open_watch(&here, open, None)).unwrap(), (false, first.clone()));
+    assert_eq!(told(log.again(&open)).unwrap(), Some(first.clone()));
+    let mut none = vec![];
+    log.watched.take(&mut none, |_| Some(&view));
+    assert!(none.is_empty() && entries(&log) == 2);
+    // The id of another browser is another one, and one id is good for one request only.
+    assert_eq!(told(log.again(&by(other, watches, "a1", json!({"cell": null})))).unwrap(), None);
+    assert_eq!(told(log.again(&by(me, watches, "a1", json!({"cell": 7})))).unwrap_err(), Why::bad_parameter);
+    assert_eq!(told(log.again(&by(me, specimens, "a1", json!({"cell": null})))).unwrap_err(), Why::bad_parameter);
+    assert_eq!(told(log.again(&By::from(&me))).unwrap(), None);
+    for bad in [json!("a1"), json!("g".repeat(32)), json!("a1".repeat(17)), json!(7)] {
+        assert_eq!(By::of(me, notes, json!({"request_id": bad})).unwrap_err().why, Why::bad_parameter);
+    }
+
+    // The answer to a watch.
+    let view_of = |key: &str, _: Option<u32>| (key == origin.key).then_some((0, &view));
+    let answer = |log: &People, by: By| log.answer_watch(by, 2, &left(), &records, view_of);
+    let leave = by(me, answers, "a2", json!({"answer": "not_finished"}));
+    let (new, said) = told(answer(&log, leave)).unwrap();
+    assert!(new && said["counts"]["not_finished"] == 1);
+    assert_eq!(told(answer(&log, leave)).unwrap(), (false, said.clone()));
+    assert_eq!(refused(answer(&log, by(me, answers, "a3", json!({"answer": "not_finished"})))), Why::already_answered);
+    assert_eq!(refused(answer(&log, By::from(&me))), Why::already_answered);
+
+    // Words: they are in the answer, and in the file only where they can be deleted.
+    let organism = view.life.organisms[0].id;
+    let fan = words("Grey fan", "Six parts in a ring.");
+    let keep = |log: &People, by: By| log.keep(&here, by, organism, fan.as_ref(), &records);
+    let kept = by(me, specimens, "a4", json!({"organism": organism, "name": "Grey fan"}));
+    let card = told(keep(&log, kept)).unwrap().1;
+    assert_eq!(card["words"]["name"], "Grey fan");
+    assert_eq!(told(keep(&log, kept)).unwrap(), (false, card.clone()));
+    assert_eq!(refused(keep(&log, by(me, specimens, "a5", json!({"organism": organism})))), Why::already_kept);
+
+    // Many at once, and only one of them is stored.
+    let write = |log: &People, by: By| {
+        let note = Note { tick: None, cell: None, organism: None, about_seq: None, words: words("", "eleven of them") };
+        told(log.note(&here, by, &note, &records))
+    };
+    let before = entries(&log);
+    let same = by(me, notes, "a6", json!({"text": "eleven of them"}));
+    let told_all: Vec<(bool, Value)> = std::thread::scope(|threads| {
+        let all: Vec<_> = (0..8).map(|_| threads.spawn(|| write(&log, same).unwrap())).collect();
+        all.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert_eq!(told_all.iter().filter(|t| t.0).count(), 1);
+    assert!(told_all.iter().all(|t| t.1 == told_all[0].1 && t.1["words"]["text"] == "eleven of them"));
+    assert_eq!(entries(&log), before + 1);
+    // No limit refuses what is stored already.
+    for n in 0..19 {
+        write(&log, by(me, notes, &format!("{n:02}"), json!({"n": n}))).unwrap();
+    }
+    assert_eq!(write(&log, by(me, notes, "a7", json!({}))).unwrap_err(), Why::limit_notes);
+    assert_eq!(write(&log, same).unwrap(), (false, told_all[0].1.clone()));
+
+    // After a restart nobody follows the body any more, and the answers are the same.
+    let total = entries(&log);
+    log.close();
+    drop(log);
+    let log = People::open(&file);
+    for (by, first) in [(open, &first), (leave, &said), (kept, &card), (same, &told_all[0].1)] {
+        assert_eq!(told(log.again(&by)).unwrap().as_ref(), Some(first));
+    }
+    assert_eq!(told(log.open_watch(&here, open, None)).unwrap(), (false, first.clone()));
+    // Deleted words are in no answer, not even in one that is given again.
+    told(log.delete_words(&me)).unwrap();
+    let after = told(log.again(&kept)).unwrap().unwrap();
+    assert_eq!(after["words"], json!({"state": "deleted", "name": null, "text": null, "signed": null}));
+    assert_eq!((&after["number"], &after["digest"]), (&card["number"], &card["digest"]));
+    assert_eq!((entries(&log), holds(&log)["holds"].clone()), (total, json!(true)));
+    log.close();
+    let stored = std::fs::read(&file).unwrap();
+    assert!(!stored.windows(8).any(|b| b == b"Grey fan"));
+
+    // A log from before there were ids and secrets goes on, and the script reads it without them.
+    let raw = rusqlite::Connection::open(&file).unwrap();
+    raw.execute_batch("DROP TABLE request; DROP TABLE secret").unwrap();
+    drop(raw);
+    if let Some((ok, said)) = check_log(&[file.to_str().unwrap()]) {
+        assert!(ok, "{said}");
+    }
+    let log = People::open(&file);
+    assert!(told(log.open_watch(&here, open, None)).unwrap().0);
+    // The secret of that day is gone, so it could draw nothing more: another one took its place.
+    let draws = holds(&log)["draws"].clone();
+    assert_eq!(draws, json!({"checked": 0, "waiting": 1, "lost": 1}));
     recorder.finish(PATIENCE);
 }
 
@@ -1338,7 +1480,8 @@ fn genes_from_before_the_record_are_not_called_those_of_birth() {
     assert_ne!(fate(known[0])["genome_hash"], genes(&w, known[0]));
     let ask = LineAsk { id: older[0], second: false, from_step: 0, limit: 1 };
     let line = records.line(0, &origin, w.tick, &ask).unwrap().unwrap();
-    assert_eq!(line["steps"][0]["birth_genes"], "unknown");
+    assert_eq!((&line["steps"][0]["birth_genes"], &line["steps"][0]["genome_hash"]), (&json!("unknown"), &Value::Null));
+    assert_eq!(fate(older[0])["genome_hash"], Value::Null, "nobody knows what it was born with");
 
     // Kept bodies say the same.
     let view = View::new(w.clone(), 0);
@@ -1348,7 +1491,7 @@ fn genes_from_before_the_record_are_not_called_those_of_birth() {
         let k = told(log.keep(&here, &author(1), id, None, &records)).unwrap().1;
         [k["birth_genes"].clone(), k["genes_changed_since_birth"].clone(), k["genes_match"].clone()]
     };
-    assert_eq!(keep(older[0]), [json!("unknown"), json!(true), json!(false)]);
+    assert_eq!(keep(older[0]), [json!("unknown"), json!(true), Value::Null]);
     assert_eq!(keep(older[1]), [json!("first_copy"), json!(false), json!(true)]);
     assert_eq!(keep(known[0]), [json!("recorded"), json!(true), json!(false)]);
     assert_eq!(keep(known[1]), [json!("recorded"), json!(false), json!(true)]);
@@ -2174,6 +2317,43 @@ fn check_with_the_browser(server: &Server, args: &[&str]) {
 }
 
 #[test]
+fn copies_have_keys_of_their_own_that_no_restart_changes() {
+    let f = Folder::new("copies");
+    let db = f.path("w.sqlite");
+    let w = World::new(SEED).unwrap();
+    let mut history = History::open(Path::new(&db)).unwrap();
+    // Two copies and the main world itself, all alike and begun at the same tick.
+    for (id, name) in [(0, "canonical"), (1, "one"), (2, "two")] {
+        history.create(id, name, &w).unwrap();
+    }
+    drop(history);
+    let args = ["--db", &db, "--ticks-per-second", "8"];
+    let server = Server::start(&args, None);
+    let keys = |server: &Server| [0, 1, 2].map(|n| server.get(&format!("/api/status/{n}")).1["world_key"].clone());
+    let first = keys(&server);
+    assert_eq!(first.iter().map(Value::to_string).collect::<BTreeSet<_>>().len(), 3, "{first:?}");
+    // What somebody writes in one copy does not count for the other.
+    let me = ("X-Genesis-Key", &*"0a".repeat(32));
+    let body = |world: usize| json!({"world": world, "world_key": first[world], "cell": null});
+    assert_eq!(server.send("POST", "/api/watches", &[me], &body(1)).0, 201);
+    let crossed = json!({"world": 1, "world_key": first[2], "cell": null});
+    assert_eq!(why(&server.send("POST", "/api/watches", &[me], &crossed)), (409, "world_restarted"));
+    let log = |server: &Server, world: usize| {
+        let page = server.get(&format!("/api/log?world_key={}", first[world].as_str().unwrap())).1;
+        page["entries"].as_array().unwrap().len()
+    };
+    assert_eq!([0, 1, 2].map(|n| log(&server, n)), [0, 1, 0]);
+    drop(server);
+    assert_eq!(keys(&Server::start(&args, None)), first);
+    // A program that was built from another commit goes on with the key that the record began with.
+    let raw = rusqlite::Connection::open(record::path_of(Path::new(&db))).unwrap();
+    let older = "0123456789abcdef";
+    raw.execute("UPDATE world SET engine_commit=?1,key=?2 WHERE id=2", ["0".repeat(40).as_str(), older]).unwrap();
+    drop(raw);
+    assert_eq!(keys(&Server::start(&args, None)), [first[0].clone(), first[1].clone(), json!(older)]);
+}
+
+#[test]
 fn the_log_of_a_running_server_fits_the_contract() {
     let f = Folder::new("log");
     write_checkpoint(&f.0);
@@ -2218,18 +2398,27 @@ fn the_log_of_a_running_server_fits_the_contract() {
     assert_eq!(post("/api/watches", &[key], &json!({"world": 999, "world_key": prepared, "cell": null})), is(409, "world_paused"));
     assert_eq!(why(&server.get("/api/owner/waiting")), (401, "owner_only"));
     assert_eq!(post("/api/owner/words", &[key], &json!({"seq": 1, "action": "show"})), is(401, "owner_only"));
-    assert_eq!(server.get("/api/log").1["entries"], json!([]));
+    // The day of the lot has begun before anybody asked for a watch.
+    wait_until("the day of the lot", || server.get("/api/log").1["total"] == 1);
+    assert_eq!(server.get("/api/log").1["entries"][0]["kind"], "lot");
     check_with_the_browser(&server, &["0", "write", "owner"]);
     // The whole of it, checked from outside while the server runs.
     let record = record::path_of(Path::new(&db));
     if let Some((ok, said)) = check_log(&[&f.path("people.sqlite"), "--record", record.to_str().unwrap()]) {
         assert!(ok, "{said}");
     }
+    let mut note = json!({"request_id": "b7".repeat(16), "world": 0, "world_key": world_key, "text": "It turned."});
+    let first = server.send("POST", "/api/notes", &[key], &note);
+    assert_eq!(first.0, 201);
     drop(server);
 
     // It goes on after a restart, and without its file the server runs and says that there is no log.
     let before = numbers::<1>(&f.0.join("people.sqlite"), "SELECT seq FROM entry").len() as u64;
     let server = Server::start(&args, Some("owner"));
+    // Whoever did not get the answer before the restart gets it now.
+    assert_eq!(server.send("POST", "/api/notes", &[key], &note), (200, first.1));
+    note["text"] = json!("It sank.");
+    assert_eq!(why(&server.send("POST", "/api/notes", &[key], &note)), (400, "bad_parameter"));
     let answer = server.send("POST", "/api/looks", &[key], &look);
     assert_eq!((answer.0, &answer.1["stored"]), (201, &json!(true)));
     assert_eq!(server.send("POST", "/api/looks", &[key], &look).0, 200);

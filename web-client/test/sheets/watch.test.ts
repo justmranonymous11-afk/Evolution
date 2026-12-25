@@ -61,7 +61,9 @@ describe('the words of a watch', () => {
   })
 
   it('say how the draw can be repeated', () => {
-    expect(drawWords(opened.answer.draw)).toBe('It was body 5,915 of the 8,192 that were awake, counted by number. The draw follows from entry 464 and tick 40,960, so anybody can repeat it.')
+    expect(drawWords(opened.answer.draw)).toBe('It was body 5,915 of the 8,192 that were awake, counted by number. The draw follows from entry 464, tick 40,960 and a secret of the day. Entry 1 has the hash of the secret. The secret itself is put into the log when the day is over, and then anybody can check the draw.')
+    // A server without such a secret draws from public numbers alone.
+    expect(drawWords({ ...opened.answer.draw, secret_seq: null, secret_hash: null })).toMatch(/The draw follows from entry 464 and tick 40,960, so anybody can repeat it\.$/)
     expect(drawWords({ ...opened.answer.draw, cell: 7 })).toContain('that were awake in that place,')
   })
 })

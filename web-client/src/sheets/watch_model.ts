@@ -68,9 +68,13 @@ export function leftOut(c: WatchCounts): string | null {
   return parts.length === 0 ? null : `Not counted here: ${parts.join(', ')}.`
 }
 
-/** Anybody can repeat the draw. */
-export const drawWords = (d: Opened['draw']): string =>
-  `It was body ${n(d.index + 1)} of the ${n(d.candidates)} that were awake${d.cell === null ? '' : ' in that place'}, counted by number. The draw follows from entry ${n(d.seq)} and tick ${n(d.tick)}, so anybody can repeat it.`
+/** Anybody can repeat the draw, but only once the secret of its day is out. A server without such a secret names none. */
+export const drawWords = (d: Opened['draw']): string => {
+  const body = `It was body ${n(d.index + 1)} of the ${n(d.candidates)} that were awake${d.cell === null ? '' : ' in that place'}, counted by number.`
+  return d.secret_seq === null
+    ? `${body} The draw follows from entry ${n(d.seq)} and tick ${n(d.tick)}, so anybody can repeat it.`
+    : `${body} The draw follows from entry ${n(d.seq)}, tick ${n(d.tick)} and a secret of the day. Entry ${n(d.secret_seq)} has the hash of the secret. The secret itself is put into the log when the day is over, and then anybody can check the draw.`
+}
 
 /** What the words about the ways say in the drawing's own name, for people who do not see it. */
 export function pathWords(m: Measured): string {

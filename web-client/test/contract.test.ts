@@ -1,8 +1,8 @@
 import { readFileSync, readdirSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import {
-  ANSWERS, CAUSE_WORDS, CELLS, DEATH_CAUSES, FIGURE_KEYS, LOG_KINDS, REFUSALS, REQUESTS,
-  atCap, directionOf, fateWords, fill, fossilHash, littleChanged, parse, parseRefusal, pathOf, readRefusal, run, verdict, watchLimit, watchesThatTell,
+  ANSWERS, BIRTH_GENES, CAUSE_WORDS, CELLS, DEATH_CAUSES, EVENT_KINDS, FIGURE_KEYS, GENES_UNKNOWN, LOG_KINDS, REFUSALS, REQUESTS, STORED_ONCE,
+  atCap, directionOf, fateWords, fill, fossilHash, geneWords, littleChanged, parse, parseRefusal, pathOf, readRefusal, run, verdict, watchLimit, watchesThatTell,
 } from '../src/net/contract'
 import type { Address, Answer, Check } from '../src/net/contract'
 import { actsOffBecause, figureAttributes, figureOf, naturalSpeedOffer, ownTime, reading } from '../src/sheets/host'
@@ -42,14 +42,31 @@ const sections = new Map(doc.split(/^#{2,3} /m).flatMap((part): [string, string]
   return heading ? [[heading[1], part.slice(heading[0].length)]] : []
 }))
 
+/** The table of keys that came later: address, place (`steps[].birth_genes`) and what a missing one is read as. */
+const later = [...doc.matchAll(/^\| `((?:GET|POST) \/api\/[^`]*)` \| `([^`]+)` \| `([^`]+)` \|$/gm)]
+  .flatMap(([, address, place, without]): { address: string; place: string; without: Json }[] => {
+    const row = { address, place, without: JSON.parse(without) as Json }
+    // One entry and the export have the shape of the log.
+    return address !== 'GET /api/log' ? [row]
+      : [row, { ...row, address: 'GET /api/mine' }, { ...row, address: 'GET /api/entry/{seq}', place: place.replace('entries[]', 'entry') }]
+  })
+function laterAt(f: Fixture, at: (string | number)[]) {
+  const place = named(at).replace(/\[\d+\]/g, '[]')
+  const key = later.find((k) => k.address === f.address && k.place === place)
+  // Those of a log entry belong to the kind `watch`.
+  const inData = at.indexOf('data')
+  const kind = inData < 0 ? 'watch' : (at.slice(0, inData).reduce<Json>((v, k) => (v as Fields)[k], f.answer) as Fields).kind
+  return kind === 'watch' ? key : undefined
+}
+
 const isFields = (v: unknown): v is Fields => typeof v === 'object' && v !== null && !Array.isArray(v)
 
-/** Every place in `value`; of a list only the first and the last entry, which stand for the rest. */
-function places(value: unknown, at: (string | number)[] = []): (string | number)[][] {
+/** Every place in `value`; of a list only the first and the last entry, which stand for the rest, unless `all` are asked for. */
+function places(value: unknown, all = false, at: (string | number)[] = []): (string | number)[][] {
   const inside = Array.isArray(value)
-    ? [...new Set([0, value.length - 1])].filter((i) => i >= 0 && i < value.length)
+    ? [...value.keys()].filter((i) => all || i === 0 || i === value.length - 1)
     : isFields(value) ? Object.keys(value) : []
-  return inside.flatMap((k) => [[...at, k], ...places((value as Fields)[k], [...at, k])])
+  return inside.flatMap((k) => [[...at, k], ...places((value as Fields)[k], all, [...at, k])])
 }
 const named = (at: (string | number)[]): string =>
   at.reduce<string>((s, k) => typeof k === 'number' ? `${s}[${k}]` : s ? `${s}.${k}` : k, '')
@@ -85,11 +102,36 @@ describe('fixtures', () => {
       const reason = bad.ok ? 'accepted' : bad.reason
       expect(reason.startsWith(`${named(at)}: expected `), `${named(at)}: ${reason}`).toBe(true)
     }
-    if (!isFields(good.value)) return
-    for (const key of Object.keys(good.value)) {
-      const bad = parse(f.address, broken(f.answer, [key], undefined))
-      expect(bad.ok ? 'accepted' : bad.reason).toMatch(new RegExp(`^${key}: expected .+, got nothing$`))
+    for (const at of places(good.value).filter((p) => typeof p.at(-1) === 'string' && !named(p).includes('.infections['))) {
+      if (laterAt(f, at)) continue
+      const bad = parse(f.address, broken(f.answer, at, undefined))
+      const reason = bad.ok ? 'accepted' : bad.reason
+      expect(reason.startsWith(`${named(at)}: expected `) && reason.endsWith(', got nothing'), `${named(at)}: ${reason}`).toBe(true)
     }
+  })
+
+  it('without the keys that came later is still understood', () => {
+    expect(later.length).toBeGreaterThan(25)
+    const seen = new Set<string>()
+    for (const f of answers.filter((a) => later.some((k) => k.address === a.address))) {
+      const good = parse(f.address, f.answer)
+      if (!good.ok) throw new Error(good.reason)
+      const missing = places(good.value, true).filter((at) => laterAt(f, at))
+      for (const at of missing) {
+        const { place, without } = laterAt(f, at)!
+        const old = parse(f.address, broken(f.answer, at, undefined))
+        // A null that needs one of these keys to say why is new too.
+        if (!old.ok) {
+          expect([place.replace(/.*\./, ''), old.reason]).toEqual(['birth_genes', expect.stringMatching(/is null only when the genes at birth are unknown$/)])
+          continue
+        }
+        expect(at.reduce<unknown>((v, k) => (v as Fields)[k], old.value), `${f.file} ${named(at)}`).toEqual(without)
+        if (JSON.stringify(at.reduce<unknown>((v, k) => (v as Fields)[k], good.value)) !== JSON.stringify(without)) seen.add(`${f.address} ${place}`)
+      }
+    }
+    // Every one of them has an example in which it says something else.
+    const unseen = later.filter((k) => k.address !== 'GET /api/mine' && k.address !== 'GET /api/entry/{seq}' && !seen.has(`${k.address} ${k.place}`))
+    expect(unseen).toEqual([])
   })
 
   it.each(refusals.map((f) => [f.file, f] as const))('%s is a refusal with its exact text', (_, f) => {
@@ -122,6 +164,15 @@ describe('fixtures', () => {
     }
   })
 
+  it('what stores an entry takes an id, and the same one has the same answer', () => {
+    // The first key that is missed.
+    const missed = (check: Check<unknown>) => { const got = run(check, {}); return got.ok ? '' : got.reason }
+    const takes = Object.entries(REQUESTS).filter(([, check]) => missed(check as Check<unknown>).startsWith('request_id: '))
+    expect(takes.map(([address]) => address).sort()).toEqual([...STORED_ONCE].sort())
+    const [first, again] = ['watch.opened_in_place.json', 'watch.opened_again.json'].map((file) => fixtures.find((f) => f.file === file)!)
+    expect([first.status, again.status, again.request, again.answer]).toEqual([201, 200, first.request, first.answer])
+  })
+
   it('every state of the plan has one', () => {
     const line = 'GET /api/line/{world}/{id}'
     const question = 'GET /api/question/{world}'
@@ -136,6 +187,16 @@ describe('fixtures', () => {
     expect(of('GET /api/status/{world}').some((s) => s.living === 0)).toBe(true)
     expect(of('GET /api/status/{world}').some((s) => atCap(s.living, s.caps.living))).toBe(true)
     expect(new Set(of('GET /api/log').flatMap((l) => l.entries.map((e) => e.kind)))).toEqual(new Set(LOG_KINDS))
+    expect(new Set(of(line).flatMap((l) => l.steps.map((s) => s.birth_genes)))).toEqual(new Set(['recorded', 'first_copy']))
+    expect(new Set(of('POST /api/specimens').map((k) => [k.genes_match, k.genes_changed_since_birth, k.birth_genes].join())))
+      .toEqual(new Set(['true,false,recorded', 'false,true,recorded', ',true,unknown']))
+    const answered = of('POST /api/watch/{seq}/answer')
+    expect(new Set(answered.map((a) => a.late))).toEqual(new Set([true, false]))
+    expect(new Set(answered.map((a) => a.disagree))).toEqual(new Set([true, false, null]))
+    expect(answered.every((a) => a.disagree === null === (a.measured === null))).toBe(true)
+    expect(of('POST /api/watches').some((w) => w.begin_from_tick === null)).toBe(true)
+    expect(new Set(of('GET /api/status/{world}').map((s) => s.record))).toEqual(new Set(['open', 'offline']))
+    expect(of(question).some((q) => q.here.next_test_tick === null && q.here.every_ticks === null)).toBe(true)
     const keys = refusals.map((f) => (f.answer as { error: { text_key: string } }).error.text_key)
     expect([...new Set(keys)].sort()).toEqual(Object.keys(REFUSALS).sort())
   })
@@ -182,6 +243,21 @@ describe('OBSERVATORY_API.md', () => {
     expect(rows).toEqual(Object.entries(REFUSALS).map(([k, r]) => [k, r.status, r.code, r.text]))
   })
 
+  it('has no ice age among the events, because nothing looks for one', () => {
+    const list = /^- `events` lists .*$/m.exec(doc)![0].split('`cell`')[0]
+    expect([...list.matchAll(/`(\w+)`/g)].map((m) => m[1]).slice(1)).toEqual([...EVENT_KINDS])
+    expect(EVENT_KINDS).not.toContain('glaciation')
+    expect(doc).toContain('"No impact or great eruption is recorded in this world."')
+  })
+
+  it('names every source of genes and every kind of entry that the types have', () => {
+    const table = /\| `birth_genes` \| Meaning[^]*?\n\n/.exec(doc)![0]
+    expect([...table.matchAll(/^\| `(\w+)` \|/gm)].map((m) => m[1]).slice(1)).toEqual([...BIRTH_GENES])
+    expect(doc).toContain(GENES_UNKNOWN)
+    const kinds = /\| `kind` \| `data` \|[^]*?\n\n/.exec(doc)![0]
+    expect([...kinds.matchAll(/^\| `(\w+)` \|/gm)].map((m) => m[1]).slice(1)).toEqual([...LOG_KINDS])
+  })
+
   it('ends with the requests to an owner', () => {
     expect(doc.split(/^## /m).at(-1)).toMatch(/^Requests to an owner\n/)
   })
@@ -214,7 +290,16 @@ describe('checks', () => {
     expect(wrong('GET /api/since/{world}', 'since.from_zero.json', (s) => { s.born++ })).toBe('then + born - died is not now')
     expect(wrong('GET /api/shares/{world}', 'shares.founders.json', (s) => { s.rows[0].others += 0.1 })).toMatch(/do not add up to 1$/)
     expect(wrong('GET /api/question/{world}', 'question.passed.json', (q) => { q.counted.passed = 0 })).toMatch(/^counted.passed is 0, but 1/)
+    expect(wrong('GET /api/fate/{world}/{id}', 'fate.genes_unknown.json', (f) => { f.birth_genes = 'recorded' })).toMatch(/^genome_hash is null only when/)
+    expect(wrong('POST /api/specimens', 'keep.kept.json', (k) => { k.genes_match = null })).toMatch(/^genes_match is null only when/)
+    expect(wrong('POST /api/watch/{seq}/answer', 'watch.answered.json', (w) => { w.measured = null })).toBe('disagree needs a measurement')
     expect(wrong('GET /api/fate/{world}/{id}', 'fate.line_ended.json', (f) => { f.line_ended = false })).toMatch(/^line_ended does not fit/)
+  })
+
+  it('take null where the program does not know its commit', () => {
+    const about = load('about.server.json').answer as Fields
+    expect(parse('GET /api/about', { ...about, engine_commit: null }).ok).toBe(true)
+    expect(parse('GET /api/specimen/{number}', { ...load('specimen.download.json').answer as Fields, engine_commit: null }).ok).toBe(true)
   })
 
   it('take plain text for no refusal of this contract', () => {
@@ -257,6 +342,13 @@ describe('small rules', () => {
       'It died at tick 8,912: old age.', 'It left 1,863 living and 0 dormant descendants.'])
     expect(fateWords(answerOf('fate.line_ended.json', 'GET /api/fate/{world}/{id}'))[1]).toMatch(/^Its line has ended\./)
     expect(Object.keys(CAUSE_WORDS)).toEqual([...DEATH_CAUSES])
+  })
+
+  it('say of kept genes only what is known', () => {
+    const words = (file: string) => geneWords(answerOf(file, 'POST /api/specimens'))
+    expect(words('keep.kept.json')).toBe('Genes checked against its birth record.')
+    expect(words('keep.genes_changed.json')).toMatch(/^A virus changed its genes since its birth\./)
+    expect(words('keep.genes_unknown.json')).toBe(GENES_UNKNOWN)
   })
 
   it('read the gene hash of a fossil', () => {

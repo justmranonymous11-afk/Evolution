@@ -90,19 +90,6 @@ def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
 
 
-def draw(seed, tick, ident, sub):
-    """The same choice as `protocol::draw`."""
-    mask = (1 << 64) - 1
-
-    def mix(x):
-        x ^= x >> 30
-        x = x * 0xBF58476D1CE4E5B9 & mask
-        x ^= x >> 27
-        x = x * 0x94D049BB133111EB & mask
-        return x ^ x >> 31
-    return mix(mix(mix(mix((seed + 0x9E3779B97F4A7C15) & mask) ^ tick) ^ ident) ^ sub)
-
-
 # ------------------------------------------------------------------ reading a stored world
 
 def zstd():
@@ -200,7 +187,8 @@ def read_organism(r):
     r.skip_list(2)
     r.skip_list(3)
     o["expression"], o["simplex"] = r.take("11d"), r.take("11d")
-    r.at += 99 + 4 + 3 + 40 + 24
+    r.at += 99 + 4 + 3 + 40 + 16
+    o["gut"] = r.take("d")
     o["anchored"] = r.take("B") == 1
     r.at += 80
     if r.has():
@@ -403,6 +391,11 @@ def body_of(o):
          "tissue": [round(x, 3) for x in (*p[3][:6], p[3][6] + p[3][7], sum(p[3][8:]))]} for a, p in zip(at, parts)]}
 
 
+def genes_from(w, ident):
+    """Where the hash of the genes at birth is from. A body from before the record has them only from the first copy."""
+    return "recorded" if w.origin == 0 or w.rows[ident][3] > w.origin else "first_copy"
+
+
 def line_of(w, ident, tick, follow="first", from_step=0, limit=None):
     chain, at = [], ident
     while at in w.rows:
@@ -427,7 +420,7 @@ def line_of(w, ident, tick, follow="first", from_step=0, limit=None):
                                "nodes": o["nodes"] if awake else None, "portrait": True})
         a, b = w.kin(i)
         steps.append({"step": k, "id": i, "birth_tick": birth, "generation": generation, "genome_hash": w.gene(i),
-                      "parent": a, "second_parent": b, "copies": copies})
+                      "birth_genes": genes_from(w, i), "parent": a, "second_parent": b, "copies": copies})
     last = chain[-1]
     founder = at is None and w.rows[last][3] == 0
     page = steps[from_step:from_step + limit] if limit else steps[from_step:]
@@ -466,7 +459,7 @@ def fate_of(w, ident, tick):
         cell = d and d["cell"]
         death = {"tick": d["tick"], "cause": d["cause"]} if d else {"tick": None, "cause": "not_recorded"}
     return {**w.head_of(tick), "id": ident, "state": state, "birth_tick": birth, "generation": generation, "genome_hash": w.gene(ident),
-            "parent": a, "second_parent": b, "cell": cell, "dormant_since_tick": since, "death": death, "descendants": left,
+            "birth_genes": genes_from(w, ident), "parent": a, "second_parent": b, "cell": cell, "dormant_since_tick": since, "death": death, "descendants": left,
             "line_ended": state == "dead" and left["living"] + left["dormant"] == 0}
 
 
@@ -475,7 +468,8 @@ def portrait_of(w, ident, tick):
     awake = ident in c["awake"]
     o = c["awake"].get(ident) or c["dormant"][ident]
     return {**w.head_of(tick), "id": ident, "state": "awake" if awake else "dormant", "cell": o["cell"], "generation": o["generation"],
-            "genome_hash": w.gene(ident), "pigment_nm": o["genome"]["pigment_nm"], "nodes": o["nodes"] if awake else None,
+            "genome_hash": w.gene(ident), "birth_genes": genes_from(w, ident), "pigment_nm": o["genome"]["pigment_nm"],
+            "nodes": o["nodes"] if awake else None,
             "body": body_of(o) if awake else None}
 
 
@@ -488,7 +482,7 @@ def organism_of(w, ident, tick):
             "phenotype": [o["nodes"], 1.0, 0.5, 0.5, 0.3, round(o["expression"][0] - o["expression"][1] + o["expression"][2], 4)],
             "tissue_simplex": [round(x, 4) for x in o["simplex"]], "brain_mse": 0.0125, "patho": None,
             "world_key": w.key, "birth_tick": o["birth"], "genome_hash": w.gene(ident),
-            "own_speed_mm_s": float(f"{1000 * o['own_ms']:.4g}"), "drift_speed_mm_s": float(f"{1000 * o['drift_ms']:.4g}"), "holds_bed": o["anchored"]}
+            "own_speed_mm_s": float(f"{1000 * o['own_ms']:.4g}"), "drift_speed_mm_s": float(f"{1000 * o['drift_ms']:.4g}"), "holds_bed": o["anchored"], "gut_fill": round(o["gut"], 6)}
 
 
 def middle(values):
@@ -503,7 +497,7 @@ def row_at(w, tick):
     return {"row_tick": t, "living": len(c["awake"]), "dormant": len(c["dormant"]), "nodes_median": middle(o["nodes"] for o in c["awake"].values())}
 
 
-def since_of(w, first, last, followed=()):
+def since_of(w, first, last, followed=(), woke={}):
     """What `/api/since` answers for two ticks, the later one a stored copy."""
     c = w.copies[last]
     now = {**c["awake"], **c["dormant"]}
@@ -534,7 +528,8 @@ def since_of(w, first, last, followed=()):
             "then": {"total": len(then), **row_at(w, first)}, "now": {"total": len(now), **row_at(w, last)},
             "survivors": {"left": len(left), "lines": left[:256]},
             "followed": [{**{k: f[k] for k in ("id", "state", "death", "descendants", "line_ended")},
-                          "changed": f["state"] == "dead" and i in then} for i in followed for f in (fate_of(w, i, last),)]}
+                          "changed": f["state"] == "dead" and i in then or i in woke, "woke_between": woke.get(i)}
+                         for i in followed for f in (fate_of(w, i, last),)]}
 
 
 def roots_of(w, base, tick):
@@ -622,6 +617,8 @@ class Log:
 
     def add(self, kind, when, data, tick=None, cell=None, organism=None, name=None, text=None, signed=None, state=None, mine=False):
         seq = len(self.rows) + 1
+        # The secret of a day belongs to no world and to nobody.
+        world_key, author = (None, None) if kind == "lot" else (self.world_key, ME if mine else NOBODY)
         text_hash = None
         value = {"name": name, "signed": signed, "text": text}
         written = any(v is not None for v in value.values())
@@ -629,17 +626,28 @@ class Log:
             salt = blake3(f"salt {seq}".encode())[:32]
             text_hash = blake3(bytes.fromhex(salt) + canonical(value))
             self.words.append({"hash": text_hash, "salt": salt, "value": canonical(value).decode(), "state": state or "shown"})
-        row = {"seq": seq, "utc": when, "kind": kind, "world_key": self.world_key, "tick": tick, "cell": cell, "organism": organism,
-               "body": canonical(data).decode(), "text_hash": text_hash, "author": ME if mine else NOBODY, "prev": self.prev}
+        row = {"seq": seq, "utc": when, "kind": kind, "world_key": world_key, "tick": tick, "cell": cell, "organism": organism,
+               "body": canonical(data).decode(), "text_hash": text_hash, "author": author, "prev": self.prev}
         row["hash"] = blake3(bytes.fromhex(self.prev) + canonical(row))
         shown = written and (state in (None, "shown") or state == "waiting" and mine)
         words = {"state": (state or "shown") if written else "none", **(value if shown else dict.fromkeys(value))}
-        self.entries.append({"seq": seq, "utc": when, "kind": kind, "world_key": self.world_key, "tick": tick, "cell": cell,
+        self.entries.append({"seq": seq, "utc": when, "kind": kind, "world_key": world_key, "tick": tick, "cell": cell,
                              "organism": organism, "mine": mine, "words": words, "text_hash": text_hash, "prev": self.prev,
                              "hash": row["hash"], "data": data})
         self.rows.append(row)
         self.prev = row["hash"]
         return self.entries[-1]
+
+
+def lot(secret, seq, tick, candidates):
+    """The draw of a watch: its value, and the place of the body among the candidates by rising id."""
+    value = int(blake3(f"{secret}|{seq}|{tick}".encode())[:16], 16)
+    return value, value % candidates
+
+
+def request_id(name):
+    """What a browser makes at random for one entry."""
+    return blake3(name.encode())[:32]
 
 
 def refusals():
@@ -672,7 +680,7 @@ SIDE_TESTS = {
 }
 
 
-def swim_test(row, seed, tick, form, profile, commit, world_key=None, this_world=False, way="own_settings"):
+def swim_test(row, seed, tick, form, profile, commit, source, rate=None, world_key=None, this_world=False, way="own_settings"):
     """A stored score in the shape of the contract. `row` is the `swim` part of a score line."""
     now = form == 15 and profile == "v21-r2" and way == "own_settings"
     n, s = row["cohort_size"], row["world_settings"]
@@ -689,11 +697,11 @@ def swim_test(row, seed, tick, form, profile, commit, world_key=None, this_world
             why = {"reason": "older_physics", "text": gone}
     turned = row.get("rotations")
     return {"id": f"{seed}-{tick}-f{form or 'x'}-{way}", "seed": seed, "tick": tick, "world_key": world_key, "this_world": this_world,
-            "engine_commit": commit, "engine_format": form, "profile": profile, "way": way,
+            "engine_commit": commit, "engine_format": form, "profile": profile, "mutation_rate": rate, "way": way,
             "speed_over_drift": speed if n else None, "steering_gain_mm": gain if n else None,
             "directions": {"tested": turned["count"], "positive": turned["positive_taxis_gain"]} if turned and n else None,
             "bodies": n, "group_rule": row["cohort_tier"], "reached_both": bool(n and speed > 3 and gain > 0),
-            "counts_now": now, "not_counted": why, "repeat_of": None, "has_paths": False}
+            "counts_now": now, "not_counted": why, "repeat_of": None, "has_paths": False, "source": source}
 
 
 def question_of(head, tests, here, gates):
@@ -705,7 +713,8 @@ def question_of(head, tests, here, gates):
                              "gates_blake3": gates, "way": "own_settings", "way_changed_on": "2026-12-24"},
             "here": here, "counted": {"worlds": len({t["seed"] for t in counted}), "passed": len({t["seed"] for t in counted if t["reached_both"]}),
                                       "fastest": fastest and fastest["id"]},
-            "earlier_reached_both": len({(t["seed"], t["profile"]) for t in tests if t["reached_both"] and not t["counts_now"]}), "tests": tests}
+            "earlier_reached_both": len({(t["seed"], t["profile"]) for t in tests
+                                         if t["reached_both"] and not t["counts_now"] and t["engine_format"] != 15}), "tests": tests}
 
 
 def main():
@@ -925,7 +934,8 @@ def write(a, fx, table, w, z, engine, started):
         **w.head_of(now), "name": w.name, "kind": "main", "state": "running", "stopped_reason": None, "seed": w.seed, "started_utc": utc(started),
         "record_from_tick": w.origin, "founders": 16, "living": len(awake), "dormant": len(copy["dormant"]), "births": run[now]["births"],
         "deaths": run[now]["deaths"], "vent_cells": 0, "caps": {"living": rust_number("FREE_CAP"), "dormant": rust_number("SPORE_CAP")},
-        "ticks_per_s": round(speed, 2), "copy_every_ticks": COPY_TICKS, "newest_copy_tick": now, "next_copy_tick": now + COPY_TICKS, "log": "open"}
+        "ticks_per_s": round(speed, 2), "copy_every_ticks": COPY_TICKS, "newest_copy_tick": now, "next_copy_tick": now + COPY_TICKS, "log": "open",
+        "record": "open"}
     if settled["founders"] + settled["births"] - settled["deaths"] != settled["living"] + settled["dormant"]:
         raise SystemExit("the counts of the two sources do not fit together")
     both = f"{src} and {src_run}/series.jsonl"
@@ -942,6 +952,7 @@ def write(a, fx, table, w, z, engine, started):
             "nobody is awake and 312 are dormant")
     fx.save("status.nothing_alive", st, {**settled, "living": 0, "dormant": 0, "deaths": settled["births"] + 16}, both, 0, now, "everything has died")
     fx.save("status.log_offline", st, {**settled, "log": "offline"}, both, 0, now, "log")
+    fx.save("status.record_offline", st, {**settled, "record": "offline"}, both, 0, now, "record")
     zc = z.copies[z.head]
     fx.save("status.restarted", st, {
         **settled, **z.head_of(z.head), "seed": z.seed, "started_utc": day + "01:12:40Z", "record_from_tick": 0, "living": len(zc["awake"]),
@@ -1032,9 +1043,10 @@ def write(a, fx, table, w, z, engine, started):
     still = min(i for i in z.copies[COPY_TICKS]["awake"] if i in zc["awake"])
     answer = since_of(z, COPY_TICKS, z.head, (ended_since, parent_since, still))
     fx.save("since.from_zero", si, answer, src_z, 0, z.head)
-    answer = since_of(w, w.origin, now)
+    woken = min(i for i in w.copies[w.origin]["dormant"] if i in w.copies[now]["awake"] and i in w.rows)
+    answer = since_of(w, w.origin, now, (woken,), {woken: [40512, 40576]})
     answer["survivors"]["lines"] = answer["survivors"]["lines"][:64]
-    fx.save("since.continued", si, answer, src, 0, now, "at most 64 lines, to keep the file small; 392 of the 904 deaths are older than the 512 the file holds")
+    fx.save("since.continued", si, answer, src, 0, now, "at most 64 lines, to keep the file small; 392 of the 904 deaths are older than the 512 the file holds; the two ticks of woke_between")
     answer = since_of(w, 40800, now, (carried["id"],))
     answer["survivors"]["lines"] = answer["survivors"]["lines"][:16]
     answer["then"]["dormant"] = round(0.97 * answer["now"]["dormant"])
@@ -1093,9 +1105,9 @@ def answer_counts(rows):
 
 
 def write_people(fx, table, w, src, carried, place, counts, awake):
-    """The people log. No server has one yet, so its entries are made; places, bodies and genes are real."""
+    """The people log. Its entries are made; places, bodies and genes are real."""
     now, key, day = 40960, w.key, "2026-12-25T"
-    made = "the log itself: no server has kept one yet. Bodies, places and genes are from the history file, and the chain of hashes holds"
+    made = "the log itself: nobody wrote this one. Bodies, places and genes are from the history file, and the chain of hashes holds"
     here = {"world": 0, "world_key": key}
     ids = [o["id"] for o in awake]
     path = {}
@@ -1103,29 +1115,48 @@ def write_people(fx, table, w, src, carried, place, counts, awake):
         for p in t["poses"]:
             path.setdefault(p["id"], []).append((t["tick"], p["cell"], p["pos"]))
     whole = {i: v for i, v in path.items() if len(v) == 257 and len({c for _, c, _ in v}) == 1}
-    # The first log number for which the rule draws a body that moved and whose way the history file holds.
+    # A body that moved and whose way the history file holds, and a secret of the day under which the rule draws it.
     moved = {i for i, v in whole.items() if sum(math.dist(a[2], b[2]) for a, b in zip(v, v[1:])) > 0.01}
-    seq = next(n for n in range(12, 20000) if ids[draw(n, now, 0, 0) % len(ids)] in moved)
-    value = draw(seq, now, 0, 0)
-    watched = ids[value % len(ids)]
+    seq, watched = 464, min(moved)
+    secret = next(t for t in (blake3(f"example secret {k}".encode()) for k in range(10 ** 6)) if ids[lot(t, seq, now, len(ids))[1]] == watched)
     o = w.copies[now]["awake"][watched]
 
     log = Log(key)
+    first_lot = {"day_utc": day[:-1], "secret_hash": blake3(secret.encode()), "ended": None}
+    blank = {"opened_seq": None, "answer": None, "from_tick": None, "to_tick": None, "own_mm": None, "water_mm": None, "rose_mm": None, "disagree": None,
+             "late": None, "track": None}
+    undrawn = dict.fromkeys(("candidates", "drawn_in_cell", "secret_seq", "value", "index"))
+
+    def drawing(n, tick, among, cell=None):
+        """What the entry of an opened watch says about its draw."""
+        value, index = lot(secret, n, tick, len(among))
+        return {"candidates": len(among), "drawn_in_cell": cell, "secret_seq": 1, "value": f"{value:016x}", "index": index}
+
+    def draw_of(n, tick, d):
+        """The same in the answer to whoever opened it."""
+        return {"seq": n, "tick": tick, "value": d["value"], "candidates": d["candidates"], "index": d["index"], "cell": d["drawn_in_cell"],
+                "secret_seq": d["secret_seq"], "secret_hash": first_lot["secret_hash"]}
     populated = [c for c in range(CELLS) if counts[c]]
     looked_at = {}
     for n in range(1, seq):
         minute = n * 700 // seq
         when = f"{day}{minute // 60:02d}:{minute % 60:02d}:{60 * (n * 700 % seq) // seq:02d}Z"
-        if n % 29 != 7:
+        if n == 1:
+            log.add("lot", when, first_lot)
+        elif n % 29 != 7:
             c = populated[n * n % len(populated) // 3]
             looked_at.setdefault(c, []).append(when)
             log.add("look", when, {}, now - 8 * (n % 40), c)
         else:
-            log.add("watch", when, {"number": 1 + n // 29, "stage": "opened", "opened_seq": None, "answer": None, "from_tick": None, "to_tick": None,
-                                    "own_mm": None, "water_mm": None, "rose_mm": None, "disagree": False}, now - 8 * (n % 40), populated[n % len(populated)], ids[n % len(ids)])
+            tick = now - 8 * (n % 40)
+            # Some visitors choose the place, and the body is drawn there.
+            chosen = populated[n % len(populated)] if n % 8 == 2 else None
+            among = [i for i in awake if chosen in (None, i["cell"])]
+            d = drawing(n, tick, among, chosen)
+            log.add("watch", when, {"number": 1 + n // 29, "stage": "opened", **blank, **d}, tick, among[d["index"]]["cell"], among[d["index"]]["id"])
     number = 1 + sum(r["kind"] == "watch" for r in log.rows)
-    blank = {"opened_seq": None, "answer": None, "from_tick": None, "to_tick": None, "own_mm": None, "water_mm": None, "rose_mm": None, "disagree": False}
-    log.add("watch", day + "12:01:05Z", {"number": number, "stage": "opened", **blank}, now, o["cell"], watched, mine=True)
+    drawn_now = drawing(seq, now, ids)
+    log.add("watch", day + "12:01:05Z", {"number": number, "stage": "opened", **blank, **drawn_now}, now, o["cell"], watched, mine=True)
     at = [p for _, _, p in whole[watched]]
     body_path = [[round(1000 * (p[k] - at[0][k]), 2) for k in range(3)] for p in at[::4]]
     own = round(8000 * o["own_ms"], 3)
@@ -1133,21 +1164,34 @@ def write_people(fx, table, w, src, carried, place, counts, awake):
     water_path = [[x, y, 0.0] for x, y, _ in body_path]
     carried_mm, rose_mm = round(sum(math.dist(a, b) for a, b in zip(water_path, water_path[1:])), 1), body_path[-1][2]
     seen = {"number": number, "stage": "answered", "opened_seq": seq, "answer": "moved_by_itself", "from_tick": now, "to_tick": now + 256, "own_mm": own,
-            "water_mm": carried_mm, "rose_mm": rose_mm, "disagree": own < 1}
+            "water_mm": carried_mm, "rose_mm": rose_mm, "disagree": own < 1, "late": False, "track": blake3(b"the stored way of the example"), **undrawn}
     answered = log.add("watch", day + "12:01:40Z", seen, now + 256, o["cell"], watched, text="It turned once, slowly.", state="waiting", mine=True)
-    earlier = answer_counts(["water_carried_it"] * 118 + ["did_not_move"] * 61 + ["could_not_tell"] * 20 + ["died"] * 3 + ["not_finished"] * 9)
-    after = {**earlier, "moved_by_itself": 1}
+    # The answers of two days, and of them those whose body was drawn from all that were awake.
+    days = {"2026-12-24": (answer_counts(["water_carried_it"] * 50 + ["did_not_move"] * 20 + ["not_finished"] * 4),
+                           answer_counts(["water_carried_it"] * 44 + ["did_not_move"] * 17 + ["not_finished"] * 3)),
+            "2026-12-25": (answer_counts(["water_carried_it"] * 68 + ["did_not_move"] * 41 + ["could_not_tell"] * 20 + ["died"] * 3 + ["not_finished"] * 5),
+                           answer_counts(["water_carried_it"] * 60 + ["did_not_move"] * 35 + ["could_not_tell"] * 16 + ["died"] * 3 + ["not_finished"] * 4))}
+    earlier, by_lot = ({k: sum(d[part][k] for d in days.values()) for k in answer_counts([])} for part in (0, 1))
+
+    def counted(answer):
+        """The counts with one more answer of this kind."""
+        return {"counts": {**earlier, answer: earlier[answer] + 1}, "counts_by_lot": {**by_lot, answer: by_lot[answer] + 1}}
 
     opened = {"seq": seq, "number": number, **here, "organism": watched, "cell": o["cell"], "watch_ticks": 256, "begin_by_tick": now + 1024,
-              "draw": {"seq": seq, "tick": now, "value": f"{value:016x}", "candidates": len(ids), "index": value % len(ids), "cell": None}}
-    drawn = made + ". The body follows from log number and tick by the rule in the document"
-    fx.save("watch.opened", "POST /api/watches", opened, src, 0, now, drawn, 201, {**here, "cell": None})
+              "begin_from_tick": now, "draw": draw_of(seq, now, drawn_now)}
+    drawn = made + ". The body follows from log number, tick and the secret of the day by the rule in the document"
+    fx.save("watch.opened", "POST /api/watches", opened, src, 0, now, drawn, 201, {"request_id": request_id("a watch"), **here, "cell": None})
     crowd = [i["id"] for i in awake if i["cell"] == place]
-    v2 = draw(seq + 9, now, 0, 0)
-    fx.save("watch.opened_in_place", "POST /api/watches", {
-        **opened, "seq": seq + 9, "number": number + 1, "organism": crowd[v2 % len(crowd)], "cell": place,
-        "draw": {"seq": seq + 9, "tick": now, "value": f"{v2:016x}", "candidates": len(crowd), "index": v2 % len(crowd), "cell": place}},
-        src, 0, now, drawn, 201, {**here, "cell": place})
+    d2 = drawing(seq + 9, now, crowd, place)
+    in_place = {**opened, "seq": seq + 9, "number": number + 1, "organism": crowd[d2["index"]], "cell": place, "begin_from_tick": now + 24,
+                "draw": draw_of(seq + 9, now, d2)}
+    asked = {"request_id": request_id("a watch in one place"), **here, "cell": place}
+    fx.save("watch.opened_in_place", "POST /api/watches", in_place, src, 0, now, drawn, 201, asked)
+    fx.save("watch.opened_again", "POST /api/watches", in_place, src, 0, now, drawn + ". The same request a second time: status 200 and the first answer",
+            200, asked)
+    fx.save("watch.opened_gone", "POST /api/watches", {**opened, "begin_from_tick": None}, src, 0, now,
+            drawn + ". begin_from_tick: the body died or fell dormant between the draw and the first step after it", 201,
+            {"request_id": request_id("a watch of a body that is gone"), **here, "cell": None})
     for k, values in (("world_paused", {}), ("nobody_awake", {"tick": now}), ("limit_watches", {"limit": 40}), ("log_offline", {}), ("log_busy", {}),
                       ("other_origin", {}), ("try_again", {"seconds": 8}), ("not_recorded", {})):
         status, answer = refusal(table, k, **values)
@@ -1157,29 +1201,33 @@ def write_people(fx, table, w, src, carried, place, counts, awake):
     result = {"seq": answered["seq"], "opened_seq": seq, "number": number, "organism": watched, "from_tick": now, "to_tick": now + 256,
               "answer": "moved_by_itself",
               "measured": {"own_mm": own, "water_mm": carried_mm, "rose_mm": rose_mm, "every_ticks": 4, "body_path_mm": body_path, "water_path_mm": water_path},
-              "disagree": own < 1, "counts": after}
+              "disagree": own < 1, "late": False, **counted("moved_by_itself")}
     said = made + ". The way of the body is the recorded one; the way of the water is its level part, because the water itself is not recorded"
     fx.save("watch.answered", answer_at, result, src, 0, now + 256, said, 201,
-            {"answer": "moved_by_itself", "from_tick": now, "to_tick": None, "text": "It turned once, slowly."})
-    calm = {**result, "answer": "water_carried_it", "disagree": False, "counts": {**earlier, "water_carried_it": 119}}
-    fx.save("watch.answered_agree", answer_at, calm, src, 0, now + 256, said, 201, {"answer": "water_carried_it", "from_tick": now, "to_tick": None, "text": ""})
-    died = {**result, "answer": "died", "to_tick": now + 96, "disagree": False, "counts": {**earlier, "died": 4},
+            {"request_id": request_id("its answer"), "answer": "moved_by_itself", "from_tick": now, "to_tick": None, "text": "It turned once, slowly."})
+    calm = {**result, "answer": "water_carried_it", "disagree": False, **counted("water_carried_it")}
+    fx.save("watch.answered_agree", answer_at, calm, src, 0, now + 256, said, 201,
+            {"request_id": request_id("another answer"), "answer": "water_carried_it", "from_tick": now, "to_tick": None, "text": ""})
+    fx.save("watch.answered_late", answer_at, {**calm, "measured": None, "disagree": None, "late": True, "counts": earlier, "counts_by_lot": by_lot},
+            src, 0, now + 256, said + ". It came more than 30 minutes after the watch was opened, so its watch stays among those not finished", 201,
+            {"request_id": request_id("a late answer"), "answer": "water_carried_it", "from_tick": now, "to_tick": None, "text": ""})
+    died = {**result, "answer": "died", "to_tick": now + 96, "disagree": False, **counted("died"),
             "measured": {**result["measured"], "water_mm": round(carried_mm * 24 / 64, 1), "rose_mm": body_path[24][2], "body_path_mm": body_path[:25],
                          "water_path_mm": water_path[:25]}}
-    fx.save("watch.died", answer_at, died, src, 0, now + 96, said + "; the death", 201, {"answer": "died", "from_tick": now, "to_tick": now + 96, "text": ""})
-    fx.save("watch.not_finished", answer_at, {**result, "answer": "not_finished", "to_tick": now + 40, "measured": None, "disagree": False,
-            "counts": {**earlier, "not_finished": 10}}, src, 0, now + 40, said, 201,
-            {"answer": "not_finished", "from_tick": now, "to_tick": now + 40, "text": ""})
+    fx.save("watch.died", answer_at, died, src, 0, now + 96, said + "; the death", 201,
+            {"request_id": request_id("it died"), "answer": "died", "from_tick": now, "to_tick": now + 96, "text": ""})
+    fx.save("watch.not_finished", answer_at, {**result, "answer": "not_finished", "to_tick": now + 40, "measured": None, "disagree": None,
+            **counted("not_finished")}, src, 0, now + 40, said, 201,
+            {"request_id": request_id("a watch that is left"), "answer": "not_finished", "from_tick": now, "to_tick": now + 40, "text": ""})
     for k in ("already_answered", "not_your_watch"):
         status, answer = refusal(table, k)
         fx.save(f"watch.refused_{k}", answer_at, answer, "written by hand", made="all of it", status=status)
     status, answer = refusal(table, "unknown_address")
     fx.save("unknown_address", None, answer, "written by hand", made="all of it", status=status)
-    fx.save("watches.none_moved", "GET /api/watches/{world}", {**w.head_of(now), "counts": earlier, "days": [
-        {"day_utc": "2026-12-24", "counts": answer_counts(["water_carried_it"] * 50 + ["did_not_move"] * 20 + ["not_finished"] * 4)},
-        {"day_utc": "2026-12-25", "counts": answer_counts(["water_carried_it"] * 68 + ["did_not_move"] * 41 + ["could_not_tell"] * 20 + ["died"] * 3
-                                                          + ["not_finished"] * 5)}]}, src, 0, now, made)
-    fx.save("watches.empty", "GET /api/watches/{world}", {**w.head_of(now), "counts": answer_counts([]), "days": []}, src, 0, now, made)
+    fx.save("watches.none_moved", "GET /api/watches/{world}", {**w.head_of(now), "counts": earlier, "counts_by_lot": by_lot, "days": [
+        {"day_utc": d, "counts": all_, "counts_by_lot": lot_} for d, (all_, lot_) in days.items()]}, src, 0, now, made)
+    fx.save("watches.empty", "GET /api/watches/{world}", {**w.head_of(now), "counts": answer_counts([]), "counts_by_lot": answer_counts([]), "days": []},
+            src, 0, now, made)
 
     # ---- looks
     began = log.rows[0]["utc"]
@@ -1200,7 +1248,8 @@ def write_people(fx, table, w, src, carried, place, counts, awake):
     def download(o, number, seq, when, words):
         data = {"format": "genesis specimen 1", "world_key": key, "seed": w.seed, "engine_commit": w.commit, "engine_format": 15, "tick": now,
                 "organism": o["id"], "parent": o["parent"] or None, "second_parent": o["second"] or None, "birth_tick": o["birth"],
-                "generation": o["generation"], "cell": o["cell"], "state": "awake", "genome_hash": w.gene(o["id"]), "genome": o["genome"], "body": body_of(o)}
+                "generation": o["generation"], "cell": o["cell"], "state": "awake", "genome_hash": w.gene(o["id"]), "genes_changed_since_birth": False,
+                "genome": o["genome"], "body": body_of(o)}
         return {**data, "number": number, "seq": seq, "utc": when, "digest": blake3(canonical(data)), "words": words}
     kept_at = len(log.rows) + 1
     words = {"state": "waiting", "name": "Grey fan", "text": f"{carried['nodes']} parts. The water carried it the whole time I looked.", "signed": "J."}
@@ -1212,12 +1261,19 @@ def write_people(fx, table, w, src, carried, place, counts, awake):
     lost = w.copies[w.origin]["awake"][dead["id"]]
     second = {**download(lost, 2, kept_at + 1, day + "12:05:00Z", NO_WORDS), "tick": w.origin}
     log.add("specimen", second["utc"], {"number": 2, "genome_hash": second["genome_hash"], "digest": second["digest"]}, w.origin, lost["cell"], lost["id"])
-    fx.save("keep.kept", "POST /api/specimens", {
-        "seq": kept_at, "number": 1, "world_key": key, "organism": carried["id"], "tick": now, "state": "awake", "genome_hash": full["genome_hash"],
-        "digest": full["digest"], "genes_match": True, "words": words}, src, 0, now, made, 201,
-        {**here, "organism": carried["id"], "name": "Grey fan", "text": words["text"], "signed": "J."})
+    kept = {"seq": kept_at, "number": 1, "world_key": key, "organism": carried["id"], "tick": now, "state": "awake", "genome_hash": full["genome_hash"],
+            "digest": full["digest"], "genes_match": True, "genes_changed_since_birth": False, "birth_genes": genes_from(w, carried["id"]), "words": words}
+    keeping = {"request_id": request_id("a specimen"), **here, "organism": carried["id"], "name": "Grey fan", "text": words["text"], "signed": "J."}
+    fx.save("keep.kept", "POST /api/specimens", kept, src, 0, now, made, 201, keeping)
+    fx.save("keep.genes_changed", "POST /api/specimens", {**kept, "genes_match": False, "genes_changed_since_birth": True}, src, 0, now,
+            made + ". A virus changed its genes after its birth, which the record has: made", 201, keeping)
+    fx.save("keep.genes_unknown", "POST /api/specimens", {**kept, "genes_match": None, "genes_changed_since_birth": True, "birth_genes": "unknown"}, src,
+            0, now, made + ". A virus changed its genes before the first copy of this world: made", 201, keeping)
+    unknown = fate_of(w, carried["id"], now)
+    fx.save("fate.genes_unknown", "GET /api/fate/{world}/{id}", {**unknown, "genome_hash": None, "birth_genes": "unknown"}, src, 0, now,
+            "genome_hash and birth_genes, as for a body whose genes a virus changed before the first copy of this world")
     for k, values in (("died_before_keep", {"tick": dead["tick"]}), ("genes_do_not_match", {}), ("already_kept", {"id": carried["id"], "number": 1}),
-                      ("limit_specimens", {"limit": 20}), ("too_large", {"bytes": 4096}), ("world_restarted", {"date": "25 December 2026"}),
+                      ("limit_specimens", {"limit": 20}), ("deaths_not_recorded", {"from_tick": w.origin}), ("too_large", {"bytes": 4096}), ("world_restarted", {"date": "25 December 2026"}),
                       ("bad_parameter", {"name": "name", "why": "at most 40 characters"})):
         status, answer = refusal(table, k, **values)
         fx.save(f"keep.refused_{k}", "POST /api/specimens", answer, src if k == "died_before_keep" else "written by hand", made="all of it", status=status)
@@ -1269,7 +1325,9 @@ def write_people(fx, table, w, src, carried, place, counts, awake):
     fx.save("entry.one", "GET /api/entry/{seq}", {"entry": waiting}, src, 0, now, made)
     status, answer = refusal(table, "no_such_entry", seq=99999)
     fx.save("entry.refused_unknown", "GET /api/entry/{seq}", answer, "written by hand", made="all of it", status=status)
-    check = {"entries": len(log.rows), "checked_utc": day + "18:41:00Z", "holds": True, "first_bad_seq": None, "newest_hash": log.prev}
+    draws = sum(r["kind"] == "watch" and x["data"]["stage"] == "opened" for r, x in zip(log.rows, log.entries))
+    check = {"entries": len(log.rows), "checked_utc": day + "18:41:00Z", "holds": True, "first_bad_seq": None, "newest_hash": log.prev,
+             "draws": {"checked": 0, "waiting": draws, "lost": 0}}
     fx.save("log_check.holds", "GET /api/log/check", check, src, 0, 98304, made)
     fx.save("log_check.broken", "GET /api/log/check", {**check, "holds": False, "first_bad_seq": seq}, src, 0, 98304, made + ". The fault is made")
     fx.save("log_rows.vector", None, {"first_prev": log.first, "author_key": MY_KEY, "rows": log.rows[:2] + [
@@ -1279,32 +1337,45 @@ def write_people(fx, table, w, src, carried, place, counts, awake):
 
     noted = {"seq": waiting["seq"], "utc": waiting["utc"], "words": waiting["words"]}
     fx.save("note.waiting", "POST /api/notes", noted, src, 0, now, made, 201, {
-        **here, "tick": now, "cell": place, "organism": None, "about_seq": None, "text": waiting["words"]["text"], "signed": ""})
+        "request_id": request_id("a note"), **here, "tick": now, "cell": place, "organism": None, "about_seq": None, "text": waiting["words"]["text"], "signed": ""})
     status, answer = refusal(table, "limit_notes", limit=20)
     fx.save("note.refused_limit", "POST /api/notes", answer, "written by hand", made="all of it", status=status)
     fx.save("mine.export", "GET /api/mine", {"exported_utc": day + "19:00:00Z", "entries": [x for x in log.entries if x["mine"]]}, src, 0, now, made)
-    fx.save("mine.deleted_words", "POST /api/mine/delete_words", {"deleted": 3}, "written by hand", made="all of it")
+    fx.save("mine.deleted_words", "POST /api/mine/delete_words", {"deleted": 3, "cleared": True}, "written by hand", made="all of it")
+    fx.save("mine.deleted_words_later", "POST /api/mine/delete_words", {"deleted": 3, "cleared": False}, "written by hand", made="all of it")
     fx.save("owner.waiting", "GET /api/owner/waiting", {"total": 3, "items": [
-        {"seq": x["seq"], "utc": x["utc"], "kind": x["kind"], "words": x["words"]} for x in newest if x["words"]["state"] == "waiting"], "next_before": None},
-        src, 0, now, made)
-    fx.save("owner.shown", "POST /api/owner/words", {"seq": waiting["seq"], "state": "shown"}, "written by hand", made="all of it",
-            request={"seq": waiting["seq"], "action": "show"})
+        {"seq": x["seq"], "utc": x["utc"], "kind": x["kind"], "words": x["words"]} for x in newest if x["words"]["state"] == "waiting"], "next_before": None,
+        "log": {"entries": len(log.rows), "newest_hash": log.prev}}, src, 0, now, made)
+    for state, action, cleared in (("shown", "show", None), ("deleted", "delete", True)):
+        fx.save(f"owner.{state}", "POST /api/owner/words", {"seq": waiting["seq"], "state": state, "cleared": cleared}, "written by hand", made="all of it",
+                request={"seq": waiting["seq"], "action": action})
     status, answer = refusal(table, "owner_only")
     fx.save("owner.refused", "POST /api/owner/words", answer, "written by hand", made="all of it", status=status)
+
+    # ---- the next day: the secret of the first one is out
+    log.add("lot", "2026-12-26T00:00:07Z", {"day_utc": "2026-12-26", "secret_hash": blake3(blake3(b"the secret of the next day").encode()),
+                                            "ended": {"seq": 1, "day_utc": day[:-1], "secret": secret}})
+    fx.save("log.lots", lg, {"log_began_utc": began, "total": len(log.rows), "entries": [x for x in log.entries[::-1] if x["kind"] == "lot"], "look_days": ld,
+            "next_before": None}, src, 0, 98304, made)
+    fx.save("log_check.next_day", "GET /api/log/check", {**check, "entries": len(log.rows), "checked_utc": "2026-12-26T00:01:00Z", "newest_hash": log.prev,
+            "draws": {"checked": draws, "waiting": 0, "lost": 0}}, src, 0, 98304, made)
 
 
 def write_question(a, fx, table, w, z, src, src_z, src_run):
     gates = blake3((ROOT / "verification/gates.toml").read_bytes())
     other_key = blake3(b"seed 21 example")[:16]
 
-    def of_run(path, key, this_world):
+    def of_run(path, key, this_world, until):
+        """The tests up to a fixed tick, so that a run that goes on does not change the examples."""
         run = json.loads((pathlib.Path(path) / "run.json").read_text())
         return [swim_test(r, run["identity"]["seed"], r["tick"], (run["source"] or {}).get("format_version", 15), run["start_physics"]["profile"],
-                          run["sessions"][0]["engine"]["build_commit"], key, this_world)
-                for r in lines_of(pathlib.Path(path) / "scores.jsonl") if r["tick"] <= 120000]
-    tests = of_run(a.run, w.key, True) + of_run(a.run_from_zero, other_key, False)
+                          run["sessions"][0]["engine"]["build_commit"], f"{pathlib.Path(path).name}/scores.jsonl",
+                          run["start_physics"]["switches"]["mutation_rate"], key, this_world)
+                for r in lines_of(pathlib.Path(path) / "scores.jsonl") if r["tick"] <= until]
+    tests = of_run(a.run, w.key, True, 100000) + of_run(a.run_from_zero, other_key, False, 120000)
     for r in json.loads(pathlib.Path(a.scores).read_text())["worlds"]:
-        tests.append(swim_test(r["swim"], r["seed"], r["tick"], r["format_version"], r["physics"]["profile"], None))
+        tests.append(swim_test(r["swim"], r["seed"], r["tick"], r["format_version"], r["physics"]["profile"], None,
+                               f"{'/'.join(pathlib.Path(a.scores).parts[-2:])}, {r['file']}", r["physics"]["switches"].get("mutation_rate")))
     # Four older worlds in which a side test, and never the main one, reached both numbers.
     for step, seed in (("1m", 20261126), ("1m", 20261128), ("1n", 20261127), ("1o", 20261126)):
         pilot = json.loads((ROOT / f"scratch/ckpts_step{step}/pilot_{seed}_200000.json").read_text())
@@ -1313,7 +1384,10 @@ def write_question(a, fx, table, w, z, src, src_z, src_run):
             if way in SIDE_TESTS and not (row["v_ratio"] > 3 and row["taxis_gain"] > 0):
                 continue
             tests.append(swim_test({"cohort_size": row.get("count", pilot["top32"]["n_tested"]), "cohort_tier": None, "world_settings": row}, seed,
-                                   200000, None, f"development step {step}", None, way=way))
+                                   200000, None, f"development step {step}", None, f"scratch/ckpts_step{step}/pilot_{seed}_200000.json", way=way))
+    # A world whose genes change faster: the present settings but one, so a variant and no counted world.
+    collected = lines_of(ROOT / "artifacts/swim_scores.jsonl")
+    tests += [{**t, "this_world": False, "reached_both": False, "counts_now": False} for t in collected if t["way"] == "variant_mutation_rate" and t["tick"] in (80000, 160000)]
     seen, unique = set(), []
     for t in tests:
         if t["id"] in seen:
@@ -1321,7 +1395,7 @@ def write_question(a, fx, table, w, z, src, src_z, src_run):
         seen.add(t["id"])
         unique.append(t)
     qu = "GET /api/question/{world}"
-    source = f"{src_run}/scores.jsonl, {short(a.run_from_zero)}/scores.jsonl, {short(a.scores)}, scratch/ckpts_step1m, 1n and 1o"
+    source = f"{src_run}/scores.jsonl, {short(a.run_from_zero)}/scores.jsonl, {short(a.scores)}, scratch/ckpts_step1m, 1n and 1o, artifacts/swim_scores.jsonl"
     old = "next_test_tick and every_ticks. For the rows of scratch/ckpts_*, whose files name neither: the words in profile and way"
     newest = max((t for t in tests if t["this_world"]), key=lambda t: t["tick"])
     tested = question_of(w.head_of(100352), unique, {"state": "tested", "newest_test": newest["id"], "next_test_tick": 114688, "every_ticks": 16384}, gates)
@@ -1330,12 +1404,16 @@ def write_question(a, fx, table, w, z, src, src_z, src_run):
     fx.save("question.not_tested_yet", qu, question_of(z.head_of(z.head), others, {
         "state": "not_tested_yet", "newest_test": None, "next_test_tick": 16384, "every_ticks": 16384}, gates), source, 0, z.head, old)
     empty = next(r for r in json.loads(pathlib.Path(a.scores_empty).read_text())["worlds"] if r.get("swim", {}).get("cohort_size") == 0)
-    nobody = swim_test(empty["swim"], empty["seed"], empty["tick"], empty["format_version"], "v21-r2", None, z.key, True)
+    nobody = swim_test(empty["swim"], empty["seed"], empty["tick"], empty["format_version"], "v21-r2", None,
+                       f"{'/'.join(pathlib.Path(a.scores_empty).parts[-2:])}, {empty['file']}", empty["physics"]["switches"].get("mutation_rate"), z.key, True)
     fx.save("question.nobody_fits", qu, question_of(z.head_of(z.head), [nobody], {
         "state": "nobody_fits", "newest_test": nobody["id"], "next_test_tick": 16384, "every_ticks": 16384}, gates), short(a.scores_empty), empty["seed"],
         empty["tick"], "world_key, this_world and the profile name")
     fx.save("question.no_tests", qu, question_of(z.head_of(z.head), [], {
         "state": "not_tested_yet", "newest_test": None, "next_test_tick": 16384, "every_ticks": 16384}, gates), "written by hand", made="all of it")
+    fx.save("question.no_tests_here", qu, question_of(z.head_of(z.head), [t for t in others if t["counts_now"]], {
+        "state": "not_tested_yet", "newest_test": None, "next_test_tick": None, "every_ticks": None}, gates), source, 0, z.head,
+        old + ". The server does not test its own world")
     fx.save("question.prepared", qu, question_of({"world": 999, "world_key": blake3(b"prepared example")[:16], "tick": 200000},
             [{**t, "this_world": False} for t in unique if t["counts_now"]], {
         "state": "not_testable", "newest_test": None, "next_test_tick": None, "every_ticks": None}, gates), source, 999, 200000, "world_key")
@@ -1388,7 +1466,8 @@ def write_question(a, fx, table, w, z, src, src_z, src_run):
     fx.save("prediction.sealed", "POST /api/predictions", {
         "seq": 801, "utc": "2026-12-25T16:00:00Z", "measure": "living", "base_tick": base, "base_value": b["population"], "at_tick": at, "direction": "fewer",
         "others": guesses}, f"{src_run}/series.jsonl", 0, now, people, 201,
-        {"world": 0, "world_key": w.key, "measure": "living", "at_tick": at, "direction": "fewer", "text": "They have been going down.", "signed": ""})
+        {"request_id": request_id("a prediction"), "world": 0, "world_key": w.key, "measure": "living", "at_tick": at, "direction": "fewer",
+         "text": "They have been going down.", "signed": ""})
     for k, v in (("already_sealed", {}), ("sealing_closed", {"at_tick": at}), ("limit_predictions", {"limit": 10})):
         status, answer = refusal(table, k, **v)
         fx.save(f"prediction.refused_{k}", "POST /api/predictions", answer, "written by hand", made="all of it", status=status)
@@ -1419,7 +1498,7 @@ def write_experiments(fx, table, w, src_run, src_far, run, far):
     fx.save("plans.all_states", "GET /api/plans/{world}", {"total": 9, "items": states, "next_before": 640}, hand, 0, now, "all of it")
     fx.save("plans.empty", "GET /api/plans/{world}", {"total": 0, "items": [], "next_before": None}, hand, 0, now, "all of it")
     fx.save("plan.queued", "POST /api/plans", {"plan": plan}, hand, 0, now, "all of it", 201, {
-        "world": 0, "world_key": w.key, "change": "great_eruption", "from_tick": start, "run_ticks": 16384, "measure": "living", "direction": "fewer", "dice_runs": 3})
+        "request_id": request_id("a plan"), "world": 0, "world_key": w.key, "change": "great_eruption", "from_tick": start, "run_ticks": 16384, "measure": "living", "direction": "fewer", "dice_runs": 3})
     fx.save("plan.running", "GET /api/plan/{seq}", {"plan": states[4]}, hand, 0, now, "all of it")
     for k, v in (("main_world_touched", {"tick": 41216}), ("queue_full", {"limit": 8}), ("limit_plans", {"limit": 2})):
         status, answer = refusal(table, k, **v)

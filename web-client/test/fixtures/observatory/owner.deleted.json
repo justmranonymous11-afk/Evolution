@@ -1,0 +1,2 @@
+{"_fixture":{"address":"POST /api/owner/words","status":200,"source":"written by hand","world":null,"tick":null,"made":"all of it","request":{"seq":468,"action":"delete"}},
+"answer":{"seq":468,"state":"deleted","cleared":true}}

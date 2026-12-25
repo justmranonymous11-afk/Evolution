@@ -3,7 +3,7 @@
  * remembers between two visits. No name and no account exist; what is remembered never leaves here
  * except as the questions a sheet asks.
  */
-import { type Address, type Answer, type Check, type Entry, pathOf, REQUESTS, type Request, run } from './contract'
+import { type Address, type Answer, type Check, type Entry, pathOf, REQUESTS, type Request, run, STORED_ONCE } from './contract'
 import { ask, type Fetch, type Got, type Headers, Records } from './records'
 
 export interface Store {
@@ -55,7 +55,12 @@ export function keyOf(store: Store): string {
 }
 
 type Post = Extract<Address, `POST ${string}`>
-type Body<A extends Post> = A extends keyof typeof REQUESTS ? Request<A> : null
+type Whole<A extends Post> = A extends keyof typeof REQUESTS ? Request<A> : null
+/** Without a `request_id` one is made for this one time. Whoever may have to send it again brings one from `newRequest`. */
+type Body<A extends Post> = Whole<A> extends { request_id: string } ? Omit<Whole<A>, 'request_id'> & { request_id?: string } : Whole<A>
+
+/** For one entry that a person makes. Sent again with the same one it is stored once, and the first answer comes again. */
+export const newRequest = (): string => hexOf(16)
 
 export interface Sent {
   words?: Record<string, string | number>
@@ -84,7 +89,8 @@ export class People {
   }
 
   /** What was read before is asked for again after every entry that this browser adds. */
-  async send<A extends Post>(address: A, body: Body<A>, { words, keepalive = false }: Sent = {}): Promise<Got<Answer<A>>> {
+  async send<A extends Post>(address: A, asked: Body<A>, { words, keepalive = false }: Sent = {}): Promise<Got<Answer<A>>> {
+    const body = STORED_ONCE.some((a) => a === address) ? { request_id: newRequest(), ...asked } : asked
     if (address in REQUESTS) {
       const checked = run(REQUESTS[address as keyof typeof REQUESTS] as Check<unknown>, body)
       if (!checked.ok) throw new Error(`${address}: ${checked.reason}`)

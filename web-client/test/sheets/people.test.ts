@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { keyOf, Marks, MOST_MARKED, People, SAME_VISIT_MS, type Store, storeOf, tidy, Visits } from '../../src/net/people'
+import { keyOf, Marks, MOST_MARKED, newRequest, People, SAME_VISIT_MS, type Store, storeOf, tidy, Visits } from '../../src/net/people'
 import type { Fetch } from '../../src/net/records'
 import { type Entry, REFUSALS } from '../../src/net/contract'
 import { UNSURE, whyNotStored } from '../../src/sheets/states'
@@ -49,7 +49,7 @@ describe('what is sent', () => {
     expect(got.state).toBe('answered')
     const headers = new Headers(s.asked[0].options.headers)
     expect(headers.get('X-Genesis-Key')).toBe(store.all.get('genesis.key'))
-    expect(JSON.parse(String(s.asked[0].options.body))).toEqual(note)
+    expect(JSON.parse(String(s.asked[0].options.body))).toEqual({ ...note, request_id: expect.stringMatching(/^[0-9a-f]{32}$/) })
     const m = server(mine.answer)
     const q = new People({ store, fetch: m.fetch, base: 'http://here/' })
     await q.records.get('GET /api/mine')
@@ -59,6 +59,23 @@ describe('what is sent', () => {
     q.records.forget()
     await q.records.get('GET /api/mine')
     expect(m.asked).toHaveLength(2)
+  })
+
+  it('has an id of its own for each entry, and the same one when it is sent again', async () => {
+    const s = server(waiting.answer)
+    const p = new People({ store: memory(), fetch: s.fetch, base: 'http://here/' })
+    const id = newRequest()
+    await p.send('POST /api/notes', { ...note, request_id: id })
+    await p.send('POST /api/notes', { ...note, request_id: id })
+    await p.send('POST /api/notes', note)
+    await p.send('POST /api/notes', note)
+    await p.send('POST /api/looks', { world: 0, world_key: HERE, visit: '0123456789abcdef', cell: 1 }).catch(() => null)
+    const ids = s.asked.map((a) => (JSON.parse(String(a.options.body)) as { request_id?: string }).request_id)
+    expect(ids.slice(0, 2)).toEqual([id, id])
+    expect(new Set(ids.slice(0, 4)).size).toBe(3)
+    // Nothing ties a look to a person.
+    expect(ids).toHaveLength(5)
+    expect(ids[4]).toBeUndefined()
   })
 
   it('gives the words of a refusal', async () => {

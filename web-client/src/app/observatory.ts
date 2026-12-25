@@ -14,7 +14,7 @@ import { adaptV2 } from '../model/adapter_v2'
 import type { Creature, LifeState, WorldScale } from '../model/types'
 import { nodesAt, placeBody, WorldModel } from '../model/world'
 import { NotFound, organism, type Status } from '../net/api'
-import { type Census, type CellCensus, heightAboveBed, rankScenes, takeCensus } from '../net/census'
+import { type Census, type CellCensus, heightAboveBed, lowestPoint, rankScenes, takeCensus } from '../net/census'
 import { WorldClock } from '../net/clock'
 import { PacketStream, type StreamRequest } from '../net/stream'
 import type { Placed } from '../render/creatures'
@@ -1058,10 +1058,8 @@ export class Observatory {
     }
     card.show(this.world.id, c, planet.newest.starK, life.newest?.tick ?? null)
     const bed = surface.cellElevation(c.cell)
-    let lowest = Infinity
-    for (let i = 0; i < c.nodes.length; i += 4) lowest = Math.min(lowest, c.nodes[i + 2] - c.nodes[i + 3])
     const tick = life.newest?.tick ?? 0
-    card.update(c, { depthM: this.seaLevel() - c.nodes[2], aboveBedM: lowest - bed, risesMmS: this.rise(tick, c.nodes[2]), tick })
+    card.update(c, { depthM: this.seaLevel() - c.nodes[2], aboveBedM: lowestPoint(c.nodes) - bed, risesMmS: this.rise(tick, c.nodes[2]), tick })
     this.say(id, card.gone)
   }
 

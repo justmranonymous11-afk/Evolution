@@ -1,6 +1,6 @@
 /** Keep (plan, section 7.1): one body is copied into the collection. It changes nothing in the world. */
 import { make } from '../hud/dom'
-import { type Answer, type Entry, fill, NAME_MAX, REFUSALS, WORDS_MAX } from '../net/contract'
+import { type Answer, type Entry, fill, geneWords, NAME_MAX, REFUSALS, WORDS_MAX } from '../net/contract'
 import { type Marks, marks, type People, people, tidy } from '../net/people'
 import { type Got, type Records, records } from '../net/records'
 import type { Sheet, SheetName, Stop, WorldRef } from './host'
@@ -136,11 +136,7 @@ export function keepSheet(has: (sheet: SheetName) => boolean, log: People = peop
       const done = (k: Kept): void => {
         begun = 'done'
         written = null
-        if (!k.genes_match) {
-          end(REFUSALS.genes_do_not_match.text, true)
-          return
-        }
-        const first = make('p', { class: 'lead', tabindex: '-1' }, `Specimen ${n(k.number)}. Genes checked against its birth record.`)
+        const first = make('p', { class: 'lead', tabindex: '-1' }, `Specimen ${n(k.number)}. ${geneWords(k)}`)
         const words = personWords(k.words)
         place.replaceChildren(first,
           make('p', { class: 'quiet' }, ...sentence('It was kept at tick {t}, as entry {seq} of the log.', { t: figure('tick', n(k.tick), k.tick), seq: n(k.seq) }),
