@@ -477,23 +477,29 @@ async function mouse() {
     await fingers('touchEnd', 0)
   })
 
-  // Click on a body.
-  await run('app.visit(arg, true)', spot.cell)
-  await settle()
-  const who = await run(`const w = app.canvas.clientWidth, h = app.canvas.clientHeight
-    return app.renderer.creatures.placed.filter((p) => p.mesh).map((p) => ({ id: String(p.creature.id), s: app.screenOf(p.centre), px: p.pixels }))
-      .filter((p) => p.s && p.s.x > 260 && p.s.x < w - 40 && p.s.y > 40 && p.s.y < h - 140).sort((a, b) => b.px - a.px)[0] ?? null`)
-  if (!who) throw new Error('no body in the picture')
-  await page.mouse.click(who.s.x, who.s.y)
-  await settle()
-  const chosen = await view()
-  const card = await page.locator('#card').innerText()
-  const named = chosen.selected !== null && card.includes(`Organism ${Number(chosen.selected).toLocaleString('en')}`)
+  // Click on a body. The world goes on: one that falls dormant on the way there leaves nothing to look at, so another is taken.
+  let chosen, body
+  for (let i = 0; i < 4 && !body; i++) {
+    if (i > 0) await run('app.deselect()')
+    await run('app.visit(arg, true)', spot.cell)
+    await settle()
+    const who = await run(`const w = app.canvas.clientWidth, h = app.canvas.clientHeight
+      return app.renderer.creatures.placed.filter((p) => p.mesh).map((p) => ({ id: String(p.creature.id), s: app.screenOf(p.centre), px: p.pixels }))
+        .filter((p) => p.s && p.s.x > 260 && p.s.x < w - 40 && p.s.y > 40 && p.s.y < h - 140).sort((a, b) => b.px - a.px)[0] ?? null`)
+    if (!who) throw new Error('no body in the picture')
+    await page.mouse.click(who.s.x, who.s.y)
+    await settle()
+    chosen = await view()
+    body = await run(`const { selected } = app, gone = selected !== null && app.gone(selected), centre = selected === null ? null : app.centreOf(selected)
+      return gone ? null : { x: centre && app.screenOf(centre).x + 0, shown: selected !== null && app.shows(selected), card: document.getElementById('card').innerText,
+        edge: document.getElementById('card').getBoundingClientRect().left }`)
+    if (!body) console.log(`     organism ${chosen.selected} is not awake any more, another one`)
+  }
+  if (!body) throw new Error('four bodies were gone before the camera was there')
+  const named = chosen.selected !== null && body.card.includes(`Organism ${Number(chosen.selected).toLocaleString('en')}`)
   check('click selects a body', named, `organism ${chosen.selected}`)
-  check('and flies to it', chosen.distance < 0.5 && await run('return app.shows(app.selected)'), `${(100 * chosen.distance).toFixed(0)} cm away`)
-  const body = await run('const s = app.screenOf(app.centreOf(app.selected)); return s.x + 0')
-  const edge = await run('return document.getElementById("card").getBoundingClientRect().left')
-  check('the card does not cover it', body < edge - 40, `body at ${body.toFixed(0)} px, card from ${edge.toFixed(0)} px`)
+  check('and flies to it', chosen.distance < 0.5 && body.shown, `${(100 * chosen.distance).toFixed(0)} cm away`)
+  check('the card does not cover it', body.x !== null && body.x < body.edge - 40, `body at ${body.x?.toFixed(0)} px, card from ${body.edge.toFixed(0)} px`)
 
   // The card stays with its body: in the picture, or the words that say what became of it.
   const states = []
