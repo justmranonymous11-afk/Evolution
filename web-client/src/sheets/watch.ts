@@ -339,7 +339,7 @@ class WatchView {
   private async travel(): Promise<void> {
     const w = this.watched
     if (!w) return
-    this.set('going', this.focused(`On the way to organism ${n(w.id)}.`), make('p', { class: 'quiet' }, 'The watch begins when you are there. It is the body in the middle of the picture.'))
+    this.set('going', this.focused(`On the way to organism ${n(w.id)}.`), make('p', { class: 'quiet' }, 'The watch begins when you are there. It is the body that will have a ring around it.'))
     const arrival = await this.host.go({ to: 'body', id: w.id, cell: w.cell })
     if (this.gone.signal.aborted || this.watched !== w || this.phase !== 'going') return
     if (arrival === 'interrupted') {
@@ -392,7 +392,7 @@ class WatchView {
     this.follow?.()
     this.follow = this.host.picture.follow(w.id)
     this.bar.setAttribute('aria-valuemax', String(w.ticks))
-    this.set('watching', this.focused(`${w.opened ? `Watch ${n(w.opened.number)}` : 'Your watch'}. The body in the middle.`), this.bar, make('p', { class: 'quiet watch-tell' }))
+    this.set('watching', this.focused(`${w.opened ? `Watch ${n(w.opened.number)}` : 'Your watch'}. The body in the ring.`), this.bar, make('p', { class: 'quiet watch-tell' }))
     this.spoken.textContent = 'The watch has begun.'
     this.tell()
     this.pass(this.host.picture.tick.value)
@@ -444,7 +444,7 @@ class WatchView {
             return
           }
           // A body that fell dormant is still a body: the watch goes on, and the empty picture needs a reason.
-          const lost = got.state === 'answered' && got.value.state !== 'awake' ? fateWords(got.value).join(' ') : fill(REFUSALS.not_awake.text, { id: w.id })
+          const lost = got.state === 'answered' && got.value.state !== 'awake' ? fateWords(got.value).join(' ').replace(/^It /, 'The body of this watch ') : fill(REFUSALS.not_awake.text, { id: w.id })
           if (w.lost !== lost) this.spoken.textContent = lost
           w.lost = lost
         } catch {
@@ -484,7 +484,8 @@ class WatchView {
       return b
     }))
     const asked = make('p', { class: 'lead', tabindex: '-1' }, ASKED)
-    this.set('question', asked, choices, rest)
+    // Others may lie in the picture where it was.
+    this.set('question', ...(w.lost === null ? [] : [make('p', { class: 'quiet' }, w.lost)]), asked, choices, rest)
     asked.focus({ preventScroll: true })
   }
 

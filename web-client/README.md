@@ -28,7 +28,8 @@ move is five stills of 1.6 seconds. When the body dies while a person is with it
 offers "Go to another body": the next body by the same rule.
 
 Every sentence has a source (`src/app/words.ts`, `src/app/opening.ts`), stands alone on the screen and
-names what it speaks of: the button and a sentence can be read in any order. When the source has not
+names what it speaks of: the button and a sentence can be read in any order. Other bodies may lie beside
+the one that is meant, so that one has a ring, here as in a watch. When the source has not
 answered at the time of the sentence, the sentence is left out, and nothing takes its place. A server
 without `/api/status`, `/api/looks` or `/api/line` therefore gives a shorter minute, not a wrong one.
 Browsers driven by a program skip it unless `opening=1` is given; so does a prepared world.
@@ -90,12 +91,15 @@ works the page with a real mouse and with touch (drag, wheel and pinch from the 
 the hand held still, click on an organism, on a place and on land, the switches) and with the keyboard
 alone (every control has a name, a ring and 24 px, focus goes into a sheet and comes back), and looks for
 blocks that cover each other at 1280x720, 1920x1080, 3840x2160 and with text at 200 %.
+Two parts are about the server: `old` answers 404 at every address of the observatory, and `lost` lets
+the server store what a person writes and drops the first answer to each (it leaves a specimen, a note and a watch in the log).
 `--parts opening,keys` runs some of it, `--plain` spares a slow machine the fine texture, `--out` leaves
 pictures. Some parts answer addresses from `test/fixtures`; they test the page and show no world.
 
 `visit` makes one whole visit with mouse and keyboard, as a person who has never been here: the first minute,
 the way down, the card, the line, a watch, keeping, the question, the log, how a number was measured, and
-coming back a day later. It prints every sentence it reads and leaves numbered pictures and `list.txt`. Nothing is intercepted,
+coming back a day later. It holds the clock of the page during the first minute; the speed of the world is then
+the one the server gives. It prints every sentence it reads and leaves numbered pictures and `list.txt`. Nothing is intercepted,
 so with a server that lacks an address it shows what the page does then. With `--examples` such addresses
 are answered from `test/`; the pictures then carry a stamp, and `list.txt` names the addresses under each.
 

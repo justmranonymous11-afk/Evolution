@@ -584,6 +584,7 @@ export class Observatory {
   follow(id: bigint): Stop {
     this.nav?.follow(() => this.centreOf(id))
     this.followed = id
+    this.meant = id
     this.wake()
     return () => {
       if (this.followed !== id) return
@@ -595,6 +596,8 @@ export class Observatory {
   select(id: bigint, atOnce = false): boolean {
     const c = this.find(id)
     if (!c) return false
+    // From here on the card says which body is meant.
+    this.meant = null
     if (this.selected !== id) {
       this.heights = []
       this.selected = id
@@ -1086,7 +1089,8 @@ export class Observatory {
   private mark(view: View): void {
     const h = this.canvas.clientHeight
     const { selected, meant, frame } = this
-    const id = selected === null ? (meant === this.followed ? meant : null) : this.hud.card.gone ? null : selected
+    const spoken = meant !== null && meant === this.followed
+    const id = spoken ? meant : this.hud.card.gone ? null : selected
     const point = id === null ? null : this.centreOf(id)
     const c = id === null ? null : this.find(id)
     if (!point || !c || !frame || this.stage) {
@@ -1098,6 +1102,6 @@ export class Observatory {
       this.hud.setMark(null, h)
       return
     }
-    this.hud.setMark({ x: s.x, y: s.y, radius: bodyLength(c.nodes) / 2 / metresPerPixel(s.depth, h) }, h)
+    this.hud.setMark({ x: s.x, y: s.y, radius: bodyLength(c.nodes) / 2 / metresPerPixel(s.depth, h) }, h, spoken)
   }
 }

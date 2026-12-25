@@ -946,6 +946,12 @@ async function lostAnswers() {
   await page.getByRole('button', { name: 'Retry' }).click()
   await page.waitForSelector('.watch[data-phase="watching"], .watch[data-phase="question"]')
   await twice('the opening of a watch', '/api/watches', before, 1)
+  if (await page.locator('.watch[data-phase="watching"]').count()) {
+    await drawn(2)
+    const ring = await run(`const c = document.querySelector('#marks circle'), s = app.followed !== null && app.shows(app.followed) ? app.screenOf(app.centreOf(app.followed)) : null
+      return { shown: s !== null, off: s && c ? Math.hypot(c.cx.baseVal.value - s.x, c.cy.baseVal.value - s.y) : null }`)
+    check('the watched body has a ring, among others that may lie beside it', !ring.shown || (ring.off !== null && ring.off < 12), JSON.stringify(ring))
+  }
   await page.waitForSelector('.watch[data-phase="question"], .watch[data-phase="done"]')
   await page.keyboard.press('3')
   await page.getByRole('button', { name: 'Put it in the log' }).click()

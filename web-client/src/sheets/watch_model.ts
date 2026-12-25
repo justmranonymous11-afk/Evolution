@@ -47,7 +47,7 @@ export function heightWords(rose_mm: number): string | null {
 export const MEASURED = 'While pushing, it moved {own} mm against the water. The water carried it {water} mm.'
 export const DISAGREE = 'You and the instrument disagree. Both are in the log.'
 
-export const COUNT = 'Watch {number} is in the log. In {moved} of {all} a person saw a body move by itself.'
+export const COUNT = 'Watch {number} is in the log. In {moved} of {all} watches a person saw a body move by itself.'
 
 /**
  * 95 % limit in 100 bodies, only when nobody saw one and at least 30 watches tell. `lot` are the counts of

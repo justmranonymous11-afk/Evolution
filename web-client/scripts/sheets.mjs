@@ -204,7 +204,7 @@ const parts = {
     await page.keyboard.press('Enter')
     await waitFor('.line-words', '87,891')
     await press('End')
-    check('the record is cut, and there were more', /^The record of this world starts at tick 40,000\. 14 steps back are recorded\. There were more: it is generation [\d,]+\.$/.test(await said()), await said())
+    check('the record is cut, and there were more', /^The record of this world starts at tick 40,000\. 14 steps back are recorded\. There were more: organism [\d,]+ is generation [\d,]+\.$/.test(await said()), await said())
     await shot('line_cut_end')
     // A number on the sheet opens its method on top, and gives the sheet back as it was.
     await page.evaluate(() => document.querySelector('.line-words button[data-figure="line_steps"]').focus())
@@ -561,11 +561,14 @@ const parts = {
     await shot('watch_died_done')
     check('died is the answer', (await sent('api/watch/'))[0]?.body.answer === 'died')
 
-    await begin('watch-dormant', 8)
+    await begin('watch-dormant', 16)
     await page.keyboard.press('Enter')
-    await waitFor('.watch-tell', 'It is dormant. It has the same number and may wake.')
+    await waitFor('.watch-tell', 'The body of this watch is dormant. It has the same number and may wake.')
     check('an empty picture has a reason, and the watch goes on', await page.locator('.watch[data-phase="watching"]').count() === 1)
     await shot('watch_dormant')
+    await page.waitForSelector('.watch[data-phase="question"]')
+    await has('The body of this watch is dormant.', 'the question says which body is meant when it is not in the picture any more')
+    await shot('watch_dormant_question')
 
     await openSheet('case=watch-paused&speed=0', 'watch', 'Look')
     await waitFor('.sheet-body', 'The world is paused, so there is nothing to watch.')

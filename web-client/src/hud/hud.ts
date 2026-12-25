@@ -133,9 +133,12 @@ export class Hud {
     this.hoverLabel.style.transform = `translate(${Math.round(x + 16)}px, ${Math.round(y + 14)}px)`
   }
 
-  /** Ring around the body that the card or the sentence is about, sized to it; hidden once the body fills the picture. */
-  setMark(mark: { x: number; y: number; radius: number } | null, heightPx: number): void {
-    if (!mark || mark.radius > 0.2 * heightPx) {
+  /**
+   * Ring around the body that the card or the words are about, sized to it. Hidden once the body fills the
+   * picture; `spoken`: the words need it to say which one they mean, so it goes only when it would not fit.
+   */
+  setMark(mark: { x: number; y: number; radius: number } | null, heightPx: number, spoken = false): void {
+    if (!mark || mark.radius > (spoken ? 0.4 : 0.2) * heightPx) {
       if (this.marks.firstChild) this.marks.replaceChildren()
       return
     }

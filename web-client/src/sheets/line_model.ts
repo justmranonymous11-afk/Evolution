@@ -213,7 +213,7 @@ export function endWords(line: Line): string[] {
   if (end.kind === 'vent_cell') return ['This cell formed at a vent at tick {tick}, from chemicals, when nothing else was alive.']
   return [
     'The record of this world starts at tick {tick}.',
-    `{steps} back ${line.steps_back === 1 ? 'is' : 'are'} recorded. There were more: it is generation {generation}.`,
+    `{steps} back ${line.steps_back === 1 ? 'is' : 'are'} recorded. There were more: organism ${n(line.id)} is generation {generation}.`,
   ]
 }
 

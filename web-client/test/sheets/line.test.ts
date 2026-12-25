@@ -87,7 +87,7 @@ describe('what is said', () => {
   it('has the three honest ends', () => {
     expect(endWords(line(founder))[0]).toMatch(/^Organism [\d,]+, tick \{tick\}\. One of \{founders\} single cells placed here by people\.$/)
     expect(endWords(line(founder))[1]).toBe('The line starts here.')
-    expect(endWords(line(record)).join(' ')).toBe('The record of this world starts at tick {tick}. {steps} back are recorded. There were more: it is generation {generation}.')
+    expect(endWords(line(record)).join(' ')).toBe(`The record of this world starts at tick {tick}. {steps} back are recorded. There were more: organism ${line(record).id.toLocaleString('en')} is generation {generation}.`)
     expect(endWords(line(vent))).toEqual(['This cell formed at a vent at tick {tick}, from chemicals, when nothing else was alive.'])
     expect(endWords(line(page1))).toEqual([])
   })

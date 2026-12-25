@@ -23,7 +23,7 @@ describe('the words of a watch', () => {
     expect(diedWords(41056)).toBe('It died while you were watching, at tick 41,056. That is a complete watch.')
     expect(MEASURED).toBe('While pushing, it moved {own} mm against the water. The water carried it {water} mm.')
     expect(DISAGREE).toBe('You and the instrument disagree. Both are in the log.')
-    expect(COUNT).toBe('Watch {number} is in the log. In {moved} of {all} a person saw a body move by itself.')
+    expect(COUNT).toBe('Watch {number} is in the log. In {moved} of {all} watches a person saw a body move by itself.')
     expect(LIMIT).toBe('If people miss nothing, fewer than {limit} in 100 living bodies move visibly by themselves (95 % limit).')
   })
 
