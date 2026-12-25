@@ -1,5 +1,5 @@
 // Throwaway: what does moving earn and cost. Not part of the engine.
-use sim_life::{ActuatorMaskDiag, Organism, PhysicsProfile};
+use sim_life::{local_water_current_3d, ActuatorMaskDiag, EnvCell, Organism, PhysicsProfile};
 use sim_world::World;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
@@ -39,6 +39,8 @@ fn load(path: &str, profile: &str, mods: &str) -> anyhow::Result<World> {
             "modal" => s.use_physical_modal_admission ^= true,
             "rollout" => s.disable_fixed_rollout_candidates ^= true,
             "slew" => s.use_funded_target_slew ^= true,
+            "renew" => s.use_water_renewal ^= true,
+            "lid" => w.life.surface_lid_only_diag = true, // the mixing cure of water renewal without its uptake law
             "nostroke" => w.life.disable_actuator_strokes_diag = true,
             m if m.starts_with("photon=") => w.life.photon_ratio = m[7..].parse()?,
             m if m.starts_with("mut=") => s.mutation_rate = m[4..].parse()?,
@@ -239,14 +241,31 @@ fn shift(path: &str, profile: &str, kind: &str, d: f64, ticks: u64, out: &str) -
     Ok(())
 }
 
+fn high_z(o: &Organism) -> f64 {
+    if o.mechanics.pos.is_empty() { o.position[2] + o.root_r_p_fast() }
+    else { o.mechanics.pos.iter().zip(&o.mechanics.radii).map(|(p, r)| p[2] + r).fold(f64::NEG_INFINITY, f64::max) }
+}
+/// Velocity relative to the water as the water renewal law takes it, at most 5 cm/s.
+fn rel_vel(o: &Organism, e: &EnvCell) -> [f64; 3] {
+    let u = local_water_current_3d(e, o.position[2]);
+    let r: [f64; 3] = std::array::from_fn(|d| o.step_vel_ms[d] - u[d]);
+    let l = len3(r);
+    if !l.is_finite() { [0.0; 3] } else if l > 0.05 { r.map(|x| x * 0.05 / l) } else { r }
+}
+fn len3(v: [f64; 3]) -> f64 { (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt() }
+fn env_ticks(name: &str) -> anyhow::Result<u64> { Ok(std::env::var(name).unwrap_or_else(|_| "0".into()).parse()?) }
+
 /// Free ride: one free body in four is carried through the water at speed v at no cost, the rest is the control.
 /// kind: h (straight, random fixed direction), up, down, food (towards the fullest bed patch of its cell), base.
+/// WARM ticks run untouched before the bodies are chosen, SKIP treated ticks run before anything is counted.
 fn ride(path: &str, profile: &str, kind: &str, v: f64, ticks: u64, out: &str) -> anyhow::Result<()> {
     let mut w = load(path, profile, &std::env::var("MODS").unwrap_or_default())?;
+    for _ in 0..env_ticks("WARM")? { w.step().map_err(anyhow::Error::msg)?; }
+    let skip = env_ticks("SKIP")?;
     w.life.track_ecology_ledger = true;
     w.life.track_stroke_telemetry = true;
     let mus = std::env::var("TREAT").map_or(false, |t| t == "mus"); // muscular bodies only, one in two
-    struct B { tr: bool, c0: usize, len: f64, mus: f64, gut: f64, photo: f64, nodes: usize, fx: u64, ig: u64, ox: u64, z0: f64, bed0: bool, dir: [f64; 2], path: f64, cells: u32, pc: usize, births: u32, denied: u32, last: u64, fxe: u64, ige: u64, oxe: u64, bio0: i64, bio: i64, sen: u64, paid: i64, strokes: u32, act: f64, bed: u32, zs: f64 }
+    struct B { tr: bool, c0: usize, len: f64, mus: f64, gut: f64, photo: f64, nodes: usize, fx: u64, ig: u64, ox: u64, z0: f64, bed0: bool, dir: [f64; 2], path: f64, cells: u32, pc: usize, births: u32, denied: u32, last: u64, fxe: u64, ige: u64, oxe: u64, bio0: i64, bio: i64, sen: u64, paid: i64, strokes: u32, act: f64, bed: u32, zs: f64, surf: u32, anch: u32, mv: [f64; 3], mn: f64, mc: usize, ls: f64, slip: f64 }
     let env: Vec<_> = w.env_buf().to_vec();
     let mut b: BTreeMap<u64, B> = BTreeMap::new();
     for o in &w.life.organisms {
@@ -255,10 +274,18 @@ fn ride(path: &str, profile: &str, kind: &str, v: f64, ticks: u64, out: &str) ->
         let h = splitmix(o.id ^ 0xA11CE); let a = (splitmix(h) as f64 / u64::MAX as f64) * std::f64::consts::TAU;
         let m = o.expr.muscle > 0.02 && o.nodes > 1;
         b.insert(o.id, B { tr: if mus { m && h % 2 == 0 } else { h % 4 == 0 }, c0: o.cell, len: body_len(o), mus: o.expr.muscle, gut: gut(o), photo: o.expr.photo, nodes: o.nodes, fx: o.fixed, ig: o.ingested, ox: o.oxidized + o.fermented,
-            z0: o.position[2] - e.elevation_m, bed0: low_z(o) - e.elevation_m < 1e-5, dir: [a.cos(), a.sin()], path: 0.0, cells: 1, pc: o.cell, births: 0, denied: 0, last: w.tick, fxe: o.fixed, ige: o.ingested, oxe: o.oxidized + o.fermented, bio0: o.biomass, bio: o.biomass, sen: 0, paid: 0, strokes: 0, act: 0.0, bed: 0, zs: 0.0 });
+            z0: o.position[2] - e.elevation_m, bed0: low_z(o) - e.elevation_m < 1e-5, dir: [a.cos(), a.sin()], path: 0.0, cells: 1, pc: o.cell, births: 0, denied: 0, last: w.tick, fxe: o.fixed, ige: o.ingested, oxe: o.oxidized + o.fermented, bio0: o.biomass, bio: o.biomass, sen: 0, paid: 0, strokes: 0, act: 0.0, bed: 0, zs: 0.0, surf: 0, anch: 0, mv: [0.0; 3], mn: 0.0, mc: o.cell, ls: 0.0, slip: 0.0 });
     }
-    let t0 = w.tick;
-    for _ in 0..ticks {
+    let mut t0 = w.tick;
+    for t in 0..skip + ticks {
+        if t == skip && skip > 0 {
+            t0 = w.tick;
+            for r in b.values_mut() {
+                (r.fx, r.ig, r.ox, r.bio0) = (r.fxe, r.ige, r.oxe, r.bio);
+                (r.path, r.births, r.denied, r.paid, r.strokes, r.act, r.bed, r.zs) = (0.0, 0, 0, 0, 0, 0.0, 0, 0.0);
+                (r.surf, r.anch, r.ls, r.slip, r.cells) = (0, 0, 0.0, 0.0, 1);
+            }
+        }
         if kind != "base" {
             let env: Vec<_> = w.env_buf().to_vec();
             let patches = w.life.cell_labile_patches().to_vec();
@@ -302,18 +329,69 @@ fn ride(path: &str, profile: &str, kind: &str, v: f64, ticks: u64, out: &str) ->
         for x in &w.life.last_step_paid_strokes { if let Some(r) = b.get_mut(&x.org_id) { r.paid += x.paid_uj; r.strokes += 1; } }
         for o in &w.life.organisms { if let Some(r) = b.get_mut(&o.id) {
             if o.active_speed_ms.is_finite() { r.act += o.active_speed_ms * DT; }
-            let el = w.env_buf()[o.cell].elevation_m; r.zs += o.position[2] - el; r.bed += u32::from(low_z(o) - el < 1e-5);
+            let e = &w.env_buf()[o.cell]; let el = e.elevation_m;
+            let v = rel_vel(o, e); r.slip += len3(v);
+            if o.cell != r.mc { let k = if len3(v) > 0.0 { len3(r.mv) / len3(v) } else { 0.0 }; if k > 0.0 { r.mv = v.map(|x| x * k); } r.mc = o.cell; }
+            r.mn = (r.mn + 1.0).min(128.0); for d in 0..3 { r.mv[d] += (v[d] - r.mv[d]) / r.mn; }
+            r.ls += len3(r.mv); r.anch += u32::from(o.sessile_anchored); r.surf += u32::from(!o.sessile_anchored && e.sea_level_m - high_z(o) < 1e-4);
+            r.zs += o.position[2] - el; r.bed += u32::from(low_z(o) - el < 1e-5);
             r.last = w.tick; r.fxe = o.fixed; r.ige = o.ingested; r.oxe = o.oxidized + o.fermented; r.bio = o.biomass; r.sen = o.senescence_load_ppm();
             if o.cell != r.pc { r.cells += 1; r.pc = o.cell; }
         } }
     }
     let mut f = std::io::BufWriter::new(std::fs::File::create(out)?);
-    writeln!(f, "id\ttreated\tcell\tlen\tmuscle\tgut\tphoto\tnodes\tz0\tbed0\tpath\tcells\tticks\talive\tfixed\ting\tox\tbirths\tdenied\tbio0\tbio\tsen\tpaid\tstrokes\tact\tbedf\tzm")?;
+    writeln!(f, "id\ttreated\tcell\tlen\tmuscle\tgut\tphoto\tnodes\tz0\tbed0\tpath\tcells\tticks\talive\tfixed\ting\tox\tbirths\tdenied\tbio0\tbio\tsen\tpaid\tstrokes\tact\tbedf\tzm\tsurff\tanchf\tlasting\tslip")?;
     for (id, r) in &b {
+        if r.last < t0 { continue; }
         let n = (r.last - t0).max(1) as f64;
-        writeln!(f, "{id}\t{}\t{}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{}\t{:.4}\t{}\t{:.5}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6e}\t{:.3}\t{:.4}", u8::from(r.tr), r.c0, r.len, r.mus, r.gut, r.photo, r.nodes, r.z0, u8::from(r.bed0), r.path, r.cells,
-            r.last - t0, u8::from(r.last == w.tick), r.fxe - r.fx, r.ige - r.ig, r.oxe - r.ox, r.births, r.denied, r.bio0, r.bio, r.sen, r.paid, r.strokes, r.act, f64::from(r.bed) / n, r.zs / n)?;
+        writeln!(f, "{id}\t{}\t{}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{}\t{:.4}\t{}\t{:.5}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6e}\t{:.3}\t{:.4}\t{:.3}\t{:.3}\t{:.6}\t{:.6}", u8::from(r.tr), r.c0, r.len, r.mus, r.gut, r.photo, r.nodes, r.z0, u8::from(r.bed0), r.path, r.cells,
+            r.last - t0, u8::from(r.last == w.tick), r.fxe - r.fx, r.ige - r.ig, r.oxe - r.ox, r.births, r.denied, r.bio0, r.bio, r.sen, r.paid, r.strokes, r.act, f64::from(r.bed) / n, r.zs / n, f64::from(r.surf) / n, f64::from(r.anch) / n, r.ls / n, r.slip / n)?;
     }
+    Ok(())
+}
+
+/// Does selection keep bodies that travel by their own paid strokes? Untouched world, one line every EVERY ticks.
+/// A traveller paid for a stroke in the last 512 ticks, moves at least 2 mm/s lasting (128 ticks, relative to the
+/// water) and is not in mid-water.
+fn travel(path: &str, profile: &str, ticks: u64, every: u64, out: &str) -> anyhow::Result<()> {
+    let mut w = load(path, profile, &std::env::var("MODS").unwrap_or_default())?;
+    w.life.track_ecology_ledger = true;
+    w.life.track_stroke_telemetry = true;
+    struct T { v: [f64; 3], n: f64, cell: usize, paid: u64 }
+    let mut m: HashMap<u64, T> = HashMap::new();
+    let mut births: HashMap<u64, u32> = HashMap::new();
+    let mut f = std::fs::File::create(out)?;
+    writeln!(f, "tick\tbodies\tbiomass\tfixed\tsurface\tbed\tanchored\tmid\tmuscle_nerve\tpaid512\ttravellers\ttrav_surface\ttrav_bed\ttrav_anchored\ttrav_young\tother_young\teaten")?;
+    let end = w.tick + 512 + ticks;
+    while w.tick < end {
+        w.step().map_err(anyhow::Error::msg)?;
+        let now = w.tick;
+        for x in &w.life.last_step_births { for p in [x.parent_a, x.parent_b] { *births.entry(p).or_default() += 1; } }
+        let mut paid: BTreeSet<u64> = BTreeSet::new();
+        for x in &w.life.last_step_paid_strokes { if x.paid_uj > 0 { paid.insert(x.org_id); } }
+        for o in &w.life.organisms {
+            let v = rel_vel(o, &w.env_buf()[o.cell]);
+            let t = m.entry(o.id).or_insert(T { v: [0.0; 3], n: 0.0, cell: o.cell, paid: 0 });
+            if t.cell != o.cell { if len3(v) > 0.0 { let k = len3(t.v) / len3(v); t.v = v.map(|x| x * k); } t.cell = o.cell; }
+            t.n = (t.n + 1.0).min(128.0); for d in 0..3 { t.v[d] += (v[d] - t.v[d]) / t.n; }
+            if paid.contains(&o.id) { t.paid = now; }
+        }
+        if (end - now) % every != 0 { continue; }
+        let live: BTreeSet<u64> = w.life.organisms.iter().map(|o| o.id).collect();
+        m.retain(|id, _| live.contains(id));
+        let (mut c, mut tc, mut mn, mut ps, mut tr, mut ty, mut oy) = ([0u32; 4], [0u32; 4], 0u32, 0u32, 0u32, 0u32, 0u32);
+        for o in &w.life.organisms {
+            let e = &w.env_buf()[o.cell]; if o.land.is_some() { continue; }
+            let k = if o.sessile_anchored { 2 } else if e.sea_level_m - high_z(o) < 1e-4 { 0 } else if low_z(o) - e.elevation_m < 1e-5 { 1 } else { 3 };
+            let t = &m[&o.id]; let p = t.paid > 0 && now - t.paid < 512; let y = births.get(&o.id).copied().unwrap_or(0);
+            c[k] += 1; mn += u32::from(o.expr.muscle > 0.02 && o.expr.neural > 0.02 && o.nodes > 1); ps += u32::from(p);
+            if p && k != 3 && len3(t.v) >= 0.002 { tr += 1; tc[k] += 1; ty += y; } else { oy += y; }
+        }
+        births.clear();
+        writeln!(f, "{now}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{mn}\t{ps}\t{tr}\t{}\t{}\t{}\t{ty}\t{oy}\t{}", w.life.organisms.len(), w.life.organisms.iter().map(|o| o.biomass).sum::<i64>(),
+            w.life.gross_fixed, c[0], c[1], c[2], c[3], tc[0], tc[1], tc[2], w.life.predation_deaths)?;
+    }
+    std::fs::write(format!("{out}.gnsz"), world_server::history::pack(&w)?.1)?;
     Ok(())
 }
 
@@ -324,6 +402,15 @@ fn main() -> anyhow::Result<()> {
         "cells" => cells(&a[2], &a[3]),
         "ride" => ride(&a[2], &a[3], &a[4], a[5].parse()?, a[6].parse()?, &a[7]),
         "shift" => shift(&a[2], &a[3], &a[4], a[5].parse()?, a[6].parse()?, &a[7]),
+        "travel" => travel(&a[2], &a[3], a[4].parse()?, a[5].parse()?, &a[6]),
+        "hash" => { // the state hash after loading against the one the file was saved with
+            for f in &a[2..] {
+                let u = world_server::history::unpack_with_provenance(&std::fs::read(f)?)?;
+                let h = u.world.hash().map_err(anyhow::Error::msg)?;
+                println!("{f}\tformat {}\ttick {}\t{h}\t{}", u.format_version, u.world.tick, if h == u.source_blake3 { "same" } else { "DIFFERENT" });
+            }
+            Ok(())
+        }
         _ => anyhow::bail!("mode"),
     }
 }

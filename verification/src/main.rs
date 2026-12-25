@@ -53,7 +53,7 @@ enum Mode {
     Mechanisms,
     Ablations,
     SaturationBench {
-        /// Physics profile: v21-base, v21-base-16k or v21-r2.
+        /// Physics profile: v21-base, v21-base-16k, v21-r2 or v21-r3.
         #[arg(long, default_value_t = PRODUCTION_PROFILE)]
         profile: PhysicsProfile,
     },
@@ -67,7 +67,7 @@ enum Mode {
     ViralRefusalBench,
     #[command(name = "profile-8t")]
     Profile8t {
-        /// Physics profile: v21-base, v21-base-16k or v21-r2.
+        /// Physics profile: v21-base, v21-base-16k, v21-r2 or v21-r3.
         #[arg(long, default_value_t = PRODUCTION_PROFILE)]
         profile: PhysicsProfile,
     },
@@ -86,7 +86,7 @@ enum Mode {
     Audit,
     #[command(long_flag = "calibrate-ecology")]
     CalibrateEcology {
-        /// Physics profile: v21-base, v21-base-16k or v21-r2.
+        /// Physics profile: v21-base, v21-base-16k, v21-r2 or v21-r3.
         #[arg(long, default_value_t = PRODUCTION_PROFILE)]
         profile: PhysicsProfile,
     },
@@ -134,7 +134,7 @@ enum Mode {
     },
     /// Fast multi-seed 20k-tick pilot + symmetry/reachability audit (Astra 6.2 & Carbon pre-200k gate).
     PilotTaxis {
-        /// Physics profile: v21-base, v21-base-16k or v21-r2. Explicit switches override it.
+        /// Physics profile: v21-base, v21-base-16k, v21-r2 or v21-r3. Explicit switches override it.
         #[arg(long, default_value_t = PRODUCTION_PROFILE)]
         profile: PhysicsProfile,
         #[arg(long, default_value_t = 20_000)]
@@ -1512,7 +1512,7 @@ impl std::fmt::Display for PairList {
 
 #[derive(Clone, Debug, clap::Args)]
 struct ReplicatesArgs {
-    /// Physics profile: v21-base, v21-base-16k or v21-r2.
+    /// Physics profile: v21-base, v21-base-16k, v21-r2 or v21-r3.
     #[arg(long, default_value_t = PRODUCTION_PROFILE)]
     profile: PhysicsProfile,
     /// Energy level. Defaults to the profile's.
@@ -1722,7 +1722,7 @@ fn merge_replicates(out: &Path, parts: &[PathBuf], ticks: &ReplicateTicks) -> Re
 
 #[derive(Clone, Debug, clap::Args)]
 struct EvolutionArgs {
-    /// Physics profile: v21-base, v21-base-16k or v21-r2.
+    /// Physics profile: v21-base, v21-base-16k, v21-r2 or v21-r3.
     #[arg(long, default_value_t = PRODUCTION_PROFILE)]
     profile: PhysicsProfile,
     /// Ticks between saves of each world, a multiple of 512. A restart repeats at most these.
@@ -3499,13 +3499,16 @@ fn main() -> Result<()> {
                                     let eff_settled_intero = use_settled_interoception
                                         .unwrap_or(w.life.use_settled_interoception);
                                     let eff_disable_sh_slip = disable_sh_linear_slip
-                                        .unwrap_or(w.life.disable_sh_linear_slip);
+                                        .unwrap_or(w.life.disable_sh_linear_slip());
                                     let eff_phys_modal = use_physical_modal_admission
                                         .unwrap_or(w.life.use_physical_modal_admission);
                                     let eff_disable_rollout = disable_fixed_rollout_candidates
                                         .unwrap_or(w.life.disable_fixed_rollout_candidates);
                                     let eff_funded_slew = use_funded_target_slew
                                         .unwrap_or(w.life.use_funded_target_slew);
+                                    // Only an explicit slip switch ends the water renewal of a profile.
+                                    let renewal =
+                                        disable_sh_linear_slip.is_none() && w.life.water_renewal_on();
                                     w.life.set_r2_modes(
                                         eff_settled_intero,
                                         eff_disable_sh_slip,
@@ -3513,6 +3516,7 @@ fn main() -> Result<()> {
                                         eff_disable_rollout,
                                         eff_funded_slew,
                                     );
+                                    w.life.set_water_renewal(renewal);
                                     w.life.track_mutation_stats = true;
                                     w.life.track_stroke_telemetry = true;
                                     w.life.track_ecology_ledger = true;
@@ -3961,8 +3965,11 @@ fn main() -> Result<()> {
                                         );
                                         obj.insert(
                                             "disable_sh_linear_slip".to_string(),
-                                            json!(w.life.disable_sh_linear_slip),
+                                            json!(w.life.disable_sh_linear_slip()),
                                         );
+                                        if w.life.water_renewal_on() {
+                                            obj.insert("use_water_renewal".to_string(), json!(true));
+                                        }
                                         obj.insert(
                                             "use_physical_modal_admission".to_string(),
                                             json!(w.life.use_physical_modal_admission),
@@ -4794,7 +4801,7 @@ fn evaluate_world_taxis_suite(w: &World) -> WorldTaxisSuite {
     let disable_rollout = w.life.disable_fixed_rollout_candidates;
     let funded_slew = w.life.use_funded_target_slew;
     let settled_intero = w.life.use_settled_interoception;
-    let effective_flags = json!({
+    let mut effective_flags = json!({
         "mutation_rate": w.life.mutation_rate,
         "enable_intralocus_recomb": w.life.enable_intralocus_recomb,
         "p2_spatial_eps": w.life.effective_p2_spatial_eps(),
@@ -4809,11 +4816,14 @@ fn evaluate_world_taxis_suite(w: &World) -> WorldTaxisSuite {
         "use_energetic_germination": w.life.use_energetic_germination,
         "use_prepaid_stroke_escrow": prepaid,
         "use_settled_interoception": settled_intero,
-        "disable_sh_linear_slip": w.life.disable_sh_linear_slip,
+        "disable_sh_linear_slip": w.life.disable_sh_linear_slip(),
         "use_physical_modal_admission": w.life.use_physical_modal_admission,
         "disable_fixed_rollout_candidates": disable_rollout,
         "use_funded_target_slew": funded_slew,
     });
+    if w.life.water_renewal_on() {
+        effective_flags["use_water_renewal"] = json!(true);
+    }
     let (cohort_tier, cohort_idx) = sim_life::select_taxis_cohort_indices(orgs);
     let cohort_ids: Vec<u64> = cohort_idx
         .iter()
@@ -5146,7 +5156,7 @@ fn r2_world_audit_json(w: &World) -> Value {
         "r2_flags": {
             "use_prepaid_stroke_escrow": w.life.use_prepaid_stroke_escrow,
             "use_settled_interoception": w.life.use_settled_interoception,
-            "disable_sh_linear_slip": w.life.disable_sh_linear_slip,
+            "disable_sh_linear_slip": w.life.disable_sh_linear_slip(),
             "use_physical_modal_admission": w.life.use_physical_modal_admission,
             "disable_fixed_rollout_candidates": w.life.disable_fixed_rollout_candidates,
             "use_funded_target_slew": w.life.use_funded_target_slew,
@@ -15370,12 +15380,15 @@ fn run_continue_pilot(
     let eff_settled_intero =
         use_settled_interoception.unwrap_or(w.life.use_settled_interoception);
     let eff_disable_sh_slip =
-        disable_sh_linear_slip.unwrap_or(w.life.disable_sh_linear_slip);
+        disable_sh_linear_slip.unwrap_or(w.life.disable_sh_linear_slip());
     let eff_phys_modal =
         use_physical_modal_admission.unwrap_or(w.life.use_physical_modal_admission);
     let eff_disable_rollout =
         disable_fixed_rollout_candidates.unwrap_or(w.life.disable_fixed_rollout_candidates);
     let eff_funded_slew = use_funded_target_slew.unwrap_or(w.life.use_funded_target_slew);
+    // Only an explicit slip switch ends the water renewal the file was saved with.
+    let renewal = (disable_sh_linear_slip.is_none() && w.life.water_renewal_on())
+        .then(|| w.life.sh_transport.clone());
     w.life.set_r2_modes(
         eff_settled_intero,
         eff_disable_sh_slip,
@@ -15383,6 +15396,9 @@ fn run_continue_pilot(
         eff_disable_rollout,
         eff_funded_slew,
     );
+    if let Some(renewal) = renewal {
+        w.life.sh_transport = renewal;
+    }
     let eff_disable_actuators = matches!(eff_actuator_mode, FocalActuatorMode::AllOff);
     w.life.disable_actuator_strokes_diag = eff_disable_actuators;
     w.life.actuator_mask_diag = match eff_actuator_mode {
@@ -16382,8 +16398,11 @@ fn run_continue_pilot(
     );
     out_obj.insert(
         "disable_sh_linear_slip".to_string(),
-        json!(w.life.disable_sh_linear_slip),
+        json!(w.life.disable_sh_linear_slip()),
     );
+    if w.life.water_renewal_on() {
+        out_obj.insert("use_water_renewal".to_string(), json!(true));
+    }
     out_obj.insert(
         "use_physical_modal_admission".to_string(),
         json!(w.life.use_physical_modal_admission),

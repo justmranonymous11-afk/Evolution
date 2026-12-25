@@ -15,6 +15,8 @@ pub mod profile;
 pub use profile::{PhysicsProfile, PhysicsSwitches, PRODUCTION_PROFILE, PROFILE_PHOTON_RATIO};
 pub mod props;
 pub mod reactions;
+pub mod renewal;
+pub use renewal::{RenewalMean, ShTransport};
 pub mod senses;
 pub mod simd2;
 pub(crate) mod simd4;
@@ -44,6 +46,7 @@ use protocol::{
 pub use rayon;
 use rayon::prelude::*;
 use reactions::Reaction;
+use renewal::{aquatic_sh_renewal, newborn_renewal_speed, surface_lid};
 use senses::{
     acoustic_intensity, apply_chromatophores, debit_vocal_atp, electro_dipole_body_frame,
     geomagnetic_world_field, pigment_reflectance, receive_binaural_acoustics, AcousticEmitter,
@@ -7359,6 +7362,23 @@ pub fn visser_vertical_mix_step(
     dt_mix: f64,
     r_unit: f64,
 ) -> f64 {
+    visser_vertical_mix_step_lid(z, z_min, z_max, sea_level_m, shear_speed_ms, dt_mix, r_unit, None)
+}
+
+/// [`visser_vertical_mix_step`]; with `lid_m` the mixing also fades to zero over the last `0.25 m`
+/// below that height, the mirror image of the bed.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn visser_vertical_mix_step_lid(
+    z: f64,
+    z_min: f64,
+    z_max: f64,
+    sea_level_m: f64,
+    shear_speed_ms: f64,
+    dt_mix: f64,
+    r_unit: f64,
+    lid_m: Option<f64>,
+) -> f64 {
     if !z_min.is_finite() || !z_max.is_finite() || !sea_level_m.is_finite() || z_min > z_max {
         return z;
     }
@@ -7377,13 +7397,21 @@ pub fn visser_vertical_mix_step(
     }
     let d0 = (sea_level_m - z).clamp(0.0, d_max);
     if h0 >= 0.25 {
-        let dkz_dz = (0.85 * k0 / H_MIX) * libm::exp(-d0 / H_MIX);
+        let mut dkz_dz = (0.85 * k0 / H_MIX) * libm::exp(-d0 / H_MIX);
+        if let Some(lid) = lid_m.filter(|lid| lid - z < 0.25) {
+            let k_free0 = k0 * (0.15 + 0.85 * libm::exp(-d0 / H_MIX));
+            let (g0, dg0) = surface_lid(lid, z);
+            dkz_dz = dkz_dz * g0 + k_free0 * dg0;
+        }
         let z_mid = (z + 0.5 * dkz_dz * dt_mix).clamp(z_min, z_max);
         let d_mid = (sea_level_m - z_mid).max(0.0);
         let mut k_mid = k0 * (0.15 + 0.85 * libm::exp(-d_mid / H_MIX));
         let h_mid = (z_mid - z_min).max(0.0);
         if h_mid < 0.25 {
             k_mid *= benthic_bbl_flow_factor(h_mid);
+        }
+        if let Some(lid) = lid_m.filter(|lid| lid - z_mid < 0.25) {
+            k_mid *= surface_lid(lid, z_mid).0;
         }
         return visser_vertical_mix_kernel(z, z_min, z_max, k_mid, dkz_dz, dt_mix, r_unit);
     }
@@ -7392,11 +7420,18 @@ pub fn visser_vertical_mix_step(
     let dk_free0 = (0.85 * k0 / H_MIX) * exp0;
     let f0 = benthic_bbl_flow_factor(h0);
     let df0 = benthic_bbl_flow_factor_deriv(h0);
-    let dkz_dz = dk_free0 * f0 + k_free0 * df0;
+    let mut dkz_dz = dk_free0 * f0 + k_free0 * df0;
+    if let Some(lid) = lid_m.filter(|lid| lid - z < 0.25) {
+        let (g0, dg0) = surface_lid(lid, z);
+        dkz_dz = dkz_dz * g0 + k_free0 * f0 * dg0;
+    }
     let z_mid = (z + 0.5 * dkz_dz * dt_mix).clamp(z_min, z_max);
     let d_mid = (sea_level_m - z_mid).max(0.0);
     let h_mid = (z_mid - z_min).max(0.0);
-    let k_mid = k0 * (0.15 + 0.85 * libm::exp(-d_mid / H_MIX)) * benthic_bbl_flow_factor(h_mid);
+    let mut k_mid = k0 * (0.15 + 0.85 * libm::exp(-d_mid / H_MIX)) * benthic_bbl_flow_factor(h_mid);
+    if let Some(lid) = lid_m.filter(|lid| lid - z_mid < 0.25) {
+        k_mid *= surface_lid(lid, z_mid).0;
+    }
     visser_vertical_mix_kernel(z, z_min, z_max, k_mid, dkz_dz, dt_mix, r_unit)
 }
 
@@ -7486,6 +7521,27 @@ pub fn visser_vertical_mix_step_interface(
     node_dz: &[f64],
     node_r: &[f64],
 ) -> f64 {
+    visser_vertical_mix_step_interface_lid(
+        z, z_min, z_upper, sea_level_m, shear_speed_ms, dt_mix, r_unit, node_dz, node_r, None,
+    )
+}
+
+/// [`visser_vertical_mix_step_interface`] with the lid of [`visser_vertical_mix_step_lid`]. A body
+/// that touches the surface (`z >= lid_m`) is no longer moved by mixing.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn visser_vertical_mix_step_interface_lid(
+    z: f64,
+    z_min: f64,
+    z_upper: f64,
+    sea_level_m: f64,
+    shear_speed_ms: f64,
+    dt_mix: f64,
+    r_unit: f64,
+    node_dz: &[f64],
+    node_r: &[f64],
+    lid_m: Option<f64>,
+) -> f64 {
     if !z.is_finite()
         || !z_min.is_finite()
         || !z_upper.is_finite()
@@ -7523,13 +7579,18 @@ pub fn visser_vertical_mix_step_interface(
     } else {
         (0.85 * k0 / H_MIX) * exp0
     };
-    let (kw0, dkw_dz) = if h0 >= 0.25 {
+    let (mut kw0, mut dkw_dz) = if h0 >= 0.25 {
         (k_free0, dk_free0)
     } else {
         let f_bbl0 = benthic_bbl_flow_factor(h0);
         let df_bbl0 = benthic_bbl_flow_factor_deriv(h0);
         (k_free0 * f_bbl0, dk_free0 * f_bbl0 + k_free0 * df_bbl0)
     };
+    if let Some(lid) = lid_m.filter(|lid| lid - z < 0.25) {
+        let (g0, dg0) = surface_lid(lid, z);
+        dkw_dz = dkw_dz * g0 + kw0 * dg0;
+        kw0 *= g0;
+    }
     let (fw0, dfw0) = body_wetted_volume_fraction_and_deriv(z, node_dz, node_r, sea_level_m);
     if fw0 <= 1e-12 && dfw0.abs() <= 1e-12 {
         return z.clamp(z_min, z_upper);
@@ -7541,6 +7602,9 @@ pub fn visser_vertical_mix_step_interface(
     let h_mid = (z_mid - z_min).max(0.0);
     if h_mid < 0.25 {
         kw_mid *= benthic_bbl_flow_factor(h_mid);
+    }
+    if let Some(lid) = lid_m.filter(|lid| lid - z_mid < 0.25) {
+        kw_mid *= surface_lid(lid, z_mid).0;
     }
     let (fw_mid, _) = body_wetted_volume_fraction_and_deriv(z_mid, node_dz, node_r, sea_level_m);
     visser_vertical_mix_kernel(z, z_min, z_upper, kw_mid * fw_mid, dk_body_dz, dt_mix, r_unit)
@@ -12150,7 +12214,7 @@ fn compute_germ_cell_digest(
     mix_digest!(u64::from(life.use_unified_feeding_kernel));
     mix_digest!(u64::from(life.use_non_interpenetrating_birth));
     mix_digest!(u64::from(life.np_strat_disabled));
-    mix_digest!(u64::from(life.disable_sh_linear_slip));
+    mix_digest!(u64::from(life.sh_transport.code()));
     if life.scratch_np_prof.len() == CELLS {
         let p = &life.scratch_np_prof[sp_c];
         mix_digest!(1u64 | (u64::from(p.active) << 8) | (u64::from(p.was_vent) << 9));
@@ -17152,7 +17216,7 @@ pub mod legacy_v3 {
                 use_energetic_germination: false,
                 use_prepaid_stroke_escrow: false,
                 use_settled_interoception: false,
-                disable_sh_linear_slip: false,
+                sh_transport: ShTransport::LinearSlip,
                 use_physical_modal_admission: false,
                 disable_fixed_rollout_candidates: false,
                 use_funded_target_slew: false,
@@ -17199,6 +17263,8 @@ pub mod legacy_v3 {
                 last_step_bite_events: Vec::new(),
                 last_step_birth_placements: Vec::new(),
                 disable_actuator_strokes_diag: false,
+                scratch_renewal_u: Vec::new(),
+                surface_lid_only_diag: false,
                 actuator_mask_diag: ActuatorMaskDiag::AllOn,
                 death_overlap_diag: DeathOverlapDiag::default(),
                 modal_conv_diag: ModalConversionDiag::default(),
@@ -17655,7 +17721,7 @@ pub mod legacy_v7 {
                 use_energetic_germination: false,
                 use_prepaid_stroke_escrow: false,
                 use_settled_interoception: false,
-                disable_sh_linear_slip: false,
+                sh_transport: ShTransport::LinearSlip,
                 use_physical_modal_admission: false,
                 disable_fixed_rollout_candidates: false,
                 use_funded_target_slew: false,
@@ -17702,6 +17768,8 @@ pub mod legacy_v7 {
                 last_step_bite_events: Vec::new(),
                 last_step_birth_placements: Vec::new(),
                 disable_actuator_strokes_diag: false,
+                scratch_renewal_u: Vec::new(),
+                surface_lid_only_diag: false,
                 actuator_mask_diag: ActuatorMaskDiag::AllOn,
                 death_overlap_diag: DeathOverlapDiag::default(),
                 modal_conv_diag: ModalConversionDiag::default(),
@@ -18160,7 +18228,7 @@ pub mod legacy_v5 {
                 use_energetic_germination: false,
                 use_prepaid_stroke_escrow: false,
                 use_settled_interoception: false,
-                disable_sh_linear_slip: false,
+                sh_transport: ShTransport::LinearSlip,
                 use_physical_modal_admission: false,
                 disable_fixed_rollout_candidates: false,
                 use_funded_target_slew: false,
@@ -18207,6 +18275,8 @@ pub mod legacy_v5 {
                 last_step_bite_events: Vec::new(),
                 last_step_birth_placements: Vec::new(),
                 disable_actuator_strokes_diag: false,
+                scratch_renewal_u: Vec::new(),
+                surface_lid_only_diag: false,
                 actuator_mask_diag: ActuatorMaskDiag::AllOn,
                 death_overlap_diag: DeathOverlapDiag::default(),
                 modal_conv_diag: ModalConversionDiag::default(),
@@ -18685,7 +18755,7 @@ pub mod legacy_v8 {
                 use_energetic_germination: false,
                 use_prepaid_stroke_escrow: false,
                 use_settled_interoception: false,
-                disable_sh_linear_slip: false,
+                sh_transport: ShTransport::LinearSlip,
                 use_physical_modal_admission: false,
                 disable_fixed_rollout_candidates: false,
                 use_funded_target_slew: false,
@@ -18732,6 +18802,8 @@ pub mod legacy_v8 {
                 last_step_bite_events: Vec::new(),
                 last_step_birth_placements: Vec::new(),
                 disable_actuator_strokes_diag: false,
+                scratch_renewal_u: Vec::new(),
+                surface_lid_only_diag: false,
                 actuator_mask_diag: ActuatorMaskDiag::AllOn,
                 death_overlap_diag: DeathOverlapDiag::default(),
                 modal_conv_diag: ModalConversionDiag::default(),
@@ -19163,7 +19235,7 @@ pub mod legacy_v9 {
                 use_energetic_germination: false,
                 use_prepaid_stroke_escrow: false,
                 use_settled_interoception: false,
-                disable_sh_linear_slip: false,
+                sh_transport: ShTransport::LinearSlip,
                 use_physical_modal_admission: false,
                 disable_fixed_rollout_candidates: false,
                 use_funded_target_slew: false,
@@ -19210,6 +19282,8 @@ pub mod legacy_v9 {
                 last_step_bite_events: Vec::new(),
                 last_step_birth_placements: Vec::new(),
                 disable_actuator_strokes_diag: false,
+                scratch_renewal_u: Vec::new(),
+                surface_lid_only_diag: false,
                 actuator_mask_diag: ActuatorMaskDiag::AllOn,
                 death_overlap_diag: DeathOverlapDiag::default(),
                 modal_conv_diag: ModalConversionDiag::default(),
@@ -19674,7 +19748,7 @@ pub mod legacy_v11 {
                 use_energetic_germination: false,
                 use_prepaid_stroke_escrow: false,
                 use_settled_interoception: false,
-                disable_sh_linear_slip: false,
+                sh_transport: ShTransport::LinearSlip,
                 use_physical_modal_admission: false,
                 disable_fixed_rollout_candidates: false,
                 use_funded_target_slew: false,
@@ -19721,6 +19795,8 @@ pub mod legacy_v11 {
                 last_step_bite_events: Vec::new(),
                 last_step_birth_placements: Vec::new(),
                 disable_actuator_strokes_diag: false,
+                scratch_renewal_u: Vec::new(),
+                surface_lid_only_diag: false,
                 actuator_mask_diag: ActuatorMaskDiag::AllOn,
                 death_overlap_diag: DeathOverlapDiag::default(),
                 modal_conv_diag: ModalConversionDiag::default(),
@@ -20191,7 +20267,7 @@ pub mod legacy_v12 {
                 use_energetic_germination: self.use_energetic_germination,
                 use_prepaid_stroke_escrow: false,
                 use_settled_interoception: false,
-                disable_sh_linear_slip: false,
+                sh_transport: ShTransport::LinearSlip,
                 use_physical_modal_admission: false,
                 disable_fixed_rollout_candidates: false,
                 use_funded_target_slew: false,
@@ -20238,6 +20314,8 @@ pub mod legacy_v12 {
                 last_step_bite_events: Vec::new(),
                 last_step_birth_placements: Vec::new(),
                 disable_actuator_strokes_diag: false,
+                scratch_renewal_u: Vec::new(),
+                surface_lid_only_diag: false,
                 actuator_mask_diag: ActuatorMaskDiag::AllOn,
                 death_overlap_diag: DeathOverlapDiag::default(),
                 modal_conv_diag: ModalConversionDiag::default(),
@@ -20702,7 +20780,7 @@ pub mod legacy_v13 {
                 use_energetic_germination: self.use_energetic_germination,
                 use_prepaid_stroke_escrow: self.use_prepaid_stroke_escrow,
                 use_settled_interoception: false,
-                disable_sh_linear_slip: false,
+                sh_transport: ShTransport::LinearSlip,
                 use_physical_modal_admission: false,
                 disable_fixed_rollout_candidates: false,
                 use_funded_target_slew: false,
@@ -20749,6 +20827,8 @@ pub mod legacy_v13 {
                 last_step_bite_events: Vec::new(),
                 last_step_birth_placements: Vec::new(),
                 disable_actuator_strokes_diag: false,
+                scratch_renewal_u: Vec::new(),
+                surface_lid_only_diag: false,
                 actuator_mask_diag: ActuatorMaskDiag::AllOn,
                 death_overlap_diag: DeathOverlapDiag::default(),
                 modal_conv_diag: ModalConversionDiag::default(),
@@ -20987,7 +21067,7 @@ pub mod legacy_v14 {
                 use_energetic_germination: life.use_energetic_germination,
                 use_prepaid_stroke_escrow: life.use_prepaid_stroke_escrow,
                 use_settled_interoception: life.use_settled_interoception,
-                disable_sh_linear_slip: life.disable_sh_linear_slip,
+                disable_sh_linear_slip: life.disable_sh_linear_slip(),
                 use_physical_modal_admission: life.use_physical_modal_admission,
                 disable_fixed_rollout_candidates: life.disable_fixed_rollout_candidates,
                 use_funded_target_slew: life.use_funded_target_slew,
@@ -21228,7 +21308,7 @@ pub mod legacy_v14 {
                 use_energetic_germination: self.use_energetic_germination,
                 use_prepaid_stroke_escrow: self.use_prepaid_stroke_escrow,
                 use_settled_interoception: self.use_settled_interoception,
-                disable_sh_linear_slip: self.disable_sh_linear_slip,
+                sh_transport: ShTransport::from_flag(self.disable_sh_linear_slip),
                 use_physical_modal_admission: self.use_physical_modal_admission,
                 disable_fixed_rollout_candidates: self.disable_fixed_rollout_candidates,
                 use_funded_target_slew: self.use_funded_target_slew,
@@ -21275,6 +21355,8 @@ pub mod legacy_v14 {
                 last_step_bite_events: Vec::new(),
                 last_step_birth_placements: Vec::new(),
                 disable_actuator_strokes_diag: false,
+                scratch_renewal_u: Vec::new(),
+                surface_lid_only_diag: false,
                 actuator_mask_diag: ActuatorMaskDiag::AllOn,
                 death_overlap_diag: DeathOverlapDiag::default(),
                 modal_conv_diag: ModalConversionDiag::default(),
@@ -21915,9 +21997,9 @@ pub struct Life {
     /// R2.2 settled-chemistry interoception flag (excludes unsettled pending resource claims).
     #[serde(default)]
     pub use_settled_interoception: bool,
-    /// R2.3 linear slip control flag (removes linear slip speed multiplier in `aquatic_sh_transport`).
+    /// How flow enters the uptake factor: the linear slip term, nothing (R2.3) or water renewal.
     #[serde(default)]
-    pub disable_sh_linear_slip: bool,
+    pub sh_transport: ShTransport,
     /// R2.5 physical modal admission, built-node `ModalFlora`, and funded-only holdfast peeling flag.
     #[serde(default)]
     pub use_physical_modal_admission: bool,
@@ -22015,6 +22097,12 @@ pub struct Life {
     pub last_step_birth_placements: Vec<BirthPlacementEvent>,
     #[serde(skip)]
     pub disable_actuator_strokes_diag: bool,
+    /// Speed of the water past each body in the current ecology step, by index (water renewal only).
+    #[serde(skip)]
+    scratch_renewal_u: Vec<f64>,
+    /// Test only: the fading of mixing at the surface that comes with water renewal, without its uptake law.
+    #[serde(skip)]
+    pub surface_lid_only_diag: bool,
     #[serde(skip)]
     pub actuator_mask_diag: ActuatorMaskDiag,
     #[serde(skip)]
@@ -24519,7 +24607,7 @@ impl Life {
             use_energetic_germination: false,
             use_prepaid_stroke_escrow: false,
             use_settled_interoception: false,
-            disable_sh_linear_slip: false,
+            sh_transport: ShTransport::LinearSlip,
             use_physical_modal_admission: false,
             disable_fixed_rollout_candidates: false,
             use_funded_target_slew: false,
@@ -24565,6 +24653,8 @@ impl Life {
             last_step_bite_events: Vec::new(),
             last_step_birth_placements: Vec::new(),
             disable_actuator_strokes_diag: false,
+            scratch_renewal_u: Vec::new(),
+            surface_lid_only_diag: false,
             actuator_mask_diag: ActuatorMaskDiag::AllOn,
             death_overlap_diag: DeathOverlapDiag::default(),
             modal_conv_diag: ModalConversionDiag::default(),
@@ -27109,7 +27199,7 @@ impl Life {
         use_funded_target_slew: bool,
     ) {
         self.use_settled_interoception = use_settled_interoception;
-        self.disable_sh_linear_slip = disable_sh_linear_slip;
+        self.sh_transport = ShTransport::from_flag(disable_sh_linear_slip);
         self.use_physical_modal_admission = use_physical_modal_admission;
         self.disable_fixed_rollout_candidates = disable_fixed_rollout_candidates;
         self.use_funded_target_slew = use_funded_target_slew;
@@ -28730,16 +28820,26 @@ impl Life {
                 local_np_3d.clamp(0.2, 2.0)
             };
             let z_above_bed_m = (cd.pos[2] - elev).max(0.0);
-            let sh_transport = aquatic_sh_transport_mode(
-                base_shading,
-                false,
-                env.current_uv,
-                0.0,
-                0.0,
-                z_above_bed_m,
-                1,
-                self.disable_sh_linear_slip,
-            );
+            let sh_transport = if self.water_renewal_on() {
+                let u = newborn_renewal_speed(
+                    &env,
+                    cd.pos[2],
+                    cd.traits.r0_raw,
+                    cd.traits.density_kg_m3,
+                );
+                aquatic_sh_renewal(base_shading, u)
+            } else {
+                aquatic_sh_transport_mode(
+                    base_shading,
+                    false,
+                    env.current_uv,
+                    0.0,
+                    0.0,
+                    z_above_bed_m,
+                    1,
+                    self.disable_sh_linear_slip(),
+                )
+            };
             let (local_par_3d, local_uv_3d) = eval_local_par_uv_from_single_cell(
                 &env,
                 cd.pos,
@@ -39452,6 +39552,7 @@ impl Life {
             if any_zero_bio || land_dead {
                 self.organisms.retain(|o| o.biomass > 0);
             }
+            self.advance_renewal_means(cells);
 
             let topo_dirty = any_land || any_zero_bio || land_dead || any_crossed || tick % 8 == 0;
             let vocal_written = any_vocal_written.load(Ordering::Relaxed);
@@ -44322,6 +44423,7 @@ impl Life {
             let cell_u_shear = &self.cell_u_shear;
             let seed = self.seed;
             let disable_p1 = self.disable_p1_interface_mix;
+            let lid_on = self.surface_lid_on();
             const DT_MIX: f64 = 8.0 * DT;
             const VISSER_CHUNK: usize = 256;
             let t_l1v0 = if fs_diag.is_some() {
@@ -44408,6 +44510,7 @@ impl Life {
                             }
                             let z_min = env_c.elevation_m - lo_off;
                             let z_sub_max = env_c.sea_level_m - hi_off;
+                            let lid = lid_on.then_some(z_sub_max);
                             let mut z_new = o.position[2];
                             if disable_p1 {
                                 let submerged_all = if has_mech_nodes {
@@ -44434,7 +44537,7 @@ impl Life {
                                     let dt_sub = DT_MIX * 0.25;
                                     for sub_key in [91u64, 92, 93, 94] {
                                         let r_u = unit(draw(seed, tick, o.id, sub_key));
-                                        z_new = visser_vertical_mix_step(
+                                        z_new = visser_vertical_mix_step_lid(
                                             z_new,
                                             z_min,
                                             z_sub_max,
@@ -44442,11 +44545,12 @@ impl Life {
                                             u_shear,
                                             dt_sub,
                                             r_u,
+                                            lid,
                                         );
                                     }
                                 } else {
                                     let r_u = unit(draw(seed, tick, o.id, 91));
-                                    z_new = visser_vertical_mix_step(
+                                    z_new = visser_vertical_mix_step_lid(
                                         z_new,
                                         z_min,
                                         z_sub_max,
@@ -44454,6 +44558,7 @@ impl Life {
                                         u_shear,
                                         DT_MIX,
                                         r_u,
+                                        lid,
                                     );
                                 }
                             } else {
@@ -44472,7 +44577,7 @@ impl Life {
                                         let dt_sub = DT_MIX * 0.25;
                                         for sub_key in [91u64, 92, 93, 94] {
                                             let r_u = unit(draw(seed, tick, o.id, sub_key));
-                                            z_new = visser_vertical_mix_step(
+                                            z_new = visser_vertical_mix_step_lid(
                                                 z_new,
                                                 z_min,
                                                 z_sub_max,
@@ -44480,11 +44585,12 @@ impl Life {
                                                 u_shear,
                                                 dt_sub,
                                                 r_u,
+                                                lid,
                                             );
                                         }
                                     } else {
                                         let r_u = unit(draw(seed, tick, o.id, 91));
-                                        z_new = visser_vertical_mix_step(
+                                        z_new = visser_vertical_mix_step_lid(
                                             z_new,
                                             z_min,
                                             z_sub_max,
@@ -44492,6 +44598,7 @@ impl Life {
                                             u_shear,
                                             DT_MIX,
                                             r_u,
+                                            lid,
                                         );
                                     }
                                 } else {
@@ -44509,7 +44616,7 @@ impl Life {
                                     let dt_sub = DT_MIX / 16.0;
                                     for sub_k in 0..16u64 {
                                         let r_u = unit(draw(seed, tick, o.id, 91 + sub_k));
-                                        z_new = visser_vertical_mix_step_interface(
+                                        z_new = visser_vertical_mix_step_interface_lid(
                                             z_new,
                                             z_min,
                                             z_upper,
@@ -44519,6 +44626,7 @@ impl Life {
                                             r_u,
                                             &node_dz[..n_nodes],
                                             &node_r[..n_nodes],
+                                            lid,
                                         );
                                     }
                                 }
@@ -46664,6 +46772,7 @@ impl Life {
                 }
             }
         }
+        self.refresh_renewal_speeds(cells);
         let mut eco_prep = std::mem::take(&mut self.scratch_eco_prep);
         eco_prep.resize(n_orgs_p6, EcoPrep::default());
         let n_ep_chunks = n_orgs_p6.div_ceil(PAR_CHUNK);
@@ -46698,7 +46807,8 @@ impl Life {
             let np_strat_disabled = self.np_strat_disabled;
             let dep_r = self.depletion_radius_m;
             let photon_ratio = self.photon_ratio;
-            let disable_sh_slip = self.disable_sh_linear_slip;
+            let disable_sh_slip = self.disable_sh_linear_slip();
+            let renewal_u_ref = self.water_renewal_on().then_some(&self.scratch_renewal_u[..]);
             let use_unified_feeding_prep = self.use_unified_feeding_kernel;
             let use_avx2_p6 = match self.simd_mode {
                 SimdMode::Scalar | SimdMode::Sse2 => false,
@@ -47106,16 +47216,20 @@ impl Life {
                             } else {
                                 0.0
                             };
-                            let sh_transport = aquatic_sh_transport_mode(
-                                base_shading,
-                                rooted_i,
-                                env.current_uv,
-                                o.fluid_slip_ms,
-                                canopy_h,
-                                z_above_bed_m,
-                                o.nodes,
-                                disable_sh_slip,
-                            );
+                            let sh_transport = if let Some(u) = renewal_u_ref {
+                                aquatic_sh_renewal(base_shading, u[i])
+                            } else {
+                                aquatic_sh_transport_mode(
+                                    base_shading,
+                                    rooted_i,
+                                    env.current_uv,
+                                    o.fluid_slip_ms,
+                                    canopy_h,
+                                    z_above_bed_m,
+                                    o.nodes,
+                                    disable_sh_slip,
+                                )
+                            };
                             let photo_rate = photon_ratio
                                 * 1.55
                                 * absorbed_photons
@@ -48502,6 +48616,8 @@ impl Life {
                     let rooted_i = self.organisms[i].sessile_anchored;
                     let sh_transport = if on_land {
                         1.0
+                    } else if self.water_renewal_on() {
+                        aquatic_sh_renewal(base_shading, self.scratch_renewal_u[i])
                     } else {
                         let z_above_bed_m = if self.organisms[i].position[2].is_finite()
                             && env.elevation_m.is_finite()
@@ -48518,7 +48634,7 @@ impl Life {
                             canopy_h,
                             z_above_bed_m,
                             self.organisms[i].nodes,
-                            self.disable_sh_linear_slip,
+                            self.disable_sh_linear_slip(),
                         )
                     };
                     let photo_rate = self.photon_ratio

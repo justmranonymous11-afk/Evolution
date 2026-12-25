@@ -3638,6 +3638,9 @@ impl World {
                 }
             }
         }
+        if !self.life.renewal_means().iter().all(sim_life::RenewalMean::is_valid) {
+            return Err("lasting velocity of the water renewal law invalid");
+        }
         if !self.life.enable_f2_same_layer_par {
             if !self.life.scratch_canopy_f2_dtau.is_empty() {
                 return Err("f2 canopy dtau present while f2 disabled");

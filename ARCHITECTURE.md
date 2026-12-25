@@ -51,7 +51,7 @@ The same seed and profile give the same bytes on any number of threads and on an
 
 `World::hash` is the BLAKE3 of the serialized world. `scripts/static_audit.py` checks part of these rules in the source, together with the ban on species labels, on global knowledge in brains and on recursion.
 
-A named physics profile (`sim-life/src/profile.rs`: `v21-base`, `v21-base-16k`, `v21-r2`) fixes every optional mechanism. The server creates worlds with `v21-base`; a checkpoint keeps the profile it was made with.
+A named physics profile (`sim-life/src/profile.rs`: `v21-base`, `v21-base-16k`, `v21-r2`, `v21-r3`) fixes every optional mechanism. The server creates worlds with `v21-base`; a checkpoint keeps the profile it was made with.
 
 ## Saved worlds
 

@@ -24,6 +24,10 @@ pub enum PhysicsProfile {
     /// same-layer PAR off, 16,384-strain arena.
     #[serde(rename = "v21-r2")]
     V21R2,
+    /// `v21-r2` with water renewal at the body surface (experiment 5.3): uptake follows the
+    /// lasting speed of the water past a body, whatever moves it.
+    #[serde(rename = "v21-r3")]
+    V21R3,
 }
 
 /// Every physics switch a profile sets. Energy level (`photon_ratio`) is kept apart because
@@ -51,6 +55,10 @@ pub struct PhysicsSwitches {
     pub use_physical_modal_admission: bool,
     pub disable_fixed_rollout_candidates: bool,
     pub use_funded_target_slew: bool,
+    /// Replaces both other uptake modes; `disable_sh_linear_slip` then reads true. Left out of
+    /// JSON while off, so records of worlds without it stay as they were.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_water_renewal: bool,
 }
 
 const V21_BASE_SWITCHES: PhysicsSwitches = PhysicsSwitches {
@@ -75,16 +83,18 @@ const V21_BASE_SWITCHES: PhysicsSwitches = PhysicsSwitches {
     use_physical_modal_admission: false,
     disable_fixed_rollout_candidates: false,
     use_funded_target_slew: false,
+    use_water_renewal: false,
 };
 
 impl PhysicsProfile {
-    pub const ALL: [Self; 3] = [Self::V21Base, Self::V21Base16k, Self::V21R2];
+    pub const ALL: [Self; 4] = [Self::V21Base, Self::V21Base16k, Self::V21R2, Self::V21R3];
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::V21Base => "v21-base",
             Self::V21Base16k => "v21-base-16k",
             Self::V21R2 => "v21-r2",
+            Self::V21R3 => "v21-r3",
         }
     }
 
@@ -102,6 +112,10 @@ impl PhysicsProfile {
                 use_funded_target_slew: true,
                 ..V21_BASE_SWITCHES
             },
+            Self::V21R3 => PhysicsSwitches {
+                use_water_renewal: true,
+                ..Self::V21R2.switches()
+            },
         }
     }
 
@@ -110,7 +124,7 @@ impl PhysicsProfile {
     pub const fn strain_arena_overrides(self) -> (usize, usize) {
         match self {
             Self::V21Base => (0, 0),
-            Self::V21Base16k | Self::V21R2 => (16_384, 2_048),
+            Self::V21Base16k | Self::V21R2 | Self::V21R3 => (16_384, 2_048),
         }
     }
 }
@@ -156,10 +170,11 @@ impl Life {
             use_energetic_germination: self.use_energetic_germination,
             use_prepaid_stroke_escrow: self.use_prepaid_stroke_escrow,
             use_settled_interoception: self.use_settled_interoception,
-            disable_sh_linear_slip: self.disable_sh_linear_slip,
+            disable_sh_linear_slip: self.disable_sh_linear_slip(),
             use_physical_modal_admission: self.use_physical_modal_admission,
             disable_fixed_rollout_candidates: self.disable_fixed_rollout_candidates,
             use_funded_target_slew: self.use_funded_target_slew,
+            use_water_renewal: self.water_renewal_on(),
         }
     }
 
@@ -180,6 +195,11 @@ impl Life {
         );
         self.set_v21_biophysical_modes(s.use_unified_feeding_kernel, s.use_energetic_germination);
         self.set_prepaid_stroke_escrow(s.use_prepaid_stroke_escrow);
+        // `set_r2_modes` ends water renewal; the lasting velocities survive when it stays on.
+        let renewal = s.use_water_renewal.then(|| {
+            self.set_water_renewal(true);
+            std::mem::take(&mut self.sh_transport)
+        });
         self.set_r2_modes(
             s.use_settled_interoception,
             s.disable_sh_linear_slip,
@@ -187,6 +207,9 @@ impl Life {
             s.disable_fixed_rollout_candidates,
             s.use_funded_target_slew,
         );
+        if let Some(renewal) = renewal {
+            self.sh_transport = renewal;
+        }
         self.enable_intralocus_recomb = s.enable_intralocus_recomb;
         self.disable_p1_interface_mix = s.disable_p1_interface_mix;
         self.disable_p3_mass_action_bed = s.disable_p3_mass_action_bed;
@@ -207,6 +230,6 @@ mod tests {
             assert_eq!(p.to_string(), p.name());
         }
         let err = "v21".parse::<PhysicsProfile>().unwrap_err();
-        assert!(err.contains("v21-base, v21-base-16k, v21-r2"), "{err}");
+        assert!(err.contains("v21-base, v21-base-16k, v21-r2, v21-r3"), "{err}");
     }
 }

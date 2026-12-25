@@ -50,7 +50,7 @@ pub struct RunWorldArgs {
     pub from: Option<PathBuf>,
     #[arg(long)]
     pub until_tick: u64,
-    /// Physics profile: v21-base, v21-base-16k or v21-r2. With --from and no profile the
+    /// Physics profile: v21-base, v21-base-16k, v21-r2 or v21-r3. With --from and no profile the
     /// checkpoint keeps the physics it was saved with.
     #[arg(long)]
     pub profile: Option<PhysicsProfile>,
@@ -791,6 +791,12 @@ mod tests {
             "a",
             "profile",
         );
+        // The water renewal law is part of the profile, so it cannot be turned on half way.
+        refused(
+            RunWorldArgs { profile: Some(PhysicsProfile::V21R3), ..a.clone() },
+            "a",
+            "profile",
+        );
         refused(RunWorldArgs { photon_ratio: Some(4.0), ..a.clone() }, "a", "photon ratio");
         refused(RunWorldArgs { mutation_rate: Some(0.2), ..a.clone() }, "a", "mutation rate");
         refused(RunWorldArgs { mutation_rate: Some(0.3), ..a.clone() }, "a", "between 0 and 0.25");
@@ -829,6 +835,41 @@ mod tests {
         a.until_tick = 200;
         let err = run(&a, &out, engine("a"), None).unwrap_err().to_string();
         assert!(err.contains("source file hash"), "{err}");
+    }
+
+    /// `v21-r3` is recorded in run.json and the checkpoints, resumes exactly, and a world saved
+    /// under it keeps it. Under `v21-r2` the law ends.
+    #[test]
+    fn water_renewal_is_recorded_and_kept_on_resume() {
+        let (one, two) = (TempDir::new("renew"), TempDir::new("renew_cut"));
+        let mut a = args(200);
+        a.profile = Some(PhysicsProfile::V21R3);
+        let whole = finish(&a, &one.0);
+        assert_eq!(whole["physics"]["profile"], json!("v21-r3"));
+        assert_eq!(whole["physics"]["switches"]["use_water_renewal"], json!(true));
+        assert!(run(&a, &two.0, engine("a"), Some(100)).unwrap().is_none());
+        assert_eq!(finish(&a, &two.0)["final_state_blake3"], whole["final_state_blake3"]);
+        let r2 = finish(&args(200), &TempDir::new("renew_off").0);
+        assert!(r2["physics"]["switches"].get("use_water_renewal").is_none());
+        assert_ne!(r2["final_state_blake3"], whole["final_state_blake3"]);
+
+        let from = |profile: Option<PhysicsProfile>, tag: &str| {
+            let b = RunWorldArgs {
+                seed: None,
+                from: Some(one.0.join("checkpoints").join(ckpt_name(200))),
+                profile,
+                ..args(264)
+            };
+            finish(&b, &TempDir::new(tag).0)
+        };
+        let kept = from(None, "renew_kept");
+        assert_eq!(kept["physics"]["profile"], json!("v21-r3"));
+        let mut w = World::new_with_profile(20_261_224, PhysicsProfile::V21R3).unwrap();
+        w.advance(264).unwrap();
+        assert_eq!(kept["final_state_blake3"], json!(w.hash().unwrap()));
+        let ended = from(Some(PhysicsProfile::V21R2), "renew_ended");
+        assert_eq!(ended["physics"]["profile"], json!("v21-r2"));
+        assert_ne!(ended["final_state_blake3"], kept["final_state_blake3"]);
     }
 
     #[test]

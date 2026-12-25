@@ -238,7 +238,7 @@ fn r2b_flags_json(w: &World) -> Value {
         "enable_f2_same_layer_par": w.life.enable_f2_same_layer_par,
         "use_prepaid_stroke_escrow": w.life.use_prepaid_stroke_escrow,
         "use_settled_interoception": w.life.use_settled_interoception,
-        "disable_sh_linear_slip": w.life.disable_sh_linear_slip,
+        "disable_sh_linear_slip": w.life.disable_sh_linear_slip(),
         "use_physical_modal_admission": w.life.use_physical_modal_admission,
         "disable_fixed_rollout_candidates": w.life.disable_fixed_rollout_candidates,
         "use_funded_target_slew": w.life.use_funded_target_slew,

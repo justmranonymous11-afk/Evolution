@@ -2,10 +2,14 @@ How to run these programs
 Run cargo build --release inside this folder. WORLD is a .gnsz file; profile none keeps the physics it was saved with. Set RAYON_NUM_THREADS.
 - payoff ride WORLD PROFILE KIND SPEED TICKS OUT.tsv: carries half of all bodies; KIND h sideways, up, down, food, or drive (honest paid
   full strokes); base 0 is the untouched twin. TREAT=mus limits it to muscular bodies. Read with an_ride.py BASE ARM..., an_did.py BASE ARM,
-  an_drive.py BASE ARM....
+  an_drive.py BASE ARM.... WARM=n runs n untouched ticks before the bodies are chosen, SKIP=n leaves the first n treated ticks out of the count.
+- payoff ride with MODS=renew (water renewal at the body surface, as profile v21-r3) or MODS=lid (only its cure of the mixing at the surface),
+  read with an_renew.py BASE ARM [R2BASE R2ARM]: income and young of floating, lying, anchored and mid-water bodies apart.
+- payoff travel WORLD PROFILE TICKS EVERY OUT.tsv: untouched world, how many bodies travel by paid strokes (at least 2 mm/s lasting); MODS as above.
+- payoff hash WORLD...: does a saved world load with the state hash it was saved with.
 - payoff shift WORLD PROFILE KIND SIZE TICKS OUT.tsv: one single displacement (h, up, cell); an_shift.py BASE ARM....
 - payoff track WORLD PROFILE MODS TICKS none|even|odd OUTPREFIX: follows every body, strokes stopped in even or odd ids; an_mask.py OUTPREFIX.tsv.
-  MODS flips single switches of the profile: none, slip, relief, area, slew, photon=3.5, mut=0.2, ...
+  MODS flips single switches of the profile: none, slip, relief, area, slew, renew, lid, photon=3.5, mut=0.2, ...
 - limits mask2 WORLD PROFILE WARMUP TICKS OUT.tsv: the crossover filter of 5.0; an_mask2.py OUT.tsv.
 - limits reach WORLD OUT.tsv [EVERY]: speed with real muscle and nerve, sinking speed, who could bite; an_reach.py OUT.tsv.
 - limits net WORLD PROFILE base|drive|still TICKS OUT.tsv: distance really covered, against the path swum.

@@ -1906,6 +1906,80 @@ mod tests {
         );
     }
 
+    /// The lasting velocities of `v21-r3` are part of the state: a run cut between two ecology
+    /// steps goes on exactly as the uncut one, on every path and number of threads.
+    #[test]
+    fn water_renewal_resumes_exactly_on_every_path() {
+        use sim_life::{PhysicsProfile, SimdMode};
+        let mut w =
+            World::new_saturated_benchmark_with_profile(831, 600, 64, PhysicsProfile::V21R3)
+                .unwrap();
+        w.advance(99).unwrap();
+        assert_eq!(w.audit(), Ok(()));
+        let means = w.life.renewal_means().to_vec();
+        assert!(means.len() > 200, "{} entries", means.len());
+        assert!(means.iter().any(|m| m.speed_ms() > 1e-3) && means.iter().any(|m| m.n > 90));
+
+        let (hash, packed) = pack(&w).unwrap();
+        let unpacked = unpack_with_provenance(&packed).unwrap();
+        assert_eq!(unpacked.format_version, FORMAT);
+        let cut = unpacked.world;
+        assert_eq!(cut.life.renewal_means(), &means[..]);
+        assert_eq!(cut.matching_physics_profile(), Some(PhysicsProfile::V21R3));
+        assert_eq!(cut.hash().unwrap(), hash);
+
+        let run = |mut w: World, threads: usize, simd: SimdMode, serial: bool| -> String {
+            w.life.simd_mode = simd;
+            w.life.set_force_serial_p6_fallback(serial);
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .stack_size(8 * 1024 * 1024)
+                .build()
+                .unwrap();
+            pool.install(|| w.advance(256)).unwrap();
+            assert_eq!(w.audit(), Ok(()));
+            w.hash().unwrap()
+        };
+        let uncut = run(w, 1, SimdMode::Auto, false);
+        assert_eq!(run(cut.clone(), 1, SimdMode::Auto, false), uncut, "resumed");
+        assert_eq!(run(cut.clone(), 4, SimdMode::Auto, false), uncut, "4 threads");
+        assert_eq!(run(cut.clone(), 1, SimdMode::Scalar, false), uncut, "scalar");
+        assert_eq!(run(cut.clone(), 1, SimdMode::Auto, true), uncut, "serial");
+
+        // A damaged entry is refused on load.
+        let mut bad = cut;
+        if let sim_life::ShTransport::WaterRenewal(m) = &mut bad.life.sh_transport {
+            m[0].v[0] = f64::NAN;
+        }
+        assert!(bad.audit().unwrap_err().contains("lasting velocity"));
+    }
+
+    /// Records of worlds without water renewal are unchanged, and older ones still read.
+    #[test]
+    fn water_renewal_leaves_older_json_alone() {
+        use sim_life::{PhysicsProfile, PhysicsSwitches, ShTransport};
+        let r2 = serde_json::to_value(PhysicsProfile::V21R2.switches()).unwrap();
+        assert!(r2.get("use_water_renewal").is_none());
+        let read: PhysicsSwitches = serde_json::from_value(r2).unwrap();
+        assert_eq!(read, PhysicsProfile::V21R2.switches());
+        let r3 = serde_json::to_value(PhysicsProfile::V21R3.switches()).unwrap();
+        assert_eq!(r3["use_water_renewal"], serde_json::json!(true));
+        let read: PhysicsSwitches = serde_json::from_value(r3).unwrap();
+        assert_eq!(read, PhysicsProfile::V21R3.switches());
+
+        assert_eq!(serde_json::to_string(&ShTransport::NoFlow).unwrap(), "true");
+        assert_eq!(serde_json::from_str::<ShTransport>("false").unwrap(), ShTransport::LinearSlip);
+        let on = ShTransport::WaterRenewal(vec![sim_life::RenewalMean {
+            id: 9,
+            cell: 3,
+            n: 128,
+            v: [1e-3, -0.0, 3e-3],
+        }]);
+        let text = serde_json::to_string(&on).unwrap();
+        assert_eq!(serde_json::from_str::<ShTransport>(&text).unwrap(), on);
+        assert!(serde_json::from_str::<ShTransport>("[3, []]").is_err());
+    }
+
     #[test]
     fn gnsc_v12_roundtrip_and_v11_v9_legacy_compat() {
         let mut w = World::new(830).unwrap();
@@ -1944,7 +2018,7 @@ mod tests {
         assert!(w_resumed.life.use_energetic_germination);
         assert!(w_resumed.life.use_prepaid_stroke_escrow);
         assert!(w_resumed.life.use_settled_interoception);
-        assert!(w_resumed.life.disable_sh_linear_slip);
+        assert!(w_resumed.life.disable_sh_linear_slip());
         assert!(w_resumed.life.use_physical_modal_admission);
         assert!(w_resumed.life.disable_fixed_rollout_candidates);
         assert!(w_resumed.life.use_funded_target_slew);
@@ -1995,7 +2069,7 @@ mod tests {
         assert!(w13.life.use_prepaid_stroke_escrow);
         assert_eq!(w13.life.organisms[0].stroke_prepaid_uj().to_bits(), 0.25f64.to_bits());
         assert!(!w13.life.use_settled_interoception);
-        assert!(!w13.life.disable_sh_linear_slip);
+        assert!(!w13.life.disable_sh_linear_slip());
         assert!(!w13.life.use_physical_modal_admission);
         assert!(!w13.life.disable_fixed_rollout_candidates);
         assert!(!w13.life.use_funded_target_slew);
