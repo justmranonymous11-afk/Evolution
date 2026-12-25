@@ -68,7 +68,7 @@ float cloudTau(vec3 dir, float foot) {
   float near = 1.0 - smoothstep(0.04, 0.12, foot);
   float curl = textureLod(uNoise, p / 5.3, max(log2(foot * 12.0), 0.0)).g - 0.5;
   float finer = 1.0 - smoothstep(0.012, 0.035, foot);
-  float mist = finer > 0.0 ? finer * (textureLod(uNoise, p / 1.7 + 0.6 * curl, max(log2(foot * 38.0), 0.0)).g - 0.5) : 0.0;
+  float mist = finer > 0.0 ? finer * (textureLod(uNoise, p / 1.7 + 0.12 * curl, max(log2(foot * 38.0), 0.0)).g - 0.5) : 0.0;
   return tau * max(1.0 + near * 1.1 * curl + 0.5 * mist, 0.0);
 }
 

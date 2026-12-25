@@ -139,8 +139,11 @@ vec4 seaSurface(vec3 p, vec3 up, float px, vec4 f2) {
     g += k * (s * cos(dot(p, uWaves[i].xyz) + bend - sign(along) * uWaves[i].w));
     drawn += 0.5 * s * s * kl * kl;
   }
+  // The long waves carry a small part of all slopes, however high they are.
+  float most = 0.22 * rough;
+  if (drawn > most) { g *= sqrt(most / drawn); drawn = most; }
   // Chop between the long waves, in four sizes. Each is gone before its repeats could be seen.
-  vec4 share = vec4(0.22, 0.24, 0.09, 0.22)
+  vec4 share = vec4(0.16, 0.18, 0.08, 0.16)
     * (1.0 - smoothstep(vec4(0.006, 0.022, 0.10, 0.004), vec4(0.020, 0.075, 0.32, 0.012), vec4(px)));
   float t = uDrift.w;
   vec3 chop = vec3(0.0);
@@ -148,12 +151,12 @@ vec4 seaSurface(vec3 p, vec3 up, float px, vec4 f2) {
   if (share.y > 0.0) chop += sqrt(6.0 * share.y) * eased(p / 4.7 + 0.5 * t).zxy;
   if (share.z > 0.0) chop += sqrt(6.0 * share.z) * eased(ASLANT * p.yzx / 17.0 + 0.1 * t);
   if (share.w > 0.0 && uMake.x > 0.5) {
-    vec3 q = ASLANT.yzx * p / 0.43 - 2.0 * t;
+    vec3 q = p * ASLANT / 0.43 - 2.0 * t;
     chop += sqrt(6.0 * share.w) * (textureLod(uNoise, q, max(log2(px * 100.0), 0.0)).gar - 0.5);
   } else share.w = 0.0;
   g += chop * sqrt(rough);
   drawn += dot(share, vec4(1.0)) * rough;
-  return vec4(normalize(up - (g - up * dot(g, up))), max(rough - drawn, 0.16 * rough));
+  return vec4(normalize(up - (g - up * dot(g, up))), rough - drawn);
 }
 
 // Glitter: waves too small to draw still flash one by one where few of them mirror the star. A flicker of

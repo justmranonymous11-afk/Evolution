@@ -164,6 +164,13 @@ void main() {
       // Darker and paler grains gather in streaks a few millimetres wide.
       vec4 fleck = texture(uNoise, p / 0.047 + 0.71);
       grain += (0.30 * (fleck.g - 0.5) + 0.22 * (fleck.r - 0.5)) * drifts;
+      // From too far off to tell the grains apart, what is seen are clumps of them.
+      float clumps = smoothstep(0.00008, 0.00032, px) * (1.0 - smoothstep(0.0005, 0.0016, px));
+      if (clumps > 0.0) {
+        vec4 clump = relief(p / 0.029 + 0.71, 2, 0.016);
+        g -= clump.xyz * clumps * 0.38;
+        grain += (0.26 * (smoothstep(0.0, 0.45, clump.w) - 0.72) + 0.9 * (textureLod(uNoise, p / 0.021 + 0.29, 1.6).g - 0.5)) * clumps;
+      }
     }
     if (seen.w > 0.0) {
       vec3 kind;
