@@ -178,7 +178,7 @@ struct Proto3HingeRow5<V: Copy> {
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C, align(32))]
-pub(super) struct Proto3HdPlanarTail<V: Copy, const LANES: usize> {
+pub(in crate::mechanics) struct Proto3HdPlanarTail<V: Copy, const LANES: usize> {
     h_rows5: [Proto3HingeRow5<V>; 2 * MAX_PAIR_HINGES],
     h_nact: [[V; 3]; MAX_PAIR_HINGES],
     hd_dstar: [[V; 3]; MAX_PAIR_HINGES],
@@ -199,7 +199,7 @@ fn alloc_zeroed_hd_tail<V: Copy, const LANES: usize>() -> Box<Proto3HdPlanarTail
 
 #[derive(Clone, Debug)]
 #[repr(C, align(32))]
-pub(super) struct Proto3Work<V: Copy, const LANES: usize> {
+pub(in crate::mechanics) struct Proto3Work<V: Copy, const LANES: usize> {
     // 1. Hot 16-pass inner sweep block (first in cache; < 16 KiB active on Zen 2 L1D).
     dpx: [V; INLINE_NODES],
     dpy: [V; INLINE_NODES],
@@ -259,7 +259,7 @@ pub(super) struct Proto3Work<V: Copy, const LANES: usize> {
     edge_ex: [V; INLINE_NODES],
     edge_ey: [V; INLINE_NODES],
     edge_ez: [V; INLINE_NODES],
-    edge_cache_mask: u8,
+    edge_cache_mask: NodeMask,
 
     h_target: [V; MAX_PAIR_HINGES],
     h_wj: [V; MAX_PAIR_HINGES],
@@ -303,7 +303,7 @@ pub(super) struct Proto3Work<V: Copy, const LANES: usize> {
     web_active: [bool; INLINE_WEBS],
 
     // 5. Cold HD / planar tail (lazily allocated; untouched for unsigned_3d hinges).
-    pub(super) hd_tail: Option<Box<Proto3HdPlanarTail<V, LANES>>>,
+    pub(in crate::mechanics) hd_tail: Option<Box<Proto3HdPlanarTail<V, LANES>>>,
     audit_grad_ok: bool,
 }
 
@@ -425,7 +425,7 @@ impl<V: Copy + Default, const LANES: usize> Default for Proto3Work<V, LANES> {
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
-pub(super) struct Proto3BatchSetup<V, const LANES: usize> {
+pub(in crate::mechanics) struct Proto3BatchSetup<V, const LANES: usize> {
     inv_mts: [f64; LANES],
     rest_fwds: [f64; LANES],
     ground_mu_arr: [f64; LANES],
@@ -477,35 +477,27 @@ impl<V: Copy + Default, const LANES: usize> Default for Proto3BatchSetup<V, LANE
 
 #[derive(Clone, Debug, Default)]
 #[repr(C)]
-pub(super) struct Proto3Scratch<V: Copy, const LANES: usize> {
-    pub(super) work: Proto3Work<V, LANES>,
-    pub(super) setup: Proto3BatchSetup<V, LANES>,
-    pub(super) audited_hits: u64,
-    pub(super) audited_budget_fallbacks: u64,
-    pub(super) audited_other_fallbacks: u64,
-    pub(super) audited_internal_replays: u64,
-    pub(super) audited_leg_oct_hits: u64,
-    pub(super) audited_leg_oct_budget_fallbacks: u64,
-    pub(super) audited_leg_oct_other_fallbacks: u64,
-    pub(super) leg_diag_enabled: bool,
-    pub(super) leg_budget_rej_popcount: [u64; 9],
-    pub(super) leg_scalar_fb_ns: u64,
-    pub(super) leg_rest_targets_dirty: [bool; 2],
+pub(in crate::mechanics) struct Proto3Scratch<V: Copy, const LANES: usize> {
+    pub(in crate::mechanics) work: Proto3Work<V, LANES>,
+    pub(in crate::mechanics) setup: Proto3BatchSetup<V, LANES>,
+    pub(in crate::mechanics) audited_hits: u64,
+    pub(in crate::mechanics) audited_budget_fallbacks: u64,
+    pub(in crate::mechanics) audited_other_fallbacks: u64,
+    pub(in crate::mechanics) audited_internal_replays: u64,
+    pub(in crate::mechanics) audited_leg_oct_hits: u64,
+    pub(in crate::mechanics) audited_leg_oct_budget_fallbacks: u64,
+    pub(in crate::mechanics) audited_leg_oct_other_fallbacks: u64,
+    pub(in crate::mechanics) leg_diag_enabled: bool,
+    pub(in crate::mechanics) leg_budget_rej_popcount: [u64; 9],
+    pub(in crate::mechanics) leg_scalar_fb_ns: u64,
+    pub(in crate::mechanics) leg_rest_targets_dirty: [bool; 2],
     #[cfg(target_arch = "x86_64")]
-    pub(super) leg_audit_in: super::legged_oct_avx2::LeggedOctAuditInputs,
+    pub(in crate::mechanics) leg_audit_in: super::legged_oct_avx2::LeggedOctAuditInputs,
 }
 
 #[cfg(target_arch = "x86_64")]
-pub(super) type Proto3QuadScratch = Proto3Scratch<F64x4, 4>;
+pub(in crate::mechanics) type Proto3QuadScratch = Proto3Scratch<F64x4, 4>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-pub(super) enum BatchFail {
-    Breach,
-    General,
-    BudgetExceed,
-    RetryExactAudit,
-}
 
 #[derive(Clone, Debug)]
 struct Proto3AuditBuf<const LANES: usize> {
@@ -537,7 +529,7 @@ struct Proto3AuditBuf<const LANES: usize> {
     gs_s_src: [u8; INLINE_STRUTS],
     jac_s_src: [u8; INLINE_STRUTS],
     h3_planar_phi: [[f64; LANES]; MAX_PAIR_HINGES],
-    h3_planar_valid_mask: u16,
+    h3_planar_valid_mask: HingeMask,
     is_hydro_bits: [u8; INLINE_NODES],
 }
 
@@ -1608,7 +1600,8 @@ macro_rules! define_proto3_backend {
                     let tol09 = <$vec_ty>::splat(0.09);
                     let half = <$vec_ty>::splat(0.5);
                     let z0 = core::hint::black_box(zero);
-                    for i in 0..INLINE_NODES {
+                    let n_acc = if WIDE_BODIES { n } else { INLINE_NODES };
+                    for i in 0..n_acc {
                         w.accx[i] = z0;
                         w.accy[i] = z0;
                         w.accz[i] = z0;
@@ -1616,8 +1609,8 @@ macro_rules! define_proto3_backend {
                     let mut t_deg = [0u8; INLINE_NODES];
                     macro_rules! commit_edge_len {
                         ($ei:expr, $epi:expr, $edx:expr, $el:expr, $einv:expr) => {{
-                            let e_i = ($ei) & 7;
-                            let e_pi = ($epi) & 7;
+                            let e_i = ($ei) & NODE_IX;
+                            let e_pi = ($epi) & NODE_IX;
                             let ex = $edx[0].vmul($einv);
                             let ey = $edx[1].vmul($einv);
                             let ez = $edx[2].vmul($einv);
@@ -1626,7 +1619,7 @@ macro_rules! define_proto3_backend {
                             w.edge_ex[e_i] = ex;
                             w.edge_ey[e_i] = ey;
                             w.edge_ez[e_i] = ez;
-                            w.edge_cache_mask |= 1u8 << e_i;
+                            w.edge_cache_mask |= (1 as NodeMask) << e_i;
                             w.accx[e_i] = w.accx[e_i].vadd(ex);
                             w.accy[e_i] = w.accy[e_i].vadd(ey);
                             w.accz[e_i] = w.accz[e_i].vadd(ez);
@@ -1643,7 +1636,7 @@ macro_rules! define_proto3_backend {
                         if p == 255 {
                             continue;
                         }
-                        let pi = usize::from(p) & 7;
+                        let pi = usize::from(p) & NODE_IX;
                         let dx = [
                             w.px[i].vsub(w.px[pi]),
                             w.py[i].vsub(w.py[pi]),
@@ -1710,7 +1703,7 @@ macro_rules! define_proto3_backend {
                         let deg2_len = deg2_len.min(INLINE_NODES);
                         macro_rules! finish_deg2_node {
                             ($idx:expr, $inv_t:expr, $norm_ok:expr) => {{
-                                let ii = ($idx) & 7;
+                                let ii = ($idx) & NODE_IX;
                                 let inv_t = $inv_t;
                                 let norm_ok = $norm_ok;
                                 let norm_x = w.accx[ii].vmul(inv_t);
@@ -1724,7 +1717,7 @@ macro_rules! define_proto3_backend {
                                     let mut rr = [zero; 3];
                                     pack_rot_axis(ii, colds, br_refs, &mut rr);
                                     if hot0[ii].parent != 255
-                                        && (w.edge_cache_mask & (1u8 << ii)) != 0
+                                        && (w.edge_cache_mask & ((1 as NodeMask) << ii)) != 0
                                     {
                                         let ex = w.edge_ex[ii];
                                         let ey = w.edge_ey[ii];
@@ -2189,8 +2182,8 @@ macro_rules! define_proto3_backend {
                         && usize::from(hf0.d1) < INLINE_NODES
                         && usize::from(hf0.d2) < INLINE_NODES
                 );
-                let (a, b, c) = (a & 7, b & 7, c & 7);
-                let (d1, d2) = (usize::from(hf0.d1) & 7, usize::from(hf0.d2) & 7);
+                let (a, b, c) = (a & NODE_IX, b & NODE_IX, c & NODE_IX);
+                let (d1, d2) = (usize::from(hf0.d1) & NODE_IX, usize::from(hf0.d2) & NODE_IX);
                 assert!(idx < MAX_PAIR_HINGES);
                 let (e1, e2, e3, vh, inv_lu, inv_lv, inv_p2, p1_div_p2, ih, inv_4hc2, gd0) = {
                     let tol12_safe = <$vec_ty>::splat(2e-12);
@@ -2215,11 +2208,11 @@ macro_rules! define_proto3_backend {
                     ];
                     let p_sq = dot3_v(p, p);
                     let mut ok0 = p_sq.vis_finite().vand(p_sq.vgt(hd_p_hi));
-                    let ue = usize::from(w.h_u_edge[idx]) & 7;
-                    let ve = usize::from(w.h_v_edge[idx]) & 7;
-                    let u_cached = (w.edge_cache_mask & (1u8 << ue)) != 0
+                    let ue = usize::from(w.h_u_edge[idx]) & NODE_IX;
+                    let ve = usize::from(w.h_v_edge[idx]) & NODE_IX;
+                    let u_cached = (w.edge_cache_mask & ((1 as NodeMask) << ue)) != 0
                         && w.edge_l[ue].vge(tol12_safe).vand(w.edge_l[ue].vis_finite()).movemask() == $all_mask;
-                    let v_cached = (w.edge_cache_mask & (1u8 << ve)) != 0
+                    let v_cached = (w.edge_cache_mask & ((1 as NodeMask) << ve)) != 0
                         && w.edge_l[ve].vge(tol12_safe).vand(w.edge_l[ve].vis_finite()).movemask() == $all_mask;
                     let u2 = if u_cached {
                         zero
@@ -2238,12 +2231,12 @@ macro_rules! define_proto3_backend {
                     if ok0.movemask() != $all_mask {
                         return unsafe { $vzu_ptr_with(w as *const _, false) };
                     }
-                    let inv_lu = if u_cached || (w.edge_cache_mask & (1u8 << ue)) != 0 {
+                    let inv_lu = if u_cached || (w.edge_cache_mask & ((1 as NodeMask) << ue)) != 0 {
                         w.edge_inv_l[ue]
                     } else {
                         one.vdiv(u2.vsqrt())
                     };
-                    let inv_lv = if v_cached || (w.edge_cache_mask & (1u8 << ve)) != 0 {
+                    let inv_lv = if v_cached || (w.edge_cache_mask & ((1 as NodeMask) << ve)) != 0 {
                         w.edge_inv_l[ve]
                     } else {
                         one.vdiv(v2.vsqrt())
@@ -2374,7 +2367,7 @@ macro_rules! define_proto3_backend {
                             let mut mw2 = zero;
                             for k in 0..len {
                                 debug_assert!(usize::from(hf0.dedup_idx[k]) < INLINE_NODES);
-                                let ni = usize::from(hf0.dedup_idx[k]) & 7;
+                                let ni = usize::from(hf0.dedup_idx[k]) & NODE_IX;
                                 let gk = [
                                     row.gw[k][0],
                                     row.gw[k][1],
@@ -2472,8 +2465,8 @@ macro_rules! define_proto3_backend {
                         &mut edges[step]
                     };
                     debug_assert!(usize::from(e.u) < INLINE_NODES && usize::from(e.v) < INLINE_NODES);
-                    let u = usize::from(e.u) & 7;
-                    let v = usize::from(e.v) & 7;
+                    let u = usize::from(e.u) & NODE_IX;
+                    let v = usize::from(e.v) & NODE_IX;
                     let dpx_u = dpx[u];
                     let dpy_u = dpy[u];
                     let dpz_u = dpz[u];
@@ -2526,8 +2519,8 @@ macro_rules! define_proto3_backend {
                         &mut struts[step]
                     };
                     debug_assert!(usize::from(s.u) < INLINE_NODES && usize::from(s.v) < INLINE_NODES);
-                    let u = usize::from(s.u) & 7;
-                    let v = usize::from(s.v) & 7;
+                    let u = usize::from(s.u) & NODE_IX;
+                    let v = usize::from(s.v) & NODE_IX;
                     let dpx_u = dpx[u];
                     let dpy_u = dpy[u];
                     let dpz_u = dpz[u];
@@ -2580,9 +2573,9 @@ macro_rules! define_proto3_backend {
                                 && usize::from(r.nodes[1]) < INLINE_NODES
                                 && usize::from(r.nodes[2]) < INLINE_NODES
                         );
-                        let n0 = usize::from(r.nodes[0]) & 7;
-                        let n1 = usize::from(r.nodes[1]) & 7;
-                        let n2 = usize::from(r.nodes[2]) & 7;
+                        let n0 = usize::from(r.nodes[0]) & NODE_IX;
+                        let n1 = usize::from(r.nodes[1]) & NODE_IX;
+                        let n2 = usize::from(r.nodes[2]) & NODE_IX;
                         debug_assert!(n0 != n1 && n1 != n2 && n0 != n2);
                         let mut c = r.c0;
                         c = c.vadd(dot3_v([r.gx[0], r.gy[0], r.gz[0]], [$dpx[n0], $dpy[n0], $dpz[n0]]));
@@ -2680,7 +2673,7 @@ macro_rules! define_proto3_backend {
                         let mut c = r.c0;
                         for k in 0..len {
                             debug_assert!(usize::from(nodes[k]) < INLINE_NODES);
-                            let ni = usize::from(nodes[k]) & 7;
+                            let ni = usize::from(nodes[k]) & NODE_IX;
                             let gk = &r.gw[k];
                             c = c.vadd(dot3_v([gk[0], gk[1], gk[2]], [$dpx[ni], $dpy[ni], $dpz[ni]]));
                         }
@@ -2711,7 +2704,7 @@ macro_rules! define_proto3_backend {
                         if upd_m == $all_mask {
                             if $do_jac {
                                 for k in 0..len {
-                                    let ni = usize::from(nodes[k]) & 7;
+                                    let ni = usize::from(nodes[k]) & NODE_IX;
                                     let gk = &r.gw[k];
                                     $accx[ni] = $accx[ni].vadd(dl.vmul(gk[3]));
                                     $accy[ni] = $accy[ni].vadd(dl.vmul(gk[4]));
@@ -2719,7 +2712,7 @@ macro_rules! define_proto3_backend {
                                 }
                             } else {
                                 for k in 0..len {
-                                    let ni = usize::from(nodes[k]) & 7;
+                                    let ni = usize::from(nodes[k]) & NODE_IX;
                                     let gk = &r.gw[k];
                                     $dpx[ni] = $dpx[ni].vadd(dl.vmul(gk[3]));
                                     $dpy[ni] = $dpy[ni].vadd(dl.vmul(gk[4]));
@@ -2728,7 +2721,7 @@ macro_rules! define_proto3_backend {
                             }
                         } else if $do_jac {
                             for k in 0..len {
-                                let ni = usize::from(nodes[k]) & 7;
+                                let ni = usize::from(nodes[k]) & NODE_IX;
                                 let gk = &r.gw[k];
                                 $accx[ni] = <$vec_ty>::vselect(upd, $accx[ni].vadd(dl.vmul(gk[3])), $accx[ni]);
                                 $accy[ni] = <$vec_ty>::vselect(upd, $accy[ni].vadd(dl.vmul(gk[4])), $accy[ni]);
@@ -2736,7 +2729,7 @@ macro_rules! define_proto3_backend {
                             }
                         } else {
                             for k in 0..len {
-                                let ni = usize::from(nodes[k]) & 7;
+                                let ni = usize::from(nodes[k]) & NODE_IX;
                                 let gk = &r.gw[k];
                                 $dpx[ni] = <$vec_ty>::vselect(upd, $dpx[ni].vadd(dl.vmul(gk[3])), $dpx[ni]);
                                 $dpy[ni] = <$vec_ty>::vselect(upd, $dpy[ni].vadd(dl.vmul(gk[4])), $dpy[ni]);
@@ -3179,9 +3172,9 @@ macro_rules! define_proto3_backend {
                             let wi = (base + j) & 15;
                             let j = j & 7;
                             let (a, b, c) = (
-                                usize::from(w.web_a[wi]) & 7,
-                                usize::from(w.web_b[wi]) & 7,
-                                usize::from(w.web_c[wi]) & 7,
+                                usize::from(w.web_a[wi]) & NODE_IX,
+                                usize::from(w.web_b[wi]) & NODE_IX,
+                                usize::from(w.web_c[wi]) & NODE_IX,
                             );
                             let ab = [
                                 w.px[b].vsub(w.px[a]),
@@ -3218,9 +3211,9 @@ macro_rules! define_proto3_backend {
                                 continue;
                             }
                             let (a, b, c) = (
-                                usize::from(w.web_a[wi]) & 7,
-                                usize::from(w.web_b[wi]) & 7,
-                                usize::from(w.web_c[wi]) & 7,
+                                usize::from(w.web_a[wi]) & NODE_IX,
+                                usize::from(w.web_b[wi]) & NODE_IX,
+                                usize::from(w.web_c[wi]) & NODE_IX,
                             );
                             let inv_a2 = a2_inv[j];
                             let area = half.vmul(a2_in[j]);
@@ -3317,9 +3310,9 @@ macro_rules! define_proto3_backend {
                                     continue;
                                 }
                                 let (a, b, c) = (
-                                    usize::from(w.web_a[wi]) & 7,
-                                    usize::from(w.web_b[wi]) & 7,
-                                    usize::from(w.web_c[wi]) & 7,
+                                    usize::from(w.web_a[wi]) & NODE_IX,
+                                    usize::from(w.web_b[wi]) & NODE_IX,
+                                    usize::from(w.web_c[wi]) & NODE_IX,
                                 );
                                 let rx = w.vx[a]
                                     .vadd(w.vx[b])
@@ -3374,9 +3367,9 @@ macro_rules! define_proto3_backend {
                                     continue;
                                 }
                                 let (a, b, c) = (
-                                    usize::from(w.web_a[wi]) & 7,
-                                    usize::from(w.web_b[wi]) & 7,
-                                    usize::from(w.web_c[wi]) & 7,
+                                    usize::from(w.web_a[wi]) & NODE_IX,
+                                    usize::from(w.web_b[wi]) & NODE_IX,
+                                    usize::from(w.web_c[wi]) & NODE_IX,
                                 );
                                 let speed2 = unsafe { sp2s[j].assume_init() };
                                 let speed = sp_in[j];
@@ -3459,7 +3452,7 @@ macro_rules! define_proto3_backend {
                     let mut det_ok_all = one.veq(one);
                     macro_rules! web_cov_det_step {
                         ($j:expr) => {{
-                            let j = ($j) & 7;
+                            let j = ($j) & NODE_IX;
                             let (sp_par, sp_perp, tx, ty, tz) = {
                                 let tx = w.tx[j];
                                 let ty = w.ty[j];
@@ -3531,7 +3524,7 @@ macro_rules! define_proto3_backend {
                         // Holds `safe_vp2` first, then overwritten in-place with `sp_perp`.
                         let mut sp_perp_buf = [one; INLINE_NODES];
                         for j in 0..n {
-                            let j = j & 7;
+                            let j = j & NODE_IX;
                             let tx = w.tx[j];
                             let ty = w.ty[j];
                             let tz = w.tz[j];
@@ -3580,7 +3573,7 @@ macro_rules! define_proto3_backend {
                             }
                         }
                         for j in 0..n {
-                            let j = j & 7;
+                            let j = j & NODE_IX;
                             let tx = w.tx[j];
                             let ty = w.ty[j];
                             let tz = w.tz[j];
@@ -3634,7 +3627,7 @@ macro_rules! define_proto3_backend {
                     }
                     if all_cov {
                         for j in 0..n {
-                            let j = j & 7;
+                            let j = j & NODE_IX;
                             let inv = invs[j];
                             let [c00, c01, c02, c11, c12, c22] = w.weff_mat[j];
                             let w00 = c00.vmul(inv);
@@ -3656,7 +3649,7 @@ macro_rules! define_proto3_backend {
                         }
                     } else {
                         for j in 0..n {
-                            let j = j & 7;
+                            let j = j & NODE_IX;
                             if w.has_web_node[j] {
                                 let inv = invs[j];
                                 let [c00, c01, c02, c11, c12, c22] = w.weff_mat[j];
@@ -3915,7 +3908,7 @@ macro_rules! define_proto3_backend {
             $(#[$tf_attr])*
             #[inline]
             #[allow(clippy::too_many_arguments)]
-            pub(super) fn step_batch_inner(
+            pub(in crate::mechanics) fn step_batch_inner(
                 info: &PrecheckedBatch,
                 ms: &mut [&mut Mechanics; $lanes],
                 gs: &[&Graph; $lanes],
@@ -3953,7 +3946,7 @@ macro_rules! define_proto3_backend {
             $(#[$tf_attr])*
             #[inline]
             #[allow(clippy::too_many_arguments)]
-            pub(super) fn step_batch_inner_audited(
+            pub(in crate::mechanics) fn step_batch_inner_audited(
                 info: &PrecheckedBatch,
                 ms: &mut [&mut Mechanics; $lanes],
                 gs: &[&Graph; $lanes],
@@ -5266,16 +5259,16 @@ macro_rules! define_proto3_backend {
                                 && usize::from(b_u8) < n
                                 && usize::from(c_u8) < n
                         );
-                        w.h_u_edge[idx] = if hot0[usize::from(a_u8) & 7].parent == b_u8 {
+                        w.h_u_edge[idx] = if hot0[usize::from(a_u8) & NODE_IX].parent == b_u8 {
                             a_u8
-                        } else if hot0[usize::from(b_u8) & 7].parent == a_u8 {
+                        } else if hot0[usize::from(b_u8) & NODE_IX].parent == a_u8 {
                             b_u8
                         } else {
                             0
                         };
-                        w.h_v_edge[idx] = if hot0[usize::from(c_u8) & 7].parent == b_u8 {
+                        w.h_v_edge[idx] = if hot0[usize::from(c_u8) & NODE_IX].parent == b_u8 {
                             c_u8
-                        } else if hot0[usize::from(b_u8) & 7].parent == c_u8 {
+                        } else if hot0[usize::from(b_u8) & NODE_IX].parent == c_u8 {
                             b_u8
                         } else {
                             0
@@ -5449,8 +5442,8 @@ macro_rules! define_proto3_backend {
                                 let tl_v = if unchanged.movemask() == $all_mask {
                                     rest_l_v
                                 } else {
-                                    let lu = w.t_len[usize::from(cs0.u) & 7];
-                                    let lv = w.t_len[usize::from(cs0.v) & 7];
+                                    let lu = w.t_len[usize::from(cs0.u) & NODE_IX];
+                                    let lv = w.t_len[usize::from(cs0.v) & NODE_IX];
                                     let mut cos_out = core::mem::MaybeUninit::uninit();
                                     unsafe { $cos_sym_out_fn(&target_a, &mut cos_out) };
                                     let cos_a = unsafe { cos_out.assume_init() };
@@ -5505,9 +5498,9 @@ macro_rules! define_proto3_backend {
                                 && usize::from(webs0[wi][1]) < n
                                 && usize::from(webs0[wi][2]) < n
                         );
-                        let a = usize::from(webs0[wi][0]) & 7;
-                        let b = usize::from(webs0[wi][1]) & 7;
-                        let c = usize::from(webs0[wi][2]) & 7;
+                        let a = usize::from(webs0[wi][0]) & NODE_IX;
+                        let b = usize::from(webs0[wi][1]) & NODE_IX;
+                        let c = usize::from(webs0[wi][2]) & NODE_IX;
                         w.web_a[wi] = webs0[wi][0];
                         w.web_b[wi] = webs0[wi][1];
                         w.web_c[wi] = webs0[wi][2];
@@ -5942,8 +5935,8 @@ macro_rules! define_proto3_backend {
                     if p == 255 {
                         continue;
                     }
-                    let pi = usize::from(p) & 7;
-                    let e_bit = 1u8 << (i & 7);
+                    let pi = usize::from(p) & NODE_IX;
+                    let e_bit = (1 as NodeMask) << (i & NODE_IX);
                     let (l, g) = if (w.edge_cache_mask & e_bit) != 0 {
                         (w.edge_l[i], [w.edge_ex[i], w.edge_ey[i], w.edge_ez[i]])
                     } else {
@@ -6011,9 +6004,9 @@ macro_rules! define_proto3_backend {
                 for idx in 0..n_h {
                     let hg0 = &hh0[idx];
                     let (a, b, c) = (
-                        usize::from(hg0.a) & 7,
-                        usize::from(hg0.b) & 7,
-                        usize::from(hg0.c) & 7,
+                        usize::from(hg0.a) & NODE_IX,
+                        usize::from(hg0.b) & NODE_IX,
+                        usize::from(hg0.c) & NODE_IX,
                     );
                     let comp = w.h_src_comp[idx];
                     let wj = w.h_wj[idx];
@@ -6128,7 +6121,7 @@ macro_rules! define_proto3_backend {
                                 if let Some(aud) = aud_opt.as_deref_mut() {
                                     if hr_idx < MAX_PAIR_HINGES {
                                         aud.h3_planar_phi[hr_idx] = phi_p.to_array();
-                                        aud.h3_planar_valid_mask |= 1u16 << hr_idx;
+                                        aud.h3_planar_valid_mask |= (1 as HingeMask) << hr_idx;
                                     }
                                 }
                             }
@@ -6233,8 +6226,8 @@ macro_rules! define_proto3_backend {
                 if n_struts > 0 {
                     for s_idx in 0..n_struts {
                         let (ui, vi) = (
-                            usize::from(w.s_src_u[s_idx]) & 7,
-                            usize::from(w.s_src_v[s_idx]) & 7,
+                            usize::from(w.s_src_u[s_idx]) & NODE_IX,
+                            usize::from(w.s_src_v[s_idx]) & NODE_IX,
                         );
                         let dx = [
                             w.old_px[vi].vsub(w.old_px[ui]),
@@ -6434,7 +6427,7 @@ macro_rules! define_proto3_backend {
                                 && USE_PLANAR
                                 && !hh.unsigned_3d
                                 && !hf_slices[l][idx].well_supported();
-                            let dca = if in_plane && (aud.h3_planar_valid_mask & (1u16 << hr_idx)) != 0 {
+                            let dca = if in_plane && (aud.h3_planar_valid_mask & ((1 as HingeMask) << hr_idx)) != 0 {
                                 let err0 = c0_a[l];
                                 let phi = aud.h3_planar_phi[hr_idx][l];
                                 let err_c = wrap_hinge_err(phi - cand_t);
@@ -7442,6 +7435,9 @@ macro_rules! define_proto3_backend {
                 mut audit_buf: Option<&mut Proto3AuditBuf<$lanes>>,
                 ledgers_out: Option<&mut [LaneWorkLedger; $lanes]>,
             ) -> Result<(), BatchFail> {
+                if HAS_WEBS && WIDE_BODIES {
+                    return Err(BatchFail::General);
+                }
                 let t_setup0 = if PROF && HAS_WEBS {
                     Some(std::time::Instant::now())
                 } else {
@@ -8142,7 +8138,14 @@ macro_rules! define_proto3_backend {
                                 || !aud.act_work_net_j[l].is_finite()
                                 || !aud.substep_work_pos_j[l].is_finite()
                                 || !aud.substep_work_net_j[l].is_finite();
-                            if nf || (enforce_budget && aw > aud.budget_j[l]) {
+                            // Both solvers add the same terms >= 0 (one per hinge, at most 32), in
+                            // another order: < 1e-14 apart. So close to a budget the scalar decides.
+                            let cap = if WIDE_BODIES {
+                                aud.budget_j[l] * (1.0 - 1e-9)
+                            } else {
+                                aud.budget_j[l]
+                            };
+                            if nf || (enforce_budget && aw > cap) {
                                 return unsafe { $exit_vzu(Err(BatchFail::BudgetExceed)) };
                             }
                         }
@@ -8318,7 +8321,7 @@ define_proto3_backend!(
 
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments, dead_code)]
-pub(super) unsafe fn try_step_pelagic_proto3_quad_avx2(
+pub(in crate::mechanics) unsafe fn try_step_pelagic_proto3_quad_avx2(
     m0: &mut Mechanics,
     m1: &mut Mechanics,
     m2: &mut Mechanics,
@@ -8357,7 +8360,7 @@ pub(super) unsafe fn try_step_pelagic_proto3_quad_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn try_step_pelagic_proto3_quad_avx2_with_hint(
+pub(in crate::mechanics) unsafe fn try_step_pelagic_proto3_quad_avx2_with_hint(
     m0: &mut Mechanics,
     m1: &mut Mechanics,
     m2: &mut Mechanics,
@@ -8408,7 +8411,7 @@ pub(super) unsafe fn try_step_pelagic_proto3_quad_avx2_with_hint(
             &scales,
             &turns,
             &envs,
-            &mut scratch.proto3,
+            quad_proto3_scratch(scratch),
             prof_arg,
             &mut out,
         )
@@ -8432,7 +8435,7 @@ pub(super) unsafe fn try_step_pelagic_proto3_quad_avx2_with_hint(
 
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments, dead_code)]
-pub(super) unsafe fn try_step_pelagic_proto3_quad_avx2_audited_opts(
+pub(in crate::mechanics) unsafe fn try_step_pelagic_proto3_quad_avx2_audited_opts(
     m0: &mut Mechanics,
     m1: &mut Mechanics,
     m2: &mut Mechanics,
@@ -8474,7 +8477,7 @@ pub(super) unsafe fn try_step_pelagic_proto3_quad_avx2_audited_opts(
 
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn try_step_pelagic_proto3_quad_avx2_audited_opts_with_hint(
+pub(in crate::mechanics) unsafe fn try_step_pelagic_proto3_quad_avx2_audited_opts_with_hint(
     m0: &mut Mechanics,
     m1: &mut Mechanics,
     m2: &mut Mechanics,
@@ -8534,7 +8537,7 @@ pub(super) unsafe fn try_step_pelagic_proto3_quad_avx2_audited_opts_with_hint(
                 budgets,
                 enforce_budget,
                 collect_ledgers,
-                &mut scratch.proto3,
+                quad_proto3_scratch(scratch),
                 prof_arg,
                 &mut out,
                 &mut aud,
@@ -8565,7 +8568,7 @@ pub(super) unsafe fn try_step_pelagic_proto3_quad_avx2_audited_opts_with_hint(
                     budgets,
                     enforce_budget,
                     true,
-                    &mut scratch.proto3,
+                    quad_proto3_scratch(scratch),
                     prof_arg,
                     &mut out,
                     &mut aud,
@@ -8593,7 +8596,7 @@ pub(super) unsafe fn try_step_pelagic_proto3_quad_avx2_audited_opts_with_hint(
 
 #[cfg(target_arch = "x86_64")]
 #[allow(dead_code, clippy::too_many_arguments)]
-pub(super) unsafe fn try_step_pelagic_proto3_quad_avx2_audited(
+pub(in crate::mechanics) unsafe fn try_step_pelagic_proto3_quad_avx2_audited(
     m0: &mut Mechanics,
     m1: &mut Mechanics,
     m2: &mut Mechanics,
@@ -8633,7 +8636,7 @@ pub(super) unsafe fn try_step_pelagic_proto3_quad_avx2_audited(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn try_step_pelagic_proto3_pair_sse2_audited(
+pub(in crate::mechanics) fn try_step_pelagic_proto3_pair_sse2_audited(
     m0: &mut Mechanics,
     m1: &mut Mechanics,
     g0: &Graph,
@@ -8714,7 +8717,7 @@ pub(super) fn try_step_pelagic_proto3_pair_sse2_audited(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn try_step_pelagic_proto3_pair_sse2(
+pub(in crate::mechanics) fn try_step_pelagic_proto3_pair_sse2(
     m0: &mut Mechanics,
     m1: &mut Mechanics,
     g0: &Graph,

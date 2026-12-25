@@ -13307,6 +13307,15 @@ struct RestPose {
     pos: Box<[[f64; 3]]>,
 }
 
+impl RestPose {
+    fn same_bits(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.center.map(f64::to_bits) == other.center.map(f64::to_bits)
+            && self.pos.len() == other.pos.len()
+            && self.pos.iter().flatten().zip(other.pos.iter().flatten()).all(|(a, b)| a.to_bits() == b.to_bits())
+    }
+}
+
 /// Last rest pose of one organism. Most bodies of a mature world never hold live node state and
 /// keep graph and heading, while positions are asked for every tick.
 #[derive(Debug, Default)]
@@ -14081,6 +14090,7 @@ impl Organism {
         let mut memo = self.brain.rest_pose.0.try_lock().ok();
         if let Some(pose) = memo.as_deref().and_then(|m| m.as_deref()) {
             if pose.key == key {
+                debug_assert!(pose.same_bits(&self.build_rest_pose(key)), "stale rest pose {key:?}");
                 place(pose);
                 return n;
             }
@@ -34513,7 +34523,7 @@ impl Life {
                                                 surviving_j;
                                         }
                                     }
-                                    if pairing_enabled {
+                                    if pairing_enabled && (use_quad || n_act <= 8) {
                                         let pair_opt = o.mechanics.single_medium_pair_keys_prefloored(
                                             &o.graph,
                                             n_act,
@@ -53309,6 +53319,221 @@ mod tests {
         assert_eq!(life.water_total(), led.amount(Pool::Living, Species::Water));
         assert_eq!(life.organic_total(), led.amount(Pool::Living, Species::Organic));
         assert_eq!(led.totals(), init_tot);
+    }
+
+    /// The memoised pose of a body without live node state.
+    fn memo_pose_key(o: &Organism) -> Option<RestPoseKey> {
+        o.brain.rest_pose.0.lock().unwrap().as_ref().map(|p| p.key)
+    }
+
+    /// Asks `o` for its posed nodes twice (the second answer must come from the memo) and compares
+    /// both with a clone, which starts without a memo.
+    fn assert_pose_memo_is_fresh(o: &Organism, label: &str, on_dry_land: bool) {
+        let ask = |o: &Organism| {
+            let mut out = [[f64::NAN; 3]; MAX_NODES];
+            let n = o.aligned_active_node_positions(o.nodes, on_dry_land, &mut out);
+            (n, out.map(|p| p.map(f64::to_bits)))
+        };
+        let first = ask(o);
+        let key = memo_pose_key(o).expect("a posed body keeps its pose");
+        assert_eq!(key.n, o.nodes, "{label}");
+        assert_eq!(key.on_dry_land, on_dry_land, "{label}");
+        let hit = ask(o);
+        assert_eq!(memo_pose_key(o), Some(key), "{label}: second query must hit");
+        let cold = o.clone();
+        assert!(memo_pose_key(&cold).is_none(), "{label}: a clone starts cold");
+        mechanics::forget_calibration(&cold.graph, cold.nodes);
+        let fresh = ask(&cold);
+        assert_eq!(first, fresh, "{label}: first query differs from a fresh pose");
+        assert_eq!(hit, fresh, "{label}: memo hit differs from a fresh pose");
+        let memo = o.brain.rest_pose.0.lock().unwrap();
+        assert!(memo.as_ref().unwrap().same_bits(&cold.build_rest_pose(key)), "{label}");
+    }
+
+    #[test]
+    fn rest_pose_memo_hit_equals_fresh_pose() {
+        let mut bodies: Vec<(&'static str, Genome)> = development::eight_form_fixtures().to_vec();
+        bodies.push(("swimmer", development::anguilliform_swimmer_fixture()));
+        let mut over_8 = 0;
+        let mut footed = 0;
+        for (label, genome) in bodies {
+            let planned = development::develop(&genome, 1.0, 0.0).nodes.len().min(MAX_NODES);
+            for n in [2, 5, planned] {
+                let n = n.min(planned);
+                let mut o = Organism::born(7, 0, 0, 0, 1, genome.clone(), 0, [0.3, -1.7, -2.0], 900, 0);
+                o.nodes = n;
+                assert!(o.mechanics.pos.is_empty(), "{label}: newborn body has no live nodes");
+                over_8 += usize::from(n > 8);
+                footed += usize::from(mechanics::has_lateral_feet(&o.graph, n));
+                // One body through all keys: every change of heading or ground must miss.
+                for heading in [0.0, -0.0, 0.7, -2.9, 9.5] {
+                    o.heading_rad = heading;
+                    for dry in [false, true] {
+                        assert_pose_memo_is_fresh(&o, &format!("{label} n={n} h={heading} dry={dry}"), dry);
+                    }
+                }
+                // Moving the body keeps the memo and only translates.
+                let key = memo_pose_key(&o);
+                o.position = [12.5, 3.25, -0.75];
+                assert_pose_memo_is_fresh(&o, label, true);
+                assert_eq!(memo_pose_key(&o), key, "{label}: position is not part of the pose");
+            }
+        }
+        assert!(over_8 >= 4 && footed >= 1, "fixtures too narrow: {over_8} large, {footed} footed");
+    }
+
+    #[test]
+    fn rest_pose_memo_follows_severing_and_regeneration() {
+        let mut severed = 0;
+        for (label, genome) in development::eight_form_fixtures() {
+            let mut led = inventory();
+            let m = Reaction::Photosynthesis.react(&mut led, 900).unwrap();
+            let mut o = Organism::born(8, 0, 0, 0, 1, genome, 0, [0.0, 0.0, -2.0], m, 400_000);
+            o.nodes = o.graph.nodes.len().min(12);
+            o.heading_rad = 1.1;
+            assert_pose_memo_is_fresh(&o, label, false);
+            let whole = memo_pose_key(&o).unwrap();
+            let (lost, _) = o.sever_limb_with_loss(o.nodes - 1, &mut led).unwrap();
+            assert!(lost > 0, "{label}: nothing severed");
+            assert!(o.mechanics.pos.is_empty());
+            severed += 1;
+            for dry in [false, true] {
+                assert_pose_memo_is_fresh(&o, label, dry);
+            }
+            let stump = memo_pose_key(&o).unwrap();
+            assert_ne!((whole.n, whole.revision), (stump.n, stump.revision), "{label}");
+            let (mut spent, mut detritus) = (0i128, 0i64);
+            let regrown = o
+                .graph
+                .regenerate_step_active(
+                    &o.genome, 1.0, 0.0, &mut o.biomass, &mut o.atp_uj, &mut spent, NODE_MASS,
+                    SYNTHESIS_COST_UJ, &mut led, &mut detritus, &mut o.nodes,
+                )
+                .unwrap();
+            assert!(regrown > 0, "{label}: nothing regrown");
+            for dry in [true, false] {
+                assert_pose_memo_is_fresh(&o, label, dry);
+            }
+            let healed = memo_pose_key(&o).unwrap();
+            assert_ne!((healed.n, healed.revision), (stump.n, stump.revision), "{label}");
+        }
+        assert_eq!(severed, 8);
+    }
+
+    #[test]
+    fn spore_traits_equal_fresh_development_and_leave_with_their_spores() {
+        let mut led = inventory();
+        let mut life = Life::new(3, &mut led);
+        life.spores.clear();
+        life.scratch_one_node_traits.clear();
+        let spore = |id: u64, genome: Genome, biomass: i64| DormantSpore {
+            id,
+            parent: 0,
+            orig_birth_tick: 0,
+            generation: 1,
+            cell: id as usize % CELLS,
+            position: [0.0, 0.0, -3.5],
+            genome,
+            biomass,
+            autotrophic_stock: 0.0,
+            encyst_tick: 0,
+            fixed: 0,
+            ingested: 0,
+            oxidized: 0,
+            fermented: 0,
+            second_parent: 0,
+            damage: 0.0,
+            senescence_load_ppm: 0,
+            senescence_rem: 0,
+            last_senescence_tick: 0,
+            dismantled_struct_c: 0,
+        };
+        let variant = |k: u64| {
+            let mut forms = development::eight_form_fixtures();
+            let mut g = forms[k as usize % 8].1.clone();
+            forms[0].1 = basal(false);
+            g.loci[0].weights[2] = g.loci[0].weights[2].wrapping_add((k / 8) as i16 * 37);
+            g
+        };
+        let bits = |t: &OneNodeTraits| {
+            (
+                [t.r0_raw, t.r0_wake, t.gut_bar, t.lipid_frac, t.uv_shield, t.density_kg_m3].map(f64::to_bits),
+                t.expr,
+            )
+        };
+        let check = |life: &mut Life, tick: u64| {
+            let hashes = life.refresh_spore_traits(tick);
+            assert!(hashes.is_sorted());
+            assert_eq!(hashes.len(), life.spores.iter().filter(|s| s.biomass >= NODE_MASS).count());
+            for (h, idx) in &hashes {
+                let genome = &life.spores[*idx].genome;
+                assert_eq!(*h, genome_fast_hash128(genome));
+                let fresh = Life::compute_one_node_traits(genome);
+                assert_eq!(bits(&life.scratch_one_node_traits[h]), bits(&fresh), "tick {tick} spore {idx}");
+            }
+        };
+        // Each genome twice, so that later calls answer from the memo; one spore is too small.
+        for k in 0..80u64 {
+            life.spores.push(spore(k, variant(k % 40), NODE_MASS));
+        }
+        life.spores.push(spore(80, variant(41), NODE_MASS - 1));
+        check(&mut life, 1);
+        assert_eq!(life.scratch_one_node_traits.len(), 40);
+        check(&mut life, 2);
+        assert_eq!(life.scratch_one_node_traits.len(), 40);
+        // Survivors are looked up by genome, not by index.
+        life.spores.drain(0..30);
+        life.spores.push(spore(90, variant(50), NODE_MASS));
+        check(&mut life, 3);
+        assert_eq!(life.scratch_one_node_traits.len(), 41);
+        // Traits without a spore leave once they outnumber the live ones.
+        let gone = life.scratch_one_node_traits[&genome_fast_hash128(&variant(50))];
+        for k in 0..1200u64 {
+            life.scratch_one_node_traits.insert((k, 0), gone);
+        }
+        check(&mut life, 4);
+        assert_eq!(life.scratch_one_node_traits.len(), 41);
+    }
+
+    #[test]
+    fn restored_organism_carries_the_same_graph_scalars() {
+        let scalars = |o: &Organism| {
+            assert!(o.cached_biomech_valid && o.cached_expr_valid);
+            assert_eq!(o.cached_density_key, o.density_cache_key());
+            (
+                [
+                    o.cached_density_radius.0,
+                    o.cached_density_radius.1,
+                    o.cached_root_r_p,
+                    o.cached_opt_r_est,
+                    o.cached_optical_span_m,
+                    o.cached_canopy_height_m,
+                    o.cached_built_lipid,
+                    o.cached_built_gut_bar,
+                    o.cached_uv_shield,
+                    o.cached_neural_rec,
+                    o.cached_muscle_gain,
+                ]
+                .map(f64::to_bits),
+                o.cached_expr_bits,
+                o.heading_sincos_fast().0.to_bits(),
+                o.heading_sincos_fast().1.to_bits(),
+            )
+        };
+        for (label, genome) in development::eight_form_fixtures() {
+            for (n, live) in [(1, false), (4, true), (9, false), (usize::MAX, true)] {
+                let mut o = Organism::born(9, 0, 0, 0, 1, genome.clone(), 0, [0.0, 0.0, -2.0], 900, 0);
+                o.nodes = n.min(o.graph.nodes.len());
+                o.heading_rad = 0.4;
+                if live {
+                    o.sync_mechanics([0.0; 3]);
+                } else {
+                    o.refresh_biomech_cache();
+                }
+                let back: Organism = bincode::deserialize(&bincode::serialize(&o).unwrap()).unwrap();
+                assert_eq!(scalars(&back), scalars(&o), "{label} n={n} live={live}");
+            }
+        }
     }
 }
 

@@ -27,7 +27,9 @@ This section supersedes section 0. Owner decisions are in `docs/DECISIONS.md`. N
 ### Open
 1. Eruption trial on a mature world, and the first 200,000-tick worlds on `v21-r2`.
 2. Evolution rounds for Gate 2A (at most 4 rounds or 12 days). Why swimming does not evolve, what to try and how to start: `docs/EVOLUTION_BRIEF.md`. First result (`docs/EVOLUTION_ROUNDS.md`): swimmers that already exist fade under `v21-r2`, from 2.5 % to 0.8 % of all bodies in 8,192 ticks.
-3. Most CPU of the 200,000-tick world goes to live bodies with more than 8 nodes, which have no batch solver path.
+3. Live bodies with 9 to 32 nodes are now solved four at a time (AVX2, same bits as the scalar solver); bodies of that size with webs, struts or
+   hydro nodes still go one by one. CPU old/new, measured twice by different authors: 1.34 and 1.27 on the world with the most large bodies, 1.24
+   and 1.16 on `w1_control`, 1.05 and 1.04 on `w1_seed21`, 1.02 on a young world. No newest long-run world reaches the 1.25 that was aimed at.
 4. Some streamed bodies reach up to 2.8 cm below the bed of their cell. Cause not yet known.
 5. Anchored flora is streamed without size or shape, so the browser cannot draw it.
 6. `diag-fused` fails its pinned hash. The pin predates checkpoint formats 13 to 15; nothing else is known to differ, but that is not proven for its virus-seeded world.
