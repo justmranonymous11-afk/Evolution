@@ -191,7 +191,8 @@ function source() {
 }
 /** This very moment in the full resolution: drawn again until everything in it is loaded and exposed. */
 async function shoot(name, what) {
-  const again = 'app.wake(); app.draw(app.renderer, performance.now())'
+  // While the clock is held the camera cannot ease after the body it follows, so it is put where it was going.
+  const again = 'if (app.nav.following && !app.nav.flying) app.nav.snap = true; app.wake(); app.draw(app.renderer, performance.now())'
   // Nothing moves while the picture is made; afterwards the page has the time that passed.
   const from = Date.now()
   // The clock can only be stopped at a time to come, and a busy page is late.
