@@ -1,9 +1,11 @@
-/** Planet mesh for orbit and a finer bed around the focus for close range. */
+/** Planet mesh for orbit, with the illustrative terrain on it, and a finer bed around the focus for close range. */
+import { cubeTexel } from '../geo/cube'
 import { icosphere } from '../geo/icosphere'
 import type { Surface } from '../geo/surface'
 import { add, length, scale, sub, unit, type V3 } from '../geo/vec'
 import { compass } from '../camera/view'
 import { buffer, type GL, type Program } from './gl'
+import { TERRAIN_SIZE, type Terrain } from './terrain'
 
 const PLANET_LEVEL = 7
 const RINGS = 150
@@ -23,6 +25,7 @@ class Shell {
   private readonly count: number
   private readonly gl: GL
   private readonly store: WebGLBuffer
+  private readonly lift: WebGLBuffer
 
   constructor(gl: GL, vertexCount: number, indices: Uint32Array) {
     this.gl = gl
@@ -35,6 +38,9 @@ class Shell {
     gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0)
     gl.enableVertexAttribArray(1)
     gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12)
+    this.lift = buffer(gl, gl.ARRAY_BUFFER, 4 * vertexCount, gl.STATIC_DRAW)
+    gl.enableVertexAttribArray(2)
+    gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 4, 0)
     buffer(gl, gl.ELEMENT_ARRAY_BUFFER, indices)
     gl.bindVertexArray(null)
   }
@@ -42,6 +48,12 @@ class Shell {
   upload(): void {
     this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.store)
     this.gl.bufferSubData(this.gl.ARRAY_BUFFER, 0, this.vertices)
+  }
+
+  /** Height the terrain adds to each vertex, metres. */
+  raise(lift: Float32Array): void {
+    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.lift)
+    this.gl.bufferSubData(this.gl.ARRAY_BUFFER, 0, lift)
   }
 
   draw(p: Program, eye: V3): void {
@@ -91,6 +103,15 @@ export class Ground {
     const moved = length(sub(focusDir, this.patchDir)) * surface.radiusM
     if (this.patch.revision === surface.revision && moved < PATCH_STEP_M) return
     this.buildPatch(surface, focusDir)
+  }
+
+  raise(terrain: Terrain): void {
+    const d = this.directions
+    this.planet.raise(Float32Array.from({ length: d.length / 3 }, (_, i) => {
+      const dir: V3 = [d[3 * i], d[3 * i + 1], d[3 * i + 2]]
+      const t = 4 * cubeTexel(dir, TERRAIN_SIZE)
+      return terrain[t] * dir[0] + terrain[t + 1] * dir[1] + terrain[t + 2] * dir[2]
+    }))
   }
 
   private buildPatch(surface: Surface, dir: V3): void {

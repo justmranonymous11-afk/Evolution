@@ -17,7 +17,9 @@ world-server with `--static-dir web-client/dist` serves it itself.
 Page options: `?world=0`, `pixels=1` (fixed pixel ratio), `texture=0` (streamed fields only), `hud=0`.
 
 Drag to move, wheel or pinch to zoom, right-drag or shift-arrows to orbit, click a place or an
-organism to fly there, Escape to let go.
+organism to fly there, Escape to let go. The list of places folds near organisms and opens with its
+heading. The first view is turned to the day side with the most coast and life, a glint on the sea
+and the fewest peaks before the eye, so north need not be up.
 
 The panel describes the picture, not the socket: "Tick" is the tick that is drawn, the speed is the
 server's own (`/api/health`), and "Live" gives way to "Behind by N ticks" once the picture is more
@@ -30,12 +32,18 @@ line below it gives the tick of that count.
 npm run typecheck
 npm test
 npm run shots -- --url http://127.0.0.1:8080 --out <folder>
+npm run interact -- --url http://127.0.0.1:8080 --out <folder>
 ```
 
 `shots` needs a served page, a world-server and a globally installed playwright. It takes seven
-1600x900 pictures (two of the planet, a sea bed, three bodies, a fourth body with its card) and fails on any console, page, request or shader error, and when the organism it
-selected is not in the picture. It prints, but does not fail on, the software rasteriser's note that
+1600x900 pictures (two of the planet, a sea bed, three bodies, a fourth body with its card) and fails
+on any console, page, request or shader error, and when the organism it selected is not in the picture. It prints, but does not fail on, the software rasteriser's note that
 reading a picture back stalls it. A close-up takes one to two minutes on a busy machine.
+
+`interact` needs the same. It works the page with a real mouse and keyboard: drag, wheel from the
+planet to the sea bed, click on an organism, Escape, click on a place, the lamp and texture buttons
+and `texture=0`. With `--out` it also saves a flight from the planet to a sea bed as eight pictures
+and fails on an empty one, one that is mostly white, or a step backwards.
 
 ## Layout
 
@@ -70,8 +78,15 @@ Computed from those:
 - The tint of living carbon has the mean pigment of the organisms counted in each cell, weighted by
   their size. Before the first count there is no tint, and carbon in a cell without counted
   organisms is left untinted.
-- Light scattered in air, cloud and water uses fixed coefficients: clear air, clear sea water, and
-  Lacis and Hansen's reflectance for the streamed cloud optical depth.
+- Light scattered in air, cloud and water uses fixed coefficients: clear air, coastal sea water in
+  which one sees about 8 m far, and Lacis and Hansen's reflectance for the streamed cloud optical
+  depth. The horizon under water, the fog before it and the light on the bed come from the same
+  absorption and scattering.
+- Shadows of the relief on ground, sea and cloud are cast by the drawn ground.
+- The colour of the land: pale sand where the streamed rain is low, dark soil where it is high; iron red
+  where it is warm, grey brown where it is cold; darker on older crust; bright sediment on low land and
+  bare rock on high land, steep faces and uplifted crust. The colours themselves are ours: the stream
+  gives no rock or soil type beyond continental or oceanic.
 
 Streamed but not drawn: **anchored flora**. The stream gives an anchor, sway and local flow for each,
 but no size or shape, so there is nothing true to draw. The panel gives their number, and their
@@ -81,16 +96,32 @@ rivers, ash, humidity, props) are decoded and left aside.
 Illustrative, there to give scale and depth, and not simulated:
 
 - grain, ripples and small relief of the ground, waves and light caustics
-- the shape of clouds. The stream gives one optical depth per cell; how it is gathered into clouds
-  inside the cell is ours. The lumps are no larger than a cell and are balanced to keep the mean of
-  the cell near the streamed one, not exactly at it: on the reference world half of the cells are
-  within 20%, nine in ten between -43% and +58%, and the planet as a whole within 2%
+- the land between two cell centres as seen from more than about 40 m: the course of the coast, hills,
+  and valleys cut by rivers. It is grown once from what is streamed: rain falls as streamed, runs down the
+  streamed elevation to the sea, and the rivers it forms cut in by the stream power law, the coast frayed by
+  noise beforehand. What this adds is balanced, so every cell keeps its streamed mean elevation: within
+  0.12 m on the reference world. It adds 0.5 m of relief to a typical land cell and up to 2 m to one in
+  the mountains. The streamed river channel is zero everywhere on that world and is not used
+- gentle slopes shaded up to 2.6 times steeper than they are from orbit, as on a relief map
+- the shape of clouds. The stream gives one optical depth per cell; the wisps, their frayed edges and
+  their stretching along the streamed wind are ours. The depth is interpolated between cells, so
+  neighbours with thick cloud join into one system, and every cell is balanced to keep its streamed
+  mean: on the reference world 94% of the cells are within 10%, 98% between -22% and +16%, the worst
+  at half and at one and a half times the streamed value, and the planet as a whole is 3.5% too high
+- the ragged edge of the snow and of the sea ice inside a cell, and bare rock on steep faces. Where
+  snow lies is streamed as covered or not, cell by cell
+- the seams of glowing lava inside a cell. Where lava is, its flux and its temperature are streamed
+- surf on the shore: its strength follows the streamed wave height, its shape is ours
 - suspended particles near the camera
-- the look of each tissue: hue, cell pattern, wetness. The stream gives only the fractions
+- the look of each tissue: hue, cell pattern, wetness, glitter of mineral. The stream gives only the
+  fractions and the amount of mineral
 - the depth of the air, drawn thick enough to see on a planet of 80 m radius
-- exposure, underwater white balance, focus blur and the optional observer lamp
+- exposure, underwater white balance, the contrast of the picture from orbit, focus blur and the
+  optional observer lamp
 
-The "Fine texture" button or `texture=0` turns off the first three; what is left of the ground, sea
-and clouds is then only streamed values, smoothed between cells.
+The "Fine texture" button or `texture=0` turns off the first eight; what is left of the ground, sea and
+clouds is then only streamed values, smoothed between cells.
 
-Clouds open up while the camera descends through them, so the ground below stays visible.
+Two cut-aways help the eye on the way down and have no effect on other views: clouds open while the
+camera descends through them, and between 1 m and 20 m from the bed the water is drawn up to 70%
+clearer than it is, or the flight would pass through plain blue.

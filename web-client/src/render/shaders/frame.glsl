@@ -23,7 +23,7 @@ layout(std140) uniform Frame {
   vec4 uDrift;        // xyz streamed current at the focus, w caustic drift, wrapped at 10
   vec4 uFocus;        // xyz camera-relative focus, w focus distance
   vec4 uLamp;         // x observer lamp, y shadow map strength, z illustrative texture, w aperture
-  vec4 uWhite;        // rgb gains of the camera white balance, w unused
+  vec4 uWhite;        // rgb gains of the camera white balance, w share of the print for views from orbit
 };
 
 const float PI = 3.14159265;
@@ -33,6 +33,8 @@ float sq(float x) { return x * x; }
 #ifdef FRAGMENT
 float viewDepth() { return 1.0 / gl_FragCoord.w; }
 #endif
+// Width of the shadow map in metres: it holds organisms close up, the ground from afar.
+float shadowSpan() { return 2.0 / length(vec3(uShadowProj[0].x, uShadowProj[1].x, uShadowProj[2].x)); }
 float encodeDepth(float z) { return log2(1.0 + z * uDepth.x) * uDepth.y; }
 float decodeDepth(float d) { return (exp2(d / uDepth.y) - 1.0) / uDepth.x; }
 vec4 project(vec3 rel) {
