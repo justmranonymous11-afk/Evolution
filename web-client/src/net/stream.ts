@@ -67,9 +67,7 @@ export class PacketStream {
     this.socket = null
     if (!s) return
     s.onmessage = s.onclose = s.onerror = null
-    // Browsers report a socket closed before it opened as a fault, so let it open first.
-    if (s.readyState === WebSocket.CONNECTING) s.onopen = () => s.close()
-    else s.close()
+    closeSocket(s)
   }
 
   private open(): void {
@@ -107,6 +105,12 @@ export class PacketStream {
   }
 }
 
+/** Browsers report a socket closed before it opened as a fault, so let it open first. */
+function closeSocket(s: WebSocket): void {
+  if (s.readyState === WebSocket.CONNECTING) s.onopen = () => s.close()
+  else s.close()
+}
+
 /** One frame from a fresh connection. */
 export function fetchPacket(request: StreamRequest, timeoutMs = 60_000): Promise<Packet> {
   return new Promise((resolve, reject) => {
@@ -115,7 +119,7 @@ export function fetchPacket(request: StreamRequest, timeoutMs = 60_000): Promise
     const settle = (done: () => void): void => {
       clearTimeout(timer)
       s.onmessage = s.onclose = null
-      s.close()
+      closeSocket(s)
       done()
     }
     const timer = window.setTimeout(() => settle(() => reject(new Error('no frame before the timeout'))), timeoutMs)

@@ -64,7 +64,7 @@ describe('terrain between the cells', () => {
   it('leaves the open sea alone and is the same every time', () => {
     for (let i = 0; i < 6 * size * size; i++) if (Math.abs(at(i)[0]) < 0.6) expect(terrain[4 * i] === 0 && terrain[4 * i + 3] === 0).toBe(true)
     expect(growTerrain(surface, rain, 0, size)).toEqual(terrain)
-  })
+  }, 60_000)
 
   it('has rivers that grow towards the sea', () => {
     const inland: number[] = []

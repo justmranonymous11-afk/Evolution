@@ -171,7 +171,7 @@ void main() {
   float snow = share * (1.0 - 0.35 * bare);
   if (uLamp.z > 0.5) {
     // Illustrative inside a cell: snow slides off steep faces and leaves gullies and the snow line ragged.
-    float hold = share * 1.30 + 0.45 * rugged - 1.25 * smoothstep(0.30, 0.62, slope) - 0.10;
+    float hold = share * 1.30 + 0.45 * rugged - 1.25 * smoothstep(0.40, 0.72, slope) - 0.10;
     snow = share * smoothstep(0.0, 0.50, hold);
   }
   snow *= smoothstep(0.0, 0.25, -below);
