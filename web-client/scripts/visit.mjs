@@ -279,7 +279,7 @@ try {
   for (let i = 0; i < 4 && await run('return document.getElementById("go-to-another") !== null'); i++) {
     await reads('#sentence, #offers')
     // Under the held clock the page cannot know the speed of the world, so the picture must not name one.
-    await run('app.clock.samples = []')
+    await run('app.clock.samples = []; app.clock.record = () => {}')
     if (i === 0) await shoot('it-died', 'The body died meanwhile. The page says so and offers the next one.')
     await run('document.getElementById("go-to-another").click()')
     await play(20_000, 100, beside)
@@ -290,7 +290,7 @@ try {
   // From here on the clock runs as it does for a person, so that the page measures the real speed of the world.
   await page.clock.resume()
   real = true
-  await run('app.clock.samples = []')
+  await run('delete app.clock.record; app.clock.samples = []')
   await wait(20_000)
   await page.mouse.move(width / 2, height / 2)
   await wait(1000)
