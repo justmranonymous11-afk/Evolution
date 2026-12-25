@@ -241,7 +241,7 @@ void main() {
   Light l = lightAt(dir, r);
   float ndl = sat(dot(n, l.dir));
   // From afar a face that is turned from the star stays dark up to its crest, however round it is shaded.
-  if (shadowSpan() > 8.0) ndl *= smoothstep(-0.02, 0.07, dot(normalize(cross(dFdx(vRel), dFdy(vRel))), l.dir));
+  if (shadowSpan() > 8.0) ndl *= smoothstep(0.0, 0.14, dot(normalize(cross(dFdx(vRel), dFdy(vRel))), l.dir));
   float open = (0.5 + 0.5 * dot(n, dir)) * (1.0 + 0.5 * min(hollow, 0.0));
   // The foot of a mountain sees less sky: compare with the mean height of the cells around.
   open *= 1.0 - 0.45 * smoothstep(0.3, 6.0, f4.w - h);
@@ -278,9 +278,9 @@ void main() {
       warmth = 0.80 + 0.20 * max(exp(-2.0 * a * a), exp(-2.0 * b * b));
       near = (1.0 / (1.0 + sq(big / 0.16)) + 0.35 / (1.0 + sq(small / 0.20))) * reach * (0.4 + 2.2 * wide);
     }
-    color += lavaGlow(t * warmth) * flow * 26.0 * seam;
+    color += lavaGlow(t * warmth) * flow * 40.0 * seam;
     // Light of the seams on the plates between them: a tenth of what a seam gives reaches a hand's breadth on.
-    color += albedo / PI * lavaGlow(t * 0.96) * flow * 60.0 * near * (0.55 + 0.45 * dot(n, dir));
+    color += albedo / PI * lavaGlow(t * 0.96) * flow * 85.0 * near * (0.55 + 0.45 * dot(n, dir));
   }
   oColor = vec4(min(color, vec3(400.0)), 1.0);
   gl_FragDepth = encodeDepth(viewDepth());

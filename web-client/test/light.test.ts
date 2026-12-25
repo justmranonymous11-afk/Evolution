@@ -80,7 +80,7 @@ describe('surface of the sea', () => {
     return [...medium.slice(at + from.length, medium.indexOf(')', at + from.length)).matchAll(/[\d.]+/g)].map(Number)
   }
   const share = list('vec4 share = vec4(')
-  const ends = list('vec4(0.006, 0.022, 0.10, 0.004), vec4(')
+  const ends = list('vec4(0.006, 0.012, 0.04, 0.004), vec4(')
 
   it('drops each size of chop before its repeats could show as a grid', () => {
     const tiles = [/ASLANT \* p \/ ([\d.]+) - t\)/, /eased\(p \/ ([\d.]+) \+/, /p\.yzx \/ ([\d.]+) \+/, /p \* ASLANT \/ ([\d.]+) -/]

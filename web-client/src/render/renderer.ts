@@ -44,8 +44,6 @@ export interface Settings {
   depthOfField: boolean
   /** Device pixels per CSS pixel. */
   pixelRatio: number
-  /** The cheaper picture: fewer samples per pixel and no shafts, ripples or finest waves. */
-  plain?: boolean
 }
 
 export interface FrameInfo {
@@ -506,7 +504,10 @@ export class Renderer {
     put(7, ...color, planet.starK)
     put(8, R, info.seaLevelM, planet.tauDust, planet.tauSulfate)
     put(9, haze, AIR_SCALE_M, HAZE_SCALE_M, R + CLOUD_HEIGHT_M)
-    put(10, settings.plain ? 0 : 1, world.weather?.waveHeightM[cell] ?? 0, 0, 0)
+    // A machine that has to draw so few pixels gets the cheaper picture: fewer samples per pixel, and no
+    // shafts of light, ripples or finest waves.
+    const full = settings.pixelRatio >= 0.5 * Math.min(devicePixelRatio || 1, 2)
+    put(10, full ? 1 : 0, world.weather?.waveHeightM[cell] ?? 0, 0, 0)
     put(11, ...current, (info.seconds * CAUSTIC_RATE) % 10)
     put(12, ...sub(pose.focus, pose.eye), view.distance)
     put(13, lamp, shadow.strength, settings.texture ? 1 : 0, aperture)

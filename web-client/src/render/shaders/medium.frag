@@ -126,7 +126,7 @@ vec4 seaSurface(vec3 p, vec3 up, float px, vec4 f2) {
     float kl = max(length(k), 1e-4);
     float whole = length(uWaves[i].xyz);
     float len = 2.0 * PI / whole;
-    float fade = 1.0 - smoothstep(0.04, 0.18, px / len);
+    float fade = 1.0 - smoothstep(0.03, 0.11, px / len);
     if (fade <= 0.0) continue;
     float level = kl / whole; // a wave that runs into the ground has no crest here
     float amp = 0.15 * height * pow(len / longest, 1.15) * (1.0 - smoothstep(1.0, 1.7, len / longest));
@@ -140,11 +140,11 @@ vec4 seaSurface(vec3 p, vec3 up, float px, vec4 f2) {
     drawn += 0.5 * s * s * kl * kl;
   }
   // The long waves carry a small part of all slopes, however high they are.
-  float most = 0.22 * rough;
+  float most = 0.12 * rough;
   if (drawn > most) { g *= sqrt(most / drawn); drawn = most; }
   // Chop between the long waves, in four sizes. Each is gone before its repeats could be seen.
-  vec4 share = vec4(0.16, 0.18, 0.08, 0.16)
-    * (1.0 - smoothstep(vec4(0.006, 0.022, 0.10, 0.004), vec4(0.020, 0.075, 0.32, 0.012), vec4(px)));
+  vec4 share = vec4(0.17, 0.16, 0.05, 0.18)
+    * (1.0 - smoothstep(vec4(0.006, 0.012, 0.04, 0.004), vec4(0.020, 0.045, 0.16, 0.012), vec4(px)));
   float t = uDrift.w;
   vec3 chop = vec3(0.0);
   if (share.x > 0.0) chop += sqrt(6.0 * share.x) * eased(ASLANT * p / 1.3 - t);
