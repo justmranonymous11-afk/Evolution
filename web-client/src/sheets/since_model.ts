@@ -33,8 +33,11 @@ export function followedWords(f: Followed): string {
   if (f.state === 'awake') return f.woke_between === null ? `${who} is awake again.` : `${who} woke between tick ${n(f.woke_between[0])} and tick ${n(f.woke_between[1])}.`
   const died = f.death === null || f.death.tick === null ? `${who} died.` : `${who} died at tick ${n(f.death.tick)}.`
   if (f.line_ended) return `${died} Its line has ended.`
-  const { living } = f.descendants
-  return `${died} ${n(living)} ${living === 1 ? 'descendant lives' : 'descendants live'}.`
+  const { living, dormant } = f.descendants
+  if (dormant === 0) return `${died} ${n(living)} ${living === 1 ? 'descendant lives' : 'descendants live'}.`
+  return living === 0
+    ? `${died} ${n(dormant)} ${dormant === 1 ? 'descendant is' : 'descendants are'} left, dormant.`
+    : `${died} ${n(living)} living and ${n(dormant)} dormant descendants are left.`
 }
 
 export interface Said {

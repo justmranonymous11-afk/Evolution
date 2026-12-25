@@ -158,6 +158,11 @@ describe('since you were last here', () => {
     const { followed } = since(fromZero)
     expect(followedWords(changedOne(followed)!)).toBe('Organism 2,442 died at tick 8,200. Its line has ended.')
     expect(followedWords(followed[1])).toBe('Organism 91 died at tick 8,200. 13 descendants live.')
+    // Its line goes on in dormant bodies too: "0 descendants live" alone would sound like its end.
+    const left = (living: number, dormant: number): string => followedWords({ ...followed[1], descendants: { ...followed[1].descendants, living, dormant } })
+    expect(left(0, 1)).toBe('Organism 91 died at tick 8,200. 1 descendant is left, dormant.')
+    expect(left(0, 4)).toBe('Organism 91 died at tick 8,200. 4 descendants are left, dormant.')
+    expect(left(1, 1)).toBe('Organism 91 died at tick 8,200. 1 living and 1 dormant descendants are left.')
     expect(changedOne(followed.slice(2))).toBeNull()
     expect(followedWords({ ...followed[2], state: 'dormant' })).toBe('Organism 201 is dormant now. It has the same number and may wake.')
     expect(followedWords({ ...followed[2], state: 'awake', woke_between: [8192, 8256] })).toBe('Organism 201 woke between tick 8,192 and tick 8,256.')
