@@ -82,8 +82,8 @@ const look = async (shot) => {
     return { mean: sum / n, white: white / n, black: black / n, tiles }
   }, url)
 }
-/** Page coordinates of a direction from the planet centre, on the ground. */
-const onScreen = (dir) => run(`const h = app.terrain.ground(arg), r = app.world.radiusM + Math.max(h, 0)
+/** Page coordinates of a direction from the planet centre, on the ground that `groundAt` finds: land or bed. */
+const onScreen = (dir) => run(`const r = app.world.radiusM + app.terrain.ground(arg)
   const s = app.screenOf(arg.map((c) => c * r)); return s && [s.x, s.y]`, dir)
 
 try {
@@ -111,7 +111,7 @@ try {
     for (const s of app.bedScenes) {
       const up = app.where(s.cell), eye = app.nav.view.dir
       if (up[0] * eye[0] + up[1] * eye[1] + up[2] * eye[2] < 0.6) continue
-      const p = app.screenOf(up.map((c) => c * app.world.radiusM))
+      const p = app.screenOf(up.map((c) => c * (app.world.radiusM + app.terrain.ground(up))))
       if (p && p.x > 0.3 * w && p.x < 0.7 * w && p.y > 0.2 * h && p.y < 0.8 * h) return { cell: s.cell, x: p.x, y: p.y, up }
     }
     return null`)
