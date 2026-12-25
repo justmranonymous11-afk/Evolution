@@ -22,6 +22,7 @@ import { mm, n, sentence } from './words'
 
 const NO_PICTURE = 'This browser cannot draw the planet, so there is nothing to watch here.'
 const NOT_COUNTED = 'This watch was not counted.'
+const WILL_NOT_COUNT = 'This watch will not be counted.'
 const BY_PROGRAM = 'A program runs this page. You can watch, but it will not be counted.'
 const ANOTHER_WORLD = 'The world ended while you were watching. The watch was not finished.'
 const LEFT = 'You left the page during the watch.'
@@ -279,7 +280,7 @@ class WatchView {
   private async travel(): Promise<void> {
     const w = this.watched
     if (!w) return
-    this.set('going', this.focused(`On the way to organism ${n(w.id)}.`), make('p', { class: 'quiet' }, 'The watch begins when you are there.'))
+    this.set('going', this.focused(`On the way to organism ${n(w.id)}.`), make('p', { class: 'quiet' }, 'The watch begins when you are there. It is the body in the middle of the picture.'))
     const arrival = await this.host.go({ to: 'body', id: w.id, cell: w.cell })
     if (this.gone.signal.aborted || this.watched !== w || this.phase !== 'going') return
     if (arrival === 'interrupted') {
@@ -321,7 +322,7 @@ class WatchView {
     this.follow?.()
     this.follow = this.host.picture.follow(w.id)
     this.bar.setAttribute('aria-valuemax', String(w.ticks))
-    this.set('watching', this.focused(w.opened ? `Watch ${n(w.opened.number)}` : 'Your watch'), this.bar, make('p', { class: 'quiet watch-tell' }))
+    this.set('watching', this.focused(`${w.opened ? `Watch ${n(w.opened.number)}` : 'Your watch'}. The body in the middle.`), this.bar, make('p', { class: 'quiet watch-tell' }))
     this.spoken.textContent = 'The watch has begun.'
     this.tell()
     this.pass(this.host.picture.tick.value)
@@ -333,7 +334,7 @@ class WatchView {
     const { link } = this.host
     const p = this.page.querySelector('.watch-tell')
     const still = !link.value.live || link.value.paused
-    const text = still ? link.value.text : this.watched?.opened ? 'Closing this leaves the watch. It is then stored as not finished.' : NOT_COUNTED
+    const text = still ? link.value.text : this.watched?.opened ? 'Closing this leaves the watch. It is then stored as not finished.' : WILL_NOT_COUNT
     if (p && p.textContent !== text) p.textContent = text
   }
 

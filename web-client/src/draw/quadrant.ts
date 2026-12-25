@@ -94,7 +94,9 @@ export function quadrant(o: QuadrantOptions): Quadrant {
     const left = 3.1 * rem
     const right = size - 0.4 * rem
     const top = 1.7 * rem
-    const bottom = size - 2.9 * rem
+    // The three names under the axis stand beside each other only where there is room for them.
+    const roomy = o.names.left === '' || right - left > 21.5 * rem
+    const bottom = size - (roomy ? 2.9 : 4) * rem
     const X = linear(-o.reach, o.reach, left, right)
     const Y = logarithmic(o.low, o.top, bottom, top)
     const held = (v: number): number => Math.min(Math.max(v, o.low), o.top)
@@ -115,7 +117,7 @@ export function quadrant(o: QuadrantOptions): Quadrant {
       ...xs.map((v) => svg('line', { class: 'mark', x1: X(v), x2: X(v), y1: bottom, y2: bottom + 0.35 * rem })),
       ...xs.map((v) => text(X(v), bottom + 1.25 * rem, o.xFormat(v), { 'text-anchor': v === o.reach ? 'end' : 'middle', ...(v === o.xBar ? { class: 'bar-value' } : {}) })),
       text(0, 0.85 * rem, o.names.y),
-      text(left, size - 0.35 * rem, o.names.left), text(bx, size - 0.35 * rem, o.names.x, { 'text-anchor': 'middle', class: 'axis-main' }),
+      text(left, size - 0.35 * rem, o.names.left), text(bx, size - (roomy ? 0.35 : 1.5) * rem, o.names.x, { 'text-anchor': 'middle', class: 'axis-main' }),
       text(right, size - 0.35 * rem, o.names.right, { 'text-anchor': 'end' }))
     const bars = svg('g', { class: 'bars' },
       svg('line', { x1: left, x2: right, y1: by, y2: by }), svg('line', { x1: bx, x2: bx, y1: top, y2: bottom }),
@@ -123,7 +125,7 @@ export function quadrant(o: QuadrantOptions): Quadrant {
     const beyond = svg('g', { class: `corner${o.corner.filled ? ' filled' : ''}` },
       svg('rect', { ...corner, rx: 3 }),
       ...(o.corner.text === '' ? [] : [o.corner.taken ? text(right, 0.85 * rem, o.corner.text, { 'text-anchor': 'end' })
-        : text(corner.x + corner.width / 2, corner.y + corner.height / 2, o.corner.text, { 'text-anchor': 'middle', dy: '0.35em' })]))
+        : text(corner.x + corner.width / 2, corner.y + corner.height / 2, o.corner.text, { 'text-anchor': 'middle', dy: '0.35em', style: `font-size: ${short(Math.min(1.1 * rem, corner.width / (0.52 * o.corner.text.length)))}px` })]))
     const notes = o.notes ? svg('g', { class: 'notes' },
       text(left + 0.6 * rem, by - 0.6 * rem, o.notes.fast), text(right - 0.6 * rem, by + 1.3 * rem, o.notes.steady, { 'text-anchor': 'end' })) : null
 

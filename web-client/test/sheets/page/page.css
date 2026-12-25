@@ -30,3 +30,29 @@ nav button, nav a { border: 1px solid var(--rule); border-radius: 4px; padding: 
 /* The product's fonts, when they are in public/fonts; without them the page falls back. */
 @font-face { font-family: Inter; src: url("/fonts/inter.woff2") format("woff2"); font-weight: 100 900; }
 @font-face { font-family: "Source Serif 4"; src: url("/fonts/source-serif-4.woff2") format("woff2"); font-weight: 200 900; }
+
+/* The frame of the test page. The product's own is in style.css, with the same class names. */
+:root { --line: color-mix(in srgb, var(--rule) 35%, transparent); }
+#sheets .sheet {
+  position: absolute; top: 0; right: 0; bottom: 0; z-index: 5;
+  width: 32rem; max-width: 100%; padding: 1.5rem 1.5rem 0; pointer-events: auto; text-shadow: none;
+  color: var(--text); background: var(--panel); border-left: 1px solid var(--line);
+  font-size: 1rem; line-height: 1.45; animation: sheet-in 180ms ease-out;
+}
+#sheets .sheet-46 { width: 46rem; }
+#sheets .sheet-band { top: auto; left: 0; width: auto; height: 11rem; padding: 0.75rem 1.5rem 0; border-left: 0; border-top: 1px solid var(--line); }
+@keyframes sheet-in { from { transform: translateX(16px); opacity: 0; } }
+#sheets .sheet-band { animation-name: band-in; }
+@keyframes band-in { from { transform: translateY(16px); opacity: 0; } }
+
+.sheet-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; flex: none; }
+.sheet-head h2 { margin: 0; font: 500 1.6rem/1.25 var(--serif); letter-spacing: 0; color: var(--text); }
+.sheet-head h2:focus { outline: none; }
+.sheet-close {
+  flex: none; width: max(2rem, 24px); height: max(2rem, 24px); margin: -0.1rem -0.5rem 0 0; border: 0; background: none;
+  color: var(--quiet); font-size: 1.6rem; line-height: 1; cursor: pointer;
+}
+.sheet-close:hover { color: var(--text); }
+@media (max-width: 900px) { #sheets .sheet, #sheets .sheet-46 { left: 0; width: auto; border-left: 0; background: var(--ink); } }
+@media (prefers-reduced-motion: reduce) { #sheets .sheet { animation: none; } }
+@media (forced-colors: active) { #sheets .sheet { border-color: CanvasText; } }

@@ -17,27 +17,16 @@ button.figure {
   text-decoration: underline dotted 1px; text-decoration-color: var(--rule); text-underline-offset: 0.22em;
 }
 button.figure:hover { text-decoration-color: currentColor; }
+/* In a sentence a short number is as wide as its digits; only the place that takes the click is 24 px. */
+.sheet button.figure { position: relative; min-width: 0; }
+.sheet button.figure::after { content: ""; position: absolute; inset: 0 min(0px, (100% - 24px) / 2); }
 
-.sheet {
-  position: absolute; top: 0; right: 0; bottom: 0; z-index: 5; display: flex; flex-direction: column; box-sizing: border-box;
-  width: 32rem; max-width: 100%; padding: 1.5rem 1.5rem 0; pointer-events: auto; text-shadow: none;
-  color: var(--text); background: var(--panel); border-left: 1px solid var(--hairline);
-  font-size: 1rem; line-height: 1.45; animation: sheet-in 180ms ease-out;
-}
-.sheet-46 { width: 46rem; }
-.sheet-band { top: auto; left: 0; width: auto; height: 11rem; padding: 0.75rem 1.5rem 0; border-left: 0; border-top: 1px solid var(--hairline); }
-@keyframes sheet-in { from { transform: translateX(16px); opacity: 0; } }
-.sheet-band { animation-name: band-in; }
-@keyframes band-in { from { transform: translateY(16px); opacity: 0; } }
-
-.sheet-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; flex: none; }
-.sheet-head h2 { margin: 0; font: 500 1.6rem/1.25 var(--serif); letter-spacing: 0; color: var(--text); }
-.sheet-head h2:focus { outline: none; }
-.sheet-close {
-  flex: none; width: max(2rem, 24px); height: max(2rem, 24px); margin: -0.1rem -0.5rem 0 0; border: 0; background: none;
-  color: var(--quiet); font-size: 1.6rem; line-height: 1; cursor: pointer;
-}
-.sheet-close:hover { color: var(--text); }
+/*
+ * The frame (place, width, border, heading) belongs to the page: hud/sheet.ts and style.css. The sheets need
+ * only this of it: the heading stays in place while the body scrolls, and the body may fill its height.
+ */
+.sheet { display: flex; flex-direction: column; line-height: 1.45; text-shadow: none; }
+.sheet-head { flex: none; }
 .sheet-body { flex: 1; min-height: 0; margin: 1rem -1.5rem 0; padding: 0 1.5rem 1.5rem; overflow: auto; scrollbar-width: thin; scrollbar-color: var(--rule) transparent; }
 .sheet h3 { margin: 0 0 0.25rem; font-size: 0.85rem; font-weight: 500; color: var(--quiet); }
 .sheet :where(p) { margin: 0; }
@@ -217,8 +206,8 @@ a.act { display: inline-flex; align-items: center; text-decoration: none; }
 .watch-page { display: grid; gap: 1.25rem; }
 .watch-line { height: 2px; background: var(--hairline); }
 .watch-line span { display: block; height: 100%; background: var(--text); transform: scaleX(0); transform-origin: 0 50%; }
-.sheet:has(> .watch:is([data-phase="going"], [data-phase="watching"])) { bottom: auto; width: 22rem; max-width: 100%; border-bottom: 1px solid var(--hairline); padding-top: 1rem; }
-.sheet:has(> .watch:is([data-phase="going"], [data-phase="watching"])) h2 { font-size: 1.25rem; }
+#sheets .sheet:has(> .watch:is([data-phase="going"], [data-phase="watching"])) { bottom: auto; width: 22rem; max-width: 100%; height: auto; border-bottom: 1px solid var(--hairline); padding-top: 1rem; }
+#sheets .sheet:has(> .watch:is([data-phase="going"], [data-phase="watching"])) h2 { font-size: 1.25rem; }
 .watch:is([data-phase="going"], [data-phase="watching"]) { margin-top: 0.5rem; }
 .watch:is([data-phase="going"], [data-phase="watching"]) .watch-page { gap: 0.75rem; }
 .watch:is([data-phase="going"], [data-phase="watching"]) .lead { font: inherit; }
@@ -352,8 +341,7 @@ button.log-seq { min-height: 24px; min-width: 24px; padding: 0; border: 0; backg
 
 /* Narrow screens, and text at twice its size: the sheet is the screen. */
 @media (max-width: 900px) {
-  .sheet, .sheet-46 { left: 0; width: auto; border-left: 0; background: var(--ink); }
-  .sheet:has(> .watch:is([data-phase="going"], [data-phase="watching"])) { width: auto; background: var(--panel); }
+  #sheets .sheet:has(> .watch:is([data-phase="going"], [data-phase="watching"])) { left: 0; width: auto; }
 }
 /* By the room there is, which also covers text at twice its size. */
 .sheet-body { container-type: inline-size; }
@@ -371,13 +359,22 @@ button.log-seq { min-height: 24px; min-width: 24px; padding: 0; border: 0; backg
   .remain-then { text-align: left; }
   .wall-bar { flex-wrap: wrap; }
 }
+/* Low windows: the chart of the question gives up size, not its lower end, and the button of Keep stays in sight. */
+@media (max-height: 48.75em) and (min-width: 56.01em) {
+  .sheet-body:has(> .keep) > .lead { font-size: 1.1rem; }
+  .sheet-body > .lead + .keep { margin-top: 0.9rem; }
+  .keep { gap: 0.6rem; }
+  .keep textarea { height: 4rem; }
+  .question { gap: 0.9rem; }
+  .question > .lead { font-size: 1.1rem; max-width: 46rem; }
+  .question > .quadrant-pair { grid-template-columns: minmax(0, 20rem) minmax(0, 1fr); margin: 0; }
+}
 @media (max-height: 560px) {
   .sheet-body.line { overflow: auto; }
   .sheet-body.line .line-window { flex: none; height: 24rem; }
 }
-@media (prefers-reduced-motion: reduce) { .sheet { animation: none; } }
 @media (forced-colors: active) {
-  .double, .act, .sheet { border-color: CanvasText; }
+  .double, .act { border-color: CanvasText; }
   .act[aria-pressed="true"] { outline: 3px solid Highlight; }
   .line-strand :is(.strand, .aside, .leader, .knots) { stroke: CanvasText; }
   .line-strand.bright :is(.strand, .aside, .knots) { stroke: Highlight; stroke-opacity: 1; }
