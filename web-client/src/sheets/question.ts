@@ -221,7 +221,7 @@ function apartChart(q: Question, tests: SwimTest[], wanted: string | null): Char
   const beside = make('div', { class: 'spot-words' })
   const tell = (i: number | null): void => beside.replaceChildren(...(i === null ? [make('p', { class: 'quiet' }, 'Each mark is one test. Point at one, or use the arrow keys, to read it.')] : describe(q, shown[i], null)))
   const chart = quadrant({
-    title: 'Earlier tests, which do not count now.',
+    title: 'Tests that do not count.',
     side: ASIDE, reach: reachOf(shown.map((t) => t.steering_gain_mm as number)), low: FLOOR, top: topOf(shown.map((t) => t.speed_over_drift as number)),
     xBar: q.bars.steering_gain_mm_above, yBar: q.bars.speed_over_drift_above,
     names: { y: 'Speed, in multiples of drift', x: 'Gain, mm', left: '', right: '' },
@@ -234,8 +234,8 @@ function apartChart(q: Question, tests: SwimTest[], wanted: string | null): Char
   const both = shown.filter((t) => t.reached_both)
   const pair = framed(chart, make('div', { class: 'quadrant-side' }, beside, key), () => ({ caption: 'Tests that do not count now', columns: COLUMNS, rows: tableRows(tests) }))
   const root = make('section', { class: 'question-apart' },
-    make('h3', {}, 'Earlier tests, which do not count now'),
-    make('p', { class: 'quiet' }, `They are drawn apart, with another scale across, because their physics or their way of measuring is no longer used.${both.length === 0 ? '' : ` ${counted(both.length, 'test')} of ${counted(new Set(both.map(worldOf)).size, 'world')} ${both.length === 1 ? 'lies' : 'lie'} beyond both bars.`}`),
+    make('h3', {}, 'Tests that do not count'),
+    make('p', { class: 'quiet' }, `They are drawn apart, with another scale across, because their physics or their way of measuring is not the present one, or because people changed the world.${both.length === 0 ? '' : ` ${counted(both.length, 'test')} of ${counted(new Set(both.map(worldOf)).size, 'world')} ${both.length === 1 ? 'lies' : 'lie'} beyond both bars.`}`),
     pair.root)
   return { root, stop: pair.stop }
 }

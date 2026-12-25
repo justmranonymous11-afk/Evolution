@@ -936,7 +936,7 @@ const parts = {
     await measure()
     await page.setViewportSize({ width, height })
     const all = await body()
-    for (const words of ['Nobody knows.', 'None of the 2 worlds tested under the present physics has passed.', '4 earlier worlds reached both numbers in at least one stored test, under physics that is no longer used.', 'Passing: none yet', 'Tested under the present physics: 2 worlds. Passed: 0. Fastest: 0.297 times drift.', 'This bar has not changed since 26 November 2026.', 'Earlier tests, which do not count now']) {
+    for (const words of ['Nobody knows.', 'None of the 2 worlds tested under the present physics has passed.', '4 earlier worlds reached both numbers in at least one stored test, under physics that is no longer used.', 'Passing: none yet', 'Tested under the present physics: 2 worlds. Passed: 0. Fastest: 0.297 times drift.', 'This bar has not changed since 26 November 2026.', 'Tests that do not count']) {
       check(`it says "${words}"`, all.includes(words))
     }
     check('the outlined corner is empty', await page.evaluate(() => {

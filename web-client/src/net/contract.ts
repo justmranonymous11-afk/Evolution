@@ -932,7 +932,7 @@ const swimTest = ruled(object({
   profile: text,
   /** Chance that a newborn has a mutation, before ultraviolet light raises it. Null: the score does not name it. */
   mutation_rate: added(orNull(between(0, 1))),
-  /** `own_settings` is the present way. The rest are older ones, or side tests of other groups or changed brains. */
+  /** `own_settings` is the present way. The rest are older ones, side tests, or worlds that were changed. Never shown. */
   way: text,
   /** Null when no body could be tested. */
   speed_over_drift: orNull(between(0, Infinity)), steering_gain_mm: orNull(number),

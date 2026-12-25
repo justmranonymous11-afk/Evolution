@@ -172,7 +172,7 @@ export const repeatsOf = (q: Question, id: string): SwimTest[] =>
 export const REASONS = {
   older_physics: 'Older physics',
   older_way: 'Older way of measuring',
-  variant: 'Side tests',
+  variant: 'Side tests and changed worlds',
   not_recorded: 'The score does not name its physics',
 } as const
 export type Reason = keyof typeof REASONS
