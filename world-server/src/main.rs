@@ -151,6 +151,8 @@ struct App {
     /// When a visitor last opened a prepared world.
     opened: Mutex<Option<Instant>>,
     records: Arc<Records>,
+    /// When a fault of the record was last printed.
+    record_fault: Mutex<Option<Instant>>,
 }
 
 /// A checkpoint held under `QA_WORLD`. It never advances after activation and has no history.
@@ -682,11 +684,17 @@ async fn recorded(
     let view = s.view(id).map_err(|_| Why::unknown_world)?;
     let origin = s.records.origin(id).ok_or(Why::record_offline)?;
     origin.same_world(key)?;
-    let answer = tokio::task::spawn_blocking(move || f(&s.records, id, &origin, &view)).await;
+    let records = s.records.clone();
+    let answer = tokio::task::spawn_blocking(move || f(&records, id, &origin, &view)).await;
     match answer.map_err(anyhow::Error::from).flatten() {
         Ok(answer) => answer.map(Json),
         Err(e) => {
-            eprintln!("[world-server] the family record gave no answer: {e:#}");
+            // Once a minute is enough: anybody can ask as often as they like.
+            let mut told = s.record_fault.lock().unwrap_or_else(|e| e.into_inner());
+            if told.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+                *told = Some(Instant::now());
+                eprintln!("[world-server] the family record gave no answer: {e:#}");
+            }
             Err(Why::record_offline.into())
         }
     }
@@ -1887,6 +1895,7 @@ async fn run() -> Result<()> {
         open_changes: Semaphore::new(OPEN_CHANGES),
         opened: Mutex::new(None),
         records,
+        record_fault: Mutex::new(None),
     });
     let (ended, rx) = tokio::sync::oneshot::channel();
     let for_the_owner = Router::new()

@@ -152,9 +152,11 @@ mod tests {
             .split("\n## 10. ")
             .next()
             .unwrap();
+        // The first row is the head of the table.
         let rows: Vec<Vec<&str>> = section
             .lines()
             .filter(|l| l.starts_with("| `"))
+            .skip(1)
             .map(|l| {
                 l.trim_matches('|')
                     .split('|')

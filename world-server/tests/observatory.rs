@@ -440,6 +440,53 @@ fn a_young_world_is_on_record_from_founder_to_newborn() {
 }
 
 #[test]
+fn a_cell_from_a_vent_ends_the_line_of_its_descendants() {
+    let f = Folder::new("vent");
+    let path = f.0.join("w.sqlite");
+    let mut db = History::open(&path).unwrap();
+    db.create(0, "canonical", &World::new(SEED).unwrap()).unwrap();
+    let (recorder, records, mut w) = take_up(&path, &mut db, true, false);
+    // The engine makes such a cell only after everything has died, so this one is put in by hand.
+    let mut rows = Rows::after(&w);
+    w.step().unwrap();
+    let mut cell = w.life.organisms[0].clone();
+    (cell.id, cell.parent, cell.second_parent) = (900, 0, 0);
+    (cell.birth_tick, cell.generation) = (w.tick, 0);
+    let mut child = cell.clone();
+    (child.id, child.parent, child.generation) = (901, 900, 1);
+    w.life.organisms.push(cell);
+    w.life.abiogenesis_events += 1;
+    rows.observe(&w);
+    w.tick += 1;
+    child.birth_tick = w.tick;
+    w.life.lineage_log.push_back(sim_life::LineageRecord {
+        child_id: 901,
+        parent_a: 900,
+        parent_b: 0,
+        birth_tick: w.tick,
+        generation: 1,
+        genome_hash: child.genome_hash(),
+    });
+    w.life.organisms.push(child);
+    rows.observe(&w);
+    recorder.rows(0, rows);
+    let origin = records.origin(0).unwrap();
+    let ask = LineAsk {
+        id: 901,
+        second: true,
+        from_step: 0,
+        limit: 128,
+    };
+    let line = records.line(0, &origin, w.tick, &ask).unwrap().unwrap();
+    let end = json!({"kind": "vent_cell", "id": 900, "tick": 1, "generation": 0, "founders": null, "missing_id": null});
+    assert_eq!((&line["end"], &line["steps_back"]), (&end, &json!(1)));
+    assert_eq!(line["births"], json!({"with_two_parents": 0, "total": 1}));
+    let fate = records.fate(0, &origin, 900, &w).unwrap().unwrap();
+    assert_eq!(fate["descendants"]["living"], 1);
+    recorder.finish(PATIENCE);
+}
+
+#[test]
 fn a_record_that_missed_ticks_completes_itself() {
     let f = Folder::new("holes");
     let make = |name: &str, recorded: &[(u64, bool)]| {
