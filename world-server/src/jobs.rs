@@ -86,8 +86,8 @@ impl Drop for SetOnDrop {
     }
 }
 
-/// Requests of one kind that readers may have open at the same time, the running ones included.
-const QUEUE: usize = 16;
+/// Requests that readers may have open for each piece of work that runs at the same time.
+const QUEUE: usize = 32;
 
 /// Lets one piece of work of its kind run at a time, or a few where `of_readers` says so.
 pub struct Gate {
@@ -112,7 +112,12 @@ impl Gate {
 
     /// For work that only reads what is stored, `turns` pieces of it at a time.
     pub fn of_readers(halt: &Arc<AtomicBool>, turns: usize) -> Self {
-        Self { worlds: false, turn: Arc::new(Semaphore::new(turns)), ..Self::new(halt) }
+        Self {
+            worlds: false,
+            turn: Arc::new(Semaphore::new(turns)),
+            queue: Semaphore::new(QUEUE * turns),
+            ..Self::new(halt)
+        }
     }
 
     /// Runs `f` on a blocking thread when its turn comes.
