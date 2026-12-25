@@ -1222,7 +1222,6 @@ fn prewarm_runtime(sample_world: &World) {
     let mut warm = sample_world.clone();
     let _ = warm.step();
     let _ = pack(&warm);
-    jobs::release_memory();
 }
 
 /// A world owned by the simulation thread, and the slot where its copies are published.
@@ -1320,7 +1319,6 @@ fn pump(
 ) -> Result<()> {
     let mut last_mem = Instant::now();
     let mut deadline = Instant::now();
-    let mut ticks_since_trim = 0u64;
     let mut batch = 1;
     // 90% of configured MiB budget (1 MiB = 1,048,576 bytes -> 0.9 * 1,048,576 = 943,718).
     let watchdog_bytes = a.mem_budget.saturating_mul(943_718);
@@ -1381,13 +1379,13 @@ fn pump(
             break;
         }
         batch = batch_ticks(round.elapsed() / advanced as u32, commits, a.ticks_per_second);
-        ticks_since_trim += advanced;
-        if ticks_since_trim >= SNAPSHOT_TICKS {
-            ticks_since_trim = 0;
-            jobs::release_memory();
-        }
         if last_mem.elapsed() >= Duration::from_secs(1) {
-            let current_rss = rss();
+            let mut current_rss = rss();
+            if current_rss > watchdog_bytes {
+                // Freed memory is kept until here: the next published copy of a world needs it again.
+                jobs::release_memory();
+                current_rss = rss();
+            }
             ensure!(
                 current_rss <= watchdog_bytes,
                 "RSS exceeds 90% watchdog at {} bytes (limit {} bytes)",
