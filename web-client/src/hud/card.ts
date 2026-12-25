@@ -10,7 +10,7 @@ import type { SheetName } from '../sheets/host'
 import { sheets } from '../sheets/index'
 import { replaced } from '../sheets/words'
 import { bodyDiagram, bodyLength } from './diagram'
-import { button, count, make, Readings, setText } from './dom'
+import { alike, button, count, make, Readings, setText } from './dom'
 
 /** How often the record is asked for again while the card is open. */
 const RENEW_MS = 10_000
@@ -61,6 +61,8 @@ export class OrganismCard {
   private waiting = false
   private shown: bigint | null = null
   private parts = 0
+  /** The button that had the focus when the card was written anew. */
+  private held: Element | null = null
   /** What the card says about its level motion now. */
   private moved = ''
   private last: OrganismDetail | null = null
@@ -107,6 +109,8 @@ export class OrganismCard {
     act('line', 'Follow its line back', 'L')
     act('signals', 'What reaches it', null)
     act('keep', 'Keep', 'K')
+    // A body that grows gets a new card. Whoever is on one of its buttons stays on it.
+    if (this.root.contains(document.activeElement)) this.held = document.activeElement
     this.root.replaceChildren(
       make('div', { class: 'title' }, make('h2', {}, `Organism ${count(id)}`), button('Close', this.host.close, { class: 'plain' })),
       drawing, tissueBar(c, pigment, tick), this.since, this.motion, this.status,
@@ -159,6 +163,8 @@ export class OrganismCard {
     // The stream lets a body reach a little into the bed; say so rather than hide it.
     this.live.set('Lowest point', h < -5e-4 ? `${formatLength(-h, 2)} into the bed` : h < 5e-4 ? 'on the bed' : `${formatLength(h, 2)} above the bed`)
     this.move()
+    if (this.held) alike(this.held, this.root)?.focus({ preventScroll: true })
+    this.held = null
   }
 
   /** The body is missing from the live frames: ask the server what became of it. One that is not dead may wake. */

@@ -1,7 +1,7 @@
 // Works a running observatory with a real mouse and keyboard and fails if it does not answer as it should.
 //
 //   node scripts/interact.mjs [--url http://127.0.0.1:4173] [--world 0] [--size 1280x720] [--pixels 0.4] [--plain]
-//                             [--parts opening,sources,skip,still,empty,mouse,keys,layout] [--out <folder>] [--timeout 600]
+//                             [--parts opening,sources,skip,still,empty,mouse,keys,person,prepared,layout] [--out <folder>] [--timeout 600]
 //
 // --pixels is the resolution of the picture only: a software rasteriser needs seconds for a full one.
 // --plain works the mouse without the fine texture, which costs a busy machine 20 s at every turn of the wheel.
@@ -21,7 +21,7 @@ const { values } = parseArgs({
     size: { type: 'string', default: '1280x720' },
     pixels: { type: 'string', default: '0.4' },
     plain: { type: 'boolean', default: false },
-    parts: { type: 'string', default: 'opening,sources,skip,still,empty,mouse,keys,layout' },
+    parts: { type: 'string', default: 'opening,sources,skip,still,empty,mouse,keys,person,prepared,layout' },
     out: { type: 'string', default: '' },
     timeout: { type: 'string', default: '600' },
   },
@@ -287,7 +287,7 @@ async function withoutSources() {
   await to(arrived, 3700, '8-arrival')
   frames.push(...await play(27_000, 250, (f) => f.phase === 'over'))
   const told = times(frames, arrived)
-  check('beside the body only what has a source is said', told.every(([, s]) => /^(Organism |It lives |It has been alive |The first one died on the way down|It is night here|It died at tick )/.test(s)), told.map(([, s]) => s).join(' | '))
+  check('beside the body only what has a source is said', told.every(([, s]) => /^(Organism |It lives |It has been alive |The first one (died|fell dormant) on the way down|The first one is no longer awake|It is night here|It died at tick )/.test(s)), told.map(([, s]) => s).join(' | '))
   await play(2000, 250)
   // They fade in by the clock of the browser, which is not held: a slow machine has its first frame of it late.
   let page9 = await seen()
@@ -350,6 +350,7 @@ async function skipping() {
   await play(2500, 250)
   await bodies()
   await page.click('#on-my-own')
+  check('whoever looks around alone has the picture under the keys', (await focused())?.id === 'scene', (await focused())?.id)
   await play(2000, 250)
   await run(dies)
   await play(1500, 250)
@@ -489,13 +490,14 @@ async function mouse() {
   check('the card does not cover it', body < edge - 40, `body at ${body.toFixed(0)} px, card from ${edge.toFixed(0)} px`)
 
   // The card stays with its body: in the picture, or the words that say what became of it.
+  const states = []
   for (let i = 0; i < 4; i++) {
     await wait(5000)
     await settle()
-    const state = await run('return { shows: app.shows(app.selected), gone: app.hud.card.gone, status: document.querySelector("#card .status").textContent }')
-    if (!state.shows && !state.gone) check('an open card never shows empty water', false, state.status)
+    states.push(await run(`const s = app.shows(app.selected) ? app.screenOf(app.centreOf(app.selected)) : null, w = app.canvas.clientWidth, h = app.canvas.clientHeight
+      return { inside: s !== null && s.x > 0 && s.x < w && s.y > 0 && s.y < h, gone: app.hud.card.gone, status: document.querySelector('#card .status').textContent.trim() }`))
   }
-  check('an open card keeps its body in view for 20 s', true)
+  check('an open card keeps its body in the picture for 20 s, or says what became of it', states.length === 4 && states.every((s) => s.inside || (s.gone && s.status !== '')), JSON.stringify(states))
 
   // A sheet that goes to a body somewhere else, as Look does, takes the picture and its bodies along.
   const others = await run(`const own = app.find(app.selected)?.cell
@@ -572,11 +574,14 @@ async function mouse() {
 const focused = () => run(`const e = document.activeElement
   if (!e || e === document.body) return null
   const r = e.getBoundingClientRect(), s = getComputedStyle(e)
+  // A short number takes the click a little beyond its digits: what lies there must be the number itself.
+  const at = (x) => document.elementFromPoint(x, r.top + r.height / 2)
+  const wide = r.width < 24 && at(r.left + r.width / 2 - 11.5) === e && at(r.left + r.width / 2 + 11.5) === e ? 24 : 0
   // The picture shows its focus with a mark in each corner.
   const corners = getComputedStyle(document.getElementById('stage'), '::after')
   const marked = e.id === 'scene' && corners.content !== 'none' && corners.visibility === 'visible' && corners.backgroundImage !== 'none'
   return { id: e.id, room: e.dataset.room ?? null, body: e.dataset.id ?? null, tag: e.tagName, name: e.getAttribute('aria-label') ?? e.textContent.trim(),
-    w: r.width, h: r.height, ring: (marked || (s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) >= 2)) && e.matches(':focus-visible'),
+    w: Math.max(r.width, wide), h: r.height, ring: (marked || (s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) >= 2)) && e.matches(':focus-visible'),
     visible: e.checkVisibility({ opacityProperty: true, visibilityProperty: true }) }`)
 
 async function keyboard() {
@@ -634,6 +639,7 @@ async function keyboard() {
   await settle()
   const near = await view()
   check('Enter flies to a place', near.distance < 3, `${near.distance.toFixed(2)} m away`)
+  check('and the picture has the keys, when the list has folded', (await focused())?.id === 'scene', (await focused())?.id)
 
   // Bodies as buttons.
   await wait(600)
@@ -653,6 +659,28 @@ async function keyboard() {
   const left = await missing(beside)
   check('beside a body: Tab reaches every control', left.length === 0, left.length > 0 ? left.join(', ') : `${beside.length} stops`)
   proper(beside, 'beside a body')
+  // The card is hidden under a sheet. What opened the sheet gets the focus back at once, before anything has faded in.
+  const opener = await run(`const b = [...document.querySelectorAll('#card .card-acts button')].find((e) => e.textContent.startsWith('Follow'))
+    b?.focus(); return b?.textContent ?? null`)
+  if (opener) {
+    await page.keyboard.press('Enter')
+    await page.waitForSelector('.sheet')
+    await page.keyboard.press('Escape')
+    check('a sheet opened from the card gives the focus back to it', (await focused())?.name === opener, (await focused())?.name ?? 'nothing')
+    // A body that grew a part gets a new card.
+    const again = async () => {
+      await run('window.was = document.querySelector("#card .card-acts button"); app.hud.card.parts = -1; app.wake()')
+      await page.waitForFunction(() => !window.was.isConnected, null, { polling: 50 })
+      await wait(100)
+    }
+    await again()
+    check('a card that is written anew keeps the focus', (await focused())?.name === opener, (await focused())?.name ?? 'nothing')
+    await page.keyboard.press('Enter')
+    await page.waitForSelector('.sheet')
+    await again()
+    await page.keyboard.press('Escape')
+    check('also under a sheet', (await focused())?.name === opener, (await focused())?.name ?? 'nothing')
+  }
   await page.keyboard.press('Escape')
   await wait(400)
   check('Escape closes the card and the picture has the focus', (await view()).selected === null && (await focused())?.id === 'scene')
@@ -705,6 +733,123 @@ async function keyboard() {
     back = (await seen()).words.includes('World')
   }
   check('and comes back at a touch', back)
+}
+
+// ---------------------------------------------------------------- what is stored about a person
+
+/** A browser that does not say that a program drives it. What it would store is caught here and never reaches the server. */
+const asPerson = async (options, sent, person = true) => {
+  await fresh()
+  if (person) await page.addInitScript(() => Object.defineProperty(Navigator.prototype, 'webdriver', { get: () => false }))
+  const answers = { looks: fixture('look.stored') }
+  await page.route('**/api/**', async (route) => {
+    const q = route.request()
+    if (q.method() !== 'POST') return route.fallback()
+    const name = new URL(q.url()).pathname.split('/')[2]
+    sent.push({ name, body: q.postDataJSON() })
+    const answer = answers[name]
+    return typeof answer === 'object' ? route.fulfill({ json: answer }) : answer ? answer(route) : route.abort()
+  })
+  await page.goto(`${values.url}/?opening=0&pixels=${COARSE}&texture=0&${options}`, { waitUntil: 'load' })
+  await settle()
+  return answers
+}
+
+async function person() {
+  const sent = []
+  const looks = () => sent.filter((s) => s.name === 'looks')
+  const answers = await asPerson(`world=${values.world}`, sent)
+  check('for a person things may be stored', await run('return shell.mayStore'))
+  await page.waitForFunction(() => window.shell.world.value?.key, null, { polling: 100 })
+  // The log may have opened itself: this is not a first visit.
+  await run('shell.sheetFrame.closeAll(); app.visit(app.bedScenes[0].cell, true)')
+  await settle()
+  await wait(7000)
+  check('a place that the page went to by itself is no look', looks().length === 0, JSON.stringify(await run('return shell.near.value')))
+  await page.locator('#scene').focus()
+  await page.keyboard.press('ArrowLeft')
+  await wait(1000)
+  check('nor is one second', looks().length === 0)
+  await page.waitForFunction(() => (window.shell.near.value?.near_ms ?? 0) >= 3600, null, { polling: 50 })
+  const cell = await run('return shell.near.value.cell')
+  check('three seconds after a touch are one look at that place', looks().length === 1 && looks()[0].body.cell === cell, JSON.stringify(looks().map((l) => l.body)))
+  await page.keyboard.press('ArrowRight')
+  await page.waitForFunction(() => (window.shell.near.value?.near_ms ?? 0) >= 6000, null, { polling: 50 })
+  const places = looks().map((l) => l.body.cell)
+  check('and each place counts once', new Set(places).size === places.length, places.join(', '))
+
+  // Escape in a field: first out of the field, then out of the sheet.
+  const body = await run(`const c = app.liveCell(shell.near.value.cell)?.creatures[0] ?? app.placed.find((p) => app.shows(p.creature.id))?.creature
+    app.select(c.id, true); return { id: Number(c.id), cell: c.cell }`)
+  await settle()
+  await run(`shell.open('keep', { id: arg })`, body.id)
+  if (await page.waitForSelector('.keep input', { timeout: 20_000 }).then(() => true, () => false)) {
+    await page.keyboard.type('Long one')
+    await page.keyboard.press('Escape')
+    check('Escape leaves a field and keeps its words', await page.inputValue('.keep input') === 'Long one' && (await focused())?.tag === 'H2', (await focused())?.tag ?? 'nothing')
+    await page.keyboard.press('Escape')
+    check('and closes the sheet the second time', await page.locator('.sheet').count() === 0)
+  } else console.log('note: this server keeps nothing, the form was not tried')
+
+  // While a watch runs nothing else may end it by one key.
+  await run('app.deselect(); shell.sheetFrame.closeAll()')
+  answers.watches = async (route) => {
+    const now = await run('return { tick: shell.tick.value, key: shell.world.value.key }')
+    const opened = fixture('watch.opened')
+    await route.fulfill({ json: { ...opened, world: Number(values.world), world_key: now.key, organism: body.id, cell: body.cell, begin_by_tick: now.tick + 1000, draw: { ...opened.draw, tick: now.tick } } })
+  }
+  answers.watch = (route) => route.fulfill({ json: fixture('watch.not_finished') })
+  await page.locator('#scene').focus()
+  await page.keyboard.press('w')
+  await page.waitForSelector('[data-sheet="watch"] button.main')
+  await page.waitForFunction(() => /Pick one/.test(document.querySelector('[data-sheet="watch"]').textContent))
+  await page.keyboard.press('Enter')
+  await page.waitForSelector('.watch[data-phase="watching"]').catch(() => {})
+  if (await page.locator('.watch[data-phase="watching"]').count()) {
+    await wait(600)
+    for (const key of ['k', 'q', 'n', 'l', 'w']) await page.keyboard.press(key)
+    check('no key ends a watch by accident', await page.locator('.watch[data-phase="watching"]').count() === 1 && sent.every((s) => s.name !== 'watch'))
+    check('and the acts say why they are off', (await page.getAttribute('#act-keep', 'aria-label'))?.includes('A watch is running.'), await page.getAttribute('#act-keep', 'aria-label'))
+    check('no reading is shown meanwhile', !(await seen()).words.some((w) => w === 'Living' || w === 'Dormant'))
+    if (out) await page.screenshot({ path: join(out, 'watch-running.png') })
+    await page.keyboard.press('Escape')
+    await wait(400)
+    check('leaving it is what stores it as not finished', sent.filter((s) => s.name === 'watch').length === 1 && sent.at(-1).body.answer === 'not_finished')
+  } else check('a watch begins', false, await page.locator('.sheet').innerText())
+
+  // A program stores nothing, whatever it does.
+  const none = []
+  await asPerson(`world=${values.world}`, none, false)
+  await run('app.visit(app.bedScenes[0].cell, true)')
+  await settle()
+  await page.locator('#scene').focus()
+  await page.keyboard.press('ArrowLeft')
+  await page.waitForFunction(() => (window.shell.near.value?.near_ms ?? 0) >= 3600, null, { polling: 50 })
+  await wait(500)
+  check('a browser that a program drives stores nothing', none.length === 0 && await run('return shell.mayStore') === false, JSON.stringify(none))
+}
+
+// ---------------------------------------------------------------- a prepared world
+
+async function prepared() {
+  if ((await (await fetch(`${values.url}/api/health`)).json()).qa?.world !== 999) {
+    console.log('note: no prepared world is open on this server, nothing tried')
+    return
+  }
+  const sent = []
+  await asPerson('world=999', sent)
+  check('nothing is stored about a prepared world', await run('return shell.mayStore') === false)
+  await page.waitForFunction(() => !document.getElementById('prepared').hidden)
+  const rows = await run(`return [...document.querySelectorAll('#place-list button')].map((b) => b.querySelector('b').textContent)`)
+  check('the way back is the first row of the list', rows[0] === 'Back to the living world', rows.slice(0, 3).join(' | '))
+  const line = await page.locator('#prepared-line').innerText()
+  check('and stands under the title', line.replace(/\s+/g, ' ') === 'This is a prepared world. Back to the living world', line)
+  if (out) await page.screenshot({ path: join(out, 'prepared.png') })
+  await page.click('#to-living')
+  await page.waitForFunction(() => window.observatory?.world.id === 0 && !new URLSearchParams(location.search).has('world'))
+  await settle()
+  check('it leads to the living world', await run('return app.world.id') === 0 && await page.locator('#prepared-line').isHidden())
+  check('and nothing was sent', sent.length === 0, JSON.stringify(sent))
 }
 
 // ---------------------------------------------------------------- layout
@@ -777,6 +922,8 @@ try {
   if (parts.has('empty')) await nobody()
   if (parts.has('mouse')) await mouse()
   if (parts.has('keys')) await keyboard()
+  if (parts.has('person')) await person()
+  if (parts.has('prepared')) await prepared()
   if (parts.has('layout')) await layout()
 } catch (e) {
   problems.push(`stopped: ${e.stack}`)

@@ -28,6 +28,16 @@ export const setText = (e: Element, text: string): void => {
   if (e.textContent !== text) e.textContent = text
 }
 
+/** A button that was made anew meanwhile: the same figure and name, or the same words in the same kind of place. */
+export function alike(e: Element | null, within: ParentNode): HTMLElement | null {
+  if (!(e instanceof HTMLElement) || e.tagName !== 'BUTTON') return null
+  const { figure, label } = e.dataset
+  const row = e.parentElement?.className
+  return [...within.querySelectorAll<HTMLElement>('button')].find((o) => figure === undefined
+    ? o.textContent === e.textContent && o.className === e.className && o.parentElement?.className === row
+    : o.dataset.figure === figure && o.dataset.label === label) ?? null
+}
+
 /** What a number is, for the sheet that says how it was measured. */
 export interface Measured {
   key: FigureKey

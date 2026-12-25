@@ -230,6 +230,9 @@ kbd { font: inherit; font-weight: 500; }
 #card.gone .status { font-size: 1rem; color: var(--text); }
 #card .readings, .tissue, .card-acts:not(:empty) { margin-top: 0.75rem; padding-top: 0.6rem; border-top: 1px solid var(--line); }
 #card .readings:empty { display: none; }
+/* The legend belongs to the drawing above it. */
+#card figure + .tissue { margin-top: 0; padding-top: 0; border-top: 0; }
+#card .tissue + .since { margin-top: 0.4rem; }
 .card-acts { display: flex; flex-wrap: wrap; gap: 0.5rem; }
 /* What can be done is in sight at every height of the window. */
 .card-acts:not(:empty) { position: sticky; bottom: calc(-1 * var(--under)); margin-bottom: calc(-1 * var(--under)); padding-bottom: var(--under); background: var(--panel); }

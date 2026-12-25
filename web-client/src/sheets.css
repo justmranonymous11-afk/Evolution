@@ -8,8 +8,8 @@ button.figure {
 }
 button.figure:hover { text-decoration-color: currentColor; }
 /* In a sentence a short number is as wide as its digits; only the place that takes the click is 24 px. */
-.sheet button.figure { position: relative; }
-.sheet button.figure::after { content: ""; position: absolute; inset: 0 min(0px, (100% - 24px) / 2); }
+:is(.sheet, #card) button.figure { position: relative; }
+:is(.sheet, #card) button.figure::after { content: ""; position: absolute; inset: 0 min(0px, (100% - 24px) / 2); }
 
 /* The heading stays in place while the body scrolls, and the body may fill the height of the frame. */
 .sheet { display: flex; flex-direction: column; line-height: 1.45; text-shadow: none; }

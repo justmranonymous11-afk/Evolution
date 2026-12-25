@@ -3,7 +3,7 @@
  * that explains a number lies on top of the one the number is in, and gives it back when it closes.
  */
 import type { Sheet, SheetFrameHost, Stop } from '../sheets/host'
-import { button, find, make, setText } from './dom'
+import { alike, button, find, make, setText } from './dom'
 
 export interface Pane {
   /** The same name again gives the open sheet its new argument. */
@@ -116,10 +116,3 @@ export class SheetFrame {
 
 const present = (e: Element | null): HTMLElement | null =>
   e instanceof HTMLElement && e !== document.body && e.isConnected && e.getClientRects().length > 0 ? e : null
-
-/** A number that was written anew meanwhile: the button with the same figure and name. */
-function alike(e: Element | null, within: ParentNode): HTMLElement | null {
-  if (!(e instanceof HTMLElement) || e.dataset.figure === undefined) return null
-  return [...within.querySelectorAll<HTMLElement>('[data-figure]')]
-    .find((o) => o.dataset.figure === e.dataset.figure && o.dataset.label === e.dataset.label) ?? null
-}

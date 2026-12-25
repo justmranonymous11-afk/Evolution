@@ -952,7 +952,7 @@ export class Observatory {
       silentS: this.silentMs / 1000,
     })
     // Something stored or recorded is not live, whatever the connection does.
-    if (this.stage && lamp !== 'fault') this.hud.setLink('quiet', this.stage.label.replace(/^Tick [\d,]+\. /, ''))
+    if (this.stage && lamp !== 'fault') this.hud.setLink('quiet', this.stage.label.replace(/^Tick [\d,]+\. /, '').replace(/\. .*$/, '.'))
     else this.hud.setLink(lamp, text)
     this.now.link.set({ live: lamp === 'live', late: lamp === 'late', text, behind_ticks: behind === null ? null : Math.round(behind), paused: clock.head?.paused ?? false })
     this.now.speed.set(speed)
