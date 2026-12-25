@@ -1,0 +1,32 @@
+# docker compose up --build      then open http://localhost:8080/
+# GENESIS_PORT=9000              another port on this computer
+# GENESIS_BIND=0.0.0.0           let the local network in; there is no password
+# GENESIS_IMPORT=./saves GENESIS_ARGS="--bootstrap /import/world.gnsz"
+#                                a folder shown as /import, and more world-server options
+name: genesis-engine
+
+services:
+  genesis:
+    build: .
+    image: genesis-engine
+    command: ${GENESIS_ARGS:-}
+    ports:
+      - "${GENESIS_BIND:-127.0.0.1}:${GENESIS_PORT:-8080}:8080"
+    volumes:
+      - world:/data
+      - ${GENESIS_IMPORT:-./artifacts/qa_checkpoints}:/import:ro
+    restart: unless-stopped
+    # Passes the stop signal on while the world is still loading.
+    init: true
+    # A running batch of ticks is finished and committed first.
+    stop_grace_period: 2m
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  world:

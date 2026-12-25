@@ -1,0 +1,18 @@
+# Only what the image is built from.
+*
+!Cargo.toml
+!Cargo.lock
+!protocol
+!sim-geo
+!sim-life
+!sim-world
+!sim-patho
+!world-server
+!verification/Cargo.toml
+!verification/build.rs
+!verification/gates.toml
+!verification/src
+!web-client
+web-client/node_modules
+web-client/dist
+!artifacts/qa_checkpoints

@@ -133,6 +133,8 @@ def container_checks(build: bool) -> dict:
     if info.returncode != 0:
         return {"checks": {}, "docker_daemon_available": False, "reason": "no docker daemon answers"}
     result: dict = {"docker_daemon_available": True, "docker_version": info.stdout.strip()}
+    if not build:
+        result["incomplete"] = "the image was not built in this run"
     checks: dict[str, bool] = {}
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -174,7 +176,7 @@ def main() -> int:
     p.add_argument("--part", choices=("launcher", "container"), help="run one part and keep the other from the file")
     p.add_argument("--binary", type=Path, help="world-server for the launcher (default: build it)")
     p.add_argument("--bootstrap", type=Path, help="checkpoint for the launcher's world (default: a new world)")
-    p.add_argument("--no-image-build", action="store_true", help="use the image genesis-engine as it is; not a complete proof")
+    p.add_argument("--no-image-build", action="store_true", help="use the image genesis-engine as it is; assess.py then counts the container as unverified")
     a = p.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     path = a.out / "packaging.json"

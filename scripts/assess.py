@@ -1475,6 +1475,8 @@ def main(argv=None):
         checks = pack[part]["checks"]
         if not checks:
             raise MissingEvidence(pack[part].get("reason") or "not run")
+        if "incomplete" in pack[part]:
+            raise MissingEvidence(pack[part]["incomplete"])
         return all(v is True for v in checks.values())
 
     check(5, "One-command native launcher, run end to end", lambda: packaged("launcher"), "packaging.json")
