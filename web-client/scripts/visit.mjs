@@ -301,8 +301,9 @@ try {
   await wait(20_000)
   await page.mouse.move(width / 2, height / 2)
   await wait(1000)
-  await shoot('page', 'The whole page, after the first minute.')
+  // Read before the picture: that can take longer than the 6 s after which the interface fades.
   check('the page says what a person can do', /Look/.test(await text('#acts')), await text('#acts, #rooms'))
+  await shoot('page', 'The whole page, after the first minute.')
 
   // The card: a click on the body. When it has died meanwhile, on the one nearest to the middle, as a person would.
   const record = 'document.querySelector("#card:not([hidden]) .readings + .readings > div")'

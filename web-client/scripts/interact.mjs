@@ -541,8 +541,13 @@ async function mouse() {
   await run('app.visit(arg, true)', spot.cell)
   await settle()
   const plain = await look()
-  // The interface has gone to rest meanwhile; a hand on the mouse brings it back.
-  await page.mouse.move(width / 2, height / 2 + 5)
+  // The interface has gone to rest meanwhile; a hand on the mouse brings it back. It rests again after 6 s,
+  // which a slow frame can last, so the hand keeps moving until the button is there.
+  for (let i = 0; i < 20; i++) {
+    await page.mouse.move(width / 2 + i % 2, height / 2 + 5)
+    if (await page.isVisible('[data-room="help"]')) break
+    await page.waitForTimeout(500)
+  }
   await page.click('[data-room="help"]')
   const lampBefore = await page.getAttribute('#toggle-lamp', 'aria-pressed')
   await page.click('#toggle-lamp')
