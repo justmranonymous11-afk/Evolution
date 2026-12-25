@@ -112,6 +112,19 @@ async function write(owner) {
   const now = async () => (await ask('GET /api/status/{world}', { world })).tick
   const until = async (tick) => { while (await now() < tick) await new Promise((r) => setTimeout(r, 200)) }
 
+  // The log may already hold entries.
+  const unfinished = async () => (await ask('GET /api/watches/{world}', { world }, { days: 366 })).counts.not_finished
+  const total = async (kind) => {
+    let n = 0
+    for (let before = null; ;) {
+      const page = await ask('GET /api/log', {}, { kind, before, limit: 200 })
+      n += page.entries.length
+      if (page.next_before === null) return n
+      before = page.next_before
+    }
+  }
+  const cardsBefore = (await ask('GET /api/specimens', {}, { limit: 1, world_key })).total
+  const [leftBefore, looksBefore] = [await unfinished(), await total('look,note')]
   const visit = random(8)
   must('first look', (await add('POST /api/looks', {}, { ...here, visit, cell: 7 })).stored)
   must('second look', !(await add('POST /api/looks', {}, { ...here, visit, cell: 7 }, 200)).stored)
@@ -137,7 +150,7 @@ async function write(owner) {
   await add('POST /api/watch/{seq}/answer', { seq: opened[0].seq }, { answer: 'not_finished', from_tick: from, to_tick: from + 9 }, 403, other)
   await add('POST /api/watch/{seq}/answer', { seq: opened[0].seq }, { answer: 'moved', from_tick: from }, 400)
   await add('POST /api/watch/{seq}/answer', { seq: opened[0].seq }, { answer: 'not_finished', from_tick: from, to_tick: from + 9 }, 201)
-  must('watches are counted', (await ask('GET /api/watches/{world}', { world })).counts.not_finished === 1)
+  must('watches are counted', await unfinished() === leftBefore + 1)
 
   const living = (await ask('GET /api/organisms/{world}', { world }, { limit: 8 })).organisms.map((o) => o.id)
   const kept = []
@@ -153,7 +166,7 @@ async function write(owner) {
     must('words of a specimen are given out', s.words.state === 'waiting' && s.words.text === null && s.digest === k.digest)
   }
   const cards = await ask('GET /api/specimens', {}, { limit: 1, world_key }, { headers: me })
-  must('the wall', cards.items[0].words.name === 'Grey fan' && cards.total === kept.length)
+  must('the wall', cards.items[0].words.name === 'Grey fan' && cards.total === cardsBefore + kept.length)
 
   const note = await add('POST /api/notes', {}, { ...here, tick: null, cell: 7, organism: living[0], about_seq: kept[0].seq, text: 'Many of them hold on.', signed: '' })
   await add('POST /api/notes', {}, { ...here, text: '  ' }, 400)
@@ -168,7 +181,7 @@ async function write(owner) {
     if (page.next_before === null) break
     before = page.next_before
   }
-  must('looks', (await ask('GET /api/log', {}, { kind: 'look,note' })).entries.length === 2)
+  must('looks and notes', await total('look,note') === looksBefore + 2)
   must('export', (await ask('GET /api/mine', {}, {}, { headers: me })).entries.length > 8)
   must('deleted', (await ask('POST /api/mine/delete_words', {}, {}, { headers: me, status: 200 })).deleted > 1)
   must('no words are left', await text(me) === null)
