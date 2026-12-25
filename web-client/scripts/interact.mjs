@@ -293,7 +293,7 @@ async function withoutSources() {
   await to(arrived, 3700, '8-arrival')
   frames.push(...await play(27_000, 250, (f) => f.phase === 'over'))
   const told = times(frames, arrived)
-  check('beside the body only what has a source is said', told.every(([, s]) => /^(Organism |It lives |It has been alive |The body chosen for you (died|fell dormant) on the way down|The body chosen for you is no longer awake|It is night here)/.test(s)), told.map(([, s]) => s).join(' | '))
+  check('beside the body only what has a source is said', told.every(([, s]) => /^(Organism |It lives |It has lived |The body chosen for you (died|fell dormant) on the way down|The body chosen for you is no longer awake|It is night here)/.test(s)), told.map(([, s]) => s).join(' | '))
   await play(2000, 250)
   // They fade in by the clock of the browser, which is not held: a slow machine has its first frame of it late.
   let page9 = await seen()
@@ -1008,7 +1008,13 @@ const clashes = () => run(`
 async function layout() {
   await fresh()
   await open('pixels=0.02&texture=0')
-  const longest = 'It has been alive for 113 seconds of its own time. One such second takes 12.5 seconds to watch.'
+  const longest = [
+    'People wrote this planet’s physics and placed 16 single cells. Nobody has designed a body since.',
+    'At tick 199,999 of its time this planet held 8,192 living bodies and 65,536 dormant ones.',
+    'It has lived for 213 seconds of its own time. One such second takes 12.5 seconds to watch.',
+    'People have looked at this place in 999 earlier visits. The last was on 25 September 2026.',
+    'Behind this body is a line of parents without a gap. 999 of them are on record.',
+  ]
   const id = await run('return app.bedScenes[0].cell')
   const cdp = await page.context().newCDPSession(page)
   // The last two are what a person gets who sets text to 200 %, and who zooms the page to 200 %.
@@ -1026,7 +1032,7 @@ async function layout() {
     for (const [state, code] of states) {
       await run(`${code}; shell.fade.touch()`)
       if (state !== 'with a sheet') await settle()
-      await run('app.hud.narration.say(arg, true)', longest)
+      await run('app.hud.narration.say(arg, true)', longest[0])
       // An open sheet has the word; a card does in a small window.
       const covered = state === 'with a sheet' || (state === 'with a card' && await run(`return matchMedia('(max-width: 56em)').matches`))
       let found = null
@@ -1040,9 +1046,12 @@ async function layout() {
       const { boxes, bad } = found
       check(`${name}, ${state}: nothing overlaps`, bad.length === 0 && boxes.includes('#scale') && boxes.includes('#sentence') !== covered, bad.length > 0 ? bad.join('; ') : boxes.join(' '))
       if (!covered) {
-        const lines = await run(`const e = document.getElementById('sentence'), s = getComputedStyle(e)
-          return Math.round((e.clientHeight - parseFloat(s.paddingTop) - parseFloat(s.paddingBottom)) / parseFloat(s.lineHeight))`)
-        check(`${name}, ${state}: the sentence has at most two lines`, lines <= 2, String(lines))
+        const lines = await run(`const e = document.getElementById('sentence'), s = getComputedStyle(e), was = e.textContent
+          const lines = arg.map((words) => { e.textContent = words
+            return Math.round((e.clientHeight - parseFloat(s.paddingTop) - parseFloat(s.paddingBottom)) / parseFloat(s.lineHeight)) })
+          e.textContent = was
+          return lines`, longest)
+        check(`${name}, ${state}: no sentence has more than two lines`, lines.every((n) => n <= 2), lines.join(' '))
       }
       if (out) await page.screenshot({ path: join(out, `layout-${name.replace(/[^\w]+/g, '-')}-${state.replace(/ /g, '-')}.png`) })
     }

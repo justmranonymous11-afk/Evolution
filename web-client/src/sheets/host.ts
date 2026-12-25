@@ -298,7 +298,7 @@ export const recordingLabel = (s: Span): string =>
 
 export const storedLabel = (tick: number): string => `Tick ${tick.toLocaleString('en')}. Stored picture, not live.`
 
-/** "It has been alive for {13} seconds of its own time. One such second takes {2.5} seconds to watch." */
+/** "It has lived for {13} seconds of its own time. One such second takes {2.5} seconds to watch." */
 export function ownTime(tick: number, birthTick: number, speed: number | null): { alive_s: number; one_takes_s: number | null } {
   return { alive_s: (tick - birthTick) / TICKS_PER_SECOND, one_takes_s: speed ? TICKS_PER_SECOND / speed : null }
 }

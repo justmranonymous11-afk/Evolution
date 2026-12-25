@@ -61,7 +61,7 @@ const seconds = (s: number): string => {
 
 export function timeLine(tick: number, birthTick: number | null, speed: number | null): string | null {
   const t = ownTime(tick, birthTick ?? tick, speed)
-  const alive = birthTick === null ? null : `It has been alive for ${seconds(t.alive_s)} of its own time.`
+  const alive = birthTick === null ? null : `It has lived for ${seconds(t.alive_s)} of its own time.`
   if (t.one_takes_s === null) return alive
   if (t.one_takes_s < 1) {
     const times = 1 / t.one_takes_s
@@ -78,7 +78,7 @@ export function visitsLine(l: Answer<'GET /api/looks/{world}/{cell}'> | null): s
   if (l === null) return null
   if (l.visits === 0) return `Nobody has looked at this place since visits were first counted, on ${dateOf(l.log_began_utc)}.`
   const last = l.last_utc === null ? '' : ` The last was on ${dateOf(l.last_utc)}.`
-  return `People looked at this place in ${some(l.visits, 'visit', 'visits')} before this one.${last}`
+  return `People have looked at this place in ${some(l.visits, 'earlier visit', 'earlier visits')}.${last}`
 }
 
 /** `steps` counts the parents on record, from the body to where the record ends. */

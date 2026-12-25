@@ -75,9 +75,9 @@ describe('sentences of the first minute', () => {
   it('names a body, its age in its own time, and how fast the computer is', () => {
     expect(bodyLine(88_404, 13, 0.0601)).toBe('Organism 88,404. 13 parts, 6 cm long.')
     expect(bodyLine(7, 1, 0.004)).toBe('Organism 7. 1 part, 4 mm long.')
-    expect(timeLine(10_416, 10_000, 12.8)).toBe('It has been alive for 13 seconds of its own time. One such second takes 2.5 seconds to watch.')
-    expect(timeLine(10_416, 10_000, 512)).toBe('It has been alive for 13 seconds of its own time. It lives 16 times faster than you do.')
-    expect(timeLine(10_416, 10_000, null)).toBe('It has been alive for 13 seconds of its own time.')
+    expect(timeLine(10_416, 10_000, 12.8)).toBe('It has lived for 13 seconds of its own time. One such second takes 2.5 seconds to watch.')
+    expect(timeLine(10_416, 10_000, 512)).toBe('It has lived for 13 seconds of its own time. It lives 16 times faster than you do.')
+    expect(timeLine(10_416, 10_000, null)).toBe('It has lived for 13 seconds of its own time.')
     // Without the tick of its birth there is nothing to say about its age.
     expect(timeLine(10_416, null, 12.8)).toBeNull()
     expect(timeLine(10_416, null, 512)).toBe('It lives 16 times faster than you do.')
@@ -86,8 +86,8 @@ describe('sentences of the first minute', () => {
   it('says who looked here before, without a log that nobody has heard of', () => {
     const place = answer<Answer<'GET /api/looks/{world}/{cell}'>>('looks.place_unseen')
     expect(visitsLine(place)).toMatch(/^Nobody has looked at this place since visits were first counted, on \d+ \w+ \d{4}\.$/)
-    expect(visitsLine({ ...place, visits: 3, last_utc: '2026-12-24T10:00:00Z' })).toBe('People looked at this place in 3 visits before this one. The last was on 24 December 2026.')
-    expect(visitsLine({ ...place, visits: 1, last_utc: null })).toBe('People looked at this place in 1 visit before this one.')
+    expect(visitsLine({ ...place, visits: 3, last_utc: '2026-12-24T10:00:00Z' })).toBe('People have looked at this place in 3 earlier visits. The last was on 24 December 2026.')
+    expect(visitsLine({ ...place, visits: 1, last_utc: null })).toBe('People have looked at this place in 1 earlier visit.')
     expect(visitsLine(null)).toBeNull()
   })
 
