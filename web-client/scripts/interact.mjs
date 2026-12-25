@@ -556,6 +556,8 @@ async function keyboard() {
   await page.keyboard.press('Enter')
   const inside = await focused()
   check('a sheet takes the focus to its heading', inside?.tag === 'H2' && inside.name === 'Keys and picture', inside?.name)
+  // A sheet comes in within 180 ms and is clear as glass in its first frame.
+  await page.waitForFunction(() => !document.querySelector('#sheets .sheet').getAnimations().some((a) => a.playState !== 'finished'))
   const sheet = await round()
   const covered = await missing(sheet)
   check('with a sheet open: Tab reaches every control', covered.length === 0, covered.length > 0 ? covered.join(', ') : `${sheet.length} stops`)
