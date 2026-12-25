@@ -23,7 +23,7 @@ void main() {
   c = max(mix(vec3(light), c, 1.0 + 0.22 * uWhite.w), 0.0) * pow(max(light, 0.003) / 0.18, gamma);
   // Highlights roll off slowly, so the waves keep their form in the glare of the star.
   float bright = max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
-  if (bright > 0.8) c *= (0.8 + 0.5 * log(1.0 + (bright - 0.8) / 0.5)) / bright;
+  if (bright > 0.8) c *= (0.8 + 0.9 * log(1.0 + (bright - 0.8) / 0.9)) / bright;
   c = aces(c * uWhite.rgb * 1.35);
   c = mix(12.92 * c, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
   // One step of dither keeps dark gradients free of bands.
