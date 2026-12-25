@@ -92,15 +92,16 @@ the hand held still, click on an organism, on a place and on land, the switches)
 alone (every control has a name, a ring and 24 px, focus goes into a sheet and comes back), and looks for
 blocks that cover each other at 1280x720, 1920x1080, 3840x2160 and with text at 200 %.
 Two parts are about the server: `old` answers 404 at every address of the observatory, and `lost` lets
-the server store what a person writes and drops the first answer to each (it leaves a specimen, a note and a watch in the log).
+the server store what a person writes and drops the first answer to each. It leaves a specimen, a note and
+a watch in the log of that server.
 `--parts opening,keys` runs some of it, `--plain` spares a slow machine the fine texture, `--out` leaves
 pictures. Some parts answer addresses from `test/fixtures`; they test the page and show no world.
 
 `visit` makes one whole visit with mouse and keyboard, as a person who has never been here: the first minute,
 the way down, the card, the line, a watch, keeping, the question, the log, how a number was measured, and
-coming back a day later. It holds the clock of the page during the first minute; the speed of the world is then
-the one the server gives. It prints every sentence it reads and leaves numbered pictures and `list.txt`. Nothing is intercepted,
-so with a server that lacks an address it shows what the page does then. With `--examples` such addresses
+coming back a day later. It holds the clock of the page during the first minute; the speed of the world is
+then the one the server gives. It prints every sentence it reads and leaves numbered pictures and
+`list.txt`. Nothing is intercepted, so with a server that lacks an address it shows what the page does then. With `--examples` such addresses
 are answered from `test/`; the pictures then carry a stamp, and `list.txt` names the addresses under each.
 
 ## Layout

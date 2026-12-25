@@ -606,7 +606,10 @@ class WatchView {
     const count = (value: string, label: string): Node => figure('watch_counts', value, a.to_tick, { label })
     const parts: Node[] = []
     if (a.measured) parts.push(...measured(a.measured, a, w))
-    else parts.push(make('p', { class: 'lead', tabindex: '-1' }, a.late ? 'There is no measurement.' : 'The server could not follow this body, so there is no measurement.'))
+    else {
+      parts.push(make('p', { class: 'lead', tabindex: '-1' }, a.late ? 'There is no measurement.'
+        : w.lost !== null ? 'The body did not stay awake for the whole watch, so there is no measurement.' : 'The server could not follow this body, so there is no measurement.'))
+    }
     if (a.disagree) parts.push(make('p', { class: 'watch-disagree' }, DISAGREE))
     if (a.late) parts.push(make('p', { class: 'state said' }, LATE))
     const words = personWords({ state: 'waiting', name: null, text: text || null, signed: null })

@@ -569,6 +569,10 @@ const parts = {
     await page.waitForSelector('.watch[data-phase="question"]')
     await has('The body of this watch is dormant.', 'the question says which body is meant when it is not in the picture any more')
     await shot('watch_dormant_question')
+    await answer('2', false)
+    await page.waitForSelector('.watch[data-phase="done"]')
+    await has('The body did not stay awake for the whole watch, so there is no measurement.', 'and why nothing was measured')
+    await shot('watch_dormant_done')
 
     await openSheet('case=watch-paused&speed=0', 'watch', 'Look')
     await waitFor('.sheet-body', 'The world is paused, so there is nothing to watch.')

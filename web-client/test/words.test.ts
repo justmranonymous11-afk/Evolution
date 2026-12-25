@@ -141,7 +141,7 @@ describe('description', () => {
 
   it('tells light and dark', () => {
     expect(lightWords(0.5, false)).toBe('The star stands 30\u00b0 above the horizon.')
-    expect(lightWords(-0.5, true)).toBe('It is night; the star is 30\u00b0 below the horizon. The lamp is on. It is ours and does not touch the world.')
+    expect(lightWords(-0.5, true)).toBe('It is night; the star is 30\u00b0 below the horizon. The lamp is on. It belongs to the camera and does not touch the world.')
   })
 
   it('is made of streamed values only', () => {

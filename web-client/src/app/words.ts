@@ -88,7 +88,7 @@ export const lineLine = (steps: number | null): string | null => steps === null 
 /** Why the body beside the camera is not the one the way down began with. A body can also have fallen dormant. */
 export const anotherWords = (state: string | null): string =>
   `The body chosen for you ${state === 'dead' ? 'died on the way down' : state === 'dormant' ? 'fell dormant on the way down' : 'is no longer awake'}. This is another one.`
-export const AT_NIGHT = 'It is night here. The lamp is on the camera and does not touch the world.'
+export const AT_NIGHT = 'It is night here. The lamp belongs to the camera and does not touch the world.'
 export const NO_WEBGL = 'This browser cannot draw the planet. Everything measured is still here.'
 
 /**

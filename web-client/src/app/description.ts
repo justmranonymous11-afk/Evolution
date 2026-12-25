@@ -31,7 +31,7 @@ const celsius = (k: number): string => `${(k - 273.15).toFixed(1)} \u00b0C`
 export function lightWords(height: number, lamp: boolean): string {
   const deg = Math.round((Math.asin(Math.min(1, Math.max(-1, height))) * 180) / Math.PI)
   const star = deg > 0 ? `The star stands ${deg}\u00b0 above the horizon.` : `It is night; the star is ${-deg}\u00b0 below the horizon.`
-  return lamp ? `${star} The lamp is on. It is ours and does not touch the world.` : star
+  return lamp ? `${star} The lamp is on. It belongs to the camera and does not touch the world.` : star
 }
 
 export function movedWords({ moved, of }: Moved, inView: number): string {

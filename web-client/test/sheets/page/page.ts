@@ -70,7 +70,10 @@ const asks = (name: string, reply: Reply, more: Route[] = []): Case => ({ name, 
 const sinceRoute = (name: string): Route => at('api/since/', example(name))
 const cases: Case[] = [
   look('watch'),
-  look('watch-dormant', { routes: [at('api/organism/', example('organism.refused_dormant')), at('api/fate/', example('fate.dormant')), ...peopleLog] }),
+  look('watch-dormant', { routes: [
+    at('api/organism/', example('organism.refused_dormant')), at('api/fate/', example('fate.dormant')),
+    post('api/watch/', changed('watch.answered_agree', () => ({ measured: null, disagree: null }))), ...peopleLog,
+  ] }),
   look('watch-died', { routes: [at('api/organism/', example('organism.refused_dead')), at('api/fate/', changed('fate.dead', () => ({ death: { tick: 41056, cause: 'senescence' } }))), ...peopleLog] }),
   look('watch-paused', { speed: 0 }),
   look('watch-old-server', { routes: [at('api/organisms/', example('organisms.place'))] }),
