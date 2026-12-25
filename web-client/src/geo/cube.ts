@@ -25,18 +25,35 @@ export function cubeDirections(size: number): Float32Array {
   return out
 }
 
-/** Index of the texel that holds `d`. */
-export function cubeTexel(d: V3, size: number): number {
-  const [x, y, z] = d
+/** Face, `s` and `t` of a direction. */
+function onFace([x, y, z]: V3): [number, number, number] {
   const ax = Math.abs(x)
   const ay = Math.abs(y)
   const az = Math.abs(z)
-  let face: number, s: number, t: number
-  if (ax >= ay && ax >= az) [face, s, t] = x > 0 ? [0, -z / ax, -y / ax] : [1, z / ax, -y / ax]
-  else if (ay >= az) [face, s, t] = y > 0 ? [2, x / ay, z / ay] : [3, x / ay, -z / ay]
-  else [face, s, t] = z > 0 ? [4, x / az, -y / az] : [5, -x / az, -y / az]
+  if (ax >= ay && ax >= az) return x > 0 ? [0, -z / ax, -y / ax] : [1, z / ax, -y / ax]
+  if (ay >= az) return y > 0 ? [2, x / ay, z / ay] : [3, x / ay, -z / ay]
+  return z > 0 ? [4, x / az, -y / az] : [5, -x / az, -y / az]
+}
+
+/** Index of the texel that holds `d`. */
+export function cubeTexel(d: V3, size: number): number {
+  const [face, s, t] = onFace(d)
   const at = (v: number): number => Math.min(size - 1, Math.floor(((v + 1) / 2) * size))
   return (face * size + at(t)) * size + at(s)
+}
+
+/** The four texels around `d` on its face, and the share of each in a value read between them. */
+export function cubeBetween(d: V3, size: number): [number, number][] {
+  const [face, s, t] = onFace(d)
+  const x = ((s + 1) / 2) * size - 0.5
+  const y = ((t + 1) / 2) * size - 0.5
+  const near = (v: number): number => Math.min(size - 1, Math.max(0, v))
+  const x0 = Math.floor(x)
+  const y0 = Math.floor(y)
+  const u = x - x0
+  const v = y - y0
+  const at = (dx: number, dy: number): number => (face * size + near(y0 + dy)) * size + near(x0 + dx)
+  return [[at(0, 0), (1 - u) * (1 - v)], [at(1, 0), u * (1 - v)], [at(0, 1), (1 - u) * v], [at(1, 1), u * v]]
 }
 
 /** The texel `dx dy` away from texel `i`, across the edges of the faces. */

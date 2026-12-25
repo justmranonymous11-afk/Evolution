@@ -37,8 +37,10 @@ A body that dies on the way is replaced by the next one of the same rule and the
 
 ## The page
 
-Drag to move, wheel or pinch to zoom, right-drag or shift-arrows to orbit, click a place or an
-organism to fly there, Escape to let go. Among bodies everything but the scale bar, the link line and
+Drag to move, wheel or pinch to zoom towards the place under the hand, right-drag or shift-arrows to
+orbit, click a place or an organism to fly there, Escape to let go. The first view is turned to the day
+side with the most coast and life, a glint on the sea and the fewest peaks before the eye, so north need
+not be up. Among bodies everything but the scale bar, the link line and
 the narration fades six seconds after the last touch of the mouse; it does not while the keyboard is in
 use. `?` lists the keys (single letters can be switched off there) and holds the two switches of the
 picture, "Fine texture" and "Lamp". `d` describes the picture in words, also to a screen reader.
@@ -68,19 +70,20 @@ npm run shots -- --url http://127.0.0.1:8080 --out <folder>
 npm run interact -- --url http://127.0.0.1:8080 --out <folder>
 ```
 
-`shots` needs a served page, a world-server and a globally installed playwright. It takes seven
-1600x900 pictures (two of the planet, a sea bed, three bodies, a fourth body with its card) and fails
+`shots` needs a served page, a world-server and a globally installed playwright. It takes eight
+1600x900 pictures (two of the planet, land, a sea bed, three bodies, a fourth body with its card) and fails
 on any console, page, request or shader error, and when the organism it selected is not in the picture. It prints, but does not fail on, the software rasteriser's note that
 reading a picture back stalls it. A close-up takes one to two minutes on a busy machine.
 
 `interact` needs the same. It holds the clock of the page and goes through the first minute: every
 sentence at its time, none without its source, one move of 14 seconds, the scale bar in every frame, a
 key that ends the move, five stills with reduced motion, and a world in which nobody is awake. Then it
-works the page with a real mouse (drag, wheel from the planet to the sea bed, click on an organism and on a
-place, the switches) and with the keyboard alone (every control has a name, a ring and 24 px, focus
-goes into a sheet and comes back), and looks for blocks that cover each other at 1280x720, 1920x1080,
-3840x2160 and with text at 200 %. `--parts opening,keys` runs some of it, `--plain` spares a slow machine the fine texture, `--out` leaves pictures.
-Some parts answer addresses from `test/fixtures`; they test the page and show no world.
+works the page with a real mouse and with touch (drag, wheel and pinch from the planet to the sea bed with
+the hand held still, click on an organism, on a place and on land, the switches) and with the keyboard
+alone (every control has a name, a ring and 24 px, focus goes into a sheet and comes back), and looks for
+blocks that cover each other at 1280x720, 1920x1080, 3840x2160 and with text at 200 %.
+`--parts opening,keys` runs some of it, `--plain` spares a slow machine the fine texture, `--out` leaves
+pictures. Some parts answer addresses from `test/fixtures`; they test the page and show no world.
 
 ## Layout
 
@@ -121,8 +124,9 @@ Computed from those:
 - Light scattered in air, cloud and water uses fixed coefficients: clear air, coastal sea water in
   which one sees about 8 m far, and Lacis and Hansen's reflectance for the streamed cloud optical
   depth. The horizon under water, the fog before it and the light on the bed come from the same
-  absorption and scattering. One factor is set by eye: water close to the bed glows up to 34% less, for
-  the light a bed takes up.
+  absorption and scattering. One thing is set by eye: water close to the bed glows up to 37% less in
+  green, 43% less in blue and 35% more in red, of which it has very little, for the light a bed takes up
+  and the warmer light it gives back.
 - The star sets softly over the width of the terminator, and high ground keeps some light of the sky
   after sunset. Both widths are set by eye.
 - Shadows of the relief on ground, sea and cloud are cast by the drawn ground.
@@ -130,6 +134,10 @@ Computed from those:
   where it is warm, grey brown where it is cold; darker on older crust; bright sediment on low land and
   bare rock on high land, steep faces and uplifted crust. The colours themselves are ours: the stream
   gives no rock or soil type beyond continental or oceanic.
+- Bare rock follows the slope of the drawn ground, on land and on ocean crust alike, and steep faces hold
+  up to 35% less snow. Ocean crust that stands out of the sea has the colours of basalt and its
+  scree, not of sediment.
+- Whitecaps cover the share of the sea that Monahan's formula gives for the streamed wind.
 
 Streamed but not drawn: **anchored flora**. The stream gives an anchor, sway and local flow for each,
 but no size or shape, so there is nothing true to draw. Their
@@ -139,22 +147,27 @@ rivers, ash, humidity, props) are decoded and left aside.
 Illustrative, there to give scale and depth, and not simulated:
 
 - grain, ripples and small relief of the ground, waves and light caustics
-- the land between two cell centres as seen from more than about 40 m: the course of the coast, hills,
-  and valleys cut by rivers. It is grown once from what is streamed: rain falls as streamed, runs down the
-  streamed elevation to the sea, and the rivers it forms cut in by the stream power law, the coast frayed by
-  noise beforehand. What this adds is balanced, so every cell keeps its streamed mean elevation: within
-  0.12 m on the reference world. It adds 0.5 m of relief to a typical land cell and up to 2 m to one in
-  the mountains. The streamed river channel is zero everywhere on that world and is not used. The land is
-  smooth until this is worked out, once after loading: about 4 s of processor
-  time on the development machine
+- the land between two cell centres: the course of the coast, hills, and valleys cut by rivers, in shape
+  and colour alike. It stands in full from 28 m on, sinks back as one comes nearer, and is gone at 10 m;
+  bodies near a coast are moved up or down with the ground under them.
+  It is grown once from what is streamed: rain falls as streamed, runs down the streamed elevation to the
+  sea, and the rivers it forms cut in by the stream power law, the coast frayed by noise beforehand. What this adds is balanced, so every cell keeps its streamed mean elevation: within
+  0.12 m on the reference world. Within a cell the ground moves by more: the root mean square is 0.5 m in
+  a typical land cell, 1.4 m or more in one of twenty and 2.6 m in the most mountainous, and single points
+  lie up to 6.4 m lower and 4.7 m higher than the streamed ground there. By that 1.3% of the land is drawn
+  as sea, and sea of 2.5% of the land's area is drawn as land. The streamed river channel is zero everywhere
+  on that world and is not used. The land is smooth until this is worked out, once after loading: 3 to 6 s
+  of processor time on the development machine
 - gentle slopes shaded up to 2.6 times steeper than they are from orbit, as on a relief map
 - the shape of clouds. The stream gives one optical depth per cell; the wisps, their frayed edges and
   their stretching along the streamed wind are ours. The depth is interpolated between cells, so
   neighbours with thick cloud join into one system, and every cell is balanced to keep its streamed
   mean: on the reference world 94% of the cells are within 10%, 98% between -22% and +16%, the worst
   at half and at one and a half times the streamed value, and the planet as a whole is 3.5% too high
-- the ragged edge of the snow and of the sea ice inside a cell, and bare rock on steep faces. Where
-  snow lies is streamed as covered or not, cell by cell
+- the ragged edge of the snow, of the sea ice and of bare rock inside a cell. Where snow lies is
+  streamed as covered or not, cell by cell
+- the dark band along every shore, for ground the sea has wetted: up to 38% darker within 0.35 m of
+  the sea level. The stream has no tide
 - the seams of glowing lava inside a cell. Where lava is, its flux and its temperature are streamed
 - surf on the shore: its strength follows the streamed wave height, its shape is ours
 - suspended particles near the camera
@@ -164,7 +177,7 @@ Illustrative, there to give scale and depth, and not simulated:
 - exposure, underwater white balance, the contrast of the picture from orbit, focus blur and the
   optional observer lamp
 
-The "Fine texture" switch or `texture=0` turns off the first eight; what is left of the ground, sea and
+The "Fine texture" switch or `texture=0` turns off the first nine; what is left of the ground, sea and
 clouds is then only streamed values, smoothed between cells.
 
 Two cut-aways help the eye on the way down and have no effect on other views: clouds open while the

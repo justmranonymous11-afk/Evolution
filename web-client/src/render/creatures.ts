@@ -1,6 +1,6 @@
 /** Organisms near the focus: which to draw, their meshes, poses and per-node state. */
 import { cellGrid } from '../geo/icosphere'
-import { add, clamp, dot, scale, sub, type V3 } from '../geo/vec'
+import { add, clamp, dot, scale, sub, unit, type V3 } from '../geo/vec'
 import { type BodyMesh, bytesOf } from '../mesh/body'
 import { MeshFactory, type MeshOrder } from '../mesh/factory'
 import { grownFrom, writePose } from '../mesh/pose'
@@ -41,6 +41,8 @@ interface GpuMesh {
 /** A creature as placed in the current picture. */
 export interface Placed extends PlacedBody {
   creature: Creature
+  /** How far the illustrative terrain has moved the body with the ground under it, metres. */
+  rise: number
   /** Projected diameter, device pixels. */
   pixels: number
   row: number
@@ -141,6 +143,9 @@ export class Creatures {
     buffers.push(buffer(gl, gl.ARRAY_BUFFER, mesh.weights as Uint8Array<ArrayBuffer>))
     gl.enableVertexAttribArray(3)
     gl.vertexAttribPointer(3, 4, gl.UNSIGNED_BYTE, true, 0, 0)
+    buffers.push(buffer(gl, gl.ARRAY_BUFFER, mesh.limbs as Int8Array<ArrayBuffer>))
+    gl.enableVertexAttribArray(4)
+    gl.vertexAttribPointer(4, 3, gl.BYTE, true, 4, 0)
     buffers.push(buffer(gl, gl.ELEMENT_ARRAY_BUFFER, mesh.indices as Uint32Array<ArrayBuffer>))
     gl.bindVertexArray(null)
     const bytes = bytesOf(mesh)
@@ -169,7 +174,11 @@ export class Creatures {
     }
   }
 
-  update(world: WorldModel, span: Span<LifeState> | null, focus: V3, eye: V3, forward: V3, pixelsPerRadian: number, seaLevelM: number): void {
+  /** `rise`: how much higher than the streamed ground the ground is drawn in a direction. */
+  update(
+    world: WorldModel, span: Span<LifeState> | null, focus: V3, eye: V3, forward: V3, pixelsPerRadian: number, seaLevelM: number,
+    rise: (dir: V3) => number,
+  ): void {
     this.frame++
     this.arrived = false
     this.complete = false
@@ -187,11 +196,15 @@ export class Creatures {
       const now = nodesAt(span.from.creatures.get(id), span.to.creatures.get(id), span.t)
       if (!now || now.length !== c.nodes.length) continue
       const body = placeBody(surface, c.cell, now, seaLevelM)
+      const up = unit(body.centre)
+      const risen = rise(up)
+      body.centre = add(body.centre, scale(up, risen))
+      body.root = add(body.root, scale(up, risen))
       const { centre, radius } = body
       const depth = dot(sub(centre, eye), forward)
       const pixels = depth > -radius ? (2 * radius * pixelsPerRadian) / Math.max(depth, radius) : 0
       if (pixels < 1) continue
-      this.placed.push({ creature: c, ...body, pixels, row: 0, mesh: null })
+      this.placed.push({ creature: c, ...body, rise: risen, pixels, row: 0, mesh: null })
     }
     this.placed.sort((a, b) => b.pixels - a.pixels)
     this.placed.length = Math.min(this.placed.length, ROWS)
@@ -268,7 +281,7 @@ export class Creatures {
       if (p.pixels < 8 || !p.mesh) continue
       const rootR = Math.hypot(...p.root)
       const bed = surface.bed(scale(p.root, 1 / rootR), p.creature.cell)
-      const rootHeight = rootR - surface.radiusM - bed.height
+      const rootHeight = rootR - surface.radiusM - bed.height - p.rise
       for (let i = 0; i < p.creature.parents.length; i++) {
         const r = p.nodes[4 * i + 3]
         const height = rootHeight + p.nodes[4 * i + 2]

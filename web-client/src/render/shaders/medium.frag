@@ -147,6 +147,9 @@ vec3 cloudLayer(vec3 base, vec3 o, vec3 d, float t, float room, inout float pass
   return mix(base, lit, cover);
 }
 
+// Share of its glow that open water has left right at the bed. Set by eye.
+const vec3 NEAR_BED = vec3(1.35, 0.63, 0.57);
+
 // Light along the ray `d` that meets a surface of radiance `color` at `hit`, or nothing at NONE.
 // meets: whether the ray touches the sea; at its very edge the caller asks for both answers. Long, so
 // it is called from one place only: drivers copy it into every call.
@@ -181,9 +184,11 @@ vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
     float slope = -(dot(d, up));
     // Depth gained per metre along a chord of the sphere, over the stretch one can see.
     float bent = slope - min(t, 2.0) / (2.0 * uCam.w);
-    // The bed takes up light that open water would scatter on, so the water just above it is darker.
+    // The bed takes up light that open water would scatter on and gives back a warmer one, so the water
+    // just above it is darker and less blue.
     float clear = uCam.w - uWorld.x - textureLod(uField4, up, 0.0).w;
-    vec3 glow = waterGlow(up, uCam.w, bent, t * murk, dot(d, starDir)) * (1.0 - 0.34 * exp(-max(clear, 0.0) / 2.0));
+    vec3 glow = waterGlow(up, uCam.w, bent, t * murk, dot(d, starDir)) 
+      * mix(vec3(1.0), NEAR_BED, exp(-max(clear, 0.0) / 2.0));
     color = color * waterTransmittance(t * murk) + glow;
     return vec4(min(color, vec3(400.0)), t);
   }
@@ -253,10 +258,11 @@ vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
   if (uCam.w > uAir.w && k.x > 0.0 && k.x < end) {
     bool throughLimb = k.y < end;
     if (throughLimb) {
-      vec3 far = air(o, d, k.y, NONE, dither, trans);
-      color = far;
+      // Behind the limb there may still be a mountain that stands above the clouds.
+      vec3 far = air(o, d, k.y, end, dither, trans);
+      color = color * trans + far;
       float pass;
-      color = cloudLayer(color, o, d, k.y, NONE, pass);
+      color = cloudLayer(color, o, d, k.y, end - k.y, pass);
       end = k.y;
     }
     vec3 under = air(o, d, k.x, end, dither, trans);
@@ -266,10 +272,11 @@ vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
     vec3 over = air(o, d, 0.0, k.x, dither, trans);
     color = color * trans + over;
   } else if (uCam.w <= uAir.w && k.y < end) {
-    vec3 far = air(o, d, k.y, NONE, dither, trans);
-    color = far + starDisc(d) * trans;
+    vec3 far = air(o, d, k.y, end, dither, trans);
+    if (empty) color = starDisc(d);
+    color = color * trans + far;
     float pass;
-    color = cloudLayer(color, o, d, k.y, NONE, pass);
+    color = cloudLayer(color, o, d, k.y, end - k.y, pass);
     vec3 near = air(o, d, 0.0, k.y, dither, trans);
     color = color * trans + near;
   } else {

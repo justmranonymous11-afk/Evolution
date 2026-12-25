@@ -2,6 +2,7 @@ layout(location = 0) in vec3 aPos;     // rest pose, relative to the root node
 layout(location = 1) in vec4 aNormal;  // xyz normal, w openness
 layout(location = 2) in uvec4 aBone;
 layout(location = 3) in vec4 aWeight;
+layout(location = 4) in vec3 aLimb;    // rest pose, along the limb to its parent node
 #include <frame>
 #include <light>
 #include <creature>
@@ -9,6 +10,7 @@ out vec3 vRest;
 out vec3 vRestNormal;
 out vec3 vRestEye;   // towards the eye, in the axes of the rest pose
 out vec3 vRestSun;   // towards the star, likewise
+out vec3 vLimb;
 out vec3 vNormal;
 out vec3 vRel;
 out vec4 vTissueA;
@@ -20,6 +22,7 @@ void main() {
   blendPose(bone, aWeight, rot, dual);
   vRest = aPos;
   vRestNormal = aNormal.xyz;
+  vLimb = aLimb;
   vNormal = turn(rot, aNormal.xyz);
   vTissueA = vec4(0.0);
   vTissueB = vec4(0.0);

@@ -11,6 +11,7 @@ import { mkdirSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
+import { LAND } from './land.mjs'
 
 const { chromium } = createRequire(import.meta.url)('playwright')
 const { values } = parseArgs({
@@ -100,8 +101,8 @@ const look = async (shot) => {
     return { mean: sum / n, white: white / n, black: black / n, tiles }
   }, url)
 }
-/** Page coordinates of a direction from the planet centre, on land or on the sea bed, which is what the pointer picks. */
-const onScreen = (dir) => run(`const h = app.terrain.ground(arg), r = app.world.radiusM + h
+/** Page coordinates of a direction from the planet centre, on the ground that `groundAt` finds: land or bed. */
+const onScreen = (dir) => run(`const r = app.world.radiusM + app.terrain.ground(arg)
   const s = app.screenOf(arg.map((c) => c * r)); return s && [s.x, s.y]`, dir)
 
 // ---------------------------------------------------------------- the first minute, clock by hand
@@ -341,7 +342,7 @@ async function nobody() {
 // ---------------------------------------------------------------- mouse
 
 async function mouse() {
-  await fresh()
+  await fresh({ hasTouch: true })
   await open(`pixels=${values.pixels}${values.plain ? '&texture=0' : ''}`)
   const start = await view()
   check('a later visit starts with the whole planet', start.distance > 200, `${start.distance.toFixed(0)} m away`)
@@ -359,46 +360,73 @@ async function mouse() {
   const off = there ? Math.hypot(there[0] - mid[0] - 120, there[1] - mid[1] - 50) : Infinity
   check('drag carries the ground along', off < 40, `${off.toFixed(0)} px from the pointer after 130 px`)
 
-  // Wheel: from the planet to the sea bed, over the liveliest bed in sight.
-  await run(`app.go('planet', true)`)
-  await settle()
-  const place = await run(`const w = app.canvas.clientWidth, h = app.canvas.clientHeight
-    for (const s of app.bedScenes) {
-      const up = app.where(s.cell), eye = app.nav.view.dir
-      if (up[0] * eye[0] + up[1] * eye[1] + up[2] * eye[2] < 0.6) continue
-      const p = app.screenOf(up.map((c) => c * app.world.radiusM))
-      if (p && p.x > 0.3 * w && p.x < 0.7 * w && p.y > 0.2 * h && p.y < 0.8 * h) return { cell: s.cell, x: p.x, y: p.y, up }
-    }
-    return null`)
-  if (!place) throw new Error('no populated sea bed in sight')
-  await page.mouse.move(place.x, place.y)
-  let last = await view()
-  let turns = 0
-  let steady = true
-  let jump = 0
-  while (last.distance > 0.8 && turns < 16) {
-    await page.mouse.wheel(0, -240)
-    await page.mouse.wheel(0, -240)
+  // Wheel: from the planet to the sea bed, over the liveliest bed in sight, with the pointer held still.
+  const overview = async () => {
+    await run(`app.go('planet', true)`)
     await settle()
-    // Keep the pointer on the place, as a hand would.
-    const p = await onScreen(place.up)
-    if (p) await page.mouse.move(Math.min(width - 5, Math.max(5, p[0])), Math.min(height - 5, Math.max(5, p[1])))
-    const v = await view()
-    steady &&= v.distance < last.distance && v.distance > 0.3 * last.distance
-    jump = Math.max(jump, (angle(v.dir, last.dir) * 80) / last.distance)
-    const pic = await look()
-    if (pic.mean < 4 || pic.white > 0.6) check(`picture at ${v.distance.toFixed(1)} m`, false, JSON.stringify(pic))
-    last = v
-    turns++
+    const found = await run(`const w = app.canvas.clientWidth, h = app.canvas.clientHeight
+      for (const s of app.bedScenes) {
+        const up = app.where(s.cell), eye = app.nav.view.dir
+        if (up[0] * eye[0] + up[1] * eye[1] + up[2] * eye[2] < 0.6) continue
+        const p = app.screenOf(up.map((c) => c * (app.world.radiusM + app.terrain.ground(up))))
+        if (!p || p.x < 0.3 * w || p.x > 0.7 * w || p.y < 0.2 * h || p.y > 0.8 * h) continue
+        // The mouse stands on whole pixels, which are a quarter of a metre wide from there.
+        const x = Math.round(p.x), y = Math.round(p.y)
+        return { cell: s.cell, x, y, up: app.groundAt(x, y) }
+      }
+      return null`)
+    if (!found) throw new Error('no populated sea bed in sight')
+    return found
   }
-  check('wheel zooms from the planet to the sea bed', last.distance <= 0.8 && steady, `${turns} turns, ${last.distance.toFixed(2)} m away`)
-  const above = await run('return app.nav.view.height - app.terrain.ground(app.nav.view.dir)')
-  check('and ends on the bed, not under it or in open water', above > -0.02 && above < 0.3, `${(100 * above).toFixed(0)} cm above it, tilt ${last.tilt.toFixed(2)}`)
-  check('no jump on the way', jump < 0.6, `at most ${jump.toFixed(2)} of the distance sideways in one turn`)
+  /** Turn after turn down to the bed. `x y` is where the hand is, and where the place has to stay. */
+  const descend = async (what, place, turn) => {
+    let last = await view()
+    let turns = 0
+    let steady = true
+    let jump = 0
+    let slip = 0
+    while (last.distance > 0.8 && turns < 16) {
+      await turn()
+      await settle()
+      const v = await view()
+      steady &&= v.distance < last.distance && v.distance > 0.3 * last.distance
+      jump = Math.max(jump, (angle(v.dir, last.dir) * 80) / last.distance)
+      const p = await onScreen(place.up)
+      slip = Math.max(slip, p ? Math.hypot(p[0] - place.x, p[1] - place.y) : Infinity)
+      const pic = await look()
+      if (pic.mean < 4 || pic.white > 0.6) check(`picture at ${v.distance.toFixed(1)} m`, false, JSON.stringify(pic))
+      last = v
+      turns++
+    }
+    // The distance alone is to the focus, which could be anywhere: it has to be down on the bed.
+    const over = await run('const v = app.nav.view; return v.height - app.terrain.ground(v.dir)')
+    check(`${what} zooms from the planet to the sea bed`, last.distance <= 0.8 && steady && Math.abs(over) < 0.1,
+      `${turns} turns, ${last.distance.toFixed(2)} m away, focus ${(100 * over).toFixed(0)} cm over the bed`)
+    check('and keeps the place under the hand', slip < 0.05 * height, `at most ${slip.toFixed(1)} px off on the way`)
+    check('no jump on the way', jump < 0.6, `at most ${jump.toFixed(2)} of the distance sideways in one turn`)
+  }
+  const spot = await overview()
+  await page.mouse.move(spot.x, spot.y)
+  await descend('the wheel', spot, async () => {
+    await page.mouse.wheel(0, -240)
+    await page.mouse.wheel(0, -240)
+  })
   check('the list of places is folded near bodies', await page.getAttribute('#fold-places', 'aria-expanded') === 'false')
 
+  // Two fingers, spread again and again around the same spot.
+  const touched = await overview()
+  const touch = await page.context().newCDPSession(page)
+  const fingers = (type, apart) => touch.send('Input.dispatchTouchEvent', {
+    type, touchPoints: apart === 0 ? [] : [-1, 1].map((side, id) => ({ x: touched.x + (side * apart) / 2, y: touched.y, id })),
+  })
+  await descend('a pinch', touched, async () => {
+    await fingers('touchStart', 120)
+    for (const apart of [140, 170, 205, 245]) await fingers('touchMove', apart)
+    await fingers('touchEnd', 0)
+  })
+
   // Click on a body.
-  await run('app.visit(arg, true)', place.cell)
+  await run('app.visit(arg, true)', spot.cell)
   await settle()
   const who = await run(`const w = app.canvas.clientWidth, h = app.canvas.clientHeight
     return app.renderer.creatures.placed.filter((p) => p.mesh).map((p) => ({ id: String(p.creature.id), s: app.screenOf(p.centre), px: p.pixels }))
@@ -441,7 +469,7 @@ async function mouse() {
     `${now.distance.toFixed(1)} m away, ${(angle(now.dir, target) * 80).toFixed(1)} m from the point`)
 
   // How the picture is drawn, behind "?".
-  await run('app.visit(arg, true)', place.cell)
+  await run('app.visit(arg, true)', spot.cell)
   await settle()
   const plain = await look()
   // The interface has gone to rest meanwhile; a hand on the mouse brings it back.
@@ -461,6 +489,20 @@ async function mouse() {
   await page.mouse.move(width / 2, height / 2)
   await page.click('[data-room="help"]')
   check('texture=0 shows on its switch', await page.getAttribute('#toggle-texture', 'aria-pressed') === 'false')
+
+  // Land: the picture a click on a continent leads to.
+  await open(`pixels=${values.pixels}${values.plain ? '&texture=0' : ''}`)
+  await run(`app.go('planet', true)`)
+  await settle()
+  const coast = await run(LAND)
+  if (coast) {
+    await page.mouse.click(coast.x, coast.y)
+    await settle()
+    const v = await view()
+    const pic = await look()
+    check('click on land flies there', v.distance < 60 && angle(v.dir, coast.d) * 80 < 12 && pic.mean > 8 && pic.white < 0.6,
+      `${v.distance.toFixed(1)} m away, mean ${pic.mean.toFixed(0)}`)
+  } else console.log('note: no land without organisms in sight, click on land not tried')
 }
 
 // ---------------------------------------------------------------- keyboard

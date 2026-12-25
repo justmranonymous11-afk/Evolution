@@ -2,9 +2,9 @@
  * Ground finer than a cell, for views from afar. Illustrative, and grown from what is streamed: the
  * coast and the hills between two cells are roughened, the streamed rain runs down the streamed
  * elevation, and the rivers it forms cut valleys. What it adds is balanced to zero in every cell, so
- * a cell keeps its streamed mean elevation. Bodies and close-range ground never use it.
+ * a cell keeps its streamed mean elevation. It sinks away as one comes near (`ground.ts`).
  */
-import { cubeDirections, cubeNeighbor } from '../geo/cube'
+import { cubeBetween, cubeDirections, cubeNeighbor } from '../geo/cube'
 import { CELLS, cellGrid, nearestCell } from '../geo/icosphere'
 import { kernelWeights, type Surface } from '../geo/surface'
 import { smoothstep, unit, type V3 } from '../geo/vec'
@@ -39,6 +39,13 @@ const STEP_M = 0.004
  * `a`: river, 0-1.
  */
 export type Terrain = Float32Array
+
+/** Height the terrain adds at `d`, metres, read between its texels as the shader does. */
+export function addedHeight(terrain: Terrain, d: V3, size = TERRAIN_SIZE): number {
+  let h = 0
+  for (const [i, share] of cubeBetween(d, size)) h += share * (terrain[4 * i] * d[0] + terrain[4 * i + 1] * d[1] + terrain[4 * i + 2] * d[2])
+  return h
+}
 
 const EIGHT = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, 1], [1, -1], [-1, -1]] as const
 /** A place without a neighbour on that side. */

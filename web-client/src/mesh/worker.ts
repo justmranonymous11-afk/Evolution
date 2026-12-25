@@ -12,6 +12,6 @@ self.onmessage = (e: MessageEvent<MeshJob>): void => {
   const { job, graph, res } = e.data
   const mesh = buildBody(graph, res)
   self.postMessage({ job, mesh }, {
-    transfer: [mesh.positions.buffer, mesh.normals.buffer, mesh.bones.buffer, mesh.weights.buffer, mesh.indices.buffer],
+    transfer: [mesh.positions.buffer, mesh.normals.buffer, mesh.bones.buffer, mesh.weights.buffer, mesh.limbs.buffer, mesh.indices.buffer],
   })
 }

@@ -65,6 +65,7 @@ describe('clouds', () => {
     const ratio = ratios(fine, balance)
     expect(ratio.reduce((a, b) => a + b, 0) / CELLS).toBeCloseTo(1, 1)
     ratio.sort((a, b) => a - b)
+    expect(ratio[0]).toBeGreaterThan(0.35)
     expect(ratio[Math.floor(0.01 * CELLS)]).toBeGreaterThan(0.6)
     expect(ratio[Math.floor(0.05 * CELLS)]).toBeGreaterThan(0.8)
     expect(ratio[Math.floor(0.95 * CELLS)]).toBeLessThan(1.2)

@@ -77,6 +77,20 @@ describe('body mesh', () => {
     for (let v = 0; v < count; v++) {
       expect(m.weights.subarray(4 * v, 4 * v + 4).reduce((a, b) => a + b, 0)).toBe(255)
       for (const b of m.bones.subarray(4 * v, 4 * v + 4)) expect(b).toBeLessThan(4)
+      expect(Math.hypot(...m.limbs.subarray(4 * v, 4 * v + 3))).toBeLessThan(128)
     }
+  })
+
+  it('knows at the tip of a limb which way the rest of the body lies', () => {
+    let tips = 0
+    for (let v = 0; v < count; v++) {
+      const i = m.bones[4 * v]
+      if (parents.includes(i) || m.weights[4 * v] < 254) continue
+      const [a, b] = [parents[i], i].map((k) => rest.slice(4 * k, 4 * k + 3) as unknown as V3)
+      const way: V3 = [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+      expect(dot(m.limbs.slice(4 * v, 4 * v + 3) as unknown as V3, way) / Math.hypot(...way) / 127).toBeGreaterThan(0.95)
+      tips++
+    }
+    expect(tips).toBeGreaterThan(20)
   })
 })

@@ -8,6 +8,7 @@ in vec3 vNormal;
 uniform vec4 uHole;      // xyz direction, w cosine: the planet mesh yields to the close-range bed
 uniform sampler2DShadow uShadowMap;
 uniform samplerCube uTerrain; // terrain.ts: gradient of the added height plus direction times that height, river
+uniform float uLift;          // share of that terrain in the ground: shape, shading and colours come and go together
 out vec4 oColor;
 
 float shadowAt(vec3 rel, vec3 n) {
@@ -46,11 +47,11 @@ float caustics(vec3 p, vec3 up, Light l, float px) {
   return mix(1.0, 0.74 + 1.2 * web, strength);
 }
 
-// Gradient of one noise channel by forward differences.
-vec3 relief(vec3 q, int channel, float e) {
+// Gradient of one noise channel by forward differences, and its value.
+vec4 relief(vec3 q, int channel, float e) {
   float c = texture(uNoise, q)[channel];
-  return vec3(texture(uNoise, q + vec3(e, 0.0, 0.0))[channel], texture(uNoise, q + vec3(0.0, e, 0.0))[channel],
-    texture(uNoise, q + vec3(0.0, 0.0, e))[channel]) - c;
+  return vec4(vec3(texture(uNoise, q + vec3(e, 0.0, 0.0))[channel], texture(uNoise, q + vec3(0.0, e, 0.0))[channel],
+    texture(uNoise, q + vec3(0.0, 0.0, e))[channel]) - c, c);
 }
 
 void main() {
@@ -73,6 +74,7 @@ void main() {
   float grain = 0.0;
   float speck = 0.0;
   float hollow = 0.0;
+  float crag = 0.0;   // unevenness from half a metre down to a hand, frays the edges of rock and silt
   float slope = 1.0 - dot(n, dir);
   float rugged = 0.0;
   float cut = 0.0;    // height the rivers have left (+) or taken (-) against the streamed ground, metres
@@ -82,9 +84,9 @@ void main() {
     rugged = texture(uNoise, p / 27.0).r - 0.5 + 0.7 * (texture(uNoise, p / 8.3 + 0.19).g - 0.5);
     grain += rugged * 0.24;
   }
-  if (uLamp.z > 0.5 && px > 0.008) {
+  if (uLamp.z > 0.5 && uLift > 0.0) {
     // Hills and valleys between the streamed cells, seen from afar.
-    float far = smoothstep(0.008, 0.035, px) * smoothstep(1.0, 0.0, below);
+    float far = uLift * smoothstep(1.0, 0.0, below);
     vec4 land = texture(uTerrain, dir);
     cut = dot(land.xyz, dir);
     vec3 g = dir - n / max(dot(n, dir), 0.2) + (land.xyz - dir * cut) * far;
@@ -98,24 +100,30 @@ void main() {
   if (uLamp.z > 0.5 && px < 0.06) {
     vec4 seen = 1.0 - smoothstep(vec4(0.03, 0.0060, 0.0014, 0.00034), vec4(0.06, 0.018, 0.0045, 0.0012), vec4(px));
     vec3 g = vec3(0.0);
-    g += relief(p / 2.9, 0, 0.006) * seen.x * 1.2;
+    vec4 broad = relief(p / 2.9, 0, 0.006);
+    // Steep faces are the most broken ones.
+    g += broad.xyz * seen.x * (1.2 + 1.8 * smoothstep(0.03, 0.16, slope));
+    crag = (broad.w - 0.5) * seen.x;
     if (seen.y > 0.0) {
       vec3 q = p / 0.47;
-      g += relief(q, 1, 0.010) * seen.y * 0.80;
-      float lump = texture(uNoise, q).g - 0.5;
+      vec4 lumps = relief(q, 1, 0.010);
+      g += lumps.xyz * seen.y * 0.80;
+      float lump = lumps.w - 0.5;
       grain += lump * 0.12 * seen.y;
       hollow += lump * seen.y;
     }
     if (seen.z > 0.0) {
       vec3 q = p / 0.098 + 0.37;
-      g += relief(q, 1, 0.010) * seen.z * 0.55;
-      grain += (texture(uNoise, q).g - 0.5) * 0.13 * seen.z;
+      vec4 lumps = relief(q, 1, 0.010);
+      g += lumps.xyz * seen.z * 0.55;
+      grain += (lumps.w - 0.5) * 0.13 * seen.z;
     }
     if (seen.w > 0.0) {
       // Sand: round grains 1 to 3 mm wide, no two of one tone, some of shell and dark mineral.
       vec3 q = p / 0.021 + 0.71;
-      g -= relief(q, 2, 0.016) * seen.w * 0.42;
-      float body = texture(uNoise, q).b;
+      vec4 grains = relief(q, 2, 0.016);
+      g -= grains.xyz * seen.w * 0.42;
+      float body = grains.w;
       float tone = textureLod(uNoise, q + 0.29, 2.2).g - 0.5;
       grain += (0.34 * (smoothstep(0.0, 0.45, body) - 0.72) + 1.05 * tone) * seen.w;
       speck += (smoothstep(0.16, 0.24, tone) - 0.8 * smoothstep(0.16, 0.24, -tone)) * 0.28 * seen.w;
@@ -123,8 +131,9 @@ void main() {
     float finest = 1.0 - smoothstep(0.00012, 0.00034, px);
     if (finest > 0.0) {
       vec3 q = p / 0.0083 + 0.13;
-      g += relief(q, 1, 0.016) * finest * 0.30;
-      grain += (texture(uNoise, q).g - 0.5) * 0.34 * finest;
+      vec4 dust = relief(q, 1, 0.016);
+      g += dust.xyz * finest * 0.30;
+      grain += (dust.w - 0.5) * 0.34 * finest;
     }
     n = normalize(n - (g - n * dot(g, n)));
   }
@@ -132,7 +141,7 @@ void main() {
   // Rock and sediment from streamed crust type, crust age, uplift, relief and rain.
   float crust = smoothstep(0.35, 0.65, f1.x);
   float cover = 1.0 - exp(-f1.y * 100.0 / 40.0);
-  float bare = smoothstep(0.03, 0.16, slope);
+  float bare = smoothstep(0.03, 0.16, slope * (1.0 + 1.4 * crag));
   vec3 basalt = vec3(0.060, 0.056, 0.056);
   vec3 ooze = vec3(0.420, 0.350, 0.250);
   // Sediment rests under water; ocean crust that stands out of the sea is bare rock and its scree.
@@ -150,15 +159,16 @@ void main() {
   // Lowlands gather bright sediment; uplands and steep faces are bare rock.
   vec3 granite = mix(vec3(0.215, 0.195, 0.180), vec3(0.235, 0.165, 0.125), warm);
   land *= mix(1.15, 1.0, smoothstep(2.3, 3.0, -below));
+  granite *= 1.0 + 0.5 * crag;
   land = mix(land, granite, sat(0.45 * smoothstep(3.0, 4.2, -below) + 0.8 * bare + f1.z * 0.35 + rugged * 0.3));
   // Rivers bare older, darker beds on the way down and leave silt along their course.
   land *= clamp(1.0 + 0.16 * cut, 0.70, 1.15);
-  land = mix(land, mix(vec3(0.400, 0.330, 0.235), vec3(0.120, 0.105, 0.080), wet), 0.55 * smoothstep(0.15, 0.7, river));
+  land = mix(land, mix(vec3(0.400, 0.330, 0.235), vec3(0.120, 0.105, 0.080), wet), 0.55 * smoothstep(0.15, 0.7, river * (1.0 + 1.6 * crag)));
   vec3 albedo = mix(ocean, land, crust);
   albedo = mix(albedo, vec3(0.42, 0.24, 0.075), 0.55 * smoothstep(0.25, 0.9, f1.w)); // vent iron and sulfur
   albedo *= max(1.0 + grain + 0.55 * speck, 0.15);
-  // Ground the sea has just left stays dark.
-  albedo *= mix(0.62, 1.0, smoothstep(0.0, 0.35, abs(-below - 0.05)));
+  // Ground the sea has just left stays dark. Illustrative: the stream has no tide and no wet shore.
+  if (uLamp.z > 0.5) albedo *= mix(0.62, 1.0, smoothstep(0.0, 0.35, abs(-below - 0.05)));
 
   // Living carbon in the pigments of the organisms counted there, on a saturating scale.
   // Close up the organisms themselves are drawn, so the tint gives way to them.
