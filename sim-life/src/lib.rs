@@ -5198,10 +5198,37 @@ pub fn organism_root_and_lowest_geometry(o: &Organism) -> Option<(f64, f64, f64)
     Some((o.position[2], r_root, z_lowest_bot))
 }
 
-/// Streamed node positions of a body without live nodes, in the frame of its holdfast
-/// ([`organism_root_and_lowest_geometry`], [`root_bed_normal_reaction_n`]): rest pose turned to the
-/// heading, lowest point one root radius under `position`. An anchored body with a sway solver is
-/// bent by it; its displacements are in the axes of the cell.
+/// Yaw that turns the rest pose the way the engine poses the same body ([`Organism::build_rest_pose`]),
+/// so that a body keeps its direction when it gains or loses live nodes. Its forward axis is the
+/// calibrated swimming direction, not the x axis of the graph.
+fn standing_yaw(o: &Organism, n: usize) -> f64 {
+    let mut pose = [[0.0; 3]; MAX_NODES];
+    let n = o.aligned_active_node_positions(n, false, &mut pose);
+    let pitched = rest_body_axis(&o.graph, n)[2].abs() > 0.5;
+    let rest = |k: usize| mechanics::swim_frame_vec(o.graph.nodes[k].rest, pitched);
+    let r0 = rest(0);
+    let (mut c, mut s) = (0.0, 0.0);
+    for (k, p) in pose.iter().enumerate().take(n).skip(1) {
+        let r = rest(k);
+        let (rx, ry) = (r[0] - r0[0], r[1] - r0[1]);
+        let (x, y) = (p[0] - pose[0][0], p[1] - pose[0][1]);
+        c += rx * x + ry * y;
+        s += rx * y - ry * x;
+    }
+    let yaw = libm::atan2(s, c);
+    if pitched {
+        // The engine lays an upright body down, (x, y, z) -> (z, x, y). Tilting it back up about its
+        // lateral axis leaves the standing body with a quarter turn.
+        yaw + std::f64::consts::FRAC_PI_2
+    } else {
+        yaw
+    }
+}
+
+/// Streamed node positions of a body without live nodes, at the height of its holdfast frame
+/// ([`organism_root_and_lowest_geometry`]): rest pose turned by [`standing_yaw`], root at `position`
+/// in plan, lowest point one root radius under it. An anchored body with a sway solver is bent by
+/// it; its displacements are in the axes of the cell.
 fn seated_rest_positions(o: &Organism, n: usize) -> Vec<[f64; 3]> {
     if n < 2 {
         return vec![o.position; n];
@@ -5212,7 +5239,7 @@ fn seated_rest_positions(o: &Organism, n: usize) -> Vec<[f64; 3]> {
         .map(|nd| nd.rest[2] - nd.radius_m)
         .fold(f64::INFINITY, f64::min);
     let dz = (o.position[2] - nodes[0].radius_m) - lowest;
-    let (sy, cy) = libm::sincos(o.heading_rad);
+    let (sy, cy) = libm::sincos(standing_yaw(o, n));
     let sway = o.modal_sway.as_deref().filter(|_| o.sessile_anchored);
     nodes
         .iter()
@@ -53453,20 +53480,75 @@ mod tests {
         assert!((f64::from(low) - z_low).abs() < 1.0e-6);
         // The hanging node lifts the root by what hangs below the root sphere.
         assert!((z_root - (bed + 0.027 + 0.003)).abs() < 1.0e-12);
-        let (s, c) = libm::sincos(heading);
         for (n, g) in sent.iter().zip(&o.graph.nodes) {
-            let x = 0.1 + c * g.rest[0] - s * g.rest[1];
-            let y = -0.2 + s * g.rest[0] + c * g.rest[1];
-            assert!((f64::from(n.pos[0]) - x).abs() < 1.0e-6);
-            assert!((f64::from(n.pos[1]) - y).abs() < 1.0e-6);
             assert!((f64::from(n.pos[2]) - (z_root + g.rest[2])).abs() < 1.0e-6);
         }
+        assert_eq!([sent[0].pos[0], sent[0].pos[1]], [0.1, -0.2]);
 
         let o = &life.organisms[1];
         assert_eq!(o.mechanics.pos.len(), 3);
         for (n, p) in m.organisms[1].nodes.iter().zip(&o.mechanics.pos) {
             assert_eq!(n.pos, p.map(|v| v as f32));
         }
+    }
+
+    /// A body must not turn in the stream when it gains or loses its live nodes.
+    #[test]
+    fn streamed_bodies_face_the_same_way_with_and_without_live_nodes() {
+        let mut led = inventory();
+        let mut life = Life::new(79, &mut led);
+        let mut graphs: Vec<Graph> = development::eight_form_fixtures()
+            .iter()
+            .map(|(_, g)| development::develop(g, 1.0, 0.0))
+            .collect();
+        let mut upright = hanging_body(1, [0.0; 3], 0.0).graph;
+        upright.nodes[1].rest = [0.004, 0.003, 0.05];
+        upright.nodes[2].rest = [-0.02, 0.006, 0.03];
+        graphs.extend([hanging_body(1, [0.0; 3], 0.0).graph, upright]);
+        let (mut lying, mut standing, mut calibrated) = (0, 0, 0);
+        for graph in graphs.iter().filter(|g| g.nodes.len() > 1) {
+            for heading in [0.0, 0.7, 2.5, -1.9] {
+                let mut o = hanging_body(1, [0.1, -0.2, -2.0], heading);
+                o.graph = graph.clone();
+                o.nodes = graph.nodes.len().min(MAX_NODES);
+                let n = o.nodes;
+                let mut live = o.clone();
+                live.sync_mechanics([0.0; 3]);
+                assert_eq!(live.mechanics.pos.len(), n);
+                let upright = live.mechanics.swim_pitched;
+                if upright {
+                    standing += 1;
+                } else {
+                    lying += 1;
+                }
+                let nose = live.mechanics.rest_forward_angle(graph);
+                let forward = live.mechanics.cached_rest_forward_angle(graph);
+                calibrated += usize::from((nose - forward).abs() > 0.1);
+                let (s, c) = libm::sincos(live.mechanics.planar_yaw(&live.graph).unwrap());
+                life.organisms = [o, live].into_iter().collect();
+                let m = macro_body(&life);
+                let from_root = |i: usize, k: usize| -> [f64; 3] {
+                    let p = &m.organisms[i].nodes;
+                    std::array::from_fn(|d| f64::from(p[k].pos[d]) - f64::from(p[0].pos[d]))
+                };
+                for k in 1..n {
+                    let (sent, mut want) = (from_root(0, k), from_root(1, k));
+                    if upright {
+                        // Live nodes of an upright body lie along (c, s): tilt them back up.
+                        let (ahead, side) = (c * want[0] + s * want[1], c * want[1] - s * want[0]);
+                        want = [-c * want[2] - s * side, -s * want[2] + c * side, ahead];
+                    }
+                    for d in 0..3 {
+                        assert!(
+                            (sent[d] - want[d]).abs() < 1.0e-6,
+                            "upright {upright}, heading {heading}, node {k}: {sent:?}, not {want:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // Both kinds of pose, and bodies that swim another way than their nose points.
+        assert!(lying > 0 && standing > 0 && calibrated > 0, "{lying} {standing} {calibrated}");
     }
 
     #[test]

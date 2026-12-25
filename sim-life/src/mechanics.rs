@@ -7570,7 +7570,7 @@ pub fn terminal_vertical_speed_ms(
 /// Rigid determinant-`+1` SO(3) rotation `(x, y, z) -> (z, x, y)` pitching a vertical developmental
 /// graph into the horizontal `(x, y)` pelagic swimming plane when `pitched` is true.
 #[inline]
-fn swim_frame_vec(v: [f64; 3], pitched: bool) -> [f64; 3] {
+pub(crate) fn swim_frame_vec(v: [f64; 3], pitched: bool) -> [f64; 3] {
     if pitched {
         [v[2], v[0], v[1]]
     } else {
