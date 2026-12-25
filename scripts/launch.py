@@ -436,6 +436,8 @@ def main(argv: list[str] | None = None) -> int:
         prepare(a)
         a.db.parent.mkdir(parents=True, exist_ok=True)
         lock = WorldLock(a.db)
+        if a.port:
+            pick_port(a.host, a.port)  # a busy port is reported before the build
         provide(a)
         port = pick_port(a.host, a.port)
 
