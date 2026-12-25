@@ -1188,6 +1188,18 @@ fn the_lines_of_specimens_are_counted_at_each_copy() {
     assert!(ended["items"].as_array().unwrap().iter().all(|i| i["status"]["line_ended"] == true));
     assert!(seen.contains(&("dead", false, true)) && seen.contains(&("dead", true, false)), "{seen:?}");
     recorder.finish(PATIENCE);
+    // What the collection says is in no entry, so the script counts it again from the family record.
+    log.close();
+    let (file, record) = (people::path_of(&path), record::path_of(&path));
+    let check = || check_log(&[file.to_str().unwrap(), "--record", record.to_str().unwrap()]);
+    if let Some((ok, said)) = check() {
+        assert!(ok, "{said}");
+        let raw = rusqlite::Connection::open(&file).unwrap();
+        raw.execute("UPDATE standing SET living=living+1 WHERE number=1", []).unwrap();
+        drop(raw);
+        let (ok, said) = check().unwrap();
+        assert!(!ok && said.contains("specimen 1: the collection says"), "{said}");
+    }
 }
 
 #[test]
