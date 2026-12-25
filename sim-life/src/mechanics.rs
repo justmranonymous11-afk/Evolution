@@ -52961,6 +52961,17 @@ mod tests {
             assert_eq!(quad[..], alone[..4], "graph {i} n={n}");
             assert_eq!(quad[..], alone[4..], "graph {i} n={n} repeated");
             assert_eq!(pair, [alone[1], alone[3]], "graph {i} n={n} two swims");
+            // A group that the 4-wide solver drops half-way goes on one by one.
+            let mut split: Vec<ProbeSwim> = lanes.iter().map(|&l| course.at_start(&rest, l)).collect();
+            for step in 0..28 {
+                split.iter_mut().for_each(|s| s.cpg.step_intero(0.8, 0.0, 0.5, DT));
+                if step >= 13 || !course.step_batched(&mut split) {
+                    split.iter_mut().for_each(|s| course.step_alone(s));
+                }
+                split.iter_mut().for_each(|s| course.observe(s, step));
+            }
+            let split: Vec<_> = split.iter().map(|s| bits((s.travel, s.turned))).collect();
+            assert_eq!(split[..], alone[..4], "graph {i} n={n} half batched");
             // Was the first tick of such a group taken by the 4-wide solver?
             let mut swims: Vec<ProbeSwim> = lanes.iter().map(|&l| course.at_start(&rest, l)).collect();
             if course.step_batched(&mut swims) {
