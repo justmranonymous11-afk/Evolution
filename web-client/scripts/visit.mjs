@@ -107,6 +107,8 @@ const EXAMPLES = [
 let opened = null
 /** What was answered from the examples since the last picture. */
 const used = new Set()
+/** Addresses the server itself answered 404 for since the last picture. */
+const absent = new Set()
 /** Which of the addresses the server has by itself. */
 const has = new Map()
 
@@ -153,6 +155,9 @@ page.on('console', (m) => {
   if (/GPU stall due to ReadPixels|Failed to load resource: .*404/.test(m.text())) return
   if (['error', 'warning'].includes(m.type())) problems.push(`console: ${m.text()}`)
 })
+page.on('response', (r) => {
+  if (r.status() === 404) absent.add(`${r.request().method()} ${new URL(r.url()).pathname.replace(/\d+/g, '#')}`)
+})
 page.on('pageerror', (e) => problems.push(`page error: ${e.stack ?? e}`))
 const run = (code, arg) => page.evaluate(
   `(async (arg) => { const app = window.observatory, shell = window.shell, opening = window.opening; ${code} })(${JSON.stringify(arg ?? null)})`)
@@ -178,6 +183,11 @@ const slowly = async (code, ms = 5) => {
 const list = []
 let number = 0
 /** This very moment in the full resolution: drawn again until everything in it is loaded and exposed. */
+/** Where the answers since the picture before came from. */
+function source() {
+  if (values.examples) return used.size === 0 ? 'Nothing new was intercepted since the picture before.' : `From the examples: ${[...used].sort().join('; ')}`
+  return `Nothing was intercepted.${absent.size === 0 ? '' : ` The server has no answer to: ${[...absent].sort().join('; ')}`}`
+}
 async function shoot(name, what) {
   const again = 'app.wake(); app.draw(app.renderer, performance.now())'
   await run('app.options.pixelRatio = app.settings.pixelRatio = Number(arg)', values.pixels)
@@ -193,14 +203,15 @@ async function shoot(name, what) {
   const file = `${String(++number).padStart(2, '0')}-${name}.png`
   await page.screenshot({ path: join(out, file) })
   await run('app.options.pixelRatio = app.settings.pixelRatio = Number(arg); app.wake()', COARSE)
-  list.push(`${file}\n    ${what}\n    ${used.size === 0 ? 'Nothing was intercepted.' : `From the examples: ${[...used].sort().join('; ')}`}`)
+  list.push(`${file}\n    ${what}\n    ${source()}`)
   used.clear()
+  absent.clear()
   writeFileSync(join(out, 'list.txt'), `${head}\n\n${list.join('\n')}\n`)
   console.log(`     picture ${file}`)
 }
 const head = values.examples
   ? 'TEST PICTURES of one visit. The planet, the bodies and all readings are those of a running server. The addresses named under each picture were answered from the examples.'
-  : 'One visit to a running server. Nothing was intercepted.'
+  : 'One visit to a running server. Nothing was intercepted. Where the server has no answer the picture shows what the page does then.'
 /** What a person reads now, for the log of this run. */
 const reads = async (selector = '.sheet:not([hidden])') => console.log(`     "${(await text(selector)).slice(0, 700)}"`)
 const beside = 'opening.phase === "beside"'

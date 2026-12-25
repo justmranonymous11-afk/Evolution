@@ -68,6 +68,7 @@ npm run typecheck
 npm test
 npm run shots -- --url http://127.0.0.1:8080 --out <folder>
 npm run interact -- --url http://127.0.0.1:8080 --out <folder>
+npm run visit -- --url http://127.0.0.1:8080 --out <folder> [--examples]
 ```
 
 `shots` needs a served page, a world-server and a globally installed playwright. It takes eight
@@ -84,6 +85,12 @@ alone (every control has a name, a ring and 24 px, focus goes into a sheet and c
 blocks that cover each other at 1280x720, 1920x1080, 3840x2160 and with text at 200 %.
 `--parts opening,keys` runs some of it, `--plain` spares a slow machine the fine texture, `--out` leaves
 pictures. Some parts answer addresses from `test/fixtures`; they test the page and show no world.
+
+`visit` makes one whole visit with mouse and keyboard, as a person who has never been here: the first minute,
+the way down, the card, the line, a watch, keeping, the question, the log, how a number was measured, and
+coming back a day later. It prints every sentence it reads and leaves numbered pictures and `list.txt`. Nothing is intercepted,
+so with a server that lacks an address it shows what the page does then. With `--examples` such addresses
+are answered from `test/`; the pictures then carry a stamp, and `list.txt` names the addresses under each.
 
 ## Layout
 
