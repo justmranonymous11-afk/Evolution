@@ -215,6 +215,22 @@ infection and damage are not in the stream of bodies, so no body shows them.
 The "Fine texture" switch or `texture=0` turns off the first eleven; what is left of the ground, sea and
 clouds is then only streamed values, smoothed between cells.
 
+What a picture costs, in texture reads per pixel, mean over a picture of 800 by 450: first
+the ground and the bodies, then air, sea and water. The passes and the draw calls are the same in both.
+
+| view | full picture | cheaper picture |
+| --- | --- | --- |
+| planet, 340 m | 21 + 7 | 21 + 7 |
+| coast, 45 m | 26 + 24 | 24 + 23 |
+| sea, 11 m | 38 + 33 | 32 + 28 |
+| under water, 6 m | 31 + 19 | 25 + 12 |
+| a body, 0.2 m | 49 + 19 | 43 + 12 |
+
+On top of that the grains of the bed take arithmetic close by, 8 turns of a small loop per pixel or 16, and no
+reads. The page draws fewer pixels while it moves on a slow machine; below half of the screen's own it also
+takes the cheaper picture: half as many samples of the net of light, 9 instead of 16 per shadow, no shafts,
+ripples or finest waves. `pixels=0.45` asks for it.
+
 Two cut-aways help the eye on the way down and have no effect on other views: clouds open while the
 camera descends through them, and between 1 m and 20 m from the bed the water is drawn up to 70%
 clearer than it is, or the flight would pass through plain blue.
