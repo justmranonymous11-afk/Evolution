@@ -501,7 +501,8 @@ export class Shell implements Host {
 
   private goFrom(target: Target, words = ''): void {
     this.sheetFrame.closeAll()
-    // The list folds away among bodies; the keys of the picture are what is needed next.
+    this.app.hud.leavePlaces()
+    // The keys of the picture are what is needed next.
     find('scene').focus({ preventScroll: true })
     void this.go(target).then((landing) => { if (landing === 'arrived' && words !== '') this.app.hud.narration.say(words) })
   }

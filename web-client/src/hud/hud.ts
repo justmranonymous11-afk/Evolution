@@ -126,6 +126,11 @@ export class Hud {
     this.places.folded = folded
   }
 
+  /** A place was chosen. Where the list covers the picture it goes, also when it was opened by hand. */
+  leavePlaces(): void {
+    if (this.near) this.places.folded = true
+  }
+
   setHover(text: string | null, x: number, y: number): void {
     this.hoverLabel.hidden = text === null
     if (text === null) return

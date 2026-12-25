@@ -90,7 +90,7 @@ export const anotherWords = (state: string | null): string =>
   `The body chosen for you ${state === 'dead' ? 'died on the way down' : state === 'dormant' ? 'fell dormant on the way down' : 'is no longer awake'}. This is another one.`
 export const AT_NIGHT = 'It is night here. The lamp belongs to the camera and does not touch the world.'
 /** Whoever goes to a vent looks for one, and the picture has none. */
-export const AT_A_VENT = 'There is a warm vent in this bed. Only the colour of its ground is drawn.'
+export const AT_A_VENT = 'There is a warm vent in the sea bed here. The picture does not show the vent itself.'
 export const NO_WEBGL = 'This browser cannot draw the planet. Everything measured is still here.'
 
 /**

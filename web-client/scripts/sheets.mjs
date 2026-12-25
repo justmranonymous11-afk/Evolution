@@ -563,7 +563,7 @@ const parts = {
 
     await begin('watch-dormant', 16)
     await page.keyboard.press('Enter')
-    await waitFor('.watch-tell', 'The body of this watch is dormant. It has the same number and may wake.')
+    await waitFor('.watch-tell', 'The body of this watch is dormant. It keeps its number and may wake.')
     check('an empty picture has a reason, and the watch goes on', await page.locator('.watch[data-phase="watching"]').count() === 1)
     await shot('watch_dormant')
     await page.waitForSelector('.watch[data-phase="question"]')
@@ -580,6 +580,7 @@ const parts = {
     await answer('3', false)
     await page.waitForSelector('.watch[data-phase="done"]')
     await has('start; its whole path is under this mark', 'a body that stayed has no line, and the legend says so')
+    await has('You saw no movement of its own. The instrument measured', 'what the person said stands beside what was measured')
     check('and the legend has no line without a drawing', !(await body()).includes('its path\n'))
     await shot('watch_stayed')
 

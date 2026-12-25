@@ -1072,6 +1072,26 @@ async function layout() {
     await page.keyboard.press('Escape')
     await run('app.deselect()')
   }
+  await fresh({ viewport: { width: 390, height: 844 }, hasTouch: true })
+  await open('pixels=0.02&texture=0')
+  const apart = await run(`const range = document.createRange(); range.selectNodeContents(document.querySelector('h1'))
+    return document.querySelector('#rooms').getBoundingClientRect().left - range.getBoundingClientRect().right`)
+  check('telephone: the name does not touch the rooms', apart >= 0, `${apart.toFixed(0)} px between them`)
+  await page.tap('#fold-places')
+  await page.tap('#place-list button:has-text("The vents")')
+  check('telephone: the list goes when a place is chosen', await page.getAttribute('#fold-places', 'aria-expanded') === 'false')
+  await page.waitForFunction(() => window.observatory.hud.narration.now !== null, null, { polling: 100 })
+  await run('shell.fade.touch()')
+  await wait(500)
+  check('telephone: the words of the place can be read', await page.isVisible('#sentence'), await page.textContent('#sentence'))
+  const whole = await run(`const id = Number(app.placed.filter((p) => app.shows(p.creature.id))[0].creature.id)
+    await shell.go({ to: 'body', id, cell: ${id} }, { cut: true })
+    const p = app.placed.find((q) => Number(q.creature.id) === id)
+    app.draw(app.renderer, performance.now())
+    const r = p.radius * app.hud.bar.pixels / app.hud.bar.metres
+    const { x } = app.screenOf(p.centre)
+    return [x - r, x + r]`)
+  check('telephone: a body fits into the width', whole[0] >= 0 && whole[1] <= 390, whole.map((v) => v.toFixed(0)).join(' to '))
 }
 
 try {
