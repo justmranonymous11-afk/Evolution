@@ -5,7 +5,7 @@
  */
 import { commonWidth } from '../draw/body'
 import { type Portrait, portrait, scaleBarOf } from '../draw/portrait'
-import { svg } from '../draw/svg'
+import { short, svg } from '../draw/svg'
 import { tableOf } from '../draw/table'
 import { make } from '../hud/dom'
 import type { Answer } from '../net/contract'
@@ -81,7 +81,7 @@ class LineView {
   private readonly other = make('button', { type: 'button', class: 'act' })
   private readonly tableSwitch = make('button', { type: 'button', class: 'act', 'aria-pressed': 'false' }, 'Table')
   private readonly about = make('p', { class: 'quiet line-about' })
-  private readonly window = make('div', { class: 'line-window', tabindex: '-1' })
+  private readonly window = make('div', { class: 'line-window', role: 'region', 'aria-label': 'The thread' })
   private readonly foot = make('div', { class: 'line-foot' })
   private readonly legend = make('div', { class: 'line-scale' })
   private readonly tail = make('div', { class: 'line-tail' })
@@ -166,6 +166,7 @@ class LineView {
       this.tableSwitch.setAttribute('aria-pressed', String(this.table))
       this.lay()
     })
+    this.window.addEventListener('scroll', () => { if (this.run.resting) this.fetchBodies() }, { passive: true })
     const leave = (): void => release()
     addEventListener('blur', leave)
     document.addEventListener('visibilitychange', leave)
@@ -194,7 +195,7 @@ class LineView {
       }
       // On any other button Space presses that button.
       const on = document.activeElement
-      if (on !== this.go && on?.matches('button, a[href], summary, input, select, textarea')) return false
+      if (on !== this.go && on?.matches('button:not(.line-stop), a[href], summary, input, select, textarea')) return false
       if (this.still) this.step(1)
       else if (!this.run.held) {
         this.run.press()
@@ -308,10 +309,21 @@ class LineView {
     return Boolean(this.stage.hidden) || typeof b === 'string' || !b.body || this.drawings.get(this.keyOf(this.at[i]))?.root.dataset.drawn !== undefined
   }
 
-  /** Asks for the bodies around the stop, those ahead first. */
+  /** The first and last stop in the window over the thread, which a person may have moved by hand. */
+  private seen(): [number, number] {
+    const { thread } = this
+    if (!thread || this.table) return [0, -1]
+    const rem = remOf()
+    const top = this.window.scrollTop / rem - PICTURE
+    const bottom = top + this.window.clientHeight / rem + 2 * PICTURE
+    return [thread.middles.findIndex((m) => m >= top), thread.middles.findLastIndex((m) => m <= bottom)]
+  }
+
+  /** Asks for the bodies around the stop, those ahead first, and for those in the window. */
   private fetchBodies(): void {
+    const [top, bottom] = this.seen()
     const near = this.at.map((_, i) => i)
-      .filter((i) => i >= this.run.at - AT_ONCE && i <= this.run.at + AHEAD)
+      .filter((i) => (i >= this.run.at - AT_ONCE && i <= this.run.at + AHEAD) || (i >= top && i <= bottom))
       .sort((a, b) => Number(a < this.run.at) - Number(b < this.run.at) || Math.abs(a - this.run.at) - Math.abs(b - this.run.at))
     for (const i of near) {
       if (this.asking >= AT_ONCE) return
@@ -363,6 +375,8 @@ class LineView {
     this.about.append(...sentence(followWords(line.follow, line.births), {
       share: figure('births_two_parents', percent(line.births.with_two_parents, line.births.total), line.tick),
     }))
+    // The table is read by scrolling, the thread by its stops.
+    this.window.tabIndex = this.table ? 0 : -1
     if (this.table) {
       this.window.append(tableOf(lineTable(line)))
       return
@@ -371,7 +385,7 @@ class LineView {
     this.thread = thread
     const inner = make('div', { class: 'line-thread' })
     const end = Math.max(thread.length, thread.middles[thread.middles.length - 1])
-    const list = make('ol', { class: 'line-stops' })
+    const list = make('ol', { class: 'line-stops', 'aria-label': 'Stored copies, newest first' })
     this.at.forEach((s, i) => {
       const item = make('button', { type: 'button', class: `line-stop is-${s.kind}`, tabindex: '-1' })
       item.style.top = `${thread.middles[i].toFixed(3)}rem`
@@ -402,15 +416,13 @@ class LineView {
       this.at.forEach((s, i) => {
         if (s.kind === 'now') return
         const y = t.at(s.tick)
-        g.append(svg('path', { class: 'leader', d: `M${THREAD_X} ${y}H${THREAD_X + 0.5}L${PICTURE_X - 0.5} ${t.middles[i]}H${PICTURE_X}` }))
+        g.append(svg('path', { class: 'leader', d: `M${THREAD_X} ${y}H${THREAD_X + 0.5}L${PICTURE_X - 0.8} ${t.middles[i]}H${PICTURE_X - 0.3}` }))
       })
     }
-    for (const s of line.steps) {
-      const y = t.at(s.birth_tick)
-      // The parent that is not followed goes its own way.
-      if (s.second_parent !== null) g.append(svg('path', { class: 'aside', d: `M${THREAD_X} ${y}l-0.62 0.5` }))
-      g.append(svg('circle', { class: 'knot', cx: THREAD_X, cy: y, r: 0.19 }))
-    }
+    // One path for all: a line has thousands of births. The parent that is not followed goes its own way.
+    const births = line.steps.map((s) => ({ y: short(t.at(s.birth_tick)), two: s.second_parent !== null }))
+    g.append(svg('path', { class: 'aside', d: births.filter((b) => b.two).map((b) => `M${THREAD_X} ${b.y}l-0.62 0.5`).join('') }),
+      svg('path', { class: 'knots', d: births.map((b) => `M${THREAD_X} ${b.y}h0`).join('') }))
     const e = svg('svg', { class: `line-strand${bright ? ' bright' : ''}`, viewBox: `0 0 ${PICTURE_X} ${high}`, 'aria-hidden': 'true' }, g)
     e.style.width = `${PICTURE_X}rem`
     e.style.height = `${high}rem`
@@ -533,7 +545,7 @@ class LineView {
     const y = depthAt(thread, this.at, place)
     this.mark.style.transform = `translateY(${y.toFixed(3)}rem)`
     if (this.bright) this.bright.style.clipPath = `inset(0 0 calc(100% - ${(y + 0.02).toFixed(3)}rem) 0)`
-    const rem = parseFloat(getComputedStyle(document.documentElement).fontSize)
+    const rem = remOf()
     // The window follows what is shown, which on a crowded thread lies below its true tick.
     const i = Math.floor(place)
     const from = thread.middles[i]
@@ -584,6 +596,8 @@ class LineView {
     return sentence(text, Object.fromEntries(Object.keys(have).filter((k) => text.includes(`{${k}}`)).map((k) => [k, have[k]()])))
   }
 }
+
+const remOf = (): number => parseFloat(getComputedStyle(document.documentElement).fontSize)
 
 /** What stands beside the picture of a stop. */
 function stopLabel(s: StopAt, line: Line): HTMLElement {

@@ -137,7 +137,7 @@ p.line-said.more { margin-top: 0.25rem; }
 @media (hover: none) { .hold kbd { display: none; } }
 .line-about { font-size: 0.92rem; }
 .line-window { position: relative; flex: 1; min-height: 12rem; margin: 0 -1.5rem; padding: 0 1.5rem; overflow: auto; border-top: 1px solid var(--hairline); scrollbar-width: thin; scrollbar-color: var(--rule) transparent; }
-.line-window:focus { outline: none; }
+.line-window:focus-visible { outline-offset: -2px; }
 .line-window .table { max-height: none; overflow: visible; padding-top: 0.75rem; }
 .line-thread { position: relative; margin-top: 2rem; }
 .line-strand { position: absolute; top: 0; left: 0; display: block; overflow: visible; }
@@ -145,11 +145,11 @@ p.line-said.more { margin-top: 0.25rem; }
 .line-strand .strand.cut { stroke-dasharray: 0.28 0.32; }
 .line-strand .leader { fill: none; stroke: var(--hairline); stroke-width: 0.08; }
 .line-strand .aside { fill: none; stroke: var(--rule); stroke-width: 0.07; stroke-opacity: 0.7; }
-.line-strand .knot { fill: var(--rule); }
+.line-strand .knots { fill: none; stroke: var(--rule); stroke-width: 0.38; stroke-linecap: round; }
 .line-strand.bright { clip-path: inset(0 0 100% 0); }
 .line-strand.bright .strand { stroke: var(--text); stroke-width: 0.13; }
 .line-strand.bright .aside { stroke: var(--quiet); stroke-opacity: 1; }
-.line-strand.bright .knot { fill: var(--text); }
+.line-strand.bright .knots { stroke: var(--text); }
 .line-mark { position: absolute; top: -0.55rem; left: 1.25rem; width: 1.1rem; height: 1.1rem; border: 2px solid var(--person); border-radius: 50%; pointer-events: none; }
 .line-stops { margin: 0; padding: 0; list-style: none; }
 .line-stop {
@@ -185,10 +185,8 @@ p.line-said.more { margin-top: 0.25rem; }
 @media (forced-colors: active) {
   .double, .act, .sheet { border-color: CanvasText; }
   .act[aria-pressed="true"] { outline: 3px solid Highlight; }
-  .line-strand :is(.strand, .aside, .leader) { stroke: CanvasText; }
-  .line-strand .knot { fill: CanvasText; }
-  .line-strand.bright :is(.strand, .aside) { stroke: Highlight; stroke-opacity: 1; }
-  .line-strand.bright .knot { fill: Highlight; }
+  .line-strand :is(.strand, .aside, .leader, .knots) { stroke: CanvasText; }
+  .line-strand.bright :is(.strand, .aside, .knots) { stroke: Highlight; stroke-opacity: 1; }
   .with-table :is(path.ink-plain, path.ink-accent, path.ink-person, .band path), .plot .rule line { stroke: CanvasText; }
   .with-table .dots circle { fill: CanvasText; }
   .plot text { fill: CanvasText; }

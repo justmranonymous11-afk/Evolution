@@ -209,6 +209,22 @@ const parts = {
     await page.mouse.up()
     await page.waitForFunction(() => !document.querySelector('.line-count'))
     check('the button can be held too', /^Its ancestor|^The same body/.test(await said()), await said())
+    // Looking around with the wheel, without going there.
+    const stood = await said()
+    await page.mouse.move(width - 100, height - 200)
+    for (let i = 0; i < 12; i++) await page.mouse.wheel(0, 150)
+    await page.waitForFunction(() => [...document.querySelectorAll('.line-stop canvas')].filter((c) => {
+      const b = c.getBoundingClientRect()
+      return b.top > 260 && b.bottom < innerHeight - 60
+    }).length > 0)
+    check('scrolling looks ahead and does not move the picture', (await said()) === stood)
+    await page.click('.line-stop:has(canvas):not([aria-current])')
+    await page.waitForTimeout(200)
+    const clicked = await said()
+    check('a click goes to a stop', clicked !== stood && /^Its ancestor|^The same body/.test(clicked), clicked)
+    await page.keyboard.press(' ')
+    await page.waitForFunction((t) => !document.querySelector('.line-count') && document.querySelector('.line-words').innerText.replace(/\s+/g, ' ').trim() !== t, clicked)
+    check('Space goes on from there', true, await said())
   },
 
   async 'line-pages'() {
@@ -220,7 +236,7 @@ const parts = {
     check('the thread draws from the top while pages arrive', (await text('.line-tail')) === 'Waiting for the server record', await text('.line-tail'))
     await shot('line_pages_arriving')
     await waitFor('.line-stops', 'The record starts here')
-    check('all pages are joined', await page.evaluate(() => document.querySelectorAll('.line-strand:not(.bright) .knot').length) === 15)
+    check('all pages are joined', await page.evaluate(() => document.querySelector('.line-strand:not(.bright) .knots').getAttribute('d').match(/M/g).length) === 15)
     await visit('case=line-pages-offline')
     await openLine()
     await page.waitForSelector('.line-tail .failed')
