@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { daySide, frameBody } from '../src/app/framing'
+import { poseOf, toScreen } from '../src/camera/view'
 import { CELLS, cellGrid, nearestCell } from '../src/geo/icosphere'
 import { Surface } from '../src/geo/surface'
 import { dot, sub, unit, type V3 } from '../src/geo/vec'
@@ -51,6 +52,26 @@ describe('close-up of a body', () => {
   it('stays low beside a body that is only a line', () => {
     const line = Array.from({ length: 6 }, (_, i): V3 => [0.012 * i, 0, 0.004])
     expect(frameBody(surface, body(line), [], sky).tilt).toBe(1.3)
+  })
+})
+
+describe('a body in a scene', () => {
+  const surface = new Surface(80)
+  surface.update(new Float64Array(CELLS).fill(-6))
+  const sky = { subsolar: cellGrid().body[CELL].up, seaLevelM: 0 }
+  const ring = (x: number, y: number): V3[] =>
+    Array.from({ length: 12 }, (_, i): V3 => [x + 0.03 * Math.cos(i / 1.91), y + 0.03 * Math.sin(i / 1.91), 0.004])
+
+  it('is seen from low down, with its neighbour behind it and not cut off in front', () => {
+    const who = body(ring(0, 0))
+    const other = { ...body(ring(0.12, 0)), id: 2n }
+    const view = frameBody(surface, who, [who, other], sky, { share: 0.36, shift: [-1 / 3, 0.08], aspect: 16 / 9 })
+    expect(view.tilt).toBeGreaterThan(1.1)
+    const at = toScreen(poseOf(view, 80), [-1 / 3, 0.08], placeBody(surface, CELL, other.nodes, 0).centre, 1600, 900)
+    expect(at.x).toBeGreaterThan(100)
+    expect(at.x).toBeLessThan(1500)
+    expect(at.y).toBeGreaterThan(50)
+    expect(at.y).toBeLessThan(650)
   })
 })
 

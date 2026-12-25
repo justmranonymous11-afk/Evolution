@@ -82,22 +82,18 @@ export function daySide(planet: PlanetState, subsolar: V3, radiusM: number): Vie
   return { dir: best, height: 0, distance: 340, heading: headingOf(best, ahead), tilt: 0, shift: [0, 0.05] }
 }
 
-/** A night edge is near a place when the way there is at most this arc, radians. */
-const NEAR_EDGE = 1.2
-
 /**
  * Low over the edge of night, looking along the limb with day ahead: from the part of that edge with
  * coast and the mirrored star in the last light, glowing lava in the dark, and no peak standing
- * before the eye. With `towards`, from a part near that direction when it is nearly as good.
+ * before the eye.
  */
-export function terminator(
-  planet: PlanetState, lavaFlux: Float32Array, subsolar: V3, radiusM: number, aspect: number, towards: V3 | null = null,
-): View {
+export function terminator(planet: PlanetState, lavaFlux: Float32Array, subsolar: V3, radiusM: number, aspect: number): View {
   const { body } = cellGrid()
   const f = planet.fields
   const pole: V3 = Math.abs(subsolar[2]) < 0.8 ? [0, 0, 1] : [0, 1, 0]
   const along = unit(cross(pole, subsolar))
-  const views: { view: View; score: number }[] = []
+  let best: View | null = null
+  let top = -Infinity
   for (let k = 0; k < 36; k++) {
     const dir = unit(add(scale(subsolar, 0.10), about(subsolar, along, (k * Math.PI) / 18)))
     for (const turned of [-0.30, 0.30]) {
@@ -122,13 +118,13 @@ export function terminator(
         if (mu < 0.05 && above > -1) score += 1.5 * Math.min(1, 20 * lavaFlux[i])
         if (above > PEAK_M) score -= (0.6 * above) / PEAK_M * (70 / s.depth) ** 2
       }
-      views.push({ view, score })
+      if (score > top) {
+        top = score
+        best = view
+      }
     }
   }
-  views.sort((a, b) => b.score - a.score)
-  const least = views[0].score - 0.45 * Math.abs(views[0].score)
-  const near = towards && views.find((v) => v.score >= least && dot(v.view.dir, towards) > Math.cos(NEAR_EDGE))
-  return (near || views[0]).view
+  return best as View
 }
 
 /** A place on the ground seen from a moderate height, for clicks far from any life. */
