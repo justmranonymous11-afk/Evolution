@@ -2,6 +2,7 @@
 Verifies:
 - 300s & >= 100,000-tick 3-world soak with flat RSS slope <= +0.5%/min & band <= 10%
 - 21 GNS2 live WebSocket subscriptions + all 7 GNS3 structured WebSocket channels
+- Bandwidth of those subscriptions and of full GNS3 orbital and macro frames, as the browser reads them
 - Molecular viral fork #2 confocal antibody microscopy selectivity (matched vs mismatched probe)
 - Drill-core stratigraphy + fossils + phylogeny + organism + imagination + causal + Field Probe + custom worlds
 - Disk-backed 0.05x slow-mo replay lagging > 45s behind live head
@@ -48,6 +49,7 @@ GATE_WORLD = "canonical-200k"
 YEAR = 524288
 RATE = 512
 GATE = tomllib.loads((ROOT / "verification" / "gates.toml").read_text(encoding="utf-8"))["gate3"]
+FULL_FRAMES = {1: 2562, 2: 512}  # GNS3 orbital: every cell; macro: the most organisms a frame can hold
 
 
 # Time limits only decide when a stuck server is given up on; none of them is a pass criterion.
@@ -293,6 +295,51 @@ def audit_catalog(origin):
     return result
 
 
+def confocal_selectivity(origin, world_id):
+    """Images one infected host with the antibody of its strongest strain and with a mismatched one.
+
+    An antibody binds the complement of an epitope (`memory_affinity` in sim-patho), so the matched
+    probe is the inverted epitope and the epitope itself is the worst possible match.
+    """
+
+    def image(probe_a, probe_b, host=None):
+        body = {"world": world_id, "host_id": host, "probe_a": str(probe_a), "probe_b": str(probe_b)}
+        return post_json(origin + "/api/microscopy/confocal", body)
+
+    def strains(micro):
+        loads = collections.Counter()
+        for voxel in micro["packet"]["voxels"]:
+            for _strain, epitope, load in voxel["loads"]:
+                loads[epitope] += load
+        return loads
+
+    # The world runs on between the two images: a host can die or clear the strain meanwhile.
+    for _ in range(5):
+        first = image(0, 0)  # without a host id the server takes an infected host, if there is one
+        seen = strains(first)
+        assert seen, "no host of this world is infected"
+        epitope = max(seen, key=seen.get)
+        micro = image(epitope ^ 0xFFFFFFFFFFFFFFFF, epitope, first["host_id"])
+        load = strains(micro)[epitope]
+        if micro["host_id"] == first["host_id"] and load > 0:
+            break
+    else:
+        raise AssertionError("no infection lasted from one image to the next")
+    patho = read(f"{origin}/api/lab/causal?world={world_id}")["patho"]
+    return {
+        "active_strains": patho["active_strains"],
+        "infected_hosts": patho["infected_hosts"],
+        "particle_umol": patho["particle_umol"],
+        "tick": micro["tick"],
+        "host_id": micro["host_id"],
+        "epitope": f"{epitope:016x}",
+        "load_umol": load,
+        "voxels": micro["voxel_count"],
+        "matched_fluorescence": micro["fluorescence_a"],
+        "mismatched_fluorescence": micro["fluorescence_b"],
+    }
+
+
 def verify_phase_b_endpoints(origin, world_id, tick):
     # 1. Drill-core stratigraphy + fossils
     drill = read(f"{origin}/api/drill/{world_id}/{tick}/42", REPLAY_TICKS)
@@ -312,17 +359,7 @@ def verify_phase_b_endpoints(origin, world_id, tick):
     )
     assert imag["sandboxed"] is True and len(imag["predicted_s_hat"]) >= 1
 
-    # 4. Confocal antibody microscopy on molecular viral fork (world 2)
-    causal_viral = read(f"{origin}/api/lab/causal?world=2")
-    probe_a = 0x9E3779B97F4A7C15
-    probe_b = 0xFFFFFFFFFFFFFFFF ^ probe_a
-    micro = post_json(
-        origin + "/api/microscopy/confocal",
-        {"world": 2, "probe_a": probe_a, "probe_b": probe_b},
-    )
-    assert micro["voxel_count"] >= 1 and math.isfinite(micro["fluorescence_a"]) and math.isfinite(micro["fluorescence_b"])
-
-    # 5. Pure-physics Field Probe perturbation (rate-limited, atomic conservation audited server-side)
+    # 4. Pure-physics Field Probe perturbation (rate-limited, atomic conservation audited server-side)
     probe_res = post_json(
         origin + "/api/probe",
         {"world": 2, "cell": 10, "kind": "acoustic-pulse", "magnitude": 1.0},
@@ -334,10 +371,6 @@ def verify_phase_b_endpoints(origin, world_id, tick):
         "drill_core_layers": drill["layer_count"],
         "phylogeny_rows": len(phylo["rows"]),
         "imagination_horizon": imag["horizon"],
-        "viral_fork_active_strains": causal_viral["patho"]["active_strains"],
-        "viral_fork_particle_umol": causal_viral["patho"]["particle_umol"],
-        "microscopy_voxels": micro["voxel_count"],
-        "microscopy_fluorescence": [micro["fluorescence_a"], micro["fluorescence_b"]],
         "field_probe_applied": True,
         "sample_organism_id": org_id,
     }
@@ -569,6 +602,24 @@ async def subscribe(origin, world, channel, end):
     return m
 
 
+async def subscribe_structured(origin, world, channel, count, end):
+    """Reads whole GNS3 frames, by far the largest a client can ask for, and counts their bytes."""
+    uri = f"{origin.replace('http://', 'ws://')}/ws?world={world}&channel={channel}&format=gns3&count={count}"
+    m = {"frames": 0, "largest_frame_bytes": 0, "uncompressed_ws_bytes": 0}
+    async with websockets.connect(uri, compression=None, open_timeout=10, max_size=None) as ws:
+        while not end.is_set():
+            try:
+                frame = await asyncio.wait_for(ws.recv(), 1.0)
+            except asyncio.TimeoutError:
+                continue
+            magic, _version, ch, _flags, wid, _tick, size = struct.unpack_from("<4sBBHIQI", frame)
+            assert (magic, ch, wid, size) == (b"GNS3", channel, world, len(frame) - 24)
+            m["frames"] += 1
+            m["largest_frame_bytes"] = max(m["largest_frame_bytes"], len(frame))
+            m["uncompressed_ws_bytes"] += len(frame) + (2 if len(frame) < 126 else (4 if len(frame) < 65536 else 10))
+    return m
+
+
 async def attempt(errors, name, work):
     """Runs a closing check. A failed one is recorded and counts as failed; the rest still report."""
     try:
@@ -598,11 +649,19 @@ async def soak(folder: Path, qa: Path, world: str, max_seconds=None):
         rss = []
         STALLS.observe(baseline["worlds"])
         end = asyncio.Event()
-        tasks = {(wid, ch): asyncio.create_task(subscribe(origin, wid, ch, end)) for wid in heads for ch in range(1, 8)}
+        tasks = {f"{wid}/{ch}": asyncio.create_task(subscribe(origin, wid, ch, end)) for wid in heads for ch in range(1, 8)}
+        tasks |= {
+            f"{wid}/{ch}/gns3": asyncio.create_task(subscribe_structured(origin, wid, ch, count, end))
+            for wid in heads
+            for ch, count in FULL_FRAMES.items()
+        }
         errors = {}
         try:
             catalog = await attempt(errors, "catalog", asyncio.to_thread(audit_catalog, origin)) or []
             gns3_summary = await attempt(errors, "gns3_channels", verify_gns3_channels(origin, world_id=2))
+            first_image = await attempt(
+                errors, "viral_microscopy_at_start", asyncio.to_thread(confocal_selectivity, origin, 2)
+            )
             deadline = start
             while True:
                 await asyncio.sleep(max(0, deadline - time.monotonic()))
@@ -654,6 +713,7 @@ async def soak(folder: Path, qa: Path, world: str, max_seconds=None):
             phase_b = await attempt(
                 errors, "phase_b_endpoints", asyncio.to_thread(verify_phase_b_endpoints, origin, 0, old_tick)
             )
+            viral = await attempt(errors, "viral_microscopy", asyncio.to_thread(confocal_selectivity, origin, 2))
         finally:
             end.set()
             results = await asyncio.gather(*tasks.values(), return_exceptions=True)
@@ -662,9 +722,13 @@ async def soak(folder: Path, qa: Path, world: str, max_seconds=None):
                 raise r
         stream_seconds = time.monotonic() - start
         streams = {
-            f"{wid}/{ch}": dict(result, bits_per_second=result["uncompressed_ws_bytes"] * 8 / stream_seconds)
-            for (wid, ch), result in zip(tasks, results)
+            name: dict(result, bits_per_second=result["uncompressed_ws_bytes"] * 8 / stream_seconds)
+            for name, result in zip(tasks, results)
         }
+
+        def within(channel, limit):
+            return all(streams[f"{i}/{channel}{f}"]["bits_per_second"] <= limit for i in heads for f in ("", "/gns3"))
+
         window = [(t, n) for t, n in rss if t >= 30]
         assert len(window) >= 3, "too short for a memory slope"
         mt = statistics.mean(t for t, n in window)
@@ -680,14 +744,14 @@ async def soak(folder: Path, qa: Path, world: str, max_seconds=None):
             "rss_slope": drift <= GATE["rss_drift_percent_per_min_max"],
             "rss_band": band <= GATE["rss_band_fraction_max"],
             "rss_total": max(n for _, n in rss) <= 3_500_000_000,
-            "orbital_bandwidth": all(streams[f"{i}/1"]["bits_per_second"] <= GATE["orbital_bps_max"] for i in heads),
-            "macro_bandwidth": all(streams[f"{i}/2"]["bits_per_second"] <= GATE["macro_bps_max"] for i in heads),
+            "orbital_bandwidth": within(1, GATE["orbital_bps_max"]),
+            "macro_bandwidth": within(2, GATE["macro_bps_max"]),
             "subscribers": all(stream["frames"] > 0 for stream in streams.values()),
             "supported_measurements_received": all(streams[f"{i}/{ch}"]["nonempty"] > 0 for i in heads for ch in (1, 2, 3, 4, 6, 7)),
             "microscopy_measurements_received": all(streams[f"{i}/5"]["nonempty"] > 0 for i in heads),
             "gns3_all_seven_channels_live": len(gns3_summary) == 7,
-            "molecular_viral_fork_and_confocal_microscopy": phase_b.get("viral_fork_active_strains", 0) > 0
-            and phase_b.get("microscopy_voxels", 0) >= 1,
+            "molecular_viral_fork_and_confocal_microscopy": viral.get("active_strains", 0) > 0
+            and viral.get("matched_fluorescence", 0) > viral.get("mismatched_fluorescence", 0),
             "drill_core_phylogeny_and_phase_b_apis": phase_b.get("phylogeny_rows", 0) > 0
             and phase_b.get("field_probe_applied", False),
             "required_checkpoint_catalog": {e["name"] for e in catalog} >= set(GATE["checkpoint_names"]),
@@ -721,7 +785,9 @@ async def soak(folder: Path, qa: Path, world: str, max_seconds=None):
             "historical_tick": historical.get("tick"),
             "globe_history": globe,
             "molecular_viral_microscopy": checks["molecular_viral_fork_and_confocal_microscopy"],
-            "molecular_viral_fork": phase_b.get("viral_fork_active_strains", 0) > 0,
+            "molecular_viral_fork": viral.get("active_strains", 0) > 0,
+            "viral_microscopy": viral,
+            "viral_microscopy_at_start": first_image,
             "original_gate_certified": all(checks.values()),
         }
 
