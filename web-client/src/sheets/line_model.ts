@@ -186,7 +186,7 @@ function placeWords(s: StopAt, line: Line): string[] {
   if (s.kind === 'now') {
     // The first cell of a line has nobody behind it.
     if (line.steps_back === 0 && line.end?.kind !== 'record_cut') return endWords(line)
-    return [`Behind this body is a line of parents without a gap. {steps} of them ${line.steps_back === 1 ? 'is' : 'are'} on record.`]
+    return [`Behind organism ${n(line.id)} is a line of parents without a gap. {steps} of them ${line.steps_back === 1 ? 'is' : 'are'} on record.`]
   }
   if (s.last) return endWords(line)
   const parts = s.nodes === null ? '' : ', {parts}'

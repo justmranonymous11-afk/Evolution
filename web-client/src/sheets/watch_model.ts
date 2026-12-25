@@ -2,6 +2,7 @@
 import {
   type Answer, type WatchAnswer, type WatchCounts, watchLimit, watchesThatTell,
 } from '../net/contract'
+import { frameOf } from '../draw/trails'
 import { figures, mm, n } from './words'
 
 export type Answered = Answer<'POST /api/watch/{seq}/answer'>
@@ -44,7 +45,9 @@ export function heightWords(rose_mm: number): string | null {
   if (Math.abs(rose_mm) < BORDER_MM) return null
   return rose_mm < 0 ? 'It sank {rose} mm.' : 'It rose {rose} mm.'
 }
-export const MEASURED = 'While pushing, it moved {own} mm against the water. The water carried it {water} mm.'
+/** A body that moved nothing by itself may not have pushed at all. */
+export const measuredWords = (own_mm: number): string =>
+  `${own_mm > 0 ? 'While pushing, it moved' : 'By its own force it moved'} {own} mm against the water. The water carried it {water} mm.`
 export const DISAGREE = 'You and the instrument disagree. Both are in the log.'
 
 export const COUNT = 'Watch {number} is in the log. In {moved} of {all} watches a person saw a body move by itself.'
@@ -92,6 +95,10 @@ export function pathWords(m: Measured): string {
 }
 
 export type Flat = [number, number]
+
+/** Whether a drawn way is so short that the mark at its start hides it. The mark reaches 4 % of half the drawing. */
+export const underItsStart = (own: Flat[], water: Flat[]): boolean =>
+  own.every((p) => Math.hypot(p[0] - own[0][0], p[1] - own[0][1]) < 0.04 * frameOf([...own, ...water]).half)
 
 /** East and north of both ways. */
 export const fromAbove = (m: Measured): { body: Flat[]; water: Flat[] } => ({

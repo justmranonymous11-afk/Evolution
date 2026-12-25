@@ -29,7 +29,7 @@ offers "Go to another body": the next body by the same rule.
 
 Every sentence has a source (`src/app/words.ts`, `src/app/opening.ts`), stands alone on the screen and
 names what it speaks of: the button and a sentence can be read in any order. Other bodies may lie beside
-the one that is meant, so that one has a ring, here as in a watch. When the source has not
+the one that is meant, so that one has a ring: here, beside its card and in a watch. When the source has not
 answered at the time of the sentence, the sentence is left out, and nothing takes its place. A server
 without `/api/status`, `/api/looks` or `/api/line` therefore gives a shorter minute, not a wrong one.
 Browsers driven by a program skip it unless `opening=1` is given; so does a prepared world.

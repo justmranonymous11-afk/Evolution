@@ -74,6 +74,12 @@ const cases: Case[] = [
     at('api/organism/', example('organism.refused_dormant')), at('api/fate/', example('fate.dormant')),
     post('api/watch/', changed('watch.answered_agree', () => ({ measured: null, disagree: null }))), ...peopleLog,
   ] }),
+  look('watch-stayed', { routes: [
+    post('api/watch/', changed('watch.answered_agree', () => ({ measured: {
+      every_ticks: 4, own_mm: 0, water_mm: 0, rose_mm: 0,
+      body_path_mm: Array.from({ length: 65 }, () => [0, 0, 0]), water_path_mm: Array.from({ length: 65 }, (_, i) => [0.004 * i, -0.012 * i, 0]),
+    } }))), ...peopleLog,
+  ] }),
   look('watch-died', { routes: [at('api/organism/', example('organism.refused_dead')), at('api/fate/', changed('fate.dead', () => ({ death: { tick: 41056, cause: 'senescence' } }))), ...peopleLog] }),
   look('watch-paused', { speed: 0 }),
   look('watch-old-server', { routes: [at('api/organisms/', example('organisms.place'))] }),

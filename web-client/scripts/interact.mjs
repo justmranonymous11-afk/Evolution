@@ -861,6 +861,7 @@ async function oldServer() {
   const id = await run('const c = app.liveCell(app.bedScenes[0].cell).creatures[0]; app.select(c.id, true); await app.hud.card.loaded; return Number(c.id)')
   await settle()
   const card = await page.locator('#card').innerText()
+  check('and its body has a ring when others lie beside it', await run('return !app.amongOthers(app.find(app.selected)) || document.querySelector("#marks circle") !== null'))
   check('old server: the card is whole', /Length.*Parts.*Generation/s.test(card) && !/undefined|NaN|null/.test(card), card.replace(/\s+/g, ' ').slice(0, 200))
   for (const [sheet, about, words] of [
     ['line', { id }, 'The family record does not answer.'], ['keep', { id }, 'The log does not answer. Nothing can be kept now.'],

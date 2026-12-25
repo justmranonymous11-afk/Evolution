@@ -331,6 +331,8 @@ try {
   }
   await play(1500)
   await reads('#card')
+  check('a ring says which body the card is about, when others lie beside it',
+    await run('const c = app.selected === null ? null : app.find(app.selected); return !c || !app.amongOthers(c) || document.querySelector("#marks circle") !== null'))
   await shoot('card', 'The card of the body: what is streamed, and the record of the server.')
 
   // How a number was measured.

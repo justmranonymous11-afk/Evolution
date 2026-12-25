@@ -157,7 +157,7 @@ const parts = {
     await openLine()
     await ready()
     check('the main button has the focus', (await focus()).startsWith('Hold to go back'), await focus())
-    check('the first sentence counts the recorded parents', (await said()) === 'Behind this body is a line of parents without a gap. 12 of them are on record.', await said())
+    check('the first sentence counts the recorded parents', (await said()) === 'Behind organism 4,313 is a line of parents without a gap. 12 of them are on record.', await said())
     await shot('line_founder_now')
     await measure()
     await press('ArrowDown')
@@ -171,7 +171,7 @@ const parts = {
     check('behind the end is nothing to go back to', await back() === 'true')
     await shot('line_founder_end')
     await press('Home')
-    check('Home goes back to now', (await said()).startsWith('Behind this body'))
+    check('Home goes back to now', (await said()).startsWith('Behind organism '))
     check('and from there one can go back again', await back() === 'false')
     await tabTo('Table')
     await page.keyboard.press('Enter')
@@ -574,6 +574,15 @@ const parts = {
     await has('The body did not stay awake for the whole watch, so there is no measurement.', 'and why nothing was measured')
     await shot('watch_dormant_done')
 
+    await begin('watch-stayed', 128)
+    await page.keyboard.press('Enter')
+    await page.waitForSelector('.watch[data-phase="question"]')
+    await answer('3', false)
+    await page.waitForSelector('.watch[data-phase="done"]')
+    await has('start; its whole path is under this mark', 'a body that stayed has no line, and the legend says so')
+    check('and the legend has no line without a drawing', !(await body()).includes('its path\n'))
+    await shot('watch_stayed')
+
     await openSheet('case=watch-paused&speed=0', 'watch', 'Look')
     await waitFor('.sheet-body', 'The world is paused, so there is nothing to watch.')
     check('a paused world has no button to begin', await page.locator('.sheet-body button').count() === 0)
@@ -664,7 +673,7 @@ const parts = {
     await page.waitForSelector('.watch[data-phase="done"]')
     const tries = await sent('api/watch/')
     check('Retry sends the very same request, and it is stored once', tries.length === 3 && new Set(tries.map((t) => JSON.stringify(t.body))).size === 1 && await page.evaluate(() => window.stored.size) === 1, JSON.stringify(tries.map((t) => t.body.request_id)))
-    await has('While pushing, it moved', 'the whole measurement is there after all')
+    await has('By its own force it moved 0 mm', 'the whole measurement is there after all')
     await shot('watch_stored_said')
 
     // Lost while it was opened: one watch, not two.

@@ -4,6 +4,7 @@ import { type CellCensus, PATCH_M, planKey } from '../net/census'
 import { cellGrid } from '../geo/icosphere'
 import type { Surface } from '../geo/surface'
 import { add, clamp, cross, dot, length, scale, slerpDir, sub, unit, type V3 } from '../geo/vec'
+import { bodyLength } from '../hud/diagram'
 import type { Creature, PlanetState } from '../model/types'
 import { cellVector, placeBody, type PlacedBody } from '../model/world'
 import { compass } from '../camera/view'
@@ -154,6 +155,16 @@ const viewAt = (surface: Surface, point: V3, distance: number, heading: number, 
 
 export const bodyOf = (surface: Surface, c: Creature, seaLevelM: number): PlacedBody =>
   placeBody(surface, c.cell, c.nodes, seaLevelM)
+
+/** Whether another body lies within one length of this one, so that a person has to be told which one is meant. */
+export function hasNeighbour(surface: Surface, c: Creature, others: Iterable<Creature>, seaLevelM: number): boolean {
+  const { centre } = bodyOf(surface, c, seaLevelM)
+  const own = bodyLength(c.nodes)
+  for (const o of others) {
+    if (o.id !== c.id && length(sub(bodyOf(surface, o, seaLevelM).centre, centre)) < 1.5 * own + bodyLength(o.nodes) / 2) return true
+  }
+  return false
+}
 
 /** Camera heights to try for a body on the bed: low is the natural look, flat bodies need more. */
 const TILTS = [1.30, 1.10, 0.92]

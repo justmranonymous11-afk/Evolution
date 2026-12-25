@@ -22,7 +22,7 @@ import { Renderer, SECONDS_PER_TICK, type Settings } from '../render/renderer'
 import { type Link, type Nearby, type PlaceNow, reading, type Selected, type Stop } from '../sheets/host'
 import { Channel, type Packet } from '../wire/gns3'
 import { attachControls } from './controls'
-import { afloat, daySide, differentPlans, frameBody, frameScene, place, type Sky, subsolarBetween, terminator } from './framing'
+import { afloat, daySide, differentPlans, frameBody, frameScene, hasNeighbour, place, type Sky, subsolarBetween, terminator } from './framing'
 import { LifeWindow, nearestLife } from './life_window'
 import { Stay, Steps } from './near'
 import { NewestTick } from './newest'
@@ -142,6 +142,7 @@ export class Observatory {
   /** What the server said about bodies that left the window: their cell, or that they are not awake. */
   private readonly lookups = new Map<bigint, Lookup>()
   private heights: { tick: number; z: number }[] = []
+  private company: { tick: number; id: bigint; near: boolean } | null = null
   /** Horizontal shift the view was framed with, before panels ask for room. */
   private framedShift: [number, number] = [0, 0]
   private readonly stay = new Stay()
@@ -1086,11 +1087,21 @@ export class Observatory {
     return tick - first.tick < RISE_TICKS ? null : ((z - first.z) * 1000) / ((tick - first.tick) * SECONDS_PER_TICK)
   }
 
+  /** Whether another body lies beside this one. Looked up once for each frame of the server. */
+  private amongOthers(c: Creature): boolean {
+    const { surface, life } = this.world
+    const newest = life.newest
+    if (!surface || !newest) return false
+    if (this.company?.tick !== newest.tick || this.company.id !== c.id) {
+      this.company = { tick: newest.tick, id: c.id, near: hasNeighbour(surface, c, newest.creatures.values(), this.seaLevel()) }
+    }
+    return this.company.near
+  }
+
   private mark(view: View): void {
     const h = this.canvas.clientHeight
     const { selected, meant, frame } = this
-    const spoken = meant !== null && meant === this.followed
-    const id = spoken ? meant : this.hud.card.gone ? null : selected
+    const id = meant !== null && meant === this.followed ? meant : this.hud.card.gone ? null : selected
     const point = id === null ? null : this.centreOf(id)
     const c = id === null ? null : this.find(id)
     if (!point || !c || !frame || this.stage) {
@@ -1102,6 +1113,6 @@ export class Observatory {
       this.hud.setMark(null, h)
       return
     }
-    this.hud.setMark({ x: s.x, y: s.y, radius: bodyLength(c.nodes) / 2 / metresPerPixel(s.depth, h) }, h, spoken)
+    this.hud.setMark({ x: s.x, y: s.y, radius: bodyLength(c.nodes) / 2 / metresPerPixel(s.depth, h) }, h, id === meant || this.amongOthers(c))
   }
 }

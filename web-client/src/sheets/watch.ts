@@ -15,8 +15,8 @@ import { personWords, wordField } from './person'
 import { waiting, whyNot, whyNotStored } from './states'
 import {
   aboutSeconds, type Answered, ASKED, beginTick, CHOICES, COUNT, diedBefore, diedWords, DISAGREE, drawWords, ELSE, firstTick, fromAbove, fromTheSide,
-  heightWords, LATE, leftOut, LIMIT, limitFrom, limitOf, LOG_AWAY, MEASURED, type Measured, OFFER, OFFER_HERE, type Opened, PAGE_PICKS, passed,
-  pathWords, PAUSED, SERVER_PICKS, UNCOUNTED, WHY,
+  heightWords, LATE, leftOut, LIMIT, limitFrom, limitOf, LOG_AWAY, type Measured, measuredWords, OFFER, OFFER_HERE, type Opened, PAGE_PICKS, passed,
+  pathWords, PAUSED, SERVER_PICKS, UNCOUNTED, underItsStart, WHY,
 } from './watch_model'
 import { mm, n, sentence } from './words'
 
@@ -638,13 +638,15 @@ function measured(m: Measured, a: Answered, w: Watched): HTMLElement[] {
   const label = pathWords(m)
   const about = { about: { id: a.organism, cell: w.cell } }
   const height = heightWords(m.rose_mm)
+  const hidden = underItsStart(side.body, side.water) && underItsStart(above.body, above.water)
   return [
-    make('p', { class: 'lead', tabindex: '-1' }, ...sentence(MEASURED, {
+    make('p', { class: 'lead', tabindex: '-1' }, ...sentence(measuredWords(m.own_mm), {
       own: figure('watch_own_distance', mm(m.own_mm), a.to_tick, about), water: figure('watch_water_distance', mm(m.water_mm), a.to_tick, about),
     }), ...(height === null ? [] : [' ', ...sentence(height, { rose: figure('watch_rise', mm(Math.abs(m.rose_mm)), a.to_tick, about) })])),
     make('div', { class: 'watch-ways' },
       trails({ title: 'From the side', label, trails: [{ kind: 'own', points: side.body }, { kind: 'water', points: side.water }] }),
       trails({ title: 'From above', label, trails: [{ kind: 'own', points: above.body }, { kind: 'water', points: above.water }] }),
-      trailKey([['start', 'start'], ['own', 'its path'], ['water', 'a drop of water from the same place']])),
+      trailKey([['start', hidden ? 'start; its whole path is under this mark' : 'start'],
+        ...(hidden ? [] : [['own', 'its path'] as ['own', string]]), ['water', 'a drop of water from the same place']])),
   ]
 }

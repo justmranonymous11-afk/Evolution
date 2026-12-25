@@ -4,7 +4,7 @@ import type { Host, Nearby } from '../../src/sheets/host'
 import { countLooks, isLook } from '../../src/sheets/looks'
 import {
   aboutSeconds, type Answered, beginTick, CHOICES, COUNT, diedBefore, diedWords, DISAGREE, drawWords, firstTick, fromAbove, fromTheSide, heightWords, LATE,
-  leftOut, limitFrom, limitOf, LIMIT, LOG_AWAY, MEASURED, OFFER, OFFER_HERE, type Opened, passed, pathWords, PAUSED, WHY,
+  leftOut, limitFrom, limitOf, LIMIT, LOG_AWAY, measuredWords, OFFER, OFFER_HERE, type Opened, passed, pathWords, PAUSED, underItsStart, WHY,
 } from '../../src/sheets/watch_model'
 import { People } from '../../src/net/people'
 import answered from '../fixtures/observatory/watch.answered.json'
@@ -21,7 +21,8 @@ describe('the words of a watch', () => {
     expect(PAUSED).toBe('The world is paused, so there is nothing to watch.')
     expect(LOG_AWAY).toBe('The log does not answer. You can watch, but it will not be counted.')
     expect(diedWords(41056)).toBe('It died while you were watching, at tick 41,056. That is a complete watch.')
-    expect(MEASURED).toBe('While pushing, it moved {own} mm against the water. The water carried it {water} mm.')
+    expect(measuredWords(0.2)).toBe('While pushing, it moved {own} mm against the water. The water carried it {water} mm.')
+    expect(measuredWords(0)).toBe('By its own force it moved {own} mm against the water. The water carried it {water} mm.')
     expect(DISAGREE).toBe('You and the instrument disagree. Both are in the log.')
     expect(COUNT).toBe('Watch {number} is in the log. In {moved} of {all} watches a person saw a body move by itself.')
     expect(LIMIT).toBe('If people miss nothing, fewer than {limit} in 100 living bodies move visibly by themselves (95 % limit).')
@@ -70,6 +71,12 @@ describe('the words of a watch', () => {
     expect(heightWords(3)).toBe('It rose {rose} mm.')
     expect(heightWords(0.9)).toBeNull()
     expect(pathWords((answered.answer as unknown as Answered).measured!)).toBe('Its path: 0 mm by its own force. The water: 79 mm. It sank 972 mm.')
+  })
+
+  it('know when the mark at the start hides the way of a body that stayed', () => {
+    expect(underItsStart([[0, 0], [0, 0]], [[0, 0], [0.8, 0]])).toBe(true)
+    expect(underItsStart([[0, 0], [0.03, 0]], [[0, 0], [0.8, 0]])).toBe(true)
+    expect(underItsStart([[0, 0], [0.5, 0], [0, 0]], [[0, 0], [0.8, 0]])).toBe(false)
   })
 
   it('say how the draw can be repeated', () => {

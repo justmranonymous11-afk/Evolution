@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { afloat, bestPatch, daySide, frameBody, frameScene } from '../src/app/framing'
+import { afloat, bestPatch, daySide, frameBody, frameScene, hasNeighbour } from '../src/app/framing'
 import { inFrame } from '../src/camera/pick'
 import type { CellCensus } from '../src/net/census'
 import { poseOf, toScreen } from '../src/camera/view'
@@ -34,6 +34,13 @@ describe('close-up of a body', () => {
     const tall = frameBody(surface, body(upright), [], sky)
     expect(tall.tilt).toBe(1.3)
     expect(flat.tilt).toBeLessThan(1.15)
+  })
+
+  it('knows whether another body lies beside one, so that the page has to say which it means', () => {
+    const beside = (x: number): Creature => ({ ...body(ring.map(([a, b, z]): V3 => [a + x, b, z])), id: 2n })
+    expect(hasNeighbour(surface, body(ring), [body(ring)], 0)).toBe(false)
+    expect(hasNeighbour(surface, body(ring), [beside(0.07)], 0)).toBe(true)
+    expect(hasNeighbour(surface, body(ring), [beside(0.4)], 0)).toBe(false)
   })
 
   it('stays low beside a bushy body and has the middle of its extent in the middle', () => {
