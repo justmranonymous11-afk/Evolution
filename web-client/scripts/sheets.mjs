@@ -57,10 +57,10 @@ async function visit(query, like = {}) {
   await page.waitForFunction(() => window.sheetsTest)
   await page.evaluate(() => document.fonts.ready.then(() => {}))
 }
-const shot = async (name) => {
+const shot = async (name, still = true) => {
   if (!values.out) return
-  // Every drawing that is in the window is there.
-  await page.waitForFunction(() => [...document.querySelectorAll('.sheet:not([hidden]) canvas.portrait')].every((c) => {
+  // Every drawing that is in the window is there, except while bodies go by.
+  if (still) await page.waitForFunction(() => [...document.querySelectorAll(':is(.sheet, #picture):not([hidden]) canvas.portrait')].every((c) => {
     const box = c.getBoundingClientRect()
     return c.dataset.drawn !== undefined || box.bottom < 0 || box.top > innerHeight
   }))
@@ -183,7 +183,7 @@ const parts = {
     await ready()
     await page.keyboard.down(' ')
     await page.waitForFunction(() => window.sheetsTest.cuts.length > 8)
-    await shot('line_hold_running')
+    await shot('line_hold_running', false)
     check('the count runs', /^\d+ steps? back/.test(await said()), await said())
     await page.keyboard.up(' ')
     // A picture of the page takes longer than the whole run, so a new one for the release.
