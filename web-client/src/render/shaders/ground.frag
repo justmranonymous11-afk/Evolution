@@ -131,7 +131,9 @@ void main() {
     river = land.a * far;
   }
   if (uLamp.z > 0.5 && px < 0.06) {
-    vec4 seen = 1.0 - smoothstep(vec4(0.03, 0.0060, 0.0014, 0.00016), vec4(0.06, 0.018, 0.0045, 0.00050), vec4(px));
+    // Seen at a low angle a pixel is longer than it is wide, and the smallest grains go first.
+    float foot = px * inversesqrt(max(dot(normalize(vNormal), normalize(-vRel)), 0.05));
+    vec4 seen = 1.0 - smoothstep(vec4(0.03, 0.0060, 0.0014, 0.00016), vec4(0.06, 0.018, 0.0045, 0.00042), vec4(px, px, px, foot));
     vec3 g = vec3(0.0);
     vec4 broad = relief(p / 2.9, 0, 0.006);
     // Steep faces are the most broken ones.
@@ -165,7 +167,7 @@ void main() {
       vec4 fleck = texture(uNoise, p / 0.047 + 0.71);
       grain += (0.30 * (fleck.g - 0.5) + 0.22 * (fleck.r - 0.5)) * drifts;
       // From too far off to tell the grains apart, what is seen are clumps of them.
-      float clumps = smoothstep(0.00008, 0.00032, px) * (1.0 - smoothstep(0.0005, 0.0016, px));
+      float clumps = smoothstep(0.00008, 0.00032, foot) * (1.0 - smoothstep(0.0005, 0.0016, foot));
       if (clumps > 0.0) {
         vec4 clump = relief(p / 0.029 + 0.71, 2, 0.016);
         g -= clump.xyz * clumps * 0.38;
@@ -184,7 +186,7 @@ void main() {
         // Now and then a coarse one, half sunk in the rest; in rock a hole left by a bubble.
         vec4 coarse = sand(p + 0.31, 0.0052, kind);
         float round = step(0.86, kind.x) * smoothstep(0.30, 0.22, length(coarse.xyz)) * coarse.w
-          * (1.0 - smoothstep(0.0004, 0.0012, px));
+          * (1.0 - smoothstep(0.0004, 0.0012, foot));
         g = mix(g, coarse.xyz * mix(-2.4, 2.4, loose), round);
         grain = mix(grain, mix(-0.5, 0.9 * (kind.y - 0.45), loose), round);
       }
@@ -268,7 +270,8 @@ void main() {
     float flow = 1.0 - exp(-24.0 * f3.w);
     float seam = 0.10, near = 0.10, warmth = 1.0;
     if (uLamp.z > 0.5) {
-      float big = texture(uNoise, p / 23.0 + 0.11).b, small = texture(uNoise, ASLANT * p / 9.0 + 0.53).b;
+      vec3 q = p + 1.1 * (texture(uNoise, p / 7.0).rga - 0.5); // cracks are never straight
+      float big = texture(uNoise, q / 23.0 + 0.11).b, small = texture(uNoise, ASLANT * q / 9.0 + 0.53).b;
       float reach = smoothstep(0.80 - 0.75 * flow, 1.0 - 0.45 * flow, texture(uNoise, p / 17.0 + 0.3).r);
       float wide = 0.07 + 0.13 * flow;
       float seen = wide + 0.45 * px; // a seam thinner than a pixel keeps its light

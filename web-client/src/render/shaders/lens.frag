@@ -35,5 +35,6 @@ void main() {
     sum += s.rgb * w;
     weight += w;
   }
-  oColor = vec4(sum / weight, zc);
+  // Softness sets in gradually, without a line on the ground where it starts.
+  oColor = vec4(mix(c.rgb, sum / weight, smoothstep(0.6, 1.8, widest)), zc);
 }

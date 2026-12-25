@@ -198,7 +198,7 @@ Illustrative, there to give scale and depth, and not simulated:
 - suspended particles near the camera
 - the look of each tissue: hue, cell pattern, wetness, glitter of mineral. The stream gives only the
   fractions and the amount of mineral
-- how energy shows: a body with full stores is dense in pigment and has amber drops under the skin, one with
+- how energy shows: a body with full stores is dense in pigment, with amber drops under the skin close up; one with
   empty stores is pale and lets light through. The energy itself is streamed
 - the depth of the air, drawn thick enough to see on a planet of 80 m radius
 - exposure, underwater white balance, focus blur and the optional observer lamp. In the air the exposure
