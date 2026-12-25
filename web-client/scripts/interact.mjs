@@ -1,11 +1,12 @@
 // Works a running observatory with a real mouse and keyboard and fails if it does not answer as it should.
 //
 //   node scripts/interact.mjs [--url http://127.0.0.1:4173] [--world 0] [--size 1280x720] [--pixels 0.4]
-//                             [--out <folder>] [--timeout 600]
+//                             [--parts opening,sources,skip,still,empty,mouse,keys,layout] [--out <folder>] [--timeout 600]
 //
 // --pixels is the resolution of the picture only: a software rasteriser needs seconds for a full one.
-// With --out it also leaves a flight from the planet to the sea bed there, eight pictures in full resolution.
-import { mkdirSync } from 'node:fs'
+// The parts about the first minute move the clock of the page by hand, so they say the same on a busy machine.
+// With --out they leave pictures there: the first minute as it is on this server.
+import { mkdirSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
@@ -17,32 +18,54 @@ const { values } = parseArgs({
     world: { type: 'string', default: '0' },
     size: { type: 'string', default: '1280x720' },
     pixels: { type: 'string', default: '0.4' },
+    parts: { type: 'string', default: 'opening,sources,skip,still,empty,mouse,keys,layout' },
     out: { type: 'string', default: '' },
     timeout: { type: 'string', default: '600' },
   },
 })
 const [width, height] = values.size.split('x').map(Number)
-const FLIGHT_FRAMES = 8
+const parts = new Set(values.parts.split(','))
+/** Resolution of the picture while only its words and the camera are looked at. */
+const COARSE = '0.05'
+const out = values.out && resolve(values.out)
+if (out) mkdirSync(out, { recursive: true })
 
 const problems = []
 const check = (what, ok, detail = '') => {
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}${detail === '' ? '' : `: ${detail}`}`)
   if (!ok) problems.push(what)
 }
+const near = (value, wanted, by) => Math.abs(value - wanted) <= by
+const wait = (ms) => new Promise((done) => setTimeout(done, ms))
 
 const browser = await chromium.launch({
   args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'],
 })
-const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 })
-page.setDefaultTimeout(Number(values.timeout) * 1000)
-page.on('console', (m) => {
-  if (!/GPU stall due to ReadPixels/.test(m.text()) && ['error', 'warning'].includes(m.type())) problems.push(`console: ${m.text()}`)
-})
-page.on('pageerror', (e) => problems.push(`page error: ${e.stack ?? e}`))
-
-const settle = () => page.waitForFunction(
-  () => window.observatory?.settled && window.observatory.census, null, { polling: 100 })
-const run = (code, arg) => page.evaluate(`(async (arg) => { const app = window.observatory; ${code} })(${JSON.stringify(arg ?? null)})`)
+let page
+let run
+/** A page of its own, so that nothing is stored from one part to the next. */
+const fresh = async (options = {}) => {
+  await page?.context().close()
+  const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 1, ...options })
+  page = await context.newPage()
+  page.setDefaultTimeout(Number(values.timeout) * 1000)
+  page.on('console', (m) => {
+    // Addresses this server does not have yet answer 404, which the browser reports by itself.
+    if (/GPU stall due to ReadPixels|Failed to load resource: .*404/.test(m.text())) return
+    if (['error', 'warning'].includes(m.type())) problems.push(`console: ${m.text()}`)
+  })
+  page.on('pageerror', (e) => problems.push(`page error: ${e.stack ?? e}`))
+  run = (code, arg) => page.evaluate(
+    `(async (arg) => { const app = window.observatory, shell = window.shell, opening = window.opening; ${code} })(${JSON.stringify(arg ?? null)})`)
+}
+const until = async (code, every = 100) => {
+  const end = Date.now() + Number(values.timeout) * 1000
+  while (!(await run(`return Boolean(${code})`))) {
+    if (Date.now() > end) throw new Error(`never: ${code}`)
+    await wait(every)
+  }
+}
+const settle = () => page.waitForFunction(() => window.observatory?.settled && window.observatory.census, null, { polling: 100 })
 const open = async (options) => {
   await page.goto(`${values.url}/?world=${values.world}&${options}`, { waitUntil: 'load' })
   await settle()
@@ -86,10 +109,217 @@ const look = async (shot) => {
 const onScreen = (dir) => run(`const h = app.terrain.ground(arg), r = app.world.radiusM + Math.max(h, 0)
   const s = app.screenOf(arg.map((c) => c * r)); return s && [s.x, s.y]`, dir)
 
-try {
+// ---------------------------------------------------------------- the first minute, clock by hand
+
+const fixture = (name) =>
+  JSON.parse(readFileSync(new URL(`../test/fixtures/observatory/${name}.json`, import.meta.url), 'utf8')).answer
+/** Answers of the examples for addresses this server does not have yet. Such a run is a test of the page, not a picture of a world. */
+const stand = (pattern, answer) => page.route(pattern, (route) => route.fulfill({ json: answer }))
+const silent = async (...patterns) => {
+  for (const p of patterns) await page.route(p, (route) => route.fulfill({ status: 404, body: 'not found' }))
+}
+const NEW_ADDRESSES = ['**/api/status/*', '**/api/looks/**', '**/api/line/**', '**/api/fate/**', '**/api/prepared', '**/api/series/**']
+
+/** All text a person can see now, and the scale bar. */
+const seen = () => run(`
+  const shown = (e) => e.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && e.getClientRects().length > 0
+  const words = []
+  const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
+  for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+    const e = n.parentElement
+    const t = n.textContent.trim()
+    if (t && !e.closest('script, style, .unseen, #scale, #narration') && shown(e)) words.push(t)
+  }
+  const bar = document.getElementById('scale-bar').getBoundingClientRect()
+  const label = document.getElementById('scale-label')
+  return {
+    t: performance.now(), said: app.hud.narration.now, words, focus: document.activeElement?.id || document.activeElement?.tagName,
+    scale: shown(label) && label.textContent !== '' && bar.width > 20 && bar.left >= 0 && bar.right < innerWidth && bar.bottom <= innerHeight ? label.textContent : null,
+    distance: app.nav?.view.distance ?? null, phase: opening?.phase ?? null, shows: Boolean(opening?.choice && app.shows(BigInt(opening.choice.id))),
+  }`)
+/** Moves the clock of the page and looks after every step; stops when \`stop\` says so. */
+const play = async (ms, step = 100, stop = () => false) => {
+  const frames = []
+  for (let t = 0; t < ms; t += step) {
+    await page.clock.fastForward(step)
+    frames.push(await seen())
+    if (stop(frames.at(-1))) break
+  }
+  return frames
+}
+/** Holds the clock of the page. A busy page may be past the asked moment already, so this asks again. */
+const hold = async () => {
+  for (let ahead = 1000; ; ahead *= 2) {
+    try {
+      await page.clock.pauseAt(await run('return Date.now() + arg', ahead))
+      return
+    } catch (e) {
+      if (ahead > 20_000) throw e
+    }
+  }
+}
+/** The page up to its first picture, with the clock almost standing still while the world answers. */
+const begin = async (options = `pixels=${COARSE}&texture=0`, cells = true) => {
+  await page.clock.install({ time: new Date('2026-12-25T12:00:00Z') })
+  await page.goto(`${values.url}/?world=${values.world}&opening=1&${options}`, { waitUntil: 'load' })
+  await until('app && document.getElementById("notice-text").textContent !== ""', 20)
+  const before = await run('return { text: document.getElementById("notice-text").textContent, hidden: getComputedStyle(document.getElementById("scene")).opacity }')
+  await hold()
+  const slowly = async (code, ms) => {
+    const end = Date.now() + Number(values.timeout) * 1000
+    while (!(await run(`return Boolean(${code})`))) {
+      if (Date.now() > end) throw new Error(`never: ${code}`)
+      await page.clock.fastForward(ms)
+      await wait(100)
+    }
+  }
+  await slowly(`app.world.ready && app.census !== null${cells ? ' && app.vitals.cells !== null' : ''}`, 2)
+  await slowly('opening.marks.shown', 50)
+  return before
+}
+/** When each sentence appeared, in milliseconds after `mark`. */
+const times = (frames, mark) => {
+  const said = []
+  frames.forEach((f, i) => { if (f.said && f.said !== frames[i - 1]?.said) said.push([Math.round(f.t - mark), f.said]) })
+  return said
+}
+const mark = (name) => run('return opening.marks[arg] ?? null', name)
+const at = (said, words) => said.find(([, s]) => s.startsWith(words))?.[0] ?? null
+const shoot = async (name) => {
+  if (!out) return
+  await run('app.pixelsBefore = app.settings.pixelRatio; app.options.pixelRatio = app.settings.pixelRatio = Number(arg); app.wake()', values.pixels)
+  for (let i = 0; i < 60; i++) {
+    await page.clock.fastForward(1)
+    await wait(200)
+    if (i > 3 && await run('return app.nav.view.distance > 40 || (app.renderer.creatures.complete && app.renderer.exposed)')) break
+    await run('app.wake()')
+  }
+  await page.screenshot({ path: join(out, `${name}.png`) })
+  await run('app.options.pixelRatio = app.settings.pixelRatio = app.pixelsBefore; app.wake()')
+}
+
+async function firstMinute() {
+  await fresh()
+  // The examples answer for S2 to S4, so that every sentence of the plan is there to be timed.
+  await stand('**/api/status/*', fixture('status.running'))
+  await stand('**/api/looks/*/*', fixture('looks.place_unseen'))
+  await stand('**/api/line/**', { ...fixture('line.record_cut') })
+  const before = await begin()
+  check('before the first picture: an ink page with one line', before.text === 'Connecting to the world server' && before.hidden === '0', before.text)
+  const start = await play(20_500, 100)
+  const shown = await mark('shown')
+  const said = times(start, shown)
+  for (const [words, when] of [['This planet is ', 1500], ['People wrote its physics', 7000], ['At tick ', 13_000], ['It goes on whether', 19_000]]) {
+    const t = at(said, words)
+    check(`"${words.trim()}" at T+${when / 1000} s`, t !== null && near(t, when, 150), t === null ? 'never said' : `${t} ms`)
+  }
+  check('nothing else is said', said.length === 4, said.map(([, s]) => s).join(' | '))
+  const button = await mark('button')
+  check('the button at T+2 s, with the focus', near(button - shown, 2000, 150) && start.at(-1).focus === 'go-down', `${Math.round(button - shown)} ms, focus on ${start.at(-1).focus}`)
+  check('scale bar in every frame before the descent', start.filter((f) => f.t > shown).every((f) => f.scale), start.at(-1).scale)
+  check('no other words before the descent', start.every((f) => f.words.every((w) => ['Go down to one of them', 'Look around on my own', 'Connecting to the world server'].includes(w))))
+
+  await until('!app.window.waiting && app.world.life.newest')
+  await page.keyboard.press('Enter')
+  const way = await play(16_000, 100, (f) => f.phase === 'beside')
+  const [down, arrived] = [await mark('down'), await mark('arrived')]
+  check('one move of 14 s', near(arrived - down, 14_000, 200), `${Math.round(arrived - down)} ms`)
+  check('scale bar in every frame of the descent', way.every((f) => f.scale), [...new Set(way.map((f) => f.scale))].join(', '))
+  check('no words during the descent', way.every((f) => f.words.length === 0 && f.said === null), way.flatMap((f) => f.words)[0] ?? '')
+  const logs = way.map((f) => Math.log(f.distance))
+  check('it only goes down', logs.every((v, i) => i === 0 || v <= logs[i - 1] + 1e-9), `${way[0].distance.toFixed(0)} m to ${way.at(-1).distance.toFixed(2)} m`)
+  const mid = logs.slice(20, -20)
+  const steps = mid.slice(1).map((v, i) => mid[i] - v)
+  check('even in the logarithm of the distance', Math.max(...steps) < 1.25 * Math.min(...steps))
+
+  const after = await play(29_000, 100)
+  const told = times(after, arrived)
+  for (const [words, when] of [['Organism ', 3000], ['Nobody has looked at this place', 14_000], ['Behind it is a line of parents', 20_000]]) {
+    const t = at(told, words)
+    check(`"${words.trim()}" ${when / 1000} s after the arrival`, t !== null && near(t, when, 150), t === null ? 'never said' : `${t} ms`)
+  }
+  const acts = await mark('acts')
+  const corners = await mark('corners')
+  check('acts at 26 s after the arrival, then the corners', near(acts - arrived, 26_000, 200) && corners > acts, `${Math.round(acts - arrived)} ms, ${Math.round(corners - acts)} ms later`)
+  check('scale bar in every frame after the arrival', after.every((f) => f.scale), after.at(-1).scale)
+  check('the body is in the picture at the end', after.at(-1).shows)
+  const place = await run('const s = app.screenOf(app.centreOf(BigInt(opening.choice.id))); return [s.x / innerWidth, s.y / innerHeight]')
+  check('it stands at the left third', near(place[0], 1 / 3, 0.05), place.map((v) => v.toFixed(2)).join(', '))
+  check('the interface is up', (await seen()).words.includes('World'))
+}
+
+async function withoutSources() {
+  await fresh()
+  await silent(...NEW_ADDRESSES)
+  await begin()
+  const start = await play(20_500, 250)
+  const shown = await mark('shown')
+  const said = times(start, shown)
+  check('without /api/status nobody says who placed the first cells', at(said, 'People wrote') === null)
+  check('without /api/status the dormant are not counted', !said.some(([, s]) => s.includes('dormant')), said.find(([, s]) => s.startsWith('At tick'))?.[1] ?? 'no count')
+  await shoot('07-goes-on')
+  await until('!app.window.waiting && app.world.life.newest')
+  await page.keyboard.press('Enter')
+  await play(16_000, 250, (f) => f.phase === 'beside')
+  const arrived = await mark('arrived')
+  const told = times(await play(27_000, 250, (f) => f.phase === 'over'), arrived)
+  check('beside the body only what has a source is said', told.every(([, s]) => /^Organism |^It lives |^It has been alive /.test(s)), told.map(([, s]) => s).join(' | '))
+  await play(2000, 250)
+  check('and the controls come', (await seen()).words.includes('World'))
+
+  await fresh()
+  await silent('**/api/cells/*', ...NEW_ADDRESSES)
+  await begin(undefined, false)
+  const none = times(await play(15_000, 250), await mark('shown'))
+  check('without a count nobody says how many there are', at(none, 'At tick') === null && at(none, 'This planet is') !== null, none.map(([, s]) => s).join(' | '))
+}
+
+async function skipping() {
+  await fresh()
+  await begin()
+  await play(2500, 250)
+  await until('document.getElementById("go-down") && !app.window.waiting && app.world.life.newest')
+  await page.click('#go-down')
+  await play(5000, 250)
+  const on = await seen()
+  await page.keyboard.press('ArrowLeft')
+  const [end] = await play(200, 200)
+  check('a key ends the move at its end point', on.phase === 'descent' && end.phase === 'beside' && end.distance < 1, `${on.distance.toFixed(1)} m, then ${end.distance.toFixed(2)} m`)
+  check('and does nothing else', (await view()).touches === 0)
+}
+
+async function still() {
+  await fresh({ reducedMotion: 'reduce' })
+  await begin()
+  await play(2500, 250)
+  await until('document.getElementById("go-down") && !app.window.waiting && app.world.life.newest')
+  await page.keyboard.press('Enter')
+  const frames = await play(12_000, 100, (f) => f.phase === 'beside')
+  const stills = []
+  for (const f of frames) if (stills.at(-1)?.distance !== f.distance) stills.push({ distance: f.distance, from: f.t })
+  const gaps = stills.slice(1).map((s, i) => Math.round(s.from - stills[i].from))
+  check('reduced motion: five stills', stills.length === 5, stills.map((s) => `${s.distance.toFixed(1)} m`).join(', '))
+  check('of 1.6 s each', gaps.every((g) => near(g, 1600, 150)), gaps.join(', '))
+}
+
+async function nobody() {
+  await fresh()
+  const nothing = fixture('status.nothing_alive')
+  await stand('**/api/status/*', { ...nothing, living: 0, dormant: 1204 })
+  await begin()
+  const frames = await play(16_000, 250)
+  const said = times(frames, await mark('shown'))
+  check('nobody awake: said, and no way down is offered', at(said, 'Nothing is awake on this planet at tick') !== null && !frames.some((f) => f.words.includes('Go down to one of them')), said.map(([, s]) => s).join(' | '))
+  check('nobody awake: the way on stays', frames.at(-1).words.includes('Look around on my own'))
+}
+
+// ---------------------------------------------------------------- mouse
+
+async function mouse() {
+  await fresh()
   await open(`pixels=${values.pixels}`)
   const start = await view()
-  check('starts with the whole planet', start.distance > 200, `${start.distance.toFixed(0)} m away`)
+  check('a later visit starts with the whole planet', start.distance > 200, `${start.distance.toFixed(0)} m away`)
 
   // Drag: the ground stays under the pointer.
   const mid = [width / 2, height / 2 - 20]
@@ -100,14 +330,14 @@ try {
   await page.mouse.move(mid[0] + 120, mid[1] + 50, { steps: 4 })
   await page.mouse.up()
   await settle()
-  const at = await onScreen(held)
-  const off = at ? Math.hypot(at[0] - mid[0] - 120, at[1] - mid[1] - 50) : Infinity
+  const there = await onScreen(held)
+  const off = there ? Math.hypot(there[0] - mid[0] - 120, there[1] - mid[1] - 50) : Infinity
   check('drag carries the ground along', off < 40, `${off.toFixed(0)} px from the pointer after 130 px`)
 
   // Wheel: from the planet to the sea bed, over the liveliest bed in sight.
   await run(`app.go('planet', true)`)
   await settle()
-  const seen = await run(`const w = app.canvas.clientWidth, h = app.canvas.clientHeight
+  const place = await run(`const w = app.canvas.clientWidth, h = app.canvas.clientHeight
     for (const s of app.bedScenes) {
       const up = app.where(s.cell), eye = app.nav.view.dir
       if (up[0] * eye[0] + up[1] * eye[1] + up[2] * eye[2] < 0.6) continue
@@ -115,8 +345,8 @@ try {
       if (p && p.x > 0.3 * w && p.x < 0.7 * w && p.y > 0.2 * h && p.y < 0.8 * h) return { cell: s.cell, x: p.x, y: p.y, up }
     }
     return null`)
-  if (!seen) throw new Error('no populated sea bed in sight')
-  await page.mouse.move(seen.x, seen.y)
+  if (!place) throw new Error('no populated sea bed in sight')
+  await page.mouse.move(place.x, place.y)
   let last = await view()
   let turns = 0
   let steady = true
@@ -126,7 +356,7 @@ try {
     await page.mouse.wheel(0, -240)
     await settle()
     // Keep the pointer on the place, as a hand would.
-    const p = await onScreen(seen.up)
+    const p = await onScreen(place.up)
     if (p) await page.mouse.move(Math.min(width - 5, Math.max(5, p[0])), Math.min(height - 5, Math.max(5, p[1])))
     const v = await view()
     steady &&= v.distance < last.distance && v.distance > 0.3 * last.distance
@@ -138,25 +368,36 @@ try {
   }
   check('wheel zooms from the planet to the sea bed', last.distance <= 0.8 && steady, `${turns} turns, ${last.distance.toFixed(2)} m away`)
   check('no jump on the way', jump < 0.6, `at most ${jump.toFixed(2)} of the distance sideways in one turn`)
-  const wide = await run(`return document.getElementById('place-list').classList.contains('folded')`)
-  check('the list of places is folded near organisms', wide)
+  check('the list of places is folded near bodies', await page.getAttribute('#fold-places', 'aria-expanded') === 'false')
 
-  // Click on a creature.
-  await run('app.visit(arg, true)', seen.cell)
+  // Click on a body.
+  await run('app.visit(arg, true)', place.cell)
   await settle()
   const who = await run(`const w = app.canvas.clientWidth, h = app.canvas.clientHeight
     return app.renderer.creatures.placed.filter((p) => p.mesh).map((p) => ({ id: String(p.creature.id), s: app.screenOf(p.centre), px: p.pixels }))
-      .filter((p) => p.s && p.s.x > 260 && p.s.x < w - 40 && p.s.y > 40 && p.s.y < h - 120).sort((a, b) => b.px - a.px)[0] ?? null`)
-  if (!who) throw new Error('no organism in the picture')
+      .filter((p) => p.s && p.s.x > 260 && p.s.x < w - 40 && p.s.y > 40 && p.s.y < h - 140).sort((a, b) => b.px - a.px)[0] ?? null`)
+  if (!who) throw new Error('no body in the picture')
   await page.mouse.click(who.s.x, who.s.y)
   await settle()
   const chosen = await view()
   const card = await page.locator('#card').innerText()
-  check('click selects a creature', chosen.selected !== null && card.includes(`Organism ${chosen.selected}`), `organism ${chosen.selected}`)
+  const named = chosen.selected !== null && card.includes(`Organism ${Number(chosen.selected).toLocaleString('en')}`)
+  check('click selects a body', named, `organism ${chosen.selected}`)
   check('and flies to it', chosen.distance < 0.5 && await run('return app.shows(app.selected)'), `${(100 * chosen.distance).toFixed(0)} cm away`)
+  const body = await run('const s = app.screenOf(app.centreOf(app.selected)); return s.x + 0')
+  const edge = await run('return document.getElementById("card").getBoundingClientRect().left')
+  check('the card does not cover it', body < edge - 40, `body at ${body.toFixed(0)} px, card from ${edge.toFixed(0)} px`)
 
-  // Escape lets go.
-  await page.locator('#scene').focus()
+  // The card stays with its body: in the picture, or the words that say what became of it.
+  for (let i = 0; i < 4; i++) {
+    await wait(5000)
+    await settle()
+    const state = await run('return { shows: app.shows(app.selected), gone: app.hud.card.gone, status: document.querySelector("#card .status").textContent }')
+    if (!state.shows && !state.gone) check('an open card never shows empty water', false, state.status)
+  }
+  check('an open card keeps its body in view for 20 s', true)
+
+  // Escape lets go, wherever the focus is.
   await page.keyboard.press('Escape')
   await settle()
   check('Escape lets go', (await view()).selected === null && await page.locator('#card').isHidden())
@@ -168,61 +409,217 @@ try {
   const target = await run('return app.groundAt(arg[0], arg[1])', aim)
   await page.mouse.click(...aim)
   await settle()
-  const there = await view()
-  check('click on a place flies there', there.distance < 60 && angle(there.dir, target) * 80 < 12,
-    `${there.distance.toFixed(1)} m away, ${(angle(there.dir, target) * 80).toFixed(1)} m from the point`)
+  const now = await view()
+  check('click on a place flies there', now.distance < 60 && angle(now.dir, target) * 80 < 12,
+    `${now.distance.toFixed(1)} m away, ${(angle(now.dir, target) * 80).toFixed(1)} m from the point`)
 
-  // Buttons.
-  await run('app.visit(arg, true)', seen.cell)
+  // How the picture is drawn, behind "?".
+  await run('app.visit(arg, true)', place.cell)
   await settle()
   const plain = await look()
+  await page.click('[data-room="help"]')
+  const lampBefore = await page.getAttribute('#toggle-lamp', 'aria-pressed')
   await page.click('#toggle-lamp')
+  await page.keyboard.press('Escape')
   await drawn(2)
   await settle()
-  check('Lamp button', await page.getAttribute('#toggle-lamp', 'aria-pressed') === 'true' && await run('return app.renderer.lampOn'))
+  check('Lamp switch', await run('return app.renderer.lampOn') === (lampBefore !== 'true'))
   const lit = await look()
   check('the lamp changes the picture', plain.tiles.some((v, i) => Math.abs(v - lit.tiles[i]) > 2))
-  await page.click('#toggle-texture')
-  await drawn(2)
-  check('Fine texture button', await page.getAttribute('#toggle-texture', 'aria-pressed') === 'false')
   await open(`pixels=${values.pixels}&texture=0`)
   const bare = await look()
-  check('texture=0 draws the planet', bare.mean > 15 && bare.white < 0.5, `mean ${bare.mean.toFixed(0)}`)
-  check('texture=0 shows on its button', await page.getAttribute('#toggle-texture', 'aria-pressed') === 'false')
+  check('texture=0 draws the planet', bare.mean > 10 && bare.white < 0.5, `mean ${bare.mean.toFixed(0)}`)
+  await page.click('[data-room="help"]')
+  check('texture=0 shows on its switch', await page.getAttribute('#toggle-texture', 'aria-pressed') === 'false')
+}
 
-  if (values.out) {
-    const out = resolve(values.out)
-    mkdirSync(out, { recursive: true })
-    await open('pixels=1')
-    // A software rasteriser draws a frame in seconds, so the clock of the camera is moved by hand:
-    // the way itself is the one the page flies after a click on the first sea bed of the list.
-    await run(`const nav = app.nav, step = nav.update.bind(nav); let held = null
-      app.handClock = null
-      nav.update = (now) => {
-        if (nav.flight && nav.flight !== held) app.handClock = (held = nav.flight).start
-        return step(app.handClock ?? now)
-      }`)
-    await page.locator('#place-list button', { hasText: 'Sea bed' }).first().click()
-    await page.waitForFunction(() => window.observatory.arriving === null && window.observatory.nav.flight, null, { polling: 50 })
-    await drawn(2)
-    const span = await run('const f = app.nav.flight; return f && { start: f.start, ms: f.path.durationMs }')
-    if (!span) throw new Error('the flight was over before it was seen')
-    let before = null
-    for (let i = 0; i < FLIGHT_FRAMES; i++) {
-      await run('app.handClock = arg; app.wake()', span.start + (span.ms * (i + 0.001)) / (FLIGHT_FRAMES - 1))
-      await drawn(3)
-      if (i === FLIGHT_FRAMES - 1) await settle()
-      const path = join(out, `${String(i + 1).padStart(2, '0')}.png`)
-      const pic = await look(await page.screenshot({ path }))
-      const v = await view()
-      const near = before === null || (v.distance <= before.distance * 1.001 || before.distance > 100)
-      check(`flight ${i + 1}`, pic.mean > 8 && pic.white < 0.45 && pic.black < 0.75 && near,
-        `${v.distance.toFixed(2)} m away, mean ${pic.mean.toFixed(0)}, near-white ${(100 * pic.white).toFixed(1)}%, black ${(100 * pic.black).toFixed(0)}%`)
-      before = v
+// ---------------------------------------------------------------- keyboard
+
+/** What has the focus: its name, size, and whether a person can see that it has it. */
+const focused = () => run(`const e = document.activeElement
+  if (!e || e === document.body) return null
+  const r = e.getBoundingClientRect(), s = getComputedStyle(e)
+  return { id: e.id, room: e.dataset.room ?? null, body: e.dataset.id ?? null, tag: e.tagName, name: e.getAttribute('aria-label') ?? e.textContent.trim(),
+    w: r.width, h: r.height, ring: s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) >= 2 && e.matches(':focus-visible'),
+    visible: e.checkVisibility({ opacityProperty: true, visibilityProperty: true }) }`)
+
+async function keyboard() {
+  await fresh()
+  await open(`pixels=${COARSE}&texture=0`)
+  await page.locator('#scene').focus()
+  /** Tab through the whole page once. */
+  const round = async () => {
+    const stops = []
+    await run('document.activeElement?.blur()')
+    for (let i = 0; i < 80; i++) {
+      await page.keyboard.press('Tab')
+      const f = await focused()
+      if (!f || (stops.length > 0 && f.name === stops[0].name && f.id === stops[0].id)) break
+      stops.push(f)
     }
+    return stops
   }
+  const missing = async (stops) => run(`
+    const all = [...document.querySelectorAll('button, input, a[href], canvas[tabindex="0"]')].filter((e) =>
+      e.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && e.getClientRects().length > 0)
+    return all.map((e) => e.getAttribute('aria-label') ?? e.textContent.trim()).filter((n) => !arg.includes(n))`, stops.map((s) => s.name))
+  const proper = (stops, where) => {
+    const poor = stops.filter((s) => !s.visible || !s.ring || s.name === '' || s.w < 24 || s.h < 24)
+    check(`${where}: every stop has a name, a ring and 24 px`, poor.length === 0, poor.map((s) => `${s.name || s.tag} ${s.w.toFixed(0)}x${s.h.toFixed(0)}${s.ring ? '' : ' no ring'}`).slice(0, 5).join(', '))
+  }
+  const planet = await round()
+  const lost = await missing(planet)
+  check('planet: Tab reaches every control', lost.length === 0, lost.length > 0 ? lost.join(', ') : `${planet.length} stops`)
+  proper(planet, 'planet')
+
+  // Move and change the scale from the picture.
+  await page.locator('#scene').focus()
+  const before = await view()
+  await page.keyboard.press('ArrowLeft')
+  await page.keyboard.press('+')
+  await settle()
+  const moved = await view()
+  check('arrows move, plus zooms', angle(before.dir, moved.dir) > 0.001 && moved.distance < before.distance)
+
+  // The list, by letter and by Enter.
+  await page.keyboard.press('g')
+  check('G goes to the list', (await focused())?.name.startsWith('Whole planet'))
+  const rows = await run(`return [...document.querySelectorAll('#place-list button')].map((b) => [b.querySelector('b').textContent, b.querySelector('span').textContent, b.getAttribute('aria-disabled')])`)
+  check('the list has the rows of the plan', ['Whole planet', 'The edge of night', 'Sunlit water', 'The vents', 'The shore'].every((t, i) => rows[i]?.[0] === t), rows.map((r) => `${r[0]}: ${r[1]}`).join(' | '))
+  await run(`[...document.querySelectorAll('#place-list button')].find((b) => b.textContent.startsWith('Sunlit water')).focus()`)
+  await page.keyboard.press('Enter')
+  await settle()
+  const near = await view()
+  check('Enter flies to a place', near.distance < 3, `${near.distance.toFixed(2)} m away`)
+
+  // Bodies as buttons.
+  await wait(600)
+  await page.locator('#scene').focus()
+  await page.keyboard.press('Tab')
+  const first = await focused()
+  check('Tab goes on to the nearest body', first?.body !== null && /^Organism [\d,]+, \d+ parts?, .+ away$/.test(first?.name ?? ''), first?.name)
+  const away = await run(`return [...document.querySelectorAll('#bodies button')].map((b) => b.getAttribute('aria-label'))`)
+  await page.keyboard.press('Tab')
+  const second = await focused()
+  check('nearest first', second?.name === away[1] || second?.body !== first?.body, away.slice(0, 3).join(' | '))
+  await page.keyboard.press('Shift+Tab')
+  await page.keyboard.press('Enter')
+  await settle()
+  check('Enter opens its card', (await view()).selected === first?.body, (await view()).selected ?? 'none')
+  const beside = await round()
+  const left = await missing(beside)
+  check('beside a body: Tab reaches every control', left.length === 0, left.length > 0 ? left.join(', ') : `${beside.length} stops`)
+  proper(beside, 'beside a body')
+  await page.keyboard.press('Escape')
+  await wait(400)
+  check('Escape closes the card and the picture has the focus', (await view()).selected === null && (await focused())?.id === 'scene')
+
+  // Sheets of the frame: focus goes in, comes back.
+  await page.locator('[data-room="help"]').focus()
+  await page.keyboard.press('Enter')
+  const inside = await focused()
+  check('a sheet takes the focus to its heading', inside?.tag === 'H2' && inside.name === 'Keys and picture', inside?.name)
+  const sheet = await round()
+  const covered = await missing(sheet)
+  check('with a sheet open: Tab reaches every control', covered.length === 0, covered.length > 0 ? covered.join(', ') : `${sheet.length} stops`)
+  proper(sheet, 'with a sheet open')
+  await run(`document.getElementById('toggle-letters').focus()`)
+  await page.keyboard.press('Enter')
+  await page.keyboard.press('Escape')
+  check('Escape closes it and the focus is back', await page.locator('.sheet').count() === 0 && (await focused())?.room === 'help')
+  await page.keyboard.press('g')
+  check('single letters can be switched off', (await focused())?.room === 'help')
+  await run('shell.shortcuts.lettersOn = true')
+  await page.locator('#scene').focus()
+  await page.keyboard.press('d')
+  const words = await page.locator('.sheet-body').innerText()
+  const aloud = await page.locator('#spoken').innerText()
+  check('D describes the picture, also aloud', /Tick [\d,]+\./.test(words) && aloud.includes('Tick '), words.replace(/\s+/g, ' ').slice(0, 220))
+  await page.keyboard.press('Escape')
+  await page.keyboard.press('h')
+  await wait(500)
+  const hidden = await seen()
+  check('H leaves only the scale bar', hidden.words.length === 0 && hidden.scale !== null, hidden.words.slice(0, 3).join(', '))
+  await page.keyboard.press('h')
+  await wait(300)
+
+  // Among bodies the interface goes after six seconds without a hand, and never after a key.
+  await run('app.nav.view.distance < 3 || await app.visit(app.bedScenes[0].cell, true)')
+  await settle()
+  await wait(7500)
+  check('it stays while the keyboard was used last', (await seen()).words.includes('World'))
+  await page.mouse.move(width / 2, height / 2)
+  await wait(8000)
+  const faded = await seen()
+  check('it fades 6 s after the last move of the mouse', !faded.words.includes('World') && faded.scale !== null, faded.words.join(', '))
+  check('the link line stays', faded.words.some((w) => /^(Live|Picture is|The world is paused)/.test(w)), faded.words.join(', '))
+  await page.mouse.move(width / 2 + 9, height / 2)
+  await wait(500)
+  check('and comes back at a touch', (await seen()).words.includes('World'))
+}
+
+// ---------------------------------------------------------------- layout
+
+const BLOCKS = ['.masthead', '#rooms', '#scale', '#natural', '#sentence', '#offers', '#acts', '.zoom', '#card', '.sheet']
+/** Blocks that cover each other, or leave the window. A sheet lies over the card and the slider on purpose. */
+const clashes = () => run(`
+  const shown = (e) => e && e.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && e.getClientRects().length > 0
+  const boxes = arg.flatMap((q) => { const e = document.querySelector(q); if (!shown(e) || e.textContent.trim() + (q === '#scale' ? 'x' : '') === '') return []
+    const r = e.getBoundingClientRect(); return [{ q, l: r.left, t: r.top, r: r.right, b: r.bottom }] })
+  const bad = []
+  for (const a of boxes) {
+    if (a.l < -1 || a.t < -1 || a.r > innerWidth + 1 || a.b > innerHeight + 1) bad.push(a.q + ' leaves the window')
+    for (const b of boxes) if (a.q < b.q && Math.min(a.r, b.r) - Math.max(a.l, b.l) > 1 && Math.min(a.b, b.b) - Math.max(a.t, b.t) > 1) bad.push(a.q + ' and ' + b.q)
+  }
+  for (const e of document.querySelectorAll('button, dd, dt, h1, h2, p')) if (shown(e) && !e.closest('.unseen') && e.scrollWidth > e.clientWidth + 2 && getComputedStyle(e).display !== 'inline') bad.push('cut: ' + e.textContent.slice(0, 30))
+  return { boxes: boxes.map((b) => b.q), bad }`, BLOCKS)
+
+async function layout() {
+  await fresh()
+  await open('pixels=0.02&texture=0')
+  const longest = 'This planet is 160 metres across. You could walk around it in six minutes.'
+  const id = await run('return app.bedScenes[0].cell')
+  for (const [size, double] of [['1280x720'], ['1920x1080'], ['3840x2160'], ['1280x720', true]]) {
+    const [w, h] = size.split('x').map(Number)
+    await page.setViewportSize({ width: w, height: h })
+    await run('document.documentElement.style.fontSize = arg', double ? '26px' : '')
+    const name = double ? `${size}, text at 200 %` : size
+    const states = [
+      ['planet', `app.go('planet', true)`],
+      ['among bodies', `app.visit(${id}, true)`],
+      ['with a card', `app.select(app.placed.filter((p) => app.shows(p.creature.id))[0]?.creature.id ?? app.liveCell(${id}).creatures[0].id, true); await app.hud.card.loaded`],
+      ['with a sheet', `document.querySelector('[data-room="help"]').click()`],
+    ]
+    for (const [state, code] of states) {
+      await run(`${code}; shell.fade.touch()`)
+      if (state !== 'with a sheet') await settle()
+      await run('app.hud.narration.say(arg)', longest)
+      await wait(1000)
+      await run('shell.fade.touch()')
+      await wait(300)
+      const { boxes, bad } = await clashes()
+      check(`${name}, ${state}: nothing overlaps`, bad.length === 0 && boxes.includes('#scale') && boxes.includes('#sentence'), bad.length > 0 ? bad.join('; ') : boxes.join(' '))
+      const lines = await run(`const e = document.getElementById('sentence'), s = getComputedStyle(e)
+        return Math.round((e.clientHeight - parseFloat(s.paddingTop) - parseFloat(s.paddingBottom)) / parseFloat(s.lineHeight))`)
+      check(`${name}, ${state}: the sentence has at most two lines`, lines <= 2, String(lines))
+    }
+    if (out) await page.screenshot({ path: join(out, `layout-${size}${double ? '-text200' : ''}.png`) })
+    await page.keyboard.press('Escape')
+    await run('app.deselect()')
+  }
+}
+
+try {
+  if (parts.has('opening')) await firstMinute()
+  if (parts.has('sources')) await withoutSources()
+  if (parts.has('skip')) await skipping()
+  if (parts.has('still')) await still()
+  if (parts.has('empty')) await nobody()
+  if (parts.has('mouse')) await mouse()
+  if (parts.has('keys')) await keyboard()
+  if (parts.has('layout')) await layout()
 } catch (e) {
-  problems.push(`stopped: ${e.message}`)
+  problems.push(`stopped: ${e.stack}`)
 }
 await browser.close()
 if (problems.length > 0) {

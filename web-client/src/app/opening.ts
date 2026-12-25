@@ -9,7 +9,7 @@ import { ask, type OrganismDetail, organism } from '../net/api'
 import type { Answer } from '../net/contract'
 import type { Sheets } from '../sheets/host'
 import type { Shell } from './host'
-import type { Observatory } from './observatory'
+import { CELL_VIEW_M, type Observatory } from './observatory'
 import { type Cue, Script } from './script'
 import { type Choice, chooseBody } from './why'
 import {
@@ -55,6 +55,7 @@ export class Opening {
   private visits: Answer<'GET /api/looks/{world}/{cell}'> | null = null
   private steps: number | null = null
   private touches = 0
+  private told = false
   /** Questions to the server that may still give a sentence. */
   private asked = 0
 
@@ -109,13 +110,21 @@ export class Opening {
   /** The two ways on, from two seconds after the first picture until one is used. */
   private offer(t: number): void {
     const { app, offers } = this
+    // Whoever is among the bodies already needs no way down.
+    if (this.shell.selected.value || (app.nav?.view.distance ?? Infinity) < CELL_VIEW_M) {
+      this.alone()
+      return
+    }
     if (t < BEFORE.choice) return
     if (!offers.firstChild) offers.append(button('Look around on my own', () => this.alone(), { class: 'plain', id: 'on-my-own' }))
+    if (this.descend || app.vitals.held?.living === 0) return
     this.choice ??= chooseBody(app, this.lost)
-    if (!this.choice || this.descend) return
+    if (!this.choice) return
     // The bodies there are streamed from now on, so the way ends at one that is alive.
     app.window.held = this.choice.cell
-    this.descend = button('Go down to one of them', () => void this.goDown(), { class: 'main', id: 'go-down' })
+    this.descend = button('Go down to one of them', () => {}, { class: 'main', id: 'go-down' })
+    // A click made by a key has no count of clicks.
+    this.descend.addEventListener('click', (e) => void this.goDown(e.detail === 0))
     const free = document.activeElement === document.body || document.activeElement === null || document.activeElement === find('scene')
     offers.prepend(this.descend)
     this.marks.button = performance.now()
@@ -128,7 +137,7 @@ export class Opening {
     this.end()
   }
 
-  private async goDown(): Promise<void> {
+  private async goDown(byKey: boolean): Promise<void> {
     const { app } = this
     this.choice = chooseBody(app, this.lost, this.choice?.cell ?? null) ?? this.choice
     if (!this.choice) return
@@ -141,8 +150,11 @@ export class Opening {
     app.window.held = this.choice.cell
     const skip = (): void => app.finish()
     app.guided = skip
-    this.stopKeys = this.shell.keys((_, down) => {
-      if (down) skip()
+    // The key that pressed the button may still be held down and repeat itself.
+    let held = byKey
+    this.stopKeys = this.shell.keys((key, down) => {
+      if (!down) held = false
+      else if (!held || (key !== 'Enter' && key !== ' ')) skip()
       return true
     })
     find('scene').focus({ preventScroll: true })
@@ -198,7 +210,7 @@ export class Opening {
     const first = [...(this.died ? [ANOTHER] : []), ...(choice.day ? [] : [AT_NIGHT])]
     const later = first.length * LATER_MS
     const body = (): string | null => {
-      const c = app.find(id)
+      const c = app.gone(id) ? null : app.find(id)
       return c && bodyLine(choice.id, c.parents.length, bodyLength(c.nodes))
     }
     this.script = new Script([
@@ -221,9 +233,9 @@ export class Opening {
 
   private beside(): void {
     const { app, choice } = this
-    if (choice && app.gone(BigInt(choice.id)) && !this.lost.has(choice.id)) {
+    if (choice && app.gone(BigInt(choice.id)) && !this.told) {
       // Nothing more can be said about it as if it were there.
-      this.lost.add(choice.id)
+      this.told = true
       this.say(goneWords(choice.id, null))
       void ask('GET /api/fate/{world}/{id}', { world: app.world.id, id: choice.id }).then((r) => {
         if (r.ok && r.value.state !== 'awake') this.say(goneWords(choice.id, r.value))
