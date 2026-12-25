@@ -1,6 +1,8 @@
 /** Turns pans, zooms, flights and following into one smooth view. Knows nothing about the DOM. */
-import { add, clamp, cross, dot, lerp, scale, slerpDir, smoothstep, sub, unit, type V3 } from '../geo/vec'
-import { clearGround, compass, Flight, MAX_DISTANCE, MIN_DISTANCE, metresPerPixel, type View } from './view'
+import { add, clamp, cross, dot, lerp, qArc, qRotate, scale, slerpDir, smoothstep, sub, unit, type V3 } from '../geo/vec'
+import {
+  clearGround, compass, Flight, MAX_DISTANCE, MIN_DISTANCE, metresPerPixel, poseOf, screenRay, type View,
+} from './view'
 
 export interface Terrain {
   radiusM: number
@@ -12,6 +14,24 @@ export interface Terrain {
 /** Seconds for the view to close most of the gap to where the controls point. */
 const SETTLE_S = 0.09
 const MAX_TILT = 1.95
+/** Closer than this the focus keeps its height over the ground, for example at a body in open water. */
+const LIFTED_M = 6
+/** A held place is seen no further off than this many times the distance of the focus, and no flatter than this. */
+const HELD_REACH = 3
+const HELD_COS = 0.1
+/** How exactly the tilt that a place is held with has to be the one that is drawn, radians. */
+const HELD_TILT = 1e-3
+
+/** A ground point and where it belongs in the picture, CSS pixels from the top left. */
+export interface Grip {
+  /** Unit direction from the planet centre. */
+  at: V3
+  x: number
+  y: number
+  /** Size of the picture. */
+  width: number
+  height: number
+}
 
 /** Looking straight down on the planet, leaning over towards the ground close up. */
 export const naturalTilt = (distance: number): number =>
@@ -21,7 +41,7 @@ export const naturalTilt = (distance: number): number =>
 export function focusHeight(t: Terrain, dir: V3, distance: number, lift: number): number {
   const ground = t.ground(dir)
   const far = smoothstep(Math.log(6), Math.log(60), Math.log(distance))
-  const near = 1 - smoothstep(Math.log(1), Math.log(6), Math.log(distance))
+  const near = 1 - smoothstep(Math.log(1), Math.log(LIFTED_M), Math.log(distance))
   return lerp(ground + lift * near, Math.max(ground, t.seaLevelM), far)
 }
 
@@ -36,15 +56,109 @@ export function carryHeading(from: V3, heading: number, to: V3): number {
   return Math.atan2(dot(flat, b.east), dot(flat, b.north))
 }
 
+/**
+ * `v` turned around the planet until the ground point `at`, `r` from the centre, shows at `x y`. Null
+ * where the point cannot stand there: past the limb, at the horizon, or level with the eye.
+ */
+function turnUnder(v: View, radiusM: number, hold: Grip, r: number, x: number, y: number): View | null {
+  const pose = poseOf(v, radiusM)
+  const ray = screenRay(pose, v.shift, x, y, hold.width, hold.height)
+  const b = dot(pose.eye, ray)
+  const c = dot(pose.eye, pose.eye) - r * r
+  const d = b * b - c
+  if (c <= 0 || b >= 0 || d <= 0) return null
+  const far = -b - Math.sqrt(d)
+  if (far * dot(ray, pose.forward) > HELD_REACH * v.distance) return null
+  const hit = scale(add(pose.eye, scale(ray, far)), 1 / r)
+  if (-dot(ray, hit) < HELD_COS) return null
+  // The whole camera turns with the ground, so its height, tilt and distance stay.
+  const q = qArc(hit, hold.at)
+  const { north, east } = compass(v.dir)
+  const ahead = qRotate(q, add(scale(north, Math.cos(v.heading)), scale(east, Math.sin(v.heading))))
+  const dir = unit(qRotate(q, v.dir))
+  const to = compass(dir)
+  return { ...v, dir, heading: Math.atan2(dot(ahead, to.east), dot(ahead, to.north)) }
+}
+
+/**
+ * The view `to` with its focus moved so that the place that is held shows where it belongs once the
+ * focus rides on the ground there and the ground has held the eye up. A place that cannot stand there
+ * comes towards the focus as far as it must.
+ */
+function holdPlace(t: Terrain, hold: Grip, to: View, lift: number): View {
+  const { radiusM } = t
+  const r = radiusM + t.ground(hold.at)
+  const middle = [(0.5 + to.shift[0] / 2) * hold.width, (0.5 - to.shift[1] / 2) * hold.height]
+  const ride = (v: View): number => focusHeight(t, v.dir, v.distance, lift)
+  /** Held with a given tilt: the height at which the focus is on the ground where the camera then stands. */
+  const land = (tilt: number, x: number, y: number): View | null => {
+    const at = (height: number): View | null => turnUnder({ ...to, tilt, height }, radiusM, hold, r, x, y)
+    let low = focusHeight(t, hold.at, to.distance, lift)
+    let v = at(low)
+    if (!v) return null
+    // Too low by this much; higher up it is too high, so somewhere between the two it fits.
+    const short = ride(v) - low
+    let step = short
+    let high = low + step
+    for (let i = 0; Math.abs(step) > 1e-6 * to.distance; i++) {
+      v = at(high)
+      if (!v || i > 24) return null
+      if ((ride(v) - high) * short <= 0) break
+      low = high
+      step *= 2
+      high += step
+    }
+    for (let i = 0; i < 40 && Math.abs(high - low) > 1e-6 * to.distance; i++) {
+      const mid = (low + high) / 2
+      v = at(mid)
+      if (!v) return null
+      if ((ride(v) - mid) * short > 0) low = mid
+      else high = mid
+    }
+    return v && { ...v, height: ride(v) }
+  }
+  const held = (share: number): View | null => {
+    const x = lerp(middle[0], hold.x, share)
+    const y = lerp(middle[1], hold.y, share)
+    // The ground may hold the eye up, which leans the camera back: find the tilt that brings itself about.
+    let low = 0
+    let high = to.tilt
+    let tilt = high
+    for (let i = 0; i < 12; i++) {
+      const v = land(tilt, x, y)
+      const drawn = v ? clearGround({ ...v, tilt: to.tilt }, radiusM, (d) => t.ground(d)).tilt : 0
+      if (v && Math.abs(drawn - tilt) < HELD_TILT) return { ...v, tilt: to.tilt }
+      if (drawn < tilt) high = tilt
+      else low = tilt
+      tilt = drawn > low && drawn < high && i < 3 ? drawn : (low + high) / 2
+    }
+    return null
+  }
+  const whole = held(1)
+  if (whole) return whole
+  let best: View = { ...to, dir: hold.at, heading: carryHeading(to.dir, to.heading, hold.at), height: focusHeight(t, hold.at, to.distance, lift) }
+  let near = 0
+  let far = 1
+  for (let i = 0; i < 5; i++) {
+    const mid = (near + far) / 2
+    const v = held(mid)
+    if (v) [near, best] = [mid, v]
+    else far = mid
+  }
+  return best
+}
+
 export class Navigator {
   /** The view as drawn, after the ground has held the eye up. Picking and labels must use this one. */
   view: View
   /** How often a hand has moved the view. */
   touches = 0
+  /** What the last zoom held, until the view is moved in another way. */
+  grip: Grip | null = null
   private goal: View
   /** On its way to `goal`, before the ground is taken into account. */
   private free: View
-  private lift = 0.01
+  private lift = 0
   /** Tilt added by hand or by a flight on top of `naturalTilt`. */
   private lean = 0
   private flight: { path: Flight; start: number } | null = null
@@ -84,12 +198,21 @@ export class Navigator {
 
   private adopt(v: View): void {
     this.lean = v.tilt - naturalTilt(v.distance)
-    this.lift = v.height - this.terrain.ground(v.dir)
+    this.keepLift(v)
+  }
+
+  /**
+   * Height of the focus over the ground it rides on. From afar it rides by itself, and what a view from
+   * there has for a height, such as sea level over a continent, says nothing about how it should land.
+   */
+  private keepLift(v: View): void {
+    this.lift = v.distance < LIFTED_M ? v.height - focusHeight(this.terrain, v.dir, v.distance, 0) : 0
   }
 
   /** Fly to `to`. With `target`, the focus then stays on that moving planet-centred point. */
   flyTo(to: View, now: number, target: (() => V3 | null) | null = null): void {
     this.flight = { path: new Flight(this.view, { ...to }, this.terrain.radiusM), start: now }
+    this.grip = null
     this.goal = { ...to }
     this.target = target
     this.adopt(to)
@@ -98,6 +221,7 @@ export class Navigator {
   /** Be there at once. */
   jumpTo(to: View, target: (() => V3 | null) | null = null): void {
     this.flight = null
+    this.grip = null
     this.view = to
     this.free = to
     this.goal = { ...to }
@@ -109,7 +233,7 @@ export class Navigator {
   release(): void {
     if (!this.target) return
     this.target = null
-    this.lift = this.goal.height - this.terrain.ground(this.goal.dir)
+    this.keepLift(this.goal)
   }
 
   /** Shift the focus on screen, for example to make room for a panel. */
@@ -120,6 +244,7 @@ export class Navigator {
 
   private takeOver(): void {
     this.touches++
+    this.grip = null
     if (!this.flight) return
     this.flight = null
     this.goal = { ...this.view, shift: this.goal.shift }
@@ -157,17 +282,15 @@ export class Navigator {
     this.lean = clamp(from + dTilt, 0, top) - natural
   }
 
-  /** Multiply the distance by `factor`, holding the ground point `at` in place when given. */
-  zoom(factor: number, at: V3 | null): void {
+  /** Multiply the distance by `factor`, holding a ground point at its place in the picture when given. */
+  zoom(factor: number, hold: Grip | null): void {
     this.takeOver()
     const g = this.goal
-    const distance = clamp(g.distance * factor, MIN_DISTANCE, MAX_DISTANCE)
-    if (at && !this.target) {
-      const dir = slerpDir(g.dir, at, 1 - distance / g.distance)
-      g.heading = carryHeading(g.dir, g.heading, dir)
-      g.dir = dir
-    }
-    g.distance = distance
+    g.distance = clamp(g.distance * factor, MIN_DISTANCE, MAX_DISTANCE)
+    g.tilt = clamp(naturalTilt(g.distance) + this.lean, 0, MAX_TILT)
+    if (!hold || this.target) return
+    this.grip = hold
+    Object.assign(g, holdPlace(this.terrain, hold, g, this.lift))
   }
 
   /** Advance to `now` (milliseconds) and return the view to draw. */

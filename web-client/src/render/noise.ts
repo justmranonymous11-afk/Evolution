@@ -120,7 +120,7 @@ function cellWalls(period: number, seed: number): Float32Array {
 let shared: Uint8Array<ArrayBuffer> | null = null
 
 /** The four channels, interleaved, `x` running fastest. */
-function noiseData(): Uint8Array<ArrayBuffer> {
+export function noiseData(): Uint8Array<ArrayBuffer> {
   if (shared) return shared
   const channels = [
     equalize(fractal([[4, 1], [8, 0.55], [16, 0.3]], 1)),
@@ -131,6 +131,11 @@ function noiseData(): Uint8Array<ArrayBuffer> {
   const data = new Uint8Array(N ** 3 * 4)
   channels.forEach((c, k) => c.forEach((v, i) => { data[4 * i + k] = Math.round(v * 255) }))
   return (shared = data)
+}
+
+/** Take the noise made in another thread instead of making it again. */
+export function shareNoise(data: Uint8Array<ArrayBuffer>): void {
+  shared = data
 }
 
 /** What the finest level of the texture returns at `x y z` with one repeat every `tile`. */

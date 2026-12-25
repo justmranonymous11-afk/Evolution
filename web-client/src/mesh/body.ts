@@ -10,11 +10,13 @@ export interface BodyMesh {
   bones: Uint8Array
   /** Their weights, summing to 255. */
   weights: Uint8Array
+  /** Direction along the limb towards its parent node, `x y z 0`; short where limbs meet. */
+  limbs: Int8Array
   indices: Uint32Array
 }
 
 export const bytesOf = (m: BodyMesh): number =>
-  m.positions.byteLength + m.normals.byteLength + m.bones.byteLength + m.weights.byteLength + m.indices.byteLength
+  m.positions.byteLength + m.normals.byteLength + m.bones.byteLength + m.weights.byteLength + m.limbs.byteLength + m.indices.byteLength
 
 export function buildBody(g: BodyGraph, res: number): BodyMesh {
   const grid = tightGrid(g, res)
@@ -26,6 +28,7 @@ export function buildBody(g: BodyGraph, res: number): BodyMesh {
     normals: new Int8Array(4 * count),
     bones: new Uint8Array(4 * count),
     weights: new Uint8Array(4 * count),
+    limbs: new Int8Array(4 * count),
     indices: hull.triangles,
   }
   const e = 0.35 * grid.h
@@ -65,12 +68,20 @@ export function buildBody(g: BodyGraph, res: number): BodyMesh {
       closest = Math.min(closest, near[i])
     }
     share.fill(0)
+    const limb = [0, 0, 0]
+    let total = 0
     for (let i = 0; i < n; i++) {
       const w = Math.exp(-(near[i] - closest) / 0.22)
+      const a = 4 * g.parents[i]
+      const b = 4 * i
+      const way = Math.hypot(g.nodes[a] - g.nodes[b], g.nodes[a + 1] - g.nodes[b + 1], g.nodes[a + 2] - g.nodes[b + 2])
+      if (way > 1e-9) for (let d = 0; d < 3; d++) limb[d] += (w * (g.nodes[a + d] - g.nodes[b + d])) / way
+      total += w
       share[i] += w * along[i]
       share[g.parents[i]] += w * (1 - along[i])
     }
     writeTop4(share, mesh, 4 * v)
+    for (let d = 0; d < 3; d++) mesh.limbs[4 * v + d] = Math.round((127 * limb[d]) / total)
   }
   return mesh
 }

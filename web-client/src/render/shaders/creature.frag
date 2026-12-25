@@ -5,6 +5,7 @@ in vec3 vRest;
 in vec3 vRestNormal;
 in vec3 vRestEye;
 in vec3 vRestSun;
+in vec3 vLimb;    // along the limb towards the rest of the body
 in vec3 vNormal;
 in vec3 vRel;
 in vec4 vTissueA; // photosynthetic, chemosynthetic, gut, muscle
@@ -140,28 +141,32 @@ void main() {
   }
   color *= 1.0 + 0.9 * pow(sat(dot(-v, l.dir)), 3.0) * (1.0 - nv); // forward scattering at thin edges
 
-  // What lies behind, bent a little by the body.
+  // What lies behind, bent a little by the body. Looking down a limb from its tip, that is more of the
+  // same body and not the bed.
   vec2 bend = vec2(dot(n, uRight.xyz), dot(n, uUp.xyz)) * radius / px * 0.5;
-  color += textureLod(uBehind, (gl_FragCoord.xy - bend) / uDepth.zw, 0.0).rgb * pass;
+  vec3 flesh = color / max(1.0 - pass, vec3(0.05)) * exp(-0.35 - 2.0 * photo * uAbsorb);
+  color += mix(flesh, textureLod(uBehind, (gl_FragCoord.xy - bend) / uDepth.zw, 0.0).rgb,
+    1.0 - smoothstep(0.35, 0.80, dot(-re, vLimb))) * pass;
 
-  // Wet surface. Soft tissue nearly matches the index of water; cuticle and mineral do not.
+  // Wet surface. Soft tissue nearly matches the index of water; cuticle and mineral do not. Mineral
+  // grains under the skin show only as glitter inside the highlights, where they mirror the light.
   float armour = sat(vState.y * 1.6 + vTissueB.w * 1.8);
   float f0 = mix(0.006, 0.040, armour);
   float rough = mix(0.36, 0.20, armour);
   float a2 = sq(rough * rough);
+  float spicule = fine > 0.5 ? smoothstep(0.55, 0.95, texture(uNoise, vRest / 0.0068 + 0.31).g) * near : 0.3;
+  float glitter = 1.0 + 3.0 * sat(3.0 * vState.y) * (spicule - 0.3 * near);
   for (int k = 0; k < 2; k++) {
     vec3 dirL = k == 0 ? l.dir : toLamp;
     vec3 power = k == 0 ? l.beam * sun : lamp;
     vec3 hv = normalize(dirL + v);
     float d = a2 / (PI * sq(sq(sat(dot(n, hv))) * (a2 - 1.0) + 1.0));
     float f = f0 + (1.0 - f0) * pow(1.0 - sat(dot(hv, v)), 5.0);
-    color += power * sat(dot(n, dirL)) * d * f * 0.25 / max(sq(nv * 0.7 + 0.3), 0.05);
+    color += power * sat(dot(n, dirL)) * d * f * glitter * 0.25 / max(sq(nv * 0.7 + 0.3), 0.05);
   }
   color += around / PI * (f0 + (0.30 - f0) * pow(1.0 - nv, 4.0)) * (0.4 + 0.6 * sky);
-
-  // Mineral grains catch the light where the streamed mineral fraction is high.
-  float spicule = fine > 0.5 ? smoothstep(0.96 - 0.5 * vState.y, 1.0, texture(uNoise, vRest / 0.0068 + 0.31).g) * near * 0.7 : 0.5 * vState.y;
-  color += vec3(0.95, 0.97, 1.0) * (beam * sat(dot(n, l.dir) * 0.7 + 0.3) + around) / PI * spicule * sat(3.0 * vState.y);
+  // Mineral also pales the skin above it.
+  color += vec3(0.95, 0.97, 1.0) * (beam * sat(dot(n, l.dir) * 0.7 + 0.3) + around) / PI * 0.05 * sat(3.0 * vState.y);
 
   // Light the body makes itself: streamed bioluminescence, and wound depolarisation of the
   // streamed membrane voltage (rest is about -0.7).

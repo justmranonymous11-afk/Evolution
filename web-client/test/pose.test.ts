@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { add, cross, dot, type Q4, qRotate, qUnit, scale, type V3 } from '../src/geo/vec'
 import { buildBody } from '../src/mesh/body'
-import { fitRotation, writePose } from '../src/mesh/pose'
+import { fitRotation, grownFrom, writePose } from '../src/mesh/pose'
 
 const rest = [0, 0, 0, 0.005, 0.012, 0, 0.003, 0.004, -0.006, 0.01, 0.003, 0.004, 0.018, 0.013, 0.011, 0.0035]
 const parents = Uint8Array.of(0, 0, 0, 1)
@@ -41,6 +41,19 @@ describe('pose', () => {
       expect(Math.hypot(...q)).toBeCloseTo(1, 5)
     }
   })
+
+  it('poses the mesh of a body from before it grew on the nodes it still has', () => {
+    const now = [...move(qUnit([0.1, 0.2, 0.9, 0.3]), [0.3, -0.1, 0.02]), 0.4, 0.4, 0.4, 0.002]
+    expect(grownFrom(parents, Uint8Array.of(...parents, 3))).toBe(true)
+    expect(grownFrom(parents, Uint8Array.of(0, 0, 1, 1, 3))).toBe(false)
+    expect(grownFrom(parents, parents.subarray(0, 3))).toBe(false)
+    const out = new Float32Array(4 * 8)
+    writePose(rest, now, parents, out, 0, 8)
+    for (let i = 0; i < 4; i++) {
+      const p = posed(out, 8 * i, rest.slice(4 * i, 4 * i + 3) as V3)
+      for (let d = 0; d < 3; d++) expect(p[d]).toBeCloseTo(now[4 * i + d], 7)
+    }
+  })
 })
 
 describe('body mesh', () => {
@@ -64,6 +77,20 @@ describe('body mesh', () => {
     for (let v = 0; v < count; v++) {
       expect(m.weights.subarray(4 * v, 4 * v + 4).reduce((a, b) => a + b, 0)).toBe(255)
       for (const b of m.bones.subarray(4 * v, 4 * v + 4)) expect(b).toBeLessThan(4)
+      expect(Math.hypot(...m.limbs.subarray(4 * v, 4 * v + 3))).toBeLessThan(128)
     }
+  })
+
+  it('knows at the tip of a limb which way the rest of the body lies', () => {
+    let tips = 0
+    for (let v = 0; v < count; v++) {
+      const i = m.bones[4 * v]
+      if (parents.includes(i) || m.weights[4 * v] < 254) continue
+      const [a, b] = [parents[i], i].map((k) => rest.slice(4 * k, 4 * k + 3) as unknown as V3)
+      const way: V3 = [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+      expect(dot(m.limbs.slice(4 * v, 4 * v + 3) as unknown as V3, way) / Math.hypot(...way) / 127).toBeGreaterThan(0.95)
+      tips++
+    }
+    expect(tips).toBeGreaterThan(20)
   })
 })

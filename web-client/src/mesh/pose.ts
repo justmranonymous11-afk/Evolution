@@ -53,6 +53,11 @@ export function fitRotation(rest: ArrayLike<number>, now: ArrayLike<number>): Q4
   return qUnit([best[1], best[2], best[3], best[0]])
 }
 
+/** Whether a body is an earlier one with nodes added at its end, so that a mesh of the earlier one still fits. */
+export function grownFrom(earlier: Uint8Array, now: Uint8Array): boolean {
+  return earlier.length <= now.length && earlier.every((p, i) => p === now[i])
+}
+
 /** Writes a unit dual quaternion (`x y z w`, dual `x y z w`) per node, `stride` floats apart. */
 export function writePose(
   rest: ArrayLike<number>, now: ArrayLike<number>, parents: Uint8Array, out: Float32Array, offset: number, stride: number,

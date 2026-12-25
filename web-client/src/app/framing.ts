@@ -1,5 +1,5 @@
 /** Chooses views from live data: which side of the planet, which patch of bed, which angle on a body. */
-import { TAN_HALF_FOV, type View } from '../camera/view'
+import { poseOf, TAN_HALF_FOV, toScreen, type View } from '../camera/view'
 import { type CellCensus, PATCH_M, planKey } from '../net/census'
 import { cellGrid } from '../geo/icosphere'
 import type { Surface } from '../geo/surface'
@@ -24,21 +24,13 @@ function about(k: V3, v: V3, angle: number): V3 {
   return add(add(scale(v, c), scale(cross(k, v), Math.sin(angle))), scale(k, dot(k, v) * (1 - c)))
 }
 
-/** Relief is tall for so small a planet. How far cells stand out past the limb seen from `dir`, metres. */
-function limbRelief(elevationM: ArrayLike<number>, dir: V3, radiusM: number): number {
-  const { body } = cellGrid()
-  let most = 0
-  for (let i = 0; i < body.length; i++) {
-    const facing = dot(body[i].up, dir)
-    if (Math.abs(facing) > 0.5 || elevationM[i] < 2) continue
-    most = Math.max(most, (radiusM + elevationM[i]) * Math.sqrt(1 - facing * facing) - radiusM)
-  }
-  return most
-}
+/** Cells this high above the sea stand out as peaks, metres. */
+const PEAK_M = 5
 
 /**
- * The lit side, a little off noon so relief has shadows, turned to whichever side shows the most
- * coast and the most living carbon, with the highest peaks off the limb where one can avoid it.
+ * The lit side, well off noon so relief has shadows and night begins at one edge, turned to whichever
+ * side shows the most coast, living carbon and weather. Relief is tall for so small a planet, so tall
+ * peaks seen from the side count against it. Open sea where the star is mirrored counts for it.
  */
 export function daySide(planet: PlanetState, subsolar: V3, radiusM: number): View {
   const { body } = cellGrid()
@@ -46,32 +38,93 @@ export function daySide(planet: PlanetState, subsolar: V3, radiusM: number): Vie
   const side = unit(Math.abs(subsolar[2]) < 0.9 ? cross(subsolar, [0, 0, 1]) : cross(subsolar, [1, 0, 0]))
   let best = subsolar
   let top = -Infinity
-  for (const lean of [0.30, 0.46, 0.62, 0.78]) {
-    for (let k = 0; k < 18; k++) {
-      const dir = about(subsolar, about(side, subsolar, lean), (k * Math.PI) / 9)
-      let score = -0.6 * Math.abs(dir[2]) - 0.12 * Math.max(0, limbRelief(f.elevationM, dir, radiusM) - 2)
+  for (const lean of [0.46, 0.62, 0.78]) {
+    for (let k = 0; k < 24; k++) {
+      const dir = about(subsolar, about(side, subsolar, lean), (k * Math.PI) / 12)
+      const mirror = unit(add(dir, subsolar))
+      let score = -0.5 * Math.abs(dir[2])
+      let teeth = 0
+      let past = 0
+      let bright = 0
+      let near = 0
       for (let i = 0; i < body.length; i++) {
         const facing = dot(body[i].up, dir)
+        const above = f.elevationM[i] - planet.seaLevelM
+        if (above > PEAK_M && facing > -0.5) {
+          // Height of the peak as it shows in the picture, and how far it stands out past the limb.
+          const across = Math.sqrt(1 - facing * facing)
+          teeth += above * across
+          past = Math.max(past, (radiusM + above) * across - radiusM)
+        }
+        if (dot(body[i].up, mirror) > 0.985) {
+          near++
+          if (above < 0) bright += Math.exp(-1.2 * f.cloudTau[i])
+        }
         if (facing < 0.35) continue
-        const coast = Math.exp(-(((f.elevationM[i] - planet.seaLevelM) / 1.5) ** 2))
-        score += (facing * (coast + Math.min(1, f.biomass[i] / 600))) / 300
+        const coast = Math.exp(-((above / 1.5) ** 2))
+        const lit = dot(body[i].up, subsolar) > 0.1 ? 1 : 0.2
+        score += (facing * lit * (coast + Math.min(1, f.biomass[i] / 600) + 0.6 * Math.min(1, f.cloudTau[i]))) / 300
       }
+      score += 0.5 * (bright / Math.max(near, 1)) - 0.0026 * teeth - 0.03 * Math.max(0, past - 2)
       if (score > top) {
         top = score
         best = dir
       }
     }
   }
-  return { dir: best, height: 0, distance: 340, heading: 0, tilt: 0, shift: [0, 0.05] }
+  // Turned so that mountains near the edge stand up, not hang down, with the light from above.
+  let ahead = scale(sub(subsolar, scale(best, dot(subsolar, best))), 1.2)
+  for (let i = 0; i < body.length; i++) {
+    const above = f.elevationM[i] - planet.seaLevelM
+    const facing = dot(body[i].up, best)
+    if (above > PEAK_M && facing > -0.25) ahead = add(ahead, scale(sub(body[i].up, scale(best, facing)), (above * (1 - Math.abs(facing))) / 220))
+  }
+  return { dir: best, height: 0, distance: 340, heading: headingOf(best, ahead), tilt: 0, shift: [0, 0.05] }
 }
 
-/** Low over the edge of night, looking along the limb with day ahead. */
-export function terminator(subsolar: V3): View {
+/**
+ * Low over the edge of night, looking along the limb with day ahead: from the part of that edge with
+ * coast and the mirrored star in the last light, glowing lava in the dark, and no peak standing
+ * before the eye.
+ */
+export function terminator(planet: PlanetState, lavaFlux: Float32Array, subsolar: V3, radiusM: number, aspect: number): View {
+  const { body } = cellGrid()
+  const f = planet.fields
   const pole: V3 = Math.abs(subsolar[2]) < 0.8 ? [0, 0, 1] : [0, 1, 0]
   const along = unit(cross(pole, subsolar))
-  const dir = unit(add(scale(subsolar, 0.10), add(scale(along, 0.94), scale(pole, 0.22))))
-  const heading = headingOf(dir, subsolar) + 0.30
-  return { dir, height: 0, distance: 150, heading, tilt: 0.96, shift: [0, -0.16] }
+  let best: View | null = null
+  let top = -Infinity
+  for (let k = 0; k < 36; k++) {
+    const dir = unit(add(scale(subsolar, 0.10), about(subsolar, along, (k * Math.PI) / 18)))
+    for (const turned of [-0.30, 0.30]) {
+      const view: View = { dir, height: 0, distance: 150, heading: headingOf(dir, subsolar) + turned, tilt: 0.96, shift: [0, -0.16] }
+      const pose = poseOf(view, radiusM)
+      const high = length(pose.eye)
+      const zenith = scale(pose.eye, 1 / high)
+      let score = 0
+      for (let i = 0; i < body.length; i++) {
+        const { up } = body[i]
+        const above = f.elevationM[i] - planet.seaLevelM
+        if (dot(up, zenith) < radiusM / high) continue
+        const s = toScreen(pose, view.shift, scale(up, radiusM + Math.max(above, 0)), aspect, 1)
+        if (s.depth <= 0 || s.x < 0 || s.x > aspect || s.y < 0 || s.y > 1) continue
+        const mu = dot(up, subsolar)
+        const lit = Math.exp(-(((mu - 0.12) / 0.16) ** 2))
+        // Sheets of sea ice stream a high albedo; they are plain, so their shores do not count.
+        const open = f.albedo[i] < 0.3 ? 1 : 0
+        score += lit * open * Math.exp(-((above / 1.5) ** 2)) + 0.3 * lit * Math.min(1, f.cloudTau[i])
+        const glint = dot(up, unit(add(subsolar, unit(sub(pose.eye, scale(up, radiusM))))))
+        if (above < 0 && glint > 0.96) score += 1.5 * open * Math.exp(-1.2 * f.cloudTau[i])
+        if (mu < 0.05 && above > -1) score += 1.5 * Math.min(1, 20 * lavaFlux[i])
+        if (above > PEAK_M) score -= (0.6 * above) / PEAK_M * (70 / s.depth) ** 2
+      }
+      if (score > top) {
+        top = score
+        best = view
+      }
+    }
+  }
+  return best as View
 }
 
 /** A place on the ground seen from a moderate height, for clicks far from any life. */

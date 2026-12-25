@@ -56,7 +56,7 @@ describe('close-up of a body', () => {
 
 describe('view of the day side', () => {
   const planet = (elevationM: Float64Array): PlanetState => ({
-    seaLevelM: 0, fields: { elevationM, biomass: new Float32Array(CELLS) },
+    seaLevelM: 0, fields: { elevationM, biomass: new Float32Array(CELLS), cloudTau: new Float32Array(CELLS).fill(0.3) },
   }) as PlanetState
 
   it('turns away from peaks that would stand out past the limb', () => {

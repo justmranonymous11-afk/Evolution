@@ -8,6 +8,7 @@ import { mkdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
+import { LAND } from './land.mjs'
 
 const { chromium } = createRequire(import.meta.url)('playwright')
 
@@ -22,6 +23,8 @@ const { values } = parseArgs({
   },
 })
 const [width, height] = values.size.split('x').map(Number)
+/** A software rasteriser takes seconds for a full frame, so loading and settling happen on a small one. */
+const SMALL = { width: Math.round(width / 5), height: Math.round(height / 5) }
 const timeout = Number(values.timeout) * 1000
 const only = values.only ? values.only.split(',') : null
 const out = resolve(values.out)
@@ -35,7 +38,7 @@ const DRIVER_NOTE = /GL Driver Message .*Performance.*GPU stall due to ReadPixel
 const browser = await chromium.launch({
   args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'],
 })
-const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 })
+const page = await browser.newPage({ viewport: SMALL, deviceScaleFactor: 1 })
 page.setDefaultTimeout(timeout)
 page.on('console', (m) => {
   const text = m.text()
@@ -56,11 +59,20 @@ const settle = () => page.waitForFunction(
   () => window.observatory?.settled && window.observatory.census, null, { polling: 250 })
 const run = (code, arg) => page.evaluate(`(async (arg) => { const app = window.observatory; ${code} })(${JSON.stringify(arg ?? null)})`)
 
+/** Change the size of the page and wait for the first picture in it. */
+const resize = async (size) => {
+  await page.setViewportSize(size)
+  await page.waitForFunction((w) => document.getElementById('scene').width === w, size.width, { polling: 250 })
+}
+
 /** Do `code`, wait for the picture to come to rest, then `before`, then take it. */
 async function shot(name, code, arg, before = '') {
   if (only && !only.includes(name)) return
+  await resize(SMALL)
   await run(code, arg)
   await page.waitForTimeout(300)
+  await settle()
+  await resize({ width, height })
   await settle()
   if (before) await run(before)
   await page.waitForTimeout(300)
@@ -81,6 +93,15 @@ try {
 
   await shot('planet', `app.go('planet', true)`)
   await shot('limb', `app.go('terminator', true)`)
+  // Where a click on land leads, from the overview.
+  if (!only || only.includes('land')) {
+    await resize(SMALL)
+    await run(`app.go('planet', true)`)
+    await page.waitForTimeout(300)
+    await settle()
+    if (await run(LAND)) await shot('land', `const p = (() => { ${LAND} })(); app.click(p.x, p.y)`)
+    else console.log('note: no land without organisms in sight, no picture of it')
+  }
   const beds = await run('return app.bedScenes.map((s) => ({ cell: s.cell, creatures: s.creatures.length }))')
   if (beds.length === 0) problems.push('no populated sea bed in the streamed world')
   else {

@@ -40,6 +40,12 @@ ul { list-style: none; }
     linear-gradient(to right, rgb(2 6 9 / 0.62), rgb(2 6 9 / 0.44) 200px, transparent 340px),
     linear-gradient(to top, rgb(2 6 9 / 0.55), transparent 130px);
 }
+/* Among organisms the list is folded, so only the corner needs shade. */
+#hud.near::before {
+  background:
+    radial-gradient(ellipse 400px 300px at 0 0, rgb(2 6 9 / 0.66), rgb(2 6 9 / 0.40) 55%, transparent),
+    linear-gradient(to top, rgb(2 6 9 / 0.55), transparent 130px);
+}
 .bare #hud, .bare #marks { display: none; }
 
 .masthead { position: absolute; top: var(--edge); left: var(--edge); width: 216px; }
@@ -58,7 +64,12 @@ h2 { font-size: 12px; font-weight: 500; color: var(--quiet); }
 .masthead .readings { margin-top: 16px; }
 
 #places { margin-top: 24px; }
-#place-list { margin-top: 4px; border-top: 1px solid var(--faint); }
+#fold-places { display: flex; align-items: center; gap: 7px; }
+#fold-places::before { content: ""; border: 4px solid transparent; border-left: 5px solid var(--quiet); border-right: 0; transition: transform 0.2s; }
+#fold-places[aria-expanded="true"]::before { transform: rotate(90deg); }
+#fold-places:hover { color: var(--text); }
+#place-list { margin-top: 4px; border-top: 1px solid var(--faint); max-height: 60vh; overflow: hidden; transition: max-height 0.3s, opacity 0.2s, visibility 0.3s; }
+#place-list.folded { max-height: 0; opacity: 0; visibility: hidden; }
 #place-list button { display: grid; width: 100%; text-align: left; padding: 6px 0; border-bottom: 1px solid var(--faint); }
 #place-list b { font-weight: 500; }
 #place-list span { color: var(--quiet); font-size: 12px; }
@@ -141,4 +152,5 @@ h2 { font-size: 12px; font-weight: 500; color: var(--quiet); }
   #places { display: none; }
   #card { width: min(308px, calc(100% - 2 * var(--edge))); top: auto; bottom: 90px; max-height: 46%; }
 }
+@media (prefers-reduced-motion: reduce) { #place-list, #fold-places::before { transition: none; } }
 @media (prefers-reduced-transparency: reduce) { #card { background: var(--ink); backdrop-filter: none; } }

@@ -1,9 +1,9 @@
 /** Organisms near the focus: which to draw, their meshes, poses and per-node state. */
 import { cellGrid } from '../geo/icosphere'
-import { add, clamp, dot, scale, sub, type V3 } from '../geo/vec'
+import { add, clamp, dot, scale, sub, unit, type V3 } from '../geo/vec'
 import { type BodyMesh, bytesOf } from '../mesh/body'
 import { MeshFactory, type MeshOrder } from '../mesh/factory'
-import { writePose } from '../mesh/pose'
+import { grownFrom, writePose } from '../mesh/pose'
 import { TISSUE_COUNT, type Creature, type LifeState } from '../model/types'
 import type { Span } from '../model/timeline'
 import { cellVector, nodesAt, placeBody, type PlacedBody, type WorldModel } from '../model/world'
@@ -22,6 +22,8 @@ const RANGE_M = 16
 const RESOLUTIONS = [15, 24, 40, 64]
 const LEVEL_PIXELS = [0, 22, 80, 230]
 const MAX_CONTACTS = 4096
+/** Fits no body. */
+const NO_BODY = Uint8Array.of(255)
 const TISSUE_TABLE = Float32Array.from(TISSUE_COLORS.flat())
 
 interface GpuMesh {
@@ -30,14 +32,17 @@ interface GpuMesh {
   indexCount: number
   vertexCount: number
   bytes: number
-  /** Rest nodes the mesh was built from, `x y z r` relative to node 0. */
+  /** Rest nodes the mesh was built from, `x y z r` relative to node 0, and their parents. */
   rest: Float32Array
+  parents: Uint8Array
   used: number
 }
 
 /** A creature as placed in the current picture. */
 export interface Placed extends PlacedBody {
   creature: Creature
+  /** How far the illustrative terrain has moved the body with the ground under it, metres. */
+  rise: number
   /** Projected diameter, device pixels. */
   pixels: number
   row: number
@@ -74,6 +79,8 @@ export class Creatures {
   private readonly gl: GL
   private readonly factory: MeshFactory
   private readonly meshes = new Map<string, GpuMesh>()
+  /** Mesh each body wore in the last picture. */
+  private worn = new Map<bigint, string>()
   private readonly table: WebGLTexture
   private readonly rows = new Float32Array(ROWS * ROW_FLOATS)
   private readonly contactArray: WebGLVertexArrayObject
@@ -136,12 +143,16 @@ export class Creatures {
     buffers.push(buffer(gl, gl.ARRAY_BUFFER, mesh.weights as Uint8Array<ArrayBuffer>))
     gl.enableVertexAttribArray(3)
     gl.vertexAttribPointer(3, 4, gl.UNSIGNED_BYTE, true, 0, 0)
+    buffers.push(buffer(gl, gl.ARRAY_BUFFER, mesh.limbs as Int8Array<ArrayBuffer>))
+    gl.enableVertexAttribArray(4)
+    gl.vertexAttribPointer(4, 3, gl.BYTE, true, 4, 0)
     buffers.push(buffer(gl, gl.ELEMENT_ARRAY_BUFFER, mesh.indices as Uint32Array<ArrayBuffer>))
     gl.bindVertexArray(null)
     const bytes = bytesOf(mesh)
     this.meshes.set(order.key, {
       array, buffers, bytes,
       rest: Float32Array.from(order.graph.nodes),
+      parents: order.graph.parents,
       indexCount: mesh.indices.length,
       vertexCount: mesh.positions.length / 3,
       used: this.frame,
@@ -163,7 +174,11 @@ export class Creatures {
     }
   }
 
-  update(world: WorldModel, span: Span<LifeState> | null, focus: V3, eye: V3, forward: V3, pixelsPerRadian: number, seaLevelM: number): void {
+  /** `rise`: how much higher than the streamed ground the ground is drawn in a direction. */
+  update(
+    world: WorldModel, span: Span<LifeState> | null, focus: V3, eye: V3, forward: V3, pixelsPerRadian: number, seaLevelM: number,
+    rise: (dir: V3) => number,
+  ): void {
     this.frame++
     this.arrived = false
     this.complete = false
@@ -181,11 +196,15 @@ export class Creatures {
       const now = nodesAt(span.from.creatures.get(id), span.to.creatures.get(id), span.t)
       if (!now || now.length !== c.nodes.length) continue
       const body = placeBody(surface, c.cell, now, seaLevelM)
+      const up = unit(body.centre)
+      const risen = rise(up)
+      body.centre = add(body.centre, scale(up, risen))
+      body.root = add(body.root, scale(up, risen))
       const { centre, radius } = body
       const depth = dot(sub(centre, eye), forward)
       const pixels = depth > -radius ? (2 * radius * pixelsPerRadian) / Math.max(depth, radius) : 0
       if (pixels < 1) continue
-      this.placed.push({ creature: c, ...body, pixels, row: 0, mesh: null })
+      this.placed.push({ creature: c, ...body, rise: risen, pixels, row: 0, mesh: null })
     }
     this.placed.sort((a, b) => b.pixels - a.pixels)
     this.placed.length = Math.min(this.placed.length, ROWS)
@@ -196,33 +215,40 @@ export class Creatures {
 
   private chooseMeshes(): void {
     const orders: MeshOrder[] = []
+    const worn = new Map<bigint, string>()
     this.largestVertexCount = 0
     this.complete = true
     for (const p of this.placed) {
+      const { id, parents, webs } = p.creature
       const shape = shapeKey(p.creature, p.nodes)
       const level = LEVEL_PIXELS.findLastIndex((least) => p.pixels >= least)
-      for (const l of [level, level - 1, level + 1, level - 2, level + 2, level - 3, level + 3]) {
-        const m = this.meshes.get(`${shape}@${l}`)
-        if (m) {
-          m.used = this.frame
-          p.mesh = m
-          break
-        }
-      }
       const key = `${shape}@${level}`
+      let found = [level, level - 1, level + 1, level - 2, level + 2, level - 3, level + 3]
+        .map((l) => `${shape}@${l}`).find((k) => this.meshes.has(k))
+      const fits = found !== undefined
+      // Bodies grow many at a time. Until its new mesh is built a body keeps the one it wore, posed by its nodes of now.
+      const before = this.worn.get(id)
+      if (!fits && before && grownFrom(this.meshes.get(before)?.parents ?? NO_BODY, parents)) found = before
+      const mesh = found ? this.meshes.get(found) : undefined
+      if (found && mesh) {
+        mesh.used = this.frame
+        p.mesh = mesh
+        worn.set(id, found)
+      }
       if (!this.meshes.has(key)) {
-        if (p.pixels >= LEVEL_PIXELS[p.mesh ? 2 : 1]) this.complete = false
+        if (p.pixels >= LEVEL_PIXELS[fits ? 2 : 1]) this.complete = false
         // Order a quick stand-in first when nothing can be drawn yet.
         const first = p.mesh === null && level > 1 ? `${shape}@1` : key
         orders.push({
           key: first,
-          graph: { nodes: Float64Array.from(p.nodes), parents: p.creature.parents, webs: p.creature.webs },
+          graph: { nodes: Float64Array.from(p.nodes), parents, webs },
           res: RESOLUTIONS[first === key ? level : 1],
-          priority: p.pixels * (p.mesh ? 0.3 : 1),
+          priority: p.pixels * (fits ? 0.3 : 1),
         })
       }
       if (p.mesh && this.largestVertexCount === 0) this.largestVertexCount = p.mesh.vertexCount
     }
+    this.worn = worn
     this.factory.want(orders)
   }
 
@@ -233,7 +259,7 @@ export class Creatures {
       p.row = row
       const at = row * ROW_FLOATS
       const c = p.creature
-      writePose(p.mesh.rest, p.nodes, c.parents, this.rows, at, NODE_TEXELS * 4)
+      writePose(p.mesh.rest, p.nodes, p.mesh.parents, this.rows, at, NODE_TEXELS * 4)
       for (let i = 0; i < c.parents.length; i++) {
         const o = at + i * NODE_TEXELS * 4
         this.rows.set(c.tissue.subarray(TISSUE_COUNT * i, TISSUE_COUNT * (i + 1)), o + 8)
@@ -255,7 +281,7 @@ export class Creatures {
       if (p.pixels < 8 || !p.mesh) continue
       const rootR = Math.hypot(...p.root)
       const bed = surface.bed(scale(p.root, 1 / rootR), p.creature.cell)
-      const rootHeight = rootR - surface.radiusM - bed.height
+      const rootHeight = rootR - surface.radiusM - bed.height - p.rise
       for (let i = 0; i < p.creature.parents.length; i++) {
         const r = p.nodes[4 * i + 3]
         const height = rootHeight + p.nodes[4 * i + 2]
