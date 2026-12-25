@@ -24,7 +24,7 @@
   --chart: #4a9be0;
   --chart-person: #c98f2b;
   --line: rgb(125 143 150 / 0.35);
-  --sheet: rgb(10 18 22 / 0.92);
+  --sheet: rgb(10 18 22 / 0.94);
   --shade: rgb(4 8 11 / 0.75);
   --edge: clamp(16px, 2vw, 32px);
   --sans: Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, "Helvetica Neue", Arial, sans-serif;

@@ -240,24 +240,39 @@ async function firstMinute() {
   check('the interface is up', (await seen()).words.includes('World'))
 }
 
+/** Only what a server without the new addresses says. With --out these are the pictures of the first minute. */
 async function withoutSources() {
   await fresh()
   await silent(...NEW_ADDRESSES)
-  await begin()
-  const start = await play(20_500, 250)
+  await begin(out ? `pixels=${COARSE}` : undefined)
+  const frames = []
+  /** Plays to the moment `ms` after `since` and takes a picture of it. */
+  const to = async (since, ms, name) => {
+    const left = since + ms - await run('return performance.now()')
+    frames.push(...await play(left, Math.min(250, Math.max(left / 8, 50))))
+    if (name) await shoot(name)
+  }
   const shown = await mark('shown')
-  const said = times(start, shown)
+  await to(shown, 1950, '1-first-sentence')
+  await to(shown, 2600, '2-button')
+  await to(shown, 20_500)
+  const said = times(frames, shown)
   check('without /api/status nobody says who placed the first cells', at(said, 'People wrote') === null)
   check('without /api/status the dormant are not counted', !said.some(([, s]) => s.includes('dormant')), said.find(([, s]) => s.startsWith('At tick'))?.[1] ?? 'no count')
-  await shoot('07-goes-on')
   await bodies()
   await page.keyboard.press('Enter')
+  const down = await mark('down')
+  for (const [ms, name] of [[2000, '3-coast'], [4600, '4-sea'], [6900, '5-below'], [10_000, '6-bed'], [12_400, '7-bodies']]) await to(down, ms, name)
   await play(16_000, 250, (f) => f.phase === 'beside')
   const arrived = await mark('arrived')
-  const told = times(await play(27_000, 250, (f) => f.phase === 'over'), arrived)
-  check('beside the body only what has a source is said', told.every(([, s]) => /^Organism |^It lives |^It has been alive /.test(s)), told.map(([, s]) => s).join(' | '))
+  frames.length = 0
+  await to(arrived, 3700, '8-arrival')
+  frames.push(...await play(27_000, 250, (f) => f.phase === 'over'))
+  const told = times(frames, arrived)
+  check('beside the body only what has a source is said', told.every(([, s]) => /^(Organism |It lives |It has been alive |The first one died on the way down|It is night here|It died at tick )/.test(s)), told.map(([, s]) => s).join(' | '))
   await play(2000, 250)
   check('and the controls come', (await seen()).words.includes('World'))
+  await shoot('9-page')
 
   await fresh()
   await silent('**/api/cells/*', ...NEW_ADDRESSES)
