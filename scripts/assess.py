@@ -1433,7 +1433,12 @@ def main(argv=None):
         raise MissingEvidence("no automated check of this exists yet")
 
     def shaders_checked():
-        names = ("every_shader_program_of_the_client_is_valid", "broken_shaders_are_refused", "wgsl_is_validated")
+        names = (
+            "every_shader_program_of_the_client_is_valid",
+            "a_fault_in_any_client_shader_is_found",
+            "broken_shaders_are_refused",
+            "wgsl_is_validated",
+        )
         if not all(any(n in line for line in tests) for n in names):
             raise MissingEvidence("tests.log is from before the shader check")
         return all(unit(n) for n in names)
