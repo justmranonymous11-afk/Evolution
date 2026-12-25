@@ -2,7 +2,7 @@
  * Ground finer than a cell, for views from afar. Illustrative, and grown from what is streamed: the
  * coast and the hills between two cells are roughened, the streamed rain runs down the streamed
  * elevation, and the rivers it forms cut valleys. What it adds is balanced to zero in every cell, so
- * a cell keeps its streamed mean elevation. Bodies and close-range ground never use it.
+ * a cell keeps its streamed mean elevation. It sinks away as one comes near (`ground.ts`).
  */
 import { cubeBetween, cubeDirections, cubeNeighbor } from '../geo/cube'
 import { CELLS, cellGrid, nearestCell } from '../geo/icosphere'

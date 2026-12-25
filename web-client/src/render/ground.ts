@@ -120,6 +120,11 @@ export class Ground {
     this.patchStale = false
   }
 
+  /** How much the terrain lifts the drawn ground in a direction, metres, at a given share of it. */
+  rise(dir: V3, share: number): number {
+    return this.terrain && share > 0 ? share * addedHeight(this.terrain, dir) : 0
+  }
+
   /** Take on new terrain. */
   raise(terrain: Terrain): void {
     this.terrain = terrain

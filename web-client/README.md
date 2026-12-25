@@ -84,9 +84,9 @@ Computed from those:
 - Light scattered in air, cloud and water uses fixed coefficients: clear air, coastal sea water in
   which one sees about 8 m far, and Lacis and Hansen's reflectance for the streamed cloud optical
   depth. The horizon under water, the fog before it and the light on the bed come from the same
-  absorption and scattering. One thing is set by eye: water close to the bed glows up to 38% less in
-  green and 45% less in blue and up to twice as much in red, of which it has very little, for the light a
-  bed takes up and the warmer light it gives back.
+  absorption and scattering. One thing is set by eye: water close to the bed glows up to 37% less in
+  green, 43% less in blue and 35% more in red, of which it has very little, for the light a bed takes up
+  and the warmer light it gives back.
 - The star sets softly over the width of the terminator, and high ground keeps some light of the sky
   after sunset. Both widths are set by eye.
 - Shadows of the relief on ground, sea and cloud are cast by the drawn ground.
@@ -108,7 +108,8 @@ Illustrative, there to give scale and depth, and not simulated:
 
 - grain, ripples and small relief of the ground, waves and light caustics
 - the land between two cell centres: the course of the coast, hills, and valleys cut by rivers, in shape
-  and colour alike. It stands in full from 28 m on, sinks back as one comes nearer, and is gone at 10 m.
+  and colour alike. It stands in full from 28 m on, sinks back as one comes nearer, and is gone at 10 m;
+  bodies near a coast are moved up or down with the ground under them.
   It is grown once from what is streamed: rain falls as streamed, runs down the streamed elevation to the
   sea, and the rivers it forms cut in by the stream power law, the coast frayed by noise beforehand. What this adds is balanced, so every cell keeps its streamed mean elevation: within
   0.12 m on the reference world. Within a cell the ground moves by more: the root mean square is 0.5 m in

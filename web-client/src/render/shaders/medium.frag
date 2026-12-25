@@ -148,7 +148,7 @@ vec3 cloudLayer(vec3 base, vec3 o, vec3 d, float t, float room, inout float pass
 }
 
 // Share of its glow that open water has left right at the bed. Set by eye.
-const vec3 NEAR_BED = vec3(2.0, 0.62, 0.55);
+const vec3 NEAR_BED = vec3(1.35, 0.63, 0.57);
 
 // Light along the ray `d` that meets a surface of radiance `color` at `hit`, or nothing at NONE.
 // meets: whether the ray touches the sea; at its very edge the caller asks for both answers. Long, so

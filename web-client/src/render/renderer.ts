@@ -250,7 +250,8 @@ export class Renderer {
     this.ground.update(surface, view.dir, view.distance)
     const lift = settings.texture && this.raised > 0 ? terrainShare(view.distance) : 0
     const span = world.life.sample()
-    this.creatures.update(world, span, pose.focus, pose.eye, pose.forward, b.height / (2 * TAN_HALF_FOV), info.seaLevelM)
+    this.creatures.update(world, span, pose.focus, pose.eye, pose.forward, b.height / (2 * TAN_HALF_FOV), info.seaLevelM,
+      (dir) => this.ground.rise(dir, lift))
     const relief = view.distance >= RELIEF_VIEW_M
     const globe = view.distance >= GLOBE_VIEW_M
     const shadow = {
