@@ -1,0 +1,2 @@
+{"_fixture":{"address":"GET /api/fate/{world}/{id}","status":200,"source":"p_0/canonical.sqlite","world":0,"tick":9000,"made":null},
+"answer":{"world":0,"world_key":"934ad6cd6a719704","tick":9000,"id":1,"state":"dead","birth_tick":0,"generation":0,"genome_hash":"10836f598295a545","parent":null,"second_parent":null,"cell":null,"dormant_since_tick":null,"death":{"tick":null,"cause":"not_recorded"},"descendants":{"living":17,"dormant":0,"at_tick":9000},"line_ended":false}}

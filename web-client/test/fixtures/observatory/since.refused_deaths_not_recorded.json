@@ -1,0 +1,2 @@
+{"_fixture":{"address":"GET /api/since/{world}","status":404,"source":"run_web2/w.sqlite","world":0,"tick":40960,"made":null},
+"answer":{"error":{"code":"not_found","text_key":"deaths_not_recorded","text":"Deaths are on record only from tick 40,664.","values":{"from_tick":40664}}}}

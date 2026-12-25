@@ -1,0 +1,2 @@
+{"_fixture":{"address":"GET /api/organism/{world}/{id}","status":404,"source":"run_web2/w.sqlite","world":0,"tick":40960,"made":null},
+"answer":{"error":{"code":"not_found","text_key":"not_awake","text":"Organism 90,335 is not awake.","values":{"id":90335,"state":"dormant"}}}}

@@ -1,0 +1,2 @@
+{"_fixture":{"address":"GET /api/log/check","status":200,"source":"run_web2/w.sqlite","world":0,"tick":98304,"made":"the log itself: no server has kept one yet. Bodies, places and genes are from the history file, and the chain of hashes holds"},
+"answer":{"entries":477,"checked_utc":"2026-12-25T18:41:00Z","holds":true,"first_bad_seq":null,"newest_hash":"2cfc8afcdecf609f0b90589ac9115c0fa818559ac5c4a947df9da90a822dff23"}}

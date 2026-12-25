@@ -1,0 +1,2 @@
+{"_fixture":{"address":"GET /api/site/{world}/{tick}/{cell}","status":200,"source":"run_web2/w.sqlite","world":0,"tick":40960,"made":"runoff_umol_day: not stored in the globe frame"},
+"answer":{"elevation_m":-6.844,"precipitation_umol_day":54752554,"runoff_umol_day":0,"temperature_k":303.73,"ice_m":0.0,"plate":1,"crust_age_myr":12.818,"vent":false,"ir_umol":0}}

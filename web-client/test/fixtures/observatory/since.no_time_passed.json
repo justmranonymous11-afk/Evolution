@@ -1,0 +1,2 @@
+{"_fixture":{"address":"GET /api/since/{world}","status":200,"source":"run_web2/w.sqlite","world":0,"tick":40960,"made":"lines left out"},
+"answer":{"world":0,"world_key":"211fa1650a6f6237","tick":40960,"from_tick":40960,"born":0,"died":0,"causes":[],"then":{"total":59507,"row_tick":40960,"living":8192,"dormant":51315,"nodes_median":5.0},"now":{"total":59507,"row_tick":40960,"living":8192,"dormant":51315,"nodes_median":5.0},"survivors":{"left":59507,"lines":[]},"followed":[]}}

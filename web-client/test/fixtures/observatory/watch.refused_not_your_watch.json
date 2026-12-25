@@ -1,0 +1,2 @@
+{"_fixture":{"address":"POST /api/watch/{seq}/answer","status":403,"source":"written by hand","world":null,"tick":null,"made":"all of it"},
+"answer":{"error":{"code":"forbidden","text_key":"not_your_watch","text":"This watch was opened by another browser.","values":{}}}}

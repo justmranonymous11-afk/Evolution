@@ -1,0 +1,2 @@
+{"_fixture":{"address":"GET /api/lab/causal","status":200,"source":"run_web2/w.sqlite and long/w1_control/series.jsonl","world":0,"tick":40960,"made":null},
+"answer":{"world":0,"tick":40960,"temperature_k":288.35555181677995,"sea_level_m":0.0,"par":1.0,"dust_tau":0.0,"sulfate_tau":0.0}}

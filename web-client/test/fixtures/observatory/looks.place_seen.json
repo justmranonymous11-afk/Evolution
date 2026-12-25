@@ -1,0 +1,2 @@
+{"_fixture":{"address":"GET /api/looks/{world}/{cell}","status":200,"source":"run_web2/w.sqlite","world":0,"tick":40960,"made":"the log itself: no server has kept one yet. Bodies, places and genes are from the history file, and the chain of hashes holds"},
+"answer":{"world":0,"world_key":"211fa1650a6f6237","tick":40960,"log_began_utc":"2026-12-25T00:01:30Z","cell":361,"visits":5,"last_utc":"2026-12-25T10:29:05Z"}}

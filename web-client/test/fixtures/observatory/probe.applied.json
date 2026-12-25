@@ -1,0 +1,2 @@
+{"_fixture":{"address":"POST /api/probe","status":200,"source":"written by hand","world":null,"tick":null,"made":"all of it","request":{"world":0,"cell":1754,"kind":"thermal-pulse","magnitude":1.0}},
+"answer":{"world":0,"tick":40968,"cell":1754,"kind":"thermal-pulse","applied":true}}

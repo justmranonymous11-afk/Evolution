@@ -1,0 +1,2 @@
+{"_fixture":{"address":"GET /api/health","status":200,"source":"run_web2/w.sqlite","world":0,"tick":47195,"made":"world 1, the open prepared world and rss_bytes: none of these is in the file"},
+"answer":{"worlds":[[0,"canonical",47195,null],[1,"stopped-copy",41216,"ledger does not close"]],"qa":{"world":999,"name":"lip-eruption","tick":202304,"paused":true},"rss_bytes":2643200000,"wire_version":2,"wire_formats":["gns2","gns3"],"scale_tier":"standard"}}

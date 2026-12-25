@@ -1,0 +1,2 @@
+{"_fixture":{"address":"GET /api/health","status":200,"source":"run_web2/w.sqlite","world":0,"tick":47195,"made":"rss_bytes is an example; the file does not hold the server's own memory"},
+"answer":{"worlds":[[0,"canonical",47195,null]],"qa":null,"rss_bytes":1843200000,"wire_version":2,"wire_formats":["gns2","gns3"],"scale_tier":"standard"}}

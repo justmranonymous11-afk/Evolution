@@ -1,0 +1,2 @@
+{"_fixture":{"address":"GET /api/portrait/{world}/{tick}/{id}","status":404,"source":"run_web2/w.sqlite","world":0,"tick":40000,"made":"the refusal; the file itself holds bodies in both copies"},
+"answer":{"error":{"code":"not_found","text_key":"body_not_stored","text":"Bodies were not stored before tick 40,960.","values":{"from_tick":40960}}}}

@@ -1,0 +1,2 @@
+{"_fixture":{"address":"GET /api/portrait/{world}/{tick}/{id}","status":404,"source":"run_web2/w.sqlite","world":0,"tick":41000,"made":null},
+"answer":{"error":{"code":"not_found","text_key":"no_copy","text":"No copy of this world was stored at tick 41,000. The nearest is tick 40,960.","values":{"tick":41000,"nearest_tick":40960}}}}

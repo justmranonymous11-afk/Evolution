@@ -1,0 +1,2 @@
+{"_fixture":{"address":"POST /api/owner/words","status":401,"source":"written by hand","world":null,"tick":null,"made":"all of it"},
+"answer":{"error":{"code":"owner_only","text_key":"owner_only","text":"Only the owner of this server can do that.","values":{}}}}
