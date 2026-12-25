@@ -34,12 +34,20 @@ export class Meter {
     return this.flight !== null
   }
 
+  /** Read a picture and wait for the answer: for the first one of a place, before anybody has seen it. */
+  read(source: WebGLTexture, fill: () => void): number {
+    const { gl } = this
+    this.reset()
+    this.draw(source, fill)
+    gl.readPixels(0, 0, WIDTH, HEIGHT, gl.RGBA, gl.FLOAT, this.values)
+    this.judge()
+    return this.wanted
+  }
+
   start(source: WebGLTexture, fill: () => void): void {
     if (this.flight) return
     const { gl } = this
-    this.target.bind()
-    this.program.use().texture('uSource', 0, gl.TEXTURE_2D, source)
-    fill()
+    this.draw(source, fill)
     const store = gl.createBuffer()
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, store)
     gl.bufferData(gl.PIXEL_PACK_BUFFER, this.values.byteLength, gl.STREAM_READ)
@@ -71,8 +79,18 @@ export class Meter {
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null)
     gl.deleteSync(fence)
     gl.deleteBuffer(store)
-    this.wanted = exposureFor(this.values.filter((_, i) => i % 4 === 0), this.glare ? PART_IN_THE_AIR : PART_UNDER_WATER)
+    this.judge()
     return true
+  }
+
+  private draw(source: WebGLTexture, fill: () => void): void {
+    this.target.bind()
+    this.program.use().texture('uSource', 0, this.gl.TEXTURE_2D, source)
+    fill()
+  }
+
+  private judge(): void {
+    this.wanted = exposureFor(this.values.filter((_, i) => i % 4 === 0), this.glare ? PART_IN_THE_AIR : PART_UNDER_WATER)
   }
 }
 

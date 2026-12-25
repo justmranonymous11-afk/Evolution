@@ -21,11 +21,35 @@ describe('exposure after a cut', () => {
     [0.673, 6.56, 1.61, 3.202], [0.321, 6.74, 1.25, 5.947], [0.631, 7.63, 0.71, 2.304], [0.828, 5.94, 0.67, 1.871],
   ]
 
-  it('starts near what the meter then asks for, so that nobody arrives in the dark', () => {
+  it('expects what the meter then asks for by day', () => {
     const stops = METERED.map(([mu, depth, cloudTau, wanted]) =>
       Math.log2(expectedExposure({ mu, depth, cloudTau, luminosity: 1 }, 0.52, 0) / wanted))
     expect(Math.abs(stops.reduce((a, b) => a + b, 0) / stops.length)).toBeLessThan(0.3)
     for (const s of stops) expect(Math.abs(s)).toBeLessThan(1)
+  })
+
+  // The same by the light of the lamp: height of the star, distance, what the meter asked for. The bed is
+  // basalt in some places and pale sediment in others, which the light alone does not tell.
+  const BY_LAMP = [
+    [-0.355, 0.52, 3.268], [-0.687, 0.52, 0.877], [-0.925, 0.52, 1.972], [-0.321, 0.52, 1.157], [-0.569, 0.52, 1.352],
+    [-0.709, 0.52, 3.801], [0.005, 0.52, 1.293], [0.069, 0.52, 4.132], [-0.016, 0.52, 1.448], [-0.067, 0.52, 2.251],
+    [0.002, 0.52, 1.433], [-0.059, 0.52, 2.078],
+    [-0.355, 2, 7.268], [-0.687, 2, 4.794], [-0.925, 2, 4.287], [-0.321, 2, 2.644], [-0.569, 2, 3.199], [-0.709, 2, 9.522],
+  ]
+
+  it('expects the light of the lamp on the bed at dusk and at night', () => {
+    const stops = BY_LAMP.map(([mu, distance, wanted]) =>
+      Math.log2(expectedExposure({ mu, depth: 5.5, cloudTau: 0.3, luminosity: 1 }, distance, 7) / wanted))
+    expect(Math.abs(stops.reduce((a, b) => a + b, 0) / stops.length)).toBeLessThan(0.3)
+    for (const s of stops) expect(Math.abs(s)).toBeLessThan(1.6)
+  })
+
+  it('shows no picture of a new place before the meter has read it', () => {
+    const renderer = text('renderer.ts')
+    const order = ['this.arrive(b)', 'this.drawBloom(b)', 'programs.film.use()'].map((s) => renderer.indexOf(s))
+    expect(order.every((at) => at > 0)).toBe(true)
+    expect(order).toEqual([...order].sort((a, b) => a - b))
+    expect(renderer).toMatch(/isNaN\(this\.exposure\)\) \{[^}]*this\.arrived = false/)
   })
 
   it('follows the light: less under more water, more cloud and a lower star', () => {

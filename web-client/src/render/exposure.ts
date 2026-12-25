@@ -1,4 +1,4 @@
-/** The exposure a place needs, from the light that reaches it, before the meter has seen it. */
+/** The exposure a place should need, from the light that reaches it: a start for the first picture, until the meter has read it. */
 import { clamp, smoothstep, type V3 } from '../geo/vec'
 import { WATER_A, WATER_B, WATER_N } from './water'
 
@@ -53,18 +53,20 @@ function reflected(c: number): number {
 /** Exposure times light: measured with the meter at the sea bed, and over the sea and land from the air. */
 const UNDER_WATER = 5.0
 const IN_THE_AIR = 2.6
-/** Light of the lamp at the focus against its power. It fills only the middle of the picture. */
-const LAMP_SHARE = 0.66
+/** Light of the lamp at the focus against its power: on land, and under water, where each metre takes some. */
+const LAMP_ON_LAND = 0.66
+const LAMP_ON_BED = 0.75
+const LAMP_LOSS = 0.8
 
 /**
- * Exposure for a first picture of `place` from `distance` metres, with the observer lamp at `lamp`.
- * It has to come close enough that the eye sees no jump when the meter answers.
+ * Exposure to expect at `place` from `distance` metres, with the observer lamp at `lamp`. How bright the
+ * ground itself is it cannot know: between snow, sand and basalt the meter differs by up to four stops.
  */
 export function expectedExposure(place: Place, distance: number, lamp: number): number {
   // From further off the lit air and the face of the sea fill the picture, not the ground below them.
   const off = place.depth > 0 ? smoothstep(Math.log(5), Math.log(32), Math.log(distance)) : 1
-  const below = UNDER_WATER / Math.max(lightOnGround(place) + LAMP_SHARE * lamp, 0.02)
-  const above = IN_THE_AIR / Math.max(lightOnGround({ ...place, depth: 0 }) + LAMP_SHARE * lamp, 0.02)
+  const below = UNDER_WATER / Math.max(lightOnGround(place) + LAMP_ON_BED * lamp * Math.exp(-LAMP_LOSS * distance), 0.02)
+  const above = IN_THE_AIR / Math.max(lightOnGround({ ...place, depth: 0 }) + LAMP_ON_LAND * lamp, 0.02)
   return clamp(Math.exp(Math.log(below) * (1 - off) + Math.log(above) * off), 0.02, 40)
 }
 

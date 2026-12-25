@@ -318,8 +318,8 @@ vec4 look(vec3 color, float hit, vec3 o, vec3 d, bool meets, float dither) {
       slopes *= low < 1.6 ? low * (3.535 + 2.181 * low) / (1.0 + low * (2.276 + 2.577 * low)) : 1.0;
       float f = fresnel(max(dot(hv, -d), 0.0), WATER_N);
       // Where the chance of a flash is small, single flashes are seen; in the middle they run together.
-      // They also run together where a pixel holds many waves, and in the light a cloud in front scatters.
-      float alone = uLamp.z * exp(-3.0 * slopes * PI * var) * (1.0 - smoothstep(0.03, 0.14, px));
+      // They also run together from far off, and a cloud in front scatters their light.
+      float alone = uLamp.z * exp(-3.0 * slopes * PI * var) * (1.0 - smoothstep(0.15, 0.6, px));
       float over = sphere(o, d, uAir.w).x;
       if (alone > 0.02 && uCam.w > uAir.w && over > 0.0) {
         vec3 q = normalize(o + d * over);

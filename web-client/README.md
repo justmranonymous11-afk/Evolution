@@ -141,14 +141,19 @@ Computed from those:
   below, which the lit sea and the streamed clouds send up.
 - Shadows of the relief on ground, sea and cloud are cast by the drawn ground. Shadows of bodies are wider
   at the edge the further off the body is, by the width of the star's disc, 0.53 degrees; under water by
-  more, for the waves and the scattering, which is set by eye.
-- The roughness of the sea is that of Cox and Munk for the streamed wind of the place. It sets the glare of
+  more, for the waves and the scattering, which is set by eye. The star in the sky is as wide as that, and its
+  disc always burns out.
+- The roughness of the sea is that of Cox and Munk (1954) for the streamed wind of the place, a mean square
+  slope of 0.003 + 0.00512 times the wind in m/s. It sets the glare of
   the star, how much sky the sea mirrors at a low angle, and how strong the drawn waves are: what is drawn
   as waves is taken out of the glare, so the two together keep the measured slopes.
 - Lava has the colour of a black body at its streamed temperature, cooler towards the edges of a seam, and
-  lights the crust beside it. How bright it is against daylight is set by eye.
-- The first picture of a place is exposed for the light that should reach it, from the height of the star,
-  the streamed cloud and the depth. From then on a light meter reads the picture.
+  lights the crust beside it. How bright it is against daylight is set by eye. No snow is drawn on a seam or
+  right beside it, though the stream may give snow and lava for the same cell.
+- A light meter reads every picture close up, and the exposure follows it. The first picture of a place is
+  read before it is shown. Noon, dusk and night therefore look about equally bright; the description of the
+  picture (key D) says how much longer or shorter it is exposed than land at noon would need, and
+  whether the lamp is on.
 - The colour of the land: pale sand where the streamed rain is low, dark soil where it is high; iron red
   where it is warm, grey brown where it is cold; darker on older crust; bright sediment on low land and
   bare rock on high land, steep faces and uplifted crust. The colours themselves are ours: the stream
@@ -165,12 +170,14 @@ rivers, ash, humidity, props) are decoded and left aside.
 
 Illustrative, there to give scale and depth, and not simulated:
 
-- the ground close by: small relief, ripple marks 11.5 cm apart where sediment lies, grains of sand
+- the ground close by: small relief, ripple marks 11.5 cm apart where sediment lies, their crests across the
+  streamed wind to within 15 degrees, grains of sand
   0.85 mm wide with a coarse one here and there, and crystals of that size in bare rock
 - the waves of the sea, their gusts and the single flashes of glitter. Their mean slopes and the mean
   brightness of the glitter are those of the streamed wind
 - the net of light on the bed and the shafts it throws through the water. A mesh is 0.16 of the depth wide,
-  so 1 m at 6 m, and its contrast falls with the depth. It is strong where the streamed waves are higher
+  so 1 m at 6 m. Its contrast falls with the depth, and it fades out in less than 1.2 m of water and on faces
+  the light only grazes. It is strong where the streamed waves are higher
   than 6 cm, moves only with simulated time, and adds no light: it only moves it about
 - the land between two cell centres: the course of the coast, hills, and valleys cut by rivers, in shape
   and colour alike. It stands in full from 28 m on, sinks back as one comes nearer, and is gone at 10 m;
@@ -195,7 +202,7 @@ Illustrative, there to give scale and depth, and not simulated:
   the sea level. The stream has no tide
 - the seams of glowing lava inside a cell. Where lava is, its flux and its temperature are streamed
 - surf on the shore: its strength follows the streamed wave height, its shape is ours
-- suspended particles near the camera
+- suspended particles near the camera. One out of focus is drawn as a dim soft disc
 - the look of each tissue: hue, cell pattern, wetness, glitter of mineral. The stream gives only the
   fractions and the amount of mineral
 - how energy shows: a body with full stores is dense in pigment, with amber drops under the skin close up; one with
@@ -205,7 +212,7 @@ Illustrative, there to give scale and depth, and not simulated:
   lets the brightest tenth of the picture burn out, so that the star's path on the sea does not leave
   everything else dark; under water the brightest hundredth
 - the contrast of the picture: more of it from orbit, and between 8 m and 90 m the shade is printed
-  up to 1.8 stops lighter, as film for landscapes does
+  up to 1.8 stops lighter, as film for landscapes does. Highlights roll off slowly
 
 Most bodies have the same colour because the world is that uniform: at tick 40,000 of the reference world
 7,404 of the 8,192 bodies stream a pigment that absorbs at 660 nm, red, which leaves blue green. Of the rest

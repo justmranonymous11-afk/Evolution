@@ -24,6 +24,8 @@ const SHADOW_SIZE = 1536
 const BLOOM_LEVELS = 5
 const PARTICLES = 1400
 const FRAME_FLOATS = 32 + 15 * 4
+/** Place of `uLens.z` in it. */
+const EXPOSURE_AT = 32 + 4 * 4 + 2
 /** Atmosphere and cloud heights are not streamed; these keep Earth-like optical depths at this scale. */
 const AIR_SCALE_M = 1.7
 const HAZE_SCALE_M = 0.8
@@ -340,7 +342,8 @@ export class Renderer {
     b.lens.bind()
     programs.lens.use().texture('uSource', 0, gl.TEXTURE_2D, b.medium.texture)
     this.fill()
-    if (this.closeUp > 0) this.meter.start(b.lens.texture, () => this.fill())
+    if (this.closeUp > 0 && this.arrived) this.meter.start(b.lens.texture, () => this.fill())
+    else if (this.closeUp > 0) this.arrive(b)
     this.drawBloom(b)
     gl.bindFramebuffer(gl.FRAMEBUFFER, null)
     gl.viewport(0, 0, b.width, b.height)
@@ -348,6 +351,18 @@ export class Renderer {
       .texture('uSource', 0, gl.TEXTURE_2D, b.lens.texture)
       .texture('uBloom', 1, gl.TEXTURE_2D, b.bloom[0].texture)
     this.fill()
+  }
+
+  /** The meter reads the first picture after a cut before it is shown, so nobody sees it exposed for another light. */
+  private arrive(b: Buffers): void {
+    const { gl } = this
+    const wanted = this.meter.read(b.lens.texture, () => this.fill())
+    this.arrived = true
+    if (wanted <= 0) return
+    this.exposure = Math.log(wanted)
+    this.frame[EXPOSURE_AT] = this.shownExposure()
+    gl.bindBuffer(gl.UNIFORM_BUFFER, this.frameBlock)
+    gl.bufferSubData(gl.UNIFORM_BUFFER, 0, this.frame)
   }
 
   private fill(): void {
@@ -441,6 +456,13 @@ export class Renderer {
     return { level: (sun + sky) * daylightAt(depth)[1], place: { mu, depth, cloudTau, luminosity } }
   }
 
+  /** From orbit the exposure is fixed; close up it follows the light. */
+  private shownExposure(): number {
+    const exposure = Math.exp(Math.log(0.36) * (1 - this.closeUp) + this.exposure * this.closeUp)
+    this.longer = exposure / DAYLIGHT_EXPOSURE
+    return exposure
+  }
+
   private writeFrame(
     world: WorldModel, view: View, info: FrameInfo, settings: Settings, b: Buffers,
     pose: ReturnType<typeof poseOf>, shadow: { centre: V3; radius: number; strength: number }, now: number,
@@ -477,14 +499,8 @@ export class Renderer {
       this.exposure = expected
       this.meter.reset()
       this.arrived = false
-    } else if (!this.arrived && this.meter.wanted > 0) {
-      // The first reading after a cut belongs to the cut: no slow fade up from a wrong start.
-      this.exposure = wanted
-      this.arrived = true
     } else if (close > 0) this.exposure += (wanted - this.exposure) * (1 - Math.exp(-dt / 0.3))
     this.closeUp = close
-    const exposure = Math.exp(Math.log(0.36) * (1 - close) + this.exposure * close)
-    this.longer = exposure / DAYLIGHT_EXPOSURE
 
     const geo = cellGrid().geo[cell]
     const vector = (uv: Float32Array): V3 =>
@@ -501,7 +517,7 @@ export class Renderer {
     put(1, ...pose.right, TAN_HALF_FOV * aspect)
     put(2, ...pose.up, TAN_HALF_FOV)
     put(3, ...pose.forward, FAR_M)
-    put(4, view.shift[0], view.shift[1], exposure, (2 * TAN_HALF_FOV) / b.height)
+    put(4, view.shift[0], view.shift[1], this.shownExposure(), (2 * TAN_HALF_FOV) / b.height)
     put(5, DEPTH_SCALE, 1 / Math.log2(1 + FAR_M * DEPTH_SCALE), b.width, b.height)
     put(6, ...info.subsolar, planet.luminosity)
     put(7, ...color, planet.starK)
