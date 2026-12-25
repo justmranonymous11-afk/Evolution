@@ -228,10 +228,10 @@ the ground and the bodies, then air, sea and water. The passes and the draw call
 | view | full picture | cheaper picture |
 | --- | --- | --- |
 | planet, 340 m | 21 + 7 | 21 + 7 |
-| coast, 45 m | 26 + 24 | 24 + 23 |
-| sea, 11 m | 38 + 33 | 32 + 28 |
-| under water, 6 m | 31 + 19 | 25 + 12 |
-| a body, 0.2 m | 49 + 19 | 43 + 12 |
+| coast, 45 m | 26 + 25 | 24 + 24 |
+| sea, 11 m | 37 + 33 | 32 + 28 |
+| under water, 6 m | 32 + 19 | 25 + 12 |
+| a body, 0.2 m | 64 + 19 | 49 + 12 |
 
 On top of that the grains of the bed take arithmetic close by, 8 turns of a small loop per pixel or 16, and no
 reads. The page draws fewer pixels while it moves on a slow machine; below half of the screen's own it also
