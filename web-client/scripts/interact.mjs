@@ -600,7 +600,7 @@ const clashes = () => run(`
 async function layout() {
   await fresh()
   await open('pixels=0.02&texture=0')
-  const longest = 'This planet is 160 metres across. You could walk around it in six minutes.'
+  const longest = 'It has been alive for 113 seconds of its own time. One such second takes 12.5 seconds here.'
   const id = await run('return app.bedScenes[0].cell')
   const cdp = await page.context().newCDPSession(page)
   // The last two are what a person gets who sets text to 200 %, and who zooms the page to 200 %.
