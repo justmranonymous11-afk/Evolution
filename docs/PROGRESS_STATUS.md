@@ -37,11 +37,11 @@ This section supersedes section 0. Owner decisions are in `docs/DECISIONS.md`. N
 
 ### Open
 1. First 200,000-tick world on `v21-r2` (seed 20261221, normal mutation rate): finished, `v_ratio` 0.00, nothing eaten. Eruption on a 40,000-tick world
-   (seed 20261224): life falls to 63 awake bodies at tick 139,264 (mean 255 K) and is back at 2,467 at tick 302,144. Its twin without an eruption is
-   still running (4,065 at tick 192,512).
+   (seed 20261224): life falls to 63 awake bodies at tick 139,264 (mean 255 K) and is back at 2,467 at tick 302,144. Its twin without an eruption
+   has 4,508 there: life comes back half way (entry 7 of `docs/EVOLUTION_ROUNDS.md`).
 2. Evolution rounds for Gate 2A (at most 4 rounds or 12 days). Why swimming does not evolve, what to try and how to start: `docs/EVOLUTION_BRIEF.md`. First result (`docs/EVOLUTION_ROUNDS.md`): swimmers that already exist fade under `v21-r2`, from 2.5 % to 0.8 % of all bodies in 8,192 ticks. Four times the mutation rate brings
-   hunting (65 eaten by tick 80,000 against none), but it fades when the living mass halves. That halving comes from the season, the limit of 8,192
-   bodies and, at the high rate, floating bodies that shade the bed (entry 4 there). One model year is 524,288 ticks: compare worlds only at the same tick.
+   hunting (313 eaten by tick 200,000 against none), but it does not last: no hunter is left at the end and `v_ratio` is 0.12 (entry 6). The living mass halves in every world, from the season, the limit of 8,192
+   bodies and floating bodies that shade the bed (entry 4 there). One model year is 524,288 ticks: compare worlds only at the same tick.
 3. Live bodies with 9 to 32 nodes are now solved four at a time (AVX2, same bits as the scalar solver); bodies of that size with webs, struts or
    hydro nodes still go one by one. CPU old/new, measured twice by different authors: 1.34 and 1.27 on the world with the most large bodies, 1.24
    and 1.16 on `w1_control`, 1.05 and 1.04 on `w1_seed21`, 1.02 on a young world. No newest long-run world reaches the 1.25 that was aimed at.

@@ -177,6 +177,33 @@ evidence unless it says so.
 - **Not counted.** The separate origins of the prediction were not counted, so that part is open.
 - **Limits.** One seed, one run in each arm.
 
+## 7. A volcanic eruption on a living world, with an untouched twin (seed 20261224), 2026-12-25
+- **Question.** What does the great eruption of Gate 2D do to a world with evolved life, and does life come back?
+- **Run.** `run-world` from one saved world (tick 40,000, 8,192 bodies), once with `--scenario lip`, once without, both 262,144 ticks to tick 302,144.
+  Profile v21-r2. The lava flows and gives off gas until about tick 137,000; the haze is gone by 200,000.
+- **Measured** (twin without eruption / world with eruption).
+
+| tick | bodies | living carbon, umol | mean temperature, K | carbonate saturation | light at the surface |
+|---|---|---|---|---|---|
+| 40,960 | 8,192 / 8,192 | 468,202 / 470,063 | 288.4 / 288.4 | 3.05 / 3.05 | 1.00 / 1.00 |
+| 65,536 | 6,814 / 5,083 | 244,878 / 186,227 | 288.1 / 285.2 | 3.07 / 1.32 | 1.00 / 0.79 |
+| 98,304 | 4,651 / 2,392 | 180,930 / 88,686 | 285.6 / 271.2 | 3.09 / 0.66 | 1.00 / 0.57 |
+| 131,072 | 3,701 / 446 | 141,523 / 17,781 | 281.5 / 255.0 | 3.11 / 0.45 | 1.00 / 0.41 |
+| 139,264 | 3,559 / 63 | 137,290 / 2,429 | 281.5 / 255.0 | 3.11 / 0.45 | 1.00 / 0.43 |
+| 163,840 | 3,611 / 1,488 | 137,493 / 53,855 | 277.7 / 261.5 | 3.10 / 0.40 | 1.00 / 0.96 |
+| 229,376 | 4,637 / 2,187 | 174,488 / 86,179 | 272.8 / 271.8 | 3.04 / 0.39 | 1.00 / 1.00 |
+| 302,144 | 4,508 / 2,467 | 169,296 / 96,530 | 270.7 / 275.2 | 3.00 / 0.38 | 1.00 / 1.00 |
+
+- **Result.** The haze dims and cools the world by 26 K against the twin. At the lowest point 63 bodies are awake where the twin has 3,559 (1.8 %). Then life
+  comes back, but only half way: in the last 32,768 ticks it has 51 % of the twin's bodies, 54 % of its living carbon and fixes 59 % as much carbon.
+  The level is flat for the last 60,000 ticks, although light is back and the world is by then 4.5 K warmer than the twin.
+- **The order of the spec is there.** Haze and cooling first, then warming by carbon dioxide (9 times the twin's at the end), 24 % less oxygen in the air
+  than in the twin, and sour water (saturation 0.38 against 3.00).
+- **Where the return came from.** About 65,000 dormant spores were there all the time, the bank never fell below 64,000 in the samples. That they carried
+  the return is likely, not tested. What holds life at half is open; the sour water and the carbon dioxide are still there, so they come first.
+- **Hunters.** `v_ratio` at 302,144 is 0.00 in both. In all 262,144 ticks 3 bodies were eaten in the twin and none in the world with the eruption.
+- **Not the gate.** Gate 2D asks for 12 pairs from the finally chosen physics. This is one pair on a development seed.
+
 ## Running since 2026-12-25, do not repeat
 On the cloud machine since 14:08 UTC: brief 5.3 (design, switch and filter; its long runs follow only if the filter passes).
 
