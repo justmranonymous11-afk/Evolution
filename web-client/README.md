@@ -31,8 +31,8 @@ answered at the time of the sentence, the sentence is left out, and nothing take
 without `/api/status`, `/api/looks` or `/api/line` therefore gives a shorter minute, not a wrong one.
 Browsers driven by a program skip it unless `opening=1` is given; so does a prepared world.
 
-Which body: the liveliest patch of sunlit, shallow bed, and there the body with the most parts, then
-the lowest number (`src/app/why.ts`). "Why this one?" says so on the page, and how many parts a typical body has.
+Which body: the liveliest patch of sunlit, shallow bed, and there the body with the most parts, among equals the
+last one born (`src/app/why.ts`). "Why this one?" says so on the page, and how many parts a typical body has.
 A body that dies on the way is replaced by the next one of the same rule and the move bends there.
 
 ## The page

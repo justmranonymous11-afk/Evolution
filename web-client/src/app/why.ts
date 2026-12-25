@@ -29,11 +29,14 @@ export function placesInOrder(scenes: CellCensus[], census: Census, subsolar: V3
   return [...list.filter(day).map((place) => ({ place, day: true, rich })), ...list.filter((c) => !day(c)).map((place) => ({ place, day: false, rich }))]
 }
 
-/** The body with the most parts; the lowest number among equals, so that the choice can be repeated. */
+/**
+ * The body with the most parts. Among equals the last one born, which is the highest number: the choice can be repeated,
+ * and the body is the least likely to die of age while a person is with it.
+ */
 export function mostParts(bodies: Iterable<Creature>): Creature | null {
   let best: Creature | null = null
   for (const c of bodies) {
-    if (!best || c.parents.length > best.parents.length || (c.parents.length === best.parents.length && c.id < best.id)) best = c
+    if (!best || c.parents.length > best.parents.length || (c.parents.length === best.parents.length && c.id > best.id)) best = c
   }
   return best
 }

@@ -144,8 +144,8 @@ describe('the choice of the opening', () => {
     expect(placesInOrder([], small, cellGrid().body[40].up)[0]).toMatchObject({ day: true, rich: false, place: { cell: 40 } })
   })
 
-  it('can be repeated: the most parts, then the lowest number', () => {
-    expect(mostParts([body(9, 7, 5), body(4, 7, 8), body(3, 7, 8)])?.id).toBe(3n)
+  it('can be repeated: the most parts, then the last one born', () => {
+    expect(mostParts([body(9, 7, 5), body(3, 7, 8), body(4, 7, 8), body(2, 7, 8)])?.id).toBe(4n)
     expect(mostParts([])).toBeNull()
     expect(medianParts(census(body(1, 7, 1), body(2, 7, 4), body(3, 7, 4), body(4, 7, 20)))).toBe(4)
   })
