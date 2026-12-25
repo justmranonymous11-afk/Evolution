@@ -58,6 +58,8 @@ def waiting(server):
         if before is None:
             break
     print(f"{count} waiting" if count else "Nothing waits.")
+    # Whoever cuts off or rewrites the end of the log cannot make it fit a hash that was noted elsewhere.
+    print(f"The log has {page['log']['entries']} entries, the newest hash is {page['log']['newest_hash']}")
 
 
 def main():
@@ -73,6 +75,8 @@ def main():
     for seq in a.seq:
         answer = ask(a.server, "/api/owner/words", {"seq": seq, "action": a.action})
         print(f"entry {answer['seq']}: {answer['state']}")
+        if answer.get("cleared") is False:
+            print("Somebody reads the log just now. The words leave the file as soon as that ends.")
 
 
 if __name__ == "__main__":

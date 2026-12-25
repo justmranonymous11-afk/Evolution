@@ -9,9 +9,12 @@
 //! may come later, but a planet does not turn more slowly because many people look at it.
 use anyhow::{ensure, Result};
 use sim_world::World;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -34,6 +37,14 @@ impl Stop {
         ensure!(!self.halt.load(Ordering::Acquire), "the server is stopping");
         ensure!(!self.abandoned.load(Ordering::Acquire), "the request was abandoned");
         Ok(())
+    }
+
+    /// Waits, but not longer than until it is set.
+    pub fn sleep(&self, most: Duration) {
+        let end = Instant::now() + most;
+        while self.check().is_ok() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(100).min(most));
+        }
     }
 }
 
@@ -75,9 +86,14 @@ impl Drop for SetOnDrop {
     }
 }
 
-/// Lets one piece of work of its kind run at a time.
+/// Requests of one kind that readers may have open at the same time, the running ones included.
+const QUEUE: usize = 16;
+
+/// Lets one piece of work of its kind run at a time, or a few where `of_readers` says so.
 pub struct Gate {
     turn: Arc<Semaphore>,
+    /// Places for `run_soon`, held until the requester has its answer or leaves.
+    queue: Semaphore,
     halt: Arc<AtomicBool>,
     /// The work makes whole worlds, so its memory is given back when it ends. That holds up every
     /// thread that asks for memory meanwhile.
@@ -88,14 +104,15 @@ impl Gate {
     pub fn new(halt: &Arc<AtomicBool>) -> Self {
         Self {
             turn: Arc::new(Semaphore::new(1)),
+            queue: Semaphore::new(QUEUE),
             halt: halt.clone(),
             worlds: true,
         }
     }
 
-    /// For work that only reads what is stored.
-    pub fn of_readers(halt: &Arc<AtomicBool>) -> Self {
-        Self { worlds: false, ..Self::new(halt) }
+    /// For work that only reads what is stored, `turns` pieces of it at a time.
+    pub fn of_readers(halt: &Arc<AtomicBool>, turns: usize) -> Self {
+        Self { worlds: false, turn: Arc::new(Semaphore::new(turns)), ..Self::new(halt) }
     }
 
     /// Runs `f` on a blocking thread when its turn comes.
@@ -105,6 +122,15 @@ impl Gate {
     ) -> Result<T> {
         let permit = self.turn.clone().acquire_owned().await?;
         self.start(permit, f).await
+    }
+
+    /// Like `run`, but `None` when too many wait already: the last one would wait too long.
+    pub async fn run_soon<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Stop) -> Result<T> + Send + 'static,
+    ) -> Option<Result<T>> {
+        let _place = self.queue.try_acquire().ok()?;
+        Some(self.run(f).await)
     }
 
     /// Like `run`, but `None` when other work holds the turn.
@@ -140,7 +166,7 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::atomic::AtomicUsize, time::Duration};
+    use std::sync::atomic::AtomicUsize;
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
@@ -199,6 +225,25 @@ mod tests {
         assert_eq!(running.load(Ordering::SeqCst), 0);
         assert_eq!(peak.load(Ordering::SeqCst), 1);
         assert!(started.load(Ordering::SeqCst) <= 2);
+
+        // Of those that wait their turn only some are taken, and whoever leaves makes room.
+        let waiting: Vec<_> = (0..QUEUE)
+            .map(|_| {
+                let (gate, work) = (gate.clone(), work());
+                tokio::spawn(async move { gate.run_soon(work).await })
+            })
+            .collect();
+        while gate.queue.available_permits() > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(gate.run_soon(|_| Ok(())).await.is_none());
+        for r in &waiting {
+            r.abort();
+        }
+        for r in waiting {
+            assert!(r.await.unwrap_err().is_cancelled());
+        }
+        gate.run_soon(|_| Ok(())).await.unwrap().unwrap();
 
         // A stopping server ends work whose requester still waits.
         halt.store(true, Ordering::Release);

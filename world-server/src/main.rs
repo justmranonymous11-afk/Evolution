@@ -70,6 +70,10 @@ const _: () = assert!(
 /// Time for open requests to finish once the server stops, and then for background work.
 const CLOSE_TIME: Duration = Duration::from_secs(5);
 const END_TIME: Duration = Duration::from_secs(3);
+/// Longest time that the answer to a new watch waits until the watch can begin.
+const WATCH_READY: Duration = Duration::from_secs(4);
+/// When to come back if too many requests of one kind wait already.
+const COME_BACK: u64 = 5;
 /// A round lasts at least this many times its commits, so a slow disk costs at most about 5%.
 const COMMIT_SPACING: u32 = 20;
 /// Requests that change something and are open at the same time, of the owner and of all others.
@@ -166,6 +170,8 @@ struct App {
     visits: Gate,
     /// The chain of the people log is computed again by one at a time.
     checks: Gate,
+    /// Pages of the people log.
+    pages: Gate,
     question: question::Kept,
     /// Put together once, at the start.
     about: Bytes,
@@ -770,6 +776,10 @@ async fn recorded(
     answered(&s, answer.map_err(anyhow::Error::from).flatten())
 }
 
+fn too_many() -> Refusal {
+    Refusal::new(Why::try_again).with("seconds", COME_BACK)
+}
+
 fn answered(s: &App, answer: record::Reply) -> Result<Json<Value>, Refusal> {
     match answer {
         Ok(answer) => answer.map(Json),
@@ -864,7 +874,8 @@ async fn status(
         "copy_every_ticks": SNAPSHOT_TICKS,
         "newest_copy_tick": slot.and_then(|slot| slot.newest_stored(w.tick)),
         "next_copy_tick": (state == "running").then_some((w.tick / SNAPSHOT_TICKS + 1) * SNAPSHOT_TICKS),
-        "log": if s.people.is_offline() { "offline" } else { "open" }
+        "log": if s.people.is_offline() { "offline" } else { "open" },
+        "record": if seen.slot.is_some() && s.records.is_offline(seen.id) { "offline" } else { "open" }
     })))
 }
 
@@ -928,8 +939,8 @@ async fn since(
         return Err(Why::not_recorded.into());
     }
     let records = s.records.clone();
-    let answer = s.visits.run(move |stop| Ok(records.since(w.id, &w.origin, &w.view, from, &ids, stop)));
-    answered(&s, answer.await.flatten())
+    let answer = s.visits.run_soon(move |stop| Ok(records.since(w.id, &w.origin, &w.view, from, &ids, stop)));
+    answered(&s, answer.await.ok_or_else(too_many)?.flatten())
 }
 
 // ------------------------------------------------------------------ the people log
@@ -1027,7 +1038,21 @@ struct WatchBody {
 async fn open_watch(State(s): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Result<Response, Refusal> {
     let by = author(&headers)?;
     let (seen, watch) = Sent::<WatchBody>::read(&s, &body)?;
-    added(s, move |s| s.people.open_watch(&seen.here(), &by, watch.cell)).await
+    added(s, move |s| {
+        let opened = s.people.open_watch(&seen.here(), &by, watch.cell)?;
+        Ok(opened.map(|(new, mut answer)| {
+            let end = Instant::now() + WATCH_READY;
+            let begin = answer["seq"].as_u64().and_then(|seq| s.people.watch_begins(seq, WATCH_READY));
+            answer["begin_from_tick"] = begin.into();
+            // The next picture this visitor asks for must not be older than the way.
+            let shown = |slot: &Slot| begin.is_none_or(|begin| slot.read().tick >= begin);
+            while seen.slot.as_deref().is_some_and(|slot| !slot.is_stopped() && !shown(slot)) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            (new, answer)
+        }))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1062,9 +1087,12 @@ async fn answer_watch(
             let slots = s.worlds.read().unwrap_or_else(|e| e.into_inner());
             slots.iter().map(|(id, slot)| (*id, slot.read())).collect()
         };
-        s.people.answer_watch(&by, seq, &answer, &s.records, |key| {
+        s.people.answer_watch(&by, seq, &answer, &s.records, |key, first| {
             let is = |id: u32| s.records.origin(id).is_some_and(|o| o.key == key);
-            worlds.iter().find(|w| is(w.0)).map(|(id, view)| (*id, &**view))
+            let all = || worlds.iter().filter(|w| is(w.0));
+            // Copies made at the same tick have the same key.
+            let found = all().find(|w| Some(w.0) == first).or_else(|| all().next());
+            found.map(|(id, view)| (*id, &**view))
         })
     })
     .await
@@ -1188,7 +1216,9 @@ async fn log(
         kinds: kinds.filter(|k| !k.is_empty()).map(String::from).collect(),
         world_key: q.get("world_key").cloned(),
     };
-    logged(s, move |s| s.people.log(&ask, by.as_ref())).await.map(Json)
+    let people = s.people.clone();
+    let answer = s.pages.run_soon(move |_| Ok(people.log(&ask, by.as_ref()))).await.ok_or_else(too_many)?;
+    from_the_log(&s, answer.flatten())
 }
 
 async fn entry(
@@ -1203,7 +1233,11 @@ async fn entry(
 async fn check_log(State(s): State<Arc<App>>) -> Result<Json<Value>, Refusal> {
     let people = s.people.clone();
     // One pass at a time; whoever comes meanwhile waits for its answer.
-    let answer = s.checks.run(move |stop| Ok(people.check(stop))).await.flatten();
+    let answer = s.checks.run_soon(move |stop| Ok(people.check(stop))).await.ok_or_else(too_many)?;
+    from_the_log(&s, answer.flatten())
+}
+
+fn from_the_log(s: &App, answer: record::Reply) -> Result<Json<Value>, Refusal> {
     match answer {
         Ok(answer) => answer.map(Json),
         Err(e) => {
@@ -2140,7 +2174,9 @@ fn pump(
         while let Ok(command) = requests.try_recv() {
             admin(command, &s, &mut db, recorder, &mut worlds, &Stop::on(&halt));
         }
-        s.people.watched.take(&mut followed);
+        s.people.watched.take(&mut followed, |id| {
+            worlds.iter().find(|l| l.id == id && !l.stopped).map(|l| &l.world)
+        });
         let mut advanced = 0;
         let round = Instant::now();
         let mut commits = Duration::ZERO;
@@ -2451,10 +2487,10 @@ async fn run() -> Result<()> {
         vec![]
     });
     let people = Arc::new(People::open(&a.people.clone().unwrap_or_else(|| people::path_of(&a.db))));
-    let (lines, copies, stop) = (people.clone(), records.clone(), Stop::on(&halt));
-    std::thread::spawn(move || {
+    let (kept, copies, stop) = (people.clone(), records.clone(), Stop::on(&halt));
+    let caretaker = std::thread::spawn(move || {
         jobs::give_way();
-        lines.follow_lines(&copies, &stop);
+        kept.tend(&copies, &stop);
     });
     let state = Arc::new(App {
         requests,
@@ -2476,12 +2512,13 @@ async fn run() -> Result<()> {
         log_changes: Semaphore::new(OPEN_CHANGES),
         opened: Mutex::new(None),
         records,
-        visits: Gate::of_readers(&halt),
-        checks: Gate::of_readers(&halt),
+        visits: Gate::of_readers(&halt, 1),
+        checks: Gate::of_readers(&halt, 1),
+        pages: Gate::of_readers(&halt, 2),
         question: question::Kept::default(),
         about,
         prepared,
-        people,
+        people: people.clone(),
         told: Mutex::default(),
     });
     let (ended, rx) = tokio::sync::oneshot::channel();
@@ -2579,9 +2616,14 @@ async fn run() -> Result<()> {
             tokio::time::sleep(CLOSE_TIME).await;
         } => ()
     }
-    worker
-        .join()
-        .map_err(|_| anyhow!("simulation thread panicked"))??;
+    let result = worker.join();
+    let end = Instant::now() + END_TIME;
+    while !caretaker.is_finished() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // After the worlds, which take the longest: people may write until then.
+    people.close();
+    result.map_err(|_| anyhow!("simulation thread panicked"))??;
     Ok(())
 }
 

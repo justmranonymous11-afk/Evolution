@@ -9,14 +9,14 @@
 use crate::{
     history,
     jobs::Stop,
-    record::{self, body_of, utc, whereabouts, Origin, Records, Whereabouts, ENGINE_COMMIT},
+    record::{self, body_of, utc, whereabouts, Genes, Origin, Records, Whereabouts, ENGINE_COMMIT},
     refusal::{Refusal, Why},
     views::{View, CELLS},
     watch::{self, Track, Watched, Way},
 };
 use anyhow::{ensure, Context, Result};
 use rusqlite::{
-    params, params_from_iter, types::Value as Cell, Connection, OpenFlags, OptionalExtension, Row,
+    params, params_from_iter, types::Value as Cell, Connection, ErrorCode, OpenFlags, OptionalExtension, Row,
     Transaction, TransactionBehavior,
 };
 use serde_json::{json, Map, Value};
@@ -37,14 +37,28 @@ pub const KEY_HEADER: &str = "x-genesis-key";
 const WATCHES_A_DAY: u64 = 40;
 const SPECIMENS_A_DAY: u64 = 20;
 const NOTES_A_DAY: u64 = 20;
-/// Entries that all browsers together may add in a minute.
+/// Looks of one browser that are stored in one UTC day. Later ones are not stored, and it is told so.
+const LOOKS_A_DAY: u32 = 600;
+/// Entries that all browsers together may add in a minute, and one of them.
 const WRITES_A_MINUTE: usize = 60;
+const OWN_WRITES_A_MINUTE: usize = 30;
+/// The part of both that looks may use. They cost a person nothing, so they never fill the log.
+const LOOKS_A_MINUTE: usize = 40;
+const OWN_LOOKS_A_MINUTE: usize = 12;
 const MINUTE: Duration = Duration::from_secs(60);
+/// Watches that one browser may have open at the same time.
+pub const OWN_WATCHES: usize = 4;
 /// Most characters of a name or signature, and of a text.
 const NAME_MAX: usize = 40;
 const TEXT_MAX: usize = 280;
 /// A watch without an answer counts as not finished after this time, and its way is forgotten.
 const WATCH_OPEN: Duration = Duration::from_secs(30 * 60);
+/// How long a visitor waits for a log that somebody else has locked, and how long the work behind the
+/// scenes does, which comes again.
+const BUSY: Duration = Duration::from_secs(5);
+const BRIEFLY: Duration = Duration::from_millis(200);
+/// Time between two tries after a fault.
+const RETRY: Duration = Duration::from_secs(3);
 /// How long the visits of all places are given again.
 const LOOKS_KEPT: Duration = Duration::from_secs(10);
 const CHECK_KEPT: Duration = Duration::from_secs(60);
@@ -70,15 +84,28 @@ const TABLES: &str = "
  CREATE TRIGGER IF NOT EXISTS entry_is_not_removed BEFORE DELETE ON entry BEGIN SELECT RAISE(ABORT,'an entry is never removed'); END;
  CREATE INDEX IF NOT EXISTS entry_author ON entry(author,kind,utc);
  CREATE INDEX IF NOT EXISTS entry_kind ON entry(kind,seq);
- CREATE INDEX IF NOT EXISTS entry_place ON entry(world_key,cell,utc) WHERE kind='look';
+ CREATE INDEX IF NOT EXISTS entry_world ON entry(world_key,kind,seq);
+ DROP INDEX IF EXISTS entry_place;
+ DROP INDEX IF EXISTS entry_no_look;
  CREATE INDEX IF NOT EXISTS entry_words ON entry(text_hash) WHERE text_hash IS NOT NULL;
- CREATE INDEX IF NOT EXISTS entry_no_look ON entry(seq) WHERE kind<>'look';
  CREATE UNIQUE INDEX IF NOT EXISTS entry_answer ON entry(json_extract(body,'$.opened_seq')) WHERE kind='watch' AND json_extract(body,'$.stage')='answered';
  CREATE TABLE IF NOT EXISTS words(hash BLOB PRIMARY KEY,salt BLOB,value TEXT,state TEXT NOT NULL) WITHOUT ROWID;
  CREATE TABLE IF NOT EXISTS specimen(number INTEGER PRIMARY KEY,seq INTEGER NOT NULL UNIQUE,world_key TEXT NOT NULL,organism INTEGER NOT NULL,birth_tick INTEGER NOT NULL,digest BLOB NOT NULL,data TEXT NOT NULL,UNIQUE(world_key,organism));
  CREATE TABLE IF NOT EXISTS standing(number INTEGER PRIMARY KEY,state TEXT NOT NULL,living INTEGER NOT NULL,dormant INTEGER NOT NULL,at_tick INTEGER NOT NULL,line_ended INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS track(seq INTEGER PRIMARY KEY,data BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS seen(mark BLOB PRIMARY KEY) WITHOUT ROWID;
+ CREATE TABLE IF NOT EXISTS look_place(world_key TEXT NOT NULL,cell INTEGER NOT NULL,visits INTEGER NOT NULL,last_utc TEXT NOT NULL,PRIMARY KEY(world_key,cell)) WITHOUT ROWID;
+ CREATE TABLE IF NOT EXISTS look_day(day TEXT NOT NULL,world_key TEXT NOT NULL,looks INTEGER NOT NULL,places INTEGER NOT NULL,PRIMARY KEY(day,world_key)) WITHOUT ROWID;
+ CREATE TABLE IF NOT EXISTS look_day_place(day TEXT NOT NULL,world_key TEXT NOT NULL,cell INTEGER NOT NULL,PRIMARY KEY(day,world_key,cell)) WITHOUT ROWID;
+";
+
+/// The three tables of looks repeat what the entries say, so that no answer has to go through all of
+/// them. This counts them again from the entries.
+const COUNT_LOOKS: &str = "
+ DELETE FROM look_place; DELETE FROM look_day; DELETE FROM look_day_place;
+ INSERT INTO look_place SELECT world_key,cell,COUNT(*),MAX(utc) FROM entry WHERE kind='look' GROUP BY 1,2;
+ INSERT INTO look_day SELECT substr(utc,1,10),world_key,COUNT(*),COUNT(DISTINCT cell) FROM entry WHERE kind='look' GROUP BY 1,2;
+ INSERT INTO look_day_place SELECT DISTINCT substr(utc,1,10),world_key,cell FROM entry WHERE kind='look';
 ";
 
 /// The file of the log that belongs to a database.
@@ -202,10 +229,7 @@ impl Words {
             if text.chars().count() > most {
                 return Err(Refusal::parameter(key, format!("it has more than {most} characters")));
             }
-            // Signs that break lines or turn the direction of writing could make it look like
-            // something else than the words of a person.
-            let odd = |c: char| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-            let clean: String = text.chars().map(|c| if odd(c) { ' ' } else { c }).collect();
+            let clean = visible(text);
             let clean = clean.trim();
             Ok((!clean.is_empty()).then(|| clean.to_string()))
         };
@@ -233,6 +257,35 @@ impl Words {
         out["state"] = state.unwrap_or("none").into();
         out
     }
+}
+
+/// The text with a space for every sign that nobody sees: those that break lines or turn the direction
+/// of writing, and those without any shape. A text must look like what it says, to a reader and to the
+/// owner who shows it, and an empty one must be empty.
+fn visible(text: &str) -> String {
+    let joins = |c: char| matches!(c, '\u{200c}' | '\u{200d}');
+    let varies = |c: char| matches!(c, '\u{fe0e}' | '\u{fe0f}');
+    let unseen = |c: char| {
+        c.is_control()
+            || matches!(c,
+                '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+    };
+    let shape = |c: Option<&char>| c.is_some_and(|&c| !c.is_whitespace() && !unseen(c));
+    let all: Vec<char> = text.chars().collect();
+    let keep = |(k, &c): (usize, &char)| {
+        let (before, after) = (k.checked_sub(1).and_then(|k| all.get(k)), all.get(k + 1));
+        let kept = match c {
+            // Some scripts and emoji are written with one of these between two signs, or after one.
+            c if joins(c) => (shape(before) || before.is_some_and(|&b| varies(b))) && shape(after),
+            c if varies(c) => shape(before),
+            c => !unseen(c),
+        };
+        if kept { c } else { ' ' }
+    };
+    all.iter().enumerate().map(keep).collect()
 }
 
 /// 16 bytes that nobody can guess. The hasher of the standard library takes its key from the random
@@ -266,13 +319,57 @@ struct New<'a> {
     author: Option<&'a Author>,
 }
 
+/// An entry that a browser added in the last minute.
+struct Recent {
+    at: Instant,
+    by: [u8; 32],
+    look: bool,
+}
+
+/// How much the browsers add. Only in memory: who looked where is not stored.
+#[derive(Default)]
+struct Traffic {
+    recent: VecDeque<Recent>,
+    /// Looks of each browser on this day.
+    day: String,
+    looks: BTreeMap<[u8; 32], u32>,
+}
+
+impl Traffic {
+    /// Forgets what lies back too far.
+    fn pass(&mut self, day: &str) {
+        while self.recent.front().is_some_and(|r| r.at.elapsed() >= MINUTE) {
+            self.recent.pop_front();
+        }
+        if self.day != day {
+            (self.day, self.looks) = (day.into(), BTreeMap::new());
+        }
+    }
+
+    fn has_room(&self, by: &[u8; 32], look: bool) -> bool {
+        let count = |own: bool, looks: bool| {
+            self.recent.iter().filter(|r| (!own || r.by == *by) && (!looks || r.look)).count()
+        };
+        count(false, false) < WRITES_A_MINUTE
+            && count(true, false) < OWN_WRITES_A_MINUTE
+            && (!look || (count(false, true) < LOOKS_A_MINUTE && count(true, true) < OWN_LOOKS_A_MINUTE))
+    }
+
+    fn add(&mut self, new: Recent) {
+        if new.look {
+            *self.looks.entry(new.by).or_default() += 1;
+        }
+        self.recent.push_back(new);
+    }
+}
+
 /// One transaction of the log: either all of it is stored or nothing.
 struct Page<'a> {
     tx: &'a Transaction<'a>,
     now: String,
-    /// Entries that people may still add in this minute.
-    room: usize,
-    added: usize,
+    traffic: &'a Traffic,
+    /// Counts once the transaction is stored.
+    admitted: Option<Recent>,
 }
 
 impl Page<'_> {
@@ -286,14 +383,18 @@ impl Page<'_> {
         Ok(last.unwrap_or_else(|| (0, blake3::hash(FIRST.as_bytes()).as_bytes().to_vec())))
     }
 
-    /// Adds an entry and says its number.
-    fn add(&mut self, new: New) -> Result<Result<u64, Refusal>> {
-        if new.author.is_some() {
-            if self.added >= self.room {
-                return Ok(Err(Why::log_busy.into()));
-            }
-            self.added += 1;
+    /// Refuses an entry of a browser when too many came in the last minute. The answer to an open watch
+    /// does not ask: there is one for each watch, and without it the watch would count as not finished.
+    fn admit(&mut self, author: &Author, look: bool) -> Result<(), Refusal> {
+        if !self.traffic.has_room(&author.0, look) {
+            return Err(Why::log_busy.into());
         }
+        self.admitted = Some(Recent { at: Instant::now(), by: author.0, look });
+        Ok(())
+    }
+
+    /// Adds an entry and says its number.
+    fn add(&mut self, new: New) -> Result<u64> {
         let (last, prev) = self.last()?;
         let text_hash = new.words.map(|w| Words::hash(&w.salt, &w.value).to_vec());
         let mut e = Entry {
@@ -324,7 +425,7 @@ impl Page<'_> {
                 e.prev, e.hash
             ],
         )?;
-        Ok(Ok(e.seq))
+        Ok(e.seq)
     }
 
     /// Refuses when this browser has reached its limit for today.
@@ -367,19 +468,55 @@ macro_rules! told {
 
 struct Writer {
     db: Option<Connection>,
-    /// When people added the entries of the last minute.
-    recent: VecDeque<Instant>,
+    /// Whether it was ever open. Then a file that is gone is not replaced by an empty one.
+    known: bool,
+    traffic: Traffic,
+}
+
+impl Writer {
+    /// Moves the journal of the file into it and empties it. Until then a copy of the file alone lacks
+    /// the newest entries, and deleted words can still be read in the journal. False when a reader
+    /// holds it back for longer than `most`.
+    fn empty_journal(&self, most: Duration) -> bool {
+        let Some(db) = &self.db else { return false };
+        let _ = db.busy_timeout(most);
+        let busy = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0));
+        let _ = db.busy_timeout(BUSY);
+        matches!(busy, Ok(0))
+    }
 }
 
 type Kept<T> = Option<(Instant, T)>;
+
+/// A watch that has no answer yet.
+struct Open {
+    at: Instant,
+    by: Author,
+    track: Arc<Track>,
+}
+
+impl Open {
+    /// Seconds until its place is free by itself, at the speed of its world so far.
+    fn seconds_left(&self) -> f64 {
+        let age = self.at.elapsed();
+        let forgotten = WATCH_OPEN.saturating_sub(age).as_secs_f64();
+        match self.track.passed_and_left() {
+            (0, _) => forgotten,
+            (passed, left) => forgotten.min(left as f64 * age.as_secs_f64() / passed as f64),
+        }
+    }
+}
 
 pub struct People {
     path: PathBuf,
     log: Mutex<Writer>,
     offline: AtomicBool,
+    /// Whether the journal has entries that the file itself lacks, and whether it has deleted words.
+    journal: AtomicBool,
+    deleted: AtomicBool,
     pub watched: Watched,
-    /// Ways of the watches opened in the last half hour, by the number of their entry.
-    tracks: Mutex<BTreeMap<u64, (Instant, Arc<Track>)>>,
+    /// The watches opened in the last half hour, by the number of their entry.
+    tracks: Mutex<BTreeMap<u64, Open>>,
     looks: Mutex<BTreeMap<String, (Instant, Value)>>,
     checked: Mutex<Kept<Value>>,
 }
@@ -392,17 +529,19 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl People {
     /// Opens the log, or makes an empty one. When that fails the server runs without it and says so.
     pub fn open(path: &Path) -> Self {
-        let db = Self::connect(path);
+        let db = Self::connect(path, BUSY);
         if let Err(e) = &db {
             eprintln!("[world-server] the people log is offline: {}: {e:#}", path.display());
         }
+        let writer = Writer { known: db.is_ok(), db: db.ok(), traffic: Traffic::default() };
+        // What the last server left there, perhaps with deleted words in it.
+        let left = !writer.empty_journal(BRIEFLY);
         Self {
             path: path.into(),
-            offline: AtomicBool::new(db.is_err()),
-            log: Mutex::new(Writer {
-                db: db.ok(),
-                recent: VecDeque::new(),
-            }),
+            offline: AtomicBool::new(writer.db.is_none()),
+            journal: AtomicBool::new(left),
+            deleted: AtomicBool::new(left),
+            log: Mutex::new(writer),
             watched: Watched::default(),
             tracks: Mutex::default(),
             looks: Mutex::default(),
@@ -410,9 +549,9 @@ impl People {
         }
     }
 
-    fn connect(path: &Path) -> Result<Connection> {
-        let db = Connection::open(path)?;
-        db.busy_timeout(Duration::from_secs(5))?;
+    fn connect(path: &Path, busy: Duration) -> Result<Connection> {
+        let mut db = Connection::open(path)?;
+        db.busy_timeout(busy)?;
         // An answer that says "stored" must be true after a power cut too, and deleted words must be
         // gone from the file.
         db.execute_batch(
@@ -420,12 +559,20 @@ impl People {
         )?;
         let format: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(format <= FORMAT, "it was written by a newer server");
-        db.execute_batch(TABLES)?;
-        db.execute(
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(TABLES)?;
+        tx.execute(
             "INSERT INTO about SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM about)",
             [utc(SystemTime::now())],
         )?;
-        db.execute_batch(&format!("PRAGMA user_version={FORMAT}"))?;
+        // A file from before these tables, or one that an older server went on with.
+        let same = "SELECT (SELECT COUNT(*) FROM entry WHERE kind='look')=(SELECT COALESCE(SUM(visits),0) FROM look_place)";
+        if !tx.query_row(same, [], |r| r.get::<_, bool>(0))? {
+            tx.execute_batch(COUNT_LOOKS)?;
+        }
+        tx.execute_batch(&format!("PRAGMA user_version={FORMAT}"))?;
+        tx.commit()?;
+        db.busy_timeout(BUSY)?;
         Ok(db)
     }
 
@@ -433,9 +580,11 @@ impl People {
         self.offline.load(Ordering::Acquire)
     }
 
+    /// Reads the log as it is now: nothing that is added meanwhile shows up in the middle of an answer.
     fn reader(&self) -> Result<Connection> {
         let db = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        db.busy_timeout(Duration::from_secs(5))?;
+        db.busy_timeout(BUSY)?;
+        db.execute_batch("BEGIN")?;
         Ok(db)
     }
 
@@ -444,6 +593,7 @@ impl People {
         let mut writer = lock(&self.log);
         let result = Self::write_on(&mut writer, f);
         self.offline.store(result.is_err(), Ordering::Release);
+        self.journal.fetch_or(matches!(result, Ok(Ok(_))), Ordering::AcqRel);
         result
     }
 
@@ -451,25 +601,118 @@ impl People {
         writer: &mut Writer,
         f: impl FnOnce(&mut Page) -> Result<Result<T, Refusal>>,
     ) -> Result<Result<T, Refusal>> {
-        let Writer { db, recent } = writer;
+        let Writer { db, traffic, .. } = writer;
         let db = db.as_mut().context("it could not be opened")?;
-        while recent.front().is_some_and(|t| t.elapsed() >= MINUTE) {
-            recent.pop_front();
-        }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut page = Page {
-            tx: &tx,
-            now: utc(SystemTime::now()),
-            room: WRITES_A_MINUTE.saturating_sub(recent.len()),
-            added: 0,
-        };
+        let now = utc(SystemTime::now());
+        traffic.pass(&now[..10]);
+        let mut page = Page { tx: &tx, now, traffic, admitted: None };
         let result = f(&mut page)?;
-        let added = page.added;
+        let admitted = page.admitted;
         if result.is_ok() {
             tx.commit()?;
-            recent.extend(std::iter::repeat_n(Instant::now(), added));
+            admitted.into_iter().for_each(|new| traffic.add(new));
         }
         Ok(result)
+    }
+
+    // -------------------------------------------------------------- behind the scenes
+
+    /// Whether the log takes entries again after a fault. A write tells, and nobody has to send one:
+    /// the page asks nobody to write while the log is offline.
+    fn is_back(&self) -> bool {
+        let answers = |db: &Connection| -> rusqlite::Result<()> {
+            db.busy_timeout(BRIEFLY)?;
+            let written = db.execute("UPDATE about SET began_utc=began_utc", []);
+            db.busy_timeout(BUSY)?;
+            written.map(|_| ())
+        };
+        let mut writer = lock(&self.log);
+        let (back, usable) = match writer.db.as_ref().map(answers) {
+            Some(Ok(())) => (true, true),
+            Some(Err(e)) => (false, e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)),
+            None => (false, false),
+        };
+        if !usable {
+            writer.db = None;
+            if !writer.known || self.path.exists() {
+                writer.db = Self::connect(&self.path, BRIEFLY).ok().filter(|db| answers(db).is_ok());
+            }
+            writer.known |= writer.db.is_some();
+        }
+        let back = back || (!usable && writer.db.is_some());
+        self.offline.store(!back, Ordering::Release);
+        back
+    }
+
+    /// Takes deleted words out of the journal as well, and brings all entries into the file itself.
+    /// False when somebody reads just now; then `tend` comes back to it.
+    fn empty_journal(&self, most: Duration) -> bool {
+        let writer = lock(&self.log);
+        let done = writer.empty_journal(most);
+        if done {
+            self.journal.store(false, Ordering::Release);
+            self.deleted.store(false, Ordering::Release);
+        }
+        done
+    }
+
+    /// Ends the log: everything lies in the one file then. Nothing can be added afterwards.
+    pub fn close(&self) {
+        if !self.empty_journal(BUSY) {
+            eprintln!("[world-server] somebody still reads {}: copy its -wal file with it", self.path.display());
+        }
+        lock(&self.log).db = None;
+        self.offline.store(true, Ordering::Release);
+    }
+
+    /// Looks after the log until the server stops: counts after each stored copy what became of the
+    /// lines of all specimens, finds out when the log answers again, and keeps its journal short. For
+    /// a thread of its own.
+    pub fn tend(&self, records: &Records, stop: &Stop) {
+        // By world: the key, and what its lines were when they were last counted.
+        let mut lines = BTreeMap::<u32, (String, Lines)>::new();
+        let mut seen = BTreeMap::new();
+        let (mut emptied, mut told) = (Instant::now(), None);
+        while stop.check().is_ok() {
+            if self.is_offline() {
+                if !self.is_back() {
+                    stop.sleep(RETRY);
+                    continue;
+                }
+                eprintln!("[world-server] the people log takes entries again");
+            }
+            let old = emptied.elapsed() >= MINUTE && self.journal.load(Ordering::Acquire);
+            if old || self.deleted.load(Ordering::Acquire) {
+                self.empty_journal(BRIEFLY);
+                emptied = Instant::now();
+            }
+            let mut failed = false;
+            for (world, tick) in records.new_copies(&seen, Duration::from_secs(1)) {
+                let Some(origin) = records.origin(world) else { continue };
+                let known = lines.entry(world).or_default();
+                if known.0 != origin.key || known.1.tick > tick {
+                    *known = (origin.key.clone(), Lines::default());
+                }
+                match self.count_lines(records, world, tick, &origin.key, &mut known.1, stop) {
+                    // Only what is stored is done; anything else is counted again.
+                    Ok(()) => {
+                        seen.insert(world, tick);
+                    }
+                    Err(e) => {
+                        if stop.check().is_ok() && told != Some((world, tick)) {
+                            eprintln!("[world-server] the lines of the specimens are not counted yet at tick {tick}: {e:#}");
+                            told = Some((world, tick));
+                        }
+                        *known = Default::default();
+                        failed = true;
+                    }
+                }
+            }
+            if failed {
+                stop.sleep(RETRY);
+            }
+        }
     }
 
     // -------------------------------------------------------------- looks
@@ -484,12 +727,16 @@ impl People {
             return Ok(Err(Why::not_recorded.into()));
         }
         let key = &here.origin.key;
-        // The visit itself is not stored, so that two looks of one visit are not tied together.
+        // Neither the visit nor the browser is stored, so that nobody can tell where one person went.
         let mark = blake3::hash(format!("{visit}|{key}|{cell}").as_bytes());
         self.write(|page| {
-            let new = page.tx.execute("INSERT OR IGNORE INTO seen VALUES(?1)", [mark.as_bytes()])? == 1;
+            let looked = page.tx.prepare_cached("SELECT 1 FROM seen WHERE mark=?1")?.exists([mark.as_bytes()])?;
+            let today = page.traffic.looks.get(&author.0).copied().unwrap_or(0);
+            let new = !looked && today < LOOKS_A_DAY;
             if new {
-                told!(page.add(New {
+                told!(page.admit(author, true));
+                page.tx.execute("INSERT INTO seen VALUES(?1)", [mark.as_bytes()])?;
+                page.add(New {
                     kind: "look",
                     world_key: key,
                     tick: here.now.tick,
@@ -497,14 +744,21 @@ impl People {
                     organism: None,
                     body: json!({}),
                     words: None,
-                    author: Some(author),
-                })?);
+                    author: None,
+                })?;
+                let (now, day) = (&page.now, page.day());
+                page.tx.execute(
+                    "INSERT INTO look_place VALUES(?1,?2,1,?3) ON CONFLICT DO UPDATE SET visits=visits+1,last_utc=excluded.last_utc",
+                    params![key, cell, now],
+                )?;
+                let place = "INSERT OR IGNORE INTO look_day_place VALUES(?1,?2,?3)";
+                let place = page.tx.execute(place, params![day, key, cell])?;
+                page.tx.execute(
+                    "INSERT INTO look_day VALUES(?1,?2,1,?3) ON CONFLICT DO UPDATE SET looks=looks+1,places=places+excluded.places",
+                    params![day, key, place as i64],
+                )?;
             }
-            let visits: u64 = page.tx.query_row(
-                "SELECT COUNT(*) FROM entry WHERE kind='look' AND world_key=?1 AND cell=?2",
-                params![key, cell],
-                |r| r.get(0),
-            )?;
+            let visits = visits_of(page.tx, key, cell)?.map_or(0, |v| v.0);
             Ok(Ok((new, json!({"world_key": key, "cell": cell, "stored": new, "visits": visits}))))
         })
     }
@@ -517,7 +771,7 @@ impl People {
         if !kept.contains_key(key) {
             let db = self.reader()?;
             let mut visits = vec![0u64; CELLS];
-            let mut s = db.prepare("SELECT cell,COUNT(*) FROM entry WHERE kind='look' AND world_key=?1 GROUP BY cell")?;
+            let mut s = db.prepare("SELECT cell,visits FROM look_place WHERE world_key=?1")?;
             let mut rows = s.query([key])?;
             while let Some(r) = rows.next()? {
                 if let Some(v) = visits.get_mut(r.get::<_, usize>(0)?) {
@@ -534,11 +788,8 @@ impl People {
     pub fn place_looks(&self, here: &Here, cell: u64) -> record::Reply {
         told!(place(cell));
         let db = self.reader()?;
-        let (visits, last): (u64, Option<String>) = db.query_row(
-            "SELECT COUNT(*),MAX(utc) FROM entry WHERE kind='look' AND world_key=?1 AND cell=?2",
-            params![here.origin.key, cell],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let (visits, last) = visits_of(&db, &here.origin.key, cell)?.unzip();
+        let visits = visits.unwrap_or(0);
         let answer = json!({"log_began_utc": began(&db)?, "cell": cell, "visits": visits, "last_utc": last});
         Ok(Ok(about(here, answer)))
     }
@@ -566,13 +817,18 @@ impl People {
         candidates.sort_unstable();
         // Held until the new way is in it, so that there are never more than `MOST`.
         let mut tracks = lock(&self.tracks);
-        tracks.retain(|_, (opened, _)| opened.elapsed() < WATCH_OPEN);
-        if tracks.values().filter(|(_, t)| !t.is_over()).count() >= watch::MOST {
-            return Ok(Err(Refusal::new(Why::try_again).with("seconds", 10)));
+        tracks.retain(|_, open| open.at.elapsed() < WATCH_OPEN);
+        for (own, most) in [(false, watch::MOST), (true, OWN_WATCHES)] {
+            let open = || tracks.values().filter(|o| !o.track.is_over() && (!own || o.by == *author));
+            if open().count() >= most {
+                let first = open().map(Open::seconds_left).fold(f64::INFINITY, f64::min);
+                return Ok(Err(Refusal::new(Why::try_again).with("seconds", first.ceil().max(1.0) as u64)));
+            }
         }
         let mut chosen = 0;
         let opened = self.write(|page| {
             told!(page.within(Why::limit_watches, "watch", true, author, WATCHES_A_DAY)?);
+            told!(page.admit(author, false));
             let seq = page.last()?.0 + 1;
             let (value, index) = watch::draw(seq, now.tick, candidates.len());
             chosen = candidates[index].1;
@@ -582,7 +838,7 @@ impl People {
                 [],
                 |r| r.get(0),
             )?;
-            told!(page.add(New {
+            page.add(New {
                 kind: "watch",
                 world_key: &here.origin.key,
                 tick: now.tick,
@@ -595,7 +851,7 @@ impl People {
                 }),
                 words: None,
                 author: Some(author),
-            })?);
+            })?;
             Ok(Ok((
                 seq,
                 json!({
@@ -617,18 +873,27 @@ impl People {
         let (seq, answer) = told!(opened);
         let track = Arc::new(Track::new(here.world, now, &now.life.organisms[chosen]));
         self.watched.follow(track.clone());
-        tracks.insert(seq, (Instant::now(), track));
+        tracks.insert(seq, Open { at: Instant::now(), by: *author, track });
         Ok(Ok((true, answer)))
     }
 
-    /// `POST /api/watch/{seq}/answer`. `find` gives the world with a key while it runs here.
+    /// The first tick from which the way of a watch is measured. Blocking: the simulation thread takes a
+    /// watch between two batches, and what the body did since the picture nobody recorded. `None` when
+    /// that takes longer than `most`, or when the body was not awake any more.
+    pub fn watch_begins(&self, seq: u64, most: Duration) -> Option<u64> {
+        let track = lock(&self.tracks).get(&seq).map(|o| o.track.clone());
+        track?.begins(most)
+    }
+
+    /// `POST /api/watch/{seq}/answer`. `find` gives the world with a key while it runs here, the one
+    /// with the given number where two copies have the same key.
     pub fn answer_watch<'a>(
         &self,
         author: &Author,
         seq: u64,
         ask: &Answer,
         records: &Records,
-        find: impl Fn(&str) -> Option<(u32, &'a View)>,
+        find: impl Fn(&str, Option<u32>) -> Option<(u32, &'a View)>,
     ) -> Reply {
         let opened = one(&self.reader()?, seq)?.filter(|e| e.kind == "watch");
         let opened = opened.map(|e| (serde_json::from_str::<Value>(&e.body).unwrap_or_default(), e));
@@ -640,9 +905,11 @@ impl People {
         }
         let key = opened.world_key.unwrap_or_default();
         let (began, organism) = (opened.tick.unwrap_or(0), opened.organism.unwrap_or(0));
-        let world = find(&key);
+        let track = lock(&self.tracks).get(&seq).map(|o| o.track.clone());
+        let world = find(&key, track.as_ref().map(|t| t.world));
         let (from, to) = told!(ask.ticks(began, world.map(|w| w.1.tick)));
-        let track = lock(&self.tracks).get(&seq).map(|t| t.1.clone());
+        // It counts as not finished already, and a number that was given out does not change later.
+        let late = opened.utc <= utc(SystemTime::now() - WATCH_OPEN);
         let mut end = to;
         if ask.answer == "died" {
             let death = match world {
@@ -662,29 +929,34 @@ impl People {
             "water_carried_it" | "did_not_move" => own >= 1.0,
             _ => false,
         });
-        self.write(|page| {
+        let answered = self.write(|page| {
             if one_answer(page.tx, seq)? {
                 return Ok(Err(Why::already_answered.into()));
             }
             let stored = way.as_ref().map(Way::bytes);
-            let added = told!(page.add(New {
+            let mut entry = json!({
+                "number": body["number"], "stage": "answered", "opened_seq": seq, "answer": ask.answer,
+                "from_tick": from, "to_tick": to, "own_mm": own, "water_mm": way.as_ref().map(Way::water_mm),
+                "rose_mm": way.as_ref().map(Way::rose_mm), "disagree": disagree,
+                "track": stored.as_ref().map(|b| blake3::hash(b).to_hex().to_string())
+            });
+            if late {
+                entry["late"] = true.into();
+            }
+            let added = page.add(New {
                 kind: "watch",
                 world_key: &key,
                 tick: to,
                 cell: opened.cell,
                 organism: Some(organism),
-                body: json!({
-                    "number": body["number"], "stage": "answered", "opened_seq": seq, "answer": ask.answer,
-                    "from_tick": from, "to_tick": to, "own_mm": own, "water_mm": way.as_ref().map(Way::water_mm),
-                    "rose_mm": way.as_ref().map(Way::rose_mm), "disagree": disagree,
-                    "track": stored.as_ref().map(|b| blake3::hash(b).to_hex().to_string())
-                }),
+                body: entry,
                 words: ask.words.as_ref(),
                 author: Some(author),
-            })?);
+            })?;
             if let Some(bytes) = stored {
                 page.tx.execute("INSERT INTO track VALUES(?1,?2)", params![seq, bytes])?;
             }
+            let counts = WatchCounts::of(page.tx, &key, "")?;
             Ok(Ok((
                 true,
                 json!({
@@ -704,53 +976,35 @@ impl People {
                         "water_path_mm": w.water_path()
                     })),
                     "disagree": disagree,
-                    "counts": counts_json(&Self::watch_counts(page.tx, &key, "")?.0)
+                    "late": late,
+                    "counts": counts_json(&counts.all),
+                    "counts_by_lot": counts_json(&counts.by_lot)
                 }),
             )))
-        })
-    }
-
-    /// Answers of all watches of a world, and by the days from `since` on.
-    fn watch_counts(db: &Connection, key: &str, since: &str) -> Result<(Counts, BTreeMap<String, Counts>)> {
-        let (mut all, mut days) = (Counts::default(), BTreeMap::<String, Counts>::new());
-        let mut add = |day: String, answer: &str, n: u64| {
-            let Some(k) = ANSWERS.iter().position(|a| *a == answer) else {
-                return;
-            };
-            all[k] += n;
-            if day.as_str() >= since {
-                days.entry(day).or_default()[k] += n;
+        })?;
+        if answered.is_ok() {
+            // Its place is free for the next one.
+            if let Some(open) = lock(&self.tracks).remove(&seq) {
+                open.track.end();
             }
-        };
-        let mut s = db.prepare(
-            "SELECT substr(utc,1,10),json_extract(body,'$.answer'),COUNT(*) FROM entry
-             WHERE kind='watch' AND world_key=?1 AND json_extract(body,'$.stage')='answered' GROUP BY 1,2",
-        )?;
-        let mut rows = s.query([key])?;
-        while let Some(r) = rows.next()? {
-            add(r.get(0)?, &r.get::<_, String>(1)?, r.get(2)?);
         }
-        let mut s = db.prepare(
-            "SELECT substr(o.utc,1,10),COUNT(*) FROM entry o
-             WHERE o.kind='watch' AND o.world_key=?1 AND json_extract(o.body,'$.stage')='opened' AND o.utc<=?2 AND NOT EXISTS
-             (SELECT 1 FROM entry WHERE kind='watch' AND json_extract(body,'$.stage')='answered' AND json_extract(body,'$.opened_seq')=o.seq)
-             GROUP BY 1",
-        )?;
-        let late = utc(SystemTime::now() - WATCH_OPEN);
-        let mut rows = s.query([key, &late])?;
-        while let Some(r) = rows.next()? {
-            add(r.get(0)?, "not_finished", r.get(1)?);
-        }
-        Ok((all, days))
+        Ok(answered)
     }
 
     /// `GET /api/watches/{world}`
     pub fn watches(&self, here: &Here, days: u64) -> record::Reply {
         let since = utc(SystemTime::now() - Duration::from_secs(86_400 * (days - 1)));
-        let (all, days) = Self::watch_counts(&self.reader()?, &here.origin.key, &since[..10])?;
-        let days: Vec<Value> =
-            days.into_iter().map(|(day, n)| json!({"day_utc": day, "counts": counts_json(&n)})).collect();
-        Ok(Ok(about(here, json!({"counts": counts_json(&all), "days": days}))))
+        let counts = WatchCounts::of(&self.reader()?, &here.origin.key, &since[..10])?;
+        let day = |(day, (all, by_lot)): (String, (Counts, Counts))| {
+            json!({"day_utc": day, "counts": counts_json(&all), "counts_by_lot": counts_json(&by_lot)})
+        };
+        let days: Vec<Value> = counts.days.into_iter().map(day).collect();
+        let answer = json!({
+            "counts": counts_json(&counts.all),
+            "counts_by_lot": counts_json(&counts.by_lot),
+            "days": days
+        });
+        Ok(Ok(about(here, answer)))
     }
 
     // -------------------------------------------------------------- specimens and notes
@@ -771,10 +1025,11 @@ impl People {
         let key = &here.origin.key;
         let reader = records.reader(here.world, now.tick)?;
         let birth = reader.birth(here.world, organism)?.filter(|b| b.tick <= now.tick);
-        let not_on_record = || Refusal::new(Why::not_on_record).with("id", organism);
         let Some(birth) = birth else {
-            return Ok(Err(not_on_record()));
+            return Ok(Err(Refusal::new(Why::not_on_record).with("id", organism)));
         };
+        // For a body from before the record the genes are compared with those of its first copy.
+        let source = reader.genes_from(here.world, organism)?;
         let (state, cell, genes, genome, body) = match whereabouts(now, organism) {
             Whereabouts::Awake(o) => ("awake", o.cell, o.genome_hash(), &*o.genome, Some(body_of(o))),
             Whereabouts::Dormant(..) => {
@@ -784,19 +1039,24 @@ impl People {
             Whereabouts::Gone => {
                 return Ok(Err(match reader.death(here.world, organism)? {
                     Some((tick, ..)) => Refusal::new(Why::died_before_keep).with("tick", tick),
-                    None => not_on_record(),
+                    // It was born, but its death lies in a time without deaths on record.
+                    None => {
+                        let from = reader.deaths_from(here.world)?;
+                        Refusal::new(Why::deaths_not_recorded).with("from_tick", from)
+                    }
                 }))
             }
         };
-        let changed = genes != birth.genes;
-        if changed {
+        let differ = genes != birth.genes;
+        if differ {
             // Only a virus changes the genes of a living body, and its host counts how often.
             let host = now.patho.hosts.get(&organism);
             if host.is_none_or(|h| h.total_transductions == 0) {
-                self.correct(here, organism, birth.genes, genes)?;
+                self.correct(here, organism, (source, birth.genes), genes)?;
                 return Ok(Err(Why::genes_do_not_match.into()));
             }
         }
+        let changed = differ || source == Genes::Changed;
         let data = canonical(&plain(json!({
             "format": "genesis specimen 1",
             "world_key": key,
@@ -836,9 +1096,10 @@ impl People {
                 return Ok(Err(Refusal::new(Why::already_kept).with("id", organism).with("number", number)));
             }
             told!(page.within(Why::limit_specimens, "specimen", false, author, SPECIMENS_A_DAY)?);
+            told!(page.admit(author, false));
             let next = "SELECT 1+COALESCE(MAX(number),0) FROM specimen";
             let number: u64 = page.tx.query_row(next, [], |r| r.get(0))?;
-            let seq = told!(page.add(New {
+            let seq = page.add(New {
                 kind: "specimen",
                 world_key: key,
                 tick: now.tick,
@@ -847,7 +1108,7 @@ impl People {
                 body: json!({"number": number, "genome_hash": format!("{genes:016x}"), "digest": digest.to_hex().as_str()}),
                 words,
                 author: Some(author),
-            })?);
+            })?;
             page.tx.execute(
                 "INSERT INTO specimen VALUES(?1,?2,?3,?4,?5,?6,?7)",
                 params![number, seq, key, organism as i64, birth.tick, digest.as_bytes(), data],
@@ -865,6 +1126,7 @@ impl People {
                     "digest": digest.to_hex().as_str(),
                     "genes_match": !changed,
                     "genes_changed_since_birth": changed,
+                    "birth_genes": source.name(),
                     "words": Words::seen(words.map(|_| "waiting"), words.map(|w| w.value.as_str()), true)
                 }),
             )))
@@ -872,16 +1134,19 @@ impl People {
     }
 
     /// Writes down that the server itself has two different genes for a body, once for each.
-    fn correct(&self, here: &Here, organism: u64, birth: u64, now: u64) -> Result<()> {
+    fn correct(&self, here: &Here, organism: u64, (source, known): (Genes, u64), now: u64) -> Result<()> {
         let stored = self.write(|page| {
             let there = "SELECT 1 FROM entry WHERE kind='correction' AND world_key=?1 AND organism=?2";
             if page.tx.prepare(there)?.exists(params![here.origin.key, organism as i64])? {
                 return Ok(Ok(()));
             }
-            let text = format!(
-                "The genes of organism {organism} are {now:016x}, but its birth record says {birth:016x}. It was not kept."
-            );
-            let added = page.add(New {
+            let says = match source {
+                Genes::AtBirth => "its birth record says",
+                _ => "the first copy of this world says",
+            };
+            let text =
+                format!("The genes of organism {organism} are {now:016x}, but {says} {known:016x}. It was not kept.");
+            page.add(New {
                 kind: "correction",
                 world_key: &here.origin.key,
                 tick: here.now.tick,
@@ -891,7 +1156,7 @@ impl People {
                 words: None,
                 author: None,
             })?;
-            Ok(added.map(|_| ()))
+            Ok(Ok(()))
         })?;
         stored.map_err(|r| anyhow::anyhow!(r.text()))
     }
@@ -1006,7 +1271,8 @@ impl People {
                 }
             }
             told!(page.within(Why::limit_notes, "note", false, author, NOTES_A_DAY)?);
-            let seq = told!(page.add(New {
+            told!(page.admit(author, false));
+            let seq = page.add(New {
                 kind: "note",
                 world_key: &here.origin.key,
                 tick: note.tick.unwrap_or(now),
@@ -1015,7 +1281,7 @@ impl People {
                 body: json!({"about_seq": note.about_seq}),
                 words: Some(words),
                 author: Some(author),
-            })?);
+            })?;
             let words = Words::seen(Some("waiting"), Some(&words.value), true);
             Ok(Ok((true, json!({"seq": seq, "utc": page.now, "words": words}))))
         })
@@ -1025,27 +1291,32 @@ impl People {
 
     /// `GET /api/log`, newest first.
     pub fn log(&self, ask: &Pages, author: Option<&Author>) -> record::Reply {
-        let mut asked: Vec<Cell> = vec![(ask.before as i64).into(), (ask.limit as i64 + 1).into()];
-        let mut rule = "e.seq<?1".to_string();
-        if ask.kinds.is_empty() {
-            rule += " AND e.kind<>'look'";
-        } else {
-            let mut marks = vec![];
-            for kind in &ask.kinds {
-                if !KINDS.contains(&kind.as_str()) {
-                    return Ok(Err(Refusal::parameter("kind", format!("there is no kind {}", kind.escape_default()))));
-                }
-                asked.push(kind.clone().into());
-                marks.push(format!("?{}", asked.len()));
-            }
-            rule += &format!(" AND e.kind IN ({})", marks.join(","));
+        if let Some(kind) = ask.kinds.iter().find(|k| !KINDS.contains(&k.as_str())) {
+            return Ok(Err(Refusal::parameter("kind", format!("there is no kind {}", kind.escape_default()))));
         }
-        if let Some(key) = &ask.world_key {
-            asked.push(key.clone().into());
-            rule += &format!(" AND e.world_key=?{}", asked.len());
-        }
+        let wanted = |kind: &str| match ask.kinds.is_empty() {
+            true => kind != "look",
+            false => ask.kinds.iter().any(|k| k == kind),
+        };
         let db = self.reader()?;
-        let mut entries = entries(&db, &format!("WHERE {rule} ORDER BY e.seq DESC LIMIT ?2"), asked, author)?;
+        // The newest of each kind lie next to each other in an index, so that no answer goes through
+        // more entries than it shows, however long the log is.
+        let mut seqs: Vec<i64> = vec![];
+        for kind in KINDS.into_iter().filter(|k| wanted(k)) {
+            let mut s = db.prepare_cached(match ask.world_key {
+                Some(_) => "SELECT seq FROM entry WHERE world_key=?1 AND kind=?2 AND seq<?3 ORDER BY seq DESC LIMIT ?4",
+                None => "SELECT seq FROM entry WHERE ?1 IS NULL AND kind=?2 AND seq<?3 ORDER BY seq DESC LIMIT ?4",
+            })?;
+            let found = s.query_map(params![ask.world_key, kind, ask.before as i64, ask.limit as i64 + 1], |r| r.get(0))?;
+            for seq in found {
+                seqs.push(seq?);
+            }
+        }
+        seqs.sort_unstable_by(|a, b| b.cmp(a));
+        seqs.truncate(ask.limit as usize + 1);
+        let marks = vec!["?"; seqs.len()].join(",");
+        let rule = format!("WHERE e.seq IN ({marks}) ORDER BY e.seq DESC");
+        let mut entries = entries(&db, &rule, seqs.into_iter().map(Cell::from).collect(), author)?;
         let day = |e: Option<&Value>| e.and_then(|e| e["utc"].as_str()).map_or("", |t| &t[..10]).to_string();
         // Days with looks alone go with the entries after them, so that the pages together have all.
         let next = day(entries.get(ask.limit as usize));
@@ -1056,9 +1327,8 @@ impl People {
             _ => (day(entries.first()), day(entries.last())),
         };
         let mut s = db.prepare(
-            "SELECT substr(utc,1,10),COUNT(*),COUNT(DISTINCT world_key||'|'||cell) FROM entry
-             WHERE kind='look' AND (?1 IS NULL OR world_key=?1) AND substr(utc,1,10)<=?2
-             AND (substr(utc,1,10)>=?3 OR substr(utc,1,10)>?4) GROUP BY 1 ORDER BY 1 DESC",
+            "SELECT day,SUM(looks),SUM(places) FROM look_day
+             WHERE (?1 IS NULL OR world_key=?1) AND day<=?2 AND (day>=?3 OR day>?4) GROUP BY day ORDER BY day DESC",
         )?;
         let between = params![ask.world_key, newest, oldest, next];
         let days = s.query_map(between, |r| {
@@ -1079,7 +1349,9 @@ impl People {
         Ok(found.map(|e| json!({"entry": e})).ok_or_else(|| no_such_entry(seq)))
     }
 
-    /// `GET /api/log/check`: computes every hash again.
+    /// `GET /api/log/check`: computes every hash again, those of the words, specimens and ways that the
+    /// entries name too. What nobody can see from here is an end that was cut off: that shows only
+    /// against a newest hash that somebody noted earlier.
     pub fn check(&self, stop: &Stop) -> record::Reply {
         let mut checked = lock(&self.checked);
         if let Some((at, answer)) = checked.as_ref() {
@@ -1089,27 +1361,70 @@ impl People {
         }
         let db = self.reader()?;
         let mut s = db.prepare(&format!(
-            "SELECT {},w.salt,w.value FROM entry e LEFT JOIN words w ON w.hash=e.text_hash ORDER BY e.seq",
+            "SELECT {},w.salt,w.value,w.state FROM entry e LEFT JOIN words w ON w.hash=e.text_hash ORDER BY e.seq",
             Entry::COLUMNS
         ))?;
         let mut rows = s.query([])?;
         let mut prev = blake3::hash(FIRST.as_bytes()).as_bytes().to_vec();
         let (mut count, mut bad) = (0, None);
+        let (mut specimens, mut ways) = (0, 0);
+        let mut looks = BTreeMap::<(String, u64), u64>::new();
         while let Some(r) = rows.next()? {
-            let e = Entry::read(r)?;
             count += 1;
             if count % 4096 == 0 {
                 stop.check()?;
             }
-            // Words that are still there must be those that were hashed.
-            let words = match (r.get::<_, Option<Vec<u8>>>(12)?, r.get::<_, Option<String>>(13)?) {
-                (Some(salt), Some(value)) => Some(Words::hash(&salt, &value).to_vec()) == e.text_hash,
+            // A column that holds something else than it should is a changed entry as well.
+            let Ok(e) = Entry::read(r) else {
+                bad = bad.or(Some(count));
+                continue;
+            };
+            let words = match (&e.text_hash, words_of(r)) {
+                (None, _) => true,
+                (Some(_), Ok((None, None, Some(state)))) => state == "deleted",
+                (Some(hash), Ok((Some(salt), Some(value), Some(state)))) => {
+                    ["waiting", "shown", "hidden"].contains(&&*state) && Words::hash(&salt, &value)[..] == hash[..]
+                }
+                // Without the row, or with one that says too little.
+                _ => false,
+            };
+            let kept = match e.kind.as_str() {
+                "specimen" => {
+                    specimens += 1;
+                    specimen_fits(&db, &e)?
+                }
+                "watch" => way_fits(&db, &e, &mut ways)?,
+                "look" => {
+                    *looks.entry((e.world_key.clone().unwrap_or_default(), e.cell.unwrap_or(0))).or_default() += 1;
+                    true
+                }
                 _ => true,
             };
-            if bad.is_none() && (e.seq != count || e.prev != prev || e.hashed()[..] != e.hash || !words) {
+            if bad.is_none() && (e.seq != count || e.prev != prev || e.hashed()[..] != e.hash || !words || !kept) {
                 bad = Some(e.seq);
             }
             prev = e.hash;
+        }
+        drop(rows);
+        // Specimens and ways that no entry names.
+        let more = [
+            ("SELECT COUNT(*),COALESCE(MAX(seq),0) FROM specimen", specimens),
+            ("SELECT COUNT(*),COALESCE(MAX(seq),0) FROM track", ways),
+        ];
+        for (sql, named) in more {
+            let (there, last): (u64, u64) = db.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            if there != named {
+                bad = bad.or(Some(last.clamp(1, count.max(1))));
+            }
+        }
+        // The counts of looks only repeat the entries. Wrong ones are made again.
+        let mut s2 = db.prepare("SELECT world_key,cell,visits FROM look_place")?;
+        let counted = s2.query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?;
+        let same = counted.collect::<rusqlite::Result<BTreeMap<(String, u64), u64>>>().is_ok_and(|c| c == looks);
+        if !same {
+            eprintln!("[world-server] the counts of the looks did not fit the entries and are made again");
+            let again = self.write(|page| Ok(Ok(page.tx.execute_batch(COUNT_LOOKS)?)))?;
+            again.map_err(|r| anyhow::anyhow!(r.text()))?;
         }
         let answer = json!({
             "entries": count,
@@ -1138,15 +1453,17 @@ impl People {
             )?;
             Ok(Ok(json!({"deleted": n})))
         })?;
-        self.forget();
-        Ok(deleted)
+        Ok(deleted.map(|mut answer| {
+            answer["cleared"] = self.forget().into();
+            answer
+        }))
     }
 
-    /// Takes deleted words out of the journal of the file as well.
-    fn forget(&self) {
-        if let Some(db) = &lock(&self.log).db {
-            let _ = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
-        }
+    /// Takes deleted words out of the journal of the file as well. False when somebody reads the log
+    /// just now: then they are gone from every answer, but not from the disk before `tend` was there.
+    fn forget(&self) -> bool {
+        self.deleted.store(true, Ordering::Release);
+        self.empty_journal(BRIEFLY)
     }
 
     // -------------------------------------------------------------- the owner
@@ -1171,7 +1488,10 @@ impl People {
         let more = items.len() as u64 > limit;
         items.truncate(limit as usize);
         let next = items.last().filter(|_| more).map(|i| i["seq"].clone());
-        Ok(Ok(json!({"total": total, "items": items, "next_before": next})))
+        let (entries, newest) = self.newest()?;
+        // Whoever cuts off the end of the log cannot make it fit a hash that was noted before.
+        let log = json!({"entries": entries, "newest_hash": newest});
+        Ok(Ok(json!({"total": total, "items": items, "next_before": next, "log": log})))
     }
 
     /// `POST /api/owner/words`: shows, hides or deletes the words of an entry.
@@ -1183,11 +1503,14 @@ impl People {
             _ => return Ok(Err(Refusal::parameter("action", "it is show, hide or delete"))),
         };
         let decided = self.write(|page| {
-            let hash = one(page.tx, seq)?.and_then(|e| e.text_hash);
+            let Some(entry) = one(page.tx, seq)? else {
+                return Ok(Err(no_such_entry(seq)));
+            };
+            let hash = entry.text_hash;
             let is = "SELECT state FROM words WHERE hash=?1";
             let is: Option<String> = page.tx.query_row(is, [&hash], |r| r.get(0)).optional()?;
             let sql = match (is.as_deref(), state) {
-                (None, _) => return Ok(Err(no_such_entry(seq))),
+                (None, _) => return Ok(Err(Refusal::parameter("seq", "this entry has no words"))),
                 (Some("deleted"), "deleted") => return Ok(Ok(())),
                 (Some("deleted"), _) => return Ok(Err(Refusal::parameter("action", "these words were deleted"))),
                 (_, "deleted") => "UPDATE words SET state=?2,value=NULL,salt=NULL WHERE hash=?1",
@@ -1197,37 +1520,21 @@ impl People {
             Ok(Ok(()))
         })?;
         told!(decided);
+        let mut answer = json!({"seq": seq, "state": state});
         if state == "deleted" {
-            self.forget();
+            answer["cleared"] = self.forget().into();
         }
-        Ok(Ok(json!({"seq": seq, "state": state})))
+        Ok(Ok(answer))
+    }
+
+    /// Number of entries and the newest hash, for the owner to note down.
+    pub fn newest(&self) -> Result<(u64, String)> {
+        let last = "SELECT seq,hash FROM entry ORDER BY seq DESC LIMIT 1";
+        let last = self.reader()?.query_row(last, [], |r| Ok((r.get(0)?, hex(&r.get::<_, Vec<u8>>(1)?)))).optional()?;
+        Ok(last.unwrap_or_else(|| (0, blake3::hash(FIRST.as_bytes()).to_hex().to_string())))
     }
 
     // -------------------------------------------------------------- what became of the specimens
-
-    /// Counts after each stored copy what became of the lines of all specimens, until the server
-    /// stops. For a thread of its own.
-    pub fn follow_lines(&self, records: &Records, stop: &Stop) {
-        // By world: the key, and what its lines were when they were last counted.
-        let mut lines = BTreeMap::<u32, (String, Lines)>::new();
-        let mut seen = BTreeMap::new();
-        while !self.is_offline() && stop.check().is_ok() {
-            for (world, tick) in records.new_copies(&seen, Duration::from_secs(1)) {
-                let Some(origin) = records.origin(world) else { continue };
-                let known = lines.entry(world).or_default();
-                if known.0 != origin.key || known.1.tick > tick {
-                    *known = (origin.key.clone(), Lines::default());
-                }
-                if let Err(e) = self.count_lines(records, world, tick, &origin.key, &mut known.1, stop) {
-                    if stop.check().is_ok() {
-                        eprintln!("[world-server] the lines of the specimens were not counted at tick {tick}: {e:#}");
-                    }
-                    *known = Default::default();
-                }
-                seen.insert(world, tick);
-            }
-        }
-    }
 
     pub(crate) fn count_lines(
         &self,
@@ -1473,6 +1780,60 @@ pub struct Pages {
 }
 
 type Counts = [u64; ANSWERS.len()];
+const NOT_FINISHED: usize = ANSWERS.len() - 1;
+
+/// Answers of the watches of a world.
+#[derive(Default)]
+struct WatchCounts {
+    all: Counts,
+    /// Of the bodies that the lot found among all that were awake, each once. Only these say something
+    /// about all living bodies: in a place that somebody chose there may be a single one.
+    by_lot: Counts,
+    /// Both by the days from `since` on.
+    days: BTreeMap<String, (Counts, Counts)>,
+}
+
+impl WatchCounts {
+    fn of(db: &Connection, key: &str, since: &str) -> Result<Self> {
+        let mut s = db.prepare_cached(
+            "SELECT o.organism,json_extract(o.body,'$.drawn_in_cell') IS NULL,o.utc,a.utc,json_extract(a.body,'$.answer'),
+             COALESCE(json_extract(a.body,'$.late'),0)
+             FROM entry o LEFT JOIN entry a ON a.kind='watch' AND json_extract(a.body,'$.stage')='answered'
+             AND json_extract(a.body,'$.opened_seq')=o.seq
+             WHERE o.world_key=?1 AND o.kind='watch' AND json_extract(o.body,'$.stage')='opened' ORDER BY o.seq",
+        )?;
+        let late = utc(SystemTime::now() - WATCH_OPEN);
+        let mut out = Self::default();
+        // By body: the answer that counts, the first in the order of `ANSWERS`, and its day.
+        let mut bodies = BTreeMap::<i64, (usize, String)>::new();
+        let mut rows = s.query([key])?;
+        while let Some(r) = rows.next()? {
+            let (body, from_all): (i64, bool) = (r.get(0)?, r.get(1)?);
+            let (opened, answered, answer): (String, Option<String>, Option<String>) = (r.get(2)?, r.get(3)?, r.get(4)?);
+            let (utc, k) = match answer.filter(|_| !matches!(r.get(5), Ok(true))) {
+                Some(answer) => (answered.unwrap_or_default(), ANSWERS.iter().position(|a| *a == answer)),
+                // One that is still open does not count yet.
+                None => (opened.clone(), (opened <= late).then_some(NOT_FINISHED)),
+            };
+            let Some(k) = k else { continue };
+            let day = utc.get(..10).unwrap_or_default().to_string();
+            out.all[k] += 1;
+            if day.as_str() >= since {
+                out.days.entry(day.clone()).or_default().0[k] += 1;
+            }
+            if from_all && bodies.get(&body).is_none_or(|b| k < b.0) {
+                bodies.insert(body, (k, day));
+            }
+        }
+        for (k, day) in bodies.into_values() {
+            out.by_lot[k] += 1;
+            if day.as_str() >= since {
+                out.days.entry(day).or_default().1[k] += 1;
+            }
+        }
+        Ok(out)
+    }
+}
 
 fn counts_json(counts: &Counts) -> Value {
     let named = ANSWERS.iter().zip(counts).map(|(k, n)| (k.to_string(), json!(n)));
@@ -1484,6 +1845,54 @@ fn place(cell: u64) -> Result<(), Refusal> {
         true => Ok(()),
         false => Err(Refusal::parameter("cell", format!("it is a whole number from 0 to {}", CELLS - 1))),
     }
+}
+
+/// Visits of a place and the time of the last one.
+fn visits_of(db: &Connection, key: &str, cell: u64) -> Result<Option<(u64, String)>> {
+    let sql = "SELECT visits,last_utc FROM look_place WHERE world_key=?1 AND cell=?2";
+    Ok(db.query_row(sql, params![key, cell], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
+}
+
+type WordsRow = (Option<Vec<u8>>, Option<String>, Option<String>);
+
+/// Salt, value and state of the words, behind the columns of an entry.
+fn words_of(r: &Row) -> rusqlite::Result<WordsRow> {
+    Ok((r.get(12)?, r.get(13)?, r.get(14)?))
+}
+
+/// Whether the specimen that an entry tells of is there, and is the one that was kept.
+fn specimen_fits(db: &Connection, e: &Entry) -> Result<bool> {
+    let sql = "SELECT number,world_key,organism,birth_tick,digest,data FROM specimen WHERE seq=?1";
+    let row = db.prepare_cached(sql)?.query_row([e.seq], |r| {
+        let read = || -> rusqlite::Result<(u64, String, i64, u64, Vec<u8>, String)> {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        };
+        Ok(read().ok())
+    });
+    let Some((number, key, organism, birth_tick, digest, data)) = row.optional()?.flatten() else {
+        return Ok(false);
+    };
+    let read = |text: &str| serde_json::from_str::<Value>(text).unwrap_or_default();
+    let (body, own) = (read(&e.body), read(&data));
+    Ok(blake3::hash(data.as_bytes()).as_bytes()[..] == digest[..]
+        && body["digest"] == hex(&digest)
+        && body["number"] == number
+        && e.world_key.as_deref() == Some(&*key)
+        && e.organism == Some(organism as u64)
+        && (own["world_key"] == *key && own["organism"] == organism as u64 && own["birth_tick"] == birth_tick)
+        && own["tick"].as_u64() == e.tick)
+}
+
+/// Whether the way that the answer to a watch tells of is there and is the measured one.
+fn way_fits(db: &Connection, e: &Entry, ways: &mut u64) -> Result<bool> {
+    let body: Value = serde_json::from_str(&e.body).unwrap_or_default();
+    let Some(hash) = body["track"].as_str() else {
+        return Ok(true);
+    };
+    *ways += 1;
+    let sql = "SELECT data FROM track WHERE seq=?1";
+    let row = db.prepare_cached(sql)?.query_row([body["opened_seq"].as_u64()], |r| Ok(r.get::<_, Vec<u8>>(0).ok()));
+    Ok(row.optional()?.flatten().is_some_and(|way| blake3::hash(&way).to_hex().as_str() == hash))
 }
 
 fn no_such_entry(seq: u64) -> Refusal {
@@ -1606,6 +2015,18 @@ mod tests {
         assert!(words(&"\u{e9}".repeat(40), &"x".repeat(280), "").is_ok());
         for (name, text, signed) in [(41, 0, 0), (0, 281, 0), (0, 0, 41)] {
             assert!(words(&"x".repeat(name), &"x".repeat(text), &"x".repeat(signed)).is_err());
+        }
+        // What nobody sees is not there: neither alone nor behind words that everybody sees.
+        for unseen in ["\u{200b}", "\u{2800}\u{2800}", "\u{3164}", "\u{200e}\u{200f}\u{61c}", "\u{feff}\u{ad}", "\u{200d}\u{fe0f}"] {
+            assert!(words(unseen, unseen, unseen).unwrap().is_none(), "{unseen:?}");
+        }
+        let hidden: String = "call 555".chars().map(|c| char::from_u32(0xe0000 + c as u32).unwrap()).collect();
+        let seen = |text: &str| -> Value { serde_json::from_str(&words("", text, "").unwrap().unwrap().value).unwrap() };
+        assert_eq!(seen(&format!("nice fish{hidden}"))["text"], "nice fish");
+        assert_eq!(seen("a\u{200b}b\u{200d}\u{200d}c")["text"], "a b  c");
+        // Signs that belong to a script or to an emoji stay.
+        for whole in ["\u{1f469}\u{200d}\u{1f52c}", "\u{2764}\u{fe0f}\u{200d}\u{1f525}", "\u{646}\u{645}\u{6cc}\u{200c}\u{62f}\u{627}\u{646}\u{645}", "\u{2600}\u{fe0f}"] {
+            assert_eq!(seen(whole)["text"], whole);
         }
         // The same words twice cannot be told by their hash.
         assert_ne!(salt(), salt());

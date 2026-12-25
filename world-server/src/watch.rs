@@ -5,9 +5,12 @@
 use anyhow::{ensure, Result};
 use sim_life::{benthic_bbl_flow_factor, mechanics::DT, Organism};
 use sim_world::World;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, MutexGuard,
+    },
+    time::Duration,
 };
 
 /// Length of a watch, and the time in which it has to begin.
@@ -67,28 +70,41 @@ impl Step {
     }
 }
 
-/// The way of one body from the tick at which its watch was opened.
+/// The way of one body from the tick at which the simulation thread took it up. That is later than the
+/// picture it was drawn from: the simulation is always ahead of what people see.
 pub struct Track {
     pub world: u32,
     pub organism: u64,
     /// The watch was opened at this tick, and nothing after the last one belongs to it.
-    pub opened: u64,
+    opened: u64,
     last: u64,
+    /// Its place in the picture.
+    cell: usize,
     steps: Mutex<Vec<Step>>,
     over: AtomicBool,
+    /// Whether the simulation thread has seen this watch.
+    taken: Mutex<bool>,
+    seen: Condvar,
 }
 
 impl Track {
-    /// Begins with the state that the choice was made from.
+    /// `w`: the picture that the choice was made from.
     pub fn new(world: u32, w: &World, o: &Organism) -> Self {
         Self {
             world,
             organism: o.id,
             opened: w.tick,
             last: w.tick + BEGIN + TICKS,
-            steps: Mutex::new(vec![Step::of(w, o)]),
+            cell: o.cell,
+            steps: Mutex::default(),
             over: AtomicBool::new(false),
+            taken: Mutex::default(),
+            seen: Condvar::new(),
         }
+    }
+
+    fn steps(&self) -> MutexGuard<'_, Vec<Step>> {
+        self.steps.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Whether nothing is added any more.
@@ -96,9 +112,30 @@ impl Track {
         self.over.load(Ordering::Acquire)
     }
 
+    /// Nobody needs its way any longer, or its world does not go on. Its place is free.
+    pub fn end(&self) {
+        self.over.store(true, Ordering::Release);
+    }
+
+    /// The first tick whose way is known. Blocking: waits up to `most` for the simulation thread, which
+    /// looks between two batches. `None` when it did not come or the body was not awake any more.
+    pub fn begins(&self, most: Duration) -> Option<u64> {
+        let taken = self.taken.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = self.seen.wait_timeout_while(taken, most, |taken| !*taken);
+        drop(taken);
+        self.steps().first().map(|s| s.tick)
+    }
+
+    /// Ticks that it was followed, and those until its place is free by itself.
+    pub fn passed_and_left(&self) -> (u64, u64) {
+        let steps = self.steps();
+        let (first, now) = steps.first().zip(steps.last()).map_or((self.opened, self.opened), |(a, b)| (a.tick, b.tick));
+        (now.saturating_sub(first), self.last.saturating_sub(now))
+    }
+
     /// The way from one tick to the next, every `EVERY` ticks; `None` when a tick of it is missing.
     pub fn measured(&self, from: u64, to: u64) -> Option<Way> {
-        let steps = self.steps.lock().unwrap_or_else(|e| e.into_inner());
+        let steps = self.steps();
         let first = steps.binary_search_by_key(&from, |s| s.tick).ok()?;
         let part = steps.get(first..=first + usize::try_from(to.checked_sub(from)?).ok()?)?;
         (part.last()?.tick == to).then(|| Way::of(part))
@@ -106,8 +143,7 @@ impl Track {
 
     /// The last tick at which the body was seen awake.
     pub fn seen_until(&self) -> u64 {
-        let steps = self.steps.lock().unwrap_or_else(|e| e.into_inner());
-        steps.last().map_or(self.opened, |s| s.tick)
+        self.steps().last().map_or(self.opened, |s| s.tick)
     }
 }
 
@@ -198,18 +234,27 @@ impl Watched {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).push(track);
     }
 
-    /// Adds those that are new to the followed ones.
-    pub fn take(&self, followed: &mut Vec<Followed>) {
+    /// Adds those that are new to the followed ones, each from the tick at which its world is now.
+    /// `live` gives a world that goes on.
+    pub fn take<'a>(&self, followed: &mut Vec<Followed>, live: impl Fn(u32) -> Option<&'a World>) {
         let mut new = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        followed.extend(new.drain(..).map(|track| {
-            let cell = track.steps.lock().unwrap_or_else(|e| e.into_inner())[0].cell;
-            Followed {
-                track,
-                cell: usize::from(cell),
-                steps: vec![],
-                lost: false,
+        for track in new.drain(..) {
+            let cell = track.cell;
+            let mut f = Followed { track, cell, steps: vec![], lost: false };
+            match live(f.track.world) {
+                Some(w) => f.observe(w),
+                None => f.lost = true,
             }
-        }));
+            f.track.steps().append(&mut f.steps);
+            if f.lost {
+                f.track.end();
+            }
+            *f.track.taken.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            f.track.seen.notify_all();
+            if !f.lost {
+                followed.push(f);
+            }
+        }
     }
 }
 
@@ -228,7 +273,7 @@ impl Followed {
 
     /// Call after every step of its world.
     pub fn observe(&mut self, w: &World) {
-        if self.lost || w.tick <= self.track.opened || w.tick > self.track.last {
+        if self.lost || w.tick > self.track.last {
             return;
         }
         let (all, id) = (&w.life.organisms, self.track.organism);
@@ -245,17 +290,16 @@ impl Followed {
 
     /// Makes the ticks of a committed batch public. False when there is nothing more to follow.
     pub fn hand_over(&mut self, tick: u64) -> bool {
-        self.track.steps.lock().unwrap_or_else(|e| e.into_inner()).append(&mut self.steps);
+        self.track.steps().append(&mut self.steps);
         if self.lost || tick >= self.track.last {
-            self.end();
-            return false;
+            self.track.end();
         }
-        true
+        !self.track.is_over()
     }
 
     /// Its world does not go on.
     pub fn end(&self) {
-        self.track.over.store(true, Ordering::Release);
+        self.track.end();
     }
 }
 
@@ -268,8 +312,43 @@ mod tests {
         let watched = Watched::default();
         watched.follow(track.clone());
         let mut all = vec![];
-        watched.take(&mut all);
+        watched.take(&mut all, |_| Some(w));
+        assert_eq!(track.begins(Duration::ZERO), Some(w.tick));
         (track, all.pop().unwrap())
+    }
+
+    #[test]
+    fn a_way_begins_where_the_simulation_is_and_not_at_the_picture() {
+        let mut w = World::new(812).unwrap();
+        w.advance(1500).unwrap();
+        let picture = w.clone();
+        w.advance(1510).unwrap();
+        let (watched, mut all) = (Watched::default(), vec![]);
+        let open = |k: usize, world: u32| {
+            let track = Arc::new(Track::new(world, &picture, &picture.life.organisms[k]));
+            watched.follow(track.clone());
+            track
+        };
+        // The first one that is still there, and one whose world was stopped.
+        let there = |o: &&Organism| w.life.organisms.iter().any(|p| p.id == o.id);
+        let k = picture.life.organisms.iter().position(|o| there(&o)).unwrap();
+        let (track, stopped) = (open(k, 0), open(k, 1));
+        assert_eq!(track.begins(Duration::from_millis(5)), None, "nobody has taken it yet");
+        assert_eq!(track.passed_and_left(), (0, BEGIN + TICKS));
+        watched.take(&mut all, |id| (id == 0).then_some(&w));
+        assert!(stopped.is_over() && stopped.begins(Duration::ZERO).is_none());
+        assert_eq!((track.begins(Duration::ZERO), all.len()), (Some(1510), 1));
+        for _ in 0..20 {
+            w.step().unwrap();
+            all[0].observe(&w);
+        }
+        assert!(all[0].hand_over(w.tick));
+        assert!(track.measured(1500, 1516).is_none(), "ticks that nobody recorded");
+        assert!(track.measured(1510, 1530).is_some());
+        assert_eq!(track.passed_and_left(), (20, 1500 + BEGIN + TICKS - 1530));
+        // Whoever has their answer gives the place back.
+        track.end();
+        assert!(!all[0].hand_over(w.tick));
     }
 
     #[test]
@@ -281,7 +360,7 @@ mod tests {
         let mut all: Vec<_> = (0..w.life.organisms.len()).step_by(step).map(|k| followed(&w, k)).collect();
         let mut sums = vec![(0.0, 0.0); all.len()];
         let mut there = vec![true; all.len()];
-        let start: Vec<[f64; 3]> = all.iter().map(|(t, _)| t.steps.lock().unwrap()[0].at).collect();
+        let start: Vec<[f64; 3]> = all.iter().map(|(t, _)| t.steps()[0].at).collect();
         let mut moved = 0;
         for n in 1..=TICKS {
             w.step().unwrap();

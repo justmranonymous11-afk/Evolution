@@ -9,7 +9,8 @@ const world = Number(process.argv[3] ?? 0)
 const checked = {}
 const faults = []
 
-async function ask(address, words, query = {}, { headers = {}, body, status } = {}) {
+/** The answer as the browser client reads it, or with `whole` as it was sent: the client leaves out keys it does not know. */
+async function ask(address, words, query = {}, { headers = {}, body, status, whole = false } = {}) {
   const path = pathOf(address, words, query)
   const method = address.split(' ')[0]
   const sent = body === undefined ? { method, headers }
@@ -30,7 +31,7 @@ async function ask(address, words, query = {}, { headers = {}, body, status } = 
     return null
   }
   checked[address] = (checked[address] ?? 0) + 1
-  return parsed.value
+  return whole ? JSON.parse(text) : parsed.value
 }
 
 const wanted = [
@@ -129,18 +130,22 @@ async function write(owner) {
   must('first look', (await add('POST /api/looks', {}, { ...here, visit, cell: 7 })).stored)
   must('second look', !(await add('POST /api/looks', {}, { ...here, visit, cell: 7 }, 200)).stored)
 
-  // One watch to its end and one that is left. The bodies may die meanwhile, so there are some more.
+  // One watch to its end and one that is left. The bodies may die meanwhile, so there are some more:
+  // as many as one browser may have open. The way of each is known from the tick that its answer names.
   const opened = []
-  for (const cell of [null, null, null, null, 0]) {
-    const w = await add('POST /api/watches', {}, { ...here, cell }, cell === 0 ? null : 201)
-    if (w !== null) opened.push(w)
+  for (const cell of [null, null, null, null]) {
+    opened.push(await ask('POST /api/watches', {}, {}, { headers: me, body: { ...here, cell }, status: 201, whole: true }))
   }
-  const from = Math.max(...opened.map((w) => w.draw.tick)) + 64
+  await add('POST /api/watches', {}, { ...here, cell: null }, 429)
+  must('a watch begins', opened.some((w) => w.begin_from_tick !== null))
+  must('it begins where the page can see it', await now() >= Math.max(...opened.map((w) => w.begin_from_tick)))
+  const from = Math.max(...opened.map((w) => w.begin_from_tick ?? w.draw.tick))
   await until(from + 256 + 64)
   const measured = []
   for (const w of opened.slice(1)) {
     const fate = await ask('GET /api/fate/{world}/{id}', { world, id: w.organism })
     const died = fate.state === 'dead' && fate.death.tick <= from + 256
+    if (died && fate.death.tick <= from) continue
     const said = died ? { answer: 'died', to_tick: fate.death.tick } : { answer: 'water_carried_it', to_tick: null }
     const a = await add('POST /api/watch/{seq}/answer', { seq: w.seq }, { ...said, from_tick: from, text: 'It turned twice.' }, 201)
     if (!died && fate.state === 'awake') measured.push(a.measured)
@@ -151,6 +156,7 @@ async function write(owner) {
   await add('POST /api/watch/{seq}/answer', { seq: opened[0].seq }, { answer: 'moved', from_tick: from }, 400)
   await add('POST /api/watch/{seq}/answer', { seq: opened[0].seq }, { answer: 'not_finished', from_tick: from, to_tick: from + 9 }, 201)
   must('watches are counted', await unfinished() === leftBefore + 1)
+  await add('POST /api/watch/{seq}/answer', { seq: (await add('POST /api/watches', {}, { ...here, cell: null })).seq }, { answer: 'not_finished' }, 201)
 
   const living = (await ask('GET /api/organisms/{world}', { world }, { limit: 8 })).organisms.map((o) => o.id)
   const kept = []
@@ -182,7 +188,9 @@ async function write(owner) {
     before = page.next_before
   }
   must('looks and notes', await total('look,note') === looksBefore + 2)
-  must('export', (await ask('GET /api/mine', {}, {}, { headers: me })).entries.length > 8)
+  const mine = (await ask('GET /api/mine', {}, {}, { headers: me })).entries
+  must('export', mine.length > 8 && mine.some((e) => e.kind === 'specimen'))
+  must('nobody can be told from a look', mine.every((e) => e.kind !== 'look'))
   must('deleted', (await ask('POST /api/mine/delete_words', {}, {}, { headers: me, status: 200 })).deleted > 1)
   must('no words are left', await text(me) === null)
 }

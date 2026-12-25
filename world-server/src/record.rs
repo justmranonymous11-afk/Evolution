@@ -12,15 +12,16 @@ use crate::{
     refusal::{Refusal, Why},
     series::{self, Census},
 };
-use anyhow::{ensure, Context, Result};
-use protocol::DeathCause;
+use anyhow::{anyhow, ensure, Context, Result};
+use protocol::{DeathCause, Genome};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sim_life::{development::Node, DormantSpore, LineageRecord, Organism};
 use sim_world::World;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    mem::size_of,
     path::{Path, PathBuf},
     sync::{atomic::AtomicBool, mpsc, Arc, Condvar, Mutex, MutexGuard},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -35,9 +36,16 @@ const COUNT_TICKS: u64 = 2048;
 const KEPT_COUNTS: usize = 4096;
 /// Longest time a reader waits for the rows of a tick that is already public.
 const WAIT: Duration = Duration::from_secs(5);
+/// Longest time a write waits for a file that somebody else has locked, before it counts as a fault.
+const BUSY: Duration = Duration::from_secs(2);
+/// Time from a fault to the next try; it doubles from try to try up to the second one.
+const RETRY: Duration = Duration::from_secs(2);
+const RETRY_MOST: Duration = Duration::from_secs(60);
+/// Memory for what waits meanwhile. That is some thousand ticks of a full world.
+const WAITING_BYTES: usize = 64 << 20;
 const FORMAT: i64 = 2;
 /// Ticks between two looks at who is awake, from which the record learns who woke. Batches end there.
-const AWAKE_TICKS: u64 = 64;
+pub(crate) const AWAKE_TICKS: u64 = 64;
 /// Largest id and tick a table can hold.
 pub const ID_MAX: u64 = i64::MAX as u64;
 
@@ -53,6 +61,8 @@ const TABLES: &str = "
  CREATE TABLE IF NOT EXISTS woke(world INTEGER NOT NULL,id INTEGER NOT NULL,tick INTEGER NOT NULL,PRIMARY KEY(world,id,tick)) WITHOUT ROWID;
  CREATE TABLE IF NOT EXISTS series(world INTEGER NOT NULL,tick INTEGER NOT NULL,living INTEGER NOT NULL,dormant INTEGER NOT NULL,births INTEGER NOT NULL,deaths INTEGER NOT NULL,vent_cells INTEGER NOT NULL,nodes_max INTEGER,nodes_median REAL,temperature_k REAL NOT NULL,sea_level_m REAL NOT NULL,families BLOB NOT NULL,PRIMARY KEY(world,tick)) WITHOUT ROWID;
  CREATE TABLE IF NOT EXISTS events(world INTEGER NOT NULL,kind TEXT NOT NULL,tick INTEGER NOT NULL,cell INTEGER,by_people INTEGER NOT NULL,PRIMARY KEY(world,kind,tick)) WITHOUT ROWID;
+ CREATE TABLE IF NOT EXISTS first_genes(world INTEGER NOT NULL,id INTEGER NOT NULL,changed INTEGER NOT NULL,PRIMARY KEY(world,id)) WITHOUT ROWID;
+ CREATE TABLE IF NOT EXISTS copy_genes(world INTEGER NOT NULL,tick INTEGER NOT NULL,id INTEGER NOT NULL,genes INTEGER NOT NULL,PRIMARY KEY(world,tick,id)) WITHOUT ROWID;
  CREATE TABLE IF NOT EXISTS tests(world INTEGER NOT NULL,tick INTEGER NOT NULL,score TEXT NOT NULL,PRIMARY KEY(world,tick)) WITHOUT ROWID;
 ";
 
@@ -198,6 +208,62 @@ impl Birth {
     }
 }
 
+/// What the genes in the row of a birth are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Genes {
+    /// Those at birth.
+    AtBirth,
+    /// The birth lies before the record. They are those of the first copy, and no virus had changed the
+    /// genes of this body by then.
+    OfFirstCopy,
+    /// The same, but a virus had changed them before: those at birth are not known.
+    Changed,
+}
+
+impl Genes {
+    /// As the key `birth_genes` of the answers names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AtBirth => "recorded",
+            Self::OfFirstCopy => "first_copy",
+            Self::Changed => "unknown",
+        }
+    }
+}
+
+/// The bodies whose genes a virus has changed at least once. Its host counts that, awake or dormant.
+fn touched(w: &World) -> BTreeSet<u64> {
+    let hosts = w.patho.hosts.iter();
+    hosts.filter(|(_, h)| h.total_transductions > 0).map(|(&id, _)| id).collect()
+}
+
+/// The engine hashes genes only as part of a body, so this makes one around them.
+fn hash_of(genome: &Genome) -> u64 {
+    let body = DormantSpore {
+        id: 0,
+        parent: 0,
+        orig_birth_tick: 0,
+        generation: 0,
+        cell: 0,
+        position: [0.0; 3],
+        genome: genome.clone(),
+        biomass: 0,
+        autotrophic_stock: 0.0,
+        encyst_tick: 0,
+        fixed: 0,
+        ingested: 0,
+        oxidized: 0,
+        fermented: 0,
+        second_parent: 0,
+        damage: 0.0,
+        senescence_load_ppm: 0,
+        senescence_rem: 0,
+        last_senescence_tick: 0,
+        dismantled_struct_c: 0,
+    };
+    body.genome_hash()
+}
+
 /// Births and deaths of the ticks after `after`, up to and including `head`.
 pub struct Rows {
     pub after: u64,
@@ -215,6 +281,18 @@ pub struct Rows {
 }
 
 impl Rows {
+    /// Memory they take, about.
+    fn bytes(&self) -> usize {
+        let ids: usize = self.awake.iter().map(|a| a.1.len()).sum();
+        let censuses: usize = self.censuses.iter().map(Census::bytes).sum();
+        size_of::<Self>()
+            + self.births.len() * size_of::<Birth>()
+            + self.deaths.len() * size_of::<(u64, u64, DeathCause, u16)>()
+            + self.vent_cells.len() * size_of::<Organism>()
+            + ids * size_of::<u64>()
+            + censuses
+    }
+
     /// Adds the rows of the ticks that follow.
     fn extend(&mut self, next: Rows) {
         self.head = next.head;
@@ -329,10 +407,20 @@ pub struct Bodies {
     awake: Vec<AwakeRow>,
     parts: Vec<RawPart>,
     dormant: Vec<DormantRow>,
+    /// Genes of the few that a virus has changed. All others have those of their birth.
+    changed: Vec<(u64, Genome)>,
     census: Census,
 }
 
 impl Bodies {
+    /// Memory they take, about.
+    fn bytes(&self) -> usize {
+        self.awake.len() * size_of::<AwakeRow>()
+            + self.parts.len() * size_of::<RawPart>()
+            + self.dormant.len() * size_of::<DormantRow>()
+            + self.census.bytes()
+    }
+
     pub fn of(w: &World) -> Self {
         let life = &w.life;
         let built = |o: &Organism| o.nodes.min(o.graph.nodes.len());
@@ -354,7 +442,15 @@ impl Bodies {
             cell: s.cell as u16,
             pigment: s.genome.pigment_nm,
         });
+        let touched = touched(w);
+        let genes = life.organisms.iter().map(|o| (o.id, &*o.genome));
+        let genes = genes.chain(life.spores.iter().map(|s| (s.id, &s.genome)));
+        let changed = match touched.is_empty() {
+            true => vec![],
+            false => genes.filter(|(id, _)| touched.contains(id)).map(|(id, g)| (id, g.clone())).collect(),
+        };
         Self {
+            changed,
             tick: w.tick,
             awake,
             dormant: dormant.collect(),
@@ -687,7 +783,7 @@ impl Record {
     /// Also says whether the file has an older form, which this server does not add to.
     fn open_file(path: &Path) -> Result<(Self, bool)> {
         let db = Connection::open(path)?;
-        db.busy_timeout(Duration::from_secs(10))?;
+        db.busy_timeout(BUSY)?;
         // A power cut may take the last rows, never the order of the file; they are computed again.
         db.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-2048; PRAGMA mmap_size=0;",
@@ -745,27 +841,40 @@ impl Record {
         match self.head(world)? {
             None => {
                 let start = history.restore(world, origin.start_tick)?;
-                self.begin(world, origin, &start, history, rows.after)?;
-                series::write_first_events(&self.db, world, &start, virus)?;
+                self.begin(world, origin, &start, history, rows.after, virus)?;
                 self.store(world, &Bodies::of(&start))?;
             }
-            Some(head) if head > rows.head => self.cut(world, rows.head)?,
-            Some(head) if head < rows.after => self.skip_to(world, rows.after, history)?,
-            Some(_) => (),
+            Some(head) => {
+                let known = "SELECT 1 FROM first_genes WHERE world=?1 AND id=0";
+                if !self.db.prepare(known)?.exists([world])? {
+                    // A record from before this table.
+                    let start = history.restore(world, origin.start_tick)?;
+                    let tx = self.db.transaction()?;
+                    write_first_genes(&tx, world, &start)?;
+                    tx.commit()?;
+                }
+                if head > rows.head {
+                    self.cut(world, rows.head)?;
+                } else if head < rows.after {
+                    self.skip_to(world, rows.after, history)?;
+                }
+            }
         }
         self.append(world, rows)
     }
 
     /// Starts the record of a world with everybody in its first stored copy, awake or dormant. For a
     /// history from before there was a record it also takes the births of that history up to `tick`;
-    /// the deaths of that time were not stored, so they begin with a hole.
-    pub fn begin(
+    /// the deaths of that time were not stored, so they begin with a hole. `virus`: people released one
+    /// in this first copy.
+    fn begin(
         &mut self,
         world: u32,
         origin: &Origin,
         start: &World,
         history: &History,
         tick: u64,
+        virus: bool,
     ) -> Result<()> {
         ensure!(
             start.tick == origin.start_tick && tick >= start.tick,
@@ -805,6 +914,8 @@ impl Record {
             import(&mut add, history, tick)?;
         }
         add.end()?;
+        write_first_genes(&tx, world, start)?;
+        series::write_first_events(&tx, world, start, virus)?;
         tx.commit()?;
         Ok(())
     }
@@ -819,12 +930,17 @@ impl Record {
             "ticks {head} to {} are missing in the record",
             rows.after
         );
-        write_rows(&tx, world, rows, self.awake.entry(world).or_default())?;
+        // Kept only when the rows are: after a fault the same rows come again.
+        let mut looked = (!rows.awake.is_empty()).then(|| self.awake.get(&world).cloned().unwrap_or_default());
+        write_rows(&tx, world, rows, looked.as_mut().unwrap_or(&mut Default::default()))?;
         tx.execute(
             "UPDATE world SET head=MAX(head,?2) WHERE id=?1",
             params![world, rows.head],
         )?;
         tx.commit()?;
+        if let Some(looked) = looked {
+            self.awake.insert(world, looked);
+        }
         Ok(())
     }
 
@@ -844,21 +960,23 @@ impl Record {
     }
 
     /// Ends a hole in the deaths with what `recompute` found. Without rows the record says from then
-    /// on that its deaths begin after the hole.
-    fn fill(&mut self, world: u32, rows: Option<&Rows>) -> Result<()> {
+    /// on that its deaths begin after the hole. One that has grown meanwhile stays, and is computed
+    /// again.
+    fn fill(&mut self, world: u32, hole: (u64, u64), rows: Option<&Rows>) -> Result<()> {
         let tx = self.db.transaction()?;
+        let this = "WHERE id=?1 AND hole_from=?2 AND hole_to=?3";
         match rows {
             Some(rows) => write_rows(&tx, world, rows, &mut Default::default())?,
             None => {
                 tx.execute(
-                    "UPDATE world SET deaths_from=hole_to WHERE id=?1 AND hole_to IS NOT NULL",
-                    [world],
+                    &format!("UPDATE world SET deaths_from=hole_to {this}"),
+                    params![world, hole.0, hole.1],
                 )?;
             }
         }
         tx.execute(
-            "UPDATE world SET hole_from=NULL,hole_to=NULL WHERE id=?1",
-            [world],
+            &format!("UPDATE world SET hole_from=NULL,hole_to=NULL {this}"),
+            params![world, hole.0, hole.1],
         )?;
         tx.commit()?;
         Ok(())
@@ -868,9 +986,8 @@ impl Record {
     /// it stays one.
     pub fn cut(&mut self, world: u32, tick: u64) -> Result<()> {
         let tx = self.db.transaction()?;
-        self.awake.remove(&world);
         for table in [
-            "births", "deaths", "bodies", "copies", "woke", "series", "tests",
+            "births", "deaths", "bodies", "copies", "copy_genes", "woke", "series", "tests",
         ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE world=?1 AND tick>?2"),
@@ -900,7 +1017,13 @@ impl Record {
             params![world, tick],
         )?;
         tx.commit()?;
+        self.awake.remove(&world);
         Ok(())
+    }
+
+    /// Moves the log of the file into it. Without this the last one who has the file open does it.
+    fn close(&self) {
+        let _ = self.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
     }
 
     fn newest_copy(&self, world: u32) -> Result<Option<u64>> {
@@ -944,6 +1067,10 @@ impl Record {
                     copy.tick
                 ])?;
             }
+            let mut genes = tx.prepare_cached("INSERT OR REPLACE INTO copy_genes VALUES(?1,?2,?3,?4)")?;
+            for (id, genome) in &copy.changed {
+                genes.execute(params![world, copy.tick, *id as i64, hash_of(genome) as i64])?;
+            }
         }
         tx.execute(
             "INSERT OR REPLACE INTO copies VALUES(?1,?2,?3,?4)",
@@ -965,6 +1092,22 @@ impl Record {
         let _ = self.db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         Ok(())
     }
+}
+
+/// Names the bodies whose birth is only known from the first copy, with 1 for those whose genes a virus
+/// had changed by then. The row with id 0 says that the list is there.
+fn write_first_genes(tx: &Transaction, world: u32, start: &World) -> Result<()> {
+    let life = &start.life;
+    let logged: BTreeSet<u64> = life.lineage_log.iter().map(|r| r.child_id).collect();
+    let bodies = life.organisms.iter().map(|o| (o.id, o.birth_tick));
+    let bodies = bodies.chain(life.spores.iter().map(|s| (s.id, s.orig_birth_tick)));
+    let touched = touched(start);
+    let mut s = tx.prepare("INSERT OR IGNORE INTO first_genes VALUES(?1,?2,?3)")?;
+    for (id, _) in bodies.filter(|(id, born)| *born < start.tick && !logged.contains(id)) {
+        s.execute(params![world, id as i64, touched.contains(&id)])?;
+    }
+    s.execute(params![world, 0, 0])?;
+    Ok(())
 }
 
 fn write_rows(
@@ -1069,7 +1212,10 @@ enum Message {
     Rows(u32, Rows),
     /// Bodies of a copy; whoever reads old copies waits until they are stored.
     Bodies(u32, Bodies, Option<mpsc::SyncSender<()>>),
-    Fill(u32, Option<Rows>),
+    /// Bodies of a copy before which rows were dropped. The record goes on from there.
+    GoOn(u32, Bodies),
+    /// What `recompute` found for a hole.
+    Fill(u32, (u64, u64), Option<Rows>),
     /// All worlds are known now: complete what is missing.
     Mend,
     End(mpsc::SyncSender<()>),
@@ -1082,7 +1228,16 @@ struct State {
     /// Newest copy whose bodies are on record.
     copies: BTreeMap<u32, u64>,
     origins: BTreeMap<u32, Arc<Origin>>,
+    /// The file cannot be written just now.
     offline: bool,
+    /// Worlds that lack ticks from such a time.
+    behind: BTreeSet<u32>,
+}
+
+impl State {
+    fn is_stuck(&self, world: u32) -> bool {
+        self.offline || self.behind.contains(&world)
+    }
 }
 
 #[derive(Default)]
@@ -1100,6 +1255,82 @@ impl Shared {
     fn update(&self, f: impl FnOnce(&mut State)) {
         f(&mut self.lock());
         self.changed.notify_all();
+    }
+}
+
+/// What still has to be written, in order. The first one stays until it is.
+#[derive(Default)]
+struct Waiting {
+    messages: VecDeque<Message>,
+    /// Worlds whose rows were dropped. Each goes on at its next stored copy.
+    behind: BTreeSet<u32>,
+}
+
+impl Waiting {
+    /// The next one; waits for it when there is none. `None`: nobody can send any more.
+    fn first(&mut self, new: &mpsc::Receiver<Message>) -> Option<&Message> {
+        while self.messages.is_empty() {
+            self.add(new.recv().ok()?);
+        }
+        self.messages.front()
+    }
+
+    fn add(&mut self, m: Message) {
+        self.messages.push_back(match m {
+            Message::Rows(world, _) if self.behind.contains(&world) => return,
+            Message::Bodies(world, copy, None) if self.behind.remove(&world) => Message::GoOn(world, copy),
+            m => m,
+        });
+    }
+
+    /// Rows before the first ones are missing: they are of no use, and so are those that follow them.
+    fn drop_first(&mut self) {
+        if let Some(Message::Rows(world, _)) = self.messages.pop_front() {
+            self.behind.insert(world);
+            for m in std::mem::take(&mut self.messages) {
+                self.add(m);
+            }
+        }
+    }
+
+    /// Keeps the memory bounded. The births of dropped rows are in the history, and the deaths can be
+    /// computed again.
+    fn shed(&mut self) {
+        let bytes = |m: &Message| match m {
+            Message::TakeUp(_, _, rows, _) | Message::Rows(_, rows) | Message::Fill(_, _, Some(rows)) => rows.bytes(),
+            Message::Bodies(_, copy, _) | Message::GoOn(_, copy) => copy.bytes(),
+            _ => 0,
+        };
+        if self.messages.iter().map(bytes).sum::<usize>() <= WAITING_BYTES {
+            return;
+        }
+        let behind = &mut self.behind;
+        self.messages.retain(|m| match m {
+            Message::Rows(world, _) | Message::Bodies(world, _, None) | Message::GoOn(world, _) => {
+                behind.insert(*world);
+                false
+            }
+            // Copies read again for older bodies, and computed deaths: `mend` finds out what is missing.
+            Message::Bodies(..) | Message::Fill(..) => false,
+            _ => true,
+        });
+    }
+
+    /// Collects for so long what comes, but not after the end was called.
+    fn wait(&mut self, most: Duration, new: &mpsc::Receiver<Message>) {
+        let end = Instant::now() + most;
+        while !self.is_ending() {
+            let left = end.saturating_duration_since(Instant::now());
+            match new.recv_timeout(left) {
+                Ok(m) => self.add(m),
+                Err(_) => break,
+            }
+            self.shed();
+        }
+    }
+
+    fn is_ending(&self) -> bool {
+        self.messages.iter().any(|m| matches!(m, Message::End(_)))
     }
 }
 
@@ -1143,21 +1374,9 @@ impl Recorder {
             back: to_writer.clone(),
             thin,
             stop: Stop::on(halt),
+            mending: Arc::default(),
         };
-        let run = move || {
-            if let Err(e) = opened.and_then(|record| writer.run(record, &messages)) {
-                eprintln!("[world-server] the family record is offline: {e:#}");
-                writer.records.shared.update(|s| s.offline = true);
-                // Whoever waits for the end is answered; everything else is dropped.
-                for m in messages {
-                    if let Message::End(done) = m {
-                        let _ = done.send(());
-                        break;
-                    }
-                }
-            }
-        };
-        std::thread::spawn(run);
+        std::thread::spawn(move || writer.run(opened, fresh, &messages));
         (Self { to_writer, shared }, records)
     }
 
@@ -1221,10 +1440,84 @@ struct Writer {
     back: mpsc::Sender<Message>,
     thin: bool,
     stop: Stop,
+    /// Held by the one thread that completes what is missing.
+    mending: Arc<Mutex<()>>,
 }
 
 impl Writer {
-    fn run(&self, mut record: Record, messages: &mpsc::Receiver<Message>) -> Result<()> {
+    /// Writes what is handed over, in order. A fault does not end that: the same message is tried again
+    /// after a while, and what comes meanwhile waits.
+    fn run(&self, mut record: Result<Record>, fresh: bool, messages: &mpsc::Receiver<Message>) {
+        let shared = &self.records.shared;
+        let (mut waiting, mut pause) = (Waiting::default(), RETRY);
+        let mut opened = record.is_ok();
+        loop {
+            let fault = match &mut record {
+                Ok(record) => loop {
+                    let Some(m) = waiting.first(messages) else { return };
+                    match self.write(record, m) {
+                        Err(e) => break e,
+                        Ok(true) => {
+                            if let Some(Message::End(done)) = waiting.messages.pop_front() {
+                                // Closing the file moves its log into it.
+                                record.close();
+                                let _ = done.send(());
+                                return;
+                            }
+                        }
+                        Ok(false) => waiting.drop_first(),
+                    }
+                    pause = RETRY;
+                    let offline = shared.lock().offline;
+                    if offline {
+                        eprintln!("[world-server] the family record is written again");
+                    }
+                    if offline || shared.lock().behind != waiting.behind {
+                        shared.update(|s| (s.offline, s.behind) = (false, waiting.behind.clone()));
+                    }
+                },
+                Err(e) => std::mem::replace(e, anyhow!("it could not be opened")),
+            };
+            if !shared.lock().offline {
+                eprintln!("[world-server] the family record is offline and is tried again: {fault:#}");
+                shared.update(|s| s.offline = true);
+            }
+            if waiting.is_ending() {
+                // The next start computes again what is missing.
+                eprintln!("[world-server] the family record ends without the newest ticks: {fault:#}");
+                for m in waiting.messages {
+                    if let Message::End(done) = m {
+                        let _ = done.send(());
+                    }
+                }
+                return;
+            }
+            waiting.wait(pause, messages);
+            pause = (2 * pause).min(RETRY_MOST);
+            let awake = record.map(|r| r.awake).unwrap_or_default();
+            record = match opened {
+                true => Record::open_file(&self.records.path).map(|(new, _)| Record { awake, ..new }),
+                false => self.open_late(fresh),
+            };
+            opened |= record.is_ok();
+        }
+    }
+
+    /// Opens a record that could not be opened at the start. What it says about its worlds counts.
+    fn open_late(&self, fresh: bool) -> Result<Record> {
+        let record = Record::open(&self.records.path, &History::reader(&self.records.history)?, fresh)?;
+        for (id, ..) in record.known()? {
+            if let Some(origin) = record.origin(id)? {
+                self.records.shared.update(|s| {
+                    s.origins.insert(id, Arc::new(origin));
+                });
+            }
+        }
+        Ok(record)
+    }
+
+    /// Does what a message says, all of it or nothing. False when rows before these are missing.
+    fn write(&self, record: &mut Record, m: &Message) -> Result<bool> {
         let shared = &self.records.shared;
         let moved = |world: u32, head: u64| {
             shared.update(|s| {
@@ -1238,55 +1531,67 @@ impl Writer {
                 *t = tick.max(*t);
             })
         };
-        for m in messages {
-            match m {
-                Message::TakeUp(world, origin, rows, virus) => {
-                    let history = History::reader(&self.records.history)?;
-                    record.take_up(world, &origin, &rows, &history, virus)?;
-                    jobs::release_memory();
-                    moved(world, rows.head);
-                    if let Some(tick) = record.newest_copy(world)? {
-                        copied(world, tick);
-                    }
-                }
-                Message::Rows(world, rows) => {
-                    record.append(world, &rows)?;
-                    moved(world, rows.head);
-                }
-                Message::Bodies(world, copy, done) => {
-                    record.store(world, &copy)?;
-                    copied(world, copy.tick);
-                    if let Some(done) = done {
-                        let _ = done.send(());
-                    }
-                    if self.thin {
-                        self.thin_out(world)?;
-                    }
-                }
-                Message::Fill(world, rows) => record.fill(world, rows.as_ref())?,
-                Message::Mend => {
-                    let writer = self.clone();
-                    std::thread::spawn(move || {
-                        jobs::give_way();
-                        if let Err(e) = writer.mend() {
-                            // A stop is no fault: the next start goes on where this one ended.
-                            if writer.stop.check().is_ok() {
-                                eprintln!(
-                                    "[world-server] the family record stays incomplete: {e:#}"
-                                );
-                            }
-                        }
-                    });
-                }
-                Message::End(done) => {
-                    // Closing the file moves its log into it.
-                    drop(record);
-                    let _ = done.send(());
-                    return Ok(());
+        match m {
+            Message::TakeUp(world, origin, rows, virus) => {
+                let history = History::reader(&self.records.history)?;
+                record.take_up(*world, origin, rows, &history, *virus)?;
+                jobs::release_memory();
+                moved(*world, rows.head);
+                if let Some(tick) = record.newest_copy(*world)? {
+                    copied(*world, tick);
                 }
             }
+            Message::Rows(world, rows) => {
+                if record.head(*world)?.is_none_or(|head| head < rows.after) {
+                    return Ok(false);
+                }
+                record.append(*world, rows)?;
+                moved(*world, rows.head);
+            }
+            Message::Bodies(world, copy, done) => {
+                record.store(*world, copy)?;
+                copied(*world, copy.tick);
+                if let Some(done) = done {
+                    let _ = done.send(());
+                }
+                if self.thin {
+                    // Nothing of the record is lost when that does not work.
+                    if let Err(e) = self.thin_out(*world) {
+                        eprintln!("[world-server] older copies of world {world} stay in the history: {e:#}");
+                    }
+                }
+            }
+            Message::GoOn(world, copy) => {
+                let head = record.head(*world)?.with_context(|| format!("no record of world {world}"))?;
+                if head < copy.tick {
+                    record.skip_to(*world, copy.tick, &History::reader(&self.records.history)?)?;
+                }
+                record.store(*world, copy)?;
+                // The next look at who is awake is compared with this copy: the older one is in the hole.
+                let mut awake: Vec<u64> = copy.awake.iter().map(|o| o.id).collect();
+                awake.sort_unstable();
+                record.awake.insert(*world, (copy.tick, awake));
+                moved(*world, copy.tick);
+                copied(*world, copy.tick);
+                let _ = self.back.send(Message::Mend);
+            }
+            Message::Fill(world, hole, rows) => record.fill(*world, *hole, rows.as_ref())?,
+            Message::Mend => {
+                let writer = self.clone();
+                std::thread::spawn(move || {
+                    jobs::give_way();
+                    let _turn = writer.mending.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(e) = writer.mend() {
+                        // A stop is no fault: the next start goes on where this one ended.
+                        if writer.stop.check().is_ok() {
+                            eprintln!("[world-server] the family record stays incomplete: {e:#}");
+                        }
+                    }
+                });
+            }
+            Message::End(_) => {}
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Stores the bodies of copies that were made without a record, and fills holes in the deaths.
@@ -1312,7 +1617,7 @@ impl Writer {
                     rows => rows?,
                 };
                 jobs::release_memory();
-                let _ = self.back.send(Message::Fill(world, rows));
+                let _ = self.back.send(Message::Fill(world, hole, rows));
             }
         }
         Ok(())
@@ -1356,11 +1661,18 @@ impl Records {
         self.shared.lock().origins.get(&world).cloned()
     }
 
-    /// Opens the record for reading once it has everything up to `tick`. Blocking.
+    /// Whether it cannot be written just now, or this world still lacks ticks from such a time.
+    pub fn is_offline(&self, world: u32) -> bool {
+        self.shared.lock().is_stuck(world)
+    }
+
+    /// Opens the record for reading once it has everything up to `tick`. What is written later does not
+    /// show, so that an answer made from several reads fits together. Blocking.
     pub fn reader(&self, world: u32, tick: u64) -> Result<Reader> {
         let end = Instant::now() + WAIT;
         let mut state = self.shared.lock();
-        while !state.offline && state.heads.get(&world).is_none_or(|&h| h < tick) {
+        while state.heads.get(&world).is_none_or(|&h| h < tick) {
+            ensure!(!state.is_stuck(world), "it cannot be written just now");
             let left = end.saturating_duration_since(Instant::now());
             ensure!(
                 !left.is_zero(),
@@ -1371,9 +1683,10 @@ impl Records {
                 Err(e) => e.into_inner().0,
             };
         }
-        ensure!(!state.offline, "it is not written any more");
         drop(state);
-        Reader::open(&self.path)
+        let reader = Reader::open(&self.path)?;
+        reader.db.execute_batch("BEGIN")?;
+        Ok(reader)
     }
 
     /// Worlds with their newest copy on record, when it is another one than in `seen`. Blocking: waits
@@ -1457,6 +1770,7 @@ impl Records {
             "birth_tick": birth.tick,
             "generation": birth.generation,
             "genome_hash": hex(birth.genes),
+            "birth_genes": reader.genes_from(world, id)?.name(),
             "parent": known(birth.first),
             "second_parent": known(birth.second),
             "cell": cell,
@@ -1504,6 +1818,7 @@ impl Records {
                 "birth_tick": b.tick,
                 "generation": b.generation,
                 "genome_hash": hex(b.genes),
+                "birth_genes": reader.genes_from(world, b.id)?.name(),
                 "parent": known(b.first),
                 "second_parent": known(b.second),
                 "copies": own
@@ -1584,7 +1899,9 @@ impl Records {
             "state": state,
             "cell": cell,
             "generation": birth.generation,
-            "genome_hash": hex(birth.genes),
+            // As they were in this copy.
+            "genome_hash": hex(reader.genes_in_copy(world, at, id)?.unwrap_or(birth.genes)),
+            "birth_genes": reader.genes_from(world, id)?.name(),
             "pigment_nm": pigment,
             "nodes": nodes,
             "body": body
@@ -1747,6 +2064,28 @@ impl Reader {
         Ok(found.optional()?)
     }
 
+    /// What the genes in the row of a birth are.
+    pub(crate) fn genes_from(&self, world: u32, id: u64) -> Result<Genes> {
+        let changed = self
+            .db
+            .prepare_cached("SELECT changed FROM first_genes WHERE world=?1 AND id=?2")?
+            .query_row(params![world, id as i64], |r| r.get(0));
+        Ok(match changed.optional()? {
+            None => Genes::AtBirth,
+            Some(false) => Genes::OfFirstCopy,
+            Some(true) => Genes::Changed,
+        })
+    }
+
+    /// The genes a body had in the copy stored at `tick`, when a virus had changed them by then.
+    fn genes_in_copy(&self, world: u32, tick: u64, id: u64) -> Result<Option<u64>> {
+        let genes = self
+            .db
+            .prepare_cached("SELECT genes FROM copy_genes WHERE world=?1 AND tick=?2 AND id=?3")?
+            .query_row(params![world, tick, id as i64], |r| r.get::<_, i64>(0));
+        Ok(genes.optional()?.map(|g| g as u64))
+    }
+
     /// Tick, cause and place of a death.
     pub(crate) fn death(&self, world: u32, id: u64) -> Result<Option<(u64, &'static str, u64)>> {
         let found = self.db.query_row(
@@ -1903,5 +2242,97 @@ impl Reader {
             [world],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::Trace;
+
+    /// What a writer does that could not write for so long that its memory was full.
+    #[test]
+    fn rows_that_found_no_room_are_computed_again() {
+        const END: u64 = 3300;
+        let dir = std::env::temp_dir().join(format!("gns-record-room-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let make = |name: &str, room: bool| {
+            let path = dir.join(format!("{name}.sqlite"));
+            let mut db = History::open(&path).unwrap();
+            let mut w = World::new(812).unwrap();
+            db.create(0, "canonical", &w).unwrap();
+            let (back, messages) = mpsc::channel();
+            let shared = Arc::new(Shared::default());
+            let records = Arc::new(Records {
+                path: path_of(&path),
+                history: path.clone(),
+                shared: shared.clone(),
+                counts: Mutex::default(),
+                shares: Mutex::default(),
+                sinces: Mutex::default(),
+            });
+            let writer = Writer { records, back, thin: false, stop: Stop::default(), mending: Arc::default() };
+            let (tick, digest) = db.start(0).unwrap();
+            let origin = Arc::new(Origin::new(w.seed, &digest, tick, UNIX_EPOCH));
+            let mut waiting = Waiting::default();
+            waiting.add(Message::TakeUp(0, origin, Rows::from(&w), false));
+            while w.tick < END {
+                let (mut rows, mut trace) = (Rows::after(&w), vec![]);
+                while trace.is_empty() || (w.tick < END && w.tick % 64 != 0) {
+                    w.step().unwrap();
+                    trace.push(Trace::observe(&w));
+                    rows.observe(&w);
+                }
+                let copy = w.tick % 256 == 0;
+                db.commit(0, &mut w, &trace, copy).unwrap();
+                waiting.add(Message::Rows(0, rows));
+                if copy {
+                    waiting.add(Message::Bodies(0, Bodies::of(&w), None));
+                }
+                if w.tick == 2944 && !room {
+                    // Another world with so many births that nothing more has room.
+                    let mut many = Rows::after(&w);
+                    many.births = vec![Birth { id: 1, first: 0, second: 0, tick: 1, generation: 0, genes: 0 }; WAITING_BYTES / 32];
+                    waiting.add(Message::Rows(1, many));
+                    waiting.shed();
+                    assert_eq!((waiting.messages.len(), waiting.behind.len()), (1, 2));
+                }
+            }
+            let mut record = Record::open(&writer.records.path, &db, true).unwrap();
+            for m in &waiting.messages {
+                assert!(writer.write(&mut record, m).unwrap());
+            }
+            assert_eq!(shared.lock().heads[&0], END);
+            std::thread::scope(|threads| {
+                let mending = threads.spawn(|| writer.mend().unwrap());
+                while !mending.is_finished() {
+                    match messages.recv_timeout(Duration::from_millis(50)) {
+                        Ok(Message::Mend) | Err(_) => (),
+                        Ok(m) => assert!(writer.write(&mut record, &m).unwrap()),
+                    }
+                }
+            });
+            for m in messages.try_iter() {
+                assert!(writer.write(&mut record, &m).unwrap());
+            }
+            let rows = |sql: &str| -> Vec<String> {
+                let mut s = record.db.prepare(sql).unwrap();
+                let n = s.column_count();
+                let rows = s.query_map([], |r| Ok((0..n).map(|k| format!("{:?}|", r.get_ref(k).unwrap())).collect()));
+                rows.unwrap().map(Result::unwrap).collect()
+            };
+            let tables = ["births", "deaths", "copies", "bodies", "dormant", "woke", "series", "events", "first_genes"];
+            let mut all: Vec<(&str, Vec<String>)> =
+                tables.map(|t| (t, rows(&format!("SELECT * FROM {t} ORDER BY 1,2,3")))).to_vec();
+            all.push(("world", rows("SELECT head,deaths_from,hole_from,hole_to,births,births_two,founders FROM world")));
+            all
+        };
+        let (whole, again) = (make("whole", true), make("again", false));
+        for ((table, a), (_, b)) in whole.iter().zip(&again) {
+            assert!(a == b, "{table}: {} and {} rows", a.len(), b.len());
+        }
+        assert!(whole[0].1.len() > 50 && whole[1].1.len() > 5, "{} {}", whole[0].1.len(), whole[1].1.len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

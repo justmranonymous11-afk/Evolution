@@ -5,7 +5,7 @@
 use crate::{
     history::History,
     jobs::Stop,
-    record::{put, take, whereabouts, Origin, Reader, Records, Reply, Whereabouts, CAUSES},
+    record::{put, take, whereabouts, Origin, Reader, Records, Reply, Whereabouts, AWAKE_TICKS, CAUSES},
     refusal::{Refusal, Why},
 };
 use anyhow::{ensure, Result};
@@ -58,6 +58,11 @@ fn events_of(w: &World) -> Vec<Event> {
 }
 
 impl Census {
+    /// Memory it takes, about.
+    pub fn bytes(&self) -> usize {
+        std::mem::size_of_val(&self.awake[..]) + 128
+    }
+
     pub fn of(w: &World) -> Self {
         let organisms = w.life.organisms.iter();
         Self {
@@ -211,12 +216,15 @@ impl Reader {
         Ok(low)
     }
 
-    /// Whether an organism that is awake now was dormant at some time after `tick`.
-    fn woke_after(&self, world: u32, id: u64, tick: u64) -> Result<bool> {
-        let mut s = self
+    /// The two looks between which an organism woke, when the second one came after `tick`. The record
+    /// looks every `AWAKE_TICKS` at who is awake, so the first look may lie before `tick`: then the
+    /// waking may too.
+    fn woke_after(&self, world: u32, id: u64, tick: u64) -> Result<Option<[u64; 2]>> {
+        let last = self
             .db
-            .prepare("SELECT 1 FROM woke WHERE world=?1 AND id=?2 AND tick>?3")?;
-        Ok(s.exists(params![world, id as i64, tick])?)
+            .prepare_cached("SELECT MAX(tick) FROM woke WHERE world=?1 AND id=?2 AND tick>?3")?
+            .query_row(params![world, id as i64, tick], |r| r.get::<_, Option<u64>>(0))?;
+        Ok(last.map(|look| [look.saturating_sub(AWAKE_TICKS), look]))
     }
 
     /// Descendants of up to 16 organisms: one bit for each of them, for every id from the oldest on.
@@ -234,9 +242,9 @@ impl Reader {
             }
         }
         let mut s = self.db.prepare(
-            "SELECT id,first_parent,second_parent FROM births WHERE world=?1 AND id>?2 ORDER BY id",
+            "SELECT id,first_parent,second_parent FROM births WHERE world=?1 AND id>?2 AND id<=?3 ORDER BY id",
         )?;
-        let mut rows = s.query(params![world, first as i64])?;
+        let mut rows = s.query(params![world, first as i64, last])?;
         while let Some(r) = rows.next()? {
             let parent = |k: usize| -> Result<u16> {
                 let id = r.get::<_, Option<i64>>(k)?.unwrap_or(0) as u64;
@@ -512,10 +520,14 @@ fn followed(
     };
     let mut out = vec![];
     for (k, &id) in asked.iter().enumerate() {
+        let mut woke = None;
         let living = count(k, &mut now.life.organisms.iter().map(|o| o.id));
         let dormant = count(k, &mut now.life.spores.iter().map(|s| s.id));
         let (state, death, itself) = match whereabouts(now, id) {
-            Whereabouts::Awake(_) => ("awake", None, reader.woke_after(world, id, from)?),
+            Whereabouts::Awake(_) => {
+                woke = reader.woke_after(world, id, from)?;
+                ("awake", None, woke.is_some())
+            }
             Whereabouts::Dormant(_, since) => ("dormant", None, since > from),
             // Every death after `from` is on record.
             Whereabouts::Gone => match reader.death(world, id)? {
@@ -529,6 +541,7 @@ fn followed(
             "id": id,
             "state": state,
             "changed": itself || lost,
+            "woke_between": woke,
             "death": death.map(|(tick, cause)| json!({"tick": tick, "cause": cause})),
             "descendants": {"living": living, "dormant": dormant, "at_tick": now.tick},
             "line_ended": death.is_some() && gone
