@@ -24,6 +24,9 @@ This section supersedes section 0. Owner decisions are in `docs/DECISIONS.md`. N
   `python3 scripts/launch.py --data run/evolved --bootstrap scratch/step1_r2_A5_matched/pilot_20261224_40000.gnsz`. Also a container. Tried on Linux only.
 - **Shader check and gate matrix.** Every shader is parsed by naga and glslangValidator in the test run. The matrix lists Gates 4 and 5 and names
   missing or outdated evidence as unverified.
+- **Observatory, server side:** lines of parents, causes of death, stored changes, blind watches measured by the server, specimens, notes that wait for
+  the owner, a log that shows changes, and all 342 stored swim scores (13 count under today's physics, none passes). Recording costs about 0.01 % of
+  the simulation time and leaves every state hash as it was. Contract: `docs/OBSERVATORY_API.md`. The pages for it are not merged yet.
 - **State of the tests, 2026-12-25,** all parts merged: every Rust suite, 155 client tests and 28 launcher tests pass; the state hashes of seed 20261224
   at tick 10,000 and of its 40,000-tick world 64 ticks on are unchanged.
 
@@ -33,8 +36,12 @@ This section supersedes section 0. Owner decisions are in `docs/DECISIONS.md`. N
 - Energy level 4.5 remains the selected value, also with `v21-r2`.
 
 ### Open
-1. Eruption trial on a mature world, and the first 200,000-tick worlds on `v21-r2`.
-2. Evolution rounds for Gate 2A (at most 4 rounds or 12 days). Why swimming does not evolve, what to try and how to start: `docs/EVOLUTION_BRIEF.md`. First result (`docs/EVOLUTION_ROUNDS.md`): swimmers that already exist fade under `v21-r2`, from 2.5 % to 0.8 % of all bodies in 8,192 ticks.
+1. First 200,000-tick world on `v21-r2` (seed 20261221, normal mutation rate): finished, `v_ratio` 0.00, nothing eaten. Eruption on a 40,000-tick world
+   (seed 20261224): life falls to 63 awake bodies at tick 139,264 (mean 255 K) and is back at 2,467 at tick 302,144. Its twin without an eruption is
+   still running (4,065 at tick 192,512).
+2. Evolution rounds for Gate 2A (at most 4 rounds or 12 days). Why swimming does not evolve, what to try and how to start: `docs/EVOLUTION_BRIEF.md`. First result (`docs/EVOLUTION_ROUNDS.md`): swimmers that already exist fade under `v21-r2`, from 2.5 % to 0.8 % of all bodies in 8,192 ticks. Four times the mutation rate brings
+   hunting (65 eaten by tick 80,000 against none), but it fades when the living mass halves. That halving comes from the season, the limit of 8,192
+   bodies and, at the high rate, floating bodies that shade the bed (entry 4 there). One model year is 524,288 ticks: compare worlds only at the same tick.
 3. Live bodies with 9 to 32 nodes are now solved four at a time (AVX2, same bits as the scalar solver); bodies of that size with webs, struts or
    hydro nodes still go one by one. CPU old/new, measured twice by different authors: 1.34 and 1.27 on the world with the most large bodies, 1.24
    and 1.16 on `w1_control`, 1.05 and 1.04 on `w1_seed21`, 1.02 on a young world. No newest long-run world reaches the 1.25 that was aimed at.

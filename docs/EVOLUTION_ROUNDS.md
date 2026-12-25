@@ -71,10 +71,46 @@ evidence unless it says so.
   no meal at all, and still none at tick 180,224 in the longer run of the same world. But the gain did not last: after tick 65,000 hunting all but stopped (2 more meals) and
   the number of strokers fell from about 100 to about 20. The gate needs a v_ratio above 3; the best mean here is 0.24.
 - **Seen beside it.** Living carbon halved between ticks 64,512 and 69,632 (569,568 to 261,605 umol) and the population left its limit. The normal-rate
-  world does the same between ticks 90,112 and 106,496 (611,821 to 255,635). The cause is being looked for; it comes before any longer run.
+  world does the same between ticks 90,112 and 106,496 (611,821 to 255,635). The cause is entry 4.
 - **Limits.** One seed, one run in each arm. Seed 20261224 is still to be done.
 
+## 4. Why the living mass halves (saved worlds of entry 3 and of seed 20261224), 2026-12-25
+- **Question.** What halves the living mass in every world looked at: seed 20261224 near tick 53,000, seed 20261221 near 67,000 (rate 0.2) and between
+  90,000 and 106,000 (rate 0.05)?
+- **How.** Carbon budgets of ten saved worlds, then runs of 3,000 to 14,000 ticks from the same saved worlds with one thing changed. Two readers; the
+  second one tried to refute the first and changed the explanation of the heat.
+- **The mass was a queue.** Before the fall 37 to 47 % of the living carbon belongs to about 2,500 heavy bodies that may not divide, because the count
+  stands at its limit of 8,192. They hold it only while light brings in clearly more than a full world uses (1.25 times before, about 1.0 to 1.1 after).
+  When that surplus goes, the queue empties. Without it the normal world loses 20 to 30 %, not 62 %. The carbon budget closes to 0 umol: no leak.
+- **The trigger is the season.** One model year is 524,288 ticks (`protocol/src/lib.rs:7`), so 200,000 ticks are northern spring, summer and early
+  autumn. The sea near the north pole goes up to 316 K, the south freezes, and light is used best at 291 K, one constant for all life
+  (`sim-life/src/lib.rs:28643`). Each climate step up to midsummer (tick 131,072) costs 2 to 11 % of the light, each one after it gives some back:
+
+| light fixed across the step at | 49,152 | 65,536 | 81,920 | 98,304 | 114,688 | 131,072 | 147,456 | 163,840 | 180,224 |
+|---|---|---|---|---|---|---|---|---|---|
+| seed 20261221, rate 0.05 | -7 % | -6 % | -7 % | -6 % | -6 % | -3 % | +2 % | +5 % | +7 % |
+| seed 20261224, rate 0.05 | -5 % | -8 % | -11 % | -7 % | -6 % | -3 % | +2 % | +5 % | +7 % |
+
+- **Floating bodies finish it in the fast world.** There bodies lighter than sea water went from 384 to 4,828 and shade the bed. Pairs from one start:
+
+| start and change | living carbon at the end | same tick without the change |
+|---|---|---|
+| rate 0.05 at 90,112, temperatures of tick 80,000 kept | 608,910 | 270,696 |
+| rate 0.05 at 90,112, floating bodies ended | 309,889, falling | 262,720 |
+| rate 0.2 at 40,000, summer temperatures at once | 444,600, falling | 789,803 |
+| rate 0.2 at 40,000, summer temperatures at once, floating bodies ended | 607,194, level | 789,803 |
+
+- **What it means for hunters.** Under the same heat the world without floating bodies had 97 bodies that could bite against 36, 56 strokers against 20
+  and 22 meals against 6 (means over 9,216 ticks, one noisy pair). Keeping the old temperatures kept the mass but not the hunters (119 to about 50, no
+  meal). So a rich world is not enough: the bite itself has to pay.
+- **What changes from now on.** Compare worlds only at the same tick. Read "bodies the income can feed / 8,192" and the light income, not living carbon.
+- **Refuted on the way.** One family taking over, a used-up nutrient, a virus, dust, a climate that is still settling.
+- **Prediction, written down before the result.** The normal world continued from 200,000 is back at 8,192 bodies between 215,000 and 245,000. If it
+  stays below, the season does not set the level.
+- **Limits.** Short windows, one pair each, two seeds. Tables: `scratch/evo_tools/notes/mass_halving.md`.
+
 ## Running since 2026-12-25, do not repeat
-On the cloud machine: the cause of the halved living mass of entry 3 (replay of seed 20261221 at the normal rate from tick 80,000).
+On the cloud machine: seed 20261221 at rate 0.2 on to tick 200,000 (twin of the finished run at 0.05), and the same seed at rate 0.05 from 200,000 to
+250,000 (the prediction of entry 4).
 
 Free for another computer: brief 5.2 with seed 20261224 (both rates, to tick 80,000), and all of 5.3.

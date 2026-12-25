@@ -13,5 +13,9 @@ Run cargo build --release inside this folder. WORLD is a .gnsz file; profile non
 - census mutants WORLD out/NAME.mut.tsv PARENTS CHILDREN [PROFILE]: what single mutations do; an_mut.py NAME.
 - census ledger WORLD OUTPREFIX TICKS [PROFILE]: births, refusals, deaths, ancestry; with OUTPREFIX out/NAMEL: an_led.py NAME, an_anc.py NAME,
   an_fit.py NAME CENSUSNAME, an_kin.py NAME.
+- budget flow WORLD OUTPREFIX TICKS [nofloat|climate=WORLD2|purge ...]: carbon in, out and held for the live bodies over a window; nofloat purge ends
+  every genome lighter than sea water, climate= holds the cell temperatures of another saved world. budget glob WORLD...: the global stocks.
+- look WORLD...: carbon waiting for a birth slot, floaters, temperature by latitude, and the light the same bodies would lose at the temperatures of
+  the other worlds. an_climate.py: the climate step alone, with and without the season. Used in notes/mass_halving.md.
 - old_engine/: follows a world of 2026-12-08 with the engine of that time (git archive 5019664, set the two paths in its Cargo.toml): old_tree
   WORLD TICKS OUTPREFIX.
