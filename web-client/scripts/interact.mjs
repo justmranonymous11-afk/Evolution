@@ -289,7 +289,13 @@ async function withoutSources() {
   const told = times(frames, arrived)
   check('beside the body only what has a source is said', told.every(([, s]) => /^(Organism |It lives |It has been alive |The first one died on the way down|It is night here|It died at tick )/.test(s)), told.map(([, s]) => s).join(' | '))
   await play(2000, 250)
-  check('and the controls come', (await seen()).words.includes('World'))
+  // They fade in by the clock of the browser, which is not held: a slow machine has its first frame of it late.
+  let page9 = await seen()
+  for (let i = 0; i < 20 && !page9.words.includes('World'); i++) {
+    await wait(250)
+    page9 = await seen()
+  }
+  check('and the controls come', page9.words.includes('World'), `${page9.phase}, ${((page9.t - arrived) / 1000).toFixed(1)} s after the arrival`)
   await realTime()
   await shoot('9-page')
 
@@ -453,13 +459,17 @@ async function mouse() {
   check('an open card keeps its body in view for 20 s', true)
 
   // A sheet that goes to a body somewhere else, as Look does, takes the picture and its bodies along.
-  const other = await run(`const own = app.find(app.selected).cell
-    const c = [...app.census.cells.values()].find((k) => k.cell !== own && k.creatures.length > 0)
-    return { id: Number(c.creatures[0].id), cell: c.cell }`)
-  const got = await run('return shell.go({ to: "body", id: arg.id, cell: arg.cell })', other)
+  const others = await run(`const own = app.find(app.selected)?.cell
+    return [...app.census.cells.values()].filter((k) => k.cell !== own && k.creatures.length > 0).slice(0, 8).map((k) => ({ id: Number(k.creatures[0].id), cell: k.cell }))`)
+  // The count is some seconds old: whoever has gone since then is passed over.
+  let other = null, got = 'gone'
+  while (got === 'gone' && others.length > 0) {
+    other = others.shift()
+    got = await run('return shell.go({ to: "body", id: arg.id, cell: arg.cell })', other)
+  }
   await settle()
   await drawn(2)
-  check('from an open card to another body: it is in the picture', got === 'gone' || await run('return app.shows(BigInt(arg.id))', other), `organism ${other.id}, ${got}`)
+  check('from an open card to another body: it is in the picture', got !== 'gone' && await run('return app.shows(BigInt(arg.id))', other), `organism ${other.id}, ${got}`)
   check('and the card of the first one is closed', (await view()).selected === null && await page.locator('#card').isHidden())
   await run('app.select(BigInt(arg), true)', other.id)
   await settle()

@@ -27,10 +27,10 @@ button.figure:hover { text-decoration-color: currentColor; }
   min-height: max(2rem, 24px); padding: 0.25rem 0.85rem; border: 1px solid var(--rule); border-radius: 4px; background: none;
   color: var(--text); font: inherit; cursor: pointer;
 }
-.act:hover:not(:disabled) { border-color: var(--text); }
+.act:hover:not(:disabled, [aria-disabled="true"]) { border-color: var(--text); }
 .act[aria-pressed="true"] { background: var(--text); border-color: var(--text); color: var(--ink); }
-.act:disabled { color: var(--quiet); border-color: var(--line); cursor: default; }
 .act.main { border-color: var(--text); }
+.act:is(:disabled, [aria-disabled="true"]) { color: var(--quiet); border-color: var(--line); cursor: default; }
 .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
 
 .state { color: var(--quiet); }

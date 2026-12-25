@@ -535,6 +535,8 @@ class LineView {
     }
     this.fill(s, body)
     this.pull()
+    // Behind the last stop is nothing to go back to. It keeps the focus: the arrows still work.
+    this.go.setAttribute('aria-disabled', String(this.run.at === this.at.length - 1 && this.line?.next_step === null))
     this.items.forEach((item, i) => {
       if (i === this.run.at) item.setAttribute('aria-current', 'step')
       else item.removeAttribute('aria-current')
