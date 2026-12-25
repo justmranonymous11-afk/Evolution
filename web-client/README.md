@@ -151,7 +151,7 @@ Computed from those:
   lights the crust beside it. How bright it is against daylight is set by eye. No snow is drawn on a seam or
   right beside it, though the stream may give snow and lava for the same cell.
 - A light meter reads every picture close up, and the exposure follows it. The first picture of a place is
-  read before it is shown. Noon, dusk and night therefore look about equally bright; the description of the
+  read before it is shown, and so is each one in which more of its bodies appear within the first 3 s. Noon, dusk and night therefore look about equally bright; the description of the
   picture (key D) says how much longer or shorter it is exposed than land at noon would need, and
   whether the lamp is on.
 - The colour of the land: pale sand where the streamed rain is low, dark soil where it is high; iron red

@@ -26,6 +26,7 @@ const PARTICLES = 1400
 const FRAME_FLOATS = 32 + 15 * 4
 /** Place of `uLens.z` in it. */
 const EXPOSURE_AT = 32 + 4 * 4 + 2
+const BODIES_DUE_MS = 3000
 /** Atmosphere and cloud heights are not streamed; these keep Earth-like optical depths at this scale. */
 const AIR_SCALE_M = 1.7
 const HAZE_SCALE_M = 0.8
@@ -110,6 +111,9 @@ export class Renderer {
   private exposure = NaN
   /** The meter has seen the place since the last cut. */
   private arrived = false
+  /** Until when, on the clock of the page, the bodies of a new place still come in, and how many the meter has seen. */
+  private bodiesDue = 0
+  private bodiesRead = 0
   private closeUp = 0
   private drawnAt = 0
 
@@ -342,7 +346,8 @@ export class Renderer {
     b.lens.bind()
     programs.lens.use().texture('uSource', 0, gl.TEXTURE_2D, b.medium.texture)
     this.fill()
-    if (this.closeUp > 0 && this.arrived) this.meter.start(b.lens.texture, () => this.fill())
+    const bodiesCame = this.drawnAt < this.bodiesDue && this.creatures.shown > this.bodiesRead
+    if (this.closeUp > 0 && this.arrived && !bodiesCame) this.meter.start(b.lens.texture, () => this.fill())
     else if (this.closeUp > 0) this.arrive(b)
     this.drawBloom(b)
     gl.bindFramebuffer(gl.FRAMEBUFFER, null)
@@ -353,10 +358,15 @@ export class Renderer {
     this.fill()
   }
 
-  /** The meter reads the first picture after a cut before it is shown, so nobody sees it exposed for another light. */
+  /**
+   * The meter reads the first picture after a cut before it is shown, so nobody sees it exposed for another
+   * light. The bodies of the place are streamed and shaped a little later; a picture with more of them is read as well.
+   */
   private arrive(b: Buffers): void {
     const { gl } = this
     const wanted = this.meter.read(b.lens.texture, () => this.fill())
+    if (!this.arrived) this.bodiesDue = this.drawnAt + BODIES_DUE_MS
+    this.bodiesRead = this.creatures.shown
     this.arrived = true
     if (wanted <= 0) return
     this.exposure = Math.log(wanted)

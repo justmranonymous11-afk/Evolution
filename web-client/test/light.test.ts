@@ -49,6 +49,8 @@ describe('exposure after a cut', () => {
     const order = ['this.arrive(b)', 'this.drawBloom(b)', 'programs.film.use()'].map((s) => renderer.indexOf(s))
     expect(order.every((at) => at > 0)).toBe(true)
     expect(order).toEqual([...order].sort((a, b) => a - b))
+    // Bodies get their meshes some frames after a cut; placed ones without a mesh are not in the picture yet.
+    expect(renderer).toContain('this.creatures.shown > this.bodiesRead')
     expect(renderer).toMatch(/isNaN\(this\.exposure\)\) \{[^}]*this\.arrived = false/)
   })
 
