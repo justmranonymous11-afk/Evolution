@@ -308,12 +308,13 @@ const parts = {
       } else {
         if (name === 'line-dormant') await press('ArrowDown')
         else await press('End')
-        const all = `${await said()} ${await text('.line-tail')}`
         const wanted = {
           'line-dormant': 'Dormant here. There is no body to show.',
           'line-vent': 'This cell formed at a vent at tick 6,200, from chemicals, when nothing else was alive.',
           'line-no-bodies': 'Bodies were not stored before tick',
         }[name]
+        await waitFor('.line', wanted).catch(() => {})
+        const all = `${await said()} ${await text('.line-tail')}`
         check(name, all.includes(wanted), all)
       }
       await shot(name.replaceAll('-', '_'))
@@ -327,7 +328,7 @@ const parts = {
     await ready()
     check('reduced motion gives a button for the next picture', (await focus()).startsWith('Next'), await focus())
     await page.keyboard.press(' ')
-    await page.waitForTimeout(200)
+    await waitFor('.line-words', 'The same body').catch(() => {})
     check('Space shows the next one', (await said()).startsWith('The same body at tick 49,152'), await said())
     check('no animation runs', await page.evaluate(() => document.getAnimations().length) === 0)
     await shot('line_reduced_motion')

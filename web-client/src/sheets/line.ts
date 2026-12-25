@@ -107,6 +107,8 @@ class LineView {
   private frame = 0
   private before = 0
   private lastCut = -Infinity
+  /** A step that came too soon after a cut. */
+  private next: ReturnType<typeof setTimeout> | undefined
   private table = false
   private readonly still: boolean
 
@@ -135,6 +137,7 @@ class LineView {
   stop(): void {
     this.gone.abort()
     cancelAnimationFrame(this.frame)
+    clearTimeout(this.next)
     for (const s of this.stops) s()
     for (const p of this.drawings.values()) p.drop()
     this.staged?.drop()
@@ -210,19 +213,23 @@ class LineView {
   }
 
   private hold(): void {
+    clearTimeout(this.next)
     this.back = null
     this.run.press()
     this.wake()
   }
 
-  /** One stored copy further back, or towards now; no faster than the cuts of a held key. */
+  /** One stored copy further back, or towards now; no faster than the cuts of a held key, so an early step waits its turn. */
   private step(by: number): void {
-    if (performance.now() - this.lastCut < 1000 / CUTS_PER_S) return
-    this.jump(this.run.at + by)
+    clearTimeout(this.next)
+    const wait = this.lastCut + 1000 / CUTS_PER_S - performance.now()
+    if (wait > 0) this.next = setTimeout(() => this.step(by), wait)
+    else this.jump(this.run.at + by)
   }
 
   private jump(to: number): void {
     const next = Math.min(this.at.length - 1, Math.max(0, to))
+    clearTimeout(this.next)
     if (this.at.length === 0) return
     this.back = null
     this.run.jump(next)
