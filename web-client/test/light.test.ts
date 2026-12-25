@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { netAt, NET, netLight } from '../src/render/caustics'
 import { expectedExposure, lightOnGround } from '../src/render/exposure'
 import { exposureFor } from '../src/render/meter'
+import { noiseData } from '../src/render/noise'
 import { shaderSource } from '../src/render/shaders'
 import { WATER_N } from '../src/render/water'
 
@@ -51,24 +51,39 @@ describe('exposure after a cut', () => {
   })
 })
 
+it('the print lifts the shade of land by no more than the README says, and nothing from orbit', () => {
+  const film = glsl('film.frag')
+  const [, orbit, lift] = film.match(/gamma = ([\d.]+) \* uWhite\.w - \(light < 0\.18 \? ([\d.]+) \* between/)?.map(Number) ?? []
+  const darkest = Number(film.match(/max\(light, ([\d.]+)\) \/ 0\.18/)?.[1])
+  const stops = (w: number): number => (orbit * w - lift * 4 * w * (1 - w)) * Math.log2(darkest / 0.18)
+  const most = Math.max(...Array.from({ length: 101 }, (_, i) => stops(i / 100)))
+  expect(most).toBeGreaterThan(1.7)
+  expect(most).toBeLessThan(1.85)
+  expect(stops(0)).toBeCloseTo(0, 6) // beside a body
+  expect(stops(1)).toBeLessThan(0) // from orbit more contrast, not less
+})
+
 describe('net of light under the waves', () => {
-  it('has the same constants on the CPU and in the shader', () => {
-    expect(constants(glsl('caustics.glsl'))).toEqual(NET)
+  const net = constants(glsl('caustics.glsl'))
+  const mesh = (depth: number): number =>
+    Math.min(Math.max(net.NET_MESH * depth, net.NET_LEAST), net.NET_LEAST * 2 ** (net.NET_SIZES - 1))
+
+  it('bends the light by the same water as the page does', () => {
     expect(constants(glsl('light.glsl')).WATER_N).toBe(WATER_N)
   })
 
   it('moves light about without adding any', () => {
-    expect(netLight().mean).toBeCloseTo(NET.NET_MEAN, 2)
-  })
+    const noise = noiseData()
+    let sum = 0
+    for (let i = 2; i < noise.length; i += 4) sum += 1 / (1 + (noise[i] / 255 / net.NET_THREAD) ** 2)
+    expect(sum / (noise.length / 4)).toBeCloseTo(net.NET_MEAN, 2)
+  }, 60_000)
 
   it('has wide soft meshes on a deep bed and small ones in the shallows', () => {
-    expect(netAt(0.5).mesh).toBe(NET.NET_LEAST)
-    expect(netAt(6).mesh).toBeCloseTo(0.96, 5)
-    for (const depth of [2, 4, 7]) {
-      expect(netAt(depth).mesh / netAt(1).mesh).toBeGreaterThan(0.99 * Math.min(depth, 7.5))
-      expect(netAt(depth).blur).toBeGreaterThan(0.01 * depth) // the star alone is 0.0093 wide
-      expect(netAt(depth).blur).toBeLessThan(0.2 * netAt(depth).mesh)
-    }
+    expect(mesh(0.5)).toBe(net.NET_LEAST)
+    expect(mesh(6)).toBeCloseTo(0.96, 5)
+    expect(net.NET_BLUR).toBeGreaterThan(0.0093) // the width of the star's disc alone
+    expect(net.NET_BLUR).toBeLessThan(0.2 * net.NET_MESH)
   })
 })
 

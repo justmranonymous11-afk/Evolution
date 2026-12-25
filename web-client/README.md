@@ -204,8 +204,8 @@ Illustrative, there to give scale and depth, and not simulated:
 - exposure, underwater white balance, focus blur and the optional observer lamp. In the air the exposure
   lets the brightest tenth of the picture burn out, so that the star's path on the sea does not leave
   everything else dark; under water the brightest hundredth
-- the contrast of the picture: more of it from orbit, and between about 10 m and 90 m the shade is printed
-  up to one and a half stops lighter, as film for landscapes does
+- the contrast of the picture: more of it from orbit, and between 8 m and 90 m the shade is printed
+  up to 1.8 stops lighter, as film for landscapes does
 
 Most bodies have the same colour because the world is that uniform: at tick 40,000 of the reference world
 7,404 of the 8,192 bodies stream a pigment that absorbs at 660 nm, red, which leaves blue green. Of the rest

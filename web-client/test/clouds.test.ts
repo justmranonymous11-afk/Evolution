@@ -64,6 +64,9 @@ describe('clouds', () => {
     const fine = sample(7)
     const ratio = ratios(fine, balance)
     expect(ratio.reduce((a, b) => a + b, 0) / CELLS).toBeCloseTo(1, 1)
+    // The planet as a whole keeps its cloud.
+    const total = (weight: (i: number) => number): number => tau.reduce((a, v, i) => a + v * weight(i), 0)
+    expect(Math.abs(total((i) => ratio[i]) / total(() => 1) - 1)).toBeLessThan(0.01)
     ratio.sort((a, b) => a - b)
     expect(ratio[0]).toBeGreaterThan(0.35)
     expect(ratio[Math.floor(0.01 * CELLS)]).toBeGreaterThan(0.6)

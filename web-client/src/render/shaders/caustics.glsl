@@ -2,7 +2,6 @@
 // follows the streamed wave height, and it moves only with simulated time. Its sizes are those of real
 // water: waves focus at about six times their length, so the meshes grow with the depth, and the width
 // of the star, waves too small to focus and scattering soften the threads in proportion to it.
-// `caustics.ts` holds the same numbers.
 const float NET_MESH = 0.16;    // width of a mesh over the depth
 const float NET_LEAST = 0.15;   // smallest mesh drawn, metres; each next size is twice as wide
 const float NET_SIZES = 4.0;

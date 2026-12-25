@@ -16,7 +16,7 @@ void main() {
   vec3 c = texelFetch(uSource, ivec2(gl_FragCoord.xy), 0).rgb * uLens.z;
   c += textureLod(uBloom, vUv, 0.0).rgb * 0.10;
   // From orbit the air veils everything: a print with a little more contrast and colour. Over land and sea
-  // on the way down the shade is printed lighter, as film for landscapes does: up to a stop and a half.
+  // on the way down the shade is printed lighter, as film for landscapes does: up to 1.8 stops.
   float light = dot(c, vec3(0.2126, 0.7152, 0.0722));
   float between = 4.0 * uWhite.w * (1.0 - uWhite.w);
   float gamma = 0.16 * uWhite.w - (light < 0.18 ? 0.38 * between : 0.0);
