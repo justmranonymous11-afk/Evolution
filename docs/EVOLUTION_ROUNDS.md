@@ -204,6 +204,58 @@ evidence unless it says so.
 - **Hunters.** `v_ratio` at 302,144 is 0.00 in both. In all 262,144 ticks 3 bodies were eaten in the twin and none in the world with the eruption.
 - **Not the gate.** Gate 2D asks for 12 pairs from the finally chosen physics. This is one pair on a development seed.
 
+## 8. Water renewal at the body surface (brief 5.3), written 2026-12-25 before any run with the law on
+Everything down to "Measured" was fixed before the law ran once. All forecasts are sums on the recorded movements of `v21-r2` worlds ("off line").
+- **Question.** Does an honest, fully paid stroke earn its price when water that passes a body feeds it, whatever moves the water?
+- **What changed against the brief, openly.** The filter as the brief wrote it (driven bodies on the bed of 20261221 at 80k, at least +10 %) FAILS by the
+  off-line sum: about -3 %. A driven body on the bed moves 8 mm/s back and forth but travels only 0.8 mm/s. Paying the 8 mm/s would have been a hidden
+  reward for wriggling. So the claim for the bed is dropped. The narrower claim tested here: **bodies floating at the surface**. The brief had it the wrong
+  way round ("only on the sea bed").
+- **The law** (`sim-life/src/renewal.rs`, switch `use_water_renewal`, profile `v21-r3` = `v21-r2` plus this switch; water only). U is the lasting speed of
+  the water past the body: a mean of the velocity vector over about 4 s, at most 50 mm/s.
+  `rel(U) = 0.026343 + 7.93012 * sqrt(sqrt(U^2 + 0.0015^2))`, uptake factor `(0.65 + 0.35 * base_shading) * rel(U)`, clamps 2.5 and 3 as before.
+  Still water 0.33, 5 mm/s 0.60, 15 mm/s 1, 50 mm/s 1.80. No lower limit 0.55 any more. A body on the bed also gets the water that flows by at its height
+  (law of the wall); an anchored one the same with its canopy height.
+- **Constants and where they come from. Never refitted.**
+
+| what | value | source |
+|---|---|---|
+| form 2 + 0.6 Re^1/2 Sc^1/3 | | Froessling; Ranz and Marshall (search extract) |
+| viscosity of sea water, about 20 C | 1.05e-6 m2/s | textbook, from memory |
+| diffusivity of nitrate | 1.6e-9 m2/s | Li and Gregory 1974, from memory |
+| body size | 14 mm | median body of our worlds, measured |
+| turbulence | 1e-7 W/kg, acts like 1.5 mm/s | between open ocean and coast (extract, PMC7143741); Delichatsios and Probstein 1975, from memory |
+| speed at which the factor is 1 | 15 mm/s | our choice: the free current of the worlds is 18 to 21 mm/s |
+| speed above which uptake stops rising | 50 mm/s | seaweed, 4 to 6 cm/s, Hurd and Pilditch 2011 (extract) |
+| averaging time | 4 s | own flow calculation: the layer follows with 3.4 s at 15 mm/s and 7.9 s at 5 mm/s, about half of that in speed |
+
+- **The second change, named openly: a cure of the mixing at the surface.** Turbulence kept its full strength up to the surface and pushed floating bodies
+  down again and again; the way back up counted as 13 to 42 mm/s of slip (the riddle in brief 5.3). Eddies end at a surface, so the mixing now fades to zero
+  there as it already does at the bed. It rests on physics alone (light bodies rise about 40 times faster than such mixing can carry them down), but it decides the result:
+  without it driven floaters gain nothing. So it also runs alone (`MODS=lid`, uptake as in `v21-r2`).
+- **What the law may see.** Position, shape, anchoring, current and settled velocity. No force, command, muscle, nerve or own speed; a test compares two
+  bodies with equal slip, one stroking, to the last bit.
+- **Predicted.**
+  - A. Filter: `payoff ride` with `drive 3`, `TREAT=mus`, 256 untouched ticks, 256 treated ticks, then 512 counted. Income from light net of the strokes, driven
+    against undriven. Floaters of the fast world at 80k (20261221, rate 0.2) +50 % (accept 30 to 70); of 20261221 at 200k +23.5 % (accept 13 to 35).
+    Bed, against the same pair under `v21-r2`: 20261221 at 80k -3, at 40k -3, 20261224 at 40k +0.5, 20261221 at 200k -6 % (each within 6), fast world
+    +15 % (within 8). Outside these ranges: look for an error first. Then 2,048 ticks for the young.
+  - B. The cure alone on the same two worlds: the time driven floaters spend at the surface rises from 12 to about 45 %, the total income of floaters changes by less than 3 %.
+  - C. Selection, 8,192 ticks, arms `v21-r2`, cure alone, `v21-r3`, from the fast world at 80k and 200k, rate 0.2. Counted: travellers (paid for a
+    stroke in the last 512 ticks, lasting speed of at least 2 mm/s, not in mid-water). About 6 at the start.
+  - D. Only after a pass of C: from one cell to 80,000 ticks at rate 0.2, seeds 20261221 and 20261224. No 40,000-tick run at rate 0.05: too few mutants.
+  - Income without strokes against `v21-r2`: 0.75 to 0.86 in young worlds, 1.05 at 40k, 0.97 at 80k, 0.80 at 200k, 0.66 in the fast world; floaters at
+    rest 0.40 to 0.42.
+- **Stop 5.3 if** floaters gain less than +10 % net in either world; or driven floaters have less than 95 % of the young of the undriven; or, in C, `v21-r3`
+  ends in both starts with fewer than 20 travellers and less than 1.5 times those of `v21-r2`. D stops if the world dies out or bodies or income stay
+  below 60 % of `v21-r2` from tick 20,000 on. Chance given to a pass of C beforehand: 25 % (a guess).
+- **Known gaps.**
+  - A floater wriggling on the spot is underpaid by about 5 to 9 % (it would be worth 1 mm/s). Single beating limbs are not modelled.
+  - A partly emerged body drifts slower than the water. That gives resting floaters some unearned flow and works against swimmers.
+  - Body size is left out: the supply of a patch of skin goes as Sh / d. Light and nutrient are still multiplied.
+  - With ten times the turbulence (1e-6 W/kg) the forecast for floaters is +27 and +9 % instead of +50 and +23.5 %, so the second world would miss the
+    bar. Both are reported, nothing is changed.
+
 ## Running since 2026-12-25, do not repeat
 On the cloud machine since 14:08 UTC: brief 5.3 (design, switch and filter; its long runs follow only if the filter passes).
 
