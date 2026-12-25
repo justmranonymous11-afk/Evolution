@@ -13,7 +13,9 @@ python3 scripts/launch.py
 
 This builds the server and the browser client when they are missing or out of date, starts the server, waits until it answers and prints the address to open. Ctrl-C stops it cleanly; the same command continues the same world. It needs Python 3.11, Rust 1.89, Node 22.13 (each or later) and a C compiler (on Windows the Visual Studio build tools), and says which of them is missing. The first build takes several minutes.
 
-The world is kept in `run/live.sqlite`. An existing world is always continued and never replaced, and a second start on the same world is refused. The server listens on this computer only.
+The world is kept in `run/live.sqlite`. An existing world is always continued and never replaced. The launcher refuses a world that is open already, in a server it started or in one started by hand; `world-server` itself does not check that. The server listens on this computer only.
+
+Builds share one lock with every other command under `scripts/heavy`. If one of those is running, the launcher says so and waits; `--no-build` starts what is already built.
 
 | Option | Effect |
 |---|---|
@@ -45,11 +47,11 @@ Tested on Linux with Docker 29: build, health, page, stop, a new container on th
 
 ## Run the server by hand
 
-Linux requires a C compiler, Rust 1.89 or later and util-linux flock. The launcher sets four Cargo build jobs and shares the build lock. Run these commands from the workspace directory containing Cargo.toml.
+Linux requires a C compiler and Rust 1.89 or later. `scripts/heavy` sets four Cargo build jobs and holds the build lock until its command ends, so a server that stays up is started without it. Run these commands from the workspace directory containing Cargo.toml, and only one server per database.
 
 ```sh
 scripts/heavy cargo build --locked --release --workspace
-scripts/heavy target/release/world-server --db run/live.sqlite --checkpoints artifacts/qa_checkpoints --bind 0.0.0.0:8080 --ticks-per-second 512 --mem-budget 3500
+target/release/world-server --db run/live.sqlite --checkpoints artifacts/qa_checkpoints --bind 0.0.0.0:8080 --ticks-per-second 512 --mem-budget 3500
 ```
 
 The server creates the database if it does not exist. There are three ways to start it:
@@ -66,7 +68,7 @@ To resume, run the same command again: an existing database continues at its com
 
 ```sh
 (cd web-client && npm ci && npm run build)
-scripts/heavy target/release/world-server --db run/live.sqlite --checkpoints artifacts/qa_checkpoints --bind 0.0.0.0:8080 --static-dir web-client/dist
+target/release/world-server --db run/live.sqlite --checkpoints artifacts/qa_checkpoints --bind 0.0.0.0:8080 --static-dir web-client/dist
 ```
 
 Open `http://localhost:8080/`. Start from an evolved world with `--bootstrap FILE.gnsz`; a new world holds only its 16 founders. Controls, options and what is streamed or illustrative are listed in [web-client/README.md](web-client/README.md).

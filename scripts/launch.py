@@ -8,14 +8,17 @@ from Python; a build needs Rust, a C compiler and Node (see README.md)."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ipaddress
 import json
 import os
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -27,16 +30,42 @@ WINDOWS = os.name == "nt"
 DEFAULT_PORT = 8080
 NODE = (22, 13)
 RUST = (1, 89)
-WEB_INPUTS = ("src", "index.html", "package.json", "package-lock.json", "vite.config.ts", "tsconfig.json")
+WEB_INPUTS = ("src", "public", "index.html", "package.json", "package-lock.json", "vite.config.ts", "tsconfig.json")
 STOP_SECONDS = 90
+BUILD_STOP_SECONDS = 15
 
 
 class LaunchError(Exception):
     """A problem the user can act on; printed without a traceback."""
 
 
+class Stopped(Exception):
+    """A stop signal came before the server was started."""
+
+
 def say(text: str) -> None:
     print(f"[launch] {text}", flush=True)
+
+
+class StopRequest:
+    """The first stop signal asks for a clean end, a second one for a quick end."""
+
+    def __init__(self):
+        self.stop, self.hurry = threading.Event(), threading.Event()
+        self.number = 0
+        for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"):
+            number = getattr(signal, name, None)
+            # nohup ignores SIGHUP so that the server outlives the terminal; that is kept.
+            if number is not None and not (name == "SIGHUP" and signal.getsignal(number) is signal.SIG_IGN):
+                signal.signal(number, self._on_signal)
+
+    def _on_signal(self, number, _frame) -> None:
+        self.number = self.number or number
+        (self.hurry if self.stop.is_set() else self.stop).set()
+
+    def check(self) -> None:
+        if self.stop.is_set():
+            raise Stopped
 
 
 # Tools and builds
@@ -87,14 +116,55 @@ def missing_tools(server: bool, web: bool) -> list[str]:
     return [f for f in faults if f]
 
 
-def run_build(cmd: list[str], cwd: Path, capture: bool = False) -> str:
-    try:
-        done = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE if capture else None, text=True)
-    except OSError as e:
-        raise LaunchError(f"{cmd[0]}: {e}") from e
-    if done.returncode != 0:
-        raise LaunchError(f"the build failed (exit code {done.returncode}): {' '.join(map(str, cmd))}")
-    return done.stdout or ""
+def run_build(cmd: list[str], cwd: Path, asked: StopRequest, capture: bool = False) -> str:
+    """One build step. It gets a session of its own, so that a stop reaches everything it started."""
+    asked.check()
+    extra = {} if WINDOWS else {"start_new_session": True}
+    if sys.platform == "linux":
+        extra["preexec_fn"] = die_with_parent
+    with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as out:
+        try:
+            step = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out if capture else None, **extra)
+        except OSError as e:
+            raise LaunchError(f"{cmd[0]}: {e}") from e
+        while step.poll() is None and not asked.stop.is_set():
+            time.sleep(0.05)
+        if asked.stop.is_set():
+            say("stopping the build")
+            end_build(step, asked.hurry)
+            raise Stopped
+        if step.returncode != 0:
+            raise LaunchError(f"the build failed (exit code {step.returncode}): {' '.join(map(str, cmd))}")
+        out.seek(0)
+        return out.read()
+
+
+def end_build(step: subprocess.Popen, hurry: threading.Event) -> None:
+    """Returns when no program of the build step is left; forced after BUILD_STOP_SECONDS or a second signal."""
+
+    def tell(number: int) -> bool:
+        step.poll()  # collects the first program, which would count as running otherwise
+        if WINDOWS:
+            return step.returncode is None
+        try:
+            os.killpg(step.pid, number)
+        except OSError:
+            return False
+        return True
+
+    end = time.monotonic() + BUILD_STOP_SECONDS
+    # A Windows console has passed the Ctrl-C to every program itself.
+    running = tell(0 if WINDOWS else signal.SIGTERM)
+    while running and time.monotonic() < end and not hurry.is_set():
+        time.sleep(0.05)
+        running = tell(0)
+    if running:
+        say("stopping it by force")
+    if running and WINDOWS:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(step.pid)], capture_output=True)
+    elif running:
+        tell(signal.SIGKILL)
+    step.wait()
 
 
 def built_binary(messages: str) -> Path:
@@ -114,13 +184,14 @@ def default_binary() -> Path:
     return folder / "release" / ("world-server.exe" if WINDOWS else "world-server")
 
 
-def build_server() -> Path:
-    say("checking the server build (the first build takes several minutes)")
-    # heavy.py holds the lock that every build of this repository shares.
+def build_server(asked: StopRequest) -> Path:
+    say("checking the server build (the first build takes several minutes; --no-build skips this)")
+    # heavy.py holds the lock that every build of this repository shares, and says when it waits for it.
     out = run_build(
         [sys.executable, str(ROOT / "scripts" / "heavy.py"), "cargo", "build", "--locked", "--release",
          "-p", "world-server", "--message-format=json-render-diagnostics"],
         ROOT,
+        asked,
         capture=True,
     )
     return built_binary(out)
@@ -145,13 +216,13 @@ def packages_are_stale(web: Path) -> bool:
     return not mark.exists() or mark.stat().st_mtime < (web / "package-lock.json").stat().st_mtime
 
 
-def build_web(web: Path) -> None:
+def build_web(web: Path, asked: StopRequest) -> None:
     npm = find_tool("npm") or "npm"
     if packages_are_stale(web):
         say("installing the packages of the browser client")
-        run_build([npm, "ci", "--no-audit", "--no-fund"], web)
+        run_build([npm, "ci", "--no-audit", "--no-fund"], web, asked)
     say("building the browser client")
-    run_build([npm, "run", "build"], web)
+    run_build([npm, "run", "build"], web, asked)
 
 
 # Address
@@ -214,7 +285,11 @@ class WorldLock:
     def __init__(self, db: Path):
         self.path = db.with_name(db.name + ".lock")
         self.note = db.with_name(db.name + ".url")
-        self.file = open(self.path, "a+b")
+        try:
+            db.parent.mkdir(parents=True, exist_ok=True)
+            self.file = open(self.path, "a+b")
+        except OSError as e:
+            raise LaunchError(f"cannot write in the folder {db.parent}: {e.strerror}") from e
         try:
             if WINDOWS:
                 import msvcrt
@@ -241,17 +316,37 @@ class WorldLock:
         self.file.close()
 
 
+def stored_worlds(db: Path) -> int:
+    """How many worlds an existing database holds. An interrupted first start leaves one with none.
+
+    Refuses a database that any other program has open, because world-server itself does not."""
+    try:
+        with contextlib.closing(sqlite3.connect(f"{db.as_uri()}?mode=rw", uri=True, timeout=1)) as c:
+            c.execute("PRAGMA locking_mode=EXCLUSIVE")  # reading then fails unless nobody else is connected
+            if c.execute("SELECT 1 FROM sqlite_master WHERE name='worlds'").fetchone() is None:
+                return 0
+            return c.execute("SELECT count(*) FROM worlds").fetchone()[0]
+    except sqlite3.DatabaseError as e:
+        if getattr(e, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_BUSY:
+            raise LaunchError(
+                f"{db} is open in another program, such as a server that was started by hand. "
+                "Stop it first, or use --db for another world."
+            ) from None
+        raise LaunchError(f"{db} cannot be used as a world database: {e}") from e
+
+
 def die_with_parent():  # pragma: no cover - runs in the child
-    """Linux: the server is asked to stop if the launcher itself is killed."""
+    """Linux: the program is asked to stop if the launcher itself is killed."""
     import ctypes
 
     ctypes.CDLL(None).prctl(1, signal.SIGINT)  # PR_SET_PDEATHSIG
 
 
-def wait_for_health(url: str, server: subprocess.Popen, deadline: float) -> dict:
+def wait_for_health(url: str, server: subprocess.Popen, deadline: float, stop: threading.Event) -> dict | None:
+    """The first answer, or None if a stop signal comes before it."""
     # A proxy from the environment must not see requests to this computer.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    while True:
+    while not stop.is_set():
         if server.poll() is not None:
             raise LaunchError(f"the server ended with exit code {server.returncode} before it answered")
         try:
@@ -261,6 +356,7 @@ def wait_for_health(url: str, server: subprocess.Popen, deadline: float) -> dict
             if time.monotonic() > deadline:
                 raise LaunchError(f"no answer from {url}/api/health: {e}") from e
         time.sleep(0.2)
+    return None
 
 
 class Server:
@@ -359,26 +455,39 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
 
 
 def prepare(a: argparse.Namespace) -> None:
-    """Checks before anything is built, so that a wrong path is reported at once."""
+    """Checks before anything is written or built, so that a wrong path is reported at once."""
     if a.db.is_dir():
         raise LaunchError(f"{a.db} is a folder; --db names a file, --data a folder")
-    if a.db.exists():
-        say(f"continuing the world in {a.db}")
-        say("the ticks since its last snapshot, up to 8,191, are repeated first")
-        if a.bootstrap:
-            say("--bootstrap is not used: this world exists already. Use --db with a new name to start another one.")
-            a.bootstrap = None
-    elif a.bootstrap and not a.bootstrap.is_file():
-        raise LaunchError(f"checkpoint not found: {a.bootstrap}")
-    else:
-        say(f"new world from {a.bootstrap or 'tick 0'} in {a.db}")
+    if not a.db.exists():
+        check_bootstrap(a)
     if a.binary and not a.binary.is_file():
         raise LaunchError(f"server not found: {a.binary}")
     if a.static_dir and not (a.static_dir / "index.html").is_file():
         raise LaunchError(f"no index.html in {a.static_dir}")
 
 
-def provide(a: argparse.Namespace) -> None:
+def check_bootstrap(a: argparse.Namespace) -> None:
+    if a.bootstrap and not a.bootstrap.is_file():
+        raise LaunchError(f"checkpoint not found: {a.bootstrap}")
+
+
+def look_at_world(a: argparse.Namespace) -> None:
+    """Says what the start will do. The caller holds the WorldLock."""
+    existed = a.db.exists()
+    if existed and stored_worlds(a.db) > 0:
+        say(f"continuing the world in {a.db}")
+        say("the ticks since its last snapshot, up to 8,191, are repeated first")
+        if a.bootstrap:
+            say("--bootstrap is not used: this world exists already. Use --db with a new name to start another one.")
+            a.bootstrap = None
+        return
+    check_bootstrap(a)
+    if existed:
+        say("the database is there but holds no world yet, as after a first start that was interrupted")
+    say(f"new world from {a.bootstrap or 'tick 0'} in {a.db}")
+
+
+def provide(a: argparse.Namespace, asked: StopRequest) -> None:
     """Fills in `binary` and `static_dir`, building what is missing or out of date."""
     web = ROOT / "web-client"
     make_server = a.binary is None and not a.no_build
@@ -387,11 +496,11 @@ def provide(a: argparse.Namespace) -> None:
     if faults:
         raise LaunchError("cannot build:\n  " + "\n  ".join(faults))
     if a.binary is None:
-        a.binary = build_server() if make_server else default_binary()
+        a.binary = build_server(asked) if make_server else default_binary()
         if not a.binary.is_file():
             raise LaunchError(f"no built server at {a.binary}. Leave out --no-build, or name one with --binary.")
     if make_web:
-        build_web(web)
+        build_web(web, asked)
     if a.static_dir is None and not a.no_web:
         a.static_dir = web / "dist"
         if not (a.static_dir / "index.html").is_file():
@@ -431,53 +540,50 @@ def main(argv: list[str] | None = None) -> int:
         print("Python 3.11 or later is needed", file=sys.stderr)
         return 1
     a = parse(argv)
-    stop, hurry = threading.Event(), threading.Event()
+    asked = StopRequest()  # before the first program is started
+    stop = asked.stop
     server = lock = None
     try:
         prepare(a)
-        a.db.parent.mkdir(parents=True, exist_ok=True)
         lock = WorldLock(a.db)
+        look_at_world(a)
         if a.port:
             pick_port(a.host, a.port)  # a busy port is reported before the build
-        provide(a)
+        provide(a, asked)
         port = pick_port(a.host, a.port)
-
-        def on_signal(_number, _frame):
-            (hurry if stop.is_set() else stop).set()
-
-        for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"):
-            if hasattr(signal, name):
-                signal.signal(getattr(signal, name), on_signal)
+        asked.check()
         deadline = time.monotonic() + a.timeout if a.timeout else float("inf")
         server = Server(command(a, port), lock)
         server.wait_until_listening(deadline, stop)
         if not stop.is_set():
             url = url_for(local_host(a.host), server.port)
-            health = wait_for_health(url, server.process, deadline)
-            lock.announce(url)
-            page = announce(a, server.port, health)
-            if a.open:
-                webbrowser.open(page)
+            health = wait_for_health(url, server.process, deadline, stop)
+            if health is not None:
+                lock.announce(url)
+                page = announce(a, server.port, health)
+                if a.open:
+                    webbrowser.open(page)
         while not stop.is_set():
             if server.process.poll() is not None:
                 code = server.process.returncode
                 raise LaunchError(f"the server ended by itself with exit code {code}")
             time.sleep(0.1)
         say("stopping")
-        server.stop(hurry)
+        server.stop(asked.hurry)
         code = server.process.returncode
-        # A server that is still loading ends on the signal itself; it has written nothing.
+        # A server that is still loading ends on the signal itself. It may leave a database without a
+        # world, which the next start then fills.
         say("stopped" if code in (0, -signal.SIGINT) else f"the server ended with exit code {code}")
         return 0
-    except KeyboardInterrupt:  # during a build
+    except Stopped:
         say("stopped")
-        return 130
+        return 128 + asked.number
     except LaunchError as e:
         print(f"[launch] {e}", file=sys.stderr)
         return 1
     finally:
         if server is not None and server.process.poll() is None:
-            server.stop(hurry, by_user=False)
+            server.stop(asked.hurry, by_user=False)
         if lock is not None:
             lock.release()
 
