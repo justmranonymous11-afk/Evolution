@@ -151,8 +151,8 @@ await context.addInitScript(({ examples }) => {
 const page = await context.newPage()
 page.setDefaultTimeout(patience)
 page.on('console', (m) => {
-  // Addresses this server does not have yet answer 404, which the browser reports by itself.
-  if (/GPU stall due to ReadPixels|Failed to load resource: .*404/.test(m.text())) return
+  // The browser reports by itself an address that this server does not have (404) and a body that is not awake any more (409).
+  if (/GPU stall due to ReadPixels|Failed to load resource: .*(404|409)/.test(m.text())) return
   if (['error', 'warning'].includes(m.type())) problems.push(`console: ${m.text()}`)
 })
 page.on('response', (r) => {
@@ -277,6 +277,8 @@ try {
   // A body can die beside the person. Then the page offers the next one.
   for (let i = 0; i < 4 && await run('return document.getElementById("go-to-another") !== null'); i++) {
     await reads('#sentence, #offers')
+    // Under the held clock the page cannot know the speed of the world, so the picture must not name one.
+    await run('app.clock.samples = []')
     if (i === 0) await shoot('it-died', 'The body died meanwhile. The page says so and offers the next one.')
     await run('document.getElementById("go-to-another").click()')
     await play(20_000, 100, beside)
@@ -422,7 +424,7 @@ try {
   await page.waitForFunction(() => window.shell?.ready && window.observatory.settled, null, { polling: 200 })
   await wait(5000)
   await reads()
-  await shoot('next-visit', 'The next visit begins here.')
+  await shoot('next-visit', 'The next visit begins here. What the page remembers was made 26 hours older for this picture; the ticks and all counts are real.')
 } catch (e) {
   problems.push(String(e.stack ?? e))
   await page.screenshot({ path: join(out, 'failed.png') }).catch(() => {})
