@@ -1,0 +1,2 @@
+{"_fixture":{"address":"GET /api/test/{id}","status":404,"source":"written by hand","world":null,"tick":null,"made":"all of it"},
+"answer":{"error":{"code":"not_found","text_key":"no_such_test","text":"There is no such swim test.","values":{}}}}

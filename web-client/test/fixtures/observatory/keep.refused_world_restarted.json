@@ -1,0 +1,2 @@
+{"_fixture":{"address":"POST /api/specimens","status":409,"source":"written by hand","world":null,"tick":null,"made":"all of it"},
+"answer":{"error":{"code":"conflict","text_key":"world_restarted","text":"The world you visited has ended. This is another one, started on 25 December 2026.","values":{"date":"25 December 2026"}}}}

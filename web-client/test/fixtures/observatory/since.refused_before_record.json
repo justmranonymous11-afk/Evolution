@@ -1,0 +1,2 @@
+{"_fixture":{"address":"GET /api/since/{world}","status":404,"source":"run_web2/w.sqlite","world":0,"tick":40960,"made":null},
+"answer":{"error":{"code":"not_found","text_key":"before_record","text":"The record of this world starts at tick 40,000.","values":{"from_tick":40000}}}}

@@ -1,0 +1,2 @@
+{"_fixture":{"address":"GET /api/plan/{seq}","status":409,"source":"written by hand","world":null,"tick":null,"made":"all of it; this is the answer to any other method"},
+"answer":{"error":{"code":"conflict","text_key":"plan_locked","text":"A locked plan cannot be changed.","values":{}}}}

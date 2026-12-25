@@ -12,7 +12,7 @@ use serde::Serialize;
 use sim_life::LifeMetrics;
 use sim_world::World;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, OnceLock, RwLock,
@@ -30,6 +30,8 @@ const SPACING_WATCHED: u32 = 9;
 const SPACING_IDLE: u32 = 99;
 const FLOOR_WATCHED: Duration = Duration::from_millis(100);
 const FLOOR_IDLE: Duration = Duration::from_secs(1);
+/// Time over which the speed of a world is measured.
+const PACE_TIME: Duration = Duration::from_secs(60);
 
 /// One committed state shared by all readers. It is never stepped: its organisms are re-sorted by
 /// `(cell, id)`, while a live world may keep migrants and newborns out of order until the next tick.
@@ -220,21 +222,62 @@ pub struct CellCounts {
 
 /// The published view of one live world.
 pub struct Slot {
+    pub name: String,
     view: RwLock<Arc<View>>,
     watched: AtomicBool,
     /// When the last copy was finished and the expected time of the next one.
     last: Mutex<(Instant, Duration)>,
+    /// When which tick was published: the last minute and one before it.
+    pace: Mutex<VecDeque<(Instant, u64)>>,
+    /// The two newest ticks at which the world was stored in full.
+    stored: Mutex<[Option<u64>; 2]>,
+    stopped: AtomicBool,
 }
 
 impl Slot {
-    pub fn new(w: &mut World) -> Self {
+    pub fn new(w: &mut World, name: &str) -> Self {
         let start = Instant::now();
         let view = Arc::new(View::copy(w));
         Self {
+            name: name.into(),
             view: RwLock::new(view),
             watched: AtomicBool::new(false),
             last: Mutex::new((Instant::now(), start.elapsed())),
+            pace: Mutex::new([(Instant::now(), w.tick)].into()),
+            stored: Mutex::default(),
+            stopped: AtomicBool::new(false),
         }
+    }
+
+    /// The world was stored in full at `tick`.
+    pub fn stored(&self, tick: u64) {
+        let mut stored = self.stored.lock().unwrap_or_else(|e| e.into_inner());
+        if stored[0] != Some(tick) {
+            *stored = [Some(tick), stored[0]];
+        }
+    }
+
+    /// The newest full copy that is not later than `tick`, the one of a view.
+    pub fn newest_stored(&self, tick: u64) -> Option<u64> {
+        let stored = *self.stored.lock().unwrap_or_else(|e| e.into_inner());
+        stored.into_iter().flatten().find(|&t| t <= tick)
+    }
+
+    /// The world will not go on.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    /// Ticks per second over the last minute, unknown in the first one.
+    pub fn pace(&self) -> Option<f64> {
+        if self.is_stopped() {
+            return Some(0.0);
+        }
+        speed(&self.pace.lock().unwrap_or_else(|e| e.into_inner()), Instant::now())
     }
 
     pub fn read(&self) -> Arc<View> {
@@ -255,6 +298,11 @@ impl Slot {
         rayon::spawn(move || drop(old));
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         *last = (Instant::now(), expected(last.1, start.elapsed()));
+        let mut pace = self.pace.lock().unwrap_or_else(|e| e.into_inner());
+        while pace.get(1).is_some_and(|(at, _)| last.0 - *at >= PACE_TIME) {
+            pace.pop_front();
+        }
+        pace.push_back((last.0, w.tick));
     }
 
     /// Whether a new copy fits the time share of this world, one of `worlds` that take turns.
@@ -268,6 +316,13 @@ impl Slot {
 /// time at most doubles from copy to copy.
 fn expected(last: Duration, took: Duration) -> Duration {
     took.min((last * 2).max(Duration::from_millis(1)))
+}
+
+fn speed(pace: &VecDeque<(Instant, u64)>, now: Instant) -> Option<f64> {
+    // The newest of the samples that are a minute old; later ones cannot tell about a minute yet.
+    let from = pace.iter().rev().find(|(at, _)| now - *at >= PACE_TIME)?;
+    let to = pace.back()?;
+    Some(to.1.saturating_sub(from.1) as f64 / (now - from.0).as_secs_f64())
 }
 
 fn spacing(watched: bool, cost: Duration, worlds: u32) -> Duration {
@@ -298,11 +353,36 @@ mod tests {
     }
 
     #[test]
+    fn speed_is_that_of_the_last_minute() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let pace: VecDeque<_> = [(at(0), 100), (at(30), 400), (at(70), 800)].into();
+        assert_eq!(speed(&pace, at(59)), None);
+        assert_eq!(speed(&pace, at(70)), Some(10.0));
+        // A world that hangs gets slower with every second.
+        assert_eq!(speed(&pace, at(110)), Some(5.0));
+        assert_eq!(speed(&pace, at(1000)), Some(0.0));
+    }
+
+    #[test]
+    fn the_newest_stored_copy_is_never_later_than_the_view() {
+        let slot = Slot::new(&mut World::new(812).unwrap(), "main");
+        assert_eq!(slot.newest_stored(9000), None);
+        slot.stored(0);
+        slot.stored(8192);
+        slot.stored(8192);
+        assert_eq!([8191, 8192, 9000].map(|t| slot.newest_stored(t)), [Some(0), Some(8192), Some(8192)]);
+        assert_eq!(slot.pace(), None);
+        slot.stop();
+        assert_eq!(slot.pace(), Some(0.0));
+    }
+
+    #[test]
     fn a_copy_is_sorted_and_leaves_the_live_world_unchanged() {
         let mut w = crowded();
         let ids: Vec<u64> = w.life.organisms.iter().map(|o| o.id).collect();
         let before = w.hash().unwrap();
-        let slot = Slot::new(&mut w);
+        let slot = Slot::new(&mut w, "main");
         slot.publish(&mut w);
         assert_eq!(w.hash().unwrap(), before);
         assert!(w.life.organisms.iter().map(|o| o.id).eq(ids));
@@ -320,7 +400,7 @@ mod tests {
     #[test]
     fn a_reader_keeps_its_view_when_the_next_one_is_published() {
         let mut w = World::new(812).unwrap();
-        let slot = Slot::new(&mut w);
+        let slot = Slot::new(&mut w, "main");
         let old = slot.read();
         for _ in 0..3 {
             w.step().unwrap();

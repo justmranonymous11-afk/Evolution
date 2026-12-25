@@ -1,0 +1,2 @@
+{"_fixture":{"address":"POST /api/specimens","status":409,"source":"written by hand","world":null,"tick":null,"made":"all of it"},
+"answer":{"error":{"code":"conflict","text_key":"already_kept","text":"Organism 88,871 is already in the collection, as specimen 1.","values":{"id":88871,"number":1}}}}

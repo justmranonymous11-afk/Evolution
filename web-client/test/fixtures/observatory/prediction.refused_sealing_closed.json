@@ -1,0 +1,2 @@
+{"_fixture":{"address":"POST /api/predictions","status":409,"source":"written by hand","world":null,"tick":null,"made":"all of it"},
+"answer":{"error":{"code":"conflict","text_key":"sealing_closed","text":"Sealing for tick 106,496 is closed. It opens again when that tick is reached.","values":{"at_tick":106496}}}}

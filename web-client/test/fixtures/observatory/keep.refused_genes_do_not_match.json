@@ -1,0 +1,2 @@
+{"_fixture":{"address":"POST /api/specimens","status":409,"source":"written by hand","world":null,"tick":null,"made":"all of it"},
+"answer":{"error":{"code":"conflict","text_key":"genes_do_not_match","text":"Not kept: the genes do not match the birth record. This is a fault of ours and is now in the log.","values":{}}}}

@@ -1,0 +1,2 @@
+{"_fixture":{"address":"POST /api/specimens","status":400,"source":"written by hand","world":null,"tick":null,"made":"all of it"},
+"answer":{"error":{"code":"bad_request","text_key":"bad_parameter","text":"The server does not accept name: at most 40 characters.","values":{"name":"name","why":"at most 40 characters"}}}}

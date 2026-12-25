@@ -1,0 +1,2 @@
+{"_fixture":{"address":"POST /api/specimens","status":409,"source":"run_web2/w.sqlite","world":null,"tick":null,"made":"all of it"},
+"answer":{"error":{"code":"conflict","text_key":"died_before_keep","text":"Too late: it died at tick 40,664 and its genes were not stored.","values":{"tick":40664}}}}

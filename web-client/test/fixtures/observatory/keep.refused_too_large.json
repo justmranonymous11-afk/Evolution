@@ -1,0 +1,2 @@
+{"_fixture":{"address":"POST /api/specimens","status":413,"source":"written by hand","world":null,"tick":null,"made":"all of it"},
+"answer":{"error":{"code":"too_large","text_key":"too_large","text":"This is more than 4,096 bytes. It was not stored.","values":{"bytes":4096}}}}

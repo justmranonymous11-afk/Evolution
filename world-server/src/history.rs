@@ -1,15 +1,16 @@
 //! Immutable snapshots plus transactional tick batches, Tier-1 globe frames,
 //! and coalescent SQLite phylogeny persistence. The advertised head advances
 //! only after the time series and its replay information reach WAL.
-use crate::jobs::{self, Stop};
+use crate::jobs::Stop;
 use anyhow::{ensure, Context, Result};
 use bincode::Options;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use sim_world::World;
+use sim_world::{PhysicalProbeKind, World};
 use std::{io::Read, path::Path, time::Duration};
 
-const FORMAT: u32 = 15;
+/// Form of a full copy as this server writes it.
+pub const FORMAT: u32 = 15;
 const LEGACY_FORMAT_V14: u32 = 14;
 const LEGACY_FORMAT_V13: u32 = 13;
 const LEGACY_FORMAT_V12: u32 = 12;
@@ -84,6 +85,56 @@ pub struct PhylogenyRow {
     pub birth_tick: u64,
     pub generation: u32,
     pub genome_hash: String,
+}
+
+/// Something a person did to a world. It is stored with the tick it was done at, before it is done,
+/// and every replay does it again: after that tick was computed and before the next one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Change {
+    pub tick: u64,
+    pub kind: PhysicalProbeKind,
+    pub cell: usize,
+    pub magnitude: f64,
+}
+impl Change {
+    /// A world that fails its audit afterwards is marked as faulted and takes no further step.
+    fn apply(&self, w: &mut World) -> Result<()> {
+        w.apply_physical_probe(self.cell, self.kind, self.magnitude)
+            .map_err(anyhow::Error::msg)?;
+        w.audit().map_err(|e| {
+            w.faulted = true;
+            anyhow::Error::msg(e)
+        })
+    }
+}
+const PROBES: [(PhysicalProbeKind, &str); 3] = [
+    (PhysicalProbeKind::NutrientPulse, "nutrient-pulse"),
+    (PhysicalProbeKind::AcousticPulse, "acoustic-pulse"),
+    (PhysicalProbeKind::ThermalPulse, "thermal-pulse"),
+];
+
+/// Full copies kept by the option that thins them out, besides the first one.
+const COPIES_KEPT: usize = 32;
+const COPY_KEPT_EVERY: u64 = 65_536;
+
+/// Which of the stored copies, oldest first, the option removes: all but the first, the newest 32 and
+/// every 65,536th tick. A removed state can still be computed from the copy before it.
+pub fn spare_copies(copies: &[u64]) -> impl Iterator<Item = u64> + '_ {
+    let old = copies.len().saturating_sub(COPIES_KEPT);
+    copies[..old].iter().copied().skip(1).filter(|t| t % COPY_KEPT_EVERY != 0)
+}
+
+/// Removes full copies on a connection of its own, one at a time so that no commit waits long.
+pub fn drop_copies(path: &Path, id: u32, ticks: &[u64]) -> Result<()> {
+    if ticks.is_empty() {
+        return Ok(());
+    }
+    let db = Connection::open(path)?;
+    db.busy_timeout(Duration::from_secs(10))?;
+    for t in ticks {
+        db.execute("DELETE FROM snapshots WHERE world=?1 AND tick=?2", params![id, t])?;
+    }
+    Ok(())
 }
 
 fn codec() -> impl Options {
@@ -177,6 +228,32 @@ impl WriteBuffers {
     }
 }
 
+/// The form of a file with a full copy, from its first bytes.
+pub fn format_of(file: &Path) -> Result<u32> {
+    let mut head = [0; 8];
+    std::fs::File::open(file)?.read_exact(&mut head)?;
+    ensure!(&head[..4] == b"GNSC", "not a full copy");
+    Ok(u32::from_le_bytes(head[4..].try_into()?))
+}
+
+/// Whether this server can load a full copy of that form.
+pub fn opens(version: u32) -> bool {
+    const LEGACY: [u32; 11] = [
+        LEGACY_FORMAT_V14,
+        LEGACY_FORMAT_V13,
+        LEGACY_FORMAT_V12,
+        LEGACY_FORMAT_V11,
+        LEGACY_FORMAT_V9,
+        LEGACY_FORMAT_V8,
+        LEGACY_FORMAT_V7,
+        LEGACY_FORMAT_V6,
+        LEGACY_FORMAT_V5,
+        LEGACY_FORMAT_V4,
+        LEGACY_FORMAT_V3,
+    ];
+    version == FORMAT || LEGACY.contains(&version)
+}
+
 pub fn pack(w: &World) -> Result<(String, Vec<u8>)> {
     RecordEncoder::new(3, 1 << 20)?.snapshot(w)
 }
@@ -187,21 +264,7 @@ pub fn unpack_with_provenance(data: &[u8]) -> Result<UnpackedWorld> {
         "invalid checkpoint"
     );
     let version = u32::from_le_bytes(data[4..8].try_into()?);
-    ensure!(
-        version == FORMAT
-            || version == LEGACY_FORMAT_V14
-            || version == LEGACY_FORMAT_V13
-            || version == LEGACY_FORMAT_V12
-            || version == LEGACY_FORMAT_V11
-            || version == LEGACY_FORMAT_V9
-            || version == LEGACY_FORMAT_V8
-            || version == LEGACY_FORMAT_V7
-            || version == LEGACY_FORMAT_V6
-            || version == LEGACY_FORMAT_V5
-            || version == LEGACY_FORMAT_V4
-            || version == LEGACY_FORMAT_V3,
-        "unsupported checkpoint version"
-    );
+    ensure!(opens(version), "unsupported checkpoint version");
     let n = u64::from_le_bytes(data[8..16].try_into()?);
     ensure!(n <= MAX_STATE, "checkpoint exceeds allocation limit");
     let mut raw = Vec::with_capacity(n as usize);
@@ -297,6 +360,7 @@ impl History {
  CREATE TABLE IF NOT EXISTS chunks(world INTEGER NOT NULL REFERENCES worlds(id),first INTEGER NOT NULL,last INTEGER NOT NULL,body BLOB NOT NULL,PRIMARY KEY(world,first));
  CREATE TABLE IF NOT EXISTS globe_frames(world INTEGER NOT NULL REFERENCES worlds(id),tick INTEGER NOT NULL,body BLOB NOT NULL,PRIMARY KEY(world,tick));
  CREATE TABLE IF NOT EXISTS phylogeny(world INTEGER NOT NULL REFERENCES worlds(id),id INTEGER NOT NULL,parent_a INTEGER NOT NULL,parent_b INTEGER NOT NULL,birth_tick INTEGER NOT NULL,generation INTEGER NOT NULL,genome_hash TEXT NOT NULL,PRIMARY KEY(world,id));
+ CREATE TABLE IF NOT EXISTS changes(world INTEGER NOT NULL REFERENCES worlds(id),tick INTEGER NOT NULL,n INTEGER NOT NULL,kind TEXT NOT NULL,cell INTEGER NOT NULL,magnitude REAL NOT NULL,PRIMARY KEY(world,tick,n));
  CREATE INDEX IF NOT EXISTS chunks_last ON chunks(world,last);
  CREATE INDEX IF NOT EXISTS phylo_tick ON phylogeny(world,birth_tick);",
         )?;
@@ -381,7 +445,8 @@ impl History {
     }
 
     /// Digest of every row of every table in key order. Equal for two databases with the same
-    /// contents, however their pages are laid out.
+    /// contents, however their pages are laid out. Changes made by people count once there are any,
+    /// so a history without them keeps the digest it had before they were stored.
     pub fn content_blake3(&self) -> Result<String> {
         let mut h = blake3::Hasher::new();
         for (table, key) in [
@@ -390,7 +455,11 @@ impl History {
             ("chunks", "world,first"),
             ("globe_frames", "world,tick"),
             ("phylogeny", "world,id"),
+            ("changes", "world,tick,n"),
         ] {
+            if table == "changes" && !self.has_changes()? {
+                continue;
+            }
             h.update(table.as_bytes());
             let mut s = self
                 .db
@@ -523,11 +592,113 @@ impl History {
             .query_row("SELECT head FROM worlds WHERE id=?1", [id], |r| r.get(0))?)
     }
 
-    pub fn restore_with_provenance(&self, id: u32, tick: u64) -> Result<UnpackedWorld> {
-        self.replay(id, tick, &Stop::default())
+    /// First stored copy of a world: its tick and digest.
+    pub fn start(&self, id: u32) -> Result<(u64, String)> {
+        Ok(self.db.query_row(
+            "SELECT tick,digest FROM snapshots WHERE world=?1 ORDER BY tick LIMIT 1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
     }
 
-    fn replay(&self, id: u32, tick: u64, stop: &Stop) -> Result<UnpackedWorld> {
+    /// State hash of the copy stored at `tick`.
+    pub fn digest(&self, id: u32, tick: u64) -> Result<String> {
+        Ok(self.db.query_row(
+            "SELECT digest FROM snapshots WHERE world=?1 AND tick=?2",
+            params![id, tick],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Tick of the newest stored copy that is not later than `tick`.
+    pub fn copy_before(&self, id: u32, tick: u64) -> Result<u64> {
+        Ok(self.db.query_row(
+            "SELECT tick FROM snapshots WHERE world=?1 AND tick<=?2 ORDER BY tick DESC LIMIT 1",
+            params![id, tick],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Ticks of all stored copies of a world, oldest first.
+    pub fn copies(&self, id: u32) -> Result<Vec<u64>> {
+        let mut s = self
+            .db
+            .prepare("SELECT tick FROM snapshots WHERE world=?1 ORDER BY tick")?;
+        let r = s.query_map([id], |r| r.get(0))?;
+        Ok(r.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Stores a change at the head of a world and then makes it. A change that the world refuses, or
+    /// that breaks it, is taken out again.
+    pub fn change(&mut self, id: u32, w: &mut World, mut change: Change) -> Result<()> {
+        change.tick = w.tick;
+        let name = PROBES.iter().find(|p| p.0 == change.kind).expect("every kind has a name").1;
+        let t = self.db.transaction()?;
+        let stored = t.execute(
+            "INSERT INTO changes SELECT id,head,(SELECT COUNT(*) FROM changes WHERE world=?1 AND tick=?2),?3,?4,?5
+             FROM worlds WHERE id=?1 AND head=?2",
+            params![id, w.tick, name, change.cell as i64, change.magnitude],
+        )?;
+        ensure!(stored == 1, "the world is not at the head of its history");
+        t.commit()?;
+        change.apply(w).inspect_err(|_| {
+            let _ = self.db.execute(
+                "DELETE FROM changes WHERE world=?1 AND tick=?2 AND n=(SELECT MAX(n) FROM changes WHERE world=?1 AND tick=?2)",
+                params![id, w.tick],
+            );
+        })
+    }
+
+    /// Changes made at the ticks from `first` to `last`, in the order they were made.
+    pub fn changes(&self, id: u32, first: u64, last: u64) -> Result<Vec<Change>> {
+        if !self.has_changes()? {
+            return Ok(vec![]);
+        }
+        let mut s = self.db.prepare(
+            "SELECT tick,kind,cell,magnitude FROM changes WHERE world=?1 AND tick BETWEEN ?2 AND ?3 ORDER BY tick,n",
+        )?;
+        let rows = s.query_map(params![id, first, last], |r| {
+            Ok((r.get(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get(3)?))
+        })?;
+        rows.map(|r| {
+            let (tick, name, cell, magnitude) = r?;
+            let kind = PROBES.iter().find(|p| p.1 == name).context("unknown change")?.0;
+            Ok(Change {
+                tick,
+                kind,
+                cell: cell as usize,
+                magnitude,
+            })
+        })
+        .collect()
+    }
+
+    /// A database written before changes were stored, and opened only for reading, has no table.
+    fn has_changes(&self) -> Result<bool> {
+        let table: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='changes')",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(table
+            && self
+                .db
+                .query_row("SELECT EXISTS(SELECT 1 FROM changes)", [], |r| r.get(0))?)
+    }
+
+    pub fn restore_with_provenance(&self, id: u32, tick: u64) -> Result<UnpackedWorld> {
+        self.replay(id, tick, &Stop::default(), &mut |_| ())
+    }
+
+    /// State at `tick`, with the changes made at that tick: the one the next tick is computed from.
+    /// `seen` gets the stored copy the replay starts from, and the world after each tick.
+    fn replay(
+        &self,
+        id: u32,
+        tick: u64,
+        stop: &Stop,
+        seen: &mut dyn FnMut(&World),
+    ) -> Result<UnpackedWorld> {
         ensure!(tick <= self.head(id)?, "tick is beyond committed history");
         let (t, hash, body): (u64, String, Vec<u8>) = self.db.query_row(
             "SELECT tick,digest,body FROM snapshots WHERE world=?1 AND tick<=?2 ORDER BY tick DESC LIMIT 1",
@@ -539,8 +710,22 @@ impl History {
             unpacked.world.tick == t && unpacked.source_blake3 == hash,
             "indexed snapshot mismatch"
         );
+        let world = &mut unpacked.world;
+        seen(world);
+        let mut changes = self.changes(id, t, tick)?.into_iter().peekable();
+        loop {
+            while let Some(c) = changes.next_if(|c| c.tick == world.tick) {
+                c.apply(world).context("a stored change cannot be made again")?;
+            }
+            if world.tick == tick {
+                break;
+            }
+            stop.check()?;
+            world.step().map_err(anyhow::Error::msg)?;
+            seen(world);
+        }
         if tick > t {
-            jobs::advance(&mut unpacked.world, tick, stop)?;
+            world.audit().map_err(anyhow::Error::msg)?;
             if unpacked.format_version < FORMAT {
                 unpacked.provenance_notes.push(format!(
                     "Migrated legacy v{} snapshot from tick {} and replayed ticks {}..={} under v{} semantics",
@@ -561,7 +746,18 @@ impl History {
 
     /// Like `restore`, but the replay ends early when `stop` is set.
     pub fn restore_unless(&self, id: u32, tick: u64, stop: &Stop) -> Result<World> {
-        Ok(self.replay(id, tick, stop)?.world)
+        Ok(self.replay(id, tick, stop, &mut |_| ())?.world)
+    }
+
+    /// Like `restore_unless`, and shows `seen` the stored copy it starts from and every tick after it.
+    pub fn restore_seen(
+        &self,
+        id: u32,
+        tick: u64,
+        stop: &Stop,
+        seen: &mut dyn FnMut(&World),
+    ) -> Result<World> {
+        Ok(self.replay(id, tick, stop, seen)?.world)
     }
 
     pub fn trace(&self, id: u32, tick: u64) -> Result<Trace> {
@@ -626,6 +822,44 @@ impl History {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn birth(&self, id: u32, organism: u64) -> Result<Option<PhylogenyRow>> {
+        let mut found = None;
+        self.births_after(id, organism - 1, i64::MAX as u64, 1, |r| {
+            found = Some(r).filter(|r| r.id == organism);
+            Ok(())
+        })?;
+        Ok(found)
+    }
+
+    /// At most `most` births with an id above `after`, up to `last_tick`, in the order of their ids.
+    pub fn births_after(
+        &self,
+        id: u32,
+        after: u64,
+        last_tick: u64,
+        most: u64,
+        mut row: impl FnMut(PhylogenyRow) -> Result<()>,
+    ) -> Result<()> {
+        // The plus keeps SQLite on the primary key, in whose order the rows are wanted.
+        let mut s = self.db.prepare(
+            "SELECT id,parent_a,parent_b,birth_tick,generation,genome_hash FROM phylogeny
+             WHERE world=?1 AND id>?2 AND +birth_tick<=?3 ORDER BY id LIMIT ?4",
+        )?;
+        let most = most.min(i64::MAX as u64) as i64;
+        let mut rows = s.query(params![id, after as i64, last_tick as i64, most])?;
+        while let Some(r) = rows.next()? {
+            row(PhylogenyRow {
+                id: r.get::<_, i64>(0)? as u64,
+                parent_a: r.get::<_, i64>(1)? as u64,
+                parent_b: r.get::<_, i64>(2)? as u64,
+                birth_tick: r.get::<_, i64>(3)? as u64,
+                generation: r.get(4)?,
+                genome_hash: r.get(5)?,
+            })?;
+        }
+        Ok(())
     }
 
     pub fn flush(&self) -> Result<()> {

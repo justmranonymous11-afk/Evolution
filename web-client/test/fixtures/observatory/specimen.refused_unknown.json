@@ -1,0 +1,2 @@
+{"_fixture":{"address":"GET /api/specimen/{number}","status":404,"source":"written by hand","world":null,"tick":null,"made":"all of it"},
+"answer":{"error":{"code":"not_found","text_key":"no_such_specimen","text":"The collection has no specimen 3.","values":{"number":3}}}}

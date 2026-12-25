@@ -1,0 +1,2 @@
+{"_fixture":{"address":"GET /api/line/{world}/{id}","status":404,"source":"run_web2/w.sqlite","world":0,"tick":40960,"made":null},
+"answer":{"error":{"code":"not_found","text_key":"not_on_record","text":"Organism 9,380 is not in the record of this world.","values":{"id":9380}}}}

@@ -1,0 +1,1 @@
+{"_fixture":{"address":"GET /api/result/{seq}/timeline/{tick}","status":200,"source":"timeline.frame.json","world":0,"tick":40960,"made":"the untouched planet; a copy's own frame has the same shape","same_as":"timeline.frame.json"}}

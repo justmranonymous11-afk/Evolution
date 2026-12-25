@@ -1,0 +1,2 @@
+{"_fixture":{"address":"POST /api/lab/imagination","status":200,"source":"run_web2/w.sqlite","world":0,"tick":40960,"made":"all numbers of the plan and the prediction","request":{"world":0,"organism_id":88871,"action_plan":[[0.2,0.0,0.0,0.0],[0.2,0.0,0.0,0.0],[0.2,0.0,0.0,0.0],[0.2,0.0,0.0,0.0]]}},
+"answer":{"world":0,"tick":40960,"organism_id":88871,"horizon":1,"sandboxed":true,"best_action":[0.2,0.0,0.0,0.0],"predicted_s_hat":[0.4,0.3275,0.2681,0.2195,0.1797,0.1472,0.1205,0.0986,0.0808,0.0661,0.0541,0.0443,0.0363,0.0297,0.0243,0.0199]}}
