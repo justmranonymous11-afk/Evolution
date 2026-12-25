@@ -22,7 +22,7 @@ import { Renderer, SECONDS_PER_TICK, type Settings } from '../render/renderer'
 import { type Link, type Nearby, type PlaceNow, reading, type Selected, type Stop } from '../sheets/host'
 import { Channel, type Packet } from '../wire/gns3'
 import { attachControls } from './controls'
-import { afloat, daySide, differentPlans, frameBody, frameScene, hasNeighbour, place, type Sky, subsolarBetween, terminator } from './framing'
+import { afloat, daySide, differentPlans, fitted, frameBody, frameScene, hasNeighbour, place, PORTRAIT, type Sky, subsolarBetween, terminator } from './framing'
 import { LifeWindow, nearestLife } from './life_window'
 import { Stay, Steps } from './near'
 import { NewestTick } from './newest'
@@ -560,19 +560,21 @@ export class Observatory {
     this.aim(c.cell)
     // Beside a guided move the body stands in a scene, not in a portrait.
     const aspect = m.shift ? this.aspect : undefined
-    const view = frameBody(surface, c, this.neighbours(c), this.sky, { share: m.share, shift: m.shift, aspect })
-    view.shift = m.shift ?? [0, 0]
+    const { share, shift } = fitted(m.share ?? PORTRAIT, m.shift ?? [0, 0], this.aspect)
+    const view = frameBody(surface, c, this.neighbours(c), this.sky, { share, shift, aspect })
+    view.shift = shift
     const moved = this.move(view, { ...m, target: () => this.centreOf(id) })
     this.followed = id
     return moved
   }
 
   /** Send a flight under way to another body, without a jump. */
-  redirect(id: bigint, share: number, shift: [number, number], durationMs: number): boolean {
+  redirect(id: bigint, wide: number, beside: [number, number], durationMs: number): boolean {
     const c = this.find(id)
     const { nav } = this
     const { surface } = this.world
     if (!c || !surface || !nav?.flying) return false
+    const { share, shift } = fitted(wide, beside, this.aspect)
     const view = frameBody(surface, c, this.neighbours(c), this.sky, { share, shift, aspect: this.aspect })
     view.shift = this.roomFor(shift)
     nav.redirect(view, performance.now(), () => this.centreOf(id), (from, last) =>

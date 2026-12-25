@@ -27,9 +27,23 @@ export function changedOne(all: Followed[]): Followed | null {
   return changed.find((f) => f.line_ended) ?? changed.find((f) => f.state === 'dead') ?? changed[0] ?? null
 }
 
+/** When nothing became of any of them, what is so now. The sentence names the rule by which it chose one. */
+export function sameWords(all: Followed[]): string | null {
+  const left = (f: Followed): number => f.descendants.living + f.descendants.dormant
+  const most = all.reduce<Followed | null>((a, b) => a !== null && left(a) >= left(b) ? a : b, null)
+  if (most && left(most) > 0) {
+    const { living, dormant } = most.descendants
+    const who = all.length === 1 ? `Organism ${n(most.id)}, which you looked at or kept, now has`
+      : `Of ${n(all.length)} bodies you looked at or kept, organism ${n(most.id)} has the most descendants now:`
+    return `${who} ${n(living)} living and ${n(dormant)} dormant${all.length === 1 ? ' descendants' : ''}.`
+  }
+  const here = all.find((f) => f.state === 'awake') ?? all.find((f) => f.state === 'dormant')
+  return here ? `Organism ${n(here.id)}, which you looked at or kept, is still ${here.state}. It has no descendants so far.` : null
+}
+
 export function followedWords(f: Followed): string {
   const who = `Organism ${n(f.id)}`
-  if (f.state === 'dormant') return `${who} is dormant now. It has the same number and may wake.`
+  if (f.state === 'dormant') return `${who} is dormant now. It keeps its number and may wake.`
   if (f.state === 'awake') return f.woke_between === null ? `${who} is awake again.` : `${who} woke between tick ${n(f.woke_between[0])} and tick ${n(f.woke_between[1])}.`
   const died = f.death === null || f.death.tick === null ? `${who} died.` : `${who} died at tick ${n(f.death.tick)}.`
   if (f.line_ended) return `${died} Its line has ended.`
@@ -59,7 +73,8 @@ export function sinceWords(s: Since): Said[] {
     out.push({ rule: 'survivors', text: `Everyone here now comes from ${n(s.survivors.left)} of the ${n(s.then.total)} who were here when you left.` })
   }
   const one = changedOne(s.followed)
-  if (one) out.push({ rule: 'followed', text: followedWords(one) })
+  const about = one ? followedWords(one) : sameWords(s.followed)
+  if (about !== null) out.push({ rule: 'followed', text: about })
   if (littleChanged(s.then, s.now)) out.push({ rule: 'little', text: LITTLE })
   return out
 }

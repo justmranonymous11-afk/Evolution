@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { afloat, bestPatch, daySide, frameBody, frameScene, hasNeighbour } from '../src/app/framing'
+import { afloat, bestPatch, daySide, fitted, frameBody, frameScene, hasNeighbour } from '../src/app/framing'
 import { inFrame } from '../src/camera/pick'
 import type { CellCensus } from '../src/net/census'
 import { poseOf, toScreen } from '../src/camera/view'
@@ -81,6 +81,17 @@ describe('a body in a scene', () => {
     expect(at.x).toBeLessThan(1500)
     expect(at.y).toBeGreaterThan(50)
     expect(at.y).toBeLessThan(650)
+  })
+})
+
+describe('a body in a narrow window', () => {
+  it('is whole and in the middle, as on a telephone', () => {
+    const { share, shift } = fitted(0.52, [-1 / 3, 0.08], 390 / 844)
+    expect(shift).toEqual([0, 0.08])
+    // The radius in pixels against half the width.
+    expect(share * 844 / 2).toBeLessThan(390 / 2)
+    expect(fitted(0.2, [0, 0], 390 / 844).share).toBe(0.2)
+    expect(fitted(0.52, [-1 / 3, 0.08], 16 / 9)).toEqual({ share: 0.52, shift: [-1 / 3, 0.08] })
   })
 })
 

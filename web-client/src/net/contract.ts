@@ -1269,7 +1269,7 @@ export const atCap = (value: number, cap: number): boolean => value >= 0.999 * c
 /** What the card and the line say about a body that is not awake; empty while it is. */
 export function fateWords(f: Answer<'GET /api/fate/{world}/{id}'>): string[] {
   if (f.state === 'awake') return []
-  if (f.state === 'dormant') return ['It is dormant. It has the same number and may wake.']
+  if (f.state === 'dormant') return ['It is dormant. It keeps its number and may wake.']
   const n = (v: number): string => v.toLocaleString('en')
   const d = f.descendants
   const died = f.death === null || f.death.tick === null

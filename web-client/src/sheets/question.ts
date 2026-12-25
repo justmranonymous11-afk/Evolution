@@ -10,7 +10,7 @@ import { FOR_GOOD, type Records, records } from '../net/records'
 import { figure } from './figure'
 import type { Host, Sheet, SheetFrameHost, SheetName, Stop, WorldRef } from './host'
 import {
-  apart, AWAY, barWords, COLUMNS, countedWords, directionWords, dotsOf, FLOOR, gainWords, hereWords, hollow, hollowWords, type Met, NOBODY, NONE_YET,
+  apart, AWAY, barWords, COLUMNS, countedWords, directionWords, dotsOf, FLOOR, gainWords, hereWords, hollow, hollowWords, type Met, NOBODY, NONE_YET, notDrawn,
   openingWords, PASSED_TITLE, passedWords, passing, type Question, REASONS, type Reason, reasonsOf, repeatsOf, reachOf, ruleWords, speedMet, speedWords,
   steeringMet, tableRows, TITLE, topOf, tried, unchangedWords, untestable, worldName, worldOf,
 } from './question_model'
@@ -170,7 +170,7 @@ function mainChart(q: Question, wanted: string | null, see: (t: SwimTest, focus:
   const few = dots.filter((d) => d.kind === 'world').length <= 3
   const spots = dots.map((d): Spot => ({
     x: d.gain, y: d.speed, shape: d.kind, hollow: hollow(d.test), name: spotName(d.test),
-    ...(d.kind === 'world' && (d.test.this_world || few) ? { label: d.test.this_world ? 'this world' : `world ${d.test.seed}` } : {}),
+    ...(d.kind === 'world' && (d.test.this_world || few) ? { label: d.test.this_world ? 'this world' : `seed ${d.test.seed}` } : {}),
   }))
   const at = (id: string | null): number | null => {
     const i = dots.findIndex((d) => d.test.id === id)
@@ -232,11 +232,12 @@ function apartChart(q: Question, tests: SwimTest[], wanted: string | null): Char
   const key = make('ul', { class: 'legend quadrant-key' }, ...reasons.map((r) => keyOf({ shape: SHAPES[r.reason], hollow: false }, `${REASONS[r.reason]}, ${counted(r.tests.length, 'test')}`)),
     ...hollowWords(shown).map((w) => keyOf({ shape: SHAPES[shown.find(hollow)?.not_counted?.reason ?? 'not_recorded'], hollow: true }, w)))
   const both = shown.filter((t) => t.reached_both)
+  const left = notDrawn(tests)
   const pair = framed(chart, make('div', { class: 'quadrant-side' }, beside, key), () => ({ caption: 'Tests that do not count now', columns: COLUMNS, rows: tableRows(tests) }))
   const root = make('section', { class: 'question-apart' },
     make('h3', {}, 'Tests that do not count'),
     make('p', { class: 'quiet' }, `They are drawn apart, with another scale across, because their physics or their way of measuring is not the present one, or because people changed the world.${both.length === 0 ? '' : ` ${counted(both.length, 'test')} of ${counted(new Set(both.map(worldOf)).size, 'world')} ${both.length === 1 ? 'lies' : 'lie'} beyond both bars.`}`),
-    pair.root)
+    pair.root, ...(left === null ? [] : [make('p', { class: 'quiet' }, left)]))
   return { root, stop: pair.stop }
 }
 

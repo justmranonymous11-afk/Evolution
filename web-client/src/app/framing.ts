@@ -146,6 +146,13 @@ function lightScore(dir: V3, heading: number, subsolar: V3): number {
   return strength * Math.exp(-(((angle - 1.9) / 0.7) ** 2))
 }
 
+/**
+ * The share of the height that a body may fill, and where it stands: a window that is higher than wide
+ * has no room beside the middle, and its width sets the size.
+ */
+export const fitted = (share: number, shift: [number, number], aspect: number): { share: number; shift: [number, number] } =>
+  aspect >= 1 ? { share, shift } : { share: Math.min(share, 0.9 * aspect), shift: [0, shift[1]] }
+
 const distanceFor = (radius: number, share: number): number => radius / (share * TAN_HALF_FOV)
 
 const viewAt = (surface: Surface, point: V3, distance: number, heading: number, tilt: number): View => {
@@ -168,6 +175,8 @@ export function hasNeighbour(surface: Surface, c: Creature, others: Iterable<Cre
 
 /** Camera heights to try for a body on the bed: low is the natural look, flat bodies need more. */
 const TILTS = [1.30, 1.10, 0.92]
+/** Share of the picture height that a body fills when nothing else is asked for. */
+export const PORTRAIT = 0.52
 
 /**
  * How much of its widest side a body shows along `right` and `top`, 0-1, and how flat it is: 0 for
@@ -221,7 +230,7 @@ function standing(x: number, y: number, r: number, depth: number): number {
  * and high enough to show the plan of a flat one.
  */
 export function frameBody(
-  surface: Surface, who: Creature, others: Iterable<Creature>, sky: Sky, { share = 0.52, coming = null, shift = [0, 0], aspect }: Portrait = {},
+  surface: Surface, who: Creature, others: Iterable<Creature>, sky: Sky, { share = PORTRAIT, coming = null, shift = [0, 0], aspect }: Portrait = {},
 ): View {
   const b = bodyOf(surface, who, sky.seaLevelM)
   const distance = clamp(distanceFor(b.radius, share), 0.05, 2)

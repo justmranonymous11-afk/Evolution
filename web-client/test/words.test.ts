@@ -100,7 +100,7 @@ describe('sentences of the first minute', () => {
   it('says by its name what became of a body that has left the picture', () => {
     const dead = answer<Fate>('fate.dead')
     expect(goneWords(dead.id, dead)).toMatch(/^Organism [\d,]+ died at tick [\d,]+: .+\. It left /)
-    expect(goneWords(5300, answer<Fate>('fate.dormant'))).toBe('Organism 5,300 is dormant. It has the same number and may wake.')
+    expect(goneWords(5300, answer<Fate>('fate.dormant'))).toBe('Organism 5,300 is dormant. It keeps its number and may wake.')
     expect(goneWords(5300, null)).toBe('Organism 5,300 is not awake.')
   })
 

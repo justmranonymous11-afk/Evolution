@@ -61,7 +61,7 @@ ul { list-style: none; }
   background-repeat: no-repeat;
 }
 /* On the way down every key does the same, so there is no focus to show. */
-.descent #stage::after { visibility: hidden; }
+.descent #stage::after, .by-hand #stage::after { visibility: hidden; }
 .before #scene { opacity: 0; }
 #beside { pointer-events: none; }
 #marks { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; }
@@ -302,6 +302,12 @@ kbd { font: inherit; font-weight: 500; }
   #hud:has(#place-list:not([hidden])) .middle { visibility: hidden; }
   /* The card has the place of the readings, and of the sentence, which it says itself. */
   #hud:has(#card:not([hidden])) :is(#world-readings, #places, .middle, #natural) { display: none; }
+}
+/* A telephone: the name and the four rooms share one row. */
+@media (max-width: 30em) {
+  h1 { font-size: 1.1rem; }
+  #rooms { gap: 0; }
+  #rooms button { padding: 0 0.5rem; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }

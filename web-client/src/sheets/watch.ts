@@ -7,21 +7,22 @@ import { trailKey, trails } from '../draw/trails'
 import { make, setText } from '../hud/dom'
 import { NotFound, organism } from '../net/api'
 import { fateWords, fill, REFUSALS, WATCH_TICKS, watchesThatTell, WORDS_MAX, type WatchAnswer } from '../net/contract'
-import { Once, type People, people, tidy } from '../net/people'
+import { marks, Once, type People, people, tidy } from '../net/people'
 import { type Got, maybeStored, type Records, records } from '../net/records'
 import { figure } from './figure'
 import type { Host, Sheet, SheetFrameHost, SheetName, Stop, WorldRef } from './host'
 import { personWords, wordField } from './person'
 import { waiting, whyNot, whyNotStored } from './states'
 import {
-  aboutSeconds, type Answered, ASKED, beginTick, CHOICES, COUNT, diedBefore, diedWords, DISAGREE, drawWords, ELSE, firstTick, fromAbove, fromTheSide,
+  aboutSeconds, type Answered, ASKED, beginTick, CHOICES, comparedWords, COUNT, diedBefore, diedWords, drawWords, ELSE, firstTick, fromAbove, fromTheSide,
   heightWords, LATE, leftOut, LIMIT, limitFrom, limitOf, LOG_AWAY, type Measured, measuredWords, OFFER, OFFER_HERE, type Opened, PAGE_PICKS, passed,
-  pathKey, pathWords, PAUSED, SERVER_PICKS, UNCOUNTED, WHY,
+  pathKey, pathWords, PAUSED, purposeWords, SERVER_PICKS, UNCOUNTED, WHY,
 } from './watch_model'
 import { mm, n, sentence } from './words'
 
 const NO_PICTURE = 'This browser cannot draw the planet, so there is nothing to watch here.'
 const NOT_COUNTED = 'This watch was not counted.'
+const WHAT_NOW = 'Watch what it does. When the line is full, you are asked.'
 const WILL_NOT_COUNT = 'This watch will not be counted.'
 const BY_PROGRAM = `A program runs this page. ${UNCOUNTED}`
 const ANOTHER_WORLD = 'The world ended while you were watching. The watch was not finished.'
@@ -394,6 +395,7 @@ class WatchView {
     this.bar.setAttribute('aria-valuemax', String(w.ticks))
     this.set('watching', this.focused(`${w.opened ? `Watch ${n(w.opened.number)}` : 'Your watch'}. The body in the ring.`), this.bar, make('p', { class: 'quiet watch-tell' }))
     this.spoken.textContent = 'The watch has begun.'
+    if (w.opened && this.world?.key) marks.add(this.world.key, w.id, 'followed')
     this.tell()
     this.pass(this.host.picture.tick.value)
     this.ask(w)
@@ -405,7 +407,7 @@ class WatchView {
     const p = this.page.querySelector('.watch-tell')
     // A picture that is a few seconds old still shows the watch; only a line that stands still needs a reason.
     const still = (!link.value.live && !link.value.late) || link.value.paused
-    const text = still ? link.value.text : this.watched?.lost ? this.watched.lost : this.watched?.opened ? 'Closing this leaves the watch. It is then stored as not finished.' : WILL_NOT_COUNT
+    const text = still ? link.value.text : this.watched?.lost ? this.watched.lost : `${WHAT_NOW} ${this.watched?.opened ? 'Closing this stores the watch as not finished.' : WILL_NOT_COUNT}`
     if (p && p.textContent !== text) p.textContent = text
   }
 
@@ -462,6 +464,7 @@ class WatchView {
     const w = this.watched
     if (!w) return
     clearTimeout(this.timer)
+    this.spoken.textContent = 'The watch is over.'
     const died = w.died !== null
     this.chosen = died ? 'died' : null
     const send = this.button(w.opened ? 'Put it in the log' : 'Done', () => void this.answer(), 'act main')
@@ -610,7 +613,8 @@ class WatchView {
       parts.push(make('p', { class: 'lead', tabindex: '-1' }, a.late ? 'There is no measurement.'
         : w.lost !== null ? 'The body did not stay awake for the whole watch, so there is no measurement.' : 'The server could not follow this body, so there is no measurement.'))
     }
-    if (a.disagree) parts.push(make('p', { class: 'watch-disagree' }, DISAGREE))
+    const compared = comparedWords(a.answer, a.measured, a.disagree)
+    if (compared) parts.push(make('p', { class: 'watch-compared' }, compared))
     if (a.late) parts.push(make('p', { class: 'state said' }, LATE))
     const words = personWords({ state: 'waiting', name: null, text: text || null, signed: null })
     if (words) parts.push(words)
@@ -618,12 +622,13 @@ class WatchView {
     const lot = a.counts_by_lot
     const limit = limitOf(lot)
     const from = lot && limitFrom(lot, c)
+    const purpose = a.late ? null : purposeWords(lot)
     parts.push(make('div', { class: 'watch-count' },
       make('p', {}, ...sentence(COUNT, {
         number: n(a.number), moved: count(n(c.moved_by_itself), 'Watches in which a person saw a body move by itself'), all: count(n(all), 'Watches that tell'),
       })),
       ...(limit === null ? [] : [make('p', {}, ...sentence(LIMIT, { limit: figure('watch_limit', limit, a.to_tick) })), ...(from ? [make('p', { class: 'quiet' }, from)] : [])]),
-      ...[leftOut(c)].filter((t) => t !== null).map((t) => make('p', { class: 'quiet' }, t)),
+      ...[purpose, leftOut(c)].filter((t) => t !== null).map((t) => make('p', { class: 'quiet' }, t)),
       ...(w.opened ? [make('p', { class: 'quiet' }, drawWords(w.opened.draw))] : [])))
     this.set('done', ...parts, this.next(a.organism, a.answer))
     this.page.querySelector<HTMLElement>('[tabindex="-1"]')?.focus({ preventScroll: true })

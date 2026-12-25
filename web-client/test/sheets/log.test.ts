@@ -5,7 +5,7 @@ import {
   ABOUT_KEY, checkWords, dayWords, deletedWords, directionWords, EMPTY, entryWords, HEAD, HEAD_ONE, joinedDays, KIND_WORDS, type LogPage, measureValue, nobodyWrote,
   rowsOf, waitsUnseen,
 } from '../../src/sheets/log_model'
-import { changedOne, drawnOf, followedWords, LITTLE, mostDeaths, type Since, sinceWords, STILL_KEPT } from '../../src/sheets/since_model'
+import { changedOne, drawnOf, followedWords, LITTLE, mostDeaths, sameWords, type Since, sinceWords, STILL_KEPT } from '../../src/sheets/since_model'
 import { LOG_AWAY } from '../../src/sheets/states'
 import broken from '../fixtures/observatory/log_check.broken.json'
 import holds from '../fixtures/observatory/log_check.holds.json'
@@ -139,6 +139,7 @@ describe('since you were last here', () => {
       [
         "686 were born and 230 died. Most deaths: old age, 82 %.",
         "Everyone here now comes from 58,830 of the 59,051 who were here when you left.",
+        "Organism 88,871, which you looked at or kept, now has 1 living and 2 dormant descendants.",
         "Little changed. That is a result too.",
       ]
     `)
@@ -164,10 +165,26 @@ describe('since you were last here', () => {
     expect(left(0, 4)).toBe('Organism 91 died at tick 8,200. 4 descendants are left, dormant.')
     expect(left(1, 1)).toBe('Organism 91 died at tick 8,200. 1 living and 1 dormant descendants are left.')
     expect(changedOne(followed.slice(2))).toBeNull()
-    expect(followedWords({ ...followed[2], state: 'dormant' })).toBe('Organism 201 is dormant now. It has the same number and may wake.')
+    expect(followedWords({ ...followed[2], state: 'dormant' })).toBe('Organism 201 is dormant now. It keeps its number and may wake.')
     expect(followedWords({ ...followed[2], state: 'awake', woke_between: [8192, 8256] })).toBe('Organism 201 woke between tick 8,192 and tick 8,256.')
     // A server that does not say when.
     expect(followedWords({ ...followed[2], state: 'awake', woke_between: null })).toBe('Organism 201 is awake again.')
+  })
+
+  it('says how the bodies of this browser do when nothing became of them', () => {
+    const { followed: [, , one] } = since(fromZero)
+    const body = (id: number, living: number, dormant: number, state: typeof one.state = 'awake'): typeof one =>
+      ({ ...one, id, state, changed: false, line_ended: false, descendants: { ...one.descendants, living, dormant } })
+    expect(sameWords([body(90_552, 0, 0), body(85_370, 505, 996, 'dormant')])).toBe('Of 2 bodies you looked at or kept, organism 85,370 has the most descendants now: 505 living and 996 dormant.')
+    expect(sameWords([body(85_370, 1, 0)])).toBe('Organism 85,370, which you looked at or kept, now has 1 living and 0 dormant descendants.')
+    expect(sameWords([body(90_552, 0, 0)])).toBe('Organism 90,552, which you looked at or kept, is still awake. It has no descendants so far.')
+    expect(sameWords([body(7, 0, 0, 'dead'), body(8, 0, 0, 'dormant')])).toBe('Organism 8, which you looked at or kept, is still dormant. It has no descendants so far.')
+    // Nothing is left of any of them, and that was so before.
+    expect(sameWords([body(7, 0, 0, 'dead')])).toBeNull()
+    expect(sameWords([])).toBeNull()
+    // News comes first.
+    expect(sinceWords({ ...since(fromZero), followed: [body(5, 9, 9), { ...body(6, 0, 0, 'dormant'), changed: true }] }).find((s) => s.rule === 'followed')?.text)
+      .toBe('Organism 6 is dormant now. It keeps its number and may wake.')
   })
 
   it('draws both columns to one scale and the lines only from the part that remains', () => {

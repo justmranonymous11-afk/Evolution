@@ -34,6 +34,9 @@ const button = (text: string, run: () => void, kind = 'act'): HTMLButtonElement 
   return b
 }
 
+/** Entries that only one sheet writes. While the page does not have it, a button for them would lead to nothing. */
+const WRITTEN_IN: Partial<Record<LogKind, SheetName>> = { prediction: 'expect', outcome: 'expect', plan: 'what_if', result: 'what_if' }
+
 class LogView {
   private readonly host: Host
   private readonly has: (sheet: SheetName) => boolean
@@ -99,7 +102,7 @@ class LogView {
       b.setAttribute('aria-pressed', String(k === null))
       return b
     }
-    this.kinds.append(kind(null, 'All'), ...LOG_KINDS.map((k) => kind(k, KIND_WORDS[k][1])))
+    this.kinds.append(kind(null, 'All'), ...LOG_KINDS.filter((k) => WRITTEN_IN[k] === undefined || this.has(WRITTEN_IN[k])).map((k) => kind(k, KIND_WORDS[k][1])))
     this.kinds.hidden = true
   }
 

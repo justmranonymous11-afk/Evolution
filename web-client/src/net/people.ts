@@ -212,7 +212,7 @@ export const MOST_MARKED = 16
 export type Mark = 'kept' | 'followed'
 type Marked = { world_key: string; id: number; mark: Mark }[]
 
-/** The bodies this browser kept, or followed back: what the log says something about on the next visit. */
+/** The bodies this browser kept, met on the way down, watched, or followed back: what the log says something about on the next visit. */
 export class Marks {
   private readonly store: Store
 

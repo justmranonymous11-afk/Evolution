@@ -16,6 +16,9 @@ export class Fade {
       this.byKeyboard = byKeyboard
       this.touch()
     }
+    // A page that was opened by script and is used by hand shows no focus on the picture.
+    for (const kind of ['pointerdown', 'wheel', 'touchstart']) addEventListener(kind, () => root.classList.add('by-hand'), { capture: true, passive: true })
+    addEventListener('keydown', () => root.classList.remove('by-hand'), true)
     for (const kind of ['pointermove', 'pointerdown', 'wheel', 'touchstart']) {
       addEventListener(kind, seen(false), { capture: true, passive: true })
     }

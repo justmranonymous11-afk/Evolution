@@ -49,6 +49,20 @@ export function heightWords(rose_mm: number): string | null {
 export const measuredWords = (own_mm: number): string =>
   `${own_mm > 0 ? 'While pushing, it moved' : 'By its own force it moved'} {own} mm against the water. The water carried it {water} mm.`
 export const DISAGREE = 'You and the instrument disagree. Both are in the log.'
+/** What the person said, beside what was measured. Null when there is nothing to compare. */
+export function comparedWords(answer: WatchAnswer, m: Measured | null, disagree: boolean | null): string | null {
+  if (disagree) return DISAGREE
+  if (m === null) return null
+  switch (answer) {
+    case 'moved_by_itself': return m.own_mm >= BORDER_MM ? 'You saw it move by itself. The instrument measured that too.' : null
+    case 'did_not_move':
+    case 'water_carried_it':
+      return m.own_mm === 0 ? 'You saw no movement of its own. The instrument measured none either.'
+        : m.own_mm < BORDER_MM ? `You saw no movement of its own. The instrument measured less than ${n(BORDER_MM)} mm.` : null
+    case 'could_not_tell': return 'You could not tell. That is in the log too.'
+    default: return null
+  }
+}
 
 export const COUNT = 'Watch {number} is in the log. In {moved} of {all} watches a person saw a body move by itself.'
 
@@ -59,7 +73,14 @@ export const COUNT = 'Watch {number} is in the log. In {moved} of {all} watches 
 export function limitOf(lot: WatchCounts | null): string | null {
   if (lot === null) return null
   const all = watchesThatTell(lot)
-  return lot.moved_by_itself > 0 || all < 30 ? null : figures(100 * watchLimit(all), 2)
+  return lot.moved_by_itself > 0 || all < ENOUGH ? null : figures(100 * watchLimit(all), 2)
+}
+/** The fewest watches from which a limit is said. */
+const ENOUGH = 30
+/** What the count is for, until there are enough watches for the limit. */
+export function purposeWords(lot: WatchCounts | null): string | null {
+  if (lot === null || lot.moved_by_itself > 0 || watchesThatTell(lot) >= ENOUGH) return null
+  return `What this count is for: if ${n(ENOUGH)} different bodies, drawn from all that are awake, have been watched and nobody saw one move by itself, then fewer than ${figures(100 * watchLimit(ENOUGH), 2)} in 100 living bodies do so visibly, if people miss nothing (95 % limit).`
 }
 export const LIMIT = 'If people miss nothing, fewer than {limit} in 100 living bodies move visibly by themselves (95 % limit).'
 /** Which watches the limit comes from, when they are not all of those in the sentence before it. */

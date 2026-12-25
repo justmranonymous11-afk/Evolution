@@ -7,6 +7,7 @@ import { bodyLength } from '../hud/diagram'
 import { button, find } from '../hud/dom'
 import { ask, type OrganismDetail, organism } from '../net/api'
 import type { Answer } from '../net/contract'
+import { marks } from '../net/people'
 import type { Sheets } from '../sheets/host'
 import type { Shell } from './host'
 import { CELL_VIEW_M, type Observatory } from './observatory'
@@ -241,6 +242,8 @@ export class Opening {
     this.touches = app.nav?.touches ?? 0
     this.moves = app.moves
     this.shell.choice = choice
+    const key = this.shell.world.value?.key
+    if (key && this.shell.mayStore) marks.add(key, choice.id, 'followed')
     const id = BigInt(choice.id)
     const lost = this.first
     const first = [...(lost ? [() => anotherWords(lost.state)] : []), ...(choice.day ? [] : [() => AT_NIGHT])]

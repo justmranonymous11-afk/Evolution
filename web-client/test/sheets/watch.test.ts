@@ -3,8 +3,8 @@ import type { WatchCounts } from '../../src/net/contract'
 import type { Host, Nearby } from '../../src/sheets/host'
 import { countLooks, isLook } from '../../src/sheets/looks'
 import {
-  aboutSeconds, type Answered, beginTick, CHOICES, COUNT, diedBefore, diedWords, DISAGREE, drawWords, firstTick, fromAbove, fromTheSide, type Flat, heightWords, LATE,
-  leftOut, limitFrom, limitOf, LIMIT, LOG_AWAY, measuredWords, OFFER, OFFER_HERE, type Opened, passed, pathKey, pathWords, PAUSED, WHY,
+  aboutSeconds, type Answered, beginTick, CHOICES, comparedWords, COUNT, diedBefore, diedWords, DISAGREE, drawWords, firstTick, fromAbove, fromTheSide, type Flat, heightWords, LATE,
+  leftOut, limitFrom, limitOf, LIMIT, LOG_AWAY, measuredWords, OFFER, OFFER_HERE, type Opened, passed, pathKey, pathWords, PAUSED, purposeWords, WHY,
 } from '../../src/sheets/watch_model'
 import { People } from '../../src/net/people'
 import answered from '../fixtures/observatory/watch.answered.json'
@@ -47,6 +47,26 @@ describe('the words of a watch', () => {
     // Those who could not tell and unfinished watches do not help.
     expect(limitOf(counts({ water_carried_it: 29, could_not_tell: 50, not_finished: 50 }))).toBeNull()
     expect(limitOf(counts({ moved_by_itself: 1, water_carried_it: 200 }))).toBeNull()
+  })
+
+  it('say what the count is for until there is a limit', () => {
+    expect(purposeWords(counts({ did_not_move: 2 }))).toBe('What this count is for: if 30 different bodies, drawn from all that are awake, have been watched and nobody saw one move by itself, then fewer than 9.5 in 100 living bodies do so visibly, if people miss nothing (95 % limit).')
+    expect(purposeWords(counts({ did_not_move: 29 }))).not.toBeNull()
+    expect(purposeWords(counts({ did_not_move: 30 }))).toBeNull()
+    expect(purposeWords(counts({ did_not_move: 2, moved_by_itself: 1 }))).toBeNull()
+    expect(purposeWords(null)).toBeNull()
+  })
+
+  it('set what the person said beside what was measured', () => {
+    const m = (own_mm: number) => ({ ...(answered.answer as unknown as Answered).measured!, own_mm })
+    expect(comparedWords('did_not_move', m(0), false)).toBe('You saw no movement of its own. The instrument measured none either.')
+    expect(comparedWords('water_carried_it', m(0.2), false)).toBe('You saw no movement of its own. The instrument measured less than 1 mm.')
+    expect(comparedWords('moved_by_itself', m(4), false)).toBe('You saw it move by itself. The instrument measured that too.')
+    expect(comparedWords('moved_by_itself', m(0), true)).toBe(DISAGREE)
+    expect(comparedWords('did_not_move', m(4), true)).toBe(DISAGREE)
+    expect(comparedWords('could_not_tell', m(4), false)).toBe('You could not tell. That is in the log too.')
+    expect(comparedWords('did_not_move', null, null)).toBeNull()
+    expect(comparedWords('died', m(0), null)).toBeNull()
   })
 
   it('take the limit from nothing but the watches that were drawn from all', () => {
