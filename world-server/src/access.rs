@@ -8,7 +8,8 @@ pub const OWNER_HEADER: &str = "x-genesis-owner";
 pub const OWNER_ENV: &str = "GENESIS_OWNER_KEY";
 
 /// The rule for addresses that only the owner may use: with a key every request must carry it. Without
-/// one they answer while the server listens on a loopback address, and only to this computer.
+/// one they answer while the server listens on a loopback address, and only to this computer under one
+/// of its own names.
 pub struct Access {
     key: Option<blake3::Hash>,
     loopback: bool,
@@ -37,7 +38,8 @@ impl Access {
 }
 
 /// A proxy on this computer passes on requests from elsewhere and says so, and a page from elsewhere
-/// that runs in a browser here names its own host.
+/// that runs in a browser here names its own host. The name asked for counts too: a foreign name can be
+/// pointed at this computer, and a page that only reads does not say where it came from.
 fn from_this_computer(headers: &HeaderMap) -> bool {
     let forwarded = [
         "forwarded",
@@ -46,7 +48,11 @@ fn from_this_computer(headers: &HeaderMap) -> bool {
         "x-real-ip",
         "via",
     ];
+    let asked = headers.get("host").and_then(|h| h.to_str().ok());
+    let foreign_page = headers.get("sec-fetch-site").is_some_and(|s| s == "cross-site");
     !forwarded.iter().any(|&h| headers.contains_key(h))
+        && !foreign_page
+        && asked.is_some_and(|host| is_loopback(name(host)))
         && origin(headers).is_none_or(|o| o.is_some_and(|host| is_loopback(name(host))))
 }
 
@@ -105,8 +111,15 @@ mod tests {
     #[test]
     fn owner_addresses_need_the_key_or_a_loopback_server() {
         let (here, open) = (IpAddr::from([127, 0, 0, 1]), IpAddr::from([0, 0, 0, 0]));
+        let asks = |key: Option<&str>, bind: IpAddr, host: Option<&str>, list: &[(&'static str, &str)]| {
+            let mut all = headers(list);
+            if let Some(host) = host {
+                all.insert("host", host.parse().unwrap());
+            }
+            Access::new(key, bind).owner(&all).is_ok()
+        };
         let may = |key: Option<&str>, bind: IpAddr, list: &[(&'static str, &str)]| {
-            Access::new(key, bind).owner(&headers(list)).is_ok()
+            asks(key, bind, Some("127.0.0.1:8080"), list)
         };
         for bind in [here, open] {
             assert!(may(Some("k1"), bind, &[(OWNER_HEADER, "k1")]));
@@ -121,8 +134,18 @@ mod tests {
             ("origin", "http://example.com:8080"),
             ("origin", "null"),
             ("x-forwarded-for", "203.0.113.7"),
+            ("sec-fetch-site", "cross-site"),
         ] {
             assert!(!may(None, here, &[from_elsewhere]), "{from_elsewhere:?}");
+        }
+        // A foreign name that was pointed at this computer. A read from such a page has no origin.
+        let page = [("sec-fetch-site", "same-origin")];
+        for name in ["localhost:8080", "127.0.0.1", "127.9.9.9:80", "[::1]:8080", "LOCALHOST"] {
+            assert!(asks(None, here, Some(name), &[]) && asks(None, here, Some(name), &page), "{name}");
+        }
+        for name in [Some("evil.example:8080"), Some("localhost.evil.example"), Some("192.0.2.4"), Some(""), None] {
+            assert!(!asks(None, here, name, &[]) && !asks(None, here, name, &page), "{name:?}");
+            assert!(asks(Some("k1"), here, name, &[(OWNER_HEADER, "k1")]), "a key is enough");
         }
     }
 
