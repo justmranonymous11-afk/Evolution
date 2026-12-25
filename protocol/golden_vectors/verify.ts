@@ -40,7 +40,7 @@ for (const name of ['orbital', 'empty']) {
   assert.throws(() => decodeGns2(Buffer.concat([b, Buffer.alloc(1)])))
 }
 
-// ---------- GNS3 v2 (Phase-B structured packets, all 7 channels) ----------
+// ---------- GNS3 v2, and v3 of the macro channel (structured packets, all 7 channels) ----------
 class BinReader {
   p = 0
   b: Buffer
@@ -80,10 +80,11 @@ class BinWriter {
 }
 
 function roundtripGns3(raw: Buffer): { channel: number; world: number; tick: bigint; reencoded: Buffer } {
-  if (raw.length < 24 || raw.toString('ascii', 0, 4) !== 'GNS3' || raw[4] !== 2 || raw.readUInt16LE(6) !== 0) {
+  const version = raw[4], channel = raw[5]
+  if (raw.length < 24 || raw.toString('ascii', 0, 4) !== 'GNS3' || raw.readUInt16LE(6) !== 0) {
     throw Error('gns3 header')
   }
-  const channel = raw[5]
+  if (version !== 2 && !(version === 3 && channel === 2)) throw Error('gns3 version')
   const world = raw.readUInt32LE(8)
   const tick = raw.readBigUInt64LE(12)
   const payloadLen = raw.readUInt32LE(20)
@@ -123,6 +124,12 @@ function roundtripGns3(raw: Buffer): { channel: number; world: number; tick: big
     for (let i = 0; i < nFlora; i++) {
       w.u32(r.u32()); w.u16(r.u16())
       for (let d = 0; d < 10; d++) w.f32(r.f32())
+      if (version < 3) continue
+      w.u64(r.u64()); w.f32(r.f32())
+      const nn = r.u8(), ns = r.u8(); w.u8(nn); w.u8(ns)
+      if (nn > 32 || ns > 32) throw Error('flora node limit')
+      for (let j = 0; j < nn; j++) { for (let d = 0; d < 4; d++) w.f32(r.f32()); w.u8(r.u8()) }
+      for (let j = 0; j < 3 * ns; j++) w.i8(r.i8())
     }
     for (let i = 0; i < nProps; i++) {
       w.u32(r.u32()); w.u8(r.u8())
@@ -168,7 +175,7 @@ function roundtripGns3(raw: Buffer): { channel: number; world: number; tick: big
   const payload = w.bytes()
   const hdr = Buffer.alloc(24)
   hdr.write('GNS3')
-  hdr[4] = 2; hdr[5] = channel
+  hdr[4] = version; hdr[5] = channel
   hdr.writeUInt32LE(world, 8)
   hdr.writeBigUInt64LE(tick, 12)
   hdr.writeUInt32LE(payload.length, 20)
@@ -178,6 +185,7 @@ function roundtripGns3(raw: Buffer): { channel: number; world: number; tick: big
 const gns3Names = [
   ['gns3_orbital.bin', 1, 2n ** 54n + 7n],
   ['gns3_macro.bin', 2, 200000n],
+  ['gns3_macro_v3.bin', 2, 200000n],
   ['gns3_geology.bin', 3, 200000n],
   ['gns3_weather.bin', 4, 200000n],
   ['gns3_microscopy.bin', 5, 210000n],
@@ -195,3 +203,4 @@ for (const [name, ch, expectedTick] of gns3Names) {
   assert.throws(() => roundtripGns3(Buffer.concat([b, Buffer.alloc(1)])))
 }
 console.log('Verified GNS2 (2 vectors) + GNS3 (7 channels) byte-identically!')
+console.log('GNS3 macro packets: versions 2 and 3')

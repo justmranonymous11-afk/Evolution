@@ -1,10 +1,12 @@
 /**
- * Strict `GNS3` v2 decoder. Field order and names follow `protocol/src/wire.rs`; the accepted
- * byte strings are the same as `protocol/golden_vectors/verify.ts`.
+ * Strict `GNS3` decoder: v2, and v3 of the macro channel. Field order and names follow
+ * `protocol/src/wire.rs`; the accepted byte strings are the same as
+ * `protocol/golden_vectors/verify.ts`.
  */
 import { Reader, WireError } from './reader'
 
 export const GNS3_VERSION = 2
+export const GNS3_MACRO_VERSION = 3
 export const HEADER_BYTES = 24
 const MAGIC = 0x33534e47 // "GNS3" little-endian
 
@@ -101,12 +103,41 @@ export interface MacroOrganism {
   webs: Vec3[]
 }
 
+/** Body node of a plant that is not an organism. */
+export interface FloraNode {
+  /** Swayed position, in the same axes as `MacroNode.pos`. */
+  pos: Vec3
+  radius_m: number
+  /** Index into the same list; 255 if the node hangs on the anchor. */
+  parent: number
+}
+
+/**
+ * One sway solver: either the sway of an anchored organism, which the organism list draws, or a
+ * plant of its own (`organism_id === 0n`), which only exists here.
+ */
 export interface Flora {
+  /** Number of the sway solver, not of the organism. */
   id: number
   cell: number
+  /** Anchor on the bed. */
   pos: Vec3
+  /** Amplitudes of the four lowest eigenmodes (m * sqrt(kg)); the mode shapes are not streamed. */
   modes: number[]
+  /** Water velocity that drives the sway (m/s). */
   local_flow: Vec3
+  /** The organism that sways, or 0. Always 0 in v2 packets, which do not say. */
+  organism_id: bigint
+  /** Largest component of any node displacement (m); 127 in `sway_q` stands for this much. */
+  sway_max_m: number
+  /** Nodes of a plant of its own. Empty for an organism, and if the simulation keeps no geometry. */
+  nodes: FloraNode[]
+  /**
+   * Displacement from the rest pose: entry `k` belongs to node `k + 1` of the organism (the root
+   * does not move) or to `nodes[k]`. Streamed positions already contain it, except for an organism
+   * with muscle, whose nodes come from the body solver.
+   */
+  sway_q: Vec3[]
 }
 
 export interface Prop {
@@ -233,6 +264,8 @@ export interface Packet<B extends PacketBody = PacketBody> {
   world: number
   tick: bigint
   body: B
+  /** Version byte of the packet this was decoded from. */
+  version?: number
 }
 
 /** Limits of `protocol/src/wire.rs`. */
@@ -240,6 +273,7 @@ const MAX_CELLS = 4096
 const MAX_MACRO_ORGS = 512
 const MAX_FLORA = 1024
 const MAX_PROPS = 512
+const MAX_BODY_NODES = 32
 
 const cellCount = (r: Reader): number => {
   const n = r.u32()
@@ -343,7 +377,30 @@ function organism(r: Reader): MacroOrganism {
   }
 }
 
-function macro(r: Reader): MacroBody {
+function flora(r: Reader, version: number): Flora {
+  const f: Flora = {
+    id: r.u32(),
+    cell: r.u16(),
+    pos: vec3(r),
+    modes: floats(r, 4),
+    local_flow: vec3(r),
+    organism_id: 0n,
+    sway_max_m: 0,
+    nodes: [],
+    sway_q: [],
+  }
+  if (version < GNS3_MACRO_VERSION) return f
+  f.organism_id = r.u64()
+  f.sway_max_m = r.f32()
+  const nNodes = r.u8()
+  const nSway = r.u8()
+  if (nNodes > MAX_BODY_NODES || nSway > MAX_BODY_NODES) throw new WireError('flora node limit')
+  f.nodes = r.many(nNodes, (): FloraNode => ({ pos: vec3(r), radius_m: r.f32(), parent: r.u8() }))
+  f.sway_q = r.many(nSway, (): Vec3 => [r.i8(), r.i8(), r.i8()])
+  return f
+}
+
+function macro(r: Reader, version: number): MacroBody {
   const nOrganisms = r.u16()
   const nFlora = r.u16()
   const nProps = r.u16()
@@ -351,13 +408,7 @@ function macro(r: Reader): MacroBody {
   return {
     channel: Channel.Macro,
     organisms: r.many(nOrganisms, () => organism(r)),
-    flora: r.many(nFlora, (): Flora => ({
-      id: r.u32(),
-      cell: r.u16(),
-      pos: vec3(r),
-      modes: floats(r, 4),
-      local_flow: vec3(r),
-    })),
+    flora: r.many(nFlora, () => flora(r, version)),
     props: r.many(nProps, (): Prop => ({
       id: r.u32(),
       kind: r.u8(),
@@ -467,7 +518,7 @@ function predictive(r: Reader): PredictiveBody {
   }
 }
 
-const BODIES: Record<number, (r: Reader) => PacketBody> = {
+const BODIES: Record<number, (r: Reader, version: number) => PacketBody> = {
   [Channel.Orbital]: orbital,
   [Channel.Macro]: macro,
   [Channel.Geology]: geology,
@@ -477,7 +528,7 @@ const BODIES: Record<number, (r: Reader) => PacketBody> = {
   [Channel.Predictive]: predictive,
 }
 
-/** Decode one complete `GNS3` v2 packet, or throw `WireError`. */
+/** Decode one complete `GNS3` packet, or throw `WireError`. */
 export function decodePacket(data: ArrayBuffer | Uint8Array): Packet {
   const view = data instanceof Uint8Array
     ? new DataView(data.buffer, data.byteOffset, data.byteLength)
@@ -485,18 +536,20 @@ export function decodePacket(data: ArrayBuffer | Uint8Array): Packet {
   if (
     view.byteLength < HEADER_BYTES ||
     view.getUint32(0, true) !== MAGIC ||
-    view.getUint8(4) !== GNS3_VERSION ||
     view.getUint16(6, true) !== 0
   ) {
     throw new WireError('gns3 header')
   }
+  const version = view.getUint8(4)
+  const macroV3 = version === GNS3_MACRO_VERSION && view.getUint8(5) === Channel.Macro
+  if (version !== GNS3_VERSION && !macroV3) throw new WireError('gns3 header')
   if (view.byteLength !== HEADER_BYTES + view.getUint32(20, true)) {
     throw new WireError('gns3 payload length')
   }
   const read = BODIES[view.getUint8(5)]
   if (!read) throw new WireError('unknown channel')
   const r = new Reader(view, HEADER_BYTES)
-  const body = read(r)
+  const body = read(r, version)
   r.finish()
-  return { world: view.getUint32(8, true), tick: view.getBigUint64(12, true), body }
+  return { world: view.getUint32(8, true), tick: view.getBigUint64(12, true), body, version }
 }

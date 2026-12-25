@@ -165,7 +165,7 @@ impl Server {
 struct Socket(BufReader<TcpStream>);
 impl Socket {
     /// Next binary message. The server sends unfragmented, unmasked frames.
-    fn packet(&mut self) -> Packet {
+    fn frame(&mut self) -> Vec<u8> {
         loop {
             let mut h = [0u8; 2];
             self.0.read_exact(&mut h).unwrap();
@@ -185,13 +185,13 @@ impl Socket {
             let mut body = vec![0; len as usize];
             self.0.read_exact(&mut body).unwrap();
             if h[0] == 0x82 {
-                return Packet::decode(&body).unwrap();
+                return body;
             }
         }
     }
 
     fn organisms(&mut self) -> (u64, Vec<(u16, u64)>) {
-        let p = self.packet();
+        let p = Packet::decode(&self.frame()).unwrap();
         let PacketBody::Macro(m) = p.body else {
             panic!("not a macro frame")
         };
@@ -661,4 +661,25 @@ fn macro_frames_start_near_the_requested_cell() {
         BufReader::new(s).read_line(&mut status).unwrap();
         assert!(status.contains("400"), "{bad}: {status}");
     }
+}
+
+#[test]
+fn a_full_orbital_stream_keeps_to_the_gate_bandwidth() {
+    let f = Folder::new("pace");
+    let db = f.path("w.sqlite");
+    let server = Server::start(&["--db", &db, "--ticks-per-second", "0"]);
+    let mut socket = server.socket("/ws?world=0&channel=1&format=gns3&count=2562");
+    // The time from the first to the last frame has to pay for all frames but the last.
+    let mut last = socket.frame().len();
+    let start = Instant::now();
+    let mut paid = 0;
+    for _ in 0..4 {
+        paid += last;
+        last = socket.frame().len();
+        assert!(last > 40_000, "a frame of {last} bytes does not test the limit");
+    }
+    let bps = paid as f64 * 8.0 / start.elapsed().as_secs_f64();
+    // The margin is for late delivery on a busy machine; without pacing this is six to eight times
+    // the limit.
+    assert!(bps < 1.25 * 256_000.0, "{bps:.0} bit/s");
 }

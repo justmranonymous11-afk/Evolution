@@ -34,7 +34,8 @@ use modal::ModalFlora;
 use props::PropArena;
 use protocol::chemistry::{Ledger, Pool, Species};
 use protocol::wire::{
-    AcousticPacket, Channel, EmitterRingWire, FloraWire, MacroPacket, NodeWire, OrganismWire,
+    AcousticPacket, Channel, EmitterRingWire, FloraNodeWire, FloraWire, MacroPacket, NodeWire,
+    OrganismWire,
     Packet, PacketBody, PredictivePacket, PropWire, Sample, MAX_FLORA, MAX_MACRO_ORGS, MAX_PROPS,
 };
 use protocol::{
@@ -5195,6 +5196,101 @@ pub fn organism_root_and_lowest_geometry(o: &Organism) -> Option<(f64, f64, f64)
         return None;
     }
     Some((o.position[2], r_root, z_lowest_bot))
+}
+
+/// Yaw that turns the rest pose the way the engine poses the same body ([`Organism::build_rest_pose`]),
+/// so that a body keeps its direction when it gains or loses live nodes. Its forward axis is the
+/// calibrated swimming direction, not the x axis of the graph.
+fn standing_yaw(o: &Organism, n: usize) -> f64 {
+    let mut pose = [[0.0; 3]; MAX_NODES];
+    let n = o.aligned_active_node_positions(n, false, &mut pose);
+    let pitched = rest_body_axis(&o.graph, n)[2].abs() > 0.5;
+    let rest = |k: usize| mechanics::swim_frame_vec(o.graph.nodes[k].rest, pitched);
+    let r0 = rest(0);
+    let (mut c, mut s) = (0.0, 0.0);
+    for (k, p) in pose.iter().enumerate().take(n).skip(1) {
+        let r = rest(k);
+        let (rx, ry) = (r[0] - r0[0], r[1] - r0[1]);
+        let (x, y) = (p[0] - pose[0][0], p[1] - pose[0][1]);
+        c += rx * x + ry * y;
+        s += rx * y - ry * x;
+    }
+    let yaw = libm::atan2(s, c);
+    if pitched {
+        // The engine lays an upright body down, (x, y, z) -> (z, x, y). Tilting it back up about its
+        // lateral axis leaves the standing body with a quarter turn.
+        yaw + std::f64::consts::FRAC_PI_2
+    } else {
+        yaw
+    }
+}
+
+/// Streamed node positions of a body without live nodes, at the height of its holdfast frame
+/// ([`organism_root_and_lowest_geometry`]): rest pose turned by [`standing_yaw`], root at `position`
+/// in plan, lowest point one root radius under it. An anchored body with a sway solver is bent by
+/// it; its displacements are in the axes of the cell.
+fn seated_rest_positions(o: &Organism, n: usize) -> Vec<[f64; 3]> {
+    if n < 2 {
+        return vec![o.position; n];
+    }
+    let nodes = &o.graph.nodes[..n];
+    let lowest = nodes
+        .iter()
+        .map(|nd| nd.rest[2] - nd.radius_m)
+        .fold(f64::INFINITY, f64::min);
+    let dz = (o.position[2] - nodes[0].radius_m) - lowest;
+    let (sy, cy) = libm::sincos(standing_yaw(o, n));
+    let sway = o.modal_sway.as_deref().filter(|_| o.sessile_anchored);
+    nodes
+        .iter()
+        .enumerate()
+        .map(|(k, nd)| {
+            let u = match sway {
+                Some(f) if k > 0 => f.node_displacement(k - 1),
+                _ => [0.0; 3],
+            };
+            [
+                o.position[0] + (cy * nd.rest[0] - sy * nd.rest[1]) + u[0],
+                o.position[1] + (sy * nd.rest[0] + cy * nd.rest[1]) + u[1],
+                nd.rest[2] + dz + u[2],
+            ]
+        })
+        .collect()
+}
+
+/// Streamed displacements of `n` free nodes: the largest component in metres and `i8` shares of it.
+fn sway_wire(f: &ModalFlora, n: usize) -> (f32, Vec<[i8; 3]>) {
+    let u: Vec<[f64; 3]> = (0..n.min(MAX_NODES)).map(|k| f.node_displacement(k)).collect();
+    let max = u.iter().flatten().fold(0.0f64, |m, v| m.max(v.abs()));
+    let share = |v: f64| if max > 0.0 { (v / max * 127.0).round() as i8 } else { 0 };
+    (max as f32, u.iter().map(|d| d.map(share)).collect())
+}
+
+/// Streamed geometry of a plant that is no organism: its free nodes on the anchor, raised so that
+/// nothing hangs under the bed. Light benchmark clones keep no geometry and stream none.
+fn flora_nodes_wire(f: &ModalFlora) -> Vec<FloraNodeWire> {
+    let Some(d) = f.detail.as_deref() else {
+        return Vec::new();
+    };
+    let lowest = d
+        .free_nodes
+        .iter()
+        .map(|s| s.rest_local[2] - s.radius_m)
+        .fold(0.0, f64::min);
+    let base = [f.anchor_pos[0], f.anchor_pos[1], f.anchor_pos[2] - lowest];
+    d.free_nodes
+        .iter()
+        .take(MAX_NODES)
+        .enumerate()
+        .map(|(k, s)| {
+            let u = f.node_displacement(k);
+            FloraNodeWire {
+                pos: std::array::from_fn(|i| (base[i] + s.rest_local[i] + u[i]) as f32),
+                radius_m: s.radius_m as f32,
+                parent: s.parent.checked_sub(1).map_or(255, |p| p as u8),
+            }
+        })
+        .collect()
 }
 
 #[inline]
@@ -30005,6 +30101,7 @@ impl Life {
     }
 
     /// Build Phase-B `MacroPacket` with 3D articulated node poses, tissues, modal flora, and props.
+    /// Each organism is listed once: a flora entry of an organism names it and holds its sway only.
     pub fn macro_packet(&self, world: u32, tick: u64, start: usize, count: usize) -> Packet {
         let org_limit = count.min(MAX_MACRO_ORGS);
         let organisms = self
@@ -30015,11 +30112,15 @@ impl Life {
             .map(|o| {
                 let n_active = o.nodes.min(o.graph.nodes.len()).min(MAX_NODES);
                 let mut nodes = Vec::with_capacity(n_active);
+                let seated = if o.mechanics.pos.is_empty() {
+                    seated_rest_positions(o, n_active)
+                } else {
+                    Vec::new()
+                };
+                let live = if seated.is_empty() { &o.mechanics.pos } else { &seated };
                 for idx in 0..n_active {
                     let gn = &o.graph.nodes[idx];
-                    let pos = o
-                        .mechanics
-                        .pos
+                    let pos = live
                         .get(idx)
                         .copied()
                         .unwrap_or([
@@ -30054,9 +30155,10 @@ impl Life {
 
         let mut flora: Vec<FloraWire> = (0..self.sessile_flora.len().min(MAX_FLORA))
             .map(|i| {
-                let f = &self.sessile_flora[i];
-                let q = self.sessile_flora.sway_q(i);
-                let lf = self.sessile_flora.sway_last_flow(i);
+                let f = &self.sessile_flora.materialize_item(i);
+                let (q, lf) = (f.q, f.last_flow);
+                let nodes = flora_nodes_wire(f);
+                let (sway_max_m, sway_q) = sway_wire(f, nodes.len());
                 FloraWire {
                     id: f.id,
                     cell: f.cell,
@@ -30067,6 +30169,10 @@ impl Life {
                     ],
                     modes: [q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32],
                     local_flow: [lf[0] as f32, lf[1] as f32, lf[2] as f32],
+                    organism_id: 0,
+                    nodes,
+                    sway_max_m,
+                    sway_q,
                 }
             })
             .collect();
@@ -30079,6 +30185,8 @@ impl Life {
                     continue;
                 }
                 if let Some(f) = o.modal_sway.as_deref() {
+                    let n_active = o.nodes.min(o.graph.nodes.len()).min(MAX_NODES);
+                    let (sway_max_m, sway_q) = sway_wire(f, n_active.saturating_sub(1));
                     flora.push(FloraWire {
                         id: f.id,
                         cell: f.cell,
@@ -30093,6 +30201,10 @@ impl Life {
                             f.last_flow[1] as f32,
                             f.last_flow[2] as f32,
                         ],
+                        organism_id: o.id,
+                        nodes: Vec::new(),
+                        sway_max_m,
+                        sway_q,
                     });
                 }
             }
@@ -53534,6 +53646,189 @@ mod tests {
                 assert_eq!(scalars(&back), scalars(&o), "{label} n={n} live={live}");
             }
         }
+    }
+
+    /// Root, a node above it and one that hangs 27 mm below it, off the axis.
+    fn hanging_body(id: u64, position: [f64; 3], heading: f64) -> Organism {
+        let mut graph = development::develop(&development::basal(false), 1.0, 0.0);
+        graph.nodes.truncate(1);
+        graph.edges.clear();
+        graph.nodes[0].rest = [0.0; 3];
+        graph.nodes[0].radius_m = 0.005;
+        for (rest, radius_m) in [([0.02, 0.0, 0.03], 0.004), ([0.01, 0.015, -0.027], 0.003)] {
+            let mut nd = graph.nodes[0];
+            nd.parent = Some(0);
+            nd.rest = rest;
+            nd.radius_m = radius_m;
+            graph.nodes.push(nd);
+        }
+        let mut o = Organism::born(id, 0, 0, 0, 1, development::basal(false), 7, position, 64, 0);
+        o.graph = graph;
+        o.nodes = 3;
+        o.position = position;
+        o.heading_rad = heading;
+        o.mechanics = Mechanics::default();
+        o.sessile_anchored = false;
+        o.modal_sway = None;
+        o
+    }
+
+    fn macro_body(life: &Life) -> MacroPacket {
+        let packet = life.macro_packet(0, 0, 0, MAX_MACRO_ORGS);
+        let bytes = packet.encode().unwrap();
+        assert_eq!(Packet::decode(&bytes).unwrap(), packet);
+        match packet.body {
+            PacketBody::Macro(m) => m,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn streamed_bodies_without_live_nodes_rest_on_the_bed() {
+        let mut led = inventory();
+        let mut life = Life::new(77, &mut led);
+        life.organisms.clear();
+        let (bed, r_root) = (-3.0, 0.005);
+        let heading = 0.7;
+        life.organisms.push(hanging_body(1, [0.1, -0.2, bed + r_root], heading));
+        let mut live = hanging_body(2, [0.3, 0.2, bed + 0.5], heading);
+        live.sync_mechanics([0.0; 3]);
+        life.organisms.push(live);
+        let m = macro_body(&life);
+
+        let o = &life.organisms[0];
+        let (z_root, _, z_low) = organism_root_and_lowest_geometry(o).unwrap();
+        let sent = &m.organisms[0].nodes;
+        let low = sent.iter().map(|n| n.pos[2] - n.radius_m).fold(f32::INFINITY, f32::min);
+        assert!((f64::from(low) - bed).abs() < 1.0e-6, "lowest point {low}");
+        assert!((f64::from(sent[0].pos[2]) - z_root).abs() < 1.0e-6);
+        assert!((f64::from(low) - z_low).abs() < 1.0e-6);
+        // The hanging node lifts the root by what hangs below the root sphere.
+        assert!((z_root - (bed + 0.027 + 0.003)).abs() < 1.0e-12);
+        for (n, g) in sent.iter().zip(&o.graph.nodes) {
+            assert!((f64::from(n.pos[2]) - (z_root + g.rest[2])).abs() < 1.0e-6);
+        }
+        assert_eq!([sent[0].pos[0], sent[0].pos[1]], [0.1, -0.2]);
+
+        let o = &life.organisms[1];
+        assert_eq!(o.mechanics.pos.len(), 3);
+        for (n, p) in m.organisms[1].nodes.iter().zip(&o.mechanics.pos) {
+            assert_eq!(n.pos, p.map(|v| v as f32));
+        }
+    }
+
+    /// A body must not turn in the stream when it gains or loses its live nodes.
+    #[test]
+    fn streamed_bodies_face_the_same_way_with_and_without_live_nodes() {
+        let mut led = inventory();
+        let mut life = Life::new(79, &mut led);
+        let mut graphs: Vec<Graph> = development::eight_form_fixtures()
+            .iter()
+            .map(|(_, g)| development::develop(g, 1.0, 0.0))
+            .collect();
+        let mut upright = hanging_body(1, [0.0; 3], 0.0).graph;
+        upright.nodes[1].rest = [0.004, 0.003, 0.05];
+        upright.nodes[2].rest = [-0.02, 0.006, 0.03];
+        graphs.extend([hanging_body(1, [0.0; 3], 0.0).graph, upright]);
+        let (mut lying, mut standing, mut calibrated) = (0, 0, 0);
+        for graph in graphs.iter().filter(|g| g.nodes.len() > 1) {
+            for heading in [0.0, 0.7, 2.5, -1.9] {
+                let mut o = hanging_body(1, [0.1, -0.2, -2.0], heading);
+                o.graph = graph.clone();
+                o.nodes = graph.nodes.len().min(MAX_NODES);
+                let n = o.nodes;
+                let mut live = o.clone();
+                live.sync_mechanics([0.0; 3]);
+                assert_eq!(live.mechanics.pos.len(), n);
+                let upright = live.mechanics.swim_pitched;
+                if upright {
+                    standing += 1;
+                } else {
+                    lying += 1;
+                }
+                let nose = live.mechanics.rest_forward_angle(graph);
+                let forward = live.mechanics.cached_rest_forward_angle(graph);
+                calibrated += usize::from((nose - forward).abs() > 0.1);
+                let (s, c) = libm::sincos(live.mechanics.planar_yaw(&live.graph).unwrap());
+                life.organisms = [o, live].into_iter().collect();
+                let m = macro_body(&life);
+                let from_root = |i: usize, k: usize| -> [f64; 3] {
+                    let p = &m.organisms[i].nodes;
+                    std::array::from_fn(|d| f64::from(p[k].pos[d]) - f64::from(p[0].pos[d]))
+                };
+                for k in 1..n {
+                    let (sent, mut want) = (from_root(0, k), from_root(1, k));
+                    if upright {
+                        // Live nodes of an upright body lie along (c, s): tilt them back up.
+                        let (ahead, side) = (c * want[0] + s * want[1], c * want[1] - s * want[0]);
+                        want = [-c * want[2] - s * side, -s * want[2] + c * side, ahead];
+                    }
+                    for d in 0..3 {
+                        assert!(
+                            (sent[d] - want[d]).abs() < 1.0e-6,
+                            "upright {upright}, heading {heading}, node {k}: {sent:?}, not {want:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // Both kinds of pose, and bodies that swim another way than their nose points.
+        assert!(lying > 0 && standing > 0 && calibrated > 0, "{lying} {standing} {calibrated}");
+    }
+
+    #[test]
+    fn streamed_flora_names_its_organism_or_brings_its_own_nodes() {
+        let mut led = inventory();
+        let mut life = Life::new(78, &mut led);
+        life.organisms.clear();
+        let bed = -3.0;
+        let mut o = hanging_body(41, [0.1, -0.2, bed + 0.005], 0.4);
+        let rest = seated_rest_positions(&o, 3);
+        let mut sway = ModalFlora::from_graph_built(
+            9, 7, [0.1, -0.2, bed], &o.graph, 3, 1050.0, 1.2e3, 0, true,
+        )
+        .unwrap();
+        for _ in 0..64 {
+            sway.step([0.12, 0.05, 0.0], mechanics::DT);
+        }
+        assert!(sway.max_tip_displacement_m() > 1.0e-5);
+        o.sessile_anchored = true;
+        o.modal_sway = Some(Box::new(sway.clone()));
+        life.organisms.push(o);
+        let mut own = sway.clone();
+        own.id = 10;
+        own.anchor_pos = [0.5, 0.5, bed];
+        life.sessile_flora.push(own);
+        life.sessile_flora.push(sway.fast_clone_at(11, 7, [0.6, 0.5, bed], 0));
+        let m = macro_body(&life);
+        assert_eq!(m.flora.iter().map(|f| f.id).collect::<Vec<_>>(), [10, 11, 9]);
+
+        // The sway of an organism: no second body, and the drawn nodes already moved.
+        let f = &m.flora[2];
+        assert_eq!((f.organism_id, f.nodes.len(), f.sway_q.len()), (41, 0, 2));
+        let share = f64::from(f.sway_max_m) / 127.0;
+        for k in 0..2 {
+            let u = sway.node_displacement(k);
+            for d in 0..3 {
+                assert!((f64::from(f.sway_q[k][d]) * share - u[d]).abs() <= 0.51 * share);
+                let moved = f64::from(m.organisms[0].nodes[k + 1].pos[d]) - rest[k + 1][d];
+                assert!((moved - u[d]).abs() < 1.0e-6);
+            }
+        }
+
+        // A plant of its own: its nodes stand on the anchor, not in the bed.
+        let f = &m.flora[0];
+        assert_eq!((f.organism_id, f.nodes.len(), f.sway_q.len()), (0, 2, 2));
+        assert_eq!(f.nodes.iter().map(|n| n.parent).collect::<Vec<_>>(), [255, 255]);
+        let still = |k: usize| f64::from(f.nodes[k].pos[2]) - sway.node_displacement(k)[2];
+        let low = (0..2)
+            .map(|k| still(k) - f64::from(f.nodes[k].radius_m))
+            .fold(f64::INFINITY, f64::min);
+        assert!((low - bed).abs() < 1.0e-6, "lowest point {low}");
+
+        // Light clones keep no geometry, so there is none to send.
+        let f = &m.flora[1];
+        assert_eq!((f.organism_id, f.nodes.len(), f.sway_q.len()), (0, 0, 0));
     }
 }
 

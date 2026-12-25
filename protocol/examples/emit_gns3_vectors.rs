@@ -36,7 +36,8 @@ fn main() {
             },
         ),
         (
-            "gns3_macro.bin",
+            // `gns3_macro.bin` is a version 2 packet; this encoder can no longer write one.
+            "gns3_macro_v3.bin",
             Packet {
                 world: 0,
                 tick: 200_000,
@@ -60,13 +61,41 @@ fn main() {
                         }],
                         webs: vec![[0, 1, 2]],
                     }],
-                    flora: vec![FloraWire {
-                        id: 7,
-                        cell: 17,
-                        pos: [0.2, -0.1, -3.0],
-                        modes: [0.05, -0.02, 0.01, 0.0],
-                        local_flow: [0.1, 0.0, 0.0],
-                    }],
+                    flora: vec![
+                        FloraWire {
+                            id: 7,
+                            cell: 17,
+                            pos: [0.2, -0.1, -3.0],
+                            modes: [0.05, -0.02, 0.01, 0.0],
+                            local_flow: [0.1, 0.0, 0.0],
+                            organism_id: 42,
+                            nodes: vec![],
+                            sway_max_m: 0.0004,
+                            sway_q: vec![[90, 0, -3], [127, 0, -5]],
+                        },
+                        FloraWire {
+                            id: 8,
+                            cell: 17,
+                            pos: [0.4, 0.1, -3.0],
+                            modes: [0.0, 0.01, 0.0, 0.0],
+                            local_flow: [0.1, 0.0, 0.0],
+                            organism_id: 0,
+                            nodes: vec![
+                                FloraNodeWire {
+                                    pos: [0.4, 0.1, -2.9],
+                                    radius_m: 0.004,
+                                    parent: 255,
+                                },
+                                FloraNodeWire {
+                                    pos: [0.41, 0.1, -2.8],
+                                    radius_m: 0.003,
+                                    parent: 0,
+                                },
+                            ],
+                            sway_max_m: 0.01,
+                            sway_q: vec![[40, 0, 0], [127, 0, -20]],
+                        },
+                    ],
                     props: vec![PropWire {
                         id: 99,
                         kind: 1,

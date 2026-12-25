@@ -1192,19 +1192,17 @@ mod tests {
     #[test]
     fn golden_disk_gnsz_v3_v4_v5_unpack_audit_and_step_and_v1_rejected_cleanly() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let v1_path = root.join("artifacts/qa_checkpoints/canonical-200k.gnsz");
-        if v1_path.exists() {
-            let v1_bytes = std::fs::read(&v1_path).unwrap();
-            let err = match unpack_with_provenance(&v1_bytes) {
-                Ok(_) => panic!("expected GNSC v1 canonical-200k.gnsz rejection"),
-                Err(e) => e.to_string(),
-            };
-            assert!(
-                err.contains("unsupported checkpoint version"),
-                "unexpected v1 error for {}: {err}",
-                v1_path.display()
-            );
-        }
+        // A real version 1 file, kept here because gate runs rewrite the ones in `artifacts/`.
+        let v1_bytes = include_bytes!("../tests/fixtures/real_v1_recovery_origin.gnsz");
+        assert_eq!(v1_bytes[..8], *b"GNSC\x01\0\0\0");
+        let err = match unpack_with_provenance(v1_bytes) {
+            Ok(_) => panic!("expected rejection of a GNSC v1 checkpoint"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("unsupported checkpoint version"),
+            "unexpected v1 error: {err}"
+        );
 
         let golden = [
             (

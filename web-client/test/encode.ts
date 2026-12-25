@@ -1,5 +1,5 @@
-/** Test-only `GNS3` v2 encoder, so golden vectors can be checked field by field and byte by byte. */
-import { Channel, type Packet } from '../src/wire/gns3'
+/** Test-only `GNS3` encoder, so golden vectors can be checked field by field and byte by byte. */
+import { Channel, GNS3_MACRO_VERSION, GNS3_VERSION, type Packet } from '../src/wire/gns3'
 
 class Writer {
   private readonly out: number[] = []
@@ -24,6 +24,7 @@ class Writer {
 export function encodePacket(p: Packet): Uint8Array {
   const w = new Writer()
   const b = p.body
+  const version = p.version ?? GNS3_VERSION
   switch (b.channel) {
     case Channel.Orbital: {
       for (const v of [b.sea_level_m, b.t_star_k, b.luminosity, ...b.subsolar, b.tau_dust, b.tau_so2, b.ch4_co2_ratio]) w.f32(v)
@@ -60,6 +61,10 @@ export function encodePacket(p: Packet): Uint8Array {
       for (const f of b.flora) {
         w.u32(f.id); w.u16(f.cell)
         for (const v of [...f.pos, ...f.modes, ...f.local_flow]) w.f32(v)
+        if (version < GNS3_MACRO_VERSION) continue
+        w.u64(f.organism_id); w.f32(f.sway_max_m); w.u8(f.nodes.length); w.u8(f.sway_q.length)
+        for (const n of f.nodes) { n.pos.forEach(w.f32); w.f32(n.radius_m); w.u8(n.parent) }
+        for (const q of f.sway_q) q.forEach(w.i8)
       }
       for (const q of b.props) {
         w.u32(q.id); w.u8(q.kind)
@@ -108,7 +113,7 @@ export function encodePacket(p: Packet): Uint8Array {
   const payload = w.bytes()
   const out = new Uint8Array(24 + payload.length)
   const h = new DataView(out.buffer)
-  out.set([0x47, 0x4e, 0x53, 0x33, 2, b.channel, 0, 0])
+  out.set([0x47, 0x4e, 0x53, 0x33, version, b.channel, 0, 0])
   h.setUint32(8, p.world, true)
   h.setBigUint64(12, p.tick, true)
   h.setUint32(20, payload.length, true)
