@@ -265,7 +265,7 @@ fn ride(path: &str, profile: &str, kind: &str, v: f64, ticks: u64, out: &str) ->
     w.life.track_ecology_ledger = true;
     w.life.track_stroke_telemetry = true;
     let mus = std::env::var("TREAT").map_or(false, |t| t == "mus"); // muscular bodies only, one in two
-    struct B { tr: bool, c0: usize, len: f64, mus: f64, gut: f64, photo: f64, nodes: usize, fx: u64, ig: u64, ox: u64, z0: f64, bed0: bool, dir: [f64; 2], path: f64, cells: u32, pc: usize, births: u32, denied: u32, last: u64, fxe: u64, ige: u64, oxe: u64, bio0: i64, bio: i64, sen: u64, paid: i64, strokes: u32, act: f64, bed: u32, zs: f64, surf: u32, anch: u32, mv: [f64; 3], mn: f64, mc: usize, ls: f64, slip: f64 }
+    struct B { tr: bool, c0: usize, len: f64, mus: f64, gut: f64, photo: f64, nodes: usize, fx: u64, ig: u64, ox: u64, z0: f64, bed0: bool, dir: [f64; 2], path: f64, cells: u32, pc: usize, births: u32, denied: u32, last: u64, fxe: u64, ige: u64, oxe: u64, bio0: i64, bio: i64, sen: u64, paid: i64, strokes: u32, act: f64, bed: u32, zs: f64, surf: u32, anch: u32, mv: [f64; 3], mn: f64, mc: usize, ls: f64, slip: f64, rel: f64 }
     let env: Vec<_> = w.env_buf().to_vec();
     let mut b: BTreeMap<u64, B> = BTreeMap::new();
     for o in &w.life.organisms {
@@ -274,7 +274,7 @@ fn ride(path: &str, profile: &str, kind: &str, v: f64, ticks: u64, out: &str) ->
         let h = splitmix(o.id ^ 0xA11CE); let a = (splitmix(h) as f64 / u64::MAX as f64) * std::f64::consts::TAU;
         let m = o.expr.muscle > 0.02 && o.nodes > 1;
         b.insert(o.id, B { tr: if mus { m && h % 2 == 0 } else { h % 4 == 0 }, c0: o.cell, len: body_len(o), mus: o.expr.muscle, gut: gut(o), photo: o.expr.photo, nodes: o.nodes, fx: o.fixed, ig: o.ingested, ox: o.oxidized + o.fermented,
-            z0: o.position[2] - e.elevation_m, bed0: low_z(o) - e.elevation_m < 1e-5, dir: [a.cos(), a.sin()], path: 0.0, cells: 1, pc: o.cell, births: 0, denied: 0, last: w.tick, fxe: o.fixed, ige: o.ingested, oxe: o.oxidized + o.fermented, bio0: o.biomass, bio: o.biomass, sen: 0, paid: 0, strokes: 0, act: 0.0, bed: 0, zs: 0.0, surf: 0, anch: 0, mv: [0.0; 3], mn: 0.0, mc: o.cell, ls: 0.0, slip: 0.0 });
+            z0: o.position[2] - e.elevation_m, bed0: low_z(o) - e.elevation_m < 1e-5, dir: [a.cos(), a.sin()], path: 0.0, cells: 1, pc: o.cell, births: 0, denied: 0, last: w.tick, fxe: o.fixed, ige: o.ingested, oxe: o.oxidized + o.fermented, bio0: o.biomass, bio: o.biomass, sen: 0, paid: 0, strokes: 0, act: 0.0, bed: 0, zs: 0.0, surf: 0, anch: 0, mv: [0.0; 3], mn: 0.0, mc: o.cell, ls: 0.0, slip: 0.0, rel: 0.0 });
     }
     let mut t0 = w.tick;
     for t in 0..skip + ticks {
@@ -283,7 +283,7 @@ fn ride(path: &str, profile: &str, kind: &str, v: f64, ticks: u64, out: &str) ->
             for r in b.values_mut() {
                 (r.fx, r.ig, r.ox, r.bio0) = (r.fxe, r.ige, r.oxe, r.bio);
                 (r.path, r.births, r.denied, r.paid, r.strokes, r.act, r.bed, r.zs) = (0.0, 0, 0, 0, 0, 0.0, 0, 0.0);
-                (r.surf, r.anch, r.ls, r.slip, r.cells) = (0, 0, 0.0, 0.0, 1);
+                (r.surf, r.anch, r.ls, r.slip, r.cells, r.rel) = (0, 0, 0.0, 0.0, 1, 0.0);
             }
         }
         if kind != "base" {
@@ -327,6 +327,8 @@ fn ride(path: &str, profile: &str, kind: &str, v: f64, ticks: u64, out: &str) ->
         for x in &w.life.last_step_births { for p in [x.parent_a, x.parent_b] { if let Some(r) = b.get_mut(&p) { r.births += 1; } } }
         if w.tick % 8 == 0 { for id in &w.life.last_step_cap_denied { if let Some(r) = b.get_mut(id) { r.denied += 1; } } }
         for x in &w.life.last_step_paid_strokes { if let Some(r) = b.get_mut(&x.org_id) { r.paid += x.paid_uj; r.strokes += 1; } }
+        // the factor the engine itself works with (own lasting speed only, without the water at the bed)
+        for m in w.life.renewal_means() { if let Some(r) = b.get_mut(&m.id) { r.rel += sim_life::renewal::water_renewal_rel(m.speed_ms()); } }
         for o in &w.life.organisms { if let Some(r) = b.get_mut(&o.id) {
             if o.active_speed_ms.is_finite() { r.act += o.active_speed_ms * DT; }
             let e = &w.env_buf()[o.cell]; let el = e.elevation_m;
@@ -340,12 +342,12 @@ fn ride(path: &str, profile: &str, kind: &str, v: f64, ticks: u64, out: &str) ->
         } }
     }
     let mut f = std::io::BufWriter::new(std::fs::File::create(out)?);
-    writeln!(f, "id\ttreated\tcell\tlen\tmuscle\tgut\tphoto\tnodes\tz0\tbed0\tpath\tcells\tticks\talive\tfixed\ting\tox\tbirths\tdenied\tbio0\tbio\tsen\tpaid\tstrokes\tact\tbedf\tzm\tsurff\tanchf\tlasting\tslip")?;
+    writeln!(f, "id\ttreated\tcell\tlen\tmuscle\tgut\tphoto\tnodes\tz0\tbed0\tpath\tcells\tticks\talive\tfixed\ting\tox\tbirths\tdenied\tbio0\tbio\tsen\tpaid\tstrokes\tact\tbedf\tzm\tsurff\tanchf\tlasting\tslip\trel")?;
     for (id, r) in &b {
         if r.last < t0 { continue; }
         let n = (r.last - t0).max(1) as f64;
-        writeln!(f, "{id}\t{}\t{}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{}\t{:.4}\t{}\t{:.5}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6e}\t{:.3}\t{:.4}\t{:.3}\t{:.3}\t{:.6}\t{:.6}", u8::from(r.tr), r.c0, r.len, r.mus, r.gut, r.photo, r.nodes, r.z0, u8::from(r.bed0), r.path, r.cells,
-            r.last - t0, u8::from(r.last == w.tick), r.fxe - r.fx, r.ige - r.ig, r.oxe - r.ox, r.births, r.denied, r.bio0, r.bio, r.sen, r.paid, r.strokes, r.act, f64::from(r.bed) / n, r.zs / n, f64::from(r.surf) / n, f64::from(r.anch) / n, r.ls / n, r.slip / n)?;
+        writeln!(f, "{id}\t{}\t{}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\t{}\t{:.4}\t{}\t{:.5}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.6e}\t{:.3}\t{:.4}\t{:.3}\t{:.3}\t{:.6}\t{:.6}\t{:.5}", u8::from(r.tr), r.c0, r.len, r.mus, r.gut, r.photo, r.nodes, r.z0, u8::from(r.bed0), r.path, r.cells,
+            r.last - t0, u8::from(r.last == w.tick), r.fxe - r.fx, r.ige - r.ig, r.oxe - r.ox, r.births, r.denied, r.bio0, r.bio, r.sen, r.paid, r.strokes, r.act, f64::from(r.bed) / n, r.zs / n, f64::from(r.surf) / n, f64::from(r.anch) / n, r.ls / n, r.slip / n, r.rel / n)?;
     }
     Ok(())
 }
@@ -395,6 +397,33 @@ fn travel(path: &str, profile: &str, ticks: u64, every: u64, out: &str) -> anyho
     Ok(())
 }
 
+/// Checks the uptake law inside the running engine: after WARM ticks with water renewal the same world makes its next
+/// ecology steps once with the law and once with the uptake of v21-r2. The ratio of the light income of a group must be its mean factor.
+fn flip(path: &str, warm: u64, steps: u64) -> anyhow::Result<()> {
+    let mut w = load(path, "none", "renew")?;
+    for _ in 0..warm { w.step().map_err(anyhow::Error::msg)?; }
+    while w.tick % 8 != 0 { w.step().map_err(anyhow::Error::msg)?; }
+    let mut old = w.clone();
+    old.life.set_water_renewal(false);
+    old.life.surface_lid_only_diag = true;
+    let f0: HashMap<u64, f64> = w.life.organisms.iter().map(|o| (o.id, o.fixed as f64)).collect();
+    let (p, q) = (w.life.photo_carbon, w.life.chemo_carbon);
+    for _ in 0..8 * steps { w.step().map_err(anyhow::Error::msg)?; old.step().map_err(anyhow::Error::msg)?; }
+    println!("light carbon of all: law {} r2 {}; chemical carbon: law {} r2 {}", w.life.photo_carbon - p, old.life.photo_carbon - p, w.life.chemo_carbon - q, old.life.chemo_carbon - q);
+    let gain = |w: &World| -> HashMap<u64, f64> { w.life.organisms.iter().filter_map(|o| f0.get(&o.id).map(|f| (o.id, o.fixed as f64 - f))).collect() };
+    let (a, b) = (gain(&w), gain(&old));
+    let rel: HashMap<u64, f64> = w.life.renewal_means().iter().map(|m| (m.id, sim_life::renewal::water_renewal_rel(m.speed_ms()))).collect();
+    let mut c = [[0.0f64; 4]; 4]; // class: surface, bed, anchored, mid-water; bodies, law, r2, r2 * factor
+    for o in &w.life.organisms {
+        let (Some(x), Some(y)) = (a.get(&o.id), b.get(&o.id)) else { continue }; if o.land.is_some() { continue; }
+        let e = &w.env_buf()[o.cell]; let r = rel.get(&o.id).copied().unwrap_or(f64::NAN);
+        let k = if o.sessile_anchored { 2 } else if e.sea_level_m - high_z(o) < 1e-4 { 0 } else if low_z(o) - e.elevation_m < 1e-5 { 1 } else { 3 };
+        c[k][0] += 1.0; c[k][1] += x; c[k][2] += y; if r.is_finite() { c[k][3] += y * r; }
+    }
+    for (n, k) in ["surface", "bed", "anchored", "mid-water"].iter().zip(c) { println!("{n:9} n {:5} law / r2 {:.4}  factor of own speed, weighted {:.4}", k[0], k[1] / k[2].max(1e-9), k[3] / k[2].max(1e-9)); }
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     let a: Vec<String> = std::env::args().collect();
     match a[1].as_str() {
@@ -403,6 +432,7 @@ fn main() -> anyhow::Result<()> {
         "ride" => ride(&a[2], &a[3], &a[4], a[5].parse()?, a[6].parse()?, &a[7]),
         "shift" => shift(&a[2], &a[3], &a[4], a[5].parse()?, a[6].parse()?, &a[7]),
         "travel" => travel(&a[2], &a[3], a[4].parse()?, a[5].parse()?, &a[6]),
+        "flip" => flip(&a[2], a[3].parse()?, a[4].parse()?),
         "hash" => { // the state hash after loading against the one the file was saved with
             for f in &a[2..] {
                 let u = world_server::history::unpack_with_provenance(&std::fs::read(f)?)?;

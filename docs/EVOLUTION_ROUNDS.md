@@ -256,6 +256,32 @@ Everything down to "Measured" was fixed before the law ran once. All forecasts a
   - With ten times the turbulence (1e-6 W/kg) the forecast for floaters is +27 and +9 % instead of +50 and +23.5 %, so the second world would miss the
     bar. Both are reported, nothing is changed.
 
+### 8a. Measured: the filter (A) and the cure alone (B), 2026-12-25, engine of commit 587a557
+- **Command.** `TREAT=mus WARM=256 SKIP=256 MODS=renew|lid|none payoff ride WORLD none base|drive 3 512 OUT.tsv`, then `an_renew.py BASE ARM [R2BASE R2ARM]`.
+  Standard errors from drawing whole cells again. Bodies that lived through at least 94 % of the count in both runs, as in the forecast.
+
+| world | class | bodies | lasting speed, mm/s | light income of driven bodies, net of the strokes | forecast (accepted) | |
+|---|---|---|---|---|---|---|
+| 20261221, rate 0.2, 80k | floating | 132 | 1.3 to 5.0 | **+22.4 % (se 4.5)** | +50 (30 to 70) | outside, too low |
+| 20261221, 200k | floating | 451 | 0.7 to 3.3 | **+14.4 % (se 2.3)** | +23.5 (13 to 35) | inside |
+| 20261221, 80k | bed, against `v21-r2` | 1,007 | 0 to 0.8 | -5.3 % (se 2.2) | -3 (-9 to 3) | inside |
+| 20261221, 40k | bed, against `v21-r2` | 385 | 0 to 0.7 | -5.7 % (se 2.7) | -3 (-9 to 3) | inside |
+| 20261224, 40k | bed, against `v21-r2` | 94 | 0 to 0.6 | -9.6 % (se 4.5) | +0.5 (-5.5 to 6.5) | outside, few bodies |
+| 20261221, 200k | bed, against `v21-r2` | 158 | 0 to 0.7 | -3.5 % (se 4.6) | -6 (-12 to 0) | inside |
+| 20261221, rate 0.2, 80k | bed, against `v21-r2` | 72 | 0 to 7.0 | +10.6 % (se 5.0) | +15 (7 to 23) | inside |
+
+- **The search for an error, as promised.** (1) `payoff flip`: the same world takes its next ecology step once with the law and once with the old uptake. Floating
+  bodies (2,974) earn 0.428 of the old income; the mean of their factors is 0.434. The law is applied as written. (2) The forecast of +50 used an
+  imitation of the cure. The same sum on the movements of the engine's own cure gives +39 % (the second world +17). (3) The law is hard on floaters at rest: 31 % of them
+  die in the 512 ticks, 18 % of the driven ones, and the ones that die have the least flow (0.93 against 1.28 mm/s). Counting only bodies that lived makes the driven
+  look less good. On the bodies that lived, the sum gives +25 % and the engine +19 %. With the dead counted for the time they lived the gain is +33.7 % (se 6.9)
+  and +16.5 % (se 2.4). No error was found; the forecast was too high.
+- **Cure alone.** Floating muscular bodies are at the surface 43 and 50 % of the time (9 and 10 % before; forecast 12 to about 45 %). Income of floaters
+  -3.3 % (se 0.4) and -1.7 % (se 0.5), all free bodies +0.4 and +1.2 % (forecast: less than 3 %; the first floater figure misses it by a little). Driven floaters gain nothing under the cure alone: -0.3 % (se 1.0)
+  and -1.2 % (se 0.4). So the gain comes from the law.
+- **The price of the law.** Light income of all free bodies against `v21-r2` over the 512 ticks, deaths included: 0.96 (80k), 0.88 (40k), 0.76 (20261224, 40k), 0.65 (200k)
+  and 0.56 (fast world). These worlds grew under the old uptake and now go hungry.
+
 ## Running since 2026-12-25, do not repeat
 On the cloud machine since 14:08 UTC: brief 5.3 (design, switch and filter; its long runs follow only if the filter passes).
 

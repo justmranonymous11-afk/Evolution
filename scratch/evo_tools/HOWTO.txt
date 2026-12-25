@@ -6,6 +6,7 @@ Run cargo build --release inside this folder. WORLD is a .gnsz file; profile non
 - payoff ride with MODS=renew (water renewal at the body surface, as profile v21-r3) or MODS=lid (only its cure of the mixing at the surface),
   read with an_renew.py BASE ARM [R2BASE R2ARM]: income and young of floating, lying, anchored and mid-water bodies apart.
 - payoff travel WORLD PROFILE TICKS EVERY OUT.tsv: untouched world, how many bodies travel by paid strokes (at least 2 mm/s lasting); MODS as above.
+- payoff flip WORLD WARM STEPS: the same world goes on with and without the uptake of water renewal; income by class, against the mean factor.
 - payoff hash WORLD...: does a saved world load with the state hash it was saved with.
 - payoff shift WORLD PROFILE KIND SIZE TICKS OUT.tsv: one single displacement (h, up, cell); an_shift.py BASE ARM....
 - payoff track WORLD PROFILE MODS TICKS none|even|odd OUTPREFIX: follows every body, strokes stopped in even or odd ids; an_mask.py OUTPREFIX.tsv.
