@@ -364,7 +364,8 @@ export class Shell implements Host {
     this.lastAt = now
     this.fade.update(performance.now())
     this.trackWorld()
-    this.acts.off(actsOffBecause(this.link.value, this.world.value))
+    // A late picture is not live, but nothing is lost: only a missing connection takes the acts away.
+    this.acts.off(this.app.late ? null : actsOffBecause(this.link.value, this.world.value))
     this.trackNatural()
     // What the opening offered is about its body, and goes with it.
     const offers = find('offers')

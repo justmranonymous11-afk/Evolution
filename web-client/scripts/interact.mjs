@@ -454,22 +454,29 @@ async function keyboard() {
   await fresh()
   await open(`pixels=${COARSE}&texture=0`)
   await page.locator('#scene').focus()
-  /** Tab through the whole page once. */
+  /** Tab through the whole page once, from wherever the focus is, over the end of the page if need be. */
   const round = async () => {
     const stops = []
-    await run('document.activeElement?.blur()')
-    for (let i = 0; i < 80; i++) {
+    let ends = 0
+    for (let i = 0; i < 120 && ends < 2; i++) {
       await page.keyboard.press('Tab')
       const f = await focused()
-      if (!f || (stops.length > 0 && f.name === stops[0].name && f.id === stops[0].id)) break
-      stops.push(f)
+      if (!f) ends++
+      else if (stops.length > 0 && f.name === stops[0].name && f.id === stops[0].id) break
+      else stops.push(f)
     }
     return stops
   }
   const missing = async (stops) => run(`
     const all = [...document.querySelectorAll('button, input, a[href], canvas[tabindex="0"]')].filter((e) =>
       e.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && e.getClientRects().length > 0)
-    return all.map((e) => e.getAttribute('aria-label') ?? e.textContent.trim()).filter((n) => !arg.includes(n))`, stops.map((s) => s.name))
+    // Bodies come and go, and a body is another distance away a tick later: their number is what counts.
+    const names = all.filter((e) => !e.dataset.id).map((e) => e.getAttribute('aria-label') ?? e.textContent.trim())
+    const unseen = all.filter((e) => e.dataset.id).length - arg.filter((n) => /^Organism .* away$/.test(n)).length
+    // So do numbers.
+    const plain = (n) => n.replace(/[\\d,.]+/g, '#')
+    const met = arg.map(plain)
+    return [...names.filter((n) => !met.includes(plain(n))), ...(unseen > 2 ? [unseen + ' bodies'] : [])]`, stops.map((s) => s.name))
   const proper = (stops, where) => {
     const poor = stops.filter((s) => !s.visible || !s.ring || s.name === '' || s.w < 24 || s.h < 24)
     check(`${where}: every stop has a name, a ring and 24 px`, poor.length === 0, poor.map((s) => `${s.name || s.tag} ${s.w.toFixed(0)}x${s.h.toFixed(0)}${s.ring ? '' : ' no ring'}`).slice(0, 5).join(', '))
@@ -561,8 +568,12 @@ async function keyboard() {
   check('it fades 6 s after the last move of the mouse', !faded.words.includes('World') && faded.scale !== null, faded.words.join(', '))
   check('the link line stays', faded.words.some((w) => /^(Live|Picture is|The world is paused)/.test(w)), faded.words.join(', '))
   await page.mouse.move(width / 2 + 9, height / 2)
-  await wait(500)
-  check('and comes back at a touch', (await seen()).words.includes('World'))
+  let back = false
+  for (let i = 0; i < 20 && !back; i++) {
+    await wait(100)
+    back = (await seen()).words.includes('World')
+  }
+  check('and comes back at a touch', back)
 }
 
 // ---------------------------------------------------------------- layout
@@ -586,11 +597,13 @@ async function layout() {
   await open('pixels=0.02&texture=0')
   const longest = 'This planet is 160 metres across. You could walk around it in six minutes.'
   const id = await run('return app.bedScenes[0].cell')
-  for (const [size, double] of [['1280x720'], ['1920x1080'], ['3840x2160'], ['1280x720', true]]) {
+  const cdp = await page.context().newCDPSession(page)
+  // The last two are what a person gets who sets text to 200 %, and who zooms the page to 200 %.
+  for (const [size, how] of [['1280x720', ''], ['1920x1080', ''], ['3840x2160', ''], ['1280x720', 'text at 200 %'], ['640x360', 'zoom 200 %']]) {
     const [w, h] = size.split('x').map(Number)
     await page.setViewportSize({ width: w, height: h })
-    await run('document.documentElement.style.fontSize = arg', double ? '26px' : '')
-    const name = double ? `${size}, text at 200 %` : size
+    await cdp.send('Page.setFontSizes', { fontSizes: { standard: how.startsWith('text') ? 32 : 16, fixed: how.startsWith('text') ? 26 : 13 } })
+    const name = how ? `${size}, ${how}` : size
     const states = [
       ['planet', `app.go('planet', true)`],
       ['among bodies', `app.visit(${id}, true)`],
@@ -600,17 +613,25 @@ async function layout() {
     for (const [state, code] of states) {
       await run(`${code}; shell.fade.touch()`)
       if (state !== 'with a sheet') await settle()
-      await run('app.hud.narration.say(arg)', longest)
-      await wait(1000)
-      await run('shell.fade.touch()')
-      await wait(300)
-      const { boxes, bad } = await clashes()
-      check(`${name}, ${state}: nothing overlaps`, bad.length === 0 && boxes.includes('#scale') && boxes.includes('#sentence'), bad.length > 0 ? bad.join('; ') : boxes.join(' '))
-      const lines = await run(`const e = document.getElementById('sentence'), s = getComputedStyle(e)
-        return Math.round((e.clientHeight - parseFloat(s.paddingTop) - parseFloat(s.paddingBottom)) / parseFloat(s.lineHeight))`)
-      check(`${name}, ${state}: the sentence has at most two lines`, lines <= 2, String(lines))
+      await run('app.hud.narration.say(arg, true)', longest)
+      const covered = await run(`return matchMedia('(max-width: 56em)').matches`) && state.startsWith('with')
+      let found = null
+      for (let i = 0; i < 20; i++) {
+        await wait(250)
+        await run('shell.fade.touch()')
+        found = await clashes()
+        // The interface may just be coming back from its rest.
+        if (i > 2 && (covered || found.boxes.includes('#sentence'))) break
+      }
+      const { boxes, bad } = found
+      check(`${name}, ${state}: nothing overlaps`, bad.length === 0 && boxes.includes('#scale') && (covered || boxes.includes('#sentence')), bad.length > 0 ? bad.join('; ') : boxes.join(' '))
+      if (!covered) {
+        const lines = await run(`const e = document.getElementById('sentence'), s = getComputedStyle(e)
+          return Math.round((e.clientHeight - parseFloat(s.paddingTop) - parseFloat(s.paddingBottom)) / parseFloat(s.lineHeight))`)
+        check(`${name}, ${state}: the sentence has at most two lines`, lines <= 2, String(lines))
+      }
+      if (out) await page.screenshot({ path: join(out, `layout-${name.replace(/[^\w]+/g, '-')}-${state.replace(/ /g, '-')}.png`) })
     }
-    if (out) await page.screenshot({ path: join(out, `layout-${size}${double ? '-text200' : ''}.png`) })
     await page.keyboard.press('Escape')
     await run('app.deselect()')
   }

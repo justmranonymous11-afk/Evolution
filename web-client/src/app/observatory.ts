@@ -95,6 +95,8 @@ export class Observatory {
   frames = 0
   /** Milliseconds of `performance.now()` at which the first picture was shown. */
   shownAt: number | null = null
+  /** Connected, with a picture that is a few seconds old. */
+  late = false
   /** Drawn instead of the living world while set. */
   stage: Stage | null = null
   /** Called with every step of the page's clock, whether or not a picture is drawn. */
@@ -875,6 +877,7 @@ export class Observatory {
       met: received > 0, stopped: clock.head?.stopped ?? null, ticksPerSecond: speed, tick: drawn, behind: behind ?? 0,
     })
     this.hud.setLink(lamp, text)
+    this.late = lamp === 'late'
     this.now.link.set({ live: lamp === 'live', text, behind_ticks: behind === null ? null : Math.round(behind), paused: clock.head?.paused ?? false })
     this.now.speed.set(speed)
     if (newest > this.now.tick.value) this.now.tick.set(Math.floor(newest))

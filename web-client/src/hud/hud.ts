@@ -43,6 +43,7 @@ export class Hud {
   readonly bodies: BodyButtons
   /** The bar on screen, for the text of what is in view. */
   bar: ScaleBar | null = null
+  private readonly narrow = matchMedia('(max-width: 56em)')
   private readonly world = new Readings(find('world-readings'))
   private readonly link = document.querySelector<HTMLElement>('.link') as HTMLElement
   private readonly linkText = find('link-text')
@@ -109,9 +110,11 @@ export class Hud {
 
   /** Close to bodies the list folds away so it covers none of them; a click opens it again. */
   setNear(near: boolean): void {
-    if (near === this.near) return
-    this.near = near
-    this.places.folded = near
+    // In a narrow window the list has no room beside the sentence.
+    const folded = near || this.narrow.matches
+    if (folded === this.near) return
+    this.near = folded
+    this.places.folded = folded
   }
 
   setHover(text: string | null, x: number, y: number): void {

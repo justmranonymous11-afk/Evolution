@@ -19,7 +19,8 @@ export interface LinkReading {
   behind: number
 }
 
-export type Lamp = 'live' | 'quiet' | 'fault'
+/** `late`: connected, with an old picture. It looks like `quiet`; being late is not a fault. */
+export type Lamp = 'live' | 'late' | 'quiet' | 'fault'
 
 /** A picture older than this is not called live. */
 const LATE_S = 5
@@ -37,7 +38,7 @@ export function describeLink(r: LinkReading): { lamp: Lamp; text: string } {
   const speed = r.ticksPerSecond
   // Without speed the lateness has no measure in seconds; a burst of frames is a few ticks.
   if (behind >= 3 && (speed ? behind / speed > LATE_S : speed === 0 || behind > 32)) {
-    return { lamp: 'quiet', text: `Picture is ${n(behind)} ticks old` }
+    return { lamp: 'late', text: `Picture is ${n(behind)} ticks old` }
   }
   if (r.stopped !== null) return { lamp: 'quiet', text: `The world stopped at tick ${n(r.tick)}` }
   if (speed === 0) return { lamp: 'quiet', text: `The world is paused at tick ${n(r.tick)}` }

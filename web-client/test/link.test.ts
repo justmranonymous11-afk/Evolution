@@ -8,8 +8,8 @@ describe('link line', () => {
   it('calls a picture live only while it is close to the world', () => {
     expect(describeLink(live)).toEqual({ lamp: 'live', text: 'Live, 13 ticks/s' })
     expect(describeLink({ ...live, ticksPerSecond: 1 }).text).toBe('Live, 1.0 ticks/s')
-    // Being late is not a fault, so the lamp stays quiet.
-    expect(describeLink({ ...live, behind: 138 })).toEqual({ lamp: 'quiet', text: 'Picture is 138 ticks old' })
+    // Being late is not a fault, so it has a name of its own.
+    expect(describeLink({ ...live, behind: 138 })).toEqual({ lamp: 'late', text: 'Picture is 138 ticks old' })
     // At full speed one burst of frames is a fraction of a second.
     expect(describeLink({ ...live, ticksPerSecond: 512, behind: 190 }).lamp).toBe('live')
     expect(describeLink({ ...live, ticksPerSecond: 512, behind: 5000 }).text).toBe('Picture is 5,000 ticks old')

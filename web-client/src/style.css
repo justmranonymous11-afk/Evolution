@@ -30,7 +30,8 @@
   --sans: Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, "Helvetica Neue", Arial, sans-serif;
   --serif: "Source Serif 4", "Iowan Old Style", Georgia, "Times New Roman", serif;
   font-family: var(--sans);
-  font-size: clamp(13px, 0.55vw + 6px, 22px);
+  /* In rem and em, so that it follows the text size a person has set. */
+  font-size: clamp(0.8125rem, 0.55vw + 0.375rem, 1.375rem);
   line-height: 1.45;
   font-feature-settings: "tnum", "cv11", "ss03";
   color: var(--text);
@@ -71,7 +72,7 @@ ul { list-style: none; }
 
 .before #hud, .bare .fades, .hidden .fades, .opening .fades, .acts-only .fades:not(#acts) { opacity: 0; visibility: hidden; }
 .acts-only #acts { transition-duration: 900ms; }
-.away .fades { opacity: 0; visibility: hidden; transition-duration: 400ms; }
+.away .fades, .away #hover { opacity: 0; visibility: hidden; transition-duration: 400ms; }
 /* During a watch no reading may tell what the eye did not see. */
 .quiet #world-readings, .quiet #places, .quiet #card, .quiet #hover, .quiet #natural { opacity: 0; visibility: hidden; }
 /* The link line speaks up only when something is wrong while the interface is away. */
@@ -79,7 +80,7 @@ ul { list-style: none; }
 .opening .link[data-link="fault"], .hidden .link[data-link="fault"] { visibility: visible; }
 .bare #narration, .bare #offers, .bare #marks { display: none; }
 
-.masthead { position: absolute; top: var(--edge); left: var(--edge); width: 17rem; }
+.masthead { position: absolute; top: var(--edge); left: var(--edge); width: 15rem; }
 .masthead::before {
   content: ""; position: absolute; z-index: -1; inset: calc(-1 * var(--edge)); right: -11rem; bottom: -7rem;
   /* It ends within its box, so it has no edge. */
@@ -101,7 +102,7 @@ h1 { font-size: 1.25rem; font-weight: 600; letter-spacing: -0.01em; line-height:
 .readings dd { text-align: right; }
 .readings dd.under { grid-column: 1 / -1; text-align: left; color: var(--quiet); font-size: 0.85rem; }
 .masthead .readings { margin-top: 1rem; width: 13rem; }
-[data-figure] { text-decoration: underline dotted 1px var(--rule); text-underline-offset: 0.25em; min-height: 24px; }
+[data-figure] { text-decoration: underline dotted 1px var(--rule); text-underline-offset: 0.25em; min-width: 24px; min-height: 24px; text-align: right; }
 [data-figure]:hover { text-decoration-color: var(--text); }
 
 #places { margin-top: 1rem; }
@@ -138,7 +139,7 @@ h1 { font-size: 1.25rem; font-weight: 600; letter-spacing: -0.01em; line-height:
 #narration.shown { opacity: 1; transition: opacity 400ms ease-out; }
 #sentence {
   max-width: 40ch; padding: 0.3em 0.7em; border-radius: 4px; background: var(--shade); text-align: center; text-wrap: balance;
-  font-family: var(--serif); font-size: clamp(20px, 1.9vw, 56px); line-height: 1.3;
+  font-family: var(--serif); font-size: clamp(1.55rem, 1.9vw, 2.6rem); line-height: 1.3;
 }
 #sentence:empty { visibility: hidden; }
 #offers { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0.5rem 1.25rem; }
@@ -167,25 +168,26 @@ h1 { font-size: 1.25rem; font-weight: 600; letter-spacing: -0.01em; line-height:
 #zoom::-moz-range-thumb { width: 1rem; height: 1rem; border: 2px solid var(--ink); border-radius: 50%; background: var(--text); }
 
 /* --- card and sheets --- */
-#card, .sheet {
+#card, #sheets .sheet {
   position: absolute; top: calc(var(--edge) + 2.4rem); right: var(--edge); overflow: auto;
-  max-height: calc(100% - 2 * var(--edge) - 7rem); padding: 1.5rem; border: 1px solid var(--line); border-radius: 4px;
+  max-height: calc(100% - 2 * var(--edge) - 2.4rem - 6.4rem); padding: 1.5rem; border: 1px solid var(--line); border-radius: 4px;
   background: var(--sheet); scrollbar-width: thin; scrollbar-color: var(--rule) transparent; animation: come 180ms ease-out;
 }
 @keyframes come { from { opacity: 0; transform: translateX(16px); } }
-#card { width: 24rem; padding: 1rem 1.25rem; }
+#card { --under: 1rem; width: 24rem; padding: 1rem 1.25rem var(--under); }
 .sheeted #card { visibility: hidden; }
-.sheet { width: 32rem; z-index: 2; }
-.sheet-46 { width: 46rem; }
-.sheet-band { left: var(--edge); width: auto; top: auto; bottom: var(--edge); height: 8rem; padding: 0.75rem 1.25rem; animation-name: rise; }
+/* The frame of a sheet is the page's own: what a sheet brings along does not move it. */
+#sheets .sheet { width: 32rem; max-height: calc(100% - 2 * var(--edge) - 2.4rem - 10.2rem); z-index: 2; }
+#sheets .sheet-46 { width: 46rem; }
+#sheets .sheet-band { left: var(--edge); width: auto; top: auto; bottom: var(--edge); height: 8rem; padding: 0.75rem 1.25rem; animation-name: rise; }
 @keyframes rise { from { opacity: 0; transform: translateY(16px); } }
 .sheeted .zoom, .banded .base { visibility: hidden; }
 .banded #scale { visibility: visible; }
 .banded .base { bottom: calc(var(--edge) + 9rem); }
 .banded #card { max-height: calc(100% - 2 * var(--edge) - 13rem); }
 .sheet-head, #card .title { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; }
-.sheet h2 { font-family: var(--serif); font-size: 1.6rem; font-weight: 500; line-height: 1.25; }
-.sheet h2:focus-visible { outline-offset: 6px; }
+#sheets .sheet h2 { font-family: var(--serif); font-size: 1.6rem; font-weight: 500; line-height: 1.25; }
+#sheets .sheet h2:focus-visible { outline: 2px solid var(--person); outline-offset: 6px; border-radius: 4px; }
 .sheet h3 { margin-top: 1.5rem; font-size: 1rem; font-weight: 600; }
 .sheet-body { margin-top: 1rem; }
 .sheet-body > p + p { margin-top: 0.75rem; }
@@ -210,6 +212,8 @@ kbd { font: inherit; font-weight: 500; }
 #card .readings, .tissue, .card-acts:not(:empty) { margin-top: 0.75rem; padding-top: 0.6rem; border-top: 1px solid var(--line); }
 #card .readings:empty { display: none; }
 .card-acts { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+/* What can be done is in sight at every height of the window. */
+.card-acts:not(:empty) { position: sticky; bottom: calc(-1 * var(--under)); margin-bottom: calc(-1 * var(--under)); padding-bottom: var(--under); background: var(--panel); }
 .card-acts button { min-height: 2rem; padding: 0.2rem 0.75rem; border: 1px solid var(--rule); border-radius: 4px; }
 .card-acts button:hover { border-color: var(--person); }
 .limbs line { stroke: rgb(180 194 199 / 0.45); stroke-linecap: round; }
@@ -234,26 +238,36 @@ kbd { font: inherit; font-weight: 500; }
 #notice { position: fixed; inset: auto 0 42% 0; display: grid; justify-content: center; text-align: center; gap: 0.5rem; padding: 0 var(--edge); font-size: 1.25rem; pointer-events: none; }
 #notice ul { color: var(--quiet); font-size: 1rem; }
 
+/* Wide enough for a narrow sheet beside the sentence. */
+@media (min-width: 110em) {
+  #sheets .sheet-32 { max-height: calc(100% - 2 * var(--edge) - 2.4rem - 6.4rem); }
+}
 /* Low windows: the list and the card give up their air before anything else goes. */
-@media (max-height: 780px) {
-  #card { padding: 0.6rem 1rem; line-height: 1.36; }
+@media (max-height: 48.75em) {
+  #card { --under: 0.6rem; padding: 0.6rem 1rem var(--under); line-height: 1.36; }
   #card figure { width: 74%; margin: 0.1rem auto; }
   #card .readings, .tissue, .card-acts:not(:empty) { margin-top: 0.45rem; padding-top: 0.4rem; }
   .masthead .readings { margin-top: 0.6rem; }
   #places { margin-top: 0.4rem; }
   #place-list button { padding: 0.2rem 0; }
 }
-@media (max-width: 1100px) {
+@media (max-width: 68.75em) {
   .zoom-marks span:nth-child(even) { display: none; }
 }
-@media (max-width: 900px) {
+/* Narrow windows, and wide ones with text at 200 %: one column. */
+@media (max-width: 56em) {
   .base { grid-template-columns: 1fr; gap: 0.75rem; }
   .middle { order: -1; }
   .zoom { display: none; }
-  .sheet { inset: 0; width: 100%; max-height: none; border: 0; border-radius: 0; background: var(--panel); z-index: 5; }
-  .sheet-band { inset: auto 0 0 0; height: auto; max-height: 60%; }
-  .sheeted #rooms { visibility: hidden; }
-  #card { top: auto; bottom: calc(var(--edge) + 9rem); right: var(--edge); left: var(--edge); width: auto; max-height: 45%; }
+  #scale { grid-template-columns: auto auto; align-items: end; gap: 0.75rem; }
+  #sheets .sheet { inset: 0 0 calc(var(--edge) + 2.6rem); width: 100%; max-height: none; border: 0; border-radius: 0; background: var(--panel); z-index: 5; }
+  #sheets .sheet-band { inset: auto 0 0 0; height: auto; max-height: 60%; }
+  .sheeted :is(.masthead, #rooms, .middle, #natural) { visibility: hidden; }
+  #card { top: calc(var(--edge) + 4rem); bottom: calc(var(--edge) + 2.6rem); right: var(--edge); left: var(--edge); width: auto; max-height: none; }
+  #card figure { width: 12rem; }
+  #hud:has(#place-list:not([hidden])) .middle { visibility: hidden; }
+  /* The card has the place of the readings, and of the sentence, which it says itself. */
+  #hud:has(#card:not([hidden])) :is(#world-readings, #places, .middle, #natural) { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }
