@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { carryHeading, focusHeight, naturalTilt, Navigator, type Terrain } from '../src/camera/navigator'
+import { pickGround } from '../src/camera/pick'
+import { carryHeading, focusHeight, naturalTilt, Navigator, type Grip, type Terrain } from '../src/camera/navigator'
 import { compass, MAX_DISTANCE, MIN_DISTANCE, metresPerPixel, poseOf, toScreen, type View } from '../src/camera/view'
-import { add, dot, scale, sub, unit, type V3 } from '../src/geo/vec'
+import { dot, scale, sub, unit, type V3 } from '../src/geo/vec'
 
 const BED = -6
 const terrain: Terrain = { radiusM: 80, seaLevelM: 0, ground: () => BED }
@@ -51,6 +52,19 @@ describe('navigator', () => {
     expect(dot(sub(v.dir, start.dir), east) * 80).toBeCloseTo(-100 * metresPerPixel(0.5, 900), 5)
   })
 
+  const [width, height] = [1280, 720]
+  /** The ground under a point of the picture, as a wheel or a pinch takes hold of it. */
+  const gripIn = (t: Terrain, v: View, x: number, y: number): Grip => {
+    const at = pickGround({ view: v, radiusM: t.radiusM, width, height }, t.ground, x * width, y * height)
+    if (!at) throw new Error('no ground there')
+    return { at, x: x * width, y: y * height, width, height }
+  }
+  /** Pixels between the place that is held and the pointer. */
+  const slip = (t: Terrain, v: View, g: Grip): number => {
+    const s = toScreen(poseOf(v, t.radiusM), v.shift, scale(g.at, t.radiusM + t.ground(g.at)), width, height)
+    return s.depth > 0 ? Math.hypot(s.x - g.x, s.y - g.y) : Infinity
+  }
+
   it('stays within its zoom limits and holds the point under the pointer', () => {
     const n = nav()
     n.update(0)
@@ -58,41 +72,83 @@ describe('navigator', () => {
     expect(settle(n, 0).distance).toBeCloseTo(MIN_DISTANCE, 6)
     n.zoom(1e9, null)
     expect(settle(n, 10_000).distance).toBeCloseTo(MAX_DISTANCE, 1)
-    const at = unit([0.31, -0.6, 0.4])
     n.jumpTo(start)
-    n.update(20_000)
-    n.zoom(0.5, at)
+    const g = gripIn(terrain, n.update(20_000), 0.7, 0.8)
+    n.zoom(0.5, g)
     const v = settle(n, 20_000)
-    const gap = (d: V3): number => Math.acos(Math.min(1, dot(d, at)))
-    expect(gap(v.dir) / gap(start.dir)).toBeCloseTo(0.5, 3)
+    expect(v.distance).toBeCloseTo(0.25, 9)
+    expect(slip(terrain, v, g)).toBeLessThan(0.5)
   })
 
-  it.each([[0.5, 0.25], [0.66, 0.6], [0.42, 0.7]])('keeps a place at (%f, %f) in the picture from the planet to the bed', (x, y) => {
-    const n = nav({ distance: 340, height: 0, tilt: 0 })
+  // The pointer stays where it is from orbit to the bed: the place it took hold of stays under it.
+  it.each([[0.5, 0.25], [0.66, 0.6], [0.42, 0.7]])('keeps the place under a pointer that stays at (%f, %f) from the planet to the bed', (x, y) => {
+    const n = nav({ distance: 340, height: 0, heading: 0, tilt: 0, shift: [0, 0.05] })
     let now = 0
-    n.update(now)
-    const seen = (v: View, at: V3): { x: number; y: number } => toScreen(poseOf(v, 80), [0, 0], scale(at, 80 + BED), 1, 1)
-    // The ground under the pointer: the focus moved by the pointer's offset, seen straight from above.
-    const { north, east } = compass(start.dir)
-    const reach = 2 * 340 * Math.tan(Math.PI / 12)
-    const at = unit(add(start.dir, scale(add(scale(east, (x - 0.5) * reach * 0.3), scale(north, (0.5 - y) * reach * 0.3)), 1 / 80)))
-    n.jumpTo({ ...start, distance: 340, height: 0, heading: 0, tilt: 0 })
-    let last = n.update((now += 16))
+    let last = n.update(now)
+    const g = gripIn(terrain, last, x, y)
+    let turns = 0
     while (last.distance > 0.8) {
-      const from = seen(last, at)
-      n.zoom(0.68, at)
+      n.zoom(0.85, g)
+      expect(n.grip).toBe(g)
       const v = settle(n, now)
       now += 100_000
-      const to = seen(v, at)
-      // It may drift slowly while the focus sinks from the surface, but stays in the middle half.
-      expect(Math.hypot(to.x - from.x, to.y - from.y)).toBeLessThan(0.05)
-      expect(Math.max(Math.abs(to.x - 0.5), Math.abs(to.y - 0.5))).toBeLessThan(0.25)
+      expect(slip(terrain, v, g)).toBeLessThan(0.5)
       expect((Math.acos(Math.min(1, dot(v.dir, last.dir))) * 80) / last.distance).toBeLessThan(0.6)
       last = v
+      turns++
     }
-    expect(Math.acos(Math.min(1, dot(last.dir, at))) * 80).toBeLessThan(2)
+    expect(turns).toBeGreaterThan(30)
+    expect(Math.acos(Math.min(1, dot(last.dir, g.at))) * 80).toBeLessThan(2)
     // The view has gone down to the bed with it, not stayed at the surface.
     expect(last.height).toBeCloseTo(BED, 2)
+    while (last.distance < 300) {
+      n.zoom(1 / 0.85, g)
+      last = settle(n, now)
+      now += 100_000
+      expect(slip(terrain, last, g)).toBeLessThan(0.5)
+    }
+  })
+
+  it('never loses the place beside steep mountains, where the ground holds the eye up', () => {
+    // Peaks of 9 m in a sea 5 m deep, with slopes steeper than 45 degrees.
+    const steep: Terrain = {
+      radiusM: 80, seaLevelM: 0,
+      ground: ([x, y, z]) => 2 + 7 * Math.sin(16 * x + 1) * Math.sin(15 * y) * Math.cos(14 * z + 2),
+    }
+    let held = 0
+    let turns = 0
+    for (let k = 0; k < 24; k++) {
+      const dir = unit([Math.sin(k * 2.4), Math.cos(k * 2.4), Math.sin(k * 1.7)])
+      const n = new Navigator(steep, { dir, height: Math.max(0, steep.ground(dir)), distance: 340, heading: k, tilt: 0, shift: [0, 0] })
+      let now = 0
+      let v = n.update(now)
+      const g = gripIn(steep, v, 0.42 + 0.02 * (k % 9), 0.32 + 0.05 * (k % 8))
+      while (v.distance > 0.8) {
+        n.zoom(0.68, g)
+        v = settle(n, now)
+        now += 100_000
+        const s = toScreen(poseOf(v, 80), v.shift, scale(g.at, 80 + steep.ground(g.at)), width, height)
+        expect(s.depth).toBeGreaterThan(0)
+        expect(s.x > 0 && s.x < width && s.y > 0 && s.y < height).toBe(true)
+        turns++
+        if (slip(steep, v, g) < 1) held++
+      }
+    }
+    expect(held / turns).toBeGreaterThan(0.9)
+  })
+
+  it('lets go of the place once the view is moved in another way', () => {
+    const n = nav()
+    const g = gripIn(terrain, n.update(0), 0.6, 0.7)
+    const ways: (() => void)[] = [
+      () => n.pan(10, 0, 720), () => n.orbit(0.1, 0), () => n.flyTo(start, 0), () => n.jumpTo(start), () => n.zoom(0.9, null),
+    ]
+    for (const move of ways) {
+      n.zoom(0.9, g)
+      expect(n.grip).toBe(g)
+      move()
+      expect(n.grip).toBe(null)
+    }
   })
 
   it('follows a moving body until the hand takes over or it is gone', () => {

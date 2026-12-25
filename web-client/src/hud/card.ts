@@ -34,6 +34,8 @@ export class OrganismCard {
   private settle: () => void = () => {}
   /** The record is asked for only once the organism is seen in a live frame, and then again and again. */
   private askedAt: number | null = null
+  /** The server has said that it no longer has this organism, so there is nothing more to ask. */
+  private gone = false
 
   constructor(root: HTMLElement, onClose: () => void) {
     this.root = root
@@ -74,6 +76,7 @@ export class OrganismCard {
     this.world = world
     this.last = null
     this.askedAt = null
+    this.gone = false
     this.request++
     this.settle()
     this.loaded = new Promise((resolve) => { this.settle = resolve })
@@ -97,7 +100,7 @@ export class OrganismCard {
       return
     }
     const now = performance.now()
-    if (this.askedAt === null || (now - this.askedAt > RENEW_MS && !this.waiting)) {
+    if (this.askedAt === null || (now - this.askedAt > RENEW_MS && !this.waiting && !this.gone)) {
       this.askedAt = now
       void this.fetch(this.world, c.id).then(this.settle)
     }
@@ -124,7 +127,8 @@ export class OrganismCard {
     } catch (e) {
       if (ticket !== this.request || !this.status) return
       const kept = this.last ? ` Last record from tick ${count(this.last.tick)}.` : ''
-      this.status.textContent = (e instanceof NotFound ? 'The server no longer has this organism.' : 'The server did not return its record.') + kept
+      this.gone = e instanceof NotFound
+      this.status.textContent = (this.gone ? 'The server no longer has this organism.' : 'The server did not return its record.') + kept
     } finally {
       if (ticket === this.request) this.waiting = false
     }

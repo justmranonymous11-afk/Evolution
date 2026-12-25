@@ -1,5 +1,5 @@
 /** Mouse, touch, wheel and keyboard on the picture. */
-import type { Navigator } from '../camera/navigator'
+import type { Grip, Navigator } from '../camera/navigator'
 import type { V3 } from '../geo/vec'
 
 export interface ControlHost {
@@ -15,16 +15,29 @@ export interface ControlHost {
 }
 
 const CLICK_SLOP_PX = 4
+/** A hand on the wheel is never quite still: up to here it means the same place. */
+const GRIP_SLOP_PX = 6
 
 export function attachControls(canvas: HTMLCanvasElement, host: ControlHost): void {
   const pointers = new Map<number, { x: number; y: number }>()
   let travelled = 0
   let swing = false
   let pinch = 0
+  /** Ground between two fingers when they came down. */
+  let pinched: V3 | null = null
 
   const at = (e: MouseEvent): { x: number; y: number } => {
     const r = canvas.getBoundingClientRect()
     return { x: e.clientX - r.left, y: e.clientY - r.top }
+  }
+
+  const gripOf = (ground: V3 | null, x: number, y: number): Grip | null =>
+    ground && { at: ground, x, y, width: canvas.clientWidth, height: canvas.clientHeight }
+  /** The place under the wheel: the one it already holds, so that it is not picked anew at every turn. */
+  const gripAt = (nav: Navigator, x: number, y: number): Grip | null => {
+    const g = nav.grip
+    const same = g && Math.hypot(g.x - x, g.y - y) <= GRIP_SLOP_PX && g.width === canvas.clientWidth && g.height === canvas.clientHeight
+    return same ? g : gripOf(host.groundAt(x, y), x, y)
   }
 
   canvas.addEventListener('contextmenu', (e) => e.preventDefault())
@@ -54,7 +67,9 @@ export function attachControls(canvas: HTMLCanvasElement, host: ControlHost): vo
     if (pointers.size === 2) {
       const [a, b] = [...pointers.values()]
       const apart = Math.hypot(a.x - b.x, a.y - b.y)
-      if (pinch > 0 && apart > 0) nav.zoom(pinch / apart, host.groundAt((a.x + b.x) / 2, (a.y + b.y) / 2))
+      const [x, y] = [(a.x + b.x) / 2, (a.y + b.y) / 2]
+      if (pinch === 0) pinched = host.groundAt(x, y)
+      else if (apart > 0) nav.zoom(pinch / apart, gripOf(pinched, x, y))
       pinch = apart
     } else if (swing) nav.orbit(dx * 0.006, dy * 0.005)
     else nav.pan(dx, dy, canvas.clientHeight)
@@ -79,7 +94,7 @@ export function attachControls(canvas: HTMLCanvasElement, host: ControlHost): vo
     const step = Math.max(-240, Math.min(240, e.deltaY * lines))
     const p = at(e)
     if (e.shiftKey) nav.orbit(0, step * 0.0015)
-    else nav.zoom(Math.exp(step * (e.ctrlKey ? 0.008 : 0.0016)), host.groundAt(p.x, p.y))
+    else nav.zoom(Math.exp(step * (e.ctrlKey ? 0.008 : 0.0016)), gripAt(nav, p.x, p.y))
     host.wake()
   }, { passive: false })
 
