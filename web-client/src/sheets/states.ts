@@ -20,9 +20,19 @@ export function failed(text: string, again: (() => void) | null): HTMLElement {
   return box
 }
 
+type NoAnswer = Exclude<Got<unknown>, { state: 'answered' }>
+
 /**
  * The sentence for a source that did not answer. A refusal has its own; for the rest the sheet gives
  * the one the plan names, which is the same whether the server is away or does not have the address.
  */
-export const whyNot = (got: Exclude<Got<unknown>, { state: 'answered' }>, offline: string): string =>
+export const whyNot = (got: NoAnswer, offline: string): string =>
   got.state === 'refused' ? got.refusal.text : offline
+
+/** Some refusals stay the same however often one asks, such as a body that is not in the record. */
+export const mayChange = (got: NoAnswer): boolean =>
+  got.state !== 'refused' || got.refusal.code === 'offline' || got.refusal.text_key === 'try_again'
+
+/** The state of a sheet whose source did not answer. */
+export const noAnswer = (got: NoAnswer, offline: string, again: () => void): HTMLElement =>
+  failed(whyNot(got, offline), mayChange(got) ? again : null)

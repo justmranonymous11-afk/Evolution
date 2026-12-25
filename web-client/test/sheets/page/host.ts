@@ -16,7 +16,7 @@ export interface FakeOptions {
 }
 
 /** The width of the flat picture in millimetres, always the same, as the camera does not move. */
-const PICTURE_MM = 170
+const PICTURE_MM = 150
 
 export function fakeHost(o: FakeOptions, sheets: Sheets): { host: Host; frame: SheetFrame; cuts: { tick: number; at: number }[] } {
   const listeners: ((key: string, down: boolean) => boolean)[] = []
@@ -33,7 +33,7 @@ export function fakeHost(o: FakeOptions, sheets: Sheets): { host: Host; frame: S
     hung = null
     if (!frame?.body) return
     const rem = parseFloat(getComputedStyle(document.documentElement).fontSize)
-    hung = portrait(`${frame.tick}/${frame.id}/picture`, frame.body, frame.pigment_nm, innerWidth / rem / 3, innerHeight / rem / 3, 'Stored body')
+    hung = portrait(`${frame.tick}/${frame.id}/picture`, frame.body, frame.pigment_nm, 0.675 * innerWidth / rem / 3, innerHeight / rem / 3, 'Stored body')
     // Drawn at a third and stretched: this picture only stands for the real one.
     hung.root.style.cssText = 'position:absolute;inset:0;width:67.5%;height:100%'
     hung.scale(PICTURE_MM)

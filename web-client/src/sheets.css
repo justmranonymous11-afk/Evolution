@@ -73,24 +73,26 @@ button.figure:hover { text-decoration-color: currentColor; }
 .with-table { display: grid; gap: 0.5rem; }
 .with-table .bar { justify-content: flex-end; }
 .with-table figure { margin: 0; }
+.legend { display: flex; flex-wrap: wrap; gap: 0.25rem 1.25rem; margin: 0 0 0.5rem; padding: 0; list-style: none; font-size: 0.92rem; }
+.legend li { display: flex; align-items: center; gap: 0.5rem; }
 .plot { width: 100%; }
-.plot svg { display: block; overflow: visible; font: 0.85rem Inter, system-ui, sans-serif; font-variant-numeric: tabular-nums; }
+.plot > svg { display: block; overflow: visible; font: 0.85rem Inter, system-ui, sans-serif; font-variant-numeric: tabular-nums; }
 .plot text { fill: var(--quiet); }
 .plot .axes line { stroke: var(--hairline); stroke-width: 1; }
-.plot .line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
-.plot .dashed { stroke-dasharray: 6 3; stroke-linecap: butt; }
-.plot path.ink-plain { stroke: var(--text); }
-.plot path.ink-accent { stroke: var(--chart); }
-.plot path.ink-person { stroke: var(--chart-person); }
-.plot .band path { fill: none; stroke: var(--quiet); stroke-width: 1; }
-.plot .band .wash { fill: var(--quiet); fill-opacity: 0.18; stroke: none; }
+.with-table .line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.with-table .dashed { stroke-dasharray: 6 3; stroke-linecap: butt; }
+.with-table path.ink-plain { stroke: var(--text); }
+.with-table path.ink-accent { stroke: var(--chart); }
+.with-table path.ink-person { stroke: var(--chart-person); }
+.with-table .band path { fill: none; stroke: var(--quiet); stroke-width: 1; }
+.with-table .band .wash { fill: var(--quiet); fill-opacity: 0.18; stroke: none; }
 .plot .rule line { stroke: var(--text); stroke-width: 1.5; }
 .plot .rule text { fill: var(--text); }
-.plot .dots circle { stroke: var(--ink); stroke-width: 2; paint-order: stroke; }
-.plot .dots.ink-plain circle { fill: var(--text); }
-.plot .dots.ink-accent circle { fill: var(--chart); }
-.plot .dots.ink-person circle { fill: var(--chart-person); }
-.plot .dots .hollow { fill: var(--ink); stroke: var(--text); stroke-width: 1.75; }
+.with-table .dots circle { stroke: var(--ink); stroke-width: 2; paint-order: stroke; }
+.with-table .dots.ink-plain circle { fill: var(--text); }
+.with-table .dots.ink-accent circle { fill: var(--chart); }
+.with-table .dots.ink-person circle { fill: var(--chart-person); }
+.with-table .dots .hollow { fill: var(--ink); stroke: var(--text); stroke-width: 1.75; }
 .plot .cross { stroke: var(--quiet); stroke-width: 1; }
 .plot .ring { fill: none; stroke: var(--person); stroke-width: 2; }
 .readout { min-height: 1.45em; color: var(--quiet); font-size: 0.92rem; font-variant-numeric: tabular-nums; }
@@ -132,6 +134,7 @@ p.line-said.more { margin-top: 0.25rem; }
 .hold { touch-action: none; user-select: none; -webkit-user-select: none; }
 .hold:active { background: var(--text); color: var(--ink); }
 .hold kbd { margin-left: 0.6rem; font: inherit; font-size: 0.85rem; opacity: 0.72; }
+@media (hover: none) { .hold kbd { display: none; } }
 .line-about { font-size: 0.92rem; }
 .line-window { position: relative; flex: 1; min-height: 12rem; margin: 0 -1.5rem; padding: 0 1.5rem; overflow: auto; border-top: 1px solid var(--hairline); scrollbar-width: thin; scrollbar-color: var(--rule) transparent; }
 .line-window:focus { outline: none; }
@@ -149,7 +152,7 @@ p.line-said.more { margin-top: 0.25rem; }
 .line-mark { position: absolute; top: -0.55rem; left: 1.25rem; width: 1.1rem; height: 1.1rem; border: 2px solid var(--person); border-radius: 50%; pointer-events: none; }
 .line-stops { margin: 0; padding: 0; list-style: none; }
 .line-stop {
-  position: absolute; left: 3.6rem; right: 0; transform: translateY(-50%); display: flex; align-items: center; gap: 1rem;
+  min-height: 2rem; position: absolute; left: 3.6rem; right: 0; transform: translateY(-50%); display: flex; align-items: center; gap: 1rem;
   padding: 0; border: 0; background: none; color: var(--quiet); font: inherit; text-align: left; cursor: pointer;
 }
 .line-picture { flex: none; width: 7.4rem; }
@@ -171,7 +174,7 @@ p.line-said.more { margin-top: 0.25rem; }
 
 /* Narrow screens, and text at twice its size: the sheet is the screen. */
 @media (max-width: 900px) {
-  .sheet, .sheet-46 { left: 0; width: auto; border-left: 0; }
+  .sheet, .sheet-46 { left: 0; width: auto; border-left: 0; background: var(--ink); }
 }
 @media (max-height: 560px) {
   .sheet-body.line { overflow: auto; }

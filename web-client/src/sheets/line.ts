@@ -16,7 +16,7 @@ import {
   depthAt, followWords, joined, type Line, noBodies, partsOf, Run, stepAt, type StopAt, stepsBack, stopsOf, stopWords,
   type Thread, threadOf, tickAt,
 } from './line_model'
-import { failed, waiting, whyNot } from './states'
+import { noAnswer, waiting } from './states'
 import { n, percent, sentence } from './words'
 
 type Stored = Answer<'GET /api/portrait/{world}/{tick}/{id}'>
@@ -249,16 +249,23 @@ class LineView {
     }
     if (way !== this.way) return
     if (got.state !== 'answered') {
-      const box = failed(whyNot(got, OFFLINE), () => {
-        this.tail.replaceChildren(waiting())
-        if (this.line === null) this.words.replaceChildren(waiting())
+      const box = noAnswer(got, OFFLINE, () => {
+        // The button that was pressed goes away; the main one is next.
+        this.go.hidden = false
+        this.go.focus({ preventScroll: true })
+        ;(from === 0 ? this.words : this.tail).replaceChildren(waiting())
         void this.page(from, way, back)
       })
-      if (from === 0) {
-        this.line = null
-        this.lay()
-        this.words.replaceChildren(box)
-      } else this.tail.replaceChildren(box)
+      if (from > 0) {
+        this.tail.replaceChildren(box)
+        return
+      }
+      this.line = null
+      this.at = []
+      const held = document.activeElement === this.go || document.activeElement === this.other
+      this.lay()
+      this.words.replaceChildren(box)
+      if (held) (box.querySelector('button') ?? this.root.closest('.sheet')?.querySelector('h2'))?.focus({ preventScroll: true })
       return
     }
     this.pages.push(got.value)
@@ -319,7 +326,8 @@ class LineView {
       this.asking--
     }
     this.hang(key)
-    if (this.at[this.run.at] && this.keyOf(this.at[this.run.at]) === key) this.show()
+    const shown = this.at[this.run.at]
+    if (shown?.kind === 'copy' && this.keyOf(shown) === key) this.show()
     this.fetchBodies()
   }
 
@@ -401,9 +409,9 @@ class LineView {
     return e
   }
 
-  /** Puts a body that has arrived on the thread, at the common scale. */
+  /** Puts a body that has arrived on the thread, at the common scale. The living one may share its tick with a copy. */
   private hang(key: string): void {
-    const i = this.at.findIndex((s) => this.keyOf(s) === key)
+    const i = this.at.findIndex((s) => s.kind === 'copy' && this.keyOf(s) === key)
     const got = this.bodies.get(key)
     const item = this.items[i]
     if (!item || !got || typeof got === 'string' || !got.body || this.table) return
@@ -500,7 +508,7 @@ class LineView {
         `Body of organism ${n(s.id)} at tick ${n(s.tick)}, ${partsOf(got.body.parts.length)}`)
       p.scale(width)
       this.staged = p
-      this.stage.replaceChildren(p.root, label, scaleBarOf(width, STAGE.wide))
+      this.stage.replaceChildren(p.root, label, scaleBarOf(width, STAGE.wide, 0.3))
     } else {
       const empty = make('div', { class: 'line-empty' })
       this.stage.replaceChildren(empty, label)
@@ -544,7 +552,7 @@ class LineView {
     if (!s || !this.line || !this.run.resting) return
     const text = stopWords(s, this.line)
     this.words.replaceChildren(...text.map((t, i) => make('p', { class: i === 0 ? 'line-said' : 'line-said more' }, ...this.pieces(t, s))))
-    this.spoken.textContent = this.words.textContent
+    this.spoken.textContent = [...this.words.children].map((p) => p.textContent).join(' ')
   }
 
   /** Fills the numbers of a sentence with buttons that open their method sheet. */

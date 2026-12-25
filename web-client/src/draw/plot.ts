@@ -71,6 +71,20 @@ export function readAt(o: Pick<PlotOptions, 'x' | 'y' | 'marks'>, x: number): st
   return out
 }
 
+/** Which mark is which, once there is more than one. The sample has the mark's own shape, not only its colour. */
+function legend(marks: Mark[]): HTMLElement | null {
+  const named = marks.filter((m) => m.kind !== 'rule')
+  if (named.length < 2) return null
+  return make('ul', { class: 'legend' }, ...named.map((m) => {
+    const sample = m.kind === 'band'
+      ? svg('g', { class: 'band' }, svg('path', { class: 'wash', d: 'M1 2H27V12H1Z' }), svg('path', { d: 'M1 2H27M1 12H27' }))
+      : m.kind === 'line'
+        ? svg('path', { class: `line ink-${m.ink ?? 'plain'}${m.dashed ? ' dashed' : ''}`, d: 'M1 7H27' })
+        : svg('g', { class: `dots ink-${m.ink ?? 'plain'}` }, svg('circle', { cx: 14, cy: 7, r: 5 }))
+    return make('li', {}, svg('svg', { width: 28, height: 14, viewBox: '0 0 28 14', 'aria-hidden': 'true' }, sample), m.name)
+  }))
+}
+
 export interface Plot extends WithTable {
   update(change: Partial<Pick<PlotOptions, 'x' | 'y' | 'marks' | 'title'>>): void
   stop(): void
@@ -80,7 +94,13 @@ export function plot(options: PlotOptions): Plot {
   const o = { ...options }
   const box = make('div', { class: 'plot', tabindex: '0', role: 'img', 'aria-label': o.title })
   const readout = make('p', { class: 'readout', role: 'status' })
-  const figure = make('figure', {}, box, readout)
+  const names = make('div')
+  const figure = make('figure', {}, names, box, readout)
+  const explain = (): void => {
+    const all = legend(o.marks)
+    names.replaceChildren(...(all ? [all] : []))
+  }
+  explain()
   let place: ((x: number, y: number) => void) | null = null
   let step: ((by: number) => void) | null = null
   let clear: () => void = () => {}
@@ -197,6 +217,7 @@ export function plot(options: PlotOptions): Plot {
     update(change) {
       Object.assign(o, change)
       box.setAttribute('aria-label', o.title)
+      explain()
       draw()
       pair.changed()
     },

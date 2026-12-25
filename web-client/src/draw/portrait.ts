@@ -116,9 +116,9 @@ export function portrait(key: string, body: Body, pigmentNm: number, wide: numbe
   }
 }
 
-/** The scale bar of drawings that are `widthMm` across `wide` rem. */
-export function scaleBarOf(widthMm: number, wide: number): HTMLElement {
-  const bar = scaleBar(widthMm / 1000 / wide, 0.62 * wide)
+/** The scale bar of drawings that are `widthMm` across `wide` rem; it takes at most the share `most` of that. */
+export function scaleBarOf(widthMm: number, wide: number, most = 0.62): HTMLElement {
+  const bar = scaleBar(widthMm / 1000 / wide, most * wide)
   const line = make('span', { class: 'bar-line' })
   line.style.width = `${bar.pixels.toFixed(3)}rem`
   return make('p', { class: 'scale-bar', 'aria-label': `Scale of the body pictures: the bar is ${formatLength(bar.metres, 1)} long` }, bar.label, line)

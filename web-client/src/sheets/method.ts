@@ -1,10 +1,10 @@
 /** The method sheet: how a number was measured, always in the same order (plan, section 8). */
 import { make } from '../hud/dom'
 import type { Answer, FigureKey } from '../net/contract'
-import { FOR_GOOD, type Got, type Records, records } from '../net/records'
+import { FOR_GOOD, type Records, records } from '../net/records'
 import { subjectOf } from './figure'
 import type { Host, Sheet, SheetArguments, Stop } from './host'
-import { failed, waiting, whyNot } from './states'
+import { noAnswer, waiting } from './states'
 import { n } from './words'
 
 export type About = Answer<'GET /api/about'>
@@ -69,10 +69,10 @@ export function methodSheet(source: Records = records): Sheet<'method'> {
         answer,
       )
       const ask = (): void => {
-        answer.replaceChildren(waiting('Waiting for the description'))
+        answer.replaceChildren(waiting())
         source.get('GET /api/about', { signal: gone.signal, keep_ms: FOR_GOOD }).then(
           (got) => {
-            answer.replaceChildren(...(got.state === 'answered' ? describe(got.value, host, argument) : [notThere(got, ask)]))
+            answer.replaceChildren(...(got.state === 'answered' ? describe(got.value, host, argument) : [noAnswer(got, 'The description did not load', ask)]))
           },
           () => {},
         )
@@ -82,9 +82,6 @@ export function methodSheet(source: Records = records): Sheet<'method'> {
     },
   }
 }
-
-const notThere = (got: Exclude<Got<About>, { state: 'answered' }>, again: () => void): HTMLElement =>
-  failed(whyNot(got, 'The description did not load'), again)
 
 function describe(a: About, host: Host, argument: SheetArguments['method']): HTMLElement[] {
   const entry = a.figures.find((f) => f.key === argument.figure)
