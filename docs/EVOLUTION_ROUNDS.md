@@ -24,3 +24,10 @@ evidence unless it says so.
 - **Limits.** One world, one run. Chance alone moves the share of a family of this size by about 0.35 points in 2,048 ticks, so by roughly 0.7 in 8,192;
   the fall is 1.7 points.
 - **Next.** The honest water renewal law (5.3) moves to the front; the second arm (mutation rate 0.2) needs no code and is cheap.
+
+## Running since 2026-12-25, do not repeat
+On the cloud machine, engine of commit 0b4205f, `v21-r2`, mutation rate 0.2, one thread each:
+- brief 5.1, second arm, from the same world as entry 1, to tick 208,192;
+- brief 5.2, seed 20261221 from one cell, to tick 40,000 first, then to 80,000.
+
+Free for another computer: brief 5.2 with seed 20261224, and all of 5.3.

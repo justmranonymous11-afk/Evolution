@@ -271,7 +271,7 @@ needs one or two threads and about 1 GB of memory.
    the time per 1,000 ticks of one world at 40,000 ticks.
 3. Check that the computer gives the same worlds: `run-world --seed 20261224 --profile v21-r2 --until-tick 10000`; the state hash must begin with
    `bda2d373ab4d`. If it does not, stop and report it: results from two computers could not be compared.
-4. Run 5.2 (two seeds) and the second arm of 5.1 at the same time; the plain arm of 5.1 is done. Write 5.3 behind its switch meanwhile, first finding
+4. First read what is already running in `docs/EVOLUTION_ROUNDS.md`. Run 5.2 with seed 20261224 beside your other work; the plain arm of 5.1 is done. Write 5.3 behind its switch meanwhile, first finding
    out why surface bodies show slip.
 5. After every experiment add one entry to `docs/EVOLUTION_ROUNDS.md`: what was predicted here, what was measured, seeds, ticks, commit, command, and
    whether the stop rule fired. A failed prediction is entered in the same size as a success.
