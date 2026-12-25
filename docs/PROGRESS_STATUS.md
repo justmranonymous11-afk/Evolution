@@ -17,7 +17,15 @@ This section supersedes section 0. Owner decisions are in `docs/DECISIONS.md`. N
 - **Long runs resume.** `run-world`, `evolution` and `replicates` continue after a hard kill with identical results. `replicates --pairs` and `merge-replicates` split the 24 eruption worlds between machines. Two gate runs cannot be mixed in one folder.
 - **Speed.** Repeated work was removed (calibration cache conflicts, rest poses, spore development) with bit-identical results. Seed 20261224 reproduces the archived hashes at ticks 40,000 and 40,960. CPU gain by world: about 7x (seed 20261224, tick 40,960), 2.5x (seed 20261150, tick 40,128), 1.1x (seed 20261128, tick 200,000, older physics). Gate 1 fixture: not slower.
 - **Server.** Readers no longer wait for the simulation. On a mature world the slowest `/api/health` answer fell from about 45 s to under 0.1 s. New: static hosting, QA slot (world 999), organism and cell listings, area-of-interest streaming, bounded background jobs.
-- **First browser view** in `web-client/`: planet, sea bed and single organisms from the live stream, WebGL2, no mock data. Reviewed and corrected once. Seen only in headless Chromium with software rendering.
+- **Browser view** in `web-client/`: planet, land, sea bed and single organisms from the live stream, WebGL2, no mock data. Reviewed and corrected
+  twice. The rivers and fine relief of the land are ours, not streamed; the README of the client lists all such things. Seen only in headless Chromium
+  with software rendering, never on a graphics card. Known faults: land from near is too dark, a limb pointing at the viewer can show a flat disc.
+- **One command starts everything:** `python3 scripts/launch.py`; an evolved world for a look:
+  `python3 scripts/launch.py --data run/evolved --bootstrap scratch/step1_r2_A5_matched/pilot_20261224_40000.gnsz`. Also a container. Tried on Linux only.
+- **Shader check and gate matrix.** Every shader is parsed by naga and glslangValidator in the test run. The matrix lists Gates 4 and 5 and names
+  missing or outdated evidence as unverified.
+- **State of the tests, 2026-12-25,** all parts merged: every Rust suite, 155 client tests and 28 launcher tests pass; the state hashes of seed 20261224
+  at tick 10,000 and of its 40,000-tick world 64 ticks on are unchanged.
 
 ### Measured, not solved
 - Nine saved worlds were scored with the honest swim test. None passes Gate 2A (needs `v_ratio > 3` and `taxis_gain > 0`). Best `v_ratio` among the nine is 1.99 (seed 20261128); two worlds steer reliably (8 of 8 rotations) but swim at 0.16 and 0.04. The newest world: 0.07, 0 of 8 rotations.
